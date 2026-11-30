@@ -28,7 +28,7 @@ use ntcp_native::{
 use owner::Owner;
 use serde_json::{Map, Value, json};
 use status::Status;
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -117,8 +117,38 @@ impl Drop for Current {
     }
 }
 
+/// The calling thread's owner as the calls reach it: a constant thread-local
+/// without a destructor, which an access reaches without a state check.
+struct Entry {
+    /// The owner ntcp_mux_thread_init boxed, null for none. Freed by
+    /// ntcp_mux_thread_fini, or by Release at the thread's exit.
+    current: Cell<*mut Current>,
+    /// A call runs on the owner: one made from within it is EBUSY, and
+    /// ntcp_mux_thread_fini finds no owner.
+    busy: Cell<bool>,
+}
+
+/// Drops the thread's owner at its exit, if ntcp_mux_thread_fini did not.
+struct Release;
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        let current = ENTRY.with(|e| e.current.replace(std::ptr::null_mut()));
+        if !current.is_null() {
+            // SAFETY: ntcp_mux_thread_init's Box, no longer reachable.
+            drop(unsafe { Box::from_raw(current) });
+        }
+    }
+}
+
 thread_local! {
-    static CURRENT: RefCell<Option<Current>> = const { RefCell::new(None) };
+    static ENTRY: Entry = const {
+        Entry {
+            current: Cell::new(std::ptr::null_mut()),
+            busy: Cell::new(false),
+        }
+    };
+    static RELEASE: Release = const { Release };
 }
 
 fn global() -> MutexGuard<'static, Option<Arc<Global>>> {
@@ -154,22 +184,28 @@ fn with_owner<T>(f: impl FnOnce(&mut Owner) -> owner::Result<T>) -> owner::Resul
 /// `with_owner` for a read or a write, which opens and closes no listener:
 /// nothing to publish. The caller keeps errno if the call may set it.
 fn on_owner<T>(publish: bool, f: impl FnOnce(&mut Owner) -> owner::Result<T>) -> owner::Result<T> {
-    CURRENT
-        .try_with(|current| {
-            let mut current = current.try_borrow_mut().map_err(|_| libc::EBUSY)?;
-            let Some(current) = current.as_mut() else {
-                return Err(libc::ENOTSUP);
-            };
-            let result = f(&mut current.owner);
-            if let Err(errno) = result {
-                current.owner.refused(errno);
-            }
-            if publish {
-                current.publish_listening()?;
-            }
-            result
-        })
-        .unwrap_or(Err(libc::ENOTSUP))
+    ENTRY.with(|entry| {
+        let current = entry.current.get();
+        if current.is_null() {
+            return Err(libc::ENOTSUP);
+        }
+        if entry.busy.replace(true) {
+            return Err(libc::EBUSY);
+        }
+        // SAFETY: ntcp_mux_thread_init's Box, which only ntcp_mux_thread_fini
+        // and the thread's exit free, neither while busy; busy makes this
+        // the only reference.
+        let current = unsafe { &mut *current };
+        let mut result = f(&mut current.owner);
+        if let Err(errno) = result {
+            current.owner.refused(errno);
+        }
+        if publish && let Err(errno) = current.publish_listening() {
+            result = Err(errno);
+        }
+        entry.busy.set(false);
+        result
+    })
 }
 
 fn secret() -> std::io::Result<[u8; 32]> {
@@ -1031,9 +1067,9 @@ pub extern "C" fn ntcp_mux_thread_init(owner: c_int) -> c_int {
         diagnose("ntcp_mux_thread_init", format!("owner {owner} is negative"));
         return -libc::EINVAL;
     };
-    let busy = CURRENT
-        .try_with(|c| c.try_borrow().map_or(true, |c| c.is_some()))
-        .unwrap_or(true);
+    // An exiting thread (its Release gone) takes no owner.
+    let busy = RELEASE.try_with(|_| ()).is_err()
+        || ENTRY.with(|e| e.busy.get() || !e.current.get().is_null());
     let global = {
         let global = global();
         let Some(global) = global.as_ref() else {
@@ -1112,7 +1148,8 @@ pub extern "C" fn ntcp_mux_thread_init(owner: c_int) -> c_int {
                 owner,
                 global,
             };
-            CURRENT.with(|c| *c.borrow_mut() = Some(current));
+            let current = Box::into_raw(Box::new(current));
+            ENTRY.with(|e| e.current.set(current));
             0
         }
         Err((errno, why)) => {
@@ -1128,13 +1165,18 @@ pub extern "C" fn ntcp_mux_thread_init(owner: c_int) -> c_int {
 #[unsafe(no_mangle)]
 pub extern "C" fn ntcp_mux_thread_fini() -> c_int {
     let _errno = KeepErrno::new();
-    let current = CURRENT
-        .try_with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.take()))
-        .ok()
-        .flatten();
-    let Some(mut current) = current else {
+    let current = ENTRY.with(|e| {
+        if e.busy.get() {
+            std::ptr::null_mut()
+        } else {
+            e.current.replace(std::ptr::null_mut())
+        }
+    });
+    if current.is_null() {
         return -libc::ENOTSUP;
-    };
+    }
+    // SAFETY: ntcp_mux_thread_init's Box, no longer reachable.
+    let mut current = unsafe { Box::from_raw(current) };
     current.owner.flush();
     if let Some(tx) = current.owner.tx_external() {
         eprintln!(
@@ -1338,13 +1380,13 @@ pub unsafe extern "C" fn ntcp_mux_read(fd: c_int, buffer: *mut c_void, len: usiz
         if buffer.is_null() && len != 0 {
             return Err(libc::EFAULT);
         }
-        let mut slice: &mut [u8] = if len == 0 {
+        let slice: &mut [u8] = if len == 0 {
             &mut []
         } else {
             // SAFETY: the caller's contract.
             unsafe { std::slice::from_raw_parts_mut(buffer.cast(), len) }
         };
-        o.read(fd, std::slice::from_mut(&mut slice))
+        o.read_one(fd, slice)
     }))
 }
 
@@ -1410,7 +1452,7 @@ pub unsafe extern "C" fn ntcp_mux_write(fd: c_int, buffer: *const c_void, len: u
             // SAFETY: the caller's contract.
             unsafe { std::slice::from_raw_parts(buffer.cast(), len) }
         };
-        o.write(fd, &[slice])
+        o.write_one(fd, slice)
     }))
 }
 
@@ -1689,7 +1731,7 @@ pub extern "C" fn ntcp_mux_sync() -> c_int {
 mod tests {
     use super::*;
     use ntcp_native::{ConnId, Event, ListenerId};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::net::SocketAddr;
     use std::rc::Rc;
 

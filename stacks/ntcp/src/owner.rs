@@ -271,6 +271,8 @@ struct Socket {
     closed: bool,
     /// The epoll instances this socket is registered with.
     watchers: Vec<Fd>,
+    /// Its registrations with EPOLLET, among `watchers`'.
+    edge_watchers: usize,
 }
 
 impl Socket {
@@ -297,6 +299,7 @@ impl Socket {
             write_shut: false,
             closed: false,
             watchers: Vec::new(),
+            edge_watchers: 0,
         }
     }
 
@@ -544,11 +547,6 @@ impl Epoll {
     fn unregister(&mut self, fd: Fd) -> Option<Registration> {
         self.registrations.get_mut(fd)?.take()
     }
-
-    /// The registered descriptors.
-    fn registered(&self) -> impl Iterator<Item = Fd> + '_ {
-        (0..self.registrations.len()).filter(|&fd| self.registrations[fd].is_some())
-    }
 }
 
 /// An ntcp handle: a connection's or a listener's. Two handles are the same
@@ -750,6 +748,10 @@ pub const WRITE_SLICE_BUCKETS: [(usize, &str); 8] = [
 
 /// The index in WRITE_SLICE_BUCKETS of a call of `slices`.
 pub fn write_slice_bucket(slices: usize) -> usize {
+    // The buckets of 0 to 4 slices are their counts.
+    if slices <= 4 {
+        return slices;
+    }
     WRITE_SLICE_BUCKETS
         .iter()
         .position(|&(most, _)| slices <= most)
@@ -1467,17 +1469,23 @@ impl Owner {
     /// The descriptor of connection `id`, if the shim still maps it. Its
     /// socket holds `id` (or lost it to a connect the network's stop
     /// failed); any other is a bug of the shim.
-    fn connection_fd(&self, id: ConnId) -> Option<Fd> {
+    fn connection_fd(&mut self, id: ConnId) -> Option<Fd> {
+        self.connection_socket(id).map(|(fd, _)| fd)
+    }
+
+    /// `connection_fd`, and its socket.
+    fn connection_socket(&mut self, id: ConnId) -> Option<(Fd, &mut Socket)> {
         let fd = self.connections.get(id)?;
-        match &self.descriptors[fd] {
-            Some(Descriptor::Socket(Socket {
-                state: State::Connecting(held) | State::Connected(held),
-                ..
-            })) if *held == id => Some(fd),
-            Some(Descriptor::Socket(Socket {
-                state: State::Failed,
-                ..
-            })) => Some(fd),
+        match &mut self.descriptors[fd] {
+            Some(Descriptor::Socket(socket))
+                if match socket.state {
+                    State::Connecting(held) | State::Connected(held) => held == id,
+                    State::Failed => true,
+                    _ => false,
+                } =>
+            {
+                Some((fd, socket))
+            }
             _ => panic!("connection {id:?} maps descriptor {fd}, which does not hold it"),
         }
     }
@@ -1530,9 +1538,8 @@ impl Owner {
                 self.notify(fd, ANY, true);
             }
             Event::Readable(id) => {
-                if let Some(fd) = self.connection_fd(id) {
-                    let drains = self.drains;
-                    let socket = self.socket_mut(fd).expect("mapped connection");
+                let drains = self.drains;
+                if let Some((fd, socket)) = self.connection_socket(id) {
                     let arrival = std::mem::take(&mut socket.read_drain) != drains;
                     // Drained after the full drive that received it (a
                     // flush drive receives nothing): that drive's tick. With
@@ -1643,7 +1650,12 @@ impl Owner {
     }
 
     fn socket_mut(&mut self, fd: Fd) -> Result<&mut Socket> {
-        match self.descriptors.get_mut(fd) {
+        Self::socket_in(&mut self.descriptors, fd)
+    }
+
+    /// `socket_mut` of `descriptors`, borrowing no other field of the owner.
+    fn socket_in(descriptors: &mut [Option<Descriptor>], fd: Fd) -> Result<&mut Socket> {
+        match descriptors.get_mut(fd) {
             Some(Some(Descriptor::Socket(socket))) => Ok(socket),
             Some(Some(Descriptor::Epoll(_))) => Err(libc::ENOTSOCK),
             _ => Err(libc::EBADF),
@@ -1736,28 +1748,39 @@ impl Owner {
         } else if key & EPOLLIN != 0 {
             socket.read = ReadState::Unknown;
         }
+        // One instance, the common case, lists it without taking the list.
+        if let [epfd] = socket.watchers[..] {
+            self.list(epfd, fd, key, edge);
+            return;
+        }
         if socket.watchers.is_empty() {
             return;
         }
         let watchers = std::mem::take(&mut socket.watchers);
         for &epfd in &watchers {
-            let Some(Some(Descriptor::Epoll(epoll))) = self.descriptors.get_mut(epfd) else {
-                continue;
-            };
-            let Some(registration) = epoll.registration(fd) else {
-                continue;
-            };
-            Self::checked(&self.generations, fd, registration);
-            if !registration.queued
-                && !registration.disabled
-                && key & (registration.events | EPOLLERR | EPOLLHUP) != 0
-                && (edge || registration.events & EPOLLET == 0)
-            {
-                registration.queued = true;
-                epoll.ready.push_back(fd);
-            }
+            self.list(epfd, fd, key, edge);
         }
         self.socket_mut(fd).expect("socket").watchers = watchers;
+    }
+
+    /// `notify`'s listing of socket `fd` on epoll `epfd`, if its
+    /// registration wants it.
+    fn list(&mut self, epfd: Fd, fd: Fd, key: u32, edge: bool) {
+        let Some(Some(Descriptor::Epoll(epoll))) = self.descriptors.get_mut(epfd) else {
+            return;
+        };
+        let Some(registration) = epoll.registration(fd) else {
+            return;
+        };
+        Self::checked(&self.generations, fd, registration);
+        if !registration.queued
+            && !registration.disabled
+            && key & (registration.events | EPOLLERR | EPOLLHUP) != 0
+            && (edge || registration.events & EPOLLET == 0)
+        {
+            registration.queued = true;
+            epoll.ready.push_back(fd);
+        }
     }
 
     // =========================================================================
@@ -2032,6 +2055,16 @@ impl Owner {
     }
 
     pub fn read(&mut self, fd: i32, buffers: &mut [&mut [u8]]) -> Result<isize> {
+        self.read_in(fd, buffers)
+    }
+
+    /// `read` of one buffer (read, recv), without the slices' iteration.
+    pub fn read_one(&mut self, fd: i32, mut buffer: &mut [u8]) -> Result<isize> {
+        self.read_in(fd, std::slice::from_mut(&mut buffer))
+    }
+
+    #[inline(always)]
+    fn read_in(&mut self, fd: i32, buffers: &mut [&mut [u8]]) -> Result<isize> {
         let fd = Self::index(fd)?;
         if buffers.iter().all(|b| b.is_empty()) {
             self.socket_mut(fd)?;
@@ -2039,7 +2072,8 @@ impl Owner {
         }
         let wanted: usize = buffers.iter().map(|b| b.len()).sum();
         loop {
-            let socket = self.socket_mut(fd)?;
+            // The socket, borrowed apart from the network and the probe.
+            let socket = Self::socket_in(&mut self.descriptors, fd)?;
             let id = match socket.state {
                 State::Connected(id) => id,
                 State::Connecting(_) if socket.nonblocking => return Err(libc::EAGAIN),
@@ -2072,7 +2106,7 @@ impl Owner {
                         }
                     }
                     Ok(ReadOutcome::Eof) => {
-                        self.socket_mut(fd)?.eof = true;
+                        socket.eof = true;
                         break;
                     }
                     Ok(ReadOutcome::EmptyBuffer) => {}
@@ -2093,7 +2127,6 @@ impl Owner {
             // its own Readable if it left something to read: the next drain
             // hands it out, before the next full drive (module docs).
             let next = self.drains + 1;
-            let socket = self.socket_mut(fd)?;
             socket.read_drain = if empty { 0 } else { next };
             // Data alone, fewer bytes than asked: no end, error or empty read.
             // Any other read leaves it to readiness, or to the read's own
@@ -2107,7 +2140,8 @@ impl Owner {
             // A read that drained a socket without a probe or an EPOLLET
             // registration needs no drain before the next drive (module
             // docs).
-            self.read_left |= !empty && !(drained && self.level_only(fd));
+            self.read_left |=
+                !empty && !(drained && Self::level_only(socket, self.probe.is_none()));
             if total > 0 {
                 return Ok(total as isize);
             }
@@ -2115,7 +2149,6 @@ impl Owner {
                 // A connection that ended reports its error once, then the
                 // end of the stream.
                 Some(Error::ConnectionClosed(reason)) => {
-                    let socket = self.socket_mut(fd)?;
                     socket.eof = true;
                     let error = socket.take_error();
                     return match (error, reason) {
@@ -2127,7 +2160,7 @@ impl Owner {
                 Some(e) => return Err(errno::of(&e)),
                 None => {}
             }
-            if self.socket_mut(fd)?.eof {
+            if socket.eof {
                 return Ok(0);
             }
             if nonblocking {
@@ -2138,6 +2171,16 @@ impl Owner {
     }
 
     pub fn write(&mut self, fd: i32, buffers: &[&[u8]]) -> Result<isize> {
+        self.write_in(fd, buffers)
+    }
+
+    /// `write` of one buffer (write, send), without the slices' iteration.
+    pub fn write_one(&mut self, fd: i32, buffer: &[u8]) -> Result<isize> {
+        self.write_in(fd, &[buffer])
+    }
+
+    #[inline(always)]
+    fn write_in(&mut self, fd: i32, buffers: &[&[u8]]) -> Result<isize> {
         let fd = Self::index(fd)?;
         let wanted: usize = buffers.iter().map(|b| b.len()).sum();
         if matches!(self.descriptors.get(fd), Some(Some(Descriptor::Socket(_)))) {
@@ -2331,9 +2374,13 @@ impl Owner {
                 }
             }
             Descriptor::Epoll(epoll) => {
-                for socket in epoll.registered() {
+                for (socket, registration) in epoll.registrations.iter().enumerate() {
+                    let Some(registration) = registration else {
+                        continue;
+                    };
                     if let Ok(socket) = self.socket_mut(socket) {
                         socket.watchers.retain(|&e| e != fd);
+                        socket.edge_watchers -= usize::from(registration.events & EPOLLET != 0);
                     }
                 }
             }
@@ -2629,7 +2676,8 @@ impl Owner {
                         "a registration outlived its socket"
                     );
                 }
-                let queued = old.is_some_and(|r| r.queued);
+                let queued = old.as_ref().is_some_and(|r| r.queued);
+                let was_edge = old.is_some_and(|r| r.events & EPOLLET != 0);
                 let mut registration = Registration {
                     generation,
                     events,
@@ -2647,6 +2695,8 @@ impl Owner {
                 if !exists {
                     socket.watchers.push(epfd);
                 }
+                socket.edge_watchers -= usize::from(was_edge);
+                socket.edge_watchers += usize::from(events & EPOLLET != 0);
                 // A read that skipped its drain (level_only) since the last:
                 // an EPOLLET registration tells its own Readable from an
                 // arrival.
@@ -2656,11 +2706,13 @@ impl Owner {
             }
             libc::EPOLL_CTL_DEL => {
                 let epoll = self.epoll_mut(epfd)?;
-                if epoll.unregister(fd).is_none() {
+                let Some(old) = epoll.unregister(fd) else {
                     return Err(libc::ENOENT);
-                }
+                };
                 epoll.ready.retain(|&f| f != fd);
-                self.socket_mut(fd)?.watchers.retain(|&e| e != epfd);
+                let socket = self.socket_mut(fd)?;
+                socket.watchers.retain(|&e| e != epfd);
+                socket.edge_watchers -= usize::from(old.events & EPOLLET != 0);
             }
             _ => return Err(libc::EINVAL),
         }
@@ -2670,24 +2722,25 @@ impl Owner {
     /// The ready registrations of `epfd`, at most `max`: each listed one
     /// polled again, dropped if it is not ready.
     fn collect(&mut self, epfd: Fd, out: &mut Vec<(u32, u64)>, max: usize) {
-        let pending = self.epoll_mut(epfd).map_or(0, |e| e.ready.len());
-        for _ in 0..pending {
+        let Ok(epoll) = self.epoll_mut(epfd) else {
+            return;
+        };
+        if epoll.ready.is_empty() {
+            return;
+        }
+        // Out of the table while its listed sockets are polled: one lookup
+        // each.
+        let mut epoll = std::mem::take(epoll);
+        for _ in 0..epoll.ready.len() {
             if out.len() == max {
                 break;
             }
-            let epoll = self.epoll_mut(epfd).expect("epoll");
             let Some(fd) = epoll.ready.pop_front() else {
                 break;
             };
             // Close and EPOLL_CTL_DEL take a descriptor off the lists it is
             // on: a listed one is a registered socket.
-            let Ok(
-                [
-                    Some(Descriptor::Epoll(epoll)),
-                    Some(Descriptor::Socket(socket)),
-                ],
-            ) = self.descriptors.get_disjoint_mut([epfd, fd])
-            else {
+            let Some(Some(Descriptor::Socket(socket))) = self.descriptors.get_mut(fd) else {
                 unreachable!("epoll {epfd} lists descriptor {fd}, which is no socket");
             };
             let Some(registration) = epoll.registration(fd) else {
@@ -2716,27 +2769,14 @@ impl Owner {
             // Otherwise not listed: the poll (or a draining read) armed what
             // it waits for, and its next event lists it.
         }
+        self.descriptors[epfd] = Some(Descriptor::Epoll(epoll));
     }
 
-    /// Whether only level-triggered registrations watch socket `fd` and the
-    /// owner has no probe: whether its arrivals' Readables and its reads'
+    /// Whether only level-triggered registrations watch `socket` and the
+    /// owner has no probe (`no_probe`): whether its arrivals' Readables and its reads'
     /// own may be taken for each other.
-    fn level_only(&self, fd: Fd) -> bool {
-        let Some(Some(Descriptor::Socket(socket))) = self.descriptors.get(fd) else {
-            return false;
-        };
-        self.probe.is_none()
-            && socket
-                .watchers
-                .iter()
-                .all(|&epfd| match &self.descriptors[epfd] {
-                    Some(Descriptor::Epoll(epoll)) => epoll
-                        .registrations
-                        .get(fd)
-                        .and_then(Option::as_ref)
-                        .is_none_or(|r| r.events & EPOLLET == 0),
-                    _ => unreachable!("socket {fd} is watched by {epfd}, which is no epoll"),
-                })
+    fn level_only(socket: &Socket, no_probe: bool) -> bool {
+        no_probe && socket.edge_watchers == 0
     }
 
     /// What a registration wanting `events` of `socket` reports, if the
