@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -105,11 +106,12 @@ int *stack_worker_errno_location(void) { return NULL; }
 int stack_worker_set_affinity(int cpu) { (void)cpu; return -ENOTSUP; }
 /* Owners busy-poll their own lcore: the next stack call makes progress, and
  * usleep(1) costs ~55 us. The controller shares the main lcore's CPU with
- * its owner, so it gives the CPU up. */
+ * its owner, so it gives the CPU up: sched_yield, not usleep(1), which
+ * sleeps ~55 us (timer slack). */
 void stack_worker_yield(void)
 {
     if (current) rte_pause();
-    else usleep(1);
+    else sched_yield();
 }
 void stack_worker_ready(struct stack_worker *w)
 {

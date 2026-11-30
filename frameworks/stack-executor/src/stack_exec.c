@@ -190,8 +190,7 @@ void stack_worker_yield(void)
     if (stack_exec_backend_in_runtime()) { thread_yield(); return; }
 #elif defined(USE_IX) || defined(USE_TAS) || defined(USE_VPP) || defined(USE_NTCP)
     /* Busy-poll owners: the next stack call makes progress, and usleep(1)
-     * costs ~55 us. mTCP keeps sleeping: its network thread shares the
-     * owner's core. */
+     * costs ~55 us. */
     if (current) {
 #if defined(__x86_64__) || defined(__i386__)
         __builtin_ia32_pause();
@@ -202,6 +201,10 @@ void stack_worker_yield(void)
 #endif
         return;
     }
+#elif defined(USE_MTCP)
+    /* mTCP's network thread shares the owner's core: hand it the CPU.
+     * sched_yield, not usleep(1), which sleeps ~55 us (timer slack). */
+    if (current) { sched_yield(); return; }
 #endif
     usleep(1);
 }
