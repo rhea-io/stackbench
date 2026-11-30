@@ -70,7 +70,8 @@
 //!                                   "17+": 0},
 //!                               "run_ns": 0,
 //!                               "connections": {"open": 0, "nagle": 0,
-//!                                               "listed": [...]}},
+//!                                               "listed": [...]},
+//!                               "tx": {"zero_copy": true, "external": 0}},
 //!               "snapshot": null | {"token": "...", "counters": {...},
 //!                                   "refusals": {...}, "shim": {...}}},
 //!  ...]}
@@ -194,6 +195,10 @@
 //! or {"error": "..."} where ntcp refused to read it (InvalidHandle: the
 //! shim lists a connection ntcp no longer has, which the harness fails). It
 //! is no count.
+//! "tx", on an owner of a DPDK queue alone, is that queue's TX when the
+//! counts were taken (engine.rs TxExternal): "zero_copy", whether it sends
+//! payload by extbuf (ntcp-io-dpdk's zero_copy_error is none), and
+//! "external", the packets it sent so (ntcp's count, only growing).
 //!
 //! "socket_buffers" is how SO_SNDBUF and SO_RCVBUF are taken (owner.rs
 //! SocketBuffers): Linux's net.core.rmem_max and wmem_max, which a request

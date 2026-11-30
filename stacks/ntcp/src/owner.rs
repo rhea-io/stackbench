@@ -985,6 +985,9 @@ fn shim_status(
     if let Some(probe) = probe {
         value["residence"] = probe;
     }
+    if let Some(tx) = net.tx_external() {
+        value["tx"] = serde_json::json!({"zero_copy": tx.zero_copy, "external": tx.packets});
+    }
     value
 }
 

@@ -44,12 +44,14 @@ pub struct RxTimestamps {
     pub queue_enabled: Option<bool>,
 }
 
-/// A DPDK queue's packets sent by extbuf (HostedQueue::tx_external).
+/// A DPDK queue's packets sent by extbuf (HostedQueue::tx_external), and
+/// whether it sends so (HostedQueue::zero_copy_error is none).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TxExternal {
     pub port: u16,
     pub queue: u16,
     pub packets: u64,
+    pub zero_copy: bool,
 }
 
 pub trait Engine {
@@ -365,6 +367,7 @@ impl Backend for ntcp_io_dpdk::HostedQueue {
             port: self.port_id(),
             queue: self.queue(),
             packets: ntcp_io_dpdk::HostedQueue::tx_external(self),
+            zero_copy: self.zero_copy_error().is_none(),
         })
     }
 }
