@@ -79,11 +79,12 @@
 //! for the tick it gives ntcp (`Owner::now`), never one taken before: a
 //! push's tick is no older than the write it sends, as ntcp's RTT samples,
 //! RACK and timers take it for the segments' send time. An epoll_wait reads
-//! it only for each pass's drive: the first drive's tick is the base of its
-//! timeout (which so starts no earlier than the call) and of its wait_ns,
-//! and each pass's tells whether the timeout passed and, for the pass that
-//! finds events, ends the wait: one read per pass, as Linux's busy poll
-//! reads the time once per iteration. A backend with a descriptor reads it
+//! it only for each pass's drives (one, more while the receive ring holds a
+//! backlog: SERVICE_RECEIVE_BUDGET): the first drive's tick is the base of
+//! its timeout (which so starts no earlier than the call) and of its
+//! wait_ns, and each pass's last tells whether the timeout passed and, for
+//! the pass that finds events, ends the wait: one read per drive, as
+//! Linux's busy poll reads the time once per iteration. A backend with a descriptor reads it
 //! again before it sleeps, for how long.
 //!
 //! Tables. Descriptors are indices of one table, as Linux's fd array; ntcp's
@@ -133,6 +134,17 @@ use std::os::fd::{AsRawFd, OwnedFd};
 
 /// Work per category in one drive of epoll_wait, sync and blocking calls.
 const WORK_BUDGET: WorkBudget = WorkBudget::new(64, 64, 64, 64);
+
+/// The frames one service (`Owner::service`) receives before it hands the
+/// events to the caller, as Linux's net_rx_action polls NAPI until
+/// netdev_budget (300) is spent: drives of WORK_BUDGET.receive frames,
+/// again while the last received its whole budget (ntcp then reports more
+/// work), so the last may pass it (five drives, 320 frames). A backlog so
+/// moves from the NIC's RX ring into the connections' receive queues,
+/// which TCP's window bounds, instead of overflowing the ring while the
+/// caller runs. ntcp's per-call RX burst (ntcp-io-dpdk RX_BURST_LEN) and
+/// ring sizes stay its own.
+const SERVICE_RECEIVE_BUDGET: usize = 300;
 
 /// Work per drive of a flush: transmit only; input and timers wait for the
 /// next epoll_wait or sync.
@@ -1325,23 +1337,38 @@ impl Owner {
         self.push(id);
     }
 
-    /// One full drive and the events it raised; whether events remain.
+    /// Full drives, again while the last received its whole budget and
+    /// reports more work, until SERVICE_RECEIVE_BUDGET frames are in, and
+    /// the events they raised; the last drive's report, and whether events
+    /// remain.
     fn service(&mut self) -> (Option<DriveReport>, bool) {
         // The Readables of reads that left something to read, before an
         // arrival the drive receives joins them.
         if self.read_left {
             self.drain();
         }
-        self.shim.drives_service += 1;
-        let report = self.drive(WORK_BUDGET);
-        if let Some(r) = report {
+        let mut received = 0;
+        let report = loop {
+            self.shim.drives_service += 1;
+            let report = self.drive(WORK_BUDGET);
+            let Some(r) = report else {
+                break report;
+            };
             self.shim.received_per_drive[usize::from(RECEIVE_BUCKET[r.received])] += 1;
             self.shim.transmitted_per_service_drive[transmit_bucket(r.transmitted)] += 1;
-        }
+            received += r.received;
+            if r.received < WORK_BUDGET.receive
+                || !r.more_work
+                || received >= SERVICE_RECEIVE_BUDGET
+            {
+                break report;
+            }
+        };
         // ntcp tells, as the drive returns, whether drain_events has anything
-        // (DriveReport::events_pending): with nothing pending a drain made
-        // before any other call on the Network hands out nothing. Between the
-        // drive and here only the snapshot watch's counters() (a read) runs,
+        // (DriveReport::events_pending, the state of its queues, so the last
+        // drive's tells the earlier drives' events too): with nothing pending
+        // a drain made before any other call on the Network hands out
+        // nothing. Between the drives and here only the snapshot watch's counters() (a read) runs,
         // and the probe: the residence diagnostic drains timestamps, which can
         // queue events, so with a probe the drain always runs. A drive that
         // failed reports nothing: its events (NetworkStopped among them) are
@@ -2756,8 +2783,8 @@ impl Owner {
         let mut deadline = None;
         loop {
             let (report, more) = self.service();
-            // The tick the pass's drive read and gave ntcp (neither drain nor
-            // collect reads the clock): the pass's one read.
+            // The tick the pass's last drive read and gave ntcp (neither
+            // drain nor collect reads the clock).
             let tick = self.last_tick;
             let first = *first.get_or_insert_with(|| {
                 deadline = u64::try_from(timeout_ms)
@@ -2991,9 +3018,13 @@ mod tests {
             let Some(pending) = drives.pending else {
                 return Err(drives.error.map_or(Error::Stopped, |error| error()));
             };
+            let received = self.arrivals.pop_front().unwrap_or(0);
             Ok(DriveReport {
-                received: self.arrivals.pop_front().unwrap_or(0),
+                received,
                 events_pending: pending,
+                // As ntcp's (driver.rs:1129 at 98d747ed): a drive that
+                // received its whole budget reports more work.
+                more_work: received == budget.receive,
                 ..Default::default()
             })
         }
@@ -3798,14 +3829,17 @@ mod tests {
     #[test]
     fn full_drives_are_counted_by_the_frames_they_received() {
         let (mut owner, drives) = busy(2, &[0, 1, 3, 64, 5, 0, 32, 31, 8]);
+        // The fourth sync's drive receives its whole budget and drives
+        // again (5): ten drives, the ninth sync's the tenth, which receives
+        // nothing.
         for _ in 0..9 {
             assert_eq!(owner.sync(), Ok(0));
         }
         let shim = owner.shim();
-        assert_eq!(shim.received_per_drive, [2, 1, 1, 1, 1, 1, 2], "{shim:?}");
+        assert_eq!(shim.received_per_drive, [3, 1, 1, 1, 1, 1, 2], "{shim:?}");
         assert_eq!(
             (shim.drives_service, shim.polls_empty()),
-            (9, 2),
+            (10, 3),
             "{shim:?}"
         );
         // Drives with the flush budget receive nothing and count in no
@@ -3827,6 +3861,29 @@ mod tests {
     fn a_drive_that_received_more_than_its_budget_is_refused_loudly() {
         let (mut owner, _) = busy(2, &[WORK_BUDGET.receive + 1]);
         let _ = owner.sync();
+    }
+
+    #[test]
+    fn a_wait_drives_again_while_the_ring_fills_the_budget_up_to_the_service_budget() {
+        let full = WORK_BUDGET.receive;
+        let (mut owner, drives) = busy(2, &[full, full, full, full, full, full, 3]);
+        let epfd = owner.epoll_create().unwrap();
+        // The first wait's drives receive their whole budget each, until
+        // the fifth brings the service to 320 frames, past 300: five drives,
+        // and the sixth full ring waits for the next wait.
+        assert!(owner.epoll_wait(epfd, 8, 0).unwrap().is_empty());
+        assert_eq!(5 * full, 320);
+        assert_eq!(drives.borrow().full, 5);
+        // The next wait drains the sixth and stops at the seventh, which
+        // received less than its budget (no more work).
+        assert!(owner.epoll_wait(epfd, 8, 0).unwrap().is_empty());
+        assert_eq!(drives.borrow().full, 7);
+        // An empty ring: one drive.
+        assert!(owner.epoll_wait(epfd, 8, 0).unwrap().is_empty());
+        assert_eq!(drives.borrow().full, 8);
+        let shim = owner.shim();
+        assert_eq!(shim.received_per_drive, [1, 0, 1, 0, 0, 0, 6], "{shim:?}");
+        assert_eq!((shim.drives_service, shim.empty_epoll_waits), (8, 3));
     }
 
     #[test]
