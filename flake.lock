@@ -156,6 +156,23 @@
         "type": "github"
       }
     },
+    "ntcp-vipv4": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796025142,
+        "narHash": "sha256-ELanAI3ntfMeisaBh/3EZ56qyZRuK3sqVqJjssNnrcU=",
+        "owner": "minhuw",
+        "repo": "ntcp",
+        "rev": "7eb024e96e1880becbbffe52106dd493be38d117",
+        "type": "github"
+      },
+      "original": {
+        "owner": "minhuw",
+        "repo": "ntcp",
+        "rev": "7eb024e96e1880becbbffe52106dd493be38d117",
+        "type": "github"
+      }
+    },
     "packetdrill": {
       "flake": false,
       "locked": {
@@ -227,6 +244,7 @@
         "ntcp-layout": "ntcp-layout",
         "ntcp-rack": "ntcp-rack",
         "ntcp-sendcap": "ntcp-sendcap",
+        "ntcp-vipv4": "ntcp-vipv4",
         "pyproject-build-systems": "pyproject-build-systems",
         "pyproject-nix": "pyproject-nix",
         "uv2nix": "uv2nix",

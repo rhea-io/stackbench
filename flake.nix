@@ -15,6 +15,9 @@
     # ntcp 240020d5 (branch r650/send-capacity, not master), on top of the pinned rev:
     # mark send-ring charge changes at PUSH and EOR splits.
     ntcp-sendcap = { url = "github:minhuw/ntcp/240020d51d2986619aab14108204d2851a041c59"; flake = false; };
+    # ntcp 7eb024e9 (branch r650/verified-ipv4, not master), on top of the pinned rev:
+    # skip the pseudoheader read for verified IPv4 prediction.
+    ntcp-vipv4 = { url = "github:minhuw/ntcp/7eb024e96e1880becbbffe52106dd493be38d117"; flake = false; };
 
     # Python packaging
     pyproject-nix = {
@@ -41,7 +44,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, flake-utils, ntcp, ntcp-rack, ntcp-layout, ntcp-sendcap, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
+  outputs = { self, nixpkgs, flake-utils, ntcp, ntcp-rack, ntcp-layout, ntcp-sendcap, ntcp-vipv4, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
@@ -159,6 +162,7 @@
               rack.src = ntcp-rack;
               layout.src = ntcp-layout;
               sendcap.src = ntcp-sendcap;
+              vipv4.src = ntcp-vipv4;
             };
             ntcpAt = { src }:
               let
