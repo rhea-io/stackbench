@@ -6,15 +6,12 @@
     flake-utils.url = "github:numtide/flake-utils";
 
     # ntcp's source, Rust toolchain and DPDK recipe, with ntcp's own nixpkgs.
-    ntcp.url = "github:minhuw/ntcp/89d5133092a194b3e9072362246d99d2e8b24e2b";
+    ntcp.url = "github:minhuw/ntcp/a87c588f26b0dd4295f985b7f361468aa6e6be0f";
     # Other ntcp revs' sources, for benchmarks-ntcpfix-<arm> alone (flake.nix ntcpArms):
     # ntcp 46689566, an ancestor of the pinned rev.
     ntcp-rack = { url = "github:minhuw/ntcp/4668956615bbd87968e221169872ae2887f3f7ce"; flake = false; };
     # ntcp 9248ff42, on top of rack: the in-order segment path's field layout.
     ntcp-layout = { url = "github:minhuw/ntcp/9248ff420570734d5021537a6a24364be1a608b7"; flake = false; };
-    # ntcp a87c588f, on top of the pinned rev: live-slot reuse on input, the SACK
-    # scoreboard's in-order-ACK fields on one line, neighbor confirmation at output lookup.
-    ntcp-a87c = { url = "github:minhuw/ntcp/a87c588f26b0dd4295f985b7f361468aa6e6be0f"; flake = false; };
 
     # Python packaging
     pyproject-nix = {
@@ -41,7 +38,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, flake-utils, ntcp, ntcp-rack, ntcp-layout, ntcp-a87c, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
+  outputs = { self, nixpkgs, flake-utils, ntcp, ntcp-rack, ntcp-layout, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
@@ -158,7 +155,6 @@
             ntcpArms = {
               rack.src = ntcp-rack;
               layout.src = ntcp-layout;
-              a87c.src = ntcp-a87c;
             };
             ntcpAt = { src }:
               let

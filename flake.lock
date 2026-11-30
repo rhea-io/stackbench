@@ -91,23 +91,6 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1796004013,
-        "narHash": "sha256-tqKm/gbw+JxCC+4JYVCANpBUCfBzK3L4v3aJpxvRG40=",
-        "owner": "minhuw",
-        "repo": "ntcp",
-        "rev": "89d5133092a194b3e9072362246d99d2e8b24e2b",
-        "type": "github"
-      },
-      "original": {
-        "owner": "minhuw",
-        "repo": "ntcp",
-        "rev": "89d5133092a194b3e9072362246d99d2e8b24e2b",
-        "type": "github"
-      }
-    },
-    "ntcp-a87c": {
-      "flake": false,
-      "locked": {
         "lastModified": 1796010133,
         "narHash": "sha256-dvLfkApaaBxSybFrL85Fl5Tz4wVJqj1/nOTPJdvQ1Dw=",
         "owner": "minhuw",
@@ -224,7 +207,6 @@
         "flake-utils": "flake-utils",
         "nixpkgs": "nixpkgs",
         "ntcp": "ntcp",
-        "ntcp-a87c": "ntcp-a87c",
         "ntcp-layout": "ntcp-layout",
         "ntcp-rack": "ntcp-rack",
         "pyproject-build-systems": "pyproject-build-systems",
