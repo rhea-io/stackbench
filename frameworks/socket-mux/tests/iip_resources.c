@@ -867,6 +867,63 @@ static void send_budget(void)
     free(w);
 }
 
+/* Simulated RX ring: each poll takes at most one ETH_RX_BATCH burst from it. */
+static bool poll_simulated;
+static unsigned poll_backlog, poll_calls;
+static uint64_t selftest_poll(struct iip_dpdk_engine *engine, uint32_t *next_us)
+{
+    uint64_t real = (iip_dpdk_poll)(engine, next_us);
+    if (!poll_simulated) return real;
+    assert(!real); /* --no-pci: no port to poll */
+    unsigned burst = poll_backlog < ETH_RX_BATCH ? poll_backlog : ETH_RX_BATCH;
+    poll_backlog -= burst;
+    poll_calls++;
+    return burst;
+}
+static void sync_drain(unsigned backlog, unsigned calls, unsigned left)
+{
+    poll_backlog = backlog;
+    poll_calls = 0;
+    assert(!mux_sync());
+    assert(poll_calls == calls && poll_backlog == left);
+}
+static void sync_rx_budget(void)
+{
+    /* One sync drains whole bursts up to the budget, not one burst per call. */
+    struct workspace *w = calloc(1, sizeof(*w));
+    struct io_opaque io = {0};
+    assert(!current && w);
+    current = calloc(1, sizeof(*current));
+    assert(current);
+    current->blocked_head = -1;
+    current->reserve_head = HANDLE_COUNT;
+    for (int i = 0; i < SLOT_COUNT; ++i) current->slots[i].next_free = i + 1;
+    current->slots[HANDLE_COUNT - 1].next_free = current->slots[SLOT_COUNT - 1].next_free = -1;
+    current->engine.workspace = w;
+    current->engine.lcore_id = rte_lcore_id();
+    current->engine.opaque[0] = &io;
+    poll_simulated = true;
+    sync_drain(0, 1, 0);
+    sync_drain(ETH_RX_BATCH - 1, 1, 0);
+    sync_drain(ETH_RX_BATCH + 8, 2, 0);
+    sync_drain(2 * ETH_RX_BATCH, 3, 0); /* the third poll finds the ring empty */
+    const unsigned polls = (SYNC_RX_BUDGET + ETH_RX_BATCH - 1) / ETH_RX_BATCH;
+    sync_drain(1024, polls, 1024 - polls * ETH_RX_BATCH);
+    /* The application's wait drives the same drain. */
+    int ep = mux_epoll_create(1);
+    assert(ep >= 0);
+    EPOLL_EVENT_TYPE event;
+    poll_backlog = 1024;
+    poll_calls = 0;
+    assert(mux_epoll_wait(ep, &event, 1, 0) == 0);
+    assert(poll_calls == polls && poll_backlog == 1024 - polls * ETH_RX_BATCH);
+    assert(!mux_close(ep));
+    poll_simulated = false;
+    free(current);
+    current = NULL;
+    free(w);
+}
+
 int main(int argc, char **argv)
 {
     assert(rte_eal_init(argc, argv) >= 0);
@@ -874,6 +931,7 @@ int main(int argc, char **argv)
                                             RTE_MBUF_DEFAULT_BUF_SIZE, SOCKET_ID_ANY);
     assert(pktmbuf_pool[0]);
     send_budget();
+    sync_rx_budget();
     current = calloc(1, sizeof(*current));
     assert(current);
     current->blocked_head = -1;

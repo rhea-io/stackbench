@@ -49,6 +49,10 @@ static void __app_exit(void *opaque);
 #define IIP_DPDK_APP_MBUFS RX_HOLD_MBUFS
 #include <iip-dpdk/main.c>
 #pragma GCC diagnostic pop
+#ifdef SOCKET_IIP_SELFTEST
+static uint64_t selftest_poll(struct iip_dpdk_engine *engine, uint32_t *next_us);
+#define iip_dpdk_poll(engine, next_us) selftest_poll(engine, next_us)
+#endif
 
 #define HANDLE_COUNT 32768
 /* Emergency slots keep rejected handshakes owned until native close completes. */
@@ -62,6 +66,15 @@ static void __app_exit(void *opaque);
 #define TX_CONTROL_CONNS (NUM_NETSTACK_TCP_CONN < 512 ? NUM_NETSTACK_TCP_CONN : 512)
 #define TX_PB_RESERVE ((NUM_NETSTACK_PB + 3 * TX_CONTROL_CONNS + ETH_RX_BATCH) / 2)
 #define TX_CHUNK 512 /* below minimum native MSS minus timestamp options */
+/* The frames one sync moves from the NIC's RX ring into connections before
+ * the caller runs, as Linux's net_rx_action polls NAPI until netdev_budget
+ * (300) is spent: polls of one ETH_RX_BATCH burst per port, again while the
+ * last received a whole burst, so the last may pass it (ten polls, 320
+ * frames on one port). A backlog so moves into the connections' receive
+ * queues, which TCP's window bounds, instead of overflowing the ring while
+ * the caller runs or waits for TX capacity. Ring and burst sizes stay
+ * iip-dpdk's own. */
+#define SYNC_RX_BUDGET 300
 enum slot_kind { FREE, SOCKET, LISTENER, CONNECTION, EPOLL, CLOSING };
 struct rx_packet {
     struct rx_packet *next;
@@ -380,7 +393,11 @@ int mux_sync(void)
 {
     if (!current) return fail(EPERM);
     uint32_t next;
-    iip_dpdk_poll(&current->engine, &next);
+    uint64_t received = 0, burst;
+    do {
+        burst = iip_dpdk_poll(&current->engine, &next);
+        received += burst;
+    } while (burst >= ETH_RX_BATCH && received < SYNC_RX_BUDGET);
     /* Only resource-blocked sockets, never the full slot array. */
     for (int fd = current->blocked_head, next_fd; fd >= 0; fd = next_fd) {
         struct slot *s = &current->slots[fd];
