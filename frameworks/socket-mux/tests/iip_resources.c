@@ -279,6 +279,90 @@ static void peek_receive(struct rte_mbuf *template)
     free(w);
 }
 
+/* One RX packet as the native engine hands it over; tail chains a second segment. */
+static struct rte_mbuf *rx_segment(struct rte_mbuf *template, const char *payload, const char *tail)
+{
+    void *opaque = current->engine.opaque; /* Native PB_* macros use this name. */
+    (void)opaque;
+    size_t n = strlen(payload), t = tail ? strlen(tail) : 0;
+    struct rte_mbuf *m = rte_pktmbuf_alloc(pktmbuf_pool[0]);
+    assert(m);
+    uint8_t *data = (void *)rte_pktmbuf_append(m, 54 + n);
+    assert(data);
+    memcpy(data, rte_pktmbuf_mtod(template, void *), 54);
+    PB_IP4(data)->len_be = htons(40 + n + t);
+    memcpy(data + 54, payload, n);
+    if (tail) {
+        struct rte_mbuf *segment = rte_pktmbuf_alloc(pktmbuf_pool[0]);
+        assert(segment);
+        void *bytes = rte_pktmbuf_append(segment, t);
+        assert(bytes);
+        memcpy(bytes, tail, t);
+        assert(!rte_pktmbuf_chain(m, segment));
+    }
+    return m;
+}
+
+/* Unread RX clones pin at most RX_HOLD_MBUFS per owner; past it payload is
+ * copied and pins none, so a stalled reader cannot drain the shared pool. */
+static void rx_hold_budget(struct rte_mbuf *template)
+{
+    void *opaque = current->engine.opaque;
+    struct workspace *w = calloc(1, sizeof(*w));
+    struct iip_tcp_conn conn;
+    assert(w);
+    current->engine.workspace = w;
+    current->engine.lcore_id = rte_lcore_id();
+    init_conn(w, &conn, __IIP_TCP_STATE_ESTABLISHED, 12348);
+    int fd = allocate(CONNECTION), ep = mux_epoll_create1(0);
+    assert(fd >= 0 && ep >= 0);
+    struct slot *s = lookup(fd);
+    s->conn = &conn;
+    s->io = ((void **)opaque)[0];
+    struct epoll_event event = {.events = EPOLLIN, .data.fd = fd};
+    assert(!mux_epoll_ctl(ep, EPOLL_CTL_ADD, fd, &event));
+    unsigned pool = rte_mempool_avail_count(pktmbuf_pool[0]);
+    assert(!current->rx_held);
+    /* Other unread clones of this owner leave room for exactly one more. */
+    current->rx_held = RX_HOLD_MBUFS - 2;
+    struct rte_mbuf *cloned = rx_segment(template, "abc", NULL);
+    ++conn.rx_buf_cnt.used;
+    iip_ops_tcp_payload(w, &conn, cloned, s, 0, 0, opaque);
+    assert(s->rx_tail && s->rx_tail->mbuf && current->rx_held == RX_HOLD_MBUFS);
+    assert(rte_mbuf_refcnt_read(cloned) == 2 && rte_mempool_avail_count(pktmbuf_pool[0]) == pool - 2);
+    /* At the budget: a two-segment packet is copied across its chain. */
+    struct rte_mbuf *copied = rx_segment(template, "defg", "hij");
+    ++conn.rx_buf_cnt.used;
+    iip_ops_tcp_payload(w, &conn, copied, s, 0, 0, opaque);
+    assert(s->rx_tail != s->rx_head && !s->rx_tail->mbuf && !s->error && !s->shut);
+    assert(s->rx_tail->offset == 0 && s->rx_tail->length == 7 && current->rx_held == RX_HOLD_MBUFS);
+    assert(rte_mbuf_refcnt_read(copied) == 1 && rte_mbuf_refcnt_read(copied->next) == 1);
+    assert(rte_mempool_avail_count(pktmbuf_pool[0]) == pool - 4);
+    rte_pktmbuf_free(copied); /* The copy no longer refers to the packet. */
+    assert(rte_mempool_avail_count(pktmbuf_pool[0]) == pool - 2 && conn.rx_buf_cnt.used == 2);
+    check_peek(fd, ep, "abcdefghij", 16, 0);
+    char buf[16];
+    assert(mux_recv(fd, buf, 5, MSG_DONTWAIT) == 5 && !memcmp(buf, "abcde", 5));
+    assert(current->rx_held == RX_HOLD_MBUFS - 2 && conn.rx_buf_cnt.used == 1);
+    assert(rte_mbuf_refcnt_read(cloned) == 1 && s->rx_head == s->rx_tail && s->rx_head->offset == 2);
+    check_peek(fd, ep, "fghij", 16, 0);
+    assert(mux_recv(fd, buf, sizeof(buf), MSG_DONTWAIT) == 5 && !memcmp(buf, "fghij", 5));
+    assert(!s->rx_head && !s->rx_tail && !conn.rx_buf_cnt.used);
+    /* Below the budget again: clone, and discard on close returns the credit. */
+    ++conn.rx_buf_cnt.used;
+    iip_ops_tcp_payload(w, &conn, cloned, s, 0, 0, opaque);
+    assert(s->rx_head && s->rx_head->mbuf && current->rx_held == RX_HOLD_MBUFS);
+    discard_rx(s);
+    assert(!s->rx_head && !conn.rx_buf_cnt.used && current->rx_held == RX_HOLD_MBUFS - 2);
+    rte_pktmbuf_free(cloned);
+    assert(rte_mempool_avail_count(pktmbuf_pool[0]) == pool);
+    current->rx_held = 0;
+    s->conn = NULL;
+    assert(!mux_close(fd) && !mux_close(ep));
+    current->engine.workspace = NULL;
+    free(w);
+}
+
 static void admission(struct rte_mbuf *m, uint8_t state)
 {
     struct workspace *w = calloc(1, sizeof(*w));
@@ -826,6 +910,7 @@ int main(int argc, char **argv)
     admission(m, __IIP_TCP_STATE_ESTABLISHED);
     admission(m, __IIP_TCP_STATE_SYN_RECVD);
     peek_receive(m);
+    rx_hold_budget(m);
     clone_failure(m);
     queued_abort(m, listener, false);
     queued_abort(m, listener, true);

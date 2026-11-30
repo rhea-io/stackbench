@@ -42,6 +42,11 @@ static void *__app_thread_init(void *workspace, uint16_t core, void *opaque);
 static void __app_loop(void *, uint8_t [], uint32_t, uint32_t *, void *);
 static uint8_t __app_should_stop(void *opaque);
 static void __app_exit(void *opaque);
+/* Unread RX payload pins at most this many mbufs per owner (a clone and its
+ * RX buffer per segment); past it payload is copied. The DPDK glue adds it to
+ * the pool, so a reader that falls behind cannot starve native TX clones. */
+#define RX_HOLD_MBUFS 1024
+#define IIP_DPDK_APP_MBUFS RX_HOLD_MBUFS
 #include <iip-dpdk/main.c>
 #pragma GCC diagnostic pop
 
@@ -60,8 +65,9 @@ static void __app_exit(void *opaque);
 enum slot_kind { FREE, SOCKET, LISTENER, CONNECTION, EPOLL, CLOSING };
 struct rx_packet {
     struct rx_packet *next;
-    struct rte_mbuf *mbuf;
+    struct rte_mbuf *mbuf; /* NULL: the payload was copied into data */
     uint32_t offset, length;
+    char data[];
 };
 struct slot {
     enum slot_kind kind;
@@ -86,6 +92,7 @@ struct owner {
     /* Direct owner-local port lookup, not a process-global descriptor map. */
     uint16_t bound_ports[UINT16_MAX + 1U];
     int free_head, reserve_head, blocked_head;
+    unsigned rx_held; /* mbufs pinned by unread RX clones, <= RX_HOLD_MBUFS */
     bool stopping;
 #ifdef MUX_LATENCY_TRACE
     struct mux_trace_worker *trace;
@@ -214,14 +221,27 @@ static void release(struct slot *s)
     *head = number(s);
 }
 static void use_io(struct slot *s) { current->engine.opaque[0] = s->io; }
+static unsigned rx_pinned(const struct rx_packet *p) { return p->mbuf ? 2u * p->mbuf->nb_segs : 0; }
+static void rx_free(struct rx_packet *p)
+{
+    if (p->mbuf) {
+        assert(current->rx_held >= rx_pinned(p));
+        current->rx_held -= rx_pinned(p);
+        rte_pktmbuf_free(p->mbuf);
+    }
+    free(p);
+}
+static const void *rx_read(const struct rx_packet *p, size_t n, void *buf)
+{
+    return p->mbuf ? rte_pktmbuf_read(p->mbuf, p->offset, n, buf) : p->data + p->offset;
+}
 static void discard_rx(struct slot *s)
 {
     while (s->rx_head) {
         struct rx_packet *p = s->rx_head;
         s->rx_head = p->next;
         if (s->conn) iip_tcp_rxbuf_consumed(current->engine.workspace, s->conn, 1, current->engine.opaque);
-        rte_pktmbuf_free(p->mbuf);
-        free(p);
+        rx_free(p);
     }
     s->rx_tail = NULL;
 }
@@ -296,18 +316,21 @@ static void iip_ops_tcp_payload(void *mem, void *handle, void *m, void *tcp_opaq
     uint8_t *data = iip_ops_pkt_get_data(m, opaque);
     uint32_t length = PB_TCP_PAYLOAD_LEN(data) - head - tail;
     if (!length) { iip_tcp_rxbuf_consumed(mem, handle, 1, opaque); return; }
-    struct rx_packet *p = malloc(sizeof(*p));
-    struct rte_mbuf *clone = p ? iip_ops_pkt_clone(m, opaque) : NULL;
-    if (!clone) {
+    uint32_t offset = (uint8_t *)PB_TCP_PAYLOAD(data) - data + head;
+    bool zero_copy = current->rx_held + 2u * ((struct rte_mbuf *)m)->nb_segs <= RX_HOLD_MBUFS;
+    struct rx_packet *p = malloc(sizeof(*p) + (zero_copy ? 0 : length));
+    struct rte_mbuf *clone = p && zero_copy ? iip_ops_pkt_clone(m, opaque) : NULL;
+    const void *copied = p && !zero_copy ? rte_pktmbuf_read(m, offset, length, p->data) : NULL;
+    if (!clone && !copied) {
+        s->error = p && !zero_copy ? EIO : ENOBUFS;
         free(p);
-        s->error = ENOBUFS;
         s->shut = true; /* Terminal intent survives clear-on-read SO_ERROR. */
         iip_tcp_rxbuf_consumed(mem, handle, 1, opaque);
         close_native(s);
     } else {
-        *p = (struct rx_packet){ .mbuf = clone,
-            .offset = (uint8_t *)PB_TCP_PAYLOAD(data) - data + head,
-            .length = length };
+        if (copied && copied != p->data) memcpy(p->data, copied, length);
+        *p = (struct rx_packet){ .mbuf = clone, .offset = clone ? offset : 0, .length = length };
+        current->rx_held += rx_pinned(p);
         if (s->rx_tail) s->rx_tail->next = p;
         else s->rx_head = p;
         s->rx_tail = p;
@@ -730,7 +753,7 @@ peek_recv(struct slot *s, void *buf, size_t len, int flags)
     size_t done = 0;
     for (const struct rx_packet *p = s->rx_head; p && done < len; p = p->next) {
         size_t n = p->length < len - done ? p->length : len - done;
-        const void *data = rte_pktmbuf_read(p->mbuf, p->offset, n, (char *)buf + done);
+        const void *data = rx_read(p, n, (char *)buf + done);
         if (!data) return done ? (ssize_t)done : fail(EIO);
         if (data != (char *)buf + done) memcpy((char *)buf + done, data, n);
         done += n;
@@ -761,7 +784,7 @@ ssize_t mux_recv(int fd, void *buf, size_t len, int flags)
     while (s->rx_head && done < len) {
         struct rx_packet *p = s->rx_head;
         size_t n = p->length < len - done ? p->length : len - done;
-        const void *data = rte_pktmbuf_read(p->mbuf, p->offset, n, (char *)buf + done);
+        const void *data = rx_read(p, n, (char *)buf + done);
         if (!data) {
 #ifdef MUX_LATENCY_TRACE
             if (current->trace && !current->trace_suppress && done > 0)
@@ -775,7 +798,7 @@ ssize_t mux_recv(int fd, void *buf, size_t len, int flags)
             s->rx_head = p->next;
             if (!s->rx_head) s->rx_tail = NULL;
             if (s->conn) iip_tcp_rxbuf_consumed(current->engine.workspace, s->conn, 1, current->engine.opaque);
-            rte_pktmbuf_free(p->mbuf); free(p);
+            rx_free(p);
         }
     }
     ready(s);
