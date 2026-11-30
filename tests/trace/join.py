@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import argparse
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 import json
 import math
@@ -1757,28 +1757,31 @@ def build_idle_intervals(idle_edges: list[IdleEdgeRec]) -> tuple[
 
 def count_packet_claims(
     pkts: list[PktRec],
-    claimed: set[int],
+    claimed: Counter[int],
     end_offsets: dict[tuple[int, int, int], list[int]],
     isn_4t: dict[tuple[int, int, int, int], tuple[int, int]],
     isn_3t: dict[tuple[int, int, int], tuple[int, int]],
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
     """The data segments (4-tuple, sequence number and length: a retransmission, or a second kernel record of
-    one segment, counts once) that matched requests took as their RX or TX packet (`claimed` holds the ids of
-    those records), and the segments none took that hold a request record's end byte: the stream offsets
-    `end_offsets` lists per (client IP, client port, server port), sorted, which a segment's sequence number
-    meets through its connection's ISN (isn_4t, else isn_3t). A segment of several requests' bytes, or one of
+    one segment, counts once) that matched requests took as their RX or TX packet (`claimed` counts the
+    matched requests that took each record, by id), the segments none took that hold a request record's end
+    byte: the stream offsets `end_offsets` lists per (client IP, client port, server port), sorted, which a
+    segment's sequence number meets through its connection's ISN (isn_4t, else isn_3t), and the matched
+    requests whose segment another matched request took too. A segment of several requests' bytes, or one of
     the segments a request spans, holds no unclaimed end when every request matched; an unclaimed end is a
     request whose record matched another segment, or none."""
-    segs: dict[tuple[int, int, int, int, int, int], bool] = {}
+    segs: dict[tuple[int, int, int, int, int, int], int] = {}
     for p in pkts:
         if p.payload_len <= 0:
             continue
         key = (p.cli_ip, p.cli_port, p.srv_ip, p.srv_port, p.tcp_seq, p.payload_len)
-        segs[key] = segs.get(key, False) or id(p) in claimed
-    n_claimed = n_unclaimed = 0
-    for (cli_ip, cli_port, srv_ip, srv_port, seq, plen), hit in segs.items():
-        if hit:
+        segs[key] = segs.get(key, 0) + claimed.get(id(p), 0)
+    n_claimed = n_unclaimed = n_shared = 0
+    for (cli_ip, cli_port, srv_ip, srv_port, seq, plen), hits in segs.items():
+        if hits:
             n_claimed += 1
+            if hits >= 2:
+                n_shared += hits
             continue
         offs = end_offsets.get((cli_ip, cli_port, srv_port))
         entry = isn_4t.get((cli_ip, cli_port, srv_ip, srv_port)) or isn_3t.get((cli_ip, cli_port, srv_port))
@@ -1788,7 +1791,7 @@ def count_packet_claims(
         i = bisect_left(offs, lo)
         if i < len(offs) and offs[i] < lo + plen:
             n_unclaimed += 1
-    return n_claimed, n_unclaimed
+    return n_claimed, n_unclaimed, n_shared
 
 
 def end_byte_offsets(mux_reqs: list[MuxReqRec], tx: bool) -> dict[tuple[int, int, int], list[int]]:
@@ -2805,10 +2808,12 @@ def join_trace(
     mux_records_dropped = sum(h.dropped for h in headers if h.kind == SB_RING_MUX)
     mux_stamp_alloc_fail = sum(h.stamp_alloc_fail for h in headers if h.kind == SB_RING_MUX)
     mux_framed_requests = sum(1 for m in all_mux_reqs if m.framed)
-    rx_packets_claimed, rx_end_packets_unclaimed = count_packet_claims(
-        all_rx_pkts, {id(r.rx_pkt) for r in matched}, end_byte_offsets(all_mux_reqs, False), rx_isn_4t, rx_isn_3t)
-    tx_packets_claimed, tx_end_packets_unclaimed = count_packet_claims(
-        all_tx_pkts, {id(r.tx_pkt) for r in matched}, end_byte_offsets(all_mux_reqs, True), tx_isn_4t, tx_isn_3t)
+    rx_packets_claimed, rx_end_packets_unclaimed, rx_shared_requests = count_packet_claims(
+        all_rx_pkts, Counter(id(r.rx_pkt) for r in matched), end_byte_offsets(all_mux_reqs, False), rx_isn_4t,
+        rx_isn_3t)
+    tx_packets_claimed, tx_end_packets_unclaimed, _ = count_packet_claims(
+        all_tx_pkts, Counter(id(r.tx_pkt) for r in matched), end_byte_offsets(all_mux_reqs, True), tx_isn_4t,
+        tx_isn_3t)
     ebpf_records_dropped = sum(h.dropped for h in headers if h.kind == SB_RING_EBPF)
     ktrace_ring_count = sum(1 for h in headers if h.kind == SB_RING_KTRACE)
     ktrace_records_dropped = sum(h.dropped for h in headers if h.kind == SB_RING_KTRACE)
@@ -2862,6 +2867,7 @@ def join_trace(
             # Requests the tracer lost for want of stamp memory: matched_requests undercounts the window.
             "degraded": mux_stamp_alloc_fail > 0,
             "rx_packets_claimed": rx_packets_claimed,
+            "rx_shared_requests": rx_shared_requests,
             "rx_end_packets_unclaimed": rx_end_packets_unclaimed,
             "tx_packets_claimed": tx_packets_claimed,
             "tx_end_packets_unclaimed": tx_end_packets_unclaimed,

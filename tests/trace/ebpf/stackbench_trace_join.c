@@ -5211,7 +5211,7 @@ static void *bucket_pct_fn(void *arg) {
 typedef struct {
     uint32_t cli_ip, srv_ip, seq, len;
     uint16_t cli_port, srv_port;
-    uint8_t hit;
+    uint32_t hits;
 } ClaimSeg;
 
 /* A request record's end byte as a stream offset, under its (client IP, client port, server port). */
@@ -5256,34 +5256,36 @@ static ClaimEnd *end_byte_offsets(const MuxReqVec *mux, bool tx) {
 /*
  * join.py's count_packet_claims(): the data segments (4-tuple, sequence number and length: a retransmission,
  * or a second kernel record of one segment, counts once) that matched requests took as their RX or TX packet
- * (hit[i] for pkts[i]), and the segments none took that hold a request record's end byte (ends, n_ends sorted
- * by end_byte_offsets()), which a segment's sequence number meets through its connection's ISN (isn_4t, else
- * isn_3t). A segment of several requests' bytes, or one of the segments a request spans, holds no unclaimed
- * end when every request matched; an unclaimed end is a request whose record matched another segment, or none.
+ * (hits[i] matched requests took pkts[i]), the segments none took that hold a request record's end byte (ends,
+ * n_ends sorted by end_byte_offsets()), which a segment's sequence number meets through its connection's ISN
+ * (isn_4t, else isn_3t), and the matched requests whose segment another matched request took too. A segment of
+ * several requests' bytes, or one of the segments a request spans, holds no unclaimed end when every request
+ * matched; an unclaimed end is a request whose record matched another segment, or none.
  */
-static void count_packet_claims(const PktRec *pkts, size_t n, const uint8_t *hit, const ClaimEnd *ends,
+static void count_packet_claims(const PktRec *pkts, size_t n, const uint32_t *hits, const ClaimEnd *ends,
                                 size_t n_ends, const IsnMap *isn_4t, const IsnMap *isn_3t,
-                                int64_t *n_claimed, int64_t *n_unclaimed) {
+                                int64_t *n_claimed, int64_t *n_unclaimed, int64_t *n_shared) {
     ClaimSeg *v = (ClaimSeg *)xmalloc((n ? n : 1) * sizeof(*v));
     size_t m = 0;
     for (size_t i = 0; i < n; i++) {
         const PktRec *p = &pkts[i];
         if (p->payload_len == 0) continue;
-        v[m++] = (ClaimSeg){p->cli_ip, p->srv_ip, p->tcp_seq, p->payload_len, p->cli_port, p->srv_port, hit[i]};
+        v[m++] = (ClaimSeg){p->cli_ip, p->srv_ip, p->tcp_seq, p->payload_len, p->cli_port, p->srv_port, hits[i]};
     }
     qsort(v, m, sizeof(*v), cmp_claim_seg);
-    int64_t claimed = 0, unclaimed = 0;
+    int64_t claimed = 0, unclaimed = 0, shared = 0;
     for (size_t i = 0; i < m;) {
         size_t j = i;
-        uint8_t h = 0;
+        int64_t h = 0;
         while (j < m && cmp_claim_seg(&v[i], &v[j]) == 0) {
-            h |= v[j].hit;
+            h += v[j].hits;
             j++;
         }
         const ClaimSeg *g = &v[i];
         i = j;
         if (h) {
             claimed++;
+            if (h >= 2) shared += h;
             continue;
         }
         uint32_t base = 0;
@@ -5304,6 +5306,7 @@ static void count_packet_claims(const PktRec *pkts, size_t n, const uint8_t *hit
     free(v);
     *n_claimed = claimed;
     *n_unclaimed = unclaimed;
+    *n_shared = shared;
 }
 
 static int run_join(const char *trace_dir, const char *stack_name, const char *out_path, int waterfalls_k,
@@ -6085,23 +6088,24 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     free(msort);
 
     int64_t rx_packets_claimed = 0, rx_end_packets_unclaimed = 0, tx_packets_claimed = 0, tx_end_packets_unclaimed = 0;
+    int64_t rx_shared_requests = 0, tx_shared_requests = 0;
     {
-        uint8_t *rx_hit = (uint8_t *)xcalloc(all_rx.len ? all_rx.len : 1, 1);
-        uint8_t *tx_hit = (uint8_t *)xcalloc(all_tx.len ? all_tx.len : 1, 1);
+        uint32_t *rx_hits = (uint32_t *)xcalloc(all_rx.len ? all_rx.len : 1, sizeof(uint32_t));
+        uint32_t *tx_hits = (uint32_t *)xcalloc(all_tx.len ? all_tx.len : 1, sizeof(uint32_t));
         for (size_t i = 0; i < matched.len; i++) {
-            rx_hit[matched.data[i].rx_pkt_idx] = 1;
-            tx_hit[matched.data[i].tx_pkt_idx] = 1;
+            rx_hits[matched.data[i].rx_pkt_idx]++;
+            tx_hits[matched.data[i].tx_pkt_idx]++;
         }
         ClaimEnd *rx_ends = end_byte_offsets(&all_mux, false);
         ClaimEnd *tx_ends = end_byte_offsets(&all_mux, true);
-        count_packet_claims(all_rx.data, all_rx.len, rx_hit, rx_ends, all_mux.len, &rx_isn_4t, &rx_isn_3t,
-                            &rx_packets_claimed, &rx_end_packets_unclaimed);
-        count_packet_claims(all_tx.data, all_tx.len, tx_hit, tx_ends, all_mux.len, &tx_isn_4t, &tx_isn_3t,
-                            &tx_packets_claimed, &tx_end_packets_unclaimed);
+        count_packet_claims(all_rx.data, all_rx.len, rx_hits, rx_ends, all_mux.len, &rx_isn_4t, &rx_isn_3t,
+                            &rx_packets_claimed, &rx_end_packets_unclaimed, &rx_shared_requests);
+        count_packet_claims(all_tx.data, all_tx.len, tx_hits, tx_ends, all_mux.len, &tx_isn_4t, &tx_isn_3t,
+                            &tx_packets_claimed, &tx_end_packets_unclaimed, &tx_shared_requests);
         free(rx_ends);
         free(tx_ends);
-        free(rx_hit);
-        free(tx_hit);
+        free(rx_hits);
+        free(tx_hits);
     }
     pkt_index_free(&rx_index);
     pkt_index_free(&tx_index);
@@ -6353,6 +6357,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     /* Requests the tracer lost for want of stamp memory: matched_requests undercounts the window. */
     fprintf(out, "    \"degraded\": %s,\n", mux_stamp_alloc_fail ? "true" : "false");
     fprintf(out, "    \"rx_packets_claimed\": %" PRId64 ",\n", rx_packets_claimed);
+    fprintf(out, "    \"rx_shared_requests\": %" PRId64 ",\n", rx_shared_requests);
     fprintf(out, "    \"rx_end_packets_unclaimed\": %" PRId64 ",\n", rx_end_packets_unclaimed);
     fprintf(out, "    \"tx_packets_claimed\": %" PRId64 ",\n", tx_packets_claimed);
     fprintf(out, "    \"tx_end_packets_unclaimed\": %" PRId64 ",\n", tx_end_packets_unclaimed);

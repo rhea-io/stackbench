@@ -525,6 +525,7 @@ def validate_report_schema(tc: unittest.TestCase, report: dict) -> None:
         "mux_stamp_alloc_fail",
         "degraded",
         "rx_packets_claimed",
+        "rx_shared_requests",
         "rx_end_packets_unclaimed",
         "tx_packets_claimed",
         "tx_end_packets_unclaimed",
@@ -547,6 +548,7 @@ def validate_report_schema(tc: unittest.TestCase, report: dict) -> None:
         "mux_framed_requests",
         "mux_stamp_alloc_fail",
         "rx_packets_claimed",
+        "rx_shared_requests",
         "rx_end_packets_unclaimed",
         "tx_packets_claimed",
         "tx_end_packets_unclaimed",
@@ -5337,6 +5339,15 @@ class FramedTrace:
         c["pkts"][is_rx].append((off, off + n, t))
         c["off"][is_rx] = off + n
 
+    def resend(self, cid: int, is_rx: bool, i: int, t: int) -> None:
+        """A retransmitted copy of the connection's i-th packet in one direction, at time t: its sequence number
+        and length, no new bytes. total() still takes the first copy's time."""
+        c = self.conns[cid - 1]
+        lo, hi, _t = c["pkts"][is_rx][i]
+        (self.rx if is_rx else self.tx).append(join.REC2_DPDK_PKT_STRUCT.pack(
+            join.SB_REC_DPDK_RX if is_rx else join.SB_REC_DPDK_TX, 0, 0, (c["isn"][is_rx] + lo) & 0xFFFFFFFF,
+            self.tsc(t), c["cli"], self.SRV, c["cport"], self.SPORT, hi - lo, 1))
+
     def req(self, cid: int, rx_end: int, tx_end: int, *, t3: int | None, t4e: int, t4x: int, t5e: int, t5x: int,
             framed: bool = True) -> None:
         t = self.tsc
@@ -5382,8 +5393,9 @@ class FramedRingTest(unittest.TestCase):
     """Version-3 socket-mux rings (a framed worker's: one record per request at its exact stream offsets) in both
     joiners, with exact C-vs-Python parity: pipelined batches of depth 2 to 200, requests split over recvs and
     packets, several requests per RX packet and responses per TX packet, interleaved connections, requests the
-    tracer lost for want of stamp memory (degraded), requests and responses spanning several packets, and a
-    version-2 ring joined as before. Negative controls: the unframed records of the same pipelined traffic match
+    tracer lost for want of stamp memory (degraded), requests and responses spanning several packets, requests
+    sharing an RX segment (one of them a retransmitted copy), and a version-2 ring joined as before. Negative
+    controls: the unframed records of the same pipelined traffic match
     one request per batch; a request whose response packet is missing leaves its RX end packet unclaimed; a
     ring holding the other version's request records, a version-3 DPDK ring and an unknown version are refused
     by both."""
@@ -5462,6 +5474,7 @@ class FramedRingTest(unittest.TestCase):
         self.assertEqual(meta["mux_framed_requests"], n)
         self.assertEqual((meta["degraded"], meta["mux_stamp_alloc_fail"], meta["mux_records_dropped"]), (False, 0, 0))
         self.assertEqual((meta["rx_packets_claimed"], meta["rx_end_packets_unclaimed"]), (rx_pkts, 0))
+        self.assertEqual(meta["rx_shared_requests"], 0)
         self.assertEqual((meta["tx_packets_claimed"], meta["tx_end_packets_unclaimed"]), (tx_pkts, 0))
 
     def test_depth_k_batches(self) -> None:
@@ -5488,6 +5501,7 @@ class FramedRingTest(unittest.TestCase):
                 self.assertEqual(meta["conservation_max_err_ns"], 0)
                 self.assertEqual(meta["mux_framed_requests"], 0)
                 self.assertEqual((meta["rx_packets_claimed"], meta["rx_end_packets_unclaimed"]), (3, 0))
+                self.assertEqual(meta["rx_shared_requests"], 0)
                 self.assertEqual((meta["tx_packets_claimed"], meta["tx_end_packets_unclaimed"]), (3, 0))
 
     def test_split_requests_and_shared_packets(self) -> None:
@@ -5538,7 +5552,76 @@ class FramedRingTest(unittest.TestCase):
             self.assertEqual(meta["monotonic_clamps_by_stage"], {"t4_enter_lt_t2": 1})
             self.assertEqual((meta["matched_requests"], meta["unmatched_mux_requests"]), (9, 0))
             self.assertEqual((meta["rx_packets_claimed"], meta["rx_end_packets_unclaimed"]), (4, 0))
+            self.assertEqual(meta["rx_shared_requests"], 2 + 3 + 3)
             self.assertEqual((meta["tx_packets_claimed"], meta["tx_end_packets_unclaimed"]), (7, 0))
+
+    def test_requests_sharing_an_rx_segment(self) -> None:
+        """Three batches of k requests, each batch in one RX packet and each request answered by its own TX
+        packet, then one request alone in its packet: every batch's k requests share their segment, the lone
+        one shares none."""
+        for k in (2, 8, 64):
+            with self.subTest(k=k), tempfile.TemporaryDirectory(prefix="sb_trace_fr_shared_") as tmp:
+                tdir = Path(tmp)
+                ft = FramedTrace()
+                cid = ft.conn()
+                t = ft.BASE + 6_000_000
+                rx_end = tx_end = 0
+                for n in (k, k, k, 1):
+                    ft.pkt(cid, True, t, 10 * n)
+                    t3, t4e, t4x = t + 400, t + 500, t + 700
+                    tcur = t4x
+                    for _i in range(n):
+                        rx_end += 10
+                        t5e = tcur + 300
+                        ft.pkt(cid, False, t5e + 250, 20)
+                        tx_end += 20
+                        ft.req(cid, rx_end, tx_end, t3=t3, t4e=t4e, t4x=t4x, t5e=t5e, t5x=t5e + 200)
+                        tcur = t5e + 200
+                    t = tcur + 10_000
+                ft.write(tdir)
+                report = self.join_both(tdir)
+                self.assert_requests(report, ft)
+                meta = report["metadata"]
+                self.assertEqual((meta["matched_requests"], meta["unmatched_mux_requests"]), (3 * k + 1, 0))
+                self.assertEqual((meta["rx_packets_claimed"], meta["rx_end_packets_unclaimed"]), (4, 0))
+                self.assertEqual(meta["rx_shared_requests"], 3 * k)
+                self.assertEqual((meta["tx_packets_claimed"], meta["tx_end_packets_unclaimed"]), (3 * k + 1, 0))
+
+    def test_retransmitted_shared_segment_counts_once(self) -> None:
+        """B, C and D arrive in one RX segment, which the client sends again 2 ms later; A came alone before.
+        B is read before the copy and matches the first, C and D after it and match the copy: the two records
+        are one segment of three requests, so all three share it (counting per packet record, B would share
+        none and the count would be 2)."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_fr_rexmit_") as tmp:
+            tdir = Path(tmp)
+            ft = FramedTrace()
+            cid = ft.conn()
+            t = ft.BASE + 7_000_000
+            ft.pkt(cid, True, t, 10)
+            ft.pkt(cid, False, t + 1250, 20)
+            ft.req(cid, 10, 20, t3=t + 400, t4e=t + 500, t4x=t + 700, t5e=t + 1000, t5x=t + 1200)
+            t += 10_000
+            t_first = t
+            ft.pkt(cid, True, t_first, 30)
+            ft.pkt(cid, False, t + 1250, 20)
+            ft.req(cid, 20, 40, t3=t + 400, t4e=t + 500, t4x=t + 700, t5e=t + 1000, t5x=t + 1200)
+            t_copy = t_first + 2_000_000
+            ft.resend(cid, True, 1, t_copy)
+            t = t_copy
+            for i in range(2):
+                t5e = t + 1000 + 400 * i
+                ft.pkt(cid, False, t5e + 250, 20)
+                ft.req(cid, 30 + 10 * i, 60 + 20 * i, t3=t + 400, t4e=t + 500, t4x=t + 700, t5e=t5e, t5x=t5e + 200)
+            ft.write(tdir)
+            report = self.join_both(tdir)
+            got = Counter((wf["conn"], wf["total_ns"]) for wf in report["waterfalls"])
+            name = ft.conn_name(cid)
+            want = Counter([(name, 1250), (name, 1250), (name, 1250), (name, 1650)])
+            self.assertEqual(got, want)
+            meta = report["metadata"]
+            self.assertEqual((meta["matched_requests"], meta["unmatched_mux_requests"]), (4, 0))
+            self.assertEqual((meta["rx_packets_claimed"], meta["rx_end_packets_unclaimed"]), (2, 0))
+            self.assertEqual(meta["rx_shared_requests"], 3)
 
     def test_interleaved_connections(self) -> None:
         """Two connections' batches of 4 arrive and are served interleaved: each request on its own
@@ -5592,6 +5675,7 @@ class FramedRingTest(unittest.TestCase):
                              (True, 3, 2))
             self.assertEqual((meta["mux_framed_requests"], meta["unmatched_mux_requests"]), (6, 0))
             self.assertEqual((meta["rx_packets_claimed"], meta["rx_end_packets_unclaimed"]), (6, 0))
+            self.assertEqual(meta["rx_shared_requests"], 0)
             self.assertEqual((meta["tx_packets_claimed"], meta["tx_end_packets_unclaimed"]), (6, 0))
 
     def test_requests_and_responses_spanning_packets(self) -> None:
@@ -5642,6 +5726,7 @@ class FramedRingTest(unittest.TestCase):
             meta = report["metadata"]
             self.assertEqual(meta["unmatched_mux_requests"], 1)
             self.assertEqual((meta["rx_packets_claimed"], meta["rx_end_packets_unclaimed"]), (3, 1))
+            self.assertEqual(meta["rx_shared_requests"], 0)
             self.assertEqual((meta["tx_packets_claimed"], meta["tx_end_packets_unclaimed"]), (3, 0))
 
     def test_version2_ring_joins_as_before(self) -> None:
