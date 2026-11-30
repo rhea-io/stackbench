@@ -818,7 +818,7 @@ gateway={CLIENT_ADDRESS}
     elif stack == "tas":
         native.daemon = daemon([f"{runtime}/bin/tas-dp", f"--ip-addr={SERVER_ADDRESS}/{PREFIX}",
                                 f"--fp-cores-max={workers}", "--fp-no-autoscale", "--fp-no-ints",
-                                "--fp-no-xsumoffload", "--shm-len=4294967296",
+                                "--shm-len=4294967296",
                                 "--dpdk-extra=-a", "--dpdk-extra=" + SERVER_PCI, "--dpdk-extra=--socket-mem=1024",
                                 "--dpdk-extra=-l", "--dpdk-extra=0," + cpu_list(range(5, 5 + workers)),
                                 "--dpdk-extra=--main-lcore=0"])
