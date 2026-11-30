@@ -50,6 +50,10 @@
 #define NUM_NETSTACK_TCP_CONN (32768)
 #define ETH_RX_BATCH (32)
 #define ETH_TX_BATCH (32)
+/* Mbufs an embedding application may keep per engine outside PBs and rings. */
+#ifndef IIP_DPDK_APP_MBUFS
+#define IIP_DPDK_APP_MBUFS (0)
+#endif
 
 static _Atomic uint8_t stat_idx = 0;
 
@@ -834,11 +838,13 @@ static void iip_dpdk_init(int *argcp, char *const **argvp)
 			 * alive until ACK. Budget these concurrent objects for every
 			 * engine, plus NIC ring ownership. Taking max(rings, PBs)
 			 * allowed a valid queued burst to exhaust the pool before TX
-			 * could allocate its clones. This is startup capacity only. */
+			 * could allocate its clones. The application's own bounded holdings
+			 * are added per engine. This is startup capacity only. */
 			uint32_t ring_mbufs = rte_eth_dev_count_avail() * socket_lcores[sid]
 					* (NUM_RX_DESC + NUM_TX_DESC) * 2;
 			uint32_t owner_mbufs = NUM_NETSTACK_PB * socket_lcores[sid] * 4;
-			uint32_t nb_mbufs = ring_mbufs + owner_mbufs;
+			uint32_t app_mbufs = IIP_DPDK_APP_MBUFS * socket_lcores[sid];
+			uint32_t nb_mbufs = ring_mbufs + owner_mbufs + app_mbufs;
 			printf("mbuf pool for socket %u: %u entries\n", sid, nb_mbufs);
 			assert((pktmbuf_pool[sid] = rte_pktmbuf_pool_create(mempool_name,
 							nb_mbufs,
