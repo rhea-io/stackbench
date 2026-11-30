@@ -6,11 +6,11 @@
     flake-utils.url = "github:numtide/flake-utils";
 
     # ntcp's source, Rust toolchain and DPDK recipe, with ntcp's own nixpkgs.
-    ntcp.url = "github:minhuw/ntcp/98d747ed5f9663e516b4204b5b7ad8fc7e471f02";
+    ntcp.url = "github:minhuw/ntcp/89d5133092a194b3e9072362246d99d2e8b24e2b";
     # Other ntcp revs' sources, for benchmarks-ntcpfix-<arm> alone (flake.nix ntcpArms):
-    # ntcp 46689566, on top of the pinned rev.
+    # ntcp 46689566, an ancestor of the pinned rev.
     ntcp-rack = { url = "github:minhuw/ntcp/4668956615bbd87968e221169872ae2887f3f7ce"; flake = false; };
-    # ntcp master, on top of rack: the in-order segment path's field layout.
+    # ntcp 9248ff42, on top of rack: the in-order segment path's field layout.
     ntcp-layout = { url = "github:minhuw/ntcp/9248ff420570734d5021537a6a24364be1a608b7"; flake = false; };
 
     # Python packaging
