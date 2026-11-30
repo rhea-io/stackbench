@@ -722,11 +722,17 @@ trait ReadBuffers {
     fn wanted(&self) -> usize;
     /// `read` of each nonempty buffer in order, until it breaks.
     fn each(&mut self, read: impl FnMut(&mut [u8]) -> ControlFlow<()>);
+    /// The one buffer of a scalar read; None for a vector.
+    fn one(&mut self) -> Option<&mut [u8]>;
 }
 
 impl ReadBuffers for [u8] {
     fn wanted(&self) -> usize {
         self.len()
+    }
+    #[inline(always)]
+    fn one(&mut self) -> Option<&mut [u8]> {
+        Some(self)
     }
     #[inline(always)]
     fn each(&mut self, mut read: impl FnMut(&mut [u8]) -> ControlFlow<()>) {
@@ -739,6 +745,10 @@ impl ReadBuffers for [u8] {
 impl ReadBuffers for [&mut [u8]] {
     fn wanted(&self) -> usize {
         self.iter().map(|b| b.len()).sum()
+    }
+    #[inline(always)]
+    fn one(&mut self) -> Option<&mut [u8]> {
+        None
     }
     #[inline(always)]
     fn each(&mut self, mut read: impl FnMut(&mut [u8]) -> ControlFlow<()>) {
@@ -2133,37 +2143,50 @@ impl Owner {
             let mut total = 0usize;
             let mut empty = false;
             let mut failure = None;
-            buffers.each(|buffer| {
-                match self.net.try_read(id, buffer) {
-                    Ok(ReadOutcome::Data {
-                        len,
-                        last_byte_timestamps,
-                        ..
-                    }) => {
-                        total += len;
-                        if let Some(probe) = &mut self.probe {
-                            probe.read(id, last_byte_timestamps);
-                        }
-                    }
-                    Ok(ReadOutcome::Eof) => {
-                        socket.eof = true;
-                        return ControlFlow::Break(());
-                    }
-                    Ok(ReadOutcome::EmptyBuffer) => {}
-                    // Nothing is readable now: none arrived, or the handshake
-                    // goes on. Since ntcp 911b4d7 (c151) received data is
-                    // readable whatever the connection's output holds.
+            // One nonempty buffer (wanted is not 0) and no probe for its
+            // timestamps: the bytes alone, zero at the end of the stream.
+            if let Some(buffer) = buffers.one().filter(|_| self.probe.is_none()) {
+                match self.net.try_read_len(id, buffer) {
+                    Ok(0) => socket.eof = true,
+                    Ok(len) => total = len,
                     Err(Error::WouldBlock(BlockReason::Receive | BlockReason::Connecting)) => {
                         empty = true;
-                        return ControlFlow::Break(());
                     }
-                    Err(e) => {
-                        failure = Some(e);
-                        return ControlFlow::Break(());
-                    }
+                    Err(e) => failure = Some(e),
                 }
-                ControlFlow::Continue(())
-            });
+            } else {
+                buffers.each(|buffer| {
+                    match self.net.try_read(id, buffer) {
+                        Ok(ReadOutcome::Data {
+                            len,
+                            last_byte_timestamps,
+                            ..
+                        }) => {
+                            total += len;
+                            if let Some(probe) = &mut self.probe {
+                                probe.read(id, last_byte_timestamps);
+                            }
+                        }
+                        Ok(ReadOutcome::Eof) => {
+                            socket.eof = true;
+                            return ControlFlow::Break(());
+                        }
+                        Ok(ReadOutcome::EmptyBuffer) => {}
+                        // Nothing is readable now: none arrived, or the handshake
+                        // goes on. Since ntcp 911b4d7 (c151) received data is
+                        // readable whatever the connection's output holds.
+                        Err(Error::WouldBlock(BlockReason::Receive | BlockReason::Connecting)) => {
+                            empty = true;
+                            return ControlFlow::Break(());
+                        }
+                        Err(e) => {
+                            failure = Some(e);
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    ControlFlow::Continue(())
+                });
+            }
             // The read re-armed Readable (ntcp's read_once) and ntcp queued
             // its own Readable if it left something to read: the next drain
             // hands it out, before the next full drive (module docs).

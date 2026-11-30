@@ -60,6 +60,14 @@ pub trait Engine {
     fn accept(&mut self, listener: ListenerId) -> Result<ConnId>;
     fn close_listener(&mut self, listener: ListenerId) -> Result<()>;
     fn try_read(&mut self, id: ConnId, out: &mut [u8]) -> Result<ReadOutcome>;
+    /// Network::try_read_len (ntcp 072d30ac): a try_read's bytes alone,
+    /// zero at the end of the stream (or for an empty `out`).
+    fn try_read_len(&mut self, id: ConnId, out: &mut [u8]) -> Result<usize> {
+        Ok(match self.try_read(id, out)? {
+            ReadOutcome::Data { len, .. } => len,
+            ReadOutcome::Eof | ReadOutcome::EmptyBuffer => 0,
+        })
+    }
     fn try_write(&mut self, id: ConnId, data: &[u8]) -> Result<usize>;
     /// Network::try_write_vectored: `bufs` as one send, PUSH only on the
     /// last byte taken; partial at the first slice it cannot take whole.
@@ -136,6 +144,9 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn try_read(&mut self, id: ConnId, out: &mut [u8]) -> Result<ReadOutcome> {
         Network::try_read(self, id, out)
+    }
+    fn try_read_len(&mut self, id: ConnId, out: &mut [u8]) -> Result<usize> {
+        Network::try_read_len(self, id, out)
     }
     fn try_write(&mut self, id: ConnId, data: &[u8]) -> Result<usize> {
         Network::try_write(self, id, data, WriteOptions::default()).map(|r| r.accepted)
