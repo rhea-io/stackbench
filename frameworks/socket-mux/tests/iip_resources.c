@@ -811,7 +811,7 @@ static void send_budget(void)
 {
     /* Leave one TX allocation above the budget for one recovery PB per
      * admitted write, three control PBs per active connection, and RX. */
-    const unsigned reserve = TX_PB_RESERVE;
+    const unsigned reserve = TX_CONTROL_PBS + 1;
     const unsigned count = reserve + 1;
     struct workspace *w = calloc(1, sizeof(*w));
     struct pb *packets = calloc(count, sizeof(*packets));
@@ -837,21 +837,24 @@ static void send_budget(void)
     conn.opaque = s;
     assert(!mux_fcntl(fd, F_SETFL, O_NONBLOCK));
     assert(mux_send(fd, "a", 1, MSG_DONTWAIT) == 1);
-    assert(w->pool.p_cnt == reserve && s->tx_pending == 1);
+    assert(w->pool.p_cnt == reserve && s->tx_pending == 1 && current->tx_pbs == 1);
     assert(mux_send(fd, "b", 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
     assert(s->blocked && !(readiness(s) & EPOLLOUT));
     assert(!mux_sync() && s->blocked); /* Control capacity must not re-enable data. */
     assert(w->pool.p_cnt == reserve && s->tx_pending == 1);
-    struct pb returned = {0};
-    iip_add_pb(w, &returned);
+    /* A write needs its own PB and a recovery PB: one returned PB is not enough. */
+    struct pb returned[2] = {0};
+    iip_add_pb(w, &returned[0]);
+    assert(!mux_sync() && s->blocked);
+    iip_add_pb(w, &returned[1]);
     assert(!mux_sync() && !s->blocked && (readiness(s) & EPOLLOUT));
     assert(mux_send(fd, "b", 1, MSG_DONTWAIT) == 1);
     assert(mux_send(fd, "c", 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
-    assert(s->blocked && w->pool.p_cnt == reserve && s->tx_pending == 2);
+    assert(s->blocked && w->pool.p_cnt == reserve + 1 && s->tx_pending == 2);
     /* Reserved native capacity remains usable by FIN and abortive close. */
     assert(capacity(s));
     close_native(s);
-    assert(conn.state == __IIP_TCP_STATE_FIN_WAIT1 && w->pool.p_cnt == reserve - 1);
+    assert(conn.state == __IIP_TCP_STATE_FIN_WAIT1 && w->pool.p_cnt == reserve);
     assert(!s->blocked);
     struct linger linger = {1, 0};
     assert(!mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)));
@@ -859,10 +862,108 @@ static void send_budget(void)
     uint32_t next;
     void *opaque = current->engine.opaque;
     iip_run(w, local_mac, htonl(0x0a000001), NULL, 0, &next, opaque);
-    assert(s->kind == FREE && !s->conn && current->blocked_head == -1);
-    assert(w->pool.p_cnt == count + 1 && rte_mempool_full(pktmbuf_pool[0]));
+    assert(s->kind == FREE && !s->conn && current->blocked_head == -1 && !current->tx_pbs);
+    assert(w->pool.p_cnt == count + 2 && rte_mempool_full(pktmbuf_pool[0]));
     free(current);
     current = NULL;
+    free(packets);
+    free(w);
+}
+
+static void hold_pbs(struct workspace *w, struct pb **held, unsigned *n, unsigned more)
+{
+    for (unsigned i = 0; i < more; ++i) {
+        struct pb *p = w->pool.p[0];
+        assert(p);
+        __iip_dequeue_obj(w->pool.p, p, 0);
+        --w->pool.p_cnt;
+        held[(*n)++] = p;
+    }
+}
+static int budget_connection(struct workspace *w, struct iip_tcp_conn *conn, struct io_opaque *io,
+                             unsigned port)
+{
+    init_conn(w, conn, __IIP_TCP_STATE_ESTABLISHED, port);
+    int fd = allocate(CONNECTION);
+    assert(fd >= 0);
+    struct slot *s = &current->slots[fd];
+    s->conn = conn;
+    s->io = io;
+    conn->opaque = s;
+    assert(!mux_fcntl(fd, F_SETFL, O_NONBLOCK));
+    return fd;
+}
+static void send_budget_held(void)
+{
+    /* The native pool at its real size. PBs held by out-of-order RX or
+     * retransmit clones need no recovery PB: they must not block writes
+     * twice over, while TX PBs still keep one recovery PB each. */
+    struct workspace *w = calloc(1, sizeof(*w));
+    struct pb *packets = calloc(NUM_NETSTACK_PB, sizeof(*packets));
+    struct pb **held = calloc(NUM_NETSTACK_PB, sizeof(*held));
+    struct rte_mempool *saved = pktmbuf_pool[0];
+    /* Two mbufs (header and payload) per admitted write. */
+    pktmbuf_pool[0] = rte_pktmbuf_pool_create("iip-tx-held", 1023, 0, 0,
+                                              RTE_MBUF_DEFAULT_BUF_SIZE, SOCKET_ID_ANY);
+    struct iip_tcp_conn conns[2];
+    struct io_opaque io = {0};
+    unsigned n_held = 0;
+    assert(!current && w && packets && held && pktmbuf_pool[0]);
+    current = calloc(1, sizeof(*current));
+    assert(current);
+    current->blocked_head = -1;
+    current->reserve_head = HANDLE_COUNT;
+    for (int i = 0; i < SLOT_COUNT; ++i) current->slots[i].next_free = i + 1;
+    current->slots[HANDLE_COUNT - 1].next_free = current->slots[SLOT_COUNT - 1].next_free = -1;
+    current->engine.workspace = w;
+    current->engine.lcore_id = rte_lcore_id();
+    current->engine.opaque[0] = &io;
+    for (unsigned i = 0; i < NUM_NETSTACK_PB; ++i) iip_add_pb(w, &packets[i]);
+    /* Moderate non-TX use: 3200 of 8192 PBs held. */
+    hold_pbs(w, held, &n_held, 3200);
+    int a = budget_connection(w, &conns[0], &io, 12350);
+    struct slot *sa = &current->slots[a];
+    unsigned sent = 0;
+    while (mux_send(a, "a", 1, MSG_DONTWAIT) == 1) ++sent;
+    assert(errno == EAGAIN);
+    /* Only the per-connection limit stops many small unACKed writes. */
+    assert(sent == TX_LIMIT && !sa->blocked && current->tx_pbs == TX_LIMIT);
+    assert(w->pool.p_cnt == NUM_NETSTACK_PB - 3200 - TX_LIMIT);
+    /* A true shortage: room for exactly one more write and its recovery PB. */
+    hold_pbs(w, held, &n_held, w->pool.p_cnt - (current->tx_pbs + 2 + TX_CONTROL_PBS));
+    int b = budget_connection(w, &conns[1], &io, 12351);
+    struct slot *sb = &current->slots[b];
+    assert(mux_send(b, "b", 1, MSG_DONTWAIT) == 1);
+    assert(mux_send(b, "b", 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    assert(sb->blocked && !(readiness(sb) & EPOLLOUT) && sb->tx_pending == 1);
+    /* Every TX PB keeps a recovery PB, plus the control PBs and one RX burst. */
+    assert(w->pool.p_cnt == current->tx_pbs + TX_CONTROL_PBS);
+    assert(!mux_sync() && sb->blocked);
+    iip_add_pb(w, held[--n_held]);
+    assert(!mux_sync() && sb->blocked);
+    iip_add_pb(w, held[--n_held]);
+    assert(!mux_sync() && !sb->blocked && (readiness(sb) & EPOLLOUT));
+    assert(mux_send(b, "b", 1, MSG_DONTWAIT) == 1);
+    assert(mux_send(b, "b", 1, MSG_DONTWAIT) == -1 && errno == EAGAIN && sb->blocked);
+    assert(w->pool.p_cnt == current->tx_pbs + TX_CONTROL_PBS && sb->tx_pending == 2);
+    /* The control reserve still carries FIN and abortive close. */
+    assert(capacity(sb));
+    close_native(sb);
+    assert(conns[1].state == __IIP_TCP_STATE_FIN_WAIT1 && !sb->blocked);
+    struct linger linger = {1, 0};
+    assert(!mux_setsockopt(a, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)) && !mux_close(a));
+    assert(!mux_setsockopt(b, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)) && !mux_close(b));
+    assert(!mux_sync());
+    uint32_t next;
+    iip_run(w, local_mac, htonl(0x0a000001), NULL, 0, &next, current->engine.opaque);
+    assert(sa->kind == FREE && sb->kind == FREE && current->blocked_head == -1 && !current->tx_pbs);
+    while (n_held) iip_add_pb(w, held[--n_held]);
+    assert(w->pool.p_cnt == NUM_NETSTACK_PB && rte_mempool_full(pktmbuf_pool[0]));
+    rte_mempool_free(pktmbuf_pool[0]);
+    pktmbuf_pool[0] = saved;
+    free(current);
+    current = NULL;
+    free(held);
     free(packets);
     free(w);
 }
@@ -931,6 +1032,7 @@ int main(int argc, char **argv)
                                             RTE_MBUF_DEFAULT_BUF_SIZE, SOCKET_ID_ANY);
     assert(pktmbuf_pool[0]);
     send_budget();
+    send_budget_held();
     sync_rx_budget();
     current = calloc(1, sizeof(*current));
     assert(current);

@@ -60,11 +60,14 @@ static uint64_t selftest_poll(struct iip_dpdk_engine *engine, uint32_t *next_us)
 /* Room for pipelined small writes while their buffers await native ACKs.
  * The shared PB/mbuf reserve below still bounds aggregate admission. */
 #define TX_LIMIT 256
-/* Each admitted TX PB can need a recovery PB. Also leave three urgent
- * control PBs per active connection (capped at 512 so TIME_WAIT capacity
- * above 512 cannot push TX_PB_RESERVE past NUM_NETSTACK_PB) and one RX burst. */
+/* Each admitted TX PB can need a recovery PB: native SACK recovery clones
+ * every unSACKed sent PB in one run, and an empty PB pool is an assert.
+ * Admission keeps that many free PBs for the TX PBs held, plus three urgent
+ * control PBs per connection (capped at 512 so TIME_WAIT capacity above 512
+ * cannot push the reserve past NUM_NETSTACK_PB) and one RX burst. Other held
+ * PBs (out-of-order RX, retransmit clones) need no recovery PB of their own. */
 #define TX_CONTROL_CONNS (NUM_NETSTACK_TCP_CONN < 512 ? NUM_NETSTACK_TCP_CONN : 512)
-#define TX_PB_RESERVE ((NUM_NETSTACK_PB + 3 * TX_CONTROL_CONNS + ETH_RX_BATCH) / 2)
+#define TX_CONTROL_PBS (3 * TX_CONTROL_CONNS + ETH_RX_BATCH)
 #define TX_CHUNK 512 /* below minimum native MSS minus timestamp options */
 /* The frames one sync moves from the NIC's RX ring into connections before
  * the caller runs, as Linux's net_rx_action polls NAPI until netdev_budget
@@ -106,6 +109,7 @@ struct owner {
     uint16_t bound_ports[UINT16_MAX + 1U];
     int free_head, reserve_head, blocked_head;
     unsigned rx_held; /* mbufs pinned by unread RX clones, <= RX_HOLD_MBUFS */
+    unsigned tx_pbs; /* native PBs held by admitted, unACKed sends */
     bool stopping;
 #ifdef MUX_LATENCY_TRACE
     struct mux_trace_worker *trace;
@@ -193,7 +197,8 @@ static bool tx_capacity(struct slot *s)
 {
     struct workspace *w = current->engine.workspace;
     struct io_opaque *io = s->io;
-    return io && w->pool.p_cnt > TX_PB_RESERVE &&
+    /* After this PB: free >= (tx_pbs + 1) recovery PBs + control PBs. */
+    return io && w->pool.p_cnt > current->tx_pbs + 1 + TX_CONTROL_PBS &&
         rte_mempool_avail_count(pktmbuf_pool[io->socketid]) > 64;
 }
 static uint32_t readiness(struct slot *s)
@@ -225,7 +230,7 @@ static void ready(struct slot *s)
 }
 static void release(struct slot *s)
 {
-    assert(!s->conn && !s->rx_head);
+    assert(!s->conn && !s->rx_head && !s->tx_pending);
     unready(s);
     unblock(s);
     s->kind = FREE;
@@ -355,7 +360,11 @@ static void iip_ops_tcp_acked(void *mem, void *handle, void *m, void *tcp_opaque
     (void)mem; (void)handle; (void)m; (void)opaque;
     struct slot *s = tcp_opaque;
     if (!s || tcp_opaque == handle) return;
-    if (s->tx_pending) s->tx_pending--;
+    if (s->tx_pending) {
+        assert(current->tx_pbs);
+        s->tx_pending--;
+        current->tx_pbs--;
+    }
     ready(s);
 }
 static void iip_ops_tcp_closed(void *handle, uint8_t local_mac[], uint32_t local_ip,
@@ -367,6 +376,10 @@ static void iip_ops_tcp_closed(void *handle, uint8_t local_mac[], uint32_t local
     struct slot *s = tcp_opaque;
     if (!s || tcp_opaque == handle) return;
     s->conn = NULL; /* engine returns this connection to its pool after callback */
+    /* ...and frees its unACKed TX PBs without acked callbacks. */
+    assert(current->tx_pbs >= s->tx_pending);
+    current->tx_pbs -= s->tx_pending;
+    s->tx_pending = 0;
     s->eof = true;
     unblock(s);
     if (s->kind == CLOSING) { discard_rx(s); release(s); }
@@ -855,6 +868,7 @@ ssize_t mux_send(int fd, const void *buf, size_t len, int flags)
     /* Native send consumes m only in ESTABLISHED; checked above on this owner. */
     iip_tcp_send(current->engine.workspace, s->conn, m, 0x08, current->engine.opaque);
     s->tx_pending++;
+    current->tx_pbs++;
     ready(s);
 #ifdef MUX_LATENCY_TRACE
     if (current->trace && !current->trace_suppress && n > 0)
