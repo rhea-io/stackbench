@@ -129,7 +129,7 @@ use ntcp_native::{
 };
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::ops::RangeInclusive;
+use std::ops::{ControlFlow, RangeInclusive};
 use std::os::fd::{AsRawFd, OwnedFd};
 
 /// Work per category in one drive of epoll_wait, sync and blocking calls.
@@ -712,6 +712,42 @@ pub fn transmit_bucket(transmitted: usize) -> usize {
     // 9-16 -> 9, 17-32 -> 10, ...: the bits of transmitted - 1, plus 5.
     let bits = (usize::BITS - (transmitted - 1).leading_zeros()) as usize;
     (bits + 5).min(TRANSMIT_BUCKETS.len() - 1)
+}
+
+/// The buffers of a read call: one (read, recv), or several (readv,
+/// recvmsg). Owner::read_in is generic over them, so a read of one buffer
+/// calls the network once per pass, without the slices' iteration.
+trait ReadBuffers {
+    /// The bytes the call asks for.
+    fn wanted(&self) -> usize;
+    /// `read` of each nonempty buffer in order, until it breaks.
+    fn each(&mut self, read: impl FnMut(&mut [u8]) -> ControlFlow<()>);
+}
+
+impl ReadBuffers for [u8] {
+    fn wanted(&self) -> usize {
+        self.len()
+    }
+    #[inline(always)]
+    fn each(&mut self, mut read: impl FnMut(&mut [u8]) -> ControlFlow<()>) {
+        if !self.is_empty() {
+            let _ = read(self);
+        }
+    }
+}
+
+impl ReadBuffers for [&mut [u8]] {
+    fn wanted(&self) -> usize {
+        self.iter().map(|b| b.len()).sum()
+    }
+    #[inline(always)]
+    fn each(&mut self, mut read: impl FnMut(&mut [u8]) -> ControlFlow<()>) {
+        for buffer in self.iter_mut().filter(|b| !b.is_empty()) {
+            if read(buffer).is_break() {
+                break;
+            }
+        }
+    }
 }
 
 /// The buckets of the bytes a write call asked to write: "0", then powers
@@ -2062,18 +2098,19 @@ impl Owner {
     }
 
     /// `read` of one buffer (read, recv), without the slices' iteration.
-    pub fn read_one(&mut self, fd: i32, mut buffer: &mut [u8]) -> Result<isize> {
-        self.read_in(fd, std::slice::from_mut(&mut buffer))
+    pub fn read_one(&mut self, fd: i32, buffer: &mut [u8]) -> Result<isize> {
+        self.read_in(fd, buffer)
     }
 
     #[inline(always)]
-    fn read_in(&mut self, fd: i32, buffers: &mut [&mut [u8]]) -> Result<isize> {
+    fn read_in<B: ReadBuffers + ?Sized>(&mut self, fd: i32, buffers: &mut B) -> Result<isize> {
         let fd = Self::index(fd)?;
-        if buffers.iter().all(|b| b.is_empty()) {
+        // No bytes asked: every buffer is empty.
+        let wanted = buffers.wanted();
+        if wanted == 0 {
             self.socket_mut(fd)?;
             return Ok(0);
         }
-        let wanted: usize = buffers.iter().map(|b| b.len()).sum();
         loop {
             // The socket, borrowed apart from the network and the probe.
             let socket = Self::socket_in(&mut self.descriptors, fd)?;
@@ -2096,7 +2133,7 @@ impl Owner {
             let mut total = 0usize;
             let mut empty = false;
             let mut failure = None;
-            for buffer in buffers.iter_mut().filter(|b| !b.is_empty()) {
+            buffers.each(|buffer| {
                 match self.net.try_read(id, buffer) {
                     Ok(ReadOutcome::Data {
                         len,
@@ -2110,7 +2147,7 @@ impl Owner {
                     }
                     Ok(ReadOutcome::Eof) => {
                         socket.eof = true;
-                        break;
+                        return ControlFlow::Break(());
                     }
                     Ok(ReadOutcome::EmptyBuffer) => {}
                     // Nothing is readable now: none arrived, or the handshake
@@ -2118,14 +2155,15 @@ impl Owner {
                     // readable whatever the connection's output holds.
                     Err(Error::WouldBlock(BlockReason::Receive | BlockReason::Connecting)) => {
                         empty = true;
-                        break;
+                        return ControlFlow::Break(());
                     }
                     Err(e) => {
                         failure = Some(e);
-                        break;
+                        return ControlFlow::Break(());
                     }
                 }
-            }
+                ControlFlow::Continue(())
+            });
             // The read re-armed Readable (ntcp's read_once) and ntcp queued
             // its own Readable if it left something to read: the next drain
             // hands it out, before the next full drive (module docs).
@@ -2261,22 +2299,25 @@ impl Owner {
                         skip -= buffer.len();
                         continue;
                     }
-                    let mut offset = std::mem::take(&mut skip);
-                    while offset < buffer.len() {
-                        let written = match &mut self.probe {
-                            None => self.net.try_write(id, &buffer[offset..]),
-                            Some(probe) => probe.write(&mut *self.net, id, &buffer[offset..]),
-                        };
-                        match written {
-                            Ok(0) | Err(Error::WouldBlock(_)) => break 'buffers,
-                            Ok(n) => {
-                                offset += n;
-                                total += n;
-                            }
-                            Err(e) => {
-                                failure = Some(e);
-                                break 'buffers;
-                            }
+                    let rest = &buffer[std::mem::take(&mut skip)..];
+                    let written = match &mut self.probe {
+                        None => self.net.try_write(id, rest),
+                        Some(probe) => probe.write(&mut *self.net, id, rest),
+                    };
+                    match written {
+                        // ntcp takes part of a write only when its send
+                        // buffer fills (Network::try_write), as a refusal:
+                        // the pass ends, and a blocking call goes on once a
+                        // drive frees room.
+                        Ok(n) if n == rest.len() => total += n,
+                        Ok(n) => {
+                            total += n;
+                            break 'buffers;
+                        }
+                        Err(Error::WouldBlock(_)) => break 'buffers,
+                        Err(e) => {
+                            failure = Some(e);
+                            break 'buffers;
                         }
                     }
                 }
