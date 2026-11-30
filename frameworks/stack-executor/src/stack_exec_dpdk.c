@@ -23,6 +23,7 @@
 #include <rte_eal.h>
 #include <rte_launch.h>
 #include <rte_lcore.h>
+#include <rte_pause.h>
 
 struct worker_local {
     struct worker_local *next;
@@ -102,7 +103,14 @@ unsigned stack_worker_capabilities(void)
 int stack_worker_active(void) { return current != NULL; }
 int *stack_worker_errno_location(void) { return NULL; }
 int stack_worker_set_affinity(int cpu) { (void)cpu; return -ENOTSUP; }
-void stack_worker_yield(void) { usleep(1); }
+/* Owners busy-poll their own lcore: the next stack call makes progress, and
+ * usleep(1) costs ~55 us. The controller shares the main lcore's CPU with
+ * its owner, so it gives the CPU up. */
+void stack_worker_yield(void)
+{
+    if (current) rte_pause();
+    else usleep(1);
+}
 void stack_worker_ready(struct stack_worker *w)
 {
     if (!w || current != w) return;

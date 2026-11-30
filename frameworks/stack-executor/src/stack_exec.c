@@ -188,6 +188,20 @@ void stack_worker_yield(void)
 {
 #if defined(USE_CALADAN)
     if (stack_exec_backend_in_runtime()) { thread_yield(); return; }
+#elif defined(USE_IX) || defined(USE_TAS) || defined(USE_VPP) || defined(USE_NTCP)
+    /* Busy-poll owners: the next stack call makes progress, and usleep(1)
+     * costs ~55 us. mTCP keeps sleeping: its network thread shares the
+     * owner's core. */
+    if (current) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ volatile("yield");
+#else
+#error "no CPU pause for this architecture"
+#endif
+        return;
+    }
 #endif
     usleep(1);
 }
