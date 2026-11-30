@@ -12,6 +12,9 @@
     ntcp-rack = { url = "github:minhuw/ntcp/4668956615bbd87968e221169872ae2887f3f7ce"; flake = false; };
     # ntcp 9248ff42, on top of rack: the in-order segment path's field layout.
     ntcp-layout = { url = "github:minhuw/ntcp/9248ff420570734d5021537a6a24364be1a608b7"; flake = false; };
+    # ntcp 240020d5 (branch r650/send-capacity, not master), on top of the pinned rev:
+    # mark send-ring charge changes at PUSH and EOR splits.
+    ntcp-sendcap = { url = "github:minhuw/ntcp/240020d51d2986619aab14108204d2851a041c59"; flake = false; };
 
     # Python packaging
     pyproject-nix = {
@@ -38,7 +41,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, flake-utils, ntcp, ntcp-rack, ntcp-layout, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
+  outputs = { self, nixpkgs, flake-utils, ntcp, ntcp-rack, ntcp-layout, ntcp-sendcap, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
@@ -155,6 +158,7 @@
             ntcpArms = {
               rack.src = ntcp-rack;
               layout.src = ntcp-layout;
+              sendcap.src = ntcp-sendcap;
             };
             ntcpAt = { src }:
               let
