@@ -6,16 +6,16 @@
     flake-utils.url = "github:numtide/flake-utils";
 
     # ntcp's source, Rust toolchain and DPDK recipe, with ntcp's own nixpkgs.
-    ntcp.url = "github:minhuw/ntcp/e4716ca47df1f3c79cb795fb4ca3b81923d1371e";
+    ntcp.url = "github:minhuw/ntcp/64509974dcce441713dc1bbb5bdaf46988dc7ae1";
     # Other ntcp revs' sources, for benchmarks-ntcpfix-<arm> alone (flake.nix ntcpArms):
     # ntcp 46689566, an ancestor of the pinned rev.
     ntcp-rack = { url = "github:minhuw/ntcp/4668956615bbd87968e221169872ae2887f3f7ce"; flake = false; };
     # ntcp 9248ff42, on top of rack: the in-order segment path's field layout.
     ntcp-layout = { url = "github:minhuw/ntcp/9248ff420570734d5021537a6a24364be1a608b7"; flake = false; };
-    # ntcp 240020d5 (branch r650/send-capacity, not master), on top of the pinned rev:
+    # ntcp 240020d5 (branch r650/send-capacity, not master), on top of e4716ca4:
     # mark send-ring charge changes at PUSH and EOR splits.
     ntcp-sendcap = { url = "github:minhuw/ntcp/240020d51d2986619aab14108204d2851a041c59"; flake = false; };
-    # ntcp 7eb024e9 (branch r650/verified-ipv4, not master), on top of the pinned rev:
+    # ntcp 7eb024e9 (branch r650/verified-ipv4, not master), on top of e4716ca4:
     # skip the pseudoheader read for verified IPv4 prediction.
     ntcp-vipv4 = { url = "github:minhuw/ntcp/7eb024e96e1880becbbffe52106dd493be38d117"; flake = false; };
 
