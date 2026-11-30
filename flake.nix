@@ -6,7 +6,7 @@
     flake-utils.url = "github:numtide/flake-utils";
 
     # ntcp's source, Rust toolchain and DPDK recipe, with ntcp's own nixpkgs.
-    ntcp.url = "github:minhuw/ntcp/a87c588f26b0dd4295f985b7f361468aa6e6be0f";
+    ntcp.url = "github:minhuw/ntcp/e4716ca47df1f3c79cb795fb4ca3b81923d1371e";
     # Other ntcp revs' sources, for benchmarks-ntcpfix-<arm> alone (flake.nix ntcpArms):
     # ntcp 46689566, an ancestor of the pinned rev.
     ntcp-rack = { url = "github:minhuw/ntcp/4668956615bbd87968e221169872ae2887f3f7ce"; flake = false; };
