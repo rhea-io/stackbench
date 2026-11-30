@@ -905,11 +905,12 @@ ssize_t ix_sock_writev(struct socket *sock, const struct iovec *iov, int iovcnt)
 
     for (i = 0; i < iovcnt; i++) {
         ret = send_simple(sock, iov[i].iov_base, iov[i].iov_len, 0);
-        if (ret != -1) {
-            len += ret;
-        } else {
-            return -1;
+        if (ret == -1) {
+            // The earlier iovecs' bytes are already in the send ring: return
+            // them, as Linux's writev does, or a caller's retry sends them twice.
+            return len > 0 ? len : -1;
         }
+        len += ret;
         if (ret < iov[i].iov_len) {
             break;
         }

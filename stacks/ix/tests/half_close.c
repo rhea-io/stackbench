@@ -7,7 +7,8 @@
  * socket-layer CPUs. Cases 16 and 17 close and reopen the peer's window,
  * which for most of them is scaled as Linux scales it, on accepted and on
  * outbound connections, also with timestamps. Case 18 waits for the
- * closes of a thread (ix_close_wait). This is not evidence of behaviour on
+ * closes of a thread (ix_close_wait). Case 19 fills the send ring with a
+ * writev's first iovec. This is not evidence of behaviour on
  * a NIC or against a real TCP stack.
  */
 #include <errno.h>
@@ -1877,6 +1878,60 @@ static void case_close_wait(void)
     pass();
 }
 
+/* Case 19: a writev whose later iovec meets a full send ring returns the
+ * bytes its earlier iovecs put in the ring, as Linux's writev does; -1 and
+ * EAGAIN only when it put none. A caller that retries from the returned
+ * count sends no byte twice. */
+static void case_writev_partial(void)
+{
+    static unsigned char data[SIM_SND_BUF + 3000];
+    struct iovec iov[2];
+    struct sim_peer p;
+    size_t off, half;
+    ssize_t n;
+    int fd, spins = 0;
+
+    begin("case 19 (writev after a full ring: the earlier iovecs' bytes, -1 only with none)");
+    fd = accept_conn(&p, 40191);
+    fill(data, sizeof(data), 191);
+    /* Nothing is ACKed, so the ring stays full. */
+    p.blackhole = 1;
+    iov[0] = (struct iovec) { data, SND_BUF_SIZE };
+    iov[1] = (struct iovec) { data + SND_BUF_SIZE, 100 };
+    CHECK(ix_writev(fd, iov, 2) == SND_BUF_SIZE);
+    CHECK(sock_of(fd)->data.conn.send_buf_len == SND_BUF_SIZE);
+    iov[0] = (struct iovec) { data + SND_BUF_SIZE, 100 };
+    iov[1] = (struct iovec) { data + SND_BUF_SIZE + 100, 100 };
+    CHECK(ix_writev(fd, iov, 2) == -1 && errno == EAGAIN);
+    p.blackhole = 0;
+    off = SND_BUF_SIZE;
+    while (off < sizeof(data)) {
+        half = (sizeof(data) - off) / 2;
+        iov[0] = (struct iovec) { data + off, half };
+        iov[1] = (struct iovec) { data + off + half, sizeof(data) - off - half };
+        n = ix_writev(fd, iov, 2);
+        if (n < 0) {
+            CHECK(errno == EAGAIN && ++spins < 10000);
+            ix_loop();
+            continue;
+        }
+        off += n;
+    }
+    WAIT(p.rx_len == sizeof(data));
+    CHECK(!memcmp(p.rx, data, sizeof(data)) && !p.got_rst);
+    CHECK(ix_shutdown(fd, SHUT_WR) == 0);
+    WAIT(p.got_fin);
+    CHECK(p.rx_len == sizeof(data));
+    WAIT(is_state(&p, "FIN_WAIT_2"));
+    sim_peer_fin(&p);
+    WAIT(ready(epfd, fd) & EPOLLRDHUP);
+    expect_eof(fd);
+    CHECK(ix_close(fd) == 0);
+    sim_peer_fini(&p);
+    check_released();
+    pass();
+}
+
 static const struct {
     const char *name;
     void (*run)(void);
@@ -1912,6 +1967,7 @@ static const struct {
     { "17c", case_zero_window_fin_timeout },
     { "17d", case_zero_window_time_wait },
     { "18", case_close_wait },
+    { "19", case_writev_partial },
 };
 
 /* Without arguments every case runs; otherwise only the numbered ones. */
