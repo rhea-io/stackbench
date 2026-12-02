@@ -271,7 +271,10 @@ ssize_t mux_writev(int fd, const struct iovec *v, int c)
     return result_size(ntcp_mux_writev(fd, v, c));
 #endif
 }
-ssize_t mux_recv(int fd, void *b, size_t n, int flags)
+/* Flags 0 and MSG_NOSIGNAL alone are read/write; keep the others' saved
+ * arguments and nonblocking restoration off the ordinary path. */
+static ssize_t __attribute__((cold, noinline))
+recv_flags(int fd, void *b, size_t n, int flags)
 {
     int restore;
     if (io_begin(fd, flags, &restore)) return -1;
@@ -284,7 +287,12 @@ ssize_t mux_recv(int fd, void *b, size_t n, int flags)
     return io_end(fd, restore, ntcp_mux_read(fd, b, n));
 #endif
 }
-ssize_t mux_send(int fd, const void *b, size_t n, int flags)
+ssize_t mux_recv(int fd, void *b, size_t n, int flags)
+{
+    return flags & ~MSG_NOSIGNAL ? recv_flags(fd, b, n, flags) : mux_read(fd, b, n);
+}
+static ssize_t __attribute__((cold, noinline))
+send_flags(int fd, const void *b, size_t n, int flags)
 {
     int restore;
     if (io_begin(fd, flags, &restore)) return -1;
@@ -296,6 +304,10 @@ ssize_t mux_send(int fd, const void *b, size_t n, int flags)
 #else
     return io_end(fd, restore, ntcp_mux_write(fd, b, n));
 #endif
+}
+ssize_t mux_send(int fd, const void *b, size_t n, int flags)
+{
+    return flags & ~MSG_NOSIGNAL ? send_flags(fd, b, n, flags) : mux_write(fd, b, n);
 }
 /* As Linux's TCP, no source address (*len becomes 0); a destination is
  * refused rather than ignored. */
