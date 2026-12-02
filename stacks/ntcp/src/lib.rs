@@ -1730,7 +1730,7 @@ pub extern "C" fn ntcp_mux_sync() -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ntcp_native::{ConnId, Event, ListenerId};
+    use ntcp_native::{ConnId, Event, ListenerId, RecordKey, RecordTarget};
     use std::cell::{Cell, RefCell};
     use std::net::SocketAddr;
     use std::rc::Rc;
@@ -2468,12 +2468,12 @@ mod tests {
         empty_reads: usize,
         /// The next try_read to fail with this error instead.
         read_error: Option<fn() -> ntcp_native::Error>,
-        /// The connection whose Readable the next flush drive or push raises,
-        /// as ntcp's did when it released the connection's output
-        /// reservation.
-        flush_readable: Option<ntcp_native::ConnId>,
+        /// The record of the connection whose Readable the next flush drive
+        /// or push raises, as ntcp's did when it released the connection's
+        /// output reservation.
+        flush_readable: Option<RecordKey>,
         /// That Readable, raised: the next drain hands it out first.
-        raised: Option<ntcp_native::ConnId>,
+        raised: Option<RecordKey>,
         /// The connections pushed, in order.
         pushes: Vec<ntcp_native::ConnId>,
         /// The reports the next pushes give in place of the Network's (the
@@ -2488,7 +2488,8 @@ mod tests {
     }
 
     /// An owner's Network whose answers `hooks` changes; the rest is the
-    /// Network's.
+    /// Network's. Its whole-turn write is the Engine's default, its own
+    /// try_write and push, which the hooks change.
     struct Hooked {
         net: Box<dyn engine::Engine>,
         hooks: Rc<RefCell<Hooks>>,
@@ -2682,15 +2683,25 @@ mod tests {
         fn next_deadline(&self) -> Option<ntcp_native::Instant> {
             self.net.next_deadline()
         }
-        fn drain_events(&mut self, out: &mut [Event]) -> ntcp_native::DrainReport {
-            if let Some(id) = self.hooks.borrow_mut().raised.take() {
-                out[0] = Event::Readable(id);
+        fn bind_record(
+            &mut self,
+            id: ntcp_native::ConnId,
+            key: RecordKey,
+        ) -> ntcp_native::Result<()> {
+            self.net.bind_record(id, key)
+        }
+        fn drain_record_events(
+            &mut self,
+            out: &mut [Event<RecordTarget>],
+        ) -> ntcp_native::DrainReport {
+            if let Some(key) = self.hooks.borrow_mut().raised.take() {
+                out[0] = Event::Readable(RecordTarget::Bound(key));
                 return ntcp_native::DrainReport {
                     written: 1,
                     more: true,
                 };
             }
-            self.net.drain_events(out)
+            self.net.drain_record_events(out)
         }
         fn is_stopped(&self) -> bool {
             self.hooks.borrow().stopped || self.net.is_stopped()
@@ -2785,6 +2796,16 @@ mod tests {
         }
         fn try_write(&mut self, id: ConnId, data: &[u8]) -> ntcp_native::Result<usize> {
             Engine::try_write(&mut self.net, id, data)
+        }
+        fn write_turn(
+            &mut self,
+            id: ConnId,
+            data: &[u8],
+            push_short: bool,
+            clock: engine::Clock,
+            turn: &mut engine::WriteTurn,
+        ) -> engine::TurnStatus {
+            Engine::write_turn(&mut self.net, id, data, push_short, clock, turn)
         }
         fn try_write_vectored(
             &mut self,
@@ -2892,8 +2913,14 @@ mod tests {
         fn next_deadline(&self) -> Option<ntcp_native::Instant> {
             Engine::next_deadline(&self.net)
         }
-        fn drain_events(&mut self, out: &mut [ntcp_native::Event]) -> ntcp_native::DrainReport {
-            Engine::drain_events(&mut self.net, out)
+        fn bind_record(&mut self, id: ConnId, key: RecordKey) -> ntcp_native::Result<()> {
+            Engine::bind_record(&mut self.net, id, key)
+        }
+        fn drain_record_events(
+            &mut self,
+            out: &mut [Event<RecordTarget>],
+        ) -> ntcp_native::DrainReport {
+            Engine::drain_record_events(&mut self.net, out)
         }
         fn is_stopped(&self) -> bool {
             Engine::is_stopped(&self.net)
@@ -3143,6 +3170,28 @@ mod tests {
         assert_eq!(relay.server.write(accepted, &[b"g"]), Err(libc::EPIPE));
         assert_eq!(pushes().len(), 4);
         assert_eq!(relay.server.shim().drives_flush, flushes);
+    }
+
+    #[test]
+    fn a_short_nonblocking_write_is_pushed_once_and_an_eagain_one_not() {
+        let (mut relay, hooks, _client, accepted, id) = pushed_relay(7305);
+        // The smallest send size, which the window lets the server fill.
+        relay
+            .server
+            .set_buffer(accepted, owner::Direction::Send, Ok(1))
+            .unwrap();
+        let clock = relay.server.shim().clock_reads;
+        let data = vec![7u8; 65536];
+        let taken = relay.server.write(accepted, &[&data]).unwrap();
+        assert!(taken > 0 && (taken as usize) < data.len(), "{taken}");
+        // Taken short, nonblocking: the call ends there, pushed once, its
+        // tick read once.
+        assert_eq!(hooks.borrow().pushes, [id]);
+        assert_eq!(relay.server.shim().clock_reads, clock + 1);
+        // Nothing taken: EAGAIN, no push, no clock read.
+        assert_eq!(relay.server.write(accepted, &[&data]), Err(libc::EAGAIN));
+        assert_eq!(hooks.borrow().pushes, [id]);
+        assert_eq!(relay.server.shim().clock_reads, clock + 1);
     }
 
     #[test]
@@ -3441,6 +3490,8 @@ mod tests {
         uncounted!(mut try_read(id: ConnId, out: &mut [u8])
             -> ntcp_native::Result<ntcp_native::ReadOutcome>);
         uncounted!(mut try_write(id: ConnId, data: &[u8]) -> ntcp_native::Result<usize>);
+        uncounted!(mut write_turn(id: ConnId, data: &[u8], push_short: bool, clock: engine::Clock,
+            turn: &mut engine::WriteTurn) -> engine::TurnStatus);
         uncounted!(mut try_write_vectored(id: ConnId, bufs: &[std::io::IoSlice<'_>])
             -> ntcp_native::Result<ntcp_native::WriteReceipt>);
         uncounted!(mut try_write_with(id: ConnId, data: &[u8], options: ntcp_native::WriteOptions)
@@ -3473,7 +3524,9 @@ mod tests {
         uncounted!(mut push(id: ConnId, now: ntcp_native::Instant)
             -> ntcp_native::Result<ntcp_native::PushReport>);
         uncounted!(ref next_deadline() -> Option<ntcp_native::Instant>);
-        uncounted!(mut drain_events(out: &mut [Event]) -> ntcp_native::DrainReport);
+        uncounted!(mut bind_record(id: ConnId, key: RecordKey) -> ntcp_native::Result<()>);
+        uncounted!(mut drain_record_events(out: &mut [Event<RecordTarget>])
+            -> ntcp_native::DrainReport);
         uncounted!(ref is_stopped() -> bool);
         uncounted!(ref failure() -> Option<String>);
         uncounted!(ref wait_fd() -> Option<std::os::fd::RawFd>);
@@ -3922,7 +3975,7 @@ mod tests {
         let listener = listening(&mut relay, 7000);
         let (client_a, a) = relay.connect(listener, 7000);
         let (client_b, b) = relay.connect(listener, 7000);
-        let id = relay.server.connection_of(a);
+        let record = relay.server.record_of(a);
         let told = std::rc::Rc::new(std::cell::RefCell::new(Told::default()));
         relay.server.set_probe(Box::new(Arrivals(told.clone())));
         let edge = (libc::EPOLLIN | libc::EPOLLET) as u32;
@@ -3950,7 +4003,7 @@ mod tests {
         let mut one = [0u8; 1];
         assert_eq!(relay.server.read(b, &mut [&mut one]), Ok(1));
         // A write's flush drive releases a's output: Readable for its data.
-        hooks.borrow_mut().flush_readable = Some(id);
+        hooks.borrow_mut().flush_readable = Some(record);
         assert_eq!(relay.server.write(b, &[b"y"]), Ok(1));
         assert!(hooks.borrow().raised.is_some());
         let ready = relay.server.epoll_wait(relay.server_epoll, 8, 0).unwrap();
@@ -4032,7 +4085,7 @@ mod tests {
         let listener = listening(&mut relay, 7000);
         let (client_a, a) = relay.connect(listener, 7000);
         let (client_b, b) = relay.connect(listener, 7000);
-        let id = relay.server.connection_of(a);
+        let record = relay.server.record_of(a);
         let edge = (libc::EPOLLIN | libc::EPOLLET) as u32;
         for (fd, data) in [(a, 1), (b, 2)] {
             relay
@@ -4055,7 +4108,7 @@ mod tests {
         assert_eq!(relay.server.read(a, &mut [&mut one]), Err(libc::EAGAIN));
         // b's read leaves something: the next full drive drains first.
         assert_eq!(relay.server.read(b, &mut [&mut one]), Ok(1));
-        hooks.borrow_mut().flush_readable = Some(id);
+        hooks.borrow_mut().flush_readable = Some(record);
         assert_eq!(relay.server.write(b, &[b"y"]), Ok(1));
         let ready = relay.server.epoll_wait(relay.server_epoll, 8, 0).unwrap();
         assert!(ready.iter().any(|&(_, data)| data == 1), "{ready:?}");
@@ -4297,8 +4350,10 @@ mod tests {
         assert_eq!((ready.len(), asks), (1, 1), "{ready:?}");
         assert_ne!(ready[0].0 & err, 0, "{ready:?}");
         // A Readable after the Closed: still polled, still EPOLLERR.
-        let id = relay.server.connection_of(a);
-        relay.server.raise(Event::Readable(id));
+        let record = relay.server.record_of(a);
+        relay
+            .server
+            .raise(Event::Readable(RecordTarget::Bound(record)));
         let (ready, asks) = waited(&mut relay, &hooks);
         assert_eq!((ready.len(), asks), (1, 1), "{ready:?}");
         assert_ne!(ready[0].0 & err, 0, "{ready:?}");
@@ -4378,10 +4433,14 @@ mod tests {
         let listener = listening(&mut relay, 7000);
         let (client, server) = relay.connect(listener, 7000);
         let old = relay.server.connection_of(server);
-        assert_eq!(relay.server.mapped(old), Some(server as usize));
+        let old_record = relay.server.record_of(server);
+        assert_eq!(old_record.index, server as usize);
         relay.server.close(server).unwrap();
         relay.client.close(client).unwrap();
-        assert_eq!(relay.server.mapped(old), None);
+        // The closed descriptor's record finds nothing.
+        relay
+            .server
+            .raise(Event::Readable(RecordTarget::Bound(old_record)));
         for _ in 0..20 {
             relay.step();
         }
@@ -4395,8 +4454,10 @@ mod tests {
         assert!(new.generation() > old.generation());
         assert_eq!(new.instance(), old.instance());
         assert_eq!(again, server);
-        assert_eq!(relay.server.mapped(old), None);
-        assert_eq!(relay.server.mapped(new), Some(again as usize));
+        // The same descriptor, a later generation of its record.
+        let new_record = relay.server.record_of(again);
+        assert_eq!(new_record.index, old_record.index);
+        assert!(new_record.generation > old_record.generation);
         let edge = (libc::EPOLLIN | libc::EPOLLET) as u32;
         relay
             .server
@@ -4407,8 +4468,14 @@ mod tests {
                 Some((edge, 9)),
             )
             .unwrap();
-        // The old connection's event reaches no socket.
-        relay.server.raise(Event::Readable(old));
+        // The old connection's events reach no socket: by its record, whose
+        // generation the descriptor no longer has, or by its id, unbound.
+        relay
+            .server
+            .raise(Event::Readable(RecordTarget::Bound(old_record)));
+        relay
+            .server
+            .raise(Event::Readable(RecordTarget::Unbound(old)));
         assert!(
             relay
                 .server

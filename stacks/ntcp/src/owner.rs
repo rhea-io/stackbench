@@ -58,7 +58,10 @@
 //! every write call that ntcp accepted bytes of (all the slices of a writev
 //! or sendmsg, or the writes of one buffer, are one call), and after
 //! setsockopt(TCP_NODELAY, 1) and shutdown(SHUT_WR) on a connection, which
-//! Linux pushes inside the call. A push sends that connection's output
+//! Linux pushes inside the call. A write call of one buffer without a probe
+//! makes its write and that push one turn of the network
+//! (`Network::write_turn`), the push's tick read after the write; a push
+//! that leaves more pushes on as any. A push sends that connection's output
 //! alone, again while it stops at ntcp's frame limit with backend room
 //! left; timers, input and the other connections' output stay with the
 //! drives. With autocorking (ntcp's `tcp.autocorking`, the configuration's
@@ -87,14 +90,26 @@
 //! Linux's busy poll reads the time once per iteration. A backend with a descriptor reads it
 //! again before it sleeps, for how long.
 //!
-//! Tables. Descriptors are indices of one table, as Linux's fd array; ntcp's
-//! connection and listener ids find their descriptor by the slot of ntcp's
-//! table they name (`Slots`, ConnId::slot and ListenerId::slot), and an epoll
-//! instance its registrations by descriptor, so that no lookup hashes. A
-//! slot's id is checked whole (instance, slot and generation), so the id of a connection the shim let go finds
-//! nothing, never the slot's next connection; a descriptor reused while a
-//! registration of its last socket is left, or mapped to a socket that does
-//! not hold the id, is a bug of the shim and panics.
+//! Tables. Descriptors are indices of one table, as Linux's fd array. A
+//! connection's record is its descriptor: the connect or accept that gives
+//! the shim a connection binds it (`Network::bind_record`) to the
+//! descriptor's index and generation (`RecordKey`) in the same call, before
+//! any drain, and ntcp's drains name a bound connection's events by that
+//! key (`RecordTarget::Bound`), decided as each drain hands them out: what
+//! arrived before the bind comes with the next drain, bound. An event finds
+//! its socket by the index and one compare of the generation, so that an
+//! event of a connection whose descriptor was closed, and perhaps reused
+//! since, finds nothing. Events of connections no accept took yet
+//! (`RecordTarget::Unbound`) are dropped: the accepted socket's first
+//! EPOLL_CTL_ADD or MOD polls it, as Linux's ep_insert does. ntcp's
+//! listener ids find their descriptor by the slot of ntcp's table they name
+//! (`Slots`, ListenerId::slot), checked whole (instance, slot and
+//! generation), so that no lookup hashes. A socket holds its epoll
+//! registrations, each naming its instance, whose ready list (indexed by
+//! the instance's descriptor) it writes directly: an event's listing looks
+//! up nothing past its socket. A descriptor reused while an instance still
+//! lists it, or bound to a socket that holds no connection, is a bug of the
+//! shim and panics.
 //!
 //! Shared flows. Every owner on the address is a member of its flows: a
 //! packet a member receives for another member's flow is handed to that
@@ -121,11 +136,11 @@
 //! the probe's record with `Probe::snapshot`, the final status with
 //! `Probe::status`.
 
-use crate::engine::Engine;
+use crate::engine::{Engine, TurnStatus, WriteTurn};
 use crate::errno;
 use ntcp_native::{
-    BlockReason, ConnId, ConnectOptions, DriveReport, Error, Event, ListenerId, ReadOutcome,
-    RxReadTimestamps, WorkBudget,
+    BlockReason, ConnId, ConnectOptions, DriveReport, Error, Event, ListenerId, PushReport,
+    ReadOutcome, RecordKey, RecordTarget, RxReadTimestamps, WorkBudget,
 };
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -269,9 +284,10 @@ struct Socket {
     /// The connection ended (both FINs, a reset, a timeout, the network
     /// stopped).
     closed: bool,
-    /// The epoll instances this socket is registered with.
-    watchers: Vec<Fd>,
-    /// Its registrations with EPOLLET, among `watchers`'.
+    /// Its registrations with epoll instances, at most one each, in the
+    /// order they were made.
+    registrations: Vec<Registration>,
+    /// Its registrations with EPOLLET, among `registrations`.
     edge_watchers: usize,
 }
 
@@ -298,7 +314,7 @@ impl Socket {
             read_shut: false,
             write_shut: false,
             closed: false,
-            watchers: Vec::new(),
+            registrations: Vec::new(),
             edge_watchers: 0,
         }
     }
@@ -512,9 +528,11 @@ pub fn memory_from_size(direction: Direction, size: usize) -> usize {
     }
 }
 
+/// A socket's registration with an epoll instance (Socket::registrations).
 struct Registration {
-    /// The generation of the descriptor it registered (Owner::generations).
-    generation: u64,
+    /// The instance's descriptor, which indexes its ready list
+    /// (Owner::ready_lists).
+    epfd: Fd,
     events: u32,
     data: u64,
     /// On the instance's ready list.
@@ -523,30 +541,12 @@ struct Registration {
     disabled: bool,
 }
 
+/// An epoll instance; its registrations are its sockets', its ready list
+/// the owner's (Owner::ready_lists).
 #[derive(Default)]
 struct Epoll {
-    /// By descriptor.
-    registrations: Vec<Option<Registration>>,
-    /// Registered sockets that may be ready, each at most once (`queued`),
-    /// in the order they were listed.
-    ready: VecDeque<Fd>,
-}
-
-impl Epoll {
-    fn registration(&mut self, fd: Fd) -> Option<&mut Registration> {
-        self.registrations.get_mut(fd)?.as_mut()
-    }
-
-    fn register(&mut self, fd: Fd, registration: Registration) {
-        if fd >= self.registrations.len() {
-            self.registrations.resize_with(fd + 1, || None);
-        }
-        self.registrations[fd] = Some(registration);
-    }
-
-    fn unregister(&mut self, fd: Fd) -> Option<Registration> {
-        self.registrations.get_mut(fd)?.take()
-    }
+    /// The sockets registered with it, each once.
+    sockets: Vec<Fd>,
 }
 
 /// An ntcp handle: a connection's or a listener's. Two handles are the same
@@ -557,20 +557,14 @@ pub(crate) trait Handle: Copy + Eq + std::fmt::Debug {
     fn slot(&self) -> usize;
 }
 
-impl Handle for ConnId {
-    fn slot(&self) -> usize {
-        ConnId::slot(self)
-    }
-}
-
 impl Handle for ListenerId {
     fn slot(&self) -> usize {
         ListenerId::slot(self)
     }
 }
 
-/// ntcp ids (ConnId, ListenerId) to the descriptors that hold them, by the
-/// slot of ntcp's table each names. ntcp gives a slot to another id only
+/// ntcp's listener ids to the descriptors that hold them, by the slot of
+/// ntcp's table each names. ntcp gives a slot to another id only
 /// once the shim closed the last one, which the shim removes first: an id
 /// finds its descriptor only if the slot holds that very id.
 struct Slots<I> {
@@ -610,16 +604,6 @@ impl<I: Handle> Slots<I> {
         match *entry {
             Some((held, _)) if held == id => entry.take().map(|(_, fd)| fd),
             _ => None,
-        }
-    }
-
-    /// Unmap whatever id `fd` holds, by a scan: for a socket whose state no
-    /// longer names its id (a connect the network's stop failed).
-    fn release(&mut self, fd: Fd) {
-        for entry in &mut self.entries {
-            if entry.is_some_and(|(_, held)| held == fd) {
-                *entry = None;
-            }
         }
     }
 
@@ -1058,12 +1042,15 @@ pub struct Owner {
     /// The last tick given to ntcp, which rejects time going backwards.
     last_tick: u64,
     descriptors: Vec<Option<Descriptor>>,
-    /// Per descriptor, how often it was allocated: what an epoll
-    /// registration checks it still registers.
+    /// Per descriptor, how often it was allocated: the generation of the
+    /// RecordKey a connection's events name.
     generations: Vec<u64>,
-    connections: Slots<ConnId>,
+    /// Per epoll instance's descriptor, its ready list: registered sockets
+    /// that may be ready, each at most once (Registration::queued), in the
+    /// order they were listed. A socket's registration writes it directly.
+    ready_lists: Vec<VecDeque<Fd>>,
     listeners: Slots<ListenerId>,
-    events: Vec<Event>,
+    events: Vec<Event<RecordTarget>>,
     /// What the last epoll_wait returned, kept so that its storage serves
     /// every wait (it grows to the largest `max` asked for, then stays).
     ready: Vec<(u32, u64)>,
@@ -1071,6 +1058,8 @@ pub struct Owner {
     call_slices: Scratch,
     /// The IoSlices a vectored write hands ntcp.
     vectored: Scratch,
+    /// What the last whole-turn write did, which the engine writes in place.
+    turn: WriteTurn,
     /// A read since the last drain may have left its socket something to
     /// read (it neither found it empty nor drained it), or an accept: drain
     /// before the next full drive.
@@ -1135,12 +1124,13 @@ impl Owner {
             last_tick: now,
             descriptors: Vec::new(),
             generations: Vec::new(),
-            connections: Slots::new(),
+            ready_lists: Vec::new(),
             listeners: Slots::new(),
             events: vec![Event::NetworkStopped; EVENT_BATCH],
             ready: Vec::new(),
             call_slices: Scratch::default(),
             vectored: Scratch::default(),
+            turn: WriteTurn::default(),
             read_left: false,
             full_undrained: false,
             drain_after_full: false,
@@ -1356,27 +1346,58 @@ impl Owner {
     fn push(&mut self, id: ConnId) {
         loop {
             let now = self.now();
-            let report = match self.net.push(id, now) {
-                Ok(report) => report,
-                Err(e) if self.net.is_stopped() => {
-                    self.log_stop("a push", &e);
-                    self.push_work = true;
-                    return;
-                }
-                Err(e) => panic!("a push failed and left the network running: {e}"),
-            };
-            if let Some(probe) = &mut self.probe {
-                let sent = DriveReport {
-                    transmitted: report.transmitted,
-                    tx_blocked: report.tx_blocked,
-                    ..Default::default()
-                };
-                probe.drove(&mut *self.net, now, true, Some(&sent));
-            }
-            self.push_work |= report.more_work;
-            if !report.more || report.tx_blocked {
+            let pushed = self.net.push(id, now);
+            if !self.pushed(now, pushed) {
                 return;
             }
+        }
+    }
+
+    /// Take the outcome of a push at `now` (`push`'s, or a whole-turn
+    /// write's): whether to push again.
+    #[inline(always)]
+    fn pushed(&mut self, now: u64, pushed: ntcp_native::Result<PushReport>) -> bool {
+        match pushed {
+            Ok(report) => self.pushed_report(now, report),
+            Err(e) => self.push_failed(e),
+        }
+    }
+
+    /// A push that failed with `error`: no more pushes. A network that
+    /// stopped is logged once, its drain left to the next drive; an error
+    /// of one that runs on is a bug (`push`).
+    #[cold]
+    #[inline(never)]
+    fn push_failed(&mut self, error: Error) -> bool {
+        if !self.net.is_stopped() {
+            panic!("a push failed and left the network running: {error}");
+        }
+        self.log_stop("a push", &error);
+        self.push_work = true;
+        false
+    }
+
+    /// `pushed` of a push at `now` that reported `report`.
+    #[inline(always)]
+    fn pushed_report(&mut self, now: u64, report: PushReport) -> bool {
+        if let Some(probe) = &mut self.probe {
+            let sent = DriveReport {
+                transmitted: report.transmitted,
+                tx_blocked: report.tx_blocked,
+                ..Default::default()
+            };
+            probe.drove(&mut *self.net, now, true, Some(&sent));
+        }
+        self.push_work |= report.more_work;
+        report.more && !report.tx_blocked
+    }
+
+    /// The clock a whole-turn write reads for its push, as `now` reads it.
+    fn clock_source(&self) -> crate::engine::Clock {
+        crate::engine::Clock {
+            floor: self.last_tick,
+            #[cfg(test)]
+            read: self.clock,
         }
     }
 
@@ -1437,7 +1458,7 @@ impl Owner {
         // A drain hands out at most one event per connection: a few rounds
         // take them all; the bound only guards a livelock.
         for _ in 0..1024 {
-            let report = self.net.drain_events(&mut self.events);
+            let report = self.net.drain_record_events(&mut self.events);
             for i in 0..report.written {
                 let event = self.events[i];
                 self.apply(event);
@@ -1515,27 +1536,58 @@ impl Owner {
         }
     }
 
-    /// The descriptor of connection `id`, if the shim still maps it. Its
-    /// socket holds `id` (or lost it to a connect the network's stop
-    /// failed); any other is a bug of the shim.
-    fn connection_fd(&mut self, id: ConnId) -> Option<Fd> {
-        self.connection_socket(id).map(|(fd, _)| fd)
+    /// Bind connection `id`, which a connect or accept of this call just
+    /// gave, to descriptor `fd`'s record, before any drain (module docs).
+    /// With no drive between, ntcp cannot have let `id` go: an error of a
+    /// network that runs on is a bug and panics, as a push's; a stopped one
+    /// is logged once, and the next drain's NetworkStopped fails the socket.
+    fn bind_record(&mut self, id: ConnId, fd: Fd) {
+        let key = RecordKey {
+            index: fd,
+            generation: self.generations[fd],
+        };
+        match self.net.bind_record(id, key) {
+            Ok(()) => {}
+            Err(e) if self.net.is_stopped() => self.log_stop("a record bind", &e),
+            Err(e) => panic!("a record bind failed and left the network running: {e}"),
+        }
     }
 
-    /// `connection_fd`, and its socket.
-    fn connection_socket(&mut self, id: ConnId) -> Option<(Fd, &mut Socket)> {
-        let fd = self.connections.get(id)?;
-        match &mut self.descriptors[fd] {
+    /// The descriptor and socket of the connection an event names: the one
+    /// bound to its record, if that descriptor still holds the socket it
+    /// was bound with (its generation); None for an unbound connection, one
+    /// no accept took yet (module docs). A bound socket holds a connection
+    /// (or lost it to a connect the network's stop failed); any other is a
+    /// bug of the shim. Of `generations` and `descriptors` alone, so that
+    /// the socket's registrations list it with no other lookup
+    /// (`notify_socket`).
+    #[inline(always)]
+    fn bound<'a>(
+        generations: &[u64],
+        descriptors: &'a mut [Option<Descriptor>],
+        target: RecordTarget,
+    ) -> Option<(Fd, &'a mut Socket)> {
+        let RecordTarget::Bound(key) = target else {
+            return None;
+        };
+        if generations[key.index] != key.generation {
+            return None;
+        }
+        match &mut descriptors[key.index] {
+            // Closed since.
+            None => None,
             Some(Descriptor::Socket(socket))
-                if match socket.state {
-                    State::Connecting(held) | State::Connected(held) => held == id,
-                    State::Failed => true,
-                    _ => false,
-                } =>
+                if matches!(
+                    socket.state,
+                    State::Connecting(_) | State::Connected(_) | State::Failed
+                ) =>
             {
-                Some((fd, socket))
+                Some((key.index, socket))
             }
-            _ => panic!("connection {id:?} maps descriptor {fd}, which does not hold it"),
+            _ => panic!(
+                "record {key:?} binds descriptor {}, which does not hold it",
+                key.index
+            ),
         }
     }
 
@@ -1552,16 +1604,16 @@ impl Owner {
         }
     }
 
-    fn apply(&mut self, event: Event) {
+    fn apply(&mut self, event: Event<RecordTarget>) {
         match event {
-            Event::Connected(id) => {
-                let Some(fd) = self.connection_fd(id) else {
+            Event::Connected(target) => {
+                let Some((fd, socket)) =
+                    Self::bound(&self.generations, &mut self.descriptors, target)
+                else {
                     return;
                 };
-                let socket = self.socket_mut(fd).expect("mapped connection");
-                let established = socket.state == State::Connecting(id);
                 let nodelay = socket.nodelay;
-                if established {
+                if let State::Connecting(id) = socket.state {
                     // TCP_NODELAY set before the connection existed applies
                     // now; a connection ntcp refuses it fails the connect.
                     let applied = if nodelay {
@@ -1569,7 +1621,7 @@ impl Owner {
                     } else {
                         Ok(())
                     };
-                    let socket = self.socket_mut(fd).expect("mapped connection");
+                    let socket = self.socket_mut(fd).expect("bound connection");
                     match applied {
                         Ok(()) => {
                             socket.state = State::Connected(id);
@@ -1579,17 +1631,19 @@ impl Owner {
                         Err(e) => {
                             socket.state = State::Failed;
                             socket.error = errno::of(&e);
-                            self.connections.remove(id);
                             let _ = self.net.abort(id);
                         }
                     }
                 }
                 self.notify(fd, ANY, true);
             }
-            Event::Readable(id) => {
+            Event::Readable(target) => {
                 let drains = self.drains;
-                if let Some((fd, socket)) = self.connection_socket(id) {
+                if let Some((fd, socket)) =
+                    Self::bound(&self.generations, &mut self.descriptors, target)
+                {
                     let arrival = std::mem::take(&mut socket.read_drain) != drains;
+                    let state = socket.state;
                     // Drained after the full drive that received it (a
                     // flush drive receives nothing): that drive's tick. With
                     // no full drive since the last drain, a flush drive
@@ -1599,38 +1653,40 @@ impl Owner {
                     if arrival
                         && !after_flush
                         && let Some(probe) = &mut self.probe
+                        && let State::Connecting(id) | State::Connected(id) = state
                     {
                         probe.arrived(id, self.last_tick);
                     }
-                    self.notify(fd, READABLE, arrival);
+                    Self::notify_socket(&mut self.ready_lists, socket, fd, READABLE, arrival);
                 }
             }
-            Event::Writable(id) => {
-                if let Some(fd) = self.connection_fd(id) {
-                    self.notify(fd, EPOLLOUT, true);
+            Event::Writable(target) => {
+                if let Some((fd, socket)) =
+                    Self::bound(&self.generations, &mut self.descriptors, target)
+                {
+                    Self::notify_socket(&mut self.ready_lists, socket, fd, EPOLLOUT, true);
                 }
             }
             Event::Closed { connection, reason } => {
-                let Some(fd) = self.connection_fd(connection) else {
+                let Some((fd, socket)) =
+                    Self::bound(&self.generations, &mut self.descriptors, connection)
+                else {
                     return;
                 };
                 // A failed connect's sizes, for getsockopt once ntcp lets it
                 // go.
-                let connecting = matches!(
-                    self.socket_mut(fd).expect("mapped connection").state,
-                    State::Connecting(_)
-                );
-                let sizes = connecting
-                    .then(|| self.net.buffer_capacities(connection).ok())
-                    .flatten();
-                let socket = self.socket_mut(fd).expect("mapped connection");
+                let connecting = match socket.state {
+                    State::Connecting(id) => Some(id),
+                    _ => None,
+                };
+                let sizes = connecting.and_then(|id| self.net.buffer_capacities(id).ok());
+                let socket = self.socket_mut(fd).expect("bound connection");
                 match socket.state {
-                    State::Connecting(_) => {
+                    State::Connecting(id) => {
                         socket.state = State::Failed;
                         socket.error = errno::refused(reason);
                         socket.sizes = sizes.or(socket.sizes);
-                        self.connections.remove(connection);
-                        let _ = self.net.close(connection);
+                        let _ = self.net.close(id);
                     }
                     _ => {
                         socket.closed = true;
@@ -1682,16 +1738,6 @@ impl Owner {
         self.descriptors.push(Some(descriptor));
         self.generations.push(1);
         Ok(self.descriptors.len() - 1)
-    }
-
-    /// `registration` of `epoll`, checked to register descriptor `fd` as it
-    /// is now: close unregisters a descriptor from every instance, so one
-    /// left for an earlier socket of `fd` is a bug of the shim.
-    fn checked(generations: &[u64], fd: Fd, registration: &Registration) {
-        assert_eq!(
-            registration.generation, generations[fd],
-            "an epoll registration of descriptor {fd} outlived its socket"
-        );
     }
 
     fn index(fd: i32) -> Result<Fd> {
@@ -1783,13 +1829,26 @@ impl Owner {
         mask
     }
 
-    /// Note an event of socket `fd` that may change the conditions `key`:
-    /// list its registrations interested in them, the EPOLLET ones only
-    /// if `edge`.
+    /// Note an event of socket `fd` that may change the conditions `key`
+    /// (`notify_socket`).
     fn notify(&mut self, fd: Fd, key: u32, edge: bool) {
-        let Ok(socket) = self.socket_mut(fd) else {
+        let Ok(socket) = Self::socket_in(&mut self.descriptors, fd) else {
             return;
         };
+        Self::notify_socket(&mut self.ready_lists, socket, fd, key, edge);
+    }
+
+    /// Note an event of `socket`, descriptor `fd`, that may change the
+    /// conditions `key`: list it on the ready lists of its registrations
+    /// interested in them, the EPOLLET ones only if `edge`.
+    #[inline(always)]
+    fn notify_socket(
+        ready_lists: &mut [VecDeque<Fd>],
+        socket: &mut Socket,
+        fd: Fd,
+        key: u32,
+        edge: bool,
+    ) {
         // A Readable makes the socket readable until its next read; any
         // other event that may change its readability leaves it to readiness.
         if key == READABLE {
@@ -1797,38 +1856,15 @@ impl Owner {
         } else if key & EPOLLIN != 0 {
             socket.read = ReadState::Unknown;
         }
-        // One instance, the common case, lists it without taking the list.
-        if let [epfd] = socket.watchers[..] {
-            self.list(epfd, fd, key, edge);
-            return;
-        }
-        if socket.watchers.is_empty() {
-            return;
-        }
-        let watchers = std::mem::take(&mut socket.watchers);
-        for &epfd in &watchers {
-            self.list(epfd, fd, key, edge);
-        }
-        self.socket_mut(fd).expect("socket").watchers = watchers;
-    }
-
-    /// `notify`'s listing of socket `fd` on epoll `epfd`, if its
-    /// registration wants it.
-    fn list(&mut self, epfd: Fd, fd: Fd, key: u32, edge: bool) {
-        let Some(Some(Descriptor::Epoll(epoll))) = self.descriptors.get_mut(epfd) else {
-            return;
-        };
-        let Some(registration) = epoll.registration(fd) else {
-            return;
-        };
-        Self::checked(&self.generations, fd, registration);
-        if !registration.queued
-            && !registration.disabled
-            && key & (registration.events | EPOLLERR | EPOLLHUP) != 0
-            && (edge || registration.events & EPOLLET == 0)
-        {
-            registration.queued = true;
-            epoll.ready.push_back(fd);
+        for registration in &mut socket.registrations {
+            if !registration.queued
+                && !registration.disabled
+                && key & (registration.events | EPOLLERR | EPOLLHUP) != 0
+                && (edge || registration.events & EPOLLET == 0)
+            {
+                registration.queued = true;
+                ready_lists[registration.epfd].push_back(fd);
+            }
         }
     }
 
@@ -2034,7 +2070,7 @@ impl Owner {
         self.shim.accepted_nagle += u64::from(!nodelay);
         self.shim.send_locks += u64::from(locked.0.is_some());
         self.shim.receive_locks += u64::from(locked.1.is_some());
-        self.connections.insert(id, new);
+        self.bind_record(id, new);
         // What came before the accept is readable at once: ntcp queued the
         // accept's own Readable for it, which the next drain hands out,
         // before the next full drive (module docs).
@@ -2087,7 +2123,7 @@ impl Owner {
             socket.local = Some(ipv4(info.local));
         }
         let nonblocking = socket.nonblocking;
-        self.connections.insert(id, fd);
+        self.bind_record(id, fd);
         // The SYN leaves at once.
         self.flush_now();
         if nonblocking {
@@ -2302,7 +2338,41 @@ impl Owner {
             // to the first it cannot take whole, and that many bytes are
             // the call's, as sendmsg's copy. The residence diagnostic
             // writes slice by slice, each with its timestamps.
-            if buffers.len() > 1 && self.probe.is_none() {
+            if let [buffer] = buffers
+                && self.probe.is_none()
+            {
+                // One buffer and no probe: the write and the push that ends
+                // the call, if it does, in one turn of the network (the
+                // push's tick read after the write, as `now` reads it), as
+                // `written` pushes; a push that reports more goes on as
+                // `push`.
+                let clock = self.clock_source();
+                let turn = &mut self.turn;
+                let status = self
+                    .net
+                    .write_turn(id, &buffer[skip..], nonblocking, clock, turn);
+                match status {
+                    TurnStatus::Written => total += turn.accepted,
+                    TurnStatus::Pushed | TurnStatus::PushFailed => {
+                        let (accepted, now) = (turn.accepted, turn.tick);
+                        total += accepted;
+                        self.shim.clock_reads += 1;
+                        self.last_tick = now;
+                        let again = if status == TurnStatus::Pushed {
+                            self.pushed_report(now, self.turn.push)
+                        } else {
+                            let e = self.turn.error.take().expect("a failed push's error");
+                            self.push_failed(e)
+                        };
+                        if again {
+                            self.push(id);
+                        }
+                        return Ok(total as isize);
+                    }
+                    TurnStatus::WouldBlock => {}
+                    TurnStatus::WriteFailed => failure = turn.error.take(),
+                }
+            } else if buffers.len() > 1 && self.probe.is_none() {
                 let slices = buffers.iter().filter_map(|buffer| {
                     let from = skip;
                     skip = skip.saturating_sub(buffer.len());
@@ -2413,7 +2483,6 @@ impl Owner {
                 let mut lingering = None;
                 match socket.state {
                     State::Connecting(id) | State::Connected(id) => {
-                        self.connections.remove(id);
                         if let Some(probe) = &mut self.probe {
                             probe.closed(id);
                         }
@@ -2426,14 +2495,13 @@ impl Owner {
                         self.listeners_changed = true;
                         let _ = self.net.close_listener(listener);
                     }
-                    // A connect the network's stop failed is still mapped.
-                    State::Failed => self.connections.release(fd),
-                    State::Fresh => {}
+                    State::Failed | State::Fresh => {}
                 }
-                for epfd in socket.watchers {
+                for registration in socket.registrations {
+                    let epfd = registration.epfd;
                     if let Ok(epoll) = self.epoll_mut(epfd) {
-                        epoll.unregister(fd);
-                        epoll.ready.retain(|&f| f != fd);
+                        epoll.sockets.retain(|&s| s != fd);
+                        self.ready_lists[epfd].retain(|&f| f != fd);
                     }
                 }
                 if let Some((id, wait)) = lingering {
@@ -2441,15 +2509,15 @@ impl Owner {
                 }
             }
             Descriptor::Epoll(epoll) => {
-                for (socket, registration) in epoll.registrations.iter().enumerate() {
-                    let Some(registration) = registration else {
-                        continue;
-                    };
-                    if let Ok(socket) = self.socket_mut(socket) {
-                        socket.watchers.retain(|&e| e != fd);
+                for socket in epoll.sockets {
+                    if let Ok(socket) = self.socket_mut(socket)
+                        && let Some(i) = socket.registrations.iter().position(|r| r.epfd == fd)
+                    {
+                        let registration = socket.registrations.remove(i);
                         socket.edge_watchers -= usize::from(registration.events & EPOLLET != 0);
                     }
                 }
+                self.ready_lists[fd].clear();
             }
         }
         Ok(0)
@@ -2694,7 +2762,11 @@ impl Owner {
     // =========================================================================
 
     pub fn epoll_create(&mut self) -> Result<i32> {
-        Ok(self.allocate(Descriptor::Epoll(Epoll::default()))? as i32)
+        let epfd = self.allocate(Descriptor::Epoll(Epoll::default()))?;
+        if epfd >= self.ready_lists.len() {
+            self.ready_lists.resize_with(epfd + 1, VecDeque::new);
+        }
+        Ok(epfd as i32)
     }
 
     pub fn epoll_ctl(
@@ -2724,7 +2796,7 @@ impl Owner {
         match op {
             libc::EPOLL_CTL_ADD | libc::EPOLL_CTL_MOD => {
                 let (events, data) = event.ok_or(libc::EFAULT)?;
-                let exists = self.epoll_mut(epfd)?.registration(fd).is_some();
+                let exists = Self::registered(self.socket_mut(fd)?, epfd).is_some();
                 if op == libc::EPOLL_CTL_ADD && exists {
                     return Err(libc::EEXIST);
                 }
@@ -2734,19 +2806,13 @@ impl Owner {
                 // Readiness the socket has now is reported, as Linux polls a
                 // new registration.
                 let ready = self.readiness(fd) & (events | EPOLLERR | EPOLLHUP) != 0;
-                let generation = self.generations[fd];
-                let epoll = self.epoll_mut(epfd)?;
-                let old = epoll.registration(fd);
-                if let Some(old) = &old {
-                    assert_eq!(
-                        old.generation, generation,
-                        "a registration outlived its socket"
-                    );
-                }
-                let queued = old.as_ref().is_some_and(|r| r.queued);
-                let was_edge = old.is_some_and(|r| r.events & EPOLLET != 0);
+                let drain = self.drains + 1;
+                let socket = Self::socket_in(&mut self.descriptors, fd)?;
+                let old = Self::registered(socket, epfd);
+                let queued = old.is_some_and(|i| socket.registrations[i].queued);
+                let was_edge = old.is_some_and(|i| socket.registrations[i].events & EPOLLET != 0);
                 let mut registration = Registration {
-                    generation,
+                    epfd,
                     events,
                     data,
                     queued,
@@ -2754,13 +2820,11 @@ impl Owner {
                 };
                 if ready && !queued {
                     registration.queued = true;
-                    epoll.ready.push_back(fd);
+                    self.ready_lists[epfd].push_back(fd);
                 }
-                epoll.register(fd, registration);
-                let drain = self.drains + 1;
-                let socket = self.socket_mut(fd)?;
-                if !exists {
-                    socket.watchers.push(epfd);
+                match old {
+                    Some(i) => socket.registrations[i] = registration,
+                    None => socket.registrations.push(registration),
                 }
                 socket.edge_watchers -= usize::from(was_edge);
                 socket.edge_watchers += usize::from(events & EPOLLET != 0);
@@ -2770,50 +2834,55 @@ impl Owner {
                 if events & EPOLLET != 0 && socket.read_drain == drain {
                     self.read_left = true;
                 }
+                if !exists {
+                    self.epoll_mut(epfd)?.sockets.push(fd);
+                }
             }
             libc::EPOLL_CTL_DEL => {
-                let epoll = self.epoll_mut(epfd)?;
-                let Some(old) = epoll.unregister(fd) else {
+                let socket = self.socket_mut(fd)?;
+                let Some(i) = Self::registered(socket, epfd) else {
                     return Err(libc::ENOENT);
                 };
-                epoll.ready.retain(|&f| f != fd);
-                let socket = self.socket_mut(fd)?;
-                socket.watchers.retain(|&e| e != epfd);
+                let old = socket.registrations.remove(i);
                 socket.edge_watchers -= usize::from(old.events & EPOLLET != 0);
+                self.ready_lists[epfd].retain(|&f| f != fd);
+                self.epoll_mut(epfd)?.sockets.retain(|&s| s != fd);
             }
             _ => return Err(libc::EINVAL),
         }
         Ok(0)
     }
 
+    /// The index of `socket`'s registration with epoll `epfd`, if any.
+    fn registered(socket: &Socket, epfd: Fd) -> Option<usize> {
+        socket.registrations.iter().position(|r| r.epfd == epfd)
+    }
+
     /// The ready registrations of `epfd`, at most `max`: each listed one
     /// polled again, dropped if it is not ready.
     fn collect(&mut self, epfd: Fd, out: &mut Vec<(u32, u64)>, max: usize) {
-        let Ok(epoll) = self.epoll_mut(epfd) else {
-            return;
-        };
-        if epoll.ready.is_empty() {
+        if self.epoll_mut(epfd).is_err() {
             return;
         }
-        // Out of the table while its listed sockets are polled: one lookup
-        // each.
-        let mut epoll = std::mem::take(epoll);
-        for _ in 0..epoll.ready.len() {
+        let ready = &mut self.ready_lists[epfd];
+        for _ in 0..ready.len() {
             if out.len() == max {
                 break;
             }
-            let Some(fd) = epoll.ready.pop_front() else {
+            let Some(fd) = ready.pop_front() else {
                 break;
             };
             // Close and EPOLL_CTL_DEL take a descriptor off the lists it is
-            // on: a listed one is a registered socket.
+            // on: a listed one is a registered socket. One its socket holds
+            // no registration of (a descriptor given again without close's
+            // unregistering it) is a bug of the shim.
             let Some(Some(Descriptor::Socket(socket))) = self.descriptors.get_mut(fd) else {
                 unreachable!("epoll {epfd} lists descriptor {fd}, which is no socket");
             };
-            let Some(registration) = epoll.registration(fd) else {
-                continue;
+            let Some(i) = Self::registered(socket, epfd) else {
+                panic!("an epoll registration of descriptor {fd} outlived its socket");
             };
-            Self::checked(&self.generations, fd, registration);
+            let registration = &mut socket.registrations[i];
             registration.queued = false;
             if registration.disabled {
                 continue;
@@ -2824,19 +2893,19 @@ impl Owner {
                 None => Self::poll(&mut *self.net, socket) & (events | EPOLLERR | EPOLLHUP),
             };
             if mask != 0 {
+                let registration = &mut socket.registrations[i];
                 out.push((mask, registration.data));
                 if events & EPOLLONESHOT != 0 {
                     registration.disabled = true;
                 } else if events & EPOLLET == 0 {
                     // Level-triggered: polled again on the next wait.
                     registration.queued = true;
-                    epoll.ready.push_back(fd);
+                    ready.push_back(fd);
                 }
             }
             // Otherwise not listed: the poll (or a draining read) armed what
             // it waits for, and its next event lists it.
         }
-        self.descriptors[epfd] = Some(Descriptor::Epoll(epoll));
     }
 
     /// Whether only level-triggered registrations watch `socket` and the
@@ -2972,18 +3041,23 @@ impl Owner {
         self.socket(fd).unwrap().1.read_drain == 0
     }
 
-    /// The descriptor the shim maps connection `id` to.
-    pub(crate) fn mapped(&self, id: ConnId) -> Option<Fd> {
-        self.connections.get(id)
+    /// The record socket `fd`'s connection is bound to: its index and
+    /// generation now.
+    pub(crate) fn record_of(&self, fd: i32) -> RecordKey {
+        let index = fd as usize;
+        RecordKey {
+            index,
+            generation: self.generations[index],
+        }
     }
 
     /// Take `event` as if a drain handed it out.
-    pub(crate) fn raise(&mut self, event: Event) {
+    pub(crate) fn raise(&mut self, event: Event<RecordTarget>) {
         self.apply(event);
     }
 
     /// A bug of the shim: socket `fd` forgets its connection, which stays
-    /// mapped to it.
+    /// bound to it.
     pub(crate) fn forget(&mut self, fd: i32) {
         self.socket(fd).expect("socket").1.state = State::Fresh;
     }
@@ -3004,7 +3078,7 @@ mod tests {
         full: u64,
         flush: u64,
         ticks: Vec<(u64, bool)>,
-        /// Its drain_events calls.
+        /// Its drain_record_events calls.
         drains: u64,
         /// What its full drives report of events_pending; None: every drive
         /// fails, with `error` (None: Stopped).
@@ -3155,7 +3229,10 @@ mod tests {
             drives.deadline_asks += 1;
             drives.deadline
         }
-        fn drain_events(&mut self, _: &mut [Event]) -> DrainReport {
+        fn bind_record(&mut self, _: ConnId, _: RecordKey) -> ntcp_native::Result<()> {
+            unimplemented!()
+        }
+        fn drain_record_events(&mut self, _: &mut [Event<RecordTarget>]) -> DrainReport {
             self.drives.borrow_mut().drains += 1;
             DrainReport {
                 written: 0,
@@ -3694,8 +3771,9 @@ mod tests {
             owner.epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, Some((EPOLLOUT, 1))),
             Ok(0)
         );
-        // A bug of the shim: the descriptor is given again without close's
-        // unregistering it.
+        // A bug of the shim: the descriptor is given again, to a new socket,
+        // without close's unregistering it.
+        owner.descriptors[fd as usize] = Some(Descriptor::Socket(Socket::new(false)));
         owner.generations[fd as usize] += 1;
         let _ = owner.epoll_wait(epfd, 8, 0);
     }

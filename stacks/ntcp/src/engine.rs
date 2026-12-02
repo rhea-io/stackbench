@@ -3,9 +3,9 @@
 
 use ntcp_io::{PacketIo, PacketLayer, TxOutcome};
 use ntcp_native::{
-    ConnId, ConnectOptions, ConnectionInfo, Counters, DrainReport, DriveReport, Event,
-    IcmpOutputCounters, Instant, ListenerId, Network, PushReport, ReadOutcome, Readiness, Result,
-    TimestampEvent, WorkBudget, WriteOptions, WriteReceipt,
+    ConnId, ConnectOptions, ConnectionInfo, Counters, DrainReport, DriveReport, Error, Event,
+    IcmpOutputCounters, Instant, ListenerId, Network, PushReport, ReadOutcome, Readiness,
+    RecordKey, RecordTarget, Result, TimestampEvent, WorkBudget, WriteOptions, WriteReceipt,
 };
 use std::io;
 use std::net::SocketAddr;
@@ -54,6 +54,82 @@ pub struct TxExternal {
     pub zero_copy: bool,
 }
 
+/// The owner's clock as a whole-turn write reads it for its push
+/// (`Owner::now`): CLOCK_MONOTONIC (a unit test's clock in its place), never
+/// below `floor`, the last tick the owner gave ntcp.
+#[derive(Clone, Copy)]
+pub struct Clock {
+    pub floor: Instant,
+    #[cfg(test)]
+    pub read: fn() -> u64,
+}
+
+impl Clock {
+    #[inline(always)]
+    pub fn now(self) -> Instant {
+        #[cfg(not(test))]
+        let read = crate::owner::monotonic_ns();
+        #[cfg(test)]
+        let read = (self.read)();
+        self.floor.max(read)
+    }
+}
+
+/// What a whole-turn write did (`Engine::write_turn`), written in place by
+/// the engine; its TurnStatus tells which fields hold it. Flat, so that no
+/// nested Option<Result<..>> is moved across the vtable; the error alone,
+/// written only on a failure's cold path, is no plain value.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct WriteTurn {
+    /// The bytes the write took (Written, Pushed, PushFailed).
+    pub accepted: usize,
+    /// The tick the push read (Pushed, PushFailed).
+    pub tick: Instant,
+    /// The push's report (Pushed).
+    pub push: PushReport,
+    /// The push's error (PushFailed) or the write's (WriteFailed), until
+    /// the owner takes it.
+    pub error: Option<Error>,
+}
+
+/// Which of a whole-turn write's outcomes WriteTurn holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum TurnStatus {
+    /// The write took `accepted` bytes and pushed nothing.
+    Written,
+    /// The write took `accepted` bytes, and the push at `tick` reported
+    /// `push`.
+    Pushed,
+    /// The write took `accepted` bytes, and the push at `tick` failed with
+    /// `error`.
+    PushFailed,
+    /// The write took nothing for want of room (Error::WouldBlock).
+    WouldBlock,
+    /// The write failed with `error`.
+    WriteFailed,
+}
+
+impl WriteTurn {
+    #[cold]
+    #[inline(never)]
+    fn write_failed(&mut self, error: Error) -> TurnStatus {
+        if error.is_would_block() {
+            return TurnStatus::WouldBlock;
+        }
+        self.error = Some(error);
+        TurnStatus::WriteFailed
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_failed(&mut self, error: Error) -> TurnStatus {
+        self.error = Some(error);
+        TurnStatus::PushFailed
+    }
+}
+
 pub trait Engine {
     fn connect_with(&mut self, peer: SocketAddr, options: ConnectOptions) -> Result<ConnId>;
     fn listen(&mut self, port: u16, backlog: usize) -> Result<ListenerId>;
@@ -69,6 +145,37 @@ pub trait Engine {
         })
     }
     fn try_write(&mut self, id: ConnId, data: &[u8]) -> Result<usize>;
+    /// Network::write_turn: try_write of `data` and, where it took all of
+    /// it or, with `push_short`, some, the push of `id` at `clock`'s tick,
+    /// read once after the write, into `turn`, which the status names the
+    /// fields of. The push's error comes with the bytes taken. The default
+    /// makes it of try_write and push, so that a wrapper's hooks of either
+    /// stay effective.
+    fn write_turn(
+        &mut self,
+        id: ConnId,
+        data: &[u8],
+        push_short: bool,
+        clock: Clock,
+        turn: &mut WriteTurn,
+    ) -> TurnStatus {
+        let accepted = match self.try_write(id, data) {
+            Ok(accepted) => accepted,
+            Err(e) => return turn.write_failed(e),
+        };
+        turn.accepted = accepted;
+        if accepted == 0 || (accepted < data.len() && !push_short) {
+            return TurnStatus::Written;
+        }
+        turn.tick = clock.now();
+        match self.push(id, turn.tick) {
+            Ok(report) => {
+                turn.push = report;
+                TurnStatus::Pushed
+            }
+            Err(e) => turn.push_failed(e),
+        }
+    }
     /// Network::try_write_vectored: `bufs` as one send, PUSH only on the
     /// last byte taken; partial at the first slice it cannot take whole.
     fn try_write_vectored(&mut self, id: ConnId, bufs: &[io::IoSlice<'_>]) -> Result<WriteReceipt>;
@@ -114,7 +221,12 @@ pub trait Engine {
     /// pushes; None: only input or a call gives it work. Ticks are the
     /// owner's CLOCK_MONOTONIC nanoseconds, as every Instant it passes.
     fn next_deadline(&self) -> Option<Instant>;
-    fn drain_events(&mut self, out: &mut [Event]) -> DrainReport;
+    /// Network::bind_record: from the next drain on, connection `id`'s
+    /// events name `key`, the descriptor that holds it.
+    fn bind_record(&mut self, id: ConnId, key: RecordKey) -> Result<()>;
+    /// Network::drain_record_events: drain_events, a bound connection's
+    /// events naming its key (`Bound`), any other's its id (`Unbound`).
+    fn drain_record_events(&mut self, out: &mut [Event<RecordTarget>]) -> DrainReport;
     fn is_stopped(&self) -> bool;
     /// Network::failure, as text: why the network stopped, where an error
     /// (a drive's, since ntcp 911b4d7) stopped it.
@@ -150,6 +262,35 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn try_write(&mut self, id: ConnId, data: &[u8]) -> Result<usize> {
         Network::try_write(self, id, data, WriteOptions::default()).map(|r| r.accepted)
+    }
+    fn write_turn(
+        &mut self,
+        id: ConnId,
+        data: &[u8],
+        push_short: bool,
+        clock: Clock,
+        turn: &mut WriteTurn,
+    ) -> TurnStatus {
+        // Network::write_turn gives back the tick its push read, a failed
+        // push's too (ntcp 366b12c8).
+        match Network::write_turn(self, id, data, push_short, || clock.now()) {
+            Ok((accepted, None)) => {
+                turn.accepted = accepted;
+                TurnStatus::Written
+            }
+            Ok((accepted, Some((tick, Ok(report))))) => {
+                turn.accepted = accepted;
+                turn.tick = tick;
+                turn.push = report;
+                TurnStatus::Pushed
+            }
+            Ok((accepted, Some((tick, Err(e))))) => {
+                turn.accepted = accepted;
+                turn.tick = tick;
+                turn.push_failed(e)
+            }
+            Err(e) => turn.write_failed(e),
+        }
     }
     fn try_write_with(
         &mut self,
@@ -225,8 +366,11 @@ impl<P: Backend> Engine for Network<P> {
     fn next_deadline(&self) -> Option<Instant> {
         Network::next_deadline(self)
     }
-    fn drain_events(&mut self, out: &mut [Event]) -> DrainReport {
-        Network::drain_events(self, out)
+    fn bind_record(&mut self, id: ConnId, key: RecordKey) -> Result<()> {
+        Network::bind_record(self, id, key)
+    }
+    fn drain_record_events(&mut self, out: &mut [Event<RecordTarget>]) -> DrainReport {
+        Network::drain_record_events(self, out)
     }
     fn is_stopped(&self) -> bool {
         Network::is_stopped(self)
