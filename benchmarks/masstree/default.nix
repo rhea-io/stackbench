@@ -41,14 +41,17 @@ let
         doCheck = false;
       });
 
-      socketMuxPkg = socket-mux.makeSocketMux {
+      socketMuxPkg = socket-mux.makeSocketMux ({
         inherit tracepoint latency_trace sanitizer build_type backend compiler profiling local_dev;
         # Masstree links jemalloc; keep Seastar's allocator private to Seastar
         # and its adapter (as Knot, HAProxy, ClickHouse and Manticore do).
         seastarPrivateAllocator = backend == "seastar"
           && sanitizer == ""
           && builtins.elem build_type [ "Release" "RelWithDebInfo" ];
-      };
+      } // pkgs.lib.optionalAttrs (backend == "ntcp") {
+        # mtd serves on DPDK alone: no Network on ntcp's loopback link.
+        ntcp_loopback = false;
+      });
       # Older stacks expose their actual DPDK as an input rather than passthru
       # (as Knot, HAProxy and Manticore select it).
       nativeDpdkInputs = pkgs.lib.unique (pkgs.lib.filter
