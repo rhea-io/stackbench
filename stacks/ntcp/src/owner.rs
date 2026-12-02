@@ -2886,26 +2886,22 @@ impl Owner {
         // since the last left: the base of the timeout, which so starts no
         // earlier than the call, and of the spin; nothing was ready from
         // there until a drive finds events (its own tick) or the timeout.
-        let mut first = None;
-        let mut deadline = None;
+        // The tick a pass's last drive read and gave ntcp (neither drain nor
+        // collect reads the clock).
+        let (mut report, mut more) = self.service();
+        let first = self.last_tick;
+        self.collect(epfd, &mut out, max);
+        if !out.is_empty() {
+            // Found by the first pass: no spin, no timeout to start.
+            self.shim.events_per_wait[event_bucket(out.len())] += 1;
+            self.ready = out;
+            return Ok(&self.ready);
+        }
+        let deadline = u64::try_from(timeout_ms)
+            .ok()
+            .map(|ms| first.saturating_add(ms.saturating_mul(1_000_000)));
+        let mut tick = first;
         loop {
-            let (report, more) = self.service();
-            // The tick the pass's last drive read and gave ntcp (neither
-            // drain nor collect reads the clock).
-            let tick = self.last_tick;
-            let first = *first.get_or_insert_with(|| {
-                deadline = u64::try_from(timeout_ms)
-                    .ok()
-                    .map(|ms| tick.saturating_add(ms.saturating_mul(1_000_000)));
-                tick
-            });
-            self.collect(epfd, &mut out, max);
-            if !out.is_empty() {
-                self.shim.events_per_wait[event_bucket(out.len())] += 1;
-                self.waited(first, tick);
-                self.ready = out;
-                return Ok(&self.ready);
-            }
             if deadline.is_some_and(|d| tick >= d) {
                 self.shim.empty_epoll_waits += 1;
                 self.waited(first, tick);
@@ -2914,6 +2910,15 @@ impl Owner {
             }
             if !more && !report.is_some_and(|r| r.more_work) {
                 self.idle(report, deadline);
+            }
+            (report, more) = self.service();
+            tick = self.last_tick;
+            self.collect(epfd, &mut out, max);
+            if !out.is_empty() {
+                self.shim.events_per_wait[event_bucket(out.len())] += 1;
+                self.waited(first, tick);
+                self.ready = out;
+                return Ok(&self.ready);
             }
         }
     }
