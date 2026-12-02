@@ -20,11 +20,15 @@ mod residence;
 mod status;
 
 use config::{Config, Io};
-use engine::{Engine, Hub, Wire};
+use engine::Engine;
+#[cfg(loopback)]
+use engine::Hub;
+#[cfg(any(test, loopback))]
+use engine::Wire;
 use errno::KeepErrno;
-use ntcp_native::{
-    DEFAULT_FLOW_KEY, FlowOwnership, Network, NetworkConfig, SharedFlowLimits, SharedFlows,
-};
+#[cfg(any(test, loopback))]
+use ntcp_native::DEFAULT_FLOW_KEY;
+use ntcp_native::{FlowOwnership, Network, NetworkConfig, SharedFlowLimits, SharedFlows};
 use owner::Owner;
 use serde_json::{Map, Value, json};
 use status::Status;
@@ -32,12 +36,14 @@ use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::os::fd::{FromRawFd, OwnedFd};
+#[cfg(loopback)]
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Packets each owner's handoff inbox holds on the loopback link.
+#[cfg(any(test, loopback))]
 const LOOPBACK_INBOX: usize = 1024;
 
 /// Flows of each owner's share that other owners may hold at once, having
@@ -49,7 +55,9 @@ const REDIRECTED_FLOWS: usize = 256;
 
 /// What owner i takes at ntcp_mux_thread_init.
 enum Seed {
+    #[cfg(loopback)]
     Loopback(UnixDatagram),
+    #[cfg(loopback)]
     Peer(Hub),
     #[cfg(feature = "dpdk")]
     Dpdk(ntcp_io_dpdk::QueueHandle),
@@ -531,6 +539,7 @@ fn packet_bytes(config: &Config) -> usize {
 /// Ownership by ntcp's own key over a round-robin table, for links that
 /// steer by no hash: entries enough that owners not a power of two in
 /// number still own nearly equal shares.
+#[cfg(any(test, loopback))]
 fn software_ownership(owners: usize) -> FlowOwnership {
     FlowOwnership::Hash {
         key: DEFAULT_FLOW_KEY.to_vec(),
@@ -611,8 +620,9 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
     let buffer = GroupMemory::of(memory.bytes);
     let limits = BufferLimits::of(&config)?;
     let owners = config.owners;
-    #[cfg_attr(not(feature = "dpdk"), allow(unused_mut))]
+    #[cfg_attr(not(loopback), allow(unused_mut))]
     let mut global = match config.io {
+        #[cfg(loopback)]
         Io::LoopbackPair => {
             let mut members = Vec::with_capacity(owners);
             let mut links = Vec::with_capacity(owners);
@@ -713,7 +723,15 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
                 "this build has no DPDK support (the \"dpdk\" feature)".to_owned(),
             ));
         }
+        #[cfg(not(loopback))]
+        Io::LoopbackPair => {
+            return Err((
+                libc::ENOTSUP,
+                "this build has no loopback-pair support (the \"loopback\" feature)".to_owned(),
+            ));
+        }
     };
+    #[cfg(loopback)]
     if global.config.io == Io::LoopbackPair {
         // Every frame of the address lands on owner 0's link.
         let tso = json!({"requested": false, "active": false});
@@ -939,7 +957,7 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
         rx_frame_budget,
     } = match seed {
         // The diagnostic's synthetic device clock on the loopback link.
-        #[cfg(feature = "dpdk")]
+        #[cfg(all(feature = "dpdk", loopback))]
         Seed::Loopback(socket) if config.residence => build(
             network,
             engine::Stamped(Wire(socket)),
@@ -949,13 +967,15 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
             share,
         )
         .map_err(built)?,
-        #[cfg(feature = "dpdk")]
+        #[cfg(all(feature = "dpdk", loopback))]
         Seed::Peer(hub) if config.residence => {
             build(network, engine::Stamped(hub), membership, now, None, share).map_err(built)?
         }
+        #[cfg(loopback)]
         Seed::Loopback(socket) => {
             build(network, Wire(socket), membership, now, None, share).map_err(built)?
         }
+        #[cfg(loopback)]
         Seed::Peer(hub) => build(network, hub, membership, now, None, share).map_err(built)?,
         #[cfg(feature = "dpdk")]
         Seed::Dpdk(handle) => {

@@ -4,6 +4,7 @@
 //! owner and the peer (owners 0 and 1). No DPDK and no hardware.
 //!
 //! The stack is process-wide, so the tests take turns.
+#![cfg(loopback)]
 
 use ntcp_mux::*;
 use std::ffi::CString;

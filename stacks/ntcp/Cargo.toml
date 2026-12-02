@@ -15,12 +15,16 @@ name = "ntcp_mux"
 crate-type = ["staticlib", "rlib"]
 
 [features]
-default = ["dpdk"]
+default = ["dpdk", "loopback"]
 # DPDK ports ("io": "dpdk"). The archive references DPDK's symbols and
 # leaves its static linkage to ntcp-mux.pc: ntcp-io-dpdk's "static" feature
 # would bundle every DPDK archive into libntcp_mux.a without the
 # whole-archive linkage its drivers' constructors need.
 dpdk = ["dep:ntcp-io-dpdk"]
+# The test link ("io": "loopback-pair"), which a build without "dpdk" has
+# regardless (build.rs). A DPDK build without it compiles no Network on the
+# link's backends beside DPDK's; default.nix builds such archives on request.
+loopback = []
 
 # The flake input "ntcp" pins the same rev.
 [dependencies]

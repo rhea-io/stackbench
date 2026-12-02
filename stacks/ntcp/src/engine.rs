@@ -1,7 +1,9 @@
 //! The owner's ntcp Network behind one object-safe interface, so that the
 //! descriptor layer is the same for every packet backend.
 
-use ntcp_io::{PacketIo, PacketLayer, TxOutcome};
+use ntcp_io::PacketIo;
+#[cfg(any(test, loopback))]
+use ntcp_io::{PacketLayer, TxOutcome};
 use ntcp_native::{
     ConnId, ConnectOptions, ConnectionInfo, Counters, DrainReport, DriveReport, Error, Event,
     IcmpOutputCounters, Instant, ListenerId, Network, PushReport, ReadOutcome, Readiness,
@@ -9,7 +11,10 @@ use ntcp_native::{
 };
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(any(test, loopback))]
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{OwnedFd, RawFd};
+#[cfg(any(test, loopback))]
 use std::os::unix::net::UnixDatagram;
 
 /// A packet backend of an owner's Network.
@@ -423,8 +428,10 @@ impl<P: Backend> Engine for Network<P> {
 
 /// An owner's end of the loopback link: a nonblocking AF_UNIX datagram
 /// socket whose datagrams are raw IPv4 packets.
+#[cfg(any(test, loopback))]
 pub struct Wire(pub UnixDatagram);
 
+#[cfg(any(test, loopback))]
 impl PacketIo for Wire {
     fn layer(&self) -> PacketLayer {
         PacketLayer::Ip
@@ -445,6 +452,7 @@ impl PacketIo for Wire {
     }
 }
 
+#[cfg(any(test, loopback))]
 impl Backend for Wire {
     fn wait_fd(&self) -> Option<RawFd> {
         Some(self.0.as_raw_fd())
@@ -454,6 +462,7 @@ impl Backend for Wire {
 /// The loopback peer's end of every owner's link, as a port without
 /// steering: it receives from all of them and sends everything to owner 0,
 /// which hands each flow it does not own to its owner.
+#[cfg(any(test, loopback))]
 pub struct Hub {
     links: Vec<UnixDatagram>,
     next: usize,
@@ -461,6 +470,7 @@ pub struct Hub {
     epoll: OwnedFd,
 }
 
+#[cfg(any(test, loopback))]
 impl Hub {
     pub fn new(links: Vec<UnixDatagram>) -> io::Result<Self> {
         // SAFETY: plain system call; the descriptor is owned below.
@@ -496,6 +506,7 @@ impl Hub {
     }
 }
 
+#[cfg(any(test, loopback))]
 impl PacketIo for Hub {
     fn layer(&self) -> PacketLayer {
         PacketLayer::Ip
@@ -521,6 +532,7 @@ impl PacketIo for Hub {
     }
 }
 
+#[cfg(any(test, loopback))]
 impl Backend for Hub {
     fn wait_fd(&self) -> Option<RawFd> {
         Some(self.epoll.as_raw_fd())
@@ -574,10 +586,10 @@ impl Backend for ntcp_io_dpdk::HostedQueue {
 /// of a synthetic device clock, a linear function of CLOCK_MONOTONIC that
 /// `read_device_clock` reads, as a device's would: the residence
 /// diagnostic on the loopback link, whose own packets have no timestamps.
-#[cfg(feature = "dpdk")]
+#[cfg(all(feature = "dpdk", any(test, loopback)))]
 pub struct Stamped<P>(pub P);
 
-#[cfg(feature = "dpdk")]
+#[cfg(all(feature = "dpdk", any(test, loopback)))]
 impl<P> Stamped<P> {
     /// Device ticks of 0.8 ns (5 per 4 ns) from an origin of their own.
     pub fn ticks(monotonic_ns: u64) -> u64 {
@@ -590,7 +602,7 @@ impl<P> Stamped<P> {
     };
 }
 
-#[cfg(feature = "dpdk")]
+#[cfg(all(feature = "dpdk", any(test, loopback)))]
 impl<P: PacketIo> PacketIo for Stamped<P> {
     fn layer(&self) -> PacketLayer {
         self.0.layer()
@@ -641,7 +653,7 @@ impl<P: PacketIo> PacketIo for Stamped<P> {
     }
 }
 
-#[cfg(feature = "dpdk")]
+#[cfg(all(feature = "dpdk", any(test, loopback)))]
 impl<P: Backend> Backend for Stamped<P> {
     fn wait_fd(&self) -> Option<RawFd> {
         self.0.wait_fd()
