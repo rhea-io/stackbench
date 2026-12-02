@@ -14,9 +14,13 @@ let
     , compiler ? "gcc"
     , local_dev ? false
     , seastarPrivateAllocator ? false
+      # ntcp's loopback link ("io": "loopback-pair"), which tests.loopback runs on.
+    , ntcp_loopback ? true
     }:
       assert pkgs.lib.assertMsg (!seastarPrivateAllocator || backend == "seastar")
         "Private Seastar allocator is only available for the Seastar backend";
+      assert pkgs.lib.assertMsg (ntcp_loopback || backend == "ntcp")
+        "ntcp_loopback is only for the ntcp backend";
       let
         executor = stack-executor.makeStackExecutor ({
           inherit backend profiling build_type local_dev sanitizer compiler seastarPrivateAllocator;
@@ -44,7 +48,8 @@ let
           if backend == "ntcp" then
             assert ntcp != null;
             ntcp.makeNtcp ({ inherit profiling sanitizer build_type compiler; }
-              // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
+              // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; }
+              // pkgs.lib.optionalAttrs (!ntcp_loopback) { loopback = false; })
           else if backend == "gvisor" then
             assert gvisor != null;
             gvisor.makeGvisor { inherit profiling sanitizer build_type compiler; }
@@ -183,10 +188,11 @@ let
     , compiler ? "gcc"
     , local_dev ? false
     , seastarPrivateAllocator ? false
+    , ntcp_loopback ? true
     }:
     let
       socketMuxLib = makeSocketMuxLib {
-        inherit profiling tracepoint latency_trace sanitizer build_type backend compiler local_dev seastarPrivateAllocator;
+        inherit profiling tracepoint latency_trace sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback;
       };
     in
     let
@@ -199,7 +205,7 @@ let
         inherit (socketMuxLib) backendLibs custom_dpdk requiresWorkerExecution;
         passthru = {
           inherit (socketMuxLib) stackbenchBuild stackbenchLayers;
-        } // pkgs.lib.optionalAttrs (backend == "ntcp") {
+        } // pkgs.lib.optionalAttrs (backend == "ntcp" && ntcp_loopback) {
           # nix build .#frameworks.socket-mux.ntcp.tests.loopback
           tests.loopback = ntcpLoopback {
             mux = joined;
