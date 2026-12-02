@@ -71,7 +71,8 @@
 //!                               "run_ns": 0,
 //!                               "connections": {"open": 0, "nagle": 0,
 //!                                               "listed": [...]},
-//!                               "tx": {"zero_copy": true, "external": 0}},
+//!                               "tx": {"zero_copy": true, "external": 0,
+//!                                      "flush_attempts": 0, ...}},
 //!               "snapshot": null | {"token": "...", "counters": {...},
 //!                                   "refusals": {...}, "shim": {...}}},
 //!  ...]}
@@ -198,7 +199,17 @@
 //! "tx", on an owner of a DPDK queue alone, is that queue's TX when the
 //! counts were taken (engine.rs TxExternal): "zero_copy", whether it sends
 //! payload by extbuf (ntcp-io-dpdk's zero_copy_error is none), and
-//! "external", the packets it sent so (ntcp's count, only growing).
+//! "external", the packets it sent so (ntcp's count, only growing); and its
+//! bursts and flushes (TxBursts, ntcp-io-dpdk's TxQueueStats), each only
+//! growing: "flush_attempts" (flush_transmit calls) and "empty_flushes"
+//! (those with nothing staged), "burst_calls" (rte_eth_tx_burst calls with
+//! a nonempty offer), "packets_offered" and "packets_accepted" over them
+//! (an mbuf chain, a TSO chain, is one), "accepted_per_burst" (33 bins, bin
+//! n the bursts that accepted n), "partial_bursts" (some accepted, not
+//! all), "zero_bursts" (none, bin 0), "completion_cleanup_calls" and
+//! "completion_descriptor_status_calls" (completion-only polls by
+//! rte_eth_tx_done_cleanup and by rte_eth_tx_descriptor_status). The bins
+//! sum to burst_calls, and n times each to packets_accepted.
 //!
 //! "socket_buffers" is how SO_SNDBUF and SO_RCVBUF are taken (owner.rs
 //! SocketBuffers): Linux's net.core.rmem_max and wmem_max, which a request
@@ -693,6 +704,25 @@ pub fn socket_buffers(rmem_max: u32, wmem_max: u32, source: &str) -> Value {
 /// checksums (`rx`) and completes transmitted ones (`tx`).
 pub fn checksum_offload(requested: bool, rx: bool, tx: bool) -> Value {
     json!({"requested": requested, "rx": rx, "tx": tx})
+}
+
+/// A DPDK queue's TX as the status file names it ("tx", module docs).
+pub fn tx(tx: &crate::engine::TxExternal) -> Value {
+    let s = &tx.bursts;
+    json!({
+        "zero_copy": tx.zero_copy,
+        "external": tx.packets,
+        "flush_attempts": s.empty_flushes.wrapping_add(s.nonempty_flushes),
+        "empty_flushes": s.empty_flushes,
+        "burst_calls": s.bursts,
+        "packets_offered": s.packets.wrapping_add(s.unaccepted_packets),
+        "packets_accepted": s.packets,
+        "accepted_per_burst": &s.accepted_per_burst[..],
+        "partial_bursts": s.partial_bursts,
+        "zero_bursts": s.accepted_per_burst[0],
+        "completion_cleanup_calls": s.cleanup_polls,
+        "completion_descriptor_status_calls": s.descriptor_status_polls,
+    })
 }
 
 /// What Cargo built the shim as (build.rs).
@@ -1532,6 +1562,74 @@ mod tests {
             checksum_offload(false, false, false),
             json!({"requested": false, "rx": false, "tx": false})
         );
+    }
+
+    #[test]
+    fn tx_names_each_burst_and_flush_count_and_carries_every_bin() {
+        let mut accepted_per_burst = [0; crate::engine::TX_BURST_BINS];
+        // Two refused, one of 5 of 8, three of 32, one of 7.
+        accepted_per_burst[0] = 2;
+        accepted_per_burst[5] = 1;
+        accepted_per_burst[7] = 1;
+        accepted_per_burst[32] = 3;
+        let bursts = crate::engine::TxBursts {
+            bursts: 7,
+            packets: 5 + 7 + 3 * 32,
+            nonempty_flushes: 4,
+            empty_flushes: 9,
+            partial_bursts: 1,
+            unaccepted_packets: 2 * 6 + 3,
+            cleanup_polls: 11,
+            descriptor_status_polls: 13,
+            accepted_per_burst,
+        };
+        let value = tx(&crate::engine::TxExternal {
+            port: 0,
+            queue: 1,
+            packets: 17,
+            zero_copy: true,
+            bursts,
+        });
+        let mut bins = vec![0u64; 33];
+        bins[0] = 2;
+        bins[5] = 1;
+        bins[7] = 1;
+        bins[32] = 3;
+        assert_eq!(
+            value,
+            json!({
+                "zero_copy": true,
+                "external": 17,
+                "flush_attempts": 13,
+                "empty_flushes": 9,
+                "burst_calls": 7,
+                "packets_offered": 108 + 15,
+                "packets_accepted": 108,
+                "accepted_per_burst": bins,
+                "partial_bursts": 1,
+                "zero_bursts": 2,
+                "completion_cleanup_calls": 11,
+                "completion_descriptor_status_calls": 13,
+            })
+        );
+        // The sums the harness checks.
+        let hist: Vec<u64> = serde_json::from_value(value["accepted_per_burst"].clone()).unwrap();
+        assert_eq!(hist.iter().sum::<u64>(), value["burst_calls"]);
+        let weighted: u64 = hist.iter().enumerate().map(|(n, c)| n as u64 * c).sum();
+        assert_eq!(weighted, value["packets_accepted"]);
+        // A cumulative sum wraps, as the counts do.
+        let wrapped = tx(&crate::engine::TxExternal {
+            bursts: crate::engine::TxBursts {
+                packets: u64::MAX,
+                unaccepted_packets: 2,
+                ..bursts
+            },
+            port: 0,
+            queue: 1,
+            packets: 0,
+            zero_copy: false,
+        });
+        assert_eq!(wrapped["packets_offered"], 1);
     }
 
     fn take_none() -> (Value, Value, Value) {

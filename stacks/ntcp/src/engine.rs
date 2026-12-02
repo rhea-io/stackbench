@@ -45,13 +45,42 @@ pub struct RxTimestamps {
 }
 
 /// A DPDK queue's packets sent by extbuf (HostedQueue::tx_external), and
-/// whether it sends so (HostedQueue::zero_copy_error is none).
+/// whether it sends so (HostedQueue::zero_copy_error is none), with its TX
+/// bursts and flushes. Read for the status alone, never on a request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TxExternal {
     pub port: u16,
     pub queue: u16,
     pub packets: u64,
     pub zero_copy: bool,
+    pub bursts: TxBursts,
+}
+
+/// The bins of TxBursts::accepted_per_burst: ntcp-io-dpdk's TX stage (32
+/// packets) and none.
+pub const TX_BURST_BINS: usize = 33;
+
+/// A DPDK queue's TX bursts and flushes (ntcp-io-dpdk's TxQueueStats, since
+/// ntcp 366b12c8), each only growing from the adapter's creation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TxBursts {
+    /// Calls to rte_eth_tx_burst with a nonempty offer.
+    pub bursts: u64,
+    /// The packets (mbuf chains, a TSO chain one) they accepted.
+    pub packets: u64,
+    /// flush_transmit calls entering with packets staged, and with none.
+    pub nonempty_flushes: u64,
+    pub empty_flushes: u64,
+    /// Bursts that accepted some of their offer, not all.
+    pub partial_bursts: u64,
+    /// The packets bursts offered and did not accept, each retry again.
+    pub unaccepted_packets: u64,
+    /// Completion-only polls by rte_eth_tx_done_cleanup, and by
+    /// rte_eth_tx_descriptor_status.
+    pub cleanup_polls: u64,
+    pub descriptor_status_polls: u64,
+    /// Bin n: the bursts that accepted exactly n packets.
+    pub accepted_per_burst: [u64; TX_BURST_BINS],
 }
 
 /// The owner's clock as a whole-turn write reads it for its push
@@ -523,6 +552,20 @@ impl Backend for ntcp_io_dpdk::HostedQueue {
             queue: self.queue(),
             packets: ntcp_io_dpdk::HostedQueue::tx_external(self),
             zero_copy: self.zero_copy_error().is_none(),
+            bursts: {
+                let s = self.dpdk().tx_queue_stats();
+                TxBursts {
+                    bursts: s.bursts,
+                    packets: s.packets,
+                    nonempty_flushes: s.nonempty_flushes,
+                    empty_flushes: s.empty_flushes,
+                    partial_bursts: s.partial_bursts,
+                    unaccepted_packets: s.unaccepted_packets,
+                    cleanup_polls: s.cleanup_polls,
+                    descriptor_status_polls: s.descriptor_status_polls,
+                    accepted_per_burst: s.accepted_per_burst,
+                }
+            },
         })
     }
 }
