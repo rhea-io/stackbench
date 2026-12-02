@@ -12,6 +12,9 @@ let
     , profiling ? false
     , sanitizer ? ""
     , latency_trace ? false
+      # The loopback link ("io": "loopback-pair") of the tests. Without it the
+      # archive compiles no Network on that link's backends beside DPDK's.
+    , loopback ? true
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
         "ntcp: unsupported build_type";
@@ -97,6 +100,10 @@ let
           source = "meson --buildtype=${dpdkMesonType} (ntcp's nixpkgs DPDK recipe, stacks/ntcp)";
         };
 
+        # The archive's Cargo features; the tests run on the loopback link
+        # whatever the archive's.
+        features = pkgs.lib.optionalString (!loopback) " --no-default-features --features dpdk";
+
         # Cargo's profile, and its directory under target/<triple>.
         profile = if build_type == "Debug" then "debug" else "release";
         cargoProfile = if build_type == "Debug" then "dev" else "release";
@@ -105,14 +112,14 @@ let
         optLevel = if build_type == "Release" then "3" else "2";
         debugLevel = if build_type == "RelWithDebInfo" then "2" else "0";
         shimRecord =
-          if build_type == "Debug" then libs.buildType.follows { inherit build_type; source = "cargo --profile dev"; }
+          if build_type == "Debug" then libs.buildType.follows { inherit build_type; source = "cargo --profile dev${features}"; }
           else {
             build_type = libs.buildType.name build_type;
             opt = "-C opt-level=${optLevel}";
             debug = debugLevel != "0";
             # Cargo writes no compile commands; the status file's "build" reports what it built.
             checked = false;
-            source = "cargo rustc --crate-type staticlib --profile release (codegen-units 1, fat LTO), CARGO_PROFILE_RELEASE_OPT_LEVEL=${optLevel}, CARGO_PROFILE_RELEASE_DEBUG=${debugLevel} (stacks/ntcp)";
+            source = "cargo rustc --crate-type staticlib --profile release (codegen-units 1, fat LTO), CARGO_PROFILE_RELEASE_OPT_LEVEL=${optLevel}, CARGO_PROFILE_RELEASE_DEBUG=${debugLevel}${features} (stacks/ntcp)";
           };
 
         shim = rustPlatform.buildRustPackage {
@@ -131,6 +138,10 @@ let
           };
 
           buildType = profile;
+          buildNoDefaultFeatures = !loopback;
+          buildFeatures = pkgs.lib.optional (!loopback) "dpdk";
+          checkNoDefaultFeatures = false;
+          checkFeatures = [ ];
           CARGO_PROFILE_RELEASE_OPT_LEVEL = optLevel;
           CARGO_PROFILE_RELEASE_DEBUG = debugLevel;
 
@@ -143,7 +154,7 @@ let
           # The archive as a staticlib alone (Cargo passes no -C lto for a unit that
           # is also an rlib), and the library's flags for C and C++ consumers.
           postBuild = ''
-            cargo rustc --frozen --offline --lib --crate-type staticlib --profile ${cargoProfile} \
+            cargo rustc --frozen --offline --lib --crate-type staticlib --profile ${cargoProfile}${features} \
               --target ${stdenv.hostPlatform.rust.rustcTargetSpec} \
               -j "$NIX_BUILD_CORES" -- --print native-static-libs 2> native-static-libs.log
             native=$(sed -n 's/^note: native-static-libs: //p' native-static-libs.log | tail -n 1)
