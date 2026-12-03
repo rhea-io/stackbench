@@ -15,12 +15,15 @@ let
     , local_dev ? false
     , seastarPrivateAllocator ? false
       # ntcp's loopback link ("io": "loopback-pair"), which tests.loopback runs on.
+    , ntcp_rx_poll_window ? false
     , ntcp_loopback ? true
     }:
       assert pkgs.lib.assertMsg (!seastarPrivateAllocator || backend == "seastar")
         "Private Seastar allocator is only available for the Seastar backend";
       assert pkgs.lib.assertMsg (ntcp_loopback || backend == "ntcp")
         "ntcp_loopback is only for the ntcp backend";
+      assert pkgs.lib.assertMsg (!ntcp_rx_poll_window || backend == "ntcp")
+        "ntcp_rx_poll_window requires the ntcp backend";
       let
         executor = stack-executor.makeStackExecutor ({
           inherit backend profiling build_type local_dev sanitizer compiler seastarPrivateAllocator;
@@ -49,6 +52,7 @@ let
             assert ntcp != null;
             ntcp.makeNtcp ({ inherit profiling sanitizer build_type compiler; }
               // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; }
+              // pkgs.lib.optionalAttrs ntcp_rx_poll_window { rx_poll_window = true; }
               // pkgs.lib.optionalAttrs (!ntcp_loopback) { loopback = false; })
           else if backend == "gvisor" then
             assert gvisor != null;
@@ -188,11 +192,12 @@ let
     , compiler ? "gcc"
     , local_dev ? false
     , seastarPrivateAllocator ? false
+    , ntcp_rx_poll_window ? false
     , ntcp_loopback ? true
     }:
     let
       socketMuxLib = makeSocketMuxLib {
-        inherit profiling tracepoint latency_trace sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback;
+        inherit profiling tracepoint latency_trace sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window;
       };
     in
     let
