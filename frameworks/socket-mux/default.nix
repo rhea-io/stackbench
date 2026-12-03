@@ -114,7 +114,7 @@ let
         pname = "socket-mux-${backend}";
         version = "0.0.1";
 
-        src = pkgs.lib.cleanSource ./.;
+        src = libs.sourceOf ./.;
 
         dontStrip = backend == "ix" || record.debug;
         # Keep DWARF in the static archive; the binaries that link it split it into their own debug output.
@@ -229,7 +229,7 @@ let
     stdenv.mkDerivation {
       pname = "socket-mux-ntcp-loopback";
       version = "0.0.1";
-      src = pkgs.lib.cleanSource ./.;
+      src = libs.sourceOf ./.;
       nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
       buildInputs = [ mux ];
       NIX_ENFORCE_NO_NATIVE = 0;

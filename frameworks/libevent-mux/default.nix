@@ -113,7 +113,7 @@ let
     stdenv.mkDerivation {
       pname = "libevent-mux-ntcp-loopback";
       version = "0.0.1";
-      src = pkgs.lib.cleanSource ./.;
+      src = libs.sourceOf ./.;
       nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
       buildInputs = [ mux ];
       NIX_ENFORCE_NO_NATIVE = 0;

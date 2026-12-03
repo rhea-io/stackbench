@@ -1,12 +1,19 @@
 { pkgs, pyproject-nix, uv2nix, pyproject-build-systems }:
 
 let
+  # The sources without this recipe (as deps/libs's sourceOf; evalsync is
+  # outside the libs), so editing it moves no build of them.
+  source = pkgs.lib.cleanSourceWith {
+    src = pkgs.lib.cleanSource ./.;
+    filter = path: _: path != toString ./default.nix;
+  };
+
   # C++ evalsync library
   cpp = pkgs.stdenv.mkDerivation {
     pname = "evalsync-cpp";
     version = "0.1.0";
 
-    src = pkgs.lib.cleanSource ./.;
+    src = source;
 
     sourceRoot = "source/cpp";
 
@@ -183,7 +190,7 @@ let
     pname = "evalsync-java";
     version = "0.1.0";
 
-    src = pkgs.lib.cleanSource ./.;
+    src = source;
     sourceRoot = "source/java";
     mvnHash = "sha256-avZ1zErTiowJSgKQx05rMOYU3WnLWRSCYBYvXfGvNa8=";
     mvnParameters = "-Djzmq.native.library.path=${jzmq}/lib";

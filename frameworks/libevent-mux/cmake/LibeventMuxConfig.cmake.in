@@ -61,6 +61,37 @@ if(NOT TARGET LibeventMux::event)
     INTERFACE_LINK_LIBRARIES "libevent::extra;libevent::core;StackExecutor::workers"
     INTERFACE_LINK_OPTIONS "LINKER:--undefined=stack_exec_backend_init")
 endif()
+# The application compiles with its own flags. The stack libraries libevent
+# links (iip, DPDK, IX, mTCP, TAS, Caladan, F-Stack, ...) keep their link
+# interface, include directories and -D definitions for the application, but
+# not their compile options (iip.pc's -O3 -UNDEBUG, DPDK's -include
+# rte_config.h and -march, IX's -mno-red-zone, ...): those are the stacks' own
+# builds', which libevent-mux's own compiles keep.
+set(_libevent_mux_pending LibeventMux::event)
+set(_libevent_mux_seen)
+while(_libevent_mux_pending)
+  list(POP_FRONT _libevent_mux_pending _libevent_mux_target)
+  if(NOT TARGET "${_libevent_mux_target}" OR _libevent_mux_target IN_LIST _libevent_mux_seen)
+    continue()
+  endif()
+  list(APPEND _libevent_mux_seen "${_libevent_mux_target}")
+  if(NOT _libevent_mux_target MATCHES "^(LibeventMux::|libevent::|StackExecutor::|Threads::)")
+    get_target_property(_libevent_mux_options "${_libevent_mux_target}" INTERFACE_COMPILE_OPTIONS)
+    if(_libevent_mux_options)
+      list(FILTER _libevent_mux_options INCLUDE REGEX "^-D")
+      set_property(TARGET "${_libevent_mux_target}" PROPERTY INTERFACE_COMPILE_OPTIONS "${_libevent_mux_options}")
+    endif()
+  endif()
+  get_target_property(_libevent_mux_links "${_libevent_mux_target}" INTERFACE_LINK_LIBRARIES)
+  if(_libevent_mux_links)
+    list(APPEND _libevent_mux_pending ${_libevent_mux_links})
+  endif()
+endwhile()
+unset(_libevent_mux_pending)
+unset(_libevent_mux_seen)
+unset(_libevent_mux_target)
+unset(_libevent_mux_options)
+unset(_libevent_mux_links)
 function(libevent_mux_configure_workers target)
   target_link_libraries(${target} PRIVATE LibeventMux::event)
   stack_executor_configure_workers(${target} ${ARGN})

@@ -77,7 +77,7 @@ let
           stdenv.mkDerivation {
             pname = "stack-executor-caladan-worker-tls";
             version = "0.0.1";
-            src = pkgs.lib.cleanSource ./.;
+            src = libs.sourceOf ./.;
             nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
             # The joined socket-mux package propagates this executor and Caladan.
             buildInputs = [ executor mux ];
@@ -132,7 +132,7 @@ let
           stdenv.mkDerivation {
             pname = "stack-executor-${backend}-lifecycle";
             version = "0.0.1";
-            src = pkgs.lib.cleanSource ./.;
+            src = libs.sourceOf ./.;
             nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ]
               ++ pkgs.lib.optional (!sandboxed) pkgs.python3;
             buildInputs = [ executor ];
@@ -160,7 +160,7 @@ let
       stdenv.mkDerivation (finalAttrs: {
         pname = "stack-executor-${backend}";
         version = "0.0.1";
-        src = pkgs.lib.cleanSource ./.;
+        src = libs.sourceOf ./.;
         nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
         propagatedBuildInputs = backendLibs;
         stackbench_backend = backend;

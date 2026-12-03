@@ -47,4 +47,42 @@ endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/SocketMuxTargets.cmake")
 
+# The application compiles with its own flags. The stack libraries socket_mux
+# links (DPDK, IX, mTCP, TAS, Caladan, F-Stack, ...) keep their link interface,
+# include directories and -D definitions for the application, but not their
+# compile options (DPDK's -include rte_config.h and -march, IX's -mno-red-zone
+# and unwind flags, profiling flags, ...): those are the stacks' own builds'.
+# The links stay PUBLIC: legacy consumers (H2O, CMP0099 OLD) drop link options
+# (IX's -T ix.ld) of private static dependencies.
+cmake_policy(PUSH)
+cmake_policy(VERSION 3.18)
+set(_socket_mux_pending socket_mux)
+set(_socket_mux_seen)
+while(_socket_mux_pending)
+    list(POP_FRONT _socket_mux_pending _socket_mux_target)
+    if(NOT TARGET "${_socket_mux_target}" OR _socket_mux_target IN_LIST _socket_mux_seen)
+        continue()
+    endif()
+    list(APPEND _socket_mux_seen "${_socket_mux_target}")
+    get_target_property(_socket_mux_imported "${_socket_mux_target}" IMPORTED)
+    if(_socket_mux_imported AND NOT _socket_mux_target MATCHES "^(socket_mux|StackExecutor::|Threads::)")
+        get_target_property(_socket_mux_options "${_socket_mux_target}" INTERFACE_COMPILE_OPTIONS)
+        if(_socket_mux_options)
+            list(FILTER _socket_mux_options INCLUDE REGEX "^-D")
+            set_property(TARGET "${_socket_mux_target}" PROPERTY INTERFACE_COMPILE_OPTIONS "${_socket_mux_options}")
+        endif()
+    endif()
+    get_target_property(_socket_mux_links "${_socket_mux_target}" INTERFACE_LINK_LIBRARIES)
+    if(_socket_mux_links)
+        list(APPEND _socket_mux_pending ${_socket_mux_links})
+    endif()
+endwhile()
+unset(_socket_mux_pending)
+unset(_socket_mux_seen)
+unset(_socket_mux_target)
+unset(_socket_mux_imported)
+unset(_socket_mux_options)
+unset(_socket_mux_links)
+cmake_policy(POP)
+
 include("${CMAKE_CURRENT_LIST_DIR}/SocketMuxWorkers.cmake")
