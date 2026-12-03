@@ -1,4 +1,5 @@
-{ pkgs, pyproject-nix, uv2nix, pyproject-build-systems }:
+# stdenv: the C++ library's (deps/libs's native.stdenv, of the CPU of the stacks it links into).
+{ pkgs, pyproject-nix, uv2nix, pyproject-build-systems, stdenv ? pkgs.stdenv }:
 
 let
   # The sources without this recipe (as deps/libs's sourceOf; evalsync is
@@ -9,7 +10,7 @@ let
   };
 
   # C++ evalsync library
-  cpp = pkgs.stdenv.mkDerivation {
+  cpp = stdenv.mkDerivation {
     pname = "evalsync-cpp";
     version = "0.1.0";
 
