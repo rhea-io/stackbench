@@ -1,6 +1,6 @@
-{ pkgs }:
+{ pkgs, stdenv }:
 
-pkgs.stdenv.mkDerivation rec {
+stdenv.mkDerivation rec {
   pname = "intel-ipsec-mb";
   version = "1.5";
 

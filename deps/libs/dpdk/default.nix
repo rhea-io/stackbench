@@ -1,10 +1,12 @@
-{ pkgs }: { profiling ? false
-          , build_type ? "RelWithDebInfo"
-          , dpdk_option ? ""
-          , sanitizer ? ""
-          , compiler ? "gcc"
-          , latency_trace ? false
-          }:
+# selectStdenv, intel-ipsec-mb: deps/libs's, of its machine (native).
+{ pkgs, selectStdenv, intel-ipsec-mb }:
+{ profiling ? false
+, build_type ? "RelWithDebInfo"
+, dpdk_option ? ""
+, sanitizer ? ""
+, compiler ? "gcc"
+, latency_trace ? false
+}:
 let
   profilingOption = if profiling then "ON" else "OFF";
   dpdk_configure_script = pkgs.stdenv.mkDerivation {
@@ -20,8 +22,6 @@ let
     '';
   };
 
-  # Use centralized stdenv selection logic
-  selectStdenv = import ../select-stdenv { inherit pkgs; };
   selectedStdenv = selectStdenv {
     inherit compiler profiling sanitizer build_type;
   };
@@ -72,7 +72,7 @@ selectedStdenv.mkDerivation ({
   ];
 
   propagatedBuildInputs = with pkgs; [
-    (import ../intel-ipsec-mb { inherit pkgs; })
+    intel-ipsec-mb
     rdma-core
     libarchive
     libbsd
