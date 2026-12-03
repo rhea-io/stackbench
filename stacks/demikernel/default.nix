@@ -52,6 +52,8 @@ let
           '';
           dontConfigure = true;
           NIX_ENFORCE_NO_NATIVE = 0;
+          # Without --target, build scripts and proc macros compile for the CPU as well.
+          RUSTFLAGS = libs.native.rustflags;
         };
         # SIMULATED native TCP write half-close, reset and close tests: two real Catnip inet
         # stacks over the in-memory TestRuntime, without DPDK, a NIC or EAL. Debug profile, so

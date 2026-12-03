@@ -39,7 +39,9 @@ let
             # Stackbench's nixpkgs has no intel-ipsec-mb; deps/libs builds it.
             inherit (libs) intel-ipsec-mb;
             shared = false;
-            machine = "nehalem";
+            # The recipe's default is nehalem, which libdpdk.pc's Cflags hand to
+            # every C consumer (ntcp-io-dpdk's shim.c); the harness's CPU instead.
+            machine = libs.native.march;
           }).overrideAttrs (old: {
             # nixpkgs' meson hook builds buildtype plain (no -O but the
             # wrapper's fortify -O2) unless told: the switch's type instead.
@@ -147,6 +149,7 @@ let
           checkFeatures = [ ];
           CARGO_PROFILE_RELEASE_OPT_LEVEL = optLevel;
           CARGO_PROFILE_RELEASE_DEBUG = debugLevel;
+          RUSTFLAGS = libs.native.rustflags;
 
           nativeBuildInputs = [
             pkgs.pkg-config
@@ -254,6 +257,7 @@ let
         inherit shim;
         dpdkEcho = import ./dpdk-echo.nix {
           inherit pkgs ntcp stdenv rustPlatform buildInputs shim optLevel debugLevel;
+          inherit (libs.native) rustflags;
           build = libs.buildType.variant {
             inherit build_type;
             layers = {

@@ -109,7 +109,7 @@
             ntcpSymbols = ntcpStack // {
               makeNtcp = options:
                 let shim = ntcpStack.makeNtcp options; in
-                assert pkgs.lib.assertMsg (build_type == "Release" && shim.CARGO_PROFILE_RELEASE_DEBUG == "0" && !(shim ? RUSTFLAGS))
+                assert pkgs.lib.assertMsg (build_type == "Release" && shim.CARGO_PROFILE_RELEASE_DEBUG == "0" && shim.RUSTFLAGS == libs.native.rustflags)
                   "benchmarks-symbols: ntcp's line tables are for Release only";
                 shim.overrideAttrs (old: {
                   # Not the profile's debug level: Cargo hashes that into -C metadata (crate
@@ -117,8 +117,8 @@
                   # and sets DEBUG, for which cc-rs builds ntcp-io-dpdk's shim.c with frame
                   # pointers. RUSTFLAGS reach the target's crates only and stay out of the hash;
                   # the status file's "build" still reports Cargo's profile (debug false).
-                  # They replace the target's rustflags of cargoSetupHook's config: its own first.
-                  RUSTFLAGS = "-C target-feature=-crt-static -C debuginfo=line-tables-only";
+                  # They add to the shim's own (libs.native.rustflags).
+                  RUSTFLAGS = "${shim.RUSTFLAGS} -C debuginfo=line-tables-only";
                   dontStrip = true;
                   postBuild = old.postBuild + ''
                     $AR p "$archive" "$(cat rust-objects)" > lto.o
@@ -128,7 +128,7 @@
                   passthru = old.passthru // {
                     stackbenchBuild = old.passthru.stackbenchBuild // {
                       debug = true;
-                      source = old.passthru.stackbenchBuild.source + ", overridden: RUSTFLAGS=-C target-feature=-crt-static -C debuginfo=line-tables-only, unstripped (flake.nix benchmarks-symbols)";
+                      source = old.passthru.stackbenchBuild.source + ", overridden: RUSTFLAGS=${shim.RUSTFLAGS} -C debuginfo=line-tables-only, unstripped (flake.nix benchmarks-symbols)";
                     };
                   };
                 });
