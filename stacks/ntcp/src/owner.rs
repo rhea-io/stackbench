@@ -2160,8 +2160,10 @@ impl Owner {
         loop {
             // The socket, borrowed apart from the network and the probe.
             let socket = Self::socket_in(&mut self.descriptors, fd)?;
+            // Borrowed, not copied: each call below copies the id it takes,
+            // and a copy here would be a second one, made before the branch.
             let id = match socket.state {
-                State::Connected(id) => id,
+                State::Connected(ref id) => id,
                 State::Connecting(_) if socket.nonblocking => return Err(libc::EAGAIN),
                 State::Connecting(_) => {
                     self.block();
@@ -2182,7 +2184,7 @@ impl Owner {
             // One nonempty buffer (wanted is not 0) and no probe for its
             // timestamps: the bytes alone, zero at the end of the stream.
             if let Some(buffer) = buffers.one().filter(|_| self.probe.is_none()) {
-                match self.net.try_read_len(id, buffer) {
+                match self.net.try_read_len(*id, buffer) {
                     Ok(0) => socket.eof = true,
                     Ok(len) => total = len,
                     Err(Error::WouldBlock(BlockReason::Receive | BlockReason::Connecting)) => {
@@ -2192,7 +2194,7 @@ impl Owner {
                 }
             } else {
                 buffers.each(|buffer| {
-                    match self.net.try_read(id, buffer) {
+                    match self.net.try_read(*id, buffer) {
                         Ok(ReadOutcome::Data {
                             len,
                             last_byte_timestamps,
@@ -2200,7 +2202,7 @@ impl Owner {
                         }) => {
                             total += len;
                             if let Some(probe) = &mut self.probe {
-                                probe.read(id, last_byte_timestamps);
+                                probe.read(*id, last_byte_timestamps);
                             }
                         }
                         Ok(ReadOutcome::Eof) => {
