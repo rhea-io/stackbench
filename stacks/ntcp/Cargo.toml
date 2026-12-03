@@ -25,6 +25,7 @@ dpdk = ["dep:ntcp-io-dpdk"]
 # regardless (build.rs). A DPDK build without it compiles no Network on the
 # link's backends beside DPDK's; default.nix builds such archives on request.
 loopback = []
+rx-poll-window = ["dpdk", "ntcp-io-dpdk/rx-poll-window"]
 
 # The flake input "ntcp" pins the same rev.
 [dependencies]

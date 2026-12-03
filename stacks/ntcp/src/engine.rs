@@ -267,6 +267,9 @@ pub trait Engine {
     fn failure(&self) -> Option<String>;
     fn wait_fd(&self) -> Option<RawFd>;
     fn counters(&self) -> Counters;
+    fn take_rx_poll_window(&self) -> Option<ntcp_io::RxPollWindow> {
+        None
+    }
     /// Network::icmp_counters (ntcp 401e56c4): the ICMP messages the
     /// Network originated, dropped, left unsent or rate limited.
     fn icmp_counters(&self) -> IcmpOutputCounters;
@@ -417,6 +420,9 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn counters(&self) -> Counters {
         Network::counters(self)
+    }
+    fn take_rx_poll_window(&self) -> Option<ntcp_io::RxPollWindow> {
+        self.backend().take_rx_poll_window()
     }
     fn icmp_counters(&self) -> IcmpOutputCounters {
         Network::icmp_counters(self)

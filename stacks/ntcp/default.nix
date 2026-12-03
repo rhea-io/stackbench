@@ -14,6 +14,7 @@ let
     , latency_trace ? false
       # The loopback link ("io": "loopback-pair") of the tests. Without it the
       # archive compiles no Network on that link's backends beside DPDK's.
+    , rx_poll_window ? false
     , loopback ? true
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
@@ -102,7 +103,9 @@ let
 
         # The archive's Cargo features; the tests run on the loopback link
         # whatever the archive's.
-        features = pkgs.lib.optionalString (!loopback) " --no-default-features --features dpdk";
+        cargoFeatures = pkgs.lib.optional (!loopback) "dpdk" ++ pkgs.lib.optional rx_poll_window "rx-poll-window";
+        features = pkgs.lib.optionalString (!loopback) " --no-default-features"
+          + pkgs.lib.optionalString (cargoFeatures != [ ]) " --features ${builtins.concatStringsSep "," cargoFeatures}";
 
         # Cargo's profile, and its directory under target/<triple>.
         profile = if build_type == "Debug" then "debug" else "release";
@@ -139,7 +142,7 @@ let
 
           buildType = profile;
           buildNoDefaultFeatures = !loopback;
-          buildFeatures = pkgs.lib.optional (!loopback) "dpdk";
+          buildFeatures = cargoFeatures;
           checkNoDefaultFeatures = false;
           checkFeatures = [ ];
           CARGO_PROFILE_RELEASE_OPT_LEVEL = optLevel;

@@ -1205,7 +1205,7 @@ pub extern "C" fn ntcp_mux_thread_fini() -> c_int {
         );
     }
     let counts = (
-        status::counters(&current.owner.counters(), &current.owner.icmp_counters()),
+        current.owner.take_counters(),
         status::refusals(current.owner.refusals()),
         current.owner.shim_status(owner::thread_cpu_ns()),
     );

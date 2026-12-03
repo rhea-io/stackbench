@@ -296,6 +296,13 @@
 //! link. They are read with the counters, at a snapshot and when the owner
 //! finishes: a DPDK port's statistics call, never made on a drive's path.
 //!
+//! The optional DPDK `rx-poll-window` build adds queue-local `rx_full_bursts`
+//! (cumulative, including a full first poll) and `rx_max_poll_gap_ns` to the
+//! snapshot and final counters. Each distinct snapshot token closes a window.
+//! The max covers adjacent hardware poll starts entirely within that window,
+//! including empty polls. Null means fewer than two polls. The final counters
+//! cover the interval after the last snapshot. Unsupported backends omit both.
+//!
 //! Every "counters" also holds ntcp's autocorking counts (ntcp aa41627),
 //! after Linux's MIB: "autocorked" (TCPAutoCorking), the pushes that began
 //! holding a connection's small write while its last data frame was still
@@ -408,6 +415,16 @@ struct State {
 pub struct Status {
     path: PathBuf,
     state: Mutex<State>,
+}
+
+/// Close the queue diagnostic window only when publishing an owner snapshot or final status.
+pub fn take_counters(net: &dyn crate::engine::Engine) -> Value {
+    let mut value = counters(&net.counters(), &net.icmp_counters());
+    if let Some(window) = net.take_rx_poll_window() {
+        value["rx_full_bursts"] = window.full_bursts.into();
+        value["rx_max_poll_gap_ns"] = window.max_gap_ns.into();
+    }
+    value
 }
 
 /// An owner's ntcp counters as the status file names them, with its ICMP

@@ -1193,12 +1193,13 @@ impl Owner {
         self.shim
     }
 
+    #[cfg(test)]
     pub fn counters(&self) -> ntcp_native::Counters {
         self.net.counters()
     }
 
-    pub fn icmp_counters(&self) -> ntcp_native::IcmpOutputCounters {
-        self.net.icmp_counters()
+    pub fn take_counters(&self) -> serde_json::Value {
+        crate::status::take_counters(&*self.net)
     }
 
     pub fn tx_external(&self) -> Option<crate::engine::TxExternal> {
@@ -1275,7 +1276,7 @@ impl Owner {
             let (descriptors, probe) = (&self.descriptors, self.probe.as_deref_mut());
             let take = || {
                 (
-                    crate::status::counters(&net.counters(), &net.icmp_counters()),
+                    crate::status::take_counters(&**net),
                     crate::status::refusals(refusals),
                     shim_status(
                         shim,
@@ -3097,6 +3098,7 @@ mod tests {
         /// What next_deadline tells, and how often it was asked.
         deadline: Option<u64>,
         deadline_asks: u64,
+        poll_window: Option<ntcp_io::RxPollWindow>,
     }
 
     /// An engine without connections that is busy-polled as DPDK is (no
@@ -3253,6 +3255,9 @@ mod tests {
         fn wait_fd(&self) -> Option<std::os::fd::RawFd> {
             self.drives.borrow().wait
         }
+        fn take_rx_poll_window(&self) -> Option<ntcp_io::RxPollWindow> {
+            self.drives.borrow_mut().poll_window.take()
+        }
         fn counters(&self) -> Counters {
             Counters::default()
         }
@@ -3388,6 +3393,49 @@ mod tests {
             None,
         );
         (owner, drives)
+    }
+
+    #[test]
+    fn snapshot_tokens_close_rx_poll_windows() {
+        let (mut owner, drives) = busy(1, &[]);
+        let path = std::env::temp_dir().join(format!("ntcp-rx-window-{}.json", std::process::id()));
+        let status = std::sync::Arc::new(
+            status::Status::new(path.clone(), Default::default(), &[Ipv4Addr::LOCALHOST]).unwrap(),
+        );
+        let request = status.request_path();
+        TEST_CLOCK.with(|clock| clock.set(owner.last_tick));
+        owner.clock = || {
+            TEST_CLOCK.with(|clock| {
+                let now = clock.get() + status::SNAPSHOT_POLL_NS;
+                clock.set(now);
+                now
+            })
+        };
+        owner.watch = Some(status::Watch::new(status, 0).unwrap());
+        let window = |gap, full| ntcp_io::RxPollWindow {
+            max_gap_ns: gap,
+            full_bursts: full,
+        };
+        for (token, sample) in [
+            ("start", window(Some(900), 4)),
+            ("end", window(Some(11), 7)),
+        ] {
+            drives.borrow_mut().poll_window = Some(sample);
+            std::fs::write(&request, token).unwrap();
+            owner.sync().unwrap();
+            assert!(drives.borrow().poll_window.is_none());
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let snapshot = &value["members"][0]["snapshot"];
+            assert_eq!(snapshot["token"], token);
+            assert_eq!(
+                snapshot["counters"]["rx_max_poll_gap_ns"].as_u64(),
+                sample.max_gap_ns
+            );
+            assert_eq!(snapshot["counters"]["rx_full_bursts"], sample.full_bursts);
+        }
+        std::fs::remove_file(request).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     thread_local! {
