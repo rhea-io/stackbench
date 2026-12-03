@@ -12,6 +12,7 @@ let
     , build_type ? defaultBuildType
     , backend ? "linux"
     , compiler ? "gcc"
+    , ntcp_rx_poll_window ? false
     , local_dev ? false
     }:
     let
@@ -50,6 +51,7 @@ let
           && builtins.elem build_type [ "Release" "RelWithDebInfo" ];
       } // pkgs.lib.optionalAttrs (backend == "ntcp") {
         # mtd serves on DPDK alone: no Network on ntcp's loopback link.
+        inherit ntcp_rx_poll_window;
         ntcp_loopback = false;
       });
       # Older stacks expose their actual DPDK as an input rather than passthru
@@ -147,6 +149,7 @@ in
   linux = makeMasstree { backend = "linux"; };
   gvisor = makeMasstree { backend = "gvisor"; };
   ntcp = makeMasstree { backend = "ntcp"; };
+  ntcp-rx-poll-window = makeMasstree { backend = "ntcp"; ntcp_rx_poll_window = true; };
   lyco = makeMasstree { backend = "lyco"; };
   epoll_uring = makeMasstree { backend = "epoll_uring"; };
 }

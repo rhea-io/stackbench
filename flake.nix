@@ -212,7 +212,7 @@
               };
               inherit tensorflow-serving manticore;
               masstree = {
-                inherit (masstree) default gvisor ix mtcp tas caladan seastar vpp iip fstack demikernel linux ntcp lyco epoll_uring;
+                inherit (masstree) default gvisor ix mtcp tas caladan seastar vpp iip fstack demikernel linux ntcp ntcp-rx-poll-window lyco epoll_uring;
                 make = masstree.makeMasstree;
               };
               h2o = {
