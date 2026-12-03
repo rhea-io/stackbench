@@ -49,6 +49,12 @@ static void __app_exit(void *opaque);
 #define IIP_DPDK_APP_MBUFS RX_HOLD_MBUFS
 #include <iip-dpdk/main.c>
 #pragma GCC diagnostic pop
+/* The engine above keeps iip.pc's assertions (its -UNDEBUG); the adapter's own
+ * code below follows the build type's NDEBUG, as every other adapter does. */
+#ifdef IIP_ADAPTER_NDEBUG
+#define NDEBUG
+#include <assert.h>
+#endif
 #ifdef SOCKET_IIP_SELFTEST
 static uint64_t selftest_poll(struct iip_dpdk_engine *engine, uint32_t *next_us);
 #define iip_dpdk_poll(engine, next_us) selftest_poll(engine, next_us)

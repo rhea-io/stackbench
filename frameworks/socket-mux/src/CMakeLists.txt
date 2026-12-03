@@ -105,7 +105,16 @@ elseif (BACKEND STREQUAL "fstack")
     target_link_libraries(socket_mux PUBLIC PkgConfig::FSTACK)
 elseif (BACKEND STREQUAL "iip")
     target_compile_definitions(socket_mux PUBLIC USE_IIP SOCKET_MUX_USE_NOTIFICATION)
-    target_link_libraries(socket_mux PRIVATE PkgConfig::IIP numa)
+    # iip.pc's flags (-O3 -UNDEBUG) compile iip.c alone, for the engine it
+    # includes; the adapter's code after it takes the build type's NDEBUG back.
+    set_source_files_properties(iip.c PROPERTIES
+        INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:PkgConfig::IIP,INTERFACE_INCLUDE_DIRECTORIES>"
+        COMPILE_OPTIONS "$<TARGET_PROPERTY:PkgConfig::IIP,INTERFACE_COMPILE_OPTIONS>")
+    string(TOUPPER "${CMAKE_BUILD_TYPE}" _iip_build_type)
+    if(" ${CMAKE_C_FLAGS_${_iip_build_type}} " MATCHES " -DNDEBUG ")
+        set_property(SOURCE iip.c APPEND PROPERTY COMPILE_DEFINITIONS IIP_ADAPTER_NDEBUG)
+    endif()
+    target_link_libraries(socket_mux PRIVATE $<LINK_ONLY:PkgConfig::IIP> numa)
 elseif (BACKEND STREQUAL "vpp")
     target_compile_definitions(socket_mux PUBLIC USE_VPP SOCKET_MUX_USE_NOTIFICATION)
     target_link_libraries(socket_mux PRIVATE VPP::vppcom)

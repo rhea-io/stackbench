@@ -52,6 +52,12 @@ static uint8_t __app_should_stop(void *);
 static void __app_exit(void *);
 #include <iip-dpdk/main.c>
 #pragma GCC diagnostic pop
+/* The engine above keeps iip.pc's assertions (its -UNDEBUG); the adapter's own
+ * code below follows the build type's NDEBUG, as every other adapter does. */
+#ifdef IIP_ADAPTER_NDEBUG
+#define NDEBUG
+#include <assert.h>
+#endif
 
 #define LEM_SLOTS 1024
 #define LEM_TX_LIMIT 64
