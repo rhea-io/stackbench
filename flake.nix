@@ -37,11 +37,6 @@
       let
         pkgs = nixpkgs.legacyPackages.${system};
 
-        # Import sub-project build functions
-        evalsync = import ./frameworks/evalsync {
-          inherit pkgs pyproject-nix uv2nix pyproject-build-systems;
-        };
-
         # The libs (shared utilities: DPDK, stdenv selection, etc.) and network stacks of
         # one CPU (`machine`, deps/libs; null: the build host's).
         stacksFor = machine:
@@ -50,6 +45,11 @@
           in
           {
             inherit libs;
+            # Every benchmark links its C++ library, built for the same CPU.
+            evalsync = import ./frameworks/evalsync {
+              inherit pkgs pyproject-nix uv2nix pyproject-build-systems;
+              stdenv = libs.native.stdenv pkgs.stdenv;
+            };
             ix = import ./stacks/ix { inherit pkgs libs; };
             mtcp = import ./stacks/mtcp { inherit pkgs libs; };
             tas = import ./stacks/tas { inherit pkgs libs; };
@@ -63,12 +63,12 @@
             ntcpStack = import ./stacks/ntcp { inherit pkgs libs ntcp; };
           };
         native = stacksFor null;
-        inherit (native) libs ix mtcp tas caladan seastar iip vpp fstack gvisor demikernel ntcpStack;
+        inherit (native) libs evalsync ix mtcp tas caladan seastar iip vpp fstack gvisor demikernel ntcpStack;
 
         # Everything a run builds, of one build type (libs.buildType: the run's
         # one switch, tests/run.py --build-type): the stacks, frameworks,
         # benchmarks and the live test framework, of one CPU's stacks (stacksFor).
-        tree = { libs, ix, mtcp, tas, caladan, seastar, iip, vpp, fstack, gvisor, demikernel, ntcpStack }: build_type:
+        tree = { libs, evalsync, ix, mtcp, tas, caladan, seastar, iip, vpp, fstack, gvisor, demikernel, ntcpStack }: build_type:
           let
             # Independent network interfaces share only executor support.
             stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan seastar fstack demikernel build_type; };
