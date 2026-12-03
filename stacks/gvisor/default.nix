@@ -22,6 +22,7 @@ let
         src = pkgs.lib.cleanSource ./.;
         vendorHash = null;
         env.CGO_ENABLED = "1";
+        env.GOAMD64 = "v4"; # Go has no native target; v4 (AVX-512) is the CPU level of libs.native's machines.
         env.CGO_CFLAGS = (if build_type == "Debug" then "-O0 -g" else "-O2 -g")
           + pkgs.lib.optionalString profiling " -fno-omit-frame-pointer -fno-optimize-sibling-calls";
         buildPhase = ''
