@@ -51,7 +51,9 @@ jobs:
       - uses: cachix/cachix-action@v15
         with:
           name: netstackbench
-          skipPush: ${{ github.event_name == 'pull_request' }}
+          # Builds are -march=native for the runner's CPU; a shared cache would
+          # hand them to machines with a different CPU under the same store path.
+          skipPush: true
         continue-on-error: true
 
       - name: Build ${{ matrix.package }}
