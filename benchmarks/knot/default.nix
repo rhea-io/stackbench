@@ -123,7 +123,7 @@ let
       stdenv.mkDerivation {
         pname = "knot-${backend}";
         version = "3.6.2";
-        src = lib.cleanSource ./.;
+        src = libs.sourceOf ./.;
         stackbenchBackend = backend;
         dontStrip = backend == "ix" || record.debug;
         passthru = {

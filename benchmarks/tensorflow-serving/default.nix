@@ -6,7 +6,7 @@ let
   lib = pkgs.lib;
 
   # Sub-files, each a function of exactly the arguments passed here.
-  core = import ./core.nix { inherit pkgs lib; };
+  core = import ./core.nix { inherit pkgs lib libs; };
   model = import ./model.nix { inherit pkgs lib; };
   client = import ./client.nix { inherit pkgs lib; };
   engine = import ./engine.nix { inherit pkgs lib libs socket-mux build_type; };

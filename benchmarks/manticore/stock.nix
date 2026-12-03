@@ -88,7 +88,7 @@ let
 
   # Without GCC 14's extra source fix (src/sortergroup.cpp access check),
   # clang 18 builds the tree with the patches above.
-  stdenv = pkgs.llvmPackages_18.stdenv;
+  stdenv = libs.native.stdenv pkgs.llvmPackages_18.stdenv;
 
   nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.bison pkgs.flex ];
   buildInputs = [ pkgs.boost ];

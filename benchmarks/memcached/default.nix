@@ -42,7 +42,7 @@ let
       stackbenchBackend = backend;
       version = "1.6.39";
 
-      src = pkgs.lib.cleanSource ./.;
+      src = libs.sourceOf ./.;
 
       # GNU strip corrupts the custom IX ELF layout; match the other IX consumers.
       # Debug info stays in the binary.

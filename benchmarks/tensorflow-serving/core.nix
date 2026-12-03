@@ -12,14 +12,15 @@
 #
 # Every local file is referenced individually, so editing other files of the
 # benchmark never changes the Bazel derivations.
-{ pkgs, lib }:
+# libs: deps/libs, for the CPU of its compiles (libs.native).
+{ pkgs, lib, libs }:
 
 let
   version = "2.21.0";
 
   bazel = pkgs.bazel_7;
   llvm = pkgs.llvmPackages_18;
-  stdenv = llvm.stdenv;
+  stdenv = libs.native.stdenv llvm.stdenv;
   buildBazelPackage = pkgs.buildBazelPackage.override { inherit stdenv; };
 
   # Serving's .bazelrc selects HERMETIC_PYTHON_VERSION=3.10, for which

@@ -40,7 +40,9 @@ let
       assert lib.assertMsg (backend == "linux") "ClickHouse socket-mux frontend integration is not yet available; refusing a Linux fallback for ${backend}";
       assert lib.assertMsg (builtins.elem compiler [ "clang" "clang21" ]) "ClickHouse 26.8 requires Clang 21 or newer";
       assert lib.assertMsg (!tracepoint) "ClickHouse tracepoint instrumentation is not implemented";
-      pkgs.llvmPackages_21.stdenv.mkDerivation {
+      # ClickHouse 26.8 has no native level of its own (X86_ARCH_LEVEL 1-4, -march=x86-64-v3 by
+      # default): the compiler wrapper's -march of libs.native follows it on every compile.
+      (libs.native.stdenv pkgs.llvmPackages_21.stdenv).mkDerivation {
         pname = "clickhouse-${backend}";
         inherit version;
         src = source;

@@ -59,7 +59,7 @@ let
   # the baseline suite.
   stock =
     assert lib.assertMsg pkgs.stdenv.hostPlatform.isLinux "The HAProxy benchmark currently requires Linux";
-    pkgs.stdenv.mkDerivation {
+    (libs.native.stdenv pkgs.stdenv).mkDerivation {
       pname = "haproxy-linux";
       inherit version;
       src = source;
@@ -350,7 +350,7 @@ let
     "fcntl"
     "socket"
   ];
-  ownerDouble = pkgs.stdenv.mkDerivation {
+  ownerDouble = (libs.native.stdenv pkgs.stdenv).mkDerivation {
     pname = "haproxy-socket-mux-owner-double";
     inherit version;
     src = source;

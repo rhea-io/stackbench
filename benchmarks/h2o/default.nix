@@ -43,7 +43,7 @@ let
     selectedStdenv.mkDerivation {
       pname = "h2o-${backend}";
       version = "0.0.1";
-      src = pkgs.lib.cleanSource ./.;
+      src = libs.sourceOf ./.;
       # Debug info stays in the binary (IX's ELF layout does not survive strip).
       dontStrip = backend == "ix" || record.debug;
       stackbenchBackend = backend;

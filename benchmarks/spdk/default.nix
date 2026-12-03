@@ -92,7 +92,7 @@ let
     stdenv.mkDerivation (finalAttrs: {
       pname = "spdk-userspace-${backend}";
       version = "0.0.1";
-      src = pkgs.lib.cleanSource ./.;
+      src = libs.sourceOf ./.;
       dontStrip = backend == "ix" || record.debug;
       stackbenchBackend = backend;
       socketMuxPkgs = socketMuxPkg;

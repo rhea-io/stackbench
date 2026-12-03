@@ -33,8 +33,8 @@ let
         inherit compiler profiling build_type sanitizer;
       };
 
-      jemalloc' = pkgs.jemalloc.overrideAttrs (old: {
-        stdenv = selectedStdenv;
+      # The stdenv by override: an attribute of overrideAttrs would only be an environment variable.
+      jemalloc' = (pkgs.jemalloc.override { stdenv = selectedStdenv; }).overrideAttrs (old: {
         preConfigure = (old.preConfigure or "") + ''
           export CFLAGS="${libs.buildType.cflags build_type} -fno-omit-frame-pointer -fno-optimize-sibling-calls -fno-shrink-wrap"
         '';
@@ -68,7 +68,7 @@ let
       pname = "masstree-${backend}";
       version = "0.0.1";
 
-      src = pkgs.lib.cleanSource ./.;
+      src = libs.sourceOf ./.;
 
       # Debug info stays in the binary (IX's ELF layout does not survive strip).
       dontStrip = backend == "ix" || record.debug;
