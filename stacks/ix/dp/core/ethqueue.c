@@ -77,6 +77,9 @@ static struct power_accumulator power_acc;
 
 unsigned int eth_rx_max_batch = 64;
 
+/* Frames eth_rx_poll() dropped because eth_recv() refused them. */
+static DEFINE_PERCPU(unsigned long, eth_rx_refused);
+
 /**
  * eth_process_poll - polls HW for new packets
  *
@@ -257,7 +260,16 @@ int eth_rx_poll(struct eth_rx_queue *rx)
 		total_recv += ret;
 
 		for (i = 0; i < ret; i++) {
-			eth_recv(rx, batch[i]);
+			/* A full software queue refuses the frame: drop it, as IX's
+			 * ixgbe driver did, or the mbuf is lost to the pool for good. */
+			if (unlikely(eth_recv(rx, batch[i]))) {
+				unsigned long n = ++percpu_get(eth_rx_refused);
+
+				if ((n & (n - 1)) == 0)
+					log_err("eth_rx_poll: RX queue %d full (%d), frame dropped (%lu so far on this CPU)\n",
+						rx->queue_idx, rx->len, n);
+				rte_pktmbuf_free(batch[i]);
+			}
 		}
 	}
 

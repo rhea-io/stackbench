@@ -38,7 +38,10 @@ let
       # outbound source ports with two simulated IX CPUs, also their release
       # by TIME_WAIT expiry and the LAST_ACK limit, closes before a connect
       # returns, each failure exit of a connect (forced by the harness), and
-      # listener closes across both CPUs' flow groups.
+      # listener closes across both CPUs' flow groups. A third binary runs
+      # dp/core/ethqueue.c's receive loop against a NIC that always has a
+      # full burst ready (open-loop overload) and checks that every frame is
+      # queued, processed or freed once the software RX queue is full.
       halfCloseTest = selectedStdenv.mkDerivation {
         pname = "ix-half-close-test";
         version = "0.0.1";
@@ -51,6 +54,7 @@ let
             ./dp/lwip
             ./dp/core/syscall.c
             ./dp/core/timer.c
+            ./dp/core/ethqueue.c
             ./tests
           ];
         };
@@ -85,9 +89,12 @@ let
           done
           $CC $common $sock -c tests/half_close.c -o tests_half_close.c.o
           $CC $common $dp -c tests/outbound_ports.c -o tests_outbound_ports.c.o
+          $CC $common $dp -c tests/rx_queue.c -o tests_rx_queue.c.o
           $CC -fsanitize=address,undefined -no-pie -o half_close $objs tests_half_close.c.o \
             $(pkg-config --libs libdpdk) -lm -lpthread
           $CC -fsanitize=address,undefined -no-pie -o outbound_ports $objs tests_outbound_ports.c.o \
+            $(pkg-config --libs libdpdk) -lm -lpthread
+          $CC -fsanitize=address,undefined -no-pie -o rx_queue tests_rx_queue.c.o \
             $(pkg-config --libs libdpdk) -lm -lpthread
           runHook postBuild
         '';
@@ -104,6 +111,10 @@ let
             ./outbound_ports > outbound_ports.log 2>&1 || { cat outbound_ports.log; exit 1; }
           cat outbound_ports.log
           grep -q '^SIMULATED: all IX outbound port cases passed$' outbound_ports.log
+          ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 \
+            ./rx_queue > rx_queue.log 2>&1 || { cat rx_queue.log; exit 1; }
+          cat rx_queue.log
+          grep -q '^SIMULATED: all IX RX queue cases passed$' rx_queue.log
           runHook postCheck
         '';
         installPhase = ''
@@ -111,6 +122,8 @@ let
           install -Dm644 half_close.log "$out/share/ix_half_close_simulated.log"
           install -Dm755 outbound_ports "$out/bin/ix_outbound_ports_simulated"
           install -Dm644 outbound_ports.log "$out/share/ix_outbound_ports_simulated.log"
+          install -Dm755 rx_queue "$out/bin/ix_rx_queue_simulated"
+          install -Dm644 rx_queue.log "$out/share/ix_rx_queue_simulated.log"
         '';
       };
     in
