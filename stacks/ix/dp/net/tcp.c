@@ -1171,10 +1171,11 @@ void tcp_unified_timer_handler(struct timer *t, struct eth_fg *cur_fg)
 	if (pcb->timer_delayedack_expires && pcb->timer_delayedack_expires <= now_us) {
 		KSTATS_VECTOR(timer_tcp_send_delayed_ack);
     NET_STATS_INC(timeout_ack);
-		tcp_ack_now(pcb);
-		tcp_output(cur_fg, pcb);
-		pcb->flags &= ~TF_ACK_NOW;
 		pcb->timer_delayedack_expires = 0;
+		tcp_ack_now(pcb);
+		/* Without an mbuf for the ACK it stays pending (tcp_send_empty_ack()). */
+		if (tcp_output(cur_fg, pcb) != ERR_MEM)
+			pcb->flags &= ~TF_ACK_NOW;
 	}
 	if (pcb->timer_retransmit_expires && pcb->timer_retransmit_expires <= now_us) {
 		int pcb_remove;

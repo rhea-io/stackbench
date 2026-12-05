@@ -84,6 +84,9 @@ struct netif *ip_route(struct ip_addr *dest)
 	return &netif;
 }
 
+/* Segments tcp_input_tmp() dropped for want of a pbuf on this CPU. */
+static DEFINE_PERCPU(unsigned long, tcp_input_nopbuf);
+
 void tcp_input_tmp(struct eth_fg *cur_fg, struct rte_mbuf *pkt)
 {
 	struct pbuf *pbuf;
@@ -95,8 +98,14 @@ void tcp_input_tmp(struct eth_fg *cur_fg, struct rte_mbuf *pkt)
 
 	pbuf = pbuf_alloc(PBUF_RAW, ntoh16(ip_hdr->len) - ip_hdr->header_len * 4, PBUF_ROM);
 	if (pbuf == NULL) {
-		log_err("fail to allocate pbuf\n");
-		panic("fail to allocate pbuf\n");
+		/* Drop the segment, as lwIP's input does without a pbuf; the
+		 * peer retransmits it. Logged at the 1st, 2nd, 4th, ... drop. */
+		unsigned long n = ++percpu_get(tcp_input_nopbuf);
+
+		if ((n & (n - 1)) == 0)
+			log_err("tcp_input: out of pbufs, segment dropped (%lu so far on this CPU)\n", n);
+		rte_pktmbuf_free(pkt);
+		return;
 	}
 	pbuf->payload = rte_pktmbuf_mtod_offset(pkt, void*, pkt->l2_len + pkt->l3_len);
 	pbuf->mbuf = pkt;

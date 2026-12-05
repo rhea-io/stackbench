@@ -263,6 +263,9 @@ static DEFINE_PERCPU(struct timer, print_conn_timer);
 // Track total connections made per CPU for debugging
 static DEFINE_PERCPU(int, total_connections_made);
 
+/* Segments tcp_output_packet() dropped for want of an mbuf on this CPU. */
+static DEFINE_PERCPU(unsigned long, tcp_output_nombuf);
+
 /* Source ports for destinations other than the hint target. */
 #define OUTBOUND_PORT_FIRST	1025
 #define OUTBOUND_PORT_LAST	65534
@@ -1258,7 +1261,14 @@ int tcp_output_packet(struct eth_fg *cur_fg, struct tcp_pcb *pcb, struct pbuf *p
 
 	pkt = rte_pktmbuf_alloc(dpdk_pool);
 	if (unlikely(!pkt)) {
-		panic("tcp_output_packet: out of mem\n");
+		/* Drop the segment, as lwIP does when its netif cannot allocate:
+		 * sent data stays on unacked with the retransmission timer
+		 * running, and tcp_send_empty_ack() keeps its ACK pending. Logged
+		 * at the 1st, 2nd, 4th, ... drop. */
+		unsigned long n = ++percpu_get(tcp_output_nombuf);
+
+		if ((n & (n - 1)) == 0)
+			log_err("tcp_output_packet: out of mbufs, segment dropped (%lu so far on this CPU)\n", n);
 		return -ENOMEM;
 	}
 

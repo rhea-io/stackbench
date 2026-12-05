@@ -934,10 +934,6 @@ tcp_send_empty_ack(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 #endif /* LWIP_TCP_TIMESTAMPS || CHECKSUM_GEN_TCP */
   LWIP_DEBUGF(TCP_OUTPUT_DEBUG,
               ("tcp_output: sending ACK for %"U32_F"\n", pcb->rcv_nxt));
-  /* remove ACK flags from the PCB, as we send an empty ACK now */
-  pcb->flags &= ~TF_ACK_NOW;
-  pcb->timer_delayedack_expires = 0;
-  tcp_recompute_timers(cur_fg, pcb);
 
 
   /* NB. MSS and window scale options are only sent on SYNs, so ignore them here */
@@ -960,7 +956,18 @@ tcp_send_empty_ack(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 		lttng_ust_do_tracepoint(ix, empty_ack, 1);
 	}
 #endif
-  tcp_output_packet(cur_fg, pcb, p);
+  if (tcp_output_packet(cur_fg, pcb, p) == -ENOMEM) {
+    /* No mbuf: the ACK stays pending, and the next tcp_output() of this
+       PCB (its next segment in, a write, the delayed-ACK timer if armed)
+       sends it. */
+    pcb->flags |= TF_ACK_NOW;
+    pbuf_free(p);
+    return ERR_MEM;
+  }
+  /* remove ACK flags from the PCB, as we sent an empty ACK now */
+  pcb->flags &= ~TF_ACK_NOW;
+  pcb->timer_delayedack_expires = 0;
+  tcp_recompute_timers(cur_fg, pcb);
 //  ipX_output_hinted(PCB_ISIPV6(pcb), p, &pcb->local_ip, &pcb->remote_ip, pcb->ttl, pcb->tos,
 //      IP_PROTO_TCP, &pcb->dst_eth_addr[0]);
 #else /* LWIP_NETIF_HWADDRHINT*/
