@@ -583,6 +583,133 @@ def validate_report_schema(tc: unittest.TestCase, report: dict) -> None:
             tc.assertGreaterEqual(wf["buckets_ns"][b], 0)
 
 
+def build_ring_fill_trace(tdir: Path, *, conns_q0: int, conns_q1: int, per_conn: int, rx_q0_fill: int,
+                          rx_q0_dropped: bool = True, mux_beyond: bool = True, mux_fill: int | None = None,
+                          lost_q1: tuple[int, int] | None = None) -> dict:
+    """An ntcp-like DPDK trace (one worker, RX rings of queues 0 and 1, one TX ring), its requests round-robin
+    over the connections, 2 us apart. The queue-0 RX ring keeps the packets of each connection's first
+    rx_q0_fill requests and an idle span after the last, its last record; with rx_q0_dropped it counts the rest
+    as dropped (it filled), and with mux_beyond the socket-mux ring keeps their requests. mux_fill: the
+    socket-mux ring keeps only the first mux_fill requests and counts the rest as dropped. lost_q1 (connection,
+    request): a queue-1 RX packet missing from a ring that dropped nothing. Returns what the join should see."""
+    tdir.mkdir(parents=True, exist_ok=True)
+    mono_base = 30_000_000_000
+    step = 2_000
+    req_len, resp_len = 64, 128
+    tsc = lambda m: 2 * m
+    pid = tid = 5001
+    cpu = 7
+    cli, srv = ip4("10.0.2.9"), ip4("10.0.2.1")
+    sport = 2117
+    n_conns = conns_q0 + conns_q1
+    n_reqs = n_conns * per_conn
+    t_first = mono_base + 2_000_000
+    mono_end = t_first + (n_reqs + 10) * step
+    write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_end)
+
+    def sync(m: int) -> bytes:
+        return rec_clock_sync(flags=0, cpu=cpu, tid=tid, rdtsc_lo=tsc(m), mono_ns=m, rdtsc_mid=tsc(m))
+
+    # A full ring holds no late clock sync: the early pair calibrates it (TSC = 2 x CLOCK_MONOTONIC exactly)
+    early = [sync(mono_base), sync(mono_base + 1_000_000)]
+    rx = {0: list(early), 1: list(early)}
+    tx = list(early)
+    mux = list(early)
+    for c in range(n_conns):
+        cport = 40_000 + c
+        rx[0 if c < conns_q0 else 1].append(rec_conn_isn(
+            direction=join.SB_CONN_ISN_CLI_SYN, cpu=cpu, tid=tid, ts=tsc(mono_base + 100), cli_ip=cli, srv_ip=srv,
+            cli_port=cport, srv_port=sport, first_data_seq=1_000_000 * (c + 1)))
+        tx.append(rec_conn_isn(
+            direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=cpu, tid=tid, ts=tsc(mono_base + 200), cli_ip=cli, srv_ip=srv,
+            cli_port=cport, srv_port=sport, first_data_seq=500_000_000 + 1_000_000 * (c + 1)))
+
+    rx_q0_dropped_n = 0
+    mux_dropped_n = 0
+    last_q0_t1 = None
+    beyond = 0
+    for i in range(n_reqs):
+        c, k = i % n_conns, i // n_conns
+        q = 0 if c < conns_q0 else 1
+        cport = 40_000 + c
+        t1 = t_first + i * step
+        t3, t4e, t4x, t5e, t5x, t6 = t1 + 200, t1 + 300, t1 + 400, t1 + 600, t1 + 700, t1 + 800
+        pkt = rec_dpdk_pkt(is_rx=True, flags=0, cpu=cpu, tid=tid, rdtsc=tsc(t1), t0_nic_raw=0, cli_ip=cli, srv_ip=srv,
+                           cli_port=cport, srv_port=sport, tcp_seq=1_000_000 * (c + 1) + k * req_len,
+                           payload_len=req_len, port_id=0, queue_id=q)
+        keep_mux = True
+        if q == 0 and k >= rx_q0_fill:
+            rx_q0_dropped_n += 1
+            beyond += 1
+            keep_mux = mux_beyond
+        elif (c, k) != lost_q1:
+            rx[q].append(pkt)
+            if q == 0:
+                last_q0_t1 = t1
+        tx.append(rec_dpdk_pkt(is_rx=False, flags=0, cpu=cpu, tid=tid, rdtsc=tsc(t6), t0_nic_raw=0, cli_ip=cli,
+                               srv_ip=srv, cli_port=cport, srv_port=sport,
+                               tcp_seq=500_000_000 + 1_000_000 * (c + 1) + k * resp_len, payload_len=resp_len))
+        if mux_fill is not None and i >= mux_fill:
+            mux_dropped_n += 1
+            continue
+        if not keep_mux:
+            continue
+        mux.append(rec_mux_req(
+            cpu=cpu, tid=tid, t5_send_exit=tsc(t5x), dt3_epoll_ret=tsc(t5x) - tsc(t3),
+            dt4_recv_enter=tsc(t5x) - tsc(t4e), dt4_recv_exit=tsc(t5x) - tsc(t4x), dt5_send_enter=tsc(t5x) - tsc(t5e),
+            cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, rx_bytes_end=(k + 1) * req_len,
+            tx_bytes_end=(k + 1) * resp_len, rx_len=req_len, tx_len=resp_len, worker_id=0))
+    assert last_q0_t1 is not None
+    # The queue-0 ring's last record: a poll loop's idle span after its last packet
+    q0_end = last_q0_t1 + 900
+    rx[0].append(rec_idle_edge(layer=join.SB_IDLE_LAYER_DPDK_RX, state=join.SB_IDLE_STATE_SPAN, cpu=cpu,
+                               ts=tsc(q0_end), tid=tid, port_or_worker=0, queue_id=0,
+                               enter_ts=tsc(last_q0_t1 + 150)))
+    for recs in (tx, rx[1]) if mux_fill is not None else (tx, rx[1], mux):
+        recs.append(sync(mono_end))
+
+    common = dict(kind=join.SB_RING_DPDK_RX, pid=pid, tid=tid, port_or_worker=0, hw_rx_ts=False,
+                  driver_name="net_ice")
+    write_ring_file(tdir / "dpdk_5001_rx_p0_q0.ring", queue_id=0, records=rx[0],
+                    dropped=rx_q0_dropped_n if rx_q0_dropped else 0, **common)
+    write_ring_file(tdir / "dpdk_5001_rx_p0_q1.ring", queue_id=1, records=rx[1], **common)
+    write_ring_file(tdir / "dpdk_5001_tx_p0_q0.ring", kind=join.SB_RING_DPDK_TX, pid=pid, tid=tid, port_or_worker=0,
+                    queue_id=0, hw_rx_ts=False, driver_name="net_ice", records=tx)
+    write_ring_file(tdir / "mux_5001_w0.ring", kind=join.SB_RING_MUX, pid=pid, tid=tid, port_or_worker=0, queue_id=0,
+                    hw_rx_ts=False, driver_name="ntcp", records=mux, dropped=mux_dropped_n)
+    last_mux_t5x = t_first + ((mux_fill if mux_fill is not None else n_reqs) - 1) * step + 700
+    return dict(n_reqs=n_reqs, beyond=beyond, q0_end=q0_end, rx_q0_dropped=rx_q0_dropped_n,
+                mux_dropped=mux_dropped_n, last_mux_t5x=last_mux_t5x)
+
+
+def old_find_covering(ix, cli_ip: int, cli_port: int, srv_ip: int, srv_port: int, end_seq: int, ref_ts: int,
+                      prefer_before: bool):
+    """PacketIndex.find_covering as it was before its scan fallback was bounded (main 22c74c36): the reference
+    the bounded lookup must equal."""
+    target_seq = (end_seq - 1) & 0xFFFFFFFF
+    if srv_ip != 0:
+        cands = ix.by_4t_end.get((cli_ip, cli_port, srv_ip, srv_port, end_seq))
+        if cands:
+            return ix._pick_closest(cands, ref_ts, prefer_before)
+    cands3 = ix.by_3t_end.get((cli_ip, cli_port, srv_port, end_seq))
+    if cands3 and (srv_ip == 0 or not ix.by_4t_ts.get((cli_ip, cli_port, srv_ip, srv_port))):
+        return ix._pick_closest(cands3, ref_ts, prefer_before)
+    entry = ix.by_4t_ts.get((cli_ip, cli_port, srv_ip, srv_port)) if srv_ip != 0 else None
+    if entry is None:
+        entry = ix.by_3t_ts.get((cli_ip, cli_port, srv_port))
+    if entry is None:
+        return None
+    ts_list, pkt_list = entry
+    n = len(pkt_list)
+    pos = join.bisect_right(ts_list, ref_ts)
+    lo, hi = max(0, pos - 64), min(n, pos + 64)
+    matches = [p for p in pkt_list[lo:hi] if join.seq_in_packet(target_seq, p.tcp_seq, p.payload_len)]
+    if matches:
+        return ix._pick_closest(matches, ref_ts, prefer_before)
+    matches = [p for p in pkt_list[:lo] + pkt_list[hi:] if join.seq_in_packet(target_seq, p.tcp_seq, p.payload_len)]
+    return ix._pick_closest(matches, ref_ts, prefer_before)
+
+
 class LatencyTraceTest(unittest.TestCase):
     """Offline synthetic tests covering DPDK (64-bit, 40-bit wrap, ixgbe fallback),
     Linux eBPF (PHC T0 + full preemption/indirect preemption, ixgbe fallback),
@@ -4741,6 +4868,182 @@ class LatencyTraceTest(unittest.TestCase):
                         queue_id=0, hw_rx_ts=hw_flag, driver_name="mlx5_core", clock_domain=join.SB_RING_CLOCK_TSC,
                         records=kt_recs)
         return reqs
+
+    def test_34_packet_ring_filled_beyond_coverage_and_c_parity(self) -> None:
+        """The queue-0 RX ring fills halfway while the socket-mux ring keeps going: each later request of its
+        connections is unmatched_beyond_ring_coverage (rx), past the ring's last record of any type (an idle
+        span), with no scan of the connection's packets. The queue-1 ring did not fill: its connections all
+        match, and its one missing packet is plain unmatched. Control: the same rings with nothing dropped and
+        without the requests past the fill give the same matched requests, stages, buckets and waterfalls."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t34_") as tmp:
+            shape = dict(conns_q0=2, conns_q1=1, per_conn=6000, rx_q0_fill=3000, lost_q1=(2, 5900))
+            exp = build_ring_fill_trace(Path(tmp) / "fill", **shape)
+            build_ring_fill_trace(Path(tmp) / "control", rx_q0_dropped=False, mux_beyond=False, **shape)
+            fill = self._join_both(Path(tmp) / "fill", "ntcp")
+            control = self._join_both(Path(tmp) / "control", "ntcp")
+
+        self.assertEqual(exp["beyond"], 2 * 3000)
+        meta = fill["metadata"]
+        self.assertEqual(meta["unmatched_beyond_ring_coverage"], exp["beyond"])
+        self.assertEqual(meta["unmatched_beyond_ring_coverage_by_dir"], {"rx": exp["beyond"], "tx": 0})
+        self.assertEqual(meta["unmatched_mux_requests"], 1)
+        self.assertEqual(meta["unmatched_rate"], round(1 / exp["n_reqs"], 6))
+        self.assertEqual(meta["matched_requests"], exp["n_reqs"] - exp["beyond"] - 1)
+        self.assertEqual(meta["ring_coverage_end_ns"], {"dpdk_5001_rx_p0_q0.ring": exp["q0_end"]})
+        self.assertEqual(meta["dpdk_records_dropped"], exp["rx_q0_dropped"])
+
+        cmeta = control["metadata"]
+        self.assertEqual(cmeta["unmatched_beyond_ring_coverage"], 0)
+        self.assertEqual(cmeta["unmatched_beyond_ring_coverage_by_dir"], {"rx": 0, "tx": 0})
+        self.assertEqual(cmeta["ring_coverage_end_ns"], {})
+        self.assertEqual(cmeta["unmatched_mux_requests"], 1)
+        for part in ("stages_ns", "buckets_ns", "waterfalls"):
+            self.assertEqual(fill[part], control[part], part)
+        differ = {k for k in meta if meta[k] != cmeta[k]}
+        self.assertEqual(differ, {"unmatched_rate", "unmatched_beyond_ring_coverage",
+                                  "unmatched_beyond_ring_coverage_by_dir", "ring_coverage_end_ns",
+                                  "dpdk_records_dropped", "mux_records_total", "tx_end_packets_unclaimed"})
+        # The TX segments of the requests past the fill: their ends, unclaimed
+        self.assertEqual(meta["tx_end_packets_unclaimed"], cmeta["tx_end_packets_unclaimed"] + exp["beyond"])
+
+    def test_35_mux_ring_filled_first_unchanged_and_c_parity(self) -> None:
+        """The benign direction: the socket-mux ring fills first while the packet rings keep everything. The
+        requests it kept all match, none is beyond coverage, and only the drop counts and the mux ring's coverage
+        end tell it from the same trace whose mux ring dropped nothing."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t35_") as tmp:
+            shape = dict(conns_q0=2, conns_q1=1, per_conn=400, rx_q0_fill=400, rx_q0_dropped=False)
+            exp = build_ring_fill_trace(Path(tmp) / "fill", mux_fill=700, **shape)
+            build_ring_fill_trace(Path(tmp) / "control", **shape)
+            fill = self._join_both(Path(tmp) / "fill", "ntcp")
+            # Control: the same socket-mux records, nothing dropped
+            ring = Path(tmp) / "control" / "mux_5001_w0.ring"
+            (Path(tmp) / "fill" / "mux_5001_w0.ring").replace(ring)
+            hdr = bytearray(ring.read_bytes()[:join.RING_HDR_STRUCT.size])
+            fields = list(join.RING_HDR_STRUCT.unpack(bytes(hdr)))
+            self.assertEqual(fields[10], exp["mux_dropped"])
+            fields[10] = 0
+            ring.write_bytes(join.RING_HDR_STRUCT.pack(*fields) + ring.read_bytes()[join.RING_HDR_STRUCT.size:])
+            control = self._join_both(Path(tmp) / "control", "ntcp")
+
+        meta, cmeta = fill["metadata"], control["metadata"]
+        self.assertEqual(exp["mux_dropped"], exp["n_reqs"] - 700)
+        self.assertEqual(meta["matched_requests"], 700)
+        self.assertEqual(meta["unmatched_mux_requests"], 0)
+        self.assertEqual(meta["unmatched_beyond_ring_coverage"], 0)
+        self.assertEqual(meta["unmatched_beyond_ring_coverage_by_dir"], {"rx": 0, "tx": 0})
+        self.assertEqual(meta["ring_coverage_end_ns"], {"mux_5001_w0.ring": exp["last_mux_t5x"]})
+        self.assertEqual(meta["mux_records_dropped"], exp["mux_dropped"])
+        for part in ("stages_ns", "buckets_ns", "waterfalls"):
+            self.assertEqual(fill[part], control[part], part)
+        self.assertEqual({k for k in meta if meta[k] != cmeta[k]}, {"ring_coverage_end_ns", "mux_records_dropped"})
+
+    def test_36_covering_segment_outside_the_window_and_c_parity(self) -> None:
+        """A request whose end byte is inside a segment (two requests coalesced) read after 100 later segments
+        of its connection: no exact end, nothing in the +-64 window, the bounded search finds it in both
+        joiners, as the full scan did."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t36_") as tmp:
+            tdir = Path(tmp)
+            mono_base = 40_000_000_000
+            tsc = lambda m: 2 * m
+            pid = tid = 5101
+            cli, srv = ip4("10.0.3.9"), ip4("10.0.3.1")
+            cport, sport = 41_000, 2117
+            cli_isn, srv_isn = 7_000, 90_000
+            t_end = mono_base + 10_000_000
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=t_end)
+
+            def sync(m: int) -> bytes:
+                return rec_clock_sync(flags=0, cpu=3, tid=tid, rdtsc_lo=tsc(m), mono_ns=m, rdtsc_mid=tsc(m))
+
+            rx = [sync(mono_base), sync(t_end),
+                  rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=3, tid=tid, ts=tsc(mono_base + 100),
+                               cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn)]
+            tx = [sync(mono_base), sync(t_end),
+                  rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=3, tid=tid, ts=tsc(mono_base + 200),
+                               cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn)]
+            mux = [sync(mono_base), sync(t_end)]
+
+            def pkt(is_rx: bool, t: int, seq: int, length: int) -> bytes:
+                return rec_dpdk_pkt(is_rx=is_rx, flags=0, cpu=3, tid=tid, rdtsc=tsc(t), t0_nic_raw=0, cli_ip=cli,
+                                    srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=seq, payload_len=length)
+
+            # (RX time, end byte offset) per request, in the order the worker serves them: the second request of
+            # the coalesced first segment [0, 200) is served first, the first one last.
+            t0 = mono_base + 1_000_000
+            rx.append(pkt(True, t0, cli_isn, 200))
+            served = [(t0, 200)]
+            for j in range(100):
+                t = t0 + (j + 1) * 5_000
+                rx.append(pkt(True, t, cli_isn + 200 + 64 * j, 64))
+                served.append((t, 264 + 64 * j))
+            served.append((t0 + 101 * 5_000, 100))
+            tx_end = 0
+            for t, rx_end in served:
+                t4e, t4x, t5e, t5x, t6 = t + 300, t + 400, t + 600, t + 700, t + 800
+                tx.append(pkt(False, t6, srv_isn + tx_end, 32))
+                tx_end += 32
+                mux.append(rec_mux_req(
+                    cpu=3, tid=tid, t5_send_exit=tsc(t5x), dt3_epoll_ret=0, dt4_recv_enter=tsc(t5x) - tsc(t4e),
+                    dt4_recv_exit=tsc(t5x) - tsc(t4x), dt5_send_enter=tsc(t5x) - tsc(t5e), cli_ip=cli, srv_ip=srv,
+                    cli_port=cport, srv_port=sport, rx_bytes_end=rx_end, tx_bytes_end=tx_end, rx_len=0, tx_len=32,
+                    worker_id=0, has_t3=False))
+            for name, kind, recs in (("dpdk_5101_rx_p0_q0.ring", join.SB_RING_DPDK_RX, rx),
+                                     ("dpdk_5101_tx_p0_q0.ring", join.SB_RING_DPDK_TX, tx),
+                                     ("mux_5101_w0.ring", join.SB_RING_MUX, mux)):
+                write_ring_file(tdir / name, kind=kind, pid=pid, tid=tid, port_or_worker=0, queue_id=0,
+                                hw_rx_ts=False, driver_name="net_ice" if kind != join.SB_RING_MUX else "ntcp",
+                                records=recs)
+            report = self._join_both(tdir, "ntcp")
+        meta = report["metadata"]
+        self.assertEqual(meta["matched_requests"], 102)
+        self.assertEqual(meta["unmatched_mux_requests"], 0)
+        self.assertEqual(meta["unmatched_beyond_ring_coverage"], 0)
+        self.assertEqual(meta["rx_shared_requests"], 2)
+        # The late reader's packet is the coalesced segment: T1 = t0, so it waited 101 x 5 us
+        self.assertEqual(report["stages_ns"]["total"]["max"], 101 * 5_000 + 800)
+
+    def test_37_bounded_covering_search_equals_the_full_scan(self) -> None:
+        """find_covering against the full-scan version it replaced, on random connections: segments of 1 to
+        3000 bytes around the 2^32 sequence wrap, retransmissions, a 4-tuple reused with another ISN, lookups
+        by 4-tuple and by 3-tuple (srv_ip 0) at random times and sequence numbers: the same packet each time."""
+        import random
+        rng = random.Random(1234)
+        pkts: list = []
+        conns = [(ip4("10.1.0.2"), 50_000 + c, ip4("10.1.0.1"), 2117) for c in range(3)]
+        for ci, (cli_ip, cli_port, srv_ip, srv_port) in enumerate(conns):
+            for base in (0xFFFF_F000 - 40_000 * ci, 123_456 + ci):
+                seq, t = base, 1_000_000 * (ci + 1)
+                for _ in range(700):
+                    length = rng.choice((1, 64, 200, 1448, 3000, rng.randint(1, 3000)))
+                    for _rep in range(rng.choice((1, 1, 1, 2))):
+                        t += rng.randint(1, 3_000)
+                        pkts.append(join.PktRec(
+                            source="dpdk", is_rx=True, ring_idx=ci % 2, pid=1, flags=0, cpu=0, tid=1, raw_ts=t,
+                            t0_raw=0, t1_sw_raw=0, cli_ip=cli_ip, srv_ip=srv_ip, cli_port=cli_port,
+                            srv_port=srv_port, tcp_seq=seq & 0xFFFFFFFF, payload_len=length,
+                            t2_or_t6_mono_ns=t))
+                    seq += length if rng.random() < 0.9 else length + rng.randint(1, 500)
+        rng.shuffle(pkts)
+        ix = join.PacketIndex(pkts)
+        outside = 0
+        for _ in range(6000):
+            cli_ip, cli_port, srv_ip, srv_port = rng.choice(conns)
+            if rng.random() < 0.25:
+                srv_ip = 0
+            p = rng.choice(pkts)
+            end_seq = (p.tcp_seq + rng.randint(-3_000, p.payload_len + 3_000)) & 0xFFFFFFFF
+            ref_ts = rng.choice((p.t2_or_t6_mono_ns, rng.randint(0, 5_000_000)))
+            prefer_before = rng.random() < 0.5
+            args = (cli_ip, cli_port, srv_ip, srv_port, end_seq, ref_ts, prefer_before)
+            want = old_find_covering(ix, *args)
+            self.assertIs(ix.find_covering(*args), want, args)
+            entry = ix.by_4t_ts.get((cli_ip, cli_port, srv_ip, srv_port)) if srv_ip else None
+            ts_list, pkt_list = entry or ix.by_3t_ts[(cli_ip, cli_port, srv_port)]
+            pos = join.bisect_right(ts_list, ref_ts)
+            if want is not None and all(want is not q for q in pkt_list[max(0, pos - 64):pos + 64]):
+                outside += 1
+        # Lookups the +-64 window missed but the fallback answered
+        self.assertGreater(outside, 100)
 
     def _join_both(self, tdir: Path, stack: str, t_start: str = "auto") -> dict:
         """The Python report, checked against the C joiner's when that is built (else the caller skips)."""

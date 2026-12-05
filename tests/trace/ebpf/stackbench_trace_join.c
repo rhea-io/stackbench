@@ -2048,7 +2048,13 @@ typedef struct {
     uint16_t srv_port;
     uint32_t start;
     uint32_t count;
+    uint32_t max_len;   /* longest payload of the connection's segments */
+    uint8_t cov_all;    /* every ring of the connection's segments dropped records */
+    int64_t cov_cut;    /* then the latest coverage end of those rings */
 } ConnTsSlot;
+
+/* A segment's sequence number and its position in its connection's time-sorted list */
+typedef struct { uint32_t seq; uint32_t pos; } SeqPos;
 
 typedef struct {
     const PktRec *pkts;
@@ -2065,6 +2071,11 @@ typedef struct {
     size_t end3_cap;
     ConnTsSlot *ts4_ht; size_t ts4_cap; uint32_t *ts4_ids; int64_t *ts4_ts;
     ConnTsSlot *ts3_ht; size_t ts3_cap; uint32_t *ts3_ids; int64_t *ts3_ts;
+    /* Per connection, laid out as ts4_ids / ts3_ids: its segments sorted by sequence number */
+    SeqPos *ts4_seq; SeqPos *ts3_seq;
+    /* Coverage end of each ring that dropped records (cov_has[ring]); set before the first lookup */
+    const int64_t *cov_end; const uint8_t *cov_has;
+    uint8_t cov_all_any; int64_t cov_cut_any;  /* as ConnTsSlot's, over every ring of the index */
 } PacketIndex;
 
 static inline uint64_t hash_end_key(uint32_t cli_ip, uint16_t cli_port, uint32_t srv_ip, uint16_t srv_port, uint32_t end_seq) {
@@ -2110,6 +2121,57 @@ static void pkt_index_build(PacketIndex *ix, const PktRec *pkts, size_t n_pkts) 
     }
     ix->valid = valid;
 }
+
+static void pkt_cov_add(const PacketIndex *ix, uint32_t ring_idx, uint8_t *all, int64_t *cut) {
+    if (!ix->cov_has[ring_idx]) {
+        *all = 0;
+    } else if (ix->cov_end[ring_idx] > *cut) {
+        *cut = ix->cov_end[ring_idx];
+    }
+}
+
+static int cmp_seq_pos(const void *a, const void *b) {
+    const SeqPos *x = (const SeqPos *)a;
+    const SeqPos *y = (const SeqPos *)b;
+    if (x->seq != y->seq) return x->seq < y->seq ? -1 : 1;
+    return x->pos < y->pos ? -1 : (x->pos > y->pos);
+}
+
+/* Each connection's segments sorted by sequence number, its longest payload and its rings' coverage */
+static void pkt_index_seq_slots(const PacketIndex *ix, ConnTsSlot *ht, size_t cap, const uint32_t *ids, SeqPos *seq) {
+    for (size_t i = 0; i < cap; i++) {
+        ConnTsSlot *s = &ht[i];
+        if (!s->count) continue;
+        s->max_len = 0;
+        s->cov_all = 1;
+        s->cov_cut = INT64_MIN;
+        for (uint32_t k = 0; k < s->count; k++) {
+            const PktRec *p = &ix->pkts[ids[s->start + k]];
+            seq[s->start + k] = (SeqPos){p->tcp_seq, k};
+            if (p->payload_len > s->max_len) s->max_len = p->payload_len;
+            pkt_cov_add(ix, p->ring_idx, &s->cov_all, &s->cov_cut);
+        }
+        if (s->count > 1) qsort(seq + s->start, s->count, sizeof(SeqPos), cmp_seq_pos);
+    }
+}
+
+static uint32_t seq_lower_bound(const SeqPos *a, uint32_t n, uint32_t seq) {
+    uint32_t lo = 0, hi = n;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (a[mid].seq < seq) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static int cmp_u32(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return x < y ? -1 : (x > y);
+}
+
+static const ConnTsSlot *pkt_find_ts4(const PacketIndex *ix, uint32_t cli_ip, uint16_t cli_port, uint32_t srv_ip, uint16_t srv_port);
+static const ConnTsSlot *pkt_find_ts3(const PacketIndex *ix, uint32_t cli_ip, uint16_t cli_port, uint16_t srv_port);
 
 static void pkt_index_ensure_fallback(PacketIndex *ix) {
     if (ix->fallback_built || ix->valid == 0) return;
@@ -2162,7 +2224,7 @@ static void pkt_index_ensure_fallback(PacketIndex *ix) {
             th4 = (th4 + 1) & (ix->ts4_cap - 1);
         }
         if (ix->ts4_ht[th4].count == 0) {
-            ix->ts4_ht[th4] = (ConnTsSlot){p->cli_ip, p->srv_ip, p->cli_port, p->srv_port, 0, 1};
+            ix->ts4_ht[th4] = (ConnTsSlot){p->cli_ip, p->srv_ip, p->cli_port, p->srv_port, 0, 1, 0, 0, 0};
             ts4_used++;
         } else {
             ix->ts4_ht[th4].count++;
@@ -2189,7 +2251,7 @@ static void pkt_index_ensure_fallback(PacketIndex *ix) {
             th3 = (th3 + 1) & (ix->ts3_cap - 1);
         }
         if (ix->ts3_ht[th3].count == 0) {
-            ix->ts3_ht[th3] = (ConnTsSlot){p->cli_ip, 0, p->cli_port, p->srv_port, 0, 1};
+            ix->ts3_ht[th3] = (ConnTsSlot){p->cli_ip, 0, p->cli_port, p->srv_port, 0, 1, 0, 0, 0};
             ts3_used++;
         } else {
             ix->ts3_ht[th3].count++;
@@ -2249,6 +2311,31 @@ static void pkt_index_ensure_fallback(PacketIndex *ix) {
     }
     free(tmp4);
     free(tmp3);
+
+    ix->ts4_seq = (SeqPos *)xmalloc(valid * sizeof(SeqPos));
+    ix->ts3_seq = (SeqPos *)xmalloc(valid * sizeof(SeqPos));
+    pkt_index_seq_slots(ix, ix->ts4_ht, ix->ts4_cap, ix->ts4_ids, ix->ts4_seq);
+    pkt_index_seq_slots(ix, ix->ts3_ht, ix->ts3_cap, ix->ts3_ids, ix->ts3_seq);
+    ix->cov_all_any = 1;
+    ix->cov_cut_any = INT64_MIN;
+    for (size_t i = 0; i < n_pkts; i++) {
+        const PktRec *p = &pkts[i];
+        if (p->payload_len == 0) continue;
+        pkt_cov_add(ix, p->ring_idx, &ix->cov_all_any, &ix->cov_cut_any);
+    }
+}
+
+/* Whether a segment of this connection at ref_ts cannot be on the rings: every ring the connection's
+ * segments came from (any ring of the index, for a connection without one) dropped records, and ref_ts is
+ * after the last record of each. A ring that did not fill keeps the connection's later segments. */
+static bool pkt_index_beyond_coverage(PacketIndex *ix, uint32_t cli_ip, uint16_t cli_port, uint32_t srv_ip,
+                                      uint16_t srv_port, int64_t ref_ts) {
+    if (ix->valid == 0) return false;
+    pkt_index_ensure_fallback(ix);
+    const ConnTsSlot *s = (srv_ip != 0) ? pkt_find_ts4(ix, cli_ip, cli_port, srv_ip, srv_port) : NULL;
+    if (s == NULL) s = pkt_find_ts3(ix, cli_ip, cli_port, srv_port);
+    if (s == NULL) return ix->cov_all_any && ref_ts > ix->cov_cut_any;
+    return s->cov_all && ref_ts > s->cov_cut;
 }
 
 static void pkt_index_free(PacketIndex *ix) {
@@ -2256,6 +2343,7 @@ static void pkt_index_free(PacketIndex *ix) {
     free(ix->end3_head); free(ix->end3_next);
     free(ix->ts4_ht);  free(ix->ts4_ids); free(ix->ts4_ts);
     free(ix->ts3_ht);  free(ix->ts3_ids); free(ix->ts3_ts);
+    free(ix->ts4_seq); free(ix->ts3_seq);
     memset(ix, 0, sizeof(*ix));
 }
 
@@ -2434,10 +2522,12 @@ static const PktRec *pkt_index_find_covering(
     const ConnTsSlot *cs = (srv_ip != 0) ? pkt_find_ts4(ix, cli_ip, cli_port, srv_ip, srv_port) : NULL;
     const int64_t *ts_arr = ix->ts4_ts;
     const uint32_t *id_arr = ix->ts4_ids;
+    const SeqPos *seq_arr = ix->ts4_seq;
     if (cs == NULL) {
         cs = pkt_find_ts3(ix, cli_ip, cli_port, srv_port);
         ts_arr = ix->ts3_ts;
         id_arr = ix->ts3_ids;
+        seq_arr = ix->ts3_seq;
     }
     if (cs == NULL || cs->count == 0) return NULL;
 
@@ -2468,22 +2558,56 @@ static const PktRec *pkt_index_find_covering(
         return pkt_pick_closest(ix->pkts, stack_buf, n_match, ref_ts, prefer_before);
     }
 
-    U32Vec matches = {0};
-    for (uint32_t i = 0; i < wlo; i++) {
-        const PktRec *p = &ix->pkts[pkt_list[i]];
-        if (seq_in_packet(target_seq, p->tcp_seq, p->payload_len)) {
-            U32Vec_push(&matches, pkt_list[i]);
+    /* Every covering segment of the connection (none is in the window), in time-sorted list order: one
+     * starts in (target_seq - longest payload, target_seq] (mod 2^32), a bisect of the segments sorted by
+     * sequence number, the same segments as a scan of the list without its cost. */
+    const SeqPos *by_seq = seq_arr + cs->start;
+    uint32_t lo_seq = target_seq - cs->max_len + 1U;
+    uint32_t spans[2][2] = {{lo_seq, target_seq}, {0, target_seq}};
+    int n_spans = 1;
+    if (lo_seq > target_seq) {
+        spans[0][1] = UINT32_MAX;
+        n_spans = 2;
+    }
+    U32Vec cover_pos = {0};
+    for (int s = 0; s < n_spans; s++) {
+        uint32_t k = seq_lower_bound(by_seq, n, spans[s][0]);
+        for (; k < n && by_seq[k].seq <= spans[s][1]; k++) {
+            const PktRec *p = &ix->pkts[pkt_list[by_seq[k].pos]];
+            if (seq_in_packet(target_seq, p->tcp_seq, p->payload_len)) U32Vec_push(&cover_pos, by_seq[k].pos);
         }
     }
-    for (uint32_t i = whi; i < n; i++) {
-        const PktRec *p = &ix->pkts[pkt_list[i]];
-        if (seq_in_packet(target_seq, p->tcp_seq, p->payload_len)) {
-            U32Vec_push(&matches, pkt_list[i]);
-        }
-    }
-    const PktRec *res = pkt_pick_closest(ix->pkts, matches.data, (uint32_t)matches.len, ref_ts, prefer_before);
-    U32Vec_free(&matches);
+    if (cover_pos.len > 1) qsort(cover_pos.data, cover_pos.len, sizeof(uint32_t), cmp_u32);
+    for (size_t k = 0; k < cover_pos.len; k++) cover_pos.data[k] = pkt_list[cover_pos.data[k]];
+    const PktRec *res = pkt_pick_closest(ix->pkts, cover_pos.data, (uint32_t)cover_pos.len, ref_ts, prefer_before);
+    U32Vec_free(&cover_pos);
     return res;
+}
+
+/* A request without its RX or TX packet: past the coverage end of the rings each missing packet would be
+ * on (unmatched_beyond_ring_coverage), else unmatched */
+static void classify_miss(PacketIndex *rx_index, PacketIndex *tx_index, const MuxReqRec *m, const PktRec *rx_pkt,
+                          const PktRec *tx_pkt, int64_t *unmatched, int64_t *beyond, int64_t *beyond_rx,
+                          int64_t *beyond_tx) {
+    bool rxb = !rx_pkt && pkt_index_beyond_coverage(rx_index, m->cli_ip, m->cli_port, m->srv_ip, m->srv_port,
+                                                    m->t4_exit_mono_ns);
+    bool txb = !tx_pkt && pkt_index_beyond_coverage(tx_index, m->cli_ip, m->cli_port, m->srv_ip, m->srv_port,
+                                                    m->t5_enter_mono_ns);
+    if ((rx_pkt || rxb) && (tx_pkt || txb)) {
+        (*beyond)++;
+        *beyond_rx += rxb;
+        *beyond_tx += txb;
+    } else {
+        (*unmatched)++;
+    }
+}
+
+static void cover_ring(const RingHdrVec *headers, int64_t *cov_end, uint8_t *cov_has, uint32_t ring_idx, int64_t ts) {
+    if (headers->data[ring_idx].dropped == 0) return;
+    if (!cov_has[ring_idx] || ts > cov_end[ring_idx]) {
+        cov_end[ring_idx] = ts;
+        cov_has[ring_idx] = 1;
+    }
 }
 
 /* ============================================================================
@@ -5354,9 +5478,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
         snprintf(fullpath, sizeof(fullpath), "%s/%s", trace_dir, ring_names[i]);
         read_ring_file(fullpath, (uint32_t)i, &headers, &all_cs, &all_isn, &all_rx, &all_tx,
                        &all_idle, &all_mux, &all_sched, &all_tx_sub, &ec);
-        free(ring_names[i]);
     }
-    free(ring_names);
 
     /* The in-kernel tracer replaces eBPF programs, never runs beside them: one record kind
      * from both sources would count every packet or interrupt twice. */
@@ -5677,6 +5799,18 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
         }
     }
 
+    /* A ring that dropped records holds none after its last one, of any type (a full ring overwrites
+     * nothing): its coverage end. CONN_ISN records carry no ring and a stamp the join does not calibrate;
+     * a connection's comes before its data. */
+    int64_t *cov_end = (int64_t *)xcalloc(n_rings ? n_rings : 1, sizeof(int64_t));
+    uint8_t *cov_has = (uint8_t *)xcalloc(n_rings ? n_rings : 1, sizeof(uint8_t));
+    for (size_t i = 0; i < all_cs.len; i++) cover_ring(&headers, cov_end, cov_has, all_cs.data[i].ring_idx, (int64_t)all_cs.data[i].mono_ns);
+    for (size_t i = 0; i < all_rx.len; i++) cover_ring(&headers, cov_end, cov_has, all_rx.data[i].ring_idx, all_rx.data[i].t2_or_t6_mono_ns);
+    for (size_t i = 0; i < all_tx.len; i++) cover_ring(&headers, cov_end, cov_has, all_tx.data[i].ring_idx, all_tx.data[i].t2_or_t6_mono_ns);
+    for (size_t i = 0; i < all_idle.len; i++) cover_ring(&headers, cov_end, cov_has, all_idle.data[i].ring_idx, all_idle.data[i].mono_ns);
+    for (size_t i = 0; i < all_mux.len; i++) cover_ring(&headers, cov_end, cov_has, all_mux.data[i].ring_idx, all_mux.data[i].t5_exit_mono_ns);
+    for (size_t i = 0; i < all_sched.len; i++) cover_ring(&headers, cov_end, cov_has, all_sched.data[i].ring_idx, all_sched.data[i].mono_ns);
+
     IvMap tx_submit_by_pw, tx_submit_by_tid;
     iv_map_init(&tx_submit_by_pw, 16);
     iv_map_init(&tx_submit_by_tid, 16);
@@ -5685,6 +5819,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
         const TscCalibrator *cal = select_tsc_cal(rec->ring_idx, rec->pid, &global_cal, ring_cals, n_rings, &pid_cals, &fallback_cal, &headers, global_tsc_hint);
         int64_t lo = tsc_cal_to_mono(cal, rec->enter_ts);
         int64_t hi = tsc_cal_to_mono(cal, rec->exit_ts);
+        cover_ring(&headers, cov_end, cov_has, rec->ring_idx, hi);
         if (hi > lo) {
             uint64_t k_pw = ((uint64_t)rec->pid << 32) | (uint64_t)rec->worker_id;
             IvVec_push(iv_map_get_or_create(&tx_submit_by_pw, k_pw), (Interval){lo, hi});
@@ -5778,6 +5913,8 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
         pkt_index_build(&rx_index, all_rx.data, all_rx.len);
         pkt_index_build(&tx_index, all_tx.data, all_tx.len);
     }
+    rx_index.cov_end = tx_index.cov_end = cov_end;
+    rx_index.cov_has = tx_index.cov_has = cov_has;
 
     /* 6. Sort mux requests chronologically and join */
     bool mux_sorted = true;
@@ -5800,6 +5937,9 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     MatchedVec matched = {0};
     MatchedVec_reserve(&matched, all_mux.len);
     int64_t unmatched_count = 0;
+    /* Requests whose every missing packet is past the coverage end of the rings it would be on, and of
+     * those, the ones missing their RX and their TX packet */
+    int64_t beyond_count = 0, beyond_rx = 0, beyond_tx = 0;
     int64_t stale_t3_dropped_count = 0;
     int64_t clamp_counts[NUM_CLAMPS] = {0};
 
@@ -5853,7 +5993,10 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
                                                            rx_end_seq, m->t4_exit_mono_ns, true);
             const PktRec *tx_pkt = pkt_index_find_covering(&tx_index, m->cli_ip, m->cli_port, m->srv_ip, m->srv_port,
                                                            tx_end_seq, m->t5_enter_mono_ns, false);
-            if (!rx_pkt || !tx_pkt) { unmatched_count++; continue; }
+            if (!rx_pkt || !tx_pkt) {
+                classify_miss(&rx_index, &tx_index, m, rx_pkt, tx_pkt, &unmatched_count, &beyond_count, &beyond_rx, &beyond_tx);
+                continue;
+            }
 
             bool has_t0 = (rx_pkt->has_t0 != 0);
             int64_t t0 = rx_pkt->t0_mono_ns;
@@ -6009,7 +6152,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
                                              tx_end_seq, m->t5_enter_mono_ns, false);
         }
         if (!rx_pkt || !tx_pkt) {
-            unmatched_count++;
+            classify_miss(&rx_index, &tx_index, m, rx_pkt, tx_pkt, &unmatched_count, &beyond_count, &beyond_rx, &beyond_tx);
             continue;
         }
 
@@ -6282,6 +6425,20 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     fprintf(out, "    \"matched_requests\": %zu,\n", matched.len);
     fprintf(out, "    \"unmatched_mux_requests\": %" PRId64 ",\n", unmatched_count);
     fputs("    \"unmatched_rate\": ", out); fprint_round(out, unmatched_rate, 6); fputs(",\n", out);
+    /* Requests left out of unmatched_mux_requests: each packet they lack would be on rings that had filled
+     * before it (ring_coverage_end_ns); by_dir counts those lacking the RX, the TX packet. */
+    fprintf(out, "    \"unmatched_beyond_ring_coverage\": %" PRId64 ",\n", beyond_count);
+    fprintf(out, "    \"unmatched_beyond_ring_coverage_by_dir\": {\"rx\": %" PRId64 ", \"tx\": %" PRId64 "},\n",
+            beyond_rx, beyond_tx);
+    /* Each ring that dropped records: its last record's time (CLOCK_MONOTONIC ns), by file name */
+    fputs("    \"ring_coverage_end_ns\": {", out);
+    for (size_t i = 0, k = 0; i < n_rings; i++) {
+        if (!cov_has[i]) continue;
+        fputs(k++ ? ", " : "", out);
+        fprint_json_str(out, ring_names[i]);
+        fprintf(out, ": %" PRId64, cov_end[i]);
+    }
+    fputs("},\n", out);
     fprintf(out, "    \"clock_sync_pairs\": %zu,\n", all_cs.len + ebpf_meta.phc_sync.len);
     fprintf(out, "    \"clock_sync_dropped_wide\": %zu,\n", clock_sync_dropped_wide);
     fprintf(out, "    \"conservation_max_err_ns\": %" PRId64 ",\n", conservation_max_err_ns);
@@ -6620,6 +6777,10 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     MuxReqVec_free(&all_mux);
     SchedVec_free(&all_sched);
     TxSubmitVec_free(&all_tx_sub);
+    free(cov_end);
+    free(cov_has);
+    for (size_t i = 0; i < n_rings; i++) free(ring_names[i]);
+    free(ring_names);
     return 0;
 }
 

@@ -1499,13 +1499,24 @@ def seq_in_packet(target_seq: int, pkt_seq: int, payload_len: int) -> bool:
 
 
 class PacketIndex:
-    """Fast per-connection TCP sequence matcher with 4-tuple + 3-tuple lookup."""
+    """Fast per-connection TCP sequence matcher with 4-tuple + 3-tuple lookup.
 
-    def __init__(self, pkts: list[PktRec]):
+    coverage_end_by_ring: the last record's time of each ring that dropped records (a full ring drops every
+    later record, it overwrites none), for beyond_coverage()."""
+
+    def __init__(self, pkts: list[PktRec], coverage_end_by_ring: Optional[dict[int, int]] = None):
         self.by_4t_end: dict[tuple[int, int, int, int, int], list[PktRec]] = defaultdict(list)
         self.by_3t_end: dict[tuple[int, int, int, int], list[PktRec]] = defaultdict(list)
         self.by_4t_ts: dict[tuple[int, int, int, int], tuple[list[int], list[PktRec]]] = {}
         self.by_3t_ts: dict[tuple[int, int, int], tuple[list[int], list[PktRec]]] = {}
+        # The rings each connection's data segments came from, and those of all of them
+        self.rings_4t: dict[tuple[int, int, int, int], set[int]] = defaultdict(set)
+        self.rings_3t: dict[tuple[int, int, int], set[int]] = defaultdict(set)
+        self.rings: set[int] = set()
+        self.coverage_end_by_ring = coverage_end_by_ring or {}
+        # id(pkt_list of by_4t_ts / by_3t_ts) -> (sequence numbers sorted, their positions in pkt_list, the
+        # longest payload), built on the connection's first miss of the local window
+        self._by_seq: dict[int, tuple[list[int], list[int], int]] = {}
 
         tmp_4t: dict[tuple[int, int, int, int], list[PktRec]] = defaultdict(list)
         tmp_3t: dict[tuple[int, int, int], list[PktRec]] = defaultdict(list)
@@ -1520,6 +1531,9 @@ class PacketIndex:
             self.by_3t_end[(*k3, end_seq)].append(p)
             tmp_4t[k4].append(p)
             tmp_3t[k3].append(p)
+            self.rings_4t[k4].add(p.ring_idx)
+            self.rings_3t[k3].add(p.ring_idx)
+            self.rings.add(p.ring_idx)
 
         for k4, lst in tmp_4t.items():
             lst.sort(key=lambda x: x.t2_or_t6_mono_ns)
@@ -1528,6 +1542,40 @@ class PacketIndex:
         for k3, lst in tmp_3t.items():
             lst.sort(key=lambda x: x.t2_or_t6_mono_ns)
             self.by_3t_ts[k3] = ([x.t2_or_t6_mono_ns for x in lst], lst)
+
+    def beyond_coverage(self, cli_ip: int, cli_port: int, srv_ip: int, srv_port: int, ref_ts: int) -> bool:
+        """Whether a segment of this connection at ref_ts cannot be on the rings: every ring the connection's
+        segments came from (any ring, for a connection without one) dropped records, and ref_ts is after the
+        last record of each. A ring that did not fill keeps the connection's later segments."""
+        rings = self.rings_4t.get((cli_ip, cli_port, srv_ip, srv_port)) if srv_ip != 0 else None
+        if rings is None:
+            rings = self.rings_3t.get((cli_ip, cli_port, srv_port))
+        if rings is None:
+            rings = self.rings
+        if not rings or any(r not in self.coverage_end_by_ring for r in rings):
+            return False
+        return ref_ts > max(self.coverage_end_by_ring[r] for r in rings)
+
+    def _covering_positions(self, pkt_list: list[PktRec], target_seq: int) -> list[int]:
+        """The positions in pkt_list, ascending, of the segments that hold target_seq. Such a segment starts in
+        (target_seq - longest payload, target_seq] (mod 2^32), a bisect of the segments sorted by sequence
+        number: the same segments as a scan of pkt_list, without its cost."""
+        by_seq = self._by_seq.get(id(pkt_list))
+        if by_seq is None:
+            order = sorted(range(len(pkt_list)), key=lambda i: pkt_list[i].tcp_seq)
+            by_seq = ([pkt_list[i].tcp_seq for i in order], order, max(p.payload_len for p in pkt_list))
+            self._by_seq[id(pkt_list)] = by_seq
+        seqs, order, max_len = by_seq
+        lo_seq = (target_seq - max_len + 1) & 0xFFFFFFFF
+        spans = [(lo_seq, target_seq)] if lo_seq <= target_seq else [(lo_seq, 0xFFFFFFFF), (0, target_seq)]
+        found: list[int] = []
+        for a, b in spans:
+            for i in order[bisect_left(seqs, a):bisect_right(seqs, b)]:
+                p = pkt_list[i]
+                if seq_in_packet(target_seq, p.tcp_seq, p.payload_len):
+                    found.append(i)
+        found.sort()
+        return found
 
     @staticmethod
     def _pick_closest(cands: list[PktRec], ref_ts: int, prefer_before: bool) -> Optional[PktRec]:
@@ -1590,15 +1638,8 @@ class PacketIndex:
         if matches:
             return self._pick_closest(matches, ref_ts, prefer_before)
 
-        # Full scan fallback for large queues/outliers
-        for i in range(0, lo):
-            p = pkt_list[i]
-            if seq_in_packet(target_seq, p.tcp_seq, p.payload_len):
-                matches.append(p)
-        for i in range(hi, n):
-            p = pkt_list[i]
-            if seq_in_packet(target_seq, p.tcp_seq, p.payload_len):
-                matches.append(p)
+        # Every covering segment of the connection, in pkt_list order (none is in the window)
+        matches = [pkt_list[i] for i in self._covering_positions(pkt_list, target_seq)]
         return self._pick_closest(matches, ref_ts, prefer_before)
 
 
@@ -2161,12 +2202,33 @@ def join_trace(
         if e.state == SB_IDLE_STATE_SPAN:
             e.enter_mono_ns = cal.to_mono_ns(e.enter_raw_ts)
 
+    # A ring that dropped records holds none after its last one, of any type (a full ring overwrites
+    # nothing): its coverage end. CONN_ISN records carry no ring and a stamp the join does not calibrate;
+    # a connection's comes before its data.
+    coverage_end_by_ring: dict[int, int] = {}
+
+    def cover(ring_idx: int, ts: int) -> None:
+        if headers[ring_idx].dropped > 0 and ts > coverage_end_by_ring.get(ring_idx, ts - 1):
+            coverage_end_by_ring[ring_idx] = ts
+
+    for cs in all_clock_syncs:
+        cover(cs.ring_idx, cs.mono_ns)
+    for p in (*all_rx_pkts, *all_tx_pkts):
+        cover(p.ring_idx, p.t2_or_t6_mono_ns)
+    for e in all_idle_edges:
+        cover(e.ring_idx, e.mono_ns)
+    for m in all_mux_reqs:
+        cover(m.ring_idx, m.t5_exit_mono_ns)
+    for s in all_sched_recs:
+        cover(s.ring_idx, s.mono_ns)
+
     _tx_sub_pw_raw: dict[tuple[int, int], list[Interval]] = defaultdict(list)
     _tx_sub_tid_raw: dict[int, list[Interval]] = defaultdict(list)
     for rec in all_tx_submits:
         cal = get_tsc_cal(rec.ring_idx, rec.pid)
         lo = cal.to_mono_ns(rec.enter_ts)
         hi = cal.to_mono_ns(rec.exit_ts)
+        cover(rec.ring_idx, hi)
         if hi > lo:
             _tx_sub_pw_raw[(rec.pid, rec.worker_id)].append((lo, hi))
             if rec.tid != 0:
@@ -2206,8 +2268,8 @@ def join_trace(
             if cur3 is None or prio > cur3[0]:
                 tx_isn_3t[k3] = (prio, base_seq)
 
-    rx_index = PacketIndex(all_rx_pkts)
-    tx_index = PacketIndex(all_tx_pkts)
+    rx_index = PacketIndex(all_rx_pkts, coverage_end_by_ring)
+    tx_index = PacketIndex(all_tx_pkts, coverage_end_by_ring)
 
     # 6. Join each SB_REC_MUX_REQ with its RX and TX packets
     # Sort mux requests chronologically for deterministic request_id assignment
@@ -2215,6 +2277,10 @@ def join_trace(
 
     matched: list[MatchedRequest] = []
     unmatched_count = 0
+    # Requests whose every missing packet is past the coverage end of the rings it would be on, and of
+    # those, the ones missing their RX and their TX packet
+    beyond_coverage_count = 0
+    beyond_coverage_by_dir = {"rx": 0, "tx": 0}
     stale_t3_dropped_count = 0
     monotonic_clamps_by_stage: dict[str, int] = defaultdict(int)
 
@@ -2245,7 +2311,16 @@ def join_trace(
             tx_end_seq, m.t5_enter_mono_ns, prefer_before=False,
         )
         if rx_pkt is None or tx_pkt is None:
-            unmatched_count += 1
+            rx_beyond = rx_pkt is None and rx_index.beyond_coverage(
+                m.cli_ip, m.cli_port, m.srv_ip, m.srv_port, m.t4_exit_mono_ns)
+            tx_beyond = tx_pkt is None and tx_index.beyond_coverage(
+                m.cli_ip, m.cli_port, m.srv_ip, m.srv_port, m.t5_enter_mono_ns)
+            if (rx_pkt is not None or rx_beyond) and (tx_pkt is not None or tx_beyond):
+                beyond_coverage_count += 1
+                beyond_coverage_by_dir["rx"] += rx_beyond
+                beyond_coverage_by_dir["tx"] += tx_beyond
+            else:
+                unmatched_count += 1
             continue
 
         # Enforce monotonic timestamp chain
@@ -2839,6 +2914,13 @@ def join_trace(
             "matched_requests": len(matched),
             "unmatched_mux_requests": unmatched_count,
             "unmatched_rate": unmatched_rate,
+            # Requests left out of unmatched_mux_requests: each packet they lack would be on rings that had
+            # filled before it (ring_coverage_end_ns); by_dir counts those lacking the RX, the TX packet.
+            "unmatched_beyond_ring_coverage": beyond_coverage_count,
+            "unmatched_beyond_ring_coverage_by_dir": beyond_coverage_by_dir,
+            # Each ring that dropped records: its last record's time (CLOCK_MONOTONIC ns), by file name
+            "ring_coverage_end_ns": {headers[i].path.name: coverage_end_by_ring[i]
+                                     for i in sorted(coverage_end_by_ring)},
             "clock_sync_pairs": len(all_clock_syncs) + len(phc_pairs),
             "clock_sync_dropped_wide": global_cal.dropped_wide,
             "conservation_max_err_ns": conservation_max_err_ns,
