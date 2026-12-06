@@ -43,8 +43,10 @@ let
       # full burst ready (open-loop overload) and checks that every frame is
       # queued, processed or freed once the software RX queue is full.
       # half_close's cases 20 and 21 count the ooseq nodes each insert
-      # visits and check ooseq's tail hint; the count is an IX_TEST_HOOKS
-      # counter (inc/ix/test_hooks.h), compiled in by this build only.
+      # visits and check ooseq's tail hint; cases 22 and 23 count the
+      # unacked nodes tcp_output() visits and check unacked's tail hint. The
+      # counts are IX_TEST_HOOKS counters (inc/ix/test_hooks.h), compiled in
+      # by this build only.
       halfCloseTest = selectedStdenv.mkDerivation {
         pname = "ix-half-close-test";
         version = "0.0.1";

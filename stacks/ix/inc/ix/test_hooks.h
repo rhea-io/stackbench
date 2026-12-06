@@ -13,6 +13,7 @@
 
 struct ix_test_counts {
 	unsigned long ooseq_walk;	/* ooseq nodes visited to insert a segment */
+	unsigned long unacked_walk;	/* unacked nodes tcp_output() visited to find the last */
 };
 
 extern struct ix_test_counts ix_test_counts;

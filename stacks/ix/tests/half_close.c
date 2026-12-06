@@ -10,8 +10,10 @@
  * closes of a thread (ix_close_wait). Case 19 fills the send ring with a
  * writev's first iovec. Cases 20 and 21 count the ooseq nodes each insert
  * visits (ix/test_hooks.h) and check the queue and its tail hint after
- * each one. This is not evidence of behaviour on
- * a NIC or against a real TCP stack.
+ * each one. Cases 22 and 23 keep segments unacked and check that
+ * tcp_output() finds the unacked queue's last segment without a walk, and
+ * the queue and its tail hint after each step. This is not evidence of
+ * behaviour on a NIC or against a real TCP stack.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -2134,6 +2136,205 @@ static void case_ooseq_tail_hint(void)
     pass();
 }
 
+#define UNACKED_N 1000
+#define UNACKED_MAX (UNACKED_N + 16)
+static uint32_t uq_seq[UNACKED_MAX];
+static uint16_t uq_len[UNACKED_MAX];
+
+/* The unacked queue of @p into uq_*, seqnos from @base; its tail hint is
+ * the last segment (NULL when empty). */
+static int unacked_of(const struct sim_peer *p, uint32_t base)
+{
+    int i, tail, n = sim_pcb_unacked(p, uq_seq, uq_len, UNACKED_MAX, &tail);
+
+    CHECK(n >= 0 && n <= UNACKED_MAX);
+    CHECK(tail == n - 1);
+    for (i = 0; i < n; i++)
+        uq_seq[i] -= base;
+    return n;
+}
+
+/* Checks that uq_* holds the @n 2-byte segments from segment @first on. */
+static void unacked_segs(int n, int first)
+{
+    int i;
+
+    for (i = 0; i < n; i++)
+        CHECK(uq_seq[i] == 2 * (uint32_t) (first + i) && uq_len[i] == 2);
+}
+
+/* unacked nodes tcp_output() visited since *@mark, which moves on. */
+static unsigned long unacked_walked(unsigned long *mark)
+{
+    unsigned long now = ix_test_counts.unacked_walk, d = now - *mark;
+
+    *mark = now;
+    return d;
+}
+
+/* Sends 2-byte segment @i of @data, alone: Nagle is off and the loop
+ * sends what it queued. */
+static void send_seg(int fd, const unsigned char *data, int i)
+{
+    CHECK(ix_send(fd, (void *) (data + 2 * i), 2, 0) == 2);
+    run(1);
+}
+
+/* Case 22: the peer withholds ACKs for UNACKED_N segments; each send's
+ * tcp_output() finds the unacked queue's last segment without a walk (the
+ * head walk visited every unacked segment, N(N-1)/2 in all). ACKs of half
+ * and then of all, a fast retransmit that goes back before the tail (the
+ * sorted insert) and a retransmission timeout that requeues the rest
+ * before new sends keep the queue in order and the hint on its last
+ * segment. */
+static void case_unacked_tail(void)
+{
+    static unsigned char data[2 * (UNACKED_N + 10)];
+    struct sim_peer p;
+    unsigned long mark, total, w;
+    unsigned ds;
+    uint32_t base;
+    int fd, i;
+
+    begin("case 22 (1000 unacked segments: tcp_output finds the tail without a walk)");
+    fd = accept_conn(&p, 40023);
+    fill(data, sizeof(data), 24);
+    p.auto_ack = 0;
+    base = p.rcv_nxt;
+    CHECK(unacked_of(&p, base) == 0);
+    mark = total = ix_test_counts.unacked_walk;
+
+    /* cwnd (2 MSS) takes them all; 1 us steps keep the RTO away. */
+    sim_set_step_us(1);
+    for (i = 0; i < UNACKED_N; i++) {
+        send_seg(fd, data, i);
+        CHECK(unacked_of(&p, base) == i + 1);
+        unacked_segs(i + 1, 0);
+    }
+    sim_set_step_us(1000);
+    w = unacked_walked(&mark);
+    printf("SIMULATED case 22: %d sends with up to %d unacked visited %lu unacked nodes\n",
+           UNACKED_N, UNACKED_N, w);
+    CHECK(w == 0);
+    CHECK(p.rx_len == 2 * UNACKED_N && !memcmp(p.rx, data, 2 * UNACKED_N));
+    CHECK(unacked_of(&p, base) == UNACKED_N);
+    unacked_segs(UNACKED_N, 0);
+
+    /* The first half is ACKed: its segments leave the head. */
+    sim_peer_ack_at(&p, base + UNACKED_N);
+    run(1);
+    CHECK(unacked_of(&p, base) == UNACKED_N / 2);
+    unacked_segs(UNACKED_N / 2, UNACKED_N / 2);
+    CHECK(unacked_walked(&mark) == 0);
+
+    /* Three duplicate ACKs: segment 500 leaves the head for unsent and
+     * goes back before the tail, at the head. The ACK of half reset nrtx:
+     * one fast retransmit, the only segment sent. */
+    CHECK(sim_pcb_nrtx(&p) == 0);
+    ds = p.data_segs;
+    for (i = 0; i < 3; i++) {
+        sim_peer_ack_at(&p, base + UNACKED_N);
+        run(1);
+        CHECK(unacked_of(&p, base) == UNACKED_N / 2);
+        unacked_segs(UNACKED_N / 2, UNACKED_N / 2);
+    }
+    CHECK(sim_pcb_nrtx(&p) == 1);
+    CHECK(p.data_segs == ds + 1);
+    CHECK(unacked_walked(&mark) == 0);
+
+    /* The timeout requeues all of them on unsent and sends them again
+     * (cwnd 1 MSS: 1000 bytes fit), then 10 new ones follow. */
+    ds = p.data_segs;
+    WAIT(sim_pcb_nrtx(&p) == 2);
+    CHECK(p.data_segs == ds + UNACKED_N / 2);
+    CHECK(unacked_of(&p, base) == UNACKED_N / 2);
+    unacked_segs(UNACKED_N / 2, UNACKED_N / 2);
+    for (i = UNACKED_N; i < UNACKED_N + 10; i++) {
+        send_seg(fd, data, i);
+        CHECK(unacked_of(&p, base) == i + 1 - UNACKED_N / 2);
+        unacked_segs(i + 1 - UNACKED_N / 2, UNACKED_N / 2);
+    }
+    CHECK(unacked_walked(&mark) == 0);
+    CHECK(p.rx_len == sizeof(data) && !memcmp(p.rx, data, sizeof(data)));
+
+    /* All ACKed: unacked is empty and its hint NULL. */
+    sim_peer_ack(&p);
+    run(1);
+    CHECK(unacked_of(&p, base) == 0);
+    w = unacked_walked(&mark);
+    CHECK(w == 0);
+    printf("SIMULATED case 22: %lu unacked nodes visited in all\n",
+           ix_test_counts.unacked_walk - total);
+
+    sim_peer_rst(&p);
+    WAIT(ready(epfd, fd) & EPOLLERR);
+    CHECK(ix_close(fd) == 0);
+    sim_peer_fini(&p);
+    check_released();
+    pass();
+}
+
+/* Case 23: the SYN-ACK of an outbound connection takes the SYN off
+ * unacked; a fast retransmit of the only unacked segment empties the queue
+ * and the segment goes back on it alone; a reset frees the PCB with
+ * segments unacked. */
+static void case_unacked_tail_hint(void)
+{
+    static unsigned char data[2 * 8];
+    struct sim_peer p;
+    unsigned long mark;
+    unsigned ds;
+    uint32_t base;
+    int fd, i;
+
+    begin("case 23 (unacked tail hint across a SYN-ACK, a fast retransmit of the only segment and a reset)");
+    fd = connect_with(&p, 40124, 0, 0);
+    CHECK(unacked_of(&p, p.rcv_nxt) == 0);
+    sim_peer_rst(&p);
+    WAIT(ready(epfd, fd) & EPOLLERR);
+    CHECK(ix_close(fd) == 0);
+    sim_peer_fini(&p);
+
+    fd = accept_conn(&p, 40024);
+    fill(data, sizeof(data), 25);
+    p.auto_ack = 0;
+    base = p.rcv_nxt;
+    mark = ix_test_counts.unacked_walk;
+
+    send_seg(fd, data, 0);
+    CHECK(unacked_of(&p, base) == 1);
+    unacked_segs(1, 0);
+
+    /* One fast retransmit, the only segment sent. */
+    CHECK(sim_pcb_nrtx(&p) == 0);
+    ds = p.data_segs;
+    for (i = 0; i < 3; i++) {
+        sim_peer_ack_at(&p, base);
+        run(1);
+        CHECK(unacked_of(&p, base) == 1);
+        unacked_segs(1, 0);
+    }
+    CHECK(sim_pcb_nrtx(&p) == 1);
+    CHECK(p.data_segs == ds + 1);
+
+    for (i = 1; i < 5; i++) {
+        send_seg(fd, data, i);
+        CHECK(unacked_of(&p, base) == i + 1);
+        unacked_segs(i + 1, 0);
+    }
+    CHECK(unacked_walked(&mark) == 0);
+
+    /* The reset frees the PCB and its five unacked segments;
+     * check_released() finds their segments and pbufs back. */
+    sim_peer_rst(&p);
+    WAIT(ready(epfd, fd) & EPOLLERR);
+    CHECK(is_state(&p, "NONE"));
+    CHECK(ix_close(fd) == 0);
+    sim_peer_fini(&p);
+    check_released();
+    pass();
+}
+
 static const struct {
     const char *name;
     void (*run)(void);
@@ -2172,6 +2373,8 @@ static const struct {
     { "19", case_writev_partial },
     { "20", case_ooseq_tail },
     { "21", case_ooseq_tail_hint },
+    { "22", case_unacked_tail },
+    { "23", case_unacked_tail_hint },
 };
 
 /* Without arguments every case runs; otherwise only the numbered ones. */

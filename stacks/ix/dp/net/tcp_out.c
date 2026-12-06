@@ -64,6 +64,7 @@
 #include "ix/log.h"
 #include "ix/kstats.h"
 #include "ix/tcp_stats.h"
+#include "ix/test_hooks.h"
 #include "lwip/opt.h"
 #include <arpa/inet.h>
 
@@ -1027,10 +1028,19 @@ tcp_output(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 	  return tcp_send_empty_ack(cur_fg,pcb);
   }
 
-  /* useg should point to last segment on unacked queue */
+  /* useg should point to last segment on unacked queue: the tail hint,
+     else the walk from the head, which sets it. */
   useg = pcb->unacked;
   if (useg != NULL) {
-    for (; useg->next != NULL; useg = useg->next);
+    if (pcb->unacked_tail != NULL) {
+      useg = pcb->unacked_tail;
+      LWIP_ASSERT("tcp_output: unacked_tail is the last segment", useg->next == NULL);
+    } else {
+      for (IX_TEST_COUNT(unacked_walk); useg->next != NULL; useg = useg->next) {
+        IX_TEST_COUNT(unacked_walk);
+      }
+      pcb->unacked_tail = useg;
+    }
   }
 
 #if TCP_OUTPUT_DEBUG
@@ -1102,6 +1112,7 @@ tcp_output(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
       /* unacked list is empty? */
       if (pcb->unacked == NULL) {
         pcb->unacked = seg;
+        pcb->unacked_tail = seg;
         useg = seg;
       /* unacked list is not empty? */
       } else {
@@ -1117,10 +1128,13 @@ tcp_output(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
           }
           seg->next = (*cur_seg);
           (*cur_seg) = seg;
+          /* The walk stops at useg at the latest: the tail stays. */
+          LWIP_ASSERT("tcp_output: inserted before the unacked tail", seg->next != NULL);
         } else {
           /* add segment to tail of unacked list */
           useg->next = seg;
           useg = useg->next;
+          pcb->unacked_tail = useg;
         }
       }
     /* do not queue empty segments on the unacked list */
@@ -1395,6 +1409,7 @@ tcp_rexmit_rto(struct eth_fg *cur_fg, struct tcp_pcb *pcb)
   pcb->unsent = pcb->unacked;
   /* unacked queue is now empty */
   pcb->unacked = NULL;
+  pcb->unacked_tail = NULL;
 
   /* increment number of retransmissions */
   ++pcb->nrtx;
@@ -1427,6 +1442,10 @@ tcp_rexmit(struct tcp_pcb *pcb)
   /* Keep the unsent queue sorted. */
   seg = pcb->unacked;
   pcb->unacked = seg->next;
+  /* Only the head went: the tail stays unless it was the head. */
+  if (pcb->unacked == NULL) {
+    pcb->unacked_tail = NULL;
+  }
   seg->flags |= TF_SEG_REXMIT;
 
   cur_seg = &(pcb->unsent);

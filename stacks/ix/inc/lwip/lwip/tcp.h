@@ -302,6 +302,8 @@ struct tcp_pcb {
   /* These are ordered by sequence number: */
   struct tcp_seg *unsent;   /* Unsent (queued) segments. */
   struct tcp_seg *unacked;  /* Sent but unacknowledged segments. */
+  struct tcp_seg *unacked_tail; /* Last segment on unacked, or NULL (not known:
+                                   tcp_output() walks from the head). */
 #if TCP_QUEUE_OOSEQ
   struct tcp_seg *ooseq;    /* Received out of sequence segments. */
   struct tcp_seg *ooseq_tail; /* Last segment on ooseq, or NULL (not known:

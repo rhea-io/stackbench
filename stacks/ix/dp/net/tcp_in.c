@@ -924,6 +924,9 @@ tcp_process(struct LWIP_Context * lwip_ctxt, struct tcp_pcb *pcb,ipX_addr_t *cur
       LWIP_DEBUGF(TCP_QLEN_DEBUG, ("tcp_process: SYN-SENT --queuelen %"TCPWNDSIZE_F"\n", (tcpwnd_size_t)pcb->snd_queuelen));
       rseg = pcb->unacked;
       pcb->unacked = rseg->next;
+      if (pcb->unacked == NULL) {
+        pcb->unacked_tail = NULL;
+      }
       tcp_seg_free(rseg);
 
       /* If there's nothing left to acknowledge, stop the retransmit
@@ -1379,6 +1382,10 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
 
         next = pcb->unacked;
         pcb->unacked = pcb->unacked->next;
+        /* Only the head went: the tail stays unless it was the head. */
+        if (pcb->unacked == NULL) {
+          pcb->unacked_tail = NULL;
+        }
 
         LWIP_DEBUGF(TCP_QLEN_DEBUG, ("tcp_receive: queuelen %"TCPWNDSIZE_F" ... ", (tcpwnd_size_t)pcb->snd_queuelen));
         LWIP_ASSERT("pcb->snd_queuelen >= pbuf_clen(next->p)", (pcb->snd_queuelen >= pbuf_clen(next->p)));

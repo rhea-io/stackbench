@@ -426,6 +426,15 @@ void sim_peer_emit_fin_at(struct sim_peer *p, int32_t off, const void *data, siz
 	peer_emit(p, TCP_FIN | TCP_ACK | TCP_PSH, p->snd_nxt + off, data, len);
 }
 
+void sim_peer_ack_at(struct sim_peer *p, uint32_t ack)
+{
+	uint32_t rcv_nxt = p->rcv_nxt;
+
+	p->rcv_nxt = ack;
+	peer_emit(p, TCP_ACK, p->snd_nxt, NULL, 0);
+	p->rcv_nxt = rcv_nxt;
+}
+
 /* Send queued data within IX's window, then the FIN. */
 static void peer_transmit(struct sim_peer *p)
 {
@@ -771,6 +780,33 @@ int sim_pcb_ooseq(const struct sim_peer *p, int32_t *off, uint16_t *len, int *fi
 		}
 	}
 	return n;
+}
+
+int sim_pcb_unacked(const struct sim_peer *p, uint32_t *seq, uint16_t *len, int max, int *tail)
+{
+	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
+	struct tcp_seg *seg;
+	int n = 0;
+
+	if (!pcb)
+		return -1;
+	*tail = pcb->unacked_tail ? -2 : -1;
+	for (seg = pcb->unacked; seg; seg = seg->next, n++) {
+		if (seg == pcb->unacked_tail)
+			*tail = n;
+		if (n < max) {
+			seq[n] = ntohl(seg->tcphdr->seqno);
+			len[n] = seg->len;
+		}
+	}
+	return n;
+}
+
+int sim_pcb_nrtx(const struct sim_peer *p)
+{
+	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
+
+	return pcb ? pcb->nrtx : -1;
 }
 
 long sim_pcb_snd_wnd(const struct sim_peer *p)

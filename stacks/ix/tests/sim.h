@@ -99,6 +99,8 @@ void sim_peer_ack(struct sim_peer *p);
 void sim_peer_emit_at(struct sim_peer *p, int32_t off, const void *data, size_t len);
 /* The same with a FIN after the data. */
 void sim_peer_emit_fin_at(struct sim_peer *p, int32_t off, const void *data, size_t len);
+/* A pure ACK of @ack rather than of rcv_nxt, the window counted from it. */
+void sim_peer_ack_at(struct sim_peer *p, uint32_t ack);
 
 /* lwIP state of the peer's connection, "NONE" once IX freed its PCB. */
 const char *sim_pcb_state(const struct sim_peer *p);
@@ -110,6 +112,13 @@ long sim_pcb_snd_wnd(const struct sim_peer *p);
  * or -1 without a PCB. */
 int sim_pcb_ooseq(const struct sim_peer *p, int32_t *off, uint16_t *len, int *fin, int max,
                   int *tail);
+/* Its unacked queue, at most @max segments: each one's seqno and length.
+ * *@tail is the index of the PCB's unacked_tail hint, -1 if NULL, -2 if not
+ * on the queue. Returns the count, or -1 without a PCB. */
+int sim_pcb_unacked(const struct sim_peer *p, uint32_t *seq, uint16_t *len, int max, int *tail);
+/* Its lwIP nrtx: retransmissions (fast or by timeout) since an ACK of new
+ * data, or -1 without a PCB. */
+int sim_pcb_nrtx(const struct sim_peer *p);
 /* Whether its persist timer is armed. */
 int sim_pcb_persist(const struct sim_peer *p);
 /* Microseconds from the start of a persist timer to its @n-th expiry. */
