@@ -20,6 +20,7 @@
 #include <ix/ethqueue.h>
 #include <ix/log.h>
 #include <ix/syscall.h>
+#include <ix/test_hooks.h>
 #include <ix/timer.h>
 
 #include <rte_thash.h>
@@ -55,6 +56,7 @@ DEFINE_PERCPU(int, cpu_id);
 DEFINE_PERCPU(unsigned int, cpu_nr);
 DEFINE_PERCPU(volatile struct command_struct *, cp_cmd);
 DECLARE_PERCPU(void *, usys_iomap);
+struct ix_test_counts ix_test_counts;
 
 struct eth_fg *fgs[ETH_MAX_TOTAL_FG + NCPU];
 int nr_flow_groups[RTE_MAX_ETHPORTS];
@@ -258,6 +260,8 @@ int tcp_output_packet(struct eth_fg *cur_fg, struct tcp_pcb *pcb, struct pbuf *p
 	}
 	if (peer && plen)
 		peer->data_segs++;
+	if (peer && !plen && TCPH_FLAGS(&hdr) == TCP_ACK)
+		peer->acks++;
 
 	enqueue(&to_peer, pcb->local_ip.addr, pcb->remote_ip.addr, seg, p->tot_len);
 	return 0;
@@ -410,6 +414,16 @@ void sim_peer_rst(struct sim_peer *p)
 void sim_peer_ack(struct sim_peer *p)
 {
 	peer_emit(p, TCP_ACK, p->snd_nxt, NULL, 0);
+}
+
+void sim_peer_emit_at(struct sim_peer *p, int32_t off, const void *data, size_t len)
+{
+	peer_emit(p, TCP_ACK | TCP_PSH, p->snd_nxt + off, data, len);
+}
+
+void sim_peer_emit_fin_at(struct sim_peer *p, int32_t off, const void *data, size_t len)
+{
+	peer_emit(p, TCP_FIN | TCP_ACK | TCP_PSH, p->snd_nxt + off, data, len);
 }
 
 /* Send queued data within IX's window, then the FIN. */
@@ -735,6 +749,28 @@ const char *sim_pcb_state(const struct sim_peer *p)
 	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
 
 	return pcb ? tcp_debug_state_str(pcb->state) : "NONE";
+}
+
+int sim_pcb_ooseq(const struct sim_peer *p, int32_t *off, uint16_t *len, int *fin, int max,
+		  int *tail)
+{
+	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
+	struct tcp_seg *seg;
+	int n = 0;
+
+	if (!pcb)
+		return -1;
+	*tail = pcb->ooseq_tail ? -2 : -1;
+	for (seg = pcb->ooseq; seg; seg = seg->next, n++) {
+		if (seg == pcb->ooseq_tail)
+			*tail = n;
+		if (n < max) {
+			off[n] = (int32_t) (seg->tcphdr->seqno - p->snd_nxt);
+			len[n] = seg->len;
+			fin[n] = !!(TCPH_FLAGS(seg->tcphdr) & TCP_FIN);
+		}
+	}
+	return n;
 }
 
 long sim_pcb_snd_wnd(const struct sim_peer *p)

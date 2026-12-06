@@ -8,7 +8,9 @@
  * which for most of them is scaled as Linux scales it, on accepted and on
  * outbound connections, also with timestamps. Case 18 waits for the
  * closes of a thread (ix_close_wait). Case 19 fills the send ring with a
- * writev's first iovec. This is not evidence of behaviour on
+ * writev's first iovec. Cases 20 and 21 count the ooseq nodes each insert
+ * visits (ix/test_hooks.h) and check the queue and its tail hint after
+ * each one. This is not evidence of behaviour on
  * a NIC or against a real TCP stack.
  */
 #include <errno.h>
@@ -23,6 +25,7 @@
 #include <sys/socket.h>
 
 #include <ix/bitmap.h>
+#include <ix/test_hooks.h>
 
 #include "../sockets/internal.h"
 #include "../sockets/bsyscall.h"
@@ -1932,6 +1935,205 @@ static void case_writev_partial(void)
     pass();
 }
 
+#define OOSEQ_N 1000
+#define OOSEQ_MAX (OOSEQ_N + 8)
+static int32_t oq_off[OOSEQ_MAX];
+static uint16_t oq_len[OOSEQ_MAX];
+static int oq_fin[OOSEQ_MAX];
+
+/* The ooseq queue of @p into oq_*; its tail hint is the last segment. */
+static int ooseq_of(const struct sim_peer *p)
+{
+    int tail, n = sim_pcb_ooseq(p, oq_off, oq_len, oq_fin, OOSEQ_MAX, &tail);
+
+    CHECK(n >= 0 && n <= OOSEQ_MAX);
+    CHECK(tail == n - 1);
+    return n;
+}
+
+/* Checks that ooseq segment @i is [@off, @off + @len), with a FIN if @fin. */
+static void ooseq_seg(int i, int32_t off, uint16_t len, int fin)
+{
+    CHECK(oq_off[i] == off && oq_len[i] == len && oq_fin[i] == fin);
+}
+
+/* ooseq nodes visited since *@mark, which moves on. */
+static unsigned long walked(unsigned long *mark)
+{
+    unsigned long now = ix_test_counts.ooseq_walk, d = now - *mark;
+
+    *mark = now;
+    return d;
+}
+
+/* Case 20: behind a hole, each of OOSEQ_N consecutive segments lands after
+ * the last one on ooseq and visits only that one (the head walk visited
+ * every segment queued, N(N-1)/2 in all). A duplicate of a mid-queue
+ * segment still walks from the head; one overlapping the last trims it.
+ * Filling the hole delivers everything in order. */
+static void case_ooseq_tail(void)
+{
+    static unsigned char data[5 + 5 * OOSEQ_N + 3];
+    struct sim_peer p;
+    unsigned long mark, w;
+    unsigned acks;
+    int fd, i, n;
+
+    begin("case 20 (out-of-order segments behind a hole: ooseq tail appends visit one node)");
+    fd = accept_conn(&p, 40021);
+    fill(data, sizeof(data), 22);
+    CHECK(ooseq_of(&p) == 0);
+    acks = p.acks;
+    mark = ix_test_counts.ooseq_walk;
+
+    /* [0, 5) is the hole; [5 + 5i, 10 + 5i) wait behind it. */
+    for (i = 0; i < OOSEQ_N; i++)
+        sim_peer_emit_at(&p, 5 + 5 * i, data + 5 + 5 * i, 5);
+    run(2);
+    w = walked(&mark);
+    printf("SIMULATED case 20: %d after-hole inserts visited %lu ooseq nodes\n", OOSEQ_N, w);
+    /* Each is out of sequence: IX answers it with an empty ACK. */
+    CHECK(p.acks == acks + OOSEQ_N);
+    /* The first starts the queue without a visit. */
+    CHECK(w == OOSEQ_N - 1);
+    n = ooseq_of(&p);
+    CHECK(n == OOSEQ_N);
+    for (i = 0; i < n; i++)
+        ooseq_seg(i, 5 + 5 * i, 5, 0);
+
+    /* A retransmit of segment 500 walks to it and is dropped. */
+    sim_peer_emit_at(&p, 5 + 5 * 500, data + 5 + 5 * 500, 5);
+    run(2);
+    w = walked(&mark);
+    printf("SIMULATED case 20: duplicate of segment 500 visited %lu ooseq nodes\n", w);
+    CHECK(w == 501);
+    CHECK(ooseq_of(&p) == OOSEQ_N);
+    for (i = 0; i < OOSEQ_N; i++)
+        ooseq_seg(i, 5 + 5 * i, 5, 0);
+
+    /* [5002, 5008) overlaps the last, [5000, 5005), which is trimmed. */
+    sim_peer_emit_at(&p, 5002, data + 5002, 6);
+    run(2);
+    w = walked(&mark);
+    printf("SIMULATED case 20: segment overlapping the last visited %lu ooseq nodes\n", w);
+    CHECK(w == 1);
+    CHECK(ooseq_of(&p) == OOSEQ_N + 1);
+    for (i = 0; i < OOSEQ_N - 1; i++)
+        ooseq_seg(i, 5 + 5 * i, 5, 0);
+    ooseq_seg(OOSEQ_N - 1, 5000, 2, 0);
+    ooseq_seg(OOSEQ_N, 5002, 6, 0);
+
+    /* Filling the hole delivers [0, 5008) in order and empties ooseq. */
+    sim_peer_emit_at(&p, 0, data, 5);
+    p.snd_nxt += sizeof(data);
+    recv_exact(fd, data, sizeof(data), sizeof(data));
+    CHECK(ooseq_of(&p) == 0);
+    CHECK(walked(&mark) == 0);
+
+    sim_peer_rst(&p);
+    WAIT(ready(epfd, fd) & EPOLLERR);
+    CHECK(ix_close(fd) == 0);
+    sim_peer_fini(&p);
+    check_released();
+    pass();
+}
+
+/* Case 21: inserts that free the last ooseq segment (a segment covering
+ * the whole queue, a longer one at the last one's seqno) leave the hint on
+ * the new last one, which the next append dereferences (AddressSanitizer
+ * catches a stale one); appends trimmed to the receive window, a FIN at
+ * the end that drops what follows, and a reset that frees the PCB with
+ * segments on ooseq. */
+static void case_ooseq_tail_hint(void)
+{
+    static unsigned char data[SIM_RCV_WND + 10];
+    struct sim_peer p;
+    unsigned long mark, total;
+    int fd;
+
+    begin("case 21 (ooseq tail hint across frees, window trims, a FIN and a reset)");
+    fd = accept_conn(&p, 40022);
+    fill(data, sizeof(data), 23);
+    CHECK(ooseq_of(&p) == 0);
+    mark = total = ix_test_counts.ooseq_walk;
+
+    sim_peer_emit_at(&p, 10, data + 10, 5);
+    run(2);
+    CHECK(walked(&mark) == 0);
+    CHECK(ooseq_of(&p) == 1);
+    ooseq_seg(0, 10, 5, 0);
+
+    sim_peer_emit_at(&p, 20, data + 20, 5);
+    run(2);
+    CHECK(walked(&mark) == 1);
+    CHECK(ooseq_of(&p) == 2);
+    ooseq_seg(1, 20, 5, 0);
+
+    /* [8, 30) goes first and frees both. */
+    sim_peer_emit_at(&p, 8, data + 8, 22);
+    run(2);
+    CHECK(walked(&mark) == 1);
+    CHECK(ooseq_of(&p) == 1);
+    ooseq_seg(0, 8, 22, 0);
+
+    sim_peer_emit_at(&p, 40, data + 40, 5);
+    run(2);
+    CHECK(walked(&mark) == 1);
+    CHECK(ooseq_of(&p) == 2);
+    ooseq_seg(1, 40, 5, 0);
+
+    /* [40, 50) replaces [40, 45). */
+    sim_peer_emit_at(&p, 40, data + 40, 10);
+    run(2);
+    CHECK(walked(&mark) == 2);
+    CHECK(ooseq_of(&p) == 2);
+    ooseq_seg(1, 40, 10, 0);
+
+    sim_peer_emit_at(&p, 55, data + 55, 5);
+    run(2);
+    CHECK(walked(&mark) == 1);
+    CHECK(ooseq_of(&p) == 3);
+    ooseq_seg(2, 55, 5, 0);
+
+    /* [5830, 5850) ends past the window's right edge, 5840. */
+    sim_peer_emit_at(&p, SIM_RCV_WND - 10, data + SIM_RCV_WND - 10, 20);
+    run(2);
+    CHECK(walked(&mark) == 1);
+    CHECK(ooseq_of(&p) == 4);
+    ooseq_seg(3, SIM_RCV_WND - 10, 10, 0);
+
+    /* [5836, 5839) and its FIN end at the edge; [5830, 5840) is trimmed. */
+    sim_peer_emit_fin_at(&p, SIM_RCV_WND - 4, data + SIM_RCV_WND - 4, 3);
+    run(2);
+    CHECK(walked(&mark) == 1);
+    CHECK(ooseq_of(&p) == 5);
+    ooseq_seg(3, SIM_RCV_WND - 10, 6, 0);
+    ooseq_seg(4, SIM_RCV_WND - 4, 3, 1);
+
+    /* Nothing goes after a FIN. */
+    sim_peer_emit_at(&p, SIM_RCV_WND - 1, data + SIM_RCV_WND - 1, 1);
+    run(2);
+    CHECK(walked(&mark) == 1);
+    CHECK(ooseq_of(&p) == 5);
+    ooseq_seg(0, 8, 22, 0);
+    ooseq_seg(1, 40, 10, 0);
+    ooseq_seg(2, 55, 5, 0);
+    ooseq_seg(3, SIM_RCV_WND - 10, 6, 0);
+    ooseq_seg(4, SIM_RCV_WND - 4, 3, 1);
+    printf("SIMULATED case 21: 9 inserts visited %lu ooseq nodes\n", mark - total);
+    CHECK(mark - total == 9);
+
+    /* A reset frees the PCB with all five on ooseq; check_released()
+     * finds their segments and pbufs back. */
+    sim_peer_rst(&p);
+    WAIT(ready(epfd, fd) & EPOLLERR);
+    CHECK(is_state(&p, "NONE"));
+    CHECK(ix_close(fd) == 0);
+    sim_peer_fini(&p);
+    check_released();
+    pass();
+}
+
 static const struct {
     const char *name;
     void (*run)(void);
@@ -1968,6 +2170,8 @@ static const struct {
     { "17d", case_zero_window_time_wait },
     { "18", case_close_wait },
     { "19", case_writev_partial },
+    { "20", case_ooseq_tail },
+    { "21", case_ooseq_tail_hint },
 };
 
 /* Without arguments every case runs; otherwise only the numbered ones. */

@@ -304,6 +304,8 @@ struct tcp_pcb {
   struct tcp_seg *unacked;  /* Sent but unacknowledged segments. */
 #if TCP_QUEUE_OOSEQ
   struct tcp_seg *ooseq;    /* Received out of sequence segments. */
+  struct tcp_seg *ooseq_tail; /* Last segment on ooseq, or NULL (not known:
+                                 tcp_receive() walks from the head). */
 #endif /* TCP_QUEUE_OOSEQ */
 
   struct pbuf *refused_data; /* Data previously received but not yet taken by upper layer */

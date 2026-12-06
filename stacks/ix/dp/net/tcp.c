@@ -1069,6 +1069,7 @@ tcp_slowtmr_start:
 			    (u32_t)cur_fg->tcp_ticks - pcb->tmr >= pcb->rto * TCP_OOSEQ_TIMEOUT) {
 				tcp_segs_free(pcb->ooseq);
 				pcb->ooseq = NULL;
+				pcb->ooseq_tail = NULL;
 				LWIP_DEBUGF(TCP_CWND_DEBUG, ("tcp_slowtmr: dropping OOSEQ queued data\n"));
 			}
 #endif /* TCP_QUEUE_OOSEQ */
@@ -1808,6 +1809,7 @@ tcp_pcb_purge(struct tcp_pcb *pcb)
     }
     tcp_segs_free(pcb->ooseq);
     pcb->ooseq = NULL;
+    pcb->ooseq_tail = NULL;
 #endif /* TCP_QUEUE_OOSEQ */
 
     /* Stop the retransmission timer as it will expect data on unacked

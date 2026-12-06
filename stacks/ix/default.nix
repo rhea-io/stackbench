@@ -42,6 +42,9 @@ let
       # dp/core/ethqueue.c's receive loop against a NIC that always has a
       # full burst ready (open-loop overload) and checks that every frame is
       # queued, processed or freed once the software RX queue is full.
+      # half_close's cases 20 and 21 count the ooseq nodes each insert
+      # visits and check ooseq's tail hint; the count is an IX_TEST_HOOKS
+      # counter (inc/ix/test_hooks.h), compiled in by this build only.
       halfCloseTest = selectedStdenv.mkDerivation {
         pname = "ix-half-close-test";
         version = "0.0.1";
@@ -73,7 +76,7 @@ let
           common="-O1 -g -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable
             -Wno-unused-label -Wno-bool-operation -Wno-address-of-packed-member -Wno-deprecated-declarations
             -fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize-recover=undefined
-            -fno-omit-frame-pointer -fno-pie -UNDEBUG -DNO_DUNE -Iinc $(pkg-config --cflags libdpdk)"
+            -fno-omit-frame-pointer -fno-pie -UNDEBUG -DNO_DUNE -DIX_TEST_HOOKS -Iinc $(pkg-config --cflags libdpdk)"
           dp="-D__KERNEL__ -Iinc/lwip -Iinc/lwip/ipv4 -Iinc/lwip/ipv6 -include tests/mempool_shim.h"
           sock="-Isockets -include tests/socket_shim.h"
           objs=

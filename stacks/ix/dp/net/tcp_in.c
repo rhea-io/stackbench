@@ -72,6 +72,7 @@
 #include <ix/log.h>
 #include <signal.h>
 #include "ix/tcp_stats.h"
+#include "ix/test_hooks.h"
 #include "ix/cpu.h"
 #include "ix/dpdk.h"
 #include "ix/ethfg.h"
@@ -1074,7 +1075,7 @@ tcp_process(struct LWIP_Context * lwip_ctxt, struct tcp_pcb *pcb,ipX_addr_t *cur
  * Called from tcp_receive()
  */
 static void
-tcp_oos_insert_segment(struct LWIP_Context *lwip_ctxt,struct tcp_seg *cseg, struct tcp_seg *next)
+tcp_oos_insert_segment(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb, struct tcp_seg *cseg, struct tcp_seg *next)
 {
   struct tcp_seg *old_seg;
 
@@ -1105,6 +1106,55 @@ tcp_oos_insert_segment(struct LWIP_Context *lwip_ctxt,struct tcp_seg *cseg, stru
     }
   }
   cseg->next = next;
+  /* Only a prefix of the following segments was freed: if that left
+     none, cseg is the last segment, else the last one stays. */
+  if (next == NULL) {
+    pcb->ooseq_tail = cseg;
+  }
+}
+
+/**
+ * Append the incoming segment after @next, the last ooseq segment, whose
+ * seqno is below the incoming one (trim @next if they overlap, trim the
+ * incoming segment to the receive window). Nothing is queued if @next has
+ * a FIN.
+ *
+ * Called from tcp_receive()
+ */
+static void
+tcp_oos_append_tail(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb, struct tcp_seg *next)
+{
+  if (TCPH_FLAGS(next->tcphdr) & TCP_FIN) {
+    /* segment "next" already contains all data */
+    return;
+  }
+  next->next = tcp_seg_copy(&lwip_ctxt->inseg);
+  if (next->next != NULL) {
+    pcb->ooseq_tail = next->next;
+    if (TCP_SEQ_GT(next->tcphdr->seqno + next->len, lwip_ctxt->seqno)) {
+      /* We need to trim the last segment. */
+      next->len = (u16_t)(lwip_ctxt->seqno - next->tcphdr->seqno);
+      pbuf_realloc(next->p, next->len);
+    }
+    /* check if the remote side overruns our receive window */
+    if (TCP_SEQ_GT((u32_t)lwip_ctxt->tcplen + lwip_ctxt->seqno, pcb->rcv_nxt + (u32_t)pcb->rcv_wnd)) {
+      LWIP_DEBUGF(TCP_INPUT_DEBUG,
+                  ("tcp_receive: other end overran receive window"
+                   "seqno %"U32_F" len %"U16_F" right edge %"U32_F"\n",
+                   lwip_ctxt->seqno, lwip_ctxt->tcplen, pcb->rcv_nxt + pcb->rcv_wnd));
+      if (TCPH_FLAGS(next->next->tcphdr) & TCP_FIN) {
+        /* Must remove the FIN from the header as we're trimming
+         * that byte of sequence-space from the packet */
+        TCPH_FLAGS_SET(next->next->tcphdr, TCPH_FLAGS(next->next->tcphdr) &~ TCP_FIN);
+      }
+      /* Adjust length of segment to fit in the window. */
+      next->next->len = pcb->rcv_nxt + pcb->rcv_wnd - lwip_ctxt->seqno;
+      pbuf_realloc(next->next->p, next->next->len);
+      lwip_ctxt->tcplen = TCP_TCPLEN(next->next);
+      LWIP_ASSERT("tcp_receive: segment not trimmed correctly to rcv_wnd\n",
+                  (lwip_ctxt->seqno + lwip_ctxt->tcplen) == (pcb->rcv_nxt + pcb->rcv_wnd));
+    }
+  }
 }
 #endif /* TCP_QUEUE_OOSEQ */
 
@@ -1585,6 +1635,7 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
               pcb->ooseq = pcb->ooseq->next;
               tcp_seg_free(old_ooseq);
             }
+            pcb->ooseq_tail = NULL;
           } else {
             next = pcb->ooseq;
             /* Remove all segments on ooseq that are covered by inseg already.
@@ -1618,6 +1669,10 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
                           (lwip_ctxt->seqno + lwip_ctxt->tcplen) == next->tcphdr->seqno);
             }
             pcb->ooseq = next;
+            /* Only a prefix was freed: the tail stays unless all went. */
+            if (next == NULL) {
+              pcb->ooseq_tail = NULL;
+            }
           }
         }
 #endif /* TCP_QUEUE_OOSEQ */
@@ -1689,6 +1744,9 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
           }
 
           pcb->ooseq = cseg->next;
+          if (pcb->ooseq == NULL) {
+            pcb->ooseq_tail = NULL;
+          }
           tcp_seg_free(cseg);
         }
 #endif /* TCP_QUEUE_OOSEQ */
@@ -1712,6 +1770,7 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
         /* We queue the segment on the ->ooseq queue. */
         if (pcb->ooseq == NULL) {
           pcb->ooseq = tcp_seg_copy(&lwip_ctxt->inseg);
+          pcb->ooseq_tail = pcb->ooseq;
         } else {
           /* If the queue is not empty, we walk through the queue and
              try to find a place where the sequence number of the
@@ -1723,10 +1782,21 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
 
              If the incoming segment has the same sequence number as a
              segment on the ->ooseq queue, we discard the segment that
-             contains less data. */
+             contains less data.
+
+             The queue is sorted by seqno: an incoming seqno past the
+             last segment's would reach the last segment and be appended
+             there, so with the last segment known it is appended without
+             the walk. */
 
           prev = NULL;
+          if (pcb->ooseq_tail != NULL &&
+              TCP_SEQ_GT(lwip_ctxt->seqno, pcb->ooseq_tail->tcphdr->seqno)) {
+            IX_TEST_COUNT(ooseq_walk);
+            tcp_oos_append_tail(lwip_ctxt, pcb, pcb->ooseq_tail);
+          } else
           for(next = pcb->ooseq; next != NULL; next = next->next) {
+            IX_TEST_COUNT(ooseq_walk);
             if (lwip_ctxt->seqno == next->tcphdr->seqno) {
               /* The sequence number of the incoming segment is the
                  same as the sequence number of the segment on
@@ -1743,7 +1813,7 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
                   } else {
                     pcb->ooseq = cseg;
                   }
-                  tcp_oos_insert_segment(lwip_ctxt,cseg, next);
+                  tcp_oos_insert_segment(lwip_ctxt, pcb, cseg, next);
                 }
                 break;
               } else {
@@ -1762,7 +1832,7 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
                   cseg = tcp_seg_copy(&lwip_ctxt->inseg);
                   if (cseg != NULL) {
                     pcb->ooseq = cseg;
-                    tcp_oos_insert_segment(lwip_ctxt,cseg, next);
+                    tcp_oos_insert_segment(lwip_ctxt, pcb, cseg, next);
                   }
                   break;
                 }
@@ -1783,7 +1853,7 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
                       pbuf_realloc(prev->p, prev->len);
                     }
                     prev->next = cseg;
-                    tcp_oos_insert_segment(lwip_ctxt,cseg, next);
+                    tcp_oos_insert_segment(lwip_ctxt, pcb, cseg, next);
                   }
                   break;
                 }
@@ -1793,36 +1863,7 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
                  of the list. */
               if (next->next == NULL &&
                   TCP_SEQ_GT(lwip_ctxt->seqno, next->tcphdr->seqno)) {
-                if (TCPH_FLAGS(next->tcphdr) & TCP_FIN) {
-                  /* segment "next" already contains all data */
-                  break;
-                }
-                next->next = tcp_seg_copy(&lwip_ctxt->inseg);
-                if (next->next != NULL) {
-                  if (TCP_SEQ_GT(next->tcphdr->seqno + next->len, lwip_ctxt->seqno)) {
-                    /* We need to trim the last segment. */
-                    next->len = (u16_t)(lwip_ctxt->seqno - next->tcphdr->seqno);
-                    pbuf_realloc(next->p, next->len);
-                  }
-                  /* check if the remote side overruns our receive window */
-                  if (TCP_SEQ_GT((u32_t)lwip_ctxt->tcplen + lwip_ctxt->seqno, pcb->rcv_nxt + (u32_t)pcb->rcv_wnd)) {
-                    LWIP_DEBUGF(TCP_INPUT_DEBUG,
-                                ("tcp_receive: other end overran receive window"
-                                 "seqno %"U32_F" len %"U16_F" right edge %"U32_F"\n",
-                                 lwip_ctxt->seqno, lwip_ctxt->tcplen, pcb->rcv_nxt + pcb->rcv_wnd));
-                    if (TCPH_FLAGS(next->next->tcphdr) & TCP_FIN) {
-                      /* Must remove the FIN from the header as we're trimming
-                       * that byte of sequence-space from the packet */
-                      TCPH_FLAGS_SET(next->next->tcphdr, TCPH_FLAGS(next->next->tcphdr) &~ TCP_FIN);
-                    }
-                    /* Adjust length of segment to fit in the window. */
-                    next->next->len = pcb->rcv_nxt + pcb->rcv_wnd - lwip_ctxt->seqno;
-                    pbuf_realloc(next->next->p, next->next->len);
-                    lwip_ctxt->tcplen = TCP_TCPLEN(next->next);
-                    LWIP_ASSERT("tcp_receive: segment not trimmed correctly to rcv_wnd\n",
-                                (lwip_ctxt->seqno + lwip_ctxt->tcplen) == (pcb->rcv_nxt + pcb->rcv_wnd));
-                  }
-                }
+                tcp_oos_append_tail(lwip_ctxt, pcb, next);
                 break;
               }
             }
@@ -1850,6 +1891,7 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
                /* just dump 'next' and everything after it */
                prev->next = NULL;
              }
+             pcb->ooseq_tail = prev;
              break;
           }
         }

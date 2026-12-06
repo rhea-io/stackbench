@@ -65,6 +65,7 @@ struct sim_peer {
     unsigned fins_dropped, beyond_window;
     unsigned dropped; /* SYN, FIN or data segments the blackhole lost */
     unsigned wnd_updates; /* pure ACKs from IX that opened its window */
+    unsigned acks;        /* IX segments with no data and only ACK set */
     /* Zero-window probes: IX segments without data one below snd_una, and
      * those the peer answered with an ACK, as every TCP does. */
     unsigned probes, probes_answered;
@@ -93,11 +94,22 @@ void sim_peer_send(struct sim_peer *p, const void *data, size_t len);
 void sim_peer_fin(struct sim_peer *p);
 void sim_peer_rst(struct sim_peer *p);
 void sim_peer_ack(struct sim_peer *p);
+/* One data segment at the peer's snd_nxt + @off, outside its send queue:
+ * snd_nxt stays put. */
+void sim_peer_emit_at(struct sim_peer *p, int32_t off, const void *data, size_t len);
+/* The same with a FIN after the data. */
+void sim_peer_emit_fin_at(struct sim_peer *p, int32_t off, const void *data, size_t len);
 
 /* lwIP state of the peer's connection, "NONE" once IX freed its PCB. */
 const char *sim_pcb_state(const struct sim_peer *p);
 /* Its send window in bytes, or -1 without a PCB. */
 long sim_pcb_snd_wnd(const struct sim_peer *p);
+/* Its ooseq queue, at most @max segments: each one's seqno relative to the
+ * peer's snd_nxt, length and FIN. *@tail is the index of the PCB's
+ * ooseq_tail hint, -1 if NULL, -2 if not on the queue. Returns the count,
+ * or -1 without a PCB. */
+int sim_pcb_ooseq(const struct sim_peer *p, int32_t *off, uint16_t *len, int *fin, int max,
+                  int *tail);
 /* Whether its persist timer is armed. */
 int sim_pcb_persist(const struct sim_peer *p);
 /* Microseconds from the start of a persist timer to its @n-th expiry. */
