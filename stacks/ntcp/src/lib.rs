@@ -677,12 +677,6 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
         Io::Dpdk => {
             let (port, queues, steering) = dpdk::start(&config)?;
             let tso = json!({"requested": true, "active": port.tcp_segmentation});
-            let rpc_fast_requested = !config.residence && !rpc_fast_disabled_by_env();
-            let rpc_fast = json!({
-                "requested": rpc_fast_requested,
-                "enabled": false,
-                "active": false,
-            });
             let checksums = status::checksum_offload(true, port.rx_checksum, port.tx_checksum);
             let mbufs = port.mbufs_per_queue;
             let eal_args = port.eal_args.clone();
@@ -715,7 +709,6 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
                 limits,
                 steering.description,
                 tso,
-                rpc_fast,
                 checksums,
                 Some(mbufs),
                 Some(eal_args),
@@ -742,7 +735,6 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
     if global.config.io == Io::LoopbackPair {
         // Every frame of the address lands on owner 0's link.
         let tso = json!({"requested": false, "active": false});
-        let rpc_fast = json!({"requested": false, "enabled": false, "active": false});
         // Software checksums: the link verifies and completes none.
         let checksums = status::checksum_offload(false, false, false);
         global.status = status(
@@ -752,7 +744,6 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
             limits,
             json!({"mode": "loopback"}),
             tso,
-            rpc_fast,
             checksums,
             None,
             None,
@@ -760,14 +751,6 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
         )?;
     }
     Ok(global)
-}
-
-#[cfg(feature = "dpdk")]
-fn rpc_fast_disabled_by_env() -> bool {
-    std::env::var("NTCP_RPC_FAST").ok().is_some_and(|v| {
-        let v = v.trim();
-        v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
-    })
 }
 
 /// The status file of `config`, if it names one, written at once; `mbufs`
@@ -782,7 +765,6 @@ fn status(
     limits: BufferLimits,
     steering: Value,
     tso: Value,
-    rpc_fast: Value,
     checksums: Value,
     mbufs: Option<u32>,
     eal_args: Option<Vec<String>>,
@@ -797,7 +779,12 @@ fn status(
     header.insert("threads".into(), config.threads().into());
     header.insert("steering".into(), steering);
     header.insert("tso".into(), tso);
-    header.insert("rpc_fast".into(), rpc_fast);
+    // No owner has started: status.rs Status::running and Status::snapshot
+    // set both from the owners' Networks.
+    header.insert(
+        "fast_path".into(),
+        json!({"supported": false, "active": false}),
+    );
     header.insert("checksum_offload".into(), checksums);
     header.insert("mbufs_per_queue".into(), mbufs.into());
     header.insert("eal_args".into(), eal_args.into());
@@ -1166,7 +1153,7 @@ pub extern "C" fn ntcp_mux_thread_init(owner: c_int) -> c_int {
                         tcp_segmentation,
                         buffers,
                         rx_frame_budget,
-                        owner.rpc_fast_enabled(),
+                        owner.fast_path_supported(),
                     )
                     .map_err(|e| {
                         (

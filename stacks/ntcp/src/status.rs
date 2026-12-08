@@ -6,7 +6,7 @@
 //! {"schema": "ntcp-mux-status-v3", "address": "198.18.0.1", "owners": 2,
 //!  "threads": 2, "steering": {"mode": "rss", ...},
 //!  "tso": {"requested": true, "active": false},
-//!  "rpc_fast": {"requested": true, "enabled": true, "active": true},
+//!  "fast_path": {"supported": true, "active": true},
 //!  "checksum_offload": {"requested": true, "rx": true, "tx": true},
 //!  "mbufs_per_queue": 16383 | null,
 //!  "eal_args": ["-a", "0000:00:03.0,dv_flow_en=1", "--in-memory", ...] | null,
@@ -34,7 +34,6 @@
 //!                                "window_scale": 10},
 //!               "tcp_segmentation": null | {"max_aggregate_len": ..., ...},
 //!               "rx_frame_budget": null | F,
-//!               "rpc_fast": null | true | false,
 //!               "listening": [7070], "backlogs": {"7070": 128},
 //!               "counters": null | {...},
 //!               "refusals": null | {"emfile": 0, "enomem": 0,
@@ -264,21 +263,21 @@
 //! does, the loopback link segments nothing) and whether the port took it:
 //! then every owner's queue offers it ("tcp_segmentation" of its member).
 //!
-//! "rpc_fast" tells whether ntcp's RPC fast path was left on ("requested":
-//! ntcp enables it by itself on DPDK unless NTCP_RPC_FAST is 0, false or off,
-//! and never with the residence diagnostic's receive timestamps; the loopback
-//! link has none), whether every owner that started has it ("enabled", each
-//! member's "rpc_fast", ntcp's Network::rpc_fast_enabled) and whether any
-//! owner's latest counters found it engaged ("active", Network::rpc_fast_
-//! active: a flow graduated to it; it stays so until it is disabled).
+//! "fast_path" tells whether ntcp's fast path can run on every owner that
+//! started ("supported", ntcp's Network::fast_path_supported: since ntcp
+//! 5d36da54 it is always on where the Network supports it, which takes a
+//! DPDK port and no receive timestamps, so never with the residence
+//! diagnostic, never on the loopback link, and false until an owner starts)
+//! and whether any owner's latest counters found it engaged ("active",
+//! Network::fast_path_active: a flow graduated to it).
 //!
-//! Every "counters" also holds "rpc_fast", the owner's: "enabled" and
-//! "active" as above, then ntcp_native::RpcFastStats under its field names,
+//! Every "counters" also holds "fast_path", the owner's: "supported" and
+//! "active" as above, then ntcp_native::FastPathStats under its field names,
 //! "rx_fallbacks" and "tx_fallbacks" the core's fallbacks by reason (ntcp's
-//! RpcRxFallbackReason and RpcTxFallbackReason name()). "retx_ring_slots",
-//! "retx_ring_peak_slots" and "retx_ring_live" are levels, the rest only
-//! grow; "tx_retx_ring_full" is also in tx_fallbacks' "retx_ring_full". All
-//! are 0 without the fast path. They are read with the counters, at a
+//! FastPathRxFallbackReason and FastPathTxFallbackReason name()).
+//! "retx_ring_slots", "retx_ring_peak_slots" and "retx_ring_live" are
+//! levels, the rest only grow; "tx_retx_ring_full" is also in tx_fallbacks'
+//! "retx_ring_full". All are 0 where the fast path is not supported. They are read with the counters, at a
 //! snapshot and when the owner finishes, never on a drive's path.
 //!
 //! "checksum_offload" tells whether the shim asked its port for TCP
@@ -418,8 +417,11 @@ struct Member {
     buffers: Value,
     tcp_segmentation: Value,
     rx_frame_budget: Value,
-    rpc_fast: Value,
-    rpc_fast_active: bool,
+    // The owner's Network's, for the header's "fast_path": its
+    // fast_path_supported once it started, fast_path_active as its latest
+    // counters found it.
+    fast_path_supported: bool,
+    fast_path_active: bool,
     listening: Vec<u16>,
     backlogs: Map<String, Value>,
     counters: Value,
@@ -445,56 +447,56 @@ pub fn take_counters(net: &dyn crate::engine::Engine) -> Value {
         value["rx_full_bursts"] = window.full_bursts.into();
         value["rx_max_poll_gap_ns"] = window.max_gap_ns.into();
     }
-    value["rpc_fast"] = rpc_fast(net);
+    value["fast_path"] = fast_path(net);
     value
 }
 
-/// The RPC fast path's state and counts of `net` as "counters"'s "rpc_fast"
-/// names them: ntcp_native::RpcFastStats under its field names, the core's
+/// The fast path's state and counts of `net` as "counters"'s "fast_path"
+/// names them: ntcp_native::FastPathStats under its field names, the core's
 /// per-reason fallbacks by their name().
-fn rpc_fast(net: &dyn crate::engine::Engine) -> Value {
-    let rpc = net.rpc_fast_stats();
-    let rx_fallbacks: Map<String, Value> = ntcp_native::RpcRxFallbackReason::ALL
+fn fast_path(net: &dyn crate::engine::Engine) -> Value {
+    let stats = net.fast_path_stats();
+    let rx_fallbacks: Map<String, Value> = ntcp_native::FastPathRxFallbackReason::ALL
         .into_iter()
         .map(|reason| {
             (
                 reason.name().to_owned(),
-                rpc.rx_fallback_count(reason).into(),
+                stats.rx_fallback_count(reason).into(),
             )
         })
         .collect();
-    let tx_fallbacks: Map<String, Value> = ntcp_native::RpcTxFallbackReason::ALL
+    let tx_fallbacks: Map<String, Value> = ntcp_native::FastPathTxFallbackReason::ALL
         .into_iter()
         .map(|reason| {
             (
                 reason.name().to_owned(),
-                rpc.tx_fallback_count(reason).into(),
+                stats.tx_fallback_count(reason).into(),
             )
         })
         .collect();
     json!({
-        "enabled": net.rpc_fast_enabled(),
-        "active": net.rpc_fast_active(),
-        "retx_ring_evictions": rpc.retx_ring_evictions,
-        "pto_promotions": rpc.pto_promotions,
-        "delack_promotions": rpc.delack_promotions,
-        "fast_immediate_acks": rpc.fast_immediate_acks,
-        "flow_marks_installed": rpc.flow_marks_installed,
-        "flow_mark_failures": rpc.flow_mark_failures,
+        "supported": net.fast_path_supported(),
+        "active": net.fast_path_active(),
+        "retx_ring_evictions": stats.retx_ring_evictions,
+        "pto_promotions": stats.pto_promotions,
+        "delack_promotions": stats.delack_promotions,
+        "fast_immediate_acks": stats.fast_immediate_acks,
+        "flow_marks_installed": stats.flow_marks_installed,
+        "flow_mark_failures": stats.flow_mark_failures,
         "rx_fallbacks": rx_fallbacks,
         "tx_fallbacks": tx_fallbacks,
-        "rx_native_non_fast": rpc.rx_native_non_fast,
-        "rx_slot_fallback": rpc.rx_slot_fallback,
-        "tx_payload_too_large": rpc.tx_payload_too_large,
-        "tx_egress_not_ready": rpc.tx_egress_not_ready,
-        "tx_slow_queue_busy": rpc.tx_slow_queue_busy,
-        "tx_ring_would_block": rpc.tx_ring_would_block,
-        "tx_retx_ring_full": rpc.tx_retx_ring_full,
-        "retx_ring_slots": rpc.retx_ring_slots,
-        "retx_ring_peak_slots": rpc.retx_ring_peak_slots,
-        "retx_ring_live": rpc.retx_ring_live,
-        "tx_fast_writes": rpc.tx_fast_writes,
-        "tx_fast_wire_packets": rpc.tx_fast_wire_packets,
+        "rx_native_non_fast": stats.rx_native_non_fast,
+        "rx_slot_fallback": stats.rx_slot_fallback,
+        "tx_payload_too_large": stats.tx_payload_too_large,
+        "tx_egress_not_ready": stats.tx_egress_not_ready,
+        "tx_slow_queue_busy": stats.tx_slow_queue_busy,
+        "tx_ring_would_block": stats.tx_ring_would_block,
+        "tx_retx_ring_full": stats.tx_retx_ring_full,
+        "retx_ring_slots": stats.retx_ring_slots,
+        "retx_ring_peak_slots": stats.retx_ring_peak_slots,
+        "retx_ring_live": stats.retx_ring_live,
+        "tx_fast_writes": stats.tx_fast_writes,
+        "tx_fast_wire_packets": stats.tx_fast_wire_packets,
     })
 }
 
@@ -901,8 +903,8 @@ impl Status {
                 buffers: Value::Null,
                 tcp_segmentation: Value::Null,
                 rx_frame_budget: Value::Null,
-                rpc_fast: Value::Null,
-                rpc_fast_active: false,
+                fast_path_supported: false,
+                fast_path_active: false,
                 listening: Vec::new(),
                 backlogs: Map::new(),
                 counters: Value::Null,
@@ -940,7 +942,6 @@ impl Status {
                     "buffers": m.buffers,
                     "tcp_segmentation": m.tcp_segmentation,
                     "rx_frame_budget": m.rx_frame_budget,
-                    "rpc_fast": m.rpc_fast,
                     "listening": m.listening,
                     "backlogs": m.backlogs,
                     "counters": m.counters,
@@ -966,7 +967,7 @@ impl Status {
         tcp_segmentation: Value,
         buffers: Value,
         rx_frame_budget: Option<usize>,
-        rpc_fast: bool,
+        fast_path_supported: bool,
     ) -> io::Result<()> {
         self.update(|s| {
             let member = &mut s.members[owner];
@@ -976,14 +977,14 @@ impl Status {
             member.buffers = buffers;
             member.tcp_segmentation = tcp_segmentation;
             member.rx_frame_budget = rx_frame_budget.into();
-            member.rpc_fast = rpc_fast.into();
-            if let Some(Value::Object(header_rpc)) = s.header.get_mut("rpc_fast") {
-                let enabled = s
+            member.fast_path_supported = fast_path_supported;
+            if let Some(Value::Object(header_fast_path)) = s.header.get_mut("fast_path") {
+                let supported = s
                     .members
                     .iter()
                     .filter(|m| m.state != "waiting")
-                    .all(|m| m.rpc_fast == Value::Bool(true));
-                header_rpc.insert("enabled".into(), enabled.into());
+                    .all(|m| m.fast_path_supported);
+                header_fast_path.insert("supported".into(), supported.into());
             }
         })
     }
@@ -1011,12 +1012,12 @@ impl Status {
         path.into()
     }
 
-    fn sync_rpc_fast_active(s: &mut State, owner: usize, counters: &Value) {
-        if let Some(active) = counters["rpc_fast"]["active"].as_bool() {
-            s.members[owner].rpc_fast_active = active;
-            if let Some(Value::Object(header_rpc)) = s.header.get_mut("rpc_fast") {
-                let any_active = s.members.iter().any(|m| m.rpc_fast_active);
-                header_rpc.insert("active".into(), any_active.into());
+    fn sync_fast_path_active(s: &mut State, owner: usize, counters: &Value) {
+        if let Some(active) = counters["fast_path"]["active"].as_bool() {
+            s.members[owner].fast_path_active = active;
+            if let Some(Value::Object(header_fast_path)) = s.header.get_mut("fast_path") {
+                let any_active = s.members.iter().any(|m| m.fast_path_active);
+                header_fast_path.insert("active".into(), any_active.into());
             }
         }
     }
@@ -1028,7 +1029,7 @@ impl Status {
         (counters, refusals, shim): (Value, Value, Value),
     ) -> io::Result<()> {
         self.update(|s| {
-            Self::sync_rpc_fast_active(s, owner, &counters);
+            Self::sync_fast_path_active(s, owner, &counters);
             s.members[owner].snapshot = json!({"token": token, "counters": counters,
                                                "refusals": refusals, "shim": shim});
         })
@@ -1040,7 +1041,7 @@ impl Status {
         (counters, refusals, shim): (Value, Value, Value),
     ) -> io::Result<()> {
         self.update(|s| {
-            Self::sync_rpc_fast_active(s, owner, &counters);
+            Self::sync_fast_path_active(s, owner, &counters);
             let member = &mut s.members[owner];
             member.state = "finished";
             member.listening.clear();
@@ -1212,8 +1213,8 @@ mod tests {
         let mut header = Map::new();
         header.insert("owners".into(), 2.into());
         header.insert(
-            "rpc_fast".into(),
-            json!({"requested": true, "enabled": false, "active": false}),
+            "fast_path".into(),
+            json!({"supported": false, "active": false}),
         );
         let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
         let status = Status::new(path.clone(), header, &[address, address]).unwrap();
@@ -1223,8 +1224,8 @@ mod tests {
         assert_eq!(first["schema"], SCHEMA);
         assert_eq!(first["owners"], 2);
         assert_eq!(
-            first["rpc_fast"],
-            json!({"requested": true, "enabled": false, "active": false})
+            first["fast_path"],
+            json!({"supported": false, "active": false})
         );
         assert_eq!(first["members"][1]["state"], "waiting");
         assert_eq!(first["members"][1]["address"], "10.0.0.1");
@@ -1232,7 +1233,7 @@ mod tests {
         assert_eq!(first["members"][1]["buffer_floor"], Value::Null);
         assert_eq!(first["members"][1]["buffers"], Value::Null);
         assert_eq!(first["members"][1]["rx_frame_budget"], Value::Null);
-        assert_eq!(first["members"][1]["rpc_fast"], Value::Null);
+        assert!(first["members"][1].get("fast_path").is_none());
         let tso = ntcp_io::TcpSegmentationCapabilities {
             max_aggregate_len: 65535,
             max_segments: 64,
@@ -1254,11 +1255,10 @@ mod tests {
             .unwrap();
         let after_one = read();
         assert_eq!(
-            after_one["rpc_fast"],
-            json!({"requested": true, "enabled": true, "active": false})
+            after_one["fast_path"],
+            json!({"supported": true, "active": false})
         );
-        assert_eq!(after_one["members"][1]["rpc_fast"], true);
-        assert_eq!(after_one["members"][0]["rpc_fast"], Value::Null);
+        assert!(after_one["members"][1].get("fast_path").is_none());
         status
             .running(
                 0,
@@ -1273,11 +1273,9 @@ mod tests {
         status.listening(1, vec![(80, 0), (22, 4096)]).unwrap();
         let second = read();
         assert_eq!(
-            second["rpc_fast"],
-            json!({"requested": true, "enabled": false, "active": false})
+            second["fast_path"],
+            json!({"supported": false, "active": false})
         );
-        assert_eq!(second["members"][1]["rpc_fast"], true);
-        assert_eq!(second["members"][0]["rpc_fast"], false);
         assert_eq!(second["members"][1]["state"], "running");
         assert_eq!(second["members"][1]["max_buffer_bytes"], 4096);
         assert_eq!(second["members"][1]["buffer_floor"], 1024);
@@ -1389,7 +1387,7 @@ mod tests {
                 rate_limited_host: 42,
             },
         );
-        finished_counters["rpc_fast"] = json!({"active": true});
+        finished_counters["fast_path"] = json!({"active": true});
         status
             .finished(
                 1,
@@ -1406,8 +1404,8 @@ mod tests {
             .unwrap();
         let third = read();
         assert_eq!(
-            third["rpc_fast"],
-            json!({"requested": true, "enabled": false, "active": true})
+            third["fast_path"],
+            json!({"supported": false, "active": true})
         );
         assert_eq!(third["members"][1]["state"], "finished");
         assert_eq!(third["members"][1]["listening"], json!([]));
@@ -1777,11 +1775,11 @@ mod tests {
     }
 
     #[test]
-    fn take_counters_exports_rpc_fast_stats() {
+    fn take_counters_exports_fast_path_stats() {
         struct StatsEngine {
-            enabled: bool,
+            supported: bool,
             active: bool,
-            stats: ntcp_native::RpcFastStats,
+            stats: ntcp_native::FastPathStats,
         }
         impl crate::engine::Engine for StatsEngine {
             fn connect_with(
@@ -1985,18 +1983,18 @@ mod tests {
             fn set_wake_fd(&mut self, _: std::os::fd::OwnedFd) -> ntcp_native::Result<()> {
                 Ok(())
             }
-            fn rpc_fast_enabled(&self) -> bool {
-                self.enabled
+            fn fast_path_supported(&self) -> bool {
+                self.supported
             }
-            fn rpc_fast_active(&self) -> bool {
+            fn fast_path_active(&self) -> bool {
                 self.active
             }
-            fn rpc_fast_stats(&self) -> ntcp_native::RpcFastStats {
+            fn fast_path_stats(&self) -> ntcp_native::FastPathStats {
                 self.stats
             }
         }
 
-        let mut stats = ntcp_native::RpcFastStats {
+        let mut stats = ntcp_native::FastPathStats {
             retx_ring_evictions: 3,
             pto_promotions: 5,
             delack_promotions: 7,
@@ -2017,16 +2015,17 @@ mod tests {
             tx_fast_wire_packets: 100,
             ..Default::default()
         };
-        stats.rx_fallbacks[ntcp_native::RpcRxFallbackReason::SeqOutOfOrder.index()] = 14;
-        stats.tx_fallbacks[ntcp_native::RpcTxFallbackReason::CwndOrWindowLimited.index()] = 15;
+        stats.rx_fallbacks[ntcp_native::FastPathRxFallbackReason::SeqOutOfOrder.index()] = 14;
+        stats.tx_fallbacks[ntcp_native::FastPathTxFallbackReason::CwndOrWindowLimited.index()] = 15;
 
         let mut engine = StatsEngine {
-            enabled: true,
+            supported: true,
             active: true,
             stats,
         };
-        let exported = &take_counters(&engine)["rpc_fast"];
-        assert_eq!(exported["enabled"], true);
+        let exported = &take_counters(&engine)["fast_path"];
+        assert_eq!(exported["supported"], true);
+        assert!(exported.get("enabled").is_none());
         assert_eq!(exported["active"], true);
         assert_eq!(exported["retx_ring_evictions"], 3);
         assert_eq!(exported["pto_promotions"], 5);
@@ -2047,19 +2046,19 @@ mod tests {
         assert_eq!(exported["tx_fast_writes"], 250);
         assert_eq!(exported["tx_fast_wire_packets"], 100);
         let rx = exported["rx_fallbacks"].as_object().unwrap();
-        assert_eq!(rx.len(), ntcp_native::RpcRxFallbackReason::COUNT);
+        assert_eq!(rx.len(), ntcp_native::FastPathRxFallbackReason::COUNT);
         assert_eq!(rx["seq_out_of_order"], 14);
         assert_eq!(rx.values().filter(|v| *v != 0).count(), 1);
         let tx = exported["tx_fallbacks"].as_object().unwrap();
-        assert_eq!(tx.len(), ntcp_native::RpcTxFallbackReason::COUNT);
+        assert_eq!(tx.len(), ntcp_native::FastPathTxFallbackReason::COUNT);
         assert_eq!(tx["cwnd_or_window_limited"], 15);
         assert_eq!(tx.values().filter(|v| *v != 0).count(), 1);
 
-        engine.enabled = false;
+        engine.supported = false;
         engine.active = false;
-        engine.stats = ntcp_native::RpcFastStats::default();
-        let off = &take_counters(&engine)["rpc_fast"];
-        assert_eq!(off["enabled"], false);
+        engine.stats = ntcp_native::FastPathStats::default();
+        let off = &take_counters(&engine)["fast_path"];
+        assert_eq!(off["supported"], false);
         assert_eq!(off["active"], false);
         assert_eq!(off["tx_fast_writes"], 0);
     }

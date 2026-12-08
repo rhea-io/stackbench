@@ -1193,9 +1193,10 @@ impl Owner {
         self.shim
     }
 
-    /// Whether ntcp's transparent RPC fast path is enabled on this owner's Network.
-    pub fn rpc_fast_enabled(&self) -> bool {
-        self.net.rpc_fast_enabled()
+    /// Whether this owner's Network supports ntcp's fast path (which is then
+    /// always on).
+    pub fn fast_path_supported(&self) -> bool {
+        self.net.fast_path_supported()
     }
 
     #[cfg(test)]

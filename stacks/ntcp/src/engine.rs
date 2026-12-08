@@ -6,8 +6,8 @@ use ntcp_io::PacketIo;
 use ntcp_io::{PacketLayer, TxOutcome};
 use ntcp_native::{
     ConnId, ConnectOptions, ConnectionInfo, Counters, DrainReport, DriveReport, Error, Event,
-    IcmpOutputCounters, Instant, ListenerId, Network, PushReport, ReadOutcome, Readiness,
-    RecordKey, RecordTarget, Result, RpcFastStats, TimestampEvent, WorkBudget, WriteOptions,
+    FastPathStats, IcmpOutputCounters, Instant, ListenerId, Network, PushReport, ReadOutcome,
+    Readiness, RecordKey, RecordTarget, Result, TimestampEvent, WorkBudget, WriteOptions,
     WriteReceipt,
 };
 use std::io;
@@ -277,15 +277,16 @@ pub trait Engine {
     /// The eventfd other members of the shared flows signal when they hand
     /// this Network a packet.
     fn set_wake_fd(&mut self, fd: OwnedFd) -> Result<()>;
-    /// Read-only RPC fast-path status and diagnostic counters for status JSON.
-    fn rpc_fast_enabled(&self) -> bool {
+    /// Read-only fast-path status and diagnostic counters for status JSON
+    /// (ntcp 5d36da54: always on where the Network supports it).
+    fn fast_path_supported(&self) -> bool {
         false
     }
-    fn rpc_fast_active(&self) -> bool {
+    fn fast_path_active(&self) -> bool {
         false
     }
-    fn rpc_fast_stats(&self) -> RpcFastStats {
-        RpcFastStats::default()
+    fn fast_path_stats(&self) -> FastPathStats {
+        FastPathStats::default()
     }
 }
 
@@ -441,14 +442,14 @@ impl<P: Backend> Engine for Network<P> {
     fn set_wake_fd(&mut self, fd: OwnedFd) -> Result<()> {
         Network::set_neighbor_wake_fd(self, fd)
     }
-    fn rpc_fast_enabled(&self) -> bool {
-        Network::rpc_fast_enabled(self)
+    fn fast_path_supported(&self) -> bool {
+        Network::fast_path_supported(self)
     }
-    fn rpc_fast_active(&self) -> bool {
-        Network::rpc_fast_active(self)
+    fn fast_path_active(&self) -> bool {
+        Network::fast_path_active(self)
     }
-    fn rpc_fast_stats(&self) -> RpcFastStats {
-        Network::rpc_fast_stats(self)
+    fn fast_path_stats(&self) -> FastPathStats {
+        Network::fast_path_stats(self)
     }
 }
 
