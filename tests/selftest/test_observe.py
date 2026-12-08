@@ -76,7 +76,6 @@ QUIET = dict(received=0, transmitted=0, discarded=0, handed_off=0, handoffs_rece
              memory_pressure_us=0, memory_refused_opens=0, memory_refused_growths=0, ledger_split_refusals=0,
              drops=dict.fromkeys(native.NTCP_DROP_REASONS, 0), drop_events_lost=0,
              fast_path=dict(supported=True, active=False, retx_ring_live=0, rx_fallbacks=dict(seq_out_of_order=0)),
-             rpc_fast=dict(enabled=True, active=False, retx_ring_live=0, rx_fallbacks=dict(seq_out_of_order=0)),
              **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS, *native.PORT_BUFFER_COUNTERS,
                                      *native.OWNER_BUFFER_COUNTERS, *native.AUTOCORK_COUNTERS,
                                      *native.RECEIVE_MEMORY_COUNTERS, *native.RX_FRAME_COUNTERS,

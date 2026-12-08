@@ -1843,10 +1843,9 @@ NTCP_DROP_REASONS = (
     "INVALID_METADATA", "IP_OUTNOROUTES", "BACKEND_REFUSED", "NEIGH_FAILED", "NEIGH_QUEUEFULL", "STALE_EGRESS",
     "SOCKET_CLOSE")
 # Since ntcp 5d36da54 the shim's counters, a snapshot's and the final ones, hold "fast_path", the owner's fast
-# path state and counts (stacks/ntcp/src/status.rs: booleans, levels and per-reason objects, not counts); with ntcp
-# 2390a924 they held it as "rpc_fast". Only in the status file: left out of each measured window's counter growth
-# (guest/agent/observe.py NtcpCounters).
-FAST_PATH_COUNTERS = ("fast_path", "rpc_fast")
+# path state and counts (stacks/ntcp/src/status.rs: booleans, levels and per-reason objects, not counts). Only in
+# the status file: left out of each measured window's counter growth (guest/agent/observe.py NtcpCounters).
+FAST_PATH_COUNTERS = ("fast_path",)
 # The packet buffers an ntcp server's port ran short of (ntcp 814c331: ntcp_native::Counters, read from
 # PacketIo::device_counters with the counters), none of them a discard (not in drops or discarded). rx_nombuf
 # (receive buffer allocation failures, DPDK rx_nombuf) and rx_missed (packets the device dropped with no receive
