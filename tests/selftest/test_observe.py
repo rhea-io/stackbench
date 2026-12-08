@@ -75,6 +75,7 @@ QUIET = dict(received=0, transmitted=0, discarded=0, handed_off=0, handoffs_rece
              retained_input=0, memory_throttled_writes=0, buffer_bytes=0, memory_pressure=False, memory_pressures=0,
              memory_pressure_us=0, memory_refused_opens=0, memory_refused_growths=0, ledger_split_refusals=0,
              drops=dict.fromkeys(native.NTCP_DROP_REASONS, 0), drop_events_lost=0,
+             fast_path=dict(supported=True, active=False, retx_ring_live=0, rx_fallbacks=dict(seq_out_of_order=0)),
              rpc_fast=dict(enabled=True, active=False, retx_ring_live=0, rx_fallbacks=dict(seq_out_of_order=0)),
              **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS, *native.PORT_BUFFER_COUNTERS,
                                      *native.OWNER_BUFFER_COUNTERS, *native.AUTOCORK_COUNTERS,
@@ -949,7 +950,7 @@ class HooksTest(unittest.TestCase):
         self.assertEqual((snapshots["begin"]["unanswered"], snapshots["end"]["unanswered"]), ([], []))
         # each owner's counters grew once between the window's two snapshots; the gauges are levels, at both
         counts = {name: 0 for name in QUIET if name not in (*observe.GAUGES, *observe.GROUP, *native.DROP_COUNTERS,
-                                                            *native.RPC_FAST_COUNTERS)}
+                                                            *native.FAST_PATH_COUNTERS)}
         self.assertEqual(fields["owners"]["0"]["counters"], dict(counts, received=100, transmitted=90))
         self.assertEqual(fields["owners"]["0"]["gauges"], dict(time_wait_connections=dict(begin=1, end=2),
                                                                retained_input=dict(begin=0, end=0),
