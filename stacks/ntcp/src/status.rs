@@ -6,6 +6,7 @@
 //! {"schema": "ntcp-mux-status-v3", "address": "198.18.0.1", "owners": 2,
 //!  "threads": 2, "steering": {"mode": "rss", ...},
 //!  "tso": {"requested": true, "active": false},
+//!  "rpc_fast": {"requested": true, "enabled": true, "active": true},
 //!  "checksum_offload": {"requested": true, "rx": true, "tx": true},
 //!  "mbufs_per_queue": 16383 | null,
 //!  "eal_args": ["-a", "0000:00:03.0,dv_flow_en=1", "--in-memory", ...] | null,
@@ -33,6 +34,7 @@
 //!                                "window_scale": 10},
 //!               "tcp_segmentation": null | {"max_aggregate_len": ..., ...},
 //!               "rx_frame_budget": null | F,
+//!               "rpc_fast": null | true | false,
 //!               "listening": [7070], "backlogs": {"7070": 128},
 //!               "counters": null | {...},
 //!               "refusals": null | {"emfile": 0, "enomem": 0,
@@ -262,6 +264,23 @@
 //! does, the loopback link segments nothing) and whether the port took it:
 //! then every owner's queue offers it ("tcp_segmentation" of its member).
 //!
+//! "rpc_fast" tells whether ntcp's RPC fast path was left on ("requested":
+//! ntcp enables it by itself on DPDK unless NTCP_RPC_FAST is 0, false or off,
+//! and never with the residence diagnostic's receive timestamps; the loopback
+//! link has none), whether every owner that started has it ("enabled", each
+//! member's "rpc_fast", ntcp's Network::rpc_fast_enabled) and whether any
+//! owner's latest counters found it engaged ("active", Network::rpc_fast_
+//! active: a flow graduated to it; it stays so until it is disabled).
+//!
+//! Every "counters" also holds "rpc_fast", the owner's: "enabled" and
+//! "active" as above, then ntcp_native::RpcFastStats under its field names,
+//! "rx_fallbacks" and "tx_fallbacks" the core's fallbacks by reason (ntcp's
+//! RpcRxFallbackReason and RpcTxFallbackReason name()). "retx_ring_slots",
+//! "retx_ring_peak_slots" and "retx_ring_live" are levels, the rest only
+//! grow; "tx_retx_ring_full" is also in tx_fallbacks' "retx_ring_full". All
+//! are 0 without the fast path. They are read with the counters, at a
+//! snapshot and when the owner finishes, never on a drive's path.
+//!
 //! "checksum_offload" tells whether the shim asked its port for TCP
 //! checksum offload (DPDK does, the loopback link offers none) and, per
 //! direction, whether the port took it (ntcp's Port::rx_checksum and
@@ -399,6 +418,8 @@ struct Member {
     buffers: Value,
     tcp_segmentation: Value,
     rx_frame_budget: Value,
+    rpc_fast: Value,
+    rpc_fast_active: bool,
     listening: Vec<u16>,
     backlogs: Map<String, Value>,
     counters: Value,
@@ -424,7 +445,57 @@ pub fn take_counters(net: &dyn crate::engine::Engine) -> Value {
         value["rx_full_bursts"] = window.full_bursts.into();
         value["rx_max_poll_gap_ns"] = window.max_gap_ns.into();
     }
+    value["rpc_fast"] = rpc_fast(net);
     value
+}
+
+/// The RPC fast path's state and counts of `net` as "counters"'s "rpc_fast"
+/// names them: ntcp_native::RpcFastStats under its field names, the core's
+/// per-reason fallbacks by their name().
+fn rpc_fast(net: &dyn crate::engine::Engine) -> Value {
+    let rpc = net.rpc_fast_stats();
+    let rx_fallbacks: Map<String, Value> = ntcp_native::RpcRxFallbackReason::ALL
+        .into_iter()
+        .map(|reason| {
+            (
+                reason.name().to_owned(),
+                rpc.rx_fallback_count(reason).into(),
+            )
+        })
+        .collect();
+    let tx_fallbacks: Map<String, Value> = ntcp_native::RpcTxFallbackReason::ALL
+        .into_iter()
+        .map(|reason| {
+            (
+                reason.name().to_owned(),
+                rpc.tx_fallback_count(reason).into(),
+            )
+        })
+        .collect();
+    json!({
+        "enabled": net.rpc_fast_enabled(),
+        "active": net.rpc_fast_active(),
+        "retx_ring_evictions": rpc.retx_ring_evictions,
+        "pto_promotions": rpc.pto_promotions,
+        "delack_promotions": rpc.delack_promotions,
+        "fast_immediate_acks": rpc.fast_immediate_acks,
+        "flow_marks_installed": rpc.flow_marks_installed,
+        "flow_mark_failures": rpc.flow_mark_failures,
+        "rx_fallbacks": rx_fallbacks,
+        "tx_fallbacks": tx_fallbacks,
+        "rx_native_non_fast": rpc.rx_native_non_fast,
+        "rx_slot_fallback": rpc.rx_slot_fallback,
+        "tx_payload_too_large": rpc.tx_payload_too_large,
+        "tx_egress_not_ready": rpc.tx_egress_not_ready,
+        "tx_slow_queue_busy": rpc.tx_slow_queue_busy,
+        "tx_ring_would_block": rpc.tx_ring_would_block,
+        "tx_retx_ring_full": rpc.tx_retx_ring_full,
+        "retx_ring_slots": rpc.retx_ring_slots,
+        "retx_ring_peak_slots": rpc.retx_ring_peak_slots,
+        "retx_ring_live": rpc.retx_ring_live,
+        "tx_fast_writes": rpc.tx_fast_writes,
+        "tx_fast_wire_packets": rpc.tx_fast_wire_packets,
+    })
 }
 
 /// An owner's ntcp counters as the status file names them, with its ICMP
@@ -830,6 +901,8 @@ impl Status {
                 buffers: Value::Null,
                 tcp_segmentation: Value::Null,
                 rx_frame_budget: Value::Null,
+                rpc_fast: Value::Null,
+                rpc_fast_active: false,
                 listening: Vec::new(),
                 backlogs: Map::new(),
                 counters: Value::Null,
@@ -867,6 +940,7 @@ impl Status {
                     "buffers": m.buffers,
                     "tcp_segmentation": m.tcp_segmentation,
                     "rx_frame_budget": m.rx_frame_budget,
+                    "rpc_fast": m.rpc_fast,
                     "listening": m.listening,
                     "backlogs": m.backlogs,
                     "counters": m.counters,
@@ -883,6 +957,7 @@ impl Status {
         write(&self.path, &Value::Object(value))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn running(
         &self,
         owner: usize,
@@ -891,6 +966,7 @@ impl Status {
         tcp_segmentation: Value,
         buffers: Value,
         rx_frame_budget: Option<usize>,
+        rpc_fast: bool,
     ) -> io::Result<()> {
         self.update(|s| {
             let member = &mut s.members[owner];
@@ -900,6 +976,15 @@ impl Status {
             member.buffers = buffers;
             member.tcp_segmentation = tcp_segmentation;
             member.rx_frame_budget = rx_frame_budget.into();
+            member.rpc_fast = rpc_fast.into();
+            if let Some(Value::Object(header_rpc)) = s.header.get_mut("rpc_fast") {
+                let enabled = s
+                    .members
+                    .iter()
+                    .filter(|m| m.state != "waiting")
+                    .all(|m| m.rpc_fast == Value::Bool(true));
+                header_rpc.insert("enabled".into(), enabled.into());
+            }
         })
     }
 
@@ -926,6 +1011,16 @@ impl Status {
         path.into()
     }
 
+    fn sync_rpc_fast_active(s: &mut State, owner: usize, counters: &Value) {
+        if let Some(active) = counters["rpc_fast"]["active"].as_bool() {
+            s.members[owner].rpc_fast_active = active;
+            if let Some(Value::Object(header_rpc)) = s.header.get_mut("rpc_fast") {
+                let any_active = s.members.iter().any(|m| m.rpc_fast_active);
+                header_rpc.insert("active".into(), any_active.into());
+            }
+        }
+    }
+
     pub fn snapshot(
         &self,
         owner: usize,
@@ -933,6 +1028,7 @@ impl Status {
         (counters, refusals, shim): (Value, Value, Value),
     ) -> io::Result<()> {
         self.update(|s| {
+            Self::sync_rpc_fast_active(s, owner, &counters);
             s.members[owner].snapshot = json!({"token": token, "counters": counters,
                                                "refusals": refusals, "shim": shim});
         })
@@ -944,6 +1040,7 @@ impl Status {
         (counters, refusals, shim): (Value, Value, Value),
     ) -> io::Result<()> {
         self.update(|s| {
+            Self::sync_rpc_fast_active(s, owner, &counters);
             let member = &mut s.members[owner];
             member.state = "finished";
             member.listening.clear();
@@ -1114,6 +1211,10 @@ mod tests {
             std::env::temp_dir().join(format!("ntcp-mux-status-{}.json", std::process::id()));
         let mut header = Map::new();
         header.insert("owners".into(), 2.into());
+        header.insert(
+            "rpc_fast".into(),
+            json!({"requested": true, "enabled": false, "active": false}),
+        );
         let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
         let status = Status::new(path.clone(), header, &[address, address]).unwrap();
         let read =
@@ -1121,12 +1222,17 @@ mod tests {
         let first = read();
         assert_eq!(first["schema"], SCHEMA);
         assert_eq!(first["owners"], 2);
+        assert_eq!(
+            first["rpc_fast"],
+            json!({"requested": true, "enabled": false, "active": false})
+        );
         assert_eq!(first["members"][1]["state"], "waiting");
         assert_eq!(first["members"][1]["address"], "10.0.0.1");
         assert_eq!(first["members"][1]["max_buffer_bytes"], Value::Null);
         assert_eq!(first["members"][1]["buffer_floor"], Value::Null);
         assert_eq!(first["members"][1]["buffers"], Value::Null);
         assert_eq!(first["members"][1]["rx_frame_budget"], Value::Null);
+        assert_eq!(first["members"][1]["rpc_fast"], Value::Null);
         let tso = ntcp_io::TcpSegmentationCapabilities {
             max_aggregate_len: 65535,
             max_segments: 64,
@@ -1143,8 +1249,16 @@ mod tests {
                 tcp_segmentation(Some(tso)),
                 json!({"window_scale": 1}),
                 Some(11_775),
+                true,
             )
             .unwrap();
+        let after_one = read();
+        assert_eq!(
+            after_one["rpc_fast"],
+            json!({"requested": true, "enabled": true, "active": false})
+        );
+        assert_eq!(after_one["members"][1]["rpc_fast"], true);
+        assert_eq!(after_one["members"][0]["rpc_fast"], Value::Null);
         status
             .running(
                 0,
@@ -1153,10 +1267,17 @@ mod tests {
                 tcp_segmentation(None),
                 json!({"window_scale": 2}),
                 None,
+                false,
             )
             .unwrap();
         status.listening(1, vec![(80, 0), (22, 4096)]).unwrap();
         let second = read();
+        assert_eq!(
+            second["rpc_fast"],
+            json!({"requested": true, "enabled": false, "active": false})
+        );
+        assert_eq!(second["members"][1]["rpc_fast"], true);
+        assert_eq!(second["members"][0]["rpc_fast"], false);
         assert_eq!(second["members"][1]["state"], "running");
         assert_eq!(second["members"][1]["max_buffer_bytes"], 4096);
         assert_eq!(second["members"][1]["buffer_floor"], 1024);
@@ -1256,22 +1377,24 @@ mod tests {
             },
             write_slices: [0, 8, 9, 0, 0, 0, 0, 1],
         };
+        let mut finished_counters = counters(
+            &ntcp,
+            &ntcp_native::IcmpOutputCounters {
+                echo_replies: 36,
+                errors: 37,
+                dropped: 38,
+                unauthorized_routes: 39,
+                unsent: 40,
+                rate_limited_global: 41,
+                rate_limited_host: 42,
+            },
+        );
+        finished_counters["rpc_fast"] = json!({"active": true});
         status
             .finished(
                 1,
                 (
-                    counters(
-                        &ntcp,
-                        &ntcp_native::IcmpOutputCounters {
-                            echo_replies: 36,
-                            errors: 37,
-                            dropped: 38,
-                            unauthorized_routes: 39,
-                            unsent: 40,
-                            rate_limited_global: 41,
-                            rate_limited_host: 42,
-                        },
-                    ),
+                    finished_counters,
                     refusals(crate::owner::Refusals {
                         emfile: 1,
                         enomem: 0,
@@ -1282,6 +1405,10 @@ mod tests {
             )
             .unwrap();
         let third = read();
+        assert_eq!(
+            third["rpc_fast"],
+            json!({"requested": true, "enabled": false, "active": true})
+        );
         assert_eq!(third["members"][1]["state"], "finished");
         assert_eq!(third["members"][1]["listening"], json!([]));
         assert_eq!(third["members"][1]["backlogs"], json!({}));
@@ -1647,6 +1774,294 @@ mod tests {
             zero_copy: false,
         });
         assert_eq!(wrapped["packets_offered"], 1);
+    }
+
+    #[test]
+    fn take_counters_exports_rpc_fast_stats() {
+        struct StatsEngine {
+            enabled: bool,
+            active: bool,
+            stats: ntcp_native::RpcFastStats,
+        }
+        impl crate::engine::Engine for StatsEngine {
+            fn connect_with(
+                &mut self,
+                _: std::net::SocketAddr,
+                _: ntcp_native::ConnectOptions,
+            ) -> ntcp_native::Result<ntcp_native::ConnId> {
+                unimplemented!()
+            }
+            fn listen(&mut self, _: u16, _: usize) -> ntcp_native::Result<ntcp_native::ListenerId> {
+                unimplemented!()
+            }
+            fn accept(
+                &mut self,
+                _: ntcp_native::ListenerId,
+            ) -> ntcp_native::Result<ntcp_native::ConnId> {
+                unimplemented!()
+            }
+            fn close_listener(&mut self, _: ntcp_native::ListenerId) -> ntcp_native::Result<()> {
+                unimplemented!()
+            }
+            fn try_read(
+                &mut self,
+                _: ntcp_native::ConnId,
+                _: &mut [u8],
+            ) -> ntcp_native::Result<ntcp_native::ReadOutcome> {
+                unimplemented!()
+            }
+            fn try_read_len(
+                &mut self,
+                _: ntcp_native::ConnId,
+                _: &mut [u8],
+            ) -> ntcp_native::Result<usize> {
+                unimplemented!()
+            }
+            fn try_write(
+                &mut self,
+                _: ntcp_native::ConnId,
+                _: &[u8],
+            ) -> ntcp_native::Result<usize> {
+                unimplemented!()
+            }
+            fn write_turn(
+                &mut self,
+                _: ntcp_native::ConnId,
+                _: &[u8],
+                _: bool,
+                _: crate::engine::Clock,
+                _: &mut crate::engine::WriteTurn,
+            ) -> crate::engine::TurnStatus {
+                unimplemented!()
+            }
+            fn try_write_with(
+                &mut self,
+                _: ntcp_native::ConnId,
+                _: &[u8],
+                _: ntcp_native::WriteOptions,
+            ) -> ntcp_native::Result<ntcp_native::WriteReceipt> {
+                unimplemented!()
+            }
+            fn try_write_vectored(
+                &mut self,
+                _: ntcp_native::ConnId,
+                _: &[std::io::IoSlice<'_>],
+            ) -> ntcp_native::Result<ntcp_native::WriteReceipt> {
+                unimplemented!()
+            }
+            fn drain_timestamps(
+                &mut self,
+                _: &mut [ntcp_native::TimestampEvent],
+            ) -> ntcp_native::DrainReport {
+                unimplemented!()
+            }
+            fn read_device_clock(&self) -> Option<io::Result<u64>> {
+                None
+            }
+            fn rx_timestamps(&self) -> Option<io::Result<crate::engine::RxTimestamps>> {
+                None
+            }
+            fn tx_external(&self) -> Option<crate::engine::TxExternal> {
+                None
+            }
+            fn shutdown_write(&mut self, _: ntcp_native::ConnId) -> ntcp_native::Result<()> {
+                unimplemented!()
+            }
+            fn close(&mut self, _: ntcp_native::ConnId) -> ntcp_native::Result<()> {
+                unimplemented!()
+            }
+            fn abort(&mut self, _: ntcp_native::ConnId) -> ntcp_native::Result<()> {
+                unimplemented!()
+            }
+            fn set_nodelay(&mut self, _: ntcp_native::ConnId, _: bool) -> ntcp_native::Result<()> {
+                unimplemented!()
+            }
+            fn set_send_buffer(
+                &mut self,
+                _: ntcp_native::ConnId,
+                _: usize,
+            ) -> ntcp_native::Result<()> {
+                unimplemented!()
+            }
+            fn set_receive_buffer(
+                &mut self,
+                _: ntcp_native::ConnId,
+                _: usize,
+            ) -> ntcp_native::Result<()> {
+                unimplemented!()
+            }
+            fn set_listener_send_buffer(
+                &mut self,
+                _: ntcp_native::ListenerId,
+                _: usize,
+            ) -> ntcp_native::Result<()> {
+                unimplemented!()
+            }
+            fn set_listener_receive_buffer(
+                &mut self,
+                _: ntcp_native::ListenerId,
+                _: usize,
+            ) -> ntcp_native::Result<()> {
+                unimplemented!()
+            }
+            fn buffer_capacities(
+                &self,
+                _: ntcp_native::ConnId,
+            ) -> ntcp_native::Result<(usize, usize)> {
+                unimplemented!()
+            }
+            fn listener_buffer_capacities(
+                &self,
+                _: ntcp_native::ListenerId,
+            ) -> ntcp_native::Result<(usize, usize)> {
+                unimplemented!()
+            }
+            fn connection_info(
+                &self,
+                _: ntcp_native::ConnId,
+            ) -> ntcp_native::Result<ntcp_native::ConnectionInfo> {
+                unimplemented!()
+            }
+            fn transport_info(
+                &self,
+                _: ntcp_native::ConnId,
+            ) -> ntcp_native::Result<ntcp::TransportInfo> {
+                unimplemented!()
+            }
+            fn readiness(
+                &mut self,
+                _: ntcp_native::ConnId,
+            ) -> ntcp_native::Result<ntcp_native::Readiness> {
+                unimplemented!()
+            }
+            fn acceptable(&self, _: ntcp_native::ListenerId) -> ntcp_native::Result<bool> {
+                unimplemented!()
+            }
+            fn drive(
+                &mut self,
+                _: u64,
+                _: ntcp_native::WorkBudget,
+            ) -> ntcp_native::Result<ntcp_native::DriveReport> {
+                unimplemented!()
+            }
+            fn push(
+                &mut self,
+                _: ntcp_native::ConnId,
+                _: u64,
+            ) -> ntcp_native::Result<ntcp_native::PushReport> {
+                unimplemented!()
+            }
+            fn next_deadline(&self) -> Option<u64> {
+                None
+            }
+            fn bind_record(
+                &mut self,
+                _: ntcp_native::ConnId,
+                _: ntcp_native::RecordKey,
+            ) -> ntcp_native::Result<()> {
+                unimplemented!()
+            }
+            fn drain_record_events(
+                &mut self,
+                _: &mut [ntcp_native::Event<ntcp_native::RecordTarget>],
+            ) -> ntcp_native::DrainReport {
+                unimplemented!()
+            }
+            fn is_stopped(&self) -> bool {
+                false
+            }
+            fn failure(&self) -> Option<String> {
+                None
+            }
+            fn wait_fd(&self) -> Option<std::os::fd::RawFd> {
+                None
+            }
+            fn counters(&self) -> ntcp_native::Counters {
+                ntcp_native::Counters::default()
+            }
+            fn icmp_counters(&self) -> ntcp_native::IcmpOutputCounters {
+                ntcp_native::IcmpOutputCounters::default()
+            }
+            fn set_wake_fd(&mut self, _: std::os::fd::OwnedFd) -> ntcp_native::Result<()> {
+                Ok(())
+            }
+            fn rpc_fast_enabled(&self) -> bool {
+                self.enabled
+            }
+            fn rpc_fast_active(&self) -> bool {
+                self.active
+            }
+            fn rpc_fast_stats(&self) -> ntcp_native::RpcFastStats {
+                self.stats
+            }
+        }
+
+        let mut stats = ntcp_native::RpcFastStats {
+            retx_ring_evictions: 3,
+            pto_promotions: 5,
+            delack_promotions: 7,
+            fast_immediate_acks: 9,
+            flow_marks_installed: 11,
+            flow_mark_failures: 1,
+            rx_native_non_fast: 13,
+            rx_slot_fallback: 2,
+            tx_payload_too_large: 4,
+            tx_egress_not_ready: 6,
+            tx_slow_queue_busy: 8,
+            tx_ring_would_block: 10,
+            tx_retx_ring_full: 12,
+            retx_ring_slots: 512,
+            retx_ring_peak_slots: 4096,
+            retx_ring_live: 19,
+            tx_fast_writes: 250,
+            tx_fast_wire_packets: 100,
+            ..Default::default()
+        };
+        stats.rx_fallbacks[ntcp_native::RpcRxFallbackReason::SeqOutOfOrder.index()] = 14;
+        stats.tx_fallbacks[ntcp_native::RpcTxFallbackReason::CwndOrWindowLimited.index()] = 15;
+
+        let mut engine = StatsEngine {
+            enabled: true,
+            active: true,
+            stats,
+        };
+        let exported = &take_counters(&engine)["rpc_fast"];
+        assert_eq!(exported["enabled"], true);
+        assert_eq!(exported["active"], true);
+        assert_eq!(exported["retx_ring_evictions"], 3);
+        assert_eq!(exported["pto_promotions"], 5);
+        assert_eq!(exported["delack_promotions"], 7);
+        assert_eq!(exported["fast_immediate_acks"], 9);
+        assert_eq!(exported["flow_marks_installed"], 11);
+        assert_eq!(exported["flow_mark_failures"], 1);
+        assert_eq!(exported["rx_native_non_fast"], 13);
+        assert_eq!(exported["rx_slot_fallback"], 2);
+        assert_eq!(exported["tx_payload_too_large"], 4);
+        assert_eq!(exported["tx_egress_not_ready"], 6);
+        assert_eq!(exported["tx_slow_queue_busy"], 8);
+        assert_eq!(exported["tx_ring_would_block"], 10);
+        assert_eq!(exported["tx_retx_ring_full"], 12);
+        assert_eq!(exported["retx_ring_slots"], 512);
+        assert_eq!(exported["retx_ring_peak_slots"], 4096);
+        assert_eq!(exported["retx_ring_live"], 19);
+        assert_eq!(exported["tx_fast_writes"], 250);
+        assert_eq!(exported["tx_fast_wire_packets"], 100);
+        let rx = exported["rx_fallbacks"].as_object().unwrap();
+        assert_eq!(rx.len(), ntcp_native::RpcRxFallbackReason::COUNT);
+        assert_eq!(rx["seq_out_of_order"], 14);
+        assert_eq!(rx.values().filter(|v| *v != 0).count(), 1);
+        let tx = exported["tx_fallbacks"].as_object().unwrap();
+        assert_eq!(tx.len(), ntcp_native::RpcTxFallbackReason::COUNT);
+        assert_eq!(tx["cwnd_or_window_limited"], 15);
+        assert_eq!(tx.values().filter(|v| *v != 0).count(), 1);
+
+        engine.enabled = false;
+        engine.active = false;
+        engine.stats = ntcp_native::RpcFastStats::default();
+        let off = &take_counters(&engine)["rpc_fast"];
+        assert_eq!(off["enabled"], false);
+        assert_eq!(off["active"], false);
+        assert_eq!(off["tx_fast_writes"], 0);
     }
 
     fn take_none() -> (Value, Value, Value) {

@@ -1193,6 +1193,11 @@ impl Owner {
         self.shim
     }
 
+    /// Whether ntcp's transparent RPC fast path is enabled on this owner's Network.
+    pub fn rpc_fast_enabled(&self) -> bool {
+        self.net.rpc_fast_enabled()
+    }
+
     #[cfg(test)]
     pub fn counters(&self) -> ntcp_native::Counters {
         self.net.counters()

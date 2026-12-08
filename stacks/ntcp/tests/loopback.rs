@@ -3599,6 +3599,10 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         end["tso"],
         serde_json::json!({"requested": false, "active": false})
     );
+    assert_eq!(
+        end["rpc_fast"],
+        serde_json::json!({"requested": false, "enabled": false, "active": false})
+    );
     // Nor does it verify or complete TCP checksums: ntcp does in software.
     assert_eq!(
         end["checksum_offload"],

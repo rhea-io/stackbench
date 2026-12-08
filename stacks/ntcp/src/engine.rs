@@ -7,7 +7,8 @@ use ntcp_io::{PacketLayer, TxOutcome};
 use ntcp_native::{
     ConnId, ConnectOptions, ConnectionInfo, Counters, DrainReport, DriveReport, Error, Event,
     IcmpOutputCounters, Instant, ListenerId, Network, PushReport, ReadOutcome, Readiness,
-    RecordKey, RecordTarget, Result, TimestampEvent, WorkBudget, WriteOptions, WriteReceipt,
+    RecordKey, RecordTarget, Result, RpcFastStats, TimestampEvent, WorkBudget, WriteOptions,
+    WriteReceipt,
 };
 use std::io;
 use std::net::SocketAddr;
@@ -276,6 +277,16 @@ pub trait Engine {
     /// The eventfd other members of the shared flows signal when they hand
     /// this Network a packet.
     fn set_wake_fd(&mut self, fd: OwnedFd) -> Result<()>;
+    /// Read-only RPC fast-path status and diagnostic counters for status JSON.
+    fn rpc_fast_enabled(&self) -> bool {
+        false
+    }
+    fn rpc_fast_active(&self) -> bool {
+        false
+    }
+    fn rpc_fast_stats(&self) -> RpcFastStats {
+        RpcFastStats::default()
+    }
 }
 
 impl<P: Backend> Engine for Network<P> {
@@ -429,6 +440,15 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn set_wake_fd(&mut self, fd: OwnedFd) -> Result<()> {
         Network::set_neighbor_wake_fd(self, fd)
+    }
+    fn rpc_fast_enabled(&self) -> bool {
+        Network::rpc_fast_enabled(self)
+    }
+    fn rpc_fast_active(&self) -> bool {
+        Network::rpc_fast_active(self)
+    }
+    fn rpc_fast_stats(&self) -> RpcFastStats {
+        Network::rpc_fast_stats(self)
     }
 }
 
