@@ -1842,6 +1842,10 @@ NTCP_DROP_REASONS = (
     "MEMORY_REFUSED", "TCP_ZEROWINDOW", "TCP_OVERWINDOW", "TCP_OLD_DATA", "TCP_OFOMERGE", "PROTO_MEM", "TCP_OFO_QUEUE_PRUNE", "TCP_ABORT_ON_DATA",
     "INVALID_METADATA", "IP_OUTNOROUTES", "BACKEND_REFUSED", "NEIGH_FAILED", "NEIGH_QUEUEFULL", "STALE_EGRESS",
     "SOCKET_CLOSE")
+# Since ntcp 2390a924 the shim's counters, a snapshot's and the final ones, hold "rpc_fast", the owner's RPC fast
+# path state and counts (stacks/ntcp/src/status.rs: booleans, levels and per-reason objects, not counts). Only in
+# the status file: left out of each measured window's counter growth (guest/agent/observe.py NtcpCounters).
+RPC_FAST_COUNTERS = ("rpc_fast",)
 # The packet buffers an ntcp server's port ran short of (ntcp 814c331: ntcp_native::Counters, read from
 # PacketIo::device_counters with the counters), none of them a discard (not in drops or discarded). rx_nombuf
 # (receive buffer allocation failures, DPDK rx_nombuf) and rx_missed (packets the device dropped with no receive

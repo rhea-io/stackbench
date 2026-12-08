@@ -70,7 +70,8 @@ owner's copy or collapse in the window (frames ntcp copied instead of holding th
 never a problem, a deviation or a mark. So is the owners' ICMP output (icmp(), as the window's "icmp"): each
 owner's growth of stacks.native.ICMP_COUNTERS (ntcp 401e56c4's ICMP messages originated, dropped, unsent, rate limited
 or refused for their route) and their sum; each owner's message not sent (stacks.native.ICMP_DEVIATION_COUNTERS) is a
-deviation of the window of kind "icmp", neither a problem nor a mark. The shared-flow handoffs (handed_off,
+deviation of the window of kind "icmp", neither a problem nor a mark. The owners' RPC fast path state
+(stacks.native.RPC_FAST_COUNTERS) is left out: it stays in the status file. The shared-flow handoffs (handed_off,
 handoffs_received) are each owner's counters' growth, as every count.
 So are the shim's
 counts, and from them the owners' cost: their run time split
@@ -1031,7 +1032,8 @@ class NtcpCounters(load.StackHook):
             require(not missing, f"ntcp owner {owner}: the counter snapshots have no {missing}")
             gauges = {name: dict(begin=old["counters"][name], end=new["counters"][name]) for name in GAUGES}
             counts = [{k: v for k, v in taken["counters"].items()
-                       if k not in (*GAUGES, *GROUP, *stack_native.DROP_COUNTERS)} for taken in (old, new)]
+                       if k not in (*GAUGES, *GROUP, *stack_native.DROP_COUNTERS, *stack_native.RPC_FAST_COUNTERS)}
+                      for taken in (old, new)]
             counters = deltas(*counts, "counter", owner, problems)
             drops = stack_native.drop_growth(old["counters"], new["counters"], f"ntcp owner {owner}", drop_notes)
             refusals = deltas(old["refusals"], new["refusals"], "refusals", owner, problems)
