@@ -273,7 +273,8 @@ class ConfigureTest(unittest.TestCase):
                 # one address the owners share, each owner on its target CPU
                 self.assertEqual(config, {"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1",
                                           "owners": owners, "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500,
-                                          "cpus": stacks.roles("ntcp", owners)["target"], "max_connections": 1024,
+                                          "cpus": stacks.roles("ntcp", owners)["target"],
+                                          "housekeeping_cpus": [stacks.OBSERVER], "max_connections": 1024,
                                           "status": ntcp.status, "memory_bytes": GUEST_MEMORY_BYTES})
                 # the guest's memory less its hugepages, read at case start
                 self.assertEqual(ntcp.to_json()["memory"], dict(mem_total=32 << 30, hugepages_total=4096,

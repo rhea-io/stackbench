@@ -107,7 +107,8 @@ class SiteConfigurationTest(unittest.TestCase):
         found = native.configure("ntcp", 4, self.out, {}, PORT, 2117, meminfo=self.meminfo, site=SITE)
         config = json.loads((self.out / "ntcp.json").read_text())
         self.assertEqual((config["pci"], config["devargs"], config["address"], config["gateway"], config["prefix_len"],
-                          config["cpus"]), (PCI, "", "10.10.1.2", "10.10.1.1", 24, [2, 4, 6, 8]))
+                          config["cpus"], config["housekeeping_cpus"]),
+                         (PCI, "", "10.10.1.2", "10.10.1.1", 24, [2, 4, 6, 8], [10]))
         argv = native.eal_argv(found.to_json())
         # i40e: the bare PCI address, no mlx5 device argument
         self.assertEqual(argv, ["-a", PCI, "--in-memory", "--lcores=0@2", "--log-level=pmd.net.i40e.init:info"])

@@ -705,7 +705,8 @@ def configure(stack, owners, out, paths, server_interface, port, requirements=()
     workers = native_owners(stack, owners)
     out = Path(out)
     runtime = paths.get("backendLibs")
-    target = (roles(stack, workers) if site is None else roles(stack, workers, site))["target"]
+    cpu_roles = roles(stack, workers) if site is None else roles(stack, workers, site)
+    target = cpu_roles["target"]
     cpus = cpu_list(target)
     native = Native(stack=stack, owners=workers, kernel_address=stack == "linux",
                     requirements=declared_requirements(requirements), settings=settings, diagnostic=diagnostic,
@@ -795,7 +796,9 @@ gateway={CLIENT_ADDRESS}
                        f'"--proc-type=primary", "--huge-dir=/dev/hugepages", "--file-prefix={out.name}"]\n')
         native.env.update(LIBOS="catnip", CONFIG_PATH=config, MTU="1500", MSS="1460")
     elif stack == "ntcp":
-        # The owners share the one server address, one port queue each.
+        # The owners share the one server address, one port queue each. The shim's status writer runs on
+        # the observer CPU (stacks/ntcp/src/config.rs "housekeeping_cpus"), never an owner's: the server is
+        # started on the owners' CPUs alone, which leaves the shim none of its own.
         native.status = str(out / NTCP_STATUS)
         native.autocorking = diagnostic != NTCP_NO_AUTOCORK
         native.residence = diagnostic == NTCP_OWNER_RESIDENCE
@@ -804,7 +807,7 @@ gateway={CLIENT_ADDRESS}
         native.memory = ntcp_memory(meminfo or MEMINFO)
         config = write("ntcp.json", json.dumps(dict(
             io="dpdk", pci=server_pci, address=server_address, owners=workers, prefix_len=prefix,
-            gateway=client_address, mtu=1500, cpus=target,
+            gateway=client_address, mtu=1500, cpus=target, housekeeping_cpus=cpu_roles["observer"],
             max_connections=NTCP_MAX_CONNECTIONS, status=native.status, memory_bytes=native.memory["memory_bytes"])
             | (dict(residence=True) if native.residence else {})
             | ({} if native.autocorking else dict(autocorking=False))
