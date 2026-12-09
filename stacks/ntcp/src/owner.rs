@@ -1508,8 +1508,10 @@ impl Owner {
     /// counts as plain data into its answer, made into the status file's
     /// values by the status writer, never here: no lock but the owner's own
     /// slot's try_lock, no syscall, no I/O, and an allocation only for the
-    /// residence diagnostic's record or a listed connection's error. One TSC
-    /// pair times it, which PollGap takes out of the gap and counts.
+    /// residence diagnostic's record or a listed connection's error. The
+    /// counters are the stack's (Engine::stack_counters): the port's
+    /// rx_nombuf and rx_missed are the writer's to read. One TSC pair times
+    /// it, which PollGap takes out of the gap and counts.
     #[cold]
     #[inline(never)]
     fn answer(&mut self, seq: u64) {
@@ -1529,7 +1531,7 @@ impl Owner {
         };
         answerer.answer(seq, |raw| {
             let net = &**net;
-            raw.counters = net.counters();
+            raw.counters = net.stack_counters();
             raw.icmp = net.icmp_counters();
             raw.rx_poll_window = net.take_rx_poll_window();
             raw.fast_path = crate::status::FastPath {
@@ -3352,6 +3354,10 @@ mod tests {
         deadline: Option<u64>,
         deadline_asks: u64,
         poll_window: Option<ntcp_io::RxPollWindow>,
+        /// What stack_counters tells, and how often counters (with the
+        /// device's) was asked.
+        stack_counters: Counters,
+        counters_asks: u64,
     }
 
     /// An engine without connections that is busy-polled as DPDK is (no
@@ -3512,7 +3518,11 @@ mod tests {
             self.drives.borrow_mut().poll_window.take()
         }
         fn counters(&self) -> Counters {
+            self.drives.borrow_mut().counters_asks += 1;
             Counters::default()
+        }
+        fn stack_counters(&self) -> Counters {
+            self.drives.borrow().stack_counters
         }
         fn icmp_counters(&self) -> ntcp_native::IcmpOutputCounters {
             ntcp_native::IcmpOutputCounters::default()
@@ -3681,6 +3691,55 @@ mod tests {
             );
             assert_eq!(snapshot["counters"]["rx_full_bursts"], sample.full_bursts);
         }
+        std::fs::remove_file(request).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// The owner's answer copies its stack counters and never asks for the
+    /// device's; the writer puts the port's shortages in, read once per
+    /// write, and keeps the owner's own tx_nombuf.
+    #[test]
+    fn a_snapshot_answer_takes_the_stack_counters_and_the_writer_the_ports_shortages() {
+        let (mut owner, drives) = busy(1, &[]);
+        drives.borrow_mut().stack_counters = Counters {
+            tx_nombuf: 3,
+            out_segments: 11,
+            ..Counters::default()
+        };
+        let path = std::env::temp_dir().join(format!("ntcp-device-{}.json", std::process::id()));
+        let (status, mut writer) =
+            status::Status::unstarted(path.clone(), Default::default(), &[Ipv4Addr::LOCALHOST])
+                .unwrap();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = reads.clone();
+        writer.device = Some(Box::new(move || {
+            let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            ntcp_io::DeviceCounters {
+                rx_nombuf: 5 * n,
+                rx_missed: 7 * n,
+                tx_nombuf: 99,
+            }
+        }));
+        let request = status.request_path();
+        owner.answerer = Some(status.answerer(0).unwrap());
+        for (token, n) in [("start", 1), ("end", 2)] {
+            std::fs::write(&request, token).unwrap();
+            writer.step(true, 0).unwrap();
+            owner.sync().unwrap();
+            assert!(writer.step(false, 0).unwrap());
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let snapshot = &value["members"][0]["snapshot"];
+            assert_eq!(snapshot["token"], token);
+            let counters = &snapshot["counters"];
+            assert_eq!(
+                ["rx_nombuf", "rx_missed", "tx_nombuf", "out_segments"]
+                    .map(|name| counters[name].as_u64().unwrap()),
+                [5 * n, 7 * n, 3, 11]
+            );
+            assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), n);
+        }
+        assert_eq!(drives.borrow().counters_asks, 0);
         std::fs::remove_file(request).unwrap();
         std::fs::remove_file(path).unwrap();
     }

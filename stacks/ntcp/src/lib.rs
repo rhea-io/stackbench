@@ -688,6 +688,8 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
             let mbufs = port.mbufs_per_queue;
             let eal_args = port.eal_args.clone();
             let driver = port.driver.clone();
+            let device_port = Arc::clone(&port.port);
+            let device: status::DeviceReader = Box::new(move || device_port.device_counters());
             debug_assert_eq!(queues.len(), owners);
             let flows = shared_flows(
                 steering.ownership,
@@ -720,6 +722,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
                 Some(mbufs),
                 Some(eal_args),
                 Some(driver),
+                Some(device),
                 &initial,
             )?;
             global
@@ -753,6 +756,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
             json!({"mode": "loopback"}),
             tso,
             checksums,
+            None,
             None,
             None,
             None,
@@ -793,8 +797,8 @@ fn housekeeping_cpus(config: &Config, initial: &[usize]) -> Result<Vec<usize>, (
 /// The status file of `config`, if it names one, written at once, and its
 /// writer on housekeeping_cpus() of `initial`; `mbufs`
 /// is the mbufs of each port queue's pool, `eal_args` the arguments EAL was
-/// initialized with and `driver` the port's ethdev driver, all None without
-/// a port.
+/// initialized with, `driver` the port's ethdev driver and `device` the
+/// writer's read of the port's device counters, all None without a port.
 #[allow(clippy::too_many_arguments)]
 fn status(
     config: &Config,
@@ -807,6 +811,7 @@ fn status(
     mbufs: Option<u32>,
     eal_args: Option<Vec<String>>,
     driver: Option<String>,
+    device: Option<status::DeviceReader>,
     initial: &[usize],
 ) -> Result<Option<Arc<Status>>, (i32, String)> {
     let Some(path) = &config.status else {
@@ -866,7 +871,7 @@ fn status(
     let addresses: Vec<_> = (0..config.threads())
         .map(|i| config.address_of(i))
         .collect();
-    Status::new(path.clone(), header, &addresses, &housekeeping)
+    Status::new(path.clone(), header, &addresses, &housekeeping, device)
         .map(|status| Some(Arc::new(status)))
         .map_err(|e| {
             (
@@ -2801,6 +2806,9 @@ mod tests {
         fn counters(&self) -> ntcp_native::Counters {
             self.net.counters()
         }
+        fn stack_counters(&self) -> ntcp_native::Counters {
+            self.net.stack_counters()
+        }
         fn icmp_counters(&self) -> ntcp_native::IcmpOutputCounters {
             self.net.icmp_counters()
         }
@@ -3019,6 +3027,9 @@ mod tests {
         }
         fn counters(&self) -> ntcp_native::Counters {
             Engine::counters(&self.net)
+        }
+        fn stack_counters(&self) -> ntcp_native::Counters {
+            Engine::stack_counters(&self.net)
         }
         fn icmp_counters(&self) -> ntcp_native::IcmpOutputCounters {
             Engine::icmp_counters(&self.net)
@@ -3617,6 +3628,7 @@ mod tests {
         uncounted!(ref failure() -> Option<String>);
         uncounted!(ref wait_fd() -> Option<std::os::fd::RawFd>);
         uncounted!(ref counters() -> ntcp_native::Counters);
+        uncounted!(ref stack_counters() -> ntcp_native::Counters);
         uncounted!(ref icmp_counters() -> ntcp_native::IcmpOutputCounters);
         uncounted!(mut set_wake_fd(fd: std::os::fd::OwnedFd) -> ntcp_native::Result<()>);
     }

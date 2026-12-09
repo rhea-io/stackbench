@@ -52,6 +52,7 @@ use ntcp_io_dpdk::{Eal, Port, PortConfig, QueueHandle, Rss, RssAlgorithm};
 use ntcp_native::{DEFAULT_FLOW_KEY, FlowOwnership, SharedNeighborLimits, SharedNeighbors};
 use serde_json::{Value, json};
 use std::io;
+use std::sync::Arc;
 
 /// Dynamic ARP entries of the port's shared table.
 const NEIGHBOR_ENTRIES: usize = 64;
@@ -81,7 +82,9 @@ pub struct Started {
     /// The ethdev driver serving the port (Port::driver_name: mlx5_pci,
     /// net_i40e, ...).
     pub driver: String,
-    _port: Port,
+    /// The port, shared with the status writer, which reads its device
+    /// counters (Port::device_counters) off the owners.
+    pub port: Arc<Port>,
 }
 
 /// How the owners divide the address's flows, and what the status file
@@ -326,7 +329,7 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
             mbufs_per_queue: port_config.mbufs_per_queue,
             eal_args: args,
             driver,
-            _port: port,
+            port: Arc::new(port),
         },
         queues,
         steering,

@@ -41,6 +41,13 @@ pub trait Backend: PacketIo + 'static {
     fn tx_external(&self) -> Option<TxExternal> {
         None
     }
+
+    /// The transmit attempts that found its queue's pool empty
+    /// (DeviceCounters::tx_nombuf), read from memory alone; 0 for a backend
+    /// with no such pool.
+    fn tx_nombuf(&self) -> u64 {
+        0
+    }
 }
 
 /// A queue's hardware RX timestamps (ntcp-io-dpdk's RxTimestampStatus).
@@ -267,7 +274,14 @@ pub trait Engine {
     /// (a drive's, since ntcp 911b4d7) stopped it.
     fn failure(&self) -> Option<String>;
     fn wait_fd(&self) -> Option<RawFd>;
+    /// Network::counters: with the backend's device counters, on a DPDK
+    /// port a call under the port's stats lock (and mlx5's imissed a system
+    /// call).
     fn counters(&self) -> Counters;
+    /// Network::stack_counters (ntcp 37ac46a3) with the backend's own
+    /// tx_nombuf (Backend::tx_nombuf): read from memory alone, no lock or
+    /// system call, leaving the port's rx_nombuf and rx_missed 0.
+    fn stack_counters(&self) -> Counters;
     fn take_rx_poll_window(&self) -> Option<ntcp_io::RxPollWindow> {
         None
     }
@@ -434,6 +448,12 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn counters(&self) -> Counters {
         Network::counters(self)
+    }
+    fn stack_counters(&self) -> Counters {
+        Counters {
+            tx_nombuf: self.backend().tx_nombuf(),
+            ..Network::stack_counters(self)
+        }
     }
     fn take_rx_poll_window(&self) -> Option<ntcp_io::RxPollWindow> {
         self.backend().take_rx_poll_window()
@@ -609,6 +629,9 @@ impl Backend for ntcp_io_dpdk::HostedQueue {
             },
         })
     }
+    fn tx_nombuf(&self) -> u64 {
+        ntcp_io_dpdk::HostedQueue::tx_nombuf(self)
+    }
 }
 
 /// A loopback backend whose received packets carry hardware RX timestamps
@@ -696,6 +719,9 @@ impl<P: Backend> Backend for Stamped<P> {
             queue_enabled: Some(true),
         }))
     }
+    fn tx_nombuf(&self) -> u64 {
+        self.0.tx_nombuf()
+    }
 }
 
 #[cfg(test)]
@@ -770,6 +796,71 @@ mod tests {
         assert_eq!(stamped.0.staged, 2);
         assert_eq!(stamped.flush_transmit().unwrap(), 0);
         assert_eq!(stamped.0.staged, 0);
+    }
+
+    /// A queue that ran short of buffers: its port's device counters, read
+    /// under a count, and its own transmit shortages.
+    struct Short {
+        device_reads: std::cell::Cell<u32>,
+    }
+
+    impl PacketIo for Short {
+        fn layer(&self) -> PacketLayer {
+            PacketLayer::Ip
+        }
+        fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> {
+            Ok(None)
+        }
+        fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> {
+            Ok(TxOutcome::Submitted)
+        }
+        fn device_counters(&self) -> ntcp_io::DeviceCounters {
+            self.device_reads.set(self.device_reads.get() + 1);
+            ntcp_io::DeviceCounters {
+                rx_nombuf: 5,
+                rx_missed: 7,
+                tx_nombuf: 9,
+            }
+        }
+    }
+
+    impl Backend for Short {
+        fn wait_fd(&self) -> Option<RawFd> {
+            None
+        }
+        fn tx_nombuf(&self) -> u64 {
+            9
+        }
+    }
+
+    /// stack_counters reads no device counter: the port's shortages are 0,
+    /// the queue's own transmit shortages its backend's; counters reads the
+    /// device's, once.
+    #[test]
+    fn stack_counters_keep_the_queues_tx_nombuf_and_leave_the_ports_shortages() {
+        let config = ntcp_native::NetworkConfig::new("198.18.0.1".parse().unwrap(), 1500);
+        let short = Short {
+            device_reads: Default::default(),
+        };
+        let net = Network::new(config, short, [7; 32], 0).unwrap();
+        let stack = Engine::stack_counters(&net);
+        assert_eq!(
+            (stack.rx_nombuf, stack.rx_missed, stack.tx_nombuf),
+            (0, 0, 9)
+        );
+        assert_eq!(net.backend().device_reads.get(), 0);
+        let all = Engine::counters(&net);
+        assert_eq!((all.rx_nombuf, all.rx_missed, all.tx_nombuf), (5, 7, 9));
+        assert_eq!(net.backend().device_reads.get(), 1);
+        // The rest is the same reading.
+        assert_eq!(
+            Counters {
+                rx_nombuf: 0,
+                rx_missed: 0,
+                ..all
+            },
+            stack
+        );
     }
 
     /// The loopback link's ends copy each packet into the kernel's socket

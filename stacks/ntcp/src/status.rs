@@ -371,8 +371,12 @@
 //! in every owner read at the same moment, never to be summed; "tx_nombuf"
 //! is the owner's own transmit attempts that found its queue's pool empty
 //! (also in "backend_backpressure"). All three only grow, 0 on the loopback
-//! link. They are read with the counters, at a snapshot and when the owner
-//! finishes: a DPDK port's statistics call, never made on a drive's path.
+//! link. An owner's final ones are read when it finishes, the port's two
+//! there a DPDK port's statistics call. A snapshot's tx_nombuf is read with
+//! the owner's counters (its queue's memory alone); its rx_nombuf and
+//! rx_missed by the status writer, once per write of the snapshot's answers
+//! (ntcp's Port::device_counters), the same in every owner the write holds,
+//! so no owner makes that call.
 //!
 //! The optional DPDK `rx-poll-window` build adds queue-local `rx_full_bursts`
 //! (cumulative, including a full first poll) and `rx_max_poll_gap_ns` to the
@@ -1359,14 +1363,17 @@ pub fn tcp_segmentation(capabilities: Option<ntcp_io::TcpSegmentationCapabilitie
 impl Status {
     /// The status of owner threads at `addresses`, written at once, and its
     /// writer thread on exactly `housekeeping`, the CPUs it pins itself to
-    /// (refused if it cannot), which it tells on stderr.
+    /// (refused if it cannot), which it tells on stderr; `device` reads the
+    /// port's device counters for the snapshots (none without a port).
     pub fn new(
         path: PathBuf,
         header: Map<String, Value>,
         addresses: &[Ipv4Addr],
         housekeeping: &[usize],
+        device: Option<DeviceReader>,
     ) -> io::Result<Self> {
-        let (mut status, writer) = Self::unstarted(path, header, addresses)?;
+        let (mut status, mut writer) = Self::unstarted(path, header, addresses)?;
+        writer.device = device;
         let (started, start) = std::sync::mpsc::channel();
         let cpus = housekeeping.to_vec();
         let stop = status.stop.try_clone()?;
@@ -1465,6 +1472,7 @@ impl Status {
             deadline: None,
             spare: Raw::new(),
             dropped: 0,
+            device: None,
             shared: Arc::clone(&shared),
         };
         let status = Self {
@@ -1852,7 +1860,14 @@ pub(crate) struct Writer {
     /// The answers collected that named a request older than the tokens
     /// kept, dropped unwritten.
     dropped: u64,
+    /// The port's device counters, read once per write of answers for
+    /// their rx_nombuf and rx_missed; none without a port.
+    pub(crate) device: Option<DeviceReader>,
 }
+
+/// The status writer's read of the port's device counters (ntcp's
+/// Port::device_counters), off the owners.
+pub type DeviceReader = Box<dyn FnMut() -> ntcp_io::DeviceCounters + Send>;
 
 impl Writer {
     /// Look at the request file (RequestWatch::look) at `now`: a token not
@@ -1925,8 +1940,10 @@ impl Writer {
 
     /// Write the collected answers if, at `now`, every running owner
     /// answered the latest request or the writer waits for them no more:
-    /// whether it wrote. The state is locked to take them in and copy it,
-    /// then released before the copy is serialized and written.
+    /// whether it wrote. The port's device counters are read once for the
+    /// write, with the state unlocked, into every answer's rx_nombuf and
+    /// rx_missed. The state is locked to take them in and copy it, then
+    /// released before the copy is serialized and written.
     fn flush(&mut self, now: u64) -> io::Result<bool> {
         let Some(&(seq, _)) = self.tokens.back() else {
             return Ok(false);
@@ -1947,16 +1964,25 @@ impl Writer {
                 return Ok(false);
             }
         }
+        let answered = self
+            .shared
+            .lock()
+            .members
+            .iter()
+            .zip(&self.collected)
+            .all(|(member, &collected)| member.state != "running" || collected == seq);
+        if !answered && !waited {
+            return Ok(false);
+        }
+        if let Some(read) = &mut self.device {
+            let device = read();
+            for (_, _, [counters, ..]) in &mut self.pending {
+                counters["rx_nombuf"] = device.rx_nombuf.into();
+                counters["rx_missed"] = device.rx_missed.into();
+            }
+        }
         let (version, value) = {
             let mut state = self.shared.lock();
-            let answered = state
-                .members
-                .iter()
-                .zip(&self.collected)
-                .all(|(member, &collected)| member.state != "running" || collected == seq);
-            if !answered && !waited {
-                return Ok(false);
-            }
             for (owner, token, [counters, refusals, shim, poll_gap]) in self.pending.drain(..) {
                 state.sync_fast_path_active(owner, &counters);
                 state.members[owner].snapshot = json!({"token": token, "counters": counters,
@@ -2390,7 +2416,7 @@ mod tests {
     /// A status of owner threads at `addresses` with its writer started on
     /// the CPUs the test may run on.
     fn started(path: PathBuf, header: Map<String, Value>, addresses: &[Ipv4Addr]) -> Status {
-        Status::new(path, header, addresses, &affinity_cpus().unwrap()).unwrap()
+        Status::new(path, header, addresses, &affinity_cpus().unwrap(), None).unwrap()
     }
 
     /// Request a snapshot of `status` with `token` as the harness does,
@@ -2909,6 +2935,73 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// The writer reads the port's device counters once per write of
+    /// answers, never for a step that writes none, and puts its rx_nombuf
+    /// and rx_missed into every answer the write holds; each owner keeps its
+    /// own tx_nombuf.
+    #[test]
+    fn every_write_reads_the_ports_shortages_once_for_all_its_answers() {
+        let path = std::env::temp_dir().join(format!(
+            "ntcp-mux-status-device-{}.json",
+            std::process::id()
+        ));
+        let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let read =
+            || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+        let shortages = |owner: usize| -> [Value; 3] {
+            let counters = &read()["members"][owner]["snapshot"]["counters"];
+            ["rx_nombuf", "rx_missed", "tx_nombuf"].map(|name| counters[name].clone())
+        };
+        let (status, mut writer) =
+            Status::unstarted(path.clone(), Map::new(), &[address, address, address]).unwrap();
+        let reads = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&reads);
+        writer.device = Some(Box::new(move || {
+            let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            ntcp_io::DeviceCounters {
+                rx_nombuf: 100 * n,
+                rx_missed: 1000 * n,
+                tx_nombuf: 7,
+            }
+        }));
+        let mut answerers: Vec<Answerer> = (0..3).map(|i| status.answerer(i).unwrap()).collect();
+        for owner in 0..3 {
+            run(&status, owner);
+        }
+        // The owner's answer has the stack's counters: the port's at 0.
+        let answer = |answerer: &mut Answerer, n: u64| {
+            let seq = answerer.due().unwrap();
+            assert!(answerer.answer(seq, |raw| raw.counters.tx_nombuf = n));
+        };
+        std::fs::write(status.request_path(), "t").unwrap();
+        assert!(!writer.step(true, 0).unwrap());
+        answer(&mut answerers[0], 10);
+        answer(&mut answerers[1], 11);
+        assert!(!writer.step(false, 0).unwrap());
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        answer(&mut answerers[2], 12);
+        assert!(writer.step(false, 0).unwrap());
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        for (owner, own) in [(0, 10), (1, 11), (2, 12)] {
+            assert_eq!(shortages(owner), [json!(100), json!(1000), json!(own)]);
+        }
+        // A straggler's write after the wait's: a read each.
+        std::fs::write(status.request_path(), "u").unwrap();
+        assert!(!writer.step(true, 0).unwrap());
+        answer(&mut answerers[0], 20);
+        answer(&mut answerers[1], 21);
+        assert!(writer.step(false, ANSWER_WAIT_NS).unwrap());
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        answer(&mut answerers[2], 22);
+        assert!(writer.step(false, ANSWER_WAIT_NS).unwrap());
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        assert_eq!(shortages(0), [json!(200), json!(2000), json!(20)]);
+        assert_eq!(shortages(1), [json!(200), json!(2000), json!(21)]);
+        assert_eq!(shortages(2), [json!(300), json!(3000), json!(22)]);
+        std::fs::remove_file(status.request_path()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn an_answer_as_the_writer_stops_waiting_is_written_though_it_signalled_nothing() {
         let path = std::env::temp_dir().join(format!(
@@ -3307,6 +3400,9 @@ mod tests {
             }
             fn counters(&self) -> ntcp_native::Counters {
                 ntcp_native::Counters::default()
+            }
+            fn stack_counters(&self) -> ntcp_native::Counters {
+                unimplemented!()
             }
             fn icmp_counters(&self) -> ntcp_native::IcmpOutputCounters {
                 ntcp_native::IcmpOutputCounters::default()
