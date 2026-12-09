@@ -920,20 +920,97 @@ pub fn tsc_hz() -> u64 {
 /// call or a lingering close) to the start of its next, in TSC cycles, over
 /// the owner's whole run whatever its connections: its first service has no
 /// gap. A service reads the TSC once; the rest is a few additions, a
-/// leading-zero count and a compare.
+/// leading-zero count and a compare. The owner's copies of its counts for a
+/// snapshot (`Owner::answer`) are taken out of the gap they fall in and
+/// counted apart (`copied`).
 pub struct PollGap {
-    /// The TSC at the last service's start; none before the first.
+    /// The TSC at the last service's start, moved on by the snapshot
+    /// copies since; none before the first.
     last: Option<u64>,
     /// The gaps by residence::bucket of their cycles, their count and their
     /// sum, each only growing.
     buckets: [u64; crate::residence::BUCKETS],
     count: u64,
     sum: u64,
-    /// The longest gap since the last read (`take`), and `count` then.
+    /// The longest gap since the last read (`read`), and `count` then.
     max_since_read: u64,
     count_at_read: u64,
+    /// The snapshot copies' count and cycles, each only growing, the
+    /// longest since the last read and `copies` then.
+    copies: u64,
+    copy_sum: u64,
+    copy_max_since_read: u64,
+    copies_at_read: u64,
     /// tsc_hz(), with which the gaps are read.
     tsc_hz: u64,
+}
+
+/// What a read of a PollGap (`PollGap::read`) found: plain data, which
+/// `value` names as the status file does (status.rs "poll_gap").
+#[derive(Clone, Copy)]
+pub struct PollGapRead {
+    buckets: [u64; crate::residence::BUCKETS],
+    count: u64,
+    sum: u64,
+    max_since_read: Option<u64>,
+    copies: u64,
+    copy_sum: u64,
+    copy_max_since_read: Option<u64>,
+    tsc_hz: u64,
+}
+
+impl Default for PollGapRead {
+    fn default() -> Self {
+        Self {
+            buckets: [0; crate::residence::BUCKETS],
+            count: 0,
+            sum: 0,
+            max_since_read: None,
+            copies: 0,
+            copy_sum: 0,
+            copy_max_since_read: None,
+            tsc_hz: 0,
+        }
+    }
+}
+
+impl PollGapRead {
+    /// A read of `count` gaps, for tests.
+    #[cfg(test)]
+    pub fn counted(count: u64) -> Self {
+        Self {
+            count,
+            ..Self::default()
+        }
+    }
+
+    /// The gaps as the status file names them (status.rs "poll_gap").
+    pub fn value(&self) -> serde_json::Value {
+        let buckets: serde_json::Map<String, serde_json::Value> = self
+            .buckets
+            .iter()
+            .enumerate()
+            .filter(|&(_, &count)| count != 0)
+            .map(|(index, &count)| {
+                (
+                    crate::residence::lower_bound(index).to_string(),
+                    count.into(),
+                )
+            })
+            .collect();
+        serde_json::json!({
+            "unit": "tsc_cycles",
+            "tsc_hz": self.tsc_hz,
+            "bucket_scheme": POLL_GAP_SCHEME,
+            "count": self.count,
+            "sum": self.sum,
+            "buckets": buckets,
+            "max_since_read": self.max_since_read,
+            "snapshot_copy_count": self.copies,
+            "snapshot_copy_sum": self.copy_sum,
+            "snapshot_copy_max_since_read": self.copy_max_since_read,
+        })
+    }
 }
 
 impl PollGap {
@@ -945,6 +1022,10 @@ impl PollGap {
             sum: 0,
             max_since_read: 0,
             count_at_read: 0,
+            copies: 0,
+            copy_sum: 0,
+            copy_max_since_read: 0,
+            copies_at_read: 0,
             tsc_hz,
         }
     }
@@ -962,34 +1043,44 @@ impl PollGap {
         }
     }
 
-    /// The gaps as the status file names them (status.rs "poll_gap"), which
-    /// starts max_since_read anew: called only where the status file takes
-    /// an owner's counts (a snapshot's answer, the owner's finish).
-    pub fn take(&mut self) -> serde_json::Value {
-        let buckets: serde_json::Map<String, serde_json::Value> = self
-            .buckets
-            .iter()
-            .enumerate()
-            .filter(|&(_, &count)| count != 0)
-            .map(|(index, &count)| {
-                (
-                    crate::residence::lower_bound(index).to_string(),
-                    count.into(),
-                )
-            })
-            .collect();
-        let max_since_read = (self.count != self.count_at_read).then_some(self.max_since_read);
+    /// A snapshot copy took `cycles` (one TSC pair around it): counted,
+    /// and taken out of the gap it falls in by moving the last service's
+    /// start on by as much.
+    fn copied(&mut self, cycles: u64) {
+        if let Some(last) = &mut self.last {
+            *last = last.saturating_add(cycles);
+        }
+        self.copies += 1;
+        self.copy_sum += cycles;
+        self.copy_max_since_read = self.copy_max_since_read.max(cycles);
+    }
+
+    /// Read the gaps into `out`, which starts both maxima anew: called only
+    /// where the status file takes an owner's counts (a snapshot's copy,
+    /// the owner's finish). A copy's own cycles are counted after it read
+    /// them: a read holds the copies up to the previous read's.
+    fn read(&mut self, out: &mut PollGapRead) {
+        out.buckets = self.buckets;
+        out.count = self.count;
+        out.sum = self.sum;
+        out.max_since_read = (self.count != self.count_at_read).then_some(self.max_since_read);
+        out.copies = self.copies;
+        out.copy_sum = self.copy_sum;
+        out.copy_max_since_read =
+            (self.copies != self.copies_at_read).then_some(self.copy_max_since_read);
+        out.tsc_hz = self.tsc_hz;
         self.max_since_read = 0;
         self.count_at_read = self.count;
-        serde_json::json!({
-            "unit": "tsc_cycles",
-            "tsc_hz": self.tsc_hz,
-            "bucket_scheme": POLL_GAP_SCHEME,
-            "count": self.count,
-            "sum": self.sum,
-            "buckets": buckets,
-            "max_since_read": max_since_read,
-        })
+        self.copy_max_since_read = 0;
+        self.copies_at_read = self.copies;
+    }
+
+    /// The gaps as the status file names them (status.rs "poll_gap"), which
+    /// starts the maxima anew (`read`).
+    pub fn take(&mut self) -> serde_json::Value {
+        let mut read = PollGapRead::default();
+        self.read(&mut read);
+        read.value()
     }
 }
 
@@ -1094,18 +1185,16 @@ fn recycled<T, U>(mut vector: Vec<T>) -> Vec<U> {
 /// (status::connections), the first by descriptor.
 pub const CONNECTIONS_LISTED: usize = 64;
 
-/// `shim`'s counts as the status file names them (status::shim), with
-/// `run_ns`, the established connections of `descriptors`, whether each
-/// has TCP_NODELAY on and, for those listed, its TCP state from `net`
-/// (status::transport), and, as "residence", `probe`'s record.
-fn shim_status(
-    shim: Shim,
-    run_ns: u64,
-    net: &dyn Engine,
+/// The established connections of `descriptors` (those the application
+/// holds and that have not ended) into `out` (status::Connections): whether
+/// each has TCP_NODELAY on and, for the first CONNECTIONS_LISTED, its TCP
+/// state from `net` (status::transport). Allocates nothing past `out`'s
+/// room for CONNECTIONS_LISTED, but for an error's text.
+fn established(
     descriptors: &[Option<Descriptor>],
-    probe: Option<serde_json::Value>,
-) -> serde_json::Value {
-    let mut value = crate::status::shim(shim, run_ns);
+    net: &dyn Engine,
+    out: &mut crate::status::Connections,
+) {
     let established = descriptors.iter().filter_map(|d| match d {
         Some(Descriptor::Socket(s)) if !s.closed => match s.state {
             State::Connected(id) => Some((s.local, s.peer, s.nodelay, id)),
@@ -1116,17 +1205,27 @@ fn shim_status(
     // A listed connection is the Network's until the application closes
     // it: an error (InvalidHandle) is recorded as such, which the harness
     // judges a failure.
-    let tcp = |id: ConnId| {
-        Some(match net.transport_info(id) {
-            Ok(info) => crate::status::transport(&info),
-            Err(e) => serde_json::json!({"error": format!("{e:?}")}),
-        })
-    };
-    value["connections"] = crate::status::connections(established, CONNECTIONS_LISTED, tcp);
+    out.fill(established, CONNECTIONS_LISTED, |id| {
+        Some(net.transport_info(id).map_err(|e| format!("{e:?}")))
+    });
+}
+
+/// `shim`'s counts as the status file names them (status::shim), with
+/// `run_ns`, the established `connections`, as "residence" `probe`'s
+/// record and as "tx" a DPDK queue's TX.
+pub fn shim_value(
+    shim: Shim,
+    run_ns: u64,
+    connections: &crate::status::Connections,
+    probe: Option<serde_json::Value>,
+    tx: Option<crate::engine::TxExternal>,
+) -> serde_json::Value {
+    let mut value = crate::status::shim(shim, run_ns);
+    value["connections"] = connections.value();
     if let Some(probe) = probe {
         value["residence"] = probe;
     }
-    if let Some(tx) = net.tx_external() {
+    if let Some(tx) = tx {
         value["tx"] = crate::status::tx(&tx);
     }
     value
@@ -1200,8 +1299,9 @@ pub struct Owner {
     poll_gap: PollGap,
     /// A listener opened or closed since `take_listeners_changed`.
     listeners_changed: bool,
-    /// Snapshot requests of the status file, looked for from the drives.
-    watch: Option<crate::status::Watch>,
+    /// The owner's end of the status file's snapshots (status.rs
+    /// Answerer): a new request is one relaxed load in each drive.
+    answerer: Option<crate::status::Answerer>,
     /// The residence diagnostic's (set_probe).
     probe: Option<Box<dyn Probe>>,
     /// A unit test's clock in place of CLOCK_MONOTONIC.
@@ -1226,7 +1326,7 @@ impl Owner {
         net: Box<dyn Engine>,
         now: u64,
         wake: Option<OwnedFd>,
-        watch: Option<crate::status::Watch>,
+        answerer: Option<crate::status::Answerer>,
     ) -> Self {
         Self {
             address,
@@ -1256,7 +1356,7 @@ impl Owner {
             shim: Shim::default(),
             poll_gap: PollGap::new(tsc_hz()),
             listeners_changed: false,
-            watch,
+            answerer,
             probe: None,
             #[cfg(test)]
             clock: monotonic_ns,
@@ -1280,12 +1380,14 @@ impl Owner {
     /// The owner's shim counts as the status file names them, with
     /// `run_ns`, its thread's CPU time, and what its probe recorded.
     pub fn shim_status(&self, run_ns: u64) -> serde_json::Value {
-        shim_status(
+        let mut connections = crate::status::Connections::default();
+        established(&self.descriptors, &*self.net, &mut connections);
+        shim_value(
             self.shim(),
             run_ns,
-            &*self.net,
-            &self.descriptors,
+            &connections,
             self.probe.as_deref().map(|p| p.status()),
+            self.net.tx_external(),
         )
     }
 
@@ -1394,32 +1496,55 @@ impl Owner {
         // The drive sent what the pushes since the last left; the network's
         // next deadline, theirs included, is asked for before a sleep.
         self.push_work = false;
-        if let Some(watch) = &mut self.watch
-            && watch.due(now)
+        if let Some(answerer) = &self.answerer
+            && let Some(seq) = answerer.due()
         {
-            let (net, refusals, shim) = (&self.net, self.refusals, self.shim);
-            let (descriptors, probe) = (&self.descriptors, self.probe.as_deref_mut());
-            let poll_gap = &mut self.poll_gap;
-            let take = || {
-                (
-                    crate::status::take_counters(&**net),
-                    crate::status::refusals(refusals),
-                    shim_status(
-                        shim,
-                        thread_cpu_ns(),
-                        &**net,
-                        descriptors,
-                        probe.map(|p| p.snapshot()),
-                    ),
-                    poll_gap.take(),
-                )
-            };
-            if let Err(e) = watch.poll(now, take) {
-                crate::diagnose("counter snapshot (answering no more)", e);
-                self.watch = None;
-            }
+            self.answer(seq);
         }
         report
+    }
+
+    /// Answer snapshot request `seq` (status.rs Answerer): copy the owner's
+    /// counts as plain data into its answer, made into the status file's
+    /// values by the status writer, never here: no lock but the owner's own
+    /// slot's try_lock, no syscall, no I/O, and an allocation only for the
+    /// residence diagnostic's record or a listed connection's error. One TSC
+    /// pair times it, which PollGap takes out of the gap and counts.
+    #[cold]
+    #[inline(never)]
+    fn answer(&mut self, seq: u64) {
+        let start = tsc();
+        let Self {
+            answerer: Some(answerer),
+            net,
+            descriptors,
+            probe,
+            poll_gap,
+            refusals,
+            shim,
+            ..
+        } = self
+        else {
+            unreachable!("answer() follows a due answerer")
+        };
+        answerer.answer(seq, |raw| {
+            let net = &**net;
+            raw.counters = net.counters();
+            raw.icmp = net.icmp_counters();
+            raw.rx_poll_window = net.take_rx_poll_window();
+            raw.fast_path = crate::status::FastPath {
+                supported: net.fast_path_supported(),
+                active_flows: net.fast_path_active_flows(),
+                stats: net.fast_path_stats(),
+            };
+            raw.refusals = *refusals;
+            raw.shim = *shim;
+            established(descriptors, net, &mut raw.connections);
+            raw.tx = net.tx_external();
+            raw.probe = probe.as_deref_mut().map(|p| p.snapshot());
+            poll_gap.read(&mut raw.poll_gap);
+        });
+        poll_gap.copied(tsc().saturating_sub(start));
     }
 
     /// Drive with the flush budget until the pending output is out or the
@@ -1569,7 +1694,7 @@ impl Owner {
         // (DriveReport::events_pending, the state of its queues, so the last
         // drive's tells the earlier drives' events too): with nothing pending
         // a drain made before any other call on the Network hands out
-        // nothing. Between the drives and here only the snapshot watch's counters() (a read) runs,
+        // nothing. Between the drives and here only a snapshot answer's counters() (a read) runs,
         // and the probe: the residence diagnostic drains timestamps, which can
         // queue events, so with a probe the drain always runs. A drive that
         // failed reports nothing: its events (NetworkStopped among them) are
@@ -3527,19 +3652,11 @@ mod tests {
     fn snapshot_tokens_close_rx_poll_windows() {
         let (mut owner, drives) = busy(1, &[]);
         let path = std::env::temp_dir().join(format!("ntcp-rx-window-{}.json", std::process::id()));
-        let status = std::sync::Arc::new(
-            status::Status::new(path.clone(), Default::default(), &[Ipv4Addr::LOCALHOST]).unwrap(),
-        );
+        let (status, mut writer) =
+            status::Status::unstarted(path.clone(), Default::default(), &[Ipv4Addr::LOCALHOST])
+                .unwrap();
         let request = status.request_path();
-        TEST_CLOCK.with(|clock| clock.set(owner.last_tick));
-        owner.clock = || {
-            TEST_CLOCK.with(|clock| {
-                let now = clock.get() + status::SNAPSHOT_POLL_NS;
-                clock.set(now);
-                now
-            })
-        };
-        owner.watch = Some(status::Watch::new(status, 0).unwrap());
+        owner.answerer = Some(status.answerer(0).unwrap());
         let window = |gap, full| ntcp_io::RxPollWindow {
             max_gap_ns: gap,
             full_bursts: full,
@@ -3550,7 +3667,9 @@ mod tests {
         ] {
             drives.borrow_mut().poll_window = Some(sample);
             std::fs::write(&request, token).unwrap();
+            writer.step(true, 0).unwrap();
             owner.sync().unwrap();
+            assert!(writer.step(false, 0).unwrap());
             assert!(drives.borrow().poll_window.is_none());
             let value: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -3635,7 +3754,9 @@ mod tests {
             gaps.take(),
             serde_json::json!({"unit": "tsc_cycles", "tsc_hz": 3_000_000_000_u64,
                                "bucket_scheme": POLL_GAP_SCHEME, "count": 0, "sum": 0,
-                               "buckets": {}, "max_since_read": null})
+                               "buckets": {}, "max_since_read": null,
+                               "snapshot_copy_count": 0, "snapshot_copy_sum": 0,
+                               "snapshot_copy_max_since_read": null})
         );
         // Warm-up, then a second idle: the window's start.
         serve(&mut gaps, 100, 1000);
@@ -3686,22 +3807,75 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_copy_is_taken_out_of_its_gap_and_counted_apart() {
+        let mut gaps = PollGap::new(3_000_000_000);
+        // A copy before the first service moves no clock; it is counted.
+        gaps.copied(40);
+        gaps.record(1_000);
+        // A copy of 300 cycles in a gap of 1000: a gap of 700.
+        gaps.copied(300);
+        gaps.record(2_000);
+        let read = gaps.take();
+        assert_eq!(
+            (
+                &read["count"],
+                &read["sum"],
+                &read["max_since_read"],
+                &read["buckets"]
+            ),
+            (
+                &1.into(),
+                &700.into(),
+                &700.into(),
+                &serde_json::json!({"640": 1})
+            )
+        );
+        assert_eq!(
+            (
+                &read["snapshot_copy_count"],
+                &read["snapshot_copy_sum"],
+                &read["snapshot_copy_max_since_read"]
+            ),
+            (&2.into(), &340.into(), &300.into())
+        );
+        // No copy since the read: its max is null, the counts stay.
+        let idle = gaps.take();
+        assert_eq!(
+            (
+                &idle["snapshot_copy_count"],
+                &idle["snapshot_copy_sum"],
+                &idle["snapshot_copy_max_since_read"]
+            ),
+            (&2.into(), &340.into(), &serde_json::Value::Null)
+        );
+        // Two copies in one gap of 1000: a gap of 870, the max the longer.
+        gaps.copied(50);
+        gaps.copied(80);
+        gaps.record(3_000);
+        let next = gaps.take();
+        assert_eq!(
+            (&next["count"], &next["sum"], &next["max_since_read"]),
+            (&2.into(), &1570.into(), &870.into())
+        );
+        assert_eq!(
+            (
+                &next["snapshot_copy_count"],
+                &next["snapshot_copy_sum"],
+                &next["snapshot_copy_max_since_read"]
+            ),
+            (&4.into(), &470.into(), &80.into())
+        );
+    }
+
+    #[test]
     fn every_service_after_the_first_counts_a_poll_gap_and_each_answer_reads_its_max() {
         let (mut owner, _drives) = busy(1, &[]);
         let path = std::env::temp_dir().join(format!("ntcp-poll-gap-{}.json", std::process::id()));
-        let status = std::sync::Arc::new(
-            status::Status::new(path.clone(), Default::default(), &[Ipv4Addr::LOCALHOST]).unwrap(),
-        );
+        let (status, mut writer) =
+            status::Status::unstarted(path.clone(), Default::default(), &[Ipv4Addr::LOCALHOST])
+                .unwrap();
         let request = status.request_path();
-        TEST_CLOCK.with(|clock| clock.set(owner.last_tick));
-        owner.clock = || {
-            TEST_CLOCK.with(|clock| {
-                let now = clock.get() + status::SNAPSHOT_POLL_NS;
-                clock.set(now);
-                now
-            })
-        };
-        owner.watch = Some(status::Watch::new(status, 0).unwrap());
+        owner.answerer = Some(status.answerer(0).unwrap());
         let snapshot = |token: &str| {
             let value: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -3712,7 +3886,9 @@ mod tests {
         // Each sync is one service, its drive answering a new token after
         // the service's TSC read: the first answer sees no gap.
         std::fs::write(&request, "start").unwrap();
+        writer.step(true, 0).unwrap();
         owner.sync().unwrap();
+        assert!(writer.step(false, 0).unwrap());
         let start = snapshot("start");
         let mut keys: Vec<&str> = start
             .as_object()
@@ -3728,6 +3904,9 @@ mod tests {
                 "buckets",
                 "count",
                 "max_since_read",
+                "snapshot_copy_count",
+                "snapshot_copy_max_since_read",
+                "snapshot_copy_sum",
                 "sum",
                 "tsc_hz",
                 "unit"
@@ -3737,10 +3916,21 @@ mod tests {
             (&start["count"], &start["max_since_read"], &start["tsc_hz"]),
             (&0.into(), &serde_json::Value::Null, &tsc_hz().into())
         );
+        // No copy before the first answer's own.
+        assert_eq!(
+            (
+                &start["snapshot_copy_count"],
+                &start["snapshot_copy_sum"],
+                &start["snapshot_copy_max_since_read"]
+            ),
+            (&0.into(), &0.into(), &serde_json::Value::Null)
+        );
         owner.sync().unwrap();
         owner.sync().unwrap();
         std::fs::write(&request, "end").unwrap();
+        writer.step(true, 0).unwrap();
         owner.sync().unwrap();
+        assert!(writer.step(false, 0).unwrap());
         let end = snapshot("end");
         assert_eq!(end["count"], 3);
         let buckets = end["buckets"].as_object().unwrap();
@@ -3750,11 +3940,25 @@ mod tests {
         );
         let max = end["max_since_read"].as_u64().unwrap();
         assert!(end["sum"].as_u64().unwrap() >= max);
-        // The finish reads it too: no service since the answer.
+        // The end's read holds the start's copy, whose cycles are its whole
+        // sum and its max since the start's read.
+        assert_eq!(end["snapshot_copy_count"], 1);
+        assert_eq!(
+            end["snapshot_copy_sum"],
+            end["snapshot_copy_max_since_read"]
+        );
+        // The finish reads it too: no service since the answer, and the
+        // end's copy since its read.
         let finish = owner.take_poll_gap();
         assert_eq!(
             (&finish["count"], &finish["max_since_read"]),
             (&3.into(), &serde_json::Value::Null)
+        );
+        assert_eq!(finish["snapshot_copy_count"], 2);
+        assert_eq!(
+            finish["snapshot_copy_sum"].as_u64().unwrap(),
+            end["snapshot_copy_sum"].as_u64().unwrap()
+                + finish["snapshot_copy_max_since_read"].as_u64().unwrap()
         );
         std::fs::remove_file(request).unwrap();
         std::fs::remove_file(path).unwrap();

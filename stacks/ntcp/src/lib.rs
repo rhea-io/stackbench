@@ -616,6 +616,13 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
         )
     })?;
     let config = Config::parse(&text).map_err(|e| (libc::EINVAL, format!("{path}: {e}")))?;
+    // Before EAL pins this thread to its main lcore.
+    let initial = status::affinity_cpus().map_err(|e| {
+        (
+            e.raw_os_error().unwrap_or(libc::EIO),
+            format!("sched_getaffinity: {e}"),
+        )
+    })?;
     let memory = Memory::of(&config)?;
     let buffer = GroupMemory::of(memory.bytes);
     let limits = BufferLimits::of(&config)?;
@@ -713,6 +720,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
                 Some(mbufs),
                 Some(eal_args),
                 Some(driver),
+                &initial,
             )?;
             global
         }
@@ -748,12 +756,42 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
             None,
             None,
             None,
+            &initial,
         )?;
     }
     Ok(global)
 }
 
-/// The status file of `config`, if it names one, written at once; `mbufs`
+/// The CPUs of the status writer (status.rs Writer, config.rs
+/// "housekeeping_cpus"): the configuration's "housekeeping_cpus", else
+/// `initial`, those ntcp_mux_init's caller could run on as it began, less
+/// every owner's CPU ("cpus"); refused if that leaves none, as the writer
+/// must not run on an owner's CPU.
+fn housekeeping_cpus(config: &Config, initial: &[usize]) -> Result<Vec<usize>, (i32, String)> {
+    if let Some(cpus) = &config.housekeeping_cpus {
+        return Ok(cpus.clone());
+    }
+    let owners = config.cpus.as_deref().unwrap_or_default();
+    let cpus: Vec<usize> = initial
+        .iter()
+        .copied()
+        .filter(|cpu| !owners.contains(cpu))
+        .collect();
+    if cpus.is_empty() {
+        return Err((
+            libc::EINVAL,
+            format!(
+                "no CPU for the status writer: the caller of ntcp_mux_init may run on CPUs \
+                 {initial:?}, every one an owner's (\"cpus\"); name the writer's in \
+                 \"housekeeping_cpus\""
+            ),
+        ));
+    }
+    Ok(cpus)
+}
+
+/// The status file of `config`, if it names one, written at once, and its
+/// writer on housekeeping_cpus() of `initial`; `mbufs`
 /// is the mbufs of each port queue's pool, `eal_args` the arguments EAL was
 /// initialized with and `driver` the port's ethdev driver, all None without
 /// a port.
@@ -769,10 +807,12 @@ fn status(
     mbufs: Option<u32>,
     eal_args: Option<Vec<String>>,
     driver: Option<String>,
+    initial: &[usize],
 ) -> Result<Option<Arc<Status>>, (i32, String)> {
     let Some(path) = &config.status else {
         return Ok(None);
     };
+    let housekeeping = housekeeping_cpus(config, initial)?;
     let mut header = Map::new();
     header.insert("address".into(), config.address.to_string().into());
     header.insert("owners".into(), config.owners.into());
@@ -826,7 +866,7 @@ fn status(
     let addresses: Vec<_> = (0..config.threads())
         .map(|i| config.address_of(i))
         .collect();
-    Status::new(path.clone(), header, &addresses)
+    Status::new(path.clone(), header, &addresses, &housekeeping)
         .map(|status| Some(Arc::new(status)))
         .map_err(|e| {
             (
@@ -1042,15 +1082,15 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
             Some(poll)
         }
     };
-    let watch = global
+    let answerer = global
         .status
         .as_ref()
-        .map(|status| status::Watch::new(Arc::clone(status), index))
+        .map(|status| status.answerer(index))
         .transpose()
         .map_err(|e| {
             (
                 e.raw_os_error().unwrap_or(libc::EIO),
-                format!("snapshot watch of owner {index}: {e}"),
+                format!("snapshot answerer of owner {index}: {e}"),
             )
         })?;
     #[cfg(feature = "dpdk")]
@@ -1069,7 +1109,7 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
         net,
         now,
         wake,
-        watch,
+        answerer,
     );
     #[cfg(feature = "dpdk")]
     if let Some(probe) = probe {
@@ -1827,6 +1867,24 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn the_status_writer_runs_on_the_housekeeping_cpus_or_the_callers_less_the_owners() {
+        const BASE: &str = r#"{"io": "loopback-pair", "address": "198.18.0.1", "owners": 1,
+            "peer": "198.18.0.2", "prefix_len": 24, "mtu": 1500, "max_connections": 8"#;
+        let config = |extra: &str| Config::parse(&format!("{BASE}{extra}}}")).unwrap();
+        // Named: exactly those, whatever the caller's.
+        let named = config(r#", "cpus": [3, 4], "housekeeping_cpus": [0]"#);
+        assert_eq!(housekeeping_cpus(&named, &[3, 4]), Ok(vec![0]));
+        // Not named: the caller's less the owners'.
+        let pinned = config(r#", "cpus": [3, 4]"#);
+        assert_eq!(housekeeping_cpus(&pinned, &[0, 3, 4, 5]), Ok(vec![0, 5]));
+        assert_eq!(housekeeping_cpus(&config(""), &[3, 4]), Ok(vec![3, 4]));
+        // The caller runs on the owners' CPUs alone: refused, naming the key.
+        let (errno, why) = housekeeping_cpus(&pinned, &[3, 4]).unwrap_err();
+        assert_eq!(errno, libc::EINVAL);
+        assert!(why.contains("\"housekeeping_cpus\""), "{why}");
     }
 
     #[test]

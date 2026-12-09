@@ -1,7 +1,8 @@
 //! The status file ("status" in the configuration): the stack's state for
 //! whoever runs it, one JSON object rewritten whole (a temporary file
 //! renamed over it) at ntcp_mux_init and whenever an owner starts, changes
-//! the ports it listens on or finishes:
+//! the ports it listens on or finishes (by that owner's thread), and when
+//! the status writer writes snapshot answers (below):
 //!
 //! {"schema": "ntcp-mux-status-v3", "address": "198.18.0.1", "owners": 2,
 //!  "threads": 2, "steering": {"mode": "rss", ...},
@@ -77,7 +78,10 @@
 //!               "poll_gap": null | {"unit": "tsc_cycles", "tsc_hz": 2100000000,
 //!                                   "bucket_scheme": "...", "count": 0,
 //!                                   "sum": 0, "buckets": {"<lower bound>": 0},
-//!                                   "max_since_read": null | 0},
+//!                                   "max_since_read": null | 0,
+//!                                   "snapshot_copy_count": 0,
+//!                                   "snapshot_copy_sum": 0,
+//!                                   "snapshot_copy_max_since_read": null | 0},
 //!               "snapshot": null | {"token": "...", "counters": {...},
 //!                                   "refusals": {...}, "shim": {...},
 //!                                   "poll_gap": {...}}},
@@ -186,8 +190,14 @@
 //! bytes they asked to write (powers of two, "0" and "1048576+" at the
 //! ends) and by their non-empty slices;
 //! "run_ns" is the owner thread's CPU time when the counts were
-//! taken (CLOCK_THREAD_CPUTIME_ID, read then only), so that its growth
-//! less spin_ns's is the owner's work on a busy-polled backend.
+//! taken, so that its growth less spin_ns's is the owner's work on a
+//! busy-polled backend: at the finish CLOCK_THREAD_CPUTIME_ID, read then by
+//! the owner; in a snapshot the owner thread's CPU clock
+//! (pthread_getcpuclockid) read by the status writer as it collects the
+//! answer, not by the owner, so it also holds the owner's run from its copy
+//! to that collection (the writer is woken by the answer, or collects it at
+//! the end of its wait, ANSWER_WAIT_NS), and if the owner ended between,
+//! its CPU time as it ended.
 //! "connections" is the owner's established connections when the counts
 //! were taken (those the application holds and that have not ended): "open"
 //! of them, "nagle" of those with TCP_NODELAY off, and "listed", the first
@@ -223,7 +233,16 @@
 //! owner's first, over its whole run whatever its connections (setup,
 //! warm-up and the sleeps of a backend with a descriptor included), one per
 //! pass of epoll_wait's loop, per sync and per step of a blocking call or a
-//! lingering close. A service reads the TSC once, nothing else; "unit" is
+//! lingering close. The owner's copies of its counts for snapshot answers
+//! are taken out of the gap they fall in (each timed by one TSC pair, the
+//! gap's clock moved on by its cycles) and counted apart:
+//! "snapshot_copy_count" (the copies; one per answer, and another for each
+//! retry of an answer whose slot the writer held) and "snapshot_copy_sum"
+//! (their cycles) only grow, "snapshot_copy_max_since_read" is the longest
+//! copy since the previous read, null if none. A copy reads the poll gap
+//! before it ends, so a read holds the copies up to the previous read's: a
+//! snapshot's answer the previous answer's copy, the finish the last
+//! answer's. A service reads the TSC once, nothing else; "unit" is
 //! "tsc_cycles" and "tsc_hz" the TSC's cycles per second, measured once per
 //! process against CLOCK_MONOTONIC over 10 ms when the first owner was made
 //! (cycles / tsc_hz = seconds). "count" (the gaps), "sum" (their cycles) and
@@ -242,7 +261,7 @@
 //! cycles, exact, since the owner's previous snapshot answer (or its start),
 //! null if there was none: it starts anew at each answer and at the finish,
 //! the only reads of it, so a snapshot series shows each interval's worst
-//! gap.
+//! gap, snapshot copies left out.
 //!
 //! "socket_buffers" is how SO_SNDBUF and SO_RCVBUF are taken (owner.rs
 //! SocketBuffers): Linux's net.core.rmem_max and wmem_max, which a request
@@ -427,28 +446,69 @@
 //!
 //! Snapshots. Whoever runs the stack can ask every owner thread for its
 //! counters while all of them still run, before any stops: it writes a
-//! token to "<status>.snapshot" (renamed over it whole). Each owner looks
-//! for it from its drives at most every SNAPSHOT_POLL_NS and answers a
-//! token it has not answered with its "snapshot": the token, its counters,
-//! refusals, shim counts and poll gap at that moment. An owner that cannot answer says so on
-//! stderr once and answers no more. Each owner watches the status file's
-//! directory with inotify for the request file being renamed into place or
-//! closed after a write (IN_MOVED_TO, IN_CLOSE_WRITE): a look is one
-//! nonblocking read of its inotify descriptor, and the request file is read
-//! only at the first look and after such an event of it (or a queue
-//! overflow), not at every look.
+//! token to "<status>.snapshot" (renamed over it whole). Each owner answers
+//! a token it has not answered with its "snapshot": the token, its counters,
+//! refusals, shim counts and poll gap at that moment.
+//!
+//! The owners do no more of it than copy their counts: the status writer,
+//! one thread per process started with the status file, does the rest. It
+//! watches the status file's directory with inotify for the request file
+//! being renamed into place or closed after a write (IN_MOVED_TO,
+//! IN_CLOSE_WRITE), reading the request file only at its first look and
+//! after such an event of it (or a queue overflow), and blocks in poll(2)
+//! between them: it never spins. A token not the latest request's is a new
+//! request: the writer numbers it and stores the number in an atomic every
+//! owner loads, relaxed, in each drive (Answerer::due), and closes the
+//! request file after that (an IN_CLOSE_NOWRITE of it tells a watcher the
+//! owners can see the request). An owner that finds a number it has not
+//! answered copies its counts as plain data (Raw: ntcp's counters and
+//! fast-path stats, its refusals, shim counts, connections, TX and poll gap)
+//! into an answer of its own and swaps it into its slot, a mutex it only
+//! try_locks and the writer holds only for its own swap: no shared lock, no
+//! I/O, no JSON (owner.rs Owner::answer; a slot the writer holds is tried
+//! again at the next drive). The answer that leaves no owner that was
+//! running at the request unanswered, and every answer after the writer
+//! wrote that request's answers, signals the writer's eventfd (one
+//! write(2)); the others make no syscall. The writer collects the answers,
+//! makes them into the status file's values and writes them once every
+//! running owner answered, or ANSWER_WAIT_NS after the request with the
+//! answers it has, then each later answer as it comes: an owner that is
+//! waiting or finished holds no answer up, as a reader waits for the
+//! owners' tokens itself. The writer takes the state's lock to put the
+//! answers in and copy the state, and releases it before it serializes and
+//! writes it; an owner's start, change of listeners and finish write the
+//! file from the owner's thread the same way, and of two writes that end
+//! out of order the earlier state is not renamed over the later. A writer
+//! that cannot answer says so on stderr once and answers no more.
+//!
+//! The writer runs on the configuration's "housekeeping_cpus", else on the
+//! CPUs the thread that called ntcp_mux_init could run on as it began, less
+//! every owner's CPU (lib.rs housekeeping_cpus; none left fails
+//! ntcp_mux_init): it pins itself to exactly them as it starts, which it
+//! tells on stderr, and a pin the kernel refuses (a cpuset cgroup that
+//! forbids them) fails ntcp_mux_init with the errno, so that the writer
+//! never runs on an owner's CPU.
 
 use serde_json::{Map, Value, json};
+use std::collections::VecDeque;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 pub const SCHEMA: &str = "ntcp-mux-status-v3";
 
-/// How often an owner looks for a snapshot request: one nonblocking read of
-/// its inotify descriptor, at most every 10 ms of its drives.
-pub const SNAPSHOT_POLL_NS: u64 = 10_000_000;
+/// How long the status writer waits for every running owner to answer a
+/// snapshot request before it writes the answers it has; each answer after
+/// is written as it comes. An owner inside a call drives at least every
+/// 10 ms (owner.rs MAX_IDLE_NS).
+pub const ANSWER_WAIT_NS: u64 = 20_000_000;
+
+/// The requests the writer keeps the tokens of: an answer names its
+/// request by number, at most a few behind the latest.
+const TOKENS_KEPT: usize = 16;
 
 struct Member {
     address: Ipv4Addr,
@@ -475,89 +535,371 @@ struct Member {
 struct State {
     header: Map<String, Value>,
     members: Vec<Member>,
+    /// The writes made of it so far, numbered as made: a write is renamed
+    /// over the status file only if no later one was (Shared::publish).
+    version: u64,
 }
 
-pub struct Status {
+impl State {
+    /// The status file's whole value.
+    fn value(&self) -> Value {
+        let members: Vec<Value> = self
+            .members
+            .iter()
+            .enumerate()
+            .map(|(owner, m)| {
+                json!({
+                    "owner": owner,
+                    "address": m.address.to_string(),
+                    "state": m.state,
+                    "max_buffer_bytes": m.max_buffer_bytes,
+                    "buffer_floor": m.buffer_floor,
+                    "buffers": m.buffers,
+                    "tcp_segmentation": m.tcp_segmentation,
+                    "rx_frame_budget": m.rx_frame_budget,
+                    "listening": m.listening,
+                    "backlogs": m.backlogs,
+                    "counters": m.counters,
+                    "refusals": m.refusals,
+                    "shim": m.shim,
+                    "poll_gap": m.poll_gap,
+                    "snapshot": m.snapshot,
+                })
+            })
+            .collect();
+        let mut value = Map::new();
+        value.insert("schema".into(), SCHEMA.into());
+        value.extend(self.header.clone());
+        value.insert("members".into(), members.into());
+        Value::Object(value)
+    }
+
+    /// Take `owner`'s "active" from its latest `counters` into the
+    /// header's "fast_path".
+    fn sync_fast_path_active(&mut self, owner: usize, counters: &Value) {
+        if let Some(active) = counters["fast_path"]["active"].as_bool() {
+            self.members[owner].fast_path_active = active;
+            if let Some(Value::Object(header_fast_path)) = self.header.get_mut("fast_path") {
+                let any_active = self.members.iter().any(|m| m.fast_path_active);
+                header_fast_path.insert("active".into(), any_active.into());
+            }
+        }
+    }
+}
+
+/// What the owners and the status writer share.
+struct Shared {
     path: PathBuf,
     state: Mutex<State>,
+    /// The version (State::version) of the last write renamed over the
+    /// status file.
+    renamed: Mutex<u64>,
+    /// The latest snapshot request's number, 0 for none: each owner's
+    /// drive loads it (Answerer::due).
+    requested: AtomicU64,
+    /// The running owners that had not answered the latest request when
+    /// the writer made it, less the answers since: the answer that brings
+    /// it to 0 wakes the writer.
+    outstanding: AtomicI64,
+    /// The writer wrote the latest request's answers, or stopped waiting
+    /// for all of them: every answer after wakes it.
+    late: AtomicBool,
+    /// The eventfd an answer wakes the writer with.
+    wake: OwnedFd,
+    slots: Vec<Slot>,
+    #[cfg(test)]
+    hooks: tests::Hooks,
+}
+
+/// The CPU clock of a slot whose owner never started.
+const NO_CLOCK: i64 = i64::MIN;
+/// The CPU time of a slot whose owner has not ended.
+const NO_TIME: u64 = u64::MAX;
+
+/// An owner's answer as the writer collects it.
+struct Slot {
+    /// The owner's latest answer: the owner only try_locks it, to swap its
+    /// filled answer in; the writer locks it to swap a spare in. Neither
+    /// holds it for more than the swap of two pointers.
+    raw: Mutex<Box<Raw>>,
+    /// The request the answer in `raw` answers, 0 for none.
+    answered: AtomicU64,
+    /// The owner thread's CPU clock (pthread_getcpuclockid), NO_CLOCK before
+    /// the owner started.
+    clock: AtomicI64,
+    /// The owner thread's CPU time when its answerer went (the owner ended),
+    /// NO_TIME before.
+    end_cpu_ns: AtomicU64,
+}
+
+impl Slot {
+    /// The owner thread's CPU time now, or when the owner ended.
+    fn cpu_ns(&self) -> io::Result<u64> {
+        let end = self.end_cpu_ns.load(Ordering::SeqCst);
+        if end != NO_TIME {
+            return Ok(end);
+        }
+        let clock = self.clock.load(Ordering::SeqCst);
+        if clock == NO_CLOCK {
+            return Err(io::Error::other("an answer of an owner with no CPU clock"));
+        }
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: a valid timespec to write.
+        if unsafe { libc::clock_gettime(clock as libc::clockid_t, &mut ts) } == 0 {
+            return Ok(ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64);
+        }
+        let e = io::Error::last_os_error();
+        // The thread ended since the first look: its answerer recorded it.
+        match self.end_cpu_ns.load(Ordering::SeqCst) {
+            NO_TIME => Err(io::Error::new(
+                e.kind(),
+                format!("an owner thread's CPU clock: {e}"),
+            )),
+            end => Ok(end),
+        }
+    }
+}
+
+/// An eventfd, nonblocking.
+fn eventfd() -> io::Result<OwnedFd> {
+    // SAFETY: no pointers.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a descriptor eventfd just returned, owned here alone.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Signal eventfd `fd` once.
+fn signal(fd: &OwnedFd) {
+    let one = 1u64;
+    // SAFETY: writes the 8 bytes of `one`. It fails only past u64::MAX - 1
+    // signals unread.
+    unsafe { libc::write(fd.as_raw_fd(), (&raw const one).cast(), 8) };
+}
+
+/// Take eventfd `fd`'s signals.
+fn drain(fd: &OwnedFd) {
+    let mut count = 0u64;
+    // SAFETY: reads 8 bytes into `count`; EAGAIN when there are none.
+    unsafe { libc::read(fd.as_raw_fd(), (&raw mut count).cast(), 8) };
+}
+
+/// The CPUs the calling thread may run on.
+pub fn affinity_cpus() -> io::Result<Vec<usize>> {
+    // SAFETY: an all-zero cpu_set_t is the empty set.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: writes size_of::<cpu_set_t>() bytes of `set`; 0 is this thread.
+    if unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut set) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((0..libc::CPU_SETSIZE as usize)
+        // SAFETY: cpu < CPU_SETSIZE.
+        .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &set) })
+        .collect())
+}
+
+/// Pin the calling thread to exactly `cpus`; the CPUs it may run on then.
+fn pin(cpus: &[usize]) -> io::Result<Vec<usize>> {
+    // SAFETY: an all-zero cpu_set_t is the empty set.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    for &cpu in cpus {
+        if cpu >= libc::CPU_SETSIZE as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("CPU {cpu} is past CPU_SETSIZE"),
+            ));
+        }
+        // SAFETY: cpu < CPU_SETSIZE.
+        unsafe { libc::CPU_SET(cpu, &mut set) };
+    }
+    // SAFETY: reads size_of::<cpu_set_t>() bytes of `set`; 0 is this thread.
+    if unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    affinity_cpus()
+}
+
+/// `path` with `suffix` appended.
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut path = path.as_os_str().to_owned();
+    path.push(suffix);
+    path.into()
+}
+
+impl Shared {
+    /// Write `value`, the state at `version`, to `temporary` and rename it
+    /// over the status file unless a later version was: a write of each
+    /// caller may end in either order. Only the rename is under a lock.
+    fn publish(&self, version: u64, value: &Value, temporary: &Path) -> io::Result<()> {
+        let mut text = serde_json::to_string_pretty(value).map_err(io::Error::other)?;
+        text.push('\n');
+        std::fs::write(temporary, text)?;
+        let mut renamed = self.renamed.lock().unwrap_or_else(|e| e.into_inner());
+        if version > *renamed {
+            std::fs::rename(temporary, &self.path)?;
+            *renamed = version;
+            Ok(())
+        } else {
+            std::fs::remove_file(temporary)
+        }
+    }
+
+    /// Change the state and write it at once, from the calling thread: an
+    /// owner's start, change of listeners and finish. The lock is held for
+    /// the change and the copy of the state, not for the write.
+    fn update(&self, change: impl FnOnce(&mut State)) -> io::Result<()> {
+        let (version, value) = {
+            let mut state = self.lock();
+            change(&mut state);
+            state.version += 1;
+            (state.version, state.value())
+        };
+        // SAFETY: no pointers.
+        let thread = unsafe { libc::gettid() };
+        self.publish(
+            version,
+            &value,
+            &suffixed(&self.path, &format!(".{thread}.tmp")),
+        )
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The status file and its writer thread.
+pub struct Status {
+    shared: Arc<Shared>,
+    /// The eventfd that stops the writer.
+    stop: OwnedFd,
+    writer: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Status {
+    fn drop(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            signal(&self.stop);
+            // A writer that panicked said so on stderr.
+            let _ = writer.join();
+        }
+    }
 }
 
 /// Close the queue diagnostic window only when publishing an owner snapshot or final status.
 pub fn take_counters(net: &dyn crate::engine::Engine) -> Value {
-    let mut value = counters(&net.counters(), &net.icmp_counters());
-    if let Some(window) = net.take_rx_poll_window() {
+    counters_value(
+        &net.counters(),
+        &net.icmp_counters(),
+        net.take_rx_poll_window(),
+        &FastPath::of(net),
+    )
+}
+
+/// An owner's "counters" from what take_counters reads of its Network.
+fn counters_value(
+    counters_: &ntcp_native::Counters,
+    icmp: &ntcp_native::IcmpOutputCounters,
+    window: Option<ntcp_io::RxPollWindow>,
+    fast_path: &FastPath,
+) -> Value {
+    let mut value = counters(counters_, icmp);
+    if let Some(window) = window {
         value["rx_full_bursts"] = window.full_bursts.into();
         value["rx_max_poll_gap_ns"] = window.max_gap_ns.into();
     }
-    value["fast_path"] = fast_path(net);
+    value["fast_path"] = fast_path.value();
     value
 }
 
-/// The fast path's state and counts of `net` as "counters"'s "fast_path"
-/// names them: ntcp_native::FastPathStats under its field names, its
-/// per-reason counts by their reason's name().
-fn fast_path(net: &dyn crate::engine::Engine) -> Value {
-    let stats = net.fast_path_stats();
-    let rx_fallbacks: Map<String, Value> = ntcp_native::FastPathRxFallbackReason::ALL
-        .into_iter()
-        .map(|reason| {
-            (
-                reason.name().to_owned(),
-                stats.rx_fallback_count(reason).into(),
-            )
+/// An owner's fast path as its Network tells it: plain data.
+#[derive(Clone, Copy, Default)]
+pub struct FastPath {
+    pub supported: bool,
+    pub active_flows: usize,
+    pub stats: ntcp_native::FastPathStats,
+}
+
+impl FastPath {
+    fn of(net: &dyn crate::engine::Engine) -> Self {
+        Self {
+            supported: net.fast_path_supported(),
+            active_flows: net.fast_path_active_flows(),
+            stats: net.fast_path_stats(),
+        }
+    }
+
+    /// The fast path's state and counts as "counters"'s "fast_path" names
+    /// them: ntcp_native::FastPathStats under its field names, its
+    /// per-reason counts by their reason's name().
+    fn value(&self) -> Value {
+        let stats = &self.stats;
+        let rx_fallbacks: Map<String, Value> = ntcp_native::FastPathRxFallbackReason::ALL
+            .into_iter()
+            .map(|reason| {
+                (
+                    reason.name().to_owned(),
+                    stats.rx_fallback_count(reason).into(),
+                )
+            })
+            .collect();
+        let tx_fallbacks: Map<String, Value> = ntcp_native::FastPathTxFallbackReason::ALL
+            .into_iter()
+            .map(|reason| {
+                (
+                    reason.name().to_owned(),
+                    stats.tx_fallback_count(reason).into(),
+                )
+            })
+            .collect();
+        let exits: Map<String, Value> = ntcp_native::FastPathExitReason::ALL
+            .into_iter()
+            .map(|reason| (reason.name().to_owned(), stats.exit_count(reason).into()))
+            .collect();
+        let graduate_rejects: Map<String, Value> = ntcp_native::FastPathGraduateRejectReason::ALL
+            .into_iter()
+            .map(|reason| {
+                (
+                    reason.name().to_owned(),
+                    stats.graduate_reject_count(reason).into(),
+                )
+            })
+            .collect();
+        json!({
+            "supported": self.supported,
+            "active": self.active_flows > 0,
+            "active_flows": stats.active_flows,
+            "sync_pending_flows": stats.sync_pending_flows,
+            "graduations": stats.graduations,
+            "exits": exits,
+            "graduate_rejects": graduate_rejects,
+            "retx_ring_evictions": stats.retx_ring_evictions,
+            "pto_promotions": stats.pto_promotions,
+            "delack_promotions": stats.delack_promotions,
+            "fast_immediate_acks": stats.fast_immediate_acks,
+            "flow_marks_installed": stats.flow_marks_installed,
+            "flow_mark_failures": stats.flow_mark_failures,
+            "rx_fallbacks": rx_fallbacks,
+            "tx_fallbacks": tx_fallbacks,
+            "rx_native_non_fast": stats.rx_native_non_fast,
+            "rx_slot_fallback": stats.rx_slot_fallback,
+            "tx_payload_too_large": stats.tx_payload_too_large,
+            "tx_egress_not_ready": stats.tx_egress_not_ready,
+            "tx_slow_queue_busy": stats.tx_slow_queue_busy,
+            "tx_ring_would_block": stats.tx_ring_would_block,
+            "tx_retx_ring_full": stats.tx_retx_ring_full,
+            "retx_ring_slots": stats.retx_ring_slots,
+            "retx_ring_peak_slots": stats.retx_ring_peak_slots,
+            "retx_ring_live": stats.retx_ring_live,
+            "tx_fast_writes": stats.tx_fast_writes,
+            "tx_fast_wire_packets": stats.tx_fast_wire_packets,
         })
-        .collect();
-    let tx_fallbacks: Map<String, Value> = ntcp_native::FastPathTxFallbackReason::ALL
-        .into_iter()
-        .map(|reason| {
-            (
-                reason.name().to_owned(),
-                stats.tx_fallback_count(reason).into(),
-            )
-        })
-        .collect();
-    let exits: Map<String, Value> = ntcp_native::FastPathExitReason::ALL
-        .into_iter()
-        .map(|reason| (reason.name().to_owned(), stats.exit_count(reason).into()))
-        .collect();
-    let graduate_rejects: Map<String, Value> = ntcp_native::FastPathGraduateRejectReason::ALL
-        .into_iter()
-        .map(|reason| {
-            (
-                reason.name().to_owned(),
-                stats.graduate_reject_count(reason).into(),
-            )
-        })
-        .collect();
-    json!({
-        "supported": net.fast_path_supported(),
-        "active": net.fast_path_active_flows() > 0,
-        "active_flows": stats.active_flows,
-        "sync_pending_flows": stats.sync_pending_flows,
-        "graduations": stats.graduations,
-        "exits": exits,
-        "graduate_rejects": graduate_rejects,
-        "retx_ring_evictions": stats.retx_ring_evictions,
-        "pto_promotions": stats.pto_promotions,
-        "delack_promotions": stats.delack_promotions,
-        "fast_immediate_acks": stats.fast_immediate_acks,
-        "flow_marks_installed": stats.flow_marks_installed,
-        "flow_mark_failures": stats.flow_mark_failures,
-        "rx_fallbacks": rx_fallbacks,
-        "tx_fallbacks": tx_fallbacks,
-        "rx_native_non_fast": stats.rx_native_non_fast,
-        "rx_slot_fallback": stats.rx_slot_fallback,
-        "tx_payload_too_large": stats.tx_payload_too_large,
-        "tx_egress_not_ready": stats.tx_egress_not_ready,
-        "tx_slow_queue_busy": stats.tx_slow_queue_busy,
-        "tx_ring_would_block": stats.tx_ring_would_block,
-        "tx_retx_ring_full": stats.tx_retx_ring_full,
-        "retx_ring_slots": stats.retx_ring_slots,
-        "retx_ring_peak_slots": stats.retx_ring_peak_slots,
-        "retx_ring_live": stats.retx_ring_live,
-        "tx_fast_writes": stats.tx_fast_writes,
-        "tx_fast_wire_packets": stats.tx_fast_wire_packets,
-    })
+    }
 }
 
 /// An owner's ntcp counters as the status file names them, with its ICMP
@@ -771,29 +1113,94 @@ pub fn shim(shim: crate::owner::Shim, run_ns: u64) -> Value {
     })
 }
 
+/// A listed connection (Connections): its tuple, whether TCP_NODELAY is
+/// on, and its TCP state as ntcp gave it or the error it refused it with
+/// (none: not asked).
+pub struct Listed {
+    local: Option<SocketAddrV4>,
+    peer: Option<SocketAddrV4>,
+    nodelay: bool,
+    tcp: Option<Result<ntcp::TransportInfo, String>>,
+}
+
+/// An owner's established connections as plain data: how many, how many
+/// with TCP_NODELAY off, and the first few (Listed).
+#[derive(Default)]
+pub struct Connections {
+    open: u64,
+    nagle: u64,
+    listed: Vec<Listed>,
+}
+
+impl Connections {
+    /// Room for `listed` listed connections: fill() of as many allocates
+    /// nothing.
+    pub fn with_capacity(listed: usize) -> Self {
+        Self {
+            listed: Vec::with_capacity(listed),
+            ..Self::default()
+        }
+    }
+
+    /// Take `established`, each (local, peer, TCP_NODELAY, handle), in
+    /// place of what it held: their count, those with TCP_NODELAY off and
+    /// the first `listed`, each with what `tcp` gives of its handle.
+    pub fn fill<I>(
+        &mut self,
+        established: impl Iterator<Item = (Option<SocketAddrV4>, Option<SocketAddrV4>, bool, I)>,
+        listed: usize,
+        mut tcp: impl FnMut(I) -> Option<Result<ntcp::TransportInfo, String>>,
+    ) {
+        (self.open, self.nagle) = (0, 0);
+        self.listed.clear();
+        for (local, peer, nodelay, handle) in established {
+            self.open += 1;
+            self.nagle += u64::from(!nodelay);
+            if self.listed.len() < listed {
+                self.listed.push(Listed {
+                    local,
+                    peer,
+                    nodelay,
+                    tcp: tcp(handle),
+                });
+            }
+        }
+    }
+
+    /// The shim section's "connections": "open", "nagle" and "listed",
+    /// each listed connection with its TCP state as "tcp" (transport(), or
+    /// {"error": ...}) if it was asked for.
+    pub fn value(&self) -> Value {
+        let named: Vec<Value> = self
+            .listed
+            .iter()
+            .map(|c| {
+                let mut entry = json!({"local": c.local.map(|a| a.to_string()),
+                                       "peer": c.peer.map(|a| a.to_string()),
+                                       "nodelay": c.nodelay});
+                match &c.tcp {
+                    Some(Ok(info)) => entry["tcp"] = transport(info),
+                    Some(Err(error)) => entry["tcp"] = json!({"error": error}),
+                    None => {}
+                }
+                entry
+            })
+            .collect();
+        json!({"open": self.open, "nagle": self.nagle, "listed": named})
+    }
+}
+
 /// An owner's established connections as the shim section's "connections"
-/// names them: of `established`, each (local, peer, TCP_NODELAY, handle),
-/// how many, how many with TCP_NODELAY off, and the first `listed`, each
-/// with what `tcp` gives of its handle as "tcp" (none for None).
+/// names them (Connections::fill and value).
+#[cfg(test)]
 pub fn connections<I>(
     established: impl Iterator<Item = (Option<SocketAddrV4>, Option<SocketAddrV4>, bool, I)>,
     listed: usize,
-    mut tcp: impl FnMut(I) -> Option<Value>,
+    tcp: impl FnMut(I) -> Option<Result<ntcp::TransportInfo, String>>,
 ) -> Value {
-    let (mut open, mut nagle, mut named) = (0u64, 0u64, Vec::new());
-    for (local, peer, nodelay, handle) in established {
-        open += 1;
-        nagle += u64::from(!nodelay);
-        if named.len() < listed {
-            let mut entry = json!({"local": local.map(|a| a.to_string()),
-                                   "peer": peer.map(|a| a.to_string()), "nodelay": nodelay});
-            if let Some(info) = tcp(handle) {
-                entry["tcp"] = info;
-            }
-            named.push(entry);
-        }
-    }
-    json!({"open": open, "nagle": nagle, "listed": named})
+    let mut connections = Connections::default();
+    connections.fill(established, listed, tcp);
+    connections.value()
 }
 
 /// A connection's TCP state (ntcp's TransportInfo, getsockopt(TCP_INFO)'s
@@ -937,22 +1344,60 @@ pub fn tcp_segmentation(capabilities: Option<ntcp_io::TcpSegmentationCapabilitie
     })
 }
 
-fn write(path: &Path, value: &Value) -> io::Result<()> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let mut text = serde_json::to_string_pretty(value).map_err(io::Error::other)?;
-    text.push('\n');
-    std::fs::write(&temporary, text)?;
-    std::fs::rename(&temporary, path)
-}
-
 impl Status {
-    /// The status of owner threads at `addresses`, written at once.
+    /// The status of owner threads at `addresses`, written at once, and its
+    /// writer thread on exactly `housekeeping`, the CPUs it pins itself to
+    /// (refused if it cannot), which it tells on stderr.
     pub fn new(
         path: PathBuf,
         header: Map<String, Value>,
         addresses: &[Ipv4Addr],
+        housekeeping: &[usize],
     ) -> io::Result<Self> {
+        let (mut status, writer) = Self::unstarted(path, header, addresses)?;
+        let (started, start) = std::sync::mpsc::channel();
+        let cpus = housekeeping.to_vec();
+        let stop = status.stop.try_clone()?;
+        let thread = std::thread::Builder::new()
+            .name("ntcp-status".into())
+            .spawn(move || {
+                let pinned = pin(&cpus);
+                let ok = pinned.is_ok();
+                let _ = started.send(pinned);
+                if ok {
+                    writer.run(stop);
+                }
+            })?;
+        let pinned = start
+            .recv()
+            .map_err(|_| io::Error::other("the status writer ended as it started"))
+            .and_then(|pinned| pinned);
+        match pinned {
+            Ok(cpus) => {
+                eprintln!(
+                    "ntcp_mux: the status writer runs on CPUs {cpus:?} (asked for {housekeeping:?})"
+                );
+                status.writer = Some(thread);
+                Ok(status)
+            }
+            Err(e) => {
+                let _ = thread.join();
+                // Told here, the errno kept for ntcp_mux_init's caller.
+                crate::diagnose(
+                    &format!("pin the status writer to CPUs {housekeeping:?}"),
+                    &e,
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// The status, written, and its writer, not started.
+    pub(crate) fn unstarted(
+        path: PathBuf,
+        header: Map<String, Value>,
+        addresses: &[Ipv4Addr],
+    ) -> io::Result<(Self, Writer)> {
         let members = addresses
             .iter()
             .map(|&address| Member {
@@ -974,50 +1419,51 @@ impl Status {
                 snapshot: Value::Null,
             })
             .collect();
-        let status = Self {
+        let slots = addresses
+            .iter()
+            .map(|_| Slot {
+                raw: Mutex::new(Raw::new()),
+                answered: AtomicU64::new(0),
+                clock: AtomicI64::new(NO_CLOCK),
+                end_cpu_ns: AtomicU64::new(NO_TIME),
+            })
+            .collect();
+        let shared = Arc::new(Shared {
             path,
-            state: Mutex::new(State { header, members }),
+            state: Mutex::new(State {
+                header,
+                members,
+                version: 0,
+            }),
+            renamed: Mutex::new(0),
+            requested: AtomicU64::new(0),
+            outstanding: AtomicI64::new(0),
+            late: AtomicBool::new(false),
+            wake: eventfd()?,
+            slots,
+            #[cfg(test)]
+            hooks: Default::default(),
+        });
+        shared.update(|_| {})?;
+        let writer = Writer {
+            watch: RequestWatch::new(suffixed(&shared.path, ".snapshot"))?,
+            tokens: VecDeque::new(),
+            collected: vec![0; addresses.len()],
+            pending: Vec::new(),
+            deadline: None,
+            spare: Raw::new(),
+            shared: Arc::clone(&shared),
         };
-        status.update(|_| {})?;
-        Ok(status)
+        let status = Self {
+            shared,
+            stop: eventfd()?,
+            writer: None,
+        };
+        Ok((status, writer))
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn update(&self, change: impl FnOnce(&mut State)) -> io::Result<()> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        change(&mut state);
-        let members: Vec<Value> = state
-            .members
-            .iter()
-            .enumerate()
-            .map(|(owner, m)| {
-                json!({
-                    "owner": owner,
-                    "address": m.address.to_string(),
-                    "state": m.state,
-                    "max_buffer_bytes": m.max_buffer_bytes,
-                    "buffer_floor": m.buffer_floor,
-                    "buffers": m.buffers,
-                    "tcp_segmentation": m.tcp_segmentation,
-                    "rx_frame_budget": m.rx_frame_budget,
-                    "listening": m.listening,
-                    "backlogs": m.backlogs,
-                    "counters": m.counters,
-                    "refusals": m.refusals,
-                    "shim": m.shim,
-                    "poll_gap": m.poll_gap,
-                    "snapshot": m.snapshot,
-                })
-            })
-            .collect();
-        let mut value = Map::new();
-        value.insert("schema".into(), SCHEMA.into());
-        value.extend(state.header.clone());
-        value.insert("members".into(), members.into());
-        write(&self.path, &Value::Object(value))
+        &self.shared.path
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1031,7 +1477,7 @@ impl Status {
         rx_frame_budget: Option<usize>,
         fast_path_supported: bool,
     ) -> io::Result<()> {
-        self.update(|s| {
+        self.shared.update(|s| {
             let member = &mut s.members[owner];
             member.state = "running";
             member.max_buffer_bytes = max_buffer_bytes.into();
@@ -1060,7 +1506,7 @@ impl Status {
             .into_iter()
             .map(|(port, backlog)| (port.to_string(), backlog.into()))
             .collect();
-        self.update(|s| {
+        self.shared.update(|s| {
             let member = &mut s.members[owner];
             member.listening = ports;
             member.backlogs = backlogs;
@@ -1068,34 +1514,9 @@ impl Status {
     }
 
     /// The file whose token requests a snapshot.
+    #[cfg(test)]
     pub fn request_path(&self) -> PathBuf {
-        let mut path = self.path.as_os_str().to_owned();
-        path.push(".snapshot");
-        path.into()
-    }
-
-    fn sync_fast_path_active(s: &mut State, owner: usize, counters: &Value) {
-        if let Some(active) = counters["fast_path"]["active"].as_bool() {
-            s.members[owner].fast_path_active = active;
-            if let Some(Value::Object(header_fast_path)) = s.header.get_mut("fast_path") {
-                let any_active = s.members.iter().any(|m| m.fast_path_active);
-                header_fast_path.insert("active".into(), any_active.into());
-            }
-        }
-    }
-
-    pub fn snapshot(
-        &self,
-        owner: usize,
-        token: &str,
-        (counters, refusals, shim, poll_gap): (Value, Value, Value, Value),
-    ) -> io::Result<()> {
-        self.update(|s| {
-            Self::sync_fast_path_active(s, owner, &counters);
-            s.members[owner].snapshot = json!({"token": token, "counters": counters,
-                                               "refusals": refusals, "shim": shim,
-                                               "poll_gap": poll_gap});
-        })
+        suffixed(&self.shared.path, ".snapshot")
     }
 
     pub fn finished(
@@ -1103,8 +1524,8 @@ impl Status {
         owner: usize,
         (counters, refusals, shim, poll_gap): (Value, Value, Value, Value),
     ) -> io::Result<()> {
-        self.update(|s| {
-            Self::sync_fast_path_active(s, owner, &counters);
+        self.shared.update(|s| {
+            s.sync_fast_path_active(owner, &counters);
             let member = &mut s.members[owner];
             member.state = "finished";
             member.listening.clear();
@@ -1115,17 +1536,146 @@ impl Status {
             member.poll_gap = poll_gap;
         })
     }
+
+    /// The snapshot answerer of `owner`, made on its thread, whose CPU
+    /// clock the writer reads for its answers' "run_ns".
+    pub fn answerer(&self, owner: usize) -> io::Result<Answerer> {
+        let mut clock: libc::clockid_t = 0;
+        // SAFETY: the calling thread's id and a clockid_t to write.
+        let error = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock) };
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error(error));
+        }
+        let slot = &self.shared.slots[owner];
+        slot.clock.store(i64::from(clock), Ordering::SeqCst);
+        Ok(Answerer {
+            shared: Arc::clone(&self.shared),
+            owner,
+            answered: 0,
+            raw: Raw::new(),
+            filled: None,
+        })
+    }
 }
 
-/// An owner thread's watch for snapshot requests.
-pub struct Watch {
-    status: Arc<Status>,
+/// An owner's counts as its snapshot answer copies them (owner.rs
+/// Owner::answer): plain data, which the status writer names as the status
+/// file does (answer_values).
+pub struct Raw {
+    /// The request answered.
+    seq: u64,
+    pub counters: ntcp_native::Counters,
+    pub icmp: ntcp_native::IcmpOutputCounters,
+    pub rx_poll_window: Option<ntcp_io::RxPollWindow>,
+    pub fast_path: FastPath,
+    pub refusals: crate::owner::Refusals,
+    pub shim: crate::owner::Shim,
+    pub connections: Connections,
+    pub tx: Option<crate::engine::TxExternal>,
+    /// The residence diagnostic's record (owner.rs Probe::snapshot).
+    pub probe: Option<Value>,
+    pub poll_gap: crate::owner::PollGapRead,
+}
+
+impl Raw {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            seq: 0,
+            counters: Default::default(),
+            icmp: Default::default(),
+            rx_poll_window: None,
+            fast_path: FastPath::default(),
+            refusals: Default::default(),
+            shim: Default::default(),
+            connections: Connections::with_capacity(crate::owner::CONNECTIONS_LISTED),
+            tx: None,
+            probe: None,
+            poll_gap: Default::default(),
+        })
+    }
+}
+
+/// An owner's answer `raw` as the status file names it, with `run_ns`, its
+/// thread's CPU time: its counters, refusals, shim counts and poll gap.
+fn answer_values(raw: &mut Raw, run_ns: u64) -> [Value; 4] {
+    [
+        counters_value(&raw.counters, &raw.icmp, raw.rx_poll_window, &raw.fast_path),
+        refusals(raw.refusals),
+        crate::owner::shim_value(raw.shim, run_ns, &raw.connections, raw.probe.take(), raw.tx),
+        raw.poll_gap.value(),
+    ]
+}
+
+/// An owner's end of the snapshots: it loads the latest request's number
+/// in each drive (`due`), and answers a new one by filling an answer of its
+/// own and swapping it into its slot (`answer`).
+pub struct Answerer {
+    shared: Arc<Shared>,
     owner: usize,
+    /// The latest request answered, 0 for none.
+    answered: u64,
+    raw: Box<Raw>,
+    /// `raw` holds the answer to this request, not in the slot yet: the
+    /// writer held the slot.
+    filled: Option<u64>,
+}
+
+impl Answerer {
+    /// A request not answered yet, if there is one: one relaxed load.
+    #[inline(always)]
+    pub fn due(&self) -> Option<u64> {
+        let requested = self.shared.requested.load(Ordering::Relaxed);
+        (requested != self.answered).then_some(requested)
+    }
+
+    /// Answer request `seq` with what `fill` copies into the answer, unless
+    /// an answer filled before is still to go into the slot: then that one
+    /// goes (and the next drive answers the latest). The slot is only
+    /// try_locked, held for a swap of two pointers; whether the answer went
+    /// in (if not, the writer held it: the next drive tries again, filling
+    /// nothing). The answer that leaves no running owner outstanding, or any
+    /// after the writer wrote the request's answers, signals the writer's
+    /// eventfd: else no syscall.
+    pub fn answer(&mut self, seq: u64, fill: impl FnOnce(&mut Raw)) -> bool {
+        let filled = *self.filled.get_or_insert_with(|| {
+            fill(&mut self.raw);
+            self.raw.seq = seq;
+            seq
+        });
+        let slot = &self.shared.slots[self.owner];
+        let mut held = match slot.raw.try_lock() {
+            Ok(held) => held,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        std::mem::swap(&mut *held, &mut self.raw);
+        drop(held);
+        self.filled = None;
+        self.answered = filled;
+        slot.answered.store(filled, Ordering::SeqCst);
+        let last = self.shared.outstanding.fetch_sub(1, Ordering::SeqCst) == 1;
+        if last || self.shared.late.load(Ordering::SeqCst) {
+            signal(&self.shared.wake);
+        }
+        true
+    }
+}
+
+impl Drop for Answerer {
+    /// The owner ends: its thread's CPU time for the answers the writer
+    /// collects after (its clock goes with the thread).
+    fn drop(&mut self) {
+        self.shared.slots[self.owner]
+            .end_cpu_ns
+            .store(crate::owner::thread_cpu_ns(), Ordering::SeqCst);
+    }
+}
+
+/// The writer's watch of the request file.
+struct RequestWatch {
     request: PathBuf,
-    due: u64,
-    answered: Option<String>,
     /// The inotify descriptor watching the status file's directory.
-    inotify: std::os::fd::OwnedFd,
+    inotify: OwnedFd,
     /// The request file's name in that directory.
     name: Vec<u8>,
     /// The request file may have changed since it was last read: read it
@@ -1138,13 +1688,11 @@ pub struct Watch {
 /// What the inotify watch reports of the request file.
 const WATCHED: u32 = libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE;
 
-impl Watch {
-    /// The watch of `owner`: refused if inotify cannot watch the status
-    /// file's directory.
-    pub fn new(status: Arc<Status>, owner: usize) -> io::Result<Self> {
-        use std::os::fd::FromRawFd;
+impl RequestWatch {
+    /// The watch of `request`: refused if inotify cannot watch its
+    /// directory.
+    fn new(request: PathBuf) -> io::Result<Self> {
         use std::os::unix::ffi::OsStrExt;
-        let request = status.request_path();
         let directory = request
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
@@ -1160,7 +1708,7 @@ impl Watch {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: a descriptor inotify_init1 just returned, owned here alone.
-        let inotify = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        let inotify = unsafe { OwnedFd::from_raw_fd(fd) };
         let path = std::ffi::CString::new(directory.as_os_str().as_bytes())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         // SAFETY: a valid descriptor and NUL-terminated path.
@@ -1172,11 +1720,7 @@ impl Watch {
             ));
         }
         Ok(Self {
-            status,
-            owner,
             request,
-            due: 0,
-            answered: None,
             inotify,
             name,
             changed: true,
@@ -1187,7 +1731,6 @@ impl Watch {
     /// Take what inotify queued: whether the request file was renamed into
     /// place or written, or the queue overflowed (anything may have).
     fn take_events(&mut self) -> io::Result<bool> {
-        use std::os::fd::AsRawFd;
         const HEADER: usize = std::mem::size_of::<libc::inotify_event>();
         // Room for a few events with names; aligned for inotify_event.
         #[repr(C, align(8))]
@@ -1226,44 +1769,234 @@ impl Watch {
         }
     }
 
-    /// Whether to look for a request at `now`.
-    pub fn due(&self, now: u64) -> bool {
-        now >= self.due
-    }
-
-    /// Look for a request, and answer one not answered yet with the
-    /// counters, refusals, shim counts and poll gap `take` gives (called
-    /// once per answer: the poll gap's max_since_read starts anew there).
-    pub fn poll(
-        &mut self,
-        now: u64,
-        take: impl FnOnce() -> (Value, Value, Value, Value),
-    ) -> io::Result<()> {
-        self.due = now.saturating_add(SNAPSHOT_POLL_NS);
+    /// Look for a request: the request file's token if inotify says it
+    /// changed since the last read (or at the first look), else none; with
+    /// the file still open, for the caller to close once it acted on it.
+    fn look(&mut self) -> io::Result<Option<(String, std::fs::File)>> {
+        use std::io::Read;
         // Before the file is read: a change after that read is the next
         // look's.
         self.changed |= self.take_events()?;
         if !std::mem::take(&mut self.changed) {
-            return Ok(());
+            return Ok(None);
         }
         self.reads += 1;
-        let token = match std::fs::read_to_string(&self.request) {
-            Ok(text) => text.trim().to_owned(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        let mut text = String::new();
+        let file = match std::fs::File::open(&self.request)
+            .and_then(|mut file| file.read_to_string(&mut text).map(|_| file))
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
+        let token = text.trim().to_owned();
         if token.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{}: an empty snapshot request", self.request.display()),
             ));
         }
-        if self.answered.as_deref() == Some(token.as_str()) {
+        Ok(Some((token, file)))
+    }
+}
+
+/// The status writer: one thread per Status, on the housekeeping CPUs, that
+/// watches the request file, tells the owners of each new request, collects
+/// their answers and writes them into the status file. It blocks in poll(2)
+/// on the request file's inotify descriptor, the answers' eventfd and its
+/// stop eventfd, with a timeout only while it waits for a request's answers
+/// (ANSWER_WAIT_NS); it never spins.
+pub(crate) struct Writer {
+    shared: Arc<Shared>,
+    watch: RequestWatch,
+    /// The latest requests, latest last: (number, token).
+    tokens: VecDeque<(u64, String)>,
+    /// Per owner, the request its latest collected answer answers.
+    collected: Vec<u64>,
+    /// The answers collected and not written yet: (owner, token, values).
+    pending: Vec<(usize, String, [Value; 4])>,
+    /// When the writer stops waiting for every running owner to answer the
+    /// latest request (CLOCK_MONOTONIC ns); none once it wrote them or
+    /// stopped waiting.
+    deadline: Option<u64>,
+    /// An answer to swap into a slot for the one it holds.
+    spare: Box<Raw>,
+}
+
+impl Writer {
+    /// Look at the request file (RequestWatch::look) at `now`: a token not
+    /// the latest request's is a new request, which every owner answers.
+    /// The request file is closed once the owners can see the request
+    /// (inotify's IN_CLOSE_NOWRITE of it tells a watcher so).
+    fn look(&mut self, now: u64) -> io::Result<()> {
+        let Some((token, _file)) = self.watch.look()? else {
+            return Ok(());
+        };
+        if self
+            .tokens
+            .back()
+            .is_some_and(|(_, latest)| *latest == token)
+        {
             return Ok(());
         }
-        self.status.snapshot(self.owner, &token, take())?;
-        self.answered = Some(token);
+        let seq = self.tokens.back().map_or(0, |&(seq, _)| seq) + 1;
+        if self.tokens.len() == TOKENS_KEPT {
+            self.tokens.pop_front();
+        }
+        self.tokens.push_back((seq, token));
+        let running = self
+            .shared
+            .lock()
+            .members
+            .iter()
+            .filter(|m| m.state == "running")
+            .count();
+        self.shared.late.store(false, Ordering::SeqCst);
+        self.shared
+            .outstanding
+            .store(running as i64, Ordering::SeqCst);
+        self.shared.requested.store(seq, Ordering::SeqCst);
+        self.deadline = Some(now.saturating_add(ANSWER_WAIT_NS));
+        #[cfg(test)]
+        self.shared.hooks.requested();
         Ok(())
+    }
+
+    /// Take every slot's answer not collected yet, and name it as the
+    /// status file does, off the owners.
+    fn collect(&mut self) -> io::Result<()> {
+        for owner in 0..self.collected.len() {
+            let slot = &self.shared.slots[owner];
+            if slot.answered.load(Ordering::SeqCst) <= self.collected[owner] {
+                continue;
+            }
+            // The owner holds the slot at most for its swap.
+            std::mem::swap(
+                &mut *slot.raw.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut self.spare,
+            );
+            let raw = &mut *self.spare;
+            self.collected[owner] = raw.seq;
+            let Some((_, token)) = self.tokens.iter().find(|&&(seq, _)| seq == raw.seq) else {
+                return Err(io::Error::other(format!(
+                    "owner {owner} answered request {}, older than the {TOKENS_KEPT} kept",
+                    raw.seq
+                )));
+            };
+            let values = answer_values(raw, slot.cpu_ns()?);
+            // A later answer of the owner's in place of one not written.
+            self.pending.retain(|&(answered, ..)| answered != owner);
+            self.pending.push((owner, token.clone(), values));
+        }
+        Ok(())
+    }
+
+    /// Write the collected answers if, at `now`, every running owner
+    /// answered the latest request or the writer waits for them no more:
+    /// whether it wrote. The state is locked to take them in and copy it,
+    /// then released before the copy is serialized and written.
+    fn flush(&mut self, now: u64) -> io::Result<bool> {
+        let Some(&(seq, _)) = self.tokens.back() else {
+            return Ok(false);
+        };
+        let waited = self.deadline.is_none_or(|deadline| now >= deadline);
+        if self.pending.is_empty() {
+            if waited && self.deadline.take().is_some() {
+                self.shared.late.store(true, Ordering::SeqCst);
+            }
+            return Ok(false);
+        }
+        let (version, value) = {
+            let mut state = self.shared.lock();
+            let answered = state
+                .members
+                .iter()
+                .zip(&self.collected)
+                .all(|(member, &collected)| member.state != "running" || collected == seq);
+            if !answered && !waited {
+                return Ok(false);
+            }
+            for (owner, token, [counters, refusals, shim, poll_gap]) in self.pending.drain(..) {
+                state.sync_fast_path_active(owner, &counters);
+                state.members[owner].snapshot = json!({"token": token, "counters": counters,
+                                                       "refusals": refusals, "shim": shim,
+                                                       "poll_gap": poll_gap});
+            }
+            state.version += 1;
+            (state.version, state.value())
+        };
+        #[cfg(test)]
+        self.shared.hooks.stall();
+        self.shared
+            .publish(version, &value, &suffixed(&self.shared.path, ".tmp"))?;
+        self.deadline = None;
+        self.shared.late.store(true, Ordering::SeqCst);
+        #[cfg(test)]
+        self.shared.hooks.wrote();
+        Ok(true)
+    }
+
+    /// One pass at `now`: look at the request file if `look`, collect,
+    /// write if it is time; whether it wrote.
+    pub(crate) fn step(&mut self, look: bool, now: u64) -> io::Result<bool> {
+        if look {
+            self.look(now)?;
+        }
+        self.collect()?;
+        self.flush(now)
+    }
+
+    /// Serve requests until `stop` is signalled; an error is told on stderr
+    /// once, after which no request is answered.
+    fn run(mut self, stop: OwnedFd) {
+        let mut look = true;
+        loop {
+            let now = crate::owner::monotonic_ns();
+            match self.step(look, now) {
+                Err(e) => {
+                    crate::diagnose("counter snapshot (answering no more)", e);
+                    return;
+                }
+                // Answers that came before `late` was set signalled nothing.
+                Ok(true) => {
+                    look = false;
+                    continue;
+                }
+                Ok(false) => {}
+            }
+            let timeout = self.deadline.map_or(-1, |deadline| {
+                let ns = deadline.saturating_sub(now);
+                i32::try_from(ns.div_ceil(1_000_000)).unwrap_or(i32::MAX)
+            });
+            let mut fds = [
+                self.watch.inotify.as_raw_fd(),
+                self.shared.wake.as_raw_fd(),
+                stop.as_raw_fd(),
+            ]
+            .map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            // SAFETY: polls the three descriptors of `fds`, which outlives
+            // the call.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    look = false;
+                    continue;
+                }
+                crate::diagnose("counter snapshot (answering no more)", e);
+                return;
+            }
+            if fds[2].revents != 0 {
+                return;
+            }
+            if fds[1].revents != 0 {
+                drain(&self.shared.wake);
+            }
+            look = fds[0].revents != 0;
+        }
     }
 }
 
@@ -1282,7 +2015,7 @@ mod tests {
             json!({"supported": false, "active": false}),
         );
         let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
-        let status = Status::new(path.clone(), header, &[address, address]).unwrap();
+        let status = started(path.clone(), header, &[address, address]);
         let read =
             || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
         let first = read();
@@ -1604,6 +2337,23 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// A status of owner threads at `addresses` with its writer started on
+    /// the CPUs the test may run on.
+    fn started(path: PathBuf, header: Map<String, Value>, addresses: &[Ipv4Addr]) -> Status {
+        Status::new(path, header, addresses, &affinity_cpus().unwrap()).unwrap()
+    }
+
+    /// One round of an unstarted writer and `answerer`: the writer looks
+    /// at the request file, the owner answers what is due with what `fill`
+    /// copies, the writer collects and writes.
+    fn round(writer: &mut Writer, answerer: &mut Answerer, fill: impl FnOnce(&mut Raw)) {
+        writer.step(true, 0).unwrap();
+        if let Some(seq) = answerer.due() {
+            assert!(answerer.answer(seq, fill));
+        }
+        writer.step(false, 0).unwrap();
+    }
+
     #[test]
     fn owners_answer_each_snapshot_request_once() {
         let path = std::env::temp_dir().join(format!(
@@ -1611,7 +2361,8 @@ mod tests {
             std::process::id()
         ));
         let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
-        let status = Arc::new(Status::new(path.clone(), Map::new(), &[address, address]).unwrap());
+        let (status, mut writer) =
+            Status::unstarted(path.clone(), Map::new(), &[address, address]).unwrap();
         let request = status.request_path();
         assert_eq!(
             request,
@@ -1619,27 +2370,26 @@ mod tests {
         );
         let read =
             || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
-        let mut watch = Watch::new(Arc::clone(&status), 1).unwrap();
-        let mut taken = 0;
-        let mut take = |n: u64| {
-            taken += 1;
-            (
-                json!({"handoffs_dropped": n}),
-                json!({"emfile": 0, "enomem": 0}),
-                json!({"aborts": n}),
-                json!({"count": n}),
-            )
+        let mut answerer = status.answerer(1).unwrap();
+        let taken = std::cell::Cell::new(0);
+        let take = |n: u64| {
+            let taken = &taken;
+            move |raw: &mut Raw| {
+                taken.set(taken.get() + 1);
+                raw.counters.handoffs_dropped = n;
+                raw.shim.aborts = n;
+                raw.poll_gap = crate::owner::PollGapRead::counted(n);
+            }
         };
-        // No request: nothing answered, and the next look is due later.
-        assert!(watch.due(0));
-        watch.poll(0, || take(1)).unwrap();
-        assert!(!watch.due(SNAPSHOT_POLL_NS - 1));
-        assert!(watch.due(SNAPSHOT_POLL_NS));
+        // No request: nothing due, nothing answered.
+        round(&mut writer, &mut answerer, take(1));
+        assert_eq!(answerer.due(), None);
         assert_eq!(read()["members"][1]["snapshot"], Value::Null);
         std::fs::write(&request, "first\n").unwrap();
-        watch.poll(SNAPSHOT_POLL_NS, || take(2)).unwrap();
+        round(&mut writer, &mut answerer, take(2));
         // The same token again is not answered again.
-        watch.poll(2 * SNAPSHOT_POLL_NS, || take(3)).unwrap();
+        std::fs::write(&request, "first").unwrap();
+        round(&mut writer, &mut answerer, take(3));
         let snapshot = &read()["members"][1]["snapshot"];
         assert_eq!(snapshot["token"], "first");
         assert_eq!(snapshot["counters"]["handoffs_dropped"], 2);
@@ -1647,16 +2397,15 @@ mod tests {
         assert_eq!(snapshot["poll_gap"]["count"], 2);
         assert_eq!(read()["members"][0]["snapshot"], Value::Null);
         std::fs::write(&request, "second").unwrap();
-        watch.poll(3 * SNAPSHOT_POLL_NS, || take(4)).unwrap();
+        round(&mut writer, &mut answerer, take(4));
         assert_eq!(read()["members"][1]["snapshot"]["token"], "second");
         assert_eq!(
             read()["members"][1]["snapshot"]["counters"]["handoffs_dropped"],
             4
         );
-        drop(take);
-        assert_eq!(taken, 2);
+        assert_eq!(taken.get(), 2);
         std::fs::write(&request, "").unwrap();
-        assert!(watch.poll(4 * SNAPSHOT_POLL_NS, take_none).is_err());
+        assert!(writer.step(true, 0).is_err());
         std::fs::remove_file(&request).unwrap();
         std::fs::remove_file(&path).unwrap();
     }
@@ -1668,58 +2417,305 @@ mod tests {
             std::process::id()
         ));
         let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
-        let status = Arc::new(Status::new(path.clone(), Map::new(), &[address]).unwrap());
-        let request = status.request_path();
+        let request = PathBuf::from(format!("{}.snapshot", path.display()));
         let token = |path: &Path| -> Value {
             serde_json::from_str::<Value>(&std::fs::read_to_string(path).unwrap()).unwrap()
                 ["members"][0]["snapshot"]["token"]
                 .clone()
         };
-        let take = || (json!({}), json!({}), json!({}), json!({}));
+        let take = |_: &mut Raw| {};
         // A request made before the watch: the first look reads it.
         std::fs::write(&request, "early").unwrap();
-        let mut watch = Watch::new(Arc::clone(&status), 0).unwrap();
-        watch.poll(0, take).unwrap();
-        assert_eq!((token(&path), watch.reads), (json!("early"), 1));
+        let (status, mut writer) = Status::unstarted(path.clone(), Map::new(), &[address]).unwrap();
+        let mut answerer = status.answerer(0).unwrap();
+        round(&mut writer, &mut answerer, take);
+        assert_eq!((token(&path), writer.watch.reads), (json!("early"), 1));
         // Nothing changed: no read, however many looks; the status file's
         // own rewrites (renamed into the same directory) are not the
         // request's.
         for i in 1..=5 {
             status.listening(0, vec![(7000 + i as u16, 1)]).unwrap();
-            watch.poll(i * SNAPSHOT_POLL_NS, take).unwrap();
+            round(&mut writer, &mut answerer, take);
         }
-        assert_eq!(watch.reads, 1);
+        assert_eq!(writer.watch.reads, 1);
         // A path no look reads without an event: a directory in its place
         // (made without one, as removing the file is) would fail a read.
         std::fs::remove_file(&request).unwrap();
         std::fs::create_dir(&request).unwrap();
-        watch.poll(6 * SNAPSHOT_POLL_NS, take).unwrap();
-        assert_eq!(watch.reads, 1);
+        round(&mut writer, &mut answerer, take);
+        assert_eq!(writer.watch.reads, 1);
         std::fs::remove_dir(&request).unwrap();
         // Renamed into place, as the harness requests: read and answered.
         let staged = PathBuf::from(format!("{}.tmp", request.display()));
         std::fs::write(&staged, "renamed\n").unwrap();
         std::fs::rename(&staged, &request).unwrap();
-        watch.poll(7 * SNAPSHOT_POLL_NS, take).unwrap();
-        assert_eq!((token(&path), watch.reads), (json!("renamed"), 2));
+        round(&mut writer, &mut answerer, take);
+        assert_eq!((token(&path), writer.watch.reads), (json!("renamed"), 2));
         // Written in place: read once it is closed.
         std::fs::write(&request, "written").unwrap();
-        watch.poll(8 * SNAPSHOT_POLL_NS, take).unwrap();
-        assert_eq!((token(&path), watch.reads), (json!("written"), 3));
-        watch.poll(9 * SNAPSHOT_POLL_NS, take).unwrap();
-        assert_eq!(watch.reads, 3);
+        round(&mut writer, &mut answerer, take);
+        assert_eq!((token(&path), writer.watch.reads), (json!("written"), 3));
+        round(&mut writer, &mut answerer, take);
+        assert_eq!(writer.watch.reads, 3);
         std::fs::remove_file(&request).unwrap();
         std::fs::remove_file(&path).unwrap();
         // A directory inotify cannot watch (none) is refused.
         let missing = std::env::temp_dir().join(format!("ntcp-mux-no-dir-{}", std::process::id()));
-        let orphan = Status {
-            path: missing.join("status.json"),
-            state: Mutex::new(State {
-                header: Map::new(),
-                members: Vec::new(),
-            }),
+        assert!(RequestWatch::new(missing.join("status.json.snapshot")).is_err());
+    }
+
+    /// The writer's snapshot writes and its stall (Hooks::stall), which a
+    /// test arms.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct Events {
+        requests: u64,
+        writes: u64,
+        armed: bool,
+        stalled: bool,
+    }
+
+    /// What a test sees of the writer.
+    #[derive(Default)]
+    pub(super) struct Hooks {
+        events: Mutex<Events>,
+        changed: std::sync::Condvar,
+    }
+
+    impl Hooks {
+        /// Where the writer released the state and has not serialized it:
+        /// hold it there while a test armed the stall.
+        pub(super) fn stall(&self) {
+            let mut events = self.events.lock().unwrap();
+            if events.armed {
+                events.stalled = true;
+                self.changed.notify_all();
+                events = self.changed.wait_while(events, |e| e.armed).unwrap();
+                events.stalled = false;
+            }
+        }
+
+        /// The writer told the owners of a request.
+        pub(super) fn requested(&self) {
+            self.set(|e| e.requests += 1);
+        }
+
+        /// The writer wrote answers into the status file.
+        pub(super) fn wrote(&self) {
+            self.events.lock().unwrap().writes += 1;
+            self.changed.notify_all();
+        }
+
+        fn set(&self, change: impl FnOnce(&mut Events)) {
+            change(&mut self.events.lock().unwrap());
+            self.changed.notify_all();
+        }
+
+        /// Wait until `done` holds of the events.
+        fn wait(&self, done: impl Fn(&Events) -> bool) -> Events {
+            *self
+                .changed
+                .wait_while(self.events.lock().unwrap(), |e| !done(e))
+                .unwrap()
+        }
+    }
+
+    /// Owner `owner` of `status` running, as its thread_init tells it.
+    fn run(status: &Status, owner: usize) {
+        status
+            .running(owner, 0, 0, Value::Null, Value::Null, None, false)
+            .unwrap();
+    }
+
+    #[test]
+    fn an_owner_answers_and_starts_while_the_writer_is_stalled_mid_serialization() {
+        let path =
+            std::env::temp_dir().join(format!("ntcp-mux-status-stall-{}.json", std::process::id()));
+        let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let read =
+            || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+        let status = started(path.clone(), Map::new(), &[address, address]);
+        let hooks = &status.shared.hooks;
+        let (mut first, mut second) = (status.answerer(0).unwrap(), status.answerer(1).unwrap());
+        run(&status, 0);
+        hooks.set(|e| e.armed = true);
+        std::fs::write(status.request_path(), "one").unwrap();
+        // The writer tells the owners of the request; the only running
+        // owner's answer wakes it, and it stalls in that answer's write.
+        hooks.wait(|e| e.requests == 1);
+        let seq = first.due().unwrap();
+        assert!(first.answer(seq, |raw| raw.counters.handoffs_dropped = 1));
+        hooks.wait(|e| e.stalled);
+        // Owner 1 answers and starts while the writer holds that write:
+        // its answer takes only its own slot, its start the state for a
+        // moment and the rename lock, neither of which the writer holds.
+        assert_eq!(second.due(), Some(seq));
+        assert!(second.answer(seq, |raw| raw.counters.handoffs_dropped = 2));
+        assert_eq!(second.due(), None);
+        run(&status, 1);
+        assert_eq!(read()["members"][1]["state"], "running");
+        assert_eq!(read()["members"][1]["snapshot"], Value::Null);
+        assert_eq!(hooks.wait(|_| true).writes, 0);
+        hooks.set(|e| e.armed = false);
+        // The stalled write, then owner 1's answer, which came before the
+        // writer waited for no more and so is collected after that write.
+        assert_eq!(hooks.wait(|e| e.writes == 2).writes, 2);
+        let after = read();
+        assert_eq!(after["members"][0]["snapshot"]["token"], "one");
+        assert_eq!(
+            after["members"][0]["snapshot"]["counters"]["handoffs_dropped"],
+            1
+        );
+        assert_eq!(after["members"][1]["snapshot"]["token"], "one");
+        assert_eq!(
+            after["members"][1]["snapshot"]["counters"]["handoffs_dropped"],
+            2
+        );
+        assert_eq!(after["members"][1]["state"], "running");
+        drop(status);
+        std::fs::remove_file(path.with_extension("json.snapshot")).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn an_owner_never_waits_for_its_slot_and_fills_its_answer_once() {
+        let path =
+            std::env::temp_dir().join(format!("ntcp-mux-status-slot-{}.json", std::process::id()));
+        let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let (status, mut writer) = Status::unstarted(path.clone(), Map::new(), &[address]).unwrap();
+        let mut answerer = status.answerer(0).unwrap();
+        std::fs::write(status.request_path(), "one").unwrap();
+        writer.step(true, 0).unwrap();
+        let seq = answerer.due().unwrap();
+        let mut fills = 0;
+        // The writer holds the slot: the answer does not wait, and stays
+        // due.
+        let held = status.shared.slots[0].raw.lock().unwrap();
+        assert!(!answerer.answer(seq, |raw| {
+            fills += 1;
+            raw.counters.handoffs_dropped = 7;
+        }));
+        assert_eq!(answerer.due(), Some(seq));
+        drop(held);
+        // The next drive puts the answer filled before in, filling nothing.
+        assert!(answerer.answer(seq, |_| fills += 1));
+        assert_eq!((fills, answerer.due()), (1, None));
+        assert!(writer.step(false, 0).unwrap());
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            value["members"][0]["snapshot"]["counters"]["handoffs_dropped"],
+            7
+        );
+        std::fs::remove_file(status.request_path()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_writer_writes_every_running_owners_answer_under_one_token_at_once() {
+        let path = std::env::temp_dir().join(format!(
+            "ntcp-mux-status-coalesce-{}.json",
+            std::process::id()
+        ));
+        let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let read =
+            || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+        let tokens = || -> Vec<Value> {
+            let value = read();
+            (0..3)
+                .map(|i| value["members"][i]["snapshot"]["token"].clone())
+                .collect()
         };
-        assert!(Watch::new(Arc::new(orphan), 0).is_err());
+        let (status, mut writer) =
+            Status::unstarted(path.clone(), Map::new(), &[address, address, address]).unwrap();
+        let writes = || status.shared.hooks.wait(|_| true).writes;
+        let mut answerers: Vec<Answerer> = (0..3).map(|i| status.answerer(i).unwrap()).collect();
+        for owner in 0..3 {
+            run(&status, owner);
+        }
+        let answer = |answerer: &mut Answerer, n: u64| {
+            let seq = answerer.due().unwrap();
+            assert!(answerer.answer(seq, |raw| raw.counters.handoffs_dropped = n));
+        };
+        // Two of three running owners answered: nothing written yet.
+        std::fs::write(status.request_path(), "t").unwrap();
+        assert!(!writer.step(true, 0).unwrap());
+        answer(&mut answerers[0], 10);
+        answer(&mut answerers[1], 11);
+        assert!(!writer.step(false, ANSWER_WAIT_NS - 1).unwrap());
+        assert_eq!(writes(), 0);
+        assert_eq!(tokens(), [Value::Null, Value::Null, Value::Null]);
+        // The third: one write of all three under the token.
+        answer(&mut answerers[2], 12);
+        assert!(writer.step(false, ANSWER_WAIT_NS - 1).unwrap());
+        assert_eq!(writes(), 1);
+        assert_eq!(tokens(), [json!("t"), json!("t"), json!("t")]);
+        let counted: Vec<Value> = (0..3)
+            .map(|i| read()["members"][i]["snapshot"]["counters"]["handoffs_dropped"].clone())
+            .collect();
+        assert_eq!(counted, [json!(10), json!(11), json!(12)]);
+        // A straggler: the answers there are at the wait's end, then the
+        // straggler's as it comes, which signals the writer.
+        std::fs::write(status.request_path(), "u").unwrap();
+        assert!(!writer.step(true, 1000).unwrap());
+        answer(&mut answerers[0], 20);
+        answer(&mut answerers[1], 21);
+        assert!(!writer.step(false, 1000 + ANSWER_WAIT_NS - 1).unwrap());
+        assert!(writer.step(false, 1000 + ANSWER_WAIT_NS).unwrap());
+        assert_eq!(writes(), 2);
+        assert_eq!(tokens(), [json!("u"), json!("u"), json!("t")]);
+        drain(&status.shared.wake);
+        answer(&mut answerers[2], 22);
+        let mut signals = 0u64;
+        // SAFETY: reads 8 bytes into `signals`.
+        let n = unsafe { libc::read(status.shared.wake.as_raw_fd(), (&raw mut signals).cast(), 8) };
+        assert_eq!((n, signals), (8, 1));
+        assert!(writer.step(false, 1000 + ANSWER_WAIT_NS).unwrap());
+        assert_eq!(writes(), 3);
+        assert_eq!(tokens(), [json!("u"), json!("u"), json!("u")]);
+        // A finished owner holds no answer up.
+        status
+            .finished(2, (json!({}), Value::Null, Value::Null, Value::Null))
+            .unwrap();
+        std::fs::write(status.request_path(), "v").unwrap();
+        assert!(!writer.step(true, 0).unwrap());
+        answer(&mut answerers[0], 30);
+        answer(&mut answerers[1], 31);
+        assert!(writer.step(false, 0).unwrap());
+        assert_eq!(writes(), 4);
+        assert_eq!(tokens(), [json!("v"), json!("v"), json!("u")]);
+        std::fs::remove_file(status.request_path()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_threaded_writer_writes_an_answer_and_reads_the_owners_cpu_clock() {
+        let path = std::env::temp_dir().join(format!(
+            "ntcp-mux-status-thread-{}.json",
+            std::process::id()
+        ));
+        let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let status = started(path.clone(), Map::new(), &[address]);
+        let mut answerer = status.answerer(0).unwrap();
+        run(&status, 0);
+        std::fs::write(status.request_path(), "one").unwrap();
+        status.shared.hooks.wait(|e| e.requests == 1);
+        let seq = answerer.due().unwrap();
+        let before = crate::owner::thread_cpu_ns();
+        assert!(answerer.answer(seq, |_| {}));
+        status.shared.hooks.wait(|e| e.writes == 1);
+        let after = crate::owner::thread_cpu_ns();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let snapshot = &value["members"][0]["snapshot"];
+        assert_eq!(snapshot["token"], "one");
+        // This thread's CPU clock, read by the writer once it collected.
+        let run_ns = snapshot["shim"]["run_ns"].as_u64().unwrap();
+        assert!(
+            (before..=after).contains(&run_ns),
+            "{before} {run_ns} {after}"
+        );
+        assert_eq!(snapshot["poll_gap"]["snapshot_copy_count"], 0);
+        drop(status);
+        std::fs::remove_file(path.with_extension("json.snapshot")).unwrap();
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -2167,9 +3163,5 @@ mod tests {
         assert_eq!(off["graduations"], 0);
         assert_eq!(off["exits"]["connection_closed"], 0);
         assert_eq!(off["graduate_rejects"]["window_or_cwnd_small"], 0);
-    }
-
-    fn take_none() -> (Value, Value, Value, Value) {
-        unreachable!("an empty request is answered with nothing")
     }
 }

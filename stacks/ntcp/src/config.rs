@@ -3,6 +3,7 @@
 //! {"io": "dpdk" | "loopback-pair", "pci": "0000:00:03.0", "devargs": "dv_flow_en=1",
 //!  "address": "198.18.0.1", "owners": 4, "peer": "198.18.0.2",
 //!  "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500, "cpus": [0, 1, 2, 3],
+//!  "housekeeping_cpus": [16],
 //!  "max_connections": 1024, "eal_args": [], "status": "/run/ntcp-status.json",
 //!  "lcores": "main" | "owners",
 //!  "memory_bytes": 25769803776, "rmem_max": 212992, "wmem_max": 212992,
@@ -10,8 +11,8 @@
 //!
 //! "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
 //! required, "pci" and "memory_bytes" for dpdk ("pci" only for it), "peer"
-//! for (and only for) loopback-pair; "devargs", "gateway", "cpus", "eal_args",
-//! "status", "lcores", "rmem_max", "wmem_max", "mbufs_per_queue",
+//! for (and only for) loopback-pair; "devargs", "gateway", "cpus",
+//! "housekeeping_cpus", "eal_args", "status", "lcores", "rmem_max", "wmem_max", "mbufs_per_queue",
 //! "residence" and "autocorking" are optional, as is "memory_bytes" for loopback-pair. "residence" (default
 //! false), a diagnostic of a build with the "dpdk" feature, has every owner
 //! record how long each request stays in it (residence.rs).
@@ -27,6 +28,13 @@
 //! for an application that runs its owners on EAL's lcores (SPDK's
 //! reactors): owner i must then be EAL lcore i. Unknown keys are errors, so
 //! a misspelt option is not silently ignored.
+//! "housekeeping_cpus", if given, is a nonempty list of CPU numbers, none of
+//! them in "cpus", on which the status file's writer thread runs
+//! (status.rs Writer): it pins itself to exactly that set as it starts and
+//! says so on stderr. Without it the writer takes the CPUs the thread that
+//! calls ntcp_mux_init may run on as that call starts (before EAL pins it)
+//! less every CPU of "cpus"; ntcp_mux_init fails, naming
+//! "housekeeping_cpus", if that leaves none. It only matters with "status".
 //! "devargs" (dpdk only, default "dv_flow_en=1": mlx5's DV flow engine) are
 //! the device arguments EAL's -a gives the "pci" device (dpdk.rs eal_args),
 //! "" for none, as a PMD other than mlx5 (i40e, ixgbe) takes. No entry of
@@ -99,6 +107,9 @@ pub struct Config {
     pub gateway: Option<Ipv4Addr>,
     pub mtu: u16,
     pub cpus: Option<Vec<usize>>,
+    /// The status writer's CPUs (status.rs Writer); None: lib.rs
+    /// housekeeping_cpus picks them.
+    pub housekeeping_cpus: Option<Vec<usize>>,
     /// Each owner's connection limit.
     pub max_connections: usize,
     pub eal_args: Vec<String>,
@@ -119,7 +130,7 @@ pub struct Config {
     pub autocorking: bool,
 }
 
-const KEYS: [&str; 20] = [
+const KEYS: [&str; 21] = [
     "io",
     "pci",
     "devargs",
@@ -130,6 +141,7 @@ const KEYS: [&str; 20] = [
     "gateway",
     "mtu",
     "cpus",
+    "housekeeping_cpus",
     "max_connections",
     "eal_args",
     "status",
@@ -268,18 +280,37 @@ impl Config {
         if !(68..=9216).contains(&mtu) {
             return Err(format!("\"mtu\" {mtu} is not 68 to 9216"));
         }
-        let cpus = array(object, "cpus")?
-            .map(|cpus| {
-                cpus.iter()
-                    .map(|v| {
-                        v.as_u64()
-                            .and_then(|c| usize::try_from(c).ok())
-                            .filter(|&c| c < libc::CPU_SETSIZE as usize)
-                            .ok_or_else(|| format!("an entry of \"cpus\" is not a CPU number: {v}"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .transpose()?;
+        let cpu_list = |key: &str| {
+            array(object, key)?
+                .map(|cpus| {
+                    cpus.iter()
+                        .map(|v| {
+                            v.as_u64()
+                                .and_then(|c| usize::try_from(c).ok())
+                                .filter(|&c| c < libc::CPU_SETSIZE as usize)
+                                .ok_or_else(|| {
+                                    format!("an entry of \"{key}\" is not a CPU number: {v}")
+                                })
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()
+        };
+        let cpus = cpu_list("cpus")?;
+        let housekeeping_cpus = cpu_list("housekeeping_cpus")?;
+        if let Some(housekeeping) = &housekeeping_cpus {
+            if housekeeping.is_empty() {
+                return Err("\"housekeeping_cpus\" names no CPU".into());
+            }
+            if let Some(cpu) = housekeeping
+                .iter()
+                .find(|c| cpus.as_ref().is_some_and(|cpus| cpus.contains(c)))
+            {
+                return Err(format!(
+                    "\"housekeeping_cpus\" names CPU {cpu}, an owner's in \"cpus\""
+                ));
+            }
+        }
         let threads = owners + usize::from(peer.is_some());
         if let Some(cpus) = &cpus
             && cpus.len() != threads
@@ -402,6 +433,7 @@ impl Config {
             gateway,
             mtu: mtu as u16,
             cpus,
+            housekeeping_cpus,
             max_connections: max_connections as usize,
             eal_args,
             status,
@@ -485,6 +517,37 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(mbufs.mbufs_per_queue, Some(4095));
+    }
+
+    #[test]
+    fn housekeeping_cpus_are_cpu_numbers_beside_the_owners() {
+        assert_eq!(Config::parse(DPDK).unwrap().housekeeping_cpus, None);
+        let with = |list: &str| {
+            Config::parse(&DPDK.replace(
+                "\"cpus\"",
+                &format!("\"housekeeping_cpus\": {list}, \"cpus\""),
+            ))
+        };
+        assert_eq!(
+            with("[0, 16]").unwrap().housekeeping_cpus,
+            Some(vec![0, 16])
+        );
+        assert_eq!(
+            with("[]").unwrap_err(),
+            "\"housekeeping_cpus\" names no CPU"
+        );
+        assert_eq!(
+            with("[0, 4]").unwrap_err(),
+            "\"housekeeping_cpus\" names CPU 4, an owner's in \"cpus\""
+        );
+        assert_eq!(
+            with("[\"0\"]").unwrap_err(),
+            "an entry of \"housekeeping_cpus\" is not a CPU number: \"0\""
+        );
+        assert_eq!(
+            with("0").unwrap_err(),
+            "\"housekeeping_cpus\" is not an array: 0"
+        );
     }
 
     #[test]

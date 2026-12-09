@@ -4015,26 +4015,104 @@ fn both_counters(path: &std::path::Path, token: &str) -> [serde_json::Value; 2] 
     }
 }
 
+/// An inotify watch of a directory for files closed after reading
+/// (IN_CLOSE_NOWRITE) and renamed into it (IN_MOVED_TO).
+struct DirectoryWatch(std::os::fd::OwnedFd);
+
+impl DirectoryWatch {
+    fn new(directory: &std::path::Path) -> Self {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        // SAFETY: no pointers.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: a descriptor inotify_init1 just returned, owned here alone.
+        let watch = Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+        let path = CString::new(directory.as_os_str().as_bytes()).unwrap();
+        let mask = libc::IN_CLOSE_NOWRITE | libc::IN_MOVED_TO;
+        // SAFETY: a valid descriptor and NUL-terminated path.
+        let added = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) };
+        assert!(added >= 0, "{}", std::io::Error::last_os_error());
+        watch
+    }
+
+    /// Wait, at most until `deadline`, for an event of `mask` on the file
+    /// `name` of the directory; whether one came.
+    fn wait(&self, name: &std::ffi::OsStr, mask: u32, deadline: Instant) -> bool {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        const HEADER: usize = size_of::<libc::inotify_event>();
+        #[repr(C, align(8))]
+        struct Buffer([u8; 4096]);
+        let mut buffer = Buffer([0; 4096]);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let mut fd = libc::pollfd {
+                fd: self.0.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: polls one descriptor of `fd`, which outlives the call.
+            let ready = unsafe { libc::poll(&mut fd, 1, left.as_millis().max(1) as i32) };
+            assert!(ready >= 0, "{}", std::io::Error::last_os_error());
+            if ready == 0 {
+                return false;
+            }
+            // SAFETY: reads into `buffer`, which outlives the call.
+            let n = unsafe {
+                libc::read(
+                    self.0.as_raw_fd(),
+                    buffer.0.as_mut_ptr().cast(),
+                    buffer.0.len(),
+                )
+            };
+            assert!(n > 0, "{}", std::io::Error::last_os_error());
+            let (n, mut at, mut found) = (n as usize, 0, false);
+            while at + HEADER <= n {
+                // SAFETY: the kernel wrote a whole event at `at`, aligned.
+                let event = unsafe { &*buffer.0.as_ptr().add(at).cast::<libc::inotify_event>() };
+                let len = event.len as usize;
+                let named = &buffer.0[at + HEADER..at + HEADER + len];
+                let named = &named[..named.iter().position(|&b| b == 0).unwrap_or(len)];
+                found |= event.mask & mask != 0 && named == name.as_bytes();
+                at += HEADER + len;
+            }
+            if found {
+                return true;
+            }
+        }
+    }
+}
+
 /// This owner thread's (owner `owner`'s) shim counts from a counter
-/// snapshot `token` of the status file at `path` it answers itself: it
-/// syncs, a full drive each, until its
-/// answer is there. Returns the counts as they were before those syncs and
-/// as they are after them (the answering drive is the last, which the
-/// snapshot counts; each sync is a full drive and its clock read), without
-/// the empty polls, which the syncs' are not told apart from.
+/// snapshot `token` of the status file at `path` it answers itself: once
+/// the status writer told the owners of the request (it closes the request
+/// file then), it syncs once, a full drive that answers it, and waits for
+/// its answer to be written. Returns the counts as they were before that
+/// sync and as they are after it (the answering drive, which the snapshot
+/// counts, and its clock read), without the empty polls, which the sync's
+/// are not told apart from.
 fn own_shim(
     path: &std::path::Path,
     owner: usize,
     token: &str,
 ) -> (serde_json::Value, serde_json::Value) {
-    let request = format!("{}.snapshot", path.display());
-    std::fs::write(format!("{request}.tmp"), token).unwrap();
-    std::fs::rename(format!("{request}.tmp"), &request).unwrap();
-    let start = Instant::now();
-    let mut syncs = 0;
+    let request = std::path::PathBuf::from(format!("{}.snapshot", path.display()));
+    let directory = DirectoryWatch::new(path.parent().unwrap());
+    std::fs::write(format!("{}.tmp", request.display()), token).unwrap();
+    std::fs::rename(format!("{}.tmp", request.display()), &request).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    assert!(
+        directory.wait(
+            request.file_name().unwrap(),
+            libc::IN_CLOSE_NOWRITE,
+            deadline
+        ),
+        "the status writer did not read the request {token}"
+    );
+    assert_eq!(ntcp_mux_sync(), 0);
+    let syncs = 1;
     loop {
-        assert_eq!(ntcp_mux_sync(), 0);
-        syncs += 1;
         let now = status(path);
         let snapshot = &now["members"][owner]["snapshot"];
         if snapshot["token"] == token {
@@ -4047,7 +4125,10 @@ fn own_shim(
             }
             return (before, after);
         }
-        assert!(start.elapsed() < PATIENCE, "unanswered snapshot: {now}");
+        assert!(
+            directory.wait(path.file_name().unwrap(), libc::IN_MOVED_TO, deadline),
+            "unanswered snapshot: {now}"
+        );
     }
 }
 
