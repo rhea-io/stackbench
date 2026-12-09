@@ -2,10 +2,11 @@
 # and every DPDK's pkg-config -march) is built for: null, the build host's
 # (-march=native), or a -march name such as "skylake-avx512" (DPDK's
 # cpu_instruction_set) for machines other than the build host.
-{ pkgs, machine ? null }:
+# `debugInfo`: native/default.nix's (the flake's benchmarks-symbols).
+{ pkgs, machine ? null, debugInfo ? false }:
 
 let
-  native = import ./native { inherit pkgs; march = if machine == null then "native" else machine; };
+  native = import ./native { inherit pkgs debugInfo; march = if machine == null then "native" else machine; };
   selectStdenv = args: native.stdenv (import ./select-stdenv { inherit pkgs; } args);
   dpdkOf = import ./dpdk { inherit pkgs selectStdenv intel-ipsec-mb; };
   makeDPDK = args: dpdkOf (args // pkgs.lib.optionalAttrs (machine != null) {
