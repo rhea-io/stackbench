@@ -88,7 +88,17 @@
             vpp = import ./stacks/vpp { inherit pkgs libs; };
             fstack = import ./stacks/fstack { inherit pkgs libs; };
             gvisor = import ./stacks/gvisor { inherit pkgs libs; };
-            demikernel = import ./stacks/demikernel { inherit pkgs libs; };
+            # demikernel's rustc (1.70 nightly) predates debuginfo=line-tables-only (1.71);
+            # its debuginfo=1 is line tables and function scopes.
+            demikernel = import ./stacks/demikernel {
+              inherit pkgs;
+              libs =
+                if debugInfo then libs // {
+                  native = libs.native // {
+                    rustflags = builtins.replaceStrings [ "debuginfo=line-tables-only" ] [ "debuginfo=1" ] libs.native.rustflags;
+                  };
+                } else libs;
+            };
             ntcpStack = if debugInfo then ntcpLineTables ntcpOf else ntcpOf;
             symbols = if debugInfo then null else stacksFor machine true;
           };
