@@ -486,6 +486,11 @@
 //! that cannot answer (a malformed request, a failed read of the request
 //! file, inotify, poll(2) or a write of the status file) says so on stderr
 //! and aborts the process, as readers would wait for its answers forever.
+//! An answer to a request older than the 16 whose tokens the writer keeps
+//! (TOKENS_KEPT: an answer filled while the writer held the slot, put in
+//! at the owner's next drive after that many requests) is dropped, not
+//! written and no abort: the owner answers the latest at its next drive.
+//! Such an answer counts toward no request's outstanding owners.
 //!
 //! The writer runs on the configuration's "housekeeping_cpus", else on the
 //! CPUs the thread that called ntcp_mux_init could run on as it began, less
@@ -604,8 +609,9 @@ struct Shared {
     /// drive loads it (Answerer::due).
     requested: AtomicU64,
     /// The running owners that had not answered the latest request when
-    /// the writer made it, less the answers since: the answer that brings
-    /// it to 0 wakes the writer.
+    /// the writer made it, less the answers to the request each drive
+    /// found since (Answerer::answer): the answer that brings it to 0 wakes
+    /// the writer.
     outstanding: AtomicI64,
     /// The writer wrote the latest request's answers, or stopped waiting
     /// for all of them: every answer after wakes it.
@@ -1458,6 +1464,7 @@ impl Status {
             pending: Vec::new(),
             deadline: None,
             spare: Raw::new(),
+            dropped: 0,
             shared: Arc::clone(&shared),
         };
         let status = Self {
@@ -1659,7 +1666,9 @@ impl Answerer {
         self.filled = None;
         self.answered = filled;
         slot.answered.store(filled, Ordering::SeqCst);
-        let last = self.shared.outstanding.fetch_sub(1, Ordering::SeqCst) == 1;
+        // An answer filled for an earlier request than `seq` answers none
+        // the writer counts: it would take another owner's place.
+        let last = filled == seq && self.shared.outstanding.fetch_sub(1, Ordering::SeqCst) == 1;
         if last || self.shared.late.load(Ordering::SeqCst) {
             signal(&self.shared.wake);
         }
@@ -1840,6 +1849,9 @@ pub(crate) struct Writer {
     deadline: Option<u64>,
     /// An answer to swap into a slot for the one it holds.
     spare: Box<Raw>,
+    /// The answers collected that named a request older than the tokens
+    /// kept, dropped unwritten.
+    dropped: u64,
 }
 
 impl Writer {
@@ -1896,11 +1908,12 @@ impl Writer {
             );
             let raw = &mut *self.spare;
             self.collected[owner] = raw.seq;
+            // An answer filled before the writer held the slot, put in at
+            // the owner's next drive after more than TOKENS_KEPT requests:
+            // dropped, as that drive left the owner to answer the latest.
             let Some((_, token)) = self.tokens.iter().find(|&&(seq, _)| seq == raw.seq) else {
-                return Err(io::Error::other(format!(
-                    "owner {owner} answered request {}, older than the {TOKENS_KEPT} kept",
-                    raw.seq
-                )));
+                self.dropped += 1;
+                continue;
             };
             let values = answer_values(raw, slot.cpu_ns()?);
             // A later answer of the owner's in place of one not written.
@@ -2740,6 +2753,81 @@ mod tests {
             value["members"][0]["snapshot"]["counters"]["handoffs_dropped"],
             7
         );
+        std::fs::remove_file(status.request_path()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn an_answer_put_in_after_its_token_went_is_dropped_and_counts_toward_no_request() {
+        let path =
+            std::env::temp_dir().join(format!("ntcp-mux-status-stale-{}.json", std::process::id()));
+        let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let read =
+            || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+        let (status, mut writer) =
+            Status::unstarted(path.clone(), Map::new(), &[address, address]).unwrap();
+        let (mut first, mut second) = (status.answerer(0).unwrap(), status.answerer(1).unwrap());
+        run(&status, 0);
+        run(&status, 1);
+        let shared = Arc::clone(&status.shared);
+        let outstanding = || shared.outstanding.load(Ordering::SeqCst);
+        let writes = || shared.hooks.wait(|_| true).writes;
+        let signals = || {
+            let mut signals = 0u64;
+            // SAFETY: reads 8 bytes into `signals`; EAGAIN when there are none.
+            let n = unsafe { libc::read(shared.wake.as_raw_fd(), (&raw mut signals).cast(), 8) };
+            (n, signals)
+        };
+        std::fs::write(status.request_path(), "stale").unwrap();
+        assert!(!writer.step(true, 0).unwrap());
+        let stale = first.due().unwrap();
+        // Owner 0 fills its answer while the writer holds its slot.
+        let held = status.shared.slots[0].raw.lock().unwrap();
+        let mut fills = 0;
+        assert!(!first.answer(stale, |raw| {
+            fills += 1;
+            raw.counters.handoffs_dropped = 7;
+        }));
+        drop(held);
+        // More requests than the writer keeps the tokens of, owner 0 making
+        // no drive in them.
+        for i in 1..=TOKENS_KEPT + 1 {
+            std::fs::write(status.request_path(), format!("r{i}")).unwrap();
+            assert!(!writer.step(true, 0).unwrap());
+        }
+        let latest = stale + TOKENS_KEPT as u64 + 1;
+        assert_eq!(
+            writer.tokens.front().unwrap().0,
+            latest - TOKENS_KEPT as u64 + 1
+        );
+        assert_eq!((first.due(), outstanding()), (Some(latest), 2));
+        // Owner 0's next drive puts the stale fill in, filling nothing: it
+        // answers no request the writer counts, and leaves the latest due.
+        assert!(first.answer(latest, |_| fills += 1));
+        assert_eq!((fills, first.due(), outstanding()), (1, Some(latest), 2));
+        assert_eq!(signals().0, -1);
+        // The writer drops it: no error, nothing written.
+        assert!(!writer.step(false, 0).unwrap());
+        assert_eq!((writer.dropped, writer.collected[0]), (1, stale));
+        assert!(writer.pending.is_empty());
+        assert_eq!(writes(), 0);
+        assert_eq!(read()["members"][0]["snapshot"], Value::Null);
+        // Owner 0 answers the latest, then owner 1, whose answer is the
+        // last and wakes the writer, which writes both.
+        assert!(first.answer(latest, |raw| raw.counters.handoffs_dropped = 9));
+        assert_eq!((first.due(), outstanding()), (None, 1));
+        assert_eq!(signals().0, -1);
+        assert!(second.answer(latest, |raw| raw.counters.handoffs_dropped = 11));
+        assert_eq!((outstanding(), signals()), (0, (8, 1)));
+        assert!(writer.step(false, 0).unwrap());
+        assert_eq!((writes(), writer.dropped), (1, 1));
+        let value = read();
+        let token = format!("r{}", TOKENS_KEPT + 1);
+        for (owner, n) in [(0, 9), (1, 11)] {
+            let snapshot = &value["members"][owner]["snapshot"];
+            assert_eq!(snapshot["token"], json!(token), "{owner}");
+            assert_eq!(snapshot["counters"]["handoffs_dropped"], n, "{owner}");
+        }
         std::fs::remove_file(status.request_path()).unwrap();
         std::fs::remove_file(&path).unwrap();
     }
