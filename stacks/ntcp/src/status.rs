@@ -268,16 +268,25 @@
 //! 5d36da54 it is always on where the Network supports it, which takes a
 //! DPDK port and no receive timestamps, so never with the residence
 //! diagnostic, never on the loopback link, and false until an owner starts)
-//! and whether any owner's latest counters found it engaged ("active",
-//! Network::fast_path_active: a flow graduated to it).
+//! and whether any owner's latest counters found a connection on it
+//! ("active", the owners' "active").
 //!
-//! Every "counters" also holds "fast_path", the owner's: "supported" and
-//! "active" as above, then ntcp_native::FastPathStats under its field names,
-//! "rx_fallbacks" and "tx_fallbacks" the core's fallbacks by reason (ntcp's
-//! FastPathRxFallbackReason and FastPathTxFallbackReason name()).
-//! "retx_ring_slots", "retx_ring_peak_slots" and "retx_ring_live" are
-//! levels, the rest only grow; "tx_retx_ring_full" is also in tx_fallbacks'
-//! "retx_ring_full". All are 0 where the fast path is not supported. They are read with the counters, at a
+//! Every "counters" also holds "fast_path", the owner's: "supported" as
+//! above, "active" whether a connection is on the fast path now
+//! (Network::fast_path_active_flows() > 0, ntcp 8033cd72; not
+//! Network::fast_path_active, which stays true once a flow graduated, after
+//! the last one left too) and "active_flows" that count, then
+//! ntcp_native::FastPathStats under its field names, its per-reason arrays
+//! as objects of one count per reason name(): "rx_fallbacks" and
+//! "tx_fallbacks" the core's fallbacks (ntcp's FastPathRxFallbackReason and
+//! FastPathTxFallbackReason), "exits" the flows that left the fast path
+//! (FastPathExitReason) and "graduate_rejects" the graduations it refused
+//! (FastPathGraduateRejectReason). "graduations" counts the flows that
+//! entered it: active_flows plus the sum of "exits". "retx_ring_slots",
+//! "retx_ring_peak_slots", "retx_ring_live", "active_flows" and
+//! "sync_pending_flows" (connections parked for memory to resync their fast
+//! path state) are levels, the rest only grow; "tx_retx_ring_full" is also
+//! in tx_fallbacks' "retx_ring_full". All are 0 where the fast path is not supported. They are read with the counters, at a
 //! snapshot and when the owner finishes, never on a drive's path.
 //!
 //! "checksum_offload" tells whether the shim asked its port for TCP
@@ -418,7 +427,7 @@ struct Member {
     tcp_segmentation: Value,
     rx_frame_budget: Value,
     // The owner's Network's, for the header's "fast_path": its
-    // fast_path_supported once it started, fast_path_active as its latest
+    // fast_path_supported once it started, its "active" as its latest
     // counters found it.
     fast_path_supported: bool,
     fast_path_active: bool,
@@ -452,8 +461,8 @@ pub fn take_counters(net: &dyn crate::engine::Engine) -> Value {
 }
 
 /// The fast path's state and counts of `net` as "counters"'s "fast_path"
-/// names them: ntcp_native::FastPathStats under its field names, the core's
-/// per-reason fallbacks by their name().
+/// names them: ntcp_native::FastPathStats under its field names, its
+/// per-reason counts by their reason's name().
 fn fast_path(net: &dyn crate::engine::Engine) -> Value {
     let stats = net.fast_path_stats();
     let rx_fallbacks: Map<String, Value> = ntcp_native::FastPathRxFallbackReason::ALL
@@ -474,9 +483,27 @@ fn fast_path(net: &dyn crate::engine::Engine) -> Value {
             )
         })
         .collect();
+    let exits: Map<String, Value> = ntcp_native::FastPathExitReason::ALL
+        .into_iter()
+        .map(|reason| (reason.name().to_owned(), stats.exit_count(reason).into()))
+        .collect();
+    let graduate_rejects: Map<String, Value> = ntcp_native::FastPathGraduateRejectReason::ALL
+        .into_iter()
+        .map(|reason| {
+            (
+                reason.name().to_owned(),
+                stats.graduate_reject_count(reason).into(),
+            )
+        })
+        .collect();
     json!({
         "supported": net.fast_path_supported(),
-        "active": net.fast_path_active(),
+        "active": net.fast_path_active_flows() > 0,
+        "active_flows": stats.active_flows,
+        "sync_pending_flows": stats.sync_pending_flows,
+        "graduations": stats.graduations,
+        "exits": exits,
+        "graduate_rejects": graduate_rejects,
         "retx_ring_evictions": stats.retx_ring_evictions,
         "pto_promotions": stats.pto_promotions,
         "delack_promotions": stats.delack_promotions,
@@ -1778,7 +1805,7 @@ mod tests {
     fn take_counters_exports_fast_path_stats() {
         struct StatsEngine {
             supported: bool,
-            active: bool,
+            active_flows: usize,
             stats: ntcp_native::FastPathStats,
         }
         impl crate::engine::Engine for StatsEngine {
@@ -1986,8 +2013,8 @@ mod tests {
             fn fast_path_supported(&self) -> bool {
                 self.supported
             }
-            fn fast_path_active(&self) -> bool {
-                self.active
+            fn fast_path_active_flows(&self) -> usize {
+                self.active_flows
             }
             fn fast_path_stats(&self) -> ntcp_native::FastPathStats {
                 self.stats
@@ -2013,14 +2040,21 @@ mod tests {
             retx_ring_live: 19,
             tx_fast_writes: 250,
             tx_fast_wire_packets: 100,
+            active_flows: 2,
+            sync_pending_flows: 1,
+            graduations: 9,
             ..Default::default()
         };
         stats.rx_fallbacks[ntcp_native::FastPathRxFallbackReason::SeqOutOfOrder.index()] = 14;
         stats.tx_fallbacks[ntcp_native::FastPathTxFallbackReason::CwndOrWindowLimited.index()] = 15;
+        stats.exits[ntcp_native::FastPathExitReason::PtoPromotion.index()] = 4;
+        stats.exits[ntcp_native::FastPathExitReason::ConnectionClosed.index()] = 3;
+        stats.graduate_rejects
+            [ntcp_native::FastPathGraduateRejectReason::WindowOrCwndSmall.index()] = 6;
 
         let mut engine = StatsEngine {
             supported: true,
-            active: true,
+            active_flows: 2,
             stats,
         };
         let exported = &take_counters(&engine)["fast_path"];
@@ -2053,14 +2087,43 @@ mod tests {
         assert_eq!(tx.len(), ntcp_native::FastPathTxFallbackReason::COUNT);
         assert_eq!(tx["cwnd_or_window_limited"], 15);
         assert_eq!(tx.values().filter(|v| *v != 0).count(), 1);
+        assert_eq!(exported["active_flows"], 2);
+        assert_eq!(exported["sync_pending_flows"], 1);
+        assert_eq!(exported["graduations"], 9);
+        let exits = exported["exits"].as_object().unwrap();
+        assert_eq!(exits.len(), ntcp_native::FastPathExitReason::COUNT);
+        assert_eq!(exits["pto_promotion"], 4);
+        assert_eq!(exits["connection_closed"], 3);
+        assert_eq!(exits.values().filter(|v| *v != 0).count(), 2);
+        let rejects = exported["graduate_rejects"].as_object().unwrap();
+        assert_eq!(
+            rejects.len(),
+            ntcp_native::FastPathGraduateRejectReason::COUNT
+        );
+        assert_eq!(rejects["window_or_cwnd_small"], 6);
+        assert_eq!(rejects.values().filter(|v| *v != 0).count(), 1);
+
+        // Every flow gone after some graduated (Network::fast_path_active
+        // would stay true): not active.
+        engine.active_flows = 0;
+        engine.stats.active_flows = 0;
+        engine.stats.exits[ntcp_native::FastPathExitReason::ConnectionClosed.index()] = 5;
+        let drained = &take_counters(&engine)["fast_path"];
+        assert_eq!(drained["active"], false);
+        assert_eq!(drained["active_flows"], 0);
+        assert_eq!(drained["graduations"], 9);
+        assert_eq!(drained["exits"]["connection_closed"], 5);
 
         engine.supported = false;
-        engine.active = false;
         engine.stats = ntcp_native::FastPathStats::default();
         let off = &take_counters(&engine)["fast_path"];
         assert_eq!(off["supported"], false);
         assert_eq!(off["active"], false);
         assert_eq!(off["tx_fast_writes"], 0);
+        assert_eq!(off["active_flows"], 0);
+        assert_eq!(off["graduations"], 0);
+        assert_eq!(off["exits"]["connection_closed"], 0);
+        assert_eq!(off["graduate_rejects"]["window_or_cwnd_small"], 0);
     }
 
     fn take_none() -> (Value, Value, Value) {

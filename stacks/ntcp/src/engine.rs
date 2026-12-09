@@ -282,8 +282,10 @@ pub trait Engine {
     fn fast_path_supported(&self) -> bool {
         false
     }
-    fn fast_path_active(&self) -> bool {
-        false
+    /// The connections on the fast path now (ntcp 8033cd72; not the sticky
+    /// Network::fast_path_active, which stays true once a flow graduated).
+    fn fast_path_active_flows(&self) -> usize {
+        0
     }
     fn fast_path_stats(&self) -> FastPathStats {
         FastPathStats::default()
@@ -445,8 +447,8 @@ impl<P: Backend> Engine for Network<P> {
     fn fast_path_supported(&self) -> bool {
         Network::fast_path_supported(self)
     }
-    fn fast_path_active(&self) -> bool {
-        Network::fast_path_active(self)
+    fn fast_path_active_flows(&self) -> usize {
+        Network::fast_path_active_flows(self)
     }
     fn fast_path_stats(&self) -> FastPathStats {
         Network::fast_path_stats(self)
