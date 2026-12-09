@@ -29,10 +29,10 @@ rx-poll-window = ["dpdk", "ntcp-io-dpdk/rx-poll-window"]
 
 # The flake input "ntcp" pins the same rev.
 [dependencies]
-ntcp = { git = "https://github.com/minhuw/ntcp", rev = "8033cd729b36e58e2d02f612ca80bd42814098e1" }
-ntcp-native = { git = "https://github.com/minhuw/ntcp", rev = "8033cd729b36e58e2d02f612ca80bd42814098e1" }
-ntcp-io = { git = "https://github.com/minhuw/ntcp", rev = "8033cd729b36e58e2d02f612ca80bd42814098e1" }
-ntcp-io-dpdk = { git = "https://github.com/minhuw/ntcp", rev = "8033cd729b36e58e2d02f612ca80bd42814098e1", features = ["native"], optional = true }
+ntcp = { git = "https://github.com/minhuw/ntcp", rev = "9f4ae3e92b39e28c32543c647ee30ed25f47a1c5" }
+ntcp-native = { git = "https://github.com/minhuw/ntcp", rev = "9f4ae3e92b39e28c32543c647ee30ed25f47a1c5" }
+ntcp-io = { git = "https://github.com/minhuw/ntcp", rev = "9f4ae3e92b39e28c32543c647ee30ed25f47a1c5" }
+ntcp-io-dpdk = { git = "https://github.com/minhuw/ntcp", rev = "9f4ae3e92b39e28c32543c647ee30ed25f47a1c5", features = ["native"], optional = true }
 libc = "0.2"
 serde_json = "1"
 
