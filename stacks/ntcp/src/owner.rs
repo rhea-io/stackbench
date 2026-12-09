@@ -161,6 +161,17 @@ const WORK_BUDGET: WorkBudget = WorkBudget::new(64, 64, 64, 64);
 /// ring sizes stay its own.
 const SERVICE_RECEIVE_BUDGET: usize = 300;
 
+/// The time since the last service's start from which a read or write call
+/// on a socket of a busy-polled backend (DPDK's) serves first, with one
+/// drive of WORK_BUDGET (`Owner::serve_between`): a caller that runs long on
+/// what one service handed out (mtd on ~45 pipelined requests a frame, ~1 µs
+/// each) would otherwise leave the NIC's RX ring unpolled for milliseconds, and a 1024-descriptor
+/// ring fills in ~2.3 ms at the rate that overflowed it. 200 µs is under a
+/// tenth of that. What the drive receives waits in the connections' receive
+/// queues and its events in the ready lists for the next epoll_wait, as a
+/// sync's.
+const CALL_RECEIVE_GAP_NS: u64 = 200_000;
+
 /// Work per drive of a flush: transmit only; input and timers wait for the
 /// next epoll_wait or sync.
 const FLUSH_BUDGET: WorkBudget = WorkBudget::new(0, WORK_BUDGET.transmit, 0, 0);
@@ -887,8 +898,9 @@ impl Shim {
 pub const POLL_GAP_SCHEME: &str = "TSC cycles: one bucket per value below 16, then 8 per power of two \
                                    up to u64::MAX; keys are lower bounds";
 
-/// The TSC, read once per service (`Owner::service`) and never else on a
-/// drive's path: no clock_gettime, no syscall.
+/// The TSC, read once per service (`Owner::service`) and per read or write
+/// call on a socket (`Owner::serve_between`), never else on a drive's path:
+/// no clock_gettime, no syscall.
 #[inline(always)]
 fn tsc() -> u64 {
     // SAFETY: RDTSC is on every x86_64 CPU, the shim's only target.
@@ -915,9 +927,24 @@ pub fn tsc_hz() -> u64 {
     })
 }
 
+/// `ns` nanoseconds in cycles of a TSC of `hz`.
+fn cycles_of(ns: u64, hz: u64) -> u64 {
+    u64::try_from(u128::from(ns) * u128::from(hz) / 1_000_000_000).expect("cycles within u64")
+}
+
+/// Whether a call at TSC `now` serves first: `gap` cycles or more since the
+/// last service's start at `last`. A TSC behind it (another CPU's,
+/// unsynchronized) is no time.
+#[inline(always)]
+fn receive_due(now: u64, last: u64, gap: u64) -> bool {
+    now.saturating_sub(last) >= gap
+}
+
 /// The time from the start of each of an owner's services (`Owner::service`:
 /// one per pass of epoll_wait's loop, per sync and per step of a blocking
-/// call or a lingering close) to the start of its next, in TSC cycles, over
+/// call or a lingering close; `Owner::serve_now`: one per read or write call
+/// CALL_RECEIVE_GAP_NS after the last) to the start of its next: the
+/// longest the owner went without a receive, in TSC cycles, over
 /// the owner's whole run whatever its connections: its first service has no
 /// gap. A service reads the TSC once; the rest is a few additions, a
 /// leading-zero count and a compare. The owner's copies of its counts for a
@@ -1041,6 +1068,13 @@ impl PollGap {
             self.sum += gap;
             self.max_since_read = self.max_since_read.max(gap);
         }
+    }
+
+    /// Whether a service is due at TSC `now`: `gap` cycles or more since
+    /// the last service's start (`receive_due`); none before the first.
+    #[inline(always)]
+    fn due(&self, now: u64, gap: u64) -> bool {
+        self.last.is_some_and(|last| receive_due(now, last, gap))
     }
 
     /// A snapshot copy took `cycles` (one TSC pair around it): counted,
@@ -1297,6 +1331,9 @@ pub struct Owner {
     refusals: Refusals,
     shim: Shim,
     poll_gap: PollGap,
+    /// The TSC cycles from a service's start at which a read or write call
+    /// serves first (`Owner::receive_gap`).
+    receive_gap: u64,
     /// A listener opened or closed since `take_listeners_changed`.
     listeners_changed: bool,
     /// The owner's end of the status file's snapshots (status.rs
@@ -1307,6 +1344,9 @@ pub struct Owner {
     /// A unit test's clock in place of CLOCK_MONOTONIC.
     #[cfg(test)]
     clock: fn() -> u64,
+    /// A unit test's TSC in place of RDTSC, for the services' starts.
+    #[cfg(test)]
+    cycles: fn() -> u64,
 }
 
 fn ipv4(address: SocketAddr) -> SocketAddrV4 {
@@ -1328,6 +1368,13 @@ impl Owner {
         wake: Option<OwnedFd>,
         answerer: Option<crate::status::Answerer>,
     ) -> Self {
+        // A unit test's counts of drives and clock reads per call are exact
+        // on the real TSC: the tests of the calls' services set theirs.
+        let receive_gap = if cfg!(test) {
+            u64::MAX
+        } else {
+            Self::receive_gap(net.wait_fd().is_some(), tsc_hz())
+        };
         Self {
             address,
             max_connections,
@@ -1355,11 +1402,27 @@ impl Owner {
             refusals: Refusals::default(),
             shim: Shim::default(),
             poll_gap: PollGap::new(tsc_hz()),
+            receive_gap,
             listeners_changed: false,
             answerer,
             probe: None,
             #[cfg(test)]
             clock: monotonic_ns,
+            #[cfg(test)]
+            cycles: tsc,
+        }
+    }
+
+    /// The cycles of a TSC of `hz` from a service's start at which a read
+    /// or write call serves first (`serve_between`): CALL_RECEIVE_GAP_NS on
+    /// a busy-polled backend (DPDK's, no descriptor: `wait`), whose RX ring
+    /// is dropped from once full; never on one the owner sleeps on, whose
+    /// arrivals the kernel queues.
+    fn receive_gap(wait: bool, hz: u64) -> u64 {
+        if wait {
+            u64::MAX
+        } else {
+            cycles_of(CALL_RECEIVE_GAP_NS, hz)
         }
     }
 
@@ -1469,6 +1532,18 @@ impl Owner {
     #[cfg(test)]
     fn clock(&self) -> u64 {
         (self.clock)()
+    }
+
+    /// The TSC, for a service's start.
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn cycles(&self) -> u64 {
+        tsc()
+    }
+
+    #[cfg(test)]
+    fn cycles(&self) -> u64 {
+        (self.cycles)()
     }
 
     fn drive(&mut self, budget: WorkBudget) -> Option<DriveReport> {
@@ -1669,7 +1744,38 @@ impl Owner {
     /// the events they raised; the last drive's report, and whether events
     /// remain.
     fn service(&mut self) -> (Option<DriveReport>, bool) {
-        self.poll_gap.record(tsc());
+        let now = self.cycles();
+        self.serve(now, SERVICE_RECEIVE_BUDGET)
+    }
+
+    /// A read or write call on a socket serves first once
+    /// CALL_RECEIVE_GAP_NS passed since the last service's start: one drive
+    /// (`serve_now`). One RDTSC; neither call reads a clock before its work
+    /// otherwise.
+    #[inline(always)]
+    fn serve_between(&mut self) {
+        let now = self.cycles();
+        if self.poll_gap.due(now, self.receive_gap) {
+            self.serve_now(now);
+        }
+    }
+
+    /// A service started at TSC `now` within a read or write call: one full
+    /// drive (a budget of WORK_BUDGET.receive frames stops the loop after
+    /// it, whatever it received) and the drain of its events, which wait in
+    /// the ready lists for the next epoll_wait. It counts as a service: a
+    /// full drive (drives_service, received_per_drive) and the start of a
+    /// poll gap, so that the gaps are the owner's longest without a receive.
+    #[cold]
+    #[inline(never)]
+    fn serve_now(&mut self, now: u64) {
+        self.serve(now, WORK_BUDGET.receive);
+    }
+
+    /// A service started at TSC `now`: full drives until `budget` frames
+    /// are in (`service`).
+    fn serve(&mut self, now: u64, budget: usize) -> (Option<DriveReport>, bool) {
+        self.poll_gap.record(now);
         // The Readables of reads that left something to read, before an
         // arrival the drive receives joins them.
         if self.read_left {
@@ -1685,10 +1791,7 @@ impl Owner {
             self.shim.received_per_drive[usize::from(RECEIVE_BUCKET[r.received])] += 1;
             self.shim.transmitted_per_service_drive[transmit_bucket(r.transmitted)] += 1;
             received += r.received;
-            if r.received < WORK_BUDGET.receive
-                || !r.more_work
-                || received >= SERVICE_RECEIVE_BUDGET
-            {
+            if r.received < WORK_BUDGET.receive || !r.more_work || received >= budget {
                 break report;
             }
         };
@@ -2413,6 +2516,7 @@ impl Owner {
             self.socket_mut(fd)?;
             return Ok(0);
         }
+        self.serve_between();
         loop {
             // The socket, borrowed apart from the network and the probe.
             let socket = Self::socket_in(&mut self.descriptors, fd)?;
@@ -2550,6 +2654,9 @@ impl Owner {
             self.socket_mut(fd)?;
             return Ok(0);
         }
+        // Before the write's own drive count is taken: a full drive here
+        // takes ACKs in as a wait's would.
+        self.serve_between();
         let mut total = 0usize;
         loop {
             let service = self.shim.drives_service;
@@ -4686,6 +4793,114 @@ mod tests {
     fn a_drive_that_received_more_than_its_budget_is_refused_loudly() {
         let (mut owner, _) = busy(2, &[WORK_BUDGET.receive + 1]);
         let _ = owner.sync();
+    }
+
+    thread_local! {
+        /// The TSC an owner's `test_tsc` reads, which a test sets.
+        static TEST_TSC: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    fn test_tsc() -> u64 {
+        TEST_TSC.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_busy_polled_owners_calls_serve_from_200_us_after_a_service_and_others_never() {
+        // 200 µs of a 3 GHz TSC.
+        assert_eq!(Owner::receive_gap(false, 3_000_000_000), 600_000);
+        assert_eq!(Owner::receive_gap(false, 2_100_000_000), 420_000);
+        assert_eq!(Owner::receive_gap(true, 3_000_000_000), u64::MAX);
+        // From the gap on, never before it; a TSC behind the last is no
+        // time, and a gap of u64::MAX never passes.
+        assert!(!receive_due(1_599_999, 1_000_000, 600_000));
+        assert!(receive_due(1_600_000, 1_000_000, 600_000));
+        assert!(!receive_due(999_999, 1_000_000, 1));
+        assert!(!receive_due(u64::MAX - 1, 0, u64::MAX));
+    }
+
+    #[test]
+    fn reads_and_writes_without_a_wait_serve_one_drive_each_time_200_us_passed_never_more_often() {
+        const GAP: u64 = 600_000;
+        let full = WORK_BUDGET.receive;
+        // The pass's service receives nothing; each call's drive a full
+        // ring, with more work, and still drives once.
+        let (mut owner, drives) = busy(2, &[0, full, full, full, full]);
+        owner.cycles = test_tsc;
+        owner.receive_gap = Owner::receive_gap(false, 3_000_000_000);
+        assert_eq!(owner.receive_gap, GAP);
+        let fd = owner
+            .socket_create(libc::AF_INET, libc::SOCK_STREAM, 0)
+            .unwrap();
+        let mut buffer = [0u8; 8];
+        let mut call = |owner: &mut Owner, write: bool| {
+            if write {
+                assert_eq!(owner.write(fd, &[b"x"]), Err(libc::ENOTCONN));
+            } else {
+                assert_eq!(owner.read_one(fd, &mut buffer), Err(libc::ENOTCONN));
+            }
+        };
+        // Before the first service no gap runs: no drive.
+        TEST_TSC.with(|tsc| tsc.set(5 * GAP));
+        call(&mut owner, true);
+        call(&mut owner, false);
+        assert_eq!((drives.borrow().full, owner.poll_gap.count), (0, 0));
+        // The pass's service, then the app's calls at these TSCs since it,
+        // with no epoll_wait: (TSC, a write or a read, serves).
+        let start = 1 << 40;
+        TEST_TSC.with(|tsc| tsc.set(start));
+        assert_eq!(owner.sync(), Ok(0));
+        assert_eq!((drives.borrow().full, drives.borrow().drains), (1, 1));
+        let script = [
+            (1, true, false),
+            (GAP - 1, false, false),
+            (GAP - 1, true, false),
+            (GAP, true, true),
+            (GAP + 1, false, false),
+            (2 * GAP - 1, true, false),
+            (2 * GAP, false, true),
+            (2 * GAP, true, false),
+            (5 * GAP + 7, true, true),
+            // A TSC behind the last service's (another CPU's): no time.
+            (5 * GAP + 6, false, false),
+            (6 * GAP + 6, true, false),
+            (6 * GAP + 7, false, true),
+            (6 * GAP + 8, true, false),
+        ];
+        let (mut served, mut last) = (0, start);
+        for (since, write, serves) in script {
+            let now = start + since;
+            TEST_TSC.with(|tsc| tsc.set(now));
+            call(&mut owner, write);
+            served += u64::from(serves);
+            if serves {
+                last = now;
+            }
+            // One drive per serving call, its events drained into the ready
+            // lists for the next wait, and a poll gap ended there.
+            let seen = drives.borrow();
+            assert_eq!(
+                (seen.full, seen.flush, seen.drains),
+                (1 + served, 0, 1 + served),
+                "{since} {write}"
+            );
+            assert_eq!(owner.poll_gap.last, Some(last), "{since} {write}");
+            assert_eq!(owner.poll_gap.count, served, "{since} {write}");
+        }
+        assert_eq!(served, 4);
+        // The gaps the calls ended: from the service to the first, and
+        // between theirs.
+        assert_eq!(owner.poll_gap.sum, 6 * GAP + 7);
+        assert_eq!(owner.poll_gap.max_since_read, 3 * GAP + 7);
+        // Counted as full drives: the service's empty one and four full.
+        let shim = owner.shim();
+        assert_eq!(shim.drives_service, 5);
+        assert_eq!(shim.received_per_drive, [1, 0, 0, 0, 0, 0, 4], "{shim:?}");
+        // The next wait drives as before: its service's gap starts anew.
+        let epfd = owner.epoll_create().unwrap();
+        TEST_TSC.with(|tsc| tsc.set(start + 7 * GAP));
+        assert!(owner.epoll_wait(epfd, 8, 0).unwrap().is_empty());
+        assert_eq!(owner.poll_gap.last, Some(start + 7 * GAP));
+        assert_eq!(drives.borrow().full, 6);
     }
 
     #[test]
