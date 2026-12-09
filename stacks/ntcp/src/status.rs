@@ -456,7 +456,11 @@
 //! being renamed into place or closed after a write (IN_MOVED_TO,
 //! IN_CLOSE_WRITE), reading the request file only at its first look and
 //! after such an event of it (or a queue overflow), and blocks in poll(2)
-//! between them: it never spins. A token not the latest request's is a new
+//! between them: it never spins. A missing request file, or one empty or
+//! only whitespace (a write in place truncated it and has not written yet;
+//! its close is the next event), requests nothing and leaves the latest
+//! request as it was; one not UTF-8 is malformed. A token not the latest
+//! request's is a new
 //! request: the writer numbers it and stores the number in an atomic every
 //! owner loads, relaxed, in each drive (Answerer::due), and closes the
 //! request file after that (an IN_CLOSE_NOWRITE of it tells a watcher the
@@ -479,7 +483,9 @@
 //! writes it; an owner's start, change of listeners and finish write the
 //! file from the owner's thread the same way, and of two writes that end
 //! out of order the earlier state is not renamed over the later. A writer
-//! that cannot answer says so on stderr once and answers no more.
+//! that cannot answer (a malformed request, a failed read of the request
+//! file, inotify, poll(2) or a write of the status file) says so on stderr
+//! and aborts the process, as readers would wait for its answers forever.
 //!
 //! The writer runs on the configuration's "housekeeping_cpus", else on the
 //! CPUs the thread that called ntcp_mux_init could run on as it began, less
@@ -1772,6 +1778,8 @@ impl RequestWatch {
     /// Look for a request: the request file's token if inotify says it
     /// changed since the last read (or at the first look), else none; with
     /// the file still open, for the caller to close once it acted on it.
+    /// A missing file and an unwritten one (request_token) are none; one
+    /// not UTF-8 is an error.
     fn look(&mut self) -> io::Result<Option<(String, std::fs::File)>> {
         use std::io::Read;
         // Before the file is read: a change after that read is the next
@@ -1781,23 +1789,34 @@ impl RequestWatch {
             return Ok(None);
         }
         self.reads += 1;
-        let mut text = String::new();
+        let mut bytes = Vec::new();
         let file = match std::fs::File::open(&self.request)
-            .and_then(|mut file| file.read_to_string(&mut text).map(|_| file))
+            .and_then(|mut file| file.read_to_end(&mut bytes).map(|_| file))
         {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let token = text.trim().to_owned();
-        if token.is_empty() {
-            return Err(io::Error::new(
+        match request_token(&bytes) {
+            Ok(token) => Ok(token.map(|token| (token.to_owned(), file))),
+            Err(e) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("{}: an empty snapshot request", self.request.display()),
-            ));
+                format!(
+                    "{}: a snapshot request not UTF-8: {e}",
+                    self.request.display()
+                ),
+            )),
         }
-        Ok(Some((token, file)))
     }
+}
+
+/// The token the request file's `bytes` hold: none if they are empty or
+/// only whitespace, as an in-place write leaves the file between its
+/// truncation and its write (that write's close, IN_CLOSE_WRITE, makes the
+/// writer read it again); malformed if they are not UTF-8.
+fn request_token(bytes: &[u8]) -> Result<Option<&str>, std::str::Utf8Error> {
+    let token = std::str::from_utf8(bytes)?.trim();
+    Ok((!token.is_empty()).then_some(token))
 }
 
 /// The status writer: one thread per Status, on the housekeeping CPUs, that
@@ -1955,17 +1974,27 @@ impl Writer {
         self.flush(now)
     }
 
-    /// Serve requests until `stop` is signalled; an error is told on stderr
-    /// once, after which no request is answered.
+    /// A writer that cannot answer: told on stderr, it aborts the process,
+    /// as readers would wait for answers forever.
+    fn fail(&self, e: io::Error) -> ! {
+        crate::diagnose(
+            &format!(
+                "counter snapshot of {} (aborting)",
+                self.shared.path.display()
+            ),
+            e,
+        );
+        std::process::abort()
+    }
+
+    /// Serve requests until `stop` is signalled; an error aborts the
+    /// process (`fail`).
     fn run(mut self, stop: OwnedFd) {
         let mut look = true;
         loop {
             let now = crate::owner::monotonic_ns();
             match self.step(look, now) {
-                Err(e) => {
-                    crate::diagnose("counter snapshot (answering no more)", e);
-                    return;
-                }
+                Err(e) => self.fail(e),
                 // Answers that came before `late` was set signalled nothing.
                 Ok(true) => {
                     look = false;
@@ -1995,8 +2024,7 @@ impl Writer {
                     look = false;
                     continue;
                 }
-                crate::diagnose("counter snapshot (answering no more)", e);
-                return;
+                self.fail(e);
             }
             if fds[2].revents != 0 {
                 return;
@@ -2355,7 +2383,8 @@ mod tests {
     /// Request a snapshot of `status` with `token` as the harness does,
     /// renamed into place whole: a started writer's first look reads the
     /// request file with no event of it, and so can read a write in place
-    /// truncated and not written yet (an empty request, which stops it).
+    /// truncated and not written yet (an empty request, which requests
+    /// nothing until the write's close).
     fn request(status: &Status, token: &str) {
         let request = status.request_path();
         let staged = suffixed(&request, ".tmp");
@@ -2424,10 +2453,86 @@ mod tests {
             4
         );
         assert_eq!(taken.get(), 2);
+        // Empty, as a write in place leaves it truncated: nothing due, the
+        // previous answer intact; a token written after is answered.
         std::fs::write(&request, "").unwrap();
-        assert!(writer.step(true, 0).is_err());
+        round(&mut writer, &mut answerer, take(5));
+        assert_eq!(answerer.due(), None);
+        assert_eq!(read()["members"][1]["snapshot"]["token"], "second");
+        assert_eq!(
+            read()["members"][1]["snapshot"]["counters"]["handoffs_dropped"],
+            4
+        );
+        assert_eq!(taken.get(), 2);
+        std::fs::write(&request, "third").unwrap();
+        round(&mut writer, &mut answerer, take(6));
+        assert_eq!(read()["members"][1]["snapshot"]["token"], "third");
+        assert_eq!(
+            read()["members"][1]["snapshot"]["counters"]["handoffs_dropped"],
+            6
+        );
+        assert_eq!(taken.get(), 3);
         std::fs::remove_file(&request).unwrap();
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_request_written_in_place_is_answered_once_at_its_close() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!(
+            "ntcp-mux-status-in-place-{}.json",
+            std::process::id()
+        ));
+        let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let request = PathBuf::from(format!("{}.snapshot", path.display()));
+        let read =
+            || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+        let taken = std::cell::Cell::new(0);
+        let take = |raw: &mut Raw| {
+            taken.set(taken.get() + 1);
+            raw.counters.handoffs_dropped = 7;
+        };
+        // Truncated (made empty) and held open, not written yet.
+        let mut writing = std::fs::File::create(&request).unwrap();
+        let (status, mut writer) = Status::unstarted(path.clone(), Map::new(), &[address]).unwrap();
+        let mut answerer = status.answerer(0).unwrap();
+        // The first look reads it empty: nothing requested.
+        round(&mut writer, &mut answerer, take);
+        assert_eq!((answerer.due(), writer.watch.reads), (None, 1));
+        assert_eq!(read()["members"][0]["snapshot"], Value::Null);
+        // Written, not closed: no event the watch takes (IN_MODIFY is
+        // not), so no read of a write that may not be whole.
+        writing.write_all(b"token\n").unwrap();
+        round(&mut writer, &mut answerer, take);
+        assert_eq!((answerer.due(), writer.watch.reads), (None, 1));
+        // Closed (IN_CLOSE_WRITE): read and answered.
+        drop(writing);
+        round(&mut writer, &mut answerer, take);
+        assert_eq!(writer.watch.reads, 2);
+        assert_eq!(read()["members"][0]["snapshot"]["token"], "token");
+        assert_eq!(
+            read()["members"][0]["snapshot"]["counters"]["handoffs_dropped"],
+            7
+        );
+        // Once.
+        round(&mut writer, &mut answerer, take);
+        assert_eq!(
+            (answerer.due(), writer.watch.reads, taken.get()),
+            (None, 2, 1)
+        );
+        std::fs::remove_file(&request).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_request_is_unwritten_when_empty_and_malformed_when_not_utf8() {
+        assert_eq!(request_token(b""), Ok(None));
+        assert_eq!(request_token(b" \n\t\r\n"), Ok(None));
+        assert_eq!(request_token(b"first\n"), Ok(Some("first")));
+        assert_eq!(request_token(b" a b \n"), Ok(Some("a b")));
+        assert!(request_token(b"\xff").is_err());
+        // A multibyte character cut short is malformed too.
+        assert!(request_token(b"token\xe2\x82").is_err());
     }
 
     #[test]
