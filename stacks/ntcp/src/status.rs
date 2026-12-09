@@ -1901,10 +1901,19 @@ impl Writer {
         };
         let waited = self.deadline.is_none_or(|deadline| now >= deadline);
         if self.pending.is_empty() {
-            if waited && self.deadline.take().is_some() {
-                self.shared.late.store(true, Ordering::SeqCst);
+            if !waited || self.deadline.take().is_none() {
+                return Ok(false);
             }
-            return Ok(false);
+            #[cfg(test)]
+            self.shared.hooks.waited();
+            self.shared.late.store(true, Ordering::SeqCst);
+            // An answer between the collect and `late` signalled nothing
+            // (neither the last nor late), and the writer waits with no
+            // timeout now: take it here, as every later answer signals.
+            self.collect()?;
+            if self.pending.is_empty() {
+                return Ok(false);
+            }
         }
         let (version, value) = {
             let mut state = self.shared.lock();
@@ -2479,6 +2488,8 @@ mod tests {
     pub(super) struct Hooks {
         events: Mutex<Events>,
         changed: std::sync::Condvar,
+        /// What a test runs where the writer stopped waiting (Hooks::waited).
+        at_waited: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl Hooks {
@@ -2491,6 +2502,14 @@ mod tests {
                 self.changed.notify_all();
                 events = self.changed.wait_while(events, |e| e.armed).unwrap();
                 events.stalled = false;
+            }
+        }
+
+        /// Where the writer stopped waiting for a request's answers with
+        /// none collected and has not set `late`: run what a test put there.
+        pub(super) fn waited(&self) {
+            if let Some(run) = self.at_waited.lock().unwrap().take() {
+                run();
             }
         }
 
@@ -2682,6 +2701,48 @@ mod tests {
         assert!(writer.step(false, 0).unwrap());
         assert_eq!(writes(), 4);
         assert_eq!(tokens(), [json!("v"), json!("v"), json!("u")]);
+        std::fs::remove_file(status.request_path()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn an_answer_as_the_writer_stops_waiting_is_written_though_it_signalled_nothing() {
+        let path = std::env::temp_dir().join(format!(
+            "ntcp-mux-status-waited-{}.json",
+            std::process::id()
+        ));
+        let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let read =
+            || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+        let (status, mut writer) =
+            Status::unstarted(path.clone(), Map::new(), &[address, address]).unwrap();
+        let mut first = status.answerer(0).unwrap();
+        run(&status, 0);
+        run(&status, 1);
+        std::fs::write(status.request_path(), "w").unwrap();
+        assert!(!writer.step(true, 0).unwrap());
+        // Neither running owner answered in the wait. Owner 0 answers as
+        // the writer stops waiting, after its collect and before it sets
+        // `late`: not the last answer, nor a late one, so no signal.
+        let seq = first.due().unwrap();
+        *status.shared.hooks.at_waited.lock().unwrap() = Some(Box::new(move || {
+            assert!(first.answer(seq, |raw| raw.counters.handoffs_dropped = 5));
+        }));
+        // The writer writes it in the same pass: it would wait with no
+        // timeout after it, for a signal that never comes.
+        assert!(writer.step(false, ANSWER_WAIT_NS).unwrap());
+        let mut signals = 0u64;
+        // SAFETY: reads 8 bytes into `signals`.
+        let n = unsafe { libc::read(status.shared.wake.as_raw_fd(), (&raw mut signals).cast(), 8) };
+        assert_eq!(n, -1);
+        assert_eq!(status.shared.hooks.wait(|_| true).writes, 1);
+        let value = read();
+        assert_eq!(value["members"][0]["snapshot"]["token"], "w");
+        assert_eq!(
+            value["members"][0]["snapshot"]["counters"]["handoffs_dropped"],
+            5
+        );
+        assert_eq!(value["members"][1]["snapshot"], Value::Null);
         std::fs::remove_file(status.request_path()).unwrap();
         std::fs::remove_file(&path).unwrap();
     }
