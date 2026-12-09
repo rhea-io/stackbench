@@ -882,6 +882,117 @@ impl Shim {
     }
 }
 
+/// The poll gap's buckets (status.rs "poll_gap"): residence.rs's, by TSC
+/// cycles.
+pub const POLL_GAP_SCHEME: &str = "TSC cycles: one bucket per value below 16, then 8 per power of two \
+                                   up to u64::MAX; keys are lower bounds";
+
+/// The TSC, read once per service (`Owner::service`) and never else on a
+/// drive's path: no clock_gettime, no syscall.
+#[inline(always)]
+fn tsc() -> u64 {
+    // SAFETY: RDTSC is on every x86_64 CPU, the shim's only target.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// The TSC's rate in cycles per second, measured once per process against
+/// CLOCK_MONOTONIC over 10 ms (each end a TSC read between two clock reads,
+/// at their midpoint) when the first owner is made, not on a drive's path.
+pub fn tsc_hz() -> u64 {
+    static HZ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *HZ.get_or_init(|| {
+        let pair = || {
+            let before = monotonic_ns();
+            let cycles = tsc();
+            let after = monotonic_ns();
+            (before + (after - before) / 2, cycles)
+        };
+        let (ns0, cycles0) = pair();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let (ns1, cycles1) = pair();
+        let hz = u128::from(cycles1 - cycles0) * 1_000_000_000 / u128::from(ns1 - ns0);
+        u64::try_from(hz).expect("a TSC rate within u64")
+    })
+}
+
+/// The time from the start of each of an owner's services (`Owner::service`:
+/// one per pass of epoll_wait's loop, per sync and per step of a blocking
+/// call or a lingering close) to the start of its next, in TSC cycles, over
+/// the owner's whole run whatever its connections: its first service has no
+/// gap. A service reads the TSC once; the rest is a few additions, a
+/// leading-zero count and a compare.
+pub struct PollGap {
+    /// The TSC at the last service's start; none before the first.
+    last: Option<u64>,
+    /// The gaps by residence::bucket of their cycles, their count and their
+    /// sum, each only growing.
+    buckets: [u64; crate::residence::BUCKETS],
+    count: u64,
+    sum: u64,
+    /// The longest gap since the last read (`take`), and `count` then.
+    max_since_read: u64,
+    count_at_read: u64,
+    /// tsc_hz(), with which the gaps are read.
+    tsc_hz: u64,
+}
+
+impl PollGap {
+    pub fn new(tsc_hz: u64) -> Self {
+        Self {
+            last: None,
+            buckets: [0; crate::residence::BUCKETS],
+            count: 0,
+            sum: 0,
+            max_since_read: 0,
+            count_at_read: 0,
+            tsc_hz,
+        }
+    }
+
+    /// A service started at TSC `now`. A TSC behind the last (another CPU's,
+    /// unsynchronized) is a gap of 0.
+    #[inline(always)]
+    fn record(&mut self, now: u64) {
+        if let Some(last) = self.last.replace(now) {
+            let gap = now.saturating_sub(last);
+            self.buckets[crate::residence::bucket(gap)] += 1;
+            self.count += 1;
+            self.sum += gap;
+            self.max_since_read = self.max_since_read.max(gap);
+        }
+    }
+
+    /// The gaps as the status file names them (status.rs "poll_gap"), which
+    /// starts max_since_read anew: called only where the status file takes
+    /// an owner's counts (a snapshot's answer, the owner's finish).
+    pub fn take(&mut self) -> serde_json::Value {
+        let buckets: serde_json::Map<String, serde_json::Value> = self
+            .buckets
+            .iter()
+            .enumerate()
+            .filter(|&(_, &count)| count != 0)
+            .map(|(index, &count)| {
+                (
+                    crate::residence::lower_bound(index).to_string(),
+                    count.into(),
+                )
+            })
+            .collect();
+        let max_since_read = (self.count != self.count_at_read).then_some(self.max_since_read);
+        self.max_since_read = 0;
+        self.count_at_read = self.count;
+        serde_json::json!({
+            "unit": "tsc_cycles",
+            "tsc_hz": self.tsc_hz,
+            "bucket_scheme": POLL_GAP_SCHEME,
+            "count": self.count,
+            "sum": self.sum,
+            "buckets": buckets,
+            "max_since_read": max_since_read,
+        })
+    }
+}
+
 /// A diagnostic that follows each request through the owner (residence.rs):
 /// told of each read's last-byte timestamps, of each write call and its
 /// writes, which it makes, of each close and of each drive.
@@ -1086,6 +1197,7 @@ pub struct Owner {
     wake: Option<OwnedFd>,
     refusals: Refusals,
     shim: Shim,
+    poll_gap: PollGap,
     /// A listener opened or closed since `take_listeners_changed`.
     listeners_changed: bool,
     /// Snapshot requests of the status file, looked for from the drives.
@@ -1142,6 +1254,7 @@ impl Owner {
             wake,
             refusals: Refusals::default(),
             shim: Shim::default(),
+            poll_gap: PollGap::new(tsc_hz()),
             listeners_changed: false,
             watch,
             probe: None,
@@ -1191,6 +1304,12 @@ impl Owner {
 
     pub fn shim(&self) -> Shim {
         self.shim
+    }
+
+    /// The poll gap as the status file names it, starting its
+    /// max_since_read anew (PollGap::take): for the owner's finish.
+    pub fn take_poll_gap(&mut self) -> serde_json::Value {
+        self.poll_gap.take()
     }
 
     /// Whether this owner's Network supports ntcp's fast path (which is then
@@ -1280,6 +1399,7 @@ impl Owner {
         {
             let (net, refusals, shim) = (&self.net, self.refusals, self.shim);
             let (descriptors, probe) = (&self.descriptors, self.probe.as_deref_mut());
+            let poll_gap = &mut self.poll_gap;
             let take = || {
                 (
                     crate::status::take_counters(&**net),
@@ -1291,6 +1411,7 @@ impl Owner {
                         descriptors,
                         probe.map(|p| p.snapshot()),
                     ),
+                    poll_gap.take(),
                 )
             };
             if let Err(e) = watch.poll(now, take) {
@@ -1421,6 +1542,7 @@ impl Owner {
     /// the events they raised; the last drive's report, and whether events
     /// remain.
     fn service(&mut self) -> (Option<DriveReport>, bool) {
+        self.poll_gap.record(tsc());
         // The Readables of reads that left something to read, before an
         // arrival the drive receives joins them.
         if self.read_left {
@@ -3440,6 +3562,200 @@ mod tests {
             );
             assert_eq!(snapshot["counters"]["rx_full_bursts"], sample.full_bursts);
         }
+        std::fs::remove_file(request).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A window's gaps decoded from its start's and end's "poll_gap" as
+    /// status.rs tells a reader to: its gaps, their sum, and the lower
+    /// bounds of the buckets of its max and of its p99.
+    fn poll_gap_window(start: &serde_json::Value, end: &serde_json::Value) -> [u64; 4] {
+        let grown = |name: &str| end[name].as_u64().unwrap() - start[name].as_u64().unwrap();
+        let mut buckets: Vec<(u64, u64)> = end["buckets"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(lower, count)| {
+                let before = start["buckets"]
+                    .get(lower)
+                    .map_or(0, |c| c.as_u64().unwrap());
+                (lower.parse().unwrap(), count.as_u64().unwrap() - before)
+            })
+            .filter(|&(_, count)| count > 0)
+            .collect();
+        buckets.sort_unstable();
+        let count = grown("count");
+        let rank = (count * 99).div_ceil(100);
+        let mut below = 0;
+        let (p99, _) = *buckets
+            .iter()
+            .find(|&&(_, n)| {
+                below += n;
+                below >= rank
+            })
+            .unwrap();
+        [count, grown("sum"), buckets.last().unwrap().0, p99]
+    }
+
+    #[test]
+    fn the_poll_gap_buckets_each_gap_and_a_window_decodes_from_two_reads() {
+        use crate::residence::{bucket, lower_bound};
+        // Exact below 16, then 8 buckets per power of two; 1 s and 10 s at
+        // 3 GHz far below the last bucket.
+        for (gap, index, lower) in [
+            (0, 0, 0),
+            (15, 15, 15),
+            (16, 16, 16),
+            (17, 16, 16),
+            (100, 36, 96),
+            (200, 44, 192),
+            (1000, 63, 960),
+            (5000, 81, 4608),
+            (3_000_000_000, 235, 2_952_790_016),
+            (30_000_000_000, 261, 27_917_287_424),
+            (u64::MAX, 495, 15 << 60),
+        ] {
+            assert_eq!(
+                (bucket(gap), lower_bound(bucket(gap))),
+                (index, lower),
+                "{gap}"
+            );
+        }
+        let mut gaps = PollGap::new(3_000_000_000);
+        let mut tsc = 1 << 40;
+        // The first service has no gap.
+        gaps.record(tsc);
+        let mut serve = |gaps: &mut PollGap, gap: u64, times: u64| {
+            for _ in 0..times {
+                tsc += gap;
+                gaps.record(tsc);
+            }
+        };
+        assert_eq!(
+            gaps.take(),
+            serde_json::json!({"unit": "tsc_cycles", "tsc_hz": 3_000_000_000_u64,
+                               "bucket_scheme": POLL_GAP_SCHEME, "count": 0, "sum": 0,
+                               "buckets": {}, "max_since_read": null})
+        );
+        // Warm-up, then a second idle: the window's start.
+        serve(&mut gaps, 100, 1000);
+        serve(&mut gaps, 3_000_000_000, 1);
+        let start = gaps.take();
+        assert_eq!(
+            (&start["count"], &start["sum"], &start["max_since_read"]),
+            (
+                &1001.into(),
+                &3_000_100_000_u64.into(),
+                &3_000_000_000_u64.into()
+            )
+        );
+        assert_eq!(
+            start["buckets"],
+            serde_json::json!({"96": 1000, "2952790016": 1})
+        );
+        // The window: 989 gaps of 200 cycles, 10 of 1000, one of 5000. The
+        // 990th of 1000 is the first of 1000 cycles: the p99 is in 960's
+        // bucket, the max in 4608's; the idle second is not the window's.
+        serve(&mut gaps, 200, 989);
+        serve(&mut gaps, 1000, 10);
+        serve(&mut gaps, 5000, 1);
+        let end = gaps.take();
+        assert_eq!(end["max_since_read"], 5000);
+        assert_eq!(
+            end["buckets"],
+            serde_json::json!({"96": 1000, "192": 989, "960": 10, "4608": 1,
+                               "2952790016": 1})
+        );
+        assert_eq!(
+            poll_gap_window(&start, &end),
+            [1000, 989 * 200 + 10 * 1000 + 5000, 4608, 960]
+        );
+        // No gap since: max_since_read is null, the counts stay.
+        let idle = gaps.take();
+        assert_eq!(
+            (&idle["count"], &idle["max_since_read"]),
+            (&2001.into(), &serde_json::Value::Null)
+        );
+        // A TSC behind the last is a gap of 0.
+        gaps.record(tsc - 10);
+        let behind = gaps.take();
+        assert_eq!(
+            (&behind["buckets"]["0"], &behind["max_since_read"]),
+            (&1.into(), &0.into())
+        );
+    }
+
+    #[test]
+    fn every_service_after_the_first_counts_a_poll_gap_and_each_answer_reads_its_max() {
+        let (mut owner, _drives) = busy(1, &[]);
+        let path = std::env::temp_dir().join(format!("ntcp-poll-gap-{}.json", std::process::id()));
+        let status = std::sync::Arc::new(
+            status::Status::new(path.clone(), Default::default(), &[Ipv4Addr::LOCALHOST]).unwrap(),
+        );
+        let request = status.request_path();
+        TEST_CLOCK.with(|clock| clock.set(owner.last_tick));
+        owner.clock = || {
+            TEST_CLOCK.with(|clock| {
+                let now = clock.get() + status::SNAPSHOT_POLL_NS;
+                clock.set(now);
+                now
+            })
+        };
+        owner.watch = Some(status::Watch::new(status, 0).unwrap());
+        let snapshot = |token: &str| {
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let snapshot = &value["members"][0]["snapshot"];
+            assert_eq!(snapshot["token"], token);
+            snapshot["poll_gap"].clone()
+        };
+        // Each sync is one service, its drive answering a new token after
+        // the service's TSC read: the first answer sees no gap.
+        std::fs::write(&request, "start").unwrap();
+        owner.sync().unwrap();
+        let start = snapshot("start");
+        let mut keys: Vec<&str> = start
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "bucket_scheme",
+                "buckets",
+                "count",
+                "max_since_read",
+                "sum",
+                "tsc_hz",
+                "unit"
+            ]
+        );
+        assert_eq!(
+            (&start["count"], &start["max_since_read"], &start["tsc_hz"]),
+            (&0.into(), &serde_json::Value::Null, &tsc_hz().into())
+        );
+        owner.sync().unwrap();
+        owner.sync().unwrap();
+        std::fs::write(&request, "end").unwrap();
+        owner.sync().unwrap();
+        let end = snapshot("end");
+        assert_eq!(end["count"], 3);
+        let buckets = end["buckets"].as_object().unwrap();
+        assert_eq!(
+            buckets.values().map(|c| c.as_u64().unwrap()).sum::<u64>(),
+            3
+        );
+        let max = end["max_since_read"].as_u64().unwrap();
+        assert!(end["sum"].as_u64().unwrap() >= max);
+        // The finish reads it too: no service since the answer.
+        let finish = owner.take_poll_gap();
+        assert_eq!(
+            (&finish["count"], &finish["max_since_read"]),
+            (&3.into(), &serde_json::Value::Null)
+        );
         std::fs::remove_file(request).unwrap();
         std::fs::remove_file(path).unwrap();
     }

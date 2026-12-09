@@ -122,14 +122,16 @@ pub const AHEAD_COLUMNS: &str = "requests: BUCKET_SCHEME's buckets below 4096, t
 /// Events drained at a time.
 const EVENT_BATCH: usize = 64;
 
-const BUCKETS: usize = 16 + 60 * 8;
+/// BUCKET_SCHEME's buckets, of every u64 (also the poll gap's, owner.rs
+/// PollGap, by TSC cycles).
+pub const BUCKETS: usize = 16 + 60 * 8;
 
 /// The column of 4096 or more (bucket(4096)).
 const AHEAD_LAST: usize = 80;
 const AHEAD_WIDTH: usize = AHEAD_LAST + 1;
 
-/// The bucket of `value` nanoseconds.
-fn bucket(value: u64) -> usize {
+/// The bucket of `value` nanoseconds (or cycles, the poll gap's).
+pub fn bucket(value: u64) -> usize {
     if value < 16 {
         return value as usize;
     }
@@ -138,7 +140,7 @@ fn bucket(value: u64) -> usize {
 }
 
 /// The smallest value of bucket `index`.
-fn lower_bound(index: usize) -> u64 {
+pub fn lower_bound(index: usize) -> u64 {
     if index < 16 {
         return index as u64;
     }

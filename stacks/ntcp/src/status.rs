@@ -74,8 +74,13 @@
 //!                                               "listed": [...]},
 //!                               "tx": {"zero_copy": true, "external": 0,
 //!                                      "flush_attempts": 0, ...}},
+//!               "poll_gap": null | {"unit": "tsc_cycles", "tsc_hz": 2100000000,
+//!                                   "bucket_scheme": "...", "count": 0,
+//!                                   "sum": 0, "buckets": {"<lower bound>": 0},
+//!                                   "max_since_read": null | 0},
 //!               "snapshot": null | {"token": "...", "counters": {...},
-//!                                   "refusals": {...}, "shim": {...}}},
+//!                                   "refusals": {...}, "shim": {...},
+//!                                   "poll_gap": {...}}},
 //!  ...]}
 //!
 //! "listening" lists the local ports the owner listens on, ascending, each
@@ -211,6 +216,33 @@
 //! "completion_descriptor_status_calls" (completion-only polls by
 //! rte_eth_tx_done_cleanup and by rte_eth_tx_descriptor_status). The bins
 //! sum to burst_calls, and n times each to packets_accepted.
+//!
+//! "poll_gap", beside "shim" in a snapshot and in the member when the owner
+//! finishes, is the time from the start of each of the owner's services to
+//! the start of its next (owner.rs PollGap): every service after the
+//! owner's first, over its whole run whatever its connections (setup,
+//! warm-up and the sleeps of a backend with a descriptor included), one per
+//! pass of epoll_wait's loop, per sync and per step of a blocking call or a
+//! lingering close. A service reads the TSC once, nothing else; "unit" is
+//! "tsc_cycles" and "tsc_hz" the TSC's cycles per second, measured once per
+//! process against CLOCK_MONOTONIC over 10 ms when the first owner was made
+//! (cycles / tsc_hz = seconds). "count" (the gaps), "sum" (their cycles) and
+//! "buckets" only grow: {"<lower bound>": gaps} of the buckets that counted
+//! any (a bucket counted none is left out, read as 0), by "bucket_scheme":
+//! one bucket per value below 16 cycles, then 8 per power of two up to
+//! u64::MAX (residence.rs bucket), so that no gap overflows; a bucket
+//! holds [its lower bound, the next bucket's lower bound): below 16 the
+//! value itself, from 2^e (e >= 4) on the 8 bounds (8 + k) * 2^(e-3),
+//! k = 0..7, each bucket at most 1/8 of its lower bound wide. A window's
+//! gaps are the end snapshot's minus the start's, per bucket: its max lies
+//! in the highest bucket whose count grew, its p99 in the bucket where the
+//! grown counts, summed from the lowest, first reach 99% of the grown
+//! "count"; the mean is the grown "sum" over the grown "count". There is no
+//! lifetime max or percentile. "max_since_read" is the longest gap, in
+//! cycles, exact, since the owner's previous snapshot answer (or its start),
+//! null if there was none: it starts anew at each answer and at the finish,
+//! the only reads of it, so a snapshot series shows each interval's worst
+//! gap.
 //!
 //! "socket_buffers" is how SO_SNDBUF and SO_RCVBUF are taken (owner.rs
 //! SocketBuffers): Linux's net.core.rmem_max and wmem_max, which a request
@@ -398,7 +430,7 @@
 //! token to "<status>.snapshot" (renamed over it whole). Each owner looks
 //! for it from its drives at most every SNAPSHOT_POLL_NS and answers a
 //! token it has not answered with its "snapshot": the token, its counters,
-//! refusals and shim counts at that moment. An owner that cannot answer says so on
+//! refusals, shim counts and poll gap at that moment. An owner that cannot answer says so on
 //! stderr once and answers no more. Each owner watches the status file's
 //! directory with inotify for the request file being renamed into place or
 //! closed after a write (IN_MOVED_TO, IN_CLOSE_WRITE): a look is one
@@ -436,6 +468,7 @@ struct Member {
     counters: Value,
     refusals: Value,
     shim: Value,
+    poll_gap: Value,
     snapshot: Value,
 }
 
@@ -937,6 +970,7 @@ impl Status {
                 counters: Value::Null,
                 refusals: Value::Null,
                 shim: Value::Null,
+                poll_gap: Value::Null,
                 snapshot: Value::Null,
             })
             .collect();
@@ -974,6 +1008,7 @@ impl Status {
                     "counters": m.counters,
                     "refusals": m.refusals,
                     "shim": m.shim,
+                    "poll_gap": m.poll_gap,
                     "snapshot": m.snapshot,
                 })
             })
@@ -1053,19 +1088,20 @@ impl Status {
         &self,
         owner: usize,
         token: &str,
-        (counters, refusals, shim): (Value, Value, Value),
+        (counters, refusals, shim, poll_gap): (Value, Value, Value, Value),
     ) -> io::Result<()> {
         self.update(|s| {
             Self::sync_fast_path_active(s, owner, &counters);
             s.members[owner].snapshot = json!({"token": token, "counters": counters,
-                                               "refusals": refusals, "shim": shim});
+                                               "refusals": refusals, "shim": shim,
+                                               "poll_gap": poll_gap});
         })
     }
 
     pub fn finished(
         &self,
         owner: usize,
-        (counters, refusals, shim): (Value, Value, Value),
+        (counters, refusals, shim, poll_gap): (Value, Value, Value, Value),
     ) -> io::Result<()> {
         self.update(|s| {
             Self::sync_fast_path_active(s, owner, &counters);
@@ -1076,6 +1112,7 @@ impl Status {
             member.counters = counters;
             member.refusals = refusals;
             member.shim = shim;
+            member.poll_gap = poll_gap;
         })
     }
 }
@@ -1195,11 +1232,12 @@ impl Watch {
     }
 
     /// Look for a request, and answer one not answered yet with the
-    /// counters, refusals and shim counts `take` gives.
+    /// counters, refusals, shim counts and poll gap `take` gives (called
+    /// once per answer: the poll gap's max_since_read starts anew there).
     pub fn poll(
         &mut self,
         now: u64,
-        take: impl FnOnce() -> (Value, Value, Value),
+        take: impl FnOnce() -> (Value, Value, Value, Value),
     ) -> io::Result<()> {
         self.due = now.saturating_add(SNAPSHOT_POLL_NS);
         // Before the file is read: a change after that read is the next
@@ -1426,6 +1464,7 @@ mod tests {
                         eaddrnotavail: 2,
                     }),
                     shim(counts, 1000),
+                    json!({"count": 7}),
                 ),
             )
             .unwrap();
@@ -1558,7 +1597,9 @@ mod tests {
                        "9-16": 0, "17+": 1}})
         );
         assert_eq!(third["members"][0]["counters"], Value::Null);
+        assert_eq!(third["members"][1]["poll_gap"], json!({"count": 7}));
         assert_eq!(third["members"][0]["shim"], Value::Null);
+        assert_eq!(third["members"][0]["poll_gap"], Value::Null);
         assert_eq!(third["members"][0]["snapshot"], Value::Null);
         std::fs::remove_file(&path).unwrap();
     }
@@ -1586,6 +1627,7 @@ mod tests {
                 json!({"handoffs_dropped": n}),
                 json!({"emfile": 0, "enomem": 0}),
                 json!({"aborts": n}),
+                json!({"count": n}),
             )
         };
         // No request: nothing answered, and the next look is due later.
@@ -1602,6 +1644,7 @@ mod tests {
         assert_eq!(snapshot["token"], "first");
         assert_eq!(snapshot["counters"]["handoffs_dropped"], 2);
         assert_eq!(snapshot["shim"]["aborts"], 2);
+        assert_eq!(snapshot["poll_gap"]["count"], 2);
         assert_eq!(read()["members"][0]["snapshot"], Value::Null);
         std::fs::write(&request, "second").unwrap();
         watch.poll(3 * SNAPSHOT_POLL_NS, || take(4)).unwrap();
@@ -1632,7 +1675,7 @@ mod tests {
                 ["members"][0]["snapshot"]["token"]
                 .clone()
         };
-        let take = || (json!({}), json!({}), json!({}));
+        let take = || (json!({}), json!({}), json!({}), json!({}));
         // A request made before the watch: the first look reads it.
         std::fs::write(&request, "early").unwrap();
         let mut watch = Watch::new(Arc::clone(&status), 0).unwrap();
@@ -2126,7 +2169,7 @@ mod tests {
         assert_eq!(off["graduate_rejects"]["window_or_cwnd_small"], 0);
     }
 
-    fn take_none() -> (Value, Value, Value) {
+    fn take_none() -> (Value, Value, Value, Value) {
         unreachable!("an empty request is answered with nothing")
     }
 }
