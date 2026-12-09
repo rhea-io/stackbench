@@ -18,14 +18,22 @@
   # NIX_ENFORCE_NO_NATIVE=0 keeps a build's own -march/-mtune=native as well.
   # With debugInfo, the wrapper's -g follows the command line's flags as well
   # (a build's own -g0 included), out of sight of every build's flag strings and
-  # compile commands.
+  # compile commands, and a setup hook of the stdenv sets dontStrip after the
+  # derivation's environment: a dontStrip attribute would lose to a layer's own
+  # (jemalloc's and ntcp's DPDK set theirs in overrideAttrs).
   stdenv = stdenv:
-    pkgs.stdenvAdapters.addAttrsToDerivation ({ NIX_ENFORCE_NO_NATIVE = 0; } // pkgs.lib.optionalAttrs debugInfo { dontStrip = true; })
-      (pkgs.overrideCC stdenv (stdenv.cc.override (old: {
+    let
+      withCC = pkgs.overrideCC stdenv (stdenv.cc.override (old: {
         nixSupport = (old.nixSupport or { }) // {
           cc-cflags = (old.nixSupport.cc-cflags or [ ]) ++ [ "-march=${march}" ] ++ pkgs.lib.optional debugInfo "-g";
         };
-      })));
+      }));
+      keepDebugInfo = pkgs.makeSetupHook { name = "keep-debug-info"; } (pkgs.writeText "keep-debug-info.sh" ''
+        dontStrip=1
+      '');
+    in
+    pkgs.stdenvAdapters.addAttrsToDerivation { NIX_ENFORCE_NO_NATIVE = 0; }
+      (if debugInfo then withCC.override (old: { extraNativeBuildInputs = old.extraNativeBuildInputs ++ [ keepDebugInfo ]; }) else withCC);
 
   # The RUSTFLAGS of every Cargo build: they reach the --target crates only (no
   # build script or proc macro), and replace the target rustflags of
