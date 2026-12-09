@@ -2352,6 +2352,17 @@ mod tests {
         Status::new(path, header, addresses, &affinity_cpus().unwrap()).unwrap()
     }
 
+    /// Request a snapshot of `status` with `token` as the harness does,
+    /// renamed into place whole: a started writer's first look reads the
+    /// request file with no event of it, and so can read a write in place
+    /// truncated and not written yet (an empty request, which stops it).
+    fn request(status: &Status, token: &str) {
+        let request = status.request_path();
+        let staged = suffixed(&request, ".tmp");
+        std::fs::write(&staged, token).unwrap();
+        std::fs::rename(&staged, &request).unwrap();
+    }
+
     /// One round of an unstarted writer and `answerer`: the writer looks
     /// at the request file, the owner answers what is due with what `fill`
     /// copies, the writer collects and writes.
@@ -2557,7 +2568,7 @@ mod tests {
         let (mut first, mut second) = (status.answerer(0).unwrap(), status.answerer(1).unwrap());
         run(&status, 0);
         hooks.set(|e| e.armed = true);
-        std::fs::write(status.request_path(), "one").unwrap();
+        request(&status, "one");
         // The writer tells the owners of the request; the only running
         // owner's answer wakes it, and it stalls in that answer's write.
         hooks.wait(|e| e.requests == 1);
@@ -2757,7 +2768,7 @@ mod tests {
         let status = started(path.clone(), Map::new(), &[address]);
         let mut answerer = status.answerer(0).unwrap();
         run(&status, 0);
-        std::fs::write(status.request_path(), "one").unwrap();
+        request(&status, "one");
         status.shared.hooks.wait(|e| e.requests == 1);
         let seq = answerer.due().unwrap();
         let before = crate::owner::thread_cpu_ns();
