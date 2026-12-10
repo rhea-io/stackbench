@@ -1356,16 +1356,18 @@
       "origin": "upstream"
     },
     "pkg/tcpip/link/fdbased/endpoint.go": {
-      "sha256": "d311eeac8b0d693602795148d6a643e7fccd43f99ee0c9cb9e0ca6df53b47eac",
-      "origin": "upstream"
+      "sha256": "d1c1c68ad62ccd4717e04c047d294bf72df4ff1d49c4f2de9f6f5fbd669856f5",
+      "origin": "patched",
+      "upstream_sha256": "d311eeac8b0d693602795148d6a643e7fccd43f99ee0c9cb9e0ca6df53b47eac"
     },
     "pkg/tcpip/link/fdbased/endpoint_unsafe.go": {
       "sha256": "a57c74d7808a72b5c076f929921e3987679c26859c5ae0162b63e0d3006dc041",
       "origin": "upstream"
     },
     "pkg/tcpip/link/fdbased/mmap.go": {
-      "sha256": "24f0f98ad6d082438d3d571b733745b806e40e3b75cfaafb1fea09209de03509",
-      "origin": "upstream"
+      "sha256": "11010124c4aa94be53679f936b98789ad361efd5762dbf483d58215f9edfeed0",
+      "origin": "patched",
+      "upstream_sha256": "24f0f98ad6d082438d3d571b733745b806e40e3b75cfaafb1fea09209de03509"
     },
     "pkg/tcpip/link/fdbased/mmap_stub.go": {
       "sha256": "d398b134b5b84723fd1b33e1d2bf0881b30ada7bdaf466539c442def874430fd",
@@ -1376,8 +1378,9 @@
       "origin": "upstream"
     },
     "pkg/tcpip/link/fdbased/packet_dispatchers.go": {
-      "sha256": "583997959522ee6e387323388e79f9cc13e8338cad08da890589102af98a53c7",
-      "origin": "upstream"
+      "sha256": "0ef13bf313766896b58127c04a52be24a96e3e826b397e18dc5f4498da4b1892",
+      "origin": "patched",
+      "upstream_sha256": "583997959522ee6e387323388e79f9cc13e8338cad08da890589102af98a53c7"
     },
     "pkg/tcpip/link/loopback/loopback.go": {
       "sha256": "bddd788d5d61591902a772ae4393f94d90d216b5affdd3599159b474cb5c9e93",
@@ -1884,6 +1887,19 @@
       "origin": "generated"
     }
   },
+  "patches": [
+    {
+      "file": "patches/fdbased-attach-unlock.patch",
+      "files": [
+        "pkg/tcpip/link/fdbased/endpoint.go",
+        "pkg/tcpip/link/fdbased/mmap.go",
+        "pkg/tcpip/link/fdbased/packet_dispatchers.go"
+      ],
+      "issue": "https://gvisor.dev/issue/11456",
+      "upstream_commit": "e161bec8dca37a97f1d05e79c0bd5a4d73912ee5",
+      "description": "Backport: Attach(nil) clears the dispatcher and unlocks e.mu before e.Wait(), so a dispatcher that read a frame after Stop() is not blocked on e.mu.RLock(). The dispatchers of this version deliver without a nil check (upstream checks it in processors.go, added later), so each dispatch() returns instead of delivering once the dispatcher is nil."
+    }
+  ],
   "vendor": {
     "go_version": "go1.24.9",
     "external_modules": [

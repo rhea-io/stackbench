@@ -18,6 +18,7 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--go", default="go")
+    parser.add_argument("--patch", default="patch")
     args = parser.parse_args()
     manifest = json.loads((Path(__file__).resolve().parents[2] / "source-provenance.json").read_text())
     source = args.source.resolve()
@@ -39,8 +40,14 @@ def main():
         for command in manifest["generation"]["commands"]:
             subprocess.run([str(work / command["tool"]), *command["argv"]], cwd=work, env=env, check=True)
         for name, record in manifest["upstream_files"].items():
-            if digest(work / name) != record["sha256"]:
+            if digest(work / name) != record.get("upstream_sha256", record["sha256"]):
                 raise ValueError("regenerated source differs: " + name)
+        for record in manifest["patches"]:
+            patch = Path(__file__).resolve().parent / record["file"]
+            subprocess.run([args.patch, "-p1", "--forward", "--no-backup-if-mismatch", "-i", str(patch)], cwd=work, check=True)
+        for name, record in manifest["upstream_files"].items():
+            if digest(work / name) != record["sha256"]:
+                raise ValueError("patched source differs: " + name)
         args.output.mkdir(parents=True)
         for name in manifest["upstream_files"]:
             target = args.output / name

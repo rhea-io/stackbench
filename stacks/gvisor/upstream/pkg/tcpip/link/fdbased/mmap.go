@@ -201,6 +201,10 @@ func (d *packetMMapDispatcher) dispatch() (bool, tcpip.Error) {
 	d.e.mu.RLock()
 	dsp := d.e.dispatcher
 	d.e.mu.RUnlock()
+	if dsp == nil {
+		// Attach(nil) has stopped the endpoint; see gvisor.dev/issue/11456.
+		return false, nil
+	}
 	dsp.DeliverNetworkPacket(p, pbuf)
 	return true, nil
 }

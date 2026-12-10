@@ -214,6 +214,10 @@ func (d *readVDispatcher) dispatch() (bool, tcpip.Error) {
 	d.e.mu.RLock()
 	dsp := d.e.dispatcher
 	d.e.mu.RUnlock()
+	if dsp == nil {
+		// Attach(nil) has stopped the endpoint; see gvisor.dev/issue/11456.
+		return false, nil
+	}
 	dsp.DeliverNetworkPacket(p, pkt)
 
 	return true, nil
@@ -296,6 +300,10 @@ func (d *recvMMsgDispatcher) dispatch() (bool, tcpip.Error) {
 	d.e.mu.RLock()
 	dsp := d.e.dispatcher
 	d.e.mu.RUnlock()
+	if dsp == nil {
+		// Attach(nil) has stopped the endpoint; see gvisor.dev/issue/11456.
+		return false, nil
+	}
 
 	defer func() { pkts.DecRef() }()
 	for k := 0; k < nMsgs; k++ {

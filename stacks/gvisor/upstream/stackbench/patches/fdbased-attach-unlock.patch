@@ -1,0 +1,66 @@
+diff --git a/pkg/tcpip/link/fdbased/endpoint.go b/pkg/tcpip/link/fdbased/endpoint.go
+index faede2b5d..c076773e6 100644
+--- a/pkg/tcpip/link/fdbased/endpoint.go
++++ b/pkg/tcpip/link/fdbased/endpoint.go
+@@ -409,16 +409,18 @@ func isSocketFD(fd int) (bool, error) {
+ // Attach implements stack.LinkEndpoint.Attach.
+ func (e *endpoint) Attach(dispatcher stack.NetworkDispatcher) {
+ 	e.mu.Lock()
+-	defer e.mu.Unlock()
+ 	// nil means the NIC is being removed.
+ 	if dispatcher == nil && e.dispatcher != nil {
+ 		for _, dispatcher := range e.inboundDispatchers {
+ 			dispatcher.Stop()
+ 		}
+-		e.Wait()
+ 		e.dispatcher = nil
++		// NOTE(gvisor.dev/issue/11456): Unlock e.mu before e.Wait().
++		e.mu.Unlock()
++		e.Wait()
+ 		return
+ 	}
++	defer e.mu.Unlock()
+ 	if dispatcher != nil && e.dispatcher == nil {
+ 		e.dispatcher = dispatcher
+ 		// Link endpoints are not savable. When transportation endpoints are
+diff --git a/pkg/tcpip/link/fdbased/mmap.go b/pkg/tcpip/link/fdbased/mmap.go
+index a136a9fdd..8985f9b54 100644
+--- a/pkg/tcpip/link/fdbased/mmap.go
++++ b/pkg/tcpip/link/fdbased/mmap.go
+@@ -201,6 +201,10 @@ func (d *packetMMapDispatcher) dispatch() (bool, tcpip.Error) {
+ 	d.e.mu.RLock()
+ 	dsp := d.e.dispatcher
+ 	d.e.mu.RUnlock()
++	if dsp == nil {
++		// Attach(nil) has stopped the endpoint; see gvisor.dev/issue/11456.
++		return false, nil
++	}
+ 	dsp.DeliverNetworkPacket(p, pbuf)
+ 	return true, nil
+ }
+diff --git a/pkg/tcpip/link/fdbased/packet_dispatchers.go b/pkg/tcpip/link/fdbased/packet_dispatchers.go
+index 0c2539808..eaef41ee7 100644
+--- a/pkg/tcpip/link/fdbased/packet_dispatchers.go
++++ b/pkg/tcpip/link/fdbased/packet_dispatchers.go
+@@ -214,6 +214,10 @@ func (d *readVDispatcher) dispatch() (bool, tcpip.Error) {
+ 	d.e.mu.RLock()
+ 	dsp := d.e.dispatcher
+ 	d.e.mu.RUnlock()
++	if dsp == nil {
++		// Attach(nil) has stopped the endpoint; see gvisor.dev/issue/11456.
++		return false, nil
++	}
+ 	dsp.DeliverNetworkPacket(p, pkt)
+ 
+ 	return true, nil
+@@ -296,6 +300,10 @@ func (d *recvMMsgDispatcher) dispatch() (bool, tcpip.Error) {
+ 	d.e.mu.RLock()
+ 	dsp := d.e.dispatcher
+ 	d.e.mu.RUnlock()
++	if dsp == nil {
++		// Attach(nil) has stopped the endpoint; see gvisor.dev/issue/11456.
++		return false, nil
++	}
+ 
+ 	defer func() { pkts.DecRef() }()
+ 	for k := 0; k < nMsgs; k++ {
