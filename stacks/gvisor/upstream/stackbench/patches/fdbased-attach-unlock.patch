@@ -1,3 +1,19 @@
+Backport of upstream gvisor e161bec8dca37a97f1d05e79c0bd5a4d73912ee5
+(https://gvisor.dev/issue/11456): fdbased Attach(nil) clears the dispatcher
+and unlocks e.mu before e.Wait().
+
+The nil checks in the readv, recvmmsg and mmap dispatchers
+(packet_dispatchers.go, mmap.go) come from upstream's later dispatcher nil
+check in pkg/tcpip/link/fdbased/processors.go (processor.deliverPackets,
+lines 65-70 at upstream commit 6a7e4c21021d2a9900794fbaa5adc466262ec241,
+"Fix race during fdbased endpoint teardown"). Upstream drops the queued
+packets and keeps reading; here dispatch() returns false, ending the
+dispatch loop, because a nil dispatcher is only set by Attach(nil) after
+Stop().
+
+The nil checks are on the data path: one compare per dispatch() call, after
+the e.mu read of the dispatcher; they fire only after Attach(nil).
+
 diff --git a/pkg/tcpip/link/fdbased/endpoint.go b/pkg/tcpip/link/fdbased/endpoint.go
 index faede2b5d..c076773e6 100644
 --- a/pkg/tcpip/link/fdbased/endpoint.go

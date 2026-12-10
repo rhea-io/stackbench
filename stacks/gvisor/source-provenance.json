@@ -1897,7 +1897,9 @@
       ],
       "issue": "https://gvisor.dev/issue/11456",
       "upstream_commit": "e161bec8dca37a97f1d05e79c0bd5a4d73912ee5",
-      "description": "Backport: Attach(nil) clears the dispatcher and unlocks e.mu before e.Wait(), so a dispatcher that read a frame after Stop() is not blocked on e.mu.RLock(). The dispatchers of this version deliver without a nil check (upstream checks it in processors.go, added later), so each dispatch() returns instead of delivering once the dispatcher is nil."
+      "nil_check_upstream_commit": "6a7e4c21021d2a9900794fbaa5adc466262ec241",
+      "nil_check_upstream_source": "pkg/tcpip/link/fdbased/processors.go:65-70 (processor.deliverPackets)",
+      "description": "Backport: Attach(nil) clears the dispatcher and unlocks e.mu before e.Wait(), so a dispatcher that read a frame after Stop() is not blocked on e.mu.RLock(). The nil checks in the readv, recvmmsg and mmap dispatchers (packet_dispatchers.go, mmap.go) come from upstream's later dispatcher nil check in pkg/tcpip/link/fdbased/processors.go (processor.deliverPackets, lines 65-70 at upstream commit 6a7e4c21021d2a9900794fbaa5adc466262ec241, \"Fix race during fdbased endpoint teardown\"). Upstream drops the queued packets and keeps reading; here dispatch() returns false, ending the dispatch loop, because a nil dispatcher is only set by Attach(nil) after Stop(). The nil checks are on the data path: one compare per dispatch() call, after the e.mu read of the dispatcher; they fire only after Attach(nil)."
     }
   ],
   "vendor": {
