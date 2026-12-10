@@ -334,7 +334,8 @@
 //! (FastPathExitReason) and "graduate_rejects" the graduations it refused
 //! (FastPathGraduateRejectReason). "graduations" counts the flows that
 //! entered it: active_flows plus the sum of "exits". "retx_ring_slots",
-//! "retx_ring_peak_slots", "retx_ring_live", "active_flows" and
+//! "retx_ring_peak_slots", "retx_ring_live", "chunk_retx_live" (ntcp
+//! 5ccc9744: flights held in the chunk retransmit table), "active_flows" and
 //! "sync_pending_flows" (connections parked for memory to resync their fast
 //! path state) are levels, the rest only grow; "tx_retx_ring_full" is also
 //! in tx_fallbacks' "retx_ring_full". All are 0 where the fast path is not supported. They are read with the counters, at a
@@ -912,6 +913,7 @@ impl FastPath {
             "retx_ring_slots": stats.retx_ring_slots,
             "retx_ring_peak_slots": stats.retx_ring_peak_slots,
             "retx_ring_live": stats.retx_ring_live,
+            "chunk_retx_live": stats.chunk_retx_live,
             "tx_fast_writes": stats.tx_fast_writes,
             "tx_fast_wire_packets": stats.tx_fast_wire_packets,
         })
@@ -3438,6 +3440,7 @@ mod tests {
             retx_ring_slots: 512,
             retx_ring_peak_slots: 4096,
             retx_ring_live: 19,
+            chunk_retx_live: 21,
             tx_fast_writes: 250,
             tx_fast_wire_packets: 100,
             active_flows: 2,
@@ -3477,6 +3480,7 @@ mod tests {
         assert_eq!(exported["retx_ring_slots"], 512);
         assert_eq!(exported["retx_ring_peak_slots"], 4096);
         assert_eq!(exported["retx_ring_live"], 19);
+        assert_eq!(exported["chunk_retx_live"], 21);
         assert_eq!(exported["tx_fast_writes"], 250);
         assert_eq!(exported["tx_fast_wire_packets"], 100);
         let rx = exported["rx_fallbacks"].as_object().unwrap();
