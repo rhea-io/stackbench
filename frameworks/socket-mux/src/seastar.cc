@@ -742,6 +742,10 @@ int mux_epoll_wait(int epfd, epoll_event* events, int maxevents, int timeout) tr
     auto& w = current();
     auto deadline = ss::steady_clock_type::now() + std::chrono::milliseconds(std::max(timeout, 0));
     // Even continuously-ready application workers must service native TCP/timers.
+    // A zero-timeout caller (SPDK's poller) re-queues this thread every pass, so a
+    // bare yield leaves the reactor polling only on task-quota preemption; request
+    // one poll first, as check_for_io_immediately does.
+    if (!timeout) ss::engine().force_poll();
     ss::thread::yield();
     for (;;) {
         int n = 0;
