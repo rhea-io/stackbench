@@ -12,6 +12,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
@@ -79,6 +80,28 @@ func checkOffloads(name string) int {
 	return aggregationOffloadError(value.Data, 1<<15)
 }
 
+// maxMTU is the largest MTU whose frames fdbased's readv dispatcher reads whole:
+// it reads into the fdbased.BufConfig buffers and cannot tell a longer frame was cut.
+func maxMTU() int {
+	frame := 0
+	for _, n := range fdbased.BufConfig {
+		frame += n
+	}
+	return min(frame-header.EthernetMinimumSize, ipv4.MaxTotalSize)
+}
+
+func checkMTU(name string, mtu int) int {
+	if mtu < header.IPv4MinimumMTU || mtu > maxMTU() {
+		fmt.Fprintf(os.Stderr, "gvisor: MTU %d of %s is outside [%d, %d]\n", mtu, name, header.IPv4MinimumMTU, maxMTU())
+		return -int(syscall.EINVAL)
+	}
+	return 0
+}
+
+func newLink(fd, mtu int, address net.HardwareAddr) (stack.LinkEndpoint, error) {
+	return fdbased.New(&fdbased.Options{FDs: []int{fd}, MTU: uint32(mtu), EthernetHeader: true, Address: tcpip.LinkAddress(address)})
+}
+
 func initDevice(device, address, gateway string) int {
 	prefix, err := netip.ParsePrefix(address)
 	if err != nil || !prefix.Addr().Is4() {
@@ -103,8 +126,11 @@ func initDevice(device, address, gateway string) int {
 	if err != nil {
 		return -int(syscall.ENODEV)
 	}
-	if iface.MTU != 1500 || len(iface.HardwareAddr) != 6 {
+	if len(iface.HardwareAddr) != 6 {
 		return -int(syscall.EINVAL)
+	}
+	if n := checkMTU(device, iface.MTU); n != 0 {
+		return n
 	}
 	if n := checkOffloads(device); n != 0 {
 		return n
@@ -121,7 +147,7 @@ func initDevice(device, address, gateway string) int {
 	if err = unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_IGNORE_OUTGOING, 1); err != nil {
 		return fail(-int(err.(syscall.Errno)))
 	}
-	link, err := fdbased.New(&fdbased.Options{FDs: []int{fd}, MTU: 1500, EthernetHeader: true, Address: tcpip.LinkAddress(iface.HardwareAddr)})
+	link, err := newLink(fd, iface.MTU, iface.HardwareAddr)
 	if err != nil {
 		return fail(-int(syscall.EIO))
 	}
