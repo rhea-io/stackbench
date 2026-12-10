@@ -1025,6 +1025,121 @@ static void sync_rx_budget(void)
     free(w);
 }
 
+/* Simulated TSC for the sync gap; outside sync_gap_gate it stays at zero, so
+ * a calloc'd owner's gate (sync_quiet_until 0) never opens. */
+static bool clock_simulated;
+static uint64_t clock_now;
+static uint64_t selftest_clock(void) { return clock_simulated ? clock_now : 0; }
+static void sync_gap_gate(void)
+{
+    /* A recv or send syncs first exactly when SYNC_GAP_NS passed since the
+     * last sync; the syncs it already ran (empty queue, TX admission, wait)
+     * still run and restart the gap. Gap of 1000 simulated cycles. */
+    const unsigned count = TX_CONTROL_PBS + 64;
+    struct workspace *w = calloc(1, sizeof(*w));
+    struct pb *packets = calloc(count, sizeof(*packets));
+    struct iip_tcp_conn conn;
+    struct io_opaque io = {0};
+    assert(!current && w && packets && rte_mempool_full(pktmbuf_pool[0]));
+    current = calloc(1, sizeof(*current));
+    assert(current);
+    current->blocked_head = -1;
+    current->reserve_head = HANDLE_COUNT;
+    for (int i = 0; i < SLOT_COUNT; ++i) current->slots[i].next_free = i + 1;
+    current->slots[HANDLE_COUNT - 1].next_free = current->slots[SLOT_COUNT - 1].next_free = -1;
+    current->engine.workspace = w;
+    current->engine.lcore_id = rte_lcore_id();
+    current->engine.opaque[0] = &io;
+    for (unsigned i = 0; i < count; ++i) iip_add_pb(w, &packets[i]);
+    init_conn(w, &conn, __IIP_TCP_STATE_ESTABLISHED, 12352);
+    int fd = allocate(CONNECTION);
+    assert(fd >= 0);
+    struct slot *s = &current->slots[fd];
+    s->conn = &conn;
+    s->io = &io;
+    conn.opaque = s;
+    assert(!mux_fcntl(fd, F_SETFL, O_NONBLOCK));
+    /* Eight bytes queued as a copied RX packet holding one native credit. */
+    struct rx_packet *p = malloc(sizeof(*p) + 8);
+    assert(p);
+    *p = (struct rx_packet){ .length = 8 };
+    memcpy(p->data, "abcdefgh", 8);
+    s->rx_head = s->rx_tail = p;
+    ++conn.rx_buf_cnt.used;
+    poll_simulated = clock_simulated = true;
+    poll_backlog = poll_calls = 0;
+    sync_gap = 1000;
+    char buf[8];
+    clock_now = 10000;
+    assert(!mux_sync() && poll_calls == 1 && current->sync_quiet_until == 10999);
+    /* Below the gap: no sync. */
+    clock_now = 10999;
+    assert(mux_recv(fd, buf, 2, 0) == 2 && poll_calls == 1);
+    assert(mux_send(fd, "a", 1, 0) == 1 && poll_calls == 1);
+    assert(!memcmp(buf, "ab", 2) && current->sync_quiet_until == 10999);
+    /* At the gap: one sync, which restarts the gap. */
+    clock_now = 11000;
+    assert(mux_recv(fd, buf, 2, 0) == 2 && poll_calls == 2);
+    assert(!memcmp(buf, "cd", 2) && current->sync_quiet_until == 11999);
+    assert(mux_send(fd, "b", 1, 0) == 1 && poll_calls == 2);
+    clock_now = 11999;
+    assert(mux_send(fd, "c", 1, 0) == 1 && poll_calls == 2);
+    /* Past the gap: one sync for send too. */
+    clock_now = 15000;
+    assert(mux_send(fd, "d", 1, 0) == 1 && poll_calls == 3);
+    assert(current->sync_quiet_until == 15999);
+    assert(mux_recv(fd, buf, 2, 0) == 2 && poll_calls == 3);
+    assert(!memcmp(buf, "ef", 2));
+    /* Vector calls reach the gate once per element call: due on the first only. */
+    clock_now = 16000;
+    struct iovec iov[] = {{buf, 1}, {buf + 1, 1}};
+    assert(mux_readv(fd, iov, 2) == 2 && poll_calls == 4);
+    assert(!memcmp(buf, "gh", 2) && !s->rx_head && !conn.rx_buf_cnt.used);
+    assert(current->sync_quiet_until == 16999);
+    clock_now = 17000;
+    assert(mux_writev(fd, iov, 2) == 2 && poll_calls == 5);
+    assert(current->sync_quiet_until == 17999 && s->tx_pending == 6 && current->tx_pbs == 6);
+    /* An empty queue still syncs below the gap, and restarts it. */
+    clock_now = 17500;
+    assert(mux_recv(fd, buf, 1, 0) == -1 && poll_calls == 6);
+    assert(errno == EAGAIN && current->sync_quiet_until == 18499);
+    /* At the gap the gate's sync comes first, then the empty queue's. */
+    clock_now = 18500;
+    assert(mux_recv(fd, buf, 1, 0) == -1 && poll_calls == 8);
+    assert(errno == EAGAIN && current->sync_quiet_until == 19499);
+    /* TX admission still syncs below the gap; gate first at it. */
+    s->tx_pending = TX_LIMIT;
+    clock_now = 19000;
+    assert(mux_send(fd, "e", 1, 0) == -1 && poll_calls == 9);
+    assert(errno == EAGAIN && current->sync_quiet_until == 19999);
+    clock_now = 20000;
+    assert(mux_send(fd, "e", 1, 0) == -1 && poll_calls == 11);
+    assert(errno == EAGAIN && current->sync_quiet_until == 20999);
+    s->tx_pending = 6;
+    /* A wait syncs on every call, due or not, and restarts the gap. */
+    int ep = mux_epoll_create(1);
+    assert(ep >= 0);
+    EPOLL_EVENT_TYPE event;
+    clock_now = 20500;
+    assert(mux_epoll_wait(ep, &event, 1, 0) == 0 && poll_calls == 12);
+    assert(current->sync_quiet_until == 21499);
+    assert(!mux_close(ep));
+    poll_simulated = clock_simulated = false;
+    sync_gap = 0;
+    /* Abortive close returns the six sent PBs and their mbufs. */
+    struct linger linger = {1, 0};
+    assert(!mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)));
+    assert(!mux_close(fd) && !mux_sync());
+    uint32_t next;
+    iip_run(w, local_mac, htonl(0x0a000001), NULL, 0, &next, current->engine.opaque);
+    assert(s->kind == FREE && !s->conn && current->blocked_head == -1 && !current->tx_pbs);
+    assert(w->pool.p_cnt == count && rte_mempool_full(pktmbuf_pool[0]));
+    free(current);
+    current = NULL;
+    free(packets);
+    free(w);
+}
+
 int main(int argc, char **argv)
 {
     assert(rte_eal_init(argc, argv) >= 0);
@@ -1034,6 +1149,7 @@ int main(int argc, char **argv)
     send_budget();
     send_budget_held();
     sync_rx_budget();
+    sync_gap_gate();
     current = calloc(1, sizeof(*current));
     assert(current);
     current->blocked_head = -1;

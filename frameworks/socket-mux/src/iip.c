@@ -58,6 +58,8 @@ static void __app_exit(void *opaque);
 #ifdef SOCKET_IIP_SELFTEST
 static uint64_t selftest_poll(struct iip_dpdk_engine *engine, uint32_t *next_us);
 #define iip_dpdk_poll(engine, next_us) selftest_poll(engine, next_us)
+static uint64_t selftest_clock(void);
+#define rte_rdtsc() selftest_clock()
 #endif
 
 #define HANDLE_COUNT 32768
@@ -84,6 +86,16 @@ static uint64_t selftest_poll(struct iip_dpdk_engine *engine, uint32_t *next_us)
  * the caller runs or waits for TX capacity. Ring and burst sizes stay
  * iip-dpdk's own. */
 #define SYNC_RX_BUDGET 300
+/* A recv or send syncs first once this long passed since the last sync's
+ * start: a caller that runs long on what one sync handed out (mtd on many
+ * pipelined requests a segment, ~1 us each, one reply flushed per request)
+ * would otherwise leave the RX ring unpolled for milliseconds. The ring
+ * (iip-dpdk's NUM_RX_DESC, 1024 descriptors) fills in 1024/f_rx: 1.02 ms at
+ * 1M frames/s, one frame per request at mtd's whole rate. 200 us is a fifth
+ * of that, and holds the ring for any f_rx under 1024/200 us = 5.1M
+ * frames/s. One gated sync per 200 us alone takes in up to SYNC_RX_BUDGET
+ * frames, 1.5M/s. */
+#define SYNC_GAP_NS 200000
 enum slot_kind { FREE, SOCKET, LISTENER, CONNECTION, EPOLL, CLOSING };
 struct rx_packet {
     struct rx_packet *next;
@@ -117,6 +129,7 @@ struct owner {
     unsigned rx_held; /* mbufs pinned by unread RX clones, <= RX_HOLD_MBUFS */
     unsigned tx_pbs; /* native PBs held by admitted, unACKed sends */
     bool stopping;
+    uint64_t sync_quiet_until; /* last TSC tick before the SYNC_GAP_NS gate is due */
 #ifdef MUX_LATENCY_TRACE
     struct mux_trace_worker *trace;
     bool trace_suppress;
@@ -125,6 +138,7 @@ struct owner {
 static struct owner *owners[RTE_MAX_LCORE];
 static _Thread_local struct owner *current;
 static bool initialized;
+static uint64_t sync_gap; /* SYNC_GAP_NS in TSC cycles, set by mux_init */
 static int fail(int error) { errno = error; return -1; }
 static uint64_t now_ns(void)
 {
@@ -411,6 +425,8 @@ static void __app_loop(void *workspace, uint8_t mac[], uint32_t ip, uint32_t *ne
 int mux_sync(void)
 {
     if (!current) return fail(EPERM);
+    /* Every sync polls RX, so every sync restarts the gap. */
+    current->sync_quiet_until = rte_rdtsc() + sync_gap - 1;
     uint32_t next;
     uint64_t received = 0, burst;
     do {
@@ -437,6 +453,15 @@ int mux_sync(void)
     }
     return 0;
 }
+static void __attribute__((cold, noinline)) sync_now(void) { mux_sync(); }
+/* A recv or send syncs first once SYNC_GAP_NS passed since the last sync.
+ * The TSC, not now_ns()'s vDSO clock_gettime (about 2.4x its cost), so that
+ * the path that is not due stays one TSC read, a load, a compare and a
+ * branch. Callers re-read all slot state after it, as after any sync. */
+static inline void sync_between(void)
+{
+    if (rte_rdtsc() > current->sync_quiet_until) sync_now();
+}
 int mux_init(struct mux_initializer *init)
 {
     if (!init || init->argc < 0 || (init->argc && !init->argv)) return fail(EINVAL);
@@ -445,6 +470,8 @@ int mux_init(struct mux_initializer *init)
     int argc = backend_argc;
     char *const *argv = backend_argv;
     iip_dpdk_init(&argc, &argv);
+    sync_gap = (uint64_t)SYNC_GAP_NS * rte_get_tsc_hz() / 1000000000U;
+    assert(sync_gap);
     initialized = true;
     mux_backend = MUX_BACKEND_IIP;
     return 0;
@@ -809,6 +836,7 @@ ssize_t mux_recv(int fd, void *buf, size_t len, int flags)
 #ifdef MUX_LATENCY_TRACE
     uint64_t t_enter = (current->trace && !current->trace_suppress) ? mux_trace_rdtsc() : 0;
 #endif
+    sync_between();
     while (!s->rx_head) {
         if (s->error) return fail(s->error);
         if (s->eof || s->shut) return 0;
@@ -856,6 +884,7 @@ ssize_t mux_send(int fd, const void *buf, size_t len, int flags)
 #ifdef MUX_LATENCY_TRACE
     uint64_t t_enter = (current->trace && !current->trace_suppress) ? mux_trace_rdtsc() : 0;
 #endif
+    sync_between();
     for (;;) {
         if (s->error) return fail(s->error);
         if (s->shut || !s->conn || s->conn->state != __IIP_TCP_STATE_ESTABLISHED) return fail(EPIPE);
