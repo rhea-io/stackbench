@@ -1830,7 +1830,10 @@ ICMP_DEVIATION_COUNTERS = ("icmp_dropped", "icmp_unauthorized_routes", "icmp_uns
 # Since ntcp 239fc292: IPV6_NDISC_IGNORED (bf37551, an ND or MLD message ntcp does not process, Linux's
 # ndisc_rcv/igmp6 ignoring it; ICMP_INVALID before) follows ICMP_INVALID, and PROTO_MEM (an in-order or out-of-order
 # segment refused for receive memory, Linux's TCPRcvQDrop/TCPOFODrop with SKB_DROP_REASON_PROTO_MEM) and
-# TCP_OFO_QUEUE_PRUNE (out-of-order data a prune dropped, Linux's tcp_prune_ofo_queue) follow TCP_OFOMERGE: 67.
+# TCP_OFO_QUEUE_PRUNE (out-of-order data a prune dropped, Linux's tcp_prune_ofo_queue) follow TCP_OFOMERGE. Since
+# ntcp f51c6a52: FAST_PATH_SYNC_PENDING (a segment on the cold path for a connection parked for its fast-to-cold
+# sync, left for the peer to retransmit) and FAST_PATH_RX_REWIND (a connection aborted at that sync, which would
+# have moved RCV.NXT back) follow INVALID_METADATA: 69.
 DROP_COUNTERS = ("drops", "drop_events_lost")
 NTCP_DROP_REASONS = (
     "NOT_SPECIFIED", "DEV_HDR", "OTHERHOST", "UNHANDLED_PROTO", "PKT_TOO_SMALL", "PKT_TOO_BIG", "CPU_BACKLOG",
@@ -1843,8 +1846,8 @@ NTCP_DROP_REASONS = (
     "TCP_INVALID_ACK_SEQUENCE", "TCP_TOO_OLD_ACK", "TCP_ACK_UNSENT_DATA", "TCP_RFC7323_PAWS", "TCP_RFC7323_TW_PAWS",
     "TCP_MISSING_TIMESTAMP", "TCP_LISTEN_OVERFLOW", "TCP_SYN_QUEUE_OVERFLOW", "TCP_CONNECTION_LIMIT",
     "MEMORY_REFUSED", "TCP_ZEROWINDOW", "TCP_OVERWINDOW", "TCP_OLD_DATA", "TCP_OFOMERGE", "PROTO_MEM", "TCP_OFO_QUEUE_PRUNE", "TCP_ABORT_ON_DATA",
-    "INVALID_METADATA", "IP_OUTNOROUTES", "BACKEND_REFUSED", "NEIGH_FAILED", "NEIGH_QUEUEFULL", "STALE_EGRESS",
-    "SOCKET_CLOSE")
+    "INVALID_METADATA", "FAST_PATH_SYNC_PENDING", "FAST_PATH_RX_REWIND", "IP_OUTNOROUTES", "BACKEND_REFUSED",
+    "NEIGH_FAILED", "NEIGH_QUEUEFULL", "STALE_EGRESS", "SOCKET_CLOSE")
 # Since ntcp 5d36da54 the shim's counters, a snapshot's and the final ones, hold "fast_path", the owner's fast
 # path state and counts (stacks/ntcp/src/status.rs: booleans, levels and per-reason objects, not counts). Only in
 # the status file: left out of each measured window's counter growth (guest/agent/observe.py NtcpCounters).
