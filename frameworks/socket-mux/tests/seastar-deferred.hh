@@ -143,6 +143,9 @@ struct connection_control {
     // completes, putting the bytes on the wire, only when the reactor runs.
     bool native_puts = false;
     std::string wire;
+    // Fragments of a packet already received: get() returns each as a ready
+    // future before waiting on read, as native_data_source_impl::get does.
+    std::deque<std::string> fragments;
     int input_closes = 0, output_closes = 0, ack_waiters = 0;
     void shutdown_input() {
         ++input_closes;
@@ -164,7 +167,14 @@ struct source_impl {
     explicit source_impl(std::shared_ptr<protocol_connection> c) : conn(std::move(c)) { ++live_sources; }
     ~source_impl() { assert(!borrowed); --live_sources; }
     future<temporary_buffer<char>> get() {
-        assert(!borrowed); borrowed = conn->control->read_borrowed = true;
+        assert(!borrowed);
+        if (auto& queued = conn->control->fragments; !queued.empty()) {
+            promise<temporary_buffer<char>> ready;
+            temporary_buffer<char> fragment; fragment.bytes = std::move(queued.front());
+            queued.pop_front(); ready.succeed(std::move(fragment));
+            return ready.get_future();
+        }
+        borrowed = conn->control->read_borrowed = true;
         return conn->control->read.get_future().then_wrapped([this](future<temporary_buffer<char>> f) {
             borrowed = conn->control->read_borrowed = false;
             return f.get(); // Captures source this, like native_data_source_impl::get.

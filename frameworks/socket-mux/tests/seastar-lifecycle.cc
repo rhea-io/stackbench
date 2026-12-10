@@ -125,6 +125,56 @@ static void pipelined_send() {
     assert(!mux_close(fd)); deferred::all(); assert(c->destroyed);
     assert(!mux_seastar_worker_fini());
 }
+static ss::temporary_buffer<char> chars(const char* s) {
+    ss::temporary_buffer<char> b; b.bytes = s; return b;
+}
+// SPDK's NVMe/TCP target reads a socket's payload once per poll and takes a
+// short read as in progress, so one readv must take every received fragment.
+static void drain_fragments() {
+    start_worker(); int fd = new_socket();
+    auto c = std::make_shared<ss::connection_control>();
+    c->fragments = {"0123", "45678", "9ab"};
+    attach_connection(fd, c); deferred::all();
+    int yields = deferred::yields;
+    char a[5], b[3], d[10], big[64];
+    iovec v[] = {{a, sizeof(a)}, {nullptr, 0}, {b, sizeof(b)}, {d, sizeof(d)}};
+    if (!deferred::inline_ready) {
+        // Each refill is a scheduled continuation: one fragment per call.
+        assert(mux_read(fd, big, 64) == 4 && !std::memcmp(big, "0123", 4));
+        assert(mux_read(fd, big, 64) == -1 && mux_errno() == EAGAIN);
+        deferred::all(); assert(mux_read(fd, big, 64) == 5 && !std::memcmp(big, "45678", 5));
+        deferred::all(); assert(mux_read(fd, big, 64) == 3 && !std::memcmp(big, "9ab", 3));
+        assert(deferred::yields == yields);
+        assert(!mux_close(fd)); assert(!mux_seastar_worker_fini());
+        return;
+    }
+    // Several fragments across a multi-entry iov, in one call.
+    assert(mux_readv(fd, v, 4) == 12);
+    assert(!std::memcmp(a, "01234", 5) && !std::memcmp(b, "567", 3) && !std::memcmp(d, "89ab", 4));
+    assert(lookup(fd).reading && c->read_borrowed);
+    assert(mux_readv(fd, v, 4) == -1 && mux_errno() == EAGAIN);
+    // A packet's first fragment completes the wait; the rest are ready.
+    c->read.succeed(chars("cdef")); deferred::all(); c->read = {};
+    c->fragments = {"ghij", "kl"};
+    assert(mux_recv(fd, big, 64, MSG_PEEK) == 4 && !std::memcmp(big, "cdef", 4));
+    assert(mux_read(fd, big, 64) == 10 && !std::memcmp(big, "cdefghijkl", 10));
+    assert(mux_read(fd, big, 64) == -1 && mux_errno() == EAGAIN);
+    // A buffer smaller than the ready bytes keeps the remainder for the next call.
+    c->read.succeed(chars("mnopqr")); deferred::all(); c->read = {};
+    c->fragments = {"stuvw"};
+    assert(mux_read(fd, big, 8) == 8 && !std::memcmp(big, "mnopqrst", 8));
+    assert(lookup(fd).received.size() == 3 && c->fragments.empty());
+    assert(mux_read(fd, big, 64) == 3 && !std::memcmp(big, "uvw", 3));
+    assert(mux_read(fd, big, 64) == -1 && mux_errno() == EAGAIN);
+    // EOF behind data: the data now, end of stream on the next call.
+    c->read.succeed(chars("xy")); deferred::all(); c->read = {};
+    c->fragments = {"z", ""};
+    assert(mux_read(fd, big, 64) == 3 && !std::memcmp(big, "xyz", 3));
+    assert(lookup(fd).eof && mux_read(fd, big, 64) == 0);
+    assert(deferred::yields == yields);
+    assert(!mux_close(fd) && c->destroyed);
+    assert(!mux_seastar_worker_fini());
+}
 static void pending_io(bool exceptional) {
     start_worker(); int ep = mux_epoll_create1(0), fd = new_socket();
     auto old = std::make_shared<ss::connection_control>(); old->cancel_read = false;
@@ -528,6 +578,8 @@ int main() {
         epoll_ready_list(); idle();
         std::fprintf(stderr, "lifecycle: inline_ready=%d, pipelined sends\n", inline_ready);
         pipelined_send(); idle();
+        std::fprintf(stderr, "lifecycle: inline_ready=%d, readv drains ready fragments\n", inline_ready);
+        drain_fragments(); idle();
         std::fprintf(stderr, "lifecycle: inline_ready=%d, 70000 ordinary connections\n", inline_ready);
         churn(); idle();
         std::fprintf(stderr, "lifecycle: 5000 completed native refusals\n");

@@ -346,22 +346,28 @@ ssize_t vector_io(int fd, const iovec* iov, size_t count, int flags, bool write)
             return fail(EAGAIN);
         }
     }
-    total = std::min(total, h.received.size());
-    size_t offset = 0;
-    for (size_t i = 0; i < count && offset < total; ++i) {
-        size_t n = std::min(iov[i].iov_len, total - offset);
-        if (n) std::memcpy(iov[i].iov_base, h.received.get() + offset, n);
-        offset += n;
-    }
-    if (!(flags & MSG_PEEK)) {
-        h.received.trim_front(total);
+    // Take every fragment the source already holds: receive_start refills
+    // received inline from a ready native future. A peek consumes nothing, so
+    // it sees only the first fragment.
+    size_t done = 0, i = 0, at = 0;
+    do {
+        size_t limit = std::min(total - done, h.received.size());
+        for (size_t offset = 0; offset < limit; ) {
+            size_t n = std::min(iov[i].iov_len - at, limit - offset);
+            if (n) std::memcpy(static_cast<char*>(iov[i].iov_base) + at, h.received.get() + offset, n);
+            offset += n;
+            if ((at += n) == iov[i].iov_len) { ++i; at = 0; }
+        }
+        done += limit;
+        if (flags & MSG_PEEK) return done;
+        h.received.trim_front(limit);
         receive_start(h);
-        sync_epoll(h, false);
+    } while (done < total && h.received.size());
+    sync_epoll(h, false);
 #ifdef MUX_LATENCY_TRACE
-        if (tw && total > 0) mux_trace_on_recv(tw, fd, static_cast<ssize_t>(total), t_enter);
+    if (tw && done > 0) mux_trace_on_recv(tw, fd, static_cast<ssize_t>(done), t_enter);
 #endif
-    }
-    return total;
+    return done;
 }
 } // namespace
 
