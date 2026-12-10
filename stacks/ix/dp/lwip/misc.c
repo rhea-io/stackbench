@@ -135,12 +135,12 @@ int memp_init(void)
 
 	log_info("create pbuf mempool with %d elements, size: %d, total size: %lf GB\n", PBUF_CAPACITY, memp_sizes[MEMP_PBUF], PBUF_CAPACITY * memp_sizes[MEMP_PBUF] / ONE_GB);
 
-	pbuf_with_payload_size = pbuf_with_payload_size_for(CFG.mtu);
-	if ((pbuf_with_payload_mempool = rte_mempool_create("pbuf_payload", MEMP_SIZE, pbuf_with_payload_size, 512, 0, NULL, NULL, NULL, NULL, rte_socket_id(), 0)) == NULL) {
+	pbuf_check_mtu(CFG.mtu);
+	if ((pbuf_with_payload_mempool = rte_mempool_create("pbuf_payload", MEMP_SIZE, PBUF_WITH_PAYLOAD_SIZE, 512, 0, NULL, NULL, NULL, NULL, rte_socket_id(), 0)) == NULL) {
 		panic("memp: fail to create pbuf_payload due to %s\n", rte_strerror(rte_errno));
 	}
 
-	log_info("create pbuf_payload mempool with %d elements, size: %u (mtu %d), total size: %lf GB\n", MEMP_SIZE, pbuf_with_payload_size, CFG.mtu, (double) MEMP_SIZE * pbuf_with_payload_size / ONE_GB);
+	log_info("create pbuf_payload mempool with %d elements, size: %d, total size: %lf GB\n", MEMP_SIZE, PBUF_WITH_PAYLOAD_SIZE, MEMP_SIZE * PBUF_WITH_PAYLOAD_SIZE / ONE_GB);
 
 	if ((tcp_pcb_mempool = rte_mempool_create("tcp_pcb", MEMP_SIZE, memp_sizes[MEMP_TCP_PCB], 512, 0, NULL, NULL, NULL, NULL, rte_socket_id(), 0)) == NULL) {
 		panic("memp: fail to create pbuf_payload due to %s\n", rte_strerror(rte_errno));
@@ -166,7 +166,7 @@ int memp_init(void)
 void *mem_malloc(size_t size)
 {
 	void * object;
-	LWIP_ASSERT("mem_malloc", size <= pbuf_with_payload_size);
+	LWIP_ASSERT("mem_malloc", size <= PBUF_WITH_PAYLOAD_SIZE);
 	rte_mempool_get(pbuf_with_payload_mempool, &object);
 	return object;
 }

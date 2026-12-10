@@ -62,6 +62,7 @@ struct sim_peer {
     uint32_t fin_seq;
     /* Counted where IX emits them. */
     unsigned data_segs, fin_segs, fin_data_segs, fin_early_segs;
+    unsigned max_data_seg; /* bytes of IX's largest data segment */
     unsigned fins_dropped, beyond_window;
     unsigned dropped; /* SYN, FIN or data segments the blackhole lost */
     unsigned wnd_updates; /* pure ACKs from IX that opened its window */
@@ -86,6 +87,13 @@ void sim_advance_us(uint64_t us);
 void sim_set_step_us(uint64_t us);
 /* Whether IX's SYNs offer timestamps (its "timestamp" setting). */
 void sim_set_timestamps(int on);
+/* IX receives each of the peer's segments by @rx on flow group @fg, with
+ * the addresses in network order, instead of in a PBUF_RAM copy into
+ * tcp_input(); NULL restores the copy. */
+struct eth_fg;
+typedef void (*sim_rx_fn)(struct eth_fg *fg, uint32_t src, uint32_t dst, const void *seg,
+                          size_t len);
+void sim_set_rx(sim_rx_fn rx);
 
 void sim_peer_init(struct sim_peer *p, uint16_t port);
 void sim_peer_fini(struct sim_peer *p);

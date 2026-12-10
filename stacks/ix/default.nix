@@ -42,9 +42,13 @@ let
       # dp/core/ethqueue.c's receive loop against a NIC that always has a
       # full burst ready (open-loop overload) and checks that every frame is
       # queued, processed or freed once the software RX queue is full. A
-      # fourth, from the same objects, checks the pbuf_payload element
-      # size and TCP_MSS at MTU 1500 and 9000, and that a PBUF_RAM pbuf
-      # larger than its element panics instead of overrunning it.
+      # fourth, from the same objects plus dp/lwip/misc.c's memp_init() and
+      # tcp_input_tmp(), checks that memp_init() creates the same pools at
+      # MTU 1500 and 9000, that full frames at either MTU go out of
+      # tcp_write()/tcp_output() and come in through tcp_input_tmp() with
+      # no PBUF_RAM pbuf holding more than headers (pbuf_alloc() recorded
+      # by --wrap), that a PBUF_RAM pbuf larger than its element panics,
+      # and that an MTU above 9000 does.
       # half_close's cases 20 and 21 count the ooseq nodes each insert
       # visits and check ooseq's tail hint; cases 22 and 23 count the
       # unacked nodes tcp_output() visits and check unacked's tail hint. The
@@ -99,13 +103,16 @@ let
           $CC $common $dp -c tests/outbound_ports.c -o tests_outbound_ports.c.o
           $CC $common $dp -c tests/rx_queue.c -o tests_rx_queue.c.o
           $CC $common $dp -c tests/pbuf_mtu.c -o tests_pbuf_mtu.c.o
+          $CC $common $dp -c tests/pbuf_mtu_misc.c -o tests_pbuf_mtu_misc.c.o
+          $CC $common $dp -c dp/lwip/memp_min.c -o dp_lwip_memp_min.c.o
           $CC -fsanitize=address,undefined -no-pie -o half_close $objs tests_half_close.c.o \
             $(pkg-config --libs libdpdk) -lm -lpthread
           $CC -fsanitize=address,undefined -no-pie -o outbound_ports $objs tests_outbound_ports.c.o \
             $(pkg-config --libs libdpdk) -lm -lpthread
           $CC -fsanitize=address,undefined -no-pie -o rx_queue tests_rx_queue.c.o \
             $(pkg-config --libs libdpdk) -lm -lpthread
-          $CC -fsanitize=address,undefined -no-pie -o pbuf_mtu $objs tests_pbuf_mtu.c.o \
+          $CC -fsanitize=address,undefined -no-pie -Wl,--wrap=pbuf_alloc -o pbuf_mtu $objs \
+            tests_pbuf_mtu.c.o tests_pbuf_mtu_misc.c.o dp_lwip_memp_min.c.o \
             $(pkg-config --libs libdpdk) -lm -lpthread
           runHook postBuild
         '';

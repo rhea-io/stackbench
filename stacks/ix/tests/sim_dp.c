@@ -162,12 +162,15 @@ struct sim_frame {
 };
 
 #define SIM_QUEUE 8192
+/* A TCP segment in the largest IP datagram IX's port carries (9000). */
+#define SIM_SEG_MAX (9000 - 20)
 struct sim_queue {
 	struct sim_frame *f[SIM_QUEUE];
 	unsigned n;
 };
 
 static struct sim_queue to_peer, to_ix;
+static sim_rx_fn sim_rx;
 /* Room for more pending connections than a socket-layer batch has. */
 static struct sim_peer *peers[128];
 
@@ -227,7 +230,7 @@ static int ts_option(const unsigned char *seg, unsigned hlen, uint32_t *val, uin
 /* IX output for connections (data, ACK, SYN and FIN segments). */
 int tcp_output_packet(struct eth_fg *cur_fg, struct tcp_pcb *pcb, struct pbuf *p)
 {
-	unsigned char seg[2048];
+	unsigned char seg[SIM_SEG_MAX];
 	struct tcp_hdr hdr;
 	struct sim_peer *peer;
 	uint32_t tsval, tsecr;
@@ -258,8 +261,11 @@ int tcp_output_packet(struct eth_fg *cur_fg, struct tcp_pcb *pcb, struct pbuf *p
 		if (ntohl(hdr.seqno) != pcb->lastack)
 			peer->fin_early_segs++;
 	}
-	if (peer && plen)
+	if (peer && plen) {
 		peer->data_segs++;
+		if (plen > peer->max_data_seg)
+			peer->max_data_seg = plen;
+	}
 	if (peer && !plen && TCPH_FLAGS(&hdr) == TCP_ACK)
 		peer->acks++;
 
@@ -271,7 +277,7 @@ int tcp_output_packet(struct eth_fg *cur_fg, struct tcp_pcb *pcb, struct pbuf *p
 err_t ip_output_hinted(struct eth_fg *cur_fg, struct pbuf *p, ip_addr_t *src, ip_addr_t *dest,
 		       u8_t ttl, u8_t tos, u8_t proto, u8_t *addr_hint)
 {
-	unsigned char seg[2048];
+	unsigned char seg[SIM_SEG_MAX];
 
 	assert(proto == IP_PROTO_TCP && p->tot_len <= sizeof(seg));
 	assert(pbuf_copy_partial(p, seg, p->tot_len, 0) == p->tot_len);
@@ -289,7 +295,7 @@ static uint32_t peer_tsval(const struct sim_peer *p)
 
 static void peer_emit(struct sim_peer *p, u8_t flags, uint32_t seq, const void *data, size_t len)
 {
-	unsigned char seg[2048];
+	unsigned char seg[SIM_SEG_MAX];
 	struct tcp_hdr *hdr = (struct tcp_hdr *) seg;
 	/* A SYN offers window scaling and timestamps; a SYN-ACK only accepts
 	 * IX's offer. */
@@ -317,11 +323,13 @@ static void peer_emit(struct sim_peer *p, u8_t flags, uint32_t seq, const void *
 	hdr->wnd = htons(wnd);
 	TCPH_HDRLEN_FLAGS_SET(hdr, hlen / 4, flags);
 	if (flags & TCP_SYN) {
-		/* MSS option, window scaling if offered. */
+		/* MSS option, IX's own (SIM_MSS at the harness's MTU), as
+		 * a peer on the same link announces; window scaling if
+		 * offered. */
 		seg[20] = 2;
 		seg[21] = 4;
-		seg[22] = SIM_MSS >> 8;
-		seg[23] = SIM_MSS & 0xff;
+		seg[22] = TCP_MSS >> 8;
+		seg[23] = TCP_MSS & 0xff;
 		if (offer_ws) {
 			seg[24] = 1;
 			seg[25] = 3;
@@ -665,6 +673,11 @@ static void deliver_to_ix(void)
 		peer = route(ntohs(hdr.src), ntohs(hdr.dest), TCPH_FLAGS(&hdr));
 		if (peer && ts_option(f->seg, TCPH_HDRLEN(&hdr) * 4, &tsval, &tsecr))
 			peer->ts_delivered = tsval;
+		if (sim_rx) {
+			sim_rx(rx_fg(f), f->src, f->dst, f->seg, f->len);
+			free(f);
+			continue;
+		}
 		sim_payload_alloc_exempt(1);
 		p = pbuf_alloc(PBUF_RAW, f->len, PBUF_RAM);
 		sim_payload_alloc_exempt(0);
@@ -723,6 +736,11 @@ void sim_set_step_us(uint64_t us)
 void sim_set_timestamps(int on)
 {
 	CFG.timestamp = on;
+}
+
+void sim_set_rx(sim_rx_fn rx)
+{
+	sim_rx = rx;
 }
 
 /* ---- inspection ---- */
@@ -870,7 +888,6 @@ void sim_dp_init(void)
 
 	CFG.host_addr.addr = SIM_IX_IP;
 	CFG.mtu = SIM_MSS + 40;
-	pbuf_with_payload_size = pbuf_with_payload_size_for(CFG.mtu); /* as memp_init() */
 	CFG.send_buffer = SIM_SND_BUF;
 	CFG.recv_buffer = SIM_RCV_WND;
 	CFG.num_cpus = 1;

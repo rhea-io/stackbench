@@ -181,7 +181,7 @@ int simulated_mempool_get(struct rte_mempool *pool, void **object)
 	if (pool == pbuf_mempool)
 		size = sizeof(struct pbuf);
 	else if (pool == pbuf_with_payload_mempool)
-		size = pbuf_with_payload_size; /* exactly, so ASan sees an overrun */
+		size = PBUF_WITH_PAYLOAD_SIZE; /* exactly, so ASan sees an overrun */
 	else if (pool == tcp_pcb_mempool)
 		size = sizeof(struct tcp_pcb);
 	else if (pool == tcp_pcb_listen_mempool)
@@ -222,7 +222,7 @@ void *mem_malloc(size_t size)
 {
 	void *object = NULL;
 
-	assert(size <= pbuf_with_payload_size);
+	assert(size <= PBUF_WITH_PAYLOAD_SIZE);
 	simulated_mempool_get(pbuf_with_payload_mempool, &object);
 	return object;
 }

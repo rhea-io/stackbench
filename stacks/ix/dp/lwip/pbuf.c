@@ -114,28 +114,20 @@
  * and the port is set up for 9000-byte datagrams (dp/core/dpdk.c). */
 #define PBUF_MAX_MTU 9000
 
-/* Bytes in each element of pbuf_with_payload_mempool, set by memp_init(). */
-u32_t pbuf_with_payload_size;
-
 /**
- * The element size of pbuf_with_payload_mempool for an IP MTU of mtu bytes.
- * A PBUF_RAM pbuf holds the struct and its payload in one element. The
- * largest one lwIP's TCP builds is a full frame, PBUF_LINK_HLEN and an
- * mtu-byte datagram: a copied tcp_write() segment of TCP_MSS = mtu - 40
- * bytes at PBUF_TRANSPORT (IX's zero-copy tcp_write() puts only headers in
- * PBUF_RAM). Rounded up to 1 KiB, and never below the fixed 4096 bytes of
- * before, so MTUs that fit in 4096 bytes (1500 among them) keep the same
- * pool.
+ * Refuses an IP MTU above PBUF_MAX_MTU. The PBUF_WITH_PAYLOAD_SIZE elements
+ * PBUF_RAM pbufs come from need no resizing for the MTU: IX's TCP data is
+ * never in one. tcp_write() references the application's buffer in a
+ * PBUF_ROM pbuf (bsys_tcp_sendv() passes no TCP_WRITE_FLAG_COPY and
+ * LWIP_NETIF_TX_SINGLE_PBUF is 0), and a received segment stays in its
+ * mbuf, which a PBUF_ROM pbuf references (tcp_input_tmp()). PBUF_RAM pbufs
+ * only hold headers.
  */
-u32_t
-pbuf_with_payload_size_for(int mtu)
+void
+pbuf_check_mtu(int mtu)
 {
-  u32_t need;
-
   if (mtu > PBUF_MAX_MTU)
     panic("pbuf: mtu %d is above the %d bytes IX's DPDK port and mbufs carry\n", mtu, PBUF_MAX_MTU);
-  need = SIZEOF_STRUCT_PBUF + PBUF_LINK_HLEN + mtu;
-  return LWIP_MAX(4096, (need + 1023) & ~1023u);
 }
 
 /**
@@ -274,9 +266,9 @@ pbuf_alloc(pbuf_layer layer, u16_t length, pbuf_type type)
     //p = (struct pbuf*)mem_malloc(LWIP_MEM_ALIGN_SIZE(SIZEOF_STRUCT_PBUF + offset) + LWIP_MEM_ALIGN_SIZE(length));
     /* The struct, header room and payload share one pool element: refuse a
      * pbuf that would run past it. */
-    if (unlikely(LWIP_MEM_ALIGN_SIZE(SIZEOF_STRUCT_PBUF + offset) + length > pbuf_with_payload_size))
-      panic("pbuf_alloc: PBUF_RAM pbuf of %u bytes at offset %u exceeds the %u-byte pbuf_payload element (mtu %d)\n",
-            length, offset, pbuf_with_payload_size, CFG.mtu);
+    if (unlikely(LWIP_MEM_ALIGN_SIZE(SIZEOF_STRUCT_PBUF + offset) + length > PBUF_WITH_PAYLOAD_SIZE))
+      panic("pbuf_alloc: PBUF_RAM pbuf of %u bytes at offset %u exceeds the %d-byte pbuf_payload element (mtu %d)\n",
+            length, offset, PBUF_WITH_PAYLOAD_SIZE, CFG.mtu);
     rte_mempool_get(pbuf_with_payload_mempool, (void **)&p);
     if (p == NULL) {
       return NULL;
