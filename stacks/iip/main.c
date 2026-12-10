@@ -54,6 +54,14 @@
 #ifndef IIP_DPDK_APP_MBUFS
 #define IIP_DPDK_APP_MBUFS (0)
 #endif
+/* stackbench: the ports' MTU, -m (default RTE_ETHER_MTU, 1500). It also sets
+ * the engine's MSS to MTU - 40 (1460, iip's default, at 1500), so the embedder
+ * names an assignable MSS as IIP_DPDK_TCP_MSS (the one it defined
+ * IIP_CONF_TCP_OPT_MSS as); without it the MSS is iip's compile-time constant
+ * and -m above 1500 is refused. 9000 is the largest tested; frames fit the
+ * 0xffff mbufs below. */
+#define IIP_DPDK_MTU_MAX (9000)
+static uint16_t iip_dpdk_mtu = RTE_ETHER_MTU;
 
 static _Atomic uint8_t stat_idx = 0;
 
@@ -459,13 +467,14 @@ static void iip_ops_nic_offload_tcp_tx_checksum_mark(void *m, void *opaque __att
 
 static void iip_ops_nic_offload_tcp_tx_tso_mark(void *m, void *opaque)
 {
-	if (1500 - (PB_IP4(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *))->vl & 0x0f) * 4 - PB_TCP_HDR_LEN(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *)) * 4 < PB_TCP_PAYLOAD_LEN(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *))) {
+	/* stackbench: segment at the port MTU (-m), not a fixed 1500. */
+	if (iip_dpdk_mtu - (PB_IP4(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *))->vl & 0x0f) * 4 - PB_TCP_HDR_LEN(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *)) * 4 < PB_TCP_PAYLOAD_LEN(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *))) {
 		((struct rte_mbuf *) m)->ol_flags |= RTE_MBUF_F_TX_TCP_SEG;
 		((struct rte_mbuf *) m)->l4_len = PB_TCP_HDR_LEN(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *)) * 4;
 		assert(((struct rte_mbuf *) m)->ol_flags == (RTE_MBUF_F_TX_TCP_SEG | RTE_MBUF_F_TX_TCP_CKSUM | RTE_MBUF_F_TX_IP_CKSUM | RTE_MBUF_F_TX_IPV4));
 		assert(((struct rte_mbuf *) m)->l2_len == sizeof(struct rte_ether_hdr));
 		assert(((struct rte_mbuf *) m)->l3_len == (PB_IP4(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *))->vl & 0x0f) * 4);
-		((struct rte_mbuf *) m)->tso_segsz = 1500 - (PB_IP4(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *))->vl & 0x0f) * 4 - PB_TCP_HDR_LEN(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *)) * 4;
+		((struct rte_mbuf *) m)->tso_segsz = iip_dpdk_mtu - (PB_IP4(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *))->vl & 0x0f) * 4 - PB_TCP_HDR_LEN(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *)) * 4;
 	}
 }
 
@@ -496,10 +505,11 @@ static void iip_ops_nic_offload_udp_tx_checksum_mark(void *m, void *opaque __att
 
 static void iip_ops_nic_offload_udp_tx_tso_mark(void *m, void *opaque __attribute__((unused)))
 {
-	if (1500 - (PB_IP4(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *))->vl & 0x0f) * 4 - sizeof(struct iip_udp_hdr) < PB_UDP_PAYLOAD_LEN(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *))) {
+	/* stackbench: segment at the port MTU (-m), not a fixed 1500. */
+	if (iip_dpdk_mtu - (PB_IP4(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *))->vl & 0x0f) * 4 - sizeof(struct iip_udp_hdr) < PB_UDP_PAYLOAD_LEN(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *))) {
 		((struct rte_mbuf *) m)->ol_flags |= RTE_MBUF_F_TX_UDP_SEG;
 		((struct rte_mbuf *) m)->l4_len = sizeof(struct iip_udp_hdr);
-		((struct rte_mbuf *) m)->tso_segsz = 1500 - (PB_IP4(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *))->vl & 0x0f) * 4 - sizeof(struct iip_udp_hdr);
+		((struct rte_mbuf *) m)->tso_segsz = iip_dpdk_mtu - (PB_IP4(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *))->vl & 0x0f) * 4 - sizeof(struct iip_udp_hdr);
 	}
 }
 
@@ -762,7 +772,8 @@ static void iip_dpdk_parse_args(int argc, char *const *argv)
 		int ch;
 		/* GNU full reset: do not inherit application getopt state or nextchar. */
 		optind = 0;
-		while ((ch = getopt(argc, argv, "a:e:")) != -1) {
+		iip_dpdk_mtu = RTE_ETHER_MTU;
+		while ((ch = getopt(argc, argv, "a:e:m:")) != -1) {
 			switch (ch) {
 				case 'a':
 					{ /* format: portid,address (e.g., 1,192.168.0.1 */
@@ -796,12 +807,32 @@ static void iip_dpdk_parse_args(int argc, char *const *argv)
 				case 'e':
 					assert(sscanf(optarg, "%d", &__iosub_max_epoll_wait_ms) == 1);
 					break;
+				case 'm': /* stackbench: port MTU */
+					{
+						char *end;
+						errno = 0;
+						unsigned long mtu = strtoul(optarg, &end, 10);
+						if (errno || *optarg < '0' || *optarg > '9' || *end || mtu < RTE_ETHER_MTU || mtu > IIP_DPDK_MTU_MAX) {
+							fprintf(stderr, "iip: -m %s: the MTU must be %u to %u\n", optarg, RTE_ETHER_MTU, IIP_DPDK_MTU_MAX);
+							abort();
+						}
+						iip_dpdk_mtu = (uint16_t) mtu;
+					}
+					break;
 				default:
 					assert(0);
 					break;
 			}
 		}
 	}
+#ifdef IIP_DPDK_TCP_MSS
+	IIP_DPDK_TCP_MSS = iip_dpdk_mtu - 40U; /* stackbench: 1460 at 1500, iip's default */
+#else
+	if (iip_dpdk_mtu != RTE_ETHER_MTU) {
+		fprintf(stderr, "iip: -m %u: this build's MSS is compile-time; only 1500 is supported\n", iip_dpdk_mtu);
+		abort();
+	}
+#endif
 }
 
 static void iip_dpdk_init(int *argcp, char *const **argvp)
@@ -871,6 +902,9 @@ static void iip_dpdk_init(int *argcp, char *const **argvp)
 				printf("MTU: min %u max %u\n", dev_info.min_mtu, dev_info.max_mtu);
 				assert(nic_conf[portid].rxmode.max_lro_pkt_size < dev_info.max_mtu);
 
+				/* stackbench: 0 (ethdev's min(max_mtu, 1500)) unless -m raised it. */
+				if (iip_dpdk_mtu > RTE_ETHER_MTU)
+					nic_conf[portid].rxmode.mtu = iip_dpdk_mtu;
 				if (__iosub_max_epoll_wait_ms)
 					nic_conf[portid].intr_conf.rxq = 1;
 				nic_conf[portid].rxmode.mq_mode = RTE_ETH_MQ_RX_RSS;
