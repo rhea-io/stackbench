@@ -1096,6 +1096,7 @@ static uint64_t read_compact_ring(
     return records;
 }
 
+/* Exits 1 on a ring file shorter than the min(write_idx, capacity) records its header claims. */
 static void read_ring_file(
     const char *path,
     uint32_t ring_idx,
@@ -1167,7 +1168,12 @@ static void read_ring_file(
     if (rh->version == SB_RING_VERSION_COMPACT || rh->version == SB_RING_VERSION_FRAMED) {
         uint64_t n_bytes = rh->write_idx;
         if (rh->capacity < n_bytes) n_bytes = rh->capacity;
-        if (fsize - RING_HDR_SIZE < n_bytes) n_bytes = fsize - RING_HDR_SIZE;
+        if (fsize - RING_HDR_SIZE < n_bytes) {
+            fprintf(stderr, "ERROR: %s: %zu record bytes in the file, write_idx %" PRIu64 " claims %" PRIu64 "\n",
+                    path, fsize - RING_HDR_SIZE, rh->write_idx, n_bytes);
+            munmap(map, fsize);
+            exit(1);
+        }
         hdr.records = read_compact_ring(path, (const uint8_t *)map + RING_HDR_SIZE, n_bytes, rh, ring_idx,
                                         all_cs, all_isn, all_rx, all_tx, all_idle, all_mux, all_tx_sub);
         RingHdrVec_push(headers, hdr);
@@ -1176,10 +1182,15 @@ static void read_ring_file(
     }
     RingHdrVec_push(headers, hdr);
 
-    uint64_t max_file_slots = (fsize - RING_HDR_SIZE) / REC_SIZE;
+    uint64_t file_slots = (fsize - RING_HDR_SIZE) / REC_SIZE;
     uint64_t n_slots = rh->write_idx;
     if (rh->capacity < n_slots) n_slots = rh->capacity;
-    if (max_file_slots < n_slots) n_slots = max_file_slots;
+    if (file_slots < n_slots) {
+        fprintf(stderr, "ERROR: Ring file %s holds %" PRIu64 " record slots, write_idx %" PRIu64
+                " claims %" PRIu64 "\n", path, file_slots, rh->write_idx, n_slots);
+        munmap(map, fsize);
+        exit(1);
+    }
 
     const union sb_trace_rec *recs = (const union sb_trace_rec *)((const uint8_t *)map + RING_HDR_SIZE);
     bool is_ebpf_ring = (hdr.kind == SB_RING_EBPF);

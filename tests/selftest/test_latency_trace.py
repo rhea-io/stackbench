@@ -6211,5 +6211,156 @@ class FramedRingTest(unittest.TestCase):
                 self.assert_both_fail(tdir, message)
 
 
+class ShortRingFileTest(unittest.TestCase):
+    """A ring file cut to its header and written records, as rings are archived (128 + write_idx slots of 64 B in
+    version 1, 128 + write_idx bytes in versions 2 and 3), reads and joins as its preallocated file does in both
+    joiners, in version 1 also when write_idx ran past a full ring's capacity. A file holding fewer than
+    min(write_idx, capacity) records, cut on a record boundary or inside a record, is refused by both instead of
+    read as fewer records."""
+
+    HDR = join.RING_HDR_STRUCT.size
+    SLACK = 4096  # zero bytes a compact ring's file holds past write_idx
+
+    join_both = FramedRingTest.join_both
+    assert_both_fail = FramedRingTest.assert_both_fail
+
+    def setUp(self) -> None:
+        self.join_bin = _find_trace_tool("stackbench-trace-join")
+
+    def tearDown(self) -> None:
+        if self.join_bin is None:
+            self.skipTest("stackbench-trace-join not found: the C joiner not checked")
+
+    @staticmethod
+    def header(path: Path) -> list:
+        return list(join.RING_HDR_STRUCT.unpack_from(path.read_bytes(), 0))
+
+    def set_header(self, path: Path, **fields: int) -> None:
+        """Rewrites the header's capacity (field 8) or write_idx (field 9), keeping the records."""
+        raw = path.read_bytes()
+        hdr = self.header(path)
+        for name, value in fields.items():
+            hdr[{"capacity": 8, "write_idx": 9}[name]] = value
+        path.write_bytes(join.RING_HDR_STRUCT.pack(*hdr) + raw[self.HDR:])
+
+    def preallocate(self, path: Path) -> None:
+        """A compact ring as its tracer's file holds it: SLACK zero bytes of capacity past write_idx."""
+        self.set_header(path, capacity=self.header(path)[8] + self.SLACK)
+        with path.open("ab") as f:
+            f.write(b"\x00" * self.SLACK)
+
+    @staticmethod
+    def records(path: Path) -> tuple:
+        hdr, *recs = join.read_ring_file(path, 0)
+        return (hdr.version, hdr.capacity, hdr.write_idx, hdr.records, *recs)
+
+    @staticmethod
+    def trace(framed: bool) -> FramedTrace:
+        ft = FramedTrace()
+        cid = ft.conn()
+        t = ft.BASE + 4_000_000
+        for i in range(20):
+            ft.pkt(cid, True, t, 30 + i)
+            ft.pkt(cid, False, t + 2100 + 3 * i, 60 + i)
+            ft.req(cid, ft.conns[0]["off"][True], ft.conns[0]["off"][False], t3=t + 300, t4e=t + 400,
+                   t4x=t + 600, t5e=t + 1500, t5x=t + 2000 + i, framed=framed)
+            t += 20_000
+        return ft
+
+    def test_compact_cut_to_written_length(self) -> None:
+        """Version-2 DPDK rings with a version-2 or version-3 socket-mux ring: each ring cut to 128 + write_idx
+        bytes reads the records of its preallocated file, and the cut trace joins to the same report, every
+        request matched."""
+        for mux_version in (join.SB_RING_VERSION_COMPACT, join.SB_RING_VERSION_FRAMED):
+            with self.subTest(mux_version=mux_version), tempfile.TemporaryDirectory(prefix="sb_trace_cut_") as tmp:
+                full, cut = Path(tmp) / "full", Path(tmp) / "cut"
+                full.mkdir()
+                ft = self.trace(mux_version == join.SB_RING_VERSION_FRAMED)
+                ft.write(full, mux_version=mux_version)
+                rings = sorted(p.name for p in full.glob("*.ring"))
+                self.assertEqual(len(rings), 3)
+                for name in rings:
+                    self.preallocate(full / name)
+                shutil.copytree(full, cut)
+                for name in rings:
+                    write_idx = self.header(cut / name)[9]
+                    os.truncate(cut / name, self.HDR + write_idx)
+                    self.assertEqual((full / name).stat().st_size - (cut / name).stat().st_size, self.SLACK)
+                    self.assertEqual(self.records(cut / name), self.records(full / name))
+                report = self.join_both(cut)
+                self.assertEqual(report["metadata"]["matched_requests"], 20)
+                self.assertEqual(report, self.join_both(full))
+
+    def test_compact_cut_short_refused(self) -> None:
+        """Each ring of the trace, preallocated, cut one record short of write_idx (its last record: a packet,
+        or a request) or 5 bytes into its last record: both joiners refuse it, naming the bytes the file holds
+        and write_idx."""
+        pid = FramedTrace.PID
+        last = {f"dpdk_{pid}_rx_p0_q0.ring": join.REC2_DPDK_PKT_STRUCT.size,
+                f"dpdk_{pid}_tx_p0_q0.ring": join.REC2_DPDK_PKT_STRUCT.size,
+                f"mux_{pid}_w0.ring": join.REC2_MUX_REQ_STRUCT.size}
+        for mux_version in (join.SB_RING_VERSION_COMPACT, join.SB_RING_VERSION_FRAMED):
+            ft = self.trace(mux_version == join.SB_RING_VERSION_FRAMED)
+            for name, rec_size in last.items():
+                for short in (rec_size, 5):
+                    with self.subTest(mux_version=mux_version, ring=name, short=short), \
+                            tempfile.TemporaryDirectory(prefix="sb_trace_short_") as tmp:
+                        tdir = Path(tmp)
+                        ft.write(tdir, mux_version=mux_version)
+                        ring = tdir / name
+                        self.preallocate(ring)
+                        write_idx = self.header(ring)[9]
+                        os.truncate(ring, self.HDR + write_idx - short)
+                        self.assert_both_fail(
+                            tdir, f"{write_idx - short} record bytes in the file, write_idx {write_idx} "
+                                  f"claims {write_idx}")
+
+    def v1_trace(self, tdir: Path, *, capacity: int, write_idx: int | None = None) -> Path:
+        """A version-1 DPDK RX ring of 2 clock syncs and 3 packets in `capacity` slots; write_idx, if given,
+        rewritten (past capacity: a full ring that went on counting)."""
+        base = 30_000_000_000
+        write_ctrl_file(tdir, open_mono_ns=base, close_mono_ns=base + 100_000_000)
+        recs = [rec_clock_sync(flags=0, cpu=3, tid=7, rdtsc_lo=2 * m, mono_ns=m, rdtsc_mid=2 * m)
+                for m in (base, base + 100_000_000)]
+        recs += [rec_dpdk_pkt(is_rx=True, flags=0, cpu=3, tid=7, rdtsc=2 * (base + 1000 * i), t0_nic_raw=0,
+                              cli_ip=ip4("10.0.0.2"), srv_ip=ip4("10.0.0.1"), cli_port=40000, srv_port=80,
+                              tcp_seq=100 * i, payload_len=100) for i in range(3)]
+        ring = write_ring_file(tdir / "dpdk_70_rx_p0_q0.ring", kind=join.SB_RING_DPDK_RX, pid=70, tid=7,
+                               port_or_worker=0, queue_id=0, hw_rx_ts=False, records=recs, capacity=capacity)
+        self.assertEqual(self.header(ring)[1], join.SB_RING_VERSION)
+        if write_idx is not None:
+            self.set_header(ring, write_idx=write_idx)
+        return ring
+
+    def test_v1_cut_to_written_length(self) -> None:
+        """5 records in 16 slots, cut to 128 + 5 x 64 B; 5 records filling 5 slots with write_idx 9, the file
+        exactly 128 + 5 x 64 B: each reads the records of the preallocated file, and joins to its report."""
+        for capacity, write_idx in ((16, None), (5, 9)):
+            with self.subTest(capacity=capacity, write_idx=write_idx), \
+                    tempfile.TemporaryDirectory(prefix="sb_trace_cut1_") as tmp:
+                full, cut = Path(tmp) / "full", Path(tmp) / "cut"
+                full.mkdir()
+                ring = self.v1_trace(full, capacity=capacity, write_idx=write_idx)
+                shutil.copytree(full, cut)
+                os.truncate(cut / ring.name, self.HDR + 5 * join.REC_SIZE)
+                self.assertEqual(ring.stat().st_size, self.HDR + capacity * join.REC_SIZE)
+                recs = self.records(cut / ring.name)
+                self.assertEqual(recs, self.records(ring))
+                self.assertEqual((len(recs[4]), len(recs[6])), (2, 3))  # clock syncs, RX packets
+                self.assertEqual(self.join_both(cut), self.join_both(full))
+
+    def test_v1_cut_short_refused(self) -> None:
+        """The same rings cut one slot short of min(write_idx, capacity) = 5, or 5 bytes into the last slot: both
+        joiners refuse each, naming the slots the file holds and write_idx."""
+        for capacity, write_idx in ((16, None), (5, 9)):
+            for size in (4 * join.REC_SIZE, 5 * join.REC_SIZE - 5):
+                with self.subTest(capacity=capacity, write_idx=write_idx, size=size), \
+                        tempfile.TemporaryDirectory(prefix="sb_trace_short1_") as tmp:
+                    tdir = Path(tmp)
+                    ring = self.v1_trace(tdir, capacity=capacity, write_idx=write_idx)
+                    os.truncate(ring, self.HDR + size)
+                    self.assert_both_fail(tdir, f"holds 4 record slots, write_idx {write_idx or 5} claims 5")
+
+
 if __name__ == "__main__":
     unittest.main()

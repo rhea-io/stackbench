@@ -1016,8 +1016,10 @@ def read_ring_file(path: Path, ring_idx: int) -> tuple[
     if version in (SB_RING_VERSION_COMPACT, SB_RING_VERSION_FRAMED):
         return read_compact_ring(path, raw, hdr, ring_idx, reserved)
 
-    max_file_slots = (len(raw) - RING_HDR_STRUCT.size) // REC_SIZE
-    n_slots = min(write_idx, capacity, max_file_slots)
+    file_slots = (len(raw) - RING_HDR_STRUCT.size) // REC_SIZE
+    n_slots = min(write_idx, capacity)
+    if file_slots < n_slots:
+        raise ValueError(f"Ring file {path} holds {file_slots} record slots, write_idx {write_idx} claims {n_slots}")
 
     clock_syncs: list[ClockSyncRec] = []
     conn_isns: list[ConnIsnRec] = []
@@ -1315,8 +1317,8 @@ def read_compact_ring(path: Path, raw: bytes, hdr: RingHeader, ring_idx: int, ta
     connection's CONN record. A record type the format lacks, a zero type below write_idx, an EXT record that
     does not follow a packet flagged for one, a record without a cpu in a ring without a header CPU, a
     request whose CONN record is missing from a ring that dropped nothing, a version-3 ring not of socket-mux,
-    or a request record of the other version (SB_REC_MUX_REQ in version 3, SB_REC_MUX_REQ_FRAMED in version 2)
-    raises ValueError."""
+    a request record of the other version (SB_REC_MUX_REQ in version 3, SB_REC_MUX_REQ_FRAMED in version 2),
+    or a file shorter than the min(write_idx, capacity) bytes its header claims raises ValueError."""
     if hdr.version == SB_RING_VERSION_FRAMED:
         if hdr.kind != SB_RING_MUX:
             raise ValueError(f"{path}: version-3 ring of kind {hdr.kind}, not socket-mux")
@@ -1344,7 +1346,10 @@ def read_compact_ring(path: Path, raw: bytes, hdr: RingHeader, ring_idx: int, ta
     conns: dict[int, tuple[int, int, int, int]] = {}
     req_conn: list[int] = []
 
-    n_bytes = min(hdr.write_idx, hdr.capacity, len(raw) - RING_HDR_STRUCT.size)
+    n_bytes = min(hdr.write_idx, hdr.capacity)
+    file_bytes = len(raw) - RING_HDR_STRUCT.size
+    if file_bytes < n_bytes:
+        raise ValueError(f"{path}: {file_bytes} record bytes in the file, write_idx {hdr.write_idx} claims {n_bytes}")
     mv = memoryview(raw)
     base = RING_HDR_STRUCT.size
     off, records, last_pkt = 0, 0, None
