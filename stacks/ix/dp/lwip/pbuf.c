@@ -110,6 +110,34 @@
 
 #define PBUF_POOL_IS_EMPTY()
 
+/* The largest MTU: tcp_output_packet() copies a frame into one DPDK mbuf,
+ * and the port is set up for 9000-byte datagrams (dp/core/dpdk.c). */
+#define PBUF_MAX_MTU 9000
+
+/* Bytes in each element of pbuf_with_payload_mempool, set by memp_init(). */
+u32_t pbuf_with_payload_size;
+
+/**
+ * The element size of pbuf_with_payload_mempool for an IP MTU of mtu bytes.
+ * A PBUF_RAM pbuf holds the struct and its payload in one element. The
+ * largest one lwIP's TCP builds is a full frame, PBUF_LINK_HLEN and an
+ * mtu-byte datagram: a copied tcp_write() segment of TCP_MSS = mtu - 40
+ * bytes at PBUF_TRANSPORT (IX's zero-copy tcp_write() puts only headers in
+ * PBUF_RAM). Rounded up to 1 KiB, and never below the fixed 4096 bytes of
+ * before, so MTUs that fit in 4096 bytes (1500 among them) keep the same
+ * pool.
+ */
+u32_t
+pbuf_with_payload_size_for(int mtu)
+{
+  u32_t need;
+
+  if (mtu > PBUF_MAX_MTU)
+    panic("pbuf: mtu %d is above the %d bytes IX's DPDK port and mbufs carry\n", mtu, PBUF_MAX_MTU);
+  need = SIZEOF_STRUCT_PBUF + PBUF_LINK_HLEN + mtu;
+  return LWIP_MAX(4096, (need + 1023) & ~1023u);
+}
+
 /**
  * Allocates a pbuf of the given type (possibly a chain for PBUF_POOL type).
  *
@@ -244,6 +272,11 @@ pbuf_alloc(pbuf_layer layer, u16_t length, pbuf_type type)
   case PBUF_RAM:
     /* If pbuf is to be allocated in RAM, allocate memory for it. */
     //p = (struct pbuf*)mem_malloc(LWIP_MEM_ALIGN_SIZE(SIZEOF_STRUCT_PBUF + offset) + LWIP_MEM_ALIGN_SIZE(length));
+    /* The struct, header room and payload share one pool element: refuse a
+     * pbuf that would run past it. */
+    if (unlikely(LWIP_MEM_ALIGN_SIZE(SIZEOF_STRUCT_PBUF + offset) + length > pbuf_with_payload_size))
+      panic("pbuf_alloc: PBUF_RAM pbuf of %u bytes at offset %u exceeds the %u-byte pbuf_payload element (mtu %d)\n",
+            length, offset, pbuf_with_payload_size, CFG.mtu);
     rte_mempool_get(pbuf_with_payload_mempool, (void **)&p);
     if (p == NULL) {
       return NULL;

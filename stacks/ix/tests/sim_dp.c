@@ -870,6 +870,7 @@ void sim_dp_init(void)
 
 	CFG.host_addr.addr = SIM_IX_IP;
 	CFG.mtu = SIM_MSS + 40;
+	pbuf_with_payload_size = pbuf_with_payload_size_for(CFG.mtu); /* as memp_init() */
 	CFG.send_buffer = SIM_SND_BUF;
 	CFG.recv_buffer = SIM_RCV_WND;
 	CFG.num_cpus = 1;

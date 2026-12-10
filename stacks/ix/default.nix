@@ -41,7 +41,10 @@ let
       # listener closes across both CPUs' flow groups. A third binary runs
       # dp/core/ethqueue.c's receive loop against a NIC that always has a
       # full burst ready (open-loop overload) and checks that every frame is
-      # queued, processed or freed once the software RX queue is full.
+      # queued, processed or freed once the software RX queue is full. A
+      # fourth, from the same objects, checks the pbuf_payload element
+      # size and TCP_MSS at MTU 1500 and 9000, and that a PBUF_RAM pbuf
+      # larger than its element panics instead of overrunning it.
       # half_close's cases 20 and 21 count the ooseq nodes each insert
       # visits and check ooseq's tail hint; cases 22 and 23 count the
       # unacked nodes tcp_output() visits and check unacked's tail hint. The
@@ -95,11 +98,14 @@ let
           $CC $common $sock -c tests/half_close.c -o tests_half_close.c.o
           $CC $common $dp -c tests/outbound_ports.c -o tests_outbound_ports.c.o
           $CC $common $dp -c tests/rx_queue.c -o tests_rx_queue.c.o
+          $CC $common $dp -c tests/pbuf_mtu.c -o tests_pbuf_mtu.c.o
           $CC -fsanitize=address,undefined -no-pie -o half_close $objs tests_half_close.c.o \
             $(pkg-config --libs libdpdk) -lm -lpthread
           $CC -fsanitize=address,undefined -no-pie -o outbound_ports $objs tests_outbound_ports.c.o \
             $(pkg-config --libs libdpdk) -lm -lpthread
           $CC -fsanitize=address,undefined -no-pie -o rx_queue tests_rx_queue.c.o \
+            $(pkg-config --libs libdpdk) -lm -lpthread
+          $CC -fsanitize=address,undefined -no-pie -o pbuf_mtu $objs tests_pbuf_mtu.c.o \
             $(pkg-config --libs libdpdk) -lm -lpthread
           runHook postBuild
         '';
@@ -120,6 +126,10 @@ let
             ./rx_queue > rx_queue.log 2>&1 || { cat rx_queue.log; exit 1; }
           cat rx_queue.log
           grep -q '^SIMULATED: all IX RX queue cases passed$' rx_queue.log
+          ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 \
+            ./pbuf_mtu > pbuf_mtu.log 2>&1 || { cat pbuf_mtu.log; exit 1; }
+          cat pbuf_mtu.log
+          grep -q '^SIMULATED: all IX pbuf MTU cases passed$' pbuf_mtu.log
           runHook postCheck
         '';
         installPhase = ''
@@ -129,6 +139,8 @@ let
           install -Dm644 outbound_ports.log "$out/share/ix_outbound_ports_simulated.log"
           install -Dm755 rx_queue "$out/bin/ix_rx_queue_simulated"
           install -Dm644 rx_queue.log "$out/share/ix_rx_queue_simulated.log"
+          install -Dm755 pbuf_mtu "$out/bin/ix_pbuf_mtu_simulated"
+          install -Dm644 pbuf_mtu.log "$out/share/ix_pbuf_mtu_simulated.log"
         '';
       };
     in

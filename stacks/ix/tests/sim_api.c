@@ -102,7 +102,6 @@ err_t sim_tcp_bind(struct eth_fg *cur_fg, struct tcp_pcb *pcb, ip_addr_t *ipaddr
 }
 
 #define SIM_APIS 1024
-#define SIM_PAYLOAD_SIZE 4096 /* PBUF_WITH_PAYLOAD_SIZE in dp/lwip/misc.c */
 
 /* Pool identities are only compared, never dereferenced. */
 struct rte_mempool *pbuf_mempool = (struct rte_mempool *) 1;
@@ -182,7 +181,7 @@ int simulated_mempool_get(struct rte_mempool *pool, void **object)
 	if (pool == pbuf_mempool)
 		size = sizeof(struct pbuf);
 	else if (pool == pbuf_with_payload_mempool)
-		size = SIM_PAYLOAD_SIZE;
+		size = pbuf_with_payload_size; /* exactly, so ASan sees an overrun */
 	else if (pool == tcp_pcb_mempool)
 		size = sizeof(struct tcp_pcb);
 	else if (pool == tcp_pcb_listen_mempool)
@@ -223,7 +222,7 @@ void *mem_malloc(size_t size)
 {
 	void *object = NULL;
 
-	assert(size <= SIM_PAYLOAD_SIZE);
+	assert(size <= pbuf_with_payload_size);
 	simulated_mempool_get(pbuf_with_payload_mempool, &object);
 	return object;
 }
