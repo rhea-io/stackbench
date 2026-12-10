@@ -551,6 +551,28 @@ static void queued_abort(struct rte_mbuf *m, int listener_fd, bool rejected)
 /* Only the NIC sink is substituted: native TCP, allocation and callbacks run.
  * Small batches stay below DPDK's eager ETH_TX_BATCH flush threshold. */
 static unsigned shutdown_resets[2];
+/* Frames mtu_case() saw leave: flags, payload, SYN MSS option, raw window. */
+static struct {
+    bool on;
+    unsigned count;
+    struct { uint8_t syn, ack; uint32_t frame, payload, mss, window; } frame[8];
+} sent;
+static void record_sent(struct rte_mbuf *m, uint8_t *data, void *opaque)
+{
+    assert(sent.count < 8);
+    __typeof__(sent.frame[0]) *f = &sent.frame[sent.count++];
+    *f = (__typeof__(*f)){.syn = !!PB_TCP_HDR_HAS_SYN(data), .ack = !!PB_TCP_HDR_HAS_ACK(data),
+                          .frame = rte_pktmbuf_pkt_len(m), .payload = PB_TCP_PAYLOAD_LEN(data),
+                          .window = ntohs(PB_TCP(data)->win_be)};
+    const uint8_t *opt = PB_TCP_OPT(data);
+    for (unsigned l = 0; l < PB_TCP_OPTLEN(data);) {
+        if (opt[l] == 0) break;
+        if (opt[l] == 1) { ++l; continue; }
+        if (opt[l] == 2 && opt[l + 1] == 4) f->mss = (unsigned)opt[l + 2] << 8 | opt[l + 3];
+        assert(opt[l + 1] >= 2);
+        l += opt[l + 1];
+    }
+}
 static void selftest_flush(void *opaque)
 {
     struct io_opaque *io = ((void **)opaque)[0];
@@ -558,6 +580,7 @@ static void selftest_flush(void *opaque)
         struct rte_mbuf *m = io->eth.tx.m[i];
         void *data = iip_ops_pkt_get_data(m, opaque);
         shutdown_resets[io->portid] += !!PB_TCP_HDR_HAS_RST(data);
+        if (sent.on) record_sent(m, data, opaque);
         assert(!rte_ipv4_cksum((struct rte_ipv4_hdr *)PB_IP4(data)));
         rte_pktmbuf_free(m);
     }
@@ -1140,8 +1163,168 @@ static void sync_gap_gate(void)
     free(w);
 }
 
+/* A peer SYN to port 0's 8080, with an MSS option unless mss is 0. */
+static void mtu_peer_syn(unsigned peer, unsigned mss)
+{
+    void *opaque = current->engine.opaque;
+    ((void **)opaque)[0] = &io_opaque[0][0];
+    struct rte_mbuf *m = iip_ops_pkt_alloc(opaque);
+    assert(m);
+    unsigned option_len = mss ? 4 : 0;
+    uint8_t *data = (void *)rte_pktmbuf_append(m, 54 + option_len);
+    assert(data);
+    memset(data, 0, 54 + option_len);
+    uint8_t mac[] = {2, 0, 0, 0, 0, 9};
+    iip_ops_l2_hdr_craft(m, mac, ports_eth_addr[0].addr_bytes, htons(0x0800), opaque);
+    struct rte_ipv4_hdr *ip = (void *)(data + 14);
+    struct rte_tcp_hdr *tcp = (void *)(data + 34);
+    ip->version_ihl = 0x45;
+    ip->total_length = htons(40 + option_len);
+    ip->time_to_live = 64;
+    ip->next_proto_id = IPPROTO_TCP;
+    ip->src_addr = htonl(0x0a000009);
+    ip->dst_addr = ip4_addr_be[0];
+    tcp->src_port = htons(peer);
+    tcp->dst_port = htons(8080);
+    tcp->sent_seq = htonl(100);
+    tcp->data_off = (5 + option_len / 4) << 4;
+    tcp->tcp_flags = RTE_TCP_SYN_FLAG;
+    tcp->rx_win = htons(65535);
+    uint8_t option[] = {2, 4, mss >> 8, mss & 0xff};
+    memcpy(data + 54, option, option_len);
+    ip->hdr_checksum = rte_ipv4_cksum(ip);
+    tcp->cksum = rte_ipv4_udptcp_cksum(ip, tcp);
+    void *packets[] = {m};
+    uint32_t next;
+    iip_run(current->engine.workspace, ports_eth_addr[0].addr_bytes, ip->dst_addr, packets, 1, &next, opaque);
+}
+/* -m reaches iip's MSS, its window and the write size: the SYN-ACK's MSS and
+ * window, the connection's MSS against the peer's, and one write of 9000 bytes
+ * leaving as exactly one segment of `segment` payload bytes. */
+static void mtu_case(const char *mtu, unsigned peer_mss, unsigned mss, unsigned segment)
+{
+    char *args[] = {"iip", "-a", "0,10.0.0.1", "-m", (char *)mtu, NULL};
+    iip_dpdk_parse_args(mtu ? 5 : 3, args);
+    assert(iip_dpdk_mtu == (mtu ? atoi(mtu) : 1500) && iip_tcp_mss == mss);
+    printf("mtu %s: MSS %u, peer MSS %u, write segment %u\n", mtu ? mtu : "default", mss, peer_mss, segment);
+    /* The production pool's 0xffff-byte mbufs, so a 9000-byte write fits one. */
+    struct rte_mempool *pool = pktmbuf_pool[0];
+    pktmbuf_pool[0] = rte_pktmbuf_pool_create("iip-mtu", 255, 0, 0, 0xffff, SOCKET_ID_ANY);
+    assert(pktmbuf_pool[0] && !current);
+    current = calloc(1, sizeof(*current));
+    assert(current);
+    current->blocked_head = -1;
+    current->reserve_head = HANDLE_COUNT;
+    for (int i = 0; i < SLOT_COUNT; ++i) current->slots[i].next_free = i + 1;
+    current->slots[HANDLE_COUNT - 1].next_free = current->slots[SLOT_COUNT - 1].next_free = -1;
+    iip_dpdk_engine_init(&current->engine, NULL);
+    io_opaque[0][0] = (struct io_opaque){.portid = 0};
+    memcpy(ports_eth_addr[0].addr_bytes, "\2\0\0\0\0\1", 6);
+    int listener = mux_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(8080)};
+    assert(listener >= 0 && !mux_bind(listener, (struct sockaddr *)&addr, sizeof(addr)));
+    assert(!mux_listen(listener, 8));
+    sent.on = true;
+    sent.count = 0;
+    mtu_peer_syn(12100, peer_mss);
+    shutdown_poll(0);
+    struct workspace *w = current->engine.workspace;
+    struct iip_tcp_conn *c = w->tcp.conns[0];
+    assert(c && c->peer_port_be == htons(12100) && !c->next[0]);
+    assert(c->mss == (peer_mss < mss ? peer_mss : mss));
+    assert(sent.count == 1 && sent.frame[0].syn && sent.frame[0].ack);
+    assert(sent.frame[0].mss == mss && sent.frame[0].window == (IIP_CONF_TCP_RX_BUF_CNT * mss) >> IIP_CONF_TCP_OPT_WS);
+    shutdown_peer(0, 12100, 101, ntohl(c->seq_be), RTE_TCP_ACK_FLAG, NULL);
+    int fd = mux_accept(listener, NULL, NULL);
+    assert(fd >= 0 && c->state == __IIP_TCP_STATE_ESTABLISHED);
+    static char payload[9000];
+    memset(payload, 'm', sizeof(payload));
+    sent.count = 0;
+    assert(mux_write(fd, payload, sizeof(payload)) == (ssize_t)segment);
+    shutdown_poll(0);
+    assert(sent.count == 1 && !sent.frame[0].syn && sent.frame[0].ack);
+    /* Ethernet, IPv4 and TCP with the timestamp option: 14 + 20 + 32. */
+    assert(sent.frame[0].payload == segment && sent.frame[0].frame == 66 + segment);
+    sent.on = false;
+    /* The peer acknowledges it; abortive close frees the connection. */
+    shutdown_peer(0, 12100, 101, ntohl(c->seq_be), RTE_TCP_ACK_FLAG, NULL);
+    struct linger linger = {1, 0};
+    assert(!mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)));
+    assert(!mux_close(fd) && !mux_close(listener) && !mux_sync());
+    shutdown_poll(0);
+    assert(!w->tcp.conns[0] && w->pool.p_cnt == NUM_NETSTACK_PB && rte_mempool_full(pktmbuf_pool[0]));
+    owners[rte_lcore_id()] = current;
+    assert(!mux_iip_worker_fini());
+    rte_mempool_free(pktmbuf_pool[0]);
+    pktmbuf_pool[0] = pool;
+}
+/* Out-of-range or malformed -m aborts startup. */
+static void mtu_refused(const char *mtu)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        char *args[] = {"iip", "-m", (char *)mtu, NULL};
+        iip_dpdk_parse_args(3, args);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    printf("mtu %s: refused\n", mtu);
+}
+/* Full native startup on a pcap port (no NIC), in a child before this
+ * process's EAL: the port runs at -m, the engine's MSS follows, and the
+ * default leaves ethdev's own default (rxmode.mtu 0, 1500 here). */
+static void mtu_port(int argc, char **argv, const char *mtu, uint16_t expected)
+{
+    char dir[] = "/tmp/iip-mtu-XXXXXX", rx[64], tx[64], vdev[192];
+    assert(mkdtemp(dir));
+    snprintf(rx, sizeof(rx), "%s/rx.pcap", dir);
+    snprintf(tx, sizeof(tx), "%s/tx.pcap", dir);
+    /* An empty capture: the pcap global header, Ethernet link type. */
+    const uint32_t header[] = {0xa1b2c3d4, 0x00040002, 0, 0, 0xffff, 1};
+    FILE *file = fopen(rx, "wb");
+    assert(file && fwrite(header, sizeof(header), 1, file) == 1 && !fclose(file));
+    snprintf(vdev, sizeof(vdev), "--vdev=net_pcap0,rx_pcap=%s,tx_pcap=%s", rx, tx);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        char *args[32];
+        int n = 0;
+        assert(argc + 10 < 32);
+        for (int i = 0; i < argc; ++i) args[n++] = argv[i];
+        /* The glue's pool: 37888 mbufs of 0xffff bytes, about 2.5 GB, which
+         * --no-huge maps but the test leaves mostly untouched. */
+        args[n++] = "-m";
+        args[n++] = "3072";
+        args[n++] = vdev;
+        args[n++] = "--";
+        args[n++] = "-a";
+        args[n++] = "0,10.0.0.1";
+        if (mtu) { args[n++] = "-m"; args[n++] = (char *)mtu; }
+        args[n] = NULL;
+        char *const *v = args;
+        iip_dpdk_init(&n, &v);
+        uint16_t port_mtu = 0;
+        assert(!rte_eth_dev_get_mtu(0, &port_mtu) && port_mtu == expected);
+        assert(nic_conf[0].rxmode.mtu == (expected > RTE_ETHER_MTU ? expected : 0));
+        assert(iip_dpdk_mtu == expected && iip_tcp_mss == expected - 40U);
+        printf("mtu %s: port MTU %u, MSS %u\n", mtu ? mtu : "default", port_mtu, iip_tcp_mss);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    assert(!unlink(rx) && !unlink(tx) && !rmdir(dir));
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(int argc, char **argv)
 {
+    mtu_port(argc, argv, NULL, 1500);
+    mtu_port(argc, argv, "1500", 1500);
+    mtu_port(argc, argv, "9000", 9000);
     assert(rte_eal_init(argc, argv) >= 0);
     pktmbuf_pool[0] = rte_pktmbuf_pool_create("iip-resources", 255, 0, 0,
                                             RTE_MBUF_DEFAULT_BUF_SIZE, SOCKET_ID_ANY);
@@ -1199,6 +1382,19 @@ int main(int argc, char **argv)
     shutdown_case(false, false);
     shutdown_case(false, true);
     puts("shutdown: native FIN_WAIT2 reset, graceful close, port ownership, reserve/orphan, allocation retry, callbacks, pools and bounded failure retention passed");
+    /* At 1500 (default or given) as before: MSS 1460, 512-byte writes. */
+    mtu_case(NULL, 8960, 1460, TX_CHUNK);
+    mtu_case("1500", 8960, 1460, TX_CHUNK);
+    /* At 9000 a write fills the connection's MSS less timestamps. */
+    mtu_case("9000", 8960, 8960, 8948);
+    mtu_case("9000", 1460, 8960, 1448);
+    mtu_case("9000", 0, 8960, 524); /* No peer MSS option: iip's 536 less 12. */
+    assert(TX_CHUNK == 512 && 8948 > 1448);
+    mtu_refused("9001");
+    mtu_refused("1499");
+    mtu_refused("9000x");
+    mtu_refused("+9000");
+    puts("mtu: -m reaches the port, the advertised MSS and window, and one write per segment");
     rte_mempool_free(pktmbuf_pool[0]);
     assert(!rte_eal_cleanup());
     puts("iip peek, intrinsic options, same-owner bind, linger inheritance, native admission and clone-failure close passed (no NIC polling)");

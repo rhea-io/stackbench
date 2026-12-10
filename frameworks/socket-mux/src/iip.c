@@ -27,6 +27,11 @@
 #define __iip_memmove memmove
 #define __iip_assert assert
 #define IIP_OPS_DEBUG_PRINTF(...) ((void)0)
+/* The MSS native iip advertises, clamps the peer's to and counts its receive
+ * window in: iip's own 1460 until iip-dpdk's -m MTU sets it to MTU - 40. */
+static unsigned iip_tcp_mss = 1460U;
+#define IIP_CONF_TCP_OPT_MSS iip_tcp_mss
+#define IIP_DPDK_TCP_MSS iip_tcp_mss
 /* Native iip is an include-based engine, not a socket library. */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -220,6 +225,14 @@ static bool tx_capacity(struct slot *s)
     /* After this PB: free >= (tx_pbs + 1) recovery PBs + control PBs. */
     return io && w->pool.p_cnt > current->tx_pbs + 1 + TX_CONTROL_PBS &&
         rte_mempool_avail_count(pktmbuf_pool[io->socketid]) > 64;
+}
+/* Above MTU 1500 a write fills one native segment of the connection: its MSS,
+ * the smaller of both sides' (536 when the peer sent none), less the timestamp
+ * option, as __iip_tcp_push cuts data. One PB per write, never a split one. */
+static size_t tx_chunk(const struct iip_tcp_conn *conn)
+{
+    return (conn->mss < 536 ? 536 : conn->mss) -
+        __iip_round_up(IIP_CONF_TCP_TIMESTAMP_ENABLE ? 10 : 0, 4);
 }
 static uint32_t readiness(struct slot *s)
 {
@@ -897,7 +910,8 @@ ssize_t mux_send(int fd, const void *buf, size_t len, int flags)
     use_io(s);
     struct rte_mbuf *m = iip_ops_pkt_alloc(current->engine.opaque);
     if (!m) { block_tx(s); ready(s); return fail(EAGAIN); }
-    size_t n = len < TX_CHUNK ? len : TX_CHUNK;
+    size_t chunk = iip_dpdk_mtu > RTE_ETHER_MTU ? tx_chunk(s->conn) : TX_CHUNK;
+    size_t n = len < chunk ? len : chunk;
     memcpy(rte_pktmbuf_mtod(m, void *), buf, n);
     iip_ops_pkt_set_len(m, n, current->engine.opaque);
     /* Native send consumes m only in ESTABLISHED; checked above on this owner. */
