@@ -20,7 +20,7 @@ let
         stdenv = libs.selectStdenv { inherit compiler profiling sanitizer build_type; };
         dpdk = libs.makeDPDK { inherit compiler profiling sanitizer build_type latency_trace; };
       in
-      stdenv.mkDerivation {
+      stdenv.mkDerivation (finalAttrs: {
         pname = "seastar";
         version = "0-unstable-282fa2a";
         # Vendored scylladb/seastar 282fa2a0ff0048f690bd767dca210715fedd71f0; pristine
@@ -73,6 +73,8 @@ let
             inherit build_type profiling;
             source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (Seastar's own flags are for its Dev, Sanitize and Fuzz types)";
           };
+          # Run its bin/run-dpdk-mtu-tests on a host: EAL needs /sys.
+          tests.dpdk-mtu = makeMtuTest { inherit stdenv; seastar = finalAttrs.finalPackage; };
         };
         meta = {
           description = "Seastar native reactor and TCP/IP stack using shared DPDK";
@@ -80,7 +82,25 @@ let
           license = pkgs.lib.licenses.asl20;
           platforms = [ "x86_64-linux" ];
         };
-      };
+      });
+
+  # --mtu end to end: the native stack on an in-process DPDK port, no NIC and
+  # no hugepages (tests/dpdk-mtu).
+  makeMtuTest = { stdenv, seastar }:
+    stdenv.mkDerivation {
+      pname = "seastar-dpdk-mtu-test";
+      inherit (seastar) version;
+      src = ./tests/dpdk-mtu;
+      nativeBuildInputs = with pkgs; [ cmake ninja pkg-config ];
+      buildInputs = [ seastar ];
+      cmakeFlags = [ "-DDPDK_SOURCE=${seastar.dpdk.src}" ];
+      # Seastar's compile flags carry -march=native.
+      NIX_ENFORCE_NO_NATIVE = 0;
+      hardeningDisable = [ "all" ];
+      postInstall = ''
+        install -m 755 ../run.sh $out/bin/run-dpdk-mtu-tests
+      '';
+    };
 in
 {
   inherit makeSeastar;

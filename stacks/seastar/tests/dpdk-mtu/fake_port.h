@@ -1,0 +1,39 @@
+/*
+ * An in-process ethdev port for dpdk_mtu_test.cc: what it transmits loops back
+ * to its receive queue, so the native stack on top of it talks to itself.
+ */
+#pragma once
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct fake_port_record {
+    /* rte_eth_dev_configure(): ethdev's rxmode.mtu (0 resolved) and offloads. */
+    uint32_t configured_mtu;
+    int scatter;
+    /* rte_eth_rx_queue_setup(): ring size and the pool's mbuf data room. */
+    uint16_t rx_desc;
+    uint16_t rx_data_room;
+    /* Wire: TCP segments sent and the mbuf chains handed to receive. */
+    uint32_t syn_count;
+    uint32_t syn_mss_min;
+    uint32_t syn_mss_max;
+    uint32_t max_tcp_payload;
+    uint16_t max_rx_segs;
+    /* Drops; each one is a failure. */
+    uint64_t tx_over_mtu;    /* frame longer than the port's MTU */
+    uint64_t rx_over_buffer; /* frame longer than one mbuf without RX scatter */
+    uint64_t rx_no_mbuf;
+    uint64_t loop_full;
+};
+
+/* Allocates the port after rte_eal_init(); returns its port id or -1. */
+int fake_port_create(void);
+const struct fake_port_record* fake_port_record(void);
+
+#ifdef __cplusplus
+}
+#endif

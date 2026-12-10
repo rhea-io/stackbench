@@ -76,10 +76,16 @@ void create_native_net_device(const native_stack_options& opts) {
         if ( opts.dpdk_pmd) {
              dev = create_dpdk_net_device(opts.dpdk_opts.dpdk_port_index.get_value(), this_smp_shard_count(),
                 !(opts.lro && opts.lro.get_value() == "off"),
-                !(opts.dpdk_opts.hw_fc && opts.dpdk_opts.hw_fc.get_value() == "off"));
+                !(opts.dpdk_opts.hw_fc && opts.dpdk_opts.hw_fc.get_value() == "off"),
+                opts.dpdk_opts.mtu.get_value());
        } else
 #endif
-        dev = create_virtio_net_device(opts.virtio_opts, opts.lro);
+        {
+            if (opts.dpdk_opts.mtu && opts.dpdk_opts.mtu.get_value() != hw_features{}.mtu) {
+                throw std::runtime_error("--mtu applies only to --dpdk-pmd");
+            }
+            dev = create_virtio_net_device(opts.virtio_opts, opts.lro);
+        }
     }
     else {
         auto device_configs = parse_config(net_config);

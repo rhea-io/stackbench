@@ -345,6 +345,9 @@ class dpdk_device : public device {
     unsigned _home_cpu;
     bool _use_lro;
     bool _enable_fc;
+    uint16_t _mtu;
+    // RX may deliver multi-segment mbuf clusters (LRO or scatter).
+    bool _rx_chains = false;
     std::vector<uint8_t> _redir_table;
     rss_key_type _rss_key;
     port_stats _stats;
@@ -420,12 +423,13 @@ private:
 
 public:
     dpdk_device(uint16_t port_idx, uint16_t num_queues, bool use_lro,
-                bool enable_fc)
+                bool enable_fc, uint16_t mtu)
         : _port_idx(port_idx)
         , _num_queues(num_queues)
         , _home_cpu(this_shard_id())
         , _use_lro(use_lro)
         , _enable_fc(enable_fc)
+        , _mtu(mtu)
         , _stats_plugin_inst(std::string("port") + std::to_string(_port_idx))
         , _xstats(port_idx)
     {
@@ -503,6 +507,7 @@ public:
     }
 
     net::hw_features& hw_features_ref() { return _hw_features; }
+    bool rx_chains() const { return _rx_chains; }
 
     const rte_eth_rxconf* def_rx_conf() const {
         return &_dev_info.default_rxconf;
@@ -1443,10 +1448,11 @@ private:
     std::optional<packet> from_mbuf(rte_mbuf* m);
 
     /**
-     * Transform an LRO rte_mbuf cluster into the "packet" object.
+     * Transform a multi-segment (LRO or scattered) rte_mbuf cluster into the
+     * "packet" object.
      * @param m HEAD of the mbufs' cluster to transform
      *
-     * @return a "optional" object representing the newly received LRO packet if
+     * @return a "optional" object representing the newly received packet if
      *         in an "engaged" state or an error if in a "disengaged" state.
      */
     std::optional<packet> from_mbuf_lro(rte_mbuf* m);
@@ -1734,6 +1740,21 @@ int dpdk_device::init_port_start()
     } else
 #endif
         printf("LRO is off\n");
+
+    // Native TCP's MSS is the hardware MTU minus 40 (tcp.hh local_mss()).
+    port_conf.rxmode.mtu = _mtu;
+    _hw_features.mtu = _mtu;
+    // A frame larger than one RX data buffer arrives as an mbuf cluster.
+    const uint32_t max_rx_frame = _mtu + RTE_ETHER_HDR_LEN + RTE_VLAN_HLEN + RTE_ETHER_CRC_LEN;
+    if (max_rx_frame > std::min(mbuf_data_size, inline_mbuf_data_size)) {
+        if (!(_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_SCATTER)) {
+            rte_exit(EXIT_FAILURE, "Port %u: MTU %u needs RX scatter, which the port lacks\n",
+                     _port_idx, _mtu);
+        }
+        printf("RX scatter is on (MTU %u)\n", _mtu);
+        port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_SCATTER;
+    }
+    _rx_chains = _hw_features.rx_lro || (port_conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_SCATTER);
 
     // Set Rx checksum checking
     if (rx_csum_offload) {
@@ -2177,7 +2198,7 @@ template<>
 inline std::optional<packet>
 dpdk_qp<false>::from_mbuf(rte_mbuf* m)
 {
-    if (!_dev->hw_features_ref().rx_lro || rte_pktmbuf_is_contiguous(m)) {
+    if (!_dev->rx_chains() || rte_pktmbuf_is_contiguous(m)) {
         //
         // Try to allocate a buffer for packet's data. If we fail - give the
         // application an mbuf itself. If we succeed - copy the data into this
@@ -2232,7 +2253,7 @@ inline std::optional<packet> dpdk_qp<true>::from_mbuf(rte_mbuf* m)
     _rx_free_pkts.push_back(m);
     _num_rx_free_segs += m->nb_segs;
 
-    if (!_dev->hw_features_ref().rx_lro || rte_pktmbuf_is_contiguous(m)) {
+    if (!_dev->rx_chains() || rte_pktmbuf_is_contiguous(m)) {
         char* data = rte_pktmbuf_mtod(m, char*);
 
         return packet(fragment{data, rte_pktmbuf_data_len(m)},
@@ -2457,12 +2478,16 @@ std::unique_ptr<net::device> create_dpdk_net_device(
                                     uint16_t port_idx,
                                     uint16_t num_queues,
                                     bool use_lro,
-                                    bool enable_fc)
+                                    bool enable_fc,
+                                    unsigned mtu)
 {
     static bool called = false;
 
     SEASTAR_ASSERT(!called);
     SEASTAR_ASSERT(dpdk::eal::initialized);
+    if (mtu > std::numeric_limits<uint16_t>::max()) {
+        rte_exit(EXIT_FAILURE, "MTU %u does not fit in 16 bits\n", mtu);
+    }
 
     called = true;
 
@@ -2474,7 +2499,7 @@ std::unique_ptr<net::device> create_dpdk_net_device(
     }
 
     return std::make_unique<dpdk::dpdk_device>(port_idx, num_queues, use_lro,
-                                               enable_fc);
+                                               enable_fc, mtu);
 }
 
 std::unique_ptr<net::device> create_dpdk_net_device(
@@ -2506,11 +2531,15 @@ dpdk_options::dpdk_options(program_options::option_group* parent_group)
     , dpdk_allow(*this, "dpdk-allow",
                 {},
                 "The one device EAL probes, EAL's -a value (<pci>[,devargs])")
+    , mtu(*this, "mtu",
+                net::hw_features{}.mtu,
+                "The port's MTU; native TCP's MSS is the MTU minus 40")
 #else
     : program_options::option_group(parent_group, "DPDK net options", program_options::unused{})
     , dpdk_port_index(*this, "dpdk-port-index", program_options::unused{})
     , hw_fc(*this, "hw-fc", program_options::unused{})
     , dpdk_allow(*this, "dpdk-allow", program_options::unused{})
+    , mtu(*this, "mtu", program_options::unused{})
 #endif
 #if 0
     opts.add_options()
