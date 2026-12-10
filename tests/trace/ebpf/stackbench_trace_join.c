@@ -4884,6 +4884,116 @@ static void write_stage_summary(FILE *f, const char *name, I64Vec *vals, bool tr
     fprintf(f, "    }%s\n", trailing_comma ? "," : "");
 }
 
+/* conditional_bands_ns: requests ranked ascending by their bucket total (the sum of the 5 buckets),
+ * ties by request_id; a band [lo, hi) per mille holds ranks floor(lo*n/1000) <= r < floor(hi*n/1000). */
+typedef struct {
+    int64_t total;
+    uint32_t request_id;
+    uint32_t idx;
+} BandKey;
+
+static inline bool band_key_lt(const BandKey *x, const BandKey *y) {
+    return x->total < y->total || (x->total == y->total && x->request_id < y->request_id);
+}
+
+static int cmp_band_key(const void *a, const void *b) {
+    const BandKey *x = (const BandKey *)a, *y = (const BandKey *)b;
+    return band_key_lt(x, y) ? -1 : (band_key_lt(y, x) ? 1 : 0);
+}
+
+/* Puts a[k] in its sorted position within a[lo..hi), smaller keys before it, larger after (keys are
+ * distinct: request_ids are). Quickselect with a median-of-3 pivot; qsort past a depth bound. */
+static void band_key_select(BandKey *a, size_t lo, size_t hi, size_t k) {
+    BandKey t;
+    int depth = 0;
+    while (hi - lo > 16) {
+        if (++depth > 128) {
+            qsort(a + lo, hi - lo, sizeof(*a), cmp_band_key);
+            return;
+        }
+        size_t mid = lo + (hi - lo) / 2, last = hi - 1;
+        if (band_key_lt(&a[mid], &a[lo])) { t = a[lo]; a[lo] = a[mid]; a[mid] = t; }
+        if (band_key_lt(&a[last], &a[lo])) { t = a[lo]; a[lo] = a[last]; a[last] = t; }
+        if (band_key_lt(&a[last], &a[mid])) { t = a[mid]; a[mid] = a[last]; a[last] = t; }
+        BandKey pivot = a[mid];
+        a[mid] = a[last]; a[last] = pivot;
+        size_t store = lo;
+        for (size_t i = lo; i < last; i++) {
+            if (band_key_lt(&a[i], &pivot)) { t = a[i]; a[i] = a[store]; a[store] = t; store++; }
+        }
+        a[last] = a[store]; a[store] = pivot;
+        if (k == store) return;
+        if (k < store) hi = store;
+        else lo = store + 1;
+    }
+    for (size_t i = lo + 1; i < hi; i++) {
+        t = a[i];
+        size_t j = i;
+        while (j > lo && band_key_lt(&t, &a[j - 1])) { a[j] = a[j - 1]; j--; }
+        a[j] = t;
+    }
+}
+
+/* Writes the "conditional_bands_ns" member (no trailing comma or newline): per band its rank bounds'
+ * percents, size, min/max bucket total and the mean of each bucket and of the total over its requests. */
+static void write_conditional_bands(FILE *out, const MatchedRequest *m, size_t n) {
+    static const char *BUCKET_NAMES[NUM_BUCKETS] = {
+        "exec", "notify_sync", "queue", "preempt_direct", "preempt_indirect"
+    };
+    static const struct { const char *name, *pct_lo, *pct_hi; uint64_t lo_pm, hi_pm; } BANDS[] = {
+        {"p50", "49.5", "50.5", 495, 505},
+        {"p99", "98.5", "99.5", 985, 995},
+    };
+    const size_t n_bands = sizeof(BANDS) / sizeof(BANDS[0]);
+    BandKey *keys = (BandKey *)xmalloc((n ? n : 1) * sizeof(BandKey));
+    for (size_t i = 0; i < n; i++) {
+        int64_t tot = 0;
+        for (int b = 0; b < NUM_BUCKETS; b++) tot += m[i].buckets[b];
+        keys[i] = (BandKey){tot, m[i].request_id, (uint32_t)i};
+    }
+    fputs("  \"conditional_bands_ns\": {\n", out);
+    /* Bands are disjoint and ascending, so each selection only partitions what lies right of the last. */
+    size_t done = 0;
+    for (size_t bi = 0; bi < n_bands; bi++) {
+        size_t lo = (size_t)((BANDS[bi].lo_pm * (uint64_t)n) / 1000);
+        size_t hi = (size_t)((BANDS[bi].hi_pm * (uint64_t)n) / 1000);
+        if (lo < hi) {
+            band_key_select(keys, done, n, lo);
+            if (hi < n) band_key_select(keys, lo, n, hi);
+            done = hi;
+        }
+        fprintf(out, "    \"%s\": {\n", BANDS[bi].name);
+        fprintf(out, "      \"pct_lo\": %s,\n      \"pct_hi\": %s,\n", BANDS[bi].pct_lo, BANDS[bi].pct_hi);
+        fprintf(out, "      \"n\": %zu,\n", hi - lo);
+        if (lo < hi) {
+            int64_t t_lo = keys[lo].total, t_hi = keys[lo].total;
+            __int128 t_sum = 0, b_sum[NUM_BUCKETS] = {0};
+            for (size_t r = lo; r < hi; r++) {
+                const BandKey *k = &keys[r];
+                if (k->total < t_lo) t_lo = k->total;
+                if (k->total > t_hi) t_hi = k->total;
+                t_sum += k->total;
+                for (int b = 0; b < NUM_BUCKETS; b++) b_sum[b] += m[k->idx].buckets[b];
+            }
+            double bn = (double)(hi - lo);
+            fprintf(out, "      \"total_lo_ns\": %" PRId64 ",\n      \"total_hi_ns\": %" PRId64 ",\n", t_lo, t_hi);
+            fputs("      \"total_mean_ns\": ", out); fprint_round(out, (double)t_sum / bn, 3); fputs(",\n", out);
+            fputs("      \"mean_ns\": {", out);
+            for (int b = 0; b < NUM_BUCKETS; b++) {
+                fprintf(out, "%s\"%s\": ", b ? ", " : "", BUCKET_NAMES[b]);
+                fprint_round(out, (double)b_sum[b] / bn, 3);
+            }
+        } else {
+            fputs("      \"total_lo_ns\": null,\n      \"total_hi_ns\": null,\n      \"total_mean_ns\": null,\n", out);
+            fputs("      \"mean_ns\": {", out);
+            for (int b = 0; b < NUM_BUCKETS; b++) fprintf(out, "%s\"%s\": null", b ? ", " : "", BUCKET_NAMES[b]);
+        }
+        fprintf(out, "}\n    }%s\n", bi + 1 < n_bands ? "," : "");
+    }
+    fputs("  }", out);
+    free(keys);
+}
+
 /* Parallel worker contexts for calibrate, pkt_index, join_mux, and buckets */
 typedef struct {
     PktRec *pkts;
@@ -6688,6 +6798,9 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     }
     fputs("  },\n", out);
     I64Vec_free(&svals);
+
+    write_conditional_bands(out, matched.data, matched.len);
+    fputs(",\n", out);
 
     /* Top-K slowest request waterfalls: O(N) selection when K << N */
     size_t k_out = (waterfalls_k > 0) ? (size_t)waterfalls_k : 0;

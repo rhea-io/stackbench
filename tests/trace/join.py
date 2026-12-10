@@ -1479,6 +1479,41 @@ def summarize_stage(values: list[int]) -> dict[str, Any]:
     }
 
 
+# (name, pct_lo, pct_hi, lo_pm, hi_pm): the bounds again in per mille, for exact integer rank edges.
+CONDITIONAL_BANDS = (
+    ("p50", 49.5, 50.5, 495, 505),
+    ("p99", 98.5, 99.5, 985, 995),
+)
+
+
+def conditional_bands(matched: list) -> dict[str, dict[str, Any]]:
+    """Requests ranked ascending by bucket total (the sum of the 5 buckets), ties by request_id; a
+    band [lo, hi) holds ranks floor(lo*n/100) <= r < floor(hi*n/100). Per band: size, min/max bucket
+    total, and the mean of each bucket and of the total over its requests (None for an empty band)."""
+    ranked = sorted(
+        ((sum(r.buckets_ns[b] for b in BUCKET_NAMES), r.request_id, r) for r in matched),
+        key=lambda e: (e[0], e[1]),
+    )
+    n = len(ranked)
+    bands: dict[str, dict[str, Any]] = {}
+    for name, pct_lo, pct_hi, lo_pm, hi_pm in CONDITIONAL_BANDS:
+        band = ranked[lo_pm * n // 1000 : hi_pm * n // 1000]
+        k = len(band)
+        totals = [e[0] for e in band]
+        bands[name] = {
+            "pct_lo": pct_lo,
+            "pct_hi": pct_hi,
+            "n": k,
+            "total_lo_ns": min(totals) if k else None,
+            "total_hi_ns": max(totals) if k else None,
+            "total_mean_ns": round(sum(totals) / k, 3) if k else None,
+            "mean_ns": {
+                b: round(sum(e[2].buckets_ns[b] for e in band) / k, 3) if k else None for b in BUCKET_NAMES
+            },
+        }
+    return bands
+
+
 def format_ipv4_host(ip_host: int) -> str:
     return socket.inet_ntoa(struct.pack(">I", ip_host & 0xFFFFFFFF))
 
@@ -2966,6 +3001,7 @@ def join_trace(
         },
         "stages_ns": stages_ns,
         "buckets_ns": buckets_ns,
+        "conditional_bands_ns": conditional_bands(matched),
         "waterfalls": waterfalls,
     }
 

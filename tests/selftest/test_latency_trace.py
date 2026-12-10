@@ -5526,6 +5526,140 @@ class CompactRingTest(LatencyTraceTest):
         print(f"compact rings: {dict(COMPACTED)}", file=sys.stderr)
 
 
+class ConditionalBandsTest(unittest.TestCase):
+    """conditional_bands_ns on synthetic per-request buckets, in join.py and in the C joiner's
+    write_conditional_bands (a driver compiled with stackbench_trace_join.c feeds it MatchedRequests).
+
+    Request i has rank p = 7919*i mod 1000 among 1000 (7919 is coprime with 1000) and buckets
+    exec 1000+20p, notify_sync p%3, queue 7, preempt_direct 5(p%2), preempt_indirect 4[p%4==0]: the
+    terms past exec add at most 11 < 20, so the bucket total strictly increases with p. A band
+    [lo, hi) holds ranks floor(lo*n/100) <= r < floor(hi*n/100)."""
+
+    NULL_BAND_MEANS = {"exec": None, "notify_sync": None, "queue": None, "preempt_direct": None,
+                       "preempt_indirect": None}
+
+    @staticmethod
+    def _buckets(p: int) -> dict[str, int]:
+        return {"exec": 1000 + 20 * p, "notify_sync": p % 3, "queue": 7, "preempt_direct": 5 * (p % 2),
+                "preempt_indirect": 4 if p % 4 == 0 else 0}
+
+    def _requests(self, n: int, step: int = 7919) -> list[tuple[int, dict[str, int]]]:
+        return [(i, self._buckets(step * i % n)) for i in range(n)]
+
+    def _empty(self, pct_lo: float, pct_hi: float) -> dict:
+        return {"pct_lo": pct_lo, "pct_hi": pct_hi, "n": 0, "total_lo_ns": None, "total_hi_ns": None,
+                "total_mean_ns": None, "mean_ns": dict(self.NULL_BAND_MEANS)}
+
+    def _python(self, reqs: list[tuple[int, dict[str, int]]]) -> dict:
+        from types import SimpleNamespace
+        return join.conditional_bands([SimpleNamespace(request_id=rid, buckets_ns=b) for rid, b in reqs])
+
+    _c_driver: str | None = None
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._c_driver is not None:
+            shutil.rmtree(Path(cls._c_driver).parent)
+
+    def _c(self, reqs: list[tuple[int, dict[str, int]]]) -> dict:
+        cls = type(self)
+        if cls._c_driver is None:
+            cc = shutil.which("cc") or shutil.which("gcc")
+            self.assertIsNotNone(cc, "a C compiler is required to build the C joiner's band driver")
+            assert cc is not None
+            build = Path(tempfile.mkdtemp(prefix="sb_trace_bands_"))
+            driver = build / "bands_driver.c"
+            driver.write_text(
+                "#define main stackbench_trace_join_main\n"
+                f'#include "{TRACE_DIR_SRC / "ebpf" / "stackbench_trace_join.c"}"\n'
+                "#undef main\n"
+                "int main(void) {\n"
+                "    size_t n = 0, cap = 16;\n"
+                "    MatchedRequest *m = (MatchedRequest *)xmalloc(cap * sizeof(*m));\n"
+                "    unsigned rid;\n"
+                "    long long b[NUM_BUCKETS];\n"
+                '    while (scanf("%u %lld %lld %lld %lld %lld", &rid, &b[0], &b[1], &b[2], &b[3], &b[4]) == 6) {\n'
+                "        if (n == cap) m = (MatchedRequest *)realloc(m, (cap *= 2) * sizeof(*m));\n"
+                "        memset(&m[n], 0, sizeof(*m));\n"
+                "        m[n].request_id = rid;\n"
+                "        for (int k = 0; k < NUM_BUCKETS; k++) m[n].buckets[k] = b[k];\n"
+                "        n++;\n"
+                "    }\n"
+                '    fputs("{\\n", stdout);\n'
+                "    write_conditional_bands(stdout, m, n);\n"
+                '    fputs("\\n}\\n", stdout);\n'
+                "    free(m);\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            exe = build / "bands_driver"
+            res = subprocess.run(
+                [cc, "-O2", "-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-pthread",
+                 f"-I{EBPF_INC_DIR}", str(driver), "-o", str(exe), "-lm"],
+                capture_output=True, text=True,
+            )
+            if res.returncode != 0:
+                shutil.rmtree(build)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            cls._c_driver = str(exe)
+        stdin = "".join(f"{rid} " + " ".join(str(b[k]) for k in join.BUCKET_NAMES) + "\n" for rid, b in reqs)
+        res = subprocess.run([cls._c_driver], input=stdin, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return json.loads(res.stdout)["conditional_bands_ns"]
+
+    def assert_bands(self, reqs: list[tuple[int, dict[str, int]]], expected: dict) -> None:
+        self.assertEqual(self._python(reqs), expected)
+        self.assertEqual(self._c(reqs), expected)
+
+    def test_1000_requests(self) -> None:
+        # p50: ranks 495..504; p99: ranks 985..994 (10 each). Means over the 10 ranks: exec 1000 + 20 x
+        # mean rank; notify_sync, preempt_direct and preempt_indirect from p%3, p%2 and p%4 over the ranks.
+        reqs = self._requests(1000)
+        self.assertEqual(sorted(7919 * i % 1000 for i in range(1000)), list(range(1000)))
+        expected = {
+            "p50": {"pct_lo": 49.5, "pct_hi": 50.5, "n": 10, "total_lo_ns": 10912, "total_hi_ns": 11091,
+                    "total_mean_ns": 11001.6,
+                    "mean_ns": {"exec": 10990.0, "notify_sync": 0.9, "queue": 7.0, "preempt_direct": 2.5,
+                                "preempt_indirect": 1.2}},
+            "p99": {"pct_lo": 98.5, "pct_hi": 99.5, "n": 10, "total_lo_ns": 20713, "total_hi_ns": 20888,
+                    "total_mean_ns": 20801.3,
+                    "mean_ns": {"exec": 20790.0, "notify_sync": 1.0, "queue": 7.0, "preempt_direct": 2.5,
+                                "preempt_indirect": 0.8}},
+        }
+        self.assert_bands(reqs, expected)
+        # Input order does not matter, only (total, request_id).
+        self.assert_bands(list(reversed(reqs)), expected)
+
+    def test_ties_rank_by_request_id(self) -> None:
+        # 100 requests of total 100 split exec = request_id, queue = 100 - request_id, given in
+        # a scrambled order: p50 is rank 49 and p99 rank 98 (floor(49.5) .. floor(50.5), floor(98.5) ..
+        # floor(99.5)), so request_ids 49 and 98.
+        reqs = [(rid, {"exec": rid, "notify_sync": 0, "queue": 100 - rid, "preempt_direct": 0,
+                       "preempt_indirect": 0}) for rid in (37 * i % 100 for i in range(100))]
+
+        def one(rid: int, pct_lo: float, pct_hi: float) -> dict:
+            return {"pct_lo": pct_lo, "pct_hi": pct_hi, "n": 1, "total_lo_ns": 100, "total_hi_ns": 100,
+                    "total_mean_ns": 100.0,
+                    "mean_ns": {"exec": float(rid), "notify_sync": 0.0, "queue": float(100 - rid),
+                                "preempt_direct": 0.0, "preempt_indirect": 0.0}}
+
+        self.assert_bands(reqs, {"p50": one(49, 49.5, 50.5), "p99": one(98, 98.5, 99.5)})
+
+    def test_small_inputs(self) -> None:
+        empty = {"p50": self._empty(49.5, 50.5), "p99": self._empty(98.5, 99.5)}
+        # n = 0 and n = 1: floor(0.495) = floor(0.505) = 0, floor(0.985) = floor(0.995) = 0.
+        self.assert_bands([], empty)
+        self.assert_bands(self._requests(1), empty)
+        # n = 99: p50 floor(49.005) = floor(49.995) = 49, empty; p99 floor(97.515) = 97 .. floor(98.505)
+        # = 98, one request of rank 97: exec 2940, notify_sync 1, queue 7, preempt_direct 5.
+        rank97 = {"pct_lo": 98.5, "pct_hi": 99.5, "n": 1, "total_lo_ns": 2953, "total_hi_ns": 2953,
+                  "total_mean_ns": 2953.0,
+                  "mean_ns": {"exec": 2940.0, "notify_sync": 1.0, "queue": 7.0, "preempt_direct": 5.0,
+                              "preempt_indirect": 0.0}}
+        self.assert_bands(self._requests(99, step=7), {"p50": self._empty(49.5, 50.5), "p99": rank97})
+
+
 class CompactRingFormatTest(unittest.TestCase):
     """The compact format's own rules in both joiners: the header CPU, EXT records
     (HW timestamp, payload of 0xFFFF bytes or more), CONN records, and a malformed ring refused (negative
