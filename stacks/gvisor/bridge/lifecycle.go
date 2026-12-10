@@ -161,8 +161,19 @@ func initDevice(device, address, gateway string) int {
 	registry.s = s
 	registry.sockets = make(map[int]*socket)
 	registry.pollers = make(map[int]*poller)
+	registry.link = link
 	registry.rawFD = fd
 	return 0
+}
+
+// stopStack stops the link's dispatchers outside the stack lock: RemoveNIC
+// waits for them under it, and a dispatcher delivering a frame takes it, e.g.
+// to answer a late segment with a RST.
+func stopStack(s *stack.Stack, link stack.LinkEndpoint) {
+	s.Close()
+	link.Attach(nil)
+	s.RemoveNIC(1)
+	s.Wait()
 }
 
 func fini() int {
@@ -173,6 +184,7 @@ func fini() int {
 	}
 	registry.stopping = true
 	s := registry.s
+	link := registry.link
 	sockets := registry.sockets
 	pollers := registry.pollers
 	registry.sockets = make(map[int]*socket)
@@ -187,16 +199,14 @@ func fini() int {
 	for _, so := range sockets {
 		so.ep.Close()
 	}
-	s.Close()
-	// Removing the NIC stops fdbased's dispatchers before Stack.Wait joins them.
-	s.RemoveNIC(1)
-	s.Wait()
+	stopStack(s, link)
 	registry.Lock()
 	if registry.rawFD >= 0 {
 		unix.Close(registry.rawFD)
 		registry.rawFD = -1
 	}
 	registry.s = nil
+	registry.link = nil
 	registry.stopping = false
 	registry.Unlock()
 	return 0

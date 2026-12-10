@@ -126,16 +126,10 @@ func newFDLink(t *testing.T, mtu int, mac net.HardwareAddr, address string) fdLi
 	return fdLink{s: s, link: link, fd: fds[0], peerFD: fds[1]}
 }
 
-// close stops the dispatcher before removing the NIC: RemoveNIC holds the stack
-// lock while it waits for the dispatcher, which takes that lock to answer a late
-// segment with a RST. The relay must have shut its end down so the link reads EOF.
+// close stops the stack as fini does, while the relay may still deliver frames.
 func (l fdLink) close() {
-	l.link.Wait()
-	l.s.Close()
-	l.s.RemoveNIC(1)
-	l.s.Wait()
+	stopStack(l.s, l.link)
 	unix.Close(l.fd)
-	unix.Close(l.peerFD)
 }
 
 func waitFor(t *testing.T, q *waiter.Queue, mask waiter.EventMask, ready func() bool) {
@@ -162,11 +156,11 @@ func transferOverMTU(t *testing.T, mtu int) (client, server tcpTrace) {
 	go r.forward(a.peerFD, b.peerFD, &wg)
 	go r.forward(b.peerFD, a.peerFD, &wg)
 	t.Cleanup(func() {
-		unix.Shutdown(a.peerFD, unix.SHUT_RDWR)
-		unix.Shutdown(b.peerFD, unix.SHUT_RDWR)
-		wg.Wait()
 		a.close()
 		b.close()
+		wg.Wait()
+		unix.Close(a.peerFD)
+		unix.Close(b.peerFD)
 	})
 	sa, sb := a.s, b.s
 

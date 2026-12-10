@@ -30,6 +30,7 @@ var registry = struct {
 	sockets  map[int]*socket
 	pollers  map[int]*poller
 	stopping bool
+	link     stack.LinkEndpoint
 	rawFD    int
 }{rawFD: -1}
 
