@@ -19,9 +19,10 @@
 //! in when its owner attaches it, before the owner's buffer budget and
 //! Network read the queue's capabilities. A device without it starts
 //! without it, and every segment leaves alone (Started::tcp_segmentation
-//! and the status file tell). The mbufs keep ntcp's defaults, as its
-//! dpdk_echo does: 2048 octets of data room after the headroom (above the
-//! 74 an aggregate's headers need in its first mbuf) and 16383 per queue
+//! and the status file tell). Up to an MTU of 1500 the mbufs keep ntcp's
+//! defaults, as its dpdk_echo does: 2048 octets of data room after the
+//! headroom (above the 74 an aggregate's headers need in its first mbuf)
+//! and 16383 per queue
 //! (PortConfig::mbufs_per_queue, about 40 MB of hugepages a queue; the
 //! status file names it), of which the rings hold 2048; an aggregate of up
 //! to 64 KiB is a chain of at most 32 of them until the device sent it, so
@@ -29,6 +30,19 @@
 //! the pool cannot hold waits (WouldBlock) until the ring drains: a failed
 //! allocation counts in the owner's tx_nombuf, the port's receive
 //! shortages in rx_nombuf and rx_missed.
+//!
+//! Jumbo frames. Above an MTU of 1500 each mbuf's data room holds a whole
+//! frame, so that the port receives without RX scatter (ntcp-io-dpdk
+//! enables it where the MTU and the device's L2 overhead exceed the room)
+//! and ntcp may hold what it receives by reference, which it never does
+//! with a scatter chain: the MTU and 26 octets (Ethernet's header, two VLAN
+//! tags, the FCS; mlx5's overhead is 22) rounded up to a KiB (mbuf_room),
+//! 9216 at 9000. The count per queue stays, so a queue's pool grows with
+//! the room: 16383 mbufs of 9536 octets (64 object header, 128 rte_mbuf,
+//! 128 headroom, 9216 data) are 156.2 MB, 157.3 MB with the pool's caches
+//! and ring, against 40.0 MB at 2048. A port whose room cannot hold the
+//! MTU and Ethernet's 18 octets of header and FCS does not start
+//! (check_room).
 //!
 //! TCP checksums. The port asks for checksum offload
 //! (PortConfig::checksum_offload, PortConfig::new's default, set here as
@@ -165,6 +179,41 @@ fn mbufs(port_config: &mut PortConfig, config: &Config) {
     }
 }
 
+/// The L2 octets an mbuf's data room holds beside a jumbo MTU of IP packet:
+/// Ethernet's header, two VLAN tags and the FCS, at least the overhead a
+/// device reports (max_rx_pktlen - max_mtu: mlx5's MLX5_ETH_OVERHEAD, 22).
+const JUMBO_L2_OVERHEAD: u32 = 26;
+
+/// Ethernet's header and FCS: a frame of `mtu` of IP packet fits one mbuf
+/// only in a data room of at least `mtu` and these.
+const ETHERNET_OVERHEAD: u32 = 18;
+
+/// Above Ethernet's MTU, mbufs whose data room holds a whole frame:
+/// the MTU and JUMBO_L2_OVERHEAD rounded up to a KiB. Up to it, ntcp's
+/// default (2048), untouched.
+fn mbuf_room(port_config: &mut PortConfig, config: &Config) {
+    if config.mtu > crate::ETHERNET_MTU {
+        let room = (u32::from(config.mtu) + JUMBO_L2_OVERHEAD).next_multiple_of(1024);
+        port_config.mbuf_data_size =
+            u16::try_from(room).expect("Config::parse bounds \"mtu\" at 9216");
+    }
+}
+
+/// Whether the port's mbufs hold a frame of its MTU whole; an error naming
+/// the room it needs and the room it has otherwise.
+fn check_room(port_config: &PortConfig) -> Result<(), String> {
+    let needed = u32::from(port_config.mtu) + ETHERNET_OVERHEAD;
+    if u32::from(port_config.mbuf_data_size) < needed {
+        return Err(format!(
+            "mtu {} needs mbufs of at least {needed} octets of data room (the MTU, \
+             Ethernet's header and FCS) to receive a frame in one mbuf without RX \
+             scatter, but the port's mbuf_data_size is {}",
+            port_config.mtu, port_config.mbuf_data_size
+        ));
+    }
+    Ok(())
+}
+
 unsafe extern "C" {
     // DPDK's EAL (lib/eal/common/eal_common_lcore.c), linked with
     // ntcp-io-dpdk's: the index of an lcore among EAL's enabled lcores, of
@@ -255,6 +304,7 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
     mbufs(&mut port_config, config);
     port_config.queues = owners as u16;
     port_config.mtu = config.mtu;
+    mbuf_room(&mut port_config, config);
     // ntcp answers ARP itself: unmatched traffic reaches queue 0.
     port_config.isolate = false;
     port_config.rss = owners > 1;
@@ -267,6 +317,7 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
     // (ENOTSUP), and the mlx5 PMD registers the mbuf timestamp field at
     // queue setup, which each queue's attach() looks up.
     port_config.rx_timestamps = config.residence;
+    check_room(&port_config).map_err(|why| (libc::EINVAL, format!("DPDK port {device}: {why}")))?;
     let port = Port::start(eal, port_config.clone())
         .map_err(|e| failed(format!("start DPDK port {device}"), e))?;
     let mac = port
@@ -386,6 +437,96 @@ mod tests {
         assert_eq!(port(""), PortConfig::new(String::new()).mbufs_per_queue);
         assert_eq!(port(""), 16383);
         assert_eq!(port(r#", "mbufs_per_queue": 4095"#), 4095);
+    }
+
+    /// The port configuration start() hands Port::start at `mtu` (with
+    /// `extra` configuration), as far as its mbufs go.
+    fn port_at(mtu: u16, extra: &str) -> PortConfig {
+        let config = Config::parse(&format!(
+            r#"{{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1", "owners": 1,
+                "prefix_len": 24, "mtu": {mtu}, "max_connections": 4,
+                "memory_bytes": 1073741824{extra}}}"#
+        ))
+        .unwrap();
+        let mut port_config = PortConfig::new("0000:00:03.0,dv_flow_en=1".to_owned());
+        mbufs(&mut port_config, &config);
+        port_config.mtu = config.mtu;
+        mbuf_room(&mut port_config, &config);
+        port_config
+    }
+
+    /// Whether ntcp-io-dpdk enables RX scatter on a device of `overhead`
+    /// L2 octets for `port_config` (ntcp_dpdk_port_configure, shim.c at
+    /// ntcp 948f4d8b: mtu + overhead > mbuf_data_size).
+    fn scatters(port_config: &PortConfig, overhead: u32) -> bool {
+        u32::from(port_config.mtu) + overhead > u32::from(port_config.mbuf_data_size)
+    }
+
+    #[test]
+    fn up_to_mtu_1500_a_port_keeps_ntcps_2048_octet_mbufs() {
+        let default = PortConfig::new(String::new());
+        for mtu in [576, 1500] {
+            let port = port_at(mtu, "");
+            assert_eq!(port.mbuf_data_size, 2048, "mtu {mtu}");
+            assert_eq!(port.mbuf_data_size, default.mbuf_data_size);
+            assert_eq!(port.mbufs_per_queue, 16383);
+            assert_eq!(check_room(&port), Ok(()));
+            assert!(!scatters(&port, 22), "mtu {mtu}");
+        }
+        assert_eq!(
+            port_at(1500, r#", "mbufs_per_queue": 4095"#).mbuf_data_size,
+            2048
+        );
+    }
+
+    #[test]
+    fn at_mtu_9000_a_frame_fits_one_mbuf_without_rx_scatter() {
+        let port = port_at(9000, "");
+        assert_eq!(port.mbuf_data_size, 9216);
+        assert!(port.mbuf_data_size >= 9018);
+        // As many as at 1500: 16383 of 9536 octets, 156.2 MB a queue.
+        assert_eq!(port.mbufs_per_queue, 16383);
+        assert_eq!(check_room(&port), Ok(()));
+        // Ethernet's overhead, mlx5's (a VLAN tag more), two VLAN tags'.
+        for overhead in [18, 22, 26] {
+            assert!(!scatters(&port, overhead), "overhead {overhead}");
+        }
+        // Negative control: ntcp's default room would scatter.
+        assert!(scatters(
+            &PortConfig {
+                mtu: 9000,
+                ..PortConfig::new(String::new())
+            },
+            18
+        ));
+        // The configured count stays the configured count.
+        assert_eq!(
+            port_at(9000, r#", "mbufs_per_queue": 4095"#).mbufs_per_queue,
+            4095
+        );
+        // The largest MTU Config::parse takes.
+        assert_eq!(port_at(9216, "").mbuf_data_size, 10240);
+    }
+
+    #[test]
+    fn a_port_whose_mbufs_cannot_hold_a_frame_of_its_mtu_does_not_start() {
+        // What start() would hand Port::start at 9000 without mbuf_room.
+        let small = PortConfig {
+            mtu: 9000,
+            ..PortConfig::new(String::new())
+        };
+        let refused = check_room(&small).unwrap_err();
+        assert!(
+            refused.contains("mtu 9000 needs mbufs of at least 9018 octets")
+                && refused.contains("mbuf_data_size is 2048"),
+            "{refused}"
+        );
+        let edge = |mbuf_data_size| PortConfig {
+            mbuf_data_size,
+            ..small.clone()
+        };
+        assert!(check_room(&edge(9017)).unwrap_err().contains("is 9017"));
+        assert_eq!(check_room(&edge(9018)), Ok(()));
     }
 
     #[test]

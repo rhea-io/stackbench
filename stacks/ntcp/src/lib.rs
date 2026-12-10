@@ -245,6 +245,13 @@ fn secret() -> std::io::Result<[u8; 32]> {
 fn network_config(config: &Config, address: Ipv4Addr) -> NetworkConfig {
     let mut network = NetworkConfig::new(IpAddr::V4(address), u32::from(config.mtu));
     network.tcp.max_connections = config.max_connections;
+    // Above Ethernet's MTU, the most a connection sends whatever its peer
+    // offers (ntcp's ConnectionConfig::mss, send MSS = min(peer's, this))
+    // follows the link as its SYN's offer does: the MTU less the IPv4 and
+    // TCP base headers, 8960 at 9000. Up to 1500, ntcp's default of 1460.
+    if let Some(mss) = connection_mss(config.mtu) {
+        network.tcp.connection.mss = mss;
+    }
     // Ticks are CLOCK_MONOTONIC nanoseconds (owner::monotonic_ns).
     network.tcp.connection.timebase.units_per_second = 1_000_000_000;
     network.ephemeral_ports = owner::CONNECT_PORTS;
@@ -263,6 +270,16 @@ fn network_config(config: &Config, address: Ipv4Addr) -> NetworkConfig {
         network.rx_timestamp_ranges = residence::RX_RANGES;
     }
     network
+}
+
+/// Ethernet's MTU: up to it an owner keeps ntcp's connection MSS (1460) and
+/// its DPDK port ntcp's 2048-octet mbufs.
+const ETHERNET_MTU: u16 = 1500;
+
+/// The connection MSS of a link of `mtu` above Ethernet's: the MTU less the
+/// IPv4 and TCP base headers. None up to Ethernet's: ntcp's default stays.
+fn connection_mss(mtu: u16) -> Option<u16> {
+    (mtu > ETHERNET_MTU).then(|| mtu - 40)
 }
 
 /// The owners' timer wheel (ntcp's EndpointConfig::timer_wheel), and its
@@ -1904,6 +1921,27 @@ mod tests {
     }
 
     #[test]
+    fn above_mtu_1500_the_connection_mss_follows_the_mtu_and_up_to_it_stays_ntcps_1460() {
+        let at = |mtu: u16| {
+            let config = Config::parse(&format!(
+                r#"{{"io": "loopback-pair", "address": "198.18.0.1", "owners": 1,
+                    "peer": "198.18.0.2", "prefix_len": 24, "mtu": {mtu},
+                    "max_connections": 8}}"#
+            ))
+            .unwrap();
+            network_config(&config, config.address).tcp.connection.mss
+        };
+        let default = ntcp::ConnectionConfig::default().mss;
+        assert_eq!(default, 1460);
+        for mtu in [576, 1400, 1500] {
+            assert_eq!(at(mtu), default, "mtu {mtu}");
+        }
+        assert_eq!(at(1501), 1461);
+        assert_eq!(at(9000), 8960);
+        assert_eq!(at(9216), 9176);
+    }
+
+    #[test]
     fn a_dpdk_owner_without_a_frame_budget_is_refused() {
         // ntcp's F of 4 queues at the default geometry: 16383 - 1024 -
         // 2 x 1024 - 384 x 4.
@@ -2201,6 +2239,19 @@ mod tests {
         network.tcp.max_connections = CONNECTIONS;
         network.tcp.connection.timebase.units_per_second = 1_000_000_000;
         network.ephemeral_ports = owner::CONNECT_PORTS;
+        owner_on(network, address, wire, opens, headroom, limits, wrap)
+    }
+
+    /// `owner_wrapped` over `network`, of CONNECTIONS connections.
+    fn owner_on(
+        mut network: NetworkConfig,
+        address: Ipv4Addr,
+        wire: std::os::unix::net::UnixDatagram,
+        opens: usize,
+        headroom: usize,
+        limits: BufferLimits,
+        wrap: impl FnOnce(Network<Wire>) -> Box<dyn Engine>,
+    ) -> Owner {
         let wire = Wire(wire);
         let cap = network.buffer_budget(opens, &wire).unwrap() + headroom;
         network.tcp.max_buffer_bytes = cap;
@@ -2355,10 +2406,11 @@ mod tests {
         total - ip - usize::from(packet[ip + 12] >> 4) * 4
     }
 
-    /// Every packet waiting on `socket`.
+    /// Every packet waiting on `socket`, whole up to an IPv4 datagram's
+    /// 65535 octets (a jumbo MTU's packets too).
     fn received(socket: &std::os::unix::net::UnixDatagram) -> Vec<Vec<u8>> {
         let mut packets = Vec::new();
-        let mut buffer = [0u8; 2048];
+        let mut buffer = vec![0u8; 65535];
         while let Ok(len) = socket.recv(&mut buffer) {
             packets.push(buffer[..len].to_vec());
         }
@@ -4523,6 +4575,65 @@ mod tests {
             .unwrap();
         relay.server.listen(listener, 4).unwrap();
         listener
+    }
+
+    /// A server and a client owner over links of `mtu`, each Network built
+    /// as the shim builds an owner's (network_config): the server writes
+    /// 64 KiB that the client reads whole. The largest TCP payload the server
+    /// sent, and its connection's send MSS (the status file's "tcp" "mss").
+    fn largest_segment_at(mtu: u16) -> (usize, u64) {
+        let config = Config::parse(&format!(
+            r#"{{"io": "loopback-pair", "address": "198.18.0.1", "owners": 1,
+                "peer": "198.18.0.2", "prefix_len": 24, "mtu": {mtu},
+                "max_connections": {CONNECTIONS}}}"#
+        ))
+        .unwrap();
+        let at = |address, near| {
+            let network = network_config(&config, address);
+            owner_on(network, address, near, CONNECTIONS, ROOM, LIMITS, |net| {
+                Box::new(net)
+            })
+        };
+        let (server_near, server_far) = datagram_pair();
+        let (client_near, client_far) = datagram_pair();
+        let (server, client) = (at(SERVER, server_near), at(CLIENT, client_near));
+        let mut relay = Relay::of(server, client, server_far, client_far);
+        let listener = listening(&mut relay, 7000);
+        let (client, server) = relay.connect(listener, 7000);
+        let data: Vec<u8> = (0..65536).map(|i| (i % 251) as u8).collect();
+        let (mut written, mut read) = (0, Vec::new());
+        let mut buffer = vec![0u8; 65536];
+        for _ in 0..1000 {
+            if written < data.len() {
+                match relay.server.write(server, &[&data[written..]]) {
+                    Ok(n) => written += n as usize,
+                    Err(errno) => assert_eq!(errno, libc::EAGAIN),
+                }
+            }
+            relay.step();
+            match relay.client.read_one(client, &mut buffer) {
+                Ok(n) => read.extend_from_slice(&buffer[..n as usize]),
+                Err(errno) => assert_eq!(errno, libc::EAGAIN),
+            }
+            if read.len() == data.len() {
+                break;
+            }
+        }
+        assert!(read == data, "read {} of {} bytes", read.len(), data.len());
+        let status = relay.server.shim_status(0);
+        let listed = status["connections"]["listed"].as_array().unwrap();
+        assert_eq!(listed.len(), 1, "{status}");
+        let mss = listed[0]["tcp"]["mss"].as_u64().unwrap();
+        let largest = relay.from_server.iter().map(|p| tcp_payload(p)).max();
+        (largest.unwrap(), mss)
+    }
+
+    #[test]
+    fn at_mtu_9000_an_owner_sends_segments_of_the_jumbo_mss_and_at_1500_of_1448() {
+        let (largest, mss) = largest_segment_at(9000);
+        assert!(largest > 1448, "largest segment {largest} at mtu 9000");
+        assert_eq!((largest, mss), (8948, 8948));
+        assert_eq!(largest_segment_at(1500), (1448, 1448));
     }
 
     #[test]
