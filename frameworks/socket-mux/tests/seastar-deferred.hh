@@ -273,7 +273,7 @@ struct network {
     server_socket listen(socket_address a, listen_options) { return {std::make_unique<listener_state>(a.port())}; }
     seastar::socket socket() { return {}; }
 };
-struct reactor { network net() { return {}; } };
+struct reactor { network net() { return {}; } void force_poll() {} };
 inline reactor engine() { return {}; }
 inline unsigned this_shard_id() { return 0; }
 struct thread { static void yield() { ++deferred::yields; deferred::all(); } };
