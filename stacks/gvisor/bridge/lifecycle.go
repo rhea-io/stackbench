@@ -160,29 +160,67 @@ func checkMTU(name string, mtu int) int {
 	return 0
 }
 
-// packetRcvBuf is what SO_RCVBUFFORCE asks for; the kernel doubles it.
-// One readv goroutine serves the NIC, and at MTU 9000 the client can have
-// ~16 MiB in flight, while the host's rmem_default (6 MiB on r650, from the
-// host image) holds only a few hundred jumbo frames.
-// This socket is how the bridge hands frames to netstack, so its size belongs
-// to the harness's delivery path, like the DPDK ring and pool sizes, not to
-// gVisor's TCP. That (SACK, congestion control, netstack's own receive buffers)
-// stays at stock runsc; newStack in core.go enables SACK because runsc does.
-const packetRcvBuf = 16 << 20
+// packetBufSize is the size sizeBuffers asks for on the packet socket's receive
+// and send buffers, as stock runsc (at d272e9e5) does:
+//
+//	runsc/sandbox/network.go:401-423
+//	// Use SO_RCVBUFFORCE/SO_SNDBUFFORCE because on linux the receive/send buffer
+//	// for an AF_PACKET socket is capped by "net.core.rmem_max/wmem_max".
+//	// wmem_max/rmem_max default to a unusually low value of 208KB. This is too
+//	// low for gVisor to be able to receive packets at high throughputs without
+//	// incurring packet drops.
+//	const bufSize = 4 << 20 // 4MB.
+//
+//	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, bufSize); err != nil {
+//		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, bufSize)
+//		sz, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF)
+//
+//		if sz < bufSize {
+//			log.Warningf("Failed to increase rcv buffer to %d on SOCK_RAW on %s. Current buffer %d: %v", bufSize, iface.Name, sz, err)
+//		}
+//	}
+//
+//	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, bufSize); err != nil {
+//		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, bufSize)
+//		sz, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF)
+//		if sz < bufSize {
+//			log.Warningf("Failed to increase snd buffer to %d on SOCK_RAW on %s. Current buffer %d: %v", bufSize, iface.Name, sz, err)
+//		}
+//	}
+//
+// With the PacketMMap dispatcher the receive buffer doesn't decide RX loss:
+// Linux checks only for a free ring frame there (v6.12 af_packet.c:1342-1365,
+// 2346-2349) and reads sk_rcvbuf only for PACKET_COPY_THRESH copies (:2381-2382),
+// which fdbased doesn't set. The send buffer bounds the frames the qdisc has
+// sent that the NIC hasn't freed yet: past it packet_snd's allocation fails with
+// EAGAIN under MSG_DONTWAIT (af_packet.c:2994, 3089), and the qdisc drops the
+// rest of its batch.
+const packetBufSize = 4 << 20
 
-// sizeRcvBuf sizes the packet socket's receive buffer, refusing to run with
-// the default one.
-func sizeRcvBuf(fd int) int {
-	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, packetRcvBuf); err != nil {
-		fmt.Fprintf(os.Stderr, "gvisor: setsockopt(SO_RCVBUFFORCE, %d) on the packet socket: %v\n", packetRcvBuf, err)
-		return -int(err.(syscall.Errno))
+// sizeBuffers sizes the packet socket's buffers as stock runsc does, then
+// prints what the kernel set; it fails only if it can't read them back.
+func sizeBuffers(fd int, name string) int {
+	for _, b := range []struct {
+		force, opt    int
+		kind, optName string
+	}{
+		{unix.SO_RCVBUFFORCE, unix.SO_RCVBUF, "rcv", "SO_RCVBUF"},
+		{unix.SO_SNDBUFFORCE, unix.SO_SNDBUF, "snd", "SO_SNDBUF"},
+	} {
+		if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, b.force, packetBufSize); err != nil {
+			_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, b.opt, packetBufSize)
+			sz, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, b.opt)
+			if sz < packetBufSize {
+				fmt.Fprintf(os.Stderr, "gvisor: failed to increase %s buffer to %d on SOCK_RAW on %s. Current buffer %d: %v\n", b.kind, packetBufSize, name, sz, err)
+			}
+		}
+		n, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, b.opt)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gvisor: getsockopt(%s) on the packet socket: %v\n", b.optName, err)
+			return -int(err.(syscall.Errno))
+		}
+		fmt.Fprintf(os.Stderr, "gvisor: packet socket %s=%d\n", b.optName, n)
 	}
-	n, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "gvisor: getsockopt(SO_RCVBUF) on the packet socket: %v\n", err)
-		return -int(err.(syscall.Errno))
-	}
-	fmt.Fprintf(os.Stderr, "gvisor: packet socket SO_RCVBUF=%d\n", n)
 	return 0
 }
 
@@ -314,7 +352,7 @@ func initDevice(device, address, gateway string) int {
 	if err = unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: uint16(protocol), Ifindex: iface.Index}); err != nil {
 		return fail(-int(err.(syscall.Errno)))
 	}
-	if n := sizeRcvBuf(fd); n != 0 {
+	if n := sizeBuffers(fd, device); n != 0 {
 		return fail(n)
 	}
 	if err = unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_IGNORE_OUTGOING, 1); err != nil {

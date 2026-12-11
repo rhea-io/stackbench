@@ -36,44 +36,65 @@ func TestAggregationOffloadGuard(t *testing.T) {
 	}
 }
 
-// sizeRcvBuf forces the receive buffer with CAP_NET_ADMIN and fails loudly
-// without it, as in the Nix build sandbox. It runs on a socketpair because a
-// packet socket needs CAP_NET_RAW; SO_RCVBUFFORCE is a socket-level option.
-func TestSizeRcvBuf(t *testing.T) {
+// sizeBuffers forces both buffers to 4 MiB with CAP_NET_ADMIN; without it, it
+// asks for 4 MiB within rmem_max/wmem_max and warns when it gets less, as stock
+// runsc does. Either way it prints what the kernel set. It runs on a socketpair
+// because a packet socket needs CAP_NET_RAW; the options are socket-level.
+func TestSizeBuffersAsStockRunsc(t *testing.T) {
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer unix.Close(fds[0])
 	defer unix.Close(fds[1])
-	before, err := unix.GetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_RCVBUF)
+	// A second socket shows what a plain 4 MiB request gets on this host and
+	// whether forcing is allowed.
+	probe, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer unix.Close(probe[0])
+	defer unix.Close(probe[1])
 	var n int
-	got := captureStderr(t, func() { n = sizeRcvBuf(fds[0]) })
-	after, err := unix.GetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_RCVBUF)
-	if err != nil {
-		t.Fatal(err)
+	got := captureStderr(t, func() { n = sizeBuffers(fds[0], "test0") })
+	if n != 0 {
+		t.Fatalf("sizeBuffers = %d, stderr %q", n, got)
 	}
-	switch n {
-	case 0:
-		if after != 2*packetRcvBuf {
-			t.Fatalf("SO_RCVBUF %d want %d", after, 2*packetRcvBuf)
+	forced := unix.SetsockoptInt(probe[1], unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, 1) == nil
+	want := ""
+	for _, b := range []struct {
+		opt           int
+		kind, optName string
+	}{
+		{unix.SO_RCVBUF, "rcv", "SO_RCVBUF"},
+		{unix.SO_SNDBUF, "snd", "SO_SNDBUF"},
+	} {
+		size := 2 * 4 << 20 // the kernel doubles what it is asked for
+		if !forced {
+			if err := unix.SetsockoptInt(probe[0], unix.SOL_SOCKET, b.opt, 4<<20); err != nil {
+				t.Fatal(err)
+			}
+			if size, err = unix.GetsockoptInt(probe[0], unix.SOL_SOCKET, b.opt); err != nil {
+				t.Fatal(err)
+			}
+			if size < 4<<20 {
+				want += fmt.Sprintf("gvisor: failed to increase %s buffer to 4194304 on SOCK_RAW on test0. Current buffer %d: operation not permitted\n", b.kind, size)
+			}
 		}
-		if want := fmt.Sprintf("gvisor: packet socket SO_RCVBUF=%d\n", 2*packetRcvBuf); got != want {
-			t.Fatalf("stderr %q want %q", got, want)
+		after, err := unix.GetsockoptInt(fds[0], unix.SOL_SOCKET, b.opt)
+		if err != nil {
+			t.Fatal(err)
 		}
-	case -int(syscall.EPERM):
-		if after != before {
-			t.Fatalf("SO_RCVBUF changed from %d to %d without CAP_NET_ADMIN", before, after)
+		if after != size {
+			t.Fatalf("%s %d, want %d (forced %v)", b.optName, after, size, forced)
 		}
-		if want := "gvisor: setsockopt(SO_RCVBUFFORCE, 16777216) on the packet socket: operation not permitted\n"; got != want {
-			t.Fatalf("stderr %q want %q", got, want)
-		}
-		t.Log("no CAP_NET_ADMIN: checked the failure path only")
-	default:
-		t.Fatalf("sizeRcvBuf = %d, stderr %q", n, got)
+		want += fmt.Sprintf("gvisor: packet socket %s=%d\n", b.optName, size)
+	}
+	if got != want {
+		t.Fatalf("stderr %q, want %q", got, want)
+	}
+	if !forced {
+		t.Log("no CAP_NET_ADMIN: checked the fallback only")
 	}
 }
 
