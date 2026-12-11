@@ -1,6 +1,7 @@
 /*
- * An in-process ethdev port for dpdk_mtu_test.cc: what it transmits loops back
- * to its receive queue, so the native stack on top of it talks to itself.
+ * An in-process ethdev port for dpdk_mtu_test.cc and its users: what it
+ * transmits loops back to its receive queue, so the native stack on top of it
+ * talks to itself.
  */
 #pragma once
 
@@ -30,8 +31,10 @@ struct fake_port_record {
     uint64_t loop_full;
 };
 
-/* Allocates the port after rte_eal_init(); returns its port id or -1. */
-int fake_port_create(void);
+/* Allocates the port after rte_eal_init(); returns its port id or -1. Its
+ * driver is named <driver>: Seastar takes the mlx5 receive path for a name
+ * containing "mlx5" (fake_mlx5.c stubs the calls that need the device). */
+int fake_port_create(const char* driver);
 const struct fake_port_record* fake_port_record(void);
 
 #ifdef __cplusplus

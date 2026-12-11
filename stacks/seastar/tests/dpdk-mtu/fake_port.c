@@ -30,7 +30,7 @@ static struct {
 } loop[LOOP_SLOTS];
 static unsigned loop_head, loop_tail;
 
-static const struct rte_driver driver = { .name = "net_fake_mtu" };
+static struct rte_driver driver;
 static struct rte_device device = { .name = "fake_mtu0", .driver = &driver, .numa_node = SOCKET_ID_ANY };
 
 static int fake_configure(struct rte_eth_dev* dev)
@@ -43,8 +43,11 @@ static int fake_configure(struct rte_eth_dev* dev)
 static int fake_infos_get(struct rte_eth_dev* dev, struct rte_eth_dev_info* info)
 {
     (void)dev;
-    info->max_rx_queues = 1;
-    info->max_tx_queues = 1;
+    /* A queue per Seastar shard; RSS only steers, every queue shares the loop. */
+    info->max_rx_queues = 8;
+    info->max_tx_queues = 8;
+    info->hash_key_size = 40;
+    info->flow_type_rss_offloads = RTE_ETH_RSS_IP;
     info->max_mac_addrs = 1;
     info->min_mtu = RTE_ETHER_MIN_MTU;
     info->max_mtu = FAKE_MAX_MTU;
@@ -243,8 +246,9 @@ static uint16_t fake_rx(void* queue, struct rte_mbuf** pkts, uint16_t n)
     return got;
 }
 
-int fake_port_create(void)
+int fake_port_create(const char* driver_name)
 {
+    driver.name = driver_name;
     eth = rte_eth_dev_allocate(device.name);
     if (!eth) {
         return -1;

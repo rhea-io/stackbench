@@ -43,7 +43,7 @@ extern "C" int rte_eal_init(int argc, char** argv) {
         args.push_back(a.data());
     }
     int ret = real(int(args.size()), args.data());
-    if (ret >= 0 && fake_port_create() != 0) {
+    if (ret >= 0 && fake_port_create("net_fake_mtu") != 0) {
         std::fprintf(stderr, "the fake port is not port 0\n");
         return -1;
     }

@@ -73,7 +73,8 @@ let
             inherit build_type profiling;
             source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (Seastar's own flags are for its Dev, Sanitize and Fuzz types)";
           };
-          # Run its bin/run-dpdk-mtu-tests on a host: EAL needs /sys.
+          # Run its bin/run-dpdk-mtu-tests and bin/run-dpdk-rx-memory-tests on a
+          # host: EAL needs /sys.
           tests.dpdk-mtu = makeMtuTest { inherit stdenv; seastar = finalAttrs.finalPackage; };
         };
         meta = {
@@ -84,8 +85,8 @@ let
         };
       });
 
-  # --mtu end to end: the native stack on an in-process DPDK port, no NIC and
-  # no hugepages (tests/dpdk-mtu).
+  # --mtu and the receive buffers' memory end to end: the native stack on an
+  # in-process DPDK port, no NIC and no hugepages (tests/dpdk-mtu).
   makeMtuTest = { stdenv, seastar }:
     stdenv.mkDerivation {
       pname = "seastar-dpdk-mtu-test";
@@ -99,6 +100,7 @@ let
       hardeningDisable = [ "all" ];
       postInstall = ''
         install -m 755 ../run.sh $out/bin/run-dpdk-mtu-tests
+        install -m 755 ../run-rx-memory.sh $out/bin/run-dpdk-rx-memory-tests
       '';
     };
 in

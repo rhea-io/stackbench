@@ -53,6 +53,7 @@
 #include <seastar/core/stream.hh>
 #include <seastar/core/circular_buffer.hh>
 #include <seastar/core/align.hh>
+#include <seastar/core/format.hh>
 #include <seastar/core/sstring.hh>
 #include <seastar/core/memory.hh>
 #include <seastar/core/metrics.hh>
@@ -1399,6 +1400,32 @@ private:
         return true;
     }
 
+    /**
+     * The bytes the allocator takes for one refill_rx_mbuf() buffer: the
+     * object size of the same allocation, read back from the allocator.
+     */
+    static size_t rx_buffer_object_size() {
+        char* data;
+        if (posix_memalign((void**)&data, mbuf_data_size, mbuf_data_size + RTE_PKTMBUF_HEADROOM)) {
+            return 0;
+        }
+        size_t size = ::malloc_usable_size(data);
+        ::free(data);
+        return size;
+    }
+
+    [[noreturn]] void rx_buffers_refused(unsigned allocated, size_t object_size, size_t need, size_t have) {
+        const unsigned buffers = 2 * _dev->rx_ring_size();
+        // object_size 0: not even one buffer could be allocated.
+        auto message = seastar::format("Rx ring data buffers do not fit in shard {}'s memory: need {} bytes "
+                "({} buffers of {} bytes, {}-byte allocator objects), have {} bytes free; "
+                "{} allocated; RX ring {} descriptors; {} shards. "
+                "Consider increasing the amount of memory.",
+                this_shard_id(), need, buffers, mbuf_data_size + RTE_PKTMBUF_HEADROOM, object_size,
+                have, allocated, _dev->rx_ring_size(), this_smp_shard_count());
+        _dev->queue_setup_failure(message.c_str());
+    }
+
     bool init_rx_mbuf_pool();
     bool map_dma();
     bool rx_gc();
@@ -2013,11 +2040,20 @@ bool dpdk_qp<HugetlbfsMemBackend>::init_rx_mbuf_pool()
             _rx_free_bufs.push_back(m);
         }
 
+        // Every data buffer is one allocation from this shard's heap: refuse
+        // before the loop when the heap's free memory can't hold them all.
+        const size_t object_size = rx_buffer_object_size();
+        const size_t need = object_size * mbufs_per_queue_rx;
+        const size_t have = free_memory();
+        if (!object_size || need > have) {
+            rx_buffers_refused(0, object_size, need, have);
+        }
+        unsigned allocated = 0;
         for (auto&& m : _rx_free_bufs) {
             if (!init_noninline_rx_mbuf(m)) {
-                _dev->queue_setup_failure("Failed to allocate data buffers for Rx ring. "
-                       "Consider increasing the amount of memory.");
+                rx_buffers_refused(allocated, object_size, need, have);
             }
+            ++allocated;
         }
 
         rte_mempool_put_bulk(_pktmbuf_pool_rx, (void**)_rx_free_bufs.data(),
