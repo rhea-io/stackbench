@@ -613,6 +613,10 @@ static int utcp_fd_create(struct addrinfo *res, struct spdk_sock_opts *opts,
 
 struct utcp_thread_state {
     bool initialized;
+    /* Whether this thread is one of SPDK's cores, and its index among them.
+     * A thread that is no owner counts nothing (utcp_stats.h); it is marked
+     * here rather than left to an index that happens to be out of range. */
+    bool is_owner;
     unsigned index;
     BACKEND_THREAD_INITIALIZER initializer;
     /* The owner's open sock groups and sockets (atomic: a socket may close on
@@ -641,7 +645,11 @@ static int utcp_owner_index(const struct utcp_thread_state *owner) {
 static uint64_t utcp_accepted[UTCP_STATS_OWNERS];
 
 uint64_t utcp_owner_accepted(unsigned owner) {
-    return owner < UTCP_STATS_OWNERS ? __atomic_load_n(&utcp_accepted[owner], __ATOMIC_RELAXED) : 0;
+    if (owner >= UTCP_STATS_OWNERS) {
+        fprintf(stderr, "utcp: no accepted count for owner %u (%d counted)\n", owner, UTCP_STATS_OWNERS);
+        abort();
+    }
+    return __atomic_load_n(&utcp_accepted[owner], __ATOMIC_RELAXED);
 }
 
 /* Each owner's send backpressure (utcp_stats.h), a cache line per owner: every
@@ -664,6 +672,10 @@ struct utcp_owner_tx utcp_owner_tx(unsigned owner) {
     };
 }
 
+/* Where a thread that is no owner (utcp_stats.h) flushes: counted nowhere, as
+ * no owner is accountable for it, and never read. */
+static _Thread_local struct utcp_owner_tx utcp_tx_not_counted;
+
 static void utcp_tx_add(uint64_t *count, uint64_t n) {
     __atomic_store_n(count, __atomic_load_n(count, __ATOMIC_RELAXED) + n, __ATOMIC_RELAXED);
 }
@@ -681,15 +693,19 @@ static struct utcp_thread_state *ensure_thread_init_barrier(void) {
         return state;
     }
     unsigned index = 0;
+    bool is_owner = false;
     for (uint32_t core = spdk_env_get_first_core(); index < spdk_env_get_core_count();
          core = spdk_env_get_next_core(core)) {
         if (core == spdk_env_get_current_core()) {
+            is_owner = true;
             break;
         }
         index++;
     }
-    /* A thread that is no SPDK core (index == the core count), as without EAL,
-     * is no owner: it counts no accepted connections. */
+    /* A thread that is no SPDK core, as without EAL, is no owner: it is marked
+     * as one that counts nothing (utcp_stats.h). Its index would otherwise be
+     * the core count, which says nothing about whether it is an owner. */
+    state->is_owner = is_owner;
     state->index = index;
 #if !defined(USE_TAS)
     state->initializer.index = index;
@@ -992,7 +1008,13 @@ static struct spdk_sock *utcp_sock_accept(struct spdk_sock *_sock) {
         return NULL;
     }
 
-    if (state->index < UTCP_STATS_OWNERS) {
+    /* A thread that is no owner counts nothing (utcp_stats.h). */
+    if (state->is_owner) {
+        if (state->index >= UTCP_STATS_OWNERS) {
+            fprintf(stderr, "utcp: owner %u accepted, past the %d owners counted\n",
+                    state->index, UTCP_STATS_OWNERS);
+            abort();
+        }
         __atomic_store_n(&utcp_accepted[state->index],
                          __atomic_load_n(&utcp_accepted[state->index], __ATOMIC_RELAXED) + 1,
                          __ATOMIC_RELAXED);
@@ -1202,12 +1224,14 @@ static int _sock_flush(struct spdk_sock *sock) {
 
     rc = mux_sendmsg(psock->fd, &msg, flags);
 
-    if (psock->owner->index >= UTCP_STATS_OWNERS) {
+    if (psock->owner->is_owner && psock->owner->index >= UTCP_STATS_OWNERS) {
         fprintf(stderr, "utcp: owner %u flushed, past the %d owners counted\n",
                 psock->owner->index, UTCP_STATS_OWNERS);
         abort();
     }
-    struct utcp_owner_tx *tx = &utcp_tx[psock->owner->index].tx;
+    /* A thread that is no owner counts nothing (utcp_stats.h). */
+    struct utcp_owner_tx *tx = psock->owner->is_owner ?
+        &utcp_tx[psock->owner->index].tx : &utcp_tx_not_counted;
     utcp_tx_add(&tx->flushes, 1);
 
     if (rc <= 0) {

@@ -9,12 +9,15 @@
 #define UTCP_STATS_OWNERS 128
 
 /* Connections owner `owner` accepted so far: written by that owner only
- * (relaxed, at accept), read by anyone. */
+ * (relaxed, at accept), read by anyone. Aborts for an owner past
+ * UTCP_STATS_OWNERS. A thread that is none of SPDK's cores, as without EAL, is
+ * no owner: it counts nothing here. */
 uint64_t utcp_owner_accepted(unsigned owner);
 
 /* Owner `owner`'s socket-level send backpressure: each mux_sendmsg of a
  * queued-writes flush on its sockets, written by that owner only (relaxed),
- * read by anyone. Aborts for an owner past UTCP_STATS_OWNERS. */
+ * read by anyone. Aborts for an owner past UTCP_STATS_OWNERS. A thread that is
+ * no owner, as above, counts nothing here either. */
 struct utcp_owner_tx {
     uint64_t flushes;     /* mux_sendmsg calls */
     uint64_t eagain;      /* calls that accepted no bytes (0 or EAGAIN) */
