@@ -151,7 +151,10 @@ func initDevice(device, address, gateway string) int {
 	if err != nil {
 		return fail(-int(syscall.EIO))
 	}
-	s := newStack()
+	s, n := newStack()
+	if n != 0 {
+		return fail(n)
+	}
 	if n := configure(s, link, prefix, gw); n != 0 {
 		s.Close()
 		link.Attach(nil)

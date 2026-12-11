@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"math"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -34,8 +36,16 @@ var registry = struct {
 	rawFD    int
 }{rawFD: -1}
 
-func newStack() *stack.Stack {
-	return stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol}, HandleLocal: true})
+// newStack enables SACK as stock runsc does; RACK and TLP need it.
+func newStack() (*stack.Stack, int) {
+	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol}, HandleLocal: true})
+	sack := tcpip.TCPSACKEnabled(true)
+	if e := s.SetTransportProtocolOption(tcp.ProtocolNumber, &sack); e != nil {
+		fmt.Fprintf(os.Stderr, "gvisor: enabling TCP SACK: %v\n", e)
+		s.Destroy()
+		return nil, errno(e)
+	}
+	return s, 0
 }
 
 // publishLocked keeps exactly the native TCP endpoint's identifier, never a surrogate.

@@ -45,7 +45,10 @@ func setupFDLink(t *testing.T, mac net.HardwareAddr) int {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := newStack()
+	s, n := newStack()
+	if n != 0 {
+		t.Fatal(n)
+	}
 	if n := configure(s, link, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{}); n != 0 {
 		t.Fatal(n)
 	}

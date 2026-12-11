@@ -14,6 +14,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -42,6 +43,8 @@ func TestMTUBounds(t *testing.T) {
 type tcpTrace struct {
 	synMSS     uint16
 	synTS      bool
+	synSACK    bool
+	synSeq     seqnum.Value
 	maxPayload int
 }
 
@@ -92,9 +95,17 @@ func (r *relay) record(frame []byte) {
 	}
 	if seg.Flags().Contains(header.TCPFlagSyn) {
 		opts := header.ParseSynOptions(seg.Options(), seg.Flags().Contains(header.TCPFlagAck))
-		tr.synMSS, tr.synTS = opts.MSS, opts.TS
+		tr.synMSS, tr.synTS, tr.synSACK = opts.MSS, opts.TS, opts.SACKPermitted
+		tr.synSeq = seqnum.Value(seg.SequenceNumber())
 	}
 	tr.maxPayload = max(tr.maxPayload, len(seg.Payload()))
+}
+
+// senderState is what a TCP probe saw of the client endpoint.
+type senderState struct {
+	sackPermitted  bool
+	sndUna, sndNxt seqnum.Value
+	rack           stack.TCPRACKState
 }
 
 // fdLink is one stack whose fdbased link reads and writes one end of a socketpair;
@@ -119,7 +130,10 @@ func newFDLink(t *testing.T, mtu int, mac net.HardwareAddr, address string) fdLi
 	if got := link.MTU(); got != uint32(mtu) {
 		t.Fatalf("fdbased MTU %d want %d", got, mtu)
 	}
-	s := newStack()
+	s, n := newStack()
+	if n != 0 {
+		t.Fatal(n)
+	}
 	if n := configure(s, link, netip.MustParsePrefix(address), netip.Addr{}); n != 0 {
 		t.Fatal(n)
 	}
@@ -146,7 +160,10 @@ func waitFor(t *testing.T, q *waiter.Queue, mask waiter.EventMask, ready func() 
 	}
 }
 
-func transferOverMTU(t *testing.T, mtu int) (client, server tcpTrace) {
+// transferOverMTU sends 512 KiB from a client on one stack to a server on the
+// other and returns what the relay saw of each side and the client's TCP state
+// once all its data is acknowledged.
+func transferOverMTU(t *testing.T, mtu int) (client, server tcpTrace, sender senderState) {
 	macA, macB := net.HardwareAddr{2, 0, 0, 0, 0, 1}, net.HardwareAddr{2, 0, 0, 0, 0, 2}
 	a := newFDLink(t, mtu, macA, "10.0.0.1/24")
 	b := newFDLink(t, mtu, macB, "10.0.0.2/24")
@@ -163,6 +180,21 @@ func transferOverMTU(t *testing.T, mtu int) (client, server tcpTrace) {
 		unix.Close(b.peerFD)
 	})
 	sa, sb := a.s, b.s
+	// The probe sees the client endpoint's state after each segment it handles.
+	var probeMu sync.Mutex
+	var probed senderState
+	acked := make(chan struct{}, 1)
+	sa.AddTCPProbe(func(st *stack.TCPEndpointState) {
+		probeMu.Lock()
+		probed = senderState{sackPermitted: st.SACKPermitted, sndUna: st.Sender.SndUna, sndNxt: st.Sender.SndNxt, rack: st.Sender.RACKState}
+		probeMu.Unlock()
+		if st.Sender.SndUna == st.Sender.SndNxt {
+			select {
+			case acked <- struct{}{}:
+			default:
+			}
+		}
+	})
 
 	var lq, cq waiter.Queue
 	listener, e := sb.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &lq)
@@ -174,7 +206,9 @@ func transferOverMTU(t *testing.T, mtu int) (client, server tcpTrace) {
 	if e := listener.Bind(serverAddr); e != nil {
 		t.Fatal(e)
 	}
-	if e := listener.Listen(1); e != nil {
+	// A backlog of 1 answers every SYN with a SYN cookie (accept.go:479), which
+	// carries neither window scaling nor SACK.
+	if e := listener.Listen(16); e != nil {
 		t.Fatal(e)
 	}
 	ep, e := sa.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &cq)
@@ -230,23 +264,45 @@ func transferOverMTU(t *testing.T, mtu int) (client, server tcpTrace) {
 		t.Fatal("received bytes differ from sent bytes")
 	}
 	r.mu.Lock()
+	if r.trace[tcpip.LinkAddress(macA)] == nil {
+		r.mu.Unlock()
+		t.Fatal("the relay saw no TCP from the client")
+	}
+	end := r.trace[tcpip.LinkAddress(macA)].synSeq.Add(seqnum.Size(1 + len(want)))
+	r.mu.Unlock()
+	for {
+		probeMu.Lock()
+		sender = probed
+		probeMu.Unlock()
+		if sender.sndUna == end && sender.sndNxt == end {
+			break
+		}
+		select {
+		case <-acked:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the client's data was not all acknowledged in 10 s")
+		}
+	}
+	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.trace[tcpip.LinkAddress(macA)] == nil || r.trace[tcpip.LinkAddress(macB)] == nil {
 		t.Fatal("the relay saw TCP from only one side")
 	}
-	return *r.trace[tcpip.LinkAddress(macA)], *r.trace[tcpip.LinkAddress(macB)]
+	return *r.trace[tcpip.LinkAddress(macA)], *r.trace[tcpip.LinkAddress(macB)], sender
 }
 
-// The link MTU reaches the SYN MSS and the size of full data segments; both
-// sides send timestamps, so a data segment carries MSS - 12 B (10 B option, 2 B NOPs).
+// The link MTU reaches the SYN MSS and the size of full data segments. With
+// SACK negotiated, netstack keeps room for timestamps (12 B with NOPs) and three
+// SACK blocks (2 B NOPs, 26 B option) in every segment, so one carries MSS - 40 B
+// (snd.go:171, maxOptionSize).
 func TestTCPSegmentsFollowLinkMTU(t *testing.T) {
 	for _, tc := range []struct{ mtu, mss, payload int }{
-		{1500, 1460, 1448},
-		{9000, 8960, 8948},
-		{ipv4.MaxTotalSize, 65495, 65483},
+		{1500, 1460, 1420},
+		{9000, 8960, 8920},
+		{ipv4.MaxTotalSize, 65495, 65455},
 	} {
 		t.Run(fmt.Sprint(tc.mtu), func(t *testing.T) {
-			client, server := transferOverMTU(t, tc.mtu)
+			client, server, _ := transferOverMTU(t, tc.mtu)
 			for _, tr := range []tcpTrace{client, server} {
 				if int(tr.synMSS) != tc.mss || !tr.synTS {
 					t.Fatalf("SYN MSS %d timestamps %v, want %d and true", tr.synMSS, tr.synTS, tc.mss)
@@ -256,5 +312,41 @@ func TestTCPSegmentsFollowLinkMTU(t *testing.T) {
 				t.Fatalf("largest data segment %d B want %d", client.maxPayload, tc.payload)
 			}
 		})
+	}
+}
+
+// The bridge enables SACK as stock runsc does: the stack option reads back on,
+// both SYNs on the wire carry SACK-permitted, the connection negotiates it,
+// and so RACK, the protocol's default recovery, is in effect for the sender.
+func TestSACKAsStockRunsc(t *testing.T) {
+	s, n := newStack()
+	if n != 0 {
+		t.Fatal(n)
+	}
+	var sack tcpip.TCPSACKEnabled
+	if e := s.TransportProtocolOption(tcp.ProtocolNumber, &sack); e != nil {
+		t.Fatal(e)
+	}
+	var recovery tcpip.TCPRecovery
+	if e := s.TransportProtocolOption(tcp.ProtocolNumber, &recovery); e != nil {
+		t.Fatal(e)
+	}
+	s.Destroy()
+	if !sack || recovery != tcpip.TCPRACKLossDetection {
+		t.Fatalf("stack SACK %v recovery %d, want true and %d", sack, recovery, tcpip.TCPRACKLossDetection)
+	}
+
+	client, server, sender := transferOverMTU(t, 1500)
+	if !client.synSACK || !server.synSACK {
+		t.Fatalf("SACK-permitted in SYN %v SYN-ACK %v, want both", client.synSACK, server.synSACK)
+	}
+	if !sender.sackPermitted {
+		t.Fatal("the client did not negotiate SACK")
+	}
+	// The sender updates RACK state from ACKs only when SACK is negotiated and
+	// the endpoint took RACK as its recovery (snd.go:1525, endpoint.go:3105-3107).
+	rack := sender.rack
+	if rack.XmitTime == (tcpip.MonotonicTime{}) || rack.EndSequence != sender.sndNxt || rack.RTT <= 0 {
+		t.Fatalf("RACK state %+v after all data up to %d was acknowledged", rack, sender.sndNxt)
 	}
 }

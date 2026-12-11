@@ -17,7 +17,10 @@ import (
 
 func setup(t *testing.T) {
 	t.Helper()
-	s := newStack()
+	s, n := newStack()
+	if n != 0 {
+		t.Fatal(n)
+	}
 	link := loopback.New()
 	if n := configure(s, link, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{}); n != 0 {
 		t.Fatal(n)
