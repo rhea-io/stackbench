@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"reflect"
 	"sync"
 	"syscall"
 	"testing"
@@ -46,6 +47,7 @@ type tcpTrace struct {
 	synSACK    bool
 	synSeq     seqnum.Value
 	maxPayload int
+	maxFrame   int
 }
 
 // relay forwards whole frames from one link's peer socket to the other's and
@@ -99,6 +101,7 @@ func (r *relay) record(frame []byte) {
 		tr.synSeq = seqnum.Value(seg.SequenceNumber())
 	}
 	tr.maxPayload = max(tr.maxPayload, len(seg.Payload()))
+	tr.maxFrame = max(tr.maxFrame, len(frame))
 }
 
 // senderState is what a TCP probe saw of the client endpoint.
@@ -106,6 +109,18 @@ type senderState struct {
 	sackPermitted  bool
 	sndUna, sndNxt seqnum.Value
 	rack           stack.TCPRACKState
+	gso            stack.GSOType
+}
+
+// gsoType reads the GSO type the endpoint took at connect (endpoint.go:3179-3189);
+// netstack exports it nowhere else.
+func gsoType(t *testing.T, ep tcpip.Endpoint) stack.GSOType {
+	t.Helper()
+	f := reflect.ValueOf(ep).Elem().FieldByName("gso")
+	if !f.IsValid() {
+		t.Fatalf("%T has no gso field", ep)
+	}
+	return stack.GSOType(f.FieldByName("Type").Int())
 }
 
 // fdLink is one stack whose fdbased link reads and writes one end of a socketpair;
@@ -283,6 +298,7 @@ func transferOverMTU(t *testing.T, mtu int) (client, server tcpTrace, sender sen
 			t.Fatal("the client's data was not all acknowledged in 10 s")
 		}
 	}
+	sender.gso = gsoType(t, ep)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.trace[tcpip.LinkAddress(macA)] == nil || r.trace[tcpip.LinkAddress(macB)] == nil {
@@ -294,12 +310,13 @@ func transferOverMTU(t *testing.T, mtu int) (client, server tcpTrace, sender sen
 // The link MTU reaches the SYN MSS and the size of full data segments. With
 // SACK negotiated, netstack keeps room for timestamps (12 B with NOPs) and three
 // SACK blocks (2 B NOPs, 26 B option) in every segment, so one carries MSS - 40 B
-// (snd.go:171, maxOptionSize).
+// (snd.go:171, maxOptionSize). At MTU 65535 gVisor GSO's own cap is lower: it
+// sends at most GSOMaxSize - 160 - 1 B per segment (snd.go:955-956), 65375 B.
 func TestTCPSegmentsFollowLinkMTU(t *testing.T) {
 	for _, tc := range []struct{ mtu, mss, payload int }{
 		{1500, 1460, 1420},
 		{9000, 8960, 8920},
-		{ipv4.MaxTotalSize, 65495, 65455},
+		{ipv4.MaxTotalSize, 65495, stack.GvisorGSOMaxSize - header.TCPTotalHeaderMaximumSize - 1},
 	} {
 		t.Run(fmt.Sprint(tc.mtu), func(t *testing.T) {
 			client, server, _ := transferOverMTU(t, tc.mtu)
@@ -354,5 +371,22 @@ func TestSACKAsStockRunsc(t *testing.T) {
 	// segment leaves them on an earlier one, and the RTT is clock-derived.
 	if rack := sender.rack; rack.FACK != sender.sndNxt {
 		t.Fatalf("RACK state %+v after all data up to %d was acknowledged", rack, sender.sndNxt)
+	}
+}
+
+// The bridge enables gVisor GSO as stock runsc does: the client endpoint takes
+// it, and netstack still cuts every segment to the MSS, so no frame on the link
+// exceeds the MTU plus the Ethernet header.
+func TestGvisorGSOAsStockRunsc(t *testing.T) {
+	for _, mtu := range []int{1500, 9000} {
+		t.Run(fmt.Sprint(mtu), func(t *testing.T) {
+			client, _, sender := transferOverMTU(t, mtu)
+			if sender.gso != stack.GSOGvisor {
+				t.Fatalf("client GSO type %d want %d (GSOGvisor)", sender.gso, stack.GSOGvisor)
+			}
+			if limit := mtu + header.EthernetMinimumSize; client.maxFrame > limit {
+				t.Fatalf("largest client frame %d B, above %d B", client.maxFrame, limit)
+			}
+		})
 	}
 }

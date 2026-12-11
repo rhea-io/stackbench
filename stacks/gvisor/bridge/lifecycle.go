@@ -156,8 +156,24 @@ func sizeRcvBuf(fd int) int {
 	return 0
 }
 
+// newLink enables gVisor GSO as stock runsc does when host GSO is off (runsc
+// at d272e9e5):
+//
+//	runsc/config/flags.go:116
+//	flagSet.Bool("software-gso", true, "enable gVisor segmentation offload when host offload can't be enabled.")
+//	runsc/sandbox/network.go:315-318
+//	if link.GSOMaxSize == 0 && conf.GvisorGSO {
+//		// Host GSO is disabled. Let's enable gVisor GSO.
+//		link.GSOMaxSize = stack.GvisorGSOMaxSize
+//		link.GvisorGSOEnabled = true
+//
+// This keeps checkOffloads' refusal of host TSO/GSO/GRO intact: netstack cuts
+// each large segment into MSS-sized packets itself (sendTCPBatch,
+// tcp/connect.go:851-895, 907-908), and fdbased writes a virtio header only for
+// host GSO (fdbased/endpoint.go:553, 623), so the packet socket gets only
+// Ethernet frames that fit the MTU.
 func newLink(fd, mtu int, address net.HardwareAddr) (stack.LinkEndpoint, error) {
-	return fdbased.New(&fdbased.Options{FDs: []int{fd}, MTU: uint32(mtu), EthernetHeader: true, Address: tcpip.LinkAddress(address)})
+	return fdbased.New(&fdbased.Options{FDs: []int{fd}, MTU: uint32(mtu), EthernetHeader: true, Address: tcpip.LinkAddress(address), GSOMaxSize: stack.GvisorGSOMaxSize, GvisorGSOEnabled: true})
 }
 
 func initDevice(device, address, gateway string) int {
