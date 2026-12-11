@@ -80,10 +80,14 @@ let
         dontStrip = true;
         # The build rule's -O3 for SPDK's -O2, and the native CPU's AVX-512: SPDK's
         # -mno-avx512f (upstream 1318b3e4, for Valgrind) beats the wrapper's -march.
+        # The build rule has hardening off: SPDK's own -fstack-protector and
+        # _FORTIFY_SOURCE=2 go (deps/libs/native's wrapper hook fails a compile with them).
         postPatch = "patchShebangs .\n" + ''
           substituteInPlace mk/spdk.common.mk \
             --replace-fail "COMMON_CFLAGS += -DNDEBUG -O2" "COMMON_CFLAGS += -DNDEBUG -O3" \
-            --replace-fail "COMMON_CFLAGS += -mno-avx512f" ""
+            --replace-fail "COMMON_CFLAGS += -mno-avx512f" "" \
+            --replace-fail "COMMON_CFLAGS += -fstack-protector" "" \
+            --replace-fail "COMMON_CFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2" ""
         '' + pkgs.lib.optionalString (compiler == "clang") ''
           substituteInPlace mk/spdk.common.mk --replace-fail " -fno-shrink-wrap" ""
         '';
