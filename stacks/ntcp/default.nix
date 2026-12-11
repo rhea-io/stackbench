@@ -57,7 +57,11 @@ let
             };
             # As deps/libs/dpdk: NIC RX timestamps on every port that offers
             # them, so that traced and untraced builds configure one RX path.
-            patches = (old.patches or [ ]) ++ [ ../../deps/libs/dpdk/patches/rx-timestamp-offload.patch ]
+            patches = (old.patches or [ ]) ++ [
+              ../../deps/libs/dpdk/patches/rx-timestamp-offload.patch
+              # As deps/libs/dpdk: mlx5 stats reads fail instead of returning a cached imissed.
+              ../../deps/libs/dpdk/patches/mlx5-stats-fail-loud.patch
+            ]
               ++ pkgs.lib.optional latency_trace ../../deps/libs/dpdk/patches/stackbench-latency-trace.patch;
             # As ntcp's flake: net/sfc's 128-bit atomics need libatomic, which
             # libdpdk.pc must name for links without the C driver's implicit
