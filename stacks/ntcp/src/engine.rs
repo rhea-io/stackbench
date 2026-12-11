@@ -274,10 +274,6 @@ pub trait Engine {
     /// (a drive's, since ntcp 911b4d7) stopped it.
     fn failure(&self) -> Option<String>;
     fn wait_fd(&self) -> Option<RawFd>;
-    /// Network::counters: with the backend's device counters, on a DPDK
-    /// port a call under the port's stats lock (and mlx5's imissed a system
-    /// call).
-    fn counters(&self) -> Counters;
     /// Network::stack_counters (ntcp 37ac46a3) with the backend's own
     /// tx_nombuf (Backend::tx_nombuf): read from memory alone, no lock or
     /// system call, leaving the port's rx_nombuf and rx_missed 0.
@@ -445,9 +441,6 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn wait_fd(&self) -> Option<RawFd> {
         self.backend().wait_fd()
-    }
-    fn counters(&self) -> Counters {
-        Network::counters(self)
     }
     fn stack_counters(&self) -> Counters {
         Counters {
@@ -665,7 +658,7 @@ impl<P: PacketIo> PacketIo for Stamped<P> {
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
         self.0.transmit(packet)
     }
-    fn device_counters(&self) -> ntcp_io::DeviceCounters {
+    fn device_counters(&self) -> io::Result<ntcp_io::DeviceCounters> {
         self.0.device_counters()
     }
     // Its device's completion, which autocorking asks (ntcp aa41627): a
@@ -798,6 +791,56 @@ mod tests {
         assert_eq!(stamped.0.staged, 0);
     }
 
+    /// A device whose counter reads fail with EIO.
+    #[cfg(feature = "dpdk")]
+    struct Unreadable;
+
+    #[cfg(feature = "dpdk")]
+    impl PacketIo for Unreadable {
+        fn layer(&self) -> PacketLayer {
+            PacketLayer::Ip
+        }
+        fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> {
+            Ok(None)
+        }
+        fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> {
+            Ok(TxOutcome::Submitted)
+        }
+        fn device_counters(&self) -> io::Result<ntcp_io::DeviceCounters> {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        }
+    }
+
+    /// Stamped answers its inner device's counter read as it is: the
+    /// counters, its error, or ntcp's default for a device without them.
+    #[cfg(feature = "dpdk")]
+    #[test]
+    fn stamped_reads_its_inner_devices_counters() {
+        let short = Stamped(Short {
+            device_reads: Default::default(),
+        });
+        assert_eq!(
+            short.device_counters().ok(),
+            Some(ntcp_io::DeviceCounters {
+                rx_nombuf: 5,
+                rx_missed: 7,
+                tx_nombuf: 9,
+            })
+        );
+        assert_eq!(short.0.device_reads.get(), 1);
+        let e = Stamped(Unreadable).device_counters().unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EIO));
+        let device = || Device {
+            completion: TxCompletion::Synchronous,
+            completed: 0,
+            staged: 0,
+        };
+        assert_eq!(
+            format!("{:?}", Stamped(device()).device_counters()),
+            format!("{:?}", device().device_counters())
+        );
+    }
+
     /// A queue that ran short of buffers: its port's device counters, read
     /// under a count, and its own transmit shortages.
     struct Short {
@@ -814,13 +857,13 @@ mod tests {
         fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> {
             Ok(TxOutcome::Submitted)
         }
-        fn device_counters(&self) -> ntcp_io::DeviceCounters {
+        fn device_counters(&self) -> io::Result<ntcp_io::DeviceCounters> {
             self.device_reads.set(self.device_reads.get() + 1);
-            ntcp_io::DeviceCounters {
+            Ok(ntcp_io::DeviceCounters {
                 rx_nombuf: 5,
                 rx_missed: 7,
                 tx_nombuf: 9,
-            }
+            })
         }
     }
 
@@ -834,8 +877,8 @@ mod tests {
     }
 
     /// stack_counters reads no device counter: the port's shortages are 0,
-    /// the queue's own transmit shortages its backend's; counters reads the
-    /// device's, once.
+    /// the queue's own transmit shortages its backend's; ntcp's
+    /// Network::counters reads the device's, once.
     #[test]
     fn stack_counters_keep_the_queues_tx_nombuf_and_leave_the_ports_shortages() {
         let config = ntcp_native::NetworkConfig::new("198.18.0.1".parse().unwrap(), 1500);
@@ -849,7 +892,10 @@ mod tests {
             (0, 0, 9)
         );
         assert_eq!(net.backend().device_reads.get(), 0);
-        let all = Engine::counters(&net);
+        let all = match Network::counters(&net) {
+            Ok(all) => all,
+            Err(e) => panic!("Short's device counters: {e}"),
+        };
         assert_eq!((all.rx_nombuf, all.rx_missed, all.tx_nombuf), (5, 7, 9));
         assert_eq!(net.backend().device_reads.get(), 1);
         // The rest is the same reading.

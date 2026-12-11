@@ -3587,6 +3587,13 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         assert_eq!(ntcp_mux_sync(), 0);
         let counters = settled(path_ref, OWNERS);
         let count = |owner: usize, name: &str| counters[owner][name].as_u64().unwrap();
+        // A snapshot on the loopback link reads no port either.
+        for owner in 0..OWNERS {
+            for name in ["rx_nombuf", "rx_missed"] {
+                assert_eq!(counters[owner].get(name), None, "{owner} {name}");
+            }
+            assert_eq!(count(owner, "tx_nombuf"), 0, "{owner}");
+        }
         let handed = count(0, "handed_off");
         let received: u64 = (1..OWNERS).map(|o| count(o, "handoffs_received")).sum();
         assert!(handed > 0, "{counters:?}");
@@ -3672,10 +3679,13 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
     let counter = |m: &serde_json::Value, name: &str| m["counters"][name].as_u64().unwrap();
     for (owner, member) in members.iter().enumerate() {
         assert_eq!(member["state"], "finished", "{owner}");
-        // The loopback link has no packet buffers to run short of.
-        for name in ["rx_nombuf", "rx_missed", "tx_nombuf"] {
-            assert_eq!(counter(member, name), 0, "{owner} {name}");
+        // The loopback link has no port: its device counters are unread,
+        // left out rather than 0 (no device read, no error), and no queue
+        // pool to run short of.
+        for name in ["rx_nombuf", "rx_missed", "device_counters_error"] {
+            assert_eq!(member["counters"].get(name), None, "{owner} {name}");
         }
+        assert_eq!(counter(member, "tx_nombuf"), 0, "{owner}");
         assert_eq!(member["max_buffer_bytes"].as_u64(), Some(budget), "{owner}");
         // Each owner, the peer too, has ntcp's cap, which admits its own
         // connections.

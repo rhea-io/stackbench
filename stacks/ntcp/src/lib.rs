@@ -2183,7 +2183,7 @@ mod tests {
         )
         .unwrap();
         let named = |net: &dyn Engine| {
-            let value = status::counters(&net.counters(), &net.icmp_counters());
+            let value = status::counters(&net.stack_counters(), &net.icmp_counters());
             [
                 "icmp_echo_replies",
                 "icmp_errors",
@@ -2389,9 +2389,9 @@ mod tests {
             // by memory.
             while sent < data.len() {
                 let offered = &data[sent..data.len().min(sent + 65536)];
-                let throttled = server.counters().memory_throttled_writes;
+                let throttled = server.stack_counters().memory_throttled_writes;
                 let result = server.write(accepted, &[offered]);
-                let by_memory = server.counters().memory_throttled_writes > throttled;
+                let by_memory = server.stack_counters().memory_throttled_writes > throttled;
                 match result {
                     Ok(n) => {
                         let n = n as usize;
@@ -2909,9 +2909,6 @@ mod tests {
         fn wait_fd(&self) -> Option<std::os::fd::RawFd> {
             self.net.wait_fd()
         }
-        fn counters(&self) -> ntcp_native::Counters {
-            self.net.counters()
-        }
         fn stack_counters(&self) -> ntcp_native::Counters {
             self.net.stack_counters()
         }
@@ -3131,9 +3128,6 @@ mod tests {
         fn wait_fd(&self) -> Option<std::os::fd::RawFd> {
             Engine::wait_fd(&self.net)
         }
-        fn counters(&self) -> ntcp_native::Counters {
-            Engine::counters(&self.net)
-        }
         fn stack_counters(&self) -> ntcp_native::Counters {
             Engine::stack_counters(&self.net)
         }
@@ -3271,11 +3265,14 @@ mod tests {
         let (client, accepted) = relay.connect(listener, 7000);
         // A PDU as SPDK writes it: a header and its data, one writev.
         let (header, data) = ([1u8; 24], [2u8; 4096]);
-        let (out, drives) = (relay.server.counters().out_segments, relay.server.shim());
+        let (out, drives) = (
+            relay.server.stack_counters().out_segments,
+            relay.server.shim(),
+        );
         assert_eq!(relay.server.write(accepted, &[&header, &data]), Ok(4120));
         // The write's push sent the three segments of the PDU at once (no
         // segmentation offload here), without a drive.
-        assert_eq!(relay.server.counters().out_segments - out, 3);
+        assert_eq!(relay.server.stack_counters().out_segments - out, 3);
         let shim = relay.server.shim();
         assert_eq!(
             (shim.drives_flush, shim.drives_service),
@@ -3733,7 +3730,6 @@ mod tests {
         uncounted!(ref is_stopped() -> bool);
         uncounted!(ref failure() -> Option<String>);
         uncounted!(ref wait_fd() -> Option<std::os::fd::RawFd>);
-        uncounted!(ref counters() -> ntcp_native::Counters);
         uncounted!(ref stack_counters() -> ntcp_native::Counters);
         uncounted!(ref icmp_counters() -> ntcp_native::IcmpOutputCounters);
         uncounted!(mut set_wake_fd(fd: std::os::fd::OwnedFd) -> ntcp_native::Result<()>);
@@ -4965,10 +4961,10 @@ mod tests {
         // Linux takes it: since ntcp 239fc292 (n0bw stage 1) a receive size
         // is a limit, which allocates nothing (received data is charged
         // frame by frame while it is held), so nothing is refused.
-        let charged = server.counters().buffer_bytes;
+        let charged = server.stack_counters().buffer_bytes;
         assert_eq!(server.set_buffer(accepted, Receive, Ok(16 << 20)), Ok(0));
         assert_eq!(server.buffer_of(accepted, Receive), Ok(32 << 20));
-        assert_eq!(server.counters().buffer_bytes, charged);
+        assert_eq!(server.stack_counters().buffer_bytes, charged);
         let shim = server.shim();
         assert_eq!((shim.buffer_refusals, shim.receive_locks), (0, 1));
         // A smaller size afterwards is taken too, the lock counted once.

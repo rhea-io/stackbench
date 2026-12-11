@@ -1486,8 +1486,8 @@ impl Owner {
     }
 
     #[cfg(test)]
-    pub fn counters(&self) -> ntcp_native::Counters {
-        self.net.counters()
+    pub fn stack_counters(&self) -> ntcp_native::Counters {
+        self.net.stack_counters()
     }
 
     pub fn take_counters(&self) -> serde_json::Value {
@@ -1801,7 +1801,7 @@ impl Owner {
         // (DriveReport::events_pending, the state of its queues, so the last
         // drive's tells the earlier drives' events too): with nothing pending
         // a drain made before any other call on the Network hands out
-        // nothing. Between the drives and here only a snapshot answer's counters() (a read) runs,
+        // nothing. Between the drives and here only a snapshot answer's stack_counters() (a read) runs,
         // and the probe: the residence diagnostic drains timestamps, which can
         // queue events, so with a probe the drain always runs. A drive that
         // failed reports nothing: its events (NetworkStopped among them) are
@@ -3463,10 +3463,8 @@ mod tests {
         deadline: Option<u64>,
         deadline_asks: u64,
         poll_window: Option<ntcp_io::RxPollWindow>,
-        /// What stack_counters tells, and how often counters (with the
-        /// device's) was asked.
+        /// What stack_counters tells.
         stack_counters: Counters,
-        counters_asks: u64,
         /// Frames queued on the RX ring, which full drives take, up to
         /// their budget each, once `arrivals` ran out.
         ring: usize,
@@ -3633,10 +3631,6 @@ mod tests {
         fn take_rx_poll_window(&self) -> Option<ntcp_io::RxPollWindow> {
             self.drives.borrow_mut().poll_window.take()
         }
-        fn counters(&self) -> Counters {
-            self.drives.borrow_mut().counters_asks += 1;
-            Counters::default()
-        }
         fn stack_counters(&self) -> Counters {
             self.drives.borrow().stack_counters
         }
@@ -3778,9 +3772,13 @@ mod tests {
     fn snapshot_tokens_close_rx_poll_windows() {
         let (mut owner, drives) = busy(1, &[]);
         let path = std::env::temp_dir().join(format!("ntcp-rx-window-{}.json", std::process::id()));
-        let (status, mut writer) =
-            status::Status::unstarted(path.clone(), Default::default(), &[Ipv4Addr::LOCALHOST])
-                .unwrap();
+        let (status, mut writer) = status::Status::unstarted(
+            path.clone(),
+            Default::default(),
+            &[Ipv4Addr::LOCALHOST],
+            None,
+        )
+        .unwrap();
         let request = status.request_path();
         owner.answerer = Some(status.answerer(0).unwrap());
         let window = |gap, full| ntcp_io::RxPollWindow {
@@ -3823,19 +3821,23 @@ mod tests {
             ..Counters::default()
         };
         let path = std::env::temp_dir().join(format!("ntcp-device-{}.json", std::process::id()));
-        let (status, mut writer) =
-            status::Status::unstarted(path.clone(), Default::default(), &[Ipv4Addr::LOCALHOST])
-                .unwrap();
         let reads = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let counted = reads.clone();
-        writer.device = Some(Box::new(move || {
+        let device: status::DeviceReader = Box::new(move || {
             let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            ntcp_io::DeviceCounters {
+            Ok(ntcp_io::DeviceCounters {
                 rx_nombuf: 5 * n,
                 rx_missed: 7 * n,
                 tx_nombuf: 99,
-            }
-        }));
+            })
+        });
+        let (status, mut writer) = status::Status::unstarted(
+            path.clone(),
+            Default::default(),
+            &[Ipv4Addr::LOCALHOST],
+            Some(device),
+        )
+        .unwrap();
         let request = status.request_path();
         owner.answerer = Some(status.answerer(0).unwrap());
         for (token, n) in [("start", 1), ("end", 2)] {
@@ -3855,7 +3857,6 @@ mod tests {
             );
             assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), n);
         }
-        assert_eq!(drives.borrow().counters_asks, 0);
         std::fs::remove_file(request).unwrap();
         std::fs::remove_file(path).unwrap();
     }
@@ -4046,9 +4047,13 @@ mod tests {
     fn every_service_after_the_first_counts_a_poll_gap_and_each_answer_reads_its_max() {
         let (mut owner, _drives) = busy(1, &[]);
         let path = std::env::temp_dir().join(format!("ntcp-poll-gap-{}.json", std::process::id()));
-        let (status, mut writer) =
-            status::Status::unstarted(path.clone(), Default::default(), &[Ipv4Addr::LOCALHOST])
-                .unwrap();
+        let (status, mut writer) = status::Status::unstarted(
+            path.clone(),
+            Default::default(),
+            &[Ipv4Addr::LOCALHOST],
+            None,
+        )
+        .unwrap();
         let request = status.request_path();
         owner.answerer = Some(status.answerer(0).unwrap());
         let snapshot = |token: &str| {

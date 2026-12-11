@@ -375,13 +375,17 @@
 //! with no receive buffer posted (DPDK imissed), are the port's, the same
 //! in every owner read at the same moment, never to be summed; "tx_nombuf"
 //! is the owner's own transmit attempts that found its queue's pool empty
-//! (also in "backend_backpressure"). All three only grow, 0 on the loopback
-//! link. An owner's final ones are read when it finishes, the port's two
-//! there a DPDK port's statistics call. A snapshot's tx_nombuf is read with
-//! the owner's counters (its queue's memory alone); its rx_nombuf and
-//! rx_missed by the status writer, once per write of the snapshot's answers
-//! (ntcp's Port::device_counters), the same in every owner the write holds,
-//! so no owner makes that call.
+//! (also in "backend_backpressure"). All three only grow; tx_nombuf is 0 on
+//! the loopback link. The owner's counters are the stack's
+//! (Network::stack_counters, its queue's memory alone), never a device
+//! read: rx_nombuf and rx_missed are read from the port (ntcp's
+//! Port::device_counters, a DPDK port's statistics call) once per write of a
+//! snapshot's answers by the status writer, the same in every owner the
+//! write holds, and once at each owner's finish. Without a port (the
+//! loopback link), or with one that has no device counters
+//! (ErrorKind::Unsupported), they are left out, never 0. A snapshot's read
+//! that failed fails the snapshot (the writer aborts the process); a finish's
+//! leaves them out and puts its error in "device_counters_error".
 //!
 //! The optional DPDK `rx-poll-window` build adds queue-local `rx_full_bursts`
 //! (cumulative, including a full first poll) and `rx_max_poll_gap_ns` to the
@@ -628,6 +632,10 @@ struct Shared {
     /// The eventfd an answer wakes the writer with.
     wake: OwnedFd,
     slots: Vec<Slot>,
+    /// The port's device counters, read once per write of snapshot
+    /// answers (Writer::flush) and once per owner's finish
+    /// (Status::finished); none without a port.
+    device: Option<DeviceReader>,
     #[cfg(test)]
     hooks: tests::Hooks,
 }
@@ -813,9 +821,11 @@ impl Drop for Status {
 }
 
 /// Close the queue diagnostic window only when publishing an owner snapshot or final status.
+/// The counters are the stack's (Engine::stack_counters): the port's
+/// rx_nombuf and rx_missed are Status::finished's to read.
 pub fn take_counters(net: &dyn crate::engine::Engine) -> Value {
     counters_value(
-        &net.counters(),
+        &net.stack_counters(),
         &net.icmp_counters(),
         net.take_rx_poll_window(),
         &FastPath::of(net),
@@ -971,8 +981,10 @@ pub fn counters(counters: &ntcp_native::Counters, icmp: &ntcp_native::IcmpOutput
         ledger_split_refusals,
         drops,
         drop_events_lost,
-        rx_nombuf,
-        rx_missed,
+        // The port's, which the owner's stack counters hold as 0: the
+        // status writer reads them (read_device), never written from here.
+        rx_nombuf: _,
+        rx_missed: _,
         tx_nombuf,
         autocorked,
         out_segments,
@@ -1034,8 +1046,6 @@ pub fn counters(counters: &ntcp_native::Counters, icmp: &ntcp_native::IcmpOutput
         "drop_events_lost": drop_events_lost,
     });
     // Beside json!'s: one macro of them all passes its recursion limit.
-    value["rx_nombuf"] = rx_nombuf.into();
-    value["rx_missed"] = rx_missed.into();
     value["tx_nombuf"] = tx_nombuf.into();
     value["autocorked"] = autocorked.into();
     value["out_segments"] = out_segments.into();
@@ -1378,8 +1388,7 @@ impl Status {
         housekeeping: &[usize],
         device: Option<DeviceReader>,
     ) -> io::Result<Self> {
-        let (mut status, mut writer) = Self::unstarted(path, header, addresses)?;
-        writer.device = device;
+        let (mut status, writer) = Self::unstarted(path, header, addresses, device)?;
         let (started, start) = std::sync::mpsc::channel();
         let cpus = housekeeping.to_vec();
         let stop = status.stop.try_clone()?;
@@ -1417,11 +1426,12 @@ impl Status {
         }
     }
 
-    /// The status, written, and its writer, not started.
+    /// The status, written, and its writer, not started; `device` as new's.
     pub(crate) fn unstarted(
         path: PathBuf,
         header: Map<String, Value>,
         addresses: &[Ipv4Addr],
+        device: Option<DeviceReader>,
     ) -> io::Result<(Self, Writer)> {
         let members = addresses
             .iter()
@@ -1466,6 +1476,7 @@ impl Status {
             late: AtomicBool::new(false),
             wake: eventfd()?,
             slots,
+            device,
             #[cfg(test)]
             hooks: Default::default(),
         });
@@ -1478,7 +1489,6 @@ impl Status {
             deadline: None,
             spare: Raw::new(),
             dropped: 0,
-            device: None,
             shared: Arc::clone(&shared),
         };
         let status = Self {
@@ -1546,11 +1556,29 @@ impl Status {
         suffixed(&self.shared.path, ".snapshot")
     }
 
+    /// Record `owner`'s finish with its final counts, the port's rx_nombuf
+    /// and rx_missed read into its counters here. A port with no device
+    /// counters (Unsupported) leaves them out, told at INFO; a read that
+    /// failed leaves them out too and puts its error in
+    /// "device_counters_error", told at ERROR. Neither fails the finish.
     pub fn finished(
         &self,
         owner: usize,
-        (counters, refusals, shim, poll_gap): (Value, Value, Value, Value),
+        (mut counters, refusals, shim, poll_gap): (Value, Value, Value, Value),
     ) -> io::Result<()> {
+        if let Some(read) = &self.shared.device {
+            match read_device(read) {
+                Ok(Some(device)) => put_device(&mut counters, &device),
+                Ok(None) => eprintln!("ntcp_mux: INFO: owner {owner}: device counters unread"),
+                Err(e) => {
+                    eprintln!(
+                        "ntcp_mux: ERROR: owner {owner}: device counters: {e} \
+                         (in its status, without rx_nombuf and rx_missed)"
+                    );
+                    counters["device_counters_error"] = e.to_string().into();
+                }
+            }
+        }
         self.shared.update(|s| {
             s.sync_fast_path_active(owner, &counters);
             let member = &mut s.members[owner];
@@ -1866,14 +1894,29 @@ pub(crate) struct Writer {
     /// The answers collected that named a request older than the tokens
     /// kept, dropped unwritten.
     dropped: u64,
-    /// The port's device counters, read once per write of answers for
-    /// their rx_nombuf and rx_missed; none without a port.
-    pub(crate) device: Option<DeviceReader>,
 }
 
-/// The status writer's read of the port's device counters (ntcp's
-/// Port::device_counters), off the owners.
-pub type DeviceReader = Box<dyn FnMut() -> ntcp_io::DeviceCounters + Send>;
+/// The status's read of the port's device counters (ntcp's
+/// Port::device_counters), off the owners' drives.
+pub type DeviceReader = Box<dyn Fn() -> io::Result<ntcp_io::DeviceCounters> + Send + Sync>;
+
+/// The port's device counters read with `read`: None for a port without
+/// them (ErrorKind::Unsupported), which the status leaves out rather than
+/// telling 0; any other error the read's.
+fn read_device(read: &DeviceReader) -> io::Result<Option<ntcp_io::DeviceCounters>> {
+    match read() {
+        Ok(device) => Ok(Some(device)),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The port's shortages of `device` in an owner's "counters"; its own
+/// tx_nombuf stays the owner's (Backend::tx_nombuf).
+fn put_device(counters: &mut Value, device: &ntcp_io::DeviceCounters) {
+    counters["rx_nombuf"] = device.rx_nombuf.into();
+    counters["rx_missed"] = device.rx_missed.into();
+}
 
 impl Writer {
     /// Look at the request file (RequestWatch::look) at `now`: a token not
@@ -1980,11 +2023,16 @@ impl Writer {
         if !answered && !waited {
             return Ok(false);
         }
-        if let Some(read) = &mut self.device {
-            let device = read();
-            for (_, _, [counters, ..]) in &mut self.pending {
-                counters["rx_nombuf"] = device.rx_nombuf.into();
-                counters["rx_missed"] = device.rx_missed.into();
+        // A port without device counters leaves them out of the answers; a
+        // read that failed fails the snapshot, and the writer with it (fail).
+        if let Some(read) = &self.shared.device {
+            let device = read_device(read).map_err(|e| {
+                io::Error::new(e.kind(), format!("read the port's device counters: {e}"))
+            })?;
+            if let Some(device) = device {
+                for (_, _, [counters, ..]) in &mut self.pending {
+                    put_device(counters, &device);
+                }
             }
         }
         let (version, value) = {
@@ -2320,8 +2368,6 @@ mod tests {
             ("tcp_checksum_errors", json!(19)),
             ("ip_header_errors", json!(20)),
             ("drop_events_lost", json!(21)),
-            ("rx_nombuf", json!(22)),
-            ("rx_missed", json!(23)),
             ("tx_nombuf", json!(24)),
             ("autocorked", json!(25)),
             ("out_segments", json!(26)),
@@ -2343,6 +2389,11 @@ mod tests {
             ("icmp_rate_limited_host", json!(42)),
         ] {
             assert_eq!(third["members"][1]["counters"][name], value, "{name}");
+        }
+        // The port's shortages are a device read's (read_device), never
+        // the owner's counters', though these held 22 and 23.
+        for name in ["rx_nombuf", "rx_missed"] {
+            assert_eq!(third["members"][1]["counters"].get(name), None, "{name}");
         }
         // Every reason under its name, each reason once.
         let named = third["members"][1]["counters"]["drops"]
@@ -2456,7 +2507,7 @@ mod tests {
         ));
         let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
         let (status, mut writer) =
-            Status::unstarted(path.clone(), Map::new(), &[address, address]).unwrap();
+            Status::unstarted(path.clone(), Map::new(), &[address, address], None).unwrap();
         let request = status.request_path();
         assert_eq!(
             request,
@@ -2539,7 +2590,8 @@ mod tests {
         };
         // Truncated (made empty) and held open, not written yet.
         let mut writing = std::fs::File::create(&request).unwrap();
-        let (status, mut writer) = Status::unstarted(path.clone(), Map::new(), &[address]).unwrap();
+        let (status, mut writer) =
+            Status::unstarted(path.clone(), Map::new(), &[address], None).unwrap();
         let mut answerer = status.answerer(0).unwrap();
         // The first look reads it empty: nothing requested.
         round(&mut writer, &mut answerer, take);
@@ -2596,7 +2648,8 @@ mod tests {
         let take = |_: &mut Raw| {};
         // A request made before the watch: the first look reads it.
         std::fs::write(&request, "early").unwrap();
-        let (status, mut writer) = Status::unstarted(path.clone(), Map::new(), &[address]).unwrap();
+        let (status, mut writer) =
+            Status::unstarted(path.clone(), Map::new(), &[address], None).unwrap();
         let mut answerer = status.answerer(0).unwrap();
         round(&mut writer, &mut answerer, take);
         assert_eq!((token(&path), writer.watch.reads), (json!("early"), 1));
@@ -2761,7 +2814,8 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("ntcp-mux-status-slot-{}.json", std::process::id()));
         let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
-        let (status, mut writer) = Status::unstarted(path.clone(), Map::new(), &[address]).unwrap();
+        let (status, mut writer) =
+            Status::unstarted(path.clone(), Map::new(), &[address], None).unwrap();
         let mut answerer = status.answerer(0).unwrap();
         std::fs::write(status.request_path(), "one").unwrap();
         writer.step(true, 0).unwrap();
@@ -2797,7 +2851,7 @@ mod tests {
         let read =
             || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
         let (status, mut writer) =
-            Status::unstarted(path.clone(), Map::new(), &[address, address]).unwrap();
+            Status::unstarted(path.clone(), Map::new(), &[address, address], None).unwrap();
         let (mut first, mut second) = (status.answerer(0).unwrap(), status.answerer(1).unwrap());
         run(&status, 0);
         run(&status, 1);
@@ -2880,7 +2934,8 @@ mod tests {
                 .collect()
         };
         let (status, mut writer) =
-            Status::unstarted(path.clone(), Map::new(), &[address, address, address]).unwrap();
+            Status::unstarted(path.clone(), Map::new(), &[address, address, address], None)
+                .unwrap();
         let writes = || status.shared.hooks.wait(|_| true).writes;
         let mut answerers: Vec<Answerer> = (0..3).map(|i| status.answerer(i).unwrap()).collect();
         for owner in 0..3 {
@@ -2958,18 +3013,23 @@ mod tests {
             let counters = &read()["members"][owner]["snapshot"]["counters"];
             ["rx_nombuf", "rx_missed", "tx_nombuf"].map(|name| counters[name].clone())
         };
-        let (status, mut writer) =
-            Status::unstarted(path.clone(), Map::new(), &[address, address, address]).unwrap();
         let reads = Arc::new(AtomicU64::new(0));
         let counted = Arc::clone(&reads);
-        writer.device = Some(Box::new(move || {
+        let device: DeviceReader = Box::new(move || {
             let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
-            ntcp_io::DeviceCounters {
+            Ok(ntcp_io::DeviceCounters {
                 rx_nombuf: 100 * n,
                 rx_missed: 1000 * n,
                 tx_nombuf: 7,
-            }
-        }));
+            })
+        });
+        let (status, mut writer) = Status::unstarted(
+            path.clone(),
+            Map::new(),
+            &[address, address, address],
+            Some(device),
+        )
+        .unwrap();
         let mut answerers: Vec<Answerer> = (0..3).map(|i| status.answerer(i).unwrap()).collect();
         for owner in 0..3 {
             run(&status, owner);
@@ -3008,6 +3068,138 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// A status of one running owner whose port's device counters `device`
+    /// reads, at `path`: the status, its writer and the owner's answerer.
+    fn with_device(path: &Path, device: DeviceReader) -> (Status, Writer, Answerer) {
+        let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let (status, writer) =
+            Status::unstarted(path.to_owned(), Map::new(), &[address], Some(device)).unwrap();
+        let answerer = status.answerer(0).unwrap();
+        run(&status, 0);
+        (status, writer, answerer)
+    }
+
+    /// Request `token` and answer it with an owner's tx_nombuf of 3: what
+    /// the writer's step then returns.
+    fn snapshot(status: &Status, writer: &mut Writer, answerer: &mut Answerer) -> io::Result<bool> {
+        std::fs::write(status.request_path(), "t").unwrap();
+        assert!(!writer.step(true, 0).unwrap());
+        let seq = answerer.due().unwrap();
+        assert!(answerer.answer(seq, |raw| raw.counters.tx_nombuf = 3));
+        writer.step(false, 0)
+    }
+
+    /// The final counts of owner 0, its counters holding tx_nombuf 3.
+    fn finish(status: &Status) -> io::Result<()> {
+        let counters = json!({"tx_nombuf": 3});
+        status.finished(0, (counters, Value::Null, Value::Null, Value::Null))
+    }
+
+    fn status_at(path: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// An owner's finish reads the port's device counters into its final
+    /// counters, its own tx_nombuf kept.
+    #[test]
+    fn a_finish_reads_the_ports_shortages_into_the_final_counters() {
+        let path = std::env::temp_dir().join(format!(
+            "ntcp-mux-status-finish-device-{}.json",
+            std::process::id()
+        ));
+        let (status, _writer, _answerer) = with_device(
+            &path,
+            Box::new(|| {
+                Ok(ntcp_io::DeviceCounters {
+                    rx_nombuf: 5,
+                    rx_missed: 7,
+                    tx_nombuf: 99,
+                })
+            }),
+        );
+        finish(&status).unwrap();
+        let member = &status_at(&path)["members"][0];
+        assert_eq!(member["state"], "finished");
+        assert_eq!(
+            member["counters"],
+            json!({"tx_nombuf": 3, "rx_nombuf": 5, "rx_missed": 7})
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A port without device counters (ErrorKind::Unsupported, ntcp's
+    /// PacketIo default) leaves rx_nombuf and rx_missed out of a snapshot
+    /// and of the final counters, never 0, and fails neither.
+    #[test]
+    fn a_port_without_device_counters_leaves_them_out_and_fails_nothing() {
+        let path = std::env::temp_dir().join(format!(
+            "ntcp-mux-status-unsupported-{}.json",
+            std::process::id()
+        ));
+        let reads = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&reads);
+        let (status, mut writer, mut answerer) = with_device(
+            &path,
+            Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "no device counters",
+                ))
+            }),
+        );
+        assert!(snapshot(&status, &mut writer, &mut answerer).unwrap());
+        let counters = &status_at(&path)["members"][0]["snapshot"]["counters"];
+        assert_eq!(counters["tx_nombuf"], 3);
+        for name in ["rx_nombuf", "rx_missed", "device_counters_error"] {
+            assert_eq!(counters.get(name), None, "{name}: {counters}");
+        }
+        finish(&status).unwrap();
+        assert_eq!(
+            status_at(&path)["members"][0]["counters"],
+            json!({"tx_nombuf": 3})
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        std::fs::remove_file(status.request_path()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A device read that failed fails the snapshot: the writer's step
+    /// returns its error (Writer::run aborts the process on it) and writes
+    /// no answer. At a finish it is recorded in the final counters as
+    /// "device_counters_error", without rx_nombuf and rx_missed, and the
+    /// finish goes on: ntcp_mux_thread_fini returns what it would have.
+    #[test]
+    fn a_failed_device_read_fails_the_snapshot_and_is_recorded_at_the_finish() {
+        let path = std::env::temp_dir().join(format!(
+            "ntcp-mux-status-device-error-{}.json",
+            std::process::id()
+        ));
+        let (status, mut writer, mut answerer) = with_device(
+            &path,
+            Box::new(|| Err(io::Error::from_raw_os_error(libc::EIO))),
+        );
+        let e = snapshot(&status, &mut writer, &mut answerer).unwrap_err();
+        assert_eq!(e.raw_os_error(), None);
+        assert_eq!(e.kind(), io::Error::from_raw_os_error(libc::EIO).kind());
+        assert!(
+            e.to_string()
+                .starts_with("read the port's device counters: "),
+            "{e}"
+        );
+        assert_eq!(status_at(&path)["members"][0]["snapshot"], Value::Null);
+        finish(&status).unwrap();
+        let member = &status_at(&path)["members"][0];
+        assert_eq!(member["state"], "finished");
+        assert_eq!(
+            member["counters"],
+            json!({"tx_nombuf": 3,
+                   "device_counters_error": io::Error::from_raw_os_error(libc::EIO).to_string()})
+        );
+        std::fs::remove_file(status.request_path()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn an_answer_as_the_writer_stops_waiting_is_written_though_it_signalled_nothing() {
         let path = std::env::temp_dir().join(format!(
@@ -3018,7 +3210,7 @@ mod tests {
         let read =
             || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
         let (status, mut writer) =
-            Status::unstarted(path.clone(), Map::new(), &[address, address]).unwrap();
+            Status::unstarted(path.clone(), Map::new(), &[address, address], None).unwrap();
         let mut first = status.answerer(0).unwrap();
         run(&status, 0);
         run(&status, 1);
@@ -3404,11 +3596,8 @@ mod tests {
             fn wait_fd(&self) -> Option<std::os::fd::RawFd> {
                 None
             }
-            fn counters(&self) -> ntcp_native::Counters {
-                ntcp_native::Counters::default()
-            }
             fn stack_counters(&self) -> ntcp_native::Counters {
-                unimplemented!()
+                ntcp_native::Counters::default()
             }
             fn icmp_counters(&self) -> ntcp_native::IcmpOutputCounters {
                 ntcp_native::IcmpOutputCounters::default()
