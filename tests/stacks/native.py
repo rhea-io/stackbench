@@ -285,8 +285,8 @@ NTCP_SNAPSHOT_SECONDS = 5
 NTCP_MAX_CONNECTIONS = 1024
 # IX's flow table (its configuration's maximum_flow).
 IX_MAXIMUM_FLOW = 1024
-# The guest kernel's net.core.somaxconn (Linux's default since 5.4, which the guest leaves): Linux clamps
-# listen()'s backlog to it, and the ntcp shim compares listen()'s against it as Linux does.
+# The guest kernel's net.core.somaxconn: Linux clamps listen()'s backlog to it, and the ntcp shim compares
+# listen()'s against it as Linux does.
 SOMAXCONN = 4096
 # Where the guest's memory is read from at case start (ntcp_memory()).
 MEMINFO = "/proc/meminfo"
