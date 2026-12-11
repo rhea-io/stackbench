@@ -37,9 +37,11 @@ target_link_options(tas-dp PUBLIC
 
 set_target_properties(PkgConfig::DPDK PROPERTIES INTERFACE_LINK_OPTIONS "-Wl,--no-as-needed")
 
+if (PROFILING)
 target_compile_definitions(tas-dp PUBLIC
     PROFILING
 )
+endif()
 
 target_include_directories(tas-dp PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/include

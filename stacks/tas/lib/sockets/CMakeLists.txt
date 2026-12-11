@@ -22,11 +22,15 @@ target_link_options(tas_sockets PUBLIC
     ${SANITIZER_FLAGS}
 )
 
-target_compile_definitions(tas_sockets PUBLIC
-    PROFILING
-PRIVATE
+target_compile_definitions(tas_sockets PRIVATE
     TAS_EXPLICIT_API
 )
+
+if (PROFILING)
+target_compile_definitions(tas_sockets PUBLIC
+    PROFILING
+)
+endif()
 
 target_link_libraries(tas_sockets PRIVATE
     tas_utils

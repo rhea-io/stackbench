@@ -21,6 +21,8 @@ target_link_options(tas_utils PUBLIC
     ${SANITIZER_FLAGS}
 )
 
+if (PROFILING)
 target_compile_definitions(tas_utils PUBLIC
     UTILIZATION_TRACKING
 )
+endif()

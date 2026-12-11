@@ -28,7 +28,9 @@ target_link_libraries(tas PUBLIC
     rt
 )
 
+if (PROFILING)
 target_compile_definitions(tas PUBLIC
     UTILIZATION_TRACKING
     PROFILING
 )
+endif()
