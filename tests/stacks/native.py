@@ -911,9 +911,10 @@ def buffer_memory(status):
     dict(memory_bytes=, memory_source=, low=, pressure=, max=, batch_bytes=, floors={owner: floor}), an
     owner's floor None until it started. low, pressure and max are each owner's thresholds (where memory
     pressure ends and begins, and its cap), each owner publishing its charge to the group they share
-    batch_bytes at a time. memory_source "ntcp" (memory_bytes None, as configure() leaves it): ntcp's
-    defaults, the group's thresholds their sum over the owners present; "config": what Linux's
-    tcp_init_mem gives the configuration's memory_bytes, the group's and every owner's alike. An owner's
+    batch_bytes at a time. memory_source "ntcp" (memory_bytes None: the shim refuses a configuration
+    naming memory_bytes): ntcp's defaults, the group's thresholds their sum over the owners present;
+    "test": what Linux's tcp_init_mem gives a shim test's cap memory_bytes (ntcp_mux_init_sized), the
+    group's and every owner's alike. An owner's
     floor is ntcp's buffer_budget of its max_connections, what admits them at their open charge. Raises
     StackError for a status without them, as of a shim before c703dfa, or whose numbers do not hold
     together (low < pressure <= max, a batch, every owner's max_buffer_bytes the max, which holds that
@@ -921,11 +922,11 @@ def buffer_memory(status):
     require(all(key in status for key in ("memory_bytes", "memory_source", "buffer_memory")),
             "the ntcp status names no memory_bytes and buffer_memory (a shim before ntcp c703dfa)")
     size = lambda b: isinstance(b, int) and not isinstance(b, bool) and b >= 0
-    sized = status["memory_source"] == "config"
+    sized = status["memory_source"] == "test"
     require((sized and size(status["memory_bytes"]) and status["memory_bytes"] > 0)
             or (status["memory_source"] == "ntcp" and status["memory_bytes"] is None),
             f"the ntcp status's memory_bytes {status['memory_bytes']!r} ({status['memory_source']!r}) is neither "
-            "a configured size nor ntcp's default")
+            "a test's cap nor ntcp's default")
     group = status["buffer_memory"]
     require(isinstance(group, dict) and set(group) == {"low", "pressure", "max", "batch_bytes"}
             and all(size(b) for b in group.values()) and group["low"] < group["pressure"] <= group["max"]

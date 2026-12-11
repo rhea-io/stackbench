@@ -239,9 +239,10 @@ if residence:
     shim["residence"] = record
 # Keys sorted, as the shim's serde_json writes them.
 refusals = dict(eaddrnotavail=0, emfile=0, enomem=0)
-# The memory the shim sizes its owners' buffers from, its configuration's (or FAKE_MEMORY's), and tcp_init_mem's
-# thresholds of it (in 4 KiB pages: limit / 16, low 3/4 of it, max twice low); without one, ntcp's defaults.
-memory_bytes = int(os.environ.get("FAKE_MEMORY") or config.get("memory_bytes") or 0) or None
+# The memory the shim sizes its owners' buffers from, a test's cap (FAKE_MEMORY's; no configuration names one), and
+# tcp_init_mem's thresholds of it (in 4 KiB pages: limit / 16, low 3/4 of it, max twice low); without one, ntcp's
+# defaults.
+memory_bytes = int(os.environ.get("FAKE_MEMORY") or 0) or None
 if memory_bytes is None:
     group = dict(low=134_217_728, pressure=178_956_970, max=268_435_456, batch_bytes=1 << 20)
 else:
@@ -258,7 +259,7 @@ def write():
                   checksum_offload=dict(requested=True, rx=True, tx=False), mbufs_per_queue=16383, build=build,
                   timer_wheel=dict(preset="datacenter", tick_ns=1024, slots=64, levels=13, coverage_ns=63 << 46),
                   lcores=lcores, autocorking=autocorking, max_connections_per_owner=config["max_connections"],
-                  memory_bytes=memory_bytes, memory_source="ntcp" if memory_bytes is None else "config",
+                  memory_bytes=memory_bytes, memory_source="ntcp" if memory_bytes is None else "test",
                   buffer_memory=group,
                   socket_buffers=socket_buffers, members=members)
     if flush:

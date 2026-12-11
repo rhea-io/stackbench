@@ -809,8 +809,8 @@ class StatusFileTest(unittest.TestCase):
         with self.assertRaisesRegex(stacks.StackError, r"ntcp owner 0: the counter snapshot has no "
                                                        r"\['memory_throttled_writes', 'memory_pressures'\]"):
             native.status_problems(old, TOKEN)
-        # a shim that sized its buffer memory from a memory_bytes the configuration does not name
-        sized = dict(ntcp_status(finished()), memory_bytes=1 << 30, memory_source="config")
+        # a shim that sized its buffer memory from a test's cap, which the configuration cannot name
+        sized = dict(ntcp_status(finished()), memory_bytes=1 << 30, memory_source="test")
         self.assertEqual(native.status_problems(sized, TOKEN),
                          [f"ntcp's status names memory_bytes {1 << 30}, the configuration none (ntcp's default "
                           "buffer memory)"])
@@ -892,9 +892,11 @@ class StatusFileTest(unittest.TestCase):
         del old["buffer_memory"]
         with self.assertRaisesRegex(stacks.StackError, "the ntcp status names no memory_bytes and buffer_memory"):
             native.buffer_memory(old)
-        for memory, source in ((0, "config"), (True, "config"), (None, "config"), (1 << 30, "ntcp"), (None, "guess")):
+        # "config" is retired: no configuration sizes the buffer memory
+        for memory, source in ((0, "test"), (True, "test"), (None, "test"), (1 << 30, "ntcp"), (None, "guess"),
+                               (1 << 30, "config")):
             with self.subTest(memory=memory, source=source), \
-                    self.assertRaisesRegex(stacks.StackError, "memory_bytes .* is neither a configured size"):
+                    self.assertRaisesRegex(stacks.StackError, "memory_bytes .* is neither a test's cap"):
                 native.buffer_memory(dict(ntcp_status({}), memory_bytes=memory, memory_source=source))
         for change in (dict(low=BUFFER_MEMORY["pressure"]), dict(pressure=BUFFER_MEMORY["max"] + 1),
                        dict(batch_bytes=0), dict(max=True), dict(batch_bytes=None)):
@@ -914,8 +916,8 @@ class StatusFileTest(unittest.TestCase):
             with self.subTest(member=member), \
                     self.assertRaisesRegex(stacks.StackError, "ntcp owner 0: buffer_floor .* do not hold together"):
                 native.buffer_memory(ntcp_status(dict(dict(buffer_floor=fits), **member), dict(buffer_floor=fits)))
-        # sized from memory_bytes: the owners share one cap, which holds every owner's floor
-        sized = lambda *members: dict(ntcp_status(*members), memory_bytes=1 << 30, memory_source="config")
+        # sized from a test's cap: the owners share one cap, which holds every owner's floor
+        sized = lambda *members: dict(ntcp_status(*members), memory_bytes=1 << 30, memory_source="test")
         half = BUFFER_MEMORY["max"] // 2
         self.assertEqual(native.buffer_memory(sized(dict(buffer_floor=half), dict(buffer_floor=half)))["floors"],
                          {"0": half, "1": half})
