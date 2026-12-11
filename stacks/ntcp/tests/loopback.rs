@@ -3635,13 +3635,17 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
     assert_eq!(end["timer_wheel"]["coverage_ns"], 63u64 << 46);
     let members = end["members"].as_array().unwrap();
     assert_eq!(members.len(), OWNERS + 1);
-    assert_eq!(end["memory_source"], "host");
-    let memory = end["memory_bytes"].as_u64().unwrap() as usize;
-    assert!(memory > 0);
-    let (low, pressure, max) = ntcp_native::NetworkConfig::memory_cap_for(memory);
+    // No "memory_bytes": each owner keeps ntcp's default thresholds, the
+    // group summing them.
+    assert_eq!(
+        (&end["memory_bytes"], &end["memory_source"]),
+        (&serde_json::Value::Null, &serde_json::json!("ntcp"))
+    );
+    let max: u64 = 256 << 20;
     assert_eq!(
         end["buffer_memory"],
-        serde_json::json!({"low": low, "pressure": pressure, "max": max, "batch_bytes": 1 << 20})
+        serde_json::json!({"low": 134_217_728, "pressure": 178_956_970, "max": max,
+                           "batch_bytes": 1 << 20})
     );
     // The loopback link segments nothing: every owner's budget is the same.
     let budget = members[0]["max_buffer_bytes"].as_u64().unwrap();
@@ -3654,11 +3658,11 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
             assert_eq!(counter(member, name), 0, "{owner} {name}");
         }
         assert_eq!(member["max_buffer_bytes"].as_u64(), Some(budget), "{owner}");
-        // The owners share the host's memory (none was configured), the peer
-        // as a group of its own; each owner's floor admits its connections.
-        assert_eq!(budget, max as u64, "{owner}");
+        // Each owner, the peer too, has ntcp's cap, which admits its own
+        // connections.
+        assert_eq!(budget, max, "{owner}");
         let floor = member["buffer_floor"].as_u64().unwrap();
-        assert!(0 < floor && floor * OWNERS as u64 <= budget, "{owner}");
+        assert!(0 < floor && floor <= budget, "{owner}");
         assert_eq!(
             member["tcp_segmentation"],
             serde_json::Value::Null,

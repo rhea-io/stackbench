@@ -10,10 +10,10 @@
 //!  "mbufs_per_queue": 16383, "residence": false, "autocorking": true}
 //!
 //! "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
-//! required, "pci" and "memory_bytes" for dpdk ("pci" only for it), "peer"
+//! required, "pci" for (and only for) dpdk, "peer"
 //! for (and only for) loopback-pair; "devargs", "gateway", "cpus",
 //! "housekeeping_cpus", "eal_args", "status", "lcores", "rmem_max", "wmem_max", "mbufs_per_queue",
-//! "residence" and "autocorking" are optional, as is "memory_bytes" for loopback-pair. "residence" (default
+//! "residence", "autocorking" and "memory_bytes" are optional. "residence" (default
 //! false), a diagnostic of a build with the "dpdk" feature, has every owner
 //! record how long each request stays in it (residence.rs).
 //! The owners share "address": its TCP flows are divided among them by
@@ -40,10 +40,10 @@
 //! "" for none, as a PMD other than mlx5 (i40e, ixgbe) takes. No entry of
 //! "eal_args" may pick devices (-a, -b, --vdev, ...): EAL probes the "pci"
 //! device alone.
-//! "memory_bytes" is the memory the stack may use for TCP buffers, as the
-//! free buffer pages Linux's tcp_init_mem sizes tcp_mem from (lib.rs
-//! GroupMemory): a positive byte count; loopback-pair without it takes the
-//! host's physical memory.
+//! "memory_bytes", if given, is the memory the stack may use for TCP
+//! buffers, as the free buffer pages Linux's tcp_init_mem sizes tcp_mem
+//! from (lib.rs GroupMemory), a positive byte count: a test's small cap.
+//! Without it the owners keep ntcp's default buffer memory.
 //! "rmem_max" and "wmem_max", both or neither, are the net.core.rmem_max
 //! and wmem_max that SO_RCVBUF and SO_SNDBUF requests are clamped to
 //! (owner.rs SocketBuffers), 1 to INT_MAX as the sysctls; without them
@@ -117,7 +117,7 @@ pub struct Config {
     pub status: Option<PathBuf>,
     pub lcores: Lcores,
     /// The memory the owners' TCP buffers are sized from (lib.rs
-    /// GroupMemory); None (loopback-pair only): the host's.
+    /// GroupMemory); None: ntcp's default buffer memory.
     pub memory_bytes: Option<usize>,
     /// The configuration's (rmem_max, wmem_max); None: the kernel's.
     pub socket_buffer_max: Option<(u32, u32)>,
@@ -366,18 +366,15 @@ impl Config {
                 return Err("\"lcores\": \"owners\" needs \"cpus\", one per owner's lcore".into());
             }
         }
-        let memory_bytes = match (io, object.get("memory_bytes")) {
-            (_, Some(_)) => {
+        let memory_bytes = match object.get("memory_bytes") {
+            Some(_) => {
                 let bytes = unsigned(object, "memory_bytes")?;
                 match usize::try_from(bytes) {
                     Ok(bytes) if bytes > 0 => Some(bytes),
                     _ => return Err(format!("\"memory_bytes\" {bytes} is not a positive size")),
                 }
             }
-            (Io::Dpdk, None) => {
-                return Err("\"memory_bytes\" is required with \"io\": \"dpdk\"".into());
-            }
-            (Io::LoopbackPair, None) => None,
+            None => None,
         };
         let mbufs_per_queue = match (io, object.get("mbufs_per_queue")) {
             (_, None) => None,
@@ -502,6 +499,10 @@ mod tests {
         assert_eq!(config.status, Some(PathBuf::from("/run/s.json")));
         assert_eq!(config.lcores, Lcores::Main);
         assert_eq!(config.memory_bytes, Some(24 << 30));
+        // Without it, ntcp's default buffer memory.
+        let default =
+            Config::parse(&DPDK.replace("\"memory_bytes\": 25769803776", "\"lcores\": \"main\""));
+        assert_eq!(default.unwrap().memory_bytes, None);
         assert_eq!(config.socket_buffer_max, None);
         assert_eq!(config.address_of(1), config.address);
         let limited = Config::parse(&DPDK.replace(
@@ -771,10 +772,6 @@ mod tests {
             (
                 &DPDK.replace("\"cpus\": [3, 4],", "\"lcores\": \"owners\","),
                 "needs \"cpus\"",
-            ),
-            (
-                &DPDK.replace("\"memory_bytes\": 25769803776", "\"lcores\": \"main\""),
-                "\"memory_bytes\" is required with \"io\": \"dpdk\"",
             ),
             (
                 &DPDK.replace("25769803776", "0"),

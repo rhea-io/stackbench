@@ -19,7 +19,7 @@
 //!  "timer_wheel": {"preset": "datacenter", "tick_ns": 1024, "slots": 64,
 //!                  "levels": 13, "coverage_ns": N},
 //!  "max_connections_per_owner": 1024,
-//!  "memory_bytes": 25769803776, "memory_source": "config" | "host",
+//!  "memory_bytes": 25769803776 | null, "memory_source": "config" | "ntcp",
 //!  "buffer_memory": {"low": B, "pressure": B, "max": B, "batch_bytes": B},
 //!  "socket_buffers": {"rmem_max": 212992, "wmem_max": 212992,
 //!                     "source": "proc" | "config", "min_rcvbuf": 2304,
@@ -95,19 +95,22 @@
 //! somaxconn, 4096, so a negative one is the largest and 0 stays 0) and to
 //! the owner's max_connections. ntcp's listener holds up to backlog + 1
 //! half-open connections and backlog + 1 established ones not yet accepted.
-//! "memory_bytes" is the memory the owners' TCP buffers are sized from, the
-//! configuration's ("memory_source": "config") or, on loopback-pair without
-//! one, the host's physical memory ("host"). "buffer_memory" is the buffer
-//! memory the owners share as one group (lib.rs GroupMemory, as Linux's one
-//! tcp_mem): what ntcp's memory_cap_for, after Linux's tcp_init_mem, gives
-//! "memory_bytes", "low" and "pressure" (where memory pressure ends and
-//! begins) and "max" (the cap of the owners' charges together), and
-//! "batch_bytes", the charge each owner publishes to the group at a time.
-//! loopback-pair's peer is a group of its own with the same.
-//! "max_buffer_bytes" (the owner's tcp.max_buffer_bytes, the group's
+//! "memory_bytes" is the configuration's memory the owners' TCP buffers are
+//! sized from ("memory_source": "config"), null without one: the owners
+//! keep ntcp's default buffer memory ("ntcp"). "buffer_memory" is each
+//! owner's thresholds (lib.rs GroupMemory): "low" and "pressure" (where
+//! memory pressure ends and begins) and "max" (the owner's cap), ntcp's
+//! defaults or what ntcp's memory_cap_for, after Linux's tcp_init_mem,
+//! gives "memory_bytes", and "batch_bytes", the charge each owner publishes
+//! to the group the owners share at a time. That group has the same
+//! thresholds when "memory_bytes" sized them, else (ntcp's default) their
+//! sum over the owners present. loopback-pair's peer is a group of its own
+//! with the same.
+//! "max_buffer_bytes" (the owner's tcp.max_buffer_bytes, "buffer_memory"'s
 //! "max"), "buffer_floor" (ntcp's buffer_budget of the owner's
 //! max_connections on its backend, which admits them at their open charge
-//! and leaves no room to write: "max" holds it for every owner), "buffers"
+//! and leaves no room to write: "max" holds it for every owner of a sized
+//! group, its own of a summed one), "buffers"
 //! (the buffer sizes in bytes the owner's Network was built with, ntcp's
 //! tcp.buffers(), Linux's tcp_wmem and tcp_rmem: each connection's send
 //! limit and receive window open at "initial", autotuning grows a "tuned"

@@ -301,49 +301,6 @@ struct Built {
     rx_frame_budget: Option<usize>,
 }
 
-/// The memory the owners' TCP buffers are sized from: the configuration's
-/// "memory_bytes" ("config"), or on loopback-pair without it the host's
-/// physical memory ("host").
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Memory {
-    bytes: usize,
-    source: &'static str,
-}
-
-impl Memory {
-    fn of(config: &Config) -> Result<Self, (i32, String)> {
-        if let Some(bytes) = config.memory_bytes {
-            return Ok(Self {
-                bytes,
-                source: "config",
-            });
-        }
-        assert_eq!(config.io, Io::LoopbackPair, "dpdk requires memory_bytes");
-        // SAFETY: sysconf reads system values only.
-        let (pages, page) = unsafe {
-            (
-                libc::sysconf(libc::_SC_PHYS_PAGES),
-                libc::sysconf(libc::_SC_PAGESIZE),
-            )
-        };
-        let bytes = usize::try_from(pages)
-            .ok()
-            .zip(usize::try_from(page).ok())
-            .and_then(|(pages, page)| pages.checked_mul(page))
-            .filter(|&bytes| bytes > 0)
-            .ok_or_else(|| {
-                (
-                    libc::EINVAL,
-                    format!("the host's memory is unknown: {pages} pages of {page} bytes"),
-                )
-            })?;
-        Ok(Self {
-            bytes,
-            source: "host",
-        })
-    }
-}
-
 /// net.core.rmem_max and wmem_max: the configuration's ("config"), else
 /// the kernel's, read from /proc/sys/net/core at ntcp_mux_init ("proc"),
 /// so that SO_RCVBUF and SO_SNDBUF clamp a request as the Linux sockets of
@@ -406,33 +363,69 @@ fn sysctl(path: &Path) -> Result<u32, (i32, String)> {
         })
 }
 
-/// The buffer memory the owners share, as Linux keeps one tcp_mem for every
-/// CPU: the thresholds ntcp's NetworkConfig::memory_cap_for (tcp_init_mem)
-/// gives the memory the stack may use, "low" and "pressure" (where memory
-/// pressure ends and begins) and "max" (the cap), for the owners' charges
-/// together (SharedFlowLimits::buffer_memory), each owner publishing its
-/// charge in "batch" bytes (SharedFlowLimits::memory_batch_bytes, Linux's
-/// net.core.mem_pcpu_rsv), so that one owner's view of the others' lags by at
-/// most a batch each. loopback-pair's peer, a group of its own, has the same.
+/// The owners' buffer memory. Without "memory_bytes", ntcp's default:
+/// each owner's Network keeps NetworkConfig::new's thresholds,
+/// EndpointConfig's 256 MiB cap with memory pressure beginning above 2/3
+/// of it and ending at 1/2 (ntcp a0b81eed crates/stacks/ntcp/src/
+/// endpoint.rs:1256-1258, memory.rs:28-35), and the group the owners share
+/// (SharedFlowLimits::default(), crates/adapters/ntcp-native/src/
+/// flows.rs:124-137, 159-169) has the sum of its present members'. That
+/// holds our cells, measured at ntcp a0b81eed on the loopback link: an
+/// owner's floor of 1024 connections is 1,748,480 B, and a connection is
+/// charged 550,096 B for 425,576 B queued to send (1.29 B a byte) and
+/// 223,096 B for 212,992 B received unread (1.05 B a byte). With the
+/// guest's rmem_max and wmem_max (212,992) 80 SPDK connections with both
+/// buffers full and 4 floors take 68,849,280 B. With a host's larger ones
+/// (12 MiB) what a connection holds is the application's data in flight:
+/// an NVMe/TCP queue pair keeps at most 16 commands of 4 KiB or 8 of
+/// 64 KiB (tests/benchmarks/spdk WORKLOADS), 1.29 x 512 KiB = 676,331 B,
+/// so 80 of them take 54,106,480 B; a masstree connection keeps one
+/// request (39,348 B at most measured), 256 of them 10,073,088 B. Each is
+/// below one owner's 128 MiB low threshold, and the group's is 4 times it.
+/// With "memory_bytes" (a test's small cap), the thresholds
+/// NetworkConfig::memory_cap_for (Linux's tcp_init_mem) gives it, which the
+/// group has and every owner too. Each owner publishes its charge in
+/// "batch" bytes (SharedFlowLimits::memory_batch_bytes, Linux's
+/// net.core.mem_pcpu_rsv), so that one owner's view of the others' lags by
+/// at most a batch each. loopback-pair's peer, a group of its own, has the
+/// same.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct GroupMemory {
     pub low: usize,
     pub pressure: usize,
     pub max: usize,
     pub batch: usize,
+    /// Sized from "memory_bytes": the group has the owners' thresholds,
+    /// else (ntcp's default) their sum.
+    pub sized: bool,
 }
 
 impl GroupMemory {
     /// SK_MEMORY_PCPU_RESERVE, 1 MiB with 4 KiB pages.
     const BATCH: usize = ntcp::SharedBufferMemory::DEFAULT_BATCH;
 
-    fn of(memory_bytes: usize) -> Self {
-        let (low, pressure, max) = NetworkConfig::memory_cap_for(memory_bytes);
+    fn of(memory_bytes: Option<usize>) -> Self {
+        let Some(bytes) = memory_bytes else {
+            let ntcp::BufferMemory {
+                low,
+                pressure,
+                high,
+            } = ntcp::EndpointConfig::default().buffer_memory();
+            return Self {
+                low,
+                pressure,
+                max: high,
+                batch: Self::BATCH,
+                sized: false,
+            };
+        };
+        let (low, pressure, max) = NetworkConfig::memory_cap_for(bytes);
         Self {
             low,
             pressure,
             max,
             batch: Self::BATCH,
+            sized: true,
         }
     }
 
@@ -445,8 +438,9 @@ impl GroupMemory {
     }
 
     /// `floor`, ntcp's buffer_budget of an owner's `connections` (None: it
-    /// overflowed), once the cap holds it for each of the group's `members`:
-    /// all of them can open every connection at once.
+    /// overflowed), once the cap holds it for each of the group's `members`
+    /// (a cap the owners' sum holds each owner's, its own): all of them can
+    /// open every connection at once.
     fn admit(
         &self,
         members: usize,
@@ -455,6 +449,7 @@ impl GroupMemory {
     ) -> Result<usize, String> {
         let floor = floor
             .ok_or_else(|| format!("the buffer budget of {connections} connections overflows"))?;
+        let members = if self.sized { members } else { 1 };
         let need = floor
             .checked_mul(members)
             .ok_or_else(|| format!("{members} owners of a {floor}-byte buffer floor overflow"))?;
@@ -473,8 +468,8 @@ impl GroupMemory {
 /// whose group of `members` shares `group`: checked that it holds every
 /// member's max_connections on this backend, on one that segments TCP each
 /// output reservation also holding the largest aggregate, read before the
-/// Network reads it. The member's own thresholds are the group's, which
-/// ntcp applies to the group's charge.
+/// Network reads it. A sized member's own thresholds are the group's,
+/// which ntcp applies to the group's charge; else they are ntcp's.
 fn build<P: engine::Backend>(
     mut network: NetworkConfig,
     io: P,
@@ -491,9 +486,11 @@ fn build<P: engine::Backend>(
             connections,
         )
         .map_err(|why| (libc::EINVAL, why))?;
-    network.tcp.max_buffer_bytes = group.max;
-    network.tcp.buffer_pressure_bytes = Some(group.pressure);
-    network.tcp.buffer_low_bytes = Some(group.low);
+    if group.sized {
+        network.tcp.max_buffer_bytes = group.max;
+        network.tcp.buffer_pressure_bytes = Some(group.pressure);
+        network.tcp.buffer_low_bytes = Some(group.low);
+    }
     let tcp_segmentation = io.tcp_segmentation_capabilities();
     // What Network::with_shared_flows takes (ntcp's NetworkConfig::
     // frame_budget): the configuration's, which it refuses above the
@@ -567,7 +564,7 @@ fn shared_flows(
             inbox_packets,
             packet_bytes: packet_bytes(config),
             redirected_flows: REDIRECTED_FLOWS,
-            buffer_memory: Some(group.thresholds()),
+            buffer_memory: group.sized.then(|| group.thresholds()),
             memory_batch_bytes: group.batch,
         },
     )
@@ -627,8 +624,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
             format!("sched_getaffinity: {e}"),
         )
     })?;
-    let memory = Memory::of(&config)?;
-    let buffer = GroupMemory::of(memory.bytes);
+    let buffer = GroupMemory::of(config.memory_bytes);
     let limits = BufferLimits::of(&config)?;
     let owners = config.owners;
     #[cfg_attr(not(loopback), allow(unused_mut))]
@@ -717,7 +713,6 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
             };
             global.status = status(
                 &global.config,
-                memory,
                 buffer,
                 limits,
                 steering.description,
@@ -754,7 +749,6 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
         let checksums = status::checksum_offload(false, false, false);
         global.status = status(
             &global.config,
-            memory,
             buffer,
             limits,
             json!({"mode": "loopback"}),
@@ -806,7 +800,6 @@ fn housekeeping_cpus(config: &Config, initial: &[usize]) -> Result<Vec<usize>, (
 #[allow(clippy::too_many_arguments)]
 fn status(
     config: &Config,
-    memory: Memory,
     buffer: GroupMemory,
     limits: BufferLimits,
     steering: Value,
@@ -861,8 +854,9 @@ fn status(
                    "emissions": residence::EMISSIONS}),
         );
     }
-    header.insert("memory_bytes".into(), memory.bytes.into());
-    header.insert("memory_source".into(), memory.source.into());
+    header.insert("memory_bytes".into(), config.memory_bytes.into());
+    let source = if buffer.sized { "config" } else { "ntcp" };
+    header.insert("memory_source".into(), source.into());
     header.insert(
         "buffer_memory".into(),
         json!({"low": buffer.low, "pressure": buffer.pressure, "max": buffer.max,
@@ -1813,38 +1807,62 @@ mod tests {
     use std::rc::Rc;
 
     #[test]
-    fn the_owners_share_tcp_init_mems_thresholds_in_batches_of_a_mebibyte() {
-        // Our guest: 32 GiB less 8 GiB of hugepages.
-        let memory = 24 << 30;
+    fn owners_keep_ntcps_thresholds_unless_memory_bytes_sizes_them() {
+        // ntcp's default: EndpointConfig's 256 MiB cap, pressure and low at
+        // 2/3 and 1/2 of it, each owner's; the group sums them.
         assert_eq!(
-            GroupMemory::of(memory),
+            GroupMemory::of(None),
             GroupMemory {
-                low: 1_207_959_552,
-                pressure: 1_610_612_736,
-                max: 2_415_919_104,
+                low: 134_217_728,
+                pressure: 178_956_970,
+                max: 268_435_456,
                 batch: 1 << 20,
+                sized: false,
             }
         );
+        // tcp_init_mem's of 24 GiB: the group's, and every owner's.
         assert_eq!(
-            GroupMemory::of(memory).thresholds(),
+            GroupMemory::of(Some(24 << 30)).thresholds(),
             ntcp::BufferMemory {
                 low: 1_207_959_552,
                 pressure: 1_610_612_736,
                 high: 2_415_919_104,
             }
         );
-        // 4 owners of 1024 connections, TSO and MTU 1500: the floor of one
-        // owner at ntcp 0947bc8 (as at c703dfa: tuned directions open at
-        // their initial 64 KiB), 4 x 164,560,657 under the cap.
-        assert_eq!(
-            GroupMemory::of(memory).admit(4, Some(164_560_657), 1024),
-            Ok(164_560_657)
-        );
+        assert!(GroupMemory::of(Some(24 << 30)).sized);
+    }
+
+    #[test]
+    fn an_owner_of_1024_connections_opens_them_all_under_ntcps_cap() {
+        let config = Config::parse(
+            r#"{"io": "loopback-pair", "address": "198.18.0.1", "owners": 4, "peer": "198.18.0.2",
+                "prefix_len": 24, "mtu": 1500, "max_connections": 1024}"#,
+        )
+        .unwrap();
+        let group = GroupMemory::of(None);
+        let flows = shared_flows(software_ownership(4), 4, LOOPBACK_INBOX, &config, group).unwrap();
+        let members = memberships(&config, flows, None).unwrap();
+        let (near, _far) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        near.set_nonblocking(true).unwrap();
+        let now = owner::monotonic_ns();
+        let built = build(
+            network_config(&config, config.address),
+            Wire(near),
+            &members[0],
+            now,
+            None,
+            (group, 4),
+        )
+        .unwrap();
+        assert_eq!(built.buffers.memory, group.thresholds());
+        // At ntcp a0b81eed: 1024 open charges, 1025 output reservations and
+        // the ICMP queue (tests/loopback.rs: 1,696 n + 11,776).
+        assert_eq!(built.floor, 1_748_480);
     }
 
     #[test]
     fn a_cap_below_every_owners_floor_fails_loudly() {
-        let group = GroupMemory::of(1 << 30);
+        let group = GroupMemory::of(Some(1 << 30));
         // An exact fit is enough.
         assert_eq!(group.admit(2, Some(group.max / 2), 8), Ok(group.max / 2));
         let short = group.admit(2, Some(group.max / 2 + 1), 8).unwrap_err();
@@ -1860,6 +1878,12 @@ mod tests {
         assert!(floor.contains("1024 connections overflows"), "{floor}");
         let product = group.admit(usize::MAX, Some(2), 1).unwrap_err();
         assert!(product.contains("buffer floor overflow"), "{product}");
+        // ntcp's default: the group sums the owners' caps, so each holds
+        // its own floor.
+        let default = GroupMemory::of(None);
+        assert_eq!(default.admit(4, Some(default.max), 8), Ok(default.max));
+        let short = default.admit(4, Some(default.max + 1), 8).unwrap_err();
+        assert!(short.contains("their 1 x 8"), "{short}");
     }
 
     /// The Window Scale option (kind 3) of the IPv4 TCP segment `packet`.
@@ -1968,7 +1992,7 @@ mod tests {
                 "prefix_len": 24, "mtu": 1500, "max_connections": 8}"#,
         )
         .unwrap();
-        let group = GroupMemory::of(24 << 30);
+        let group = GroupMemory::of(None);
         let flows = shared_flows(software_ownership(1), 1, LOOPBACK_INBOX, &config, group).unwrap();
         let members = memberships(&config, flows, None).unwrap();
         let (near, far) = std::os::unix::net::UnixDatagram::pair().unwrap();
@@ -1990,7 +2014,9 @@ mod tests {
         )
         .unwrap();
         // NetworkConfig::new's, untouched: autotuning up to 4 MiB of send
-        // and 32 MiB of receive, as Linux's tcp_wmem and tcp_rmem.
+        // and 32 MiB of receive (ntcp a0b81eed crates/adapters/ntcp-native/
+        // src/config.rs:297-298), not the guest's tcp_wmem and tcp_rmem,
+        // which the shim does not read.
         let recorded = status::buffers(buffers);
         assert_eq!(
             recorded,
@@ -1999,7 +2025,7 @@ mod tests {
                                "tuned": true},
                    "window_scale": 10})
         );
-        assert_eq!(buffers.memory.high, group.max);
+        assert_eq!(buffers.memory.high, 256 << 20);
         // The loopback link copies what it receives: no frame budget.
         assert_eq!(rx_frame_budget, None);
         net.connect_with(
@@ -2028,7 +2054,7 @@ mod tests {
                 "prefix_len": 24, "mtu": 1500, "max_connections": 8}"#,
         )
         .unwrap();
-        let group = GroupMemory::of(24 << 30);
+        let group = GroupMemory::of(None);
         let flows = shared_flows(software_ownership(1), 1, LOOPBACK_INBOX, &config, group).unwrap();
         let members = memberships(&config, flows, None).unwrap();
         let (near, far) = std::os::unix::net::UnixDatagram::pair().unwrap();
@@ -2115,7 +2141,7 @@ mod tests {
         let with = quiet.buffer_budget(8, &wire).unwrap();
         quiet.icmp_output_messages = 0;
         assert_eq!(with - quiet.buffer_budget(8, &wire).unwrap(), 10_240);
-        let group = GroupMemory::of(24 << 30);
+        let group = GroupMemory::of(None);
         let flows = shared_flows(software_ownership(1), 1, LOOPBACK_INBOX, &config, group).unwrap();
         let members = memberships(&config, flows, None).unwrap();
         let (near, far) = std::os::unix::net::UnixDatagram::pair().unwrap();

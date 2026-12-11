@@ -15,11 +15,11 @@
  *
  * "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
  * required; "pci" is required for, and only allowed with, "dpdk", "peer" for
- * and with "loopback-pair"; "memory_bytes" is required with "dpdk";
+ * and with "loopback-pair";
  * "gateway", "cpus", "eal_args", "status", "autocorking" (default true, see
  * Execution) and "lcores" (default "main", "dpdk" only; "owners" needs
- * "cpus") are optional, as is "memory_bytes" with "loopback-pair" (default:
- * the host's physical memory), as are "rmem_max" and "wmem_max", both or
+ * "cpus") are optional, as is "memory_bytes" (default: ntcp's buffer
+ * memory, see below), as are "rmem_max" and "wmem_max", both or
  * neither (1 to INT_MAX; default: the kernel's net.core.rmem_max and
  * wmem_max, read from /proc/sys/net/core at ntcp_mux_init, which fails if
  * it cannot read them); unknown keys are errors. "residence"
@@ -39,12 +39,15 @@
  * owner has not joined is lost. Each owner admits up to "max_connections"
  * connections; the address admits up to owners * max_connections in all.
  * The owners share one buffer budget, as Linux's tcp_mem is one for every
- * CPU: the thresholds Linux's tcp_init_mem gives "memory_bytes" (ntcp's
- * memory_cap_for: about 4.7%, 6.25% and 9.4% of it, where memory pressure
- * ends, where it begins, and the cap), against their charges together, each
- * owner publishing its charge in batches of 1 MiB; ntcp_mux_thread_init
- * fails with -EINVAL if the cap is below what every owner's max_connections
- * need to open. Owner thread i is pinned to cpus[i] when "cpus" is given
+ * CPU, against their charges together, each owner publishing its charge in
+ * batches of 1 MiB. By default its thresholds are ntcp's: each owner keeps
+ * a 256 MiB cap, memory pressure beginning above 2/3 of it and ending at
+ * 1/2, and the budget's are their sum over the owners present. With
+ * "memory_bytes" (a test's small cap) they are the thresholds Linux's
+ * tcp_init_mem gives it (ntcp's memory_cap_for: about 4.7%, 6.25% and 9.4%
+ * of it, where memory pressure ends, where it begins, and the cap), the
+ * budget's and every owner's alike. ntcp_mux_thread_init fails with -EINVAL
+ * if the cap is below what every owner's max_connections need to open. Owner thread i is pinned to cpus[i] when "cpus" is given
  * (one CPU per owner thread).
  *
  * With "dpdk", ntcp_mux_init starts EAL with
