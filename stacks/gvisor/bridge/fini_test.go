@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"runtime/pprof"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -175,7 +176,7 @@ func TestFiniReportsDrops(t *testing.T) {
 	if len(readFD) != 1 || readFD[0] != rawFD {
 		t.Fatalf("PACKET_STATISTICS read on %v, want once on %d", readFD, rawFD)
 	}
-	want := "gvisor: drops packet_socket tp_packets=7 tp_drops=3 netstack_dropped=5 tcp_valid_segments_rx=11 tcp_segments_sent=13 nic_tx_no_buffer_space=0 tx_write_eagain=0 tx_write_errors=0\n"
+	want := "gvisor: drops packet_socket tp_packets=7 tp_drops=3 netstack_dropped=5 tcp_valid_segments_rx=11 tcp_segments_sent=13 qdisc_full_dropped=0 tx_write_eagain=0 tx_write_errors=0 tx_write_dropped=0\n"
 	if got != want {
 		t.Fatalf("stderr %q, want %q", got, want)
 	}
@@ -191,7 +192,7 @@ func TestFiniReportsPacketStatisticsError(t *testing.T) {
 	if n != 0 {
 		t.Fatal(n)
 	}
-	line := regexp.MustCompile(`^gvisor: drops packet_socket tp_error="[^"]+" netstack_dropped=[0-9]+ tcp_valid_segments_rx=[0-9]+ tcp_segments_sent=[0-9]+ nic_tx_no_buffer_space=0 tx_write_eagain=0 tx_write_errors=0\n$`)
+	line := regexp.MustCompile(`^gvisor: drops packet_socket tp_error="[^"]+" netstack_dropped=[0-9]+ tcp_valid_segments_rx=[0-9]+ tcp_segments_sent=[0-9]+ qdisc_full_dropped=0 tx_write_eagain=0 tx_write_errors=0 tx_write_dropped=0\n$`)
 	if !line.MatchString(got) {
 		t.Fatalf("stderr %q", got)
 	}
@@ -246,6 +247,112 @@ func finiTXFields(t *testing.T) string {
 	return m[1]
 }
 
+// fini prints the packets the full FIFO qdisc refused, from the NIC's
+// TxPacketsDroppedNoBufferSpace: with the link blocked on one write, queue 0
+// takes 1000 packets and refuses the next 3.
+func TestFiniReportsFullQDiscDrops(t *testing.T) {
+	link := &blockingLink{Endpoint: channel.New(0, 1500, ""), entered: make(chan int, 1), release: make(chan struct{})}
+	s, n := newStack()
+	if n != 0 {
+		t.Fatal(n)
+	}
+	qdisc, tx := newQDisc(link)
+	if n := configure(s, link, qdisc, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{}); n != 0 {
+		t.Fatal(n)
+	}
+	register(s, link, tx, -1)
+	link.armed.Store(true)
+	if err := sendIPv4(s); err != nil {
+		t.Fatal(err)
+	}
+	<-link.entered
+	refused := 0
+	for i := 0; i < qdiscQueueLen+3; i++ {
+		if err := sendIPv4(s); err != nil {
+			if _, ok := err.(*tcpip.ErrNoBufferSpace); !ok {
+				t.Fatal(err)
+			}
+			refused++
+		}
+	}
+	if refused != 3 {
+		t.Fatalf("the qdisc refused %d packets, want 3", refused)
+	}
+	link.armed.Store(false)
+	close(link.release)
+	if got, want := finiTXFields(t), "qdisc_full_dropped=3 tx_write_eagain=0 tx_write_errors=0 tx_write_dropped=0"; got != want {
+		t.Fatalf("TX fields %q, want %q", got, want)
+	}
+}
+
+// partialLink is a link whose first write waits for release and then succeeds,
+// and whose later writes each write 2 packets and fail the rest with EAGAIN, as
+// fdbased does when sendmmsg fails partway through a batch.
+type partialLink struct {
+	*channel.Endpoint
+	calls   atomic.Int32
+	entered chan int
+	release chan struct{}
+	batches chan int
+}
+
+func (l *partialLink) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	if l.calls.Add(1) == 1 {
+		l.entered <- pkts.Len()
+		<-l.release
+		return pkts.Len(), nil
+	}
+	l.batches <- pkts.Len()
+	if pkts.Len() <= 2 {
+		return pkts.Len(), nil
+	}
+	return 2, &tcpip.ErrWouldBlock{}
+}
+
+// fini prints the packets a failed write left unwritten, not the failed writes:
+// with the link blocked on one write, 5 packets queue up and go to the link in
+// one batch, of which it writes 2.
+func TestFiniReportsPartlyFailedWrite(t *testing.T) {
+	link := &partialLink{Endpoint: channel.New(0, 1500, ""), entered: make(chan int, 1), release: make(chan struct{}), batches: make(chan int, 8)}
+	s, n := newStack()
+	if n != 0 {
+		t.Fatal(n)
+	}
+	qdisc, tx := newQDisc(link)
+	if n := configure(s, link, qdisc, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{}); n != 0 {
+		t.Fatal(n)
+	}
+	register(s, link, tx, -1)
+	if err := sendIPv4(s); err != nil {
+		t.Fatal(err)
+	}
+	<-link.entered
+	for i := 0; i < 5; i++ {
+		if err := sendIPv4(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(link.release)
+	select {
+	case got := <-link.batches:
+		if got != 5 {
+			t.Fatalf("the link got a batch of %d, want 5", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the queued packets never reached the link")
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for tx.eagain.Load() < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the link's failed write was not counted")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got, want := finiTXFields(t), "qdisc_full_dropped=0 tx_write_eagain=1 tx_write_errors=0 tx_write_dropped=3"; got != want {
+		t.Fatalf("TX fields %q, want %q", got, want)
+	}
+}
+
 // noBufferSpaceLink is a link whose every write fails with ErrNoBufferSpace,
 // as fdbased reports ENOBUFS from the packet socket.
 type noBufferSpaceLink struct {
@@ -258,8 +365,7 @@ func (noBufferSpaceLink) WritePackets(stack.PacketBufferList) (int, tcpip.Error)
 
 // fini prints the link's ErrNoBufferSpace writes as failed writes of another
 // kind than EAGAIN. The FIFO qdisc ignores them, so they don't reach the NIC's
-// TxPacketsDroppedNoBufferSpace, which counts only the packets the qdisc
-// refused.
+// TxPacketsDroppedNoBufferSpace, which qdisc_full_dropped prints.
 func TestFiniReportsLinkNoBufferSpace(t *testing.T) {
 	link := noBufferSpaceLink{channel.New(0, 1500, "")}
 	s, n := newStack()
@@ -272,7 +378,7 @@ func TestFiniReportsLinkNoBufferSpace(t *testing.T) {
 	}
 	register(s, link, tx, -1)
 	sendFailing(t, s, tx, 3)
-	if got, want := finiTXFields(t), "nic_tx_no_buffer_space=0 tx_write_eagain=0 tx_write_errors=3"; got != want {
+	if got, want := finiTXFields(t), "qdisc_full_dropped=0 tx_write_eagain=0 tx_write_errors=3 tx_write_dropped=3"; got != want {
 		t.Fatalf("TX fields %q, want %q", got, want)
 	}
 }
@@ -302,7 +408,7 @@ func TestFiniReportsLinkWriteEAGAIN(t *testing.T) {
 	registry.Unlock()
 	fillSocket(t, fd)
 	sendFailing(t, s, tx, 3)
-	if got, want := finiTXFields(t), "nic_tx_no_buffer_space=0 tx_write_eagain=3 tx_write_errors=0"; got != want {
+	if got, want := finiTXFields(t), "qdisc_full_dropped=0 tx_write_eagain=3 tx_write_errors=0 tx_write_dropped=3"; got != want {
 		t.Fatalf("TX fields %q, want %q", got, want)
 	}
 }
@@ -319,7 +425,7 @@ func TestFiniReportsLinkWriteErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	sendFailing(t, s, tx, 2)
-	if got, want := finiTXFields(t), "nic_tx_no_buffer_space=0 tx_write_eagain=0 tx_write_errors=2"; got != want {
+	if got, want := finiTXFields(t), "qdisc_full_dropped=0 tx_write_eagain=0 tx_write_errors=2 tx_write_dropped=2"; got != want {
 		t.Fatalf("TX fields %q, want %q", got, want)
 	}
 }

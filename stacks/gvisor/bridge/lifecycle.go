@@ -48,16 +48,20 @@ func newQDisc(link stack.LinkWriter) (stack.QueueingDiscipline, *txWriter) {
 	return fifo.New(tx, runtime.GOMAXPROCS(0), qdiscQueueLen), tx
 }
 
-// txWriter passes the qdisc's batches to link and counts the writes link fails,
-// with EAGAIN and with any other error. The FIFO qdisc ignores a failed write
-// (fifo.go:116), so netstack counts it nowhere. fdbased returns EAGAIN from
-// sendmmsg as ErrWouldBlock (endpoint.go:693-696, rawfile/errors.go:50-51).
+// txWriter passes the qdisc's batches to link and counts the batches link
+// fails and the packets they leave unwritten. The FIFO qdisc ignores a failed
+// write (fifo.go:116), so these frames are lost without the sender seeing it.
+// fdbased returns at a batch's first failed syscall with the packets it wrote
+// (endpoint.go:693-696), with EAGAIN as ErrWouldBlock (rawfile/errors.go:50-51).
 type txWriter struct {
-	link                stack.LinkWriter
-	eagain, otherErrors atomic.Uint64
+	link stack.LinkWriter
+	// eagain and otherErrors count the failed writes, with EAGAIN and with any other
+	// error; dropped counts the packets they didn't write.
+	eagain, otherErrors, dropped atomic.Uint64
 }
 
 func (w *txWriter) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	total := pkts.Len()
 	n, err := w.link.WritePackets(pkts)
 	if err != nil {
 		if _, ok := err.(*tcpip.ErrWouldBlock); ok {
@@ -65,6 +69,7 @@ func (w *txWriter) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 		} else {
 			w.otherErrors.Add(1)
 		}
+		w.dropped.Add(uint64(total - n))
 	}
 	return n, err
 }
@@ -408,8 +413,8 @@ var packetStatistics = func(fd int) (*unix.TpacketStats, error) {
 }
 
 // reportDrops prints one line with the frames the packet socket dropped, what
-// the netstack dropped and received, and the link writes that failed under the
-// qdisc, without failing teardown.
+// the netstack dropped and received, the packets the full qdisc refused and the
+// link writes that failed under it, without failing teardown.
 func reportDrops(s *stack.Stack, fd int, tx *txWriter) {
 	packet := ""
 	if st, err := packetStatistics(fd); err != nil {
@@ -418,15 +423,14 @@ func reportDrops(s *stack.Stack, fd int, tx *txWriter) {
 		packet = fmt.Sprintf("tp_packets=%d tp_drops=%d", st.Packets, st.Drops)
 	}
 	stats := s.Stats()
-	// The NIC counts a packet its qdisc refused with ErrNoBufferSpace (stack/nic.go:
-	// 399-403), which the FIFO qdisc does when the packet's queue is full
-	// (fifo.go:135-142). A write fdbased fails with ENOBUFS (rawfile/errors.go:
-	// 72-73) doesn't reach it: the qdisc ignores it, and only tx_write_errors
-	// counts it.
+	// A full qdisc queue refuses a packet with ErrNoBufferSpace (fifo.go:135-142),
+	// which the NIC counts (stack/nic.go:399-403). A write fdbased fails with
+	// ENOBUFS (rawfile/errors.go:72-73) doesn't reach the NIC: the qdisc ignores
+	// it, and only tx_write_errors counts it.
 	nic := s.NICInfo()[1].Stats
-	fmt.Fprintf(os.Stderr, "gvisor: drops packet_socket %s netstack_dropped=%d tcp_valid_segments_rx=%d tcp_segments_sent=%d nic_tx_no_buffer_space=%d tx_write_eagain=%d tx_write_errors=%d\n",
+	fmt.Fprintf(os.Stderr, "gvisor: drops packet_socket %s netstack_dropped=%d tcp_valid_segments_rx=%d tcp_segments_sent=%d qdisc_full_dropped=%d tx_write_eagain=%d tx_write_errors=%d tx_write_dropped=%d\n",
 		packet, stats.DroppedPackets.Value(), stats.TCP.ValidSegmentsReceived.Value(), stats.TCP.SegmentsSent.Value(),
-		nic.TxPacketsDroppedNoBufferSpace.Value(), tx.eagain.Load(), tx.otherErrors.Load())
+		nic.TxPacketsDroppedNoBufferSpace.Value(), tx.eagain.Load(), tx.otherErrors.Load(), tx.dropped.Load())
 }
 
 func fini() int {
