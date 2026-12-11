@@ -1,0 +1,320 @@
+{
+ "gvisor": {
+  "Host NIC TSO/GSO (segmentation before AF_PACKET)": {
+   "text": "The stack under test must process wire-sized segments; host aggregation would move per-packet work into the host kernel, outside the measured stack. The harness turns the offloads off and the bridge refuses to start otherwise.",
+   "cites": [
+    {
+     "file": "stacks/gvisor/bridge/lifecycle.go",
+     "regex": "^// NIC configuration belongs to the operator; checkOffloads refuses a NIC with$"
+    },
+    {
+     "file": "tests/stacks/platform.py",
+     "regex": "# The stack under test must process wire-sized segments; host aggregation would move$"
+    }
+   ]
+  }
+ },
+ "seastar": {
+  "Network stack (--network-stack)": {
+   "text": "The study measures Seastar's native TCP; POSIX would run the kernel's. The shim refuses an argv without an explicit native selection.",
+   "cites": [
+    {
+     "file": "frameworks/socket-mux/src/seastar.cc",
+     "regex": "// POSIX also reports per-core namespaces when SO_REUSEPORT works\\. Require$"
+    }
+   ]
+  },
+  "Immediate ACK on partial gap fill": {
+   "text": "48b3705f: acknowledge partial TCP gap fills immediately, as RFC 5681 asks (already quoted in the stock comment)."
+  },
+  "SYN/ARP retry: RTO doubling before output": {
+   "text": "Resolution may fail inline; the retry is set up before output so terminal cleanup cancels it.",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "// Resolution may fail inline\\. Set up the retry before output so"
+    }
+   ]
+  }
+ },
+ "mtcp": {
+  "FIN retransmit under zero window (KeepFINAlive)": {
+   "text": "A FIN retransmitted while the peer advertises a zero window keeps the maximum backoff instead of counting toward the connection-lost limit, as Linux resets its probe count on every ACK.",
+   "cites": [
+    {
+     "file": "stacks/mtcp/mtcp/tcp_in.c",
+     "regex": "^ \\* resets its probe count on every ACK, such retransmissions do not count$"
+    }
+   ]
+  },
+  "RX/TX queue on lcore 0": {
+   "text": "Every enabled lcore gets a mempool and an RX/TX queue pair indexed by its lcore index, and RSS spreads flows over all num_cores queues. The import skips lcore 0, which works only for a core_mask without bit 0; the harness's core_mask has it (owners on CPUs 0..n-1), so the skip would leave owner 0 with no pool and no queue pair.",
+   "cites": [
+    {
+     "file": "stacks/mtcp/mtcp/dpdk_module.c",
+     "regex": "^\\s*\\* Every enabled lcore, lcore 0 included, gets a pool and a queue pair$"
+    }
+   ]
+  }
+ },
+ "ix": {
+  "TS option decode (PAWS)": {
+   "text": "24b25696: the timestamp option's top byte overflowed in decoding."
+  },
+  "congestion control: probe dupacks": {
+   "text": "24b25696: duplicate ACKs answering window probes are not loss."
+  },
+  "zero-window probe": {
+   "text": "24b25696: probe as Linux does at a zero window (an external claim)."
+  },
+  "tcp_timer_ctr type": {
+   "text": "03f16b46: a bool counter made the slow timer skip every active PCB after the first pass; uint8_t visits each on every pass."
+  },
+  "ooseq / unacked tail hints": {
+   "text": "410a3e01: only the number of ooseq nodes visited changed."
+  },
+  "RX RSS_HASH offload": {
+   "text": "08512ebd: request RX hash reporting; flow-group steering reads the mbuf's RSS hash."
+  },
+  "software RX queue full": {
+   "text": "22c74c36: a frame refused by a full software RX queue was leaked; it is freed and counted, the sizes unchanged."
+  },
+  "pool exhaustion": {
+   "text": "6ec2da76: an exhausted pool dropped into a panic; the segment is dropped instead."
+  },
+  "write half-close": {
+   "text": "IX has a native write half-close only.",
+   "cites": [
+    {
+     "file": "frameworks/socket-mux/src/ix.c",
+     "regex": "/\\* IX has a native write half-close only"
+    }
+   ]
+  },
+  "writev partial commit": {
+   "text": "90118cc6: return the committed bytes as Linux's writev does."
+  },
+  "NCPU": {
+   "text": "IX indexes its per-CPU state by the Linux CPU id a worker runs on, not by the worker's index, and admits CPU ids below this bound; the socket layer's per-CPU tables are sized to NCPU and abort on a CPU id outside them. Array bounds only: no wire effect.",
+   "cites": [
+    {
+     "file": "stacks/ix/dp/core/cpu.c",
+     "regex": "if \\(cpu_count <= 0 \\|\\| cpu_count > NCPU\\)"
+    },
+    {
+     "file": "stacks/ix/sockets/internal.h",
+     "regex": "^#define MAX_CORES NCPU$"
+    },
+    {
+     "file": "stacks/ix/sockets/internal.h",
+     "regex": "panic\\(\"ix: CPU id %d is outside the socket layer's per-CPU tables"
+    }
+   ]
+  },
+  "CFG_MAX_CPU": {
+   "text": "IX indexes its per-CPU state by the Linux CPU id a worker runs on, not by the worker's index, and admits CPU ids below this bound; the socket layer's per-CPU tables are sized to NCPU and abort on a CPU id outside them. Array bounds only: no wire effect.",
+   "cites": [
+    {
+     "file": "stacks/ix/dp/core/cfg.c",
+     "regex": "if \\(CFG\\.num_cpus >= CFG_MAX_CPU\\)"
+    },
+    {
+     "file": "stacks/ix/sockets/internal.h",
+     "regex": "^#define MAX_CORES NCPU$"
+    }
+   ]
+  },
+  "RTO initial": {
+   "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
+   "cites": [
+    {
+     "file": "stacks/ix/dp/net/tcp_out.c",
+     "regex": "pcb->timer_retransmit_expires = timer_now\\(\\) \\+ pcb->rto \\* RTO_UNITS;"
+    }
+   ]
+  },
+  "RTO floor": {
+   "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
+   "cites": [
+    {
+     "file": "stacks/ix/dp/net/tcp_out.c",
+     "regex": "pcb->timer_retransmit_expires = timer_now\\(\\) \\+ pcb->rto \\* RTO_UNITS;"
+    }
+   ]
+  },
+  "RTO units": {
+   "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
+   "cites": [
+    {
+     "file": "stacks/ix/dp/net/tcp_out.c",
+     "regex": "pcb->timer_retransmit_expires = timer_now\\(\\) \\+ pcb->rto \\* RTO_UNITS;"
+    }
+   ]
+  },
+  "retransmit backoff table": {
+   "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
+   "cites": [
+    {
+     "file": "stacks/ix/dp/net/tcp.c",
+     "regex": "pcb->rto = \\(\\(pcb->sa >> 3\\) \\+ pcb->sv\\) << tcp_backoff\\[pcb->nrtx\\];"
+    }
+   ]
+  },
+  "TCP_MAXRTX": {
+   "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
+   "cites": [
+    {
+     "file": "stacks/ix/dp/net/tcp.c",
+     "regex": "else if \\(pcb->nrtx == TCP_MAXRTX\\)"
+    }
+   ]
+  },
+  "delayed ACK timer": {
+   "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
+   "cites": [
+    {
+     "file": "stacks/ix/inc/lwip/lwip/tcp_impl.h",
+     "regex": "pcb->timer_delayedack_expires = timer_now\\(\\) \\+ TCP_ACK_DELAY;"
+    }
+   ]
+  },
+  "delayed ACK threshold": {
+   "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
+   "cites": [
+    {
+     "file": "stacks/ix/inc/lwip/lwip/tcp_impl.h",
+     "regex": "if \\(pcb->delayed_ack_counter >= MAX_PACKETS_DELAYED_ACK\\)"
+    }
+   ]
+  }
+ },
+ "iip": {
+  "NIC RX descriptors per queue (NUM_RX_DESC)": {
+   "text": "A pipelined response burst must fit until NIC completions are reclaimed (93d4861d).",
+   "cites": [
+    {
+     "file": "stacks/iip/main.c",
+     "regex": "/\\* A pipelined response burst must fit until NIC completions are reclaimed\\."
+    }
+   ]
+  },
+  "NIC TX descriptors per queue (NUM_TX_DESC)": {
+   "text": "Follows NUM_RX_DESC (93d4861d)."
+  },
+  "mbuf pool entries per socket": {
+   "text": "Taking max(rings, PBs) let a valid queued burst exhaust the pool before TX could allocate its clones.",
+   "cites": [
+    {
+     "file": "stacks/iip/main.c",
+     "regex": "engine, plus NIC ring ownership\\. Taking max\\(rings, PBs\\)"
+    }
+   ]
+  },
+  "RX checksum verdict when NIC flag is neither GOOD nor BAD": {
+   "text": "6116145b: validate unchecked RX checksums; hardware GOOD/NONE keep the one-bit fast path.",
+   "cites": [
+    {
+     "file": "stacks/iip/main.c",
+     "regex": "Keep hardware GOOD/NONE on the original one-bit fast path\\."
+    }
+   ]
+  },
+  "patch: reopen TIME_WAIT 4-tuple on new SYN (ISS bump)": {
+   "text": "RFC 1122 4.2.2.13 / RFC 6191: reopen a TIME_WAIT 4-tuple on a new SYN.",
+   "cites": [
+    {
+     "file": "stacks/iip/iip/main.c",
+     "regex": "RFC 1122 \u00a74\\.2\\.2\\.13 / RFC 6191: reopen a TIME_WAIT 4-tuple on a new SYN\\."
+    }
+   ]
+  },
+  "patch: fast recovery at >= 3 dup ACKs per RX batch": {
+   "text": "a9be1013: an RX batch can accumulate more than three duplicate ACKs before recovery runs."
+  },
+  "patch: reject ACK of unsent data; deliver in-order payload with stale ACK": {
+   "text": "34234a70: deliver in-order payload with an older cumulative ACK without regressing transmit ACK state."
+  },
+  "patch: malformed SACK option rejected; SACK sentinel handling": {
+   "text": "The former nine production fixes are incorporated into the native sources.",
+   "cites": [
+    {
+     "file": "stacks/iip/default.nix",
+     "regex": "# The former nine production fixes are incorporated into the native sources\\."
+    }
+   ]
+  },
+  "patch: retransmit/duplicate-ACK logic gated on sent-unacked sequence space": {
+   "text": "head[2] is sent sequence space, unlike seq_be which includes queued TX.",
+   "cites": [
+    {
+     "file": "stacks/iip/iip/main.c",
+     "regex": "head\\[2\\] is sent sequence space, unlike seq_be which includes queued TX\\."
+    }
+   ]
+  },
+  "bytes per iip_tcp_send at MTU 1500 (TX_CHUNK)": {
+   "text": "Below the minimum native MSS minus timestamp options (3826ee57); 5a9701c8 keeps 512 at MTU 1500.",
+   "cites": [
+    {
+     "file": "frameworks/socket-mux/src/iip.c",
+     "regex": "^#define TX_CHUNK 512 /\\* below minimum native MSS minus timestamp options \\*/$"
+    }
+   ]
+  },
+  "pending writes per socket before EAGAIN (TX_LIMIT)": {
+   "text": "Room for pipelined small writes while their buffers await native ACKs.",
+   "cites": [
+    {
+     "file": "frameworks/socket-mux/src/iip.c",
+     "regex": "Room for pipelined small writes while their buffers await native ACKs\\."
+    }
+   ]
+  },
+  "RX zero-copy bound (RX_HOLD_MBUFS)": {
+   "text": "2e904b3d: clone while the owner pins at most RX_HOLD_MBUFS mbufs and copy the payload past that."
+  },
+  "RX frames drained per sync (SYNC_RX_BUDGET)": {
+   "text": "1977d3de: with 1024 RX descriptors the ring overflowed (rx_out_of_buffer, rx_nombuf 0); drain up to 300 frames, Linux's netdev_budget, as the ntcp shim's service()."
+  }
+ },
+ "ntcp": {
+  "frames received per service (SERVICE_RECEIVE_BUDGET)": {
+   "text": "As Linux's net_rx_action polls NAPI until netdev_budget (300) is spent.",
+   "cites": [
+    {
+     "file": "stacks/ntcp/src/owner.rs",
+     "regex": "net_rx_action"
+    }
+   ]
+  },
+  "serve in read/write after gap (CALL_RECEIVE_GAP_NS)": {
+   "text": "The ring-fill arithmetic in the comment above the constant.",
+   "cites": [
+    {
+     "file": "stacks/ntcp/src/owner.rs",
+     "regex": "^const CALL_RECEIVE_GAP_NS: u64 = "
+    }
+   ]
+  }
+ },
+ "linux": {
+  "server RX hardware timestamps": {
+   "text": "Both the server and the measurement see the same RX path: rx_filter HWTSTAMP_FILTER_ALL by SIOCSHWTSTAMP.",
+   "cites": [
+    {
+     "file": "tests/guest/agent/hwtstamp.py",
+     "regex": "^see the same RX path: rx_filter HWTSTAMP_FILTER_ALL by SIOCSHWTSTAMP"
+    }
+   ]
+  },
+  "client VF channels and IRQs": {
+   "text": "Completion vector k on peer CPU k: each load thread's CPU takes its own queue's completions.",
+   "cites": [
+    {
+     "file": "tests/guest/agent/case.py",
+     "regex": "^# on peer CPU k, each load thread's CPU taking its own queue's completions"
+    }
+   ]
+  }
+ }
+}

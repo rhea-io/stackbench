@@ -1,0 +1,10 @@
+[
+ {"stack": "gvisor", "setting": "tcp-segmentation-offload", "reason": "the gvisor agent sets offloads after start (Rhea gvisor.py setup and teardown)"},
+ {"stack": "gvisor", "setting": "generic-receive-offload", "reason": "the gvisor agent sets offloads after start (Rhea gvisor.py setup and teardown)"},
+ {"stack": "gvisor", "setting": "large-receive-offload", "reason": "the gvisor agent sets offloads after start (Rhea gvisor.py setup and teardown)"},
+ {"stack": "ntcp", "setting": "mtu (ip link set <nic> mtu)", "reason": "a DPDK stack sets its port's MTU after start"},
+ {"stack": "ix", "setting": "mtu (ip link set <nic> mtu)", "reason": "a DPDK stack sets its port's MTU after start"},
+ {"stack": "mtcp", "setting": "mtu (ip link set <nic> mtu)", "reason": "a DPDK stack sets its port's MTU after start"},
+ {"stack": "iip", "setting": "mtu (ip link set <nic> mtu)", "reason": "a DPDK stack sets its port's MTU after start"},
+ {"stack": "seastar", "setting": "mtu (ip link set <nic> mtu)", "reason": "a DPDK stack sets its port's MTU after start"}
+]

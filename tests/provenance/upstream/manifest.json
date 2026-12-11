@@ -1,0 +1,304 @@
+{
+ "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/pkg/sentry/socket/netstack/netstack.go": {
+  "lines": [
+   [
+    305,
+    310
+   ]
+  ],
+  "sha256": "7c6c3c2cd106087024fc781129439ba1a54cdb95ecbdfe583b7d750705e4ca6d",
+  "upstream_sha256": "0a757249f4e24e23f8619ab59b6e15b7ebdd2ac90ca92e966972a5c9eaa584c1"
+ },
+ "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/loader.go": {
+  "sha256": "4c7e677eb76a0fea47fcd1593436359793f9959cfe96214062f260ff122ac0d2"
+ },
+ "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/network.go": {
+  "sha256": "a280978db337cf58031bcff265c8b9dc777332ba25018f27ea6396f8306efc01"
+ },
+ "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/config/flags.go": {
+  "sha256": "106a59fa1859698055bde1c1c1ce356bd2d220ed15482363ab7252185dde3879"
+ },
+ "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/sandbox/network.go": {
+  "sha256": "71d1447d0bd5c20ae7325091e41d14012a775d909512995b839092e7ce67501c"
+ },
+ "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/iip/main.c": {
+  "lines": [
+   [
+    24,
+    60
+   ]
+  ],
+  "sha256": "c3f7b5838d3c87eb780d75597fdec1b8ec14062749b1573c9a2404cf70850d3a",
+  "upstream_sha256": "9c984345ba8cee4c942d42f347d60d6c386bdd5100789433191779d9c22ae14d"
+ },
+ "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c": {
+  "sha256": "067351daa5cc99fb5cb9d155a2604bed37800b4c501076264a9805b363705c72"
+ },
+ "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/core/dpdk.c": {
+  "sha256": "e4e8296e6ea3a917379d51671fac1a9115abd7969dc5e4d428e88da5a7eb6a32"
+ },
+ "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/lwip/misc.c": {
+  "sha256": "36cb5da464f06f1c4f00a06fe951debf35d63bbdf82fdcb259bcc39c9cc53d67"
+ },
+ "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/net/net.h": {
+  "sha256": "bdcd99878bd8a862d49d135dddc224e759f21a16cc963621962362f89a2eb4c9"
+ },
+ "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/net/tcp.c": {
+  "lines": [
+   [
+    131,
+    138
+   ],
+   [
+    1192,
+    1198
+   ],
+   [
+    1569,
+    1575
+   ]
+  ],
+  "sha256": "aa912e7968c470758c5e797b6c1a81409b234e28e8f460ab32a4a848571cd642",
+  "upstream_sha256": "ec754351e425057558b5de018d5a4f71c6177ef96430b728fa82e109b1030305"
+ },
+ "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/ix/cfg.h": {
+  "sha256": "67bbbcd1291adeb55028cf7f7a91b3bdce505f6dee254db24e5508b3aa572d60"
+ },
+ "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/ix/cpu.h": {
+  "sha256": "a2d284124d2f91f60222511ceb5983198f8d7e50ea3959617fe3dcb3de18c615"
+ },
+ "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/ix/ethfg.h": {
+  "sha256": "8f37677fdf417119c19f299036ab634461426655763a30e9c62bc26154c70e37"
+ },
+ "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwip/opt.h": {
+  "lines": [
+   [
+    997,
+    1010
+   ],
+   [
+    1944,
+    1950
+   ]
+  ],
+  "sha256": "e9af4a590e534d9891381cf1c40a24f5f2aba18113935c63ebb2e416c45ce12a",
+  "upstream_sha256": "4f15b0e760f8d8c3bc78400280207401b7831591e3d25725d78a91a7dd9ee018"
+ },
+ "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwip/tcp_impl.h": {
+  "sha256": "656c5593b2dc394999c13622ed5dadfc33ccbdb7efc33de0323d8b8ed536e124"
+ },
+ "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwipopts.h": {
+  "sha256": "d550fa06e56c4cd3fbb8384d36abceff1399795bc55c5d50e1e94f5a4cd66b81"
+ },
+ "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server": {
+  "sha256": "42696600f264b9987ca5e3834ad8e29fdedeae60f1b17b81bfe1c07d0d22ac07"
+ },
+ "linux-v6.12/include/linux/socket.h": {
+  "sha256": "b92108200a837f42823a0207efdcc2a73039d2abdd7fe5fe0a05d9a0d5e2ec58"
+ },
+ "linux-v6.12/include/net/tcp.h": {
+  "lines": [
+   [
+    123,
+    129
+   ],
+   [
+    133,
+    139
+   ],
+   [
+    144,
+    150
+   ],
+   [
+    240,
+    246
+   ]
+  ],
+  "sha256": "2ecc094ab47428c930c61cfee47a44d5226dddf6a25e8108497d5aa5b8321fd6",
+  "upstream_sha256": "cdf696125e9484f7a5579eb0fa0841acb92f39ba6cd2dab219670e837fcf1b8c"
+ },
+ "linux-v6.12/net/ipv4/tcp_ipv4.c": {
+  "lines": [
+   [
+    3431,
+    3437
+   ],
+   [
+    3459,
+    3484
+   ],
+   [
+    3486,
+    3492
+   ],
+   [
+    3500,
+    3507
+   ]
+  ],
+  "sha256": "f5ba29cd94ad8b80e9e410a06c99caf7959e2fe2a64f71f179765192036c2b4a",
+  "upstream_sha256": "116196ff5c093ed5c239fae1e5ca314b65fc8d3e3073f12f0706822725b52b27"
+ },
+ "linux-v6.12/net/ipv4/tcp_output.c": {
+  "lines": [
+   [
+    2889,
+    2897
+   ]
+  ],
+  "sha256": "d0bd46c32d81ef3f858df0933da5a9b553036118bb0eca8cac2cd06726a41682",
+  "upstream_sha256": "81a3e778a6b698192745c4fc9c50c26245374ffd605b095d894659ca2cbc751a"
+ },
+ "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf": {
+  "sha256": "7b75d5c5073a72734747f5bf63182fccf19e213ba68870723716effec31a2d26"
+ },
+ "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/CMakeLists.txt": {
+  "sha256": "f4cb0ccc99f70173372006c0acdaf3c1a417a7dc227f4ed68b08335e4618297f"
+ },
+ "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/api.c": {
+  "sha256": "e6947fa1d09a05fdf704d0cbecde83ac4978529f45faada9a59b959c91a87726"
+ },
+ "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/config.c": {
+  "sha256": "940690f71ec677143b12e8bd3a1413a732f9c29db2ff116dec4d12329be49c90"
+ },
+ "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/core.c": {
+  "lines": [
+   [
+    1202,
+    1208
+   ]
+  ],
+  "sha256": "50c7f60edb197e54ab415d9dfd95171feeffbd82205437e752f77899159a1441",
+  "upstream_sha256": "1c0c03b2b68885ea6822b8abaf4433e8d66d65dffe74fe6ba18b50412584cf9f"
+ },
+ "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/dpdk_module.c": {
+  "sha256": "16c50f223a719b77dd4ef68bc6a843747499722f2491e5d1ed909504db418a82"
+ },
+ "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/include/mtcp.h": {
+  "sha256": "4ab3877f78fd27bc16aa11a68d6d8da9c421c53ed80f55e354cba1c1c607e05c"
+ },
+ "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/include/tcp_in.h": {
+  "sha256": "80ad8f002048d34b1181e7724e0253eca4da9cc221b77d2a950ba740c794e999"
+ },
+ "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/tcp_in.c": {
+  "sha256": "ce460aeb1cc1923f9b186efec9129bf340d5b14b65b2d883d9bfe52dfc5fd583"
+ },
+ "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/tcp_ring_buffer.c": {
+  "sha256": "e214ca5ebb5b99efd15692c17a0055ea3f011637d1129dba0dc9d4ffc26729f2"
+ },
+ "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs": {
+  "sha256": "7c830b93942ef95e67a25dd31ef5c6e0c47d82edc2f588ab90eb9c56e65f928e"
+ },
+ "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs": {
+  "sha256": "dd14dbeb4e2abb4c4fbb4616422bd277e154c8feb751b738cc252de3d1a09fe3"
+ },
+ "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/src/host.rs": {
+  "lines": [
+   [
+    565,
+    591
+   ]
+  ],
+  "sha256": "a603bc722d88368c8d5440b18f5519c0ff4aac34fe4708c3c02ad2e30c4fe4de",
+  "upstream_sha256": "34a4b8fb64513cd7901b443c4dd2abe3d680150671dc12b3f518c625e408ee67"
+ },
+ "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/src/native.rs": {
+  "lines": [
+   [
+    25,
+    37
+   ]
+  ],
+  "sha256": "825fc83b5d8bf2a47c0721785e07ad205bcf828a1df856d40ddc02eab9692890",
+  "upstream_sha256": "f46b8f545a98a4f0e288e29f0d7791b1ee82eb8ff74512824429d610a13dc0e6"
+ },
+ "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/connection.rs": {
+  "lines": [
+   [
+    549,
+    619
+   ],
+   [
+    3508,
+    3518
+   ]
+  ],
+  "sha256": "6a3b0f4662dfee02224cef80bb6bb76f64b3e67ff5ec7c2b59666769b40666ac",
+  "upstream_sha256": "3a5457ab5fba4f70adfa5c450603f5f0773ef3f937ef97012eea41f7e1f22894"
+ },
+ "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/endpoint.rs": {
+  "lines": [
+   [
+    1241,
+    1265
+   ]
+  ],
+  "sha256": "215b808628300742a48b3b8f63a8e6b2e962f59fec5e79111ab97b800ed05aa1",
+  "upstream_sha256": "883999209fb8c900271fe85502f8e5b662ae836a8400f4a09a0101354c480f1f"
+ },
+ "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/include/seastar/net/net.hh": {
+  "sha256": "06706a5420b13fa66e735d3346aeee1e8ed9e4a45590be5f29b6a53976261322"
+ },
+ "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/include/seastar/net/tcp.hh": {
+  "lines": [
+   [
+    381,
+    420
+   ],
+   [
+    670,
+    676
+   ],
+   [
+    1788,
+    1794
+   ],
+   [
+    1926,
+    1931
+   ]
+  ],
+  "sha256": "c81ed0add3a7ae6b9a10c02fb10fd7f66bed9fbe21c0ec04b5fb2b50c1a89b4b",
+  "upstream_sha256": "da69a9518862c6b32abb0d2da3e0a51d7b4291523c48479a0f6358e3e6f5fd4f"
+ },
+ "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/core/dpdk_rte.cc": {
+  "sha256": "c51f53bfffa4ca17febd10d6729e5ae9debda4fddaf4cc526755d3cc087128a4"
+ },
+ "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/core/reactor.cc": {
+  "lines": [
+   [
+    4086,
+    4094
+   ]
+  ],
+  "sha256": "4ee381a1484ddef08991b7dcb005e23b46ca2fa556a98d5e88ede2cb5c6cb4e7",
+  "upstream_sha256": "0ea9caa698bc0595f67fb7dac87a1c2d3c0b16fa9c9423de99ce1504cc3d4b3d"
+ },
+ "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/core/reactor_backend.cc": {
+  "lines": [
+   [
+    2647,
+    2653
+   ]
+  ],
+  "sha256": "8068422ca2bd5d3025f4af4569ae604d6cc22aef533b59eed3a37088cc66058c",
+  "upstream_sha256": "76a51a3af23113f1139a61ae548cea72910c15298b4dcc43983067909e2582c7"
+ },
+ "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/dpdk.cc": {
+  "sha256": "c5491fc9fa2c1eb4be2b2c11d386bdcdd9f0adbf2296819adfc62f52b6a6294b"
+ },
+ "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/native-stack.cc": {
+  "sha256": "1cf717ff4f129d41cc6b63d04db66a1b8eca3e719cc9abf0f42ae9ac9228241f"
+ },
+ "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/posix-stack.cc": {
+  "lines": [
+   [
+    1174,
+    1185
+   ]
+  ],
+  "sha256": "fce4c6f93863612471eb6e9c2e0bd8d4f34f459dbecdb7fc9b7977b34db87ca6",
+  "upstream_sha256": "9e3f4fec59b0248041c4c53bd4ad928dd9c4636dec5a47752d6c5f3460ea1b7e"
+ }
+}

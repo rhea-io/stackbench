@@ -1,0 +1,340 @@
+"""The provenance gate: generate.py passes on the repository modulo expected_failures.json, and fails, naming the
+setting, on each kind of drift it exists to catch."""
+import csv
+import io
+import json
+import shutil
+import tempfile
+import unittest
+from contextlib import redirect_stderr
+from pathlib import Path
+
+import generate
+
+ROOT = Path(__file__).resolve().parents[2]
+PROVENANCE = Path(generate.PROVENANCE)
+# The campaign render's format on a few rows, its values from Rhea's data-path intents (r650-campaign2).
+RENDER_FIXTURE = ROOT / PROVENANCE / "fixture" / "render_values.csv"
+# A justified gvisor deviation.
+TSO = "Host NIC TSO/GSO (segmentation before AF_PACKET)"
+
+
+class Copy:
+    """A scratch repository holding exactly the files generate.py reads."""
+
+    def __init__(self, files):
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name)
+        for name in files:
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, self.root / name)
+
+    def json(self, name, edit=None):
+        path = self.root / name
+        data = json.loads(path.read_text())
+        if edit:
+            edit(data)
+            path.write_text(json.dumps(data))
+        return data
+
+    def failures(self, **kw):
+        return generate.generate(self.root, **kw)[1]
+
+
+class GateTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.rows, cls.failures, cls.files, cls.notes = generate.generate(ROOT)
+
+    def setUp(self):
+        self.copy = Copy(self.files)
+        self.addCleanup(self.copy.dir.cleanup)
+
+    def spec(self, stack, edit):
+        return self.copy.json(PROVENANCE / "spec" / f"{stack}.json", edit)
+
+    def assertFails(self, failures, *needles):
+        self.assertTrue(any(all(n in f for n in needles) for f in failures),
+                        f"no failure names {needles}: {failures}")
+
+    def test_repository_passes_modulo_expected_failures(self):
+        self.assertEqual(self.failures, [])
+        self.assertEqual(self.notes, [])
+        self.assertEqual({r["stack"] for r in self.rows}, set(generate.STACKS))
+        self.assertEqual(self.copy.failures(), [])
+
+    def test_a_broken_regex_fails(self):
+        self.spec("iip", lambda s: s["rows"][0]["our"].update(regex=r"^#define NUM_RX_DESC \((\d+)\) nothing$"))
+        self.assertFails(self.copy.failures(), "iip/NIC RX descriptors per queue (NUM_RX_DESC)", "matches 0 times")
+
+    def test_code_that_drifts_from_its_spec_fails(self):
+        path = self.copy.root / "stacks/iip/main.c"
+        path.write_text(path.read_text().replace("#define NUM_RX_DESC (1024)", "#define NUM_RX_DESC 1024"))
+        self.assertFails(self.copy.failures(), "iip/NIC RX descriptors per queue (NUM_RX_DESC)", "matches 0 times")
+
+    def test_a_setting_we_start_to_set_fails_its_absent_reader(self):
+        path = self.copy.root / "stacks/gvisor/bridge/lifecycle.go"
+        path.write_text(path.read_text() + "\n// TXChecksumOffload: true\n")
+        self.assertFails(self.copy.failures(), "gvisor/fdbased TXChecksumOffload", "is set at")
+
+    def test_a_corrupt_excerpt_fails(self):
+        name = "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/dpdk.cc"
+        path = self.copy.root / generate.UPSTREAM / name
+        path.write_text(path.read_text() + " ")
+        failures = self.copy.failures()
+        self.assertFails(failures, f"upstream {name}", "sha256")
+        self.assertFails(failures, "seastar/Hardware flow control (--hw-fc)", "sha256")
+
+    def test_an_unlisted_excerpt_fails(self):
+        (self.copy.root / generate.UPSTREAM / "stray.c").write_text("int x;\n")
+        self.assertFails(self.copy.failures(), "upstream stray.c", "not in manifest.json")
+
+    def test_a_pin_that_moves_fails(self):
+        self.spec("ntcp", lambda s: s["pins"][0].update(value="0" * 40))
+        self.assertFails(self.copy.failures(), "ntcp pin", "pins a0b81eed")
+
+    def test_a_justification_for_no_setting_fails(self):
+        self.copy.json(PROVENANCE / "justifications.json",
+                       lambda j: j["gvisor"].update({"no such setting": dict(text="because")}))
+        self.assertFails(self.copy.failures(), "gvisor/no such setting", "justified, but no such setting")
+
+    def test_a_justification_citing_a_line_number_fails(self):
+        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["gvisor"][TSO].update(
+            text="see stacks/gvisor/bridge/lifecycle.go:101"))
+        self.assertFails(self.copy.failures(), f"gvisor/{TSO}", "never by file:line")
+
+    def test_a_cite_that_drifts_fails(self):
+        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["gvisor"][TSO]["cites"][0].update(
+            regex="^// no such comment$"))
+        self.assertFails(self.copy.failures(), f"gvisor/{TSO}", "cite", "matches 0 times")
+
+    def test_a_differing_setting_without_justification_fails(self):
+        setting = TSO
+        self.assertTrue(any(r["setting"] == setting and r["differs"] is True for r in self.rows))
+        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["gvisor"].pop(setting))
+        self.assertFails(self.copy.failures(), f"gvisor/{setting}", "differs from stock with no justification")
+
+    def test_an_expected_failure_without_a_card_fails(self):
+        self.copy.json(PROVENANCE / "expected_failures.json", lambda e: e[0].pop("card"))
+        self.assertFails(self.copy.failures(), "expected failure names no card")
+
+    def test_a_stale_expected_failure_fails(self):
+        # One that no longer differs, one that now has a justification, one that names no setting.
+        self.copy.json(PROVENANCE / "expected_failures.json", lambda e: e.extend([
+            dict(stack="ntcp", setting="SACK", card="c1"), dict(stack="gvisor", setting="nothing", card="c1")]))
+        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["gvisor"].update(
+            {"PACKET_IGNORE_OUTGOING on the AF_PACKET socket": dict(text="a reason")}))
+        failures = self.copy.failures()
+        self.assertFails(failures, "ntcp/SACK", "stale expected failure (c1): no longer an unjustified deviation")
+        self.assertFails(failures, "gvisor/PACKET_IGNORE_OUTGOING on the AF_PACKET socket", "stale expected failure (c345)")
+        self.assertFails(failures, "gvisor/nothing", "stale expected failure (c1): no such setting")
+
+
+class NtcpTsoTest(unittest.TestCase):
+    """The TSO observation: each member's tcp_segmentation block, which must agree with tso.active."""
+
+    def status(self, active, blocks):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "ntcp_status.json"
+        path.write_text(json.dumps({"tso": {"requested": True, "active": active},
+                                    "members": [{"tcp_segmentation": b} for b in blocks]}))
+        return path
+
+    def test_agreeing_members_read(self):
+        block = {"max_aggregate_len": 65535, "max_segments": 64, "max_wire_bytes": 72717}
+        value = json.loads(generate.ntcp_tso(self.status(True, [block, block])))
+        self.assertEqual(value, {"tso.active": True, "members[].tcp_segmentation": [block, block]})
+        self.assertFalse(json.loads(generate.ntcp_tso(self.status(False, [None])))["tso.active"])
+
+    def test_a_member_that_disagrees_fails(self):
+        with self.assertRaisesRegex(generate.SpecError, r"tso.active is true but members\[1\].tcp_segmentation is null"):
+            generate.ntcp_tso(self.status(True, [{"max_segments": 64}, None]))
+        with self.assertRaisesRegex(generate.SpecError, r"tso.active is false but members\[0\]"):
+            generate.ntcp_tso(self.status(False, [{"max_segments": 64}]))
+
+
+class RheaCase(unittest.TestCase):
+    """A scratch repository with a Rhea data-path CSV of a few rows and a copy of the render fixture."""
+
+    FIELDS = ("stack", "profile", "side", "setting", "value", "source", "channel", "category", "fact_field",
+              "overrides_default", "fact_example", "notes")
+
+    def setUp(self):
+        self.copy = Copy(generate.generate(ROOT)[2])
+        self.addCleanup(self.copy.dir.cleanup)
+        self.csv = self.copy.root / "rhea.csv"
+        self.render = self.copy.root / "render_values.csv"
+        shutil.copyfile(RENDER_FIXTURE, self.render)
+        self.rows = [
+            # Every spec row's Rhea setting, with an intent its fact does not contradict.
+            *[dict(stack=stack, profile="p", side=r["rhea"]["side"], setting=r["rhea"]["setting"], value="1",
+                   channel="config", fact_field="log [startup]", fact_example="run: 1")
+              for stack in generate.STACKS
+              for r in json.loads((ROOT / PROVENANCE / "spec" / f"{stack}.json").read_text())["rows"] if "rhea" in r],
+            dict(stack="ix", profile="p", side="server", setting="adaptive-tx", value="on", channel="tuner",
+                 fact_field="nicstat coalesce['tx'] [window-start]", fact_example="run: False"),
+            dict(stack="ix", profile="p", side="server", setting="net.core.default_qdisc", value="fq_codel",
+                 channel="tuner", fact_field="facts.json runtime [pre-run]", fact_example="run: fq_codel"),
+        ]
+        # Only this CSV's intents are under test.
+        expected = self.copy.root / PROVENANCE / "expected_failures.json"
+        expected.write_text(json.dumps([e for e in json.loads(expected.read_text()) if e.get("kind") != "intent"]))
+
+    def write(self):
+        with open(self.csv, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=self.FIELDS, restval="")
+            writer.writeheader()
+            writer.writerows(self.rows)
+
+    def expect(self, **entry):
+        self.copy.json(PROVENANCE / "expected_failures.json", lambda e: e.append(dict(kind="intent", **entry)))
+
+    def joined(self):
+        return self.copy.failures(rhea=self.csv, render=self.render)
+
+
+class RheaTest(RheaCase):
+    """The join of Rhea's data-path CSV and its intent-not-applied check."""
+
+    def test_an_intent_not_applied_fails_unless_expected_with_a_card(self):
+        self.write()
+        self.assertEqual(self.joined(),
+                         ["ix/p/server/adaptive-tx: intent not applied (intent 'on', fact 'run: False')"])
+        self.expect(stack="*", side="server", setting="adaptive-tx", card="c1")
+        self.assertEqual(self.joined(), [])
+
+    def test_a_stale_intent_entry_fails(self):
+        self.rows[-2]["fact_example"] = "run: True"
+        self.write()
+        self.expect(stack="*", side="server", setting="adaptive-tx", card="c1")
+        self.assertEqual(self.joined(),
+                         ["*/adaptive-tx: stale expected intent failure (c1): Rhea's facts no longer contradict it"])
+
+    def test_a_fact_outside_the_window_is_not_compared(self):
+        self.rows[-2]["fact_field"] = "sysfs dump [post-run; R1/pilot dirs only]"
+        self.write()
+        self.assertEqual(self.joined(), [])
+
+    def test_timing_tags(self):
+        self.rows.append(dict(stack="gvisor", profile="p", side="server", setting="tcp-segmentation-offload", value="off",
+                              channel="tuner", fact_field="facts.json runtime [pre-run]", fact_example="run: True"))
+        self.write()
+        rhea = generate.Rhea(self.csv, json.loads((ROOT / PROVENANCE / "rhea_app_set.json").read_text()))
+        valid = {(r["stack"], r["setting"]): r["valid"] for r in rhea.rows}
+        self.assertTrue(valid[("ix", "adaptive-tx")])  # window-start, the last bracket of the field
+        self.assertTrue(valid[("ix", "net.core.default_qdisc")])  # pre-run, tuner-set: after the tuner
+        self.assertFalse(valid[("gvisor", "tcp-segmentation-offload")])  # pre-run, but the agent sets it after start
+
+    def test_a_mapped_setting_rhea_lacks_fails(self):
+        self.rows = [r for r in self.rows if r["setting"] != "GOMAXPROCS"]
+        self.write()
+        self.assertTrue(any("gvisor/GOMAXPROCS" in f and "Rhea has no server row 'GOMAXPROCS'" in f
+                            for f in self.joined()))
+
+
+class RenderTest(RheaCase):
+    """The campaign render as our value: the join on (profile, stack, role, key) and the deviation check on it."""
+
+    def setUp(self):
+        super().setUp()
+        # Only the spec rows' Rhea settings, whose facts agree with their intents: not the two ix rows under test above.
+        self.rows = [r for r in self.rows if (r["stack"], r["profile"]) != ("ix", "p") or r["channel"] == "config"]
+        self.write()
+
+    def edit_render(self, edit):
+        with open(self.render, newline="") as f:
+            rows = list(csv.DictReader(f))
+        rows = edit(rows) or rows
+        with open(self.render, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=generate.RENDER_COLUMNS)
+            writer.writeheader()
+            writer.writerows(rows)
+
+    def set_value(self, stack, key, value, profile=None):
+        def edit(rows):
+            hit = [r for r in rows if r["stack"] == stack and r["key"] == key and profile in (None, r["profile"])]
+            self.assertTrue(hit)
+            for r in hit:
+                r["value"] = value
+        self.edit_render(edit)
+
+    def test_the_render_is_our_value(self):
+        rows, failures, _, notes = generate.generate(self.copy.root, rhea=self.csv, render=self.render)
+        self.assertEqual((failures, notes), ([], []))
+        by = {(r["stack"], r["setting"]): r for r in rows}
+        buffer = by[("ix", "send_buffer -> TCP_SND_BUF")]
+        self.assertEqual((buffer["our_value"], buffer["our_reader"], buffer["stock_value"], buffer["differs"],
+                          buffer["expected_failure_card"]), ("262144", "render", "524288", True, "c363"))
+        # native.py's value (524288) is read for drift but printed nowhere beside the render's.
+        self.assertNotIn("524288", buffer["our_value"] + buffer["our_source"])
+        self.assertIn("render masstree-R1 (plan fixture-masstree-R1-ix, rhea fixture)", buffer["our_source"])
+        self.assertEqual(by[("mtcp", "max_concurrency")]["our_value"], "masstree-R1: 6144; spdk-4c-9k: 1536")
+        # A key the render does not pass reads the stack's default.
+        mtu = by[("seastar", "Port MTU (--mtu)")]
+        self.assertEqual((mtu["our_value"], mtu["differs_basis"]),
+                         ("masstree-R1: 1500; spdk-4c-9k: 9000", "computed from the render: spdk-4c-9k"))
+        self.assertIn("masstree-R1 (plan fixture-masstree-R1-seastar, rhea fixture): not passed; default "
+                      "stacks/seastar/include/seastar/net/net.hh:", mtu["our_source"])
+
+    def test_rhea_without_its_render_fails(self):
+        self.render.unlink()
+        with self.assertRaisesRegex(generate.SpecError, "render values .*render_values.csv are missing"):
+            self.joined()
+        with self.assertRaisesRegex(generate.SpecError, "--rhea and --render go together"):
+            self.copy.failures(rhea=self.csv)
+        with redirect_stderr(io.StringIO()) as err:
+            code = generate.main(["--repo", str(self.copy.root), "--rhea", str(self.csv), "--render", str(self.render)])
+        self.assertEqual(code, 1)
+        self.assertIn("are missing", err.getvalue())
+
+    def test_a_render_with_other_columns_fails(self):
+        self.render.write_text("profile,stack,key,value\n")
+        with self.assertRaisesRegex(generate.SpecError, "columns"):
+            self.joined()
+
+    def test_a_deviating_render_value_without_justification_fails(self):
+        self.set_value("ix", "batch", "32", profile="spdk-4c-9k")
+        self.assertEqual(self.joined(), ["ix/batch (RX frames per pass): differs from stock with no justification"])
+
+    def test_a_render_key_the_spec_lacks_is_reported(self):
+        self.edit_render(lambda rows: rows + [dict(profile="masstree-R1", stack="ix", role="server", key="no_such_key",
+                                                   value="1", rhea_rev="fixture", plan_id="p")])
+        rows, failures, _, notes = generate.generate(self.copy.root, rhea=self.csv, render=self.render)
+        self.assertEqual(failures, [])
+        self.assertEqual(notes, ["render key ix/server/no_such_key (masstree-R1) has no spec row"])
+
+    def test_a_spec_key_the_render_lacks_fails(self):
+        self.edit_render(lambda rows: [r for r in rows if (r["profile"], r["stack"], r["key"]) != (
+            "spdk-4c-9k", "ix", "batch")])
+        self.assertEqual(self.joined(), ["ix/batch (RX frames per pass): the render has no server 'batch' for ix in "
+                                         "spdk-4c-9k"])
+
+    def test_a_key_not_passed_without_a_default_fails(self):
+        self.set_value("ix", "batch", "", profile="masstree-R1")
+        self.assertEqual(self.joined(), ["ix/batch (RX frames per pass): the render passes no 'batch' in masstree-R1 "
+                                         "and the spec names no default"])
+
+    def test_a_key_listed_twice_fails(self):
+        self.edit_render(lambda rows: rows + [r for r in rows if (r["stack"], r["key"]) == ("ix", "batch")][:1])
+        with self.assertRaisesRegex(generate.SpecError, "masstree-R1/ix/server/batch listed twice"):
+            self.joined()
+
+    def test_expected_failures_hold_in_their_mode(self):
+        # Rhea's corrected render (524288) leaves c363 stale; a native-mode entry is not judged on the render.
+        self.set_value("ix", "send_buffer", "524288")
+        self.assertEqual(self.joined(), ["ix/send_buffer -> TCP_SND_BUF: stale expected failure (c363): no longer an "
+                                         "unjustified deviation"])
+        self.set_value("ix", "send_buffer", "262144")
+        self.copy.json(PROVENANCE / "expected_failures.json", lambda e: [
+            x.pop("mode") for x in e if (x.get("stack"), x.get("setting")) == ("mtcp", "NIC RX ring descriptors")])
+        self.assertEqual(self.joined(), ["mtcp/NIC RX ring descriptors: stale expected failure (c348): no longer an "
+                                         "unjustified deviation"])
+        self.assertEqual(self.copy.failures(), [])
+        self.copy.json(PROVENANCE / "expected_failures.json", lambda e: e[0].update(mode="both"))
+        self.assertFails = GateTest.assertFails.__get__(self)
+        self.assertFails(self.copy.failures(), "expected failure mode 'both' is not one of")
+
+
+if __name__ == "__main__":
+    unittest.main()

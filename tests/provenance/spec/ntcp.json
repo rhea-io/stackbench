@@ -1,0 +1,985 @@
+{
+ "stack": "ntcp",
+ "pins": [
+  {
+   "upstream": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe",
+   "file": "stacks/ntcp/Cargo.toml",
+   "regex": "^ntcp-native = \\{ git = \"[^\"]+\", rev = \"([0-9a-f]{40})\" \\}$",
+   "value": "a0b81eedd34d2bca23b0980589c887ea29bf6dfe"
+  }
+ ],
+ "rows": [
+  {
+   "setting": "SACK",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.sack\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.sack = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.sack\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.sack = (.+);$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "RACK loss detection",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.rack\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.rack = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.rack\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.rack = (.+);$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "tail loss probe (TLP)",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.tlp\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.tlp = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.tlp\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.tlp = (.+);$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "TCP timestamps",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.timestamps\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.timestamps = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.timestamps\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.timestamps = (.+);$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "ECN accept",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.ecn\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.ecn = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.ecn\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.ecn = (.+);$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "ECN initiate",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.ecn_initiate\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.ecn_initiate = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.ecn_initiate\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.ecn_initiate = (.+);$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "initial window",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.initial_window\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.initial_window = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.initial_window\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.initial_window = (.+);$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "congestion control",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.congestion_algorithm\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.congestion_algorithm = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.congestion_algorithm\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.congestion_algorithm = (.+);$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "Cubic HyStart",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.cubic_hystart\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.cubic_hystart = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.cubic_hystart\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.cubic_hystart = (.+);$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "Cubic fast convergence",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.cubic_fast_convergence\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.cubic_fast_convergence = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.cubic_fast_convergence\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.cubic_fast_convergence = (.+);$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "PRR",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.prr\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.prr = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.prr\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.prr = (.+);$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "PRR pacing",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.prr_pacing\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.prr_pacing = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.prr_pacing\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.prr_pacing = (.+);$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "RTO min",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.rto_min_us\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.rto_min_us = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.rto_min_us\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.rto_min_us = (.+);$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "adaptive (quick) ACK",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.adaptive_ack\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.adaptive_ack = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.adaptive_ack\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.adaptive_ack = (.+);$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "delayed ACK timeout",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.delayed_ack_us\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.delayed_ack_us = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.delayed_ack_us\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.delayed_ack_us = (.+);$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "TIME_WAIT duration",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.time_wait_us\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.time_wait_us = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.time_wait_us\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.time_wait_us = (.+);$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "receive buffer autotuning max",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.receive_capacity_max\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.receive_capacity_max = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.receive_capacity_max\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.receive_capacity_max = (.+);$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "send buffer autotuning max",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.send_capacity_max\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.send_capacity_max = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.send_capacity_max\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*connection\\.send_capacity_max = (.+);$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "reuse TIME_WAIT on new SYN",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.reuse_time_wait\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*reuse_time_wait: (\\w+),$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.reuse_time_wait\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/adapters/ntcp-native/src/config.rs",
+     "regex": "^\\s*reuse_time_wait: (\\w+),$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "send/receive buffer initial size",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.send_capacity\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/connection.rs",
+     "regex": "^\\s*send_capacity: (\\d+),\\n\\s*receive_capacity: (\\d+),"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.send_capacity\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/connection.rs",
+     "regex": "^\\s*send_capacity: (\\d+),\\n\\s*receive_capacity: (\\d+),"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "Nagle per connection before setsockopt",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.nagle\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/connection.rs",
+     "regex": "^\\s*nagle: (\\w+),$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.nagle\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/connection.rs",
+     "regex": "^\\s*nagle: (\\w+),$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "pacing",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.pacing\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/connection.rs",
+     "regex": "^\\s*pacing: (\\w+),$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.pacing\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/connection.rs",
+     "regex": "^\\s*pacing: (\\w+),$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "max TIME_WAIT records",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.max_time_wait\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/endpoint.rs",
+     "regex": "^\\s*max_time_wait: ([\\d_]+),$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.max_time_wait\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/endpoint.rs",
+     "regex": "^\\s*max_time_wait: ([\\d_]+),$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "IP TTL (hop_limit)",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.hop_limit\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/endpoint.rs",
+     "regex": "^\\s*hop_limit: (\\d+),$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.hop_limit\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/endpoint.rs",
+     "regex": "^\\s*hop_limit: (\\d+),$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "DSCP",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "\\.dscp\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/endpoint.rs",
+     "regex": "^\\s*dscp: (\\d+),$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.dscp\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/endpoint.rs",
+     "regex": "^\\s*dscp: (\\d+),$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "single-segment TLP PTO delayed-ACK term",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "absent": "peer_max_ack_delay",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/connection.rs",
+     "regex": "^\\s*peer_max_ack_delay_us: ([\\d_]+),[\\s\\S]*fn single_tlp_interval[\\s\\S]*?srtt\\.saturating_mul\\((2)\\)\\s*\\.saturating_add\\(self\\.peer_max_ack_delay_ticks\\)",
+     "map": {
+      "499_999, 2": "2*srtt + peer_max_ack_delay_us (499_999 us)"
+     }
+    }
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/net/ipv4/tcp_output.c",
+    "regex": "timeout_us = tp->srtt_us >> 2;\\n\\s*if \\(tp->packets_out == 1\\)\\n\\s*timeout_us \\+= (tcp_rto_min_us)\\(sk\\);",
+    "map": {
+     "tcp_rto_min_us": "2*srtt + tcp_rto_min (200 ms)"
+    }
+   },
+   "differs": "value only",
+   "differs_note": "behaviour identical at rto_min 200 ms: both terms are capped at the RTO deadline, and our rto_min is 200 ms (NetworkConfig::new); the bare engine default of 1 s is not used by our stacks",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "MTU (and so send MSS = MTU - 40)",
+   "category": "S",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "gateway=client_address, mtu=(\\d+),"
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "regex": "NetworkConfig::new\\(IpAddr::V4\\(worker\\.ip\\), (\\d+)\\);"
+   },
+   "observation": "no runtime observation",
+   "render": {
+    "role": "server",
+    "key": "mtu"
+   }
+  },
+  {
+   "setting": "max connections per owner",
+   "category": "arguable",
+   "category_note": "a table limit; no wire effect below it",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^NTCP_MAX_CONNECTIONS = (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/endpoint.rs",
+    "regex": "^\\s*max_connections: (\\d+),$"
+   },
+   "observation": {
+    "key": "ntcp_status.json max_connections_per_owner",
+    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+   },
+   "render": {
+    "role": "server",
+    "key": "max_connections"
+   }
+  },
+  {
+   "setting": "timer wheel preset",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "regex": "network\\.tcp\\.timer_wheel = (TIMER_WHEEL);"
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/endpoint.rs",
+    "regex": "^\\s*timer_wheel: crate::TimerWheel::(\\w+),$"
+   },
+   "differs": false,
+   "differs_note": "TIMER_WHEEL is Datacenter, whose geometry is Internet's since ntcp 9ec0cd9",
+   "observation": {
+    "key": "ntcp_status.json timer_wheel",
+    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+   }
+  },
+  {
+   "setting": "autocorking",
+   "category": "S",
+   "our": {
+    "file": "stacks/ntcp/src/lib.rs",
+    "regex": "network\\.tcp\\.autocorking = (config\\.autocorking);"
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/endpoint.rs",
+    "regex": "^\\s*autocorking: (\\w+),$"
+   },
+   "differs": false,
+   "differs_note": "config.autocorking is true unless the no-autocork diagnostic runs (native.py)",
+   "observation": {
+    "key": "ntcp_status.json autocorking",
+    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+   }
+  },
+  {
+   "setting": "TCP buffer memory thresholds (low/pressure/max)",
+   "category": "S",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "absent": "memory_bytes=(?!,|status\\[\"memory_bytes\"\\])",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/endpoint.rs",
+     "regex": "^\\s*max_buffer_bytes: (.+),\\n\\s*buffer_pressure_bytes: (\\w+),\\n\\s*buffer_low_bytes: (\\w+),$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/stacks/ntcp/src/endpoint.rs",
+    "regex": "^\\s*max_buffer_bytes: (.+),\\n\\s*buffer_pressure_bytes: (\\w+),\\n\\s*buffer_low_bytes: (\\w+),$"
+   },
+   "observation": {
+    "key": "ntcp_status.json memory_source \"ntcp\" (memory_bytes null) and buffer_memory",
+    "checked": "unchecked"
+   }
+  },
+  {
+   "setting": "SO_RCVBUF/SO_SNDBUF semantics",
+   "category": "arguable",
+   "category_note": "what setsockopt does; the app sets none on masstree",
+   "our": {
+    "runtime": "rmem_max/wmem_max read from /proc/sys/net/core at init"
+   },
+   "stock": {
+    "none": "no socket layer: per-connection set_send_buffer/set_receive_buffer"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": "n/a",
+   "differs_note": "stock has no sockets",
+   "observation": {
+    "key": "ntcp_status.json socket_buffers",
+    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+   }
+  },
+  {
+   "setting": "listen backlog clamp (SOMAXCONN)",
+   "category": "H",
+   "our": {
+    "file": "stacks/ntcp/src/owner.rs",
+    "regex": "^const SOMAXCONN: u32 = (\\d+);$"
+   },
+   "stock": {
+    "none": "no listen backlog in ntcp's API"
+   },
+   "differs": "n/a",
+   "differs_note": "a shim limit",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "server port TCP segmentation (TSO) request",
+   "category": "S",
+   "category_note": "decides whether the server takes the GSO path; PortConfig::new's default is false",
+   "our": {
+    "file": "stacks/ntcp/src/dpdk.rs",
+    "regex": "port_config\\.tcp_segmentation = (\\w+);"
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "regex": "^\\s*config\\.tcp_segmentation = (\\w+);$"
+   },
+   "observation": {
+    "key": "ntcp_status.json members[].tcp_segmentation",
+    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)",
+    "reader": "ntcp_tso",
+    "input": "ntcp_status",
+    "detail": [
+     "tso.active must agree on every member, or the reader fails",
+     "tcp_segmentation: max_aggregate_len, max_segments, max_wire_bytes, local_ip_mtu, allow_psh, allow_cwr"
+    ]
+   }
+  },
+  {
+   "setting": "DPDK TCP checksum offload requested",
+   "category": "arguable",
+   "category_note": "CPU only",
+   "our": {
+    "file": "stacks/ntcp/src/dpdk.rs",
+    "regex": "port_config\\.checksum_offload = (\\w+);"
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.checksum_offload\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/src/host.rs",
+     "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?^\\s*checksum_offload: (.+),$"
+    }
+   },
+   "observation": {
+    "key": "ntcp_status.json checksum_offload",
+    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+   }
+  },
+  {
+   "setting": "RX descriptors per queue",
+   "category": "H",
+   "our": {
+    "file": "stacks/ntcp/src/dpdk.rs",
+    "absent": "\\.rx_desc\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/src/host.rs",
+     "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?^\\s*rx_desc: (.+),$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.rx_desc\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/src/host.rs",
+     "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?^\\s*rx_desc: (.+),$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "TX descriptors per queue",
+   "category": "H",
+   "our": {
+    "file": "stacks/ntcp/src/dpdk.rs",
+    "absent": "\\.tx_desc\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/src/host.rs",
+     "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?^\\s*tx_desc: (.+),$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.tx_desc\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/src/host.rs",
+     "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?^\\s*tx_desc: (.+),$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "mbufs per queue",
+   "category": "H",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "absent": "mbufs_per_queue=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/src/host.rs",
+     "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?^\\s*mbufs_per_queue: (.+),$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.mbufs_per_queue\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/src/host.rs",
+     "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?^\\s*mbufs_per_queue: (.+),$"
+    }
+   },
+   "observation": {
+    "key": "ntcp_status.json mbufs_per_queue",
+    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+   }
+  },
+  {
+   "setting": "mbuf data room at MTU 1500",
+   "category": "H",
+   "our": {
+    "manual": "dpdk.rs mbuf_room changes it above MTU 1500 only"
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/src/host.rs",
+    "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?^\\s*mbuf_data_size: (.+),$"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "unchanged at MTU 1500",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "RSS spreading",
+   "category": "H",
+   "our": {
+    "file": "stacks/ntcp/src/dpdk.rs",
+    "regex": "port_config\\.rss = (owners > 1);"
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "regex": "^\\s*config\\.rss = (args\\.members\\.is_some\\(\\))"
+   },
+   "differs": false,
+   "differs_note": "both spread over RSS with more than one member",
+   "observation": {
+    "key": "ntcp_status.json steering",
+    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+   }
+  },
+  {
+   "setting": "TCP LRO",
+   "category": "arguable",
+   "category_note": "NIC aggregation",
+   "our": {
+    "file": "stacks/ntcp/src/dpdk.rs",
+    "absent": "\\.tcp_lro\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/src/host.rs",
+     "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?^\\s*tcp_lro: (.+),$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.tcp_lro\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/src/host.rs",
+     "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?^\\s*tcp_lro: (.+),$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "TX fast-free",
+   "category": "H",
+   "our": {
+    "file": "stacks/ntcp/src/dpdk.rs",
+    "absent": "\\.fast_free_tx\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/src/host.rs",
+     "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?^\\s*fast_free_tx: (.+),$"
+    }
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "absent": "\\.fast_free_tx\\s*=",
+    "default": {
+     "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/src/host.rs",
+     "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?^\\s*fast_free_tx: (.+),$"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "RX burst per poll",
+   "category": "H",
+   "our": {
+    "manual": "ntcp-io-dpdk's RX_BURST_LEN, never set by the shim"
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/src/native.rs",
+    "regex": "^pub\\(crate\\) const RX_BURST_LEN: usize = (\\d+);$"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "the same crate constant",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "TX copybreak",
+   "category": "arguable",
+   "category_note": "copy vs attach; CPU per byte",
+   "our": {
+    "manual": "ntcp-io-dpdk's DEFAULT_TX_COPYBREAK, never set by the shim"
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/src/native.rs",
+    "regex": "^pub const DEFAULT_TX_COPYBREAK: usize = (\\d+);$"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "the same crate constant",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "mlx5 devargs",
+   "category": "arguable",
+   "category_note": "mlx5 flow engine; steering setup",
+   "our": {
+    "file": "stacks/ntcp/src/config.rs",
+    "regex": "^pub const DEFAULT_DEVARGS: &str = \"([^\"]+)\";$"
+   },
+   "stock": {
+    "manual": "dpdk_echo passes --dev as given"
+   },
+   "differs": "n/a",
+   "differs_note": "ntcp has no default",
+   "observation": {
+    "key": "ntcp_status.json eal_args",
+    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+   }
+  },
+  {
+   "setting": "work per drive (WORK_BUDGET rx/tx/timers/events)",
+   "category": "H",
+   "our": {
+    "file": "stacks/ntcp/src/owner.rs",
+    "regex": "^const WORK_BUDGET: WorkBudget = WorkBudget::new\\((.+)\\);$"
+   },
+   "stock": {
+    "excerpt": "ntcp-a0b81eedd34d2bca23b0980589c887ea29bf6dfe/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "regex": "let budget = WorkBudget::new\\((.+)\\);"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "frames received per service (SERVICE_RECEIVE_BUDGET)",
+   "category": "H",
+   "our": {
+    "file": "stacks/ntcp/src/owner.rs",
+    "regex": "^const SERVICE_RECEIVE_BUDGET: usize = (\\d+);$"
+   },
+   "stock": {
+    "manual": "one drive of 64 per dpdk_echo loop iteration"
+   },
+   "differs": true,
+   "differs_note": "300 frames per service against one 64-frame drive per iteration",
+   "observation": {
+    "key": "ntcp_status.json members[].rx_frame_budget",
+    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+   }
+  },
+  {
+   "setting": "serve in read/write after gap (CALL_RECEIVE_GAP_NS)",
+   "category": "H",
+   "our": {
+    "file": "stacks/ntcp/src/owner.rs",
+    "regex": "^const CALL_RECEIVE_GAP_NS: u64 = ([\\d_]+);$"
+   },
+   "stock": {
+    "none": "dpdk_echo drives every loop iteration"
+   },
+   "differs": true,
+   "differs_note": "a shim interval",
+   "observation": {
+    "key": "ntcp_status.json members[].poll_gap",
+    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+   }
+  },
+  {
+   "setting": "RX mode",
+   "category": "H",
+   "our": {
+    "manual": "busy-polled backend"
+   },
+   "stock": {
+    "manual": "dpdk_echo's drive loop"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "both busy poll",
+   "observation": "no runtime observation"
+  }
+ ]
+}

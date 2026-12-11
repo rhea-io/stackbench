@@ -1,0 +1,783 @@
+{
+ "stack": "mtcp",
+ "vendored": [
+  "stacks/mtcp/mtcp/"
+ ],
+ "rows": [
+  {
+   "setting": "num_cores",
+   "category": "arguable",
+   "category_note": "thread/queue count on the owner axis; no wire effect",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^num_cores = \\{(workers)\\}$"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf",
+    "regex": "^num_cores = (\\S+)$"
+   },
+   "differs": true,
+   "differs_note": "the owner count against the sample's 1",
+   "observation": {
+    "key": "server log 'Number of CPU cores to use'",
+    "checked": "unchecked"
+   },
+   "rhea": {
+    "setting": "num_cores / core_mask",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "num_cores"
+   }
+  },
+  {
+   "setting": "core_mask",
+   "category": "arguable",
+   "category_note": "which lcores host the owners; no wire effect",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^core_mask = \\{(\\(1 << workers\\) - 1):04x\\}$"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf",
+    "regex": "^core_mask = (\\S+)$"
+   },
+   "differs": true,
+   "differs_note": "the owners' mask against the sample's 0004",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: unset",
+   "rhea": {
+    "setting": "num_cores / core_mask",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "core_mask"
+   }
+  },
+  {
+   "setting": "num_mem_ch",
+   "category": "arguable",
+   "category_note": "DPDK memory channels; no wire effect",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^num_mem_ch = (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf",
+    "regex": "^num_mem_ch = (\\S+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: 4",
+   "rhea": {
+    "setting": "num_mem_ch",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "num_mem_ch"
+   }
+  },
+  {
+   "setting": "max_concurrency",
+   "category": "arguable",
+   "category_note": "per-core stream table size",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^max_concurrency = (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf",
+    "regex": "^max_concurrency = (\\S+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: 10000",
+   "rhea": {
+    "setting": "max_concurrency",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "max_concurrency"
+   }
+  },
+  {
+   "setting": "max_num_buffers",
+   "category": "H",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^max_num_buffers = (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf",
+    "regex": "^max_num_buffers = (\\S+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: 10000",
+   "rhea": {
+    "setting": "max_num_buffers",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "max_num_buffers"
+   }
+  },
+  {
+   "setting": "rcvbuf (advertised window)",
+   "category": "S",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^rcvbuf = (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf",
+    "regex": "^rcvbuf = (\\S+)$"
+   },
+   "observation": {
+    "key": "server log 'Receive buffer size'",
+    "checked": "unchecked"
+   },
+   "upstream_note": "upstream 0463aad5: 8192",
+   "rhea": {
+    "setting": "rcvbuf",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "rcvbuf"
+   }
+  },
+  {
+   "setting": "sndbuf",
+   "category": "S",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^sndbuf = (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf",
+    "regex": "^sndbuf = (\\S+)$"
+   },
+   "observation": {
+    "key": "server log 'Send buffer size'",
+    "checked": "unchecked"
+   },
+   "upstream_note": "upstream 0463aad5: 8192",
+   "rhea": {
+    "setting": "sndbuf",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "sndbuf"
+   }
+  },
+  {
+   "setting": "mtu -> MSS",
+   "category": "S",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^mtu = (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf",
+    "absent": "^mtu\\s*=",
+    "default": {
+     "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/config.c",
+     "regex": "^\\s*\\.mtu\\s*=\\s*(\\d+),$"
+    }
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: 1460",
+   "rhea": {
+    "setting": "mtu",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "mtu"
+   }
+  },
+  {
+   "setting": "NIC RX ring descriptors",
+   "category": "H",
+   "category_note": "the harness writes 2048 (338922891); the import's default is 1024; the campaign's Rhea renders 1024",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^rx_descriptor = (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf",
+    "absent": "^rx_descriptor\\s*=",
+    "default": {
+     "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/config.c",
+     "regex": "^\\s*\\.rx_descriptor\\s*=\\s*(\\d+),$"
+    }
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: 128",
+   "rhea": {
+    "setting": "rx_descriptor",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "rx_descriptor"
+   }
+  },
+  {
+   "setting": "NIC TX ring descriptors",
+   "category": "H",
+   "category_note": "the harness writes 2048 (338922891); the import's default is 1024",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^tx_descriptor = (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf",
+    "absent": "^tx_descriptor\\s*=",
+    "default": {
+     "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/config.c",
+     "regex": "^\\s*\\.tx_descriptor\\s*=\\s*(\\d+),$"
+    }
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: 128",
+   "rhea": {
+    "setting": "tx_descriptor",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "tx_descriptor"
+   }
+  },
+  {
+   "setting": "tcp_timeout",
+   "category": "arguable",
+   "category_note": "idle-connection reaper; -1 disables it",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^tcp_timeout = (\\S+)$"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf",
+    "regex": "^tcp_timeout = (\\S+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: 30",
+   "rhea": {
+    "setting": "tcp_timeout / tcp_timewait",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "tcp_timeout"
+   }
+  },
+  {
+   "setting": "tcp_timewait",
+   "category": "S",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^tcp_timewait = (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf",
+    "regex": "^tcp_timewait = (\\S+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: 0",
+   "rhea": {
+    "setting": "tcp_timeout / tcp_timewait",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "tcp_timewait"
+   }
+  },
+  {
+   "setting": "congestion control",
+   "category": "S",
+   "our": {
+    "manual": "built-in Reno; our CMakeLists defines no USE_CCP"
+   },
+   "stock": {
+    "manual": "the same build"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "neither build enables CCP",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "initial cwnd",
+   "category": "S",
+   "our": {
+    "file": "stacks/mtcp/mtcp/include/tcp_in.h",
+    "regex": "^#define TCP_INIT_CWND\\s+(\\d+)$"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/include/tcp_in.h",
+    "regex": "^#define TCP_INIT_CWND\\s+(\\d+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: 2"
+  },
+  {
+   "setting": "SACK",
+   "category": "S",
+   "our": {
+    "file": "stacks/mtcp/mtcp/include/mtcp.h",
+    "regex": "^#define TCP_OPT_SACK_ENABLED\\s+(\\w+)"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/include/mtcp.h",
+    "regex": "^#define TCP_OPT_SACK_ENABLED\\s+(\\w+)"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: TRUE"
+  },
+  {
+   "setting": "TCP timestamps",
+   "category": "S",
+   "our": {
+    "file": "stacks/mtcp/mtcp/include/mtcp.h",
+    "regex": "^#define TCP_OPT_TIMESTAMP_ENABLED\\s+(\\w+)"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/include/mtcp.h",
+    "regex": "^#define TCP_OPT_TIMESTAMP_ENABLED\\s+(\\w+)"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: TRUE"
+  },
+  {
+   "setting": "window scale",
+   "category": "S",
+   "our": {
+    "file": "stacks/mtcp/mtcp/include/tcp_in.h",
+    "regex": "^#define TCP_DEFAULT_WSCALE\\s+(\\d+)$"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/include/tcp_in.h",
+    "regex": "^#define TCP_DEFAULT_WSCALE\\s+(\\d+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: 7"
+  },
+  {
+   "setting": "MSS and initial window",
+   "category": "S",
+   "our": {
+    "file": "stacks/mtcp/mtcp/include/tcp_in.h",
+    "regex": "^#define TCP_DEFAULT_MSS\\s+(\\(CONFIG\\.mtu - 40\\))\\n#define TCP_DEFAULT_WSCALE.*\\n#define TCP_INITIAL_WINDOW\\s+(\\(.+?\\))"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/include/tcp_in.h",
+    "regex": "^#define TCP_DEFAULT_MSS\\s+(\\(CONFIG\\.mtu - 40\\))\\n#define TCP_DEFAULT_WSCALE.*\\n#define TCP_INITIAL_WINDOW\\s+(\\(.+?\\))"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "RTO (initial, FIN)",
+   "category": "S",
+   "our": {
+    "file": "stacks/mtcp/mtcp/include/tcp_in.h",
+    "regex": "^#define TCP_INITIAL_RTO\\s+(\\(.+?\\))\\s.*\\n#define TCP_FIN_RTO\\s+(\\(.+?\\))\\s"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/include/tcp_in.h",
+    "regex": "^#define TCP_INITIAL_RTO\\s+(\\(.+?\\))\\s.*\\n#define TCP_FIN_RTO\\s+(\\(.+?\\))\\s"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: (MSEC_TO_USEC(500), (MSEC_TO_USEC(500)"
+  },
+  {
+   "setting": "retry limits (RTX, SYN, backoff)",
+   "category": "S",
+   "our": {
+    "file": "stacks/mtcp/mtcp/include/tcp_in.h",
+    "regex": "^#define TCP_MAX_RTX\\s+(\\d+)\\n#define TCP_MAX_SYN_RETRY\\s+(\\d+)\\n#define TCP_MAX_BACKOFF\\s+(\\d+)$"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/include/tcp_in.h",
+    "regex": "^#define TCP_MAX_RTX\\s+(\\d+)\\n#define TCP_MAX_SYN_RETRY\\s+(\\d+)\\n#define TCP_MAX_BACKOFF\\s+(\\d+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: 16, 7, 7"
+  },
+  {
+   "setting": "timer tick",
+   "category": "S",
+   "our": {
+    "file": "stacks/mtcp/mtcp/include/tcp_in.h",
+    "regex": "^#define TIME_TICK\\s+(\\(1000000/HZ\\))"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/include/tcp_in.h",
+    "regex": "^#define TIME_TICK\\s+(\\(1000000/HZ\\))"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: (1000000/HZ)"
+  },
+  {
+   "setting": "ACK policy (no delayed-ACK timer)",
+   "category": "S",
+   "our": {
+    "manual": "one aggregated ACK per stream per pass"
+   },
+   "stock": {
+    "manual": "the same"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep read both ACK paths (core.c, tcp_in.c) as the same",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "TSO",
+   "category": "S",
+   "our": {
+    "file": "stacks/mtcp/mtcp/dpdk_module.c",
+    "absent": "TX_OFFLOAD_TCP_TSO"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/dpdk_module.c",
+    "absent": "TX_OFFLOAD_TCP_TSO"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: unset"
+  },
+  {
+   "setting": "LRO",
+   "category": "arguable",
+   "category_note": "NIC aggregation; mTCP's RX path changes with it",
+   "our": {
+    "file": "stacks/mtcp/mtcp/CMakeLists.txt",
+    "absent": "ENABLELRO"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/CMakeLists.txt",
+    "absent": "ENABLELRO"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: unset"
+  },
+  {
+   "setting": "TX checksum offload request",
+   "category": "arguable",
+   "category_note": "requested on both; ours is masked by device caps (705027122)",
+   "our": {
+    "file": "stacks/mtcp/mtcp/dpdk_module.c",
+    "regex": "\\.offloads\\s*=\\s*\\(RTE_ETH_TX_OFFLOAD_(IPV4)_CKSUM \\|\\s*RTE_ETH_TX_OFFLOAD_(UDP)_CKSUM \\|\\s*RTE_ETH_TX_OFFLOAD_(TCP)_CKSUM\\)"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/dpdk_module.c",
+    "regex": "\\.offloads\\s*=\\s*\\(RTE_ETH_TX_OFFLOAD_(IPV4)_CKSUM \\|\\s*RTE_ETH_TX_OFFLOAD_(UDP)_CKSUM \\|\\s*RTE_ETH_TX_OFFLOAD_(TCP)_CKSUM\\)"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: IPV4, UDP, TCP"
+  },
+  {
+   "setting": "RX checksum status check",
+   "category": "arguable",
+   "category_note": "RX validity on the CPU path",
+   "our": {
+    "file": "stacks/mtcp/mtcp/dpdk_module.c",
+    "regex": "^\\s*if \\(\\(m->ol_flags & \\((RTE_MBUF_F_RX_L4_CKSUM_BAD \\| RTE_MBUF_F_RX_IP_CKSUM_BAD)\\)\\) != 0\\) \\{$",
+    "map": {
+     "RTE_MBUF_F_RX_L4_CKSUM_BAD | RTE_MBUF_F_RX_IP_CKSUM_BAD": "drop on any BAD bit (NONE included)"
+    }
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/dpdk_module.c",
+    "regex": "^\\s*if \\(\\(m->ol_flags & \\((RTE_MBUF_F_RX_L4_CKSUM_BAD \\| RTE_MBUF_F_RX_IP_CKSUM_BAD)\\)\\) != 0\\) \\{$",
+    "map": {
+     "RTE_MBUF_F_RX_L4_CKSUM_BAD | RTE_MBUF_F_RX_IP_CKSUM_BAD": "drop on any BAD bit (NONE included)"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "RX_OFFLOAD_RSS_HASH",
+   "category": "H",
+   "our": {
+    "file": "stacks/mtcp/mtcp/dpdk_module.c",
+    "absent": "RSS_HASH"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/dpdk_module.c",
+    "absent": "RSS_HASH"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: unset"
+  },
+  {
+   "setting": "RSS key",
+   "category": "H",
+   "category_note": "the PMD's default key on both",
+   "our": {
+    "file": "stacks/mtcp/mtcp/dpdk_module.c",
+    "absent": "^\\s*port_conf\\.rx_adv_conf\\.rss_conf\\.rss_key = "
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/dpdk_module.c",
+    "absent": "^\\s*port_conf\\.rx_adv_conf\\.rss_conf\\.rss_key = "
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: 0x05 x 52 bytes (rss_key_len 40 on net_mlx)"
+  },
+  {
+   "setting": "RSS hash fields",
+   "category": "H",
+   "our": {
+    "file": "stacks/mtcp/mtcp/dpdk_module.c",
+    "regex": "\\.rss_hf = \\s*RTE_ETH_RSS_(TCP) \\| RTE_ETH_RSS_(UDP) \\|\\s*RTE_ETH_RSS_(IP)\\n#endif"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/dpdk_module.c",
+    "regex": "\\.rss_hf = \\s*RTE_ETH_RSS_(TCP) \\| RTE_ETH_RSS_(UDP) \\|\\s*RTE_ETH_RSS_(IP)\\n#endif"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: TCP, UDP, IP, L2_PAYLOAD"
+  },
+  {
+   "setting": "RX/TX queue on lcore 0",
+   "category": "H",
+   "our": {
+    "manual": "patched (ceb3f0003): lcore 0 gets a queue"
+   },
+   "stock": {
+    "manual": "the import excludes lcore 0 (rxlcore_id != 0)"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "ceb3f0003 against the import",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "ring thresholds",
+   "category": "H",
+   "our": {
+    "file": "stacks/mtcp/mtcp/dpdk_module.c",
+    "regex": "^#define RX_PTHRESH\\s+(\\d+).*\\n#define RX_HTHRESH\\s+(\\d+).*\\n#define RX_WTHRESH\\s+(\\d+)"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/dpdk_module.c",
+    "regex": "^#define RX_PTHRESH\\s+(\\d+).*\\n#define RX_HTHRESH\\s+(\\d+).*\\n#define RX_WTHRESH\\s+(\\d+)"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: 8, 8, 4"
+  },
+  {
+   "setting": "mbuf count per pool (NB_MBUF)",
+   "category": "H",
+   "our": {
+    "file": "stacks/mtcp/mtcp/dpdk_module.c",
+    "regex": "^#define NB_MBUF\\s+(\\d+)$"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/dpdk_module.c",
+    "regex": "^#define NB_MBUF\\s+(\\d+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: 8192"
+  },
+  {
+   "setting": "mbuf data size (BUF_SIZE, LRO off)",
+   "category": "H",
+   "our": {
+    "file": "stacks/mtcp/mtcp/dpdk_module.c",
+    "regex": "^#define BUF_SIZE\\s+(\\d+)\\n#endif /\\* !ENABLELRO \\*/"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/dpdk_module.c",
+    "regex": "^#define BUF_SIZE\\s+(\\d+)\\n#endif /\\* !ENABLELRO \\*/"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: 2048"
+  },
+  {
+   "setting": "MAX_PKT_BURST",
+   "category": "arguable",
+   "category_note": "RX/TX batch; CPU per packet",
+   "our": {
+    "file": "stacks/mtcp/mtcp/dpdk_module.c",
+    "regex": "^#define MAX_PKT_BURST\\s+(\\d+)"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/dpdk_module.c",
+    "regex": "^#define MAX_PKT_BURST\\s+(\\d+)"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: 64"
+  },
+  {
+   "setting": "polling (ENFORCE_RX_IDLE)",
+   "category": "arguable",
+   "category_note": "busy poll unless built otherwise",
+   "our": {
+    "file": "stacks/mtcp/mtcp/CMakeLists.txt",
+    "absent": "ENFORCE_RX_IDLE"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/CMakeLists.txt",
+    "absent": "ENFORCE_RX_IDLE"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: unset"
+  },
+  {
+   "setting": "flow control",
+   "category": "H",
+   "our": {
+    "file": "stacks/mtcp/mtcp/dpdk_module.c",
+    "regex": "fc_conf\\.mode = (RTE_ETH_FC_NONE);"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/dpdk_module.c",
+    "regex": "fc_conf\\.mode = (RTE_ETH_FC_NONE);"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: none"
+  },
+  {
+   "setting": "eal_allow",
+   "category": "H",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "absent": "^eal_allow"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/config.c",
+    "absent": "eal_allow"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: unset"
+  },
+  {
+   "setting": "mlockall",
+   "category": "arguable",
+   "category_note": "startup memory; no data-path effect after",
+   "our": {
+    "file": "stacks/mtcp/mtcp/core.c",
+    "regex": "mlockall\\((MCL_CURRENT \\| MCL_ONFAULT)\\)"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/core.c",
+    "regex": "mlockall\\((MCL_CURRENT)\\)"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: MCL_CURRENT"
+  },
+  {
+   "setting": "FIN retransmit under zero window (KeepFINAlive)",
+   "category": "S",
+   "our": {
+    "file": "stacks/mtcp/mtcp/tcp_in.c",
+    "regex": "^(KeepFINAlive)\\(tcp_stream \\*cur_stream"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/tcp_in.c",
+    "absent": "KeepFINAlive"
+   },
+   "differs": true,
+   "differs_note": "a patch (8002c13d1) the import does not have",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: unset"
+  },
+  {
+   "setting": "level-triggered readiness re-arm",
+   "category": "arguable",
+   "category_note": "event delivery timing, not TCP",
+   "our": {
+    "manual": "patched eventpoll.c (681332346)"
+   },
+   "stock": {
+    "manual": "the import's eventpoll.c"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "681332346 against the import",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "NIC max RX frame (port MTU)",
+   "category": "H",
+   "category_note": "a fact: hard-coded 9018 since the import, whatever mtu the configuration names",
+   "our": {
+    "file": "stacks/mtcp/mtcp/dpdk_module.c",
+    "regex": "^\\s*\\.mtu = (RTE_ETHER_HDR_LEN \\+ RTE_ETHER_CRC_LEN \\+ 9000),"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/dpdk_module.c",
+    "regex": "^\\s*\\.mtu = (RTE_ETHER_HDR_LEN \\+ RTE_ETHER_CRC_LEN \\+ 9000),"
+   },
+   "observation": {
+    "key": "dpdk_telemetry /ethdev/info mtu (window end)",
+    "checked": "unchecked"
+   }
+  },
+  {
+   "setting": "out-of-order fragment pool",
+   "category": "S",
+   "our": {
+    "file": "stacks/mtcp/mtcp/tcp_ring_buffer.c",
+    "regex": "MPCreate\\(pool_name, sizeof\\(struct fragment_ctx\\),\\s*sizeof\\(struct fragment_ctx\\) \\* (.*?)\\);"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/tcp_ring_buffer.c",
+    "regex": "MPCreate\\(pool_name, sizeof\\(struct fragment_ctx\\),\\s*sizeof\\(struct fragment_ctx\\) \\* (.*?)\\);"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: cnum"
+  },
+  {
+   "setting": "listen backlog cap (BACKLOG_SIZE)",
+   "category": "H",
+   "our": {
+    "file": "stacks/mtcp/mtcp/include/mtcp.h",
+    "regex": "^#define BACKLOG_SIZE\\s+\\((.+)\\)$"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/include/mtcp.h",
+    "regex": "^#define BACKLOG_SIZE\\s+\\((.+)\\)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: 10*1024"
+  },
+  {
+   "setting": "listen() backlog check",
+   "category": "H",
+   "our": {
+    "file": "stacks/mtcp/mtcp/api.c",
+    "absent": "backlog > CONFIG\\.max_concurrency"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/api.c",
+    "absent": "backlog > CONFIG\\.max_concurrency"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: backlog <= 0 || backlog > CONFIG.max_concurrency"
+  },
+  {
+   "setting": "build flags",
+   "category": "arguable",
+   "category_note": "the build's definitions; optimisation from the build type (RelWithDebInfo, -O2)",
+   "our": {
+    "file": "stacks/mtcp/mtcp/CMakeLists.txt",
+    "regex": "^target_compile_options\\(mtcp PUBLIC\\n\\s+(-DALLOW_EXPERIMENTAL_API)\\n\\s+(-DDBGERR)\\n"
+   },
+   "stock": {
+    "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/CMakeLists.txt",
+    "regex": "^target_compile_options\\(mtcp PUBLIC\\n\\s+(-DALLOW_EXPERIMENTAL_API)\\n\\s+(-DDBGERR)\\n"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 0463aad5: -DNDEBUG -g -O3 -DNETSTAT -DINFO -DDBGERR -DDBGCERR"
+  }
+ ]
+}

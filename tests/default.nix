@@ -74,13 +74,16 @@ let
     };
   };
 
+  # The data-path provenance gate (tests/provenance), which tests.selftest builds.
+  provenance = import ./provenance { inherit pkgs; };
+
   selftest = import ./selftest {
-    inherit pkgs kernelPackages guests profileTools traceTools;
+    inherit pkgs kernelPackages guests profileTools traceTools provenance;
     plugins = { inherit smoke; } // plugins;
   };
 in
 {
-  inherit defaultKernel hostTools bareTools selftest smoke profileTools traceTools;
+  inherit defaultKernel hostTools bareTools selftest smoke profileTools traceTools provenance;
   benchmarks = plugins;
   kernels = lib.mapAttrs (_: kp: kp.kernel.version) kernelPackages;
   agent = guest.agent;

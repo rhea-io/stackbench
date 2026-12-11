@@ -1,0 +1,895 @@
+{
+ "stack": "ix",
+ "vendored": [
+  "stacks/ix/"
+ ],
+ "rows": [
+  {
+   "setting": "send_buffer -> TCP_SND_BUF",
+   "category": "arguable",
+   "category_note": "lwIP send window (S) and socket ring (H) from one key",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^send_buffer=(\\d+)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
+    "regex": "^send_buffer=(\\S+)$"
+   },
+   "observation": {
+    "key": "server log 'set the length of send buffer to %d'",
+    "checked": "unchecked"
+   },
+   "upstream_note": "upstream 550bf28: 65536",
+   "rhea": {
+    "setting": "send_buffer / recv_buffer",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "send_buffer"
+   }
+  },
+  {
+   "setting": "recv_buffer -> TCP_WND",
+   "category": "S",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^recv_buffer=(\\d+)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
+    "regex": "^recv_buffer=(\\S+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 2048 * TCP_MSS",
+   "rhea": {
+    "setting": "send_buffer / recv_buffer",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "recv_buffer"
+   }
+  },
+  {
+   "setting": "mtu -> TCP_MSS",
+   "category": "S",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^mtu=(\\d+)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
+    "regex": "^mtu=(\\S+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 1460",
+   "rhea": {
+    "setting": "mtu",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "mtu"
+   }
+  },
+  {
+   "setting": "NIC RX ring descriptors",
+   "category": "H",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^rx_descriptor=(\\d+)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
+    "regex": "^rx_descriptor=(\\S+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 512",
+   "rhea": {
+    "setting": "rx_descriptor",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "rx_descriptor"
+   }
+  },
+  {
+   "setting": "NIC TX ring descriptors",
+   "category": "H",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^tx_descriptor=(\\d+)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
+    "regex": "^tx_descriptor=(\\S+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 4096",
+   "rhea": {
+    "setting": "tx_descriptor",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "tx_descriptor"
+   }
+  },
+  {
+   "setting": "maximum_flow (pool sizing)",
+   "category": "H",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^IX_MAXIMUM_FLOW = (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
+    "regex": "^maximum_flow=(\\d+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: unset",
+   "rhea": {
+    "setting": "maximum_flow",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "maximum_flow"
+   }
+  },
+  {
+   "setting": "batch (RX frames per pass)",
+   "category": "arguable",
+   "category_note": "frames per pass: CPU per packet, no wire effect",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^batch=(\\d+)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
+    "regex": "^batch=(\\S+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 64",
+   "rhea": {
+    "setting": "batch",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "batch"
+   }
+  },
+  {
+   "setting": "cpu list",
+   "category": "H",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^cpu=\\[\\{(cpus)\\}\\]$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
+    "regex": "^cpu=(\\S+)$"
+   },
+   "differs": false,
+   "differs_note": "the owners' CPUs on the owner axis against the sample's",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 0",
+   "rhea": {
+    "setting": "cpu",
+    "side": "server"
+   },
+   "render": {
+    "role": "server",
+    "key": "cpu"
+   }
+  },
+  {
+   "setting": "NCPU",
+   "category": "arguable",
+   "category_note": "array bounds; no wire effect",
+   "our": {
+    "file": "stacks/ix/inc/ix/cpu.h",
+    "regex": "^#define NCPU\\s+(\\d+)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/ix/cpu.h",
+    "regex": "^#define NCPU\\s+(\\d+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 128"
+  },
+  {
+   "setting": "CFG_MAX_CPU",
+   "category": "arguable",
+   "category_note": "array bounds; no wire effect",
+   "our": {
+    "file": "stacks/ix/inc/ix/cfg.h",
+    "regex": "^#define CFG_MAX_CPU\\s+(\\d+)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/ix/cfg.h",
+    "regex": "^#define CFG_MAX_CPU\\s+(\\d+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 128"
+  },
+  {
+   "setting": "timestamp key (outbound SYN TS)",
+   "category": "S",
+   "our": {
+    "manual": "config key 'timestamp' never written: no TS on our SYNs"
+   },
+   "stock": {
+    "manual": "the same key, unset in ix.conf.server"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "neither sets it",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "target_hint_*",
+   "category": "H",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "absent": "target_hint"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
+    "absent": "target_hint"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "TCP timestamps (LWIP_TCP_TIMESTAMPS)",
+   "category": "S",
+   "our": {
+    "file": "stacks/ix/inc/lwip/lwipopts.h",
+    "regex": "^#define LWIP_TCP_TIMESTAMPS (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwipopts.h",
+    "regex": "^#define LWIP_TCP_TIMESTAMPS (\\d+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 0"
+  },
+  {
+   "setting": "window scale",
+   "category": "S",
+   "our": {
+    "file": "stacks/ix/inc/lwip/lwipopts.h",
+    "regex": "^#define LWIP_WND_SCALE (\\d+)\\n#define TCP_RCV_SCALE (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwipopts.h",
+    "regex": "^#define LWIP_WND_SCALE (\\d+)\\n#define TCP_RCV_SCALE (\\d+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 1, 7"
+  },
+  {
+   "setting": "TS option decode (PAWS)",
+   "category": "S",
+   "our": {
+    "manual": "patched (24b25696): timestamp top byte decoded"
+   },
+   "stock": {
+    "manual": "the import's decode"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "24b25696 against the import",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "congestion control: probe dupacks",
+   "category": "S",
+   "our": {
+    "manual": "patched (24b25696): probe dupacks no longer fast-retransmit"
+   },
+   "stock": {
+    "manual": "probe dupacks fast-retransmit"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "24b25696 against the import",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "zero-window probe",
+   "category": "S",
+   "our": {
+    "manual": "patched (24b25696): ACK-only probe at lastack-1"
+   },
+   "stock": {
+    "manual": "1-byte probe of the next segment"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "24b25696 against the import",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "RTO initial",
+   "category": "S",
+   "our": {
+    "file": "stacks/ix/dp/net/tcp.c",
+    "regex": "^\\s*pcb->rto = (3000 / TCP_SLOW_INTERVAL);$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/net/tcp.c",
+    "regex": "^\\s*pcb->rto = (1000 \\* ONE_MS);"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 3000 / TCP_SLOW_INTERVAL"
+  },
+  {
+   "setting": "RTO floor",
+   "category": "S",
+   "our": {
+    "file": "stacks/ix/dp/net/tcp*.c",
+    "absent": "rto = max\\(",
+    "default": {
+     "file": "stacks/ix/dp/net/tcp.c",
+     "regex": "^\\s*pcb->rto = (\\(pcb->sa >> 3\\) \\+ pcb->sv);$"
+    }
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/net/tcp.c",
+    "regex": "^\\s*pcb->rto = max\\((100 \\* ONE_MS), \\(pcb->sa >> 3\\) \\+ pcb->sv\\);"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: (pcb->sa >> 3) + pcb->sv"
+  },
+  {
+   "setting": "RTO units",
+   "category": "S",
+   "category_note": "rto in tcp_slowtmr ticks of RTO_UNITS in our tree, as upstream; in microseconds (timer_now) in the import",
+   "our": {
+    "file": "stacks/ix/inc/lwip/lwipopts.h",
+    "regex": "^#define RTO_UNITS \\((500 \\* ONE_MS)\\)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwipopts.h",
+    "absent": "RTO_UNITS"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 500 * ONE_MS"
+  },
+  {
+   "setting": "retransmit backoff table",
+   "category": "S",
+   "our": {
+    "file": "stacks/ix/dp/net/tcp.c",
+    "regex": "^const u8_t tcp_backoff\\[(\\d+)\\] =\\n\\s*\\{ (.+)\\};"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/net/tcp.c",
+    "regex": "^const u8_t tcp_backoff\\[(\\d+)\\] =\\n\\s*\\{ (.+)\\};"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 13, 1, 2, 3, 4, 5, 6, 7, 7, 7, 7, 7, 7, 7"
+  },
+  {
+   "setting": "TCP_MAXRTX",
+   "category": "S",
+   "our": {
+    "file": "stacks/ix/inc/lwip/lwip/opt.h",
+    "regex": "^#define TCP_MAXRTX\\s+(\\d+)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwip/opt.h",
+    "regex": "^#define TCP_MAXRTX\\s+(\\d+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 12"
+  },
+  {
+   "setting": "TCP_SYNMAXRTX",
+   "category": "S",
+   "our": {
+    "file": "stacks/ix/inc/lwip/lwip/opt.h",
+    "regex": "^#define TCP_SYNMAXRTX\\s+(\\d+)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwip/opt.h",
+    "regex": "^#define TCP_SYNMAXRTX\\s+(\\d+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 6"
+  },
+  {
+   "setting": "delayed ACK timer",
+   "category": "S",
+   "category_note": "1 ms in our tree, as upstream; 100 ms in the import",
+   "our": {
+    "file": "stacks/ix/inc/lwip/lwipopts.h",
+    "regex": "^#define TCP_ACK_DELAY \\((1 \\* ONE_MS)\\)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwip/tcp_impl.h",
+    "regex": "^\\s*pcb->timer_delayedack_expires = timer_now\\(\\) \\+ (100 \\* ONE_MS);"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 1 * ONE_MS"
+  },
+  {
+   "setting": "delayed ACK threshold",
+   "category": "S",
+   "category_note": "ACK every 2nd in-order segment of any length, as upstream; the import ACKs every 2 * tcp_mss(pcb) bytes",
+   "our": {
+    "file": "stacks/ix/inc/lwip/lwip/tcp_impl.h",
+    "regex": "^#define MAX_PACKETS_DELAYED_ACK (\\d+)$[\\s\\S]*?^\\s*pcb->delayed_ack_counter\\+\\+;$",
+    "map": {
+     "2": "2 segments"
+    }
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwip/tcp_impl.h",
+    "regex": "^#define MAX_BYTES_DELAYED_ACK \\((2 \\* tcp_mss\\(pcb\\))\\)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 2 segments"
+  },
+  {
+   "setting": "TCP timer interval",
+   "category": "S",
+   "our": {
+    "file": "stacks/ix/inc/lwip/lwip/tcp_impl.h",
+    "regex": "^#define TCP_TMR_INTERVAL\\s+(\\d+)"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwip/tcp_impl.h",
+    "regex": "^#define TCP_TMR_INTERVAL\\s+(\\d+)"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 250"
+  },
+  {
+   "setting": "tcp_timer_ctr type",
+   "category": "S",
+   "our": {
+    "file": "stacks/ix/inc/ix/ethfg.h",
+    "regex": "^\\s*(\\w+)\\s+tcp_timer_ctr;"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/ix/ethfg.h",
+    "regex": "^\\s*(\\w+)\\s+tcp_timer_ctr;"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: bool"
+  },
+  {
+   "setting": "TIME_WAIT reopen on new SYN",
+   "category": "S",
+   "our": {
+    "manual": "patched (dde9d792): a pure SYN past rcv_nxt purges the TW PCB"
+   },
+   "stock": {
+    "manual": "all segments go to tcp_timewait_input"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "dde9d792 against the import",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "Nagle",
+   "category": "S",
+   "our": {
+    "manual": "off on every PCB"
+   },
+   "stock": {
+    "manual": "the same"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep read both",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "SO_SNDBUF/SO_RCVBUF reporting",
+   "category": "arguable",
+   "category_note": "what the app sees, not TCP",
+   "our": {
+    "manual": "reports 1 MiB; set is a no-op"
+   },
+   "stock": {
+    "manual": "the same"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep (vs the import)",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "listen backlog",
+   "category": "H",
+   "our": {
+    "manual": "socket layer RSTs when pend_cnt == backlog"
+   },
+   "stock": {
+    "manual": "the same"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep (vs the import)",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "TCP_SND_QUEUELEN",
+   "category": "S",
+   "our": {
+    "file": "stacks/ix/inc/lwip/lwipopts.h",
+    "regex": "^#define TCP_SND_QUEUELEN (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwipopts.h",
+    "regex": "^#define TCP_SND_QUEUELEN (\\d+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: ((4 * (TCP_SND_BUF) + (TCP_MSS - 1))/(TCP_MSS))"
+  },
+  {
+   "setting": "TCP_OVERSIZE",
+   "category": "S",
+   "our": {
+    "file": "stacks/ix/inc/lwip/lwipopts.h",
+    "regex": "^#define TCP_OVERSIZE (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwipopts.h",
+    "regex": "^#define TCP_OVERSIZE (\\d+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: TCP_MSS"
+  },
+  {
+   "setting": "ooseq / unacked tail hints",
+   "category": "arguable",
+   "category_note": "CPU per segment; no wire effect intended",
+   "our": {
+    "manual": "patched (410a3e01, 9cdcc289): tail pointers"
+   },
+   "stock": {
+    "manual": "head walks"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "410a3e01 and 9cdcc289 against the import",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "RX checksum: offload requested, software check off",
+   "category": "R",
+   "our": {
+    "manual": "RX CHECKSUM requested; CHECKSUM_CHECK_* 0"
+   },
+   "stock": {
+    "manual": "the same"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": false,
+   "differs_note": "sweep (vs the import)",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "TX checksum offload + IPv4 fallback",
+   "category": "R",
+   "our": {
+    "manual": "requested, masked by caps; IPv4 header fallback (08512ebd)"
+   },
+   "stock": {
+    "manual": "requested; no fallback"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": false,
+   "differs_note": "the same requests; 08512ebd's IPv4 header fallback runs only on a device without the offload",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "CHECKSUM_GEN_TCP",
+   "category": "arguable",
+   "category_note": "software sum then overwritten by offload: CPU only",
+   "our": {
+    "file": "stacks/ix/inc/lwip/lwip/opt.h",
+    "regex": "^#define CHECKSUM_GEN_TCP\\s+(\\d+)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwip/opt.h",
+    "regex": "^#define CHECKSUM_GEN_TCP\\s+(\\d+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 1"
+  },
+  {
+   "setting": "TSO",
+   "category": "S",
+   "our": {
+    "file": "stacks/ix/dp/core/dpdk.c",
+    "absent": "TX_OFFLOAD_TCP_TSO"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/core/dpdk.c",
+    "absent": "TX_OFFLOAD_TCP_TSO"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "RX RSS_HASH offload",
+   "category": "H",
+   "our": {
+    "file": "stacks/ix/dp/core/dpdk.c",
+    "regex": "RTE_ETH_RX_OFFLOAD_CHECKSUM \\| (RTE_ETH_RX_OFFLOAD_RSS_HASH)"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/core/dpdk.c",
+    "absent": "RX_OFFLOAD_RSS_HASH"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "RSS hash fields",
+   "category": "H",
+   "our": {
+    "file": "stacks/ix/dp/core/dpdk.c",
+    "regex": "\\.rss_hf = \\s*RTE_ETH_RSS_(IP) \\| RTE_ETH_RSS_(TCP) \\|\\s*RTE_ETH_RSS_(UDP) \\| RTE_ETH_RSS_(L2_PAYLOAD),"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/core/dpdk.c",
+    "regex": "\\.rss_hf = \\s*RTE_ETH_RSS_(IP) \\| RTE_ETH_RSS_(TCP) \\|\\s*RTE_ETH_RSS_(UDP) \\| RTE_ETH_RSS_(L2_PAYLOAD),"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "RSS flow groups / RETA",
+   "category": "H",
+   "our": {
+    "manual": "min(reta_size, 512); group j -> cpu j % ncpu"
+   },
+   "stock": {
+    "manual": "the same"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep (vs the import)",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "mbuf pool size",
+   "category": "H",
+   "our": {
+    "file": "stacks/ix/dp/core/dpdk.c",
+    "regex": "const long pool_size = (\\d+ \\* 1024);"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/core/dpdk.c",
+    "regex": "const long pool_size = (\\d+ \\* 1024);"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 32768"
+  },
+  {
+   "setting": "mbuf data size",
+   "category": "H",
+   "our": {
+    "file": "stacks/ix/dp/core/dpdk.c",
+    "regex": "^#define DPDK_MBUF_SIZE (.+)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/core/dpdk.c",
+    "regex": "^#define DPDK_MBUF_SIZE (.+)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 0 (DPDK's default)"
+  },
+  {
+   "setting": "pbuf element",
+   "category": "H",
+   "our": {
+    "manual": "4096 at every MTU; guards (a642ae78)"
+   },
+   "stock": {
+    "manual": "4096"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": false,
+   "differs_note": "sweep (vs the import)",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "lwIP pbuf pool (PBUF_CAPACITY)",
+   "category": "H",
+   "our": {
+    "file": "stacks/ix/dp/lwip/misc.c",
+    "regex": "^#define PBUF_CAPACITY \\((.+)\\)$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/lwip/misc.c",
+    "regex": "^#define PBUF_CAPACITY \\((.+)\\)$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 768*1024"
+  },
+  {
+   "setting": "software RX queue full",
+   "category": "H",
+   "our": {
+    "manual": "refused frame freed and counted (22c74c36)"
+   },
+   "stock": {
+    "manual": "refused frame leaked"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "22c74c36 against the import",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "pool exhaustion",
+   "category": "arguable",
+   "category_note": "overload behaviour; no effect below exhaustion",
+   "our": {
+    "manual": "drop the segment (6ec2da76)"
+   },
+   "stock": {
+    "manual": "panic"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "6ec2da76 against the import",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "socket-layer pools",
+   "category": "H",
+   "our": {
+    "manual": "send_buf num_flows+8192; sock_buf 131072; socket 65536"
+   },
+   "stock": {
+    "manual": "the same"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep (vs the import)",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "batch_depth (ix_init_thread)",
+   "category": "arguable",
+   "category_note": "events per pass; CPU only",
+   "our": {
+    "file": "frameworks/socket-mux/src/stack_exec_backend.c",
+    "regex": "init\\.batch_depth = config->batch_depth \\? config->batch_depth : (\\d+);"
+   },
+   "stock": {
+    "none": "a caller argument"
+   },
+   "differs": "n/a",
+   "differs_note": "the caller's choice",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "RX poll bounds",
+   "category": "H",
+   "our": {
+    "manual": "bursts of 32, up to 128 per pass"
+   },
+   "stock": {
+    "manual": "the same"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep (vs the import)",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "write half-close",
+   "category": "S",
+   "our": {
+    "manual": "native SHUT_WR; SHUT_RD EOPNOTSUPP (5315b12e)"
+   },
+   "stock": {
+    "manual": "no shim in the import"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a shim behaviour",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "outbound connection flow group",
+   "category": "H",
+   "our": {
+    "manual": "return_path_fg from softrss (b7c93697)"
+   },
+   "stock": {
+    "manual": "no return_path_fg"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "b7c93697 against the import",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "per-CPU listener lists",
+   "category": "H",
+   "our": {
+    "manual": "listen_chain per CPU (c00945c0)"
+   },
+   "stock": {
+    "manual": "one listener list"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "c00945c0 against the import",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "writev partial commit",
+   "category": "arguable",
+   "category_note": "app-visible short write; no wire effect",
+   "our": {
+    "manual": "returns committed bytes when the ring fills (90118cc6)"
+   },
+   "stock": {
+    "manual": "-1"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "90118cc6 against the import",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "close: FIN or RST",
+   "category": "S",
+   "our": {
+    "manual": "FIN (tcp_close) unless forced"
+   },
+   "stock": {
+    "manual": "the same (the import's bsys_tcp_close)"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep and the c328 diff: the import already closes with FIN",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: RST always"
+  },
+  {
+   "setting": "IP don't-fragment bit",
+   "category": "S",
+   "our": {
+    "file": "stacks/ix/dp/net/net.h",
+    "regex": "iphdr->off = (hton16\\(IP_DF\\));"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/net/net.h",
+    "regex": "iphdr->off = (hton16\\(IP_DF\\));"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: 0"
+  },
+  {
+   "setting": "NIC max RX frame (port MTU)",
+   "category": "H",
+   "category_note": "a fact: hard-coded 9018 since the import, whatever mtu ix.cfg names",
+   "our": {
+    "file": "stacks/ix/dp/core/dpdk.c",
+    "regex": "^\\s*\\.mtu\\s*=\\s*(.*9000),"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/core/dpdk.c",
+    "regex": "^\\s*\\.mtu\\s*=\\s*(.*9000),"
+   },
+   "observation": {
+    "key": "dpdk_telemetry /ethdev/info mtu (window end)",
+    "checked": "unchecked"
+   }
+  }
+ ]
+}

@@ -1,0 +1,761 @@
+{
+ "stack": "linux",
+ "pins": [
+  {
+   "upstream": "linux-v6.12",
+   "file": "tests/default.nix",
+   "regex": "defaultKernel = \"(\\w+)\";",
+   "value": "6_12"
+  }
+ ],
+ "rows": [
+  {
+   "setting": "guest kernel",
+   "category": "arguable",
+   "category_note": "selects every inherited default below; patch level only at runtime",
+   "our": {
+    "file": "tests/default.nix",
+    "regex": "defaultKernel = \"(\\w+)\";"
+   },
+   "stock": {
+    "none": "a deployment choice"
+   },
+   "differs": "n/a",
+   "differs_note": "no stock kernel",
+   "observation": {
+    "key": "case.json guest.kernel",
+    "checked": "unchecked"
+   }
+  },
+  {
+   "setting": "net.ipv4.tcp_rmem",
+   "category": "S",
+   "our": {
+    "runtime": "guest sysctl, read only on the cell; stackbench's harness sets none, the campaign's tuner may"
+   },
+   "stock": {
+    "manual": "4096 131072 max(131072, memory-derived) (net/ipv4/tcp.c, not pinned)"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "stackbench sets none (sweep)",
+   "rhea": {
+    "setting": "net.ipv4.tcp_rmem",
+    "side": "server"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.ipv4.tcp_wmem",
+   "category": "S",
+   "our": {
+    "runtime": "guest sysctl, read only on the cell; stackbench's harness sets none, the campaign's tuner may"
+   },
+   "stock": {
+    "manual": "4096 16384 max(65536, memory-derived) (net/ipv4/tcp.c, not pinned)"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "stackbench sets none (sweep)",
+   "rhea": {
+    "setting": "net.ipv4.tcp_wmem",
+    "side": "server"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.core.rmem_max / wmem_max",
+   "category": "S",
+   "our": {
+    "runtime": "guest sysctl, read only on the cell; stackbench's harness sets none, the campaign's tuner may"
+   },
+   "stock": {
+    "manual": "SK_RMEM_MAX / SK_WMEM_MAX (net/core/sock.c, not pinned)"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "stackbench sets none (sweep)",
+   "rhea": {
+    "setting": "net.core.rmem_max",
+    "side": "server"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.ipv4.tcp_sack",
+   "category": "S",
+   "our": {
+    "runtime": "guest sysctl, read only on the cell; stackbench's harness sets none, the campaign's tuner may"
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/net/ipv4/tcp_ipv4.c",
+    "regex": "sysctl_tcp_sack = (\\d+);"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "stackbench's harness sets none (sweep); the campaign's own value is its rhea join",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.ipv4.tcp_window_scaling",
+   "category": "S",
+   "our": {
+    "runtime": "guest sysctl, read only on the cell; stackbench's harness sets none, the campaign's tuner may"
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/net/ipv4/tcp_ipv4.c",
+    "regex": "sysctl_tcp_window_scaling = (\\d+);"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "stackbench's harness sets none (sweep); the campaign's own value is its rhea join",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.ipv4.tcp_timestamps",
+   "category": "S",
+   "our": {
+    "runtime": "guest sysctl, read only on the cell; stackbench's harness sets none, the campaign's tuner may"
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/net/ipv4/tcp_ipv4.c",
+    "regex": "sysctl_tcp_timestamps = (\\d+);"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "stackbench's harness sets none (sweep); the campaign's own value is its rhea join",
+   "observation": "no runtime observation",
+   "rhea": {
+    "setting": "net.ipv4.tcp_timestamps",
+    "side": "server"
+   }
+  },
+  {
+   "setting": "net.ipv4.tcp_ecn",
+   "category": "S",
+   "our": {
+    "runtime": "guest sysctl, read only on the cell; stackbench's harness sets none, the campaign's tuner may"
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/net/ipv4/tcp_ipv4.c",
+    "regex": "sysctl_tcp_ecn = (\\d+);"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "stackbench's harness sets none (sweep); the campaign's own value is its rhea join",
+   "observation": "no runtime observation",
+   "rhea": {
+    "setting": "net.ipv4.tcp_ecn",
+    "side": "server"
+   }
+  },
+  {
+   "setting": "net.ipv4.tcp_moderate_rcvbuf",
+   "category": "S",
+   "our": {
+    "runtime": "guest sysctl, read only on the cell; stackbench's harness sets none, the campaign's tuner may"
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/net/ipv4/tcp_ipv4.c",
+    "regex": "sysctl_tcp_moderate_rcvbuf = (\\d+);"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "stackbench's harness sets none (sweep); the campaign's own value is its rhea join",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.ipv4.tcp_slow_start_after_idle",
+   "category": "S",
+   "our": {
+    "runtime": "guest sysctl, read only on the cell; stackbench's harness sets none, the campaign's tuner may"
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/net/ipv4/tcp_ipv4.c",
+    "regex": "sysctl_tcp_slow_start_after_idle = (\\d+);"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "stackbench's harness sets none (sweep); the campaign's own value is its rhea join",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.ipv4.tcp_recovery",
+   "category": "S",
+   "our": {
+    "runtime": "guest sysctl, read only on the cell; stackbench's harness sets none, the campaign's tuner may"
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/net/ipv4/tcp_ipv4.c",
+    "regex": "sysctl_tcp_recovery = (\\w+);"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "stackbench's harness sets none (sweep); the campaign's own value is its rhea join",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.ipv4.tcp_early_retrans",
+   "category": "S",
+   "our": {
+    "runtime": "guest sysctl, read only on the cell; stackbench's harness sets none, the campaign's tuner may"
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/net/ipv4/tcp_ipv4.c",
+    "regex": "sysctl_tcp_early_retrans = (\\d+);"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "stackbench's harness sets none (sweep); the campaign's own value is its rhea join",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.ipv4.tcp_tso_win_divisor",
+   "category": "S",
+   "our": {
+    "runtime": "guest sysctl, read only on the cell; stackbench's harness sets none, the campaign's tuner may"
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/net/ipv4/tcp_ipv4.c",
+    "regex": "sysctl_tcp_tso_win_divisor = (\\d+);"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "stackbench's harness sets none (sweep); the campaign's own value is its rhea join",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.ipv4.tcp_limit_output_bytes",
+   "category": "S",
+   "our": {
+    "runtime": "guest sysctl, read only on the cell; stackbench's harness sets none, the campaign's tuner may"
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/net/ipv4/tcp_ipv4.c",
+    "regex": "sysctl_tcp_limit_output_bytes = (.+);"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "stackbench's harness sets none (sweep); the campaign's own value is its rhea join",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.ipv4.tcp_comp_sack_nr",
+   "category": "S",
+   "our": {
+    "runtime": "guest sysctl, read only on the cell; stackbench's harness sets none, the campaign's tuner may"
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/net/ipv4/tcp_ipv4.c",
+    "regex": "sysctl_tcp_comp_sack_nr = (\\d+);"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "stackbench's harness sets none (sweep); the campaign's own value is its rhea join",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.ipv4.tcp_fastopen",
+   "category": "S",
+   "our": {
+    "runtime": "guest sysctl, read only on the cell; stackbench's harness sets none, the campaign's tuner may"
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/net/ipv4/tcp_ipv4.c",
+    "regex": "sysctl_tcp_fastopen = (\\w+);"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "stackbench's harness sets none (sweep); the campaign's own value is its rhea join",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.ipv4.tcp_autocorking",
+   "category": "S",
+   "our": {
+    "runtime": "guest sysctl, read only on the cell; stackbench's harness sets none, the campaign's tuner may"
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/net/ipv4/tcp_ipv4.c",
+    "regex": "sysctl_tcp_autocorking = (\\d+);"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "stackbench's harness sets none (sweep); the campaign's own value is its rhea join",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "congestion control",
+   "category": "S",
+   "our": {
+    "runtime": "guest sysctl, read only on the cell; stackbench's harness sets none, the campaign's tuner may"
+   },
+   "stock": {
+    "manual": "cubic (TCP_CONG_CUBIC=y, nixpkgs common-config.nix)"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "stackbench sets none (sweep)",
+   "rhea": {
+    "setting": "net.ipv4.tcp_congestion_control",
+    "side": "server"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "RTO min",
+   "category": "S",
+   "our": {
+    "manual": "no route rto_min, no sysctl"
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/include/net/tcp.h",
+    "regex": "^#define TCP_RTO_MIN\\s+(\\(\\(unsigned\\)\\(HZ/5\\)\\))"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "neither our harness nor the stock kernel changes it",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "delayed ACK bounds",
+   "category": "S",
+   "our": {
+    "manual": "no TCP_QUICKACK on the server path"
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/include/net/tcp.h",
+    "regex": "^#define TCP_DELACK_MAX\\s+(\\(\\(unsigned\\)\\(HZ/5\\)\\))"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "neither our harness nor the stock kernel changes it",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "initial cwnd",
+   "category": "S",
+   "our": {
+    "manual": "no route initcwnd"
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/include/net/tcp.h",
+    "regex": "^#define TCP_INIT_CWND\\s+(\\d+)$"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "neither our harness nor the stock kernel changes it",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "TIME_WAIT length",
+   "category": "S",
+   "our": {
+    "manual": "no sysctl"
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/include/net/tcp.h",
+    "regex": "^#define TCP_TIMEWAIT_LEN \\((60\\*HZ)\\)"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "neither our harness nor the stock kernel changes it",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.core.somaxconn",
+   "category": "H",
+   "our": {
+    "runtime": "guest sysctl; tests/stacks/native.py assumes 4096"
+   },
+   "stock": {
+    "excerpt": "linux-v6.12/include/linux/socket.h",
+    "regex": "^#define SOMAXCONN\\s+(\\d+)$"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "the guest leaves Linux's default",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.core.busy_poll / busy_read",
+   "category": "H",
+   "our": {
+    "runtime": "NIC/guest state, read only on the cell"
+   },
+   "stock": {
+    "manual": "0"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep: untouched",
+   "observation": "no runtime observation",
+   "rhea": {
+    "setting": "net.core.busy_poll",
+    "side": "server"
+   }
+  },
+  {
+   "setting": "net.core.default_qdisc",
+   "category": "arguable",
+   "category_note": "distro stock (the lead's ruling); the kernel's own default is pfifo_fast",
+   "our": {
+    "runtime": "NIC/guest state, read only on the cell"
+   },
+   "stock": {
+    "manual": "fq_codel via the distro's sysctl.d (systemd 50-default.conf)"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep: untouched",
+   "observation": "no runtime observation",
+   "rhea": {
+    "setting": "net.core.default_qdisc",
+    "side": "server"
+   }
+  },
+  {
+   "setting": "socket-mux busy polling",
+   "category": "H",
+   "our": {
+    "file": "frameworks/socket-mux/src/linux.c",
+    "regex": "^int busy_polling_enabled = (\\d+);$"
+   },
+   "stock": {
+    "none": "Linux sockets do not busy poll by default"
+   },
+   "differs": false,
+   "differs_note": "off on both",
+   "rhea": {
+    "setting": "busy_polling (--enable-busy-polling)",
+    "side": "server"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "socket-mux setsockopt",
+   "category": "H",
+   "our": {
+    "manual": "pass-through; SO_RCVLOWAT=1 dropped (linux.c)"
+   },
+   "stock": {
+    "none": "no shim"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": "n/a",
+   "differs_note": "a shim behaviour",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "mtd SO_RCVBUF/SO_SNDBUF on TCP",
+   "category": "S",
+   "our": {
+    "manual": "mtd sets none on TCP (only UDP SO_RCVBUF)"
+   },
+   "stock": {
+    "manual": "upstream masstree mtd: the application's stock, unread"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": "pending",
+   "differs_note": "upstream masstree mtd: the application's stock, unread",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "SPDK utcp SO_RCVBUF/SO_SNDBUF on listen/connect fds",
+   "category": "arguable",
+   "category_note": "locks the buffer (autotuning off); the campaign's spdk.json passes its own recv/send_buf_size",
+   "our": {
+    "file": "benchmarks/spdk/src/userspace_tcp/sock_internal.h",
+    "regex": "^#define DEFAULT_SO_RCVBUF_SIZE \\((.+)\\)$"
+   },
+   "stock": {
+    "manual": "SPDK v23.05 module/sock/posix/posix.c: the application's stock, being fetched by another worker"
+   },
+   "differs": "pending",
+   "differs_note": "SPDK v23.05 module/sock/posix/posix.c: the application's stock, being fetched by another worker",
+   "observation": {
+    "key": "spdk.log 'utcp buffers: requested N SO_RCVBUF R SO_SNDBUF S'",
+    "checked": "unchecked"
+   }
+  },
+  {
+   "setting": "mtd TCP_NODELAY",
+   "category": "arguable",
+   "category_note": "small-write coalescing",
+   "our": {
+    "file": "benchmarks/masstree/mtd.cc",
+    "regex": "mux_setsockopt\\(listen_fd, IPPROTO_TCP, (TCP_NODELAY), &enable"
+   },
+   "stock": {
+    "manual": "upstream masstree mtd: the application's stock, unread"
+   },
+   "differs": "pending",
+   "differs_note": "upstream masstree mtd: the application's stock, unread",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "mtd SO_LINGER",
+   "category": "S",
+   "our": {
+    "file": "benchmarks/masstree/mtd.cc",
+    "regex": "struct linger linger_opt = \\{(0, 0)\\};"
+   },
+   "stock": {
+    "manual": "upstream masstree mtd: the application's stock, unread"
+   },
+   "differs": "pending",
+   "differs_note": "upstream masstree mtd: the application's stock, unread",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "SPDK utcp SO_LINGER",
+   "category": "arguable",
+   "category_note": "abortive close (RST) at teardown",
+   "our": {
+    "file": "benchmarks/spdk/src/userspace_tcp/userspace_tcp.c",
+    "regex": "\\.l_onoff = (\\d+),\\n\\s*\\.l_linger = (\\d+),"
+   },
+   "stock": {
+    "manual": "SPDK v23.05 module/sock/posix/posix.c: the application's stock, being fetched by another worker"
+   },
+   "differs": "pending",
+   "differs_note": "SPDK v23.05 module/sock/posix/posix.c: the application's stock, being fetched by another worker",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "SPDK utcp TCP_NODELAY",
+   "category": "arguable",
+   "category_note": "small-write coalescing",
+   "our": {
+    "file": "benchmarks/spdk/src/userspace_tcp/userspace_tcp.c",
+    "regex": "rc = mux_setsockopt\\(fd, IPPROTO_TCP, (TCP_NODELAY), &val, sizeof val\\);"
+   },
+   "stock": {
+    "manual": "SPDK v23.05 module/sock/posix/posix.c: the application's stock, being fetched by another worker"
+   },
+   "differs": "pending",
+   "differs_note": "SPDK v23.05 module/sock/posix/posix.c: the application's stock, being fetched by another worker",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "mtd listen backlog",
+   "category": "H",
+   "our": {
+    "file": "benchmarks/masstree/mtd.cc",
+    "regex": "mux_listen\\(listen_fd, (\\d+)\\)"
+   },
+   "stock": {
+    "none": "an application argument"
+   },
+   "differs": "n/a",
+   "differs_note": "the application's choice",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "server VF channels",
+   "category": "H",
+   "our": {
+    "runtime": "NIC/guest state, read only on the cell"
+   },
+   "stock": {
+    "manual": "mlx5 default (CPU-count based)"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "sweep",
+   "observation": "no runtime observation",
+   "rhea": {
+    "setting": "ethtool -L combined",
+    "side": "server"
+   }
+  },
+  {
+   "setting": "server VF offloads (TSO/GSO/GRO/LRO/csum)",
+   "category": "S",
+   "our": {
+    "runtime": "NIC/guest state, read only on the cell"
+   },
+   "stock": {
+    "manual": "mlx5 defaults"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep: untouched",
+   "observation": "no runtime observation",
+   "rhea": {
+    "setting": "tcp-segmentation-offload",
+    "side": "server"
+   }
+  },
+  {
+   "setting": "server VF IRQ affinity",
+   "category": "H",
+   "our": {
+    "runtime": "NIC/guest state, read only on the cell"
+   },
+   "stock": {
+    "manual": "kernel/driver default; no irqbalance"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "sweep",
+   "observation": "no runtime observation",
+   "rhea": {
+    "setting": "NIC IRQ smp_affinity",
+    "side": "server"
+   }
+  },
+  {
+   "setting": "server RX hardware timestamps",
+   "category": "arguable",
+   "category_note": "RX timestamping work in the driver",
+   "our": {
+    "file": "tests/guest/agent/hwtstamp.py",
+    "regex": "^HWTSTAMP_FILTER_ALL = (\\d+)$",
+    "map": {
+     "1": "HWTSTAMP_FILTER_ALL"
+    }
+   },
+   "stock": {
+    "manual": "off (driver default)"
+   },
+   "differs": true,
+   "differs_note": "all frames timestamped against none",
+   "rhea": {
+    "setting": "SIOCSHWTSTAMP rx_filter",
+    "side": "server"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "server VF ring sizes",
+   "category": "H",
+   "our": {
+    "runtime": "NIC/guest state, read only on the cell"
+   },
+   "stock": {
+    "manual": "mlx5 default"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep: untouched",
+   "observation": "no runtime observation",
+   "rhea": {
+    "setting": "ethtool -G rx",
+    "side": "server"
+   }
+  },
+  {
+   "setting": "server VF interrupt coalescing",
+   "category": "H",
+   "our": {
+    "runtime": "NIC/guest state, read only on the cell"
+   },
+   "stock": {
+    "manual": "mlx5 default (adaptive)"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep: untouched",
+   "observation": "no runtime observation",
+   "rhea": {
+    "setting": "adaptive-rx",
+    "side": "server"
+   }
+  },
+  {
+   "setting": "server VF MTU",
+   "category": "S",
+   "our": {
+    "runtime": "NIC/guest state, read only on the cell"
+   },
+   "stock": {
+    "manual": "1500"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep: untouched",
+   "observation": "no runtime observation",
+   "rhea": {
+    "setting": "mtu (ip link set <nic> mtu)",
+    "side": "server"
+   }
+  },
+  {
+   "setting": "RPS / XPS on the VM path",
+   "category": "H",
+   "our": {
+    "runtime": "NIC/guest state, read only on the cell"
+   },
+   "stock": {
+    "manual": "off"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep: untouched",
+   "observation": "no runtime observation",
+   "rhea": {
+    "setting": "xps_cpus / xps_rxqs",
+    "side": "server"
+   }
+  },
+  {
+   "setting": "client VF offloads",
+   "category": "arguable",
+   "category_note": "the load generator's NIC, not the server under test",
+   "our": {
+    "file": "tests/guest/agent/case.py",
+    "regex": "^CLIENT_OFFLOADS = \\((.+)\\)$"
+   },
+   "stock": {
+    "manual": "on (driver default)"
+   },
+   "differs": true,
+   "differs_note": "off against the driver's on",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "client VF channels and IRQs",
+   "category": "H",
+   "our": {
+    "file": "tests/guest/agent/case.py",
+    "regex": "^CLIENT_QUEUES = (\\d+)$"
+   },
+   "stock": {
+    "manual": "driver default"
+   },
+   "differs": true,
+   "differs_note": "7 queues, vector k on peer CPU k, against the driver's",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "NIC attachment",
+   "category": "H",
+   "our": {
+    "file": "tests/harness/vm.py",
+    "regex": "\"-device\", f\"(vfio-pci),host=\\{bdf\\}"
+   },
+   "stock": {
+    "none": "a deployment"
+   },
+   "differs": "n/a",
+   "differs_note": "a deployment choice",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "guest vCPUs / RAM",
+   "category": "arguable",
+   "category_note": "the VM's size",
+   "our": {
+    "file": "tests/harness/vm.py",
+    "regex": "^\\s*cpus: int = (\\d+)\\n\\s*memory_gib: int = (\\d+)$"
+   },
+   "stock": {
+    "none": "a deployment"
+   },
+   "differs": "n/a",
+   "differs_note": "a deployment choice",
+   "observation": "no runtime observation"
+  }
+ ]
+}

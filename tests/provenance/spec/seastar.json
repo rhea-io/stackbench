@@ -1,0 +1,657 @@
+{
+ "stack": "seastar",
+ "vendored": [
+  "stacks/seastar/"
+ ],
+ "rows": [
+  {
+   "setting": "Reactor backend (--reactor-backend)",
+   "category": "arguable",
+   "category_note": "reactor scheduling, not TCP or NIC, but it changes CPU per request",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "\"--reactor-backend\", \"([^\"]+)\""
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/core/reactor_backend.cc",
+    "regex": "^\\s*return (available\\(\\)\\[0\\]);",
+    "map": {
+     "available()[0]": "first available (io_uring, asymmetric_io_uring, linux-aio, epoll)"
+    }
+   },
+   "differs": true,
+   "differs_note": "epoll against the first available backend (io_uring where the kernel allows)",
+   "rhea": {
+    "setting": "--reactor-backend",
+    "side": "server"
+   },
+   "observation": {
+    "key": "server log 'Reactor backend: epoll'",
+    "checked": "unchecked"
+   },
+   "upstream_note": "upstream scylladb/seastar 282fa2a: first available (io_uring, asymmetric_io_uring, linux-aio, epoll)",
+   "render": {
+    "role": "server",
+    "key": "--reactor-backend"
+   }
+  },
+  {
+   "setting": "Hardware flow control (--hw-fc)",
+   "category": "H",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "\"--hw-fc\", \"([^\"]+)\""
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/dpdk.cc",
+    "regex": "hw_fc\\(\\*this, \"hw-fc\",\\s*\"(\\w+)\","
+   },
+   "rhea": {
+    "setting": "--hw-fc",
+    "side": "server"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: on",
+   "render": {
+    "role": "server",
+    "key": "--hw-fc"
+   }
+  },
+  {
+   "setting": "Network stack (--network-stack)",
+   "category": "S",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "\"--network-stack\", \"([^\"]+)\""
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/posix-stack.cc",
+    "regex": "\"(posix)\", std::make_unique<program_options::option_group>\\(nullptr, \"Posix\"\\),[\\s\\S]*?\\},\\s*true\\};"
+   },
+   "rhea": {
+    "setting": "--network-stack",
+    "side": "server"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: posix",
+   "render": {
+    "role": "server",
+    "key": "--network-stack"
+   }
+  },
+  {
+   "setting": "DPDK PMD device (--dpdk-pmd)",
+   "category": "H",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "\"(--dpdk-pmd)\"",
+    "map": {
+     "--dpdk-pmd": "on"
+    }
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/native-stack.cc",
+    "regex": "dpdk_pmd\\(\\*this, \"dpdk-pmd\", \"(Use DPDK PMD drivers)\"\\)",
+    "map": {
+     "Use DPDK PMD drivers": "off unless passed (virtio device)"
+    }
+   },
+   "rhea": {
+    "setting": "--dpdk-pmd",
+    "side": "server"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: off unless passed (virtio device)",
+   "render": {
+    "role": "server",
+    "key": "--dpdk-pmd"
+   }
+  },
+  {
+   "setting": "Shards / NIC queues (--smp)",
+   "category": "arguable",
+   "category_note": "thread and queue count on the owner axis",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "\"--smp\", (str\\(workers\\))"
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/core/reactor.cc",
+    "regex": "smp\\(\\*this, \"smp\", \\{\\}, \"number of threads \\((default: one per CPU)\\)\"\\)"
+   },
+   "differs": true,
+   "differs_note": "the owner count against one shard per CPU",
+   "rhea": {
+    "setting": "--smp / --cpuset",
+    "side": "server"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: default: one per CPU",
+   "render": {
+    "role": "server",
+    "key": "--smp"
+   }
+  },
+  {
+   "setting": "CPU set (--cpuset)",
+   "category": "H",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "\"--cpuset\", (cpus)"
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/core/reactor.cc",
+    "regex": "cpuset\\(\\*this, \"cpuset\", \\{\\}, \"CPUs to use \\(in cpuset\\(7\\) list format \\(ex: 0,1-3,7\\); (default: all)\\)\\)\"\\)"
+   },
+   "differs": true,
+   "differs_note": "the owners' CPUs against all CPUs",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: default: all",
+   "render": {
+    "role": "server",
+    "key": "--cpuset"
+   }
+  },
+  {
+   "setting": "Memory budget (--memory)",
+   "category": "H",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "\"--memory\", \"([^\"]+)\""
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/core/reactor.cc",
+    "regex": "memory\\(\\*this, \"memory\", std::nullopt, \"memory to use, in bytes \\(ex: 4G\\) \\((default: all)\\)\"\\)"
+   },
+   "rhea": {
+    "setting": "--memory",
+    "side": "server"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: default: all",
+   "render": {
+    "role": "server",
+    "key": "--memory"
+   }
+  },
+  {
+   "setting": "Hugepage backing and zero-copy mlx5 RX/TX (--hugepages)",
+   "category": "arguable",
+   "category_note": "zero-copy RX changes CPU per packet and ring sizing",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "\"--hugepages\", \"([^\"]+)\""
+   },
+   "stock": {
+    "manual": "the import's dpdk.cc has no mlx5 arena block (77d05afc adds it)"
+   },
+   "differs": true,
+   "differs_note": "77d05afc's mlx5 arena against the import's none",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "LD_PRELOAD of the mlx5 PMD",
+   "category": "H",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "pmd = Path\\(dpdk\\) / \"(lib/librte_net_mlx5\\.so)\""
+   },
+   "stock": {
+    "none": "not set"
+   },
+   "differs": true,
+   "differs_note": "a preload stock does not do",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "RX ring descriptors",
+   "category": "H",
+   "category_note": "4096 with mlx5 + --hugepages, else 512",
+   "our": {
+    "file": "stacks/seastar/src/net/dpdk.cc",
+    "regex": "^\\s*_rx_ring_size = (\\d+);"
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/dpdk.cc",
+    "regex": "^static constexpr uint16_t default_ring_size\\s+= (\\d+);"
+   },
+   "rhea": {
+    "setting": "RX descriptors (port)",
+    "side": "server"
+   },
+   "observation": {
+    "key": "dpdk_telemetry /ethdev/rx_queue nb_desc",
+    "checked": "unchecked"
+   },
+   "upstream_note": "upstream scylladb/seastar 282fa2a: 512"
+  },
+  {
+   "setting": "RX mbuf pool",
+   "category": "H",
+   "our": {
+    "file": "stacks/seastar/src/net/dpdk.cc",
+    "regex": "const uint16_t mbufs_per_queue_rx = (2 \\* _dev->rx_ring_size\\(\\));"
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/dpdk.cc",
+    "regex": "^static constexpr uint16_t mbufs_per_queue_rx\\s+= (2 \\* default_ring_size);"
+   },
+   "differs": true,
+   "differs_note": "2 x the ring on both; ours follows the 4096 ring (8192)",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: 2 * default_ring_size"
+  },
+  {
+   "setting": "TX mbuf pool",
+   "category": "H",
+   "our": {
+    "file": "stacks/seastar/src/net/dpdk.cc",
+    "regex": "^static constexpr uint16_t mbufs_per_queue_tx\\s+= (2 \\* default_ring_size);"
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/dpdk.cc",
+    "regex": "^static constexpr uint16_t mbufs_per_queue_tx\\s+= (2 \\* default_ring_size);"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: 2 * default_ring_size"
+  },
+  {
+   "setting": "RX burst / TX batching",
+   "category": "H",
+   "our": {
+    "manual": "32 per rx_burst; TX all queued"
+   },
+   "stock": {
+    "manual": "same"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep (no diff hunk)",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "mbuf data room, cache, max_frags, RX GC threshold",
+   "category": "H",
+   "our": {
+    "manual": "2048; 512; 33; 64"
+   },
+   "stock": {
+    "manual": "same"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep (no diff hunk)",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "RX headroom model",
+   "category": "arguable",
+   "category_note": "buffer layout; CPU and correctness, no wire effect",
+   "our": {
+    "manual": "buf_addr = allocation base"
+   },
+   "stock": {
+    "manual": "the same"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "in the vendored tree since its import (8716518a)",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "RSS-hash offload request",
+   "category": "arguable",
+   "category_note": "hash metadata per packet; CPU only",
+   "our": {
+    "file": "stacks/seastar/src/net/dpdk.cc",
+    "regex": "_dev_info\\.rx_offload_capa & (RTE_ETH_RX_OFFLOAD_RSS_HASH);"
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/dpdk.cc",
+    "regex": "_dev_info\\.rx_offload_capa & (RTE_ETH_RX_OFFLOAD_RSS_HASH);"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: unset"
+  },
+  {
+   "setting": "RX checksum offload",
+   "category": "S",
+   "our": {
+    "manual": "on if all RX csum caps, else software validation (a482c8d6)"
+   },
+   "stock": {
+    "manual": "on if all caps; assert otherwise"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": false,
+   "differs_note": "equal on a NIC with every cap",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "TX checksum offload (IP, L4)",
+   "category": "arguable",
+   "category_note": "CPU only",
+   "our": {
+    "manual": "on when caps present"
+   },
+   "stock": {
+    "manual": "same"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep (no diff hunk)",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "LRO",
+   "category": "arguable",
+   "category_note": "active only with the NIC's LRO cap",
+   "our": {
+    "file": "stacks/seastar/src/net/native-stack.cc",
+    "regex": "lro\\(\\*this, \"lro\",\\s*\"(\\w+)\","
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/native-stack.cc",
+    "regex": "lro\\(\\*this, \"lro\",\\s*\"(\\w+)\","
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: on"
+  },
+  {
+   "setting": "TSO",
+   "category": "arguable",
+   "category_note": "who segments; CPU per byte",
+   "our": {
+    "manual": "on if TSO cap and TX IPv4 csum cap"
+   },
+   "stock": {
+    "manual": "on if TSO cap"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": false,
+   "differs_note": "equal on a NIC with both caps",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "Port MTU (--mtu)",
+   "category": "arguable",
+   "category_note": "stock never sets the port MTU; hw_features default",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "\"--mtu\", \"([^\"]+)\""
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/include/seastar/net/net.hh",
+    "regex": "^\\s*uint16_t mtu = (\\d+);"
+   },
+   "rhea": {
+    "setting": "--mtu",
+    "side": "server"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: 1500",
+   "render": {
+    "role": "server",
+    "key": "--mtu",
+    "default": {
+     "file": "stacks/seastar/include/seastar/net/net.hh",
+     "regex": "^\\s*uint16_t mtu = (\\d+);"
+    }
+   }
+  },
+  {
+   "setting": "RX scatter",
+   "category": "H",
+   "our": {
+    "manual": "on only if a frame exceeds 2048 B (off at 1500)"
+   },
+   "stock": {
+    "manual": "absent"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": false,
+   "differs_note": "off at MTU 1500 (743b6f6b)",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "TCP options sent (MSS, window scale; no SACK, no timestamps)",
+   "category": "S",
+   "our": {
+    "manual": "MSS + WS only"
+   },
+   "stock": {
+    "manual": "same"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep (0 changed lines)",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "Window scale shift",
+   "category": "S",
+   "our": {
+    "file": "stacks/seastar/include/seastar/net/tcp.hh",
+    "regex": "_rcv\\.window_scale = _option\\._local_win_scale = (\\d+);"
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/include/seastar/net/tcp.hh",
+    "regex": "_rcv\\.window_scale = _option\\._local_win_scale = (\\d+);"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: 7"
+  },
+  {
+   "setting": "Receive window / buffer cap",
+   "category": "S",
+   "our": {
+    "file": "stacks/seastar/include/seastar/net/tcp.hh",
+    "regex": "size_t max_receive_buf_size = (\\d+);[\\s\\S]*?constexpr uint32_t size = (\\d+);"
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/include/seastar/net/tcp.hh",
+    "regex": "size_t max_receive_buf_size = (\\d+);[\\s\\S]*?constexpr uint32_t size = (\\d+);"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: 3737600, 29200"
+  },
+  {
+   "setting": "Send queue limit",
+   "category": "S",
+   "our": {
+    "file": "stacks/seastar/include/seastar/net/tcp.hh",
+    "regex": "semaphore _queue_space = \\{(\\d+)\\};"
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/include/seastar/net/tcp.hh",
+    "regex": "semaphore _queue_space = \\{(\\d+)\\};"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: 212992"
+  },
+  {
+   "setting": "MSS",
+   "category": "S",
+   "our": {
+    "manual": "MTU - 40 = 1460"
+   },
+   "stock": {
+    "manual": "same"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "derived from the same MTU",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "Initial window / congestion control",
+   "category": "S",
+   "our": {
+    "manual": "IW 3 x MSS; NewReno-style"
+   },
+   "stock": {
+    "manual": "same"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep (no diff hunk)",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "RTO bounds",
+   "category": "S",
+   "our": {
+    "file": "stacks/seastar/include/seastar/net/tcp.hh",
+    "regex": "_rto_min\\{(\\d+)\\};\\n\\s*static constexpr std::chrono::milliseconds _rto_max\\{(\\d+)\\};"
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/include/seastar/net/tcp.hh",
+    "regex": "_rto_min\\{(\\d+)\\};\\n\\s*static constexpr std::chrono::milliseconds _rto_max\\{(\\d+)\\};"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: 1000, 60000"
+  },
+  {
+   "setting": "Delayed ACK",
+   "category": "S",
+   "our": {
+    "file": "stacks/seastar/include/seastar/net/tcp.hh",
+    "regex": "_delayed_ack\\.arm\\((\\d+ms)\\);"
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/include/seastar/net/tcp.hh",
+    "regex": "_delayed_ack\\.arm\\((\\d+ms)\\);"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: 200ms"
+  },
+  {
+   "setting": "Immediate ACK on partial gap fill",
+   "category": "S",
+   "our": {
+    "manual": "immediate ACK on any in-order arrival with OOO data (48b3705f)"
+   },
+   "stock": {
+    "manual": "only when an OOO segment was merged"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "SYN/ARP retry: RTO doubling before output",
+   "category": "S",
+   "our": {
+    "manual": "double RTO, arm timer, then output() (2d18bc30)"
+   },
+   "stock": {
+    "manual": "output(), then double RTO and arm"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "Reactor polling (poll-mode, task-quota-ms, idle-poll-time-us)",
+   "category": "arguable",
+   "category_note": "CPU per request, not TCP",
+   "our": {
+    "manual": "option defaults"
+   },
+   "stock": {
+    "manual": "same"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "sweep; idle poll depends on /sys/hypervisor/type on the cell",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "Shim: epoll_wait(timeout 0) forces a reactor poll",
+   "category": "arguable",
+   "category_note": "poll cadence; CPU and latency, no wire effect",
+   "our": {
+    "file": "frameworks/socket-mux/src/seastar.cc",
+    "regex": "if \\(!timeout\\) ss::engine\\(\\)\\.(force_poll)\\(\\);"
+   },
+   "stock": {
+    "none": "no shim upstream"
+   },
+   "differs": true,
+   "differs_note": "a shim behaviour",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "Shim socket options (TCP_NODELAY, SO_RCVBUF/SO_SNDBUF refused)",
+   "category": "H",
+   "our": {
+    "manual": "NODELAY accepts only 1; buffer options ENOPROTOOPT"
+   },
+   "stock": {
+    "manual": "native TCP has no setsockopt"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": false,
+   "differs_note": "native TCP has neither",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "EAL device allow-list (--dpdk-allow)",
+   "category": "H",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "absent": "--dpdk-allow"
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/dpdk.cc",
+    "absent": "dpdk-allow"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: unset"
+  },
+  {
+   "setting": "EAL IOVA mode",
+   "category": "H",
+   "our": {
+    "manual": "not passed; EAL auto"
+   },
+   "stock": {
+    "manual": "EAL auto"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "neither passes it",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "EAL -n",
+   "category": "H",
+   "our": {
+    "file": "stacks/seastar/src/core/dpdk_rte.cc",
+    "regex": "string2vector\\(\"-n\"\\), string2vector\\(\"(\\d+)\"\\)"
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/core/dpdk_rte.cc",
+    "regex": "string2vector\\(\"-n\"\\), string2vector\\(\"(\\d+)\"\\)"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: 1"
+  },
+  {
+   "setting": "Guest hugepage reservation",
+   "category": "H",
+   "our": {
+    "file": "tests/stacks/__init__.py",
+    "regex": "HUGEPAGES = \\{stack: \\(\\{(2048: 4096)\\}"
+   },
+   "stock": {
+    "none": "deployment"
+   },
+   "differs": "n/a",
+   "differs_note": "a deployment value",
+   "observation": "no runtime observation"
+  }
+ ]
+}
