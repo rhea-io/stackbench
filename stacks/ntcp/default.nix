@@ -45,12 +45,16 @@ let
           }).overrideAttrs (old: {
             # nixpkgs' meson hook builds buildtype plain (no -O but the
             # wrapper's fortify -O2) unless told: the switch's type instead.
-            mesonBuildType = if build_type == "Debug" then "debug" else dpdkMesonType;
+            mesonBuildType = dpdkBuildType;
             dontStrip = dpdkRecord.debug;
             postBuild = (old.postBuild or "") + ''
               ${libs.buildType.check { record = dpdkRecord; }}
             '';
-            passthru = (old.passthru or { }) // { stackbenchBuild = dpdkRecord; };
+            passthru = (old.passthru or { }) // {
+              stackbenchBuild = dpdkRecord;
+              # What the DPDK gate (tests/provenance/dpdk-gate.nix) checks beside the patches.
+              stackbenchDpdk = { inherit (old) version; machine = libs.native.march; buildtype = dpdkBuildType; };
+            };
             # As deps/libs/dpdk: NIC RX timestamps on every port that offers
             # them, so that traced and untraced builds configure one RX path.
             patches = (old.patches or [ ]) ++ [ ../../deps/libs/dpdk/patches/rx-timestamp-offload.patch ]
@@ -97,6 +101,7 @@ let
           ([ pkgs.rdma-core ] ++ dpdkStaticDeps);
 
         dpdkMesonType = if build_type == "Release" then "release" else "debugoptimized";
+        dpdkBuildType = if build_type == "Debug" then "debug" else dpdkMesonType;
         dpdkRecord = libs.buildType.follows {
           checked = true;
           inherit build_type;
