@@ -17,6 +17,8 @@ PROVENANCE = Path(generate.PROVENANCE)
 RENDER_FIXTURE = ROOT / PROVENANCE / "fixture" / "render_values.csv"
 # A justified gvisor deviation.
 TSO = "Host NIC TSO/GSO (segmentation before AF_PACKET)"
+# ix's T04: the persist timer re-armed in RTO_UNITS, as upstream 550bf28 (2899d266), unlike the import's 10 ms.
+PERSIST = "persist backoff units"
 
 
 class Copy:
@@ -113,6 +115,40 @@ class GateTest(unittest.TestCase):
         self.assertTrue(any(r["setting"] == setting and r["differs"] is True for r in self.rows))
         self.copy.json(PROVENANCE / "justifications.json", lambda j: j["gvisor"].pop(setting))
         self.assertFails(self.copy.failures(), f"gvisor/{setting}", "differs from stock with no justification")
+
+    def test_the_persist_row_without_its_justification_fails(self):
+        row = next(r for r in self.rows if (r["stack"], r["setting"]) == ("ix", PERSIST))
+        self.assertEqual((row["our_value"], row["stock_value"], row["differs"], row["chosen_or_inherited"],
+                          row["upstream_note"]), ("RTO_UNITS", "10 * ONE_MS", True, "chosen", "upstream 550bf28: RTO_UNITS"))
+        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["ix"].pop(PERSIST))
+        self.assertEqual(self.copy.failures(), [f"ix/{PERSIST}: differs from stock with no justification"])
+
+    def test_the_persist_code_back_to_the_import_fails(self):
+        # The timer handler's re-arm is the row's reader, tcp_receive's its justification's cite.
+        for name, needles in (("stacks/ix/dp/net/tcp.c", ("matches 0 times in stacks/ix/dp/net/tcp.c",)),
+                              ("stacks/ix/dp/net/tcp_in.c", ("cite", "matches 0 times in stacks/ix/dp/net/tcp_in.c"))):
+            path = self.copy.root / name
+            text = path.read_text()
+            self.assertEqual(text.count("tcp_persist_backoff[pcb->persist_backoff - 1] * RTO_UNITS;"), 1)
+            path.write_text(text.replace("tcp_persist_backoff[pcb->persist_backoff - 1] * RTO_UNITS;",
+                                         "tcp_persist_backoff[pcb->persist_backoff - 1] * 10 * ONE_MS;"))
+            self.assertFails(self.copy.failures(), f"ix/{PERSIST}", *needles)
+            path.write_text(text)
+
+    def test_a_justification_on_a_setting_that_no_longer_differs_fails(self):
+        # TCP_MAXRTX back to the import's 14.
+        path = self.copy.root / "stacks/ix/inc/lwip/lwip/opt.h"
+        text = path.read_text()
+        self.assertEqual(text.count("#define TCP_MAXRTX                      12\n"), 1)
+        path.write_text(text.replace("#define TCP_MAXRTX                      12\n", "#define TCP_MAXRTX                      14\n"))
+        self.assertEqual(self.copy.failures(), ["ix/TCP_MAXRTX: stale justification: differs is false (computed)"])
+
+    def test_a_justification_on_a_fact_fails(self):
+        setting = "RX checksum verdict when NIC flag is neither GOOD nor BAD"
+        self.assertTrue(any(r["setting"] == setting and r["differs"] == "fact" for r in self.rows))
+        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["iip"].update({setting: dict(text="a reason")}))
+        self.assertEqual(self.copy.failures(), [f"iip/{setting}: stale justification: differs is \"fact\" (spec: a fact, "
+                                                f"not a deviation: our vendored tree's checksum branch)"])
 
     def test_an_expected_failure_without_a_card_fails(self):
         self.copy.json(PROVENANCE / "expected_failures.json", lambda e: e[0].pop("card"))

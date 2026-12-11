@@ -186,6 +186,15 @@
      "regex": "if \\(pcb->delayed_ack_counter >= MAX_PACKETS_DELAYED_ACK\\)"
     }
    ]
+  },
+  "persist backoff units": {
+   "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
+   "cites": [
+    {
+     "file": "stacks/ix/dp/net/tcp_in.c",
+     "regex": "pcb->timer_persist_expires = timer_now\\(\\) \\+ tcp_persist_backoff\\[pcb->persist_backoff - 1\\] \\* RTO_UNITS;"
+    }
+   ]
   }
  },
  "iip": {
@@ -210,15 +219,6 @@
     }
    ]
   },
-  "RX checksum verdict when NIC flag is neither GOOD nor BAD": {
-   "text": "6116145b: validate unchecked RX checksums; hardware GOOD/NONE keep the one-bit fast path.",
-   "cites": [
-    {
-     "file": "stacks/iip/main.c",
-     "regex": "Keep hardware GOOD/NONE on the original one-bit fast path\\."
-    }
-   ]
-  },
   "patch: reopen TIME_WAIT 4-tuple on new SYN (ISS bump)": {
    "text": "RFC 1122 4.2.2.13 / RFC 6191: reopen a TIME_WAIT 4-tuple on a new SYN.",
    "cites": [
@@ -233,24 +233,6 @@
   },
   "patch: reject ACK of unsent data; deliver in-order payload with stale ACK": {
    "text": "34234a70: deliver in-order payload with an older cumulative ACK without regressing transmit ACK state."
-  },
-  "patch: malformed SACK option rejected; SACK sentinel handling": {
-   "text": "The former nine production fixes are incorporated into the native sources.",
-   "cites": [
-    {
-     "file": "stacks/iip/default.nix",
-     "regex": "# The former nine production fixes are incorporated into the native sources\\."
-    }
-   ]
-  },
-  "patch: retransmit/duplicate-ACK logic gated on sent-unacked sequence space": {
-   "text": "head[2] is sent sequence space, unlike seq_be which includes queued TX.",
-   "cites": [
-    {
-     "file": "stacks/iip/iip/main.c",
-     "regex": "head\\[2\\] is sent sequence space, unlike seq_be which includes queued TX\\."
-    }
-   ]
   },
   "bytes per iip_tcp_send at MTU 1500 (TX_CHUNK)": {
    "text": "Below the minimum native MSS minus timestamp options (3826ee57); 5a9701c8 keeps 512 at MTU 1500.",

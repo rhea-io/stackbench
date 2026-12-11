@@ -13,6 +13,12 @@ const u8_t tcp_persist_backoff[7] = { 3, 6, 12, 24, 48, 96, 120 };
 			pcb->timer_retransmit_expires = now_us + pcb->rto;
 			goto next;
 		}
+		if (pcb->persist_backoff < sizeof(tcp_persist_backoff)) {
+			pcb->persist_backoff++;
+		}
+		tcp_zero_window_probe(cur_fg, pcb);
+		pcb->timer_persist_expires = now_us + tcp_persist_backoff[pcb->persist_backoff - 1] * 10 * ONE_MS;
+	}
     /* As initial send MSS, we use TCP_MSS but limit it to 536.
        The send MSS is updated when an MSS option is received. */
     pcb->mss = (TCP_MSS > 536) ? 536 : TCP_MSS;

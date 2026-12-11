@@ -404,6 +404,21 @@
    "upstream_note": "upstream 550bf28: 6"
   },
   {
+   "setting": "persist backoff units",
+   "category": "S",
+   "category_note": "a persist interval is tcp_persist_backoff[] times this unit: RTO_UNITS in our tree, as upstream; 10 ms in the import",
+   "our": {
+    "file": "stacks/ix/dp/net/tcp.c",
+    "regex": "^\\s*pcb->timer_persist_expires = now_us \\+ tcp_persist_backoff\\[pcb->persist_backoff - 1\\] \\* (RTO_UNITS);$"
+   },
+   "stock": {
+    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/net/tcp.c",
+    "regex": "^\\s*pcb->timer_persist_expires = now_us \\+ tcp_persist_backoff\\[pcb->persist_backoff - 1\\] \\* (10 \\* ONE_MS);$"
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "upstream 550bf28: RTO_UNITS"
+  },
+  {
    "setting": "delayed ACK timer",
    "category": "S",
    "category_note": "1 ms in our tree, as upstream; 100 ms in the import",

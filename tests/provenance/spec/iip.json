@@ -259,12 +259,19 @@
    "category": "arguable",
    "category_note": "RX validity on the CPU path",
    "our": {
-    "manual": "software verify (6116145b)"
+    "file": "stacks/iip/main.c",
+    "regex": "if \\(m->ol_flags & RTE_MBUF_F_RX_L4_CKSUM_BAD\\)\\n\\s*return 0;\\n[\\s\\S]*?return (rte_ipv4_udptcp_cksum_verify)\\(ip,",
+    "map": {
+     "rte_ipv4_udptcp_cksum_verify": "software verify (6116145b)"
+    }
    },
    "stock": {
-    "manual": "GOOD bit only, else checksum-fail"
+    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c",
+    "regex": "^\\s*return \\(\\(\\(\\(struct rte_mbuf \\*\\) m\\)->ol_flags & (RTE_MBUF_F_RX_L4_CKSUM_GOOD)\\) \\? 1 : 0\\);$",
+    "map": {
+     "RTE_MBUF_F_RX_L4_CKSUM_GOOD": "GOOD bit only, else checksum-fail"
+    }
    },
-   "chosen_or_inherited": "chosen",
    "differs": "fact",
    "differs_note": "a fact, not a deviation: our vendored tree's checksum branch",
    "observation": "no runtime observation"
@@ -585,7 +592,8 @@
    "chosen_or_inherited": "inherited",
    "differs": false,
    "differs_note": "part of the vendored tree's import",
-   "observation": "no runtime observation"
+   "observation": "no runtime observation",
+   "upstream_note": "upstream iip e423db4: without it (stacks/iip/tests/rollback/sack-bounds.patch)"
   },
   {
    "setting": "patch: retransmit/duplicate-ACK logic gated on sent-unacked sequence space",
@@ -599,7 +607,8 @@
    "chosen_or_inherited": "inherited",
    "differs": false,
    "differs_note": "part of the vendored tree's import",
-   "observation": "no runtime observation"
+   "observation": "no runtime observation",
+   "upstream_note": "upstream iip e423db4: without it (stacks/iip/tests/rollback/sent-unacked-loss.patch)"
   },
   {
    "setting": "bytes per iip_tcp_send at MTU 1500 (TX_CHUNK)",

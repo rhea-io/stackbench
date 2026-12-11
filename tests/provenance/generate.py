@@ -7,8 +7,9 @@ commit or an upstream rev, its sha256 in manifest.json), the
 absence of a regex (we never set it; the value is then its default reader's), or a runtime, manual or n/a
 marker, which reads nothing and prints "unread" or "n/a". The generator refuses, naming the setting, when a
 reader does not match exactly once, a justification names no setting or cites by line number, a setting
-that differs from stock has no justification and is not in expected_failures.json, an expected failure no
-longer fails or names no card, or an upstream file does not hash to its manifest.
+that differs from stock has no justification and is not in expected_failures.json, a justification or an
+expected failure is stale (its setting no longer differs, or no longer fails), an expected failure names no
+card, or an upstream file does not hash to its manifest.
 
     generate.py [--repo ROOT] [--out DIR] [--observed NAME=PATH ...]
                 [--rhea rhea_datapath.csv --render render_values.csv]
@@ -414,6 +415,10 @@ def generate(root, observed=None, rhea=None, render=None):
     for stack, settings in sorted(justifications.items()):
         failures += [f"{stack}/{setting}: justified, but no such setting"
                      for setting in sorted(settings) if (stack, setting) not in found]
+    # A justification is the reason for a deviation, so it holds only where differs is true: where differs is false,
+    # or the spec's n/a, value only, pending or fact (none a deviation; its differs_note says why), it is stale.
+    failures += [f"{r['stack']}/{r['setting']}: stale justification: differs is {json.dumps(r['differs'])} "
+                 f"({r['differs_basis']})" for r in rows if r["justification"] and r["differs"] is not True]
     # An intent Rhea's facts contradict fails as a deviation does; an expected entry ("kind": "intent") names its
     # setting and side, and its stack and profile or "*". Without the CSV these entries are not evaluated.
     failures += [f"{e.get('stack')}/{e.get('setting')}: expected failure mode {e['mode']!r} is not one of {MODES}"
