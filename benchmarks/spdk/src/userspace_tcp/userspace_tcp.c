@@ -549,6 +549,12 @@ static int utcp_fd_create(struct addrinfo *res, struct spdk_sock_opts *opts,
         return -1;
     }
 
+    /* As SPDK v23.05's posix sock module (module/sock/posix/posix.c:462-472,
+     * posix_fd_create): every listen and connect socket requests the impl
+     * opts' recv_buf_size and send_buf_size, 2 MiB each unless
+     * sock_impl_set_options set them (include/spdk_internal/sock.h:25-26,
+     * sock_internal.h here), and a refusal is not fatal; an accepted socket
+     * requests none. */
     sz = impl_opts->recv_buf_size;
     rc = mux_setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
     if (rc) {
