@@ -803,6 +803,18 @@ dpdk_load_module(void)
 	// port_conf.rx_adv_conf.rss_conf.rss_key = (uint8_t *)key;
 	// port_conf.rx_adv_conf.rss_conf.rss_key_len = sizeof(key);
 
+	/*
+	 * Every enabled lcore, lcore 0 included, gets a pool and a queue pair
+	 * indexed by its lcore index. The import skipped lcore 0 here and in
+	 * the queue loops below, which works only for a core_mask without
+	 * bit 0. Context i (mtcp_create_context) polls queue i and allocates
+	 * from pool i, and RSS spreads flows over all num_cores queues
+	 * (GetRSSMLXCore). tests/stacks sets core_mask = (1 << num_cores) - 1:
+	 * owners on CPUs 0..n-1 (stacks.roles), EAL lcores 0..n-1, which SPDK
+	 * takes as its reactors, reactor 0 on lcore 0 (nvmf_main.c
+	 * external_dpdk_init). Skipping lcore 0 would leave owner 0 with no
+	 * pool and no queue pair.
+	 */
 	if (!CONFIG.multi_process || (CONFIG.multi_process && CONFIG.multi_process_is_master)) {
 		rxlcore_id = 0;
 		while (rxlcore_id != RTE_MAX_LCORE) {
