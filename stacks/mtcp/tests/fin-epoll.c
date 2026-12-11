@@ -779,7 +779,13 @@ int main(void)
 	test_visible_bookkeeping(epid);
 
 	assert(mtcp_epoll_close(&app, epid) == 0);
-	pthread_mutex_destroy(&manager.epoll_lock);
+	/* The engine tests mtcp->ep before FlushEpollEvents takes the lock, so a
+	 * concurrent close leaves the flush with no epoll; it must still unlock. */
+	assert(manager.ep == NULL);
+	FlushEpollEvents(&manager, 14);
+	assert(pthread_mutex_trylock(&manager.epoll_lock) == 0);
+	pthread_mutex_unlock(&manager.epoll_lock);
+	assert(pthread_mutex_destroy(&manager.epoll_lock) == 0);
 	puts("PASS simulated FINs: production payload and epoll queues, races, saturation and masks");
 	return 0;
 }
