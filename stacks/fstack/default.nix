@@ -43,9 +43,16 @@ let
           runHook preBuild
           pkg-config --modversion libdpdk
           pkg-config --variable=prefix libdpdk
+          # The build rule's -O3 (libs.native's wrapper adds -march): lib/Makefile's
+          # HOST_CFLAGS and mk/kern.pre.mk's COPTFLAGS fix -O2, and CONF_CFLAGS comes
+          # after both, so its -O3 is the last -O of every compile.
+          # ff_ini_parser.c's strncpy0 copies size - 1 bytes and NUL-terminates dest itself;
+          # inlined at -O3, gcc still warns stringop-truncation, which lib/Makefile's -Werror
+          # makes fatal. For that file only, the warning stays a warning.
           make -C lib -j "$NIX_BUILD_CORES" libfstack.a CC=gcc \
-            ${pkgs.lib.optionalString (build_type == "Debug") "'DEBUG=-O0 -g'"} \
-            ${pkgs.lib.optionalString (build_type == "RelWithDebInfo") "'CONF_CFLAGS=-g'"}
+            --eval='ff_ini_parser.o: HOST_CFLAGS += -Wno-error=stringop-truncation' \
+            ${if build_type == "Debug" then "'DEBUG=-O0 -g'"
+              else "'CONF_CFLAGS=-O3${pkgs.lib.optionalString (build_type == "RelWithDebInfo") " -g"}'"}
           runHook postBuild
         '';
         # Do not invoke upstream install: it writes /etc and installs ff_start.
@@ -131,11 +138,11 @@ let
         dontStrip = build_type != "Release";
         passthru = {
           inherit dpdk;
-          # lib/Makefile fixes HOST_CFLAGS at -O2 for every type but Debug.
+          # CONF_CFLAGS fix -O3 for every type but Debug.
           stackbenchBuild = libs.buildType.fixed {
-            opt = if build_type == "Debug" then "-O0" else "-O2";
+            opt = if build_type == "Debug" then "-O0" else "-O3";
             debug = build_type != "Release";
-            source = "F-Stack lib/Makefile HOST_CFLAGS -O2${if build_type == "RelWithDebInfo" then ", CONF_CFLAGS=-g" else if build_type == "Debug" then ", DEBUG=-O0 -g" else ""} (stacks/fstack)";
+            source = "F-Stack lib/Makefile and mk/kern.pre.mk, ${if build_type == "Debug" then "DEBUG=-O0 -g" else "CONF_CFLAGS=-O3${if build_type == "RelWithDebInfo" then " -g" else ""} after their -O2"} (stacks/fstack)";
           };
         };
         meta = {
