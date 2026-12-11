@@ -319,9 +319,10 @@ KERNEL_TRIPLES = dict(send="tcp_wmem", receive="tcp_rmem")
 # read again, never assumed of another IX.
 IX_SOURCE_FILES = ("dp/core/cfg.c", "dp/core/dpdk.c", "dp/core/init.c", "dp/lwip/misc.c", "dp/net/ip.c",
                    "dp/net/tcp.c", "dp/net/tcp_api.c", "dp/net/tcp_in.c", "dp/net/tcp_out.c", "inc/ix/ethfg.h",
-                   "inc/ix/ethqueue.h", "inc/lwip/lwip/opt.h", "inc/lwip/lwip/tcp_impl.h", "inc/lwip/lwipopts.h",
+                   "inc/ix/ethqueue.h", "inc/lwip/lwip/opt.h", "inc/lwip/lwip/tcp.h", "inc/lwip/lwip/tcp_impl.h",
+                   "inc/lwip/lwipopts.h",
                    "sockets/events.c", "sockets/internal.h", "sockets/kern.c", "sockets/sock.c")
-IX_SOURCE = "9e0a1b33ed2202ee09dedebe89ac9c47ef270cd7d38c19023b1db2456c33880f"
+IX_SOURCE = "1f672332826eca492b8e8c531257b71b55f9ba452ba007264702d9fbfcda524f"
 # ix.cfg's values as configure() writes them: strings quoted, lists of integers bracketed, integers.
 IX_CFG_LINE = re.compile(r'^([a-z_]+)=("[^"]*"|\[[0-9, ]*\]|-?[0-9]+)$')
 
@@ -365,57 +366,59 @@ def ix_tcp(config):
         # inc/lwip/lwipopts.h:64 TCP_MSS = mtu - 40 (1448 bytes of payload once timestamps are on)
         mss=mss,
         # lwipopts.h:65 TCP_WND = recv_buffer / TCP_MSS * TCP_MSS, fixed (no autotuning); :61-62 window
-        # scaling, shift 7, offered on a SYN-ACK only if the peer's SYN offered it (dp/net/tcp_out.c:792-798)
+        # scaling, shift 7, offered on a SYN-ACK only if the peer's SYN offered it (dp/net/tcp_out.c:793-799)
         receive_window=config["recv_buffer"] // mss * mss,
         receive_window_scale=7,
         # lwipopts.h:63 TCP_SND_BUF = send_buffer: lwIP's own send window per connection
         lwip_send_buffer=config["send_buffer"],
         # sockets/internal.h:75-76 SND_BUF_SIZE: the socket's send buffer, send_buffer capped at 65535 * 4
         socket_send_buffer=min(config["send_buffer"], 65535 * 4),
-        # dp/net/tcp_in.c:886,950: cwnd 1 at creation (dp/net/tcp.c:1596) becomes 2 MSS at the handshake
+        # dp/net/tcp_in.c:921,988: cwnd 1 at creation (dp/net/tcp.c:1598) becomes 2 MSS at the handshake
         initial_window=2 * mss,
-        # tcp_in.c:1200-1232: fast retransmit at 3 duplicate ACKs, inflation beyond, recovery left at the first
+        # tcp_in.c:1287-1319: fast retransmit at 3 duplicate ACKs, inflation beyond, recovery left at the first
         # new ACK with cwnd = ssthresh (Reno: no NewReno partial-ACK retransmit, no limited transmit)
         congestion_control="reno",
-        # inc/lwip/lwip/tcp_impl.h:625,642: a delayed ACK after 100 ms (ato unused), at once after 2 MSS
+        # inc/lwip/lwip/tcp_impl.h:625,642: a delayed ACK after 100 ms (ato unused), at once after
+        # 2 * tcp_mss(pcb) bytes, which is the MSS less the 12-byte timestamp option on a connection with
+        # timestamps (inc/lwip/lwip/tcp.h:400, TF_TIMESTAMP): 2 * 1448 at MTU 1500
         delayed_ack_us=100000,
-        delayed_ack_bytes=2 * mss,
-        # tcp_in.c:1245,1398, tcp.c:1196,1220: RTO max(100 ms, srtt + 4 rttvar), backed off per retransmit
+        delayed_ack_bytes=dict(with_timestamps=2 * (mss - 12), without_timestamps=2 * mss),
+        # tcp_in.c:1332,1489, tcp.c:1198,1222: RTO max(100 ms, srtt + 4 rttvar), backed off per retransmit
         min_rto_us=100000,
-        # tcp_in.c:1867-1935 tcp_parseopt reads EOL, NOP, MSS, window scale and timestamps only: no SACK
+        # tcp_in.c:1950-2018 tcp_parseopt reads EOL, NOP, MSS, window scale and timestamps only: no SACK
         sack=False,
         # dp/core/dpdk.c:109-113: TX offloads are the IPv4, UDP and TCP checksums: no TSO
         tso=False,
-        # lwipopts.h:26 LWIP_TCP_TIMESTAMPS; tcp_in.c:1914-1929 on once the peer's SYN carries one; its own
+        # lwipopts.h:26 LWIP_TCP_TIMESTAMPS; tcp_in.c:1997-2012 on once the peer's SYN carries one; its own
         # SYNs carry one only with the configuration's timestamp (tcp.c:923-924; dp/core/cfg.c:463-470
         # default 0)
         timestamps="always" if config.get("timestamp") else "if the peer's SYN carries them",
-        # dp/net/tcp_api.c:973,1148: Nagle off on every PCB; sockets/sock.c:558-559 TCP_NODELAY reads 1,
+        # dp/net/tcp_api.c:976,1151: Nagle off on every PCB; sockets/sock.c:558-559 TCP_NODELAY reads 1,
         # sock.c:578-579 setting it does nothing
         nagle=False,
         tcp_nodelay_settable=False,
         # sockets/sock.c:560-561: SO_RCVBUF and SO_SNDBUF read 1 MiB whatever the buffers are
         reported_socket_buffers=1048576,
-        # inc/lwip/lwipopts.h:70-71 CHECKSUM_CHECK_IP/TCP 0: tcp_in.c:213-224's check is compiled out and
+        # inc/lwip/lwipopts.h:70-71 CHECKSUM_CHECK_IP/TCP 0: tcp_in.c:214-225's check is compiled out and
         # dp/net/ip.c:94-146 ip_input checks none; the RX checksum offload is requested (dp/core/dpdk.c:99)
         # but of an RX mbuf's ol_flags only RTE_MBUF_F_RX_RSS_HASH is read (inc/ix/ethqueue.h:82): a
         # segment with a bad IP or TCP checksum is taken in
         rx_checksums_verified=False,
-        # tcp_in.c:1926,1931: ts_recent is only written (and echoed, tcp_out.c:888), never compared with a
+        # tcp_in.c:2009,2014: ts_recent is only written (and echoed, tcp_out.c:889), never compared with a
         # segment's TSval: no PAWS (RFC 7323 section 5)
         paws=False,
         # TX: the application's bytes into the socket's send ring (sockets/sock.c:736-737, 806-807), which
-        # tcp_write references without copying (sockets/kern.c:196,202; dp/net/tcp_api.c:518 apiflags 0:
-        # PBUF_ROM, tcp_out.c:538,599; inc/lwip/lwip/opt.h:1295 LWIP_NETIF_TX_SINGLE_PBUF 0 forces no copy),
-        # then into a fresh mbuf per segment (tcp_api.c:1288-1290).
-        # RX: the TCP payload stays in its mbuf (dp/lwip/misc.c:96-101 PBUF_ROM; tcp_api.c:371,
+        # tcp_write references without copying (sockets/kern.c:196,202; dp/net/tcp_api.c:521 apiflags 0:
+        # PBUF_ROM, tcp_out.c:539,600; inc/lwip/lwip/opt.h:1295 LWIP_NETIF_TX_SINGLE_PBUF 0 forces no copy),
+        # then into a fresh mbuf per segment (tcp_api.c:1298-1300).
+        # RX: the TCP payload stays in its mbuf (dp/lwip/misc.c:99-111 PBUF_ROM; tcp_api.c:374,
         # sockets/events.c:302) until the application's recv copies it out (sockets/sock.c:116)
         tx_copies=2,
         rx_copies=1,
         # The listen backlog is listen()'s own: beyond it sockets/events.c:253-257 resets a connection
-        # (events.c:239 ix_tcp_close(handle, 1), dp/net/tcp_api.c:641 tcp_close_with_reset). lwIP's own
-        # TCP_DEFAULT_LISTEN_BACKLOG 255 (inc/lwip/lwip/opt.h:1105, tcp_api.c:744) is never enforced:
-        # TCP_LISTEN_BACKLOG is 0 (opt.h:1096), compiling out tcp_in.c:654-659's check, and
+        # (events.c:239 ix_tcp_close(handle, 1), dp/net/tcp_api.c:644 tcp_close_with_reset). lwIP's own
+        # TCP_DEFAULT_LISTEN_BACKLOG 255 (inc/lwip/lwip/opt.h:1105, tcp_api.c:747) is never enforced:
+        # TCP_LISTEN_BACKLOG is 0 (opt.h:1096), compiling out tcp_in.c:689-694's check, and
         # dp/net/tcp.c:660 discards it
         listen_backlog="listen()'s, then reset",
         native_listen_backlog=None,
