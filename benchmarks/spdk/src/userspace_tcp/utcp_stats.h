@@ -12,6 +12,17 @@
  * (relaxed, at accept), read by anyone. */
 uint64_t utcp_owner_accepted(unsigned owner);
 
+/* Owner `owner`'s socket-level send backpressure: each mux_sendmsg of a
+ * queued-writes flush on its sockets, written by that owner only (relaxed),
+ * read by anyone. Aborts for an owner past UTCP_STATS_OWNERS. */
+struct utcp_owner_tx {
+    uint64_t flushes;     /* mux_sendmsg calls */
+    uint64_t eagain;      /* calls that accepted no bytes (0 or EAGAIN) */
+    uint64_t left_queued; /* calls that accepted fewer bytes than offered */
+    uint64_t bytes;       /* bytes accepted */
+};
+struct utcp_owner_tx utcp_owner_tx(unsigned owner);
+
 /* Owners whose end failed so far (each described on stderr): utcp ends an
  * owner on its thread once its last sock group and socket closed, on stacks
  * that end owners per thread (ntcp, IX). */

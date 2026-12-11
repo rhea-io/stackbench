@@ -644,6 +644,30 @@ uint64_t utcp_owner_accepted(unsigned owner) {
     return owner < UTCP_STATS_OWNERS ? __atomic_load_n(&utcp_accepted[owner], __ATOMIC_RELAXED) : 0;
 }
 
+/* Each owner's send backpressure (utcp_stats.h), a cache line per owner: every
+ * flush writes it. */
+static struct {
+    _Alignas(64) struct utcp_owner_tx tx;
+} utcp_tx[UTCP_STATS_OWNERS];
+
+struct utcp_owner_tx utcp_owner_tx(unsigned owner) {
+    if (owner >= UTCP_STATS_OWNERS) {
+        fprintf(stderr, "utcp: no TX counts for owner %u (%d counted)\n", owner, UTCP_STATS_OWNERS);
+        abort();
+    }
+    const struct utcp_owner_tx *tx = &utcp_tx[owner].tx;
+    return (struct utcp_owner_tx){
+        .flushes = __atomic_load_n(&tx->flushes, __ATOMIC_RELAXED),
+        .eagain = __atomic_load_n(&tx->eagain, __ATOMIC_RELAXED),
+        .left_queued = __atomic_load_n(&tx->left_queued, __ATOMIC_RELAXED),
+        .bytes = __atomic_load_n(&tx->bytes, __ATOMIC_RELAXED),
+    };
+}
+
+static void utcp_tx_add(uint64_t *count, uint64_t n) {
+    __atomic_store_n(count, __atomic_load_n(count, __ATOMIC_RELAXED) + n, __ATOMIC_RELAXED);
+}
+
 static const char utcp_thread_state_key;
 
 static struct utcp_thread_state *ensure_thread_init_barrier(void) {
@@ -1178,15 +1202,32 @@ static int _sock_flush(struct spdk_sock *sock) {
 
     rc = mux_sendmsg(psock->fd, &msg, flags);
 
+    if (psock->owner->index >= UTCP_STATS_OWNERS) {
+        fprintf(stderr, "utcp: owner %u flushed, past the %d owners counted\n",
+                psock->owner->index, UTCP_STATS_OWNERS);
+        abort();
+    }
+    struct utcp_owner_tx *tx = &utcp_tx[psock->owner->index].tx;
+    utcp_tx_add(&tx->flushes, 1);
+
     if (rc <= 0) {
         if (rc == 0 || errno == EAGAIN || errno == EWOULDBLOCK ||
             (errno == ENOBUFS && psock->zcopy)) {
             errno = EAGAIN;
+            utcp_tx_add(&tx->eagain, 1);
         }
         return -1;
     }
 
     sent = rc;
+    utcp_tx_add(&tx->bytes, (uint64_t)sent);
+    size_t offered = 0;
+    for (i = 0; i < iovcnt; i++) {
+        offered += iovs[i].iov_len;
+    }
+    if ((size_t)sent < offered) {
+        utcp_tx_add(&tx->left_queued, 1);
+    }
 
     if (is_zcopy) {
         /* Handling overflow case, because we use psock->sendmsg_idx - 1 for the

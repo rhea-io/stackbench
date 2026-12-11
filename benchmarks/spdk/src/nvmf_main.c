@@ -63,8 +63,10 @@ static int parse_owners(const char *arg) {
 /* The owners' statistics: where SPDK_MUX_STATS names a file, a thread of its own
  * (signals blocked, not a reactor) rewrites it every OWNER_STATS_PERIOD_MS, and
  * once more after the reactors stopped, with each owner's accepted connections
- * so far (utcp_owner_accepted): {"owners": [{"accepted": N}, ...]}, in owner
- * order, --owners of them. A rename replaces it whole. */
+ * and send backpressure so far (utcp_owner_accepted, utcp_owner_tx):
+ * {"owners": [{"accepted": N, "tx_flushes": N, "tx_eagain": N,
+ * "tx_left_queued": N, "tx_bytes": N}, ...]}, in owner order, --owners of them.
+ * A rename replaces it whole. */
 #define OWNER_STATS_PERIOD_MS 500
 static struct {
     const char *path;
@@ -96,7 +98,10 @@ static int owner_stats_write(void) {
         fchmod(fd, 0644);
         fputs("{\"owners\": [", f);
         for (unsigned i = 0; i < g_owners; ++i) {
-            fprintf(f, "%s{\"accepted\": %" PRIu64 "}", i ? ", " : "", utcp_owner_accepted(i));
+            struct utcp_owner_tx tx = utcp_owner_tx(i);
+            fprintf(f, "%s{\"accepted\": %" PRIu64 ", \"tx_flushes\": %" PRIu64 ", \"tx_eagain\": %" PRIu64
+                    ", \"tx_left_queued\": %" PRIu64 ", \"tx_bytes\": %" PRIu64 "}",
+                    i ? ", " : "", utcp_owner_accepted(i), tx.flushes, tx.eagain, tx.left_queued, tx.bytes);
         }
         fputs("]}\n", f);
         failed = ferror(f);
