@@ -216,3 +216,23 @@ if(MUX_LATENCY_TRACE)
     set_tests_properties(mux_trace_test PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "mux_trace_test: all cases passed")
 endif()
+
+if(BACKEND STREQUAL "seastar" AND FAKE_PORT_DIR)
+    # One NVMe/TCP PDU through the adapter onto stacks/seastar's in-process
+    # port (FAKE_PORT_DIR; DPDK_SOURCE: the DPDK tree, for the driver headers
+    # DPDK doesn't install). EAL needs /sys: run-seastar-pdu-wire-tests runs it
+    # on a host, never CTest.
+    add_library(seastar_fake_port STATIC ${FAKE_PORT_DIR}/fake_port.c)
+    target_compile_options(seastar_fake_port PRIVATE -Wall -Wextra -Werror
+        "SHELL:-idirafter ${DPDK_SOURCE}/lib/ethdev" "SHELL:-idirafter ${DPDK_SOURCE}/lib/eal/include")
+    target_compile_definitions(seastar_fake_port PRIVATE ALLOW_INTERNAL_API)
+    target_link_libraries(seastar_fake_port PRIVATE PkgConfig::DPDK)
+    add_executable(seastar_pdu_wire seastar_pdu_wire.cc)
+    target_include_directories(seastar_pdu_wire PRIVATE ${FAKE_PORT_DIR})
+    target_compile_options(seastar_pdu_wire PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    # rte_eal_init is interposed for libseastar.
+    set_target_properties(seastar_pdu_wire PROPERTIES ENABLE_EXPORTS ON)
+    target_link_libraries(seastar_pdu_wire PRIVATE seastar_fake_port PkgConfig::DPDK ${CMAKE_DL_LIBS})
+    socket_mux_configure_workers(seastar_pdu_wire)
+    install(TARGETS seastar_pdu_wire)
+endif()

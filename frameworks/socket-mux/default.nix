@@ -210,6 +210,13 @@ let
         inherit (socketMuxLib) backendLibs custom_dpdk requiresWorkerExecution;
         passthru = {
           inherit (socketMuxLib) stackbenchBuild stackbenchLayers;
+        } // pkgs.lib.optionalAttrs (backend == "seastar") {
+          # nix build .#frameworks.socket-mux.seastar.tests.pdu-wire
+          tests.pdu-wire = seastarPduWire {
+            mux = joined;
+            stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
+            inherit build_type;
+          };
         } // pkgs.lib.optionalAttrs (backend == "ntcp" && ntcp_loopback) {
           # nix build .#frameworks.socket-mux.ntcp.tests.loopback
           tests.loopback = ntcpLoopback {
@@ -221,6 +228,29 @@ let
       };
     in
     joined;
+
+  # One NVMe/TCP PDU through the seastar adapter onto stacks/seastar's
+  # in-process port (no NIC, no hugepages). Run its
+  # bin/run-seastar-pdu-wire-tests on a host: EAL needs /sys.
+  seastarPduWire = { mux, stdenv, build_type }:
+    stdenv.mkDerivation {
+      pname = "socket-mux-seastar-pdu-wire";
+      version = "0.0.1";
+      src = libs.sourceOf ./.;
+      nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
+      buildInputs = [ mux ];
+      NIX_ENFORCE_NO_NATIVE = 0;
+      hardeningDisable = [ "all" ];
+      cmakeDir = "../tests";
+      cmakeBuildType = build_type;
+      cmakeFlags = [
+        "-DFAKE_PORT_DIR=${mux.backendLibs.fakePort}"
+        "-DDPDK_SOURCE=${mux.backendLibs.dpdk.src}"
+      ];
+      postInstall = ''
+        install -m 755 ../tests/seastar-pdu-wire.sh $out/bin/run-seastar-pdu-wire-tests
+      '';
+    };
 
   # The mux_* API end to end between two ntcp owners of one process, joined
   # by the shim's in-process datagram link ("io": "loopback-pair"): no DPDK

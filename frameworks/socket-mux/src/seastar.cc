@@ -64,6 +64,8 @@ struct owner {
 };
 static const char owner_key = 0;
 static bool native_configured = false;
+// The native TCP's send queue space (tcp.hh, _snd.max_queue_space).
+constexpr size_t native_send_queue_space = 212992;
 
 int fail(int error) noexcept {
     if (int* slot = stack_worker_errno_location()) *slot = error;
@@ -310,8 +312,11 @@ ssize_t vector_io(int fd, const iovec* iov, size_t count, int flags, bool write)
             if (h.error) reject(h.error);
             if (h.writing) return fail(EAGAIN);
         }
-        // One bounded owned copy per socket; future completion restores OUT.
-        total = std::min(total, size_t(64 * 1024));
+        // One owned copy per socket, bounded by the native send queue's space
+        // (tcp.hh, _snd.max_queue_space): a write of one NVMe/TCP PDU (header
+        // and 128 KiB of data) is one native put, so TCP segments it whole.
+        // Future completion restores OUT.
+        total = std::min(total, native_send_queue_space);
         ss::temporary_buffer<char> buffer(total);
         size_t offset = 0;
         for (size_t i = 0; i < count && offset < total; ++i) {
