@@ -3810,8 +3810,9 @@ mod tests {
     }
 
     /// The owner's answer copies its stack counters and never asks for the
-    /// device's; the writer puts the port's shortages in, read once per
-    /// write, and keeps the owner's own tx_nombuf.
+    /// device's; the writer puts the port's shortages in the port's
+    /// "snapshot", read once per write, never in the answer, which keeps the
+    /// owner's own tx_nombuf.
     #[test]
     fn a_snapshot_answer_takes_the_stack_counters_and_the_writer_the_ports_shortages() {
         let (mut owner, drives) = busy(1, &[]);
@@ -3851,9 +3852,15 @@ mod tests {
             assert_eq!(snapshot["token"], token);
             let counters = &snapshot["counters"];
             assert_eq!(
-                ["rx_nombuf", "rx_missed", "tx_nombuf", "out_segments"]
-                    .map(|name| counters[name].as_u64().unwrap()),
-                [5 * n, 7 * n, 3, 11]
+                ["tx_nombuf", "out_segments"].map(|name| counters[name].as_u64().unwrap()),
+                [3, 11]
+            );
+            for name in ["rx_nombuf", "rx_missed"] {
+                assert_eq!(counters.get(name), None, "{name}");
+            }
+            assert_eq!(
+                value["port"]["since_start"]["snapshot"],
+                serde_json::json!({"token": token, "rx_nombuf": 5 * n, "rx_missed": 7 * n})
             );
             assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), n);
         }

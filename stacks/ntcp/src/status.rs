@@ -4,7 +4,7 @@
 //! the ports it listens on or finishes (by that owner's thread), and when
 //! the status writer writes snapshot answers (below):
 //!
-//! {"schema": "ntcp-mux-status-v3", "address": "198.18.0.1", "owners": 2,
+//! {"schema": "ntcp-mux-status-v4", "address": "198.18.0.1", "owners": 2,
 //!  "threads": 2, "steering": {"mode": "rss", ...},
 //!  "tso": {"requested": true, "active": false},
 //!  "fast_path": {"supported": true, "active": true},
@@ -13,7 +13,17 @@
 //!  "eal_args": ["-a", "0000:00:03.0,dv_flow_en=1", "--in-memory", ...] | null,
 //!  "driver": "mlx5_pci" | "net_i40e" | ... | null,
 //!  "build": {"profile": "release", "opt_level": "3", "debug": false,
-//!            "debug_level": "0" | null, "debug_assertions": false},
+//!            "debug_level": "0" | null, "debug_assertions": false,
+//!            "rust_target_features": {"sse4.2": true, "avx2": true,
+//!                                     "avx512f": true, "avx512bw": true,
+//!                                     "avx512vl": true, "bmi2": true},
+//!            "c_shim_build_info": "optimized=1 opt_size=0 ... cc_ver=14.3.0"},
+//!  "port": null | {"since_start": {
+//!              "snapshot": null | {"token": "...", "rx_nombuf": 0,
+//!                                  "rx_missed": 0},
+//!              "finish": null | {"owner": 0, "rx_nombuf": 0, "rx_missed": 0,
+//!                                "device_counters_error": {"owner": 0,
+//!                                                          "error": "..."}}}},
 //!  "lcores": "main" | "owners",
 //!  "autocorking": true | false,
 //!  "timer_wheel": {"preset": "datacenter", "tick_ns": 1024, "slots": 64,
@@ -368,24 +378,29 @@
 //! enables ntcp's per-discard feed, so "drop_events_lost" (discards a full
 //! feed could not report) stays 0.
 //!
-//! Every "counters" also holds the packet buffers the port ran short of
-//! (ntcp_native::Counters, ntcp_io::DeviceCounters), none of them in
-//! "drops" or "discarded": "rx_nombuf", the port's receive buffer
-//! allocation failures, and "rx_missed", the packets the device dropped
-//! with no receive buffer posted (DPDK imissed), are the port's, the same
-//! in every owner read at the same moment, never to be summed; "tx_nombuf"
-//! is the owner's own transmit attempts that found its queue's pool empty
-//! (also in "backend_backpressure"). All three only grow; tx_nombuf is 0 on
-//! the loopback link. The owner's counters are the stack's
+//! The packet buffers the port ran short of (ntcp_io::DeviceCounters), none
+//! of them in "drops" or "discarded", are the port's, read once for the
+//! whole port and so in "port"'s "since_start", never in an owner's
+//! "counters" (where a copy per owner would be summed): "rx_nombuf", the
+//! port's receive buffer allocation failures, and "rx_missed", the packets
+//! the device dropped with no receive buffer posted (DPDK imissed), both
+//! since the port started and only growing. Every "counters" holds
+//! "tx_nombuf", the owner's own transmit attempts that found its queue's
+//! pool empty (also in "backend_backpressure"), only growing, 0 on the
+//! loopback link. The owner's counters are the stack's
 //! (Network::stack_counters, its queue's memory alone), never a device
 //! read: rx_nombuf and rx_missed are read from the port (ntcp's
-//! Port::device_counters, a DPDK port's statistics call) once per write of a
-//! snapshot's answers by the status writer, the same in every owner the
-//! write holds, and once at each owner's finish. Without a port (the
-//! loopback link), or with one that has no device counters
-//! (ErrorKind::Unsupported), they are left out, never 0. A snapshot's read
-//! that failed fails the snapshot (the writer aborts the process); a finish's
-//! leaves them out and puts its error in "device_counters_error".
+//! Port::device_counters, a DPDK port's statistics call) once per write of
+//! snapshot answers by the status writer, into "snapshot" with the token of
+//! the latest request at that write (the owners' answers to it are in the
+//! same write or an earlier one), and once at each owner's finish, into
+//! "finish" with that owner: each read replaces the one before of its
+//! kind, so a snapshot's stays after the owners finish. Without a port (the
+//! loopback link) "port" is null; with one that has no device counters
+//! (ErrorKind::Unsupported) a read leaves them out, never 0. A snapshot's
+//! read that failed fails the snapshot (the writer aborts the process); a
+//! finish's leaves them out and puts its error and owner in "finish"'s
+//! "device_counters_error", which the later finishes keep.
 //!
 //! The optional DPDK `rx-poll-window` build adds queue-local `rx_full_bursts`
 //! (cumulative, including a full first poll) and `rx_max_poll_gap_ns` to the
@@ -455,7 +470,14 @@
 //! "build" is what Cargo built the shim as (build.rs): its profile and
 //! optimization level, whether it carries debug info, the debug-info level
 //! the environment set for the profile (CARGO_PROFILE_<P>_DEBUG, null if
-//! none did), and whether debug assertions run, in the shim as in ntcp.
+//! none did), and whether debug assertions run, in the shim as in ntcp;
+//! "rust_target_features", whether the shim's Rust (with ntcp's, under
+//! fat LTO) was compiled for each x86 target feature (cfg!(target_feature),
+//! from RUSTFLAGS' target-cpu), and "c_shim_build_info", ntcp-io-dpdk's
+//! shim.c's C compiler's predefined macros as compiled
+//! (ntcp_io_dpdk::shim_build_info, ntcp 16f5710c), verbatim. A build
+//! without the feature "dpdk", which compiles no shim.c, has "unread" there
+//! and its reason in "c_shim_build_info_unread".
 //!
 //! Snapshots. Whoever runs the stack can ask every owner thread for its
 //! counters while all of them still run, before any stops: it writes a
@@ -522,7 +544,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
-pub const SCHEMA: &str = "ntcp-mux-status-v3";
+pub const SCHEMA: &str = "ntcp-mux-status-v4";
 
 /// How long the status writer waits for every running owner to answer a
 /// snapshot request before it writes the answers it has; each answer after
@@ -559,9 +581,23 @@ struct Member {
 struct State {
     header: Map<String, Value>,
     members: Vec<Member>,
+    /// The port's device counters as last read, none without a port.
+    port: Option<PortReads>,
     /// The writes made of it so far, numbered as made: a write is renamed
     /// over the status file only if no later one was (Shared::publish).
     version: u64,
+}
+
+/// The port's device counters, read once for the whole port (never per
+/// owner): "port"'s "since_start".
+#[derive(Default)]
+struct PortReads {
+    /// The latest write of snapshot answers' read, with that write's latest
+    /// request's token; null before the first.
+    snapshot: Value,
+    /// The latest owner's finish's read, with that owner; null before the
+    /// first finish.
+    finish: Value,
 }
 
 impl State {
@@ -594,6 +630,11 @@ impl State {
         let mut value = Map::new();
         value.insert("schema".into(), SCHEMA.into());
         value.extend(self.header.clone());
+        let port = self.port.as_ref().map_or(
+            Value::Null,
+            |port| json!({"since_start": {"snapshot": port.snapshot, "finish": port.finish}}),
+        );
+        value.insert("port".into(), port);
         value.insert("members".into(), members.into());
         Value::Object(value)
     }
@@ -867,15 +908,43 @@ impl FastPath {
 
     /// The fast path's state and counts as "counters"'s "fast_path" names
     /// them: ntcp_native::FastPathStats under its field names, its
-    /// per-reason counts by their reason's name().
+    /// per-reason counts by their reason's name(). FastPathStats is named
+    /// whole, so that a later field of it fails the build until it is named.
     fn value(&self) -> Value {
-        let stats = &self.stats;
+        let ntcp_native::FastPathStats {
+            retx_ring_evictions,
+            pto_promotions,
+            delack_promotions,
+            fast_immediate_acks,
+            flow_marks_installed,
+            flow_mark_failures,
+            rx_fallbacks,
+            tx_fallbacks,
+            rx_native_non_fast,
+            rx_slot_fallback,
+            tx_payload_too_large,
+            tx_egress_not_ready,
+            tx_slow_queue_busy,
+            tx_ring_would_block,
+            tx_retx_ring_full,
+            retx_ring_slots,
+            retx_ring_peak_slots,
+            retx_ring_live,
+            chunk_retx_live,
+            tx_fast_writes,
+            tx_fast_wire_packets,
+            active_flows,
+            sync_pending_flows,
+            graduations,
+            exits,
+            graduate_rejects,
+        } = self.stats;
         let rx_fallbacks: Map<String, Value> = ntcp_native::FastPathRxFallbackReason::ALL
             .into_iter()
             .map(|reason| {
                 (
                     reason.name().to_owned(),
-                    stats.rx_fallback_count(reason).into(),
+                    rx_fallbacks[reason.index()].into(),
                 )
             })
             .collect();
@@ -884,52 +953,52 @@ impl FastPath {
             .map(|reason| {
                 (
                     reason.name().to_owned(),
-                    stats.tx_fallback_count(reason).into(),
+                    tx_fallbacks[reason.index()].into(),
                 )
             })
             .collect();
         let exits: Map<String, Value> = ntcp_native::FastPathExitReason::ALL
             .into_iter()
-            .map(|reason| (reason.name().to_owned(), stats.exit_count(reason).into()))
+            .map(|reason| (reason.name().to_owned(), exits[reason.index()].into()))
             .collect();
         let graduate_rejects: Map<String, Value> = ntcp_native::FastPathGraduateRejectReason::ALL
             .into_iter()
             .map(|reason| {
                 (
                     reason.name().to_owned(),
-                    stats.graduate_reject_count(reason).into(),
+                    graduate_rejects[reason.index()].into(),
                 )
             })
             .collect();
         json!({
             "supported": self.supported,
             "active": self.active_flows > 0,
-            "active_flows": stats.active_flows,
-            "sync_pending_flows": stats.sync_pending_flows,
-            "graduations": stats.graduations,
+            "active_flows": active_flows,
+            "sync_pending_flows": sync_pending_flows,
+            "graduations": graduations,
             "exits": exits,
             "graduate_rejects": graduate_rejects,
-            "retx_ring_evictions": stats.retx_ring_evictions,
-            "pto_promotions": stats.pto_promotions,
-            "delack_promotions": stats.delack_promotions,
-            "fast_immediate_acks": stats.fast_immediate_acks,
-            "flow_marks_installed": stats.flow_marks_installed,
-            "flow_mark_failures": stats.flow_mark_failures,
+            "retx_ring_evictions": retx_ring_evictions,
+            "pto_promotions": pto_promotions,
+            "delack_promotions": delack_promotions,
+            "fast_immediate_acks": fast_immediate_acks,
+            "flow_marks_installed": flow_marks_installed,
+            "flow_mark_failures": flow_mark_failures,
             "rx_fallbacks": rx_fallbacks,
             "tx_fallbacks": tx_fallbacks,
-            "rx_native_non_fast": stats.rx_native_non_fast,
-            "rx_slot_fallback": stats.rx_slot_fallback,
-            "tx_payload_too_large": stats.tx_payload_too_large,
-            "tx_egress_not_ready": stats.tx_egress_not_ready,
-            "tx_slow_queue_busy": stats.tx_slow_queue_busy,
-            "tx_ring_would_block": stats.tx_ring_would_block,
-            "tx_retx_ring_full": stats.tx_retx_ring_full,
-            "retx_ring_slots": stats.retx_ring_slots,
-            "retx_ring_peak_slots": stats.retx_ring_peak_slots,
-            "retx_ring_live": stats.retx_ring_live,
-            "chunk_retx_live": stats.chunk_retx_live,
-            "tx_fast_writes": stats.tx_fast_writes,
-            "tx_fast_wire_packets": stats.tx_fast_wire_packets,
+            "rx_native_non_fast": rx_native_non_fast,
+            "rx_slot_fallback": rx_slot_fallback,
+            "tx_payload_too_large": tx_payload_too_large,
+            "tx_egress_not_ready": tx_egress_not_ready,
+            "tx_slow_queue_busy": tx_slow_queue_busy,
+            "tx_ring_would_block": tx_ring_would_block,
+            "tx_retx_ring_full": tx_retx_ring_full,
+            "retx_ring_slots": retx_ring_slots,
+            "retx_ring_peak_slots": retx_ring_peak_slots,
+            "retx_ring_live": retx_ring_live,
+            "chunk_retx_live": chunk_retx_live,
+            "tx_fast_writes": tx_fast_writes,
+            "tx_fast_wire_packets": tx_fast_wire_packets,
         })
     }
 }
@@ -1314,16 +1383,41 @@ pub fn tx(tx: &crate::engine::TxExternal) -> Value {
     })
 }
 
-/// What Cargo built the shim as (build.rs).
+/// What Cargo built the shim as (build.rs), the x86 target features the
+/// shim's Rust was compiled with, and ntcp-io-dpdk's shim.c's own
+/// (ntcp_io_dpdk::shim_build_info, verbatim).
 pub fn build() -> Value {
     let level = env!("NTCP_MUX_DEBUG_LEVEL");
-    json!({
+    let mut value = json!({
         "profile": env!("NTCP_MUX_PROFILE"),
         "opt_level": env!("NTCP_MUX_OPT_LEVEL"),
         "debug": env!("NTCP_MUX_DEBUG") == "true",
         "debug_level": if level.is_empty() { Value::Null } else { level.into() },
         "debug_assertions": cfg!(debug_assertions),
-    })
+        "rust_target_features": {
+            "sse4.2": cfg!(target_feature = "sse4.2"),
+            "avx2": cfg!(target_feature = "avx2"),
+            "avx512f": cfg!(target_feature = "avx512f"),
+            "avx512bw": cfg!(target_feature = "avx512bw"),
+            "avx512vl": cfg!(target_feature = "avx512vl"),
+            "bmi2": cfg!(target_feature = "bmi2"),
+        },
+    });
+    // Cargo.toml enables ntcp-io-dpdk's "native" wherever it links the
+    // crate, under which shim.c is compiled and the info is Some.
+    #[cfg(feature = "dpdk")]
+    {
+        value["c_shim_build_info"] = ntcp_io_dpdk::shim_build_info()
+            .expect("ntcp-io-dpdk is built with its feature \"native\" (Cargo.toml)")
+            .into();
+    }
+    #[cfg(not(feature = "dpdk"))]
+    {
+        value["c_shim_build_info"] = "unread".into();
+        value["c_shim_build_info_unread"] =
+            "built without the feature \"dpdk\": no ntcp-io-dpdk, no shim.c".into();
+    }
+    value
 }
 
 /// The window scale a SYN offers for a receive maximum of `max` bytes, as
@@ -1468,6 +1562,7 @@ impl Status {
             state: Mutex::new(State {
                 header,
                 members,
+                port: device.as_ref().map(|_| PortReads::default()),
                 version: 0,
             }),
             renamed: Mutex::new(0),
@@ -1557,29 +1652,44 @@ impl Status {
     }
 
     /// Record `owner`'s finish with its final counts, the port's rx_nombuf
-    /// and rx_missed read into its counters here. A port with no device
-    /// counters (Unsupported) leaves them out, told at INFO; a read that
-    /// failed leaves them out too and puts its error in
-    /// "device_counters_error", told at ERROR. Neither fails the finish.
+    /// and rx_missed read here into "port"'s "since_start" "finish". A port
+    /// with no device counters (Unsupported) leaves them out, told at INFO;
+    /// a read that failed leaves them out too and puts its error in
+    /// "device_counters_error" (kept by the finishes after), told at ERROR.
+    /// Neither fails the finish.
     pub fn finished(
         &self,
         owner: usize,
-        (mut counters, refusals, shim, poll_gap): (Value, Value, Value, Value),
+        (counters, refusals, shim, poll_gap): (Value, Value, Value, Value),
     ) -> io::Result<()> {
-        if let Some(read) = &self.shared.device {
-            match read_device(read) {
-                Ok(Some(device)) => put_device(&mut counters, &device),
-                Ok(None) => eprintln!("ntcp_mux: INFO: owner {owner}: device counters unread"),
-                Err(e) => {
-                    eprintln!(
-                        "ntcp_mux: ERROR: owner {owner}: device counters: {e} \
-                         (in its status, without rx_nombuf and rx_missed)"
-                    );
-                    counters["device_counters_error"] = e.to_string().into();
-                }
-            }
+        let device = self.shared.device.as_ref().map(read_device);
+        match &device {
+            Some(Ok(None)) => eprintln!("ntcp_mux: INFO: owner {owner}: device counters unread"),
+            Some(Err(e)) => eprintln!(
+                "ntcp_mux: ERROR: owner {owner}: device counters: {e} \
+                 (in the status's port, without rx_nombuf and rx_missed)"
+            ),
+            Some(Ok(Some(_))) | None => {}
         }
         self.shared.update(|s| {
+            if let (Some(port), Some(device)) = (&mut s.port, &device) {
+                let error = port.finish.get("device_counters_error").cloned();
+                let mut read = Map::new();
+                read.insert("owner".into(), owner.into());
+                match device {
+                    Ok(device) => put_device(&mut read, device.as_ref()),
+                    Err(e) => {
+                        read.insert(
+                            "device_counters_error".into(),
+                            json!({"owner": owner, "error": e.to_string()}),
+                        );
+                    }
+                }
+                if let Some(error) = error {
+                    read.entry("device_counters_error").or_insert(error);
+                }
+                port.finish = Value::Object(read);
+            }
             s.sync_fast_path_active(owner, &counters);
             let member = &mut s.members[owner];
             member.state = "finished";
@@ -1911,11 +2021,19 @@ fn read_device(read: &DeviceReader) -> io::Result<Option<ntcp_io::DeviceCounters
     }
 }
 
-/// The port's shortages of `device` in an owner's "counters"; its own
-/// tx_nombuf stays the owner's (Backend::tx_nombuf).
-fn put_device(counters: &mut Value, device: &ntcp_io::DeviceCounters) {
-    counters["rx_nombuf"] = device.rx_nombuf.into();
-    counters["rx_missed"] = device.rx_missed.into();
+/// The port's shortages of `device` in a read of "port"'s "since_start",
+/// none for a port without device counters. Its tx_nombuf is no port's:
+/// each owner's "counters" hold their own (Backend::tx_nombuf).
+fn put_device(read: &mut Map<String, Value>, device: Option<&ntcp_io::DeviceCounters>) {
+    if let Some(&ntcp_io::DeviceCounters {
+        rx_nombuf,
+        rx_missed,
+        tx_nombuf: _,
+    }) = device
+    {
+        read.insert("rx_nombuf".into(), rx_nombuf.into());
+        read.insert("rx_missed".into(), rx_missed.into());
+    }
 }
 
 impl Writer {
@@ -1990,13 +2108,15 @@ impl Writer {
     /// Write the collected answers if, at `now`, every running owner
     /// answered the latest request or the writer waits for them no more:
     /// whether it wrote. The port's device counters are read once for the
-    /// write, with the state unlocked, into every answer's rx_nombuf and
-    /// rx_missed. The state is locked to take them in and copy it, then
-    /// released before the copy is serialized and written.
+    /// write, with the state unlocked, into "port"'s "since_start"
+    /// "snapshot" under the latest request's token. The state is locked to
+    /// take them in and copy it, then released before the copy is
+    /// serialized and written.
     fn flush(&mut self, now: u64) -> io::Result<bool> {
-        let Some(&(seq, _)) = self.tokens.back() else {
+        let Some((seq, latest)) = self.tokens.back() else {
             return Ok(false);
         };
+        let (seq, latest) = (*seq, latest.clone());
         let waited = self.deadline.is_none_or(|deadline| now >= deadline);
         if self.pending.is_empty() {
             if !waited || self.deadline.take().is_none() {
@@ -2023,20 +2143,22 @@ impl Writer {
         if !answered && !waited {
             return Ok(false);
         }
-        // A port without device counters leaves them out of the answers; a
+        // A port without device counters leaves them out of its read; a
         // read that failed fails the snapshot, and the writer with it (fail).
-        if let Some(read) = &self.shared.device {
-            let device = read_device(read).map_err(|e| {
+        let device = match &self.shared.device {
+            Some(read) => Some(read_device(read).map_err(|e| {
                 io::Error::new(e.kind(), format!("read the port's device counters: {e}"))
-            })?;
-            if let Some(device) = device {
-                for (_, _, [counters, ..]) in &mut self.pending {
-                    put_device(counters, &device);
-                }
-            }
-        }
+            })?),
+            None => None,
+        };
         let (version, value) = {
             let mut state = self.shared.lock();
+            if let (Some(port), Some(device)) = (&mut state.port, &device) {
+                let mut read = Map::new();
+                read.insert("token".into(), latest.into());
+                put_device(&mut read, device.as_ref());
+                port.snapshot = Value::Object(read);
+            }
             for (owner, token, [counters, refusals, shim, poll_gap]) in self.pending.drain(..) {
                 state.sync_fast_path_active(owner, &counters);
                 state.members[owner].snapshot = json!({"token": token, "counters": counters,
@@ -2998,8 +3120,9 @@ mod tests {
 
     /// The writer reads the port's device counters once per write of
     /// answers, never for a step that writes none, and puts its rx_nombuf
-    /// and rx_missed into every answer the write holds; each owner keeps its
-    /// own tx_nombuf.
+    /// and rx_missed once into the port's "snapshot" under the latest
+    /// request's token, none into an answer; each owner keeps its own
+    /// tx_nombuf.
     #[test]
     fn every_write_reads_the_ports_shortages_once_for_all_its_answers() {
         let path = std::env::temp_dir().join(format!(
@@ -3009,10 +3132,13 @@ mod tests {
         let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
         let read =
             || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+        // The owner's tx_nombuf, and the port's shortages it does not hold.
         let shortages = |owner: usize| -> [Value; 3] {
             let counters = &read()["members"][owner]["snapshot"]["counters"];
-            ["rx_nombuf", "rx_missed", "tx_nombuf"].map(|name| counters[name].clone())
+            ["rx_nombuf", "rx_missed", "tx_nombuf"]
+                .map(|name| counters.get(name).cloned().unwrap_or(Value::Null))
         };
+        let port = || read()["port"]["since_start"].clone();
         let reads = Arc::new(AtomicU64::new(0));
         let counted = Arc::clone(&reads);
         let device: DeviceReader = Box::new(move || {
@@ -3049,8 +3175,13 @@ mod tests {
         assert!(writer.step(false, 0).unwrap());
         assert_eq!(reads.load(Ordering::SeqCst), 1);
         for (owner, own) in [(0, 10), (1, 11), (2, 12)] {
-            assert_eq!(shortages(owner), [json!(100), json!(1000), json!(own)]);
+            assert_eq!(shortages(owner), [Value::Null, Value::Null, json!(own)]);
         }
+        assert_eq!(
+            port(),
+            json!({"snapshot": {"token": "t", "rx_nombuf": 100, "rx_missed": 1000},
+                   "finish": null})
+        );
         // A straggler's write after the wait's: a read each.
         std::fs::write(status.request_path(), "u").unwrap();
         assert!(!writer.step(true, 0).unwrap());
@@ -3058,12 +3189,20 @@ mod tests {
         answer(&mut answerers[1], 21);
         assert!(writer.step(false, ANSWER_WAIT_NS).unwrap());
         assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            port()["snapshot"],
+            json!({"token": "u", "rx_nombuf": 200, "rx_missed": 2000})
+        );
         answer(&mut answerers[2], 22);
         assert!(writer.step(false, ANSWER_WAIT_NS).unwrap());
         assert_eq!(reads.load(Ordering::SeqCst), 3);
-        assert_eq!(shortages(0), [json!(200), json!(2000), json!(20)]);
-        assert_eq!(shortages(1), [json!(200), json!(2000), json!(21)]);
-        assert_eq!(shortages(2), [json!(300), json!(3000), json!(22)]);
+        assert_eq!(shortages(0), [Value::Null, Value::Null, json!(20)]);
+        assert_eq!(shortages(1), [Value::Null, Value::Null, json!(21)]);
+        assert_eq!(shortages(2), [Value::Null, Value::Null, json!(22)]);
+        assert_eq!(
+            port()["snapshot"],
+            json!({"token": "u", "rx_nombuf": 300, "rx_missed": 3000})
+        );
         std::fs::remove_file(status.request_path()).unwrap();
         std::fs::remove_file(&path).unwrap();
     }
@@ -3099,10 +3238,11 @@ mod tests {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
-    /// An owner's finish reads the port's device counters into its final
-    /// counters, its own tx_nombuf kept.
+    /// An owner's finish reads the port's device counters into the port's
+    /// "finish", with the owner; its final counters keep its own tx_nombuf
+    /// alone.
     #[test]
-    fn a_finish_reads_the_ports_shortages_into_the_final_counters() {
+    fn a_finish_reads_the_ports_shortages_into_the_ports_finish() {
         let path = std::env::temp_dir().join(format!(
             "ntcp-mux-status-finish-device-{}.json",
             std::process::id()
@@ -3117,12 +3257,223 @@ mod tests {
                 })
             }),
         );
-        finish(&status).unwrap();
-        let member = &status_at(&path)["members"][0];
-        assert_eq!(member["state"], "finished");
         assert_eq!(
-            member["counters"],
-            json!({"tx_nombuf": 3, "rx_nombuf": 5, "rx_missed": 7})
+            status_at(&path)["port"],
+            json!({"since_start": {"snapshot": null, "finish": null}})
+        );
+        finish(&status).unwrap();
+        let value = status_at(&path);
+        let member = &value["members"][0];
+        assert_eq!(member["state"], "finished");
+        assert_eq!(member["counters"], json!({"tx_nombuf": 3}));
+        assert_eq!(
+            value["port"]["since_start"],
+            json!({"snapshot": null, "finish": {"owner": 0, "rx_nombuf": 5, "rx_missed": 7}})
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Where `key` is in `value`, by path ("a.b.0.c"), in document order.
+    fn paths_of(value: &Value, key: &str) -> Vec<String> {
+        fn walk(value: &Value, key: &str, at: &str, found: &mut Vec<String>) {
+            let joined = |name: &str| {
+                if at.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{at}.{name}")
+                }
+            };
+            match value {
+                Value::Object(map) => {
+                    for (name, inner) in map {
+                        if name == key {
+                            found.push(at.to_owned());
+                        }
+                        walk(inner, key, &joined(name), found);
+                    }
+                }
+                Value::Array(items) => {
+                    for (i, inner) in items.iter().enumerate() {
+                        walk(inner, key, &joined(&i.to_string()), found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        walk(value, key, "", &mut found);
+        found
+    }
+
+    /// Two owners of a port whose device counters `device` reads, at
+    /// `path`: both answer a snapshot ("w") and finish. The status file
+    /// after the snapshot and after the finishes.
+    fn two_owners_snapshot_and_finish(path: &Path, device: DeviceReader) -> [Value; 2] {
+        let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let (status, mut writer) = Status::unstarted(
+            path.to_owned(),
+            Map::new(),
+            &[address, address],
+            Some(device),
+        )
+        .unwrap();
+        let mut answerers: Vec<Answerer> = (0..2).map(|i| status.answerer(i).unwrap()).collect();
+        for owner in 0..2 {
+            run(&status, owner);
+        }
+        std::fs::write(status.request_path(), "w").unwrap();
+        assert!(!writer.step(true, 0).unwrap());
+        for (owner, answerer) in answerers.iter_mut().enumerate() {
+            let seq = answerer.due().unwrap();
+            assert!(answerer.answer(seq, |raw| raw.counters.tx_nombuf = 10 + owner as u64));
+        }
+        assert!(writer.step(false, 0).unwrap());
+        let snapshot = status_at(path);
+        for owner in 0..2 {
+            let counters = json!({"tx_nombuf": 10 + owner});
+            status
+                .finished(owner, (counters, Value::Null, Value::Null, Value::Null))
+                .unwrap();
+        }
+        let finished = status_at(path);
+        std::fs::remove_file(status.request_path()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        [snapshot, finished]
+    }
+
+    /// A port that reads its device counters: rx_nombuf and rx_missed are
+    /// in the status once per read, the port's "since_start", never in an
+    /// owner's counters (a snapshot's or final), where a copy per owner
+    /// would be summed; every owner keeps its own tx_nombuf.
+    #[test]
+    fn the_ports_shortages_are_in_the_port_once_and_in_no_owner() {
+        let path = std::env::temp_dir().join(format!(
+            "ntcp-mux-status-port-once-{}.json",
+            std::process::id()
+        ));
+        let reads = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&reads);
+        let [snapshot, finished] = two_owners_snapshot_and_finish(
+            &path,
+            Box::new(move || {
+                let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(ntcp_io::DeviceCounters {
+                    rx_nombuf: 100 * n,
+                    rx_missed: 1000 * n,
+                    tx_nombuf: 99,
+                })
+            }),
+        );
+        // One read for the snapshot's write, one per finish.
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        for name in ["rx_nombuf", "rx_missed"] {
+            assert_eq!(
+                paths_of(&snapshot, name),
+                ["port.since_start.snapshot"],
+                "{name}: {snapshot}"
+            );
+            assert_eq!(
+                paths_of(&finished, name),
+                ["port.since_start.finish", "port.since_start.snapshot"],
+                "{name}: {finished}"
+            );
+        }
+        assert_eq!(
+            finished["port"]["since_start"],
+            json!({"snapshot": {"token": "w", "rx_nombuf": 100, "rx_missed": 1000},
+                   "finish": {"owner": 1, "rx_nombuf": 300, "rx_missed": 3000}})
+        );
+        assert_eq!(
+            paths_of(&finished, "tx_nombuf"),
+            [
+                "members.0.counters",
+                "members.0.snapshot.counters",
+                "members.1.counters",
+                "members.1.snapshot.counters"
+            ]
+        );
+        for owner in 0..2 {
+            let member = &finished["members"][owner];
+            assert_eq!(member["counters"]["tx_nombuf"], 10 + owner, "{owner}");
+            assert_eq!(
+                member["snapshot"]["counters"]["tx_nombuf"],
+                10 + owner,
+                "{owner}"
+            );
+        }
+    }
+
+    /// A port without device counters (ErrorKind::Unsupported): rx_nombuf
+    /// and rx_missed are nowhere in the status, never 0, the port's reads
+    /// holding their token and owner alone.
+    #[test]
+    fn a_port_without_device_counters_has_its_shortages_nowhere() {
+        let path = std::env::temp_dir().join(format!(
+            "ntcp-mux-status-port-unsupported-{}.json",
+            std::process::id()
+        ));
+        let [snapshot, finished] = two_owners_snapshot_and_finish(
+            &path,
+            Box::new(|| {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "no device counters",
+                ))
+            }),
+        );
+        for value in [&snapshot, &finished] {
+            for name in ["rx_nombuf", "rx_missed", "device_counters_error"] {
+                assert_eq!(
+                    paths_of(value, name),
+                    Vec::<String>::new(),
+                    "{name}: {value}"
+                );
+            }
+        }
+        assert_eq!(
+            finished["port"]["since_start"],
+            json!({"snapshot": {"token": "w"}, "finish": {"owner": 1}})
+        );
+    }
+
+    /// A finish's failed device read stays in the port's "finish" with its
+    /// owner through a later finish's read.
+    #[test]
+    fn a_finishs_device_error_stays_through_later_finishes() {
+        let path = std::env::temp_dir().join(format!(
+            "ntcp-mux-status-finish-error-kept-{}.json",
+            std::process::id()
+        ));
+        let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let reads = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&reads);
+        let device: DeviceReader = Box::new(move || {
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            } else {
+                Ok(ntcp_io::DeviceCounters {
+                    rx_nombuf: 5,
+                    rx_missed: 7,
+                    tx_nombuf: 0,
+                })
+            }
+        });
+        let (status, _writer) =
+            Status::unstarted(path.clone(), Map::new(), &[address, address], Some(device)).unwrap();
+        for owner in 0..2 {
+            run(&status, owner);
+        }
+        for owner in 0..2 {
+            status
+                .finished(owner, (json!({}), Value::Null, Value::Null, Value::Null))
+                .unwrap();
+        }
+        assert_eq!(
+            status_at(&path)["port"]["since_start"]["finish"],
+            json!({"owner": 1, "rx_nombuf": 5, "rx_missed": 7,
+                   "device_counters_error": {
+                       "owner": 0,
+                       "error": io::Error::from_raw_os_error(libc::EIO).to_string()}})
         );
         std::fs::remove_file(&path).unwrap();
     }
@@ -3149,15 +3500,22 @@ mod tests {
             }),
         );
         assert!(snapshot(&status, &mut writer, &mut answerer).unwrap());
-        let counters = &status_at(&path)["members"][0]["snapshot"]["counters"];
+        let value = status_at(&path);
+        let counters = &value["members"][0]["snapshot"]["counters"];
         assert_eq!(counters["tx_nombuf"], 3);
         for name in ["rx_nombuf", "rx_missed", "device_counters_error"] {
             assert_eq!(counters.get(name), None, "{name}: {counters}");
         }
-        finish(&status).unwrap();
         assert_eq!(
-            status_at(&path)["members"][0]["counters"],
-            json!({"tx_nombuf": 3})
+            value["port"]["since_start"],
+            json!({"snapshot": {"token": "t"}, "finish": null})
+        );
+        finish(&status).unwrap();
+        let value = status_at(&path);
+        assert_eq!(value["members"][0]["counters"], json!({"tx_nombuf": 3}));
+        assert_eq!(
+            value["port"]["since_start"],
+            json!({"snapshot": {"token": "t"}, "finish": {"owner": 0}})
         );
         assert_eq!(reads.load(Ordering::SeqCst), 2);
         std::fs::remove_file(status.request_path()).unwrap();
@@ -3166,9 +3524,10 @@ mod tests {
 
     /// A device read that failed fails the snapshot: the writer's step
     /// returns its error (Writer::run aborts the process on it) and writes
-    /// no answer. At a finish it is recorded in the final counters as
-    /// "device_counters_error", without rx_nombuf and rx_missed, and the
-    /// finish goes on: ntcp_mux_thread_fini returns what it would have.
+    /// no answer. At a finish it is recorded in the port's "finish" as
+    /// "device_counters_error" with the owner, without rx_nombuf and
+    /// rx_missed, and the finish goes on: ntcp_mux_thread_fini returns what
+    /// it would have.
     #[test]
     fn a_failed_device_read_fails_the_snapshot_and_is_recorded_at_the_finish() {
         let path = std::env::temp_dir().join(format!(
@@ -3188,13 +3547,21 @@ mod tests {
             "{e}"
         );
         assert_eq!(status_at(&path)["members"][0]["snapshot"], Value::Null);
-        finish(&status).unwrap();
-        let member = &status_at(&path)["members"][0];
-        assert_eq!(member["state"], "finished");
         assert_eq!(
-            member["counters"],
-            json!({"tx_nombuf": 3,
-                   "device_counters_error": io::Error::from_raw_os_error(libc::EIO).to_string()})
+            status_at(&path)["port"]["since_start"]["snapshot"],
+            Value::Null
+        );
+        finish(&status).unwrap();
+        let value = status_at(&path);
+        let member = &value["members"][0];
+        assert_eq!(member["state"], "finished");
+        assert_eq!(member["counters"], json!({"tx_nombuf": 3}));
+        assert_eq!(
+            value["port"]["since_start"],
+            json!({"snapshot": null,
+                   "finish": {"owner": 0, "device_counters_error": {
+                       "owner": 0,
+                       "error": io::Error::from_raw_os_error(libc::EIO).to_string()}}})
         );
         std::fs::remove_file(status.request_path()).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -3272,6 +3639,37 @@ mod tests {
         drop(status);
         std::fs::remove_file(path.with_extension("json.snapshot")).unwrap();
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// "build" names the x86 target features the shim's Rust was compiled
+    /// with, and, in a DPDK build, ntcp-io-dpdk's shim.c's build info
+    /// verbatim: Some, as Cargo.toml enables ntcp-io-dpdk's "native".
+    #[test]
+    fn build_names_the_rust_target_features_and_the_c_shims_build_info() {
+        let build = build();
+        eprintln!("build: {build}");
+        assert_eq!(
+            build["rust_target_features"],
+            json!({"sse4.2": cfg!(target_feature = "sse4.2"),
+                   "avx2": cfg!(target_feature = "avx2"),
+                   "avx512f": cfg!(target_feature = "avx512f"),
+                   "avx512bw": cfg!(target_feature = "avx512bw"),
+                   "avx512vl": cfg!(target_feature = "avx512vl"),
+                   "bmi2": cfg!(target_feature = "bmi2")})
+        );
+        #[cfg(feature = "dpdk")]
+        {
+            let info = ntcp_io_dpdk::shim_build_info();
+            assert!(info.is_some(), "a DPDK build's shim.c build info is None");
+            assert_eq!(build["c_shim_build_info"], info.unwrap());
+            assert!(info.unwrap().starts_with("optimized="), "{info:?}");
+            assert_eq!(build.get("c_shim_build_info_unread"), None);
+        }
+        #[cfg(not(feature = "dpdk"))]
+        {
+            assert_eq!(build["c_shim_build_info"], "unread");
+            assert!(build["c_shim_build_info_unread"].is_string());
+        }
     }
 
     #[test]

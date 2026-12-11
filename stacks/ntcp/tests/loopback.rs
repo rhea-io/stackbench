@@ -3614,7 +3614,7 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         "one owner took every connection: {shares:?}"
     );
     let end = status(&path);
-    assert_eq!(end["schema"], "ntcp-mux-status-v3");
+    assert_eq!(end["schema"], "ntcp-mux-status-v4");
     assert_eq!(
         (end["owners"].as_u64(), end["threads"].as_u64()),
         (Some(4), Some(5))
@@ -3636,6 +3636,7 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         serde_json::json!({"requested": false, "rx": false, "tx": false})
     );
     // No port, no mbuf pools and no EAL.
+    assert_eq!(end["port"], serde_json::Value::Null);
     assert_eq!(end["mbufs_per_queue"], serde_json::Value::Null);
     assert_eq!(end["eal_args"], serde_json::Value::Null);
     assert_eq!(end["driver"], serde_json::Value::Null);
