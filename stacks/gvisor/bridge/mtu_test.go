@@ -343,10 +343,16 @@ func TestSACKAsStockRunsc(t *testing.T) {
 	if !sender.sackPermitted {
 		t.Fatal("the client did not negotiate SACK")
 	}
-	// The sender updates RACK state from ACKs only when SACK is negotiated and
-	// the endpoint took RACK as its recovery (snd.go:1525, endpoint.go:3105-3107).
-	rack := sender.rack
-	if rack.XmitTime == (tcpip.MonotonicTime{}) || rack.EndSequence != sender.sndNxt || rack.RTT <= 0 {
+	// RACK.fack starts at the ISS (rack.go:74) and moves only in detectReorder,
+	// which the sender runs on each segment a cumulative ACK or a SACK
+	// block first covers, and only when SACK is negotiated and the endpoint took
+	// RACK as its recovery (snd.go:1395, 1428-1429, 1236-1237, 1525-1527;
+	// endpoint.go:3105-3107). None of that depends on timing, so once all data
+	// is acknowledged it is SND.NXT. RACK's xmit time, end sequence and RTT are
+	// not checked: rack.update skips a retransmission that an ACK of its
+	// original covers (rack.go:92-100), so a tail loss probe of the last
+	// segment leaves them on an earlier one, and the RTT is clock-derived.
+	if rack := sender.rack; rack.FACK != sender.sndNxt {
 		t.Fatalf("RACK state %+v after all data up to %d was acknowledged", rack, sender.sndNxt)
 	}
 }
