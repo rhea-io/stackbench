@@ -45,10 +45,7 @@ func setupFDLink(t *testing.T, mac net.HardwareAddr) int {
 	if err != nil {
 		t.Fatal(err)
 	}
-	link, err := newLink(fds[0], 1500, mac)
-	if err != nil {
-		t.Fatal(err)
-	}
+	link := newPairLink(t, fds[0], 1500, mac)
 	s, n := newStack()
 	if n != 0 {
 		t.Fatal(n)

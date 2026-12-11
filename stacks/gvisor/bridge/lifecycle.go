@@ -5,6 +5,8 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"regexp"
+	"strconv"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
@@ -112,8 +114,11 @@ func checkOffloads(name string) int {
 	return aggregationOffloadError(value.Data, 1<<15)
 }
 
-// maxMTU is the largest MTU whose frames fdbased's readv dispatcher reads whole:
-// it reads into the fdbased.BufConfig buffers and cannot tell a longer frame was cut.
+// maxMTU is the largest MTU whose frames fdbased's readv and recvmmsg
+// dispatchers read whole: they read into the fdbased.BufConfig buffers and cannot
+// tell a longer frame was cut. The PacketMMap dispatcher's 65664 B ring frames
+// (fdbased/mmap.go:54) hold any such frame after the kernel's 66 B TPACKET_V1
+// offset.
 func maxMTU() int {
 	frame := 0
 	for _, n := range fdbased.BufConfig {
@@ -156,7 +161,57 @@ func sizeRcvBuf(fd int) int {
 	return 0
 }
 
-// newLink enables gVisor GSO as stock runsc does when host GSO is off (runsc
+// dispatchMode picks the inbound dispatcher as stock runsc does for its fdbased
+// links (runsc at d272e9e5, runsc/boot/network.go:276-286):
+//
+//	// Choose a dispatch mode.
+//	dispatchMode := fdbased.RecvMMsg
+//	version, err := hostos.KernelVersion()
+//	if err != nil {
+//		return err
+//	}
+//	if version.AtLeast(5, 6) {
+//		dispatchMode = fdbased.PacketMMap
+//	} else {
+//		log.Infof("Host kernel version < 5.6, falling back to RecvMMsg dispatch")
+//	}
+//
+// release is a uname release; it is read as pkg/hostos.KernelVersion reads it,
+// by its first [0-9]+\.[0-9]+(\.[0-9]+)?.
+func dispatchMode(release string) (fdbased.PacketDispatchMode, error) {
+	m := regexp.MustCompile(`([0-9]+)\.([0-9]+)(\.[0-9]+)?`).FindStringSubmatch(release)
+	if m == nil {
+		return 0, fmt.Errorf("invalid version found in release %q", release)
+	}
+	major, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0, err
+	}
+	minor, err := strconv.Atoi(m[2])
+	if err != nil {
+		return 0, err
+	}
+	if major > 5 || major == 5 && minor >= 6 {
+		return fdbased.PacketMMap, nil
+	}
+	fmt.Fprintf(os.Stderr, "gvisor: host kernel version < 5.6, falling back to RecvMMsg dispatch\n")
+	return fdbased.RecvMMsg, nil
+}
+
+// hostRelease is the running kernel's uname release.
+func hostRelease() (string, error) {
+	var u unix.Utsname
+	if err := unix.Uname(&u); err != nil {
+		return "", err
+	}
+	return unix.ByteSliceToString(u.Release[:]), nil
+}
+
+// linkOptions are the fdbased options of the link on the packet socket fd.
+//
+// The dispatcher is dispatchMode's, on the host kernel.
+//
+// It enables gVisor GSO as stock runsc does when host GSO is off (runsc
 // at d272e9e5):
 //
 //	runsc/config/flags.go:116
@@ -179,8 +234,16 @@ func sizeRcvBuf(fd int) int {
 //	runsc/config/flags.go:118-119
 //	flagSet.Bool("tx-checksum-offload", false, "enable TX checksum offload.")
 //	flagSet.Bool("rx-checksum-offload", true, "enable RX checksum offload.")
-func newLink(fd, mtu int, address net.HardwareAddr) (stack.LinkEndpoint, error) {
-	return fdbased.New(&fdbased.Options{FDs: []int{fd}, MTU: uint32(mtu), EthernetHeader: true, Address: tcpip.LinkAddress(address), GSOMaxSize: stack.GvisorGSOMaxSize, GvisorGSOEnabled: true, RXChecksumOffload: true})
+func linkOptions(fd, mtu int, address net.HardwareAddr) (*fdbased.Options, error) {
+	release, err := hostRelease()
+	if err != nil {
+		return nil, err
+	}
+	mode, err := dispatchMode(release)
+	if err != nil {
+		return nil, err
+	}
+	return &fdbased.Options{FDs: []int{fd}, MTU: uint32(mtu), EthernetHeader: true, Address: tcpip.LinkAddress(address), PacketDispatchMode: mode, GSOMaxSize: stack.GvisorGSOMaxSize, GvisorGSOEnabled: true, RXChecksumOffload: true}, nil
 }
 
 func initDevice(device, address, gateway string) int {
@@ -232,8 +295,14 @@ func initDevice(device, address, gateway string) int {
 	if err = unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_IGNORE_OUTGOING, 1); err != nil {
 		return fail(-int(err.(syscall.Errno)))
 	}
-	link, err := newLink(fd, iface.MTU, iface.HardwareAddr)
+	opts, err := linkOptions(fd, iface.MTU, iface.HardwareAddr)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "gvisor: link options: %v\n", err)
+		return fail(-int(syscall.EIO))
+	}
+	link, err := fdbased.New(opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gvisor: fdbased link: %v\n", err)
 		return fail(-int(syscall.EIO))
 	}
 	s, n := newStack()

@@ -138,10 +138,7 @@ func newFDLink(t *testing.T, mtu int, mac net.HardwareAddr, address string) fdLi
 	if err != nil {
 		t.Fatal(err)
 	}
-	link, err := newLink(fds[0], mtu, mac)
-	if err != nil {
-		t.Fatal(err)
-	}
+	link := newPairLink(t, fds[0], mtu, mac)
 	if got := link.MTU(); got != uint32(mtu) {
 		t.Fatalf("fdbased MTU %d want %d", got, mtu)
 	}
