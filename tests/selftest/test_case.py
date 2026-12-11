@@ -12,7 +12,7 @@ import time
 import unittest
 from unittest import mock
 
-from selftest.support import (CLIENT_IRQS, GUEST_KERNEL_BUFFERS, GUEST_MEMORY_BYTES, NTCP_INPUT, NTCP_MUX, NTCP_REV,
+from selftest.support import (CLIENT_IRQS, GUEST_KERNEL_BUFFERS, NTCP_INPUT, NTCP_MUX, NTCP_REV,
                               SERVER_IRQS, TESTS, FakeGuest, case_spec, guest_root, interrupts, mlx5_lines)
 
 import case
@@ -239,11 +239,14 @@ if residence:
     shim["residence"] = record
 # Keys sorted, as the shim's serde_json writes them.
 refusals = dict(eaddrnotavail=0, emfile=0, enomem=0)
-# The memory the shim takes from its configuration, unless FAKE_MEMORY overrides it, and tcp_init_mem's
-# thresholds of it, which the owners share (in 4 KiB pages: limit / 16, low 3/4 of it, max twice low).
-memory_bytes = int(os.environ.get("FAKE_MEMORY") or config["memory_bytes"])
-limit = memory_bytes // 4096 // 16
-group = dict(low=limit // 4 * 3 * 4096, pressure=limit * 4096, max=limit // 4 * 6 * 4096, batch_bytes=1 << 20)
+# The memory the shim sizes its owners' buffers from, its configuration's (or FAKE_MEMORY's), and tcp_init_mem's
+# thresholds of it (in 4 KiB pages: limit / 16, low 3/4 of it, max twice low); without one, ntcp's defaults.
+memory_bytes = int(os.environ.get("FAKE_MEMORY") or config.get("memory_bytes") or 0) or None
+if memory_bytes is None:
+    group = dict(low=134_217_728, pressure=178_956_970, max=268_435_456, batch_bytes=1 << 20)
+else:
+    limit = memory_bytes // 4096 // 16
+    group = dict(low=limit // 4 * 3 * 4096, pressure=limit * 4096, max=limit // 4 * 6 * 4096, batch_bytes=1 << 20)
 build = dict(profile="release", opt_level="3", debug=False, debug_level="0", debug_assertions=False)
 # The guest kernel's rmem_max and wmem_max (the fake guest root's, selftest.support.GUEST_KERNEL_BUFFERS) read
 # from /proc, unless FAKE_RMEM_MAX names another rmem_max.
@@ -255,7 +258,8 @@ def write():
                   checksum_offload=dict(requested=True, rx=True, tx=False), mbufs_per_queue=16383, build=build,
                   timer_wheel=dict(preset="datacenter", tick_ns=1024, slots=64, levels=13, coverage_ns=63 << 46),
                   lcores=lcores, autocorking=autocorking, max_connections_per_owner=config["max_connections"],
-                  memory_bytes=memory_bytes, memory_source="config", buffer_memory=group,
+                  memory_bytes=memory_bytes, memory_source="ntcp" if memory_bytes is None else "config",
+                  buffer_memory=group,
                   socket_buffers=socket_buffers, members=members)
     if flush:
         status["flush"] = flush
@@ -423,14 +427,13 @@ class NtcpStatusTest(CaseTestBase):
             port=dict(rx_nombuf=5, rx_missed=6), port_owner=0,
             owners={str(o): dict(tx_nombuf=1) for o in range(4)}, tx_nombuf=4))
         self.assertEqual(record["deviations"], [])
-        # the guest memory ntcp's buffers are sized from, and how the shim sized each owner's share
-        self.assertEqual(record["native"]["memory"], dict(mem_total=32 << 30, hugepages_total=4096,
-                                                          hugepage_size=2 << 20, memory_bytes=GUEST_MEMORY_BYTES))
+        # the owners keep ntcp's default buffer memory: the configuration names none
+        self.assertNotIn("memory", record["native"])
         config = json.loads(Path(record["native"]["env"]["NTCP_MUX_CONFIG"]).read_text())
-        self.assertEqual(config["memory_bytes"], GUEST_MEMORY_BYTES)
+        self.assertNotIn("memory_bytes", config)
         memory = record["buffer_memory"]
-        self.assertEqual((memory["memory_bytes"], memory["memory_source"]), (GUEST_MEMORY_BYTES, "config"))
-        self.assertEqual((memory["max"], memory["batch_bytes"]), (2_415_919_104, 1 << 20))
+        self.assertEqual((memory["memory_bytes"], memory["memory_source"]), (None, "ntcp"))
+        self.assertEqual((memory["max"], memory["batch_bytes"]), (268_435_456, 1 << 20))
         self.assertEqual(memory["floors"], {str(o): 1 << 20 for o in range(4)})
         # the guest kernel's TCP buffer sizes, read at case start, and each owner's beside them
         self.assertEqual(record["kernel_buffers"], GUEST_KERNEL_BUFFERS)
@@ -633,11 +636,11 @@ class NtcpStatusTest(CaseTestBase):
         self.assertFalse(record["passed"])
         self.assertIn(f"ntcp's status names rmem_max {4 << 20}, the guest kernel's is 212992", record["problems"])
 
-    def test_a_shim_that_did_not_take_the_memory_fails_the_case(self):
+    def test_a_shim_that_sized_its_memory_from_memory_bytes_fails_the_case(self):
         record = self.run_ntcp(self.Probing(), late=0, memory=1 << 30)
         self.assertFalse(record["passed"])
-        self.assertIn(f"ntcp's status names memory_bytes {1 << 30}, the configuration {GUEST_MEMORY_BYTES}",
-                      record["problems"])
+        self.assertIn(f"ntcp's status names memory_bytes {1 << 30}, the configuration none (ntcp's default buffer "
+                      "memory)", record["problems"])
 
     def test_listen_overflows_alone_are_recorded_and_pass(self):
         # a handshake's last ACK a full accept queue held back (ntcp e5f309e) is an overflow; listen_drops,

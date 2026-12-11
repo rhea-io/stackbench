@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from selftest.support import GUEST_MEMINFO, interrupts
+from selftest.support import interrupts
 import selftest.support  # noqa: F401  (paths)
 import bare_node
 import case as guest_case
@@ -88,8 +88,6 @@ class SiteConfigurationTest(unittest.TestCase):
     def setUp(self):
         self.out = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.out)
-        self.meminfo = self.out / "meminfo"
-        self.meminfo.write_text(GUEST_MEMINFO)
 
     def test_site_roles_keep_the_owners_on_their_cpus(self):
         roles = stacks.roles("ntcp", 4, SITE)
@@ -104,7 +102,7 @@ class SiteConfigurationTest(unittest.TestCase):
         self.assertEqual(stacks.roles("ntcp", 4), stacks.roles("ntcp", 4, None))
 
     def test_ntcp_on_a_site_names_its_port_and_its_eal_probes_it_alone(self):
-        found = native.configure("ntcp", 4, self.out, {}, PORT, 2117, meminfo=self.meminfo, site=SITE)
+        found = native.configure("ntcp", 4, self.out, {}, PORT, 2117, site=SITE)
         config = json.loads((self.out / "ntcp.json").read_text())
         self.assertEqual((config["pci"], config["devargs"], config["address"], config["gateway"], config["prefix_len"],
                           config["cpus"], config["housekeeping_cpus"]),
@@ -115,7 +113,7 @@ class SiteConfigurationTest(unittest.TestCase):
         self.assertEqual(bare_node.check_eal(found.to_json(), SITE)["device"], PCI)
 
     def test_ntcp_on_an_mlx5_site_keeps_the_dv_flow_engine(self):
-        found = native.configure("ntcp", 1, self.out, {}, PORT, 2117, meminfo=self.meminfo, site=MLX5_SITE)
+        found = native.configure("ntcp", 1, self.out, {}, PORT, 2117, site=MLX5_SITE)
         self.assertEqual(native.eal_argv(found.to_json())[:2], ["-a", f"{PCI},dv_flow_en=1"])
         self.assertEqual(bare_node.check_eal(found.to_json(), MLX5_SITE)["device"], f"{PCI},dv_flow_en=1")
         # the same configuration on the i40e site: its device arguments are wrong there
@@ -123,13 +121,13 @@ class SiteConfigurationTest(unittest.TestCase):
             bare_node.check_eal(found.to_json(), SITE)
 
     def test_a_guest_ntcp_configuration_is_unchanged(self):
-        found = native.configure("ntcp", 4, self.out, {}, "enp0s3", 2117, meminfo=self.meminfo)
+        found = native.configure("ntcp", 4, self.out, {}, "enp0s3", 2117)
         config = json.loads((self.out / "ntcp.json").read_text())
         self.assertNotIn("devargs", config)
         self.assertEqual(native.eal_argv(found.to_json())[:2], ["-a", f"{stacks.SERVER_PCI},dv_flow_en=1"])
 
     def test_an_ntcp_configuration_with_device_extras_is_refused_before_start(self):
-        found = native.configure("ntcp", 1, self.out, {}, PORT, 2117, meminfo=self.meminfo, site=SITE)
+        found = native.configure("ntcp", 1, self.out, {}, PORT, 2117, site=SITE)
         path = self.out / "ntcp.json"
         config = json.loads(path.read_text())
         for extras in ([f"-a{SSH_PCI}"], ["-a", SSH_PCI], ["--vdev=net_tap0"]):
@@ -163,7 +161,7 @@ class SiteConfigurationTest(unittest.TestCase):
         self.assertIsNone(bare_node.check_eal(found.to_json(), SITE))
 
     def test_started_ntcp_must_name_the_same_eal_arguments(self):
-        found = native.configure("ntcp", 1, self.out, {}, PORT, 2117, meminfo=self.meminfo, site=SITE).to_json()
+        found = native.configure("ntcp", 1, self.out, {}, PORT, 2117, site=SITE).to_json()
         argv = native.eal_argv(found)
         self.assertEqual(native.started_eal_problems(found, dict(eal_args=argv), "", PCI, "", SSH_PCI), [])
         self.assertEqual(len(native.started_eal_problems(found, dict(eal_args=[*argv, "-a", SSH_PCI]), "", PCI)), 1)
@@ -1039,9 +1037,7 @@ class StartedPortTest(unittest.TestCase):
     def test_ntcps_port_must_be_served_by_the_nics_pmd(self):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root)
-        meminfo = root / "meminfo"
-        meminfo.write_text(GUEST_MEMINFO)
-        found = native.configure("ntcp", 1, root, {}, PORT, 2117, meminfo=meminfo, site=SITE).to_json()
+        found = native.configure("ntcp", 1, root, {}, PORT, 2117, site=SITE).to_json()
         argv = native.eal_argv(found)
         system = SimpleNamespace(proc=root / "proc", path=lambda text: root / str(text).lstrip("/"))
         (root / "proc/7/fd").mkdir(parents=True)

@@ -324,7 +324,7 @@ def ntcp_status(owners, state="running", listening=lambda owner: [5353], token=N
                 steering=dict(mode="rss"), tso=dict(requested=True, active=False),
                 checksum_offload=dict(requested=True, rx=True, tx=True), lcores=lcores,
                 autocorking=autocorking, build={},
-                memory_bytes=24 << 30, memory_source="config", buffer_memory=BUFFER_MEMORY,
+                memory_bytes=None, memory_source="ntcp", buffer_memory=BUFFER_MEMORY,
                 members=[member(o) for o in range(owners)])
 
 

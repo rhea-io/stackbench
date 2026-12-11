@@ -19,8 +19,8 @@ stopped, or at a measured window's boundaries: request_snapshot(),
 unanswered(), snapshot()) and each listener's backlog as ntcp took it
 (backlogs()), judged once it stopped: problems
 (status_problems()) and deviations (status_deviations()), whether its
-backend segmented TCP (tso()), how the owners' shared buffer memory was sized
-(buffer_memory(), from the guest memory ntcp_memory() reads) and what they
+backend segmented TCP (tso()), the owners' buffer memory thresholds,
+ntcp's defaults (buffer_memory()), and what they
 counted of it (memory_counters()), the buffer sizes each owner ran with
 (tcp_buffers()) and where they differ from the guest kernel's TCP buffer
 sysctls (kernel_buffers(), read in every case: buffer_differences()), and
@@ -288,8 +288,6 @@ IX_MAXIMUM_FLOW = 1024
 # The guest kernel's net.core.somaxconn: Linux clamps listen()'s backlog to it, and the ntcp shim compares
 # listen()'s against it as Linux does.
 SOMAXCONN = 4096
-# Where the guest's memory is read from at case start (ntcp_memory()).
-MEMINFO = "/proc/meminfo"
 # The guest kernel's TCP buffer sysctls under its root (kernel_buffers()), read at case start in every case:
 # net.ipv4.tcp_rmem and tcp_wmem ("min default max" in bytes) and net.core.rmem_max and wmem_max (where
 # SO_RCVBUF and SO_SNDBUF requests are clamped before they are doubled).
@@ -630,8 +628,6 @@ class Native:
     residence: bool = None
     # ntcp's EAL lcores (NTCP_LCORES, NTCP_OWNER_LCORES); None on every other stack.
     lcores: str = None
-    # The guest memory ntcp's buffers are sized from (ntcp_memory()); None on every other stack.
-    memory: dict = None
     # IX's parsed ix.cfg and effective TCP (dict(config=parse_ix_cfg(), tcp=ix_tcp())); None on every other stack.
     ix: dict = None
     # How it meets the declared requirements it meets as it is by its configuration (met()).
@@ -642,7 +638,7 @@ class Native:
                     kernel_address=self.kernel_address, files=self.files, requirements=self.requirements,
                     settings=self.settings, status=self.status, diagnostic=self.diagnostic,
                     autocorking=self.autocorking,
-                    residence=self.residence, lcores=self.lcores, memory=self.memory, ix=self.ix, met=self.met,
+                    residence=self.residence, lcores=self.lcores, ix=self.ix, met=self.met,
                     daemon=None if self.daemon is None else dict(argv=self.daemon.argv, cpus=self.daemon.cpus))
 
 
@@ -665,34 +661,8 @@ def half_close_timers(stack, requirements):
     return {VPP_TCP_STATES[name]: seconds for name, seconds in tcp.items()}
 
 
-def ntcp_memory(meminfo):
-    """The memory ntcp's TCP buffers may use in the guest whose /proc/meminfo is <meminfo>, read at case
-    start: MemTotal less the hugepage reservation (HugePages_Total x Hugepagesize, which DPDK takes), as the
-    free buffer pages Linux's tcp_init_mem sizes tcp_mem from. dict(mem_total=, hugepages_total=,
-    hugepage_size=, memory_bytes=), in bytes but for hugepages_total (pages). The shim gives its owners, as
-    one group, tcp_init_mem's thresholds of memory_bytes (stacks/ntcp/src/lib.rs GroupMemory). Raises
-    StackError for a meminfo without the three fields in their units, or with nothing left beside the
-    hugepages."""
-    fields = {}
-    for line in Path(meminfo).read_text().splitlines():
-        name, _, value = line.partition(":")
-        fields[name.strip()] = value.split()
-
-    def field(name, unit):
-        value = fields.get(name)
-        require(value is not None and len(value) == (2 if unit else 1) and value[0].isdigit()
-                and (not unit or value[1] == unit),
-                f"{meminfo}: {name} is not {'a count' if not unit else 'in ' + unit}: {value!r}")
-        return int(value[0])
-    total, pages, size = field("MemTotal", "kB") * 1024, field("HugePages_Total", None), \
-        field("Hugepagesize", "kB") * 1024
-    memory = total - pages * size
-    require(memory > 0, f"{meminfo}: the hugepages ({pages} of {size} bytes) take all of MemTotal {total}")
-    return dict(mem_total=total, hugepages_total=pages, hugepage_size=size, memory_bytes=memory)
-
-
 def configure(stack, owners, out, paths, server_interface, port, requirements=(), diagnostic=None,
-              meminfo=None, site=None):
+              site=None):
     """The native configuration of <stack> for <owners> owners (a refusal case's
     count is clamped to the supported one: the server must refuse by itself),
     written into <out>. <paths> holds the variant's passthru store paths
@@ -700,9 +670,8 @@ def configure(stack, owners, out, paths, server_interface, port, requirements=()
     interface, <port> the plugin's first listen port, <requirements> the
     plugin's workload requirements (stacks.REQUIREMENTS names), <diagnostic>
     the run's diagnostic (stacks.DIAGNOSTICS, None: none), refused for a
-    stack it does not apply to. ntcp's buffers are sized from the memory of
-    the guest whose /proc/meminfo is <meminfo> (ntcp_memory(); None: MEMINFO).
-    On a bare-metal <site> (stacks.site_roles()) the server's port, addresses
+    stack it does not apply to. ntcp's owners keep ntcp's default buffer
+    memory (no "memory_bytes", stacks/ntcp/src/lib.rs GroupMemory). On a bare-metal <site> (stacks.site_roles()) the server's port, addresses
     and CPUs are the site's, and only stacks.BARE_STACKS configure."""
     server_pci, server_address, client_address, prefix = site_network(site)
     diagnostic = stack_diagnostic(diagnostic, stack)
@@ -813,11 +782,10 @@ gateway={CLIENT_ADDRESS}
         native.residence = diagnostic == NTCP_OWNER_RESIDENCE
         shim = settings.get("shim", {})
         native.lcores = shim.get("lcores", NTCP_LCORES)
-        native.memory = ntcp_memory(meminfo or MEMINFO)
         config = write("ntcp.json", json.dumps(dict(
             io="dpdk", pci=server_pci, address=server_address, owners=workers, prefix_len=prefix,
             gateway=client_address, mtu=1500, cpus=target, housekeeping_cpus=cpu_roles["observer"],
-            max_connections=NTCP_MAX_CONNECTIONS, status=native.status, memory_bytes=native.memory["memory_bytes"])
+            max_connections=NTCP_MAX_CONNECTIONS, status=native.status)
             | (dict(residence=True) if native.residence else {})
             | ({} if native.autocorking else dict(autocorking=False))
             | (dict(devargs=NICS[site["nic"]["driver"]]["devargs"], eal_args=list(NICS[site["nic"]["driver"]]["eal_args"]))
@@ -939,37 +907,41 @@ def backlogs(status):
 
 
 def buffer_memory(status):
-    """How the shim of <status> sized its owners' buffer memory (a shim at ntcp c703dfa,
-    stacks/ntcp/src/lib.rs GroupMemory): dict(memory_bytes=, memory_source=, low=, pressure=, max=,
-    batch_bytes=, floors={owner: floor}), an owner's floor None until it started. memory_bytes is the memory
-    the stack may use (memory_source "config": the configuration's; "host": loopback-pair's host memory);
-    low, pressure and max are what Linux's tcp_init_mem gives it (ntcp's memory_cap_for: where memory
-    pressure ends and begins, and the cap), which the owners share as one group, each publishing its charge
-    batch_bytes at a time; an owner's floor is ntcp's buffer_budget of its max_connections, what admits them
-    at their open charge. Raises StackError for a status without them, as of a shim before c703dfa, or
-    whose numbers do not hold together (low < pressure <= max, a batch, every owner's max_buffer_bytes the
-    group's max, which holds every owner's floor)."""
+    """How the shim of <status> sized its owners' buffer memory (stacks/ntcp/src/lib.rs GroupMemory):
+    dict(memory_bytes=, memory_source=, low=, pressure=, max=, batch_bytes=, floors={owner: floor}), an
+    owner's floor None until it started. low, pressure and max are each owner's thresholds (where memory
+    pressure ends and begins, and its cap), each owner publishing its charge to the group they share
+    batch_bytes at a time. memory_source "ntcp" (memory_bytes None, as configure() leaves it): ntcp's
+    defaults, the group's thresholds their sum over the owners present; "config": what Linux's
+    tcp_init_mem gives the configuration's memory_bytes, the group's and every owner's alike. An owner's
+    floor is ntcp's buffer_budget of its max_connections, what admits them at their open charge. Raises
+    StackError for a status without them, as of a shim before c703dfa, or whose numbers do not hold
+    together (low < pressure <= max, a batch, every owner's max_buffer_bytes the max, which holds that
+    owner's floor, or with memory_bytes every owner's)."""
     require(all(key in status for key in ("memory_bytes", "memory_source", "buffer_memory")),
             "the ntcp status names no memory_bytes and buffer_memory (a shim before ntcp c703dfa)")
     size = lambda b: isinstance(b, int) and not isinstance(b, bool) and b >= 0
-    require(size(status["memory_bytes"]) and status["memory_bytes"] > 0
-            and status["memory_source"] in ("config", "host"),
-            f"the ntcp status's memory_bytes {status['memory_bytes']!r} ({status['memory_source']!r}) is not a size")
+    sized = status["memory_source"] == "config"
+    require((sized and size(status["memory_bytes"]) and status["memory_bytes"] > 0)
+            or (status["memory_source"] == "ntcp" and status["memory_bytes"] is None),
+            f"the ntcp status's memory_bytes {status['memory_bytes']!r} ({status['memory_source']!r}) is neither "
+            "a configured size nor ntcp's default")
     group = status["buffer_memory"]
     require(isinstance(group, dict) and set(group) == {"low", "pressure", "max", "batch_bytes"}
             and all(size(b) for b in group.values()) and group["low"] < group["pressure"] <= group["max"]
             and group["batch_bytes"] > 0,
             f"the ntcp status's buffer_memory {group!r} is not low < pressure <= max and a batch")
     owners = owners_of(status)
+    sharing = len(owners) if sized else 1
     floors = {}
     for member in owners:
         owner = f"ntcp owner {member['owner']}"
         require("buffer_floor" in member, f"{owner}: the status names no buffer_floor (a shim before ntcp c703dfa)")
         floor, budget = member["buffer_floor"], member["max_buffer_bytes"]
         require((floor is None and budget is None)
-                or (size(floor) and budget == group["max"] and floor * len(owners) <= group["max"]),
+                or (size(floor) and budget == group["max"] and floor * sharing <= group["max"]),
                 f"{owner}: buffer_floor {floor!r} and max_buffer_bytes {budget!r} do not hold together with "
-                f"the {len(owners)} owners' cap {group['max']}")
+                f"the cap {group['max']} of {sharing} owners' floors")
         floors[str(member["owner"])] = floor
     return dict(memory_bytes=status["memory_bytes"], memory_source=status["memory_source"], **group, floors=floors)
 
@@ -1721,15 +1693,14 @@ def residence_problems(status, token, residence):
     return problems
 
 
-def status_problems(status, token, lcores=NTCP_LCORES, memory_bytes=None, residence=False,
-                    autocorking=NTCP_AUTOCORKING):
+def status_problems(status, token, lcores=NTCP_LCORES, residence=False, autocorking=NTCP_AUTOCORKING):
     """Problems of a stopped server's <status>, whose owners were asked for a
     counter snapshot with <token> (None: never asked) before it was stopped and
-    whose configuration named the EAL lcores <lcores> (Native.lcores), and, unless None, the memory <memory_bytes>
-    (Native.memory), and the residence diagnostic if <residence> (Native.residence), and whether its pushes
-    autocork, <autocorking> (Native.autocorking):
-    a status that names other lcores, another autocorking or other
-    memory (the shim did not take the configuration's), or a flush mode (a shim from before the
+    whose configuration named the EAL lcores <lcores> (Native.lcores), no memory_bytes (configure()), and the
+    residence diagnostic if <residence> (Native.residence), and whether its pushes autocork, <autocorking>
+    (Native.autocorking):
+    a status that names other lcores, another autocorking or a
+    memory_bytes (buffer memory not ntcp's default), or a flush mode (a shim from before the
     hybrid flush's retirement, which deferred writes), a residence record
     (header or shim counts) where the configuration named none or none where it
     named one, and of a residence one an owner whose queue does not support RX
@@ -1764,9 +1735,9 @@ def status_problems(status, token, lcores=NTCP_LCORES, memory_bytes=None, reside
     if status.get("autocorking") is not autocorking:
         problems.append(f"ntcp's status names autocorking {status.get('autocorking')!r}, the configuration "
                         f"{autocorking!r}")
-    if memory_bytes is not None and status.get("memory_bytes") != memory_bytes:
+    if status.get("memory_bytes") is not None:
         problems.append(f"ntcp's status names memory_bytes {status.get('memory_bytes')!r}, the configuration "
-                        f"{memory_bytes!r}")
+                        "none (ntcp's default buffer memory)")
     problems += residence_problems(status, token, residence)
     for member in owners_of(status):
         owner = f"ntcp owner {member['owner']}"

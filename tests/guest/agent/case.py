@@ -536,8 +536,7 @@ class CaseRunner:
         directory.mkdir(parents=True, exist_ok=True)
         native = stack_native.configure(self.stack, self.case["owners"], directory, self.paths(),
                                         vfs["server"]["interface"], (self.spec["plugin"]["ports"] or [0])[0],
-                                        self.spec.get("requirements", ()), self.diagnostic,
-                                        self.system.root / "proc/meminfo", self.site)
+                                        self.spec.get("requirements", ()), self.diagnostic, self.site)
         self.record["native"] = native.to_json() | (dict(ntcp_rev=rev, ntcp_input=source, ntcp_mux=shim)
                                                     if self.stack == "ntcp" else {})
         return native
@@ -703,10 +702,8 @@ class CaseRunner:
         residence = bool(self.ctx.native.get("residence"))
         if residence:
             self.record["residence"] = stack_native.residence_of_status(status, token) if written else None
-        memory = self.ctx.native["memory"]
         return (buffer_problems + stack_native.status_problems(status, token,
                                                                self.ctx.native["lcores"],
-                                                               memory["memory_bytes"] if memory else None,
                                                                residence, self.ctx.native["autocorking"])
                 if written else [])
 
