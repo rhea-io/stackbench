@@ -27,18 +27,24 @@ let
   };
   buildType = import ../build-type { inherit pkgs; };
   # configure_dpdk.sh: meson buildtype release (-O3) or debugoptimized (-O2 -g).
+  mesonBuildType = { Release = "release"; RelWithDebInfo = "debugoptimized"; }.${build_type} or "debug";
   record = buildType.follows {
     checked = !profiling;
     inherit build_type profiling;
-    source = "meson -Dbuildtype=${{ Release = "release"; RelWithDebInfo = "debugoptimized"; }.${build_type} or "debug"} (deps/libs/dpdk)";
+    source = "meson -Dbuildtype=${mesonBuildType} (deps/libs/dpdk)";
   };
+  version = "25.07";
+  # The CPU DPDK compiles for: dpdk_option's, else DPDK's default (platform native gives
+  # cpu_instruction_set native, config/meson.build).
+  machineOption = builtins.match ".*-D(cpu_instruction_set|machine)=([^ ]+).*" dpdk_option;
+  machine = if machineOption == null then "native" else builtins.elemAt machineOption 1;
 in
 selectedStdenv.mkDerivation ({
   name = "dpdk";
   src = pkgs.fetchFromGitHub {
     repo = "dpdk";
     owner = "DPDK";
-    rev = "v25.07";
+    rev = "v${version}";
     sha256 = "sha256-AXEQ2R+S/MrdEkYGwfiKN4sPWlzn6vyE+ZA4wqOqf4k=";
   };
 
@@ -95,6 +101,8 @@ selectedStdenv.mkDerivation ({
   '';
 
   passthru.stackbenchBuild = record;
+  # What the DPDK gate (tests/provenance/dpdk-gate.nix) checks beside the patches.
+  passthru.stackbenchDpdk = { inherit version machine; buildtype = mesonBuildType; };
 
   installPhase = ''
     meson install -C $(pwd)/build
