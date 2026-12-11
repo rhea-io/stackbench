@@ -214,8 +214,8 @@ class ConfigureTest(unittest.TestCase):
                 self.assertEqual(ix.to_json()["ix"]["tcp"], dict(
                     source=native.IX_SOURCE, mss=1460, receive_window=524140, receive_window_scale=7,
                     lwip_send_buffer=524288, socket_send_buffer=262140, initial_window=2920,
-                    congestion_control="reno", delayed_ack_us=100000,
-                    delayed_ack_bytes=dict(with_timestamps=2896, without_timestamps=2920), min_rto_us=100000,
+                    congestion_control="reno", delayed_ack_us=1000, delayed_ack_segments=2,
+                    rto_tick_us=500000, initial_rto_us=3000000, min_rto_us=1500000,
                     sack=False, tso=False, timestamps="if the peer's SYN carries them", nagle=False,
                     tcp_nodelay_settable=False, reported_socket_buffers=1048576, rx_checksums_verified=False,
                     paws=False, tx_copies=2, rx_copies=1, listen_backlog="listen()'s, then reset",

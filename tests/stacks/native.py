@@ -322,7 +322,7 @@ IX_SOURCE_FILES = ("dp/core/cfg.c", "dp/core/dpdk.c", "dp/core/init.c", "dp/lwip
                    "inc/ix/ethqueue.h", "inc/lwip/lwip/opt.h", "inc/lwip/lwip/tcp.h", "inc/lwip/lwip/tcp_impl.h",
                    "inc/lwip/lwipopts.h",
                    "sockets/events.c", "sockets/internal.h", "sockets/kern.c", "sockets/sock.c")
-IX_SOURCE = "1f672332826eca492b8e8c531257b71b55f9ba452ba007264702d9fbfcda524f"
+IX_SOURCE = "6cfd529476550622292cbb7ce4d2d4ff2a65d855276525f9a964da667c0ea4b5"
 # ix.cfg's values as configure() writes them: strings quoted, lists of integers bracketed, integers.
 IX_CFG_LINE = re.compile(r'^([a-z_]+)=("[^"]*"|\[[0-9, ]*\]|-?[0-9]+)$')
 
@@ -373,23 +373,28 @@ def ix_tcp(config):
         lwip_send_buffer=config["send_buffer"],
         # sockets/internal.h:75-76 SND_BUF_SIZE: the socket's send buffer, send_buffer capped at 65535 * 4
         socket_send_buffer=min(config["send_buffer"], 65535 * 4),
-        # dp/net/tcp_in.c:921,988: cwnd 1 at creation (dp/net/tcp.c:1598) becomes 2 MSS at the handshake
+        # dp/net/tcp_in.c:905,972: cwnd 1 at creation (dp/net/tcp.c:1596) becomes 2 MSS at the handshake
         initial_window=2 * mss,
-        # tcp_in.c:1287-1319: fast retransmit at 3 duplicate ACKs, inflation beyond, recovery left at the first
+        # tcp_in.c:1271-1303: fast retransmit at 3 duplicate ACKs, inflation beyond, recovery left at the first
         # new ACK with cwnd = ssthresh (Reno: no NewReno partial-ACK retransmit, no limited transmit)
         congestion_control="reno",
-        # inc/lwip/lwip/tcp_impl.h:625,642: a delayed ACK after 100 ms (ato unused), at once after
-        # 2 * tcp_mss(pcb) bytes, which is the MSS less the 12-byte timestamp option on a connection with
-        # timestamps (inc/lwip/lwip/tcp.h:400, TF_TIMESTAMP): 2 * 1448 at MTU 1500
-        delayed_ack_us=100000,
-        delayed_ack_bytes=dict(with_timestamps=2 * (mss - 12), without_timestamps=2 * mss),
-        # tcp_in.c:1332,1489, tcp.c:1198,1222: RTO max(100 ms, srtt + 4 rttvar), backed off per retransmit
-        min_rto_us=100000,
-        # tcp_in.c:1950-2018 tcp_parseopt reads EOL, NOP, MSS, window scale and timestamps only: no SACK
+        # inc/lwip/lwip/tcp_impl.h:639-640: a delayed ACK after TCP_ACK_DELAY, 1 ms (inc/lwip/lwipopts.h:72),
+        # at once on the 2nd in-order segment of any length (tcp_impl.h:624,629-630 MAX_PACKETS_DELAYED_ACK)
+        delayed_ack_us=1000,
+        delayed_ack_segments=2,
+        # The RTO counts tcp_slowtmr ticks of RTO_UNITS, 500 ms (lwipopts.h:73; tcp_out.c:1223): the RTT
+        # is sampled in ticks (tcp_out.c:1246, tcp_in.c:1458), rto = srtt + 4 rttvar (tcp_in.c:1316,1471,
+        # tcp.c:1198), from 6 ticks, 3 s, at creation (tcp.c:1593-1595), shifted per retransmit by
+        # tcp_backoff, at most 7 (tcp.c:134-135,1222). No explicit floor: the variance term decays by
+        # sv >> 2 (tcp_in.c:1469-1470), which is 0 from 3 ticks down, so the RTO stays at least 1.5 s
+        rto_tick_us=500000,
+        initial_rto_us=3000000,
+        min_rto_us=1500000,
+        # tcp_in.c:1932-2000 tcp_parseopt reads EOL, NOP, MSS, window scale and timestamps only: no SACK
         sack=False,
         # dp/core/dpdk.c:109-113: TX offloads are the IPv4, UDP and TCP checksums: no TSO
         tso=False,
-        # lwipopts.h:26 LWIP_TCP_TIMESTAMPS; tcp_in.c:1997-2012 on once the peer's SYN carries one; its own
+        # lwipopts.h:26 LWIP_TCP_TIMESTAMPS; tcp_in.c:1979-1994 on once the peer's SYN carries one; its own
         # SYNs carry one only with the configuration's timestamp (tcp.c:923-924; dp/core/cfg.c:463-470
         # default 0)
         timestamps="always" if config.get("timestamp") else "if the peer's SYN carries them",
@@ -404,7 +409,7 @@ def ix_tcp(config):
         # but of an RX mbuf's ol_flags only RTE_MBUF_F_RX_RSS_HASH is read (inc/ix/ethqueue.h:82): a
         # segment with a bad IP or TCP checksum is taken in
         rx_checksums_verified=False,
-        # tcp_in.c:2009,2014: ts_recent is only written (and echoed, tcp_out.c:889), never compared with a
+        # tcp_in.c:1991,1996: ts_recent is only written (and echoed, tcp_out.c:889), never compared with a
         # segment's TSval: no PAWS (RFC 7323 section 5)
         paws=False,
         # TX: the application's bytes into the socket's send ring (sockets/sock.c:736-737, 806-807), which
