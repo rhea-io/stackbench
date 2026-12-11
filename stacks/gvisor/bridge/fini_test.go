@@ -1,9 +1,11 @@
 package main
 
 import (
+	"io"
 	"net"
 	"net/netip"
 	"os"
+	"regexp"
 	"runtime/pprof"
 	"sync"
 	"testing"
@@ -108,5 +110,84 @@ func TestFiniWhileFramesArrive(t *testing.T) {
 		unix.Shutdown(peer, unix.SHUT_RDWR)
 		wg.Wait()
 		unix.Close(peer)
+	}
+}
+
+// captureStderr returns what f wrote to os.Stderr.
+func captureStderr(t *testing.T, f func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		out <- string(b)
+	}()
+	saved := os.Stderr
+	os.Stderr = w
+	defer func() { os.Stderr = saved }()
+	f()
+	os.Stderr = saved
+	w.Close()
+	s := <-out
+	r.Close()
+	return s
+}
+
+// fini reports the packet socket's counters, read through the
+// packetStatistics seam since a socketpair has none, and the netstack's.
+func TestFiniReportsDrops(t *testing.T) {
+	mac := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	read := packetStatistics
+	defer func() { packetStatistics = read }()
+	var readFD []int
+	packetStatistics = func(fd int) (*unix.TpacketStats, error) {
+		readFD = append(readFD, fd)
+		return &unix.TpacketStats{Packets: 7, Drops: 3}, nil
+	}
+	peer := setupFDLink(t, mac)
+	defer unix.Close(peer)
+	registry.Lock()
+	s, rawFD := registry.s, registry.rawFD
+	registry.Unlock()
+	// No frame arrives, so the netstack counters hold exactly these.
+	stats := s.Stats()
+	stats.DroppedPackets.IncrementBy(5)
+	stats.TCP.ValidSegmentsReceived.IncrementBy(11)
+	stats.TCP.SegmentsSent.IncrementBy(13)
+	var n int
+	got := captureStderr(t, func() { n = fini() })
+	if n != 0 {
+		t.Fatal(n)
+	}
+	if len(readFD) != 1 || readFD[0] != rawFD {
+		t.Fatalf("PACKET_STATISTICS read on %v, want once on %d", readFD, rawFD)
+	}
+	want := "gvisor: drops packet_socket tp_packets=7 tp_drops=3 netstack_dropped=5 tcp_valid_segments_rx=11 tcp_segments_sent=13\n"
+	if got != want {
+		t.Fatalf("stderr %q, want %q", got, want)
+	}
+}
+
+// A failed PACKET_STATISTICS read is reported in the same line and teardown
+// completes; a socketpair has no PACKET_STATISTICS.
+func TestFiniReportsPacketStatisticsError(t *testing.T) {
+	peer := setupFDLink(t, net.HardwareAddr{2, 0, 0, 0, 0, 1})
+	defer unix.Close(peer)
+	var n int
+	got := captureStderr(t, func() { n = fini() })
+	if n != 0 {
+		t.Fatal(n)
+	}
+	line := regexp.MustCompile(`^gvisor: drops packet_socket tp_error="[^"]+" netstack_dropped=[0-9]+ tcp_valid_segments_rx=[0-9]+ tcp_segments_sent=[0-9]+\n$`)
+	if !line.MatchString(got) {
+		t.Fatalf("stderr %q", got)
+	}
+	registry.Lock()
+	defer registry.Unlock()
+	if registry.s != nil || registry.rawFD != -1 {
+		t.Fatal("fini left the stack registered")
 	}
 }

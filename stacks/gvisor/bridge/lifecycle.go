@@ -176,6 +176,26 @@ func stopStack(s *stack.Stack, link stack.LinkEndpoint) {
 	s.Wait()
 }
 
+// packetStatistics reads the packet socket's PACKET_STATISTICS, which the
+// kernel resets on each read; tests replace it to drive the report.
+var packetStatistics = func(fd int) (*unix.TpacketStats, error) {
+	return unix.GetsockoptTpacketStats(fd, unix.SOL_PACKET, unix.PACKET_STATISTICS)
+}
+
+// reportDrops prints one line with the frames the packet socket dropped and
+// what the netstack dropped and received, without failing teardown.
+func reportDrops(s *stack.Stack, fd int) {
+	packet := ""
+	if st, err := packetStatistics(fd); err != nil {
+		packet = fmt.Sprintf("tp_error=%q", err.Error())
+	} else {
+		packet = fmt.Sprintf("tp_packets=%d tp_drops=%d", st.Packets, st.Drops)
+	}
+	stats := s.Stats()
+	fmt.Fprintf(os.Stderr, "gvisor: drops packet_socket %s netstack_dropped=%d tcp_valid_segments_rx=%d tcp_segments_sent=%d\n",
+		packet, stats.DroppedPackets.Value(), stats.TCP.ValidSegmentsReceived.Value(), stats.TCP.SegmentsSent.Value())
+}
+
 func fini() int {
 	registry.Lock()
 	if registry.s == nil || registry.stopping {
@@ -185,6 +205,7 @@ func fini() int {
 	registry.stopping = true
 	s := registry.s
 	link := registry.link
+	rawFD := registry.rawFD
 	sockets := registry.sockets
 	pollers := registry.pollers
 	registry.sockets = make(map[int]*socket)
@@ -199,6 +220,7 @@ func fini() int {
 	for _, so := range sockets {
 		so.ep.Close()
 	}
+	reportDrops(s, rawFD)
 	stopStack(s, link)
 	registry.Lock()
 	if registry.rawFD >= 0 {
