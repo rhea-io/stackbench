@@ -309,7 +309,7 @@ int ix_enable() {
     int i;
     int num_flows;
 
-    for (i = 0; i < 64; i++) {
+    for (i = 0; i < MAX_CORES; i++) {
         TAILQ_INIT(&listen_chain[i]);
         TAILQ_INIT(&active_chain[i]);
         TAILQ_INIT(&shutdown_chain[i]);
@@ -369,7 +369,7 @@ int ix_init_thread(int batch_depth)
 #endif
 
     uarr = sys_baddr();
-    coreid = sys_coreid();
+    ix_set_coreid(sys_coreid());
 
     log_info("let's init IX on %d\n", coreid);
 
@@ -468,10 +468,21 @@ void ix_fini() {
 int ix_init_global(int argc, char *argv[]) {
     sys_init_ix(argc, argv);
 
-    fds = mmap(NULL, sizeof(struct ix_file_handle) * CORE_MAX_SOCKS * MAX_CORES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
+    size_t fds_len = sizeof(struct ix_file_handle) * CORE_MAX_SOCKS * MAX_CORES;
+    size_t bitmap_len = sizeof(unsigned long) * BITMAP_LONG_SIZE(CORE_MAX_SOCKS);
+    unsigned long *bitmaps;
 
+    fds = mmap(NULL, fds_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
+    if (fds == MAP_FAILED)
+        panic("unable to map the descriptor table (%zu bytes of hugepages): %s\n", fds_len, strerror(errno));
+
+    /* One mapping for every CPU's bitmap: each is 4 KiB, which a mapping of
+     * its own would round up to a whole hugepage. */
+    bitmaps = mmap(NULL, bitmap_len * MAX_CORES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
+    if (bitmaps == MAP_FAILED)
+        panic("unable to map the descriptor bitmaps (%zu bytes of hugepages): %s\n", bitmap_len * MAX_CORES, strerror(errno));
     for (int i = 0; i < MAX_CORES; i++) {
-        fds_bitmap[i] = mmap(NULL, sizeof(unsigned long) * BITMAP_LONG_SIZE(CORE_MAX_SOCKS), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
+        fds_bitmap[i] = bitmaps + i * BITMAP_LONG_SIZE(CORE_MAX_SOCKS);
     }
 
     ix_enable();

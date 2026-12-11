@@ -12,7 +12,9 @@
  * visits (ix/test_hooks.h) and check the queue and its tail hint after
  * each one. Cases 22 and 23 keep segments unacked and check that
  * tcp_output() finds the unacked queue's last segment without a walk, and
- * the queue and its tail hint after each step. This is not evidence of
+ * the queue and its tail hint after each step. Case 24 uses the socket
+ * layer's tables of the highest CPU id IX accepts and checks that a CPU id
+ * beyond them aborts. This is not evidence of
  * behaviour on a NIC or against a real TCP stack.
  */
 #include <errno.h>
@@ -25,6 +27,8 @@
 #include <netinet/in.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <ix/bitmap.h>
 #include <ix/test_hooks.h>
@@ -2335,6 +2339,74 @@ static void case_unacked_tail_hint(void)
     pass();
 }
 
+/* Runs ix_set_coreid(cpu) in a child, which must exit with a message naming
+ * the CPU id and the bound instead of returning. */
+static void expect_coreid_refused(int cpu)
+{
+    char out[4096], expect[128];
+    size_t got = 0;
+    ssize_t n;
+    int pipefd[2], status;
+    pid_t pid;
+
+    snprintf(expect, sizeof(expect), "CPU id %d is outside the socket layer's per-CPU tables [0, %d)",
+             cpu, MAX_CORES);
+    CHECK(pipe(pipefd) == 0);
+    pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDERR_FILENO);
+        ix_set_coreid(cpu);
+        fprintf(stderr, "returned with coreid %d\n", coreid);
+        _exit(0);
+    }
+    close(pipefd[1]);
+    while (got < sizeof(out) - 1 && (n = read(pipefd[0], out + got, sizeof(out) - 1 - got)) > 0)
+        got += n;
+    out[got] = 0;
+    close(pipefd[0]);
+    CHECK(waitpid(pid, &status, 0) == pid);
+    if ((WIFEXITED(status) && WEXITSTATUS(status) == 0) || !strstr(out, expect)) {
+        fprintf(stderr, "SIMULATED %s: CPU id %d not refused with \"%s\"; the child printed:\n%s",
+                current_case, cpu, expect, out);
+        abort();
+    }
+}
+
+/* Case 24: the per-CPU tables are indexed by the Linux CPU id, so the
+ * highest one IX accepts (NCPU - 1) has its own descriptor range and
+ * listener chain; a CPU id outside them aborts naming it and the bound. */
+static void case_coreid_bounds(void)
+{
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(IX_PORT2),
+                                .sin_addr.s_addr = htonl(INADDR_ANY) };
+    int top = NCPU - 1, ep, l;
+
+    begin("case 24 (per-CPU tables cover every CPU id below NCPU; others abort)");
+    CHECK(MAX_CORES == NCPU);
+    ix_set_coreid(top);
+    CHECK(coreid == top);
+    ep = ix_epoll_create(1);
+    CHECK(ep == top * CORE_MAX_SOCKS);
+    l = ix_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    CHECK(l == top * CORE_MAX_SOCKS + 1 && l < MAX_SOCKS);
+    CHECK(ix_bind(l, (struct sockaddr *) &addr, sizeof(addr)) == 0);
+    CHECK(ix_listen(l, 64) == 0);
+    CHECK(TAILQ_FIRST(&listen_chain[top]) == sock_of(l) && !TAILQ_NEXT(sock_of(l), entry));
+    CHECK(ix_close(ep) == 0 && fds[ep].type == FD_UNUSED);
+    CHECK(ix_close(l) == 0);
+    CHECK(ix_close_wait(1000) == 0);
+    CHECK(TAILQ_EMPTY(&listen_chain[top]) && fds[l].type == FD_UNUSED);
+    ix_set_coreid(0);
+
+    expect_coreid_refused(NCPU);
+    expect_coreid_refused(-1);
+    CHECK(coreid == 0);
+    check_released();
+    pass();
+}
+
 static const struct {
     const char *name;
     void (*run)(void);
@@ -2375,6 +2447,7 @@ static const struct {
     { "21", case_ooseq_tail_hint },
     { "22", case_unacked_tail },
     { "23", case_unacked_tail_hint },
+    { "24", case_coreid_bounds },
 };
 
 /* Without arguments every case runs; otherwise only the numbered ones. */

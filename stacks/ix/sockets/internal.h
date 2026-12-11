@@ -172,17 +172,28 @@ struct ix_file_handle {
     int owner;
 } __attribute__((__aligned__(64)));
 
-#define MAX_CORES 64
+/* The per-CPU descriptor tables and socket chains are indexed by coreid, the
+ * Linux CPU id of the thread (dp/core/cpu.c cpu_init_one() sets cpu_id to
+ * CFG.cpu[i], which dp/core/cfg.c add_cpu() keeps below cpu_count <= NCPU),
+ * not by the worker's index: every CPU id IX accepts has its own. */
+#define MAX_CORES NCPU
 #define CORE_MAX_SOCKS (32768)
 #define MAX_SOCKS (MAX_CORES * CORE_MAX_SOCKS)
 
 extern unsigned long* fds_bitmap[MAX_CORES];
 extern struct ix_file_handle* fds;
 
-extern struct socket_list listen_chain[64];
-extern struct socket_list active_chain[64];
-extern struct socket_list shutdown_chain[64];
+extern struct socket_list listen_chain[MAX_CORES];
+extern struct socket_list active_chain[MAX_CORES];
+extern struct socket_list shutdown_chain[MAX_CORES];
 extern __thread int coreid;
+
+/* coreid is only set here: a CPU id without per-CPU tables aborts. */
+static inline void ix_set_coreid(int cpu) {
+    if (cpu < 0 || cpu >= MAX_CORES)
+        panic("ix: CPU id %d is outside the socket layer's per-CPU tables [0, %d)\n", cpu, MAX_CORES);
+    coreid = cpu;
+}
 
 extern __thread struct mempool ix_socket_pool;
 extern __thread struct mempool ix_epoll_pool;

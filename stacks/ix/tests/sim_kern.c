@@ -80,7 +80,7 @@ void sim_socket_init(void)
     /* The real global and per-thread setup, minus EAL and hugepages. */
     assert(ix_enable() == 0);
     uarr = sys_baddr();
-    coreid = sys_coreid();
+    ix_set_coreid(sys_coreid());
     assert(uarr && coreid == 0);
     karr = malloc(sizeof(struct bsys_arr) + sizeof(struct bsys_desc) * 64);
     assert(karr);

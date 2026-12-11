@@ -23,9 +23,9 @@
 /* Per CPU, as the native listener: tcp_listen_with_backlog() registers it on
  * the listening CPU's listen_pcbs only, so only that CPU's SYNs reach it and
  * only that CPU's knocks name it. Each list is its CPU's alone: no lock. */
-struct socket_list listen_chain[64];
-struct socket_list active_chain[64];
-struct socket_list shutdown_chain[64];
+struct socket_list listen_chain[MAX_CORES];
+struct socket_list active_chain[MAX_CORES];
+struct socket_list shutdown_chain[MAX_CORES];
 
 static inline bool is_sock_non_blocking(struct socket* sock) {
     return (sock->flags & SOF_NONBLOCK) == SOF_NONBLOCK;
