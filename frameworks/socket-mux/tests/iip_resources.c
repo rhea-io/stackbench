@@ -992,7 +992,8 @@ static void send_budget_held(void)
 }
 
 /* Checks the native send queue from PB `first` on against `expected`: `count`
- * PBs of `chunk` payload bytes, the last one partial, carrying expected[0, len). */
+ * PBs of `chunk` payload bytes, the last one partial, carrying expected[0, len),
+ * one call's PBs: PSH on the last alone, whether the call took all or not. */
 static void queued_segments(struct iip_tcp_conn *conn, unsigned first, unsigned count,
                               size_t chunk, const char *expected, size_t len)
 {
@@ -1006,14 +1007,16 @@ static void queued_segments(struct iip_tcp_conn *conn, unsigned first, unsigned 
         assert(i - first < count - 1 ? n == chunk : n == len - seen);
         const void *data = rte_pktmbuf_read(p->pkt, PB_TCP_PAYLOAD(p->buf) - (uint8_t *)p->buf, n, payload);
         assert(data && !memcmp(data, expected + seen, n));
+        assert(PB_TCP_HDR_HAS_PSH(p->buf) == (i - first == count - 1));
         seen += n;
     }
     assert(i - first == count && seen == len);
 }
 /* A 24-byte header and 64 KiB of data, as an NVMe/TCP C2H PDU's writev:
  * one call queues full native segments (each its own PB, `chunk` bytes, the
- * last partial) with the header in the first; admission stops a call short
- * after whole PBs, and only a call that queues nothing fails with EAGAIN. */
+ * last partial) with the header in the first and PSH on the last; admission
+ * stops a call short after whole PBs, its last with PSH, and only a call
+ * that queues nothing fails with EAGAIN. */
 static void send_segments(uint16_t mtu, uint16_t mss, uint16_t data_room, unsigned mbufs,
                           size_t chunk, bool limit)
 {
@@ -1079,6 +1082,19 @@ static void send_segments(uint16_t mtu, uint16_t mss, uint16_t data_room, unsign
         assert(mux_writev(fd, iov, 3) == (ssize_t)chunk && s->blocked);
         queued_segments(&conn, 2 * pbs + 3, 1, chunk, pdu, chunk);
         assert(s->tx_pending == 2 * pbs + 4);
+        /* Mbufs for three more: a PB needs more than 64 free once it and
+         * those before it took two each (payload and header), so 70. */
+        while (n_held) iip_add_pb(w, held[--n_held]);
+        assert(!mux_sync() && !s->blocked);
+        static struct rte_mbuf *spare[1024];
+        unsigned n_spare = 0;
+        while (rte_mempool_avail_count(pktmbuf_pool[0]) > 70)
+            assert(n_spare < RTE_DIM(spare) && (spare[n_spare++] = rte_pktmbuf_alloc(pktmbuf_pool[0])));
+        assert(mux_send(fd, pdu, len, MSG_DONTWAIT) == (ssize_t)(3 * chunk));
+        assert(s->blocked && s->tx_pending == 2 * pbs + 7);
+        queued_segments(&conn, 2 * pbs + 4, 3, chunk, pdu, 3 * chunk);
+        assert(rte_mempool_avail_count(pktmbuf_pool[0]) == 64);
+        while (n_spare) rte_pktmbuf_free(spare[--n_spare]);
     }
     struct linger linger = {1, 0};
     assert(!mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)) && !mux_close(fd));
@@ -1445,7 +1461,7 @@ int main(int argc, char **argv)
     send_segments(1500, 1460, RTE_MBUF_DEFAULT_BUF_SIZE, 1023, TX_CHUNK, true);
     send_segments(9000, 1460, RTE_MBUF_DEFAULT_BUF_SIZE, 1023, 1448, false);
     send_segments(9000, 8960, 0xffff, 127, 8948, false);
-    puts("send segments: full PBs across iovecs, short counts at TX_LIMIT and PB capacity, EAGAIN only at zero");
+    puts("send segments: full PBs across iovecs, PSH on each call's last PB, short counts at TX_LIMIT, PB and mbuf capacity, EAGAIN only at zero");
     sync_rx_budget();
     sync_gap_gate();
     current = calloc(1, sizeof(*current));

@@ -218,14 +218,17 @@ static bool capacity(struct slot *s)
     return io && w->pool.p_cnt > 64 &&
         rte_mempool_avail_count(pktmbuf_pool[io->socketid]) > 64;
 }
-static bool tx_capacity(struct slot *s)
+/* Admission of a PB once `sent` more one-segment PBs are sent: native send
+ * takes one pool PB and one header mbuf for each, and each adds one to tx_pbs. */
+static bool tx_capacity_after(struct slot *s, unsigned sent)
 {
     struct workspace *w = current->engine.workspace;
     struct io_opaque *io = s->io;
     /* After this PB: free >= (tx_pbs + 1) recovery PBs + control PBs. */
-    return io && w->pool.p_cnt > current->tx_pbs + 1 + TX_CONTROL_PBS &&
-        rte_mempool_avail_count(pktmbuf_pool[io->socketid]) > 64;
+    return io && w->pool.p_cnt > current->tx_pbs + 2 * sent + 1 + TX_CONTROL_PBS &&
+        rte_mempool_avail_count(pktmbuf_pool[io->socketid]) > 64 + sent;
 }
+static bool tx_capacity(struct slot *s) { return tx_capacity_after(s, 0); }
 /* Above MTU 1500 a write fills one native segment of the connection: its MSS,
  * the smaller of both sides' (536 when the peer sent none), less the timestamp
  * option, as __iip_tcp_push cuts data. One PB per write, never a split one. */
@@ -892,6 +895,8 @@ ssize_t mux_read(int fd, void *buf, size_t len) { return mux_recv(fd, buf, len, 
  * would cap the bytes in flight. Never more than one segment per PB, so each
  * PB stays one TX_LIMIT slot and one recovery PB. Accepts PBs while
  * admission allows and returns the bytes taken: EAGAIN only when none.
+ * The last PB of the call alone carries PSH, the end of the application's
+ * write, as Linux's tcp_sendmsg pushes once at its end, short or not.
  * NULL iov with a nonzero len is a fault. */
 static ssize_t send_iov(int fd, const struct iovec *iov, size_t len, int flags)
 {
@@ -917,9 +922,9 @@ static ssize_t send_iov(int fd, const struct iovec *iov, size_t len, int flags)
     use_io(s);
     size_t chunk = iip_dpdk_mtu > RTE_ETHER_MTU ? tx_chunk(s->conn) : TX_CHUNK;
     size_t done = 0, offset = 0; /* offset into *iov */
-    do {
-        struct rte_mbuf *m = iip_ops_pkt_alloc(current->engine.opaque);
-        if (!m) { block_tx(s); break; }
+    struct rte_mbuf *m = iip_ops_pkt_alloc(current->engine.opaque);
+    if (!m) block_tx(s);
+    while (m) {
         size_t n = len - done < chunk ? len - done : chunk;
         char *data = rte_pktmbuf_mtod(m, char *);
         for (size_t filled = 0; filled < n;) {
@@ -930,12 +935,20 @@ static ssize_t send_iov(int fd, const struct iovec *iov, size_t len, int flags)
             offset += k;
         }
         iip_ops_pkt_set_len(m, n, current->engine.opaque);
+        /* The next PB is admitted and taken before m is sent, so m carries
+         * PSH exactly when it is the call's last. */
+        struct rte_mbuf *next = NULL;
+        if (done + n < len && s->tx_pending + 1 < TX_LIMIT && tx_capacity_after(s, 1) &&
+            !(next = iip_ops_pkt_alloc(current->engine.opaque)))
+            block_tx(s);
         /* Native send consumes m only in ESTABLISHED; checked above on this owner. */
-        iip_tcp_send(current->engine.workspace, s->conn, m, 0x08, current->engine.opaque);
+        iip_tcp_send(current->engine.workspace, s->conn, m, next ? 0 : 0x08 /* PSH */,
+                     current->engine.opaque);
         s->tx_pending++;
         current->tx_pbs++;
         done += n;
-    } while (done < len && s->tx_pending < TX_LIMIT && tx_capacity(s));
+        m = next;
+    }
     /* A short count for want of PBs leaves the socket unwritable until a sync. */
     if (done < len && !tx_capacity(s)) block_tx(s);
     ready(s);
