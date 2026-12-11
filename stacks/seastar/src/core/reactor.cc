@@ -4402,6 +4402,9 @@ unsigned smp::adjust_max_networking_aio_io_control_blocks(unsigned network_iocbs
 
 void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_opts)
 {
+    // Line-buffer stdout, even into a file: a process that dies in startup
+    // (rte_exit, abort, a kill) keeps the lines it printed before.
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     // Install the crypto provider before anything else, so it is
     // available to all reactors from the moment they start.
     internal::crypto::set_provider(reactor_opts.crypto_provider.get_selected_candidate()());
