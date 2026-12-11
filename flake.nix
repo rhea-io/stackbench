@@ -348,6 +348,10 @@
           # The DPDK gate (tests/provenance/dpdk-gate.nix), a function of { pkgs, drvs, expectedFailures, ... };
           # stand-alone, so that other repositories (xylem) can also import the file alone.
           dpdkGate = import ./tests/provenance/dpdk-gate.nix;
+          # The hardening gate (tests/provenance/hardening-gate.nix), a function of { pkgs, drvs,
+          # expectedFailures, sourceRoots, ... }, stand-alone as dpdkGate; libs.native.stdenv is the
+          # stdenv whose compiler wrapper carries the hook it requires.
+          hardeningGate = import ./tests/provenance/hardening-gate.nix;
         };
 
         devShells.default = pkgs.mkShell {
