@@ -15,6 +15,8 @@ let
       let
         stdenv = libs.selectStdenv { inherit compiler profiling sanitizer build_type; };
         buildGoModule = pkgs.buildGo124Module.override { inherit stdenv; };
+        # The library keeps its debug info (dontStrip) only for these.
+        debug = profiling || libs.buildType.debug build_type;
       in
       buildGoModule {
         pname = "gvisor-netstack";
@@ -22,8 +24,13 @@ let
         src = pkgs.lib.cleanSource ./.;
         vendorHash = null;
         env.CGO_ENABLED = "1";
-        env.GOAMD64 = "v4"; # Go has no native target; v4 (AVX-512) is the CPU level of libs.native's machines.
-        env.CGO_CFLAGS = (if build_type == "Debug" then "-O0 -g" else "-O2 -g")
+        # Go has no native target: v4 (AVX-512) is the highest level Go offers, and both
+        # measurement CPUs, Ice Lake and Cascade Lake, support it.
+        env.GOAMD64 = "v4";
+        # The build rule's -O3 for the cgo C code (libs.native's wrapper adds -march);
+        # Go's default is -O2 -g. -g only where the debug info is kept: cgo's own
+        # type probe compiles with -gdwarf-2 whatever CGO_CFLAGS say (cmd/cgo gccCmd).
+        env.CGO_CFLAGS = (if build_type == "Debug" then "-O0 -g" else "-O3" + pkgs.lib.optionalString debug " -g")
           + pkgs.lib.optionalString profiling " -fno-omit-frame-pointer -fno-optimize-sibling-calls";
         buildPhase = ''
           runHook preBuild
@@ -65,12 +72,12 @@ let
         '';
         hardeningDisable = pkgs.lib.optional (build_type == "Debug") "fortify";
         # The -g of the C bridge stays in the library of the debug-info types.
-        dontStrip = profiling || libs.buildType.debug build_type;
-        # CGO_CFLAGS fix -O2 -g for every type but Debug; Go's gc compiles optimised.
+        dontStrip = debug;
+        # CGO_CFLAGS fix -O3 for every type but Debug; Go's gc compiles optimised.
         passthru.stackbenchBuild = libs.buildType.fixed {
-          opt = if build_type == "Debug" then "-O0" else "-O2";
-          debug = profiling || libs.buildType.debug build_type;
-          source = "CGO_CFLAGS ${if build_type == "Debug" then "-O0 -g, gc -N -l" else "-O2 -g, gc optimised"} (stacks/gvisor)";
+          opt = if build_type == "Debug" then "-O0" else "-O3";
+          inherit debug;
+          source = "CGO_CFLAGS ${if build_type == "Debug" then "-O0 -g, gc -N -l" else "-O3${pkgs.lib.optionalString debug " -g"}, gc optimised"} (stacks/gvisor)";
         };
         meta = {
           description = "Standalone native gVisor Netstack C shared library";
