@@ -751,7 +751,7 @@ stat_print = {MTCP_PORT}
         native.args = ["--reactor-backend", "epoll", "--network-stack", "native", "--dpdk-pmd", "--dhcp", "0",
                        "--host-ipv4-addr", SERVER_ADDRESS, "--gw-ipv4-addr", CLIENT_ADDRESS,
                        "--netmask-ipv4-addr", NETMASK, "--smp", str(workers), "--cpuset", cpus,
-                       "--memory", "1G", "--hugepages", "/dev/hugepages", "--hw-fc", "off",
+                       "--memory", "1G", "--hugepages", "/dev/hugepages",
                        "--mtu", "1500"]
     elif stack == "fstack":
         config = write("fstack.ini", f'''[dpdk]
