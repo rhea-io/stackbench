@@ -886,13 +886,20 @@ ssize_t mux_recv(int fd, void *buf, size_t len, int flags)
     return done;
 }
 ssize_t mux_read(int fd, void *buf, size_t len) { return mux_recv(fd, buf, len, 0); }
-ssize_t mux_send(int fd, const void *buf, size_t len, int flags)
+/* Sends len bytes of iov (validated by the caller) as native PBs of one full
+ * segment each, the last partial, filled across iovec boundaries: iip's cwnd
+ * admits a PB's own payload times its window, so a small PB (a header iovec)
+ * would cap the bytes in flight. Never more than one segment per PB, so each
+ * PB stays one TX_LIMIT slot and one recovery PB. Accepts PBs while
+ * admission allows and returns the bytes taken: EAGAIN only when none.
+ * NULL iov with a nonzero len is a fault. */
+static ssize_t send_iov(int fd, const struct iovec *iov, size_t len, int flags)
 {
     struct slot *s = lookup(fd);
     if (!s) return -1;
     if (s->kind != CONNECTION) return fail(ENOTCONN);
     if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL)) return fail(ENOTSUP);
-    if (len && !buf) return fail(EFAULT);
+    if (len && !iov) return fail(EFAULT);
     if (!len) return 0;
 #ifdef MUX_LATENCY_TRACE
     uint64_t t_enter = (current->trace && !current->trace_suppress) ? mux_trace_rdtsc() : 0;
@@ -908,22 +915,41 @@ ssize_t mux_send(int fd, const void *buf, size_t len, int flags)
         if ((s->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT)) return fail(EAGAIN);
     }
     use_io(s);
-    struct rte_mbuf *m = iip_ops_pkt_alloc(current->engine.opaque);
-    if (!m) { block_tx(s); ready(s); return fail(EAGAIN); }
     size_t chunk = iip_dpdk_mtu > RTE_ETHER_MTU ? tx_chunk(s->conn) : TX_CHUNK;
-    size_t n = len < chunk ? len : chunk;
-    memcpy(rte_pktmbuf_mtod(m, void *), buf, n);
-    iip_ops_pkt_set_len(m, n, current->engine.opaque);
-    /* Native send consumes m only in ESTABLISHED; checked above on this owner. */
-    iip_tcp_send(current->engine.workspace, s->conn, m, 0x08, current->engine.opaque);
-    s->tx_pending++;
-    current->tx_pbs++;
+    size_t done = 0, offset = 0; /* offset into *iov */
+    do {
+        struct rte_mbuf *m = iip_ops_pkt_alloc(current->engine.opaque);
+        if (!m) { block_tx(s); break; }
+        size_t n = len - done < chunk ? len - done : chunk;
+        char *data = rte_pktmbuf_mtod(m, char *);
+        for (size_t filled = 0; filled < n;) {
+            while (offset == iov->iov_len) { ++iov; offset = 0; }
+            size_t k = iov->iov_len - offset < n - filled ? iov->iov_len - offset : n - filled;
+            memcpy(data + filled, (const char *)iov->iov_base + offset, k);
+            filled += k;
+            offset += k;
+        }
+        iip_ops_pkt_set_len(m, n, current->engine.opaque);
+        /* Native send consumes m only in ESTABLISHED; checked above on this owner. */
+        iip_tcp_send(current->engine.workspace, s->conn, m, 0x08, current->engine.opaque);
+        s->tx_pending++;
+        current->tx_pbs++;
+        done += n;
+    } while (done < len && s->tx_pending < TX_LIMIT && tx_capacity(s));
+    /* A short count for want of PBs leaves the socket unwritable until a sync. */
+    if (done < len && !tx_capacity(s)) block_tx(s);
     ready(s);
+    if (!done) return fail(EAGAIN);
 #ifdef MUX_LATENCY_TRACE
-    if (current->trace && !current->trace_suppress && n > 0)
-        mux_trace_on_send(current->trace, fd, (ssize_t)n, t_enter);
+    if (current->trace && !current->trace_suppress)
+        mux_trace_on_send(current->trace, fd, (ssize_t)done, t_enter);
 #endif
-    return n;
+    return done;
+}
+ssize_t mux_send(int fd, const void *buf, size_t len, int flags)
+{
+    struct iovec iov = { (void *)buf, len };
+    return send_iov(fd, buf ? &iov : NULL, len, flags);
 }
 ssize_t mux_write(int fd, const void *buf, size_t len) { return mux_send(fd, buf, len, 0); }
 static ssize_t vector_io(int fd, const struct iovec *iov, size_t count, int flags, bool send)
@@ -936,7 +962,9 @@ static ssize_t vector_io(int fd, const struct iovec *iov, size_t count, int flag
         if (iov[i].iov_len && !iov[i].iov_base) return fail(EFAULT);
         total += iov[i].iov_len;
     }
-    if (!total) return send ? mux_send(fd, NULL, 0, flags) : mux_recv(fd, NULL, 0, flags);
+    /* Sends coalesce across iovecs into full segments, one native call. */
+    if (send) return send_iov(fd, total ? iov : NULL, total, flags);
+    if (!total) return mux_recv(fd, NULL, 0, flags);
 #ifdef MUX_LATENCY_TRACE
     struct mux_trace_worker *tw = current ? current->trace : NULL;
     uint64_t t_enter = (tw && !(flags & MSG_PEEK)) ? mux_trace_rdtsc() : 0;
@@ -945,16 +973,12 @@ static ssize_t vector_io(int fd, const struct iovec *iov, size_t count, int flag
     size_t done = 0;
     for (size_t i = 0; i < count; i++) {
         if (!iov[i].iov_len) continue;
-        ssize_t rc = send ? mux_send(fd, iov[i].iov_base, iov[i].iov_len, flags | (done ? MSG_DONTWAIT : 0)) :
-            mux_recv(fd, iov[i].iov_base, iov[i].iov_len, flags | (done ? MSG_DONTWAIT : 0));
+        ssize_t rc = mux_recv(fd, iov[i].iov_base, iov[i].iov_len, flags | (done ? MSG_DONTWAIT : 0));
         if (rc < 0) {
 #ifdef MUX_LATENCY_TRACE
             if (tw) {
                 current->trace_suppress = false;
-                if (done > 0 && !(flags & MSG_PEEK)) {
-                    if (send) mux_trace_on_send(tw, fd, (ssize_t)done, t_enter);
-                    else mux_trace_on_recv(tw, fd, (ssize_t)done, t_enter);
-                }
+                if (done > 0 && !(flags & MSG_PEEK)) mux_trace_on_recv(tw, fd, (ssize_t)done, t_enter);
             }
 #endif
             return done ? (ssize_t)done : rc;
@@ -965,10 +989,7 @@ static ssize_t vector_io(int fd, const struct iovec *iov, size_t count, int flag
 #ifdef MUX_LATENCY_TRACE
     if (tw) {
         current->trace_suppress = false;
-        if (done > 0 && !(flags & MSG_PEEK)) {
-            if (send) mux_trace_on_send(tw, fd, (ssize_t)done, t_enter);
-            else mux_trace_on_recv(tw, fd, (ssize_t)done, t_enter);
-        }
+        if (done > 0 && !(flags & MSG_PEEK)) mux_trace_on_recv(tw, fd, (ssize_t)done, t_enter);
     }
 #endif
     return done;

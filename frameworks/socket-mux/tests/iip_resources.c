@@ -991,6 +991,113 @@ static void send_budget_held(void)
     free(w);
 }
 
+/* Checks the native send queue from PB `first` on against `expected`: `count`
+ * PBs of `chunk` payload bytes, the last one partial, carrying expected[0, len). */
+static void queued_segments(struct iip_tcp_conn *conn, unsigned first, unsigned count,
+                              size_t chunk, const char *expected, size_t len)
+{
+    static char payload[0x10000];
+    void *opaque = current->engine.opaque; /* the PB_* macros' L2 length */
+    unsigned i = 0;
+    size_t seen = 0;
+    for (struct pb *p = conn->head[1][0]; p; p = p->next[0], ++i) {
+        if (i < first) continue;
+        size_t n = PB_TCP_PAYLOAD_LEN(p->buf);
+        assert(i - first < count - 1 ? n == chunk : n == len - seen);
+        const void *data = rte_pktmbuf_read(p->pkt, PB_TCP_PAYLOAD(p->buf) - (uint8_t *)p->buf, n, payload);
+        assert(data && !memcmp(data, expected + seen, n));
+        seen += n;
+    }
+    assert(i - first == count && seen == len);
+}
+/* A 24-byte header and 64 KiB of data, as an NVMe/TCP C2H PDU's writev:
+ * one call queues full native segments (each its own PB, `chunk` bytes, the
+ * last partial) with the header in the first; admission stops a call short
+ * after whole PBs, and only a call that queues nothing fails with EAGAIN. */
+static void send_segments(uint16_t mtu, uint16_t mss, uint16_t data_room, unsigned mbufs,
+                          size_t chunk, bool limit)
+{
+    static char pdu[24 + 65536];
+    for (size_t i = 0; i < sizeof(pdu); ++i) pdu[i] = i < 24 ? 'h' : (char)(i % 251);
+    const struct iovec iov[] = {{pdu, 24}, {NULL, 0}, {pdu + 24, 65536}};
+    const size_t len = sizeof(pdu), pbs = (len + chunk - 1) / chunk;
+    struct workspace *w = calloc(1, sizeof(*w));
+    struct pb *packets = calloc(NUM_NETSTACK_PB, sizeof(*packets));
+    struct pb **held = calloc(NUM_NETSTACK_PB, sizeof(*held));
+    struct rte_mempool *saved = pktmbuf_pool[0];
+    uint16_t saved_mtu = iip_dpdk_mtu;
+    /* Two mbufs (header and payload) per PB, sized for one segment. */
+    pktmbuf_pool[0] = rte_pktmbuf_pool_create("iip-tx-segments", mbufs, 0, 0, data_room, SOCKET_ID_ANY);
+    struct iip_tcp_conn conn;
+    struct io_opaque io = {0};
+    unsigned n_held = 0;
+    assert(!current && w && packets && held && pktmbuf_pool[0]);
+    printf("send segments: mtu %u, MSS %u, %zu-byte PBs\n", mtu, mss, chunk);
+    current = calloc(1, sizeof(*current));
+    assert(current);
+    current->blocked_head = -1;
+    current->reserve_head = HANDLE_COUNT;
+    for (int i = 0; i < SLOT_COUNT; ++i) current->slots[i].next_free = i + 1;
+    current->slots[HANDLE_COUNT - 1].next_free = current->slots[SLOT_COUNT - 1].next_free = -1;
+    current->engine.workspace = w;
+    current->engine.lcore_id = rte_lcore_id();
+    current->engine.opaque[0] = &io;
+    iip_dpdk_mtu = mtu;
+    for (unsigned i = 0; i < NUM_NETSTACK_PB; ++i) iip_add_pb(w, &packets[i]);
+    int fd = budget_connection(w, &conn, &io, 12353);
+    conn.mss = mss;
+    struct slot *s = &current->slots[fd];
+    /* The whole PDU in one call, the header sharing the first segment. */
+    assert(mux_writev(fd, iov, 3) == (ssize_t)len);
+    assert(s->tx_pending == pbs && current->tx_pbs == pbs && (readiness(s) & EPOLLOUT));
+    queued_segments(&conn, 0, pbs, chunk, pdu, len);
+    if (limit) {
+        /* TX_LIMIT stops the next one after whole PBs: a short count. */
+        const size_t room = TX_LIMIT - pbs;
+        assert(room < pbs);
+        assert(mux_writev(fd, iov, 3) == (ssize_t)(room * chunk));
+        assert(s->tx_pending == TX_LIMIT && !(readiness(s) & EPOLLOUT) && !s->blocked);
+        queued_segments(&conn, pbs, room, chunk, pdu, room * chunk);
+        assert(mux_writev(fd, iov, 3) == -1 && errno == EAGAIN);
+        assert(mux_send(fd, pdu, len, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+        assert(s->tx_pending == TX_LIMIT);
+    } else {
+        /* One contiguous buffer leaves the same way. */
+        assert(mux_send(fd, pdu, len, MSG_DONTWAIT) == (ssize_t)len);
+        assert(s->tx_pending == 2 * pbs && current->tx_pbs == 2 * pbs);
+        queued_segments(&conn, pbs, pbs, chunk, pdu, len);
+        /* Native PBs for three more segments and their recovery PBs: each
+         * PB sent takes one from the pool and adds one to the reserve. */
+        hold_pbs(w, held, &n_held, w->pool.p_cnt - (current->tx_pbs + 6 + TX_CONTROL_PBS));
+        assert(mux_send(fd, pdu, len, MSG_DONTWAIT) == (ssize_t)(3 * chunk));
+        assert(s->blocked && !(readiness(s) & EPOLLOUT) && s->tx_pending == 2 * pbs + 3);
+        queued_segments(&conn, 2 * pbs, 3, chunk, pdu, 3 * chunk);
+        assert(mux_writev(fd, iov, 3) == -1 && errno == EAGAIN && s->blocked);
+        iip_add_pb(w, held[--n_held]);
+        iip_add_pb(w, held[--n_held]);
+        assert(!mux_sync() && !s->blocked && (readiness(s) & EPOLLOUT));
+        assert(mux_writev(fd, iov, 3) == (ssize_t)chunk && s->blocked);
+        queued_segments(&conn, 2 * pbs + 3, 1, chunk, pdu, chunk);
+        assert(s->tx_pending == 2 * pbs + 4);
+    }
+    struct linger linger = {1, 0};
+    assert(!mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)) && !mux_close(fd));
+    assert(!mux_sync());
+    uint32_t next;
+    iip_run(w, local_mac, htonl(0x0a000001), NULL, 0, &next, current->engine.opaque);
+    assert(s->kind == FREE && current->blocked_head == -1 && !current->tx_pbs);
+    while (n_held) iip_add_pb(w, held[--n_held]);
+    assert(w->pool.p_cnt == NUM_NETSTACK_PB && rte_mempool_full(pktmbuf_pool[0]));
+    rte_mempool_free(pktmbuf_pool[0]);
+    pktmbuf_pool[0] = saved;
+    iip_dpdk_mtu = saved_mtu;
+    free(current);
+    current = NULL;
+    free(held);
+    free(packets);
+    free(w);
+}
+
 /* Simulated RX ring: each poll takes at most one ETH_RX_BATCH burst from it. */
 static bool poll_simulated;
 static unsigned poll_backlog, poll_calls;
@@ -1113,7 +1220,8 @@ static void sync_gap_gate(void)
     assert(current->sync_quiet_until == 15999);
     assert(mux_recv(fd, buf, 2, 0) == 2 && poll_calls == 3);
     assert(!memcmp(buf, "ef", 2));
-    /* Vector calls reach the gate once per element call: due on the first only. */
+    /* A vector receive reaches the gate once per element call, due on the
+     * first only; a vector send is one call, its two bytes one PB. */
     clock_now = 16000;
     struct iovec iov[] = {{buf, 1}, {buf + 1, 1}};
     assert(mux_readv(fd, iov, 2) == 2 && poll_calls == 4);
@@ -1121,7 +1229,7 @@ static void sync_gap_gate(void)
     assert(current->sync_quiet_until == 16999);
     clock_now = 17000;
     assert(mux_writev(fd, iov, 2) == 2 && poll_calls == 5);
-    assert(current->sync_quiet_until == 17999 && s->tx_pending == 6 && current->tx_pbs == 6);
+    assert(current->sync_quiet_until == 17999 && s->tx_pending == 5 && current->tx_pbs == 5);
     /* An empty queue still syncs below the gap, and restarts it. */
     clock_now = 17500;
     assert(mux_recv(fd, buf, 1, 0) == -1 && poll_calls == 6);
@@ -1138,7 +1246,7 @@ static void sync_gap_gate(void)
     clock_now = 20000;
     assert(mux_send(fd, "e", 1, 0) == -1 && poll_calls == 11);
     assert(errno == EAGAIN && current->sync_quiet_until == 20999);
-    s->tx_pending = 6;
+    s->tx_pending = 5;
     /* A wait syncs on every call, due or not, and restarts the gap. */
     int ep = mux_epoll_create(1);
     assert(ep >= 0);
@@ -1149,7 +1257,7 @@ static void sync_gap_gate(void)
     assert(!mux_close(ep));
     poll_simulated = clock_simulated = false;
     sync_gap = 0;
-    /* Abortive close returns the six sent PBs and their mbufs. */
+    /* Abortive close returns the five sent PBs and their mbufs. */
     struct linger linger = {1, 0};
     assert(!mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)));
     assert(!mux_close(fd) && !mux_sync());
@@ -1198,9 +1306,10 @@ static void mtu_peer_syn(unsigned peer, unsigned mss)
     uint32_t next;
     iip_run(current->engine.workspace, ports_eth_addr[0].addr_bytes, ip->dst_addr, packets, 1, &next, opaque);
 }
-/* -m reaches iip's MSS, its window and the write size: the SYN-ACK's MSS and
+/* -m reaches iip's MSS, its window and the segment size: the SYN-ACK's MSS and
  * window, the connection's MSS against the peer's, and one write of 9000 bytes
- * leaving as exactly one segment of `segment` payload bytes. */
+ * taken whole, its first segment (iip's initial cwnd is one) `segment` payload
+ * bytes. */
 static void mtu_case(const char *mtu, unsigned peer_mss, unsigned mss, unsigned segment)
 {
     char *args[] = {"iip", "-a", "0,10.0.0.1", "-m", (char *)mtu, NULL};
@@ -1240,14 +1349,15 @@ static void mtu_case(const char *mtu, unsigned peer_mss, unsigned mss, unsigned 
     static char payload[9000];
     memset(payload, 'm', sizeof(payload));
     sent.count = 0;
-    assert(mux_write(fd, payload, sizeof(payload)) == (ssize_t)segment);
+    uint32_t seq = ntohl(c->seq_be);
+    assert(mux_write(fd, payload, sizeof(payload)) == (ssize_t)sizeof(payload));
     shutdown_poll(0);
     assert(sent.count == 1 && !sent.frame[0].syn && sent.frame[0].ack);
     /* Ethernet, IPv4 and TCP with the timestamp option: 14 + 20 + 32. */
     assert(sent.frame[0].payload == segment && sent.frame[0].frame == 66 + segment);
     sent.on = false;
     /* The peer acknowledges it; abortive close frees the connection. */
-    shutdown_peer(0, 12100, 101, ntohl(c->seq_be), RTE_TCP_ACK_FLAG, NULL);
+    shutdown_peer(0, 12100, 101, seq + segment, RTE_TCP_ACK_FLAG, NULL);
     struct linger linger = {1, 0};
     assert(!mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)));
     assert(!mux_close(fd) && !mux_close(listener) && !mux_sync());
@@ -1331,6 +1441,11 @@ int main(int argc, char **argv)
     assert(pktmbuf_pool[0]);
     send_budget();
     send_budget_held();
+    /* At 1500 PBs stay TX_CHUNK; above, the connection's MSS less timestamps. */
+    send_segments(1500, 1460, RTE_MBUF_DEFAULT_BUF_SIZE, 1023, TX_CHUNK, true);
+    send_segments(9000, 1460, RTE_MBUF_DEFAULT_BUF_SIZE, 1023, 1448, false);
+    send_segments(9000, 8960, 0xffff, 127, 8948, false);
+    puts("send segments: full PBs across iovecs, short counts at TX_LIMIT and PB capacity, EAGAIN only at zero");
     sync_rx_budget();
     sync_gap_gate();
     current = calloc(1, sizeof(*current));
@@ -1382,10 +1497,10 @@ int main(int argc, char **argv)
     shutdown_case(false, false);
     shutdown_case(false, true);
     puts("shutdown: native FIN_WAIT2 reset, graceful close, port ownership, reserve/orphan, allocation retry, callbacks, pools and bounded failure retention passed");
-    /* At 1500 (default or given) as before: MSS 1460, 512-byte writes. */
+    /* At 1500 (default or given) as before: MSS 1460, 512-byte segments. */
     mtu_case(NULL, 8960, 1460, TX_CHUNK);
     mtu_case("1500", 8960, 1460, TX_CHUNK);
-    /* At 9000 a write fills the connection's MSS less timestamps. */
+    /* At 9000 a segment fills the connection's MSS less timestamps. */
     mtu_case("9000", 8960, 8960, 8948);
     mtu_case("9000", 1460, 8960, 1448);
     mtu_case("9000", 0, 8960, 524); /* No peer MSS option: iip's 536 less 12. */
@@ -1394,7 +1509,7 @@ int main(int argc, char **argv)
     mtu_refused("1499");
     mtu_refused("9000x");
     mtu_refused("+9000");
-    puts("mtu: -m reaches the port, the advertised MSS and window, and one write per segment");
+    puts("mtu: -m reaches the port, the advertised MSS and window, and the segment size");
     rte_mempool_free(pktmbuf_pool[0]);
     assert(!rte_eal_cleanup());
     puts("iip peek, intrinsic options, same-owner bind, linger inheritance, native admission and clone-failure close passed (no NIC polling)");
