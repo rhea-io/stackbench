@@ -37,11 +37,12 @@ let
         inherit build_type profiling;
         source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (benchmarks/spdk)";
       };
-      # SPDK's mk/spdk.common.mk compiles -g always, -O2 unless --enable-debug (-O0).
+      # SPDK's mk/spdk.common.mk compiles -g always, -O0 with --enable-debug and
+      # otherwise -O3 (its own -O2, raised in the spdk derivation's postPatch).
       spdkRecord = libs.buildType.fixed {
-        opt = if pkgs.lib.toLower build_type == "debug" then "-O0" else "-O2";
+        opt = if pkgs.lib.toLower build_type == "debug" then "-O0" else "-O3";
         debug = true;
-        source = "SPDK v23.05 mk/spdk.common.mk (-g, -O2 without --enable-debug), unstripped";
+        source = "SPDK v23.05 mk/spdk.common.mk (-g, -O3 without --enable-debug: its -O2 raised), unstripped";
       };
       spdk = stdenv.mkDerivation {
         pname = "spdk";
@@ -77,7 +78,13 @@ let
         propagatedBuildInputs = with pkgs; [ libuuid openssl liburing libaio ];
         nativeBuildInputs = with pkgs; [ git yasm pkg-config python3 ];
         dontStrip = true;
-        postPatch = "patchShebangs .\n" + pkgs.lib.optionalString (compiler == "clang") ''
+        # The build rule's -O3 for SPDK's -O2, and the native CPU's AVX-512: SPDK's
+        # -mno-avx512f (upstream 1318b3e4, for Valgrind) beats the wrapper's -march.
+        postPatch = "patchShebangs .\n" + ''
+          substituteInPlace mk/spdk.common.mk \
+            --replace-fail "COMMON_CFLAGS += -DNDEBUG -O2" "COMMON_CFLAGS += -DNDEBUG -O3" \
+            --replace-fail "COMMON_CFLAGS += -mno-avx512f" ""
+        '' + pkgs.lib.optionalString (compiler == "clang") ''
           substituteInPlace mk/spdk.common.mk --replace-fail " -fno-shrink-wrap" ""
         '';
         enableParallelBuilding = true;
