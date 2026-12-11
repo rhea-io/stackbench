@@ -33,6 +33,7 @@ gvisor.dev/gvisor/pkg/tcpip/internal/tcp
 gvisor.dev/gvisor/pkg/tcpip/link/channel
 gvisor.dev/gvisor/pkg/tcpip/link/fdbased
 gvisor.dev/gvisor/pkg/tcpip/link/loopback
+gvisor.dev/gvisor/pkg/tcpip/link/qdisc/fifo
 gvisor.dev/gvisor/pkg/tcpip/link/rawfile
 gvisor.dev/gvisor/pkg/tcpip/link/stopfd
 gvisor.dev/gvisor/pkg/tcpip/network/arp

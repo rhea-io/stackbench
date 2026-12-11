@@ -655,6 +655,9 @@
       "pkg/tcpip/link/fdbased/packet_dispatchers.go": "583997959522ee6e387323388e79f9cc13e8338cad08da890589102af98a53c7",
       "pkg/tcpip/link/loopback/BUILD": "2d9920b555d12d2aebc1bec8fefcdfd5f3f5e9e7cc0693f19370cb4d4d8d7ecc",
       "pkg/tcpip/link/loopback/loopback.go": "bddd788d5d61591902a772ae4393f94d90d216b5affdd3599159b474cb5c9e93",
+      "pkg/tcpip/link/qdisc/fifo/BUILD": "b48c2c995f3e9c8310b6d6a5a02ff622f7f3b3f1c3bd37d375abfaa5ee5fd5d5",
+      "pkg/tcpip/link/qdisc/fifo/fifo.go": "a0ef28a682cbb5ed34d7f9eec0c05562349efc272da428ef8ae47dfdda578fae",
+      "pkg/tcpip/link/qdisc/fifo/packet_buffer_circular_list.go": "943a03c43d57c94fdca609eab6c6925e0212b32b47d1d2937390019aa43b99a3",
       "pkg/tcpip/link/rawfile/BUILD": "ca0006ab1d1f4aa77e2bf20bfdb50f847465331857bd87a829cecf8b96f9cca8",
       "pkg/tcpip/link/rawfile/blockingpoll_amd64.s": "88c1cb50f241a2d827a40fd34a2ba1d60e74e662527d7b542d5c791a64348f1c",
       "pkg/tcpip/link/rawfile/blockingpoll_arm64.s": "385389588b5cee1f6b06f6cccd0a6a37d2131bab6aa298c72da94626835ffb5a",
@@ -783,6 +786,7 @@
       "gvisor.dev/gvisor/pkg/tcpip/network/ipv4",
       "gvisor.dev/gvisor/pkg/tcpip/network/arp",
       "gvisor.dev/gvisor/pkg/tcpip/link/fdbased",
+      "gvisor.dev/gvisor/pkg/tcpip/link/qdisc/fifo",
       "gvisor.dev/gvisor/pkg/tcpip/link/loopback",
       "gvisor.dev/gvisor/pkg/tcpip/link/channel",
       "gvisor.dev/gvisor/pkg/waiter"
@@ -813,6 +817,7 @@
       "//pkg/tcpip/link/channel:channel",
       "//pkg/tcpip/link/fdbased:fdbased",
       "//pkg/tcpip/link/loopback:loopback",
+      "//pkg/tcpip/link/qdisc/fifo:fifo",
       "//pkg/tcpip/link/rawfile:rawfile",
       "//pkg/tcpip/link/stopfd:stopfd",
       "//pkg/tcpip/network/arp:arp",
@@ -1386,6 +1391,14 @@
       "sha256": "bddd788d5d61591902a772ae4393f94d90d216b5affdd3599159b474cb5c9e93",
       "origin": "upstream"
     },
+    "pkg/tcpip/link/qdisc/fifo/fifo.go": {
+      "sha256": "a0ef28a682cbb5ed34d7f9eec0c05562349efc272da428ef8ae47dfdda578fae",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/link/qdisc/fifo/packet_buffer_circular_list.go": {
+      "sha256": "943a03c43d57c94fdca609eab6c6925e0212b32b47d1d2937390019aa43b99a3",
+      "origin": "upstream"
+    },
     "pkg/tcpip/link/rawfile/blockingpoll_amd64.s": {
       "sha256": "88c1cb50f241a2d827a40fd34a2ba1d60e74e662527d7b542d5c791a64348f1c",
       "origin": "upstream"
@@ -1934,7 +1947,7 @@
       "go.mod",
       "go.sum"
     ],
-    "probe_source": "package main\nimport (\n_ \"gvisor.dev/gvisor/pkg/tcpip\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/stack\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/header\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/transport/tcp\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/network/ipv4\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/network/arp\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/link/fdbased\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/link/loopback\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/link/channel\"\n_ \"gvisor.dev/gvisor/pkg/waiter\"\n)\nfunc main() {}\n",
+    "probe_source": "package main\nimport (\n_ \"gvisor.dev/gvisor/pkg/tcpip\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/stack\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/header\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/transport/tcp\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/network/ipv4\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/network/arp\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/link/fdbased\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/link/qdisc/fifo\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/link/loopback\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/link/channel\"\n_ \"gvisor.dev/gvisor/pkg/waiter\"\n)\nfunc main() {}\n",
     "prepare": "Create a temporary module using the local go.mod, go.sum, probe_source as probe.go, and a symlink named upstream to the local upstream directory.",
     "command": [
       "go",
@@ -2448,6 +2461,8 @@
       "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/mmap_unsafe.go": "7aa617171fb476d9075033414deadde10fe7559f410772ccf6298a1dff1afaea",
       "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/packet_dispatchers.go": "583997959522ee6e387323388e79f9cc13e8338cad08da890589102af98a53c7",
       "gvisor.dev/gvisor/pkg/tcpip/link/loopback/loopback.go": "bddd788d5d61591902a772ae4393f94d90d216b5affdd3599159b474cb5c9e93",
+      "gvisor.dev/gvisor/pkg/tcpip/link/qdisc/fifo/fifo.go": "a0ef28a682cbb5ed34d7f9eec0c05562349efc272da428ef8ae47dfdda578fae",
+      "gvisor.dev/gvisor/pkg/tcpip/link/qdisc/fifo/packet_buffer_circular_list.go": "943a03c43d57c94fdca609eab6c6925e0212b32b47d1d2937390019aa43b99a3",
       "gvisor.dev/gvisor/pkg/tcpip/link/rawfile/blockingpoll_amd64.s": "88c1cb50f241a2d827a40fd34a2ba1d60e74e662527d7b542d5c791a64348f1c",
       "gvisor.dev/gvisor/pkg/tcpip/link/rawfile/blockingpoll_arm64.s": "385389588b5cee1f6b06f6cccd0a6a37d2131bab6aa298c72da94626835ffb5a",
       "gvisor.dev/gvisor/pkg/tcpip/link/rawfile/blockingpoll_noyield_unsafe.go": "92c677a1b1e321aa657a8ef311cd9ff0ec302f2003aec5016a52400474738334",
@@ -2573,7 +2588,7 @@
       "gvisor.dev/gvisor/pkg/tcpip/transport/transport.go": "bb7bb859026819790b96d4e387266287f05dd7cda107cb76dc9de6ac36032e88",
       "gvisor.dev/gvisor/pkg/waiter/waiter.go": "cb7877c4cbbe9f6de7bd6ef4d7fde0c95e845180dfbf0110bf509f69240e3d3c",
       "gvisor.dev/gvisor/pkg/waiter/waiter_list.go": "7cacc1da655d2bbd6112825a07c92bff6087b3fa6a86a6372996318cf7e4a3df",
-      "modules.txt": "5a38df820368fc2def8ca6f806bec1c25791d63e27a97eccd4c3a44725328cc5"
+      "modules.txt": "676a44e01a3866718ed409ae31b5a0f3336d6315c18c401e3d69a30446eff5f6"
     }
   }
 }

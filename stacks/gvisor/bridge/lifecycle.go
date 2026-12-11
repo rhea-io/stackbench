@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"regexp"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 	"syscall"
@@ -15,55 +16,79 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
+	"gvisor.dev/gvisor/pkg/tcpip/link/qdisc/fifo"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-// txQDisc is the NIC's queueing discipline. Like netstack's default for a NIC
-// created without one (delegatingQueueingDiscipline, stack/nic.go:136-148), it
-// writes each packet to link on the sending goroutine and returns link's error.
-// It also counts the failed writes, with EAGAIN and with any other error: fdbased
-// returns EAGAIN from sendmmsg as ErrWouldBlock (endpoint.go:693-696,
-// rawfile/errors.go:50-51), which netstack counts nowhere by kind. Each write
-// holds one packet, so each failed write is one packet lost.
-type txQDisc struct {
+// qdiscQueueLen is the capacity in packets of each FIFO queue, as in stock runsc.
+const qdiscQueueLen = 1000
+
+// newQDisc is the egress qdisc of the NIC on the packet socket: a FIFO of
+// GOMAXPROCS queues of 1000 packets each, as stock runsc (at d272e9e5) gives
+// its fdbased links by default:
+//
+//	runsc/config/flags.go:120
+//	flagSet.Var(queueingDisciplinePtr(QDiscFIFO), "qdisc", "specifies which queueing discipline to apply by default to the non loopback nics used by the sandbox.")
+//	runsc/boot/network.go:339-345
+//	var qDisc stack.QueueingDiscipline
+//	switch link.QDisc {
+//	case config.QDiscNone:
+//	case config.QDiscFIFO:
+//		log.Infof("Enabling FIFO QDisc on %q", link.Name)
+//		qDisc = fifo.New(sniffEP, runtime.GOMAXPROCS(0), 1000)
+//	}
+//
+// runsc's sniffEP wraps the fdbased endpoint in a sniffer and a packetsocket
+// endpoint, which pass writes through; here the qdisc writes to link through a
+// txWriter, which counts the writes link fails.
+func newQDisc(link stack.LinkWriter) (stack.QueueingDiscipline, *txWriter) {
+	tx := &txWriter{link: link}
+	// runsc wraps its link in sniffer and packetsocket endpoints (runsc/boot/network.go:322-336): not copied, since both pass writes through and return the lower link's result (sniffer.go:165-169, packetsocket.go:50-55 at d272e9e5); no other reason recorded.
+	return fifo.New(tx, runtime.GOMAXPROCS(0), qdiscQueueLen), tx
+}
+
+// txWriter passes the qdisc's batches to link and counts the writes link fails,
+// with EAGAIN and with any other error. The FIFO qdisc ignores a failed write
+// (fifo.go:116), so netstack counts it nowhere. fdbased returns EAGAIN from
+// sendmmsg as ErrWouldBlock (endpoint.go:693-696, rawfile/errors.go:50-51).
+type txWriter struct {
 	link                stack.LinkWriter
 	eagain, otherErrors atomic.Uint64
 }
 
-func (*txQDisc) Close() {}
-
-func (q *txQDisc) WritePacket(pkt *stack.PacketBuffer) tcpip.Error {
-	var pkts stack.PacketBufferList
-	pkts.PushBack(pkt)
-	_, err := q.link.WritePackets(pkts)
+func (w *txWriter) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	n, err := w.link.WritePackets(pkts)
 	if err != nil {
 		if _, ok := err.(*tcpip.ErrWouldBlock); ok {
-			q.eagain.Add(1)
+			w.eagain.Add(1)
 		} else {
-			q.otherErrors.Add(1)
+			w.otherErrors.Add(1)
 		}
 	}
-	return err
+	return n, err
 }
 
-// configure creates the NIC on link and gives it its address and routes.
-func configure(s *stack.Stack, link stack.LinkEndpoint, prefix netip.Prefix, gateway netip.Addr) (*txQDisc, int) {
-	tx := &txQDisc{link: link}
-	// runsc wraps its link in sniffer and packetsocket endpoints (runsc/boot/network.go:322-336): not copied; no reason recorded.
-	if e := s.CreateNICWithOptions(1, link, stack.NICOptions{QDisc: tx}); e != nil {
-		return nil, errno(e)
+// configure creates the NIC on link with qdisc, which it closes if that fails,
+// and gives the NIC its address and routes. A nil qdisc makes the NIC write on
+// the sending goroutine.
+func configure(s *stack.Stack, link stack.LinkEndpoint, qdisc stack.QueueingDiscipline, prefix netip.Prefix, gateway netip.Addr) int {
+	if e := s.CreateNICWithOptions(1, link, stack.NICOptions{QDisc: qdisc}); e != nil {
+		if qdisc != nil {
+			qdisc.Close()
+		}
+		return errno(e)
 	}
 	addr := tcpip.AddrFrom4(prefix.Addr().As4())
 	if e := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: header.IPv4ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: addr, PrefixLen: prefix.Bits()}}, stack.AddressProperties{}); e != nil {
-		return nil, errno(e)
+		return errno(e)
 	}
 	routes := []tcpip.Route{{Destination: (tcpip.AddressWithPrefix{Address: addr, PrefixLen: prefix.Bits()}).Subnet(), NIC: 1}}
 	if gateway.IsValid() {
 		routes = append(routes, tcpip.Route{Destination: header.IPv4EmptySubnet, Gateway: tcpip.AddrFrom4(gateway.As4()), NIC: 1})
 	}
 	s.SetRouteTable(routes)
-	return tx, 0
+	return 0
 }
 
 func aggregationOffloadError(value, mask uint32) int {
@@ -309,8 +334,8 @@ func initDevice(device, address, gateway string) int {
 	if n != 0 {
 		return fail(n)
 	}
-	tx, n := configure(s, link, prefix, gw)
-	if n != 0 {
+	qdisc, tx := newQDisc(link)
+	if n := configure(s, link, qdisc, prefix, gw); n != 0 {
 		s.Close()
 		link.Attach(nil)
 		s.Wait()
@@ -342,9 +367,9 @@ var packetStatistics = func(fd int) (*unix.TpacketStats, error) {
 }
 
 // reportDrops prints one line with the frames the packet socket dropped, what
-// the netstack dropped and received, and the link writes that failed, without
-// failing teardown.
-func reportDrops(s *stack.Stack, fd int, tx *txQDisc) {
+// the netstack dropped and received, and the link writes that failed under the
+// qdisc, without failing teardown.
+func reportDrops(s *stack.Stack, fd int, tx *txWriter) {
 	packet := ""
 	if st, err := packetStatistics(fd); err != nil {
 		packet = fmt.Sprintf("tp_error=%q", err.Error())
@@ -352,9 +377,11 @@ func reportDrops(s *stack.Stack, fd int, tx *txQDisc) {
 		packet = fmt.Sprintf("tp_packets=%d tp_drops=%d", st.Packets, st.Drops)
 	}
 	stats := s.Stats()
-	// The NIC counts a write that failed with ErrNoBufferSpace (stack/nic.go:
-	// 399-403), which fdbased returns for ENOBUFS (rawfile/errors.go:72-73); that
-	// write is also in tx_write_errors.
+	// The NIC counts a packet its qdisc refused with ErrNoBufferSpace (stack/nic.go:
+	// 399-403), which the FIFO qdisc does when the packet's queue is full
+	// (fifo.go:135-142). A write fdbased fails with ENOBUFS (rawfile/errors.go:
+	// 72-73) doesn't reach it: the qdisc ignores it, and only tx_write_errors
+	// counts it.
 	nic := s.NICInfo()[1].Stats
 	fmt.Fprintf(os.Stderr, "gvisor: drops packet_socket %s netstack_dropped=%d tcp_valid_segments_rx=%d tcp_segments_sent=%d nic_tx_no_buffer_space=%d tx_write_eagain=%d tx_write_errors=%d\n",
 		packet, stats.DroppedPackets.Value(), stats.TCP.ValidSegmentsReceived.Value(), stats.TCP.SegmentsSent.Value(),

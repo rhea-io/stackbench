@@ -22,8 +22,11 @@ func setup(t *testing.T) {
 		t.Fatal(n)
 	}
 	link := loopback.New()
-	tx, n := configure(s, link, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{})
-	if n != 0 {
+	// No qdisc, as runsc gives its loopback NICs none (runsc/boot/network.go:
+	// 247-259). On loopback a qdisc goroutine would deliver the frames it
+	// writes, and RemoveNIC waits for it while holding the stack lock that
+	// delivery can take.
+	if n := configure(s, link, nil, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{}); n != 0 {
 		t.Fatal(n)
 	}
 	registry.Lock()
@@ -36,7 +39,8 @@ func setup(t *testing.T) {
 	registry.sockets = make(map[int]*socket)
 	registry.pollers = make(map[int]*poller)
 	registry.link = link
-	registry.tx = tx
+	// No qdisc writes through it, so fini prints its zero counts.
+	registry.tx = &txWriter{link: link}
 	registry.rawFD = -1
 	registry.Unlock()
 	t.Cleanup(func() {

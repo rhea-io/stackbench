@@ -3,10 +3,19 @@ package main
 import (
 	"fmt"
 	"net"
+	"net/netip"
+	"reflect"
+	"runtime"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
@@ -197,5 +206,87 @@ func TestChecksumOffloadAsStockRunsc(t *testing.T) {
 	caps := link.Capabilities()
 	if caps&stack.CapabilityRXChecksumOffload == 0 || caps&stack.CapabilityTXChecksumOffload != 0 {
 		t.Fatalf("capabilities %#x: want RX checksum offload and not TX", caps)
+	}
+}
+
+// blockingLink is a link whose writes, once armed, report their batch size and
+// wait for release.
+type blockingLink struct {
+	*channel.Endpoint
+	armed   atomic.Bool
+	entered chan int
+	release chan struct{}
+}
+
+func (l *blockingLink) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	if l.armed.Load() {
+		l.entered <- pkts.Len()
+		<-l.release
+	}
+	return pkts.Len(), nil
+}
+
+// The NIC queues egress through stock runsc's FIFO qdisc: GOMAXPROCS queues of
+// 1000 packets, which the qdisc's goroutines write to the link.
+func TestFIFOQDiscAsStockRunsc(t *testing.T) {
+	link := &blockingLink{Endpoint: channel.New(0, 1500, ""), entered: make(chan int, 1), release: make(chan struct{})}
+	s, n := newStack()
+	if n != 0 {
+		t.Fatal(n)
+	}
+	q, _ := newQDisc(link)
+	if n := configure(s, link, q, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{}); n != 0 {
+		t.Fatal(n)
+	}
+	defer stopStack(s, link)
+	// The NIC's qdisc (stack/nic.go:79), which netstack exports nowhere.
+	qdisc := reflect.ValueOf(s).Elem().FieldByName("nics").MapIndex(reflect.ValueOf(tcpip.NICID(1))).Elem().FieldByName("qDisc").Elem()
+	if got := qdisc.Type().String(); got != "*fifo.discipline" {
+		t.Fatalf("NIC qdisc %s, want *fifo.discipline", got)
+	}
+	queues := qdisc.Elem().FieldByName("dispatchers")
+	if queues.Len() != runtime.GOMAXPROCS(0) {
+		t.Fatalf("%d FIFO queues, want GOMAXPROCS %d", queues.Len(), runtime.GOMAXPROCS(0))
+	}
+	for i := 0; i < queues.Len(); i++ {
+		if got := queues.Index(i).FieldByName("queue").FieldByName("pbs").Len(); got != 1000 {
+			t.Fatalf("FIFO queue %d holds %d packets, want 1000", i, got)
+		}
+	}
+
+	// A write returns while the link still writes the one before it, and the
+	// queue of hash 0 then takes exactly 1000 packets.
+	write := func() tcpip.Error {
+		return s.WritePacketToRemote(1, "\x02\x00\x00\x00\x00\x02", header.IPv4ProtocolNumber, buffer.MakeWithData(make([]byte, header.IPv4MinimumSize)))
+	}
+	link.armed.Store(true)
+	defer func() {
+		link.armed.Store(false)
+		close(link.release)
+	}()
+	done := make(chan tcpip.Error, 1)
+	go func() { done <- write() }()
+	if got := <-link.entered; got != 1 {
+		t.Fatalf("the link got a batch of %d, want 1", got)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the write waited for the link: no qdisc")
+	}
+	queued := 0
+	for ; queued <= 1000; queued++ {
+		if err := write(); err != nil {
+			if _, ok := err.(*tcpip.ErrNoBufferSpace); !ok {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+	if queued != 1000 {
+		t.Fatalf("queued %d packets behind the blocked write, want 1000", queued)
 	}
 }

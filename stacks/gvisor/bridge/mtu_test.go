@@ -146,7 +146,8 @@ func newFDLink(t *testing.T, mtu int, mac net.HardwareAddr, address string) fdLi
 	if n != 0 {
 		t.Fatal(n)
 	}
-	if _, n := configure(s, link, netip.MustParsePrefix(address), netip.Addr{}); n != 0 {
+	qdisc, _ := newQDisc(link)
+	if n := configure(s, link, qdisc, netip.MustParsePrefix(address), netip.Addr{}); n != 0 {
 		t.Fatal(n)
 	}
 	return fdLink{s: s, link: link, fd: fds[0], peerFD: fds[1]}

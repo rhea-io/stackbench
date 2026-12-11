@@ -5,7 +5,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"reflect"
 	"regexp"
 	"runtime/pprof"
 	"sync"
@@ -50,8 +49,8 @@ func setupFDLink(t *testing.T, mac net.HardwareAddr) int {
 	if n != 0 {
 		t.Fatal(n)
 	}
-	tx, n := configure(s, link, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{})
-	if n != 0 {
+	qdisc, tx := newQDisc(link)
+	if n := configure(s, link, qdisc, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{}); n != 0 {
 		t.Fatal(n)
 	}
 	register(s, link, tx, fds[0])
@@ -59,7 +58,7 @@ func setupFDLink(t *testing.T, mac net.HardwareAddr) int {
 }
 
 // register makes s on link the bridge's stack, as initDevice does.
-func register(s *stack.Stack, link stack.LinkEndpoint, tx *txQDisc, fd int) {
+func register(s *stack.Stack, link stack.LinkEndpoint, tx *txWriter, fd int) {
 	registry.Lock()
 	registry.s = s
 	registry.sockets = make(map[int]*socket)
@@ -203,18 +202,27 @@ func TestFiniReportsPacketStatisticsError(t *testing.T) {
 	}
 }
 
-// sendIPv4 has the registered stack send one bare IPv4 header to a fixed MAC.
+// sendIPv4 has the registered stack send one bare IPv4 header to a fixed MAC,
+// through the NIC's qdisc; packets without a hash share queue 0.
 func sendIPv4(s *stack.Stack) tcpip.Error {
 	return s.WritePacketToRemote(1, "\x02\x00\x00\x00\x00\x02", header.IPv4ProtocolNumber, buffer.MakeWithData(make([]byte, header.IPv4MinimumSize)))
 }
 
-// sendFailing sends k packets and checks that the link failed each with want's
-// error type, which the NIC returns to the sender.
-func sendFailing(t *testing.T, s *stack.Stack, k int, want tcpip.Error) {
+// sendFailing sends k packets one at a time, each after the link has failed to
+// write the one before, so each is its own failed write. The qdisc takes each
+// packet and writes it on its own goroutine, so the sender sees no error.
+func sendFailing(t *testing.T, s *stack.Stack, tx *txWriter, k int) {
 	t.Helper()
-	for i := 0; i < k; i++ {
-		if err := sendIPv4(s); reflect.TypeOf(err) != reflect.TypeOf(want) {
-			t.Fatalf("packet %d: %v, want %T", i, err, want)
+	for i := 1; i <= k; i++ {
+		if err := sendIPv4(s); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for tx.eagain.Load()+tx.otherErrors.Load() < uint64(i) {
+			if time.Now().After(deadline) {
+				t.Fatalf("packet %d: the link's failed write was not counted", i)
+			}
+			time.Sleep(time.Millisecond)
 		}
 	}
 }
@@ -248,22 +256,23 @@ func (noBufferSpaceLink) WritePackets(stack.PacketBufferList) (int, tcpip.Error)
 	return 0, &tcpip.ErrNoBufferSpace{}
 }
 
-// fini prints the NIC's TxPacketsDroppedNoBufferSpace, which counts the link's
-// ErrNoBufferSpace writes; they are also failed writes of another kind than
-// EAGAIN.
-func TestFiniReportsNICNoBufferSpace(t *testing.T) {
+// fini prints the link's ErrNoBufferSpace writes as failed writes of another
+// kind than EAGAIN. The FIFO qdisc ignores them, so they don't reach the NIC's
+// TxPacketsDroppedNoBufferSpace, which counts only the packets the qdisc
+// refused.
+func TestFiniReportsLinkNoBufferSpace(t *testing.T) {
 	link := noBufferSpaceLink{channel.New(0, 1500, "")}
 	s, n := newStack()
 	if n != 0 {
 		t.Fatal(n)
 	}
-	tx, n := configure(s, link, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{})
-	if n != 0 {
+	qdisc, tx := newQDisc(link)
+	if n := configure(s, link, qdisc, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{}); n != 0 {
 		t.Fatal(n)
 	}
 	register(s, link, tx, -1)
-	sendFailing(t, s, 3, &tcpip.ErrNoBufferSpace{})
-	if got, want := finiTXFields(t), "nic_tx_no_buffer_space=3 tx_write_eagain=0 tx_write_errors=3"; got != want {
+	sendFailing(t, s, tx, 3)
+	if got, want := finiTXFields(t), "nic_tx_no_buffer_space=0 tx_write_eagain=0 tx_write_errors=3"; got != want {
 		t.Fatalf("TX fields %q, want %q", got, want)
 	}
 }
@@ -283,16 +292,16 @@ func fillSocket(t *testing.T, fd int) {
 	t.Fatal("the socket never filled")
 }
 
-// fini prints the link writes that failed with EAGAIN: the link's socketpair
-// end is full, so each sendmmsg returns EAGAIN.
+// fini prints the link writes that failed with EAGAIN under the qdisc: the
+// link's socketpair end is full, so each sendmmsg returns EAGAIN.
 func TestFiniReportsLinkWriteEAGAIN(t *testing.T) {
 	peer := setupFDLink(t, net.HardwareAddr{2, 0, 0, 0, 0, 1})
 	defer unix.Close(peer)
 	registry.Lock()
-	s, fd := registry.s, registry.rawFD
+	s, tx, fd := registry.s, registry.tx, registry.rawFD
 	registry.Unlock()
 	fillSocket(t, fd)
-	sendFailing(t, s, 3, &tcpip.ErrWouldBlock{})
+	sendFailing(t, s, tx, 3)
 	if got, want := finiTXFields(t), "nic_tx_no_buffer_space=0 tx_write_eagain=3 tx_write_errors=0"; got != want {
 		t.Fatalf("TX fields %q, want %q", got, want)
 	}
@@ -304,12 +313,12 @@ func TestFiniReportsLinkWriteErrors(t *testing.T) {
 	peer := setupFDLink(t, net.HardwareAddr{2, 0, 0, 0, 0, 1})
 	defer unix.Close(peer)
 	registry.Lock()
-	s, fd := registry.s, registry.rawFD
+	s, tx, fd := registry.s, registry.tx, registry.rawFD
 	registry.Unlock()
 	if err := unix.Shutdown(fd, unix.SHUT_WR); err != nil {
 		t.Fatal(err)
 	}
-	sendFailing(t, s, 2, &tcpip.ErrClosedForSend{})
+	sendFailing(t, s, tx, 2)
 	if got, want := finiTXFields(t), "nic_tx_no_buffer_space=0 tx_write_eagain=0 tx_write_errors=2"; got != want {
 		t.Fatalf("TX fields %q, want %q", got, want)
 	}
