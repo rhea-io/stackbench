@@ -98,6 +98,32 @@ func checkMTU(name string, mtu int) int {
 	return 0
 }
 
+// packetRcvBuf is what SO_RCVBUFFORCE asks for; the kernel doubles it.
+// One readv goroutine serves the NIC, and at MTU 9000 the client can have
+// ~16 MiB in flight, while the host's rmem_default (6 MiB on r650, from the
+// host image) holds only a few hundred jumbo frames.
+// This socket is how the bridge hands frames to netstack, so its size belongs
+// to the harness's delivery path, like the DPDK ring and pool sizes, not to
+// gVisor's TCP. That (SACK, congestion control, netstack's own receive buffers)
+// stays at stock runsc; newStack in core.go enables SACK because runsc does.
+const packetRcvBuf = 16 << 20
+
+// sizeRcvBuf sizes the packet socket's receive buffer, refusing to run with
+// the default one.
+func sizeRcvBuf(fd int) int {
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, packetRcvBuf); err != nil {
+		fmt.Fprintf(os.Stderr, "gvisor: setsockopt(SO_RCVBUFFORCE, %d) on the packet socket: %v\n", packetRcvBuf, err)
+		return -int(err.(syscall.Errno))
+	}
+	n, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gvisor: getsockopt(SO_RCVBUF) on the packet socket: %v\n", err)
+		return -int(err.(syscall.Errno))
+	}
+	fmt.Fprintf(os.Stderr, "gvisor: packet socket SO_RCVBUF=%d\n", n)
+	return 0
+}
+
 func newLink(fd, mtu int, address net.HardwareAddr) (stack.LinkEndpoint, error) {
 	return fdbased.New(&fdbased.Options{FDs: []int{fd}, MTU: uint32(mtu), EthernetHeader: true, Address: tcpip.LinkAddress(address)})
 }
@@ -143,6 +169,9 @@ func initDevice(device, address, gateway string) int {
 	fail := func(n int) int { unix.Close(fd); return n }
 	if err = unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: uint16(protocol), Ifindex: iface.Index}); err != nil {
 		return fail(-int(err.(syscall.Errno)))
+	}
+	if n := sizeRcvBuf(fd); n != 0 {
+		return fail(n)
 	}
 	if err = unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_IGNORE_OUTGOING, 1); err != nil {
 		return fail(-int(err.(syscall.Errno)))
