@@ -345,6 +345,9 @@
         lib = {
           inherit evalsync libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor;
           inherit (release.lib) stack-executor socket-mux libevent-mux masstree h2o spdk memcached clickhouse knot haproxy;
+          # The DPDK gate (tests/provenance/dpdk-gate.nix), a function of { pkgs, drvs, expectedFailures, ... };
+          # stand-alone, so that other repositories (xylem) can also import the file alone.
+          dpdkGate = import ./tests/provenance/dpdk-gate.nix;
         };
 
         devShells.default = pkgs.mkShell {

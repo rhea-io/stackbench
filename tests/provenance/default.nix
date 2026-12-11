@@ -1,6 +1,7 @@
 # The provenance gate in the Nix sandbox: tests/provenance's tests over this directory and exactly the repository
-# files its specs, justifications and pins name (a glob's whole directory), on both host Pythons.
-{ pkgs }:
+# files its specs, justifications and pins name (a glob's whole directory), on both host Pythons, after the DPDK
+# gate (dpdk-gate.nix) over the official benchmarks' closures, whose report it prints.
+{ pkgs, benchmarks }:
 let
   inherit (pkgs) lib;
   root = ../..;
@@ -15,8 +16,21 @@ let
     inherit root;
     fileset = lib.fileset.unions ([ ./. ] ++ map (p: root + "/${if lib.hasInfix "*" p then dirOf p else p}") named);
   };
+  # The official SPDK and masstree (Ch.3) benchmarks.
+  official = {
+    spdk = [ "ntcp" "ix" "linux" "mtcp" "iip" "gvisor" "seastar" ];
+    masstree = [ "ntcp" "linux" "ix" "mtcp" "iip" "gvisor" "seastar" "tas" "caladan" "demikernel" "vpp" "fstack" ];
+  };
+  dpdkGate = import ./dpdk-gate.nix {
+    inherit pkgs;
+    drvs = lib.listToAttrs (lib.concatLists (lib.mapAttrsToList
+      (bench: stacks: map (stack: lib.nameValuePair "${bench}.${stack}" benchmarks.${bench}.${stack}) stacks)
+      official));
+    expectedFailures = lib.importJSON ./dpdk_expected_failures.json;
+  };
 in
-pkgs.runCommand "stackbench-tests-provenance" { nativeBuildInputs = [ pkgs.python310 pkgs.python3 ]; } ''
+pkgs.runCommand "stackbench-tests-provenance" { nativeBuildInputs = [ pkgs.python310 pkgs.python3 ]; passthru = { inherit dpdkGate; }; } ''
+  cat ${dpdkGate}
   cp -r ${src} work
   chmod -R u+w work
   cd work/tests/provenance

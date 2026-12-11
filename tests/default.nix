@@ -75,7 +75,7 @@ let
   };
 
   # The data-path provenance gate (tests/provenance), which tests.selftest builds.
-  provenance = import ./provenance { inherit pkgs; };
+  provenance = import ./provenance { inherit pkgs benchmarks; };
 
   selftest = import ./selftest {
     inherit pkgs kernelPackages guests profileTools traceTools provenance;
