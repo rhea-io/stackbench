@@ -213,7 +213,8 @@ def server_interface(stack, owners, guest, interface):
     """The server VF's queues and offloads, while it still has its kernel address."""
     guest.call(["ethtool", "-L", interface, "combined", str(native_owners(stack, owners))], "ethtool-queues")
     if stack == "gvisor":
-        # AF_PACKET receives wire frames; Netstack rejects aggregated ones.
+        # The stack under test must process wire-sized segments; host aggregation would move
+        # per-packet work into the host kernel, outside the measured stack.
         offloads_off(guest, interface, GVISOR_OFFLOADS)
 
 
