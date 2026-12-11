@@ -66,7 +66,11 @@ static int parse_owners(const char *arg) {
  * and send backpressure so far (utcp_owner_accepted, utcp_owner_tx):
  * {"owners": [{"accepted": N, "tx_flushes": N, "tx_eagain": N,
  * "tx_left_queued": N, "tx_bytes": N}, ...]}, in owner order, --owners of them.
- * A rename replaces it whole. */
+ * A rename replaces it whole.
+ * tx_eagain and tx_left_queued count per flush and depend on SPDK's poll
+ * cadence: they are comparable across stacks under one harness, but they are
+ * not a property of a stack on its own. tx_bytes totals what the sockets
+ * accepted, however many calls that took, so the cadence does not move it. */
 #define OWNER_STATS_PERIOD_MS 500
 static struct {
     const char *path;

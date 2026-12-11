@@ -24,6 +24,10 @@ struct utcp_owner_tx {
     uint64_t left_queued; /* calls that accepted fewer bytes than offered */
     uint64_t bytes;       /* bytes accepted */
 };
+/* `eagain` and `left_queued` count per flush and depend on SPDK's poll
+ * cadence: they are comparable across stacks under one harness, but they are
+ * not a property of a stack on its own. `bytes` totals what the sockets
+ * accepted, however many calls that took, so the cadence does not move it. */
 struct utcp_owner_tx utcp_owner_tx(unsigned owner);
 
 /* Owners whose end failed so far (each described on stderr): utcp ends an
