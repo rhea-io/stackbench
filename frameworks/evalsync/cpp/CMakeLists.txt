@@ -27,6 +27,8 @@ protobuf_generate_cpp(PROTO_SRCS PROTO_HDRS ${PROTO_SRC_DIR}/sync.proto)
 
 # Create a library for the generated protobuf code
 add_library(evalsync_proto OBJECT ${PROTO_SRCS} ${PROTO_HDRS})
+# Its objects go into the shared libevalsync, so they are position independent.
+set_target_properties(evalsync_proto PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 target_link_libraries(evalsync_proto PUBLIC ${Protobuf_LIBRARIES})
 
