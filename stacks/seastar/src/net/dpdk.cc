@@ -2442,8 +2442,8 @@ std::unique_ptr<qp> dpdk_device::init_local_queue(const program_options::option_
             rte_exit(EXIT_FAILURE,"mlx5 zero-copy arena registration requires one hardware queue per shard\n");
         }
         _mlx5_cold_enabled = true;
-        // Cover the bursts observed with the zero-copy mlx5 receive path.
-        // Other PMDs and mlx5 copy mode retain their existing ring budget.
+        // Set by the unified ring decision. Other PMDs and mlx5 copy mode
+        // retain their existing ring budget.
         _rx_ring_size = 4096;
         if (!_mlx5_rx_pool_range) {
             _mlx5_rx_pool_range = reinterpret_cast<rx_pool_range_fn>(
