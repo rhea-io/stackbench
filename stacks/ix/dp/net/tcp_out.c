@@ -1220,7 +1220,7 @@ tcp_output_segment(struct eth_fg *cur_fg,struct tcp_seg *seg, struct tcp_pcb *pc
   /* Set retransmission timer running if it is not currently enabled
      This must be set before checking the route. */
   if (pcb->timer_retransmit_expires == 0) {
-    pcb->timer_retransmit_expires = timer_now() + pcb->rto;
+    pcb->timer_retransmit_expires = timer_now() + pcb->rto * RTO_UNITS;
     tcp_recompute_timers(cur_fg, pcb);
   }
 
@@ -1243,7 +1243,7 @@ tcp_output_segment(struct eth_fg *cur_fg,struct tcp_seg *seg, struct tcp_pcb *pc
   }
 
   if (pcb->rttest == 0) {
-    pcb->rttest = timer_now();
+    pcb->rttest = cur_fg->tcp_ticks;
     pcb->rtseq = ntohl(seg->tcphdr->seqno);
 
     LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_output_segment: rtseq %"U32_F"\n", pcb->rtseq));

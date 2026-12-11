@@ -54,7 +54,8 @@ let
       # visits and check ooseq's tail hint; cases 22 and 23 count the
       # unacked nodes tcp_output() visits and check unacked's tail hint. The
       # counts are IX_TEST_HOOKS counters (inc/ix/test_hooks.h), compiled in
-      # by this build only.
+      # by this build only. Case 25 lets tcp_slowtmr() drop an ooseq queue
+      # the peer stopped filling (TCP_OOSEQ_TIMEOUT RTOs, both in its ticks).
       halfCloseTest = selectedStdenv.mkDerivation {
         pname = "ix-half-close-test";
         version = "0.0.1";

@@ -14,7 +14,8 @@
  * tcp_output() finds the unacked queue's last segment without a walk, and
  * the queue and its tail hint after each step. Case 24 uses the socket
  * layer's tables of the highest CPU id IX accepts and checks that a CPU id
- * beyond them aborts. This is not evidence of
+ * beyond them aborts. Case 25 lets tcp_slowtmr() drop an ooseq queue
+ * the peer stopped filling. This is not evidence of
  * behaviour on a NIC or against a real TCP stack.
  */
 #include <errno.h>
@@ -856,8 +857,9 @@ static void case_errors(void)
 }
 
 /* Takes RTT samples until lwIP's estimate settles, as earlier traffic
- * would: from the initial 1 s variance, the doubling RTO takes far longer
- * to reach TCP_MAXRTX than this test runs. */
+ * would: the RTO falls from the initial 6 tcp_slowtmr ticks (3 s) to 3
+ * (1.5 s), so the doubling RTO, capped at a shift of 7, reaches TCP_MAXRTX
+ * after about 1340 s rather than 2240. */
 static void settle_rtt(int fd)
 {
     struct socket *s = sock_of(fd);
@@ -915,7 +917,7 @@ static void case_timeouts(void)
     run(20);
     sent = q.dropped;
     CHECK(sent > 0);
-    sim_set_step_us(50 * 1000);
+    sim_set_step_us(250 * 1000);
     WAIT(q.dropped == sent + sim_tcp_maxrtx);
     CHECK(is_state(&q, "ESTABLISHED") && !(ready(epfd, fd) & EPOLLERR));
     WAIT(ready(epfd, fd) & EPOLLERR);
@@ -940,7 +942,7 @@ static void case_timeouts(void)
     CHECK(ix_shutdown(fd, SHUT_WR) == 0);
     run(20);
     CHECK(r.dropped == 1 && is_state(&r, "FIN_WAIT_1"));
-    sim_set_step_us(50 * 1000);
+    sim_set_step_us(250 * 1000);
     WAIT(r.dropped == 1 + sim_tcp_maxrtx);
     CHECK(is_state(&r, "FIN_WAIT_1") && ready(epfd, fd) == EPOLLOUT);
     WAIT(ready(epfd, fd) & EPOLLERR);
@@ -956,11 +958,17 @@ static void case_timeouts(void)
     check_released();
     pass();
 
-    begin("case 13d (FIN lost until TCP_MAXRTX in LAST_ACK: SO_ERROR is ETIMEDOUT once)");
+    /* Even with a settled RTT, TCP_MAXRTX retransmissions take far longer
+     * than the LAST_ACK limit (2*TCP_MSL, 120 s), counted in tcp_slowtmr
+     * ticks from the peer's FIN (its last segment): with a silent peer,
+     * tcp_slowtmr ends LAST_ACK, never the retransmission timer. */
+    begin("case 13d (FIN lost in LAST_ACK with a settled RTT: the 2*TCP_MSL limit comes before "
+          "TCP_MAXRTX; SO_ERROR is ETIMEDOUT once)");
     fd = accept_conn(&t, 40134);
     settle_rtt(fd);
     sim_peer_fin(&t);
     WAIT(ready(epfd, fd) & EPOLLRDHUP);
+    fin_tick = sim_tcp_ticks();
     expect_eof(fd);
     t.blackhole = 1;
     CHECK(ix_shutdown(fd, SHUT_WR) == 0);
@@ -968,11 +976,14 @@ static void case_timeouts(void)
     CHECK(t.dropped == 1 && is_state(&t, "LAST_ACK"));
     CHECK(ready(epfd, fd) == ALL_EV);
     sim_set_step_us(50 * 1000);
-    WAIT(t.dropped == 1 + sim_tcp_maxrtx);
+    WAIT(sim_tcp_ticks() - fin_tick == sim_tcp_last_ack_ticks - 1);
     CHECK(is_state(&t, "LAST_ACK") && ready(epfd, fd) == ALL_EV);
+    CHECK(t.dropped > 1 && t.dropped < 1 + sim_tcp_maxrtx);
     WAIT(ready(epfd, fd) & EPOLLERR);
     sim_set_step_us(1000);
-    CHECK(t.dropped == 1 + sim_tcp_maxrtx && is_state(&t, "NONE"));
+    CHECK(sim_tcp_ticks() - fin_tick >= sim_tcp_last_ack_ticks);
+    CHECK(sim_tcp_ticks() - fin_tick <= sim_tcp_last_ack_ticks + 1);
+    CHECK(t.dropped < 1 + sim_tcp_maxrtx && is_state(&t, "NONE"));
     CHECK(ready(epfd, fd) == (ALL_EV | EPOLLERR));
     CHECK(so_error(fd) == ETIMEDOUT);
     CHECK(so_error(fd) == 0);
@@ -982,9 +993,9 @@ static void case_timeouts(void)
     check_released();
     pass();
 
-    /* Without settle_rtt(), the RTO doubles from the initial 1 s variance
-     * and is far from TCP_MAXRTX when the LAST_ACK limit, counted in
-     * tcp_slowtmr ticks from the peer's FIN (its last segment), expires. */
+    /* Without settle_rtt(), the RTO doubles from the initial 3 s variance
+     * and is further still from TCP_MAXRTX when the LAST_ACK limit
+     * expires. */
     begin("case 13e (FIN lost past the 2*TCP_MSL LAST_ACK limit: tcp_slowtmr's removal is ETIMEDOUT once)");
     fd = accept_conn(&u, 40135);
     sim_peer_fin(&u);
@@ -1332,7 +1343,12 @@ static void close_window(int fd, struct sim_peer *p, size_t first)
  * steps, or while tcp_write() fails. The peers of 16a-16e, 16g, 16h and
  * 16j-16m use window scale 7, as Linux does. 16j-16m repeat 16a and 16g on
  * an outbound connection, and with timestamps.
+ *
+ * Persist intervals are tcp_persist_backoff[] RTO_UNITS (500 ms): 1.5 s up
+ * to 60 s. Cases that wait for probes step the clock by PROBE_STEP_US until
+ * check_released() returns it to 1 ms.
  */
+#define PROBE_STEP_US (50 * 1000)
 
 /* The peer's application stops reading: it leaves IX a scaled window
  * smaller than a segment, which IX cannot fill, with nothing in flight.
@@ -1369,6 +1385,7 @@ static void stall_and_drain(int fd, struct sim_peer *p, unsigned seed, int lost)
     const size_t len = sizeof(zw_data);
     size_t off = 0, got;
 
+    sim_set_step_us(PROBE_STEP_US);
     fill(zw_data, len, seed);
     got = stall_small_window(fd, p, &off);
     /* Its window update: at most 128 times the window IX holds, as after
@@ -1437,6 +1454,7 @@ static void case_lost_window_update(void)
 
     begin("case 16c (zero window, its update lost: a persist probe finds the window)");
     fd = accept_peer(&r, 40203, 7);
+    sim_set_step_us(PROBE_STEP_US);
     close_window(fd, &r, off);
     CHECK(!stream(fd, &r, zw_data, len, &off, 300));
     CHECK(r.rx_len == 1000 && sim_pcb_snd_wnd(&r) == 0 && sim_pcb_persist(&r));
@@ -1469,12 +1487,13 @@ static void case_probes_answered(void)
     buffered = s->data.conn.send_buf_len;
     segs = t.data_segs;
     CHECK(buffered == SIM_SND_BUF);
+    sim_set_step_us(10 * 1000);
     for (k = 1; k <= 8; k++) {
         WAIT(t.probes == (unsigned) k);
         elapsed = sim_now() - t0;
-        CHECK(elapsed >= sim_persist_us(k) && elapsed <= sim_persist_us(k) + 2 * k * 1000);
+        CHECK(elapsed >= sim_persist_us(k) && elapsed <= sim_persist_us(k) + 2 * k * 10 * 1000);
     }
-    sim_set_step_us(10 * 1000);
+    sim_set_step_us(250 * 1000);
     WAIT(t.probes >= 2 * sim_tcp_maxrtx + 2);
     sim_set_step_us(1000);
     CHECK(t.probes_answered == t.probes && is_state(&t, "ESTABLISHED"));
@@ -1504,13 +1523,13 @@ static void case_probes_unanswered(void)
     t0 = sim_now();
     write_some(fd, zw_data, len, &off);
     u.blackhole = 1;
-    sim_set_step_us(10 * 1000);
+    sim_set_step_us(100 * 1000);
     WAIT(ready(epfd, fd) & EPOLLERR);
     sim_set_step_us(1000);
     elapsed = sim_now() - t0;
     CHECK(u.probes == sim_tcp_maxrtx && u.probes_answered == 0 && is_state(&u, "NONE"));
     CHECK(elapsed >= sim_persist_us(sim_tcp_maxrtx + 1));
-    CHECK(elapsed <= sim_persist_us(sim_tcp_maxrtx + 1) + 2 * 10 * 1000);
+    CHECK(elapsed <= sim_persist_us(sim_tcp_maxrtx + 1) + 2 * 100 * 1000);
     CHECK(ready(epfd, fd) == (ALL_EV | EPOLLERR));
     CHECK(so_error(fd) == ETIMEDOUT);
     CHECK(so_error(fd) == 0);
@@ -1573,6 +1592,7 @@ static void case_window_steps_lost(void)
     begin("case 16h (a zero scaled window reopened in steps of less than a segment, every "
           "update lost: persist probes find each step)");
     fd = accept_peer(&x, 40208, 7);
+    sim_set_step_us(PROBE_STEP_US);
     fill(zw_data, len, 168);
     x.wnd = 0;
     CHECK(!stream(fd, &x, zw_data, len, &off, 300));
@@ -1602,6 +1622,7 @@ static void case_small_window_in_flight(void)
     begin("case 16i (a window smaller than a segment with data in flight: retransmissions, "
           "no probes; once it is acknowledged, probes find the lost update)");
     fd = accept_conn(&y, 40209);
+    sim_set_step_us(PROBE_STEP_US);
     fill(data, sizeof(data), 169);
     /* The window comes with the ACK of new data. */
     y.wnd = 1000;
@@ -1694,6 +1715,7 @@ static void case_zero_window_fin(void)
 
     begin("case 17a (FIN-only segment after a zero window lost, and the window update lost)");
     fd = accept_conn(&p, 40211);
+    sim_set_step_us(PROBE_STEP_US);
     fill(data, sizeof(data), 171);
     p.wnd = 0;
     p.drop_fin = 1;
@@ -1728,6 +1750,7 @@ static void case_zero_window_shut_pending(void)
 
     begin("case 17b (SHUT_WR pending on data a zero window holds back, its update lost)");
     fd = accept_conn(&q, 40212);
+    sim_set_step_us(PROBE_STEP_US);
     s = sock_of(fd);
     fill(data, sizeof(data), 172);
     q.wnd = 0;
@@ -1769,7 +1792,7 @@ static void case_zero_window_fin_timeout(void)
     CHECK(ix_shutdown(fd, SHUT_WR) == 0);
     run(5);
     CHECK(r.dropped == 1 && is_state(&r, "FIN_WAIT_1"));
-    sim_set_step_us(10 * 1000);
+    sim_set_step_us(100 * 1000);
     WAIT(ready(epfd, fd) & EPOLLERR);
     sim_set_step_us(1000);
     CHECK(r.probes - probes == sim_tcp_maxrtx && is_state(&r, "NONE"));
@@ -1799,7 +1822,10 @@ static void case_zero_window_time_wait(void)
     WAIT(t.got_fin && is_state(&t, "FIN_WAIT_2"));
     CHECK(sim_pcb_snd_wnd(&t) == 0 && sim_pcb_persist(&t));
     probes = t.probes;
+    /* 150 s: at least six persist expiries (1.5 s to 94.5 s after the start). */
+    sim_set_step_us(50 * 1000);
     run(3000);
+    sim_set_step_us(1000);
     CHECK(t.probes == probes && sim_pcb_persist(&t) && is_state(&t, "FIN_WAIT_2"));
     sim_peer_fin(&t);
     WAIT(is_state(&t, "TIME_WAIT"));
@@ -2407,6 +2433,52 @@ static void case_coreid_bounds(void)
     pass();
 }
 
+/* Case 25: an out-of-order segment waits behind a hole the peer never
+ * fills. tcp_slowtmr() drops ooseq once TCP_OOSEQ_TIMEOUT RTOs, both in
+ * its ticks, passed since the last segment; the peer's retransmission then
+ * delivers everything in order. */
+static void case_ooseq_timeout(void)
+{
+    static unsigned char data[10];
+    struct sim_peer p;
+    uint32_t last, limit;
+    int fd, rto;
+
+    begin("case 25 (ooseq behind a hole the peer stops filling: tcp_slowtmr drops it after "
+          "TCP_OOSEQ_TIMEOUT RTOs; the retransmission delivers in order)");
+    fd = accept_conn(&p, 40025);
+    fill(data, sizeof(data), 25);
+    sim_peer_emit_at(&p, 5, data + 5, 5);
+    run(2);
+    last = sim_tcp_ticks();
+    CHECK(ooseq_of(&p) == 1);
+    ooseq_seg(0, 5, 5, 0);
+    rto = sim_pcb_rto(&p);
+    CHECK(rto > 0);
+    limit = rto * sim_tcp_ooseq_timeout;
+    sim_set_step_us(250 * 1000);
+    WAIT(sim_tcp_ticks() - last == limit - 1);
+    CHECK(ooseq_of(&p) == 1);
+    WAIT(ooseq_of(&p) == 0);
+    sim_set_step_us(1000);
+    printf("SIMULATED case 25: rto %d ticks, ooseq dropped %u ticks after the last segment\n", rto,
+           sim_tcp_ticks() - last);
+    CHECK(sim_tcp_ticks() - last >= limit && sim_tcp_ticks() - last <= limit + 1);
+    CHECK(is_state(&p, "ESTABLISHED") && sim_pcb_rto(&p) == rto);
+
+    sim_peer_emit_at(&p, 0, data, sizeof(data));
+    p.snd_nxt += sizeof(data);
+    recv_exact(fd, data, sizeof(data), sizeof(data));
+    CHECK(ooseq_of(&p) == 0);
+
+    sim_peer_rst(&p);
+    WAIT(ready(epfd, fd) & EPOLLERR);
+    CHECK(ix_close(fd) == 0);
+    sim_peer_fini(&p);
+    check_released();
+    pass();
+}
+
 static const struct {
     const char *name;
     void (*run)(void);
@@ -2448,6 +2520,7 @@ static const struct {
     { "22", case_unacked_tail },
     { "23", case_unacked_tail_hint },
     { "24", case_coreid_bounds },
+    { "25", case_ooseq_timeout },
 };
 
 /* Without arguments every case runs; otherwise only the numbered ones. */

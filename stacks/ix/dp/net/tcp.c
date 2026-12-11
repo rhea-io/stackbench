@@ -131,8 +131,8 @@ const char * const tcp_state_str[] = {
 /* last local TCP port */
 //static u16_t tcp_port = TCP_LOCAL_PORT_RANGE_START;
 
-const u8_t tcp_backoff[15] =
-    { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+const u8_t tcp_backoff[13] =
+    { 1, 2, 3, 4, 5, 6, 7, 7, 7, 7, 7, 7, 7};
  /* Times per slowtmr hits */
 const u8_t tcp_persist_backoff[7] = { 3, 6, 12, 24, 48, 96, 120 };
 
@@ -1195,8 +1195,8 @@ void tcp_unified_timer_handler(struct timer *t, struct eth_fg *cur_fg)
 			goto next;
 
 		if (pcb->snd_wnd == 0) {
-			pcb->rto = max(100 * ONE_MS, (pcb->sa >> 3) + pcb->sv);
-			pcb->timer_retransmit_expires = now_us + pcb->rto;
+			pcb->rto = (pcb->sa >> 3) + pcb->sv;
+			pcb->timer_retransmit_expires = now_us + pcb->rto * RTO_UNITS;
 			goto next;
 		}
 
@@ -1219,7 +1219,7 @@ void tcp_unified_timer_handler(struct timer *t, struct eth_fg *cur_fg)
 		/* Double retransmission time-out unless we are trying to
 		 * connect to somebody (i.e., we are in SYN_SENT). */
 		if (pcb->state != SYN_SENT) {
-			pcb->rto = max(100 * ONE_MS, (((pcb->sa >> 3) + pcb->sv) << tcp_backoff[pcb->nrtx]));
+			pcb->rto = ((pcb->sa >> 3) + pcb->sv) << tcp_backoff[pcb->nrtx];
 		}
 
 		/* Reduce congestion window and ssthresh. */
@@ -1268,7 +1268,7 @@ next:
 		if (pcb->persist_backoff < sizeof(tcp_persist_backoff)) {
 			pcb->persist_backoff++;
 		}
-		pcb->timer_persist_expires = now_us + tcp_persist_backoff[pcb->persist_backoff - 1] * 10 * ONE_MS;
+		pcb->timer_persist_expires = now_us + tcp_persist_backoff[pcb->persist_backoff - 1] * RTO_UNITS;
 	}
 
 	tcp_recompute_timers(cur_fg, pcb);
@@ -1590,11 +1590,9 @@ tcp_alloc(struct eth_fg *cur_fg,u8_t prio)
     /* As initial send MSS, we use TCP_MSS but limit it to 536.
        The send MSS is updated when an MSS option is received. */
     pcb->mss = (TCP_MSS > 536) ? 536 : TCP_MSS;
-    pcb->rto = 1000 * ONE_MS;
+    pcb->rto = 3000 / TCP_SLOW_INTERVAL;
     pcb->sa = 0;
-    pcb->sv = 1000 * ONE_MS;
-    pcb->lrecv = 0;
-    pcb->ato = 0;
+    pcb->sv = 3000 / TCP_SLOW_INTERVAL;
     pcb->cwnd = 1;
     iss = tcp_next_iss(cur_fg);
     pcb->snd_wl2 = iss;

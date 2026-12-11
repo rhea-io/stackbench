@@ -540,22 +540,6 @@ done_tcp_input:
           /* Notify application that data has been received. */
           TCP_EVENT_RECV(pcb, lwip_context.recv_data, ERR_OK, err);
 
-          uint64_t now = timer_now();
-          if (!pcb->ato) {
-            pcb->ato = 4 * ONE_MS;
-          } else {
-            s32_t m = (s32_t)(u32_t)(now - pcb->lrecv);
-            if (m <= 2 * ONE_MS) {
-              pcb->ato = (pcb->ato >> 2) + 2 * ONE_MS;
-            } else if (m <= pcb->ato) {
-              pcb->ato = (pcb->ato >> 2) + m;
-              if (pcb->ato > pcb->rto) {
-                pcb->ato = pcb->rto;
-              }
-            }
-          }
-          pcb->lrecv = now;
-
           if (err == ERR_ABRT) {
 #if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE
             if (rest != NULL) {
@@ -934,7 +918,7 @@ tcp_process(struct LWIP_Context * lwip_ctxt, struct tcp_pcb *pcb,ipX_addr_t *cur
       if(pcb->unacked == NULL) {
 	      pcb->timer_retransmit_expires = 0;
       } else {
-	      pcb->timer_retransmit_expires = timer_now() + pcb->rto;
+	      pcb->timer_retransmit_expires = timer_now() + pcb->rto * RTO_UNITS;
 	      pcb->nrtx = 0;
       }
       tcp_recompute_timers(cur_fg, pcb);
@@ -1183,7 +1167,7 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
 #endif /* TCP_QUEUE_OOSEQ */
   struct pbuf *p;
   s32_t off;
-  s32_t m;
+  s16_t m;
   u32_t right_wnd_edge;
   u16_t new_tot_len;
   int found_dupack = 0;
@@ -1228,7 +1212,7 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
           /* start persist timer unless it runs */
           pcb->persist_cnt = 0;
           pcb->persist_backoff = 1;
-	        pcb->timer_persist_expires = timer_now() + tcp_persist_backoff[pcb->persist_backoff - 1] * 10 * ONE_MS;
+	        pcb->timer_persist_expires = timer_now() + tcp_persist_backoff[pcb->persist_backoff - 1] * RTO_UNITS;
 	        tcp_recompute_timers(cur_fg, pcb);
         }
       } else {
@@ -1329,7 +1313,7 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
       pcb->nrtx = 0;
 
       /* Reset the retransmission time-out. */
-      pcb->rto = max(100 * ONE_MS, (pcb->sa >> 3) + pcb->sv);
+      pcb->rto = (pcb->sa >> 3) + pcb->sv;
 
       /* Update the send buffer space. Diff between the two can never exceed 64K
          unless window scaling is used. */
@@ -1409,8 +1393,7 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
       if (pcb->unacked == NULL) {
 	      pcb->timer_retransmit_expires = 0;
       } else {
-	      pcb->timer_retransmit_expires = timer_now() + pcb->rto;
-        // pcb->timer_retransmit_expires = timer_now() + 100 * ONE_MS;
+	      pcb->timer_retransmit_expires = timer_now() + pcb->rto * RTO_UNITS;
       }
       tcp_recompute_timers(cur_fg, pcb);
 
@@ -1472,8 +1455,7 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
     if (pcb->rttest && TCP_SEQ_LT(pcb->rtseq, lwip_ctxt->ackno)) {
       /* diff between this shouldn't exceed 32K since this are tcp timer ticks
          and a round-trip shouldn't be that long... */
-      uint64_t now = timer_now();
-      m = (s32_t)(u32_t)(now - pcb->rttest);
+      m = (s16_t)(cur_fg->tcp_ticks - pcb->rttest);
 
       LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_receive: experienced rtt %"U16_F" ticks (%"U16_F" msec).\n",
                                   m, m * TCP_SLOW_INTERVAL));
@@ -1486,13 +1468,13 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
       }
       m = m - (pcb->sv >> 2);
       pcb->sv += m;
-      pcb->rto = max(100 * ONE_MS, (pcb->sa >> 3) + pcb->sv);
+      pcb->rto = (pcb->sa >> 3) + pcb->sv;
 
       LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_receive: RTO %"U16_F" (%"U16_F" milliseconds)\n",
                                   pcb->rto, pcb->rto * TCP_SLOW_INTERVAL));
 #ifdef TRACEPOINT_ENABLED
 			if (lttng_ust_tracepoint_enabled(ix, rtt)) {
-				lttng_ust_do_tracepoint(ix, rtt, (uint64_t) pcb, pcb->rttest, now, (int)(now - pcb->rttest), pcb->sa >> 3, pcb->sv >> 2, pcb->rto, pcb->ato);
+				lttng_ust_do_tracepoint(ix, rtt, (uint64_t) pcb, pcb->rttest, cur_fg->tcp_ticks, (int)(cur_fg->tcp_ticks - pcb->rttest), pcb->sa >> 3, pcb->sv >> 2, pcb->rto);
 			}
 #endif
       pcb->rttest = 0;
@@ -1760,7 +1742,7 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
 
 
         /* Acknowledge the segment(s). */
-        tcp_ack(cur_fg, pcb, lwip_ctxt->tcplen);
+        tcp_ack(cur_fg, pcb);
 
 #if LWIP_IPV6 && LWIP_ND6_TCP_REACHABILITY_HINTS
         if (PCB_ISIPV6(pcb)) {

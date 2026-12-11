@@ -622,13 +622,12 @@ tcp_recompute_timers(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 
 /* MAX_PACKETS_DELAYED_ACK -- LWIP behavior set to 2 */
 #define MAX_PACKETS_DELAYED_ACK 2
-#define MAX_BYTES_DELAYED_ACK (2 * tcp_mss(pcb))
 
-static inline void tcp_ack(struct eth_fg *cur_fg, struct tcp_pcb *pcb, uint16_t len)
+static inline void tcp_ack(struct eth_fg *cur_fg, struct tcp_pcb *pcb)
 {
 	if(pcb->timer_delayedack_expires > 0) {
-		pcb->delayed_ack_counter += len;
-		if (pcb->delayed_ack_counter >= MAX_BYTES_DELAYED_ACK) {
+		pcb->delayed_ack_counter++;
+		if (pcb->delayed_ack_counter >= MAX_PACKETS_DELAYED_ACK) {
       NET_STATS_INC(delayed_ack);
 			pcb->timer_delayedack_expires = 0;
 			tcp_recompute_timers(cur_fg, pcb);
@@ -637,9 +636,8 @@ static inline void tcp_ack(struct eth_fg *cur_fg, struct tcp_pcb *pcb, uint16_t 
 	} else if (MAX_PACKETS_DELAYED_ACK == 1) {
 		pcb->flags |= TF_ACK_NOW;
 	} else {
-		pcb->delayed_ack_counter = len;
-		// pcb->timer_delayedack_expires = timer_now() + pcb->ato;
-    pcb->timer_delayedack_expires = timer_now() + 100 * ONE_MS;
+		pcb->delayed_ack_counter = 1;
+		pcb->timer_delayedack_expires = timer_now() + TCP_ACK_DELAY;
 		tcp_recompute_timers(cur_fg, pcb);
 	}
 }

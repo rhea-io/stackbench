@@ -997,7 +997,7 @@
  * TCP_MAXRTX: Maximum number of retransmissions of data segments.
  */
 #ifndef TCP_MAXRTX
-#define TCP_MAXRTX                      14
+#define TCP_MAXRTX                      12
 #endif
 
 /**

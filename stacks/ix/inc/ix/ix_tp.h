@@ -198,8 +198,7 @@ LTTNG_UST_TRACEPOINT_EVENT(
         int, rtt,
         int, smooth_rtt,
         int, rtt_var,
-        int, rto,
-        int, ato
+        int, rto
     ),
     LTTNG_UST_TP_FIELDS(
         lttng_ust_field_integer(uint64_t, flow, flow)
@@ -209,7 +208,6 @@ LTTNG_UST_TRACEPOINT_EVENT(
         lttng_ust_field_integer(int, smooth_rtt, smooth_rtt)
         lttng_ust_field_integer(int, rtt_var, rtt_var)
         lttng_ust_field_integer(int, rto, rto)
-        lttng_ust_field_integer(int, ato, ato)
     )
 )
 

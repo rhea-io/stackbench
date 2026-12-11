@@ -43,7 +43,7 @@ void sim_api_init(void);
 void sim_timer_init(void);
 void sim_payload_alloc_exempt(int on);
 
-/* tcp.c: the persist timer's backoff, in units of 10 ms. */
+/* tcp.c: the persist timer's backoff, in RTO_UNITS (500 ms). */
 extern const u8_t tcp_persist_backoff[7];
 
 struct cfg_parameters CFG;
@@ -70,6 +70,7 @@ int max_loglevel = LOG_WARN;
 const int sim_tcp_maxrtx = TCP_MAXRTX;
 const int sim_tcp_synmaxrtx = TCP_SYNMAXRTX;
 const uint32_t sim_tcp_last_ack_ticks = 2 * TCP_MSL / TCP_SLOW_INTERVAL;
+const uint32_t sim_tcp_ooseq_timeout = TCP_OOSEQ_TIMEOUT;
 
 /* Linked without the IX linker script, .percpu is an unallocated section
  * at address 0 as in production: variables are offsets into this block. */
@@ -827,6 +828,13 @@ int sim_pcb_nrtx(const struct sim_peer *p)
 	return pcb ? pcb->nrtx : -1;
 }
 
+int sim_pcb_rto(const struct sim_peer *p)
+{
+	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
+
+	return pcb ? pcb->rto : -1;
+}
+
 long sim_pcb_snd_wnd(const struct sim_peer *p)
 {
 	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
@@ -848,7 +856,7 @@ uint64_t sim_persist_us(int n)
 
 	/* As tcp_unified_timer_handler() steps through the backoff. */
 	for (i = 0; i < n; i++)
-		us += tcp_persist_backoff[i < last ? i : last] * 10 * ONE_MS;
+		us += tcp_persist_backoff[i < last ? i : last] * RTO_UNITS;
 	return us;
 }
 

@@ -79,6 +79,8 @@ struct sim_peer {
 extern const int sim_tcp_maxrtx, sim_tcp_synmaxrtx;
 /* lwIP's LAST_ACK limit, 2*TCP_MSL, in tcp_slowtmr() ticks (tcp_impl.h). */
 extern const uint32_t sim_tcp_last_ack_ticks;
+/* tcp_slowtmr() drops ooseq after this many RTOs without a segment. */
+extern const uint32_t sim_tcp_ooseq_timeout;
 
 void sim_dp_init(void);
 void sim_socket_init(void);
@@ -127,6 +129,8 @@ int sim_pcb_unacked(const struct sim_peer *p, uint32_t *seq, uint16_t *len, int 
 /* Its lwIP nrtx: retransmissions (fast or by timeout) since an ACK of new
  * data, or -1 without a PCB. */
 int sim_pcb_nrtx(const struct sim_peer *p);
+/* Its lwIP rto in tcp_slowtmr() ticks, or -1 without a PCB. */
+int sim_pcb_rto(const struct sim_peer *p);
 /* Whether its persist timer is armed. */
 int sim_pcb_persist(const struct sim_peer *p);
 /* Microseconds from the start of a persist timer to its @n-th expiry. */

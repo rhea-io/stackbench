@@ -262,15 +262,12 @@ struct tcp_pcb {
   u16_t mss;   /* maximum segment size */
 
   /* RTT (round trip time) estimation variables */
-  uint64_t rttest; /* RTT estimate in 500ms ticks */
+  u32_t rttest; /* RTT estimate in 500ms ticks */
   u32_t rtseq;  /* sequence number being timed */
-  s32_t sa, sv; /* @todo document this */
+  s16_t sa, sv; /* @todo document this */
 
-  s32_t rto;    /* retransmission time-out */
+  s16_t rto;    /* retransmission time-out */
   u8_t nrtx;    /* number of retransmissions */
-
-  uint64_t lrecv;
-  s32_t ato;
 
   /* fast retransmit/recovery */
   u8_t dupacks;
