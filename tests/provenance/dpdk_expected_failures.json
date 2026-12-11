@@ -1,9 +1,1 @@
-[
- {
-  "name": "dpdk-26.03",
-  "reasons": [
-   "fail-loud-patch-missing"
-  ],
-  "card": "c387"
- }
-]
+[]
