@@ -98,7 +98,10 @@ func aggregationOffloadError(value, mask uint32) int {
 	return 0
 }
 
-// NIC configuration belongs to the operator; raw frames require aggregation off.
+// NIC configuration belongs to the operator; checkOffloads refuses a NIC with
+// host TSO, GSO, GRO or LRO on. The stack under test must process wire-sized
+// segments; host aggregation would move per-packet work into the host kernel,
+// outside the measured stack.
 func checkOffloads(name string) int {
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
