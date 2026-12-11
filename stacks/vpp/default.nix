@@ -133,6 +133,11 @@ let
           substituteInPlace cmake/cpu.cmake \
             --replace-fail 'set(VPP_DEFAULT_MARCH_FLAGS -march=corei7 -mtune=corei7-avx)' \
               'set(VPP_DEFAULT_MARCH_FLAGS -march=${libs.native.march} -mtune=${libs.native.march})'
+          # The build rule has hardening off (deps/libs/native's wrapper hook fails a compile
+          # with it): no -fstack-protector or _FORTIFY_SOURCE=2 of VPP's own.
+          substituteInPlace CMakeLists.txt \
+            --replace-fail '-fstack-protector -fno-common' '-fno-common' \
+            --replace-fail 'add_compile_definitions(_FORTIFY_SOURCE=2)' ""
         '';
         preConfigure = ''
           echo "${finalAttrs.version}-nixos" > scripts/.version

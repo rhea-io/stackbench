@@ -49,7 +49,9 @@ let
           # ff_ini_parser.c's strncpy0 copies size - 1 bytes and NUL-terminates dest itself;
           # inlined at -O3, gcc still warns stringop-truncation, which lib/Makefile's -Werror
           # makes fatal. For that file only, the warning stays a warning.
-          make -C lib -j "$NIX_BUILD_CORES" libfstack.a CC=gcc \
+          # MK_SSP=no: no mk/kern.mk -fstack-protector, as the build rule has hardening off
+          # (deps/libs/native's wrapper hook fails a compile with it).
+          make -C lib -j "$NIX_BUILD_CORES" libfstack.a CC=gcc MK_SSP=no \
             --eval='ff_ini_parser.o: HOST_CFLAGS += -Wno-error=stringop-truncation' \
             ${if build_type == "Debug" then "'DEBUG=-O0 -g'"
               else "'CONF_CFLAGS=-O3${pkgs.lib.optionalString (build_type == "RelWithDebInfo") " -g"}'"}
@@ -108,7 +110,7 @@ let
           fcntl-fixture.o: ../tests/fcntl_fixture.c
           	$(NORMAL_C) -ffunction-sections -fdata-sections
           EOF
-          make -C lib -f Makefile -f ../fcntl-test.mk fcntl-fixture.o CC=gcc
+          make -C lib -f Makefile -f ../fcntl-test.mk fcntl-fixture.o CC=gcc MK_SSP=no
           $CC -ffunction-sections -fdata-sections -c lib/ff_host_interface.c \
             $(pkg-config --cflags fstack) -o fcntl-host.o
           $CC "$src/tests/fcntl_return.c" lib/fcntl-fixture.o fcntl-host.o \

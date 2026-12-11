@@ -24,10 +24,23 @@ let
       assert pkgs.lib.assertMsg (sanitizer == "") "ntcp: sanitizers are not supported";
       let
         stdenv = libs.selectStdenv { inherit build_type compiler profiling sanitizer; };
-        rustPlatform = pkgs.makeRustPlatform {
+        # nixpkgs' Cargo build and check hooks hand cc-rs (shim.c) and rustc's linker
+        # the C compilers of pkgs.rust's stdenv and pkgsBuildHost's, nixpkgs' own (cc-rs
+        # takes HOST_CC when the target is the host): this stdenv's instead, whose
+        # wrapper has the build rule's -march and no-hardening hook (deps/libs/native).
+        rustEnv = {
+          inherit ((pkgs.callPackage "${pkgs.path}/pkgs/build-support/rust/lib" {
+            inherit stdenv;
+            pkgsBuildHost = pkgs.pkgsBuildHost // { inherit stdenv; };
+          })) envVars;
+        };
+        rustPlatform = (pkgs.makeRustPlatform {
           inherit (ntcpPkgs) rustc cargo;
           inherit stdenv;
-        };
+        }).overrideScope (_: prev: {
+          cargoBuildHook = prev.cargoBuildHook.override { rust = rustEnv; };
+          cargoCheckHook = prev.cargoCheckHook.override { rust = rustEnv; };
+        });
 
         # DPDK 26.03 from the ntcp input's nixpkgs recipe with ntcp's dpdk-mlx5
         # settings, built by stackbench's stdenv against stackbench's glibc and
