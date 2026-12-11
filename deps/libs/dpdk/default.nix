@@ -9,7 +9,9 @@
 }:
 let
   profilingOption = if profiling then "ON" else "OFF";
-  dpdk_configure_script = pkgs.stdenv.mkDerivation {
+  # A copy of a script, so no compiler: the hardening gate takes a derivation
+  # of ours whose stdenv has one for a compile of the build rule.
+  dpdk_configure_script = pkgs.stdenvNoCC.mkDerivation {
     pname = "dpdk-configure-script";
     version = "0.1.0";
     src = pkgs.lib.fileset.toSource {

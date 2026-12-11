@@ -16,6 +16,16 @@ stdenv.mkDerivation rec {
     pkg-config
   ];
 
+  # The build rule has hardening off (deps/libs/native's wrapper hook fails a compile
+  # with it): no -fstack-protector or _FORTIFY_SOURCE=2 of the library's or its
+  # perf tool's own.
+  postPatch = ''
+    substituteInPlace lib/Makefile \
+      --replace-fail "CFLAGS += -fstack-protector -D_FORTIFY_SOURCE=2" ""
+    substituteInPlace perf/Makefile \
+      --replace-fail "CFLAGS += -O3 -fPIE -fstack-protector -D_FORTIFY_SOURCE=2" "CFLAGS += -O3 -fPIE"
+  '';
+
   makeFlags = [
     "NOLDCONFIG=y"
     "PREFIX=$(out)"

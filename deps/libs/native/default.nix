@@ -21,18 +21,26 @@
   # compile commands, and a setup hook of the stdenv sets dontStrip after the
   # derivation's environment: a dontStrip attribute would lose to a layer's own
   # (jemalloc's and ntcp's DPDK set theirs in overrideAttrs).
+  # The build rule has compiler hardening off: every derivation of the stdenv
+  # has hardeningDisable "all" (an empty NIX_HARDENING_ENABLE: no wrapper
+  # hardening flags), and the wrapper's cc-wrapper-hook (no-hardening-cc-hook.sh)
+  # fails any compile whose command line still has one, a build system's own.
   stdenv = stdenv:
     let
       withCC = pkgs.overrideCC stdenv (stdenv.cc.override (old: {
         nixSupport = (old.nixSupport or { }) // {
           cc-cflags = (old.nixSupport.cc-cflags or [ ]) ++ [ "-march=${march}" ] ++ pkgs.lib.optional debugInfo "-g";
         };
+        extraBuildCommands = (old.extraBuildCommands or "") + ''
+          [ ! -e $out/nix-support/cc-wrapper-hook ] || { echo "the wrapper already has a cc-wrapper-hook" >&2; exit 1; }
+          cp ${./no-hardening-cc-hook.sh} $out/nix-support/cc-wrapper-hook
+        '';
       }));
       keepDebugInfo = pkgs.makeSetupHook { name = "keep-debug-info"; } (pkgs.writeText "keep-debug-info.sh" ''
         dontStrip=1
       '');
     in
-    pkgs.stdenvAdapters.addAttrsToDerivation { NIX_ENFORCE_NO_NATIVE = 0; }
+    pkgs.stdenvAdapters.addAttrsToDerivation { NIX_ENFORCE_NO_NATIVE = 0; hardeningDisable = [ "all" ]; }
       (if debugInfo then withCC.override (old: { extraNativeBuildInputs = old.extraNativeBuildInputs ++ [ keepDebugInfo ]; }) else withCC);
 
   # The RUSTFLAGS of every Cargo build: they reach the --target crates only (no
