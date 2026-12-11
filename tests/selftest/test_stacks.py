@@ -3,6 +3,7 @@ import hashlib
 import inspect
 import json
 import math
+import os
 import random
 from pathlib import Path
 import re
@@ -701,6 +702,13 @@ def residence(samples=0, lower=None, upper=None, deferral=None, supported=True, 
         counts={k: v for k, v in counts.items() if k != without}))
 
 
+# Owner 0's final shim "tx" in a status file of ntcp's r650-campaign2 pilot9k run 7eb31596.
+TX_7EB31596 = {
+    "accepted_per_burst": [0, 2485051, 633191, 198491, 80155, 37584, 18386, 8688, 7267, 0, 0, 1] + [0] * 21,
+    "burst_calls": 3468814, "completion_cleanup_calls": 0, "completion_descriptor_status_calls": 28301,
+    "empty_flushes": 12499773, "external": 6, "flush_attempts": 15968587, "packets_accepted": 5084725,
+    "packets_offered": 5084725, "partial_bursts": 0, "zero_bursts": 0, "zero_copy": True}
+
 RESIDENCE_SETTINGS = dict(tx_timestamp_phases=8, rx_timestamp_ranges=8, calibration_period_ns=100_000_000,
                           calibration_window=16, calibration_reads=3, emissions=1024)
 
@@ -1155,11 +1163,29 @@ class StatusFileTest(unittest.TestCase):
                          native.shim_counts(shim(epoll_waits=0), "o"))
 
     def test_a_dpdk_owners_tx_record_is_recorded_not_judged(self):
-        tx = dict(zero_copy=True, external=7)
+        tx = json.loads(json.dumps(TX_7EB31596))
         self.assertEqual(native.shim_counts(dict(shim(epoll_waits=0), tx=tx), "o"),
                          native.shim_counts(shim(epoll_waits=0), "o"))
-        for bad in (dict(zero_copy=1, external=7), dict(zero_copy=True, external=-1), dict(zero_copy=True)):
-            with self.subTest(tx=bad), self.assertRaisesRegex(stacks.StackError, "o: shim tx"):
+        self.assertEqual(tx, TX_7EB31596)
+        # the sums wrap as ntcp's u64 counts do
+        wrapped = dict(TX_7EB31596, burst_calls=0, accepted_per_burst=[0, 1 << 63, 1 << 63] + [0] * 30,
+                       packets_accepted=1 << 63, zero_bursts=0)
+        native.shim_counts(dict(shim(epoll_waits=0), tx=wrapped), "o")
+        bins = TX_7EB31596["accepted_per_burst"]
+        missing = {k: v for k, v in TX_7EB31596.items() if k != "flush_attempts"}
+        for bad, error in (
+                (missing, r"missing \['flush_attempts'\], unknown \[\]"),
+                (dict(TX_7EB31596, tx_spare=0), r"missing \[\], unknown \['tx_spare'\]"),
+                (dict(zero_copy=True, external=7), r"missing \['accepted_per_burst', .+\], unknown \[\]"),
+                ([], r"is not \['zero_copy'"),
+                (dict(TX_7EB31596, zero_copy=1), "is not zero_copy a bool"),
+                (dict(TX_7EB31596, external=-1), "is not zero_copy a bool"),
+                (dict(TX_7EB31596, partial_bursts=True), "is not zero_copy a bool"),
+                (dict(TX_7EB31596, accepted_per_burst=bins[:-1]), "is not zero_copy a bool"),
+                (dict(TX_7EB31596, burst_calls=TX_7EB31596["burst_calls"] + 1), "does not sum to burst_calls"),
+                (dict(TX_7EB31596, packets_accepted=TX_7EB31596["packets_accepted"] - 1), "weighted"),
+                (dict(TX_7EB31596, zero_bursts=1), "in bin 0")):
+            with self.subTest(tx=bad), self.assertRaisesRegex(stacks.StackError, "o: shim tx .*" + error):
                 native.shim_counts(dict(shim(epoll_waits=0), tx=bad), "o")
 
     def test_the_snapshot_is_judged_not_the_counters_at_stop(self):
@@ -1635,6 +1661,48 @@ class StatusFileTest(unittest.TestCase):
         on["tso"]["active"] = True
         self.assertEqual(native.status_problems(on, TOKEN),
                          ["ntcp owner 1: the port segments TCP but its queue does not offer it"])
+
+
+def emitted_tx(source):
+    """The keys stacks/ntcp/src/status.rs tx() emits and engine.rs's TX_BURST_BINS, read from the sources in
+    <source>."""
+    status, engine = ((source / name).read_text() for name in ("status.rs", "engine.rs"))
+    body = re.search(r"^pub fn tx\(tx: &crate::engine::TxExternal\) -> Value \{\n.*?json!\(\{\n(.*?)\n    \}\)\n\}",
+                     status, re.M | re.S)
+    bins = re.search(r"^pub const TX_BURST_BINS: usize = (\d+);$", engine, re.M)
+    assert body and bins, f"{source}: no tx() json! in status.rs or no TX_BURST_BINS in engine.rs"
+    lines = body[1].splitlines()
+    keys = [re.fullmatch(r' {8}"(\w+)": .+,', line) for line in lines]
+    assert all(keys), f"{source}: tx()'s json! has a line that names no key: {lines}"
+    return [key[1] for key in keys], int(bins[1])
+
+
+class ShimTxSourceTest(unittest.TestCase):
+    """native.NTCP_SHIM_TX and NTCP_TX_BURST_BINS are what the shim's sources emit: a key added, renamed or
+    dropped in stacks/ntcp/src/status.rs tx() fails here. The sources are tests.selftest's
+    STACKBENCH_NTCP_SRC, else the checkout's."""
+    SOURCE = Path(os.environ.get("STACKBENCH_NTCP_SRC") or Path(__file__).resolve().parents[2] / "stacks/ntcp/src")
+
+    def check(self, source):
+        keys, bins = emitted_tx(source)
+        self.assertEqual(len(keys), len(set(keys)), keys)
+        self.assertEqual(set(keys), set(native.NTCP_SHIM_TX))
+        self.assertEqual(bins, native.NTCP_TX_BURST_BINS)
+
+    def test_the_validator_names_every_key_tx_emits(self):
+        self.check(self.SOURCE)
+        self.assertEqual(set(TX_7EB31596), set(native.NTCP_SHIM_TX))
+
+    def test_a_key_added_to_tx_fails_the_check(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            (scratch / "engine.rs").write_text((self.SOURCE / "engine.rs").read_text())
+            status = (self.SOURCE / "status.rs").read_text()
+            marker = '        "zero_copy": tx.zero_copy,\n'
+            self.assertEqual(status.count(marker), 1)
+            (scratch / "status.rs").write_text(status.replace(marker, marker + '        "tx_spare": 0,\n'))
+            with self.assertRaisesRegex(AssertionError, "'tx_spare'"):
+                self.check(scratch)
 
 
 class DaemonReadinessTest(unittest.TestCase):

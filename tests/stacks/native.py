@@ -1216,6 +1216,15 @@ def flow_owner(status):
         toeplitz(key, ipv4_ports(remote, local, remote_port, local_port)) & (len(table) - 1)]
 
 
+# A DPDK owner's shim "tx", every key stacks/ntcp/src/status.rs tx() emits: counts, but "zero_copy" (a bool) and
+# "accepted_per_burst" (NTCP_TX_BURST_BINS counts, stacks/ntcp/src/engine.rs TX_BURST_BINS). The selftest reads
+# both from those sources (test_stacks.ShimTxSourceTest), so a key added, renamed or dropped there fails it.
+NTCP_SHIM_TX = ("zero_copy", "external", "flush_attempts", "empty_flushes", "burst_calls", "packets_offered",
+                "packets_accepted", "accepted_per_burst", "partial_bursts", "zero_bursts", "completion_cleanup_calls",
+                "completion_descriptor_status_calls")
+NTCP_TX_BURST_BINS = 33
+
+
 def shim_counts(shim, whose):
     """<shim>, the shim counts of an owner (<whose>, for errors) in a status, checked: dict(<each of
     NTCP_SHIM_COUNTS>, events_per_wait={<each bucket of NTCP_EVENT_BUCKETS>: count},
@@ -1224,16 +1233,33 @@ def shim_counts(shim, whose):
     the clock for its tick), polls_empty at most drives_service and
     the received buckets' "0", which they sum to at most drives_service. They are recorded, never judged."""
     # The residence diagnostic's record beside them is residence_record()'s, the connections
-    # shim_connections()'. A DPDK owner's "tx" is its queue's {"zero_copy": bool, "external": packets sent by
-    # extbuf} (stacks/ntcp/src/status.rs), recorded, never judged.
+    # shim_connections()'. A DPDK owner's "tx" is its queue's TX (NTCP_SHIM_TX, stacks/ntcp/src/status.rs tx()),
+    # checked for its keys, its types and the sums status.rs names (its bins sum to burst_calls, and n times each
+    # to packets_accepted, both wrapping as ntcp's u64 counts do; bin 0 is zero_bursts), recorded, never judged.
     histograms = NTCP_SHIM_HISTOGRAMS
     require(isinstance(shim, dict)
             and set(shim) - {"residence", "connections", "tx"} == {*NTCP_SHIM_COUNTS, *histograms},
             f"{whose}: shim counts {shim!r} are not {[*NTCP_SHIM_COUNTS, *histograms]}")
-    tx = shim.get("tx", {"zero_copy": False, "external": 0})
-    require(isinstance(tx, dict) and set(tx) == {"zero_copy", "external"} and isinstance(tx["zero_copy"], bool)
-            and isinstance(tx["external"], int) and not isinstance(tx["external"], bool) and tx["external"] >= 0,
-            f"{whose}: shim tx {tx!r} is not {{'zero_copy': bool, 'external': a non-negative integer}}")
+    if "tx" in shim:
+        tx = shim["tx"]
+        keys = set(tx) if isinstance(tx, dict) else set()
+        require(isinstance(tx, dict) and keys == set(NTCP_SHIM_TX),
+                f"{whose}: shim tx {tx!r} is not {list(NTCP_SHIM_TX)}: missing "
+                f"{sorted(set(NTCP_SHIM_TX) - keys)}, unknown {sorted(keys - set(NTCP_SHIM_TX))}")
+        count = lambda n: isinstance(n, int) and not isinstance(n, bool) and n >= 0
+        bins = tx["accepted_per_burst"]
+        require(isinstance(tx["zero_copy"], bool) and isinstance(bins, list) and len(bins) == NTCP_TX_BURST_BINS
+                and all(count(n) for n in bins)
+                and all(count(tx[k]) for k in NTCP_SHIM_TX if k not in ("zero_copy", "accepted_per_burst")),
+                f"{whose}: shim tx {tx!r} is not zero_copy a bool, accepted_per_burst {NTCP_TX_BURST_BINS} "
+                f"non-negative integers and the rest non-negative integers")
+        wrap = 1 << 64
+        require(sum(bins) % wrap == tx["burst_calls"]
+                and sum(n * c for n, c in enumerate(bins)) % wrap == tx["packets_accepted"]
+                and bins[0] == tx["zero_bursts"],
+                f"{whose}: shim tx accepted_per_burst {bins} does not sum to burst_calls {tx['burst_calls']}, "
+                f"weighted to packets_accepted {tx['packets_accepted']}, or hold zero_bursts {tx['zero_bursts']} "
+                f"in bin 0")
     for name, buckets in histograms.items():
         require(isinstance(shim[name], dict) and set(shim[name]) == set(buckets),
                 f"{whose}: {name} {shim[name]!r} has not the buckets {list(buckets)}")

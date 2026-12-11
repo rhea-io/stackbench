@@ -50,6 +50,11 @@ pkgs.runCommand "stackbench-tests-selftest"
   STACKBENCH_PROFILE_TOOLS = profileTools;
   # the latency-breakdown tracer tools, for offline ctrl/join selftests
   STACKBENCH_TRACE_TOOLS = traceTools;
+  # the ntcp shim's sources that emit a DPDK owner's shim "tx", for test_stacks' ShimTxSourceTest
+  STACKBENCH_NTCP_SRC = lib.fileset.toSource {
+    root = ../../stacks/ntcp/src;
+    fileset = lib.fileset.unions [ ../../stacks/ntcp/src/status.rs ../../stacks/ntcp/src/engine.rs ];
+  };
   pluginSelftests = lib.concatStringsSep " " (lib.mapAttrsToList (_: p: toString (p.selftest or "")) plugins);
 } ''
   ${lib.concatStrings (lib.mapAttrsToList kernelCheck kernelPackages)}
