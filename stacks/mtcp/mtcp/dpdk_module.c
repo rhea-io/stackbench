@@ -131,7 +131,7 @@ static struct rte_eth_conf port_conf = {
 #if RTE_VERSION < RTE_VERSION_NUM(21, 11, 0, 0)
 					 DEV_RX_OFFLOAD_CHECKSUM
 #else
-					 RTE_ETH_RX_OFFLOAD_CHECKSUM | RTE_ETH_RX_OFFLOAD_RSS_HASH
+					 RTE_ETH_RX_OFFLOAD_CHECKSUM
 #endif
 #ifdef ENABLELRO
 					 | DEV_RX_OFFLOAD_TCP_LRO
