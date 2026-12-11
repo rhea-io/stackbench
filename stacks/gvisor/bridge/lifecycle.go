@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -16,20 +17,51 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-func configure(s *stack.Stack, link stack.LinkEndpoint, prefix netip.Prefix, gateway netip.Addr) int {
-	if e := s.CreateNIC(1, link); e != nil {
-		return errno(e)
+// txQDisc is the NIC's queueing discipline. Like netstack's default for a NIC
+// created without one (delegatingQueueingDiscipline, stack/nic.go:136-148), it
+// writes each packet to link on the sending goroutine and returns link's error.
+// It also counts the failed writes, with EAGAIN and with any other error: fdbased
+// returns EAGAIN from sendmmsg as ErrWouldBlock (endpoint.go:693-696,
+// rawfile/errors.go:50-51), which netstack counts nowhere by kind. Each write
+// holds one packet, so each failed write is one packet lost.
+type txQDisc struct {
+	link                stack.LinkWriter
+	eagain, otherErrors atomic.Uint64
+}
+
+func (*txQDisc) Close() {}
+
+func (q *txQDisc) WritePacket(pkt *stack.PacketBuffer) tcpip.Error {
+	var pkts stack.PacketBufferList
+	pkts.PushBack(pkt)
+	_, err := q.link.WritePackets(pkts)
+	if err != nil {
+		if _, ok := err.(*tcpip.ErrWouldBlock); ok {
+			q.eagain.Add(1)
+		} else {
+			q.otherErrors.Add(1)
+		}
+	}
+	return err
+}
+
+// configure creates the NIC on link and gives it its address and routes.
+func configure(s *stack.Stack, link stack.LinkEndpoint, prefix netip.Prefix, gateway netip.Addr) (*txQDisc, int) {
+	tx := &txQDisc{link: link}
+	// runsc wraps its link in sniffer and packetsocket endpoints (runsc/boot/network.go:322-336): not copied; no reason recorded.
+	if e := s.CreateNICWithOptions(1, link, stack.NICOptions{QDisc: tx}); e != nil {
+		return nil, errno(e)
 	}
 	addr := tcpip.AddrFrom4(prefix.Addr().As4())
 	if e := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: header.IPv4ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: addr, PrefixLen: prefix.Bits()}}, stack.AddressProperties{}); e != nil {
-		return errno(e)
+		return nil, errno(e)
 	}
 	routes := []tcpip.Route{{Destination: (tcpip.AddressWithPrefix{Address: addr, PrefixLen: prefix.Bits()}).Subnet(), NIC: 1}}
 	if gateway.IsValid() {
 		routes = append(routes, tcpip.Route{Destination: header.IPv4EmptySubnet, Gateway: tcpip.AddrFrom4(gateway.As4()), NIC: 1})
 	}
 	s.SetRouteTable(routes)
-	return 0
+	return tx, 0
 }
 
 func aggregationOffloadError(value, mask uint32) int {
@@ -162,6 +194,7 @@ func initDevice(device, address, gateway string) int {
 		return n
 	}
 	protocol := int((uint16(unix.ETH_P_ALL)<<8)&0xff00 | uint16(unix.ETH_P_ALL)>>8)
+	// runsc opens it with protocol 0 and binds ETH_P_ALL ("to avoid slow bind()"): not copied; no reason recorded.
 	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, protocol)
 	if err != nil {
 		return -int(err.(syscall.Errno))
@@ -184,7 +217,8 @@ func initDevice(device, address, gateway string) int {
 	if n != 0 {
 		return fail(n)
 	}
-	if n := configure(s, link, prefix, gw); n != 0 {
+	tx, n := configure(s, link, prefix, gw)
+	if n != 0 {
 		s.Close()
 		link.Attach(nil)
 		s.Wait()
@@ -194,6 +228,7 @@ func initDevice(device, address, gateway string) int {
 	registry.sockets = make(map[int]*socket)
 	registry.pollers = make(map[int]*poller)
 	registry.link = link
+	registry.tx = tx
 	registry.rawFD = fd
 	return 0
 }
@@ -214,9 +249,10 @@ var packetStatistics = func(fd int) (*unix.TpacketStats, error) {
 	return unix.GetsockoptTpacketStats(fd, unix.SOL_PACKET, unix.PACKET_STATISTICS)
 }
 
-// reportDrops prints one line with the frames the packet socket dropped and
-// what the netstack dropped and received, without failing teardown.
-func reportDrops(s *stack.Stack, fd int) {
+// reportDrops prints one line with the frames the packet socket dropped, what
+// the netstack dropped and received, and the link writes that failed, without
+// failing teardown.
+func reportDrops(s *stack.Stack, fd int, tx *txQDisc) {
 	packet := ""
 	if st, err := packetStatistics(fd); err != nil {
 		packet = fmt.Sprintf("tp_error=%q", err.Error())
@@ -224,8 +260,13 @@ func reportDrops(s *stack.Stack, fd int) {
 		packet = fmt.Sprintf("tp_packets=%d tp_drops=%d", st.Packets, st.Drops)
 	}
 	stats := s.Stats()
-	fmt.Fprintf(os.Stderr, "gvisor: drops packet_socket %s netstack_dropped=%d tcp_valid_segments_rx=%d tcp_segments_sent=%d\n",
-		packet, stats.DroppedPackets.Value(), stats.TCP.ValidSegmentsReceived.Value(), stats.TCP.SegmentsSent.Value())
+	// The NIC counts a write that failed with ErrNoBufferSpace (stack/nic.go:
+	// 399-403), which fdbased returns for ENOBUFS (rawfile/errors.go:72-73); that
+	// write is also in tx_write_errors.
+	nic := s.NICInfo()[1].Stats
+	fmt.Fprintf(os.Stderr, "gvisor: drops packet_socket %s netstack_dropped=%d tcp_valid_segments_rx=%d tcp_segments_sent=%d nic_tx_no_buffer_space=%d tx_write_eagain=%d tx_write_errors=%d\n",
+		packet, stats.DroppedPackets.Value(), stats.TCP.ValidSegmentsReceived.Value(), stats.TCP.SegmentsSent.Value(),
+		nic.TxPacketsDroppedNoBufferSpace.Value(), tx.eagain.Load(), tx.otherErrors.Load())
 }
 
 func fini() int {
@@ -237,6 +278,7 @@ func fini() int {
 	registry.stopping = true
 	s := registry.s
 	link := registry.link
+	tx := registry.tx
 	rawFD := registry.rawFD
 	sockets := registry.sockets
 	pollers := registry.pollers
@@ -252,7 +294,7 @@ func fini() int {
 	for _, so := range sockets {
 		so.ep.Close()
 	}
-	reportDrops(s, rawFD)
+	reportDrops(s, rawFD, tx)
 	stopStack(s, link)
 	registry.Lock()
 	if registry.rawFD >= 0 {
@@ -261,6 +303,7 @@ func fini() int {
 	}
 	registry.s = nil
 	registry.link = nil
+	registry.tx = nil
 	registry.stopping = false
 	registry.Unlock()
 	return 0

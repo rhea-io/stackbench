@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"reflect"
 	"regexp"
 	"runtime/pprof"
 	"sync"
@@ -12,9 +13,12 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 // synFrame is a TCP SYN from 10.0.0.2 to a closed port of 10.0.0.1, which the
@@ -49,17 +53,24 @@ func setupFDLink(t *testing.T, mac net.HardwareAddr) int {
 	if n != 0 {
 		t.Fatal(n)
 	}
-	if n := configure(s, link, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{}); n != 0 {
+	tx, n := configure(s, link, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{})
+	if n != 0 {
 		t.Fatal(n)
 	}
+	register(s, link, tx, fds[0])
+	return fds[1]
+}
+
+// register makes s on link the bridge's stack, as initDevice does.
+func register(s *stack.Stack, link stack.LinkEndpoint, tx *txQDisc, fd int) {
 	registry.Lock()
 	registry.s = s
 	registry.sockets = make(map[int]*socket)
 	registry.pollers = make(map[int]*poller)
 	registry.link = link
-	registry.rawFD = fds[0]
+	registry.tx = tx
+	registry.rawFD = fd
 	registry.Unlock()
-	return fds[1]
 }
 
 // fini must stop the link while frames keep arriving, without the caller first
@@ -168,7 +179,7 @@ func TestFiniReportsDrops(t *testing.T) {
 	if len(readFD) != 1 || readFD[0] != rawFD {
 		t.Fatalf("PACKET_STATISTICS read on %v, want once on %d", readFD, rawFD)
 	}
-	want := "gvisor: drops packet_socket tp_packets=7 tp_drops=3 netstack_dropped=5 tcp_valid_segments_rx=11 tcp_segments_sent=13\n"
+	want := "gvisor: drops packet_socket tp_packets=7 tp_drops=3 netstack_dropped=5 tcp_valid_segments_rx=11 tcp_segments_sent=13 nic_tx_no_buffer_space=0 tx_write_eagain=0 tx_write_errors=0\n"
 	if got != want {
 		t.Fatalf("stderr %q, want %q", got, want)
 	}
@@ -184,7 +195,7 @@ func TestFiniReportsPacketStatisticsError(t *testing.T) {
 	if n != 0 {
 		t.Fatal(n)
 	}
-	line := regexp.MustCompile(`^gvisor: drops packet_socket tp_error="[^"]+" netstack_dropped=[0-9]+ tcp_valid_segments_rx=[0-9]+ tcp_segments_sent=[0-9]+\n$`)
+	line := regexp.MustCompile(`^gvisor: drops packet_socket tp_error="[^"]+" netstack_dropped=[0-9]+ tcp_valid_segments_rx=[0-9]+ tcp_segments_sent=[0-9]+ nic_tx_no_buffer_space=0 tx_write_eagain=0 tx_write_errors=0\n$`)
 	if !line.MatchString(got) {
 		t.Fatalf("stderr %q", got)
 	}
@@ -192,5 +203,117 @@ func TestFiniReportsPacketStatisticsError(t *testing.T) {
 	defer registry.Unlock()
 	if registry.s != nil || registry.rawFD != -1 {
 		t.Fatal("fini left the stack registered")
+	}
+}
+
+// sendIPv4 has the registered stack send one bare IPv4 header to a fixed MAC.
+func sendIPv4(s *stack.Stack) tcpip.Error {
+	return s.WritePacketToRemote(1, "\x02\x00\x00\x00\x00\x02", header.IPv4ProtocolNumber, buffer.MakeWithData(make([]byte, header.IPv4MinimumSize)))
+}
+
+// sendFailing sends k packets and checks that the link failed each with want's
+// error type, which the NIC returns to the sender.
+func sendFailing(t *testing.T, s *stack.Stack, k int, want tcpip.Error) {
+	t.Helper()
+	for i := 0; i < k; i++ {
+		if err := sendIPv4(s); reflect.TypeOf(err) != reflect.TypeOf(want) {
+			t.Fatalf("packet %d: %v, want %T", i, err, want)
+		}
+	}
+}
+
+// finiTXFields runs fini with PACKET_STATISTICS stubbed and returns the TX
+// fields of its drops line.
+func finiTXFields(t *testing.T) string {
+	t.Helper()
+	read := packetStatistics
+	defer func() { packetStatistics = read }()
+	packetStatistics = func(int) (*unix.TpacketStats, error) { return &unix.TpacketStats{}, nil }
+	var n int
+	got := captureStderr(t, func() { n = fini() })
+	if n != 0 {
+		t.Fatal(n)
+	}
+	m := regexp.MustCompile(`^gvisor: drops packet_socket tp_packets=0 tp_drops=0 netstack_dropped=[0-9]+ tcp_valid_segments_rx=[0-9]+ tcp_segments_sent=[0-9]+ (.*)\n$`).FindStringSubmatch(got)
+	if m == nil {
+		t.Fatalf("stderr %q", got)
+	}
+	return m[1]
+}
+
+// noBufferSpaceLink is a link whose every write fails with ErrNoBufferSpace,
+// as fdbased reports ENOBUFS from the packet socket.
+type noBufferSpaceLink struct {
+	*channel.Endpoint
+}
+
+func (noBufferSpaceLink) WritePackets(stack.PacketBufferList) (int, tcpip.Error) {
+	return 0, &tcpip.ErrNoBufferSpace{}
+}
+
+// fini prints the NIC's TxPacketsDroppedNoBufferSpace, which counts the link's
+// ErrNoBufferSpace writes; they are also failed writes of another kind than
+// EAGAIN.
+func TestFiniReportsNICNoBufferSpace(t *testing.T) {
+	link := noBufferSpaceLink{channel.New(0, 1500, "")}
+	s, n := newStack()
+	if n != 0 {
+		t.Fatal(n)
+	}
+	tx, n := configure(s, link, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{})
+	if n != 0 {
+		t.Fatal(n)
+	}
+	register(s, link, tx, -1)
+	sendFailing(t, s, 3, &tcpip.ErrNoBufferSpace{})
+	if got, want := finiTXFields(t), "nic_tx_no_buffer_space=3 tx_write_eagain=0 tx_write_errors=3"; got != want {
+		t.Fatalf("TX fields %q, want %q", got, want)
+	}
+}
+
+// fillSocket writes to fd, a nonblocking socketpair end whose peer doesn't
+// read, until a write fails with EAGAIN.
+func fillSocket(t *testing.T, fd int) {
+	t.Helper()
+	frame := make([]byte, 64)
+	for i := 0; i < 1<<20; i++ {
+		if _, err := unix.Write(fd, frame); err == unix.EAGAIN {
+			return
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("the socket never filled")
+}
+
+// fini prints the link writes that failed with EAGAIN: the link's socketpair
+// end is full, so each sendmmsg returns EAGAIN.
+func TestFiniReportsLinkWriteEAGAIN(t *testing.T) {
+	peer := setupFDLink(t, net.HardwareAddr{2, 0, 0, 0, 0, 1})
+	defer unix.Close(peer)
+	registry.Lock()
+	s, fd := registry.s, registry.rawFD
+	registry.Unlock()
+	fillSocket(t, fd)
+	sendFailing(t, s, 3, &tcpip.ErrWouldBlock{})
+	if got, want := finiTXFields(t), "nic_tx_no_buffer_space=0 tx_write_eagain=3 tx_write_errors=0"; got != want {
+		t.Fatalf("TX fields %q, want %q", got, want)
+	}
+}
+
+// fini prints the link writes that failed with another error than EAGAIN: the
+// link's socketpair end is shut down for writing, so sendmmsg returns EPIPE.
+func TestFiniReportsLinkWriteErrors(t *testing.T) {
+	peer := setupFDLink(t, net.HardwareAddr{2, 0, 0, 0, 0, 1})
+	defer unix.Close(peer)
+	registry.Lock()
+	s, fd := registry.s, registry.rawFD
+	registry.Unlock()
+	if err := unix.Shutdown(fd, unix.SHUT_WR); err != nil {
+		t.Fatal(err)
+	}
+	sendFailing(t, s, 2, &tcpip.ErrClosedForSend{})
+	if got, want := finiTXFields(t), "nic_tx_no_buffer_space=0 tx_write_eagain=0 tx_write_errors=2"; got != want {
+		t.Fatalf("TX fields %q, want %q", got, want)
 	}
 }

@@ -22,7 +22,8 @@ func setup(t *testing.T) {
 		t.Fatal(n)
 	}
 	link := loopback.New()
-	if n := configure(s, link, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{}); n != 0 {
+	tx, n := configure(s, link, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{})
+	if n != 0 {
 		t.Fatal(n)
 	}
 	registry.Lock()
@@ -35,6 +36,7 @@ func setup(t *testing.T) {
 	registry.sockets = make(map[int]*socket)
 	registry.pollers = make(map[int]*poller)
 	registry.link = link
+	registry.tx = tx
 	registry.rawFD = -1
 	registry.Unlock()
 	t.Cleanup(func() {
