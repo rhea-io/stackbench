@@ -120,8 +120,7 @@ static struct rte_eth_conf port_conf = {
 #elseif RTE_VERSION < RTE_VERSION_NUM(21, 11, 0, 0)
 		.max_rx_pkt_len = 	RTE_ETHER_MAX_LEN,
 #else
-		// .mtu = RTE_ETHER_MAX_LEN,
-		.mtu = RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN + 9000,
+		/* .mtu is CONFIG.mtu, set per port in dpdk_load_module() */
 #endif
 #if RTE_VERSION > RTE_VERSION_NUM(17, 8, 0, 0)
 		.offloads	=	(
@@ -878,6 +877,37 @@ dpdk_load_module(void)
 			conf.rx_adv_conf.rss_conf.rss_hf &= dev_info[portid].flow_type_rss_offloads;
 			conf.rxmode.offloads &= dev_info[portid].rx_offload_capa;
 			conf.txmode.offloads &= dev_info[portid].tx_offload_capa;
+#endif
+#if RTE_VERSION >= RTE_VERSION_NUM(21, 11, 0, 0)
+			/*
+			 * rxmode.mtu is the L3 MTU, not the frame length: the port's
+			 * largest frame is mtu plus the PMD's L2 overhead, which is
+			 * max_rx_pktlen - max_mtu where the PMD sets max_mtu, else
+			 * RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN = 18 (mlx5 sets none).
+			 * See DPDK v25.07 lib/ethdev/rte_ethdev.h:430 and rte_ethdev.c
+			 * eth_dev_get_overhead_len (:1268-1277), eth_dev_validate_mtu
+			 * (:1300-1311) and rte_eth_dev_configure (:1464-1471). So mtu
+			 * 1500 gives upstream's 1518-byte frames (RTE_ETHER_MAX_LEN)
+			 * and 9000 gives 9018. Refuse a frame the mbufs can't hold.
+			 */
+			{
+				uint32_t overhead, frame, room;
+
+				if (dev_info[portid].max_mtu != UINT16_MAX &&
+				    dev_info[portid].max_rx_pktlen > dev_info[portid].max_mtu)
+					overhead = dev_info[portid].max_rx_pktlen - dev_info[portid].max_mtu;
+				else
+					overhead = RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN;
+				room = rte_pktmbuf_data_room_size(pktmbuf_pool[0]) - RTE_PKTMBUF_HEADROOM;
+				if (CONFIG.mtu <= 0)
+					rte_exit(EXIT_FAILURE, "mtu %d is not a positive MTU\n", CONFIG.mtu);
+				frame = (uint32_t)CONFIG.mtu + overhead;
+				if (frame > room)
+					rte_exit(EXIT_FAILURE, "mtu %d needs %u-byte frames on port %u, "
+						 "but the mbufs hold %u bytes of frame data\n",
+						 CONFIG.mtu, frame, (unsigned) portid, room);
+				conf.rxmode.mtu = CONFIG.mtu;
+			}
 #endif
 			/* init port */
 			printf("Initializing port %u, with driver %s...", (unsigned) portid, dev_info[portid].driver_name);
