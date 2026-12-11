@@ -127,6 +127,12 @@ let
           patchShebangs scripts/
           substituteInPlace pkg/CMakeLists.txt \
             --replace-fail /etc/os-release ${osRelease}
+          # The build rule's CPU (libs.native) for the baseline: the wrapper's trailing
+          # -march overrides cpu.cmake's -march=corei7, but not its -mtune=corei7-avx.
+          # The multiarch variants keep their own flags (VPP picks one at runtime).
+          substituteInPlace cmake/cpu.cmake \
+            --replace-fail 'set(VPP_DEFAULT_MARCH_FLAGS -march=corei7 -mtune=corei7-avx)' \
+              'set(VPP_DEFAULT_MARCH_FLAGS -march=${libs.native.march} -mtune=${libs.native.march})'
         '';
         preConfigure = ''
           echo "${finalAttrs.version}-nixos" > scripts/.version
