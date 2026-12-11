@@ -9,6 +9,7 @@
 use ntcp_mux::*;
 use std::ffi::CString;
 use std::net::Ipv4Addr;
+use std::num::NonZeroUsize;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Barrier, Mutex};
 use std::time::{Duration, Instant};
@@ -31,6 +32,13 @@ fn init(name: &str, text: &str) -> i32 {
     ntcp_mux_init(config_file(name, text).as_ptr())
 }
 
+/// `init` with the owners' buffer memory sized from `memory` bytes, a
+/// test's small cap that no configuration names (ntcp_mux_init_sized).
+fn init_sized(name: &str, text: &str, memory: usize) -> i32 {
+    let memory = NonZeroUsize::new(memory).unwrap();
+    ntcp_mux_init_sized(config_file(name, text).as_ptr(), memory)
+}
+
 /// Tears the stack down even after a failed test, for the next one.
 struct Stack;
 
@@ -50,8 +58,24 @@ fn pair(name: &str, zero: impl FnOnce() + Send, one: impl FnOnce() + Send) {
 
 /// `pair` with the loopback-pair configuration `text`.
 fn pair_config(name: &str, text: &str, zero: impl FnOnce() + Send, one: impl FnOnce() + Send) {
+    pair_sized(name, text, None, zero, one);
+}
+
+/// `pair_config` with the owners' buffer memory sized from `memory` bytes
+/// (init_sized), None: ntcp's default.
+fn pair_sized(
+    name: &str,
+    text: &str,
+    memory: Option<usize>,
+    zero: impl FnOnce() + Send,
+    one: impl FnOnce() + Send,
+) {
     let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    assert_eq!(init(name, text), 0);
+    let started = match memory {
+        Some(memory) => init_sized(name, text, memory),
+        None => init(name, text),
+    };
+    assert_eq!(started, 0);
     let _stack = Stack;
     assert_eq!(ntcp_mux_owner_count(), 2);
     // Neither owner drops its end of the link while the other still uses it.
@@ -681,13 +705,10 @@ fn a_malformed_configuration_is_einval() {
             "lcores",
             &LOOPBACK.replace("\"mtu\"", "\"lcores\": \"every\", \"mtu\""),
         ),
+        // The buffer memory is ntcp's: an unknown key.
         (
-            "memory-zero",
-            &LOOPBACK.replace("\"mtu\"", "\"memory_bytes\": 0, \"mtu\""),
-        ),
-        (
-            "memory-text",
-            &LOOPBACK.replace("\"mtu\"", "\"memory_bytes\": \"1G\", \"mtu\""),
+            "memory",
+            &LOOPBACK.replace("\"mtu\"", "\"memory_bytes\": 16777216, \"mtu\""),
         ),
         // The loopback link starts no EAL.
         (
@@ -701,6 +722,11 @@ fn a_malformed_configuration_is_einval() {
         assert_eq!(init(name, text), -libc::EINVAL, "{name}");
         assert_eq!(ntcp_mux_owner_count(), 0);
     }
+    // A test's cap sizes the loopback link alone, never a port.
+    let dpdk = r#"{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1",
+        "owners": 1, "prefix_len": 24, "mtu": 1500, "max_connections": 8}"#;
+    assert_eq!(init_sized("memory-dpdk", dpdk, 16 << 20), -libc::EINVAL);
+    assert_eq!(ntcp_mux_owner_count(), 0);
     let missing = CString::new("/nonexistent/ntcp-mux.json").unwrap();
     assert_eq!(ntcp_mux_init(missing.as_ptr()), -libc::ENOENT);
     assert_eq!(ntcp_mux_init(std::ptr::null()), -libc::EFAULT);
@@ -723,13 +749,11 @@ fn an_owner_whose_memory_share_is_below_its_floor_does_not_start() {
     // ICMP slots of 160 B: 1,696 n + 11,776. The cap opens 256 connections
     // (445,952 B) and not 1024 (1,748,480 B).
     let start = |connections: usize| {
-        let text = LOOPBACK
-            .replace(
-                "\"max_connections\": 8",
-                &format!("\"max_connections\": {connections}"),
-            )
-            .replace("\"mtu\"", "\"memory_bytes\": 1, \"mtu\"");
-        assert_eq!(init("memory-floor", &text), 0);
+        let text = LOOPBACK.replace(
+            "\"max_connections\": 8",
+            &format!("\"max_connections\": {connections}"),
+        );
+        assert_eq!(init_sized("memory-floor", &text, 1), 0);
         let _stack = Stack;
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -771,18 +795,16 @@ fn a_small_memory_share_gives_pressure_and_throttled_writes_never_enomem() {
         )
         .replace(
             "\"mtu\"",
-            &format!(
-                "\"memory_bytes\": {MEMORY}, \"status\": \"{}\", \"mtu\"",
-                path.display()
-            ),
+            &format!("\"status\": \"{}\", \"mtu\"", path.display()),
         );
     // The stream of the connection from local port `port`.
     let seed = |port: u16| (port % 251) as u8;
     let (ready_tx, ready_rx) = channel();
     let (done_tx, done_rx) = channel();
-    pair_config(
+    pair_sized(
         "memory",
         &text,
+        Some(MEMORY),
         move || {
             ready_rx.recv().unwrap();
             let fds: Vec<i32> = (0..CONNECTIONS)
@@ -880,7 +902,7 @@ fn a_small_memory_share_gives_pressure_and_throttled_writes_never_enomem() {
     let end = status(&path);
     assert_eq!(
         (end["memory_bytes"].as_u64(), &end["memory_source"]),
-        (Some(MEMORY as u64), &serde_json::json!("config"))
+        (Some(MEMORY as u64), &serde_json::json!("test"))
     );
     let (low, pressure, max) = ntcp_native::NetworkConfig::memory_cap_for(MEMORY);
     assert_eq!(
@@ -990,11 +1012,8 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
     const ROOM: usize = MAX_CONNECTIONS - ONE - SPARE;
     let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let path = status_path("leave");
-    let text = shared(2, MAX_CONNECTIONS, &path).replace(
-        "\"max_connections\"",
-        &format!("\"memory_bytes\": {MEMORY}, \"max_connections\""),
-    );
-    assert_eq!(init("leave", &text), 0);
+    let text = shared(2, MAX_CONNECTIONS, &path);
+    assert_eq!(init_sized("leave", &text, MEMORY), 0);
     let _stack = Stack;
     assert_eq!(ntcp_mux_owner_count(), 3);
     let file = path.as_path();
@@ -3635,8 +3654,8 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
     assert_eq!(end["timer_wheel"]["coverage_ns"], 63u64 << 46);
     let members = end["members"].as_array().unwrap();
     assert_eq!(members.len(), OWNERS + 1);
-    // No "memory_bytes": each owner keeps ntcp's default thresholds, the
-    // group summing them.
+    // No test's cap: each owner keeps ntcp's default thresholds, the group
+    // summing them.
     assert_eq!(
         (&end["memory_bytes"], &end["memory_source"]),
         (&serde_json::Value::Null, &serde_json::json!("ntcp"))
@@ -5343,16 +5362,16 @@ fn a_receive_size_past_the_budget_is_taken_and_no_refusal() {
     let text = LOOPBACK.replace(
         "\"mtu\"",
         &format!(
-            "\"memory_bytes\": 16777216, \"rmem_max\": 67108864, \"wmem_max\": 67108864, \
-             \"status\": \"{}\", \"mtu\"",
+            "\"rmem_max\": 67108864, \"wmem_max\": 67108864, \"status\": \"{}\", \"mtu\"",
             path.display()
         ),
     );
     let (ready_tx, ready_rx) = channel();
     let (done_tx, done_rx) = channel();
-    pair_config(
+    pair_sized(
         "buffer-enomem",
         &text,
+        Some(16 << 20),
         move || {
             let fd = dial(7201, &ready_rx);
             let rcv = libc::SO_RCVBUF;

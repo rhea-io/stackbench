@@ -6,14 +6,14 @@
 //!  "housekeeping_cpus": [16],
 //!  "max_connections": 1024, "eal_args": [], "status": "/run/ntcp-status.json",
 //!  "lcores": "main" | "owners",
-//!  "memory_bytes": 25769803776, "rmem_max": 212992, "wmem_max": 212992,
+//!  "rmem_max": 212992, "wmem_max": 212992,
 //!  "mbufs_per_queue": 16383, "residence": false, "autocorking": true}
 //!
 //! "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
 //! required, "pci" for (and only for) dpdk, "peer"
 //! for (and only for) loopback-pair; "devargs", "gateway", "cpus",
 //! "housekeeping_cpus", "eal_args", "status", "lcores", "rmem_max", "wmem_max", "mbufs_per_queue",
-//! "residence", "autocorking" and "memory_bytes" are optional. "residence" (default
+//! "residence" and "autocorking" are optional. "residence" (default
 //! false), a diagnostic of a build with the "dpdk" feature, has every owner
 //! record how long each request stays in it (residence.rs).
 //! The owners share "address": its TCP flows are divided among them by
@@ -40,10 +40,9 @@
 //! "" for none, as a PMD other than mlx5 (i40e, ixgbe) takes. No entry of
 //! "eal_args" may pick devices (-a, -b, --vdev, ...): EAL probes the "pci"
 //! device alone.
-//! "memory_bytes", if given, is the memory the stack may use for TCP
-//! buffers, as the free buffer pages Linux's tcp_init_mem sizes tcp_mem
-//! from (lib.rs GroupMemory), a positive byte count: a test's small cap.
-//! Without it the owners keep ntcp's default buffer memory.
+//! The owners keep ntcp's default buffer memory (lib.rs GroupMemory): a
+//! configuration naming "memory_bytes" is refused as an unknown key (a
+//! test's small cap is ntcp_mux_init_sized's, never the configuration's).
 //! "rmem_max" and "wmem_max", both or neither, are the net.core.rmem_max
 //! and wmem_max that SO_RCVBUF and SO_SNDBUF requests are clamped to
 //! (owner.rs SocketBuffers), 1 to INT_MAX as the sysctls; without them
@@ -116,9 +115,6 @@ pub struct Config {
     /// Where the shim keeps its status file (crate::status).
     pub status: Option<PathBuf>,
     pub lcores: Lcores,
-    /// The memory the owners' TCP buffers are sized from (lib.rs
-    /// GroupMemory); None: ntcp's default buffer memory.
-    pub memory_bytes: Option<usize>,
     /// The configuration's (rmem_max, wmem_max); None: the kernel's.
     pub socket_buffer_max: Option<(u32, u32)>,
     /// The mbufs of each port queue's pool (dpdk only); None: ntcp's
@@ -130,7 +126,7 @@ pub struct Config {
     pub autocorking: bool,
 }
 
-const KEYS: [&str; 21] = [
+const KEYS: [&str; 20] = [
     "io",
     "pci",
     "devargs",
@@ -146,7 +142,6 @@ const KEYS: [&str; 21] = [
     "eal_args",
     "status",
     "lcores",
-    "memory_bytes",
     "mbufs_per_queue",
     "rmem_max",
     "wmem_max",
@@ -366,16 +361,6 @@ impl Config {
                 return Err("\"lcores\": \"owners\" needs \"cpus\", one per owner's lcore".into());
             }
         }
-        let memory_bytes = match object.get("memory_bytes") {
-            Some(_) => {
-                let bytes = unsigned(object, "memory_bytes")?;
-                match usize::try_from(bytes) {
-                    Ok(bytes) if bytes > 0 => Some(bytes),
-                    _ => return Err(format!("\"memory_bytes\" {bytes} is not a positive size")),
-                }
-            }
-            None => None,
-        };
         let mbufs_per_queue = match (io, object.get("mbufs_per_queue")) {
             (_, None) => None,
             (Io::LoopbackPair, Some(_)) => {
@@ -435,7 +420,6 @@ impl Config {
             eal_args,
             status,
             lcores,
-            memory_bytes,
             socket_buffer_max,
             mbufs_per_queue,
             residence,
@@ -480,8 +464,7 @@ mod tests {
 
     const DPDK: &str = r#"{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1",
         "owners": 2, "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500, "cpus": [3, 4],
-        "max_connections": 1024, "eal_args": ["--log-level=8"], "status": "/run/s.json",
-        "memory_bytes": 25769803776}"#;
+        "max_connections": 1024, "eal_args": ["--log-level=8"], "status": "/run/s.json"}"#;
 
     #[test]
     fn parses_the_documented_dpdk_form() {
@@ -498,26 +481,37 @@ mod tests {
         assert_eq!(config.eal_args, ["--log-level=8"]);
         assert_eq!(config.status, Some(PathBuf::from("/run/s.json")));
         assert_eq!(config.lcores, Lcores::Main);
-        assert_eq!(config.memory_bytes, Some(24 << 30));
-        // Without it, ntcp's default buffer memory.
-        let default =
-            Config::parse(&DPDK.replace("\"memory_bytes\": 25769803776", "\"lcores\": \"main\""));
-        assert_eq!(default.unwrap().memory_bytes, None);
         assert_eq!(config.socket_buffer_max, None);
         assert_eq!(config.address_of(1), config.address);
         let limited = Config::parse(&DPDK.replace(
-            "\"memory_bytes\"",
-            "\"rmem_max\": 212992, \"wmem_max\": 2147483647, \"memory_bytes\"",
+            "\"status\"",
+            "\"rmem_max\": 212992, \"wmem_max\": 2147483647, \"status\"",
         ))
         .unwrap();
         assert_eq!(limited.socket_buffer_max, Some((212992, i32::MAX as u32)));
         assert_eq!(config.mbufs_per_queue, None);
-        let mbufs = Config::parse(&DPDK.replace(
-            "\"memory_bytes\"",
-            "\"mbufs_per_queue\": 4095, \"memory_bytes\"",
-        ))
-        .unwrap();
+        let mbufs =
+            Config::parse(&DPDK.replace("\"status\"", "\"mbufs_per_queue\": 4095, \"status\""))
+                .unwrap();
         assert_eq!(mbufs.mbufs_per_queue, Some(4095));
+    }
+
+    #[test]
+    fn memory_bytes_is_refused_as_an_unknown_key() {
+        // No configuration sizes the owners' buffer memory: ntcp's default
+        // holds (lib.rs GroupMemory), never a host's memory passed in.
+        for text in [
+            DPDK.replace("\"status\"", "\"memory_bytes\": 25769803776, \"status\""),
+            r#"{"io": "loopback-pair", "address": "10.0.0.1", "owners": 1, "peer": "10.0.0.2",
+                "prefix_len": 24, "mtu": 1500, "max_connections": 8, "memory_bytes": 1}"#
+                .to_owned(),
+        ] {
+            assert_eq!(
+                Config::parse(&text),
+                Err("unknown key \"memory_bytes\"".to_owned()),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -565,7 +559,6 @@ mod tests {
         );
         assert!(config.eal_args.is_empty());
         assert_eq!(config.lcores, Lcores::Main);
-        assert_eq!(config.memory_bytes, None);
         // The peer is the owner thread after the owners.
         assert_eq!(config.threads(), 4);
         assert_eq!(
@@ -774,25 +767,6 @@ mod tests {
                 "needs \"cpus\"",
             ),
             (
-                &DPDK.replace("25769803776", "0"),
-                "\"memory_bytes\" 0 is not a positive size",
-            ),
-            (
-                &DPDK.replace("25769803776", "-1"),
-                "\"memory_bytes\" is not a non-negative integer",
-            ),
-            (
-                &DPDK.replace("25769803776", "\"24G\""),
-                "\"memory_bytes\" is not a non-negative integer",
-            ),
-            (
-                &format!(
-                    r#"{{{loopback}, "address": "10.0.0.1", "owners": 1, "peer": "10.0.0.2",
-                        "memory_bytes": 1.5}}"#
-                ),
-                "\"memory_bytes\" is not a non-negative integer",
-            ),
-            (
                 &format!(r#"{{{loopback}, "address": "10.0.0.1", "owners": 1}}"#),
                 "\"peer\" is required",
             ),
@@ -831,31 +805,31 @@ mod tests {
                 "2 CPUs for 3 owner threads",
             ),
             (
-                &DPDK.replace("\"memory_bytes\"", "\"rmem_max\": 212992, \"memory_bytes\""),
+                &DPDK.replace("\"status\"", "\"rmem_max\": 212992, \"status\""),
                 "\"rmem_max\" and \"wmem_max\" go together",
             ),
             (
-                &DPDK.replace("\"memory_bytes\"", "\"wmem_max\": 212992, \"memory_bytes\""),
+                &DPDK.replace("\"status\"", "\"wmem_max\": 212992, \"status\""),
                 "\"rmem_max\" and \"wmem_max\" go together",
             ),
             (
                 &DPDK.replace(
-                    "\"memory_bytes\"",
-                    "\"rmem_max\": 0, \"wmem_max\": 212992, \"memory_bytes\"",
+                    "\"status\"",
+                    "\"rmem_max\": 0, \"wmem_max\": 212992, \"status\"",
                 ),
                 "\"rmem_max\" 0 is not 1 to 2147483647",
             ),
             (
                 &DPDK.replace(
-                    "\"memory_bytes\"",
-                    "\"rmem_max\": 212992, \"wmem_max\": 2147483648, \"memory_bytes\"",
+                    "\"status\"",
+                    "\"rmem_max\": 212992, \"wmem_max\": 2147483648, \"status\"",
                 ),
                 "\"wmem_max\" 2147483648 is not 1 to 2147483647",
             ),
             (
                 &DPDK.replace(
-                    "\"memory_bytes\"",
-                    "\"rmem_max\": -1, \"wmem_max\": 212992, \"memory_bytes\"",
+                    "\"status\"",
+                    "\"rmem_max\": -1, \"wmem_max\": 212992, \"status\"",
                 ),
                 "\"rmem_max\" is not a non-negative integer",
             ),

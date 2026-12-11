@@ -9,7 +9,7 @@
  *    "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500,
  *    "cpus": [0, 1, 2, 3], "max_connections": 1024, "eal_args": [],
  *    "status": "/run/ntcp-status.json",
- *    "lcores": "main" | "owners", "memory_bytes": 25769803776,
+ *    "lcores": "main" | "owners",
  *    "rmem_max": 212992, "wmem_max": 212992,
  *    "residence": false, "autocorking": true}
  *
@@ -18,11 +18,11 @@
  * and with "loopback-pair";
  * "gateway", "cpus", "eal_args", "status", "autocorking" (default true, see
  * Execution) and "lcores" (default "main", "dpdk" only; "owners" needs
- * "cpus") are optional, as is "memory_bytes" (default: ntcp's buffer
- * memory, see below), as are "rmem_max" and "wmem_max", both or
+ * "cpus") are optional, as are "rmem_max" and "wmem_max", both or
  * neither (1 to INT_MAX; default: the kernel's net.core.rmem_max and
  * wmem_max, read from /proc/sys/net/core at ntcp_mux_init, which fails if
- * it cannot read them); unknown keys are errors. "residence"
+ * it cannot read them); unknown keys are errors, "memory_bytes" among them
+ * (the buffer memory is ntcp's, see below). "residence"
  * (default false) is a diagnostic: every owner records how long each
  * request stays in it, from the device's RX timestamp of its last byte to
  * the drive that emits its response (the port enables RX timestamps, and
@@ -40,13 +40,10 @@
  * connections; the address admits up to owners * max_connections in all.
  * The owners share one buffer budget, as Linux's tcp_mem is one for every
  * CPU, against their charges together, each owner publishing its charge in
- * batches of 1 MiB. By default its thresholds are ntcp's: each owner keeps
- * a 256 MiB cap, memory pressure beginning above 2/3 of it and ending at
- * 1/2, and the budget's are their sum over the owners present. With
- * "memory_bytes" (a test's small cap) they are the thresholds Linux's
- * tcp_init_mem gives it (ntcp's memory_cap_for: about 4.7%, 6.25% and 9.4%
- * of it, where memory pressure ends, where it begins, and the cap), the
- * budget's and every owner's alike. ntcp_mux_thread_init fails with -EINVAL
+ * batches of 1 MiB. Its thresholds are ntcp's, which no configuration
+ * changes: each owner keeps a 256 MiB cap, memory pressure beginning above
+ * 2/3 of it and ending at 1/2, and the budget's are their sum over the
+ * owners present. ntcp_mux_thread_init fails with -EINVAL
  * if the cap is below what every owner's max_connections need to open. Owner thread i is pinned to cpus[i] when "cpus" is given
  * (one CPU per owner thread).
  *

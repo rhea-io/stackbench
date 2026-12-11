@@ -363,7 +363,7 @@ fn sysctl(path: &Path) -> Result<u32, (i32, String)> {
         })
 }
 
-/// The owners' buffer memory. Without "memory_bytes", ntcp's default:
+/// The owners' buffer memory: ntcp's default (no configuration sizes it):
 /// each owner's Network keeps NetworkConfig::new's thresholds,
 /// EndpointConfig's 256 MiB cap with memory pressure beginning above 2/3
 /// of it and ending at 1/2 (ntcp a0b81eed crates/stacks/ntcp/src/
@@ -382,7 +382,7 @@ fn sysctl(path: &Path) -> Result<u32, (i32, String)> {
 /// so 80 of them take 54,106,480 B; a masstree connection keeps one
 /// request (39,348 B at most measured), 256 of them 10,073,088 B. Each is
 /// below one owner's 128 MiB low threshold, and the group's is 4 times it.
-/// With "memory_bytes" (a test's small cap), the thresholds
+/// With a test's small cap (ntcp_mux_init_sized), the thresholds
 /// NetworkConfig::memory_cap_for (Linux's tcp_init_mem) gives it, which the
 /// group has and every owner too. Each owner publishes its charge in
 /// "batch" bytes (SharedFlowLimits::memory_batch_bytes, Linux's
@@ -395,9 +395,9 @@ pub(crate) struct GroupMemory {
     pub pressure: usize,
     pub max: usize,
     pub batch: usize,
-    /// Sized from "memory_bytes": the group has the owners' thresholds,
-    /// else (ntcp's default) their sum.
-    pub sized: bool,
+    /// The test's cap the thresholds are sized from: the group has the
+    /// owners' thresholds; None (ntcp's default) their sum.
+    pub sized: Option<usize>,
 }
 
 impl GroupMemory {
@@ -416,7 +416,7 @@ impl GroupMemory {
                 pressure,
                 max: high,
                 batch: Self::BATCH,
-                sized: false,
+                sized: None,
             };
         };
         let (low, pressure, max) = NetworkConfig::memory_cap_for(bytes);
@@ -425,7 +425,7 @@ impl GroupMemory {
             pressure,
             max,
             batch: Self::BATCH,
-            sized: true,
+            sized: Some(bytes),
         }
     }
 
@@ -449,7 +449,7 @@ impl GroupMemory {
     ) -> Result<usize, String> {
         let floor = floor
             .ok_or_else(|| format!("the buffer budget of {connections} connections overflows"))?;
-        let members = if self.sized { members } else { 1 };
+        let members = if self.sized.is_some() { members } else { 1 };
         let need = floor
             .checked_mul(members)
             .ok_or_else(|| format!("{members} owners of a {floor}-byte buffer floor overflow"))?;
@@ -486,7 +486,7 @@ fn build<P: engine::Backend>(
             connections,
         )
         .map_err(|why| (libc::EINVAL, why))?;
-    if group.sized {
+    if group.sized.is_some() {
         network.tcp.max_buffer_bytes = group.max;
         network.tcp.buffer_pressure_bytes = Some(group.pressure);
         network.tcp.buffer_low_bytes = Some(group.low);
@@ -564,7 +564,7 @@ fn shared_flows(
             inbox_packets,
             packet_bytes: packet_bytes(config),
             redirected_flows: REDIRECTED_FLOWS,
-            buffer_memory: group.sized.then(|| group.thresholds()),
+            buffer_memory: group.sized.map(|_| group.thresholds()),
             memory_batch_bytes: group.batch,
         },
     )
@@ -603,7 +603,10 @@ fn memberships(
     Ok(members)
 }
 
-fn init(path: &CStr) -> Result<Global, (i32, String)> {
+/// The stack of the configuration at `path`, its owners' buffer memory
+/// sized from `memory` (a test's cap, loopback-pair alone) or ntcp's
+/// default.
+fn init(path: &CStr, memory: Option<usize>) -> Result<Global, (i32, String)> {
     let path = path.to_str().map_err(|_| {
         (
             libc::EINVAL,
@@ -617,6 +620,12 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
         )
     })?;
     let config = Config::parse(&text).map_err(|e| (libc::EINVAL, format!("{path}: {e}")))?;
+    if memory.is_some() && config.io != Io::LoopbackPair {
+        return Err((
+            libc::EINVAL,
+            format!("{path}: a test's buffer memory is for \"io\": \"loopback-pair\" alone"),
+        ));
+    }
     // Before EAL pins this thread to its main lcore.
     let initial = status::affinity_cpus().map_err(|e| {
         (
@@ -624,7 +633,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
             format!("sched_getaffinity: {e}"),
         )
     })?;
-    let buffer = GroupMemory::of(config.memory_bytes);
+    let buffer = GroupMemory::of(memory);
     let limits = BufferLimits::of(&config)?;
     let owners = config.owners;
     #[cfg_attr(not(loopback), allow(unused_mut))]
@@ -854,8 +863,8 @@ fn status(
                    "emissions": residence::EMISSIONS}),
         );
     }
-    header.insert("memory_bytes".into(), config.memory_bytes.into());
-    let source = if buffer.sized { "config" } else { "ntcp" };
+    header.insert("memory_bytes".into(), buffer.sized.into());
+    let source = buffer.sized.map_or("ntcp", |_| "test");
     header.insert("memory_source".into(), source.into());
     header.insert(
         "buffer_memory".into(),
@@ -882,6 +891,22 @@ fn status(
 /// Initialize the process's ntcp stack from the JSON file `config_path`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ntcp_mux_init(config_path: *const c_char) -> c_int {
+    start(config_path, None)
+}
+
+/// Tests only: ntcp_mux_init of a loopback-pair configuration with the
+/// owners' buffer memory sized from `memory_bytes` (GroupMemory), a small
+/// cap no configuration names.
+#[cfg(loopback)]
+#[doc(hidden)]
+pub fn ntcp_mux_init_sized(
+    config_path: *const c_char,
+    memory_bytes: std::num::NonZeroUsize,
+) -> c_int {
+    start(config_path, Some(memory_bytes.get()))
+}
+
+fn start(config_path: *const c_char, memory: Option<usize>) -> c_int {
     if config_path.is_null() {
         diagnose("ntcp_mux_init", "the configuration path is NULL");
         return -libc::EFAULT;
@@ -894,7 +919,7 @@ pub extern "C" fn ntcp_mux_init(config_path: *const c_char) -> c_int {
     }
     // SAFETY: the caller passes a NUL-terminated string.
     let path = unsafe { CStr::from_ptr(config_path) };
-    match init(path) {
+    match init(path, memory) {
         Ok(state) => {
             *global = Some(Arc::new(state));
             0
@@ -1807,7 +1832,7 @@ mod tests {
     use std::rc::Rc;
 
     #[test]
-    fn owners_keep_ntcps_thresholds_unless_memory_bytes_sizes_them() {
+    fn owners_keep_ntcps_thresholds_unless_a_tests_cap_sizes_them() {
         // ntcp's default: EndpointConfig's 256 MiB cap, pressure and low at
         // 2/3 and 1/2 of it, each owner's; the group sums them.
         assert_eq!(
@@ -1817,7 +1842,7 @@ mod tests {
                 pressure: 178_956_970,
                 max: 268_435_456,
                 batch: 1 << 20,
-                sized: false,
+                sized: None,
             }
         );
         // tcp_init_mem's of 24 GiB: the group's, and every owner's.
@@ -1829,7 +1854,7 @@ mod tests {
                 high: 2_415_919_104,
             }
         );
-        assert!(GroupMemory::of(Some(24 << 30)).sized);
+        assert_eq!(GroupMemory::of(Some(24 << 30)).sized, Some(24 << 30));
     }
 
     #[test]

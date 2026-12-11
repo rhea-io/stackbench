@@ -396,7 +396,7 @@ mod tests {
         let config = Config::parse(
             r#"{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1", "owners": 4,
                 "prefix_len": 24, "mtu": 1500, "max_connections": 4, "cpus": [0, 2, 1, 6],
-                "lcores": "owners", "eal_args": ["--log-level=8"], "memory_bytes": 1073741824}"#,
+                "lcores": "owners", "eal_args": ["--log-level=8"]}"#,
         )
         .unwrap();
         assert_eq!(
@@ -415,7 +415,7 @@ mod tests {
     fn eal_gets_the_device_without_devargs_when_they_are_empty() {
         let config = Config::parse(
             r#"{"io": "dpdk", "pci": "0000:5e:00.0", "devargs": "", "address": "10.10.1.2", "owners": 1,
-                "prefix_len": 24, "mtu": 1500, "max_connections": 4, "memory_bytes": 1073741824}"#,
+                "prefix_len": 24, "mtu": 1500, "max_connections": 4}"#,
         )
         .unwrap();
         assert_eq!(
@@ -427,7 +427,7 @@ mod tests {
     #[test]
     fn a_port_takes_the_configurations_mbufs_per_queue_or_ntcps_default() {
         let dpdk = r#"{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1", "owners": 1,
-            "prefix_len": 24, "mtu": 1500, "max_connections": 4, "memory_bytes": 1073741824"#;
+            "prefix_len": 24, "mtu": 1500, "max_connections": 4"#;
         let port = |extra: &str| {
             let config = Config::parse(&format!("{dpdk}{extra}}}")).unwrap();
             let mut port_config = PortConfig::new("0000:00:03.0,dv_flow_en=1".to_owned());
@@ -444,8 +444,7 @@ mod tests {
     fn port_at(mtu: u16, extra: &str) -> PortConfig {
         let config = Config::parse(&format!(
             r#"{{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1", "owners": 1,
-                "prefix_len": 24, "mtu": {mtu}, "max_connections": 4,
-                "memory_bytes": 1073741824{extra}}}"#
+                "prefix_len": 24, "mtu": {mtu}, "max_connections": 4{extra}}}"#
         ))
         .unwrap();
         let mut port_config = PortConfig::new("0000:00:03.0,dv_flow_en=1".to_owned());
@@ -534,7 +533,7 @@ mod tests {
         let config = Config::parse(
             r#"{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1", "owners": 1,
                 "prefix_len": 24, "mtu": 1500, "max_connections": 4,
-                "eal_args": ["--log-level=8"], "memory_bytes": 1073741824}"#,
+                "eal_args": ["--log-level=8"]}"#,
         )
         .unwrap();
         assert_eq!(

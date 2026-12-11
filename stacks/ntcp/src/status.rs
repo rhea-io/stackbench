@@ -19,7 +19,7 @@
 //!  "timer_wheel": {"preset": "datacenter", "tick_ns": 1024, "slots": 64,
 //!                  "levels": 13, "coverage_ns": N},
 //!  "max_connections_per_owner": 1024,
-//!  "memory_bytes": 25769803776 | null, "memory_source": "config" | "ntcp",
+//!  "memory_bytes": 16777216 | null, "memory_source": "test" | "ntcp",
 //!  "buffer_memory": {"low": B, "pressure": B, "max": B, "batch_bytes": B},
 //!  "socket_buffers": {"rmem_max": 212992, "wmem_max": 212992,
 //!                     "source": "proc" | "config", "min_rcvbuf": 2304,
@@ -95,8 +95,9 @@
 //! somaxconn, 4096, so a negative one is the largest and 0 stays 0) and to
 //! the owner's max_connections. ntcp's listener holds up to backlog + 1
 //! half-open connections and backlog + 1 established ones not yet accepted.
-//! "memory_bytes" is the configuration's memory the owners' TCP buffers are
-//! sized from ("memory_source": "config"), null without one: the owners
+//! "memory_bytes" is a test's cap the owners' TCP buffers are sized from
+//! (lib.rs ntcp_mux_init_sized, "memory_source": "test"), null otherwise, as
+//! with every configuration (config.rs refuses "memory_bytes"): the owners
 //! keep ntcp's default buffer memory ("ntcp"). "buffer_memory" is each
 //! owner's thresholds (lib.rs GroupMemory): "low" and "pressure" (where
 //! memory pressure ends and begins) and "max" (the owner's cap), ntcp's
