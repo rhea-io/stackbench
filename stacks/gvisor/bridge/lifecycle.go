@@ -172,8 +172,15 @@ func sizeRcvBuf(fd int) int {
 // tcp/connect.go:851-895, 907-908), and fdbased writes a virtio header only for
 // host GSO (fdbased/endpoint.go:553, 623), so the packet socket gets only
 // Ethernet frames that fit the MTU.
+//
+// It trusts RX checksums and leaves TX checksums to netstack, as stock runsc
+// does by default and passes to fdbased (runsc/boot/network.go:307-316):
+//
+//	runsc/config/flags.go:118-119
+//	flagSet.Bool("tx-checksum-offload", false, "enable TX checksum offload.")
+//	flagSet.Bool("rx-checksum-offload", true, "enable RX checksum offload.")
 func newLink(fd, mtu int, address net.HardwareAddr) (stack.LinkEndpoint, error) {
-	return fdbased.New(&fdbased.Options{FDs: []int{fd}, MTU: uint32(mtu), EthernetHeader: true, Address: tcpip.LinkAddress(address), GSOMaxSize: stack.GvisorGSOMaxSize, GvisorGSOEnabled: true})
+	return fdbased.New(&fdbased.Options{FDs: []int{fd}, MTU: uint32(mtu), EthernetHeader: true, Address: tcpip.LinkAddress(address), GSOMaxSize: stack.GvisorGSOMaxSize, GvisorGSOEnabled: true, RXChecksumOffload: true})
 }
 
 func initDevice(device, address, gateway string) int {

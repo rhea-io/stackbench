@@ -2,10 +2,12 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"syscall"
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 func TestAggregationOffloadGuard(t *testing.T) {
@@ -62,5 +64,25 @@ func TestSizeRcvBuf(t *testing.T) {
 		t.Log("no CAP_NET_ADMIN: checked the failure path only")
 	default:
 		t.Fatalf("sizeRcvBuf = %d, stderr %q", n, got)
+	}
+}
+
+// The link trusts RX checksums and computes TX checksums in netstack, as stock
+// runsc does by default.
+func TestChecksumOffloadAsStockRunsc(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+	// Never attached, so no dispatcher goroutine reads fds[0].
+	link, err := newLink(fds[0], 1500, net.HardwareAddr{2, 0, 0, 0, 0, 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caps := link.Capabilities()
+	if caps&stack.CapabilityRXChecksumOffload == 0 || caps&stack.CapabilityTXChecksumOffload != 0 {
+		t.Fatalf("capabilities %#x: want RX checksum offload and not TX", caps)
 	}
 }
