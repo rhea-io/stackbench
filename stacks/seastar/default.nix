@@ -76,6 +76,9 @@ let
           # Run its bin/run-dpdk-mtu-tests and bin/run-dpdk-rx-memory-tests on a
           # host: EAL needs /sys.
           tests.dpdk-mtu = makeMtuTest { inherit stdenv; seastar = finalAttrs.finalPackage; };
+          # The in-process port (fake_port.c) and mlx5 device stubs (fake_mlx5.c),
+          # for tests of layers above the stack.
+          fakePort = ./tests/dpdk-mtu;
         };
         meta = {
           description = "Seastar native reactor and TCP/IP stack using shared DPDK";

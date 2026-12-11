@@ -143,6 +143,13 @@ static void inspect(const uint8_t* frame, uint32_t len)
     if (payload > rec.max_tcp_payload) {
         rec.max_tcp_payload = payload;
     }
+    if (payload) {
+        if (rec.tx_segment_count < FAKE_PORT_TX_SEGMENTS) {
+            rec.tx_segments[rec.tx_segment_count].dst_port = rte_be_to_cpu_16(th->dst_port);
+            rec.tx_segments[rec.tx_segment_count].payload = payload;
+        }
+        ++rec.tx_segment_count;
+    }
     if (!(th->tcp_flags & RTE_TCP_SYN_FLAG)) {
         return;
     }

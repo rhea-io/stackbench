@@ -11,6 +11,14 @@
 extern "C" {
 #endif
 
+/* TCP segments with payload the port transmitted, in order, up to this many. */
+#define FAKE_PORT_TX_SEGMENTS 4096
+
+struct fake_port_segment {
+    uint16_t dst_port;
+    uint32_t payload;
+};
+
 struct fake_port_record {
     /* rte_eth_dev_configure(): ethdev's rxmode.mtu (0 resolved) and offloads. */
     uint32_t configured_mtu;
@@ -24,6 +32,8 @@ struct fake_port_record {
     uint32_t syn_mss_max;
     uint32_t max_tcp_payload;
     uint16_t max_rx_segs;
+    uint32_t tx_segment_count; /* past FAKE_PORT_TX_SEGMENTS: not logged */
+    struct fake_port_segment tx_segments[FAKE_PORT_TX_SEGMENTS];
     /* Drops; each one is a failure. */
     uint64_t tx_over_mtu;    /* frame longer than the port's MTU */
     uint64_t rx_over_buffer; /* frame longer than one mbuf without RX scatter */
