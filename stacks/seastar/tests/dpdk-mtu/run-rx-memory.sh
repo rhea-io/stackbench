@@ -5,9 +5,9 @@
 # receive buffers (twice the 8192-descriptor ring of 1,024 packets of 8
 # buffers; 64 MiB). The queue must refuse that before allocating them and name
 # what it needed and had; 1 shard at 384M and 4 at 640M must start. EAL finds
-# its lcores in /sys, so this runs on a host, not in the Nix sandbox. A refused
-# process doesn't exit (rte_exit from a shard leaves the other reactors
-# running): its run is killed.
+# its lcores in /sys, so this runs on a host, not in the Nix sandbox. The
+# refused process must exit by itself with status 1 within 30 s (rte_exit()
+# never returned there: c388) after printing shard 0's memory report.
 set -euo pipefail
 test=$(dirname "$0")/dpdk_rx_memory_test
 dir=$(mktemp -d)
@@ -35,9 +35,16 @@ expect_started() {
 expect_started 1 384M
 expect_started 4 640M
 
-if out=$(run 15s --smp 4 --memory 576M 2>&1); then
+rc=0
+out=$(run 30s --smp 4 --memory 576M 2>&1) || rc=$?
+if ((rc == 0)); then
     echo "$out"
     echo "FAIL: 4 shards at --memory 576M started"
+    exit 1
+fi
+if ((rc != 1)); then
+    echo "$out"
+    echo "FAIL: 4 shards at --memory 576M: exit status $rc, want 1 (124 or 137: it didn't exit within 30 s)"
     exit 1
 fi
 line=$(grep -m1 "Rx ring data buffers do not fit" <<<"$out") || {
@@ -52,9 +59,17 @@ if ! [[ $line =~ $re ]]; then
     exit 1
 fi
 need=${BASH_REMATCH[1]} have=${BASH_REMATCH[2]}
+for want in "^Shard 0 memory at the Rx buffer refusal:$" "Dumping seastar memory diagnostics" \
+            "^Free memory: " "^Total memory: " "^Page spans:$"; do
+    if ! grep -q "$want" <<<"$out"; then
+        echo "$out"
+        echo "FAIL: the refusal printed no memory report line matching '$want'"
+        exit 1
+    fi
+done
 if ((need != 16384 * 4096 || have >= need)); then
     echo "$line"
     echo "FAIL: need $need (want $((16384 * 4096))), have $have (want less)"
     exit 1
 fi
-echo "PASS: MTU 9000: 1 shard at 384M and 4 at 640M start; 4 at 576M refused before allocating: need $need, have $have"
+echo "PASS: MTU 9000: 1 shard at 384M and 4 at 640M start; 4 at 576M refused before allocating (exit 1, memory report): need $need, have $have"

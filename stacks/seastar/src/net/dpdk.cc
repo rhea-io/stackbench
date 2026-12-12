@@ -25,6 +25,8 @@
 #include <queue>
 #include <getopt.h>
 #include <malloc.h>
+#include <unistd.h>
+#include <cstdarg>
 #include <cstring>
 #include <dlfcn.h>
 #include <limits>
@@ -60,6 +62,7 @@
 #include <seastar/core/internal/poll.hh>
 #include <seastar/core/units.hh>
 #include <seastar/util/assert.hh>
+#include <seastar/util/memory_diagnostics.hh>
 #include <seastar/util/function_input_iterator.hh>
 #include <seastar/util/transform_iterator.hh>
 #include <seastar/util/std-compat.hh>
@@ -125,6 +128,24 @@ using namespace seastar::net;
 namespace seastar {
 
 namespace dpdk {
+
+// Ends the process on a failure in a shard's queue setup. rte_exit() can't:
+// its rte_eal_cleanup() -> rte_service_finalize() -> rte_eal_mp_wait_lcore()
+// waits for every worker lcore to return, and the other shards' reactors run
+// on those lcores until the process ends, so it never returns and the shard
+// that called it never handles SIGTERM. exit() would run static destructors
+// under the live reactors. A refused start is a configuration error, not a
+// crash: exit status 1, no core.
+[[noreturn]] [[gnu::format(printf, 1, 2)]]
+static void startup_failure(const char* format, ...) {
+    va_list ap;
+    va_start(ap, format);
+    vfprintf(stderr, format, ap);
+    va_end(ap);
+    fflush(stdout);
+    fflush(stderr);
+    _exit(EXIT_FAILURE);
+}
 
 /******************* Net device related constatns *****************************/
 static constexpr uint16_t default_ring_size      = 512;
@@ -550,16 +571,16 @@ public:
         }
     }
     [[noreturn]] void queue_setup_failure(const char* message) {
-        // Preserve the existing process-fatal startup contract. In particular,
-        // do not unwind queue backing while another shard's GC poller is live.
-        rte_exit(EXIT_FAILURE, "%s\n", message);
+        // Process-fatal: do not unwind queue backing while another shard's GC
+        // poller is live.
+        startup_failure("%s\n", message);
     }
     void mlx5_register_rx_pool(rte_mempool* pool) {
         auto m = memory::get_memory_layout();
         int ret = _mlx5_rx_pool_range(_port_idx, pool,
                 reinterpret_cast<void*>(m.start), m.end - m.start);
         if (ret != 0) {
-            rte_exit(EXIT_FAILURE, "mlx5 RX arena registration failed: port=%u shard=%u rc=%d rte_errno=%d\n",
+            startup_failure("mlx5 RX arena registration failed: port=%u shard=%u rc=%d rte_errno=%d\n",
                     _port_idx, this_shard_id(), ret, rte_errno);
         }
         printf("mlx5 cold RX pool range: port=%u shard=%u start=%p end=%p len=%zu\n",
@@ -1420,6 +1441,13 @@ private:
                 "Consider increasing the amount of memory.",
                 this_shard_id(), need, buffers, mbuf_data_size + RTE_PKTMBUF_HEADROOM, object_size,
                 have, allocated, _dev->rx_ring_size(), this_smp_shard_count());
+        // Name what holds this shard's memory: Seastar's report of its heap
+        // (used/free/total, small pools, page spans by size). It logs through
+        // the allocation-failure path, which doesn't need free memory.
+        fprintf(stderr, "Shard %u memory at the Rx buffer refusal:\n", this_shard_id());
+        fflush(stdout);
+        fflush(stderr);
+        memory::internal::log_memory_diagnostics_report(log_level::error);
         _dev->queue_setup_failure(message.c_str());
     }
 
@@ -1505,19 +1533,19 @@ void dpdk_device::mlx5_register_local_arena()
     auto m = memory::get_memory_layout();
     constexpr size_t page_size = memory::huge_page_size;
     if (!m.start || m.end <= m.start || m.start % page_size || (m.end - m.start) % page_size) {
-        rte_exit(EXIT_FAILURE,"mlx5 requires a hugepage-aligned local arena\n");
+        startup_failure("mlx5 requires a hugepage-aligned local arena\n");
     }
     for (const auto& a : _mlx5_arenas) {
         if (a.start == m.start && a.len == m.end - m.start) {
             return; // This ledger belongs to exactly one rte_device.
         }
         if (m.start < a.start + a.len && a.start < m.end) {
-            rte_exit(EXIT_FAILURE,"mlx5 local shard arenas overlap\n");
+            startup_failure("mlx5 local shard arenas overlap\n");
         }
     }
     const size_t nr_pages = (m.end - m.start) / page_size;
     if (nr_pages > std::numeric_limits<unsigned>::max()) {
-        rte_exit(EXIT_FAILURE,"mlx5 arena has too many hugepages\n");
+        startup_failure("mlx5 arena has too many hugepages\n");
     }
     std::vector<rte_iova_t> pages(nr_pages);
     for (size_t i = 0; i < nr_pages; ++i) {
@@ -1525,13 +1553,13 @@ void dpdk_device::mlx5_register_local_arena()
         (void)*reinterpret_cast<volatile const char*>(m.start + i * page_size);
         pages[i] = rte_mem_virt2phy(reinterpret_cast<void*>(m.start + i * page_size));
         if (pages[i] == RTE_BAD_IOVA || pages[i] % page_size) {
-            rte_exit(EXIT_FAILURE,"mlx5 cannot translate a hugepage to an aligned physical IOVA\n");
+            startup_failure("mlx5 cannot translate a hugepage to an aligned physical IOVA\n");
         }
     }
     auto addr = reinterpret_cast<void*>(m.start);
     size_t len = m.end - m.start;
     if (rte_extmem_register(addr, len, pages.data(), unsigned(nr_pages), page_size) != 0) {
-        rte_exit(EXIT_FAILURE,"mlx5 rte_extmem_register failed: rte_errno=%d\n",rte_errno);
+        startup_failure("mlx5 rte_extmem_register failed: rte_errno=%d\n",rte_errno);
     }
     // The reserved ledger permits allocation-free commit after registration.
     // The complete page table describes noncontiguous backing; the mlx5
@@ -1541,7 +1569,7 @@ void dpdk_device::mlx5_register_local_arena()
         int error = rte_errno;
         (void)rte_extmem_unregister(addr, len);
         _mlx5_arenas.pop_back();
-        rte_exit(EXIT_FAILURE,"mlx5 rte_dev_dma_map failed: rte_errno=%d\n",error);
+        startup_failure("mlx5 rte_dev_dma_map failed: rte_errno=%d\n",error);
     }
     _mlx5_arenas.back().mapped = true;
     printf("mlx5 cold arena mapped: port=%u shard=%u start=%p end=%p len=%zu page_size=%zu pages=%zu iova=%" PRIx64 "\n",
@@ -2141,7 +2169,7 @@ dpdk_qp<HugetlbfsMemBackend>::dpdk_qp(dpdk_device* dev, uint16_t qid, std::strin
         // Payload addresses are valid now; the pool must not be attached yet.
         _dev->mlx5_register_rx_pool(_pktmbuf_pool_rx);
     } else if (HugetlbfsMemBackend && !map_dma()) {
-        rte_exit(EXIT_FAILURE, "Cannot map DMA\n");
+        startup_failure("Cannot map DMA\n");
     }
 
     static_assert(offsetof(class tx_buf, private_end) -
@@ -2472,7 +2500,7 @@ std::unique_ptr<qp> dpdk_device::init_local_queue(const program_options::option_
     if (_is_mlx5 && net_opts->_hugepages) {
         cold_lock.lock();
         if (_num_queues != this_smp_shard_count()) {
-            rte_exit(EXIT_FAILURE,"mlx5 zero-copy arena registration requires one hardware queue per shard\n");
+            startup_failure("mlx5 zero-copy arena registration requires one hardware queue per shard\n");
         }
         _mlx5_cold_enabled = true;
         // User decision D1: each ring holds 1,024 packets at the port's MTU.
@@ -2498,7 +2526,7 @@ std::unique_ptr<qp> dpdk_device::init_local_queue(const program_options::option_
         const unsigned tx_mbufs = 1 + (_mtu - 40 + zc_max_frag_len - 1) / zc_max_frag_len;
         // The pools hold twice the ring in 16 bits.
         if (2 * ring_packets * std::max(rx_buffers, tx_mbufs) > std::numeric_limits<uint16_t>::max()) {
-            rte_exit(EXIT_FAILURE, "Port %u: MTU %u needs %u Rx buffers and %u Tx mbufs per packet, "
+            startup_failure("Port %u: MTU %u needs %u Rx buffers and %u Tx mbufs per packet, "
                      "too many for %u-packet rings\n", _port_idx, _mtu, rx_buffers, tx_mbufs, ring_packets);
         }
         _rx_ring_size = ring_packets * rx_buffers;
@@ -2511,7 +2539,7 @@ std::unique_ptr<qp> dpdk_device::init_local_queue(const program_options::option_
             _mlx5_rx_pool_range = reinterpret_cast<rx_pool_range_fn>(
                     dlsym(RTLD_DEFAULT, "rte_pmd_mlx5_rx_mempool_register_range"));
             if (!_mlx5_rx_pool_range) {
-                rte_exit(EXIT_FAILURE,"mlx5 requires DPDK cold RX arena registration API\n");
+                startup_failure("mlx5 requires DPDK cold RX arena registration API\n");
             }
         }
         mlx5_register_local_arena();
