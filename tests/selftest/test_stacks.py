@@ -690,6 +690,10 @@ TX_7EB31596 = {
     "burst_calls": 3468814, "completion_cleanup_calls": 0, "completion_descriptor_status_calls": 28301,
     "empty_flushes": 12499773, "external": 6, "flush_attempts": 15968587, "packets_accepted": 5084725,
     "packets_offered": 5084725, "partial_bursts": 0, "zero_bursts": 0, "zero_copy": True}
+# TX_7EB31596 as the shim reports it since it names its copy refusals (stacks/ntcp/src/status.rs tx_copied(), after
+# that run): here a queue that copied 2 heap payloads of 300 bytes.
+TX_COPIED = dict(TX_7EB31596, copied=dict(head_room=dict(packets=0, bytes=0), segment_limit=dict(packets=0, bytes=0),
+                                          not_dma_backed=dict(packets=2, bytes=600)))
 
 RESIDENCE_SETTINGS = dict(tx_timestamp_phases=8, rx_timestamp_ranges=8, calibration_period_ns=100_000_000,
                           calibration_window=16, calibration_reads=3, emissions=1024)
@@ -1155,28 +1159,41 @@ class StatusFileTest(unittest.TestCase):
                          native.shim_counts(shim(epoll_waits=0), "o"))
 
     def test_a_dpdk_owners_tx_record_is_recorded_not_judged(self):
-        tx = json.loads(json.dumps(TX_7EB31596))
+        tx = json.loads(json.dumps(TX_COPIED))
         self.assertEqual(native.shim_counts(dict(shim(epoll_waits=0), tx=tx), "o"),
                          native.shim_counts(shim(epoll_waits=0), "o"))
-        self.assertEqual(tx, TX_7EB31596)
+        self.assertEqual(tx, TX_COPIED)
         # the sums wrap as ntcp's u64 counts do
-        wrapped = dict(TX_7EB31596, burst_calls=0, accepted_per_burst=[0, 1 << 63, 1 << 63] + [0] * 30,
+        wrapped = dict(TX_COPIED, burst_calls=0, accepted_per_burst=[0, 1 << 63, 1 << 63] + [0] * 30,
                        packets_accepted=1 << 63, zero_bursts=0)
         native.shim_counts(dict(shim(epoll_waits=0), tx=wrapped), "o")
-        bins = TX_7EB31596["accepted_per_burst"]
-        missing = {k: v for k, v in TX_7EB31596.items() if k != "flush_attempts"}
+        bins = TX_COPIED["accepted_per_burst"]
+        missing = {k: v for k, v in TX_COPIED.items() if k != "flush_attempts"}
         for bad, error in (
                 (missing, r"missing \['flush_attempts'\], unknown \[\]"),
-                (dict(TX_7EB31596, tx_spare=0), r"missing \[\], unknown \['tx_spare'\]"),
+                (dict(TX_COPIED, tx_spare=0), r"missing \[\], unknown \['tx_spare'\]"),
                 (dict(zero_copy=True, external=7), r"missing \['accepted_per_burst', .+\], unknown \[\]"),
                 ([], r"is not \['zero_copy'"),
-                (dict(TX_7EB31596, zero_copy=1), "is not zero_copy a bool"),
-                (dict(TX_7EB31596, external=-1), "is not zero_copy a bool"),
-                (dict(TX_7EB31596, partial_bursts=True), "is not zero_copy a bool"),
-                (dict(TX_7EB31596, accepted_per_burst=bins[:-1]), "is not zero_copy a bool"),
-                (dict(TX_7EB31596, burst_calls=TX_7EB31596["burst_calls"] + 1), "does not sum to burst_calls"),
-                (dict(TX_7EB31596, packets_accepted=TX_7EB31596["packets_accepted"] - 1), "weighted"),
-                (dict(TX_7EB31596, zero_bursts=1), "in bin 0")):
+                (dict(TX_COPIED, zero_copy=1), "is not zero_copy a bool"),
+                (dict(TX_COPIED, external=-1), "is not zero_copy a bool"),
+                (dict(TX_COPIED, partial_bursts=True), "is not zero_copy a bool"),
+                (dict(TX_COPIED, accepted_per_burst=bins[:-1]), "is not zero_copy a bool"),
+                (dict(TX_COPIED, burst_calls=TX_COPIED["burst_calls"] + 1), "does not sum to burst_calls"),
+                (dict(TX_COPIED, packets_accepted=TX_COPIED["packets_accepted"] - 1), "weighted"),
+                (dict(TX_COPIED, zero_bursts=1), "in bin 0"),
+                # a status from before the shim named its copy refusals
+                (TX_7EB31596, r"missing \['copied'\], unknown \[\]"),
+                (dict(TX_COPIED, copied=None), "copied None is not each of"),
+                (dict(TX_COPIED, copied={k: v for k, v in TX_COPIED["copied"].items() if k != "head_room"}),
+                 "copied .* is not each of"),
+                (dict(TX_COPIED, copied=dict(TX_COPIED["copied"], other=dict(packets=0, bytes=0))),
+                 "copied .* is not each of"),
+                (dict(TX_COPIED, copied=dict(TX_COPIED["copied"], head_room=dict(packets=0))),
+                 "copied .* is not each of"),
+                (dict(TX_COPIED, copied=dict(TX_COPIED["copied"], head_room=dict(packets=0, bytes=-1))),
+                 "copied .* is not each of"),
+                (dict(TX_COPIED, copied=dict(TX_COPIED["copied"], head_room=dict(packets=True, bytes=0))),
+                 "copied .* is not each of")):
             with self.subTest(tx=bad), self.assertRaisesRegex(stacks.StackError, "o: shim tx .*" + error):
                 native.shim_counts(dict(shim(epoll_waits=0), tx=bad), "o")
 
@@ -1672,17 +1689,25 @@ class StatusFileTest(unittest.TestCase):
 
 
 def emitted_tx(source):
-    """The keys stacks/ntcp/src/status.rs tx() emits and engine.rs's TX_BURST_BINS, read from the sources in
-    <source>."""
+    """The keys stacks/ntcp/src/status.rs tx() emits, engine.rs's TX_BURST_BINS, and the reasons and the keys of
+    each that status.rs tx_copied() emits for tx()'s "copied", read from the sources in <source>."""
     status, engine = ((source / name).read_text() for name in ("status.rs", "engine.rs"))
     body = re.search(r"^pub fn tx\(tx: &crate::engine::TxExternal\) -> Value \{\n.*?json!\(\{\n(.*?)\n    \}\)\n\}",
                      status, re.M | re.S)
     bins = re.search(r"^pub const TX_BURST_BINS: usize = (\d+);$", engine, re.M)
-    assert body and bins, f"{source}: no tx() json! in status.rs or no TX_BURST_BINS in engine.rs"
+    copied = re.search(r"^pub fn tx_copied\(copied: &crate::engine::TxCopyRefusals\) -> Value \{\n"
+                       r"    let reason = \|c: &crate::engine::TxCopied\| json!\(\{(.*?)\}\);\n"
+                       r"    json!\(\{\n(.*?)\n    \}\)\n\}", status, re.M | re.S)
+    assert body and bins and copied, (f"{source}: no tx() json! in status.rs, no TX_BURST_BINS in engine.rs or no "
+                                      f"tx_copied() reason and json! in status.rs")
     lines = body[1].splitlines()
     keys = [re.fullmatch(r' {8}"(\w+)": .+,', line) for line in lines]
     assert all(keys), f"{source}: tx()'s json! has a line that names no key: {lines}"
-    return [key[1] for key in keys], int(bins[1])
+    counts = re.findall(r'"(\w+)": c\.\w+', copied[1])
+    lines = copied[2].splitlines()
+    reasons = [re.fullmatch(r' {8}"(\w+)": reason\(&copied\.\w+\),', line) for line in lines]
+    assert counts and all(reasons), f"{source}: tx_copied() names no count, or has a line that names no reason: {lines}"
+    return [key[1] for key in keys], int(bins[1]), [reason[1] for reason in reasons], counts
 
 
 class ShimTxSourceTest(unittest.TestCase):
@@ -1692,14 +1717,19 @@ class ShimTxSourceTest(unittest.TestCase):
     SOURCE = Path(os.environ.get("STACKBENCH_NTCP_SRC") or Path(__file__).resolve().parents[2] / "stacks/ntcp/src")
 
     def check(self, source):
-        keys, bins = emitted_tx(source)
+        keys, bins, reasons, counts = emitted_tx(source)
         self.assertEqual(len(keys), len(set(keys)), keys)
         self.assertEqual(set(keys), set(native.NTCP_SHIM_TX))
         self.assertEqual(bins, native.NTCP_TX_BURST_BINS)
+        self.assertEqual(len(reasons), len(set(reasons)), reasons)
+        self.assertEqual(set(reasons), set(native.NTCP_TX_COPY_REASONS))
+        self.assertEqual(len(counts), len(set(counts)), counts)
+        self.assertEqual(set(counts), set(native.NTCP_TX_COPIED))
 
     def test_the_validator_names_every_key_tx_emits(self):
         self.check(self.SOURCE)
-        self.assertEqual(set(TX_7EB31596), set(native.NTCP_SHIM_TX))
+        self.assertEqual(set(TX_COPIED), set(native.NTCP_SHIM_TX))
+        self.assertEqual(set(TX_COPIED["copied"]), set(native.NTCP_TX_COPY_REASONS))
 
     def test_a_key_added_to_tx_fails_the_check(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -1711,6 +1741,20 @@ class ShimTxSourceTest(unittest.TestCase):
             (scratch / "status.rs").write_text(status.replace(marker, marker + '        "tx_spare": 0,\n'))
             with self.assertRaisesRegex(AssertionError, "'tx_spare'"):
                 self.check(scratch)
+
+    def test_a_copy_reason_or_count_renamed_in_tx_copied_fails_the_check(self):
+        status = (self.SOURCE / "status.rs").read_text()
+        for marker, renamed, error in (
+                ('        "segment_limit": reason(&copied.segment_limit),\n',
+                 '        "descriptor_limit": reason(&copied.segment_limit),\n', "'descriptor_limit'"),
+                ('"bytes": c.bytes', '"octets": c.bytes', "'octets'")):
+            with self.subTest(renamed=renamed), tempfile.TemporaryDirectory() as scratch:
+                scratch = Path(scratch)
+                (scratch / "engine.rs").write_text((self.SOURCE / "engine.rs").read_text())
+                self.assertEqual(status.count(marker), 1)
+                (scratch / "status.rs").write_text(status.replace(marker, renamed))
+                with self.assertRaisesRegex(AssertionError, error):
+                    self.check(scratch)
 
 
 class DaemonReadinessTest(unittest.TestCase):

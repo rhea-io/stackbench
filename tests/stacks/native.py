@@ -1197,13 +1197,16 @@ def flow_owner(status):
         toeplitz(key, ipv4_ports(remote, local, remote_port, local_port)) & (len(table) - 1)]
 
 
-# A DPDK owner's shim "tx", every key stacks/ntcp/src/status.rs tx() emits: counts, but "zero_copy" (a bool) and
-# "accepted_per_burst" (NTCP_TX_BURST_BINS counts, stacks/ntcp/src/engine.rs TX_BURST_BINS). The selftest reads
-# both from those sources (test_stacks.ShimTxSourceTest), so a key added, renamed or dropped there fails it.
-NTCP_SHIM_TX = ("zero_copy", "external", "flush_attempts", "empty_flushes", "burst_calls", "packets_offered",
-                "packets_accepted", "accepted_per_burst", "partial_bursts", "zero_bursts", "completion_cleanup_calls",
-                "completion_descriptor_status_calls")
+# A DPDK owner's shim "tx", every key stacks/ntcp/src/status.rs tx() emits: counts, but "zero_copy" (a bool),
+# "accepted_per_burst" (NTCP_TX_BURST_BINS counts, stacks/ntcp/src/engine.rs TX_BURST_BINS) and "copied" (each
+# reason of NTCP_TX_COPY_REASONS, status.rs tx_copied(), its NTCP_TX_COPIED counts). The selftest reads them from
+# those sources (test_stacks.ShimTxSourceTest), so a key added, renamed or dropped there fails it.
+NTCP_SHIM_TX = ("zero_copy", "external", "copied", "flush_attempts", "empty_flushes", "burst_calls",
+                "packets_offered", "packets_accepted", "accepted_per_burst", "partial_bursts", "zero_bursts",
+                "completion_cleanup_calls", "completion_descriptor_status_calls")
 NTCP_TX_BURST_BINS = 33
+NTCP_TX_COPY_REASONS = ("head_room", "segment_limit", "not_dma_backed")
+NTCP_TX_COPIED = ("packets", "bytes")
 
 
 def shim_counts(shim, whose):
@@ -1216,7 +1219,8 @@ def shim_counts(shim, whose):
     # The residence diagnostic's record beside them is residence_record()'s, the connections
     # shim_connections()'. A DPDK owner's "tx" is its queue's TX (NTCP_SHIM_TX, stacks/ntcp/src/status.rs tx()),
     # checked for its keys, its types and the sums status.rs names (its bins sum to burst_calls, and n times each
-    # to packets_accepted, both wrapping as ntcp's u64 counts do; bin 0 is zero_bursts), recorded, never judged.
+    # to packets_accepted, both wrapping as ntcp's u64 counts do; bin 0 is zero_bursts), and its "copied" for its
+    # reasons and their counts, recorded, never judged.
     histograms = NTCP_SHIM_HISTOGRAMS
     require(isinstance(shim, dict)
             and set(shim) - {"residence", "connections", "tx"} == {*NTCP_SHIM_COUNTS, *histograms},
@@ -1231,9 +1235,15 @@ def shim_counts(shim, whose):
         bins = tx["accepted_per_burst"]
         require(isinstance(tx["zero_copy"], bool) and isinstance(bins, list) and len(bins) == NTCP_TX_BURST_BINS
                 and all(count(n) for n in bins)
-                and all(count(tx[k]) for k in NTCP_SHIM_TX if k not in ("zero_copy", "accepted_per_burst")),
+                and all(count(tx[k]) for k in NTCP_SHIM_TX if k not in ("zero_copy", "accepted_per_burst", "copied")),
                 f"{whose}: shim tx {tx!r} is not zero_copy a bool, accepted_per_burst {NTCP_TX_BURST_BINS} "
                 f"non-negative integers and the rest non-negative integers")
+        copied = tx["copied"]
+        require(isinstance(copied, dict) and set(copied) == set(NTCP_TX_COPY_REASONS)
+                and all(isinstance(c, dict) and set(c) == set(NTCP_TX_COPIED) and all(count(n) for n in c.values())
+                        for c in copied.values()),
+                f"{whose}: shim tx copied {copied!r} is not each of {list(NTCP_TX_COPY_REASONS)} with "
+                f"{list(NTCP_TX_COPIED)} non-negative integers")
         wrap = 1 << 64
         require(sum(bins) % wrap == tx["burst_calls"]
                 and sum(n * c for n, c in enumerate(bins)) % wrap == tx["packets_accepted"]
