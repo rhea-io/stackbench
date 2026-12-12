@@ -9,6 +9,16 @@
   "sha256": "7c6c3c2cd106087024fc781129439ba1a54cdb95ecbdfe583b7d750705e4ca6d",
   "upstream_sha256": "0a757249f4e24e23f8619ab59b6e15b7ebdd2ac90ca92e966972a5c9eaa584c1"
  },
+ "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/pkg/tcpip/link/fdbased/mmap.go": {
+  "lines": [
+   [
+    54,
+    57
+   ]
+  ],
+  "sha256": "67f39a5154762d2e0fa52808ebbae24abb48f794a6f49b4e8ab4ac2d19769db8",
+  "upstream_sha256": "24f0f98ad6d082438d3d571b733745b806e40e3b75cfaafb1fea09209de03509"
+ },
  "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/loader.go": {
   "sha256": "4c7e677eb76a0fea47fcd1593436359793f9959cfe96214062f260ff122ac0d2"
  },

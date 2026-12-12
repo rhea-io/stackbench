@@ -12,6 +12,19 @@
      "regex": "# The stack under test must process wire-sized segments; host aggregation would move$"
     }
    ]
+  },
+  "PacketMMap RX ring frames": {
+   "text": "Recorded delivery-path deviation, user decision D3: runsc's 32-frame PacketMMap ring dropped 11.1% of RX frames (tp_drops 133,704 / 1,206,142, run 6ef010bf). Size per D1: 4 queues x 1,024 packets, so one ring of 4,096 frames, as 128 blocks of runsc's 32-frame block.",
+   "cites": [
+    {
+     "file": "stacks/gvisor/upstream/pkg/tcpip/link/fdbased/mmap.go",
+     "regex": "^// runsc's 32-frame PacketMMap ring dropped 11\\.1% of RX frames \\(tp_drops 133,704 / 1,206,142, run 6ef010bf\\)$"
+    },
+    {
+     "file": "stacks/gvisor/upstream/pkg/tcpip/link/fdbased/mmap.go",
+     "regex": "^// user decision D3; size per D1: 4 queues x 1,024 packets$"
+    }
+   ]
   }
  },
  "seastar": {

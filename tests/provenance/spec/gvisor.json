@@ -59,11 +59,17 @@
    "category": "H",
    "our": {
     "file": "stacks/gvisor/upstream/pkg/tcpip/link/fdbased/mmap.go",
-    "regex": "^\\s*tpFrameNR\\s*=\\s*(.+)$"
+    "regex": "^\\s*tpBlockSize\\s*=\\s*tpFrameSize \\* (\\d+)\\n\\s*tpBlockNR\\s*=\\s*(\\d+)\\n\\s*tpFrameNR\\s*=\\s*\\(tpBlockSize \\* tpBlockNR\\) / tpFrameSize$",
+    "map": {
+     "32, 128": "4096"
+    }
    },
    "stock": {
-    "file": "stacks/gvisor/upstream/pkg/tcpip/link/fdbased/mmap.go",
-    "regex": "^\\s*tpFrameNR\\s*=\\s*(.+)$"
+    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/pkg/tcpip/link/fdbased/mmap.go",
+    "regex": "^\\s*tpBlockSize\\s*=\\s*tpFrameSize \\* (\\d+)\\n\\s*tpBlockNR\\s*=\\s*(\\d+)\\n\\s*tpFrameNR\\s*=\\s*\\(tpBlockSize \\* tpBlockNR\\) / tpFrameSize$",
+    "map": {
+     "32, 1": "32"
+    }
    },
    "observation": "no runtime observation"
   },
