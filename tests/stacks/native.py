@@ -159,7 +159,7 @@ def unmet(stack, requirements):
 PROBE_RUNTIMES = ("caladan",)
 # ntcp's status file, in the native configuration's directory, and its schema.
 NTCP_STATUS = "ntcp-status.json"
-NTCP_STATUS_SCHEMA = "ntcp-mux-status-v3"
+NTCP_STATUS_SCHEMA = "ntcp-mux-status-v4"
 # Each owner's shim counts in the status ("shim" of a member and of its snapshot; stacks/ntcp/src/owner.rs
 # Shim), each only growing: the epoll_waits that returned events and, in "events_per_wait", how many of
 # them returned the counts each bucket holds (first, last; None: no bound), the epoll_waits that returned
@@ -1859,14 +1859,14 @@ NTCP_DROP_REASONS = (
 # path state and counts (stacks/ntcp/src/status.rs: booleans, levels and per-reason objects, not counts). Only in
 # the status file: left out of each measured window's counter growth (guest/agent/observe.py NtcpCounters).
 FAST_PATH_COUNTERS = ("fast_path",)
-# The packet buffers an ntcp server's port ran short of (ntcp 814c331: ntcp_native::Counters, read from
-# PacketIo::device_counters with the counters), none of them a discard (not in drops or discarded). rx_nombuf
-# (receive buffer allocation failures, DPDK rx_nombuf) and rx_missed (packets the device dropped with no receive
-# buffer posted, DPDK imissed) are the port's, repeated in every owner: read once, from the lowest owner that
-# answered, never summed. tx_nombuf counts each owner's own transmit attempts that found its queue's pool empty
-# (also in backend_backpressure), summed over the owners. Only recorded: in the case (buffer_shortages() of the
-# counter snapshot) and per measured window (guest/agent/observe.py NtcpCounters); never a problem or a
-# deviation.
+# The packet buffers an ntcp server's port ran short of (ntcp 814c331, ntcp_io::DeviceCounters), none of them a
+# discard (not in drops or discarded). rx_nombuf (receive buffer allocation failures, DPDK rx_nombuf) and rx_missed
+# (packets the device dropped with no receive buffer posted, DPDK imissed) are the port's: since
+# ntcp-mux-status-v4 in no owner's counters but once in the status's port.since_start.snapshot, read by the
+# status writer with the snapshot answers of its "token" (port_snapshot()), never summed. tx_nombuf counts each
+# owner's own transmit attempts that found its queue's pool empty (also in backend_backpressure), in its counters,
+# summed over the owners. Only recorded: in the case (snapshot_shortages() of the counter snapshot) and per
+# measured window (guest/agent/observe.py NtcpCounters); never a problem or a deviation.
 PORT_BUFFER_COUNTERS = ("rx_nombuf", "rx_missed")
 OWNER_BUFFER_COUNTERS = ("tx_nombuf",)
 # What an ntcp owner's counter "discarded" counts since ntcp fb2ae25: drops.total(), every frame, datagram and
@@ -2039,22 +2039,46 @@ def timer_wheel(status):
     return {key: wheel[key] for key in NTCP_TIMER_WHEEL_KEYS}
 
 
-def buffer_shortages(counters, whose):
-    """The packet buffer shortages in <counters> ({owner: ntcp counters}, a snapshot's or their growth over a
-    window; <whose> names them in errors): dict(port={PORT_BUFFER_COUNTERS} as the lowest owner read them,
-    port_owner= that owner, owners={owner: {OWNER_BUFFER_COUNTERS}}, tx_nombuf= their sum). The port's counters
-    are the same in every owner, so they are taken from one and never summed. None without counters. Raises
-    StackError for an owner whose counters lack one or hold no count (a shim before ntcp 814c331)."""
+def port_snapshot(status, token, whose):
+    """The port's PORT_BUFFER_COUNTERS in <status> as the status writer read them with the snapshot answers of
+    <token> (port.since_start.snapshot, whose "token" names that request; <whose> names it in errors):
+    {name: count}. Raises StackError for a status without a port (the loopback link), a read for another
+    request, or one without a count (a port without device counters, ErrorKind::Unsupported)."""
+    port = status.get("port")
+    require(isinstance(port, dict), f"{whose}: the ntcp status names no port ({port!r}: the loopback link)")
+    read = port["since_start"]["snapshot"]
+    require(isinstance(read, dict) and read.get("token") == token,
+            f"{whose}: the port's device counters were not read for {token!r} ({read!r})")
+    missing = [n for n in PORT_BUFFER_COUNTERS if type(read.get(n)) is not int]
+    require(not missing, f"{whose}: the port's read for {token!r} has no count {missing} (a port without device "
+                         f"counters)")
+    return {n: read[n] for n in PORT_BUFFER_COUNTERS}
+
+
+def buffer_shortages(port, counters, whose):
+    """The packet buffer shortages of <port> ({PORT_BUFFER_COUNTERS}, port_snapshot()'s or their growth over a
+    window) and <counters> ({owner: ntcp counters}, a snapshot's or their growth over a window; <whose> names
+    them in errors): dict(port={PORT_BUFFER_COUNTERS}, owners={owner: {OWNER_BUFFER_COUNTERS}}, tx_nombuf= their
+    sum). None without counters. Raises StackError for an owner whose counters lack one or hold no count (a shim
+    before ntcp 814c331)."""
     if not counters:
         return None
     for owner, found in counters.items():
-        missing = [n for n in (*PORT_BUFFER_COUNTERS, *OWNER_BUFFER_COUNTERS) if type(found.get(n)) is not int]
+        missing = [n for n in OWNER_BUFFER_COUNTERS if type(found.get(n)) is not int]
         require(not missing, f"{whose}: ntcp owner {owner}'s counters have no count {missing} (a shim before ntcp "
                              f"814c331)")
-    first = min(counters)
     owners = {str(owner): {n: counters[owner][n] for n in OWNER_BUFFER_COUNTERS} for owner in sorted(counters)}
-    return dict(port={n: counters[first][n] for n in PORT_BUFFER_COUNTERS}, port_owner=first, owners=owners,
+    return dict(port={n: port[n] for n in PORT_BUFFER_COUNTERS}, owners=owners,
                 tx_nombuf=sum(row["tx_nombuf"] for row in owners.values()))
+
+
+def snapshot_shortages(status, token, whose):
+    """buffer_shortages() of the snapshot of <status> answering <token>: the port's read with it
+    (port_snapshot()) and the owners' counters that answer it (answered()). None without an answer."""
+    counters = answered(status, token)
+    if not counters:
+        return None
+    return buffer_shortages(port_snapshot(status, token, whose), counters, whose)
 
 
 def drop_record(reasons, lost):

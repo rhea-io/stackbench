@@ -57,7 +57,8 @@ and of drop_events_lost (stacks.native.drop_growth(), a count that went back a n
 "drops", never a problem) and their sum, as the window's "drops"; the window names what the counter
 "discarded" counts (stacks.native.DISCARDED_DEFINITION, as "discarded_definition"). So are the packet
 buffers the port ran short of (stacks.native.buffer_shortages(), as the window's "buffers"): the growth of the
-port's rx_nombuf and rx_missed as the lowest owner read it, never summed, and of each owner's tx_nombuf and their
+port's rx_nombuf and rx_missed, read once with each boundary's snapshot (stacks.native.port_snapshot(), the
+snapshot's "port", a count that went back a problem), and of each owner's tx_nombuf and their
 sum, none of them in "drops". So is autocorking (autocorking(), as the window's "autocork"): each owner's growth of
 autocorked and out_segments (stacks.native.AUTOCORK_COUNTERS) and their sum with autocorked per out segment, as a
 linux case's server_tcp gives TcpExtTCPAutoCorking and TcpOutSegs; with the point, the sum per completed request.
@@ -974,7 +975,10 @@ class NtcpCounters(load.StackHook):
         status, waiting, seconds = stack_native.snapshot(ctx.native, token, self.sleep, SNAPSHOT_POLL)
         answers = {member["owner"]: None if member["owner"] in waiting else member["snapshot"]
                    for member in stack_native.owners_of(status)}
-        taken = dict(token=token, unanswered=waiting, seconds=seconds, answers=answers)
+        # The port's device counters, read by the status writer with the answers (none: no owner answered).
+        port = (stack_native.port_snapshot(status, token, f"the window's {phase} snapshot")
+                if any(answer is not None for answer in answers.values()) else None)
+        taken = dict(token=token, unanswered=waiting, seconds=seconds, port=port, answers=answers)
         if ctx.native.get("residence"):
             system = self.observer.system
             taken["vcpus"] = vcpu_counts(system.path("/proc/interrupts").read_text(),
@@ -1022,7 +1026,6 @@ class NtcpCounters(load.StackHook):
             missing = [name for name in dict.fromkeys((*GAUGES, *GROUP, *LIMITED, *stack_native.LOSS_COUNTERS,
                                                        *stack_native.CHECKSUM_COUNTERS, *stack_native.DROP_COUNTERS,
                                                        *stack_native.MEMBER_MEMORY_COUNTERS,
-                                                       *stack_native.PORT_BUFFER_COUNTERS,
                                                        *stack_native.OWNER_BUFFER_COUNTERS,
                                                        *stack_native.AUTOCORK_COUNTERS,
                                                        *stack_native.RECEIVE_MEMORY_COUNTERS,
@@ -1065,7 +1068,9 @@ class NtcpCounters(load.StackHook):
         summed = stack_native.drop_summed([None if row is None else row["drops"] for row in owners.values()])
         drops = dict(summed=summed, notes=drop_notes)
         both = {owner: row["counters"] for owner, row in owners.items() if row is not None}
-        buffers = stack_native.buffer_shortages({int(o): c for o, c in both.items()}, "the window's growth")
+        port = (None if state["port"] is None or last["port"] is None
+                else deltas(state["port"], last["port"], "the port's counter", None, problems))
+        buffers = stack_native.buffer_shortages(port, {int(o): c for o, c in both.items()}, "the window's growth")
         fields = dict(snapshots=snapshots, owners=owners, memory=memory, shim_notes=notes, buffers=buffers,
                       rx_frames=rx_frames(owners), icmp=icmp(owners), autocork=autocorking(owners), receive_memory=receive_memory(owners), nodelay=nodelay(owners),
                       histograms=histograms(owners),

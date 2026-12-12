@@ -519,9 +519,13 @@ BUFFERS = dict(send=dict(min=4096, initial=65536, max=4 << 20, tuned=True),
 TIMER_WHEEL = dict(preset="datacenter", tick_ns=1024, slots=64, levels=13, coverage_ns=63 << 46)
 
 
-def ntcp_status(*members, address="198.18.0.1"):
-    """An ntcp-mux-status-v3 object (stacks/ntcp/src/status.rs) with <members>."""
+def ntcp_status(*members, address="198.18.0.1", port=None):
+    """An ntcp-mux-status-v4 object (stacks/ntcp/src/status.rs) with <members>, whose port's device counters
+    the status writer read as <port> with a snapshot (port.since_start.snapshot; None: no shortage with the
+    snapshot answering TOKEN)."""
+    port = dict(token=TOKEN, rx_nombuf=0, rx_missed=0) if port is None else port
     return {"schema": native.NTCP_STATUS_SCHEMA, "address": address, "owners": len(members),
+            "port": {"since_start": {"snapshot": port, "finish": None}},
             "threads": len(members), "steering": {"mode": "rss"}, "tso": {"requested": True, "active": False},
             "checksum_offload": {"requested": True, "rx": True, "tx": True}, "mbufs_per_queue": 16383,
             "timer_wheel": dict(TIMER_WHEEL), "lcores": native.NTCP_LCORES, "autocorking": True,
@@ -630,7 +634,7 @@ def finished(refusals=None, final=None, token=TOKEN, shim_counts=None, **counter
                          segmented=0, segmentation_refused=0, discarded=1, memory_throttled_writes=0,
                          buffer_bytes=1 << 20, memory_pressure=False, memory_pressures=0, memory_pressure_us=0,
                          memory_refused_opens=0, memory_refused_growths=0, ledger_split_refusals=0,
-                         drop_events_lost=0, rx_nombuf=0, rx_missed=0, tx_nombuf=0,
+                         drop_events_lost=0, tx_nombuf=0,
                          **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS,
                                                  *native.AUTOCORK_COUNTERS, *native.RECEIVE_MEMORY_COUNTERS,
                                                  *native.RX_FRAME_COUNTERS, *native.ICMP_COUNTERS)}),
@@ -709,8 +713,8 @@ class StatusFileTest(unittest.TestCase):
         self.assertIsNone(native.server_status(self.native))
         self.path.write_text(json.dumps(ntcp_status({})))
         self.assertEqual(native.server_status(self.native)["owners"], 1)
-        for text, why in (("{", "not JSON"), (json.dumps({"schema": "other"}), "not an ntcp-mux-status-v3"),
-                          (json.dumps({"schema": "ntcp-mux-status-v2"}), "not an ntcp-mux-status-v3")):
+        for text, why in (("{", "not JSON"), (json.dumps({"schema": "other"}), "not an ntcp-mux-status-v4"),
+                          (json.dumps({"schema": "ntcp-mux-status-v3"}), "not an ntcp-mux-status-v4")):
             self.path.write_text(text)
             with self.assertRaisesRegex(stacks.StackError, why):
                 native.server_status(self.native)
@@ -1431,8 +1435,8 @@ class StatusFileTest(unittest.TestCase):
             native.rx_frame_budgets(old)
 
     def test_the_mbufs_per_queue_and_the_buffer_shortages_are_only_recorded(self):
-        status = ntcp_status(finished(rx_nombuf=3, rx_missed=9, tx_nombuf=1),
-                             finished(rx_nombuf=4, rx_missed=10, tx_nombuf=2))
+        status = ntcp_status(finished(tx_nombuf=1), finished(tx_nombuf=2),
+                             port=dict(token=TOKEN, rx_nombuf=3, rx_missed=9))
         self.assertEqual(native.mbufs_per_queue(status), 16383)
         self.assertIsNone(native.mbufs_per_queue(dict(status, mbufs_per_queue=None)))
         for value in (0, -1, "16383", True):
@@ -1440,19 +1444,35 @@ class StatusFileTest(unittest.TestCase):
                 native.mbufs_per_queue(dict(status, mbufs_per_queue=value))
         with self.assertRaisesRegex(stacks.StackError, "names no mbufs_per_queue .a shim before ntcp 814c331"):
             native.mbufs_per_queue({k: v for k, v in status.items() if k != "mbufs_per_queue"})
-        # the port's from one owner (read a moment apart, they differ), never summed; tx_nombuf per owner and summed
-        self.assertEqual(native.buffer_shortages(native.answered(status, TOKEN), "the snapshot"), dict(
-            port=dict(rx_nombuf=3, rx_missed=9), port_owner=0, owners={"0": dict(tx_nombuf=1), "1": dict(tx_nombuf=2)},
+        # the port's read once, with the snapshot (port.since_start.snapshot), never summed; tx_nombuf per owner
+        # and summed
+        self.assertEqual(native.snapshot_shortages(status, TOKEN, "the snapshot"), dict(
+            port=dict(rx_nombuf=3, rx_missed=9), owners={"0": dict(tx_nombuf=1), "1": dict(tx_nombuf=2)},
             tx_nombuf=3))
-        self.assertIsNone(native.buffer_shortages({}, "the snapshot"))
+        self.assertEqual(native.port_snapshot(status, TOKEN, "the snapshot"), dict(rx_nombuf=3, rx_missed=9))
+        # no owner answered: none
+        self.assertIsNone(native.snapshot_shortages(status, "another", "the snapshot"))
+        self.assertIsNone(native.buffer_shortages(None, {}, "the snapshot"))
         old = ntcp_status(finished(), finished())
         for member in old["members"]:
-            del member["snapshot"]["counters"]["rx_missed"]
+            del member["snapshot"]["counters"]["tx_nombuf"]
         with self.assertRaisesRegex(stacks.StackError, r"the snapshot: ntcp owner 0's counters have no count "
-                                                       r"\['rx_missed'\] \(a shim before ntcp 814c331\)"):
-            native.buffer_shortages(native.answered(old, TOKEN), "the snapshot")
+                                                       r"\['tx_nombuf'\] \(a shim before ntcp 814c331\)"):
+            native.snapshot_shortages(old, TOKEN, "the snapshot")
+        # the port's read: none on the loopback link, one for another request, or one without counts (a port
+        # without device counters) is refused
+        no_port, unread = ntcp_status(finished()), ntcp_status(finished())
+        no_port["port"] = None
+        unread["port"]["since_start"]["snapshot"] = None
+        for broken, why in ((no_port, "names no port"), (unread, "were not read for"),
+                            (ntcp_status(finished(), port=dict(token="other", rx_nombuf=0, rx_missed=0)),
+                             "were not read for"),
+                            (ntcp_status(finished(), port=dict(token=TOKEN)),
+                             r"has no count \['rx_nombuf', 'rx_missed'\]")):
+            with self.subTest(why=why), self.assertRaisesRegex(stacks.StackError, f"the snapshot: .*{why}"):
+                native.snapshot_shortages(broken, TOKEN, "the snapshot")
         # none of them is a deviation or a problem
-        shortage = ntcp_status(finished(rx_nombuf=100, rx_missed=100, tx_nombuf=100))
+        shortage = ntcp_status(finished(tx_nombuf=100), port=dict(token=TOKEN, rx_nombuf=100, rx_missed=100))
         self.assertEqual((native.status_problems(shortage, TOKEN), native.status_deviations(shortage, TOKEN)),
                          ([], []))
 

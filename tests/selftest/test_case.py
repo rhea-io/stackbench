@@ -253,8 +253,11 @@ build = dict(profile="release", opt_level="3", debug=False, debug_level="0", deb
 # from /proc, unless FAKE_RMEM_MAX names another rmem_max.
 socket_buffers = dict(rmem_max=int(os.environ.get("FAKE_RMEM_MAX", "212992")), wmem_max=212992, source="proc",
                       min_rcvbuf=2304, min_sndbuf=4608, scaling_ratio=128)
+# The port's device counters as the status writer last read them with snapshot answers (none before).
+port_read = None
 def write():
-    status = dict(schema="ntcp-mux-status-v3", address=config["address"], owners=owners, threads=owners,
+    status = dict(schema="ntcp-mux-status-v4", address=config["address"], owners=owners, threads=owners,
+                  port=dict(since_start=dict(snapshot=port_read, finish=None)),
                   steering=dict(mode="rss"), tso=dict(requested=True, active=False),
                   checksum_offload=dict(requested=True, rx=True, tx=False), mbufs_per_queue=16383, build=build,
                   timer_wheel=dict(preset="datacenter", tick_ns=1024, slots=64, levels=13, coverage_ns=63 << 46),
@@ -295,6 +298,7 @@ while True:
         if any((m["snapshot"] or {}).get("token") != token for m in members):
             for m in members:
                 m["snapshot"] = dict(token=token, counters=counters, refusals=refusals, shim=shim)
+            port_read = dict(token=token, rx_nombuf=5, rx_missed=6)
             write()
     time.sleep(0.01)
 """
@@ -305,7 +309,7 @@ COUNTERS = dict(received=10, transmitted=10, discarded=0, backend_backpressure=0
                 memory_pressures=0, memory_pressure_us=0, memory_refused_opens=0, memory_refused_growths=0,
                 ledger_split_refusals=0, tcp_checksum_errors=0, ip_header_errors=0,
                 drops={name: 0 for name in case.stack_native.NTCP_DROP_REASONS}, drop_events_lost=0,
-                rx_nombuf=5, rx_missed=6, tx_nombuf=1, autocorked=0, out_segments=10,
+                tx_nombuf=1, autocorked=0, out_segments=10,
                 **{name: 0 for name in (*case.stack_native.LOSS_COUNTERS,
                                         *case.stack_native.RECEIVE_MEMORY_COUNTERS,
                                         *case.stack_native.RX_FRAME_COUNTERS,
@@ -417,15 +421,15 @@ class NtcpStatusTest(CaseTestBase):
         self.assertEqual(record["discarded_definition"], "drops.total")
         none = dict(reasons={}, total=0, events_lost=0)
         self.assertEqual(record["drops"], dict(owners={str(o): none for o in range(4)}, summed=none))
-        # the port's mbufs per queue, and its buffer shortages at the snapshot: the port's once, from owner 0,
-        # never summed; each owner's tx_nombuf and their sum
+        # the port's mbufs per queue, and its buffer shortages at the snapshot: the port's once, read with it
+        # (port.since_start.snapshot), never summed; each owner's tx_nombuf and their sum
         self.assertEqual(record["mbufs_per_queue"], 16383)
         # each owner's frame budget F as it started, the received frames its Network may hold by reference
         self.assertEqual(record["rx_frame_budget"], {str(o): 11775 for o in range(4)})
         self.assertEqual(record["timer_wheel"], dict(preset="datacenter", tick_ns=1024, slots=64, levels=13,
                                                      coverage_ns=63 << 46))
         self.assertEqual(record["buffer_shortages"], dict(
-            port=dict(rx_nombuf=5, rx_missed=6), port_owner=0,
+            port=dict(rx_nombuf=5, rx_missed=6),
             owners={str(o): dict(tx_nombuf=1) for o in range(4)}, tx_nombuf=4))
         self.assertEqual(record["deviations"], [])
         # the owners keep ntcp's default buffer memory: the configuration names none

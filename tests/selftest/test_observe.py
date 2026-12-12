@@ -76,7 +76,7 @@ QUIET = dict(received=0, transmitted=0, discarded=0, handed_off=0, handoffs_rece
              memory_pressure_us=0, memory_refused_opens=0, memory_refused_growths=0, ledger_split_refusals=0,
              drops=dict.fromkeys(native.NTCP_DROP_REASONS, 0), drop_events_lost=0,
              fast_path=dict(supported=True, active=False, retx_ring_live=0, rx_fallbacks=dict(seq_out_of_order=0)),
-             **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS, *native.PORT_BUFFER_COUNTERS,
+             **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS,
                                      *native.OWNER_BUFFER_COUNTERS, *native.AUTOCORK_COUNTERS,
                                      *native.RECEIVE_MEMORY_COUNTERS, *native.RX_FRAME_COUNTERS,
                                      *native.ICMP_COUNTERS)})
@@ -289,12 +289,18 @@ class Owners:
     record (stacks/ntcp/src/residence.rs), whose growth "residence" is the samples per answer: each a
     response, a lower bound in the 1024 ns bucket, an upper in the 2048 ns one, no deferral, a pickup wait of 0, its
     time in the owner in the 1024 ns bucket, none ahead, and one rx drive in the 1024 ns bucket (the longest rx drive);
-    its tick_ns grows by a second at every answer."""
+    its tick_ns grows by a second at every answer. The port's device counters (PORT_BUFFER_COUNTERS), read once
+    per poll that answers a token, grow by `port_growth` ({counter: per read}) and are written as the status
+    writer does: port.since_start.snapshot with the token, none in an owner's counters."""
 
-    def __init__(self, path, owners=4, answering=None, growth=None, steering=None, residence=False):
+    def __init__(self, path, owners=4, answering=None, growth=None, steering=None, residence=False,
+                 port_growth=None):
         self.path, self.owners = Path(path), owners
         self.answering = set(range(owners) if answering is None else answering)
         self.growth = growth or {}
+        self.port_growth = port_growth or {}
+        self.port = dict.fromkeys(native.PORT_BUFFER_COUNTERS, 0)
+        self.port_read = None
         self.counters = {o: json.loads(json.dumps(QUIET)) for o in range(owners)}
         # keys sorted, as the shim's serde_json writes them
         self.refusals = {o: dict(eaddrnotavail=0, emfile=0, enomem=0) for o in range(owners)}
@@ -321,11 +327,16 @@ class Owners:
     def write(self):
         self.path.write_text(json.dumps(dict(
             schema=native.NTCP_STATUS_SCHEMA, address="198.18.0.1", owners=self.owners, steering=self.steering,
+            port=dict(since_start=dict(snapshot=self.port_read, finish=None)),
             members=[dict(owner=o, address="198.18.0.1", state="running", snapshot=self.snapshots[o])
                      for o in range(self.owners)])))
 
     def poll(self, _seconds):
         token = Path(str(self.path) + ".snapshot").read_text().strip()
+        if any((self.snapshots[owner] or {}).get("token") != token for owner in self.answering):
+            for name, step in self.port_growth.items():
+                self.port[name] += step
+            self.port_read = dict(self.port, token=token)
         for owner in self.answering:
             if (self.snapshots[owner] or {}).get("token") != token:
                 shim = self.shims[owner]
@@ -1134,26 +1145,49 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(problems, ["ntcp owner 0: counter timeouts went back by 1"])
 
     def test_the_ports_buffer_shortages_are_taken_once_and_the_owners_tx_ones_summed(self):
-        # the port's counters grow alike in every owner (each reads the port's), tx_nombuf is each owner's own;
-        # none is a discard
+        # the port's counters are read once per snapshot (port.since_start.snapshot), in no owner's counters;
+        # tx_nombuf is each owner's own; none is a discard
         port = dict(rx_nombuf=7, rx_missed=11)
-        owners = Owners(self.status, growth={o: dict(port, tx_nombuf=o) for o in range(4)})
+        owners = Owners(self.status, growth={o: dict(tx_nombuf=o) for o in range(4)}, port_growth=port)
         _, (fields, problems) = self.window(self.hooks(owners))
         self.assertEqual(problems, [])
-        self.assertEqual(fields["buffers"], dict(port=port, port_owner=0,
-                                                 owners={str(o): dict(tx_nombuf=o) for o in range(4)}, tx_nombuf=6))
+        self.assertEqual(fields["buffers"], dict(port=port, owners={str(o): dict(tx_nombuf=o) for o in range(4)},
+                                                 tx_nombuf=6))
+        self.assertEqual({phase: set(fields["snapshots"][phase]["port"]) for phase in ("begin", "end")},
+                         {phase: set(native.PORT_BUFFER_COUNTERS) for phase in ("begin", "end")})
+        for o in range(4):
+            for name in native.PORT_BUFFER_COUNTERS:
+                self.assertNotIn(name, fields["owners"][str(o)]["counters"])
         self.assertEqual(fields["drops"]["summed"]["total"], 0)
         self.assertEqual({fields["owners"][str(o)]["counters"]["discarded"] for o in range(4)}, {0})
-        # an owner without both snapshots: the port's from the lowest that has them
-        owners = Owners(self.status, answering=[1, 2, 3], growth={o: dict(port, tx_nombuf=1) for o in range(4)})
+        # an owner without both snapshots: the port's read once all the same
+        owners = Owners(self.status, answering=[1, 2, 3], growth={o: dict(tx_nombuf=1) for o in range(4)},
+                        port_growth=port)
         _, (fields, problems) = self.window(self.hooks(owners), "w2")
         self.assertEqual(len(problems), 2, problems)
-        self.assertEqual((fields["buffers"]["port_owner"], fields["buffers"]["port"], fields["buffers"]["tx_nombuf"]),
-                         (1, port, 3))
+        self.assertEqual((fields["buffers"]["port"], fields["buffers"]["tx_nombuf"]), (port, 3))
         # they only grow: one that went back is a problem
-        owners = Owners(self.status, growth={2: dict(rx_missed=-1)})
+        owners = Owners(self.status, port_growth=dict(rx_missed=-1))
         _, (_, problems) = self.window(self.hooks(owners), "w3")
-        self.assertEqual(problems, ["ntcp owner 2: counter rx_missed went back by 1"])
+        self.assertEqual(problems, ["the port's counter rx_missed went back by 1"])
+
+    def test_a_port_read_for_another_request_or_without_counts_is_refused(self):
+        # a status whose port read names another token than the snapshot's (or none), or holds no counts (a
+        # port without device counters), fails the window's snapshot: nothing is taken from it
+        for read, why in ((lambda token: dict(token="other", rx_nombuf=0, rx_missed=0), "were not read for"),
+                          (lambda token: dict(token=token), "has no count")):
+            with self.subTest(why=why):
+                owners = Owners(self.status)
+                poll = owners.poll
+
+                def broken(seconds, poll=poll, owners=owners, read=read):
+                    poll(seconds)
+                    token = Path(str(owners.path) + ".snapshot").read_text().strip()
+                    owners.port_read = read(token)
+                    owners.write()
+                owners.poll = broken
+                with self.assertRaisesRegex(stacks.StackError, why):
+                    self.window(self.hooks(owners))
 
     def test_autocorking_per_owner_and_summed_beside_out_segments(self):
         growth = {0: dict(autocorked=3, out_segments=40), 1: dict(out_segments=20), 2: dict(autocorked=1, out_segments=10),
@@ -1462,7 +1496,8 @@ class HooksTest(unittest.TestCase):
         _, (fields, problems) = self.window(self.hooks(owners, later=Now))
         self.assertEqual((problems, delays), ([], [15.0]))
         self.assertEqual(fields["snapshots"]["mid"], dict(token="v-4-w-mid", unanswered=[],
-                                                          seconds=fields["snapshots"]["mid"]["seconds"]))
+                                                          seconds=fields["snapshots"]["mid"]["seconds"],
+                                                          port=dict(rx_nombuf=0, rx_missed=0)))
         self.assertEqual(fields["owners"]["1"]["connections_mid"], dict(open=1, nagle=0, listed=listed))
         self.assertEqual(fields["owners"]["0"]["connections_mid"], dict(open=0, nagle=0, listed=[]))
         # the window's histograms grew by two answers each (mid and end), summed over the owners

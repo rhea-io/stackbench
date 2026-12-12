@@ -665,7 +665,7 @@ class CaseRunner:
         (stacks.native.mbufs_per_queue()), each owner's frame budget F (stacks.native.rx_frame_budgets(): a DPDK owner
         without one fails the case), the owners' timer wheel (stacks.native.timer_wheel()) and the packet
         buffers the port ran short of at the counter snapshot
-        (stacks.native.buffer_shortages()), and return its problems."""
+        (stacks.native.snapshot_shortages()), and return its problems."""
         path = self.ctx.native.get("status")
         if not path:
             return []
@@ -695,8 +695,8 @@ class CaseRunner:
         self.record["mbufs_per_queue"] = stack_native.mbufs_per_queue(status) if written else None
         self.record["rx_frame_budget"] = stack_native.rx_frame_budgets(status) if written else None
         self.record["timer_wheel"] = stack_native.timer_wheel(status) if written else None
-        self.record["buffer_shortages"] = stack_native.buffer_shortages(
-            stack_native.answered(status, token), "the counter snapshot") if written else None
+        self.record["buffer_shortages"] = stack_native.snapshot_shortages(
+            status, token, "the counter snapshot") if written else None
         self.record["memory"] = stack_native.memory_counters(status, token) if written else None
         self.record["deviations"] = stack_native.status_deviations(status, token) if written else None
         residence = bool(self.ctx.native.get("residence"))
