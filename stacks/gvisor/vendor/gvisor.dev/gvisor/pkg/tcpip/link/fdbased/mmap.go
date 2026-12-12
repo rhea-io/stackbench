@@ -41,7 +41,7 @@ const (
 // We overallocate the frame size to accommodate space for the
 // TPacketHdr+RawSockAddrLinkLayer+MAC header and any padding.
 //
-// Memory allocated for the ring buffer: tpBlockSize * tpBlockNR = 2 MiB
+// Memory mapped for the ring buffer: tpBlockSize * tpBlockNR = 268,959,744 B
 //
 // NOTE:
 //
@@ -50,12 +50,28 @@ const (
 //
 //	For details see PACKET_MMAP setting constraints in
 //	https://www.kernel.org/doc/Documentation/networking/packet_mmap.txt
+//
+// STACKBENCH: tpBlockNR is 128, not upstream's 1, so the ring has 4,096
+// frames instead of 32. Reason:
+// runsc's 32-frame PacketMMap ring dropped 11.1% of RX frames (tp_drops 133,704 / 1,206,142, run 6ef010bf)
+// user decision D3; size per D1: 4 queues x 1,024 packets
+//
+// Each block still holds 32 frames, 2,101,248 B = 513 pages with no tail, and
+// packet_mmap maps the blocks back to back, so frame i is at i*tpFrameSize in
+// ringBuffer across blocks. The kernel allocates each block at
+// get_order(tpBlockSize) = order 10, 4 MiB (af_packet.c alloc_pg_vec, v6.8).
 const (
 	tpFrameSize = 65536 + 128
 	tpBlockSize = tpFrameSize * 32
-	tpBlockNR   = 1
+	tpBlockNR   = 128
 	tpFrameNR   = (tpBlockSize * tpBlockNR) / tpFrameSize
 )
+
+// PacketMMapRing returns the PACKET_RX_RING geometry the PacketMMap dispatcher
+// requests (STACKBENCH: exported for the bridge's startup report).
+func PacketMMapRing() (frameSize, blockSize, blockNR, frameNR int) {
+	return tpFrameSize, tpBlockSize, tpBlockNR, tpFrameNR
+}
 
 // tPacketAlign aligns the pointer v at a tPacketAlignment boundary. Direct
 // translation of the TPACKET_ALIGN macro in <linux/if_packet.h>.

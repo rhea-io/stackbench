@@ -1370,7 +1370,7 @@
       "origin": "upstream"
     },
     "pkg/tcpip/link/fdbased/mmap.go": {
-      "sha256": "11010124c4aa94be53679f936b98789ad361efd5762dbf483d58215f9edfeed0",
+      "sha256": "636017ec3fe4f12e762f96c9191e13b43362a13b8126eda1fa2b93ac95b69ff0",
       "origin": "patched",
       "upstream_sha256": "24f0f98ad6d082438d3d571b733745b806e40e3b75cfaafb1fea09209de03509"
     },
@@ -1913,6 +1913,16 @@
       "nil_check_upstream_commit": "6a7e4c21021d2a9900794fbaa5adc466262ec241",
       "nil_check_upstream_source": "pkg/tcpip/link/fdbased/processors.go:65-70 (processor.deliverPackets)",
       "description": "Backport: Attach(nil) clears the dispatcher and unlocks e.mu before e.Wait(), so a dispatcher that read a frame after Stop() is not blocked on e.mu.RLock(). The nil checks in the readv, recvmmsg and mmap dispatchers (packet_dispatchers.go, mmap.go) come from upstream's later dispatcher nil check in pkg/tcpip/link/fdbased/processors.go (processor.deliverPackets, lines 65-70 at upstream commit 6a7e4c21021d2a9900794fbaa5adc466262ec241, \"Fix race during fdbased endpoint teardown\"). Upstream drops the queued packets and keeps reading; here dispatch() returns false, ending the dispatch loop, because a nil dispatcher is only set by Attach(nil) after Stop(). The nil checks are on the data path: one compare per dispatch() call, after the e.mu read of the dispatcher; they fire only after Attach(nil)."
+    },
+    {
+      "file": "patches/fdbased-mmap-ring-4096.patch",
+      "files": [
+        "pkg/tcpip/link/fdbased/mmap.go"
+      ],
+      "deviation": "delivery path",
+      "ruling": "user decision D3; size per D1: 4 queues x 1,024 packets",
+      "reason": "runsc's 32-frame PacketMMap ring dropped 11.1% of RX frames (tp_drops 133,704 / 1,206,142, run 6ef010bf)",
+      "description": "Stackbench deviation: the PacketMMap dispatcher's PACKET_RX_RING gets tpBlockNR 128 instead of upstream's 1, so tpFrameNR is 4,096 instead of 32; each block keeps 32 frames of 65,664 B (2,101,248 B, 513 pages, no inter-block tail), so frames stay contiguous in the mmap and ringOffset*tpFrameSize indexes across blocks. 268,959,744 B are mapped; Linux allocates each block at get_order(2,101,248) = order 10, 536,870,912 B in all. PacketMMapRing exports the requested geometry for the bridge's startup report."
     }
   ],
   "vendor": {
@@ -2456,7 +2466,7 @@
       "gvisor.dev/gvisor/pkg/tcpip/link/channel/channel.go": "fc45bfb0bb219ed24696cc9b67f499a235dba3359f07706b1ded96d73f25d071",
       "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/endpoint.go": "d311eeac8b0d693602795148d6a643e7fccd43f99ee0c9cb9e0ca6df53b47eac",
       "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/endpoint_unsafe.go": "a57c74d7808a72b5c076f929921e3987679c26859c5ae0162b63e0d3006dc041",
-      "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/mmap.go": "24f0f98ad6d082438d3d571b733745b806e40e3b75cfaafb1fea09209de03509",
+      "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/mmap.go": "636017ec3fe4f12e762f96c9191e13b43362a13b8126eda1fa2b93ac95b69ff0",
       "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/mmap_stub.go": "d398b134b5b84723fd1b33e1d2bf0881b30ada7bdaf466539c442def874430fd",
       "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/mmap_unsafe.go": "7aa617171fb476d9075033414deadde10fe7559f410772ccf6298a1dff1afaea",
       "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/packet_dispatchers.go": "583997959522ee6e387323388e79f9cc13e8338cad08da890589102af98a53c7",

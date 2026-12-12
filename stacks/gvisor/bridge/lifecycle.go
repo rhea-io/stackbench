@@ -150,7 +150,7 @@ func checkOffloads(name string) int {
 // maxMTU is the largest MTU whose frames fdbased's readv and recvmmsg
 // dispatchers read whole: they read into the fdbased.BufConfig buffers and cannot
 // tell a longer frame was cut. The PacketMMap dispatcher's 65664 B ring frames
-// (fdbased/mmap.go:54) hold any such frame after the kernel's 66 B TPACKET_V1
+// (fdbased/mmap.go:64) hold any such frame after the kernel's 66 B TPACKET_V1
 // offset.
 func maxMTU() int {
 	frame := 0
@@ -269,6 +269,19 @@ func dispatchMode(release string) (fdbased.PacketDispatchMode, error) {
 	return fdbased.RecvMMsg, nil
 }
 
+// reportRing prints, once at init, the PACKET_RX_RING geometry the PacketMMap
+// dispatcher requests (fdbased.PacketMMapRing, the constants its tPacketReq is
+// built from), or that the link reads without a ring.
+func reportRing(mode fdbased.PacketDispatchMode) {
+	if mode != fdbased.PacketMMap {
+		fmt.Fprintf(os.Stderr, "gvisor packet_mmap ring: off (dispatch=%v)\n", mode)
+		return
+	}
+	frameSize, blockSize, blocks, frames := fdbased.PacketMMapRing()
+	fmt.Fprintf(os.Stderr, "gvisor packet_mmap ring: frames=%d frame_size=%d block_size=%d blocks=%d bytes=%d\n",
+		frames, frameSize, blockSize, blocks, blockSize*blocks)
+}
+
 // hostRelease is the running kernel's uname release.
 func hostRelease() (string, error) {
 	var u unix.Utsname
@@ -376,6 +389,7 @@ func initDevice(device, address, gateway string) int {
 		fmt.Fprintf(os.Stderr, "gvisor: fdbased link: %v\n", err)
 		return fail(-int(syscall.EIO))
 	}
+	reportRing(opts.PacketDispatchMode)
 	s, n := newStack()
 	if n != 0 {
 		return fail(n)
