@@ -58,15 +58,54 @@ pub struct RxTimestamps {
 }
 
 /// A DPDK queue's packets sent by extbuf (HostedQueue::tx_external), and
-/// whether it sends so (HostedQueue::zero_copy_error is none), with its TX
-/// bursts and flushes. Read for the status alone, never on a request.
+/// whether it sends so (HostedQueue::zero_copy_error is none), with the
+/// packets it copied instead and its TX bursts and flushes. Read for the
+/// status alone, never on a request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TxExternal {
     pub port: u16,
     pub queue: u16,
     pub packets: u64,
     pub zero_copy: bool,
+    pub copied: TxCopyRefusals,
     pub bursts: TxBursts,
+}
+
+/// A DPDK queue's packets with payload above its tx_copybreak that it
+/// copied while zero-copy TX was on, because the payload could not go as
+/// external buffers (ntcp-io-dpdk's TxCopyRefusals, since ntcp 5b1e44f0),
+/// each under the first reason that refused it, each only growing.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TxCopyRefusals {
+    /// The header did not fit the head mbuf.
+    pub head_room: TxCopied,
+    /// The descriptors exceeded the queue's segment or TSO limit.
+    pub segment_limit: TxCopied,
+    /// A payload part was in memory the device cannot address.
+    pub not_dma_backed: TxCopied,
+}
+
+/// The copied packets of one TxCopyRefusals reason and their payload
+/// octets, the header not included (ntcp-io-dpdk's TxCopied).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TxCopied {
+    pub packets: u64,
+    pub bytes: u64,
+}
+
+#[cfg(feature = "dpdk")]
+impl From<ntcp_io_dpdk::TxCopyRefusals> for TxCopyRefusals {
+    fn from(refusals: ntcp_io_dpdk::TxCopyRefusals) -> Self {
+        let copied = |c: ntcp_io_dpdk::TxCopied| TxCopied {
+            packets: c.packets,
+            bytes: c.bytes,
+        };
+        Self {
+            head_room: copied(refusals.head_room),
+            segment_limit: copied(refusals.segment_limit),
+            not_dma_backed: copied(refusals.not_dma_backed),
+        }
+    }
 }
 
 /// The bins of TxBursts::accepted_per_burst: ntcp-io-dpdk's TX stage (32
@@ -606,6 +645,7 @@ impl Backend for ntcp_io_dpdk::HostedQueue {
             queue: self.queue(),
             packets: ntcp_io_dpdk::HostedQueue::tx_external(self),
             zero_copy: self.zero_copy_error().is_none(),
+            copied: ntcp_io_dpdk::HostedQueue::tx_copy_refusals(self).into(),
             bursts: {
                 let s = self.dpdk().tx_queue_stats();
                 TxBursts {
@@ -918,5 +958,31 @@ mod tests {
         assert_eq!(Wire(a).tx_completion(), TxCompletion::Synchronous);
         let hub = Hub::new(vec![b]).unwrap();
         assert_eq!(hub.tx_completion(), TxCompletion::Synchronous);
+    }
+
+    /// ntcp-io-dpdk's copy refusals, each reason and count its own value,
+    /// arrive under the same names.
+    #[cfg(feature = "dpdk")]
+    #[test]
+    fn the_copy_refusals_keep_their_reasons() {
+        let copied = |packets, bytes| ntcp_io_dpdk::TxCopied { packets, bytes };
+        let refusals = TxCopyRefusals::from(ntcp_io_dpdk::TxCopyRefusals {
+            head_room: copied(2, 3),
+            segment_limit: copied(5, 7),
+            not_dma_backed: copied(11, 13),
+        });
+        let copied = |packets, bytes| TxCopied { packets, bytes };
+        assert_eq!(
+            refusals,
+            TxCopyRefusals {
+                head_room: copied(2, 3),
+                segment_limit: copied(5, 7),
+                not_dma_backed: copied(11, 13),
+            }
+        );
+        assert_eq!(
+            TxCopyRefusals::from(ntcp_io_dpdk::TxCopyRefusals::default()),
+            TxCopyRefusals::default()
+        );
     }
 }

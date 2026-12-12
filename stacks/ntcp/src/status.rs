@@ -84,6 +84,10 @@
 //!                               "connections": {"open": 0, "nagle": 0,
 //!                                               "listed": [...]},
 //!                               "tx": {"zero_copy": true, "external": 0,
+//!                                      "copied": {"head_room": {"packets": 0,
+//!                                                               "bytes": 0},
+//!                                                 "segment_limit": {...},
+//!                                                 "not_dma_backed": {...}},
 //!                                      "flush_attempts": 0, ...}},
 //!               "poll_gap": null | {"unit": "tsc_cycles", "tsc_hz": 2100000000,
 //!                                   "bucket_scheme": "...", "count": 0,
@@ -228,8 +232,16 @@
 //! is no count.
 //! "tx", on an owner of a DPDK queue alone, is that queue's TX when the
 //! counts were taken (engine.rs TxExternal): "zero_copy", whether it sends
-//! payload by extbuf (ntcp-io-dpdk's zero_copy_error is none), and
-//! "external", the packets it sent so (ntcp's count, only growing); and its
+//! payload by extbuf (ntcp-io-dpdk's zero_copy_error is none);
+//! "external", the packets it sent so (ntcp's count, only growing);
+//! "copied", the packets with payload above its tx_copybreak that it copied
+//! although zero-copy TX was on (ntcp-io-dpdk's tx_copy_refusals), each
+//! under the first reason the payload could not go by extbuf:
+//! "head_room" (the header did not fit the head mbuf), "segment_limit"
+//! (the head, one descriptor per payload part and any pad exceeded the
+//! queue's segment or TSO limit) and "not_dma_backed" (a payload part in
+//! memory the device cannot address), each with its "packets" and their
+//! payload "bytes" (the header not included), only growing; and its
 //! bursts and flushes (TxBursts, ntcp-io-dpdk's TxQueueStats), each only
 //! growing: "flush_attempts" (flush_transmit calls) and "empty_flushes"
 //! (those with nothing staged), "burst_calls" (rte_eth_tx_burst calls with
@@ -1370,6 +1382,7 @@ pub fn tx(tx: &crate::engine::TxExternal) -> Value {
     json!({
         "zero_copy": tx.zero_copy,
         "external": tx.packets,
+        "copied": tx_copied(&tx.copied),
         "flush_attempts": s.empty_flushes.wrapping_add(s.nonempty_flushes),
         "empty_flushes": s.empty_flushes,
         "burst_calls": s.bursts,
@@ -1380,6 +1393,17 @@ pub fn tx(tx: &crate::engine::TxExternal) -> Value {
         "zero_bursts": s.accepted_per_burst[0],
         "completion_cleanup_calls": s.cleanup_polls,
         "completion_descriptor_status_calls": s.descriptor_status_polls,
+    })
+}
+
+/// A DPDK queue's copy refusals as "tx"'s "copied" names them (module
+/// docs).
+pub fn tx_copied(copied: &crate::engine::TxCopyRefusals) -> Value {
+    let reason = |c: &crate::engine::TxCopied| json!({"packets": c.packets, "bytes": c.bytes});
+    json!({
+        "head_room": reason(&copied.head_room),
+        "segment_limit": reason(&copied.segment_limit),
+        "not_dma_backed": reason(&copied.not_dma_backed),
     })
 }
 
@@ -3750,6 +3774,7 @@ mod tests {
             queue: 1,
             packets: 17,
             zero_copy: true,
+            copied: Default::default(),
             bursts,
         });
         let mut bins = vec![0u64; 33];
@@ -3762,6 +3787,11 @@ mod tests {
             json!({
                 "zero_copy": true,
                 "external": 17,
+                "copied": {
+                    "head_room": {"packets": 0, "bytes": 0},
+                    "segment_limit": {"packets": 0, "bytes": 0},
+                    "not_dma_backed": {"packets": 0, "bytes": 0},
+                },
                 "flush_attempts": 13,
                 "empty_flushes": 9,
                 "burst_calls": 7,
@@ -3790,8 +3820,64 @@ mod tests {
             queue: 1,
             packets: 0,
             zero_copy: false,
+            copied: Default::default(),
         });
         assert_eq!(wrapped["packets_offered"], 1);
+    }
+
+    /// Each copy-refusal reason under its own name, its packets and their
+    /// payload bytes apart: a queue that sends every payload by extbuf
+    /// counts none, one that copied a known set counts exactly it.
+    #[test]
+    fn tx_names_each_copy_refusal_reason_with_its_packets_and_payload_bytes() {
+        let queue = |copied| crate::engine::TxExternal {
+            port: 0,
+            queue: 1,
+            packets: 40,
+            zero_copy: true,
+            copied,
+            bursts: crate::engine::TxBursts {
+                bursts: 0,
+                packets: 0,
+                nonempty_flushes: 0,
+                empty_flushes: 0,
+                partial_bursts: 0,
+                unaccepted_packets: 0,
+                cleanup_polls: 0,
+                descriptor_status_polls: 0,
+                accepted_per_burst: [0; crate::engine::TX_BURST_BINS],
+            },
+        };
+        let reasons = |value: &Value| {
+            ["head_room", "segment_limit", "not_dma_backed"]
+                .map(|r| ["packets", "bytes"].map(|n| value["copied"][r][n].as_u64().unwrap()))
+        };
+        // All external: nothing copied, every count present as 0.
+        let all_external = tx(&queue(Default::default()));
+        assert_eq!(reasons(&all_external), [[0, 0]; 3]);
+        // Three 1448-byte segments with a header past the head mbuf's room,
+        // two of 9 non-adjacent 1000-byte chunk ranges (over the segment
+        // limit of 8) and five 300-byte heap payloads.
+        let copied = |packets, payload| crate::engine::TxCopied {
+            packets,
+            bytes: packets * payload,
+        };
+        let refused = tx(&queue(crate::engine::TxCopyRefusals {
+            head_room: copied(3, 1448),
+            segment_limit: copied(2, 9 * 1000),
+            not_dma_backed: copied(5, 300),
+        }));
+        assert_eq!(reasons(&refused), [[3, 4344], [2, 18000], [5, 1500]]);
+        assert_eq!(
+            refused["copied"],
+            json!({
+                "head_room": {"packets": 3, "bytes": 4344},
+                "segment_limit": {"packets": 2, "bytes": 18000},
+                "not_dma_backed": {"packets": 5, "bytes": 1500},
+            })
+        );
+        // The packets sent by extbuf stay apart.
+        assert_eq!(refused["external"], 40);
     }
 
     #[test]

@@ -3465,6 +3465,8 @@ mod tests {
         poll_window: Option<ntcp_io::RxPollWindow>,
         /// What stack_counters tells.
         stack_counters: Counters,
+        /// What tx_external tells (None: no DPDK queue, as loopback).
+        tx: Option<crate::engine::TxExternal>,
         /// Frames queued on the RX ring, which full drives take, up to
         /// their budget each, once `arrivals` ran out.
         ring: usize,
@@ -3638,7 +3640,7 @@ mod tests {
             ntcp_native::IcmpOutputCounters::default()
         }
         fn tx_external(&self) -> Option<crate::engine::TxExternal> {
-            None
+            self.drives.borrow().tx
         }
         fn set_wake_fd(&mut self, _: OwnedFd) -> ntcp_native::Result<()> {
             unimplemented!()
@@ -3864,6 +3866,90 @@ mod tests {
             );
             assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), n);
         }
+        std::fs::remove_file(request).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// The queue's copy refusals reach the status where its external count
+    /// does: in each snapshot answer, read when it is answered, and in the
+    /// finish's shim counts; an owner without a DPDK queue has neither.
+    #[test]
+    fn the_snapshots_and_the_finish_carry_the_queues_copy_refusals() {
+        let (mut owner, drives) = busy(1, &[]);
+        let queue = |external, copied| crate::engine::TxExternal {
+            port: 0,
+            queue: 0,
+            packets: external,
+            zero_copy: true,
+            copied,
+            bursts: crate::engine::TxBursts {
+                bursts: 0,
+                packets: 0,
+                nonempty_flushes: 0,
+                empty_flushes: 0,
+                partial_bursts: 0,
+                unaccepted_packets: 0,
+                cleanup_polls: 0,
+                descriptor_status_polls: 0,
+                accepted_per_burst: [0; crate::engine::TX_BURST_BINS],
+            },
+        };
+        let copied = |packets, payload| crate::engine::TxCopied {
+            packets,
+            bytes: packets * payload,
+        };
+        // The window's start: 64 packets sent by extbuf, none copied. Its
+        // end: 7 more, and 4 copied for want of head room (1448 bytes
+        // each), 1 over the segment limit (9 chunk ranges of 1000) and 6
+        // heap payloads of 300. The finish: 2 more heap payloads.
+        let refusals = |head_room, segment_limit, not_dma_backed| crate::engine::TxCopyRefusals {
+            head_room: copied(head_room, 1448),
+            segment_limit: copied(segment_limit, 9 * 1000),
+            not_dma_backed: copied(not_dma_backed, 300),
+        };
+        let start = queue(64, refusals(0, 0, 0));
+        let end = queue(71, refusals(4, 1, 6));
+        let finish = queue(71, refusals(4, 1, 8));
+        let read = |tx: &serde_json::Value| {
+            ["head_room", "segment_limit", "not_dma_backed"]
+                .map(|r| ["packets", "bytes"].map(|n| tx["copied"][r][n].as_u64().unwrap()))
+        };
+        let path = std::env::temp_dir().join(format!("ntcp-tx-copied-{}.json", std::process::id()));
+        let (status, mut writer) = status::Status::unstarted(
+            path.clone(),
+            Default::default(),
+            &[Ipv4Addr::LOCALHOST],
+            None,
+        )
+        .unwrap();
+        let request = status.request_path();
+        owner.answerer = Some(status.answerer(0).unwrap());
+        for (token, tx, external, expected) in [
+            ("start", start, 64, [[0, 0], [0, 0], [0, 0]]),
+            ("end", end, 71, [[4, 5792], [1, 9000], [6, 1800]]),
+        ] {
+            drives.borrow_mut().tx = Some(tx);
+            std::fs::write(&request, token).unwrap();
+            writer.step(true, 0).unwrap();
+            owner.sync().unwrap();
+            assert!(writer.step(false, 0).unwrap());
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let snapshot = &value["members"][0]["snapshot"];
+            assert_eq!(snapshot["token"], token);
+            let tx = &snapshot["shim"]["tx"];
+            assert_eq!(
+                (tx["external"].as_u64(), read(tx)),
+                (Some(external), expected),
+                "{token}"
+            );
+        }
+        drives.borrow_mut().tx = Some(finish);
+        let shim = owner.shim_status(0);
+        assert_eq!(read(&shim["tx"]), [[4, 5792], [1, 9000], [8, 2400]]);
+        // No DPDK queue: no "tx", so no "copied", rather than zeros.
+        drives.borrow_mut().tx = None;
+        assert_eq!(owner.shim_status(0).get("tx"), None);
         std::fs::remove_file(request).unwrap();
         std::fs::remove_file(path).unwrap();
     }

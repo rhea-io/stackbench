@@ -5674,6 +5674,9 @@ fn without_residence_the_status_and_the_owners_are_as_before() {
         assert_eq!(end.get("residence").is_some(), on, "{end}");
         for member in end["members"].as_array().unwrap() {
             assert_eq!(member["shim"].get("residence").is_some(), on, "{member}");
+            // The loopback link has no DPDK queue: no "tx" (external,
+            // copied), rather than zeros.
+            assert_eq!(member["shim"].get("tx"), None, "{member}");
         }
         floors.push(end["members"][0]["buffer_floor"].as_u64().unwrap());
     }
