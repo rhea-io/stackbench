@@ -636,6 +636,7 @@
   {
    "setting": "TCP buffer memory thresholds (low/pressure/max)",
    "category": "S",
+   "category_note": "charged by bytes held, not by SO_*BUF size: the SPDK cell's 32 MiB request bounds nothing here; held bytes stay within data in flight (4 x 131,096 B per connection)",
    "our": {
     "file": "tests/stacks/native.py",
     "absent": "memory_bytes=(?!,|status\\[\"memory_bytes\"\\])",
