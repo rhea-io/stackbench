@@ -17,6 +17,7 @@ extern "C" {
 struct fake_port_segment {
     uint16_t dst_port;
     uint32_t payload;
+    uint16_t mbufs; /* the transmitted mbuf chain's nb_segs */
 };
 
 struct fake_port_record {
@@ -26,6 +27,8 @@ struct fake_port_record {
     /* rte_eth_rx_queue_setup(): ring size and the pool's mbuf data room. */
     uint16_t rx_desc;
     uint16_t rx_data_room;
+    /* rte_eth_tx_queue_setup(): ring size. */
+    uint16_t tx_desc;
     /* Wire: TCP segments sent and the mbuf chains handed to receive. */
     uint32_t syn_count;
     uint32_t syn_mss_min;

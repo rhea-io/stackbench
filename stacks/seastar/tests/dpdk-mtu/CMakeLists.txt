@@ -13,9 +13,10 @@ target_compile_options(fake_port PRIVATE -Wall -Wextra -Werror
 target_compile_definitions(fake_port PRIVATE ALLOW_INTERNAL_API)
 target_link_libraries(fake_port PRIVATE PkgConfig::DPDK)
 
-add_executable(dpdk_mtu_test dpdk_mtu_test.cc)
+add_executable(dpdk_mtu_test dpdk_mtu_test.cc fake_mlx5.c)
 target_compile_options(dpdk_mtu_test PRIVATE -Wall -Wextra -Werror)
-# rte_eal_init is interposed for libseastar.
+# rte_eal_init and, with --hugepages, fake_mlx5.c's device calls are interposed
+# for libseastar.
 set_target_properties(dpdk_mtu_test PROPERTIES ENABLE_EXPORTS ON)
 target_link_libraries(dpdk_mtu_test PRIVATE fake_port Seastar::seastar PkgConfig::DPDK ${CMAKE_DL_LIBS})
 

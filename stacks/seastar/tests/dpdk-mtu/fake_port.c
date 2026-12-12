@@ -106,9 +106,9 @@ static int fake_rx_queue_setup(struct rte_eth_dev* dev, uint16_t qid, uint16_t n
 static int fake_tx_queue_setup(struct rte_eth_dev* dev, uint16_t qid, uint16_t nb_desc, unsigned int socket,
                                const struct rte_eth_txconf* conf)
 {
-    (void)nb_desc;
     (void)socket;
     (void)conf;
+    rec.tx_desc = nb_desc;
     dev->data->tx_queues[qid] = &tx_queue;
     return 0;
 }
@@ -125,8 +125,8 @@ static const struct eth_dev_ops ops = {
     .tx_queue_setup = fake_tx_queue_setup,
 };
 
-/* Records the TCP payload length and a SYN's MSS option. */
-static void inspect(const uint8_t* frame, uint32_t len)
+/* Records the TCP payload length, its mbuf count and a SYN's MSS option. */
+static void inspect(const uint8_t* frame, uint32_t len, uint16_t mbufs)
 {
     const struct rte_ether_hdr* eh = (const struct rte_ether_hdr*)frame;
     if (len < sizeof(*eh) + sizeof(struct rte_ipv4_hdr) || eh->ether_type != rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
@@ -147,6 +147,7 @@ static void inspect(const uint8_t* frame, uint32_t len)
         if (rec.tx_segment_count < FAKE_PORT_TX_SEGMENTS) {
             rec.tx_segments[rec.tx_segment_count].dst_port = rte_be_to_cpu_16(th->dst_port);
             rec.tx_segments[rec.tx_segment_count].payload = payload;
+            rec.tx_segments[rec.tx_segment_count].mbufs = mbufs;
         }
         ++rec.tx_segment_count;
     }
@@ -194,7 +195,7 @@ static uint16_t fake_tx(void* queue, struct rte_mbuf** pkts, uint16_t n)
                 memcpy(data, read, len);
             }
             loop[loop_tail % LOOP_SLOTS].len = len;
-            inspect(data, len);
+            inspect(data, len, m->nb_segs);
             ++loop_tail;
         }
         rte_pktmbuf_free(m);

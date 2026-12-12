@@ -131,12 +131,6 @@ static constexpr uint16_t default_ring_size      = 512;
 
 static constexpr uint16_t rx_gc_thresh           = 64;
 
-//
-// No need to keep more descriptors in the air than can be sent in a single
-// rte_eth_tx_burst() call.
-//
-static constexpr uint16_t mbufs_per_queue_tx     = 2 * default_ring_size;
-
 static constexpr uint16_t mbuf_cache_size        = 512;
 static constexpr uint16_t mbuf_overhead          =
                                  sizeof(struct rte_mbuf) + RTE_PKTMBUF_HEADROOM;
@@ -159,6 +153,12 @@ static constexpr size_t   mbuf_data_size         = 2048;
 
 // (INLINE_MBUF_DATA_SIZE(2K)*32 = 64K = Max TSO/LRO size) + 1 mbuf for headers
 static constexpr uint8_t  max_frags              = 32 + 1;
+
+//
+// Zero-copy send breaks a buffer on a 15K boundary because 82599 devices have
+// a 15.5K limitation on a maximum single fragment size.
+//
+static constexpr size_t   zc_max_frag_len        = 15_KiB;
 
 //
 // Intel's 40G NIC HW limit for a number of fragments in an xmit segment.
@@ -370,6 +370,7 @@ class dpdk_device : public device {
     bool _is_mlx5 = false;
     bool _mlx5_cold_enabled = false;
     uint16_t _rx_ring_size = default_ring_size;
+    uint16_t _tx_ring_size = default_ring_size;
     std::mutex _mlx5_cold_mutex;
     rx_pool_range_fn _mlx5_rx_pool_range = nullptr;
     std::vector<arena_registration> _mlx5_arenas;
@@ -540,6 +541,7 @@ public:
 
     bool is_mlx5() const { return _mlx5_cold_enabled; }
     uint16_t rx_ring_size() const { return _rx_ring_size; }
+    uint16_t tx_ring_size() const { return _tx_ring_size; }
 
     // These helpers are only used while constructing a queue, under the mutex.
     void remember_mlx5_pool(rte_mempool* pool) {
@@ -998,13 +1000,6 @@ build_mbuf_cluster:
          */
         static size_t set_one_data_buf(
             dpdk_qp& qp, rte_mbuf*& m, char* va, size_t buf_len) {
-            static constexpr size_t max_frag_len = 15_KiB;
-
-            //
-            // Currently we break a buffer on a 15K boundary because 82599
-            // devices have a 15.5K limitation on a maximum single fragment
-            // size.
-            //
             rte_iova_t iova = rte_mem_virt2iova(va);
 
             if (iova == RTE_BAD_IOVA) {
@@ -1016,7 +1011,7 @@ build_mbuf_cluster:
                 return 0;
             }
 
-            size_t len = std::min(buf_len, max_frag_len);
+            size_t len = std::min(buf_len, zc_max_frag_len);
 
             buf->set_zc_info(va, iova, len);
             m = buf->rte_mbuf_p();
@@ -1147,6 +1142,8 @@ build_mbuf_cluster:
         tx_buf_factory(uint16_t qid, dpdk_device* dev) {
             using namespace memory;
 
+            // Twice the TX ring, as the Rx pool is twice the Rx ring.
+            const uint16_t mbufs_per_queue_tx = 2 * dev->tx_ring_size();
             sstring name = sstring(pktmbuf_pool_name) + to_sstring(qid) + "_tx";
             printf("Creating Tx mbuf pool '%s' [%u mbufs] ...\n",
                    name.c_str(), mbufs_per_queue_tx);
@@ -2163,7 +2160,7 @@ dpdk_qp<HugetlbfsMemBackend>::dpdk_qp(dpdk_device* dev, uint16_t qid, std::strin
         _dev->queue_setup_failure("Cannot initialize rx queue");
     }
 
-    if (rte_eth_tx_queue_setup(_dev->port_idx(), _qid, default_ring_size,
+    if (rte_eth_tx_queue_setup(_dev->port_idx(), _qid, _dev->tx_ring_size(),
             rte_eth_dev_socket_id(_dev->port_idx()), _dev->def_tx_conf()) < 0) {
         _dev->queue_setup_failure("Cannot initialize tx queue");
     }
@@ -2478,9 +2475,38 @@ std::unique_ptr<qp> dpdk_device::init_local_queue(const program_options::option_
             rte_exit(EXIT_FAILURE,"mlx5 zero-copy arena registration requires one hardware queue per shard\n");
         }
         _mlx5_cold_enabled = true;
-        // Set by the unified ring decision. Other PMDs and mlx5 copy mode
-        // retain their existing ring budget.
-        _rx_ring_size = 4096;
+        // User decision D1: each ring holds 1,024 packets at the port's MTU.
+        // Other PMDs and mlx5 copy mode retain their existing ring budget.
+        //
+        // Rx: mlx5 takes one descriptor per receive buffer and gives every
+        // packet a power-of-two number of buffers; the first one loses its
+        // headroom (mlx5_rxq.c, sges_n). MTU 9000: a 9018-byte frame needs
+        // ceil((9018 + 128) / 2176) = 5 buffers, rounded to 8, so 8192
+        // descriptors; MTU 1500: 1 buffer, 1024 descriptors.
+        //
+        // Tx: zero-copy send gives a frame one mbuf for its headers and one
+        // per payload piece of up to zc_max_frag_len, and mlx5 takes one
+        // descriptor per mbuf (mlx5_tx.h, elts_free < NB_SEGS). A payload of
+        // one buffer, an MSS of up to 15K, takes 1 + 1 = 2 mbufs: 2048
+        // descriptors. A frame spanning two writes takes 3; a TSO packet of
+        // 64K from one write takes 6 for 7 frames at MSS 8960.
+        constexpr unsigned ring_packets = 1024;
+        const unsigned rx_frame = _mtu + RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN;
+        const unsigned rx_room = mbuf_data_size + RTE_PKTMBUF_HEADROOM;
+        const unsigned rx_buffers = rte_align32pow2((rx_frame + RTE_PKTMBUF_HEADROOM + rx_room - 1) / rx_room);
+        // Native TCP's MSS is the hardware MTU minus 40 (tcp.hh local_mss()).
+        const unsigned tx_mbufs = 1 + (_mtu - 40 + zc_max_frag_len - 1) / zc_max_frag_len;
+        // The pools hold twice the ring in 16 bits.
+        if (2 * ring_packets * std::max(rx_buffers, tx_mbufs) > std::numeric_limits<uint16_t>::max()) {
+            rte_exit(EXIT_FAILURE, "Port %u: MTU %u needs %u Rx buffers and %u Tx mbufs per packet, "
+                     "too many for %u-packet rings\n", _port_idx, _mtu, rx_buffers, tx_mbufs, ring_packets);
+        }
+        _rx_ring_size = ring_packets * rx_buffers;
+        _tx_ring_size = ring_packets * tx_mbufs;
+        if (qid == 0) {
+            printf("Port %u: MTU %u: Rx ring %u descriptors (%u per packet), Tx ring %u (%u per packet)\n",
+                   _port_idx, _mtu, _rx_ring_size, rx_buffers, _tx_ring_size, tx_mbufs);
+        }
         if (!_mlx5_rx_pool_range) {
             _mlx5_rx_pool_range = reinterpret_cast<rx_pool_range_fn>(
                     dlsym(RTLD_DEFAULT, "rte_pmd_mlx5_rx_mempool_register_range"));
