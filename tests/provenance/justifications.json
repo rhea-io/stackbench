@@ -35,6 +35,46 @@
      "regex": "// Resolution may fail inline\\. Set up the retry before output so"
     }
    ]
+  },
+  "RX ring descriptors": {
+   "text": "User decision D1: 1,024 packets per queue, RX and TX. mlx5 takes a descriptor per receive buffer, so the ring is 1,024 x a frame's buffers at the port's MTU (the arithmetic in the comment).",
+   "cites": [
+    {
+     "file": "stacks/seastar/src/net/dpdk.cc",
+     "regex": "^\\s*// User decision D1: each ring holds 1,024 packets at the port's MTU\\."
+    }
+   ]
+  },
+  "TX ring descriptors": {
+   "text": "User decision D1: 1,024 packets per queue, RX and TX. mlx5 takes a descriptor per mbuf, so the ring is 1,024 x a full frame's zero-copy mbufs (the arithmetic in the comment).",
+   "cites": [
+    {
+     "file": "stacks/seastar/src/net/dpdk.cc",
+     "regex": "^\\s*// User decision D1: each ring holds 1,024 packets at the port's MTU\\."
+    }
+   ]
+  },
+  "RX mbuf pool": {
+   "text": "Twice the RX ring, as upstream; the ring follows user decision D1.",
+   "cites": [
+    {
+     "file": "stacks/seastar/src/net/dpdk.cc",
+     "regex": "^\\s*// User decision D1: each ring holds 1,024 packets at the port's MTU\\."
+    }
+   ]
+  },
+  "TX mbuf pool": {
+   "text": "Twice the TX ring, as upstream; the ring follows user decision D1.",
+   "cites": [
+    {
+     "file": "stacks/seastar/src/net/dpdk.cc",
+     "regex": "^\\s*// Twice the TX ring, as the Rx pool is twice the Rx ring\\."
+    },
+    {
+     "file": "stacks/seastar/src/net/dpdk.cc",
+     "regex": "^\\s*// User decision D1: each ring holds 1,024 packets at the port's MTU\\."
+    }
+   ]
   }
  },
  "mtcp": {

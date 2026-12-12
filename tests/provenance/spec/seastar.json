@@ -210,10 +210,10 @@
   {
    "setting": "RX ring descriptors",
    "category": "H",
-   "category_note": "4096 with mlx5 + --hugepages, else 512",
+   "category_note": "with mlx5 + --hugepages, 1024 packets x a frame's receive buffers (8192 at MTU 9000, 1024 at 1500; the value read is the packets), else 512",
    "our": {
     "file": "stacks/seastar/src/net/dpdk.cc",
-    "regex": "^\\s*_rx_ring_size = (\\d+);"
+    "regex": "^\\s*constexpr unsigned ring_packets = (\\d+);"
    },
    "stock": {
     "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/dpdk.cc",
@@ -241,21 +241,41 @@
     "regex": "^static constexpr uint16_t mbufs_per_queue_rx\\s+= (2 \\* default_ring_size);"
    },
    "differs": true,
-   "differs_note": "2 x the ring on both; ours follows the 4096 ring (8192)",
+   "differs_note": "2 x the ring on both; ours follows the 1024-packet ring (16384 at MTU 9000)",
    "observation": "no runtime observation",
    "upstream_note": "upstream scylladb/seastar 282fa2a: 2 * default_ring_size"
+  },
+  {
+   "setting": "TX ring descriptors",
+   "category": "H",
+   "category_note": "with mlx5 + --hugepages, 1024 packets x a full frame's zero-copy mbufs (2048 at MTU 1500 and 9000; the value read is the packets), else 512",
+   "our": {
+    "file": "stacks/seastar/src/net/dpdk.cc",
+    "regex": "^\\s*constexpr unsigned ring_packets = (\\d+);"
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/dpdk.cc",
+    "regex": "^static constexpr uint16_t default_ring_size\\s+= (\\d+);"
+   },
+   "observation": {
+    "key": "dpdk_telemetry /ethdev/tx_queue nb_desc",
+    "checked": "unchecked"
+   },
+   "upstream_note": "upstream scylladb/seastar 282fa2a: 512"
   },
   {
    "setting": "TX mbuf pool",
    "category": "H",
    "our": {
     "file": "stacks/seastar/src/net/dpdk.cc",
-    "regex": "^static constexpr uint16_t mbufs_per_queue_tx\\s+= (2 \\* default_ring_size);"
+    "regex": "const uint16_t mbufs_per_queue_tx = (2 \\* dev->tx_ring_size\\(\\));"
    },
    "stock": {
     "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/dpdk.cc",
     "regex": "^static constexpr uint16_t mbufs_per_queue_tx\\s+= (2 \\* default_ring_size);"
    },
+   "differs": true,
+   "differs_note": "2 x the TX ring on both; ours follows the 1024-packet ring (4096 with mlx5 + --hugepages)",
    "observation": "no runtime observation",
    "upstream_note": "upstream scylladb/seastar 282fa2a: 2 * default_ring_size"
   },

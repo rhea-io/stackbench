@@ -203,7 +203,7 @@
   {
    "setting": "NIC RX ring descriptors",
    "category": "H",
-   "category_note": "the harness writes 2048 (338922891); the import's default is 1024; the campaign's Rhea renders 1024",
+   "category_note": "the harness writes 1024 (user decision D1; 2048 since 338922891 before); the import's default is 1024; the campaign's Rhea renders 1024",
    "our": {
     "file": "tests/stacks/native.py",
     "regex": "^rx_descriptor = (\\d+)$"
@@ -230,7 +230,7 @@
   {
    "setting": "NIC TX ring descriptors",
    "category": "H",
-   "category_note": "the harness writes 2048 (338922891); the import's default is 1024",
+   "category_note": "the harness writes 1024 (user decision D1; 2048 since 338922891 before); the import's default is 1024",
    "our": {
     "file": "tests/stacks/native.py",
     "regex": "^tx_descriptor = (\\d+)$"

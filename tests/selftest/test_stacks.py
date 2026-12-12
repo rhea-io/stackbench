@@ -181,6 +181,8 @@ class ConfigureTest(unittest.TestCase):
         text = Path(mtcp.args[1]).read_text()
         self.assertIn("num_cores = 2\ncore_mask = 0003\n", text)
         self.assertIn(f"port = {native.MTCP_PORT}\n", text)
+        # User decision D1: 1,024 packets per queue, RX and TX (mTCP's buffers hold one frame each).
+        self.assertIn("rx_descriptor = 1024\ntx_descriptor = 1024\n", text)
         seastar = self.configure("seastar", 2)
         self.assertEqual(seastar.env["LD_PRELOAD"], str(self.dpdk / "lib/librte_net_mlx5.so"))
         self.assertEqual(seastar.args[seastar.args.index("--smp") + 1], "2")

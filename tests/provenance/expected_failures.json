@@ -62,16 +62,6 @@
  },
  {
   "stack": "seastar",
-  "setting": "RX ring descriptors",
-  "card": "c346"
- },
- {
-  "stack": "seastar",
-  "setting": "RX mbuf pool",
-  "card": "c346"
- },
- {
-  "stack": "seastar",
   "setting": "Shim: epoll_wait(timeout 0) forces a reactor poll",
   "card": "c346"
  },
@@ -94,18 +84,6 @@
   "stack": "mtcp",
   "setting": "level-triggered readiness re-arm",
   "card": "c348"
- },
- {
-  "stack": "mtcp",
-  "setting": "NIC RX ring descriptors",
-  "card": "c348",
-  "mode": "native"
- },
- {
-  "stack": "mtcp",
-  "setting": "NIC TX ring descriptors",
-  "card": "c348",
-  "mode": "native"
  },
  {
   "stack": "ix",
