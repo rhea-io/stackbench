@@ -2,10 +2,10 @@
  "stack": "ntcp",
  "pins": [
   {
-   "upstream": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358",
+   "upstream": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae",
    "file": "stacks/ntcp/Cargo.toml",
    "regex": "^ntcp-native = \\{ git = \"[^\"]+\", rev = \"([0-9a-f]{40})\" \\}$",
-   "value": "33d93cb5916495e48bd530624bddb02cc3e35358"
+   "value": "1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae"
   }
  ],
  "rows": [
@@ -16,15 +16,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.sack\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.sack = (.+);$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.sack\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.sack = (.+);$"
     }
    },
@@ -37,15 +37,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.rack\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.rack = (.+);$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.rack\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.rack = (.+);$"
     }
    },
@@ -58,15 +58,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.tlp\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.tlp = (.+);$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.tlp\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.tlp = (.+);$"
     }
    },
@@ -79,15 +79,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.timestamps\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.timestamps = (.+);$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.timestamps\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.timestamps = (.+);$"
     }
    },
@@ -100,15 +100,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.ecn\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.ecn = (.+);$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.ecn\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.ecn = (.+);$"
     }
    },
@@ -121,15 +121,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.ecn_initiate\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.ecn_initiate = (.+);$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.ecn_initiate\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.ecn_initiate = (.+);$"
     }
    },
@@ -142,15 +142,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.initial_window\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.initial_window = (.+);$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.initial_window\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.initial_window = (.+);$"
     }
    },
@@ -163,15 +163,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.congestion_algorithm\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.congestion_algorithm = (.+);$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.congestion_algorithm\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.congestion_algorithm = (.+);$"
     }
    },
@@ -184,15 +184,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.cubic_hystart\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.cubic_hystart = (.+);$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.cubic_hystart\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.cubic_hystart = (.+);$"
     }
    },
@@ -205,15 +205,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.cubic_fast_convergence\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.cubic_fast_convergence = (.+);$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.cubic_fast_convergence\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.cubic_fast_convergence = (.+);$"
     }
    },
@@ -226,15 +226,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.prr\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.prr = (.+);$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.prr\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.prr = (.+);$"
     }
    },
@@ -247,15 +247,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.prr_pacing\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.prr_pacing = (.+);$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.prr_pacing\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.prr_pacing = (.+);$"
     }
    },
@@ -268,15 +268,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.rto_min_us\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.rto_min_us = (.+);$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.rto_min_us\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.rto_min_us = (.+);$"
     }
    },
@@ -289,15 +289,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.adaptive_ack\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.adaptive_ack = (.+);$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.adaptive_ack\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.adaptive_ack = (.+);$"
     }
    },
@@ -310,15 +310,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.delayed_ack_us\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.delayed_ack_us = (.+);$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.delayed_ack_us\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.delayed_ack_us = (.+);$"
     }
    },
@@ -331,15 +331,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.time_wait_us\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.time_wait_us = (.+);$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.time_wait_us\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.time_wait_us = (.+);$"
     }
    },
@@ -352,15 +352,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.receive_capacity_max\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.receive_capacity_max = (.+);$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.receive_capacity_max\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.receive_capacity_max = (.+);$"
     }
    },
@@ -373,15 +373,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.send_capacity_max\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.send_capacity_max = (.+);$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.send_capacity_max\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "^\\s*c\\.send_capacity_max = (.+);$"
     }
    },
@@ -394,15 +394,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.reuse_time_wait\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "let mut tcp = EndpointConfig \\{ reuse_time_wait: (\\w+), \\.\\.EndpointConfig::default\\(\\) \\};"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.reuse_time_wait\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/adapters/ntcp-native/src/config.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/adapters/ntcp-native/src/config.rs",
      "regex": "let mut tcp = EndpointConfig \\{ reuse_time_wait: (\\w+), \\.\\.EndpointConfig::default\\(\\) \\};"
     }
    },
@@ -415,15 +415,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.send_capacity\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/stacks/ntcp/src/connection.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/stacks/ntcp/src/connection.rs",
      "regex": "^\\s*send_capacity: (\\d+),\\n\\s*receive_capacity: (\\d+),"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.send_capacity\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/stacks/ntcp/src/connection.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/stacks/ntcp/src/connection.rs",
      "regex": "^\\s*send_capacity: (\\d+),\\n\\s*receive_capacity: (\\d+),"
     }
    },
@@ -436,15 +436,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.nagle\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/stacks/ntcp/src/connection.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/stacks/ntcp/src/connection.rs",
      "regex": "^\\s*nagle: (\\w+),$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.nagle\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/stacks/ntcp/src/connection.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/stacks/ntcp/src/connection.rs",
      "regex": "^\\s*nagle: (\\w+),$"
     }
    },
@@ -457,15 +457,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.pacing\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/stacks/ntcp/src/connection.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/stacks/ntcp/src/connection.rs",
      "regex": "^\\s*pacing: (\\w+),$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.pacing\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/stacks/ntcp/src/connection.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/stacks/ntcp/src/connection.rs",
      "regex": "^\\s*pacing: (\\w+),$"
     }
    },
@@ -478,15 +478,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.max_time_wait\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/stacks/ntcp/src/endpoint.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/stacks/ntcp/src/endpoint.rs",
      "regex": "^\\s*max_time_wait: ([\\d_]+),$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.max_time_wait\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/stacks/ntcp/src/endpoint.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/stacks/ntcp/src/endpoint.rs",
      "regex": "^\\s*max_time_wait: ([\\d_]+),$"
     }
    },
@@ -499,15 +499,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.hop_limit\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/stacks/ntcp/src/endpoint.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/stacks/ntcp/src/endpoint.rs",
      "regex": "^\\s*hop_limit: (\\d+),$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.hop_limit\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/stacks/ntcp/src/endpoint.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/stacks/ntcp/src/endpoint.rs",
      "regex": "^\\s*hop_limit: (\\d+),$"
     }
    },
@@ -520,15 +520,15 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "\\.dscp\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/stacks/ntcp/src/endpoint.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/stacks/ntcp/src/endpoint.rs",
      "regex": "^\\s*dscp: (\\d+),$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.dscp\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/stacks/ntcp/src/endpoint.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/stacks/ntcp/src/endpoint.rs",
      "regex": "^\\s*dscp: (\\d+),$"
     }
    },
@@ -541,7 +541,7 @@
     "file": "stacks/ntcp/src/lib.rs",
     "absent": "peer_max_ack_delay",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/stacks/ntcp/src/connection.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/stacks/ntcp/src/connection.rs",
      "regex": "^\\s*peer_max_ack_delay_us: ([\\d_]+),[\\s\\S]*fn single_tlp_interval[\\s\\S]*?srtt\\.saturating_mul\\((2)\\)\\s*\\.saturating_add\\(self\\.peer_max_ack_delay_ticks\\)",
      "map": {
       "499_999, 2": "2*srtt + peer_max_ack_delay_us (499_999 us)"
@@ -567,7 +567,7 @@
     "regex": "gateway=client_address, mtu=(\\d+),"
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "regex": "NetworkConfig::new\\(IpAddr::V4\\(ip\\), (\\d+)\\);"
    },
    "observation": "no runtime observation",
@@ -585,7 +585,7 @@
     "regex": "^NTCP_MAX_CONNECTIONS = (\\d+)$"
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/stacks/ntcp/src/endpoint.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/stacks/ntcp/src/endpoint.rs",
     "regex": "^\\s*max_connections: (\\d+),$"
    },
    "observation": {
@@ -605,7 +605,7 @@
     "regex": "network\\.tcp\\.timer_wheel = (TIMER_WHEEL);"
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/stacks/ntcp/src/endpoint.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/stacks/ntcp/src/endpoint.rs",
     "regex": "^\\s*timer_wheel: crate::TimerWheel::(\\w+),$"
    },
    "differs": false,
@@ -623,7 +623,7 @@
     "regex": "network\\.tcp\\.autocorking = (config\\.autocorking);"
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/stacks/ntcp/src/endpoint.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/stacks/ntcp/src/endpoint.rs",
     "regex": "^\\s*autocorking: (\\w+),$"
    },
    "differs": false,
@@ -641,12 +641,12 @@
     "file": "tests/stacks/native.py",
     "absent": "memory_bytes=(?!,|status\\[\"memory_bytes\"\\])",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/stacks/ntcp/src/endpoint.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/stacks/ntcp/src/endpoint.rs",
      "regex": "^\\s*max_buffer_bytes: (.+),\\n\\s*buffer_pressure_bytes: (\\w+),\\n\\s*buffer_low_bytes: (\\w+),$"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/stacks/ntcp/src/endpoint.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/stacks/ntcp/src/endpoint.rs",
     "regex": "^\\s*max_buffer_bytes: (.+),\\n\\s*buffer_pressure_bytes: (\\w+),\\n\\s*buffer_low_bytes: (\\w+),$"
    },
    "observation": {
@@ -695,7 +695,7 @@
     "regex": "port_config\\.tcp_segmentation = (\\w+);"
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "regex": "^\\s*\\(config\\.queues, config\\.isolate, config\\.rx_timestamps, config\\.tcp_segmentation\\) = \\([^,]+, [^,]+, [^,]+, (\\w+)\\);$"
    },
    "observation": {
@@ -718,10 +718,10 @@
     "regex": "port_config\\.checksum_offload = (\\w+);"
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.checksum_offload\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/src/host.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/src/host.rs",
      "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?\\bchecksum_offload: ([^,\\n]+),"
     }
    },
@@ -737,15 +737,15 @@
     "file": "stacks/ntcp/src/dpdk.rs",
     "absent": "\\.rx_desc\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/src/host.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/src/host.rs",
      "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?\\brx_desc: ([^,\\n]+),"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.rx_desc\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/src/host.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/src/host.rs",
      "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?\\brx_desc: ([^,\\n]+),"
     }
    },
@@ -758,15 +758,15 @@
     "file": "stacks/ntcp/src/dpdk.rs",
     "absent": "\\.tx_desc\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/src/host.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/src/host.rs",
      "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?\\btx_desc: ([^,\\n]+),"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.tx_desc\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/src/host.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/src/host.rs",
      "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?\\btx_desc: ([^,\\n]+),"
     }
    },
@@ -779,15 +779,15 @@
     "file": "tests/stacks/native.py",
     "absent": "mbufs_per_queue=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/src/host.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/src/host.rs",
      "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?\\bmbufs_per_queue: ([^,\\n]+),"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.mbufs_per_queue\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/src/host.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/src/host.rs",
      "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?\\bmbufs_per_queue: ([^,\\n]+),"
     }
    },
@@ -803,7 +803,7 @@
     "manual": "dpdk.rs mbuf_room changes it above MTU 1500 only"
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/src/host.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/src/host.rs",
     "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?\\bmbuf_data_size: ([^,\\n]+),"
    },
    "chosen_or_inherited": "inherited",
@@ -819,7 +819,7 @@
     "regex": "port_config\\.rss = (owners > 1);"
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "regex": "^\\s*config\\.rss = (args\\.members\\.is_some\\(\\))"
    },
    "differs": false,
@@ -837,15 +837,15 @@
     "file": "stacks/ntcp/src/dpdk.rs",
     "absent": "\\.tcp_lro\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/src/host.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/src/host.rs",
      "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?\\btcp_lro: ([^,\\n]+),"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.tcp_lro\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/src/host.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/src/host.rs",
      "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?\\btcp_lro: ([^,\\n]+),"
     }
    },
@@ -858,15 +858,15 @@
     "file": "stacks/ntcp/src/dpdk.rs",
     "absent": "\\.fast_free_tx\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/src/host.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/src/host.rs",
      "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?\\bfast_free_tx: ([^,\\n]+),"
     }
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "absent": "\\.fast_free_tx\\s*=",
     "default": {
-     "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/src/host.rs",
+     "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/src/host.rs",
      "regex": "pub fn new\\(device: impl Into<String>\\) -> Self \\{\\s*Self \\{[^}]*?\\bfast_free_tx: ([^,\\n]+),"
     }
    },
@@ -879,7 +879,7 @@
     "manual": "ntcp-io-dpdk's RX_BURST_LEN, never set by the shim"
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/src/native.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/src/native.rs",
     "regex": "^pub\\(crate\\) const RX_BURST_LEN: usize = (\\d+);$"
    },
    "chosen_or_inherited": "inherited",
@@ -895,7 +895,7 @@
     "manual": "ntcp-io-dpdk's DEFAULT_TX_COPYBREAK, never set by the shim"
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/src/native.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/src/native.rs",
     "regex": "^pub const DEFAULT_TX_COPYBREAK: usize = (\\d+);$"
    },
    "chosen_or_inherited": "inherited",
@@ -929,7 +929,7 @@
     "regex": "^const WORK_BUDGET: WorkBudget = WorkBudget::new\\((.+)\\);$"
    },
    "stock": {
-    "excerpt": "ntcp-33d93cb5916495e48bd530624bddb02cc3e35358/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
+    "excerpt": "ntcp-1f3aa29c9e06d7dc2d6db4c70c4041fdd43b3aae/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
     "regex": "let \\(budget, mut events\\) = \\(WorkBudget::new\\(([^)]+)\\), "
    },
    "observation": "no runtime observation"
