@@ -1,0 +1,287 @@
+use crate::{EndpointConfig, Error, Result};
+use ntcp_io::{PacketIo, PacketLayer};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    ops::RangeInclusive,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Link {
+    Ip,
+    Ethernet { local_mac: [u8; 6], next_hop: EthernetNextHop },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EthernetNextHop {
+    /// Fixed next-hop MAC without ARP.
+    Fixed([u8; 6]),
+    /// IPv4 next hops resolved by ARP (on-link within `prefix_len`, else via `gateway`).
+    Arp { prefix_len: u8, gateway: Option<Ipv4Addr> },
+}
+
+impl Link {
+    pub(crate) fn offset(self) -> usize {
+        if self == Self::Ip { 0 } else { 14 }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NetworkConfig {
+    pub local_address: IpAddr,
+    pub mtu: u32,
+    pub tcp: EndpointConfig,
+    pub link: Link,
+    /// Ephemeral local port range for active opens (Linux `ip_local_port_range`).
+    pub ephemeral_ports: RangeInclusive<u16>,
+    pub tx_timestamp_phases: usize,
+    pub rx_timestamp_ranges: usize,
+    pub timestamp_clock_capacity: usize,
+    /// Retained receive slots; `None` derives one per output owner.
+    pub retained_receive_packets: Option<usize>,
+    /// Dynamic ARP entry limit for `EthernetNextHop::Arp`.
+    pub neighbor_entries: usize,
+    /// Static ARP entries (only valid with `EthernetNextHop::Arp`).
+    pub static_neighbors: Vec<(Ipv4Addr, [u8; 6])>,
+    /// Max concurrent fragmented datagrams under reassembly (64 default; 0 disables reassembly).
+    pub reassembly_datagrams: usize,
+    /// Max reference-held RX frames for zero-copy backends (`None` uses backend budget).
+    pub rx_frame_budget: Option<usize>,
+    /// Max queued originated ICMP replies/errors (64 default; 0 disables ICMP output).
+    pub icmp_output_messages: usize,
+    /// Token-bucket rate limits for originated ICMP errors (Linux 6.12 defaults).
+    pub icmp_rate: crate::IcmpRateLimits,
+}
+
+impl NetworkConfig {
+    /// Minimum `tcp.max_buffer_bytes` required to open `connections` connections on `io`,
+    /// covering output reservations, per-connection open charges, and ICMP queue slots.
+    pub fn buffer_budget(&self, connections: usize, io: &impl PacketIo) -> Option<usize> {
+        let reservations = self.tcp.max_connections.checked_add(1)?;
+        self.tcp
+            .connection_charge(self.tx_timestamp_phases, self.rx_timestamp_ranges)?
+            .checked_mul(connections)?
+            .checked_add(self.tcp.output_reservations_charge(
+                reservations,
+                self.reservation_packet_bytes(),
+                self.gso(io),
+            )?)?
+            .checked_add(self.icmp_output().queue_bytes())
+    }
+    /// Linux `tcp_init_mem` buffer thresholds `(low, pressure, max)` in bytes for `memory_bytes`.
+    pub fn memory_cap_for(memory_bytes: usize) -> (usize, usize, usize) {
+        const PAGE: usize = 4096;
+        let limit = (memory_bytes / PAGE / 16).max(128);
+        let low = limit / 4 * 3;
+        (low * PAGE, limit * PAGE, low * 2 * PAGE)
+    }
+    /// Network configuration with Linux TCP defaults (SACK, RACK/TLP, timestamps, CUBIC+HyStart,
+    /// PRR, IW10, 200 ms RTO min, adaptive delayed ACK, 60 s TIME-WAIT reuse, and autotuned buffers).
+    pub fn new(local_address: IpAddr, mtu: u32) -> Self {
+        let mut tcp = EndpointConfig { reuse_time_wait: true, ..EndpointConfig::default() };
+        let (header, mss_max) = if local_address.is_ipv4() { (40, 65495) } else { (60, 65515) };
+        let c = &mut tcp.connection;
+        c.mss = mtu.saturating_sub(header).clamp(1, mss_max) as u16;
+        c.sack = true;
+        c.rack = true;
+        c.tlp = true;
+        c.timestamps = true;
+        c.ecn = true;
+        c.ecn_initiate = false;
+        c.initial_window = ntcp::InitialWindow::Iw10;
+        c.congestion_algorithm = ntcp::CongestionAlgorithm::Cubic;
+        c.cubic_hystart = true;
+        c.cubic_fast_convergence = true;
+        c.prr = true;
+        c.prr_pacing = false;
+        c.rto_min_us = 200_000;
+        c.adaptive_ack = true;
+        c.delayed_ack_us = 200_000;
+        c.time_wait_us = 60_000_000;
+        c.receive_capacity_max = 32 << 20;
+        c.send_capacity_max = 4 << 20;
+        Self {
+            local_address,
+            mtu,
+            tcp,
+            link: Link::Ip,
+            ephemeral_ports: 32768..=60999,
+            tx_timestamp_phases: 0,
+            rx_timestamp_ranges: 0,
+            timestamp_clock_capacity: 2,
+            retained_receive_packets: None,
+            neighbor_entries: 16,
+            static_neighbors: Vec::new(),
+            reassembly_datagrams: 64,
+            rx_frame_budget: None,
+            icmp_output_messages: 64,
+            icmp_rate: crate::IcmpRateLimits::default(),
+        }
+    }
+    fn ip_header_len(&self) -> usize {
+        if self.local_address.is_ipv4() { 20 } else { 40 }
+    }
+    pub(crate) fn reservation_packet_bytes(&self) -> usize {
+        self.mtu as usize - self.ip_header_len()
+    }
+    pub(crate) fn gso(&self, io: &impl PacketIo) -> Option<ntcp::GsoLimits> {
+        let cap = io.tcp_segmentation_capabilities()?;
+        let ip = self.ip_header_len();
+        let max_bytes = cap.max_aggregate_len.checked_sub(self.link.offset() + ip + 20)?;
+        let segment = (self.mtu as usize).checked_sub(ip + 20)?;
+        (cap.max_segments >= 2 && max_bytes >= 2 * segment)
+            .then_some(ntcp::GsoLimits { max_bytes, max_segments: cap.max_segments })
+    }
+    pub(crate) fn icmp_output(&self) -> ntcp_host::IcmpOutputLimits {
+        ntcp_host::IcmpOutputLimits {
+            messages: self.icmp_output_messages,
+            message_bytes: (self.datagram_capacity().saturating_sub(self.ip_header_len()))
+                .clamp(ntcp_icmp::ICMPV6_ERROR_LIMIT, usize::from(u16::MAX)),
+            hop_limit: 64,
+        }
+    }
+    pub(crate) fn frame_budget(&self, io: &impl PacketIo) -> Result<Option<usize>> {
+        match (io.rx_frame_budget(), self.rx_frame_budget) {
+            (backend, None) => Ok(backend),
+            (Some(backend), Some(budget)) if budget <= backend => Ok(Some(budget)),
+            _ => Err(Error::InvalidConfig("rx_frame_budget beyond the backend's frame budget")),
+        }
+    }
+    // Reassembly limits using Linux's 30 s IPv4 timeout and RFC 8200's 60 s IPv6 timeout.
+    pub(crate) fn reassembly(&self) -> Option<ntcp_host::ReassemblyLimits> {
+        let datagrams = self.reassembly_datagrams;
+        if datagrams == 0 {
+            return Some(ntcp_host::ReassemblyLimits::default());
+        }
+        let mtu = self.mtu as usize;
+        let ipv6_datagram = mtu.clamp(1500, 65575);
+        let mut limits = ntcp_host::ReassemblyLimits {
+            assemblies: datagrams,
+            fragments: ipv6_datagram.div_ceil(8),
+            buffered_bytes: 0,
+            ipv4_datagram: mtu.clamp(576, 65535),
+            ipv6_datagram,
+            ipv4_timeout_seconds: 30,
+        };
+        let worst = limits
+            .datagram_charge(ipv6_datagram, true)
+            .max(limits.datagram_charge(limits.ipv4_datagram, false));
+        limits.buffered_bytes = (datagrams - 1)
+            .checked_mul(ipv6_datagram + 8)
+            .and_then(|n| n.checked_add(worst))
+            .filter(|&n| n <= u32::MAX as usize)?;
+        Some(limits)
+    }
+    pub(crate) fn datagram_capacity(&self) -> usize {
+        self.reassembly()
+            .and_then(|r| r.datagram_capacity(self.local_address.is_ipv6()))
+            .map_or(self.mtu as usize, |n| n.max(self.mtu as usize))
+    }
+    pub(crate) fn arp(&self) -> Option<(Ipv4Addr, u8, Option<Ipv4Addr>)> {
+        match (self.link, self.local_address) {
+            (
+                Link::Ethernet { next_hop: EthernetNextHop::Arp { prefix_len, gateway }, .. },
+                IpAddr::V4(local),
+            ) => Some((local, prefix_len, gateway)),
+            _ => None,
+        }
+    }
+    pub(crate) fn validate(&self, io: &impl PacketIo) -> Result<()> {
+        self.tcp.validate()?;
+        if !is_unicast_host(self.local_address) {
+            return Err(Error::InvalidConfig("an explicitly owned unicast address is required"));
+        }
+        let min_mtu = if self.local_address.is_ipv4() { 68 } else { 1280 };
+        if self.mtu < min_mtu
+            || self.mtu > 65535
+            || *self.ephemeral_ports.start() == 0
+            || self.ephemeral_ports.is_empty()
+            || self.retained_receive_packets == Some(0)
+        {
+            return Err(Error::InvalidConfig("MTU, port range or receive capacity"));
+        }
+        if self.reassembly().is_none() {
+            return Err(Error::InvalidConfig("reassembly datagrams beyond host storage"));
+        }
+        match (self.link, io.layer()) {
+            (Link::Ip, PacketLayer::Ip) => {}
+            (Link::Ethernet { local_mac, next_hop: EthernetNextHop::Fixed(nh) }, PacketLayer::Ethernet)
+                if valid_mac(local_mac) && valid_mac(nh) => {}
+            (Link::Ethernet { local_mac, next_hop: EthernetNextHop::Arp { .. } }, PacketLayer::Ethernet)
+                if valid_mac(local_mac) => self.validate_arp()?,
+            _ => return Err(Error::InvalidConfig("link configuration does not match the backend")),
+        }
+        if !self.static_neighbors.is_empty() && self.arp().is_none() {
+            return Err(Error::InvalidConfig("static neighbors need an ARP-resolved link"));
+        }
+        let min_frame = (self.mtu as usize + self.link.offset()).max(if self.link == Link::Ip { 0 } else { 60 });
+        if io.max_packet_len().is_some_and(|n| n < min_frame) {
+            return Err(Error::InvalidConfig("backend frame capacity is below the configured MTU"));
+        }
+        Ok(())
+    }
+    fn validate_arp(&self) -> Result<()> {
+        let Some((local, prefix_len, gateway)) = self.arp() else {
+            return Err(Error::InvalidConfig("ARP resolves IPv4 next hops only"));
+        };
+        if !(1..=32).contains(&prefix_len) || !station(local, local, prefix_len) {
+            return Err(Error::InvalidConfig("the local address is no station of its prefix"));
+        }
+        if gateway.is_some_and(|g| g == local || !station(g, local, prefix_len)) {
+            return Err(Error::InvalidConfig("the gateway must be another on-link unicast address"));
+        }
+        if self.neighbor_entries == 0 {
+            return Err(Error::InvalidConfig("ARP needs neighbor entries"));
+        }
+        for (index, &(address, mac)) in self.static_neighbors.iter().enumerate() {
+            if address == local
+                || !station(address, local, prefix_len)
+                || !valid_mac(mac)
+                || self.static_neighbors[..index].iter().any(|(other, _)| *other == address)
+            {
+                return Err(Error::InvalidConfig(
+                    "static neighbors need distinct on-link unicast addresses and MACs",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_unicast_host(address: IpAddr) -> bool {
+    !address.is_unspecified()
+        && !address.is_multicast()
+        && !address.is_loopback()
+        && !matches!(address, IpAddr::V4(a) if a.is_broadcast())
+}
+
+// On-link station address within `local`/`prefix_len` (RFC 3021 allows /31 and /32).
+fn station(address: Ipv4Addr, local: Ipv4Addr, prefix_len: u8) -> bool {
+    let mask = u32::MAX.checked_shl(32 - u32::from(prefix_len)).unwrap_or(0);
+    let host = u32::from(address) & !mask;
+    u32::from(address) & mask == u32::from(local) & mask
+        && is_unicast_host(IpAddr::V4(address))
+        && (prefix_len >= 31 || (host != 0 && host != !mask))
+}
+
+fn valid_mac(mac: [u8; 6]) -> bool {
+    mac != [0; 6] && mac[0] & 1 == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_config_derives_send_mss_from_mtu_and_family() {
+        let (v4, v6): (IpAddr, IpAddr) = ("10.0.0.1".parse().unwrap(), "2001:db8::1".parse().unwrap());
+        for (ip, mtu, mss) in [
+            (v4, 1500, 1460), (v4, 9000, 8960), (v4, 68, 28), (v4, 65535, 65495),
+            (v6, 1500, 1440), (v6, 9000, 8940), (v6, 1280, 1220), (v6, 65535, 65475),
+        ] {
+            assert_eq!(NetworkConfig::new(ip, mtu).tcp.connection.mss, mss);
+        }
+        let mut custom = NetworkConfig::new(v4, 9000);
+        custom.tcp.connection.mss = 1200;
+        assert_eq!(custom.tcp.connection.mss, 1200);
+    }
+}

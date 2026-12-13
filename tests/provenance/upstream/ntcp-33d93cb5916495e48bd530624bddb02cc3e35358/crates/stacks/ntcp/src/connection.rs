@@ -5,12 +5,8 @@ impl Default for ConnectionConfig {
         Self {
             send_capacity: 65536,
             receive_capacity: 65536,
-            // Linux's tcp_wmem[0] and tcp_rmem[0], PAGE_SIZE.
             send_capacity_min: 4096,
             receive_capacity_min: 4096,
-            // Below any initial size: each direction stays fixed at the
-            // initial size a configuration chooses, so that one which sets
-            // only `send_capacity` or `receive_capacity` is not tuned.
             send_capacity_max: 0,
             receive_capacity_max: 0,
             mss: 1460,
