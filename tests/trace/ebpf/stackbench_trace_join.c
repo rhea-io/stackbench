@@ -14,6 +14,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,6 +22,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "sb_trace_wire.h"
@@ -31,6 +33,21 @@
 #define RING_HDR_SIZE 128U
 
 #define MAX_T0_SANITY_NS 50000000LL
+
+/* One stderr line per phase as the join enters it, so a run killed by a time budget names its phase. */
+static struct timespec g_join_start;
+
+static void phase_log(const char *name, const char *fmt, ...) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    double t = (double)(now.tv_sec - g_join_start.tv_sec) + (double)(now.tv_nsec - g_join_start.tv_nsec) / 1e9;
+    char rest[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(rest, sizeof(rest), fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "stackbench-trace-join: phase=%s t=%.3f %s\n", name, t, rest);
+}
 
 /* The join reads K2's t0 flag where it reads the eBPF one. */
 _Static_assert(SB_KTRACE_PKT_HAS_T0_HW == SB_EBPF_FLAG_HAS_T0_HW, "K2 and eBPF T0 flags differ");
@@ -5594,11 +5611,14 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     EbpfCounters ec;
     memset(&ec, 0, sizeof(ec));
 
+    phase_log("load", "rings=%zu", n_rings);
     for (size_t i = 0; i < n_rings; i++) {
         char fullpath[PATH_MAX];
         snprintf(fullpath, sizeof(fullpath), "%s/%s", trace_dir, ring_names[i]);
         read_ring_file(fullpath, (uint32_t)i, &headers, &all_cs, &all_isn, &all_rx, &all_tx,
                        &all_idle, &all_mux, &all_sched, &all_tx_sub, &ec);
+        phase_log("ring", "file=%s kind=%u records=%" PRIu64, ring_names[i],
+                  (unsigned)headers.data[headers.len - 1].kind, (uint64_t)headers.data[headers.len - 1].records);
     }
 
     /* The in-kernel tracer replaces eBPF programs, never runs beside them: one record kind
@@ -5639,6 +5659,8 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
         }
     }
 
+    phase_log("calibrate", "clock_sync=%zu rx=%zu tx=%zu mux=%zu idle=%zu sched=%zu tx_submit=%zu",
+              all_cs.len, all_rx.len, all_tx.len, all_mux.len, all_idle.len, all_sched.len, all_tx_sub.len);
     /* 1. Build RDTSC -> CLOCK_MONOTONIC calibrators */
     TscAnchorVec *ring_anchors = (TscAnchorVec *)xcalloc(n_rings ? n_rings : 1, sizeof(TscAnchorVec));
     PidCalMap pid_cals;
@@ -6038,6 +6060,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     rx_index.cov_has = tx_index.cov_has = cov_has;
 
     /* 6. Sort mux requests chronologically and join */
+    phase_log("sort", "mux=%zu", all_mux.len);
     bool mux_sorted = true;
     for (size_t i = 1; i < all_mux.len; i++) {
         int64_t a4 = all_mux.data[i - 1].t4_enter_mono_ns, b4 = all_mux.data[i].t4_enter_mono_ns;
@@ -6055,6 +6078,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
         qsort(msort, all_mux.len, sizeof(MuxSortKey), cmp_mux_sort);
     }
 
+    phase_log("match", "requests=%zu", all_mux.len);
     MatchedVec matched = {0};
     MatchedVec_reserve(&matched, all_mux.len);
     int64_t unmatched_count = 0;
@@ -6379,6 +6403,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     isn_map_free(&tx_isn_3t);
 
     /* 7. Join scheduler & build idle intervals and run 5-bucket conservation */
+    phase_log("bucket", "matched=%zu unmatched=%" PRId64, matched.len, unmatched_count);
     if (sched_async) {
         pthread_join(sched_th, NULL);
     } else {
@@ -6409,6 +6434,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     iv_map_free(&tx_submit_by_tid);
 
     /* 8. Aggregate statistics & write JSON report */
+    phase_log("write", "matched=%zu", matched.len);
     const char *driver_name = "unknown";
     size_t st_cnt[10] = {0};
     __int128 st_sum[10] = {0};
@@ -6905,6 +6931,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     free(cov_has);
     for (size_t i = 0; i < n_rings; i++) free(ring_names[i]);
     free(ring_names);
+    phase_log("done", "rings=%zu", n_rings);
     return 0;
 }
 
@@ -6914,6 +6941,7 @@ int main(int argc, char **argv) {
     const char *out_path = NULL;
     int waterfalls_k = 10;
     const char *t_start = "auto";
+    clock_gettime(CLOCK_MONOTONIC, &g_join_start);
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--trace-dir") == 0 && i + 1 < argc) {
