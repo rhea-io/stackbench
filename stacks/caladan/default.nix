@@ -101,8 +101,55 @@ let
             install -Dm644 close_after_fin.log "$out/share/caladan_close_after_fin_simulated.log"
           '';
         };
+        # iokerneld's iokcores checks, run on this build's iokerneld: they
+        # come right after argv parsing, before any init handler, so they
+        # need no ksched, hugepages or NIC. iokerneld refuses non-root first;
+        # a preloaded getuid() of 0 gets it past that check only.
+        iokcoresTest = caladan: stdenv.mkDerivation {
+          pname = "caladan-iokcores-test";
+          version = caladan.version;
+          dontUnpack = true;
+          hardeningDisable = [ "all" ];
+          buildPhase = ''
+            runHook preBuild
+            echo 'unsigned int getuid(void) { return 0; }' > getuid.c
+            $CC -shared -fPIC -o getuid.so getuid.c
+            runHook postBuild
+          '';
+          doCheck = true;
+          # expect STATUS MESSAGE ARGS...: STATUS fail (non-zero exit) or pass
+          # (the argv checks let it through to the init handlers); MESSAGE must
+          # (fail) or must not (pass) be in its output.
+          checkPhase = ''
+            runHook preCheck
+            expect() {
+              local want=$1 msg=$2 rc=0; shift 2
+              LD_PRELOAD=$PWD/getuid.so timeout 20 ${caladan}/bin/iokerneld "$@" > out.log 2>&1 || rc=$?
+              { echo "iokerneld $* -> exit $rc"; head -n 5 out.log | sed 's/^/  | /'; } | tee -a iokcores.log
+              if [ "$want" = fail ]; then
+                [ "$rc" -ne 0 ] && grep -qF -- "$msg" out.log || { echo "FAIL: wanted non-zero exit with '$msg'"; exit 1; }
+              else
+                [ "$rc" -ne 124 ] && ! grep -qF -- "$msg" out.log || { echo "FAIL: '$msg' or a hang"; exit 1; }
+              fi
+            }
+            expect fail "control CPU 21 is not in the core list" ias noht 1-19:2 iokcores 21:19
+            expect fail "dataplane CPU 18 is not in the core list" ias noht 1-19:2 iokcores 17:18
+            expect fail "control and dataplane are both CPU 17" ias noht 1-19:2 iokcores 17:17
+            expect fail "iokcores needs an explicit core list" ias noht iokcores 17:19
+            expect fail "invalid iokcores argument: 17" ias noht 1-19:2 iokcores 17
+            expect fail "invalid iokcores argument: 17:-19" ias noht 1-19:2 iokcores 17:-19
+            expect fail "missing iokcores argument" ias noht 1-19:2 iokcores
+            expect pass "iokcores" ias noht 1-19:2 iokcores 17:19
+            expect pass "iokcores" ias noht 1-19:2
+            echo "SIMULATED: all Caladan iokcores argv cases passed" | tee -a iokcores.log
+            runHook postCheck
+          '';
+          installPhase = ''
+            install -Dm644 iokcores.log "$out/share/caladan_iokcores_simulated.log"
+          '';
+        };
       in
-      stdenv.mkDerivation {
+      stdenv.mkDerivation (finalAttrs: {
         pname = "caladan";
         version = "0-unstable-bdb4dde";
         # Stackbench's simulated tests (./tests/sim) are not part of the build.
@@ -128,8 +175,10 @@ let
         doCheck = false;
         # Kept out of doCheck so every Caladan configuration builds as before:
         # nix build .#stacks.caladan.default.tests.close-after-fin
+        # nix build .#stacks.caladan.default.tests.iokcores
         passthru.dpdk = dpdk;
         passthru.tests.close-after-fin = closeAfterFinTest;
+        passthru.tests.iokcores = iokcoresTest finalAttrs.finalPackage;
         passthru.stackbenchBuild = libs.buildType.follows {
           inherit build_type profiling;
           source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (stacks/caladan CMakeLists.txt)";
@@ -140,7 +189,7 @@ let
           license = pkgs.lib.licenses.asl20;
           platforms = [ "x86_64-linux" ];
         };
-      };
+      });
 in
 {
   inherit makeCaladan;

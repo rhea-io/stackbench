@@ -56,6 +56,9 @@ struct iokernel_cfg {
 	bool	directpath_active_rss; /* vfio directpath: keep all qs active */
 	bool	azure_arp_mode; /* support Azure by responding to local ARP messages */
 	bool	no_hugepages; /* disable use of reserved hugepages for directpath */
+	bool	iok_cores_named; /* iokcores given: control and dataplane CPUs below */
+	unsigned int ctrl_core; /* named control CPU (iokcores) */
+	unsigned int dp_core; /* named dataplane CPU (iokcores) */
 } __aligned(CACHE_LINE_SIZE);
 
 extern struct iokernel_cfg cfg;

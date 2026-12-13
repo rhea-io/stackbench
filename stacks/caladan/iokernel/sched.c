@@ -1030,11 +1030,23 @@ int sched_init(void)
 	 * third pass: reserve cores for iokernel and system
 	 */
 
-	sched_ctrl_core = bitmap_find_next_set(sched_allowed_cores, NCPU, 0);
-	if (cfg.noht)
-		sched_dp_core = bitmap_find_next_set(sched_allowed_cores, NCPU, sched_ctrl_core + 1);
-	else
-		sched_dp_core = sched_siblings[sched_ctrl_core];
+	if (cfg.iok_cores_named) {
+		/* iokcores: main() checked them against the core list */
+		sched_ctrl_core = cfg.ctrl_core;
+		sched_dp_core = cfg.dp_core;
+		if (!bitmap_test(sched_allowed_cores, sched_ctrl_core) ||
+		    !bitmap_test(sched_allowed_cores, sched_dp_core)) {
+			log_err("sched: iokcores %u:%u are not both allowed CPUs (core list, numanode)",
+				sched_ctrl_core, sched_dp_core);
+			return -EINVAL;
+		}
+	} else {
+		sched_ctrl_core = bitmap_find_next_set(sched_allowed_cores, NCPU, 0);
+		if (cfg.noht)
+			sched_dp_core = bitmap_find_next_set(sched_allowed_cores, NCPU, sched_ctrl_core + 1);
+		else
+			sched_dp_core = sched_siblings[sched_ctrl_core];
+	}
 	bitmap_clear(sched_allowed_cores, sched_ctrl_core);
 	bitmap_clear(sched_allowed_cores, sched_dp_core);
 	log_info("sched: dataplane on %d, control on %d",
@@ -1050,6 +1062,18 @@ int sched_init(void)
 				continue;
 
 			bitmap_clear(sched_allowed_cores, sched_siblings[i]);
+		}
+	}
+
+	/* named IOKernel CPUs: no runtime CPU may be one of their hyperthreads */
+	if (cfg.iok_cores_named) {
+		bitmap_for_each_set(sched_allowed_cores, NCPU, i) {
+			if (sched_siblings[i] != sched_ctrl_core &&
+			    sched_siblings[i] != sched_dp_core)
+				continue;
+			log_err("sched: runtime CPU %d is the hyperthread of iokcores CPU %u",
+				i, sched_siblings[i]);
+			return -EINVAL;
 		}
 	}
 
