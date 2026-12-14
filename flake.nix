@@ -205,6 +205,133 @@
                   $READELF -S -W $out/bin/mtd | grep -q ' \.debug_line ' || { echo "mtd has no line tables" >&2; exit 1; }
                 '';
               }));
+            # SPDK's nvmf_tgt_userspace of the twin set, as masstree's: SPDK, socket-mux, the
+            # stack's library and daemons (passthru backendLibs: tas-dp, vpp, iokerneld) and
+            # DPDK with line tables. Leaf PCs of a record on the measured build resolve
+            # through it only if the code is the same bytes: tests.text-identity compares the
+            # executable sections (name, address, size, sha256) of the measured target and
+            # the twin's, of every shared object either loads (DT_NEEDED, transitively), and
+            # of every ELF of the stack's package and of DPDK (daemons, dlopen'd PMDs).
+            # -march=native: both sides must be built on the same host.
+            benchmarks-symbols.spdk = pkgs.lib.genAttrs
+              [ "ntcp" "linux" "ix" "mtcp" "iip" "seastar" "gvisor" "caladan" "tas" "vpp" ]
+              (backend: symbolsTree.lib.spdk.${backend}.overrideAttrs (final: old: {
+                postFixup = (old.postFixup or "") + ''
+                  $READELF -S -W $out/bin/nvmf_tgt_userspace | grep -q ' \.debug_line ' || { echo "nvmf_tgt_userspace has no line tables" >&2; exit 1; }
+                '';
+                passthru = old.passthru // {
+                  tests = (old.passthru.tests or { }) // {
+                    text-identity = spdkTextIdentity spdk.${backend} final.finalPackage;
+                  };
+                };
+              }));
+            # The twin's measured counterpart as attributes, so that a mutant overrides twinApp.
+            spdkTextIdentity = measured: twin:
+              let
+                roots = app: [ app.socketMuxPkgs app.custom_dpdk ]
+                  ++ pkgs.lib.optional (pkgs.lib.isDerivation app.backendLibs) app.backendLibs;
+              in
+              pkgs.runCommand "${twin.name}-text-identity"
+                {
+                  nativeBuildInputs = [ pkgs.binutils-unwrapped pkgs.python3 ];
+                  measuredApp = measured;
+                  twinApp = twin;
+                  measuredRoots = roots measured;
+                  twinRoots = roots twin;
+                } ''
+                python3 -I ${spdkTextIdentityScript} "$measuredApp" "$twinApp" "$measuredRoots" "$twinRoots" | tee $out
+              '';
+            spdkTextIdentityScript = pkgs.writeText "spdk-text-identity.py" ''
+              import hashlib, os, re, struct, subprocess, sys
+
+              def elf_kind(path):
+                  with open(path, "rb") as f:
+                      head = f.read(18)
+                  if len(head) < 18 or head[:4] != b"\x7fELF":
+                      return None
+                  assert head[4] == 2 and head[5] == 1, f"{path}: not ELF64 little-endian"
+                  return struct.unpack_from("<H", head, 16)[0]
+
+              def exec_sections(path):
+                  with open(path, "rb") as f:
+                      data = f.read()
+                  shoff, = struct.unpack_from("<Q", data, 0x28)
+                  shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+                  headers = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize) for i in range(shnum)]
+                  strtab = headers[shstrndx]
+                  out = []
+                  for name, typ, flags, addr, offset, size, *_ in headers:
+                      if flags & 0x4 and typ != 8:  # SHF_EXECINSTR, not SHT_NOBITS
+                          end = data.index(b"\0", strtab[4] + name)
+                          out.append((data[strtab[4] + name:end].decode(), addr, size,
+                                      hashlib.sha256(data[offset:offset + size]).hexdigest()))
+                  assert any(s[0] == ".text" for s in out), f"{path}: no .text"
+                  return out
+
+              def dynamic(path):
+                  d = subprocess.run(["readelf", "-d", "-l", "-W", path], check=True, capture_output=True, text=True).stdout
+                  needed = re.findall(r"\(NEEDED\)\s+Shared library: \[(.+?)\]", d)
+                  dirs = [p for m in re.findall(r"\((?:RUNPATH|RPATH)\)\s+Library r(?:un)?path: \[(.*?)\]", d) for p in m.split(":") if p]
+                  interp = re.findall(r"Requesting program interpreter: (.+?)\]", d)
+                  return needed, dirs + [os.path.dirname(i) for i in interp]
+
+              def closure(app):
+                  # soname -> resolved path, the loader's way (RUNPATH of the object that needs it, then the interpreter's directory)
+                  found, todo = {}, [(app, dynamic(app)[1])]
+                  while todo:
+                      obj, inherited = todo.pop()
+                      needed, dirs = dynamic(obj)
+                      for name in needed:
+                          if name in found:
+                              continue
+                          hits = [os.path.join(d, name) for d in dirs + inherited if os.path.exists(os.path.join(d, name))]
+                          assert hits, f"{obj}: {name} resolves nowhere"
+                          found[name] = os.path.realpath(hits[0])
+                          todo.append((found[name], inherited))
+                  return found
+
+              def tree(root):
+                  files = {}
+                  for d, _, names in os.walk(root):
+                      for n in names:
+                          p = os.path.join(d, n)
+                          if not os.path.islink(p) and os.path.isfile(p) and elf_kind(p) in (2, 3):  # ET_EXEC, ET_DYN
+                              files[os.path.relpath(p, root)] = p
+                  return files
+
+              measured_app, twin_app, measured_roots, twin_roots = sys.argv[1], sys.argv[2], sys.argv[3].split(), sys.argv[4].split()
+              pairs = [("bin/nvmf_tgt_userspace", f"{measured_app}/bin/nvmf_tgt_userspace", f"{twin_app}/bin/nvmf_tgt_userspace")]
+              failures = []
+              m, t = closure(pairs[0][1]), closure(pairs[0][2])
+              if m.keys() != t.keys():
+                  failures.append(f"DT_NEEDED closure differs: measured only {sorted(m.keys() - t.keys())}, twin only {sorted(t.keys() - m.keys())}")
+              pairs += [(name, m[name], t[name]) for name in sorted(m.keys() & t.keys())]
+              assert len(measured_roots) == len(twin_roots), "the measured and twin builds have different roots"
+              for mr, tr in zip(measured_roots, twin_roots):
+                  mf, tf = tree(mr), tree(tr)
+                  if mf.keys() != tf.keys():
+                      failures.append(f"{mr} vs {tr}: ELF files differ: measured only {sorted(mf.keys() - tf.keys())}, twin only {sorted(tf.keys() - mf.keys())}")
+                  pairs += [(f"{os.path.basename(mr)[33:]}/{rel}", mf[rel], tf[rel]) for rel in sorted(mf.keys() & tf.keys())]
+              seen, compared, shared = set(), 0, 0
+              for label, mp, tp in pairs:
+                  if (mp, tp) in seen:
+                      continue
+                  seen.add((mp, tp))
+                  if mp == tp:
+                      shared += 1
+                      continue
+                  compared += 1
+                  ms, ts = exec_sections(mp), exec_sections(tp)
+                  if ms != ts:
+                      failures.append(f"{label}: executable sections differ\n  measured {mp}: {ms}\n  twin     {tp}: {ts}")
+                  else:
+                      text = next(s for s in ms if s[0] == ".text")
+                      print(f"same {label} .text {text[3]} ({', '.join(s[0] for s in ms)})")
+              print(f"{compared} ELF pairs compared, {shared} shared store files")
+              if failures:
+                  print("\n".join(failures), file=sys.stderr)
+                  sys.exit(1)
+            '';
             h2o = import ./benchmarks/h2o { inherit pkgs libs evalsync socket-mux build_type; };
             spdk = import ./benchmarks/spdk { inherit pkgs libs evalsync socket-mux build_type; };
             memcached = import ./benchmarks/memcached { inherit pkgs libs evalsync libevent-mux build_type; };
