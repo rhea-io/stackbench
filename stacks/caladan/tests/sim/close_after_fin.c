@@ -18,6 +18,10 @@
  * them: reads and peeks ending inside that segment, through tcp_read2() and
  * tcp_readv2(), in CLOSE_WAIT and TIME_WAIT, return every byte, then end of
  * stream, and POLLRDHUP comes only with the segment's last byte.
+ *
+ * A new connection's default receive window is 32 MiB at window scale 10,
+ * and it takes the peer's data past 128 KiB unread. The other cases run on
+ * a 0x1FFFF window set through tcp_set_default_window().
  */
 
 #include "tcp.c"
@@ -31,7 +35,13 @@
 #define PEER_ISS	0xffffd000u	/* the peer's stream wraps past 2^32 */
 #define PEER_MSS	1460
 #define PEER_WSCALE	7
-/* more than winmax / 4, so reading it all reopens the window */
+/* the default receive window */
+#define DEFAULT_WIN	(32u << 20)
+/* the window the other cases run with */
+#define CASE_WIN	0x1FFFF
+/* more than CASE_WIN, well within DEFAULT_WIN */
+#define BULK_LEN	(1u << 20)
+/* more than CASE_WIN / 4, so reading it all reopens the window */
 #define DATA_LEN	60000
 /* the data in the segment carrying the peer's FIN */
 #define FIN_DATA_LEN	1000
@@ -421,6 +431,33 @@ static bool teardown(tcpconn_t *c)
 	return true;
 }
 
+/* the default window: tcp_set_default_window(0) restores TCP_DEFAULT_WIN */
+static bool default_window_case(void)
+{
+	size_t pos = 0;
+	tcpconn_t *c;
+
+	begin("default window: 32 MiB at window scale 10, 1 MiB queued unread");
+	tcp_set_default_window(0);
+	c = establish();
+	CHECK(c != NULL);
+	CHECK(c->winmax == DEFAULT_WIN);
+	CHECK(c->pcb.rcv_wscale == 10);
+	CHECK(last_edge(c) - last_ack()->ack == DEFAULT_WIN);
+
+	peer_data(c, BULK_LEN, false, c->pcb.snd_nxt);
+	settle(c);
+	CHECK(c->pcb.rcv_nxt == peer_nxt);
+	CHECK(tcp_get_input_bytes(c) == BULK_LEN);
+	CHECK(last_ack()->ack == peer_nxt);
+	CHECK(last_edge(c) == peer_nxt + DEFAULT_WIN - BULK_LEN);
+
+	CHECK(read_upto(c, &pos, SIZE_MAX) == -EAGAIN);
+	CHECK(pos == BULK_LEN);
+	CHECK(c->err == 0);
+	return teardown(c);
+}
+
 /*
  * Reads the whole queue in <state>: a window update goes out before the
  * peer's FIN (<update>) and none after it. The ACK of a retransmitted FIN
@@ -779,6 +816,8 @@ int main(void)
 			failures++;					\
 	} while (0)
 
+	RUN(default_window_case());
+	tcp_set_default_window(CASE_WIN);
 	for (i = 0; i < ARRAY_SIZE(windows); i++)
 		RUN(window_case(windows[i].name, windows[i].state,
 				windows[i].via, windows[i].update));
