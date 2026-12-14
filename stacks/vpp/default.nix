@@ -111,6 +111,44 @@ let
             install -Dm644 tcp_half_close_timers.log "$out/share/tcp_half_close_timers.log"
           '';
         };
+        # svm_fifo_peek at offset == bytes in the fifo (upstream d39cc2b's
+        # unittest case and a full single-chunk fifo) against the built
+        # package's libsvm, in a private fifo segment.
+        svmFifoPeek = vpp: stdenv.mkDerivation {
+          pname = "vpp-svm-fifo-peek-test";
+          inherit (vpp) version;
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = ./tests/svm_fifo_peek.c;
+          };
+          dontConfigure = true;
+          env.NIX_CFLAGS_COMPILE = "-Wno-error -Wno-array-bounds -Wno-maybe-uninitialized";
+          sanitizeFlags = pkgs.lib.optionalString (sanitizer == "address") "-fsanitize=address";
+          # Same struct layouts as the package (CLIB_DEBUG only in debug builds).
+          clibFlags =
+            if pkgs.lib.hasInfix "debug" (pkgs.lib.toLower build_type)
+            then "-DCLIB_DEBUG=1" else "";
+          hardeningDisable = [ "all" ];
+          buildPhase = ''
+            runHook preBuild
+            $CC $clibFlags -O2 -g -Wall -Wno-address-of-packed-member $sanitizeFlags \
+              -I${vpp}/include -o svm_fifo_peek tests/svm_fifo_peek.c \
+              -L${vpp}/lib -Wl,-rpath,${vpp}/lib -lsvm -lvppinfra -lpthread
+            runHook postBuild
+          '';
+          doCheck = true;
+          checkPhase = ''
+            runHook preCheck
+            ASAN_OPTIONS=detect_leaks=0 ./svm_fifo_peek > svm_fifo_peek.log 2>&1 \
+              || { cat svm_fifo_peek.log; exit 1; }
+            cat svm_fifo_peek.log
+            runHook postCheck
+          '';
+          installPhase = ''
+            install -Dm755 svm_fifo_peek "$out/bin/svm_fifo_peek"
+            install -Dm644 svm_fifo_peek.log "$out/share/svm_fifo_peek.log"
+          '';
+        };
       in
       stdenv.mkDerivation (finalAttrs: {
         pname = "vpp";
@@ -177,6 +215,8 @@ let
           tests.vcl-epoll-half-close = vclEpollHalfClose finalAttrs.finalPackage;
           # nix build .#stacks.vpp.default.tests.tcp-half-close-timers
           tests.tcp-half-close-timers = tcpHalfCloseTimers finalAttrs.finalPackage;
+          # nix build .#stacks.vpp.default.tests.svm-fifo-peek
+          tests.svm-fifo-peek = svmFifoPeek finalAttrs.finalPackage;
           # VPP's src/CMakeLists.txt: a type matching "release" compiles -O3 (with LTO);
           # RelWithDebInfo keeps CMake's -O2 -g.
           stackbenchBuild = libs.buildType.follows {
