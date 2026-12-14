@@ -14,7 +14,11 @@
  * exactly 32 MiB and the next gets EAGAIN; the peer then opens 4 segments
  * and its application stalls: the 5840 bytes it acknowledges free exactly
  * as many in the ring, which the next write fills across its wrap. Case 4, a closed connection's ring
- * serves a new connect.
+ * serves a new connect. Case 5, at MTU 9000 (MSS 8960) and the peer's zero
+ * window after a handshake at 65535, one write of 32 MiB reaches lwIP's
+ * unsent queue whole: its segments take two pbufs each, and each
+ * tcp_write() of at most 65535 bytes that tops up the queue's last segment
+ * one more, within TCP_SND_QUEUELEN.
  */
 
 #include <errno.h>
@@ -30,6 +34,8 @@
 #include "../sockets/include/ix_socket.h"
 
 #include <ix/cfg.h>
+
+#include <lwip/tcp.h>
 
 #include "sim.h"
 
@@ -108,12 +114,12 @@ static void reset_close(struct sim_peer *p, int fd)
 int main(void)
 {
 	struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(IX_PORT) };
-	struct sim_peer a, b, c, d, e;
+	struct sim_peer a, b, c, d, e, f;
 	struct sim_datastore ds;
-	long taken, base;
+	long taken, base, queued;
 	size_t sent, freed;
 	ssize_t n;
-	int fa, fb, fc, fe, i;
+	int fa, fb, fc, fe, ff, i, queuelen, mss;
 
 	setvbuf(stdout, NULL, _IONBF, 0);
 	sim_dp_init();
@@ -214,6 +220,29 @@ int main(void)
 	CHECK(rings_taken() == 0 && sim_socket_allocs() == base, "%ld rings taken, %ld socket objects, not %ld",
 	      rings_taken(), sim_socket_allocs(), base);
 	printf("SIMULATED case 4 (a closed connection's ring serves a new connect; all returned): ok\n");
+
+	/* MTU 9000: 32 MiB on lwIP's unsent queue at the peer's zero window. */
+	CFG.mtu = 9000;
+	sim_peer_init(&f, PEER_PORT + 5);
+	f.listen = SIM_PEER_ACCEPT;
+	ff = connect_to(&f, PEER_PORT + 5);
+	CHECK(ff >= 0, "connect at MTU 9000: %s", strerror(errno));
+	f.wnd = 0;
+	sim_peer_ack(&f);
+	WAIT(sim_pcb_snd_wnd(&f) == 0);
+	n = ix_write(ff, data, RING);
+	CHECK(n == RING, "a write of 32 MiB queued %zd bytes", n);
+	/* The socket layer hands lwIP at most 65535 bytes per tcp_write(). */
+	for (i = 0; i < 2 * RING / 0xFFFF && (queued = sim_pcb_queued(&f, &queuelen, &mss)) < RING; i++)
+		ix_loop();
+	CHECK(mss == 8960 && queued == RING, "MSS %d: lwIP holds %ld bytes in %d pbufs (TCP_SND_QUEUELEN %d), "
+	      "not 32 MiB", mss, queued, queuelen, TCP_SND_QUEUELEN);
+	CHECK(f.rx_len == 0, "the peer got %zu bytes at its zero window", f.rx_len);
+	printf("SIMULATED case 5 (MSS %d: one write puts 32 MiB on lwIP's queues, %d pbufs of TCP_SND_QUEUELEN "
+	       "%d): ok\n", mss, queuelen, TCP_SND_QUEUELEN);
+	reset_close(&f, ff);
+	WAIT(sim_pcbs() == 0 && rings_taken() == 0);
+	CHECK(sim_socket_allocs() == base, "%ld socket objects, not %ld", sim_socket_allocs(), base);
 
 	printf("SIMULATED: all IX send ring cases passed\n");
 	return 0;

@@ -128,6 +128,9 @@ int sim_pcb_ooseq(const struct sim_peer *p, int32_t *off, uint16_t *len, int *fi
  * *@tail is the index of the PCB's unacked_tail hint, -1 if NULL, -2 if not
  * on the queue. Returns the count, or -1 without a PCB. */
 int sim_pcb_unacked(const struct sim_peer *p, uint32_t *seq, uint16_t *len, int max, int *tail);
+/* Bytes on its unsent and unacked queues; *@queuelen is its snd_queuelen
+ * (pbufs) and *@mss its MSS. Returns -1 without a PCB. */
+long sim_pcb_queued(const struct sim_peer *p, int *queuelen, int *mss);
 /* Its lwIP nrtx: retransmissions (fast or by timeout) since an ACK of new
  * data, or -1 without a PCB. */
 int sim_pcb_nrtx(const struct sim_peer *p);

@@ -57,8 +57,9 @@ let
       # from the first's objects, checks at send_buffer 32 MiB and
       # maximum_flow 2 that ix_enable() asks for 2 send rings of 32 MiB, that
       # a write queues 32 MiB and the acknowledged bytes free as many across
-      # the ring's wrap, and that a third connect or accepted connection
-      # fails with ENOBUFS. A seventh, from sockets/mempool.c alone, checks
+      # the ring's wrap, that a third connect or accepted connection
+      # fails with ENOBUFS, and that at MTU 9000 one write of 32 MiB reaches
+      # lwIP's unsent queue whole (TCP_SND_QUEUELEN). A seventh, from sockets/mempool.c alone, checks
       # that maximum_flow 80 such rings take 1281 pages of 2 MB and that any
       # thread takes all 80 after another returned them, and no 81st.
       # half_close's cases 20 and 21 count the ooseq nodes each insert

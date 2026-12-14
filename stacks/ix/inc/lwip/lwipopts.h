@@ -63,7 +63,13 @@
 #define TCP_SND_BUF (CFG.send_buffer)
 #define TCP_MSS (CFG.mtu - 40)
 #define TCP_WND ((CFG.recv_buffer / TCP_MSS) * TCP_MSS)
-#define TCP_SND_QUEUELEN 4096
+/* Per connection, in pbufs (u16_t snd_queuelen, at most 65532): tcp_write()
+ * without copy takes two per segment, a header and a data pbuf, and one
+ * more per call that tops up the last unsent segment. 32 MiB at MSS 8960 is
+ * 3745 segments, 7490 pbufs plus one per tcp_write(): 8002 for the 65535-byte
+ * writes of bsys_tcp_sendv(), within 16384 for writes of 3.9 KB on average.
+ * The pbuf and tcp_seg pools (dp/lwip/misc.c) are sized apart from this. */
+#define TCP_SND_QUEUELEN 16384
 #define TCP_OVERSIZE 1
 #define PBUF_POOL_BUFSIZE (9018)
 

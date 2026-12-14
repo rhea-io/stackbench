@@ -823,6 +823,23 @@ int sim_pcb_unacked(const struct sim_peer *p, uint32_t *seq, uint16_t *len, int 
 	return n;
 }
 
+long sim_pcb_queued(const struct sim_peer *p, int *queuelen, int *mss)
+{
+	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
+	struct tcp_seg *seg;
+	long bytes = 0;
+
+	if (!pcb)
+		return -1;
+	for (seg = pcb->unsent; seg; seg = seg->next)
+		bytes += seg->len;
+	for (seg = pcb->unacked; seg; seg = seg->next)
+		bytes += seg->len;
+	*queuelen = pcb->snd_queuelen;
+	*mss = pcb->mss;
+	return bytes;
+}
+
 int sim_pcb_nrtx(const struct sim_peer *p)
 {
 	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
