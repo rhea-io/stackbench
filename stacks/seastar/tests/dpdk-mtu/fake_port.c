@@ -125,7 +125,8 @@ static const struct eth_dev_ops ops = {
     .tx_queue_setup = fake_tx_queue_setup,
 };
 
-/* Records the TCP payload length, its mbuf count and a SYN's MSS option. */
+/* Records the TCP payload length, its mbuf count, the window and a SYN's MSS
+ * and window scale options. */
 static void inspect(const uint8_t* frame, uint32_t len, uint16_t mbufs)
 {
     const struct rte_ether_hdr* eh = (const struct rte_ether_hdr*)frame;
@@ -150,8 +151,23 @@ static void inspect(const uint8_t* frame, uint32_t len, uint16_t mbufs)
             rec.tx_segments[rec.tx_segment_count].mbufs = mbufs;
         }
         ++rec.tx_segment_count;
+        const uint32_t end = rte_be_to_cpu_32(th->sent_seq) + payload;
+        if (!rec.new_payload) {
+            rec.new_payload = payload;
+            rec.payload_end = end;
+        } else if ((int32_t)(end - rec.payload_end) > 0) {
+            rec.new_payload += end - rec.payload_end;
+            rec.payload_end = end;
+        }
     }
     if (!(th->tcp_flags & RTE_TCP_SYN_FLAG)) {
+        const uint16_t window = rte_be_to_cpu_16(th->rx_win);
+        if (window > rec.max_window) {
+            rec.max_window = window;
+        }
+        if (!window) {
+            ++rec.zero_windows;
+        }
         return;
     }
     ++rec.syn_count;
@@ -172,6 +188,14 @@ static void inspect(const uint8_t* frame, uint32_t len, uint16_t mbufs)
             }
             if (mss > rec.syn_mss_max) {
                 rec.syn_mss_max = mss;
+            }
+        }
+        if (*opt == 3 && opt[1] == 3) {
+            if (!rec.syn_wscale_count++ || opt[2] < rec.syn_wscale_min) {
+                rec.syn_wscale_min = opt[2];
+            }
+            if (opt[2] > rec.syn_wscale_max) {
+                rec.syn_wscale_max = opt[2];
             }
         }
         opt += opt[1];

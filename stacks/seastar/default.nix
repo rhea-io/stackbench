@@ -73,8 +73,8 @@ let
             inherit build_type profiling;
             source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (Seastar's own flags are for its Dev, Sanitize and Fuzz types)";
           };
-          # Run its bin/run-dpdk-mtu-tests and bin/run-dpdk-rx-memory-tests on a
-          # host: EAL needs /sys.
+          # Run its bin/run-dpdk-mtu-tests, bin/run-dpdk-rx-memory-tests and
+          # bin/run-dpdk-tcp-buffers-tests on a host: EAL needs /sys.
           tests.dpdk-mtu = makeMtuTest { inherit stdenv; seastar = finalAttrs.finalPackage; };
           # The in-process port (fake_port.c) and mlx5 device stubs (fake_mlx5.c),
           # for tests of layers above the stack.
@@ -88,8 +88,9 @@ let
         };
       });
 
-  # --mtu and the receive buffers' memory end to end: the native stack on an
-  # in-process DPDK port, no NIC and no hugepages (tests/dpdk-mtu).
+  # --mtu, the receive buffers' memory and the TCP connection's 32 MiB buffers
+  # end to end: the native stack on an in-process DPDK port, no NIC and no
+  # hugepages (tests/dpdk-mtu).
   makeMtuTest = { stdenv, seastar }:
     stdenv.mkDerivation {
       pname = "seastar-dpdk-mtu-test";
@@ -104,6 +105,7 @@ let
       postInstall = ''
         install -m 755 ../run.sh $out/bin/run-dpdk-mtu-tests
         install -m 755 ../run-rx-memory.sh $out/bin/run-dpdk-rx-memory-tests
+        install -m 755 ../run-tcp-buffers.sh $out/bin/run-dpdk-tcp-buffers-tests
       '';
     };
 in

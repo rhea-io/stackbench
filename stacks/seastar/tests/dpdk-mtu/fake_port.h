@@ -33,6 +33,17 @@ struct fake_port_record {
     uint32_t syn_count;
     uint32_t syn_mss_min;
     uint32_t syn_mss_max;
+    /* SYNs' window scale options: count, smallest and largest shift. */
+    uint32_t syn_wscale_count;
+    uint8_t syn_wscale_min;
+    uint8_t syn_wscale_max;
+    /* Non-SYN segments: the largest window field and those advertising 0. */
+    uint16_t max_window;
+    uint64_t zero_windows;
+    /* Payload bytes past the highest sequence sent so far, so without
+     * retransmissions: what a single sending connection delivered. */
+    uint64_t new_payload;
+    uint32_t payload_end;
     uint32_t max_tcp_payload;
     uint16_t max_rx_segs;
     uint32_t tx_segment_count; /* past FAKE_PORT_TX_SEGMENTS: not logged */

@@ -342,8 +342,8 @@ private:
             promise<> _window_opened;
             // Wait for all data are acked
             std::optional<promise<>> _all_data_acked_promise;
-            // Limit number of data queued into send queue
-            size_t max_queue_space = 212992;
+            // Limit number of data queued into send queue: 32 MiB
+            size_t max_queue_space = 33554432;
             size_t current_queue_space = 0;
             // wait for there is at least one byte available in the queue
             std::optional<promise<>> _send_available_promise;
@@ -381,7 +381,7 @@ private:
             std::optional<promise<>> _data_received_promise;
             // The maximun memory buffer size allowed for receiving
             // Currently, it is the same as default receive window size when window scaling is enabled
-            size_t max_receive_buf_size = 3737600;
+            size_t max_receive_buf_size = 33554432;
         } _rcv;
         tcp_option _option;
         timer<lowres_clock> _delayed_ack;
@@ -413,8 +413,9 @@ private:
         circular_buffer<typename InetTraits::l4packet> _packetq;
         bool _poll_active = false;
         uint32_t get_default_receive_window_size() {
-            // Linux's default window size
-            constexpr uint32_t size = 29200;
+            // 32 MiB at window scale 10; without window scaling 32768 still
+            // fits the 16-bit window field.
+            constexpr uint32_t size = 32768;
             return size << _rcv.window_scale;
         }
         // Returns the current receive window according to available receiving buffer size
@@ -1796,7 +1797,7 @@ void tcp<InetTraits>::tcb::connect() {
     do_setup_isn();
 
     // Local receive window scale factor
-    _rcv.window_scale = _option._local_win_scale = 7;
+    _rcv.window_scale = _option._local_win_scale = 10;
     // Maximum segment size local can receive
     _rcv.mss = _option._local_mss = local_mss();
     _rcv.window = get_default_receive_window_size();
