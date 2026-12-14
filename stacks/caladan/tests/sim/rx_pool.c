@@ -8,10 +8,16 @@
  *
  * RX is zero-copy: the buffer a frame lands in becomes its mbuf and stays out
  * of the pool until the application reads its bytes, so each connection can
- * hold a full receive window of MSS-sized buffers. With DIRECTPATH_RX_CONNS
+ * hold a full receive window of MSS-sized buffers. With DIRECTPATH_CONNS
  * such connections plus every RX queue's posted descriptors, the pool must
  * still have a buffer for the next refill, whose buffers hold what the NIC
  * writes (byte_count MTU + RX_BUF_TAIL behind RX_BUF_HEAD).
+ *
+ * The egress pool is sized here too (directpath_tx_buf_pool_sz, laid out with
+ * calculate_egress_buf_size as net_init_mempool does): a TCP data segment's
+ * buffer stays on its connection's txq until it is acked, so the pool must
+ * hold DIRECTPATH_CONNS full send windows of MSS-sized segments plus every
+ * TX queue's sends and every kthread's two tcache magazines.
  */
 
 #include <stdarg.h>
@@ -118,7 +124,7 @@ static int sim_pool(unsigned int mtu, unsigned int nrqs, size_t short_by)
 static void check_fits(unsigned int mtu, unsigned int nrqs)
 {
 	size_t mss = mtu - sizeof(struct ip_hdr) - sizeof(struct tcp_hdr);
-	size_t windows = DIRECTPATH_RX_CONNS * div_up((size_t)TCP_DEFAULT_WIN, mss);
+	size_t windows = DIRECTPATH_CONNS * div_up((size_t)TCP_DEFAULT_WIN, mss);
 	size_t need = windows + nrqs * RQ_NUM_DESC;
 	size_t written = RX_BUF_HEAD + mtu + RX_BUF_TAIL;
 	int ret;
@@ -128,7 +134,7 @@ static void check_fits(unsigned int mtu, unsigned int nrqs)
 	       "%d windows of %zu segments + %u x %d descriptors = %zu\n",
 	       mtu, nrqs, directpath_buf_mp.capacity, directpath_buf_mp.item_len,
 	       iok.rx_len >> 20, (double)iok.rx_len / (1UL << 30),
-	       DIRECTPATH_RX_CONNS, windows / DIRECTPATH_RX_CONNS, nrqs,
+	       DIRECTPATH_CONNS, windows / DIRECTPATH_CONNS, nrqs,
 	       RQ_NUM_DESC, need);
 	CHECK(ret == 0, "mtu %u: directpath_init returned %d", mtu, ret);
 	CHECK(directpath_buf_mp.item_len >= written,
@@ -136,12 +142,60 @@ static void check_fits(unsigned int mtu, unsigned int nrqs)
 	      directpath_buf_mp.item_len, written);
 	CHECK(directpath_buf_mp.capacity >= need,
 	      "mtu %u: %zu bufs, %d full windows and the rings need %zu", mtu,
-	      directpath_buf_mp.capacity, DIRECTPATH_RX_CONNS, need);
+	      directpath_buf_mp.capacity, DIRECTPATH_CONNS, need);
 	mempool_destroy(&directpath_buf_mp);
+}
+
+/* sizes and lays the egress pool out as ioqueues_init and net_init_mempool do */
+static int sim_tx_pool(struct mempool *mp, unsigned int mtu, unsigned int ntqs,
+		       size_t short_by)
+{
+	size_t len;
+	int ret;
+
+	eth_mtu = mtu;
+	maxks = guaranteedks = ntqs;
+	netcfg.directpath_mode = DIRECTPATH_MODE_QUEUE_STEERING;
+	len = directpath_tx_buf_pool_sz(maxks) - short_by;
+	/* never dereferenced: mempool_create only lays the buffers out */
+	ret = mempool_create(mp, (void *)PGSIZE_2MB, len, PGSIZE_2MB,
+			     calculate_egress_buf_size());
+	if (ret)
+		return ret;
+	return directpath_tx_pool_check(mp);
+}
+
+static void check_tx_fits(unsigned int mtu, unsigned int ntqs)
+{
+	size_t mss = mtu - sizeof(struct ip_hdr) - sizeof(struct tcp_hdr);
+	size_t windows = DIRECTPATH_CONNS * div_up((size_t)TCP_DEFAULT_WIN, mss);
+	size_t queued = ntqs * (SQ_NUM_DESC + 2 * TCACHE_DEFAULT_MAG_SIZE);
+	size_t need = windows + queued;
+	/* net_tx_alloc_mbuf: the mbuf, then an MTU frame behind the eth header */
+	size_t written = MBUF_HEAD_LEN + eth_headroom() + mtu;
+	struct mempool mp;
+	int ret;
+
+	memset(&mp, 0, sizeof(mp));
+	ret = sim_tx_pool(&mp, mtu, ntqs, 0);
+	printf("tx mtu %u, %u queues: %zu bufs of %zu B in %zu MiB (%.2f GiB); "
+	       "%d windows of %zu segments + %u x (%d sends + %d cached) = %zu\n",
+	       mtu, ntqs, mp.capacity, mp.item_len, mp.len >> 20,
+	       (double)mp.len / (1UL << 30), DIRECTPATH_CONNS,
+	       windows / DIRECTPATH_CONNS, ntqs, SQ_NUM_DESC,
+	       2 * TCACHE_DEFAULT_MAG_SIZE, need);
+	CHECK(ret == 0, "tx mtu %u: the egress pool check returned %d", mtu, ret);
+	CHECK(mp.item_len >= written, "tx mtu %u: %zu B buffers, a frame takes %zu B",
+	      mtu, mp.item_len, written);
+	CHECK(mp.capacity >= need,
+	      "tx mtu %u: %zu bufs, %d full windows and the queues need %zu", mtu,
+	      mp.capacity, DIRECTPATH_CONNS, need);
+	mempool_destroy(&mp);
 }
 
 int main(void)
 {
+	struct mempool mp;
 	int inits, ret;
 
 	/* the cell's MTU, and the default the harness leaves */
@@ -156,11 +210,22 @@ int main(void)
 	CHECK(sim_mlx5_inits == inits, "a short pool reached mlx5_init");
 	mempool_destroy(&directpath_buf_mp);
 
+	/* the cell: 8 guaranteed kthreads at MTU 9000; and the default MTU */
+	check_tx_fits(9000, 8);
+	check_tx_fits(9000, 1);
+	check_tx_fits(ETH_DEFAULT_MTU, 8);
+
+	/* an egress pool one page short fails the init check */
+	memset(&mp, 0, sizeof(mp));
+	ret = sim_tx_pool(&mp, 9000, 8, PGSIZE_2MB);
+	CHECK(ret == -ENOMEM, "a short egress pool: the check returned %d", ret);
+	mempool_destroy(&mp);
+
 	if (failures) {
-		printf("SIMULATED: %d Caladan DirectPath RX pool checks failed\n",
-		       failures);
+		printf("SIMULATED: %d Caladan DirectPath RX and TX pool checks "
+		       "failed\n", failures);
 		return 1;
 	}
-	printf("SIMULATED: all Caladan DirectPath RX pool cases passed\n");
+	printf("SIMULATED: all Caladan DirectPath RX and TX pool cases passed\n");
 	return 0;
 }

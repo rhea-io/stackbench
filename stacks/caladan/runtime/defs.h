@@ -573,6 +573,8 @@ struct net_driver_ops {
 
 extern struct net_driver_ops net_ops;
 
+struct mempool;
+
 #ifdef DIRECTPATH
 
 extern int directpath_parse_arg(const char *name, const char *val);
@@ -616,6 +618,8 @@ static inline bool rx_poll_locked(struct kthread *k)
 }
 
 extern size_t directpath_rx_buf_pool_sz(unsigned int nrqs);
+extern size_t directpath_tx_buf_pool_sz(unsigned int ntqs);
+extern int directpath_tx_pool_check(const struct mempool *mp);
 
 #else
 
@@ -645,6 +649,16 @@ static inline bool rx_poll_locked(struct kthread *k)
 }
 
 static inline size_t directpath_rx_buf_pool_sz(unsigned int nrqs)
+{
+	return 0;
+}
+
+static inline size_t directpath_tx_buf_pool_sz(unsigned int ntqs)
+{
+	return 0;
+}
+
+static inline int directpath_tx_pool_check(const struct mempool *mp)
 {
 	return 0;
 }

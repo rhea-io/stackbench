@@ -163,13 +163,16 @@ let
             install -Dm644 iokcores.log "$out/share/caladan_iokcores_simulated.log"
           '';
         };
-        # SIMULATED DirectPath RX pool test: this tree's
+        # SIMULATED DirectPath RX and TX pool test: this tree's
         # runtime/net/directpath/common.c and base/mempool.c against the test
         # doubles of tests/sim/rx_pool.c size and lay out the RX pool, as
-        # ioqueues_init and directpath_init do, at MTU 9000 and 1500; the pool
-        # must hold DIRECTPATH_RX_CONNS full receive windows and the posted
-        # RX descriptors, and a pool a page short must fail init. No NIC,
-        # verbs, IOKernel or hugepages; the pool's memory is never touched.
+        # ioqueues_init and directpath_init do, and the egress pool, as
+        # ioqueues_init and net_init_mempool do, at MTU 9000 and 1500; the RX
+        # pool must hold DIRECTPATH_CONNS full receive windows and the posted
+        # RX descriptors, the egress pool DIRECTPATH_CONNS full send windows,
+        # full TX queues and the kthreads' tcache magazines, and a pool a page
+        # short must fail init. No NIC, verbs, IOKernel or hugepages; the
+        # pools' memory is never touched.
         rxPoolTest = stdenv.mkDerivation {
           pname = "caladan-rx-pool-test";
           version = "0-unstable-bdb4dde";
@@ -205,7 +208,7 @@ let
             ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 \
               ./rx_pool > rx_pool.log 2>&1 || { cat rx_pool.log; exit 1; }
             cat rx_pool.log
-            grep -q '^SIMULATED: all Caladan DirectPath RX pool cases passed$' rx_pool.log
+            grep -q '^SIMULATED: all Caladan DirectPath RX and TX pool cases passed$' rx_pool.log
             runHook postCheck
           '';
           installPhase = ''

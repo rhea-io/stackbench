@@ -97,7 +97,20 @@ static inline size_t ip_headroom(void)
 	return eth_headroom() + sizeof(struct ip_hdr);
 }
 
-extern size_t calculate_egress_buf_size(void);
+struct tx_completion_data {
+	struct mbuf	*m;
+	char		payload[];	/* packet data */
+} __attribute__((__packed__));
+
+static inline size_t calculate_egress_buf_size(void)
+{
+	size_t iok_headroom = 0;
+	if (!cfg_directpath_enabled())
+		iok_headroom = align_up(sizeof(struct tx_completion_data),
+			                CACHE_LINE_SIZE);
+	return align_up(iok_headroom + net_get_mtu() + eth_headroom() + MBUF_HEAD_LEN,
+	                CACHE_LINE_SIZE * 2);
+}
 
 /**
  * net_tx_ip - transmits an IP packet, or frees it on failure

@@ -49,12 +49,12 @@ REGISTER_CFG(directpath_pci_handler);
  * (mbuf_fill_cqe) and goes back to the pool only when TCP frees it, after the
  * application read its bytes or the segment left the out-of-order queue. A
  * refill from an empty pool is a BUG_ON (mlx5_gather_rx), so the pool holds
- * DIRECTPATH_RX_CONNS full receive windows of MSS-sized segments, the posted
+ * DIRECTPATH_CONNS full receive windows of MSS-sized segments, the posted
  * descriptors of each RX queue and the two tcache magazines of each kthread.
  */
 static size_t directpath_rx_buf_nr(unsigned int nrqs)
 {
-	return DIRECTPATH_RX_CONNS *
+	return DIRECTPATH_CONNS *
 	       div_up((size_t)TCP_DEFAULT_WIN, tcp_calculate_mss(net_get_mtu())) +
 	       nrqs * (RQ_NUM_DESC + 2 * TCACHE_DEFAULT_MAG_SIZE);
 }
@@ -71,6 +71,43 @@ size_t directpath_rx_buf_pool_sz(unsigned int nrqs)
 
 	buflen *= MAX(8, guaranteedks) * (16 * RQ_NUM_DESC) * 2UL;
 	return align_up(buflen, PGSIZE_2MB);
+}
+
+/*
+ * A TCP data segment's buffer stays on its connection's txq until it is
+ * cumulatively acked and the NIC has sent it (tcp_conn_ack,
+ * tcp_tx_release_mbuf), and a send from an empty pool fails with -ENOBUFS
+ * ("net: out of tx buffers"), so the egress pool holds DIRECTPATH_CONNS full
+ * send windows of MSS-sized segments, the sends of each full TX queue and the
+ * two tcache magazines of each kthread.
+ */
+static size_t directpath_tx_buf_nr(unsigned int ntqs)
+{
+	return DIRECTPATH_CONNS *
+	       div_up((size_t)TCP_DEFAULT_WIN, tcp_calculate_mss(net_get_mtu())) +
+	       ntqs * (SQ_NUM_DESC + 2 * TCACHE_DEFAULT_MAG_SIZE);
+}
+
+size_t directpath_tx_buf_pool_sz(unsigned int ntqs)
+{
+	/* mempool_create places no buffer across a page */
+	return div_up(directpath_tx_buf_nr(ntqs),
+		      PGSIZE_2MB / calculate_egress_buf_size()) * PGSIZE_2MB;
+}
+
+int directpath_tx_pool_check(const struct mempool *mp)
+{
+	log_info("directpath: tx pool %zu bufs of %zu B (%zu MiB), "
+		 "%zu needed for %d connections",
+		 mp->capacity, mp->item_len, mp->len >> 20,
+		 directpath_tx_buf_nr(maxks), DIRECTPATH_CONNS);
+	if (mp->capacity < directpath_tx_buf_nr(maxks)) {
+		log_err("directpath: tx pool is short of %zu bufs",
+			directpath_tx_buf_nr(maxks) - mp->capacity);
+		return -ENOMEM;
+	}
+
+	return 0;
 }
 
 void directpath_rx_completion(struct mbuf *m)
@@ -98,7 +135,7 @@ static int rx_memory_init(void)
 			 "%zu needed for %d connections",
 			 directpath_buf_mp.capacity, directpath_get_buf_size(),
 			 iok.rx_len >> 20, directpath_rx_buf_nr(maxks),
-			 DIRECTPATH_RX_CONNS);
+			 DIRECTPATH_CONNS);
 		if (directpath_buf_mp.capacity < directpath_rx_buf_nr(maxks)) {
 			log_err("directpath: rx pool is short of %zu bufs",
 				directpath_rx_buf_nr(maxks) -

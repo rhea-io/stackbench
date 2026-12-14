@@ -42,11 +42,6 @@ static struct slab mbuf_slab;
 static struct tcache *mbuf_tcache;
 DEFINE_PERTHREAD(struct tcache_perthread, mbuf_pt);
 
-struct tx_completion_data {
-	struct mbuf	*m;
-	char		payload[];	/* packet data */
-} __attribute__((__packed__));
-
 int net_init_mempool_threads(void)
 {
 	int i;
@@ -64,16 +59,6 @@ int net_init_mempool_threads(void)
 	return 0;
 }
 
-size_t calculate_egress_buf_size(void)
-{
-	size_t iok_headroom = 0;
-	if (!cfg_directpath_enabled())
-		iok_headroom = align_up(sizeof(struct tx_completion_data),
-			                CACHE_LINE_SIZE);
-	return align_up(iok_headroom + net_get_mtu() + eth_headroom() + MBUF_HEAD_LEN,
-	                CACHE_LINE_SIZE * 2);
-}
-
 int net_init_mempool(void)
 {
 	int ret;
@@ -89,6 +74,12 @@ int net_init_mempool(void)
 			     calculate_egress_buf_size());
 	if (unlikely(ret))
 		return ret;
+
+	if (cfg_directpath_enabled()) {
+		ret = directpath_tx_pool_check(&net_tx_buf_mp);
+		if (unlikely(ret))
+			return ret;
+	}
 
 	net_tx_buf_tcache = mempool_create_tcache(&net_tx_buf_mp,
 		"runtime_tx_bufs", TCACHE_DEFAULT_MAG_SIZE);
