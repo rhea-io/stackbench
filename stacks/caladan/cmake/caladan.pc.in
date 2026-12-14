@@ -3,8 +3,8 @@ libdir=@CMAKE_INSTALL_FULL_LIBDIR@
 includedir=@CMAKE_INSTALL_FULL_INCLUDEDIR@/caladan
 
 Name: caladan
-Description: Caladan native network runtime (IAS IOKernel; DirectPath and storage disabled)
+Description: Caladan native network runtime (IAS IOKernel; @CALADAN_PC_DIRECTPATH@, storage disabled)
 Version: @PROJECT_VERSION@
-Requires: numa
+Requires: numa@CALADAN_PC_REQUIRES@
 Libs: -L${libdir} -lruntime -lnet -lbase -pthread -Wl,-T,${libdir}/caladan/base.ld
 Cflags: -I${includedir} -D_GNU_SOURCE -m64 -mxsavec -mxsave -mfsgsbase -mssse3 @CALADAN_UINTR_CFLAGS@

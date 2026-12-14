@@ -5,7 +5,7 @@ let
     , compiler ? "gcc"
     , profiling ? false
     , sanitizer ? ""
-    , directpath ? false
+    , directpath ? true
     , ias ? true
     , pmu ? false
     , spdk ? false
@@ -14,8 +14,8 @@ let
     , build_tests ? true
     , latency_trace ? false
     }:
-      assert pkgs.lib.assertMsg (!directpath && ias && !spdk && !hw_timestamp)
-        "Caladan: native IAS is required; DirectPath, SPDK and hardware timestamps are excluded";
+      assert pkgs.lib.assertMsg (ias && !spdk && !hw_timestamp)
+        "Caladan: native IAS is required; SPDK and hardware timestamps are excluded";
       let
         stdenv = libs.selectStdenv { inherit compiler profiling sanitizer build_type; };
         dpdk = libs.makeDPDK { inherit compiler profiling sanitizer build_type latency_trace; };
@@ -44,6 +44,21 @@ let
             install -Dm644 ../LICENSE "$out/share/licenses/pcm/LICENSE"
             runHook postInstall
           '';
+        };
+        # rdma-core's private util/mmio.h and util/udma_barrier.h, with the
+        # util/compiler.h and config.h they include, for the runtime's
+        # DirectPath: the configure step of nixpkgs' own rdma-core, so the same
+        # source, flags and compiler as the libibverbs and libmlx5 it links.
+        rdmaCorePrivate = pkgs.rdma-core.overrideAttrs {
+          pname = "rdma-core-private-headers";
+          outputs = [ "out" ];
+          dontBuild = true;
+          installPhase = ''
+            install -Dm644 -t $out/include include/config.h
+            install -Dm644 -t $out/include/util include/util/{compiler,mmio,udma_barrier}.h
+          '';
+          postInstall = "";
+          postFixup = "";
         };
         # SIMULATED close-after-FIN regression test: this tree's
         # runtime/net/tcp.c, tcp_in.c, tcp_out.c and tcp_debug.c (with
@@ -148,6 +163,84 @@ let
             install -Dm644 iokcores.log "$out/share/caladan_iokcores_simulated.log"
           '';
         };
+        # SIMULATED DirectPath RX pool test: this tree's
+        # runtime/net/directpath/common.c and base/mempool.c against the test
+        # doubles of tests/sim/rx_pool.c size and lay out the RX pool, as
+        # ioqueues_init and directpath_init do, at MTU 9000 and 1500; the pool
+        # must hold DIRECTPATH_RX_CONNS full receive windows and the posted
+        # RX descriptors, and a pool a page short must fail init. No NIC,
+        # verbs, IOKernel or hugepages; the pool's memory is never touched.
+        rxPoolTest = stdenv.mkDerivation {
+          pname = "caladan-rx-pool-test";
+          version = "0-unstable-bdb4dde";
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./inc
+              ./runtime/defs.h
+              ./runtime/net
+              ./base/list.c
+              ./base/mempool.c
+              ./tests/sim/rx_pool.c
+            ];
+          };
+          hardeningDisable = [ "all" ];
+          dontConfigure = true;
+          buildPhase = ''
+            runHook preBuild
+            common="-std=gnu11 -O1 -g -Wall -D_GNU_SOURCE -DDEBUG -DDIRECTPATH -m64 -mxsavec -mxsave -mfsgsbase -mssse3
+              -fsanitize=address,undefined -fno-sanitize=alignment,shift-base -fno-sanitize-recover=undefined
+              -fno-omit-frame-pointer -Iinc -Iruntime/net"
+            objs=
+            for f in runtime/net/directpath/common.c base/mempool.c base/list.c tests/sim/rx_pool.c; do
+              $CC $common -c $f -o "''${f//\//_}.o"
+              objs="$objs ''${f//\//_}.o"
+            done
+            $CC -fsanitize=address,undefined -o rx_pool $objs
+            runHook postBuild
+          '';
+          doCheck = true;
+          checkPhase = ''
+            runHook preCheck
+            ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 \
+              ./rx_pool > rx_pool.log 2>&1 || { cat rx_pool.log; exit 1; }
+            cat rx_pool.log
+            grep -q '^SIMULATED: all Caladan DirectPath RX pool cases passed$' rx_pool.log
+            runHook postCheck
+          '';
+          installPhase = ''
+            install -Dm644 rx_pool.log "$out/share/caladan_rx_pool_simulated.log"
+          '';
+        };
+        # The DirectPath build, read from this build's outputs: libruntime.a
+        # defines the mlx5 queue steering init and data path and calls verbs,
+        # flow steering is left out, the upstream test programs need
+        # libibverbs and libmlx5, and iokerneld calls no vfio function.
+        directpathBuildTest = caladan: pkgs.runCommand "caladan-directpath-build-test"
+          {
+            nativeBuildInputs = [ pkgs.binutils ];
+          } ''
+          fail() { echo "FAIL: $*"; exit 1; }
+          nm -A ${caladan}/lib/libruntime.a > runtime.nm 2> /dev/null
+          for sym in mlx5_init mlx5_init_thread mlx5_verbs_init_context mlx5_verbs_init \
+                     mlx5_init_queue_steering mlx5_gather_rx mlx5_transmit_one directpath_init; do
+            grep -qE " T $sym$" runtime.nm || fail "libruntime.a defines no $sym"
+          done
+          for sym in mlx5dv_open_device ibv_get_device_list ibv_alloc_pd; do
+            grep -qE " U $sym$" runtime.nm || fail "libruntime.a calls no $sym"
+          done
+          ! grep -E " T mlx5_(init_flow_steering|sw_flow_steering_early_init)$" runtime.nm \
+            || fail "libruntime.a has flow steering"
+          needed=$(readelf -d ${caladan}/libexec/caladan/tests/test_ping | grep NEEDED)
+          for lib in libibverbs.so.1 libmlx5.so.1; do
+            grep -qF "[$lib]" <<< "$needed" || fail "test_ping does not need $lib"
+          done
+          nm -D ${caladan}/bin/iokerneld > iokerneld.nm
+          [ -s iokerneld.nm ] || fail "iokerneld has no dynamic symbols"
+          ! grep -i vfio iokerneld.nm || fail "iokerneld calls vfio functions"
+          echo "libruntime.a: $(grep -cE ' T mlx5_' runtime.nm) mlx5 functions defined" | tee $out
+          echo "iokerneld: $(wc -l < iokerneld.nm) dynamic symbols, none vfio" | tee -a $out
+        '';
       in
       stdenv.mkDerivation (finalAttrs: {
         pname = "caladan";
@@ -159,14 +252,16 @@ let
         };
         nativeBuildInputs = with pkgs; [ cmake ninja pkg-config ];
         buildInputs = [ dpdk ] ++ pkgs.lib.optional pmu pcm;
-        propagatedBuildInputs = [ pkgs.numactl ];
+        propagatedBuildInputs = [ pkgs.numactl ] ++ pkgs.lib.optional directpath pkgs.rdma-core;
         cmakeBuildType = build_type;
         cmakeFlags = [
           "-DCONFIG_IAS=ON"
+          "-DCONFIG_DIRECTPATH=${if directpath then "ON" else "OFF"}"
           "-DCONFIG_PMU=${if pmu then "ON" else "OFF"}"
           "-DCONFIG_NO_UINTR=${if uintr then "OFF" else "ON"}"
           "-DCALADAN_BUILD_TESTS=${if build_tests then "ON" else "OFF"}"
-        ] ++ pkgs.lib.optional pmu "-DPCM_LIBRARY=${pcm}/lib/libpcm.a";
+        ] ++ pkgs.lib.optional pmu "-DPCM_LIBRARY=${pcm}/lib/libpcm.a"
+        ++ pkgs.lib.optional directpath "-DRDMA_CORE_PRIVATE_INCLUDE=${rdmaCorePrivate}/include";
         # Upstream uses custom stacks, GS state and assembly; match its unhardened build.
         hardeningDisable = [ "all" ];
         # Debug info of the debug-info types stays in the archives.
@@ -176,9 +271,16 @@ let
         # Kept out of doCheck so every Caladan configuration builds as before:
         # nix build .#stacks.caladan.default.tests.close-after-fin
         # nix build .#stacks.caladan.default.tests.iokcores
+        # nix build .#stacks.caladan.default.tests.rx-pool
+        # nix build .#stacks.caladan.default.tests.directpath-build
         passthru.dpdk = dpdk;
-        passthru.tests.close-after-fin = closeAfterFinTest;
-        passthru.tests.iokcores = iokcoresTest finalAttrs.finalPackage;
+        passthru.tests = {
+          close-after-fin = closeAfterFinTest;
+          iokcores = iokcoresTest finalAttrs.finalPackage;
+          rx-pool = rxPoolTest;
+        } // pkgs.lib.optionalAttrs directpath {
+          directpath-build = directpathBuildTest finalAttrs.finalPackage;
+        };
         passthru.stackbenchBuild = libs.buildType.follows {
           inherit build_type profiling;
           source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (stacks/caladan CMakeLists.txt)";

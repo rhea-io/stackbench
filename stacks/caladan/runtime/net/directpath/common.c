@@ -7,6 +7,7 @@
 #ifdef DIRECTPATH
 
 #include "defs.h"
+#include "../tcp.h"
 
 /* configuration options */
 struct pci_addr nic_pci_addr;
@@ -43,9 +44,31 @@ static struct cfg_handler directpath_pci_handler = {
 
 REGISTER_CFG(directpath_pci_handler);
 
+/*
+ * RX is zero-copy: the buffer a frame lands in becomes its mbuf
+ * (mbuf_fill_cqe) and goes back to the pool only when TCP frees it, after the
+ * application read its bytes or the segment left the out-of-order queue. A
+ * refill from an empty pool is a BUG_ON (mlx5_gather_rx), so the pool holds
+ * DIRECTPATH_RX_CONNS full receive windows of MSS-sized segments, the posted
+ * descriptors of each RX queue and the two tcache magazines of each kthread.
+ */
+static size_t directpath_rx_buf_nr(unsigned int nrqs)
+{
+	return DIRECTPATH_RX_CONNS *
+	       div_up((size_t)TCP_DEFAULT_WIN, tcp_calculate_mss(net_get_mtu())) +
+	       nrqs * (RQ_NUM_DESC + 2 * TCACHE_DEFAULT_MAG_SIZE);
+}
+
 size_t directpath_rx_buf_pool_sz(unsigned int nrqs)
 {
 	size_t buflen = MBUF_DEFAULT_LEN;
+
+	if (!cfg_directpath_strided) {
+		/* mempool_create places no buffer across a page */
+		return div_up(directpath_rx_buf_nr(nrqs),
+			      PGSIZE_2MB / directpath_get_buf_size()) * PGSIZE_2MB;
+	}
+
 	buflen *= MAX(8, guaranteedks) * (16 * RQ_NUM_DESC) * 2UL;
 	return align_up(buflen, PGSIZE_2MB);
 }
@@ -69,6 +92,20 @@ static int rx_memory_init(void)
 			     directpath_get_buf_size());
 	if (ret)
 		return ret;
+
+	if (!cfg_directpath_strided) {
+		log_info("directpath: rx pool %zu bufs of %zu B (%zu MiB), "
+			 "%zu needed for %d connections",
+			 directpath_buf_mp.capacity, directpath_get_buf_size(),
+			 iok.rx_len >> 20, directpath_rx_buf_nr(maxks),
+			 DIRECTPATH_RX_CONNS);
+		if (directpath_buf_mp.capacity < directpath_rx_buf_nr(maxks)) {
+			log_err("directpath: rx pool is short of %zu bufs",
+				directpath_rx_buf_nr(maxks) -
+				directpath_buf_mp.capacity);
+			return -ENOMEM;
+		}
+	}
 
 	directpath_buf_tcache = mempool_create_tcache(&directpath_buf_mp,
 		"runtime_rx_bufs", TCACHE_DEFAULT_MAG_SIZE);

@@ -20,6 +20,8 @@
  (align_up(sizeof(struct mbuf), 2 * CACHE_LINE_SIZE))
 /* some NICs expect enough padding for CRC etc., even if they strip it */
 #define RX_BUF_TAIL			64
+/* connections whose full receive windows the RX buffer pool holds */
+#define DIRECTPATH_RX_CONNS		80
 
 static inline size_t directpath_get_buf_size(void)
 {
