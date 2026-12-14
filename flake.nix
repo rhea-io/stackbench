@@ -213,9 +213,19 @@
             # the twin's, of every shared object either loads (DT_NEEDED, transitively), and
             # of every ELF of the stack's package and of DPDK (daemons, dlopen'd PMDs).
             # -march=native: both sides must be built on the same host.
+            # Its ntcp shim skips its checks (c767): the loopback tests read
+            # net.core.{r,w}mem_max from /proc, which some hosts' build sandboxes lack.
+            # tests.text-identity shows the code is still the measured build's.
+            spdkSymbolsTree = tree
+              (symbols // {
+                ntcpStack = symbols.ntcpStack // {
+                  makeNtcp = options: (symbols.ntcpStack.makeNtcp options).overrideAttrs { doCheck = false; };
+                };
+              })
+              build_type;
             benchmarks-symbols.spdk = pkgs.lib.genAttrs
               [ "ntcp" "linux" "ix" "mtcp" "iip" "seastar" "gvisor" "caladan" "tas" "vpp" ]
-              (backend: symbolsTree.lib.spdk.${backend}.overrideAttrs (final: old: {
+              (backend: spdkSymbolsTree.lib.spdk.${backend}.overrideAttrs (final: old: {
                 postFixup = (old.postFixup or "") + ''
                   $READELF -S -W $out/bin/nvmf_tgt_userspace | grep -q ' \.debug_line ' || { echo "nvmf_tgt_userspace has no line tables" >&2; exit 1; }
                 '';
