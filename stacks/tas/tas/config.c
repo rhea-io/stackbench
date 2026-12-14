@@ -33,6 +33,7 @@
 #include <utils.h>
 
 #include <config.h>
+#include <tas_memif.h>
 
 enum cfg_params {
   CP_SHM_LEN,
@@ -342,10 +343,20 @@ int config_parse(struct configuration *c, int argc, char *argv[])
           fprintf(stderr, "tcp rxbuf len parsing failed\n");
           goto failed;
         }
+        if (c->tcp_rxbuf_len >= (1ULL << FLEXNIC_PL_FLOWST_LEN_BITS)) {
+          fprintf(stderr, "tcp rxbuf len must be below 2^%d\n",
+              FLEXNIC_PL_FLOWST_LEN_BITS);
+          goto failed;
+        }
         break;
       case CP_TCP_TXBUF_LEN:
         if (parse_int64(optarg, &c->tcp_txbuf_len) != 0) {
           fprintf(stderr, "tcp txbuf len parsing failed\n");
+          goto failed;
+        }
+        if (c->tcp_txbuf_len >= (1ULL << FLEXNIC_PL_FLOWST_LEN_BITS)) {
+          fprintf(stderr, "tcp txbuf len must be below 2^%d\n",
+              FLEXNIC_PL_FLOWST_LEN_BITS);
           goto failed;
         }
         break;

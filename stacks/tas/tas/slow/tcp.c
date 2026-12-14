@@ -84,6 +84,8 @@ struct tcp_opts {
   struct tcp_mss_opt *mss;
   struct tcp_timestamp_opt *ts;
   struct tcp_window_scale_opt *window_scale;
+  /** Shift of window_scale, at most 14 (RFC 7323 section 2.3) */
+  uint8_t window_scale_shift;
 };
 
 static int conn_arp_done(struct connection *conn);
@@ -654,7 +656,7 @@ static int conn_syn_sent_packet(struct connection *c, const struct pkt_tcp *p,
   }
 
   if (opts->window_scale) {
-    c->tx_win_scale = opts->window_scale->shift;
+    c->tx_win_scale = opts->window_scale_shift;
   } else {
     c->tx_win_scale = 0;
     c->rx_win_scale = 0;
@@ -1084,7 +1086,7 @@ static void listener_accept(struct listener *l) {
   }
 
   if (opts.window_scale) {
-    c->tx_win_scale = opts.window_scale->shift;
+    c->tx_win_scale = opts.window_scale_shift;
   } else {
     c->tx_win_scale = 0;
     c->rx_win_scale = 0;
@@ -1310,6 +1312,13 @@ static inline int parse_options(const struct pkt_tcp *p, uint16_t len,
           return -1;
         }
         opts->window_scale = (struct tcp_window_scale_opt *)(opt + off);
+        /* RFC 7323 section 2.3: log a shift above 14 and use 14 */
+        opts->window_scale_shift = opts->window_scale->shift;
+        if (opts->window_scale_shift > 14) {
+          fprintf(stderr, "parse_options: window scale shift %u above 14, "
+                  "using 14\n", opts->window_scale_shift);
+          opts->window_scale_shift = 14;
+        }
       }
     }
     off += opt_len;
