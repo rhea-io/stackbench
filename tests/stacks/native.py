@@ -320,7 +320,7 @@ IX_SOURCE_FILES = ("dp/core/cfg.c", "dp/core/dpdk.c", "dp/core/init.c", "dp/lwip
                    "inc/ix/ethqueue.h", "inc/lwip/lwip/opt.h", "inc/lwip/lwip/tcp.h", "inc/lwip/lwip/tcp_impl.h",
                    "inc/lwip/lwipopts.h",
                    "sockets/events.c", "sockets/internal.h", "sockets/kern.c", "sockets/sock.c")
-IX_SOURCE = "6cfd529476550622292cbb7ce4d2d4ff2a65d855276525f9a964da667c0ea4b5"
+IX_SOURCE = "1000915c8fd117bfd72d29f7f1cf2b14a158344fd488aa82ad022426a97a49b8"
 # ix.cfg's values as configure() writes them: strings quoted, lists of integers bracketed, integers.
 IX_CFG_LINE = re.compile(r'^([a-z_]+)=("[^"]*"|\[[0-9, ]*\]|-?[0-9]+)$')
 
@@ -363,15 +363,18 @@ def ix_tcp(config):
         source=IX_SOURCE,
         # inc/lwip/lwipopts.h:64 TCP_MSS = mtu - 40 (1448 bytes of payload once timestamps are on)
         mss=mss,
-        # lwipopts.h:65 TCP_WND = recv_buffer / TCP_MSS * TCP_MSS, fixed (no autotuning); :61-62 window
-        # scaling, shift 7, offered on a SYN-ACK only if the peer's SYN offered it (dp/net/tcp_out.c:793-799)
+        # lwipopts.h:65 TCP_WND = recv_buffer / TCP_MSS * TCP_MSS, fixed (no autotuning), at most 65535 << 10
+        # (dp/net/tcp.c:160-162 panics beyond); :61-62 window scaling, shift 10, offered on a SYN-ACK only if
+        # the peer's SYN offered it (dp/net/tcp_out.c:793-799)
         receive_window=config["recv_buffer"] // mss * mss,
-        receive_window_scale=7,
+        receive_window_scale=10,
         # lwipopts.h:63 TCP_SND_BUF = send_buffer: lwIP's own send window per connection
         lwip_send_buffer=config["send_buffer"],
-        # sockets/internal.h:75-76 SND_BUF_SIZE: the socket's send buffer, send_buffer capped at 65535 * 4
-        socket_send_buffer=min(config["send_buffer"], 65535 * 4),
-        # dp/net/tcp_in.c:905,972: cwnd 1 at creation (dp/net/tcp.c:1596) becomes 2 MSS at the handshake
+        # sockets/internal.h:77 SND_BUF_SIZE: the socket's send ring, send_buffer bytes, one per connection of
+        # maximum_flow (sockets/kern.c:344); a connect or accept beyond them fails with ENOBUFS
+        # (sockets/sock.c:336-340,454-460)
+        socket_send_buffer=config["send_buffer"],
+        # dp/net/tcp_in.c:905,972: cwnd 1 at creation (dp/net/tcp.c:1601) becomes 2 MSS at the handshake
         initial_window=2 * mss,
         # tcp_in.c:1271-1303: fast retransmit at 3 duplicate ACKs, inflation beyond, recovery left at the first
         # new ACK with cwnd = ssthresh (Reno: no NewReno partial-ACK retransmit, no limited transmit)
@@ -380,10 +383,10 @@ def ix_tcp(config):
         # at once on the 2nd in-order segment of any length (tcp_impl.h:624,629-630 MAX_PACKETS_DELAYED_ACK)
         delayed_ack_us=1000,
         delayed_ack_segments=2,
-        # The RTO counts tcp_slowtmr ticks of RTO_UNITS, 500 ms (lwipopts.h:73; tcp_out.c:1223): the RTT
-        # is sampled in ticks (tcp_out.c:1246, tcp_in.c:1458), rto = srtt + 4 rttvar (tcp_in.c:1316,1471,
-        # tcp.c:1198), from 6 ticks, 3 s, at creation (tcp.c:1593-1595), shifted per retransmit by
-        # tcp_backoff, at most 7 (tcp.c:134-135,1222). No explicit floor: the variance term decays by
+        # The RTO counts tcp_slowtmr ticks of RTO_UNITS, 500 ms (lwipopts.h:73; tcp_out.c:1224): the RTT
+        # is sampled in ticks (tcp_out.c:1247, tcp_in.c:1458), rto = srtt + 4 rttvar (tcp_in.c:1316,1471,
+        # tcp.c:1203), from 6 ticks, 3 s, at creation (tcp.c:1598-1600), shifted per retransmit by
+        # tcp_backoff, at most 7 (tcp.c:134-135,1227). No explicit floor: the variance term decays by
         # sv >> 2 (tcp_in.c:1469-1470), which is 0 from 3 ticks down, so the RTO stays at least 1.5 s
         rto_tick_us=500000,
         initial_rto_us=3000000,
@@ -393,14 +396,14 @@ def ix_tcp(config):
         # dp/core/dpdk.c:109-113: TX offloads are the IPv4, UDP and TCP checksums: no TSO
         tso=False,
         # lwipopts.h:26 LWIP_TCP_TIMESTAMPS; tcp_in.c:1979-1994 on once the peer's SYN carries one; its own
-        # SYNs carry one only with the configuration's timestamp (tcp.c:923-924; dp/core/cfg.c:463-470
+        # SYNs carry one only with the configuration's timestamp (tcp.c:928-929; dp/core/cfg.c:463-470
         # default 0)
         timestamps="always" if config.get("timestamp") else "if the peer's SYN carries them",
-        # dp/net/tcp_api.c:976,1151: Nagle off on every PCB; sockets/sock.c:558-559 TCP_NODELAY reads 1,
-        # sock.c:578-579 setting it does nothing
+        # dp/net/tcp_api.c:976,1151: Nagle off on every PCB; sockets/sock.c:570-571 TCP_NODELAY reads 1,
+        # sock.c:590-591 setting it does nothing
         nagle=False,
         tcp_nodelay_settable=False,
-        # sockets/sock.c:560-561: SO_RCVBUF and SO_SNDBUF read 1 MiB whatever the buffers are
+        # sockets/sock.c:572-573: SO_RCVBUF and SO_SNDBUF read 1 MiB whatever the buffers are
         reported_socket_buffers=1048576,
         # inc/lwip/lwipopts.h:70-71 CHECKSUM_CHECK_IP/TCP 0: tcp_in.c:214-225's check is compiled out and
         # dp/net/ip.c:94-146 ip_input checks none; the RX checksum offload is requested (dp/core/dpdk.c:99)
@@ -410,8 +413,8 @@ def ix_tcp(config):
         # tcp_in.c:1991,1996: ts_recent is only written (and echoed, tcp_out.c:889), never compared with a
         # segment's TSval: no PAWS (RFC 7323 section 5)
         paws=False,
-        # TX: the application's bytes into the socket's send ring (sockets/sock.c:736-737, 806-807), which
-        # tcp_write references without copying (sockets/kern.c:196,202; dp/net/tcp_api.c:521 apiflags 0:
+        # TX: the application's bytes into the socket's send ring (sockets/sock.c:748-749, 818-819), which
+        # tcp_write references without copying (sockets/kern.c:195,201; dp/net/tcp_api.c:521 apiflags 0:
         # PBUF_ROM, tcp_out.c:539,600; inc/lwip/lwip/opt.h:1295 LWIP_NETIF_TX_SINGLE_PBUF 0 forces no copy),
         # then into a fresh mbuf per segment (tcp_api.c:1298-1300).
         # RX: the TCP payload stays in its mbuf (dp/lwip/misc.c:99-111 PBUF_ROM; tcp_api.c:374,
@@ -422,7 +425,7 @@ def ix_tcp(config):
         # (events.c:239 ix_tcp_close(handle, 1), dp/net/tcp_api.c:644 tcp_close_with_reset). lwIP's own
         # TCP_DEFAULT_LISTEN_BACKLOG 255 (inc/lwip/lwip/opt.h:1105, tcp_api.c:747) is never enforced:
         # TCP_LISTEN_BACKLOG is 0 (opt.h:1096), compiling out tcp_in.c:689-694's check, and
-        # dp/net/tcp.c:660 discards it
+        # dp/net/tcp.c:665 discards it
         listen_backlog="listen()'s, then reset",
         native_listen_backlog=None,
         # dp/core/init.c:444-449: min(the port's RETA size, ETH_MAX_NUM_FG 512, inc/ix/ethfg.h:41) RSS flow

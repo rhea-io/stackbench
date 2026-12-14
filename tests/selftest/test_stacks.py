@@ -209,8 +209,8 @@ class ConfigureTest(unittest.TestCase):
                 self.assertEqual(ix.to_json()["ix"]["config"], config)
                 self.assertEqual(native.parse_ix_cfg(Path(ix.args[1]).read_text()), config)
                 self.assertEqual(ix.to_json()["ix"]["tcp"], dict(
-                    source=native.IX_SOURCE, mss=1460, receive_window=524140, receive_window_scale=7,
-                    lwip_send_buffer=524288, socket_send_buffer=262140, initial_window=2920,
+                    source=native.IX_SOURCE, mss=1460, receive_window=524140, receive_window_scale=10,
+                    lwip_send_buffer=524288, socket_send_buffer=524288, initial_window=2920,
                     congestion_control="reno", delayed_ack_us=1000, delayed_ack_segments=2,
                     rto_tick_us=500000, initial_rto_us=3000000, min_rto_us=1500000,
                     sack=False, tso=False, timestamps="if the peer's SYN carries them", nagle=False,

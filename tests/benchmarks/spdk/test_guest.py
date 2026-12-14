@@ -852,10 +852,10 @@ class WindowsTest(unittest.TestCase):
         record = guest_module.socket_buffers(line.format(40000, 1048576) + line.format(40001, 1048576), "ix", ix)
         self.assertEqual(record["sizes"], {"1048576/1048576": 2})
         self.assertIn("IX's report, not its buffers", record["sizes_are"])
-        # 524288 // 1460 * 1460 (MSS mtu - 40); the send ring capped at 65535 * 4
+        # 524288 // 1460 * 1460 (MSS mtu - 40); the send ring is send_buffer
         self.assertEqual(record["effective"], dict(by="ix.cfg", recv_buffer=524288, send_buffer=524288,
-                                                   receive_window=524140, receive_window_scale=7,
-                                                   socket_send_buffer=262140, lwip_send_buffer=524288,
+                                                   receive_window=524140, receive_window_scale=10,
+                                                   socket_send_buffer=524288, lwip_send_buffer=524288,
                                                    reported=1048576, logged_as_reported=True))
         record = guest_module.socket_buffers(line.format(40000, 212992), "ix", ix)
         self.assertFalse(record["effective"]["logged_as_reported"])

@@ -248,6 +248,19 @@
      "regex": "pcb->timer_persist_expires = timer_now\\(\\) \\+ tcp_persist_backoff\\[pcb->persist_backoff - 1\\] \\* RTO_UNITS;"
     }
    ]
+  },
+  "window scale": {
+   "text": "buf32: a 32 MiB receive window needs shift 10; the stock shift 7 advertises at most 65535 << 7 (8 MiB) and wrapped the 16-bit window field above it. tcp_init() refuses a window the shift cannot advertise.",
+   "cites": [
+    {
+     "file": "stacks/ix/inc/lwip/lwipopts.h",
+     "regex": "^#define TCP_RCV_SCALE 10$"
+    },
+    {
+     "file": "stacks/ix/dp/net/tcp.c",
+     "regex": "^  /\\* Past the handshake the window field is TCP_WND >> TCP_RCV_SCALE: a$"
+    }
+   ]
   }
  },
  "iip": {
