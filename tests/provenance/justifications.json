@@ -25,6 +25,23 @@
      "regex": "^// user decision D3; size per D1: 4 queues x 1,024 packets$"
     }
    ]
+  },
+  "TCP send/receive buffer maximum": {
+   "text": "User ruling (buf32): 32 MiB effective TCP buffers. The maximum is 64 MiB because an SO_SNDBUF/SO_RCVBUF request is doubled as Linux does and netstack advertises half the receive buffer as its window, so a 32 MiB request takes a 64 MiB buffer and a 32 MiB window; under a 32 MiB maximum it would be clamped to a 16 MiB window. Min and Default stay upstream's.",
+   "cites": [
+    {
+     "file": "stacks/gvisor/bridge/core.go",
+     "regex": "^// doubles the request as Linux does, so a 32 MiB request takes a 64 MiB$"
+    },
+    {
+     "file": "stacks/gvisor/bridge/core.go",
+     "regex": "^// buffer, and netstack advertises half the receive buffer as its window$"
+    },
+    {
+     "file": "stacks/gvisor/bridge/core.go",
+     "regex": "^\\s*receive := tcpip\\.TCPReceiveBufferSizeRangeOption\\{Min: tcp\\.MinBufferSize, Default: tcp\\.DefaultReceiveBufferSize, Max: maxBufferSize\\}$"
+    }
+   ]
   }
  },
  "seastar": {

@@ -272,12 +272,8 @@
    "setting": "TCP send/receive buffer maximum",
    "category": "S",
    "our": {
-    "file": "stacks/gvisor/bridge/*[!t].go",
-    "absent": "BufferSizeRangeOption",
-    "default": {
-     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go",
-     "regex": "^\\s*MaxBufferSize = (.+?) //"
-    }
+    "file": "stacks/gvisor/bridge/core.go",
+    "regex": "^const maxBufferSize = (.+)$"
    },
    "stock": {
     "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/loader.go",
