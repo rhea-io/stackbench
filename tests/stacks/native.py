@@ -810,7 +810,7 @@ gateway={CLIENT_ADDRESS}
                        f"host_gateway {CLIENT_ADDRESS}\n"
                        + "".join(f"{key} {workers}\n" for key in ("runtime_kthreads", "runtime_guaranteed_kthreads",
                                                                   "runtime_spinning_kthreads"))
-                       + "runtime_priority lc\nlog_level 5\n")
+                       + "runtime_priority lc\nlog_level 5\nenable_directpath qs\n")
         native.args = ["--config", config]
         native.daemon = daemon([f"{runtime}/bin/iokerneld", "ias", "noht", f"0-{workers + 1}", "nicpci", SERVER_PCI])
     elif stack == "vpp":
