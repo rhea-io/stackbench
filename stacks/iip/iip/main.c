@@ -27,7 +27,7 @@
 #define IIP_CONF_IP4_TTL		(64)
 #endif
 #ifndef IIP_CONF_TCP_OPT_WS
-#define IIP_CONF_TCP_OPT_WS		(7U) /* RFC 7323 : between 0 ~ 14 */ /* TODO: how to determine this ? */
+#define IIP_CONF_TCP_OPT_WS		(10U) /* RFC 7323 : between 0 ~ 14 */ /* stackbench: the least whose 65535 << ws holds IIP_CONF_TCP_RX_BUF_BYTES */
 #endif
 #ifndef IIP_CONF_TCP_OPT_MSS
 #define IIP_CONF_TCP_OPT_MSS		(1460U)
@@ -35,8 +35,14 @@
 #ifndef IIP_CONF_TCP_OPT_SACK_OK
 #define IIP_CONF_TCP_OPT_SACK_OK	(1U)
 #endif
+#ifndef IIP_CONF_TCP_RX_BUF_BYTES
+#define IIP_CONF_TCP_RX_BUF_BYTES	(33554432U) /* stackbench: 32 MiB receive window */
+#endif
 #ifndef IIP_CONF_TCP_RX_BUF_CNT
-#define IIP_CONF_TCP_RX_BUF_CNT		(512U) /* should be smaller than 735439 (1GB with 1460 mss) : limit by RFC 7323 */
+/* stackbench: the window is this many segments of IIP_CONF_TCP_OPT_MSS, which an
+ * embedder may make a variable (socket-mux: MTU - 40), so cover the bytes at
+ * whatever MSS a connection starts with */
+#define IIP_CONF_TCP_RX_BUF_CNT		((IIP_CONF_TCP_RX_BUF_BYTES + IIP_CONF_TCP_OPT_MSS - 1) / IIP_CONF_TCP_OPT_MSS) /* should be smaller than 735439 (1GB with 1460 mss) : limit by RFC 7323 */
 #endif
 #ifndef IIP_CONF_TCP_WIN_INIT
 #define IIP_CONF_TCP_WIN_INIT		(1)

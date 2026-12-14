@@ -40,7 +40,8 @@ pkgs.stdenv.mkDerivation {
     cp ${./native-args.c} native-args.c
     cp ${./native-loss.c} native-loss.c
     cp ${./native-sack.c} native-sack.c
-    for test in native-rx native-abort native-checksum native-args native-loss native-sack; do
+    cp ${./native-window.c} native-window.c
+    for test in native-rx native-abort native-checksum native-args native-loss native-sack native-window; do
       $CC -pipe -rdynamic -Wall -Wextra -Werror -Wno-unused-function \
         $(pkg-config --cflags iip) -I${iip.dpdk.src}/drivers/net/virtio \
         -DIOSUB_MAIN_C=iip-dpdk/main.c \
@@ -48,7 +49,7 @@ pkgs.stdenv.mkDerivation {
     done
   '';
   installPhase = ''
-    for test in native-rx native-abort native-checksum native-args native-loss native-sack; do
+    for test in native-rx native-abort native-checksum native-args native-loss native-sack native-window; do
       install -Dm755 $test $out/bin/$test
     done
   '';

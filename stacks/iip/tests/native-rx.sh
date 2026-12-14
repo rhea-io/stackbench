@@ -6,6 +6,6 @@ for state in 0 1 2 3 4; do
 done
 # DPDK needs host sysfs CPU topology, unavailable inside the Nix build sandbox.
 cpu=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
-for test in native-rx native-abort native-checksum native-loss native-sack; do
+for test in native-rx native-abort native-checksum native-loss native-sack native-window; do
   timeout 30 "$out/bin/$test" --lcores "0@$cpu" --no-huge --no-pci --no-shconf --no-telemetry
 done
