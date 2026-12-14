@@ -72,8 +72,9 @@ struct sock_buf {
 
 STAILQ_HEAD(sock_buf_list, sock_buf);
 
-#define MAX_SND_BUF_SIZE (65535 * 4)
-#define SND_BUF_SIZE (CFG.send_buffer < MAX_SND_BUF_SIZE ? CFG.send_buffer : MAX_SND_BUF_SIZE)
+/* The socket's send ring: send_buffer bytes, as lwIP's TCP_SND_BUF. Its
+ * indices are size_t, lwIP's snd_buf 32 bits. */
+#define SND_BUF_SIZE (CFG.send_buffer)
 
 struct socket_conn {
     uint64_t handle;
@@ -200,7 +201,8 @@ extern __thread struct mempool ix_epoll_pool;
 extern __thread struct mempool ix_epoll_socket_pool;
 extern __thread struct mempool ix_sock_buf_pool;
 extern __thread struct mempool ix_ip_tuple_pool;
-extern __thread struct mempool ix_send_buf_pool;
+/* maximum_flow send rings, taken from the datastore itself. */
+extern struct mempool_datastore ix_send_buf_datastore;
 extern __thread struct mempool ix_socket_pending_pool;
 
 void ix_loop();
@@ -271,16 +273,19 @@ static inline void* malloc_or_die(const char* name, unsigned long size) {
     return object;
 }
 
+/* A send ring, or NULL once all maximum_flow are taken: the caller fails
+ * its connection with ENOBUFS. */
 static inline void* allocate_send_buf() {
-    void* buf;
-    if ((buf = mempool_alloc(&ix_send_buf_pool)) == NULL) {
-        panic("sock: fail to allocate send buf\n");
-    }
+    void* buf = mempool_datastore_alloc(&ix_send_buf_datastore);
+
+    if (buf == NULL)
+        log_warn("sock: all %d send rings (maximum_flow) of %d bytes are taken\n",
+                 CFG.maximum_flow, SND_BUF_SIZE);
     return buf;
 }
 
 static inline void free_send_buf(void *buf) {
-    mempool_free(&ix_send_buf_pool, buf);
+    mempool_datastore_free(&ix_send_buf_datastore, buf);
 }
 
 static inline struct socket* allocate_socket() {

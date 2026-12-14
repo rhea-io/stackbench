@@ -150,6 +150,13 @@ struct sim_allocs {
 };
 void sim_dp_allocs(struct sim_allocs *a);
 long sim_socket_allocs(void);
+/* The arguments of ix_enable()'s send_buf datastore and the rings taken. */
+struct sim_datastore {
+    int created, nr_elems;
+    size_t elem_len;
+    int chunk_size;
+};
+void sim_send_rings(struct sim_datastore *ds, long *taken);
 /* Fail the next @n payload-pbuf allocations (a FIN's header pbuf). */
 void sim_fail_payload_allocs(int n);
 /* Steps of bsys_tcp_connect() that can fail, each a failure exit of its

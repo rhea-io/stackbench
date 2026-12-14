@@ -308,6 +308,7 @@ int ix_sock_bind(struct socket *s, const struct sockaddr *addr, socklen_t addrle
 int ix_sock_connect(int fd, struct socket* s, const struct sockaddr *addr, socklen_t addrlen) {
     struct ip_tuple* id;
     struct sockaddr_in* addr_in;
+    void *send_buffer;
 
     if (s->type == SOCK_LISTENER || (s->type == SOCK_CONNECTION && s->data.conn.status == SOC_CONNECTED)) {
         errno = EISCONN;
@@ -332,6 +333,12 @@ int ix_sock_connect(int fd, struct socket* s, const struct sockaddr *addr, sockl
         return -1;
     }
 
+    /* All maximum_flow send rings taken: the socket stays as it was. */
+    if ((send_buffer = allocate_send_buf()) == NULL) {
+        errno = ENOBUFS;
+        return -1;
+    }
+
     s->type = SOCK_CONNECTION;
     s->data.conn.status = SOC_CONNECTING;
     /* Until the connect returns: nothing can name the connection yet. */
@@ -339,7 +346,7 @@ int ix_sock_connect(int fd, struct socket* s, const struct sockaddr *addr, sockl
     s->data.conn.flags = CONN_CONNECT_PENDING;
 
     memcpy(&s->data.conn.remote, addr, sizeof(struct sockaddr_in));
-    s->data.conn.send_buffer = allocate_send_buf();
+    s->data.conn.send_buffer = send_buffer;
     s->data.conn.send_buf_start = 0;
     s->data.conn.send_buf_off = 0;
     s->data.conn.send_buf_len = 0;
@@ -419,6 +426,7 @@ int ix_sock_accept(struct socket *s, struct sockaddr *addr, socklen_t *addrlen) 
     int newfd;
     struct socket* new_sock;
     struct socket_pending* candidate;
+    void *send_buffer;
 
     if (s->type != SOCK_LISTENER) {
         errno = EOPNOTSUPP;
@@ -443,13 +451,17 @@ int ix_sock_accept(struct socket *s, struct sockaddr *addr, socklen_t *addrlen) 
 
     candidate = STAILQ_FIRST(&s->data.listener.pendings);
 
-    if ((newfd = ix_socket_alloc(&new_sock)) < 0) {
-        /* No descriptor (EMFILE). lwIP has already established the
-         * connection and IX cannot reject it, so it is reset as
-         * on_tcp_knock resets one beyond the backlog, never left queued
-         * without an owner. */
-        int error = errno;
+    send_buffer = allocate_send_buf();
+    if (!send_buffer || (newfd = ix_socket_alloc(&new_sock)) < 0) {
+        /* No send ring (ENOBUFS) or no descriptor (EMFILE). lwIP has
+         * already established the connection and IX cannot reject it, so
+         * it is reset as on_tcp_knock resets one beyond the backlog, never
+         * left queued without an owner. */
+        int error = send_buffer ? errno : ENOBUFS;
         hid_t handle = candidate->handle;
+
+        if (send_buffer)
+            free_send_buf(send_buffer);
 
         STAILQ_REMOVE_HEAD(&s->data.listener.pendings, entry);
         s->data.listener.pend_cnt--;
@@ -485,7 +497,7 @@ int ix_sock_accept(struct socket *s, struct sockaddr *addr, socklen_t *addrlen) 
     new_sock->data.conn.remote.sin_addr.s_addr = htonl(candidate->id->src_ip);
     new_sock->data.conn.remote.sin_port = htons(candidate->id->src_port);
 
-    new_sock->data.conn.send_buffer = allocate_send_buf();
+    new_sock->data.conn.send_buffer = send_buffer;
     new_sock->data.conn.send_buf_start = 0;
     new_sock->data.conn.send_buf_off = 0;
     new_sock->data.conn.send_buf_len = 0;

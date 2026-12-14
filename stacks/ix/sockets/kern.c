@@ -35,7 +35,7 @@ static struct mempool_datastore ix_epoll_datastore;
 static struct mempool_datastore ix_epoll_socket_datastore;
 static struct mempool_datastore ix_sock_buf_datastore;
 static struct mempool_datastore ix_ip_tuple_datastore;
-static struct mempool_datastore ix_send_buf_datastore;
+struct mempool_datastore ix_send_buf_datastore;
 static struct mempool_datastore ix_socket_pending_datastore;
 
 __thread struct mempool ix_socket_pool;
@@ -43,7 +43,6 @@ __thread struct mempool ix_epoll_pool;
 __thread struct mempool ix_epoll_socket_pool;
 __thread struct mempool ix_sock_buf_pool;
 __thread struct mempool ix_ip_tuple_pool;
-__thread struct mempool ix_send_buf_pool;
 __thread struct mempool ix_socket_pending_pool;
 
 
@@ -321,8 +320,8 @@ int ix_enable() {
         num_flows = num_flows * 2;
     }
 
-    log_info("prepare resource available for %d flows, requested %d flows, send buffer size: %d\n",
-            num_flows, CFG.maximum_flow, SND_BUF_SIZE);
+    log_info("prepare resource available for %d flows, requested %d flows, %d send rings of %d bytes\n",
+            num_flows, CFG.maximum_flow, CFG.maximum_flow, SND_BUF_SIZE);
 
     if ((ret = mempool_create_datastore(&ix_socket_datastore, 65536, sizeof(struct socket), 0, 2 * MEMPOOL_DEFAULT_CHUNKSIZE, "socket")))
         panic("fail to create ix_socket_datastore datastore");
@@ -339,7 +338,10 @@ int ix_enable() {
     if ((ret = mempool_create_datastore(&ix_ip_tuple_datastore, 65536, sizeof(struct ip_tuple), 0, 2 * MEMPOOL_DEFAULT_CHUNKSIZE, "ip_tuple")))
         panic("fail to create ix_ip_tuple_datastore datastore");
 
-    if ((ret = mempool_create_datastore(&ix_send_buf_datastore, num_flows + 2 * MEMPOOL_DEFAULT_CHUNKSIZE * 32, SND_BUF_SIZE, 0, MEMPOOL_DEFAULT_CHUNKSIZE, "send_buf")))
+    /* One send ring per flow, in chunks of one, which every thread takes
+     * from the datastore itself (mempool_datastore_alloc()): a per-thread
+     * cache would keep rings one thread freed from the others. */
+    if ((ret = mempool_create_datastore(&ix_send_buf_datastore, CFG.maximum_flow, SND_BUF_SIZE, 0, 1, "send_buf")))
         panic("fail to create ix_send_buf_datastore datastore");
 
     if ((ret = mempool_create_datastore(&ix_socket_pending_datastore, num_flows, sizeof(struct socket_pending), 0, 2 * MEMPOOL_DEFAULT_CHUNKSIZE, "socket_pending")))
@@ -402,10 +404,6 @@ int ix_init_thread(int batch_depth)
 
     if ((mempool_create(&ix_ip_tuple_pool, &ix_ip_tuple_datastore))) {
         panic("fail to create ix_ip_tuple_pool");
-    }
-
-    if ((mempool_create(&ix_send_buf_pool, &ix_send_buf_datastore))) {
-        panic("fail to create ix_send_buf_pool");
     }
 
     if ((mempool_create(&ix_socket_pending_pool, &ix_socket_pending_datastore))) {

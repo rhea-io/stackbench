@@ -99,12 +99,14 @@ struct pbuf *__wrap_pbuf_alloc(pbuf_layer layer, u16_t length, pbuf_type type)
 	return p;
 }
 
-/* MTU and buffers of IX's configuration; the harness's at 1500. */
+/* The send ring of either MTU: ix_enable() sizes the rings once. */
+#define SEND_BUFFER (4 * (9000 - 40))
+
+/* MTU and receive buffer of IX's configuration; the harness's at 1500. */
 static void set_mtu(int mtu)
 {
 	CFG.mtu = mtu;
 	CFG.recv_buffer = 4 * TCP_MSS;
-	CFG.send_buffer = 4 * TCP_MSS > SIM_SND_BUF ? 4 * TCP_MSS : SIM_SND_BUF;
 }
 
 static void fill(unsigned char *data, size_t len, unsigned seed)
@@ -282,6 +284,7 @@ int main(void)
 
 	setvbuf(stdout, NULL, _IONBF, 0);
 	sim_dp_init();
+	CFG.send_buffer = SEND_BUFFER;
 	sim_socket_init();
 	sim_set_timestamps(1);
 	sim_set_rx(sim_rx_mbuf);

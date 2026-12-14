@@ -100,6 +100,47 @@ void mempool_free_2(struct mempool *m, void *ptr)
 
 
 /**
+ * mempool_datastore_alloc - takes one element from a datastore of chunk size 1
+ * @mds: the datastore
+ *
+ * Returns the element, or NULL if every one is taken.
+ */
+void *mempool_datastore_alloc(struct mempool_datastore *mds)
+{
+	struct mempool_hdr *h;
+
+	assert(mds->magic == MEMPOOL_MAGIC && mds->chunk_size == 1);
+	spin_lock(&mds->lock);
+	h = mds->chunk_head;
+	if (h) {
+		mds->chunk_head = h->next_chunk;
+		mds->free_chunks--;
+	}
+	mds->num_locks++;
+	spin_unlock(&mds->lock);
+	return h;
+}
+
+/**
+ * mempool_datastore_free - returns an element of mempool_datastore_alloc()
+ * @mds: the datastore
+ * @ptr: the element
+ */
+void mempool_datastore_free(struct mempool_datastore *mds, void *ptr)
+{
+	struct mempool_hdr *h = (struct mempool_hdr *) ptr;
+
+	assert(mds->magic == MEMPOOL_MAGIC && mds->chunk_size == 1);
+	h->next = NULL;
+	spin_lock(&mds->lock);
+	h->next_chunk = mds->chunk_head;
+	mds->chunk_head = h;
+	mds->free_chunks++;
+	mds->num_locks++;
+	spin_unlock(&mds->lock);
+}
+
+/**
  * mempool_init_buf_with_pages - creates the object and puts them in the doubly-linked list
  * @m: datastore
  *

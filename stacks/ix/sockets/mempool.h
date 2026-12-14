@@ -123,6 +123,12 @@ static inline void mempool_free(struct mempool *m, void *ptr)
 		mempool_free_2(m, ptr);
 }
 
+/* Single elements straight from a datastore of chunk size 1, under its
+ * lock: no thread caches any, so a datastore of N elements serves N
+ * allocations at once from any threads. NULL once all are taken. */
+extern void *mempool_datastore_alloc(struct mempool_datastore *mds);
+extern void mempool_datastore_free(struct mempool_datastore *mds, void *ptr);
+
 extern int mempool_create_datastore(struct mempool_datastore *m, int nr_elems, size_t elem_len, int nostraddle, int chunk_size, const char *prettyname);
 extern int mempool_create(struct mempool *m, struct mempool_datastore *mds);
 extern void mempool_destroy(struct mempool *m);

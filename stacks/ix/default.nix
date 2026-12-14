@@ -53,7 +53,14 @@ let
       # checks that at recv_buffer 32 MiB + 8960 (MTU 1500 and 9000, both
       # directions) IX's SYN carries 65535 and its first ACK a window field
       # that decodes to at least 32 MiB at TCP_RCV_SCALE, and that
-      # tcp_init() panics on a window the scale cannot advertise.
+      # tcp_init() panics on a window the scale cannot advertise. A sixth,
+      # from the first's objects, checks at send_buffer 32 MiB and
+      # maximum_flow 2 that ix_enable() asks for 2 send rings of 32 MiB, that
+      # a write queues 32 MiB and the acknowledged bytes free as many across
+      # the ring's wrap, and that a third connect or accepted connection
+      # fails with ENOBUFS. A seventh, from sockets/mempool.c alone, checks
+      # that maximum_flow 80 such rings take 1281 pages of 2 MB and that any
+      # thread takes all 80 after another returned them, and no 81st.
       # half_close's cases 20 and 21 count the ooseq nodes each insert
       # visits and check ooseq's tail hint; cases 22 and 23 count the
       # unacked nodes tcp_output() visits and check unacked's tail hint. The
@@ -111,6 +118,9 @@ let
           $CC $common $dp -c tests/pbuf_mtu.c -o tests_pbuf_mtu.c.o
           $CC $common $dp -c tests/pbuf_mtu_misc.c -o tests_pbuf_mtu_misc.c.o
           $CC $common $dp -c tests/rcv_wnd.c -o tests_rcv_wnd.c.o
+          $CC $common $dp -c tests/snd_buf.c -o tests_snd_buf.c.o
+          $CC $common -Isockets -c sockets/mempool.c -o sockets_mempool_real.c.o
+          $CC $common -Isockets -c tests/send_pool.c -o tests_send_pool.c.o
           $CC $common $dp -c dp/lwip/memp_min.c -o dp_lwip_memp_min.c.o
           $CC -fsanitize=address,undefined -no-pie -o half_close $objs tests_half_close.c.o \
             $(pkg-config --libs libdpdk) -lm -lpthread
@@ -122,6 +132,10 @@ let
             tests_pbuf_mtu.c.o tests_pbuf_mtu_misc.c.o dp_lwip_memp_min.c.o \
             $(pkg-config --libs libdpdk) -lm -lpthread
           $CC -fsanitize=address,undefined -no-pie -o rcv_wnd $objs tests_rcv_wnd.c.o \
+            $(pkg-config --libs libdpdk) -lm -lpthread
+          $CC -fsanitize=address,undefined -no-pie -o snd_buf $objs tests_snd_buf.c.o \
+            $(pkg-config --libs libdpdk) -lm -lpthread
+          $CC -fsanitize=address,undefined -no-pie -o send_pool sockets_mempool_real.c.o tests_send_pool.c.o \
             $(pkg-config --libs libdpdk) -lm -lpthread
           runHook postBuild
         '';
@@ -150,6 +164,14 @@ let
             ./rcv_wnd > rcv_wnd.log 2>&1 || { cat rcv_wnd.log; exit 1; }
           cat rcv_wnd.log
           grep -q '^SIMULATED: all IX receive window cases passed$' rcv_wnd.log
+          ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 \
+            ./snd_buf > snd_buf.log 2>&1 || { cat snd_buf.log; exit 1; }
+          cat snd_buf.log
+          grep -q '^SIMULATED: all IX send ring cases passed$' snd_buf.log
+          ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 \
+            ./send_pool > send_pool.log 2>&1 || { cat send_pool.log; exit 1; }
+          cat send_pool.log
+          grep -q '^SIMULATED: all IX send ring pool cases passed$' send_pool.log
           runHook postCheck
         '';
         installPhase = ''
@@ -163,6 +185,10 @@ let
           install -Dm644 pbuf_mtu.log "$out/share/ix_pbuf_mtu_simulated.log"
           install -Dm755 rcv_wnd "$out/bin/ix_rcv_wnd_simulated"
           install -Dm644 rcv_wnd.log "$out/share/ix_rcv_wnd_simulated.log"
+          install -Dm755 snd_buf "$out/bin/ix_snd_buf_simulated"
+          install -Dm644 snd_buf.log "$out/share/ix_snd_buf_simulated.log"
+          install -Dm755 send_pool "$out/bin/ix_send_pool_simulated"
+          install -Dm644 send_pool.log "$out/share/ix_send_pool_simulated.log"
         '';
       };
     in
