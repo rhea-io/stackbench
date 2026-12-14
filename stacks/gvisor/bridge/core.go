@@ -37,14 +37,29 @@ var registry = struct {
 	rawFD    int
 }{rawFD: -1}
 
-// newStack enables SACK as stock runsc does; RACK and TLP need it.
+// maxBufferSize bounds every TCP send and receive buffer, set by SO_SNDBUF and
+// SO_RCVBUF or auto-tuned (endpoint.go:1319-1321, 3300-3302). setIntOption
+// doubles the request as Linux does, so a 32 MiB request takes a 64 MiB
+// buffer, and netstack advertises half the receive buffer as its window
+// (rcvAdvWndScale, endpoint.go:68-71, 1241-1243): 32 MiB in flight.
+const maxBufferSize = 64 << 20
+
+// newStack enables SACK as stock runsc does; RACK and TLP need it. It raises
+// only the TCP buffer maximum from netstack's 4 MiB (protocol.go:53).
 func newStack() (*stack.Stack, int) {
 	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol}, HandleLocal: true})
 	sack := tcpip.TCPSACKEnabled(true)
-	if e := s.SetTransportProtocolOption(tcp.ProtocolNumber, &sack); e != nil {
-		fmt.Fprintf(os.Stderr, "gvisor: enabling TCP SACK: %v\n", e)
-		s.Destroy()
-		return nil, errno(e)
+	send := tcpip.TCPSendBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: tcp.DefaultSendBufferSize, Max: maxBufferSize}
+	receive := tcpip.TCPReceiveBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: tcp.DefaultReceiveBufferSize, Max: maxBufferSize}
+	for _, option := range []struct {
+		what  string
+		value tcpip.SettableTransportProtocolOption
+	}{{"enabling TCP SACK", &sack}, {"setting the TCP send buffer range", &send}, {"setting the TCP receive buffer range", &receive}} {
+		if e := s.SetTransportProtocolOption(tcp.ProtocolNumber, option.value); e != nil {
+			fmt.Fprintf(os.Stderr, "gvisor: %s: %v\n", option.what, e)
+			s.Destroy()
+			return nil, errno(e)
+		}
 	}
 	return s, 0
 }
