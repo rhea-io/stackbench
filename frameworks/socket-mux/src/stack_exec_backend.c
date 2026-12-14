@@ -17,11 +17,16 @@ static BACKEND_THREAD_INITIALIZER initializer(const struct stack_worker_config *
     return init;
 }
 
+#if defined(USE_TAS)
+extern int mux_tas_executor_init(struct mux_initializer *initializer);
+#endif
 int stack_exec_backend_init(const char *program, int argc, char **argv)
 {
     struct mux_initializer init = {.program = (char *)program, .argc = argc, .argv = argv};
 #if defined(USE_FSTACK) || defined(USE_DEMIKERNEL) || defined(USE_GVISOR) || defined(USE_NTCP)
     return mux_init(&init) ? -mux_errno() : 0;
+#elif defined(USE_TAS)
+    return mux_tas_executor_init(&init);
 #else
     return mux_init(&init);
 #endif

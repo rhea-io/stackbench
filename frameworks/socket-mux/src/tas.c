@@ -10,6 +10,7 @@
 #include<stdio.h>
 #include<tas_sockets.h>
 #include<rte_eal.h>
+#include<rte_lcore.h>
 
 #include "socket_mux.h"
 #include "socket_profile.h"
@@ -76,7 +77,9 @@ static void tas_trace_fini_tls(void) {
 
 void* mux_context = NULL;
 
-int mux_init(struct mux_initializer *initializer) {
+/* EAL init pins the calling thread, its main lcore, to the lowest CPU of the
+ * -c mask; orig_cpuset is the caller's affinity before that. */
+static int tas_eal_init(struct mux_initializer *initializer, cpu_set_t *orig_cpuset) {
     printf("use TAS backend\n");
     mux_backend = MUX_BACKEND_TAS;
     construct_argv(initializer);
@@ -86,15 +89,15 @@ int mux_init(struct mux_initializer *initializer) {
         return ret;
     }
 
-    cpu_set_t orig_cpuset, cpuset;
+    cpu_set_t cpuset;
     char hex_string[20];
 
-    if (sched_getaffinity(0, sizeof(orig_cpuset), &orig_cpuset) < 0) {
+    if (sched_getaffinity(0, sizeof(*orig_cpuset), orig_cpuset) < 0) {
         perror("sched_getaffinity");
         exit(-1);
     }
 
-    cpuset = orig_cpuset;
+    cpuset = *orig_cpuset;
     if (CPU_COUNT(&cpuset) > 1) {
         CPU_CLR(0, &cpuset);
     }
@@ -109,7 +112,32 @@ int mux_init(struct mux_initializer *initializer) {
         "-c",
         hex_string,
     };
-    ret = rte_eal_init(dpdk_argc, dpdk_argv);
+    return rte_eal_init(dpdk_argc, dpdk_argv);
+}
+
+/* SPDK calls this directly and runs its main reactor on the calling thread:
+ * keep it on the main lcore's CPU. */
+int mux_init(struct mux_initializer *initializer) {
+    cpu_set_t orig_cpuset;
+    int ret = tas_eal_init(initializer, &orig_cpuset);
+    if (ret < 0) {
+        return ret;
+    }
+
+    rte_cpuset_t main_cpuset = rte_lcore_cpuset(rte_get_main_lcore());
+    if (sched_setaffinity(0, sizeof(main_cpuset), &main_cpuset) < 0) {
+        perror("sched_setaffinity");
+        return -1;
+    }
+
+    return ret;
+}
+
+/* The executor's controller: workers it creates without a CPU inherit its
+ * affinity, so it gets back the one it had before EAL init. */
+int mux_tas_executor_init(struct mux_initializer *initializer) {
+    cpu_set_t orig_cpuset;
+    int ret = tas_eal_init(initializer, &orig_cpuset);
     if (ret < 0) {
         return ret;
     }

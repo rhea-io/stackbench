@@ -149,6 +149,24 @@ if(BACKEND STREQUAL "mtcp")
     set_tests_properties(mtcp_simulated_half_close PROPERTIES TIMEOUT 30)
 endif()
 
+if(BACKEND STREQUAL "tas")
+    # SIMULATED init placement: compiles the adapter and executor-provider
+    # sources against doubles of tas_init and the EAL; never links TAS or DPDK.
+    add_executable(tas_main_lcore_simulated tas_main_lcore_simulated.c)
+    target_compile_definitions(tas_main_lcore_simulated PRIVATE USE_TAS SOCKET_MUX_USE_NOTIFICATION)
+    target_compile_options(tas_main_lcore_simulated PRIVATE -UNDEBUG -Wall -Wextra -Wno-unused-parameter -Werror)
+    target_include_directories(tas_main_lcore_simulated PRIVATE ../src ../src/include
+        $<TARGET_PROPERTY:tas_sockets,INTERFACE_INCLUDE_DIRECTORIES>
+        $<TARGET_PROPERTY:PkgConfig::DPDK,INTERFACE_INCLUDE_DIRECTORIES>
+        $<TARGET_PROPERTY:StackExecutor::executor,INTERFACE_INCLUDE_DIRECTORIES>)
+    foreach(case direct executor)
+        add_test(NAME tas_simulated_main_lcore_${case} COMMAND tas_main_lcore_simulated ${case})
+        set_tests_properties(tas_simulated_main_lcore_${case} PROPERTIES TIMEOUT 30
+            PASS_REGULAR_EXPRESSION "SIMULATED: tas ${case} init placement passed")
+    endforeach()
+    install(TARGETS tas_main_lcore_simulated)
+endif()
+
 if(BACKEND STREQUAL "ix")
     # SIMULATED write half-close and readiness contract: compiles the adapter
     # source against doubles of the IX socket-layer calls; IX never starts.

@@ -224,6 +224,13 @@ let
             stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
             inherit build_type;
           };
+        } // pkgs.lib.optionalAttrs (backend == "tas") {
+          # nix build .#frameworks.socket-mux.tas.tests.main-lcore
+          tests.main-lcore = tasMainLcore {
+            mux = joined;
+            stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
+            inherit build_type;
+          };
         };
       };
     in
@@ -283,6 +290,29 @@ let
         runHook preInstall
         install -Dm644 ctest.log "$out/share/socket-mux/ntcp-loopback/ctest.log"
         runHook postInstall
+      '';
+    };
+  # SIMULATED: the caller's affinity after TAS init, on SPDK's direct mux_init
+  # and on the executor's path, against EAL doubles (no TAS, no DPDK, no NIC).
+  # bin/tas_main_lcore_simulated reruns a case on a host's CPUs.
+  tasMainLcore = { mux, stdenv, build_type }:
+    stdenv.mkDerivation {
+      pname = "socket-mux-tas-main-lcore";
+      version = "0.0.1";
+      src = libs.sourceOf ./.;
+      nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
+      buildInputs = [ mux ];
+      NIX_ENFORCE_NO_NATIVE = 0;
+      cmakeDir = "../tests";
+      cmakeBuildType = build_type;
+      doCheck = true;
+      checkPhase = ''
+        runHook preCheck
+        ctest --output-on-failure --no-tests=error --verbose --output-log ctest.log
+        runHook postCheck
+      '';
+      postInstall = ''
+        install -Dm644 ctest.log "$out/share/socket-mux/tas-main-lcore/ctest.log"
       '';
     };
 in
