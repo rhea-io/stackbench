@@ -320,7 +320,7 @@ IX_SOURCE_FILES = ("dp/core/cfg.c", "dp/core/dpdk.c", "dp/core/init.c", "dp/lwip
                    "inc/ix/ethqueue.h", "inc/lwip/lwip/opt.h", "inc/lwip/lwip/tcp.h", "inc/lwip/lwip/tcp_impl.h",
                    "inc/lwip/lwipopts.h",
                    "sockets/events.c", "sockets/internal.h", "sockets/kern.c", "sockets/sock.c")
-IX_SOURCE = "1000915c8fd117bfd72d29f7f1cf2b14a158344fd488aa82ad022426a97a49b8"
+IX_SOURCE = "ca6353ab74949a70fa213b04387a5111f69183bea901a609b8e98e65ea24128e"
 # ix.cfg's values as configure() writes them: strings quoted, lists of integers bracketed, integers.
 IX_CFG_LINE = re.compile(r'^([a-z_]+)=("[^"]*"|\[[0-9, ]*\]|-?[0-9]+)$')
 
@@ -379,11 +379,11 @@ def ix_tcp(config):
         # tcp_in.c:1271-1303: fast retransmit at 3 duplicate ACKs, inflation beyond, recovery left at the first
         # new ACK with cwnd = ssthresh (Reno: no NewReno partial-ACK retransmit, no limited transmit)
         congestion_control="reno",
-        # inc/lwip/lwip/tcp_impl.h:639-640: a delayed ACK after TCP_ACK_DELAY, 1 ms (inc/lwip/lwipopts.h:72),
+        # inc/lwip/lwip/tcp_impl.h:639-640: a delayed ACK after TCP_ACK_DELAY, 1 ms (inc/lwip/lwipopts.h:78),
         # at once on the 2nd in-order segment of any length (tcp_impl.h:624,629-630 MAX_PACKETS_DELAYED_ACK)
         delayed_ack_us=1000,
         delayed_ack_segments=2,
-        # The RTO counts tcp_slowtmr ticks of RTO_UNITS, 500 ms (lwipopts.h:73; tcp_out.c:1224): the RTT
+        # The RTO counts tcp_slowtmr ticks of RTO_UNITS, 500 ms (lwipopts.h:79; tcp_out.c:1224): the RTT
         # is sampled in ticks (tcp_out.c:1247, tcp_in.c:1458), rto = srtt + 4 rttvar (tcp_in.c:1316,1471,
         # tcp.c:1203), from 6 ticks, 3 s, at creation (tcp.c:1598-1600), shifted per retransmit by
         # tcp_backoff, at most 7 (tcp.c:134-135,1227). No explicit floor: the variance term decays by
@@ -405,7 +405,7 @@ def ix_tcp(config):
         tcp_nodelay_settable=False,
         # sockets/sock.c:572-573: SO_RCVBUF and SO_SNDBUF read 1 MiB whatever the buffers are
         reported_socket_buffers=1048576,
-        # inc/lwip/lwipopts.h:70-71 CHECKSUM_CHECK_IP/TCP 0: tcp_in.c:214-225's check is compiled out and
+        # inc/lwip/lwipopts.h:76-77 CHECKSUM_CHECK_IP/TCP 0: tcp_in.c:214-225's check is compiled out and
         # dp/net/ip.c:94-146 ip_input checks none; the RX checksum offload is requested (dp/core/dpdk.c:99)
         # but of an RX mbuf's ol_flags only RTE_MBUF_F_RX_RSS_HASH is read (inc/ix/ethqueue.h:82): a
         # segment with a bad IP or TCP checksum is taken in

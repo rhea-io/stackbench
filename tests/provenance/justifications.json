@@ -313,6 +313,19 @@
      "regex": "^  /\\* Past the handshake the window field is TCP_WND >> TCP_RCV_SCALE: a$"
     }
    ]
+  },
+  "TCP_SND_QUEUELEN": {
+   "text": "buf32: 32 MiB in flight per connection. tcp_write() without copy takes two pbufs per segment and one per call that tops up the last unsent segment: the stock 4096 held about 17 MB at MSS 8960; 32 MiB there takes 8002 pbufs in bsys_tcp_sendv()'s 65535-byte writes. A per-connection limit; the global pbuf and tcp_seg pools are unchanged.",
+   "cites": [
+    {
+     "file": "stacks/ix/inc/lwip/lwipopts.h",
+     "regex": "^#define TCP_SND_QUEUELEN 16384$"
+    },
+    {
+     "file": "stacks/ix/tests/snd_buf.c",
+     "regex": "^\\t/\\* MTU 9000: 32 MiB on lwIP's unsent queue at the peer's zero window\\. \\*/$"
+    }
+   ]
   }
  },
  "iip": {
