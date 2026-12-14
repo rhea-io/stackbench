@@ -40,6 +40,8 @@ struct sim_peer {
     int wscale;          /* window scale shift its SYN offers (0: no option) */
     int scaled;          /* both SYNs offered window scaling */
     int ix_wscale;       /* the shift IX's SYN offered */
+    uint16_t ix_syn_wnd; /* Window field of IX's SYN or SYN-ACK */
+    uint16_t ix_wnd;     /* that of IX's latest other ACK, unscaled */
     int timestamps;      /* its SYN offers timestamps; its SYN-ACK only
                             accepts IX's offer */
     int ts_ok;           /* both SYNs carried them: every segment must

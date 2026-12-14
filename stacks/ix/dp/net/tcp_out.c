@@ -1179,8 +1179,9 @@ tcp_output_segment(struct eth_fg *cur_fg,struct tcp_seg *seg, struct tcp_pcb *pc
 #if LWIP_WND_SCALE
   if (seg->flags & TF_SEG_OPTS_WND_SCALE) {
     /* The Window field in a SYN segment itself (the only type where we send
-       the window scale option) is never scaled. */
-    seg->tcphdr->wnd = htons(pcb->rcv_ann_wnd);
+       the window scale option) is never scaled: it carries at most 65535
+       (RFC 7323 section 2.2), not the window's low 16 bits. */
+    seg->tcphdr->wnd = htons(LWIP_MIN(pcb->rcv_ann_wnd, 0xFFFF));
   } else
 #endif /* LWIP_WND_SCALE */
   {

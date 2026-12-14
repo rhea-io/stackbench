@@ -59,7 +59,7 @@
 #define LWIP_PLATFORM_NTOHL(x) ntoh32(x)
 
 #define LWIP_WND_SCALE 1
-#define TCP_RCV_SCALE 7
+#define TCP_RCV_SCALE 10
 #define TCP_SND_BUF (CFG.send_buffer)
 #define TCP_MSS (CFG.mtu - 40)
 #define TCP_WND ((CFG.recv_buffer / TCP_MSS) * TCP_MSS)

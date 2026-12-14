@@ -551,6 +551,7 @@ static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 		p->ts_recent = tsval;
 
 	if (flags & TCP_SYN) {
+		p->ix_syn_wnd = ntohs(hdr.wnd);
 		if (flags & TCP_ACK) {
 			/* IX accepted our SYN. */
 			peer_negotiate(p, f, &hdr, ts);
@@ -581,6 +582,7 @@ static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 	}
 
 	if (flags & TCP_ACK) {
+		p->ix_wnd = ntohs(hdr.wnd);
 		if (TCP_SEQ_GT(ack, p->snd_una))
 			p->snd_una = ack;
 		if (!p->established && ack == p->snd_nxt && p->listen == SIM_PEER_ACCEPT)

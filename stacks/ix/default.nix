@@ -49,7 +49,11 @@ let
       # tcp_write()/tcp_output() and come in through tcp_input_tmp() with
       # no PBUF_RAM pbuf holding more than headers (pbuf_alloc() recorded
       # by --wrap), that a PBUF_RAM pbuf larger than its element panics,
-      # and that an MTU above 9000 does.
+      # and that an MTU above 9000 does. A fifth, from the first's objects,
+      # checks that at recv_buffer 32 MiB + 8960 (MTU 1500 and 9000, both
+      # directions) IX's SYN carries 65535 and its first ACK a window field
+      # that decodes to at least 32 MiB at TCP_RCV_SCALE, and that
+      # tcp_init() panics on a window the scale cannot advertise.
       # half_close's cases 20 and 21 count the ooseq nodes each insert
       # visits and check ooseq's tail hint; cases 22 and 23 count the
       # unacked nodes tcp_output() visits and check unacked's tail hint. The
@@ -106,6 +110,7 @@ let
           $CC $common $dp -c tests/rx_queue.c -o tests_rx_queue.c.o
           $CC $common $dp -c tests/pbuf_mtu.c -o tests_pbuf_mtu.c.o
           $CC $common $dp -c tests/pbuf_mtu_misc.c -o tests_pbuf_mtu_misc.c.o
+          $CC $common $dp -c tests/rcv_wnd.c -o tests_rcv_wnd.c.o
           $CC $common $dp -c dp/lwip/memp_min.c -o dp_lwip_memp_min.c.o
           $CC -fsanitize=address,undefined -no-pie -o half_close $objs tests_half_close.c.o \
             $(pkg-config --libs libdpdk) -lm -lpthread
@@ -115,6 +120,8 @@ let
             $(pkg-config --libs libdpdk) -lm -lpthread
           $CC -fsanitize=address,undefined -no-pie -Wl,--wrap=pbuf_alloc -o pbuf_mtu $objs \
             tests_pbuf_mtu.c.o tests_pbuf_mtu_misc.c.o dp_lwip_memp_min.c.o \
+            $(pkg-config --libs libdpdk) -lm -lpthread
+          $CC -fsanitize=address,undefined -no-pie -o rcv_wnd $objs tests_rcv_wnd.c.o \
             $(pkg-config --libs libdpdk) -lm -lpthread
           runHook postBuild
         '';
@@ -139,6 +146,10 @@ let
             ./pbuf_mtu > pbuf_mtu.log 2>&1 || { cat pbuf_mtu.log; exit 1; }
           cat pbuf_mtu.log
           grep -q '^SIMULATED: all IX pbuf MTU cases passed$' pbuf_mtu.log
+          ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 \
+            ./rcv_wnd > rcv_wnd.log 2>&1 || { cat rcv_wnd.log; exit 1; }
+          cat rcv_wnd.log
+          grep -q '^SIMULATED: all IX receive window cases passed$' rcv_wnd.log
           runHook postCheck
         '';
         installPhase = ''
@@ -150,6 +161,8 @@ let
           install -Dm644 rx_queue.log "$out/share/ix_rx_queue_simulated.log"
           install -Dm755 pbuf_mtu "$out/bin/ix_pbuf_mtu_simulated"
           install -Dm644 pbuf_mtu.log "$out/share/ix_pbuf_mtu_simulated.log"
+          install -Dm755 rcv_wnd "$out/bin/ix_rcv_wnd_simulated"
+          install -Dm644 rcv_wnd.log "$out/share/ix_rcv_wnd_simulated.log"
         '';
       };
     in

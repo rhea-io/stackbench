@@ -155,6 +155,11 @@ static void tcpip_tcp_timer(struct timer *t, struct eth_fg *cur_fg);
 void
 tcp_init(struct eth_fg *cur_fg)
 {
+  /* Past the handshake the window field is TCP_WND >> TCP_RCV_SCALE: a
+     larger window would wrap its 16 bits. */
+  if ((TCP_WND >> TCP_RCV_SCALE) > 0xFFFF)
+    panic("tcp: recv_buffer %d gives a window of %d bytes (mss %d), above the %d a window scale of %d advertises\n",
+          CFG.recv_buffer, TCP_WND, TCP_MSS, 0xFFFF << TCP_RCV_SCALE, TCP_RCV_SCALE);
 
 	timer_init_entry(&cur_fg->tcpip_timer, tcpip_tcp_timer);
 
