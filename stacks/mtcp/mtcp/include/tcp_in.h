@@ -34,9 +34,12 @@
 #define TCP_OPT_SACK_LEN		10
 #define TCP_OPT_TIMESTAMP_LEN	10
 
+/* Window scale 10: 65535 << 10 covers a 32 MiB rcvbuf; 9 falls 512 B short
+ * and 7 caps the advertised window at 8 MiB. */
 #define TCP_DEFAULT_MSS			(CONFIG.mtu - 40)
-#define TCP_DEFAULT_WSCALE		7
+#define TCP_DEFAULT_WSCALE		10
 #define TCP_INITIAL_WINDOW		(10 * TCP_DEFAULT_MSS)
+#define TCP_MAX_WSCALE			14	/* RFC 7323 2.3 */
 
 #define TCP_SEQ_LT(a,b) 		((int32_t)((a)-(b)) < 0)
 #define TCP_SEQ_LEQ(a,b)		((int32_t)((a)-(b)) <= 0)

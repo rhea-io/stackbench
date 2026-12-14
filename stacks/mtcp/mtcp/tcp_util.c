@@ -41,6 +41,13 @@ ParseTCPOptions(tcp_stream *cur_stream,
 #endif
 			} else if (opt == TCP_OPT_WSCALE) {
 				cur_stream->sndvar->wscale_peer = *(tcpopt + i++);
+				/* RFC 7323 2.3: log a shift above 14, then use 14. */
+				if (cur_stream->sndvar->wscale_peer > TCP_MAX_WSCALE) {
+					TRACE_ERROR("Stream %d: peer window scale %u > %d, using %d\n",
+							cur_stream->id, cur_stream->sndvar->wscale_peer,
+							TCP_MAX_WSCALE, TCP_MAX_WSCALE);
+					cur_stream->sndvar->wscale_peer = TCP_MAX_WSCALE;
+				}
 			} else if (opt == TCP_OPT_SACK_PERMIT) {
 				cur_stream->sack_permit = TRUE;
 				TRACE_SACK("Remote SACK permited.\n");

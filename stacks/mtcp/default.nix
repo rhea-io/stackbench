@@ -104,7 +104,7 @@ let
         runHook preBuild
         export TMPDIR="$NIX_BUILD_TOP/mtcp-tests-tmp"
         mkdir -p "$TMPDIR"
-        for script in send-notification closing-send fin-wait-rx fin-epoll signal-handlers rx-checksum; do
+        for script in send-notification closing-send fin-wait-rx fin-epoll signal-handlers rx-checksum window-scale; do
           echo "Running $script"
           timeout --kill-after=10s 300s python3 -u "tests/$script.py" \
             --dpdk-sdk ${dpdk} --cc ${selectedStdenv.cc}/bin/cc
