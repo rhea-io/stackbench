@@ -326,6 +326,28 @@
     }
    ]
   },
+  "receive window segments (IIP_CONF_TCP_RX_BUF_CNT)": {
+   "text": "User ruling (buf32): a 32 MiB receive window. The window counts segments of the MSS a connection starts with, which socket-mux sets at runtime to MTU - 40, so the count is as many segments as cover 32 MiB at that MSS (22,983 at 1460, 3,745 at 8960). Stock's fixed 512 segments is 747,520 B at MSS 1460, and a fixed count that covers 32 MiB at 1460 would advertise 196 MiB at MTU 9000 and wrap the window field.",
+   "cites": [
+    {
+     "file": "stacks/iip/iip/main.c",
+     "regex": "^#define IIP_CONF_TCP_RX_BUF_BYTES\\s+\\(33554432U\\) /\\* stackbench: 32 MiB receive window \\*/$"
+    },
+    {
+     "file": "stacks/iip/iip/main.c",
+     "regex": "^ \\* embedder may make a variable \\(socket-mux: MTU - 40\\), so cover the bytes at$"
+    }
+   ]
+  },
+  "window scale (IIP_CONF_TCP_OPT_WS)": {
+   "text": "User ruling (buf32): a 32 MiB receive window needs shift 10, the least whose 65535 << ws holds 32 MiB; stock's shift 7 advertises at most 65535 << 7 (8 MiB).",
+   "cites": [
+    {
+     "file": "stacks/iip/iip/main.c",
+     "regex": "^#define IIP_CONF_TCP_OPT_WS\\s+\\(10U\\) .*/\\* stackbench: the least whose 65535 << ws holds IIP_CONF_TCP_RX_BUF_BYTES \\*/$"
+    }
+   ]
+  },
   "pending writes per socket before EAGAIN (TX_LIMIT)": {
    "text": "Room for pipelined small writes while their buffers await native ACKs.",
    "cites": [

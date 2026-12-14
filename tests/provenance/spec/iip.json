@@ -414,12 +414,14 @@
    "category": "S",
    "our": {
     "file": "stacks/iip/iip/main.c",
-    "regex": "^#define IIP_CONF_TCP_RX_BUF_CNT\\s+\\((\\w+)\\)"
+    "regex": "^#define IIP_CONF_TCP_RX_BUF_BYTES\\s+\\((\\w+)\\)"
    },
    "stock": {
     "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/iip/main.c",
     "regex": "^#define IIP_CONF_TCP_RX_BUF_CNT\\s+\\((\\w+)\\)"
    },
+   "differs": true,
+   "differs_note": "ours is bytes (IIP_CONF_TCP_RX_BUF_CNT is IIP_CONF_TCP_RX_BUF_BYTES over the connection's MSS, rounded up), stock's a fixed segment count",
    "observation": "no runtime observation",
    "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 512U"
   },
