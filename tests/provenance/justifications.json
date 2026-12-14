@@ -143,6 +143,15 @@
     }
    ]
   },
+  "window scale": {
+   "text": "User ruling (buf32): 32 MiB receive buffers. Shift 10 advertises a 32 MiB rcvbuf in full; 9 falls 512 B short and the stock 7 caps the advertised window at 65535 << 7 (8 MiB) whatever rcvbuf is configured.",
+   "cites": [
+    {
+     "file": "stacks/mtcp/mtcp/include/tcp_in.h",
+     "regex": "^/\\* Window scale 10: 65535 << 10 covers a 32 MiB rcvbuf; 9 falls 512 B short$"
+    }
+   ]
+  },
   "RX/TX queue on lcore 0": {
    "text": "Every enabled lcore gets a mempool and an RX/TX queue pair indexed by its lcore index, and RSS spreads flows over all num_cores queues. The import skips lcore 0, which works only for a core_mask without bit 0; the harness's core_mask has it (owners on CPUs 0..n-1), so the skip would leave owner 0 with no pool and no queue pair.",
    "cites": [
