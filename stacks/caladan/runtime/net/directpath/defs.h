@@ -11,7 +11,13 @@
 
 
 #define RQ_NUM_DESC			1024
-#define SQ_NUM_DESC			128
+/* sends in flight per verbs TX queue, as many as the NIC's 1024-frame rings */
+#define SQ_NUM_DESC			1024
+/*
+ * every WQE signals a CQE, so a transmit reaps up to SQ_CLEAN_MAX WQEs and
+ * posts one: a full SQ the NIC has sent is reaped in
+ * SQ_NUM_DESC / SQ_CLEAN_MAX transmits
+ */
 #define SQ_CLEAN_THRESH			RUNTIME_RX_BATCH_SIZE
 #define SQ_CLEAN_MAX			SQ_CLEAN_THRESH
 

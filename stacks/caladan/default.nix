@@ -212,6 +212,55 @@ let
             install -Dm644 rx_pool.log "$out/share/caladan_rx_pool_simulated.log"
           '';
         };
+        # SIMULATED DirectPath TX send queue test: this tree's
+        # mlx5_init_verbs.c (its mlx5_create_txq_verbs) and mlx5_rxtx.c
+        # against the verbs and NIC doubles of tests/sim/tx_sq.c, which size
+        # the QP and CQ as rdma-core's mlx5 provider does: a TX queue takes
+        # 1024 sends, as many as the NIC's rings hold frames, the completions
+        # of a full queue are reaped in 32 transmits, and a device that cannot
+        # hold it fails init. No NIC, verbs, IOKernel or hugepages.
+        txSqTest = stdenv.mkDerivation {
+          pname = "caladan-tx-sq-test";
+          version = "0-unstable-bdb4dde";
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./inc
+              ./runtime/defs.h
+              ./runtime/net
+              ./tests/sim/tx_sq.c
+            ];
+          };
+          buildInputs = [ pkgs.rdma-core ];
+          hardeningDisable = [ "all" ];
+          dontConfigure = true;
+          buildPhase = ''
+            runHook preBuild
+            common="-std=gnu11 -O1 -g -Wall -D_GNU_SOURCE -DDEBUG -DDIRECTPATH -DCALADAN_NO_FLOW_STEERING
+              -m64 -mxsavec -mxsave -mfsgsbase -mssse3
+              -fsanitize=address,undefined -fno-sanitize=alignment,shift-base -fno-sanitize-recover=undefined
+              -fno-omit-frame-pointer -Iinc -Iruntime/net -I${rdmaCorePrivate}/include"
+            objs=
+            for f in runtime/net/directpath/mlx5/mlx5_rxtx.c tests/sim/tx_sq.c; do
+              $CC $common -c $f -o "''${f//\//_}.o"
+              objs="$objs ''${f//\//_}.o"
+            done
+            $CC -fsanitize=address,undefined -o tx_sq $objs
+            runHook postBuild
+          '';
+          doCheck = true;
+          checkPhase = ''
+            runHook preCheck
+            ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 \
+              ./tx_sq > tx_sq.log 2>&1 || { cat tx_sq.log; exit 1; }
+            cat tx_sq.log
+            grep -q '^SIMULATED: all Caladan DirectPath TX send queue cases passed$' tx_sq.log
+            runHook postCheck
+          '';
+          installPhase = ''
+            install -Dm644 tx_sq.log "$out/share/caladan_tx_sq_simulated.log"
+          '';
+        };
         # The DirectPath build, read from this build's outputs: libruntime.a
         # defines the mlx5 queue steering init and data path and calls verbs,
         # flow steering is left out, the upstream test programs need
@@ -273,6 +322,7 @@ let
         # nix build .#stacks.caladan.default.tests.iokcores
         # nix build .#stacks.caladan.default.tests.rx-pool
         # nix build .#stacks.caladan.default.tests.directpath-build
+        # nix build .#stacks.caladan.default.tests.tx-sq
         passthru.dpdk = dpdk;
         passthru.tests = {
           close-after-fin = closeAfterFinTest;
@@ -280,6 +330,7 @@ let
           rx-pool = rxPoolTest;
         } // pkgs.lib.optionalAttrs directpath {
           directpath-build = directpathBuildTest finalAttrs.finalPackage;
+          tx-sq = txSqTest;
         };
         passthru.stackbenchBuild = libs.buildType.follows {
           inherit build_type profiling;

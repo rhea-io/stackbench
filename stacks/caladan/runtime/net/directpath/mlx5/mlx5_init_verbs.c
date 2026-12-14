@@ -362,6 +362,8 @@ static int mlx5_create_txq_verbs(int index, struct mlx5_txq *v)
 	struct mlx5dv_qp tx_qp_dv;
 	struct mlx5dv_cq tx_cq_dv;
 
+	BUILD_ASSERT(SQ_CLEAN_MAX <= SQ_NUM_DESC);
+
 	/* Create a CQ */
 	struct ibv_cq_init_attr_ex cq_attr = {
 		.cqe = SQ_NUM_DESC,
@@ -375,8 +377,12 @@ static int mlx5_create_txq_verbs(int index, struct mlx5_txq *v)
 		.comp_mask = 0,
 	};
 	v->tx_cq = mlx5dv_create_cq(context, &cq_attr, &dv_cq_attr);
-	if (!v->tx_cq)
-		return -errno;
+	if (!v->tx_cq) {
+		ret = errno;
+		log_err("mlx5_init: txq %d: no CQ of %d CQEs (errno %d)",
+			index, SQ_NUM_DESC, ret);
+		return -ret;
+	}
 
 	/* Create a 1-sided queue pair for sending packets */
 	struct ibv_qp_init_attr_ex qp_init_attr = {
@@ -397,8 +403,12 @@ static int mlx5_create_txq_verbs(int index, struct mlx5_txq *v)
 		.comp_mask = 0,
 	};
 	v->tx_qp = mlx5dv_create_qp(context, &qp_init_attr, &dv_qp_attr);
-	if (!v->tx_qp)
-		return -errno;
+	if (!v->tx_qp) {
+		ret = errno;
+		log_err("mlx5_init: txq %d: no QP of %d WQEs (errno %d)",
+			index, SQ_NUM_DESC, ret);
+		return -ret;
+	}
 
 	/* Turn on TX QP in 3 steps */
 	struct ibv_qp_attr qp_attr;
@@ -437,6 +447,20 @@ static int mlx5_create_txq_verbs(int index, struct mlx5_txq *v)
 
 	if (unlikely(tx_cq_dv.cqe_size != sizeof(struct mlx5_cqe64)))
 		return -EINVAL;
+
+	/*
+	 * a send takes one 64 B WQE slot and signals one CQE; the provider
+	 * sizes WQEs for max_inline_data, so the SQ may have more slots
+	 */
+	if (tx_qp_dv.sq.wqe_cnt < SQ_NUM_DESC ||
+	    tx_cq_dv.cqe_cnt < SQ_NUM_DESC) {
+		log_err("mlx5_init: txq %d has %u WQE slots and %u CQEs, "
+			"needs %d of each", index, tx_qp_dv.sq.wqe_cnt,
+			tx_cq_dv.cqe_cnt, SQ_NUM_DESC);
+		return -EINVAL;
+	}
+	log_info("directpath: txq %d: %d sends, %u wqe slots, %u cqes",
+		 index, SQ_NUM_DESC, tx_qp_dv.sq.wqe_cnt, tx_cq_dv.cqe_cnt);
 
 	ret = mlx5_init_cq(&v->cq, tx_cq_dv.buf, tx_cq_dv.cqe_cnt, tx_cq_dv.dbrec);
 	if (unlikely(ret))

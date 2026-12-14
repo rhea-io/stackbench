@@ -249,7 +249,8 @@ int mlx5_transmit_one(struct mbuf *m)
 		compl = mlx5_gather_completions(mbs, v, SQ_CLEAN_MAX);
 		for (i = 0; i < compl; i++)
 			mbuf_free(mbs[i]);
-		if (unlikely(nr_inflight_tx(v) >= v->wq.cnt)) {
+		/* verbs SQs have spare slots, the IOKernel's (external) none */
+		if (unlikely(nr_inflight_tx(v) >= MIN(SQ_NUM_DESC, v->wq.cnt))) {
 			putk();
 			log_warn_ratelimited("txq full");
 			return -1;
