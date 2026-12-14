@@ -50,8 +50,10 @@
 #define RX_RING_SIZE 256
 #define TX_RING_SIZE 256
 
-#define MLX5_RX_RING_SIZE 2048
-#define MLX5_TX_RING_SIZE 2048
+/* stackbench gives every stack's NIC rings 1024 frames */
+#define MLX5_RX_RING_SIZE 1024
+#define MLX5_TX_RING_SIZE 1024
+BUILD_ASSERT(MLX5_RX_RING_SIZE == 1024 && MLX5_TX_RING_SIZE == 1024);
 
 char *nic_pci_addr_str;
 struct pci_addr nic_pci_addr;
@@ -174,6 +176,8 @@ static inline int dpdk_port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 	retval = rte_eth_dev_adjust_nb_rx_tx_desc(port, &nb_rxd, &nb_txd);
 	if (retval != 0)
 		return retval;
+	log_info("dpdk: port %u rx_desc=%u tx_desc=%u", (unsigned)port,
+		 (unsigned)nb_rxd, (unsigned)nb_txd);
 
 	/* Allocate and set up 1 RX queue per Ethernet port. */
 	for (q = 0; q < rx_rings; q++) {
