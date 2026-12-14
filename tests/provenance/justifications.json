@@ -105,6 +105,32 @@
      "regex": "^\\s*// User decision D1: each ring holds 1,024 packets at the port's MTU\\."
     }
    ]
+  },
+  "Receive window / buffer cap": {
+   "text": "User ruling (buf32): 32 MiB TCP buffers. The receive buffer is 32 MiB and the default window 32768 << window scale, 32 MiB at shift 10; stock's 29200 << 7 is 3,737,600 B. Without window scaling 32768 still fits the 16-bit window field.",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*size_t max_receive_buf_size = 33554432;$"
+    },
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*// 32 MiB at window scale 10; without window scaling 32768 still$"
+    }
+   ]
+  },
+  "Window scale shift": {
+   "text": "User ruling (buf32): 32 MiB TCP buffers. Shift 10 advertises the 32 MiB default window (32768 << 10); stock's shift 7 advertises at most 65535 << 7 (8 MiB). The shift offered on connect and in reply to a peer's option is the same.",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "_rcv\\.window_scale = _option\\._local_win_scale = 10;"
+    },
+    {
+     "file": "stacks/seastar/src/net/tcp.cc",
+     "regex": "^\\s*// We can turn on win_scale option: 10 scales the 32 MiB receive window$"
+    }
+   ]
   }
  },
  "mtcp": {
