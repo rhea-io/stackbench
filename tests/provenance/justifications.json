@@ -42,6 +42,49 @@
      "regex": "^\\s*receive := tcpip\\.TCPReceiveBufferSizeRangeOption\\{Min: tcp\\.MinBufferSize, Default: tcp\\.DefaultReceiveBufferSize, Max: maxBufferSize\\}$"
     }
    ]
+  },
+  "Host NIC GRO/LRO (aggregation before AF_PACKET)": {
+   "text": "The stack under test must process wire-sized segments; host aggregation would move per-packet work into the host kernel, outside the measured stack. The harness turns GRO and LRO off with TSO and GSO and reads each back off.",
+   "cites": [
+    {
+     "file": "tests/stacks/platform.py",
+     "regex": "# The stack under test must process wire-sized segments; host aggregation would move$"
+    },
+    {
+     "file": "stacks/gvisor/bridge/lifecycle.go",
+     "regex": "^// host TSO, GSO, GRO or LRO on\\. The stack under test must process wire-sized$"
+    }
+   ]
+  },
+  "GOMAXPROCS (also netstack TCP processor goroutines)": {
+   "text": "Harness topology: the server runs on its owners' CPUs alone (a plugin's server takes the target role, the owners, unless it names another), and GOMAXPROCS is their count. That is the count runsc gives it: runsc sets GOMAXPROCS to the sandbox's CPU count, by default the CPUs the process may run on. netstack starts as many TCP processor goroutines.",
+   "cites": [
+    {
+     "file": "tests/harness/plugin.py",
+     "regex": "^    cpus: str = \"target\"$"
+    },
+    {
+     "file": "tests/stacks/__init__.py",
+     "regex": "^    \"\"\"CPU roles in the 17-vCPU guest: target \\(the server's owners\\), helper \\(the$"
+    },
+    {
+     "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/loader.go",
+     "regex": "^\\s*args\\.NumCPU = runtime\\.NumCPU\\(\\)$"
+    },
+    {
+     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go",
+     "regex": "p\\.dispatcher\\.init\\(s\\.InsecureRNG\\(\\), runtime\\.GOMAXPROCS\\(0\\)\\)"
+    }
+   ]
+  },
+  "Shim epoll_wait timeout clamp": {
+   "text": "Port-necessary: C signals cannot interrupt a wait inside cgo, so the shim bounds each wait at 10 ms to revisit its shutdown and control planes.",
+   "cites": [
+    {
+     "file": "frameworks/socket-mux/src/gvisor.c",
+     "regex": "/\\* C signals cannot interrupt cgo waits; bound them to revisit shutdown/control planes\\. \\*/"
+    }
+   ]
   }
  },
  "seastar": {
@@ -131,6 +174,62 @@
      "regex": "^\\s*// We can turn on win_scale option: 10 scales the 32 MiB receive window$"
     }
    ]
+  },
+  "DPDK PMD device (--dpdk-pmd)": {
+   "text": "Port-necessary: the server's NIC is a VF that Seastar's native stack reaches through DPDK only; without --dpdk-pmd it opens a virtio device instead.",
+   "cites": [
+    {
+     "file": "stacks/seastar/src/net/native-stack.cc",
+     "regex": "^        if \\( opts\\.dpdk_pmd\\) \\{$"
+    },
+    {
+     "file": "stacks/seastar/src/net/native-stack.cc",
+     "regex": "dev = create_virtio_net_device\\(opts\\.virtio_opts, opts\\.lro\\);"
+    }
+   ]
+  },
+  "Shards / NIC queues (--smp)": {
+   "text": "Harness topology: the server runs on its owners' CPUs alone (a plugin's server takes the target role, the owners, unless it names another), one shard per owner. Seastar's own defaults come to the same there: --cpuset defaults to the CPUs the process may run on and --smp to one shard per CPU of that set.",
+   "cites": [
+    {
+     "file": "tests/harness/plugin.py",
+     "regex": "^    cpus: str = \"target\"$"
+    },
+    {
+     "file": "tests/stacks/__init__.py",
+     "regex": "^    \"\"\"CPU roles in the 17-vCPU guest: target \\(the server's owners\\), helper \\(the$"
+    },
+    {
+     "file": "stacks/seastar/src/core/reactor.cc",
+     "regex": "^    resource::cpuset cpu_set = get_current_cpuset\\(\\);$"
+    }
+   ]
+  },
+  "CPU set (--cpuset)": {
+   "text": "Harness topology: the server runs on its owners' CPUs alone (a plugin's server takes the target role, the owners, unless it names another), one shard per owner. Seastar's own defaults come to the same there: --cpuset defaults to the CPUs the process may run on and --smp to one shard per CPU of that set.",
+   "cites": [
+    {
+     "file": "tests/harness/plugin.py",
+     "regex": "^    cpus: str = \"target\"$"
+    },
+    {
+     "file": "tests/stacks/__init__.py",
+     "regex": "^    \"\"\"CPU roles in the 17-vCPU guest: target \\(the server's owners\\), helper \\(the$"
+    },
+    {
+     "file": "stacks/seastar/src/core/reactor.cc",
+     "regex": "^    resource::cpuset cpu_set = get_current_cpuset\\(\\);$"
+    }
+   ]
+  },
+  "Shim: epoll_wait(timeout 0) forces a reactor poll": {
+   "text": "Application workers that are always ready must still let the reactor service native TCP and its timers. A zero-timeout caller (SPDK's poller) re-queues its thread every pass, so a bare yield would leave the reactor polling only on task-quota preemption; the shim requests one poll first, as check_for_io_immediately does.",
+   "cites": [
+    {
+     "file": "frameworks/socket-mux/src/seastar.cc",
+     "regex": "^    // Even continuously-ready application workers must service native TCP/timers\\.$"
+    }
+   ]
   }
  },
  "mtcp": {
@@ -158,6 +257,50 @@
     {
      "file": "stacks/mtcp/mtcp/dpdk_module.c",
      "regex": "^\\s*\\* Every enabled lcore, lcore 0 included, gets a pool and a queue pair$"
+    }
+   ]
+  },
+  "num_cores": {
+   "text": "Harness topology: one mTCP core per owner, owner k on CPU k (the owners' CPUs are 0 to n-1, so core_mask sets bits 0 to n-1). The sample configuration's single core on CPU 2 is an example, not a default.",
+   "cites": [
+    {
+     "file": "tests/stacks/__init__.py",
+     "regex": "^        target, helper = list\\(range\\(owners\\)\\), \\[\\]$"
+    },
+    {
+     "file": "tests/stacks/__init__.py",
+     "regex": "^    \"\"\"CPU roles in the 17-vCPU guest: target \\(the server's owners\\), helper \\(the$"
+    }
+   ]
+  },
+  "core_mask": {
+   "text": "Harness topology: one mTCP core per owner, owner k on CPU k (the owners' CPUs are 0 to n-1, so core_mask sets bits 0 to n-1). The sample configuration's single core on CPU 2 is an example, not a default.",
+   "cites": [
+    {
+     "file": "tests/stacks/__init__.py",
+     "regex": "^        target, helper = list\\(range\\(owners\\)\\), \\[\\]$"
+    },
+    {
+     "file": "tests/stacks/__init__.py",
+     "regex": "^    \"\"\"CPU roles in the 17-vCPU guest: target \\(the server's owners\\), helper \\(the$"
+    }
+   ]
+  },
+  "mlockall": {
+   "text": "72ab2908: locking every current mapping faulted in DPDK's unused virtual-address reservations and exhausted memory at startup; MCL_ONFAULT locks each page as it is touched.",
+   "cites": [
+    {
+     "file": "stacks/mtcp/mtcp/core.c",
+     "regex": "^\\t/\\* Do not fault in DPDK's unused virtual-address reservations\\. \\*/$"
+    }
+   ]
+  },
+  "level-triggered readiness re-arm": {
+   "text": "681332346: a level-triggered registration reports a socket for as long as it stays ready, as Linux's epoll does. The import reported it once, so data an application left unread after EPOLLIN got no further notification until another packet or FIN (delayed memcached replies). Edge-triggered and one-shot registrations are unchanged.",
+   "cites": [
+    {
+     "file": "stacks/mtcp/mtcp/eventpoll.c",
+     "regex": "^\\tif \\(socket->epoll & \\(MTCP_EPOLLET \\| MTCP_EPOLLONESHOT\\)\\)$"
     }
    ]
   }
@@ -326,6 +469,42 @@
      "regex": "^\\t/\\* MTU 9000: 32 MiB on lwIP's unsent queue at the peer's zero window\\. \\*/$"
     }
    ]
+  },
+  "TIME_WAIT reopen on new SYN": {
+   "text": "RFC 1122 section 4.2.2.13 and RFC 6191: a fresh SYN above rcv_nxt for a listening port reopens a TIME-WAIT 4-tuple instead of drawing a RST/ACK (dde9d792).",
+   "cites": [
+    {
+     "file": "stacks/ix/dp/net/tcp_in.c",
+     "regex": "/\\* RFC 1122 \u00a74\\.2\\.2\\.13 / RFC 6191: a fresh SYN with seqno > rcv_nxt$"
+    }
+   ]
+  },
+  "outbound connection flow group": {
+   "text": "b7c93697: an outbound connection takes only a source port whose replies hash to a flow group of the calling CPU, so its packets, timers and socket stay on that CPU. The import took the first free port whatever CPU its replies reached, and exited when the range ran out.",
+   "cites": [
+    {
+     "file": "stacks/ix/dp/net/tcp_api.c",
+     "regex": "^ \\* Only a port whose return path hashes to a flow group of the calling CPU$"
+    }
+   ]
+  },
+  "per-CPU listener lists": {
+   "text": "c00945c0: every CPU walked and edited one global listener list without a lock (with several owners a torn list or a walk into a freed socket). The native listener is per CPU already, so the socket layer's list is too, each touched by its own CPU only.",
+   "cites": [
+    {
+     "file": "stacks/ix/sockets/sock.c",
+     "regex": "^/\\* Per CPU, as the native listener: tcp_listen_with_backlog\\(\\) registers it on$"
+    }
+   ]
+  },
+  "mbuf data size": {
+   "text": "Port-necessary: 9036 bytes and the mbuf headroom, rounded up to a multiple of 1 KiB, leave room for the PMD's header overhead without scattered RX.",
+   "cites": [
+    {
+     "file": "stacks/ix/dp/core/dpdk.c",
+     "regex": "^/\\* Leave room for PMD header overhead without requiring scattered RX\\. \\*/$"
+    }
+   ]
   }
  },
  "iip": {
@@ -410,6 +589,24 @@
   },
   "RX frames drained per sync (SYNC_RX_BUDGET)": {
    "text": "1977d3de: with 1024 RX descriptors the ring overflowed (rx_out_of_buffer, rx_nombuf 0); drain up to 300 frames, Linux's netdev_budget, as the ntcp shim's service()."
+  },
+  "TX admission reserve (TX_CONTROL_PBS)": {
+   "text": "Native SACK recovery clones every unSACKed sent PB in one run and an empty PB pool is an assert, so admission keeps a recovery PB free for each TX PB held, plus three urgent control PBs per connection (at most 512 connections) and one RX burst.",
+   "cites": [
+    {
+     "file": "frameworks/socket-mux/src/iip.c",
+     "regex": "^/\\* Each admitted TX PB can need a recovery PB: native SACK recovery clones$"
+    }
+   ]
+  },
+  "forced sync in recv/send after gap (SYNC_GAP_NS)": {
+   "text": "A caller that runs long on what one sync handed out would leave the RX ring unpolled for milliseconds. The 1024-descriptor ring fills in 1.02 ms at 1M frames/s; 200 us, a fifth of that, holds it for any rate under 5.1M frames/s (the arithmetic in the comment).",
+   "cites": [
+    {
+     "file": "frameworks/socket-mux/src/iip.c",
+     "regex": "^/\\* A recv or send syncs first once this long passed since the last sync's$"
+    }
+   ]
   }
  },
  "ntcp": {
@@ -448,6 +645,32 @@
     {
      "file": "tests/guest/agent/case.py",
      "regex": "^# on peer CPU k, each load thread's CPU taking its own queue's completions"
+    }
+   ]
+  },
+  "server VF channels": {
+   "text": "Harness topology: one combined channel per owner, its completions on its owner's CPU.",
+   "cites": [
+    {
+     "file": "tests/stacks/platform.py",
+     "regex": "guest\\.call\\(\\[\"ethtool\", \"-L\", interface, \"combined\", str\\(native_owners\\(stack, owners\\)\\)\\], \"ethtool-queues\"\\)"
+    },
+    {
+     "file": "tests/guest/agent/case.py",
+     "regex": "^            # The kernel stack's owners take their queues' completions on their own CPUs\\.$"
+    }
+   ]
+  },
+  "server VF IRQ affinity": {
+   "text": "Harness topology: the kernel stack's owners take their queues' completions on their own CPUs, completion vector k on owner CPU k; each write is read back.",
+   "cites": [
+    {
+     "file": "tests/guest/agent/case.py",
+     "regex": "^            # The kernel stack's owners take their queues' completions on their own CPUs\\.$"
+    },
+    {
+     "file": "tests/stacks/platform.py",
+     "regex": "^    <driver>\\) to <cpus>, one per queue: mlx5e's channel i completes on vector$"
     }
    ]
   }

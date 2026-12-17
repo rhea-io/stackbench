@@ -1,22 +1,7 @@
 [
  {
   "stack": "gvisor",
-  "setting": "Host NIC GRO/LRO (aggregation before AF_PACKET)",
-  "card": "c345"
- },
- {
-  "stack": "gvisor",
-  "setting": "GOMAXPROCS (also netstack TCP processor goroutines)",
-  "card": "c345"
- },
- {
-  "stack": "gvisor",
   "setting": "PACKET_IGNORE_OUTGOING on the AF_PACKET socket",
-  "card": "c345"
- },
- {
-  "stack": "gvisor",
-  "setting": "Shim epoll_wait timeout clamp",
   "card": "c345"
  },
  {
@@ -32,21 +17,6 @@
  },
  {
   "stack": "seastar",
-  "setting": "DPDK PMD device (--dpdk-pmd)",
-  "card": "c346"
- },
- {
-  "stack": "seastar",
-  "setting": "Shards / NIC queues (--smp)",
-  "card": "c346"
- },
- {
-  "stack": "seastar",
-  "setting": "CPU set (--cpuset)",
-  "card": "c346"
- },
- {
-  "stack": "seastar",
   "setting": "Memory budget (--memory)",
   "card": "c346"
  },
@@ -59,71 +29,6 @@
   "stack": "seastar",
   "setting": "LD_PRELOAD of the mlx5 PMD",
   "card": "c346"
- },
- {
-  "stack": "seastar",
-  "setting": "Shim: epoll_wait(timeout 0) forces a reactor poll",
-  "card": "c346"
- },
- {
-  "stack": "mtcp",
-  "setting": "num_cores",
-  "card": "c348"
- },
- {
-  "stack": "mtcp",
-  "setting": "core_mask",
-  "card": "c348"
- },
- {
-  "stack": "mtcp",
-  "setting": "mlockall",
-  "card": "c348"
- },
- {
-  "stack": "mtcp",
-  "setting": "level-triggered readiness re-arm",
-  "card": "c348"
- },
- {
-  "stack": "ix",
-  "setting": "TIME_WAIT reopen on new SYN",
-  "card": "c348"
- },
- {
-  "stack": "ix",
-  "setting": "outbound connection flow group",
-  "card": "c348"
- },
- {
-  "stack": "ix",
-  "setting": "per-CPU listener lists",
-  "card": "c348"
- },
- {
-  "stack": "ix",
-  "setting": "mbuf data size",
-  "card": "c348"
- },
- {
-  "stack": "iip",
-  "setting": "TX admission reserve (TX_CONTROL_PBS)",
-  "card": "c347"
- },
- {
-  "stack": "iip",
-  "setting": "forced sync in recv/send after gap (SYNC_GAP_NS)",
-  "card": "c347"
- },
- {
-  "stack": "linux",
-  "setting": "server VF channels",
-  "card": "c349"
- },
- {
-  "stack": "linux",
-  "setting": "server VF IRQ affinity",
-  "card": "c349"
  },
  {
   "stack": "linux",
