@@ -221,9 +221,9 @@ struct dpdk_private_context {
 	struct rte_ip_frag_tbl *frag_tbl;
 	struct rte_ip_frag_death_row death_row;
 #endif
-#ifdef ENABLELRO
+	/* The frame dpdk_get_rptr() returned last, whose RX checksum flags
+	 * PKT_RX_IP_CSUM and PKT_RX_TCP_CSUM read. */
 	struct rte_mbuf *cur_rx_m;
-#endif
 #ifdef ENABLE_STATS_IOCTL
 	int fd;
 	uint32_t cur_ts;
@@ -627,9 +627,7 @@ dpdk_get_rptr(struct mtcp_thread_context *ctxt, int ifidx, int index, uint16_t *
 			    __func__, ctxt, ifidx, index, m, m->ol_flags);
 		pktbuf = NULL;
 	}
-#ifdef ENABLELRO
 	dpc->cur_rx_m = m;
-#endif /* ENABLELRO */
 
 	return pktbuf;
 }
@@ -1081,12 +1079,15 @@ dpdk_dev_ioctl(struct mtcp_thread_context *ctx, int nif, int cmd, void *argp)
 		tcph->check = rte_ipv4_phdr_cksum((struct rte_ipv4_hdr *)iph, m->ol_flags);
 #endif
 		break;
+	/* Only a checksum the NIC verified skips mTCP's software check: mlx5
+	 * leaves a frame it did not verify UNKNOWN, never BAD, even with the
+	 * offload advertised and enabled. */
 	case PKT_RX_IP_CSUM:
-		if ((dev_info[nif].rx_offload_capa & RTE_ETH_RX_OFFLOAD_IPV4_CKSUM) == 0)
+		if ((dpc->cur_rx_m->ol_flags & RTE_MBUF_F_RX_IP_CKSUM_MASK) != RTE_MBUF_F_RX_IP_CKSUM_GOOD)
 			goto dev_ioctl_err;
 		break;
 	case PKT_RX_TCP_CSUM:
-		if ((dev_info[nif].rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_CKSUM) == 0)
+		if ((dpc->cur_rx_m->ol_flags & RTE_MBUF_F_RX_L4_CKSUM_MASK) != RTE_MBUF_F_RX_L4_CKSUM_GOOD)
 			goto dev_ioctl_err;
 		break;
 	case PKT_TX_TCPIP_CSUM_PEEK:

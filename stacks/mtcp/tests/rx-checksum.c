@@ -5,8 +5,10 @@
 
 /* Compile the production DPDK module into this test. Linker section
  * collection removes everything but dpdk_get_rptr, which classifies a
- * received mbuf by its RX checksum flags; the mbuf is crafted, no EAL or
- * NIC is started.
+ * received mbuf by its RX checksum flags, and dpdk_dev_ioctl, whose
+ * PKT_RX_IP_CSUM and PKT_RX_TCP_CSUM tell ip_in.c and tcp_in.c whether to
+ * skip their software checksum; the mbuf is crafted, no EAL or NIC is
+ * started.
  */
 #ifndef MTCP_DPDK_MODULE_SOURCE
 #define MTCP_DPDK_MODULE_SOURCE "../mtcp/dpdk_module.c"
@@ -28,10 +30,11 @@ static const struct {
 };
 #define STATES (sizeof(states) / sizeof(states[0]))
 
+static struct mtcp_thread_context ctxt;
+
 static uint8_t *receive(uint64_t ol_flags, struct rte_mbuf *m, uint8_t *data)
 {
 	static struct dpdk_private_context dpc;
-	struct mtcp_thread_context ctxt;
 	uint16_t len = 0;
 	uint8_t *pktbuf;
 
@@ -57,6 +60,7 @@ int main(void)
 	struct rte_mbuf m;
 	unsigned ip, l4;
 	int accepted = 0, dropped = 0;
+	static int eidx[RTE_MAX_ETHPORTS];
 
 	/* Stock mTCP (f7edb29db dpdk_module.c:623-624) drops a frame whose IP or
 	 * L4 status has the BAD bit set: BAD, and NONE, which DPDK encodes as
@@ -89,6 +93,32 @@ int main(void)
 		       RTE_MBUF_F_RX_RSS_HASH, &m, data) == data);
 	assert(receive(RTE_MBUF_F_RX_IP_CKSUM_GOOD, &m, data) == data);
 	assert(receive(RTE_MBUF_F_RX_RSS_HASH | RTE_MBUF_F_RX_L4_CKSUM_NONE, &m, data) == NULL);
+
+	/* Of the accepted frames, only a GOOD field skips mTCP's software
+	 * check, though the port advertises both offloads, as mlx5 does: an
+	 * UNKNOWN one is verified in software (ip_in.c, tcp_in.c). */
+	CONFIG.nif_to_eidx = eidx;
+	dev_info[0].rx_offload_capa = RTE_ETH_RX_OFFLOAD_CHECKSUM;
+	for (ip = 0; ip < STATES; ip++) {
+		for (l4 = 0; l4 < STATES; l4++) {
+			int ip_hw, l4_hw;
+
+			if (states[ip].bad_bit || states[l4].bad_bit)
+				continue;
+			assert(receive(states[ip].ip | states[l4].l4 | RTE_MBUF_F_RX_RSS_HASH,
+				       &m, data) == data);
+			ip_hw = dpdk_dev_ioctl(&ctxt, 0, PKT_RX_IP_CSUM, data + 14) == 0;
+			l4_hw = dpdk_dev_ioctl(&ctxt, 0, PKT_RX_TCP_CSUM, NULL) == 0;
+			if (ip_hw != (states[ip].ip == RTE_MBUF_F_RX_IP_CKSUM_GOOD) ||
+			    l4_hw != (states[l4].l4 == RTE_MBUF_F_RX_L4_CKSUM_GOOD)) {
+				fprintf(stderr, "IP %s, L4 %s: IP checksum %s, L4 checksum %s\n",
+					states[ip].name, states[l4].name,
+					ip_hw ? "skipped" : "verified in software",
+					l4_hw ? "skipped" : "verified in software");
+				return 1;
+			}
+		}
+	}
 
 	printf("rx-checksum: %d accepted, %d dropped of %zu flag states\n",
 	       accepted, dropped, STATES * STATES);
