@@ -1143,19 +1143,19 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
                 assert_eq!(ntcp_mux_close(fd), 0);
             }
             // An abort only asks for one (Network::abort, ntcp-native
-            // lib.rs:2406-2417). The next drive carries it out, Closed with
-            // its reset pending (Connection::abort), and polls the reset out
-            // (connection.rs:14073-14077); the connection's send ring,
-            // chunks and ledgers return only when ntcp releases it, once the
-            // shim drained its Closed event, a drive later (driver.rs:
-            // 3038-3047; Endpoint::release, refresh_walk, reclaim,
-            // recycle_connection: endpoint.rs:4678-4684, 4219-4258). An
-            // owner answers a snapshot from a drive at most every
-            // SNAPSHOT_POLL_NS: once owner 1 sat that long unscheduled, the
-            // first answer may come from the drive that carried the aborts
-            // out, and a reset the backend refused (WouldBlock) waits for a
-            // later one. So owner 1 drives, asking again, until its reserve,
-            // whatever it was, published downward since.
+            // lib.rs:2518-2533). The next drive carries it out first
+            // (maintain_connections, driver.rs:1156, 4048): Connection::abort
+            // ends the connection Aborted with its reset pending, which marks
+            // its send queue for purging (connection.rs:5666-5668), and
+            // Endpoint::abort's refresh frees the queued and unacknowledged
+            // bytes' chunks, the send ring and the ledgers and returns their
+            // charge there (refresh_walk, endpoint.rs:3847-3853; ntcp
+            // 8a180d19), not when ntcp releases the connection. An owner
+            // answers a snapshot after a drive (Owner::drive), so the first
+            // answer after the closes shows the fall, unless ntcp put an
+            // abort off behind an output reservation (driver.rs:3989-3991).
+            // So owner 1 drives, asking again, until its reserve, whatever it
+            // was, published downward since.
             let peak = counter(&held, "buffer_bytes");
             let (start, mut look) = (Instant::now(), 0);
             let left = loop {
