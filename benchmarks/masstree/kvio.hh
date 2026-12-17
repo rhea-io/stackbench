@@ -68,7 +68,10 @@ struct kvout {
 
 #if defined(SOCKET_MUX_USE_COMPLETION)
 kvout* new_kvout(int fd, int buflen, struct mux_ring* ring = NULL, int ring_offset = 0);
+// The submission queue is full: submits its entries to make room. Exits if that fails.
+void make_sq_room(struct mux_ring* ring, int fd);
 #else
+#line 67
 kvout* new_kvout(int fd, int buflen);
 #endif
 

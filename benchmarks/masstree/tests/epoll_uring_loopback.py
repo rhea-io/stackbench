@@ -1,19 +1,23 @@
 """mtd's epoll_uring completion paths on loopback, each case against a fresh one-owner mtd:
 
-    epoll_uring_loopback.py MTD SNDBUF_PRELOAD REALLOC_PRELOAD [CASE...]
+    epoll_uring_loopback.py MTD SNDBUF_PRELOAD REALLOC_PRELOAD RING_PRELOAD [CASE...]
 
 split: requests that arrive split across receives, one of them across mtd's 20 KiB input buffer,
 are answered. short-send: a response larger than the connection's send buffer (SO_SNDBUF set by
 SNDBUF_PRELOAD, the client's window closed) completes as a short send; the rest must follow.
 churn: more connections over time than mtd's fixed-file slots (8192), at most WINDOW open at once,
 are each answered. big-answer: answers past mtd's 20 KiB output buffer, one alone and several
-pipelined behind a send in flight, arrive intact: the buffer grows while a send reads it. In every
+pipelined behind a send in flight, arrive intact: the buffer grows while a send reads it. sq-full:
+more receives and sends prepared in one loop iteration than the submission queue holds (shrunk to
+SQ_ENTRIES by RING_PRELOAD) are all served. sq-full-1024: the same at mtd's own 1024 entries, from
+short sends to SQ_FULL_CONNECTIONS connections whose windows all open at once. In every
 case mtd runs with REALLOC_PRELOAD (each realloc moves and junk-fills the old block) and jemalloc's
 junk filling (MALLOC_CONF), so a send from freed memory delivers junk. Every case ends with SIGINT
 and mtd's exit status 0. Standard library only; exits 0 only when every case passed.
 """
 import os
 from pathlib import Path
+import resource
 import signal
 import socket
 import struct
@@ -29,6 +33,9 @@ ANSWER_TIMEOUT = 5
 # mtd's fixed-file slots per owner (mtd.cc FIXED_FILES), and the churn's connections past them.
 FIXED_FILES = 8192
 CHURN, WINDOW = FIXED_FILES + 808, 64
+# sq-full's submission queue and connections; sq-full-1024's connections, past mtd's 1024 entries.
+SQ_ENTRIES, SQ_SHRUNK_CONNECTIONS = 16, 64
+SQ_FULL_CONNECTIONS = 1600
 
 
 def pack(value):
@@ -122,6 +129,8 @@ class Connection:
                     chunk = self.sock.recv(1 << 20)
                 except socket.timeout:
                     raise Failure(f"{what}: no answer in {ANSWER_TIMEOUT} s ({len(self.buffer)} bytes of it)")
+                except OSError as error:
+                    raise Failure(f"{what}: {error}")
                 if not chunk:
                     raise Failure(f"{what}: mtd closed the connection")
                 self.buffer += chunk
@@ -170,7 +179,7 @@ def value(n, seed):
     return (seed * (n // len(seed) + 1))[:n]
 
 
-def split(port):
+def split(port, server):
     c = Connection(port)
     c.replace(b"split-small", b"one value", chunks=2, gap=0.2)
     c.get(b"split-small", b"one value")
@@ -182,7 +191,7 @@ def split(port):
     c.close()
 
 
-def short_send(port):
+def short_send(port, server):
     # The client's window closed while it sleeps: the 15000-byte answer outgrows mtd's send buffer.
     c = Connection(port, rcvbuf=1024)
     payload = value(15000, b"short-send:")
@@ -192,7 +201,7 @@ def short_send(port):
     c.close()
 
 
-def big_answer(port):
+def big_answer(port, server):
     c = Connection(port)
     # Below 65536: masstree's values have 16-bit lengths (kvrow.hh row_type).
     for n in (30000, 60000):
@@ -211,7 +220,7 @@ def big_answer(port):
     c.close()
 
 
-def churn(port):
+def churn(port, server):
     open_, started = [], time.monotonic()
     for k in range(CHURN):
         try:
@@ -229,8 +238,64 @@ def churn(port):
     print(f"churn: {CHURN} connections in {time.monotonic() - started:.1f} s")
 
 
-CASES = {"split": (split, False), "short-send": (short_send, True), "churn": (churn, False),
-         "big-answer": (big_answer, False)}
+def stopped(server, during):
+    # mtd sleeps through during(): what it does meanwhile arrives at its next epoll_wait at once.
+    server.send_signal(signal.SIGSTOP)
+    try:
+        during()
+    finally:
+        server.send_signal(signal.SIGCONT)
+
+
+def sq_full(port, server):
+    payload = b"sq-full"
+    Connection(port).replace(b"sq-full", payload)
+    conns = [Connection(port) for _ in range(SQ_SHRUNK_CONNECTIONS)]
+    requests = [c.request(GET, b"sq-full") for c in conns]
+
+    def send_all():
+        # One receive per connection, then one send each: SQ_SHRUNK_CONNECTIONS of each between submits.
+        for c, (_, data) in zip(conns, requests):
+            c.sock.sendall(data)
+    stopped(server, send_all)
+    for k, (c, (seq, _)) in enumerate(zip(conns, requests)):
+        if c.answer(seq, GET, f"GET on connection {k} of {len(conns)}") != [payload]:
+            raise Failure(f"GET on connection {k} of {len(conns)}: not the value")
+        c.close()
+
+
+def sq_full_1024(port, server):
+    # Short sends wait for the clients' windows (SO_SNDBUF 4096, SO_RCVBUF 1024); opened at once,
+    # each completion's resubmit and each new request's receive land between the same two submits.
+    payload = value(15000, b"sq-full-1024:")
+    Connection(port).replace(b"sq-full-1024", payload)
+    conns = [Connection(port, rcvbuf=1024) for _ in range(SQ_FULL_CONNECTIONS)]
+    first = [c.request(GET, b"sq-full-1024") for c in conns]
+    for c, (_, data) in zip(conns, first):
+        c.sock.sendall(data)
+    time.sleep(1)
+    second = [c.request(GET, b"sq-full-1024") for c in conns]
+
+    def open_windows():
+        for k, (c, (_, data)) in enumerate(zip(conns, second)):
+            try:
+                c.buffer += c.sock.recv(1 << 20, socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                raise Failure(f"connection {k}: nothing of its first answer arrived")
+            c.sock.sendall(data)
+    stopped(server, open_windows)
+    for k, c in enumerate(conns):
+        for seq, _ in (first[k], second[k]):
+            if c.answer(seq, GET, f"GET {seq} on connection {k} of {len(conns)}") != [payload]:
+                raise Failure(f"GET {seq} on connection {k} of {len(conns)}: not the value")
+        c.close()
+
+
+# Each case: its function, whether accepted sockets get SO_SNDBUF 4096, and its submission queue
+# entries (None: mtd's own).
+CASES = {"split": (split, False, None), "short-send": (short_send, True, None), "churn": (churn, False, None),
+         "big-answer": (big_answer, False, None), "sq-full": (sq_full, False, SQ_ENTRIES),
+         "sq-full-1024": (sq_full_1024, True, None)}
 
 
 def free_port():
@@ -239,13 +304,20 @@ def free_port():
         return s.getsockname()[1]
 
 
-def run(mtd, sndbuf_preload, realloc_preload, name, logdir):
-    case, sndbuf = CASES[name]
+def run(mtd, preloads, name, logdir):
+    case, sndbuf, sq_entries = CASES[name]
+    sndbuf_preload, realloc_preload, ring_preload = preloads
     port = free_port()
     # Freed memory filled with junk (jemalloc's opt.junk): a send from it delivers junk.
-    env = dict(os.environ, MALLOC_CONF="junk:true", LD_PRELOAD=realloc_preload)
+    env = dict(os.environ, MALLOC_CONF="junk:true")
+    preload = [realloc_preload]
     if sndbuf:
-        env.update(LD_PRELOAD=f"{realloc_preload}:{sndbuf_preload}", MTD_TEST_SNDBUF="4096")
+        preload.append(sndbuf_preload)
+        env.update(MTD_TEST_SNDBUF="4096")
+    if sq_entries:
+        preload.append(ring_preload)
+        env.update(MTD_TEST_SQ_ENTRIES=str(sq_entries))
+    env.update(LD_PRELOAD=":".join(preload))
     log = logdir / f"{name}.log"
     with open(log, "wb") as out:
         server = subprocess.Popen([mtd, "--no-log", "--threads=1", f"--port={port}"], stdout=out, stderr=out,
@@ -263,7 +335,7 @@ def run(mtd, sndbuf_preload, realloc_preload, name, logdir):
                 if time.monotonic() > deadline:
                     raise Failure("mtd did not answer a handshake in 60 s")
                 time.sleep(0.1)
-        case(port)
+        case(port, server)
         if server.poll() is not None:
             raise Failure(f"mtd exited with {server.returncode}")
     except Failure as error:
@@ -288,13 +360,17 @@ def run(mtd, sndbuf_preload, realloc_preload, name, logdir):
 
 
 def main(argv):
-    if len(argv) < 4:
+    if len(argv) < 5:
         sys.exit(__doc__)
-    mtd, names = argv[1], argv[4:] or list(CASES)
+    mtd, names = argv[1], argv[5:] or list(CASES)
     # Absolute: mtd runs in the log directory, and ld.so only warns about a preload it can't open.
-    sndbuf_preload, realloc_preload = (str(Path(p).resolve(strict=True)) for p in argv[2:4])
+    preloads = [str(Path(p).resolve(strict=True)) for p in argv[2:5]]
+    # sq-full-1024's connections, both ends in this process and mtd (which inherits the limit).
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft < 4 * SQ_FULL_CONNECTIONS:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(hard, 4 * SQ_FULL_CONNECTIONS), hard))
     with tempfile.TemporaryDirectory() as logdir:
-        results = [run(mtd, sndbuf_preload, realloc_preload, name, Path(logdir)) for name in names]
+        results = [run(mtd, preloads, name, Path(logdir)) for name in names]
     sys.exit(0 if all(results) else 1)
 
 

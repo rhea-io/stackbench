@@ -759,7 +759,10 @@ void conn::issue_recv() {
     }
 
     // printf("[tid %d] [fd %d] issue recv, pos: %d, len: %d\n", gettid(), this->fd, inbufpos_, inbuflen_);
-    int r = mux_submit_recv(ring, ring_offset, inbuf_ + inbuflen_, inbufsz - inbuflen_, 0, &this->opc, 1);
+    int r;
+    while ((r = mux_submit_recv(ring, ring_offset, inbuf_ + inbuflen_, inbufsz - inbuflen_, 0, &this->opc, 1))
+           == -EAGAIN)
+        make_sq_room(ring, fd);
     if (r != 0) {
         mux_worker_guard guard;
         fprintf(stderr, "[fd %d] mux_submit_recv: %s (%d)\n", fd, strerror(-r), -r);

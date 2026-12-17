@@ -102,7 +102,10 @@ int kvflush(kvout* kv) {
         return 0;
     }
     // printf("[tid %d] [fd %d] issue send, sent: %d, len: %d, n: %d\n", gettid(), kv->fd, kv->sent, kv->n - kv->sent, kv->n);
-    int r = mux_submit_send(kv->ring, kv->ring_offset, kv->buf + kv->sent, kv->n - kv->sent, 0, &kv->opc, 1);
+    int r;
+    while ((r = mux_submit_send(kv->ring, kv->ring_offset, kv->buf + kv->sent, kv->n - kv->sent, 0, &kv->opc, 1))
+           == -EAGAIN)
+        make_sq_room(kv->ring, kv->fd);
     if (r != 0) {
         mux_worker_guard guard;
         fprintf(stderr, "[fd %d] mux_submit_send: %s (%d)\n", kv->fd, strerror(-r), -r);
@@ -192,3 +195,15 @@ int kvwrite(kvout* kv, const void* buf, unsigned n) {
     kv->n += n;
     return n;
 }
+
+#if defined(SOCKET_MUX_USE_COMPLETION)
+void make_sq_room(struct mux_ring* ring, int fd) {
+    int r = mux_ring_submit(ring);
+    if (r <= 0) {
+        mux_worker_guard guard;
+        fprintf(stderr, "[fd %d] mux_ring_submit of a full submission queue: %s (%d)\n", fd,
+                r ? strerror(-r) : "nothing submitted", -r);
+        _Exit(EXIT_FAILURE);
+    }
+}
+#endif
