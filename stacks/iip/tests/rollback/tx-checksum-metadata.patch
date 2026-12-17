@@ -1,7 +1,7 @@
 --- a/main.c
 +++ b/main.c
-@@ -350,11 +350,17 @@
- 	return iip_ops_nic_offload_tcp_rx_checksum(m, opaque);
+@@ -427,11 +427,17 @@
+ 	return iip_dpdk_rx_l4_checksum(m, IPPROTO_UDP);
  }
  
 +static inline void iip_dpdk_tx_ipv4_metadata(struct rte_mbuf *m, void *opaque)
@@ -21,7 +21,7 @@
  }
  
  static uint8_t iip_ops_nic_feature_offload_tcp_rx_checksum(void *opaque)
-@@ -378,6 +384,7 @@
+@@ -455,6 +461,7 @@
  
  static void iip_ops_nic_offload_tcp_tx_checksum_mark(void *m, void *opaque __attribute__((unused)))
  {
@@ -29,7 +29,7 @@
  	((struct rte_mbuf *) m)->ol_flags |= RTE_MBUF_F_TX_TCP_CKSUM;
  }
  
-@@ -414,6 +421,7 @@
+@@ -492,6 +499,7 @@
  
  static void iip_ops_nic_offload_udp_tx_checksum_mark(void *m, void *opaque __attribute__((unused)))
  {

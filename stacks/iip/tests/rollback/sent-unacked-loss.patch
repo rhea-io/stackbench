@@ -1,10 +1,9 @@
 --- a/iip/main.c
 +++ b/iip/main.c
-@@ -453,6 +453,22 @@
- 	struct iip_tcp_conn *prev[2];
+@@ -460,6 +460,22 @@
  	struct iip_tcp_conn *next[2];
  };
-+
+ 
 +/* head[2] is sent sequence space, unlike seq_be which includes queued TX.
 + * ACKed entries remain linked until the end of the current RX batch. */
 +static uint8_t __iip_tcp_has_sent_unacked(struct iip_tcp_conn *conn, void *opaque)
@@ -20,13 +19,14 @@
 +	unacked = end - conn->acked_seq;
 +	return unacked != 0 && unacked < 2147483648U;
 +}
- 
++
  struct workspace {
  	struct {
-@@ -2287,8 +2303,8 @@
- 										if (!PB_TCP_PAYLOAD_LEN(p->buf)) {
+ 		struct pb *ip4_rx_fragment[2];
+@@ -2344,8 +2360,8 @@
  											/* 3. window size isn't updated */
- 											if (conn->peer_win == __iip_ntohs(PB_TCP(p->buf)->win_be)) {
+ 											if (conn->peer_win == __iip_ntohs(PB_TCP(p->buf)->win_be)
+ 													|| conn->acked_seq != __iip_ntohl(PB_TCP(p->buf)->ack_seq_be)) {
 -												/* 4. some data is not acked yet */
 -												if (__iip_ntohl(conn->seq_be) != conn->acked_seq) {
 +												/* 4. sent sequence space is not acked yet */
@@ -34,7 +34,7 @@
  													/*
  													 *        conn->acked_seq              conn->seq_be
  													 *                  |                        |
-@@ -2591,7 +2607,7 @@
+@@ -2655,7 +2671,7 @@
  							}
  							if (p->tcp.opt.sack_opt_off) {
  								__iip_enqueue_obj(conn->tcp_sack_rx, p, 0);

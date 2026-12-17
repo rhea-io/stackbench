@@ -37,6 +37,10 @@ static unsigned accepted, acked, closed, tx_data, tx_syn, tx_fin;
 static int cookie;
 static unsigned packet_size = 32, received_bytes;
 static uint8_t received[32];
+/* Payload the application holds instead of consuming, and the receive window
+ * field of the last segment sent. */
+static unsigned hold_payload, held;
+static uint16_t tx_window;
 #ifdef NATIVE_SACK_TEST
 static uint32_t tx_seq[64];
 #endif
@@ -69,6 +73,11 @@ static void test_payload(void *s, void *c, void *m, void *app,
 {
 	uint8_t *data = iip_ops_pkt_get_data(m, opaque);
 	unsigned length = PB_TCP_PAYLOAD_LEN(data) - head - tail;
+	if (hold_payload) {
+		REQUIRE(app == &cookie && length == 3);
+		held++;
+		return;
+	}
 	REQUIRE(app == &cookie && received_bytes + length <= sizeof(received));
 	memcpy(received + received_bytes, PB_TCP_PAYLOAD(data) + head, length);
 	received_bytes += length;
@@ -91,6 +100,7 @@ static void test_flush(void *opaque)
 		void *buf = iip_ops_pkt_get_data(m, opaque);
 		tx_syn += PB_TCP_HDR_HAS_SYN(buf);
 		tx_fin += PB_TCP_HDR_HAS_FIN(buf);
+		tx_window = ntohs(PB_TCP(buf)->win_be);
 		if (PB_TCP_PAYLOAD_LEN(buf)) {
 			REQUIRE(PB_TCP_PAYLOAD_LEN(buf) == packet_size);
 			for (unsigned j = 0; j < packet_size; j++) REQUIRE(PB_TCP_PAYLOAD(buf)[j] == 0xa5);
@@ -179,6 +189,7 @@ static void start(struct fixture *f, uint32_t iss, uint16_t win,
 	memset(f, 0, sizeof(*f));
 	f->available = rte_mempool_avail_count(pktmbuf_pool[0]);
 	accepted = acked = closed = tx_data = tx_syn = tx_fin = received_bytes = 0;
+	hold_payload = held = 0;
 	packet_size = 32;
 	for (unsigned i = 0; i < 64; i++) iip_add_pb(&f->s, &f->p[i]);
 	iip_add_tcp_conn(&f->s, &f->c);
@@ -457,6 +468,32 @@ static void stale_window_case(uint32_t iss, int stale, void *opaque)
 	finish(&f, 2, opaque);
 }
 
+static void held_payload_window_case(uint32_t iss, void *opaque)
+{
+	struct fixture f;
+	start(&f, iss, 65535, 0, 1, opaque);
+	const uint32_t limit = f.c.rx_buf_cnt.limit;
+	REQUIRE(limit == IIP_CONF_TCP_RX_BUF_CNT && limit + 1 <= UINT16_MAX);
+	/* The window counts MSS segments, so 3-byte ones fill the count long
+	 * before the bytes advertised. Past it the window is closed, not the
+	 * 16-bit field of a wrapped (limit - used) * MSS. */
+	hold_payload = 1;
+	for (uint32_t i = 0; i <= limit; i++) {
+		void *rx = payload_packet(101 + 3 * i, iss + 1, "abc", opaque);
+		run(&f, &rx, 1, opaque);
+		REQUIRE(held == i + 1 && f.c.rx_buf_cnt.used == i + 1);
+		REQUIRE(ntohl(f.c.ack_seq_be) == 101 + 3 * (i + 1));
+		uint16_t want = i + 1 < limit ? ((limit - i - 1) * IIP_CONF_TCP_OPT_MSS) >> IIP_CONF_TCP_OPT_WS : 0;
+		if (tx_window != want) {
+			fprintf(stderr, "held %u of %u segments: window field %u, want %u\n", i + 1, limit, tx_window, want);
+			REQUIRE(tx_window == want);
+		}
+	}
+	printf("held %u segments past the %u-segment window: window field %u\n", held, limit, tx_window);
+	iip_tcp_rxbuf_consumed(&f.s, &f.c, (uint16_t)held, opaque);
+	REQUIRE(!f.c.rx_buf_cnt.used && !f.c.head[4][0]);
+	finish(&f, 0, opaque);
+}
 
 #ifndef NATIVE_SACK_TEST
 int main(int argc, char **argv)
@@ -505,6 +542,7 @@ int main(int argc, char **argv)
 	CASE("wrap-batch-sack", batch_case(UINT32_MAX - 15, 1, opaque));
 	CASE("wrap-outstanding-dupack", recovery_case(UINT32_MAX - 15, 0, opaque));
 	CASE("wrap-outstanding-sack", recovery_case(UINT32_MAX - 15, 1, opaque));
+	CASE("held-payload-window", held_payload_window_case(1000, opaque));
 	CASE("syn", control_case(0, 1, opaque));
 	CASE("fin", control_case(1000, 0, opaque));
 	CASE("wrap-fin", control_case(UINT32_MAX - 1, 0, opaque));

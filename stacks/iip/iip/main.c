@@ -640,6 +640,14 @@ static void iip_arp_request(void *_mem,
 	}
 }
 
+/* stackbench: the receive window's free segments, 0 once the application holds
+ * more than the limit: the window counts segments of the MSS, so smaller ones
+ * the peer may send within the advertised bytes can pass the count */
+static uint32_t __iip_tcp_rx_buf_free(const struct iip_tcp_conn *conn)
+{
+	return conn->rx_buf_cnt.used < conn->rx_buf_cnt.limit ? conn->rx_buf_cnt.limit - conn->rx_buf_cnt.used : 0;
+}
+
 /* Allocation-free construction shared by normal TX and close-only control packets. */
 static inline __attribute__((always_inline)) void __iip_tcp_craft(struct workspace *s,
 		struct iip_tcp_conn *conn, struct pb *out_p, void *pkt,
@@ -678,7 +686,7 @@ static inline __attribute__((always_inline)) void __iip_tcp_craft(struct workspa
 		tcph->flags = 0;
 		PB_TCP_HDR_SET_LEN(out_p->buf, __iip_round_up(sizeof(struct iip_tcp_hdr) + (syn ? 4 + 3 + (IIP_CONF_TCP_OPT_SACK_OK ? 2 : 0) : 0) + (sackbuf ? sackbuf[1] : 0) + (IIP_CONF_TCP_TIMESTAMP_ENABLE ? 10 : 0), 4) / 4);
 		PB_TCP_HDR_SET_FLAGS(out_p->buf, (syn ? 0x02U : 0) | (ack ? 0x10U : 0) | (rst ? 0x04U : 0) | (fin ? 0x01U : 0) | tcp_flags);
-		tcph->win_be = __iip_htons((uint16_t) (((conn->rx_buf_cnt.limit - conn->rx_buf_cnt.used) * IIP_CONF_TCP_OPT_MSS) >> IIP_CONF_TCP_OPT_WS));
+		tcph->win_be = __iip_htons((uint16_t) ((__iip_tcp_rx_buf_free(conn) * IIP_CONF_TCP_OPT_MSS) >> IIP_CONF_TCP_OPT_WS));
 		tcph->urg_p_be = 0;
 		tcph->csum_be = 0;
 		{
@@ -1499,7 +1507,7 @@ static uint16_t iip_run(void *_mem, uint8_t mac[], uint32_t ip4_be, void *pkt[],
 											}
 											if (conn->seq_next_expected != SEQ_LE_RAW(_p)) { /* sequence number is different from expected one, but keep in head[4] */
 												conn->do_ack_cnt++;
-												if ((((conn->rx_buf_cnt.limit - conn->rx_buf_cnt.used) * (conn->mss < 536 ? 536 : conn->mss) < SEQ_LE(_p)) /* exceeding advertised window size, so, discard _p */ )
+												if (((__iip_tcp_rx_buf_free(conn) * (conn->mss < 536 ? 536 : conn->mss) < SEQ_LE(_p)) /* exceeding advertised window size, so, discard _p */ )
 														|| (conn->seq_next_expected - SEQ_LE_RAW(_p) < 2147483648U) /* already accepted data */) {
 													IIP_OPS_DEBUG_PRINTF("tcp-in D src-ip %u.%u.%u.%u dst-ip %u.%u.%u.%u src-port %u dst-port %u syn %u ack %u fin %u rst %u seq %u ack %u len %u (window %u diff %u)\n",
 															(PB_IP4(_p->buf)->src_be >>  0) & 0x0ff,
@@ -1515,7 +1523,7 @@ static uint16_t iip_run(void *_mem, uint8_t mac[], uint32_t ip4_be, void *pkt[],
 															PB_TCP_HDR_HAS_SYN(_p->buf), PB_TCP_HDR_HAS_ACK(_p->buf), PB_TCP_HDR_HAS_FIN(_p->buf), PB_TCP_HDR_HAS_RST(_p->buf),
 															__iip_ntohl(PB_TCP(_p->buf)->seq_be), __iip_ntohl(PB_TCP(_p->buf)->ack_seq_be),
 															PB_TCP_PAYLOAD_LEN(_p->buf),
-															(conn->rx_buf_cnt.limit - conn->rx_buf_cnt.used) * IIP_CONF_TCP_OPT_MSS,
+															__iip_tcp_rx_buf_free(conn) * IIP_CONF_TCP_OPT_MSS,
 															__iip_ntohl(PB_TCP(_p->buf)->seq_be) - conn->seq_next_expected);
 													__iip_free_pb(s, _p, opaque);
 													if (conn->head[4][0]) {
