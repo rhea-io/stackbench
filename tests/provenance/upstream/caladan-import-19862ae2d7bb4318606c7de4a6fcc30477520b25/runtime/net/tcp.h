@@ -1,0 +1,2 @@
+#define TCP_MIN_MSS		88
+#define TCP_DEFAULT_WIN		0x1FFFF

@@ -674,5 +674,48 @@
     }
    ]
   }
+ },
+ "caladan": {
+  "TCP receive window (TCP_DEFAULT_WIN)": {
+   "text": "User ruling (buf32): a 32 MiB receive window. tcp_scale_window() advertises 0x2000000 at window scale 10; stock's 0x1FFFF is 128 KiB at scale 1. A peer without window scaling still clamps it to 65535 (67e39537).",
+   "cites": [
+    {
+     "file": "stacks/caladan/runtime/net/tcp.h",
+     "regex": "^#define TCP_DEFAULT_WIN\\s+0x2000000 /\\* 32 MiB, window scale 10 \\*/$"
+    },
+    {
+     "file": "stacks/caladan/runtime/net/tcp.c",
+     "regex": "while \\(maxwin > UINT16_MAX && wscale < 14\\) \\{"
+    }
+   ]
+  },
+  "IOKernel control and dataplane CPUs (iokcores)": {
+   "text": "Harness topology (02d6bf07): iokerneld takes the lowest allowed CPU for its control thread and the next one (noht) or its hyperthread for its dataplane, and in the SPDK table every stack's reactors sit on the low CPUs of the list, so the IOKernel would land on reactor CPUs. The iokcores option names both CPUs; unset, upstream's selection runs unchanged.",
+   "cites": [
+    {
+     "file": "stacks/caladan/iokernel/main.c",
+     "regex": "^\\t\\t\\} else if \\(!strcmp\\(argv\\[i\\], \"iokcores\"\\)\\) \\{$"
+    },
+    {
+     "file": "stacks/caladan/iokernel/sched.c",
+     "regex": "^\\t\\t/\\* iokcores: main\\(\\) checked them against the core list \\*/$"
+    }
+   ]
+  }
+ },
+ "tas": {
+  "flow state buffer length bits (rx_len/tx_len)": {
+   "text": "User ruling (buf32): 32 MiB buffers. The flow state kept rx_len and tx_len in 24 bits, so a 32 MiB (2^25) buffer was stored as 0 and the fast path's position and wrap arithmetic ran outside the buffer (e87b8185). 28 bits hold any length below 2^28; the window scales beside them take 4 bits, which hold RFC 7323's maximum of 14, and the flow state stays 128 bytes.",
+   "cites": [
+    {
+     "file": "stacks/tas/include/tas_memif.h",
+     "regex": "^/\\*\\* Width of flow state rx_len/tx_len: buffers must be shorter than 2\\^28 \\*/$"
+    },
+    {
+     "file": "stacks/tas/include/tas_memif.h",
+     "regex": "^STATIC_ASSERT\\(sizeof\\(struct flextcp_pl_flowst\\) == 128, flowst_size\\);$"
+    }
+   ]
+  }
  }
 }

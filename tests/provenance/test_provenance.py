@@ -19,6 +19,8 @@ RENDER_FIXTURE = ROOT / PROVENANCE / "fixture" / "render_values.csv"
 TSO = "Host NIC TSO/GSO (segmentation before AF_PACKET)"
 # ix's T04: the persist timer re-armed in RTO_UNITS, as upstream 550bf28 (2899d266), unlike the import's 10 ms.
 PERSIST = "persist backoff units"
+# Caladan's iokerneld CPUs, named by iokcores (02d6bf07) where the import takes the lowest two allowed CPUs.
+IOKCORES = "IOKernel control and dataplane CPUs (iokcores)"
 
 
 class Copy:
@@ -134,6 +136,58 @@ class GateTest(unittest.TestCase):
                                          "tcp_persist_backoff[pcb->persist_backoff - 1] * 10 * ONE_MS;"))
             self.assertFails(self.copy.failures(), f"ix/{PERSIST}", *needles)
             path.write_text(text)
+
+    def test_the_caladan_tas_and_vpp_rows(self):
+        by = {(r["stack"], r["setting"]): r for r in self.rows}
+
+        def values(stack, setting):
+            r = by[(stack, setting)]
+            return r["our_value"], r["stock_value"], r["differs"], bool(r["justification"])
+
+        self.assertEqual(values("caladan", "TCP receive window (TCP_DEFAULT_WIN)"), ("0x2000000", "0x1FFFF", True, True))
+        self.assertEqual(values("tas", "flow state buffer length bits (rx_len/tx_len)"), ("28", "24", True, True))
+        iok = by[("caladan", IOKCORES)]
+        self.assertTrue(iok["our_value"].startswith("named by iokcores CTRL:DP"))
+        self.assertEqual((iok["differs"], iok["chosen_or_inherited"], iok["stock_value"]),
+                         (True, "chosen", "the lowest allowed CPU; its dataplane the next allowed CPU (noht) or its "
+                                          "hyperthread"))
+        self.assertTrue(iok["justification"])
+        # The harness passes none of these: each is the stack's default, as the import's.
+        for stack, setting, value in (("caladan", "MTU (runtime.config host_mtu)", "1500"),
+                                      ("tas", "MTU (tas-dp --mtu)", "1500"),
+                                      ("tas", "flow receive buffer (--tcp-rxbuf-len)", "1024 * 1024"),
+                                      ("vpp", "TCP MTU (startup.conf tcp { mtu })", "1500"),
+                                      ("vpp", "buffers per NUMA node (buffers { buffers-per-numa })", "16384"),
+                                      ("vpp", "VCL receive fifo (rx-fifo-size)", "1048576")):
+            self.assertEqual(values(stack, setting), (value, value, False, False), setting)
+            self.assertEqual(by[(stack, setting)]["chosen_or_inherited"], "inherited", setting)
+
+    def test_the_caladan_and_tas_buffer_code_back_to_the_import_fails(self):
+        for name, old, new, setting in (
+                ("stacks/caladan/runtime/net/tcp.h", "0x2000000 /* 32 MiB, window scale 10 */", "0x1FFFF",
+                 "caladan/TCP receive window (TCP_DEFAULT_WIN)"),
+                ("stacks/tas/include/tas_memif.h", "#define FLEXNIC_PL_FLOWST_LEN_BITS 28",
+                 "#define FLEXNIC_PL_FLOWST_LEN_BITS 24", "tas/flow state buffer length bits (rx_len/tx_len)")):
+            path = self.copy.root / name
+            text = path.read_text()
+            self.assertEqual(text.count(old), 1)
+            path.write_text(text.replace(old, new))
+            self.assertFails(self.copy.failures(), setting)
+            path.write_text(text)
+
+    def test_iokcores_dropped_from_iokerneld_fails(self):
+        path = self.copy.root / "stacks/caladan/iokernel/sched.c"
+        text = path.read_text()
+        self.assertEqual(text.count("\t\tsched_ctrl_core = cfg.ctrl_core;\n"), 1)
+        path.write_text(text.replace("\t\tsched_ctrl_core = cfg.ctrl_core;\n", ""))
+        self.assertFails(self.copy.failures(), f"caladan/{IOKCORES}", "matches 0 times")
+
+    def test_the_harness_passing_a_caladan_mtu_fails_its_absent_reader(self):
+        path = self.copy.root / "tests/stacks/native.py"
+        text = path.read_text()
+        self.assertEqual(text.count('"runtime_priority lc\\nlog_level 5\\n'), 1)
+        path.write_text(text.replace('"runtime_priority lc\\nlog_level 5\\n', '"runtime_priority lc\\nhost_mtu 9000\\n'))
+        self.assertFails(self.copy.failures(), "caladan/MTU (runtime.config host_mtu)", "is set at")
 
     def test_a_justification_on_a_setting_that_no_longer_differs_fails(self):
         # TCP_MAXRTX back to the import's 14.
@@ -312,6 +366,25 @@ class RenderTest(RheaCase):
                          ("masstree-R1: 1500; spdk-4c-9k: 9000", "computed from the render: spdk-4c-9k"))
         self.assertIn("masstree-R1 (plan fixture-masstree-R1-seastar, rhea fixture): not passed; default "
                       "stacks/seastar/include/seastar/net/net.hh:", mtu["our_source"])
+        # The SPDK-12 render: MTU 9000 on caladan, tas and vpp, vpp's 65,536 buffers per NUMA node (c365), and
+        # caladan's iokerneld on named CPUs (justified).
+        for stack, setting, value in (("caladan", "MTU (runtime.config host_mtu)", "9000"),
+                                      ("tas", "MTU (tas-dp --mtu)", "9000"),
+                                      ("vpp", "TCP MTU (startup.conf tcp { mtu })", "9000"),
+                                      ("vpp", "buffers per NUMA node (buffers { buffers-per-numa })", "65536")):
+            row = by[(stack, setting)]
+            self.assertEqual((row["our_value"], row["differs"], row["expected_failure_card"]), (value, True, "c365"))
+        iok = by[("caladan", IOKCORES)]
+        self.assertEqual((iok["our_value"], iok["differs"], iok["expected_failure_card"]), ("17:19", True, ""))
+        self.assertTrue(iok["justification"])
+
+    def test_a_render_without_iokcores_reads_our_iokerneld(self):
+        self.set_value("caladan", "iokcores", "")
+        rows, failures, _, _ = generate.generate(self.copy.root, rhea=self.csv, render=self.render)
+        self.assertEqual(failures, [])
+        iok = next(r for r in rows if (r["stack"], r["setting"]) == ("caladan", IOKCORES))
+        self.assertTrue(iok["our_value"].startswith("named by iokcores CTRL:DP"))
+        self.assertIn("not passed; default stacks/caladan/iokernel/sched.c:", iok["our_source"])
 
     def test_rhea_without_its_render_fails(self):
         self.render.unlink()

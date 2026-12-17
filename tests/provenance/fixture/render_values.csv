@@ -65,3 +65,8 @@ spdk-4c-9k,iip,server,--iova-mode,pa,fixture,fixture-spdk-4c-9k-iip
 spdk-4c-9k,iip,server,-e,0,fixture,fixture-spdk-4c-9k-iip
 spdk-4c-9k,ntcp,server,mtu,9000,fixture,fixture-spdk-4c-9k-ntcp
 spdk-4c-9k,ntcp,server,max_connections,1024,fixture,fixture-spdk-4c-9k-ntcp
+spdk-12,caladan,server,host_mtu,9000,fixture,fixture-spdk-12-caladan
+spdk-12,caladan,server,iokcores,17:19,fixture,fixture-spdk-12-caladan
+spdk-12,tas,server,--mtu,9000,fixture,fixture-spdk-12-tas
+spdk-12,vpp,server,tcp { mtu },9000,fixture,fixture-spdk-12-vpp
+spdk-12,vpp,server,buffers { buffers-per-numa },65536,fixture,fixture-spdk-12-vpp

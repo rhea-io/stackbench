@@ -102,6 +102,30 @@
   "mode": "render"
  },
  {
+  "stack": "caladan",
+  "setting": "MTU (runtime.config host_mtu)",
+  "card": "c365",
+  "mode": "render"
+ },
+ {
+  "stack": "tas",
+  "setting": "MTU (tas-dp --mtu)",
+  "card": "c365",
+  "mode": "render"
+ },
+ {
+  "stack": "vpp",
+  "setting": "TCP MTU (startup.conf tcp { mtu })",
+  "card": "c365",
+  "mode": "render"
+ },
+ {
+  "stack": "vpp",
+  "setting": "buffers per NUMA node (buffers { buffers-per-numa })",
+  "card": "c365",
+  "mode": "render"
+ },
+ {
   "kind": "intent",
   "stack": "*",
   "side": "server",

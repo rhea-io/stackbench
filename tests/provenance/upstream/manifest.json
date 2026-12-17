@@ -1,4 +1,34 @@
 {
+ "caladan-import-19862ae2d7bb4318606c7de4a6fcc30477520b25/inc/net/ethernet.h": {
+  "lines": [
+   [
+    19,
+    20
+   ]
+  ],
+  "sha256": "ebefe0fccd027bf8732e946aedc00d7f4c6048ea51835465f22fccbf3e040b24",
+  "upstream_sha256": "17b4daf75e1e48367c1955f5fc340139ed4f3b49426ac5574987a266f8fd6b00"
+ },
+ "caladan-import-19862ae2d7bb4318606c7de4a6fcc30477520b25/iokernel/sched.c": {
+  "lines": [
+   [
+    1017,
+    1029
+   ]
+  ],
+  "sha256": "9324dfbf2b26f5ba7363db501cf178e520cff2795d331ce4a8ba04c385dd0afe",
+  "upstream_sha256": "f5fbaa6afaaab4cb9654ff868fa16e663f0ed7999736a5bdd44da797709af36c"
+ },
+ "caladan-import-19862ae2d7bb4318606c7de4a6fcc30477520b25/runtime/net/tcp.h": {
+  "lines": [
+   [
+    19,
+    20
+   ]
+  ],
+  "sha256": "8529a7524a922f88a4c01654967e4c18279928ca6de49501822670d0a6910dab",
+  "upstream_sha256": "6d4f6e2550041d43cc90a7927efe10f7afa3d06bbdabcddc9128e456d049331c"
+ },
  "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/pkg/sentry/socket/netstack/netstack.go": {
   "lines": [
    [
@@ -314,5 +344,59 @@
   ],
   "sha256": "fce4c6f93863612471eb6e9c2e0bd8d4f34f459dbecdb7fc9b7977b34db87ca6",
   "upstream_sha256": "9e3f4fec59b0248041c4c53bd4ad928dd9c4636dec5a47752d6c5f3460ea1b7e"
+ },
+ "tas-import-9a920dc535166fc06d5c75a265409d7ae9a02755/include/tas_memif.h": {
+  "lines": [
+   [
+    243,
+    248
+   ]
+  ],
+  "sha256": "788b815c0cc63ccd7a84322341a41aa902aa4f2001dd4f29865526bda88a8559",
+  "upstream_sha256": "cde3eeecfcb6b5cc0d732264b59500903401c74d6fbedf3650b639d2e65d539b"
+ },
+ "tas-import-9a920dc535166fc06d5c75a265409d7ae9a02755/tas/config.c": {
+  "lines": [
+   [
+    606,
+    606
+   ],
+   [
+    613,
+    616
+   ]
+  ],
+  "sha256": "eeea7ed3e75c72058237666ee1cda2293b601c84011ad290e89f3e46dd74edaa",
+  "upstream_sha256": "b883d3f89953929d339649e223272c40aff055c8907a30880cd1b2a649866410"
+ },
+ "vpp-import-e9d4cc1b1a7430f94d0c8a00b07f98e6a1f259b9/src/vcl/vcl_cfg.c": {
+  "lines": [
+   [
+    40,
+    41
+   ]
+  ],
+  "sha256": "1b0e986c988a24057c67cb181d36bd37cc11cb37e49302b68e26e2192438994b",
+  "upstream_sha256": "ee3fae3b3b3d20ea93a90990b096fc8c388966fa9353dd8c41c143de6e4ce24b"
+ },
+ "vpp-import-e9d4cc1b1a7430f94d0c8a00b07f98e6a1f259b9/src/vlib/buffer.c": {
+  "lines": [
+   [
+    52,
+    53
+   ]
+  ],
+  "sha256": "7520065f4f115aad9208346e597c3f9d1725eeef857c21fe68328452cfc55a74",
+  "upstream_sha256": "0369bf057694fb9454f011d49c0d18406f9890ac5a3842cc0f13367dfa4fcf39"
+ },
+ "vpp-import-e9d4cc1b1a7430f94d0c8a00b07f98e6a1f259b9/src/vnet/tcp/tcp.c": {
+  "lines": [
+   [
+    1638,
+    1638
+   ]
+  ],
+  "sha256": "78f0b91c0c84451ca8721c19332aab307f03fd55d1f011b62e935a4e3fa0b704",
+  "upstream_sha256": "d1de406e599abc33e876ddfbc440b7251801013fcc796e81919452a429452882"
  }
 }

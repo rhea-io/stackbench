@@ -1,0 +1,79 @@
+{
+ "stack": "caladan",
+ "vendored": [
+  "stacks/caladan/"
+ ],
+ "rows": [
+  {
+   "setting": "TCP receive window (TCP_DEFAULT_WIN)",
+   "category": "S",
+   "our": {
+    "file": "stacks/caladan/runtime/net/tcp.h",
+    "regex": "^#define TCP_DEFAULT_WIN\\s+(0x[0-9A-Fa-f]+)"
+   },
+   "stock": {
+    "excerpt": "caladan-import-19862ae2d7bb4318606c7de4a6fcc30477520b25/runtime/net/tcp.h",
+    "regex": "^#define TCP_DEFAULT_WIN\\s+(0x[0-9A-Fa-f]+)"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "MTU (runtime.config host_mtu)",
+   "category": "S",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "absent": "host_mtu",
+    "default": {
+     "file": "stacks/caladan/inc/net/ethernet.h",
+     "regex": "^#define ETH_DEFAULT_MTU\\s+(\\d+)$"
+    }
+   },
+   "stock": {
+    "excerpt": "caladan-import-19862ae2d7bb4318606c7de4a6fcc30477520b25/inc/net/ethernet.h",
+    "regex": "^#define ETH_DEFAULT_MTU\\s+(\\d+)$"
+   },
+   "observation": "no runtime observation",
+   "render": {
+    "role": "server",
+    "key": "host_mtu",
+    "default": {
+     "file": "stacks/caladan/inc/net/ethernet.h",
+     "regex": "^#define ETH_DEFAULT_MTU\\s+(\\d+)$"
+    }
+   }
+  },
+  {
+   "setting": "IOKernel control and dataplane CPUs (iokcores)",
+   "category": "H",
+   "our": {
+    "file": "stacks/caladan/iokernel/sched.c",
+    "regex": "^\\t\\tsched_ctrl_core = (cfg\\.ctrl_core);$",
+    "map": {
+     "cfg.ctrl_core": "named by iokcores CTRL:DP; without it the lowest allowed CPU; its dataplane the next allowed CPU (noht) or its hyperthread, as stock"
+    }
+   },
+   "stock": {
+    "excerpt": "caladan-import-19862ae2d7bb4318606c7de4a6fcc30477520b25/iokernel/sched.c",
+    "regex": "^\\tsched_ctrl_core = (bitmap_find_next_set\\(sched_allowed_cores, NCPU, 0\\));$",
+    "map": {
+     "bitmap_find_next_set(sched_allowed_cores, NCPU, 0)": "the lowest allowed CPU; its dataplane the next allowed CPU (noht) or its hyperthread"
+    }
+   },
+   "observation": {
+    "key": "iokerneld log 'sched: dataplane on %d, control on %d'",
+    "checked": "unchecked"
+   },
+   "render": {
+    "role": "server",
+    "key": "iokcores",
+    "default": {
+     "file": "stacks/caladan/iokernel/sched.c",
+     "regex": "^\\t\\tsched_ctrl_core = (cfg\\.ctrl_core);$",
+     "map": {
+      "cfg.ctrl_core": "named by iokcores CTRL:DP; without it the lowest allowed CPU; its dataplane the next allowed CPU (noht) or its hyperthread, as stock"
+     }
+    }
+   }
+  }
+ ]
+}

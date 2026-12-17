@@ -1,0 +1,104 @@
+{
+ "stack": "vpp",
+ "vendored": [
+  "stacks/vpp/"
+ ],
+ "rows": [
+  {
+   "setting": "TCP MTU (startup.conf tcp { mtu })",
+   "category": "S",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "absent": "^VPP_TCP_SHOWN = .*\"mtu\"",
+    "default": {
+     "file": "stacks/vpp/src/vnet/tcp/tcp.c",
+     "regex": "^  tcp_cfg\\.default_mtu = (\\d+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "vpp-import-e9d4cc1b1a7430f94d0c8a00b07f98e6a1f259b9/src/vnet/tcp/tcp.c",
+    "regex": "^  tcp_cfg\\.default_mtu = (\\d+);$"
+   },
+   "observation": "no runtime observation",
+   "render": {
+    "role": "server",
+    "key": "tcp { mtu }",
+    "default": {
+     "file": "stacks/vpp/src/vnet/tcp/tcp.c",
+     "regex": "^  tcp_cfg\\.default_mtu = (\\d+);$"
+    }
+   }
+  },
+  {
+   "setting": "buffers per NUMA node (buffers { buffers-per-numa })",
+   "category": "H",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "absent": "buffers-per-numa",
+    "default": {
+     "file": "stacks/vpp/src/vlib/buffer.c",
+     "regex": "^#define VLIB_BUFFER_DEFAULT_BUFFERS_PER_NUMA (\\d+)$"
+    }
+   },
+   "stock": {
+    "excerpt": "vpp-import-e9d4cc1b1a7430f94d0c8a00b07f98e6a1f259b9/src/vlib/buffer.c",
+    "regex": "^#define VLIB_BUFFER_DEFAULT_BUFFERS_PER_NUMA (\\d+)$"
+   },
+   "observation": "no runtime observation",
+   "render": {
+    "role": "server",
+    "key": "buffers { buffers-per-numa }",
+    "default": {
+     "file": "stacks/vpp/src/vlib/buffer.c",
+     "regex": "^#define VLIB_BUFFER_DEFAULT_BUFFERS_PER_NUMA (\\d+)$"
+    }
+   }
+  },
+  {
+   "setting": "VCL receive fifo (rx-fifo-size)",
+   "category": "S",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "absent": "rx-fifo-size",
+    "default": {
+     "file": "stacks/vpp/src/vcl/vcl_cfg.c",
+     "regex": "^  vcl_cfg->rx_fifo_size = \\((1 << 20)\\);$",
+     "map": {
+      "1 << 20": "1048576"
+     }
+    }
+   },
+   "stock": {
+    "excerpt": "vpp-import-e9d4cc1b1a7430f94d0c8a00b07f98e6a1f259b9/src/vcl/vcl_cfg.c",
+    "regex": "^  vcl_cfg->rx_fifo_size = \\((1 << 20)\\);$",
+    "map": {
+     "1 << 20": "1048576"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "VCL transmit fifo (tx-fifo-size)",
+   "category": "S",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "absent": "tx-fifo-size",
+    "default": {
+     "file": "stacks/vpp/src/vcl/vcl_cfg.c",
+     "regex": "^  vcl_cfg->tx_fifo_size = \\((1 << 20)\\);$",
+     "map": {
+      "1 << 20": "1048576"
+     }
+    }
+   },
+   "stock": {
+    "excerpt": "vpp-import-e9d4cc1b1a7430f94d0c8a00b07f98e6a1f259b9/src/vcl/vcl_cfg.c",
+    "regex": "^  vcl_cfg->tx_fifo_size = \\((1 << 20)\\);$",
+    "map": {
+     "1 << 20": "1048576"
+    }
+   },
+   "observation": "no runtime observation"
+  }
+ ]
+}

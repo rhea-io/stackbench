@@ -1,0 +1,2 @@
+#define ETH_DEFAULT_MTU		1500
+#define ETH_MAX_MTU		9000

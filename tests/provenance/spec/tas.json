@@ -1,0 +1,81 @@
+{
+ "stack": "tas",
+ "vendored": [
+  "stacks/tas/"
+ ],
+ "rows": [
+  {
+   "setting": "MTU (tas-dp --mtu)",
+   "category": "S",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "absent": "--mtu=",
+    "default": {
+     "file": "stacks/tas/tas/config.c",
+     "regex": "^  c->mtu = (\\d+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "tas-import-9a920dc535166fc06d5c75a265409d7ae9a02755/tas/config.c",
+    "regex": "^  c->mtu = (\\d+);$"
+   },
+   "observation": "no runtime observation",
+   "render": {
+    "role": "server",
+    "key": "--mtu",
+    "default": {
+     "file": "stacks/tas/tas/config.c",
+     "regex": "^  c->mtu = (\\d+);$"
+    }
+   }
+  },
+  {
+   "setting": "flow receive buffer (--tcp-rxbuf-len)",
+   "category": "S",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "absent": "--tcp-rxbuf-len",
+    "default": {
+     "file": "stacks/tas/tas/config.c",
+     "regex": "^  c->tcp_rxbuf_len = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "tas-import-9a920dc535166fc06d5c75a265409d7ae9a02755/tas/config.c",
+    "regex": "^  c->tcp_rxbuf_len = (.+);$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "flow transmit buffer (--tcp-txbuf-len)",
+   "category": "S",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "absent": "--tcp-txbuf-len",
+    "default": {
+     "file": "stacks/tas/tas/config.c",
+     "regex": "^  c->tcp_txbuf_len = (.+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "tas-import-9a920dc535166fc06d5c75a265409d7ae9a02755/tas/config.c",
+    "regex": "^  c->tcp_txbuf_len = (.+);$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "flow state buffer length bits (rx_len/tx_len)",
+   "category": "arguable",
+   "category_note": "a storage width: bounds the flow buffer lengths, no wire effect below it",
+   "our": {
+    "file": "stacks/tas/include/tas_memif.h",
+    "regex": "^#define FLEXNIC_PL_FLOWST_LEN_BITS (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "tas-import-9a920dc535166fc06d5c75a265409d7ae9a02755/include/tas_memif.h",
+    "regex": "^  uint32_t rx_len: (\\d+);$"
+   },
+   "observation": "no runtime observation"
+  }
+ ]
+}
