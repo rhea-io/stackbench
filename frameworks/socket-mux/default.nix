@@ -4,6 +4,37 @@
 let
   defaultBuildType = build_type;
 
+  # Each backend's own adapter sources; the other src files are common.
+  adapters = {
+    caladan = [ ./src/caladan.c ./src/caladan_events.h ./src/caladan_status.h ];
+    demikernel = [ ./src/demikernel.c ];
+    epoll_uring = [ ./src/epoll_uring.c ];
+    fstack = [ ./src/fstack.c ];
+    gvisor = [ ./src/gvisor.c ];
+    iip = [ ./src/iip.c ];
+    ix = [ ./src/ix.c ./src/backend_context.c ];
+    linux = [ ./src/linux.c ];
+    lyco = [ ./src/lyco.c ];
+    mtcp = [ ./src/mtcp.c ./src/backend_context.c ];
+    ntcp = [ ./src/ntcp.c ];
+    seastar = [ ./src/seastar.cc ];
+    tas = [ ./src/tas.c ];
+    vpp = [ ./src/vpp.c ];
+  };
+  # A backend's build reads the common files and its own adapter only: an edit
+  # to another backend's adapter, to the tests or to the README moves none of
+  # its consumers.
+  backendSource = backend:
+    let fs = pkgs.lib.fileset; in
+    fs.toSource {
+      root = ./.;
+      fileset = fs.unions ([
+        ./CMakeLists.txt
+        ./cmake
+        (fs.difference ./src (fs.unions (pkgs.lib.concatLists (pkgs.lib.attrValues adapters))))
+      ] ++ adapters.${backend});
+    };
+
   makeSocketMuxLib =
     { profiling ? false
     , tracepoint ? false
@@ -114,7 +145,7 @@ let
         pname = "socket-mux-${backend}";
         version = "0.0.1";
 
-        src = libs.sourceOf ./.;
+        src = backendSource backend;
 
         dontStrip = backend == "ix" || record.debug;
         # Keep DWARF in the static archive; the binaries that link it split it into their own debug output.

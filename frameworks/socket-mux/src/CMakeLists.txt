@@ -1,23 +1,16 @@
 add_library(socket_mux
-    caladan.c
-    gvisor.c
-    ix.c
-    iip.c
-    demikernel.c
-    fstack.c
-    ntcp.c
-    epoll_uring.c
-    linux.c
-    lyco.c
-    mtcp.c
-    backend_context.c
     socket_bench.c
     socket_mux.c
     stack_exec_backend.c
     socket_mux_tp.c
-    tas.c
-    vpp.c
 )
+# The backend's own adapter; Nix's source of a backend holds no other (default.nix).
+if (NOT BACKEND STREQUAL "seastar")
+    target_sources(socket_mux PRIVATE ${BACKEND}.c)
+endif()
+if (BACKEND STREQUAL "ix" OR BACKEND STREQUAL "mtcp")
+    target_sources(socket_mux PRIVATE backend_context.c)
+endif()
 # Linux's flow tracker, on DPDK's hash and mempool.
 if (NOT BACKEND STREQUAL "ntcp")
     target_sources(socket_mux PRIVATE latency_diag.c)
