@@ -15,7 +15,10 @@
  * the harness forces (sim_fail_connect_step, sim_fail_payload_allocs).
  * Case 9 closes listeners: one on CPU 0 with handshakes on several of its
  * flow groups next to CPU 1's, and one with more pending connections than a
- * socket-layer batch has room for. The two CPUs take turns on one thread;
+ * socket-layer batch has room for. Case 10 empties pools tcp_api.c
+ * allocates from, as an empty DPDK pool leaves the caller's pointer as it
+ * was: a listen fails, an accept resets the peer, and a hint pool without
+ * a chunk panics, naming the pool. The two CPUs take turns on one thread;
  * there is no NIC, EAL or real TCP peer, so this is not evidence of
  * behaviour on a NIC.
  */
@@ -23,6 +26,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/wait.h>
 
 #include "../sockets/include/ix_socket.h"
 
@@ -1330,6 +1335,123 @@ static void case_listener_pendings(void)
     pass();
 }
 
+/* @fn, in a child, must die and print @expect. */
+static void expect_panic(void (*fn)(void), const char *expect)
+{
+    char out[4096];
+    size_t got = 0;
+    ssize_t n;
+    int fds[2], status;
+    pid_t pid;
+
+    CHECK(pipe(fds) == 0);
+    pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        close(fds[0]);
+        dup2(fds[1], STDERR_FILENO);
+        fn();
+        fprintf(stderr, "returned without a panic\n");
+        _exit(0);
+    }
+    close(fds[1]);
+    while (got < sizeof(out) - 1 && (n = read(fds[0], out + got, sizeof(out) - 1 - got)) > 0)
+        got += n;
+    out[got] = 0;
+    close(fds[0]);
+    CHECK(waitpid(pid, &status, 0) == pid);
+    if ((WIFEXITED(status) && WEXITSTATUS(status) == 0) || !strstr(out, expect)) {
+        fprintf(stderr, "SIMULATED %s: expected a panic with \"%s\"; the child printed:\n%s",
+                current_case, expect, out);
+        CHECK(0);
+    }
+}
+
+/* Fills CPU 0's chunk of recycled hint ports with the hint pool empty, so
+ * no chunk can take its place. */
+static void recycle_into_empty_pool(void)
+{
+    int room, port;
+
+    on_cpu(0);
+    sim_hint_recycled(0, &room);
+    CHECK(room > 0);
+    while (room-- > 0) {
+        port = take_port(&hint, 0);
+        CHECK(port > 0);
+        if (!room)
+            sim_fail_hint_chunk_allocs(1);
+        release_port(&hint, port);
+    }
+}
+
+static void init_with_empty_pool(void)
+{
+    on_cpu(0);
+    sim_fail_hint_chunk_allocs(1);
+    tcp_api_init_cpu();
+}
+
+static void case_empty_pools(void)
+{
+    static struct sim_peer peers[3];
+    static const int steps[2] = { SIM_CONNECT_API, SIM_CONNECT_ID };
+    struct ip_tuple id = { .src_port = LISTEN_PORT };
+    struct sim_allocs before, after;
+    int ports[3], fd, i;
+    long objects;
+
+    begin("case 10a (bsys_tcp_listen() without an API object fails with RET_FAULT and "
+          "returns its listen PCB)");
+    on_cpu(0);
+    sim_dp_allocs(&before);
+    sim_fail_connect_step(SIM_CONNECT_API);
+    CHECK(bsys_tcp_listen(&id, 4242, 0) == -RET_FAULT);
+    CHECK(!sim_failures_pending());
+    sim_dp_allocs(&after);
+    CHECK(same_allocs(&before, &after));
+    check_released();
+    pass();
+
+    begin("case 10b (a handshake completing without an API object, then without an ID "
+          "tuple: each peer is reset, nothing is queued for accept() or kept, and the next "
+          "handshake is accepted)");
+    peer_ports(0, 40000, 3, 0, ports);
+    fd = listen_on_cpu0(64);
+    objects = sim_socket_allocs();
+    sim_dp_allocs(&before);
+    for (i = 0; i < 2; i++) {
+        sim_peer_init(&peers[i], ports[i]);
+        sim_fail_connect_step(steps[i]);
+        sim_peer_connect(&peers[i], LISTEN_PORT);
+        WAIT(peers[i].got_rst);
+        CHECK(!sim_failures_pending() && is_state(&peers[i], "NONE"));
+        CHECK(sim_socket_allocs() == objects);
+        sim_dp_allocs(&after);
+        CHECK(same_allocs(&before, &after));
+    }
+    sim_peer_init(&peers[2], ports[2]);
+    sim_peer_connect(&peers[2], LISTEN_PORT);
+    /* Established and queued for accept(): an entry and a tuple. */
+    WAIT(sim_socket_allocs() == objects + 2);
+    CHECK(peers[2].established && is_state(&peers[2], "ESTABLISHED"));
+    ix_flush();
+    CHECK(ix_close(fd) == 0);
+    ix_flush();
+    WAIT(peers[2].got_rst);
+    for (i = 0; i < 3; i++)
+        sim_peer_fini(&peers[i]);
+    check_released();
+    pass();
+
+    begin("case 10c (a hint pool without a chunk for recycled ports, at startup or once one "
+          "fills, panics naming the pool)");
+    expect_panic(recycle_into_empty_pool, "tcp_port_hinter_pool_0: no free chunk");
+    expect_panic(init_with_empty_pool, "no free chunk in the new tcp_port_hinter_pool_0");
+    check_released();
+    pass();
+}
+
 static void setup(void)
 {
     struct bsys_arr *arr;
@@ -1408,6 +1530,7 @@ int main(void)
     case_close_while_connecting();
     case_listener_handshakes();
     case_listener_pendings();
+    case_empty_pools();
     printf("SIMULATED: all IX outbound port cases passed\n");
     return 0;
 }

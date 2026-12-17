@@ -141,9 +141,11 @@ static struct arp_entry *arp_lookup(struct ip_addr *addr, bool create_okay)
 			return e;
 		}
 
-		rte_mempool_get(arp_mempool, (void**) &e);
-		if (unlikely(!e))
+		/* DPDK leaves e untouched when the pool is empty. */
+		if (unlikely(rte_mempool_get(arp_mempool, (void**) &e))) {
+			spin_unlock(&arp_lock);
 			return NULL;
+		}
 
 		e->addr.addr = addr->addr;
 		e->flags = 0;
@@ -406,8 +408,8 @@ int arp_insert(struct ip_addr *addr, struct eth_addr *mac)
 	e = arp_lookup(addr, false);
 	if (!e) {
 		h = &arp_tbl[arp_ip_to_idx(addr)];
-		rte_mempool_get(arp_mempool, (void**) &e);
-		if (unlikely(!e))
+		/* DPDK leaves e untouched when the pool is empty. */
+		if (unlikely(rte_mempool_get(arp_mempool, (void**) &e)))
 			return -ENOMEM;
 		e->addr.addr = addr->addr;
 		e->flags = ARP_FLAG_VALID | ARP_FLAG_STATIC;
@@ -474,8 +476,8 @@ int arp_add_pending_pkt(struct ip_addr *dst_addr, struct eth_fg *fg, struct rte_
 	log_debug("apr: add pending packet: %lx\n", *dst_addr);
 
 	spin_lock(&pending_pkt_lock);
-	rte_mempool_get(pending_pkt_mempool, (void*) &pkt);
-	if (unlikely(!pkt)) {
+	/* DPDK leaves pkt untouched when the pool is empty. */
+	if (unlikely(rte_mempool_get(pending_pkt_mempool, (void*) &pkt))) {
 		spin_unlock(&pending_pkt_lock);
 		log_warn("unable to allocate packet from pending_pkt_mempool\n");
 		return -ENOMEM;

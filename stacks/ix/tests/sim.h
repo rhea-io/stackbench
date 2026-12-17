@@ -174,10 +174,14 @@ enum sim_connect_step {
     SIM_CONNECT_BIND,    /* tcp_bind() */
     SIM_CONNECT_STEPS
 };
-/* Fail @step the next time a connect reaches it. */
+/* Fail @step the next time a connect reaches it. SIM_CONNECT_ID and
+ * SIM_CONNECT_API empty the ID and API pools for their next allocation,
+ * whoever makes it (bsys_tcp_listen(), on_accept() too). */
 void sim_fail_connect_step(int step);
-/* Failures armed by sim_fail_connect_step() or sim_fail_payload_allocs()
- * that nothing has met yet. */
+/* Empty the hint pools for the next @n chunk allocations. */
+void sim_fail_hint_chunk_allocs(int n);
+/* Failures armed by sim_fail_connect_step(), sim_fail_payload_allocs() or
+ * sim_fail_hint_chunk_allocs() that nothing has met yet. */
 int sim_failures_pending(void);
 
 /* RSS hashes tcp_api.c computed so far. */

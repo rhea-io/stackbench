@@ -38,8 +38,9 @@ let
       # CPU id IX accepts, aborting on one beyond them. A second binary from the same objects checks
       # outbound source ports with two simulated IX CPUs, also their release
       # by TIME_WAIT expiry and the LAST_ACK limit, closes before a connect
-      # returns, each failure exit of a connect (forced by the harness), and
-      # listener closes across both CPUs' flow groups. A third binary runs
+      # returns, each failure exit of a connect (forced by the harness),
+      # listener closes across both CPUs' flow groups, and a listen, an
+      # accept and the port-hint chunks on an empty pool. A third binary runs
       # dp/core/ethqueue.c's receive loop against a NIC that always has a
       # full burst ready (open-loop overload) and checks that every frame is
       # queued, processed or freed once the software RX queue is full. A

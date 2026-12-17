@@ -194,7 +194,11 @@ static inline void recycle_port_hint(int port) {
 
 		recycle_chunk->index = 0;
 		rte_ring_enqueue(percpu_get(tcp_port_hinter_ring), recycle_chunk);
-		rte_mempool_get(percpu_get(tcp_port_hinter_pool), (void**) percpu_get_addr(_recycle_chunk));
+		/* DPDK leaves _recycle_chunk untouched when the pool is empty.
+		 * Its 8191 chunks hold every port many times over, so an empty
+		 * pool is a bug, and no chunk is left to recycle into. */
+		if (unlikely(rte_mempool_get(percpu_get(tcp_port_hinter_pool), (void**) percpu_get_addr(_recycle_chunk))))
+			panic("tcp_port_hinter_pool_%d: no free chunk to recycle hint ports into\n", percpu_get(cpu_id));
 		recycle_chunk = percpu_get(_recycle_chunk);
 		recycle_chunk->index = 0;
 	}
@@ -734,13 +738,13 @@ long bsys_tcp_listen(struct ip_tuple* ip, unsigned long cookie, int local) {
 	if (unlikely(!lpcb))
 		return -RET_FAULT;
 
-	rte_mempool_get(pcb_mempool, (void **) &api);
-	api->allocated = 1;
-	log_debug("allocate pcb_api: %p\n", api);
-	if (unlikely(!api)) {
+	/* DPDK leaves api untouched when the pool is empty: test the return. */
+	if (unlikely(rte_mempool_get(pcb_mempool, (void **) &api))) {
 		memp_free(MEMP_TCP_PCB_LISTEN, lpcb);
 		return -RET_FAULT;
 	}
+	api->allocated = 1;
+	log_debug("allocate pcb_api: %p\n", api);
 
 	percpu_get(syscall_cookie) = cookie;
 
@@ -948,13 +952,13 @@ static err_t on_accept(struct eth_fg *cur_fg, void *arg, struct tcp_pcb *pcb, er
 
 	listen_api = arg;
 
-	rte_mempool_get(pcb_mempool, (void **)&api);
+	/* DPDK leaves api and id untouched when a pool is empty: test the
+	 * returns. ERR_MEM makes tcp_process() abort the connection. */
+	if (unlikely(rte_mempool_get(pcb_mempool, (void **)&api)))
+		return ERR_MEM;
 	api->allocated = 1;
 	log_debug("allocate pcb_api: %p\n", api);
-	if (unlikely(!api))
-		return ERR_MEM;
-	rte_mempool_get(id_mempool, (void **)&id);
-	if (unlikely(!id)) {
+	if (unlikely(rte_mempool_get(id_mempool, (void **)&id))) {
 		if (api->allocated == 0) {
 			log_err("detect double free of tcpapi_pcb %p on on_accept!\n", api);
 			raise(SIGABRT);
@@ -1460,7 +1464,8 @@ int tcp_api_init_cpu(void)
 	}
 
 	// Alloc the first free chunk.
-	rte_mempool_get(percpu_get(tcp_port_hinter_pool), (void**) percpu_get_addr(_recycle_chunk));
+	if (unlikely(rte_mempool_get(percpu_get(tcp_port_hinter_pool), (void**) percpu_get_addr(_recycle_chunk))))
+		panic("mem: no free chunk in the new tcp_port_hinter_pool_%d\n", percpu_get(cpu_id));
 	percpu_get(_recycle_chunk)->index = 0;
 	rte_ring_dequeue(percpu_get(tcp_port_hinter_ring), (void**) percpu_get_addr(_active_chunk));
 

@@ -92,8 +92,8 @@ int cpu_run_on_one(cpu_func_t func, void *data, int cpu)
 	if (cpu >= cpu_count)
 		return -EINVAL;
 
-	rte_mempool_get(runners_mempool, (void**) &runner);
-	if (!runner)
+	/* DPDK leaves runner untouched when the pool is empty. */
+	if (unlikely(rte_mempool_get(runners_mempool, (void**) &runner)))
 		return -ENOMEM;
 
 	runner->func = func;

@@ -120,6 +120,7 @@ static unsigned sim_api_cursor;
 static long sim_counts[9];
 static int sim_payload_failures;
 static int sim_payload_exempt;
+static int sim_hint_failures;
 
 volatile int uaccess_fault;
 
@@ -180,6 +181,12 @@ int simulated_mempool_get(struct rte_mempool *pool, void **object)
 
 	if (pool == pbuf_with_payload_mempool && sim_payload_failures > 0 && !sim_payload_exempt) {
 		sim_payload_failures--;
+		*object = SIM_POOL_EMPTY_GARBAGE;
+		return -1;
+	}
+
+	if (pool == SIM_HINT_POOL && sim_hint_failures > 0) {
+		sim_hint_failures--;
 		*object = SIM_POOL_EMPTY_GARBAGE;
 		return -1;
 	}
@@ -250,9 +257,14 @@ void sim_fail_connect_step(int step)
 	sim_step_failures[step]++;
 }
 
+void sim_fail_hint_chunk_allocs(int n)
+{
+	sim_hint_failures = n;
+}
+
 int sim_failures_pending(void)
 {
-	int step, n = sim_payload_failures;
+	int step, n = sim_payload_failures + sim_hint_failures;
 
 	for (step = 0; step < SIM_CONNECT_STEPS; step++)
 		n += sim_step_failures[step];
