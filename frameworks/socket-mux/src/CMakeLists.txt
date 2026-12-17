@@ -1,16 +1,17 @@
-add_library(socket_mux
-    socket_bench.c
-    socket_mux.c
-    stack_exec_backend.c
-    socket_mux_tp.c
-)
-# The backend's own adapter; Nix's source of a backend holds no other (default.nix).
-if (NOT BACKEND STREQUAL "seastar")
-    target_sources(socket_mux PRIVATE ${BACKEND}.c)
-endif()
+set(_socket_mux_own socket_bench socket_mux stack_exec_backend socket_mux_tp ${BACKEND})
 if (BACKEND STREQUAL "ix" OR BACKEND STREQUAL "mtcp")
-    target_sources(socket_mux PRIVATE backend_context.c)
+    list(APPEND _socket_mux_own backend_context)
 endif()
+# The common files and the backend's own adapter; Nix's source of a backend
+# holds no other (default.nix). They keep their place in the list that once
+# compiled every adapter: archive member order sets each consumer's link layout.
+add_library(socket_mux)
+foreach (_src caladan gvisor ix iip demikernel fstack ntcp epoll_uring linux lyco mtcp
+              backend_context socket_bench socket_mux stack_exec_backend socket_mux_tp tas vpp)
+    if (_src IN_LIST _socket_mux_own)
+        target_sources(socket_mux PRIVATE ${_src}.c)
+    endif()
+endforeach()
 # Linux's flow tracker, on DPDK's hash and mempool.
 if (NOT BACKEND STREQUAL "ntcp")
     target_sources(socket_mux PRIVATE latency_diag.c)
