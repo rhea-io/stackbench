@@ -90,6 +90,10 @@ static inline constexpr T* owner_of( M *ptr, const M T::*member ) {
     constexpr int RING_SIZE = 1024;
     // Fixed-file slots per owner: the most connections one owner can hold open at once.
     constexpr int FIXED_FILES = 8192;
+#else
+// Other backends keep bd68defc's line numbers wherever completion-only code changed size (each
+// #line in an #else): always_assert's __LINE__ and ix's debug info carry them into the binary.
+#line 91
 #endif
 
 using lcdf::StringAccum;
@@ -546,6 +550,8 @@ struct conn {
     FLOW_URING_STATE state;
     // Off the event loop, waiting for its operations in flight to complete before its delete.
     bool closing;
+#else
+#line 545
 #endif
     enum { inbufsz = 20 * 1024, inbufrefill = 16 * 1024 };
 
@@ -595,8 +601,13 @@ struct conn {
             inbufpos_ += parser_.consume(inbuf_ + inbufpos_, available,
                                          String::make_stable(inbuf_, inbufsz));
         }
+#if defined(SOCKET_MUX_USE_COMPLETION)
+        // A completed invalid request also reaches fetch(), and begin_close waits out its completions.
+        return 1;
+#else
         // A completed invalid request also reaches fetch() and connection cleanup.
         return 1;
+#endif
     }
 
     Json& fetch() {
@@ -641,6 +652,8 @@ struct conn {
     bool idle() const {
         return state == FLOW_URING_STATE_NONE && kvout->state == FLOW_URING_STATE_NONE;
     }
+#else
+#line 640
 #endif
 
   private:
@@ -657,6 +670,8 @@ struct conn {
 #if defined(SOCKET_MUX_USE_COMPLETION)
     // A receive saw the end of the stream or an error: no receive follows.
     bool peer_closed_;
+#else
+#line 652
 #endif
 
     // Positive bytes, zero for would-block, or -1 for a terminal receive.
@@ -671,6 +686,8 @@ int conn::hard_check(int tryhard) {
         return 0;
     if (peer_closed_)
         return -1;
+#else
+#line 664
 #endif
 
     if (parser_.empty()) {
@@ -706,8 +723,11 @@ int conn::hard_check(int tryhard) {
 #if defined(SOCKET_MUX_USE_COMPLETION)
         // The close waits for completions that still own the connection (begin_close).
         peer_closed_ = true;
-#endif
         return -1;
+#else
+#line 700
+        return -1;
+#endif
     }
     return 0;
 }
@@ -772,6 +792,8 @@ void conn::begin_close() {
         _Exit(EXIT_FAILURE);
     }
 }
+#else
+#line 742
 #endif
 
 struct conninfo {
@@ -1523,6 +1545,8 @@ static void handle_completions(struct mux_cqe* cqes, int completed, std::deque<c
         }
     }
 }
+#else
+#line 1460
 #endif
 
 void tcp_threadfunc(mux_worker* worker, void* x) {
@@ -1603,6 +1627,8 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
     int num_files = 0;
     std::vector<int> free_files;
     std::vector<conn*> closing;
+#else
+#line 1529
 #endif
 
     while (ti->is_running()) {
@@ -1647,6 +1673,8 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
         //     printf("submitted: %d, completed: %d\n", submitted, completed);
         handle_completions(cqes, completed, ready);
         mux_ring_cq_advance(ring, completed);
+#else
+#line 1603
 #endif
 
         while (!ready.empty() && ti->is_running()) {
@@ -1705,6 +1733,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
 
                 struct conn *c = new conn(new_fd, ring, slot);
 #else
+#line 1649
                 struct conn *c = new conn(new_fd);
 #endif
                 sloop.add(c->fd, c);
@@ -1793,7 +1822,9 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                 c->begin_close();
                 closing.push_back(c);
 #else
+#line 1733
                 delete c;
+#line 1733
 #endif
             }
         }
@@ -1829,6 +1860,8 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
             closing[i] = closing.back();
             closing.pop_back();
         }
+#else
+#line 1779
 #endif
     }
 

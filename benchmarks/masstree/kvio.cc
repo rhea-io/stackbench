@@ -111,6 +111,8 @@ int kvflush(kvout* kv) {
     kv->state = FLOW_URING_STATE::FLOW_URING_STATE_SUBMIT;
     return 0;
 #else
+// Other backends keep bd68defc's line numbers (see mtd.cc).
+#line 109
     size_t sent = 0;
 
     while (kv->n > sent) {
