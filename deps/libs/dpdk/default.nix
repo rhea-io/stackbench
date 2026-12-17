@@ -105,6 +105,34 @@ selectedStdenv.mkDerivation ({
   passthru.stackbenchBuild = record;
   # What the DPDK gate (tests/provenance/dpdk-gate.nix) checks beside the patches.
   passthru.stackbenchDpdk = { inherit version machine; buildtype = mesonBuildType; };
+  # The latency tracer's userspace unit test (trace/test_stackbench_trace.c, which #includes
+  # stackbench_trace.c against a mock of the DPDK API it uses): no NIC, no DPDK build. Its rings
+  # go to a mkdtemp directory under /tmp, as socket-mux's mux_trace_test.c does.
+  passthru.tests.trace = pkgs.stdenv.mkDerivation {
+    name = "dpdk-stackbench-trace-test";
+    src = pkgs.lib.fileset.toSource {
+      root = ./trace;
+      fileset = ./trace;
+    };
+    hardeningDisable = [ "all" ];
+    dontConfigure = true;
+    buildPhase = ''
+      runHook preBuild
+      $CC -std=gnu11 -UNDEBUG -Wall -Wextra -Werror -I. test_stackbench_trace.c -o test_stackbench_trace
+      runHook postBuild
+    '';
+    doCheck = true;
+    checkPhase = ''
+      runHook preCheck
+      ./test_stackbench_trace > test.log 2>&1 || { cat test.log; exit 1; }
+      cat test.log
+      grep -q '^PASS: all stackbench_trace unit tests succeeded$' test.log
+      runHook postCheck
+    '';
+    installPhase = ''
+      install -Dm644 test.log $out/share/stackbench_trace_test.log
+    '';
+  };
 
   installPhase = ''
     meson install -C $(pwd)/build
