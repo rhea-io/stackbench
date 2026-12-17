@@ -49,6 +49,11 @@ struct kvout {
     FLOW_URING_STATE state;
     int opc;
     int sent;
+    // The buffer the send in flight reads when buf outgrew it meanwhile: freed at its completion.
+    char* retired;
+#else
+// Other backends keep bd68defc's line numbers (see mtd.cc).
+#line 52
 #endif
 #if defined(MASSTREE_TRACE_FRAMES)
     uint64_t trace_tx; // bytes sent since the connection began: the TX stream offset

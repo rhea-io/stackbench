@@ -1522,6 +1522,9 @@ static void handle_completions(struct mux_cqe* cqes, int completed, std::deque<c
         if (*opc == MUX_OP_SEND) {
             struct kvout *out = owner_of<struct kvout, int>(opc, &kvout::opc);
             out->state = FLOW_URING_STATE::FLOW_URING_STATE_NONE;
+            // The buffer this send read, if the output outgrew it meanwhile (kvout::grow).
+            free(out->retired);
+            out->retired = NULL;
             if (cqes[i].res >= 0) {
                 out->sent += cqes[i].res;
                 if (out->sent == (int)out->n)

@@ -1,13 +1,16 @@
 """mtd's epoll_uring completion paths on loopback, each case against a fresh one-owner mtd:
 
-    epoll_uring_loopback.py MTD SNDBUF_PRELOAD [CASE...]
+    epoll_uring_loopback.py MTD SNDBUF_PRELOAD REALLOC_PRELOAD [CASE...]
 
 split: requests that arrive split across receives, one of them across mtd's 20 KiB input buffer,
 are answered. short-send: a response larger than the connection's send buffer (SO_SNDBUF set by
 SNDBUF_PRELOAD, the client's window closed) completes as a short send; the rest must follow.
 churn: more connections over time than mtd's fixed-file slots (8192), at most WINDOW open at once,
-are each answered. Every case ends with SIGINT and mtd's exit status 0. Standard library only;
-exits 0 only when every case passed.
+are each answered. big-answer: answers past mtd's 20 KiB output buffer, one alone and several
+pipelined behind a send in flight, arrive intact: the buffer grows while a send reads it. In every
+case mtd runs with REALLOC_PRELOAD (each realloc moves and junk-fills the old block) and jemalloc's
+junk filling (MALLOC_CONF), so a send from freed memory delivers junk. Every case ends with SIGINT
+and mtd's exit status 0. Standard library only; exits 0 only when every case passed.
 """
 import os
 from pathlib import Path
@@ -116,13 +119,15 @@ class Connection:
                 value, end = unpack(self.buffer)
             except Incomplete:
                 try:
-                    chunk = self.sock.recv(1 << 16)
+                    chunk = self.sock.recv(1 << 20)
                 except socket.timeout:
                     raise Failure(f"{what}: no answer in {ANSWER_TIMEOUT} s ({len(self.buffer)} bytes of it)")
                 if not chunk:
                     raise Failure(f"{what}: mtd closed the connection")
                 self.buffer += chunk
                 continue
+            except ValueError as error:
+                raise Failure(f"{what}: not MessagePack ({error})")
             self.buffer = self.buffer[end:]
             return value
 
@@ -187,6 +192,25 @@ def short_send(port):
     c.close()
 
 
+def big_answer(port):
+    c = Connection(port)
+    # Below 65536: masstree's values have 16-bit lengths (kvrow.hh row_type).
+    for n in (30000, 60000):
+        payload = value(n, f"big-answer-{n}:".encode())
+        c.replace(f"big-{n}".encode(), payload)
+        c.get(f"big-{n}".encode(), payload)
+    # Pipelined: the first answer's send is in flight while the next ones outgrow the buffer.
+    payload = value(8000, b"pipelined:")
+    c.replace(b"pipelined", payload)
+    requests = [c.request(GET, b"pipelined") for _ in range(16)]
+    c.sock.sendall(b"".join(data for _, data in requests))
+    for k, (seq, _) in enumerate(requests):
+        answer = c.answer(seq, GET, f"pipelined GET {k} of {len(requests)}")
+        if answer != [payload]:
+            raise Failure(f"pipelined GET {k} of {len(requests)}: not the value")
+    c.close()
+
+
 def churn(port):
     open_, started = [], time.monotonic()
     for k in range(CHURN):
@@ -205,7 +229,8 @@ def churn(port):
     print(f"churn: {CHURN} connections in {time.monotonic() - started:.1f} s")
 
 
-CASES = {"split": (split, False), "short-send": (short_send, True), "churn": (churn, False)}
+CASES = {"split": (split, False), "short-send": (short_send, True), "churn": (churn, False),
+         "big-answer": (big_answer, False)}
 
 
 def free_port():
@@ -214,12 +239,13 @@ def free_port():
         return s.getsockname()[1]
 
 
-def run(mtd, preload, name, logdir):
-    case, preloaded = CASES[name]
+def run(mtd, sndbuf_preload, realloc_preload, name, logdir):
+    case, sndbuf = CASES[name]
     port = free_port()
-    env = dict(os.environ)
-    if preloaded:
-        env.update(LD_PRELOAD=preload, MTD_TEST_SNDBUF="4096")
+    # Freed memory filled with junk (jemalloc's opt.junk): a send from it delivers junk.
+    env = dict(os.environ, MALLOC_CONF="junk:true", LD_PRELOAD=realloc_preload)
+    if sndbuf:
+        env.update(LD_PRELOAD=f"{realloc_preload}:{sndbuf_preload}", MTD_TEST_SNDBUF="4096")
     log = logdir / f"{name}.log"
     with open(log, "wb") as out:
         server = subprocess.Popen([mtd, "--no-log", "--threads=1", f"--port={port}"], stdout=out, stderr=out,
@@ -262,11 +288,13 @@ def run(mtd, preload, name, logdir):
 
 
 def main(argv):
-    if len(argv) < 3:
+    if len(argv) < 4:
         sys.exit(__doc__)
-    mtd, preload, names = argv[1], argv[2], argv[3:] or list(CASES)
+    mtd, names = argv[1], argv[4:] or list(CASES)
+    # Absolute: mtd runs in the log directory, and ld.so only warns about a preload it can't open.
+    sndbuf_preload, realloc_preload = (str(Path(p).resolve(strict=True)) for p in argv[2:4])
     with tempfile.TemporaryDirectory() as logdir:
-        results = [run(mtd, preload, name, Path(logdir)) for name in names]
+        results = [run(mtd, sndbuf_preload, realloc_preload, name, Path(logdir)) for name in names]
     sys.exit(0 if all(results) else 1)
 
 

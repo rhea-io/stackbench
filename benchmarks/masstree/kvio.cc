@@ -162,6 +162,23 @@ void kvout::grow(unsigned want) {
         want = capacity + 1;
     while (want > capacity)
         capacity *= 2;
+#if defined(SOCKET_MUX_USE_COMPLETION)
+    if (state != FLOW_URING_STATE::FLOW_URING_STATE_NONE && !retired) {
+        // The send in flight reads buf: it keeps that buffer, the output moves to a copy.
+        char* bigger = (char*) malloc(capacity);
+        if (!bigger) {
+            mux_worker_guard guard;
+            fprintf(stderr, "[fd %d] kvout: no memory for %u bytes\n", fd, capacity);
+            _Exit(EXIT_FAILURE);
+        }
+        memcpy(bigger, buf, n);
+        retired = buf;
+        buf = bigger;
+        return;
+    }
+#else
+#line 157
+#endif
     buf = (char*) realloc(buf, capacity);
     assert(buf);
 }

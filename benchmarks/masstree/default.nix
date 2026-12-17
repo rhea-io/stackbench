@@ -95,12 +95,15 @@ let
           };
         };
       } // pkgs.lib.optionalAttrs (backend == "epoll_uring") {
-        # mtd's completion paths on loopback: split requests, short sends, and more connections
-        # than its fixed-file slots: nix build .#benchmarks.masstree.epoll_uring.tests.loopback
+        # mtd's completion paths on loopback: split requests, short sends, more connections than its
+        # fixed-file slots, and answers that outgrow its output buffer:
+        # nix build .#benchmarks.masstree.epoll_uring.tests.loopback
         tests.loopback = pkgs.runCommand "masstree-epoll_uring-loopback"
           { nativeBuildInputs = [ pkgs.python3 pkgs.stdenv.cc ]; } ''
           cc -shared -fPIC -Wall -Wextra -Werror -o sndbuf.so ${./tests/sndbuf_preload.c} -ldl
-          timeout 900 python3 -B ${./tests/epoll_uring_loopback.py} ${finalAttrs.finalPackage}/bin/mtd "$PWD/sndbuf.so"
+          cc -shared -fPIC -Wall -Wextra -Werror -o realloc.so ${./tests/realloc_preload.c}
+          timeout 900 python3 -B ${./tests/epoll_uring_loopback.py} ${finalAttrs.finalPackage}/bin/mtd \
+            "$PWD/sndbuf.so" "$PWD/realloc.so"
           touch $out
         '';
       };
