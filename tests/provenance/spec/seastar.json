@@ -58,7 +58,11 @@
    "upstream_note": "upstream scylladb/seastar 282fa2a: on",
    "render": {
     "role": "server",
-    "key": "--hw-fc"
+    "key": "--hw-fc",
+    "default": {
+     "file": "stacks/seastar/src/net/dpdk.cc",
+     "regex": "hw_fc\\(\\*this, \"hw-fc\",\\s*\"(\\w+)\","
+    }
    }
   },
   {

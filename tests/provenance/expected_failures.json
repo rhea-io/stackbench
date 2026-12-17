@@ -6,12 +6,6 @@
  },
  {
   "stack": "seastar",
-  "setting": "Hardware flow control (--hw-fc)",
-  "card": "c346",
-  "mode": "render"
- },
- {
-  "stack": "seastar",
   "setting": "Memory budget (--memory)",
   "card": "c346"
  },

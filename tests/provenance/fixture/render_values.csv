@@ -1,7 +1,7 @@
 profile,stack,role,key,value,rhea_rev,plan_id
 masstree-R1,gvisor,server,GOMAXPROCS,1,fixture,fixture-masstree-R1-gvisor
 masstree-R1,seastar,server,--reactor-backend,epoll,fixture,fixture-masstree-R1-seastar
-masstree-R1,seastar,server,--hw-fc,off,fixture,fixture-masstree-R1-seastar
+masstree-R1,seastar,server,--hw-fc,,fixture,fixture-masstree-R1-seastar
 masstree-R1,seastar,server,--network-stack,native,fixture,fixture-masstree-R1-seastar
 masstree-R1,seastar,server,--dpdk-pmd,on,fixture,fixture-masstree-R1-seastar
 masstree-R1,seastar,server,--memory,1G,fixture,fixture-masstree-R1-seastar
@@ -34,7 +34,7 @@ masstree-R1,ntcp,server,mtu,1500,fixture,fixture-masstree-R1-ntcp
 masstree-R1,ntcp,server,max_connections,1024,fixture,fixture-masstree-R1-ntcp
 spdk-4c-9k,gvisor,server,GOMAXPROCS,4,fixture,fixture-spdk-4c-9k-gvisor
 spdk-4c-9k,seastar,server,--reactor-backend,epoll,fixture,fixture-spdk-4c-9k-seastar
-spdk-4c-9k,seastar,server,--hw-fc,off,fixture,fixture-spdk-4c-9k-seastar
+spdk-4c-9k,seastar,server,--hw-fc,,fixture,fixture-spdk-4c-9k-seastar
 spdk-4c-9k,seastar,server,--network-stack,native,fixture,fixture-spdk-4c-9k-seastar
 spdk-4c-9k,seastar,server,--dpdk-pmd,on,fixture,fixture-spdk-4c-9k-seastar
 spdk-4c-9k,seastar,server,--memory,1G,fixture,fixture-spdk-4c-9k-seastar
