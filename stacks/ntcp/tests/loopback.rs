@@ -16,8 +16,22 @@ use std::time::{Duration, Instant};
 
 const A: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 const B: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
-const LOOPBACK: &str = r#"{"io": "loopback-pair", "address": "198.18.0.1", "owners": 1,
-    "peer": "198.18.0.2", "prefix_len": 24, "mtu": 1500, "max_connections": 8}"#;
+/// Linux 6.12's default net.core.rmem_max and wmem_max, which every test
+/// configuration names, so that no test reads the kernel's from
+/// /proc/sys/net/core (lib.rs BufferLimits), which some build sandboxes
+/// lack, but the_kernels_rmem_max_and_wmem_max_clamp_without_a_configured_one.
+macro_rules! limits {
+    () => {
+        r#""rmem_max": 212992, "wmem_max": 212992"#
+    };
+}
+const LIMITS: &str = limits!();
+const LOOPBACK: &str = concat!(
+    r#"{"io": "loopback-pair", "address": "198.18.0.1", "owners": 1,
+    "peer": "198.18.0.2", "prefix_len": 24, "mtu": 1500, "max_connections": 8, "#,
+    limits!(),
+    "}"
+);
 const PATIENCE: Duration = Duration::from_secs(10);
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -2231,7 +2245,7 @@ fn owners_are_pinned_to_their_cpus_only_when_the_configuration_names_them() {
     let config = format!(
         r#"{{"io": "loopback-pair", "address": "198.18.0.1", "owners": 1,
             "peer": "198.18.0.2", "prefix_len": 24, "gateway": "198.18.0.254", "mtu": 1500,
-            "cpus": [{}, {}], "max_connections": 8, "eal_args": []}}"#,
+            "cpus": [{}, {}], "max_connections": 8, "eal_args": [], {LIMITS}}}"#,
         cpus[0], cpus[1]
     );
     pair_config(
@@ -3471,7 +3485,7 @@ fn shared(owners: usize, max_connections: usize, status: &std::path::Path) -> St
     format!(
         r#"{{"io": "loopback-pair", "address": "198.18.0.1", "owners": {owners},
             "peer": "198.18.0.2", "prefix_len": 24, "mtu": 1500,
-            "max_connections": {max_connections}, "status": "{}"}}"#,
+            "max_connections": {max_connections}, "status": "{}", {LIMITS}}}"#,
         status.display()
     )
 }
@@ -5211,16 +5225,14 @@ fn getsockopt_raw(fd: i32, name: i32, len: libc::socklen_t) -> (i32, libc::sockl
 }
 
 /// SO_RCVBUF and SO_SNDBUF through the C ABI, with Linux 6.12's default
-/// net.core.rmem_max and wmem_max (212992) in the configuration.
+/// net.core.rmem_max and wmem_max (212992) in the configuration (LIMITS).
 #[test]
 fn socket_buffers_are_clamped_doubled_locked_and_inherited_as_linux() {
     let path = status_path("buffers");
+    assert_eq!(LIMITS, r#""rmem_max": 212992, "wmem_max": 212992"#);
     let text = LOOPBACK.replace(
         "\"mtu\"",
-        &format!(
-            "\"rmem_max\": 212992, \"wmem_max\": 212992, \"status\": \"{}\", \"mtu\"",
-            path.display()
-        ),
+        &format!("\"status\": \"{}\", \"mtu\"", path.display()),
     );
     let (ready_tx, ready_rx) = channel();
     let (second_tx, second_rx) = channel();
@@ -5375,9 +5387,15 @@ fn socket_buffers_are_clamped_doubled_locked_and_inherited_as_linux() {
     std::fs::remove_file(&path).unwrap();
 }
 
-/// Without "rmem_max" and "wmem_max" the shim reads the kernel's.
+/// Without "rmem_max" and "wmem_max" the shim reads the kernel's. Skipped,
+/// saying so, where /proc/sys/net/core/rmem_max is absent (some build
+/// sandboxes), which the shim reads.
 #[test]
 fn the_kernels_rmem_max_and_wmem_max_clamp_without_a_configured_one() {
+    if !std::path::Path::new("/proc/sys/net/core/rmem_max").exists() {
+        eprintln!("skipped: no /proc/sys/net/core/rmem_max");
+        return;
+    }
     let read = |name: &str| -> i64 {
         std::fs::read_to_string(format!("/proc/sys/net/core/{name}"))
             .unwrap()
@@ -5387,7 +5405,9 @@ fn the_kernels_rmem_max_and_wmem_max_clamp_without_a_configured_one() {
     };
     let (rmem_max, wmem_max) = (read("rmem_max"), read("wmem_max"));
     let path = status_path("proc-limits");
-    let text = LOOPBACK.replace(
+    let without = LOOPBACK.replace(&format!(", {LIMITS}"), "");
+    assert!(!without.contains("mem_max"), "{without}");
+    let text = without.replace(
         "\"mtu\"",
         &format!("\"status\": \"{}\", \"mtu\"", path.display()),
     );
@@ -5425,13 +5445,13 @@ fn the_kernels_rmem_max_and_wmem_max_clamp_without_a_configured_one() {
 fn a_receive_size_past_the_budget_is_taken_and_no_refusal() {
     let path = status_path("buffer-enomem");
     // A cap of about 1.5 MiB (tcp_init_mem of 16 MiB), rmem_max 64 MiB.
-    let text = LOOPBACK.replace(
-        "\"mtu\"",
-        &format!(
-            "\"rmem_max\": 67108864, \"wmem_max\": 67108864, \"status\": \"{}\", \"mtu\"",
-            path.display()
-        ),
-    );
+    assert!(LOOPBACK.contains(LIMITS));
+    let text = LOOPBACK
+        .replace(LIMITS, r#""rmem_max": 67108864, "wmem_max": 67108864"#)
+        .replace(
+            "\"mtu\"",
+            &format!("\"status\": \"{}\", \"mtu\"", path.display()),
+        );
     let (ready_tx, ready_rx) = channel();
     let (done_tx, done_rx) = channel();
     pair_sized(
