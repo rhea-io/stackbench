@@ -10,12 +10,14 @@ fn main() {
         if profile == "debug" { "DEV" } else { "RELEASE" }
     );
     println!("cargo:rerun-if-changed=build.rs");
-    // The loopback link ("io": "loopback-pair"): with its feature, or as the
-    // one backend of a build without DPDK.
+    // The shim needs "dpdk": owner.rs's poll gap takes its buckets from
+    // residence.rs, which lib.rs compiles only with it.
+    if std::env::var_os("CARGO_FEATURE_DPDK").is_none() {
+        panic!("the shim builds only with the \"dpdk\" feature");
+    }
+    // The loopback link ("io": "loopback-pair"), with its feature.
     println!("cargo:rustc-check-cfg=cfg(loopback)");
-    if std::env::var_os("CARGO_FEATURE_LOOPBACK").is_some()
-        || std::env::var_os("CARGO_FEATURE_DPDK").is_none()
-    {
+    if std::env::var_os("CARGO_FEATURE_LOOPBACK").is_some() {
         println!("cargo:rustc-cfg=loopback");
     }
     println!("cargo:rerun-if-env-changed={level}");

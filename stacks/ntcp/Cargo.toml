@@ -19,11 +19,12 @@ default = ["dpdk", "loopback"]
 # DPDK ports ("io": "dpdk"). The archive references DPDK's symbols and
 # leaves its static linkage to ntcp-mux.pc: ntcp-io-dpdk's "static" feature
 # would bundle every DPDK archive into libntcp_mux.a without the
-# whole-archive linkage its drivers' constructors need.
+# whole-archive linkage its drivers' constructors need. The shim builds only
+# with it (build.rs).
 dpdk = ["dep:ntcp-io-dpdk"]
-# The test link ("io": "loopback-pair"), which a build without "dpdk" has
-# regardless (build.rs). A DPDK build without it compiles no Network on the
-# link's backends beside DPDK's; default.nix builds such archives on request.
+# The test link ("io": "loopback-pair"). A build without it compiles no
+# Network on the link's backends beside DPDK's; default.nix builds such
+# archives on request.
 loopback = []
 rx-poll-window = ["dpdk", "ntcp-io-dpdk/rx-poll-window"]
 
