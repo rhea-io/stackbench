@@ -1,7 +1,7 @@
 # Stackbench opt-in per-request latency breakdown tools:
 # - stackbench-ebpf-trace (CO-RE eBPF collector, Nix-sandbox-safe, no /sys/kernel/btf/vmlinux)
 # - stackbench-trace-ctrl (mmap control window helper: init/open/close/pulse)
-# - stackbench-trace-join (offline joiner & 5-bucket conservation analyzer)
+# - stackbench-trace-join (offline joiner; its 5-bucket sum == latency check is an arithmetic self-check)
 { pkgs }:
 let
   inherit (pkgs) lib;

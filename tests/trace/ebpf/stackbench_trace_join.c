@@ -1,6 +1,7 @@
 /*
  * stackbench_trace_join.c - Offline -O3 C11 trace joiner & 5-bucket latency
- * conservation analyzer for Stackbench (exact parity port of tests/trace/join.py).
+ * attribution for Stackbench (exact parity port of tests/trace/join.py). The bucket
+ * sum == latency check is an arithmetic self-check, not trace-validity evidence.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE

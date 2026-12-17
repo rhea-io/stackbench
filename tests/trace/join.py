@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Offline joiner and 5-bucket latency conservation analyzer for Stackbench.
+"""Offline joiner and 5-bucket latency attribution for Stackbench.
+
+The buckets partition each request's [t_start, T6] by interval arithmetic, so their sum equals the latency
+by construction; conservation_max_err_ns is a self-check of that arithmetic (nonzero only on a joiner
+bookkeeping bug), not evidence that a trace is valid.
 
 Reads binary trace files produced in STACKBENCH_TRACE_DIR:
   - ctrl                           (64B window control file)
@@ -3014,7 +3018,7 @@ def join_trace(
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="stackbench-trace-join",
-        description="Offline joiner and 5-bucket latency conservation analyzer for Stackbench",
+        description="Offline joiner and 5-bucket latency attribution for Stackbench",
     )
     parser.add_argument("--trace-dir", required=True, help="Directory containing trace files")
     parser.add_argument("--stack", required=True, help="Stack name (e.g. linux, ntcp, caladan)")

@@ -2,7 +2,7 @@
 (stacks.LATENCY_BREAKDOWN): initializes the mmap control window, runs the
 CO-RE eBPF collector, opens/closes trace windows via load.StackHook (or around
 a non-measure client phase), stops the collector cleanly, and runs the offline
-5-bucket conservation joiner into latency-breakdown.json.
+5-bucket joiner into latency-breakdown.json.
 
 Standard library only (Python 3.10+); installed into the guest agent beside
 case.py by tests/guest/default.nix.
@@ -180,9 +180,12 @@ class LatencyTraceSession:
 
         report = json.loads(report_path.read_text(encoding="utf-8"))
         meta = report.get("metadata") or {}
+        # The buckets partition [t_start, T6] by interval arithmetic: a nonzero error is a joiner bug,
+        # never evidence for or against the trace
         err_ns = meta.get("conservation_max_err_ns", 0)
         if err_ns > 0:
-            problems.append(f"latency-breakdown conservation error: max {err_ns} ns > 0")
+            problems.append(f"latency-breakdown joiner arithmetic self-check failed (bucket sum != latency): "
+                            f"conservation_max_err_ns {err_ns} > 0")
         summary = dict(
             report=report_path.name,
             metadata=meta,
