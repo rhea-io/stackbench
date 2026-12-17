@@ -212,11 +212,11 @@ class GateTest(unittest.TestCase):
         # One that no longer differs, one that now has a justification, one that names no setting.
         self.copy.json(PROVENANCE / "expected_failures.json", lambda e: e.extend([
             dict(stack="ntcp", setting="SACK", card="c1"), dict(stack="gvisor", setting="nothing", card="c1")]))
-        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["gvisor"].update(
-            {"PACKET_IGNORE_OUTGOING on the AF_PACKET socket": dict(text="a reason")}))
+        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["linux"].update(
+            {"client VF offloads": dict(text="a reason")}))
         failures = self.copy.failures()
         self.assertFails(failures, "ntcp/SACK", "stale expected failure (c1): no longer an unjustified deviation")
-        self.assertFails(failures, "gvisor/PACKET_IGNORE_OUTGOING on the AF_PACKET socket", "stale expected failure (c345)")
+        self.assertFails(failures, "linux/client VF offloads", "stale expected failure (c349)")
         self.assertFails(failures, "gvisor/nothing", "stale expected failure (c1): no such setting")
 
 

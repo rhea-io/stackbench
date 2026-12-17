@@ -1,10 +1,5 @@
 [
  {
-  "stack": "gvisor",
-  "setting": "PACKET_IGNORE_OUTGOING on the AF_PACKET socket",
-  "card": "c345"
- },
- {
   "stack": "seastar",
   "setting": "Reactor backend (--reactor-backend)",
   "card": "c346"
@@ -18,11 +13,6 @@
  {
   "stack": "seastar",
   "setting": "Memory budget (--memory)",
-  "card": "c346"
- },
- {
-  "stack": "seastar",
-  "setting": "Hugepage backing and zero-copy mlx5 RX/TX (--hugepages)",
   "card": "c346"
  },
  {

@@ -85,6 +85,19 @@
      "regex": "/\\* C signals cannot interrupt cgo waits; bound them to revisit shutdown/control planes\\. \\*/"
     }
    ]
+  },
+  "PACKET_IGNORE_OUTGOING on the AF_PACKET socket": {
+   "text": "Kept (user ruling). The bridge's packet socket takes ETH_P_ALL, so the kernel loops every frame sent on the NIC, the bridge's own included, back to it, and fdbased's dispatcher has no packet-type filter: without the option the bridge's own TX frames would land in its RX ring, taking ring space and receive work. The option (the setsockopt line) keeps the bridge's own TX frames out of its AF_PACKET RX ring; no wire effect.",
+   "cites": [
+    {
+     "file": "stacks/gvisor/bridge/lifecycle.go",
+     "regex": "^\\s*protocol := int\\(\\(uint16\\(unix\\.ETH_P_ALL\\)<<8\\)"
+    },
+    {
+     "file": "stacks/gvisor/bridge/lifecycle.go",
+     "regex": "^\\s*if err = unix\\.SetsockoptInt\\(fd, unix\\.SOL_PACKET, unix\\.PACKET_IGNORE_OUTGOING, 1\\); err != nil \\{$"
+    }
+   ]
   }
  },
  "seastar": {
@@ -228,6 +241,23 @@
     {
      "file": "frameworks/socket-mux/src/seastar.cc",
      "regex": "^    // Even continuously-ready application workers must service native TCP/timers\\.$"
+    }
+   ]
+  },
+  "Hugepage backing and zero-copy mlx5 RX/TX (--hugepages)": {
+   "text": "Kept (user ruling): --hugepages gates our port's zero-copy mlx5 path (77d05afc). With an mlx5 port and a hugetlbfs memory backend each shard registers its hugepage-backed memory as an mlx5 DMA arena and the rings are sized for zero-copy receive and send (user decision D1); without it mlx5 runs in copy mode on the import's ring budget.",
+   "cites": [
+    {
+     "file": "stacks/seastar/src/net/dpdk.cc",
+     "regex": "^    if \\(_is_mlx5 && net_opts->_hugepages\\) \\{$"
+    },
+    {
+     "file": "stacks/seastar/src/net/dpdk.cc",
+     "regex": "startup_failure\\(\"mlx5 zero-copy arena registration requires one hardware queue per shard\\\\n\"\\);"
+    },
+    {
+     "file": "stacks/seastar/src/net/dpdk.cc",
+     "regex": "^\\s*// Other PMDs and mlx5 copy mode retain their existing ring budget\\.$"
     }
    ]
   }
