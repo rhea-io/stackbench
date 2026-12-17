@@ -6,11 +6,6 @@
  },
  {
   "stack": "seastar",
-  "setting": "Memory budget (--memory)",
-  "card": "c346"
- },
- {
-  "stack": "seastar",
   "setting": "LD_PRELOAD of the mlx5 PMD",
   "card": "c346"
  },

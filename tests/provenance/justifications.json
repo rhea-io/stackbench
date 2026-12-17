@@ -244,6 +244,19 @@
     }
    ]
   },
+  "Memory budget (--memory)": {
+   "text": "native.py's 1G is the native profile's value: 1-2 owners at MTU 1500, held within the 8 GiB of 2 MiB hugepages the guest reserves for seastar (HUGEPAGES, 4,096 x 2 MiB). The BUF32 table rows ran Rhea's render, which passes 9G; that is the render's value, not native.py's.",
+   "cites": [
+    {
+     "file": "tests/stacks/native.py",
+     "regex": "^\\s*# Native profile: 1-2 owners at MTU 1500 in the 8 GiB HUGEPAGES; BUF32 ran Rhea's render \\(9G\\)\\.$"
+    },
+    {
+     "file": "tests/stacks/__init__.py",
+     "regex": "^HUGEPAGES = \\{stack: \\(\\{2048: 4096\\}"
+    }
+   ]
+  },
   "Hugepage backing and zero-copy mlx5 RX/TX (--hugepages)": {
    "text": "Kept (user ruling): --hugepages gates our port's zero-copy mlx5 path (77d05afc). With an mlx5 port and a hugetlbfs memory backend each shard registers its hugepage-backed memory as an mlx5 DMA arena and the rings are sized for zero-copy receive and send (user decision D1); without it mlx5 runs in copy mode on the import's ring budget.",
    "cites": [

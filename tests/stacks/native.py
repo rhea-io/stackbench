@@ -756,6 +756,7 @@ stat_print = {MTCP_PORT}
         native.args = ["--reactor-backend", "epoll", "--network-stack", "native", "--dpdk-pmd", "--dhcp", "0",
                        "--host-ipv4-addr", SERVER_ADDRESS, "--gw-ipv4-addr", CLIENT_ADDRESS,
                        "--netmask-ipv4-addr", NETMASK, "--smp", str(workers), "--cpuset", cpus,
+                       # Native profile: 1-2 owners at MTU 1500 in the 8 GiB HUGEPAGES; BUF32 ran Rhea's render (9G).
                        "--memory", "1G", "--hugepages", "/dev/hugepages",
                        "--mtu", "1500"]
     elif stack == "fstack":
