@@ -5,9 +5,13 @@ endif()
 # The common files and the backend's own adapter; Nix's source of a backend
 # holds no other (default.nix). They keep their place in the list that once
 # compiled every adapter: archive member order sets each consumer's link layout.
+set(_socket_mux_order caladan gvisor ix iip demikernel fstack ntcp epoll_uring linux lyco mtcp
+                       backend_context socket_bench socket_mux stack_exec_backend socket_mux_tp tas vpp)
+if (NOT BACKEND IN_LIST _socket_mux_order AND NOT BACKEND STREQUAL "seastar")
+    message(FATAL_ERROR "socket-mux backend '${BACKEND}' has no place in _socket_mux_order")
+endif()
 add_library(socket_mux)
-foreach (_src caladan gvisor ix iip demikernel fstack ntcp epoll_uring linux lyco mtcp
-              backend_context socket_bench socket_mux stack_exec_backend socket_mux_tp tas vpp)
+foreach (_src ${_socket_mux_order})
     if (_src IN_LIST _socket_mux_own)
         target_sources(socket_mux PRIVATE ${_src}.c)
     endif()
