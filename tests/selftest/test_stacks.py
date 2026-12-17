@@ -315,6 +315,15 @@ class ConfigureTest(unittest.TestCase):
         self.assertEqual(fstack.owners, 1)
         self.assertIn("lcore_mask=1\n", Path(fstack.args[0].split("=", 1)[1]).read_text())
 
+    def test_fstack_admits_mtds_listen_backlog(self):
+        # FreeBSD clamps listen()'s backlog to kern.ipc.somaxconn (default 128): fstack.ini raises it to
+        # the guest's somaxconn, so mtd's listen(4096) is taken whole as on Linux
+        ini = Path(self.configure("fstack").args[0].split("=", 1)[1]).read_text()
+        sections = re.findall(r"^\[([^]]+)\]\n((?:[^[\n][^\n]*\n)*)", ini, re.M)
+        sysctl = dict(line.split("=", 1) for line in dict(sections)["freebsd.sysctl"].splitlines())
+        self.assertEqual(sysctl, {"kern.ipc.somaxconn": str(native.SOMAXCONN)})
+        self.assertGreaterEqual(native.SOMAXCONN, 4096)
+
     def test_daemons(self):
         tas = self.configure("tas", 2)
         self.assertEqual(tas.daemon.argv[0], f"{self.libs}/bin/tas-dp")

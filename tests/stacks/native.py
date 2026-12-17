@@ -286,7 +286,9 @@ NTCP_MAX_CONNECTIONS = 1024
 # IX's flow table (its configuration's maximum_flow).
 IX_MAXIMUM_FLOW = 1024
 # The guest kernel's net.core.somaxconn: Linux clamps listen()'s backlog to it, and the ntcp shim compares
-# listen()'s against it as Linux does.
+# listen()'s against it as Linux does. F-Stack's kern.ipc.somaxconn is set to it too: FreeBSD's default
+# SOMAXCONN 128 (stacks/fstack/freebsd/sys/socket.h) would clamp mtd's listen(4096) (solisten_proto,
+# stacks/fstack/freebsd/kern/uipc_socket.c); upstream's config.ini sets 32768.
 SOMAXCONN = 4096
 # The guest kernel's TCP buffer sysctls under its root (kernel_buffers()), read at case start in every case:
 # net.ipv4.tcp_rmem and tcp_wmem ("min default max" in bytes) and net.core.rmem_max and wmem_max (where
@@ -769,6 +771,8 @@ addr={SERVER_ADDRESS}
 netmask={NETMASK}
 broadcast={BROADCAST}
 gateway={CLIENT_ADDRESS}
+[freebsd.sysctl]
+kern.ipc.somaxconn={SOMAXCONN}
 ''')
         native.args = ["--conf=" + config, "--proc-id=0", "--proc-type=primary"]
     elif stack == "demikernel":
