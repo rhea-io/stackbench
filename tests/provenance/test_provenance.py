@@ -200,9 +200,18 @@ class GateTest(unittest.TestCase):
     def test_a_justification_on_a_fact_fails(self):
         setting = "RX checksum verdict when NIC flag is neither GOOD nor BAD"
         self.assertTrue(any(r["setting"] == setting and r["differs"] == "fact" for r in self.rows))
-        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["iip"].update({setting: dict(text="a reason")}))
+        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["iip"].update(
+            {setting: dict(modes=["native"], text="a reason")}))
         self.assertEqual(self.copy.failures(), [f"iip/{setting}: stale justification: differs is \"fact\" (spec: a fact, "
                                                 f"not a deviation: our vendored tree's checksum branch)"])
+
+    def test_a_justification_without_its_modes_fails(self):
+        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["gvisor"][TSO].pop("modes"))
+        self.assertEqual(self.copy.failures(), [f"gvisor/{TSO}: a justification's modes null is not a list of distinct "
+                                                f"modes of ('native', 'render')"])
+        for modes in ([], ["both"], ["native", "native"], "native"):
+            self.copy.json(PROVENANCE / "justifications.json", lambda j: j["gvisor"][TSO].update(modes=modes))
+            self.assertFails(self.copy.failures(), f"gvisor/{TSO}", f"modes {json.dumps(modes)} is not a list")
 
     def test_an_expected_failure_without_a_card_fails(self):
         self.copy.json(PROVENANCE / "expected_failures.json", lambda e: e[0].pop("card"))
@@ -213,7 +222,7 @@ class GateTest(unittest.TestCase):
         self.copy.json(PROVENANCE / "expected_failures.json", lambda e: e.extend([
             dict(stack="ntcp", setting="SACK", card="c1"), dict(stack="gvisor", setting="nothing", card="c1")]))
         self.copy.json(PROVENANCE / "justifications.json", lambda j: j["linux"].update(
-            {"client VF offloads": dict(text="a reason")}))
+            {"client VF offloads": dict(modes=["native"], text="a reason")}))
         failures = self.copy.failures()
         self.assertFails(failures, "ntcp/SACK", "stale expected failure (c1): no longer an unjustified deviation")
         self.assertFails(failures, "linux/client VF offloads", "stale expected failure (c349)")
@@ -377,6 +386,34 @@ class RenderTest(RheaCase):
         iok = by[("caladan", IOKCORES)]
         self.assertEqual((iok["our_value"], iok["differs"], iok["expected_failure_card"]), ("17:19", True, ""))
         self.assertTrue(iok["justification"])
+
+    def test_a_justification_holds_only_in_its_modes(self):
+        # --dpdk-pmd differs in both modes: native.py's on and the render's on, against stock's off.
+        pmd = "seastar/DPDK PMD device (--dpdk-pmd)"
+        unjustified = f"{pmd}: differs from stock with no justification"
+        self.assertEqual((self.joined(), self.copy.failures()), ([], []))
+        for modes, render, native in ((["native"], [unjustified], []), (["render"], [], [unjustified])):
+            self.copy.json(PROVENANCE / "justifications.json", lambda j: j["seastar"]["DPDK PMD device (--dpdk-pmd)"].update(
+                modes=modes))
+            self.assertEqual((self.joined(), self.copy.failures()), (render, native), modes)
+        # Its cites are checked in the mode it does not hold in too.
+        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["seastar"]["DPDK PMD device (--dpdk-pmd)"][
+            "cites"][0].update(regex="^// no such comment$"))
+        self.assertTrue(any(pmd in f and "cite" in f and "matches 0 times" in f for f in self.copy.failures()))
+
+    def test_the_native_memory_justification_is_not_the_renders(self):
+        # native.py's 1G is justified for the native profile; the render's value has no reason here (c540).
+        memory = ("seastar", "Memory budget (--memory)")
+        rows = {(r["stack"], r["setting"]): r for r in generate.generate(self.copy.root)[0]}
+        self.assertEqual((rows[memory]["our_value"], bool(rows[memory]["justification"]),
+                          rows[memory]["expected_failure_card"]), ("1G", True, ""))
+        rows = {(r["stack"], r["setting"]): r for r in
+                generate.generate(self.copy.root, rhea=self.csv, render=self.render)[0]}
+        self.assertEqual((rows[memory]["our_reader"], rows[memory]["differs"], rows[memory]["justification"],
+                          rows[memory]["expected_failure_card"]), ("render", True, "", "c540"))
+        self.copy.json(PROVENANCE / "expected_failures.json", lambda e: e.remove(
+            dict(stack=memory[0], setting=memory[1], card="c540", mode="render")))
+        self.assertEqual(self.joined(), [f"{'/'.join(memory)}: differs from stock with no justification"])
 
     def test_a_render_without_iokcores_reads_our_iokerneld(self):
         self.set_value("caladan", "iokcores", "")

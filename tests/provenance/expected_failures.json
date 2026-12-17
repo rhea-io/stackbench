@@ -105,6 +105,42 @@
   "mode": "render"
  },
  {
+  "stack": "gvisor",
+  "setting": "GOMAXPROCS (also netstack TCP processor goroutines)",
+  "card": "c365",
+  "mode": "render"
+ },
+ {
+  "stack": "seastar",
+  "setting": "Shards / NIC queues (--smp)",
+  "card": "c365",
+  "mode": "render"
+ },
+ {
+  "stack": "seastar",
+  "setting": "CPU set (--cpuset)",
+  "card": "c365",
+  "mode": "render"
+ },
+ {
+  "stack": "mtcp",
+  "setting": "num_cores",
+  "card": "c365",
+  "mode": "render"
+ },
+ {
+  "stack": "mtcp",
+  "setting": "core_mask",
+  "card": "c365",
+  "mode": "render"
+ },
+ {
+  "stack": "seastar",
+  "setting": "Memory budget (--memory)",
+  "card": "c540",
+  "mode": "render"
+ },
+ {
   "kind": "intent",
   "stack": "*",
   "side": "server",

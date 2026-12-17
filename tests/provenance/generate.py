@@ -23,7 +23,9 @@ campaign's render_values.csv (profile, stack, role, key, value, rhea_rev, plan_i
 campaign's archived plans): a row's "render" key, joined on (profile, stack, role, key) in every profile that
 renders the stack, is then our value, and the deviation check runs on it. An empty value is a key the render
 does not pass; the stack's default (the mapping's "default" reader) applies. A render key no spec row names is
-reported, not failed. An expected failure with "mode" "native" or "render" holds only in that mode.
+reported, not failed. An expected failure with "mode" "native" or "render" holds only in that mode. A justification
+lists the modes whose value it is the reason for ("modes": "native", "render" or both) and holds only in them; its
+text and cites are checked in either mode.
 """
 import argparse
 import csv
@@ -349,10 +351,16 @@ def row(tree, spec, entry, justification, observed, rhea, render):
             chosen, chosen_basis = "chosen", "computed: our code"
     text, cites = "", ""
     if justification is not None:
+        modes = justification.get("modes")
+        require(isinstance(modes, list) and modes and len(set(modes)) == len(modes) and set(modes) <= set(MODES),
+                f"a justification's modes {json.dumps(modes)} is not a list of distinct modes of {MODES}")
         text = justification["text"]
         require(text and not LINE_IN_TEXT.search(text),
                 "a justification's text names mechanisms through its cites, never by file:line")
         cites = "; ".join(tree.cite(c) for c in justification.get("cites", ()))
+        # Checked in either mode, so that it fails where it drifts; the reason only for the values of its modes.
+        if ("render" if render else "native") not in modes:
+            text, cites = "", ""
     key, detail, checked, observed_value = observation(entry, observed)
     joined = ("",) * 3
     if "rhea" in entry:

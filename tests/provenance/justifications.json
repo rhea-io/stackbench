@@ -1,6 +1,10 @@
 {
  "gvisor": {
   "Host NIC TSO/GSO (segmentation before AF_PACKET)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "The stack under test must process wire-sized segments; host aggregation would move per-packet work into the host kernel, outside the measured stack. The harness turns the offloads off and the bridge refuses to start otherwise.",
    "cites": [
     {
@@ -14,6 +18,10 @@
    ]
   },
   "PacketMMap RX ring frames": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Recorded delivery-path deviation, user decision D3: runsc's 32-frame PacketMMap ring dropped 11.1% of RX frames (tp_drops 133,704 / 1,206,142, run 6ef010bf). Size per D1: 4 queues x 1,024 packets, so one ring of 4,096 frames, as 128 blocks of runsc's 32-frame block.",
    "cites": [
     {
@@ -27,6 +35,10 @@
    ]
   },
   "TCP send/receive buffer maximum": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "User ruling (buf32): 32 MiB effective TCP buffers. The maximum is 64 MiB because an SO_SNDBUF/SO_RCVBUF request is doubled as Linux does and netstack advertises half the receive buffer as its window, so a 32 MiB request takes a 64 MiB buffer and a 32 MiB window; under a 32 MiB maximum it would be clamped to a 16 MiB window. Min and Default stay upstream's.",
    "cites": [
     {
@@ -44,6 +56,10 @@
    ]
   },
   "Host NIC GRO/LRO (aggregation before AF_PACKET)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "The stack under test must process wire-sized segments; host aggregation would move per-packet work into the host kernel, outside the measured stack. The harness turns GRO and LRO off with TSO and GSO and reads each back off.",
    "cites": [
     {
@@ -57,6 +73,9 @@
    ]
   },
   "GOMAXPROCS (also netstack TCP processor goroutines)": {
+   "modes": [
+    "native"
+   ],
    "text": "Harness topology: the server runs on its owners' CPUs alone (a plugin's server takes the target role, the owners, unless it names another), and GOMAXPROCS is their count. That is the count runsc gives it: runsc sets GOMAXPROCS to the sandbox's CPU count, by default the CPUs the process may run on. netstack starts as many TCP processor goroutines.",
    "cites": [
     {
@@ -78,6 +97,10 @@
    ]
   },
   "Shim epoll_wait timeout clamp": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Port-necessary: C signals cannot interrupt a wait inside cgo, so the shim bounds each wait at 10 ms to revisit its shutdown and control planes.",
    "cites": [
     {
@@ -87,6 +110,10 @@
    ]
   },
   "PACKET_IGNORE_OUTGOING on the AF_PACKET socket": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Kept (user ruling). The bridge's packet socket takes ETH_P_ALL, so the kernel loops every frame sent on the NIC, the bridge's own included, back to it, and fdbased's dispatcher has no packet-type filter: without the option the bridge's own TX frames would land in its RX ring, taking ring space and receive work. The option (the setsockopt line) keeps the bridge's own TX frames out of its AF_PACKET RX ring; no wire effect.",
    "cites": [
     {
@@ -102,6 +129,10 @@
  },
  "seastar": {
   "Network stack (--network-stack)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "The study measures Seastar's native TCP; POSIX would run the kernel's. The shim refuses an argv without an explicit native selection.",
    "cites": [
     {
@@ -111,9 +142,17 @@
    ]
   },
   "Immediate ACK on partial gap fill": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "48b3705f: acknowledge partial TCP gap fills immediately, as RFC 5681 asks (already quoted in the stock comment)."
   },
   "SYN/ARP retry: RTO doubling before output": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Resolution may fail inline; the retry is set up before output so terminal cleanup cancels it.",
    "cites": [
     {
@@ -123,6 +162,10 @@
    ]
   },
   "RX ring descriptors": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "User decision D1: 1,024 packets per queue, RX and TX. mlx5 takes a descriptor per receive buffer, so the ring is 1,024 x a frame's buffers at the port's MTU (the arithmetic in the comment).",
    "cites": [
     {
@@ -132,6 +175,10 @@
    ]
   },
   "TX ring descriptors": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "User decision D1: 1,024 packets per queue, RX and TX. mlx5 takes a descriptor per mbuf, so the ring is 1,024 x a full frame's zero-copy mbufs (the arithmetic in the comment).",
    "cites": [
     {
@@ -141,6 +188,10 @@
    ]
   },
   "RX mbuf pool": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Twice the RX ring, as upstream; the ring follows user decision D1.",
    "cites": [
     {
@@ -150,6 +201,10 @@
    ]
   },
   "TX mbuf pool": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Twice the TX ring, as upstream; the ring follows user decision D1.",
    "cites": [
     {
@@ -163,6 +218,10 @@
    ]
   },
   "Receive window / buffer cap": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "User ruling (buf32): 32 MiB TCP buffers. The receive buffer is 32 MiB and the default window 32768 << window scale, 32 MiB at shift 10; stock's 29200 << 7 is 3,737,600 B. Without window scaling 32768 still fits the 16-bit window field.",
    "cites": [
     {
@@ -176,6 +235,10 @@
    ]
   },
   "Window scale shift": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "User ruling (buf32): 32 MiB TCP buffers. Shift 10 advertises the 32 MiB default window (32768 << 10); stock's shift 7 advertises at most 65535 << 7 (8 MiB). The shift offered on connect and in reply to a peer's option is the same.",
    "cites": [
     {
@@ -189,6 +252,10 @@
    ]
   },
   "DPDK PMD device (--dpdk-pmd)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Port-necessary: the server's NIC is a VF that Seastar's native stack reaches through DPDK only; without --dpdk-pmd it opens a virtio device instead.",
    "cites": [
     {
@@ -202,6 +269,9 @@
    ]
   },
   "Shards / NIC queues (--smp)": {
+   "modes": [
+    "native"
+   ],
    "text": "Harness topology: the server runs on its owners' CPUs alone (a plugin's server takes the target role, the owners, unless it names another), one shard per owner. Seastar's own defaults come to the same there: --cpuset defaults to the CPUs the process may run on and --smp to one shard per CPU of that set.",
    "cites": [
     {
@@ -219,6 +289,9 @@
    ]
   },
   "CPU set (--cpuset)": {
+   "modes": [
+    "native"
+   ],
    "text": "Harness topology: the server runs on its owners' CPUs alone (a plugin's server takes the target role, the owners, unless it names another), one shard per owner. Seastar's own defaults come to the same there: --cpuset defaults to the CPUs the process may run on and --smp to one shard per CPU of that set.",
    "cites": [
     {
@@ -236,6 +309,10 @@
    ]
   },
   "Shim: epoll_wait(timeout 0) forces a reactor poll": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Application workers that are always ready must still let the reactor service native TCP and its timers. A zero-timeout caller (SPDK's poller) re-queues its thread every pass, so a bare yield would leave the reactor polling only on task-quota preemption; the shim requests one poll first, as check_for_io_immediately does.",
    "cites": [
     {
@@ -245,6 +322,9 @@
    ]
   },
   "Memory budget (--memory)": {
+   "modes": [
+    "native"
+   ],
    "text": "native.py's 1G is the native profile's value: 1-2 owners at MTU 1500, held within the 8 GiB of 2 MiB hugepages the guest reserves for seastar (HUGEPAGES, 4,096 x 2 MiB). The BUF32 table rows ran Rhea's render, which passes 9G; that is the render's value, not native.py's.",
    "cites": [
     {
@@ -258,6 +338,10 @@
    ]
   },
   "Hugepage backing and zero-copy mlx5 RX/TX (--hugepages)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Kept (user ruling): --hugepages gates our port's zero-copy mlx5 path (77d05afc). With an mlx5 port and a hugetlbfs memory backend each shard registers its hugepage-backed memory as an mlx5 DMA arena and the rings are sized for zero-copy receive and send (user decision D1); without it mlx5 runs in copy mode on the import's ring budget.",
    "cites": [
     {
@@ -277,6 +361,10 @@
  },
  "mtcp": {
   "FIN retransmit under zero window (KeepFINAlive)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "A FIN retransmitted while the peer advertises a zero window keeps the maximum backoff instead of counting toward the connection-lost limit, as Linux resets its probe count on every ACK.",
    "cites": [
     {
@@ -286,6 +374,10 @@
    ]
   },
   "window scale": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "User ruling (buf32): 32 MiB receive buffers. Shift 10 advertises a 32 MiB rcvbuf in full; 9 falls 512 B short and the stock 7 caps the advertised window at 65535 << 7 (8 MiB) whatever rcvbuf is configured.",
    "cites": [
     {
@@ -295,6 +387,10 @@
    ]
   },
   "RX/TX queue on lcore 0": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Every enabled lcore gets a mempool and an RX/TX queue pair indexed by its lcore index, and RSS spreads flows over all num_cores queues. The import skips lcore 0, which works only for a core_mask without bit 0; the harness's core_mask has it (owners on CPUs 0..n-1), so the skip would leave owner 0 with no pool and no queue pair.",
    "cites": [
     {
@@ -304,6 +400,9 @@
    ]
   },
   "num_cores": {
+   "modes": [
+    "native"
+   ],
    "text": "Harness topology: one mTCP core per owner, owner k on CPU k (the owners' CPUs are 0 to n-1, so core_mask sets bits 0 to n-1). The sample configuration's single core on CPU 2 is an example, not a default.",
    "cites": [
     {
@@ -317,6 +416,9 @@
    ]
   },
   "core_mask": {
+   "modes": [
+    "native"
+   ],
    "text": "Harness topology: one mTCP core per owner, owner k on CPU k (the owners' CPUs are 0 to n-1, so core_mask sets bits 0 to n-1). The sample configuration's single core on CPU 2 is an example, not a default.",
    "cites": [
     {
@@ -330,6 +432,10 @@
    ]
   },
   "mlockall": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "72ab2908: locking every current mapping faulted in DPDK's unused virtual-address reservations and exhausted memory at startup; MCL_ONFAULT locks each page as it is touched.",
    "cites": [
     {
@@ -339,6 +445,10 @@
    ]
   },
   "level-triggered readiness re-arm": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "681332346: a level-triggered registration reports a socket for as long as it stays ready, as Linux's epoll does. The import reported it once, so data an application left unread after EPOLLIN got no further notification until another packet or FIN (delayed memcached replies). Edge-triggered and one-shot registrations are unchanged.",
    "cites": [
     {
@@ -350,30 +460,66 @@
  },
  "ix": {
   "TS option decode (PAWS)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "24b25696: the timestamp option's top byte overflowed in decoding."
   },
   "congestion control: probe dupacks": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "24b25696: duplicate ACKs answering window probes are not loss."
   },
   "zero-window probe": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "24b25696: probe as Linux does at a zero window (an external claim)."
   },
   "tcp_timer_ctr type": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "03f16b46: a bool counter made the slow timer skip every active PCB after the first pass; uint8_t visits each on every pass."
   },
   "ooseq / unacked tail hints": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "410a3e01: only the number of ooseq nodes visited changed."
   },
   "RX RSS_HASH offload": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "08512ebd: request RX hash reporting; flow-group steering reads the mbuf's RSS hash."
   },
   "software RX queue full": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "22c74c36: a frame refused by a full software RX queue was leaked; it is freed and counted, the sizes unchanged."
   },
   "pool exhaustion": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "6ec2da76: an exhausted pool dropped into a panic; the segment is dropped instead."
   },
   "write half-close": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "IX has a native write half-close only.",
    "cites": [
     {
@@ -383,9 +529,17 @@
    ]
   },
   "writev partial commit": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "90118cc6: return the committed bytes as Linux's writev does."
   },
   "NCPU": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "IX indexes its per-CPU state by the Linux CPU id a worker runs on, not by the worker's index, and admits CPU ids below this bound; the socket layer's per-CPU tables are sized to NCPU and abort on a CPU id outside them. Array bounds only: no wire effect.",
    "cites": [
     {
@@ -403,6 +557,10 @@
    ]
   },
   "CFG_MAX_CPU": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "IX indexes its per-CPU state by the Linux CPU id a worker runs on, not by the worker's index, and admits CPU ids below this bound; the socket layer's per-CPU tables are sized to NCPU and abort on a CPU id outside them. Array bounds only: no wire effect.",
    "cites": [
     {
@@ -416,6 +574,10 @@
    ]
   },
   "RTO initial": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
    "cites": [
     {
@@ -425,6 +587,10 @@
    ]
   },
   "RTO floor": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
    "cites": [
     {
@@ -434,6 +600,10 @@
    ]
   },
   "RTO units": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
    "cites": [
     {
@@ -443,6 +613,10 @@
    ]
   },
   "retransmit backoff table": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
    "cites": [
     {
@@ -452,6 +626,10 @@
    ]
   },
   "TCP_MAXRTX": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
    "cites": [
     {
@@ -461,6 +639,10 @@
    ]
   },
   "delayed ACK timer": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
    "cites": [
     {
@@ -470,6 +652,10 @@
    ]
   },
   "delayed ACK threshold": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
    "cites": [
     {
@@ -479,6 +665,10 @@
    ]
   },
   "persist backoff units": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
    "cites": [
     {
@@ -488,6 +678,10 @@
    ]
   },
   "window scale": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "buf32: a 32 MiB receive window needs shift 10; the stock shift 7 advertises at most 65535 << 7 (8 MiB) and wrapped the 16-bit window field above it. tcp_init() refuses a window the shift cannot advertise.",
    "cites": [
     {
@@ -501,6 +695,10 @@
    ]
   },
   "TCP_SND_QUEUELEN": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "buf32: 32 MiB in flight per connection. tcp_write() without copy takes two pbufs per segment and one per call that tops up the last unsent segment: the stock 4096 held about 17 MB at MSS 8960; 32 MiB there takes 8002 pbufs in bsys_tcp_sendv()'s 65535-byte writes. A per-connection limit; the global pbuf and tcp_seg pools are unchanged.",
    "cites": [
     {
@@ -514,6 +712,10 @@
    ]
   },
   "TIME_WAIT reopen on new SYN": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "RFC 1122 section 4.2.2.13 and RFC 6191: a fresh SYN above rcv_nxt for a listening port reopens a TIME-WAIT 4-tuple instead of drawing a RST/ACK (dde9d792).",
    "cites": [
     {
@@ -523,6 +725,10 @@
    ]
   },
   "outbound connection flow group": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "b7c93697: an outbound connection takes only a source port whose replies hash to a flow group of the calling CPU, so its packets, timers and socket stay on that CPU. The import took the first free port whatever CPU its replies reached, and exited when the range ran out.",
    "cites": [
     {
@@ -532,6 +738,10 @@
    ]
   },
   "per-CPU listener lists": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "c00945c0: every CPU walked and edited one global listener list without a lock (with several owners a torn list or a walk into a freed socket). The native listener is per CPU already, so the socket layer's list is too, each touched by its own CPU only.",
    "cites": [
     {
@@ -541,6 +751,10 @@
    ]
   },
   "mbuf data size": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Port-necessary: 9036 bytes and the mbuf headroom, rounded up to a multiple of 1 KiB, leave room for the PMD's header overhead without scattered RX.",
    "cites": [
     {
@@ -552,6 +766,10 @@
  },
  "iip": {
   "NIC RX descriptors per queue (NUM_RX_DESC)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "A pipelined response burst must fit until NIC completions are reclaimed (93d4861d).",
    "cites": [
     {
@@ -561,9 +779,17 @@
    ]
   },
   "NIC TX descriptors per queue (NUM_TX_DESC)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Follows NUM_RX_DESC (93d4861d)."
   },
   "mbuf pool entries per socket": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Taking max(rings, PBs) let a valid queued burst exhaust the pool before TX could allocate its clones.",
    "cites": [
     {
@@ -573,6 +799,10 @@
    ]
   },
   "patch: reopen TIME_WAIT 4-tuple on new SYN (ISS bump)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "RFC 1122 4.2.2.13 / RFC 6191: reopen a TIME_WAIT 4-tuple on a new SYN.",
    "cites": [
     {
@@ -582,12 +812,24 @@
    ]
   },
   "patch: fast recovery at >= 3 dup ACKs per RX batch": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "a9be1013: an RX batch can accumulate more than three duplicate ACKs before recovery runs."
   },
   "patch: reject ACK of unsent data; deliver in-order payload with stale ACK": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "34234a70: deliver in-order payload with an older cumulative ACK without regressing transmit ACK state."
   },
   "bytes per iip_tcp_send at MTU 1500 (TX_CHUNK)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Below the minimum native MSS minus timestamp options (3826ee57); 5a9701c8 keeps 512 at MTU 1500.",
    "cites": [
     {
@@ -597,6 +839,10 @@
    ]
   },
   "receive window segments (IIP_CONF_TCP_RX_BUF_CNT)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "User ruling (buf32): a 32 MiB receive window. The window counts segments of the MSS a connection starts with, which socket-mux sets at runtime to MTU - 40, so the count is as many segments as cover 32 MiB at that MSS (22,983 at 1460, 3,745 at 8960). Stock's fixed 512 segments is 747,520 B at MSS 1460, and a fixed count that covers 32 MiB at 1460 would advertise 196 MiB at MTU 9000 and wrap the window field.",
    "cites": [
     {
@@ -610,6 +856,10 @@
    ]
   },
   "window scale (IIP_CONF_TCP_OPT_WS)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "User ruling (buf32): a 32 MiB receive window needs shift 10, the least whose 65535 << ws holds 32 MiB; stock's shift 7 advertises at most 65535 << 7 (8 MiB).",
    "cites": [
     {
@@ -619,6 +869,10 @@
    ]
   },
   "pending writes per socket before EAGAIN (TX_LIMIT)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Room for pipelined small writes while their buffers await native ACKs.",
    "cites": [
     {
@@ -628,12 +882,24 @@
    ]
   },
   "RX zero-copy bound (RX_HOLD_MBUFS)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "2e904b3d: clone while the owner pins at most RX_HOLD_MBUFS mbufs and copy the payload past that."
   },
   "RX frames drained per sync (SYNC_RX_BUDGET)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "1977d3de: with 1024 RX descriptors the ring overflowed (rx_out_of_buffer, rx_nombuf 0); drain up to 300 frames, Linux's netdev_budget, as the ntcp shim's service()."
   },
   "TX admission reserve (TX_CONTROL_PBS)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Native SACK recovery clones every unSACKed sent PB in one run and an empty PB pool is an assert, so admission keeps a recovery PB free for each TX PB held, plus three urgent control PBs per connection (at most 512 connections) and one RX burst.",
    "cites": [
     {
@@ -643,6 +909,10 @@
    ]
   },
   "forced sync in recv/send after gap (SYNC_GAP_NS)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "A caller that runs long on what one sync handed out would leave the RX ring unpolled for milliseconds. The 1024-descriptor ring fills in 1.02 ms at 1M frames/s; 200 us, a fifth of that, holds it for any rate under 5.1M frames/s (the arithmetic in the comment).",
    "cites": [
     {
@@ -654,6 +924,10 @@
  },
  "ntcp": {
   "frames received per service (SERVICE_RECEIVE_BUDGET)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "As Linux's net_rx_action polls NAPI until netdev_budget (300) is spent.",
    "cites": [
     {
@@ -663,6 +937,10 @@
    ]
   },
   "serve in read/write after gap (CALL_RECEIVE_GAP_NS)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "The ring-fill arithmetic in the comment above the constant.",
    "cites": [
     {
@@ -674,6 +952,10 @@
  },
  "linux": {
   "server RX hardware timestamps": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Both the server and the measurement see the same RX path: rx_filter HWTSTAMP_FILTER_ALL by SIOCSHWTSTAMP.",
    "cites": [
     {
@@ -683,6 +965,10 @@
    ]
   },
   "client VF channels and IRQs": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Completion vector k on peer CPU k: each load thread's CPU takes its own queue's completions.",
    "cites": [
     {
@@ -692,6 +978,10 @@
    ]
   },
   "server VF channels": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Harness topology: one combined channel per owner, its completions on its owner's CPU.",
    "cites": [
     {
@@ -705,6 +995,10 @@
    ]
   },
   "server VF IRQ affinity": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Harness topology: the kernel stack's owners take their queues' completions on their own CPUs, completion vector k on owner CPU k; each write is read back.",
    "cites": [
     {
@@ -720,6 +1014,10 @@
  },
  "caladan": {
   "TCP receive window (TCP_DEFAULT_WIN)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "User ruling (buf32): a 32 MiB receive window. tcp_scale_window() advertises 0x2000000 at window scale 10; stock's 0x1FFFF is 128 KiB at scale 1. A peer without window scaling still clamps it to 65535 (67e39537).",
    "cites": [
     {
@@ -733,6 +1031,10 @@
    ]
   },
   "IOKernel control and dataplane CPUs (iokcores)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "Harness topology (02d6bf07): iokerneld takes the lowest allowed CPU for its control thread and the next one (noht) or its hyperthread for its dataplane, and in the SPDK table every stack's reactors sit on the low CPUs of the list, so the IOKernel would land on reactor CPUs. The iokcores option names both CPUs; unset, upstream's selection runs unchanged.",
    "cites": [
     {
@@ -748,6 +1050,10 @@
  },
  "tas": {
   "flow state buffer length bits (rx_len/tx_len)": {
+   "modes": [
+    "native",
+    "render"
+   ],
    "text": "User ruling (buf32): 32 MiB buffers. The flow state kept rx_len and tx_len in 24 bits, so a 32 MiB (2^25) buffer was stored as 0 and the fast path's position and wrap arithmetic ran outside the buffer (e87b8185). 28 bits hold any length below 2^28; the window scales beside them take 4 bits, which hold RFC 7323's maximum of 14, and the flow state stays 128 bytes.",
    "cites": [
     {
