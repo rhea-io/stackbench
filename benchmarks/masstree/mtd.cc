@@ -88,6 +88,8 @@ static inline constexpr T* owner_of( M *ptr, const M T::*member ) {
 
 #if defined(SOCKET_MUX_USE_COMPLETION)
     constexpr int RING_SIZE = 1024;
+    // Fixed-file slots per owner: the most connections one owner can hold open at once.
+    constexpr int FIXED_FILES = 8192;
 #endif
 
 using lcdf::StringAccum;
@@ -542,15 +544,17 @@ struct conn {
     int ring_offset;
     int opc;
     FLOW_URING_STATE state;
+    // Off the event loop, waiting for its operations in flight to complete before its delete.
+    bool closing;
 #endif
     enum { inbufsz = 20 * 1024, inbufrefill = 16 * 1024 };
 
 #if defined(SOCKET_MUX_USE_COMPLETION)
     conn(int s, struct mux_ring *ring, int offset)
         : fd(s), ring(ring), ring_offset(offset), inbuf_(new char[inbufsz]), opc(MUX_OP_RECV),
-          state(FLOW_URING_STATE::FLOW_URING_STATE_NONE),
+          state(FLOW_URING_STATE::FLOW_URING_STATE_NONE), closing(false),
           inbufpos_(0), inbuflen_(0), kvout(new_kvout(s, 20 * 1024, ring, ring_offset)),
-          inbuftotal_(0), handshake_done(false) {
+          inbuftotal_(0), handshake_done(false), peer_closed_(false) {
     }
 #else
     conn(int s)
@@ -591,13 +595,8 @@ struct conn {
             inbufpos_ += parser_.consume(inbuf_ + inbufpos_, available,
                                          String::make_stable(inbuf_, inbufsz));
         }
-#if defined(SOCKET_MUX_USE_COMPLETION)
-        // Pending completions can still own this connection's send storage.
-        return parser_.success() && parser_.result().is_a();
-#else
         // A completed invalid request also reaches fetch() and connection cleanup.
         return 1;
-#endif
     }
 
     Json& fetch() {
@@ -637,6 +636,11 @@ struct conn {
 #if defined(SOCKET_MUX_USE_COMPLETION)
     void handle_recv(struct mux_cqe* cqe);
     void issue_recv();
+    void begin_close();
+    // No receive or send of this connection is in flight.
+    bool idle() const {
+        return state == FLOW_URING_STATE_NONE && kvout->state == FLOW_URING_STATE_NONE;
+    }
 #endif
 
   private:
@@ -650,6 +654,10 @@ struct conn {
     struct kvout *kvout;
   private:
     uint64_t inbuftotal_;
+#if defined(SOCKET_MUX_USE_COMPLETION)
+    // A receive saw the end of the stream or an error: no receive follows.
+    bool peer_closed_;
+#endif
 
     // Positive bytes, zero for would-block, or -1 for a terminal receive.
     int hard_check(int tryhard);
@@ -661,6 +669,8 @@ int conn::hard_check(int tryhard) {
 #if defined(SOCKET_MUX_USE_COMPLETION)
     if (this->state != FLOW_URING_STATE_NONE)
         return 0;
+    if (peer_closed_)
+        return -1;
 #endif
 
     if (parser_.empty()) {
@@ -694,49 +704,72 @@ int conn::hard_check(int tryhard) {
     if (r == 0 || (mux_errno() != EAGAIN && mux_errno() != EWOULDBLOCK
                    && mux_errno() != EINTR)) {
 #if defined(SOCKET_MUX_USE_COMPLETION)
-        // Preserve completion ownership until its existing CQE path reaps it.
-        return 0;
-#else
-        return -1;
+        // The close waits for completions that still own the connection (begin_close).
+        peer_closed_ = true;
 #endif
+        return -1;
     }
     return 0;
 }
 
 #if defined(SOCKET_MUX_USE_COMPLETION)
 void conn::issue_recv() {
+    if (closing || peer_closed_)
+        return;
     if (this->state == FLOW_URING_STATE_SUBMIT || this->state == FLOW_URING_STATE_PENDING) {
         this->state = FLOW_URING_STATE_PENDING;
         return;
     }
+    // Unparsed bytes: the ready queue parses them first.
+    if (inbufpos_ != inbuflen_)
+        return;
 
-    if (parser_.empty() && (inbufpos_ == inbuflen_)) {
+    if (parser_.empty()) {
         inbuftotal_ += inbufpos_;
         inbufpos_ = inbuflen_ = 0;
         for (auto x : oldinbuf_)
             delete[] x;
         oldinbuf_.clear();
-    } else {
-        return;
+    } else if (inbufpos_ == inbufsz) {
+        // A request split across receives continues in a new buffer; the parser keeps the old one.
+        oldinbuf_.push_back(inbuf_);
+        inbuf_ = new char[inbufsz];
+        inbuftotal_ += inbufpos_;
+        inbufpos_ = inbuflen_ = 0;
     }
 
     // printf("[tid %d] [fd %d] issue recv, pos: %d, len: %d\n", gettid(), this->fd, inbufpos_, inbuflen_);
-    mux_submit_recv(ring, ring_offset, inbuf_ + inbuflen_, inbufsz - inbuflen_, 0, &this->opc, 1);
+    int r = mux_submit_recv(ring, ring_offset, inbuf_ + inbuflen_, inbufsz - inbuflen_, 0, &this->opc, 1);
+    if (r != 0) {
+        mux_worker_guard guard;
+        fprintf(stderr, "[fd %d] mux_submit_recv: %s (%d)\n", fd, strerror(-r), -r);
+        _Exit(EXIT_FAILURE);
+    }
     this->state = FLOW_URING_STATE_SUBMIT;
 }
 
 void conn::handle_recv(struct mux_cqe* cqe) {
-    if (cqe->res < 0) {
-        printf("[fd %d] recv error!\n", fd);
+    if (cqe->res <= 0) {
+        if (cqe->res < 0)
+            printf("[fd %d] recv error!\n", fd);
+        peer_closed_ = true;
+        this->state = FLOW_URING_STATE_NONE;
         return;
     }
     inbuflen_ += cqe->res;
     // printf("[tid %d] [fd %d] recv done, pos: %d, len: %d\n", gettid(), this->fd, inbufpos_, inbuflen_);
-    if (this->state == FLOW_URING_STATE_PENDING || ((inbufpos_ == inbuflen_) && (inbuflen_ > 0))) {
-        this->state = FLOW_URING_STATE_NONE;
+    bool again = this->state == FLOW_URING_STATE_PENDING;
+    this->state = FLOW_URING_STATE_NONE;
+    if (again)
         this->issue_recv();
-    } else {
-        this->state = FLOW_URING_STATE_NONE;
+}
+
+void conn::begin_close() {
+    closing = true;
+    // A receive or send in flight still owns this connection's buffers: the shutdown completes it.
+    if (!idle() && mux_shutdown(fd, SHUT_RDWR) && mux_errno() != ENOTCONN) {
+        network_error("shutdown");
+        _Exit(EXIT_FAILURE);
     }
 }
 #endif
@@ -1459,6 +1492,39 @@ void prepare_thread(threadinfo *ti) {
         ti->set_logger(&logs->log(ti->index() % nlogger));
 }
 
+#if defined(SOCKET_MUX_USE_COMPLETION)
+static void handle_completions(struct mux_cqe* cqes, int completed, std::deque<conn*>& ready) {
+    for (int i = 0; i < completed; i++) {
+        int* opc = (int*)cqes[i].user_data;
+
+        if (*opc == MUX_OP_SEND) {
+            struct kvout *out = owner_of<struct kvout, int>(opc, &kvout::opc);
+            out->state = FLOW_URING_STATE::FLOW_URING_STATE_NONE;
+            if (cqes[i].res >= 0) {
+                out->sent += cqes[i].res;
+                if (out->sent == (int)out->n)
+                    out->sent = out->n = 0;
+                // printf("[tid %d] [fd %d] send done: %d, offset: %d, n: %d\n", gettid(), out->fd, cqes[i].res, out->sent, out->n);
+            } else {
+                printf("[fd %d] send error %d\n", out->fd, cqes[i].res);
+                // The connection failed: its receive ends it, without this output.
+                out->sent = out->n = 0;
+            }
+            // The rest of a short send, and what flushes appended meanwhile.
+            if (out->n != 0)
+                kvflush(out);
+        } else if (*opc == MUX_OP_RECV) {
+            struct conn *conn = owner_of<struct conn, int>(opc, &conn::opc);
+            // printf("[fd %d] recv %d\n", conn->fd, cqes[i].res);
+            conn->handle_recv(&cqes[i]);
+            // Bytes to parse, or the end of the stream for try_receive to report.
+            if (!conn->closing)
+                ready.push_back(conn);
+        }
+    }
+}
+#endif
+
 void tcp_threadfunc(mux_worker* worker, void* x) {
     threadinfo* ti = reinterpret_cast<threadinfo*>(x);
     int enable = 1;
@@ -1522,10 +1588,21 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
     struct mux_ring *ring = mux_ring_create(RING_SIZE, MUX_RING_SINGLE_THREAD | MUX_RING_LOW_LATENCY);
     struct mux_cqe *cqes = (struct mux_cqe *) calloc(RING_SIZE, sizeof(struct mux_cqe));
 
-    if (!ring)
-        printf("mux_ring_create failed\n");
-    mux_ring_register_files(ring, 8192);
+    if (!ring || !cqes) {
+        mux_worker_guard guard;
+        fprintf(stderr, "mux_ring_create failed\n");
+        _Exit(EXIT_FAILURE);
+    }
+    int register_error = mux_ring_register_files(ring, FIXED_FILES);
+    if (register_error) {
+        mux_worker_guard guard;
+        fprintf(stderr, "mux_ring_register_files: %s (%d)\n", strerror(-register_error), -register_error);
+        _Exit(EXIT_FAILURE);
+    }
+    // Fixed-file slots: never used past num_files, and the closed connections' ones.
     int num_files = 0;
+    std::vector<int> free_files;
+    std::vector<conn*> closing;
 #endif
 
     while (ti->is_running()) {
@@ -1568,37 +1645,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
 
         // if (submitted != 0 || completed != 0)
         //     printf("submitted: %d, completed: %d\n", submitted, completed);
-        for (int i = 0; i < completed; i++) {
-            int* opc = (int*)cqes[i].user_data;
-
-            if (*opc == MUX_OP_SEND) {
-                struct kvout *out = owner_of<struct kvout, int>(opc, &kvout::opc);
-                if (cqes[i].res >= 0) {
-                    out->sent += cqes[i].res;
-                    if (out->sent == (int)out->n) {
-                        if (out->state == FLOW_URING_STATE_PENDING) {
-                            printf("[fd %d] got buggy pending state because there is not more to send\n", out->fd);
-                        }
-                        out->sent = out->n = 0;
-                    }
-                    // printf("[tid %d] [fd %d] send done: %d, offset: %d, n: %d\n", gettid(), out->fd, cqes[i].res, out->sent, out->n);
-                } else {
-                    printf("[fd %d] send error %d\n", out->fd, cqes[i].res);
-                }
-                if (out->state == FLOW_URING_STATE::FLOW_URING_STATE_SUBMIT) {
-                    out->state = FLOW_URING_STATE::FLOW_URING_STATE_NONE;
-                } else {
-                    out->state = FLOW_URING_STATE::FLOW_URING_STATE_NONE;
-                    kvflush(out);
-                }
-            } else if (*opc == MUX_OP_RECV) {
-                struct conn *conn = owner_of<struct conn, int>(opc, &conn::opc);
-                // printf("[fd %d] recv %d\n", conn->fd, cqes[i].res);
-                conn->handle_recv(&cqes[i]);
-                if (cqes[i].res > 0)
-                    ready.push_back(conn);
-            }
-        }
+        handle_completions(cqes, completed, ready);
         mux_ring_cq_advance(ring, completed);
 #endif
 
@@ -1638,13 +1685,25 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                 }
 
 #if defined(SOCKET_MUX_USE_COMPLETION)
-                int ret = mux_ring_update_file(ring, num_files, new_fd);
-                if (ret != 0) {
-                    printf("mux_ring_update_file failed\n");
+                int slot;
+                if (!free_files.empty()) {
+                    slot = free_files.back();
+                    free_files.pop_back();
+                } else if (num_files < FIXED_FILES) {
+                    slot = num_files++;
+                } else {
+                    mux_worker_guard guard;
+                    fprintf(stderr, "fd %d: all %d fixed-file slots hold open connections\n", new_fd, FIXED_FILES);
+                    _Exit(EXIT_FAILURE);
                 }
-                num_files += 1;
+                int ret = mux_ring_update_file(ring, slot, new_fd);
+                if (ret != 0) {
+                    mux_worker_guard guard;
+                    fprintf(stderr, "mux_ring_update_file(%d, fd %d): %s (%d)\n", slot, new_fd, strerror(-ret), -ret);
+                    _Exit(EXIT_FAILURE);
+                }
 
-                struct conn *c = new conn(new_fd, ring, num_files - 1);
+                struct conn *c = new conn(new_fd, ring, slot);
 #else
                 struct conn *c = new conn(new_fd);
 #endif
@@ -1730,7 +1789,12 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
             closed:
 
                 sloop.remove(c->fd);
+#if defined(SOCKET_MUX_USE_COMPLETION)
+                c->begin_close();
+                closing.push_back(c);
+#else
                 delete c;
+#endif
             }
         }
 
@@ -1744,38 +1808,27 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
             lttng_ust_do_tracepoint(masstree, io_uring, ti->index(), submitted, completed);
         }
 #endif
-        for (int i = 0; i < completed; i++) {
-            int* opc = (int*)cqes[i].user_data;
-
-            if (*opc == MUX_OP_SEND) {
-                struct kvout *out = owner_of<struct kvout, int>(opc, &kvout::opc);
-                if (cqes[i].res >= 0) {
-                    out->sent += cqes[i].res;
-                    if (out->sent == (int)out->n) {
-                        if (out->state == FLOW_URING_STATE_PENDING) {
-                            printf("[fd %d] got buggy pending state because there is not more to send\n", out->fd);
-                        }
-                        out->sent = out->n = 0;
-                    }
-                    // printf("[tid %d] [fd %d] send done: %d, offset: %d, n: %d\n", gettid(), out->fd, cqes[i].res, out->sent, out->n);
-                } else {
-                    printf("[fd %d] send error %d\n", out->fd, cqes[i].res);
-                }
-                if (out->state == FLOW_URING_STATE::FLOW_URING_STATE_SUBMIT) {
-                    out->state = FLOW_URING_STATE::FLOW_URING_STATE_NONE;
-                } else {
-                    out->state = FLOW_URING_STATE::FLOW_URING_STATE_NONE;
-                    kvflush(out);
-                }
-            } else if (*opc == MUX_OP_RECV) {
-                struct conn *conn = owner_of<struct conn, int>(opc, &conn::opc);
-                // printf("[fd %d] recv %d\n", conn->fd, cqes[i].res);
-                conn->handle_recv(&cqes[i]);
-                if (cqes[i].res > 0)
-                    ready.push_back(conn);
-            }
-        }
+        handle_completions(cqes, completed, ready);
         mux_ring_cq_advance(ring, completed);
+
+        // Closed connections without operations in flight give their fixed-file slots back.
+        for (size_t i = 0; i < closing.size();) {
+            conn* c = closing[i];
+            if (!c->idle()) {
+                ++i;
+                continue;
+            }
+            int ret = mux_ring_update_file(ring, c->ring_offset, -1);
+            if (ret != 0) {
+                mux_worker_guard guard;
+                fprintf(stderr, "mux_ring_update_file(%d, -1): %s (%d)\n", c->ring_offset, strerror(-ret), -ret);
+                _Exit(EXIT_FAILURE);
+            }
+            free_files.push_back(c->ring_offset);
+            delete c;
+            closing[i] = closing.back();
+            closing.pop_back();
+        }
 #endif
     }
 

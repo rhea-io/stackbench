@@ -64,11 +64,15 @@ let
         else if nativeDpdkInputs == [ ] then socketMuxPkg.custom_dpdk
         else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
     in
-    selectedStdenv.mkDerivation {
+    selectedStdenv.mkDerivation (finalAttrs: {
       pname = "masstree-${backend}";
       version = "0.0.1";
 
-      src = libs.sourceOf ./.;
+      # Without tests/: a test's edit leaves mtd's build alone.
+      src = pkgs.lib.cleanSourceWith {
+        src = libs.sourceOf ./.;
+        filter = path: type: path != toString ./tests;
+      };
 
       # Debug info stays in the binary (IX's ELF layout does not survive strip).
       dontStrip = backend == "ix" || record.debug;
@@ -90,6 +94,15 @@ let
             dpdk = libs.buildType.recordOf custom_dpdk;
           };
         };
+      } // pkgs.lib.optionalAttrs (backend == "epoll_uring") {
+        # mtd's completion paths on loopback: split requests, short sends, and more connections
+        # than its fixed-file slots: nix build .#benchmarks.masstree.epoll_uring.tests.loopback
+        tests.loopback = pkgs.runCommand "masstree-epoll_uring-loopback"
+          { nativeBuildInputs = [ pkgs.python3 pkgs.stdenv.cc ]; } ''
+          cc -shared -fPIC -Wall -Wextra -Werror -o sndbuf.so ${./tests/sndbuf_preload.c} -ldl
+          timeout 900 python3 -B ${./tests/epoll_uring_loopback.py} ${finalAttrs.finalPackage}/bin/mtd "$PWD/sndbuf.so"
+          touch $out
+        '';
       };
 
       NIX_ENFORCE_NO_NATIVE = 0;
@@ -132,7 +145,7 @@ let
           cp -r ${socketMuxPkg}/share/* $out/share/
         fi
       '';
-    };
+    });
 in
 {
   inherit makeMasstree;

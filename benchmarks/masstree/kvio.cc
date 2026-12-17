@@ -102,7 +102,12 @@ int kvflush(kvout* kv) {
         return 0;
     }
     // printf("[tid %d] [fd %d] issue send, sent: %d, len: %d, n: %d\n", gettid(), kv->fd, kv->sent, kv->n - kv->sent, kv->n);
-    mux_submit_send(kv->ring, kv->ring_offset, kv->buf + kv->sent, kv->n - kv->sent, 0, &kv->opc, 1);
+    int r = mux_submit_send(kv->ring, kv->ring_offset, kv->buf + kv->sent, kv->n - kv->sent, 0, &kv->opc, 1);
+    if (r != 0) {
+        mux_worker_guard guard;
+        fprintf(stderr, "[fd %d] mux_submit_send: %s (%d)\n", kv->fd, strerror(-r), -r);
+        _Exit(EXIT_FAILURE);
+    }
     kv->state = FLOW_URING_STATE::FLOW_URING_STATE_SUBMIT;
     return 0;
 #else
