@@ -530,6 +530,7 @@ def validate_report_schema(tc: unittest.TestCase, report: dict) -> None:
         "tx_packets_claimed",
         "tx_end_packets_unclaimed",
         "sync_tx_clipped_at_ring_coverage",
+        "conn_tuples_multi_isn",
     ):
         tc.assertIn(key, meta)
     tc.assertIsInstance(meta["hw_rx_ts"], bool)
@@ -554,6 +555,7 @@ def validate_report_schema(tc: unittest.TestCase, report: dict) -> None:
         "tx_packets_claimed",
         "tx_end_packets_unclaimed",
         "sync_tx_clipped_at_ring_coverage",
+        "conn_tuples_multi_isn",
     ):
         tc.assertIsInstance(meta[int_key], int)
     tc.assertIsInstance(meta["ebpf_records_by_type"], dict)
@@ -5136,6 +5138,88 @@ class LatencyTraceTest(unittest.TestCase):
                          {k: v for k, v in cwf[n - 1].items() if k not in ("exec", "queue")})
         self.assertEqual({k for k in meta if meta[k] != cmeta[k]},
                          {"ring_coverage_end_ns", "mux_records_dropped", "sync_tx_clipped_at_ring_coverage"})
+
+    def test_39_reused_four_tuple_binds_each_request_to_its_connection_and_c_parity(self) -> None:
+        """One 4-tuple carries three connections: a probe's SYN and SYN-ACK whose handshake never completes (its
+        port freed without TIME_WAIT), then B and C, each with its own ISNs (B's SYN twice: a retransmission, one
+        instance) and requests whose byte counts start at 0. Each request binds to the connection whose CONN_ISN
+        is the latest at or before its receive, so all match and conn_tuples_multi_isn counts the 4-tuple once.
+        Bound to the first ISN, the probe's, none would match. Two ISNs of the 4-tuple at one stamp fail both
+        joiners."""
+        mono_base = 40_000_000_000
+        tsc = lambda m: 2 * m
+        pid = tid = 5301
+        cpu = 9
+        cli, srv = ip4("10.0.3.9"), ip4("10.0.3.1")
+        cport, sport = 41_000, 2117
+        n, step, req_len, resp_len = 3, 2_000, 64, 128
+        # (SYN stamp, client ISN, server ISN, first request's T1, requests): C's SYN after B's last request
+        conns = [(mono_base + 100, 1_000_000, 500_000_000, 0, 0),
+                 (mono_base + 1_000_000, 4_000_000, 700_000_000, mono_base + 2_000_000, n),
+                 (mono_base + 3_000_000, 7_000_000, 900_000_000, mono_base + 3_100_000, n)]
+        mono_end = mono_base + 4_000_000
+
+        def build(tdir: Path, c_syn: int) -> None:
+            tdir.mkdir()
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_end)
+            sync = lambda m: rec_clock_sync(flags=0, cpu=cpu, tid=tid, rdtsc_lo=tsc(m), mono_ns=m, rdtsc_mid=tsc(m))
+            rx, tx, mux = [sync(mono_base)], [sync(mono_base)], [sync(mono_base)]
+            for c, (syn, cli_isn, srv_isn, t_first, n_reqs) in enumerate(conns):
+                syn = c_syn if c == 2 else syn
+                isn = dict(cpu=cpu, tid=tid, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport)
+                rx.append(rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, ts=tsc(syn), first_data_seq=cli_isn,
+                                       **isn))
+                if c == 1:
+                    rx.append(rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, ts=tsc(syn + 1_000),
+                                           first_data_seq=cli_isn, **isn))
+                tx.append(rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, ts=tsc(syn + 100),
+                                       first_data_seq=srv_isn, **isn))
+                for k in range(n_reqs):
+                    t1 = t_first + k * step
+                    t3, t4e, t4x, t5e, t5x, t6 = t1 + 200, t1 + 300, t1 + 400, t1 + 600, t1 + 700, t1 + 800
+                    rx.append(rec_dpdk_pkt(is_rx=True, flags=0, cpu=cpu, tid=tid, rdtsc=tsc(t1), t0_nic_raw=0,
+                                           cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport,
+                                           tcp_seq=cli_isn + k * req_len, payload_len=req_len, port_id=0,
+                                           queue_id=0))
+                    tx.append(rec_dpdk_pkt(is_rx=False, flags=0, cpu=cpu, tid=tid, rdtsc=tsc(t6), t0_nic_raw=0,
+                                           cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport,
+                                           tcp_seq=srv_isn + k * resp_len, payload_len=resp_len))
+                    mux.append(rec_mux_req(
+                        cpu=cpu, tid=tid, t5_send_exit=tsc(t5x), dt3_epoll_ret=tsc(t5x) - tsc(t3),
+                        dt4_recv_enter=tsc(t5x) - tsc(t4e), dt4_recv_exit=tsc(t5x) - tsc(t4x),
+                        dt5_send_enter=tsc(t5x) - tsc(t5e), cli_ip=cli, srv_ip=srv, cli_port=cport,
+                        srv_port=sport, rx_bytes_end=(k + 1) * req_len, tx_bytes_end=(k + 1) * resp_len,
+                        rx_len=req_len, tx_len=resp_len, worker_id=0))
+            for recs in (rx, tx, mux):
+                recs.append(sync(mono_end))
+            common = dict(pid=pid, tid=tid, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="net_ice")
+            write_ring_file(tdir / "dpdk_5301_rx_p0_q0.ring", kind=join.SB_RING_DPDK_RX, records=rx, **common)
+            write_ring_file(tdir / "dpdk_5301_tx_p0_q0.ring", kind=join.SB_RING_DPDK_TX, records=tx, **common)
+            write_ring_file(tdir / "mux_5301_w0.ring", kind=join.SB_RING_MUX, records=mux,
+                            **{**common, "driver_name": "ntcp"})
+
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t39_") as tmp:
+            build(Path(tmp) / "reuse", conns[2][0])
+            report = self._join_both(Path(tmp) / "reuse", "ntcp")
+            meta = report["metadata"]
+            self.assertEqual((meta["matched_requests"], meta["unmatched_mux_requests"]), (2 * n, 0))
+            self.assertEqual(meta["conn_tuples_multi_isn"], 1)
+            self.assertEqual((meta["rx_packets_claimed"], meta["tx_packets_claimed"]), (2 * n, 2 * n))
+            self.assertEqual((meta["rx_end_packets_unclaimed"], meta["tx_end_packets_unclaimed"]), (0, 0))
+            # Each request took its own packets: T1 to T6, 800 ns
+            self.assertEqual([w["total_ns"] for w in report["waterfalls"]], [800] * (2 * n))
+
+            tie = Path(tmp) / "tie"
+            build(tie, conns[1][0])
+            with self.assertRaisesRegex(ValueError, "at one stamp"):
+                join.join_trace(tie, stack="ntcp")
+            join_bin = _find_trace_tool("stackbench-trace-join")
+            if join_bin is None:
+                self.skipTest("stackbench-trace-join not found: C joiner parity not checked")
+            res = subprocess.run([join_bin, "--trace-dir", str(tie), "--stack", "ntcp", "--out", str(tie / "c.json")],
+                                 capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertIn("at one stamp", res.stderr)
 
     def _join_both(self, tdir: Path, stack: str, t_start: str = "auto") -> dict:
         """The Python report, checked against the C joiner's when that is built (else the caller skips)."""

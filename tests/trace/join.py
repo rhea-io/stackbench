@@ -249,6 +249,9 @@ class ConnIsnRec:
     srv_port: int
     first_data_seq: int
     byte_offset: int
+    ring_idx: int
+    pid: int
+    mono_ns: int = 0
 
 
 @dataclass
@@ -1098,6 +1101,8 @@ def read_ring_file(path: Path, ring_idx: int) -> tuple[
                     srv_port=srv_port,
                     first_data_seq=first_data_seq,
                     byte_offset=byte_offset,
+                    ring_idx=ring_idx,
+                    pid=pid,
                 )
             )
         elif rtype in (SB_REC_DPDK_RX, SB_REC_DPDK_TX):
@@ -1387,7 +1392,8 @@ def read_compact_ring(path: Path, raw: bytes, hdr: RingHeader, ring_idx: int, ta
              flags) = REC2_CONN_ISN_STRUCT.unpack_from(mv, at)
             conn_isns.append(ConnIsnRec(
                 dir=direction, cpu=cpu_of(flags, cpu, off), tid=tid, ts=ts, cli_ip=cli_ip, srv_ip=srv_ip,
-                cli_port=cli_port, srv_port=srv_port, first_data_seq=first_data_seq, byte_offset=0))
+                cli_port=cli_port, srv_port=srv_port, first_data_seq=first_data_seq, byte_offset=0, ring_idx=ring_idx,
+                pid=pid))
         elif rtype in (SB_REC_DPDK_RX, SB_REC_DPDK_TX):
             (_t, flags, cpu, tcp_seq, rdtsc, cli_ip, srv_ip, cli_port, srv_port, payload_len,
              batch_len) = REC2_DPDK_PKT_STRUCT.unpack_from(mv, at)
@@ -1840,39 +1846,88 @@ def build_idle_intervals(idle_edges: list[IdleEdgeRec]) -> tuple[
 # Main Join & 5-Bucket Analysis Pipeline
 # ============================================================================
 
+# A CONN_ISN map: per 4-tuple (or 3-tuple: client IP, client port, server port), the priority of its records and
+# its connection instances' first stamps (CLOCK_MONOTONIC ns, ascending) and base sequence numbers
+IsnMap = dict[tuple, tuple[int, list[int], list[int]]]
+
+
+def isn_map_put(isn_map: IsnMap, key: tuple, prio: int, mono_ns: int, base_seq: int) -> None:
+    """Adds a CONN_ISN record to `isn_map` (unordered until isn_map_finish()); a higher priority's records replace
+    a lower one's."""
+    cur = isn_map.get(key)
+    if cur is None or prio > cur[0]:
+        isn_map[key] = (prio, [mono_ns], [base_seq])
+    elif prio == cur[0]:
+        cur[1].append(mono_ns)
+        cur[2].append(base_seq)
+
+
+def isn_map_finish(isn_map: IsnMap) -> None:
+    """Orders each key's records by stamp into connection instances: a run of records of one ISN (a retransmitted
+    SYN, a handshake recorded twice) is one instance, at its first stamp. Two ISNs of one key at one stamp
+    raise ValueError: neither connection comes first."""
+    for key, (prio, stamps, bases) in isn_map.items():
+        recs = sorted(zip(stamps, bases))
+        ts: list[int] = []
+        bs: list[int] = []
+        for i, (t, b) in enumerate(recs):
+            if i and recs[i - 1][0] == t and recs[i - 1][1] != b:
+                raise ValueError(f"CONN_ISN: {key} carries base sequence numbers {recs[i - 1][1]} and {b} at one "
+                                 f"stamp {t}")
+            if bs and bs[-1] == b:
+                continue
+            ts.append(t)
+            bs.append(b)
+        isn_map[key] = (prio, ts, bs)
+
+
+def isn_map_get(isn_map: IsnMap, key: tuple, t: int) -> Optional[int]:
+    """The base sequence number of the connection instance on `key` whose CONN_ISN record is the latest at or
+    before `t`, or None."""
+    entry = isn_map.get(key)
+    if entry is None:
+        return None
+    i = bisect_right(entry[1], t)
+    return entry[2][i - 1] if i else None
+
+
 def count_packet_claims(
     pkts: list[PktRec],
     claimed: Counter[int],
     end_offsets: dict[tuple[int, int, int], list[int]],
-    isn_4t: dict[tuple[int, int, int, int], tuple[int, int]],
-    isn_3t: dict[tuple[int, int, int], tuple[int, int]],
+    isn_4t: IsnMap,
+    isn_3t: IsnMap,
 ) -> tuple[int, int, int]:
     """The data segments (4-tuple, sequence number and length: a retransmission, or a second kernel record of
     one segment, counts once) that matched requests took as their RX or TX packet (`claimed` counts the
     matched requests that took each record, by id), the segments none took that hold a request record's end
     byte: the stream offsets `end_offsets` lists per (client IP, client port, server port), sorted, which a
-    segment's sequence number meets through its connection's ISN (isn_4t, else isn_3t), and the matched
+    segment's sequence number meets through the ISN of its connection at its first record (isn_4t, else
+    isn_3t), and the matched
     requests whose segment another matched request took too. A segment of several requests' bytes, or one of
     the segments a request spans, holds no unclaimed end when every request matched; an unclaimed end is a
     request whose record matched another segment, or none."""
-    segs: dict[tuple[int, int, int, int, int, int], int] = {}
+    segs: dict[tuple[int, int, int, int, int, int], tuple[int, int]] = {}  # -> (hits, first record's stamp)
     for p in pkts:
         if p.payload_len <= 0:
             continue
         key = (p.cli_ip, p.cli_port, p.srv_ip, p.srv_port, p.tcp_seq, p.payload_len)
-        segs[key] = segs.get(key, 0) + claimed.get(id(p), 0)
+        hits, first = segs.get(key, (0, p.t2_or_t6_mono_ns))
+        segs[key] = (hits + claimed.get(id(p), 0), min(first, p.t2_or_t6_mono_ns))
     n_claimed = n_unclaimed = n_shared = 0
-    for (cli_ip, cli_port, srv_ip, srv_port, seq, plen), hits in segs.items():
+    for (cli_ip, cli_port, srv_ip, srv_port, seq, plen), (hits, first) in segs.items():
         if hits:
             n_claimed += 1
             if hits >= 2:
                 n_shared += hits
             continue
         offs = end_offsets.get((cli_ip, cli_port, srv_port))
-        entry = isn_4t.get((cli_ip, cli_port, srv_ip, srv_port)) or isn_3t.get((cli_ip, cli_port, srv_port))
-        if not offs or entry is None:
+        base = isn_map_get(isn_4t, (cli_ip, cli_port, srv_ip, srv_port), first)
+        if base is None:
+            base = isn_map_get(isn_3t, (cli_ip, cli_port, srv_port), first)
+        if not offs or base is None:
             continue
-        lo = (seq - entry[1]) & 0xFFFFFFFF
+        lo = (seq - base) & 0xFFFFFFFF
         i = bisect_left(offs, lo)
         if i < len(offs) and offs[i] < lo + plen:
             n_unclaimed += 1
@@ -2246,9 +2301,16 @@ def join_trace(
         if e.state == SB_IDLE_STATE_SPAN:
             e.enter_mono_ns = cal.to_mono_ns(e.enter_raw_ts)
 
+    # CONN_ISN stamps: an eBPF ring's are CLOCK_MONOTONIC, every other ring's TSC
+    for c in all_conn_isns:
+        h = headers[c.ring_idx]
+        if h.kind in (SB_RING_EBPF, SB_RING_KTRACE) and h.clock_domain != SB_RING_CLOCK_TSC:
+            c.mono_ns = c.ts
+        else:
+            c.mono_ns = get_tsc_cal(c.ring_idx, c.pid).to_mono_ns(c.ts)
+
     # A ring that dropped records holds none after its last one, of any type (a full ring overwrites
-    # nothing): its coverage end. CONN_ISN records carry no ring and a stamp the join does not calibrate;
-    # a connection's comes before its data.
+    # nothing): its coverage end. CONN_ISN records do not count: a connection's comes before its data.
     coverage_end_by_ring: dict[int, int] = {}
 
     def cover(ring_idx: int, ts: int) -> None:
@@ -2284,11 +2346,12 @@ def join_trace(
         k: merge_intervals(v) for k, v in _tx_sub_tid_raw.items()
     }
 
-    # 5. Build CONN_ISN lookup maps (exact SYN/SYN-ACK preferred over linux_rx/tx_base)
-    rx_isn_4t: dict[tuple[int, int, int, int], tuple[int, int]] = {}  # -> (priority, base_seq)
-    rx_isn_3t: dict[tuple[int, int, int], tuple[int, int]] = {}
-    tx_isn_4t: dict[tuple[int, int, int, int], tuple[int, int]] = {}
-    tx_isn_3t: dict[tuple[int, int, int], tuple[int, int]] = {}
+    # 5. Build CONN_ISN lookup maps (exact SYN/SYN-ACK preferred over linux_rx/tx_base): each key's
+    # connection instances in time order, as a 4-tuple a closed connection freed may carry a later one
+    rx_isn_4t: IsnMap = {}
+    rx_isn_3t: IsnMap = {}
+    tx_isn_4t: IsnMap = {}
+    tx_isn_3t: IsnMap = {}
 
     for rec in all_conn_isns:
         k4 = (rec.cli_ip, rec.cli_port, rec.srv_ip, rec.srv_port)
@@ -2297,20 +2360,17 @@ def join_trace(
 
         if rec.dir in (SB_CONN_ISN_CLI_SYN, SB_CONN_ISN_LINUX_RX_BASE):
             prio = 2 if rec.dir == SB_CONN_ISN_CLI_SYN else 1
-            cur = rx_isn_4t.get(k4)
-            if cur is None or prio > cur[0]:
-                rx_isn_4t[k4] = (prio, base_seq)
-            cur3 = rx_isn_3t.get(k3)
-            if cur3 is None or prio > cur3[0]:
-                rx_isn_3t[k3] = (prio, base_seq)
+            isn_map_put(rx_isn_4t, k4, prio, rec.mono_ns, base_seq)
+            isn_map_put(rx_isn_3t, k3, prio, rec.mono_ns, base_seq)
         elif rec.dir in (SB_CONN_ISN_SRV_SYNACK, SB_CONN_ISN_LINUX_TX_BASE):
             prio = 2 if rec.dir == SB_CONN_ISN_SRV_SYNACK else 1
-            cur = tx_isn_4t.get(k4)
-            if cur is None or prio > cur[0]:
-                tx_isn_4t[k4] = (prio, base_seq)
-            cur3 = tx_isn_3t.get(k3)
-            if cur3 is None or prio > cur3[0]:
-                tx_isn_3t[k3] = (prio, base_seq)
+            isn_map_put(tx_isn_4t, k4, prio, rec.mono_ns, base_seq)
+            isn_map_put(tx_isn_3t, k3, prio, rec.mono_ns, base_seq)
+    for isn_map in (rx_isn_4t, rx_isn_3t, tx_isn_4t, tx_isn_3t):
+        isn_map_finish(isn_map)
+    # 4-tuples whose client SYNs, or server SYN-ACKs, carry more than one ISN
+    conn_tuples_multi_isn = len({k for k, v in rx_isn_4t.items() if len(v[1]) > 1}
+                                | {k for k, v in tx_isn_4t.items() if len(v[1]) > 1})
 
     rx_index = PacketIndex(all_rx_pkts, coverage_end_by_ring)
     tx_index = PacketIndex(all_tx_pkts, coverage_end_by_ring)
@@ -2332,19 +2392,21 @@ def join_trace(
         k4 = (m.cli_ip, m.cli_port, m.srv_ip, m.srv_port)
         k3 = (m.cli_ip, m.cli_port, m.srv_port)
 
-        rx_entry = rx_isn_4t.get(k4) if m.srv_ip != 0 else None
-        if rx_entry is None:
-            rx_entry = rx_isn_3t.get(k3)
-        tx_entry = tx_isn_4t.get(k4) if m.srv_ip != 0 else None
-        if tx_entry is None:
-            tx_entry = tx_isn_3t.get(k3)
+        # The request's connection: the one its 4-tuple carried when the worker entered its receive
+        t = m.t4_enter_mono_ns
+        rx_base = isn_map_get(rx_isn_4t, k4, t) if m.srv_ip != 0 else None
+        if rx_base is None:
+            rx_base = isn_map_get(rx_isn_3t, k3, t)
+        tx_base = isn_map_get(tx_isn_4t, k4, t) if m.srv_ip != 0 else None
+        if tx_base is None:
+            tx_base = isn_map_get(tx_isn_3t, k3, t)
 
-        if rx_entry is None or tx_entry is None:
+        if rx_base is None or tx_base is None:
             unmatched_count += 1
             continue
 
-        rx_end_seq = (rx_entry[1] + m.rx_bytes_end) & 0xFFFFFFFF
-        tx_end_seq = (tx_entry[1] + m.tx_bytes_end) & 0xFFFFFFFF
+        rx_end_seq = (rx_base + m.rx_bytes_end) & 0xFFFFFFFF
+        tx_end_seq = (tx_base + m.tx_bytes_end) & 0xFFFFFFFF
 
         rx_pkt = rx_index.find_covering(
             m.cli_ip, m.cli_port, m.srv_ip, m.srv_port,
@@ -2976,6 +3038,7 @@ def join_trace(
             # Matched requests whose synchronous TX claim over (T5_exit, T6) stopped at their filled socket-mux
             # ring's coverage end, before T6
             "sync_tx_clipped_at_ring_coverage": sync_tx_clipped_count,
+            "conn_tuples_multi_isn": conn_tuples_multi_isn,
             "clock_sync_pairs": len(all_clock_syncs) + len(phc_pairs),
             "clock_sync_dropped_wide": global_cal.dropped_wide,
             "conservation_max_err_ns": conservation_max_err_ns,

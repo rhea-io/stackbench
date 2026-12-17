@@ -274,6 +274,9 @@ typedef struct {
     uint16_t srv_port;
     uint32_t first_data_seq;
     uint64_t byte_offset;
+    uint32_t ring_idx;
+    uint32_t pid;
+    int64_t mono_ns;
 } ConnIsnRec;
 VEC_DEFINE(ConnIsnVec, ConnIsnRec)
 
@@ -816,7 +819,8 @@ static void *ring_chunk_decode_fn(void *arg) {
                 .dir = c->dir, .cpu = c->cpu, .tid = c->tid, .ts = c->ts,
                 .cli_ip = c->cli_ip, .srv_ip = c->srv_ip,
                 .cli_port = c->cli_port, .srv_port = c->srv_port,
-                .first_data_seq = c->first_data_seq, .byte_offset = c->byte_offset
+                .first_data_seq = c->first_data_seq, .byte_offset = c->byte_offset,
+                .ring_idx = ring_idx, .pid = hdr_pid
             };
             break;
         }
@@ -994,7 +998,8 @@ static uint64_t read_compact_ring(
                 .dir = c->dir, .cpu = COMPACT_CPU(c->flags, c->cpu), .tid = tid, .ts = c->ts,
                 .cli_ip = c->cli_ip, .srv_ip = c->srv_ip,
                 .cli_port = c->cli_port, .srv_port = c->srv_port,
-                .first_data_seq = c->first_data_seq, .byte_offset = 0
+                .first_data_seq = c->first_data_seq, .byte_offset = 0,
+                .ring_idx = ring_idx, .pid = pid
             });
             break;
         }
@@ -1334,7 +1339,8 @@ static void read_ring_file(
                 .dir = c->dir, .cpu = c->cpu, .tid = c->tid, .ts = c->ts,
                 .cli_ip = c->cli_ip, .srv_ip = c->srv_ip,
                 .cli_port = c->cli_port, .srv_port = c->srv_port,
-                .first_data_seq = c->first_data_seq, .byte_offset = c->byte_offset
+                .first_data_seq = c->first_data_seq, .byte_offset = c->byte_offset,
+                .ring_idx = ring_idx, .pid = hdr.pid
             });
             if (is_ebpf_ring) ec->conn_isn++;
             break;
@@ -1982,32 +1988,47 @@ static bool nic_cal_fit_residual_ns(const NicClockCalibrator *cal, int64_t *out)
  * CONN_ISN Lookup Hash Table & Flat CSR PacketIndex
  * ============================================================================ */
 
+/* A CONN_ISN record under its 4-tuple (srv_ip 0 in a 3-tuple map), stamp in CLOCK_MONOTONIC ns */
 typedef struct {
     uint32_t cli_ip;
     uint32_t srv_ip;
     uint16_t cli_port;
     uint16_t srv_port;
     uint8_t prio;
+    int64_t mono_ns;
     uint32_t base_seq;
+} IsnEntry;
+VEC_DEFINE(IsnEntryVec, IsnEntry)
+
+/* A key's connection instances, inst[first .. first + n) by first stamp: a 4-tuple a closed connection freed
+ * may carry a later one */
+typedef struct {
+    uint32_t cli_ip;
+    uint32_t srv_ip;
+    uint16_t cli_port;
+    uint16_t srv_port;
+    uint8_t prio;
+    uint32_t first;
+    uint32_t n;
 } IsnSlot;
+
+typedef struct {
+    int64_t mono_ns;
+    uint32_t base_seq;
+} IsnInst;
 
 typedef struct {
     IsnSlot *slots;
     size_t cap;
     size_t len;
+    IsnInst *inst;
 } IsnMap;
-
-static void isn_map_init(IsnMap *m, size_t init_cap) {
-    size_t c = 64;
-    while (c < init_cap * 2) c *= 2;
-    m->slots = (IsnSlot *)xcalloc(c, sizeof(IsnSlot));
-    m->cap = c;
-    m->len = 0;
-}
 
 static void isn_map_free(IsnMap *m) {
     free(m->slots);
+    free(m->inst);
     m->slots = NULL;
+    m->inst = NULL;
     m->cap = m->len = 0;
 }
 
@@ -2017,49 +2038,88 @@ static inline uint64_t hash_conn_key(uint32_t cli_ip, uint16_t cli_port, uint32_
     return hash_2u64(a, b);
 }
 
-static void isn_map_put(IsnMap *m, uint32_t cli_ip, uint16_t cli_port, uint32_t srv_ip, uint16_t srv_port, uint8_t prio, uint32_t base_seq) {
-    if (m->len * 2 >= m->cap) {
-        size_t nc = m->cap * 2;
-        IsnSlot *ns = (IsnSlot *)xcalloc(nc, sizeof(IsnSlot));
-        for (size_t i = 0; i < m->cap; i++) {
-            if (m->slots[i].prio != 0) {
-                size_t h = (size_t)(hash_conn_key(m->slots[i].cli_ip, m->slots[i].cli_port, m->slots[i].srv_ip, m->slots[i].srv_port) & (nc - 1));
-                while (ns[h].prio != 0) h = (h + 1) & (nc - 1);
-                ns[h] = m->slots[i];
-            }
-        }
-        free(m->slots);
-        m->slots = ns;
-        m->cap = nc;
-    }
-    size_t h = (size_t)(hash_conn_key(cli_ip, cli_port, srv_ip, srv_port) & (m->cap - 1));
-    while (m->slots[h].prio != 0) {
-        if (m->slots[h].cli_ip == cli_ip && m->slots[h].cli_port == cli_port &&
-            m->slots[h].srv_ip == srv_ip && m->slots[h].srv_port == srv_port) {
-            if (prio > m->slots[h].prio) {
-                m->slots[h].prio = prio;
-                m->slots[h].base_seq = base_seq;
-            }
-            return;
-        }
-        h = (h + 1) & (m->cap - 1);
-    }
-    m->slots[h] = (IsnSlot){cli_ip, srv_ip, cli_port, srv_port, prio, base_seq};
-    m->len++;
+/* By key, then priority (highest first), stamp and base sequence number */
+static int cmp_isn_entry(const void *a, const void *b) {
+    const IsnEntry *x = (const IsnEntry *)a, *y = (const IsnEntry *)b;
+    if (x->cli_ip != y->cli_ip) return x->cli_ip < y->cli_ip ? -1 : 1;
+    if (x->cli_port != y->cli_port) return x->cli_port < y->cli_port ? -1 : 1;
+    if (x->srv_ip != y->srv_ip) return x->srv_ip < y->srv_ip ? -1 : 1;
+    if (x->srv_port != y->srv_port) return x->srv_port < y->srv_port ? -1 : 1;
+    if (x->prio != y->prio) return x->prio > y->prio ? -1 : 1;
+    if (x->mono_ns != y->mono_ns) return x->mono_ns < y->mono_ns ? -1 : 1;
+    if (x->base_seq != y->base_seq) return x->base_seq < y->base_seq ? -1 : 1;
+    return 0;
 }
 
-static bool isn_map_get(const IsnMap *m, uint32_t cli_ip, uint16_t cli_port, uint32_t srv_ip, uint16_t srv_port, uint32_t *out_base) {
-    if (m->cap == 0) return false;
+/*
+ * join.py's isn_map_put() and isn_map_finish(): each key's records of its highest priority, by stamp, as
+ * connection instances. A run of records of one ISN (a retransmitted SYN, a handshake recorded twice) is one
+ * instance, at its first stamp. Exits 1 on two ISNs of one key at one stamp: neither connection comes first.
+ * Sorts e.
+ */
+static void isn_map_build(IsnMap *m, IsnEntryVec *e) {
+    size_t c = 64;
+    while (c < e->len * 2) c *= 2;
+    m->slots = (IsnSlot *)xcalloc(c, sizeof(IsnSlot));
+    m->cap = c;
+    m->len = 0;
+    m->inst = (IsnInst *)xmalloc((e->len ? e->len : 1) * sizeof(IsnInst));
+    if (e->len) qsort(e->data, e->len, sizeof(IsnEntry), cmp_isn_entry);
+    uint32_t n_inst = 0;
+    for (size_t i = 0; i < e->len;) {
+        const IsnEntry *k = &e->data[i];
+        size_t j = i;
+        uint32_t first = n_inst;
+        for (; j < e->len; j++) {
+            const IsnEntry *r = &e->data[j];
+            if (r->cli_ip != k->cli_ip || r->cli_port != k->cli_port || r->srv_ip != k->srv_ip ||
+                r->srv_port != k->srv_port)
+                break;
+            if (r->prio != k->prio) continue;
+            if (j > i && r->mono_ns == r[-1].mono_ns && r->base_seq != r[-1].base_seq) {
+                fprintf(stderr, "ERROR: CONN_ISN: %08x:%u -> %08x:%u carries base sequence numbers %u and %u at one "
+                        "stamp %" PRId64 "\n", r->cli_ip, r->cli_port, r->srv_ip, r->srv_port, r[-1].base_seq,
+                        r->base_seq, r->mono_ns);
+                exit(1);
+            }
+            if (n_inst > first && m->inst[n_inst - 1].base_seq == r->base_seq) continue;
+            m->inst[n_inst++] = (IsnInst){r->mono_ns, r->base_seq};
+        }
+        size_t h = (size_t)(hash_conn_key(k->cli_ip, k->cli_port, k->srv_ip, k->srv_port) & (m->cap - 1));
+        while (m->slots[h].prio != 0) h = (h + 1) & (m->cap - 1);
+        m->slots[h] = (IsnSlot){k->cli_ip, k->srv_ip, k->cli_port, k->srv_port, k->prio, first, n_inst - first};
+        m->len++;
+        i = j;
+    }
+}
+
+static const IsnSlot *isn_map_slot(const IsnMap *m, uint32_t cli_ip, uint16_t cli_port, uint32_t srv_ip, uint16_t srv_port) {
+    if (m->cap == 0) return NULL;
     size_t h = (size_t)(hash_conn_key(cli_ip, cli_port, srv_ip, srv_port) & (m->cap - 1));
     while (m->slots[h].prio != 0) {
         if (m->slots[h].cli_ip == cli_ip && m->slots[h].cli_port == cli_port &&
-            m->slots[h].srv_ip == srv_ip && m->slots[h].srv_port == srv_port) {
-            *out_base = m->slots[h].base_seq;
-            return true;
-        }
+            m->slots[h].srv_ip == srv_ip && m->slots[h].srv_port == srv_port)
+            return &m->slots[h];
         h = (h + 1) & (m->cap - 1);
     }
-    return false;
+    return NULL;
+}
+
+/* The base sequence number of the connection instance on the key whose CONN_ISN record is the latest at or
+ * before t */
+static bool isn_map_get(const IsnMap *m, uint32_t cli_ip, uint16_t cli_port, uint32_t srv_ip, uint16_t srv_port, int64_t t, uint32_t *out_base) {
+    const IsnSlot *s = isn_map_slot(m, cli_ip, cli_port, srv_ip, srv_port);
+    if (!s) return false;
+    const IsnInst *in = &m->inst[s->first];
+    size_t lo = 0, hi = s->n; /* the first instance after t */
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (in[mid].mono_ns <= t) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == 0) return false;
+    *out_base = in[lo - 1].base_seq;
+    return true;
 }
 
 static inline bool seq_in_packet(uint32_t target_seq, uint32_t pkt_seq, uint32_t payload_len) {
@@ -5232,8 +5292,8 @@ static void *join_chunk_fn(void *arg) {
         const MuxReqRec *mj = &all_mux[msort ? msort[j].orig_idx : j];
         uint32_t rb = 0, tb = 0;
         if (mj->srv_ip != 0 &&
-            isn_map_get(c->rx_isn_4t, mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, &rb) &&
-            isn_map_get(c->tx_isn_4t, mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, &tb)) {
+            isn_map_get(c->rx_isn_4t, mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, mj->t4_enter_mono_ns, &rb) &&
+            isn_map_get(c->tx_isn_4t, mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, mj->t4_enter_mono_ns, &tb)) {
             uint32_t rseq = rb + mj->rx_bytes_end;
             uint32_t tseq = tb + mj->tx_bytes_end;
             size_t hr = (size_t)(hash_end_key(mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, rseq) & rx_mask);
@@ -5265,8 +5325,8 @@ static void *join_chunk_fn(void *arg) {
             const MuxReqRec *mj = &all_mux[msort ? msort[j].orig_idx : j];
             uint32_t rb = 0, tb = 0;
             if (mj->srv_ip != 0 &&
-                isn_map_get(c->rx_isn_4t, mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, &rb) &&
-                isn_map_get(c->tx_isn_4t, mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, &tb)) {
+                isn_map_get(c->rx_isn_4t, mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, mj->t4_enter_mono_ns, &rb) &&
+                isn_map_get(c->tx_isn_4t, mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, mj->t4_enter_mono_ns, &tb)) {
                 uint32_t rseq = rb + mj->rx_bytes_end;
                 uint32_t tseq = tb + mj->tx_bytes_end;
                 size_t hr = (size_t)(hash_end_key(mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, rseq) & rx_mask);
@@ -5494,6 +5554,7 @@ typedef struct {
     uint32_t cli_ip, srv_ip, seq, len;
     uint16_t cli_port, srv_port;
     uint32_t hits;
+    int64_t t; /* the record's stamp */
 } ClaimSeg;
 
 /* A request record's end byte as a stream offset, under its (client IP, client port, server port). */
@@ -5539,8 +5600,8 @@ static ClaimEnd *end_byte_offsets(const MuxReqVec *mux, bool tx) {
  * join.py's count_packet_claims(): the data segments (4-tuple, sequence number and length: a retransmission,
  * or a second kernel record of one segment, counts once) that matched requests took as their RX or TX packet
  * (hits[i] matched requests took pkts[i]), the segments none took that hold a request record's end byte (ends,
- * n_ends sorted by end_byte_offsets()), which a segment's sequence number meets through its connection's ISN
- * (isn_4t, else isn_3t), and the matched requests whose segment another matched request took too. A segment of
+ * n_ends sorted by end_byte_offsets()), which a segment's sequence number meets through the ISN of its
+ * connection at its first record (isn_4t, else isn_3t), and the matched requests whose segment another matched request took too. A segment of
  * several requests' bytes, or one of the segments a request spans, holds no unclaimed end when every request
  * matched; an unclaimed end is a request whose record matched another segment, or none.
  */
@@ -5552,15 +5613,17 @@ static void count_packet_claims(const PktRec *pkts, size_t n, const uint32_t *hi
     for (size_t i = 0; i < n; i++) {
         const PktRec *p = &pkts[i];
         if (p->payload_len == 0) continue;
-        v[m++] = (ClaimSeg){p->cli_ip, p->srv_ip, p->tcp_seq, p->payload_len, p->cli_port, p->srv_port, hits[i]};
+        v[m++] = (ClaimSeg){p->cli_ip, p->srv_ip, p->tcp_seq, p->payload_len, p->cli_port, p->srv_port, hits[i],
+                            p->t2_or_t6_mono_ns};
     }
     qsort(v, m, sizeof(*v), cmp_claim_seg);
     int64_t claimed = 0, unclaimed = 0, shared = 0;
     for (size_t i = 0; i < m;) {
         size_t j = i;
-        int64_t h = 0;
+        int64_t h = 0, first = v[i].t;
         while (j < m && cmp_claim_seg(&v[i], &v[j]) == 0) {
             h += v[j].hits;
+            if (v[j].t < first) first = v[j].t;
             j++;
         }
         const ClaimSeg *g = &v[i];
@@ -5571,8 +5634,8 @@ static void count_packet_claims(const PktRec *pkts, size_t n, const uint32_t *hi
             continue;
         }
         uint32_t base = 0;
-        if (!isn_map_get(isn_4t, g->cli_ip, g->cli_port, g->srv_ip, g->srv_port, &base) &&
-            !isn_map_get(isn_3t, g->cli_ip, g->cli_port, 0, g->srv_port, &base))
+        if (!isn_map_get(isn_4t, g->cli_ip, g->cli_port, g->srv_ip, g->srv_port, first, &base) &&
+            !isn_map_get(isn_3t, g->cli_ip, g->cli_port, 0, g->srv_port, first, &base))
             continue;
         ClaimEnd key = {g->cli_ip, g->cli_port, g->srv_port, g->seq - base};
         size_t lo = 0, hi = n_ends; /* the first end at or after key */
@@ -5962,9 +6025,20 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
         }
     }
 
+    /* CONN_ISN stamps: an eBPF ring's are CLOCK_MONOTONIC, every other ring's TSC */
+    for (size_t i = 0; i < all_isn.len; i++) {
+        ConnIsnRec *c = &all_isn.data[i];
+        const RingHeader *h = &headers.data[c->ring_idx];
+        if ((h->kind == SB_RING_EBPF || h->kind == SB_RING_KTRACE) && h->clock_domain != SB_RING_CLOCK_TSC) {
+            c->mono_ns = (int64_t)c->ts;
+        } else {
+            const TscCalibrator *cal = select_tsc_cal(c->ring_idx, c->pid, &global_cal, ring_cals, n_rings, &pid_cals, &fallback_cal, &headers, global_tsc_hint);
+            c->mono_ns = tsc_cal_to_mono(cal, c->ts);
+        }
+    }
+
     /* A ring that dropped records holds none after its last one, of any type (a full ring overwrites
-     * nothing): its coverage end. CONN_ISN records carry no ring and a stamp the join does not calibrate;
-     * a connection's comes before its data. */
+     * nothing): its coverage end. CONN_ISN records do not count: a connection's comes before its data. */
     int64_t *cov_end = (int64_t *)xcalloc(n_rings ? n_rings : 1, sizeof(int64_t));
     uint8_t *cov_has = (uint8_t *)xcalloc(n_rings ? n_rings : 1, sizeof(uint8_t));
     for (size_t i = 0; i < all_cs.len; i++) cover_ring(&headers, cov_end, cov_has, all_cs.data[i].ring_idx, (int64_t)all_cs.data[i].mono_ns);
@@ -6007,22 +6081,35 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
 
     /* 5. Build CONN_ISN maps and PacketIndex */
     IsnMap rx_isn_4t, rx_isn_3t, tx_isn_4t, tx_isn_3t;
-    isn_map_init(&rx_isn_4t, 64);
-    isn_map_init(&rx_isn_3t, 64);
-    isn_map_init(&tx_isn_4t, 64);
-    isn_map_init(&tx_isn_3t, 64);
-
-    for (size_t i = 0; i < all_isn.len; i++) {
-        const ConnIsnRec *rec = &all_isn.data[i];
-        uint32_t base_seq = (uint32_t)(rec->first_data_seq - (uint32_t)rec->byte_offset);
-        if (rec->dir == SB_CONN_ISN_CLI_SYN || rec->dir == SB_CONN_ISN_LINUX_RX_BASE) {
-            uint8_t prio = (rec->dir == SB_CONN_ISN_CLI_SYN) ? 2 : 1;
-            isn_map_put(&rx_isn_4t, rec->cli_ip, rec->cli_port, rec->srv_ip, rec->srv_port, prio, base_seq);
-            isn_map_put(&rx_isn_3t, rec->cli_ip, rec->cli_port, 0, rec->srv_port, prio, base_seq);
-        } else if (rec->dir == SB_CONN_ISN_SRV_SYNACK || rec->dir == SB_CONN_ISN_LINUX_TX_BASE) {
-            uint8_t prio = (rec->dir == SB_CONN_ISN_SRV_SYNACK) ? 2 : 1;
-            isn_map_put(&tx_isn_4t, rec->cli_ip, rec->cli_port, rec->srv_ip, rec->srv_port, prio, base_seq);
-            isn_map_put(&tx_isn_3t, rec->cli_ip, rec->cli_port, 0, rec->srv_port, prio, base_seq);
+    int64_t conn_tuples_multi_isn = 0;
+    {
+        IsnEntryVec rx4 = {0}, rx3 = {0}, tx4 = {0}, tx3 = {0};
+        for (size_t i = 0; i < all_isn.len; i++) {
+            const ConnIsnRec *rec = &all_isn.data[i];
+            uint32_t base_seq = (uint32_t)(rec->first_data_seq - (uint32_t)rec->byte_offset);
+            if (rec->dir == SB_CONN_ISN_CLI_SYN || rec->dir == SB_CONN_ISN_LINUX_RX_BASE) {
+                uint8_t prio = (rec->dir == SB_CONN_ISN_CLI_SYN) ? 2 : 1;
+                IsnEntryVec_push(&rx4, (IsnEntry){rec->cli_ip, rec->srv_ip, rec->cli_port, rec->srv_port, prio, rec->mono_ns, base_seq});
+                IsnEntryVec_push(&rx3, (IsnEntry){rec->cli_ip, 0, rec->cli_port, rec->srv_port, prio, rec->mono_ns, base_seq});
+            } else if (rec->dir == SB_CONN_ISN_SRV_SYNACK || rec->dir == SB_CONN_ISN_LINUX_TX_BASE) {
+                uint8_t prio = (rec->dir == SB_CONN_ISN_SRV_SYNACK) ? 2 : 1;
+                IsnEntryVec_push(&tx4, (IsnEntry){rec->cli_ip, rec->srv_ip, rec->cli_port, rec->srv_port, prio, rec->mono_ns, base_seq});
+                IsnEntryVec_push(&tx3, (IsnEntry){rec->cli_ip, 0, rec->cli_port, rec->srv_port, prio, rec->mono_ns, base_seq});
+            }
+        }
+        isn_map_build(&rx_isn_4t, &rx4);
+        isn_map_build(&rx_isn_3t, &rx3);
+        isn_map_build(&tx_isn_4t, &tx4);
+        isn_map_build(&tx_isn_3t, &tx3);
+        free(rx4.data); free(rx3.data); free(tx4.data); free(tx3.data);
+        /* 4-tuples whose client SYNs, or server SYN-ACKs, carry more than one ISN */
+        for (size_t i = 0; i < rx_isn_4t.cap; i++)
+            if (rx_isn_4t.slots[i].prio != 0 && rx_isn_4t.slots[i].n > 1) conn_tuples_multi_isn++;
+        for (size_t i = 0; i < tx_isn_4t.cap; i++) {
+            const IsnSlot *s = &tx_isn_4t.slots[i];
+            if (s->prio == 0 || s->n <= 1) continue;
+            const IsnSlot *r = isn_map_slot(&rx_isn_4t, s->cli_ip, s->cli_port, s->srv_ip, s->srv_port);
+            if (!r || r->n <= 1) conn_tuples_multi_isn++;
         }
     }
 
@@ -6147,10 +6234,10 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
             }
             const MuxReqRec *m = &all_mux.data[msort ? msort[i].orig_idx : i];
             uint32_t rx_base = 0, tx_base = 0;
-            bool has_rx = (m->srv_ip != 0 && isn_map_get(&rx_isn_4t, m->cli_ip, m->cli_port, m->srv_ip, m->srv_port, &rx_base))
-                       || isn_map_get(&rx_isn_3t, m->cli_ip, m->cli_port, 0, m->srv_port, &rx_base);
-            bool has_tx = (m->srv_ip != 0 && isn_map_get(&tx_isn_4t, m->cli_ip, m->cli_port, m->srv_ip, m->srv_port, &tx_base))
-                       || isn_map_get(&tx_isn_3t, m->cli_ip, m->cli_port, 0, m->srv_port, &tx_base);
+            bool has_rx = (m->srv_ip != 0 && isn_map_get(&rx_isn_4t, m->cli_ip, m->cli_port, m->srv_ip, m->srv_port, m->t4_enter_mono_ns, &rx_base))
+                       || isn_map_get(&rx_isn_3t, m->cli_ip, m->cli_port, 0, m->srv_port, m->t4_enter_mono_ns, &rx_base);
+            bool has_tx = (m->srv_ip != 0 && isn_map_get(&tx_isn_4t, m->cli_ip, m->cli_port, m->srv_ip, m->srv_port, m->t4_enter_mono_ns, &tx_base))
+                       || isn_map_get(&tx_isn_3t, m->cli_ip, m->cli_port, 0, m->srv_port, m->t4_enter_mono_ns, &tx_base);
             if (!has_rx || !has_tx) { unmatched_count++; continue; }
             uint32_t rx_end_seq = rx_base + m->rx_bytes_end;
             uint32_t tx_end_seq = tx_base + m->tx_bytes_end;
@@ -6232,8 +6319,8 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
             const MuxReqRec *mj = &all_mux.data[msort ? msort[j].orig_idx : j];
             uint32_t rb = 0, tb = 0;
             if (mj->srv_ip != 0 &&
-                isn_map_get(&rx_isn_4t, mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, &rb) &&
-                isn_map_get(&tx_isn_4t, mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, &tb)) {
+                isn_map_get(&rx_isn_4t, mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, mj->t4_enter_mono_ns, &rb) &&
+                isn_map_get(&tx_isn_4t, mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, mj->t4_enter_mono_ns, &tb)) {
                 uint32_t rseq = rb + mj->rx_bytes_end;
                 uint32_t tseq = tb + mj->tx_bytes_end;
                 size_t hr = (size_t)(hash_end_key(mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, rseq) & rx_mask);
@@ -6263,8 +6350,8 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
                 const MuxReqRec *mj = &all_mux.data[msort ? msort[j].orig_idx : j];
                 uint32_t rb = 0, tb = 0;
                 if (mj->srv_ip != 0 &&
-                    isn_map_get(&rx_isn_4t, mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, &rb) &&
-                    isn_map_get(&tx_isn_4t, mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, &tb)) {
+                    isn_map_get(&rx_isn_4t, mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, mj->t4_enter_mono_ns, &rb) &&
+                    isn_map_get(&tx_isn_4t, mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, mj->t4_enter_mono_ns, &tb)) {
                     uint32_t rseq = rb + mj->rx_bytes_end;
                     uint32_t tseq = tb + mj->tx_bytes_end;
                     size_t hr = (size_t)(hash_end_key(mj->cli_ip, mj->cli_port, mj->srv_ip, mj->srv_port, rseq) & rx_mask);
@@ -6301,10 +6388,10 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
             }
         } else {
             uint32_t rx_base = 0, tx_base = 0;
-            bool has_rx = (m->srv_ip != 0 && isn_map_get(&rx_isn_4t, m->cli_ip, m->cli_port, m->srv_ip, m->srv_port, &rx_base))
-                       || isn_map_get(&rx_isn_3t, m->cli_ip, m->cli_port, 0, m->srv_port, &rx_base);
-            bool has_tx = (m->srv_ip != 0 && isn_map_get(&tx_isn_4t, m->cli_ip, m->cli_port, m->srv_ip, m->srv_port, &tx_base))
-                       || isn_map_get(&tx_isn_3t, m->cli_ip, m->cli_port, 0, m->srv_port, &tx_base);
+            bool has_rx = (m->srv_ip != 0 && isn_map_get(&rx_isn_4t, m->cli_ip, m->cli_port, m->srv_ip, m->srv_port, m->t4_enter_mono_ns, &rx_base))
+                       || isn_map_get(&rx_isn_3t, m->cli_ip, m->cli_port, 0, m->srv_port, m->t4_enter_mono_ns, &rx_base);
+            bool has_tx = (m->srv_ip != 0 && isn_map_get(&tx_isn_4t, m->cli_ip, m->cli_port, m->srv_ip, m->srv_port, m->t4_enter_mono_ns, &tx_base))
+                       || isn_map_get(&tx_isn_3t, m->cli_ip, m->cli_port, 0, m->srv_port, m->t4_enter_mono_ns, &tx_base);
             if (!has_rx || !has_tx) {
                 unmatched_count++;
                 continue;
@@ -6610,6 +6697,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     /* Matched requests whose synchronous TX claim over (T5_exit, T6) stopped at their filled socket-mux ring's
      * coverage end, before T6 */
     fprintf(out, "    \"sync_tx_clipped_at_ring_coverage\": %" PRId64 ",\n", sync_tx_clipped);
+    fprintf(out, "    \"conn_tuples_multi_isn\": %" PRId64 ",\n", conn_tuples_multi_isn);
     fprintf(out, "    \"clock_sync_pairs\": %zu,\n", all_cs.len + ebpf_meta.phc_sync.len);
     fprintf(out, "    \"clock_sync_dropped_wide\": %zu,\n", clock_sync_dropped_wide);
     fprintf(out, "    \"conservation_max_err_ns\": %" PRId64 ",\n", conservation_max_err_ns);
