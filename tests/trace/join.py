@@ -2554,6 +2554,7 @@ def join_trace(
         return merge_intervals(ivs)
 
     conservation_max_err_ns = 0
+    sync_tx_clipped_count = 0
     claimed_kernel_exec_by_cpu: dict[int, list[Interval]] = defaultdict(list)
 
     for w_key, w_reqs in reqs_by_worker.items():
@@ -2713,7 +2714,14 @@ def join_trace(
                 and r.tx_pkt.tid == r.mux.tid
                 and r.mux.tid != 0
             ):
-                tx_cand = slice_intervals(rem, r.t5_exit, t6)
+                # A filled socket-mux ring holds no idle or TX-submit record after its last one: past it the
+                # worker may have been idle, so the claim stops there (and the request is counted)
+                tx_hi = t6
+                mux_cov = coverage_end_by_ring.get(r.mux.ring_idx)
+                if mux_cov is not None and mux_cov < t6:
+                    tx_hi = mux_cov
+                    sync_tx_clipped_count += 1
+                tx_cand = slice_intervals(rem, r.t5_exit, tx_hi)
                 if tx_cand and has_tx_submit:
                     tx_cand = intersect_intervals(tx_cand, slice_intervals(tx_sub_full, r.t5_exit, t6))
                 if tx_cand and all_worker_user_exec:
@@ -2965,6 +2973,9 @@ def join_trace(
             # Each ring that dropped records: its last record's time (CLOCK_MONOTONIC ns), by file name
             "ring_coverage_end_ns": {headers[i].path.name: coverage_end_by_ring[i]
                                      for i in sorted(coverage_end_by_ring)},
+            # Matched requests whose synchronous TX claim over (T5_exit, T6) stopped at their filled socket-mux
+            # ring's coverage end, before T6
+            "sync_tx_clipped_at_ring_coverage": sync_tx_clipped_count,
             "clock_sync_pairs": len(all_clock_syncs) + len(phc_pairs),
             "clock_sync_dropped_wide": global_cal.dropped_wide,
             "conservation_max_err_ns": conservation_max_err_ns,

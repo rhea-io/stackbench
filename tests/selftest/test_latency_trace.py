@@ -529,6 +529,7 @@ def validate_report_schema(tc: unittest.TestCase, report: dict) -> None:
         "rx_end_packets_unclaimed",
         "tx_packets_claimed",
         "tx_end_packets_unclaimed",
+        "sync_tx_clipped_at_ring_coverage",
     ):
         tc.assertIn(key, meta)
     tc.assertIsInstance(meta["hw_rx_ts"], bool)
@@ -552,6 +553,7 @@ def validate_report_schema(tc: unittest.TestCase, report: dict) -> None:
         "rx_end_packets_unclaimed",
         "tx_packets_claimed",
         "tx_end_packets_unclaimed",
+        "sync_tx_clipped_at_ring_coverage",
     ):
         tc.assertIsInstance(meta[int_key], int)
     tc.assertIsInstance(meta["ebpf_records_by_type"], dict)
@@ -5044,6 +5046,96 @@ class LatencyTraceTest(unittest.TestCase):
                 outside += 1
         # Lookups the +-64 window missed but the fallback answered
         self.assertGreater(outside, 100)
+
+    def test_38_sync_tx_claim_stops_at_a_filled_mux_ring_and_c_parity(self) -> None:
+        """epoll_uring sync TX: each request's kernel TX (T5_exit, T6) on the worker's thread is exec, minus its
+        socket-mux idle. The socket-mux ring fills at the last request's T5_exit, before its T6: past that
+        record the ring holds no idle edge, so the claim stops there and the 400 ns go to queue, the request
+        counted in sync_tx_clipped_at_ring_coverage. Control: the same records, nothing dropped, claim all 400 ns."""
+        mono_base = 99_000_000_000
+        mono_end = mono_base + 50_000_000
+        tsc = lambda m: 2 * m
+        cli, srv = ip4("10.99.0.2"), ip4("10.99.0.1")
+        sport, pid, tid, cpu = 2117, 8700, 8701, 2
+        n = 3
+
+        def build(tdir: Path, dropped: int) -> dict:
+            tdir.mkdir()
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_end)
+            (tdir / "ebpf_meta.json").write_text(json.dumps(
+                {"mode": "linux", "pid": 8790, "iface": "enp3s0f0", "driver_name": "ixgbe", "hw_rx_ts": False,
+                 "phc_index": -1, "phc_sync": []}), encoding="utf-8")
+            sync = lambda m: rec_clock_sync(flags=0, cpu=cpu, tid=tid, rdtsc_lo=tsc(m), mono_ns=m, rdtsc_mid=tsc(m))
+            # A full ring holds no late clock sync: the early pair calibrates it
+            mux = [sync(mono_base), sync(mono_base + 1_000_000)]
+            ebpf: list[bytes] = []
+            idle_enter = mono_base + 1_500_000
+            exp: dict = {"t5x": [], "t6": []}
+            for k in range(n):
+                cport = 58_100 + k
+                cli_isn, srv_isn = 300_000 + k * 1_000, 400_000 + k * 1_000
+                t1 = mono_base + 2_000_000 + k * 10_000
+                t2, t3 = t1 + 150, t1 + 300
+                t4e = t3 + 100
+                t4x, t5e, t5x = t4e + 50, t4e + 950, t4e + 1_000
+                t6 = t5x + 400
+                exp["t5x"].append(t5x)
+                exp["t6"].append(t6)
+                ebpf += [
+                    rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=cpu, tid=0, ts=mono_base + 100, cli_ip=cli,
+                                 srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn),
+                    rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=cpu, tid=tid, ts=mono_base + 200,
+                                 cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn),
+                    rec_ebpf_pkt(is_rx=True, flags=join.SB_EBPF_FLAG_HAS_T1_SW, cpu=cpu, tid=0, t2_or_t6_mono_ns=t2,
+                                 t0_hwtstamp_ns=0, t1_skb_tstamp_ns=t1, cli_ip=cli, srv_ip=srv, cli_port=cport,
+                                 srv_port=sport, tcp_seq=cli_isn, payload_len=64),
+                    rec_ebpf_pkt(is_rx=False, flags=0, cpu=cpu, tid=tid, t2_or_t6_mono_ns=t6, t0_hwtstamp_ns=0,
+                                 t1_skb_tstamp_ns=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport,
+                                 tcp_seq=srv_isn, payload_len=64),
+                ]
+                # The worker waits in epoll_wait from after the previous request's TX until T3
+                mux += [
+                    rec_idle_edge(layer=join.SB_IDLE_LAYER_MUX_EPOLL, state=join.SB_IDLE_STATE_ENTER, cpu=cpu,
+                                  ts=tsc(idle_enter), tid=tid, port_or_worker=0),
+                    rec_idle_edge(layer=join.SB_IDLE_LAYER_MUX_EPOLL, state=join.SB_IDLE_STATE_EXIT, cpu=cpu,
+                                  ts=tsc(t3), tid=tid, port_or_worker=0),
+                    rec_mux_req(cpu=cpu, tid=tid, t5_send_exit=tsc(t5x), dt3_epoll_ret=tsc(t5x) - tsc(t3),
+                                dt4_recv_enter=tsc(t5x) - tsc(t4e), dt4_recv_exit=tsc(t5x) - tsc(t4x),
+                                dt5_send_enter=tsc(t5x) - tsc(t5e), cli_ip=cli, srv_ip=srv, cli_port=cport,
+                                srv_port=sport, rx_bytes_end=64, tx_bytes_end=64, rx_len=64, tx_len=64,
+                                worker_id=0, has_t3=True),
+                ]
+                idle_enter = t6 + 100
+            write_ring_file(tdir / "ebpf_8790.ring", kind=join.SB_RING_EBPF, pid=8790, tid=8790, port_or_worker=0,
+                            queue_id=0, hw_rx_ts=False, driver_name="ixgbe", records=ebpf)
+            write_ring_file(tdir / "mux_8700_w0.ring", kind=join.SB_RING_MUX, pid=pid, tid=tid, port_or_worker=0,
+                            queue_id=0, hw_rx_ts=False, driver_name="epoll_uring", records=mux, dropped=dropped)
+            return exp
+
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t38_") as tmp:
+            exp = build(Path(tmp) / "fill", dropped=5)
+            build(Path(tmp) / "control", dropped=0)
+            fill = self._join_both(Path(tmp) / "fill", "epoll_uring")
+            control = self._join_both(Path(tmp) / "control", "epoll_uring")
+
+        meta, cmeta = fill["metadata"], control["metadata"]
+        self.assertEqual(meta["matched_requests"], n)
+        self.assertEqual(meta["ring_coverage_end_ns"], {"mux_8700_w0.ring": exp["t5x"][-1]})
+        self.assertEqual(meta["sync_tx_clipped_at_ring_coverage"], 1)
+        self.assertEqual(cmeta["sync_tx_clipped_at_ring_coverage"], 0)
+        wf, cwf = ({w["request_id"]: w["buckets_ns"] for w in r["waterfalls"]} for r in (fill, control))
+        for k in range(n):
+            # RX softirq [T1, T2) + user [T4_enter, T5_exit) + kernel TX (T5_exit, T6)
+            self.assertEqual(cwf[k]["exec"], 150 + 1_000 + 400, cwf[k])
+            self.assertEqual(cwf[k]["queue"], 0, cwf[k])
+        for k in range(n - 1):
+            self.assertEqual(wf[k], cwf[k])
+        self.assertEqual(wf[n - 1]["exec"], 150 + 1_000, wf[n - 1])
+        self.assertEqual(wf[n - 1]["queue"], 400, wf[n - 1])
+        self.assertEqual({k: v for k, v in wf[n - 1].items() if k not in ("exec", "queue")},
+                         {k: v for k, v in cwf[n - 1].items() if k not in ("exec", "queue")})
+        self.assertEqual({k for k in meta if meta[k] != cmeta[k]},
+                         {"ring_coverage_end_ns", "mux_records_dropped", "sync_tx_clipped_at_ring_coverage"})
 
     def _join_both(self, tdir: Path, stack: str, t_start: str = "auto") -> dict:
         """The Python report, checked against the C joiner's when that is built (else the caller skips)."""

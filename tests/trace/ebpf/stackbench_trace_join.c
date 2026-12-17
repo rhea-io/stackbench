@@ -3832,7 +3832,10 @@ typedef struct {
     const IvVec *tx_sub_pw;
     const IvMap *tx_submit_by_tid;
     IvMap *shared_claimed_kexec; /* NULL -> thread-local IvMap for disjoint parallel slice */
+    const int64_t *cov_end;      /* coverage end of each ring that dropped records (cov_has) */
+    const uint8_t *cov_has;
     int64_t max_err_ns;
+    int64_t sync_tx_clipped;
 } FiveBucketSliceCtx;
 
 static void *run_5bucket_slice_fn(void *arg) {
@@ -3858,6 +3861,7 @@ static void *run_5bucket_slice_fn(void *arg) {
     const IvMap *mux_idle_by_tid = c->mux_idle_by_tid;
     const IvVec *tx_sub_pw = c->tx_sub_pw;
     const IvMap *tx_submit_by_tid = c->tx_submit_by_tid;
+    int64_t sync_tx_clipped = 0;
 
     IvMap local_kexec;
     IvMap *claimed_kexec = c->shared_claimed_kexec;
@@ -4128,7 +4132,14 @@ static void *run_5bucket_slice_fn(void *arg) {
                 t6 > r->t5_exit &&
                 r->tx_tid == r->mux_tid &&
                 r->mux_tid != 0) {
-                iv_slice(rem.data, rem.len, r->t5_exit, t6, &tmp1);
+                /* A filled socket-mux ring holds no idle or TX-submit record after its last one: past it the
+                 * worker may have been idle, so the claim stops there (and the request is counted) */
+                int64_t tx_hi = t6;
+                if (c->cov_has[r->mux_ring_idx] && c->cov_end[r->mux_ring_idx] < t6) {
+                    tx_hi = c->cov_end[r->mux_ring_idx];
+                    sync_tx_clipped++;
+                }
+                iv_slice(rem.data, rem.len, r->t5_exit, tx_hi, &tmp1);
                 if (tmp1.len > 0 && has_tx_submit) {
                     iv_slice(tx_sub_full->data, tx_sub_full->len, r->t5_exit, t6, &tmp2);
                     iv_intersect(tmp1.data, tmp1.len, tmp2.data, tmp2.len, &tmp3);
@@ -4332,6 +4343,7 @@ static void *run_5bucket_slice_fn(void *arg) {
     IvVec_free(&notify_parts); IvVec_free(&notify_ivs); IvVec_free(&queue_ivs);
     IvVec_free(&tmp1); IvVec_free(&tmp2); IvVec_free(&tmp3); IvVec_free(&tmp4);
     c->max_err_ns = max_err_ns;
+    c->sync_tx_clipped = sync_tx_clipped;
     return NULL;
 }
 
@@ -4350,6 +4362,9 @@ static int64_t run_5bucket_attribution(
     const IvMap *mux_idle_by_tid,
     const IvMap *tx_submit_by_pw,
     const IvMap *tx_submit_by_tid,
+    const int64_t *cov_end,
+    const uint8_t *cov_has,
+    int64_t *sync_tx_clipped,
     U32Vec *flat_prec_ids
 ) {
     WorkerGroupMap wgroups;
@@ -4508,7 +4523,8 @@ static int64_t run_5bucket_attribution(
                         .wakeup_by_tid = wakeup_by_tid, .dpdk_idle_by_pq = dpdk_idle_by_pq,
                         .mux_idle_pw = mux_idle_pw, .mux_idle_by_tid = mux_idle_by_tid,
                         .tx_sub_pw = tx_sub_pw, .tx_submit_by_tid = tx_submit_by_tid,
-                        .shared_claimed_kexec = NULL, .max_err_ns = 0
+                        .shared_claimed_kexec = NULL, .cov_end = cov_end, .cov_has = cov_has,
+                        .max_err_ns = 0, .sync_tx_clipped = 0
                     };
                 }
                 for (int t = 1; t < nt; t++) pthread_create(&sth[t], NULL, run_5bucket_slice_fn, &sctx[t]);
@@ -4516,6 +4532,7 @@ static int64_t run_5bucket_attribution(
                 for (int t = 1; t < nt; t++) pthread_join(sth[t], NULL);
                 for (int t = 0; t < nt; t++) {
                     if (sctx[t].max_err_ns > conservation_max_err_ns) conservation_max_err_ns = sctx[t].max_err_ns;
+                    *sync_tx_clipped += sctx[t].sync_tx_clipped;
                 }
                 ran_parallel = true;
             }
@@ -4534,10 +4551,12 @@ static int64_t run_5bucket_attribution(
                 .wakeup_by_tid = wakeup_by_tid, .dpdk_idle_by_pq = dpdk_idle_by_pq,
                 .mux_idle_pw = mux_idle_pw, .mux_idle_by_tid = mux_idle_by_tid,
                 .tx_sub_pw = tx_sub_pw, .tx_submit_by_tid = tx_submit_by_tid,
-                .shared_claimed_kexec = &claimed_kernel_exec_by_cpu, .max_err_ns = 0
+                .shared_claimed_kexec = &claimed_kernel_exec_by_cpu, .cov_end = cov_end, .cov_has = cov_has,
+                .max_err_ns = 0, .sync_tx_clipped = 0
             };
             run_5bucket_slice_fn(&sctx);
             if (sctx.max_err_ns > conservation_max_err_ns) conservation_max_err_ns = sctx.max_err_ns;
+            *sync_tx_clipped += sctx.sync_tx_clipped;
         }
 
         if (has_any_dpdk) chunk_cnt_free(&chunk_cnts);
@@ -6418,11 +6437,12 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
 
     bool is_afpacket = (strcmp(ebpf_meta.mode, "afpacket") == 0);
     U32Vec flat_prec_ids = {0};
+    int64_t sync_tx_clipped = 0;
     int64_t conservation_max_err_ns = run_5bucket_attribution(
         &matched, &headers, stack_name, is_afpacket, &all_rx,
         &preempt_by_tid, &irq_by_cpu, &net_rx_softirq_by_cpu, &wakeup_by_tid,
         &dpdk_idle_by_pq, &mux_idle_by_pw, &mux_idle_by_tid,
-        &tx_submit_by_pw, &tx_submit_by_tid, &flat_prec_ids);
+        &tx_submit_by_pw, &tx_submit_by_tid, cov_end, cov_has, &sync_tx_clipped, &flat_prec_ids);
 
     iv_map_free(&preempt_by_tid);
     iv_map_free(&irq_by_cpu);
@@ -6587,6 +6607,9 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
         fprintf(out, ": %" PRId64, cov_end[i]);
     }
     fputs("},\n", out);
+    /* Matched requests whose synchronous TX claim over (T5_exit, T6) stopped at their filled socket-mux ring's
+     * coverage end, before T6 */
+    fprintf(out, "    \"sync_tx_clipped_at_ring_coverage\": %" PRId64 ",\n", sync_tx_clipped);
     fprintf(out, "    \"clock_sync_pairs\": %zu,\n", all_cs.len + ebpf_meta.phc_sync.len);
     fprintf(out, "    \"clock_sync_dropped_wide\": %zu,\n", clock_sync_dropped_wide);
     fprintf(out, "    \"conservation_max_err_ns\": %" PRId64 ",\n", conservation_max_err_ns);
