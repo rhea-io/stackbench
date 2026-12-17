@@ -5346,6 +5346,9 @@ class TestLatencyTraceHarnessIntegration(unittest.TestCase):
                 "unmatched_rate": 0.0,
                 "clock_sync_pairs": 4,
                 "conservation_max_err_ns": 0,
+                "ebpf_bpf_dropped": 0,
+                "ebpf_records_dropped": 0,
+                "ktrace_records_dropped": 0,
             },
             "stages_ns": {"total": {"count": 42, "p50": 5000.0, "p99": 9000.0}},
             "buckets_ns": {"exec": {"mean": 3000.0, "share_pct": 60.0}},
@@ -5489,6 +5492,25 @@ class TestLatencyTraceHarnessIntegration(unittest.TestCase):
             sess_err.start()
             _, err_problems = sess_err.finish()
             self.assertTrue(any("conservation" in p for p in err_problems), err_problems)
+
+            # 3b. Records the tracer dropped fail the cell, each count by its name
+            for key in ("ebpf_bpf_dropped", "ebpf_records_dropped", "ktrace_records_dropped"):
+                drop_report = json.loads(json.dumps(canned_report))
+                drop_report["metadata"][key] = 540_000
+                sess_drop = latency_trace.LatencyTraceSession(
+                    system=StubSystem(drop_report),
+                    stack="mtcp",
+                    work_dir=tmp_path / f"work_{key}",
+                    out_dir=tmp_path / f"out_{key}",
+                    trace_tools=tools_dir,
+                    server_interface="enp0s3",
+                    cpus=[0],
+                    port=2117,
+                    sleep=lambda _: None,
+                )
+                sess_drop.start()
+                _, drop_problems = sess_drop.finish()
+                self.assertEqual(drop_problems, [f"latency-breakdown {key} 540000 > 0: the tracer lost records"])
 
             sys_fail = StubSystem(canned_report, join_rc=2)
             sess_fail = latency_trace.LatencyTraceSession(

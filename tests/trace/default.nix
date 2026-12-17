@@ -69,6 +69,19 @@ pkgs.stdenv.mkDerivation {
     runHook postBuild
   '';
 
+  # The collector's window flush against a fake skeleton .bss: no BPF, no root
+  doCheck = true;
+  checkPhase = ''
+    runHook preCheck
+    $CC -O2 -Wall -Wextra -Werror \
+      -I. -Iebpf \
+      ebpf/test_ebpf_flush.c \
+      -o test-ebpf-flush \
+      -lbpf -lelf -lz
+    ./test-ebpf-flush
+    runHook postCheck
+  '';
+
   installPhase = ''
     runHook preInstall
 

@@ -40,7 +40,12 @@
 #endif
 
 #define MAX_PHC_SYNC_SAMPLES 4096
-#define DEFAULT_EBPF_RING_MB 384U
+/* The log_map: 64-byte slots, 9/10 of them split evenly over the k --cpus partitions. Sized for mtcp
+ * l50, the heaviest sched-event producer: at 384 MiB every monitored partition filled (5.663 M records)
+ * and BPF dropped up to 0.74 M more a window, 6.40 M in all. Were all 0.74 M one partition's, it would
+ * need 5.663/k + 0.74 M slots: 1024 MiB (15.1 M monitored) covers that for k <= 12 (1.23x at the VM's 9
+ * server CPUs) and is 2.36x the 6.40 M. Cost: 1 GiB of kernel memory (the BPF array), up from 384 MiB. */
+#define DEFAULT_EBPF_RING_MB 1024U
 #define FLUSH_BATCH_RECS     16384U /* 1 MiB staging buffer */
 
 struct phc_sync_sample {
@@ -537,7 +542,9 @@ static int flush_ebpf_logs(struct ring_file_writer *rw,
     rw->capacity = rw->write_idx;
     rw->hdr.capacity = rw->capacity;
     rw->hdr.write_idx = rw->write_idx;
-    rw->hdr.dropped = 0ULL;
+    /* Every record BPF dropped so far (full log partitions, full isn_map): the ring's own count */
+    rw->hdr.dropped = *total_log_dropped +
+        (uint64_t)__atomic_load_n(&skel->bss->g_isn_dropped, __ATOMIC_ACQUIRE);
     int hdr_err = pwrite_all(rw->fd, &rw->hdr, sizeof(rw->hdr), 0);
     if (hdr_err != 0) {
         fprintf(stderr, "stackbench-ebpf-trace: header update failed: %s\n", strerror(hdr_err));

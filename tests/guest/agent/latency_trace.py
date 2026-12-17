@@ -186,6 +186,11 @@ class LatencyTraceSession:
         if err_ns > 0:
             problems.append(f"latency-breakdown joiner arithmetic self-check failed (bucket sum != latency): "
                             f"conservation_max_err_ns {err_ns} > 0")
+        # A record BPF or the in-kernel tracer dropped is a sched/irq/softirq span or packet the buckets
+        # never see: no breakdown of this cell stands
+        for key in ("ebpf_bpf_dropped", "ebpf_records_dropped", "ktrace_records_dropped"):
+            if meta.get(key, 0) > 0:
+                problems.append(f"latency-breakdown {key} {meta[key]} > 0: the tracer lost records")
         summary = dict(
             report=report_path.name,
             metadata=meta,
