@@ -49,7 +49,8 @@ let
       # tcp_write()/tcp_output() and come in through tcp_input_tmp() with
       # no PBUF_RAM pbuf holding more than headers (pbuf_alloc() recorded
       # by --wrap), that a PBUF_RAM pbuf larger than its element panics,
-      # and that an MTU above 9000 does. A fifth, from the first's objects,
+      # that an MTU above 9000 does, and that PBUF_RAM pbuf_alloc() and
+      # mem_malloc() return NULL on an empty pool. A fifth, from the first's objects,
       # checks that at recv_buffer 32 MiB + 8960 (MTU 1500 and 9000, both
       # directions) IX's SYN carries 65535 and its first ACK a window field
       # that decodes to at least 32 MiB at TCP_RCV_SCALE, and that

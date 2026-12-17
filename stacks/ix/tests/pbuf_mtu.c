@@ -16,7 +16,9 @@
  * from tcp_write()/tcp_output() and come in through tcp_input_tmp(), and
  * no PBUF_RAM pbuf holds more than headers. Case 3: the same at MTU 1500.
  * Case 4: a PBUF_RAM pbuf larger than its element panics. Case 5: an MTU
- * above 9000 panics in memp_init().
+ * above 9000 panics in memp_init(). Case 6: on an empty pbuf_payload pool,
+ * which leaves the caller's pointer as it was (tests/sim_api.c), a
+ * PBUF_RAM pbuf_alloc() and misc.c's mem_malloc() return NULL.
  */
 
 #include <errno.h>
@@ -338,6 +340,23 @@ int main(void)
 
 	expect_panic(memp_init_at, 9001, "pbuf: mtu 9001 is above the 9000 bytes");
 	printf("SIMULATED case 5 (memp_init() refuses MTU 9001): ok\n");
+
+	sim_fail_payload_allocs(1);
+	CHECK(!pbuf_alloc(PBUF_TRANSPORT, 64, PBUF_RAM), "PBUF_RAM pbuf from an empty pool");
+	CHECK(!sim_failures_pending(), "pbuf_alloc() did not reach the pool");
+	sim_fail_payload_allocs(1);
+	CHECK(!sim_misc_mem_malloc(64), "mem_malloc() from an empty pool");
+	CHECK(!sim_failures_pending(), "mem_malloc() did not reach the pool");
+	{
+		void *object = sim_misc_mem_malloc(PBUF_WITH_PAYLOAD_SIZE);
+
+		CHECK(object, "mem_malloc() from a pool with room");
+		memset(object, 0xa5, PBUF_WITH_PAYLOAD_SIZE);
+		mem_free(object);
+	}
+	fill_ram_pbuf(PBUF_TRANSPORT, 64);
+	printf("SIMULATED case 6 (an empty pbuf_payload pool: PBUF_RAM pbuf_alloc() and "
+	       "mem_malloc() return NULL): ok\n");
 
 	printf("SIMULATED: all IX pbuf MTU cases passed\n");
 	return 0;

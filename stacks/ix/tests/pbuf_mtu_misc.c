@@ -73,6 +73,20 @@ static struct rte_mempool *sim_record_mempool_create(const char *name, unsigned 
 	return (struct rte_mempool *) &pool;
 }
 
+/* The harness's pbuf_payload pool (tests/sim_api.c), not misc.c's. */
+extern struct rte_mempool *pbuf_with_payload_mempool;
+
+void *sim_misc_mem_malloc(size_t size)
+{
+	struct rte_mempool *own = misc_pbuf_with_payload_mempool;
+	void *object;
+
+	misc_pbuf_with_payload_mempool = pbuf_with_payload_mempool;
+	object = misc_mem_malloc(size);
+	misc_pbuf_with_payload_mempool = own;
+	return object;
+}
+
 int sim_memp_init(struct sim_pool_args *pools, int max)
 {
 	sim_pools = pools;

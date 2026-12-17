@@ -144,6 +144,12 @@ static int pool_index(struct rte_mempool *pool)
 	return (int) id;
 }
 
+/* What an empty pool leaves in *object. DPDK leaves it untouched, so the
+ * caller sees whatever its variable held: callers must test the return
+ * value. An address below mmap_min_addr instead of NULL makes a caller
+ * that tests the pointer fault here instead of passing by luck. */
+#define SIM_POOL_EMPTY_GARBAGE ((void *) 0xbad0)
+
 int simulated_mempool_get(struct rte_mempool *pool, void **object)
 {
 	size_t size;
@@ -152,7 +158,7 @@ int simulated_mempool_get(struct rte_mempool *pool, void **object)
 	/* Like a DPDK pool without a free object. */
 	if ((pool == id_mempool && sim_step_fails(SIM_CONNECT_ID)) ||
 	    (pool == pcb_mempool && sim_step_fails(SIM_CONNECT_API))) {
-		*object = NULL;
+		*object = SIM_POOL_EMPTY_GARBAGE;
 		return -1;
 	}
 
@@ -168,13 +174,13 @@ int simulated_mempool_get(struct rte_mempool *pool, void **object)
 				return 0;
 			}
 		}
-		*object = NULL;
+		*object = SIM_POOL_EMPTY_GARBAGE;
 		return -1;
 	}
 
 	if (pool == pbuf_with_payload_mempool && sim_payload_failures > 0 && !sim_payload_exempt) {
 		sim_payload_failures--;
-		*object = NULL;
+		*object = SIM_POOL_EMPTY_GARBAGE;
 		return -1;
 	}
 
@@ -220,10 +226,11 @@ void simulated_mempool_put(struct rte_mempool *pool, void *object)
 
 void *mem_malloc(size_t size)
 {
-	void *object = NULL;
+	void *object;
 
 	assert(size <= PBUF_WITH_PAYLOAD_SIZE);
-	simulated_mempool_get(pbuf_with_payload_mempool, &object);
+	if (simulated_mempool_get(pbuf_with_payload_mempool, &object))
+		return NULL;
 	return object;
 }
 

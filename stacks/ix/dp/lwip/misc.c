@@ -167,7 +167,9 @@ void *mem_malloc(size_t size)
 {
 	void * object;
 	LWIP_ASSERT("mem_malloc", size <= PBUF_WITH_PAYLOAD_SIZE);
-	rte_mempool_get(pbuf_with_payload_mempool, &object);
+	/* DPDK leaves object untouched when the pool is empty. */
+	if (unlikely(rte_mempool_get(pbuf_with_payload_mempool, &object)))
+		return NULL;
 	return object;
 }
 

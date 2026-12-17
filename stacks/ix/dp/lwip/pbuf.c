@@ -269,8 +269,8 @@ pbuf_alloc(pbuf_layer layer, u16_t length, pbuf_type type)
     if (unlikely(LWIP_MEM_ALIGN_SIZE(SIZEOF_STRUCT_PBUF + offset) + length > PBUF_WITH_PAYLOAD_SIZE))
       panic("pbuf_alloc: PBUF_RAM pbuf of %u bytes at offset %u exceeds the %d-byte pbuf_payload element (mtu %d)\n",
             length, offset, PBUF_WITH_PAYLOAD_SIZE, CFG.mtu);
-    rte_mempool_get(pbuf_with_payload_mempool, (void **)&p);
-    if (p == NULL) {
+    /* DPDK leaves p untouched when the pool is empty: test the return. */
+    if (unlikely(rte_mempool_get(pbuf_with_payload_mempool, (void **)&p))) {
       return NULL;
     }
     /* Set up internal structure of the pbuf. */

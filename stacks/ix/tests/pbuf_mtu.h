@@ -18,6 +18,10 @@ struct sim_pool_args {
  * would create (at most @max) instead of creating it. Returns how many. */
 int sim_memp_init(struct sim_pool_args *pools, int max);
 
+/* The real mem_malloc() of dp/lwip/misc.c on the harness's pbuf_payload
+ * pool, so sim_fail_payload_allocs() can empty it. */
+void *sim_misc_mem_malloc(size_t size);
+
 /* A sim_rx_fn: hands the peer's segment to the real tcp_input_tmp() in an
  * mbuf, as eth_input() does, behind an Ethernet and an IPv4 header. */
 struct eth_fg;
