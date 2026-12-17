@@ -65,6 +65,11 @@
 #ifndef IIP_CONF_L2ADDR_LEN_MAX
 #define IIP_CONF_L2ADDR_LEN_MAX		(6)
 #endif
+/* stackbench: no default. An embedder may define IIP_CONF_TCP_OOO_PB_RESERVE as
+ * an expression giving the free PBs a newly arriving out-of-order segment may
+ * not take: at or below it the segment is dropped, as if lost, and counted in
+ * pool.ooo_reserve_drops, so a large window's out-of-order queue cannot take
+ * the PBs TX recovery and control packets need */
 
 /* functions implemented by app and io subsystems */
 
@@ -484,6 +489,9 @@ struct workspace {
 		uint32_t p_cnt;
 		struct pb *p[2];
 		struct iip_tcp_conn *conn[2];
+#ifdef IIP_CONF_TCP_OOO_PB_RESERVE
+		uint64_t ooo_reserve_drops; /* stackbench: see IIP_CONF_TCP_OOO_PB_RESERVE */
+#endif
 	} pool;
 	struct {
 		uint32_t prev_fast;
@@ -1546,7 +1554,15 @@ static uint16_t iip_run(void *_mem, uint8_t mac[], uint32_t ip4_be, void *pkt[],
 														__iip_dequeue_obj(conn->head[4], _p, 0);
 														continue;
 													}
-												} else if (conn->sack_ok) { /* range of seq is fine, does not exceed advertised window size */
+												}
+#ifdef IIP_CONF_TCP_OOO_PB_RESERVE
+												else if (conn->sack_ok && p == _p && s->pool.p_cnt <= (IIP_CONF_TCP_OOO_PB_RESERVE)) { /* stackbench: _p arrived now and would take a reserved PB */
+													__iip_free_pb(s, _p, opaque);
+													_p = NULL; /* for easier assertion */
+													s->pool.ooo_reserve_drops++;
+												}
+#endif
+												else if (conn->sack_ok) { /* range of seq is fine, does not exceed advertised window size */
 													if (p == _p) {
 														IIP_OPS_DEBUG_PRINTF("tcp-in O src-ip %u.%u.%u.%u dst-ip %u.%u.%u.%u src-port %u dst-port %u syn %u ack %u fin %u rst %u seq %u ack %u len %u\n",
 																(PB_IP4(_p->buf)->src_be >>  0) & 0x0ff,

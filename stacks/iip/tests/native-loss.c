@@ -19,6 +19,9 @@
 #else
 #define LOSS_INCLUDE_ENGINE
 #define IIP_CONF_TCP_WIN_INIT 16
+/* Free PBs a newly arriving out-of-order segment may not take. */
+static unsigned ooo_pb_reserve;
+#define IIP_CONF_TCP_OOO_PB_RESERVE ooo_pb_reserve
 #define IIP_MAIN_C "native-loss.c"
 #define main(...) original_benchmark_main(__VA_ARGS__)
 #include "main.c"
@@ -191,6 +194,7 @@ static void start(struct fixture *f, uint32_t iss, uint16_t win,
 	accepted = acked = closed = tx_data = tx_syn = tx_fin = received_bytes = 0;
 	hold_payload = held = 0;
 	packet_size = 32;
+	ooo_pb_reserve = 0;
 	for (unsigned i = 0; i < 64; i++) iip_add_pb(&f->s, &f->p[i]);
 	iip_add_tcp_conn(&f->s, &f->c);
 	f->s.tcp.iss = iss; /* native initial sequence seed, including wrap cases */
@@ -495,6 +499,41 @@ static void held_payload_window_case(uint32_t iss, void *opaque)
 	finish(&f, 0, opaque);
 }
 
+static void ooo_reserve_case(uint32_t iss, unsigned reserve, void *opaque)
+{
+	struct fixture f;
+	start(&f, iss, 65535, 1, 1, opaque);
+	ooo_pb_reserve = reserve;
+	hold_payload = 1;
+	/* The segment at 101 is lost and every later one arrives out of order,
+	 * well inside the window. Each holds a PB in head[4] while more than the
+	 * reserve stays free after its own; then each new one is dropped. */
+	const unsigned queued = 64 - 1 - reserve, flood = 64 + 16;
+	for (unsigned i = 1; i <= flood; i++) {
+		void *rx = payload_packet(101 + 3 * i, iss + 1, "abc", opaque);
+		run(&f, &rx, 1, opaque);
+		REQUIRE(!held && ntohl(f.c.ack_seq_be) == 101);
+	}
+	unsigned n = 0;
+	for (struct pb *p = f.c.head[4][0]; p; p = p->next[0]) n++;
+	printf("%u out-of-order segments: %u queued, %llu dropped, %u PBs free\n",
+	       flood, n, (unsigned long long)f.s.pool.ooo_reserve_drops, f.s.pool.p_cnt);
+	REQUIRE(n == queued && f.s.pool.p_cnt == reserve + 1);
+	REQUIRE(f.s.pool.ooo_reserve_drops == flood - queued);
+	/* TX still takes a PB to send and one to keep for retransmission. */
+	send_data(&f, opaque);
+	run(&f, NULL, 0, opaque);
+	REQUIRE(tx_data == 1 && f.c.head[2][0]);
+	/* The lost segment delivers the queued ones in order. */
+	void *rx = payload_packet(101, ntohl(f.c.seq_be), "abc", opaque);
+	run(&f, &rx, 1, opaque);
+	REQUIRE(acked == 1 && held == 1 + queued && !f.c.head[4][0]);
+	REQUIRE(ntohl(f.c.ack_seq_be) == 101 + 3 * (1 + queued));
+	REQUIRE(f.s.pool.ooo_reserve_drops == flood - queued);
+	iip_tcp_rxbuf_consumed(&f.s, &f.c, (uint16_t)held, opaque);
+	finish(&f, 1, opaque);
+}
+
 #ifndef NATIVE_SACK_TEST
 int main(int argc, char **argv)
 {
@@ -543,6 +582,7 @@ int main(int argc, char **argv)
 	CASE("wrap-outstanding-dupack", recovery_case(UINT32_MAX - 15, 0, opaque));
 	CASE("wrap-outstanding-sack", recovery_case(UINT32_MAX - 15, 1, opaque));
 	CASE("held-payload-window", held_payload_window_case(1000, opaque));
+	CASE("ooo-pb-reserve", ooo_reserve_case(1000, 8, opaque));
 	CASE("syn", control_case(0, 1, opaque));
 	CASE("fin", control_case(1000, 0, opaque));
 	CASE("wrap-fin", control_case(UINT32_MAX - 1, 0, opaque));
