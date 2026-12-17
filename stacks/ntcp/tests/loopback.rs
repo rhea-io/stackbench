@@ -1496,6 +1496,61 @@ fn a_full_send_buffer_gives_eagain_until_the_peer_reads() {
     );
 }
 
+/// A blocking write that the peer resets after part of it was taken
+/// returns that part, as Linux's tcp_sendmsg returns what it copied, and
+/// the next call reports the reset (c231).
+#[test]
+fn a_blocking_write_reset_midway_returns_what_it_took_and_the_next_call_the_reset() {
+    const TOTAL: usize = 4 << 20;
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "reset-midway",
+        move || {
+            ready_rx.recv().unwrap();
+            let fd = tcp_socket(0);
+            // A small send buffer and the peer's small window: the write
+            // blocks long before it is taken whole.
+            assert_eq!(setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, 4096), 0);
+            assert_eq!(connect(fd, B, 7024), 0);
+            let data: Vec<u8> = (0..TOTAL).map(|i| pattern(0, i)).collect();
+            let returned = watchdog("the reset blocking write", PATIENCE);
+            let n = write(fd, &data);
+            returned.send(()).unwrap();
+            assert!(n > 0 && (n as usize) < TOTAL, "write: {n}");
+            assert_eq!(write(fd, b"x"), -(libc::ECONNRESET as isize));
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+        move || {
+            let listener = tcp_socket(0);
+            assert_eq!(bind(listener, Ipv4Addr::UNSPECIFIED, 7024), 0);
+            assert_eq!(
+                setsockopt(listener, libc::SOL_SOCKET, libc::SO_RCVBUF, 4096),
+                0
+            );
+            assert_eq!(ntcp_mux_listen(listener, 1), 0);
+            ready_tx.send(()).unwrap();
+            let (fd, _) = accept(listener, 0);
+            assert!(fd >= 0, "accept: {fd}");
+            // Data arrived, so owner 0 is in its write: drive on without
+            // reading until it has filled the window and blocked, then reset.
+            let epfd = ntcp_mux_epoll_create();
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLIN, 1), 0);
+            assert_eq!(wait_for(epfd, 1) & EPOLLIN, EPOLLIN);
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(100) {
+                epoll_wait(epfd, 10);
+            }
+            assert_eq!(set_linger(fd, 1, 0, LINGER_LEN), 0);
+            for fd in [fd, epfd, listener] {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+            pump(&done_rx);
+        },
+    );
+}
+
 /// Send `total` bytes of stream `mine` and receive `total` bytes of stream
 /// `theirs` over `fd` with a nonblocking epoll loop that reads and writes
 /// only when epoll reports it: level-triggered, one call per report;
