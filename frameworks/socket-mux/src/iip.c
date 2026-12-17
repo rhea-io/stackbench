@@ -9,6 +9,7 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <netinet/tcp.h>
 #include <signal.h>
@@ -32,6 +33,10 @@
 static unsigned iip_tcp_mss = 1460U;
 #define IIP_CONF_TCP_OPT_MSS iip_tcp_mss
 #define IIP_DPDK_TCP_MSS iip_tcp_mss
+/* Free PBs a newly arriving out-of-order segment may not take: what TX
+ * admission keeps (ooo_pb_reserve, below). */
+static uint32_t ooo_pb_reserve(void);
+#define IIP_CONF_TCP_OOO_PB_RESERVE ooo_pb_reserve()
 /* Native iip is an include-based engine, not a socket library. */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -78,7 +83,9 @@ static uint64_t selftest_clock(void);
  * Admission keeps that many free PBs for the TX PBs held, plus three urgent
  * control PBs per connection (capped at 512 so TIME_WAIT capacity above 512
  * cannot push the reserve past NUM_NETSTACK_PB) and one RX burst. Other held
- * PBs (out-of-order RX, retransmit clones) need no recovery PB of their own. */
+ * PBs (out-of-order RX, retransmit clones) need no recovery PB of their own,
+ * and native RX drops an arriving out-of-order segment rather than take one
+ * of the reserve's PBs (ooo_pb_reserve). */
 #define TX_CONTROL_CONNS (NUM_NETSTACK_TCP_CONN < 512 ? NUM_NETSTACK_TCP_CONN : 512)
 #define TX_CONTROL_PBS (3 * TX_CONTROL_CONNS + ETH_RX_BATCH)
 #define TX_CHUNK 512 /* below minimum native MSS minus timestamp options */
@@ -168,6 +175,7 @@ static struct slot *lookup(int fd)
     return &current->slots[fd];
 }
 static int number(struct slot *s) { return s - current->slots; }
+static uint32_t ooo_pb_reserve(void) { return current->tx_pbs + TX_CONTROL_PBS; }
 static int allocate(enum slot_kind kind)
 {
     int *head = &current->free_head;
@@ -549,9 +557,13 @@ int mux_iip_worker_fini(void)
     for (int i = 0; i < SLOT_COUNT; i++)
         if (o->slots[i].kind != FREE && o->slots[i].kind != CLOSING) mux_close(i);
     uint64_t deadline = now_ns() + 5000000000ULL;
+    /* Read before a successful destroy frees the workspace. */
+    struct workspace *w = o->engine.workspace;
+    uint64_t ooo_reserve_drops;
     int rc;
     do {
         mux_sync();
+        ooo_reserve_drops = w->pool.ooo_reserve_drops;
         rc = iip_dpdk_engine_destroy(&o->engine);
         if (rc != -EBUSY) break;
     } while (now_ns() < deadline);
@@ -561,10 +573,12 @@ int mux_iip_worker_fini(void)
             rc = abort_remaining();
             if (rc && rc != -ENOMEM) break;
             mux_sync();
+            ooo_reserve_drops = w->pool.ooo_reserve_drops;
             rc = iip_dpdk_engine_destroy(&o->engine);
             if (rc != -EBUSY) break;
         } while (now_ns() < deadline);
     }
+    fprintf(stderr, "iip: lcore %u ooo_reserve_drops=%" PRIu64 "\n", rte_lcore_id(), ooo_reserve_drops);
     current = NULL;
 #ifdef MUX_LATENCY_TRACE
     mux_trace_worker_fini(o->trace);
