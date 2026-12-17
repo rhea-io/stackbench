@@ -129,13 +129,14 @@ namespace seastar {
 
 namespace dpdk {
 
-// Ends the process on a failure in a shard's queue setup. rte_exit() can't:
-// its rte_eal_cleanup() -> rte_service_finalize() -> rte_eal_mp_wait_lcore()
-// waits for every worker lcore to return, and the other shards' reactors run
-// on those lcores until the process ends, so it never returns and the shard
-// that called it never handles SIGTERM. exit() would run static destructors
-// under the live reactors. A refused start is a configuration error, not a
-// crash: exit status 1, no core.
+// Ends the process on a failure in port or queue setup, or in the mlx5
+// teardown at exit. rte_exit() can't: its rte_eal_cleanup() ->
+// rte_service_finalize() -> rte_eal_mp_wait_lcore() waits for every worker
+// lcore to return, and the other shards' reactors run on those lcores from
+// before shard 0 creates the port until after its exit tasks, so it never
+// returns and the shard that called it never handles SIGTERM. exit() would run
+// static destructors under the live reactors. A refused start is a
+// configuration error, not a crash: exit status 1, no core.
 [[noreturn]] [[gnu::format(printf, 1, 2)]]
 static void startup_failure(const char* format, ...) {
     va_list ap;
@@ -460,7 +461,7 @@ public:
         /* now initialise the port we will use */
         int ret = init_port_start();
         if (ret != 0) {
-            rte_exit(EXIT_FAILURE, "Cannot initialise port %u\n", _port_idx);
+            startup_failure("Cannot initialise port %u\n", _port_idx);
         }
 
         // Register port statistics pollers
@@ -1583,14 +1584,14 @@ void dpdk_device::mlx5_release_dma()
 {
     int ret = rte_eth_dev_stop(_port_idx);
     if (ret != 0) {
-        rte_exit(EXIT_FAILURE,"mlx5 stop failed: rc=%d; refusing arena teardown\n",ret);
+        startup_failure("mlx5 stop failed: rc=%d; refusing arena teardown\n",ret);
     }
     printf("mlx5 cold stop: port=%u\n", _port_idx);
     for (auto& a : _mlx5_arenas) {
         if (a.mapped) {
             ret = rte_dev_dma_unmap(_dev_info.device, reinterpret_cast<void*>(a.start), a.iova, a.len);
             if (ret != 0) {
-                rte_exit(EXIT_FAILURE,"mlx5 DMA unmap failed: rc=%d rte_errno=%d\n",ret,rte_errno);
+                startup_failure("mlx5 DMA unmap failed: rc=%d rte_errno=%d\n",ret,rte_errno);
             }
             a.mapped = false;
             printf("mlx5 cold unmap: port=%u start=%p len=%zu\n",
@@ -1599,7 +1600,7 @@ void dpdk_device::mlx5_release_dma()
     }
     ret = rte_eth_dev_close(_port_idx);
     if (ret != 0) {
-        rte_exit(EXIT_FAILURE,"mlx5 close failed: rc=%d\n",ret);
+        startup_failure("mlx5 close failed: rc=%d\n",ret);
     }
     printf("mlx5 cold close: port=%u\n", _port_idx);
     // Close releases queue references, but automatic mempool MR subscriptions
@@ -1613,7 +1614,7 @@ void dpdk_device::mlx5_release_dma()
     printf("mlx5 cold pool metadata released: port=%u\n", _port_idx);
     for (auto& a : _mlx5_arenas) {
         if (rte_extmem_unregister(reinterpret_cast<void*>(a.start), a.len) != 0) {
-            rte_exit(EXIT_FAILURE,"mlx5 extmem unregister failed: rte_errno=%d\n",rte_errno);
+            startup_failure("mlx5 extmem unregister failed: rte_errno=%d\n",rte_errno);
         }
         printf("mlx5 cold unregister: port=%u start=%p len=%zu\n",
                 _port_idx, reinterpret_cast<void*>(a.start), a.len);
@@ -1734,8 +1735,7 @@ int dpdk_device::init_port_start()
             _rss_key = default_rsskey_52bytes;
         } else if (_dev_info.hash_key_size != 0) {
             // WTF?!!
-            rte_exit(EXIT_FAILURE,
-                "Port %d: We support only 40 or 52 bytes RSS hash keys, %d bytes key requested",
+            startup_failure("Port %d: We support only 40 or 52 bytes RSS hash keys, %d bytes key requested\n",
                 _port_idx, _dev_info.hash_key_size);
         } else {
             _rss_key = default_rsskey_40bytes;
@@ -1800,7 +1800,7 @@ int dpdk_device::init_port_start()
     const uint32_t max_rx_frame = _mtu + RTE_ETHER_HDR_LEN + RTE_VLAN_HLEN + RTE_ETHER_CRC_LEN;
     if (max_rx_frame > std::min(mbuf_data_size, inline_mbuf_data_size)) {
         if (!(_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_SCATTER)) {
-            rte_exit(EXIT_FAILURE, "Port %u: MTU %u needs RX scatter, which the port lacks\n",
+            startup_failure("Port %u: MTU %u needs RX scatter, which the port lacks\n",
                      _port_idx, _mtu);
         }
         printf("RX scatter is on (MTU %u)\n", _mtu);
@@ -1881,7 +1881,7 @@ void dpdk_device::set_hw_flow_control()
     }
 
     if (ret < 0) {
-        rte_exit(EXIT_FAILURE, "Port %u: failed to get hardware flow control settings: (error %d)\n", _port_idx, ret);
+        startup_failure("Port %u: failed to get hardware flow control settings: (error %d)\n", _port_idx, ret);
     }
 
     if (_enable_fc) {
@@ -1896,7 +1896,7 @@ void dpdk_device::set_hw_flow_control()
     }
 
     if (ret < 0) {
-        rte_exit(EXIT_FAILURE, "Port %u: failed to set hardware flow control (error %d)\n", _port_idx, ret);
+        startup_failure("Port %u: failed to set hardware flow control (error %d)\n", _port_idx, ret);
     }
 
     printf("Port %u: %s HW FC\n", _port_idx,
@@ -2480,7 +2480,7 @@ void dpdk_device::set_rss_table()
     }
 
     if (rte_eth_dev_rss_reta_update(_port_idx, reta_conf.data(), _dev_info.reta_size)) {
-        rte_exit(EXIT_FAILURE, "Port %d: Failed to update an RSS indirection table", _port_idx);
+        startup_failure("Port %d: Failed to update an RSS indirection table\n", _port_idx);
     }
 
     // Fill our local indirection table. Make it in a separate loop to keep things simple.
@@ -2576,14 +2576,14 @@ std::unique_ptr<net::device> create_dpdk_net_device(
     SEASTAR_ASSERT(!called);
     SEASTAR_ASSERT(dpdk::eal::initialized);
     if (mtu > std::numeric_limits<uint16_t>::max()) {
-        rte_exit(EXIT_FAILURE, "MTU %u does not fit in 16 bits\n", mtu);
+        dpdk::startup_failure("MTU %u does not fit in 16 bits\n", mtu);
     }
 
     called = true;
 
     // Check that we have at least one DPDK-able port
     if (rte_eth_dev_count_avail() == 0) {
-        rte_exit(EXIT_FAILURE, "No Ethernet ports - bye\n");
+        dpdk::startup_failure("No Ethernet ports - bye\n");
     } else {
         printf("ports number: %d\n", rte_eth_dev_count_avail());
     }
