@@ -1766,6 +1766,148 @@ class ShimTxSourceTest(unittest.TestCase):
                     self.check(scratch)
 
 
+# What stacks.caladan_hugepage_bytes() mirrors of stacks/caladan: {file: {constant regex: value}}, and the
+# code that sizes the memory or the structs it counts, by its first line, with the sha256 (16 hex digits)
+# of it through its closing brace (a #define through its last continued line) at bd68defc. A change to
+# any of them fails CaladanHugepagesTest until stacks.CALADAN_* are re-derived and these updated.
+CALADAN_CONSTANTS = {
+    "inc/asm/cpu.h": {r"#define\s+CACHE_LINE_SIZE\s+(\S+)": stacks.CALADAN_CACHE_LINE},
+    "inc/net/ethernet.h": {r"#define\s+ETH_DEFAULT_MTU\s+(\S+)": stacks.CALADAN_MTU},
+    "runtime/net/directpath/defs.h": {r"#define\s+DIRECTPATH_CONNS\s+(\S+)": stacks.CALADAN_CONNS,
+                                      r"#define\s+RQ_NUM_DESC\s+(\S+)": stacks.CALADAN_RING,
+                                      r"#define\s+SQ_NUM_DESC\s+(\S+)": stacks.CALADAN_RING,
+                                      r"#define\s+RX_BUF_TAIL\s+(\S+)": stacks.CALADAN_RX_TAIL},
+    "runtime/net/tcp.h": {r"#define\s+TCP_DEFAULT_WIN\s+(\S+)": stacks.CALADAN_WINDOW},
+    "inc/base/tcache.h": {r"#define\s+TCACHE_DEFAULT_MAG_SIZE\s+(\S+)": stacks.CALADAN_MAGAZINE},
+    "runtime/ioqueues.c": {r"#define\s+PACKET_QUEUE_MCOUNT\s+(\S+)": stacks.CALADAN_QUEUE,
+                           r"ret \+= PGSIZE_2MB \* (\d+);\n\t\tif \(is_directpath_strided\(\)\)":
+                               stacks.CALADAN_DIRECTPATH_PAGES},
+    "inc/iokernel/shm.h": {r"#define\s+INGRESS_MBUF_SHM_SIZE\s+(\S+)": stacks.CALADAN_INGRESS},
+    "iokernel/dpdk.c": {r'ARGV\("--socket-mem=(\d+)"\);': stacks.CALADAN_SOCKET_MEM >> 20},
+    "inc/base/page.h": {r"#define\s+LGPAGE_META_NR_LGPAGES\s+(\S+)": stacks.CALADAN_PAGE_META // stacks.CALADAN_PAGE},
+}
+CALADAN_SIZING = {
+    "runtime/ioqueues.c": {"static size_t calculate_egress_pool_size(void)": "ca3ab61619483dec",
+                           "static size_t estimate_shm_space(void)": "902457aaca3f2ab8",
+                           "int ioqueues_init(void)": "c62db3baad16a1c1"},
+    "runtime/net/directpath/common.c": {"static size_t directpath_rx_buf_nr(unsigned int nrqs)": "5ec36f4f1cfc49cd",
+                                        "size_t directpath_rx_buf_pool_sz(unsigned int nrqs)": "f7471b187258b979",
+                                        "static size_t directpath_tx_buf_nr(unsigned int ntqs)": "a35fd73a012f8b86",
+                                        "size_t directpath_tx_buf_pool_sz(unsigned int ntqs)": "52f062fe3ef597f9"},
+    "runtime/net/defs.h": {"#define MBUF_HEAD_LEN": "d5c34167822906e4",
+                           "static inline size_t eth_headroom(void)": "718841409fe55ee4",
+                           "static inline size_t calculate_egress_buf_size(void)": "3b19987641af0876"},
+    "runtime/net/directpath/defs.h": {"#define RX_BUF_HEAD": "b36b9d4cf0f215d2",
+                                      "static inline size_t directpath_get_buf_size(void)": "3a067fa598b7b938"},
+    "runtime/net/tcp.h": {"static inline unsigned int tcp_calculate_mss(unsigned int mtu)": "2a6e37510ef24e16"},
+    "inc/net/mbuf.h": {"struct mbuf {": "622fffa4c50a28e1"},
+    "inc/base/lrpc.h": {"struct lrpc_msg {": "7f10723e7325b7e8"},
+    "inc/iokernel/shm.h": {"struct queue_spec {": "612ba1e1497ed4d9"},
+    "inc/iokernel/control.h": {"struct q_ptrs {": "155d28ceecd7cbb9", "struct runtime_info {": "a996dd76553cf660",
+                               "struct hardware_queue_spec {": "ff76d3deb61ad0f2", "struct thread_spec {": "e2a6f252954039e9",
+                               "struct sched_spec {": "45b5e278faf822c3", "struct control_hdr {": "ebfbb4f2acbc6311"},
+    "iokernel/control.c": {"int control_init(void)": "38af9a2fd1eeaacf"},
+    "base/page.c": {"int page_init(void)": "8c7cf0f7c6cc8440"},
+}
+
+
+def c_block(text, first):
+    """The code of <text> from the line <first> through its closing brace at the start of a line (a
+    #define, the line that begins with it: through its last continued line)."""
+    lines = text.splitlines()
+    define = first.startswith("#define")
+    starts = [i for i, line in enumerate(lines) if line == first or define and re.match(re.escape(first) + r"\b", line)]
+    if len(starts) != 1:
+        raise AssertionError(f"{first!r}: {len(starts)} lines")
+    end = start = starts[0]
+    if define:
+        while lines[end].endswith("\\"):
+            end += 1
+    else:
+        while lines[end] not in ("}", "};"):
+            end += 1
+    return "\n".join(lines[start:end + 1]) + "\n"
+
+
+def caladan_drift(source):
+    """Where <source> (a stacks/caladan tree) differs from what stacks.CALADAN_* mirror of it."""
+    drift = []
+    for name, constants in CALADAN_CONSTANTS.items():
+        text = (source / name).read_text()
+        for pattern, value in constants.items():
+            found = re.findall(pattern, text)
+            if found != [str(value)] and [int(v, 0) for v in found] != [value]:
+                drift.append(f"{name}: {pattern} is {found}, not {value}")
+    for name, blocks in CALADAN_SIZING.items():
+        text = (source / name).read_text()
+        for first, digest in blocks.items():
+            found = hashlib.sha256(c_block(text, first).encode()).hexdigest()[:16]
+            if found != digest:
+                drift.append(f"{name}: {first} is {found}, not {digest}")
+    return drift
+
+
+class CaladanHugepagesTest(unittest.TestCase):
+    """stacks.HUGEPAGES["caladan"] holds what stacks/caladan maps of 2 MiB pages for the configuration
+    native.configure() renders, recomputed from the constants and code it mirrors. The sources are
+    tests.selftest's STACKBENCH_CALADAN_SRC, else the checkout's."""
+    SOURCE = Path(os.environ.get("STACKBENCH_CALADAN_SRC") or Path(__file__).resolve().parents[2] / "stacks/caladan")
+
+    def test_the_mirrored_constants_and_sizing_code_are_caladans(self):
+        self.assertEqual(caladan_drift(self.SOURCE), [])
+
+    def test_a_changed_constant_or_sizing_line_is_drift(self):
+        for name, old, new, error in (
+                ("runtime/net/directpath/defs.h", "#define DIRECTPATH_CONNS\t\t80\n", "#define DIRECTPATH_CONNS\t\t96\n",
+                 "DIRECTPATH_CONNS.* is \\['96'\\], not 80"),
+                ("inc/net/mbuf.h", "\tuint32_t\tseg_end;", "\tuint64_t\tseg_end;", "inc/net/mbuf.h: struct mbuf"),
+                ("runtime/ioqueues.c", "\t\tret += PGSIZE_2MB * 4;\n", "\t\tret += PGSIZE_2MB * 5;\n",
+                 r"PGSIZE_2MB.* is \['5'\], not 4")):
+            with self.subTest(name=name, new=new), tempfile.TemporaryDirectory() as scratch:
+                scratch = Path(scratch)
+                for copied in set(CALADAN_CONSTANTS) | set(CALADAN_SIZING):
+                    (scratch / copied).parent.mkdir(parents=True, exist_ok=True)
+                    (scratch / copied).write_text((self.SOURCE / copied).read_text())
+                text = (scratch / name).read_text()
+                self.assertEqual(text.count(old), 1, old)
+                (scratch / name).write_text(text.replace(old, new))
+                self.assertRegex("\n".join(caladan_drift(scratch)), error)
+
+    def test_the_reservation_is_the_sum_and_the_spare(self):
+        # the MiB of stacks/__init__.py's comment; the runtime's shm as estimate_shm_space returns it, built
+        # with this tree's headers (1500: 6078 and 6080 MiB at 1 and 2 kthreads; b27a07b7's 8-kthread 6102
+        # at 1500 and 5446 at 9000)
+        shm = ("control", "egress", "directpath", "rx")
+        for kthreads, mtu, runtime, total in ((1, 1500, 6078, 8258), (2, 1500, 6080, 8260), (8, 1500, 6102, 8282),
+                                              (8, 9000, 5446, 7626)):
+            with self.subTest(kthreads=kthreads, mtu=mtu):
+                parts = stacks.caladan_hugepage_bytes(kthreads, mtu)
+                self.assertEqual(sum(parts[p] for p in shm) >> 20, runtime)
+                self.assertEqual(sum(parts.values()) >> 20, total)
+        two = stacks.caladan_hugepage_bytes(2)
+        self.assertEqual({p: v >> 20 for p, v in two.items()},
+                         dict(control=2, egress=2922, directpath=8, rx=3148, ingress=2048, socket_mem=128, page_meta=4))
+        self.assertEqual(stacks.HUGEPAGES["caladan"], {2048: 4130 + stacks.CALADAN_SPARE_PAGES})
+        self.assertEqual(stacks.kernel_params("caladan"), ("hugepagesz=2M", f"hugepages={4130 + 512}"))
+        # the most kthreads a case renders: the largest owner count
+        self.assertEqual(max(stacks.supported_owners("caladan")), 2)
+
+    def test_the_rendered_configuration_is_the_one_sized(self):
+        # DirectPath qs, unstrided, at the runtime's default MTU, runtime_kthreads = owners; iokerneld
+        # maps its ingress region (no vfio)
+        with tempfile.TemporaryDirectory() as scratch:
+            for owners in stacks.supported_owners("caladan"):
+                out = Path(scratch) / str(owners)
+                out.mkdir()
+                caladan = native.configure("caladan", owners, out, dict(backendLibs="/libs"), "enp0s3", 5353)
+                config = Path(caladan.args[1]).read_text()
+                self.assertIn("enable_directpath qs\n", config)
+                self.assertIn(f"runtime_kthreads {owners}\n", config)
+                self.assertNotIn("host_mtu", config)
+                self.assertNotIn("directpath_strided_rx", config)
+                self.assertNotIn("vfio", caladan.daemon.argv)
+
+
 class DaemonReadinessTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())

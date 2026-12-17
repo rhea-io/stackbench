@@ -55,6 +55,28 @@ pkgs.runCommand "stackbench-tests-selftest"
     root = ../../stacks/ntcp/src;
     fileset = lib.fileset.unions [ ../../stacks/ntcp/src/status.rs ../../stacks/ntcp/src/engine.rs ];
   };
+  # Caladan's sources that size its hugepages, for test_stacks' CaladanHugepagesTest
+  STACKBENCH_CALADAN_SRC = lib.fileset.toSource {
+    root = ../../stacks/caladan;
+    fileset = lib.fileset.unions (map (file: ../../stacks/caladan + "/${file}") [
+      "inc/asm/cpu.h"
+      "inc/net/ethernet.h"
+      "inc/net/mbuf.h"
+      "inc/base/tcache.h"
+      "inc/base/lrpc.h"
+      "inc/base/page.h"
+      "inc/iokernel/shm.h"
+      "inc/iokernel/control.h"
+      "runtime/ioqueues.c"
+      "runtime/net/defs.h"
+      "runtime/net/tcp.h"
+      "runtime/net/directpath/defs.h"
+      "runtime/net/directpath/common.c"
+      "iokernel/dpdk.c"
+      "iokernel/control.c"
+      "base/page.c"
+    ]);
+  };
   pluginSelftests = lib.concatStringsSep " " (lib.mapAttrsToList (_: p: toString (p.selftest or "")) plugins);
   inherit provenance;
 } ''
