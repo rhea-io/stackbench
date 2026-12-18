@@ -238,11 +238,29 @@ let
       # which the sandbox lacks. The fetched tf_wheel_version_suffix was
       # generated without ML_WHEEL_TYPE; Bazel regenerates it (no download)
       # with the build's --repo_env.
+      #
+      # The build rule has hardening off (deps/libs/native's wrapper hook fails a
+      # compile with it): Bazel's local toolchain (cc_configure) adds
+      # -fstack-protector to every compile and -D_FORTIFY_SOURCE=1 to -c opt's.
+      # A --nobuild run generates @local_config_cc, whose toolchain config then
+      # drops those two flags; nixpkgs' Bazel takes the existing repository as
+      # up to date, so the build compiles with the edited config.
       preBuild = ''
         rm -rf "$bazelOut/external/tf_wheel_version_suffix" \
           "$bazelOut/external/@tf_wheel_version_suffix.marker"
         substituteInPlace "$bazelOut/external/rules_python/python/private/py_runtime_info.bzl" \
           --replace-fail '"#!/usr/bin/env python3"' '"#!${python}/bin/python3"'
+
+        BAZEL_USE_CPP_ONLY_TOOLCHAIN=1 USER=homeless-shelter bazel \
+          --batch --output_base="$bazelOut" --output_user_root="$bazelUserRoot" \
+          build --nobuild --curses=no $bazelFlags $bazelBuildFlags ${target}
+        substituteInPlace "$bazelOut/external/local_config_cc/BUILD" \
+          --replace-fail '"-fstack-protector",' "" \
+          --replace-fail '"-D_FORTIFY_SOURCE=1",' ""
+        if grep -E -e '-fstack-protector|-D_FORTIFY_SOURCE' "$bazelOut/external/local_config_cc/BUILD"; then
+          echo "Bazel's local toolchain still adds hardening flags" >&2
+          exit 1
+        fi
       '';
 
       # Record the final link and a gRPC-consuming compile of the binary from
