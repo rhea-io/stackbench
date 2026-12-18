@@ -100,8 +100,10 @@ class LoopbackTest(unittest.TestCase):
                 self.assertGreaterEqual(manticore["stats_totals"]["accepted"], 210)
                 self.assertGreaterEqual(manticore["stats_totals"]["received_bytes"], 10 ** 6)
                 self.assertGreaterEqual(manticore["stats_totals"]["sent_bytes"], 10 ** 6)
-                self.assertEqual(list(manticore["env"]), ["MANTICORE_MUX_STATS"])
+                self.assertEqual(list(manticore["env"]), ["MANTICORE_MUX_STATS", "MANTICORE_MUX_CPU_BASE"])
                 self.assertTrue(manticore["env"]["MANTICORE_MUX_STATS"].endswith("/stats.json"))
+                # the executor pins linux owner k to the base + k: the first searchd CPU
+                self.assertEqual(manticore["env"]["MANTICORE_MUX_CPU_BASE"], str(manticore["cpus"][0]))
 
     def test_stock_serves_the_workload(self):
         record, out = self.run_case("stock", ENV["stock"])
