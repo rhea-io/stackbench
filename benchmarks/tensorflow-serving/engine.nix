@@ -7,6 +7,9 @@ let
   # is pure C, so clang builds the others.
   gccBackends = [ "caladan" "fstack" "demikernel" "ix" "ntcp" ];
   compilerFor = backend: if builtins.elem backend gccBackends then "gcc" else "clang";
+  # TF Serving is a clang PIE; GCC's archives (socket-mux, the executor, the
+  # owner core) are not PIC unless asked (IX's link is non-PIE, ix.ld).
+  picBackends = [ "caladan" "fstack" "demikernel" "ntcp" ];
   stdenvFor = backend: libs.selectStdenv { compiler = compilerFor backend; build_type = "RelWithDebInfo"; };
 
   # tfs_owner.h alone: what the backend-neutral C++ engine compiles against,
@@ -27,6 +30,7 @@ let
     # as HAProxy, Knot and ClickHouse: Seastar's allocator stays private to
     # Seastar
     seastarPrivateAllocator = backend == "seastar";
+    pic = builtins.elem backend picBackends;
   };
 
   # The C owner core for one socket-mux backend. Only these C sources see the
@@ -36,6 +40,7 @@ let
   buildOwnerCore = { backend, sanitize ? "" }:
     let
       mux = muxFor backend;
+      pic = builtins.elem backend picBackends;
       stdenv = stdenvFor backend;
       record = libs.buildType.follows {
         checked = true;
@@ -77,7 +82,7 @@ let
           -DTFS_BACKEND=${lib.escapeShellArg backend} \
           -DTFS_SANITIZE=${lib.escapeShellArg sanitize} \
           -DCMAKE_BUILD_TYPE=${build_type} -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-          -DSocketMux_DIR=${mux}/lib/socketmux
+          -DSocketMux_DIR=${mux}/lib/socketmux${lib.optionalString pic " -DCMAKE_POSITION_INDEPENDENT_CODE=ON"}
         runHook postConfigure
       '';
       buildPhase = ''
@@ -92,6 +97,14 @@ let
         cmp tfs_owner.h ${ownerInclude}/tfs_owner.h
         install -Dm644 tfs_owner.h "$out/include/tfs_owner.h"
         install -Dm644 build/libtfs_owner.a "$out/lib/libtfs_owner.a"
+      '' + lib.optionalString pic ''
+        # A PIE cannot hold 32-bit absolute relocations.
+        ${pkgs.binutils}/bin/readelf -rW build/libtfs_owner.a > relocations.txt
+        if grep -m 5 -E 'R_X86_64_32S? ' relocations.txt; then
+          echo "libtfs_owner.a is not PIC" >&2
+          exit 1
+        fi
+      '' + ''
         # Absolute paths only: -l<name> is resolved here, with the search path
         # of this link, GNU ld scripts are replaced by the libraries they name,
         # and every shared library directory becomes a run path.
