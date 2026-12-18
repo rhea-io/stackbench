@@ -99,7 +99,19 @@ let
             -DCMAKE_C_FLAGS_ADD=${lib.escapeShellArg (lib.optionalString profiling "-g -fno-optimize-sibling-calls")} \
             -DCMAKE_CXX_FLAGS_ADD=${lib.escapeShellArg (lib.optionalString profiling "-g -fno-optimize-sibling-calls")} \
             -DDISABLE_OMIT_FRAME_POINTER=${if profiling then "ON" else "OFF"} \
+            -DENABLE_MULTITARGET_CODE=OFF \
             "''${cmakeFlagsArray[@]}"
+          # Multitarget dispatch off, as upstream turns it off for every X86_ARCH_LEVEL but 3
+          # (src/CMakeLists.txt): the wrapper's trailing -march=native already gives the baseline
+          # the host's ISA, and on a host without AVX-512 VBMI clang's explicit -avx512vbmi*
+          # features override the target("arch=icelake-server") blocks, which then fail to compile
+          # (src/Columns/ColumnVector.cpp); those arms could never run on such a host anyway.
+          if ! grep -qx 'ENABLE_MULTITARGET_CODE:BOOL=OFF' "$workspace/build/CMakeCache.txt" \
+            || ! grep -qF -- '-DENABLE_MULTITARGET_CODE=0' "$workspace/build/compile_commands.json" \
+            || grep -qF -- '-DENABLE_MULTITARGET_CODE=1' "$workspace/build/compile_commands.json"; then
+            echo "ClickHouse compiles with its multitarget code on" >&2
+            exit 1
+          fi
           runHook postConfigure
         '';
         buildPhase = ''
