@@ -21,6 +21,9 @@ let
     , compiler ? "gcc"
     , seastarPrivateAllocator ? false
     , latency_trace ? false
+      # -fPIC archives, for consumers that link a PIE with another compiler
+      # than this one (Manticore's clang searchd on GCC-built backends).
+    , pic ? false
     , ...
     }:
       assert pkgs.lib.assertMsg (!seastarPrivateAllocator || backend == "seastar")
@@ -158,7 +161,7 @@ let
           };
       in
       stdenv.mkDerivation (finalAttrs: {
-        pname = "stack-executor-${backend}";
+        pname = "stack-executor-${backend}${pkgs.lib.optionalString pic "-pic"}";
         version = "0.0.1";
         src = libs.sourceOf ./.;
         nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
@@ -182,7 +185,7 @@ let
           "-DBACKEND=${backend}"
           "-DPROFILING=${if profiling then "ON" else "OFF"}"
           "-DSANITIZER=${sanitizer}"
-        ];
+        ] ++ pkgs.lib.optional pic "-DCMAKE_POSITION_INDEPENDENT_CODE=ON";
         postBuild = pkgs.lib.optionalString (!profiling) ''
           ${libs.buildType.check { inherit record; }}
         '';
@@ -194,6 +197,15 @@ let
         '' + pkgs.lib.optionalString local_dev ''
           mkdir -p $out/share/stack-executor
           cp -r . $out/share/stack-executor/build
+        '' + pkgs.lib.optionalString pic ''
+          # A PIE cannot hold 32-bit absolute relocations.
+          for archive in "$out"/lib*/*.a; do
+            ${pkgs.binutils}/bin/readelf -rW "$archive" > relocations.txt
+            if grep -m 5 -E 'R_X86_64_32S? ' relocations.txt; then
+              echo "$archive is not PIC" >&2
+              exit 1
+            fi
+          done
         '';
       });
 in

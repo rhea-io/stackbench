@@ -48,6 +48,9 @@ let
       # ntcp's loopback link ("io": "loopback-pair"), which tests.loopback runs on.
     , ntcp_rx_poll_window ? false
     , ntcp_loopback ? true
+      # -fPIC archives (this one and the executor's), for consumers that link
+      # a PIE with another compiler than this one.
+    , pic ? false
     }:
       assert pkgs.lib.assertMsg (!seastarPrivateAllocator || backend == "seastar")
         "Private Seastar allocator is only available for the Seastar backend";
@@ -58,7 +61,8 @@ let
       let
         executor = stack-executor.makeStackExecutor ({
           inherit backend profiling build_type local_dev sanitizer compiler seastarPrivateAllocator;
-        } // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; });
+        } // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; }
+        // pkgs.lib.optionalAttrs pic { inherit pic; });
 
         custom_dpdk =
           if pkgs.lib.isDerivation backendLibs && backendLibs ? dpdk then backendLibs.dpdk
@@ -72,6 +76,7 @@ let
         profilingArgs = if profiling then "-DPROFILING=ON" else "";
         tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
         latencyTraceArgs = if latency_trace then "-DMUX_LATENCY_TRACE=ON" else "";
+        picArgs = pkgs.lib.optionalString pic " -DCMAKE_POSITION_INDEPENDENT_CODE=ON";
         sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
 
         selectedStdenv = libs.selectStdenv {
@@ -142,7 +147,7 @@ let
         };
       in
       selectedStdenv.mkDerivation rec {
-        pname = "socket-mux-${backend}";
+        pname = "socket-mux-${backend}${pkgs.lib.optionalString pic "-pic"}";
         version = "0.0.1";
 
         src = backendSource backend;
@@ -186,7 +191,7 @@ let
         ];
 
         configurePhase = ''
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${latencyTraceArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DBACKEND=${backend} -DStackExecutor_DIR=${executor}/lib/cmake/StackExecutor
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${latencyTraceArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DBACKEND=${backend} -DStackExecutor_DIR=${executor}/lib/cmake/StackExecutor${picArgs}
         '';
 
         buildPhase = ''
@@ -199,6 +204,15 @@ let
           for archive in "$out"/lib*/libsocket_mux.a; do
             test -f "$archive" || continue
             ${pkgs.binutils}/bin/objcopy --redefine-syms=${backendLibs.nativeAllocatorSymbols} "$archive"
+          done
+        '' + pkgs.lib.optionalString pic ''
+          # A PIE cannot hold 32-bit absolute relocations.
+          for archive in "$out"/lib*/libsocket_mux.a; do
+            ${pkgs.binutils}/bin/readelf -rW "$archive" > relocations.txt
+            if grep -m 5 -E 'R_X86_64_32S? ' relocations.txt; then
+              echo "$archive is not PIC" >&2
+              exit 1
+            fi
           done
         '';
 
@@ -225,15 +239,16 @@ let
     , seastarPrivateAllocator ? false
     , ntcp_rx_poll_window ? false
     , ntcp_loopback ? true
+    , pic ? false
     }:
     let
       socketMuxLib = makeSocketMuxLib {
-        inherit profiling tracepoint latency_trace sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window;
+        inherit profiling tracepoint latency_trace sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window pic;
       };
     in
     let
       joined = pkgs.symlinkJoin {
-        name = "socket-mux-${backend}";
+        name = "socket-mux-${backend}${pkgs.lib.optionalString pic "-pic"}";
         paths = [
           socketMuxLib
           socketMuxLib.backendLibs
