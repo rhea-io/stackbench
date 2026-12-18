@@ -45,7 +45,9 @@ let
 in
 pkgs.runCommand "stackbench-tests-selftest"
 {
-  nativeBuildInputs = [ pkgs.python310 pkgs.python3 pkgs.kmod ];
+  # stdenv's C compiler, which builds the trace tools' joiner (tests/trace), for
+  # test_latency_trace's band driver around that joiner's source
+  nativeBuildInputs = [ pkgs.python310 pkgs.python3 pkgs.kmod pkgs.stdenv.cc ];
   # the profiling pipeline's tools, for its test on a canned perf script
   STACKBENCH_PROFILE_TOOLS = profileTools;
   # the latency-breakdown tracer tools, for offline ctrl/join selftests
