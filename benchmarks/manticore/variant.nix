@@ -24,6 +24,9 @@ let
   # These engines need GCC's C/asm support (as ClickHouse and HAProxy build them);
   # ntcp's shim builds with GCC only (stacks/ntcp).
   gccBackends = [ "caladan" "fstack" "demikernel" "ix" "ntcp" ];
+  # searchd is a clang PIE; GCC's socket-mux and executor archives are not PIC
+  # unless asked (IX's link is non-PIE, ix.ld).
+  picBackends = [ "caladan" "fstack" "demikernel" "ntcp" ];
 
   muxPatches = [
     ./patches/mux-owner-scheduler.patch
@@ -42,6 +45,7 @@ let
         # operator new/delete, src/std/mem.cpp, are plain malloc/free; behind
         # the executor's --wrap=_Znwm... the C++ runtime's are linked)
         seastarPrivateAllocator = backend == "seastar";
+        pic = builtins.elem backend picBackends;
       };
       # The DPDK the stack itself was built with, as HAProxy and Knot select
       # it: older stacks expose it as an input rather than passthru.
