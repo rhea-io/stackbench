@@ -402,8 +402,15 @@ let
     rm plain
 
     printf '#ifdef POLLUTED\n#error the caller environment reached the compiler\n#endif\n' > polluted.cc
-    # The control: the same environment does reach the bare compiler wrapper.
+    # The control: the same environment does reach the bare compiler wrapper:
+    # its hardening, which the wrapper's hook (deps/libs/native) refuses, and,
+    # without that, its defines.
     if pollute ${stdenv.cc}/bin/clang++ -fsyntax-only polluted.cc 2> control.log; then
+      echo "the polluted environment does not reach ${stdenv.cc}" >&2
+      exit 1
+    fi
+    grep -F 'stackbench: compiler hardening' control.log
+    if pollute env NIX_HARDENING_ENABLE= ${stdenv.cc}/bin/clang++ -fsyntax-only polluted.cc 2> control.log; then
       echo "the polluted environment does not reach ${stdenv.cc}" >&2
       exit 1
     fi
