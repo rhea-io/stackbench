@@ -80,12 +80,16 @@ class Variant:
     which of the variant's passthru derivations its guest needs
     (stacks.guest_roots); `passthru` says where the variant keeps those it does
     not carry under their own name: ((name, attribute path in the variant), ...),
-    e.g. (("backendLibs", ("ownerCore", "mux", "backendLibs")),)."""
+    e.g. (("backendLibs", ("ownerCore", "mux", "backendLibs")),).
+    `listen_backlog` is the variant's own listen() backlog of the load port
+    where its server's differs from the plugin's (HostPlugin.listen_backlog,
+    e.g. a stock binary's); None: the plugin's."""
     name: str
     stack: str
     attribute: tuple
     per_owner: bool = True
     passthru: tuple = ()
+    listen_backlog: int = None
 
     def passthru_path(self, name):
         return dict(self.passthru).get(name, (name,))
@@ -159,7 +163,8 @@ class HostPlugin:
     server's listen() backlog of the load port where the plugin vouches for
     it: a plan that sets the load's connection counts itself
     (--measure-concurrency, --measure-open-loop-connections) needs it to
-    judge every stack's connection limit (stacks.native.connection_limit()),
+    judge every stack's connection limit (stacks.native.connection_limit();
+    a variant's own where it declares one, Variant.listen_backlog),
     and the plugin then passes the case's load settings whole to
     load.settings() and load.seconds(); a plugin without refuses them. A plan
     of hardware client timestamps needs a plugin whose case_roots() deliver

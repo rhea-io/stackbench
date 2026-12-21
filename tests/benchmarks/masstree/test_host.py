@@ -109,6 +109,8 @@ class PlanTest(unittest.TestCase):
     def test_the_runs_own_load_settings(self):
         # mtd listens with a backlog of 4096: c=256 and 105 fixed-rate connections fit every 4-owner stack
         self.assertEqual(PLUGIN.listen_backlog, 4096)
+        stock, *variants = PLUGIN.variants
+        self.assertEqual((stock.listen_backlog, [v.listen_backlog for v in variants]), (100, [None] * len(variants)))
         selected = planning.select(PLUGIN, False, ["linux,ntcp,ix"])
         cases = planning.make_cases(PLUGIN, selected, [4], measure=True, repeats=3,
                                     open_loop_rps={"get95": 278489.0, "get50": 277787.0}, repeats_at={8: 8},
@@ -134,6 +136,17 @@ class PlanTest(unittest.TestCase):
                                     concurrencies=(1, 2048))
         planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["linux"]), [4], measure=True,
                             concurrencies=(1, 2048))
+        # upstream mtd listens with a backlog of 100: beyond it on stock, not on linux
+        for options, most in ((dict(concurrencies=(1, 8, 32, 128)), 128),
+                              (dict(open_loop_rps={"get95": 278489.0, "get50": 277787.0}, open_loop_connections=105,
+                                    points="fixed"), 111)):
+            with self.subTest(options=options), self.assertRaisesRegex(
+                    Failure, f"stock-4: up to {most} connections of a load point, beyond linux's 100 "
+                    "\\(Linux: listen\\(\\) backlog 100 clamped to somaxconn 4096\\)"):
+                planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["stock"]), [4], measure=True, **options)
+            planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["linux"]), [4], measure=True, **options)
+        planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["stock"]), [1, 2, 4], measure=True,
+                            concurrencies=(1, 8, 32, 100))
         # a stack of no known limit
         with self.assertRaisesRegex(Failure, "mtcp-1: mtcp has no known connection limit"):
             planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["mtcp"]), [1], measure=True,

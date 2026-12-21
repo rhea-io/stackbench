@@ -22,6 +22,9 @@ import stacks
 
 STOCK = "stock"
 PORT = 2117
+# Upstream mtd's listen() on the load port (upstream.json's rev 92593a96, mtd.cc:799: `listen(s, 100)`);
+# its accept loop reads each connection's handshake before the next accept.
+STOCK_LISTEN_BACKLOG = 100
 # In the guest root (default.nix): each variant's identity as evaluated and the client's interpreter.
 BUILDS = "share/stackbench-plugin/builds.json"
 BUILDS_TRACE = "share/stackbench-plugin/builds-trace.json"
@@ -131,7 +134,7 @@ class MasstreePlugin(HostPlugin):
     name = "masstree"
     attribute = ("tests", "benchmarks", "masstree")
     guest_roots = ("guest",)
-    variants = (Variant(STOCK, "linux", ("benchmarks", "masstree", STOCK)),) + \
+    variants = (Variant(STOCK, "linux", ("benchmarks", "masstree", STOCK), listen_backlog=STOCK_LISTEN_BACKLOG),) + \
         tuple(Variant(stack, stack, ("benchmarks", "masstree", stack)) for stack in stacks.STACKS)
     ports = (PORT,)
     load_workloads = LOAD_WORKLOADS

@@ -1063,6 +1063,28 @@ class MeasureTest(MatrixTest):
             self.prepare(FakeBoundary(MeasuringGuestPlugin()), **base, measure_open_loop_rps="q=1",
                          measure_open_loop_connections="4")
 
+    def test_a_variant_of_its_own_listen_backlog_is_judged_by_it(self):
+        # a stock binary that listens with a backlog of 100 (upstream Masstree's mtd); the plugin's other
+        # variants keep its 4096
+        class OwnBacklog(VouchingHostPlugin):
+            variants = (replace(FakeHostPlugin.variants[0], listen_backlog=100),) + FakeHostPlugin.variants[1:]
+
+        self.host_plugin = OwnBacklog()
+        base = dict(measure=True, measure_window="W1")
+        for changes, most in ((dict(measure_concurrency="1,8,128"), 128),
+                              (dict(measure_open_loop_rps="q=1,r=1", measure_open_loop_connections="96",
+                                    measure_points="fixed"), 102)):
+            with self.subTest(changes=changes), self.assertRaisesRegex(
+                    Failure, f"stock: up to {most} connections of a load point, beyond linux's 100 "
+                    "\\(Linux: listen\\(\\) backlog 100 clamped to somaxconn 4096\\)"):
+                self.prepare(plan=True, pf=None, out=None, **base, **changes)
+            self.plan(**base, all=False, backend=["linux"], **changes)
+        self.plan(**base, measure_concurrency="1,8,100")
+        self.plan(**base, all=False, backend=["linux"], measure_concurrency="1,8,4096")
+        with self.assertRaisesRegex(Failure, "linux-1: up to 4097 connections of a load point, beyond linux's 4096"):
+            self.prepare(plan=True, pf=None, out=None, **base, all=False, backend=["linux"],
+                         measure_concurrency="1,8,4097")
+
     def test_without_own_load_settings_nothing_changes(self):
         # a plugin that vouches for its backlog plans as one that does not, without the options
         plans = []

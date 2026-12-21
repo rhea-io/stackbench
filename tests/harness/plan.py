@@ -219,7 +219,7 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
     workload of the rates (HostPlugin.load_workloads), is refused; and, only if given, the closed-loop
     `concurrencies` in place of the sweep's, the `open_loop_connections` of every fixed-rate point and
     the sweep's `points` (load.FIXED: the fixed-rate points alone), each refused where a selected stack's
-    connection limit for the plugin's listen backlog (load_connection_check()) does not admit them, and
+    connection limit for the variant's listen backlog (load_connection_check()) does not admit them, and
     Xylem's client `timestamps` (load.TIMESTAMPS), which make the run their diagnostic
     (stacks.TIMESTAMP_DIAGNOSTICS: never with another, nor that one without them); with `profile_points`
     (measure.profile_points(): [{workload, point}]) every measured case runs them (Case.profile_point: them
@@ -309,10 +309,11 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
 def load_connection_check(plugin, cases):
     """Refuses a run that sets the load's connection counts itself (Case.measure_concurrencies,
     Case.open_loop_connections) where the plugin vouches for no listen backlog (HostPlugin.listen_backlog)
-    or a measured case's stack has no known connection limit for it, or one too low for its most
-    connections: its largest closed-loop concurrency (a connection keeps one request in flight at least)
-    and its fixed-rate connections rounded up over at most one load thread per peer CPU; a closed-loop
-    profile point beyond the sweep's concurrencies (profile_beyond()) too."""
+    or a measured case's stack has no known connection limit for its variant's (Variant.listen_backlog,
+    by default the plugin's), or one too low for its most connections: its largest closed-loop
+    concurrency (a connection keeps one request in flight at least) and its fixed-rate connections
+    rounded up over at most one load thread per peer CPU; a closed-loop profile point beyond the sweep's
+    concurrencies (profile_beyond()) too."""
     measured = [case for case in cases if case.measure and (case.measure_concurrencies
                                                             or case.open_loop_connections is not None
                                                             or profile_beyond(case))]
@@ -322,7 +323,8 @@ def load_connection_check(plugin, cases):
             "--measure-concurrency, --measure-open-loop-connections and closed-loop profile points beyond the sweep "
             "need it to judge the stacks' connection limits")
     for case in measured:
-        found = stack_native.connection_limit(case.stack, plugin.listen_backlog)
+        backlog = plugin.listen_backlog if case.variant.listen_backlog is None else case.variant.listen_backlog
+        found = stack_native.connection_limit(case.stack, backlog)
         require(found is not None, f"{case.name}: {case.stack} has no known connection limit: "
                 "--measure-concurrency, --measure-open-loop-connections and closed-loop profile points beyond the "
                 "sweep are refused")
