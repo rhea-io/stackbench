@@ -6,12 +6,20 @@
 #include <rte_config.h>
 #include <rte_version.h>
 #include "pci_dpdk.h"
+#include "spdk/config.h"
 #include "spdk/log.h"
 
 extern struct dpdk_fn_table fn_table_2207;
 extern struct dpdk_fn_table fn_table_2211;
 
 static struct dpdk_fn_table *g_dpdk_fn_table;
+
+/* DPDK v26.03.0 is accepted only by a build for it (configure --enable-dpdk-26-03). */
+#ifdef SPDK_CONFIG_DPDK_26_03
+#define ACCEPT_DPDK_26_03 true
+#else
+#define ACCEPT_DPDK_26_03 false
+#endif
 
 int
 dpdk_pci_init(void)
@@ -43,9 +51,14 @@ dpdk_pci_init(void)
 	 * and 24.11.0. Its vendored 22.11 headers match ours byte-for-byte;
 	 * DPDK v25.07 preserves their PCI/device/bus layouts and APIs used here.
 	 * Do not accept other minor releases or development suffixes implicitly.
+	 * DPDK v26.03.0 (ntcp's) keeps the PCI bus, device and bus headers of
+	 * v25.07.0 byte for byte (drivers/bus/pci/bus_pci_driver.h,
+	 * rte_bus_pci.h, lib/pci/rte_pci.h, lib/eal/include/bus_driver.h,
+	 * dev_driver.h, rte_dev.h, rte_bus.h).
 	 */
 	if (((year == 24 && month == 11) ||
-	     (year == 25 && month == 7)) &&
+	     (year == 25 && month == 7) ||
+	     (ACCEPT_DPDK_26_03 && year == 26 && month == 3)) &&
 	    minor == 0 && release[0] == '\0') {
 		g_dpdk_fn_table = &fn_table_2211;
 		return 0;

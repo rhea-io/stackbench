@@ -43,6 +43,7 @@ function usage() {
 	echo " --enable-cet              Enable Intel Control-flow Enforcement Technology (CET)"
 	echo " --enable-worker-execution Run reactors on an installed poll-mode executor (spdk/worker.h)"
 	echo " --enable-native-execution Launch and end reactors through native hooks (spdk/native_reactor.h)"
+	echo " --enable-dpdk-26-03       Build for exactly DPDK v26.03.0 (accept it, link rte_argparse)"
 	echo " --disable-tests           Disable building of functional tests"
 	echo " --disable-unit-tests      Disable building of unit tests"
 	echo " --disable-examples        Disable building of examples"
@@ -323,6 +324,12 @@ for i in "$@"; do
 			;;
 		--disable-native-execution)
 			CONFIG[NATIVE_EXECUTION]=n
+			;;
+		--enable-dpdk-26-03)
+			CONFIG[DPDK_26_03]=y
+			;;
+		--disable-dpdk-26-03)
+			CONFIG[DPDK_26_03]=n
 			;;
 		--enable-asan)
 			CONFIG[ASAN]=y

@@ -34,6 +34,12 @@ DPDK_INC := -I$(DPDK_INC_DIR)
 
 DPDK_LIB_LIST = rte_eal rte_mempool rte_ring rte_mbuf rte_bus_pci rte_pci rte_mempool_ring
 DPDK_LIB_LIST += rte_telemetry rte_kvargs rte_rcu rte_log
+# DPDK v26.03.0's EAL parses its arguments with rte_argparse.
+ifeq ($(CONFIG_DPDK_26_03),y)
+ifneq (, $(wildcard $(DPDK_LIB_DIR)/librte_argparse.*))
+DPDK_LIB_LIST += rte_argparse
+endif
+endif
 
 DPDK_POWER=n
 
