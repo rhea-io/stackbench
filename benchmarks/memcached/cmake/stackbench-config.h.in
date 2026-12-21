@@ -9,18 +9,23 @@
 #define VERSION "@MC_VERSION@"
 #define PACKAGE "memcached"
 
-/* jenkins_hash.c (autoconf sets ENDIAN_*); stackbench targets are little-endian. */
+/* Upstream configure's results the compiled sources read, with its values, for
+ * the only target CMakeLists.txt accepts: x86-64 Linux, gcc or clang. */
 #define ENDIAN_LITTLE 1
-#define ENDIAN_BIG 0
-
+#define SIZEOF_VOID_P 8
+#define HAVE_GCC_ATOMICS 1
+#define HAVE_GCC_64ATOMICS 1
 #define HAVE_GETOPT_LONG 1
 #define HAVE_ACCEPT4 1
 #define HAVE_MLOCKALL 1
+#define HAVE_SYSCONF 1
 #define HAVE_CLOCK_GETTIME 1
 #define HAVE_EVENTFD 1
+#define HAVE_PTHREAD_SETNAME_NP 1
 
-/* Seccomp / linux_priv.c — disabled for portable stackbench builds */
-#define HAVE_DROP_PRIVILEGES 0
-#define HAVE_DROP_WORKER_PRIVILEGES 0
+/* Undefined, as configure leaves them with the stock build's --disable-extstore,
+ * --disable-proxy, --disable-tls, --disable-sasl and --disable-seccomp (stock.nix):
+ * EXTSTORE, PROXY, TLS, ENABLE_SASL, HAVE_DROP_PRIVILEGES and
+ * HAVE_DROP_WORKER_PRIVILEGES (memcached.c tests #ifdef HAVE_DROP_PRIVILEGES). */
 
 #endif

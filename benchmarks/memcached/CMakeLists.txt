@@ -8,6 +8,17 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
   message(FATAL_ERROR "This CMake build targets Linux only (stackbench).")
 endif()
 
+# cmake/stackbench-config.h.in holds what upstream's configure detects on x86-64
+# with gcc or clang (little-endian, 8-byte pointers, GCC __sync atomics).
+if(NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"
+   OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8
+   OR NOT CMAKE_C_BYTE_ORDER STREQUAL "LITTLE_ENDIAN"
+   OR NOT CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$")
+  message(FATAL_ERROR "cmake/stackbench-config.h.in holds configure's results for x86-64 "
+    "with gcc or clang, not ${CMAKE_SYSTEM_PROCESSOR} (${CMAKE_C_BYTE_ORDER}, "
+    "${CMAKE_SIZEOF_VOID_P}-byte pointers) with ${CMAKE_C_COMPILER_ID}.")
+endif()
+
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE "RelWithDebInfo")
 endif()
@@ -27,8 +38,9 @@ configure_file(
   @ONLY
 )
 
+# No -std: upstream's configure adds none on this compiler (AC_PROG_CC_C99 would
+# ask for -std=gnu99 at most), so the compiler's GNU default, as in the stock build.
 set(MC_CFLAGS
-  -std=c99
   -Wall
   -Wextra
   -Wno-unused-parameter
