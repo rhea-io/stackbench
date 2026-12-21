@@ -7,7 +7,6 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
-import select
 import shutil
 from signal import SIGINT, SIGTERM
 import socket
@@ -16,7 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import patch
 
 from selftest import profile_toml
 from selftest.support import FakeGuest, case_spec, guest_root
@@ -795,115 +794,70 @@ class ChurnTest(unittest.TestCase):
 def knotd_layout(launched, workers, online=52):
     """knotd's threads (guest.knotd_threads()) as it places them, launched on the CPUs `launched` (knot_zones'
     docstring): its main thread, background worker, event scheduler and the rest on those, its UDP worker on CPU 0
-    and TCP worker k, waiting on listener 9000 + k, on CPU k modulo its `online` CPUs."""
-    return ([dict(tid=100 + i, cpus=list(launched), listener=None) for i in range(5)]
-            + [dict(tid=200, cpus=[0], listener=None)]
-            + [dict(tid=201 + k, cpus=[k % online], listener=9000 + k) for k in range(workers)])
+    and TCP worker k on CPU k modulo its `online` CPUs."""
+    return ([dict(tid=100 + i, cpus=list(launched)) for i in range(5)]
+            + [dict(tid=200, cpus=[0])]
+            + [dict(tid=201 + k, cpus=[k % online]) for k in range(workers)])
 
 
 class PlacementTest(unittest.TestCase):
-    """Where the stock case's knotd runs its threads: read from /proc (a fake one, and this process's), judged
-    against the case's target CPUs."""
+    """Where the stock case's knotd runs its threads: read from /proc (this process's), judged against the case's
+    target CPUs."""
 
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.tmp)
         self.guest = type(case.load_plugin(HERE / "guest.py")).ready.__globals__
 
     def test_knotds_placement_passes_on_target_cpus_0_to_n_minus_1(self):
         for workers in (1, 2, 4):
             with self.subTest(workers=workers):
                 target = list(range(workers))
-                self.assertEqual(self.guest["placement_problems"](knotd_layout(target, workers), target, workers), [])
+                self.assertEqual(self.guest["placement_problems"](knotd_layout(target, workers), target), [])
 
     def test_knotds_placement_fails_on_a_site_like_target(self):
         # a bare-metal site's owner CPUs: knotd launched there still pins its workers to CPUs 0 and 1
-        outside, tcp = self.guest["placement_problems"](knotd_layout([2, 3], 2), [2, 3], 2)
+        outside, uncovered = self.guest["placement_problems"](knotd_layout([2, 3], 2), [2, 3])
         self.assertIn("knotd threads may run outside the target CPUs 2,3 (knotd pins TCP worker k to the absolute "
                       "CPU k and its UDP worker to CPU 0", outside)
         self.assertTrue(outside.endswith(": thread 200 on 0; thread 201 on 0; thread 202 on 1"), outside)
-        self.assertEqual(tcp, "knotd's TCP workers may run on [[0], [1]], not 2 pinned one to each target CPU 2,3")
+        self.assertEqual(uncovered, "no knotd thread is pinned to the target CPUs 2,3 alone, where knotd pins its TCP "
+                                    "workers")
 
-    def test_tcp_workers_unpinned_missing_or_sharing_a_cpu_fail(self):
-        problems = self.guest["placement_problems"]
+    def test_a_thread_outside_the_target_cpus_fails(self):
+        threads = knotd_layout([0, 1], 2) + [dict(tid=300, cpus=[0, 1, 2])]
+        (problem,) = self.guest["placement_problems"](threads, [0, 1])
+        self.assertTrue(problem.startswith("knotd threads may run outside the target CPUs 0,1 "), problem)
+        self.assertTrue(problem.endswith(": thread 300 on 0,1,2"), problem)
+
+    def test_a_target_cpu_no_thread_is_pinned_to_alone_fails(self):
+        # knotd's pinning not done (every thread on the launch CPUs), or two TCP workers on one CPU
         target = [0, 1, 2, 3]
-        unpinned = [dict(thread, cpus=target) if thread["listener"] else thread for thread in knotd_layout(target, 4)]
-        missing = knotd_layout(target, 4)[:-1]
+        unpinned = [dict(thread, cpus=target) for thread in knotd_layout(target, 4)]
         shared = knotd_layout(target, 4, online=2)
-        for name, threads in (("unpinned", unpinned), ("missing", missing), ("shared", shared)):
+        for name, threads, uncovered in (("unpinned", unpinned, "0,1,2,3"), ("shared", shared, "2,3")):
             with self.subTest(name):
-                (problem,) = problems(threads, target, 4)
-                self.assertTrue(problem.startswith("knotd's TCP workers may run on "), problem)
-                self.assertTrue(problem.endswith(", not 4 pinned one to each target CPU 0,1,2,3"), problem)
+                self.assertEqual(self.guest["placement_problems"](threads, target), [
+                    f"no knotd thread is pinned to the target CPUs {uncovered} alone, where knotd pins its TCP workers"])
 
-    def test_knotd_threads_reads_each_threads_cpus_and_the_listener_its_epoll_wait_watches(self):
-        port, base = 5353, self.tmp / "4242"
-        tasks = {100: ("0-1", "230 0x0 0x0 0x7ffd 0x0 0x0 0x0 0x7ffd 0x79a7"),
-                 101: ("0-1", "202 0x5 0x189 0x2 0x0 0x0 0xffffffff 0x79a7 0x79a7"),  # arg0 a listener, no epoll
-                 102: ("0", "232 0xa 0x79a7 0x1 0x3e8 0x0 0x0 0x79a7 0x79a7"),  # an epoll of a UDP socket
-                 103: ("0", "232 0xb 0x79a7 0x100 0x7d0 0x0 0x0 0x79a7 0x79a7"),  # an epoll of the listener
-                 104: ("1", "running"),
-                 105: ("2", "-1 0x7ffd 0x79a7"),
-                 106: ("3", "232 0xc 0x79a7 0x100 0x7d0 0x0 0x0 0x79a7 0x79a7")}  # another port's listener
-        for tid, (cpus, call) in tasks.items():
-            (base / "task" / str(tid)).mkdir(parents=True)
-            (base / "task" / str(tid) / "status").write_text(
-                f"Name:\tknotd\nCpus_allowed:\tf\nCpus_allowed_list:\t{cpus}\nMems_allowed_list:\t0\n")
-            (base / "task" / str(tid) / "syscall").write_text(call + "\n")
-        (base / "task/107").mkdir()  # exited while read
-        (base / "net").mkdir()
-        row = "   {}: 0100007F:{:04X} 00000000:0000 {} 00000000:00000000 00:00000000 00000000  1000        0 {} 1 0"
-        (base / "net/tcp").write_text("\n".join(["  sl  local_address rem_address   st ...",
-                                                row.format(0, port, "0A", 9000), row.format(1, port + 1, "0A", 9100),
-                                                row.format(2, port, "01", 9200)]) + "\n")
-        (base / "fd").mkdir()
-        (base / "fdinfo").mkdir()
-        for fd, target in ((5, "socket:[9000]"), (6, "socket:[9200]"), (10, "anon_inode:[eventpoll]"),
-                           (11, "anon_inode:[eventpoll]"), (12, "anon_inode:[eventpoll]")):
-            (base / "fd" / str(fd)).symlink_to(target)
-        for fd, inodes in ((10, [7777]), (11, [9200, 9000]), (12, [9100])):
-            (base / "fdinfo" / str(fd)).write_text("pos:\t0\nflags:\t02\nmnt_id:\t15\nino:\t1057\n" + "".join(
-                f"tfd: {5 + i:8d} events: {19:8x} data: {5 + i:16x}  pos:0 ino:{inode:x} sdev:8\n"
-                for i, inode in enumerate(inodes)))
-        listener = [None] * 7
-        listener[3] = 9000
-        self.assertEqual(self.guest["knotd_threads"](4242, port, self.tmp),
-                         [dict(tid=tid, cpus=cpus, listener=found) for tid, cpus, found in zip(
-                             tasks, ([0, 1], [0, 1], [0], [0], [1], [2], [3]), listener)])
-        self.assertEqual(self.guest["kernel_listeners"](4242, port, self.tmp), 1)
-        self.assertEqual(self.guest["parse_cpus"]("0-2,5,7-8\n"), [0, 1, 2, 5, 7, 8])
-
-    def test_knotd_threads_finds_a_thread_of_this_process_waiting_on_a_listener(self):
-        listener, wake = socket.socket(), os.pipe()
-        self.addCleanup(listener.close)
-        self.addCleanup(os.close, wake[0])
-        self.addCleanup(os.close, wake[1])
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        port, cpu = listener.getsockname()[1], min(os.sched_getaffinity(0))
-        poller = select.epoll()
-        self.addCleanup(poller.close)
-        poller.register(listener.fileno(), select.EPOLLIN)
-        poller.register(wake[0], select.EPOLLIN)
-        tids = []
+    def test_knotd_threads_reads_each_threads_cpus(self):
+        cpu, tids, pinned, done = min(os.sched_getaffinity(0)), [], threading.Event(), threading.Event()
 
         def worker():
-            tids.append(threading.get_native_id())
             os.sched_setaffinity(0, {cpu})  # this thread alone
-            poller.poll(30)
+            tids.append(threading.get_native_id())
+            pinned.set()
+            done.wait(30)
 
         thread = threading.Thread(target=worker)
         thread.start()
         try:
-            for _ in range(500):
-                found = [t for t in self.guest["knotd_threads"](os.getpid(), port) if t["listener"] is not None]
-                if found:
-                    break
-                time.sleep(0.01)
+            self.assertTrue(pinned.wait(30))
+            threads = self.guest["knotd_threads"](os.getpid())
         finally:
-            os.write(wake[1], b"x")
+            done.set()
             thread.join()
-        self.assertEqual(found, [dict(tid=tids[0], cpus=[cpu], listener=os.fstat(listener.fileno()).st_ino)])
+        self.assertIn(dict(tid=tids[0], cpus=[cpu]), threads)
+        self.assertIn(threading.get_native_id(), [found["tid"] for found in threads])
+        self.assertEqual(self.guest["parse_cpus"]("0-2,5,7-8\n"), [0, 1, 2, 5, 7, 8])
 
 
 class StockTest(unittest.TestCase):
@@ -926,10 +880,9 @@ class StockTest(unittest.TestCase):
         ctx.load_hook = None
         ctx.server = case.Running(FakeProc(), self.tmp / "knotd.log")
         self.runs, self.launches, self.answers, self.answering = [], [], [], True
-        # knotd's threads, one layout a read (the last one from then on)
-        self.layouts, self.reads = [knotd_layout([0, 1, 2, 3], 4)], []
-        threads = patch.dict(self.guest, knotd_threads=lambda pid, port, proc: self.reads.append((pid, port, proc))
-                             or (self.layouts.pop(0) if len(self.layouts) > 1 else self.layouts[0]))
+        # knotd's threads, as each read finds them
+        self.layout, self.reads = knotd_layout([0, 1, 2, 3], 4), []
+        threads = patch.dict(self.guest, knotd_threads=lambda pid: self.reads.append(pid) or self.layout)
         threads.start()
         self.addCleanup(threads.stop)
         self.plugin.prepare(ctx)
@@ -1001,9 +954,9 @@ class StockTest(unittest.TestCase):
         self.assertEqual(ctx.knot["owners"], dict(requested=4, ready=None, evidence="knot_load's probe answered",
                                                   cpus=[0, 1, 2, 3]))
         # once it answered: where its threads run
-        self.assertEqual(self.reads, [(4242, 5353, self.guest["PROC"])])
+        self.assertEqual(self.reads, [4242])
         self.assertEqual(ctx.knot["placement"], dict(target=[0, 1, 2, 3], online_cpus=os.sysconf("SC_NPROCESSORS_ONLN"),
-                                                     reads=1, threads=knotd_layout([0, 1, 2, 3], 4), problems=[]))
+                                                     threads=knotd_layout([0, 1, 2, 3], 4), problems=[]))
 
     def test_a_target_other_than_cpus_0_to_n_minus_1_is_refused_before_knotd_starts(self):
         ctx = self.ctx
@@ -1018,25 +971,10 @@ class StockTest(unittest.TestCase):
         linux.cpus = dict(linux.cpus, target=[2, 3])
         self.plugin.prepare(linux)
 
-    def test_ready_reads_knotds_threads_until_every_tcp_worker_waits_and_records_a_misplacement(self):
-        ctx = self.ctx
-        waiting = knotd_layout([0, 1, 2, 3], 4)
-        busy = [dict(thread, listener=None) if thread["tid"] == 203 else thread for thread in waiting]
-        self.layouts = [busy, busy, waiting]
-        with patch.object(self.guest["time"], "sleep") as sleep:
-            self.assertTrue(self.plugin.ready(ctx))
-        self.assertEqual(sleep.call_args_list, [call(0.1)] * 2)
-        self.assertEqual((ctx.knot["placement"]["reads"], ctx.knot["placement"]["threads"]), (3, waiting))
-        self.assertEqual(ctx.knot["placement"]["problems"], [])
-        # a worker never found waiting: PLACEMENT_READS reads, then judged as read
-        self.layouts, self.reads = [busy], []
-        with patch.object(self.guest["time"], "sleep"):
-            self.assertTrue(self.plugin.ready(ctx))
-        self.assertEqual((len(self.reads), ctx.knot["placement"]["reads"]), (30, 30))
-        (problem,) = ctx.knot["placement"]["problems"]
-        self.assertIn("knotd's TCP workers may run on [[0], [1], [3]], not 4 pinned", problem)
+    def test_ready_records_a_misplacement_the_verdict_reports(self):
         # knotd launched on CPUs 4-7: ready, but every problem is the verdict's
-        self.layouts = [knotd_layout([4, 5, 6, 7], 4)]
+        ctx = self.ctx
+        self.layout = knotd_layout([4, 5, 6, 7], 4)
         ctx.cpus = dict(ctx.cpus, target=[4, 5, 6, 7])
         with patch.object(self.guest["time"], "sleep"):
             self.assertTrue(self.plugin.ready(ctx))
@@ -1102,11 +1040,12 @@ class StockTest(unittest.TestCase):
         # a measurement's knotd whose workers left the target CPUs measures nothing
         ctx.knot.pop("measure")
         ctx.server = case.Running(FakeProc(), self.tmp / "gate.log")
-        self.layouts = [knotd_layout([0, 1, 2, 3], 4, online=2)]
+        self.layout = knotd_layout([0, 1, 2, 3], 4, online=2)
         with patch.object(load, "sweep") as sweep, patch.object(self.guest["time"], "sleep"):
             (problem,) = self.plugin.measure(ctx)
         sweep.assert_not_called()
-        self.assertTrue(problem.startswith("the measurement's launch: knotd's TCP workers may run on "), problem)
+        self.assertEqual(problem, "the measurement's launch: no knotd thread is pinned to the target CPUs 2,3 alone, "
+                                  "where knotd pins its TCP workers")
         self.assertEqual(json.loads((ctx.out / "server.json").read_text())["measure"]["placement"]["problems"],
                          [problem.split(": ", 1)[1]])
         # a knotd that never answers, or exits, measures nothing

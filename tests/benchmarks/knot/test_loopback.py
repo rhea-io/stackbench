@@ -105,9 +105,6 @@ class LoopbackTest(unittest.TestCase):
                 # launched on CPUs 0..owners-1, where knotd's own pinning keeps every thread
                 placement = server["placement"]
                 self.assertEqual((placement["target"], placement["problems"]), (list(range(owners)), []))
-                self.assertEqual(sorted(t["cpus"] for t in placement["threads"] if t["listener"] is not None),
-                                 [[cpu] for cpu in range(owners)])
-                self.assertTrue(all(set(t["cpus"]) <= set(range(owners)) for t in placement["threads"]))
 
 
 if __name__ == "__main__":
