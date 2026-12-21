@@ -26,6 +26,21 @@ UNSENT = dict(check="unsent", group="g", observed=0.5, limit=0.001, ok=False, re
 SEND_LAG = dict(sample_count=10, mean_us=60.0, p99_us=150.0, max_us=300.0, late_threshold_us=100.0)
 WORKER_THREADS = [dict(thread_id=11, memory_policy="bind", memory_nodes=[1]),
                   dict(thread_id=17, memory_policy="none", memory_nodes=[])]
+# Xylem 8a6f884's worker_threads entries of a closed and an open loop (memcached on loopback): every thread's
+# cap_blocked_sends, write_blocked_sends and max_pending_depth beside f1d056f's, an open loop's send_lag too.
+CLOSED_LOOP_THREAD = dict(thread_id=41, memory_policy="bind", memory_nodes=[1], cap_blocked_sends=0,
+                          write_blocked_sends=0, max_pending_depth=1)
+OPEN_LOOP_THREAD = dict(thread_id=41, memory_policy="bind", memory_nodes=[1],
+                        send_lag=dict(max_us=1216.341, max_at_unix_us=1797861697018113, late_sends_per_sec=[142, 0, 0]),
+                        cap_blocked_sends=223, write_blocked_sends=0, max_pending_depth=1)
+# Xylem 8a6f884's failures of its own: requests that timed out fail its default threshold (0e22204, exit 2), a
+# connection the peer ended after setup its lost_connections check (98961d7, exit 3), as memcached on loopback
+# stopped (SIGSTOP) and killed mid-run made them.
+TIMED_OUT = dict(metric="requests.timed_out", group=None, expression="<= 0", field="requests.timed_out", observed=8.0,
+                 ok=False)
+LOST = dict(check="lost_connections", group="g", observed=8.0, limit=0.0, ok=False,
+            reason="the peer ended 8 connection(s) after setup, which were not reconnected: recv: Connection reset by "
+                   "peer (os error 104) (8)")
 # Xylem's validity check of an open loop's group that recorded no request.
 NOTHING = dict(group="g", observed=None, limit=0.01, ok=False, reason="the group recorded no requests")
 
@@ -550,6 +565,10 @@ class JudgeTest(unittest.TestCase):
         run = load.summary(dict(result(sent=0, completed=0, throughput=0), traffic_groups=[]), "group")
         self.assertIsNone(run["dispatch"])
         self.assertEqual(load.summary(result(), "connection")["worker_threads"], WORKER_THREADS)
+        # Xylem 8a6f884's, verbatim
+        for thread in (CLOSED_LOOP_THREAD, OPEN_LOOP_THREAD):
+            value = dict(result(), worker_threads=[thread, dict(thread, thread_id=43)])
+            self.assertEqual(load.summary(value, "connection")["worker_threads"], value["worker_threads"])
         # a profile of two traffic groups (an uneven split): both, or one of them, of its dispatch
         two = result()
         two["traffic_groups"] = [dict(name="bench-1", dispatch="connection"), dict(name="bench-2", dispatch="connection")]
@@ -611,8 +630,14 @@ class JudgeTest(unittest.TestCase):
                        dict(WORKER_THREADS[0], memory_nodes=1)])),
                    ("string memory node", lambda r: r.update(worker_threads=[
                        dict(WORKER_THREADS[0], memory_nodes=["1"])])),
-                   ("unknown worker thread field", lambda r: r.update(worker_threads=[
-                       dict(WORKER_THREADS[0], cpu=11)])))
+                   ("missing thread id", lambda r: r.update(worker_threads=[
+                       dict(memory_policy="bind", memory_nodes=[1])])),
+                   ("missing memory nodes", lambda r: r.update(worker_threads=[
+                       dict(thread_id=11, memory_policy="bind")])),
+                   ("8a6f884 thread without memory policy", lambda r: r.update(worker_threads=[
+                       {key: value for key, value in OPEN_LOOP_THREAD.items() if key != "memory_policy"}])),
+                   ("8a6f884 thread of a null thread id", lambda r: r.update(worker_threads=[
+                       dict(CLOSED_LOOP_THREAD, thread_id=None)])))
         for description, change in changes:
             with self.subTest(change=description):
                 value = result()
@@ -647,6 +672,25 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(found, [("threshold", "threshold failed: latency: p99 < 1ms (observed 5000.0)")])
         found = load.issues(0, load.summary(result(throughput=0, completed=0), "connection"), False)
         self.assertEqual([kind for kind, _ in found], ["requests", "throughput"])
+        # Xylem 8a6f884's own failures: a default threshold of the requests that timed out, exit 2
+        run = load.summary(result(verdict="thresholds_failed", thresholds=[TIMED_OUT], timed_out=8), "connection")
+        self.assertEqual(load.issues(2, run, False), [
+            ("threshold", "threshold failed: requests.timed_out: <= 0 (observed 8.0)"),
+            ("requests", "errors 0, timed_out 8, failed 0, completed 10")])
+        # and lost connections, exit 3, of an open loop too: no deviation
+        for open_loop, dispatch in ((False, "connection"), (True, "group")):
+            run = load.summary(result(verdict="invalid_run", validity=[LOST], dispatch=dispatch, failed=8), dispatch)
+            self.assertEqual(load.deviation_checks(run, open_loop), [])
+            self.assertEqual(load.issues(3, run, open_loop), [
+                ("validity", f"invalid run: lost_connections{{group=g}}: {LOST['reason']}"),
+                ("requests", "errors 0, timed_out 0, failed 8, completed 10")])
+        # whose verdicts are checked as any other's
+        for verdict, validity, thresholds, expected in (("pass", [], [TIMED_OUT], "thresholds_failed"),
+                                                        ("thresholds_failed", [LOST], [TIMED_OUT], "invalid_run"),
+                                                        ("pass", [LOST], [], "invalid_run")):
+            with self.subTest(verdict=verdict, validity=validity, thresholds=thresholds), \
+                    self.assertRaisesRegex(ValueError, f"contradicts its checks \\('{expected}'\\)"):
+                load.summary(result(verdict=verdict, validity=validity, thresholds=thresholds), "connection")
         self.assertEqual(load.describe([("exit", "xylem exited with status 1"), ("throughput", "zero throughput")],
                                        "log"), "xylem exited with status 1: log; zero throughput")
 
@@ -800,16 +844,31 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(self.results["points"][9]["window"], "b-poisson-32")
 
     def test_a_failed_closed_loop_point_is_kept_and_stops_the_sweep(self):
-        self.outcomes["a-closed-loop-8-window"] = (0, result(timed_out=1))
-        problems = self.sweep()
-        self.assertEqual(problems, ["a-closed-loop-8 window: errors 0, timed_out 1, failed 0, completed 10"])
-        points = self.results["points"]
-        self.assertEqual([(p["window"], p["valid"]) for p in points], [("a-closed-loop-1", True),
-                                                                       ("a-closed-loop-8", False)])
-        self.assertEqual((points[-1]["exit_status"], points[-1]["verdict"], points[-1]["requests"]["timed_out"]),
-                         (0, "pass", 1))
-        self.assertEqual(self.runs[-1][0], "a-closed-loop-8-window")
-        self.assertEqual(self.results["problems"], problems)
+        # Xylem f1d056f passes a run whose requests timed out; 8a6f884 fails its default threshold (exit 2) and
+        # invalidates one that lost a connection (exit 3)
+        for code, value, diagnostic in (
+                (0, result(timed_out=1), "errors 0, timed_out 1, failed 0, completed 10"),
+                (2, result(timed_out=1, verdict="thresholds_failed", thresholds=[dict(TIMED_OUT, observed=1.0)]),
+                 "threshold failed: requests.timed_out: <= 0 (observed 1.0); errors 0, timed_out 1, failed 0, "
+                 "completed 10"),
+                (3, result(failed=8, verdict="invalid_run", validity=[LOST]),
+                 f"invalid run: lost_connections{{group=g}}: {LOST['reason']}; errors 0, timed_out 0, failed 8, "
+                 "completed 10")):
+            with self.subTest(code=code):
+                self.runs.clear()
+                self.results.clear()
+                self.outcomes["a-closed-loop-8-window"] = (code, value)
+                problems = self.sweep()
+                self.assertEqual(problems, [f"a-closed-loop-8 window: {diagnostic}"])
+                points = self.results["points"]
+                self.assertEqual([(p["window"], p["valid"]) for p in points], [("a-closed-loop-1", True),
+                                                                               ("a-closed-loop-8", False)])
+                self.assertEqual((points[-1]["exit_status"], points[-1]["verdict"], points[-1]["validity"],
+                                  points[-1]["thresholds"], points[-1]["requests"]),
+                                 (code, value["verdict"], value["validity"], value["thresholds"],
+                                  value["global"]["requests"]))
+                self.assertEqual(self.runs[-1][0], "a-closed-loop-8-window")
+                self.assertEqual(self.results["problems"], problems)
 
     def test_an_exit_status_other_than_the_verdicts_fails_the_point(self):
         self.outcomes["a-closed-loop-1-window"] = (3, result())
@@ -873,6 +932,8 @@ class SweepTest(unittest.TestCase):
                 ((0, late()), "a-poisson-32 window: xylem exited with status 0: log of a-poisson-32-window", 1),
                 ((3, late(validity=[bogus, LATE])), "a-poisson-32 window: invalid run: bogus{group=g}: 5 of 10", 1),
                 ((2, late()), "a-poisson-32 window: xylem exited with status 2: log of a-poisson-32-window", 1),
+                ((3, late(validity=[LOST, LATE], failed=8)),
+                 "a-poisson-32 window: invalid run: lost_connections{group=g}: the peer ended 8", 1),
                 ((3, result(throughput=0, completed=0, dispatch="group", verdict="invalid_run", validity=[LATE])),
                  "a-poisson-32 window: errors 0, timed_out 0, failed 0, completed 0; zero throughput", 1)):
             with self.subTest(outcome=outcome):
@@ -946,21 +1007,28 @@ class SweepTest(unittest.TestCase):
 
     def test_an_open_loop_group_that_recorded_nothing_fails_its_point(self):
         # Xylem leaves the group out and fails both arrival checks: an invalid run, exit 3; the
-        # point's failure is that nothing completed, the failed checks its deviation
-        validity = [dict(NOTHING, check="unsent"), dict(NOTHING, check="late_sends")]
-        value = dict(result(throughput=0, sent=0, completed=0, verdict="invalid_run", validity=validity),
-                     traffic_groups=[])
-        self.outcomes["a-poisson-32-window"] = (3, value)
-        self.assertEqual(self.sweep(), ["a-poisson-32 window: errors 0, timed_out 0, failed 0, completed 0; "
-                                        "zero throughput"])
-        point = self.results["points"][-1]
-        self.assertEqual((point["window"], point["valid"], point["exit_status"], point["verdict"],
-                          point["deviation_checks"], point["worker_threads"]),
-                         ("a-poisson-32", False, 3, "invalid_run", validity, WORKER_THREADS))
-        self.assertEqual((point["arrival"]["dispatch"], point["arrival"]["late_fraction"],
-                          point["arrival"]["unsent_fraction"]), (None, None, None))
-        self.assertEqual([(d["window"], d["checks"]) for d in self.results["deviations"]],
-                         [("a-poisson-32", validity)])
+        # point's failure is that nothing completed, the failed checks its deviation; Xylem 8a6f884 fails
+        # requests_sent too (1921284, 18ade4b), which is no arrival check
+        arrival_checks = [dict(NOTHING, check="unsent"), dict(NOTHING, check="late_sends")]
+        sent = dict(NOTHING, check="requests_sent", limit=0.0)
+        for validity, diagnostic in (
+                (arrival_checks, ""),
+                ([sent, *arrival_checks], "invalid run: requests_sent{group=g}: the group recorded no requests; ")):
+            with self.subTest(validity=validity):
+                self.results.clear()
+                value = dict(result(throughput=0, sent=0, completed=0, verdict="invalid_run", validity=validity),
+                             traffic_groups=[])
+                self.outcomes["a-poisson-32-window"] = (3, value)
+                self.assertEqual(self.sweep(), [f"a-poisson-32 window: {diagnostic}errors 0, timed_out 0, failed 0, "
+                                                "completed 0; zero throughput"])
+                point = self.results["points"][-1]
+                self.assertEqual((point["window"], point["valid"], point["exit_status"], point["verdict"],
+                                  point["deviation_checks"], point["worker_threads"]),
+                                 ("a-poisson-32", False, 3, "invalid_run", arrival_checks, WORKER_THREADS))
+                self.assertEqual((point["arrival"]["dispatch"], point["arrival"]["late_fraction"],
+                                  point["arrival"]["unsent_fraction"]), (None, None, None))
+                self.assertEqual([(d["window"], d["checks"]) for d in self.results["deviations"]],
+                                 [("a-poisson-32", arrival_checks)])
 
     def test_one_load_thread_per_peer_cpu(self):
         # 7 peer CPUs (tests/stacks roles: 9-15): every one a load thread from 7 connections on, the

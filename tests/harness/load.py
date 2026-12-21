@@ -73,9 +73,9 @@ completed requests and throughput. Every point record carries its
 `connections` and `pending` (requests in flight per connection),
 `load_threads` (load_threads(): their count, CPUs, connections per thread and
 traffic groups), `valid`, `exit_status`, `verdict`, `validity`, `thresholds`, `requests` and
-`worker_threads`: Xylem's memory policy of each load thread, verbatim (Xylem
-binds a pinned thread's memory to its CPU's NUMA node by default on a host of
-more than one node; the profile leaves that default). A problem
+`worker_threads`: Xylem's entry of each load thread, verbatim, its memory policy
+checked (Xylem binds a pinned thread's memory to its CPU's NUMA node by default
+on a host of more than one node; the profile leaves that default). A problem
 stops the sweep; problems accumulate, later ones (returned or raised) beside
 earlier ones, and fail the case.
 
@@ -201,7 +201,13 @@ OPEN_LOOP_HEADROOM = 4
 CONNECTION_DISPATCH, GROUP_DISPATCH = "connection", "group"
 # Xylem's validity checks of an open loop's arrivals against its schedule.
 ARRIVAL_CHECKS = ("late_sends", "unsent")
-# Xylem's exit status of each verdict.
+# Xylem's exit status of each verdict (8a6f884 xylem-cli/src/thresholds.rs:42 Verdict::exit_code, as at f1d056f).
+# Xylem's own failures are entries of its thresholds and validity like the profile's, so summary() checks the
+# verdict alike: from Xylem 0e22204 (8a6f884 thresholds.rs:856-858 record_timeout_default) a run whose requests
+# timed out or whose connections reached the close linger deadline fails a threshold of its own (metric
+# requests.timed_out or close_linger_timeouts, expression "<= 0") unless the profile sets one; from 98961d7
+# (thresholds.rs:968) a connection the peer ended after setup fails the validity check lost_connections, of
+# closed loops too.
 EXIT_STATUS = {"pass": 0, "thresholds_failed": 2, "invalid_run": 3}
 TAIL = 4000
 KEY = re.compile(r"[A-Za-z0-9_-]+")
@@ -636,13 +642,16 @@ def checks(result, key, required):
 
 def worker_threads(result):
     """Xylem's `worker_threads`, checked: per load thread its thread_id, memory_policy and
-    memory_nodes."""
+    memory_nodes (f1d056f's whole entry). The rest of an entry is kept verbatim, unchecked: from Xylem
+    8a6f884 (xylem-cli/src/output.rs:478-508 WorkerThread) every thread's cap_blocked_sends,
+    write_blocked_sends and max_pending_depth, an open loop's send_lag, and ntcp_counters and
+    close_linger_timeouts where it has them."""
     found = result["worker_threads"]
     if type(found) is not list or not found or any(
-            type(thread) is not dict or set(thread) != {"thread_id", "memory_policy", "memory_nodes"} or
-            type(thread["thread_id"]) is not int or thread["thread_id"] < 0 or
-            type(thread["memory_policy"]) is not str or not thread["memory_policy"] or
-            type(thread["memory_nodes"]) is not list or
+            type(thread) is not dict or
+            type(thread.get("thread_id")) is not int or thread["thread_id"] < 0 or
+            type(thread.get("memory_policy")) is not str or not thread["memory_policy"] or
+            type(thread.get("memory_nodes")) is not list or
             any(type(node) is not int or node < 0 for node in thread["memory_nodes"]) for thread in found):
         raise ValueError(f"invalid worker_threads {found!r}")
     return found
@@ -651,7 +660,7 @@ def worker_threads(result):
 def summary(result, dispatch, groups=1):
     """What the harness reads of a run's results: throughput, latency, requests, send lag, the
     traffic groups' dispatch (which must be `dispatch`; at most `groups` of them, the profile's),
-    the verdict with its validity checks and thresholds, and the worker threads' memory policies.
+    the verdict with its validity checks and thresholds, and the worker threads (worker_threads()).
     Raises ValueError (or KeyError, TypeError) on any missing or invalid field, on another dispatch
     and on a verdict its checks contradict."""
     data = result["global"]
