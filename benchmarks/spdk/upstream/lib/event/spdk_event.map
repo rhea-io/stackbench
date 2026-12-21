@@ -1,6 +1,9 @@
 {
 	global:
 
+	spdk_native_reactor_set_ops;
+	spdk_native_reactor_status;
+
 	# Public functions
 	spdk_app_opts_init;
 	spdk_app_start;

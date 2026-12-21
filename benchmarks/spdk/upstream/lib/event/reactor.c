@@ -5,6 +5,8 @@
 
 #include "spdk/worker.h"
 #include "spdk/stdinc.h"
+#include "spdk/native_reactor.h"
+#include <stdatomic.h>
 #include "spdk/likely.h"
 
 #include "spdk_internal/event.h"
@@ -33,6 +35,33 @@ static struct spdk_reactor *g_reactors;
 static uint32_t g_reactor_count;
 static struct spdk_cpuset g_reactor_core_mask;
 static enum spdk_reactor_state	g_reactor_state = SPDK_REACTOR_STATE_UNINITIALIZED;
+
+#ifdef SPDK_CONFIG_NATIVE_EXECUTION
+const struct spdk_native_reactor_ops *g_spdk_native_reactor_ops;
+#endif
+static atomic_int g_native_status;
+static atomic_int g_native_pinned_launch;
+
+#ifdef SPDK_CONFIG_NATIVE_EXECUTION
+int
+spdk_native_reactor_set_ops(const struct spdk_native_reactor_ops *ops)
+{
+	if (!ops || (!ops->run && !ops->fini)) {
+		return -EINVAL;
+	}
+	if (g_reactor_state != SPDK_REACTOR_STATE_UNINITIALIZED || g_spdk_native_reactor_ops) {
+		return -EBUSY;
+	}
+	g_spdk_native_reactor_ops = ops;
+	return 0;
+}
+
+int
+spdk_native_reactor_status(void)
+{
+	return atomic_load(&g_native_status);
+}
+#endif
 
 static bool g_framework_context_switch_monitor_enabled = true;
 
@@ -92,6 +121,10 @@ spdk_scheduler_set(const char *name)
 		return 0;
 	}
 
+	/* Native network descriptors cannot migrate between execution owners. */
+	if (g_spdk_native_reactor_ops && strcmp(name, "static") != 0) {
+		return -ENOTSUP;
+	}
 	scheduler = _scheduler_find(name);
 	if (scheduler == NULL) {
 		SPDK_ERRLOG("Requested scheduler is missing\n");
@@ -265,8 +298,11 @@ spdk_reactors_init(size_t msg_mempool_size)
 		reactor_construct(&g_reactors[i], i);
 	}
 
-	/* Select the bootstrap reactor without assigning the controller an EAL ID. */
-	current_core = g_spdk_worker_ops ? spdk_env_get_main_core() : spdk_env_get_current_core();
+	/* Select the bootstrap reactor without assigning the controller an EAL ID
+	 * (a native batch controller deliberately has none). */
+	current_core = g_spdk_worker_ops ||
+		       (g_spdk_native_reactor_ops && g_spdk_native_reactor_ops->run) ?
+		       spdk_env_get_main_core() : spdk_env_get_current_core();
 	reactor = spdk_reactor_get(current_core);
 	assert(reactor != NULL);
 	g_scheduling_reactor = reactor;
@@ -422,6 +458,9 @@ spdk_reactor_set_interrupt_mode(uint32_t lcore, bool new_in_interrupt,
 		return -ENOTSUP;
 	}
 
+	if (g_spdk_native_reactor_ops && g_spdk_native_reactor_ops->run) {
+		return -ENOTSUP;
+	}
 	target = spdk_reactor_get(lcore);
 	if (target == NULL) {
 		return -EINVAL;
@@ -1018,7 +1057,28 @@ reactor_run(void *arg)
 		}
 	}
 
+	if (g_spdk_native_reactor_ops && g_spdk_native_reactor_ops->fini) {
+		int rc = g_spdk_native_reactor_ops->fini();
+		int success = 0;
+		if (rc != 0) {
+			atomic_compare_exchange_strong(&g_native_status, &success, rc);
+		}
+		return rc;
+	}
 	return 0;
+}
+
+/* No reactor (including app bootstrap) may run until every pinned launch succeeds. */
+static int
+native_pinned_reactor_run(void *arg)
+{
+	int launch;
+
+	while ((launch = atomic_load_explicit(&g_native_pinned_launch, memory_order_acquire)) == 0) {
+		spdk_pause();
+	}
+	/* Cancellation never entered reactor_run, so no owner cleanup is needed. */
+	return launch < 0 ? 0 : reactor_run(arg);
 }
 
 int
@@ -1050,11 +1110,40 @@ spdk_reactors_start(void)
 	struct spdk_reactor *reactor;
 	uint32_t i, current_core;
 	int rc;
+	bool native_pinned = g_spdk_native_reactor_ops && !g_spdk_native_reactor_ops->run;
 
 	g_rusage_period = (CONTEXT_SWITCH_MONITOR_PERIOD * spdk_get_ticks_hz()) / SPDK_SEC_TO_USEC;
 	g_reactor_state = SPDK_REACTOR_STATE_RUNNING;
 	/* Reinitialize to false, in case the app framework is restarting in the same process. */
 	g_stopping_reactors = false;
+#ifdef SPDK_CONFIG_NATIVE_EXECUTION
+	atomic_store(&g_native_status, 0);
+	atomic_store_explicit(&g_native_pinned_launch, 0, memory_order_release);
+#endif
+
+	if (g_spdk_native_reactor_ops && g_spdk_native_reactor_ops->run) {
+		unsigned count = 0, capacity = spdk_env_get_core_count();
+		uint32_t *cores = calloc(capacity, sizeof(*cores));
+		void **args = calloc(capacity, sizeof(*args));
+
+		rc = -ENOMEM;
+		if (cores && args) {
+			SPDK_ENV_FOREACH_CORE(i) {
+				cores[count] = i;
+				args[count++] = spdk_reactor_get(i);
+				spdk_cpuset_set_cpu(&g_reactor_core_mask, i, true);
+			}
+			rc = g_spdk_native_reactor_ops->run(count, cores, reactor_run, args);
+		}
+		free(args);
+		free(cores);
+		if (rc != 0) {
+			SPDK_ERRLOG("Native reactor execution failed: %d\n", rc);
+			atomic_store(&g_native_status, rc);
+		}
+		g_reactor_state = SPDK_REACTOR_STATE_SHUTDOWN;
+		return;
+	}
 
 	if (g_spdk_worker_ops) {
 		uint32_t *cores = calloc(spdk_env_get_core_count(), sizeof(*cores));
@@ -1093,14 +1182,27 @@ spdk_reactors_start(void)
 				continue;
 			}
 
-			rc = spdk_env_thread_launch_pinned(reactor->lcore, reactor_run, reactor);
+			rc = spdk_env_thread_launch_pinned(reactor->lcore,
+							 native_pinned ? native_pinned_reactor_run : reactor_run,
+							 reactor);
 			if (rc < 0) {
 				SPDK_ERRLOG("Unable to start reactor thread on core %u\n", reactor->lcore);
+				if (native_pinned) {
+					atomic_store(&g_native_status, rc);
+					atomic_store_explicit(&g_native_pinned_launch, -1, memory_order_release);
+					spdk_env_thread_wait_all();
+					g_reactor_state = SPDK_REACTOR_STATE_SHUTDOWN;
+					return;
+				}
 				assert(false);
 				return;
 			}
 		}
 		spdk_cpuset_set_cpu(&g_reactor_core_mask, i, true);
+	}
+
+	if (native_pinned) {
+		atomic_store_explicit(&g_native_pinned_launch, 1, memory_order_release);
 	}
 
 	/* Start the main reactor */
@@ -1330,7 +1432,7 @@ reactor_thread_op(struct spdk_thread *thread, enum spdk_thread_op op)
 		lw_thread->lcore = SPDK_ENV_LCORE_ID_ANY;
 		return _reactor_schedule_thread(thread);
 	case SPDK_THREAD_OP_RESCHED:
-		if (g_spdk_worker_ops) {
+		if (g_spdk_worker_ops || g_spdk_native_reactor_ops) {
 			return -ENOTSUP;
 		}
 		_reactor_request_thread_reschedule(thread);
@@ -1347,7 +1449,7 @@ reactor_thread_op_supported(enum spdk_thread_op op)
 	case SPDK_THREAD_OP_NEW:
 		return true;
 	case SPDK_THREAD_OP_RESCHED:
-		return g_spdk_worker_ops == NULL;
+		return g_spdk_worker_ops == NULL && g_spdk_native_reactor_ops == NULL;
 	default:
 		return false;
 	}

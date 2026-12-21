@@ -189,6 +189,9 @@ CONFIG_PROFILING=n
 # Run reactors on an installed poll-mode executor (spdk/worker.h)
 CONFIG_WORKER_EXECUTION=n
 
+# Launch and end reactors through installed native hooks (spdk/native_reactor.h)
+CONFIG_NATIVE_EXECUTION=n
+
 # Build with RAID5f support
 CONFIG_RAID5F=n
 

@@ -42,6 +42,7 @@ function usage() {
 	echo " --enable-pgo-use          Use previously captured profile guided optimization data"
 	echo " --enable-cet              Enable Intel Control-flow Enforcement Technology (CET)"
 	echo " --enable-worker-execution Run reactors on an installed poll-mode executor (spdk/worker.h)"
+	echo " --enable-native-execution Launch and end reactors through native hooks (spdk/native_reactor.h)"
 	echo " --disable-tests           Disable building of functional tests"
 	echo " --disable-unit-tests      Disable building of unit tests"
 	echo " --disable-examples        Disable building of examples"
@@ -316,6 +317,12 @@ for i in "$@"; do
 			;;
 		--disable-worker-execution)
 			CONFIG[WORKER_EXECUTION]=n
+			;;
+		--enable-native-execution)
+			CONFIG[NATIVE_EXECUTION]=y
+			;;
+		--disable-native-execution)
+			CONFIG[NATIVE_EXECUTION]=n
 			;;
 		--enable-asan)
 			CONFIG[ASAN]=y

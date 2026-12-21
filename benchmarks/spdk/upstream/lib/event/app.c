@@ -11,6 +11,7 @@
 
 #include "spdk/assert.h"
 #include "spdk/env.h"
+#include "spdk/native_reactor.h"
 #include "spdk/env_dpdk.h"
 #include "spdk/init.h"
 #include "spdk/log.h"
@@ -779,8 +780,11 @@ spdk_app_start(struct spdk_app_opts *opts_user, spdk_msg_fn start_fn,
 		return 1;
 	}
 
-	/* A managed runtime may own EAL on a different thread than this controller. */
-	spdk_cpuset_set_cpu(&tmp_cpumask, g_spdk_worker_ops ?
+	/* A managed runtime may own EAL on a different thread than this controller,
+	 * and a native batch controller has no EAL identity. */
+	spdk_cpuset_set_cpu(&tmp_cpumask,
+			   g_spdk_worker_ops ||
+			   (g_spdk_native_reactor_ops && g_spdk_native_reactor_ops->run) ?
 			   spdk_env_get_main_core() : spdk_env_get_current_core(), true);
 
 	/* Now that the reactors have been initialized, we can create the app thread. */
@@ -819,7 +823,7 @@ spdk_app_start(struct spdk_app_opts *opts_user, spdk_msg_fn start_fn,
 
 	g_env_was_setup = true;
 
-	return g_spdk_app.rc;
+	return g_spdk_app.rc ? g_spdk_app.rc : spdk_native_reactor_status();
 }
 
 void
