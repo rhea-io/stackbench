@@ -1,5 +1,5 @@
 diff --git a/src/Common/ThreadStatus.cpp b/src/Common/ThreadStatus.cpp
-index 4b32b79..599cf0b 100644
+index 8a03159..f6c9f6d 100644
 --- a/src/Common/ThreadStatus.cpp
 +++ b/src/Common/ThreadStatus.cpp
 @@ -82,21 +82,43 @@ struct ThreadStack
