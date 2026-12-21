@@ -26,6 +26,7 @@ from stacks import native as stack_native
 
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_NIX = ROOT / "benchmarks/haproxy/default.nix"
+UPSTREAM_JSON = ROOT / "benchmarks/haproxy/upstream.json"
 # Never offered as HAProxy proxy backends (benchmarks/haproxy/default.nix
 # unsupportedBackends; its backendChecks reject them at evaluation).
 UNSUPPORTED = ("iip",)
@@ -334,13 +335,20 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def pinned_source(path):
-    """(version, release sha256 in hex) of the HAProxy source pinned by benchmarks/haproxy/default.nix."""
-    text = Path(path).read_text()
-    version = re.search(r'^\s*version = "([^"]+)";', text, re.M)
-    pinned = re.search(r'source = pkgs\.fetchurl \{.*?hash = "sha256-([^"]+)";', text, re.S)
-    require(version and pinned, f"cannot find the pinned HAProxy source in {path}")
-    return version.group(1), base64.b64decode(pinned.group(1)).hex()
+def pinned_source(default_nix, upstream_json):
+    """(version, commit, release sha256 in hex) of the HAProxy release pinned by
+    benchmarks/haproxy/default.nix (its version) and upstream.json (the source of
+    upstream/, whose archive stock builds)."""
+    version = re.search(r'^\s*version = "([^"]+)";', Path(default_nix).read_text(), re.M)
+    sources = json.loads(Path(upstream_json).read_text()).get("sources", [])
+    sources = [source for source in sources if source.get("dir") == "upstream"]
+    require(version and len(sources) == 1,
+            f"cannot find the pinned HAProxy source in {default_nix} and {upstream_json}")
+    source = sources[0]
+    pinned = re.fullmatch(r"sha256-([A-Za-z0-9+/]{43}=)", source.get("hash", ""))
+    require(pinned and re.fullmatch(r"[0-9a-f]{40}", source.get("rev", "")),
+            f"{upstream_json}: upstream/ has no full commit and sha256 hash")
+    return version.group(1), source["rev"], base64.b64decode(pinned.group(1)).hex()
 
 
 def check_link(backend, backend_libs, binary, libraries):
@@ -387,22 +395,22 @@ def check_link(backend, backend_libs, binary, libraries):
     return evidence
 
 
-def build_identity(case, built, default_nix=None):
+def build_identity(case, built, default_nix=None, upstream_json=None):
     """The installed build (build_matrix.py build(): executable, pinned source,
     build.json, embedded version, socket-mux build, backend link, dependencies)
-    against benchmarks/haproxy/default.nix, the guest root's release facts and
-    the evaluated variant (its passthru backendLibs and custom_dpdk, when the
-    stack has them)."""
+    against benchmarks/haproxy/default.nix and upstream.json, the guest root's
+    release facts and the evaluated variant (its passthru backendLibs and
+    custom_dpdk, when the stack has them)."""
     backend = case.variant.name
     output = Path(built["variant"])
     executable = output / "bin/haproxy"
     require(executable.is_file() and os.access(executable, os.X_OK), f"{case.name}: {executable} is not an executable")
-    version, release_sha256 = pinned_source(default_nix or DEFAULT_NIX)
+    version, rev, release_sha256 = pinned_source(default_nix or DEFAULT_NIX, upstream_json or UPSTREAM_JSON)
     root = Path(built["roots"]["guest"])
     release = json.loads((root / RELEASE).read_text())
-    require(release["version"] == version and release["sha256"] == release_sha256,
-            f"{case.name}: the realised source {release} is not the one benchmarks/haproxy/default.nix pins "
-            f"({version}, {release_sha256})")
+    require(release["version"] == version and release["sha256"] == release_sha256 and rev.startswith(release["commit"]),
+            f"{case.name}: the realised source {release} is not the one benchmarks/haproxy/default.nix and "
+            f"upstream.json pin ({version}, {rev}, {release_sha256})")
     deviations = json.loads((root / BUILDS).read_text())[backend]["known_deviations"]
     passthru = built.get("passthru", {})
     info = json.loads((output / "share/haproxy/build.json").read_text())

@@ -2,8 +2,9 @@
 # helpers; bin/haproxy-test-python, evalsync's interpreter, which runs the
 # upstream, the clients and the evalsync managers; bin/haproxy-test-gdb, the
 # debugger of the bounded diagnostic captures; the release facts of the pinned
-# source and each variant's known deviations, for the build-identity checks;
-# the measurement's upstream, upstream.json: h2o-linux of the run's build type
+# source, benchmarks/haproxy/upstream.json's archive, and each variant's known
+# deviations, for the build-identity checks; the measurement's upstream,
+# upstream.json: h2o-linux of the run's build type
 # with its build record and the h2o plugin's document set, generated here by its
 # h2o_documents.py, installed beside guest.py),
 # Caladan's worker-TLS probe (a case root of Caladan's cases), the measure-mode
@@ -67,6 +68,7 @@ let
       HAPROXY_OWNER_LIMIT_PROBE = haproxy.ownerLimitProbe;
       HAPROXY_GUEST_ROOT = guest;
       HAPROXY_DEFAULT_NIX = ../../../benchmarks/haproxy/default.nix;
+      HAPROXY_UPSTREAM_JSON = ../../../benchmarks/haproxy/upstream.json;
     } ''
     cp -r ${src} work
     chmod -R u+w work

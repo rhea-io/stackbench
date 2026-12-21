@@ -9,7 +9,8 @@ loopback, not over a VF.
 Runs in the plugin's sandbox test (tests.benchmarks.haproxy.selftest), which sets
 HAPROXY_VARIANT (.#benchmarks.haproxy.linux), HAPROXY_OWNER_LIMIT_PROBE (its TEST BUILD
 with the F-Stack and Demikernel owner limit), HAPROXY_GUEST_ROOT (the plugin's guest
-root) and HAPROXY_DEFAULT_NIX (benchmarks/haproxy/default.nix); skipped elsewhere.
+root), HAPROXY_DEFAULT_NIX (benchmarks/haproxy/default.nix) and HAPROXY_UPSTREAM_JSON
+(benchmarks/haproxy/upstream.json); skipped elsewhere.
 """
 from dataclasses import asdict
 import json
@@ -27,6 +28,7 @@ import selftest.support as support
 
 VARIANT, GUEST_ROOT = os.environ.get("HAPROXY_VARIANT"), os.environ.get("HAPROXY_GUEST_ROOT")
 PROBE, DEFAULT_NIX = os.environ.get("HAPROXY_OWNER_LIMIT_PROBE"), os.environ.get("HAPROXY_DEFAULT_NIX")
+UPSTREAM_JSON = os.environ.get("HAPROXY_UPSTREAM_JSON")
 HERE = Path(__file__).resolve().parent
 # A process the real debugger may attach to (PR_SET_PTRACER_ANY), as Yama's
 # ptrace scope 1 otherwise only allows ancestors.
@@ -128,11 +130,11 @@ class LoopbackTest(unittest.TestCase):
             self.assertIn(rule, found["unsupported-owners"]["rejection"])
 
     def test_the_build_identity_of_the_linux_variant(self):
-        if not DEFAULT_NIX:
-            self.skipTest("needs HAPROXY_DEFAULT_NIX")
+        if not (DEFAULT_NIX and UPSTREAM_JSON):
+            self.skipTest("needs HAPROXY_DEFAULT_NIX and HAPROXY_UPSTREAM_JSON")
         case = self.cases["linux-1"]
-        identity = self.host_module.build_identity(case, dict(variant=VARIANT, passthru={},
-                                                              roots={"guest": GUEST_ROOT}), DEFAULT_NIX)
+        built = dict(variant=VARIANT, passthru={}, roots={"guest": GUEST_ROOT})
+        identity = self.host_module.build_identity(case, built, DEFAULT_NIX, UPSTREAM_JSON)
         self.assertEqual((identity["backend"], identity["version"]), ("linux", "3.2.0"))
         self.assertEqual(identity["link"]["symbols"], list(self.host_module.LINKS["linux"]["defined"]))
 

@@ -5,13 +5,11 @@ build_matrix.py build())."""
 import base64
 from dataclasses import replace
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
-import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -28,12 +26,11 @@ STACKS = ["linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "
 RESETLESS = ("vpp", "seastar")
 RELEASE = bytes(range(256)) * 4
 RELEASE_SHA256 = hashlib.sha256(RELEASE).hexdigest()
-DEFAULT_NIX = f'''  version = "3.2.0";
-  source = pkgs.fetchurl {{
-    url = "https://example.invalid/haproxy-3.2.0.tar.gz";
-    hash = "sha256-{base64.b64encode(bytes.fromhex(RELEASE_SHA256)).decode()}";
-  }};
+REV = "e134140d282c006417945d78e7964cc8fa14586a"
+DEFAULT_NIX = '''  version = "3.2.0";
 '''
+UPSTREAM = dict(dir="upstream", url="https://example.invalid/haproxy/archive/refs/tags/v3.2.0.tar.gz", rev=REV,
+                fetch="archive", hash="sha256-" + base64.b64encode(bytes.fromhex(RELEASE_SHA256)).decode())
 
 
 def peer():
@@ -337,11 +334,14 @@ class BuildTest(unittest.TestCase):
         self.cases.update({f"ix-{n}": Case(self.plugin.name, f"ix-{n}", ix, n, "serve", n) for n in (1, 2)})
         self.default_nix = self.tmp / "default.nix"
         self.default_nix.write_text(DEFAULT_NIX)
+        self.upstream_json = self.tmp / "upstream.json"
+        self.upstream_json.write_text(json.dumps(dict(sources=[UPSTREAM])))
         self.root = self.tmp / "guest-root"
         share = self.root / "share/stackbench-plugin"
         share.mkdir(parents=True)
         (share / "release.json").write_text(json.dumps(dict(version="3.2.0", haproxy_version="3.2.0-e134140d282c",
-                                                            date="2025/05/28", sha256=RELEASE_SHA256)))
+                                                            date="2025/05/28", commit="e134140d282c",
+                                                            sha256=RELEASE_SHA256)))
         (share / "builds.json").write_text(json.dumps({s: dict(known_deviations=["fin-for-reset"] if s in (
             RESETLESS) else []) for s in STACKS}))
         self.dpdk = self.tmp / "dpdk"
@@ -390,7 +390,7 @@ class BuildTest(unittest.TestCase):
         return dict(variant=str(out), passthru=passthru, roots={"guest": str(self.root)})
 
     def check(self, name, built):
-        return self.host.build_identity(self.cases[name], built, self.default_nix)
+        return self.host.build_identity(self.cases[name], built, self.default_nix, self.upstream_json)
 
     def test_every_backend_passes_with_its_identity(self):
         for backend in STACKS:
@@ -403,9 +403,9 @@ class BuildTest(unittest.TestCase):
 
     def test_check_build_verifies_each_variant_once_and_records_it_for_the_guest(self):
         globals_ = type(self.plugin).budget.__globals__
-        original = globals_["DEFAULT_NIX"]
-        globals_["DEFAULT_NIX"] = self.default_nix
-        self.addCleanup(globals_.__setitem__, "DEFAULT_NIX", original)
+        for name, path in (("DEFAULT_NIX", self.default_nix), ("UPSTREAM_JSON", self.upstream_json)):
+            self.addCleanup(globals_.__setitem__, name, globals_[name])
+            globals_[name] = path
         plugin = type(self.plugin)()
         built = self.variant("vpp")
         for name in ("vpp-1", "vpp-2"):
@@ -454,9 +454,27 @@ class BuildTest(unittest.TestCase):
         (Path(built["variant"]) / "bin/haproxy").write_bytes(data.replace(b"2025/05/28\0", b"2025/05/29\0"))
         with self.assertRaisesRegex(ValueError, "does not embed '2025/05/28'"):
             self.check("linux-1", built)
+        pinned = "is not the one benchmarks/haproxy/default.nix and upstream.json pin"
         self.default_nix.write_text(DEFAULT_NIX.replace('"3.2.0"', '"3.2.1"'))
-        with self.assertRaisesRegex(ValueError, "is not the one benchmarks/haproxy/default.nix pins"):
+        with self.assertRaisesRegex(ValueError, pinned):
             self.check("linux-1", self.variant("linux"))
+        self.default_nix.write_text(DEFAULT_NIX)
+        # another release archive, another commit
+        for changes in (dict(hash="sha256-" + base64.b64encode(b"\xcd" * 32).decode()),
+                        dict(rev="e134140d282d" + "0" * 28)):
+            with self.subTest(changes=changes):
+                self.upstream_json.write_text(json.dumps(dict(sources=[{**UPSTREAM, **changes}])))
+                with self.assertRaisesRegex(ValueError, pinned):
+                    self.check("linux-1", self.variant("linux"))
+        for changes in (dict(rev="e134140d282c"), dict(hash="sha256-")):
+            with self.subTest(changes=changes):
+                self.upstream_json.write_text(json.dumps(dict(sources=[{**UPSTREAM, **changes}])))
+                with self.assertRaisesRegex(ValueError, "upstream/ has no full commit and sha256 hash"):
+                    self.check("linux-1", self.variant("linux"))
+        self.upstream_json.write_text(json.dumps(dict(sources=[{**UPSTREAM, "dir": "other"}])))
+        with self.assertRaisesRegex(ValueError, "cannot find the pinned HAProxy source"):
+            self.check("linux-1", self.variant("linux"))
+        self.upstream_json.write_text(json.dumps(dict(sources=[UPSTREAM])))
         self.default_nix.write_text("{ }")
         with self.assertRaisesRegex(ValueError, "cannot find the pinned HAProxy source"):
             self.check("linux-1", self.variant("linux"))
@@ -465,27 +483,30 @@ class BuildTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "is not an executable"):
             self.check("ix-1", built)
 
-    def test_release_facts_of_the_tarball(self):
+    def test_release_facts_of_the_tree(self):
         import sys
         sys.path.insert(0, str(HERE))
         import haproxy_release
 
-        def tarball(version):
-            path = self.tmp / f"haproxy-{version}.tar.gz"
-            with tarfile.open(path, "w:gz") as archive:
-                for name, text in (("VERSION", f"{version}\n"), ("SUBVERS", "-e134140d282c\n"),
-                                   ("VERDATE", "$Format:%ci$\n2025-05-28 16:43:45 +0200\n")):
-                    info = tarfile.TarInfo(f"haproxy-3.2.0/{name}")
-                    info.size = len(text)
-                    archive.addfile(info, io.BytesIO(text.encode()))
+        def tree(version, subvers="-e134140d282c\n\n"):
+            path = Path(tempfile.mkdtemp(dir=self.tmp))
+            for name, text in (("VERSION", f"{version}\n"), ("SUBVERS", subvers),
+                               ("VERDATE", "$Format:%ci$\n2025-05-28 16:43:45 +0200\n"),
+                               ("src/haproxy.c", "int main(void) { return 0; }\n"), ("scripts/build", "#!/bin/sh\n")):
+                (path / name).parent.mkdir(exist_ok=True)
+                (path / name).write_text(text)
+            (path / "scripts/build").chmod(0o755)
+            (path / "include").symlink_to("src")
             return path
 
-        path = tarball("3.2.0")
-        self.assertEqual(haproxy_release.facts(path, "3.2.0"), dict(
-            version="3.2.0", haproxy_version="3.2.0-e134140d282c", date="2025/05/28",
-            sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+        # sha256: `nix hash path --base16` of the same tree
+        self.assertEqual(haproxy_release.facts(tree("3.2.0"), "3.2.0"), dict(
+            version="3.2.0", haproxy_version="3.2.0-e134140d282c", date="2025/05/28", commit="e134140d282c",
+            sha256="c12958376093723416ba927683e676e305af0f13e59cf091b65f55b02ef44bbc"))
         with self.assertRaisesRegex(ValueError, "release VERSION mismatch"):
-            haproxy_release.facts(tarball("3.1.0"), "3.2.0")
+            haproxy_release.facts(tree("3.1.0"), "3.2.0")
+        with self.assertRaisesRegex(ValueError, "release SUBVERS names no commit"):
+            haproxy_release.facts(tree("3.2.0", "-$Format:%h$\n"), "3.2.0")
 
 
 if __name__ == "__main__":

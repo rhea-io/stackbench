@@ -2,41 +2,79 @@
 before any VM boots (host.py build_identity; moved from
 benchmarks/haproxy/tests/build_matrix.py release_version).
 
-    haproxy_release.py TARBALL VERSION OUTPUT
+    haproxy_release.py TREE VERSION OUTPUT
 
 Writes OUTPUT (JSON): the release VERSION, HAPROXY_VERSION and HAPROXY_DATE as
-the Makefile derives them with IGNOREGIT=1 (the binary embeds both), and the
-tarball's sha256. Run by default.nix on .#benchmarks.haproxy.source.
+the Makefile derives them with IGNOREGIT=1 (the binary embeds both), the
+abbreviated commit SUBVERS names, and the sha256 of the tree's NAR
+serialisation, which upstream.json's hash pins. Run by default.nix on
+.#benchmarks.haproxy.source, the release archive as libs.fetchUpstream unpacks it.
 """
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import sys
-import tarfile
 
 
-def release_version(tarball, version):
-    """(HAPROXY_VERSION, HAPROXY_DATE) of the release tarball."""
-    with tarfile.open(tarball) as archive:
-        def read(name):
-            return archive.extractfile(f"haproxy-{version}/{name}").read().decode().splitlines()
-        subvers = [line for line in read("SUBVERS") if "$Format" not in line][:1]
-        verdate = [line for line in read("VERDATE") if not line.startswith("$Format")][:1]
-        if read("VERSION")[:1] != [version]:
-            raise ValueError("release VERSION mismatch")
-        if not verdate:
-            raise ValueError("release VERDATE missing")
-        return version + "".join(subvers), verdate[0].split(" ")[0].replace("-", "/")
+def release_version(tree, version):
+    """(HAPROXY_VERSION, HAPROXY_DATE, abbreviated commit) of the release tree."""
+    def read(name):
+        return (Path(tree) / name).read_text().splitlines()
+    subvers = re.fullmatch(r"-([0-9a-f]{7,40})", (read("SUBVERS") or [""])[0])
+    verdate = [line for line in read("VERDATE") if not line.startswith("$Format")][:1]
+    if read("VERSION")[:1] != [version]:
+        raise ValueError("release VERSION mismatch")
+    if not subvers:
+        raise ValueError("release SUBVERS names no commit")
+    if not verdate:
+        raise ValueError("release VERDATE missing")
+    return f"{version}-{subvers.group(1)}", verdate[0].split(" ")[0].replace("-", "/"), subvers.group(1)
 
 
-def facts(tarball, version):
-    haproxy_version, date = release_version(tarball, version)
-    return dict(version=version, haproxy_version=haproxy_version, date=date,
-                sha256=hashlib.sha256(Path(tarball).read_bytes()).hexdigest())
+def nar_sha256(tree):
+    """The sha256 of the NAR serialisation of <tree>, in hex (`nix hash path`)."""
+    digest = hashlib.sha256()
+
+    def string(data):
+        digest.update(len(data).to_bytes(8, "little") + data + b"\0" * (-len(data) % 8))
+
+    def node(path):
+        string(b"(")
+        if path.is_symlink():
+            for data in (b"type", b"symlink", b"target", os.fsencode(os.readlink(path))):
+                string(data)
+        elif path.is_dir():
+            string(b"type")
+            string(b"directory")
+            for name in sorted(os.listdir(path), key=os.fsencode):
+                for data in (b"entry", b"(", b"name", os.fsencode(name), b"node"):
+                    string(data)
+                node(path / name)
+                string(b")")
+        else:
+            string(b"type")
+            string(b"regular")
+            if path.stat().st_mode & 0o100:
+                string(b"executable")
+                string(b"")
+            string(b"contents")
+            string(path.read_bytes())
+        string(b")")
+
+    string(b"nix-archive-1")
+    node(Path(tree))
+    return digest.hexdigest()
 
 
-def main(tarball, version, output):
-    Path(output).write_text(json.dumps(facts(tarball, version), indent=2) + "\n")
+def facts(tree, version):
+    haproxy_version, date, commit = release_version(tree, version)
+    return dict(version=version, haproxy_version=haproxy_version, date=date, commit=commit, sha256=nar_sha256(tree))
+
+
+def main(tree, version, output):
+    Path(output).write_text(json.dumps(facts(tree, version), indent=2) + "\n")
     return 0
 
 
