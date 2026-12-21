@@ -11,6 +11,7 @@
 
 #include "spdk/assert.h"
 #include "spdk/env.h"
+#include "spdk/env_dpdk.h"
 #include "spdk/init.h"
 #include "spdk/log.h"
 #include "spdk/thread.h"
@@ -369,7 +370,7 @@ app_setup_env(struct spdk_app_opts *opts)
 	env_opts.iova_mode = opts->iova_mode;
 	env_opts.vf_token = opts->vf_token;
 
-	rc = spdk_env_init(&env_opts);
+	rc = spdk_env_dpdk_post_init(false);
 	free(env_opts.pci_blocked);
 	free(env_opts.pci_allowed);
 
