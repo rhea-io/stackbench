@@ -370,7 +370,12 @@ app_setup_env(struct spdk_app_opts *opts)
 	env_opts.iova_mode = opts->iova_mode;
 	env_opts.vf_token = opts->vf_token;
 
-	rc = spdk_env_dpdk_post_init(false);
+	if (opts->external_dpdk_init) {
+		rc = spdk_env_dpdk_post_init(false);
+	} else {
+		rc = spdk_env_init(&env_opts);
+	}
+
 	free(env_opts.pci_blocked);
 	free(env_opts.pci_allowed);
 

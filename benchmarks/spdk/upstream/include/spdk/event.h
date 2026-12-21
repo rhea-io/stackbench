@@ -88,9 +88,10 @@ struct spdk_app_opts {
 	bool			no_pci;
 	bool			hugepage_single_segments;
 	bool			unlink_hugepage;
+	bool			external_dpdk_init;
 
 	/* Hole at bytes 83-85. */
-	uint8_t			reserved83[5];
+	uint8_t			reserved83[4];
 
 	const char		*hugedir;
 	enum spdk_log_level	print_level;
