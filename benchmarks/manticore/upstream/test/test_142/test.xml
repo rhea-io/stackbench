@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+<name>RT on *nix: watchdog and replaying binlog</name>
+
+<requires>
+<watchdog/>
+<non-rt/>
+</requires>
+<skip_db/>
+<config>
+searchd
+{
+<searchd_settings/>
+secondary_indexes = 0
+<dynamic>
+<variant>
+	binlog_path =
+</variant>
+<variant>
+	binlog_path = data
+</variant>
+</dynamic>
+}
+
+index crc
+{
+	type	= rt
+	path	=<data_path/>/crc
+	
+	rt_field = content
+	rt_attr_uint = idd
+	
+	dict = crc
+}
+
+index kw
+{
+	type	= rt
+	path	=<data_path/>/kw
+	
+	rt_field = content
+	rt_attr_uint = idd
+	
+	dict = keywords
+	min_prefix_len = 1
+}
+
+source src_test
+{
+	type			= mysql
+	<sql_settings/>
+	sql_query		= select 1, 11 as idd, 'dummy'
+	sql_attr_uint	= idd
+}
+
+index test
+{
+	source			= src_test
+	path			= <data_path/>/test
+	dict = crc
+}
+
+index testrt
+{
+	type 			= rt
+	path =<data_path/>/testrt
+	rt_field 		= dummy
+	rt_attr_uint 	= idd
+}
+
+</config>
+
+<queries>
+	<sphinxql>
+		<!--  regression: binlog crashes on replayng commit with delete only statement -->
+		DELETE FROM kw WHERE id=1000;
+
+		INSERT INTO crc VALUES (1, 'test work', 11);
+		INSERT INTO kw VALUES (100, 'test stuff', 111);
+		INSERT INTO testrt VALUES (1, 'dummy', 11);
+
+		SELECT * FROM crc,kw WHERE MATCH('test');
+		SELECT * FROM crc,kw;
+		SELECT * FROM test;
+		UPDATE test SET idd=111 WHERE id=1;
+		SELECT * FROM test;
+		UPDATE testrt SET idd=111 WHERE id=1;
+		SELECT * FROM testrt;
+
+		FLUSH RAMCHUNK testrt;
+		FLUSH ATTRIBUTES
+	</sphinxql>
+	<sphinxql system="kill-daemon"/>
+	<sphinxql system="start-agent"/>
+	<sphinxql>
+		SELECT * FROM crc,kw WHERE MATCH('test');
+		SELECT * FROM crc,kw;
+		SELECT * FROM test;
+		SELECT * FROM testrt
+	</sphinxql>
+</queries>
+
+</test>

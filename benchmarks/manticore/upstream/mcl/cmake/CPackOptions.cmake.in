@@ -1,0 +1,10 @@
+execute_process(COMMAND "${CMAKE_COMMAND}"
+        -D CONFIGURED_GIT_COMMIT_ID=@GIT_COMMIT_ID@
+        -D SOURCE_DIR=@columnar_SOURCE_DIR@
+        -P @columnar_SOURCE_DIR@/cmake/revcheck.cmake
+        RESULT_VARIABLE check_failed
+)
+
+if (check_failed)
+    MESSAGE (FATAL_ERROR "Version check failed. Configured @GIT_COMMIT_ID@. Run 'cmake .' in build tree to fix version/hash")
+endif()

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>quorum vs ranker Reset</name>
+
+<skip_indexer/>
+
+<config>
+indexer
+{
+	mem_limit		= 16M
+}
+
+searchd
+{
+	<searchd_settings/>
+}
+
+index rt
+{
+	type			= rt
+	path			= <data_path/>/rt
+
+	rt_attr_uint	= idd
+	rt_field		= body
+	
+	rt_mem_limit	= 8M 
+}
+</config>
+
+<queries><sphinxql>
+insert into rt (id, idd, body) values ( 1, 11, 'this is cool place' );
+insert into rt (id, idd, body) values ( 2, 11, 'cool place is like no other' );
+insert into rt (id, idd, body) values ( 3, 11, 'place is cool becouse there is no things like this' );
+select * from rt where match ('"is cool place"/3') order by id asc;
+select * from rt where match ('"there things is cool place"/3') order by id asc;
+</sphinxql></queries>
+
+</test>

@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>RT index total documents</name>
+<skip_indexer/>
+<requires>
+	<force-rt/>
+</requires>
+
+<config>
+indexer
+{
+	mem_limit		= 16M
+}
+
+searchd
+{
+	<searchd_settings/>
+}
+
+index rt
+{
+	type			= rt
+	path			= <data_path/>/rt
+	rt_attr_uint	= idd
+	rt_field		= text
+}
+
+index rt_mem
+{
+	type			= rt
+	path			= <data_path/>/rt_mem
+	rt_attr_uint	= idd
+	rt_field		= text
+	rt_mem_limit = 2048M
+}
+</config>
+
+<queries><sphinxql>
+
+REPLACE INTO rt ( id, text ) VALUES ( 1, 'test me' ),( 2, 'test framework' ),( 3, 'our test framework' ),( 4, 'best test solution' );
+select id, weight() as w from rt where match ('test') order by id asc;
+select id, weight() as w from rt where match ('best') order by id asc;
+
+<!-- 1st disk chunk -->
+flush ramchunk rt;
+select id, weight() as w from rt where match ('test') order by id asc;
+select id, weight() as w from rt where match ('best') order by id asc;
+
+<!-- 2nd disk chunk -->
+REPLACE INTO rt ( id, text ) VALUES ( 11, 'test me' ),( 12, 'test framework' ),( 13, 'our test framework' ),( 14, 'best test solution' );
+flush ramchunk rt;
+select id, weight() as w from rt where match ('test') order by id asc;
+select id, weight() as w from rt where match ('best') order by id asc;
+
+<!-- only disk chunk -->
+optimize index rt option sync=1, cutoff=1;
+select id, weight() as w from rt where match ('test') order by id asc;
+select id, weight() as w from rt where match ('best') order by id asc;
+
+<!-- regression flush of disk chunk on every commit -->
+REPLACE INTO rt_mem ( id, text ) VALUES ( 11, 'test me' ),( 12, 'test framework' ),( 13, 'our test framework' ),( 14, 'best test solution' );
+SHOW INDEX rt_mem STATUS LIKE 'disk_chunks';
+
+<!-- regression insert passed after disk chunk flush -->
+INSERT INTO rt ( id, text, idd ) VALUES ( 1, 'test all', 11 );
+flush ramchunk rt;
+INSERT INTO rt ( id, text, idd ) VALUES ( 1, 'test all', 11 );
+INSERT INTO rt ( id, text, idd ) VALUES ( 5, 'test all', 11 );
+flush ramchunk rt;
+INSERT INTO rt ( id, text, idd ) VALUES ( 6, 'test all', 11 );
+flush ramchunk rt;
+INSERT INTO rt ( id, text, idd ) VALUES ( 1, 'test all', 11 );
+select id, idd from rt order by id asc;
+
+</sphinxql></queries>
+
+</test>

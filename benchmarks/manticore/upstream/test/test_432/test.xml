@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>columnar attributes vs xmlpipe</name>
+
+<requires>
+<columnar/>
+</requires>
+<skip_db/>
+<config>
+indexer
+{
+	mem_limit		= 16M
+}
+
+searchd
+{
+	<searchd_settings/>
+}
+
+source src1
+{
+	type = xmlpipe2
+	xmlpipe_command = cat <this_test/>/data1.xml
+}
+
+source src_csv
+{
+    type = csvpipe
+    csvpipe_command = cat <this_test/>/data1.csv
+    csvpipe_field = f
+    csvpipe_attr_uint= a
+}
+
+index test
+{
+	source			= src1
+	path			= <data_path/>/test
+	columnar_attrs 	= title, gid
+}
+
+index test2
+{
+	source			= src1
+	path			= <data_path/>/test2
+	columnar_attrs 	= id, title, gid
+}
+
+index test_csv
+{
+	source			= src_csv
+	path			= <data_path/>/test_csv
+	columnar_attrs 	= *
+}
+
+</config>
+
+<queries><sphinxql>
+desc test;
+select * from test order by id asc;
+
+desc test2;
+select * from test2 order by id asc;
+
+desc test_csv;
+</sphinxql></queries>
+
+</test>

@@ -1,0 +1,10 @@
+// this is the main place where version number is defined
+#define VERNUMBERS "0.0.0"
+// GIT_COMMIT_ID "58e88d5ab6"
+// GIT_TIMESTAMP_ID "2026-09-11 15:47:09 +0700"
+// GIT_EPOCH_ID "1789116429"
+#define SPH_GIT_COMMIT_ID "@SPH_GIT_COMMIT_ID@"
+#define GIT_TIMESTAMP_ID "@GIT_TIMESTAMP_ID@"
+#cmakedefine BUILD_TAG "@BUILD_TAG@"
+#cmakedefine GIT_BRANCH_ID "@GIT_BRANCH_ID@"
+#cmakedefine GDB_SOURCE_DIR "@GDB_SOURCE_DIR@"

@@ -1,0 +1,152 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>ALTER in RT indexes</name>
+<requires>
+    <force-rt/>
+    <heavy/>
+</requires>
+<skip_indexer/>
+
+<config>
+searchd
+{
+	<searchd_settings/>
+}
+
+index rt
+{
+	type = rt
+	path = <data_path/>/rt
+	rt_field = title
+	rt_attr_uint = data1
+	rt_attr_uint = data2
+	rt_attr_uint = data3
+	rt_attr_float = data4
+
+	rt_mem_limit 	= 128
+<dynamic>
+  <variant>index_field_lengths = 0</variant>
+  <variant>index_field_lengths = 1</variant>
+</dynamic>
+
+    charset_table   = 0..9, A..Z->a..z, _, a..z, U+410..U+42F->U+430..U+44F, U+430..U+44F, U+401->U+451, U+451
+}
+</config>
+
+<queries>
+	<repeat count="8000" vars="i data1 data2 data3 data4" init="1 10 11 12 0.2" inc="1 10 10 10 0.2">
+		<sphinxql skip="1">
+			INSERT INTO rt ( id, title, data1, data2, data3, data4 ) VALUES ( <i/>, 'title_<i/>', <data1/>, <data2/>, <data3/>, <data4/> )
+		</sphinxql>
+	</repeat>
+
+	<sphinxql>
+<!-- that should be disk chunk 0 -->
+select * from rt where id between 10 and 12 order by id asc;
+<!-- that should be disk chunk 1 -->
+select * from rt where id between 3500 and 3502 order by id asc;
+<!-- that should be ram chunk -->
+select * from rt where id between 6500 and 6502 order by id asc;
+
+alter table rt add column add1 integer;
+
+select * from rt where id between 10 and 12 order by id asc;
+select * from rt where id between 3500 and 3502 order by id asc;
+select * from rt where id between 6500 and 6502 order by id asc;
+
+update rt set add1=11 where id=11;
+update rt set add1=3501 where id=3501;
+update rt set add1=6501 where id=6501;
+
+select * from rt where id between 10 and 12 order by id asc;
+select * from rt where id between 3500 and 3502 order by id asc;
+select * from rt where id between 6500 and 6502 order by id asc;
+
+flush rtindex rt;
+
+select * from rt where id between 10 and 12 order by id asc;
+select * from rt where id between 3500 and 3502 order by id asc;
+select * from rt where id between 6500 and 6502 order by id asc;
+
+alter table rt add column add2 float;
+
+select * from rt where id between 10 and 12 order by id asc;
+select * from rt where id between 3500 and 3502 order by id asc;
+select * from rt where id between 6500 and 6502 order by id asc;
+
+update rt set add2=0.111 where id=10;
+update rt set add2=0.222 where id=3500;
+update rt set add2=0.333 where id=6500;
+
+select * from rt where id between 10 and 12 order by id asc;
+select * from rt where id between 3500 and 3502 order by id asc;
+select * from rt where id between 6500 and 6502 order by id asc;
+
+alter table rt drop column data1;
+select * from rt where id between 10 and 12 order by id asc;
+select * from rt where id between 3500 and 3502 order by id asc;
+select * from rt where id between 6500 and 6502 order by id asc;
+
+alter table rt drop column data1;
+
+alter table rt drop column data2;
+select * from rt where id between 10 and 12 order by id asc;
+select * from rt where id between 3500 and 3502 order by id asc;
+select * from rt where id between 6500 and 6502 order by id asc;
+
+alter table rt drop column data3;
+select * from rt where id between 10 and 12 order by id asc;
+select * from rt where id between 3500 and 3502 order by id asc;
+select * from rt where id between 6500 and 6502 order by id asc;
+
+alter table rt drop column data4;
+select * from rt where id between 10 and 12 order by id asc;
+select * from rt where id between 3500 and 3502 order by id asc;
+select * from rt where id between 6500 and 6502 order by id asc;
+
+alter table rt drop column add1;
+select * from rt where id between 10 and 12 order by id asc;
+select * from rt where id between 3500 and 3502 order by id asc;
+select * from rt where id between 6500 and 6502 order by id asc;
+
+alter table rt drop column add2;
+select * from rt where id between 10 and 12 order by id asc;
+select * from rt where id between 3500 and 3502 order by id asc;
+select * from rt where id between 6500 and 6502 order by id asc;
+
+alter table rt drop column add2;
+
+alter table rt add column add3 float;
+select * from rt where id between 10 and 12 order by id asc;
+select * from rt where id between 3500 and 3502 order by id asc;
+select * from rt where id between 6500 and 6502 order by id asc;
+update rt set add3=0.111 where id=10;
+update rt set add3=0.222 where id=3500;
+update rt set add3=0.333 where id=6500;
+
+select * from rt where id between 10 and 12 order by id asc;
+select * from rt where id between 3500 and 3502 order by id asc;
+select * from rt where id between 6500 and 6502 order by id asc;
+
+alter table rt drop column add3;
+
+select * from rt where id between 10 and 12 order by id asc;
+select * from rt where id between 3500 and 3502 order by id asc;
+select * from rt where id between 6500 and 6502 order by id asc;
+
+<!-- testing quoted columns vs expressions -->
+alter table rt add column select integer;
+alter table rt add column `select` integer;
+select `select` from rt where id=10;
+select min(`select`,`select`+1) from rt where id=10;
+select `select`=1 from rt where id=10;
+
+<!-- add and drop attr named as field -->
+alter table rt add column title integer;
+alter table rt add column title string;
+insert into rt (id, title) values (10101, 'test me');
+select id, title from rt where id=10101;
+	</sphinxql>
+</queries>
+</test>

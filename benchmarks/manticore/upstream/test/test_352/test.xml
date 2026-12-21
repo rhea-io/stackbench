@@ -1,0 +1,157 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>Full string/json updates</name>
+
+<requires>
+	<non-columnar/>
+</requires>
+
+<config>
+indexer
+{
+	mem_limit		= 16M
+}
+
+searchd
+{
+	<searchd_settings/>
+}
+
+source src
+{
+	type			= mysql
+	<sql_settings/>
+	sql_query		= SELECT * FROM test_table
+	sql_field_string = title
+	sql_attr_json	 = json_col
+}
+
+index idx
+{
+	source			= src
+	path			= <data_path/>/idx
+}
+
+index rt
+{
+	type = rt
+	path	= <data_path/>/rt
+	
+	rt_field = title
+	rt_attr_string = text
+	rt_attr_json = json_col
+}
+
+index rt2
+{
+	type = rt
+	path	= <data_path/>/rt2
+	
+	rt_field = name
+	rt_attr_json = js
+	rt_attr_multi	= mva
+	rt_attr_json = j2
+}
+
+index rt3
+{
+	type = rt
+	path	= <data_path/>/rt3
+	
+	rt_field = desc
+	rt_attr_string = title
+	rt_attr_float = price 
+    rt_attr_uint = count  
+}
+</config>
+
+<db_drop>DROP TABLE IF EXISTS `test_table`</db_drop>
+
+<db_create>
+CREATE TABLE test_table
+(
+	id INTEGER AUTO_INCREMENT PRIMARY KEY NOT NULL,
+	title VARCHAR(255) NOT NULL,
+	json_col VARCHAR(255) NOT NULL
+);
+</db_create>
+
+<db_insert>
+INSERT INTO `test_table` VALUES
+( 1, 'one',		'{"a":[1,2,3]}' ),
+( 2, 'two',		'{"b":[2,3]}' ),
+( 3, 'three',	'{"c":[3]}' ),
+( 4, 'four',	'{"d":[]}' ), 
+( 5, 'five',	'{}' ),
+( 6, 'six',		'{"tag":"aaa"}' ),
+( 7, 'seven',	'{"tag":"bbb"}' ),
+( 8, 'eight',	'{"tag":"ccc"}' ),
+( 9, 'nine',	'{"tag":"ddd"}' ),
+( 10,'ten',		'{"tag":"eee"}' )
+</db_insert>
+
+<queries>
+
+<sphinxql>
+select * from idx;
+update idx set title='xxx' where id=1;
+select * from idx;
+update idx set title='overwrite' where id=1;
+select * from idx;
+update idx set title='total overwrite' where id>=5;
+select * from idx;
+update idx set title='updated' where id>=7;
+select * from idx;
+
+update idx set json_col='{"a":[2,3,4]}' where id=1;
+select * from idx;
+update idx set json_col.b[0]=100 where id=2;
+select * from idx;
+update idx set json_col='{"a":[5,6,7,8,9,10],"b":"empty"}' where id=3;
+select * from idx;
+update idx set json_col='{"update":"updated"}' where id>5;
+select * from idx;
+
+insert into rt values ( 1, 'one', 'one', 		'{"a":[1,2,3]}' );
+insert into rt values ( 2, 'two', 'two',		'{"b":[2,3]}' );
+insert into rt values ( 3, 'three', 'three',	'{"c":[3]}' );
+insert into rt values ( 4, 'four', 'four',	'{"d":[]}' );
+insert into rt values ( 5, 'five', 'five',	'{}' );
+select * from rt;
+
+update rt set text='test' where id&lt;=2;
+select * from rt;
+update rt set text='in' where id>=4;
+select * from rt;
+
+update rt set json_col='{"a":[2,3,4]}' where id=1;
+select * from rt;
+update rt set json_col.b[0]=100 where id=2;
+select * from rt;
+update rt set json_col='{"a":[5,6,7,8,9,10],"b":"empty"}' where id=3;
+select * from rt;
+update rt set json_col='{"update":"updated"}' where id>=4;
+select * from rt;
+
+<!-- regression mix of inplace and full updates of blog attributes -->
+replace into rt2 (id, name, js, mva, j2) values(1, 'test', '{"a": 1}', (1), '{"val":1}');;
+update rt2 set js['a']=12, mva=(11,13) where id=1;
+select * from rt2;
+update rt2 set js['a']=23, j2.val=22 where id=1;
+select * from rt2;
+update rt2 set mva=(31,32) where id=1;
+select * from rt2;
+update rt2 set js['a']=43, mva=(41,43), j2.val=42 where id=1;
+select * from rt2;
+update rt2 set js = '{"a":51, "b":"new thing"}', j2.val=56 where id=1;
+select * from rt2;
+
+<!-- crash on update float attribute -->
+insert into rt3 values ( 1, 'one', 'one hundred', 1.0, 1 ), ( 2, 'two', 'two hundred', 3.0, 0 );
+update rt3 set title='doc', price=50 where id=2;
+</sphinxql>
+
+</queries>
+
+</test>

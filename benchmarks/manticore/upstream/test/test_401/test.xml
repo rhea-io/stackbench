@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>query cache work</name>
+
+<requires>
+	<non-rt/>
+	<no_pseudo_sharding/>
+</requires>
+<skip_db/>
+<config>
+indexer
+{
+	mem_limit			= 28M
+}
+
+searchd
+{
+	<searchd_settings/>
+}
+
+source src_xml1
+{
+	type = xmlpipe2
+	xmlpipe_command = cat <this_test/>/data.xml
+}
+
+index idx_1
+{
+	source			= src_xml1
+	path			= <data_path/>/idx_1
+}
+
+</config>
+
+<queries><sphinxql>
+SET GLOBAL qcache_thresh_msec=0;
+SET GLOBAL qcache_max_bytes=16777216;
+SHOW STATUS LIKE 'qcache_cached%';
+SHOW STATUS LIKE 'qcache_hits%';
+
+<!-- regression wrong release of cache entry -->
+SELECT id FROM idx_1 WHERE MATCH('this') ORDER BY id ASC;
+SELECT id FROM idx_1 WHERE MATCH('this') ORDER BY id ASC;
+SELECT id FROM idx_1 WHERE MATCH('this') ORDER BY id ASC;
+SHOW STATUS LIKE 'qcache_cached%';
+SHOW STATUS LIKE 'qcache_hits%';
+</sphinxql></queries>
+
+</test>

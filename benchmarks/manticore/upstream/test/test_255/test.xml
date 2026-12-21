@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<test>
+<name>RECONFIGURE in RT indexes</name>
+<requires>
+    <force-rt/>
+    <non-columnar/>
+</requires>
+
+<skip_indexer/>
+<config>
+searchd
+{
+	<searchd_settings/>
+	binlog_path =
+}
+
+index rt1
+{
+    type = rt
+    path = <data_path/>/rt1
+    charset_table = a..z, _, A..Z->a..z
+    rt_field = name
+    #rt_field = title
+    #rt_attr_uint = count
+    rt_attr_uint = idd
+    morphology = stem_en
+    wordforms = <this_test/>/wf1.txt
+
+    #stored_fields = name
+}
+</config>
+
+<custom_test><![CDATA[
+
+$results = array();
+$ql->Reconnect();
+
+$results[] = 'initial commit';
+$results[] = "\n" . $ql->Query ( "REPLACE INTO rt1 (id, name, idd) VALUES (1, 'TOFU', 1)" );
+$results[] = 'query SOY';
+$results[] = "\n" . $ql->Query ( "SELECT * FROM rt1 WHERE MATCH ( 'SOY' )" );
+$results[] = 'query TOFU';
+$results[] = "\n" . $ql->Query ( "SELECT * FROM rt1 WHERE MATCH ( 'TOFU' ) ORDER BY id ASC" );
+
+$orig_conf = file(testdir_config());
+
+$new_conf = '';
+foreach ( $orig_conf as $line )
+{
+	if ( strstr ( $line, 'wordforms' ) )
+	{
+		$line = '#' . $line;
+	}
+	$new_conf .= $line;
+}
+file_put_contents(testdir_config(), $new_conf);
+
+$results[] = "\n" . $ql->Query ( "ALTER TABLE rt1 RECONFIGURE" );
+
+$results[] = 'add 2nd doc';
+$results[] = "\n" . $ql->Query ( "REPLACE INTO rt1 (id, name, idd) VALUES (2, 'TOFU', 1)" );
+$results[] = 'query SOY';
+$results[] = "\n" . $ql->Query ( "SELECT * FROM rt1 WHERE MATCH ( 'SOY' )" );
+$results[] = 'query TOFU';
+$results[] = "\n" . $ql->Query ( "SELECT * FROM rt1 WHERE MATCH ( 'TOFU' ) ORDER BY id DESC" );
+
+$results[] = 'replace 1st doc';
+$results[] = "\n" . $ql->Query ( "REPLACE INTO rt1 (id, name, idd) VALUES (1, 'TOFU', 1)" );
+$results[] = 'query SOY';
+$results[] = "\n" . $ql->Query ( "SELECT * FROM rt1 WHERE MATCH ( 'SOY' )" );
+$results[] = 'query TOFU';
+$results[] = "\n" . $ql->Query ( "SELECT * FROM rt1 WHERE MATCH ( 'TOFU' ) ORDER BY id ASC" );
+
+// regresison RECONFIGURE recreates index schema
+$results[] = 'DESC rt1';
+$results[] = "\n" . $ql->Query ( "DESC rt1" );
+
+$orig_conf = file(testdir_config());
+$n1_conf = '';
+foreach ( $orig_conf as $line )
+{
+	$pos = strpos ( $line, '#' );
+    if ( $pos !== false )
+	{
+		$line = substr ( $line, $pos+1 );
+	}
+	$n1_conf .= $line;
+}
+file_put_contents(testdir_config(), $n1_conf);
+
+$results[] = 'TRUNCATE RTINDEX rt1 WITH RECONFIGURE';
+$results[] = "\n" . $ql->Query ( "TRUNCATE RTINDEX rt1 WITH RECONFIGURE" );
+$results[] = 'DESC rt1';
+$results[] = "\n" . $ql->Query ( "DESC rt1" );
+$results[] = "REPLACE INTO rt1 (id, name, title, idd, count) VALUES (1, 'TOFU', 'food', 1, 11)";
+$results[] = "\n" . $ql->Query ( "REPLACE INTO rt1 (id, name, title, idd, count) VALUES (1, 'TOFU', 'food', 1, 11)" );
+$results[] = 'SELECT * FROM rt1';
+$results[] = "\n" . $ql->Query ( "SELECT * FROM rt1" );
+
+]]></custom_test>
+
+</test>

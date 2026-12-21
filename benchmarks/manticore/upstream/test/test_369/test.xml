@@ -1,0 +1,204 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>distributed percolate indexes</name>
+
+<skip_indexer/>
+
+<requires>
+<http/>
+</requires>
+
+<config>
+searchd
+{
+	<searchd_settings/>
+	binlog_path =
+}
+
+index pq
+{
+	type = percolate
+	path			= <data_path/>/pq
+	rt_field 		= title
+	rt_attr_uint = gid
+}
+
+index pq1
+{
+	type = percolate
+	path			= <data_path/>/pq1
+	rt_field = title
+	rt_attr_uint = gid
+}
+
+index pl_d1
+{
+	type = distributed
+	local = pq
+}
+
+index pl_d2
+{
+	type = distributed
+	local = pq
+	local = pq1
+}
+
+index pm_d2
+{
+	type = distributed
+	local = pq
+	agent = <my_address/>:pq1
+}
+
+index pq_d1
+{
+	type = distributed
+	agent = <my_address/>:pq
+}
+
+index pq_d2
+{
+	type = distributed
+	agent = <my_address/>:pq
+	agent = <my_address/>:pq1
+}
+
+
+index pq_loc3
+{
+	type = percolate
+	path			= <data_path/>/pq_loc3
+	rt_field 		= title
+	rt_attr_uint = gid
+}
+
+index pq_d3
+{
+	type = distributed
+	agent = <my_address/>:pq_loc3
+}
+
+
+</config>
+
+<metaindex name='META:multi'>
+	<index>pq</index>
+	<index>pq1</index>
+	<index>pl_d1</index>
+    <index>pq_d1</index>
+	<index>pl_d2</index>
+	<index>pm_d2</index>
+	<index>pq_d2</index>
+</metaindex>
+
+<queries><sphinxql>
+
+<!-- use manually assigned qids in order to test sharded calls -->
+INSERT INTO pq (id, query, filters) VALUES ( 1, 'filter test', 'gid >= 10' );
+INSERT INTO pq1 (id, query, filters) VALUES ( 2, 'angry', 'gid >= 10 OR gid &lt;= 3');
+
+select * from META:multi;
+CALL PQ ('META:multi', ('{"title":"angry test", "gid":3 }', '{"title":"filter test doc2", "gid":13}'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query, 'sharded' as mode);
+CALL PQ ('META:multi', ('{"title":"angry test", "gid":3 }', '{"title":"filter test doc2", "gid":13}'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query, 'sharded' as mode, 10 as shift);
+CALL PQ ('META:multi', ('{"title":"angry test", "gid":3 }', '{"title":"filter test doc2", "gid":13}'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query, 'sharded' as mode, 'gid' as docs_id);
+CALL PQ ('META:multi', ('{"title":"angry test", "gid":3 }', '{"title":"filter test doc2", "gid":13}'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query, 'sharded' as mode, 'gid' as docs_id, 10 as shift);
+SHOW WARNINGS;
+
+<!-- doc as array of docs -->
+CALL PQ ('META:multi', ('[{"title":"angry test", "gid":3 }, {"title":"filter test doc2", "gid":13}]'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query, 'sharded' as mode);
+CALL PQ ('META:multi', ('[{"title":"angry test", "gid":3 }, {"title":"filter test doc2", "gid":13}]'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query, 'sharded' as mode, 10 as shift);
+CALL PQ ('META:multi', ('[{"title":"angry test", "gid":3 }, {"title":"filter test doc2", "gid":13}]'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query, 'sharded' as mode, 'gid' as docs_id);
+CALL PQ ('META:multi', ('[{"title":"angry test", "gid":3 }, {"title":"filter test doc2", "gid":13}]'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query, 'sharded' as mode, 'gid' as docs_id, 10 as shift);
+
+<!-- add the same gids to another shards, i.e. make them mirrors -->
+INSERT INTO pq1 (id, query, filters) VALUES ( 1, 'filter test', 'gid >= 10' );
+INSERT INTO pq (id, query, filters) VALUES ( 2, 'angry', 'gid >= 10 OR gid &lt;= 3');
+
+select * from META:multi;
+CALL PQ ('META:multi', ('{"title":"angry test", "gid":3 }', '{"title":"filter test doc2", "gid":13}'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query);
+CALL PQ ('META:multi', ('{"title":"angry test", "gid":3 }', '{"title":"filter test doc2", "gid":13}'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query, 10 as shift);
+CALL PQ ('META:multi', ('{"title":"angry test", "gid":3 }', '{"title":"filter test doc2", "gid":13}'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query, 'gid' as docs_id);
+CALL PQ ('META:multi', ('{"title":"angry test", "gid":3 }', '{"title":"filter test doc2", "gid":13}'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query, 'gid' as docs_id, 10 as shift);
+SHOW WARNINGS;
+
+<!-- doc as array of docs -->
+CALL PQ ('META:multi', ('[{"title":"angry test", "gid":3 }, {"title":"filter test doc2", "gid":13}]'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query);
+CALL PQ ('META:multi', ('[{"title":"angry test", "gid":3 }, {"title":"filter test doc2", "gid":13}]'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query, 10 as shift);
+CALL PQ ('META:multi', ('[{"title":"angry test", "gid":3 }, {"title":"filter test doc2", "gid":13}]'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query, 'gid' as docs_id);
+CALL PQ ('META:multi', ('[{"title":"angry test", "gid":3 }, {"title":"filter test doc2", "gid":13}]'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query, 'gid' as docs_id, 10 as shift);
+
+<!-- bad json -->
+CALL PQ ('META:multi', ('[{"title":"angry test", "gid":3, {"title":"filter test doc2", "gid":13}]'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query);
+<!-- good, but ill-formed json (int instead of 2-nd doc) -->
+CALL PQ ('META:multi', ('[{"title":"angry test", "gid":3}, 1000]'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query);
+
+<!-- empty json -->
+CALL PQ ('META:multi', ('{"title":"angry test", "gid":3}', '', '{"title":"filter test doc2", "gid":13}'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query, 1 as skip_empty);
+CALL PQ ('META:multi', ('{"title":"angry test", "gid":3}', '', '{"title":"filter test doc2", "gid":13}'), 1 as docs, 1 as verbose, 1 as docs_json, 1 as query);
+
+<!-- bad json holding with no-fail -->
+CALL PQ ('pq', ('{"title":"filter test doc2", "gid":13}','[{"title":"angry test", "gid":3}, 1000]'), 1 as skip_bad_json );
+SHOW WARNINGS;
+CALL PQ ('pl_d1', ('{"title":"filter test doc2", "gid":13}','[{"title":"angry test", "gid":3}, 1000]'), 1 as skip_bad_json );
+SHOW WARNINGS;
+CALL PQ ('pq_d1', ('{"title":"filter test doc2", "gid":13}','[{"title":"angry test", "gid":3}, 1000]'), 1 as skip_bad_json );
+SHOW WARNINGS;
+
+CALL PQ ('pq', ('{"title":"filter test doc2", "gid":13}','[{"title":"angry test", "gid":3}, 1000]'), 0 as docs_json, 1 as skip_bad_json );
+SHOW WARNINGS;
+CALL PQ ('pl_d1', ('{"title":"filter test doc2", "gid":13}','[{"title":"angry test", "gid":3}, 1000]'), 0 as docs_json, 1 as skip_bad_json );
+SHOW WARNINGS;
+CALL PQ ('pq_d1', ('{"title":"filter test doc2", "gid":13}','[{"title":"angry test", "gid":3}, 1000]'), 0 as docs_json, 1 as skip_bad_json );
+SHOW WARNINGS;
+
+<!-- test that final stage filters work -->
+select id, id as quid, id*2 as quid2 from META:multi;
+
+<!-- crash on query distributed PQ with empty doc -->
+CALL PQ ('META:multi', '', 0 as docs, 0 as verbose, 0 as docs_json, 0 as query, 'sharded' as mode);
+
+<!-- regression no filter and tags from distributed index for empty query -->
+INSERT INTO pq_loc3 (id, query, filters, tags) VALUES ( 1, '', 'gid >= 10', 'loc3 dist' );
+CALL PQ ('pq_loc3', ('{"title":"filter test doc2", "gid":13}'), 1 as docs, 1 as query);
+CALL PQ ('pq_d3', ('{"title":"filter test doc2", "gid":13}'), 1 as docs, 1 as query);
+
+</sphinxql>
+
+<!-- dpq queries via http -->
+
+<query endpoint="json/pq/pq/search">{ "query": { "percolate": { "document" : {"title":"filter test doc2", "gid":13 } } } }</query>
+<query endpoint="json/pq/pq/search">{ "query": { "percolate": { "documents" : [{"title":"angry test", "gid":3 }, { "title":"filter test doc2", "gid":13 }] } } }</query>
+
+<query endpoint="json/pq/pq1/search">{ "query": { "percolate": { "document" : {"title":"filter test doc2", "gid":13 } } } }</query>
+<query endpoint="json/pq/pq1/search">{ "query": { "percolate": { "documents" : [{"title":"angry test", "gid":3 }, { "title":"filter test doc2", "gid":13 }] } } }</query>
+
+<query endpoint="json/pq/pl_d1/search">{ "query": { "percolate": { "document" : {"title":"filter test doc2", "gid":13 } } } }</query>
+<query endpoint="json/pq/pl_d1/search">{ "query": { "percolate": { "documents" : [{"title":"angry test", "gid":3 }, { "title":"filter test doc2", "gid":13 }] } } }</query>
+
+<query endpoint="json/pq/pq_d1/search">{ "query": { "percolate": { "document" : {"title":"filter test doc2", "gid":13 } } } }</query>
+<query endpoint="json/pq/pq_d1/search">{ "query": { "percolate": { "documents" : [{"title":"angry test", "gid":3 }, { "title":"filter test doc2", "gid":13 }] } } }</query>
+
+<query endpoint="json/pq/pl_d2/search">{ "query": { "percolate": { "document" : {"title":"filter test doc2", "gid":13 } } } }</query>
+<query endpoint="json/pq/pl_d2/search">{ "query": { "percolate": { "documents" : [{"title":"angry test", "gid":3 }, { "title":"filter test doc2", "gid":13 }] } } }</query>
+
+<query endpoint="json/pq/pm_d2/search">{ "query": { "percolate": { "document" : {"title":"filter test doc2", "gid":13 } } } }</query>
+<query endpoint="json/pq/pm_d2/search">{ "query": { "percolate": { "documents" : [{"title":"angry test", "gid":3 }, { "title":"filter test doc2", "gid":13 }] } } }</query>
+
+<query endpoint="json/pq/pq_d2/search">{ "query": { "percolate": { "document" : {"title":"filter test doc2", "gid":13 } } } }</query>
+<query endpoint="json/pq/pq_d2/search">{ "query": { "percolate": { "documents" : [{"title":"angry test", "gid":3 }, { "title":"filter test doc2", "gid":13 }] } } }</query>
+
+
+<!-- list queries. It works via usual json/search, not via json/pq/<idx>/search endpoint! -->
+<query endpoint="json/search">{ "table": "pq"}</query>
+<query endpoint="json/search">{ "table": "pq1"}</query>
+<query endpoint="json/search">{ "table": "pl_d1"}</query>
+<query endpoint="json/search">{ "table": "pq_d1"}</query>
+<query endpoint="json/search">{ "table": "pl_d2"}</query>
+<query endpoint="json/search">{ "table": "pm_d2"}</query>
+<query endpoint="json/search">{ "table": "pq_d2"}</query>
+
+</queries>
+
+</test>

@@ -1,0 +1,161 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>configless vs stored attrs</name>
+
+<requires>
+	<force-rt/>
+	<columnar/>
+</requires>
+
+<skip_indexer/>
+
+<config>
+searchd
+{
+	<searchd_Settings/>
+	data_dir = <data_path path="data0"/>
+}
+</config>
+
+<queries>
+<sphinxql>
+	create table test ( title text, tag integer );
+	desc test;
+	show create table test;
+	drop table test;
+
+	create table test ( title text, tag integer ) engine='columnar';
+	desc test;
+	show create table test;
+	drop table test;
+
+	create table test ( title text, tag integer fast_fetch='0' ) engine='columnar';
+	desc test;
+	show create table test;
+	drop table test;
+
+	create table test ( title text, tag string ) engine='columnar';
+	desc test;
+	show create table test;
+	drop table test;
+
+	create table test ( title text, tag string fast_fetch='0' ) engine='columnar';
+	desc test;
+	show create table test;
+	drop table test;
+
+	create table test ( title text, tag string attribute fast_fetch='0' ) engine='columnar';
+	desc test;
+	show create table test;
+	drop table test;
+
+	create table test ( title text, tag integer fast_fetch='0' engine='columnar');
+	desc test;
+	show create table test;
+	drop table test;
+
+	create table test ( title text, tag string hash='0' fast_fetch='0' engine='columnar');
+	desc test;
+	show create table test;
+	drop table test;
+
+	create table test ( title text, tag integer hash='0' engine='columnar');
+
+	create table test ( id engine='columnar', title text );
+	desc test;
+	show create table test;
+	drop table test;
+
+	create table test ( id engine='columnar', tag integer engine='columnar', title text );
+	desc test;
+	show create table test;
+	drop table test;
+
+	create table test ( id engine='columnar' fast_fetch='0', tag integer engine='columnar', title text );
+	desc test;
+	show create table test;
+	drop table test;
+
+	create table col ( id, ft text, b bool ) engine='columnar';
+	insert into col (id,ft) values(0,'abc');
+	alter table col add column b2 bool;
+	insert into col (id,ft) values(0,'abc');
+	select * from col;
+	drop table col;
+
+	create table col(f text) engine='columnar';
+	alter table col add column i bit(3);
+	desc col;
+	show create table col;
+	drop table col;
+
+	create table col(id,f text,s string,j json) engine='columnar';
+	alter table col drop column s;
+	alter table col add column s string;
+	insert into col(s) values('abc');
+	select * from col;
+	select s from col;
+	drop table col;
+
+	<!-- regression for selecting a stored field called `weight` -->
+	create table testrt (`weight` text);
+	desc testrt;
+	select weight from testrt;
+	select `weight` from testrt;
+	select * from testrt;
+	drop table testrt;
+
+	<!-- regression for filter over stored field -->
+	create table a(b text);
+	insert into a(b) values ('c');
+	delete from a where b='c';
+	drop table a;
+
+	create table t(title text, mva multi engine='columnar');
+	desc t;
+	show create table t;
+	insert into t values (1,'title1', (1,2,3,4,5));
+	insert into t values (2,'title2', (10,20,30,40,50));
+	select * from t order by id asc;
+	flush ramchunk t;
+	select * from t order by id asc;
+	drop table t;
+
+	<!-- regression for a crash on stored field lengths -->
+	create table book (title text) engine='columnar' index_field_lengths='1';
+	insert into book values ( 1, 'one' );
+	insert into book values ( 2, 'two tokens' );
+	insert into book values ( 3, 'three tokens tokens' );
+	select * from book order by id asc;
+	select title_len from book order by id asc;
+	flush ramchunk book;
+	select * from book order by id asc;
+	select title_len from book order by id asc;
+	SELECT /*!40001 SQL_NO_CACHE */ * FROM book;
+	drop table book;
+
+	<!-- regression for mysqldump on columnar + index_field_lengths -->
+	create table dump_bug (f text) engine='columnar' index_field_lengths='1';
+	insert into dump_bug values (1,'abc def');
+	SELECT /*!40001 SQL_NO_CACHE */ * FROM dump_bug;
+	SELECT * FROM dump_bug;
+	drop table dump_bug;
+
+	<!-- regression crash on columnar + index_field_lengths + bm25a custom ranker -->
+	create table rank_bug (f text indexed, ff text indexed, fff text indexed, ffff text indexed) engine='columnar' index_field_lengths='1';
+	insert into rank_bug values (1,'a a','b b','a a a', 'a a a a');
+	select id, weight() from rank_bug where match('a') option ranker=expr('1000*bm25a(1,1)');
+	flush ramchunk rank_bug;
+	select id, weight() from rank_bug where match('a') option ranker=expr('1000*bm25a(1,1)');
+	drop table rank_bug;
+	create table rank_bug (f text indexed, ff text indexed, fff text indexed, ffff text indexed) engine='rowwise' index_field_lengths='1';
+	insert into rank_bug values (1,'a a','b b','a a a', 'a a a a');
+	select id, weight() from rank_bug where match('a') option ranker=expr('1000*bm25a(1,1)');
+	flush ramchunk rank_bug;
+	select id, weight() from rank_bug where match('a') option ranker=expr('1000*bm25a(1,1)');
+	drop table rank_bug;
+</sphinxql>
+</queries>
+
+</test>

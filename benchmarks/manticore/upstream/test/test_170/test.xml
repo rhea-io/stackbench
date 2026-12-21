@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>duplicate documents vs rt insert batches</name>
+
+<skip_indexer/>
+
+<config>
+indexer
+{
+	mem_limit		= 16M
+}
+
+searchd
+{
+	<searchd_settings/>
+}
+
+index rt
+{
+	type			= rt
+	path			= <data_path/>/rt
+
+	rt_attr_uint	= gid
+	rt_field		= body
+	
+	rt_mem_limit	= 8M 
+}
+
+index batchtest
+{
+	type			= rt
+	path			= <data_path/>/rts
+
+	rt_field 		= names
+	rt_field		= namea
+	rt_attr_string  = namea
+	stored_fields   = names
+}
+</config>
+
+<queries>
+<sphinxql>
+	replace into rt (id, gid, body) values ( 1, 10, 'the' ), (2, 20, 'good'), (1, 11, 'a'), (3, 30, 'dog');
+	select * from rt order by id asc;
+	select * from rt where match ('a');
+	select * from rt where match ('the');
+
+	replace into rt (id, gid, body) values ( 1, 10, 'the' ), (1, 11, 'a'), (2, 20, 'good'), (3, 30, 'dog');
+	select * from rt;
+	select * from rt where match ('a');
+	select * from rt where match ('the');
+
+	replace into rt (id, gid, body) values (2, 20, 'good'), (3, 30, 'dog'), ( 1, 10, 'the' ), (1, 11, 'a');
+	select * from rt order by id asc;
+	select * from rt where match ('a');
+	select * from rt where match ('the');
+
+	replace into rt (id, gid, body) values ( 1, 10, 'the' ), (2, 20, 'good'), (1, 11, 'b'), (3, 30, 'dog'), (1, 12, 'a');
+	select * from rt order by id asc;
+	select * from rt where match ('a');
+	select * from rt where match ('the | b');
+
+	replace into rt (id, gid, body) values ( 1, 10, 'the' ), (1, 11, 'b') , (1, 12, 'a'), (2, 20, 'good'), (3, 30, 'dog');
+	select * from rt;
+	select * from rt where match ('a');
+	select * from rt where match ('the | b');
+
+	replace into rt (id, gid, body) values (2, 20, 'good'), (3, 30, 'dog'), ( 1, 10, 'the' ), (1, 11, 'b'), (1, 12, 'a');
+	select * from rt order by id asc;
+	select * from rt where match ('a');
+	select * from rt where match ('the | b');
+
+	replace into rt (id, gid, body) values ( 1, 10, 'the' ), (1, 11, 'a'), (2, 20, 'good'), (3, 30, 'dog'), (2, 21, 'nice'), (2, 22, 'well'), (4, 40, 'as'), (3, 31, 'cat'), (3, 32, 'bird');
+	select * from rt order by id asc;
+	select * from rt where match ('a');
+	select * from rt where match ('the');
+	select * from rt where match ('well');
+	select * from rt where match ('good | nice');
+	select * from rt where match ('bird');
+	select * from rt where match ('dog | cat');
+
+	<!-- regression with stored -->
+	REPLACE INTO batchtest (id, names, namea) VALUES (1, 'name1', 'name1'), (2, 'name2', 'name2'), (1, 'name3', 'name3');
+	describe batchtest;
+	REPLACE INTO batchtest (id, names, namea) VALUES (1, 'name1', 'name1'), (2, 'name2', 'name2'), (1, 'name3', 'name3');
+	SELECT * FROM batchtest order by id asc;
+	SELECT * FROM batchtest WHERE MATCH('name1');
+	SELECT * FROM batchtest WHERE MATCH('name2');
+	SELECT * FROM batchtest WHERE MATCH('name3');
+</sphinxql>
+
+<!-- regression crash at duplicates with empty fields -->
+<sphinxql>
+REPLACE INTO batchtest (id, names, namea) VALUES (11, 'name1', 'name1'), (12, '', ''), (13, 'name3', 'name3'), (12, '', ''), (14, 'name4', 'name4'), (12, '', ''), (15, 'name5', 'name5'), (12, 'name2', 'name2'), (16, 'name6', 'name6'), (17, 'name7', 'name7'), (18, 'name8', 'name8');
+</sphinxql>
+
+<repeat count="20" vars="i" init="20" inc="1">
+	<sphinxql >
+		replace into batchtest (id, names, namea) values (<i/>, 'dummy1', 'dummy1');
+	</sphinxql>
+</repeat>
+
+<sphinxql>
+flush ramchunk batchtest;
+SELECT id FROM batchtest order by id desc limit 5</sphinxql>
+
+</queries>
+</test>

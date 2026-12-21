@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>configless vs stopwords</name>
+<requires>
+	<force-rt/>
+</requires>
+<skip_indexer/>
+
+<config>
+searchd
+{
+	<searchd_Settings/>
+	data_dir = <data_path path="data0"/>
+}
+</config>
+
+<queries><sphinxql>
+
+show tables;
+create table test1 ( title text, tag integer ) stopwords = '<this_test/>/stops.txt';
+insert into test1 values (1,'hello',10);
+insert into test1 values (2,'title',10);
+select * from test1;
+select * from test1 where match('hello');
+drop table test1;
+
+create table test2 ( title text, tag integer ) wordforms = 'wrong.file' wordforms = '<this_test/>/wordforms.txt';
+insert into test2 values (1,'word form',10);
+select * from test2 where match('wordform');
+drop table test2;
+</sphinxql>
+<sphinxql example="configless with exceptions">
+	create table test3 ( title text, tag integer ) exceptions = '<this_test/>/exceptions.txt';
+	call keywords('microsoft windows', 'test3');
+	call keywords('Microsoft Windows', 'test3');
+</sphinxql>
+<sphinxql>
+drop table test3;
+
+create table test4 ( title text, tag integer ) wordforms = '<this_test/>/wordforms.txt';
+drop table test4;
+create table test4 ( title text, tag integer ) wordforms = '<this_test/>/wordforms.txt';
+drop table test4;
+
+create table movies(title text, year_ int) morphology='stem_en' html_strip='1' stopwords='<this_test/>/stops.txt' bigram_index='1';
+show tables;
+create table movies(title text, year_ int) morphology='stem_en' html_strip='1' stopwords='<this_test/>/stops.txt' bigram_index='1';
+show tables;
+
+create table test1 (title text) wordforms = '<this_test/>/wordforms.txt <this_test/>/wordforms2.txt';
+show create table test1 OPTION output_words = 'file';
+create table test2 like test1;
+show create table test2 OPTION output_words = 'file';
+insert into test2 values (1,'word form');
+insert into test2 values (2,'word1 form1');
+select * from test2 where match('wordform');
+select * from test2 where match('wordform1');
+drop table test1;
+drop table test2;
+
+create table test1 (title text) wordforms = '<this_test/>/wordform*.txt';
+show create table test1 OPTION output_words = 'file';
+drop table test1;
+
+create table test1(title text) charset_table='non_cjk #' stopwords='<this_test/>/stops.txt';
+show tables;
+create table test1(title text) charset_table='non_cjk' stopwords='<this_test/>/stops.txt';
+show tables;
+drop table test1;
+
+</sphinxql>
+
+<!-- regression exceptions vs stopwords -->
+<sphinxql>
+create table test4 ( title text, tag integer ) exceptions = '<this_test/>/exc1.txt' stopwords = '<this_test/>/stops1.txt';
+call keywords('a b', 'test4');
+call keywords('a', 'test4');
+drop table test4;
+</sphinxql>
+
+<!-- create table should fail on missed wordforms (exact file without search mask) -->
+<sphinxql>
+create table test2 ( title text, tag integer ) wordforms = '<this_test/>/wrong.file';
+</sphinxql>
+
+<!-- alter table failed on add any external files -->
+<sphinxql>
+create table test_alter ( title text, tag integer );
+
+alter table test_alter exceptions='<this_test/>/exc1.txt';
+alter table test_alter stopwords='<this_test/>/stops1.txt';
+alter table test_alter wordforms='<this_test/>/wordforms2.txt';
+
+SHOW CREATE TABLE test_alter OPTION output_words = 'file';
+SHOW CREATE TABLE test_alter OPTION output_words = 'list';
+drop table test_alter;
+</sphinxql>
+
+</queries>
+
+</test>

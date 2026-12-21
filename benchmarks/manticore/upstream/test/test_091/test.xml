@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Test>
+<Name>RT: aggregate functions</Name>
+<requires>
+	<force-rt/>
+</requires>
+<skip_indexer/>
+<Config>
+searchd
+{
+<Searchd_Settings/>
+	binlog_path			=
+}
+
+index test
+{
+
+	type			= rt
+	path			=<data_path/>/test
+	rt_attr_uint	= idd
+	rt_attr_uint	= grp
+	rt_field		= content
+} 
+</Config>
+
+<queries>
+	<sphinxql>
+	insert into test (id,idd,grp,content) values (1,5,4,'content'),(2,2,4,'you');
+	select * from test;
+	select max(idd) as mx from test group by grp;
+	</sphinxql>
+</queries>
+
+</Test>

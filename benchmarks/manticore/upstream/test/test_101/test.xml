@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Test>
+  <Name>RT: basic transactional syntax</Name>
+<requires>
+	<force-rt/>
+</requires>
+<skip_indexer/>
+<Config>
+searchd
+{
+<Searchd_Settings/>
+	binlog_path			=
+}
+
+index test
+{
+	type			= rt
+	path			=<data_path/>/test
+	rt_attr_uint	= idd
+	rt_field		= content
+}
+
+index test1
+{
+	type			= rt
+	path			=<data_path/>/test1
+	rt_attr_uint	= idd
+	rt_field		= content
+}
+
+index test2
+{
+	type			= rt
+	path			=<data_path/>/test2
+	rt_attr_uint	= idd
+	rt_field		= content
+}
+
+</Config>
+
+<queries>
+<sphinxql>
+	insert into test (id,content) values (1,'content');
+	insert into test1 (id,content) values (1,'content');
+	select * from test;
+	select * from test1;
+	set autocommit=0;
+	insert into test (id,content) values (2,'content');
+	insert into test1 (id,content) values (2,'content');
+	delete from test1 where id=1;
+	delete from test where id=1;
+	set autocommit=1;
+	select * from test;
+	select * from test1;
+	begin;
+	insert into test1 (id,content) values (2,'content');
+	rollback;
+	select * from test1;
+	start transaction;
+	insert into test1 (id,content) values (2,'content');
+	commit;
+	select * from test1;
+	set autocommit=0;
+	insert into test (id,content) values (3,'content');
+	select * from test;
+	set autocommit=1;
+	select * from test;
+	select * from test1;
+	
+	<!-- regression failed insert got passed next time -->
+	insert into test2 values (1, 'test', 11);
+	insert into test2 values (2, 'test of my things going well', 22), (1, 'test', 12);
+	insert into test2 values (3, 'test', 22), (3, 'test', 12), (3, 'test', 23);
+	select id from test2;
+    
+	<!-- regression error from delete\update complex query does not get back from disk chunks -->
+	flush ramchunk test2;
+    delete from test2 where id in ('testnope1', 'testnope2');
+    update test2 set idd=202 where id in ('testnope1', 'testnope2');
+</sphinxql>
+</queries>
+</Test>

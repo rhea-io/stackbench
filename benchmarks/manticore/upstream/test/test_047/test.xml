@@ -1,0 +1,218 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<test>
+<name>id64</name>
+
+<requires>
+<non-rt/>
+<http/>
+</requires>
+
+<config>
+indexer
+{
+	mem_limit = 16M
+}
+
+searchd
+{
+	<searchd_settings/>
+}
+
+source test
+{
+	type = mysql
+	<sql_settings/>
+
+	sql_query = SELECT id, n, text FROM test_table;
+	sql_attr_uint = n
+}
+
+index test
+{
+	source	= test
+	path	= <data_path/>/test
+}
+
+source src_csv1
+{
+	type = csvpipe
+	csvpipe_command = cat <this_test/>/data1.csv
+	csvpipe_field = title
+}
+
+index csv1
+{
+	source = src_csv1
+	path = <data_path/>/csv1
+}
+
+source src_xml1
+{
+	type = xmlpipe2
+	xmlpipe_command = cat <this_test/>/data1.xml
+}
+
+index xml1
+{
+	source = src_xml1
+	path = <data_path/>/xml1
+}
+
+index rt
+{
+	type			= rt
+	rt_field		= body
+	path			= <data_path/>/rt
+}
+
+index rt2
+{
+	type			= rt
+	rt_field		= body
+	path			= <data_path/>/rt2
+}
+</config>
+
+<db_create>
+CREATE TABLE test_table
+(
+	id BIGINT NOT NULL,
+	n INT NOT NULL DEFAULT 42,
+	text VARCHAR(255) NOT NULL
+);
+</db_create>
+
+<db_drop>
+DROP TABLE IF EXISTS test_table;
+</db_drop>
+
+<db_insert>
+INSERT INTO test_table (id, text) VALUES
+	( 50000000000, 'five' ),
+	( 50000000000, 'dup' ),
+	( 50000000001, 'five+1' ),
+	( 60000000000, 'six' ),
+	( 60000000001, 'six+1' ),
+	( 9223372036854775806, 'max -1' ),
+	( 9223372036854775807, 'max' ),
+	( -1, '-1'),
+	( -9223372036854775808, 'min'),
+	( 0, 'zero')
+</db_insert>
+
+<query_attributes>
+	<attr>sel</attr>
+    <attr>@groupby</attr>
+    <attr>@count</attr>
+</query_attributes>
+
+<queries>
+	<query>five</query>
+	<query>max</query>
+
+	<query filter="id" filter_range="50000000000 60000000000"/>
+	<query filter="id" filter_range="70000000000 9223372036854775807"/>
+	<query filter="id" filter_value="9223372036854775807"/>
+
+	<query select="id as sel, *" groupfunc="attr" groupattr="sel" />
+	<query filter="id" filter_value="60000000001" />
+
+<sphinxql>
+	<!-- regression id64 less not work -->
+	<![CDATA[ select * from test where id<60000000002 ]]>;
+	select * from test where id&lt;9223372036854775806;
+	select * from test where id&lt;9223372036854775807;
+	select * from test where id&lt;9223372036854775808;
+
+	select * from test where id not between 60000000000 and 60000000001;
+
+	select * from test where id&lt;0;
+	select * from test where id=0;
+
+	insert into rt values ( 50000000000, 'five' );
+	insert into rt values ( 50000000001, 'five+1' );
+	insert into rt values ( 60000000000, 'six' );
+	insert into rt values ( 60000000001, 'six+1' );
+	insert into rt values ( 9223372036854775806, 'max -1' );
+	insert into rt values ( 9223372036854775807, 'max' );
+	insert into rt values ( 9223372036854775808, 'max +1' );
+	insert into rt values ( -1, '-1');
+	insert into rt values ( -9223372036854775808, 'min');
+	insert into rt values ( 0, 'zero');
+
+	select * from rt order by id asc;
+	select uint64(id) from rt order by id asc;
+	select * from rt where id&lt;0 order by id asc;
+	select * from rt where id&lt;-1 order by id asc;
+
+	flush ramchunk rt;
+
+	select * from rt order by id asc;
+	select uint64(id) from rt order by id asc;
+	select * from rt where id&lt;0 order by id asc;
+	select * from rt where id&lt;-1 order by id asc;
+
+	select * from csv1 order by id asc;
+	select * from xml1 order by id asc;
+</sphinxql>
+</queries>
+
+<httpqueries>
+<query endpoint="json/insert">
+{
+	"table":"rt2",
+	"id":9223372036854775806
+}
+</query>
+
+<query endpoint="json/insert">
+{
+	"table":"rt2",
+	"id":9223372036854775807
+}
+</query>
+
+<!-- id is improperly encoded as string because of php limitations -->
+<query endpoint="json/insert">
+{
+	"table":"rt2",
+	"id":9223372036854775808
+}
+</query>
+
+<query endpoint="json/insert">
+{
+	"table":"rt2",
+	"id":-1
+}
+</query>
+
+<query endpoint="json/insert">
+{
+	"table":"rt2",
+	"id":-9223372036854775808
+}
+</query>
+
+<query endpoint="json/search">
+{
+  "table":"rt2",
+  "query":
+  {
+    "bool":
+    {
+      "must":
+      [
+        { "range": { "id": { "lt": 0 } } }
+      ]
+    }
+  }
+}
+</query>
+
+</httpqueries>
+
+</test>
+
+

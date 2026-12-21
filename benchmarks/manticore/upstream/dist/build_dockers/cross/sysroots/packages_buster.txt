@@ -1,0 +1,12 @@
+# packages for debian buster (10), released 2019
+# file included from in_debian.sh
+
+apt-get install -y \
+    libmariadb-dev-compat \
+    libexpat-dev \
+    libpq-dev \
+    unixodbc-dev \
+    libjemalloc-dev \
+    libssl-dev \
+    libzstd-dev \
+    libcurl4-openssl-dev

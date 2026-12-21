@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+<name>ondisk_attrs for rt indexes</name>
+<requires>
+	<force-rt/>
+</requires>
+<skip_indexer/>
+<config>
+searchd
+{
+	<searchd_settings/>
+}
+
+index rta
+{
+	type 			= rt
+	path                    = <data_path/>/rta
+	rt_field			= text
+	rt_attr_string 		= attrs
+	rt_attr_uint 		= tag
+}
+
+index rtb : rta
+{
+	path                    = <data_path/>/rtb
+	ondisk_attrs		= 1
+}
+
+</config>
+
+<queries><sphinxql>
+
+<!-- rta -->
+INSERT INTO `rta`(id,tag,text,attrs) VALUES ( 1, 102, 'first','ch1first'), ( 2, 102, 'second','ch1second'), ( 3, 103, 'third','ch1third');
+FLUSH RAMCHUNK rta;
+<!-- rtb -->
+INSERT INTO rtb (id,tag,text,attrs) VALUES ( 4, 203, 'forth','ch2forth'), ( 2, 212, 'asecond','ch2second'), ( 3, 213, 'athird','ch2third');
+FLUSH RAMCHUNK rtb;
+
+<!-- control sample -->
+select * from rta;
+select * from rtb;
+
+<!-- updating -->
+update rta set tag=400 where id=1;
+<!-- must fail because of undisk_attrs -->
+update rtb set tag=400 where id=4;
+
+<!-- check sample -->
+select * from rta;
+select * from rtb;
+
+</sphinxql></queries>
+</test>

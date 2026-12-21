@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>rt vs count distinct</name>
+
+<requires>
+	<force-rt/>
+</requires>
+
+<skip_indexer/>
+
+<config>
+searchd
+{
+	<searchd_Settings/>
+	data_dir = <data_path path="data0"/>
+}
+</config>
+
+<queries>
+<sphinxql>
+	create table a1 ( title text, tag integer ) min_infix_len='2';
+	insert into a1 values ( 1, 'a1_tag1', 1 );
+	insert into a1 values ( 2, 'a1_tag1', 1 );
+	insert into a1 values ( 3, 'a1_tag1', 1 );
+	insert into a1 values ( 4, 'a1_tag4', 4 );
+	insert into a1 values ( 5, 'a1_tag5', 5 );
+	insert into a1 values ( 6, 'a1_tag6', 6 );
+
+	create table a2 ( title text, tag integer )  min_infix_len='2';
+	insert into a2 values ( 1,  'a2_tag1', 1 );
+	insert into a2 values ( 10, 'a2_tag1', 1 );
+	insert into a2 values ( 11, 'a2_tag1', 1 );
+	insert into a2 values ( 2,  'a2_tag2', 2 );
+	insert into a2 values ( 3,  'a2_tag3', 3 );
+	insert into a2 values ( 4,  'a2_tag4', 4 );
+	insert into a2 values ( 5,  'a2_tag5', 5 );
+
+	create table a2b ( title text, huge bigint, tag integer, flt float );
+	insert into a2b values ( 1, 'a2b_tag1', 0, 1, 0.0 );
+	insert into a2b values ( 10,'a2b_tag1', 0, 1, 0.0 );
+	insert into a2b values ( 11,'a2b_tag1', 0, 1, 0.0 );
+	insert into a2b values ( 2, 'a2b_tag2', 0, 2, 0.0 );
+	insert into a2b values ( 3, 'a2b_tag3', 0, 3, 0.0 );
+	insert into a2b values ( 4, 'a2b_tag4', 0, 4, 0.0 );
+	insert into a2b values ( 5, 'a2b_tag5', 0, 5, 0.0 );
+
+	select * from a1 order by id asc;
+	select * from a2 order by id asc;
+	select * from a2b order by id asc;
+
+	select *, count(distinct id) from a1 group by tag order by id asc;
+	select *, count(distinct id) from a2 group by tag order by id asc;
+	select *, count(distinct id) from a2b group by tag order by id asc;
+
+	select *, count(distinct id) from a1,a2 group by tag order by id asc;
+
+	<!-- different schemas; results are incorrect (as expected) -->
+	select *, count(distinct id) from a1,a2b group by tag order by id asc;
+
+	create table distr type='distributed' local='a1' local='a2';
+	show create table distr;
+	select *, count(distinct id) from distr group by tag order by id asc;
+
+	<!-- global sorters vs fulltext -->
+	select *, count(distinct id) from a1 where match('*tag*') group by tag order by id asc;
+	select *, count(distinct id) from a2 where match('*tag*') group by tag order by id asc;
+
+	select *, count(distinct id) from a1,a2 where match('*tag*') group by tag order by id asc;
+
+
+	drop table a1;
+	drop table a2;
+	drop table a2b;
+	drop table distr;
+</sphinxql>
+
+<!-- regression crash at global sorters on clean up of data attributes -->
+<sphinxql>
+create table t1 ( title text, tag integer );
+insert into t1 (id, tag, title ) values
+( 90, 1355011, 'a90'),
+( 92, 1355011, 'a92'),
+( 94, 1355011, 'a94'),
+( 96, 1355011, 'a96'),
+( 98, 1355011, 'a98');
+
+create table t2 ( title text, tag integer );
+insert into t2 (id, tag, title ) values
+( 1, 1354935, 'b1' );
+
+FLUSH RAMCHUNK t1;
+FLUSH RAMCHUNK t2;
+
+SELECT *, COUNT(DISTINCT id) from t1, t2 GROUP BY id limit 1 option threads=1, max_matches=1;
+SELECT *, COUNT(DISTINCT id) from t1, t2 GROUP BY id limit 1 option threads=1, max_matches=2;
+SELECT *, COUNT(DISTINCT id) from t1, t2 GROUP BY id limit 2 option threads=1, max_matches=2;
+SELECT *, COUNT(*) from t1, t2 GROUP BY id limit 2 option threads=1, max_matches=2;
+
+drop table t1;
+drop table t2;
+
+<!-- another regression of a crash at global sorters on clean up of data attributes -->
+create table test (dealerdata json, minprice bigint, partgroupid uint, partid bigint);
+</sphinxql>
+
+<repeat count="2000" vars="i" init="4" inc="2" skip="1">
+		<sphinxql skip="1">
+			INSERT INTO test VALUES (0,'{"1":{"MinPrice":<i/>}}',<i/>,<i/>,<i/>)
+		</sphinxql>
+</repeat>
+
+<sphinxql>
+select count(*) from test;
+select if(dealerdata.1.MinPrice is not null, dealerdata.1.MinPrice, minprice), count(distinct partid) from test group by partgroupid order by id asc;
+drop table test;
+</sphinxql>
+
+</queries>
+
+</test>

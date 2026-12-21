@@ -1,0 +1,18 @@
+{
+  "sources": [
+    {
+      "dir": "upstream",
+      "url": "https://github.com/manticoresoftware/manticoresearch/archive/58e88d5ab686be7799bb56dc06ee47ece829c3ff.tar.gz",
+      "rev": "58e88d5ab686be7799bb56dc06ee47ece829c3ff",
+      "fetch": "archive",
+      "hash": "sha256-ZB2V0vwHyTeuMIbTwWZFE7T/5k6gxMXkUuwaakcOTPU="
+    },
+    {
+      "dir": "upstream/mcl",
+      "url": "https://github.com/manticoresoftware/columnar/archive/cb282a2442d2d51349fbea67cda97c2dda37f0bd.tar.gz",
+      "rev": "cb282a2442d2d51349fbea67cda97c2dda37f0bd",
+      "fetch": "archive",
+      "hash": "sha256-sOqmKTd6RXv+xNYkfIHKwa6OQf2I1wEijF8PNAzfaCk="
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>percolate statements ignore cluster name</name>
+<requires>
+	<force-rt/>
+</requires>
+<skip_indexer/>
+
+<config>
+searchd
+{
+	<searchd_settings/>
+}
+
+index pq
+{
+	type = percolate
+	path			= <data_path/>/pq
+	rt_field 		= title
+}
+</config>
+
+<queries><sphinxql>
+INSERT INTO pq (query) VALUES ('me');
+INSERT INTO pq (query) VALUES ('we');
+SELECT * FROM cluster_test:pq;
+CALL PQ ('cluster_test:pq', 'me', 1 as docs, 1 as query, 0 as docs_json);
+DESC cluster_test:pq;
+DESC cluster_test:pq TABLE;
+</sphinxql></queries>
+</test>

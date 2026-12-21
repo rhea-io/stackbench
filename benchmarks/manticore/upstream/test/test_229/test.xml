@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>query cache</name>
+
+<skip_indexer/>
+<config>
+indexer
+{
+	mem_limit		= 16M
+}
+
+searchd
+{
+	<searchd_settings/>
+}
+
+index rt
+{
+	type			= rt
+	path			= <data_path/>/rt
+	rt_field		= title
+	rt_attr_uint	= gid
+}
+</config>
+
+<queries><sphinxql>
+SET GLOBAL qcache_thresh_msec=0;
+SET GLOBAL qcache_max_bytes=16777216;
+TRUNCATE RTINDEX rt;
+INSERT INTO rt (id,gid,title) VALUES (1,111,'test one');
+INSERT INTO rt (id,gid,title) VALUES (2,111,'test two');
+INSERT INTO rt (id,gid,title) VALUES (3,111,'test three');
+SELECT *,WEIGHT() FROM rt WHERE MATCH('test');
+SELECT *,WEIGHT() FROM rt WHERE MATCH('test');
+SELECT *,WEIGHT() FROM rt WHERE MATCH('test');
+SHOW STATUS LIKE 'qcache_thresh%';
+SHOW STATUS LIKE 'qcache_ttl%';
+SHOW STATUS LIKE 'qcache_cached%';
+SHOW STATUS LIKE 'qcache_hits%';
+TRUNCATE RTINDEX rt;
+SET GLOBAL qcache_thresh_msec=1000;
+INSERT INTO rt (id,gid,title) VALUES (1,222,'another generation');
+SELECT *,WEIGHT() FROM rt WHERE MATCH('test');
+SELECT *,WEIGHT() FROM rt WHERE MATCH('test');
+SELECT *,WEIGHT() FROM rt WHERE MATCH('another');
+SELECT *,WEIGHT() FROM rt WHERE MATCH('another');
+SHOW STATUS LIKE 'qcache_thresh%';
+SHOW STATUS LIKE 'qcache_ttl%';
+SHOW STATUS LIKE 'qcache_cached%';
+SHOW STATUS LIKE 'qcache_hits%';
+SELECT *,WEIGHT() FROM rt WHERE MATCH('another') OPTION ranker=expr('-1');
+
+<!-- regression negative value for set global -->
+SET GLOBAL query_log_min_msec=-1;
+SET GLOBAL query_log_min_msec=1;
+SET GLOBAL query_log_min_msec=0;
+</sphinxql></queries>
+
+</test>

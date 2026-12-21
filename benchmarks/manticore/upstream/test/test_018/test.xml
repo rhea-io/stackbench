@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Test>
+  <Name>snippets</Name>
+
+    <skip_indexer/>
+<Config>
+searchd
+{
+    <Searchd_Settings/>
+}
+
+index test_idx
+{
+	type			= template
+    <Dynamic>
+      <Variant>	min_word_len	= 1</Variant>
+      <Variant>	min_word_len	= 3</Variant>
+    </Dynamic>
+    <Dynamic>
+      <Variant>	stopwords		= <test_root/>/stopwords.txt</Variant>
+      <Variant>	</Variant>
+    </Dynamic>
+    <Dynamic>
+      <Variant>	exceptions		= <test_root/>/synonyms.txt </Variant>
+      <Variant>	</Variant>
+    </Dynamic>
+
+	ngram_len		= 1
+	ngram_chars		= U+3000..U+2FA1F
+    charset_table   = 0..9, A..Z->a..z, _, a..z, U+410..U+42F->U+430..U+44F, U+430..U+44F, U+401->U+451, U+451
+}
+</Config>
+
+<Custom_test>
+$docs = array
+(
+	"ab ab ab ab ab ab ab ab ab ab ab MS",
+	"   this,   is .    MS windows....?",
+	"this  ,  is a MS but not Windows",
+	"this is the Microsoft  Windows , ,",
+	"pro\xEF\xAC\x81ts, lost savings" // latin small ligature 'fi', oh my
+);
+
+$words = "MS|Windows";
+
+$opts = array
+(
+	"before_match" => "[B]",
+    "after_match" => "[A]",
+    "chunk_separator" => " ... ",
+    "limit" => 100,
+    "around" => 2
+);
+
+$results = array ();
+$results [] = $opts;
+$res = $client->BuildExcerpts ( $docs, "test_idx", $words, $opts );
+if ( !$res )
+{
+	$results = false;
+	return;
+}
+$results [] = $res;
+
+$opts = array
+(
+	"before_match" => "[B]",
+    "after_match" => "[A]",
+    "chunk_separator" => " ... ",
+    "limit" => 50,
+    "around" => 2
+	);
+
+$results [] = $opts;
+$res = $client->BuildExcerpts ( $docs, "test_idx", $words, $opts );
+if ( !$res )
+{
+	$results = false;
+	return;
+}
+$results [] = $res;
+
+$opts = array
+(
+	"before_match" => "[B]",
+    "after_match" => "[A]",
+    "chunk_separator" => " ... ",
+    "limit" => 30,
+    "around" => 2
+);
+
+$results [] = $opts;
+$res = $client->BuildExcerpts ( $docs, "test_idx", $words, $opts );
+if ( !$res )
+{
+	$results = false;
+	return;
+}
+$results [] = $res;
+
+</Custom_test>
+
+</Test>

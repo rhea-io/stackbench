@@ -1,0 +1,205 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+<name>replication base</name>
+<requires>
+	<replication/>
+	<non-windows/>
+	<force-rt/>
+	<heavy/>
+</requires>
+<skip_indexer/>
+<num_agents>3</num_agents>
+
+<config>
+
+<agent0>
+searchd
+{
+	<searchd_settings/>
+	data_dir = <data_path path="data0"/>
+	server_id = <agent_id/>
+}
+</agent0>
+<agent1>
+searchd
+{
+	<searchd_settings/>
+	data_dir = <data_path path="data1"/>
+	server_id = <agent_id/>
+}
+</agent1>
+<agent2>
+searchd
+{
+	<searchd_settings/>
+	data_dir = <data_path path="data2"/>
+	server_id = <agent_id/>
+}
+</agent2>
+
+</config>
+
+<queries>
+<sphinxql d="0">
+	create table pq1 type='pq';
+	create table pq2 type='pq';
+	create table pq3 type='pq';
+
+<!-- request to node 0 -->
+	create cluster test;
+</sphinxql>
+
+<!-- request to node 1 -->
+<sphinxql d="1" cluster_connect="0">
+	join cluster test '%addr_connect%' as nodes
+</sphinxql>
+
+<!-- request to node 2 -->
+<sphinxql d="2" cluster_connect="0">
+	join cluster test '%addr_connect%' as nodes
+</sphinxql>
+
+<!-- stream to node 0 -->
+<sphinxql d="0">
+	INSERT INTO pq1 (query) VALUES('test 101');
+	INSERT INTO test:pq1 (query) VALUES('test none');
+	INSERT INTO pq1 (query) VALUES('test 102');
+	INSERT INTO pq1 (query) VALUES('test 103');
+	INSERT INTO pq2 (query) VALUES('test 201');
+	SELECT * FROM pq1;
+	ALTER CLUSTER test ADD pq10;
+	ALTER CLUSTER test DROP pq2;
+	ALTER CLUSTER test ADD pq1;
+	ALTER CLUSTER test ADD pq2;
+</sphinxql>
+
+<!-- stream to node 2 -->
+<sphinxql d="2">
+	debug wait test status 2 like 'state' option 'timeout'=30;
+	SHOW TABLES;
+	SELECT * FROM pq1;
+	SELECT * FROM pq2;
+	INSERT INTO test:pq1 (query) VALUES('test 110');
+	INSERT INTO test:pq1 (query) VALUES('test 111');
+	INSERT INTO test:pq2 (query) VALUES('test 210');
+	SELECT * FROM pq1;
+	SELECT * FROM pq2;
+</sphinxql>
+
+<!-- stream to node 1 -->
+<sphinxql d="1">
+	debug wait test status 5 like 'state' option 'timeout'=30;
+	SHOW TABLES;
+	SELECT * FROM pq1;
+	SELECT * FROM pq2;
+</sphinxql>
+
+<!-- stop node 2 -->
+<sphinxql d="2" system="stop-agent"/>
+
+<!-- stream to node 0 -->
+<sphinxql d="0">
+	INSERT INTO test:pq1 (query) VALUES('test 120');
+	INSERT INTO test:pq1 (query) VALUES('test 121');
+	INSERT INTO test:pq2 (query) VALUES('test 222');
+	SHOW TABLES;
+	SELECT * FROM pq1;
+	SELECT * FROM pq2;
+</sphinxql>
+
+<!-- stream to node 1 -->
+<sphinxql d="1">
+	debug wait test status 8 like 'state' option 'timeout'=30;
+	SHOW TABLES;
+	SELECT * FROM pq1;
+	SELECT * FROM pq2;
+</sphinxql>
+
+<!-- start node 2 -->
+<sphinxql d="2" system="start-agent"/>
+<sphinxql d="2">
+	debug wait test like 'state' option 'timeout'=30;
+	SELECT * FROM pq1;
+	SELECT * FROM pq2;
+</sphinxql>
+
+<!-- stream to node 0 -->
+<sphinxql d="0">
+	debug wait test status 8 like 'state' option 'timeout'=30;
+	INSERT INTO test:pq1 (query) VALUES('test 130');
+	DELETE FROM test:pq1 WHERE id=3;
+	INSERT INTO test:pq2 (query) VALUES('test 232');
+</sphinxql>
+
+<!-- stream to node 1 -->
+<sphinxql d="1">
+	debug wait test status 11 like 'state' option 'timeout'=30;
+	SHOW TABLES;
+	SELECT * FROM pq1;
+	SELECT * FROM pq2;
+	TRUNCATE rtindex test:pq2;
+	SELECT * FROM pq2;
+</sphinxql>
+
+<!-- stream to node 2 -->
+<sphinxql d="2">
+	debug wait test status 12 like 'state' option 'timeout'=30;
+	SELECT * FROM pq2;
+	ALTER CLUSTER test DROP pq2;
+	INSERT INTO test:pq2 (query) VALUES('test 240');
+	INSERT INTO pq2 (query) VALUES('test 250');
+</sphinxql>
+<sphinxql d="2" cluster_path="nextc">
+	create cluster nextc '%cluster_path%' as path;
+</sphinxql>
+<sphinxql d="2">
+	ALTER CLUSTER nextc ADD pq2;
+</sphinxql>
+
+<!-- stream to node 0 -->
+<sphinxql d="0" cluster_connect="2" cluster_path="nextc">
+	join cluster nextc '%addr_connect%' as nodes, '%cluster_path%' as path
+</sphinxql>
+<sphinxql d="0">
+	INSERT INTO nextc:pq2 (query) VALUES('test 241');
+	SELECT * FROM pq2;
+</sphinxql>
+
+<!-- stream to node 1 -->
+<!-- index pq2 not in cluster at this node -->
+<sphinxql d="1">
+	debug wait test status 13 like 'state' option 'timeout'=30;
+	SELECT * FROM pq2;
+	INSERT INTO nextc:pq2 (query) VALUES('test 242');
+</sphinxql>
+
+<!-- stream to node 2 -->
+<sphinxql d="2">
+	debug wait test status 13 like 'state' option 'timeout'=30;
+	SELECT * FROM pq2;
+	DELETE cluster nextc;
+</sphinxql>
+
+<!-- regression - cluster recreation use index from previous run -->
+<sphinxql d="2" cluster_path="nextc">
+	create cluster nextc '%cluster_path%' as path;
+</sphinxql>
+<sphinxql d="2">
+	ALTER CLUSTER nextc ADD pq2;
+<!-- regression - remove index from cluster does not free index -->
+	ALTER CLUSTER nextc DROP pq2;
+	ALTER CLUSTER nextc ADD pq2;
+	SELECT * FROM pq2;
+</sphinxql>
+
+<!-- cleanup -->
+<sphinxql d="0">
+	drop table pq1;
+	ALTER CLUSTER test DROP pq1;
+	drop table pq1;
+	drop table pq2;
+	drop table pq3;
+</sphinxql>
+</queries>
+
+</test>

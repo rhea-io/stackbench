@@ -1,0 +1,189 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<test>
+<name>http REST</name>
+
+<requires>
+<http/>
+</requires>
+
+<config>
+indexer
+{
+	mem_limit = 16M
+}
+
+searchd
+{
+	<searchd_settings/>
+}
+
+source test
+{
+	type			= mysql
+	<sql_settings/>
+	sql_query_pre = SET NAMES utf8
+	sql_query		= select * from test_table
+	sql_attr_uint	= gid
+	sql_field_string = title
+	sql_attr_json	= j
+}
+
+index test
+{
+	source			= test
+	path			= <data_path/>/test
+	min_prefix_len	= 3
+}
+
+source test1
+{
+	type			= mysql
+	<sql_settings/>
+	sql_query_pre = SET NAMES utf8
+	sql_query		= select * from test_table1
+	sql_attr_uint	= gid
+}
+
+index test1
+{
+	source			= test1
+	path			= <data_path/>/test1
+    charset_table	= A..Z->a..z, _, a..z
+}
+
+index rt_files
+{
+	type = rt
+	path			= <data_path/>/rt_files
+	docinfo = extern
+	rt_mem_limit = 128M
+	rt_field		= body
+	rt_attr_uint	= idd
+}
+
+</config>
+
+<db_create>
+CREATE TABLE `test_table` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `gid` int(11) NOT NULL,
+  `title` varchar(255) NOT NULL,
+  `j` varchar(8192) NOT NULL,
+  PRIMARY KEY (`id`)
+) CHARACTER SET utf8;
+</db_create>
+<db_drop>DROP TABLE IF EXISTS `test_table`;</db_drop>
+<DB_Insert>SET NAMES utf8</DB_Insert>
+<db_insert>
+INSERT INTO `test_table` VALUES
+(1,1,'test one и я','{"name":"Alice","uid":123}'),
+(2,1,'test two','{"name":"Bob","uid":234,"gid":12}'),
+(3,2,'another doc','{"name":"Charlie","uid":345}'),
+(4,2,'doc number four','{"name":"Damon","uid":456,"gid":23}'),
+(5,3,'numeric fixup','{"12":345, "34":"567"}'),
+(6,3,'numeric fixup contd','{"12":"346", "179":"971"}'),
+(8,3,'stringvector test','{sv:["one","two","three", "четыре"],gid:315}'),
+(9,3,'empty','{}'),
+(10,3,'empty v2',''),
+(11,3,'all the bitnesses','{"t1":123456789,"t2":-123456789,
+	"t3":3123456789,"t4":-3123456789,
+	"t5":9876543210,"t6":-9876543210}'),
+(12,3,'stringvector vs longer strings','{sv:["
+Mary had a little lamb, whose fleece was white as snow.
+another time, the age of wonders"],
+	"gid":316}'),
+(16,4,'unescaping','{nick:"One\nTwo"}'),
+(17,4,'unescaping','{nick:"One\\nTwo"}'),
+(18,4,'unescaping','{nick:"One
+Two"}')
+</db_insert>
+
+<db_create>
+CREATE TABLE `test_table1` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `gid` int(11) NOT NULL,
+  `title` varchar(255) NOT NULL,
+  PRIMARY KEY (`id`)
+) CHARACTER SET utf8;
+</db_create>
+<db_drop>DROP TABLE IF EXISTS `test_table1`;</db_drop>
+<db_insert>
+INSERT INTO `test_table1` VALUES
+(1,1,'test 9'),
+(2,1,'test')
+</db_insert>
+
+<queries>
+<sphinxql>set global threads_ex='8'</sphinxql>
+<query endpoint="sql" method="get">query=select+*+from+test+limit+2</query>
+<query endpoint="sql" method="get">query=select%20%2A+from+test%20where+match('tes%2a')+limit+5</query>
+<query endpoint="sql" method="post">query=select%20%2A+from+test%20order+by+j.uid+asc+limit+5</query>
+
+<!-- expected to fail since non-url encoded -->
+<query endpoint="sql" method="post">query=select id,1+2 as a, packedfactors() from test where match('tes*') option ranker=expr('1')</query>
+<!-- the following won't work since curl 7.78.0. Related curl option is CURLUALLOWSPACE.
+This is to be commented out until there's a way to pass CURLUALLOWSPACE in php binding for curl.
+Related issue https://gitlab.com/manticoresearch/dev/-/issues/3508
+<query endpoint="sql" method="get">query=select id,1+2 as a, packedfactors() from test where match('tes*') option ranker=expr('1')</query>
+-->
+
+<!-- expected to fail, since mode=raw now means only common output -->
+<query endpoint="sql" method="post">mode=raw&amp;query=select id,1+2 as a, packedfactors() from test where match('tes*') option ranker=expr('1')</query>
+<query endpoint="sql" method="post">mode=raw&amp;query=select id,1+2 as a, packedfactors({json=1}) from test where match('tes*') option ranker=expr('1')</query>
+<query endpoint="sql" method="post">mode=raw&amp;query=select * from test order by id asc limit 3;select id,j from test order by id desc limit 10</query>
+
+<!-- expected to success since cli doesn't need + escaping -->
+<query endpoint="cli_json" method="post">select id,1+2 as a, packedfactors() from test where match('tes*') option ranker=expr('1')</query>
+<query endpoint="cli_json" method="post">select id,1+2 as a, packedfactors({json=1}) from test where match('tes*') option ranker=expr('1')</query>
+<query endpoint="cli_json" method="post">select * from test order by id asc limit 3;select id,j from test order by id desc limit 10</query>
+<query endpoint="cli_json" method="post"/>
+
+<!-- expected to success since cli_json doesn't perform url decoding -->
+<query endpoint="cli_json" method="post">select * from test where match ('%2F')</query>
+
+<!-- cli with 'get' method -->
+<query endpoint="cli_json" method="get">select%20id,1%2B2%20as%20a,%20packedfactors()%20from%20test%20where%20match(%27tes*%27)%20option%20ranker=expr(%271%27)</query>
+
+<!-- any statement via mode=raw -->
+<query endpoint="sql" method="post">mode=raw&amp;query=desc test</query>
+<query endpoint="sql" method="post">mode=raw&amp;query=alter table test add column new1 integer</query>
+<query endpoint="sql" method="post">mode=raw&amp;query=desc test</query>
+
+<query endpoint="sql" method="post">mode=raw&amp;query=select avg(id) x from test group by gid order by x desc</query>
+<query endpoint="sql" method="post">query=select%20avg%28id%29%20x%20from%20test%20group%20by%20gid%20order%20by%20x%20desc</query>
+
+<!-- error statement via mode=raw and cli-->
+<query endpoint="cli_json" method="post">desc testt</query>
+<query endpoint="sql" method="post">mode=raw&amp;query=desc testt</query>
+
+<!-- statement with characters in col need to be escaped-->
+<query endpoint="sql" method="post">mode=raw&amp;query=select concat('"', 'a')</query>
+<query endpoint="sql" method="post">raw_response=true&amp;query=select concat('"', 'a')</query>
+
+<query endpoint="sql?mode=raw" method="post">query=select concat('"', 'a')</query>
+<query endpoint="sql?raw_response=true" method="post">query=select concat('"', 'a')</query>
+
+<!-- sql POST without query= -->
+<query endpoint="sql" method="post">select concat('"', 'a')</query>
+<query endpoint="sql?mode=raw" method="post">select concat('"', 'a')</query>
+<query endpoint="sql?raw_response=true" method="post">select concat('"', 'a')</query>
+
+<!-- regression different result for HTTP and SQL search for full text that was folded into empty -->
+<query endpoint="json/search">{"table": "test1", "query": {"match": {"*": "9"}}}</query>
+<query endpoint="json/search">{"table": "test1", "query": {"match": {"*": "test 9"}}}</query>
+
+<sphinxql>
+select * from test1 where match ('9');
+select * from test1 where match ('test 9');
+</sphinxql>
+
+<!-- need only RAM part of the RT table to get consistent files count -->
+<query endpoint="sql?mode=raw" method="post">insert into rt_files (id, idd) values (1, 11)</query>
+<query endpoint="sql?mode=raw" method="post">FLUSH TABLE rt_files</query>
+<!-- regression https://github.com/manticoresoftware/manticoresearch/issues/4307: raw /sql multi-statement with system subtables should not crash -->
+<query endpoint="sql?mode=raw" method="post">select id from rt_files.@files order by id asc; show meta like 'total'</query>
+
+</queries>
+
+</test>

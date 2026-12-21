@@ -1,0 +1,335 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>wordforms vs case folding</name>
+
+<config>
+indexer
+{
+	mem_limit		= 16M
+}
+
+searchd
+{
+	<searchd_settings/>
+}
+
+source srctest
+{
+	type			= mysql
+	<sql_settings/>
+
+	sql_query		= SELECT * FROM test_table
+}
+
+index test
+{
+	source			= srctest
+	path			= <data_path/>/test
+	wordforms		= <test_root/>/wordforms.txt
+}
+
+source src_num
+{
+	type			= mysql
+	<sql_settings/>
+
+	sql_query		= SELECT 1 id, 11 idd, 's01e01 stuff' text UNION SELECT 2 id, 11 idd, 'season 1 episode 1 stuff' text UNION SELECT 3 id, 11 idd, 's02e02' text UNION SELECT 4 id, 11 idd, 's3 e3' text
+	sql_attr_uint = idd
+}
+
+index test_num
+{
+	source			= src_num
+	path			= <data_path/>/test_num
+	wordforms		= <this_test/>/wf_num.txt
+}
+
+source src_multi
+{
+	type			= mysql
+	<sql_settings/>
+
+	sql_query		= SELECT 1 id, 11 idd, 'test me rd' text UNION SELECT 2 id, 11 idd, 'test me red dogs' text UNION SELECT 3 id, 11 idd, 'test me red dog' text
+	sql_attr_uint = idd
+}
+
+index multi1
+{
+	source			= src_multi
+	path			= <data_path/>/multi1
+	wordforms		= <this_test/>/wf_multi.txt
+}
+
+index multi2
+{
+	source			= src_multi
+	path			= <data_path/>/multi2
+	wordforms		= <this_test/>/wf_multi.txt
+	morphology		= stem_en
+	index_exact_words = 1
+}
+
+source src_multi_fm
+{
+	type			= mysql
+	<sql_settings/>
+
+	sql_query		= SELECT 1 id, 11 idd, 'rdogs' text UNION SELECT 2 id, 11 idd, 'red dogs' text UNION SELECT 3 id, 11 idd, 'test me rdogs' text UNION SELECT 4 id, 11 idd, 'test me red dogs' text
+	sql_attr_uint = idd
+}
+
+index multi_fm
+{
+	source			= src_multi_fm
+	path			= <data_path/>/multi_fm
+	wordforms		= <this_test/>/wf_multi.txt
+}
+
+source src_multi22
+{
+	type			= mysql
+	<sql_settings/>
+
+	sql_query		= SELECT 1 id, 11 idd, 'Dummy man utd product' text UNION SELECT 2 id, 11 idd, 'Dummy man united product' text UNION SELECT 3 id, 11 idd, 'Dummy uniman product' text
+	sql_attr_uint = idd
+}
+
+index multi22
+{
+	source			= src_multi22
+	path			= <data_path/>/multi22
+	wordforms		= <this_test/>/wf_multi2.txt
+    dict 			= keywords
+	min_infix_len 	= 2
+	charset_table 	= 0..9, A..Z->a..z, @, a..z	
+	morphology		= stem_en
+	index_exact_words = 1	
+}
+
+source src_multi31
+{
+	type			= mysql
+	<sql_settings/>
+
+	sql_query		= SELECT document_id as id, document_id * 10 as idd, title from test_table31
+	sql_attr_uint = idd
+}
+
+index multi_31
+{
+	source			= src_multi31
+	path			= <data_path/>/multi_31
+	wordforms		= <this_test/>/wf_multi3.txt
+	embedded_limit      = 0
+}
+
+source src_plain_defaults
+{
+	type			= mysql
+	<sql_settings/>
+
+	sql_query		= SELECT 1 id, 0 score, 'running' title UNION SELECT 2 id, 0 score, 'cat' title UNION SELECT 3 id, 0 score, 'run cat' title UNION SELECT 4 id, 100 score, 'alpha' title UNION SELECT 5 id, 1 score, 'alpha alpha alpha' title
+	sql_attr_uint = score
+}
+
+index plain_defaults
+{
+	source			= src_plain_defaults
+	path			= <data_path/>/plain_defaults
+	min_infix_len		= 2
+	morphology		= stem_en
+	index_exact_words	= 1
+	index_field_lengths	= 1
+	boolean_mode		= or
+	ranker			= expr('sum(score)')
+}
+
+index plain_defaults_local_dist
+{
+	type = distributed
+	local = plain_defaults
+}
+
+index plain_defaults_remote_dist
+{
+	type = distributed
+	agent = <my_address/>:plain_defaults
+}
+
+index plain_defaults_const
+{
+	source			= src_plain_defaults
+	path			= <data_path/>/plain_defaults_const
+	min_infix_len		= 2
+	morphology		= stem_en
+	index_exact_words	= 1
+	index_field_lengths	= 1
+	boolean_mode		= and
+	ranker			= expr('1')
+}
+
+</config>
+
+<queries>
+<query index="test">FOLDED</query>
+<query index="test">folded</query>
+<query index="test">shortform</query>
+<query index="test">sOMEwHATmORElONGfORMtHATwOULDoVERFLOWsHORTfORMbUFFER</query>
+<query index="test_num">s01e01</query>
+<query index="test_num">season 1 episode 1</query>
+<query index="test_num">s02e02</query>
+<query index="test_num">season 2 episode 2</query>
+<query index="test_num">season 3 episode 3</query>
+
+<!-- regression wordform with leading number -->
+<!-- meta should match for all queries below-->
+<query index="test_num">test 1</query>
+<query index="test_num">1 test</query>
+<query index="test_num">test one</query>
+
+<sphinxql>
+	SELECT * FROM test_num WHERE MATCH('metallica');
+	SHOW META;
+	SELECT * FROM test_num WHERE MATCH('metallica 2014');
+	SHOW META;
+
+	<!-- regression multi destination wordform vs operators -->
+	set profiling=1;
+	SELECT * FROM multi1 WHERE MATCH('me | rdogs');
+	show plan;
+	show meta;
+	SELECT * FROM multi2 WHERE MATCH('me | rdogs');
+	show plan;
+	show meta;
+	SELECT * FROM multi1 WHERE MATCH('me | dogs');
+	show plan;
+	show meta;
+	SELECT * FROM multi2 WHERE MATCH('me | dogs');
+	show plan;
+	show meta;
+	SELECT * FROM multi1 WHERE MATCH('me | (red dogs)');
+	show plan;
+	show meta;
+	SELECT * FROM multi2 WHERE MATCH('me | (red dogs)');
+	show plan;
+	show meta;
+	SELECT * FROM multi1 WHERE MATCH('meo | (red dog)');
+	show plan;
+	show meta;
+	SELECT * FROM multi2 WHERE MATCH('meo | (red dog)');
+	show plan;
+	show meta;
+	SELECT * FROM multi1 WHERE MATCH('me | =rdogs');
+	show plan;
+	show meta;
+	SELECT * FROM multi2 WHERE MATCH('me | =rdogs');
+	show plan;
+	show meta;
+	SELECT * FROM multi1 WHERE MATCH('me | rdogs$');
+	show plan;
+	show meta;
+	SELECT * FROM multi2 WHERE MATCH('me | rdogs$');
+	show plan;
+	show meta;
+	SELECT * FROM multi1 WHERE MATCH('me | =rdogs$');
+	show plan;
+	show meta;
+	SELECT * FROM multi2 WHERE MATCH('me | =rdogs$');
+	show plan;
+	show meta;
+	SELECT * FROM multi1 WHERE MATCH('test | "me rdogs" ');
+	show plan;
+	show meta;
+	SELECT * FROM multi2 WHERE MATCH('test | "me rdogs" ');
+	show plan;
+	show meta;
+
+	<!-- regression multiforms vs numbers mess -->
+	SELECT * FROM test_num WHERE MATCH('24 mois');
+	SHOW META;
+	SELECT * FROM test_num WHERE MATCH('"foo bar baz"/24 mois');
+	SHOW PLAN;
+	SELECT * FROM test_num WHERE MATCH('foo ~ 24 mois');
+
+	<!-- regression multiforms vs field modifiers -->
+	SELECT * FROM multi_fm WHERE MATCH('^rdogs$');
+	SELECT * FROM multi_fm WHERE MATCH('^red dogs$');
+
+	<!-- regression multiforms vs stemmer -->
+	SELECT * FROM multi22 WHERE MATCH('uniman');
+	show meta;
+	SELECT * FROM multi22 WHERE MATCH('man utd');
+	show meta;
+
+	<!-- checking that (MATCH(...)) is supported (Github#143) and the results don't differ from just MATCH(...) -->
+	SELECT * FROM multi22 WHERE MATCH('man');
+	show meta;
+	SELECT * FROM multi22 WHERE (MATCH('man'));
+	show meta;
+    
+	<!-- user defined dest transform at wordforms -->
+	SELECT *, weight() as w FROM multi_31 WHERE MATCH('oven broil') order by id asc;
+    show meta;
+	SELECT *, weight() as w FROM multi_31 WHERE MATCH('broil') order by id asc;
+    show meta;
+	SELECT *, weight() as w FROM multi_31 WHERE MATCH('bake') order by id asc;
+    show meta;
+
+	<!-- plain/indexer path for stored query defaults and distributed propagation -->
+	SELECT id FROM plain_defaults WHERE MATCH('running cat') ORDER BY id ASC;
+	SELECT id FROM plain_defaults WHERE MATCH('running cat') ORDER BY id ASC OPTION boolean_mode='and';
+	SELECT id FROM plain_defaults WHERE MATCH('*unn*') ORDER BY id ASC;
+	SELECT id, weight() as w FROM plain_defaults WHERE MATCH('alpha') ORDER BY w DESC, id ASC;
+	SELECT id, weight() as w FROM plain_defaults WHERE MATCH('alpha') ORDER BY w DESC, id ASC OPTION ranker=expr('1');
+	SELECT id FROM plain_defaults, plain_defaults_const WHERE MATCH('running cat') ORDER BY id ASC;
+	SELECT id FROM plain_defaults, plain_defaults_const WHERE MATCH('running cat') ORDER BY id ASC OPTION boolean_mode='and';
+	SELECT id, weight() as w FROM plain_defaults, plain_defaults_const WHERE MATCH('alpha') ORDER BY w DESC, id ASC;
+	SELECT id, weight() as w FROM plain_defaults, plain_defaults_const WHERE MATCH('alpha') ORDER BY w DESC, id ASC OPTION ranker=expr('sum(score)');
+	SELECT id FROM plain_defaults_local_dist WHERE MATCH('running cat') ORDER BY id ASC;
+	SELECT id FROM plain_defaults_local_dist WHERE MATCH('running cat') ORDER BY id ASC OPTION boolean_mode='and';
+	SELECT id FROM plain_defaults_remote_dist WHERE MATCH('running cat') ORDER BY id ASC;
+	SELECT id FROM plain_defaults_remote_dist WHERE MATCH('running cat') ORDER BY id ASC OPTION boolean_mode='and';
+	SELECT id, weight() as w FROM plain_defaults_remote_dist WHERE MATCH('alpha') ORDER BY w DESC, id ASC;
+	SELECT id, weight() as w FROM plain_defaults_remote_dist WHERE MATCH('alpha') ORDER BY w DESC, id ASC OPTION ranker=expr('1');
+    
+</sphinxql>
+</queries>
+
+<db_create>
+CREATE TABLE `test_table`
+(
+	`document_id` int(11) NOT NULL default '0',
+	`body` varchar(255) NOT NULL default ''
+)
+</db_create>
+
+<db_drop>
+DROP TABLE IF EXISTS `test_table`
+</db_drop>
+
+<db_insert>
+INSERT INTO `test_table` VALUES
+( 1, 'test FoLdEd' ),
+( 2, 'folded' ),
+( 3, 'shortform' ),
+( 4, 'SomeWhatMoreLongFormThatWouldOverflowShortFormBuffer' )
+</db_insert>
+
+<db_create>
+CREATE TABLE `test_table31`
+(
+	`document_id` int(11) NOT NULL default '0',
+	`title` varchar(255) NOT NULL default ''
+)
+</db_create>
+
+<db_drop>DROP TABLE IF EXISTS `test_table31`</db_drop>
+
+<db_insert>
+INSERT INTO `test_table31` VALUES
+( 1, 'oven broil text' ),
+( 2, 'broil text' ),
+( 3, 'bake text' )
+</db_insert>
+</test>

@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<test>
+<name>distributed json updates</name>
+
+<skip_indexer/>
+
+<requires>
+<http/>
+</requires>
+
+<config>
+searchd
+{
+	<searchd_settings/>
+	binlog_path =
+}
+
+index test_rt
+{
+    type = rt
+    path = <data_path/>/rt
+	rt_field = content
+    rt_attr_uint = tag
+}
+
+index dist
+{
+	type	= distributed
+	agent	= <my_address/>:test_rt
+}
+
+index test_t
+{
+	type = template
+	min_word_len = 2
+}
+
+index dist_t
+{
+	type	= distributed
+	agent	= <my_address/>:test_t
+}
+
+</config>
+
+<httpqueries>
+
+<query endpoint="json/bulk" content="application/x-ndjson">
+{ "insert" : { "table" : "test_rt", "id" : 1, "doc": { "tag" : 1, "content" : "doc one" } } }
+{ "insert" : { "table" : "test_rt", "id" : 2, "doc": { "tag" : 2, "content" : "doc two" } } }
+{ "insert" : { "table" : "test_rt", "id" : 3, "doc": { "tag" : 3, "content" : "doc three" } } }
+{ "insert" : { "table" : "test_rt", "id" : 4, "doc": { "tag" : 4, "content" : "doc four" } } }
+{ "insert" : { "table" : "test_rt", "id" : 5, "doc": { "tag" : 5, "content" : "doc five" } } }
+</query>
+
+<query endpoint="json/search">{ "table": "dist", "query": { "match_all": {} } } }</query>
+
+<query endpoint="json/update">
+{
+	"table":"dist",
+	"id":1,
+	"doc":
+	{
+	    "tag" : 100
+	}
+}
+</query>
+
+<query endpoint="json/search">{ "table": "dist", "query": { "match_all": {} } } }</query>
+
+<query endpoint="json/update">
+{
+	"table":"dist",
+	"doc":
+	{
+	    "tag" : 200
+	},
+	"query": { "match": { "*": "doc" } } }
+}
+</query>
+
+<query endpoint="json/search">{ "table": "dist", "query": { "match_all": {} } } }</query>
+
+<query endpoint="json/delete">
+{
+	"table":"dist",
+	"id":1
+}
+</query>
+
+<query endpoint="json/search">{ "table": "dist", "query": { "match_all": {} } } }</query>
+
+<query endpoint="json/bulk" content="application/x-ndjson">
+{ "delete" : { "table" : "dist", "id" : 2 } }
+{ "delete" : { "table" : "dist", "id" : 3 } }
+{ "delete" : { "table" : "dist", "id" : 4 } }
+</query>
+
+<query endpoint="json/search">{ "table": "dist", "query": { "match_all": {} } } }</query>
+
+<!-- error from the agent for HTTP update and delete -->
+<query endpoint="json/delete">
+{
+	"table":"dist_t",
+	"id":1
+}
+</query>
+
+<query endpoint="json/update">
+{
+	"table":"dist",
+	"doc":
+	{
+	    "missed_attr" : 200
+	}
+}
+</query>
+
+
+</httpqueries>
+
+</test>

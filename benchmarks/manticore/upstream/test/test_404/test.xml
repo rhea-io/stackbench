@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>configless vs distributed</name>
+<requires>
+	<force-rt/>
+</requires>
+<skip_indexer/>
+<num_agents>2</num_agents>
+
+<config>
+<agent0>
+searchd
+{
+	<searchd_settings/>
+	data_dir = <data_path path="data0"/>
+	server_id = <agent_id/>
+}
+</agent0>
+<agent1>
+searchd
+{
+	<searchd_settings/>
+	data_dir = <data_path path="data1"/>
+	server_id = <agent_id/>
+}
+</agent1>
+</config>
+
+<queries>
+
+<sphinxql d="0">create table test1 ( title text, tag uint );
+insert into test1 values (1,'word1',100);
+insert into test1 values (2,'word2',200);
+create table test2 ( title text, tag uint );
+insert into test2 values (3,'word3',300);
+insert into test2 values (4,'word4',400);
+create table distr type='distributed' local='test1' local='test2';
+show create table distr;
+
+show tables;
+desc distr;
+
+select * from distr;
+
+drop table distr;
+
+show tables;
+</sphinxql>
+
+<sphinxql d="1">create table distr type='distributed' agent='<agent0_address/>:test1';
+show create table distr;
+show tables;
+select * from distr;
+drop table distr;
+</sphinxql>
+
+<sphinxql d="0">create table distr type='distributed' local='test1' local='test2';
+drop table test1;
+show tables;
+select * from distr;
+drop table test2;
+
+</sphinxql>
+
+<!-- regression distributed index creates but should returns error -->
+<sphinxql d="0">
+create table test11 ( title text, tag uint );
+create table distr_loc1 type='distributed' local='test_missed' local='test11' agent='<agent0_address/>:test1';
+show tables;
+create table distr_agent1 type='distributed' local='test11' agent='<agent0_address/>wrong_desc';
+show tables;
+create table distr_agent1 type='distributed' agent='<agent0_address/>wrong_desc';
+show tables;
+drop table test11;
+
+</sphinxql></queries>
+
+
+</test>

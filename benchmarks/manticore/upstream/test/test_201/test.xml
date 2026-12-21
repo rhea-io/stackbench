@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+<name>attribute block subindex vs MVA</name>
+
+<requires>
+<variant_match />
+</requires>
+
+<config>
+indexer
+{
+	mem_limit		= 16M
+}
+
+searchd
+{
+	<searchd_settings/>
+}
+
+source src2
+{
+	type			= mysql
+	<sql_settings/>
+	sql_query		= SELECT document_id, text, attr1, mva1 FROM main_table2
+	<dynamic>
+	<variant>sql_attr_multi	= uint mva1 from field mva1</variant>
+	<variant>sql_attr_multi	= bigint mva1 from field mva1</variant>
+	</dynamic>
+	sql_attr_uint	= attr1
+}
+
+index test2
+{
+	source			= src2
+	path			= <data_path/>/test2
+	min_word_len	= 1
+}
+</config>
+
+<queries>
+	<query filter="attr1" filter_value="101"/>
+	<query filter="attr1" filter_value="164"/>
+	<query filter="attr1" filter_value="165"/>
+	<query filter="attr1" filter_value="227"/>
+	<query filter="attr1" filter_value="228"/>
+	<query filter="attr1" filter_value="229"/>
+	<query filter="attr1" filter_value="230"/>
+</queries>
+
+<db_create>
+CREATE TABLE `main_table2` (
+  `document_id` int(11) DEFAULT NULL,
+  `text` varchar(255) NOT NULL,
+  `attr1` int(11) DEFAULT NULL,
+  `mva1` varchar(255) NOT NULL
+);
+</db_create>
+
+<db_drop>
+DROP TABLE IF EXISTS `main_table2`
+</db_drop>
+
+
+<db_insert>
+	<var name="vals"/>
+	<repeat count="144" vars="i j k" init="1 101 1001" inc="1 1 1"><var name="vals" delimiter=",">(<i/>,'test<i/>',<j/>,<k/>)</var></repeat>
+	INSERT INTO main_table2 VALUES <vals/>
+</db_insert>
+
+</test>

@@ -1,0 +1,168 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>RT: kill-list and segments merge</name>
+
+<requires>
+<non-rt/>
+</requires>
+
+<config>
+searchd
+{
+<searchd_settings/>
+	seamless_rotate = 1
+	binlog_path =
+}
+
+index test
+{
+	type	= rt
+	path	= <data_path/>/testrt123
+	rt_mem_limit = 128K
+	rt_attr_uint = group_id
+	rt_field = title
+	rt_field = content
+}
+
+index seg1
+{
+	type	= rt
+	path	= <data_path/>/seg1
+	rt_mem_limit = 32K
+	rt_attr_uint = gid
+	rt_field = body
+}
+
+indexer
+{
+	mem_limit			= 16M
+}
+
+source src_1
+{
+	type			= mysql
+	<sql_settings/>
+	sql_query		= SELECT *, 11 as idd FROM test_table where id &lt;= 100
+	sql_attr_uint	= idd
+}
+
+source src_2
+{
+	type			= mysql
+	<sql_settings/>
+	sql_query		= SELECT *, 11 as idd FROM test_table where id &gt; 100
+	sql_attr_uint	= idd
+}
+
+index i1_crc
+{
+	source			= src_1
+	path			= <data_path/>/i1_crc
+	dict = crc	
+}
+
+index i2_crc
+{
+	source			= src_2
+	path			= <data_path/>/i2_crc
+	dict = crc	
+}
+
+index i1_kw
+{
+	source			= src_1
+	path			= <data_path/>/i1_kw
+	dict = keywords
+}
+
+index i2_kw
+{
+	source			= src_2
+	path			= <data_path/>/i2_kw
+	dict = keywords	
+}
+
+</config>
+
+<db_create>
+CREATE TABLE test_table
+(
+	id INTEGER PRIMARY KEY NOT NULL AUTO_INCREMENT,
+	title varchar(255) NOT NULL
+);
+</db_create>
+
+<db_drop>
+DROP TABLE IF EXISTS test_table;
+</db_drop>
+
+<db_insert>
+	<var name="q">( 1, 'dummy word not another')</var>
+	<repeat count="998" vars="i" inc="1" init="2"><var name="q" delimiter=",">( <i/>, 'dummy word not another')</var></repeat>
+	insert into test_table values <q/>
+</db_insert>
+
+<queries>
+	<!-- merge+rotate and merge of indexes v31 -->
+    <sphinxql system="run-indexer" params="--rotate --merge i1_crc i2_crc"/>
+    <sphinxql system="run-indexer" params="--rotate --merge i1_kw i2_kw" sleep="2"/>
+	<sphinxql>
+		select *, weight() from i1_crc where match(' dummy ') limit 1;show meta;
+		select *, weight() from i1_kw where match(' dummy ') limit 1;show meta;
+	</sphinxql>
+
+
+	<!-- segments merge -->
+	<repeat count="49" vars="i" init="1" inc="1">
+		<sphinxql>
+			REPLACE INTO seg1 ( id, gid, body ) VALUES (<i/>, <i/>, 'text <i/>' );
+			REPLACE INTO seg1 ( id, gid, body ) VALUES (<i/>, <i/>, 'text <i/>' );
+			SELECT count(*) FROM seg1 WHERE MATCH('text');
+		</sphinxql>
+	</repeat>
+
+	<!-- prepare test index with 1016 rows -->
+	<repeat count="19" vars="i" init="1" inc="1">
+		<var name="title"><title/> title<i/></var>
+		<var name="ctx"><ctx/> ctx<i/></var>
+	</repeat>
+
+	<repeat count="449" vars="i gid" init="1 10001" inc="1 1">
+		<sphinxql skip="1">
+			INSERT INTO test ( id, group_id, title, content ) VALUES (<i/>,<gid/>, ' <title/>', ' <ctx/>' );
+		</sphinxql>
+	</repeat>
+	<sphinxql>
+	REPLACE INTO test ( id, group_id, title, content ) VALUES ( 21, 10450, ' <title/>', 'there is gooddy stuff' );
+	</sphinxql>
+	<repeat count="99" vars="i gid" init="451 10451" inc="1 1">
+		<sphinxql skip="1">
+			INSERT INTO test ( id, group_id, title, content ) VALUES (<i/>,<gid/>, ' <title/>', ' <ctx/>' );
+		</sphinxql>
+	</repeat>
+	<sphinxql>
+	REPLACE INTO test ( id, group_id, title, content ) VALUES ( 21, 10550, ' <title/>', 'there is gooddy stuff' );
+	</sphinxql>
+	<repeat count="349" vars="i gid" init="551 10551" inc="1 1">
+		<sphinxql skip="1">
+			INSERT INTO test ( id, group_id, title, content ) VALUES (<i/>,<gid/>, ' <title/>', ' <ctx/>' );
+		</sphinxql>
+	</repeat>
+	<sphinxql>
+	REPLACE INTO test ( id, group_id, title, content ) VALUES ( 21, 10900, ' <title/>', 'there is gooddy stuff' );
+	</sphinxql>
+	<repeat count="119" vars="i gid" init="901 10901" inc="1 1">
+		<sphinxql skip="1">
+			INSERT INTO test ( id, group_id, title, content ) VALUES (<i/>,<gid/>, ' <title/>', ' <ctx/>' );
+		</sphinxql>
+	</repeat>
+
+	<!-- test over index with 1016 rows -->
+	<sphinxql>
+		select count(*) from test;
+		select * from test where id=21;
+		select * from test where match('gooddy');
+	</sphinxql>
+</queries>
+</test>

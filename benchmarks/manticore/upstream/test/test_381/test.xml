@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+<name>replication of transactions</name>
+
+<requires>
+	<replication/>
+	<non-windows/>
+	<force-rt/>
+	<heavy/>
+</requires>
+<skip_indexer/>
+<num_agents>3</num_agents>
+
+<config>
+
+<agent0>
+searchd
+{
+	<searchd_settings/>
+	data_dir = <data_path path="data0"/>
+	server_id = <agent_id/>
+}
+</agent0>
+<agent1>
+searchd
+{
+	<searchd_settings/>
+	data_dir = <data_path path="data1"/>
+	server_id = <agent_id/>
+}
+</agent1>
+<agent2>
+searchd
+{
+	<searchd_settings/>
+	data_dir = <data_path path="data2"/>
+	server_id = <agent_id/>
+}
+</agent2>
+
+</config>
+
+
+<queries>
+
+<sphinxql d="0">
+	<!-- request to node 0 -->
+	create table pq1 type='pq';
+	create table pq2 type='pq';
+	set autocommit=0;
+	insert into pq1 (id,query,tags) values (5, 'test', 't 5'), (6, 'test', 't 6'), (7, 'test', 't 7');
+	commit;
+	insert into pq1 (id,query,tags) values (8, 'test', 't 8'), (9, 'test', 't 9');
+	commit;
+
+	create cluster test;
+	ALTER CLUSTER test ADD pq1;
+	ALTER CLUSTER test ADD pq2;
+</sphinxql>
+
+<!-- request to node 1 -->
+<sphinxql d="1" cluster_connect="0">
+	join cluster test '%addr_connect%' as nodes;
+</sphinxql>
+
+<!-- request to node 2, chain nodes 2>1>0 and update nodes -->
+<sphinxql d="2" cluster_connect="1">
+	join cluster test at '%addr_connect%';
+</sphinxql>
+
+<!-- stream to node 2 -->
+<sphinxql d="2">
+	set autocommit=0;
+	SELECT * FROM test:pq1;
+	insert into test:pq1 (id,query,tags) values (21, 'test', 't 21');
+	insert into test:pq1 (id,query,tags) values (22, 'test', 't 22');
+	commit;
+	insert into test:pq1 (query,tags) values ('test', 't 23');
+	delete from test:pq1 where tags any ( '21' );
+	insert into test:pq1 (query,tags) values ('test', 't 24');
+	delete from test:pq1 where id in (7,6);
+	commit;
+	SELECT * FROM test:pq1;
+</sphinxql>
+
+<!-- stream to node 1 -->
+<sphinxql d="1">
+	set autocommit=0;
+	SELECT * FROM test:pq1;
+	insert into test:pq1 (query,tags) values ('test', 't 11'), ('test', 't 12');
+	delete from test:pq1 where tags any ( '22' );
+	commit;
+	SELECT * FROM test:pq1;
+</sphinxql>
+
+<!-- stream to node 0 -->
+<sphinxql d="0">
+	set autocommit=0;
+	SELECT * FROM test:pq1;
+	insert into test:pq2 (query,tags) values ('test', 't 11'), ('test', 't 12');
+	commit;
+	SELECT * FROM test:pq2;
+</sphinxql>
+
+<!-- stream to node 2 -->
+<sphinxql d="2">
+	SELECT * FROM test:pq2;
+</sphinxql>
+
+<!-- cleanup -->
+<sphinxql d="0">
+	ALTER CLUSTER test DROP pq1;
+	ALTER CLUSTER test DROP pq2;
+	drop table pq1;
+	drop table pq2;
+</sphinxql>
+</queries>
+
+</test>

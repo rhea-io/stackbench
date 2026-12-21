@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+<name>discard uncommitted txns if index altered</name>
+<skip_indexer/>
+
+<config>
+searchd
+{
+	<searchd_settings/>
+	data_dir = <data_path path="data0"/>
+}
+</config>
+
+<queries>
+<sphinxql>
+    create table test (body text indexed) expand_keywords='exact';
+    begin;
+    insert into test (body) values ('bar');
+    alter table test exceptions='';
+    commit;
+    drop table test;
+</sphinxql>
+
+<!-- regression crash of daemon inside the TNX after index gog recreated -->
+<sphinxql>
+    drop table if exists t;
+    create table t;
+    insert into t (id) values (10);
+    begin;
+    delete from t where id = 1;
+    drop table if exists t;
+    create table t;
+    commit;
+    insert into t (id) values (20);
+    select * from t;
+    drop table t;
+</sphinxql>
+</queries>
+
+</test>

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>json vs count distinct</name>
+<skip_indexer/>
+
+<config>
+searchd
+{
+	<searchd_Settings/>
+	data_dir = <data_path path="data0"/>
+}
+</config>
+
+<queries><sphinxql>
+
+create table t(f text, j json);
+insert into t(id,j) values(1,'{"id":6}');
+insert into t(id,j) values(2,'{"id":7}');
+select j.id i, count(distinct i) from t;
+
+flush ramchunk t;
+select j.id i, count(distinct i) from t;
+
+drop table t;
+
+</sphinxql></queries>
+
+</test>

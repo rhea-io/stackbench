@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>rtmerge</name>
+<requires>
+	<force-rt/>
+</requires>
+<skip_indexer/>
+
+<config>
+searchd
+{
+	<searchd_settings/>
+}
+
+common
+{
+	<dynamic>
+		<variant>
+			progressive_merge = 0
+		</variant>
+		<variant>
+			progressive_merge = 1
+		</variant>
+	</dynamic>
+}
+
+index rt
+{
+	type			= rt
+	path			=<data_path/>/rt
+	rt_attr_string	= title
+	rt_field		= text
+}
+
+index rt_mva
+{
+	type = rt
+	path			= <data_path/>/rt_mva
+	docinfo			= extern
+
+	rt_field		= title
+	rt_attr_multi	= mva1
+	rt_attr_uint	= gid
+}
+
+</config>
+
+<queries><sphinxql>
+
+<!-- integrity test 1, should be 123 ver3 -->
+insert into rt ( id, title ) values ( 123, 'ver1' );
+flush ramchunk rt;
+
+delete from rt where id=123;
+insert into rt ( id, title ) values ( 123, 'ver2' );
+flush ramchunk rt;
+
+delete from rt where id=123;
+insert into rt ( id, title ) values ( 123, 'ver3' );
+flush ramchunk rt;
+
+optimize index rt option sync=1;
+select * from rt;
+
+
+<!-- integrity test 2, should be 124 ver2, 125 ver1 -->
+insert into rt ( id, title ) values ( 124, 'ver1' );
+flush ramchunk rt;
+
+delete from rt where id=124;
+insert into rt ( id, title ) values ( 124, 'ver2' );
+flush ramchunk rt;
+
+insert into rt ( id, title ) values ( 125, 'ver1' );
+flush ramchunk rt;
+
+optimize index rt option sync=1;
+select * from rt order by id asc;
+
+
+<!-- integrity test 3, should be 127 ver1 -->
+insert into rt ( id, title ) values ( 126, 'ver1' );
+flush ramchunk rt;
+
+delete from rt where id=126;
+insert into rt ( id, title ) values ( 126, 'ver2' );
+flush ramchunk rt;
+
+delete from rt where id=126;
+insert into rt ( id, title ) values ( 127, 'ver1' );
+flush ramchunk rt;
+
+optimize index rt option sync=1;
+select * from rt order by id asc;
+
+<!-- updated MVA should not crash daemon on optimize -->
+insert into rt_mva ( id, title, gid, mva1 ) values ( 1, 'ver1', 11, (11, 101) );
+insert into rt_mva ( id, title, gid, mva1 ) values ( 2, 'ver2', 12, (12, 102) );
+insert into rt_mva ( id, title, gid, mva1 ) values ( 3, 'ver3', 13, (13, 103) );
+flush ramchunk rt_mva;
+insert into rt_mva ( id, title, gid, mva1 ) values ( 5, 'ver5', 15, (15, 105) );
+insert into rt_mva ( id, title, gid, mva1 ) values ( 6, 'ver6', 16, (16, 106) );
+flush ramchunk rt_mva;
+UPDATE rt_mva SET mva1 = (1012,1002) WHERE id=2;
+UPDATE rt_mva SET mva1 = (1015,1005) WHERE id=5;
+
+optimize index rt_mva option sync=1;
+SELECT * FROM rt_mva order by id asc;
+
+</sphinxql></queries>
+
+</test>

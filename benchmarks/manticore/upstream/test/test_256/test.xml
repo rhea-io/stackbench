@@ -1,0 +1,334 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>CALL SUGGEST</name>
+
+<requires><non-rt/></requires>
+
+<config>
+
+indexer
+{
+	mem_limit = 16M
+}
+
+searchd
+{
+	<searchd_settings/>
+}
+
+source test
+{
+	type = mysql
+	<sql_settings/>
+	sql_query_pre 		= SET NAMES utf8
+	sql_query 			= SELECT id, body, idd FROM test_table
+	sql_attr_uint		= idd
+}
+
+index plain1
+{
+	source			= test
+	path = <data_path/>/plain1
+	dict = keywords
+    charset_table = a..z, _, A..Z->a..z, russian
+	min_infix_len = 3
+}
+
+index rt1
+{
+	type = rt
+	path			= <data_path/>/rt1
+	rt_mem_limit = 128M
+	rt_field		= body
+	rt_attr_uint	= idd
+	dict = keywords
+    charset_table = a..z, _, A..Z->a..z, russian
+	min_infix_len = 3
+	blend_chars = U+0023
+}
+
+source test2
+{
+	type = mysql
+	<sql_settings/>
+	sql_query_pre 		= SET NAMES utf8
+	sql_query 			= SELECT id, body, idd FROM test_table where id in (1,4,6)
+	sql_attr_uint		= idd
+}
+
+index plain2
+{
+	source			= test2
+	path = <data_path/>/plain2
+	dict = keywords
+    charset_table = a..z, _, A..Z->a..z
+	min_infix_len = 3
+	morphology = stem_en
+	index_exact_words = 1
+}
+
+index rt2
+{
+	type = rt
+	path			= <data_path/>/rt2
+	rt_mem_limit = 128M
+	rt_field		= body
+	rt_attr_uint	= idd
+	dict = keywords
+    charset_table = a..z, _, A..Z->a..z
+	min_infix_len = 3
+	morphology = stem_en
+	index_exact_words = 1
+}
+
+index rt3
+{
+	type = rt
+	path			= <data_path/>/rt3
+	rt_mem_limit = 128M
+	rt_field		= body
+	rt_attr_uint	= idd
+	dict = keywords
+    charset_table = a..z, _, A..Z->a..z, russian
+	min_infix_len = 2
+}
+
+
+index dist1
+{
+	type = distributed
+    local = rt1
+	agent = <my_address/>:plain1
+}
+
+index dist31
+{
+	type = distributed
+    local = rt3
+}
+
+index dist32
+{
+	type = distributed
+	agent = <my_address/>:rt3
+}
+
+index dist33
+{
+	type = distributed
+    local = rt3
+	agent = <my_address/>:rt3
+}
+
+
+index rt_phrase
+{
+	type = rt
+	path			= <data_path/>/rt_phrase
+	rt_mem_limit = 128M
+	rt_field		= body
+	rt_attr_uint	= idd
+	dict = keywords
+    charset_table = a..z, _, A..Z->a..z
+	min_infix_len = 2
+}
+
+index dist_phrase
+{
+	type = distributed
+    agent = <my_address/>:rt_phrase
+}
+
+</config>
+
+<db_create>
+CREATE TABLE test_table
+(
+	id INTEGER PRIMARY KEY NOT NULL,
+	idd INTEGER NOT NULL,
+	body VARCHAR(255) NOT NULL
+) CHARACTER SET utf8;
+</db_create>
+<db_drop>DROP TABLE IF EXISTS test_table</db_drop>
+<db_insert>SET NAMES utf8</db_insert>
+<db_insert>INSERT INTO test_table VALUES
+( 1, 11, 'The role of a software tester in an Agile environment goes beyond' ),
+( 2, 12, 'paint coating is to be tested with a wet sponge tester' ),
+( 3, 13, 'technical tester builds tools' ),
+( 4, 14, 'aquia magic rester' ),
+( 5, 15, 'pharma exec arrested for securities fraud' ),
+( 6, 16, 'was arrested for stealing a tester bottle' ),
+( 7, 17, 'star allegedly tells drug tester' ),
+
+( 101, 111, 'С благодарностью к своим' ),
+( 102, 112, 'с благодарностью за все' ),
+( 103, 113, 'его к поощрению благодарностью всех' ),
+( 104, 114, 'письма благодарности героям прошлого' ),
+( 105, 115, 'его благодарность неизвестна' ),
+( 106, 116, 'написать e-mail с благодарностью' )
+
+</db_insert>
+
+
+<queries><sphinxql>
+	INSERT INTO rt1 (id, idd, body) VALUES ( 1, 11, 'The role of a software tester in an Agile environment goes beyond');
+	INSERT INTO rt1 (id, idd, body) VALUES ( 2, 11, 'paint coating is to be tested with a wet sponge tester' );
+	INSERT INTO rt1 (id, idd, body) VALUES ( 3, 11, 'technical tester builds tools' );
+	INSERT INTO rt1 (id, idd, body) VALUES ( 4, 11, 'aquia magic rester' );
+	INSERT INTO rt1 (id, idd, body) VALUES ( 5, 11, 'pharma exec arrested for securities fraud' );
+	INSERT INTO rt1 (id, idd, body) VALUES ( 6, 11, 'was arrested for stealing a tester bottle' );
+	INSERT INTO rt1 (id, idd, body) VALUES ( 7, 11, 'star allegedly tells drug tester' );
+	
+	INSERT INTO rt1 (id, idd, body) VALUES ( 10, 22, 'С благодарностью к своим' );
+	INSERT INTO rt1 (id, idd, body) VALUES ( 11, 22, 'с благодарностью за все' );
+	INSERT INTO rt1 (id, idd, body) VALUES ( 12, 22, 'его к поощрению благодарностью всех' );
+	INSERT INTO rt1 (id, idd, body) VALUES ( 13, 22, 'письма благодарности героям прошлого' );
+	INSERT INTO rt1 (id, idd, body) VALUES ( 14, 22, 'его благодарность неизвестна' );
+	INSERT INTO rt1 (id, idd, body) VALUES ( 15, 22, 'написать e-mail с благодарностью' );
+	
+	
+	CALL SUGGEST ( 'taster', 'plain1');
+	CALL SUGGEST ( 'taster', 'rt1');
+	CALL SUGGEST ( 'благодраность', 'plain1');
+	CALL SUGGEST ( 'благодраность', 'rt1');
+	
+	CALL QSUGGEST ( 'tests passed well because of taster', 'plain1');
+	CALL QSUGGEST ( 'tests passed well because of taster', 'rt1');
+	CALL QSUGGEST ( 'с превеликой благодраностью', 'plain1');
+	CALL QSUGGEST ( 'с превеликой благодраностью', 'rt1');
+
+	<!-- regression suggest on dict with morph and exact_words -->
+	INSERT INTO rt2 (id, idd, body) VALUES ( 1, 11, 'The role of a software tester in an Agile environment goes beyond');
+	INSERT INTO rt2 (id, idd, body) VALUES ( 4, 11, 'aquia magic rester' );
+	INSERT INTO rt2 (id, idd, body) VALUES ( 6, 11, 'was arrested for stealing a tester bottle' );
+	CALL SUGGEST ( 'taster', 'plain2');
+	CALL SUGGEST ( 'taster', 'rt2');
+
+	<!-- regression suggest on dict with morph and exact_words -->
+	INSERT INTO rt1 (id, idd, body) VALUES ( 21, 11, '#test from bunch of tester' );
+	INSERT INTO rt1 (id, idd, body) VALUES ( 22, 11, '#test passed for #taster' );
+	INSERT INTO rt1 (id, idd, body) VALUES ( 23, 11, '#test #tests passes well' );
+	CALL SUGGEST ( '#trest', 'rt1');
+	CALL SUGGEST ( '#trest', 'rt1', 1 as non_char );
+    
+    <!-- regression suggest on short words there trigrams do not work -->
+    insert into rt3 (body) VALUES ('range'), ('range'), ('revenge'), ('ranger'), ('orange'), ('binge'), ('rave'), ('grave'), ('raven'), ('brave'), ('raver'), ('france'), ('randy'), ('ranch');
+    CALL SUGGEST('ravge','rt3');
+    
+    <!-- new qsuggest feature to show full sentence -->
+    CALL QSUGGEST ( 'tests passed well in funce', 'rt3', 1 as sentence, 1 as limit);
+
+    <!-- new suggest\qsuggest for distributed index -->
+    DELETE FROM rt1 WHERE id IN (21,22,23);
+    CALL SUGGEST ( 'taster', 'dist1');
+    CALL SUGGEST ( 'благодраность', 'dist1');
+    CALL QSUGGEST ( 'tests passed well because of taster', 'dist1');
+    CALL QSUGGEST ( 'tests passed well in funce', 'dist31', 1 as sentence, 3 as limit);
+    CALL QSUGGEST ( 'tests passed well in funce', 'dist32', 1 as sentence, 3 as limit);
+    CALL QSUGGEST ( 'tests passed well in funce', 'dist33', 1 as sentence, 3 as limit);
+
+    <!-- suggest min word length 2 -->
+    CALL SUGGEST ( 'ma', 'rt1');
+    
+    <!-- search_mode cases -->
+    INSERT INTO rt_phrase (id, idd, body) VALUES 
+    (100, 1, 'bag with tassel'),
+    (101, 1, 'bag with tassel'),
+    (102, 1, 'bag with tassel'),
+    (103, 1, 'bag with tassel'),
+    (104, 1, 'bag with tassel'),
+    (105, 1, 'bag with tassel'),
+    (106, 1, 'bag with tassel'),
+    (107, 1, 'bag with tassel'),
+    (108, 1, 'bag with tassel'),
+    (109, 1, 'bag with tassel'),
+    (110, 1, 'tassel decoration'),
+    (111, 1, 'beautiful tassel'),
+    (112, 1, 'tassel on bag'),
+    (113, 1, 'tazer device'),
+    (114, 1, 'tazer device'),
+    (115, 1, 'tazer device'),
+    (116, 1, 'bag with tazer'),
+    (117, 1, 'bag with tazer'),
+    (118, 1, 'bag with tazer'),
+    (119, 1, 'use tazer'),
+    (120, 1, 'buy tazer'),
+    (121, 1, 'tazer for sale'),
+    (122, 1, 'electronic tazer'),
+    (123, 1, 'powerful tazer'),
+    (124, 1, 'professional tazer'),
+    (125, 1, 'compact tazer'),
+    (126, 1, 'advanced tazer'),
+    (127, 1, 'modern tazer'),
+    (128, 1, 'safety tazer'),
+    (129, 1, 'portable tazer'),
+    (130, 1, 'rechargeable tazer'),
+    (131, 1, 'heavy duty tazer'),
+    (132, 1, 'commercial tazer'),
+    (133, 1, 'industrial tazer'),
+    (134, 1, 'military tazer'),
+    (135, 1, 'police tazer'),
+    (136, 1, 'security tazer'),
+    (137, 1, 'defense tazer'),
+    (138, 1, 'stun tazer'),
+    (139, 1, 'electric tazer');
+    
+    CALL QSUGGEST ( 'bag with tasel', 'rt_phrase', 2 as limit, 1 as sentence );
+    CALL QSUGGEST ( 'bag with tasel', 'rt_phrase', 2 as limit, 1 as sentence, 'phrase' as search_mode );
+    
+    INSERT INTO rt_phrase (id, idd, body) VALUES
+    (200, 2, 'red car'),
+    (201, 2, 'red car'),
+    (202, 2, 'red car'),
+    (203, 2, 'red car'),
+    (204, 2, 'red car'),
+    (205, 2, 'red car'),
+    (206, 2, 'red car'),
+    (207, 2, 'red car'),
+    (208, 2, 'red card'),
+    (209, 2, 'red card'),
+    (210, 2, 'red card'),
+    (211, 2, 'playing card'),
+    (212, 2, 'credit card'),
+    (213, 2, 'card game'),
+    (214, 2, 'card holder'),
+    (215, 2, 'business card'),
+    (216, 2, 'greeting card'),
+    (217, 2, 'birthday card'),
+    (218, 2, 'sports car'),
+    (219, 2, 'luxury car'),
+    (220, 2, 'electric car'),
+    (221, 2, 'race car');
+    
+    CALL QSUGGEST ( 'red cad', 'rt_phrase', 2 as limit, 1 as sentence );
+    CALL QSUGGEST ( 'red cad', 'rt_phrase', 2 as limit, 1 as sentence, 'phrase' as search_mode );
+
+    <!-- search_mode phrase vs words  -->
+    INSERT INTO rt_phrase (id, idd, body) VALUES
+    (400, 4, 'test the carpet'),
+    (401, 4, 'test the carpet'),
+    (402, 4, 'test the carpet'),
+    (403, 4, 'test red carpet'),
+    (404, 4, 'test red carpet'),
+    (405, 4, 'test new carpet'),
+    (406, 4, 'test new carpet'),
+    (407, 4, 'test old carpet'),
+    (408, 4, 'test your carpet'),
+    (409, 4, 'test my carpet'),
+    (410, 4, 'test carpet'),  
+    (411, 4, 'test car'),  
+    (412, 4, 'test car'),
+    (413, 4, 'test car'),
+    (414, 4, 'test car'),
+    (415, 4, 'test car');
+    
+    CALL QSUGGEST('test carp', 'rt_phrase', 3 as limit, 1 as sentence, 'phrase' as search_mode);
+    CALL QSUGGEST('test carp', 'rt_phrase', 3 as limit, 1 as sentence, 'words' as search_mode);
+
+    CALL QSUGGEST('test carp', 'dist_phrase', 1 as sentence, 'phrase' as search_mode);
+    CALL QSUGGEST('test carp', 'dist_phrase', 1 as sentence, 'words' as search_mode);
+    
+</sphinxql></queries>
+
+</test>

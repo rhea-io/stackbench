@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<test>
+
+<name>long warnings</name>
+<requires>
+	<force-rt/>
+</requires>
+<skip_indexer/>
+
+<config>
+searchd
+{
+	<searchd_settings/>
+	agent_connect_timeout = 10000
+	agent_query_timeout = 10000
+}
+
+index index_with_very_long_name_enough_to_quickly_hit_default_1024_0
+{
+	type			= rt
+	path			= <data_path/>/idx
+	rt_field		= title
+	min_prefix_len = 3
+}
+
+index index_with_very_long_name_enough_to_quickly_hit_default_1024_1
+{
+	type = distributed
+	agent = 127.0.0.1:<my_port />:index_with_very_long_name_enough_to_quickly_hit_default_1024_0
+}
+
+index index_with_very_long_name_enough_to_quickly_hit_default_1024_2
+{
+	type = distributed
+	agent = 127.0.0.1:<my_port />:index_with_very_long_name_enough_to_quickly_hit_default_1024_0
+	agent = 127.0.0.1:<my_port />:index_with_very_long_name_enough_to_quickly_hit_default_1024_1
+}
+
+index index_with_very_long_name_enough_to_quickly_hit_default_1024_3
+{
+	type = distributed
+	agent = 127.0.0.1:<my_port />:index_with_very_long_name_enough_to_quickly_hit_default_1024_0
+	agent = 127.0.0.1:<my_port />:index_with_very_long_name_enough_to_quickly_hit_default_1024_1
+	agent = 127.0.0.1:<my_port />:index_with_very_long_name_enough_to_quickly_hit_default_1024_2
+}
+
+index index_with_very_long_name_enough_to_quickly_hit_default_1024_4
+{
+	type = distributed
+	agent = 127.0.0.1:<my_port />:index_with_very_long_name_enough_to_quickly_hit_default_1024_0
+	agent = 127.0.0.1:<my_port />:index_with_very_long_name_enough_to_quickly_hit_default_1024_1
+	agent = 127.0.0.1:<my_port />:index_with_very_long_name_enough_to_quickly_hit_default_1024_2
+	agent = 127.0.0.1:<my_port />:index_with_very_long_name_enough_to_quickly_hit_default_1024_3
+}
+
+index idx
+{
+	type = distributed
+	agent = 127.0.0.1:<my_port />:index_with_very_long_name_enough_to_quickly_hit_default_1024_0
+	agent = 127.0.0.1:<my_port />:index_with_very_long_name_enough_to_quickly_hit_default_1024_1
+	agent = 127.0.0.1:<my_port />:index_with_very_long_name_enough_to_quickly_hit_default_1024_2
+	agent = 127.0.0.1:<my_port />:index_with_very_long_name_enough_to_quickly_hit_default_1024_3
+	agent = 127.0.0.1:<my_port />:index_with_very_long_name_enough_to_quickly_hit_default_1024_4
+}
+
+</config>
+
+<queries>
+<sphinxql>
+	insert into index_with_very_long_name_enough_to_quickly_hit_default_1024_0 ( id, title ) values ( 1, 'aaaaa' );
+	select * from idx where match('a*');show meta;
+</sphinxql>
+</queries>
+
+
+</test>

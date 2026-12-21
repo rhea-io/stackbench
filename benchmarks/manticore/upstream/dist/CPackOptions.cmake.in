@@ -1,0 +1,10 @@
+execute_process(COMMAND "${CMAKE_COMMAND}"
+        -D CONFIGURED_GIT_COMMIT_ID=@SPH_GIT_COMMIT_ID@
+        -D MANTICORE_SOURCE_DIR=@MANTICORE_SOURCE_DIR@
+        -P @MANTICORE_SOURCE_DIR@/sphinxrevcheck.cmake
+        RESULT_VARIABLE check_failed
+)
+
+if (check_failed)
+    MESSAGE (FATAL_ERROR "Version check failed. Run 'cmake .' in build tree to fix version/hash")
+endif()

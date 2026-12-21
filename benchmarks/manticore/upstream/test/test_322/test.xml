@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>field weights</name>
+
+<config>
+indexer
+{
+	mem_limit		= 16M
+}
+
+searchd
+{
+	<searchd_settings/>
+}
+
+source test1
+{
+	type			= mysql
+	<sql_settings/>
+	sql_query		= select id, gid, title, body, spam from test_table
+	sql_attr_uint	= gid
+	sql_field_string = title
+	sql_field_string = body
+	sql_field_string = spam
+}
+
+index test1
+{
+	source			= test1
+	path			= <data_path/>/test1
+}
+
+source test3
+{
+	type				= mysql
+	<sql_settings/>
+	sql_query			= select id, gid, title from test_table where id=0
+	sql_attr_uint	    = gid
+}
+
+index test3
+{
+	source				= test3
+	path				= <data_path/>/test3
+    index_field_lengths = 1
+}
+</config>
+
+<db_create>
+create table test_table
+(
+	id int not null,
+	gid bigint not null,
+	title varchar(255) not null,
+	body varchar(255) not null,
+	spam varchar(255) not null
+);
+</db_create>
+<db_drop>drop table if exists test_table;</db_drop>
+
+<db_insert>
+insert into test_table values
+( 1, 123, '|sample program', '|program flow direct', '|sample program flow' ),
+( 2, 234, '|one sample program', '|program rev flow', '|one rev flow' ),
+( 3, 345, '|sample two program', '|sub program flow', '|two sub program' ),
+
+( 100, 4294967295, 'unsigned', '', '' )
+</db_insert>
+
+<queries><sphinxql>
+<!-- unsigned int at result set -->
+select id, gid from test1 where gid > 1000;
+
+select id, weight() w, spam, title, body from test1 where match('program flow') order by w desc, id asc option field_weights=(body=2, spam=1);
+select id, weight() w, spam, title, body from test1 where match('program flow') order by w desc, id asc option field_weights=(body=2, spam=10), ranker=proximity_bm25;
+select id, weight() w, spam, title, body from test1 where match('program flow') order by w desc, id asc option field_weights=(body=2, spam=10), ranker=wordcount;
+
+<!-- weights 0 -->
+select id, weight() w, spam, title, body from test1 where match('program flow') order by w desc, id asc option field_weights=(body=2, spam=0), ranker=proximity_bm25;
+select id, weight() w, spam, title, body from test1 where match('program flow') order by w desc, id asc option field_weights=(body=2, spam=0), ranker=wordcount;
+
+<!-- weights negative -->
+select id, weight() w, spam, title, body from test1 where match('program flow') order by w desc, id asc option field_weights=(body=2, spam=-2);
+select id, weight() w, spam, title, body from test1 where match('program flow') order by w desc, id asc option field_weights=(body=2, spam=-10), ranker=proximity_bm25;
+select id, weight() w, spam, title, body from test1 where match('program flow') order by w desc, id asc option field_weights=(body=2, spam=-10), ranker=wordcount;
+
+<!-- crash on empty index -->
+select id from test3 where match('title') option ranker=expr('bm25f(1.2, 0.8, {title=10}) * 1000');
+
+</sphinxql></queries>
+
+</test>

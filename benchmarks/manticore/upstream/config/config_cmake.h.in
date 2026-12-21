@@ -1,0 +1,180 @@
+//
+// Copyright (c) 2017-2026, Manticore Software LTD (https://manticoresearch.com)
+// Copyright (c) 2001-2016, Andrew Aksyonoff
+// Copyright (c) 2008-2016, Sphinx Technologies Inc
+// All rights reserved
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License. You should have
+// received a copy of the GPL license along with this program; if you
+// did not, you can find it at http://www.gnu.org
+//
+
+// configuration generated from config_cmake.h.in template
+
+#pragma once
+
+/* Define to be the name of the compiler. */
+#cmakedefine COMPILER "${COMPILER}"
+
+/* Full name OS */
+#cmakedefine OS_UNAME "${OS_UNAME}"
+
+/* Flags used to configure me */
+#cmakedefine CONFIGURE_FLAGS "${CONFIGURE_FLAGS}"
+
+/* Define to 1 if you have the `backtrace' function. */
+#cmakedefine HAVE_BACKTRACE ${HAVE_BACKTRACE}
+
+/* Define to 1 if you have the `backtrace_symbols' function. */
+#cmakedefine HAVE_BACKTRACE_SYMBOLS ${HAVE_BACKTRACE_SYMBOLS}
+
+/* Define to 1 if you have the `clock_gettime' function. */
+#cmakedefine HAVE_CLOCK_GETTIME ${HAVE_CLOCK_GETTIME}
+
+/* Define to 1 if you have the `dlopen' function. Use header libutil.h to have all variants available */
+#cmakedefine01 HAVE_DLOPEN
+
+/* Define if  you have async 'getaddrinfo_a' */
+#cmakedefine HAVE_GETADDRINFO_A ${HAVE_GETADDRINFO_A}
+
+/* Define if  you have 'getrlimit' */
+#cmakedefine HAVE_GETRLIMIT ${HAVE_GETRLIMIT}
+
+/* Define if  you have 'setrlimit' */
+#cmakedefine HAVE_SETRLIMIT ${HAVE_SETRLIMIT}
+
+/* Define if your system supports the epoll system calls */
+#cmakedefine HAVE_EPOLL ${HAVE_EPOLL}
+
+/* Define if your system supports the kqueue system calls */
+#cmakedefine HAVE_KQUEUE ${HAVE_KQUEUE}
+
+/* Define if your system supports the eventfd system calls */
+#cmakedefine01 HAVE_EVENTFD
+
+/* Define if your system supports flag SO_REUSEPORT */
+#cmakedefine01 HAVE_SO_REUSEPORT
+
+/* Define if your system libc has malloc_trim() */
+#cmakedefine01 HAVE_MALLOC_TRIM
+
+/* Define if your system libc has malloc_stats() */
+#cmakedefine01 HAVE_MALLOC_STATS
+
+/* Define if your system supports flag PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP */
+#cmakedefine01 HAVE_RWLOCK_PREFER_WRITER
+
+/* Define if F_SETLKW is defined in fcntl.h */
+#cmakedefine HAVE_F_SETLKW ${HAVE_F_SETLKW}
+
+/* Define to 1 if you have the `logf' function. */
+#cmakedefine HAVE_LOGF ${HAVE_LOGF}
+
+/* Define to 1 if you have the 'mremap' function */
+#cmakedefine HAVE_MREMAP ${HAVE_MREMAP}
+
+/* Define to 1 if you have the `poll' function. */
+#cmakedefine HAVE_POLL ${HAVE_POLL}
+
+/* Define to 1 if you have the `pread' function. */
+#cmakedefine HAVE_PREAD ${HAVE_PREAD}
+
+/* Define to 1 if you have the `pthread_mutex_timedlock' function. */
+#cmakedefine HAVE_PTHREAD_MUTEX_TIMEDLOCK ${HAVE_PTHREAD_MUTEX_TIMEDLOCK}
+
+/* Define to 1 if you have the `pthread_cond_timedwait' function. */
+#cmakedefine HAVE_PTHREAD_COND_TIMEDWAIT ${HAVE_PTHREAD_COND_TIMEDWAIT}
+
+/* Define to 1 if you have the `pthread_getname_np' function. */
+#cmakedefine HAVE_PTHREAD_GETNAME_NP ${HAVE_PTHREAD_GETNAME_NP}
+
+/* Define to 1 if you have the `pthread_setname_np' function. */
+#cmakedefine HAVE_PTHREAD_SETNAME_NP ${HAVE_PTHREAD_SETNAME_NP}
+
+/* Define to 1 if you have the `pthread_setname_np' function. and it receive only 1 arg (name)*/
+#cmakedefine HAVE_PTHREAD_SETNAME_NP_1ARG ${HAVE_PTHREAD_SETNAME_NP_1ARG}
+
+/* Define to 1 if you have the `strnlen' function. */
+#cmakedefine HAVE_STRNLEN ${HAVE_STRNLEN}
+
+/* Whether we have internal atomic functions */
+#cmakedefine HAVE_SYNC_FETCH ${HAVE_SYNC_FETCH}
+
+/* define if mincore has unsigned 3-rd param */
+#cmakedefine HAVE_UNSIGNED_MINCORE ${HAVE_UNSIGNED_MINCORE}
+
+/* define to use POSIX Syslog for logging */
+#cmakedefine01 USE_SYSLOG
+
+/* little-endian */
+#define USE_LITTLE_ENDIAN (!${USE_BIG_ENDIAN})
+
+/* define to use Alexandresku's loki small obj allocator for movable attrs */
+#cmakedefine01 WITH_SMALLALLOC
+
+/* Disable overriding of c++ memory routines */
+#cmakedefine01 DISABLE_MEMROUTINES
+
+/* whether unaligned RAM access is possible */
+#cmakedefine UNALIGNED_RAM_ACCESS ${UNALIGNED_RAM_ACCESS}
+
+/* name of replication lib - usually libgalera_manticore.so */
+#define GALERA_SONAME "${GALERA_SONAME}"
+
+/* re2 library support */
+#cmakedefine01 WITH_RE2
+
+/* libstemmer support */
+#cmakedefine01 WITH_STEMMER
+
+/* ICU library support: "WITH" - feature available, "DL" - load dynamically, "LIB" - lib to load */
+#cmakedefine01 WITH_ICU
+#cmakedefine01 DL_ICU
+#cmakedefine ICU_LIB "${ICU_LIB}"
+
+/* Whether to use Jieba */
+#cmakedefine01 WITH_JIEBA
+
+/* Whether to use OpenSSL */
+#cmakedefine01 WITH_SSL
+
+/* define to use Zlib */
+#cmakedefine01 WITH_ZLIB
+
+/* define to use Zstd */
+#cmakedefine01 WITH_ZSTD
+#cmakedefine01 DL_ZSTD
+#cmakedefine ZSTD_LIB "${ZSTD_LIB}"
+
+/* define to use libcurl */
+#cmakedefine01 WITH_CURL
+#cmakedefine01 DL_CURL
+#cmakedefine CURL_LIB "${CURL_LIB}"
+
+/* default name of columnar shared library */
+#cmakedefine LIB_MANTICORE_COLUMNAR "${LIB_MANTICORE_COLUMNAR}"
+
+/* default name of secondary index shared library */
+#cmakedefine LIB_MANTICORE_SECONDARY "${LIB_MANTICORE_SECONDARY}"
+
+/* default name of knn search shared library */
+#cmakedefine LIB_MANTICORE_KNN "${LIB_MANTICORE_KNN}"
+
+/* default name of knn embeddings shared library */
+#cmakedefine LIB_MANTICORE_KNN_EMBEDDINGS "${LIB_MANTICORE_KNN_EMBEDDINGS}"
+
+/* define to set custom directory for shared files. Absolute as /usr/local/share/manticore */
+#define FULL_SHARE_DIR "${FULL_SHARE_DIR}"
+
+/* define to set custom directory for shared files */
+#cmakedefine LOCALDATADIR "${LOCALDATADIR}"
+
+/* define to set custom directory for shared files. Absolute as /etc */
+#define SYSCONFDIR "${CMAKE_INSTALL_FULL_SYSCONFDIR}/manticoresearch"
+
+/* hardcoded default plugin dir */
+#define HARDCODED_PLUGIN_DIR "${CMAKE_INSTALL_FULL_LOCALLIBDIR}/manticore"
+
+/* define to set custom executor image version */
+#define BUDDY_EXECUTOR_VERNUM "${EXECUTOR_VERNUM}"

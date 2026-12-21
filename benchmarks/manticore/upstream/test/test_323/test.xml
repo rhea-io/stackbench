@@ -1,0 +1,189 @@
+<?xml version="1.0" encoding="utf-8"?>
+<test>
+
+<name>OR filters</name>
+
+<config>
+indexer
+{
+	mem_limit		= 16M
+}
+
+searchd
+{
+	<searchd_settings/>
+}
+
+source test1
+{
+	type			= mysql
+	<sql_settings/>
+	sql_query		= select id, gid, pid, title from test_table
+	sql_attr_uint	= gid
+	sql_attr_uint	= pid
+	sql_field_string = title
+}
+
+index test1
+{
+	source			= test1
+	path			= <data_path/>/test1
+}
+
+source test21 : test1
+{
+	sql_query		= select id, gid, pid, title from test_table where id &lt; 4
+}
+
+source test22 : test1
+{
+	sql_query		= select id, gid, pid, title from test_table where id &gt; 10
+}
+
+index test21
+{
+	source			= test21
+	path			= <data_path/>/test21
+}
+
+index test22
+{
+	source			= test22
+	path			= <data_path/>/test22
+}
+
+
+index rt
+{
+    type = rt
+    path = <data_path/>/rt
+    dict = keywords
+    rt_field = title
+    rt_attr_string = title
+    rt_attr_uint = gid
+	rt_attr_uint = pid
+}
+
+index dist
+{
+	type = distributed
+	agent = 127.0.0.1:<my_port />:test21
+	agent = 127.0.0.1:<my_port />:test22
+	agent = 127.0.0.1:<my_port />:rt
+}
+
+source facet1
+{
+	type			= mysql
+	<sql_settings/>
+	sql_query		= select id, price, brand_id, title from facet_table
+	sql_attr_uint	= price
+	sql_attr_uint	= brand_id
+}
+
+index facet1
+{
+	source			= facet1
+    path            = <data_path/>/facet1
+}
+
+index rt2
+{
+    type = rt
+    path = <data_path/>/rt1
+    dict = keywords
+    rt_field = title
+    rt_attr_uint = user_id
+	rt_attr_uint = added_at
+    rt_attr_uint = upped_at
+}
+
+</config>
+
+<db_create>
+create table test_table
+(
+	id int not null,
+	gid int not null,
+	pid int not null,
+	title varchar(255) not null
+);
+</db_create>
+<db_drop>drop table if exists test_table;</db_drop>
+
+<db_insert>
+insert into test_table values
+( 1, 11, 101, 'test' ),
+( 2, 12, 202, 'test' ),
+( 3, 13, 303, 'test' ),
+( 11, 21, 1011, 'test' ),
+( 12, 22, 1012, 'test' ),
+( 13, 23, 1013, 'test' )
+</db_insert>
+
+<db_create>
+create table facet_table
+(
+	id int not null,
+	price int not null,
+	brand_id int not null,
+	title varchar(255) not null
+);
+</db_create>
+<db_drop>drop table if exists facet_table</db_drop>
+
+<db_insert>
+insert into facet_table values
+( 1, 5, 1, 'test' ),
+( 2, 12, 2, 'test' ),
+( 3, 103, 13, 'test' ),
+( 11, 109, 101, 'test' ),
+( 12, 122, 109, 'test' ),
+( 13, 123, 113, 'test' )
+</db_insert>
+
+<queries><sphinxql>
+
+INSERT into rt (id, title, gid, pid) VALUES (60, 'test', 70, 1100), (61, 'test', 71, 1101), (62, 'test', 72, 1102), (63, 'test', 73, 1103);
+select * from rt where match('test');
+select * from rt where match('test') and gid &gt; 72 OR pid &lt; 1101;
+delete from rt where id &gt; 62 OR ( gid &lt; 72 AND pid IN (1101, 1102) );
+select * from rt;
+
+select * from test1 where MATCH('test') AND gid &gt; 22 OR gid &lt; 12;
+select * from test1 where ( gid &gt; 12 AND pid &lt; 1012 ) OR id &gt; 10;
+select * from dist where MATCH('test');
+select * from dist where MATCH('test') AND gid &gt; 22 OR gid &lt; 12;
+select * from dist where ( gid &gt; 12 AND pid &lt; 1012 ) OR id &gt; 60;
+
+select * from dist where MATCH('test') AND gid &lt; 12;
+select * from dist where gid &lt; 12 AND MATCH('test');
+select * from dist where gid &gt; 10 AND MATCH('test') AND gid &lt; 12;
+
+<!-- crash at multi query with OR -->
+SELECT * FROM facet1 WHERE (price &gt;= 0 AND price &lt; 10) OR (price &gt;= 100  AND price &lt; 110); SELECT * FROM facet1 WHERE (brand_id &gt;= 0 AND brand_id &lt; 10) OR (brand_id &gt;= 100 AND brand_id &lt; 110);
+
+<!-- wrong filter for match in middle of WHERE and OR filter -->
+INSERT INTO rt2 ( id, title, user_id, added_at, upped_at ) VALUES
+( 1, 'test',  74861 , 1549783145 , 1549783145 ),
+( 2, 'test', 240442 , 1519972227 , 1519972227 ),
+( 3, 'test', 157745 , 1527313708 , 1527313708 ),
+( 4, 'test',  43358 , 1529465614 , 1529465614 ),
+( 5, 'test',  43358 , 1529465707 , 1529465707 ),
+( 6, 'test', 369971 , 1489750393 , 1489750393 ),
+( 7, 'test',  12440 , 1536712012 , 1536712012 ),
+( 8, 'test', 220301 , 1512017353 , 1512017353 );
+
+SELECT * FROM rt2 WHERE (user_id = 203469) AND (match('test')) AND (added_at &lt; 1558324538 or upped_at &lt; 1558324538);
+SELECT * FROM rt2 WHERE (match('test')) AND (added_at &lt; 1558324538 or upped_at &lt; 1558324538) and (user_id = 203469);
+SELECT * FROM rt2 WHERE (user_id = 74861) AND (match('test')) AND (added_at &lt; 1558324538 or upped_at &lt; 1558324538);
+SELECT * FROM rt2 WHERE (match('test')) AND (user_id = 74861) AND (added_at &lt; 1558324538 or upped_at &lt; 1558324538);
+
+<!-- wrong step over filters losing last one -->
+SELECT * FROM facet1 WHERE price=12 OR brand_id=12;SELECT * FROM facet1 WHERE price=12 OR brand_id=12;SELECT * FROM facet1 WHERE price=12 OR brand_id=12;
+SELECT * FROM rt2 WHERE user_id=74861 OR added_at=1519972227;SELECT * FROM rt2 WHERE user_id=74861 OR added_at=1519972227;SELECT * FROM rt2 WHERE user_id=74861 OR added_at=1519972227;
+SELECT * FROM dist WHERE gid=11 OR pid=303;SELECT * FROM dist WHERE gid=11 OR pid=303;SELECT * FROM dist WHERE gid=11 OR pid=303;
+
+</sphinxql></queries>
+
+</test>
