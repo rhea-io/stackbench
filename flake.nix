@@ -343,7 +343,7 @@
 
             # Live test framework (NixOS guest, host tools, self-tests)
             tests = import ./tests {
-              inherit pkgs evalsync stack-executor benchmarks-trace;
+              inherit pkgs libs evalsync stack-executor benchmarks-trace;
               inherit (nixpkgs.lib) nixosSystem;
               xylem = xylem.packages.${system}.default;
               benchmarks = { inherit knot haproxy tensorflow-serving manticore h2o masstree memcached clickhouse spdk; };

@@ -1,11 +1,12 @@
 # Live test framework: the NixOS guest per kernel, Caladan's kernel modules per
 # kernel, the guest agent, the host tools, the plugins (the framework's smoke
-# plugin and tests/benchmarks/<name>) and the self-tests of all of them.
+# plugin and tests/benchmarks/<name>), the self-tests of all of them and the
+# vendored components' upstream reports (tests/upstream, whose fetches are `libs`').
 # `evalsync`, `stack-executor` (its stack tests, e.g. Caladan's worker-TLS probe)
 # `benchmarks` (the flake's benchmark sets), `profileTools` (the framework's
 # flamegraph tools) and `xylem` (the latency measurement tool, a measure-mode
 # load) are what plugins may take beside pkgs.
-{ pkgs, nixosSystem, evalsync, stack-executor, benchmarks, benchmarks-trace ? { }, xylem }:
+{ pkgs, libs, nixosSystem, evalsync, stack-executor, benchmarks, benchmarks-trace ? { }, xylem }:
 let
   inherit (pkgs) lib;
 
@@ -81,9 +82,12 @@ let
     inherit pkgs kernelPackages guests profileTools traceTools provenance;
     plugins = { inherit smoke; } // plugins;
   };
+
+  # Every vendored component's upstream report (tests/upstream).
+  upstream = import ./upstream { inherit pkgs libs; };
 in
 {
-  inherit defaultKernel hostTools bareTools selftest smoke profileTools traceTools provenance;
+  inherit defaultKernel hostTools bareTools selftest smoke profileTools traceTools provenance upstream;
   benchmarks = plugins;
   kernels = lib.mapAttrs (_: kp: kp.kernel.version) kernelPackages;
   agent = guest.agent;
