@@ -27,7 +27,7 @@
     # xylem, the latency measurement tool of the live tests' measure mode, with
     # its own nixpkgs and Rust toolchain; its ntcp input is stackbench's.
     xylem = {
-      url = "github:minhuw/xylem/8a6f884dc72c4aa9c9d92bd7f4e0094c332d6d15";
+      url = "github:minhuw/xylem/733ddbab64294596138e72224a9ef8c518042d9e";
       inputs.ntcp.follows = "ntcp";
     };
   };
@@ -341,11 +341,12 @@
             manticore = import ./benchmarks/manticore { inherit pkgs libs evalsync socket-mux build_type; };
             clickhouse = import ./benchmarks/clickhouse { inherit pkgs libs evalsync socket-mux build_type; };
 
-            # Live test framework (NixOS guest, host tools, self-tests)
+            # Live test framework (NixOS guest, host tools, self-tests); xylem built
+            # for the tree's CPU (libs.native.march: "native" is its packages.default)
             tests = import ./tests {
               inherit pkgs libs evalsync stack-executor benchmarks-trace;
               inherit (nixpkgs.lib) nixosSystem;
-              xylem = xylem.packages.${system}.default;
+              xylem = (xylem.lib.${system}.packagesFor libs.native.march).default;
               benchmarks = { inherit knot haproxy tensorflow-serving manticore h2o masstree memcached clickhouse spdk; };
             };
 
