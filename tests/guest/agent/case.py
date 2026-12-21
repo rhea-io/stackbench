@@ -5,10 +5,11 @@ The host leases two VFs and boots a fresh VM with them at guest PCI 00:03.0
 this phase. It
   1. identifies both VFs by PCI address (driver mlx5_core, vendor, device, the
      MACs the host set) and resolves their interfaces from sysfs;
-  2. moves the client VF into its own network namespace with CLIENT_ADDRESS,
-     gives the server VF SERVER_ADDRESS and checks reachability, records both
-     VFs' offloads (ethtool -k, read-only) and, for the kernel stack with an
-     owner count, pins the server VF's completion IRQs to the owners' CPUs;
+  2. moves the client VF into its own network namespace with CLIENT_ADDRESS
+     and its RX rings at the device's maximum (client_ring()), gives the server
+     VF SERVER_ADDRESS and checks reachability, records both VFs' offloads
+     (ethtool -k, read-only) and, for the kernel stack with an owner count,
+     pins the server VF's completion IRQs to the owners' CPUs;
      for every stack it pins the client VF's completion IRQs one per peer CPU
      and its async IRQ to all of them (both VFs' pins checked again after the
      client phase); a kernel stack's server VF gets RX hardware timestamps of
@@ -101,6 +102,8 @@ PORT_COUNTER = re.compile(r"_phy$|^[rt]x_prio\d+_")
 # The client's TCP counters of loss and drops (nstat's names: /proc/net/snmp Tcp, /proc/net/netstat TcpExt).
 TCP_DROPS = ("TcpExtTCPTimeouts", "TcpExtTCPLossProbes", "TcpRetransSegs", "TcpExtTCPRcvQDrop", "TcpExtTCPOFOQueue",
              "TcpExtTCPBacklogDrop", "TcpExtListenDrops")
+# The RX ring in each of `ethtool -g`'s two sections: the device's maximum and the one set.
+RX_RING = re.compile(r"^Pre-set maximums:\nRX:[ \t]+(\d+)\n(?:.*\n)*?Current hardware settings:\nRX:[ \t]+(\d+)$", re.M)
 ETHTOOL_SECONDS = 30
 INET_TABLES = ("tcp", "tcp6", "udp", "udp6", "raw", "raw6")
 DEVICE_SECONDS = 30
@@ -133,6 +136,13 @@ def ethtool_stats(text):
         require(name and value.isdecimal(), f"ethtool -S: unreadable line {line!r}")
         found[name] = int(value)
     return found
+
+
+def rx_ring(text):
+    """The RX ring `ethtool -g` output `text` shows: (the device's maximum, the one set)."""
+    found = RX_RING.search(text)
+    require(found, f"ethtool -g: no RX ring in {text[:400]!r}")
+    return tuple(map(int, found.groups()))
 
 
 def vf_unread(counters, names):
@@ -514,6 +524,23 @@ class CaseRunner:
         self.record["offloads"] = dict(server=stack_platform.offload_state(self.system, server),
                                        client=state["offloads"])
 
+    def client_ring(self, client, ns):
+        """Set the client VF's RX rings to the device's maximum and read them back: a burst of the server's lost in
+        the load's own NIC is not the stack's result. The VF is still down, so its channels open with them and no
+        queue, IRQ or offload is set anew. The server's rings and a bare-metal site's client port are left alone.
+        mlx5e (kernel 6.12) counts a ring in frames of the MTU, 1024 a queue by default and at most 8192, each in
+        2 KiB of its own at MTU 1500: 16 MiB a queue. It posts all but one of its 128-frame WQEs (striding RQ), so
+        8064 frames (of 1024: 896). At 100 Gb/s to one queue whose CPU does not poll they last 0.39 ms of 512-byte
+        segments (0.04 ms) and 0.99 ms of 1448-byte ones (0.11 ms); a CPU away for longer, or too slow for a longer
+        burst, still drops (client_drops())."""
+        def read():
+            return rx_ring(self.system.call([*ns, "ethtool", "-g", client], "ethtool-ring"))
+        most, default = read()
+        self.system.call([*ns, "ethtool", "-G", client, "rx", str(most)], "ethtool-ring-set")
+        _, now = read()
+        require(now == most, f"client VF {client}: its RX ring is {now} after ethtool -G rx {most}")
+        self.record["client_ring"] = dict(queues=CLIENT_QUEUES, rx=now, rx_max=most, rx_default=default)
+
     def network(self, vfs):
         if self.site is not None:
             return self.bare_network(vfs)
@@ -531,6 +558,7 @@ class CaseRunner:
         call(["ip", "link", "set", client, "netns", CLIENT_NAMESPACE], "ip-link")
         call([*ns, "sysctl", "-w", f"net.ipv6.conf.{client}.disable_ipv6=1"], "sysctl")
         call([*ns, "ethtool", "-L", client, "combined", str(CLIENT_QUEUES)], "ethtool-queues")
+        self.client_ring(client, ns)
         stack_platform.offloads_off(self.system, client, CLIENT_OFFLOADS, prefix=ns)
         call(["ip", "-n", CLIENT_NAMESPACE, "addr", "add", f"{self.net['client']}/{self.net['prefix']}", "dev", client],
              "ip-addr")

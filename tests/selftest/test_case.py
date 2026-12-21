@@ -14,7 +14,7 @@ import unittest
 from unittest import mock
 
 from selftest.support import (CLIENT_IRQS, GUEST_KERNEL_BUFFERS, NTCP_INPUT, NTCP_MUX, NTCP_REV,
-                              SERVER_IRQS, TESTS, FakeGuest, case_spec, guest_root, interrupts, mlx5_lines)
+                              SERVER_IRQS, TESTS, FakeGuest, case_spec, guest_root, interrupts, mlx5_lines, mlx5_ring)
 
 import case
 import plugin
@@ -165,6 +165,73 @@ class ServeTest(CaseTestBase):
         self.assertIn("exited (3) before it was ready", record["error"])
         self.assertIn("bad config", record["error"])
         self.assertTrue(record["cleanup"]["passed"])
+
+
+class ClientRingTest(CaseTestBase):
+    NS = ["ip", "netns", "exec", case.CLIENT_NAMESPACE]
+
+    def test_every_case_sets_the_client_vfs_rx_rings_to_its_maximum_before_it_is_up(self):
+        self.hugepages("iip")
+        for stack, server in (("linux", LISTENER), ("iip", NO_SOCKET)):
+            with self.subTest(stack=stack):
+                self.out = self.tmp / f"out-{stack}"
+                record = self.run_case(case_spec(stack, 2), FakePlugin(server))
+                self.assertTrue(record["passed"], record)
+                self.assertEqual(record["client_ring"], dict(queues=case.CLIENT_QUEUES, rx=8192, rx_max=8192,
+                                                             rx_default=1024))
+                calls = self.system.calls
+                show = [*self.NS, "ethtool", "-g", "enp0s4"]
+                first = calls.index([*self.NS, "ethtool", "-L", "enp0s4", "combined", str(case.CLIENT_QUEUES)])
+                self.assertEqual(calls[first + 1:first + 4],
+                                 [show, [*self.NS, "ethtool", "-G", "enp0s4", "rx", "8192"], show])
+                self.assertGreater(calls.index(["ip", "-n", case.CLIENT_NAMESPACE, "link", "set", "enp0s4", "up"]),
+                                   first + 3)
+                # the server VF's ring is neither read nor set
+                self.assertFalse([c for c in calls if "enp0s3" in c and {"-g", "-G"} & set(c)])
+
+    def test_the_maximum_is_the_devices(self):
+        record = self.run_case(case_spec("linux", 1), FakePlugin(), self.guest(ring=(4096, 512)))
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(record["client_ring"], dict(queues=case.CLIENT_QUEUES, rx=4096, rx_max=4096, rx_default=512))
+        self.assertIn([*self.NS, "ethtool", "-G", "enp0s4", "rx", "4096"], self.system.calls)
+
+    def test_a_ring_not_set_fails_the_case_before_its_server_starts(self):
+        class Ignoring(FakeGuest):
+            def call(self, argv, *args, **kwargs):
+                return "" if "-G" in argv else super().call(argv, *args, **kwargs)
+
+        (self.out / "guest/logs").mkdir(parents=True)
+        for name, system, why in (
+                ("ignored", Ignoring(self.root, self.out / "guest/logs"),
+                 "client VF enp0s4: its RX ring is 1024 after ethtool -G rx 8192"),
+                ("refused", self.guest(fail={"ethtool -G": "netlink error: Cannot allocate memory"}),
+                 "netlink error: Cannot allocate memory"),
+                ("unreadable", self.guest(fail={"ethtool -g": "netlink error: Operation not supported"}),
+                 "netlink error: Operation not supported")):
+            with self.subTest(name):
+                fake = FakePlugin()
+                record = self.run_case(case_spec("linux", 1), fake, system)
+                self.assertFalse(record["passed"])
+                self.assertIn(why, record["error"])
+                self.assertNotIn("server", fake.events)
+                self.assertNotIn("client_ring", record)
+                self.assertTrue(record["cleanup"]["passed"], record["cleanup"])
+
+    def test_a_bare_metal_sites_ports_keep_their_rings(self):
+        # network() leaves a site to bare_network(): this runner has no client_ring() to call
+        runner = SimpleNamespace(site={}, bare_network=lambda ports: ("bare", ports))
+        self.assertEqual(case.CaseRunner.network(runner, {}), ("bare", {}))
+
+    def test_the_rx_ring_as_ethtool_prints_it(self):
+        self.assertEqual(case.rx_ring(mlx5_ring(8192, 1024)), (8192, 1024))
+        # the mini and jumbo rings of a NIC that has them are not the RX ring
+        self.assertEqual(case.rx_ring("Ring parameters for eth0:\nPre-set maximums:\nRX:\t\t\t2047\nRX Mini:\t\tn/a\n"
+                                      "RX Jumbo:\t\t1023\nTX:\t\t\t511\nCurrent hardware settings:\nRX:\t\t\t200\n"
+                                      "RX Mini:\t\tn/a\nRX Jumbo:\t\t100\nTX:\t\t\t511\n"), (2047, 200))
+        for text in ("", mlx5_ring("n/a", 1024), mlx5_ring(8192, "n/a"),
+                     mlx5_ring(8192, 1024).partition("Current")[0]):
+            with self.subTest(text=text), self.assertRaisesRegex(case.Failure, "ethtool -g: no RX ring in"):
+                case.rx_ring(text)
 
 
 class ClientDropsTest(CaseTestBase):

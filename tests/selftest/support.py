@@ -138,6 +138,15 @@ def mlx5_vf_stats(frames):
                 rx0_buff_alloc_err=0, rx_packets_phy=0, rx_crc_errors_phy=0, rx_discards_phy=0, rx_prio0_discards=0)
 
 
+def mlx5_ring(most, rx):
+    """`ethtool -g` (6.14) of an mlx5 VF whose RX ring is `rx` of at most `most`."""
+    absent = "RX Mini:\t\tn/a\nRX Jumbo:\t\tn/a\n"
+    return (f"Ring parameters for enp0s4:\nPre-set maximums:\nRX:\t\t\t{most}\n{absent}TX:\t\t\t8192\n"
+            f"TX push buff len:\tn/a\nCurrent hardware settings:\nRX:\t\t\t{rx}\n{absent}TX:\t\t\t1024\n"
+            "RX Buf Len:\t\tn/a\nCQE Size:\t\tn/a\nTX Push:\t\toff\nRX Push:\t\toff\nTX push buff len:\tn/a\n"
+            "TCP data split:\t\toff\n")
+
+
 def interrupts(pci, async_irq, completions, other=()):
     """A /proc/interrupts of two CPUs with <pci>'s mlx5 async and completion IRQs and <other> lines."""
     lines = ["           CPU0       CPU1", *mlx5_lines(pci, async_irq, completions)]
@@ -220,9 +229,11 @@ class FakeGuest(guest_case.System):
     (namespaces and CPU pinning are left out), so their sockets and threads are sampled from the real
     /proc, the kernel's files (/proc/stat, /proc/schedstat, /proc/interrupts) from the guest `root`;
     the observer's ss (observe.SS) prints `ss` instead; `ethtool -S` lists mlx5_vf_stats() and what `ethtool`
-    gives its read (0, 1, ...): {counter: value, None to list it not}."""
+    gives its read (0, 1, ...): {counter: value, None to list it not}; the client VF's RX ring is `ring` (its
+    maximum, its default) until `ethtool -G` sets it."""
 
-    def __init__(self, root, logs, fail=None, offloads_on=(), counters_step=1000, addresses=None, ss="", ethtool=None):
+    def __init__(self, root, logs, fail=None, offloads_on=(), counters_step=1000, addresses=None, ss="", ethtool=None,
+                 ring=(8192, 1024)):
         commands = guest_process.Commands(logs, time.monotonic() + 300)
         mounted = set()
         super().__init__(commands, root=root, caladan=None, is_mount=lambda p: Path(p) in mounted)
@@ -231,6 +242,7 @@ class FakeGuest(guest_case.System):
         self.counters_step, self.addresses = counters_step, addresses or {}
         self.calls, self.counter, self.ss = [], 0, ss
         self.ethtool, self.ethtool_reads = ethtool or (lambda read: {}), 0
+        self.ring_max, self.ring = ring
 
     def call(self, argv, name="command", seconds=30, check=True):
         argv = [str(a) for a in argv]
@@ -252,6 +264,10 @@ class FakeGuest(guest_case.System):
             from stacks.platform import OFFLOAD_FEATURES
             return "".join(f"{feature}: {'on' if key in self.offloads_on else 'off'}\n"
                            for key, feature in OFFLOAD_FEATURES.items())
+        elif "ethtool" in argv and "-g" in argv:
+            return mlx5_ring(self.ring_max, self.ring)
+        elif "ethtool" in argv and "-G" in argv:
+            self.ring = int(argv[argv.index("rx") + 1])
         elif "ethtool" in argv and "-S" in argv:
             counters = dict(mlx5_vf_stats(self.counter), **self.ethtool(self.ethtool_reads))
             self.ethtool_reads += 1
@@ -314,7 +330,8 @@ def perf_script(samples):
 
 
 __all__ = ["AGENT", "CLIENT_IRQS", "Failure", "FakeCommands", "FakeGuest", "FakeProc", "SERVER_IRQS", "TESTS",
-           "case_spec", "guest_root", "interrupts", "mlx5_lines", "mlx5_vf_stats", "perf_script", "spec", "store"]
+           "case_spec", "guest_root", "interrupts", "mlx5_lines", "mlx5_ring", "mlx5_vf_stats", "perf_script", "spec",
+           "store"]
 
 
 # ---------------------------------------------------------------------------
