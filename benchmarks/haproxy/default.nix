@@ -4,10 +4,17 @@
 let
   lib = pkgs.lib;
   # HAProxy's Makefile: OPT_CFLAGS (-O2) and ARCH_FLAGS (-g) are the build type's.
+  makefileFlags = "HAProxy's Makefile with OPT_CFLAGS=${libs.buildType.opt build_type} ARCH_FLAGS=${lib.optionalString (libs.buildType.debug build_type) "-g"}";
   record = libs.buildType.follows {
     checked = true;
     inherit build_type;
-    source = "HAProxy's Makefile with OPT_CFLAGS=${libs.buildType.opt build_type} ARCH_FLAGS=${lib.optionalString (libs.buildType.debug build_type) "-g"}, CMAKE_BUILD_TYPE=${build_type} for the link";
+    source = "${makefileFlags}, CMAKE_BUILD_TYPE=${build_type} for the link";
+  };
+  # Stock links with its Makefile; its compile commands (bear) are checked.
+  stockRecord = libs.buildType.follows {
+    checked = true;
+    inherit build_type;
+    source = "${makefileFlags}, linked by the Makefile (stock)";
   };
   # The objects' flags, as `make opts` prints them, against the record.
   checkCopts = ''
@@ -68,21 +75,32 @@ let
 
       patches = [ ];
 
+      nativeBuildInputs = [ pkgs.bear ];
       inherit makeFlags;
       buildFlags = [ "haproxy" ];
+      # The default build phase's make, its compile commands recorded and
+      # checked against the record.
+      buildPhase = ''
+        runHook preBuild
+        local flagsArray=(-j$NIX_BUILD_CORES SHELL="$SHELL")
+        concatTo flagsArray makeFlags makeFlagsArray buildFlags buildFlagsArray
+        bear --output compile_commands.json -- make "''${flagsArray[@]}"
+        ${libs.buildType.check { record = stockRecord; }}
+        runHook postBuild
+      '';
       installTargets = [ "install-bin" ];
       installFlags = [ "SBINDIR=${placeholder "out"}/bin" ];
       enableParallelBuilding = true;
 
       postInstall = licensePostInstall;
-      dontStrip = record.debug;
+      dontStrip = stockRecord.debug;
 
       passthru = {
         inherit source;
         backend = "stock";
         stackbenchBackend = "stock";
-        stackbenchBuild = record;
-        stackbenchVariantBuild = libs.buildType.variant { inherit build_type; layers.app = record; };
+        stackbenchBuild = stockRecord;
+        stackbenchVariantBuild = libs.buildType.variant { inherit build_type; layers.app = stockRecord; };
       };
       meta = meta // { description = "Upstream HAProxy on Linux kernel sockets (benchmark baseline)"; };
     };
