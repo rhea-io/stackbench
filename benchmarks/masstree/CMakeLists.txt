@@ -20,6 +20,17 @@ find_package(SocketMux REQUIRED)
 
 find_package(evalsync CONFIG REQUIRED)
 
+# cmake-config.h.in fixes configure.ac's detections to the values they have here.
+if (NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux"
+         AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"
+         AND CMAKE_SIZEOF_VOID_P EQUAL 8
+         AND CMAKE_CXX_BYTE_ORDER STREQUAL "LITTLE_ENDIAN"
+         AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$"))
+    message(FATAL_ERROR "cmake-config.h.in holds for x86-64 Linux (LP64, little-endian) with GCC or Clang, "
+        "not ${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR} (void* ${CMAKE_SIZEOF_VOID_P} bytes, "
+        "${CMAKE_CXX_BYTE_ORDER}) with ${CMAKE_CXX_COMPILER_ID}")
+endif()
+
 configure_file(cmake-config.h.in config.h)
 
 set_source_files_properties(clp.c PROPERTIES LANGUAGE CXX)
@@ -98,15 +109,6 @@ if (NOT SANITIZER STREQUAL "")
     )
     message(STATUS "Sanitizer enabled: ${SANITIZER}")
 endif()
-
-include(CheckIncludeFile)
-check_include_file(sys/epoll.h HAVE_SYS_EPOLL_H)
-
-message(${HAVE_SYS_EPOLL_H})
-
-target_compile_definitions(mtd PRIVATE
-    HAVE_SYS_EPOLL_H=${HAVE_SYS_EPOLL_H}
-)
 
 target_link_libraries(mtd PRIVATE
     socket_mux
