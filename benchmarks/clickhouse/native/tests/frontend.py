@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Run the generated accept loop with controlled timeout/stop interleavings."""
-import ast
+"""Run the patched accept loop with controlled timeout/stop interleavings."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -9,11 +8,8 @@ import tempfile
 
 benchmark = Path(__file__).resolve().parents[2]
 upstream = Path(sys.argv[1]).resolve()
-patcher = benchmark / 'apply-native.py'
-tree = ast.parse(patcher.read_text())
-names = {node.args[0].value for node in ast.walk(tree)
-         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-         and node.func.id == 'replace' and isinstance(node.args[0], ast.Constant)}
+patch = benchmark / 'patches/01-native-frontend.patch'
+names = {line[len('+++ b/'):] for line in patch.read_text().splitlines() if line.startswith('+++ b/')}
 with tempfile.TemporaryDirectory(prefix='clickhouse-frontend-') as temp:
     root = Path(temp)
     source = root/'source'
@@ -21,7 +17,7 @@ with tempfile.TemporaryDirectory(prefix='clickhouse-frontend-') as temp:
         destination = source/name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(upstream/name, destination)
-    subprocess.run([sys.executable, str(patcher), str(source), str(benchmark/'native')], check=True, timeout=10)
+    subprocess.run(['patch', '--batch', '--fuzz=0', '-p1', '-d', str(source), '-i', str(patch)], check=True, timeout=10)
     generated = (source/'src/Server/TCPServer.cpp').read_text()
     method = generated[generated.index('void TCPServer::run()'):generated.rindex('\n}')]
     header = (source/'src/Server/TCPServer.h').read_text()
@@ -97,4 +93,4 @@ int main(){
     (root/'test.cpp').write_text(prefix+method+stop+suffix)
     subprocess.run(['c++', '-std=c++20', '-Wall', '-Wextra', '-Werror', str(root/'test.cpp'), '-o', str(root/'test')], check=True, timeout=30)
     subprocess.run([str(root/'test')], check=True, timeout=5)
-print('PASS generated frontend: idle retries, accepted-stop race, cancellation, fatal-poller shutdown')
+print('PASS patched frontend: idle retries, accepted-stop race, cancellation, fatal-poller shutdown')

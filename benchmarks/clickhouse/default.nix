@@ -258,12 +258,19 @@ let
         cd "$sourceRoot"
         runHook postUnpack
       '';
+      # The frontend's changes to upstream files, in order: the native TCP frontend (query and
+      # storage code intact) and the stackbench-native subdirectory; the native application
+      # thread's MainThreadStatus lifetime; a caller's signal stack preserved across thread status
+      # teardown. A backend relinks the frontend's patched workspace, so it applies none.
+      patches = lib.optionals applyFrontend [
+        ./patches/01-native-frontend.patch
+        ./patches/02-threadstatus.patch
+        ./patches/03-signal-stack.patch
+      ];
       postPatch = lib.optionalString applyFrontend
         (''
-          python3 ${nativeSource}/apply-native.py "$sourceRoot" ${nativeSource}/native
-          python3 ${nativeSource}/apply-threadstatus.py "$sourceRoot"
-          python3 ${nativeSource}/apply-signal-stack.py "$sourceRoot"
-          printf '\nadd_subdirectory(stackbench-native)\n' >> "$sourceRoot/CMakeLists.txt"
+          cp --no-preserve=mode ${nativeSource}/native/NativeSocket.{h,cpp} "$sourceRoot/src/Server/"
+          cp --no-preserve=mode ${nativeSource}/native/owner.h "$sourceRoot/src/Server/native_owner.h"
         '' + lib.optionalString (!release) ''
           # The link keeps the debug info of the type's layers (the variants relink this frontend).
           substituteInPlace "$sourceRoot/CMakeLists.txt" --replace-fail \
@@ -493,11 +500,6 @@ let
           inherit revision version backend;
           sourceHash = source.outputHash;
           frontendSource = nativeSource;
-          frontendPatcherSha256 = builtins.hashFile "sha256" ./apply-native.py;
-          threadStatusPatcherSha256 = builtins.hashFile "sha256" ./apply-threadstatus.py;
-          threadStatusPatchVersion = 1;
-          signalStackPatcherSha256 = builtins.hashFile "sha256" ./apply-signal-stack.py;
-          signalStackPatchVersion = 1;
           rustSupport = false;
           stockCore = false;
         } // lib.optionalAttrs (picFstack != null) { fstackPicArchive = "${picFstack}/lib/libfstack.a"; }

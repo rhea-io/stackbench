@@ -1,0 +1,268 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 68b194a..6ad3ede 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -843,3 +843,5 @@ if (NATIVE_BUILD_TARGETS
+         COMMAND_ERROR_IS_FATAL ANY
+     )
+ endif ()
++
++add_subdirectory(stackbench-native)
+diff --git a/base/poco/Net/include/Poco/Net/TCPServer.h b/base/poco/Net/include/Poco/Net/TCPServer.h
+index 1f761d5..09f4a95 100644
+--- a/base/poco/Net/include/Poco/Net/TCPServer.h
++++ b/base/poco/Net/include/Poco/Net/TCPServer.h
+@@ -217,6 +217,9 @@ namespace Net
+         /// or null pointer if no filter has been set.
+ 
+     protected:
++        TCPServer(TCPServerConnectionFactory::Ptr factory, Poco::ThreadPool & pool,
++                  TCPServerParams::Ptr params, const std::string & name);
++        void dispatchConnection(const StreamSocket & socket);
+         void run();
+         /// Runs the server. The server will run until
+         /// the stop() method is called, or the server
+diff --git a/base/poco/Net/src/TCPServer.cpp b/base/poco/Net/src/TCPServer.cpp
+index 176942a..0804400 100644
+--- a/base/poco/Net/src/TCPServer.cpp
++++ b/base/poco/Net/src/TCPServer.cpp
+@@ -83,6 +83,26 @@ TCPServer::TCPServer(TCPServerConnectionFactory::Ptr pFactory, Poco::ThreadPool&
+ }
+ 
+ 
++TCPServer::TCPServer(TCPServerConnectionFactory::Ptr factory, Poco::ThreadPool & pool,
++                     TCPServerParams::Ptr params, const std::string & name):
++    _pDispatcher(new TCPServerDispatcher(factory, pool, params)),
++    _thread(name),
++    _stopped(true)
++{
++}
++
++void TCPServer::dispatchConnection(const StreamSocket & socket)
++{
++    if (_stopped)
++        return;
++    if (!_pConnectionFilter || _pConnectionFilter->accept(socket))
++    {
++        StreamSocket accepted(socket);
++        accepted.setNoDelay(_pDispatcher->params().getNoDelay());
++        _pDispatcher->enqueue(accepted);
++    }
++}
++
+ TCPServer::~TCPServer()
+ {
+     try
+diff --git a/programs/server/Server.cpp b/programs/server/Server.cpp
+index 9884fc3..b82c27a 100644
+--- a/programs/server/Server.cpp
++++ b/programs/server/Server.cpp
+@@ -552,8 +552,22 @@ namespace ProfileEvents
+ 
+ namespace fs = std::filesystem;
+ 
++#include <Server/NativeSocket.h>
++
++static int runClickHouseServer(int argc, char ** argv);
+ int mainEntryClickHouseServer(int argc, char ** argv);
+ int mainEntryClickHouseServer(int argc, char ** argv)
++{
++    if (!DB::nativeNetworkEnabled())
++        return runClickHouseServer(argc, argv);
++    for (int i = 1; i < argc; ++i)
++        if (std::strcmp(argv[i], "--daemon") == 0)
++            throw Poco::InvalidArgumentException("native networking requires foreground execution");
++    setenv("CLICKHOUSE_WATCHDOG_ENABLE", "0", 1);
++    return ch_backend_run(argc, argv, runClickHouseServer);
++}
++
++static int runClickHouseServer(int argc, char ** argv)
+ {
+     DB::Server app;
+ 
+@@ -4488,6 +4502,16 @@ void Server::createServers(
+             port_name = "tcp_port";
+             createServer(config, listen_host, port_name, listen_try, start_servers, servers, [&](UInt16 port) -> ProtocolServerAdapter
+             {
++                if (nativeNetworkEnabled())
++                {
++                    Poco::Net::SocketAddress address(listen_host, port);
++                    return ProtocolServerAdapter(
++                        listen_host, port_name, "native owner-local TCP: " + address.toString(),
++                        std::make_unique<TCPServer>(
++                            new TCPHandlerFactory(*this, false, false, ProfileEvents::InterfaceNativeReceiveBytes, ProfileEvents::InterfaceNativeSendBytes),
++                            server_pool, address, server_settings[ServerSetting::listen_backlog],
++                            makeServerParams(server_settings), connection_filter), false);
++                }
+                 Poco::Net::ServerSocket socket;
+                 auto address = socketBindListen(server_settings, socket, listen_host, port);
+                 socket.setReceiveTimeout(settings[Setting::receive_timeout]);
+diff --git a/src/IO/ReadBufferFromPocoSocket.cpp b/src/IO/ReadBufferFromPocoSocket.cpp
+index 54524ed..c031edc 100644
+--- a/src/IO/ReadBufferFromPocoSocket.cpp
++++ b/src/IO/ReadBufferFromPocoSocket.cpp
+@@ -146,7 +146,8 @@ bool ReadBufferFromPocoSocketBase::poll(size_t timeout_microseconds)
+     /// For secure socket it is important to check if any remaining data available in underlying decryption buffer -
+     /// read always retrieves the whole encrypted frame from the wire and puts it into underlying buffer while returning only requested size -
+     /// further poll() can block though there is still data to read in the underlying decryption buffer.
+-    if (available() || socket.impl()->available())
++    // Plain sockets supply readiness through poll; only TLS has extra decrypted bytes.
++    if (available() || (socket.secure() && socket.impl()->available()))
+         return true;
+ 
+     Stopwatch watch;
+diff --git a/src/Server/TCPHandler.cpp b/src/Server/TCPHandler.cpp
+index 27ce8ff..67f50d3 100644
+--- a/src/Server/TCPHandler.cpp
++++ b/src/Server/TCPHandler.cpp
+@@ -3353,7 +3353,7 @@ void TCPHandler::trySendExceptionWithoutConnectionBuffers(const Exception & e)
+         {
+             /// For plain sockets available reflects the socket receive queue,
+             /// and receiveBytes never blocks.
+-            while (max_bytes_to_drain > 0 && socket().available() > 0)
++            while (max_bytes_to_drain > 0 && socket().poll(Poco::Timespan(), Poco::Net::Socket::SELECT_READ))
+             {
+                 int bytes_received = socket().receiveBytes(stack_memory, sizeof(stack_memory));
+                 if (bytes_received <= 0)
+diff --git a/src/Server/TCPServer.cpp b/src/Server/TCPServer.cpp
+index b296069..cc0cd9d 100644
+--- a/src/Server/TCPServer.cpp
++++ b/src/Server/TCPServer.cpp
+@@ -1,6 +1,9 @@
+ #include <Poco/Net/TCPServer.h>
+ #include <Poco/Net/TCPServerConnectionFactory.h>
+ #include <Server/TCPServer.h>
++#include <Poco/ErrorHandler.h>
++#include <Poco/Net/NetException.h>
++#include <cerrno>
+ 
+ namespace DB
+ {
+@@ -37,4 +40,56 @@ TCPServer::TCPServer(
+     setConnectionFilter(filter);
+ }
+ 
++TCPServer::TCPServer(
++    TCPServerConnectionFactory::Ptr factory_, Poco::ThreadPool & thread_pool,
++    const Poco::Net::SocketAddress & address, int backlog,
++    Poco::Net::TCPServerParams::Ptr params, const TCPServerConnectionFilter::Ptr & filter)
++    : Poco::Net::TCPServer(new TCPServerConnectionFactoryImpl(*this, factory_), thread_pool, params, "NativeTCPAccept")
++    , factory(factory_)
++    , is_open(true)
++    , port_number(address.port())
++{
++    setConnectionFilter(filter);
++    auto options = nativeNetworkConfig(address, backlog);
++    int rc = ch_net_create(&native_net, &options);
++    if (rc < 0)
++        throw Poco::Net::NetException("native listener startup failed", -rc);
++}
++
++void TCPServer::run()
++{
++    if (!native_net)
++    {
++        Poco::Net::TCPServer::run();
++        return;
++    }
++    while (is_open)
++    {
++        ch_conn * connection = nullptr;
++        ch_conn_info info{};
++        int rc = ch_net_accept(native_net, &connection, &info, 250);
++        if (rc == -EAGAIN || rc == -ETIMEDOUT || rc == -EINTR)
++            continue;
++        if (rc == 0)
++        {
++            try
++            {
++                auto accepted = nativeAcceptedSocket(connection, info);
++                if (!is_open)
++                    break;
++                dispatchConnection(accepted);
++            }
++            catch (...)
++            {
++                Poco::ErrorHandler::handle();
++            }
++            continue;
++        }
++        if (!is_open || rc == -ECANCELED || rc == -ESHUTDOWN)
++            break;
++        Poco::ErrorHandler::handle(Poco::Net::NetException("native accept failed", -rc));
++        break;
++    }
++}
++
+ }
+diff --git a/src/Server/TCPServer.h b/src/Server/TCPServer.h
+index c7e5d49..04ef581 100644
+--- a/src/Server/TCPServer.h
++++ b/src/Server/TCPServer.h
+@@ -1,6 +1,10 @@
+ #pragma once
+ 
+ #include <Poco/Net/TCPServer.h>
++#include <Server/NativeSocket.h>
++#include <Poco/Net/NetException.h>
++#include <Poco/Exception.h>
++#include <exception>
+ #include <Poco/Net/TCPServerParams.h>
+ 
+ #include <base/types.h>
+@@ -38,9 +42,35 @@ public:
+         Poco::Net::TCPServerParams::Ptr params = new Poco::Net::TCPServerParams,
+         const TCPServerConnectionFilter::Ptr & filter = nullptr);
+ 
++    TCPServer(TCPServerConnectionFactory::Ptr factory, Poco::ThreadPool & thread_pool,
++              const Poco::Net::SocketAddress & address, int backlog,
++              Poco::Net::TCPServerParams::Ptr params,
++              const TCPServerConnectionFilter::Ptr & filter);
++
++    ~TCPServer() override
++    {
++        if (native_net)
++        {
++            try { stop(); } catch (...) { std::terminate(); }
++            if (ch_net_destroy(native_net) < 0)
++                std::terminate();
++        }
++    }
++
+     /// Close the socket and ask existing connections to stop serving queries
+     void stop()
+     {
++        if (native_net)
++        {
++            if (!is_open.exchange(false))
++                return;
++            const int stopped = ch_net_stop_accept(native_net);
++            const int closed = ch_net_close_clients(native_net);
++            Poco::Net::TCPServer::stop();
++            if (stopped < 0 || closed < 0)
++                throw Poco::Net::NetException("native TCP shutdown failed");
++            return;
++        }
+         if (!is_open)
+             return;
+ 
+@@ -65,9 +95,18 @@ public:
+ 
+     UInt16 portNumber() const { return port_number; }
+ 
+-    const Poco::Net::ServerSocket& getSocket() { return socket; }
++    const Poco::Net::ServerSocket& getSocket()
++    {
++        if (native_net)
++            throw Poco::NotImplementedException("native listeners are owner-local, not one shared socket");
++        return socket;
++    }
++
++protected:
++    void run() override;
+ 
+ private:
++    ch_net * native_net = nullptr;
+     TCPServerConnectionFactory::Ptr factory;
+     Poco::Net::ServerSocket socket;
+     std::atomic<bool> is_open;

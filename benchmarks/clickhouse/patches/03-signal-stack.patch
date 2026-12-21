@@ -1,0 +1,85 @@
+diff --git a/src/Common/ThreadStatus.cpp b/src/Common/ThreadStatus.cpp
+index 4b32b79..599cf0b 100644
+--- a/src/Common/ThreadStatus.cpp
++++ b/src/Common/ThreadStatus.cpp
+@@ -82,21 +82,43 @@ struct ThreadStack
+             }
+         }
+     }
++    bool install()
++    {
++        stack_t description{};
++        description.ss_sp = data;
++        description.ss_size = getSize();
++        if (sigaltstack(&description, &previous) != 0)
++            return false;
++        installed = true;
++        return true;
++    }
++
+     ~ThreadStack()
+     {
+-        /// The deadly signal handlers request SA_ONSTACK, so a signal delivered after this point would
+-        /// run on freed memory. The thread keeps executing thread_local destructors after this one.
+-        stack_t disable{};
+-        disable.ss_flags = SS_DISABLE;
+-        /// Darwin rejects a zero size even when disabling.
+-        disable.ss_size = getSize();
+-        if (sigaltstack(&disable, nullptr) != 0)
++        /// Other runtimes may already own a signal stack on this thread. Restore it before
++        /// freeing ours, since TLS destructors and foreign signal handlers can still execute.
++        stack_t current{};
++        bool restore_failed = false;
++        if (installed)
++        {
++            if (sigaltstack(nullptr, &current) != 0)
++                restore_failed = true;
++            else if (!(current.ss_flags & SS_DISABLE) && current.ss_sp == data)
++            {
++                previous.ss_flags &= ~SS_ONSTACK;
++                /// Darwin rejects a zero size even when disabling.
++                if (previous.ss_flags & SS_DISABLE)
++                    previous.ss_size = getSize();
++                restore_failed = sigaltstack(&previous, nullptr) != 0;
++            }
++        }
++        if (restore_failed)
+         {
+             const auto saved_errno = errno;
+             /// Leak rather than free a stack signals may still be delivered onto.
+             try
+             {
+-                LOG_FATAL(getLogger("ThreadStatus"), "Cannot disable the alternative signal stack, leaking it, {}", errnoToString(saved_errno));
++                LOG_FATAL(getLogger("ThreadStatus"), "Cannot restore the alternative signal stack, leaking it, {}", errnoToString(saved_errno));
+             }
+             catch (...) // NOLINT(bugprone-empty-catch) Ok: a destructor must not throw, and logging is best-effort
+             {
+@@ -124,10 +146,10 @@ struct ThreadStack
+ 
+         return size;
+     }
+-    void * getData() const { return data; }
+-
+ private:
+     void * data = nullptr;
++    stack_t previous{};
++    bool installed = false;
+ };
+ 
+ }
+@@ -165,14 +187,9 @@ ThreadStatus::ThreadStatus()
+         /// Don't repeat tries even if not installed successfully.
+         has_alt_stack = true;
+ 
+-        stack_t altstack_description{};
+-        altstack_description.ss_sp = alt_stack.getData();
+-        altstack_description.ss_flags = 0;
+-        altstack_description.ss_size = ThreadStack::getSize();
+-
+         /// `SA_ONSTACK` is requested once for all deadly signals in `setupCommonDeadlySignalHandlers`;
+         /// the kernel selects this stack at delivery time, so it may be installed afterwards.
+-        if (0 != sigaltstack(&altstack_description, nullptr))
++        if (!alt_stack.install())
+             LOG_WARNING(log, "Cannot set alternative signal stack for thread, {}", errnoToString());
+     }
+ #endif

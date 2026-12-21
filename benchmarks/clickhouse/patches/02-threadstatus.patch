@@ -1,0 +1,106 @@
+diff --git a/programs/server/Server.cpp b/programs/server/Server.cpp
+index b82c27a..e5d2fc5 100644
+--- a/programs/server/Server.cpp
++++ b/programs/server/Server.cpp
+@@ -554,7 +554,18 @@ namespace fs = std::filesystem;
+ 
+ #include <Server/NativeSocket.h>
+ 
++namespace DB
++{
++void useThreadLocalMainThreadStatus();
++}
++
+ static int runClickHouseServer(int argc, char ** argv);
++static int runNativeClickHouseServer(int argc, char ** argv)
++{
++    DB::useThreadLocalMainThreadStatus();
++    return runClickHouseServer(argc, argv);
++}
++
+ int mainEntryClickHouseServer(int argc, char ** argv);
+ int mainEntryClickHouseServer(int argc, char ** argv)
+ {
+@@ -564,7 +575,7 @@ int mainEntryClickHouseServer(int argc, char ** argv)
+         if (std::strcmp(argv[i], "--daemon") == 0)
+             throw Poco::InvalidArgumentException("native networking requires foreground execution");
+     setenv("CLICKHOUSE_WATCHDOG_ENABLE", "0", 1);
+-    return ch_backend_run(argc, argv, runClickHouseServer);
++    return ch_backend_run(argc, argv, runNativeClickHouseServer);
+ }
+ 
+ static int runClickHouseServer(int argc, char ** argv)
+diff --git a/src/Common/ThreadStatus.cpp b/src/Common/ThreadStatus.cpp
+index eb4970f..4b32b79 100644
+--- a/src/Common/ThreadStatus.cpp
++++ b/src/Common/ThreadStatus.cpp
+@@ -18,6 +18,9 @@
+ #include <Poco/Logger.h>
+ 
+ #include <csignal>
++#include <cstdio>
++#include <cstdlib>
++#include <stdexcept>
+ #include <sys/mman.h>
+ 
+ 
+@@ -354,8 +357,37 @@ void ThreadStatus::onFatalError()
+ ThreadStatus * MainThreadStatus::main_thread = nullptr;
+ std::atomic_flag MainThreadStatus::is_initialized;
+ 
++namespace
++{
++constinit thread_local bool native_main_status_mode = false;
++
++void traceNativeMainThreadStatus(const char * phase, const MainThreadStatus * status)
++{
++    if (!native_main_status_mode)
++        return;
++    const char * trace = std::getenv("CLICKHOUSE_NATIVE_STATUS_TRACE"); // NOLINT(concurrency-mt-unsafe)
++    if (trace && trace[0] == '1' && trace[1] == '\0')
++        std::fprintf(stderr, "CLICKHOUSE_NATIVE_STATUS_TRACE %s tid=%llu this=%p current_thread=%p\n",
++            phase, static_cast<unsigned long long>(getThreadId()),
++            static_cast<const void *>(status), static_cast<void *>(current_thread));
++}
++}
++
++void useThreadLocalMainThreadStatus();
++void useThreadLocalMainThreadStatus()
++{
++    if (native_main_status_mode || current_thread != nullptr || MainThreadStatus::get() != nullptr || MainThreadStatus::initialized())
++        throw std::logic_error("native main thread status mode must be enabled once before any ThreadStatus");
++    native_main_status_mode = true;
++}
++
+ MainThreadStatus & MainThreadStatus::getInstance()
+ {
++    if (native_main_status_mode)
++    {
++        static thread_local MainThreadStatus thread_status;
++        return thread_status;
++    }
+     static MainThreadStatus thread_status;
+     return thread_status;
+ }
+@@ -364,10 +396,12 @@ MainThreadStatus::MainThreadStatus()
+ {
+     main_thread = current_thread;
+     is_initialized.test_and_set(std::memory_order_relaxed);
++    traceNativeMainThreadStatus("construct", this);
+ }
+ 
+ MainThreadStatus::~MainThreadStatus()
+ {
++    traceNativeMainThreadStatus("destroy", this);
+     reset();
+     /// Stop gathering task stats. We do this to avoid issues due to static object destruction order
+     /// `MainThreadStatus thread_status` inside MainThreadStatus::getInstance might call detachFromGroup which calls taskstats->updateCounters
+@@ -376,7 +410,7 @@ MainThreadStatus::~MainThreadStatus()
+     /// the file descriptors are closed, which will throw errors.
+     /// As we don't really care about stats of the main thread (they won't be used) it's simpler to just disable them before the
+     /// implicit ~ThreadStatus is called here
+-    getInstance().taskstats = nullptr;
++    taskstats.reset();
+     main_thread = nullptr;
+ }
+ 
