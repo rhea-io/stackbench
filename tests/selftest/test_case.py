@@ -9,6 +9,7 @@ import socket
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -164,6 +165,96 @@ class ServeTest(CaseTestBase):
         self.assertIn("exited (3) before it was ready", record["error"])
         self.assertIn("bad config", record["error"])
         self.assertTrue(record["cleanup"]["passed"])
+
+
+class ClientDropsTest(CaseTestBase):
+    def test_the_client_phase_records_the_vfs_and_its_tcps_drops_never_judged(self):
+        class Namespaced(FakeGuest):
+            namespaced = []
+
+            def in_namespace(self, namespace, argv):
+                self.namespaced.append([namespace, *argv])
+                return list(argv)
+
+        (self.out / "guest/logs").mkdir(parents=True)
+        # the VF ran out of buffers 5 times, its queue 0 failed 3 allocations
+        system = Namespaced(self.root, self.out / "guest/logs",
+                            ethtool=lambda read: dict(rx_out_of_buffer=5 * read, rx0_buff_alloc_err=3 * read))
+        record = self.run_case(case_spec("linux", 1), FakePlugin(), system)
+        self.assertTrue(record["passed"], record)
+        vf = record["client_vf"]["ethtool"]
+        # its own drops counted, its per-queue ones only among those that changed, the port's (PPCNT) not read
+        self.assertEqual(vf["drops"], dict(rx_out_of_buffer=5, rx_discards_phy=None, tx_queue_dropped=0,
+                                           rx_buff_alloc_err=0, rx_if_down_packets=0, rx_steer_missed_packets=0,
+                                           rx_crc_errors_phy=None, rx_prio0_discards=None))
+        self.assertEqual(list(vf["unread"]), ["rx_discards_phy", "rx_crc_errors_phy", "rx_prio0_discards"])
+        for reason in vf["unread"].values():
+            self.assertRegex(reason, r"^a port counter it lists but does not read: its rx_packets_phy is 0 after it "
+                                     r"received [1-9]\d* frames \(mlx5: only the port's owner reads PPCNT\)$")
+        self.assertEqual(sorted(vf["nonzero"]), ["rx0_buff_alloc_err", "rx0_packets", "rx_out_of_buffer", "rx_packets",
+                                                 "rx_vport_unicast_packets", "tx_packets"])
+        self.assertEqual(vf["nonzero"]["rx0_buff_alloc_err"], 3)
+        tcp = record["client_tcp"]
+        self.assertEqual((tcp["namespace"], list(tcp["drops"]), tcp["unread"]),
+                         (case.CLIENT_NAMESPACE, list(case.TCP_DROPS), {}))
+        self.assertTrue(all(value > 0 for value in tcp["drops"].values()), tcp)
+        self.assertEqual(tcp["nonzero"]["TcpExtTCPTimeouts"], tcp["drops"]["TcpExtTCPTimeouts"])
+        # read before and after the client phase, in the client namespace
+        reads = [[case.CLIENT_NAMESPACE, "ethtool", "-S", "enp0s4"], [case.CLIENT_NAMESPACE, "nstat", "-a", "-s", "-z"]]
+        self.assertEqual([argv for argv in system.namespaced if argv in reads], reads * 2)
+
+    def test_a_port_that_reads_its_counters_records_them(self):
+        record = self.run_case(case_spec("linux", 1), FakePlugin(), self.guest(
+            ethtool=lambda read: dict(rx_packets_phy=100 + 50 * read, rx_discards_phy=2 * read)))
+        self.assertTrue(record["passed"], record)
+        vf = record["client_vf"]["ethtool"]
+        self.assertEqual((vf["drops"]["rx_discards_phy"], vf["drops"]["rx_prio0_discards"], vf["unread"]), (2, 0, {}))
+
+    def test_a_counter_not_listed_or_shown_is_absent_with_why_never_0(self):
+        with mock.patch.object(case, "TCP_DROPS", (*case.TCP_DROPS, "TcpExtNone")):
+            record = self.run_case(case_spec("linux", 1), FakePlugin(),
+                                   self.guest(ethtool=lambda read: dict(rx_out_of_buffer=None)))
+        self.assertTrue(record["passed"], record)
+        vf, tcp = record["client_vf"]["ethtool"], record["client_tcp"]
+        self.assertEqual((vf["drops"]["rx_out_of_buffer"], vf["unread"]["rx_out_of_buffer"]),
+                         (None, "ethtool -S does not list it"))
+        self.assertEqual((tcp["drops"]["TcpExtNone"], tcp["unread"]), (None, dict(TcpExtNone="nstat does not show it")))
+
+    def test_a_failed_ethtool_fails_the_case_before_its_client_phase(self):
+        fake = FakePlugin()
+        record = self.run_case(case_spec("linux", 1), fake,
+                               self.guest(fail={"ethtool -S": "no stats available"}))
+        self.assertFalse(record["passed"])
+        self.assertIn("no stats available", record["error"])
+        self.assertNotIn("client", fake.events)
+        self.assertNotIn("client_vf", record)
+
+    def test_a_count_that_went_back_is_a_problem(self):
+        record = self.run_case(case_spec("linux", 1), FakePlugin(),
+                               self.guest(ethtool=lambda read: dict(rx_out_of_buffer=5 - 5 * read)))
+        self.assertFalse(record["passed"])
+        self.assertIn("client VF ethtool -S rx_out_of_buffer went back by 5", record["problems"])
+
+    def test_a_bare_metal_site_reads_its_client_port_on_the_client_node(self):
+        calls = []
+
+        def call(argv, name, seconds):
+            calls.append(argv)
+            return "NIC statistics:\n     rx_packets: 3\n" if "ethtool" in argv else "TcpRetransSegs 1 0.0\n"
+        runner = SimpleNamespace(site={}, system=SimpleNamespace(call=call),
+                                 client=SimpleNamespace(wrap=lambda argv: ["client-run", *argv],
+                                                        port=dict(interface="ens1f0")))
+        self.assertEqual(case.CaseRunner.client_reads(runner),
+                         dict(ethtool=dict(rx_packets=3), nstat=dict(TcpRetransSegs=1)))
+        self.assertEqual(calls, [["client-run", "ethtool", "-S", "ens1f0"], ["client-run", "nstat", "-a", "-s", "-z"]])
+
+    def test_ethtool_statistics(self):
+        self.assertEqual(case.ethtool_stats("NIC statistics:\n     rx_packets: 3\n     rx0_xdp_drop: 0\n"),
+                         dict(rx_packets=3, rx0_xdp_drop=0))
+        with self.assertRaisesRegex(case.Failure, "ethtool -S: no NIC statistics"):
+            case.ethtool_stats("")
+        with self.assertRaisesRegex(case.Failure, "ethtool -S: unreadable line"):
+            case.ethtool_stats("NIC statistics:\n     rx_packets: -\n")
 
 
 # A server that keeps ntcp's status file as the shim does (stacks/ntcp/src/status.rs): its owners

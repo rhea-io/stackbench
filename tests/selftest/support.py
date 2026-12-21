@@ -130,6 +130,14 @@ def mlx5_lines(pci, async_irq, completions):
                     for k, irq in enumerate(completions)]
 
 
+def mlx5_vf_stats(frames):
+    """A few of an mlx5 VF's `ethtool -S` counters of each kind once it took `frames` frames each way: its own, its
+    drops, a per-queue one and the port's (PPCNT), which a VF lists at 0."""
+    return dict(rx_packets=frames, tx_packets=frames, tx_queue_dropped=0, rx_buff_alloc_err=0, rx_out_of_buffer=0,
+                rx_if_down_packets=0, rx_steer_missed_packets=0, rx_vport_unicast_packets=frames, rx0_packets=frames,
+                rx0_buff_alloc_err=0, rx_packets_phy=0, rx_crc_errors_phy=0, rx_discards_phy=0, rx_prio0_discards=0)
+
+
 def interrupts(pci, async_irq, completions, other=()):
     """A /proc/interrupts of two CPUs with <pci>'s mlx5 async and completion IRQs and <other> lines."""
     lines = ["           CPU0       CPU1", *mlx5_lines(pci, async_irq, completions)]
@@ -210,9 +218,10 @@ class FakeGuest(guest_case.System):
     """The guest's configuration commands answered by a fake kernel; owned processes are real and local
     (namespaces and CPU pinning are left out), so their sockets and threads are sampled from the real
     /proc, the kernel's files (/proc/stat, /proc/schedstat, /proc/interrupts) from the guest `root`;
-    the observer's ss (observe.SS) prints `ss` instead."""
+    the observer's ss (observe.SS) prints `ss` instead; `ethtool -S` lists mlx5_vf_stats() and what `ethtool`
+    gives its read (0, 1, ...): {counter: value, None to list it not}."""
 
-    def __init__(self, root, logs, fail=None, offloads_on=(), counters_step=1000, addresses=None, ss=""):
+    def __init__(self, root, logs, fail=None, offloads_on=(), counters_step=1000, addresses=None, ss="", ethtool=None):
         commands = guest_process.Commands(logs, time.monotonic() + 300)
         mounted = set()
         super().__init__(commands, root=root, caladan=None, is_mount=lambda p: Path(p) in mounted)
@@ -220,6 +229,7 @@ class FakeGuest(guest_case.System):
         self.mounted, self.fail, self.offloads_on = mounted, fail or {}, offloads_on
         self.counters_step, self.addresses = counters_step, addresses or {}
         self.calls, self.counter, self.ss = [], 0, ss
+        self.ethtool, self.ethtool_reads = ethtool or (lambda read: {}), 0
 
     def call(self, argv, name="command", seconds=30, check=True):
         argv = [str(a) for a in argv]
@@ -241,6 +251,11 @@ class FakeGuest(guest_case.System):
             from stacks.platform import OFFLOAD_FEATURES
             return "".join(f"{feature}: {'on' if key in self.offloads_on else 'off'}\n"
                            for key, feature in OFFLOAD_FEATURES.items())
+        elif "ethtool" in argv and "-S" in argv:
+            counters = dict(mlx5_vf_stats(self.counter), **self.ethtool(self.ethtool_reads))
+            self.ethtool_reads += 1
+            return "NIC statistics:\n" + "".join(f"     {name}: {value}\n" for name, value in counters.items()
+                                                if value is not None)
         elif "-s" in argv and "link" in argv:
             self.counter += self.counters_step
             n = self.counter
@@ -252,7 +267,10 @@ class FakeGuest(guest_case.System):
             n = self.counter
             return "".join(f"{name} {n} 0.0\n" for name in ("TcpInSegs", "TcpOutSegs", "TcpRetransSegs",
                                                              "TcpExtDelayedACKs", "TcpExtTCPOrigDataSent",
-                                                             "TcpExtTCPAutoCorking"))
+                                                             "TcpExtTCPAutoCorking", "TcpExtTCPTimeouts",
+                                                             "TcpExtTCPLossProbes", "TcpExtTCPRcvQDrop",
+                                                             "TcpExtTCPOFOQueue", "TcpExtTCPBacklogDrop",
+                                                             "TcpExtListenDrops"))
         return ""
 
     def status(self, argv, name="command", seconds=30):
@@ -295,7 +313,7 @@ def perf_script(samples):
 
 
 __all__ = ["AGENT", "CLIENT_IRQS", "Failure", "FakeCommands", "FakeGuest", "FakeProc", "SERVER_IRQS", "TESTS",
-           "case_spec", "guest_root", "interrupts", "mlx5_lines", "perf_script", "spec", "store"]
+           "case_spec", "guest_root", "interrupts", "mlx5_lines", "mlx5_vf_stats", "perf_script", "spec", "store"]
 
 
 # ---------------------------------------------------------------------------

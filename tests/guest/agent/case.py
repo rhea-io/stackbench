@@ -19,8 +19,12 @@ this phase. It
      plugin's before_daemon and starts the stack's daemon, ready, before the
      server (tests/stacks/);
   4. drives the plugin (tests/harness/plugin.py): serving cases sample the
-     client VF's counters around the client phase and the kernel INET sockets
-     of the server's processes during it; a server whose stack keeps a status
+     client VF's counters around the client phase, with its `ethtool -S` and
+     the client namespace's TCP counters (nstat) as evidence of drops, never
+     judged (client_drops(): "client_vf"'s "ethtool" and "client_tcp"; a
+     counter not counted is None with why; a failed read fails the case), and
+     the kernel INET sockets of the server's processes during it; a server
+     whose stack keeps a status
      file (ntcp) is ready only once every owner listens on the plugin's ports,
      and its owners' counters are recorded after stop, a dropped handoff, a
      SYN dropped for room or a refusal for room failing the case; each
@@ -51,6 +55,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 from signal import SIGKILL, SIGTERM
 import sys
 import threading
@@ -79,6 +84,20 @@ CLIENT_IRQ_RULE = "load"
 CLIENT_OFFLOADS = ("tso", "gso", "gro", "tx")
 VF_DRIVER = "mlx5_core"
 COUNTERS = ("tx_bytes", "rx_bytes", "tx_packets", "rx_packets")
+# The client's drop evidence around the client phase (client_drops()), recorded, never judged. The client VF's
+# `ethtool -S` counters of frames it dropped, discarded or took in error: these two always, every other one it lists
+# whose name says so, but the per-queue ones (rx<N>_, tx<N>_, ch<N>_: their sums are listed).
+VF_DROPS = ("rx_out_of_buffer", "rx_discards_phy")
+VF_DROP = re.compile(r"drop|discard|out_of_buffer|missed|err|oversize|if_down")
+VF_PER_QUEUE = re.compile(r"(rx|tx|ch)\d+_")
+# The port's counters (mlx5's PPCNT register: <name>_phy, [rt]x_prio<N>_<name>), which only the port's owner reads:
+# an mlx5 VF lists them, but its PPCNT reads fail unchecked and leave them 0 (mlx5e_nic_stats_grps, en_stats.c of
+# kernel 6.12). A VF whose rx_packets_phy reads 0 once it received frames reads none of them.
+PORT_COUNTER = re.compile(r"_phy$|^[rt]x_prio\d+_")
+# The client's TCP counters of loss and drops (nstat's names: /proc/net/snmp Tcp, /proc/net/netstat TcpExt).
+TCP_DROPS = ("TcpExtTCPTimeouts", "TcpExtTCPLossProbes", "TcpRetransSegs", "TcpExtTCPRcvQDrop", "TcpExtTCPOFOQueue",
+             "TcpExtTCPBacklogDrop", "TcpExtListenDrops")
+ETHTOOL_SECONDS = 30
 INET_TABLES = ("tcp", "tcp6", "udp", "udp6", "raw", "raw6")
 DEVICE_SECONDS = 30
 REACHABLE_SECONDS = 30
@@ -98,6 +117,53 @@ def tail(path, size=TAIL):
         return Path(path).read_text(errors="replace")[-size:]
     except OSError:
         return ""
+
+
+def ethtool_stats(text):
+    """`ethtool -S` output `text`: {counter: value}."""
+    lines = text.splitlines()
+    require(lines[:1] == ["NIC statistics:"], f"ethtool -S: no NIC statistics in {text[:200]!r}")
+    found = {}
+    for line in lines[1:]:
+        name, _, value = line.strip().rpartition(": ")
+        require(name and value.isdecimal(), f"ethtool -S: unreadable line {line!r}")
+        found[name] = int(value)
+    return found
+
+
+def vf_unread(counters, names):
+    """Why the VF does not count each of `names` it does not count, from its `ethtool -S` `counters`: one it does
+    not list, or a port counter (PORT_COUNTER) where its rx_packets_phy is 0 although it received frames."""
+    port = counters.get("rx_packets_phy") == 0 and counters.get("rx_packets", 0) > 0
+    unread = {}
+    for name in names:
+        if name not in counters:
+            unread[name] = "ethtool -S does not list it"
+        elif port and PORT_COUNTER.search(name):
+            unread[name] = (f"a port counter it lists but does not read: its rx_packets_phy is 0 after it received "
+                            f"{counters['rx_packets']} frames (mlx5: only the port's owner reads PPCNT)")
+    return unread
+
+
+def growth(before, after, names, unread, what, problems):
+    """`what`'s counters grown from `before` to `after` (observe.deltas(): a count that went back is a problem):
+    every one that changed ("nonzero") and each of `names` ("drops"), None where unread, with why ("unread")."""
+    grown = observe.deltas(before, after, what, None, problems)
+    return dict(nonzero={name: value for name, value in grown.items() if value},
+                drops={name: None if name in unread else grown[name] for name in names}, unread=unread)
+
+
+def client_drops(before, after, problems):
+    """The client's drop evidence over the client phase, from CaseRunner.client_reads() `before` and `after`: the
+    VF's ("ethtool": its drops VF_DROPS and each one it lists that VF_DROP names, but VF_PER_QUEUE's) and the TCP
+    counters' ("tcp": its drops TCP_DROPS), each as growth() records it."""
+    vf, tcp = after["ethtool"], after["nstat"]
+    names = list(dict.fromkeys([*VF_DROPS, *(name for name in vf if VF_DROP.search(name)
+                                             and not VF_PER_QUEUE.match(name))]))
+    return dict(ethtool=growth(before["ethtool"], vf, names, vf_unread(vf, names), "client VF ethtool -S", problems),
+                tcp=growth(before["nstat"], tcp, TCP_DROPS,
+                           {name: "nstat does not show it" for name in TCP_DROPS if name not in tcp},
+                           "client nstat", problems))
 
 
 def net_sockets(proc, pid):
@@ -593,6 +659,19 @@ class CaseRunner:
         return dict(rx_bytes=stats["rx"]["bytes"], rx_packets=stats["rx"]["packets"],
                     tx_bytes=stats["tx"]["bytes"], tx_packets=stats["tx"]["packets"])
 
+    def client_reads(self):
+        """The client VF's `ethtool -S` and the client namespace's TCP counters (observe.NSTAT); on a bare-metal
+        site the client port's and the client node's. A read that fails fails the phase."""
+        if self.site is not None:
+            run, interface = self.client.wrap, self.client.port["interface"]
+        else:
+            run = lambda argv: self.system.in_namespace(CLIENT_NAMESPACE, argv)
+            interface = self.record["vfs"]["client"]["interface"]
+        return dict(ethtool=ethtool_stats(self.system.call(run(["ethtool", "-S", interface]), "client-ethtool",
+                                                           ETHTOOL_SECONDS)),
+                    nstat=observe.nstat(self.system.call(run(list(observe.NSTAT)), "client-nstat",
+                                                         observe.NSTAT_SECONDS), ()))
+
     def start_server(self):
         server = self.plugin.server(self.ctx)
         require(isinstance(server, interface.Server), "the plugin's server() must return a plugin.Server")
@@ -743,6 +822,7 @@ class CaseRunner:
             self.record["eal_started"] = dict(problems=started_problems, **(held or {}))
             require(not started_problems, "; ".join(started_problems))
         before = self.counters()
+        reads = self.client_reads()
         with SocketSampler(self.system, lambda: self.ctx.server.proc) as sampler:
             if self.latency_trace is not None and not self.case.get("measure"):
                 self.latency_trace.open_window()
@@ -753,9 +833,12 @@ class CaseRunner:
             else:
                 result = self.step("client", self.plugin.client, self.ctx)
         after = self.counters()
-        problems = self.irqs_still_pinned() + self.queues_still_aligned("client")
+        problems = []
+        drops = client_drops(reads, self.client_reads(), problems)
+        problems += self.irqs_still_pinned() + self.queues_still_aligned("client")
         delta = {key: after[key] - before[key] for key in COUNTERS}
-        self.record["client_vf"] = dict(before=before, after=after, delta=delta)
+        self.record["client_vf"] = dict(before=before, after=after, delta=delta, ethtool=drops["ethtool"])
+        self.record["client_tcp"] = dict(namespace=CLIENT_NAMESPACE if self.site is None else None, **drops["tcp"])
         self.record["server_kernel_inet_sockets"] = sampler.maximum
         self.record["socket_samples"] = dict(count=sampler.samples, errors=sampler.errors[-5:])
         problems += [f"client VF {key} did not grow ({before[key]} -> {after[key]})" for key in COUNTERS
