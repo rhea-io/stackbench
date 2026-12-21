@@ -4,7 +4,8 @@
 # The pinned inputs are exported (passthru) so the socket-mux variants build
 # from exactly the same source, dependency bundle, compiler, configure flags
 # and build-only patches:
-# - src: release-29.9.0 with the mcl (columnar) submodule in place.
+# - src: release-29.9.0 with the mcl (columnar) submodule in place, fetched
+#   from upstream.json (the vendored tree's upstream, pristine).
 # - bundle: Manticore's LIBS_BUNDLE, the archives its configure would
 #   download, under the file names cmake/Get*.cmake look for. Configure still
 #   checks each archive's upstream MD5.
@@ -15,21 +16,16 @@
 let
   version = "29.9.0";
 
-  manticoreSrc = pkgs.fetchFromGitHub {
-    owner = "manticoresoftware";
-    repo = "manticoresearch";
-    rev = "58e88d5ab686be7799bb56dc06ee47ece829c3ff"; # release-29.9.0
-    hash = "sha256-ZB2V0vwHyTeuMIbTwWZFE7T/5k6gxMXkUuwaakcOTPU=";
-  };
+  upstreamSources = (lib.importJSON ./upstream.json).sources;
+  fetchSource = dir: libs.fetchUpstream (lib.findFirst (s: s.dir == dir)
+    (throw "upstream.json: no source at ${dir}")
+    upstreamSources);
 
+  # release-29.9.0
+  manticoreSrc = fetchSource "upstream";
   # The mcl submodule at the commit release-29.9.0 records. GitHub archives
   # omit submodules, and cmake/GetColumnar.cmake requires mcl/CMakeLists.txt.
-  columnarSrc = pkgs.fetchFromGitHub {
-    owner = "manticoresoftware";
-    repo = "columnar";
-    rev = "cb282a2442d2d51349fbea67cda97c2dda37f0bd";
-    hash = "sha256-sOqmKTd6RXv+xNYkfIHKwa6OQf2I1wEijF8PNAzfaCk=";
-  };
+  columnarSrc = fetchSource "upstream/mcl";
 
   src = pkgs.runCommand "manticore-source-${version}" { } ''
     cp -r --no-preserve=mode ${manticoreSrc} "$out"
