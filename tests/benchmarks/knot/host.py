@@ -5,8 +5,10 @@ any VM boots.
 
     tests/run.py --benchmark knot --all --workers 1,2,4 --pf PF --out DIR
 
-The stock cases (stock-<n>, one per owner count of the Linux stack, its CPUs) run knotd
-with n TCP workers and knot-bench's limits mapped onto knotd's (knot_zones.knotd()).
+The stock cases (stock-<n>, one per owner count of the Linux stack, launched on its target
+CPUs) run knotd with n TCP workers and knot-bench's limits mapped onto knotd's
+(knot_zones.knotd()); knotd pins TCP worker k to CPU k itself, so only target CPUs 0..n-1
+keep its workers on them (guest.py refuses others and judges where its threads run).
 A serving case that measures (--measure) runs the gate, then the server again with
 MEASURE_MAX_CLIENTS and MEASURE_IDLE_MS and the Xylem DNS load of LOAD_WORKLOADS
 (guest.py, knot_load.py).

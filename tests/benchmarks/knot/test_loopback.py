@@ -1,11 +1,14 @@
 """Whole Knot cases on loopback: the guest's real case phase (a fake guest kernel, real
 processes) drives the installed guest module against the real Linux knot-bench, with
 the evalsync manager and the DNS client run by the guest root's interpreter, and
-against upstream knotd (the stock cases).
+against upstream knotd (the stock cases). The server runs on its CPUs as in the
+guest (taskset; the fake guest leaves CPU pinning out), so the stock cases judge
+where knotd's own pinning puts its threads.
 
 Runs in the plugin's sandbox test (tests.benchmarks.knot.selftest), which sets
-KNOT_VARIANT (.#benchmarks.knot.linux), KNOT_STOCK (.#benchmarks.knot.stock) and
-KNOT_GUEST_ROOT (the plugin's guest root); skipped elsewhere.
+KNOT_VARIANT (.#benchmarks.knot.linux), KNOT_STOCK (.#benchmarks.knot.stock),
+KNOT_GUEST_ROOT (the plugin's guest root) and KNOT_TASKSET (util-linux's
+taskset); skipped elsewhere.
 """
 from dataclasses import asdict
 import json
@@ -18,17 +21,23 @@ import unittest
 import selftest.support as support
 
 VARIANT, STOCK = os.environ.get("KNOT_VARIANT"), os.environ.get("KNOT_STOCK")
-GUEST_ROOT = os.environ.get("KNOT_GUEST_ROOT")
+GUEST_ROOT, TASKSET = os.environ.get("KNOT_GUEST_ROOT"), os.environ.get("KNOT_TASKSET")
 
 
-@unittest.skipUnless(VARIANT and STOCK and GUEST_ROOT,
-                     "needs KNOT_VARIANT, KNOT_STOCK and KNOT_GUEST_ROOT (the plugin's sandbox test)")
+@unittest.skipUnless(VARIANT and STOCK and GUEST_ROOT and TASKSET,
+                     "needs KNOT_VARIANT, KNOT_STOCK, KNOT_GUEST_ROOT and KNOT_TASKSET (the plugin's sandbox test)")
 class LoopbackTest(unittest.TestCase):
     def setUp(self):
         import case
         from harness import plugins
         from harness.plan import make_cases
-        self.case_module = case
+        import stacks
+
+        class PinnedServer(case.CaseRunner):
+            def pinned(self, cpus, argv):
+                return [TASKSET, "-c", stacks.cpu_list(cpus), *argv]
+
+        self.case_module, self.runner = case, PinnedServer
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.host = plugins.load("knot")
@@ -45,7 +54,7 @@ class LoopbackTest(unittest.TestCase):
                                  ports=self.host.ports, config=self.host.guest_config(host_case, {}),
                                  budget=asdict(self.host.budget(host_case)),
                                  paths=dict(variant=variant, roots={"guest": GUEST_ROOT}))
-        runner = self.case_module.CaseRunner(spec, system, self.case_module.load_plugin(self.module), out)
+        runner = self.runner(spec, system, self.case_module.load_plugin(self.module), out)
         record = runner.run_case(600)
         return record, out
 
@@ -93,6 +102,12 @@ class LoopbackTest(unittest.TestCase):
                 self.assertIsNone(server["owners"]["ready"])
                 self.assertGreaterEqual(server["probes"], 1)
                 self.assertNotIn("evalsync", server)
+                # launched on CPUs 0..owners-1, where knotd's own pinning keeps every thread
+                placement = server["placement"]
+                self.assertEqual((placement["target"], placement["problems"]), (list(range(owners)), []))
+                self.assertEqual(sorted(t["cpus"] for t in placement["threads"] if t["listener"] is not None),
+                                 [[cpu] for cpu in range(owners)])
+                self.assertTrue(all(set(t["cpus"]) <= set(range(owners)) for t in placement["threads"]))
 
 
 if __name__ == "__main__":

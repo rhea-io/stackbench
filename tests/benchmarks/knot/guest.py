@@ -21,13 +21,20 @@ GATE_STATS_FILE, the measurement's STATS_FILE), which knot-bench rewrites every
 
 The stock case (config "stock") runs upstream knotd instead, `-c` its
 configuration of knot_zones.knotd(): the same zones, `owners` TCP workers and
-the launch's limits mapped onto knotd's, on the target CPUs as the Linux case
-of that count. It has no evalsync, owners or statistics file: it is ready once
-knot_load's probe (from the client namespace, at most one a second) has every
-question answered, and its verdict has no owner count (its kernel listeners,
-one per TCP worker, still are); knot_client checks knotd's answers where
-knot-bench's differ (--knotd-idle-timeout), and the sweep places no point by
-its owners.
+the launch's limits mapped onto knotd's, launched on the target CPUs of the
+Linux case of that count. knotd then pins its workers to absolute CPUs itself
+(knot_zones): TCP worker k to CPU k, its UDP worker to CPU 0, which keeps them
+on the target CPUs only where those are 0..N-1, as in the guest; prepare()
+refuses any others before knotd starts. It has no evalsync, owners or
+statistics file: it is ready once knot_load's probe (from the client namespace,
+at most one a second) has every question answered, and then (as is the
+measurement's launch) judged by where its threads may run (knotd_threads(),
+placement_problems(), server.json's "placement"): every thread within the
+target CPUs, and its TCP workers, the threads waiting on a TCP listener of the
+port, pinned one to each target CPU. Its verdict has no owner count (its kernel
+listeners, one per TCP worker, still are); knot_client checks knotd's answers
+where knot-bench's differ (--knotd-idle-timeout), and the sweep places no point
+by its owners.
 
 Measure mode: the gate's launch, held to --max-clients and --idle-ms of its
 capacity check, cannot carry a sweep's connections, so measure() stops it as
@@ -83,6 +90,14 @@ POLL = 0.1
 KNOTD = "bin/knotd"
 PROBE_INTERVAL = 1.0
 READY_PROBE_SECONDS = 30
+# knotd's threads once it answers: read at most PLACEMENT_READS times, PLACEMENT_INTERVAL seconds apart, until every
+# TCP worker is found waiting on its listener (one running when read, e.g. sweeping its idle connections, is not).
+PROC = Path("/proc")
+PLACEMENT_READS, PLACEMENT_INTERVAL = 30, 0.1
+EVENTPOLL = "anon_inode:[eventpoll]"
+# knot_zones' docstring: knotd's own pinning, which no launch CPUs bound.
+KNOTD_PINNING = ("knotd pins TCP worker k to the absolute CPU k and its UDP worker to CPU 0 (modulo its online CPUs), "
+                 "whatever CPUs it was launched on")
 # The client phase's capture (config "capture"): tcpdump in the guest root, on the client VF in the
 # client namespace, headers only, bounded, its pcap in the case's output.
 TCPDUMP = "bin/knot-tcpdump"
@@ -116,8 +131,8 @@ def read_json(path):
         return None
 
 
-def kernel_listeners(pid, port, proc=Path("/proc")):
-    """Kernel TCP listening sockets on `port` that process <pid> holds."""
+def listener_inodes(pid, port, proc=PROC):
+    """The inodes of the kernel's TCP listening sockets on `port` in the network namespace of process <pid>."""
     inodes = set()
     for table in ("tcp", "tcp6"):
         try:
@@ -127,7 +142,13 @@ def kernel_listeners(pid, port, proc=Path("/proc")):
         for line in lines:
             fields = line.split()
             if len(fields) > 9 and fields[3] == TCP_LISTEN and int(fields[1].rsplit(":", 1)[1], 16) == port:
-                inodes.add("socket:[" + fields[9] + "]")
+                inodes.add(int(fields[9]))
+    return inodes
+
+
+def kernel_listeners(pid, port, proc=PROC):
+    """Kernel TCP listening sockets on `port` that process <pid> holds."""
+    inodes = {f"socket:[{inode}]" for inode in listener_inodes(pid, port, proc)}
     held = 0
     for descriptor in (proc / str(pid) / "fd").iterdir():
         try:
@@ -135,6 +156,64 @@ def kernel_listeners(pid, port, proc=Path("/proc")):
         except OSError:
             pass
     return held
+
+
+def parse_cpus(text):
+    """The CPUs of a list such as /proc's Cpus_allowed_list ("0-2,5")."""
+    cpus = []
+    for part in text.strip().split(","):
+        first, _, last = part.partition("-")
+        cpus += range(int(first), int(last or first) + 1)
+    return cpus
+
+
+def knotd_threads(pid, port, proc=PROC):
+    """Every thread of process <pid> (knotd) as dict(tid=, cpus= the CPUs it may run on, its Cpus_allowed_list,
+    listener= the inode of the TCP listener on `port` watched by the epoll instance it waits on, None if it waits on
+    none), a TCP worker being a thread with a listener. A thread waits on an epoll instance while blocked in a system
+    call (its task's syscall file) whose first argument is a descriptor of one (its fdinfo's "tfd: ... ino:<hex>"
+    lines, the watched files). Threads that exit while read are left out."""
+    base = proc / str(pid)
+    listeners = listener_inodes(pid, port, proc)
+    watching = {}
+    for descriptor in (base / "fd").iterdir():
+        try:
+            if os.readlink(descriptor) != EVENTPOLL:
+                continue
+            info = (base / "fdinfo" / descriptor.name).read_text()
+        except FileNotFoundError:
+            continue
+        watched = {int(found, 16) for found in re.findall(r"^tfd:.*\bino:([0-9a-f]+)", info, re.M)} & listeners
+        watching[int(descriptor.name)] = min(watched) if watched else None
+    threads = []
+    for task in sorted((base / "task").iterdir(), key=lambda path: int(path.name)):
+        try:
+            status = (task / "status").read_text()
+            call = (task / "syscall").read_text().split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        allowed = re.search(r"^Cpus_allowed_list:\s*(\S+)$", status, re.M)
+        if allowed is None:
+            raise RuntimeError(f"{task}/status has no Cpus_allowed_list")
+        waits = int(call[1], 16) if len(call) > 2 and call[0] not in ("running", "-1") else None
+        threads.append(dict(tid=int(task.name), cpus=parse_cpus(allowed.group(1)), listener=watching.get(waits)))
+    return threads
+
+
+def placement_problems(threads, target, workers):
+    """knotd's placement of its threads (knotd_threads()) against the case's `target` CPUs and `workers` TCP workers:
+    every thread's CPUs within the target CPUs, and the TCP workers pinned one to each target CPU."""
+    problems = []
+    outside = [f"thread {thread['tid']} on {stacks.cpu_list(thread['cpus'])}" for thread in threads
+               if not set(thread["cpus"]) <= set(target)]
+    if outside:
+        problems.append(f"knotd threads may run outside the target CPUs {stacks.cpu_list(target)} "
+                        f"({KNOTD_PINNING}): {'; '.join(outside)}")
+    tcp = [thread["cpus"] for thread in threads if thread["listener"] is not None]
+    if len(tcp) != workers or sorted(tcp) != [[cpu] for cpu in sorted(target)]:
+        problems.append(f"knotd's TCP workers may run on {tcp}, not {workers} pinned one to each target CPU "
+                        f"{stacks.cpu_list(target)}")
+    return problems
 
 
 class Knot(GuestPlugin):
@@ -154,6 +233,10 @@ class Knot(GuestPlugin):
         (ctx.out / "server.json").write_text(json.dumps(ctx.knot, indent=2) + "\n")
 
     def prepare(self, ctx):
+        target, owners = ctx.cpus["target"], ctx.case["owners"]
+        if ctx.config["stock"] and target != list(range(owners)):
+            raise RuntimeError(f"the stock case's target CPUs {stacks.cpu_list(target)} are not 0-{owners - 1}: "
+                               f"{KNOTD_PINNING}, which would place its workers outside them")
         config = knot_zones.write(self.files(ctx), self.root(ctx) / FIXTURES)
         ctx.knot = dict(config=str(config), owners=dict(requested=ctx.case["owners"], ready=None))
         if ctx.config["stock"]:
@@ -225,11 +308,25 @@ class Knot(GuestPlugin):
         code, found, _ = self.load_probe(ctx, name, READY_PROBE_SECONDS)
         return code == 0 and found.get("passed") is True
 
+    def placement(self, ctx):
+        """Where the running knotd's threads may run (knotd_threads(), read until every TCP worker waits on a
+        listener, at most PLACEMENT_READS times): dict(target=, online_cpus=, reads=, threads=, problems=
+        placement_problems())."""
+        target, workers = ctx.cpus["target"], ctx.case["owners"]
+        for reads in range(1, PLACEMENT_READS + 1):
+            threads = knotd_threads(ctx.server.pid, ctx.ports[0], PROC)
+            if sum(thread["listener"] is not None for thread in threads) == workers or reads == PLACEMENT_READS:
+                break
+            time.sleep(PLACEMENT_INTERVAL)
+        return dict(target=target, online_cpus=os.sysconf("SC_NPROCESSORS_ONLN"), reads=reads, threads=threads,
+                    problems=placement_problems(threads, target, workers))
+
     def ready(self, ctx):
         if ctx.config["stock"]:
             if not self.knotd_answers(ctx, "ready-probe"):
                 return False
             ctx.knot["owners"].update(evidence="knot_load's probe answered", cpus=ctx.cpus["target"])
+            ctx.knot["placement"] = self.placement(ctx)
             return True
         found = marker(ctx.case["stack"]).search(self.output(ctx))
         if ctx.case["kind"] != "serve":
@@ -420,7 +517,8 @@ class Knot(GuestPlugin):
             if self.knotd_answers(ctx, "measure-ready-probe"):
                 record["ready"] = dict(evidence="knot_load's probe answered",
                                        seconds=round(time.monotonic() - started, 3))
-                return []
+                record["placement"] = self.placement(ctx)
+                return [f"the measurement's launch: {problem}" for problem in record["placement"]["problems"]]
             if time.monotonic() - started > seconds:
                 return [f"the measurement's knotd did not answer knot_load's probe in {seconds} s"]
 
@@ -503,6 +601,8 @@ class Knot(GuestPlugin):
         requested, ready = ctx.knot["owners"]["requested"], ctx.knot["owners"]["ready"]
         if not ctx.config["stock"] and (requested != owners or ready != owners):
             problems.append(f"{owners} owners requested, the server reported {ready} ready")
+        if ctx.config["stock"]:
+            problems += ctx.knot["placement"]["problems"]
         if ctx.case["stack"] in stacks.KERNEL_SOCKETS and ctx.knot.get("kernel_listeners") != owners:
             problems.append(f"{ctx.knot.get('kernel_listeners')} kernel listeners, one per owner ({owners}) expected")
         capacity = report.get("capacity")

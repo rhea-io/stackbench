@@ -7,9 +7,16 @@ The stock case's knotd (knotd()) serves the same zones from the same
 database, its server section mapping knot-bench's launch options onto knotd's
 (Knot DNS 3.6.2: knot/conf/schema.c, knot/server/tcp-handler.c):
 - --workers N: tcp-workers N, with tcp-reuseport on, a listener of its own
-  per TCP worker as knot-bench's owners have (knotd then pins TCP worker k to
-  CPU k); udp-workers 1 and background-workers 1, the fewest knotd runs (the
-  load is TCP only).
+  per TCP worker as knot-bench's owners have; udp-workers 1 and
+  background-workers 1, the fewest knotd runs (the load is TCP only). With
+  tcp-reuseport on, knotd pins TCP worker k to the absolute CPU k modulo its
+  online CPUs (tcp_master, pthread_setaffinity_np), as it pins UDP worker k in
+  any case (udp-handler.c udp_master), whatever CPUs it was launched on (the
+  guest's taskset of the target CPUs); its other threads keep those. So its
+  workers are on the target CPUs, one TCP worker on each, only where those are
+  0..N-1, as the guest's are (stacks.roles), and outside them anywhere else,
+  e.g. on a bare-metal site's owner CPUs (stacks.site_roles): guest.py refuses
+  such a case before knotd starts and judges every thread's CPUs once it runs.
 - --max-clients M per owner: tcp-max-clients M * N, knotd's cap of all
   workers; each worker gets tcp-max-clients / tcp-workers. At the cap knotd
   stops accepting: the excess waits in the listener's backlog (knotd's is 10)
