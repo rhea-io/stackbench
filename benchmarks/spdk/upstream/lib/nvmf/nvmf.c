@@ -390,6 +390,28 @@ nvmf_tgt_destroy_cb(void *io_device)
 	_nvmf_tgt_destroy_next_transport(tgt);
 }
 
+static void
+nvmf_tgt_wait_listener_ops(void *arg)
+{
+	struct spdk_nvmf_tgt *tgt = arg;
+	struct spdk_nvmf_subsystem *subsystem;
+
+	/* A deleting subsystem can still be stopping, before its first listener
+	 * operation, or waiting for controller destruction after its last one. */
+	for (subsystem = spdk_nvmf_subsystem_get_first(tgt); subsystem;
+	     subsystem = spdk_nvmf_subsystem_get_next(subsystem)) {
+		if (subsystem->deleting || subsystem->destroying) {
+			goto wait;
+		}
+	}
+	if (!__atomic_load_n(&tgt->listen_ops, __ATOMIC_ACQUIRE)) {
+		spdk_io_device_unregister(tgt, nvmf_tgt_destroy_cb);
+		return;
+	}
+wait:
+	spdk_thread_send_msg(spdk_get_thread(), nvmf_tgt_wait_listener_ops, tgt);
+}
+
 void
 spdk_nvmf_tgt_destroy(struct spdk_nvmf_tgt *tgt,
 		      spdk_nvmf_tgt_destroy_done_fn cb_fn,
@@ -402,7 +424,7 @@ spdk_nvmf_tgt_destroy(struct spdk_nvmf_tgt *tgt,
 
 	TAILQ_REMOVE(&g_nvmf_tgts, tgt, link);
 
-	spdk_io_device_unregister(tgt, nvmf_tgt_destroy_cb);
+	nvmf_tgt_wait_listener_ops(tgt);
 }
 
 const char *
@@ -686,6 +708,27 @@ spdk_nvmf_tgt_listen_ext(struct spdk_nvmf_tgt *tgt, const struct spdk_nvme_trans
 	}
 
 	return rc;
+}
+
+void
+spdk_nvmf_tgt_listen_ext_async(struct spdk_nvmf_tgt *tgt,
+		const struct spdk_nvme_transport_id *trid, struct spdk_nvmf_listen_opts *opts,
+		spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg)
+{
+	struct spdk_nvmf_transport *transport;
+	struct spdk_nvmf_listen_opts local = {};
+
+	if (!opts || !opts->opts_size) {
+		cb_fn(cb_arg, -EINVAL);
+		return;
+	}
+	transport = spdk_nvmf_tgt_get_transport(tgt, trid->trstring);
+	if (!transport) {
+		cb_fn(cb_arg, -EINVAL);
+		return;
+	}
+	nvmf_listen_opts_copy(&local, opts, opts->opts_size);
+	spdk_nvmf_transport_listen_async(transport, trid, &local, cb_fn, cb_arg);
 }
 
 int
@@ -1019,7 +1062,13 @@ spdk_nvmf_tgt_new_qpair(struct spdk_nvmf_tgt *tgt, struct spdk_nvmf_qpair *qpair
 	group->current_unassociated_qpairs++;
 	pthread_mutex_unlock(&group->mutex);
 
-	spdk_thread_send_msg(group->thread, _nvmf_poll_group_add, ctx);
+	if (group->thread == spdk_get_thread()) {
+		/* Owner-local acceptance must finish registration before group
+		 * teardown can run; do not leave a queued message borrowing group. */
+		_nvmf_poll_group_add(ctx);
+	} else {
+		spdk_thread_send_msg(group->thread, _nvmf_poll_group_add, ctx);
+	}
 }
 
 struct spdk_nvmf_poll_group *
@@ -1042,6 +1091,7 @@ spdk_nvmf_poll_group_destroy(struct spdk_nvmf_poll_group *group,
 			     void *cb_arg)
 {
 	assert(group->destroy_cb_fn == NULL);
+	group->destroying = true;
 	group->destroy_cb_fn = cb_fn;
 	group->destroy_cb_arg = cb_arg;
 

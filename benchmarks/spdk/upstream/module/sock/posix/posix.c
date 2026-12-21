@@ -477,6 +477,11 @@ posix_fd_create(struct addrinfo *res, struct spdk_sock_opts *opts,
 		/* error */
 		return -1;
 	}
+	rc = setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &val, sizeof val);
+	if (rc != 0) {
+		close(fd);
+		return -1;
+	}
 	rc = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &val, sizeof val);
 	if (rc != 0) {
 		close(fd);

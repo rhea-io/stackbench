@@ -47,6 +47,9 @@ enum spdk_nvmf_subsystem_state {
 RB_HEAD(subsystem_tree, spdk_nvmf_subsystem);
 
 struct spdk_nvmf_tgt {
+	/* Atomic control-plane references: keep the io_device registered across
+	 * asynchronous listener start/rollback/stop channel iterations. */
+	uint32_t				listen_ops;
 	char					name[NVMF_TGT_NAME_MAX_LENGTH];
 
 	pthread_mutex_t				mutex;
@@ -276,6 +279,9 @@ struct spdk_nvmf_subsystem {
 	/* boolean for state change synchronization */
 	bool						changing_state;
 
+	/* Owner-thread RPC deletion admission, held across stop and listener drain.
+	 * Separate from destroying, which is acquired by subsystem_destroy(). */
+	bool						deleting;
 	bool						destroying;
 	bool						async_destroy;
 
@@ -386,6 +392,8 @@ void nvmf_subsystem_remove_ctrlr(struct spdk_nvmf_subsystem *subsystem,
 				 struct spdk_nvmf_ctrlr *ctrlr);
 void nvmf_subsystem_remove_all_listeners(struct spdk_nvmf_subsystem *subsystem,
 		bool stop);
+void nvmf_subsystem_remove_all_listeners_async(struct spdk_nvmf_subsystem *subsystem,
+		spdk_nvmf_subsystem_state_change_done cb_fn, void *cb_arg);
 struct spdk_nvmf_ctrlr *nvmf_subsystem_get_ctrlr(struct spdk_nvmf_subsystem *subsystem,
 		uint16_t cntlid);
 struct spdk_nvmf_subsystem_listener *nvmf_subsystem_find_listener(

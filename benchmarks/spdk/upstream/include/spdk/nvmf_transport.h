@@ -165,6 +165,7 @@ struct spdk_nvmf_poll_group {
 	/* Statistics */
 	struct spdk_nvmf_poll_group_stat		stat;
 
+	bool						destroying;
 	spdk_nvmf_poll_group_destroy_done_fn		destroy_cb_fn;
 	void						*destroy_cb_arg;
 
@@ -178,6 +179,7 @@ struct spdk_nvmf_poll_group {
 struct spdk_nvmf_listener {
 	struct spdk_nvme_transport_id	trid;
 	uint32_t			ref;
+	bool				pending;
 
 	TAILQ_ENTRY(spdk_nvmf_listener)	link;
 };
@@ -204,6 +206,7 @@ struct spdk_nvmf_ctrlr_data {
 #define MAX_MEMPOOL_NAME_LENGTH 40
 
 struct spdk_nvmf_transport {
+	uint32_t				listen_ops;
 	struct spdk_nvmf_tgt			*tgt;
 	const struct spdk_nvmf_transport_ops	*ops;
 	struct spdk_nvmf_transport_opts		opts;
@@ -260,6 +263,16 @@ struct spdk_nvmf_transport_ops {
 	  */
 	int (*listen)(struct spdk_nvmf_transport *transport, const struct spdk_nvme_transport_id *trid,
 		      struct spdk_nvmf_listen_opts *opts);
+
+	/* Asynchronous transports call cb_fn exactly once, including on failure.
+	 * Options must be consumed or copied before returning. */
+	void (*listen_async)(struct spdk_nvmf_transport *transport,
+			     const struct spdk_nvme_transport_id *trid,
+			     struct spdk_nvmf_listen_opts *opts,
+			     spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg);
+	void (*stop_listen_async)(struct spdk_nvmf_transport *transport,
+				 const struct spdk_nvme_transport_id *trid,
+				 spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg);
 
 	/**
 	 * Dump transport-specific listen opts into JSON

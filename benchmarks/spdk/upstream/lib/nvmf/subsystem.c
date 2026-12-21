@@ -432,6 +432,11 @@ spdk_nvmf_subsystem_destroy(struct spdk_nvmf_subsystem *subsystem, nvmf_subsyste
 
 	assert(spdk_get_thread() == subsystem->thread);
 
+	/* A delete RPC still owns listener associations until its drain finishes. */
+	if (subsystem->deleting) {
+		return -EBUSY;
+	}
+
 	if (subsystem->state != SPDK_NVMF_SUBSYSTEM_INACTIVE) {
 		SPDK_ERRLOG("Subsystem can only be destroyed in inactive state, %s state %d\n",
 			    subsystem->subnqn, subsystem->state);
@@ -1191,6 +1196,63 @@ nvmf_subsystem_remove_all_listeners(struct spdk_nvmf_subsystem *subsystem,
 	TAILQ_FOREACH_SAFE(listener, &subsystem->listeners, link, listener_tmp) {
 		_nvmf_subsystem_remove_listener(subsystem, listener, stop);
 	}
+}
+
+struct nvmf_remove_listeners_ctx {
+	struct spdk_nvmf_subsystem *subsystem;
+	struct spdk_nvmf_subsystem_listener *listener;
+	spdk_nvmf_subsystem_state_change_done cb_fn;
+	void *cb_arg;
+};
+
+static void
+nvmf_subsystem_remove_next_listener(void *arg, int status)
+{
+	struct nvmf_remove_listeners_ctx *ctx = arg;
+	struct spdk_nvmf_subsystem *subsystem = ctx->subsystem;
+	struct spdk_nvmf_subsystem_listener *listener;
+	int rc;
+
+	if (!status && ctx->listener) {
+		/* The transport may already have freed listener->trid. Remove by
+		 * association, without looking up or dereferencing that address. */
+		_nvmf_subsystem_remove_listener(subsystem, ctx->listener, false);
+	}
+	if (!status && (listener = TAILQ_FIRST(&subsystem->listeners))) {
+		ctx->listener = listener;
+		rc = spdk_nvmf_transport_stop_listen_async(listener->transport, listener->trid,
+				subsystem, nvmf_subsystem_remove_next_listener, ctx);
+		if (!rc) {
+			return;
+		}
+		status = rc;
+	}
+	/* On either initiation or completion failure the association still owns
+	 * its transport reference. Do not destroy the subsystem or report success. */
+	ctx->cb_fn(subsystem, ctx->cb_arg, status);
+	free(ctx);
+}
+
+void
+nvmf_subsystem_remove_all_listeners_async(struct spdk_nvmf_subsystem *subsystem,
+		spdk_nvmf_subsystem_state_change_done cb_fn, void *cb_arg)
+{
+	struct nvmf_remove_listeners_ctx *ctx;
+
+	assert(spdk_get_thread() == subsystem->thread);
+	if (subsystem->state != SPDK_NVMF_SUBSYSTEM_INACTIVE) {
+		cb_fn(subsystem, cb_arg, -EAGAIN);
+		return;
+	}
+	ctx = calloc(1, sizeof(*ctx));
+	if (!ctx) {
+		cb_fn(subsystem, cb_arg, -ENOMEM);
+		return;
+	}
+	ctx->subsystem = subsystem;
+	ctx->cb_fn = cb_fn;
+	ctx->cb_arg = cb_arg;
+	nvmf_subsystem_remove_next_listener(ctx, 0);
 }
 
 bool

@@ -354,11 +354,31 @@ spdk_nvmf_transport_get_next(struct spdk_nvmf_transport *transport)
 	return TAILQ_NEXT(transport, link);
 }
 
+static void
+nvmf_listener_op_get(struct spdk_nvmf_transport *transport)
+{
+	__atomic_add_fetch(&transport->tgt->listen_ops, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&transport->listen_ops, 1, __ATOMIC_RELAXED);
+}
+
+static void
+nvmf_listener_op_put(struct spdk_nvmf_transport *transport)
+{
+	struct spdk_nvmf_tgt *tgt = transport->tgt;
+
+	__atomic_sub_fetch(&transport->listen_ops, 1, __ATOMIC_RELEASE);
+	__atomic_sub_fetch(&tgt->listen_ops, 1, __ATOMIC_RELEASE);
+}
+
 int
 spdk_nvmf_transport_destroy(struct spdk_nvmf_transport *transport,
 			    spdk_nvmf_transport_destroy_done_cb cb_fn, void *cb_arg)
 {
 	struct spdk_nvmf_listener *listener, *listener_tmp;
+
+	if (__atomic_load_n(&transport->listen_ops, __ATOMIC_ACQUIRE)) {
+		return -EBUSY;
+	}
 
 	TAILQ_FOREACH_SAFE(listener, &transport->listeners, link, listener_tmp) {
 		TAILQ_REMOVE(&transport->listeners, listener, link);
@@ -396,6 +416,10 @@ spdk_nvmf_transport_listen(struct spdk_nvmf_transport *transport,
 	struct spdk_nvmf_listener *listener;
 	int rc;
 
+	if (!transport->ops->listen) {
+		return -ENOTSUP;
+	}
+
 	listener = nvmf_transport_find_listener(transport, trid);
 	if (!listener) {
 		listener = calloc(1, sizeof(*listener));
@@ -416,22 +440,122 @@ spdk_nvmf_transport_listen(struct spdk_nvmf_transport *transport,
 		return rc;
 	}
 
+	if (listener->pending) {
+		return -EBUSY;
+	}
 	++listener->ref;
 
 	return 0;
 }
 
-int
-spdk_nvmf_transport_stop_listen(struct spdk_nvmf_transport *transport,
-				const struct spdk_nvme_transport_id *trid)
+struct nvmf_listener_op {
+	struct spdk_nvmf_transport *transport;
+	struct spdk_nvmf_listener *listener;
+	spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn;
+	void *cb_arg;
+	bool stopping;
+};
+
+static void
+nvmf_listener_op_done(void *arg, int status)
+{
+	struct nvmf_listener_op *op = arg;
+	struct spdk_nvmf_listener *listener = op->listener;
+	struct spdk_nvmf_transport *transport = op->transport;
+
+	listener->pending = false;
+	if ((!op->stopping && status) || (op->stopping && !status)) {
+		TAILQ_REMOVE(&op->transport->listeners, listener, link);
+		free(listener);
+	} else if (op->stopping) {
+		listener->ref = 1;
+	}
+	if (op->cb_fn) {
+		op->cb_fn(op->cb_arg, status);
+	}
+	nvmf_listener_op_put(transport);
+	free(op);
+}
+
+void
+spdk_nvmf_transport_listen_async(struct spdk_nvmf_transport *transport,
+		const struct spdk_nvme_transport_id *trid, struct spdk_nvmf_listen_opts *opts,
+		spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg)
 {
 	struct spdk_nvmf_listener *listener;
+	struct nvmf_listener_op *op;
+
+	if (!transport->ops->listen_async) {
+		cb_fn(cb_arg, spdk_nvmf_transport_listen(transport, trid, opts));
+		return;
+	}
+	if (!transport->tgt) {
+		cb_fn(cb_arg, -EINVAL);
+		return;
+	}
+	listener = nvmf_transport_find_listener(transport, trid);
+	if (listener) {
+		if (listener->pending) {
+			cb_fn(cb_arg, -EBUSY);
+		} else {
+			listener->ref++;
+			cb_fn(cb_arg, 0);
+		}
+		return;
+	}
+	op = calloc(1, sizeof(*op));
+	listener = calloc(1, sizeof(*listener));
+	if (!op || !listener) {
+		free(op);
+		free(listener);
+		cb_fn(cb_arg, -ENOMEM);
+		return;
+	}
+	listener->trid = *trid;
+	listener->ref = 1;
+	listener->pending = true;
+	TAILQ_INSERT_TAIL(&transport->listeners, listener, link);
+	op->transport = transport;
+	op->listener = listener;
+	op->cb_fn = cb_fn;
+	op->cb_arg = cb_arg;
+	nvmf_listener_op_get(transport);
+	transport->ops->listen_async(transport, &listener->trid, opts, nvmf_listener_op_done, op);
+}
+
+/* The synchronous entry point still initiates stop. Async users wait for the
+ * final owner to close its socket before releasing the listener record. */
+static int
+nvmf_transport_stop_listener(struct spdk_nvmf_transport *transport,
+		const struct spdk_nvme_transport_id *trid,
+		spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg)
+{
+	struct spdk_nvmf_listener *listener;
+	struct nvmf_listener_op *op;
 
 	listener = nvmf_transport_find_listener(transport, trid);
 	if (!listener) {
 		return -ENOENT;
 	}
-
+	if (listener->pending) {
+		return -EBUSY;
+	}
+	if (listener->ref == 1 && transport->ops->stop_listen_async) {
+		op = calloc(1, sizeof(*op));
+		if (!op) {
+			return -ENOMEM;
+		}
+		listener->pending = true;
+		listener->ref = 0;
+		op->transport = transport;
+		op->listener = listener;
+		op->cb_fn = cb_fn;
+		op->cb_arg = cb_arg;
+		op->stopping = true;
+		nvmf_listener_op_get(transport);
+		transport->ops->stop_listen_async(transport, &listener->trid, nvmf_listener_op_done, op);
+		return 0;
+	}
 	if (--listener->ref == 0) {
 		TAILQ_REMOVE(&transport->listeners, listener, link);
 		pthread_mutex_lock(&transport->mutex);
@@ -439,8 +563,17 @@ spdk_nvmf_transport_stop_listen(struct spdk_nvmf_transport *transport,
 		pthread_mutex_unlock(&transport->mutex);
 		free(listener);
 	}
-
+	if (cb_fn) {
+		cb_fn(cb_arg, 0);
+	}
 	return 0;
+}
+
+int
+spdk_nvmf_transport_stop_listen(struct spdk_nvmf_transport *transport,
+				const struct spdk_nvme_transport_id *trid)
+{
+	return nvmf_transport_stop_listener(transport, trid, NULL, NULL);
 }
 
 struct nvmf_stop_listen_ctx {
@@ -452,25 +585,31 @@ struct nvmf_stop_listen_ctx {
 };
 
 static void
-nvmf_stop_listen_fini(struct spdk_io_channel_iter *i, int status)
+nvmf_stop_listen_done(void *arg, int status)
 {
-	struct nvmf_stop_listen_ctx *ctx;
-	struct spdk_nvmf_transport *transport;
-	int rc = status;
-
-	ctx = spdk_io_channel_iter_get_ctx(i);
-	transport = ctx->transport;
-	assert(transport != NULL);
-
-	rc = spdk_nvmf_transport_stop_listen(transport, &ctx->trid);
-	if (rc) {
-		SPDK_ERRLOG("Failed to stop listening on address '%s'\n", ctx->trid.traddr);
-	}
+	struct nvmf_stop_listen_ctx *ctx = arg;
+	struct spdk_nvmf_transport *transport = ctx->transport;
 
 	if (ctx->cb_fn) {
-		ctx->cb_fn(ctx->cb_arg, rc);
+		ctx->cb_fn(ctx->cb_arg, status);
 	}
+	nvmf_listener_op_put(transport);
 	free(ctx);
+}
+
+static void
+nvmf_stop_listen_fini(struct spdk_io_channel_iter *i, int status)
+{
+	struct nvmf_stop_listen_ctx *ctx = spdk_io_channel_iter_get_ctx(i);
+	int rc = status;
+
+	if (!rc) {
+		rc = nvmf_transport_stop_listener(ctx->transport, &ctx->trid,
+						  nvmf_stop_listen_done, ctx);
+	}
+	if (rc) {
+		nvmf_stop_listen_done(ctx, rc);
+	}
 }
 
 static void nvmf_stop_listen_disconnect_qpairs(struct spdk_io_channel_iter *i);
@@ -544,6 +683,7 @@ spdk_nvmf_transport_stop_listen_async(struct spdk_nvmf_transport *transport,
 	ctx->cb_fn = cb_fn;
 	ctx->cb_arg = cb_arg;
 
+	nvmf_listener_op_get(transport);
 	spdk_for_each_channel(transport->tgt, nvmf_stop_listen_disconnect_qpairs, ctx,
 			      nvmf_stop_listen_fini);
 

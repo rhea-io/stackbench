@@ -236,8 +236,16 @@ void spdk_nvmf_tgt_write_config_json(struct spdk_json_write_ctx *w, struct spdk_
  *
  * \return 0 on success or a negated errno on failure.
  */
+/* TCP requires spdk_nvmf_tgt_listen_ext_async(); this entry returns -ENOTSUP
+ * for transports without a synchronous listen operation. */
 int spdk_nvmf_tgt_listen_ext(struct spdk_nvmf_tgt *tgt, const struct spdk_nvme_transport_id *trid,
 			     struct spdk_nvmf_listen_opts *opts);
+
+/* Completion is called exactly once, on the calling thread, after all owner
+ * listeners are ready or rolled back. The caller retains opts only until return. */
+void spdk_nvmf_tgt_listen_ext_async(struct spdk_nvmf_tgt *tgt,
+		const struct spdk_nvme_transport_id *trid, struct spdk_nvmf_listen_opts *opts,
+		spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg);
 
 /**
  * Stop accepting new connections at the provided address.
@@ -1170,6 +1178,10 @@ int spdk_nvmf_tgt_resume_polling(struct spdk_nvmf_tgt *tgt,
 int
 spdk_nvmf_transport_listen(struct spdk_nvmf_transport *transport,
 			   const struct spdk_nvme_transport_id *trid, struct spdk_nvmf_listen_opts *opts);
+
+void spdk_nvmf_transport_listen_async(struct spdk_nvmf_transport *transport,
+		const struct spdk_nvme_transport_id *trid, struct spdk_nvmf_listen_opts *opts,
+		spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg);
 
 /**
  * Remove listener from transport and stop accepting new connections.

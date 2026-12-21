@@ -20,6 +20,19 @@
 
 static bool g_tls_log = false;
 
+/* Mutating RPCs must not retain a subsystem borrowed by a pending delete.
+ * Read-only queries can still report it until destruction removes it. */
+static struct spdk_nvmf_subsystem *
+nvmf_rpc_find_mutable_subsystem(struct spdk_nvmf_tgt *tgt, const char *nqn)
+{
+	struct spdk_nvmf_subsystem *subsystem = spdk_nvmf_tgt_find_subsystem(tgt, nqn);
+
+	if (subsystem && (subsystem->deleting || subsystem->destroying)) {
+		return NULL;
+	}
+	return subsystem;
+}
+
 static int
 json_write_hex_str(struct spdk_json_write_ctx *w, const void *data, size_t size)
 {
@@ -493,13 +506,21 @@ rpc_nvmf_subsystem_destroy_complete_cb(void *cb_arg)
 }
 
 static void
-rpc_nvmf_subsystem_stopped(struct spdk_nvmf_subsystem *subsystem,
+rpc_nvmf_subsystem_listeners_removed(struct spdk_nvmf_subsystem *subsystem,
 			   void *cb_arg, int status)
 {
 	struct spdk_jsonrpc_request *request = cb_arg;
 	int rc;
 
-	nvmf_subsystem_remove_all_listeners(subsystem, true);
+	if (status) {
+		subsystem->deleting = false;
+		spdk_jsonrpc_send_error_response_fmt(request, SPDK_JSONRPC_ERROR_INTERNAL_ERROR,
+						     "Subsystem listener removal failed, rc %d", status);
+		return;
+	}
+	/* No yield between releasing admission and subsystem_destroy acquiring
+	 * destroying. That flag continues to reject duplicate RPCs during -EINPROGRESS. */
+	subsystem->deleting = false;
 	rc = spdk_nvmf_subsystem_destroy(subsystem, rpc_nvmf_subsystem_destroy_complete_cb, request);
 	if (rc) {
 		if (rc == -EINPROGRESS) {
@@ -513,6 +534,20 @@ rpc_nvmf_subsystem_stopped(struct spdk_nvmf_subsystem *subsystem,
 		}
 	}
 	spdk_jsonrpc_send_bool_response(request, true);
+}
+
+static void
+rpc_nvmf_subsystem_stopped(struct spdk_nvmf_subsystem *subsystem,
+			   void *cb_arg, int status)
+{
+	if (status) {
+		subsystem->deleting = false;
+		spdk_jsonrpc_send_error_response_fmt(cb_arg, SPDK_JSONRPC_ERROR_INTERNAL_ERROR,
+						     "Subsystem stop failed, rc %d", status);
+		return;
+	}
+	nvmf_subsystem_remove_all_listeners_async(subsystem,
+			rpc_nvmf_subsystem_listeners_removed, cb_arg);
 }
 
 static const struct spdk_json_object_decoder rpc_delete_subsystem_decoders[] = {
@@ -553,11 +588,22 @@ rpc_nvmf_delete_subsystem(struct spdk_jsonrpc_request *request,
 		goto invalid;
 	}
 
+	/* changing_state is released before the stopped callback: it cannot
+	 * serialize deletion across the subsequent asynchronous listener drain. */
+	if (subsystem->deleting || subsystem->destroying) {
+		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INTERNAL_ERROR,
+						 "Subsystem deletion already in progress");
+		goto invalid_custom_response;
+	}
+	subsystem->deleting = true;
 	free_rpc_delete_subsystem(&req);
 
 	rc = spdk_nvmf_subsystem_stop(subsystem,
 				      rpc_nvmf_subsystem_stopped,
 				      request);
+	if (rc) {
+		subsystem->deleting = false;
+	}
 	if (rc == -EBUSY) {
 		SPDK_ERRLOG("Subsystem currently in another state change try again later.\n");
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INTERNAL_ERROR,
@@ -676,19 +722,24 @@ nvmf_rpc_listen_resumed(struct spdk_nvmf_subsystem *subsystem,
 	spdk_jsonrpc_send_bool_response(request, true);
 }
 
+static void nvmf_rpc_stop_listen_async_done(void *cb_arg, int status);
+
 static void
 nvmf_rpc_subsystem_listen(void *cb_arg, int status)
 {
 	struct nvmf_rpc_listener_ctx *ctx = cb_arg;
+	int rc;
 
 	if (status) {
-		/* Destroy the listener that we just created. Ignore the error code because
-		 * the RPC is failing already anyway. */
-		spdk_nvmf_tgt_stop_listen(ctx->tgt, &ctx->trid);
-
 		spdk_jsonrpc_send_error_response(ctx->request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
 						 "Invalid parameters");
 		ctx->response_sent = true;
+		rc = spdk_nvmf_transport_stop_listen_async(ctx->transport, &ctx->trid,
+				ctx->subsystem, nvmf_rpc_stop_listen_async_done, ctx);
+		if (rc) {
+			nvmf_rpc_stop_listen_async_done(ctx, rc);
+		}
+		return;
 	}
 
 	if (spdk_nvmf_subsystem_resume(ctx->subsystem, nvmf_rpc_listen_resumed, ctx)) {
@@ -705,7 +756,7 @@ nvmf_rpc_stop_listen_async_done(void *cb_arg, int status)
 {
 	struct nvmf_rpc_listener_ctx *ctx = cb_arg;
 
-	if (status) {
+	if (status && !ctx->response_sent) {
 		SPDK_ERRLOG("Unable to stop listener.\n");
 		spdk_jsonrpc_send_error_response_fmt(ctx->request, SPDK_JSONRPC_ERROR_INTERNAL_ERROR,
 						     "error stopping listener: %d", status);
@@ -745,6 +796,23 @@ nvmf_rpc_set_ana_state_done(void *cb_arg, int status)
 }
 
 static void
+nvmf_rpc_listener_started(void *arg, int status)
+{
+	struct nvmf_rpc_listener_ctx *ctx = arg;
+
+	if (status) {
+		spdk_jsonrpc_send_error_response_fmt(ctx->request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
+					     "Unable to listen: %d", status);
+		ctx->response_sent = true;
+		nvmf_rpc_stop_listen_async_done(ctx, 0);
+		return;
+	}
+	ctx->transport = spdk_nvmf_tgt_get_transport(ctx->tgt, ctx->trid.trstring);
+	assert(ctx->transport != NULL);
+	spdk_nvmf_subsystem_add_listener(ctx->subsystem, &ctx->trid, nvmf_rpc_subsystem_listen, ctx);
+}
+
+static void
 nvmf_rpc_listen_paused(struct spdk_nvmf_subsystem *subsystem,
 		       void *cb_arg, int status)
 {
@@ -753,21 +821,18 @@ nvmf_rpc_listen_paused(struct spdk_nvmf_subsystem *subsystem,
 
 	if (ctx->op == NVMF_RPC_LISTEN_ADD) {
 		if (!nvmf_subsystem_find_listener(subsystem, &ctx->trid)) {
-			rc = spdk_nvmf_tgt_listen_ext(ctx->tgt, &ctx->trid, &ctx->opts);
-			if (rc == 0) {
-				spdk_nvmf_subsystem_add_listener(ctx->subsystem, &ctx->trid, nvmf_rpc_subsystem_listen, ctx);
-				return;
-			}
-
-			spdk_jsonrpc_send_error_response(ctx->request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
-							 "Invalid parameters");
-			ctx->response_sent = true;
+			spdk_nvmf_tgt_listen_ext_async(ctx->tgt, &ctx->trid, &ctx->opts,
+						   nvmf_rpc_listener_started, ctx);
+			return;
 		}
 	} else if (ctx->op == NVMF_RPC_LISTEN_REMOVE) {
 		rc = spdk_nvmf_subsystem_remove_listener(subsystem, &ctx->trid);
 		if (rc == 0) {
-			spdk_nvmf_transport_stop_listen_async(ctx->transport, &ctx->trid, subsystem,
+			rc = spdk_nvmf_transport_stop_listen_async(ctx->transport, &ctx->trid, subsystem,
 							      nvmf_rpc_stop_listen_async_done, ctx);
+			if (rc) {
+				nvmf_rpc_stop_listen_async_done(ctx, rc);
+			}
 			return;
 		}
 		SPDK_ERRLOG("Unable to remove listener, rc %d\n", rc);
@@ -877,7 +942,7 @@ rpc_nvmf_subsystem_add_listener(struct spdk_jsonrpc_request *request,
 	}
 	ctx->tgt = tgt;
 
-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, ctx->nqn);
+	subsystem = nvmf_rpc_find_mutable_subsystem(tgt, ctx->nqn);
 	if (!subsystem) {
 		SPDK_ERRLOG("Unable to find subsystem with NQN %s\n", ctx->nqn);
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
@@ -959,7 +1024,7 @@ rpc_nvmf_subsystem_remove_listener(struct spdk_jsonrpc_request *request,
 	}
 	ctx->tgt = tgt;
 
-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, ctx->nqn);
+	subsystem = nvmf_rpc_find_mutable_subsystem(tgt, ctx->nqn);
 	if (!subsystem) {
 		SPDK_ERRLOG("Unable to find subsystem with NQN %s\n", ctx->nqn);
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
@@ -1068,7 +1133,7 @@ rpc_nvmf_subsystem_listener_set_ana_state(struct spdk_jsonrpc_request *request,
 
 	ctx->tgt = tgt;
 
-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, ctx->nqn);
+	subsystem = nvmf_rpc_find_mutable_subsystem(tgt, ctx->nqn);
 	if (!subsystem) {
 		SPDK_ERRLOG("Unable to find subsystem with NQN %s\n", ctx->nqn);
 		spdk_jsonrpc_send_error_response_fmt(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
@@ -1296,7 +1361,7 @@ rpc_nvmf_subsystem_add_ns(struct spdk_jsonrpc_request *request,
 		return;
 	}
 
-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, ctx->nqn);
+	subsystem = nvmf_rpc_find_mutable_subsystem(tgt, ctx->nqn);
 	if (!subsystem) {
 		SPDK_ERRLOG("Unable to find subsystem with NQN %s\n", ctx->nqn);
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
@@ -1416,7 +1481,7 @@ rpc_nvmf_subsystem_remove_ns(struct spdk_jsonrpc_request *request,
 	ctx->request = request;
 	ctx->response_sent = false;
 
-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, ctx->nqn);
+	subsystem = nvmf_rpc_find_mutable_subsystem(tgt, ctx->nqn);
 	if (!subsystem) {
 		SPDK_ERRLOG("Unable to find subsystem with NQN %s\n", ctx->nqn);
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
@@ -1486,7 +1551,7 @@ rpc_nvmf_subsystem_add_host(struct spdk_jsonrpc_request *request,
 		return;
 	}
 
-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, ctx.nqn);
+	subsystem = nvmf_rpc_find_mutable_subsystem(tgt, ctx.nqn);
 	if (!subsystem) {
 		SPDK_ERRLOG("Unable to find subsystem with NQN %s\n", ctx.nqn);
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
@@ -1554,7 +1619,7 @@ rpc_nvmf_subsystem_remove_host(struct spdk_jsonrpc_request *request,
 		return;
 	}
 
-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, ctx->nqn);
+	subsystem = nvmf_rpc_find_mutable_subsystem(tgt, ctx->nqn);
 	if (!subsystem) {
 		SPDK_ERRLOG("Unable to find subsystem with NQN %s\n", ctx->nqn);
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
@@ -1618,7 +1683,7 @@ rpc_nvmf_subsystem_allow_any_host(struct spdk_jsonrpc_request *request,
 		return;
 	}
 
-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, ctx.nqn);
+	subsystem = nvmf_rpc_find_mutable_subsystem(tgt, ctx.nqn);
 	if (!subsystem) {
 		SPDK_ERRLOG("Unable to find subsystem with NQN %s\n", ctx.nqn);
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
@@ -1763,6 +1828,7 @@ rpc_nvmf_delete_target(struct spdk_jsonrpc_request *request,
 {
 	struct nvmf_rpc_target_ctx	ctx = {0};
 	struct spdk_nvmf_tgt		*tgt;
+	struct spdk_nvmf_subsystem	*subsystem;
 
 	/* Decode parameters the first time to get the transport type */
 	if (spdk_json_decode_object(params, nvmf_rpc_destroy_target_decoder,
@@ -1781,6 +1847,16 @@ rpc_nvmf_delete_target(struct spdk_jsonrpc_request *request,
 						 "The specified target doesn't exist, cannot delete it.");
 		free(ctx.name);
 		return;
+	}
+
+	for (subsystem = spdk_nvmf_subsystem_get_first(tgt); subsystem;
+	     subsystem = spdk_nvmf_subsystem_get_next(subsystem)) {
+		if (subsystem->deleting || subsystem->destroying) {
+			spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INTERNAL_ERROR,
+							 "Subsystem deletion already in progress");
+			free(ctx.name);
+			return;
+		}
 	}
 
 	spdk_nvmf_tgt_destroy(tgt, nvmf_rpc_destroy_target_done, request);
@@ -2472,7 +2548,7 @@ _rpc_nvmf_subsystem_query(struct spdk_jsonrpc_request *request,
 		return;
 	}
 
-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, ctx->nqn);
+	subsystem = nvmf_rpc_find_mutable_subsystem(tgt, ctx->nqn);
 	if (!subsystem) {
 		SPDK_ERRLOG("Unable to find subsystem with NQN %s\n", ctx->nqn);
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,

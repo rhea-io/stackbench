@@ -11,6 +11,7 @@
 	spdk_nvmf_tgt_write_config_json;
 	spdk_nvmf_listen_opts_init;
 	spdk_nvmf_tgt_listen_ext;
+	spdk_nvmf_tgt_listen_ext_async;
 	spdk_nvmf_tgt_stop_listen;
 	spdk_nvmf_poll_group_create;
 	spdk_nvmf_get_optimal_poll_group;
@@ -79,6 +80,7 @@
         spdk_nvmf_tgt_pause_polling;
         spdk_nvmf_tgt_resume_polling;
 	spdk_nvmf_transport_listen;
+	spdk_nvmf_transport_listen_async;
 	spdk_nvmf_transport_stop_listen;
 	spdk_nvmf_transport_stop_listen_async;
 	spdk_nvmf_poll_group_dump_stat;
