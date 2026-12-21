@@ -10,6 +10,12 @@
 #include <haproxy/log.h>
 #include <haproxy/proxy.h>
 
+#ifdef USE_SOCKET_MUX
+#include <haproxy/net_mux.h>
+
+/* fatal startup errors, as in haproxy.c: see net_mux_exit() */
+#define exit(status) net_mux_exit(status)
+#endif
 
 unsigned int rlim_fd_cur_at_boot = 0;
 unsigned int rlim_fd_max_at_boot = 0;

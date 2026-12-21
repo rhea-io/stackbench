@@ -91,6 +91,9 @@ int snr_resolution_error_cb(struct resolv_requester *requester, int error_code);
 struct server *snr_check_ip_callback(struct server *srv, void *ip, unsigned char *ip_family);
 struct task *srv_cleanup_idle_conns(struct task *task, void *ctx, unsigned int state);
 void srv_release_conn(struct server *srv, struct connection *conn);
+#ifdef USE_SOCKET_MUX
+void srv_close_thread_idle_conns(void);
+#endif
 struct connection *srv_lookup_conn(struct eb_root *tree, uint64_t hash);
 struct connection *srv_lookup_conn_next(struct connection *conn);
 

@@ -258,6 +258,9 @@ struct listener {
 	struct guid_node guid;		/* GUID global tree node */
 
 	struct li_per_thread *per_thr;  /* per-thread fields (one per thread in the group) */
+#ifdef USE_SOCKET_MUX
+	struct tasklet *owner_sync;     /* applies polling changes requested by other threads, on the owner */
+#endif
 
 	EXTRA_COUNTERS(extra_counters);
 };

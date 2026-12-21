@@ -58,6 +58,10 @@
 #include <assert.h>
 #endif
 
+#ifdef USE_SOCKET_MUX
+#include <evalsync.h>
+#endif
+
 #include <import/sha1.h>
 
 #include <haproxy/acl.h>
@@ -98,6 +102,7 @@
 #include <haproxy/mworker.h>
 #include <haproxy/namespace.h>
 #include <haproxy/net_helper.h>
+#include <haproxy/net_mux.h>
 #include <haproxy/openssl-compat.h>
 #include <haproxy/quic_conn.h>
 #include <haproxy/quic_tp-t.h>
@@ -117,6 +122,7 @@
 #include <haproxy/signal.h>
 #include <haproxy/sock.h>
 #include <haproxy/sock_inet.h>
+#include <haproxy/socket_mux_cfg.h>
 #include <haproxy/ssl_sock.h>
 #include <haproxy/stats-file.h>
 #include <haproxy/stats-t.h>
@@ -131,6 +137,13 @@
 #include <haproxy/vars.h>
 #include <haproxy/version.h>
 
+#ifdef USE_SOCKET_MUX
+/* main() leaves on fatal startup errors through exit(): until the network
+ * owners start, the native controller returns from its entry instead, so
+ * that the engine's executor still cleans up after it (net_mux_exit()).
+ */
+#define exit(status) net_mux_exit(status)
+#endif
 
 /* array of init calls for older platforms */
 DECLARE_INIT_STAGES;
@@ -174,7 +187,12 @@ struct global global = {
 		 }
 	},
 	.tune = {
+#ifdef USE_SOCKET_MUX
+		/* connections stay on their listener's owner */
+		.options = 0,
+#else
 		.options = GTUNE_LISTENER_MQ_OPT,
+#endif
 		.bufsize = (BUFSIZE + 2*sizeof(void *) - 1) & -(2*sizeof(void *)),
 		.bufsize_small = BUFSIZE_SMALL,
 		.maxrewrite = MAXREWRITE,
@@ -1421,7 +1439,9 @@ static void init_args(int argc, char **argv)
 	/* pre-fill in the global tuning options before we let the cmdline
 	 * change them.
 	 */
+#ifndef USE_SOCKET_MUX
 	global.tune.options |= GTUNE_USE_SELECT;  /* select() is always available */
+#endif
 #if defined(USE_POLL)
 	global.tune.options |= GTUNE_USE_POLL;
 #endif
@@ -1440,7 +1460,8 @@ static void init_args(int argc, char **argv)
 #if defined(USE_GETADDRINFO)
 	global.tune.options |= GTUNE_USE_GAI;
 #endif
-#ifdef USE_THREAD
+#if defined(USE_THREAD) && !defined(USE_SOCKET_MUX)
+	/* socket-mux owners never take over another owner's connections */
 	global.tune.options |= GTUNE_IDLE_POOL_SHARED;
 #endif
 	global.tune.options |= GTUNE_STRICT_LIMITS;
@@ -2049,6 +2070,9 @@ static void step_init_2(int argc, char** argv)
 	struct pre_check_fct *prcf;
 	const char *cc, *cflags, *opts;
 
+#ifdef USE_SOCKET_MUX
+	socket_mux_note_parsed_config();
+#endif
 	/* destroy unreferenced defaults proxies  */
 	proxy_destroy_all_unref_defaults();
 
@@ -2086,11 +2110,25 @@ static void step_init_2(int argc, char** argv)
 	cpu_refine_cpusets();
 #endif
 
+#ifdef USE_SOCKET_MUX
+	/* one network owner unless configured otherwise, and each owner is
+	 * its own thread group; explicit mismatches are rejected later.
+	 */
+	if (!global.nbthread)
+		global.nbthread = global.nbtgroups ? global.nbtgroups : 1;
+	if (!global.nbtgroups)
+		global.nbtgroups = global.nbthread;
+#endif
 	/* detect the optimal thread-groups and nbthreads if not set */
 	thread_detect_count();
 
 	/* Note: global.nbthread will be initialized as part of this call */
 	err_code |= check_config_validity();
+#ifdef USE_SOCKET_MUX
+	/* threads and listeners are set up, nothing is bound yet */
+	if (!(err_code & (ERR_ABORT|ERR_FATAL)))
+		err_code |= socket_mux_check_config();
+#endif
 	if (*initial_cwd && chdir(initial_cwd) == -1) {
 		ha_alert("Impossible to get back to initial directory '%s' : %s\n", initial_cwd, strerror(errno));
 		exit(1);
@@ -2405,9 +2443,25 @@ static void step_init_3(void)
 {
 
 	signal_register_fct(SIGQUIT, dump, SIGQUIT);
+#ifndef USE_CALADAN
 	signal_register_fct(SIGUSR1, sig_soft_stop, SIGUSR1);
+#endif
 	signal_register_fct(SIGHUP, sig_dump_state, SIGHUP);
+#ifndef USE_CALADAN
 	signal_register_fct(SIGUSR2, NULL, 0);
+#else
+	/* SIGUSR1 and SIGUSR2 preempt Caladan's kernel threads, which install
+	 * their own handlers when the owners start: HAProxy handles neither
+	 * (no soft stop on SIGUSR1, SIGTERM and SIGINT stop the owners).
+	 */
+#endif
+#ifdef USE_SOCKET_MUX
+	/* the controller turns termination requests into a soft stop so
+	 * that every owner closes what it opened before the process exits
+	 */
+	signal_register_fct(SIGTERM, sig_soft_stop, SIGTERM);
+	signal_register_fct(SIGINT, sig_soft_stop, SIGINT);
+#endif
 
 	/* Always catch SIGPIPE even on platforms which define MSG_NOSIGNAL.
 	 * Some recent FreeBSD setups report broken pipes, and MSG_NOSIGNAL
@@ -2690,6 +2744,12 @@ void deinit(void)
 	 */
 	protocol_unbind_all();
 
+#ifdef USE_SOCKET_MUX
+	/* the owners closed their listeners themselves, the controller has
+	 * no descriptor table (fdtab is NULL here)
+	 */
+	BUG_ON(fdtab);
+#endif
 	for (cur_fd = 0; cur_fd < global.maxsock; cur_fd++) {
 		if (!fdtab || !fdtab[cur_fd].owner)
 			continue;
@@ -2846,6 +2906,9 @@ __attribute__((noreturn)) void deinit_and_exit(int status)
 void run_poll_loop()
 {
 	int next, wake;
+#ifdef USE_SOCKET_MUX
+	int owner_listeners_stopped = 0;
+#endif
 
 	_HA_ATOMIC_OR(&th_ctx->flags, TH_FL_IN_LOOP);
 
@@ -2890,6 +2953,16 @@ void run_poll_loop()
 			int i;
 
 			if (stopping) {
+#ifdef USE_SOCKET_MUX
+				/* each owner stops its own listeners */
+				if (unlikely(soft_stop_listeners_requested()) && !owner_listeners_stopped) {
+					owner_listeners_stopped = 1;
+					thread_isolate();
+					protocol_stop_now();
+					thread_release();
+					wake = 1;
+				}
+#endif
 				/* stop muxes/quic-conns before acknowledging stopping */
 				if (!(tg_ctx->stopping_threads & ti->ltid_bit)) {
 					task_wakeup(mux_stopping_data[tid].task, TASK_WOKEN_OTHER);
@@ -3096,6 +3169,354 @@ void *run_thread_poll_loop(void *data)
 	return NULL;
 }
 
+#ifdef USE_SOCKET_MUX
+/* Socket-mux lifecycle.
+ *
+ * main() runs on the native socket-mux controller, which never touches an
+ * engine descriptor. HAProxy thread <i> is socket-mux worker <i> for its whole
+ * life: it creates its own descriptor tables and engine epoll, binds and
+ * enables its own listeners, serves them, and closes everything it opened
+ * before returning. The controller parses the configuration, starts the
+ * owners, handles signals, joins the owners, then only releases state that
+ * does not involve descriptors.
+ */
+static unsigned int socket_mux_init_turn;    /* index of the owner initializing */
+static unsigned int socket_mux_owners_ready; /* owners done with their init */
+static int socket_mux_owners_abort;          /* the controller gave up starting */
+
+/* The controller and owner 0 are distinct native threads sharing thread 0's
+ * context, whose pool cache lists are accounted in each thread's own
+ * pool_cache_bytes. Each one empties its local caches before the other one
+ * may use them: the controller before starting the owners, every owner
+ * before returning.
+ */
+static void socket_mux_flush_local_pools(void)
+{
+	struct pool_head *pool;
+
+	if (pool_debugging & POOL_DBG_NO_CACHE)
+		return;
+	list_for_each_entry(pool, &pools, list)
+		pool_evict_from_local_cache(pool, 1);
+}
+
+/* Binds and enables the calling owner's listeners, then hands them with the
+ * owner's engine epoll to the backend. Returns 0 on success.
+ */
+static int socket_mux_owner_bind(void)
+{
+	int err;
+
+	err = protocol_bind_all(1);
+	if ((err & ~ERR_WARN) != ERR_NONE) {
+		ha_alert("[%s.main()] thread %u: some protocols failed to start their listeners! Exiting.\n",
+		         progname, tid);
+		return -1;
+	}
+	protocol_enable_all();
+	err = protocol_for_each_own_fd(mux_poller_attach_listener);
+	if (err) {
+		ha_alert("[%s.main()] thread %u: the network engine refused a listener (%s).\n",
+		         progname, tid, strerror(err < 0 ? -err : err));
+		return -1;
+	}
+	return 0;
+}
+
+/* Network owner <index>: the socket-mux equivalent of run_thread_poll_loop().
+ * Signals stay blocked here, the controller handles them.
+ */
+static void socket_mux_run_owner(unsigned int index)
+{
+	struct per_thread_alloc_fct  *ptaf;
+	struct per_thread_init_fct   *ptif;
+	struct per_thread_deinit_fct *ptdf;
+	struct per_thread_free_fct   *ptff;
+	sigset_t handled;
+	int initialized = 0;
+	int shard, sig;
+
+	ha_set_thread(&ha_thread_info[index]);
+
+	/* HAProxy's THREAD_LOCAL state is the native thread-local storage of
+	 * the thread this owner runs on: nothing else may ever use it.
+	 */
+	if (net_mux_owner_check(index, &shard) != 0) {
+#ifdef USE_CALADAN
+		ha_alert("[%s.main()] network owner %u runs without a native thread-local storage block of its own: "
+		         "its thread-local state would not be its own [socket-mux:owner-identity].\n",
+		         progname, index);
+#else
+		ha_alert("[%s.main()] network owner %u must be the only worker of shard %u but runs on shard %d: "
+		         "its thread-local state would not be its own [socket-mux:owner-identity].\n",
+		         progname, index, index, shard);
+#endif
+		/* Reported as every startup failure is, and as Knot reports
+		 * them: this owner never reports ready, so the controller
+		 * gives up the start and exits non-zero before it ever
+		 * contacts the benchmark coordinator. Neither readiness nor
+		 * an evalsync abort is sent: the coordinator sees a client
+		 * which never became ready.
+		 */
+		goto out;
+	}
+
+	/* Executors starting each owner on a thread of its own let it inherit
+	 * the controller's mask. Seastar's reactor threads exist before
+	 * HAProxy starts, and shard 0's leaves several signals unblocked:
+	 * block every signal HAProxy handles on the thread this owner runs on,
+	 * so that only the controller receives them. HAProxy handles none of
+	 * the signals Seastar uses. Caladan owners are green threads: their
+	 * kernel thread's mask is Caladan's, inherited from the controller
+	 * (see socket_mux_run_controller()), and stays as it is.
+	 */
+	sigemptyset(&handled);
+	for (sig = 1; sig < MAX_SIGNAL && sig < NSIG; sig++)
+		if (!LIST_ISEMPTY(&signal_state[sig].handlers))
+			sigaddset(&handled, sig);
+#ifndef USE_CALADAN
+	ha_sigmask(SIG_BLOCK, &handled, NULL);
+#endif
+
+	ha_thread_set_pthread();
+	/* placement belongs to the engine's executor: no cpu-map here */
+	clock_set_local_source();
+	ha_thread_info[tid].pth_id = ha_get_pthread_id(tid);
+	ha_thread_info[tid].stack_top = __builtin_frame_address(0);
+	ha_thread_info[tid].ring_queue =
+		(tid % MIN(global.nbthread,
+			   (global.tune.ring_queues ?
+			    global.tune.ring_queues :
+			    RING_DFLT_QUEUES))) % RING_WAIT_QUEUES;
+
+	thread_harmless_end();
+	thread_idle_end();
+	_HA_ATOMIC_OR(&th_ctx->flags, TH_FL_STARTED);
+	clock_init_thread_date();
+
+	/* Owners initialize one at a time in index order, as threads do under
+	 * run_thread_poll_loop()'s mutex. Executors starting each owner once
+	 * the previous one is ready never wait here; Seastar starts every
+	 * shard's worker at once. The wait yields to the engine.
+	 */
+	while (_HA_ATOMIC_LOAD(&socket_mux_init_turn) != index) {
+		if (_HA_ATOMIC_LOAD(&socket_mux_owners_abort))
+			goto out;
+		net_mux_yield();
+	}
+
+	list_for_each_entry(ptaf, &per_thread_alloc_list, list) {
+		if (!ptaf->fct()) {
+			ha_alert("failed to allocate resources for thread %u.\n", tid);
+			goto out;
+		}
+	}
+
+	list_for_each_entry(ptif, &per_thread_init_list, list) {
+		if (!ptif->fct()) {
+			ha_alert("failed to initialize thread %u.\n", tid);
+			goto out;
+		}
+	}
+	initialized = 1;
+
+	if (socket_mux_owner_bind() != 0)
+		goto out;
+
+	net_mux_owner_ready();
+	_HA_ATOMIC_STORE(&socket_mux_init_turn, index + 1);
+
+	/* Cooperative start barrier: nobody serves before every owner is
+	 * ready, and the controller may give up if one of them fails.
+	 */
+	_HA_ATOMIC_INC(&socket_mux_owners_ready);
+	while (_HA_ATOMIC_LOAD(&socket_mux_owners_ready) < global.nbthread) {
+		if (_HA_ATOMIC_LOAD(&socket_mux_owners_abort))
+			goto out;
+		net_mux_yield();
+	}
+
+#if defined(PR_SET_NO_NEW_PRIVS) && defined(USE_PRCTL)
+	if (!(global.tune.options & GTUNE_INSECURE_SETUID) && !master) {
+		static int warn_fail;
+		if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1 && !_HA_ATOMIC_FETCH_ADD(&warn_fail, 1)) {
+			ha_warning("Failed to disable setuid, please report to developers with detailed "
+				   "information about your operating system. You can silence this warning "
+				   "by adding 'insecure-setuid-wanted' in the 'global' section.\n");
+		}
+	}
+#endif
+	/* No RLIMIT_NPROC here: engines may need to start threads later. */
+
+	run_poll_loop();
+
+ out:
+	if (initialized) {
+		/* owner teardown: its own listeners and idle connections */
+		protocol_unbind_all();
+		srv_close_thread_idle_conns();
+
+		list_for_each_entry(ptdf, &per_thread_deinit_list, list)
+			ptdf->fct();
+
+		list_for_each_entry(ptff, &per_thread_free_list, list)
+			ptff->fct();
+	}
+	socket_mux_flush_local_pools();
+
+	if (!_HA_ATOMIC_AND_FETCH(&ha_tgroup_info[ti->tgid-1].threads_enabled, ~ti->ltid_bit))
+		_HA_ATOMIC_AND(&all_tgroups_mask, ~tg->tgid_bit);
+	if (!_HA_ATOMIC_AND_FETCH(&tg_ctx->stopping_threads, ~ti->ltid_bit))
+		_HA_ATOMIC_AND(&stopping_tgroup_mask, ~tg->tgid_bit);
+}
+
+/* Returns non-zero if a stop was requested while the owners started: a stop
+ * signal still blocked on the controller, or one already queued or processed
+ * by thread 0.
+ */
+static int socket_mux_stop_requested(void)
+{
+	sigset_t pending;
+
+	if (sigpending(&pending) == 0 &&
+	    (sigismember(&pending, SIGTERM) == 1 || sigismember(&pending, SIGINT) == 1
+#ifndef USE_CALADAN
+	     /* a preemption signal on Caladan, see step_init_3() */
+	     || sigismember(&pending, SIGUSR1) == 1
+#endif
+	     ))
+		return 1;
+	return _HA_ATOMIC_LOAD(&signal_state[SIGTERM].count) ||
+	       _HA_ATOMIC_LOAD(&signal_state[SIGINT].count) ||
+	       _HA_ATOMIC_LOAD(&signal_state[SIGUSR1].count) ||
+	       _HA_ATOMIC_LOAD(&stopping);
+}
+
+/* Runs the rest of main() on the native controller: starts the owners, waits
+ * for them to stop, then releases what remains and returns the exit status,
+ * so that the engine's executor cleans up after it.
+ *
+ * With EVALSYNC_EXPERIMENT_ID and EVALSYNC_CLIENT_ID set, the controller also
+ * reports to the benchmark coordinator: ready and measuring once every owner
+ * serves its listeners, then the end of the measurement once all of them
+ * stopped, or an abort if one of them failed meanwhile. A failure or a stop
+ * request before the owners serve is never reported as ready. The coordinator
+ * is a control-plane library of the controller only: no owner and no engine
+ * poll ever sees it.
+ */
+static int socket_mux_run_controller(void)
+{
+	sigset_t blocked_sig, old_sig;
+#ifdef USE_CALADAN
+	sigset_t preempt_sig;
+#endif
+	const char *sync_error = NULL;
+	int coordinated, measuring = 0;
+	int ret;
+
+	/* the owners inherit a mask blocking the signals the controller
+	 * handles, as in setup_extra_threads()
+	 */
+	sigfillset(&blocked_sig);
+	sigdelset(&blocked_sig, SIGPROF);
+	sigdelset(&blocked_sig, SIGBUS);
+	sigdelset(&blocked_sig, SIGFPE);
+	sigdelset(&blocked_sig, SIGILL);
+	sigdelset(&blocked_sig, SIGSEGV);
+#ifdef USE_CALADAN
+	/* Caladan's kernel threads, created by the start, inherit this mask
+	 * and must receive SIGUSR1 and SIGUSR2, its preemption signals. The
+	 * controller blocks them again once these threads exist: their
+	 * handlers only work on a Caladan kernel thread.
+	 */
+	sigemptyset(&preempt_sig);
+	sigaddset(&preempt_sig, SIGUSR1);
+	sigaddset(&preempt_sig, SIGUSR2);
+	sigdelset(&blocked_sig, SIGUSR1);
+	sigdelset(&blocked_sig, SIGUSR2);
+#endif
+	pthread_sigmask(SIG_SETMASK, &blocked_sig, &old_sig);
+
+	/* From here until the owners are joined, the controller runs no
+	 * HAProxy code that may use thread 0's context.
+	 */
+	socket_mux_flush_local_pools();
+	ret = net_mux_start_owners(global.nbthread, socket_mux_run_owner);
+#ifdef USE_CALADAN
+	pthread_sigmask(SIG_BLOCK, &preempt_sig, NULL);
+	sigaddset(&blocked_sig, SIGUSR1);
+	sigaddset(&blocked_sig, SIGUSR2);
+#endif
+
+	if (ret < 0) {
+		/* never reported to the coordinator, see socket_mux_run_owner() */
+		_HA_ATOMIC_STORE(&socket_mux_owners_abort, 1);
+		net_mux_join_owners();
+		ha_alert("[%s.main()] failed to start the network owners (%s).\n",
+		         progname, strerror(-ret));
+		return 1;
+	}
+
+	/* as in main(), once the owners run; no allocation here */
+	global.mode &= ~MODE_STARTING;
+	reset_usermsgs_ctx();
+
+	/* Every owner has bound and enabled its listeners and handed them to
+	 * its engine: the benchmark may start. Signals stay blocked while the
+	 * coordinator is called, so that none interrupts it; a pending one is
+	 * handled right after.
+	 */
+	coordinated = getenv("EVALSYNC_EXPERIMENT_ID") && getenv("EVALSYNC_CLIENT_ID");
+	if (socket_mux_stop_requested()) {
+		ha_notice("[%s.main()] stop requested while the network owners started: readiness not reported.\n",
+		          progname);
+		coordinated = 0;
+	}
+	if (coordinated) {
+		if (evalsync_init_env() != 0)
+			sync_error = "cannot connect to the benchmark coordinator";
+		else if (evalsync_ready() != 0 || evalsync_measure_start() != 0)
+			sync_error = "cannot report readiness to the benchmark coordinator";
+		else
+			measuring = 1;
+	}
+
+	/* only the controller handles signals */
+#ifdef USE_CALADAN
+	/* all but Caladan's */
+	pthread_sigmask(SIG_SETMASK, &preempt_sig, NULL);
+#else
+	haproxy_unblock_signals();
+#endif
+
+	/* stop the owners as SIGTERM does, then report the failure */
+	if (sync_error)
+		raise(SIGTERM);
+
+	ret = net_mux_join_owners();
+	pthread_sigmask(SIG_SETMASK, &blocked_sig, NULL);
+	if (ret < 0)
+		ha_alert("[%s.main()] a network owner failed (%s).\n", progname, strerror(-ret));
+
+	if (measuring) {
+		if (ret < 0)
+			evalsync_abort();
+		else if (evalsync_measure_end() != 0 || evalsync_stop() != 0)
+			sync_error = "cannot report the end of the measurement to the benchmark coordinator";
+	}
+	if (coordinated)
+		evalsync_fini();
+	if (sync_error)
+		ha_alert("[%s.main()] %s.\n", progname, sync_error);
+	if (ret < 0 || sync_error)
+		return 1;
+
+	global.mode |= MODE_STOPPING;
+	deinit();
+	return 0;
+}
+#endif /* USE_SOCKET_MUX */
+
 /* set uid/gid depending on global settings */
 static void set_identity(const char *program_name)
 {
@@ -3135,6 +3556,27 @@ static void set_identity(const char *program_name)
 	}
 #endif
 }
+
+#ifdef USE_SOCKET_MUX
+/* HAProxy's main() runs on the native socket-mux controller. Arguments after
+ * a standalone "--" are the network engine's (so HAProxy's own "--" list of
+ * configuration files cannot be used, use -f).
+ */
+int haproxy_main(int argc, char **argv);
+
+int main(int argc, char **argv)
+{
+	int ret = net_mux_controller_run(argc, argv, haproxy_main);
+
+	if (ret < 0) {
+		fprintf(stderr, "[%s] cannot start the socket-mux controller: %s\n", argv[0], strerror(-ret));
+		return 1;
+	}
+	return ret;
+}
+
+#define main haproxy_main
+#endif
 
 int main(int argc, char **argv)
 {
@@ -3255,6 +3697,14 @@ int main(int argc, char **argv)
 	 */
 	set_verbosity();
 
+#ifdef USE_SOCKET_MUX
+	/* reject process modes the network owners cannot run in before any
+	 * of them is applied
+	 */
+	if (socket_mux_check_modes(global.mode, old_unixsocket, nb_oldpids))
+		exit(1);
+#endif
+
 	/* Add entries for master and worker in proc_list, create sockpair,
 	 * that will be copied to both processes after master-worker fork to
 	 * enable the master CLI at worker side (worker can send messages to master),
@@ -3343,7 +3793,12 @@ int main(int argc, char **argv)
 	if (!master && old_unixsocket)
 		get_listeners_fd();
 
+#ifndef USE_SOCKET_MUX
 	bind_listeners();
+#else
+	/* each network owner binds its own listeners, see socket_mux_run_owner() */
+	(void)bind_listeners;
+#endif
 
 	/* worker context: now listeners fds were transferred from the previous
 	 * worker, all listeners fd are bound. So we can close ipc_fd[0]s of all
@@ -3379,9 +3834,15 @@ int main(int argc, char **argv)
 	 */
 	sock_drop_unused_old_sockets();
 
+#ifndef USE_SOCKET_MUX
 	/* prepare pause/play signals */
 	signal_register_fct(SIGTTOU, sig_pause, SIGTTOU);
 	signal_register_fct(SIGTTIN, sig_listen, SIGTTIN);
+#else
+	/* pausing would make the controller act on the owners' listeners */
+	(void)sig_pause;
+	(void)sig_listen;
+#endif
 
 	/* Apply verbosity modes, check the process current nofile limit,
 	 * update the ready date and close the pidfile.
@@ -3594,6 +4055,13 @@ int main(int argc, char **argv)
 #endif
 	}
 
+
+#ifdef USE_SOCKET_MUX
+	/* Start the network owners, serve until they all stopped, then return
+	 * the exit status.
+	 */
+	return socket_mux_run_controller();
+#endif
 
 	/* start threads 2 and above */
 	setup_extra_threads(&run_thread_poll_loop);

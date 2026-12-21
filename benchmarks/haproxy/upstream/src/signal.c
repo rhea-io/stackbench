@@ -38,6 +38,23 @@ DECLARE_STATIC_POOL(pool_head_sig_handlers, "sig_handlers", sizeof(struct sig_ha
  */
 void signal_handler(int sig)
 {
+#ifdef USE_SOCKET_MUX
+	/* Network owners block signals, so this runs on the native controller,
+	 * or on any thread for signal zero. It only updates atomic counters
+	 * then rings thread 0's doorbell: thread 0 processes the signals and
+	 * nothing here races with __signal_process_queue().
+	 */
+	if (sig < 0 || sig >= MAX_SIGNAL) {
+		signal(sig, SIG_IGN);
+		return;
+	}
+	_HA_ATOMIC_INC(&signal_state[sig].count);
+	HA_ATOMIC_STORE(&signal_queue_len, 1); /* publishes the count */
+	if (sig)
+		signal(sig, signal_handler); /* re-arm signal */
+	wake_thread(0);
+	return;
+#endif
 	/* inform callees to be careful, we're in a signal handler! */
 	_HA_ATOMIC_OR(&th_ctx->flags, TH_FL_IN_SIG_HANDLER);
 
@@ -77,6 +94,34 @@ void __signal_process_queue()
 	int sig, cur_pos = 0;
 	struct signal_descriptor *desc;
 	sigset_t old_sig;
+
+#ifdef USE_SOCKET_MUX
+	/* see signal_handler(): <signal_queue_len> only tells that some count
+	 * changed. Handlers queueing other signals (e.g. signal zero) are
+	 * caught by the next round.
+	 */
+	(void)cur_pos;
+	(void)old_sig;
+	while (HA_ATOMIC_XCHG(&signal_queue_len, 0)) {
+		for (sig = 0; sig < MAX_SIGNAL; sig++) {
+			struct sig_handler *sh, *shb;
+			int count;
+
+			desc = &signal_state[sig];
+			count = _HA_ATOMIC_LOAD(&desc->count);
+			if (!count)
+				continue;
+			list_for_each_entry_safe(sh, shb, &desc->handlers, list) {
+				if ((sh->flags & SIG_F_TYPE_FCT) && sh->handler)
+					((void (*)(struct sig_handler *))sh->handler)(sh);
+				else if ((sh->flags & SIG_F_TYPE_TASK) && sh->handler)
+					task_wakeup(sh->handler, TASK_WOKEN_SIGNAL);
+			}
+			_HA_ATOMIC_SUB(&desc->count, count);
+		}
+	}
+	return;
+#endif
 
 	/* block signal delivery during processing */
 	ha_sigmask(SIG_SETMASK, &blocked_sig, &old_sig);
@@ -166,7 +211,14 @@ void deinit_signals()
 	struct sig_handler *sh, *shb;
 
 	for (sig = 0; sig < MAX_SIGNAL; sig++) {
+#ifdef USE_CALADAN
+		/* SIGUSR1 and SIGUSR2 stay Caladan's: its kernel threads
+		 * outlive the owners (see step_init_3())
+		 */
+		if (sig != SIGPROF && sig != SIGUSR1 && sig != SIGUSR2)
+#else
 		if (sig != SIGPROF)
+#endif
 			signal(sig, SIG_DFL);
 		list_for_each_entry_safe(sh, shb, &signal_state[sig].handlers, list) {
 			LIST_DELETE(&sh->list);

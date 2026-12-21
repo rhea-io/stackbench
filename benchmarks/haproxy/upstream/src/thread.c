@@ -43,6 +43,7 @@
 #include <haproxy/fd.h>
 #include <haproxy/global.h>
 #include <haproxy/log.h>
+#include <haproxy/net_mux.h>
 #include <haproxy/thread.h>
 #include <haproxy/tools.h>
 
@@ -249,6 +250,16 @@ void setup_extra_threads(void *(*handler)(void *))
 		pthread_create(&ha_pthread[i], NULL, handler, &ha_thread_info[i]);
 }
 
+#ifdef USE_SOCKET_MUX
+/* Records the calling network owner as the pthread of thread <tid>: owners
+ * are started by the socket-mux executor, not by setup_extra_threads().
+ */
+void ha_thread_set_pthread(void)
+{
+	ha_pthread[tid] = pthread_self();
+}
+#endif
+
 /* waits for all threads to terminate. Does nothing when threads are
  * disabled.
  */
@@ -352,7 +363,10 @@ void ha_tkillall(int sig)
 
 void ha_thread_relax(void)
 {
-#ifdef _POSIX_PRIORITY_SCHEDULING
+#ifdef USE_CALADAN
+	/* network owners are Caladan green threads, see net_mux_relax() */
+	net_mux_relax();
+#elif defined(_POSIX_PRIORITY_SCHEDULING)
 	sched_yield();
 #else
 	pl_cpu_relax();

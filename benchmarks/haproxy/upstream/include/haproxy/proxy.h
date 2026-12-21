@@ -46,6 +46,10 @@ void proxy_cond_pause(struct proxy *p);
 void proxy_cond_resume(struct proxy *p);
 void proxy_cond_disable(struct proxy *p);
 void soft_stop(void);
+#ifdef USE_SOCKET_MUX
+/* non-zero once each network owner must stop its own listeners */
+int soft_stop_listeners_requested(void);
+#endif
 int pause_proxy(struct proxy *p);
 int resume_proxy(struct proxy *p);
 void stop_proxy(struct proxy *p);

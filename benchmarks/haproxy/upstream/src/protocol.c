@@ -15,6 +15,7 @@
 
 #include <haproxy/api.h>
 #include <haproxy/errors.h>
+#include <haproxy/fd.h>
 #include <haproxy/global.h>
 #include <haproxy/list.h>
 #include <haproxy/listener.h>
@@ -120,6 +121,17 @@ int protocol_supports_flag(struct protocol *proto, uint flag)
 	return 0;
 }
 
+#ifdef USE_SOCKET_MUX
+/* In socket-mux builds each network owner binds, enables, stops and unbinds
+ * only its own receivers: their descriptors only exist in its own tables. The
+ * native controller owns none.
+ */
+static inline int protocol_rx_is_foreign(const struct receiver *rx)
+{
+	return !fd_owner_thread() || rx->bind_tgroup != tgid;
+}
+#endif
+
 #ifdef USE_QUIC
 /* Return 1 if QUIC protocol may be bound, 0 if no, depending on the tuning
  * parameters.
@@ -149,6 +161,10 @@ int protocol_bind_all(int verbose)
 	list_for_each_entry(proto, &protocols, list) {
 		list_for_each_entry(receiver, &proto->receivers, proto_list) {
 			listener = LIST_ELEM(receiver, struct listener *, rx);
+#ifdef USE_SOCKET_MUX
+			if (protocol_rx_is_foreign(receiver))
+				continue;
+#endif
 #ifdef USE_QUIC
 			if ((proto == &proto_quic4 || proto == &proto_quic6) &&
 			    !protocol_may_bind_quic(listener))
@@ -199,6 +215,15 @@ int protocol_bind_all(int verbose)
 			}
 			if (lerr & ERR_ABORT)
 				break;
+#ifdef USE_SOCKET_MUX
+			if (!(lerr & ~ERR_WARN) && !listener_owner_init(listener)) {
+				ha_alert("Starting [%s:%d] for %s %s: protocol %s: out of memory.\n",
+				         listener->bind_conf->file, listener->bind_conf->line,
+				         proxy_type_str(listener->bind_conf->frontend),
+				         listener->bind_conf->frontend->id, proto->name);
+				err |= ERR_FATAL | ERR_ALERT;
+			}
+#endif
 		}
 		if (err & ERR_ABORT)
 			break;
@@ -221,8 +246,16 @@ int protocol_unbind_all(void)
 	err = 0;
 	HA_SPIN_LOCK(PROTO_LOCK, &proto_lock);
 	list_for_each_entry(proto, &protocols, list) {
-		list_for_each_entry(listener, &proto->receivers, rx.proto_list)
+		list_for_each_entry(listener, &proto->receivers, rx.proto_list) {
+#ifdef USE_SOCKET_MUX
+			if (protocol_rx_is_foreign(&listener->rx))
+				continue;
 			unbind_listener(listener);
+			listener_owner_release(listener);
+#else
+			unbind_listener(listener);
+#endif
+		}
 	}
 	HA_SPIN_UNLOCK(PROTO_LOCK, &proto_lock);
 	return err;
@@ -239,8 +272,16 @@ void protocol_stop_now(void)
 
 	HA_SPIN_LOCK(PROTO_LOCK, &proto_lock);
 	list_for_each_entry(proto, &protocols, list) {
-		list_for_each_entry_safe(listener, lback, &proto->receivers, rx.proto_list)
+		list_for_each_entry_safe(listener, lback, &proto->receivers, rx.proto_list) {
+#ifdef USE_SOCKET_MUX
+			if (protocol_rx_is_foreign(&listener->rx))
+				continue;
 			stop_listener(listener, 0, 1, 0);
+			listener_owner_release(listener);
+#else
+			stop_listener(listener, 0, 1, 0);
+#endif
+		}
 	}
 	HA_SPIN_UNLOCK(PROTO_LOCK, &proto_lock);
 }
@@ -289,6 +330,32 @@ int protocol_resume_all(void)
 	return err;
 }
 
+#ifdef USE_SOCKET_MUX
+/* Calls <fct> with the descriptor of each bound receiver of the calling
+ * owner, stopping at the first non-zero return, which is returned.
+ */
+int protocol_for_each_own_fd(int (*fct)(int fd))
+{
+	struct protocol *proto;
+	struct receiver *receiver;
+	int ret = 0;
+
+	HA_SPIN_LOCK(PROTO_LOCK, &proto_lock);
+	list_for_each_entry(proto, &protocols, list) {
+		list_for_each_entry(receiver, &proto->receivers, proto_list) {
+			if (protocol_rx_is_foreign(receiver) || !(receiver->flags & RX_F_BOUND))
+				continue;
+			ret = fct(receiver->fd);
+			if (ret)
+				goto end;
+		}
+	}
+ end:
+	HA_SPIN_UNLOCK(PROTO_LOCK, &proto_lock);
+	return ret;
+}
+#endif
+
 /* enables all listeners of all registered protocols. This is intended to be
  * used after a fork() to enable reading on all file descriptors. Returns
  * composition of ERR_NONE.
@@ -300,8 +367,13 @@ int protocol_enable_all(void)
 
 	HA_SPIN_LOCK(PROTO_LOCK, &proto_lock);
 	list_for_each_entry(proto, &protocols, list) {
-		list_for_each_entry(listener, &proto->receivers, rx.proto_list)
+		list_for_each_entry(listener, &proto->receivers, rx.proto_list) {
+#ifdef USE_SOCKET_MUX
+			if (protocol_rx_is_foreign(&listener->rx))
+				continue;
+#endif
 			enable_listener(listener);
+		}
 	}
 	HA_SPIN_UNLOCK(PROTO_LOCK, &proto_lock);
 	return ERR_NONE;

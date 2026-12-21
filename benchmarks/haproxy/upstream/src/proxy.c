@@ -2325,6 +2325,16 @@ struct task *hard_stop(struct task *t, void *context, unsigned int state)
 	return t;
 }
 
+#ifdef USE_SOCKET_MUX
+/* set once the soft-stop must unbind the listeners */
+static int soft_stop_listeners;
+
+int soft_stop_listeners_requested(void)
+{
+	return _HA_ATOMIC_LOAD(&soft_stop_listeners);
+}
+#endif
+
 /* perform the soft-stop right now (i.e. unbind listeners) */
 static void do_soft_stop_now()
 {
@@ -2350,6 +2360,18 @@ static void do_soft_stop_now()
 		}
 	}
 
+#ifdef USE_SOCKET_MUX
+	{
+		int thr;
+
+		/* listeners only exist in their owner's tables: each owner
+		 * stops its own ones once it sees this (run_poll_loop())
+		 */
+		_HA_ATOMIC_STORE(&soft_stop_listeners, 1);
+		for (thr = 0; thr < global.nbthread; thr++)
+			wake_thread(thr);
+	}
+#else
 	/* we isolate so that we have a chance of stopping listeners in other groups */
 	thread_isolate();
 
@@ -2357,6 +2379,7 @@ static void do_soft_stop_now()
 	protocol_stop_now();
 
 	thread_release();
+#endif
 
 	/* Loop on proxies to stop backends */
 	p = proxies_list;

@@ -96,6 +96,20 @@ void dequeue_all_listeners(void);
 /* Dequeues all listeners waiting for a resource in proxy <px>'s queue */
 void dequeue_proxy_listeners(struct proxy *px, int lpx);
 
+#ifdef USE_SOCKET_MUX
+/* Returns 0 if the calling thread owns <l>'s receiver and may change its
+ * polling. Otherwise asks the owner to make the polling follow the listener's
+ * current state, and returns 1. Must be called with the listener's lock held.
+ */
+int listener_defer_to_owner(struct listener *l);
+
+/* Sets up or releases the owner-side part of a listener bound by the calling
+ * owner. listener_owner_init() returns 0 on failure.
+ */
+int listener_owner_init(struct listener *l);
+void listener_owner_release(struct listener *l);
+#endif
+
 /* This function closes the listening socket for the specified listener,
  * provided that it's already in a listening state. The listener enters the
  * LI_ASSIGNED state, except if the FD is not closed, in which case it may

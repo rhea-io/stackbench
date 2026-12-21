@@ -725,6 +725,69 @@ void dequeue_proxy_listeners(struct proxy *px, int lpx)
 }
 
 
+#ifdef USE_SOCKET_MUX
+/* Runs on the owner of listener <l>: makes the polling of its descriptor
+ * follow the listener's state after another thread changed it, e.g. when
+ * relaxing it from the global or the proxy's queue. Engine descriptors only
+ * exist in their owner's tables, so no other thread may touch them.
+ */
+static struct task *listener_owner_sync(struct task *t, void *context, unsigned int state)
+{
+	struct listener *l = context;
+
+	HA_RWLOCK_WRLOCK(LISTENER_LOCK, &l->lock);
+	if (l->rx.flags & RX_F_BOUND) {
+		BUG_ON(l->rx.bind_tgroup != tgid);
+		if (l->state == LI_READY)
+			fd_want_recv(l->rx.fd);
+		else
+			fd_stop_recv(l->rx.fd);
+	}
+	HA_RWLOCK_WRUNLOCK(LISTENER_LOCK, &l->lock);
+	return t;
+}
+
+int listener_defer_to_owner(struct listener *l)
+{
+	if (l->rx.bind_tgroup == tgid)
+		return 0;
+
+	/* the owner applies the state, whatever it has become by then */
+	if (l->owner_sync)
+		tasklet_wakeup(l->owner_sync);
+	return 1;
+}
+
+int listener_owner_init(struct listener *l)
+{
+	struct tasklet *tl;
+
+	BUG_ON(l->rx.bind_tgroup != tgid);
+	tl = tasklet_new();
+	if (!tl)
+		return 0;
+	tl->process = listener_owner_sync;
+	tl->context = l;
+	tl->tid = tid;
+	HA_RWLOCK_WRLOCK(LISTENER_LOCK, &l->lock);
+	l->owner_sync = tl;
+	HA_RWLOCK_WRUNLOCK(LISTENER_LOCK, &l->lock);
+	return 1;
+}
+
+void listener_owner_release(struct listener *l)
+{
+	struct tasklet *tl;
+
+	BUG_ON(l->rx.bind_tgroup != tgid);
+	HA_RWLOCK_WRLOCK(LISTENER_LOCK, &l->lock);
+	tl = l->owner_sync;
+	l->owner_sync = NULL;
+	HA_RWLOCK_WRUNLOCK(LISTENER_LOCK, &l->lock);
+	tasklet_free(tl);
+}
+#endif
+
 /* default function used to unbind a listener. This is for use by standard
  * protocols working on top of accepted sockets. The receiver's rx_unbind()
  * will automatically be used after the listener is disabled if the socket is

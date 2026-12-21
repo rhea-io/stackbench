@@ -91,6 +91,13 @@ int protocol_resume_all(void);
  */
 int protocol_enable_all(void);
 
+#ifdef USE_SOCKET_MUX
+/* Calls <fct> with the descriptor of each bound receiver of the calling
+ * network owner until it returns non-zero, which is returned.
+ */
+int protocol_for_each_own_fd(int (*fct)(int fd));
+#endif
+
 /* returns the protocol associated to family <family> with proto_type among the
  * supported protocol types, and ctrl_type of either SOCK_STREAM or SOCK_DGRAM
  * depending on the requested values, or NULL if not found.

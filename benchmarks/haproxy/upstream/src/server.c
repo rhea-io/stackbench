@@ -7376,6 +7376,15 @@ static void srv_close_idle_conns(struct server *srv)
 	struct eb_root **cleaned_tree;
 	int i;
 
+#ifdef USE_SOCKET_MUX
+	/* each owner closed its own ones before exiting, see
+	 * srv_close_thread_idle_conns(): the deinit runs on the controller,
+	 * which may not touch engine descriptors.
+	 */
+	(void)cleaned_tree;
+	(void)i;
+	return;
+#endif
 	for (i = 0; i < global.nbthread; ++i) {
 		struct eb_root *conn_trees[] = {
 			&srv->per_thr[i].idle_conns,
@@ -7399,6 +7408,45 @@ static void srv_close_idle_conns(struct server *srv)
 }
 
 REGISTER_SERVER_DEINIT(srv_close_idle_conns);
+
+#ifdef USE_SOCKET_MUX
+/* Closes the calling owner's remaining idle server connections, when it
+ * leaves its polling loop. Only its own trees are visited: the descriptors
+ * belong to its engine.
+ */
+void srv_close_thread_idle_conns(void)
+{
+	struct proxy *px;
+	struct server *srv;
+	struct eb_root **cleaned_tree;
+
+	for (px = proxies_list; px; px = px->next) {
+		for (srv = px->srv; srv; srv = srv->next) {
+			struct eb_root *conn_trees[4] = { NULL };
+
+			if (!srv->per_thr)
+				continue;
+
+			conn_trees[0] = &srv->per_thr[tid].idle_conns;
+			conn_trees[1] = &srv->per_thr[tid].safe_conns;
+			conn_trees[2] = &srv->per_thr[tid].avail_conns;
+			HA_SPIN_LOCK(IDLE_CONNS_LOCK, &idle_conns[tid].idle_conns_lock);
+			for (cleaned_tree = conn_trees; *cleaned_tree; ++cleaned_tree) {
+				while (!eb_is_empty(*cleaned_tree)) {
+					struct ebmb_node *node = ebmb_first(*cleaned_tree);
+					struct conn_hash_node *conn_hash_node = ebmb_entry(node, struct conn_hash_node, node);
+					struct connection *conn = conn_hash_node->conn;
+
+					if (conn->ctrl->ctrl_close)
+						conn->ctrl->ctrl_close(conn);
+					conn_delete_from_tree(conn);
+				}
+			}
+			HA_SPIN_UNLOCK(IDLE_CONNS_LOCK, &idle_conns[tid].idle_conns_lock);
+		}
+	}
+}
+#endif
 
 /* config parser for global "tune.idle-pool.shared", accepts "on" or "off" */
 static int cfg_parse_idle_pool_shared(char **args, int section_type, struct proxy *curpx,
