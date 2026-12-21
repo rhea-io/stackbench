@@ -47,29 +47,9 @@ let
       spdk = stdenv.mkDerivation {
         pname = "spdk";
         version = "23.05";
-        src = pkgs.fetchFromGitHub {
-          owner = "spdk";
-          repo = "spdk";
-          rev = "v23.05";
-          hash = "sha256-9fcmPx6PS5KlrHa+wL8SaCkK5mENmBDHir9X5ohiKHE=";
-          fetchSubmodules = true;
-        };
-        patches = [
-          ./patches/0001-add-support-for-profiling-build.patch
-          ./patches/0002-replace-spdk_init-with-spdk_env_dpdk_post_init.patch
-          ./patches/0003-nvmf-tcp-add-one-accept-poller-per-qpair.patch
-          ./patches/0004-add-support-for-external-DPDK-initialization-in.patch
-          ./patches/0005-current-dpdk-and-external-init.patch
-          ./patches/0006-support-exact-dpdk-24.11.0-and-25.07.0.patch
-          ./patches/0007-count-enabled-eal-cores.patch
-        ] ++ pkgs.lib.optionals greenExecution [
-          ./patches/0008-worker-execution.patch
-          ./patches/0009-worker-controller-bootstrap.patch
-        ] ++ pkgs.lib.optionals nativeExecution [
-          ./patches/0010-native-reactor-lifecycle.patch
-        ] ++ pkgs.lib.optionals dpdkFromStack [
-          ./patches/0011-support-exact-dpdk-26.03.0.patch
-        ];
+        # SPDK v23.05 and its isa-l submodule, vendored (upstream.json) with our changes;
+        # the backend's execution and DPDK switches are configure flags (below).
+        src = pkgs.lib.cleanSource ./upstream;
         NIX_ENFORCE_NO_NATIVE = 0;
         # ntcp's DPDK is static only: its libdpdk.pc requires (Requires.private) and
         # links the libraries the shim's own build has (stacks/ntcp dpdkStaticDeps).
@@ -97,13 +77,20 @@ let
           ++ pkgs.lib.optional profiling "--enable-profiling"
           ++ pkgs.lib.optional (sanitizer == "address") "--enable-asan"
           ++ pkgs.lib.optional (sanitizer == "undefined") "--enable-ubsan"
-          ++ pkgs.lib.optional (sanitizer == "thread") "--enable-tsan";
+          ++ pkgs.lib.optional (sanitizer == "thread") "--enable-tsan"
+          ++ pkgs.lib.optional greenExecution "--enable-worker-execution"
+          ++ pkgs.lib.optional nativeExecution "--enable-native-execution"
+          ++ pkgs.lib.optional dpdkFromStack "--enable-dpdk-26-03";
       };
     in
     stdenv.mkDerivation (finalAttrs: {
       pname = "spdk-userspace-${backend}";
       version = "0.0.1";
-      src = libs.sourceOf ./.;
+      # Without the vendored SPDK tree: only the spdk derivation builds it.
+      src = pkgs.lib.cleanSourceWith {
+        src = libs.sourceOf ./.;
+        filter = path: type: path != toString ./upstream && path != toString ./upstream.json;
+      };
       dontStrip = backend == "ix" || record.debug;
       stackbenchBackend = backend;
       socketMuxPkgs = socketMuxPkg;
