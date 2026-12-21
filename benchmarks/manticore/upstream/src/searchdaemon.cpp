@@ -16,6 +16,7 @@
 #include "sphinxstd.h"
 #include "searchdaemon.h"
 #include "coroutine.h"
+#include "mux_owner.h"
 
 #if _WIN32
 	#define USE_PSI_INTERFACE 1
@@ -555,11 +556,14 @@ const char* sphSockError( int )
 #endif
 
 
+// on socket-mux network owners, socket errors are the engine's (mux_errno), kept by the owner core
 int sphSockGetErrno()
 {
 #if _WIN32
 	return WSAGetLastError();
 #else
+	if ( int* pMuxErrno = MuxOwnerErrno() )
+		return *pMuxErrno;
 	return errno;
 #endif
 }
@@ -570,6 +574,8 @@ void sphSockSetErrno( int iErr )
 #if _WIN32
 	WSASetLastError ( iErr );
 #else
+	if ( int* pMuxErrno = MuxOwnerErrno() )
+		*pMuxErrno = iErr;
 	errno = iErr;
 #endif
 }

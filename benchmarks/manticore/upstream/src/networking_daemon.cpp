@@ -15,6 +15,7 @@
 #include "net_action_accept.h"
 #include "coroutine.h"
 #include "tracer.h"
+#include "mux_owner.h"
 
 #if _WIN32
 // Win-specific headers and calls
@@ -415,6 +416,7 @@ class SockWrapper_c::Impl_c final : public ISphNetAction
 	friend class SockWrapper_c;
 	CSphRefcountedPtr<CSphNetLoop> m_pNetLoop;
 	Threads::Coro::AtomicWaker_c m_tWaker;
+	MuxSock_t* m_pMux = nullptr; // socket-mux owner socket: all its I/O and waits go through the owner
 
 	int64_t	m_iWriteTimeoutUS;
 	int64_t m_iReadTimeoutUS;
@@ -423,6 +425,7 @@ class SockWrapper_c::Impl_c final : public ISphNetAction
 	int64_t m_iTotalReceived = 0;
 
 	Impl_c ( int iSocket, CSphNetLoop * pNetLoop );
+	explicit Impl_c ( MuxSock_t* pMuxSock );
 	~Impl_c () final;
 
 	int64_t SockRecv ( char * pBuf, int64_t iLeftBytes );
@@ -469,8 +472,24 @@ SockWrapper_c::Impl_c::Impl_c ( int iSocket, CSphNetLoop * pNetLoop )
 	SafeAddRef ( pNetLoop );
 }
 
+SockWrapper_c::Impl_c::Impl_c ( MuxSock_t* pMuxSock )
+	: ISphNetAction ( MuxSockFd ( pMuxSock ) )
+	, m_pMux ( pMuxSock )
+{
+	SetWTimeoutUS ( g_iWriteTimeoutS * S2US );
+	SetTimeoutUS ( g_iReadTimeoutS * S2US );
+}
+
 void SockWrapper_c::Impl_c::ParentDestroying ()
 {
+	if ( m_pMux )
+	{
+		sphLogDebugv ( "Destroying and closing owner sock=%d", m_iSock );
+		MuxSockClose ( std::exchange ( m_pMux, nullptr ) ); // leaves the owner's mux epoll, then closes
+		m_iSock = -1;
+		return;
+	}
+
 	if ( m_iSock>=0 )
 	{
 		sphLogDebugv ( "Destroying and closing sock=%d", m_iSock );
@@ -570,12 +589,14 @@ int SockWrapper_c::Impl_c::SockPoll ( int64_t tmTimeUntilUs, bool bWrite )
 	TRACE_CONN ( "conn", "SockPoll" );
 	session::SetTaskState ( TaskState_e::NET_IDLE );
 	AT_SCOPE_EXIT ( [bWrite] { session::SetTaskState ( bWrite ? TaskState_e::NET_WRITE : TaskState_e::NET_READ ); } );
+	if ( m_pMux )
+		return MuxSockPoll ( m_pMux, tmTimeUntilUs, bWrite );
 	return m_pNetLoop ? SockPollNetloop ( tmTimeUntilUs, bWrite ) : SockPollClassic ( tmTimeUntilUs, bWrite );
 }
 
 int64_t SockWrapper_c::Impl_c::SockSend ( const char * pBuf, int64_t iLeftBytes )
 {
-	auto iRes = sphSockSend ( m_iSock, pBuf, iLeftBytes );
+	auto iRes = m_pMux ? MuxSockSend ( m_pMux, pBuf, iLeftBytes ) : sphSockSend ( m_iSock, pBuf, iLeftBytes );
 	if ( iRes>0 )
 		m_iTotalSent += iRes;
 	return iRes;
@@ -584,7 +605,7 @@ int64_t SockWrapper_c::Impl_c::SockSend ( const char * pBuf, int64_t iLeftBytes 
 int64_t SockWrapper_c::Impl_c::SockRecv ( char * pBuf, int64_t iLeftBytes )
 {
 	sphLogDebugvv ( "SockRecv %d, for " INT64_FMT " bytes", m_iSock, iLeftBytes );
-	auto iRes = sphSockRecv ( m_iSock, pBuf, iLeftBytes );
+	auto iRes = m_pMux ? MuxSockRecv ( m_pMux, pBuf, iLeftBytes ) : sphSockRecv ( m_iSock, pBuf, iLeftBytes );
 	if ( iRes>0 )
 		m_iTotalReceived += iRes;
 	return iRes;
@@ -626,6 +647,10 @@ int64_t SockWrapper_c::Impl_c::GetTotalReceived () const
 
 SockWrapper_c::SockWrapper_c ( int iSocket, CSphNetLoop * pNetLoop )
 		: m_pImpl { new Impl_c ( iSocket, pNetLoop ) }
+{}
+
+SockWrapper_c::SockWrapper_c ( MuxSock_t* pMuxSock )
+		: m_pImpl { new Impl_c ( pMuxSock ) }
 {}
 
 SockWrapper_c::~SockWrapper_c ()
@@ -903,6 +928,13 @@ static int SyncSockRead ( SockWrapper_c * pSock, BYTE* pBuf, int iLen, int iSpac
 				if ( !( sphInterrupted () && bIntr ))
 					continue;
 				sphLogDebugv( "SyncSockRead: select got SIGTERM, exit -1, sock=%d", pSock->GetSocket() );
+			}
+			// a socket-mux owner's readiness is a hint, as epoll's: an engine may report a level-triggered event
+			// raised while bytes were buffered that this session has read since (mTCP). Nothing yet: wait again.
+			if ( iErr==EAGAIN || iErr==EWOULDBLOCK )
+			{
+				sphLogDebugv ( "SyncSockRead: readiness without data, waiting again, sock=%d", pSock->GetSocket() );
+				continue;
 			}
 			return -1;
 		}

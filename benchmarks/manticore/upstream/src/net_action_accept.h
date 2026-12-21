@@ -36,3 +36,7 @@ public:
 	void Process () final;
 	void NetLoopDestroying() final;
 };
+
+/// socket-mux variants: serve a connection the calling owner has just accepted on a listener of tListener's kind.
+/// Its session coroutine starts on pOwner (the owner's scheduler) and only ever runs there.
+void ServeOwnerConnection ( MuxSock_t* pSock, const sockaddr_storage& tPeer, const Listener_t& tListener, Threads::Scheduler_i* pOwner );

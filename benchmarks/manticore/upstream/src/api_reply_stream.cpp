@@ -61,10 +61,12 @@ void ApiReplyStream_c::Start ()
 	const auto pState = m_pState;
 	const int64_t iFirstHeartbeatUS = sph::MicroTimer() + int64_t ( pState->m_uIntervalMs ) * 1000;
 	auto pTimer = new MiniTimer_c ( "remote-reply-heartbeat" );
-	pTimer->EngageAt ( iFirstHeartbeatUS, [pTimer, pState]
+	// heartbeats write to the client's socket: on a socket-mux network owner, they run there
+	Threads::Scheduler_i * pScheduler = Threads::Coro::CurrentHome();
+	pTimer->EngageAt ( iFirstHeartbeatUS, [pTimer, pState, pScheduler]
 	{
 		if ( !pState->m_bStopRequested.load ( std::memory_order_acquire ) )
-			Threads::Coro::Go ( [pState] { Run ( pState ); }, GlobalWorkPool () );
+			Threads::Coro::Go ( [pState] { Run ( pState ); }, pScheduler ? pScheduler : GlobalWorkPool () );
 		delete pTimer;
 	} );
 }

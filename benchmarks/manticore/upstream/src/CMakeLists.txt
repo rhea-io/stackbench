@@ -202,7 +202,7 @@ add_library ( lsearchd OBJECT searchdha.cpp api_reply_stream.cpp http/http_parse
 		searchdtask.cpp taskping.cpp taskmalloctrim.cpp taskglobalidf.cpp tasksavestate.cpp
 		taskflushbinlog.cpp taskflushattrs.cpp taskflushmutable.cpp taskpreread.cpp
 		searchdaemon.cpp searchdfields.cpp searchdconfig.cpp
-		searchdsql.cpp searchdddl.cpp networking_daemon.cpp
+		searchdsql.cpp searchdddl.cpp networking_daemon.cpp mux_owner.cpp
 		net_action_accept.cpp netreceive_api.cpp
 		netreceive_http.cpp netreceive_ql.cpp query_status.cpp
 		sphinxql_debug.cpp sphinxql_second.cpp stackmock.cpp docs_collector.cpp index_rotator.cpp config_reloader.cpp netpoll.cpp
@@ -292,6 +292,19 @@ add_subdirectory ( daemon )
 # our executables
 add_executable ( searchd searchd.cpp )
 target_link_libraries ( searchd daemon searchd_ssl lmanticore lsearchd )
+
+# socket-mux network owners: the owner core (socket-mux, the stack executor and the backend)
+add_subdirectory ( mux_owner )
+target_link_libraries ( searchd mso_owner )
+if ( EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mux_owner/tests/mux_owner_tests.cpp" )
+	# unit tests of the owners, linked like searchd; socket-mux epoll_ctl and close calls are recorded, and
+	# mux_epoll_wait can report a readiness without data
+	add_executable ( mux_owner_tests EXCLUDE_FROM_ALL searchd.cpp mux_owner/tests/mux_owner_tests.cpp )
+	target_compile_definitions ( mux_owner_tests PRIVATE SUPRESS_SEARCHD_MAIN )
+	target_link_libraries ( mux_owner_tests daemon searchd_ssl lmanticore lsearchd mso_owner )
+	target_link_options ( mux_owner_tests PRIVATE "LINKER:--wrap=mux_epoll_ctl" "LINKER:--wrap=mux_close"
+		"LINKER:--wrap=mux_epoll_wait" )
+endif ()
 
 if (NOT STATIC_BINARY)
 	add_executable ( indexer indexer.cpp )

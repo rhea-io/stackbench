@@ -71,6 +71,7 @@
 #include "taskflushmutable.h"
 #include "taskpreread.h"
 #include "searchdbuddy.h"
+#include "mux_owner.h"
 #include "detail/indexlink.h"
 #include "detail/expmeter.h"
 
@@ -224,8 +225,6 @@ static volatile bool						g_bNeedRotate = false;		// true if there were pending 
 static volatile bool						g_bInRotate = false;		// true while we are rotating
 static volatile bool						g_bReloadForced = false;	// true in case reload issued via SphinxQL
 
-static WorkerSharedPtr_t					g_pTickPoolThread;
-static CSphVector<CSphNetLoop*>				g_dNetLoops;
 
 constexpr int 								g_iExpMeterPeriod = 5000000; // once per 5s
 static ExpMeter_c							g_tStat1m { 12 }; // once a minute (12 * 5s)
@@ -368,19 +367,9 @@ bool Shutdown () REQUIRES ( MainThread ) NO_THREAD_SAFETY_ANALYSIS
 		sd::extend30s();
 	}
 
-	// stop netloop processing
-	SHUTINFO << "Stop netloop processing ...";
-	for ( auto & pNetLoop : g_dNetLoops )
-	{
-		pNetLoop->StopNetLoop ();
-		SafeRelease ( pNetLoop );
-		sd::extend30s();
-	}
-
-	// stop netloop threads
-	SHUTINFO << "Stop netloop pool ...";
-	if ( g_pTickPoolThread )
-		g_pTickPoolThread->StopAll ();
+	// stop the socket-mux network owners: they close their listeners and finish their sessions
+	SHUTINFO << "Stop network owners ...";
+	MuxOwnersShutdown();
 	sd::extend30s();
 
 	// call scheduled callbacks:
@@ -631,7 +620,7 @@ void SetSignalHandlers ( bool bAllowCtrlC=false ) REQUIRES ( MainThread )
 #endif
 
 #if !_WIN32
-static int sphCreateUnixSocket ( const char * sPath ) REQUIRES ( MainThread )
+[[maybe_unused]] static int sphCreateUnixSocket ( const char * sPath ) REQUIRES ( MainThread )
 {
 	static struct sockaddr_un uaddr;
 	size_t len = strlen ( sPath );
@@ -663,7 +652,7 @@ static int sphCreateUnixSocket ( const char * sPath ) REQUIRES ( MainThread )
 #endif // !_WIN32
 
 
-static int sphCreateInetSocket ( const ListenerDesc_t & tDesc ) REQUIRES ( MainThread )
+[[maybe_unused]] static int sphCreateInetSocket ( const ListenerDesc_t & tDesc ) REQUIRES ( MainThread )
 {
 	auto uAddr = tDesc.m_uIP;
 	auto iPort = tDesc.m_iPort;
@@ -736,8 +725,13 @@ static ListenerDesc_t MakeLocalhostListener ( int iPort, Proto_e eProto )
 // add any listener we will serve by our own (i.e. NO galera's since it is not our deal)
 bool AddGlobalListener ( const ListenerDesc_t& tDesc ) REQUIRES ( MainThread )
 {
+	// socket-mux network owners serve TCP listeners of their own only
 	if ( tDesc.m_eProto==Proto_e::REPLICATION )
-		return false;
+		sphFatal ( "socket-mux network owners do not serve replication: remove the replication listener 'listen = ...:%d:replication'", tDesc.m_iPort );
+	if ( !tDesc.m_sUnix.IsEmpty() )
+		sphFatal ( "socket-mux network owners do not serve UNIX sockets: remove the listener 'listen = %s'", tDesc.m_sUnix.cstr() );
+	if ( tDesc.m_bVIP )
+		sphFatal ( "socket-mux network owners do not serve VIP listeners: remove the VIP listener 'listen = ...:%d:%s_vip'", tDesc.m_iPort, RelaxedProtoName ( tDesc.m_eProto ) );
 
 	Listener_t tListener;
 	tListener.m_eProto = tDesc.m_eProto;
@@ -745,15 +739,8 @@ bool AddGlobalListener ( const ListenerDesc_t& tDesc ) REQUIRES ( MainThread )
 	tListener.m_bVIP = tDesc.m_bVIP;
 	tListener.m_bReadOnly = tDesc.m_bReadOnly;
 
-#if !_WIN32
-	if ( !tDesc.m_sUnix.IsEmpty () )
-	{
-		tListener.m_iSock = sphCreateUnixSocket ( tDesc.m_sUnix.cstr () );
-		tListener.m_bTcp = false;
-	} else
-#endif
-		tListener.m_iSock = sphCreateInetSocket ( tDesc );
-
+	tListener.m_iSock = -1; // no kernel socket: every owner opens its own
+	MuxOwnersAddListener ( tDesc.m_uIP, tDesc.m_iPort, tListener );
 	g_dListeners.Add ( tListener );
 	return true;
 }
@@ -1263,8 +1250,8 @@ bool IsMaxedOut ()
 	if ( session::GetBuddy() )
 		return false;
 
-	if ( g_iThdQueueMax!=0 )
-		return GlobalWorkPool()->Works() > g_iThdQueueMax; // that is "jobs_queue_size" param of searchd conf, "work_queue_length" in 'show status', or "Queue:" in 'status'
+	if ( g_iThdQueueMax!=0 ) // per network owner, where sessions run
+		return ( Threads::Coro::CurrentHome() ? MuxOwnerWorks() : GlobalWorkPool()->Works() ) > g_iThdQueueMax; // that is "jobs_queue_size" param of searchd conf, "work_queue_length" in 'show status', or "Queue:" in 'status'
 
 	if ( g_iMaxConnection!=0 )
 		return myinfo::CountClients() > g_iMaxConnection; // that is "max_connections" param of searchd.conf, "workers_clients" in 'show status', or "Clients:" in 'status'
@@ -16634,6 +16621,10 @@ int WINAPI ServiceMain ( int argc, char **argv ) EXCLUDES (MainThread)
 
 
 #if !_WIN32
+	// socket-mux network owners neither fork nor run under the watchdog
+	if ( !g_bOptNoDetach )
+		sphFatal ( "socket-mux network owners run in the foreground only: start searchd with --nodetach" );
+
 	// Let us start watchdog right now, on foreground first.
 
 	if ( g_bOptNoDetach || bTestMode )
@@ -16980,7 +16971,7 @@ int WINAPI ServiceMain ( int argc, char **argv ) EXCLUDES (MainThread)
 	// almost ready, time to start listening
 	g_iBacklog = hSearchd.GetInt ( "listen_backlog", g_iBacklog );
 	for ( const auto& dListener : g_dListeners )
-		if ( listen ( dListener.m_iSock, g_iBacklog )==-1 )
+		if ( dListener.m_iSock>=0 && listen ( dListener.m_iSock, g_iBacklog )==-1 )
 		{
 			if ( sphSockGetErrno()==EADDRINUSE )
 				sphFatal ( "listen() failed with EADDRINUSE. A listener with other UID on same address:port?");
@@ -16991,6 +16982,8 @@ int WINAPI ServiceMain ( int argc, char **argv ) EXCLUDES (MainThread)
 	// net thread needs non-blocking sockets
 	for ( const auto& dListener : g_dListeners )
 	{
+		if ( dListener.m_iSock<0 )
+			continue;
 		if ( sphSetSockNB ( dListener.m_iSock )<0 )
 		{
 			sphWarning ( "sphSetSockNB() failed: %s", sphSockError() );
@@ -17001,24 +16994,25 @@ int WINAPI ServiceMain ( int argc, char **argv ) EXCLUDES (MainThread)
 			sphSetSockTFO ( dListener.m_iSock );
 	}
 
-	g_pTickPoolThread = MakeThreadPool ( g_iNetWorkers, "TickPool" );
-	WipeSchedulerOnFork ( g_pTickPoolThread );
-
 	RplBootstrap_e eBs = RplBootstrap_e::OFF;
 	if ( bNewClusterForce )
 		eBs = RplBootstrap_e::FORCED;
 	else if ( bNewCluster )
 		eBs = RplBootstrap_e::ON;
-	PrepareClustersOnStartup ( dListenerDescs, eBs );
 
-	g_dNetLoops.Resize ( g_iNetWorkers );
-	for ( auto & pNetLoop : g_dNetLoops )
+	// socket-mux network owners: no replication, agents or Buddy; net_workers owners serve every listener
+	for ( const ClusterDesc_t & tCluster : GetClustersInt() )
+		sphFatal ( "socket-mux network owners do not replicate: remove replication cluster '%s'", tCluster.m_sName.cstr() );
+	for ( const auto & tIt : *g_pDistIndexes->GetHash() )
+		if ( tIt.second && !tIt.second->m_dAgents.IsEmpty() )
+			sphFatal ( "socket-mux network owners do not query remote agents: remove the 'agent' settings of table '%s'", tIt.first.cstr() );
+	if ( bWithBuddy.value_or ( !bTestMode ) && HasBuddyConfigured ( g_sBuddyPath ) )
+		sphFatal ( "socket-mux network owners do not run Buddy: set an empty 'buddy_path =' in the searchd section" );
+
 	{
-		pNetLoop = new CSphNetLoop;
-		pNetLoop->SetListeners ( g_dListeners );
-		if ( !GetAvailableNetLoop() )
-			SetAvailableNetLoop ( pNetLoop );
-		g_pTickPoolThread->Schedule ( [pNetLoop] { ScopedRole_c thPoll ( NetPoollingThread ); pNetLoop->LoopNetPoll (); }, false );
+		CSphString sMuxError;
+		if ( !MuxOwnersStart ( g_iNetWorkers, g_iBacklog, sMuxError ) )
+			sphFatal ( "socket-mux network owners (net_workers = %d): %s", g_iNetWorkers, sMuxError.cstr() );
 	}
 
 	// until no threads started, schedule stopping of alone threads to very bottom
@@ -17083,7 +17077,8 @@ inline int mainimpl ( int argc, char **argv )
 #ifndef SUPRESS_SEARCHD_MAIN
 int main ( int argc, char ** argv )
 {
-	return mainimpl ( argc, argv );
+	// searchd runs on the native controller of the stack executor
+	return MuxRun ( argc, argv, mainimpl );
 }
 #endif
 

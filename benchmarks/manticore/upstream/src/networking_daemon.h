@@ -94,6 +94,8 @@ CSphNetLoop* GetAvailableNetLoop();
 void SetAvailableNetLoop( CSphNetLoop* );
 
 // redirect async socket io to netloop
+struct MuxSock_t;
+
 class SockWrapper_c
 {
 	class Impl_c;
@@ -101,6 +103,7 @@ class SockWrapper_c
 
 public:
 	SockWrapper_c ( int iSocket, CSphNetLoop* pNetLoop );
+	explicit SockWrapper_c ( MuxSock_t* pMuxSock ); // socket of a socket-mux owner, used only there
 	~SockWrapper_c ();
 
 	int64_t SockRecv ( char * pData, int64_t iLen );

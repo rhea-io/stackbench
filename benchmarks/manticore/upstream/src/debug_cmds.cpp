@@ -11,6 +11,7 @@
 //
 
 #include "sphinxql_debug.h"
+#include "coroutine.h"
 
 #include "searchdaemon.h"
 #include "searchdreplication.h"
@@ -280,6 +281,12 @@ void HandleMysqlfiles ( RowBuffer_i & tOut, const DebugCmd::DebugCommand_t & tCm
 
 void HandleMysqlclose ( RowBuffer_i & tOut )
 {
+	if ( Threads::Coro::CurrentHome() )
+	{
+		// a socket-mux owner's connection is an engine handle, not a kernel descriptor
+		tOut.Error ( "debug close is not supported on socket-mux network owners" );
+		return;
+	}
 	auto iSocket = session::Info().GetSocket();
 	if ( iSocket >= 0 )
 		sphSockClose ( iSocket );

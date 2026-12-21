@@ -16,6 +16,7 @@
 #include "netreceive_http.h"
 #include "coroutine.h"
 #include "client_session.h"
+#include "mux_owner.h"
 
 #if _WIN32
 // Win-specific headers and calls
@@ -103,10 +104,10 @@ void FormatClientAddress ( char szClientName[SPH_ADDRPORT_SIZE], const sockaddr_
 
 using NetConnection_t = std::pair<int, sph_sa_family_t>;
 
-void SetTcpNodelay ( NetConnection_t tConn )
+void SetTcpNodelay ( NetConnection_t )
 {
-	if ( tConn.second==AF_INET )
-		sphSetSockNodelay ( tConn.first );
+	// socket-mux variants: every client socket is an owner socket, not a kernel descriptor, and the owner set
+	// TCP_NODELAY on it when it accepted it
 }
 
 void MultiServe ( std::unique_ptr<AsyncNetBuffer_c> pBuf, NetConnection_t tConn, Proto_e eProto )
@@ -326,6 +327,38 @@ void NetActionAccept_c::Impl_c::ProcessAccept ()
 		sphLogDebugv ( "%p accepted %s, sock=%d, tick=%u", this,
 				RelaxedProtoName(m_tListener.m_eProto), iClientSock, myinfo::ref<ListenTaskInfo_t> ()->m_uTick );
 	}
+}
+
+void ServeOwnerConnection ( MuxSock_t* pSock, const sockaddr_storage& saStorage, const Listener_t& tListener, Threads::Scheduler_i* pOwner )
+{
+	gStats().m_iConnections.fetch_add ( 1, std::memory_order_relaxed );
+	int iClientSock = MuxSockFd ( pSock );
+	if ( g_bMaintenance && !tListener.m_bVIP )
+	{
+		sphWarning ( "server is in maintenance mode: refusing connection" );
+		MuxSockClose ( pSock );
+		return;
+	}
+
+	int iConnID = NextConnectionID();
+	char szClientName[SPH_ADDRPORT_SIZE];
+	FormatClientAddress ( szClientName, saStorage );
+
+	auto pClientInfo = std::make_unique<ClientTaskInfo_t>();
+	pClientInfo->SetClientName ( szClientName );
+	pClientInfo->SetConnID ( iConnID );
+	pClientInfo->SetSocket ( iClientSock );
+	pClientInfo->SetVip ( tListener.m_bVIP );
+	pClientInfo->SetReadOnly ( tListener.m_bReadOnly );
+
+	NetConnection_t tConn = { iClientSock, saStorage.ss_family };
+	auto pBuf = MakeAsyncNetBuffer ( std::make_unique<SockWrapper_c> ( pSock ) );
+	Threads::Coro::Go ( [pRawBuf = pBuf.release(), tConn, _pInfo = pClientInfo.release(), eProto = tListener.m_eProto]() mutable
+		{
+			ScopedClientInfo_c pInfo { _pInfo }; // make visible task info
+			MultiServe ( std::unique_ptr<AsyncNetBuffer_c> ( pRawBuf ), tConn, eProto );
+		}, pOwner );
+	sphLogDebugv ( "owner accepted %s, sock=%d", RelaxedProtoName ( tListener.m_eProto ), iClientSock );
 }
 
 NetActionAccept_c::NetActionAccept_c ( const Listener_t & tListener, CSphNetLoop* pNetLoop )
