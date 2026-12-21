@@ -183,6 +183,9 @@ CONFIG_OPENSSL_PATH=
 # Build with FUSE support
 CONFIG_FUSE=n
 
+# Build with profiling support
+CONFIG_PROFILING=n
+
 # Build with RAID5f support
 CONFIG_RAID5F=n
 

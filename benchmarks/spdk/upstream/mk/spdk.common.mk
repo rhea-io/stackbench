@@ -271,6 +271,10 @@ COMMON_CFLAGS += -DNDEBUG -O2
 COMMON_CFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
 endif
 
+ifeq ($(CONFIG_PROFILING), y)
+COMMON_CFLAGS += -g -ggdb -gdwarf -fno-omit-frame-pointer -fno-optimize-sibling-calls -fno-shrink-wrap
+endif
+
 ifeq ($(CONFIG_COVERAGE), y)
 COMMON_CFLAGS += -fprofile-arcs -ftest-coverage
 LDFLAGS += -fprofile-arcs -ftest-coverage

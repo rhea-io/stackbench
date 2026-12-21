@@ -304,6 +304,12 @@ for i in "$@"; do
 		--disable-debug)
 			CONFIG[DEBUG]=n
 			;;
+		--enable-profiling)
+			CONFIG[PROFILING]=y
+			;;
+		--disable-profiling)
+			CONFIG[PROFILING]=n
+			;;
 		--enable-asan)
 			CONFIG[ASAN]=y
 			;;
