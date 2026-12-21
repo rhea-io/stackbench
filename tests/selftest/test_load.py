@@ -24,15 +24,20 @@ LATE = dict(check="late_sends", group="g", observed=0.5, limit=0.01, ok=False,
             reason="5 of 10 sends lagged their intended time by more than 100 us")
 UNSENT = dict(check="unsent", group="g", observed=0.5, limit=0.001, ok=False, reason="half never went out")
 SEND_LAG = dict(sample_count=10, mean_us=60.0, p99_us=150.0, max_us=300.0, late_threshold_us=100.0)
-WORKER_THREADS = [dict(thread_id=11, memory_policy="bind", memory_nodes=[1]),
-                  dict(thread_id=17, memory_policy="none", memory_nodes=[])]
-# Xylem 8a6f884's worker_threads entries of a closed and an open loop (memcached on loopback): every thread's
-# cap_blocked_sends, write_blocked_sends and max_pending_depth beside f1d056f's, an open loop's send_lag too.
-CLOSED_LOOP_THREAD = dict(thread_id=41, memory_policy="bind", memory_nodes=[1], cap_blocked_sends=0,
-                          write_blocked_sends=0, max_pending_depth=1)
-OPEN_LOOP_THREAD = dict(thread_id=41, memory_policy="bind", memory_nodes=[1],
-                        send_lag=dict(max_us=1216.341, max_at_unix_us=1797861697018113, late_sends_per_sec=[142, 0, 0]),
-                        cap_blocked_sends=223, write_blocked_sends=0, max_pending_depth=1)
+WORKER_THREADS = [dict(thread_id=11, memory_policy="bind", memory_nodes=[1], window_run_ns=20000000000,
+                       window_wait_ns=1000000),
+                  dict(thread_id=17, memory_policy="none", memory_nodes=[], window_run_ns=9000000000,
+                       window_wait_ns=0)]
+# Xylem 8597913's worker_threads entries of a closed and an open loop of 5 s (memcached on loopback): every thread's
+# cap_blocked_sends, write_blocked_sends and max_pending_depth (8a6f884) and its run and run-queue wait over its load
+# loop beside f1d056f's, an open loop's send_lag too.
+CLOSED_LOOP_THREAD = dict(thread_id=35, memory_policy="bind", memory_nodes=[1], cap_blocked_sends=0,
+                          write_blocked_sends=0, max_pending_depth=1, window_run_ns=3394997713, window_wait_ns=774833)
+OPEN_LOOP_THREAD = dict(thread_id=35, memory_policy="bind", memory_nodes=[1],
+                        send_lag=dict(max_us=188.51600000000002, max_at_unix_us=1797873972647817,
+                                      late_sends_per_sec=[4, 3, 0, 0, 0]),
+                        cap_blocked_sends=1327, write_blocked_sends=0, max_pending_depth=1, window_run_ns=4972844552,
+                        window_wait_ns=56445)
 # Xylem 8a6f884's failures of its own: requests that timed out fail its default threshold (0e22204, exit 2), a
 # connection the peer ended after setup its lost_connections check (98961d7, exit 3), as memcached on loopback
 # stopped (SIGSTOP) and killed mid-run made them.
@@ -565,7 +570,7 @@ class JudgeTest(unittest.TestCase):
         run = load.summary(dict(result(sent=0, completed=0, throughput=0), traffic_groups=[]), "group")
         self.assertIsNone(run["dispatch"])
         self.assertEqual(load.summary(result(), "connection")["worker_threads"], WORKER_THREADS)
-        # Xylem 8a6f884's, verbatim
+        # Xylem 8597913's, verbatim
         for thread in (CLOSED_LOOP_THREAD, OPEN_LOOP_THREAD):
             value = dict(result(), worker_threads=[thread, dict(thread, thread_id=43)])
             self.assertEqual(load.summary(value, "connection")["worker_threads"], value["worker_threads"])
@@ -634,10 +639,21 @@ class JudgeTest(unittest.TestCase):
                        dict(memory_policy="bind", memory_nodes=[1])])),
                    ("missing memory nodes", lambda r: r.update(worker_threads=[
                        dict(thread_id=11, memory_policy="bind")])),
-                   ("8a6f884 thread without memory policy", lambda r: r.update(worker_threads=[
+                   ("8597913 thread without memory policy", lambda r: r.update(worker_threads=[
                        {key: value for key, value in OPEN_LOOP_THREAD.items() if key != "memory_policy"}])),
-                   ("8a6f884 thread of a null thread id", lambda r: r.update(worker_threads=[
-                       dict(CLOSED_LOOP_THREAD, thread_id=None)])))
+                   ("8597913 thread of a null thread id", lambda r: r.update(worker_threads=[
+                       dict(CLOSED_LOOP_THREAD, thread_id=None)])),
+                   # Xylem before 8597913 (or off Linux) reports neither; both are required
+                   ("8a6f884 thread", lambda r: r.update(worker_threads=[
+                       {key: value for key, value in CLOSED_LOOP_THREAD.items() if key not in load.WINDOW_SCHEDSTAT}])),
+                   ("missing run", lambda r: r.update(worker_threads=[
+                       {key: value for key, value in WORKER_THREADS[0].items() if key != "window_run_ns"}])),
+                   ("missing wait", lambda r: r.update(worker_threads=[
+                       {key: value for key, value in OPEN_LOOP_THREAD.items() if key != "window_wait_ns"}])),
+                   ("null wait", lambda r: r.update(worker_threads=[dict(WORKER_THREADS[0], window_wait_ns=None)])),
+                   ("negative run", lambda r: r.update(worker_threads=[dict(WORKER_THREADS[0], window_run_ns=-1)])),
+                   ("float wait", lambda r: r.update(worker_threads=[dict(WORKER_THREADS[0], window_wait_ns=1.5)])),
+                   ("boolean run", lambda r: r.update(worker_threads=[dict(WORKER_THREADS[0], window_run_ns=True)])))
         for description, change in changes:
             with self.subTest(change=description):
                 value = result()

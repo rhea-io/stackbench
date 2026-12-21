@@ -75,7 +75,8 @@ completed requests and throughput. Every point record carries its
 traffic groups), `valid`, `exit_status`, `verdict`, `validity`, `thresholds`, `requests` and
 `worker_threads`: Xylem's entry of each load thread, verbatim, its memory policy
 checked (Xylem binds a pinned thread's memory to its CPU's NUMA node by default
-on a host of more than one node; the profile leaves that default). A problem
+on a host of more than one node; the profile leaves that default) and its run and
+run-queue wait over its load loop required (worker_threads()). A problem
 stops the sweep; problems accumulate, later ones (returned or raised) beside
 earlier ones, and fail the case.
 
@@ -209,6 +210,9 @@ ARRIVAL_CHECKS = ("late_sends", "unsent")
 # (thresholds.rs:968) a connection the peer ended after setup fails the validity check lost_connections, of
 # closed loops too.
 EXIT_STATUS = {"pass": 0, "thresholds_failed": 2, "invalid_run": 3}
+# What every worker_threads entry reports of its thread's scheduling over its load loop (Xylem 8597913
+# xylem-core/src/threading/worker.rs:932,1008, on Linux; a failed read exits 1), in nanoseconds.
+WINDOW_SCHEDSTAT = ("window_run_ns", "window_wait_ns")
 TAIL = 4000
 KEY = re.compile(r"[A-Za-z0-9_-]+")
 # The most a measured window's end waits for a server's owners' statistics file (OwnerStats) to be
@@ -641,9 +645,12 @@ def checks(result, key, required):
 
 
 def worker_threads(result):
-    """Xylem's `worker_threads`, checked: per load thread its thread_id, memory_policy and
-    memory_nodes (f1d056f's whole entry). The rest of an entry is kept verbatim, unchecked: from Xylem
-    8a6f884 (xylem-cli/src/output.rs:478-508 WorkerThread) every thread's cap_blocked_sends,
+    """Xylem's `worker_threads`, checked: per load thread its thread_id (the CPU it is pinned to),
+    memory_policy and memory_nodes (f1d056f's whole entry), and window_run_ns and window_wait_ns (Xylem
+    8597913, on Linux: nanoseconds the thread ran and waited on its run queue over its load loop, from
+    /proc/thread-self/schedstat fields 1 and 2 read right before the loop's first measured send and right
+    after it; observe.thread_waits() judges them). The rest of an entry is kept verbatim, unchecked: from
+    Xylem 8a6f884 (xylem-cli/src/output.rs:478-508 WorkerThread) every thread's cap_blocked_sends,
     write_blocked_sends and max_pending_depth, an open loop's send_lag, and ntcp_counters and
     close_linger_timeouts where it has them."""
     found = result["worker_threads"]
@@ -652,7 +659,9 @@ def worker_threads(result):
             type(thread.get("thread_id")) is not int or thread["thread_id"] < 0 or
             type(thread.get("memory_policy")) is not str or not thread["memory_policy"] or
             type(thread.get("memory_nodes")) is not list or
-            any(type(node) is not int or node < 0 for node in thread["memory_nodes"]) for thread in found):
+            any(type(node) is not int or node < 0 for node in thread["memory_nodes"]) or
+            any(type(thread.get(name)) is not int or thread[name] < 0 for name in WINDOW_SCHEDSTAT)
+            for thread in found):
         raise ValueError(f"invalid worker_threads {found!r}")
     return found
 

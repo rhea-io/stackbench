@@ -341,8 +341,9 @@ def xylem_result(profile, throughput=100.0, mean=2.0):
                                          unsent=0, unsent_capped=False)),
             "traffic_groups": [dict(name=group["name"],
                                     dispatch=group["traffic_policy"].get("dispatch", "connection"))],
-            "worker_threads": [{"thread_id": t, "memory_policy": "none", "memory_nodes": []}
-                               for t in group["threads"]]}
+            "worker_threads": [{"thread_id": t, "memory_policy": "none", "memory_nodes": [],
+                                "window_run_ns": 0, "window_wait_ns": 0}
+                               for g in profile["traffic_groups"] for t in g["threads"]]}
 
 
 def target_files(tmp, port, blocks=4096):
@@ -1333,8 +1334,9 @@ class WholeCaseTest(unittest.TestCase):
                                               "unsent_capped": False}}}},
                       "traffic_groups": [{{"name": group["name"],
                                           "dispatch": group["traffic_policy"].get("dispatch", "connection")}}],
-                      "worker_threads": [{{"thread_id": t, "memory_policy": "none", "memory_nodes": []}}
-                                         for t in group["threads"]]}}
+                      "worker_threads": [{{"thread_id": t, "memory_policy": "none", "memory_nodes": [],
+                                           "window_run_ns": 0, "window_wait_ns": 0}}
+                                         for g in profile["traffic_groups"] for t in g["threads"]]}}
             open(profile["output"]["file"], "w").write(json.dumps(result))
         '''))
         (self.load / "bin/xylem").chmod(0o755)

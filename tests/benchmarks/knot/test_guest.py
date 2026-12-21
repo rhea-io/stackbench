@@ -343,7 +343,9 @@ def xylem_result(profile, throughput):
                                          unsent=0, unsent_capped=False)),
             "traffic_groups": [dict(name=group["name"],
                                     dispatch=group["traffic_policy"].get("dispatch", "connection"))],
-            "worker_threads": [{"thread_id": t, "memory_policy": "none", "memory_nodes": []} for t in group["threads"]]}
+            "worker_threads": [{"thread_id": t, "memory_policy": "none", "memory_nodes": [],
+                                "window_run_ns": 0, "window_wait_ns": 0}
+                               for g in profile["traffic_groups"] for t in g["threads"]]}
 
 
 class MeasureTest(unittest.TestCase):

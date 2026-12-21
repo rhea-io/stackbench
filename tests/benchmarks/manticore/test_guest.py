@@ -76,7 +76,8 @@ def groups(profile):
 def worker_threads(profile):
     """Xylem's worker_threads of `profile`'s load threads, unbound as on a single NUMA node."""
     group = profile["traffic_groups"][0]
-    return [{"thread_id": t, "memory_policy": "none", "memory_nodes": []} for t in group["threads"]]
+    return [{"thread_id": t, "memory_policy": "none", "memory_nodes": [],
+             "window_run_ns": 0, "window_wait_ns": 0} for g in profile["traffic_groups"] for t in g["threads"]]
 
 def searchd_threads(record):
     """The Observer's thread records (observe.thread_deltas()) of searchd placed as `record`
@@ -1231,7 +1232,8 @@ class WholeCaseTest(unittest.TestCase):
                                                   "late_sends": 0, "unsent": 0, "unsent_capped": False}},
                           "traffic_groups": [{"name": group["name"],
                                               "dispatch": group["traffic_policy"].get("dispatch", "connection")}],
-                          "worker_threads": [{"thread_id": t, "memory_policy": "none", "memory_nodes": []}
+                          "worker_threads": [{"thread_id": t, "memory_policy": "none", "memory_nodes": [],
+                                              "window_run_ns": 0, "window_wait_ns": 0}
                                              for g in profile["traffic_groups"] for t in g["threads"]]}
                 if profile["experiment"]["duration"] != "10s":
                     if os.environ.get("FAKE_XYLEM_FAILED_WINDOW"):
@@ -1330,7 +1332,7 @@ class WholeCaseTest(unittest.TestCase):
         (point,) = result["results"]["points"]
         observed, bound = point.pop("observe"), point.pop("client_bound")
         self.assertEqual((sorted(observed["client"]), bound),
-                         (["bound", "cpus", "load", "peer", "rules", "run_delay", "threshold"], False))
+                         (["bound", "cpus", "load", "peer", "rules", "run_delay", "threshold", "wait"], False))
         self.assertEqual(observed["client"]["rules"], [])
         # placed by the owners' statistics: the fake Xylem opens no connection, so its one owner accepted none;
         # the fake searchd runs no owner thread
@@ -1357,8 +1359,10 @@ class WholeCaseTest(unittest.TestCase):
         # is not known (observe.busy()); its rq_cpu_time, beside it, is 0; and its ss, whatever the host does
         self.assertEqual({cpu: (row["busy"], row["busy_rq_cpu_time"]) for cpu, row in observed["client"]["cpus"].items()},
                          {"9": (None, 0.0)})
-        # nor did its run queue's delay grow: the load thread waited none of the window to run
+        # nor did its run queue's delay grow, and the fake Xylem's load thread waited none of the window to run
         self.assertEqual([(row["cpu"], row["share"]) for row in observed["client"]["run_delay"]["threads"]], [(9, 0.0)])
+        self.assertEqual([(row["cpu"], row["rq_cpu_time_ns"], row["judged_wait_ns"], row["share"])
+                          for row in observed["client"]["wait"]["threads"]], [(9, 0, 0, 0.0)])
         self.assertEqual((observed["connections"]["exit_status"], observed["connections"]["flows"]), (0, []))
         self.assertEqual(result["results"]["points"], [dict(query="id", mode="closed-loop", concurrency=1,
                                                              connections=1, pending=1,
@@ -1372,7 +1376,8 @@ class WholeCaseTest(unittest.TestCase):
                                                                                           timed_out=0, failed=0, late_sends=0,
                                                                                           unsent=0, unsent_capped=False),
                                                              worker_threads=[dict(thread_id=9, memory_policy="none",
-                                                                                  memory_nodes=[])])])
+                                                                                  memory_nodes=[], window_run_ns=0,
+                                                                                  window_wait_ns=0)])])
 
     def test_whole_measure_searchd_threads_off_their_cpus_fail_the_case(self):
         # the fake searchd as it is: on this test's CPUs, no owner thread

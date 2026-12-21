@@ -859,8 +859,9 @@ result = {{"experiment": {{"actual_load_loop_start_unix_us": 1700000000123456,
                                   "unsent_capped": False}}}},
           "traffic_groups": [{{"name": group["name"],
                               "dispatch": group["traffic_policy"].get("dispatch", "connection")}}],
-          "worker_threads": [{{"thread_id": t, "memory_policy": "none", "memory_nodes": []}}
-                             for t in group["threads"]]}}
+          "worker_threads": [{{"thread_id": t, "memory_policy": "none", "memory_nodes": [],
+                               "window_run_ns": 0, "window_wait_ns": 0}}
+                             for g in profile["traffic_groups"] for t in g["threads"]]}}
 open(profile["output"]["file"], "w").write(json.dumps(result))
 """
 BUILD = dict(requested="release", layers=dict(app=dict(build_type="release", opt="-O3", debug=False,

@@ -18,9 +18,11 @@ a status file (ntcp) each connection gets the owner its flow belongs to
 (stacks.native.flow_owner), where the status tells. With the point: the TCP segments per
 completed request, and how busy each load CPU (each of the point's load threads' CPUs, its
 record's `load_threads`) was: all of the window but its idle and iowait time (busy()), so with its irq, softirq
-and steal time, with its irq and softirq ticks and their share of the window beside it, and how long each load
-thread waited to run (run_delays(): its CPU's run queue delay, RUN_DELAY_SOURCE, and its share of the window). In
-a closed loop, a load CPU at least CLIENT_BOUND busy (rule "busy") or a load thread that waited at least
+and steal time, with its irq and softirq ticks and their share of the window beside it, its run queue delay
+(run_delays(): RUN_DELAY_SOURCE and its share of the window, recorded only), and how long each load thread waited
+to run (thread_waits(), WAIT_SOURCE: the smaller of the thread's own wait over its load loop, from the point's
+worker_threads, and its CPU's rq_cpu_time less the thread's own run, and its share of the window). In
+a closed loop, a load CPU at least CLIENT_BOUND busy (rule "busy") or a load thread whose judged wait is at least
 RUN_DELAY_BOUND of the window (rule "run_delay") marks the point client_bound and is a deviation of the window
 (the comparison there may be limited by the client), not a problem; the window records which rules fired. An open-loop point is never
 marked client_bound: Xylem's pacing spins its load CPUs busy whatever the load, and its arrival
@@ -162,9 +164,22 @@ CLIENT_BOUND = 0.9
 # thread was runnable but not run, e.g. behind ksoftirqd taking the client's receive softirqs while the CPU
 # still idles between them, which its busy fraction does not see.
 RUN_DELAY_BOUND = 0.05
-# Where a load thread's run delay is read: Xylem's threads live only inside the window's run, between the hooks'
-# begin() and end(), so their own /proc/<pid>/task/<tid>/schedstat is never read at its boundaries; each load
-# thread runs pinned to a CPU of its own (load.load_threads()), whose run queue's delay /proc/schedstat counts.
+# How long a load thread waited to run, as the rule judges it: Xylem's threads live only inside the window's run,
+# between the hooks' begin() and end(), so Xylem (8597913) reads each one's own /proc/thread-self/schedstat run and
+# run-queue wait (fields 1 and 2) right before its load loop's first measured send and right after the loop, as
+# its worker_threads entry's window_run_ns and window_wait_ns (load.worker_threads()). Each load thread runs pinned
+# to a CPU of its own (load.load_threads(); Xylem's thread_id is that CPU), so it waits only while that CPU runs
+# another task, at most the CPU's rq_cpu_time over the observer's span, which holds the loop, less the thread's own
+# run, or takes interrupts and softirqs while it idles, which rq_cpu_time leaves out with the rest of the idle
+# task's time (the busy rule counts them). The rule judges the smaller of the thread's wait and what other tasks
+# ran: where the kernel miscounts the wait (the guest kernel 6.12.58 ran a load CPU's tasks 2.56 s of a 30.26 s
+# window and counted its run queue's delay 30.06 s) the other tasks' run still bounds what the thread waited for
+# them, but not a wait behind softirqs taken while the CPU idled.
+WAIT_SOURCE = ("the smaller of Xylem's worker_threads[].window_wait_ns (the load thread's own run-queue wait over "
+               "its load loop) and its CPU's /proc/schedstat rq_cpu_time (field 7) over the window less the thread's "
+               "window_run_ns (what other tasks ran there); window_wait_ns alone where /proc/schedstat was not read")
+# A load thread's CPU's run queue delay, recorded beside it only: it counts every task of the queue, and the guest
+# kernel miscounts it.
 RUN_DELAY_SOURCE = ("/proc/schedstat cpu<N> run_delay (field 8) of the load thread's CPU: the time every task "
                     "of its run queue waited, the load thread's and any other's queued there (e.g. ksoftirqd)")
 # The client port's counters a bare-metal site's window grows (remote.link_stats()), for link_utilisation().
@@ -323,16 +338,45 @@ def busy(ticks, schedstat, seconds, ticks_per_second):
 
 
 def run_delays(fields, cpus):
-    """How long each load thread (one per CPU of `cpus`, in order: load_threads()) waited to run over the window
-    of Observer.end()'s `fields`: [dict(thread, cpu, run_delay_ns, share)], its CPU's run queue delay
+    """The run queue delay of each load thread's CPU (one per CPU of `cpus`, in order: load_threads()) over the
+    window of Observer.end()'s `fields`: [dict(thread, cpu, run_delay_ns, share)], its CPU's run queue delay
     (RUN_DELAY_SOURCE; on a bare-metal site the client node's, its "client_cpus") and its share of the window;
-    both None where /proc/schedstat was not read."""
+    both None where /proc/schedstat was not read. Recorded only: thread_waits() is what the rule judges."""
     rows = []
     for thread, cpu in enumerate(cpus):
         schedstat = fields.get("client_cpus", fields["cpus"])[str(cpu)]["schedstat"]
         delay = None if schedstat is None else schedstat["run_delay_ns"]
         share = delay / (fields["seconds"] * 1e9) if delay is not None and fields["seconds"] > 0 else None
         rows.append(dict(thread=thread, cpu=cpu, run_delay_ns=delay, share=share))
+    return rows
+
+
+def thread_waits(fields, point):
+    """How long each load thread of `point` (one per CPU of its load_threads, in order) waited to run over the
+    window of Observer.end()'s `fields` (WAIT_SOURCE): [dict(thread, cpu, window_run_ns, window_wait_ns,
+    rq_cpu_time_ns, other_run_ns, judged_wait_ns, share)], its worker_threads entry's window_run_ns and
+    window_wait_ns (by its thread_id, its CPU), its CPU's rq_cpu_time (on a bare-metal site the client node's, its
+    "client_cpus") and that less the thread's run, both None where /proc/schedstat was not read, the smaller of
+    that and its wait, and the smaller's share of the window. Xylem's threads must be the load threads, each
+    with both fields."""
+    cpus = list(point["load_threads"]["cpus"])
+    workers = {worker["thread_id"]: worker for worker in point["worker_threads"]}
+    require(len(workers) == len(point["worker_threads"]) and sorted(workers) == sorted(cpus),
+            f"Xylem's worker threads {[worker['thread_id'] for worker in point['worker_threads']]} are not the load "
+            f"threads on CPUs {cpus}")
+    rows = []
+    for thread, cpu in enumerate(cpus):
+        worker = workers[cpu]
+        missing = [name for name in load.WINDOW_SCHEDSTAT if name not in worker]
+        require(not missing, f"Xylem's worker thread {cpu} has no {', '.join(missing)}: {worker}")
+        run, wait = worker["window_run_ns"], worker["window_wait_ns"]
+        schedstat = fields.get("client_cpus", fields["cpus"])[str(cpu)]["schedstat"]
+        ran = None if schedstat is None else schedstat["rq_cpu_time_ns"]
+        other = None if ran is None else ran - run
+        judged = wait if other is None else min(wait, other)
+        share = judged / (fields["seconds"] * 1e9) if fields["seconds"] > 0 else None
+        rows.append(dict(thread=thread, cpu=cpu, window_run_ns=run, window_wait_ns=wait, rq_cpu_time_ns=ran,
+                         other_run_ns=other, judged_wait_ns=judged, share=share))
     return rows
 
 
@@ -357,18 +401,23 @@ def link_utilisation(counters, seconds, speed_mbps):
 
 def client_bound(client):
     """The client_bound deviations of a closed loop's window from the Observer's `client` record (its load CPUs'
-    busy fractions and threads' run delays): one per load CPU at least CLIENT_BOUND busy (rule "busy") or whose
-    load thread waited at least RUN_DELAY_BOUND of the window (rule "run_delay"), with the rules that fired."""
+    busy fractions and threads' waits): one per load CPU at least CLIENT_BOUND busy (rule "busy") or whose load
+    thread's judged wait (thread_waits()) is at least RUN_DELAY_BOUND of the window (rule "run_delay"), with its
+    CPU's run queue delay share (recorded only), the thread's run and wait, its CPU's rq_cpu_time, the judged wait
+    and its share, and the rules that fired."""
     delays = {row["cpu"]: row for row in client["run_delay"]["threads"]}
+    waits = {row["cpu"]: row for row in client["wait"]["threads"]}
     bound = []
     for cpu in client["load"]:
-        row, delay = client["cpus"][str(cpu)], delays[cpu]
+        row, delay, wait = client["cpus"][str(cpu)], delays[cpu], waits[cpu]
         rules = [name for name, value, threshold in (("busy", row["busy"], CLIENT_BOUND),
-                                                     ("run_delay", delay["share"], RUN_DELAY_BOUND))
+                                                     ("run_delay", wait["share"], RUN_DELAY_BOUND))
                  if value is not None and value >= threshold]
         if rules:
             bound.append(dict(phase="window", kind="client_bound", cpu=cpu, busy=row["busy"], by=row["by"],
-                              run_delay_share=delay["share"], rules=rules))
+                              run_delay_share=delay["share"], window_run_ns=wait["window_run_ns"],
+                              window_wait_ns=wait["window_wait_ns"], rq_cpu_time_ns=wait["rq_cpu_time_ns"],
+                              judged_wait_ns=wait["judged_wait_ns"], wait_share=wait["share"], rules=rules))
     return bound
 
 
@@ -668,11 +717,12 @@ class Observer(load.StackHook):
 
     def complete(self, fields, point):
         """The client's TCP segments per completed request, the server's SERVER_NSTAT_REQUIRED counts per
-        completed request where recorded, the busy fraction of each load CPU and the run delay of each load
-        thread; in a closed loop, a CPU at least CLIENT_BOUND busy or a thread that waited at least RUN_DELAY_BOUND
-        of the window marks the point client_bound, a deviation of its window (client_bound()), the rules that
-        fired as the client's `rules`. An open loop's point is not marked so (client bound and rules None, no
-        thresholds).
+        completed request where recorded, the busy fraction of each load CPU, its run queue delay (run_delays(),
+        recorded only) and how long each load thread waited to run (thread_waits(), from the point's
+        worker_threads); in a closed loop, a CPU at least CLIENT_BOUND busy or a thread whose judged wait is at
+        least RUN_DELAY_BOUND of the window marks the point client_bound, a deviation of its window
+        (client_bound()), the rules that fired as the client's `rules`. An open loop's point is not marked so
+        (client bound and rules None, no thresholds).
         Either's placement marks are placed()'s, its server_cpu_us_per_request server_cpu()'s, its
         colocated_ns_per_request colocation()'s and its owner_involuntary_switches_per_second and
         _per_request switches()'s."""
@@ -702,8 +752,9 @@ class Observer(load.StackHook):
         client["cpus"] = {str(cpu): busy(load_cpus[str(cpu)], load_cpus[str(cpu)]["schedstat"],
                                          fields["seconds"], fields["clock_ticks_per_second"])
                           for cpu in client["load"]}
-        client["run_delay"] = dict(threshold=RUN_DELAY_BOUND if closed else None, source=RUN_DELAY_SOURCE,
-                                   threads=run_delays(fields, client["load"]))
+        client["run_delay"] = dict(source=RUN_DELAY_SOURCE, threads=run_delays(fields, client["load"]))
+        client["wait"] = dict(threshold=RUN_DELAY_BOUND if closed else None, source=WAIT_SOURCE,
+                              threads=thread_waits(fields, point))
         fields["placement"], marks = placed(fields, point)
         marks.update(cpu_marks)
         # On a bare-metal site (Observer.bare_end()): whether the window used up the link, either mode, a mark of
