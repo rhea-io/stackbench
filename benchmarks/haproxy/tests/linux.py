@@ -427,7 +427,7 @@ backend be
 
 
 # Printed by the owner failure probe (NET_MUX_TEST_OWNER_FAILURE and
-# NET_MUX_TEST_REPORT_EXIT, net_mux.c) and by the controller (03 patch).
+# NET_MUX_TEST_REPORT_EXIT, net_mux.c) and by the controller (src/haproxy.c).
 JOINED = ("TEST BUILD: every network owner was joined, owner 1 failed after it served; "
           "the process holds 0 TCP sockets")
 OWNER_FAILED = "a network owner failed (Input/output error)"

@@ -15,11 +15,13 @@ let
     ${libs.buildType.check { inherit record; files = [ "copts-commands.json" ]; }}
   '';
   version = "3.2.0";
-  source = pkgs.fetchurl {
-    name = "haproxy-${version}.tar.gz";
-    url = "https://codeload.github.com/haproxy/haproxy/tar.gz/refs/tags/v${version}";
-    hash = "sha256-ZR4iuDbLhG+iLj6HeBYpr1lotOBzfVILvQANQ5EWjjo=";
-  };
+  # The release vendored in upstream/ (upstream.json), with our changes for the
+  # socket-mux variants; `source` is its pristine archive, which stock builds.
+  upstream =
+    let sources = (lib.importJSON ./upstream.json).sources; in
+    assert lib.assertMsg (map (s: s.dir) sources == [ "upstream" ]) "benchmarks/haproxy/upstream.json: one source, upstream/";
+    builtins.head sources;
+  source = libs.fetchUpstream upstream;
 
   # Socket-mux backends by HAProxy port status. Only network engines with a
   # socket-mux adapter that can carry a TCP proxy are ever offered.
@@ -85,20 +87,8 @@ let
       meta = meta // { description = "Upstream HAProxy on Linux kernel sockets (benchmark baseline)"; };
     };
 
-  # Owner-local descriptor tables, socket calls through socket-mux, the
-  # socket-mux poller and the worker lifecycle, applied in this order.
-  socketMuxPatches = [
-    ./patches/01-owner-descriptor-tables.patch
-    ./patches/02-socket-mux-calls.patch
-    ./patches/03-owner-lifecycle.patch
-  ];
-  socketMuxSources = ''
-    cp ${./src/net_mux.h} include/haproxy/net_mux.h
-    cp ${./src/socket_mux_cfg.h} include/haproxy/socket_mux_cfg.h
-    cp ${./src/net_mux.c} src/net_mux.c
-    cp ${./src/ev_mux.c} src/ev_mux.c
-    cp ${./src/socket_mux_cfg.c} src/socket_mux_cfg.c
-  '';
+  # Our objects, which HAProxy's Makefile doesn't list: the socket-mux glue,
+  # its poller and the configuration restrictions (upstream/src).
   socketMuxObjs = "src/net_mux.o src/ev_mux.o src/socket_mux_cfg.o";
   # No splice (socket-mux carries no pipes) and no kernel pollers: the
   # socket-mux poller is the only one.
@@ -157,7 +147,7 @@ let
       buildInfo = {
         schema_version = 1;
         inherit backend version;
-        release_sha256 = builtins.convertHash { hash = source.outputHash; toHashFormat = "base16"; };
+        release_sha256 = builtins.convertHash { inherit (upstream) hash; toHashFormat = "base16"; };
         backendLibs = if backend == "linux" then null else toString mux.backendLibs;
         custom_dpdk = toString custom_dpdk;
         known_deviations = knownDeviations backend;
@@ -165,9 +155,7 @@ let
     in
     stdenv.mkDerivation {
       inherit pname version;
-      src = source;
-      patches = socketMuxPatches;
-      postPatch = socketMuxSources;
+      src = ./upstream;
 
       nativeBuildInputs = [ pkgs.cmake pkgs.pkg-config ] ++ lib.optional (backend == "seastar") pkgs.python3;
       dontUseCmakeConfigure = true;
@@ -353,9 +341,8 @@ let
   ownerDouble = (libs.native.stdenv pkgs.stdenv).mkDerivation {
     pname = "haproxy-socket-mux-owner-double";
     inherit version;
-    src = source;
-    patches = socketMuxPatches;
-    postPatch = socketMuxSources + ''
+    src = ./upstream;
+    postPatch = ''
       cp ${./tests/owner_double.c} src/owner_double.c
     '';
     # socket-mux headers only: the double replaces every socket-mux and
@@ -379,20 +366,6 @@ let
     enableParallelBuilding = true;
     meta = meta // { description = "SIMULATION: patched HAProxy on a socket-mux test double"; };
   };
-
-  patchProbe = stock.overrideAttrs (old: {
-    pname = "haproxy-source-patch-probe";
-    patches = old.patches ++ [ ./tests/fixtures/source-probe.patch ];
-    buildPhase = ''
-      runHook preBuild
-      grep -Fx '/* stackbench patch probe: transport */' src/proto_tcp.c
-      grep -Fx '/* stackbench patch probe: poller */' src/ev_epoll.c
-      grep -Fx '/* stackbench patch probe: worker */' src/mworker.c
-      runHook postBuild
-    '';
-    installPhase = ''touch "$out"'';
-    postInstall = "";
-  });
 
   evaluates = backend: (builtins.tryEval (makeHaproxy { inherit backend; }).drvPath).success;
   backendChecks =
@@ -427,7 +400,6 @@ let
       touch "$out"
     '';
     factory = builtins.seq backendChecks (pkgs.runCommand "haproxy-factory-sanity" { } ''touch "$out"'');
-    patches = patchProbe;
     contracts = pkgs.runCommand "haproxy-socket-mux-contracts"
       {
         nativeBuildInputs = [ pkgs.python3 pkgs.coreutils ];
