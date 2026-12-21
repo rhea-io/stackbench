@@ -54,22 +54,30 @@ NQN = "nqn.2016-06.io.spdk:stackbench"
 # exit 0 on SIGINT, first logging "utcp: owner i ended" for each owner i not in FAKE_OWNER_ENDS_MISSING (a list) with
 # FAKE_OWNER_ENDS, and, with FAKE_HOLD and connections open, first answering nothing more for FAKE_HOLD
 # seconds while it keeps them open (a target that ends none of them before the client gives up). The
-# RPC socket replaces a stale one, as SPDK's does.
+# RPC socket replaces a stale one, as SPDK's does. Installed as bin/nvmf_tgt it is stock's: a reactor per
+# --lcores entry (no --owners), SPDK's posix sock required of its configuration, and none of
+# nvmf_main.c's and utcp's lines (EAL, the ready line, buffers).
 FAKE_TARGET = textwrap.dedent(f'''\
     import json, os, signal, socket, struct, sys, threading, time
     sys.path.insert(0, {str(HERE)!r})
     import spdk_client as c
     args = sys.argv[1:]
     value = lambda flag: args[args.index(flag) + 1]
-    owners = int(value("--owners"))
+    stock = os.path.basename(sys.argv[0]) == "nvmf_tgt"
+    owners = len(value("--lcores").split(",")) if stock else int(value("--owners"))
     lcores = int(os.environ.get("FAKE_STACK_LCORES", owners))
     if lcores != owners:
         print("nvmf: EAL initialized by the stack: its lcores are the reactors", file=sys.stderr, flush=True)
         print(f"nvmf: {{owners}} owners requested, the stack's EAL runs {{lcores}} lcores", file=sys.stderr, flush=True)
         sys.exit(1)
-    print("nvmf: EAL initialized by SPDK", file=sys.stderr, flush=True)
+    if not stock:
+        print("nvmf: EAL initialized by SPDK", file=sys.stderr, flush=True)
     config = json.load(open(value("--config")))
     calls = {{call["method"]: call["params"] for s in config["subsystems"] for call in s["config"]}}
+    sock = calls["sock_set_default_impl"]["impl_name"]
+    if sock != ("posix" if stock else "utcp"):
+        print(f"fake target: the {{sock}} sock", file=sys.stderr, flush=True)
+        sys.exit(1)
     listen = calls["nvmf_subsystem_add_listener"]["listen_address"]
     nqn = calls["nvmf_create_subsystem"]["nqn"]
     malloc = calls["bdev_malloc_create"]
@@ -261,8 +269,9 @@ FAKE_TARGET = textwrap.dedent(f'''\
 
     signal.signal(signal.SIGINT, interrupted)
     listener = socket.create_server((listen["traddr"], int(listen["trsvcid"])))
-    print("[2026-11-12 00:00:00.000000] nvmf_main.c: 300:nvmf_tgt_started: *WARNING*: bench ready.",
-          file=sys.stderr, flush=True)
+    if not stock:
+        print("[2026-11-12 00:00:00.000000] nvmf_main.c: 300:nvmf_tgt_started: *WARNING*: bench ready.",
+              file=sys.stderr, flush=True)
     count = 0
     while True:
         conn, peer = listener.accept()
@@ -274,7 +283,7 @@ FAKE_TARGET = textwrap.dedent(f'''\
         if os.environ.get("FAKE_RCVBUF_REFUSED"):
             print("[2026-11-12 00:00:00.000000] tcp.c:2309:nvmf_tcp_qpair_sock_init: *ERROR*: Unable to allocate "
                   "enough memory for receive buffer size=33344.", file=sys.stderr, flush=True)
-        else:
+        elif not stock:
             print(f"utcp buffers: source port {{peer[1]}} owner {{owner}} requested 2097152 SO_RCVBUF 425984 "
                   f"(errno 0) SO_SNDBUF 425984 (errno 0)", file=sys.stderr, flush=True)
         threading.Thread(target=serve, args=(conn, owner), daemon=True).start()
@@ -684,6 +693,13 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(calls["nvmf_subsystem_add_ns"], dict(nqn=NQN, namespace=dict(bdev_name="Malloc0", nsid=1)))
         self.assertEqual(guest_module.lcores(4, [0, 1, 2, 3]), "0@0,1@1,2@2,3@3")
         self.assertEqual(guest_module.lcores(2, [0]), "0@0,1@0")
+        # stock: the same configuration on SPDK's posix sock
+        stock = guest_module.target_config(HOST.guest_config(CASES["stock-2"], {}), "198.18.0.1")
+        linux = guest_module.target_config(HOST.guest_config(CASES["linux-2"], {}), "198.18.0.1")
+        self.assertEqual(stock["subsystems"][1], dict(subsystem="sock", config=[dict(
+            method="sock_set_default_impl", params=dict(impl_name="posix"))]))
+        self.assertEqual([s for i, s in enumerate(stock["subsystems"]) if i != 1],
+                         [s for i, s in enumerate(linux["subsystems"]) if i != 1])
 
     def test_workloads(self):
         config = HOST.guest_config(replace(CASES["linux-4"], measure=True), {})
@@ -1286,10 +1302,13 @@ class WholeCaseTest(unittest.TestCase):
         self.variant = self.tmp / "variant"
         (self.variant / "bin").mkdir(parents=True)
         (self.variant / "bin/nvmf_tgt_userspace").write_text(f"#!{sys.executable}\n" + FAKE_TARGET)
+        # stock's
+        (self.variant / "bin/nvmf_tgt").write_text(f"#!{sys.executable}\n" + FAKE_TARGET)
         self.client = self.tmp / "client"
         (self.client / "bin").mkdir(parents=True)
         (self.client / "bin/spdk_nvmf_perf").write_text(f"#!{sys.executable}\n" + FAKE_PERF)
-        for path in (python, self.variant / "bin/nvmf_tgt_userspace", self.client / "bin/spdk_nvmf_perf"):
+        for path in (python, self.variant / "bin/nvmf_tgt_userspace", self.variant / "bin/nvmf_tgt",
+                     self.client / "bin/spdk_nvmf_perf"):
             path.chmod(0o755)
         self.load = self.tmp / "load"
         (self.load / "bin").mkdir(parents=True)
@@ -1399,6 +1418,34 @@ class WholeCaseTest(unittest.TestCase):
         self.assertTrue(all(case.stack_platform.cpu_set(cpus) <= {13, 14, 15} for cpus in irqs["applied"].values()),
                         irqs["applied"])
 
+    def test_stock_serves_with_its_reactors_on_the_linux_cases_cpus(self):
+        record, out = self.run_case("stock-4")
+        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        spdk = json.loads((out / "spdk.json").read_text())
+        # upstream's nvmf_tgt with SPDK's options only, its reactors as the Linux case's owners
+        self.assertTrue(spdk["argv"][0].endswith("/bin/nvmf_tgt"), spdk["argv"])
+        self.assertEqual(spdk["argv"][1:3], ["--no-pci", "--mem-size"])
+        self.assertEqual(spdk["argv"][spdk["argv"].index("--lcores") + 1], "0@0,1@1,2@2,3@3")
+        self.assertFalse({"--owners", "--socket-mux-extras"} & set(spdk["argv"]))
+        self.assertEqual(spdk["env"], {})
+        # ready without nvmf_main.c's lines: by its listener over RPC and the probe
+        self.assertNotIn("eal", spdk)
+        self.assertEqual(spdk["reactors"], [0, 1, 2, 3])
+        gate = json.loads((out / "gate.json").read_text())
+        self.assertEqual((gate["served"], gate["problems"]), ([0, 1, 2, 3], []))
+        self.assertEqual((spdk["idle_stop"], spdk["stop"]), (dict(signal="SIGINT", exit_status=0),) * 2)
+        active = spdk["active_stop"]
+        self.assertEqual((active["ready"], active["exit_status"], active["mismatches"]), (True, 0, 0))
+        self.assertEqual(json.loads((out / "config.json").read_text())["subsystems"][1]["config"][0]["params"],
+                         dict(impl_name="posix"))
+        self.assertFalse((out / "owner-stats.json").exists())
+        self.assertEqual(record["fields"]["socket_buffers"]["qpairs"], 0)
+
+    def test_a_stock_reactor_serving_nothing_fails_the_gate(self):
+        record, _ = self.run_case("stock-2", dict(FAKE_ONE_OWNER="1"))
+        self.assertFalse(record["passed"])
+        self.assertIn("poll groups [0] completed I/O, not all of 2 owners'", record["problems"])
+
     def test_the_client_irqs_go_to_the_peer_cpus_without_a_load_thread(self):
         # peer less the load CPUs (Xylem's first LOAD_THREADS, the verify run's first VERIFY threads), not fixed CPUs
         self.assertEqual(GUEST.client_irq_cpus(list(range(9, 16))),
@@ -1492,6 +1539,18 @@ class WholeCaseTest(unittest.TestCase):
         argv = [json.loads(line) for line in (self.tmp / "perf-argv").read_text().splitlines()]
         self.assertEqual([a[a.index("-w") + 1] for a in argv], ["randread", "randwrite", "write"])
         self.assertTrue((out / "perf-64k-write.txt").read_text().startswith("Initialization complete."))
+
+    def test_whole_stock_measure_case(self):
+        record, out = self.run_case("stock-2", measure=True)
+        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        results = json.loads((out.parent / "measure.json").read_text())["results"]
+        self.assertEqual(len(results["points"]), 15)
+        for point in results["points"]:
+            # no owners' statistics: every reactor's poll group answered every window
+            self.assertNotIn("owner_stats", point)
+            self.assertEqual(sorted(point["poll_groups"]["groups"]), ["nvmf_tgt_poll_group_000",
+                                                                      "nvmf_tgt_poll_group_001"])
+        self.assertTrue(all(p["perf"]["total"]["iops"] == 234446.83 and p["ratio"] for p in results["parity"]))
 
 
 if __name__ == "__main__":

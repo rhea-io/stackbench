@@ -35,6 +35,13 @@ idle after the gate (its connections closed), then, started again, under the act
 (spdk_client.active: an I/O queue per owner, writing and reading back without pause), whose queues
 must each end by the target closing or resetting them, with no read differing. The helper module
 spdk_client is installed next to this file.
+
+Stock (config "stock"): upstream's nvmf_tgt with the same SPDK options, its reactors (its thread knob:
+`--lcores`, reactor k on the Linux case's owner CPU k) the case's owner count, SPDK's posix sock (kernel
+TCP) in the same configuration, no socket-mux options or statistics. It logs no ready line: its readiness
+is the subsystem's listener over RPC and the probe. The gate, the stops and the measurement are the
+variants', with a reactor's poll group for an owner's; the owners' statistics and their placement marks
+are left out.
 """
 import json
 import os
@@ -55,6 +62,7 @@ from stacks import native as stack_native
 
 HERE = Path(__file__).resolve().parent
 EXECUTABLE = "bin/nvmf_tgt_userspace"
+STOCK_EXECUTABLE = "bin/nvmf_tgt"
 # In the guest root: the client's interpreter; in the client root: SPDK's initiator.
 PYTHON = "bin/spdk-test-python"
 PERF = "bin/spdk_nvmf_perf"
@@ -68,7 +76,7 @@ READY_LINE = "bench ready."
 # The server log's markers are found anywhere in a line, each up to its line's end: the target's
 # stderr lines are whole (one write each), but a stack's own buffered stdout (IX's) shares the log and
 # may leave a partial line before one, as `CPU 03 | Threanvmf: EAL initialized by the stack: ...`.
-# The target's line naming who initialized EAL (nvmf_main.c).
+# The target's line naming who initialized EAL (nvmf_main.c; stock logs neither line).
 EAL_LINE = re.compile(r"nvmf: EAL (initialized by (?:the stack|SPDK))")
 # How the target refuses an owner count: its own check of the stack's EAL lcores (nvmf_main.c), its
 # reactor count, or the stack executor's refusal of the owner group.
@@ -226,13 +234,14 @@ def rpc(path, method, params=None, timeout=10.0):
 
 
 def target_config(config, address):
-    """The target's JSON configuration: iobuf's pools, utcp, the Malloc namespace, the TCP transport,
-    the subsystem with the namespace and its listener on `address`."""
+    """The target's JSON configuration: iobuf's pools, utcp (stock: SPDK's posix sock), the Malloc
+    namespace, the TCP transport, the subsystem with the namespace and its listener on `address`."""
     def call(method, **params):
         return dict(method=method, params=params)
     return dict(subsystems=[
         dict(subsystem="iobuf", config=[call("iobuf_set_options", **config["iobuf"])]),
-        dict(subsystem="sock", config=[call("sock_set_default_impl", impl_name="utcp")]),
+        dict(subsystem="sock", config=[call("sock_set_default_impl",
+                                            impl_name="posix" if config["stock"] else "utcp")]),
         dict(subsystem="bdev", config=[call("bdev_malloc_create", name="Malloc0", num_blocks=config["blocks"],
                                             block_size=config["block_size"])]),
         dict(subsystem="nvmf", config=[
@@ -782,11 +791,18 @@ class Spdk(GuestPlugin):
 
     def server(self, ctx):
         config, owners = ctx.config, ctx.case["owners"]
-        argv = [f"{ctx.paths['variant']}/{EXECUTABLE}", "--owners", str(owners), "--no-pci",
-                "--mem-size", str(config["mem_mib"]), "--lcores", lcores(owners, ctx.cpus["target"]),
+        # SPDK's own options (spdk_app_parse_args), stock's as the variants': the reactors on the owner CPUs
+        spdk = ["--no-pci", "--mem-size", str(config["mem_mib"]), "--lcores", lcores(owners, ctx.cpus["target"]),
                 "--env-context=--no-huge --legacy-mem", "--iova-mode", "va", "--num-trace-entries", "0",
                 "--disable-cpumask-locks", "--rpc-socket", str(ctx.spdk_rpc), "--config", str(ctx.out / CONFIG_FILE)]
         native = list(ctx.native.get("args") or [])
+        if config["stock"]:
+            if native:
+                raise ValueError(f"stock's nvmf_tgt takes no native arguments, not {native}")
+            argv, env = [f"{ctx.paths['variant']}/{STOCK_EXECUTABLE}", *spdk], {}
+            ctx.spdk.update(argv=argv, env=env, cpus=ctx.cpus["target"])
+            return Server(argv, env=env)
+        argv = [f"{ctx.paths['variant']}/{EXECUTABLE}", "--owners", str(owners), *spdk]
         spaced = [arg for arg in native if not arg or any(c.isspace() for c in arg)]
         if spaced:
             # nvmf_main.c splits --socket-mux-extras at spaces
@@ -827,7 +843,8 @@ class Spdk(GuestPlugin):
             ctx.spdk["eal"] = eal
         refusal = ctx.case["kind"] == "refuse"
         if not ctx.spdk_ready_line:
-            ctx.spdk_ready_line = READY_LINE in log
+            # stock logs no ready line: its listener over RPC and the probe alone
+            ctx.spdk_ready_line = ctx.config["stock"] or READY_LINE in log
             if not ctx.spdk_ready_line and not refusal:
                 return False
         try:
@@ -1133,13 +1150,14 @@ class Spdk(GuestPlugin):
         ctx.profile_owner = lambda: qpair_owner(
             rpc(ctx.spdk_rpc, "framework_get_reactors", timeout=seconds)["reactors"],
             rpc(ctx.spdk_rpc, "nvmf_get_stats", timeout=seconds))
-        # first: it marks the placement the Observer's stands beside
+        # the owners' statistics first: they mark the placement the Observer's stands beside (stock has none)
+        owner_stats = [] if ctx.config["stock"] else [NvmeOwnerStats(ctx.work / STATS_FILE)]
         sweep = load.Sweep(ctx, "spdk", ctx.config["port"],
-                           [NvmeOwnerStats(ctx.work / STATS_FILE),
-                            PollGroups(ctx.spdk_rpc, ctx.config["seconds"]["rpc"]),
-                            ReceiveWindows(self.root(ctx, "guest"), str(self.root(ctx, "guest") / PYTHON),
-                                           ctx.case["stack"] in stacks.KERNEL_SOCKETS,
-                                           ctx.config["measure"]["window"])]
+                           owner_stats
+                           + [PollGroups(ctx.spdk_rpc, ctx.config["seconds"]["rpc"]),
+                              ReceiveWindows(self.root(ctx, "guest"), str(self.root(ctx, "guest") / PYTHON),
+                                             ctx.case["stack"] in stacks.KERNEL_SOCKETS,
+                                             ctx.config["measure"]["window"])]
                            + ([SegmentCapture(self.root(ctx, "guest"))] if ctx.config.get("capture") else []),
                            ctx.cpus["peer"][:LOAD_THREADS])
         problems = sweep.sweep(found)

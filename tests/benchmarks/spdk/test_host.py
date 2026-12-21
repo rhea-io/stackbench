@@ -27,20 +27,21 @@ MUX = ["mux_epoll_wait", "stack_workers_start", "stack_controller_run"]
 class PlanTest(unittest.TestCase):
     def test_cases(self):
         cases = planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2, 4], everything=True, flamegraphs=True)
-        expected = [(f"{s}-{n}", stacks.case_kind(s, n)) for s in stacks.STACKS for n in (1, 2, 4)
-                    if stacks.case_kind(s, n)]
+        # stock: a case per owner count, as Linux's (its reactors on the Linux case's owner CPUs)
+        expected = [(f"stock-{n}", stacks.case_kind("linux", n)) for n in (1, 2, 4)] + [
+            (f"{s}-{n}", stacks.case_kind(s, n)) for s in stacks.STACKS for n in (1, 2, 4) if stacks.case_kind(s, n)]
         self.assertEqual([(c.name, c.kind) for c in cases], expected)
         self.assertEqual([c.name for c in cases if c.kind == "refuse"], ["fstack-2", "demikernel-2"])
         # IX's reactors are its own EAL's -l lcores (stacks.native MEETS_HOW): served, none refused
-        self.assertEqual([c.name for c in cases if c.owners == 4], ["linux-4", "ix-4", "ntcp-4"])
+        self.assertEqual([c.name for c in cases if c.owners == 4], ["stock-4", "linux-4", "ix-4", "ntcp-4"])
         self.assertEqual(planning.refused(PLUGIN, PLUGIN.variants, [1, 2, 4]), [])
         self.assertEqual(stack_native.met("ix", PLUGIN.requirements),
                          {stacks.OWNERS_ON_EAL_LCORES: stack_native.MEETS_HOW[("ix", stacks.OWNERS_ON_EAL_LCORES)]})
         self.assertIn("ntcp", [v.name for v in PLUGIN.variants])
         self.assertFalse(any(c.flamegraphs for c in cases))
         for case in cases:
-            self.assertEqual((case.variant.attribute, case.stack), (("benchmarks", "spdk", case.variant.name),
-                                                                    case.variant.name))
+            stack = "linux" if case.variant.name == "stock" else case.variant.name
+            self.assertEqual((case.variant.attribute, case.stack), (("benchmarks", "spdk", case.variant.name), stack))
             self.assertEqual(case.native_owners, stacks.native_owners(case.stack, case.owners))
         with self.assertRaisesRegex(Failure, "nope"):
             planning.select(PLUGIN, False, ["nope"])
@@ -56,6 +57,10 @@ class PlanTest(unittest.TestCase):
         for case in cases:
             self.assertEqual(per_case[case.name], ["guest.system", "guest.agent", "plugin.guest",
                                                    f"variant.{case.variant.name}"])
+        cases = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["stock"]), [1, 2, 4])
+        self.assertEqual([c.name for c in cases], ["stock-1", "stock-2", "stock-4"])
+        requests, _ = planning.root_requests(PLUGIN, cases, "6_12")
+        self.assertEqual(requests["variant.stock"], (("benchmarks", "spdk", "stock"), ()))
 
     def test_measure_cases(self):
         self.assertEqual(PLUGIN.load_workloads, ("4k-randread", "4k-randwrite", "64k-write"))
@@ -141,6 +146,10 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(config["seconds"], dict(probe=5, request=30, attempt=60, gate=600, rpc=10, stop=30, kill=10,
                                                  verify=10, perf_grace=60, active=30, active_limit=300))
         self.assertIsNone(config["build"])
+        self.assertFalse(config["stock"])
+        # stock's case: the Linux case's budgets and configuration, as stock
+        self.assertEqual(PLUGIN.budget(cases["stock-4"]), serve)
+        self.assertEqual(PLUGIN.guest_config(cases["stock-4"], {}), dict(config, stock=True))
         # the reactors are EAL lcores: ntcp's shim starts one per owner
         self.assertEqual((PLUGIN.ports, PLUGIN.requirements, PLUGIN.guest_roots),
                          ((4420,), (stacks.OWNERS_ON_EAL_LCORES,), ("guest",)))
@@ -201,7 +210,7 @@ class BuildIdentityTest(unittest.TestCase):
     def variant(self, name, defined, imported=(), backend=None, libs=True):
         output = self.tmp / f"spdk-{name}"
         (output / "bin").mkdir(parents=True)
-        executable = output / "bin/nvmf_tgt_userspace"
+        executable = output / ("bin/nvmf_tgt" if name == "stock" else "bin/nvmf_tgt_userspace")
         executable.write_bytes(support.elf_image(defined=defined, imported=imported))
         executable.chmod(0o755)
         passthru = {}
@@ -209,7 +218,9 @@ class BuildIdentityTest(unittest.TestCase):
             for key in ("backendLibs", "custom_dpdk"):
                 (self.tmp / f"{name}-{key}").mkdir()
                 passthru[key] = str(self.tmp / f"{name}-{key}")
-        self.builds[name] = dict(backend=backend or name, path=str(output), backendLibs=passthru.get("backendLibs"),
+        if backend is None:
+            backend = None if name == "stock" else name
+        self.builds[name] = dict(backend=backend, path=str(output), backendLibs=passthru.get("backendLibs"),
                                  custom_dpdk=passthru.get("custom_dpdk"))
         (self.tmp / "guest/share/stackbench-plugin/builds.json").write_text(json.dumps(self.builds))
         return dict(variant=str(output), passthru=passthru, roots=self.roots)
@@ -231,6 +242,30 @@ class BuildIdentityTest(unittest.TestCase):
         PLUGIN.check_build(self.cases["caladan-2"], built, None)
         self.assertIs(PLUGIN.identities["caladan-1"], PLUGIN.identities["caladan-2"])
         self.assertEqual(PLUGIN.guest_config(self.cases["caladan-2"], built)["build"]["variant"], "caladan")
+
+    def test_stock(self):
+        upstream = ["main", "spdk_app_start", "posix_sock_create"]
+        identity = self.check("stock-1", self.variant("stock", upstream, libs=False), measure=True)
+        self.assertEqual((identity["variant"], identity["backend"], identity["perf"]),
+                         ("stock", None, str(self.tmp / "client/bin/spdk_nvmf_perf")))
+        self.assertTrue(identity["executable"].endswith("/bin/nvmf_tgt"))
+        # (negative controls) a socket-mux build, utcp's sock, no posix sock, a backend, the variants' executable
+        for defined, carried in ((MUX + ["posix_sock_create"], "['mux_epoll_wait', 'stack_workers_start']"),
+                                 (["main", "posix_sock_create", "utcp_sock_create"], "['utcp_sock_create']")):
+            shutil.rmtree(self.tmp / "spdk-stock")
+            with self.assertRaisesRegex(Exception, re.escape(f"the stock binary carries {carried}")):
+                self.check("stock-2", self.variant("stock", defined, libs=False))
+        shutil.rmtree(self.tmp / "spdk-stock")
+        with self.assertRaisesRegex(Exception, "has no posix_sock_create"):
+            self.check("stock-2", self.variant("stock", ["main"], libs=False))
+        shutil.rmtree(self.tmp / "spdk-stock")
+        with self.assertRaisesRegex(Exception, "evaluated backend is 'linux'"):
+            self.check("stock-4", self.variant("stock", upstream, backend="linux", libs=False))
+        built = self.variant("linux", MUX, libs=False)
+        self.builds["stock"] = dict(self.builds["linux"], backend=None)
+        (self.tmp / "guest/share/stackbench-plugin/builds.json").write_text(json.dumps(self.builds))
+        with self.assertRaisesRegex(Exception, "bin/nvmf_tgt is not an executable"):
+            self.check("stock-1", built)
 
     def test_wrong_builds_are_refused(self):
         with self.assertRaisesRegex(Exception, "not the socket-mux build"):

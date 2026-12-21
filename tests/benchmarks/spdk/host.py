@@ -1,7 +1,9 @@
-"""SPDK's host side: one variant per stack (.#benchmarks.spdk.<stack>: nvmf_tgt_userspace, SPDK's
-NVMe-oF target with its utcp sock implementation on socket-mux, one reactor per owner), the target's
-configuration and memory, the correctness gate's and the load's bounds, the budgets and the
-build-identity checks before any VM boots.
+"""SPDK's host side: the stock target (.#benchmarks.spdk.stock: upstream's nvmf_tgt on SPDK's posix
+sock, kernel TCP, one case per owner count with that many reactors on the Linux case's owner CPUs) and
+one variant per stack (.#benchmarks.spdk.<stack>: nvmf_tgt_userspace, SPDK's NVMe-oF target with its
+utcp sock implementation on socket-mux, one reactor per owner), the target's configuration and
+memory, the correctness gate's and the load's bounds, the budgets and the build-identity checks
+before any VM boots.
 
     tests/run.py --benchmark spdk --all --workers 1,2,4 --pf PF --out DIR
 
@@ -18,6 +20,7 @@ from harness import elf, load
 from harness.plugin import Budget, HostPlugin, Variant
 import stacks
 
+STOCK = "stock"
 PORT = 4420
 NQN = "nqn.2016-06.io.spdk:stackbench"
 SERIAL = "STACKBENCH0001"
@@ -26,6 +29,7 @@ SERIAL = "STACKBENCH0001"
 BUILDS = "share/stackbench-plugin/builds.json"
 TOOLS = ("bin/spdk-test-python", "bin/spdk-tcpdump")
 EXECUTABLE = "bin/nvmf_tgt_userspace"
+STOCK_EXECUTABLE = "bin/nvmf_tgt"
 # In the client root (the Linux variant): SPDK's initiator.
 PERF = "bin/spdk_nvmf_perf"
 
@@ -78,9 +82,12 @@ PARITY_CONCURRENCY = 128
 # The load workloads of the measurement (guest.py's WORKLOADS).
 LOAD_WORKLOADS = ("4k-randread", "4k-randwrite", "64k-write")
 
-# Symbols of socket-mux and the stack executor in every variant, and per backend one prefix of
-# its native API, defined or imported from the stack's library.
+# Symbols of socket-mux and the stack executor in every variant, of which stock carries none (nor
+# utcp's sock), and per backend one prefix of its native API, defined or imported from the stack's
+# library. Stock has SPDK's posix sock (file-local in v23.05 module/sock/posix/posix.c).
 MUX_SYMBOLS = ("mux_epoll_wait", "stack_workers_start")
+NOT_STOCK = MUX_SYMBOLS + ("utcp_sock_create",)
+STOCK_SOCK = "posix_sock_create"
 ADAPTER = {"linux": ("mux_epoll_wait",), "gvisor": ("gvisor_",), "ix": ("ix_",), "mtcp": ("mtcp_",),
            "tas": ("tas_",), "caladan": ("tcp_readv2", "tcp_dial_nonblocking", "tcp_qclose"),
            "seastar": ("_ZN7seastar",), "vpp": ("vppcom_",), "iip": ("iip_",),
@@ -154,18 +161,19 @@ def sha256(path):
 def build_identity(case, built):
     """The built variant against its evaluated identity (the guest root's builds.json: backend,
     output, the variant's backendLibs and custom_dpdk), its executable and its symbols (socket-mux,
-    the stack executor and the backend's native API), the guest root's tools and, in a case that
-    measures, the client root's spdk_nvmf_perf."""
+    the stack executor and the backend's native API; stock: none of them, SPDK's posix sock), the guest
+    root's tools and, in a case that measures, the client root's spdk_nvmf_perf."""
     name = case.variant.name
     output = Path(built["variant"])
-    executable = output / EXECUTABLE
+    executable = output / (STOCK_EXECUTABLE if name == STOCK else EXECUTABLE)
     require(executable.is_file() and os.access(executable, os.X_OK), f"{case.name}: {executable} is not an executable")
     root = Path(built["roots"]["guest"])
     identities = json.loads((root / BUILDS).read_text())
     require(name in identities, f"{case.name}: no evaluated identity of {name}")
     identity = identities[name]
     require(identity["path"] == str(output), f"{case.name}: built {output}, evaluated {identity['path']}")
-    require(identity["backend"] == name, f"{case.name}: the evaluated backend is {identity['backend']!r}")
+    require(identity["backend"] == (None if name == STOCK else name),
+            f"{case.name}: the evaluated backend is {identity['backend']!r}")
     passthru = built.get("passthru", {})
     for key in stacks.guest_roots(case.stack):
         require(passthru.get(key), f"{case.name}: the variant has no {key}")
@@ -174,10 +182,15 @@ def build_identity(case, built):
         require(Path(passthru[key]).is_dir(), f"{case.name}: missing {key} {passthru[key]}")
     binary = elf.read(executable)
     symbols = binary.defined | binary.imported
-    missing = [s for s in MUX_SYMBOLS if s not in binary.defined]
-    require(not missing, f"{case.name}: not the socket-mux build, missing {missing}")
-    require(any(s.startswith(ADAPTER[name]) for s in symbols),
-            f"{case.name}: no {'|'.join(ADAPTER[name])} symbol of the {name} backend")
+    if name == STOCK:
+        carried = [s for s in NOT_STOCK if s in symbols]
+        require(not carried, f"{case.name}: the stock binary carries {carried}")
+        require(STOCK_SOCK in binary.defined, f"{case.name}: the stock binary has no {STOCK_SOCK} (SPDK's posix sock)")
+    else:
+        missing = [s for s in MUX_SYMBOLS if s not in binary.defined]
+        require(not missing, f"{case.name}: not the socket-mux build, missing {missing}")
+        require(any(s.startswith(ADAPTER[name]) for s in symbols),
+                f"{case.name}: no {'|'.join(ADAPTER[name])} symbol of the {name} backend")
     for tool in TOOLS:
         require(os.access(root / tool, os.X_OK), f"{case.name}: the guest root lacks {tool}")
     perf = None
@@ -194,12 +207,15 @@ class SpdkPlugin(HostPlugin):
     name = "spdk"
     attribute = ("tests", "benchmarks", "spdk")
     guest_roots = ("guest",)
-    variants = tuple(Variant(stack, stack, ("benchmarks", "spdk", stack)) for stack in stacks.STACKS)
+    # Stock's reactors (its thread knob, guest.py) on the Linux case's owner CPUs of each count.
+    variants = (Variant(STOCK, "linux", ("benchmarks", "spdk", STOCK)),
+                *(Variant(stack, stack, ("benchmarks", "spdk", stack)) for stack in stacks.STACKS))
     ports = (PORT,)
     # The reactors run on EAL's lcores, the stack's where its library started EAL first (nvmf_main.c).
     requirements = (stacks.OWNERS_ON_EAL_LCORES,)
     load_workloads = LOAD_WORKLOADS
-    # utcp's listen() on the load port (benchmarks/spdk/src/userspace_tcp/userspace_tcp.c utcp_sock_create).
+    # utcp's listen() on the load port (benchmarks/spdk/src/userspace_tcp/userspace_tcp.c utcp_sock_create),
+    # as stock's posix sock's (SPDK v23.05 module/sock/posix/posix.c posix_sock_create).
     listen_backlog = 512
     # A profile point (--profile-point, load.Sweep) is budgeted; only stacks that pin their owners run one.
     profile_points = True
@@ -233,7 +249,8 @@ class SpdkPlugin(HostPlugin):
         self.identities[case.name] = self.verified[key]
 
     def guest_config(self, case, built):
-        config = dict(port=PORT, nqn=NQN, serial=SERIAL, block_size=BLOCK_SIZE, blocks=BLOCKS, mem_mib=MEM_MIB,
+        config = dict(stock=case.variant.name == STOCK, port=PORT, nqn=NQN, serial=SERIAL, block_size=BLOCK_SIZE,
+                      blocks=BLOCKS, mem_mib=MEM_MIB,
                       perf_mem_mib=PERF_MEM_MIB, iobuf=IOBUF, transport=TRANSPORT,
                       gate=dict(region_blocks=REGION_BLOCKS, attempts=GATE_ATTEMPTS_PER_OWNER * case.owners),
                       memory=memory(case.stack),

@@ -1,5 +1,5 @@
 # The SPDK plugin's derivations: the guest root (the guest module, its NVMe/TCP client and its
-# receive-window sampler, each variant's identity as evaluated for the build-identity checks,
+# receive-window sampler, stock's and each variant's identity as evaluated for the build-identity checks,
 # bin/spdk-test-python, the client's and sampler's interpreter, and bin/spdk-tcpdump, the measured
 # windows' capture), the measure-mode client root: the Linux variant (bin/spdk_nvmf_perf, SPDK's
 # initiator over the client namespace's kernel TCP) and the measure-mode load root: xylem
@@ -10,10 +10,11 @@ let
   inherit (pkgs) lib;
   spdk = benchmarks.spdk;
 
-  # The variants of the stacks, with what the build checks compare: paths only (no build of any
-  # variant follows from the guest root). Linux's socket-mux has no backendLibs ("").
+  # The stock target and the variants of the stacks, with what the build checks compare: paths only
+  # (no build of any variant follows from the guest root). Linux's socket-mux has no backendLibs ("").
   variants = lib.filterAttrs
-    (name: value: lib.isDerivation value && (value.backend or null) == name)
+    (name: value: lib.isDerivation value
+      && (name == "stock" || (value.backend or null) == name))
     spdk;
   path = value: if value == null || value == "" then null else builtins.unsafeDiscardStringContext (toString value);
   builds = pkgs.writeText "stackbench-spdk-builds.json" (builtins.toJSON (lib.mapAttrs
