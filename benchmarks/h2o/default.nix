@@ -95,6 +95,8 @@ let
 in
 {
   inherit makeH2O;
+  # Upstream H2O on kernel sockets, the reference of the variants.
+  stock = import ./stock.nix { inherit pkgs libs build_type; inherit (pkgs) lib; };
   default = makeH2O { };
   linux = makeH2O { backend = "linux"; };
   gvisor = makeH2O { backend = "gvisor"; };

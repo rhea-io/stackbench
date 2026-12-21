@@ -406,7 +406,7 @@
                 make = masstree.makeMasstree;
               };
               h2o = {
-                inherit (h2o) default gvisor caladan seastar vpp iip fstack demikernel linux ix mtcp tas ntcp lyco;
+                inherit (h2o) default gvisor caladan seastar vpp iip fstack demikernel linux ix mtcp tas ntcp lyco stock;
                 make = h2o.makeH2O;
               };
               spdk = {
