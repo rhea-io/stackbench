@@ -1,5 +1,6 @@
 /*
- * close_after_fin.c - SIMULATED test of Caladan TCP after the peer's FIN
+ * close_after_fin.c - SIMULATED test of Caladan TCP after the peer's FIN and
+ * after a close during the handshake
  *
  * Runs this tree's runtime/net/tcp.c (included below so that the test can
  * call its static timeout handler, as tcp_worker would), tcp_in.c, tcp_out.c
@@ -19,6 +20,12 @@
  * tcp_readv2(), in CLOSE_WAIT and TIME_WAIT, return every byte, then end of
  * stream, and POLLRDHUP comes only with the segment's last byte.
  *
+ * tcp_accept() returns a connection in SYN_RECEIVED. Closing it there sends
+ * nothing: the FIN follows the peer's ACK of our SYN|ACK, whatever segment
+ * brings it. Until then the SYN|ACK is still retransmitted, a silent peer
+ * times out, and a RST or tcp_abort() ends the connection, which is released
+ * once. Closing an own dial in SYN_SENT still sends a RST.
+ *
  * A new connection's default receive window is 32 MiB at window scale 10,
  * and it takes the peer's data past 128 KiB unread. The other cases run on
  * a 0x1FFFF window set through tcp_set_default_window().
@@ -32,6 +39,7 @@
 #include "sim.h"
 
 #define PEER_PORT	8080
+#define LISTEN_PORT	9090
 #define PEER_ISS	0xffffd000u	/* the peer's stream wraps past 2^32 */
 #define PEER_MSS	1460
 #define PEER_WSCALE	7
@@ -92,10 +100,10 @@ static void begin(const char *name)
 	sim_tx_count = 0;
 }
 
-/* delivers a segment from the peer as net_rx_trans() would */
-static void peer_segment(tcpconn_t *c, uint8_t flags, uint32_t seq,
-			 uint32_t ack, const unsigned char *opts,
-			 unsigned int optlen, size_t off, unsigned int len)
+/* a segment from the peer to local port <dport>, as net_rx_trans() passes it */
+static struct mbuf *peer_mbuf(uint16_t dport, uint8_t flags, uint32_t seq,
+			      uint32_t ack, const unsigned char *opts,
+			      unsigned int optlen, size_t off, unsigned int len)
 {
 	struct mbuf *m = sim_rx_mbuf();
 	struct ip_hdr *iphdr;
@@ -116,7 +124,7 @@ static void peer_segment(tcpconn_t *c, uint8_t flags, uint32_t seq,
 	tcphdr = mbuf_put_hdr(m, *tcphdr);
 	memset(tcphdr, 0, sizeof(*tcphdr));
 	tcphdr->sport = hton16(PEER_PORT);
-	tcphdr->dport = hton16(c->e.laddr.port);
+	tcphdr->dport = hton16(dport);
 	tcphdr->seq = hton32(seq);
 	tcphdr->ack = hton32(ack);
 	tcphdr->off = (sizeof(*tcphdr) + optlen) / sizeof(uint32_t);
@@ -129,7 +137,16 @@ static void peer_segment(tcpconn_t *c, uint8_t flags, uint32_t seq,
 		payload[i] = pattern(off + i);
 
 	mbuf_pull(m, sizeof(*iphdr));
-	tcp_rx_conn(&c->e, m);
+	return m;
+}
+
+/* delivers a segment from the peer as net_rx_trans() would */
+static void peer_segment(tcpconn_t *c, uint8_t flags, uint32_t seq,
+			 uint32_t ack, const unsigned char *opts,
+			 unsigned int optlen, size_t off, unsigned int len)
+{
+	tcp_rx_conn(&c->e, peer_mbuf(c->e.laddr.port, flags, seq, ack, opts,
+				     optlen, off, len));
 }
 
 static void peer_ack(tcpconn_t *c, uint32_t ack)
@@ -208,13 +225,15 @@ static uint32_t last_edge(tcpconn_t *c)
 	return last_ack()->ack + (last_ack()->win << c->pcb.rcv_wscale);
 }
 
+/* the options of the peer's SYN */
+static const unsigned char opts[] = {
+	TCP_OPT_MSS, TCP_OLEN_MSS, PEER_MSS >> 8, PEER_MSS & 0xff,
+	TCP_OPT_NOP, TCP_OPT_WSCALE, TCP_OLEN_WSCALE, PEER_WSCALE,
+};
+
 /* an outbound connection, as HAProxy's to its server */
 static tcpconn_t *establish(void)
 {
-	static const unsigned char opts[] = {
-		TCP_OPT_MSS, TCP_OLEN_MSS, PEER_MSS >> 8, PEER_MSS & 0xff,
-		TCP_OPT_NOP, TCP_OPT_WSCALE, TCP_OLEN_WSCALE, PEER_WSCALE,
-	};
 	struct netaddr laddr = {.ip = 0, .port = 0};
 	struct netaddr raddr = {.ip = SIM_PEER_IP, .port = PEER_PORT};
 	unsigned int n = sim_tx_count;
@@ -399,15 +418,14 @@ static ssize_t read_at(tcpconn_t *c, size_t pos, size_t want, bool vectored,
 }
 
 /*
- * Closes the socket, lets the peer finish the close, and checks that the
- * connection is released exactly once with no mbuf or allocation left.
+ * Lets the peer finish the close of a closed socket, and checks that the
+ * connection is released exactly once, <removed> being sim_trans_removed
+ * before that, with no mbuf or allocation left.
  */
-static bool teardown(tcpconn_t *c)
+static bool released(tcpconn_t *c, long removed)
 {
-	long removed = sim_trans_removed;
 	int i;
 
-	tcp_close(c);
 	for (i = 0; i < 4 && c->pcb.state != TCP_STATE_CLOSED; i++) {
 		switch (c->pcb.state) {
 		case TCP_STATE_FIN_WAIT1:
@@ -429,6 +447,15 @@ static bool teardown(tcpconn_t *c)
 	CHECK(sim_live_mbufs == base_mbufs);
 	CHECK(sim_live_allocs == base_allocs);
 	return true;
+}
+
+/* closes the socket and checks its release */
+static bool teardown(tcpconn_t *c)
+{
+	long removed = sim_trans_removed;
+
+	tcp_close(c);
+	return released(c, removed);
 }
 
 /* the default window: tcp_set_default_window(0) restores TCP_DEFAULT_WIN */
@@ -709,6 +736,335 @@ static bool fin_data_peek_case(const char *name, int state, bool vectored)
 	return teardown(c);
 }
 
+/*
+ * An inbound connection as tcp_accept() returns it, in SYN_RECEIVED: the
+ * peer's SYN is answered, its ACK of our SYN|ACK is still to come.
+ */
+static tcpconn_t *accept_syn(void)
+{
+	struct netaddr laddr = {.ip = SIM_LOCAL_IP, .port = LISTEN_PORT};
+	unsigned int n = sim_tx_count;
+	tcpqueue_t *q;
+	tcpconn_t *c;
+
+	if (__tcp_listen(laddr, 1, &q, NULL))
+		return NULL;
+	tcpq_set_nonblocking(q, true);
+	peer_nxt = PEER_ISS;
+	peer_off = 0;
+	tcp_queue_recv(&q->e, peer_mbuf(LISTEN_PORT, TCP_SYN, peer_nxt++, 0,
+					opts, sizeof(opts), 0, 0));
+	if (tcp_accept(q, &c))
+		return NULL;
+	tcp_qclose(q);
+	sim_rcu_quiesce();
+	if (c->pcb.state != TCP_STATE_SYN_RECEIVED || sim_tx_count != n + 1 ||
+	    sim_tx[n].flags != (TCP_SYN | TCP_ACK) ||
+	    sim_tx[n].seq != c->pcb.iss)
+		return NULL;
+
+	tcp_set_nonblocking(c, true);
+	native = native_ever = 0;
+	tcp_poll_install_cb(c, poll_set_cb, poll_clear_cb, 0);
+	return c;
+}
+
+/* moves the clock and runs the connection's timers if they are due, as
+ * tcp_worker() does */
+static void tick(tcpconn_t *c, uint64_t us)
+{
+	sim_advance(us);
+	if (c->next_timeout <= microtime())
+		tcp_handle_timeouts(c, microtime());
+}
+
+/* did exactly one segment go out since <before>, with these fields? */
+static bool sent_one(unsigned int before, uint8_t flags, uint32_t seq,
+		     uint32_t ack)
+{
+	const struct sim_seg *s = &sim_tx[before];
+
+	return sim_tx_count == before + 1 && s->flags == flags &&
+	       s->seq == seq && s->ack == ack && s->len == 0;
+}
+
+/* HAProxy's orderly close, shutdown(SHUT_WR) then close(), sends nothing in
+ * SYN_RECEIVED and leaves the state machine's reference */
+static bool close_syn_received(tcpconn_t *c)
+{
+	unsigned int before = sim_tx_count;
+
+	CHECK(tcp_shutdown(c, SHUT_WR) == 0);
+	/* no RST */
+	CHECK(sim_tx_count == before);
+	CHECK(tcp_write2(c, "x", 1, true) == -EPIPE);
+	CHECK((native & (POLLHUP | POLLRDHUP)) == POLLHUP);
+	CHECK(c->err == 0);
+	tcp_close(c);
+	CHECK(sim_tx_count == before);
+	CHECK(c->pcb.state == TCP_STATE_SYN_RECEIVED);
+	CHECK(atomic_read(&c->ref.cnt) == 1);
+	return true;
+}
+
+/* the peer's ACK of our SYN|ACK alone, then of our FIN */
+static bool handshake_ack_case(void)
+{
+	long removed;
+	unsigned int before;
+	uint32_t iss;
+	tcpconn_t *c;
+
+	begin("closed in syn_received: the FIN follows the handshake's ACK, no RST");
+	c = accept_syn();
+	CHECK(c != NULL);
+	removed = sim_trans_removed;
+	iss = c->pcb.iss;
+	if (!close_syn_received(c))
+		return false;
+
+	before = sim_tx_count;
+	peer_ack(c, iss + 1);
+	CHECK(sent_one(before, TCP_FIN | TCP_ACK, iss + 1, peer_nxt));
+	/* that ACK covers our SYN, not our FIN; nor does a repeated one */
+	CHECK(c->pcb.state == TCP_STATE_FIN_WAIT1);
+	CHECK(c->pcb.snd_una == iss + 1);
+	peer_ack(c, iss + 1);
+	CHECK(sim_tx_count == before + 1);
+	CHECK(c->pcb.state == TCP_STATE_FIN_WAIT1);
+	peer_ack(c, iss + 2);
+	CHECK(c->pcb.state == TCP_STATE_FIN_WAIT2);
+	CHECK(list_empty(&c->txq));
+	return released(c, removed);
+}
+
+/* our SYN|ACK and then our FIN are lost: each is sent again, in that order */
+static bool lost_syn_ack_case(void)
+{
+	long removed;
+	unsigned int before;
+	uint32_t iss;
+	tcpconn_t *c;
+
+	begin("closed in syn_received: a lost SYN|ACK is sent again, then the FIN");
+	c = accept_syn();
+	CHECK(c != NULL);
+	removed = sim_trans_removed;
+	iss = c->pcb.iss;
+	if (!close_syn_received(c))
+		return false;
+
+	sim_spawn_allowed = true;
+	before = sim_tx_count;
+	tick(c, TCP_RETRANSMIT_TIMEOUT + ONE_MS);
+	CHECK(sent_one(before, TCP_SYN | TCP_ACK, iss, peer_nxt));
+	CHECK(c->pcb.state == TCP_STATE_SYN_RECEIVED);
+	/* the peer's own SYN again brings an ACK, not a RST or the FIN */
+	before = sim_tx_count;
+	peer_segment(c, TCP_SYN, peer_nxt - 1, 0, opts, sizeof(opts), 0, 0);
+	CHECK(sent_one(before, TCP_ACK, iss + 1, peer_nxt));
+	CHECK(c->pcb.state == TCP_STATE_SYN_RECEIVED);
+
+	before = sim_tx_count;
+	peer_ack(c, iss + 1);
+	CHECK(sent_one(before, TCP_FIN | TCP_ACK, iss + 1, peer_nxt));
+	before = sim_tx_count;
+	tick(c, TCP_RETRANSMIT_TIMEOUT + ONE_MS);
+	CHECK(sent_one(before, TCP_FIN | TCP_ACK, iss + 1, peer_nxt));
+	CHECK(c->pcb.state == TCP_STATE_FIN_WAIT1);
+	sim_spawn_allowed = false;
+	return released(c, removed);
+}
+
+/*
+ * The first segment to acknowledge our SYN|ACK carries the peer's data, its
+ * FIN or both. After SHUT_WR alone the application still reads the data,
+ * then end of stream.
+ */
+static bool peer_first_case(const char *name, unsigned int len, bool fin,
+			    bool close)
+{
+	long removed;
+	unsigned int before;
+	size_t pos = 0;
+	uint32_t iss;
+	tcpconn_t *c;
+
+	begin(name);
+	c = accept_syn();
+	CHECK(c != NULL);
+	removed = sim_trans_removed;
+	iss = c->pcb.iss;
+	before = sim_tx_count;
+	if (close) {
+		if (!close_syn_received(c))
+			return false;
+	} else {
+		CHECK(tcp_shutdown(c, SHUT_WR) == 0);
+	}
+	CHECK(sim_tx_count == before);
+
+	if (fin)
+		peer_data_fin(c, len, iss + 1);
+	else
+		peer_data(c, len, false, iss + 1);
+	/* our FIN goes out before the segment's text is taken in */
+	CHECK(sent_one(before, TCP_FIN | TCP_ACK, iss + 1, PEER_ISS + 1));
+	CHECK(c->pcb.state == (fin ? TCP_STATE_CLOSING : TCP_STATE_FIN_WAIT1));
+	CHECK(c->pcb.rcv_nxt == peer_nxt);
+	settle(c);
+	CHECK(sim_tx_count == before + 2);
+	CHECK(last_ack()->flags == TCP_ACK && last_ack()->ack == peer_nxt);
+	if (close)
+		return released(c, removed);
+
+	CHECK(read_upto(c, &pos, SIZE_MAX) == (fin ? 0 : -EAGAIN));
+	CHECK(pos == len);
+	CHECK(c->err == 0);
+	return teardown(c);
+}
+
+/* a RST from the peer, tcp_abort(), or no answer at all */
+static bool syn_received_end_case(const char *name, int err)
+{
+	long removed;
+	unsigned int before, i;
+	uint32_t iss;
+	tcpconn_t *c;
+
+	begin(name);
+	c = accept_syn();
+	CHECK(c != NULL);
+	removed = sim_trans_removed;
+	iss = c->pcb.iss;
+
+	if (err == ECONNABORTED) {
+		CHECK(tcp_shutdown(c, SHUT_WR) == 0);
+		before = sim_tx_count;
+		tcp_abort(c);
+		CHECK(sent_one(before, TCP_RST, iss + 1, 0));
+		CHECK(atomic_read(&c->ref.cnt) == 1);
+		tcp_close(c);
+		CHECK(sim_tx_count == before + 1);
+	} else {
+		if (!close_syn_received(c))
+			return false;
+		before = sim_tx_count;
+		if (err == ECONNRESET) {
+			peer_rst(c);
+			CHECK(sim_tx_count == before);
+		} else {
+			sim_spawn_allowed = true;
+			for (i = 0; i < TCP_CONNECT_TIMEOUT / (100 * ONE_MS) - 1; i++)
+				tick(c, 100 * ONE_MS);
+			CHECK(c->pcb.state == TCP_STATE_SYN_RECEIVED);
+			CHECK(sim_trans_removed == removed);
+			CHECK(sim_tx_count > before);
+			for (i = before; i < sim_tx_count; i++)
+				CHECK(sim_tx[i].flags == (TCP_SYN | TCP_ACK) &&
+				      sim_tx[i].seq == iss);
+			tick(c, 200 * ONE_MS);
+			sim_spawn_allowed = false;
+		}
+	}
+	CHECK(c->pcb.state == TCP_STATE_CLOSED);
+	CHECK(c->err == err);
+	return released(c, removed);
+}
+
+/* the handshake's ACK arrives while tcp_retransmit() owns the txq: the FIN
+ * waits for the ACK its SYN|ACK brings */
+static bool retransmitting_case(void)
+{
+	long removed;
+	unsigned int before;
+	uint32_t iss;
+	tcpconn_t *c;
+
+	begin("closed in syn_received: the FIN waits while the SYN|ACK is being resent");
+	c = accept_syn();
+	CHECK(c != NULL);
+	removed = sim_trans_removed;
+	iss = c->pcb.iss;
+	if (!close_syn_received(c))
+		return false;
+
+	before = sim_tx_count;
+	c->tx_exclusive = true;
+	peer_ack(c, iss + 1);
+	CHECK(sim_tx_count == before);
+	CHECK(c->pcb.state == TCP_STATE_SYN_RECEIVED);
+	CHECK(c->pcb.snd_una == iss && c->pcb.snd_nxt == iss + 1);
+	c->tx_exclusive = false;
+
+	peer_ack(c, iss + 1);
+	CHECK(sent_one(before, TCP_FIN | TCP_ACK, iss + 1, peer_nxt));
+	CHECK(c->pcb.state == TCP_STATE_FIN_WAIT1);
+	return released(c, removed);
+}
+
+/* no mbuf for the FIN: the connection fails, as in tcp_conn_shutdown_tx() */
+static bool fin_nomem_case(void)
+{
+	long removed;
+	unsigned int before;
+	tcpconn_t *c;
+
+	begin("closed in syn_received: a FIN that cannot be sent fails the connection");
+	c = accept_syn();
+	CHECK(c != NULL);
+	removed = sim_trans_removed;
+	if (!close_syn_received(c))
+		return false;
+	before = sim_tx_count;
+	sim_tx_nomem = true;
+	peer_ack(c, c->pcb.iss + 1);
+	sim_tx_nomem = false;
+	CHECK(sim_tx_count == before);
+	CHECK(c->pcb.state == TCP_STATE_CLOSED);
+	return released(c, removed);
+}
+
+/* the handshake of a connection left open, then its close in ESTABLISHED */
+static bool open_handshake_case(void)
+{
+	unsigned int before;
+	uint32_t iss;
+	tcpconn_t *c;
+
+	begin("open in syn_received: the handshake's ACK establishes the connection");
+	c = accept_syn();
+	CHECK(c != NULL);
+	iss = c->pcb.iss;
+	before = sim_tx_count;
+	peer_ack(c, iss + 1);
+	CHECK(sim_tx_count == before);
+	CHECK(c->pcb.state == TCP_STATE_ESTABLISHED);
+	CHECK(native == POLLOUT);
+	CHECK(tcp_shutdown(c, SHUT_WR) == 0);
+	CHECK(sent_one(before, TCP_FIN | TCP_ACK, iss + 1, peer_nxt));
+	CHECK(c->pcb.state == TCP_STATE_FIN_WAIT1);
+	return teardown(c);
+}
+
+/* an own dial closed in SYN_SENT: a RST and ECONNABORTED, as before */
+static bool syn_sent_case(void)
+{
+	struct netaddr laddr = {.ip = 0, .port = 0};
+	struct netaddr raddr = {.ip = SIM_PEER_IP, .port = PEER_PORT};
+	unsigned int before;
+	tcpconn_t *c;
+
+	begin("closed in syn_sent: a RST at once");
+	CHECK(__tcp_dial(laddr, raddr, &c, true, NULL) == -EINPROGRESS);
+	before = sim_tx_count;
+	CHECK(tcp_shutdown(c, SHUT_WR) == 0);
+	CHECK(sent_one(before, TCP_RST, c->pcb.iss + 1, 0));
+	CHECK(c->pcb.state == TCP_STATE_CLOSED);
+	CHECK(c->err == ECONNABORTED);
+	return teardown(c);
+}
+
 int main(void)
 {
 	static const struct {
@@ -832,6 +1188,29 @@ int main(void)
 	for (i = 0; i < ARRAY_SIZE(fin_peeks); i++)
 		RUN(fin_data_peek_case(fin_peeks[i].name, fin_peeks[i].state,
 				       fin_peeks[i].vectored));
+
+	RUN(handshake_ack_case());
+	RUN(lost_syn_ack_case());
+	RUN(peer_first_case("closed in syn_received: the peer's data comes first",
+			    FIN_DATA_LEN, false, true));
+	RUN(peer_first_case("closed in syn_received: the peer's FIN comes first",
+			    0, true, true));
+	RUN(peer_first_case("closed in syn_received: the peer's data and FIN come first",
+			    FIN_DATA_LEN, true, true));
+	RUN(peer_first_case("SHUT_WR in syn_received: the peer's data stays readable",
+			    FIN_DATA_LEN, false, false));
+	RUN(peer_first_case("SHUT_WR in syn_received: the peer's data, then end of stream",
+			    FIN_DATA_LEN, true, false));
+	RUN(syn_received_end_case("closed in syn_received: a RST releases the connection",
+				  ECONNRESET));
+	RUN(syn_received_end_case("closed in syn_received: a silent peer times out",
+				  ETIMEDOUT));
+	RUN(syn_received_end_case("SHUT_WR in syn_received: tcp_abort() sends a RST",
+				  ECONNABORTED));
+	RUN(retransmitting_case());
+	RUN(fin_nomem_case());
+	RUN(open_handshake_case());
+	RUN(syn_sent_case());
 
 	if (sim_warnings) {
 		printf("SIMULATED: FAIL %d runtime warnings\n", sim_warnings);

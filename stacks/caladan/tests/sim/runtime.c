@@ -1,8 +1,8 @@
 /*
  * runtime.c - SIMULATED Caladan runtime: test doubles, see sim.h
  *
- * Anything a test should never reach (blocking, timers, spawned threads,
- * preemption) aborts.
+ * Anything a test should never reach (blocking, timers, spawned threads
+ * unless sim_spawn_allowed, preemption) aborts.
  */
 
 #include <stdarg.h>
@@ -25,6 +25,7 @@ struct sim_seg sim_tx[SIM_TX_MAX];
 unsigned int sim_tx_count;
 long sim_live_mbufs, sim_live_allocs, sim_trans_removed;
 int sim_warnings;
+bool sim_spawn_allowed, sim_tx_nomem;
 
 /* the one simulated kthread: with GS base 0 its per-thread variables are
  * these globals */
@@ -140,8 +141,11 @@ struct mbuf *sim_rx_mbuf(void)
 
 struct mbuf *net_tx_alloc_mbuf(size_t header_len)
 {
-	struct mbuf *m = sim_mbuf_alloc(header_len);
+	struct mbuf *m;
 
+	if (sim_tx_nomem)
+		return NULL;
+	m = sim_mbuf_alloc(header_len);
 	m->txflags = 0;
 	m->release = net_tx_release_mbuf;
 	return m;
@@ -228,7 +232,7 @@ void init_shutdown(int status)
 }
 
 /*
- * scheduling: the tests never block, sleep or spawn
+ * scheduling: the tests never block or sleep, and spawn only tcp_retransmit()
  */
 
 void preempt(void)
@@ -248,7 +252,10 @@ void thread_ready(thread_t *th)
 
 int thread_spawn(thread_fn_t fn, void *arg)
 {
-	sim_unexpected("thread_spawn()");
+	if (!sim_spawn_allowed)
+		sim_unexpected("thread_spawn()");
+	fn(arg);
+	return 0;
 }
 
 void timer_sleep(uint64_t duration_us)

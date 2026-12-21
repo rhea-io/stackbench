@@ -1533,11 +1533,16 @@ static int tcp_conn_shutdown_tx(tcpconn_t *c, bool interruptible)
 	if (c->tx_closed)
 		return 0;
 
-	if (unlikely(c->pcb.state < TCP_STATE_ESTABLISHED)) {
+	if (unlikely(c->pcb.state == TCP_STATE_SYN_SENT)) {
 		tcp_conn_fail(c, ECONNABORTED);
 		tcp_tx_raw_rst(c->e.laddr, c->e.raddr, c->pcb.snd_nxt);
 		return 0;
 	}
+
+	/* RFC 9293 3.10.4: a close in SYN_RECEIVED may wait for ESTABLISHED.
+	 * __tcp_rx_conn() sends the FIN when the peer acknowledges our SYN. */
+	if (unlikely(c->pcb.state == TCP_STATE_SYN_RECEIVED))
+		goto closed;
 
 	while (c->tx_exclusive) {
 		if (interruptible) {
@@ -1561,6 +1566,7 @@ static int tcp_conn_shutdown_tx(tcpconn_t *c, bool interruptible)
 	else
 		WARN();
 
+closed:
 	poll_set(&c->poll_src, POLLHUP);
 	c->tx_closed = true;
 	waitq_release(&c->tx_wq, &c->lock);

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Pinned rollback parity, allowing only the writev correctness restoration
-and the approved close-after-FIN fixes (no window update after the peer's FIN,
+"""Pinned rollback parity, allowing only the writev correctness restoration,
+the approved close-after-FIN fixes (no window update after the peer's FIN,
 a RST in TIME_WAIT keeps received data, a read shuts the receive side only
-once the FIN's segment is read in full)."""
+once the FIN's segment is read in full) and the approved close in SYN_RECEIVED
+(the FIN waits for the handshake's ACK, no RST)."""
 
 from pathlib import Path
 import subprocess
@@ -74,6 +75,53 @@ FIN_READ = (
     "\t\t * a read ending inside its data leaves the rest to the next. */\n"
     + FIN_CHECK,
 )
+# A close in SYN_RECEIVED: tcp_conn_shutdown_tx() only marks it, and
+# __tcp_rx_conn() sends the FIN with the handshake's ACK.
+SYN_RECEIVED_CLOSE = (
+    "\tif (unlikely(c->pcb.state < TCP_STATE_ESTABLISHED)) {\n"
+    "\t\ttcp_conn_fail(c, ECONNABORTED);\n"
+    "\t\ttcp_tx_raw_rst(c->e.laddr, c->e.raddr, c->pcb.snd_nxt);\n"
+    "\t\treturn 0;\n"
+    "\t}\n",
+    "\tif (unlikely(c->pcb.state == TCP_STATE_SYN_SENT)) {\n"
+    "\t\ttcp_conn_fail(c, ECONNABORTED);\n"
+    "\t\ttcp_tx_raw_rst(c->e.laddr, c->e.raddr, c->pcb.snd_nxt);\n"
+    "\t\treturn 0;\n"
+    "\t}\n\n"
+    "\t/* RFC 9293 3.10.4: a close in SYN_RECEIVED may wait for ESTABLISHED.\n"
+    "\t * __tcp_rx_conn() sends the FIN when the peer acknowledges our SYN. */\n"
+    "\tif (unlikely(c->pcb.state == TCP_STATE_SYN_RECEIVED))\n"
+    "\t\tgoto closed;\n",
+)
+CLOSED_LABEL = (
+    "\telse\n\t\tWARN();\n\n\tpoll_set(&c->poll_src, POLLHUP);\n",
+    "\telse\n\t\tWARN();\n\nclosed:\n\tpoll_set(&c->poll_src, POLLHUP);\n",
+)
+SYN_RECEIVED_FIN = (
+    "\t\tc->pcb.snd_wnd = win;\n"
+    "\t\tc->pcb.snd_wl1 = seq;\n"
+    "\t\tc->pcb.snd_wl2 = ack;\n"
+    "\t\ttcp_conn_set_state(c, TCP_STATE_ESTABLISHED);\n",
+    "\t\t/* tcp_retransmit() owns the txq while it resends our SYN|ACK: feign\n"
+    "\t\t * packet loss, the peer acknowledges that SYN|ACK again */\n"
+    "\t\tif (unlikely(c->tx_closed && c->tx_exclusive))\n"
+    "\t\t\tgoto done;\n"
+    "\t\tc->pcb.snd_wnd = win;\n"
+    "\t\tc->pcb.snd_wl1 = seq;\n"
+    "\t\tc->pcb.snd_wl2 = ack;\n"
+    "\t\tif (unlikely(c->tx_closed)) {\n"
+    "\t\t\t/* closed during the handshake: send the FIN it held back */\n"
+    "\t\t\tret = tcp_tx_ctl(c, TCP_FIN | TCP_ACK, NULL);\n"
+    "\t\t\tif (unlikely(ret)) {\n"
+    "\t\t\t\ttcp_conn_fail(c, ret);\n"
+    "\t\t\t\tgoto done;\n"
+    "\t\t\t}\n"
+    "\t\t\tsnd_nxt = c->pcb.snd_nxt;\n"
+    "\t\t\ttcp_conn_set_state(c, TCP_STATE_FIN_WAIT1);\n"
+    "\t\t} else {\n"
+    "\t\t\ttcp_conn_set_state(c, TCP_STATE_ESTABLISHED);\n"
+    "\t\t}\n",
+)
 
 
 def approved(source, fix):
@@ -93,7 +141,8 @@ def test_rollback_parity():
     expected = baseline.replace(
         writev_function(baseline), writev_function(pinned(BEFORE, path)), 1
     )
-    expected = approved(approved(expected, WINDOW_UPDATE), FIN_READ)
+    for fix in (WINDOW_UPDATE, FIN_READ, SYN_RECEIVED_CLOSE, CLOSED_LABEL):
+        expected = approved(expected, fix)
     assert current(path) == expected, path
     assert current(NET + "tcp.h") == pinned(BASELINE, NET + "tcp.h")
 
@@ -108,9 +157,10 @@ def test_rollback_parity():
     buffered = pinned(BUFFERED_POLLIN, path)
     assert pinned(BASELINE, path).count(ack) == 1
     assert buffered.count(guarded_ack) == 1
-    # Only ACK readiness and the TIME_WAIT RST differ from the pinned
-    # buffered-POLLIN source.
+    # Only ACK readiness, the TIME_WAIT RST and the FIN after a close in
+    # SYN_RECEIVED differ from the pinned buffered-POLLIN source.
     expected = approved(buffered.replace(guarded_ack, ack), TIME_WAIT_RST)
+    expected = approved(expected, SYN_RECEIVED_FIN)
     assert current(path) == expected, path
     assert (
         "\tlist_add_tail(&c->rxq, &m->link);\n"
@@ -129,8 +179,8 @@ def test_rollback_parity():
         "\t\tt = list_pop(&w->triggered, poll_trigger_t, link);\n"
         "\t\tif (t) {\n\t\t\tt->triggered = false;\n"
     ) in current(path)
-    print("PASS: rollback parity plus writev fixes, buffered POLLIN, close-after-FIN fixes "
-          "and unchanged poll rearming")
+    print("PASS: rollback parity plus writev fixes, buffered POLLIN, close-after-FIN fixes, "
+          "the close in SYN_RECEIVED and unchanged poll rearming")
 
 
 if __name__ == "__main__":

@@ -35,6 +35,10 @@ extern unsigned int sim_tx_count;
 extern long sim_live_mbufs, sim_live_allocs, sim_trans_removed;
 /* non-fatal WARN()s */
 extern int sim_warnings;
+/* lets thread_spawn() run the thread to its end at once */
+extern bool sim_spawn_allowed;
+/* makes net_tx_alloc_mbuf() fail */
+extern bool sim_tx_nomem;
 
 extern void sim_init(void);
 extern void sim_advance(uint64_t us);

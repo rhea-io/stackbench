@@ -474,10 +474,25 @@ __tcp_rx_conn(tcpconn_t *c, struct mbuf *m, uint32_t ack, uint32_t snd_nxt,
 			do_drop = true;
 			goto done;
 		}
+		/* tcp_retransmit() owns the txq while it resends our SYN|ACK: feign
+		 * packet loss, the peer acknowledges that SYN|ACK again */
+		if (unlikely(c->tx_closed && c->tx_exclusive))
+			goto done;
 		c->pcb.snd_wnd = win;
 		c->pcb.snd_wl1 = seq;
 		c->pcb.snd_wl2 = ack;
-		tcp_conn_set_state(c, TCP_STATE_ESTABLISHED);
+		if (unlikely(c->tx_closed)) {
+			/* closed during the handshake: send the FIN it held back */
+			ret = tcp_tx_ctl(c, TCP_FIN | TCP_ACK, NULL);
+			if (unlikely(ret)) {
+				tcp_conn_fail(c, ret);
+				goto done;
+			}
+			snd_nxt = c->pcb.snd_nxt;
+			tcp_conn_set_state(c, TCP_STATE_FIN_WAIT1);
+		} else {
+			tcp_conn_set_state(c, TCP_STATE_ESTABLISHED);
+		}
 	}
 
 	/* process ack and window update */
