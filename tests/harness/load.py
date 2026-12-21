@@ -652,7 +652,9 @@ def worker_threads(result):
     after it; observe.thread_waits() judges them). The rest of an entry is kept verbatim, unchecked: from
     Xylem 8a6f884 (xylem-cli/src/output.rs:478-508 WorkerThread) every thread's cap_blocked_sends,
     write_blocked_sends and max_pending_depth, an open loop's send_lag, and ntcp_counters and
-    close_linger_timeouts where it has them."""
+    close_linger_timeouts where it has them; from Xylem 5fe14e8 nic_rx_drops, the client NIC's receive
+    drops over the window of the thread that reads them (ntcp's DPDK queue 0; none on kernel TCP), whose rx_missed
+    is null with rx_missed_unmeasured, ntcp's reason, where the NIC does not measure it."""
     found = result["worker_threads"]
     if type(found) is not list or not found or any(
             type(thread) is not dict or

@@ -18,6 +18,11 @@ impl Default for ConnectionConfig {
             nagle: true,
             ecn: true,
             ecn_initiate: true,
+            accecn: false,
+            abe: false,
+            frto: false,
+            dsack_undo: false,
+            ratelimited_increase: false,
             recovery_algorithm: RecoveryAlgorithm::default(),
             congestion_algorithm: CongestionAlgorithm::default(),
             cubic_hystart: true,
@@ -48,6 +53,12 @@ impl Default for ConnectionConfig {
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
             //= reason=Default R2; applications may override the per-connection timeout.
             //# The value of R2 SHOULD correspond to at least 100 seconds (SHLD-11).
+
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
+            //# The timeout, if present, permits the caller to set up a timeout for
+            //# all data submitted to TCP.  If data is not successfully delivered to
+            //# the destination within the timeout period, the TCP endpoint will
+            //# abort the connection.  The present global default is five minutes.
             user_timeout_us: 300_000_000,
             time_wait_us: 120_000_000,
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.4

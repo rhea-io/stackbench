@@ -38,6 +38,14 @@ OPEN_LOOP_THREAD = dict(thread_id=35, memory_policy="bind", memory_nodes=[1],
                                       late_sends_per_sec=[4, 3, 0, 0, 0]),
                         cap_blocked_sends=1327, write_blocked_sends=0, max_pending_depth=1, window_run_ns=4972844552,
                         window_wait_ns=56445)
+# Xylem 5fe14e8's reading thread of an ntcp DPDK run: its NIC receive drops over the window, rx_missed
+# measured, or null with ntcp's reason where the NIC does not measure it (xylem's output-formats.md); a kernel TCP
+# thread has none (CLOSED_LOOP_THREAD, OPEN_LOOP_THREAD).
+NTCP_READING_THREAD = dict(CLOSED_LOOP_THREAD, nic_rx_drops=dict(scope="DPDK port 0", rx_missed=0, rx_nombuf=0))
+NTCP_UNMEASURED_THREAD = dict(CLOSED_LOOP_THREAD, nic_rx_drops=dict(
+    scope="DPDK port 0", rx_missed=None, rx_nombuf=0,
+    rx_missed_unmeasured="mlx5 PMD has no DevX q-counter on 0000:03:00.0 (its allocation failed, or DevX is off); its "
+                         "out_of_buffer (imissed) is unmeasured"))
 # Xylem 8a6f884's failures of its own: requests that timed out fail its default threshold (0e22204, exit 2), a
 # connection the peer ended after setup its lost_connections check (98961d7, exit 3), as memcached on loopback
 # stopped (SIGSTOP) and killed mid-run made them.
@@ -570,9 +578,12 @@ class JudgeTest(unittest.TestCase):
         run = load.summary(dict(result(sent=0, completed=0, throughput=0), traffic_groups=[]), "group")
         self.assertIsNone(run["dispatch"])
         self.assertEqual(load.summary(result(), "connection")["worker_threads"], WORKER_THREADS)
-        # Xylem 8597913's, verbatim
+        # Xylem 8597913's, verbatim, and 5fe14e8's reading thread with its NIC receive drops beside the others
         for thread in (CLOSED_LOOP_THREAD, OPEN_LOOP_THREAD):
             value = dict(result(), worker_threads=[thread, dict(thread, thread_id=43)])
+            self.assertEqual(load.summary(value, "connection")["worker_threads"], value["worker_threads"])
+        for thread in (NTCP_READING_THREAD, NTCP_UNMEASURED_THREAD):
+            value = dict(result(), worker_threads=[thread, dict(CLOSED_LOOP_THREAD, thread_id=43)])
             self.assertEqual(load.summary(value, "connection")["worker_threads"], value["worker_threads"])
         # a profile of two traffic groups (an uneven split): both, or one of them, of its dispatch
         two = result()

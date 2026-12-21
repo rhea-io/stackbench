@@ -1,4 +1,3 @@
-
 impl Default for EndpointConfig {
     fn default() -> Self {
         Self {
@@ -7,6 +6,7 @@ impl Default for EndpointConfig {
             ipv4_options_enabled: false,
             error_reports: true,
             reuse_time_wait: false,
+            syn_cookies: SynCookies::Off,
             max_time_wait: 65_536,
             max_listeners: 64,
             max_control_packets: 64,

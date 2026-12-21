@@ -256,7 +256,7 @@ socket_buffers = dict(rmem_max=int(os.environ.get("FAKE_RMEM_MAX", "212992")), w
 # The port's device counters as the status writer last read them with snapshot answers (none before).
 port_read = None
 def write():
-    status = dict(schema="ntcp-mux-status-v4", address=config["address"], owners=owners, threads=owners,
+    status = dict(schema="ntcp-mux-status-v5", address=config["address"], owners=owners, threads=owners,
                   port=dict(since_start=dict(snapshot=port_read, finish=None)),
                   steering=dict(mode="rss"), tso=dict(requested=True, active=False),
                   checksum_offload=dict(requested=True, rx=True, tx=False), mbufs_per_queue=16383, build=build,

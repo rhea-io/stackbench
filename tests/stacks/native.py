@@ -176,7 +176,7 @@ def unmet(stack, requirements):
 PROBE_RUNTIMES = ("caladan",)
 # ntcp's status file, in the native configuration's directory, and its schema.
 NTCP_STATUS = "ntcp-status.json"
-NTCP_STATUS_SCHEMA = "ntcp-mux-status-v4"
+NTCP_STATUS_SCHEMA = "ntcp-mux-status-v5"
 # Each owner's shim counts in the status ("shim" of a member and of its snapshot; stacks/ntcp/src/owner.rs
 # Shim), each only growing: the epoll_waits that returned events and, in "events_per_wait", how many of
 # them returned the counts each bucket holds (first, last; None: no bound), the epoll_waits that returned
@@ -1927,8 +1927,13 @@ FAST_PATH_COUNTERS = ("fast_path",)
 # status writer with the snapshot answers of its "token" (port_snapshot()), never summed. tx_nombuf counts each
 # owner's own transmit attempts that found its queue's pool empty (also in backend_backpressure), in its counters,
 # summed over the owners. Only recorded: in the case (snapshot_shortages() of the counter snapshot) and per
-# measured window (guest/agent/observe.py NtcpCounters); never a problem or a deviation.
+# measured window (guest/agent/observe.py NtcpCounters, port_growth()); never a problem or a deviation.
 PORT_BUFFER_COUNTERS = ("rx_nombuf", "rx_missed")
+# Since ntcp 6ca0f79a (ntcp-mux-status-v5) a port may not measure rx_missed (ntcp_io::Measurement::Unmeasured: an
+# mlx5 port started without its DevX q-counter, which CloudLab xl170's ConnectX-4 Lx firmware refuses): its read
+# then has rx_missed null and RX_MISSED_UNMEASURED, ntcp's reason, never 0 or the kernel's sysfs count. Every record
+# keeps both, so that no report reads an unmeasured rx_missed as 0 or as no loss.
+RX_MISSED_UNMEASURED = "rx_missed_unmeasured"
 OWNER_BUFFER_COUNTERS = ("tx_nombuf",)
 # What an ntcp owner's counter "discarded" counts since ntcp fb2ae25: drops.total(), every frame, datagram and
 # segment discarded, received or to be sent, and segments a connection answered but did not take; before, only
@@ -2103,22 +2108,56 @@ def timer_wheel(status):
 def port_snapshot(status, token, whose):
     """The port's PORT_BUFFER_COUNTERS in <status> as the status writer read them with the snapshot answers of
     <token> (port.since_start.snapshot, whose "token" names that request; <whose> names it in errors):
-    {name: count}. Raises StackError for a status without a port (the loopback link), a read for another
-    request, or one without a count (a port without device counters, ErrorKind::Unsupported)."""
+    {name: count}, and where the port does not measure rx_missed, rx_missed None and RX_MISSED_UNMEASURED its
+    reason. Raises StackError for a status without a port (the loopback link), a read for another request, one
+    without a count (a port without device counters, ErrorKind::Unsupported), or an rx_missed neither a count nor
+    null with a reason."""
     port = status.get("port")
     require(isinstance(port, dict), f"{whose}: the ntcp status names no port ({port!r}: the loopback link)")
     read = port["since_start"]["snapshot"]
     require(isinstance(read, dict) and read.get("token") == token,
             f"{whose}: the port's device counters were not read for {token!r} ({read!r})")
-    missing = [n for n in PORT_BUFFER_COUNTERS if type(read.get(n)) is not int]
+    missing = [n for n in PORT_BUFFER_COUNTERS if type(read.get(n)) is not int and not (n == "rx_missed" and
+                                                                                      n in read and read[n] is None)]
     require(not missing, f"{whose}: the port's read for {token!r} has no count {missing} (a port without device "
                          f"counters)")
-    return {n: read[n] for n in PORT_BUFFER_COUNTERS}
+    unmeasured = read.get(RX_MISSED_UNMEASURED)
+    require(unmeasured is None if read["rx_missed"] is not None else type(unmeasured) is str and unmeasured,
+            f"{whose}: the port's read for {token!r} has rx_missed {read['rx_missed']!r} with "
+            f"{RX_MISSED_UNMEASURED} {unmeasured!r}: a count has no reason, an unmeasured one needs one")
+    found = {n: read[n] for n in PORT_BUFFER_COUNTERS}
+    return found if unmeasured is None else dict(found, **{RX_MISSED_UNMEASURED: unmeasured})
+
+
+def port_growth(before, after, whose, problems):
+    """The growth of the port's PORT_BUFFER_COUNTERS from <before> to <after> (port_snapshot()'s at a window's
+    edges; <whose> names them in problems): {name: growth}, a count that went back a problem. An rx_missed
+    unmeasured at both edges grows by None with RX_MISSED_UNMEASURED its reason at the end; one measured at only
+    one edge is a problem and grows by None, its reason saying so."""
+    grown = {}
+    for name in PORT_BUFFER_COUNTERS:
+        old, new = before[name], after[name]
+        if old is not None and new is not None:
+            grown[name] = new - old
+            if grown[name] < 0:
+                problems.append(f"{whose} {name} went back by {-grown[name]}")
+    if "rx_missed" in grown:
+        return grown
+    grown["rx_missed"] = None
+    if before["rx_missed"] is None and after["rx_missed"] is None:
+        grown[RX_MISSED_UNMEASURED] = after[RX_MISSED_UNMEASURED]
+        return grown
+    edge, reason = (("end", after[RX_MISSED_UNMEASURED]) if after["rx_missed"] is None
+                    else ("beginning", before[RX_MISSED_UNMEASURED]))
+    grown[RX_MISSED_UNMEASURED] = f"measured at only one edge of the window, not at its {edge}: {reason}"
+    problems.append(f"{whose} rx_missed was measured at only one edge of the window, not at its {edge} "
+                    f"({reason})")
+    return grown
 
 
 def buffer_shortages(port, counters, whose):
     """The packet buffer shortages of <port> ({PORT_BUFFER_COUNTERS}, port_snapshot()'s or their growth over a
-    window) and <counters> ({owner: ntcp counters}, a snapshot's or their growth over a window; <whose> names
+    window, port_growth()'s, either with RX_MISSED_UNMEASURED where rx_missed is None) and <counters> ({owner: ntcp counters}, a snapshot's or their growth over a window; <whose> names
     them in errors): dict(port={PORT_BUFFER_COUNTERS}, owners={owner: {OWNER_BUFFER_COUNTERS}}, tx_nombuf= their
     sum). None without counters. Raises StackError for an owner whose counters lack one or hold no count (a shim
     before ntcp 814c331)."""
@@ -2129,8 +2168,8 @@ def buffer_shortages(port, counters, whose):
         require(not missing, f"{whose}: ntcp owner {owner}'s counters have no count {missing} (a shim before ntcp "
                              f"814c331)")
     owners = {str(owner): {n: counters[owner][n] for n in OWNER_BUFFER_COUNTERS} for owner in sorted(counters)}
-    return dict(port={n: port[n] for n in PORT_BUFFER_COUNTERS}, owners=owners,
-                tx_nombuf=sum(row["tx_nombuf"] for row in owners.values()))
+    return dict(port={n: port[n] for n in (*PORT_BUFFER_COUNTERS, RX_MISSED_UNMEASURED) if n in port},
+                owners=owners, tx_nombuf=sum(row["tx_nombuf"] for row in owners.values()))
 
 
 def snapshot_shortages(status, token, whose):

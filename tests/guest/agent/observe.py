@@ -60,8 +60,10 @@ and of drop_events_lost (stacks.native.drop_growth(), a count that went back a n
 "discarded" counts (stacks.native.DISCARDED_DEFINITION, as "discarded_definition"). So are the packet
 buffers the port ran short of (stacks.native.buffer_shortages(), as the window's "buffers"): the growth of the
 port's rx_nombuf and rx_missed, read once with each boundary's snapshot (stacks.native.port_snapshot(), the
-snapshot's "port", a count that went back a problem), and of each owner's tx_nombuf and their
-sum, none of them in "drops". So is autocorking (autocorking(), as the window's "autocork"): each owner's growth of
+snapshot's "port"; stacks.native.port_growth(), a count that went back a problem), and of each owner's tx_nombuf
+and their sum, none of them in "drops". A port that does not measure rx_missed (ntcp 6ca0f79a) has it None with
+its reason (stacks.native.RX_MISSED_UNMEASURED), in the snapshots and the growth: not measured, never 0; one
+measured at only one edge is a problem. So is autocorking (autocorking(), as the window's "autocork"): each owner's growth of
 autocorked and out_segments (stacks.native.AUTOCORK_COUNTERS) and their sum with autocorked per out segment, as a
 linux case's server_tcp gives TcpExtTCPAutoCorking and TcpOutSegs; with the point, the sum per completed request.
 So are the receive memory counts (receive_memory(), as the window's "receive_memory"): each owner's growth of
@@ -1120,7 +1122,7 @@ class NtcpCounters(load.StackHook):
         drops = dict(summed=summed, notes=drop_notes)
         both = {owner: row["counters"] for owner, row in owners.items() if row is not None}
         port = (None if state["port"] is None or last["port"] is None
-                else deltas(state["port"], last["port"], "the port's counter", None, problems))
+                else stack_native.port_growth(state["port"], last["port"], "the port's counter", problems))
         buffers = stack_native.buffer_shortages(port, {int(o): c for o, c in both.items()}, "the window's growth")
         fields = dict(snapshots=snapshots, owners=owners, memory=memory, shim_notes=notes, buffers=buffers,
                       rx_frames=rx_frames(owners), icmp=icmp(owners), autocork=autocorking(owners), receive_memory=receive_memory(owners), nodelay=nodelay(owners),

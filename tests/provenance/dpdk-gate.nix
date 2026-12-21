@@ -30,7 +30,7 @@
 { pkgs
 , drvs
 , expectedFailures ? [ ]
-, failLoudPatchSha256 ? "891690d2601ae2e3b62f7925d1c8ecbfa5f773122bb571e8a4ea68c1a480ad35"
+, failLoudPatchSha256 ? "61acf7722d0abcff896640b2d1cdc49ad03fd5d264fe4ce030360ecf4794a2ba"
 , nonDpdkNames ? [
     "dpdk-configure-script-.*" # stackbench's copy of configure_dpdk.sh
     "dpdk-rs-.*" # demikernel's Rust bindings crate source

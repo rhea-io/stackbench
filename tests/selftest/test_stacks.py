@@ -567,7 +567,7 @@ TIMER_WHEEL = dict(preset="datacenter", tick_ns=1024, slots=64, levels=13, cover
 
 
 def ntcp_status(*members, address="198.18.0.1", port=None):
-    """An ntcp-mux-status-v4 object (stacks/ntcp/src/status.rs) with <members>, whose port's device counters
+    """An ntcp-mux-status-v5 object (stacks/ntcp/src/status.rs) with <members>, whose port's device counters
     the status writer read as <port> with a snapshot (port.since_start.snapshot; None: no shortage with the
     snapshot answering TOKEN)."""
     port = dict(token=TOKEN, rx_nombuf=0, rx_missed=0) if port is None else port
@@ -764,8 +764,8 @@ class StatusFileTest(unittest.TestCase):
         self.assertIsNone(native.server_status(self.native))
         self.path.write_text(json.dumps(ntcp_status({})))
         self.assertEqual(native.server_status(self.native)["owners"], 1)
-        for text, why in (("{", "not JSON"), (json.dumps({"schema": "other"}), "not an ntcp-mux-status-v4"),
-                          (json.dumps({"schema": "ntcp-mux-status-v3"}), "not an ntcp-mux-status-v4")):
+        for text, why in (("{", "not JSON"), (json.dumps({"schema": "other"}), "not an ntcp-mux-status-v5"),
+                          (json.dumps({"schema": "ntcp-mux-status-v4"}), "not an ntcp-mux-status-v5")):
             self.path.write_text(text)
             with self.assertRaisesRegex(stacks.StackError, why):
                 native.server_status(self.native)
@@ -1539,6 +1539,56 @@ class StatusFileTest(unittest.TestCase):
         shortage = ntcp_status(finished(tx_nombuf=100), port=dict(token=TOKEN, rx_nombuf=100, rx_missed=100))
         self.assertEqual((native.status_problems(shortage, TOKEN), native.status_deviations(shortage, TOKEN)),
                          ([], []))
+
+    def test_an_unmeasured_rx_missed_is_recorded_as_such_never_as_0(self):
+        # ntcp 6ca0f79a: an mlx5 port without its DevX q-counter reads rx_missed null with ntcp's reason
+        why = "mlx5 PMD has no DevX q-counter on 0000:03:00.0"
+        unmeasured = dict(token=TOKEN, rx_nombuf=3, rx_missed=None, rx_missed_unmeasured=why)
+        status = ntcp_status(finished(tx_nombuf=1), port=unmeasured)
+        self.assertEqual(native.port_snapshot(status, TOKEN, "the snapshot"),
+                         dict(rx_nombuf=3, rx_missed=None, rx_missed_unmeasured=why))
+        self.assertEqual(native.snapshot_shortages(status, TOKEN, "the snapshot"), dict(
+            port=dict(rx_nombuf=3, rx_missed=None, rx_missed_unmeasured=why), owners={"0": dict(tx_nombuf=1)},
+            tx_nombuf=1))
+        self.assertEqual((native.status_problems(status, TOKEN), native.status_deviations(status, TOKEN)), ([], []))
+        # neither a count with a reason nor a null without one, nor a reason that is not one
+        for port in (dict(unmeasured, rx_missed=0), dict(unmeasured, rx_missed_unmeasured=None),
+                     {k: v for k, v in unmeasured.items() if k != "rx_missed_unmeasured"},
+                     dict(unmeasured, rx_missed_unmeasured=""), dict(unmeasured, rx_missed_unmeasured=7)):
+            with self.subTest(port=port), self.assertRaisesRegex(
+                    stacks.StackError, "the snapshot: the port's read for .* has rx_missed .* with "
+                                       "rx_missed_unmeasured .*: a count has no reason, an unmeasured one needs one"):
+                native.port_snapshot(ntcp_status(finished(), port=port), TOKEN, "the snapshot")
+        for port in (dict(unmeasured, rx_missed="0"), {k: v for k, v in unmeasured.items() if k != "rx_missed"}):
+            with self.subTest(port=port), self.assertRaisesRegex(stacks.StackError, r"has no count \['rx_missed'\]"):
+                native.port_snapshot(ntcp_status(finished(), port=port), TOKEN, "the snapshot")
+
+    def test_the_ports_growth_over_a_window(self):
+        why = "mlx5 PMD has no DevX q-counter on 0000:03:00.0"
+        measured = lambda nombuf, missed: dict(rx_nombuf=nombuf, rx_missed=missed)
+        unmeasured = lambda nombuf, reason=why: dict(rx_nombuf=nombuf, rx_missed=None, rx_missed_unmeasured=reason)
+        problems = []
+        self.assertEqual(native.port_growth(measured(1, 2), measured(4, 9), "the port's counter", problems),
+                         dict(rx_nombuf=3, rx_missed=7))
+        self.assertEqual(native.port_growth(measured(4, 9), measured(1, 2), "the port's counter", problems),
+                         dict(rx_nombuf=-3, rx_missed=-7))
+        self.assertEqual(problems, ["the port's counter rx_nombuf went back by 3",
+                                    "the port's counter rx_missed went back by 7"])
+        # unmeasured at both edges: not measured, with the end's reason, no problem; never 0
+        problems = []
+        self.assertEqual(native.port_growth(unmeasured(1), unmeasured(5, "later"), "the port's counter", problems),
+                         dict(rx_nombuf=4, rx_missed=None, rx_missed_unmeasured="later"))
+        self.assertEqual(problems, [])
+        # measured at only one edge: a problem, and not measured
+        for before, after, edge in ((measured(1, 2), unmeasured(1), "end"), (unmeasured(1), measured(1, 2),
+                                                                              "beginning")):
+            problems = []
+            with self.subTest(edge=edge):
+                self.assertEqual(native.port_growth(before, after, "the port's counter", problems), dict(
+                    rx_nombuf=0, rx_missed=None,
+                    rx_missed_unmeasured=f"measured at only one edge of the window, not at its {edge}: {why}"))
+                self.assertEqual(problems, [f"the port's counter rx_missed was measured at only one edge of the "
+                                            f"window, not at its {edge} ({why})"])
 
     def test_socket_buffers_against_the_guest_kernels(self):
         taken = dict(rmem_max=212992, wmem_max=212992, source="proc", min_rcvbuf=2304, min_sndbuf=4608,

@@ -302,15 +302,18 @@ class Owners:
     time in the owner in the 1024 ns bucket, none ahead, and one rx drive in the 1024 ns bucket (the longest rx drive);
     its tick_ns grows by a second at every answer. The port's device counters (PORT_BUFFER_COUNTERS), read once
     per poll that answers a token, grow by `port_growth` ({counter: per read}) and are written as the status
-    writer does: port.since_start.snapshot with the token, none in an owner's counters."""
+    writer does: port.since_start.snapshot with the token, none in an owner's counters. With
+    `rx_missed_unmeasured` (a reason) the port does not measure rx_missed: null, with the reason beside it."""
 
     def __init__(self, path, owners=4, answering=None, growth=None, steering=None, residence=False,
-                 port_growth=None):
+                 port_growth=None, rx_missed_unmeasured=None):
         self.path, self.owners = Path(path), owners
         self.answering = set(range(owners) if answering is None else answering)
         self.growth = growth or {}
         self.port_growth = port_growth or {}
         self.port = dict.fromkeys(native.PORT_BUFFER_COUNTERS, 0)
+        if rx_missed_unmeasured is not None:
+            self.port.update(rx_missed=None, rx_missed_unmeasured=rx_missed_unmeasured)
         self.port_read = None
         self.counters = {o: json.loads(json.dumps(QUIET)) for o in range(owners)}
         # keys sorted, as the shim's serde_json writes them
@@ -1314,6 +1317,35 @@ class HooksTest(unittest.TestCase):
         owners = Owners(self.status, port_growth=dict(rx_missed=-1))
         _, (_, problems) = self.window(self.hooks(owners), "w3")
         self.assertEqual(problems, ["the port's counter rx_missed went back by 1"])
+
+    def test_an_unmeasured_rx_missed_is_recorded_as_not_measured_never_as_0(self):
+        # ntcp 6ca0f79a: a port without its mlx5 DevX q-counter reads rx_missed null with the reason, at both
+        # edges: the window's growth is not measured, with the reason, and no problem; rx_nombuf grows as ever
+        why = "mlx5 PMD has no DevX q-counter on 0000:03:00.0"
+        owners = Owners(self.status, growth={o: dict(tx_nombuf=1) for o in range(4)}, port_growth=dict(rx_nombuf=7),
+                        rx_missed_unmeasured=why)
+        _, (fields, problems) = self.window(self.hooks(owners))
+        self.assertEqual(problems, [])
+        unmeasured = dict(rx_missed=None, rx_missed_unmeasured=why)
+        self.assertEqual(fields["buffers"], dict(port=dict(rx_nombuf=7, **unmeasured),
+                                                 owners={str(o): dict(tx_nombuf=1) for o in range(4)}, tx_nombuf=4))
+        self.assertEqual([fields["snapshots"][phase]["port"] for phase in ("begin", "end")],
+                         [dict(rx_nombuf=7, **unmeasured), dict(rx_nombuf=14, **unmeasured)])
+        # measured at one edge only: a problem, and not measured
+        owners = Owners(self.status, port_growth=dict(rx_nombuf=1))
+        poll = owners.poll
+
+        def later_unmeasured(seconds):
+            poll(seconds)
+            owners.port.update(unmeasured)
+
+        owners.poll = later_unmeasured
+        _, (fields, problems) = self.window(self.hooks(owners), "w2")
+        self.assertEqual(fields["buffers"]["port"], dict(
+            rx_nombuf=1, rx_missed=None,
+            rx_missed_unmeasured=f"measured at only one edge of the window, not at its end: {why}"))
+        self.assertEqual(problems, [f"the port's counter rx_missed was measured at only one edge of the window, not "
+                                    f"at its end ({why})"])
 
     def test_a_port_read_for_another_request_or_without_counts_is_refused(self):
         # a status whose port read names another token than the snapshot's (or none), or holds no counts (a
