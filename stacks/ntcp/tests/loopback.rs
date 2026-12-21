@@ -3658,7 +3658,7 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         let count = |owner: usize, name: &str| counters[owner][name].as_u64().unwrap();
         // A snapshot on the loopback link reads no port either.
         for owner in 0..OWNERS {
-            for name in ["rx_nombuf", "rx_missed"] {
+            for name in ["rx_nombuf", "rx_missed", "rx_missed_unmeasured"] {
                 assert_eq!(counters[owner].get(name), None, "{owner} {name}");
             }
             assert_eq!(count(owner, "tx_nombuf"), 0, "{owner}");
@@ -3683,7 +3683,7 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         "one owner took every connection: {shares:?}"
     );
     let end = status(&path);
-    assert_eq!(end["schema"], "ntcp-mux-status-v4");
+    assert_eq!(end["schema"], "ntcp-mux-status-v5");
     assert_eq!(
         (end["owners"].as_u64(), end["threads"].as_u64()),
         (Some(4), Some(5))
@@ -3752,7 +3752,12 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         // The loopback link has no port: its device counters are unread,
         // left out rather than 0 (no device read, no error), and no queue
         // pool to run short of.
-        for name in ["rx_nombuf", "rx_missed", "device_counters_error"] {
+        for name in [
+            "rx_nombuf",
+            "rx_missed",
+            "rx_missed_unmeasured",
+            "device_counters_error",
+        ] {
             assert_eq!(member["counters"].get(name), None, "{owner} {name}");
         }
         assert_eq!(counter(member, "tx_nombuf"), 0, "{owner}");

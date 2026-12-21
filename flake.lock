@@ -90,17 +90,17 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1797195872,
-        "narHash": "sha256-999aLa7fx8eB5ZEQb3NWnqL8skeNV/R/xTE3LVM4tcE=",
+        "lastModified": 1797885991,
+        "narHash": "sha256-EPnkQtNfSMvzeOlZvTUlZg/X4Qa8xYcZ5GMC5SXO+UY=",
         "owner": "minhuw",
         "repo": "ntcp",
-        "rev": "f208e91a779e1143d8c20f64659da149a92d7431",
+        "rev": "86d5c237418e6b59e374ea59ec202359f7a3e4fc",
         "type": "github"
       },
       "original": {
         "owner": "minhuw",
         "repo": "ntcp",
-        "rev": "f208e91a779e1143d8c20f64659da149a92d7431",
+        "rev": "86d5c237418e6b59e374ea59ec202359f7a3e4fc",
         "type": "github"
       }
     },
@@ -284,17 +284,17 @@
         "stackbench": "stackbench"
       },
       "locked": {
-        "lastModified": 1797873145,
-        "narHash": "sha256-7dHj0qXGx+UqkCexsnxQBlGZmaTiR39xM+ByVxDrjj8=",
+        "lastModified": 1797890233,
+        "narHash": "sha256-PMQL6+qqBkaVLwVh97Vy/xsgZRrfdInSbtELtYz8dlY=",
         "owner": "minhuw",
         "repo": "xylem",
-        "rev": "8597913c8b0c5bd65bc112f2ec0bc4e91d5c2fea",
+        "rev": "7594e4c38263014e59a45e298431e900ede4e50c",
         "type": "github"
       },
       "original": {
         "owner": "minhuw",
         "repo": "xylem",
-        "rev": "8597913c8b0c5bd65bc112f2ec0bc4e91d5c2fea",
+        "rev": "7594e4c38263014e59a45e298431e900ede4e50c",
         "type": "github"
       }
     }

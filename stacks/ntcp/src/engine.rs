@@ -315,7 +315,8 @@ pub trait Engine {
     fn wait_fd(&self) -> Option<RawFd>;
     /// Network::stack_counters (ntcp 37ac46a3) with the backend's own
     /// tx_nombuf (Backend::tx_nombuf): read from memory alone, no lock or
-    /// system call, leaving the port's rx_nombuf and rx_missed 0.
+    /// system call, leaving the port's rx_nombuf 0 and its rx_missed
+    /// unmeasured (ntcp 6ca0f79a).
     fn stack_counters(&self) -> Counters;
     fn take_rx_poll_window(&self) -> Option<ntcp_io::RxPollWindow> {
         None
@@ -760,7 +761,7 @@ impl<P: Backend> Backend for Stamped<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ntcp_io::TxCompletion;
+    use ntcp_io::{Measurement, TxCompletion};
 
     /// A device that completes what it transmits as `completion` says:
     /// NextPoll as DPDK's PMD, Counter as an AF_XDP completion ring.
@@ -863,7 +864,7 @@ mod tests {
             short.device_counters().ok(),
             Some(ntcp_io::DeviceCounters {
                 rx_nombuf: 5,
-                rx_missed: 7,
+                rx_missed: Measurement::Measured(7),
                 tx_nombuf: 9,
             })
         );
@@ -901,7 +902,7 @@ mod tests {
             self.device_reads.set(self.device_reads.get() + 1);
             Ok(ntcp_io::DeviceCounters {
                 rx_nombuf: 5,
-                rx_missed: 7,
+                rx_missed: Measurement::Measured(7),
                 tx_nombuf: 9,
             })
         }
@@ -916,9 +917,10 @@ mod tests {
         }
     }
 
-    /// stack_counters reads no device counter: the port's shortages are 0,
-    /// the queue's own transmit shortages its backend's; ntcp's
-    /// Network::counters reads the device's, once.
+    /// stack_counters reads no device counter: the port's rx_nombuf is 0
+    /// and its rx_missed unmeasured, never 0, the queue's own transmit
+    /// shortages its backend's; ntcp's Network::counters reads the
+    /// device's, once.
     #[test]
     fn stack_counters_keep_the_queues_tx_nombuf_and_leave_the_ports_shortages() {
         let config = ntcp_native::NetworkConfig::new("198.18.0.1".parse().unwrap(), 1500);
@@ -927,22 +929,24 @@ mod tests {
         };
         let net = Network::new(config, short, [7; 32], 0).unwrap();
         let stack = Engine::stack_counters(&net);
-        assert_eq!(
-            (stack.rx_nombuf, stack.rx_missed, stack.tx_nombuf),
-            (0, 0, 9)
-        );
+        assert_eq!((stack.rx_nombuf, stack.tx_nombuf), (0, 9));
+        assert_eq!(stack.rx_missed.value(), None);
+        assert!(stack.rx_missed.unmeasured_reason().is_some());
         assert_eq!(net.backend().device_reads.get(), 0);
         let all = match Network::counters(&net) {
             Ok(all) => all,
             Err(e) => panic!("Short's device counters: {e}"),
         };
-        assert_eq!((all.rx_nombuf, all.rx_missed, all.tx_nombuf), (5, 7, 9));
+        assert_eq!(
+            (all.rx_nombuf, &all.rx_missed, all.tx_nombuf),
+            (5, &Measurement::Measured(7), 9)
+        );
         assert_eq!(net.backend().device_reads.get(), 1);
         // The rest is the same reading.
         assert_eq!(
             Counters {
                 rx_nombuf: 0,
-                rx_missed: 0,
+                rx_missed: stack.rx_missed.clone(),
                 ..all
             },
             stack

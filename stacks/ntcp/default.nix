@@ -72,7 +72,9 @@ let
             # them, so that traced and untraced builds configure one RX path.
             patches = (old.patches or [ ]) ++ [
               ../../deps/libs/dpdk/patches/rx-timestamp-offload.patch
-              # As deps/libs/dpdk: mlx5 stats reads fail instead of returning a cached imissed.
+              # As deps/libs/dpdk: mlx5 stats reads fail instead of returning a cached imissed, and a
+              # port without its DevX q-counter starts with out_of_buffer (imissed) unmeasured
+              # (rte_pmd_mlx5_out_of_buffer_measured, which ntcp-io-dpdk's shim asks).
               ../../deps/libs/dpdk/patches/mlx5-stats-fail-loud.patch
             ]
               ++ pkgs.lib.optional latency_trace ../../deps/libs/dpdk/patches/stackbench-latency-trace.patch;

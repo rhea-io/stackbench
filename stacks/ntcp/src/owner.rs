@@ -3634,7 +3634,7 @@ mod tests {
             self.drives.borrow_mut().poll_window.take()
         }
         fn stack_counters(&self) -> Counters {
-            self.drives.borrow().stack_counters
+            self.drives.borrow().stack_counters.clone()
         }
         fn icmp_counters(&self) -> ntcp_native::IcmpOutputCounters {
             ntcp_native::IcmpOutputCounters::default()
@@ -3830,7 +3830,7 @@ mod tests {
             let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             Ok(ntcp_io::DeviceCounters {
                 rx_nombuf: 5 * n,
-                rx_missed: 7 * n,
+                rx_missed: ntcp_io::Measurement::Measured(7 * n),
                 tx_nombuf: 99,
             })
         });

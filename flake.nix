@@ -6,7 +6,7 @@
     flake-utils.url = "github:numtide/flake-utils";
 
     # ntcp's source, Rust toolchain and DPDK recipe, with ntcp's own nixpkgs.
-    ntcp.url = "github:minhuw/ntcp/f208e91a779e1143d8c20f64659da149a92d7431";
+    ntcp.url = "github:minhuw/ntcp/86d5c237418e6b59e374ea59ec202359f7a3e4fc";
     # Python packaging
     pyproject-nix = {
       url = "github:pyproject-nix/pyproject.nix";
@@ -27,7 +27,7 @@
     # xylem, the latency measurement tool of the live tests' measure mode, with
     # its own nixpkgs and Rust toolchain; its ntcp input is stackbench's.
     xylem = {
-      url = "github:minhuw/xylem/8597913c8b0c5bd65bc112f2ec0bc4e91d5c2fea";
+      url = "github:minhuw/xylem/7594e4c38263014e59a45e298431e900ede4e50c";
       inputs.ntcp.follows = "ntcp";
     };
   };

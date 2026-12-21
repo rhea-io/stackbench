@@ -4,7 +4,7 @@
 //! the ports it listens on or finishes (by that owner's thread), and when
 //! the status writer writes snapshot answers (below):
 //!
-//! {"schema": "ntcp-mux-status-v4", "address": "198.18.0.1", "owners": 2,
+//! {"schema": "ntcp-mux-status-v5", "address": "198.18.0.1", "owners": 2,
 //!  "threads": 2, "steering": {"mode": "rss", ...},
 //!  "tso": {"requested": true, "active": false},
 //!  "fast_path": {"supported": true, "active": true},
@@ -20,8 +20,11 @@
 //!            "c_shim_build_info": "optimized=1 opt_size=0 ... cc_ver=14.3.0"},
 //!  "port": null | {"since_start": {
 //!              "snapshot": null | {"token": "...", "rx_nombuf": 0,
-//!                                  "rx_missed": 0},
-//!              "finish": null | {"owner": 0, "rx_nombuf": 0, "rx_missed": 0,
+//!                                  "rx_missed": 0 | null,
+//!                                  "rx_missed_unmeasured": "..."},
+//!              "finish": null | {"owner": 0, "rx_nombuf": 0,
+//!                                "rx_missed": 0 | null,
+//!                                "rx_missed_unmeasured": "...",
 //!                                "device_counters_error": {"owner": 0,
 //!                                                          "error": "..."}}}},
 //!  "lcores": "main" | "owners",
@@ -396,7 +399,11 @@
 //! "counters" (where a copy per owner would be summed): "rx_nombuf", the
 //! port's receive buffer allocation failures, and "rx_missed", the packets
 //! the device dropped with no receive buffer posted (DPDK imissed), both
-//! since the port started and only growing. Every "counters" holds
+//! since the port started and only growing. A port that does not measure
+//! rx_missed (ntcp_io::Measurement::Unmeasured, ntcp 6ca0f79a: an mlx5 port
+//! started without its DevX q-counter) has "rx_missed" null and
+//! "rx_missed_unmeasured" the reason ntcp gives, never 0 or another
+//! source's count; a measured one has no "rx_missed_unmeasured". Every "counters" holds
 //! "tx_nombuf", the owner's own transmit attempts that found its queue's
 //! pool empty (also in "backend_backpressure"), only growing, 0 on the
 //! loopback link. The owner's counters are the stack's
@@ -556,7 +563,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
-pub const SCHEMA: &str = "ntcp-mux-status-v4";
+pub const SCHEMA: &str = "ntcp-mux-status-v5";
 
 /// How long the status writer waits for every running owner to answer a
 /// snapshot request before it writes the answers it has; each answer after
@@ -2046,17 +2053,26 @@ fn read_device(read: &DeviceReader) -> io::Result<Option<ntcp_io::DeviceCounters
 }
 
 /// The port's shortages of `device` in a read of "port"'s "since_start",
-/// none for a port without device counters. Its tx_nombuf is no port's:
-/// each owner's "counters" hold their own (Backend::tx_nombuf).
+/// none for a port without device counters; an unmeasured rx_missed is
+/// null with its reason in "rx_missed_unmeasured". Its tx_nombuf is no
+/// port's: each owner's "counters" hold their own (Backend::tx_nombuf).
 fn put_device(read: &mut Map<String, Value>, device: Option<&ntcp_io::DeviceCounters>) {
-    if let Some(&ntcp_io::DeviceCounters {
+    if let Some(ntcp_io::DeviceCounters {
         rx_nombuf,
         rx_missed,
         tx_nombuf: _,
     }) = device
     {
-        read.insert("rx_nombuf".into(), rx_nombuf.into());
-        read.insert("rx_missed".into(), rx_missed.into());
+        read.insert("rx_nombuf".into(), (*rx_nombuf).into());
+        match rx_missed {
+            ntcp_io::Measurement::Measured(missed) => {
+                read.insert("rx_missed".into(), (*missed).into());
+            }
+            ntcp_io::Measurement::Unmeasured(reason) => {
+                read.insert("rx_missed".into(), Value::Null);
+                read.insert("rx_missed_unmeasured".into(), reason.as_ref().into());
+            }
+        }
     }
 }
 
@@ -2403,7 +2419,7 @@ mod tests {
             tcp_checksum_errors: 19,
             ip_header_errors: 20,
             rx_nombuf: 22,
-            rx_missed: 23,
+            rx_missed: ntcp_io::Measurement::Measured(23),
             tx_nombuf: 24,
             autocorked: 25,
             out_segments: 26,
@@ -2538,7 +2554,7 @@ mod tests {
         }
         // The port's shortages are a device read's (read_device), never
         // the owner's counters', though these held 22 and 23.
-        for name in ["rx_nombuf", "rx_missed"] {
+        for name in ["rx_nombuf", "rx_missed", "rx_missed_unmeasured"] {
             assert_eq!(third["members"][1]["counters"].get(name), None, "{name}");
         }
         // Every reason under its name, each reason once.
@@ -3169,7 +3185,7 @@ mod tests {
             let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
             Ok(ntcp_io::DeviceCounters {
                 rx_nombuf: 100 * n,
-                rx_missed: 1000 * n,
+                rx_missed: ntcp_io::Measurement::Measured(1000 * n),
                 tx_nombuf: 7,
             })
         });
@@ -3276,7 +3292,7 @@ mod tests {
             Box::new(|| {
                 Ok(ntcp_io::DeviceCounters {
                     rx_nombuf: 5,
-                    rx_missed: 7,
+                    rx_missed: ntcp_io::Measurement::Measured(7),
                     tx_nombuf: 99,
                 })
             }),
@@ -3294,6 +3310,41 @@ mod tests {
             value["port"]["since_start"],
             json!({"snapshot": null, "finish": {"owner": 0, "rx_nombuf": 5, "rx_missed": 7}})
         );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A port that does not measure rx_missed (ntcp's Unmeasured: an mlx5
+    /// port without its DevX q-counter): a snapshot's and a finish's read
+    /// have it null with the reason, never 0, beside a measured rx_nombuf.
+    #[test]
+    fn an_unmeasured_rx_missed_is_null_with_its_reason() {
+        let path = std::env::temp_dir().join(format!(
+            "ntcp-mux-status-unmeasured-{}.json",
+            std::process::id()
+        ));
+        let reason = "mlx5 PMD has no DevX q-counter on 0000:03:00.0";
+        let (status, mut writer, mut answerer) = with_device(
+            &path,
+            Box::new(move || {
+                Ok(ntcp_io::DeviceCounters {
+                    rx_nombuf: 5,
+                    rx_missed: ntcp_io::Measurement::Unmeasured(reason.into()),
+                    tx_nombuf: 99,
+                })
+            }),
+        );
+        assert!(snapshot(&status, &mut writer, &mut answerer).unwrap());
+        finish(&status).unwrap();
+        let value = status_at(&path);
+        assert_eq!(
+            value["port"]["since_start"],
+            json!({"snapshot": {"token": "t", "rx_nombuf": 5, "rx_missed": null,
+                                "rx_missed_unmeasured": reason},
+                   "finish": {"owner": 0, "rx_nombuf": 5, "rx_missed": null,
+                              "rx_missed_unmeasured": reason}})
+        );
+        assert_eq!(value["members"][0]["counters"], json!({"tx_nombuf": 3}));
+        std::fs::remove_file(status.request_path()).unwrap();
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -3383,7 +3434,7 @@ mod tests {
                 let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
                 Ok(ntcp_io::DeviceCounters {
                     rx_nombuf: 100 * n,
-                    rx_missed: 1000 * n,
+                    rx_missed: ntcp_io::Measurement::Measured(1000 * n),
                     tx_nombuf: 99,
                 })
             }),
@@ -3477,7 +3528,7 @@ mod tests {
             } else {
                 Ok(ntcp_io::DeviceCounters {
                     rx_nombuf: 5,
-                    rx_missed: 7,
+                    rx_missed: ntcp_io::Measurement::Measured(7),
                     tx_nombuf: 0,
                 })
             }
