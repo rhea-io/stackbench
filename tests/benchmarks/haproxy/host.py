@@ -428,6 +428,8 @@ def build_identity(case, built, default_nix=None, upstream_json=None):
             f"upstream.json pin ({version}, {rev}, {upstream_hash})")
     if backend == STOCK:
         return stock_identity(case, output, executable, release, version, upstream_hash)
+    require((output / BUILD_JSON).is_file(), f"{case.name}: {output} is not a socket-mux build: it installs no "
+            f"{BUILD_JSON}")
     deviations = json.loads((root / BUILDS).read_text())[backend]["known_deviations"]
     passthru = built.get("passthru", {})
     info = json.loads((output / BUILD_JSON).read_text())

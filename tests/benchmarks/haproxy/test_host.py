@@ -495,6 +495,13 @@ class BuildTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "is not an executable"):
             self.check("stock-1", built)
 
+    def test_every_backend_refuses_the_stock_build(self):
+        for backend in STACKS:
+            with self.subTest(backend=backend):
+                with self.assertRaisesRegex(ValueError, r"stock-\d+ is not a socket-mux build: it installs no "
+                                                        r"share/haproxy/build.json"):
+                    self.check(f"{backend}-1", self.stock())
+
     def test_check_build_verifies_the_stock_build_once_for_every_thread_count(self):
         globals_ = type(self.plugin).budget.__globals__
         for name, path in (("DEFAULT_NIX", self.default_nix), ("UPSTREAM_JSON", self.upstream_json)):

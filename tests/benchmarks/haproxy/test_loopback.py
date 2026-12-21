@@ -174,7 +174,7 @@ class LoopbackTest(unittest.TestCase):
             self.assertEqual(rule, self.host_module.OWNER_RULE)
             self.assertIn(rule, found["unsupported-owners"]["rejection"])
 
-    def test_the_build_identity_of_the_linux_variant(self):
+    def test_the_build_identity_of_the_linux_variant_and_its_refusal_of_the_stock_build(self):
         if not (DEFAULT_NIX and UPSTREAM_JSON):
             self.skipTest("needs HAPROXY_DEFAULT_NIX and HAPROXY_UPSTREAM_JSON")
         case = self.cases["linux-1"]
@@ -183,6 +183,9 @@ class LoopbackTest(unittest.TestCase):
         self.assertEqual((identity["backend"], identity["version"]), ("linux", "3.2.0"))
         self.assertEqual(identity["upstream_hash"], json.loads(Path(UPSTREAM_JSON).read_text())["sources"][0]["hash"])
         self.assertEqual(identity["link"]["symbols"], list(self.host_module.LINKS["linux"]["defined"]))
+        with self.assertRaisesRegex(ValueError, "is not a socket-mux build: it installs no share/haproxy/build.json"):
+            self.host_module.build_identity(case, dict(variant=STOCK, passthru={}, roots={"guest": GUEST_ROOT}),
+                                            DEFAULT_NIX, UPSTREAM_JSON)
 
     def test_the_build_identity_of_the_stock_binary_and_its_refusal_of_the_socket_mux_build(self):
         if not (DEFAULT_NIX and UPSTREAM_JSON):
