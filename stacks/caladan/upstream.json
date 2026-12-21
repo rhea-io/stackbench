@@ -1,0 +1,11 @@
+{
+  "sources": [
+    {
+      "dir": ".",
+      "url": "https://github.com/shenango/caladan",
+      "rev": "bdb4ddebc2198cd95991079ed20e44a5f210d6d3",
+      "fetch": "git",
+      "hash": "sha256-ef5Op3+zgEEXf8gmjxtJX9TZdfqAPx2gT7NlCC1Ukk0="
+    }
+  ]
+}

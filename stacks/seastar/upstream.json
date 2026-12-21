@@ -1,0 +1,11 @@
+{
+  "sources": [
+    {
+      "dir": ".",
+      "url": "https://github.com/scylladb/seastar",
+      "rev": "282fa2a0ff0048f690bd767dca210715fedd71f0",
+      "fetch": "git",
+      "hash": "sha256-nFJe1hrWoJQy+gSbQKXgMmECQUo7LsFKAfwYTUSpkpY="
+    }
+  ]
+}

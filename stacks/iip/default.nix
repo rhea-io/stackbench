@@ -18,10 +18,11 @@ let
       let
         stdenv = libs.selectStdenv { inherit build_type compiler profiling sanitizer; };
         dpdk = libs.makeDPDK { inherit build_type compiler profiling sanitizer latency_trace; };
-        # Vendored from github.com/yasukata/iip (iip/) and iip-dpdk (./).
+        # Vendored from github.com/yasukata/iip (iip/) and iip-dpdk (./) at the revs of upstream.json.
         # The former nine production fixes are incorporated into the native sources.
-        iipRev = "e423db4bee7c75d028a5f5ae0cb3a4a249caa940";
-        backendRev = "b493a944c13135c38766003606e14d51ca61fc71";
+        revs = builtins.listToAttrs (map (s: { name = s.dir; value = s.rev; }) (pkgs.lib.importJSON ./upstream.json).sources);
+        iipRev = revs.iip;
+        backendRev = revs.".";
         iipSource = pkgs.lib.cleanSource ./iip;
         backendSource = pkgs.lib.cleanSource ./.;
         cflags = (if build_type == "Debug" then "-O0 -g"

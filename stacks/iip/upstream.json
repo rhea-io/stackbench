@@ -1,0 +1,18 @@
+{
+  "sources": [
+    {
+      "dir": "iip",
+      "url": "https://github.com/yasukata/iip",
+      "rev": "e423db4bee7c75d028a5f5ae0cb3a4a249caa940",
+      "fetch": "git",
+      "hash": "sha256-WW0CDUf3fg5loFjkc2MDDmpLsOzvssNnpDHu9NpTjUk="
+    },
+    {
+      "dir": ".",
+      "url": "https://github.com/yasukata/iip-dpdk",
+      "rev": "b493a944c13135c38766003606e14d51ca61fc71",
+      "fetch": "git",
+      "hash": "sha256-k0vmZHPUGHjmmgcknjJmXDbcdqEr3osiBoW4qgupn8c="
+    }
+  ]
+}

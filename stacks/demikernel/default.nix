@@ -26,7 +26,7 @@ let
         # The source, vendored crates and toolchain shared by the library and its test derivations.
         source = {
           version = "1.5";
-          # Upstream v1.5 prerelease, eff97bafddf6aaab2a58ec98894c70fd91e8c441.
+          # Upstream v1.5 prerelease, as upstream.json records.
           # Its Cargo package version remains 1.0.50.
           src = pkgs.lib.cleanSource ./.;
           cargoDeps = pkgs.rustPlatform.importCargoLock {

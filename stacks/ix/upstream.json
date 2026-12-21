@@ -1,0 +1,11 @@
+{
+  "sources": [
+    {
+      "dir": ".",
+      "url": "https://github.com/ix-project/ix",
+      "rev": "550bf28a4ddd5fafcec707a14acd502712a10dae",
+      "fetch": "git",
+      "hash": "sha256-PgGMTG/JM6xIcFJRuLM1O4C9OPEd//BmezEajrtJaNo="
+    }
+  ]
+}

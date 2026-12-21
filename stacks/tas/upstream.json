@@ -1,0 +1,11 @@
+{
+  "sources": [
+    {
+      "dir": ".",
+      "url": "https://github.com/tcp-acceleration-service/tas",
+      "rev": "d3926baf6ad65211dc724206a8420715eb5ab645",
+      "fetch": "git",
+      "hash": "sha256-XfBAG5pSwRZx+5Qm52mRCSATVC9ySvrDEhi+AUf4qE0="
+    }
+  ]
+}

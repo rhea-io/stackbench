@@ -1,0 +1,29 @@
+{
+  "sources": [
+    {
+      "dir": ".",
+      "url": "https://github.com/mtcp-stack/mtcp",
+      "rev": "0463aad5ecb6b5bca85903156ce1e314a58efc19",
+      "fetch": "git",
+      "hash": "sha256-pwEdBjwQxphwrc2eDw1laTaeomLHH6m8H0v7Yv40pBU=",
+      "include": [
+        ".gitignore",
+        ".gitmodules",
+        "apps/perf/**",
+        "config/sample_*.conf",
+        "mtcp/src/**",
+        "util/**"
+      ],
+      "exclude": [
+        "**/Makefile.in"
+      ]
+    },
+    {
+      "dir": "mtcp/libccp",
+      "url": "https://github.com/ccp-project/libccp",
+      "rev": "68cce87ae82008371d101ff56df971d24ec6acdd",
+      "fetch": "git",
+      "hash": "sha256-r8ilSAFPlC/mHacq+BvW81FeFqbHqUXNkhDZEJLEvms="
+    }
+  ]
+}

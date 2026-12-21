@@ -1,0 +1,11 @@
+{
+  "sources": [
+    {
+      "dir": ".",
+      "url": "https://github.com/demikernel/demikernel",
+      "rev": "eff97bafddf6aaab2a58ec98894c70fd91e8c441",
+      "fetch": "git",
+      "hash": "sha256-YLYucX/R7FUfFHBHOv/LeAHAq+o/w5vN99WmTLP2NL4="
+    }
+  ]
+}

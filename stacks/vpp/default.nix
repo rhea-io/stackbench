@@ -153,8 +153,7 @@ let
       stdenv.mkDerivation (finalAttrs: {
         pname = "vpp";
         version = "25.06";
-        # FDio/vpp 1573e751c5478d3914d26cdde153390967932d6b
-        # sha256-BuHKPQA4qHoADqBg2IztlzUMpbvYKK5uH7ktChSW5vk= (native patches integrated)
+        # FDio/vpp as upstream.json records, native patches integrated.
         # Stackbench's own tests (./tests) are not part of the VPP build.
         src = pkgs.lib.cleanSourceWith {
           src = pkgs.lib.cleanSource ./.;

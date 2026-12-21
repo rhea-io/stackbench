@@ -33,7 +33,7 @@ let
       stdenv.mkDerivation {
         pname = "fstack";
         version = "1.25";
-        # F-Stack/f-stack v1.25 (stable LTS), commit 761639943bdda33103aa98241ca6a3079f1c1b7e.
+        # F-Stack/f-stack v1.25 (stable LTS), as upstream.json records.
         # Upstream archive SHA256: d3a7de7f6cc4698a888e5a3ddda311397d9b5b2e30221301a21b883ca4ba8050.
         src = pkgs.lib.cleanSource ./.;
         nativeBuildInputs = [ pkgs.pkg-config ];

@@ -23,8 +23,7 @@ let
       stdenv.mkDerivation (finalAttrs: {
         pname = "seastar";
         version = "0-unstable-282fa2a";
-        # Vendored scylladb/seastar 282fa2a0ff0048f690bd767dca210715fedd71f0; pristine
-        # sha256-nFJe1hrWoJQy+gSbQKXgMmECQUo7LsFKAfwYTUSpkpY= (local fixes applied).
+        # Vendored scylladb/seastar (upstream.json), local fixes applied.
         src = pkgs.lib.cleanSource ./.;
         nativeBuildInputs = with pkgs; [ cmake ninja pkg-config ragel python3 ];
         buildInputs = [ pkgs.xfsprogs ];

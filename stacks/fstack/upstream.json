@@ -1,0 +1,11 @@
+{
+  "sources": [
+    {
+      "dir": ".",
+      "url": "https://github.com/F-Stack/f-stack",
+      "rev": "761639943bdda33103aa98241ca6a3079f1c1b7e",
+      "fetch": "git",
+      "hash": "sha256-k7GEg3oAr/1qQcXBa6ABIGv4cQ9/i8IRqoGR7AGVLbM="
+    }
+  ]
+}
