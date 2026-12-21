@@ -1,17 +1,18 @@
 # makeVariant { backend } builds searchd on socket-mux network owners for one
-# backend: the same pinned source, dependency bundle, compiler, configure
-# flags and build-only patches as stock (stock.nix passthru), plus
-# - patches/mux-owner-scheduler.patch: coroutines homed at a run-to-completion
-#   owner run only there (strand sections keep their serialization but run on
-#   the owner), and owners never fan a query out (ExecuteN, dispatchers,
-#   pseudo-sharding threads);
-# - patches/mux-owner-network.patch: net_workers owners replace the netloops;
-#   sessions use owner sockets; settings the owners do not serve are refused;
+# backend from the vendored tree, upstream/: stock's upstream (upstream.json)
+# with stock's build fixes committed, built with stock's dependency bundle,
+# compiler and configure flags (stock.nix passthru). Our changes are commits
+# to that tree:
+# - coroutines homed at a run-to-completion owner run only there (strand
+#   sections keep their serialization but run on the owner), and owners never
+#   fan a query out (ExecuteN, dispatchers, pseudo-sharding threads);
+# - net_workers owners replace the netloops; sessions use owner sockets;
+#   settings the owners do not serve are refused;
 # - src/mux_owner.{h,cpp}: the backend-neutral glue (owner scheduler, owner
-#   sockets), and src/owner/: the C owner core, the only code calling
+#   sockets), and src/mux_owner/: the C owner core, the only code calling
 #   socket-mux and the stack executor, linked through socket-mux's CMake
 #   config. Only the owner core and these build settings differ per backend;
-# - for seastar, patches/seastar-thread-stack.patch: searchd's threads get
+# - for seastar, MANTICORE_THREAD_STACK_TLS_RESERVE: searchd's threads get
 #   their 128 KiB stack on top of the static TLS, which libseastar.so's
 #   thread-locals alone exceed (glibc then refuses every thread, and the work
 #   pool, left without threads, never runs searchd's startup).
@@ -28,10 +29,9 @@ let
   # unless asked (IX's link is non-PIE, ix.ld).
   picBackends = [ "caladan" "fstack" "demikernel" "ntcp" ];
 
-  muxPatches = [
-    ./patches/mux-owner-scheduler.patch
-    ./patches/mux-owner-network.patch
-  ];
+  # Named as stock's source: the build directory's name is in searchd's
+  # compile commands (__FILE__).
+  src = builtins.path { path = ./upstream; name = "manticore-source-${version}"; };
 
   makeVariant = { backend }:
     let
@@ -77,20 +77,7 @@ let
     core.stdenv.mkDerivation {
       pname = "manticore-${backend}";
       inherit version;
-      src = core.source;
-      patches = core.patches ++ muxPatches
-        ++ lib.optional (backend == "seastar") ./patches/seastar-thread-stack.patch;
-      postPatch = ''
-        cp ${./src/mux_owner.h} src/mux_owner.h
-        cp ${./src/mux_owner.cpp} src/mux_owner.cpp
-        mkdir -p src/mux_owner
-        cp ${./src/owner/CMakeLists.txt} src/mux_owner/CMakeLists.txt
-        cp ${./src/owner/mso_owner.h} src/mux_owner/mso_owner.h
-        cp ${./src/owner/owner.c} src/mux_owner/owner.c
-      '' + lib.optionalString withTests ''
-        mkdir -p src/mux_owner/tests
-        cp ${./tests/unit/mux_owner_tests.cpp} src/mux_owner/tests/mux_owner_tests.cpp
-      '';
+      inherit src;
 
       nativeBuildInputs = core.nativeBuildInputs ++ [ pkgs.pkg-config ];
       # The joined socket-mux package propagates the stack executor and DPDK.
@@ -98,7 +85,7 @@ let
       cmakeFlags = core.cmakeFlags ++ [
         "-DMANTICORE_MUX_BACKEND=${backend}"
         "-DSocketMux_DIR=${mux}/lib/socketmux"
-      ];
+      ] ++ lib.optional (backend == "seastar") "-DMANTICORE_THREAD_STACK_TLS_RESERVE=ON";
       inherit (core) cmakeBuildType;
       # searchd's and the owner core's compile commands follow the type.
       postBuild = core.check;

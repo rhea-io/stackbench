@@ -1,15 +1,16 @@
 # Upstream Manticore Search searchd on kernel sockets: its own netloop
 # (net_workers) and coroutine thread pool (threads), unmodified networking.
 #
-# The pinned inputs are exported (passthru) so the socket-mux variants build
-# from exactly the same source, dependency bundle, compiler, configure flags
-# and build-only patches:
-# - src: release-29.9.0 with the mcl (columnar) submodule in place, fetched
-#   from upstream.json (the vendored tree's upstream, pristine).
+# src: release-29.9.0 with the mcl (columnar) submodule in place, fetched
+# from upstream.json (the vendored tree's upstream, pristine), and the
+# build-only patches below. The socket-mux variants build the vendored tree
+# (upstream/), which carries these patches' changes as commits; the other
+# pinned inputs are exported (passthru) so they build with exactly the same
+# dependency bundle, compiler and configure flags:
 # - bundle: Manticore's LIBS_BUNDLE, the archives its configure would
 #   download, under the file names cmake/Get*.cmake look for. Configure still
 #   checks each archive's upstream MD5.
-# - cmakeFlags, patches, stdenv, nativeBuildInputs, buildInputs, cmakeBuildType (the
+# - cmakeFlags, stdenv, nativeBuildInputs, buildInputs, cmakeBuildType (the
 #   build type, libs.buildType) and stackbenchBuild (its record).
 { pkgs, lib, libs, build_type }:
 
@@ -157,9 +158,7 @@ let
         layers = { app = record; bundled = bundledRecord; };
       };
       inherit bundledRecord;
-      # A later build applies these to src itself.
-      inherit patches cmakeFlags nativeBuildInputs buildInputs;
-      source = src;
+      inherit cmakeFlags nativeBuildInputs buildInputs;
     };
 
     meta = {
