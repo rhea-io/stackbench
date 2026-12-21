@@ -19,6 +19,9 @@
 // UNIX-specific headers and calls
 #include <sys/syscall.h>
 #include <signal.h>
+#if MANTICORE_THREAD_STACK_TLS_RESERVE
+#include <link.h>
+#endif
 #endif
 
 // for thr_self()
@@ -1468,6 +1471,28 @@ Threads::Scheduler_i * MakeSingleThreadExecutor ( int iMaxThreads, const char * 
 }
 
 #if !_WIN32
+#if MANTICORE_THREAD_STACK_TLS_RESERVE
+// glibc carves the thread descriptor and the static TLS of the initially
+// loaded modules out of the requested stack and refuses (EINVAL, which
+// Create() does not report) a stack they do not fit. libseastar.so's
+// thread-locals alone exceed STACK_SIZE: reserve the measured blocks (with
+// their alignment, plus room for the descriptor, the static TLS surplus and
+// the guard) on top, so that every thread keeps the STACK_SIZE that
+// MyStackSize() reports. The socket-mux seastar build sets the switch.
+static size_t StaticTlsReserve ()
+{
+	size_t uTls = 0;
+	dl_iterate_phdr ( [] ( dl_phdr_info * pInfo, size_t, void * pSum ) -> int
+	{
+		for ( int i = 0; i<pInfo->dlpi_phnum; ++i )
+			if ( pInfo->dlpi_phdr[i].p_type==PT_TLS )
+				*(size_t *) pSum += pInfo->dlpi_phdr[i].p_memsz + pInfo->dlpi_phdr[i].p_align;
+		return 0;
+	}, &uTls );
+	return uTls + 64 * 1024;
+}
+#endif
+
 void * Threads::Init ( bool bDetached )
 #else
 void * Threads::Init ( bool )
@@ -1498,10 +1523,15 @@ void * Threads::Init ( bool )
 		bInit = true;
 	}
 #if !_WIN32
-	if ( pthread_attr_setstacksize ( &tJoinableAttr, STACK_SIZE ) )
+#if MANTICORE_THREAD_STACK_TLS_RESERVE
+	static const size_t uStackSize = STACK_SIZE + StaticTlsReserve();
+#else
+	const size_t uStackSize = STACK_SIZE;
+#endif
+	if ( pthread_attr_setstacksize ( &tJoinableAttr, uStackSize ) )
 		sphDie ( "FATAL: pthread_attr_setstacksize( joinable ) failed" );
 
-	if ( pthread_attr_setstacksize ( &tDetachedAttr, STACK_SIZE ) )
+	if ( pthread_attr_setstacksize ( &tDetachedAttr, uStackSize ) )
 		sphDie ( "FATAL: pthread_attr_setstacksize( detached ) failed" );
 
 	return bDetached ? &tDetachedAttr : &tJoinableAttr;

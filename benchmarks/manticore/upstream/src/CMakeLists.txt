@@ -106,6 +106,11 @@ if (NOT WITH_ICU)
 	target_sources ( lmanticore PRIVATE icu.cpp )
 endif ()
 
+if (MANTICORE_THREAD_STACK_TLS_RESERVE)
+	# thread stacks of STACK_SIZE on top of the static TLS (threadutils.cpp): socket-mux's seastar backend
+	target_compile_definitions ( lmanticore PRIVATE MANTICORE_THREAD_STACK_TLS_RESERVE=1 )
+endif ()
+
 if (WITH_STEMMER)
 	target_link_libraries ( lmanticore PRIVATE stemmer::stemmer )
 endif ()
