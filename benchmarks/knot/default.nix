@@ -7,6 +7,9 @@ let
   version = "3.6.2";
   upstream = builtins.head (builtins.fromJSON (builtins.readFile ./upstream.json)).sources;
   defaultBuildType = build_type;
+  nativeDeps = [ pkgs.gnutls pkgs.liburcu pkgs.lmdb pkgs.libedit ];
+  # Upstream knotd (stock.nix).
+  stock = import ./stock.nix { inherit pkgs lib libs build_type version upstream nativeDeps; };
   backends = [ "linux" "ix" "mtcp" "tas" "caladan" "seastar" "vpp" "iip" "fstack" "demikernel" "gvisor" "ntcp" ];
   makeKnot =
     { backend ? "linux"
@@ -22,7 +25,6 @@ let
         "This Knot backend requires GCC";
       let
         stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
-        nativeDeps = [ pkgs.gnutls pkgs.liburcu pkgs.lmdb pkgs.libedit ];
         record = libs.buildType.follows {
           checked = !profiling;
           inherit build_type profiling;
@@ -188,6 +190,6 @@ let
   };
 in
 variants // {
-  inherit tests makeKnot;
+  inherit tests makeKnot stock;
   default = variants.linux;
 }
