@@ -1,0 +1,37 @@
+{
+  "sources": [
+    {
+      "dir": "upstream",
+      "url": "https://knot-dns.nic.cz/release/knot-3.6.2.tar.xz",
+      "rev": "a6dada04756a725625dfb118125c8af091bd2f12",
+      "fetch": "archive",
+      "hash": "sha256-3hKfpzFmfRKunMCdJor0rab2LYfnvhInuGNdrhutvoE=",
+      "exclude": [
+        "NEWS",
+        "**/*.md",
+        "**/*.rst",
+        "doc/conf.py",
+        "doc/logo.*",
+        "doc/ext/**",
+        "doc/man/**",
+        "doc/theme_*/**",
+        "distro/common/**",
+        "distro/config/**",
+        "distro/tests/**",
+        "distro/pkg/arch/**",
+        "distro/pkg/nix/**",
+        "distro/pkg/rpm/**",
+        "distro/pkg/deb*/*.*",
+        "distro/pkg/deb*/source/**",
+        "distro/pkg/deb*/tests/**",
+        "distro/pkg/deb*/changelog",
+        "distro/pkg/deb*/clean",
+        "distro/pkg/deb*/control",
+        "distro/pkg/deb*/not-installed",
+        "distro/pkg/deb*/prepare-environment",
+        "distro/pkg/deb*/rules",
+        "distro/pkg/deb*/watch"
+      ]
+    }
+  ]
+}

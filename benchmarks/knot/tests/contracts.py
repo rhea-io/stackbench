@@ -2,11 +2,9 @@
 """Structural checks for the network/engine boundary, in addition to C contracts."""
 import pathlib
 import re
-import subprocess
 import sys
 
 root = pathlib.Path(sys.argv[1])
-subprocess.run([sys.executable, str(root / "tests/check_source.py")], check=True)
 engine = (root / "port/engine.c").read_text()
 runtime = (root / "port/runtime.c").read_text()
 helper = engine[engine.index("__attribute__((noinline)) size_t kb_answer"):]

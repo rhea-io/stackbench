@@ -3,6 +3,9 @@
 
 let
   lib = pkgs.lib;
+  # The Knot DNS release vendored at upstream/ (upstream.json).
+  version = "3.6.2";
+  upstream = builtins.head (builtins.fromJSON (builtins.readFile ./upstream.json)).sources;
   defaultBuildType = build_type;
   backends = [ "linux" "ix" "mtcp" "tas" "caladan" "seastar" "vpp" "iip" "fstack" "demikernel" "gvisor" "ntcp" ];
   makeKnot =
@@ -31,9 +34,8 @@ let
         };
         core = stdenv.mkDerivation {
           pname = "knot-native-core";
-          version = "3.6.2";
+          inherit version;
           src = ./upstream;
-          patches = [ ./patches/query-begin-allocation.patch ];
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = nativeDeps;
           # (configure's own default is -g -O2)
@@ -41,7 +43,7 @@ let
             + lib.optionalString profiling " -g -fno-omit-frame-pointer -fno-optimize-sibling-calls";
           dontUpdateAutotoolsGnuConfigScripts = true;
           postPatch = ''
-            # Supply the source.json release date without creating the omitted NEWS.
+            # Supply the release date of NEWS, which upstream/ omits (upstream.json).
             substituteInPlace configure \
               --replace-fail 'release_date=$(' 'release_date=2026-10-21 # $('
           '';
@@ -112,17 +114,16 @@ let
           else if nativeDpdkInputs == [ ] then mux.custom_dpdk
           else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
         buildInfo = {
-          schema_version = 1;
-          inherit backend;
-          version = "3.6.2";
-          release_sha256 = (builtins.fromJSON (builtins.readFile ./source.json)).release.sha256;
+          schema_version = 2;
+          inherit backend version;
+          upstream_hash = upstream.hash;
           backendLibs = if backend == "linux" then null else toString mux.backendLibs;
           custom_dpdk = toString custom_dpdk;
         };
       in
       stdenv.mkDerivation {
         pname = "knot-${backend}";
-        version = "3.6.2";
+        inherit version;
         src = libs.sourceOf ./.;
         stackbenchBackend = backend;
         dontStrip = backend == "ix" || record.debug;
@@ -151,7 +152,6 @@ let
           "-DSANITIZER=${sanitizer}"
           "-DPROFILING=${if profiling then "ON" else "OFF"}"
         ];
-        preConfigure = ''python3 tests/check_source.py'';
         postBuild = lib.optionalString (!profiling) (libs.buildType.check { inherit record; });
         postInstall = ''
           mkdir -p $out/libexec/knot $out/share/licenses/knot $out/share/knot
