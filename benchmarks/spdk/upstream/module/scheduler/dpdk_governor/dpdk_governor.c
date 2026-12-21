@@ -11,7 +11,7 @@
 
 #include "spdk_internal/event.h"
 
-#include <rte_power.h>
+#include <rte_power_cpufreq.h>
 
 static uint32_t
 _get_core_curr_freq(uint32_t lcore_id)

@@ -541,6 +541,7 @@ app_copy_opts(struct spdk_app_opts *opts, struct spdk_app_opts *opts_user, size_
 	SET_FIELD(no_pci);
 	SET_FIELD(hugepage_single_segments);
 	SET_FIELD(unlink_hugepage);
+	SET_FIELD(external_dpdk_init);
 	SET_FIELD(hugedir);
 	SET_FIELD(print_level);
 	SET_FIELD(num_pci_addr);
