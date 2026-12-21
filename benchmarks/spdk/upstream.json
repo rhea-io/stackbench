@@ -1,0 +1,18 @@
+{
+  "sources": [
+    {
+      "dir": "upstream",
+      "url": "https://github.com/spdk/spdk",
+      "rev": "dfebd168c2f4201d5bdecb56bf08a1e47b559304",
+      "fetch": "git",
+      "hash": "sha256-fJ/ZyeopGPukX2NrxNSifB0vC6SkfFta1Iz5JLkf2VE="
+    },
+    {
+      "dir": "upstream/isa-l",
+      "url": "https://github.com/spdk/isa-l.git",
+      "rev": "2df39cf5f1b9ccaa2973f6ef273857e4dc46f0cf",
+      "fetch": "git",
+      "hash": "sha256-AAuSdDQfDW4QFRu0jHwCZ+ZCSjoVqlQiSW1OOFye1Rs="
+    }
+  ]
+}
