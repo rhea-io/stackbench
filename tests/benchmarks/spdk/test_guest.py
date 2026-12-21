@@ -860,6 +860,10 @@ class WindowsTest(unittest.TestCase):
         self.assertEqual(guest_module.socket_buffers("", "tas"),
                          dict(qpair=None, qpairs=0, sizes={}, receive_buffer_warnings=0,
                               sizes_are=guest_module.SIZES_UNCHECKED))
+        # stock's posix sock logs no sizes; SPDK's warning still counts
+        record = guest_module.socket_buffers(guest_module.RECEIVE_BUFFER_WARNING + " size=33344.\n", "linux", stock=True)
+        self.assertEqual((record["qpairs"], record["receive_buffer_warnings"], record["sizes_are"]),
+                         (0, 1, guest_module.SIZES_NOT_LOGGED))
 
     def test_ix_socket_buffers_are_its_report_beside_its_configurations(self):
         values = stack_native.parse_ix_cfg('recv_buffer=524288\nsend_buffer=524288\nmtu=1500\n')

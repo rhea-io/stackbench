@@ -131,6 +131,8 @@ SIZES_ARE = {"linux": "the kernel socket's sk_rcvbuf and sk_sndbuf (getsockopt a
              "ix": "IX's report, not its buffers: IX ignores SO_RCVBUF and SO_SNDBUF (stacks/ix sockets/sock.c:591-594) "
                    "and reads 1 MiB for either (sock.c:560-561); its buffers are ix.cfg's (effective)"}
 SIZES_UNCHECKED = "the stack's getsockopt after the request, not checked against its buffers"
+# Stock's: SPDK's posix sock logs no queue pair's sizes (the lines are utcp's), only the warning.
+SIZES_NOT_LOGGED = "none logged: stock's posix sock logs no sizes, only SPDK's warning of a refused SO_RCVBUF"
 # What CPU time means on SPDK's target (the measure results' `cpu_accounting`): its reactors poll, on every
 # stack.
 REACTORS_POLL = ("SPDK's reactors poll without pause (SPDK v23.05 lib/event/reactor.c reactor_run; the target "
@@ -488,8 +490,9 @@ def size_counts(lines):
     return counts
 
 
-def socket_buffers(text, stack, ix=None):
-    """What the target's log `text` on `stack` tells of its queue pairs' socket buffers, for case.json: the
+def socket_buffers(text, stack, ix=None, stock=False):
+    """What the target's log `text` on `stack` (`stock`: stock's nvmf_tgt) tells of its queue pairs' socket
+    buffers, for case.json: the
     first accepted queue pair's request and the sizes the stack took (`qpair`, None without one), every
     distinct (SO_RCVBUF, SO_SNDBUF) with its queue pairs, SPDK's warnings of a refused SO_RCVBUF and what
     those sizes are (`sizes_are`, SIZES_ARE). On IX (`ix`: native.ix, its parsed ix.cfg and effective TCP)
@@ -501,7 +504,7 @@ def socket_buffers(text, stack, ix=None):
     lines = buffer_lines(text)
     record = dict(qpair=lines[0] if lines else None, qpairs=len(lines), sizes=size_counts(lines),
                   receive_buffer_warnings=text.count(RECEIVE_BUFFER_WARNING),
-                  sizes_are=SIZES_ARE.get(stack, SIZES_UNCHECKED))
+                  sizes_are=SIZES_NOT_LOGGED if stock else SIZES_ARE.get(stack, SIZES_UNCHECKED))
     if (stack == "ix") != (ix is not None):
         raise ValueError(f"socket buffers on {stack} with{'out' if ix is None else ''} IX's configuration")
     if ix is None:
@@ -1212,7 +1215,8 @@ class Spdk(GuestPlugin):
         """The queue pairs' socket buffers (socket_buffers()) of every target the case ran into
         case.json and spdk.json; SPDK's warnings of a refused SO_RCVBUF are problems."""
         logs = ctx.spdk_stopped_logs + ([ctx.server.log] if ctx.server else [])
-        record = socket_buffers("".join(tail(log, 1 << 30) for log in logs), ctx.case["stack"], ctx.native.get("ix"))
+        record = socket_buffers("".join(tail(log, 1 << 30) for log in logs), ctx.case["stack"], ctx.native.get("ix"),
+                                ctx.config["stock"])
         ctx.spdk["socket_buffers"] = record
         ctx.case_fields(socket_buffers=record)
         warnings = record["receive_buffer_warnings"]
