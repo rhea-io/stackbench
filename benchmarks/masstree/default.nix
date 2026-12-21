@@ -4,6 +4,20 @@
 let
   defaultBuildType = build_type;
 
+  # mtd's allocator, of the build's stdenv and type, and its record.
+  # The stdenv by override: an attribute of overrideAttrs would only be an environment variable.
+  makeJemalloc = { stdenv, build_type }: (pkgs.jemalloc.override { inherit stdenv; }).overrideAttrs (old: {
+    preConfigure = (old.preConfigure or "") + ''
+      export CFLAGS="${libs.buildType.cflags build_type} -fno-omit-frame-pointer -fno-optimize-sibling-calls -fno-shrink-wrap"
+    '';
+    dontStrip = (jemallocRecordOf build_type).debug;
+    doCheck = false;
+  });
+  jemallocRecordOf = build_type: libs.buildType.follows {
+    inherit build_type;
+    source = "CFLAGS ${libs.buildType.cflags build_type} with frame pointers (benchmarks/masstree jemalloc)";
+  };
+
   makeMasstree =
     { profiling ? false
     , tracepoint ? false
@@ -24,23 +38,13 @@ let
         inherit build_type profiling;
         source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (benchmarks/masstree)";
       };
-      jemallocRecord = libs.buildType.follows {
-        inherit build_type;
-        source = "CFLAGS ${libs.buildType.cflags build_type} with frame pointers (benchmarks/masstree jemalloc)";
-      };
+      jemallocRecord = jemallocRecordOf build_type;
 
       selectedStdenv = libs.selectStdenv {
         inherit compiler profiling build_type sanitizer;
       };
 
-      # The stdenv by override: an attribute of overrideAttrs would only be an environment variable.
-      jemalloc' = (pkgs.jemalloc.override { stdenv = selectedStdenv; }).overrideAttrs (old: {
-        preConfigure = (old.preConfigure or "") + ''
-          export CFLAGS="${libs.buildType.cflags build_type} -fno-omit-frame-pointer -fno-optimize-sibling-calls -fno-shrink-wrap"
-        '';
-        dontStrip = jemallocRecord.debug;
-        doCheck = false;
-      });
+      jemalloc' = makeJemalloc { stdenv = selectedStdenv; inherit build_type; };
 
       socketMuxPkg = socket-mux.makeSocketMux ({
         inherit tracepoint latency_trace sanitizer build_type backend compiler profiling local_dev;
@@ -153,6 +157,14 @@ let
 in
 {
   inherit makeMasstree;
+  # Upstream mtd on kernel sockets (stock.nix): the linux variant's stdenv and allocator.
+  stock =
+    let stdenv = libs.selectStdenv { inherit build_type; }; in
+    import ./stock.nix {
+      inherit pkgs libs build_type stdenv;
+      jemalloc = makeJemalloc { inherit stdenv build_type; };
+      jemallocRecord = jemallocRecordOf build_type;
+    };
   default = makeMasstree { };
   ix = makeMasstree { backend = "ix"; };
   caladan = makeMasstree { backend = "caladan"; };
