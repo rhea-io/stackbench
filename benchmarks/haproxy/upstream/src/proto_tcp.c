@@ -303,17 +303,17 @@ int tcp_bind_socket(int fd, int flags, struct sockaddr_storage *local, struct so
 		}
 	}
 
-	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	net_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 	if (foreign_ok) {
 		if (is_inet_addr(&bind_addr)) {
-			ret = bind(fd, (struct sockaddr *)&bind_addr, get_addr_len(&bind_addr));
+			ret = net_bind(fd, (struct sockaddr *)&bind_addr, get_addr_len(&bind_addr));
 			if (ret < 0)
 				return 2;
 		}
 	}
 	else {
 		if (is_inet_addr(local)) {
-			ret = bind(fd, (struct sockaddr *)local, get_addr_len(local));
+			ret = net_bind(fd, (struct sockaddr *)local, get_addr_len(local));
 			if (ret < 0)
 				return 1;
 		}
@@ -403,21 +403,21 @@ int tcp_connect_server(struct connection *conn, int flags)
 
 	/* FD is OK, continue with protocol specific settings */
 	if (be->options & PR_O_TCP_SRV_KA) {
-		setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+		net_setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
 
 #ifdef TCP_KEEPCNT
 		if (be->srvtcpka_cnt)
-			setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &be->srvtcpka_cnt, sizeof(be->srvtcpka_cnt));
+			net_setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &be->srvtcpka_cnt, sizeof(be->srvtcpka_cnt));
 #endif
 
 #ifdef TCP_KEEPIDLE
 		if (be->srvtcpka_idle)
-			setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &be->srvtcpka_idle, sizeof(be->srvtcpka_idle));
+			net_setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &be->srvtcpka_idle, sizeof(be->srvtcpka_idle));
 #endif
 
 #ifdef TCP_KEEPINTVL
 		if (be->srvtcpka_intvl)
-			setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &be->srvtcpka_intvl, sizeof(be->srvtcpka_intvl));
+			net_setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &be->srvtcpka_intvl, sizeof(be->srvtcpka_intvl));
 #endif
 	}
 
@@ -451,7 +451,7 @@ int tcp_connect_server(struct connection *conn, int flags)
 #ifdef SO_BINDTODEVICE
 		/* Note: this might fail if not CAP_NET_RAW */
 		if (src->iface_name)
-			setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, src->iface_name, src->iface_len + 1);
+			net_setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, src->iface_name, src->iface_len + 1);
 #endif
 
 		if (src->sport_range) {
@@ -489,7 +489,7 @@ int tcp_connect_server(struct connection *conn, int flags)
 		else {
 #ifdef IP_BIND_ADDRESS_NO_PORT
 			static THREAD_LOCAL int bind_address_no_port = 1;
-			setsockopt(fd, IPPROTO_IP, IP_BIND_ADDRESS_NO_PORT, (const void *) &bind_address_no_port, sizeof(int));
+			net_setsockopt(fd, IPPROTO_IP, IP_BIND_ADDRESS_NO_PORT, (const void *) &bind_address_no_port, sizeof(int));
 #endif
 			ret = tcp_bind_socket(fd, flags, &src->source_addr, conn->src);
 			if (ret != 0)
@@ -499,7 +499,7 @@ int tcp_connect_server(struct connection *conn, int flags)
 		if (unlikely(ret != 0)) {
 			port_range_release_port(fdinfo[fd].port_range, fdinfo[fd].local_port);
 			fdinfo[fd].port_range = NULL;
-			close(fd);
+			net_close(fd);
 
 			if (ret == 1) {
 				ha_alert("Cannot bind to source address before connect() for backend %s. Aborting.\n",
@@ -528,33 +528,33 @@ int tcp_connect_server(struct connection *conn, int flags)
 	    ((flags & CONNECT_DELACK_SMART_CONNECT ||
 	      (flags & CONNECT_HAS_DATA) || conn->send_proxy_ofs) &&
 	     (be->options2 & PR_O2_SMARTCON)))
-                setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &zero, sizeof(zero));
+                net_setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &zero, sizeof(zero));
 #endif
 
 #ifdef TCP_USER_TIMEOUT
 	/* there is not much more we can do here when it fails, it's still minor */
 	if (srv && srv->tcp_ut)
-		setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &srv->tcp_ut, sizeof(srv->tcp_ut));
+		net_setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &srv->tcp_ut, sizeof(srv->tcp_ut));
 #endif
 
 	if (use_fastopen) {
 #if defined(TCP_FASTOPEN_CONNECT)
-                setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, &one, sizeof(one));
+                net_setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, &one, sizeof(one));
 #endif
 	}
 	if (global.tune.server_sndbuf)
-                setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &global.tune.server_sndbuf, sizeof(global.tune.server_sndbuf));
+                net_setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &global.tune.server_sndbuf, sizeof(global.tune.server_sndbuf));
 
 #if defined(TCP_NOTSENT_LOWAT)
 	if (global.tune.server_notsent_lowat)
-		setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &global.tune.server_notsent_lowat, sizeof(global.tune.server_notsent_lowat));
+		net_setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &global.tune.server_notsent_lowat, sizeof(global.tune.server_notsent_lowat));
 #endif
 
 	if (global.tune.server_rcvbuf)
-                setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &global.tune.server_rcvbuf, sizeof(global.tune.server_rcvbuf));
+                net_setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &global.tune.server_rcvbuf, sizeof(global.tune.server_rcvbuf));
 
 	addr = (conn->flags & CO_FL_SOCKS4) ? &srv->socks4_addr : conn->dst;
-	if (connect(fd, (const struct sockaddr *)addr, get_addr_len(addr)) == -1) {
+	if (net_connect(fd, (const struct sockaddr *)addr, get_addr_len(addr)) == -1) {
 		if (errno == EINPROGRESS || errno == EALREADY) {
 			/* common case, let's wait for connect status */
 			conn->flags |= CO_FL_WAIT_L4_CONN;
@@ -577,7 +577,7 @@ int tcp_connect_server(struct connection *conn, int flags)
 			qfprintf(stderr,"Connect() failed for backend %s: %s.\n", be->id, msg);
 			port_range_release_port(fdinfo[fd].port_range, fdinfo[fd].local_port);
 			fdinfo[fd].port_range = NULL;
-			close(fd);
+			net_close(fd);
 			send_log(be, LOG_ERR, "Connect() failed for backend %s: %s.\n", be->id, msg);
 			conn->flags |= CO_FL_ERROR;
 			return SF_ERR_RESOURCE;
@@ -585,7 +585,7 @@ int tcp_connect_server(struct connection *conn, int flags)
 			//qfprintf(stderr,"Connect(): ETIMEDOUT");
 			port_range_release_port(fdinfo[fd].port_range, fdinfo[fd].local_port);
 			fdinfo[fd].port_range = NULL;
-			close(fd);
+			net_close(fd);
 			conn->err_code = CO_ER_SOCK_ERR;
 			conn->flags |= CO_FL_ERROR;
 			return SF_ERR_SRVTO;
@@ -594,7 +594,7 @@ int tcp_connect_server(struct connection *conn, int flags)
 			//qfprintf(stderr,"Connect(): %d", errno);
 			port_range_release_port(fdinfo[fd].port_range, fdinfo[fd].local_port);
 			fdinfo[fd].port_range = NULL;
-			close(fd);
+			net_close(fd);
 			conn->err_code = CO_ER_SOCK_ERR;
 			conn->flags |= CO_FL_ERROR;
 			return SF_ERR_SRVCL;
@@ -661,23 +661,38 @@ int tcp_bind_listener(struct listener *listener, char *errmsg, int errlen)
 
 	fd = listener->rx.fd;
 
+#ifdef USE_SOCKET_MUX
+	/* A fresh engine socket on its owner: there are no inherited options
+	 * to restore, and non-default listener options are rejected at
+	 * configuration time.
+	 */
+	BUG_ON(listener->rx.bind_tgroup != tgid);
+	if (net_listen(fd, listener_backlog(listener)) == -1) {
+		err |= ERR_RETRYABLE | ERR_ALERT;
+		chunk_appendf(msg, "%scannot listen to socket: (%s)", msg->data ? ", " : "",
+			      strerror(errno));
+		goto tcp_close_return;
+	}
+	goto done;
+#endif
+
 	if (listener->bind_conf->options & BC_O_NOLINGER)
-		setsockopt(fd, SOL_SOCKET, SO_LINGER, &nolinger, sizeof(struct linger));
+		net_setsockopt(fd, SOL_SOCKET, SO_LINGER, &nolinger, sizeof(struct linger));
 	else {
 		struct linger tmplinger;
 		socklen_t len = sizeof(tmplinger);
-		if (getsockopt(fd, SOL_SOCKET, SO_LINGER, &tmplinger, &len) == 0 &&
+		if (net_getsockopt(fd, SOL_SOCKET, SO_LINGER, &tmplinger, &len) == 0 &&
 		    (tmplinger.l_onoff == 1 || tmplinger.l_linger == 0)) {
 			tmplinger.l_onoff = 0;
 			tmplinger.l_linger = 0;
-			setsockopt(fd, SOL_SOCKET, SO_LINGER, &tmplinger,
+			net_setsockopt(fd, SOL_SOCKET, SO_LINGER, &tmplinger,
 			    sizeof(tmplinger));
 		}
 	}
 
 #if defined(TCP_MAXSEG)
 	if (listener->bind_conf->maxseg > 0) {
-		if (setsockopt(fd, IPPROTO_TCP, TCP_MAXSEG,
+		if (net_setsockopt(fd, IPPROTO_TCP, TCP_MAXSEG,
 			       &listener->bind_conf->maxseg, sizeof(listener->bind_conf->maxseg)) == -1) {
 			chunk_appendf(msg, "%scannot set MSS to %d, (%s)", msg->data ? ", " : "", listener->bind_conf->maxseg,
 				      strerror(errno));
@@ -702,10 +717,10 @@ int tcp_bind_listener(struct listener *listener, char *errmsg, int errlen)
 				defaultmss = sock_inet6_tcp_maxseg_default;
 		}
 
-		getsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &tmpmaxseg, &len);
+		net_getsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &tmpmaxseg, &len);
 		if (defaultmss > 0 &&
 		    tmpmaxseg != defaultmss &&
-		    setsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &defaultmss, sizeof(defaultmss)) == -1) {
+		    net_setsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &defaultmss, sizeof(defaultmss)) == -1) {
 			chunk_appendf(msg, "%scannot set MSS to %d, (%s)", msg->data ? ", " : "", defaultmss,
 				      strerror(errno));
 			err |= ERR_WARN;
@@ -714,34 +729,34 @@ int tcp_bind_listener(struct listener *listener, char *errmsg, int errlen)
 #endif
 #if defined(TCP_USER_TIMEOUT)
 	if (listener->bind_conf->tcp_ut) {
-		if (setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT,
+		if (net_setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT,
 			       &listener->bind_conf->tcp_ut, sizeof(listener->bind_conf->tcp_ut)) == -1) {
 			chunk_appendf(msg, "%scannot set TCP User Timeout, (%s)", msg->data ? ", " : "",
 				      strerror(errno));
 			err |= ERR_WARN;
 		}
 	} else
-		setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &zero,
+		net_setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &zero,
 		    sizeof(zero));
 #endif
 #if defined(TCP_DEFER_ACCEPT)
 	if (listener->bind_conf->options & BC_O_DEF_ACCEPT) {
 		/* defer accept by up to one second */
 		int accept_delay = 1;
-		if (setsockopt(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &accept_delay, sizeof(accept_delay)) == -1) {
+		if (net_setsockopt(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &accept_delay, sizeof(accept_delay)) == -1) {
 			chunk_appendf(msg, "%scannot enable DEFER_ACCEPT, (%s)", msg->data ? ", " : "",
 				      strerror(errno));
 			err |= ERR_WARN;
 		}
 	} else
-		setsockopt(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &zero,
+		net_setsockopt(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &zero,
 		    sizeof(zero));
 #endif
 #if defined(TCP_FASTOPEN)
 	if (listener->bind_conf->options & BC_O_TCP_FO) {
 		/* TFO needs a queue length, let's use the configured backlog */
 		int qlen = listener_backlog(listener);
-		if (setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN, &qlen, sizeof(qlen)) == -1) {
+		if (net_setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN, &qlen, sizeof(qlen)) == -1) {
 			chunk_appendf(msg, "%scannot enable TCP_FASTOPEN, (%s)", msg->data ? ", " : "",
 				      strerror(errno));
 			err |= ERR_WARN;
@@ -753,9 +768,9 @@ int tcp_bind_listener(struct listener *listener, char *errmsg, int errlen)
 		/* Only disable fast open if it was enabled, we don't want
 		 * the kernel to create a fast open queue if there's none.
 		 */
-		if (getsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN, &qlen, &len) == 0 &&
+		if (net_getsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN, &qlen, &len) == 0 &&
 		    qlen != 0) {
-			if (setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN, &zero,
+			if (net_setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN, &zero,
 			    sizeof(zero)) == -1) {
 				chunk_appendf(msg, "%scannot disable TCP_FASTOPEN, (%s)", msg->data ? ", " : "",
 					      strerror(errno));
@@ -768,7 +783,7 @@ int tcp_bind_listener(struct listener *listener, char *errmsg, int errlen)
 	ready = sock_accepting_conn(&listener->rx) > 0;
 
 	if (!ready && /* only listen if not already done by external process */
-	    listen(fd, listener_backlog(listener)) == -1) {
+	    net_listen(fd, listener_backlog(listener)) == -1) {
 		err |= ERR_RETRYABLE | ERR_ALERT;
 		chunk_appendf(msg, "%scannot listen to socket: (%s)", msg->data ? ", " : "",
 			      strerror(errno));
@@ -781,7 +796,7 @@ int tcp_bind_listener(struct listener *listener, char *errmsg, int errlen)
 		struct accept_filter_arg accept;
 		memset(&accept, 0, sizeof(accept));
 		strlcpy2(accept.af_name, "dataready", sizeof(accept.af_name));
-		if (setsockopt(fd, SOL_SOCKET, SO_ACCEPTFILTER, &accept, sizeof(accept)) == -1) {
+		if (net_setsockopt(fd, SOL_SOCKET, SO_ACCEPTFILTER, &accept, sizeof(accept)) == -1) {
 			chunk_appendf(msg, "%scannot enable ACCEPT_FILTER, (%s)", msg->data ? ", " : "",
 				      strerror(errno));
 			err |= ERR_WARN;
@@ -790,9 +805,9 @@ int tcp_bind_listener(struct listener *listener, char *errmsg, int errlen)
 #endif
 #if defined(TCP_QUICKACK)
 	if (listener->bind_conf->options & BC_O_NOQUICKACK)
-		setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &zero, sizeof(zero));
+		net_setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &zero, sizeof(zero));
 	else
-		setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+		net_setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
 #endif
 
  done:
@@ -819,6 +834,11 @@ int tcp_bind_listener(struct listener *listener, char *errmsg, int errlen)
  */
 static void tcp_enable_listener(struct listener *l)
 {
+#ifdef USE_SOCKET_MUX
+	/* another owner relaxing this listener (e.g. global queue) */
+	if (listener_defer_to_owner(l))
+		return;
+#endif
 	fd_want_recv_safe(l->rx.fd);
 }
 
@@ -827,6 +847,10 @@ static void tcp_enable_listener(struct listener *l)
  */
 static void tcp_disable_listener(struct listener *l)
 {
+#ifdef USE_SOCKET_MUX
+	if (listener_defer_to_owner(l))
+		return;
+#endif
 	fd_stop_recv(l->rx.fd);
 }
 
@@ -846,7 +870,7 @@ static int tcp_suspend_receiver(struct receiver *rx)
 	if (rx->flags & RX_F_INHERITED)
 		goto done;
 
-	if (connect(rx->fd, &sa, sizeof(sa)) < 0)
+	if (net_connect(rx->fd, &sa, sizeof(sa)) < 0)
 		goto check_already_done;
  done:
 	fd_stop_recv(rx->fd);
@@ -879,7 +903,7 @@ static int tcp_resume_receiver(struct receiver *rx)
 	if (rx->fd < 0)
 		return 0;
 
-	if ((rx->flags & RX_F_INHERITED) || listen(rx->fd, listener_backlog(l)) == 0) {
+	if ((rx->flags & RX_F_INHERITED) || net_listen(rx->fd, listener_backlog(l)) == 0) {
 		fd_want_recv(l->rx.fd);
 		return 1;
 	}
@@ -900,7 +924,7 @@ static int tcp_get_info(struct connection *conn, long long int *info, int info_n
 	  syscal can fail. */
 	optlen = sizeof(tcp_info);
 	if ((conn->flags & CO_FL_FDLESS) ||
-	    getsockopt(conn->handle.fd, IPPROTO_TCP, TCP_INFO, &tcp_info, &optlen) == -1)
+	    net_getsockopt(conn->handle.fd, IPPROTO_TCP, TCP_INFO, &tcp_info, &optlen) == -1)
 		return 0;
 
 	switch (info_num) {

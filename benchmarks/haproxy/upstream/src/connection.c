@@ -1034,7 +1034,7 @@ int conn_recv_proxy(struct connection *conn, int flag)
 		goto not_ready;
 
 	while (1) {
-		ret = recv(conn->handle.fd, trash.area, trash.size, MSG_PEEK);
+		ret = net_recv(conn->handle.fd, trash.area, trash.size, MSG_PEEK);
 		if (ret < 0) {
 			if (errno == EINTR)
 				continue;
@@ -1356,7 +1356,7 @@ int conn_recv_proxy(struct connection *conn, int flag)
 	 * fail.
 	 */
 	while (1) {
-		ssize_t len2 = recv(conn->handle.fd, trash.area, trash.data, 0);
+		ssize_t len2 = net_recv(conn->handle.fd, trash.area, trash.data, 0);
 
 		if (len2 < 0 && errno == EINTR)
 			continue;
@@ -1528,7 +1528,7 @@ int conn_recv_netscaler_cip(struct connection *conn, int flag)
 		goto not_ready;
 
 	while (1) {
-		ret = recv(conn->handle.fd, trash.area, trash.size, MSG_PEEK);
+		ret = net_recv(conn->handle.fd, trash.area, trash.size, MSG_PEEK);
 		if (ret < 0) {
 			if (errno == EINTR)
 				continue;
@@ -1663,7 +1663,7 @@ int conn_recv_netscaler_cip(struct connection *conn, int flag)
 	 * result, we fail.
 	 */
 	while (1) {
-		int len2 = recv(conn->handle.fd, trash.area, trash.data, 0);
+		int len2 = net_recv(conn->handle.fd, trash.area, trash.data, 0);
 		if (len2 < 0 && errno == EINTR)
 			continue;
 		if (len2 != trash.data)
@@ -1799,7 +1799,7 @@ int conn_recv_socks4_proxy_response(struct connection *conn)
 		/* SOCKS4 Proxy will response with 8 bytes, 0x00 | 0x5A | 0x00 0x00 | 0x00 0x00 0x00 0x00
 		 * Try to peek into it, before all 8 bytes ready.
 		 */
-		ret = recv(conn->handle.fd, line, SOCKS4_HS_RSP_LEN, MSG_PEEK);
+		ret = net_recv(conn->handle.fd, line, SOCKS4_HS_RSP_LEN, MSG_PEEK);
 
 		if (ret == 0) {
 			/* the socket has been closed or shutdown for send */
@@ -1872,7 +1872,7 @@ int conn_recv_socks4_proxy_response(struct connection *conn)
 
 	/* remove the 8 bytes response from the stream */
 	while (1) {
-		ret = recv(conn->handle.fd, line, SOCKS4_HS_RSP_LEN, 0);
+		ret = net_recv(conn->handle.fd, line, SOCKS4_HS_RSP_LEN, 0);
 		if (ret < 0 && errno == EINTR) {
 			continue;
 		}

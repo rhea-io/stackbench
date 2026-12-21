@@ -28,6 +28,7 @@
 #include <haproxy/api.h>
 #include <haproxy/connection-t.h>
 #include <haproxy/listener-t.h>
+#include <haproxy/net_mux.h>
 #include <haproxy/sock-t.h>
 
 int sock_create_server_socket(struct connection *conn, struct proxy *be, int *stream_err);
@@ -56,15 +57,15 @@ static inline void sock_set_tos(int fd, struct sockaddr_storage *addr, int tos)
 {
 #ifdef IP_TOS
 	if (addr->ss_family == AF_INET)
-		setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+		net_setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
 #endif
 #ifdef IPV6_TCLASS
 	if (addr->ss_family == AF_INET6) {
 		if (IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)addr)->sin6_addr))
 			/* v4-mapped addresses need IP_TOS */
-			setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+			net_setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
 		else
-			setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &tos, sizeof(tos));
+			net_setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &tos, sizeof(tos));
 	}
 #endif
 }
@@ -74,13 +75,13 @@ static inline void sock_set_mark(int fd, sa_family_t sock_family, int mark)
 {
 	if ((sock_family == AF_INET) || (sock_family == AF_INET6)) {
 #if defined(SO_MARK)
-		setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark));
+		net_setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark));
 /* FreeBSD */
 #elif defined(SO_USER_COOKIE)
-		setsockopt(fd, SOL_SOCKET, SO_USER_COOKIE, &mark, sizeof(mark));
+		net_setsockopt(fd, SOL_SOCKET, SO_USER_COOKIE, &mark, sizeof(mark));
 /* OpenBSD */
 #elif defined(SO_RTABLE)
-		setsockopt(fd, SOL_SOCKET, SO_RTABLE, &mark, sizeof(mark));
+		net_setsockopt(fd, SOL_SOCKET, SO_RTABLE, &mark, sizeof(mark));
 #endif
 	}
 }

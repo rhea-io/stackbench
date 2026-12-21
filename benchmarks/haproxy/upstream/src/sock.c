@@ -30,6 +30,7 @@
 #include <haproxy/listener.h>
 #include <haproxy/log.h>
 #include <haproxy/namespace.h>
+#include <haproxy/net_mux.h>
 #include <haproxy/protocol.h>
 #include <haproxy/proto_sockpair.h>
 #include <haproxy/sock.h>
@@ -75,6 +76,13 @@ struct connection *sock_accept_conn(struct listener *l, int *status)
 	if (!sockaddr_alloc(&addr, NULL, 0))
 		goto fail_addr;
 
+#ifdef USE_SOCKET_MUX
+	/* only the listener's owner accepts on it */
+	BUG_ON(l->rx.bind_tgroup != tgid);
+	laddr = sizeof(*conn->src);
+	cfd = net_accept(l->rx.fd, (struct sockaddr*)addr, &laddr);
+	goto accepted;
+#endif
 	/* accept() will mark all accepted FDs O_NONBLOCK and the ones accepted
 	 * in the master process as FD_CLOEXEC. It's not done for workers
 	 * because 1) workers are not supposed to execute anything so there's
@@ -102,13 +110,25 @@ struct connection *sock_accept_conn(struct listener *l, int *status)
 		}
 	}
 
+#ifdef USE_SOCKET_MUX
+ accepted:
+#endif
 	if (likely(cfd != -1)) {
+#ifdef USE_SOCKET_MUX
+		if (unlikely(!fd_owned(cfd))) {
+			send_log(p, LOG_EMERG,
+				 "Proxy %s: the network engine returned descriptor %d, outside of this owner's table (descriptors %d to %d). Connection rejected.\n",
+				 p->id, cfd, fd_tab_base, fd_tab_base + (fd_tab_size - 1));
+			goto fail_conn;
+		}
+#else
 		if (unlikely(cfd >= global.maxsock)) {
 			send_log(p, LOG_EMERG,
 				 "Proxy %s reached the configured maximum connection limit. Please check the global 'maxconn' value.\n",
 				 p->id);
 			goto fail_conn;
 		}
+#endif
 
 		if (unlikely(port_is_restricted(addr, HA_PROTO_TCP)))
 			goto fail_conn;
@@ -193,7 +213,7 @@ struct connection *sock_accept_conn(struct listener *l, int *status)
 	sockaddr_free(&addr);
 	/* The accept call already succeeded by the time we try to allocate the connection,
 	 * we need to close it in case of failure. */
-	close(cfd);
+	net_close(cfd);
  fail_addr:
 	ret = CO_AC_PAUSE;
 	goto done;
@@ -281,7 +301,13 @@ int sock_create_server_socket(struct connection *conn, struct proxy *be, int *st
 #endif
 	proto = protocol_lookup(conn->dst->ss_family, PROTO_TYPE_STREAM, conn->ctrl->sock_prot == IPPROTO_MPTCP);
 	BUG_ON(!proto);
+#ifdef USE_SOCKET_MUX
+	/* network namespaces are rejected at configuration time */
+	(void)ns;
+	sock_fd = net_socket(proto->fam->sock_domain, SOCK_STREAM, proto->sock_prot);
+#else
 	sock_fd = my_socketat(ns, proto->fam->sock_domain, SOCK_STREAM, proto->sock_prot);
+#endif
 
 	/* at first, handle common to all proto families system limits and permission related errors */
 	if (sock_fd == -1) {
@@ -291,13 +317,19 @@ int sock_create_server_socket(struct connection *conn, struct proxy *be, int *st
 	}
 
 	/* now perform some runtime condition checks */
+#ifdef USE_SOCKET_MUX
+	if (!fd_owned(sock_fd)) {
+		ha_alert("socket(): the network engine returned descriptor %d, outside of this owner's table (descriptors %d to %d). Giving up.\n", sock_fd, fd_tab_base, fd_tab_base + (fd_tab_size - 1));
+		send_log(be, LOG_EMERG, "socket(): the network engine returned descriptor %d, outside of this owner's table (descriptors %d to %d). Giving up.\n", sock_fd, fd_tab_base, fd_tab_base + (fd_tab_size - 1));
+#else
 	if (sock_fd >= global.maxsock) {
 		/* do not log anything there, it's a normal condition when this option
 		 * is used to serialize connections to a server !
 		 */
 		ha_alert("socket(): not enough free sockets. Raise -n argument. Giving up.\n");
 		send_log(be, LOG_EMERG, "socket(): not enough free sockets. Raise -n argument. Giving up.\n");
-		close(sock_fd);
+#endif
+		net_close(sock_fd);
 		conn->err_code = CO_ER_CONF_FDLIM;
 		conn->flags |= CO_FL_ERROR;
 		*stream_err = SF_ERR_PRXCOND; /* it is a configuration limit */
@@ -305,12 +337,20 @@ int sock_create_server_socket(struct connection *conn, struct proxy *be, int *st
 		return -1;
 	}
 
+#ifdef USE_SOCKET_MUX
+	/* engines without TCP_NODELAY report ENOPROTOOPT, which is not fatal */
+	if (net_set_nonblock(sock_fd) == -1 ||
+		((conn->ctrl->sock_prot == IPPROTO_TCP || conn->ctrl->sock_prot == IPPROTO_MPTCP) &&
+		 (net_setsockopt(sock_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == -1) &&
+		 errno != ENOPROTOOPT)) {
+#else
 	if (fd_set_nonblock(sock_fd) == -1 ||
 		((conn->ctrl->sock_prot == IPPROTO_TCP || conn->ctrl->sock_prot == IPPROTO_MPTCP) &&
 		 (setsockopt(sock_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == -1))) {
+#endif
 		qfprintf(stderr,"Cannot set client socket to non blocking mode.\n");
 		send_log(be, LOG_EMERG, "Cannot set client socket to non blocking mode.\n");
-		close(sock_fd);
+		net_close(sock_fd);
 		conn->err_code = CO_ER_SOCK_ERR;
 		conn->flags |= CO_FL_ERROR;
 		*stream_err = SF_ERR_INTERNAL;
@@ -318,16 +358,21 @@ int sock_create_server_socket(struct connection *conn, struct proxy *be, int *st
 		return -1;
 	}
 
+#ifndef USE_SOCKET_MUX
+	/* socket-mux builds have no master process and never exec: there is
+	 * no libc fcntl() on an engine descriptor.
+	 */
 	if (master == 1 && fd_set_cloexec(sock_fd) == -1) {
 		ha_alert("Cannot set CLOEXEC on client socket.\n");
 		send_log(be, LOG_EMERG, "Cannot set CLOEXEC on client socket.\n");
-		close(sock_fd);
+		net_close(sock_fd);
 		conn->err_code = CO_ER_SOCK_ERR;
 		conn->flags |= CO_FL_ERROR;
 		*stream_err = SF_ERR_INTERNAL;
 
 		return -1;
 	}
+#endif
 
 	if (conn->flags & CO_FL_OPT_MARK)
 		sock_set_mark(sock_fd, conn->ctrl->fam->sock_family, conn->mark);
@@ -341,6 +386,9 @@ int sock_create_server_socket(struct connection *conn, struct proxy *be, int *st
 /* Enables receiving on receiver <rx> once already bound. */
 void sock_enable(struct receiver *rx)
 {
+#ifdef USE_SOCKET_MUX
+	BUG_ON((rx->flags & RX_F_BOUND) && rx->bind_tgroup != tgid);
+#endif
         if (rx->flags & RX_F_BOUND)
 		fd_want_recv_safe(rx->fd);
 }
@@ -348,6 +396,9 @@ void sock_enable(struct receiver *rx)
 /* Disables receiving on receiver <rx> once already bound. */
 void sock_disable(struct receiver *rx)
 {
+#ifdef USE_SOCKET_MUX
+	BUG_ON((rx->flags & RX_F_BOUND) && rx->bind_tgroup != tgid);
+#endif
         if (rx->flags & RX_F_BOUND)
 		fd_stop_recv(rx->fd);
 }
@@ -379,6 +430,10 @@ void sock_unbind(struct receiver *rx)
 	    rx->flags & RX_F_INHERITED)
 		return;
 
+#ifdef USE_SOCKET_MUX
+	/* only the listener's owner may close its descriptor */
+	BUG_ON(rx->fd != -1 && rx->bind_tgroup != tgid);
+#endif
 	rx->flags &= ~RX_F_BOUND;
 	if (rx->fd != -1)
 		fd_delete(rx->fd);
@@ -418,9 +473,9 @@ int sock_get_src(int fd, struct sockaddr *sa, socklen_t salen, int dir)
 	int ret;
 
 	if (dir)
-		ret = getsockname(fd, sa, &salen);
+		ret = net_getsockname(fd, sa, &salen);
 	else
-		ret = getpeername(fd, sa, &salen);
+		ret = net_getpeername(fd, sa, &salen);
 
 	if (ret)
 		return ret;
@@ -441,9 +496,9 @@ int sock_get_dst(int fd, struct sockaddr *sa, socklen_t salen, int dir)
 	int ret;
 
 	if (dir)
-		ret = getpeername(fd, sa, &salen);
+		ret = net_getpeername(fd, sa, &salen);
 	else
-		ret = getsockname(fd, sa, &salen);
+		ret = net_getsockname(fd, sa, &salen);
 
 	if (ret)
 		return ret;
@@ -857,7 +912,7 @@ int sock_accepting_conn(const struct receiver *rx)
 	int opt_val = 0;
 	socklen_t opt_len = sizeof(opt_val);
 
-	if (getsockopt(rx->fd, SOL_SOCKET, SO_ACCEPTCONN, &opt_val, &opt_len) == -1)
+	if (net_getsockopt(rx->fd, SOL_SOCKET, SO_ACCEPTCONN, &opt_val, &opt_len) == -1)
 		return -1;
 
 	return opt_val;
@@ -896,6 +951,10 @@ void sock_conn_ctrl_init(struct connection *conn)
 void sock_conn_ctrl_close(struct connection *conn)
 {
 	BUG_ON(conn->flags & CO_FL_FDLESS);
+#ifdef USE_SOCKET_MUX
+	/* the connection's descriptor is in its owner's table only */
+	BUG_ON_HOT(fdtab[conn->handle.fd].owner != conn);
+#endif
 	fd_delete(conn->handle.fd);
 	conn->handle.fd = DEAD_FD_MAGIC;
 }
@@ -938,6 +997,7 @@ int sock_conn_check(struct connection *conn)
 	 * SO_ERROR would clear the error after reporting it!
 	 */
 	if (cur_poller.flags & HAP_POLL_F_ERRHUP) {
+#ifndef USE_SOCKET_MUX
 		/* modern poller, able to report ERR/HUP */
 		if ((fdtab[fd].state & (FD_POLL_IN|FD_POLL_ERR|FD_POLL_HUP)) == FD_POLL_IN)
 			goto done;
@@ -945,6 +1005,11 @@ int sock_conn_check(struct connection *conn)
 			goto done;
 		if (!(fdtab[fd].state & (FD_POLL_ERR|FD_POLL_HUP)))
 			goto wait;
+#else
+		/* the engines disagree on the events reporting a completed
+		 * connection: only SO_ERROR decides, below.
+		 */
+#endif
 
 		/* Removing HUP if there is no ERR reported.
 		 *
@@ -980,6 +1045,21 @@ int sock_conn_check(struct connection *conn)
 	 *  - connecting (EALREADY, EINPROGRESS)
 	 *  - connected (EISCONN, 0)
 	 */
+#ifdef USE_SOCKET_MUX
+	/* Never connect() again: engines disagree on what a second call does.
+	 * SO_ERROR tells pending (EINPROGRESS), failed or connected (0, as an
+	 * event was reported).
+	 */
+	(void)addr;
+	errno = net_connect_status(fd);
+	if (errno == EALREADY || errno == EINPROGRESS)
+		goto wait;
+
+	if (errno && errno != EISCONN) {
+		conn_report_term_evt(conn, tevt_loc_fd, fd_tevt_type_connect_err);
+		goto out_error;
+	}
+#else
 	addr = conn->dst;
 	if ((conn->flags & CO_FL_SOCKS4) && obj_type(conn->target) == OBJ_TYPE_SERVER)
 		addr = &objt_server(conn->target)->socks4_addr;
@@ -993,6 +1073,7 @@ int sock_conn_check(struct connection *conn)
 			goto out_error;
 		}
 	}
+#endif
 
  done:
 	/* The FD is ready now, we'll mark the connection as complete and
@@ -1136,6 +1217,9 @@ int sock_drain(struct connection *conn)
 	int len;
 
 	BUG_ON(conn->flags & CO_FL_FDLESS);
+#ifdef USE_SOCKET_MUX
+	BUG_ON_HOT(fdtab[fd].owner != conn);
+#endif
 
 	if (fdtab[fd].state & (FD_POLL_ERR|FD_POLL_HUP))
 		goto shut;
@@ -1146,11 +1230,18 @@ int sock_drain(struct connection *conn)
 	/* no drain function defined, use the generic one */
 
 	while (turns) {
+#ifdef USE_SOCKET_MUX
+		/* engines only accept MSG_DONTWAIT (and MSG_PEEK) here: any
+		 * other flag would make the drain report a dead connection.
+		 */
+		len = net_recv(fd, trash.area, trash.size, MSG_DONTWAIT);
+#else
 #ifdef MSG_TRUNC_CLEARS_INPUT
 		len = recv(fd, NULL, INT_MAX, MSG_DONTWAIT | MSG_NOSIGNAL | MSG_TRUNC);
 		if (len == -1 && errno == EFAULT)
 #endif
 			len = recv(fd, trash.area, trash.size, MSG_DONTWAIT | MSG_NOSIGNAL);
+#endif
 
 		if (len == 0)
 			goto shut;

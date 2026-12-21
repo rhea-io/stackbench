@@ -253,8 +253,11 @@ static inline void conn_sock_shutw(struct connection *c, int clean)
 		 * if the shutr was already received.
 		 */
 		BUG_ON(c->flags & CO_FL_FDLESS);
+#ifdef USE_SOCKET_MUX
+		BUG_ON_HOT(fdtab[c->handle.fd].owner != c);
+#endif
 		if (!(c->flags & CO_FL_SOCK_RD_SH) && clean)
-			shutdown(c->handle.fd, SHUT_WR);
+			net_shutdown(c->handle.fd, SHUT_WR);
 	}
 	conn_report_term_evt(c, tevt_loc_fd, fd_tevt_type_shutw);
 }
@@ -459,7 +462,7 @@ static inline void conn_set_quickack(const struct connection *conn, int value)
 		return;
 
 #ifdef TCP_QUICKACK
-	setsockopt(conn->handle.fd, IPPROTO_TCP, TCP_QUICKACK, &value, sizeof(value));
+	net_setsockopt(conn->handle.fd, IPPROTO_TCP, TCP_QUICKACK, &value, sizeof(value));
 #endif
 }
 

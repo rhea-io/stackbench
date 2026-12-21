@@ -47,6 +47,7 @@
 #include <haproxy/list.h>
 #include <haproxy/log.h>
 #include <haproxy/mailers.h>
+#include <haproxy/net_mux.h>
 #include <haproxy/port_range.h>
 #include <haproxy/proto_tcp.h>
 #include <haproxy/protocol.h>
@@ -775,7 +776,7 @@ static int retrieve_errno_from_socket(struct connection *conn)
 
 	BUG_ON(conn->flags & CO_FL_FDLESS);
 
-	if (getsockopt(conn->handle.fd, SOL_SOCKET, SO_ERROR, &skerr, &lskerr) == 0)
+	if (net_getsockopt(conn->handle.fd, SOL_SOCKET, SO_ERROR, &skerr, &lskerr) == 0)
 		errno = skerr;
 
 	errno = unclean_errno(errno);

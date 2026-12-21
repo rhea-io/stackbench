@@ -248,6 +248,9 @@ static size_t raw_sock_to_buf(struct connection *conn, void *xprt_ctx, struct bu
 	if (!fd_recv_ready(conn->handle.fd))
 		return 0;
 
+#ifdef USE_SOCKET_MUX
+	BUG_ON_HOT(fdtab[conn->handle.fd].owner != conn);
+#endif
 	conn->flags &= ~CO_FL_WAIT_ROOM;
 	errno = 0;
 
@@ -280,7 +283,7 @@ static size_t raw_sock_to_buf(struct connection *conn, void *xprt_ctx, struct bu
 		if (try > count)
 			try = count;
 
-		ret = recv(conn->handle.fd, b_tail(buf), try, 0);
+		ret = net_recv(conn->handle.fd, b_tail(buf), try, 0);
 
 		if (ret > 0) {
 			b_add(buf, ret);
@@ -381,6 +384,9 @@ static size_t raw_sock_from_buf(struct connection *conn, void *xprt_ctx, const s
 	if (!fd_send_ready(conn->handle.fd))
 		return 0;
 
+#ifdef USE_SOCKET_MUX
+	BUG_ON_HOT(fdtab[conn->handle.fd].owner != conn);
+#endif
 	if (unlikely(fdtab[conn->handle.fd].state & FD_POLL_ERR)) {
 		/* an error was reported on the FD, we can't send anymore */
 		conn_report_term_evt(conn, tevt_loc_fd, fd_tevt_type_poll_err);
@@ -413,7 +419,7 @@ static size_t raw_sock_from_buf(struct connection *conn, void *xprt_ctx, const s
 		if (try < count || flags & CO_SFL_MSG_MORE)
 			send_flag |= MSG_MORE;
 
-		ret = send(conn->handle.fd, b_peek(buf, done), try, send_flag);
+		ret = net_send(conn->handle.fd, b_peek(buf, done), try, send_flag);
 
 		if (ret > 0) {
 			count -= ret;

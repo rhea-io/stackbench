@@ -26,6 +26,7 @@
 #include <haproxy/fd.h>
 #include <haproxy/global.h>
 #include <haproxy/namespace.h>
+#include <haproxy/net_mux.h>
 #include <haproxy/receiver-t.h>
 #include <haproxy/sock.h>
 #include <haproxy/sock_inet.h>
@@ -152,14 +153,14 @@ void sock_inet_set_port(struct sockaddr_storage *addr, int port)
 int sock_inet_get_dst(int fd, struct sockaddr *sa, socklen_t salen, int dir)
 {
 	if (dir)
-		return getpeername(fd, sa, &salen);
+		return net_getpeername(fd, sa, &salen);
 	else {
-		int ret = getsockname(fd, sa, &salen);
+		int ret = net_getsockname(fd, sa, &salen);
 
 		if (ret < 0)
 			return ret;
 
-#if defined(USE_TPROXY) && defined(SO_ORIGINAL_DST)
+#if defined(USE_TPROXY) && defined(SO_ORIGINAL_DST) && !defined(USE_SOCKET_MUX)
 		/* For TPROXY and Netfilter's NAT, we can retrieve the original
 		 * IPv4 address before DNAT/REDIRECT. We must not do that with
 		 * other families because v6-mapped IPv4 addresses are still
@@ -240,16 +241,16 @@ int sock_inet4_make_foreign(int fd)
 {
 	return
 #if defined(IP_TRANSPARENT)
-		setsockopt(fd, IPPROTO_IP, IP_TRANSPARENT, &one, sizeof(one)) == 0 ||
+		net_setsockopt(fd, IPPROTO_IP, IP_TRANSPARENT, &one, sizeof(one)) == 0 ||
 #endif
 #if defined(IP_FREEBIND)
-		setsockopt(fd, IPPROTO_IP, IP_FREEBIND, &one, sizeof(one)) == 0 ||
+		net_setsockopt(fd, IPPROTO_IP, IP_FREEBIND, &one, sizeof(one)) == 0 ||
 #endif
 #if defined(IP_BINDANY)
-		setsockopt(fd, IPPROTO_IP, IP_BINDANY, &one, sizeof(one)) == 0 ||
+		net_setsockopt(fd, IPPROTO_IP, IP_BINDANY, &one, sizeof(one)) == 0 ||
 #endif
 #if defined(SO_BINDANY)
-		setsockopt(fd, SOL_SOCKET, SO_BINDANY, &one, sizeof(one)) == 0 ||
+		net_setsockopt(fd, SOL_SOCKET, SO_BINDANY, &one, sizeof(one)) == 0 ||
 #endif
 		0;
 }
@@ -263,16 +264,16 @@ int sock_inet6_make_foreign(int fd)
 {
 	return
 #if defined(IPV6_TRANSPARENT)
-		setsockopt(fd, IPPROTO_IPV6, IPV6_TRANSPARENT, &one, sizeof(one)) == 0 ||
+		net_setsockopt(fd, IPPROTO_IPV6, IPV6_TRANSPARENT, &one, sizeof(one)) == 0 ||
 #endif
 #if defined(IP_FREEBIND)
-		setsockopt(fd, IPPROTO_IP, IP_FREEBIND, &one, sizeof(one)) == 0 ||
+		net_setsockopt(fd, IPPROTO_IP, IP_FREEBIND, &one, sizeof(one)) == 0 ||
 #endif
 #if defined(IPV6_BINDANY)
-		setsockopt(fd, IPPROTO_IPV6, IPV6_BINDANY, &one, sizeof(one)) == 0 ||
+		net_setsockopt(fd, IPPROTO_IPV6, IPV6_BINDANY, &one, sizeof(one)) == 0 ||
 #endif
 #if defined(SO_BINDANY)
-		setsockopt(fd, SOL_SOCKET, SO_BINDANY, &one, sizeof(one)) == 0 ||
+		net_setsockopt(fd, SOL_SOCKET, SO_BINDANY, &one, sizeof(one)) == 0 ||
 #endif
 		0;
 }
@@ -337,10 +338,24 @@ int sock_inet_bind_receiver(struct receiver *rx, char **errmsg)
 	 */
 	fd = rx->fd;
 	ext = (fd >= 0);
+#ifdef USE_SOCKET_MUX
+	/* inherited, shared and transferred receivers are rejected at
+	 * configuration time: an owner only binds fresh engine sockets and
+	 * never dup()s one.
+	 */
+	BUG_ON(ext);
+#endif
 
 	if (!ext) {
+#ifdef USE_SOCKET_MUX
+		/* runs on the listener's owner; namespaces are rejected */
+		BUG_ON(rx->bind_tgroup != tgid);
+		fd = net_socket(rx->proto->fam->sock_domain,
+		                rx->proto->sock_type, rx->proto->sock_prot);
+#else
 		fd = my_socketat(rx->settings->netns, rx->proto->fam->sock_domain,
 		                 rx->proto->sock_type, rx->proto->sock_prot);
+#endif
 		if (fd == -1) {
 			err |= ERR_RETRYABLE | ERR_ALERT;
 			memprintf(errmsg, "cannot create receiving socket (%s)", strerror(errno));
@@ -348,7 +363,7 @@ int sock_inet_bind_receiver(struct receiver *rx, char **errmsg)
 		}
 	}
 
-	if (ext && fd < global.maxsock && fdtab[fd].owner) {
+	if (ext && fd_owned(fd) && fdtab[fd].owner) {
 		/* This FD was already bound so this means that it was already
 		 * known and registered before parsing, hence it's an inherited
 		 * FD. The only reason why it's already known here is that it
@@ -366,6 +381,27 @@ int sock_inet_bind_receiver(struct receiver *rx, char **errmsg)
 		}
 	}
 
+#ifdef USE_SOCKET_MUX
+	if (!fd_owned(fd)) {
+		err |= ERR_FATAL | ERR_ABORT | ERR_ALERT;
+		memprintf(errmsg, "the network engine returned descriptor %d, outside of this owner's table (descriptors %d to %d)", fd, fd_tab_base, fd_tab_base + (fd_tab_size - 1));
+		goto bind_close_return;
+	}
+
+	if (net_set_nonblock(fd) == -1) {
+		err |= ERR_FATAL | ERR_ALERT;
+		memprintf(errmsg, "cannot make socket non-blocking");
+		goto bind_close_return;
+	}
+
+	if (!ext && net_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == -1) {
+		/* several engines lack SO_REUSEADDR: report it but still
+		 * listen (an alert would skip the listen() call).
+		 */
+		memprintf(errmsg, "cannot do so_reuseaddr");
+		err |= ERR_WARN;
+	}
+#else
 	if (fd >= global.maxsock) {
 		err |= ERR_FATAL | ERR_ABORT | ERR_ALERT;
 		memprintf(errmsg, "not enough free sockets (raise '-n' parameter)");
@@ -383,13 +419,14 @@ int sock_inet_bind_receiver(struct receiver *rx, char **errmsg)
 		memprintf(errmsg, "cannot do so_reuseaddr");
 		err |= ERR_ALERT;
 	}
+#endif
 
 #ifdef SO_REUSEPORT
 	/* OpenBSD and Linux 3.9 support this. As it's present in old libc versions of
 	 * Linux, it might return an error that we will silently ignore.
 	 */
 	if (!ext && (rx->proto->flags & PROTO_F_REUSEPORT_SUPPORTED))
-		setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+		net_setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
 #endif
 
 #ifdef SO_REUSEPORT_LB
@@ -397,7 +434,7 @@ int sock_inet_bind_receiver(struct receiver *rx, char **errmsg)
 	 * This is limited to 256 listeners per group however.
 	 */
 	if (!ext && (rx->proto->flags & PROTO_F_REUSEPORT_SUPPORTED))
-		setsockopt(fd, SOL_SOCKET, SO_REUSEPORT_LB, &one, sizeof(one));
+		net_setsockopt(fd, SOL_SOCKET, SO_REUSEPORT_LB, &one, sizeof(one));
 #endif
 
 	if (!ext && (rx->settings->options & RX_O_FOREIGN)) {
@@ -420,7 +457,7 @@ int sock_inet_bind_receiver(struct receiver *rx, char **errmsg)
 #ifdef SO_BINDTODEVICE
 	/* Note: this might fail if not CAP_NET_RAW */
 	if (!ext && rx->settings->interface) {
-		if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE,
+		if (net_setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE,
 		               rx->settings->interface,
 		               strlen(rx->settings->interface) + 1) == -1) {
 			memprintf(errmsg, "cannot bind receiver to device '%s' (%s)", rx->settings->interface, strerror(errno));
@@ -437,13 +474,13 @@ int sock_inet_bind_receiver(struct receiver *rx, char **errmsg)
 		 */
 		if ((rx->settings->options & RX_O_V6ONLY) ||
 		    (sock_inet6_v6only_default && !(rx->settings->options & RX_O_V4V6)))
-			setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+			net_setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
 		else
-			setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+			net_setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
 	}
 #endif
 
-	if (!ext && bind(fd, (struct sockaddr *)&addr_inet, rx->proto->fam->sock_addrlen) == -1) {
+	if (!ext && net_bind(fd, (struct sockaddr *)&addr_inet, rx->proto->fam->sock_addrlen) == -1) {
 		err |= ERR_RETRYABLE | ERR_ALERT;
 		memprintf(errmsg, "cannot bind socket (%s)", strerror(errno));
 		goto bind_close_return;
@@ -469,7 +506,7 @@ int sock_inet_bind_receiver(struct receiver *rx, char **errmsg)
 	return err;
 
  bind_close_return:
-	close(fd);
+	net_close(fd);
 	goto bind_return;
 }
 
