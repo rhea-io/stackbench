@@ -138,12 +138,18 @@ let
   makeSocketMuxHaproxy = { backend, compiler, define ? "", pname ? "haproxy-socket-mux-${backend}" }:
     let
       stdenv = libs.selectStdenv { inherit compiler build_type; };
-      mux = socket-mux.makeSocketMux {
+      mux = socket-mux.makeSocketMux ({
         inherit backend compiler build_type;
         # as Knot: Seastar's allocator stays private to Seastar and its
         # adapter, HAProxy keeps the C library's
         seastarPrivateAllocator = backend == "seastar";
-      };
+      } // lib.optionalAttrs (backend == "ix") {
+        # The half-close cases declare tests/stacks' HALF_CLOSED_RECLAIMED
+        # (tests/benchmarks/haproxy/host.py), which IX meets only with its
+        # FIN_WAIT_2 timeout at stacks.HALF_CLOSED_SECONDS, 1 s, a
+        # compile-time constant (tests/stacks/native.py REQUIRED_SETTINGS).
+        ix_tcp_fin_wait_timeout_ms = 1000;
+      });
       # Seastar and Caladan workers run behind the executor's libc wrappers
       # (the ordinary ones, link/CMakeLists.txt), which need every HAProxy
       # object compiled without implicit builtins; the link checks them
