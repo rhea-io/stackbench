@@ -1,14 +1,18 @@
-"""HAProxy's host side: one variant per stack HAProxy supports
+"""HAProxy's host side: the stock binary (.#benchmarks.haproxy.stock, upstream
+HAProxy on kernel sockets, one case per thread count on the Linux stack's
+placement) and one variant per stack HAProxy supports
 (.#benchmarks.haproxy.<stack>), today's proxy workload (25 traffic cases, the
-lifecycle around them and a restart) and its budgets, the workload
+lifecycle around them and a restart; the stock cases without the owners'
+evidence, OWNER_CASES) and its budgets, the workload
 requirement it declares, the measurement (Xylem's HTTP/1.1 keep-alive GETs
 through HAProxy's load frontend to h2o in the client namespace, after a
 calibration of h2o alone, guest.py measure()), and the build-identity and link
 checks of
-benchmarks/haproxy/tests/build_matrix.py before any VM boots.
+benchmarks/haproxy/tests/build_matrix.py before any VM boots (stock: the pinned
+release without anything of socket-mux, stock_identity()).
 
     tests/run.py --benchmark haproxy --all --workers 1,2,4 --pf PF --out DIR
-    tests/run.py --benchmark haproxy --backend linux,ntcp --workers 4 --measure ...
+    tests/run.py --benchmark haproxy --backend stock,linux,ntcp --workers 4 --measure ...
 
 The guest side gets the case plan and every bound through guest_config().
 """
@@ -23,6 +27,7 @@ from harness.plugin import Budget, HostPlugin, Variant
 import stacks
 from stacks import native as stack_native
 
+STOCK = "stock"
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_NIX = ROOT / "benchmarks/haproxy/default.nix"
 UPSTREAM_JSON = ROOT / "benchmarks/haproxy/upstream.json"
@@ -100,6 +105,10 @@ CASES = (
 # TCP exchange and one HTTP request.
 RESTART_CASE = ("restart-exchange", "tcp+http", 6)
 MIN_CASE_SECONDS = 5
+# The owners' evidence, which the stock cases do not run: every owner answered
+# a connection (x-owner, HAProxy's thread number). Upstream HAProxy's threads
+# are no owners: they share one listener per frontend.
+OWNER_CASES = ("owners-served",)
 
 # The bounded waits of the guest side, in seconds; every check's budget is the
 # sum of the waits it can make (budgets()).
@@ -210,6 +219,11 @@ SOCKET_MUX_SYMBOLS = ("mux_socket", "mux_epoll_wait", "mux_poller_attach_listene
                       "socket_mux_run_owner", "stack_exec_backend_init")
 SOCKET_MUX_STRINGS = (b"\0socket-mux\0", b"[socket-mux:%s]", b"[socket-mux:daemon]",
                       b"USE_EPOLL= USE_POLL= USE_LINUX_SPLICE=")
+# What the socket-mux build installs beside its binary (default.nix buildInfo);
+# stock has none.
+BUILD_JSON = "share/haproxy/build.json"
+# Libraries of the socket-mux build only: evalsync (its readiness) and DPDK.
+SOCKET_MUX_LIBRARIES = ("libevalsync.so", "librte_")
 
 
 def case_slot(seconds):
@@ -399,7 +413,8 @@ def build_identity(case, built, default_nix=None, upstream_json=None):
     build.json, embedded version, socket-mux build, backend link, dependencies)
     against benchmarks/haproxy/default.nix and upstream.json, the guest root's
     release facts and the evaluated variant (its passthru backendLibs and
-    custom_dpdk, when the stack has them)."""
+    custom_dpdk, when the stack has them); the stock build's after the pinned
+    source by stock_identity()."""
     backend = case.variant.name
     output = Path(built["variant"])
     executable = output / "bin/haproxy"
@@ -411,9 +426,11 @@ def build_identity(case, built, default_nix=None, upstream_json=None):
             and rev.startswith(release["commit"]),
             f"{case.name}: the realised source {release} is not the one benchmarks/haproxy/default.nix and "
             f"upstream.json pin ({version}, {rev}, {upstream_hash})")
+    if backend == STOCK:
+        return stock_identity(case, output, executable, release, version, upstream_hash)
     deviations = json.loads((root / BUILDS).read_text())[backend]["known_deviations"]
     passthru = built.get("passthru", {})
-    info = json.loads((output / "share/haproxy/build.json").read_text())
+    info = json.loads((output / BUILD_JSON).read_text())
     require(info.get("schema_version") == 2,
             f"{case.name}: installed build.json has schema {info.get('schema_version')!r}, expected schema 2 "
             f"(upstream_hash: upstream.json's hash; schema 1 named the release by release_sha256)")
@@ -451,12 +468,42 @@ def build_identity(case, built, default_nix=None, upstream_json=None):
                 known_deviations=deviations, link=evidence)
 
 
+def stock_identity(case, output, executable, release, version, upstream_hash):
+    """The stock build, of the release build_identity() checked: it embeds the release and
+    carries nothing of socket-mux: no build.json, none of its symbols, strings and backend
+    defines, no backend's marker (EXCLUSIVE), no evalsync or DPDK library."""
+    require(not (output / BUILD_JSON).exists(), f"{case.name}: {output} installs {BUILD_JSON}, as the socket-mux "
+            f"build does")
+    data = executable.read_bytes()
+    for text in (release["haproxy_version"], release["date"]):
+        require(text.encode() + b"\0" in data, f"{case.name}: the binary does not embed {text!r}")
+    binary = elf.parse(data, str(executable))
+    symbols = binary.defined | binary.imported
+    carried = [s for s in SOCKET_MUX_SYMBOLS if s in symbols]
+    require(not carried, f"{case.name}: the stock binary carries socket-mux symbols {carried}")
+    carried = [s.decode(errors="replace") for s in SOCKET_MUX_STRINGS if s in data]
+    require(not carried, f"{case.name}: the stock binary carries socket-mux strings {carried}")
+    require(b"-DUSE_SOCKET_MUX" not in data, f"{case.name}: the stock binary was compiled with -DUSE_SOCKET_MUX")
+    libraries = elf.resolve(executable, binary)
+    for other, (kind, marker) in EXCLUSIVE.items():
+        carried = marker in symbols if kind == "defined" else any(
+            n == marker or n.startswith(marker + ".") for n in libraries)
+        require(not carried, f"{case.name}: the stock binary carries the {other} backend ({marker})")
+    carried = sorted(n for n in libraries if n.startswith(SOCKET_MUX_LIBRARIES))
+    require(not carried, f"{case.name}: the stock binary links {carried}")
+    return dict(executable=str(executable), executable_sha256=sha256(executable), elf_build_id=binary.build_id,
+                version=version, haproxy_version=release["haproxy_version"], upstream_hash=upstream_hash,
+                variant=STOCK, backend=None, libraries=sorted(libraries))
+
+
 class HaproxyPlugin(HostPlugin):
     name = "haproxy"
     attribute = ("tests", "benchmarks", "haproxy")
     guest_roots = ("guest",)
-    variants = tuple(Variant(stack, stack, ("benchmarks", "haproxy", stack)) for stack in stacks.STACKS
-                     if stack not in UNSUPPORTED)
+    # stock: one case per thread count ('nbthread'), on the Linux stack's placement
+    variants = (Variant(STOCK, "linux", ("benchmarks", "haproxy", STOCK)),
+                *(Variant(stack, stack, ("benchmarks", "haproxy", stack)) for stack in stacks.STACKS
+                  if stack not in UNSUPPORTED))
     ports = tuple(FRONTENDS.values())
     # The half-close cases need every stack's own half-close timers to fire well
     # inside their deadlines (haproxy_peer.SLOW_CASES, READER_CASES).
@@ -484,7 +531,9 @@ class HaproxyPlugin(HostPlugin):
         self.identities[case.name] = self.verified[built["variant"]]
 
     def guest_config(self, case, built):
-        return dict(cases=[dict(name=n, mode=m, seconds=s) for n, m, s in CASES],
+        stock = case.variant.name == STOCK
+        return dict(stock=stock, cases=[dict(name=n, mode=m, seconds=s) for n, m, s in CASES
+                                        if not (stock and n in OWNER_CASES)],
                     restart_case=dict(zip(("name", "mode", "seconds"), RESTART_CASE)),
                     frontends=dict(FRONTENDS), upstreams=dict(UPSTREAMS), checks=checks(case.stack, case.kind),
                     captures=capture_allowance(case.stack), watched=case.stack in WATCHED,

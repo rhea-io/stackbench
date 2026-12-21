@@ -9,8 +9,8 @@
 # h2o_documents.py, installed beside guest.py),
 # Caladan's worker-TLS probe (a case root of Caladan's cases), the measure-mode
 # load root: xylem (bin/xylem), and the plugin's own sandbox test: whole cases
-# of the real Linux variant on loopback, and the refusal of two owners by the
-# owner-limit probe (a TEST BUILD).
+# of the real stock binary and Linux variant on loopback, and the refusal of two
+# owners by the owner-limit probe (a TEST BUILD).
 { pkgs, evalsync, stack-executor, benchmarks, xylem }:
 let
   inherit (pkgs) lib;
@@ -65,6 +65,7 @@ let
   selftest = pkgs.runCommand "stackbench-haproxy-selftest"
     {
       HAPROXY_VARIANT = haproxy.linux;
+      HAPROXY_STOCK = haproxy.stock;
       HAPROXY_OWNER_LIMIT_PROBE = haproxy.ownerLimitProbe;
       HAPROXY_GUEST_ROOT = guest;
       HAPROXY_DEFAULT_NIX = ../../../benchmarks/haproxy/default.nix;

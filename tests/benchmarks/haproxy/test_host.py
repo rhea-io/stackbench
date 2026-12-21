@@ -23,6 +23,7 @@ from stacks import native as stack_native
 
 HERE = Path(__file__).resolve().parent
 STACKS = ["linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "fstack", "demikernel", "ntcp"]
+VARIANTS = ["stock"] + STACKS
 RESETLESS = ("vpp", "seastar")
 RELEASE = bytes(range(256)) * 4
 UPSTREAM_HASH = "sha256-" + base64.b64encode(hashlib.sha256(RELEASE).digest()).decode()
@@ -46,12 +47,15 @@ class PlanTest(unittest.TestCase):
         self.plugin = plugins.load("haproxy")
         self.host = SimpleNamespace(**type(self.plugin).budget.__globals__)
 
-    def test_one_variant_per_supported_stack_and_two_owner_counts_each(self):
-        self.assertEqual([v.name for v in self.plugin.variants], STACKS)
-        self.assertEqual([v.attribute for v in self.plugin.variants], [("benchmarks", "haproxy", s) for s in STACKS])
+    def test_stock_and_one_variant_per_supported_stack_and_two_owner_counts_each(self):
+        self.assertEqual([v.name for v in self.plugin.variants], VARIANTS)
+        self.assertEqual([v.attribute for v in self.plugin.variants],
+                         [("benchmarks", "haproxy", s) for s in VARIANTS])
+        self.assertEqual([v.stack for v in self.plugin.variants], ["linux"] + STACKS)
+        self.assertTrue(all(v.per_owner for v in self.plugin.variants))
         cases = planning.make_cases(self.plugin, self.plugin.variants, [1, 2])
         # IX is not shown to reclaim half-closed connections promptly: refused, with why
-        self.assertEqual(len(cases), 20)
+        self.assertEqual(len(cases), 22)
         self.assertNotIn("ix", {c.stack for c in cases})
         why = {stacks.HALF_CLOSED_RECLAIMED: stack_native.UNMET["ix"][stacks.HALF_CLOSED_RECLAIMED]}
         self.assertEqual(planning.refused(self.plugin, self.plugin.variants, [1, 2]),
@@ -61,13 +65,39 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(refused, ["demikernel-2", "fstack-2"])
         self.assertEqual(self.plugin.ports, (8001, 8002, 8080, 8081))
 
-    def test_iip_stock_and_unknown_stacks_are_refused_by_name(self):
+    def test_iip_and_unknown_stacks_are_refused_by_name(self):
         for name, message in (("iip", "does not support stack 'iip'"),
-                              ("stock", "unknown stack or variant 'stock'"),
                               ("lyco", "unknown stack or variant 'lyco'")):
             with self.subTest(name=name):
                 with self.assertRaisesRegex(Failure, message):
                     planning.select(self.plugin, False, [name])
+        self.assertEqual([v.name for v in planning.select(self.plugin, False, ["stock,linux"])], ["stock", "linux"])
+
+    def test_a_stock_case_per_thread_count_as_the_linux_case_of_that_count(self):
+        """Upstream HAProxy with 'nbthread' the case's count, on the Linux stack's CPUs and
+        budget, with the Linux case's traffic cases, checks and measurement but the owners'
+        evidence."""
+        cases = {c.name: c for c in planning.make_cases(self.plugin, self.plugin.variants, [1, 2, 4],
+                                                         everything=True)}
+        for owners in (1, 2, 4):
+            with self.subTest(owners=owners):
+                stock, linux = cases[f"stock-{owners}"], cases[f"linux-{owners}"]
+                self.assertEqual((stock.stack, stock.kind, stock.owners, stock.native_owners),
+                                 ("linux", "serve", owners, owners))
+                self.assertEqual(stacks.roles(stock.stack, stock.native_owners),
+                                 stacks.roles(linux.stack, linux.native_owners))
+                self.assertEqual(self.plugin.budget(stock), self.plugin.budget(linux))
+                self.assertEqual(self.plugin.case_roots(stock), self.plugin.case_roots(linux))
+                self.assertTrue(self.plugin.measures(stock))
+                config, reference = self.plugin.guest_config(stock, {}), self.plugin.guest_config(linux, {})
+                self.assertEqual((config["stock"], reference["stock"]), (True, False))
+                self.assertEqual(config["cases"], [c for c in reference["cases"] if c["name"] != "owners-served"])
+                self.assertEqual(len(config["cases"]), 24)
+                self.assertEqual({k: v for k, v in config.items() if k not in ("stock", "cases")},
+                                 {k: v for k, v in reference.items() if k not in ("stock", "cases")})
+        self.assertEqual(self.host.OWNER_CASES, ("owners-served",))
+        measured = replace(cases["stock-4"], measure=True)
+        self.assertEqual(self.plugin.guest_config(measured, {})["load"]["frontend"], self.host.LOAD_FRONTEND)
 
     def test_case_roots_requirement_and_timeouts(self):
         cases = {c.name: c for c in planning.make_cases(self.plugin, self.plugin.variants, [1, 2])}
@@ -390,8 +420,92 @@ class BuildTest(unittest.TestCase):
         passthru = {} if backend == "linux" else dict(backendLibs=str(libs), custom_dpdk=str(self.dpdk))
         return dict(variant=str(out), passthru=passthru, roots={"guest": str(self.root)})
 
+    def stock(self, symbols=(), imported=(), needed=(), extra=b"", drop=b"", info=None):
+        """A fake stock build: upstream HAProxy of the pinned release, libc only, unless told otherwise
+        (<needed> libraries beside libc in its RUNPATH)."""
+        name = f"stock-{len(list(self.tmp.iterdir()))}"
+        out, libs = self.tmp / name, self.tmp / (name + "-libs")
+        (out / "bin").mkdir(parents=True)
+        libs.mkdir()
+        for library in ("libc.so.6", *needed):
+            (libs / library).write_bytes(b"")
+        strings = b"3.2.0-e134140d282c\0" + b"2025/05/28\0" + b"USE_LIBCRYPT= USE_CRYPT_H= USE_SLZ=\0" + extra
+        if drop:
+            strings = strings.replace(drop, b"")
+        executable = out / "bin/haproxy"
+        executable.write_bytes(elf_image(defined=sorted({"main", "listener_accept", "run_poll_loop", *symbols}),
+                                         imported=sorted({"memcpy", "epoll_wait", *imported}),
+                                         needed=["libc.so.6", *needed], runpath=str(libs), extra=strings))
+        executable.chmod(0o755)
+        if info is not None:
+            (out / "share/haproxy").mkdir(parents=True)
+            (out / "share/haproxy/build.json").write_text(json.dumps(info))
+        return dict(variant=str(out), passthru={}, roots={"guest": str(self.root)})
+
     def check(self, name, built):
         return self.host.build_identity(self.cases[name], built, self.default_nix, self.upstream_json)
+
+    def test_the_stock_build_passes_without_anything_of_socket_mux(self):
+        for name in ("stock-1", "stock-2"):
+            with self.subTest(case=name):
+                identity = self.check(name, self.stock())
+                self.assertEqual((identity["variant"], identity["backend"], identity["version"]),
+                                 ("stock", None, "3.2.0"))
+                self.assertEqual(identity["haproxy_version"], "3.2.0-e134140d282c")
+                self.assertEqual(identity["upstream_hash"], UPSTREAM_HASH)
+                self.assertEqual(identity["libraries"], ["libc.so.6"])
+                self.assertEqual(len(identity["executable_sha256"]), 64)
+
+    def test_the_stock_check_refuses_a_socket_mux_build(self):
+        # every socket-mux variant, as installed
+        for backend in STACKS:
+            with self.subTest(backend=backend):
+                with self.assertRaisesRegex(ValueError, r"installs share/haproxy/build.json, as the socket-mux build"):
+                    self.check("stock-1", self.variant(backend))
+                built = self.variant(backend)
+                (Path(built["variant"]) / "share/haproxy/build.json").unlink()
+                with self.assertRaisesRegex(ValueError, r"stock binary carries socket-mux symbols \['mux_socket'"):
+                    self.check("stock-1", built)
+        # and any trace of it in a binary otherwise upstream's
+        stack_exec = "stack_exec_backend_init"
+        for changes, message in (
+                (dict(symbols=("mux_epoll_wait",)), r"carries socket-mux symbols \['mux_epoll_wait'\]"),
+                (dict(imported=(stack_exec,)), rf"carries socket-mux symbols \['{stack_exec}'\]"),
+                (dict(extra=b"[socket-mux:daemon]\0"), r"carries socket-mux strings \['\[socket-mux:daemon\]'\]"),
+                (dict(extra=b"USE_EPOLL= USE_POLL= USE_LINUX_SPLICE=\0"), "carries socket-mux strings"),
+                (dict(extra=b"-DUSE_SOCKET_MUX -DUSE_LINUX -DSOCKET_MUX_USE_NOTIFICATION\0"),
+                 "compiled with -DUSE_SOCKET_MUX"),
+                (dict(symbols=("ff_socket",)), r"carries the fstack backend \(ff_socket\)"),
+                (dict(symbols=("linux_init_global",)), r"carries the linux backend \(linux_init_global\)"),
+                (dict(needed=("libvppcom.so",)), r"carries the vpp backend \(libvppcom.so\)"),
+                (dict(needed=("librte_eal.so.24",)), r"links \['librte_eal.so.24'\]"),
+                (dict(needed=("libevalsync.so",)), r"links \['libevalsync.so'\]"),
+                (dict(info=dict(schema_version=2, backend="linux")), "installs share/haproxy/build.json"),
+                (dict(drop=b"2025/05/28\0"), "does not embed '2025/05/28'")):
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.check("stock-2", self.stock(**changes))
+        # the pinned source and the executable, as for every variant
+        self.default_nix.write_text(DEFAULT_NIX.replace('"3.2.0"', '"3.2.1"'))
+        with self.assertRaisesRegex(ValueError, "is not the one benchmarks/haproxy/default.nix and upstream.json pin"):
+            self.check("stock-1", self.stock())
+        self.default_nix.write_text(DEFAULT_NIX)
+        built = self.stock()
+        os.chmod(Path(built["variant"]) / "bin/haproxy", 0o644)
+        with self.assertRaisesRegex(ValueError, "is not an executable"):
+            self.check("stock-1", built)
+
+    def test_check_build_verifies_the_stock_build_once_for_every_thread_count(self):
+        globals_ = type(self.plugin).budget.__globals__
+        for name, path in (("DEFAULT_NIX", self.default_nix), ("UPSTREAM_JSON", self.upstream_json)):
+            self.addCleanup(globals_.__setitem__, name, globals_[name])
+            globals_[name] = path
+        plugin = type(self.plugin)()
+        built = self.stock()
+        for name in ("stock-1", "stock-2"):
+            plugin.check_build(self.cases[name], built, commands=None)
+        self.assertEqual(list(plugin.verified), [built["variant"]])
+        self.assertEqual(plugin.guest_config(self.cases["stock-2"], {})["build"]["variant"], "stock")
 
     def test_every_backend_passes_with_its_identity(self):
         for backend in STACKS:

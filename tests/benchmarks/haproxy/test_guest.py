@@ -200,10 +200,12 @@ class RefusalTest(Quiet):
 class FakeContext:
     """What the guest plugin sees of a case, with real local processes."""
 
-    def __init__(self, tmp, stack="linux", owners=1, kind="serve", native=None, config=None, roots=None):
-        self.case = dict(name=f"{stack}-{owners}", stack=stack, variant=stack, owners=owners, kind=kind,
+    def __init__(self, tmp, stack="linux", owners=1, kind="serve", native=None, config=None, roots=None,
+                 variant=None):
+        variant = variant or stack
+        self.case = dict(name=f"{variant}-{owners}", stack=stack, variant=variant, owners=owners, kind=kind,
                          native_owners=stacks.native_owners(stack, owners))
-        host_case = CASES.get(f"{stack}-{owners}")
+        host_case = CASES.get(f"{variant}-{owners}")
         self.config = dict(HOST.guest_config(host_case, {}), **(config or {}))
         self.paths = dict(variant="/nix/store/haproxy", roots=roots or {"guest": fake_root(tmp / "root")},
                           passthru={})
@@ -281,6 +283,8 @@ class HooksTest(ContextTest):
         """HAProxy's argv and environment on each stack's native configuration (tests/stacks):
         nbthread is the requested owner count, the stack's arguments follow '--'."""
         for variant in HOST.variants:
+            if variant.name == H.STOCK:
+                continue
             for owners in (1, 2):
                 stack = variant.stack
                 if stack_native.unmet(stack, HOST.requirements):
@@ -313,6 +317,37 @@ class HooksTest(ContextTest):
                     if stack == "mtcp":
                         # the framework runs it in the discovery namespace (ctx.server_argv)
                         self.assertEqual(native.namespace, stack_native.MTCP_NAMESPACE)
+
+    def test_the_stock_server_command_and_its_launch_without_evalsync(self):
+        """Upstream HAProxy: the Linux case's configuration of the same count, 'nbthread' its
+        threads, no native arguments, no evalsync environment or manager."""
+        for owners in (1, 2):
+            with self.subTest(owners=owners):
+                directory = self.tmp / f"native-stock-{owners}"
+                directory.mkdir()
+                native = stack_native.configure("linux", owners, directory, {}, "enp0s3", HOST.ports[0],
+                                                HOST.requirements).to_json()
+                configs = {}
+                for variant in ("stock", "linux"):
+                    ctx = self.context(owners=owners, native=dict(native, args=["--engine-option"]), variant=variant)
+                    self.assertEqual(ctx.config["stock"], variant == "stock")
+                    launch = self.plugin.new_launch(ctx, "haproxy", 1, 1)
+                    st = self.plugin.state(ctx)
+                    st.config = self.plugin.write_config(ctx, owners)
+                    configs[variant] = st.config.read_text()
+                    server = self.plugin.server(ctx)
+                    if variant == "stock":
+                        self.assertIsNone(launch.sync)
+                        self.assertEqual(ctx.cmd.owned, [])
+                        self.assertEqual(server.argv, ["/nix/store/haproxy/bin/haproxy", "-f", str(st.config)])
+                        self.assertEqual(server.env, {})
+                        self.assertEqual(launch.argv, server.argv)
+                    else:
+                        self.assertIsNotNone(launch.sync)
+                        self.assertEqual(server.argv[3:], ["--", "--engine-option"])
+                        self.assertEqual(server.env["EVALSYNC_CLIENT_ID"], "haproxy")
+                self.assertEqual(configs["stock"], configs["linux"])
+                self.assertIn(f"nbthread {owners}\n", configs["stock"])
 
     def test_the_peers_split_the_peer_cpus(self):
         ctx = self.context()
@@ -412,10 +447,11 @@ class HooksTest(ContextTest):
     def test_the_lifecycle_runs_in_todays_order_after_stalled_cases(self):
         """Every case stalls to its deadline; the lifecycle still runs in today's order, on
         Caladan with the kthreads' signal check after the cases and before the stop
-        (runtime_selftest.py GuestTests and GuestCommandTests at fd8ed93c)."""
-        for stack in ("linux", "caladan", "ntcp"):
-            with self.subTest(stack=stack):
-                ctx = self.context(stack=stack)
+        (runtime_selftest.py GuestTests and GuestCommandTests at fd8ed93c); stock as Linux, without
+        the owners' evidence."""
+        for variant, stack in (("linux", "linux"), ("caladan", "caladan"), ("ntcp", "ntcp"), ("stock", "linux")):
+            with self.subTest(variant=variant):
+                ctx = self.context(stack=stack, variant=variant)
                 st = self.plugin.state(ctx)
                 order = []
                 launch = self.module()["Launch"]("haproxy")
@@ -462,7 +498,9 @@ class HooksTest(ContextTest):
                                  + ["stop", "release", "data-path", "upstream-stop"])
                 # every stalled case is a problem, the lifecycle checks that ran are not (the
                 # checks before the traffic did not run here)
-                self.assertEqual(len([p for p in problems if "stalled to its deadline" in p]), 25)
+                stalled = [p for p in problems if "stalled to its deadline" in p]
+                self.assertEqual(len(stalled), 24 if variant == "stock" else 25)
+                self.assertEqual(any(p.startswith("owners-served:") for p in stalled), variant != "stock")
                 self.assertEqual(sorted(p for p in problems if "stalled" not in p),
                                  sorted(f"{name}: no result" for name in ("ready", "upstream-start") + (
                                      ("worker-tls",) if stack == "caladan" else ())))
@@ -517,6 +555,99 @@ class HooksTest(ContextTest):
                 launch.proc, launch.log = proc, log
                 with self.assertRaisesRegex(AssertionError, "evalsync DONE missing|exit status"):
                     self.plugin.stop_launch(ctx, {}, launch, SIGTERM)
+
+    def stock_launch(self, ctx, listening, threads, exit_status=None):
+        """A launch of a fake upstream HAProxy: <threads> threads in all, then kernel listeners on the
+        first <listening> frontends (no probe sees all of them with fewer threads); with <exit_status>
+        it exits instead."""
+        frontends, _ = free_ports()
+        ctx.config["frontends"] = frontends
+        ports = sorted(frontends.values())[:listening]
+        script = ("import socket, sys, threading, time\n"
+                  + (f"sys.exit({exit_status})\n" if exit_status is not None else "")
+                  + f"for _ in range({threads - 1}):\n"
+                  "    threading.Thread(target=time.sleep, args=(60,), daemon=True).start()\n"
+                  f"held = []\nfor port in {ports}:\n"
+                  "    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+                  "    s.bind(('127.0.0.1', port)); s.listen(); held.append(s)\n"
+                  "print('started', flush=True)\ntime.sleep(60)\n")
+        st = self.plugin.state(ctx)
+        launch = self.plugin.new_launch(ctx, "haproxy", 1, 1)
+        st.config = self.plugin.write_config(ctx, ctx.case["owners"])
+        launch.argv = [sys.executable, "-c", script]
+        launch.proc, launch.log = ctx.start(launch.argv, "haproxy")
+        launch.started = time.monotonic()
+        return launch
+
+    def stock_ready(self, ctx, launch, seconds=10):
+        end = time.monotonic() + seconds
+        while True:
+            record = self.plugin.check_ready(ctx, launch)
+            if record is not None or time.monotonic() >= end:
+                return record
+            time.sleep(0.05)
+
+    def test_stock_readiness_is_a_listener_per_frontend_and_nbthread_threads(self):
+        for owners in (1, 2):
+            with self.subTest(owners=owners):
+                ctx = self.context(owners=owners, variant="stock")
+                launch = self.stock_launch(ctx, 4, owners)
+                record = self.stock_ready(ctx, launch)
+                self.assertTrue(record["passed"], record)
+                self.assertEqual((record["threads"], len(record["kernel_listeners"])), (owners, 4))
+                self.assertNotIn("evalsync", record)
+                self.assertIsNone(launch.proc.poll())
+        # one thread more than 'nbthread', once it listens on every frontend
+        ctx = self.context(owners=2, variant="stock")
+        record = self.stock_ready(ctx, self.stock_launch(ctx, 4, 3))
+        self.assertFalse(record["passed"])
+        self.assertIn("3 threads for 'nbthread 2'", record["error"])
+        # an exit before readiness
+        ctx = self.context(variant="stock")
+        record = self.stock_ready(ctx, self.stock_launch(ctx, 4, 1, exit_status=3))
+        self.assertFalse(record["passed"])
+        self.assertIn("HAProxy exited with status 3 before readiness", record["error"])
+        # still starting, then beyond the readiness wait: killed
+        for listening, threads in ((3, 2), (4, 1)):
+            with self.subTest(listening=listening, threads=threads):
+                ctx = self.context(owners=2, variant="stock")
+                launch = self.stock_launch(ctx, listening, threads)
+                wait_for(lambda: "started" in launch.log.read_text())
+                self.assertIsNone(self.plugin.check_ready(ctx, launch))
+                launch.started -= 1
+                with patch.dict(ctx.config["timings"], ready=0.5):
+                    record = self.plugin.check_ready(ctx, launch)
+                self.assertFalse(record["passed"])
+                self.assertIn("no kernel listener on every frontend with 2 threads within 0.5 s "
+                              f"({listening} listeners of 4, {threads} threads)", record["error"])
+                self.assertIsNotNone(launch.proc.poll())
+
+    def test_the_stock_stop_is_upstreams_end_by_the_signal(self):
+        """Upstream HAProxy handles neither SIGTERM nor SIGINT: the stop rule's signal ends it,
+        with no evalsync to end; an exit of its own instead fails the stop."""
+        default = ("import signal, time\nsignal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+                   "print('started', flush=True)\ntime.sleep(30)\n")
+        handled = ("import signal, sys, time\nsignal.signal(signal.SIGINT, lambda *_: sys.exit(0))\n"
+                   "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\nprint('started', flush=True)\n"
+                   "time.sleep(30)\n")
+        for owners, sig in ((1, SIGTERM), (2, SIGINT)):
+            for script, passed in ((default, True), (handled, False)):
+                with self.subTest(owners=owners, signal=sig.name, passed=passed):
+                    ctx = self.context(owners=owners, variant="stock")
+                    launch = self.plugin.new_launch(ctx, "haproxy", 1, 1)
+                    launch.proc, launch.log = ctx.start([sys.executable, "-c", script], "haproxy")
+                    wait_for(lambda: "started" in launch.log.read_text())
+                    ctx.server = SimpleNamespace(proc=launch.proc, log=launch.log)
+                    record = {}
+                    if passed:
+                        self.plugin.stop_launch(ctx, record, launch, sig)
+                    else:
+                        with self.assertRaisesRegex(AssertionError, f"exit status 0 after {sig.name}, not its "
+                                                                    f"end by {sig.name}"):
+                            self.plugin.stop_launch(ctx, record, launch, sig)
+                    self.assertEqual((record["signal"], record["exit_status"]), (sig.name, -sig if passed else 0))
+                    self.assertNotIn("evalsync", record)
+                    self.assertEqual(ctx.stopped, [(sig, ctx.config["timings"]["stop"])])
 
     def test_the_release_rebinds_linux_frontends(self):
         ctx = self.context()

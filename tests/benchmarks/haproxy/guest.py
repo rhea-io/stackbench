@@ -22,6 +22,17 @@ The hooks run today's checks in today's order:
 Each check's result goes to cases/<name>/results/<check>.json with a top-level
 "passed"; haproxy.json holds the rest (diagnostics, session log, launches).
 
+A stock case (ctx.config["stock"]: upstream HAProxy, .#benchmarks.haproxy.stock,
+on the Linux stack) runs the same hooks and checks with the same configuration,
+'nbthread' its thread count, without what only the socket-mux build has: no
+evalsync manager and no native arguments; its readiness is the plugin's own
+probe (check_stock_ready(): a kernel listener on every frontend, shared by its
+threads, and 'nbthread' threads); its stop is upstream's hard stop, SIGTERM and
+SIGINT ending it by that signal (it handles neither: doc/management.txt,
+"Stopping and restarting HAProxy"). The owners' evidence is not judged: host.py
+leaves out the owners-served case, and the ready check counts no controller
+thread and no listener per owner.
+
 A stack's status file (ntcp's shim, tests/stacks native) holds the owners'
 counters of the server running last. The case phase asks the measured
 launch's owners for a counter snapshot before stop() and judges the status
@@ -326,7 +337,7 @@ class Haproxy(GuestPlugin):
                                                             if ctx.case.get("measure") else [])
 
     def label(self, ctx):
-        return f"{ctx.case['stack']} owners={ctx.case['owners']}"
+        return f"{ctx.case['variant']} owners={ctx.case['owners']}"
 
     # -- checks ------------------------------------------------------------
 
@@ -582,7 +593,9 @@ class Haproxy(GuestPlugin):
         st = self.state(ctx)
         launch = Launch(name)
         st.launches.append(launch)
-        self.start_sync(ctx, launch, measuring, end)
+        # upstream HAProxy reports to no evalsync manager (check_stock_ready())
+        if not ctx.config["stock"]:
+            self.start_sync(ctx, launch, measuring, end)
         return launch
 
     def prepare(self, ctx):
@@ -606,10 +619,14 @@ class Haproxy(GuestPlugin):
         st = self.state(ctx)
         launch = st.launch
         argv = [f"{ctx.paths['variant']}/bin/haproxy", "-f", str(st.config)]
-        if ctx.native.get("args"):
-            argv += ["--", *ctx.native["args"]]
         launch.started = time.monotonic()
         launch.argv = argv
+        if ctx.config["stock"]:
+            # no evalsync, and none of the stack's native arguments: they are its engine's, which
+            # upstream HAProxy has not (after '--' it reads configuration files)
+            return Server(argv)
+        if ctx.native.get("args"):
+            argv += ["--", *ctx.native["args"]]
         return Server(argv, env=dict(EVALSYNC_EXPERIMENT_ID=launch.experiment, EVALSYNC_CLIENT_ID=CLIENT_ID))
 
     def ready(self, ctx):
@@ -636,6 +653,8 @@ class Haproxy(GuestPlugin):
         start only once HAProxy reported readiness and measurement through evalsync,
         that is once every owner listens. Beyond the readiness wait, HAProxy is
         captured and killed."""
+        if ctx.config["stock"]:
+            return self.check_stock_ready(ctx, launch)
         t = ctx.config["timings"]
         proc = launch.proc
         record = dict(passed=False, argv=launch.argv, config=str(self.state(ctx).config), log=str(launch.log))
@@ -675,6 +694,50 @@ class Haproxy(GuestPlugin):
             record["error"] = describe(error)
         return record
 
+    def check_stock_ready(self, ctx, launch):
+        """check_ready() of upstream HAProxy, which has no evalsync: None while it is
+        starting; ready once it listens on every frontend and runs 'nbthread' threads (the
+        plugin's own probe, through /proc). Its threads share one kernel listener per
+        frontend ('shards' by-group, one thread group), bound before they start; once
+        ready it must have exactly that many of both. Beyond the readiness wait, HAProxy
+        is captured and killed."""
+        t = ctx.config["timings"]
+        proc = launch.proc
+        record = dict(passed=False, argv=launch.argv, config=str(self.state(ctx).config), log=str(launch.log))
+        if proc.poll() is not None:
+            record["error"] = f"HAProxy exited with status {proc.returncode} before readiness: {tail(launch.log)}"
+            return record
+        threads, frontends = ctx.case["owners"], self.frontend_ports(ctx)
+        try:
+            listeners = kernel_listeners(proc.pid, ctx.server_address, frontends)
+            tasks = len(os.listdir(f"/proc/{proc.pid}/task"))
+        except FileNotFoundError:
+            # it exited since: the next probe reports it
+            return None
+        if len(listeners) < len(frontends) or tasks < threads:
+            if time.monotonic() - launch.started < t["ready"]:
+                return None
+            reason = (f"no kernel listener on every frontend with {threads} threads within {t['ready']} s "
+                      f"({len(listeners)} listeners of {len(frontends)}, {tasks} threads)")
+            captures = self.stuck(ctx, reason, proc, launch.name + "-ready")
+            if captures:
+                record["diagnostics"] = captures
+            kill(ctx, proc, t["signal_wait"])
+            record["error"] = f"{reason}: {tail(launch.log)}"
+            return record
+        record.update(ready_after=round(time.monotonic() - launch.started, 3), threads=tasks,
+                      kernel_listeners=listeners)
+        try:
+            if len(listeners) != len(frontends):
+                raise AssertionError(f"{len(listeners)} kernel listeners when ready instead of one per frontend, "
+                                     f"{len(frontends)}")
+            if tasks != threads:
+                raise AssertionError(f"{tasks} threads for 'nbthread {threads}'")
+            record["passed"] = True
+        except Exception as error:
+            record["error"] = describe(error)
+        return record
+
     def stop_launch(self, ctx, record, launch, sig):
         t = ctx.config["timings"]
         proc = launch.proc
@@ -694,11 +757,18 @@ class Haproxy(GuestPlugin):
                         record["diagnostics"] = captures
                 raise
             record.update(signal=sig.name, exit_status=code, seconds_to_exit=round(time.monotonic() - started, 3))
-            if code != 0:
+            if ctx.config["stock"]:
+                # upstream's hard stop: no handler of SIGTERM or SIGINT, the signal ends it
+                if code != -sig:
+                    raise AssertionError(f"exit status {code} after {sig.name}, not its end by {sig.name}: "
+                                         f"{tail(launch.log)}")
+            elif code != 0:
                 raise AssertionError(f"exit status {code} after {sig.name}: {tail(launch.log)}")
         finally:
             if proc.poll() is None:
                 kill(ctx, proc, t["signal_wait"])
+        if ctx.config["stock"]:
+            return
         try:
             sync = ctx.wait(launch.sync, t["evalsync_end"])
         except Exception as error:
