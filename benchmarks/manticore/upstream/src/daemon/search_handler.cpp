@@ -683,7 +683,9 @@ void SearchHandler_c::CalcThreadsPerIndex ( int iConcurrency )
 	// that will help to perform reproducable queries, see test 261
 	auto tDispatch = GetEffectivePseudoShardingDispatcherTemplate ();
 	Dispatcher::Unify ( tDispatch, m_dNQueries.First ().m_tPseudoShardingDispatcher );
-	if ( tDispatch.concurrency )
+	if ( Coro::CurrentHome() ) // run-to-completion owner: one thread per query, no pseudo-sharding
+		iAvailableWorkers = 1;
+	else if ( tDispatch.concurrency )
 	{
 //		sphWarning ( "correct iAvailableWorkers %d to defined %d", iAvailableWorkers, tDispatch.concurrency );
 		iAvailableWorkers = tDispatch.concurrency;

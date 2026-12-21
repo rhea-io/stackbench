@@ -236,6 +236,10 @@ void ExecuteN ( int iConcurrency, Handler&& handler );
 
 Scheduler_i * CurrentScheduler ();
 
+// run-to-completion owner (socket-mux variants) the current coroutine belongs to, or nullptr.
+// On an owner there is no per-query fan-out: ExecuteN runs its workers one after another.
+Scheduler_i * CurrentHome () noexcept;
+
 // yield (pause), and then run handler outside
 void YieldWith ( Handler handler ) noexcept;
 

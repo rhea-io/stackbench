@@ -184,6 +184,49 @@ public:
 	}
 };
 
+// Lock-free multi-producer stack of operations, taken as a whole by its single
+// consumer (in push order). Used where any thread hands work to a run-to-completion
+// owner, which drains it from its own loop.
+template<typename Operation>
+class OpStack_T : public ISphNoncopyable
+{
+	std::atomic<Operation*> m_pHead { nullptr };
+
+public:
+	void Push ( Operation* pOp ) noexcept
+	{
+		auto* pHead = m_pHead.load ( std::memory_order_relaxed );
+		do
+			pOp->m_pNext = pHead;
+		while ( !m_pHead.compare_exchange_weak ( pHead, pOp, std::memory_order_release, std::memory_order_relaxed ) );
+	}
+
+	bool Empty() const noexcept
+	{
+		return !m_pHead.load ( std::memory_order_relaxed );
+	}
+
+	// move everything pushed so far to the back of dQueue, oldest first
+	void PopAllTo ( OpQueue_T<Operation>& dQueue ) noexcept
+	{
+		auto* pOp = m_pHead.exchange ( nullptr, std::memory_order_acquire );
+		Operation* pFifo = nullptr;
+		while ( pOp )
+		{
+			auto* pNext = pOp->m_pNext;
+			pOp->m_pNext = pFifo;
+			pFifo = pOp;
+			pOp = pNext;
+		}
+		while ( pFifo )
+		{
+			auto* pNext = pFifo->m_pNext;
+			dQueue.Push ( pFifo );
+			pFifo = pNext;
+		}
+	}
+};
+
 // Base class for all operations. A function pointer is used instead of virtual
 // functions to avoid the associated overhead.
 class SchedulerOperation_t
@@ -191,6 +234,7 @@ class SchedulerOperation_t
 protected:
 	using fnFuncType = void ( void*, SchedulerOperation_t* );
 	friend class OpQueue_T<SchedulerOperation_t>;
+	friend class OpStack_T<SchedulerOperation_t>;
 
 private:
 	SchedulerOperation_t* m_pNext = nullptr;

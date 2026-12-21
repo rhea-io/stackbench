@@ -150,6 +150,20 @@ struct Scheduler_i
 		return "unnamed_sched";
 	}
 
+	// The run-to-completion owner this scheduler is (socket-mux variants), or nullptr.
+	// A coroutine started on an owner only ever runs on it (see Coro::Worker_c).
+	virtual Scheduler_i* Home() noexcept
+	{
+		return nullptr;
+	}
+
+	// Schedule an operation of a coroutine homed at owner pHome: it runs on pHome, serialized with this
+	// scheduler's own operations as if it ran here. Schedulers without serialization (pools) pass it on.
+	virtual void ScheduleHomedOp ( Threads::details::SchedulerOperation_t* pOp, Scheduler_i* pHome, bool bVip ) noexcept
+	{
+		pHome->ScheduleOp ( pOp, bVip );
+	}
+
 	template<typename HANDLER>
 	void Schedule ( HANDLER handler, bool bVip ) noexcept;
 
@@ -253,6 +267,10 @@ bool Create ( SphThread_t * pThread, Handler fnRun, bool bDetached = false, cons
 
 /// create thread and run thread func having global CrashQuery_t initialized
 bool CreateQ ( SphThread_t * pThread, Handler fnRun, bool bDetached = false, const char * sName = nullptr, int iNum=-1 );
+
+/// run fnRun on the calling thread, which was not created by Create(), as if it was a thread created by CreateQ:
+/// own thread description (name, hazards), top of stack and CrashQuery_t. Used for socket-mux owners.
+void RunInThreadContext ( const char * sName, int iNum, Handler fnRun );
 
 /// place copy of current crash query into fnHandler context
 Handler WithCopiedCrashQuery ( Handler fnHandler );

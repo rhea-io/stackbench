@@ -472,12 +472,15 @@ public:
 // It looks like 'single thread', but actual thread is provided from backend and may change.
 class Strand_c final : public SchedulerWithBackend_i
 {
+	class HomedOp_c;
+
 	struct StrandWorker_t final : public ISphRefcountedMT
 	{
 		CSphMutex m_dMutex;
 		bool m_bLocked GUARDED_BY ( m_dMutex ) = false;
 		OpSchedule_t m_OpWaitQueue GUARDED_BY ( m_dMutex );	/// The queue for the next run
 		OpSchedule_t m_OpReadyQueue;	/// The queue for current run
+		HomedOp_c* m_pHandoff = nullptr; /// set by the strand holder when the next operation goes to its owner
 
 		// strand has no backend thread/threadpool and works over another scheduler.
 		Scheduler_i* m_pBackend = nullptr;
@@ -539,6 +542,74 @@ class Strand_c final : public SchedulerWithBackend_i
 	};
 
 	friend class Invoker_c;
+
+	// An operation of a coroutine homed at an owner (Scheduler_i::Home). When the strand reaches it, the strand
+	// stays locked and the operation runs on its owner instead of the backend; when it returns there, the owner
+	// releases the strand. So strand sections of owner coroutines keep their serialization, but run on the owner.
+	class HomedOp_c final : public Threads::details::SchedulerOperation_t
+	{
+		Threads::details::SchedulerOperation_t* m_pOp;
+		Scheduler_i* m_pHome;
+		StrandWorkerPtr_t m_pStrand;
+		bool m_bVip;
+		bool m_bHandedOff = false;
+
+		static void DoComplete ( void* pOwner, SchedulerOperation_t* pBase ) noexcept
+		{
+			auto* pThis = static_cast<HomedOp_c*> ( pBase );
+			if ( !pOwner ) // queue destroyed
+			{
+				pThis->m_pOp->Destroy();
+				delete pThis;
+				return;
+			}
+
+			if ( !pThis->m_bHandedOff ) // reached by the strand holder; it hands us off when it stops
+			{
+				assert ( !pThis->m_pStrand->m_pHandoff );
+				pThis->m_pStrand->m_pHandoff = pThis;
+				return;
+			}
+
+			// on the owner, holding the strand
+			pThis->m_pOp->Complete ( pOwner );
+			StrandWorkerPtr_t pStrand = std::move ( pThis->m_pStrand );
+			delete pThis;
+			Strand_c::Release ( std::move ( pStrand ) );
+		}
+
+	public:
+		HomedOp_c ( Threads::details::SchedulerOperation_t* pOp, Scheduler_i* pHome, StrandWorkerPtr_t pStrand, bool bVip )
+			: SchedulerOperation_t ( &HomedOp_c::DoComplete )
+			, m_pOp ( pOp )
+			, m_pHome ( pHome )
+			, m_pStrand ( std::move ( pStrand ) )
+			, m_bVip ( bVip )
+		{}
+
+		// the strand is held for us: go to the owner
+		void HandOff () noexcept
+		{
+			m_bHandedOff = true;
+			m_pHome->ScheduleOp ( this, m_bVip );
+		}
+	};
+
+	// what the invoker does when it finishes: next run, if anything is waiting, otherwise unlock
+	static void Release ( StrandWorkerPtr_t pStrand ) noexcept
+	{
+		bool bMoreHandlers;
+		{
+			ScopedMutex_t tLock ( pStrand->m_dMutex );
+			pStrand->m_OpReadyQueue.Push ( pStrand->m_OpWaitQueue );
+			bMoreHandlers = pStrand->m_bLocked = !pStrand->m_OpReadyQueue.Empty ();
+		}
+		if ( !bMoreHandlers )
+			return;
+
+		Invoker_c tInvoker { pStrand };
+		pStrand->PostContinuationToBackend ( Threads::details::Handler2Op ( [t = std::move ( tInvoker )]() mutable { t.run(); } ) );
+	}
 
 	inline bool Enqueue ( Threads::details::SchedulerOperation_t* pOp )
 	{
@@ -602,6 +673,18 @@ public:
 		LOG ( ST, ST ) << "Post finished";
 	}
 
+	void ScheduleHomedOp ( Threads::details::SchedulerOperation_t* pOp, Scheduler_i* pHome, bool bVip ) noexcept final
+	{
+		auto* pHomed = new HomedOp_c ( pOp, pHome, m_pWorker, bVip );
+		if ( !Enqueue ( pHomed ) )
+			return; // the strand will reach it in order
+
+		// the strand was free and is ours now; an unlocked strand has no ready operations but ours
+		assert ( m_pWorker->m_OpReadyQueue.Front()==pHomed );
+		m_pWorker->m_OpReadyQueue.Pop();
+		pHomed->HandOff();
+	}
+
 	Keeper_t KeepWorking () noexcept
 	{
 		assert ( m_pWorker );
@@ -659,6 +742,12 @@ void Strand_c::Invoker_c::run ()
 		{
 			bool bMoreHandlers;
 			auto& pOwner = m_pThis->m_pOwner;
+			if ( auto* pHandoff = std::exchange ( pOwner->m_pHandoff, nullptr ) )
+			{
+				// the strand stays locked; the owner releases it after running the operation
+				pHandoff->HandOff();
+				return;
+			}
 			{
 				ScopedMutex_t tLock ( pOwner->m_dMutex );
 				pOwner->m_OpReadyQueue.Push ( pOwner->m_OpWaitQueue );
@@ -694,6 +783,8 @@ void Strand_c::Invoker_c::run ()
 		LOG ( ST, ST ) << "run op: " << pOp;
 		boost::context::detail::prefetch_range ( pOp, sizeof ( Operation_t ) );
 		pOp->Complete ( pOp );
+		if ( m_pOwner->m_pHandoff )
+			break; // the strand goes to an owner, the rest of the ready queue waits for its release
 	}
 }
 
@@ -1002,6 +1093,16 @@ public:
 	void ScheduleContinuationOp ( details::SchedulerOperation_t* pOp ) noexcept
 	{
 		m_pScheduler->ScheduleContinuationOp ( pOp );
+	}
+
+	Scheduler_i* Home() noexcept final
+	{
+		return m_pScheduler->Home();
+	}
+
+	void ScheduleHomedOp ( details::SchedulerOperation_t* pOp, Scheduler_i* pHome, bool bVip ) noexcept final
+	{
+		m_pScheduler->ScheduleHomedOp ( pOp, pHome, bVip );
 	}
 
 	Keeper_t KeepWorking() noexcept
@@ -1839,6 +1940,23 @@ bool Threads::CreateQ ( SphThread_t * pThread, Handler fnRun, bool bDetached, co
 		fnCrashRun();
 		LOG( DEBUG, MT ) << "thread ended";
 	}, bDetached, sName, iNum );
+}
+
+void Threads::RunInThreadContext ( const char * sName, int iNum, Handler fnRun )
+{
+	char cTopOfMyStack;
+	RuntimeThreadContext_t tCtx;
+	tCtx.m_tDesc.m_sThreadName.SetSprintf ( "%s_%d", sName, iNum );
+	tCtx.m_fnRun = [&fnRun]
+	{
+		CrashQuery_t tQueryTLS;
+		GlobalSetTopQueryTLS ( &tQueryTLS );
+		fnRun();
+		GlobalSetTopQueryTLS ( nullptr );
+	};
+	auto* pPrevious = g_pLocalThread;
+	tCtx.Run ( &cTopOfMyStack );
+	g_pLocalThread = pPrevious;
 }
 
 // capture crash query and set it before running fnHandler.

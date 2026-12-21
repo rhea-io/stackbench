@@ -171,6 +171,11 @@ class Worker_c final: public details::SchedulerOperation_t
 {
 	// our executor (thread pool, etc. which provides Schedule(handler) method)
 	Scheduler_i * m_pScheduler = nullptr;
+
+	// run-to-completion owner (socket-mux variants) this coroutine belongs to, or nullptr. A homed coroutine
+	// runs only on its home: moving to another scheduler keeps that scheduler's serialization, not its threads.
+	Scheduler_i * m_pHome = nullptr;
+	Keeper_t m_tKeepHomeAlive; // the owner runs until every coroutine homed there is finished
 	Keeper_t m_tKeepSchedulerAlive;
 	Waiter_t m_tTracer; // may be set to trace this worker lifetime
 
@@ -261,23 +266,33 @@ private:
 	Worker_c ( Handler fnHandler, Scheduler_i* pScheduler )
 		: SchedulerOperation_t ( &Worker_c::DoComplete )
 		, m_pScheduler ( pScheduler )
+		, m_pHome ( pScheduler->Home() )
 		, m_tKeepSchedulerAlive { pScheduler->KeepWorking () }
 		, m_tCoroutine { std::move (fnHandler), AllocateStack(0) }
 		{
 			assert ( m_pScheduler );
 		}
 
+	void KeepHome() noexcept
+	{
+		if ( m_pHome && m_pHome!=m_pScheduler )
+			m_tKeepHomeAlive = m_pHome->KeepWorking();
+	}
+
 	// from CallCoroutine - StartCall (blocking run);
 	// from Coro::Co - StartOther - all secondary parallel things in non-vip queue
 	// from Coro::Continue - StartContinuation - same context, another stack, run as fast as possible
+	// these are parts of the current coroutine's task (if any), so they share its home
 	Worker_c ( Handler fnHandler, Scheduler_i* pScheduler, Waiter_t tTracer, size_t iStack=0 )
 		: SchedulerOperation_t ( &Worker_c::DoComplete )
 		, m_pScheduler ( pScheduler )
+		, m_pHome ( CurrentWorker() ? CurrentWorker()->m_pHome : pScheduler->Home() )
 		, m_tKeepSchedulerAlive { pScheduler->KeepWorking () }
 		, m_tTracer ( std::move(tTracer))
 		, m_tCoroutine { std::move (fnHandler), AllocateStack(iStack) }
 		{
 			assert ( m_pScheduler );
+			KeepHome();
 		}
 
 	// called solely for mocking - no scheduler, not possible to yield. Just provided stack and executor
@@ -314,7 +329,10 @@ private:
 	{
 		LOG ( DEBUGV, COROW ) << "Coro::Worker_c::Schedule (" << bVip << ", " << m_pScheduler << ")";
 		assert ( m_pScheduler );
-		m_pScheduler->ScheduleOp ( this, bVip ); // true means 'vip', false - 'secondary'
+		if ( m_pHome && m_pScheduler!=m_pHome )
+			m_pScheduler->ScheduleHomedOp ( this, m_pHome, bVip );
+		else
+			m_pScheduler->ScheduleOp ( this, bVip ); // true means 'vip', false - 'secondary'
 	}
 
 	// continuation means, task is already started, and, if possible, should not be scheduled/paused.
@@ -324,7 +342,10 @@ private:
 	{
 		LOG ( DEBUGV, COROW ) << "Coro::Worker_c::ScheduleContinuation (" << m_pScheduler << ")";
 		assert ( m_pScheduler );
-		m_pScheduler->ScheduleContinuationOp (this);
+		if ( m_pHome && m_pScheduler!=m_pHome )
+			m_pScheduler->ScheduleHomedOp ( this, m_pHome, true );
+		else
+			m_pScheduler->ScheduleContinuationOp (this);
 	}
 
 public:
@@ -373,7 +394,10 @@ public:
 	// secondary context worker.
 	Worker_c* MakeWorker ( Handler fnHandler ) const
 	{
-		return new Worker_c ( myinfo::StickParent ( std::move ( fnHandler ) ), CurrentScheduler () );
+		auto* pWorker = new Worker_c ( myinfo::StickParent ( std::move ( fnHandler ) ), CurrentScheduler () );
+		pWorker->m_pHome = m_pHome;
+		pWorker->KeepHome();
+		return pWorker;
 	}
 
 	inline void Restart ( bool bVip = true ) noexcept
@@ -463,6 +487,11 @@ public:
 	inline Scheduler_i * CurrentScheduler() const noexcept
 	{
 		return m_pScheduler;
+	}
+
+	inline Scheduler_i * Home() const noexcept
+	{
+		return m_pHome;
 	}
 
 	inline int64_t GetCurrentCpuTimeBase() const noexcept
@@ -808,6 +837,12 @@ bool IsInsideCoroutine()
 	return ( Coro::Worker_c::CurrentWorker() != nullptr );
 }
 
+Scheduler_i* Coro::CurrentHome() noexcept
+{
+	auto pWorker = Coro::Worker_c::CurrentWorker();
+	return pWorker ? pWorker->Home() : nullptr;
+}
+
 Scheduler_i* Coro::CurrentScheduler()
 {
 	auto pWorker = Coro::Worker_c::CurrentWorker();
@@ -838,6 +873,14 @@ void ExecuteN ( int iConcurrency, Threads::Handler&& fnWorker )
 	assert ( iConcurrency ); // must be positive
 	if ( !iConcurrency )	// however don't crash even there, just do nothing.
 		return;
+
+	// no per-query fan-out on run-to-completion owners: the workers run one after another in this coroutine
+	if ( CurrentHome() )
+	{
+		for ( int i = 0; i<iConcurrency; ++i )
+			myinfo::OwnMiniNoCount ( Threads::Handler ( fnWorker ) ) ();
+		return;
+	}
 
 	auto dWaiter = DefferedRestarter ();
 	for ( int i = 1; i<iConcurrency; ++i )

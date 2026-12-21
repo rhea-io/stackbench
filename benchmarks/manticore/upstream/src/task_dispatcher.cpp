@@ -224,7 +224,7 @@ std::unique_ptr<TaskDispatcher_i> MakeRoundRobin ( int iJobs, int iConcurrency, 
 
 std::unique_ptr<Dispatcher::TaskDispatcher_i> Make ( int iJobs, int iDefaultConcurrency, Dispatcher::Template_t tWhat, bool bSingle )
 {
-	if ( bSingle )
+	if ( bSingle || Threads::Coro::CurrentHome() ) // run-to-completion owners never fan a query out
 		iDefaultConcurrency = 1;
 	else if ( tWhat.concurrency )
 		iDefaultConcurrency = tWhat.concurrency;
