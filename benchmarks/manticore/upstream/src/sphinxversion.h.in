@@ -1,5 +1,5 @@
 // this is the main place where version number is defined
-#define VERNUMBERS "0.0.0"
+#define VERNUMBERS "29.9.0"
 // GIT_COMMIT_ID "58e88d5ab6"
 // GIT_TIMESTAMP_ID "2026-09-11 15:47:09 +0700"
 // GIT_EPOCH_ID "1789116429"

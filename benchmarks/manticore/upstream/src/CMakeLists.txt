@@ -101,6 +101,11 @@ if (WITH_ICU OR WITH_JIEBA)
 	endif ()
 endif ()
 
+if (NOT WITH_ICU)
+	# icu.cpp holds the no-ICU stubs of sphCheckConfigICU and sphSpawnFilterICU
+	target_sources ( lmanticore PRIVATE icu.cpp )
+endif ()
+
 if (WITH_STEMMER)
 	target_link_libraries ( lmanticore PRIVATE stemmer::stemmer )
 endif ()
@@ -119,7 +124,7 @@ endif ()
 
 # Boost is required dependency now
 set ( Boost_USE_MULTITHREADED ON )
-set ( Boost_USE_STATIC_LIBS ON )
+set ( Boost_USE_STATIC_LIBS OFF )
 # todo: as alternative we can try to recompile boost with clang, but precompiled also quite ok
 if (CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL Windows)
 	set ( Boost_COMPILER vc142 )
