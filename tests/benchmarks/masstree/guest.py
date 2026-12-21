@@ -4,13 +4,15 @@ client namespace.
 mtd runs `--no-log --threads=<owners> --port=PORT` on the stack's owner CPUs (target), each owner
 a socket-mux worker with a listener of its own on the port (SO_REUSEPORT; on ntcp the owners'
 listeners share the one address, flows divided among them by hash) and, after a standalone `--`,
-the stack's native arguments (stack_controller_run splits mtd's arguments there). Readiness is one
-handshake from the client namespace. The client phase is the correctness gate on the fresh tree
+the stack's native arguments (stack_controller_run splits mtd's arguments there). Stock (upstream
+mtd, config "stock") runs the same command on the same CPUs: its main thread accepts on the one
+listener and hands each connection to one of its <owners> TCP threads in turn, which the handshake
+names; it keeps no owners' statistics. Readiness is one handshake from the client namespace. The client phase is the correctness gate on the fresh tree
 (masstree_client.gate(): connections until every owner serves one, then known keys put, replaced,
 read, scanned and removed), judged from its gate.json. Measure mode loads the key set Xylem's
 workloads read and update (masstree_client.preload()), then sweeps WORKLOADS through the harness's
-Xylem load (load.py), each measured window's point placed by its connections per owner from the
-owners' statistics (load.OwnerStats): MASSTREE_MUX_STATS names the file (STATS_FILE in the work
+Xylem load (load.py), on socket-mux variants each measured window's point placed by its connections
+per owner from the owners' statistics (load.OwnerStats): MASSTREE_MUX_STATS names the file (STATS_FILE in the work
 directory), which mtd rewrites every 500 ms with each owner's accepted connections; its last
 version, written at exit, is kept as owner-stats.json. Where a stack pins owner k to target CPU k
 (OWNER_PINNED: IX, through socket-mux), every point's observed mtd threads are checked after the
@@ -170,7 +172,7 @@ class Masstree(GuestPlugin):
                 f"--port={ctx.config['port']}"]
         if ctx.native.get("args"):
             argv += ["--", *ctx.native["args"]]
-        env = dict(MASSTREE_MUX_STATS=str(ctx.work / STATS_FILE))
+        env = {} if ctx.config["stock"] else dict(MASSTREE_MUX_STATS=str(ctx.work / STATS_FILE))
         ctx.masstree.update(argv=argv, env=env, cpus=ctx.cpus["target"])
         return Server(argv, env=env)
 
@@ -235,7 +237,8 @@ class Masstree(GuestPlugin):
             ctx.measure_results(points=[], problems=problems)
             return problems
         # first: it marks the placement the Observer's stands beside
-        sweep = load.Sweep(ctx, "masstree", config["port"], [load.OwnerStats(ctx.work / STATS_FILE)])
+        first = [] if config["stock"] else [load.OwnerStats(ctx.work / STATS_FILE)]
+        sweep = load.Sweep(ctx, "masstree", config["port"], first)
         problems = sweep.sweep(workloads(keys, value_size))
         pinned_by = OWNER_PINNED.get(ctx.case["stack"])
         if pinned_by is None:

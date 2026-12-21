@@ -1,6 +1,6 @@
-"""Masstree's host side: its variants and the plan from tests/stacks, its budgets and guest
-configuration, the guest root's modules (every helper guest.py imports is installed next to it) and
-the build-identity checks over fake builds."""
+"""Masstree's host side: its variants (stock and one per stack) and the plan from tests/stacks, its
+budgets and guest configuration, the guest root's modules (every helper guest.py imports is installed
+next to it) and the build-identity checks over fake builds."""
 import ast
 import json
 import os
@@ -25,18 +25,48 @@ MUX = ["mux_epoll_wait", "stack_workers_start", "stack_controller_run"]
 class PlanTest(unittest.TestCase):
     def test_cases(self):
         cases = planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2, 4], everything=True, flamegraphs=True)
-        expected = [(f"{s}-{n}", stacks.case_kind(s, n)) for s in stacks.STACKS for n in (1, 2, 4)
-                    if stacks.case_kind(s, n)]
+        expected = [(f"stock-{n}", "serve") for n in (1, 2, 4)] + \
+            [(f"{s}-{n}", stacks.case_kind(s, n)) for s in stacks.STACKS for n in (1, 2, 4) if stacks.case_kind(s, n)]
         self.assertEqual([(c.name, c.kind) for c in cases], expected)
         self.assertEqual([c.name for c in cases if c.kind == "refuse"], ["fstack-2", "demikernel-2"])
-        self.assertEqual([c.name for c in cases if c.owners == 4], ["linux-4", "ix-4", "ntcp-4"])
+        self.assertEqual([c.name for c in cases if c.owners == 4], ["stock-4", "linux-4", "ix-4", "ntcp-4"])
         self.assertFalse(any(c.flamegraphs for c in cases))
         for case in cases:
-            self.assertEqual((case.variant.attribute, case.stack), (("benchmarks", "masstree", case.variant.name),
-                                                                    case.variant.name))
+            self.assertEqual((case.variant.attribute, case.stack),
+                             (("benchmarks", "masstree", case.variant.name),
+                              "linux" if case.variant.name == "stock" else case.variant.name))
             self.assertEqual(case.native_owners, stacks.native_owners(case.stack, case.owners))
         with self.assertRaisesRegex(Failure, "nope"):
             planning.select(PLUGIN, False, ["nope"])
+
+    def test_stock(self):
+        stock, *variants = PLUGIN.variants
+        self.assertEqual((stock.name, stock.stack, stock.per_owner, stock.passthru), ("stock", "linux", True, ()))
+        self.assertEqual([v.name for v in variants], list(stacks.STACKS))
+        cases = {c.name: c for c in planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["stock,linux"]),
+                                                        [1, 2, 4], measure=True)}
+        self.assertEqual(list(cases), ["stock-1", "stock-2", "stock-4", "linux-1", "linux-2", "linux-4"])
+        for n in (1, 2, 4):
+            # the linux case's owners (mtd's --threads), CPU roles, budget, gate, load and measurement
+            stock_case, linux_case = cases[f"stock-{n}"], cases[f"linux-{n}"]
+            self.assertEqual((stock_case.owners, stock_case.native_owners, stock_case.kind, stock_case.measure),
+                             (n, linux_case.native_owners, "serve", True))
+            self.assertEqual(stacks.roles(stock_case.stack, stock_case.native_owners),
+                             stacks.roles(linux_case.stack, linux_case.native_owners))
+            self.assertEqual(PLUGIN.budget(stock_case), PLUGIN.budget(linux_case))
+            self.assertEqual(PLUGIN.case_roots(stock_case), ("guest", "load"))
+            config, linux = PLUGIN.guest_config(stock_case, {}), PLUGIN.guest_config(linux_case, {})
+            self.assertEqual((config.pop("stock"), linux.pop("stock")), (True, False))
+            self.assertEqual(config, linux)
+        requests, _ = planning.root_requests(PLUGIN, list(cases.values()), "6_12")
+        self.assertEqual(requests["variant.stock"], (("benchmarks", "masstree", "stock"), ()))
+        # the latency breakdown traces socket-mux's workers: no stock build of it
+        with self.assertRaisesRegex(ValueError, "--diagnostic latency-breakdown: stock has no latency-trace build"):
+            planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["stock"]), [1],
+                                diagnostic=stacks.LATENCY_BREAKDOWN)
+        (case,) = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["linux"]), [1],
+                                      diagnostic=stacks.LATENCY_BREAKDOWN)
+        self.assertEqual(case.variant.attribute, ("benchmarks-trace", "masstree", "linux"))
 
     def test_roots(self):
         cases = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["linux,ntcp"]), [1, 2, 4])
@@ -136,6 +166,7 @@ class PlanTest(unittest.TestCase):
                          (2117, 8192, 100000, 64))
         self.assertEqual(config["seconds"], dict(probe=5, request=30, gate=300, preload=300, stop=30, kill=10))
         self.assertIsNone(config["build"])
+        self.assertFalse(config["stock"])
         self.assertEqual((PLUGIN.ports, PLUGIN.requirements, PLUGIN.guest_roots), ((2117,), (), ("guest",)))
         json.dumps(config)
 
@@ -185,7 +216,9 @@ class BuildIdentityTest(unittest.TestCase):
             for key in ("backendLibs", "custom_dpdk"):
                 (self.tmp / f"{name}-{key}").mkdir()
                 passthru[key] = str(self.tmp / f"{name}-{key}")
-        self.builds[name] = dict(backend=backend or name, path=str(output), backendLibs=passthru.get("backendLibs"),
+        # the evaluated backend (default.nix): the variant's own unless given, none of stock
+        evaluated = backend if backend is not None else None if name == "stock" else name
+        self.builds[name] = dict(backend=evaluated, path=str(output), backendLibs=passthru.get("backendLibs"),
                                  custom_dpdk=passthru.get("custom_dpdk"))
         (self.tmp / "guest/share/stackbench-plugin/builds.json").write_text(json.dumps(self.builds))
         return dict(variant=str(output), passthru=passthru, roots=self.roots)
@@ -205,6 +238,40 @@ class BuildIdentityTest(unittest.TestCase):
         PLUGIN.check_build(self.cases["caladan-2"], built, None)
         self.assertIs(PLUGIN.identities["caladan-1"], PLUGIN.identities["caladan-2"])
         self.assertEqual(PLUGIN.guest_config(self.cases["caladan-2"], built)["build"]["variant"], "caladan")
+
+    def test_stock(self):
+        built = self.variant("stock", ["main", "Clp_NewParser"], imported=["accept", "epoll_wait"], libs=False)
+        identity = self.check("stock-1", built)
+        self.assertEqual((identity["variant"], identity["backend"], identity["backendLibs"]), ("stock", None, None))
+        # every owner count of stock runs the one build
+        for n in (1, 2, 4):
+            PLUGIN.check_build(self.cases[f"stock-{n}"], built, None)
+        self.assertIs(PLUGIN.identities["stock-1"], PLUGIN.identities["stock-4"])
+        self.assertEqual(PLUGIN.guest_config(self.cases["stock-4"], built)["build"]["variant"], "stock")
+
+    def test_a_socket_mux_build_is_not_stock(self):
+        with self.assertRaisesRegex(Exception, r"stock-1: the stock binary carries \['mux_epoll_wait', "
+                                    r"'stack_workers_start', 'stack_controller_run'\]"):
+            self.check("stock-1", self.variant("stock", MUX, libs=False))
+        shutil.rmtree(self.tmp / "masstree-stock")
+        with self.assertRaisesRegex(Exception, r"the stock binary carries \['stack_controller_run'\]"):
+            self.check("stock-2", self.variant("stock", ["main"], imported=["stack_controller_run"], libs=False))
+        shutil.rmtree(self.tmp / "masstree-stock")
+        with self.assertRaisesRegex(Exception, "evaluated backend is 'linux'"):
+            self.check("stock-1", self.variant("stock", ["main"], backend="linux", libs=False))
+        # the linux variant's build in stock's place, and stock's in the linux variant's
+        linux = self.variant("linux", MUX, libs=False)
+        with self.assertRaisesRegex(Exception, "stock-1: built .*masstree-linux, evaluated .*masstree-stock"):
+            self.check("stock-1", linux)
+        with self.assertRaisesRegex(Exception, r"linux-1: not the socket-mux build, missing \['mux_epoll_wait', "
+                                    r"'stack_workers_start'\]"):
+            self.check("linux-1", self.swap("linux", "stock"))
+
+    def swap(self, name, other):
+        """The build of `other` where variant `name`'s is evaluated."""
+        self.builds[name] = dict(self.builds[name], path=self.builds[other]["path"])
+        (self.tmp / "guest/share/stackbench-plugin/builds.json").write_text(json.dumps(self.builds))
+        return dict(variant=self.builds[other]["path"], passthru={}, roots=self.roots)
 
     def test_wrong_builds_are_refused(self):
         with self.assertRaisesRegex(Exception, "not the socket-mux build"):

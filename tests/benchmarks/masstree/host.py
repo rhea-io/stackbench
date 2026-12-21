@@ -1,11 +1,14 @@
-"""Masstree's host side: one variant per stack (.#benchmarks.masstree.<stack>: mtd on socket-mux,
-one worker per owner), the correctness gate's and the load's key sets, the budgets and the
-build-identity checks before any VM boots.
+"""Masstree's host side: the stock binary (.#benchmarks.masstree.stock: upstream mtd on kernel
+sockets) and one variant per stack (.#benchmarks.masstree.<stack>: mtd on socket-mux, one worker per
+owner), the correctness gate's and the load's key sets, the budgets and the build-identity checks
+before any VM boots.
 
     tests/run.py --benchmark masstree --all --workers 1,2,4 --pf PF --out DIR
 
-The guest side gets every bound through guest_config(). Flamegraphs are off; a profile point
-(--profile-point, load.Sweep) is budgeted.
+Stock has a case per owner count, as the linux variant (stack linux, the same CPU roles): its
+--threads TCP threads are the owners its handshakes name. It has no latency-trace build. The guest
+side gets every bound through guest_config(). Flamegraphs are off; a profile point (--profile-point,
+load.Sweep) is budgeted.
 """
 from dataclasses import replace
 import hashlib
@@ -17,6 +20,7 @@ from harness import elf, load
 from harness.plugin import Budget, HostPlugin, Variant
 import stacks
 
+STOCK = "stock"
 PORT = 2117
 # In the guest root (default.nix): each variant's identity as evaluated and the client's interpreter.
 BUILDS = "share/stackbench-plugin/builds.json"
@@ -43,6 +47,8 @@ LOAD_WORKLOADS = ("get95", "get50")
 # Symbols of socket-mux and the stack executor in every variant, and per backend one prefix of
 # its native API, defined or imported from the stack's library.
 MUX_SYMBOLS = ("mux_epoll_wait", "stack_workers_start")
+# Symbols of socket-mux and the stack executor stock carries none of, defined or imported.
+NOT_STOCK = MUX_SYMBOLS + ("stack_controller_run",)
 ADAPTER = {"linux": ("mux_epoll_wait",), "gvisor": ("gvisor_",), "ix": ("ix_",), "mtcp": ("mtcp_",),
            "tas": ("tas_",), "caladan": ("tcp_readv2", "tcp_dial_nonblocking", "tcp_qclose"),
            "seastar": ("_ZN7seastar",), "vpp": ("vppcom_",), "iip": ("iip_",),
@@ -81,7 +87,8 @@ def sha256(path):
 def build_identity(case, built):
     """The built variant against its evaluated identity (the guest root's builds.json: backend,
     output, the variant's backendLibs and custom_dpdk), its executable and its symbols (socket-mux,
-    the stack executor and the backend's native API), and the guest root's tools."""
+    the stack executor and the backend's native API; none of them in stock), and the guest root's
+    tools."""
     name = case.variant.name
     output = Path(built["variant"])
     executable = output / EXECUTABLE
@@ -92,7 +99,8 @@ def build_identity(case, built):
     require(name in identities, f"{case.name}: no evaluated identity of {name}")
     identity = identities[name]
     require(identity["path"] == str(output), f"{case.name}: built {output}, evaluated {identity['path']}")
-    require(identity["backend"] == name, f"{case.name}: the evaluated backend is {identity['backend']!r}")
+    require(identity["backend"] == (None if name == STOCK else name),
+            f"{case.name}: the evaluated backend is {identity['backend']!r}")
     passthru = built.get("passthru", {})
     for key in stacks.guest_roots(case.stack):
         require(passthru.get(key), f"{case.name}: the variant has no {key}")
@@ -101,10 +109,14 @@ def build_identity(case, built):
         require(Path(passthru[key]).is_dir(), f"{case.name}: missing {key} {passthru[key]}")
     binary = elf.read(executable)
     symbols = binary.defined | binary.imported
-    missing = [s for s in MUX_SYMBOLS if s not in binary.defined]
-    require(not missing, f"{case.name}: not the socket-mux build, missing {missing}")
-    require(any(s.startswith(ADAPTER[name]) for s in symbols),
-            f"{case.name}: no {'|'.join(ADAPTER[name])} symbol of the {name} backend")
+    if name == STOCK:
+        carried = [s for s in NOT_STOCK if s in symbols]
+        require(not carried, f"{case.name}: the stock binary carries {carried}")
+    else:
+        missing = [s for s in MUX_SYMBOLS if s not in binary.defined]
+        require(not missing, f"{case.name}: not the socket-mux build, missing {missing}")
+        require(any(s.startswith(ADAPTER[name]) for s in symbols),
+                f"{case.name}: no {'|'.join(ADAPTER[name])} symbol of the {name} backend")
     if case.diagnostic == stacks.LATENCY_BREAKDOWN:
         require(TRACE_SYMBOL in binary.defined,
                 f"{case.name}: not the latency-trace build, missing {TRACE_SYMBOL}")
@@ -119,7 +131,8 @@ class MasstreePlugin(HostPlugin):
     name = "masstree"
     attribute = ("tests", "benchmarks", "masstree")
     guest_roots = ("guest",)
-    variants = tuple(Variant(stack, stack, ("benchmarks", "masstree", stack)) for stack in stacks.STACKS)
+    variants = (Variant(STOCK, "linux", ("benchmarks", "masstree", STOCK)),) + \
+        tuple(Variant(stack, stack, ("benchmarks", "masstree", stack)) for stack in stacks.STACKS)
     ports = (PORT,)
     load_workloads = LOAD_WORKLOADS
     # mtd's listen() on the load port (benchmarks/masstree/mtd.cc).
@@ -131,7 +144,10 @@ class MasstreePlugin(HostPlugin):
         self.identities, self.verified = {}, {}
 
     def variant_for_diagnostic(self, variant, diagnostic):
-        if diagnostic == stacks.LATENCY_BREAKDOWN and variant.stack in ("linux", "ntcp", "caladan"):
+        if diagnostic != stacks.LATENCY_BREAKDOWN:
+            return variant
+        require(variant.name != STOCK, f"--diagnostic {diagnostic}: {STOCK} has no latency-trace build")
+        if variant.stack in ("linux", "ntcp", "caladan"):
             return replace(variant, attribute=("benchmarks-trace", "masstree", variant.stack))
         return variant
 
@@ -156,7 +172,8 @@ class MasstreePlugin(HostPlugin):
         self.identities[case.name] = self.verified[built["variant"]]
 
     def guest_config(self, case, built):
-        config = dict(port=PORT, gate_keys=GATE_KEYS, load_keys=LOAD_KEYS, value_size=VALUE_SIZE,
+        config = dict(stock=case.variant.name == STOCK, port=PORT, gate_keys=GATE_KEYS, load_keys=LOAD_KEYS,
+                      value_size=VALUE_SIZE,
                       seconds=dict(probe=PROBE_SECONDS, request=REQUEST_SECONDS, gate=GATE_SECONDS,
                                    preload=PRELOAD_SECONDS, stop=STOP_SECONDS, kill=KILL_SECONDS),
                       build=self.identities.get(case.name))

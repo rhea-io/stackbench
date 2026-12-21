@@ -339,6 +339,12 @@ class MeasureTest(unittest.TestCase):
         self.assertEqual([type(hook) for hook in first], [load.OwnerStats])
         self.assertEqual((first[0].path, first[0].counters), (self.tmp / "owner-stats.json", ("accepted",)))
         self.assertEqual(self.ctx.load_hook, ["observer"])
+        # stock keeps no owners' statistics
+        seen.clear()
+        self.ctx.config = HOST.guest_config(replace(CASES["stock-4"], measure=True), {})
+        with patch.object(load, "Sweep", self.fake_sweep([], seen)):
+            self.assertEqual(self.run_measure(), [])
+        self.assertEqual(seen, [[]])
 
     def test_ix_owners_are_checked_on_their_own_target_cpus(self):
         # IX: socket-mux pins owner k to target CPU k; every mtd thread stays on the target CPUs
@@ -470,6 +476,23 @@ class WholeCaseTest(unittest.TestCase):
         self.assertEqual((irqs["rule"], irqs["cpus"]), (case.CLIENT_IRQ_RULE, list(range(9, 16))))
         self.assertEqual([(p["channel"], p["cpu"]) for p in irqs["pinned"].values()], [(k, 9 + k) for k in range(7)])
         self.assertEqual([p["cpus"] for p in irqs["async"].values()], [list(range(9, 16))])
+
+    def test_stock_runs_the_linux_case_without_owner_statistics(self):
+        record, out = self.run_case("stock-2", measure=True)
+        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertEqual(record["server"]["cpus"], stacks.roles("linux", 2)["target"])
+        masstree = json.loads((out / "masstree.json").read_text())
+        self.assertEqual((masstree["argv"][1:3], masstree["env"]), (["--no-log", "--threads=2"], {}))
+        self.assertEqual(masstree["stop"], dict(signal="SIGINT", exit_status=0))
+        self.assertEqual(sorted(masstree["gate"]["per_owner"]), ["0", "1"])
+        result = json.loads((out.parent / "measure.json").read_text())
+        self.assertEqual(len(result["results"]["points"]), 10)
+        self.assertFalse(any("owner_stats" in point for point in result["results"]["points"]))
+        self.assertFalse((out / "owner-stats.json").exists())
+        # its gate fails as the linux case's does
+        record, _ = self.run_case("stock-1", dict(FAKE_WRONG="1"))
+        self.assertFalse(record["passed"])
+        self.assertTrue(any("gate:00042" in p for p in record["problems"]), record["problems"])
 
     def test_a_wrong_answer_fails_the_case(self):
         record, _ = self.run_case("linux-1", dict(FAKE_WRONG="1"))

@@ -1,17 +1,17 @@
 # The Masstree plugin's derivations: the guest root (the guest module and its client, each
 # variant's identity as evaluated for the build-identity checks, and bin/masstree-test-python, the
-# client's interpreter), the plugin's own sandbox test: whole cases of the real Linux variant on
-# loopback, and the measure-mode load roots: xylem (bin/xylem) and linuxptp (bin/hwstamp_ctl).
+# client's interpreter), the plugin's own sandbox test: whole cases of the real stock binary and
+# Linux variant on loopback, and the measure-mode load roots: xylem (bin/xylem) and linuxptp (bin/hwstamp_ctl).
 { pkgs, benchmarks, benchmarks-trace ? { }, xylem }:
 let
   inherit (pkgs) lib;
   masstree = benchmarks.masstree;
   masstreeTrace = benchmarks-trace.masstree or { };
 
-  # The variants of the stacks, with what the build checks compare: paths only (no build of any
-  # variant follows from the guest root). Linux's socket-mux has no backendLibs ("").
+  # The stock binary and the variants of the stacks, with what the build checks compare: paths only
+  # (no build of any variant follows from the guest root). Linux's socket-mux has no backendLibs ("").
   variants = lib.filterAttrs
-    (name: value: lib.isDerivation value && (value.backend or null) == name)
+    (name: value: lib.isDerivation value && (name == "stock" || (value.backend or null) == name))
     masstree;
   traceVariants = lib.filterAttrs
     (name: value: lib.isDerivation value && (value.backend or null) == name)
@@ -46,6 +46,7 @@ let
 
   selftest = pkgs.runCommand "stackbench-masstree-selftest"
     {
+      MASSTREE_STOCK = masstree.stock;
       MASSTREE_VARIANT = masstree.linux;
       MASSTREE_GUEST_ROOT = guest;
     } ''
