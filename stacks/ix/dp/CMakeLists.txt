@@ -116,6 +116,12 @@ else()
     endif()
 endif()
 
+if (NOT TCP_FIN_WAIT_TIMEOUT STREQUAL "")
+    target_compile_definitions(ix_kernel PRIVATE
+        TCP_FIN_WAIT_TIMEOUT=${TCP_FIN_WAIT_TIMEOUT}
+    )
+endif()
+
 set(INCLUDE_DIRECTORIES
     ${CMAKE_CURRENT_SOURCE_DIR}/../inc
     ${CMAKE_CURRENT_SOURCE_DIR}/../inc/lwip

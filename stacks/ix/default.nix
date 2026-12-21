@@ -9,11 +9,23 @@ let
     , compiler ? "gcc"
     , local_dev ? false
     , latency_trace ? false
+      # lwIP's TCP_FIN_WAIT_TIMEOUT (inc/lwip/lwip/tcp_impl.h) in milliseconds:
+      # how long tcp_slowtmr (dp/net/tcp.c) keeps a connection its application
+      # closed in FIN_WAIT_2. null: tcp_impl.h's own 20000, compiled as by
+      # every build before it. A build with it records the value its TCP was
+      # compiled with in share/ix/build.json, which tests/stacks verifies.
+    , tcp_fin_wait_timeout_ms ? null
     }:
     let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
+      finWaitArgs =
+        assert pkgs.lib.assertMsg
+          (tcp_fin_wait_timeout_ms == null || (builtins.isInt tcp_fin_wait_timeout_ms && tcp_fin_wait_timeout_ms > 0))
+          "tcp_fin_wait_timeout_ms is a positive number of milliseconds or null";
+        pkgs.lib.optionalString (tcp_fin_wait_timeout_ms != null)
+          " -DTCP_FIN_WAIT_TIMEOUT=${toString tcp_fin_wait_timeout_ms}";
 
       selectedStdenv = libs.selectStdenv {
         inherit compiler profiling build_type sanitizer;
@@ -232,7 +244,7 @@ let
       ];
 
       configurePhase = ''
-        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out${finWaitArgs}
       '';
 
       buildPhase = ''
@@ -241,6 +253,18 @@ let
 
       installPhase = ''
         cmake --install build
+      '' + pkgs.lib.optionalString (tcp_fin_wait_timeout_ms != null) ''
+        # The TCP_FIN_WAIT_TIMEOUT dp/net/tcp.c was compiled with, from its compile command.
+        mkdir -p $out/share/ix
+        python3 -I -c '
+        import json, re, sys
+        commands = [e["command"] for e in json.load(open("build/compile_commands.json"))
+                    if e["file"].endswith("/dp/net/tcp.c")]
+        found = [re.findall(r"\s-DTCP_FIN_WAIT_TIMEOUT=(\S+)", command) for command in commands]
+        if found != [["${toString tcp_fin_wait_timeout_ms}"]]:
+            sys.exit(f"dp/net/tcp.c is compiled with TCP_FIN_WAIT_TIMEOUT {found}, not once ${toString tcp_fin_wait_timeout_ms}")
+        json.dump(dict(TCP_FIN_WAIT_TIMEOUT=int(found[0][0])), sys.stdout)
+        ' > $out/share/ix/build.json
       '' + pkgs.lib.optionalString local_dev ''
         mkdir -p $out/share/ix
         cp -r build $out/share/ix/build

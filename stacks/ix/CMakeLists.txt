@@ -11,6 +11,11 @@ option(DUNE_MODE "enable DUNE mode to isolate data plane" OFF)
 option(TRACEPOINT "enable LTTng tracepoint" OFF)
 set(SANITIZER "" CACHE STRING "enable sanitizer (address, thread, or empty for none)")
 set_property(CACHE SANITIZER PROPERTY STRINGS "" "address" "thread")
+set(TCP_FIN_WAIT_TIMEOUT "" CACHE STRING
+    "FIN_WAIT_2 timeout of a closed connection in milliseconds (inc/lwip/lwip/tcp_impl.h), empty for its default")
+if (NOT TCP_FIN_WAIT_TIMEOUT STREQUAL "" AND NOT TCP_FIN_WAIT_TIMEOUT MATCHES "^[1-9][0-9]*$")
+    message(FATAL_ERROR "TCP_FIN_WAIT_TIMEOUT ${TCP_FIN_WAIT_TIMEOUT} is not a positive number of milliseconds")
+endif()
 
 set(CMAKE_PREFIX_PATH ${CMAKE_PREFIX_PATH} ${CMAKE_CURRENT_BINARY_DIR}/deps/deps)
 
