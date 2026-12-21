@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import knot_load  # noqa: E402  (next to host.py)
 
 TWELVE = ["linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "iip", "fstack", "demikernel", "ntcp"]
-SOURCE = dict(version="3.6.2", release=dict(sha256="ab" * 32))
+UPSTREAM_HASH = "sha256-" + "A" * 43 + "="
 SYMBOLS = ("kb_answer", "kb_backend", "knot_pkt_parse", "process_query_layer", "mux_socket", "stack_workers_start")
 
 
@@ -169,8 +169,11 @@ class BuildIdentityTest(unittest.TestCase):
         self.knot = plugins.load("knot")
         # The loaded host.py's globals (plugins.load does not register it as a module).
         self.host = HostModule(type(self.knot).budget.__globals__)
-        self.source = self.tmp / "source.json"
-        self.source.write_text(json.dumps(SOURCE))
+        # A benchmarks/knot of its own: default.nix's version, upstream.json's source.
+        self.source = self.tmp / "knot"
+        self.source.mkdir()
+        (self.source / "default.nix").write_text('let\n  version = "3.6.2";\nin\n{ }\n')
+        (self.source / "upstream.json").write_text(json.dumps(dict(sources=[dict(dir="upstream", hash=UPSTREAM_HASH)])))
         self.cases = {c.name: c for c in planning.make_cases(self.knot, self.knot.variants, [1, 2])}
         self.dpdk = self.tmp / "dpdk"
         (self.dpdk / "lib/pkgconfig").mkdir(parents=True)
@@ -185,7 +188,7 @@ class BuildIdentityTest(unittest.TestCase):
         (output / "share/knot").mkdir(parents=True)
         elf(output / "bin/knot-bench", symbols, build_id, undefined=("memcpy",))
         os.chmod(output / "bin/knot-bench", 0o755)
-        info = dict(schema_version=1, backend=backend, version="3.6.2", release_sha256="ab" * 32,
+        info = dict(schema_version=2, backend=backend, version="3.6.2", upstream_hash=UPSTREAM_HASH,
                     backendLibs=None if backend == "linux" else str(self.libs), custom_dpdk=str(self.dpdk))
         info.update(changes)
         (output / "share/knot/build.json").write_text(json.dumps(info))
@@ -237,8 +240,8 @@ class BuildIdentityTest(unittest.TestCase):
         other.mkdir()
         for name, changes, message in (
                 ("linux-1", dict(version="3.6.1"), "release metadata"),
-                ("linux-1", dict(schema_version=2), "release metadata"),
-                ("linux-1", dict(release_sha256="cd" * 32), "release checksum"),
+                ("linux-1", dict(schema_version=1), "release metadata"),
+                ("linux-1", dict(upstream_hash="sha256-" + "B" * 43 + "="), "upstream hash mismatch"),
                 ("tas-1", dict(backend="linux"), "installed backend"),
                 ("tas-1", dict(backendLibs=str(other)), "installed backendLibs"),
                 ("linux-2", dict(backendLibs=str(self.libs)), "installed backendLibs"),
@@ -247,6 +250,13 @@ class BuildIdentityTest(unittest.TestCase):
             with self.subTest(case=name, changes=changes):
                 with self.assertRaisesRegex(ValueError, message):
                     self.check(name, self.variant(self.cases[name].stack, **changes))
+
+    def test_the_release_is_default_nixs_version_and_upstream_jsons_hash(self):
+        self.assertEqual(self.host.pinned_source(self.source), ("3.6.2", UPSTREAM_HASH))
+        # a second version in default.nix is ambiguous
+        (self.source / "default.nix").write_text('  version = "3.6.2";\n  version = "3.6.1";\n')
+        with self.assertRaisesRegex(ValueError, "not one Knot version"):
+            self.host.pinned_source(self.source)
 
     def test_missing_symbols_or_executable_are_refused_and_a_missing_build_id_is_recorded(self):
         with self.assertRaisesRegex(ValueError, r"missing real engine/transport symbols \['mux_socket'\]"):

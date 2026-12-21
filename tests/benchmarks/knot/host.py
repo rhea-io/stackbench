@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 
 from harness import load
 from harness.elf import elf_identity
@@ -21,7 +22,7 @@ import stacks
 from stacks import native
 
 ROOT = Path(__file__).resolve().parents[3]
-SOURCE = ROOT / "benchmarks/knot/source.json"
+SOURCE = ROOT / "benchmarks/knot"
 PORT = 5353
 IDLE_MS = 700
 MAX_CLIENTS = 16
@@ -97,17 +98,28 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def pinned_source(component):
+    """(version, upstream hash) of the Knot release `component` (benchmarks/knot) builds:
+    default.nix's version and its upstream.json source's hash."""
+    versions = re.findall(r'^\s*version = "([^"]+)";', (Path(component) / "default.nix").read_text(), re.M)
+    require(len(versions) == 1, f"{component}/default.nix: not one Knot version but {versions}")
+    sources = json.loads((Path(component) / "upstream.json").read_text())["sources"]
+    require(len(sources) == 1, f"{component}/upstream.json: not one source but {len(sources)}")
+    return versions[0], sources[0]["hash"]
+
+
 def build_identity(case, built, source):
-    """The installed build against benchmarks/knot/source.json and the evaluated
-    variant (its passthru backendLibs and custom_dpdk, when the stack has them)."""
+    """The installed build against the release `source` (benchmarks/knot, pinned_source) and
+    the evaluated variant (its passthru backendLibs and custom_dpdk, when the stack has them)."""
     output = Path(built["variant"])
     executable = output / "bin/knot-bench"
     require(executable.is_file() and os.access(executable, os.X_OK), f"{case.name}: {executable} is not an executable")
     info = json.loads((output / "share/knot/build.json").read_text())
-    provenance = json.loads(Path(source).read_text())
-    require(info.get("schema_version") == 1 and info.get("version") == provenance["version"],
-            f"{case.name}: release metadata {info.get('version')!r}, source.json has {provenance['version']!r}")
-    require(info.get("release_sha256") == provenance["release"]["sha256"], f"{case.name}: release checksum mismatch")
+    version, upstream_hash = pinned_source(source)
+    require(info.get("schema_version") == 2 and info.get("version") == version,
+            f"{case.name}: release metadata schema {info.get('schema_version')!r} version {info.get('version')!r}, "
+            f"expected schema 2 and default.nix's {version!r}")
+    require(info.get("upstream_hash") == upstream_hash, f"{case.name}: upstream hash mismatch")
     require(info.get("backend") == case.variant.name, f"{case.name}: installed backend {info.get('backend')!r}")
     passthru = built.get("passthru", {})
     if "backendLibs" in passthru:
@@ -128,7 +140,7 @@ def build_identity(case, built, source):
     require(not missing, f"{case.name}: missing real engine/transport symbols {missing}")
     # Recorded, as today: Nix's linker adds no build ID unless asked to.
     return dict(executable=str(executable), executable_sha256=sha256(executable), elf_build_id=build_id,
-                version=info["version"], release_sha256=info["release_sha256"], backend=info["backend"],
+                version=info["version"], upstream_hash=info["upstream_hash"], backend=info["backend"],
                 backendLibs=info.get("backendLibs"), custom_dpdk=info.get("custom_dpdk"))
 
 
