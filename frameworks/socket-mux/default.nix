@@ -51,9 +51,14 @@ let
       # -fPIC archives (this one and the executor's), for consumers that link
       # a PIE with another compiler than this one.
     , pic ? false
+      # IX's TCP_FIN_WAIT_TIMEOUT in milliseconds (stacks/ix makeIX's
+      # tcp_fin_wait_timeout_ms); null: IX's own.
+    , ix_tcp_fin_wait_timeout_ms ? null
     }:
       assert pkgs.lib.assertMsg (!seastarPrivateAllocator || backend == "seastar")
         "Private Seastar allocator is only available for the Seastar backend";
+      assert pkgs.lib.assertMsg (ix_tcp_fin_wait_timeout_ms == null || backend == "ix")
+        "ix_tcp_fin_wait_timeout_ms requires the ix backend";
       assert pkgs.lib.assertMsg (ntcp_loopback || backend == "ntcp")
         "ntcp_loopback is only for the ntcp backend";
       assert pkgs.lib.assertMsg (!ntcp_rx_poll_window || backend == "ntcp")
@@ -122,7 +127,10 @@ let
           else if backend == "ix" then
             ix.makeIX
               ({ inherit profiling tracepoint sanitizer build_type compiler; }
-                // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
+                // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; }
+                // pkgs.lib.optionalAttrs (ix_tcp_fin_wait_timeout_ms != null) {
+                tcp_fin_wait_timeout_ms = ix_tcp_fin_wait_timeout_ms;
+              })
           else if backend == "mtcp" then
             mtcp.makeMTCP
               ({ inherit profiling tracepoint sanitizer build_type compiler; }
@@ -240,10 +248,11 @@ let
     , ntcp_rx_poll_window ? false
     , ntcp_loopback ? true
     , pic ? false
+    , ix_tcp_fin_wait_timeout_ms ? null
     }:
     let
       socketMuxLib = makeSocketMuxLib {
-        inherit profiling tracepoint latency_trace sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window pic;
+        inherit profiling tracepoint latency_trace sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window pic ix_tcp_fin_wait_timeout_ms;
       };
     in
     let
