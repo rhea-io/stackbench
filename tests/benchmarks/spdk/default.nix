@@ -3,8 +3,10 @@
 # bin/spdk-test-python, the client's and sampler's interpreter, and bin/spdk-tcpdump, the measured
 # windows' capture), the measure-mode client root: the Linux variant (bin/spdk_nvmf_perf, SPDK's
 # initiator over the client namespace's kernel TCP) and the measure-mode load root: xylem
-# (bin/xylem). No sandbox test: the target needs EAL, which the build sandbox does not run
-# (benchmarks/spdk/tests/runtime_smoke.py runs outside it).
+# (bin/xylem). No sandbox test of the target: it needs EAL, which the build sandbox does not run
+# (benchmarks/spdk/tests/runtime_smoke.py runs outside it). `selftest` compares guest.py's
+# FIXED_RECEIVE_BUFFERS and CAPPED_RECEIVE_BUFFERS with the adapters' and the stacks' sources, which
+# tests.selftest's tree lacks.
 { pkgs, benchmarks, xylem }:
 let
   inherit (pkgs) lib;
@@ -37,9 +39,42 @@ let
     chmod 555 $out/bin/spdk-test-python
     ln -s ${pkgs.tcpdump}/bin/tcpdump $out/bin/spdk-tcpdump
   '';
+
+  src = lib.fileset.toSource {
+    root = ../../..;
+    fileset = lib.fileset.unions [
+      ../../harness
+      ../../guest/agent
+      ../../stacks
+      ../../selftest
+      ./.
+      ../../../frameworks/socket-mux/src
+      ../../../benchmarks/spdk/src/userspace_tcp/sock_internal.h
+      ../../../stacks/caladan/runtime/net/tcp.h
+      ../../../stacks/demikernel/src/rust/runtime/network/config/tcp.rs
+      ../../../stacks/fstack/freebsd/kern/uipc_sockbuf.c
+      ../../../stacks/fstack/freebsd/netinet/tcp_input.c
+      ../../../stacks/fstack/freebsd/sys/param.h
+      ../../../stacks/fstack/freebsd/sys/sockbuf.h
+      ../../../stacks/iip/iip/main.c
+      ../../../stacks/mtcp/mtcp/core.c
+      ../../../stacks/seastar/include/seastar/net/tcp.hh
+      ../../../stacks/tas/lib/sockets/control.c
+      ../../../stacks/tas/tas/config.c
+      ../../../stacks/vpp/src/vcl/vcl_cfg.c
+    ];
+  };
+
+  selftest = pkgs.runCommand "stackbench-spdk-selftest" { } ''
+    cp -r ${src} work
+    chmod -R u+w work
+    cd work/tests/benchmarks/spdk
+    PYTHONPATH=$PWD/../.. ${guest}/bin/spdk-test-python -B -m unittest -v test_guest.ReceiveBuffersSourceTest
+    touch $out
+  '';
 in
 {
-  inherit guest;
+  inherit guest selftest;
 
   # spdk_nvmf_perf of the Linux variant.
   client = spdk.linux;

@@ -6,8 +6,10 @@ guest's real case phase with the fake target (a gate, a wrong read, a refusal, a
 fake Xylem and a fake spdk_nvmf_perf)."""
 from dataclasses import asdict, replace
 import json
+import math
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -281,14 +283,19 @@ FAKE_TARGET = textwrap.dedent(f'''\
         # utcp's line per queue pair (userspace_tcp.c utcp_sock_set_recvbuf), or SPDK's warning of a
         # refused SO_RCVBUF (FAKE_RCVBUF_REFUSED)
         if os.environ.get("FAKE_RCVBUF_REFUSED"):
-            print("[2026-11-12 00:00:00.000000] tcp.c:2309:nvmf_tcp_qpair_sock_init: *ERROR*: Unable to allocate "
-                  "enough memory for receive buffer size=33344.", file=sys.stderr, flush=True)
+            print("[2026-12-21 21:56:38.913312] tcp.c:2310:nvmf_tcp_icreq_handle: *WARNING*: Unable to allocate "
+                  "enough memory for receive buffer on tqpair=0x7f152002c720 with size=33344", file=sys.stderr,
+                  flush=True)
         elif not stock:
             print(f"utcp buffers: source port {{peer[1]}} owner {{owner}} requested 2097152 SO_RCVBUF 425984 "
                   f"(errno 0) SO_SNDBUF 425984 (errno 0)", file=sys.stderr, flush=True)
         threading.Thread(target=serve, args=(conn, owner), daemon=True).start()
         count += 1
 ''')
+
+# SPDK's warning of a refused SO_RCVBUF, as in caladan-1's server log of 2026-12-21
+REFUSED = ("[2026-12-21 21:56:38.913312] tcp.c:2310:nvmf_tcp_icreq_handle: *WARNING*: Unable to allocate enough memory "
+           "for receive buffer on tqpair=0x7f152002c720 with size=33344\n")
 
 # spdk_nvmf_perf's output, printed by nvmf_perf.c's own printf formats (print_periodic_performance,
 # print_performance) from a C program with these values: two workers, then the Total row; the table
@@ -854,15 +861,15 @@ class WindowsTest(unittest.TestCase):
         self.assertIn("sk_rcvbuf", record["sizes_are"])
         self.assertNotIn("effective", record)
         # a refused SO_RCVBUF: utcp's errno and SPDK's warning
-        refused = line.format(40000, 0, -1, 92) + "\n" + guest_module.RECEIVE_BUFFER_WARNING + " size=33344.\n"
+        refused = line.format(40000, 0, -1, 92) + "\n" + REFUSED
         record = guest_module.socket_buffers(refused, "ntcp")
         self.assertEqual((record["qpair"]["so_rcvbuf_errno"], record["receive_buffer_warnings"]), (92, 1))
         self.assertIn("shim", record["sizes_are"])
-        self.assertEqual(guest_module.socket_buffers("", "tas"),
+        self.assertEqual(guest_module.socket_buffers("", "gvisor"),
                          dict(qpair=None, qpairs=0, sizes={}, receive_buffer_warnings=0,
                               sizes_are=guest_module.SIZES_UNCHECKED))
         # stock's posix sock logs no sizes; SPDK's warning still counts
-        record = guest_module.socket_buffers(guest_module.RECEIVE_BUFFER_WARNING + " size=33344.\n", "linux", stock=True)
+        record = guest_module.socket_buffers(REFUSED, "linux", stock=True)
         self.assertEqual((record["qpairs"], record["receive_buffer_warnings"], record["sizes_are"]),
                          (0, 1, guest_module.SIZES_NOT_LOGGED))
 
@@ -887,6 +894,91 @@ class WindowsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             guest_module.socket_buffers("", "linux", ix)
 
+    def test_a_refusal_is_judged_against_a_fixed_receive_buffer(self):
+        judge = self.judge_buffers
+        # recorded with what sets the buffer, no problem
+        record, problems = judge("accept one connection\n" + REFUSED * 2, "caladan")
+        self.assertEqual(problems, [])
+        self.assertEqual((record["qpairs"], record["receive_buffer_warnings"], record["sizes_are"]),
+                         (0, 2, guest_module.SIZES_FIXED))
+        self.assertEqual(record["effective"], dict(
+            by=guest_module.FIXED_RECEIVE_BUFFERS["caladan"]["by"], receive_buffer=32 << 20, refused_with="ENOPROTOOPT",
+            transport_requested=[33344], requested=[2 << 20], covers_request=True))
+        # the transport's size counts, not utcp's 2 MiB: a buffer of exactly that size covers it, whatever utcp
+        # asked for, and one a byte below fails and says so
+        for stack, fixed in guest_module.FIXED_RECEIVE_BUFFERS.items():
+            with self.subTest(stack=stack):
+                size = fixed["size"]
+                self.assertEqual(judge(REFUSED, stack)[1], [])
+                record, problems = judge(REFUSED + REFUSED.replace("33344", str(size)), stack)
+                self.assertEqual((record["effective"]["transport_requested"], record["effective"]["requested"], problems),
+                                 ([33344, size], sorted({2 << 20, max(size, 2 << 20)}), []))
+                record, problems = judge(REFUSED + REFUSED.replace("33344", str(size + 1)), stack)
+                self.assertFalse(record["effective"]["covers_request"])
+                self.assertEqual(len(problems), 1)
+                self.assertIn(f"{stack}'s receive buffer of {size} bytes is below the {size + 1} SPDK's transport asked "
+                              f"for: {fixed['by']}", problems[0])
+        # no queue pair came so far: nothing to cover
+        record, problems = judge("", "seastar")
+        self.assertEqual((record["effective"]["requested"], record["effective"]["covers_request"], problems),
+                         ([], None, []))
+        # a stack that took the option has no fixed buffer any more
+        took = "utcp buffers: source port 1 owner 0 requested 2097152 SO_RCVBUF 4194304 (errno 0) SO_SNDBUF -1 (errno 92)\n"
+        self.assertRegex("\n".join(judge(took, "caladan")[1]), "caladan took SO_RCVBUF of 1 queue pairs")
+        # a warning without its size: what was asked is unknown
+        with self.assertRaisesRegex(ValueError, "1 warnings of a refused SO_RCVBUF, 0 name the size"):
+            judge(guest_module.RECEIVE_BUFFER_WARNING + "\n", "caladan")
+
+    def test_a_refusal_is_judged_against_a_receive_buffer_maximum(self):
+        judge, capped = self.judge_buffers, guest_module.CAPPED_RECEIVE_BUFFERS
+        took = "utcp buffers: source port 1 owner 0 requested 2097152 SO_RCVBUF 1048576 (errno 0) SO_SNDBUF 1048576 (errno 0)\n"
+        self.assertEqual({stack: (kind["maximum"], kind["size"], kind["errno"]) for stack, kind in capped.items()},
+                         dict(tas=(1 << 20, 1 << 20, "ENOMEM"), fstack=(1864135, 65536, "ENOBUFS")))
+        for stack, kind in capped.items():
+            with self.subTest(stack=stack):
+                # utcp's 2 MiB is above the maximum and the buffer kept covers the transport's size: recorded
+                record, problems = judge(REFUSED * 2, stack)
+                self.assertEqual(problems, [])
+                self.assertEqual((record["receive_buffer_warnings"], record["sizes_are"]), (2, guest_module.SIZES_CAPPED))
+                self.assertEqual(record["effective"], dict(
+                    by=kind["by"], receive_buffer=kind["size"], refused_with=kind["errno"], transport_requested=[33344],
+                    requested=[2 << 20], covers_request=True, maximum=kind["maximum"], maximum_by=kind["maximum_by"]))
+                # a kept buffer below the transport's size
+                [problem] = judge(REFUSED.replace("33344", str(kind["size"] + 1)), stack)[1]
+                self.assertIn(f"{stack}'s receive buffer of {kind['size']} bytes is below the {kind['size'] + 1} SPDK's "
+                              f"transport asked for", problem)
+                # an SO_RCVBUF it took is its own, and logged
+                record, problems = judge(took, stack)
+                self.assertEqual((record["qpairs"], problems), (1, []))
+                self.assertNotIn("effective", record)
+                # a refusal of no more than the maximum: once that is 2 MiB, utcp's request is within it
+                for maximum, refused in (((2 << 20) - 1, 0), (2 << 20, 1), (4 << 20, 1)):
+                    with patch.dict(capped, {stack: dict(kind, maximum=maximum)}):
+                        problems = judge(REFUSED, stack)[1]
+                    self.assertEqual(len(problems), refused, problems)
+                    if refused:
+                        self.assertIn(f"{stack} was asked for 2097152 bytes and takes up to {maximum}", problems[0])
+                with self.assertRaisesRegex(ValueError, "1 warnings of a refused SO_RCVBUF, 0 name the size"):
+                    judge(guest_module.RECEIVE_BUFFER_WARNING + "\n", stack)
+
+    def test_a_refusal_everywhere_else_is_a_problem(self):
+        judge = self.judge_buffers
+        ix = dict(config=dict(recv_buffer=524288, send_buffer=524288, mtu=1500))
+        ix["tcp"] = stack_native.ix_tcp(ix["config"])
+        self.assertFalse(set(guest_module.FIXED_RECEIVE_BUFFERS) & set(guest_module.CAPPED_RECEIVE_BUFFERS))
+        others = set(stacks.STACKS) - set(guest_module.FIXED_RECEIVE_BUFFERS) - set(guest_module.CAPPED_RECEIVE_BUFFERS)
+        self.assertEqual(sorted(others), ["gvisor", "ix", "linux", "ntcp"])
+        for stack in others:
+            with self.subTest(stack=stack):
+                record, problems = judge(REFUSED, stack, ix=ix if stack == "ix" else None)
+                self.assertEqual(problems, ["SPDK warned 1 times that the sock refused SO_RCVBUF "
+                                            "('Unable to allocate enough memory for receive buffer')"])
+        self.assertEqual(len(judge(REFUSED, "linux", stock=True)[1]), 1)
+
+    def judge_buffers(self, text, stack, **how):
+        record = guest_module.socket_buffers(text, stack, **how)
+        return record, guest_module.receive_buffer_problems(record, stack)
+
     def test_utcp_buffer_lines_after_a_partial_line(self):
         # each line after a partial line IX left in run 20261113T230435Z-69368764a8f7's logs (IX_PARTIALS)
         line = "utcp buffers: source port {} owner {} requested 2097152 SO_RCVBUF 425984 (errno 0) SO_SNDBUF 425984 (errno 0)"
@@ -895,6 +987,156 @@ class WindowsTest(unittest.TestCase):
         self.assertEqual([(found["source_port"], found["owner"]) for found in lines], [(40000, 0), (40001, 1), (40002, 2)])
         # the marker up to its line's end only
         self.assertEqual(guest_module.buffer_lines(line.format(40000, 0) + " more\n"), [])
+
+
+# What sets each size of FIXED_RECEIVE_BUFFERS and CAPPED_RECEIVE_BUFFERS: the stack's source, and its line with
+# the bytes.
+BUFFER_SIZES = {"caladan": ("runtime/net/tcp.h", r"^#define TCP_DEFAULT_WIN\s+(\w+) "),
+                "seastar": ("include/seastar/net/tcp.hh", r"^ +size_t max_receive_buf_size = (\w+);$"),
+                "vpp": ("src/vcl/vcl_cfg.c", r"^  vcl_cfg->rx_fifo_size = \((1 << \d+)\);$"),
+                "iip": ("iip/main.c", r"^#define IIP_CONF_TCP_RX_BUF_BYTES\s+\((\d+)U\)"),
+                "demikernel": ("src/rust/runtime/network/config/tcp.rs", r"^ +receive_window_size: (0x\w+),$"),
+                "mtcp": ("mtcp/core.c", r"RBManagerCreate\(mtcp, (CONFIG\.rcvbuf_size), "),
+                "tas": ("tas/config.c", r"^  c->tcp_rxbuf_len = ([\d *]+);$"),
+                "fstack": ("freebsd/netinet/tcp_input.c", r"^VNET_DEFINE\(int, tcp_recvspace\) = ([\d*]+);$")}
+# And each maximum of CAPPED_RECEIVE_BUFFERS (F-Stack's of its constants).
+BUFFER_MAXIMA = {"tas": ("lib/sockets/control.c", r"^    if \(res <= ([\d *]+)\) \{$"),
+                 "fstack": ("freebsd/kern/uipc_sockbuf.c",
+                            r"^ +\(quad_t\)(SB_MAX \* MCLBYTES / \(MSIZE \+ MCLBYTES\)); /\* adjusted sb_max \*/$")}
+
+
+def c_bytes(text):
+    """The value of a C constant of factors, or of a shift ("1024 * 1024", "0x2000000", "1 << 20")."""
+    base, _, shift = text.partition("<<")
+    return math.prod(int(factor, 0) for factor in base.split("*")) << int(shift or 0)
+
+
+def refuses_receive_buffer(source):
+    """The errno with which the socket-mux adapter `source` (its text) refuses SO_RCVBUF, None where it has the
+    option: it names SO_RCVBUF, or its mux_setsockopt has no refusal of its own for every option it does not
+    name (a guard of the options it takes, or its last statement), as where it hands them to the stack."""
+    body = re.search(r"^int mux_setsockopt\([^)]*\)(?: try)?\s*(\{[^\n]*\}$|\{\n.*?^\})", source, re.M | re.S)
+    assert body, "no mux_setsockopt"
+    guard = re.search(r"if \((?:!\(level == |level != )[^;{}]*\)\s*(?:return fail|reject)\((E\w+)\);", body[1])
+    last = re.search(r"(?:return fail\((E\w+)\);|errno = (E\w+);\s*return -1;)\s*\}$", body[1])
+    if "SO_RCVBUF" in source or not (guard or last):
+        return None
+    return guard[1] if guard else last[1] or last[2]
+
+
+@unittest.skipUnless((HERE.parents[2] / "frameworks/socket-mux/src").is_dir(),
+                     "needs the checkout's frameworks/, stacks/ and benchmarks/ (the plugin's selftest derivation has them)")
+class ReceiveBuffersSourceTest(unittest.TestCase):
+    """FIXED_RECEIVE_BUFFERS is what the sources say: the stacks whose adapter has no SO_RCVBUF, the errno it
+    refuses it with and the size and place of the buffer; an adapter that gains the option fails here. So is
+    CAPPED_RECEIVE_BUFFERS: the maximum, the errno above it and the buffer kept."""
+    ROOT = HERE.parents[2]
+
+    def source(self, stack, name):
+        return (self.ROOT / "stacks" / stack / name).read_text()
+
+    def place(self, stack, name, line):
+        """The one line of the stack's source `name` that matches `line`: how a record cites it, and its group."""
+        lines = enumerate(self.source(stack, name).splitlines(), 1)
+        [(number, found)] = [(i, m) for i, m in ((i, re.search(line, text)) for i, text in lines) if m]
+        return f"(stacks/{stack} {name}:{number})", found[1]
+
+    def configured(self, *names):
+        """What stacks.native.configure() writes and passes for each of the stacks `names`, as one text."""
+        texts = {}
+        for stack in names:
+            with tempfile.TemporaryDirectory() as scratch:
+                native = stack_native.configure(stack, 1, scratch, dict(backendLibs=scratch, custom_dpdk=scratch), "enp0s3",
+                                                4420)
+                texts[stack] = "\n".join([Path(name).read_text() for name in native.files] + native.args
+                                         + (native.daemon.argv if native.daemon else []))
+        return texts
+
+    def adapter(self, stack):
+        return (self.ROOT / "frameworks/socket-mux/src" / (stack + (".cc" if stack == "seastar" else ".c"))).read_text()
+
+    def test_the_list_is_the_adapters_without_the_option(self):
+        found = {stack: refuses_receive_buffer(self.adapter(stack)) for stack in stacks.STACKS}
+        self.assertEqual({stack: errno for stack, errno in found.items() if errno},
+                         {stack: fixed["errno"] for stack, fixed in guest_module.FIXED_RECEIVE_BUFFERS.items()})
+
+    def test_an_adapter_that_gains_the_option_is_noticed(self):
+        for stack, old, new in (
+                ("caladan", "option == SO_RCVLOWAT)) &&", "option == SO_RCVLOWAT || option == SO_RCVBUF)) &&"),
+                ("seastar", "option == SO_RCVLOWAT)) &&", "option == SO_RCVLOWAT || option == SO_RCVBUF)) &&"),
+                ("iip", "if (level != SOL_SOCKET || option != SO_LINGER) return fail(ENOPROTOOPT);\n    if (!value) return",
+                 "if (option != SO_LINGER) return iip_setsockopt(fd, level, option, value, len);\n    if (!value) return"),
+                ("vpp", "    return fail(ENOPROTOOPT);\n}\nint mux_getsockopt", "    return attr(fd, opt, value, len);\n}\n"
+                 "int mux_getsockopt"),
+                ("demikernel", "    return fail(ENOPROTOOPT);\n}\nint mux_socket_process_error",
+                 "    return demi_setsockopt(fd, level, opt, value, len);\n}\nint mux_socket_process_error"),
+                ("mtcp", "    errno = ENOTSUP;\n    return -1;\n}\n\nint mux_remote_getsockname",
+                 "    return mtcp_setsockopt(mtcp_context, sockfd, level, optname, optval, optlen);\n}\n\n"
+                 "int mux_remote_getsockname")):
+            with self.subTest(stack=stack):
+                source = self.adapter(stack)
+                self.assertEqual(source.count(old), 1)
+                self.assertIsNotNone(refuses_receive_buffer(source))
+                self.assertIsNone(refuses_receive_buffer(source.replace(old, new)))
+
+    def test_the_sizes_are_the_sources_and_the_configurations(self):
+        buffers = guest_module.FIXED_RECEIVE_BUFFERS | guest_module.CAPPED_RECEIVE_BUFFERS
+        self.assertEqual(set(BUFFER_SIZES), set(buffers))
+        configured = self.configured("mtcp", "vpp", "demikernel", "tas", "fstack")
+        for stack, buffer in buffers.items():
+            with self.subTest(stack=stack):
+                place, value = self.place(stack, *BUFFER_SIZES[stack])
+                self.assertIn(place, buffer["by"])
+                if stack == "mtcp":
+                    value = re.search(r"^rcvbuf = (\d+)$", configured[stack], re.M)[1]
+                self.assertEqual(c_bytes(value), buffer["size"])
+        # the defaults hold: the configurations set none
+        self.assertNotIn("fifo-size", configured["vpp"])
+        self.assertNotRegex(configured["demikernel"], "receive_window_size|window_scale")
+        self.assertEqual(re.findall(r"^ +window_scale: (\d+),$", self.source("demikernel", BUFFER_SIZES["demikernel"][0]),
+                                    re.M), ["0"])
+        self.assertIn("--ip-addr=", configured["tas"])
+        self.assertNotIn("--tcp-rxbuf-len", configured["tas"])
+        self.assertEqual(re.findall(r"^((?:kern|net)\.[\w.]+)=", configured["fstack"], re.M), ["kern.ipc.somaxconn"])
+
+    def test_the_maxima_and_their_errnos_are_the_sources(self):
+        capped = guest_module.CAPPED_RECEIVE_BUFFERS
+        self.assertEqual(set(BUFFER_MAXIMA), set(capped))
+        found = {stack: self.place(stack, *line) for stack, line in BUFFER_MAXIMA.items()}
+        for stack, (place, _) in found.items():
+            self.assertIn(place, capped[stack]["maximum_by"])
+        # the option reaches the stack: the adapters hand it on
+        self.assertIn("int rc = tas_setsockopt(sockfd, level, optname, optval, optlen);", self.adapter("tas"))
+        self.assertRegex(self.adapter("fstack"), r"case SO_RCVBUF:[^}]*return sizeof\(int\);")
+        self.assertIn(": ff_setsockopt(fd, level, opt, value, len);", self.adapter("fstack"))
+        # TAS: one check for SO_RCVBUF and SO_SNDBUF
+        self.assertEqual(c_bytes(found["tas"][1]), capped["tas"]["maximum"])
+        control = self.source("tas", BUFFER_MAXIMA["tas"][0])
+        option = re.search(r"\(optname == SO_RCVBUF \|\| optname == SO_SNDBUF\)\)\s*\{\s*if \(optlen < .*?\n  \} else if",
+                           control[control.index("int tas_setsockopt("):], re.S)[0]
+        self.assertEqual(re.search(r"if \(res <= [\d *]+\) \{\s*ret = 0;\s*\} else \{\s*errno = (E\w+);", option)[1],
+                         capped["tas"]["errno"])
+        # F-Stack: SO_RCVBUF and autotuning reserve through sbreserve_locked, which refuses above sb_max_adj
+        param, sockbuf, tcp_input = (self.source("fstack", f"freebsd/{name}") for name in (
+            "sys/param.h", "kern/uipc_sockbuf.c", "netinet/tcp_input.c"))
+        msize = int(re.search(r"^#define\s+MSIZE\s+(\d+)\s", param, re.M)[1])
+        self.assertRegex(param, r"(?m)^#define MCLBYTES\s+\(1 << MCLSHIFT\)\s")
+        cluster = 1 << int(re.search(r"^#define MCLSHIFT\s+(\d+)\s", param, re.M)[1])
+        sb_max = c_bytes(re.search(r"^#define\s+SB_MAX\s+\(([\d*]+)\)", self.source("fstack", "freebsd/sys/sockbuf.h"), re.M)[1])
+        self.assertEqual(sb_max * cluster // (msize + cluster), capped["fstack"]["maximum"])
+        self.assertRegex(sockbuf, r"\nsbreserve_locked\([^{]*\{[^}]*?if \(cc > sb_max_adj\)\s*return \(0\);")
+        self.assertEqual(re.search(r"if \(!sbreserve_locked\(sb, cc, so, curthread\)\)\s*error = (E\w+);", sockbuf)[1],
+                         capped["fstack"]["errno"])
+        self.assertRegex(tcp_input, r"if \(!sbreserve_locked\(&so->so_rcv,\s*newsize, so, NULL\)\)\s*"
+                                    r"so->so_rcv\.sb_flags &= ~SB_AUTOSIZE;")
+        self.assertRegex(tcp_input, r"(?m)^VNET_DEFINE\(int, tcp_do_autorcvbuf\) = 1;$")
+
+    def test_utcp_asks_for_its_default_at_least(self):
+        header = (self.ROOT / "benchmarks/spdk/src/userspace_tcp/sock_internal.h").read_text()
+        size = re.search(r"^#define DEFAULT_SO_RCVBUF_SIZE \(([\d *]+)\)$", header, re.M)[1]
+        self.assertEqual(c_bytes(size), guest_module.UTCP_RECEIVE_BUFFER)
+        config = guest_module.target_config(HOST.guest_config(CASES["linux-1"], {}), "198.18.0.1")
+        self.assertNotIn("sock_impl_set_options", json.dumps(config))
 
 
 class ReceiveWindowsTest(unittest.TestCase):
@@ -1341,10 +1583,11 @@ class WholeCaseTest(unittest.TestCase):
         '''))
         (self.load / "bin/xylem").chmod(0o755)
 
-    def run_case(self, name, env=None, measure=False, owner_ends=None, run=""):
+    def run_case(self, name, env=None, measure=False, owner_ends=None, run="", fixed=None, capped=None):
         """The case through the guest's case phase, in a directory of its own (the case's name and
-        `run`); `owner_ends`, if given, replaces the plugin's OWNER_ENDS (the fake target's kernel
-        sockets serve only a kernel-socket stack's case)."""
+        `run`); `owner_ends`, `fixed` and `capped`, if given, replace the plugin's OWNER_ENDS,
+        FIXED_RECEIVE_BUFFERS and CAPPED_RECEIVE_BUFFERS (the fake target's kernel sockets serve only a
+        kernel-socket stack's case)."""
         host_case = replace(CASES[name], measure=measure)
         out = self.tmp / f"{name}{run}"
         root = guest_root(out / "root")
@@ -1369,6 +1612,10 @@ class WholeCaseTest(unittest.TestCase):
             type(plugin).parity.__globals__["PROC_STAT"] = root / "proc/stat"
             if owner_ends is not None:
                 type(plugin).owner_ends.__globals__["OWNER_ENDS"] = owner_ends
+            if fixed is not None:
+                type(plugin).verdict.__globals__["FIXED_RECEIVE_BUFFERS"] = fixed
+            if capped is not None:
+                type(plugin).verdict.__globals__["CAPPED_RECEIVE_BUFFERS"] = capped
             runner = case.CaseRunner(spec, system, plugin, out)
             return runner.run_case(300), out / "case"
         finally:
@@ -1468,6 +1715,25 @@ class WholeCaseTest(unittest.TestCase):
         warned = [p for p in record["problems"] if "refused SO_RCVBUF" in p]
         self.assertEqual(len(warned), 1, record["problems"])
         self.assertIsNone(record["fields"]["socket_buffers"]["qpair"])
+
+    def test_a_refusal_passes_only_if_the_buffer_kept_covers_the_transports_size(self):
+        fixed, capped = guest_module.FIXED_RECEIVE_BUFFERS["demikernel"], guest_module.CAPPED_RECEIVE_BUFFERS["fstack"]
+        for run, tables, buffer, problem in (
+                ("-fixed", dict(fixed=dict(linux=fixed)), 65535, None),
+                ("-fixed-below", dict(fixed=dict(linux=dict(fixed, size=33343))), 33343,
+                 "receive buffer of 33343 bytes is below the 33344 SPDK's transport asked for"),
+                ("-capped", dict(capped=dict(linux=capped)), 65536, None),
+                ("-capped-within", dict(capped=dict(linux=dict(capped, maximum=2 << 20))), 65536,
+                 "linux was asked for 2097152 bytes and takes up to 2097152")):
+            with self.subTest(run=run):
+                record, _ = self.run_case("linux-1", dict(FAKE_RCVBUF_REFUSED="1"), run=run, **tables)
+                buffers = record["fields"]["socket_buffers"]
+                self.assertGreater(buffers["receive_buffer_warnings"], 0)
+                self.assertEqual(buffers["effective"]["receive_buffer"], buffer)
+                self.assertEqual((record["passed"], len(record["problems"])), (not problem, 1 if problem else 0),
+                                 record["problems"])
+                if problem:
+                    self.assertIn(problem, record["problems"][0])
 
     def test_owners_ending_on_their_reactors(self):
         # as on ntcp and IX: every owner logs its end at both stops; one that does not fails the case

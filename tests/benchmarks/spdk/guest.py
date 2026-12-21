@@ -26,7 +26,9 @@ on the same CPUs as that point's load threads, with their busy fraction over the
 polls, so it marks no parity run client_bound: PERF_POLLS). The results' `client_bound` says per point
 whether its throughput is a lower bound of the target's (client_bounds()) and `cpu_accounting` what
 CPU time means where SPDK's reactors poll (REACTORS_POLL); case.json's `socket_buffers` what the logged
-sizes are on the stack (SIZES_ARE) and, on IX, the buffers it runs with (`effective`). Opt-in labelled
+sizes are on the stack (SIZES_ARE) and, on IX, on a stack without a per-socket receive buffer
+(FIXED_RECEIVE_BUFFERS) and where one refused a size above its maximum (CAPPED_RECEIVE_BUFFERS), the
+buffers it runs with (`effective`). Opt-in labelled
 diagnostics (host.py CAPTURE_ENV, WORKLOADS_ENV): a headers-only capture of each measured window's segments
 both ways on the client VF, kept in the case's output (SegmentCapture), and a sweep of some WORKLOADS only.
 SIGINT stops the target: it must exit 0 within the stop budget, and on a stack whose owners utcp ends
@@ -119,8 +121,52 @@ BUFFERS_LINE = re.compile(r"utcp buffers: source port (?P<port>-?\d+) owner (?P<
                           r"SO_RCVBUF (?P<rcvbuf>-?\d+) \(errno (?P<rcv_errno>\d+)\) "
                           r"SO_SNDBUF (?P<sndbuf>-?\d+) \(errno (?P<snd_errno>\d+)\)$", re.M)
 # SPDK's nvmf TCP transport's warning when the sock refused SO_RCVBUF (lib/nvmf/tcp.c
-# nvmf_tcp_qpair_sock_init), once per queue pair: a stack that refuses it is not Linux's.
+# nvmf_tcp_icreq_handle), once per queue pair, with the size the transport asked the sock for. A problem
+# except where the stack's own buffer covers that size on FIXED_RECEIVE_BUFFERS' and CAPPED_RECEIVE_BUFFERS'
+# stacks (receive_buffer_problems()).
 RECEIVE_BUFFER_WARNING = "Unable to allocate enough memory for receive buffer"
+RECEIVE_BUFFER_SIZE = re.compile(re.escape(RECEIVE_BUFFER_WARNING) + r" on tqpair=\S+ with size=(\d+)")
+# What utcp makes of that size: at least its sock's recv_buf_size (userspace_tcp.c utcp_sock_set_recvbuf,
+# sock_internal.h DEFAULT_SO_RCVBUF_SIZE; target_config() sets no other). Recorded as what the stack was
+# asked for, but not what its buffer must cover: nvmf needs the transport's size, the 2 MiB is only utcp's
+# default wish, and Linux does not meet it either (it clamps the request to rmem_max and passes with an
+# sk_rcvbuf of 425984), so that bar would be stricter than the baseline.
+UTCP_RECEIVE_BUFFER = 2 << 20
+# The stacks whose socket-mux adapter has no SO_RCVBUF, by name: their setsockopt refuses it with `errno`
+# (frameworks/socket-mux/src/<stack> mux_setsockopt; utcp logs no errno of a refusal, so it is the source's,
+# not the run's), and every connection has the one receive buffer of `size` bytes that `by` sets.
+# test_guest.py compares the list, the errnos and the sizes with the sources.
+FIXED_RECEIVE_BUFFERS = {
+    "mtcp": dict(size=1 << 20, errno="ENOTSUP",
+                 by="mtcp.conf's rcvbuf (stacks.native.configure()), the ring of every stream (stacks/mtcp "
+                    "mtcp/core.c:1225)"),
+    "caladan": dict(size=32 << 20, errno="ENOPROTOOPT",
+                    by="TCP_DEFAULT_WIN, every connection's window (stacks/caladan runtime/net/tcp.h:20)"),
+    "seastar": dict(size=32 << 20, errno="ENOPROTOOPT",
+                    by="max_receive_buf_size, the window at scale 10 (stacks/seastar include/seastar/net/tcp.hh:384)"),
+    "vpp": dict(size=1 << 20, errno="ENOPROTOOPT",
+                by="VCL's default rx_fifo_size, vcl.conf naming none (stacks/vpp src/vcl/vcl_cfg.c:40)"),
+    "iip": dict(size=32 << 20, errno="ENOPROTOOPT",
+                by="IIP_CONF_TCP_RX_BUF_BYTES, rounded up to whole segments (stacks/iip iip/main.c:39)"),
+    "demikernel": dict(size=65535, errno="ENOPROTOOPT",
+                       by="catnip's default receive_window_size at window scale 0, catnip.yaml naming neither "
+                          "(stacks/demikernel src/rust/runtime/network/config/tcp.rs:182)")}
+# The stacks that have SO_RCVBUF but refuse a size above `maximum`, which `maximum_by` sets, where Linux clamps
+# it: with `errno` (the source's too), and the connection keeps its receive buffer of `size` bytes, which `by`
+# sets. An SO_RCVBUF they take is no problem, a refusal of a size up to the maximum is. test_guest.py compares
+# these with the sources as well.
+CAPPED_RECEIVE_BUFFERS = {
+    "tas": dict(maximum=1 << 20, errno="ENOMEM",
+                maximum_by="tas_setsockopt's limit (stacks/tas lib/sockets/control.c:937)",
+                size=1 << 20,
+                by="tcp_rxbuf_len's default, the ring of every connection, tas-dp's arguments naming none (stacks/tas "
+                   "tas/config.c:626)"),
+    "fstack": dict(maximum=1864135, errno="ENOBUFS",
+                   maximum_by="sb_max_adj, SB_MAX's 2 MiB less the mbufs' overhead, fstack.ini naming no "
+                              "kern.ipc.maxsockbuf (stacks/fstack freebsd/kern/uipc_sockbuf.c:69)",
+                   size=64 << 10,
+                   by="tcp_recvspace's default, fstack.ini naming none (stacks/fstack freebsd/netinet/tcp_input.c:225): "
+                      "the size at the start, which autotuning grows, up to the same maximum")}
 # What the sizes utcp logs are, per stack (socket_buffers()'s `sizes_are`). IX's are a report only: its
 # setsockopt of SO_RCVBUF and SO_SNDBUF returns 0 and changes nothing (stacks/ix sockets/sock.c:591-594) and its
 # getsockopt reads 1 MiB for either whatever the buffers are (sock.c:560-561); its buffers are ix.cfg's, the
@@ -131,6 +177,12 @@ SIZES_ARE = {"linux": "the kernel socket's sk_rcvbuf and sk_sndbuf (getsockopt a
              "ix": "IX's report, not its buffers: IX ignores SO_RCVBUF and SO_SNDBUF (stacks/ix sockets/sock.c:591-594) "
                    "and reads 1 MiB for either (sock.c:560-561); its buffers are ix.cfg's (effective)"}
 SIZES_UNCHECKED = "the stack's getsockopt after the request, not checked against its buffers"
+SIZES_FIXED = ("none logged: utcp logs sizes only once the stack took SO_RCVBUF, which this stack's adapter refuses (with "
+               "effective's refused_with by its source: utcp logs no errno); its receive buffer is effective's, whatever "
+               "is asked for")
+SIZES_CAPPED = ("the stack's getsockopt after a request it took, not checked against its buffers; none logged for a "
+                "refused one, whose queue pair keeps effective's receive buffer (refused_with is the source's: utcp logs "
+                "no errno)")
 # Stock's: SPDK's posix sock logs no queue pair's sizes (the lines are utcp's), only the warning.
 SIZES_NOT_LOGGED = "none logged: stock's posix sock logs no sizes, only SPDK's warning of a refused SO_RCVBUF"
 # What CPU time means on SPDK's target (the measure results' `cpu_accounting`): its reactors poll, on every
@@ -498,15 +550,33 @@ def socket_buffers(text, stack, ix=None, stock=False):
     those sizes are (`sizes_are`, SIZES_ARE). On IX (`ix`: native.ix, its parsed ix.cfg and effective TCP)
     they are its report, and `effective` has the buffers it runs every connection with: ix.cfg's recv_buffer
     and send_buffer, the fixed receive window and its scale, the socket's send ring and lwIP's send window,
-    beside the size its getsockopt reports and whether every logged size is that report. (ntcp's departure
+    beside the size its getsockopt reports and whether every logged size is that report. On a stack of
+    FIXED_RECEIVE_BUFFERS `effective` has the receive buffer of every connection, what sets it, the errno its
+    adapter refuses SO_RCVBUF with, the sizes SPDK's transport asked for (`transport_requested`), what utcp
+    made of them (`requested`) and whether the buffer covers the transport's largest (None without a refusal);
+    on one of CAPPED_RECEIVE_BUFFERS that refused, the same of the buffer a refused connection keeps, with the
+    largest size the stack takes (`maximum`) and what sets it. (ntcp's departure
     from Linux's window under a locked SO_RCVBUF is a deviation of every such case:
     stacks.native.status_deviations().)"""
     lines = buffer_lines(text)
     record = dict(qpair=lines[0] if lines else None, qpairs=len(lines), sizes=size_counts(lines),
                   receive_buffer_warnings=text.count(RECEIVE_BUFFER_WARNING),
-                  sizes_are=SIZES_NOT_LOGGED if stock else SIZES_ARE.get(stack, SIZES_UNCHECKED))
+                  sizes_are=SIZES_NOT_LOGGED if stock else SIZES_FIXED if stack in FIXED_RECEIVE_BUFFERS
+                  else SIZES_CAPPED if stack in CAPPED_RECEIVE_BUFFERS else SIZES_ARE.get(stack, SIZES_UNCHECKED))
     if (stack == "ix") != (ix is not None):
         raise ValueError(f"socket buffers on {stack} with{'out' if ix is None else ''} IX's configuration")
+    warnings, capped = record["receive_buffer_warnings"], CAPPED_RECEIVE_BUFFERS.get(stack)
+    kept = FIXED_RECEIVE_BUFFERS.get(stack) or (capped if warnings else None)
+    if kept:
+        asked = [int(size) for size in RECEIVE_BUFFER_SIZE.findall(text)]
+        if len(asked) != warnings:
+            raise ValueError(f"{warnings} warnings of a refused SO_RCVBUF, {len(asked)} name the size SPDK asked for")
+        record["effective"] = dict(by=kept["by"], receive_buffer=kept["size"], refused_with=kept["errno"],
+                                   transport_requested=sorted(set(asked)),
+                                   requested=sorted({max(size, UTCP_RECEIVE_BUFFER) for size in asked}),
+                                   covers_request=kept["size"] >= max(asked) if asked else None)
+        if kept is capped:
+            record["effective"].update(maximum=capped["maximum"], maximum_by=capped["maximum_by"])
     if ix is None:
         return record
     tcp, config = ix["tcp"], ix["config"]
@@ -518,6 +588,29 @@ def socket_buffers(text, stack, ix=None, stock=False):
         logged_as_reported=all(line["so_rcvbuf"] == reported and line["so_sndbuf"] == reported for line in lines)
         if lines else None)
     return record
+
+
+def receive_buffer_problems(record, stack):
+    """The problems of the socket buffers `record` (socket_buffers()) of a case on `stack`: every refused
+    SO_RCVBUF, but on a stack of FIXED_RECEIVE_BUFFERS or CAPPED_RECEIVE_BUFFERS only where the buffer it has
+    instead is below what SPDK's transport asked for or, on the latter, where the stack was asked for no more than
+    its maximum; and on the former an SO_RCVBUF the stack took (its adapter gained the option: the buffer is no
+    longer the fixed one)."""
+    warnings, fixed = record["receive_buffer_warnings"], stack in FIXED_RECEIVE_BUFFERS
+    refused = f"SPDK warned {warnings} times that the sock refused SO_RCVBUF ({RECEIVE_BUFFER_WARNING!r})"
+    if not fixed and stack not in CAPPED_RECEIVE_BUFFERS:
+        return [refused] if warnings else []
+    problems, effective = [], record.get("effective")
+    if warnings and not effective["covers_request"]:
+        problems.append(f"{refused}, and {stack}'s receive buffer of {effective['receive_buffer']} bytes is below the "
+                        f"{effective['transport_requested'][-1]} SPDK's transport asked for: {effective['by']}")
+    if warnings and not fixed and effective["requested"][0] <= effective["maximum"]:
+        problems.append(f"{refused}, though {stack} was asked for {effective['requested'][0]} bytes and takes up to "
+                        f"{effective['maximum']}: {effective['maximum_by']}")
+    if fixed and record["qpairs"]:
+        problems.append(f"{stack} took SO_RCVBUF of {record['qpairs']} queue pairs: its receive buffer is not the fixed "
+                        f"one of FIXED_RECEIVE_BUFFERS")
+    return problems
 
 
 def cpu_ticks(text, cpus):
@@ -1213,15 +1306,13 @@ class Spdk(GuestPlugin):
 
     def record_socket_buffers(self, ctx):
         """The queue pairs' socket buffers (socket_buffers()) of every target the case ran into
-        case.json and spdk.json; SPDK's warnings of a refused SO_RCVBUF are problems."""
+        case.json and spdk.json; returns their problems (receive_buffer_problems())."""
         logs = ctx.spdk_stopped_logs + ([ctx.server.log] if ctx.server else [])
         record = socket_buffers("".join(tail(log, 1 << 30) for log in logs), ctx.case["stack"], ctx.native.get("ix"),
                                 ctx.config["stock"])
         ctx.spdk["socket_buffers"] = record
         ctx.case_fields(socket_buffers=record)
-        warnings = record["receive_buffer_warnings"]
-        return [f"SPDK warned {warnings} times that the sock refused SO_RCVBUF ({RECEIVE_BUFFER_WARNING!r})"] \
-            if warnings else []
+        return receive_buffer_problems(record, ctx.case["stack"])
 
     def verdict(self, ctx, result):
         problems = list(result["problems"]) + self.record_socket_buffers(ctx)
