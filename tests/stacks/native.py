@@ -322,7 +322,7 @@ IX_SOURCE_FILES = ("dp/core/cfg.c", "dp/core/dpdk.c", "dp/core/init.c", "dp/lwip
                    "inc/ix/ethqueue.h", "inc/lwip/lwip/opt.h", "inc/lwip/lwip/tcp.h", "inc/lwip/lwip/tcp_impl.h",
                    "inc/lwip/lwipopts.h",
                    "sockets/events.c", "sockets/internal.h", "sockets/kern.c", "sockets/sock.c")
-IX_SOURCE = "ca6353ab74949a70fa213b04387a5111f69183bea901a609b8e98e65ea24128e"
+IX_SOURCE = "e8a7c477a9babda763ae626e9a466ce6c1d32fb35bac306a7a98cfaf80cf74d1"
 # ix.cfg's values as configure() writes them: strings quoted, lists of integers bracketed, integers.
 IX_CFG_LINE = re.compile(r'^([a-z_]+)=("[^"]*"|\[[0-9, ]*\]|-?[0-9]+)$')
 
@@ -401,7 +401,7 @@ def ix_tcp(config):
         # SYNs carry one only with the configuration's timestamp (tcp.c:928-929; dp/core/cfg.c:463-470
         # default 0)
         timestamps="always" if config.get("timestamp") else "if the peer's SYN carries them",
-        # dp/net/tcp_api.c:976,1151: Nagle off on every PCB; sockets/sock.c:570-571 TCP_NODELAY reads 1,
+        # dp/net/tcp_api.c:980,1155: Nagle off on every PCB; sockets/sock.c:570-571 TCP_NODELAY reads 1,
         # sock.c:590-591 setting it does nothing
         nagle=False,
         tcp_nodelay_settable=False,
@@ -416,16 +416,16 @@ def ix_tcp(config):
         # segment's TSval: no PAWS (RFC 7323 section 5)
         paws=False,
         # TX: the application's bytes into the socket's send ring (sockets/sock.c:748-749, 818-819), which
-        # tcp_write references without copying (sockets/kern.c:195,201; dp/net/tcp_api.c:521 apiflags 0:
+        # tcp_write references without copying (sockets/kern.c:195,201; dp/net/tcp_api.c:525 apiflags 0:
         # PBUF_ROM, tcp_out.c:539,600; inc/lwip/lwip/opt.h:1295 LWIP_NETIF_TX_SINGLE_PBUF 0 forces no copy),
-        # then into a fresh mbuf per segment (tcp_api.c:1298-1300).
-        # RX: the TCP payload stays in its mbuf (dp/lwip/misc.c:99-111 PBUF_ROM; tcp_api.c:374,
+        # then into a fresh mbuf per segment (tcp_api.c:1302-1304).
+        # RX: the TCP payload stays in its mbuf (dp/lwip/misc.c:99-111 PBUF_ROM; tcp_api.c:378,
         # sockets/events.c:302) until the application's recv copies it out (sockets/sock.c:116)
         tx_copies=2,
         rx_copies=1,
         # The listen backlog is listen()'s own: beyond it sockets/events.c:253-257 resets a connection
-        # (events.c:239 ix_tcp_close(handle, 1), dp/net/tcp_api.c:644 tcp_close_with_reset). lwIP's own
-        # TCP_DEFAULT_LISTEN_BACKLOG 255 (inc/lwip/lwip/opt.h:1105, tcp_api.c:747) is never enforced:
+        # (events.c:239 ix_tcp_close(handle, 1), dp/net/tcp_api.c:648 tcp_close_with_reset). lwIP's own
+        # TCP_DEFAULT_LISTEN_BACKLOG 255 (inc/lwip/lwip/opt.h:1105, tcp_api.c:751) is never enforced:
         # TCP_LISTEN_BACKLOG is 0 (opt.h:1096), compiling out tcp_in.c:689-694's check, and
         # dp/net/tcp.c:665 discards it
         listen_backlog="listen()'s, then reset",
