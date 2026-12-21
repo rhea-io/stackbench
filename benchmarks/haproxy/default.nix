@@ -144,10 +144,12 @@ let
         if mux.backendLibs ? dpdk then mux.backendLibs.dpdk
         else if nativeDpdkInputs == [ ] then mux.custom_dpdk
         else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
+      # schema 2, as Knot's: upstream.json's hash as is (schema 1 carried a
+      # release_sha256 instead)
       buildInfo = {
-        schema_version = 1;
+        schema_version = 2;
         inherit backend version;
-        release_sha256 = builtins.convertHash { inherit (upstream) hash; toHashFormat = "base16"; };
+        upstream_hash = upstream.hash;
         backendLibs = if backend == "linux" then null else toString mux.backendLibs;
         custom_dpdk = toString custom_dpdk;
         known_deviations = knownDeviations backend;
