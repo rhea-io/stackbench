@@ -6,10 +6,11 @@ benchmarks/haproxy/tests/build_matrix.py release_version).
 
 Writes OUTPUT (JSON): the release VERSION, HAPROXY_VERSION and HAPROXY_DATE as
 the Makefile derives them with IGNOREGIT=1 (the binary embeds both), the
-abbreviated commit SUBVERS names, and the sha256 of the tree's NAR
-serialisation, which upstream.json's hash pins. Run by default.nix on
+abbreviated commit SUBVERS names, and upstream_hash, the SRI sha256 hash of the
+tree's NAR serialisation, as upstream.json's hash pins it. Run by default.nix on
 .#benchmarks.haproxy.source, the release archive as libs.fetchUpstream unpacks it.
 """
+import base64
 import hashlib
 import json
 import os
@@ -33,8 +34,8 @@ def release_version(tree, version):
     return f"{version}-{subvers.group(1)}", verdate[0].split(" ")[0].replace("-", "/"), subvers.group(1)
 
 
-def nar_sha256(tree):
-    """The sha256 of the NAR serialisation of <tree>, in hex (`nix hash path`)."""
+def nar_hash(tree):
+    """The SRI sha256 hash of the NAR serialisation of <tree> (`nix hash path`)."""
     digest = hashlib.sha256()
 
     def string(data):
@@ -65,12 +66,13 @@ def nar_sha256(tree):
 
     string(b"nix-archive-1")
     node(Path(tree))
-    return digest.hexdigest()
+    return "sha256-" + base64.b64encode(digest.digest()).decode()
 
 
 def facts(tree, version):
     haproxy_version, date, commit = release_version(tree, version)
-    return dict(version=version, haproxy_version=haproxy_version, date=date, commit=commit, sha256=nar_sha256(tree))
+    return dict(version=version, haproxy_version=haproxy_version, date=date, commit=commit,
+                upstream_hash=nar_hash(tree))
 
 
 def main(tree, version, output):

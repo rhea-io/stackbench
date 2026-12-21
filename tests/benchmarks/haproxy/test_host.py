@@ -25,12 +25,13 @@ HERE = Path(__file__).resolve().parent
 STACKS = ["linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "fstack", "demikernel", "ntcp"]
 RESETLESS = ("vpp", "seastar")
 RELEASE = bytes(range(256)) * 4
-RELEASE_SHA256 = hashlib.sha256(RELEASE).hexdigest()
+UPSTREAM_HASH = "sha256-" + base64.b64encode(hashlib.sha256(RELEASE).digest()).decode()
+OTHER_HASH = "sha256-" + base64.b64encode(b"\xcd" * 32).decode()
 REV = "e134140d282c006417945d78e7964cc8fa14586a"
 DEFAULT_NIX = '''  version = "3.2.0";
 '''
 UPSTREAM = dict(dir="upstream", url="https://example.invalid/haproxy/archive/refs/tags/v3.2.0.tar.gz", rev=REV,
-                fetch="archive", hash="sha256-" + base64.b64encode(bytes.fromhex(RELEASE_SHA256)).decode())
+                fetch="archive", hash=UPSTREAM_HASH)
 
 
 def peer():
@@ -341,7 +342,7 @@ class BuildTest(unittest.TestCase):
         share.mkdir(parents=True)
         (share / "release.json").write_text(json.dumps(dict(version="3.2.0", haproxy_version="3.2.0-e134140d282c",
                                                             date="2025/05/28", commit="e134140d282c",
-                                                            sha256=RELEASE_SHA256)))
+                                                            upstream_hash=UPSTREAM_HASH)))
         (share / "builds.json").write_text(json.dumps({s: dict(known_deviations=["fin-for-reset"] if s in (
             RESETLESS) else []) for s in STACKS}))
         self.dpdk = self.tmp / "dpdk"
@@ -381,7 +382,7 @@ class BuildTest(unittest.TestCase):
                                          extra=strings + extra))
         executable.chmod(0o755)
         backend_libs = None if backend == "linux" else str(libs)
-        build = dict(schema_version=1, backend=backend, version="3.2.0", release_sha256=RELEASE_SHA256,
+        build = dict(schema_version=2, backend=backend, version="3.2.0", upstream_hash=UPSTREAM_HASH,
                      backendLibs=backend_libs, custom_dpdk=str(self.dpdk),
                      known_deviations=["fin-for-reset"] if backend in RESETLESS else [])
         build.update(info or {})
@@ -398,6 +399,7 @@ class BuildTest(unittest.TestCase):
                 identity = self.check(f"{backend}-1", self.variant(backend))
                 self.assertEqual((identity["backend"], identity["version"]), (backend, "3.2.0"))
                 self.assertEqual(identity["haproxy_version"], "3.2.0-e134140d282c")
+                self.assertEqual(identity["upstream_hash"], UPSTREAM_HASH)
                 self.assertEqual(identity["elf_build_id"], "01" * 20)
                 self.assertEqual(len(identity["executable_sha256"]), 64)
 
@@ -417,7 +419,11 @@ class BuildTest(unittest.TestCase):
         other = str(self.tmp)
         for name, changes, message in (
                 ("linux-1", dict(info=dict(version="3.1.0")), "installed build.json"),
-                ("linux-1", dict(info=dict(release_sha256="cd" * 32)), "installed build.json"),
+                ("linux-1", dict(info=dict(upstream_hash=OTHER_HASH)), "installed build.json"),
+                # the release named both ways
+                ("linux-1", dict(info=dict(release_sha256=hashlib.sha256(RELEASE).hexdigest())),
+                 "installed build.json"),
+                ("linux-1", dict(info=dict(schema_version=1)), "has schema 1, expected schema 2"),
                 ("tas-1", dict(info=dict(backend="linux")), "installed build.json"),
                 ("tas-1", dict(info=dict(backendLibs=other)), "installed build.json"),
                 ("vpp-2", dict(info=dict(custom_dpdk=other)), "installed build.json"),
@@ -442,6 +448,18 @@ class BuildTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     self.check(name, self.variant(self.cases[name].stack, **changes))
 
+    def test_a_schema_1_build_is_refused_naming_both_schemas(self):
+        built = self.variant("linux")
+        build = Path(built["variant"]) / "share/haproxy/build.json"
+        info = json.loads(build.read_text())
+        del info["upstream_hash"]
+        info.update(schema_version=1, release_sha256=hashlib.sha256(RELEASE).hexdigest())
+        build.write_text(json.dumps(info))
+        refused = (r"installed build.json has schema 1, expected schema 2 \(upstream_hash: upstream.json's hash; "
+                   r"schema 1 named the release by release_sha256\)")
+        with self.assertRaisesRegex(ValueError, refused):
+            self.check("linux-1", built)
+
     def test_the_pinned_source_the_embedded_release_and_the_owner_rule(self):
         built = self.variant("fstack")
         executable = Path(built["variant"]) / "bin/haproxy"
@@ -459,9 +477,16 @@ class BuildTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, pinned):
             self.check("linux-1", self.variant("linux"))
         self.default_nix.write_text(DEFAULT_NIX)
+        # release facts of the old form, naming the release by its sha256 in hex
+        release = self.root / "share/stackbench-plugin/release.json"
+        facts = json.loads(release.read_text())
+        release.write_text(json.dumps(dict(version="3.2.0", haproxy_version="3.2.0-e134140d282c", date="2025/05/28",
+                                           commit="e134140d282c", sha256=hashlib.sha256(RELEASE).hexdigest())))
+        with self.assertRaisesRegex(ValueError, pinned):
+            self.check("linux-1", self.variant("linux"))
+        release.write_text(json.dumps(facts))
         # another release archive, another commit
-        for changes in (dict(hash="sha256-" + base64.b64encode(b"\xcd" * 32).decode()),
-                        dict(rev="e134140d282d" + "0" * 28)):
+        for changes in (dict(hash=OTHER_HASH), dict(rev="e134140d282d" + "0" * 28)):
             with self.subTest(changes=changes):
                 self.upstream_json.write_text(json.dumps(dict(sources=[{**UPSTREAM, **changes}])))
                 with self.assertRaisesRegex(ValueError, pinned):
@@ -499,10 +524,10 @@ class BuildTest(unittest.TestCase):
             (path / "include").symlink_to("src")
             return path
 
-        # sha256: `nix hash path --base16` of the same tree
+        # upstream_hash: `nix hash path` of the same tree
         self.assertEqual(haproxy_release.facts(tree("3.2.0"), "3.2.0"), dict(
             version="3.2.0", haproxy_version="3.2.0-e134140d282c", date="2025/05/28", commit="e134140d282c",
-            sha256="c12958376093723416ba927683e676e305af0f13e59cf091b65f55b02ef44bbc"))
+            upstream_hash="sha256-wSlYN2CTcjQWupJ2g+Z24wWvDxPlnPCRtl9VsC70S7w="))
         with self.assertRaisesRegex(ValueError, "release VERSION mismatch"):
             haproxy_release.facts(tree("3.1.0"), "3.2.0")
         with self.assertRaisesRegex(ValueError, "release SUBVERS names no commit"):

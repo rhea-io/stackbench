@@ -136,6 +136,7 @@ class LoopbackTest(unittest.TestCase):
         built = dict(variant=VARIANT, passthru={}, roots={"guest": GUEST_ROOT})
         identity = self.host_module.build_identity(case, built, DEFAULT_NIX, UPSTREAM_JSON)
         self.assertEqual((identity["backend"], identity["version"]), ("linux", "3.2.0"))
+        self.assertEqual(identity["upstream_hash"], json.loads(Path(UPSTREAM_JSON).read_text())["sources"][0]["hash"])
         self.assertEqual(identity["link"]["symbols"], list(self.host_module.LINKS["linux"]["defined"]))
 
     def test_a_capture_with_the_guest_roots_debugger(self):

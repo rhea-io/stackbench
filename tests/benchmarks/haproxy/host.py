@@ -12,7 +12,6 @@ benchmarks/haproxy/tests/build_matrix.py before any VM boots.
 
 The guest side gets the case plan and every bound through guest_config().
 """
-import base64
 import hashlib
 import json
 import os
@@ -336,19 +335,19 @@ def sha256(path):
 
 
 def pinned_source(default_nix, upstream_json):
-    """(version, commit, release sha256 in hex) of the HAProxy release pinned by
+    """(version, commit, upstream hash) of the HAProxy release pinned by
     benchmarks/haproxy/default.nix (its version) and upstream.json (the source of
-    upstream/, whose archive stock builds)."""
+    upstream/, whose archive stock builds; its SRI hash as is)."""
     version = re.search(r'^\s*version = "([^"]+)";', Path(default_nix).read_text(), re.M)
     sources = json.loads(Path(upstream_json).read_text()).get("sources", [])
     sources = [source for source in sources if source.get("dir") == "upstream"]
     require(version and len(sources) == 1,
             f"cannot find the pinned HAProxy source in {default_nix} and {upstream_json}")
     source = sources[0]
-    pinned = re.fullmatch(r"sha256-([A-Za-z0-9+/]{43}=)", source.get("hash", ""))
+    pinned = re.fullmatch(r"sha256-[A-Za-z0-9+/]{43}=", source.get("hash", ""))
     require(pinned and re.fullmatch(r"[0-9a-f]{40}", source.get("rev", "")),
             f"{upstream_json}: upstream/ has no full commit and sha256 hash")
-    return version.group(1), source["rev"], base64.b64decode(pinned.group(1)).hex()
+    return version.group(1), source["rev"], source["hash"]
 
 
 def check_link(backend, backend_libs, binary, libraries):
@@ -405,17 +404,21 @@ def build_identity(case, built, default_nix=None, upstream_json=None):
     output = Path(built["variant"])
     executable = output / "bin/haproxy"
     require(executable.is_file() and os.access(executable, os.X_OK), f"{case.name}: {executable} is not an executable")
-    version, rev, release_sha256 = pinned_source(default_nix or DEFAULT_NIX, upstream_json or UPSTREAM_JSON)
+    version, rev, upstream_hash = pinned_source(default_nix or DEFAULT_NIX, upstream_json or UPSTREAM_JSON)
     root = Path(built["roots"]["guest"])
     release = json.loads((root / RELEASE).read_text())
-    require(release["version"] == version and release["sha256"] == release_sha256 and rev.startswith(release["commit"]),
+    require(release["version"] == version and release.get("upstream_hash") == upstream_hash
+            and rev.startswith(release["commit"]),
             f"{case.name}: the realised source {release} is not the one benchmarks/haproxy/default.nix and "
-            f"upstream.json pin ({version}, {rev}, {release_sha256})")
+            f"upstream.json pin ({version}, {rev}, {upstream_hash})")
     deviations = json.loads((root / BUILDS).read_text())[backend]["known_deviations"]
     passthru = built.get("passthru", {})
     info = json.loads((output / "share/haproxy/build.json").read_text())
+    require(info.get("schema_version") == 2,
+            f"{case.name}: installed build.json has schema {info.get('schema_version')!r}, expected schema 2 "
+            f"(upstream_hash: upstream.json's hash; schema 1 named the release by release_sha256)")
     backend_libs = passthru.get("backendLibs")
-    expected = dict(schema_version=1, backend=backend, version=version, release_sha256=release_sha256,
+    expected = dict(schema_version=2, backend=backend, version=version, upstream_hash=upstream_hash,
                     backendLibs=backend_libs, custom_dpdk=passthru.get("custom_dpdk", info.get("custom_dpdk")),
                     known_deviations=deviations)
     require(info == expected, f"{case.name}: installed build.json {info} is not {expected}")
@@ -443,7 +446,7 @@ def build_identity(case, built, default_nix=None, upstream_json=None):
         require(not name.startswith("librte_") or library.is_relative_to(dpdk),
                 f"{case.name}: {name} resolves to {library}, outside custom_dpdk")
     return dict(executable=str(executable), executable_sha256=sha256(executable), elf_build_id=binary.build_id,
-                version=version, haproxy_version=release["haproxy_version"], release_sha256=release_sha256,
+                version=version, haproxy_version=release["haproxy_version"], upstream_hash=upstream_hash,
                 backend=backend, backendLibs=backend_libs, custom_dpdk=info["custom_dpdk"],
                 known_deviations=deviations, link=evidence)
 
