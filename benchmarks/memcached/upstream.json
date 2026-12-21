@@ -1,0 +1,17 @@
+{
+  "sources": [
+    {
+      "dir": ".",
+      "url": "https://github.com/memcached/memcached",
+      "rev": "62b3447380d3fd547e432d1128d94cd12f2e6852",
+      "fetch": "git",
+      "hash": "sha256-U+nf2KjlcRFFeUaOeiSydX255PBvdAZrUx1dsiP7IM8=",
+      "exclude": [
+        "doc/**",
+        "vendor/**",
+        "devtools/**",
+        ".github/**"
+      ]
+    }
+  ]
+}

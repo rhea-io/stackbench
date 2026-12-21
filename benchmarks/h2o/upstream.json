@@ -1,0 +1,16 @@
+{
+  "sources": [
+    {
+      "dir": ".",
+      "url": "https://github.com/h2o/h2o",
+      "rev": "b165770ce704c782ddee7428ea4a0b23c8bb7894",
+      "fetch": "git",
+      "hash": "sha256-QGlyrzas+f7SmcSngzeI9411cHqZdlBhG+QV6Jh3OwA=",
+      "exclude": [
+        ".github/**",
+        ".gitmodules",
+        ".travis.yml"
+      ]
+    }
+  ]
+}

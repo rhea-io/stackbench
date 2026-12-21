@@ -1,0 +1,11 @@
+{
+  "sources": [
+    {
+      "dir": ".",
+      "url": "https://github.com/kohler/masstree-beta",
+      "rev": "92593a96f61ab33089e44f177181206d173f0db5",
+      "fetch": "git",
+      "hash": "sha256-Dj+xSy5iaIA1kJrw0W+05Ds61LDqRjKtEg7sraUH5CA="
+    }
+  ]
+}
