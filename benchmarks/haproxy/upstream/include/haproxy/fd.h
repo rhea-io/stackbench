@@ -38,13 +38,27 @@
 extern struct poller cur_poller; /* the current poller */
 extern int nbpollers;
 extern struct poller pollers[MAX_POLLERS];   /* all registered pollers */
+#ifdef USE_SOCKET_MUX
+/* Each network owner (HAProxy thread) has its own descriptor tables, indexed
+ * directly by the descriptor values of its engine (see fd.c).
+ */
+extern THREAD_LOCAL struct fdtab *fdtab;
+extern THREAD_LOCAL struct fdinfo *fdinfo;
+extern THREAD_LOCAL int fd_tab_base;    /* first descriptor value of this owner's tables */
+extern THREAD_LOCAL int fd_tab_size;    /* entries reserved in this owner's tables */
+#else
 extern struct fdtab *fdtab;             /* array of all the file descriptors */
 extern struct fdinfo *fdinfo;           /* less-often used infos for file descriptors */
+#endif
 extern int totalconn;                   /* total # of terminated sessions */
 extern int actconn;                     /* # of active sessions */
 
 extern volatile struct fdlist update_list[MAX_TGROUPS];
+#ifdef USE_SOCKET_MUX
+extern THREAD_LOCAL struct polled_mask *polled_mask;
+#else
 extern struct polled_mask *polled_mask;
+#endif
 
 extern THREAD_LOCAL int *fd_updt;  // FD updates list
 extern THREAD_LOCAL int fd_nbupdt; // number of updates in the list
@@ -127,6 +141,30 @@ void fd_rm_from_fd_list(volatile struct fdlist *list, int fd);
 void updt_fd_polling(const int fd);
 int fd_update_events(int fd, uint evts);
 void fd_reregister_all(int tgrp, ulong mask);
+
+/* Returns non-zero if <fd> may index the calling thread's descriptor tables.
+ * In socket-mux builds this is the owner's reserved range, fd_tab_size values
+ * from fd_tab_base; any descriptor an engine returns outside of it is rejected
+ * explicitly by the callers.
+ */
+static inline int fd_owned(int fd)
+{
+#ifdef USE_SOCKET_MUX
+	return (uint)fd - (uint)fd_tab_base < (uint)fd_tab_size;
+#else
+	return fd >= 0 && fd < global.maxsock;
+#endif
+}
+
+#ifdef USE_SOCKET_MUX
+/* Returns non-zero on a network owner once its descriptor tables exist. The
+ * native controller thread never has any.
+ */
+static inline int fd_owner_thread(void)
+{
+	return fd_tab_size != 0;
+}
+#endif
 
 /* Called from the poller to acknowledge we read an entry from the global
  * update list, to remove our bit from the update_mask, and remove it from
@@ -523,7 +561,7 @@ static inline void fd_insert(int fd, void *owner, void (*iocb)(int fd), int tgid
 	 * addition to overwriting some unexpected memory areas.
 	 */
 	BUG_ON(fd < 0);
-	BUG_ON(fd >= global.maxsock);
+	BUG_ON(!fd_owned(fd));
 	BUG_ON(fdtab[fd].owner != NULL);
 	BUG_ON(fdtab[fd].state != 0);
 	BUG_ON(tgid < 1 || tgid > MAX_TGROUPS);
@@ -579,10 +617,19 @@ static inline void wake_thread(int thr)
 {
 	struct thread_ctx *ctx = &ha_thread_ctx[thr];
 
+#ifdef USE_SOCKET_MUX
+	/* doorbell only: a sleeping owner re-checks TH_FL_NOTIFIED before each
+	 * bounded network wait slice (see ev_mux.c), so no descriptor is used
+	 * to wake it. The full barrier orders the work published by the caller
+	 * before the flag. This is async-signal-safe.
+	 */
+	HA_ATOMIC_OR(&ctx->flags, TH_FL_NOTIFIED);
+#else
 	if ((_HA_ATOMIC_FETCH_OR(&ctx->flags, TH_FL_NOTIFIED) & (TH_FL_SLEEPING|TH_FL_NOTIFIED)) == TH_FL_SLEEPING) {
 		char c = 'c';
 		DISGUISE(write(poller_wr_pipe[thr], &c, 1));
 	}
+#endif
 }
 
 
