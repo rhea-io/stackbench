@@ -1,10 +1,13 @@
-"""Knot's host side: one variant per stack (.#benchmarks.knot.<stack>), today's DNS
-workload and budgets, and the build-identity checks of
-benchmarks/knot/tests/build_matrix.py before any VM boots.
+"""Knot's host side: upstream knotd (.#benchmarks.knot.stock, on kernel sockets) and one
+knot-bench variant per stack (.#benchmarks.knot.<stack>), today's DNS workload and
+budgets, and the build-identity checks of benchmarks/knot/tests/build_matrix.py before
+any VM boots.
 
     tests/run.py --benchmark knot --all --workers 1,2,4 --pf PF --out DIR
 
-A serving case that measures (--measure) runs the gate, then knot-bench again with
+The stock cases (stock-<n>, one per owner count of the Linux stack, its CPUs) run knotd
+with n TCP workers and knot-bench's limits mapped onto knotd's (knot_zones.knotd()).
+A serving case that measures (--measure) runs the gate, then the server again with
 MEASURE_MAX_CLIENTS and MEASURE_IDLE_MS and the Xylem DNS load of LOAD_WORKLOADS
 (guest.py, knot_load.py).
 """
@@ -15,7 +18,7 @@ import os
 from pathlib import Path
 import re
 
-from harness import load
+from harness import elf, load
 from harness.elf import elf_identity
 from harness.plugin import Budget, HostPlugin, Variant
 import stacks
@@ -55,6 +58,13 @@ SYNC_END_SECONDS = 10       # guest.py's: after the gate's exit, until the manag
 LOAD_WORKLOADS = ("pairs", "wildcard")
 # Symbols of the real engine and transport (build_matrix.py).
 SYMBOLS = ("kb_answer", "kb_backend", "knot_pkt_parse", "process_query_layer", "mux_socket", "stack_workers_start")
+STOCK = "stock"
+KNOTD = "bin/knotd"
+# knotd's own server (its .symtab) and libknot's packet parser (imported from libknot.so), and the symbols of
+# knot-bench's engine, socket-mux and the stack executor, of which knotd carries none, defined or imported.
+KNOTD_SYMBOLS = ("tcp_master", "udp_master", "server_init", "process_query_layer")
+KNOTD_IMPORTS = ("knot_pkt_parse",)
+NOT_STOCK = ("kb_answer", "kb_backend", "mux_socket", "mux_epoll_wait", "stack_workers_start", "stack_controller_run")
 
 
 def churn(case):
@@ -144,11 +154,37 @@ def build_identity(case, built, source):
                 backendLibs=info.get("backendLibs"), custom_dpdk=info.get("custom_dpdk"))
 
 
+def stock_identity(case, built, source):
+    """The installed stock build (benchmarks/knot/stock.nix) against the release `source`
+    (pinned_source): its build.json of no backend, and bin/knotd, which defines knotd's own server
+    and carries no symbol of knot-bench, socket-mux or the stack executor (NOT_STOCK)."""
+    output = Path(built["variant"])
+    executable = output / KNOTD
+    require(executable.is_file() and os.access(executable, os.X_OK), f"{case.name}: {executable} is not an executable")
+    info = json.loads((output / "share/knot/build.json").read_text())
+    version, upstream_hash = pinned_source(source)
+    require(info.get("schema_version") == 2 and info.get("version") == version,
+            f"{case.name}: release metadata schema {info.get('schema_version')!r} version {info.get('version')!r}, "
+            f"expected schema 2 and default.nix's {version!r}")
+    require(info.get("upstream_hash") == upstream_hash, f"{case.name}: upstream hash mismatch")
+    backend = info.get("backend", "missing")
+    require(backend is None, f"{case.name}: installed backend {backend!r}")
+    binary = elf.read(executable)
+    carried = [s for s in NOT_STOCK if s in binary.defined | binary.imported]
+    require(not carried, f"{case.name}: the stock binary carries {carried}")
+    missing = [s for s in KNOTD_SYMBOLS if s not in binary.defined]
+    missing += [s for s in KNOTD_IMPORTS if s not in binary.defined | binary.imported]
+    require(not missing, f"{case.name}: not knotd, missing {missing}")
+    return dict(executable=str(executable), executable_sha256=sha256(executable), elf_build_id=binary.build_id,
+                version=info["version"], upstream_hash=info["upstream_hash"], backend=None)
+
+
 class KnotPlugin(HostPlugin):
     name = "knot"
     attribute = ("tests", "benchmarks", "knot")
     guest_roots = ("guest",)
-    variants = tuple(Variant(stack, stack, ("benchmarks", "knot", stack)) for stack in stacks.STACKS)
+    variants = (Variant(STOCK, "linux", ("benchmarks", "knot", STOCK)),
+                *(Variant(stack, stack, ("benchmarks", "knot", stack)) for stack in stacks.STACKS))
     ports = (PORT,)
     load_workloads = LOAD_WORKLOADS
 
@@ -169,11 +205,13 @@ class KnotPlugin(HostPlugin):
                       measure=measure_seconds(case))
 
     def check_build(self, case, built, commands):
-        self.identities[case.name] = build_identity(case, built, SOURCE)
+        identity = stock_identity if case.variant.name == STOCK else build_identity
+        self.identities[case.name] = identity(case, built, SOURCE)
 
     def guest_config(self, case, built):
-        config = dict(idle_ms=IDLE_MS, max_clients=MAX_CLIENTS, churn=churn(case), churn_seconds=churn_seconds(case),
-                      client_seconds=self.client_seconds(case), stop_seconds=STOP_SECONDS,
+        config = dict(stock=case.variant.name == STOCK, idle_ms=IDLE_MS, max_clients=MAX_CLIENTS, churn=churn(case),
+                      churn_seconds=churn_seconds(case), client_seconds=self.client_seconds(case),
+                      stop_seconds=STOP_SECONDS,
                       build=self.identities.get(case.name),
                       capture=os.environ.get(CAPTURE_ENV) == "1")
         if case.measure:

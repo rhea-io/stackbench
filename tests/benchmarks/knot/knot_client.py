@@ -2,7 +2,7 @@
 the plugin's interpreter (dnspython parses and checks every reply).
 
     knot_client.py --address A --client-address C --port P --workers N --output FILE
-                   [--churn K --churn-seconds S [--churn-only]]
+                   [--churn K --churn-seconds S [--churn-only]] [--knotd-idle-timeout SECONDS]
 
 Moved from benchmarks/knot/tests/mlx5_client.py (and the helpers it took from
 benchmarks/knot/tests/linux.py) with today's workload: 177 protocol-valid
@@ -10,6 +10,15 @@ replies, the capacity probe and, with --churn, K short-lived connections; with
 --churn-only those connections alone (the guest runs the churn apart, so that it can
 take the server's counters right before and after it).
 FILE gets the result after each phase; `passed` only once everything passed.
+
+With --knotd-idle-timeout, the server is upstream knotd (the stock case) with that
+tcp-idle-timeout (knot_zones.knotd()), and the same inputs check knotd's answers
+where knot-bench's differ: an UPDATE (its zone section A, not SOA), a NOTIFY, an
+AXFR, an IXFR or a query under an unknown TSIG key gets one reply without records,
+its rcode KNOTD_REFUSALS's, on a connection knotd keeps open (knot-bench closes
+it); a silent connection is closed within knot_zones.knotd_close_seconds() (its
+idle sweep), not 3 s; and the capacity probe is knotd's throttling
+(knot_peer.throttle_phase), not knot-bench's rejection.
 """
 import argparse
 import concurrent.futures
@@ -27,10 +36,16 @@ import dns.rcode
 import dns.rdatatype
 import dns.tsigkeyring
 
-from knot_peer import capacity_phase, connect_peer, require
+from knot_peer import capacity_phase, connect_peer, require, throttle_phase
+from knot_zones import knotd_close_seconds
 
 CHURN_BATCH = 256
 CHURN_THREADS = 8
+# knotd's answers to what knot-bench closes the connection on (knot/nameserver/process_query.c): its
+# ACL check fails NOTIFY and transfers (no acl configured) and an unknown TSIG key with NOTAUTH; an
+# UPDATE whose zone section is not SOA is malformed.
+KNOTD_REFUSALS = {"UPDATE": dns.rcode.FORMERR, "NOTIFY": dns.rcode.NOTAUTH, "AXFR": dns.rcode.NOTAUTH,
+                  "IXFR": dns.rcode.NOTAUTH, "TSIG": dns.rcode.NOTAUTH}
 
 
 def query(name="www.example.test.", kind="A", ident=1234, edns=False):
@@ -65,17 +80,32 @@ def answer(sock, ident=1234, expected="192.0.2.80", rcode=0, aa=True):
     return message
 
 
-def closed(sock):
-    sock.settimeout(3)
+def closed(sock, seconds=3):
+    sock.settimeout(seconds)
     try:
         require(sock.recv(1) == b"", "connection unexpectedly remained open")
     except ConnectionResetError:
         pass
 
 
-def protocol(connect, exchange, workers):
+def refused(sock, message, name):
+    """knotd's one reply to `message` (sent on `sock`), checked by its header alone (dnspython
+    cannot read the reply to a malformed UPDATE): its ID, QR, opcode, no records and the rcode
+    KNOTD_REFUSALS[name]."""
+    wire = exact(sock, struct.unpack("!H", exact(sock, 2))[0])
+    require(len(wire) >= 12, f"{name}: reply shorter than a header")
+    ident, flags, _, answers, authority, _ = struct.unpack("!HHHHHH", wire[:12])
+    require(ident == message.id and flags & dns.flags.QR, f"{name}: not the reply to its query")
+    require(dns.opcode.from_flags(flags) == message.opcode(), f"{name}: reply of another opcode")
+    require(flags & 0xF == KNOTD_REFUSALS[name],
+            f"{name}: rcode {dns.rcode.to_text(flags & 0xF)}, not {dns.rcode.to_text(KNOTD_REFUSALS[name])}")
+    require(answers == authority == 0, f"{name}: refusal with records")
+
+
+def protocol(connect, exchange, workers, capacity_probe, knotd=None):
     """The protocol phase over connections from `connect`: the protocol-valid replies, the refusals and the
-    capacity probe. Returns (protocol-valid replies, the capacity probe's record)."""
+    capacity probe (`capacity_probe()`). `knotd`: knotd's tcp-idle-timeout where the server is knotd (the
+    module's docstring), None for knot-bench. Returns (protocol-valid replies, the capacity probe's record)."""
     valid = 0
     for ident in range(16):
         valid += exchange(ident)
@@ -127,18 +157,24 @@ def protocol(connect, exchange, workers):
         require(not response.answer and any(rr.rdtype == dns.rdatatype.SOA for rr in response.authority),
                 "zonefile-skip ignored")
         valid += 1
-    for opcode, kind in [(dns.opcode.UPDATE, "A"), (dns.opcode.NOTIFY, "SOA"),
-                         (dns.opcode.QUERY, "AXFR"), (dns.opcode.QUERY, "IXFR")]:
+    for name, opcode, kind in [("UPDATE", dns.opcode.UPDATE, "A"), ("NOTIFY", dns.opcode.NOTIFY, "SOA"),
+                               ("AXFR", dns.opcode.QUERY, "AXFR"), ("IXFR", dns.opcode.QUERY, "IXFR")]:
         message = dns.message.make_query("example.test.", kind)
         message.set_opcode(opcode)
         with connect() as sock:
             sock.sendall(frame(message.to_wire()))
-            closed(sock)
+            if knotd:
+                refused(sock, message, name)
+            else:
+                closed(sock)
     message = dns.message.make_query("www.example.test.", "A")
     message.use_tsig(dns.tsigkeyring.from_text({"key.example.test.": "c2VjcmV0"}))
     with connect() as sock:
         sock.sendall(frame(message.to_wire()))
-        closed(sock)
+        if knotd:
+            refused(sock, message, "TSIG")
+        else:
+            closed(sock)
     with connect() as sock:
         sock.sendall(frame(query(ident=818) + b"\xff"))
         answer(sock, 818, None, dns.rcode.FORMERR, False)
@@ -159,8 +195,8 @@ def protocol(connect, exchange, workers):
             sock.shutdown(socket.SHUT_WR)
             closed(sock)
     with connect() as sock:
-        closed(sock)
-    capacity = capacity_phase(connect, workers)
+        closed(sock, knotd_close_seconds(knotd) if knotd else 3)
+    capacity = capacity_probe()
     valid += exchange(899)
     with connect() as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
@@ -176,9 +212,9 @@ def protocol(connect, exchange, workers):
     return valid, capacity
 
 
-def validate(address, port, workers, churn, churn_seconds, progress, source=None, churn_only=False):
+def validate(address, port, workers, churn, churn_seconds, progress, source=None, churn_only=False, knotd=None):
     """The protocol phase (protocol()) and, with `churn`, the churn after it; with `churn_only`, the churn
-    alone."""
+    alone. `knotd`: knotd's tcp-idle-timeout where the server is knotd, None for knot-bench."""
     def connect(deadline=None):
         return connect_peer(address, port, deadline, source)
 
@@ -188,9 +224,15 @@ def validate(address, port, workers, churn, churn_seconds, progress, source=None
             answer(sock, ident % 65536)
         return 1
 
+    def capacity_probe():
+        if knotd is None:
+            return capacity_phase(connect, workers)
+        return throttle_phase(address, port, source, workers, lambda ident: frame(query(ident=ident)),
+                              knotd_close_seconds(knotd))
+
     result = dict(churn_completed_valid_replies=0, churn_errors=0)
     if not churn_only:
-        valid, capacity = protocol(connect, exchange, workers)
+        valid, capacity = protocol(connect, exchange, workers, capacity_probe, knotd)
         result = dict(protocol_valid_replies=valid, capacity=capacity, **result)
     progress(result)
     if churn:
@@ -225,6 +267,8 @@ def main(argv=None):
     parser.add_argument("--churn", type=int, default=0)
     parser.add_argument("--churn-seconds", type=int, default=600)
     parser.add_argument("--churn-only", action="store_true", help="the churn alone, without the protocol phase")
+    parser.add_argument("--knotd-idle-timeout", type=int, metavar="SECONDS",
+                        help="the server is knotd with this tcp-idle-timeout (the stock case)")
     args = parser.parse_args(argv)
     if args.churn_only and not args.churn:
         parser.error("--churn-only needs --churn")
@@ -237,7 +281,7 @@ def main(argv=None):
 
     try:
         result = validate(args.address, args.port, args.workers, args.churn, args.churn_seconds, progress,
-                          args.client_address, args.churn_only)
+                          args.client_address, args.churn_only, args.knotd_idle_timeout)
     except BaseException as error:
         progress(dict(latest, passed=False, error=f"{type(error).__name__}: {error}"))
         raise

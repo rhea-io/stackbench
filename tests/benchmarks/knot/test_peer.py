@@ -1,6 +1,12 @@
 """The client's connections and capacity probe (knot_peer), at a fake socket boundary with a
-fake clock. Moved from benchmarks/knot/tests/mlx5_selftest.py (CapacityTests, ClientPortTests)."""
+fake clock. Moved from benchmarks/knot/tests/mlx5_selftest.py (CapacityTests, ClientPortTests).
+knotd's capacity probe (ThrottleTests) against a loopback server that throttles as knotd does."""
 from contextlib import ExitStack, contextmanager
+import select
+import socket
+import struct
+import threading
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -136,6 +142,88 @@ class CapacityTests(unittest.TestCase):
                 peer.capacity_phase(connect, 1)
             self.assertAlmostEqual(now[0], 3.4)
             self.assertTrue(all(s.closes == 1 for s in sockets))
+
+
+class Throttling(threading.Thread):
+    """A loopback server that admits `cap` clients at a time as knotd does: it accepts while it holds fewer
+    (the excess waits in its backlog), answers each client's one query (its ID plus `id_offset`, QR set) and
+    closes it `close_after` seconds after accepting it (None: never)."""
+
+    def __init__(self, cap, close_after, id_offset=0):
+        super().__init__(daemon=True)
+        self.listener = socket.create_server(("127.0.0.1", 0), backlog=64)
+        self.port = self.listener.getsockname()[1]
+        self.cap, self.close_after, self.id_offset = cap, close_after, id_offset
+        self.clients, self.stopped = {}, threading.Event()
+
+    def run(self):
+        while not self.stopped.is_set():
+            watched = list(self.clients) + ([self.listener] if len(self.clients) < self.cap else [])
+            readable, _, _ = select.select(watched, [], [], 0.01)
+            for sock in readable:
+                if sock is self.listener:
+                    client, _ = sock.accept()
+                    self.clients[client] = time.monotonic()
+                    continue
+                try:
+                    data = sock.recv(512)
+                    if len(data) >= 4:
+                        ident = (struct.unpack("!H", data[2:4])[0] + self.id_offset) % 65536
+                        sock.sendall(struct.pack("!HHHHHHH", 12, ident, 0x8000, 0, 0, 0, 0))
+                        continue
+                except OSError:  # the client reset it
+                    pass
+                sock.close()
+                del self.clients[sock]
+            for sock, accepted in list(self.clients.items()):
+                if self.close_after is not None and time.monotonic() - accepted >= self.close_after:
+                    sock.close()
+                    del self.clients[sock]
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stopped.set()
+        self.join()
+        for sock in [self.listener, *self.clients]:
+            sock.close()
+
+
+class ThrottleTests(unittest.TestCase):
+    def request(self, ident):
+        return struct.pack("!HHHHHHH", 12, ident, 0x0100, 1, 0, 0, 0)
+
+    def throttle(self, server, workers=1, expiry=3):
+        return peer.throttle_phase("127.0.0.1", server.port, "127.0.0.1", workers, self.request, expiry)
+
+    def test_a_throttling_server_admits_its_cap_and_expires_them(self):
+        for workers in (1, 2):
+            with self.subTest(workers=workers), Throttling(16 * workers, close_after=1.0) as server:
+                self.assertEqual(self.throttle(server, workers),
+                                 dict(attempts=16 * workers + 8, established=16 * workers + 8,
+                                      admitted=16 * workers, throttled=8, expired=16 * workers))
+
+    def test_no_cap_or_clients_closed_unanswered_cannot_pass(self):
+        for cap, close_after, message in ((1000, 1.0, "cap failed before idle expiry"),
+                                          (16, 0.0, "closed before idle expiry")):
+            with self.subTest(cap=cap, close_after=close_after), Throttling(cap, close_after) as server, \
+                 self.assertRaisesRegex(AssertionError, message):
+                self.throttle(server)
+
+    def test_admitted_clients_must_expire(self):
+        with Throttling(16, close_after=None) as server, \
+             self.assertRaisesRegex(AssertionError, "retained clients did not expire"):
+            self.throttle(server, expiry=0.3)
+
+    def test_a_reply_to_another_query_or_a_source_of_another_address_fails(self):
+        with Throttling(16, close_after=1.0, id_offset=1) as server, \
+             self.assertRaisesRegex(AssertionError, "another query's reply"):
+            self.throttle(server)
+        with Throttling(16, close_after=1.0) as server, \
+             self.assertRaisesRegex(AssertionError, "did not use the second VF"):
+            peer.throttle_phase("127.0.0.1", server.port, "127.0.0.2", 1, self.request, 3)
 
 
 class ClientPortTests(unittest.TestCase):

@@ -2,7 +2,8 @@
 # today's zone fixtures and bin/knot-test-python, the interpreter with evalsync
 # and dnspython that runs the evalsync manager, the DNS client and the load's
 # probe), the plugin's own sandbox test: whole cases of the real Linux variant
-# on loopback, and the measure-mode load root: xylem (bin/xylem).
+# and of upstream knotd (stock) on loopback, and the measure-mode load root:
+# xylem (bin/xylem).
 { pkgs, evalsync, benchmarks, xylem }:
 let
   inherit (pkgs) lib;
@@ -33,6 +34,7 @@ let
   selftest = pkgs.runCommand "stackbench-knot-selftest"
     {
       KNOT_VARIANT = benchmarks.knot.linux;
+      KNOT_STOCK = benchmarks.knot.stock;
       KNOT_GUEST_ROOT = guest;
     } ''
     cp -r ${src} work

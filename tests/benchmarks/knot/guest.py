@@ -19,6 +19,16 @@ Every launch has KNOT_MUX_STATS name its owners' statistics file (the gate's
 GATE_STATS_FILE, the measurement's STATS_FILE), which knot-bench rewrites every
 500 ms with each owner's accepted connections.
 
+The stock case (config "stock") runs upstream knotd instead, `-c` its
+configuration of knot_zones.knotd(): the same zones, `owners` TCP workers and
+the launch's limits mapped onto knotd's, on the target CPUs as the Linux case
+of that count. It has no evalsync, owners or statistics file: it is ready once
+knot_load's probe (from the client namespace, at most one a second) has every
+question answered, and its verdict has no owner count (its kernel listeners,
+one per TCP worker, still are); knot_client checks knotd's answers where
+knot-bench's differ (--knotd-idle-timeout), and the sweep places no point by
+its owners.
+
 Measure mode: the gate's launch, held to --max-clients and --idle-ms of its
 capacity check, cannot carry a sweep's connections, so measure() stops it as
 stop() would (its exit, evalsync's end) and, on a stack that keeps a status
@@ -68,6 +78,11 @@ GATE_STATS_FILE, STATS_FILE = "gate-owner-stats.json", "owner-stats.json"
 GATE_STATUS_FILE = "gate-ntcp-status.json"
 LOAD = HERE / "knot_load.py"
 POLL = 0.1
+# The stock case: knotd in the variant, at most one readiness probe (knot_load's) per PROBE_INTERVAL seconds, each
+# within READY_PROBE_SECONDS.
+KNOTD = "bin/knotd"
+PROBE_INTERVAL = 1.0
+READY_PROBE_SECONDS = 30
 # The client phase's capture (config "capture"): tcpdump in the guest root, on the client VF in the
 # client namespace, headers only, bounded, its pcap in the case's output.
 TCPDUMP = "bin/knot-tcpdump"
@@ -141,7 +156,9 @@ class Knot(GuestPlugin):
     def prepare(self, ctx):
         config = knot_zones.write(self.files(ctx), self.root(ctx) / FIXTURES)
         ctx.knot = dict(config=str(config), owners=dict(requested=ctx.case["owners"], ready=None))
-        if ctx.case["kind"] != "serve":
+        if ctx.config["stock"]:
+            ctx.knot["probes"], ctx.knot_last_probe = 0, 0.0
+        if ctx.case["kind"] != "serve" or ctx.config["stock"]:
             return
         experiment = f"knot-{ctx.case['name']}-{os.urandom(6).hex()}"
         ctx.knot["evalsync"] = dict(experiment=experiment, client=CLIENT_ID)
@@ -160,6 +177,8 @@ class Knot(GuestPlugin):
         """The gate's launch, or once measure() moved on, the measurement's (its own limits, no evalsync)."""
         measuring = "measure" in ctx.knot
         limits = ctx.config["measure_limits"] if measuring else ctx.config
+        if ctx.config["stock"]:
+            return self.knotd(ctx, limits, ctx.knot["measure"] if measuring else ctx.knot)
         argv = [f"{ctx.paths['variant']}/bin/knot-bench", "--config", ctx.knot["config"],
                 "--address", ctx.server_address, "--port", str(ctx.ports[0]), "--workers", str(ctx.case["owners"]),
                 "--idle-ms", str(limits["idle_ms"]), "--max-clients", str(limits["max_clients"])]
@@ -171,10 +190,47 @@ class Knot(GuestPlugin):
         (ctx.knot["measure"] if measuring else ctx.knot)["argv"] = argv
         return Server(argv, env=env, cwd=str(self.files(ctx)))
 
+    def knotd(self, ctx, limits, record):
+        """The stock case's launch: knotd with `limits` (max_clients, idle_ms), recorded in `record`."""
+        if ctx.native.get("args"):
+            raise RuntimeError(f"knotd takes no native arguments, got {ctx.native['args']}")
+        config = knot_zones.knotd(ctx.knot["config"], ctx.server_address, ctx.ports[0], ctx.case["owners"],
+                                  limits["max_clients"], limits["idle_ms"])
+        argv = [f"{ctx.paths['variant']}/{KNOTD}", "-c", str(config)]
+        record.update(argv=argv, knotd_config=config.read_text())
+        return Server(argv, cwd=str(self.files(ctx)))
+
     def output(self, ctx):
         return Path(ctx.server.log).read_text(errors="replace")
 
+    def load_probe(self, ctx, name, seconds):
+        """knot_load's probe of every load question from the client namespace, as the command <name> of at most
+        <seconds>, its report <name>.json in the case's output: (exit status, the report or {}, output)."""
+        report = ctx.out / f"{name}.json"
+        report.unlink(missing_ok=True)
+        argv = ctx.client_argv([self.python(ctx), "-B", str(LOAD), "probe", "--address", ctx.server_address,
+                                "--client-address", ctx.client_address, "--port", str(ctx.ports[0]),
+                                "--output", str(report)])
+        code, output = ctx.run(argv, name, seconds)
+        return code, read_json(report) or {}, output
+
+    def knotd_answers(self, ctx, name):
+        """At most one probe (load_probe() as <name>) per PROBE_INTERVAL: whether knotd answered every
+        question."""
+        wait = ctx.knot_last_probe + PROBE_INTERVAL - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        ctx.knot_last_probe = time.monotonic()
+        ctx.knot["probes"] += 1
+        code, found, _ = self.load_probe(ctx, name, READY_PROBE_SECONDS)
+        return code == 0 and found.get("passed") is True
+
     def ready(self, ctx):
+        if ctx.config["stock"]:
+            if not self.knotd_answers(ctx, "ready-probe"):
+                return False
+            ctx.knot["owners"].update(evidence="knot_load's probe answered", cpus=ctx.cpus["target"])
+            return True
         found = marker(ctx.case["stack"]).search(self.output(ctx))
         if ctx.case["kind"] != "serve":
             return found is not None
@@ -244,9 +300,11 @@ class Knot(GuestPlugin):
     def knot_client(self, ctx, port, name, report, seconds, churn=()):
         """knot_client.py with the arguments <churn> added, as the command <name> of at most <seconds>, its report in
         <report>: dict(code=, output=, report=)."""
+        knotd = ["--knotd-idle-timeout", str(knot_zones.knotd_idle_seconds(ctx.config["idle_ms"]))] \
+            if ctx.config["stock"] else []
         argv = ctx.client_argv([self.python(ctx), "-B", str(HERE / "knot_client.py"), "--address", ctx.server_address,
                                 "--client-address", ctx.client_address, "--port", str(port),
-                                "--workers", str(ctx.case["owners"]), "--output", str(report), *churn])
+                                "--workers", str(ctx.case["owners"]), "--output", str(report), *churn, *knotd])
         code, output = ctx.run(argv, name, seconds)
         return dict(code=code, output=output[-2000:], report=read_json(report))
 
@@ -287,7 +345,8 @@ class Knot(GuestPlugin):
         code = ctx.stop_server(sig, ctx.config["stop_seconds"])
         record["stop"] = dict(signal=sig.name, exit_status=code)
         if code != 0:
-            problems.append(f"knot-bench exited with status {code} on {sig.name}, not cleanly")
+            server = "knotd" if ctx.config["stock"] else "knot-bench"
+            problems.append(f"{server} exited with status {code} on {sig.name}, not cleanly")
         if coordinated:
             sync = ctx.wait(ctx.sync, SYNC_END_SECONDS)
             state = self.sync_state(ctx)
@@ -300,7 +359,7 @@ class Knot(GuestPlugin):
     def stop(self, ctx):
         measured = ctx.knot.get("measure")
         if measured is None:
-            problems = self.stop_launch(ctx, ctx.knot, True)
+            problems = self.stop_launch(ctx, ctx.knot, not ctx.config["stock"])
             ctx.knot["owner_stats"] = read_json(ctx.work / GATE_STATS_FILE)
         elif measured.get("started"):
             problems = self.stop_launch(ctx, measured, False)
@@ -328,6 +387,8 @@ class Knot(GuestPlugin):
         """Wait until the measurement's launch reports every owner ready and, where the stack keeps a status
         file (ntcp), every owner listens on the port; returns the problems."""
         started, seconds = time.monotonic(), ctx.config["measure_seconds"]["ready"]
+        if ctx.config["stock"]:
+            return self.measure_knotd_ready(ctx, record, started, seconds)
         owners, unserved = ctx.case["owners"], ["not started"]
         while True:
             code = ctx.server.proc.poll()
@@ -349,6 +410,20 @@ class Knot(GuestPlugin):
                         + ("; ".join(unserved) if found else "no ready line")]
             time.sleep(POLL)
 
+    def measure_knotd_ready(self, ctx, record, started, seconds):
+        """measure_ready() of the stock case: until knotd answers knot_load's probe; returns the problems."""
+        while True:
+            code = ctx.server.proc.poll()
+            if code is not None:
+                return [f"the measurement's knotd exited with status {code} before it was ready: "
+                        f"{self.output(ctx)[-400:]}"]
+            if self.knotd_answers(ctx, "measure-ready-probe"):
+                record["ready"] = dict(evidence="knot_load's probe answered",
+                                       seconds=round(time.monotonic() - started, 3))
+                return []
+            if time.monotonic() - started > seconds:
+                return [f"the measurement's knotd did not answer knot_load's probe in {seconds} s"]
+
     def time_wait(self, ctx, record):
         """After a churn: the client closes each of its connections first, so the churn ends with the client
         VF's ephemeral ports to the server in TIME-WAIT (Linux's 60 s), and a new connection from there
@@ -367,13 +442,7 @@ class Knot(GuestPlugin):
 
     def probe(self, ctx, record):
         """knot_load's probe of every load question; returns the problems."""
-        report = ctx.out / "measure-probe.json"
-        report.unlink(missing_ok=True)
-        argv = ctx.client_argv([self.python(ctx), "-B", str(LOAD), "probe", "--address", ctx.server_address,
-                                "--client-address", ctx.client_address, "--port", str(ctx.ports[0]),
-                                "--output", str(report)])
-        code, output = ctx.run(argv, "measure-probe", ctx.config["measure_seconds"]["probe"])
-        found = read_json(report) or {}
+        code, found, output = self.load_probe(ctx, "measure-probe", ctx.config["measure_seconds"]["probe"])
         record["probe"] = dict(exit_status=code, passed=found.get("passed"), problems=found.get("problems"))
         if code == 0 and found.get("passed") is True:
             return []
@@ -389,7 +458,7 @@ class Knot(GuestPlugin):
             token = f"{ctx.case['name']}-gate-before-stop"
             _, waiting, seconds = stack_native.snapshot(ctx.native, token)
             ctx.knot["gate_snapshot"] = dict(token=token, unanswered=waiting, seconds=seconds)
-        problems = self.stop_launch(ctx, ctx.knot, True)
+        problems = self.stop_launch(ctx, ctx.knot, not ctx.config["stock"])
         ctx.knot["owner_stats"] = read_json(ctx.work / GATE_STATS_FILE)
         if path:
             status = stack_native.server_status(ctx.native)
@@ -421,8 +490,9 @@ class Knot(GuestPlugin):
             return problems
         workloads = [load.Workload(name, "dns", config, knot_load.FIELDS[name])
                      for name, config in knot_load.WORKLOADS.items()]
-        # first: it marks the placement the Observer's stands beside
-        return load.sweep(ctx, "knot", ctx.ports[0], workloads, [load.OwnerStats(ctx.work / STATS_FILE)])
+        # first: it marks the placement the Observer's stands beside (knotd has no owners' statistics)
+        first = [] if ctx.config["stock"] else [load.OwnerStats(ctx.work / STATS_FILE)]
+        return load.sweep(ctx, "knot", ctx.ports[0], workloads, first)
 
     def verdict(self, ctx, result):
         problems = []
@@ -431,7 +501,7 @@ class Knot(GuestPlugin):
         if result["code"] != 0 or report.get("passed") is not True:
             problems.append(f"the DNS client failed ({result['code']}): {report.get('error') or result['output'][-400:]}")
         requested, ready = ctx.knot["owners"]["requested"], ctx.knot["owners"]["ready"]
-        if requested != owners or ready != owners:
+        if not ctx.config["stock"] and (requested != owners or ready != owners):
             problems.append(f"{owners} owners requested, the server reported {ready} ready")
         if ctx.case["stack"] in stacks.KERNEL_SOCKETS and ctx.knot.get("kernel_listeners") != owners:
             problems.append(f"{ctx.knot.get('kernel_listeners')} kernel listeners, one per owner ({owners}) expected")

@@ -30,7 +30,8 @@ HERE = Path(__file__).resolve().parent
 QUIET_HISTOGRAMS = {name: dict.fromkeys(buckets, 0) for name, buckets in stacks.native.NTCP_SHIM_HISTOGRAMS.items()
                     if name not in ("events_per_wait", "received_per_drive")}
 DIAGNOSTIC = "Knot worker lifecycle failed: start/join=-22 network=0"
-CONFIG = dict(idle_ms=700, max_clients=16, churn=0, churn_seconds=600, client_seconds=120, stop_seconds=20, build=None)
+CONFIG = dict(stock=False, idle_ms=700, max_clients=16, churn=0, churn_seconds=600, client_seconds=120, stop_seconds=20,
+              build=None)
 HOST = plugins.load("knot")
 CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4], everything=True)}
 sys.path.insert(0, str(HERE))
@@ -785,6 +786,162 @@ class ChurnTest(unittest.TestCase):
         snapshot.assert_not_called()
         self.assertNotIn("churn_drops", ctx.knot)
         self.assertEqual(self.plugin.verdict(ctx, result), [])
+
+
+class StockTest(unittest.TestCase):
+    """The stock case's hooks at a fake context of a measured stock-4 case: knotd's command and configuration,
+    readiness by knot_load's probe, the client's knotd mode, its stop and verdict without evalsync or owner
+    counts, and its measurement."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.plugin = case.load_plugin(HERE / "guest.py")
+        self.guest = type(self.plugin).ready.__globals__
+        ctx = self.ctx = FakeContext(self.tmp, stack="linux", owners=4)
+        ctx.case["name"] = "stock-4"
+        ctx.config = HOST.guest_config(replace(CASES["stock-4"], measure=True), {})
+        ctx.config["measure_seconds"]["ready"] = 0.5
+        ctx.server_address, ctx.client_address = "198.18.0.1", "198.18.0.2"
+        ctx.client_argv = lambda argv, cpus=None: argv
+        ctx.run, ctx.restart_server, ctx.measure_results = self.command, self.restart_server, lambda **fields: None
+        ctx.load_hook = None
+        self.runs, self.launches, self.answers, self.answering = [], [], [], True
+        self.plugin.prepare(ctx)
+
+    def command(self, argv, name, seconds):
+        """A fake command: knot_load's probe passes as self.answers says, then as self.answering."""
+        self.runs.append((name, argv, seconds))
+        output = Path(argv[argv.index("--output") + 1])
+        passed = self.answers.pop(0) if self.answers else self.answering
+        output.write_text(json.dumps(dict(passed=passed, questions=[], problems=[] if passed else ["refused"])))
+        return (0 if passed else 1), ""
+
+    def restart_server(self, sig, seconds):
+        server = self.plugin.server(self.ctx)
+        self.launches.append((sig, seconds, server))
+        self.ctx.server = case.Running(FakeProc(), self.tmp / "knotd.log")
+        return 0
+
+    def knotd_config(self, server):
+        return Path(server.argv[server.argv.index("-c") + 1]).read_text()
+
+    def test_the_server_is_knotd_with_knot_benchs_limits_mapped_onto_its_own(self):
+        ctx = self.ctx
+        self.assertNotIn("evalsync", ctx.knot)
+        server = self.plugin.server(ctx)
+        config = Path(ctx.knot["config"])
+        self.assertEqual(server.argv, ["/nix/store/knot/bin/knotd", "-c", str(config.parent / "knotd.conf")])
+        self.assertEqual((server.env, server.cpus, server.cwd), ({}, "target", str(config.parent)))
+        # the gate's limits: 16 clients per worker, 700 ms frames, idle whole seconds that never close 700 ms
+        self.assertEqual(self.knotd_config(server), (
+            f"server:\n  rundir: {config.parent}\n  listen: 198.18.0.1@5353\n  tcp-workers: 4\n  udp-workers: 1\n"
+            "  background-workers: 1\n  tcp-reuseport: on\n  tcp-max-clients: 64\n  tcp-io-timeout: 700\n"
+            "  tcp-idle-timeout: 2\nlog:\n  - target: stdout\n    any: info\n") + config.read_text())
+        self.assertEqual(ctx.knot["knotd_config"], self.knotd_config(server))
+        # the measurement's
+        ctx.knot["measure"] = dict(started=False)
+        measured = self.knotd_config(self.plugin.server(ctx))
+        for line in ("tcp-workers: 4", "tcp-max-clients: 4096", "tcp-io-timeout: 30000", "tcp-idle-timeout: 31"):
+            self.assertIn(f"  {line}\n", measured)
+        self.assertEqual(ctx.knot["measure"]["knotd_config"], measured)
+        ctx.native = dict(env={}, args=["--x"])
+        with self.assertRaisesRegex(RuntimeError, "knotd takes no native arguments"):
+            self.plugin.server(ctx)
+
+    def test_knotds_idle_mapping_never_closes_knot_benchs_idle_period(self):
+        zones = self.guest["knot_zones"]
+        for idle_ms, seconds in ((700, 2), (1000, 2), (1001, 3), (30000, 31)):
+            with self.subTest(idle_ms=idle_ms):
+                self.assertEqual(zones.knotd_idle_seconds(idle_ms), seconds)
+                # knotd closes nothing idle for its timeout less a second, everything within its sweeps
+                self.assertGreaterEqual((seconds - 1) * 1000, idle_ms)
+                self.assertEqual(zones.knotd_close_seconds(seconds), seconds + 2 * 2 + 1)
+
+    def test_ready_is_knot_loads_probe_at_most_once_a_second(self):
+        ctx = self.ctx
+        self.answers = [False, True]
+        with patch.object(self.guest["time"], "sleep") as sleep:
+            self.assertFalse(self.plugin.ready(ctx))
+            self.assertTrue(self.plugin.ready(ctx))
+        ((seconds,), _), = sleep.call_args_list
+        self.assertTrue(0 < seconds <= 1)
+        self.assertEqual([name for name, _, _ in self.runs], ["ready-probe"] * 2)
+        _, argv, seconds = self.runs[0]
+        self.assertEqual(argv[argv.index("probe") - 1], str(HERE / "knot_load.py"))
+        self.assertEqual([argv[argv.index(flag) + 1] for flag in ("--address", "--client-address", "--port")],
+                         ["198.18.0.1", "198.18.0.2", "5353"])
+        self.assertEqual(seconds, 30)
+        self.assertEqual(ctx.knot["probes"], 2)
+        self.assertEqual(ctx.knot["owners"], dict(requested=4, ready=None, evidence="knot_load's probe answered",
+                                                  cpus=[0, 1, 2, 3]))
+
+    def test_the_client_checks_knotds_answers(self):
+        ctx = self.ctx
+        self.plugin.knot_client(ctx, 5353, "client", ctx.out / "client.json", 120)
+        ((name, argv, seconds),) = self.runs
+        self.assertEqual((name, seconds), ("client", 120))
+        self.assertEqual(argv[argv.index("--knotd-idle-timeout") + 1], "2")
+        self.assertEqual(argv[argv.index("--workers") + 1], "4")
+
+    def test_stop_and_verdict_have_no_evalsync_or_owner_count(self):
+        ctx = self.ctx
+        ctx.server_address, ctx.ports = "127.0.0.1", [0]
+        self.assertEqual(self.plugin.stop(ctx), [])
+        self.assertEqual(ctx.signals, [(SIGTERM, 20)])
+        server = json.loads((ctx.out / "server.json").read_text())
+        self.assertEqual(server["stop"], dict(signal="SIGTERM", exit_status=0))
+        self.assertNotIn("evalsync", server)
+        ctx.exit_status = 1
+        self.assertEqual(self.plugin.stop(ctx), ["knotd exited with status 1 on SIGTERM, not cleanly"])
+        report = dict(protocol_valid_replies=177, capacity=dict(attempts=72, established=72, admitted=64,
+                                                                throttled=8, expired=64),
+                      churn_completed_valid_replies=0, churn_errors=0, passed=True)
+        result = dict(code=0, output="", report=report)
+        ctx.knot["kernel_listeners"] = 4
+        self.assertEqual(self.plugin.verdict(ctx, result), [])
+        ctx.knot["kernel_listeners"] = 1
+        self.assertTrue(any("kernel listeners" in p for p in self.plugin.verdict(ctx, result)))
+        ctx.knot["kernel_listeners"] = 4
+        report["capacity"]["admitted"] = 65
+        self.assertTrue(any("beyond the cap of 16 per owner" in p for p in self.plugin.verdict(ctx, result)))
+        self.assertTrue(self.plugin.verdict(ctx, dict(code=1, output="Traceback", report=None)))
+
+    def test_the_measurement_relaunches_knotd_and_sweeps_without_owners_statistics(self):
+        ctx = self.ctx
+        ctx.server = case.Running(FakeProc(), self.tmp / "gate.log")
+        seen = []
+        self.answers = [False, True]
+        with patch.object(load, "sweep", side_effect=lambda ctx, name, port, workloads, first=():
+                          seen.append((name, port, first)) or []), \
+             patch.object(self.guest["time"], "sleep"):
+            self.assertEqual(self.plugin.measure(ctx), [])
+        # the gate stopped without evalsync; knotd relaunched with the measurement's limits
+        self.assertEqual(ctx.knot["stop"], dict(signal="SIGTERM", exit_status=0))
+        ((sig, _, server),) = self.launches
+        self.assertEqual(sig, SIGTERM)
+        self.assertIn("  tcp-max-clients: 4096\n", self.knotd_config(server))
+        # ready once knot_load's probe answered, then the load's probe, then the sweep placed by no owners
+        self.assertEqual([name for name, _, _ in self.runs],
+                         ["measure-ready-probe", "measure-ready-probe", "measure-probe"])
+        self.assertEqual(ctx.knot["measure"]["ready"]["evidence"], "knot_load's probe answered")
+        self.assertEqual(seen, [("knot", 5353, [])])
+        # a knotd that never answers, or exits, measures nothing
+        for exit_code, message in ((None, "did not answer knot_load's probe in 0.5 s"),
+                                   (1, "knotd exited with status 1 before it was ready")):
+            with self.subTest(exit_code=exit_code):
+                ctx.knot.pop("measure")
+                ctx.server = case.Running(FakeProc(), self.tmp / "gate.log")
+                self.restart_server = lambda sig, seconds, code=exit_code: setattr(
+                    ctx, "server", case.Running(FakeProc(code), self.tmp / "knotd.log")) or 0
+                ctx.restart_server = self.restart_server
+                (self.tmp / "knotd.log").write_text("")
+                self.answering = False
+                with patch.object(load, "sweep") as sweep:
+                    problems = self.plugin.measure(ctx)
+                sweep.assert_not_called()
+                self.assertEqual(len(problems), 1)
+                self.assertIn(message, problems[0])
 
 
 if __name__ == "__main__":

@@ -22,11 +22,13 @@ import knot_load  # noqa: E402  (next to host.py)
 TWELVE = ["linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "iip", "fstack", "demikernel", "ntcp"]
 UPSTREAM_HASH = "sha256-" + "A" * 43 + "="
 SYMBOLS = ("kb_answer", "kb_backend", "knot_pkt_parse", "process_query_layer", "mux_socket", "stack_workers_start")
+# knotd's own server, defined, and libknot's parser, imported from libknot.so
+KNOTD_SYMBOLS = ("tcp_master", "udp_master", "server_init", "process_query_layer")
 
 
-def elf(path, symbols, build_id=b"\x12\x34\x56\x78" * 5, undefined=()):
-    """A minimal ELF64 little-endian file: .symtab/.strtab with `symbols` defined (and
-    `undefined` ones), a GNU build-ID note unless build_id is None, and .shstrtab."""
+def elf(path, symbols, build_id=b"\x12\x34\x56\x78" * 5, undefined=(), dynamic=False):
+    """A minimal ELF64 little-endian file: .symtab/.strtab (with `dynamic`, .dynsym/.dynstr) with
+    `symbols` defined (and `undefined` ones), a GNU build-ID note unless build_id is None, and .shstrtab."""
     strtab = b"\0"
     entries = [bytes(24)]
     for name, defined in [(s, True) for s in symbols] + [(s, False) for s in undefined]:
@@ -43,7 +45,7 @@ def elf(path, symbols, build_id=b"\x12\x34\x56\x78" * 5, undefined=()):
     header = b"\x7fELF" + bytes([2, 1, 1]) + bytes(9) + struct.pack(
         "<HHIQQQIHHHHHH", 2, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 5, 4)
     sections = [bytes(64),
-                struct.pack("<IIQQQQIIQQ", 1, 2, 0, 0, offsets[0], len(symtab), 2, 1, 8, 24),
+                struct.pack("<IIQQQQIIQQ", 1, 11 if dynamic else 2, 0, 0, offsets[0], len(symtab), 2, 1, 8, 24),
                 struct.pack("<IIQQQQIIQQ", 9, 3, 0, 0, offsets[1], len(strtab), 0, 0, 1, 0),
                 struct.pack("<IIQQQQIIQQ", 17, 7, 0, 0, offsets[2], len(note), 0, 0, 4, 0),
                 struct.pack("<IIQQQQIIQQ", 36, 3, 0, 0, offsets[3], len(shstrtab), 0, 0, 1, 0)]
@@ -59,28 +61,35 @@ class PlanTest(unittest.TestCase):
     def setUp(self):
         self.knot = plugins.load("knot")
 
-    def test_one_variant_per_stack_and_its_owner_counts(self):
-        self.assertEqual([v.name for v in self.knot.variants], TWELVE)
+    def test_stock_and_one_variant_per_stack_and_their_owner_counts(self):
+        stock, *variants = self.knot.variants
+        self.assertEqual([v.name for v in variants], TWELVE)
         self.assertTrue(all(v.stack == v.name and v.attribute == ("benchmarks", "knot", v.name) and v.per_owner
-                            for v in self.knot.variants))
+                            for v in variants))
+        # stock: knotd on the Linux stack, a case per owner count of its
+        self.assertEqual((stock.name, stock.stack, stock.attribute, stock.per_owner, stock.passthru),
+                         ("stock", "linux", ("benchmarks", "knot", "stock"), True, ()))
         cases = planning.make_cases(self.knot, self.knot.variants, [1, 2])
-        self.assertEqual(len(cases), 24)
+        self.assertEqual(len(cases), 26)
+        self.assertEqual([(c.name, c.stack, c.owners, c.kind) for c in cases[:2]],
+                         [("stock-1", "linux", 1, "serve"), ("stock-2", "linux", 2, "serve")])
         refusals = sorted(c.name for c in cases if c.kind == "refuse")
         self.assertEqual(refusals, ["demikernel-2", "fstack-2"])
         self.assertTrue(all(c.native_owners == 1 for c in cases if c.kind == "refuse"))
-        # four owners: Linux's, IX's and ntcp's (tests/stacks), each serving with its owners
+        # four owners: Linux's (stock's too), IX's and ntcp's (tests/stacks), each serving with its owners
         four = [c for c in planning.make_cases(self.knot, self.knot.variants, [4], everything=True)]
-        self.assertEqual([(c.name, c.kind, c.native_owners) for c in four], [("linux-4", "serve", 4),
+        self.assertEqual([(c.name, c.kind, c.native_owners) for c in four], [("stock-4", "serve", 4),
+                                                                              ("linux-4", "serve", 4),
                                                                               ("ix-4", "serve", 4),
                                                                               ("ntcp-4", "serve", 4)])
         self.assertEqual(self.knot.ports, (5353,))
         self.assertEqual(self.knot.guest_roots, ("guest",))
 
     def test_unknown_and_unsupported_selections_are_refused_by_name(self):
-        for name in ("no-such-stack", "stock"):
-            with self.subTest(name=name), self.assertRaisesRegex(Exception, name):
-                planning.select(self.knot, False, [name])
+        with self.assertRaisesRegex(Exception, "no-such-stack"):
+            planning.select(self.knot, False, ["no-such-stack"])
         self.assertEqual([v.name for v in planning.select(self.knot, False, ["ntcp"])], ["ntcp"])
+        self.assertEqual([v.name for v in planning.select(self.knot, False, ["stock"])], ["stock"])
 
     def test_the_client_capture_is_opt_in(self):
         case = next(c for c in planning.make_cases(self.knot, self.knot.variants, [1]) if c.name == "ntcp-1")
@@ -100,6 +109,7 @@ class PlanTest(unittest.TestCase):
             planning.timeouts(case, budget, 300)
             config = self.knot.guest_config(case, {})
             self.assertEqual((config["idle_ms"], config["max_clients"]), (700, 16))
+            self.assertEqual(config["stock"], case.variant.name == "stock", case.name)
             self.assertLessEqual(config["client_seconds"], budget.client)
             self.assertLessEqual(config["stop_seconds"], budget.stop)
             churn = 65536 * case.owners + 1024 if case.stack in ("seastar", "ntcp") else 0
@@ -257,6 +267,72 @@ class BuildIdentityTest(unittest.TestCase):
         (self.source / "default.nix").write_text('  version = "3.6.2";\n  version = "3.6.1";\n')
         with self.assertRaisesRegex(ValueError, "not one Knot version"):
             self.host.pinned_source(self.source)
+
+    def stock(self, symbols=KNOTD_SYMBOLS, imported=("knot_pkt_parse",), **changes):
+        """A stock output: bin/knotd (a dynamic executable importing `imported`) and its build.json."""
+        output = self.tmp / f"knot-stock-{len(list(self.tmp.iterdir()))}"
+        (output / "bin").mkdir(parents=True)
+        (output / "share/knot").mkdir(parents=True)
+        elf(output / "bin/knotd", symbols, b"\x02" * 20, undefined=imported, dynamic=True)
+        os.chmod(output / "bin/knotd", 0o755)
+        info = dict(schema_version=2, backend=None, version="3.6.2", upstream_hash=UPSTREAM_HASH)
+        info.update(changes)
+        (output / "share/knot/build.json").write_text(json.dumps(info))
+        return output
+
+    def check_stock(self, output, name="stock-2"):
+        built = dict(variant=str(output), passthru={}, roots={"guest": "/nix/store/guest"}, framework={})
+        return self.host.stock_identity(self.cases[name], built, self.source)
+
+    def test_the_stock_build_is_knotd_of_the_pinned_release(self):
+        output = self.stock()
+        identity = self.check_stock(output)
+        self.assertEqual(identity, dict(executable=str(output / "bin/knotd"),
+                                        executable_sha256=identity["executable_sha256"], elf_build_id="02" * 20,
+                                        version="3.6.2", upstream_hash=UPSTREAM_HASH, backend=None))
+        self.assertEqual(len(identity["executable_sha256"]), 64)
+        # check_build takes the stock check for a stock case, and hands its identity to the guest
+        globals_ = type(self.knot).budget.__globals__
+        original = globals_["SOURCE"]
+        globals_["SOURCE"] = self.source
+        self.addCleanup(globals_.__setitem__, "SOURCE", original)
+        plugin = type(self.knot)()
+        built = dict(variant=str(output), passthru={}, roots={"guest": "/nix/store/guest"}, framework={})
+        plugin.check_build(self.cases["stock-1"], built, commands=None)
+        self.assertEqual(plugin.guest_config(self.cases["stock-1"], {})["build"]["executable"],
+                         str(output / "bin/knotd"))
+
+    def test_a_socket_mux_build_is_refused_as_stock(self):
+        # knot-bench's output: no knotd
+        with self.assertRaisesRegex(ValueError, "bin/knotd is not an executable"):
+            self.check_stock(self.variant("linux"))
+        # a knotd of socket-mux or the stack executor, its symbols defined or imported
+        for symbols, imported, carried in ((KNOTD_SYMBOLS + ("mux_epoll_wait",), ("knot_pkt_parse",), "mux_epoll_wait"),
+                                           (KNOTD_SYMBOLS, ("knot_pkt_parse", "mux_socket"), "mux_socket"),
+                                           (KNOTD_SYMBOLS + ("kb_answer",), ("knot_pkt_parse",), "kb_answer"),
+                                           (KNOTD_SYMBOLS, ("stack_controller_run",), "stack_controller_run")):
+            with self.subTest(carried=carried), \
+                 self.assertRaisesRegex(ValueError, rf"stock binary carries \['{carried}'\]"):
+                self.check_stock(self.stock(symbols, imported))
+        # a socket-mux backend's build.json
+        with self.assertRaisesRegex(ValueError, "installed backend 'linux'"):
+            self.check_stock(self.stock(backend="linux"))
+
+    def test_another_release_or_program_is_refused_as_stock(self):
+        for changes, message in ((dict(version="3.6.1"), "release metadata"),
+                                 (dict(schema_version=1), "release metadata"),
+                                 (dict(upstream_hash="sha256-" + "B" * 43 + "="), "upstream hash mismatch")):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, message):
+                self.check_stock(self.stock(**changes))
+        info = self.stock()
+        (info / "share/knot/build.json").write_text(json.dumps(dict(schema_version=2, version="3.6.2",
+                                                                    upstream_hash=UPSTREAM_HASH)))
+        with self.assertRaisesRegex(ValueError, "installed backend 'missing'"):
+            self.check_stock(info)
+        with self.assertRaisesRegex(ValueError, r"not knotd, missing \['tcp_master'\]"):
+            self.check_stock(self.stock(symbols=KNOTD_SYMBOLS[1:]))
+        with self.assertRaisesRegex(ValueError, r"not knotd, missing \['knot_pkt_parse'\]"):
+            self.check_stock(self.stock(imported=()))
 
     def test_missing_symbols_or_executable_are_refused_and_a_missing_build_id_is_recorded(self):
         with self.assertRaisesRegex(ValueError, r"missing real engine/transport symbols \['mux_socket'\]"):

@@ -1,9 +1,12 @@
 """The Knot client's connections from the client namespace: connecting through the
-client VF and the capacity probe. Standard library only (its tests run without
-dnspython); knot_client.py adds the DNS protocol checks on top."""
+client VF and the capacity probe, knot-bench's (capacity_phase) or knotd's
+(throttle_phase). Standard library only (its tests run without dnspython);
+knot_client.py adds the DNS protocol checks on top."""
 import errno
+import os
 import select
 import socket
+import struct
 import sys
 import time
 
@@ -125,6 +128,83 @@ def capacity_phase(connect, workers):
         return dict(attempts=attempts, established=len(sockets), handshake_resets=handshake_resets,
                     established_rejections=established_rejections, rejections=rejected,
                     admitted=admitted, expired=admitted)
+    finally:
+        for sock in sockets:
+            sock.close()
+
+
+def reply_id(data):
+    """The ID of the one framed DNS reply `data` holds whole, None while it holds less; a reply
+    without QR, or more than one message, is a problem."""
+    if len(data) < 2 or len(data) < 2 + struct.unpack("!H", data[:2])[0]:
+        return None
+    size = struct.unpack("!H", data[:2])[0]
+    require(size >= 12 and len(data) == 2 + size, f"capacity client received {len(data)} bytes, not one reply")
+    ident, flags = struct.unpack("!HH", data[2:6])
+    require(flags & 0x8000, "capacity client received a message that is no reply")
+    return ident
+
+
+def throttle_phase(address, port, source, workers, request, expiry_seconds):
+    """knotd's cap (the stock case): it throttles where knot-bench rejects. A TCP worker holding its
+    share of tcp-max-clients stops accepting (knot/server/tcp-handler.c tcp_wait_for_events): a
+    connection beyond it waits in the listener's backlog, or past it (knotd's is 10) has its SYN
+    dropped, instead of being closed. So the attempts of capacity_phase connect at once without
+    blocking (a dropped SYN holds up no other), each sending the query request(i) (a framed DNS
+    query of ID i) once connected, from `source`. Those answered within CAPACITY_SECONDS, before any
+    of knotd's idle expiry, are admitted, and at least EXCESS must be left unanswered (throttled);
+    the server must then close every admitted one within `expiry_seconds` (knotd's idle sweep)."""
+    attempts = CLIENTS_PER_OWNER * workers + EXCESS
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    sockets, connecting, received, answered = [], set(), {}, []
+    end = time.monotonic() + CAPACITY_SECONDS
+    try:
+        for _ in range(attempts):
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            sockets.append(sock)
+            sock.setblocking(False)
+            code = sock.connect_ex((address, port))
+            if code not in (0, errno.EINPROGRESS):
+                raise OSError(code, os.strerror(code))
+            connecting.add(sock)
+        require(time.monotonic() < end, "capacity connection deadline exceeded")
+        ident = {sock: i for i, sock in enumerate(sockets)}
+        while (remaining := end - time.monotonic()) > 0:
+            asked = [sock for sock in received if sock not in answered]
+            readable, writable, _ = select.select(asked, list(connecting), [], min(0.01, remaining))
+            for sock in writable:
+                code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if code:
+                    raise OSError(code, os.strerror(code))
+                require(source is None or sock.getsockname()[0] == source, "client did not use the second VF")
+                query = request(ident[sock])
+                require(sock.send(query) == len(query), "capacity query not sent whole")
+                connecting.remove(sock)
+                received[sock] = b""
+            for sock in readable:
+                data = sock.recv(65537)
+                require(data, "capacity client closed before idle expiry")
+                received[sock] += data
+                found = reply_id(received[sock])
+                if found is not None:
+                    require(found == ident[sock], "capacity client received another query's reply")
+                    answered.append(sock)
+        throttled = attempts - len(answered)
+        require(throttled >= EXCESS, "connection cap failed before idle expiry")
+        require(answered, "connection cap retained no clients")
+        expiry, pending = time.monotonic() + expiry_seconds, set(answered)
+        while pending:
+            remaining = expiry - time.monotonic()
+            require(remaining > 0, "capacity retained clients did not expire")
+            readable, _, _ = select.select(list(pending), [], [], remaining)
+            for sock in readable:
+                try:
+                    require(sock.recv(1) == b"", "capacity client received unexpected data")
+                except ConnectionResetError:
+                    pass
+                pending.remove(sock)
+        return dict(attempts=attempts, established=attempts - len(connecting), admitted=len(answered),
+                    throttled=throttled, expired=len(answered))
     finally:
         for sock in sockets:
             sock.close()
