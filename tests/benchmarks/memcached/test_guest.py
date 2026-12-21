@@ -1,7 +1,7 @@
 """memcached's guest side: the client's text and binary protocol against a fake memcached (the gate,
-a wrong answer, an idle owner, the preload), the verdicts, the measurement's preload and Xylem
-workloads, and whole cases through the guest's real case phase with the fake memcached (a gate,
-Nagle on, a refusal, a measurement with a fake Xylem)."""
+a wrong answer, an idle owner, stock memcached, the preload), the verdicts, the measurement's preload
+and Xylem workloads, and whole cases through the guest's real case phase with the fake memcached (a
+gate, Nagle on, a refusal, a measurement with a fake Xylem, stock)."""
 from dataclasses import asdict, replace
 import json
 import os
@@ -37,7 +37,9 @@ CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4], 
 # in turn (stats conns names them, stats owners counts them), each connection's protocol fixed by its first byte, the text
 # and binary commands the gate sends answered as memcached does; FAKE_WRONG: a wrong value for
 # gate:text:00042; FAKE_NAGLE: stats settings reports tcp_nodelay no; FAKE_ONE_OWNER: refuses more
-# than one owner as memcached reports the stack executor's refusal; exit 0 on SIGTERM.
+# than one owner as memcached reports the stack executor's refusal; FAKE_STOCK: upstream memcached's
+# stats, N threads but no owner in stats conns, no stats owners and no tcp_nodelay setting; exit 0 on
+# SIGTERM.
 FAKE_MEMCACHED = textwrap.dedent(f'''\
     import os, signal, socket, struct, sys, threading
     sys.path.insert(0, {str(HERE)!r})
@@ -50,9 +52,12 @@ FAKE_MEMCACHED = textwrap.dedent(f'''\
         sys.exit(1)
     items, conns, lock = {{}}, {{}}, threading.Lock()
     accepted = [0] * owners
+    stock = bool(os.environ.get("FAKE_STOCK"))
     settings = dict(tcp_nodelay="no" if os.environ.get("FAKE_NAGLE") else "yes", udpport=option("-U"),
                     tcpport=str(port), num_threads=str(owners), maxbytes=str(memory << 20),
                     binding_protocol="auto-negotiate")
+    if stock:
+        del settings["tcp_nodelay"]
 
     def counter(key, delta, up):
         flags, data = items[key]
@@ -63,7 +68,13 @@ FAKE_MEMCACHED = textwrap.dedent(f'''\
         return number
 
     def stats(which, owner):
-        if which == b"settings":
+        if stock and which == b"owners":
+            return b"ERROR\\r\\n"
+        if stock and which == b"conns":
+            found = {{"3:addr": f"tcp:127.0.0.1:{{port}}", "3:state": "conn_listening"}}
+            for fd, (address, _) in conns.items():
+                found.update({{f"{{fd}}:addr": address, f"{{fd}}:state": "conn_parse_cmd"}})
+        elif which == b"settings":
             found = settings
         elif which == b"owners":
             found = dict(self=str(owner), **{{f"{{o}}:accepted": str(n) for o, n in enumerate(accepted)}})
@@ -285,6 +296,27 @@ class ClientTest(unittest.TestCase):
                          [f"owners [2] served none of {client.MAX_CONNECTIONS} version connections",
                           f"owners [2] served none of {client.MAX_CONNECTIONS} noop connections"])
 
+    def test_a_stock_server(self):
+        port = self.server(2, dict(FAKE_STOCK="1"))
+        result = client.gate("127.0.0.1", port, 2, 300, 5, stock=True)
+        self.assertEqual((result["problems"], result["stock"], result["per_owner"]), ([], True, None))
+        self.assertEqual(result["connections"], dict(text=client.MIN_CONNECTIONS, binary=client.MIN_CONNECTIONS))
+        self.assertEqual(sorted(result["phases"]), sorted(PHASES))
+        self.assertTrue(all(entry["mismatches"] == 0 for entry in result["phases"].values()))
+        self.assertNotIn("tcp_nodelay", result["settings"])
+        self.assertEqual((result["stats"]["curr_items"], result["stats"]["threads"]), ("0", "2"))
+        # a port's gate finds no owner in stock memcached's stats conns
+        result = client.gate("127.0.0.1", port, 2, 10, 5)
+        self.assertTrue(result["problems"][0].startswith(
+            f"stats conns names no owner of {client.MAX_CONNECTIONS} version connections, e.g. ['tcp:127.0.0.1:"),
+            result["problems"])
+        self.assertEqual(result["problems"][1],
+                         f"owners [0, 1] served none of {client.MAX_CONNECTIONS} version connections")
+        with self.assertRaisesRegex(client.ProtocolError, "stats owners answered"):
+            connection = client.Connection("127.0.0.1", port, 5)
+            self.addCleanup(connection.close)
+            client.owners(connection)
+
     def test_no_server(self):
         result = client.gate("127.0.0.1", free_port(), 1, 100, 1)
         self.assertEqual(len(result["problems"]), 1)
@@ -317,6 +349,16 @@ class VerdictTest(unittest.TestCase):
                          ["stats settings reports udpport '11211', not '0'",
                           "stats settings reports num_threads '1', not '2'"])
         self.assertEqual(problems(dict(good, settings=None)), ["no stats settings"])
+        # stock: no owner named, no tcp_nodelay setting
+        stock = dict(good, per_owner=None, settings={k: v for k, v in SETTINGS.items() if k != "tcp_nodelay"})
+        problems = lambda gate: guest_module.gate_problems(gate, 2, 10, 11211, 1024, stock=True)  # noqa: E731
+        self.assertEqual(problems(stock), [])
+        self.assertEqual(problems(dict(stock, settings=dict(stock["settings"], num_threads="1"))),
+                         ["stats settings reports num_threads '1', not '2'"])
+        self.assertEqual(problems(dict(stock, owners=1)), ["the gate ran 10 keys on 1 owners, not 10 on 2"])
+        self.assertEqual(problems(dict(stock, phases={})), ["the gate ran no phase"])
+        self.assertEqual(guest_module.gate_problems(stock, 2, 10, 11211, 1024),
+                         ["stats settings reports tcp_nodelay None, not 'yes'"])
 
     def test_preload(self):
         self.assertEqual(guest_module.preload_problems(dict(inserted=5, problems=[]), 5), [])
@@ -471,6 +513,12 @@ class MeasureTest(unittest.TestCase):
                 self.assertEqual((problems, fields["unknown"] is not None), ([problem], True))
                 self.assertEqual(hook.complete(fields, dict(concurrency=1))[1], {})
 
+    def test_stock_sweeps_without_stats_owners(self):
+        self.ctx.config = HOST.guest_config(replace(CASES["stock-4"], measure=True), {})
+        self.assertEqual(self.run_measure(), [])
+        self.assertEqual((len(self.points), len(self.profiles), self.queries), (10, 20, []))
+        self.assertFalse(any("owner_stats" in p or "placement" in p for p in self.points), self.points[0])
+
     def test_a_failed_preload_stops_before_load(self):
         self.preload = dict(keys=100000, inserted=7, problems=["add key:7 answered b'NOT_STORED'"])
         problems = self.run_measure()
@@ -562,6 +610,30 @@ class WholeCaseTest(unittest.TestCase):
         self.assertEqual(sorted(memcached["gate"]["per_owner"]), ["0", "1", "2", "3"])
         self.assertEqual(json.loads((out / "gate.json").read_text())["keys"], 300)
         self.assertFalse((out.parent / "measure.json").exists())
+
+    def test_stock_passes_the_gate_without_owners(self):
+        for owners in (1, 2, 4):
+            with self.subTest(owners=owners):
+                record, out = self.run_case(f"stock-{owners}", dict(FAKE_STOCK="1"))
+                self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+                self.assertIsNone(record["fields"]["tcp_nodelay"])
+                memcached = json.loads((out / "memcached.json").read_text())
+                self.assertEqual(memcached["stop"], dict(signal="SIGTERM", exit_status=0))
+                self.assertEqual(memcached["argv"][7:11], ["-t", str(owners), "-m", "1024"])
+                gate = json.loads((out / "gate.json").read_text())
+                self.assertEqual((gate["stock"], gate["owners"], gate["per_owner"], gate["problems"]),
+                                 (True, owners, None, []))
+        # a port's settings without tcp_nodelay fail its case
+        record, _ = self.run_case("linux-2", dict(FAKE_STOCK="1"))
+        self.assertFalse(record["passed"])
+        self.assertIn("stats settings reports tcp_nodelay None, not 'yes'", record["problems"])
+
+    def test_whole_stock_measure_case(self):
+        record, out = self.run_case("stock-2", dict(FAKE_STOCK="1"), measure=True)
+        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        result = json.loads((out.parent / "measure.json").read_text())
+        self.assertEqual((len(result["windows"]), len(result["results"]["points"])), (10, 10))
+        self.assertFalse(any("owner_stats" in point for point in result["results"]["points"]))
 
     def test_a_wrong_answer_fails_the_case(self):
         record, _ = self.run_case("linux-1", dict(FAKE_WRONG="1"))

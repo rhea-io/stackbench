@@ -14,6 +14,11 @@ mode adds the key set Xylem's workloads read and update (memcached_client.preloa
 WORKLOADS through the harness's Xylem load (load.py) in the text protocol, each measured window's
 point placed by its connections per owner from memcached's `stats owners` (StatsOwners). SIGTERM
 stops memcached.
+The stock binary (upstream memcached on plain libevent, kernel sockets) runs the same argv, `-t`
+its worker threads, and the same gate and load, without what only the port reports: no owner of a
+connection in `stats conns` (the gate's connections are MIN_CONNECTIONS per protocol, no owner
+must serve), no `stats owners` (the Observer places the points) and no tcp_nodelay setting
+(upstream sets TCP_NODELAY on its listener, which accepted connections inherit).
 The helper module memcached_client is installed next to this file.
 """
 import json
@@ -73,31 +78,32 @@ def workloads(keys, value_size):
     return found
 
 
-def settings_problems(settings, owners, port, memory_mb):
-    """memcached's `stats settings` against its argv: Nagle off on every connection, TCP only on
-    the port, the owners' threads and the memory."""
+def settings_problems(settings, owners, port, memory_mb, stock=False):
+    """memcached's `stats settings` against its argv: Nagle off on every connection (stock reports
+    no tcp_nodelay), TCP only on the port, the owners' threads and the memory."""
     if not isinstance(settings, dict):
         return ["no stats settings"]
-    expected = dict(tcp_nodelay="yes", udpport="0", tcpport=str(port), num_threads=str(owners),
-                    maxbytes=str(memory_mb << 20))
+    expected = dict(udpport="0", tcpport=str(port), num_threads=str(owners), maxbytes=str(memory_mb << 20))
+    if not stock:
+        expected = dict(tcp_nodelay="yes", **expected)
     return [f"stats settings reports {name} {settings.get(name)!r}, not {value!r}"
             for name, value in expected.items() if settings.get(name) != value]
 
 
-def gate_problems(gate, owners, keys, port, memory_mb):
+def gate_problems(gate, owners, keys, port, memory_mb, stock=False):
     """The gate's record (gate.json) against the case: its own problems, its settings, every owner
-    serving."""
+    serving (stock: its threads, no owner named)."""
     if not isinstance(gate, dict):
         return ["no gate record"]
     problems = list(gate.get("problems") or [])
     if (gate.get("keys"), gate.get("owners")) != (keys, owners):
         problems.append(f"the gate ran {gate.get('keys')} keys on {gate.get('owners')} owners, not {keys} on "
                         f"{owners}")
-    problems += settings_problems(gate.get("settings"), owners, port, memory_mb)
+    problems += settings_problems(gate.get("settings"), owners, port, memory_mb, stock)
     per_owner = gate.get("per_owner") or {}
     served = sorted(int(owner) for owner, entry in per_owner.items()
                     if owner.isdigit() and entry.get("requests", 0) > 0)
-    if served != list(range(owners)) and not problems:
+    if not stock and served != list(range(owners)) and not problems:
         problems.append(f"owners {served} answered gate requests, not all of {owners}")
     if not gate.get("phases") and not problems:
         problems.append("the gate ran no phase")
@@ -233,14 +239,16 @@ class Memcached(GuestPlugin):
         gate.unlink(missing_ok=True)
         code, output = self.bounded(ctx, self.client_command(ctx, "gate", "--owners", ctx.case["owners"], "--keys",
                                                              config["gate_keys"], "--out", ctx.out, "--timeout",
-                                                             seconds["request"]), "gate", seconds["gate"])
+                                                             seconds["request"],
+                                                             *(["--stock"] if config["stock"] else [])),
+                                    "gate", seconds["gate"])
         problems = [] if code == 0 else [f"the gate exited with status {code}: {output[-1500:]}"]
         ctx.memcached["gate"] = record = read_json(gate)
         settings = record.get("settings") if isinstance(record, dict) else None
         ctx.memcached["settings"] = settings
         ctx.case_fields(tcp_nodelay=settings.get("tcp_nodelay") if isinstance(settings, dict) else None)
         problems += gate_problems(record, ctx.case["owners"], config["gate_keys"], config["port"],
-                                  config["memory_mb"])
+                                  config["memory_mb"], config["stock"])
         if ctx.server.proc.poll() is not None:
             problems.append(f"memcached exited with status {ctx.server.proc.returncode} during the client phase")
         return dict(problems=problems)
@@ -259,6 +267,8 @@ class Memcached(GuestPlugin):
         if problems:
             ctx.measure_results(points=[], problems=problems)
             return problems
+        if config["stock"]:
+            return load.sweep(ctx, "memcached", config["port"], workloads(keys, value_size))
         # first: it marks the placement the Observer's stands beside
         owners = StatsOwners(lambda: self.client_command(ctx, "owners", "--timeout", seconds["request"]),
                              seconds["request"] + OWNERS_GRACE_SECONDS)

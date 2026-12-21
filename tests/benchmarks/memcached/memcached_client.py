@@ -5,13 +5,14 @@ from `stats conns` (its `<id>:owner`, matched by the client's address). Standard
 the guest runs it from the client namespace:
 
     memcached_client.py probe --host H --port P --timeout S
-    memcached_client.py gate --host H --port P --owners N --keys K --out DIR --timeout S
+    memcached_client.py gate --host H --port P --owners N --keys K --out DIR --timeout S [--stock]
     memcached_client.py preload --host H --port P --keys N --value-size B --out DIR --timeout S
     memcached_client.py owners --host H --port P --timeout S
 
-probe: one `version`. gate: the correctness gate (gate()), written to DIR/gate.json. preload: the
-load's key set (preload()), written to DIR/preload.json. owners: `stats owners` on a connection of
-its own (owners()), printed as JSON. Each exits 0 only without a problem.
+probe: one `version`. gate: the correctness gate (gate()), written to DIR/gate.json; with --stock
+on upstream memcached, whose stats name no owner (N is its threads). preload: the load's key set
+(preload()), written to DIR/preload.json. owners: `stats owners` on a connection of its own
+(owners()), printed as JSON. Each exits 0 only without a problem.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -263,11 +264,17 @@ def noop(connection):
         raise ProtocolError(f"NOOP answered status 0x{status:02x}")
 
 
-def connect(host, port, owners, timeout, first, control=None):
+def connect(host, port, owners, timeout, first, control=None, stock=False):
     """Connections, each answered its `first` request (version or noop, which fixes its protocol),
     until every owner 0..owners-1 serves one, as `control` (a text connection; else the first of
-    these) lists them: (connections, problems), every connection's owner set."""
+    these) lists them: (connections, problems), every connection's owner set. On `stock` memcached,
+    whose stats conns names no owner, MIN_CONNECTIONS of them, owners unknown (None)."""
     connections, name = [], first.__name__
+    if stock:
+        connections = [Connection(host, port, timeout) for _ in range(MIN_CONNECTIONS)]
+        for connection in connections:
+            first(connection)
+        return connections, []
     while len(connections) < MAX_CONNECTIONS:
         fresh = [Connection(host, port, timeout) for _ in range(max(1, MIN_CONNECTIONS - len(connections)))]
         connections += fresh
@@ -490,23 +497,24 @@ def binary_phases(record, connections, keys, stored):
     record.run("binary-counters", connections, [counter(j) for j in range(COUNTERS)])
 
 
-def gate(host, port, owners, keys, timeout):
+def gate(host, port, owners, keys, timeout, stock=False):
     """The correctness gate on a fresh server: per protocol concurrent connections (connect())
-    served by every owner, then in the text protocol (keys gate:text:00000..) every key set with its
-    flags and a value of 0 bytes to 1 MB, read back on another connection, multi-gets with a missing key
-    among them, misses, add (NOT_STORED on an existing key, STORED on new ones), replace (STORED,
-    NOT_STORED on a missing key), delete (DELETED, then NOT_FOUND) and counters (incr, decr to 0,
-    the 2^64 wrap, a missing and a non-numeric key); the same in the binary protocol (keys
-    gate:bin:...); each protocol's keys read in the other; every key deleted and no item left, no
-    eviction. Each phase runs its requests over all connections at once. Returns the record."""
+    served by every owner (on `stock` memcached: by its `owners` threads, owners unknown), then in
+    the text protocol (keys gate:text:00000..) every key set with its flags and a value of 0 bytes
+    to 1 MB, read back on another connection, multi-gets with a missing key among them, misses, add
+    (NOT_STORED on an existing key, STORED on new ones), replace (STORED, NOT_STORED on a missing
+    key), delete (DELETED, then NOT_FOUND) and counters (incr, decr to 0, the 2^64 wrap, a missing
+    and a non-numeric key); the same in the binary protocol (keys gate:bin:...); each protocol's
+    keys read in the other; every key deleted and no item left, no eviction. Each phase runs its
+    requests over all connections at once. Returns the record (stock: per_owner null)."""
     started = time.monotonic()
     record = Gate()
     texts, binaries, settings, stats = [], [], None, None
     stored = {}
     try:
-        texts, problems = connect(host, port, owners, timeout, version)
+        texts, problems = connect(host, port, owners, timeout, version, stock=stock)
         record.problems += problems
-        binaries, problems = connect(host, port, owners, timeout, noop, texts[0])
+        binaries, problems = connect(host, port, owners, timeout, noop, texts[0], stock=stock)
         record.problems += problems
         settings = texts[0].stats(b"settings")
         text_phases(record, texts, keys, stored)
@@ -528,15 +536,17 @@ def gate(host, port, owners, keys, timeout):
     finally:
         for connection in texts + binaries:
             connection.close()
-    per_owner = {}
-    for connection in texts + binaries:
-        entry = per_owner.setdefault(str(connection.owner), dict(connections=0, requests=0))
-        entry["connections"] += 1
-        entry["requests"] += connection.requests
-    idle = sorted(owner for owner, entry in per_owner.items() if entry["requests"] == 0)
-    if idle and not record.problems:
-        record.problem(f"owners {idle} answered no gate request")
-    return dict(keys=keys, owners=owners, connections=dict(text=len(texts), binary=len(binaries)),
+    per_owner = None
+    if not stock:
+        per_owner = {}
+        for connection in texts + binaries:
+            entry = per_owner.setdefault(str(connection.owner), dict(connections=0, requests=0))
+            entry["connections"] += 1
+            entry["requests"] += connection.requests
+        idle = sorted(owner for owner, entry in per_owner.items() if entry["requests"] == 0)
+        if idle and not record.problems:
+            record.problem(f"owners {idle} answered no gate request")
+    return dict(keys=keys, owners=owners, stock=stock, connections=dict(text=len(texts), binary=len(binaries)),
                 per_owner=per_owner, phases=record.phases, settings=settings, stats=stats, problems=record.problems,
                 seconds=round(time.monotonic() - started, 3))
 
@@ -596,6 +606,7 @@ def main(argv=None):
     parser.add_argument("--keys", type=int)
     parser.add_argument("--value-size", type=int)
     parser.add_argument("--out")
+    parser.add_argument("--stock", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "probe":
         try:
@@ -616,7 +627,7 @@ def main(argv=None):
             return 1
         return 0
     if args.command == "gate":
-        result, name = gate(args.host, args.port, args.owners, args.keys, args.timeout), "gate.json"
+        result, name = gate(args.host, args.port, args.owners, args.keys, args.timeout, args.stock), "gate.json"
     else:
         result, name = preload(args.host, args.port, args.keys, args.value_size, args.timeout), "preload.json"
     Path(args.out).mkdir(parents=True, exist_ok=True)
