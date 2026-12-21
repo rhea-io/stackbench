@@ -103,6 +103,41 @@ READER_RCVBUF = 16384
 READER_READ = 4096
 READER_CASES = ("tcp-client-half-close-slow-reader", "http-client-half-close-slow-reader")
 
+# The backpressure cases: one peer does not read, and the other must find its
+# connection blocked (send_until_blocked) within BLOCK_LIMIT bytes. That is
+# more than any stack holds between the two peers, so a stack or an adapter
+# that buffers without bound never blocks its sender and fails. The most the
+# stacks hold on that path, receiving on one connection of HAProxy and sending
+# on the other, by their sources:
+#   Seastar     96 MiB + 208 KiB: a 32 MiB receive queue (tcp.hh
+#               max_receive_buf_size), as much again in the data source, which
+#               takes the whole queue at once and so reopens the window
+#               (native-stack-impl.hh get(), tcp.hh read()), and a 32 MiB send
+#               queue (max_queue_space) that takes one more write of up to
+#               212992 bytes just below its limit (socket-mux's seastar.cc)
+#   gVisor      96 MiB: a send buffer tuned up to 64 MiB, and a window of half
+#               a receive buffer tuned up to 64 MiB (bridge/core.go maxBufferSize)
+#   ntcp        36 MiB: 32 MiB receive and 4 MiB send, tuned (its status's buffers)
+#   Caladan     32 MiB: its receive window (tcp.h TCP_DEFAULT_WIN); it sends
+#               within the peer's window
+#   Linux       10 MiB: the guest's tcp_rmem and tcp_wmem maxima, 6 and 4 MiB
+#   the others  1 to 4 MiB
+# HAProxy adds three 16 KiB buffers (the HTTP/1 mux's two and the channel's),
+# the sending peer 32 KiB (twice its SO_SNDBUF) and the peer that does not read
+# 128 KiB (twice its SO_RCVBUF), or the 6 MiB of the guest's tcp_rmem in the
+# HTTP upload, whose upstream sets none: 103 MiB at most.
+BLOCK_LIMIT = 128 * MiB
+# Once blocked, the sender sends at least RESUMED_BYTES more, and
+# BACKPRESSURED_BYTES in all if that is more (backpressured_size()): what is
+# left to drain is what the stack holds and a bounded rest. ntcp, which held
+# 0.4 MiB, took 2.8 s for the other 31.6 MiB on a VF; the rest of BLOCK_LIMIT
+# would take it 11 s of the case's 16 s. An HTTP body's length is thus unknown
+# when its head is sent: both are chunked.
+BACKPRESSURED_BYTES = 32 * MiB
+RESUMED_BYTES = 8 * MiB
+CHUNK = 65536
+LAST_CHUNK = b"0\r\n\r\n"
+
 
 # One upstream control request, all of it (host.py CONTROL_SECONDS).
 CONTROL_SECONDS = 5
@@ -190,6 +225,21 @@ def expect_closed(sock, deadline):
 def payload(seed, size):
     pattern = bytes((i * 73 + seed) % 256 for i in range(256)) + bytes([seed])
     return (pattern * (size // len(pattern) + 1))[:size]
+
+
+def backpressured_size(blocked, tail):
+    """The bytes of a backpressure case's payload once its sender blocked after
+    <blocked> bytes; <tail>: the odd bytes at its end, each case's own."""
+    return max(BACKPRESSURED_BYTES, blocked + RESUMED_BYTES) + tail
+
+
+def chunked(body):
+    """<body> as HTTP/1.1 chunks of CHUNK bytes, without the LAST_CHUNK that ends
+    them. A longer or shorter prefix of the same body has the same whole chunks,
+    so a sender can settle the length after it blocked."""
+    view = memoryview(body)
+    return b"".join(part for start in range(0, len(view), CHUNK) for chunk in (view[start:start + CHUNK],)
+                    for part in (b"%x\r\n" % len(chunk), chunk, b"\r\n"))
 
 
 def send_until_blocked(sock, data, deadline):
@@ -517,11 +567,12 @@ class Response:
 
 class HttpReader:
     """HTTP/1.1 responses framed by Content-Length, chunked encoding or the end
-    of the connection."""
+    of the connection, and the upstream's chunked request bodies (<buffer>: what
+    it has read beyond the request's head)."""
 
-    def __init__(self, sock, deadline):
+    def __init__(self, sock, deadline, buffer=None):
         self.sock, self.deadline = sock, deadline
-        self.buffer = bytearray()
+        self.buffer = bytearray() if buffer is None else buffer
 
     def more(self):
         data = receive(self.sock, 1 << 16, self.deadline)
@@ -544,6 +595,19 @@ class HttpReader:
         del self.buffer[:size]
         return data
 
+    def chunks(self, limit):
+        """A chunked body, to the end of its trailer."""
+        body = bytearray()
+        while True:
+            size = int(self.until(b"\r\n", 1024, "chunk size").split(b";")[0], 16)
+            if size == 0:
+                while self.until(b"\r\n", 65536, "chunked trailer"):
+                    pass
+                return body
+            require(len(body) + size <= limit, f"chunked body above {limit} bytes")
+            body += self.exact(size, "chunk")
+            require(self.exact(2, "chunk end") == b"\r\n", "malformed chunk end")
+
     def response(self, limit):
         line, headers = parse_head(self.until(b"\r\n\r\n", 65536, "HTTP response headers"))
         parts = line.split(b" ", 2)
@@ -551,17 +615,7 @@ class HttpReader:
         encoding = headers.get(b"transfer-encoding", b"").lower()
         if encoding:
             require(encoding == b"chunked", f"unexpected transfer encoding {encoding!r}")
-            body = bytearray()
-            while True:
-                size = int(self.until(b"\r\n", 1024, "chunk size").split(b";")[0], 16)
-                if size == 0:
-                    while self.until(b"\r\n", 65536, "chunked trailer"):
-                        pass
-                    break
-                require(len(body) + size <= limit, f"response body above {limit} bytes")
-                body += self.exact(size, "chunk")
-                require(self.exact(2, "chunk end") == b"\r\n", "malformed chunk end")
-            framing = "chunked"
+            body, framing = self.chunks(limit), "chunked"
         elif b"content-length" in headers:
             size = int(headers[b"content-length"])
             require(size <= limit, f"response body of {size} bytes above {limit}")
@@ -667,8 +721,7 @@ def s_concurrent(sock, p, ctx):
 def s_stall_read(sock, p, ctx):
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
     ctx.post("connected")
-    ctx.wait("drain")
-    request = payload(*p["request"])
+    request = payload(p["seed"], ctx.wait("drain"))
     check_bytes(receive_eof(sock, len(request), ctx.deadline), request, "backpressured request")
     send_bytes(sock, p["reply"].encode(), ctx.deadline)
     sock.shutdown(socket.SHUT_WR)
@@ -678,13 +731,13 @@ def s_stall_read(sock, p, ctx):
 def s_stall_write(sock, p, ctx):
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
     ctx.wait("start")
-    response = payload(*p["response"])
     try:
-        offset = send_until_blocked(sock, response, ctx.deadline)
+        offset = send_until_blocked(sock, payload(p["seed"], BLOCK_LIMIT), ctx.deadline)
     except BaseException as error:
         ctx.post("blocked", dict(error=describe(error)))
         raise
     ctx.post("blocked", dict(offset=offset))
+    response = payload(p["seed"], backpressured_size(offset, p["tail"]))
     send_rest(sock, memoryview(response)[offset:], ctx.deadline)
     sock.shutdown(socket.SHUT_WR)
     require(receive_eof(sock, 3, ctx.deadline) == b"ack", "acknowledgement after the backpressured response differs")
@@ -946,7 +999,9 @@ class Upstream:
                     require(len(parts) in (4, 5) and parts[1] == "c" and parts[2], f"unknown request path {path!r}")
                     case, action, arg = parts[2], parts[3], parts[4] if len(parts) == 5 else None
                     record.update(case=case, action=action)
-                    require(b"transfer-encoding" not in headers, "chunked request bodies are not used by the cases")
+                    encoding = headers.get(b"transfer-encoding", b"").lower()
+                    require(encoding == (b"chunked" if action == "stall-upload" else b""),
+                            f"unexpected transfer encoding {encoding!r} of a {action} request")
                     length = int(headers.get(b"content-length", b"0"))
                     keep = headers.get(b"connection", b"").lower() != b"close"
                     keep, details = self.http_action(sock, conn, Context(self, case, deadline), action, arg, path,
@@ -983,22 +1038,24 @@ class Upstream:
             return keep, dict(length=length)
         if action == "stall-upload":
             ctx.post("upload-headers")
-            ctx.wait("drain")
-            respond(digest(take_exact(sock, buffer, length, deadline)))
-            return keep, dict(length=length)
+            size = ctx.wait("drain")
+            body = HttpReader(sock, deadline, buffer).chunks(size)
+            respond(digest(body))
+            return keep, dict(length=len(body))
         if action == "stall-download":
             # the small send buffer stays with this connection: close it after
             # the response so that HAProxy never reuses it
-            size = int(arg)
+            tail = int(arg)
             conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
-            data = (b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % size +
-                    payload(size % 251, size))
+            head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
             try:
-                offset = send_until_blocked(sock, data, deadline)
+                offset = send_until_blocked(sock, head + chunked(payload(tail, BLOCK_LIMIT)), deadline)
             except BaseException as error:
                 ctx.post("blocked", dict(error=describe(error)))
                 raise
             ctx.post("blocked", dict(offset=offset))
+            size = backpressured_size(offset, tail)
+            data = head + chunked(payload(tail, size)) + LAST_CHUNK
             send_rest(sock, memoryview(data)[offset:], deadline)
             return False, dict(size=size, blocked_after=offset)
         if action == "close":
@@ -1333,13 +1390,13 @@ def tcp_concurrent_clients(p):
 
 
 def tcp_backpressure_upload(p):
-    request, reply = (43, 32 * MiB + 11), "drained after backpressure"
-    p.arm("tcp", "stall_read", request=request, reply=reply)
-    data = payload(*request)
+    seed, reply = 43, "drained after backpressure"
+    p.arm("tcp", "stall_read", seed=seed, reply=reply)
     with p.connect("tcp", send_buffer=16384) as sock:
         p.expect("connected")
-        offset = send_until_blocked(sock, data, p.deadline)
-        p.post("drain")
+        offset = send_until_blocked(sock, payload(seed, BLOCK_LIMIT), p.deadline)
+        data = payload(seed, backpressured_size(offset, 11))
+        p.post("drain", len(data))
         send_rest(sock, memoryview(data)[offset:], p.deadline)
         sock.shutdown(socket.SHUT_WR)
         check_bytes(receive_eof(sock, len(reply), p.deadline), reply.encode(), "reply after the drain")
@@ -1348,13 +1405,13 @@ def tcp_backpressure_upload(p):
 
 
 def tcp_backpressure_download(p):
-    response = (59, 32 * MiB + 29)
-    p.arm("tcp", "stall_write", response=response)
-    expected = payload(*response)
+    seed, tail = 59, 29
+    p.arm("tcp", "stall_write", seed=seed, tail=tail)
     with p.connect("tcp", receive_buffer=65536) as sock:
         p.post("start")
         blocked = p.expect("blocked")
         require("offset" in blocked, f"the upstream did not observe backpressure: {blocked.get('error')}")
+        expected = payload(seed, backpressured_size(blocked["offset"], tail))
         check_bytes(receive_eof(sock, len(expected), p.deadline), expected, "backpressured response")
         send_bytes(sock, b"ack", p.deadline)
         sock.shutdown(socket.SHUT_WR)
@@ -1726,14 +1783,15 @@ def http_concurrent_requests(p):
 
 
 def http_backpressure_upload(p):
-    body = payload(61, 32 * MiB + 17)
-    head = f"POST {p.path('stall-upload')} HTTP/1.1\r\nHost: haproxy.test\r\nContent-Length: {len(body)}\r\n\r\n"
+    seed = 61
+    head = f"POST {p.path('stall-upload')} HTTP/1.1\r\nHost: haproxy.test\r\nTransfer-Encoding: chunked\r\n\r\n"
     with p.connect("http", send_buffer=16384) as sock:
         send_bytes(sock, head.encode(), p.deadline)
         p.expect("upload-headers")
-        offset = send_until_blocked(sock, body, p.deadline)
-        p.post("drain")
-        send_rest(sock, memoryview(body)[offset:], p.deadline)
+        offset = send_until_blocked(sock, chunked(payload(seed, BLOCK_LIMIT)), p.deadline)
+        body = payload(seed, backpressured_size(offset, 17))
+        p.post("drain", len(body))
+        send_rest(sock, memoryview(chunked(body) + LAST_CHUNK)[offset:], p.deadline)
         response = HttpReader(sock, p.deadline).response(4096)
         require(response.status == 200, f"status {response.status}")
         check_bytes(response.body, digest(body), "digest of the backpressured upload")
@@ -1742,14 +1800,16 @@ def http_backpressure_upload(p):
 
 
 def http_backpressure_download(p):
-    size = 32 * MiB + 31
+    tail = 31
     with p.connect("http", receive_buffer=65536) as sock:
-        send_bytes(sock, http_request("GET", p.path("stall-download", size)), p.deadline)
+        send_bytes(sock, http_request("GET", p.path("stall-download", tail)), p.deadline)
         blocked = p.expect("blocked")
         require("offset" in blocked, f"the upstream did not observe backpressure: {blocked.get('error')}")
+        size = backpressured_size(blocked["offset"], tail)
         response = HttpReader(sock, p.deadline).response(size)
         require(response.status == 200, f"status {response.status}")
-        check_bytes(response.body, payload(size % 251, size), "backpressured download")
+        require(response.framing == "chunked", f"backpressured download framed by {response.framing}")
+        check_bytes(response.body, payload(tail, size), "backpressured download")
     p.wait(1)
     return dict(download_bytes=size, upstream_blocked_after=blocked["offset"])
 

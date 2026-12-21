@@ -267,6 +267,33 @@ class PlanTest(unittest.TestCase):
             self.assertIn(f"bind 198.18.0.1:{port}\n", config)
         self.assertIn("log /run/x.sock format raw local0 info", config)
 
+    def test_the_backpressure_cases_need_more_than_any_stack_holds(self):
+        """haproxy_peer's derivation of BLOCK_LIMIT, from the sources it names: a stack that
+        grows its buffers beyond the limit fails here, not in a run."""
+        p = peer()
+
+        def constant(path, pattern):
+            found = re.findall(pattern, (HERE.parents[2] / path).read_text())
+            self.assertEqual(len(found), 1, f"{path}: {pattern}")
+            return int(found[0], 0)
+
+        tcp = "stacks/seastar/include/seastar/net/tcp.hh"
+        gvisor = constant("stacks/gvisor/bridge/core.go", r"const maxBufferSize = (\d+) << 20\n") << 20
+        held = dict(
+            # the receive queue, the data source's packet, the send queue and its last write
+            seastar=2 * constant(tcp, r"size_t max_receive_buf_size = (\d+);")
+            + constant(tcp, r"size_t max_queue_space = (\d+);")
+            + constant("frameworks/socket-mux/src/seastar.cc", r"native_send_queue_space = (\d+);"),
+            # the send buffer and the window, half the receive buffer
+            gvisor=gvisor + gvisor // 2,
+            caladan=constant("stacks/caladan/runtime/net/tcp.h", r"#define TCP_DEFAULT_WIN\s+(0x[0-9a-fA-F]+)"))
+        # HAProxy's three buffers, the sending peer's, and the upstream's of the HTTP upload
+        around = 3 * 16384 + 2 * 16384 + 6 * p.MiB
+        self.assertLess(max(held.values()) + around, 103 * p.MiB)
+        self.assertGreater(p.BLOCK_LIMIT, 103 * p.MiB)
+        # the length settled after the block leaves every chunk sent before it whole
+        self.assertEqual(p.BLOCK_LIMIT % p.CHUNK, 0)
+        self.assertGreater(p.RESUMED_BYTES, p.CHUNK)
 
     def test_haproxy_config_names_the_upstream_and_logs_each_session(self):
         """runtime_selftest.py StagingTests.test_haproxy_config_names_the_upstream at fd8ed93c."""

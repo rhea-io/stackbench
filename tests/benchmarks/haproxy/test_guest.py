@@ -5,14 +5,16 @@ Refusal cases run through the guest's real case phase (a fake guest kernel, a fa
 a fake evalsync manager, the real upstream); the serving hooks run at a fake context with
 real local processes; the half-close cases run with the real upstream and client logic
 through SIMULATIONS of VPP's half-close timers and of a stack's transmit buffer after
-HAProxy's close (relays standing in for HAProxy, no VPP). None of it is evidence of any
-userspace stack; whole Linux cases on loopback run in test_loopback.py."""
+HAProxy's close (relays standing in for HAProxy, no VPP), the backpressure cases through
+one of what a stack holds. None of it is evidence of any userspace stack; whole Linux
+cases on loopback run in test_loopback.py."""
 import argparse
 from dataclasses import asdict
 import http.server
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 from signal import SIGINT, SIGKILL, SIGTERM
@@ -1885,6 +1887,52 @@ class DrainRelay(TimerRelay):
             server.close()
 
 
+class HoldingRelay(TimerRelay):
+    """SIMULATION (no HAProxy, no stack): a TCP relay standing in for HAProxy on a stack
+    that holds <room> bytes of each direction between the peers, or any number of them
+    (None), kept here in user space between small kernel buffers. With <flip>, it changes
+    the byte at that offset of each direction."""
+
+    def __init__(self, ports, room=None, flip=None):
+        self.room, self.flip = float("inf") if room is None else room, flip
+        super().__init__(ports)
+
+    def relay(self, client, port):
+        try:
+            server = socket.create_connection(("127.0.0.1", port), timeout=5)
+        except OSError:
+            client.close()
+            return
+        ways = [SimpleNamespace(source=a, sink=b, held=bytearray(), seen=0, open=True, shut=False)
+                for a, b in ((client, server), (server, client))]
+        try:
+            for sock in (client, server):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+                sock.setblocking(False)
+            while not self.stop.is_set() and not all(way.shut for way in ways):
+                readable, writable, _ = select.select([w.source for w in ways if w.open and len(w.held) < self.room],
+                                                      [w.sink for w in ways if w.held], [], 0.05)
+                for way in ways:
+                    if way.source in readable:
+                        data = bytearray(way.source.recv(1 << 16))
+                        if self.flip is not None and way.seen <= self.flip < way.seen + len(data):
+                            data[self.flip - way.seen] ^= 1
+                        way.held += data
+                        way.seen += len(data)
+                        way.open = bool(data)
+                    if way.sink in writable:
+                        del way.held[:way.sink.send(way.held)]
+                    if not way.open and not way.held and not way.shut:
+                        way.sink.shutdown(socket.SHUT_WR)
+                        way.shut = True
+        except OSError:
+            return
+        finally:
+            client.close()
+            server.close()
+
+
 def relay_exchange(name, relay_factory, seconds=10):
     """Case <name>'s client and the real upstream through the relay <relay_factory>(ports)
     (a SIMULATION). Returns (details, error, seconds, relay)."""
@@ -2010,6 +2058,68 @@ class CloseDrainTest(unittest.TestCase):
                     self.assertGreaterEqual(details["half_close_to_eof"], 0.95 * READER_SECONDS)
                     self.assertLessEqual(details["read_rate"], 1.05 * RATE)
                     self.assertLess(seconds, self.deadlines[name])
+
+
+class BackpressureTest(unittest.TestCase):
+    """The backpressure cases, with the real upstream and client logic, through a
+    SIMULATION of what a stack holds between the peers (HoldingRelay): they pass up to the
+    most any stack holds and fail for one that holds everything."""
+
+    deadlines = {name: seconds for name, _, seconds in H.CASES if "backpressure" in name}
+    tails = {"tcp-backpressure-upload": 11, "tcp-backpressure-download": 29,
+             "http-backpressure-upload": 17, "http-backpressure-download": 31}
+
+    def exchange(self, name, **options):
+        details, error, seconds, _ = relay_exchange(name, lambda ports: HoldingRelay(ports, **options),
+                                                    self.deadlines[name])
+        self.assertLess(seconds, self.deadlines[name])
+        return details, error
+
+    def sizes(self, details):
+        blocked = details.get("client_blocked_after", details.get("upstream_blocked_after"))
+        return blocked, next(details[key] for key in ("request_bytes", "response_bytes", "upload_bytes",
+                                                      "download_bytes") if key in details)
+
+    def test_a_peer_that_never_blocks_fails_every_case(self):
+        self.assertEqual(sorted(self.deadlines), sorted(self.tails))
+        for name in self.deadlines:
+            with self.subTest(name=name):
+                details, error = self.exchange(name)
+                self.assertIsNone(details)
+                found = re.search(r"AssertionError: backpressure was not observed after (\d+) bytes$", error or "")
+                self.assertTrue(found, error)
+                self.assertGreaterEqual(int(found.group(1)), peer.BLOCK_LIMIT)
+
+    def test_the_most_a_stack_holds_blocks_and_a_bounded_rest_follows(self):
+        room = 103 * peer.MiB  # BLOCK_LIMIT's derivation
+        for name in self.deadlines:
+            with self.subTest(name=name):
+                details, error = self.exchange(name, room=room)
+                self.assertIsNone(error)
+                blocked, size = self.sizes(details)
+                self.assertGreaterEqual(blocked, room)
+                self.assertLess(blocked, peer.BLOCK_LIMIT)
+                self.assertEqual(size, blocked + peer.RESUMED_BYTES + self.tails[name])
+
+    def test_a_stack_that_holds_little_transfers_no_more_than_backpressured_bytes(self):
+        for name in self.deadlines:
+            with self.subTest(name=name):
+                details, error = self.exchange(name, room=65536)
+                self.assertIsNone(error)
+                blocked, size = self.sizes(details)
+                self.assertLess(blocked, peer.BACKPRESSURED_BYTES - peer.RESUMED_BYTES)
+                self.assertEqual(size, peer.BACKPRESSURED_BYTES + self.tails[name])
+
+    def test_one_changed_byte_after_the_block_fails_every_case(self):
+        errors = {"tcp-backpressure-upload": r"reply after the drain: 0 bytes instead of 26",
+                  "tcp-backpressure-download": r"backpressured response: .*, first difference at byte 31457280$",
+                  "http-backpressure-upload": r"digest of the backpressured upload: ",
+                  "http-backpressure-download": r"backpressured download: .*, first difference at byte \d+$"}
+        for name in self.deadlines:
+            with self.subTest(name=name):
+                details, error = self.exchange(name, room=65536, flip=30 * peer.MiB)
+                self.assertIsNone(details)
+                self.assertRegex(error, errors[name])
 
 
 if __name__ == "__main__":

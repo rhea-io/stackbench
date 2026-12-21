@@ -72,8 +72,10 @@ UPSTREAM_BOUND = 0.7
 # cases first, among them the HTTP/1.1 reverse proxy and the owners' evidence,
 # then the large transfers and the half-closes, the backpressure cases last.
 # On loopback with the Linux variant a case takes 0.15 to 1 s, a slow-response
-# half-close 4 s and about 0.2 s more, a slow reader about 3.4 s, a
-# backpressure case 3.4 to 8.5 s; each deadline is about twice that or more.
+# half-close 4 s and about 0.2 s more, a slow reader about 3.4 s; each deadline
+# is about twice that or more. A backpressure case takes 3 to 11 s there, 0.45 s
+# for each MiB its sender's small buffer passes on before it blocks, and took
+# 0.6 to 3.2 s on a VF.
 CASES = (
     ("owners-served", "http", 8),
     ("http-keepalive-reuse", "http", 6),
