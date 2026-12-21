@@ -11,7 +11,7 @@ import time
 import manticore_workload as workload
 
 # How searchd names the one-owner rule when it refuses a second owner
-# (benchmarks/manticore/src/owner/owner.c).
+# (benchmarks/manticore/upstream/src/mux_owner/owner.c).
 REFUSAL = re.compile(r"exactly one network owner|net_workers must be 1")
 
 
