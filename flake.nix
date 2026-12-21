@@ -410,7 +410,7 @@
                 make = h2o.makeH2O;
               };
               spdk = {
-                inherit (spdk) default gvisor linux ix mtcp tas caladan seastar vpp iip fstack demikernel ntcp lyco;
+                inherit (spdk) default gvisor linux ix mtcp tas caladan seastar vpp iip fstack demikernel ntcp lyco stock;
                 make = spdk.makeSpdk;
               };
               memcached = {

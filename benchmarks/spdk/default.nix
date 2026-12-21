@@ -86,10 +86,12 @@ let
     stdenv.mkDerivation (finalAttrs: {
       pname = "spdk-userspace-${backend}";
       version = "0.0.1";
-      # Without the vendored SPDK tree: only the spdk derivation builds it.
+      # Without the vendored SPDK tree (only the spdk derivation builds it) and
+      # stock's patches (stock.nix).
       src = pkgs.lib.cleanSourceWith {
         src = libs.sourceOf ./.;
-        filter = path: type: path != toString ./upstream && path != toString ./upstream.json;
+        filter = path: type: path != toString ./upstream && path != toString ./upstream.json
+          && path != toString ./patches;
       };
       dontStrip = backend == "ix" || record.debug;
       stackbenchBackend = backend;
@@ -168,11 +170,14 @@ let
         fi
       '';
     });
+
+  linux = makeSpdk { backend = "linux"; };
 in
 {
-  inherit makeSpdk;
+  inherit makeSpdk linux;
+  # Upstream's nvmf_tgt on kernel TCP, against the linux variant's SPDK build (stock.nix).
+  stock = import ./stock.nix { inherit pkgs libs linux; inherit (pkgs) lib; build_type = defaultBuildType; };
   default = makeSpdk { };
-  linux = makeSpdk { backend = "linux"; };
   gvisor = makeSpdk { backend = "gvisor"; };
   ix = makeSpdk { backend = "ix"; };
   mtcp = makeSpdk { backend = "mtcp"; };

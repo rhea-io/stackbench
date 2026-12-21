@@ -1,0 +1,22 @@
+--- a/lib/env_dpdk/env.mk
++++ b/lib/env_dpdk/env.mk
+@@ -33,7 +33,7 @@ endif
+ DPDK_INC := -I$(DPDK_INC_DIR)
+ 
+ DPDK_LIB_LIST = rte_eal rte_mempool rte_ring rte_mbuf rte_bus_pci rte_pci rte_mempool_ring
+-DPDK_LIB_LIST += rte_telemetry rte_kvargs rte_rcu
++DPDK_LIB_LIST += rte_telemetry rte_kvargs rte_rcu rte_log
+ 
+ DPDK_POWER=n
+ 
+--- a/module/scheduler/dpdk_governor/dpdk_governor.c
++++ b/module/scheduler/dpdk_governor/dpdk_governor.c
+@@ -11,7 +11,7 @@
+ 
+ #include "spdk_internal/event.h"
+ 
+-#include <rte_power.h>
++#include <rte_power_cpufreq.h>
+ 
+ static uint32_t
+ _get_core_curr_freq(uint32_t lcore_id)
