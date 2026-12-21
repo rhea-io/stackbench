@@ -15,7 +15,10 @@ nobody, which may not touch the stack's files). socket-mux builds never use
 sendfile, fork or a daemon; nothing here asks for them. H2O_MUX_STATS names
 the owners' statistics file (STATS_FILE in the work directory), which h2o
 rewrites every 500 ms with each thread's accepted connections; its last
-version, written at exit, is kept as owner-stats.json.
+version, written at exit, is kept as owner-stats.json. Stock (upstream h2o on
+kernel sockets) runs the same configuration on the same `target` CPUs, its
+num-threads event loops the case's owner count, without H2O_MUX_STATS: it
+keeps no owners' statistics.
 
 Readiness is one GET from the client namespace. The client phase is the
 correctness gate (h2o_client.py run): keep-alive connections all open at once
@@ -24,8 +27,9 @@ every status and body byte is compared with the workload, and the client VF
 must have carried at least what the client sent and received. Measure mode
 gates its two documents once more, then sweeps GETs of each through the
 harness's Xylem load (load.py), each measured window's point placed by its
-connections per owner from the owners' statistics (load.OwnerStats). Helper
-modules (h2o_client, h2o_documents) are installed next to this file.
+connections per owner from the owners' statistics (load.OwnerStats; stock's by
+the Observer alone). Helper modules (h2o_client, h2o_documents) are installed
+next to this file.
 """
 import json
 import os
@@ -154,7 +158,7 @@ class H2O(GuestPlugin):
         argv = [f"{ctx.paths['variant']}/{EXECUTABLE}", "-c", str(conf)]
         if ctx.native.get("args"):
             argv += ["--", *ctx.native["args"]]
-        env = dict(H2O_MUX_STATS=str(ctx.work / STATS_FILE))
+        env = {} if ctx.config["stock"] else dict(H2O_MUX_STATS=str(ctx.work / STATS_FILE))
         ctx.h2o.update(argv=argv, env=env, cpus=ctx.cpus["target"], threads=ctx.case["owners"], conf=conf.read_text())
         return Server(argv, env=env, cpus="target")
 
@@ -228,7 +232,8 @@ class H2O(GuestPlugin):
         workloads = [load.Workload(name, "http", dict(method="GET", path=path), dict(document=path))
                      for name, path in LOAD_DOCUMENTS]
         # first: it marks the placement the Observer's stands beside
-        return load.sweep(ctx, "h2o", ctx.config["port"], workloads, [load.OwnerStats(ctx.work / STATS_FILE)])
+        first = [] if ctx.config["stock"] else [load.OwnerStats(ctx.work / STATS_FILE)]
+        return load.sweep(ctx, "h2o", ctx.config["port"], workloads, first)
 
     # -- lifecycle and verdicts ----------------------------------------------
 

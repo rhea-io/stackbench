@@ -3,8 +3,8 @@
 # the guest root (the guest module and its helpers, each variant's identity as
 # evaluated for the build-identity checks, and bin/h2o-test-python, the
 # client's interpreter), the plugin's own sandbox test: whole cases of the
-# real Linux variant on loopback, and the measure-mode load root: xylem
-# (bin/xylem).
+# real stock and Linux variants on loopback, and the measure-mode load root:
+# xylem (bin/xylem).
 { pkgs, benchmarks, xylem }:
 let
   inherit (pkgs) lib;
@@ -15,18 +15,19 @@ let
     ${pkgs.python3}/bin/python3 -I -B ${./h2o_documents.py} $out
   '';
 
-  # The socket-mux variants, with what the build checks compare: paths only
-  # (no build of any variant follows from the guest root).
+  # The stock binary and the socket-mux variants, with what the build checks
+  # compare: paths only (no build of any variant follows from the guest root).
   variants = lib.filterAttrs
-    (name: value: lib.isDerivation value && (value.backend or null) == name && name != "lyco")
+    (name: value: lib.isDerivation value
+      && (name == "stock" || ((value.backend or null) == name && name != "lyco")))
     h2o;
   path = value: if value == null || value == "" then null else builtins.unsafeDiscardStringContext (toString value);
   builds = pkgs.writeText "stackbench-h2o-builds.json" (builtins.toJSON (lib.mapAttrs
     (name: value: {
-      backend = value.backend;
+      backend = value.backend or null;
       path = path value.outPath;
-      backendLibs = path value.backendLibs;
-      custom_dpdk = path value.custom_dpdk;
+      backendLibs = path (value.backendLibs or null);
+      custom_dpdk = path (value.custom_dpdk or null);
     })
     variants));
 
@@ -48,6 +49,7 @@ let
 
   selftest = pkgs.runCommand "stackbench-h2o-selftest"
     {
+      H2O_STOCK = h2o.stock;
       H2O_VARIANT = h2o.linux;
       H2O_GUEST_ROOT = guest;
       H2O_WORKLOAD = workload;

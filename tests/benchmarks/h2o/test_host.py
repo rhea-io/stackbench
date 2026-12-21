@@ -1,4 +1,4 @@
-"""h2o's host side: its variants and the 26-case plan from tests/stacks, its budgets and guest
+"""h2o's host side: its variants and the 30-case plan from tests/stacks, its budgets and guest
 configuration, the guest root's modules (every helper guest.py imports is installed next to it)
 and the build-identity checks over fake builds."""
 import ast
@@ -26,17 +26,26 @@ class PlanTest(unittest.TestCase):
     def test_cases(self):
         cases = planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2, 4], everything=True, flamegraphs=True)
         names = [c.name for c in cases]
-        self.assertEqual(names, [f"{s}-{n}" for s in stacks.STACKS for n in (1, 2, 4)
-                                 if stacks.case_kind(s, n) is not None])
-        self.assertEqual(len(names), 27)
+        self.assertEqual(names, ["stock-1", "stock-2", "stock-4"]
+                         + [f"{s}-{n}" for s in stacks.STACKS for n in (1, 2, 4) if stacks.case_kind(s, n) is not None])
+        self.assertEqual(len(names), 30)
         refused = ["fstack-2", "demikernel-2"]
         self.assertEqual([c.name for c in cases if c.kind == "refuse"], refused)
         self.assertEqual({c.kind for c in cases if c.name not in refused}, {"serve"})
-        self.assertEqual([c.name for c in cases if c.owners == 4], ["linux-4", "ix-4", "ntcp-4"])
+        self.assertEqual([c.name for c in cases if c.owners == 4], ["stock-4", "linux-4", "ix-4", "ntcp-4"])
         self.assertFalse(any(c.flamegraphs for c in cases))
         for case in cases:
             self.assertEqual(case.variant.attribute, ("benchmarks", "h2o", case.variant.name))
-            self.assertEqual(case.stack, case.variant.name)
+            self.assertEqual(case.stack, "linux" if case.variant.name == "stock" else case.variant.name)
+        # stock: the linux case's owner count, native configuration and CPUs
+        by_name = {c.name: c for c in cases}
+        for n in (1, 2, 4):
+            stock, linux = by_name[f"stock-{n}"], by_name[f"linux-{n}"]
+            self.assertEqual((stock.owners, stock.kind, stock.native_owners), (n, "serve", n))
+            self.assertEqual((stock.stack, stock.owners, stock.native_owners), (linux.stack, linux.owners,
+                                                                                linux.native_owners))
+        only = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["stock"]), [1, 4])
+        self.assertEqual([(c.name, c.owners, c.kind) for c in only], [("stock-1", 1, "serve"), ("stock-4", 4, "serve")])
         only = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["demikernel,linux"]), [2])
         self.assertEqual([(c.name, c.kind, c.native_owners) for c in only],
                          [("linux-2", "serve", 2), ("demikernel-2", "refuse", 1)])
@@ -61,6 +70,7 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(requests["plugin.workload"], (("tests", "benchmarks", "h2o", "workload"), ()))
         self.assertEqual(requests["plugin.guest"], (("tests", "benchmarks", "h2o", "guest"), ()))
         self.assertEqual(requests["variant.linux"], (("benchmarks", "h2o", "linux"), ()))
+        self.assertEqual(requests["variant.stock"], (("benchmarks", "h2o", "stock"), ()))
         for case in cases:
             self.assertEqual(per_case[case.name][-3:], ["plugin.guest", "plugin.workload", f"variant.{case.variant.name}"])
 
@@ -143,8 +153,10 @@ class PlanTest(unittest.TestCase):
                                 profile_points=[dict(workload="large", point="closed-loop-128")])
 
     def test_variants(self):
-        self.assertEqual([v.name for v in PLUGIN.variants], list(stacks.STACKS))
-        self.assertTrue(all(v.per_owner and v.passthru == () and v.stack == v.name for v in PLUGIN.variants))
+        stock, *backends = PLUGIN.variants
+        self.assertEqual((stock.name, stock.stack, stock.per_owner, stock.passthru), ("stock", "linux", True, ()))
+        self.assertEqual([v.name for v in backends], list(stacks.STACKS))
+        self.assertTrue(all(v.per_owner and v.passthru == () and v.stack == v.name for v in backends))
         self.assertEqual((PLUGIN.attribute, PLUGIN.guest_roots), (("tests", "benchmarks", "h2o"), ("guest", "workload")))
         self.assertEqual((PLUGIN.ports, PLUGIN.requirements), ((8080,), ()))
 
@@ -156,10 +168,15 @@ class PlanTest(unittest.TestCase):
         for case in cases.values():
             planning.timeouts(case, PLUGIN.budget(case), 300)
         config = PLUGIN.guest_config(cases["linux-1"], {})
-        self.assertEqual((config["port"], config["connections"], config["rounds"], config["churn"],
-                          config["churn_concurrency"]), (8080, 8, 4, 200, 8))
+        self.assertEqual((config["stock"], config["port"], config["connections"], config["rounds"], config["churn"],
+                          config["churn_concurrency"]), (False, 8080, 8, 4, 200, 8))
         self.assertEqual(config["seconds"], dict(probe=5, request=60, client=600, stop=60, kill=10))
         json.dumps(config)
+        # stock: the same workload, bounds and budgets
+        stock = PLUGIN.guest_config(cases["stock-1"], {})
+        self.assertTrue(stock["stock"])
+        self.assertEqual(dict(stock, stock=False, build=None), dict(config, build=None))
+        self.assertEqual(PLUGIN.budget(cases["stock-2"]), serve)
 
 
 class GuestRootTest(unittest.TestCase):
@@ -201,7 +218,7 @@ class BuildIdentityTest(unittest.TestCase):
         self.roots = dict(guest=str(guest), workload=str(workload))
         self.builds = {}
 
-    def variant(self, name, defined, imported=(), backend=None, libs=True):
+    def variant(self, name, defined, imported=(), backend="", libs=True):
         output = self.tmp / f"h2o-{name}"
         (output / "bin").mkdir(parents=True)
         executable = output / "bin/h2o"
@@ -212,7 +229,10 @@ class BuildIdentityTest(unittest.TestCase):
             for key in ("backendLibs", "custom_dpdk"):
                 (self.tmp / f"{name}-{key}").mkdir()
                 passthru[key] = str(self.tmp / f"{name}-{key}")
-        self.builds[name] = dict(backend=backend or name, path=str(output), backendLibs=passthru.get("backendLibs"),
+        # stock's evaluated backend is none
+        if backend == "":
+            backend = None if name == "stock" else name
+        self.builds[name] = dict(backend=backend, path=str(output), backendLibs=passthru.get("backendLibs"),
                                  custom_dpdk=passthru.get("custom_dpdk"))
         (self.tmp / "guest/share/stackbench-plugin/builds.json").write_text(json.dumps(self.builds))
         return dict(variant=str(output), passthru=passthru, roots=self.roots)
@@ -233,10 +253,33 @@ class BuildIdentityTest(unittest.TestCase):
             PLUGIN.check_build(self.cases[f"ntcp-{owners}"], built, None)
         self.assertIs(PLUGIN.identities["ntcp-1"], PLUGIN.identities["ntcp-4"])
         self.assertEqual(PLUGIN.guest_config(self.cases["ntcp-4"], built)["build"]["variant"], "ntcp")
+        # stock: upstream's symbols only, one build for every owner count
+        built = self.variant("stock", ["main", "h2o_context_init"], libs=False)
+        for owners in (1, 2, 4):
+            PLUGIN.check_build(self.cases[f"stock-{owners}"], built, None)
+        identity = PLUGIN.identities["stock-1"]
+        self.assertIs(identity, PLUGIN.identities["stock-4"])
+        self.assertEqual((identity["variant"], identity["backend"], identity["backendLibs"]), ("stock", None, None))
+        self.assertEqual(PLUGIN.guest_config(self.cases["stock-2"], built)["build"]["variant"], "stock")
 
     def test_wrong_builds_are_refused(self):
+        # a socket-mux build as stock: its symbols, defined or imported
+        with self.assertRaisesRegex(Exception, r"stock binary carries \['mux_epoll_wait', 'stack_workers_start', "
+                                    r"'stack_controller_run'\]"):
+            self.check("stock-1", self.variant("stock", MUX, libs=False))
+        shutil.rmtree(self.tmp / "h2o-stock")
+        with self.assertRaisesRegex(Exception, r"stock binary carries \['stack_controller_run'\]"):
+            self.check("stock-2", self.variant("stock", ["main"], imported=["stack_controller_run"], libs=False))
+        shutil.rmtree(self.tmp / "h2o-stock")
+        with self.assertRaisesRegex(Exception, "evaluated backend is 'linux'"):
+            self.check("stock-4", self.variant("stock", ["main"], backend="linux", libs=False))
         with self.assertRaisesRegex(Exception, "not the socket-mux build"):
             self.check("linux-1", self.variant("linux", ["main", "mux_epoll_wait"], libs=False))
+        shutil.rmtree(self.tmp / "h2o-linux")
+        # stock as the linux variant
+        with self.assertRaisesRegex(Exception, r"not the socket-mux build, missing \['mux_epoll_wait', "
+                                    r"'stack_workers_start'\]"):
+            self.check("linux-2", self.variant("linux", ["main", "h2o_context_init"], libs=False))
         with self.assertRaisesRegex(Exception, "no ix_ symbol"):
             self.check("ix-1", self.variant("ix", MUX + ["ff_socket"]))
         with self.assertRaisesRegex(Exception, "no ntcp_mux_ symbol"):

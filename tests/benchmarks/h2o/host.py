@@ -1,7 +1,10 @@
-"""h2o's host side: one socket-mux build per stack (.#benchmarks.h2o.<stack>,
-num-threads owners each running its own event loop and listener), the static
-document set (.#tests.benchmarks.h2o.workload, a root of every case), the
-budgets and the build-identity checks before any VM boots.
+"""h2o's host side: the stock binary (.#benchmarks.h2o.stock, upstream h2o on
+kernel sockets: num-threads event loops of its own, one case per owner count
+as the linux variant's, on its CPUs) and one socket-mux build per stack
+(.#benchmarks.h2o.<stack>, num-threads owners each running its own event loop
+and listener), the static document set (.#tests.benchmarks.h2o.workload, a
+root of every case), the budgets and the build-identity checks before any VM
+boots.
 
     tests/run.py --benchmark h2o --all --workers 1,2,4 --pf PF --out DIR
 
@@ -17,6 +20,7 @@ from harness import elf, load
 from harness.plugin import Budget, HostPlugin, Variant
 import stacks
 
+STOCK = "stock"
 PORT = 8080
 # In the guest root (default.nix): each variant's identity as evaluated and the client's interpreter.
 BUILDS = "share/stackbench-plugin/builds.json"
@@ -40,9 +44,11 @@ KILL_SECONDS = 10
 # The load workloads of the measurement (guest.py's LOAD_DOCUMENTS).
 LOAD_WORKLOADS = ("small", "16k")
 
-# Symbols of socket-mux and the stack executor in every build, and per backend
-# one prefix of its native API, defined or imported from the stack's library.
+# Symbols of socket-mux and the stack executor in every socket-mux variant, of
+# which stock carries none, and per backend one prefix of its native API,
+# defined or imported from the stack's library.
 MUX_SYMBOLS = ("mux_epoll_wait", "stack_workers_start")
+NOT_STOCK = ("mux_epoll_wait", "stack_workers_start", "stack_controller_run")
 ADAPTER = {"linux": ("mux_epoll_wait",), "gvisor": ("gvisor_",), "ix": ("ix_",), "mtcp": ("mtcp_",),
            "tas": ("tas_",), "caladan": ("tcp_readv2", "tcp_dial_nonblocking", "tcp_qclose"),
            "seastar": ("_ZN7seastar",), "vpp": ("vppcom_",), "iip": ("iip_",),
@@ -85,7 +91,7 @@ def build_identity(case, built):
     """The built variant against its evaluated identity (the guest root's
     builds.json: backend, output, the variant's backendLibs and custom_dpdk), its
     executable and its symbols (socket-mux, the stack executor and the backend's
-    native API), and the guest and workload roots."""
+    native API; none of them in stock), and the guest and workload roots."""
     name = case.variant.name
     output = Path(built["variant"])
     executable = output / EXECUTABLE
@@ -95,7 +101,8 @@ def build_identity(case, built):
     require(name in identities, f"{case.name}: no evaluated identity of {name}")
     identity = identities[name]
     require(identity["path"] == str(output), f"{case.name}: built {output}, evaluated {identity['path']}")
-    require(identity["backend"] == name, f"{case.name}: the evaluated backend is {identity['backend']!r}")
+    require(identity["backend"] == (None if name == STOCK else name),
+            f"{case.name}: the evaluated backend is {identity['backend']!r}")
     passthru = built.get("passthru", {})
     for key in stacks.guest_roots(case.stack):
         require(passthru.get(key), f"{case.name}: the variant has no {key}")
@@ -104,10 +111,14 @@ def build_identity(case, built):
         require(Path(passthru[key]).is_dir(), f"{case.name}: missing {key} {passthru[key]}")
     binary = elf.read(executable)
     symbols = binary.defined | binary.imported
-    missing = [s for s in MUX_SYMBOLS if s not in binary.defined]
-    require(not missing, f"{case.name}: not the socket-mux build, missing {missing}")
-    require(any(s.startswith(ADAPTER[name]) for s in symbols),
-            f"{case.name}: no {'|'.join(ADAPTER[name])} symbol of the {name} backend")
+    if name == STOCK:
+        carried = [s for s in NOT_STOCK if s in symbols]
+        require(not carried, f"{case.name}: the stock binary carries {carried}")
+    else:
+        missing = [s for s in MUX_SYMBOLS if s not in binary.defined]
+        require(not missing, f"{case.name}: not the socket-mux build, missing {missing}")
+        require(any(s.startswith(ADAPTER[name]) for s in symbols),
+                f"{case.name}: no {'|'.join(ADAPTER[name])} symbol of the {name} backend")
     for tool in TOOLS:
         require(os.access(root / tool, os.X_OK), f"{case.name}: the guest root lacks {tool}")
     work = Path(built["roots"]["workload"])
@@ -122,7 +133,8 @@ class H2OPlugin(HostPlugin):
     name = "h2o"
     attribute = ("tests", "benchmarks", "h2o")
     guest_roots = ("guest", "workload")
-    variants = tuple(Variant(stack, stack, ("benchmarks", "h2o", stack)) for stack in stacks.STACKS)
+    variants = (Variant(STOCK, "linux", ("benchmarks", "h2o", STOCK)),
+                *(Variant(stack, stack, ("benchmarks", "h2o", stack)) for stack in stacks.STACKS))
     ports = (PORT,)
     load_workloads = LOAD_WORKLOADS
     # h2o's listen() on the load port (benchmarks/h2o/src/main.c: H2O_SOMAXCONN).
@@ -153,7 +165,7 @@ class H2OPlugin(HostPlugin):
         self.identities[case.name] = self.verified[built["variant"]]
 
     def guest_config(self, case, built):
-        config = dict(port=PORT, connections=CONNECTIONS, rounds=ROUNDS, churn=CHURN,
+        config = dict(stock=case.variant.name == STOCK, port=PORT, connections=CONNECTIONS, rounds=ROUNDS, churn=CHURN,
                       churn_concurrency=CHURN_CONCURRENCY,
                       seconds=dict(probe=PROBE_SECONDS, request=REQUEST_SECONDS, client=CLIENT_SECONDS,
                                    stop=STOP_SECONDS, kill=KILL_SECONDS),

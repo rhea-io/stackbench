@@ -2,7 +2,7 @@
 VF, refusals), the real client against fake HTTP servers (right and wrong bytes, a closed
 keep-alive, an open one-request connection, a missing document), the measurement with fake
 gates and Xylem runs, and whole cases through the guest's real case phase with a fake h2o
-(artifacts, a measured case, failures, a refusal, ntcp's owners)."""
+(artifacts, a measured case, failures, a refusal, ntcp's owners, stock)."""
 import contextlib
 from dataclasses import asdict, replace
 import io
@@ -124,11 +124,12 @@ class ConfigurationTest(unittest.TestCase):
                                              "        file.dir: /w/docs"])
         self.assertEqual(guest_module.h2o_conf("a", 1, "/d", 1, user="root").splitlines()[0], "user: root")
 
-    def ctx(self, stack, owners, args=()):
+    def ctx(self, stack, owners, args=(), stock=False):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
-        ctx = SimpleNamespace(config=HOST.guest_config(CASES[f"{stack}-{owners}"], {}),
-                              case=dict(owners=owners, variant=stack),
+        variant = "stock" if stock else stack
+        ctx = SimpleNamespace(config=HOST.guest_config(CASES[f"{variant}-{owners}"], {}),
+                              case=dict(owners=owners, variant=variant),
                               paths=dict(variant="/nix/store/v", roots=dict(workload="/nix/store/w")),
                               native=dict(args=list(args), env={}),
                               cpus=stacks.roles(stack, stacks.native_owners(stack, owners)),
@@ -155,6 +156,18 @@ class ConfigurationTest(unittest.TestCase):
         ctx = self.ctx("fstack", 2)
         GUEST.server(ctx)
         self.assertIn("num-threads: 2\n", (ctx.work / "h2o.conf").read_text())
+
+    def test_stock_runs_the_linux_cases_configuration_on_its_cpus(self):
+        for owners in (1, 2, 4):
+            with self.subTest(owners=owners), patch.object(os, "geteuid", return_value=0):
+                stock, linux = self.ctx("linux", owners, stock=True), self.ctx("linux", owners)
+                server, reference = GUEST.server(stock), GUEST.server(linux)
+                self.assertEqual(server.argv, ["/nix/store/v/bin/h2o", "-c", str(stock.work / "h2o.conf")])
+                # no owners' statistics: upstream keeps none
+                self.assertEqual((server.env, server.cpus), ({}, "target"))
+                self.assertEqual((stock.work / "h2o.conf").read_text(), (linux.work / "h2o.conf").read_text())
+                self.assertEqual((stock.h2o["threads"], stock.h2o["cpus"]), (owners, linux.h2o["cpus"]))
+                self.assertEqual(reference.cpus, "target")
 
 
 class VerdictTest(unittest.TestCase):
@@ -405,6 +418,11 @@ class MeasureTest(unittest.TestCase):
         self.assertEqual([type(hook) for hook in first], [load.OwnerStats])
         self.assertEqual((first[0].path, first[0].counters), (self.tmp / "owner-stats.json", ("accepted",)))
         self.assertEqual(self.ctx.load_hook, ["observer"])
+        # stock keeps no owners' statistics: the Observer alone places its points
+        self.ctx.config["stock"] = True
+        with patch.object(load, "sweep", side_effect=sweep):
+            self.assertEqual(self.run_measure(), [])
+        self.assertEqual(seen[1], [])
 
     def test_failures(self):
         self.failure = "gate"
@@ -511,6 +529,28 @@ class WholeCaseTest(unittest.TestCase):
         self.assertTrue(all(p["valid"] for p in points))
         gate = json.loads((out / "h2o.json").read_text())["measure_gate"]
         self.assertEqual((gate["documents"], gate["problem_count"]), (["/b64.bin", "/b16384.bin"], 0))
+
+    def test_stock_cases_pass_without_owners_statistics(self):
+        for owners in (1, 4):
+            with self.subTest(owners=owners):
+                record, out = self.run_case(f"stock-{owners}")
+                self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+                h2o = json.loads((out / "h2o.json").read_text())
+                self.assertEqual((h2o["threads"], h2o["env"], h2o["stop"]),
+                                 (owners, {}, dict(signal="SIGTERM", exit_status=0)))
+                self.assertTrue((out / "h2o.conf").read_text().startswith((f"num-threads: {owners}\n", "user: root\n")))
+                self.assertFalse((out / "owner-stats.json").exists())
+        record, out = self.run_case("stock-2", measure=True)
+        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        points = json.loads((out.parent / "measure.json").read_text())["results"]["points"]
+        self.assertEqual(len(points), 10)
+        self.assertTrue(all(p["valid"] and "owner_stats" not in p for p in points), points[0])
+        # wrong bytes fail stock as they fail the variants
+        shutil.rmtree(self.tmp / "stock-1")
+        record, _ = self.run_case("stock-1", dict(FAKE_WRONG="1"))
+        self.assertFalse(record["passed"])
+        self.assertTrue(any("GET /b16384.bin: 16384 body bytes differ" in p for p in record["problems"]),
+                        record["problems"])
 
     def test_a_measured_load_failure_fails_the_case(self):
         record, out = self.run_case("linux-1", dict(FAKE_XYLEM_FAILED="1"), measure=True)
