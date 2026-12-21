@@ -70,14 +70,39 @@ VPP_TCP_SHOWN = {"closewait-time": "close_wait time", "finwait2-time": "fin_wait
 VPP_TCP_DEFAULTS = {"closewait-time": 2, "finwait2-time": 30}
 # The TCP state each of VPP's half-close timers ends.
 VPP_TCP_STATES = {"closewait-time": "CLOSE_WAIT", "finwait2-time": "FIN_WAIT_2"}
+# IX's timers (stacks/ix: lwIP's tcp_slowtmr, dp/net/tcp.c, every TCP_SLOW_INTERVAL, 500 ms, per flow group,
+# tcp.c:177-189). One ends a half-closed connection whatever data still flows on it: TCP_FIN_WAIT_TIMEOUT,
+# 20 s (inc/lwip/lwip/tcp_impl.h), removes a connection in FIN_WAIT_2 that its application closed
+# (TF_RXCLOSED, which tcp_close sets, tcp.c:378-381) once the ticks since pcb->tmr exceed
+# TCP_FIN_WAIT_TIMEOUT / TCP_SLOW_INTERVAL (tcp.c:1033-1043); pcb->tmr is not renewed after the close
+# (tcp_in.c:870-873), and data the peer still sends is answered with a reset (tcp_in.c:527-537). IX keeps
+# CLOSE_WAIT and a write-half-closed FIN_WAIT_2 (tcp.c:1034) without a timer: keepalives are never enabled
+# (only SOF_ACCEPTCONN is ever set, tcp.c:678; tcp.c:1047-1049) and the poll event does nothing
+# (dp/net/tcp_api.c:1057-1058). Nor does it bound the drain of what its application left queued at its
+# close: the socket layer closes the connection in lwIP only once its send ring is acknowledged
+# (sockets/sock.c:205-220, sockets/events.c:353-358), so FIN_WAIT_1 and LAST_ACK hold the FIN alone, and
+# LAST_ACK's 2 * TCP_MSL (tcp.c:1091-1096) ends a connection closed both ways whose FIN goes unacknowledged.
+# The retransmission and zero-window probe limits (tcp.c:1209-1212, 1264) end only a peer that stopped
+# answering: its segments reset them (tcp_in.c:874, 922, 1313). TCP_FIN_WAIT_TIMEOUT is a compile-time
+# constant: under HALF_CLOSED_RECLAIMED the variant's IX must be built with it at HALF_CLOSED_SECONDS
+# (stacks/ix default.nix tcp_fin_wait_timeout_ms, as benchmarks/haproxy builds its ix variant), which
+# configure() finds in that library's record of it (IX_BUILD_RECORD, ix_build()) or refuses the case. At
+# 1000 ms lwIP removes the connection at the third slow tick after pcb->tmr's, 1 to 1.5 s after the last
+# segment it received before the close; every other IX build keeps 20 s.
+IX_BUILD_RECORD = "share/ix/build.json"
+# The TCP state each of IX's build settings ends.
+IX_BUILD_STATES = {"TCP_FIN_WAIT_TIMEOUT": "FIN_WAIT_2"}
 # The native settings with which a stack meets a workload requirement
 # (stacks.REQUIREMENTS) it does not meet as it is: {stack: {requirement:
 # {section: {name: value}}}}; VPP's "tcp" section goes into startup.conf as
 # `tcp { <name> <seconds> }`; ntcp's "shim" section goes into its NTCP_MUX_CONFIG
-# (stacks/ntcp/src/config.rs).
+# (stacks/ntcp/src/config.rs); IX's "build" section names settings the variant's
+# IX library must have been built with, which configure() checks against that
+# library's record of them (ix_build()) instead of applying them.
 REQUIRED_SETTINGS = {
     "vpp": {HALF_CLOSED_RECLAIMED: {"tcp": {"closewait-time": HALF_CLOSED_SECONDS,
                                             "finwait2-time": HALF_CLOSED_SECONDS}}},
+    "ix": {HALF_CLOSED_RECLAIMED: {"build": {"TCP_FIN_WAIT_TIMEOUT": HALF_CLOSED_SECONDS * 1000}}},
     # The shim's EAL gets an lcore per owner (config.rs Lcores), the default only its main one.
     "ntcp": {OWNERS_ON_EAL_LCORES: {"shim": {"lcores": "owners"}}},
 }
@@ -105,15 +130,7 @@ MEETS_HOW = {
 # The stacks that are not shown to meet a requirement, and why: a case of such a stack for a plugin
 # declaring it is refused by the plan (plan.make_cases: the plan's "refused") and by configure(), never
 # run under-compliant.
-UNMET = {
-    "ix": {
-        HALF_CLOSED_RECLAIMED: (
-            "IX ends a fully closed connection in FIN_WAIT_2 after TCP_FIN_WAIT_TIMEOUT, 20 s "
-            "(stacks/ix/inc/lwip/lwip/tcp_impl.h; dp/net/tcp.c tcp_slowtmr), a compile-time constant no "
-            f"configuration sets, not within {HALF_CLOSED_SECONDS} s (a write-half-closed FIN_WAIT_2 and "
-            "CLOSE_WAIT it keeps without a timer)"),
-    },
-}
+UNMET = {}
 
 
 def _standings():
@@ -322,7 +339,7 @@ IX_SOURCE_FILES = ("dp/core/cfg.c", "dp/core/dpdk.c", "dp/core/init.c", "dp/lwip
                    "inc/ix/ethqueue.h", "inc/lwip/lwip/opt.h", "inc/lwip/lwip/tcp.h", "inc/lwip/lwip/tcp_impl.h",
                    "inc/lwip/lwipopts.h",
                    "sockets/events.c", "sockets/internal.h", "sockets/kern.c", "sockets/sock.c")
-IX_SOURCE = "e8a7c477a9babda763ae626e9a466ce6c1d32fb35bac306a7a98cfaf80cf74d1"
+IX_SOURCE = "d952ee7e191191c5b2c31cb5110cef0c3e8adc1ee573739258012b2b7553576a"
 # ix.cfg's values as configure() writes them: strings quoted, lists of integers bracketed, integers.
 IX_CFG_LINE = re.compile(r'^([a-z_]+)=("[^"]*"|\[[0-9, ]*\]|-?[0-9]+)$')
 
@@ -381,8 +398,8 @@ def ix_tcp(config):
         # tcp_in.c:1271-1303: fast retransmit at 3 duplicate ACKs, inflation beyond, recovery left at the first
         # new ACK with cwnd = ssthresh (Reno: no NewReno partial-ACK retransmit, no limited transmit)
         congestion_control="reno",
-        # inc/lwip/lwip/tcp_impl.h:639-640: a delayed ACK after TCP_ACK_DELAY, 1 ms (inc/lwip/lwipopts.h:78),
-        # at once on the 2nd in-order segment of any length (tcp_impl.h:624,629-630 MAX_PACKETS_DELAYED_ACK)
+        # inc/lwip/lwip/tcp_impl.h:641-642: a delayed ACK after TCP_ACK_DELAY, 1 ms (inc/lwip/lwipopts.h:78),
+        # at once on the 2nd in-order segment of any length (tcp_impl.h:626,631-632 MAX_PACKETS_DELAYED_ACK)
         delayed_ack_us=1000,
         delayed_ack_segments=2,
         # The RTO counts tcp_slowtmr ticks of RTO_UNITS, 500 ms (lwipopts.h:79; tcp_out.c:1224): the RTT
@@ -633,7 +650,8 @@ class Native:
     residence: bool = None
     # ntcp's EAL lcores (NTCP_LCORES, NTCP_OWNER_LCORES); None on every other stack.
     lcores: str = None
-    # IX's parsed ix.cfg and effective TCP (dict(config=parse_ix_cfg(), tcp=ix_tcp())); None on every other stack.
+    # IX's parsed ix.cfg and effective TCP (dict(config=parse_ix_cfg(), tcp=ix_tcp())) and, where tests/stacks
+    # requires settings of its build, its library's record of them (build=ix_build()); None on every other stack.
     ix: dict = None
     # How it meets the declared requirements it meets as it is by its configuration (met()).
     met: dict = field(default_factory=dict)
@@ -660,10 +678,33 @@ def required_settings(stack, requirements):
 
 def half_close_timers(stack, requirements):
     """The timers {TCP state: seconds} after which <stack> ends a half-closed
-    connection as tests/stacks configures it for the workload requirements
-    <requirements>; empty where tests/stacks sets none (the stack's own)."""
-    tcp = required_settings(stack, requirements).get("tcp", {}) if stack == "vpp" else {}
-    return {VPP_TCP_STATES[name]: seconds for name, seconds in tcp.items()}
+    connection as tests/stacks configures it, or requires of its build, for the
+    workload requirements <requirements>; empty where tests/stacks sets none
+    (the stack's own)."""
+    settings = required_settings(stack, requirements)
+    if stack == "vpp":
+        return {VPP_TCP_STATES[name]: seconds for name, seconds in settings.get("tcp", {}).items()}
+    if stack == "ix":
+        build = settings.get("build", {})
+        require(all(ms % 1000 == 0 for ms in build.values()), f"IX's build timers {build} are not whole seconds")
+        return {IX_BUILD_STATES[name]: ms // 1000 for name, ms in build.items()}
+    return {}
+
+
+def ix_build(backend_libs, wanted):
+    """The record of what the IX library <backend_libs> (the variant's backendLibs) was compiled with
+    (IX_BUILD_RECORD, stacks/ix default.nix), which must hold the build settings <wanted> ({name: value}, an
+    IX "build" section of REQUIRED_SETTINGS); a library without that record, or with other values, is
+    refused."""
+    require(backend_libs, f"IX's build settings {wanted} need the variant's backendLibs in the guest")
+    record = Path(backend_libs) / IX_BUILD_RECORD
+    require(record.is_file(), f"IX's library {backend_libs} has no {IX_BUILD_RECORD}: it was built with IX's own "
+            f"settings, not {wanted}")
+    found = json.loads(record.read_text())
+    require(isinstance(found, dict), f"{record}: {found!r} is not an object")
+    got = {name: found.get(name) for name in wanted}
+    require(got == wanted, f"IX's library {backend_libs} was built with {got}, not {wanted} ({record})")
+    return found
 
 
 def configure(stack, owners, out, paths, server_interface, port, requirements=(), diagnostic=None,
@@ -724,6 +765,8 @@ maximum_flow={IX_MAXIMUM_FLOW}
         values = parse_ix_cfg(Path(config).read_text())
         ix_owner_cpus(values["cpu"], target)
         native.ix = dict(config=values, tcp=ix_tcp(values))
+        if settings.get("build"):
+            native.ix["build"] = ix_build(runtime, settings["build"])
         native.args = ["--config", config]
     elif stack == "mtcp":
         config = write("mtcp.conf", f'''io = dpdk

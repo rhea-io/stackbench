@@ -359,7 +359,11 @@ class MatrixTest(unittest.TestCase):
             variants = FakeHostPlugin.variants + (Variant("ix", "ix", ("benchmarks", "fake", "ix")),)
 
         self.host_plugin = WithIx()
-        why = stack_native.UNMET["ix"][stacks.HALF_CLOSED_RECLAIMED]
+        # no stack stands in UNMET today: one that would
+        why = "not shown"
+        unmet = mock.patch.dict(stack_native.UNMET, {"ix": {stacks.HALF_CLOSED_RECLAIMED: why}})
+        unmet.start()
+        self.addCleanup(unmet.stop)
         plan = self.plan_of(True, workers="1")
         self.assertEqual(plan["refused"], [dict(name="ix-1", variant="ix", owners=1,
                                                 requirements={stacks.HALF_CLOSED_RECLAIMED: why})])
@@ -1782,7 +1786,15 @@ class VariantRootsTest(unittest.TestCase):
             variants = FakeHostPlugin.variants + (Variant("ix", "ix", ("benchmarks", "fake", "ix")),)
 
         host = WithIx()
-        why = stack_native.UNMET["ix"][stacks.HALF_CLOSED_RECLAIMED]
+        # IX meets it (stack_native.REQUIRED_SETTINGS): every ix case is planned
+        self.assertEqual([c.name for c in planning.make_cases(host, [host.variants[3]], [1, 2, 4])],
+                         ["ix-1", "ix-2", "ix-4"])
+        self.assertEqual(planning.refused(host, host.variants, [1, 2, 4]), [])
+        # no stack stands in UNMET today: one that would
+        why = "IX is not shown to meet it"
+        unmet = mock.patch.dict(stack_native.UNMET, {"ix": {stacks.HALF_CLOSED_RECLAIMED: why}})
+        unmet.start()
+        self.addCleanup(unmet.stop)
         cases = planning.make_cases(host, host.variants, [1, 2, 4], everything=True)
         self.assertNotIn("ix", {c.stack for c in cases})
         self.assertEqual(planning.refused(host, host.variants, [1, 2, 4]),
@@ -1791,7 +1803,7 @@ class VariantRootsTest(unittest.TestCase):
         self.assertEqual(planning.refused(host, host.variants[:3], [1, 2]), [])
         # only refused cases selected: no case, and why
         with self.assertRaisesRegex(Failure, "no selected variant serves or must refuse owner counts \\[1\\]; "
-                                    "REFUSED ix-1: half-closed-reclaimed-promptly: IX ends a fully closed"):
+                                    "REFUSED ix-1: half-closed-reclaimed-promptly: IX is not shown to meet it"):
             planning.make_cases(host, [host.variants[3]], [1])
         # a plugin without the requirement has the ix cases
         host.requirements = ()

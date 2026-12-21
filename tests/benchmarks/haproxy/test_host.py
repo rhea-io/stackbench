@@ -16,7 +16,6 @@ import unittest
 
 from selftest.support import ar_archive, elf_image
 from harness import load, plan as planning, plugins
-from harness.plugin import Case
 from harness.process import Failure
 import stacks
 from stacks import native as stack_native
@@ -54,12 +53,11 @@ class PlanTest(unittest.TestCase):
         self.assertEqual([v.stack for v in self.plugin.variants], ["linux"] + STACKS)
         self.assertTrue(all(v.per_owner for v in self.plugin.variants))
         cases = planning.make_cases(self.plugin, self.plugin.variants, [1, 2])
-        # IX is not shown to reclaim half-closed connections promptly: refused, with why
-        self.assertEqual(len(cases), 22)
-        self.assertNotIn("ix", {c.stack for c in cases})
-        why = {stacks.HALF_CLOSED_RECLAIMED: stack_native.UNMET["ix"][stacks.HALF_CLOSED_RECLAIMED]}
-        self.assertEqual(planning.refused(self.plugin, self.plugin.variants, [1, 2]),
-                         [dict(name=f"ix-{n}", variant="ix", owners=n, requirements=why) for n in (1, 2)])
+        # every stack meets HALF_CLOSED_RECLAIMED (IX by the ix variant's build, stack_native.REQUIRED_SETTINGS)
+        self.assertEqual(len(cases), 24)
+        self.assertEqual([c.name for c in cases if c.stack == "ix"], ["ix-1", "ix-2"])
+        self.assertEqual(planning.refused(self.plugin, self.plugin.variants, [1, 2]), [])
+        self.assertEqual(stack_native.half_close_timers("ix", self.plugin.requirements), {"FIN_WAIT_2": 1})
         refused = sorted(c.name for c in cases if c.kind == "refuse")
         self.assertEqual(refused, sorted(f"{s}-2" for s in STACKS if 2 not in stacks.supported_owners(s)))
         self.assertEqual(refused, ["demikernel-2", "fstack-2"])
@@ -360,9 +358,6 @@ class BuildTest(unittest.TestCase):
         self.plugin = plugins.load("haproxy")
         self.host = SimpleNamespace(**type(self.plugin).budget.__globals__)
         self.cases = {c.name: c for c in planning.make_cases(self.plugin, self.plugin.variants, [1, 2])}
-        # ix's cases are refused (HALF_CLOSED_RECLAIMED), its variant's build identity is still checked
-        ix = next(v for v in self.plugin.variants if v.stack == "ix")
-        self.cases.update({f"ix-{n}": Case(self.plugin.name, f"ix-{n}", ix, n, "serve", n) for n in (1, 2)})
         self.default_nix = self.tmp / "default.nix"
         self.default_nix.write_text(DEFAULT_NIX)
         self.upstream_json = self.tmp / "upstream.json"

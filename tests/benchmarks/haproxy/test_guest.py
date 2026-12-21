@@ -287,18 +287,18 @@ class HooksTest(ContextTest):
                 continue
             for owners in (1, 2):
                 stack = variant.stack
-                if stack_native.unmet(stack, HOST.requirements):
-                    # not shown to meet HAProxy's requirements (ix): configure() refuses it, never serves
-                    with self.assertRaisesRegex(stacks.StackError, f"^{stack} is not shown to meet"):
-                        stack_native.configure(stack, owners, self.tmp, {}, "enp0s3", HOST.ports[0],
-                                               HOST.requirements)
-                    continue
+                # every stack meets HAProxy's requirements (tests/stacks: configure() refuses one that does not)
+                self.assertEqual(stack_native.unmet(stack, HOST.requirements), {})
                 with self.subTest(stack=stack, owners=owners):
                     directory = self.tmp / f"native-{stack}-{owners}"
                     directory.mkdir()
                     passthru = dict(backendLibs=str(directory), custom_dpdk=str(directory))
                     (directory / "lib").mkdir()
                     (directory / "lib/librte_net_mlx5.so").write_text("")
+                    if stack == "ix":
+                        # the ix variant's IX, built with the FIN_WAIT_2 timeout of 1 s (stacks/ix default.nix)
+                        (directory / stack_native.IX_BUILD_RECORD).parent.mkdir(parents=True)
+                        (directory / stack_native.IX_BUILD_RECORD).write_text('{"TCP_FIN_WAIT_TIMEOUT": 1000}')
                     native = stack_native.configure(stack, owners, directory, passthru, "enp0s3", HOST.ports[0],
                                                     HOST.requirements)
                     ctx = self.context(stack=stack, owners=owners, native=native.to_json(),
@@ -314,6 +314,8 @@ class HooksTest(ContextTest):
                     if stack == "vpp":
                         startup = Path(native.daemon.argv[-1]).read_text()
                         self.assertIn("tcp { closewait-time 1 finwait2-time 1 }", startup)
+                    if stack == "ix":
+                        self.assertEqual(native.ix["build"], {"TCP_FIN_WAIT_TIMEOUT": 1000})
                     if stack == "mtcp":
                         # the framework runs it in the discovery namespace (ctx.server_argv)
                         self.assertEqual(native.namespace, stack_native.MTCP_NAMESPACE)

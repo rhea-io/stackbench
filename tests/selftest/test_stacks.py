@@ -338,7 +338,8 @@ class ConfigureTest(unittest.TestCase):
         self.assertNotIn("tcp {", startup)
 
     def test_half_closed_reclaimed_requirement(self):
-        # VPP meets it with both half-close timers at 1 s; every other stack as it is
+        # VPP meets it with both half-close timers at 1 s, IX with a build whose FIN_WAIT_2 timeout is 1 s;
+        # every other stack as it is
         required = (stacks.HALF_CLOSED_RECLAIMED,)
         vpp = self.configure("vpp", 1, required)
         self.assertTrue(Path(vpp.daemon.argv[2]).read_text().endswith("tcp { closewait-time 1 finwait2-time 1 }\n"))
@@ -359,11 +360,36 @@ class ConfigureTest(unittest.TestCase):
                 self.assertEqual(native.required_settings(stack, required), {})
                 self.assertEqual(native.half_close_timers(stack, required), {})
                 self.assertEqual(self.configure(stack, 1, required).settings, {})
-        # IX is not shown to meet it: refused, never configured under-compliant
-        with self.assertRaisesRegex(stacks.StackError, "^ix is not shown to meet the workload's requirements: "
-                                    "half-closed-reclaimed-promptly: IX ends a fully closed connection in FIN_WAIT_2 "
-                                    "after TCP_FIN_WAIT_TIMEOUT, 20 s"):
+        # IX: only a library that records the 1 s build (stacks/ix default.nix) is configured; IX's own
+        # library, which records nothing, or a record of another value is refused, never run under-compliant
+        self.assertEqual(native.required_settings("ix", required), {"build": {"TCP_FIN_WAIT_TIMEOUT": 1000}})
+        self.assertEqual(native.half_close_timers("ix", required), {"FIN_WAIT_2": 1})
+        self.assertEqual(native.half_close_timers("ix", ()), {})
+        with self.assertRaisesRegex(stacks.StackError, f"^IX's library {self.libs} has no share/ix/build.json: it "
+                                    "was built with IX's own settings, not {'TCP_FIN_WAIT_TIMEOUT': 1000}$"):
             self.configure("ix", 1, required)
+        record = self.libs / native.IX_BUILD_RECORD
+        record.parent.mkdir(parents=True)
+        for found in (dict(TCP_FIN_WAIT_TIMEOUT=20000), dict()):
+            with self.subTest(found=found):
+                record.write_text(json.dumps(found))
+                with self.assertRaisesRegex(stacks.StackError, "^IX's library .+ was built with "
+                                            f"{{'TCP_FIN_WAIT_TIMEOUT': {found.get('TCP_FIN_WAIT_TIMEOUT')}}}, "
+                                            "not {'TCP_FIN_WAIT_TIMEOUT': 1000}"):
+                    self.configure("ix", 1, required)
+        record.write_text(json.dumps(dict(TCP_FIN_WAIT_TIMEOUT=1000)))
+        for owners in (1, 2, 4):
+            with self.subTest(ix=owners):
+                ix = self.configure("ix", owners, required).to_json()
+                self.assertEqual((ix["requirements"], ix["settings"], ix["met"]),
+                                 ([stacks.HALF_CLOSED_RECLAIMED], {"build": {"TCP_FIN_WAIT_TIMEOUT": 1000}}, {}))
+                self.assertEqual(ix["ix"]["build"], {"TCP_FIN_WAIT_TIMEOUT": 1000})
+        # without it the library is not read: IX's own build, nothing recorded of it
+        record.unlink()
+        plain = self.configure("ix", 2).to_json()
+        self.assertEqual((plain["settings"], sorted(plain["ix"])), ({}, ["config", "tcp"]))
+        with self.assertRaisesRegex(stacks.StackError, "^IX's build settings .+ need the variant's backendLibs"):
+            native.configure("ix", 1, tempfile.mkdtemp(dir=self.tmp), {}, "enp0s3", 5353, required)
         with self.assertRaisesRegex(stacks.StackError, "unknown requirements"):
             native.configure("vpp", 1, self.tmp, self.paths, "enp0s3", 5353, ("short-timers",))
 
@@ -415,12 +441,22 @@ class ConfigureTest(unittest.TestCase):
         expected = {(stack, requirement): "as-is" for stack in TWELVE for requirement in stacks.REQUIREMENTS}
         expected.update({("vpp", stacks.HALF_CLOSED_RECLAIMED): "settings",
                          ("ntcp", stacks.OWNERS_ON_EAL_LCORES): "settings",
-                         ("ix", stacks.HALF_CLOSED_RECLAIMED): "unmet"})
+                         ("ix", stacks.HALF_CLOSED_RECLAIMED): "settings"})
         self.assertEqual({key: standing(*key) for key in expected}, expected)
-        self.assertEqual(native.unmet("ix", ()), {})
-        self.assertEqual(native.unmet("linux", tuple(stacks.REQUIREMENTS)), {})
-        self.assertEqual(list(native.unmet("ix", (stacks.OWNERS_ON_EAL_LCORES, stacks.HALF_CLOSED_RECLAIMED))),
-                         [stacks.HALF_CLOSED_RECLAIMED])
+        self.assertEqual(native.UNMET, {})
+        for stack in TWELVE:
+            self.assertEqual(native.unmet(stack, tuple(stacks.REQUIREMENTS)), {})
+        # a stack not shown to meet one: only that one, with why
+        with mock.patch.dict(native.UNMET, {"ix": {stacks.HALF_CLOSED_RECLAIMED: "why"}}):
+            self.assertEqual(native.unmet("ix", ()), {})
+            self.assertEqual(native.unmet("ix", (stacks.OWNERS_ON_EAL_LCORES, stacks.HALF_CLOSED_RECLAIMED)),
+                             {stacks.HALF_CLOSED_RECLAIMED: "why"})
+            with self.assertRaisesRegex(stacks.StackError, "^ix is not shown to meet the workload's requirements: "
+                                        "half-closed-reclaimed-promptly: why$"):
+                self.configure("ix", 1, (stacks.HALF_CLOSED_RECLAIMED,))
+            with self.assertRaisesRegex(stacks.StackError, "ix stands to requirement .+ in "
+                                        r"\['REQUIRED_SETTINGS', 'UNMET'\]"):
+                native._standings()
         self.assertEqual(native.met("ix", tuple(stacks.REQUIREMENTS)),
                          {stacks.OWNERS_ON_EAL_LCORES: native.MEETS_HOW[("ix", stacks.OWNERS_ON_EAL_LCORES)]})
         # how a stack meets a requirement is only named of one that meets it as it is
