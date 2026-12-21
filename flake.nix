@@ -414,7 +414,7 @@
                 make = spdk.makeSpdk;
               };
               memcached = {
-                inherit (memcached) default gvisor linux ix mtcp tas caladan seastar vpp iip fstack demikernel ntcp;
+                inherit (memcached) default gvisor linux ix mtcp tas caladan seastar vpp iip fstack demikernel ntcp stock;
                 make = memcached.makeMemcached;
               };
             };

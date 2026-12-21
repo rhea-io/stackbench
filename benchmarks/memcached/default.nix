@@ -42,7 +42,11 @@ let
       stackbenchBackend = backend;
       version = "1.6.39";
 
-      src = libs.sourceOf ./.;
+      # The vendored tree, without the stock build's patches (stock.nix).
+      src = pkgs.lib.cleanSourceWith {
+        src = libs.sourceOf ./.;
+        filter = path: _: path != toString ./patches;
+      };
 
       # GNU strip corrupts the custom IX ELF layout; match the other IX consumers.
       # Debug info stays in the binary.
@@ -142,4 +146,5 @@ in
   ntcp = makeMemcached { backend = "ntcp"; };
   debug = makeMemcached { build_type = "Debug"; };
   profile = makeMemcached { profiling = true; };
+  stock = import ./stock.nix { inherit pkgs libs build_type; lib = pkgs.lib; };
 }

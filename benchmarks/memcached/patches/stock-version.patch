@@ -1,0 +1,8 @@
+Stamp the release number into version.m4, which configure.ac includes, as
+upstream's release packaging does: autogen.sh writes it from `git describe`
+(version.pl), and the fetched tree has no .git (UNKNOWN otherwise).
+
+--- /dev/null
++++ b/version.m4
+@@ -0,0 +1 @@
++m4_define([VERSION_NUMBER], [1.6.39])
