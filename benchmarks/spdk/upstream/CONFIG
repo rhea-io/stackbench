@@ -186,6 +186,9 @@ CONFIG_FUSE=n
 # Build with profiling support
 CONFIG_PROFILING=n
 
+# Run reactors on an installed poll-mode executor (spdk/worker.h)
+CONFIG_WORKER_EXECUTION=n
+
 # Build with RAID5f support
 CONFIG_RAID5F=n
 

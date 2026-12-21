@@ -3,6 +3,7 @@
  *   All rights reserved.
  */
 
+#include "spdk/worker.h"
 #include "env_internal.h"
 
 #include <rte_config.h>
@@ -26,6 +27,12 @@ spdk_env_get_core_count(void)
 uint32_t
 spdk_env_get_current_core(void)
 {
+	if (g_spdk_worker_ops) {
+		uint32_t core = g_spdk_worker_ops->current_core();
+		if (core != UINT32_MAX) {
+			return core;
+		}
+	}
 	return rte_lcore_id();
 }
 

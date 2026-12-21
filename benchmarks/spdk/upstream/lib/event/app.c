@@ -20,6 +20,7 @@
 #include "spdk/scheduler.h"
 #include "spdk/rpc.h"
 #include "spdk/util.h"
+#include "spdk/worker.h"
 
 #define SPDK_APP_DEFAULT_LOG_LEVEL		SPDK_LOG_NOTICE
 #define SPDK_APP_DEFAULT_LOG_PRINT_LEVEL	SPDK_LOG_INFO
@@ -778,7 +779,9 @@ spdk_app_start(struct spdk_app_opts *opts_user, spdk_msg_fn start_fn,
 		return 1;
 	}
 
-	spdk_cpuset_set_cpu(&tmp_cpumask, spdk_env_get_current_core(), true);
+	/* A managed runtime may own EAL on a different thread than this controller. */
+	spdk_cpuset_set_cpu(&tmp_cpumask, g_spdk_worker_ops ?
+			   spdk_env_get_main_core() : spdk_env_get_current_core(), true);
 
 	/* Now that the reactors have been initialized, we can create the app thread. */
 	spdk_thread_create("app_thread", &tmp_cpumask);

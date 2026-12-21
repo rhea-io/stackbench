@@ -4,6 +4,7 @@
  *   Copyright (c) 2022, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  */
 
+#include "spdk/worker.h"
 #include "spdk/stdinc.h"
 
 #include "spdk/env.h"
@@ -284,7 +285,17 @@ static struct spdk_mempool *g_spdk_msg_mempool = NULL;
 static TAILQ_HEAD(, spdk_thread) g_threads = TAILQ_HEAD_INITIALIZER(g_threads);
 static uint32_t g_thread_count = 0;
 
-static __thread struct spdk_thread *tls_thread = NULL;
+static __thread struct spdk_thread *native_thread;
+static const char worker_thread_key;
+
+static inline struct spdk_thread **
+thread_slot(void)
+{
+	struct spdk_thread **slot = spdk_worker_local(&worker_thread_key, sizeof(*slot));
+	return slot ? slot : &native_thread;
+}
+
+#define tls_thread (*thread_slot())
 
 SPDK_TRACE_REGISTER_FN(thread_trace, "thread", TRACE_GROUP_THREAD)
 {
@@ -390,7 +401,7 @@ _free_thread(struct spdk_thread *thread)
 		free(poller);
 	}
 
-	pthread_mutex_lock(&g_devlist_mutex);
+	spdk_worker_mutex_lock(&g_devlist_mutex);
 	assert(g_thread_count > 0);
 	g_thread_count--;
 	TAILQ_REMOVE(&g_threads, thread, tailq);
@@ -537,7 +548,7 @@ spdk_thread_create(const char *name, const struct spdk_cpuset *cpumask)
 		snprintf(thread->name, sizeof(thread->name), "%p", thread);
 	}
 
-	pthread_mutex_lock(&g_devlist_mutex);
+	spdk_worker_mutex_lock(&g_devlist_mutex);
 	if (g_thread_id == 0) {
 		SPDK_ERRLOG("Thread ID rolled over. Further thread creation is not allowed.\n");
 		pthread_mutex_unlock(&g_devlist_mutex);
@@ -749,6 +760,10 @@ int
 spdk_thread_set_cpumask(struct spdk_cpuset *cpumask)
 {
 	struct spdk_thread *thread;
+
+	if (g_spdk_worker_ops) {
+		return -ENOTSUP;
+	}
 
 	if (!g_thread_op_supported_fn || !g_thread_op_supported_fn(SPDK_THREAD_OP_RESCHED)) {
 		SPDK_ERRLOG("Framework does not support reschedule operation.\n");
@@ -1259,7 +1274,7 @@ spdk_thread_get_by_id(uint64_t id)
 		SPDK_ERRLOG("invalid thread id: %" PRIu64 ".\n", id);
 		return NULL;
 	}
-	pthread_mutex_lock(&g_devlist_mutex);
+	spdk_worker_mutex_lock(&g_devlist_mutex);
 	TAILQ_FOREACH(thread, &g_threads, tailq) {
 		if (thread->id == id) {
 			break;
@@ -1967,7 +1982,7 @@ _on_thread(void *ctx)
 
 	ct->fn(ct->ctx);
 
-	pthread_mutex_lock(&g_devlist_mutex);
+	spdk_worker_mutex_lock(&g_devlist_mutex);
 	ct->cur_thread = TAILQ_NEXT(ct->cur_thread, tailq);
 	while (ct->cur_thread && ct->cur_thread->state != SPDK_THREAD_STATE_RUNNING) {
 		SPDK_DEBUGLOG(thread, "thread %s is not running but still not destroyed.\n",
@@ -2017,7 +2032,7 @@ spdk_for_each_thread(spdk_msg_fn fn, void *ctx, spdk_msg_fn cpl)
 	}
 	ct->orig_thread = thread;
 
-	pthread_mutex_lock(&g_devlist_mutex);
+	spdk_worker_mutex_lock(&g_devlist_mutex);
 	ct->cur_thread = TAILQ_FIRST(&g_threads);
 	pthread_mutex_unlock(&g_devlist_mutex);
 
@@ -2128,7 +2143,7 @@ spdk_io_device_register(void *io_device, spdk_io_channel_create_cb create_cb,
 	SPDK_DEBUGLOG(thread, "Registering io_device %s (%p) on thread %s\n",
 		      dev->name, dev->io_device, thread->name);
 
-	pthread_mutex_lock(&g_devlist_mutex);
+	spdk_worker_mutex_lock(&g_devlist_mutex);
 	tmp = RB_INSERT(io_device_tree, &g_io_devices, dev);
 	if (tmp != NULL) {
 		SPDK_ERRLOG("io_device %p already registered (old:%s new:%s)\n",
@@ -2188,7 +2203,7 @@ spdk_io_device_unregister(void *io_device, spdk_io_device_unregister_cb unregist
 		return;
 	}
 
-	pthread_mutex_lock(&g_devlist_mutex);
+	spdk_worker_mutex_lock(&g_devlist_mutex);
 	dev = io_device_get(io_device);
 	if (!dev) {
 		SPDK_ERRLOG("io_device %p not found\n", io_device);
@@ -2262,7 +2277,7 @@ spdk_get_io_channel(void *io_device)
 	struct io_device *dev;
 	int rc;
 
-	pthread_mutex_lock(&g_devlist_mutex);
+	spdk_worker_mutex_lock(&g_devlist_mutex);
 	dev = io_device_get(io_device);
 	if (dev == NULL) {
 		SPDK_ERRLOG("could not find io_device %p\n", io_device);
@@ -2323,7 +2338,7 @@ spdk_get_io_channel(void *io_device)
 
 	rc = dev->create_cb(io_device, (uint8_t *)ch + sizeof(*ch));
 	if (rc != 0) {
-		pthread_mutex_lock(&g_devlist_mutex);
+		spdk_worker_mutex_lock(&g_devlist_mutex);
 		RB_REMOVE(io_channel_tree, &ch->thread->io_channels, ch);
 		dev->refcnt--;
 		free(ch);
@@ -2366,14 +2381,14 @@ put_io_channel(void *arg)
 		return;
 	}
 
-	pthread_mutex_lock(&g_devlist_mutex);
+	spdk_worker_mutex_lock(&g_devlist_mutex);
 	RB_REMOVE(io_channel_tree, &ch->thread->io_channels, ch);
 	pthread_mutex_unlock(&g_devlist_mutex);
 
 	/* Don't hold the devlist mutex while the destroy_cb is called. */
 	ch->destroy_cb(ch->dev->io_device, spdk_io_channel_get_ctx(ch));
 
-	pthread_mutex_lock(&g_devlist_mutex);
+	spdk_worker_mutex_lock(&g_devlist_mutex);
 	ch->dev->refcnt--;
 
 	if (!ch->dev->unregistered) {
@@ -2510,7 +2525,7 @@ _call_channel(void *ctx)
 	 *  message had a chance to execute.  If so, skip calling
 	 *  the fn() on this thread.
 	 */
-	pthread_mutex_lock(&g_devlist_mutex);
+	spdk_worker_mutex_lock(&g_devlist_mutex);
 	ch = thread_get_io_channel(i->cur_thread, i->dev);
 	pthread_mutex_unlock(&g_devlist_mutex);
 
@@ -2543,7 +2558,7 @@ spdk_for_each_channel(void *io_device, spdk_channel_msg fn, void *ctx,
 	i->cpl = cpl;
 	i->orig_thread = _get_thread();
 
-	pthread_mutex_lock(&g_devlist_mutex);
+	spdk_worker_mutex_lock(&g_devlist_mutex);
 	i->dev = io_device_get(io_device);
 	if (i->dev == NULL) {
 		SPDK_ERRLOG("could not find io_device %p\n", io_device);
@@ -2603,7 +2618,7 @@ spdk_for_each_channel_continue(struct spdk_io_channel_iter *i, int status)
 
 	i->status = status;
 
-	pthread_mutex_lock(&g_devlist_mutex);
+	spdk_worker_mutex_lock(&g_devlist_mutex);
 	dev = i->dev;
 	if (status) {
 		goto end;
@@ -2631,7 +2646,7 @@ end:
 	rc = spdk_thread_send_msg(i->orig_thread, _call_completion, i);
 	assert(rc == 0);
 
-	pthread_mutex_lock(&g_devlist_mutex);
+	spdk_worker_mutex_lock(&g_devlist_mutex);
 	if (dev->pending_unregister && dev->for_each_count == 0) {
 		rc = spdk_thread_send_msg(dev->unregister_thread, __pending_unregister, dev);
 		assert(rc == 0);
@@ -2879,6 +2894,9 @@ static bool g_interrupt_mode = false;
 int
 spdk_interrupt_mode_enable(void)
 {
+	if (g_spdk_worker_ops) {
+		return -ENOTSUP;
+	}
 	/* It must be called once prior to initializing the threading library.
 	 * g_spdk_msg_mempool will be valid if thread library is initialized.
 	 */
@@ -3023,7 +3041,7 @@ spdk_spin_lock(struct spdk_spinlock *sspin)
 	SPIN_ASSERT_LOG_STACKS(thread != NULL, SPIN_ERR_NOT_SPDK_THREAD, sspin);
 	SPIN_ASSERT_LOG_STACKS(thread != sspin->thread, SPIN_ERR_DEADLOCK, sspin);
 
-	rc = pthread_spin_lock(&sspin->spinlock);
+	rc = spdk_worker_spin_lock(&sspin->spinlock);
 	SPIN_ASSERT_LOG_STACKS(rc == 0, SPIN_ERR_PTHREAD, sspin);
 
 	sspin->thread = thread;

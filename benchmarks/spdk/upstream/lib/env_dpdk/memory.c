@@ -3,6 +3,7 @@
  *   All rights reserved.
  */
 
+#include "spdk/worker.h"
 #include "spdk/stdinc.h"
 
 #include "env_internal.h"
@@ -125,6 +126,8 @@ static bool g_legacy_mem;
 static int
 mem_map_notify_walk(struct spdk_mem_map *map, enum spdk_mem_map_notify_action action)
 {
+	SPDK_WORKER_CRITICAL();
+
 	size_t idx_256tb;
 	uint64_t idx_1gb;
 	uint64_t contig_start = UINT64_MAX;
@@ -251,12 +254,26 @@ err_unregister:
 	return rc;
 }
 
+/* Memory notifications run synchronously inside DPDK allocation locks.
+ * In worker mode only the built-in nonparking vtophys notification is allowed.
+ * All owners of the map mutexes below use scoped critical sections, so a
+ * contending allocator never waits for a green-preempted map-lock holder. */
+static int vtophys_notify(void *cb_ctx, struct spdk_mem_map *map,
+			 enum spdk_mem_map_notify_action action, void *vaddr, size_t len);
+
 struct spdk_mem_map *
 spdk_mem_map_alloc(uint64_t default_translation, const struct spdk_mem_map_ops *ops, void *cb_ctx)
 {
+	SPDK_WORKER_CRITICAL();
+
 	struct spdk_mem_map *map;
 	int rc;
 	size_t i;
+
+	if (g_spdk_worker_ops && ops && ops->notify_cb && ops->notify_cb != vtophys_notify) {
+		SPDK_ERRLOG("Custom memory notifications are unsupported with worker execution\n");
+		return NULL;
+	}
 
 	map = calloc(1, sizeof(*map));
 	if (map == NULL) {
@@ -297,6 +314,8 @@ spdk_mem_map_alloc(uint64_t default_translation, const struct spdk_mem_map_ops *
 void
 spdk_mem_map_free(struct spdk_mem_map **pmap)
 {
+	SPDK_WORKER_CRITICAL();
+
 	struct spdk_mem_map *map;
 	size_t i;
 
@@ -330,6 +349,8 @@ spdk_mem_map_free(struct spdk_mem_map **pmap)
 int
 spdk_mem_register(void *vaddr, size_t len)
 {
+	SPDK_WORKER_CRITICAL();
+
 	struct spdk_mem_map *map;
 	int rc;
 	void *seg_vaddr;
@@ -390,6 +411,8 @@ spdk_mem_register(void *vaddr, size_t len)
 int
 spdk_mem_unregister(void *vaddr, size_t len)
 {
+	SPDK_WORKER_CRITICAL();
+
 	struct spdk_mem_map *map;
 	int rc;
 	void *seg_vaddr;
@@ -482,6 +505,8 @@ spdk_mem_unregister(void *vaddr, size_t len)
 int
 spdk_mem_reserve(void *vaddr, size_t len)
 {
+	SPDK_WORKER_CRITICAL();
+
 	struct spdk_mem_map *map;
 	void *seg_vaddr;
 	size_t seg_len;
@@ -533,6 +558,8 @@ spdk_mem_reserve(void *vaddr, size_t len)
 static struct map_1gb *
 mem_map_get_map_1gb(struct spdk_mem_map *map, uint64_t vfn_2mb)
 {
+	SPDK_WORKER_CRITICAL();
+
 	struct map_1gb *map_1gb;
 	uint64_t idx_256tb = MAP_256TB_IDX(vfn_2mb);
 	size_t i;
@@ -810,6 +837,8 @@ out_insert:
 static int
 vtophys_iommu_map_dma(uint64_t vaddr, uint64_t iova, uint64_t size)
 {
+	SPDK_WORKER_CRITICAL();
+
 	uint64_t refcount;
 	int ret;
 
@@ -834,6 +863,8 @@ vtophys_iommu_map_dma(uint64_t vaddr, uint64_t iova, uint64_t size)
 int
 vtophys_iommu_map_dma_bar(uint64_t vaddr, uint64_t iova, uint64_t size)
 {
+	SPDK_WORKER_CRITICAL();
+
 	int ret;
 
 	pthread_mutex_lock(&g_vfio.mutex);
@@ -872,6 +903,8 @@ out_remove:
 static int
 vtophys_iommu_unmap_dma(uint64_t iova, uint64_t size)
 {
+	SPDK_WORKER_CRITICAL();
+
 	struct spdk_vfio_dma_map *dma_map;
 	uint64_t refcount;
 	int ret;
@@ -913,6 +946,8 @@ vtophys_iommu_unmap_dma(uint64_t iova, uint64_t size)
 int
 vtophys_iommu_unmap_dma_bar(uint64_t vaddr)
 {
+	SPDK_WORKER_CRITICAL();
+
 	struct spdk_vfio_dma_map *dma_map;
 	int ret;
 
@@ -1016,6 +1051,8 @@ pci_device_vtophys(struct rte_pci_device *dev, uint64_t vaddr, size_t len)
 static uint64_t
 vtophys_get_paddr_pci(uint64_t vaddr, size_t len)
 {
+	SPDK_WORKER_CRITICAL();
+
 	struct spdk_vtophys_pci_device *vtophys_dev;
 	uintptr_t paddr;
 	struct rte_pci_device	*dev;
@@ -1370,6 +1407,8 @@ vtophys_iommu_init(void)
 void
 vtophys_pci_device_added(struct rte_pci_device *pci_device)
 {
+	SPDK_WORKER_CRITICAL();
+
 	struct spdk_vtophys_pci_device *vtophys_dev;
 
 	pthread_mutex_lock(&g_vtophys_pci_devices_mutex);
@@ -1416,6 +1455,8 @@ vtophys_pci_device_added(struct rte_pci_device *pci_device)
 void
 vtophys_pci_device_removed(struct rte_pci_device *pci_device)
 {
+	SPDK_WORKER_CRITICAL();
+
 	struct spdk_vtophys_pci_device *vtophys_dev;
 
 	pthread_mutex_lock(&g_vtophys_pci_devices_mutex);

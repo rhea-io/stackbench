@@ -11,6 +11,7 @@ SO_MINOR := 0
 SO_SUFFIX := $(SO_VER).$(SO_MINOR)
 
 C_SRCS = log.c log_flags.c log_deprecated.c
+C_SRCS-$(CONFIG_WORKER_EXECUTION) += worker.c
 LIBNAME = log
 
 SPDK_MAP_FILE = $(abspath $(CURDIR)/spdk_log.map)

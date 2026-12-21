@@ -4,6 +4,7 @@
  *   All rights reserved.
  */
 
+#include "spdk/worker.h"
 #include "spdk/stdinc.h"
 #include "spdk/util.h"
 #include "spdk/env_dpdk.h"
@@ -36,6 +37,8 @@ virt_to_phys(void *vaddr)
 void *
 spdk_malloc(size_t size, size_t align, uint64_t *phys_addr, int socket_id, uint32_t flags)
 {
+	SPDK_WORKER_CRITICAL();
+
 	void *buf;
 
 	if (flags == 0) {
@@ -56,6 +59,8 @@ spdk_malloc(size_t size, size_t align, uint64_t *phys_addr, int socket_id, uint3
 void *
 spdk_zmalloc(size_t size, size_t align, uint64_t *phys_addr, int socket_id, uint32_t flags)
 {
+	SPDK_WORKER_CRITICAL();
+
 	void *buf;
 
 	if (flags == 0) {
@@ -76,6 +81,8 @@ spdk_zmalloc(size_t size, size_t align, uint64_t *phys_addr, int socket_id, uint
 void *
 spdk_realloc(void *buf, size_t size, size_t align)
 {
+	SPDK_WORKER_CRITICAL();
+
 	align = spdk_max(align, RTE_CACHE_LINE_SIZE);
 	return rte_realloc(buf, size, align);
 }
@@ -83,6 +90,8 @@ spdk_realloc(void *buf, size_t size, size_t align)
 void
 spdk_free(void *buf)
 {
+	SPDK_WORKER_CRITICAL();
+
 	rte_free(buf);
 }
 
@@ -113,6 +122,8 @@ spdk_dma_zmalloc(size_t size, size_t align, uint64_t *phys_addr)
 void *
 spdk_dma_realloc(void *buf, size_t size, size_t align, uint64_t *phys_addr)
 {
+	SPDK_WORKER_CRITICAL();
+
 	void *new_buf;
 
 	align = spdk_max(align, RTE_CACHE_LINE_SIZE);
@@ -133,6 +144,8 @@ void *
 spdk_memzone_reserve_aligned(const char *name, size_t len, int socket_id,
 			     unsigned flags, unsigned align)
 {
+	SPDK_WORKER_CRITICAL();
+
 	const struct rte_memzone *mz;
 	unsigned dpdk_flags = 0;
 
@@ -164,6 +177,8 @@ spdk_memzone_reserve(const char *name, size_t len, int socket_id, unsigned flags
 void *
 spdk_memzone_lookup(const char *name)
 {
+	SPDK_WORKER_CRITICAL();
+
 	const struct rte_memzone *mz = rte_memzone_lookup(name);
 
 	if (mz != NULL) {
@@ -176,6 +191,8 @@ spdk_memzone_lookup(const char *name)
 int
 spdk_memzone_free(const char *name)
 {
+	SPDK_WORKER_CRITICAL();
+
 	const struct rte_memzone *mz = rte_memzone_lookup(name);
 
 	if (mz != NULL) {
@@ -196,11 +213,20 @@ spdk_mempool_create_ctor(const char *name, size_t count,
 			 size_t ele_size, size_t cache_size, int socket_id,
 			 spdk_mempool_obj_cb_t *obj_init, void *obj_init_arg)
 {
+	SPDK_WORKER_CRITICAL();
+
 	struct rte_mempool *mp;
 	size_t tmp;
 
 	if (socket_id == SPDK_ENV_SOCKET_ID_ANY) {
 		socket_id = SOCKET_ID_ANY;
+	}
+
+	/* Constructors execute under DPDK locks and may contain arbitrary callbacks.
+	 * The supported RAM-bdev/TCP profile uses plain pools only. */
+	if (g_spdk_worker_ops && obj_init != NULL) {
+		SPDK_ERRLOG("Mempool constructors are unsupported with worker execution\n");
+		return NULL;
 	}
 
 	/* No more than half of all elements can be in cache */
@@ -211,6 +237,10 @@ spdk_mempool_create_ctor(const char *name, size_t count,
 
 	if (cache_size > RTE_MEMPOOL_CACHE_MAX_SIZE) {
 		cache_size = RTE_MEMPOOL_CACHE_MAX_SIZE;
+	}
+
+	if (g_spdk_worker_ops) {
+		cache_size = 0;
 	}
 
 	mp = rte_mempool_create(name, count, ele_size, cache_size,
@@ -238,12 +268,16 @@ spdk_mempool_get_name(struct spdk_mempool *mp)
 void
 spdk_mempool_free(struct spdk_mempool *mp)
 {
+	SPDK_WORKER_CRITICAL();
+
 	rte_mempool_free((struct rte_mempool *)mp);
 }
 
 void *
 spdk_mempool_get(struct spdk_mempool *mp)
 {
+	SPDK_WORKER_CRITICAL();
+
 	void *ele = NULL;
 	int rc;
 
@@ -257,18 +291,24 @@ spdk_mempool_get(struct spdk_mempool *mp)
 int
 spdk_mempool_get_bulk(struct spdk_mempool *mp, void **ele_arr, size_t count)
 {
+	SPDK_WORKER_CRITICAL();
+
 	return rte_mempool_get_bulk((struct rte_mempool *)mp, ele_arr, count);
 }
 
 void
 spdk_mempool_put(struct spdk_mempool *mp, void *ele)
 {
+	SPDK_WORKER_CRITICAL();
+
 	rte_mempool_put((struct rte_mempool *)mp, ele);
 }
 
 void
 spdk_mempool_put_bulk(struct spdk_mempool *mp, void **ele_arr, size_t count)
 {
+	SPDK_WORKER_CRITICAL();
+
 	rte_mempool_put_bulk((struct rte_mempool *)mp, ele_arr, count);
 }
 
@@ -316,6 +356,8 @@ spdk_mempool_mem_iter(struct spdk_mempool *mp, spdk_mempool_mem_cb_t mem_cb,
 struct spdk_mempool *
 spdk_mempool_lookup(const char *name)
 {
+	SPDK_WORKER_CRITICAL();
+
 	return (struct spdk_mempool *)rte_mempool_lookup(name);
 }
 
@@ -400,6 +442,8 @@ spdk_call_unaffinitized(void *cb(void *arg), void *arg)
 struct spdk_ring *
 spdk_ring_create(enum spdk_ring_type type, size_t count, int socket_id)
 {
+	SPDK_WORKER_CRITICAL();
+
 	char ring_name[64];
 	static uint32_t ring_num = 0;
 	unsigned flags = RING_F_EXACT_SZ;
@@ -427,6 +471,8 @@ spdk_ring_create(enum spdk_ring_type type, size_t count, int socket_id)
 void
 spdk_ring_free(struct spdk_ring *ring)
 {
+	SPDK_WORKER_CRITICAL();
+
 	rte_ring_free((struct rte_ring *)ring);
 }
 
@@ -440,6 +486,8 @@ size_t
 spdk_ring_enqueue(struct spdk_ring *ring, void **objs, size_t count,
 		  size_t *free_space)
 {
+	SPDK_WORKER_CRITICAL();
+
 	return rte_ring_enqueue_bulk((struct rte_ring *)ring, objs, count,
 				     (unsigned int *)free_space);
 }
@@ -447,6 +495,8 @@ spdk_ring_enqueue(struct spdk_ring *ring, void **objs, size_t count,
 size_t
 spdk_ring_dequeue(struct spdk_ring *ring, void **objs, size_t count)
 {
+	SPDK_WORKER_CRITICAL();
+
 	return rte_ring_dequeue_burst((struct rte_ring *)ring, objs, count, NULL);
 }
 

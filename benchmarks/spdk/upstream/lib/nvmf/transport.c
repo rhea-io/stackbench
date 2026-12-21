@@ -4,6 +4,7 @@
  *   Copyright (c) 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  */
 
+#include "spdk/worker.h"
 #include "spdk/stdinc.h"
 
 #include "nvmf_internal.h"
@@ -430,7 +431,7 @@ spdk_nvmf_transport_listen(struct spdk_nvmf_transport *transport,
 		listener->ref = 1;
 		listener->trid = *trid;
 		TAILQ_INSERT_TAIL(&transport->listeners, listener, link);
-		pthread_mutex_lock(&transport->mutex);
+		spdk_worker_mutex_lock(&transport->mutex);
 		rc = transport->ops->listen(transport, &listener->trid, opts);
 		pthread_mutex_unlock(&transport->mutex);
 		if (rc != 0) {
@@ -558,7 +559,7 @@ nvmf_transport_stop_listener(struct spdk_nvmf_transport *transport,
 	}
 	if (--listener->ref == 0) {
 		TAILQ_REMOVE(&transport->listeners, listener, link);
-		pthread_mutex_lock(&transport->mutex);
+		spdk_worker_mutex_lock(&transport->mutex);
 		transport->ops->stop_listen(transport, trid);
 		pthread_mutex_unlock(&transport->mutex);
 		free(listener);
@@ -707,7 +708,7 @@ nvmf_transport_poll_group_create(struct spdk_nvmf_transport *transport,
 	uint32_t buf_cache_size, small_cache_size, large_cache_size;
 	int rc;
 
-	pthread_mutex_lock(&transport->mutex);
+	spdk_worker_mutex_lock(&transport->mutex);
 	tgroup = transport->ops->poll_group_create(transport, group);
 	pthread_mutex_unlock(&transport->mutex);
 	if (!tgroup) {
@@ -774,7 +775,7 @@ nvmf_transport_get_optimal_poll_group(struct spdk_nvmf_transport *transport,
 	struct spdk_nvmf_transport_poll_group *tgroup;
 
 	if (transport->ops->get_optimal_poll_group) {
-		pthread_mutex_lock(&transport->mutex);
+		spdk_worker_mutex_lock(&transport->mutex);
 		tgroup = transport->ops->get_optimal_poll_group(qpair);
 		pthread_mutex_unlock(&transport->mutex);
 
@@ -804,7 +805,7 @@ nvmf_transport_poll_group_destroy(struct spdk_nvmf_transport_poll_group *group)
 		ch = group->buf_cache;
 	}
 
-	pthread_mutex_lock(&transport->mutex);
+	spdk_worker_mutex_lock(&transport->mutex);
 	transport->ops->poll_group_destroy(group);
 	pthread_mutex_unlock(&transport->mutex);
 

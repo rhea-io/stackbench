@@ -4,6 +4,7 @@
  *   Copyright (c) 2021, 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  */
 
+#include "spdk/worker.h"
 #include "spdk/stdinc.h"
 
 #include "nvmf_internal.h"
@@ -798,7 +799,7 @@ _nvmf_ctrlr_connect(struct spdk_nvmf_request *req)
 	qpair->qid = cmd->qid;
 	qpair->connect_received = true;
 
-	pthread_mutex_lock(&qpair->group->mutex);
+	spdk_worker_mutex_lock(&qpair->group->mutex);
 	qpair->group->current_unassociated_qpairs--;
 	pthread_mutex_unlock(&qpair->group->mutex);
 

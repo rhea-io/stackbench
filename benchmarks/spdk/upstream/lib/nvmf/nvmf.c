@@ -4,6 +4,7 @@
  *   Copyright (c) 2021, 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  */
 
+#include "spdk/worker.h"
 #include "spdk/stdinc.h"
 
 #include "spdk/bdev.h"
@@ -128,7 +129,7 @@ nvmf_tgt_destroy_poll_group(void *io_device, void *ctx_buf)
 
 	SPDK_DTRACE_PROBE1_TICKS(nvmf_destroy_poll_group, spdk_thread_get_id(group->thread));
 
-	pthread_mutex_lock(&tgt->mutex);
+	spdk_worker_mutex_lock(&tgt->mutex);
 	TAILQ_REMOVE(&tgt->poll_groups, group, link);
 	tgt->num_poll_groups--;
 	pthread_mutex_unlock(&tgt->mutex);
@@ -208,7 +209,7 @@ nvmf_tgt_create_poll_group(void *io_device, void *ctx_buf)
 		}
 	}
 
-	pthread_mutex_lock(&tgt->mutex);
+	spdk_worker_mutex_lock(&tgt->mutex);
 	tgt->num_poll_groups++;
 	TAILQ_INSERT_TAIL(&tgt->poll_groups, group, link);
 	pthread_mutex_unlock(&tgt->mutex);
@@ -1058,7 +1059,7 @@ spdk_nvmf_tgt_new_qpair(struct spdk_nvmf_tgt *tgt, struct spdk_nvmf_qpair *qpair
 	ctx->qpair = qpair;
 	ctx->group = group;
 
-	pthread_mutex_lock(&group->mutex);
+	spdk_worker_mutex_lock(&group->mutex);
 	group->current_unassociated_qpairs++;
 	pthread_mutex_unlock(&group->mutex);
 
@@ -1252,7 +1253,7 @@ _nvmf_qpair_destroy(void *ctx, int status)
 			qpair->group->stat.current_io_qpairs--;
 		}
 	} else {
-		pthread_mutex_lock(&qpair->group->mutex);
+		spdk_worker_mutex_lock(&qpair->group->mutex);
 		qpair->group->current_unassociated_qpairs--;
 		pthread_mutex_unlock(&qpair->group->mutex);
 	}

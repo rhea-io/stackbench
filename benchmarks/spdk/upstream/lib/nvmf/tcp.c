@@ -4,6 +4,7 @@
  *   Copyright (c) 2022, 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  */
 
+#include "spdk/worker.h"
 #include "spdk/accel.h"
 #include "spdk/stdinc.h"
 #include "spdk/crc32.h"
@@ -1013,7 +1014,7 @@ nvmf_tcp_listener_channel(struct spdk_io_channel_iter *i)
 	struct spdk_nvmf_tcp_port *port;
 	int rc = 0;
 
-	pthread_mutex_lock(&listener->transport->mutex);
+	spdk_worker_mutex_lock(&listener->transport->mutex);
 	TAILQ_FOREACH(tg, &group->tgroups, link) {
 		if (tg->transport != listener->transport) {
 			continue;
@@ -1048,7 +1049,7 @@ nvmf_tcp_listener_finish(struct nvmf_tcp_listener *listener, int status)
 	spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn = listener->cb_fn;
 	void *cb_arg = listener->cb_arg;
 
-	pthread_mutex_lock(&listener->transport->mutex);
+	spdk_worker_mutex_lock(&listener->transport->mutex);
 	listener->cb_fn = NULL;
 	listener->cb_arg = NULL;
 	if (listener->stopping) {
@@ -1069,7 +1070,7 @@ nvmf_tcp_listener_done(struct spdk_io_channel_iter *i, int status)
 			struct spdk_nvmf_tcp_transport, transport);
 	bool empty;
 
-	pthread_mutex_lock(&listener->transport->mutex);
+	spdk_worker_mutex_lock(&listener->transport->mutex);
 	empty = TAILQ_EMPTY(&ttransport->poll_groups);
 	if (!listener->stopping && (status || empty)) {
 		listener->status = status ? status : -ENODEV;
@@ -1125,7 +1126,7 @@ nvmf_tcp_listen_async(struct spdk_nvmf_transport *transport,
 	listener->secure_channel = opts->secure_channel;
 	listener->cb_fn = cb_fn;
 	listener->cb_arg = cb_arg;
-	pthread_mutex_lock(&transport->mutex);
+	spdk_worker_mutex_lock(&transport->mutex);
 	if (nvmf_tcp_find_listener(ttransport, trid)) {
 		pthread_mutex_unlock(&transport->mutex);
 		free(listener);
@@ -1148,7 +1149,7 @@ nvmf_tcp_stop_listen_async(struct spdk_nvmf_transport *transport,
 	struct nvmf_tcp_listener *listener;
 	bool empty;
 
-	pthread_mutex_lock(&transport->mutex);
+	spdk_worker_mutex_lock(&transport->mutex);
 	listener = nvmf_tcp_find_listener(ttransport, trid);
 	if (!listener || listener->cb_fn) {
 		pthread_mutex_unlock(&transport->mutex);
@@ -1600,7 +1601,7 @@ nvmf_tcp_discover(struct spdk_nvmf_transport *transport,
 	spdk_strcpy_pad(entry->traddr, trid->traddr, sizeof(entry->traddr), ' ');
 
 	ttransport = SPDK_CONTAINEROF(transport, struct spdk_nvmf_tcp_transport, transport);
-	pthread_mutex_lock(&transport->mutex);
+	spdk_worker_mutex_lock(&transport->mutex);
 	listener = nvmf_tcp_find_listener(ttransport, trid);
 	assert(listener != NULL);
 	tls = listener->tls;

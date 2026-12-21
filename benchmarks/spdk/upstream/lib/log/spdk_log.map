@@ -1,5 +1,7 @@
 {
 	global:
+	g_spdk_worker_ops;
+	spdk_worker_set_ops;
 
 	# public functions
 	spdk_log_open;

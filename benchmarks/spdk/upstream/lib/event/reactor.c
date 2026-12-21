@@ -3,6 +3,7 @@
  *   All rights reserved.
  */
 
+#include "spdk/worker.h"
 #include "spdk/stdinc.h"
 #include "spdk/likely.h"
 
@@ -77,6 +78,10 @@ spdk_scheduler_set(const char *name)
 {
 	struct spdk_scheduler *scheduler;
 	int rc = 0;
+
+	if (g_spdk_worker_ops && name != NULL && strcmp(name, "static") != 0) {
+		return -ENOTSUP;
+	}
 
 	/* NULL scheduler was specifically requested */
 	if (name == NULL) {
@@ -260,7 +265,8 @@ spdk_reactors_init(size_t msg_mempool_size)
 		reactor_construct(&g_reactors[i], i);
 	}
 
-	current_core = spdk_env_get_current_core();
+	/* Select the bootstrap reactor without assigning the controller an EAL ID. */
+	current_core = g_spdk_worker_ops ? spdk_env_get_main_core() : spdk_env_get_current_core();
 	reactor = spdk_reactor_get(current_core);
 	assert(reactor != NULL);
 	g_scheduling_reactor = reactor;
@@ -411,6 +417,10 @@ spdk_reactor_set_interrupt_mode(uint32_t lcore, bool new_in_interrupt,
 				spdk_reactor_set_interrupt_mode_cb cb_fn, void *cb_arg)
 {
 	struct spdk_reactor *target;
+
+	if (g_spdk_worker_ops) {
+		return -ENOTSUP;
+	}
 
 	target = spdk_reactor_get(lcore);
 	if (target == NULL) {
@@ -940,7 +950,9 @@ reactor_run(void *arg)
 	 * thread in the SPDK event library.
 	 */
 	snprintf(thread_name, sizeof(thread_name), "reactor_%u", reactor->lcore);
-	_set_thread_name(thread_name);
+	if (!g_spdk_worker_ops) {
+		_set_thread_name(thread_name);
+	}
 
 	reactor->tsc_last = spdk_get_ticks();
 
@@ -1043,6 +1055,35 @@ spdk_reactors_start(void)
 	g_reactor_state = SPDK_REACTOR_STATE_RUNNING;
 	/* Reinitialize to false, in case the app framework is restarting in the same process. */
 	g_stopping_reactors = false;
+
+	if (g_spdk_worker_ops) {
+		uint32_t *cores = calloc(spdk_env_get_core_count(), sizeof(*cores));
+		void **args = calloc(spdk_env_get_core_count(), sizeof(*args));
+		unsigned count = 0;
+
+		if (!cores || !args || spdk_interrupt_mode_is_enabled() || (g_scheduler && strcmp(g_scheduler->name, "static") != 0)) {
+			SPDK_ERRLOG("Unsupported worker reactor profile or allocation failure\n");
+			abort();
+		}
+		SPDK_ENV_FOREACH_CORE(i) {
+			reactor = spdk_reactor_get(i);
+			if (reactor == NULL) {
+				continue;
+			}
+			cores[count] = i;
+			args[count++] = reactor;
+			spdk_cpuset_set_cpu(&g_reactor_core_mask, i, true);
+		}
+		rc = g_spdk_worker_ops->run(count, cores, reactor_run, args);
+		free(args);
+		free(cores);
+		if (rc != 0) {
+			SPDK_ERRLOG("Worker reactor execution failed: %d\n", rc);
+			abort();
+		}
+		g_reactor_state = SPDK_REACTOR_STATE_SHUTDOWN;
+		return;
+	}
 
 	current_core = spdk_env_get_current_core();
 	SPDK_ENV_FOREACH_CORE(i) {
@@ -1217,7 +1258,7 @@ _reactor_schedule_thread(struct spdk_thread *thread)
 		}
 	}
 
-	pthread_mutex_lock(&g_scheduler_mtx);
+	spdk_worker_mutex_lock(&g_scheduler_mtx);
 	if (core == SPDK_ENV_LCORE_ID_ANY) {
 		for (i = 0; i < spdk_env_get_core_count(); i++) {
 			if (g_next_core >= g_reactor_count) {
@@ -1289,6 +1330,9 @@ reactor_thread_op(struct spdk_thread *thread, enum spdk_thread_op op)
 		lw_thread->lcore = SPDK_ENV_LCORE_ID_ANY;
 		return _reactor_schedule_thread(thread);
 	case SPDK_THREAD_OP_RESCHED:
+		if (g_spdk_worker_ops) {
+			return -ENOTSUP;
+		}
 		_reactor_request_thread_reschedule(thread);
 		return 0;
 	default:
@@ -1301,8 +1345,9 @@ reactor_thread_op_supported(enum spdk_thread_op op)
 {
 	switch (op) {
 	case SPDK_THREAD_OP_NEW:
-	case SPDK_THREAD_OP_RESCHED:
 		return true;
+	case SPDK_THREAD_OP_RESCHED:
+		return g_spdk_worker_ops == NULL;
 	default:
 		return false;
 	}
@@ -1354,7 +1399,7 @@ spdk_for_each_reactor(spdk_event_fn fn, void *arg1, void *arg2, spdk_event_fn cp
 	 * leaks. We use a mutex here to protect a boolean flag that will ensure
 	 * we don't start any more operations once we've started shutting down.
 	 */
-	pthread_mutex_lock(&g_stopping_reactors_mtx);
+	spdk_worker_mutex_lock(&g_stopping_reactors_mtx);
 	if (g_stopping_reactors) {
 		pthread_mutex_unlock(&g_stopping_reactors_mtx);
 		return;

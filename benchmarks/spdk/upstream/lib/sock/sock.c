@@ -4,6 +4,7 @@
  *   Copyright (c) 2021 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  */
 
+#include "spdk/worker.h"
 #include "spdk/stdinc.h"
 
 #include "spdk/sock.h"
@@ -67,7 +68,7 @@ spdk_sock_map_insert(struct spdk_sock_map *map, int placement_id,
 	struct spdk_sock_placement_id_entry *entry;
 	int rc = 0;
 
-	pthread_mutex_lock(&map->mtx);
+	spdk_worker_mutex_lock(&map->mtx);
 	STAILQ_FOREACH(entry, &map->entries, link) {
 		if (placement_id == entry->placement_id) {
 			/* Can't set group to NULL if it is already not-NULL */
@@ -108,7 +109,7 @@ spdk_sock_map_release(struct spdk_sock_map *map, int placement_id)
 {
 	struct spdk_sock_placement_id_entry *entry;
 
-	pthread_mutex_lock(&map->mtx);
+	spdk_worker_mutex_lock(&map->mtx);
 	STAILQ_FOREACH(entry, &map->entries, link) {
 		if (placement_id == entry->placement_id) {
 			assert(entry->ref > 0);
@@ -131,7 +132,7 @@ spdk_sock_map_lookup(struct spdk_sock_map *map, int placement_id,
 	struct spdk_sock_placement_id_entry *entry;
 
 	*group = NULL;
-	pthread_mutex_lock(&map->mtx);
+	spdk_worker_mutex_lock(&map->mtx);
 	STAILQ_FOREACH(entry, &map->entries, link) {
 		if (placement_id == entry->placement_id) {
 			*group = entry->group;
@@ -170,7 +171,7 @@ spdk_sock_map_cleanup(struct spdk_sock_map *map)
 {
 	struct spdk_sock_placement_id_entry *entry, *tmp;
 
-	pthread_mutex_lock(&map->mtx);
+	spdk_worker_mutex_lock(&map->mtx);
 	STAILQ_FOREACH_SAFE(entry, &map->entries, link, tmp) {
 		STAILQ_REMOVE(&map->entries, entry, spdk_sock_placement_id_entry, link);
 		free(entry);
@@ -184,7 +185,7 @@ spdk_sock_map_find_free(struct spdk_sock_map *map)
 	struct spdk_sock_placement_id_entry *entry;
 	int placement_id = -1;
 
-	pthread_mutex_lock(&map->mtx);
+	spdk_worker_mutex_lock(&map->mtx);
 	STAILQ_FOREACH(entry, &map->entries, link) {
 		if (entry->group == NULL) {
 			placement_id = entry->placement_id;

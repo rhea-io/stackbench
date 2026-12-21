@@ -3,6 +3,7 @@
  *   All rights reserved.
  */
 
+#include "spdk/worker.h"
 #include "jsonrpc_internal.h"
 #include "spdk/string.h"
 #include "spdk/util.h"
@@ -69,7 +70,7 @@ jsonrpc_server_dequeue_request(struct spdk_jsonrpc_server_conn *conn)
 {
 	struct spdk_jsonrpc_request *request = NULL;
 
-	pthread_spin_lock(&conn->queue_lock);
+	spdk_worker_spin_lock(&conn->queue_lock);
 	request = STAILQ_FIRST(&conn->send_queue);
 	if (request) {
 		STAILQ_REMOVE_HEAD(&conn->send_queue, link);
@@ -140,7 +141,7 @@ spdk_jsonrpc_conn_add_close_cb(struct spdk_jsonrpc_server_conn *conn,
 {
 	int rc = 0;
 
-	pthread_spin_lock(&conn->queue_lock);
+	spdk_worker_spin_lock(&conn->queue_lock);
 	if (conn->close_cb == NULL) {
 		conn->close_cb = cb;
 		conn->close_cb_ctx = ctx;
@@ -158,7 +159,7 @@ spdk_jsonrpc_conn_del_close_cb(struct spdk_jsonrpc_server_conn *conn,
 {
 	int rc = 0;
 
-	pthread_spin_lock(&conn->queue_lock);
+	spdk_worker_spin_lock(&conn->queue_lock);
 	if (conn->close_cb == NULL || conn->close_cb != cb || conn->close_cb_ctx != ctx) {
 		rc = -ENOENT;
 	} else {
@@ -309,7 +310,7 @@ jsonrpc_server_send_response(struct spdk_jsonrpc_request *request)
 	struct spdk_jsonrpc_server_conn *conn = request->conn;
 
 	/* Queue the response to be sent */
-	pthread_spin_lock(&conn->queue_lock);
+	spdk_worker_spin_lock(&conn->queue_lock);
 	STAILQ_INSERT_TAIL(&conn->send_queue, request, link);
 	pthread_spin_unlock(&conn->queue_lock);
 }

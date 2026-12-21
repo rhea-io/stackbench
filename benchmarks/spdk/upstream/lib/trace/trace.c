@@ -3,6 +3,7 @@
  *   All rights reserved.
  */
 
+#include "spdk/worker.h"
 #include "spdk/stdinc.h"
 
 #include "spdk/env.h"
@@ -154,6 +155,10 @@ spdk_trace_init(const char *shm_name, uint64_t num_entries)
 	/* 0 entries requested - skip trace initialization */
 	if (num_entries == 0) {
 		return 0;
+	}
+
+	if (g_spdk_worker_ops) {
+		return -ENOTSUP;
 	}
 
 	spdk_cpuset_zero(&cpuset);

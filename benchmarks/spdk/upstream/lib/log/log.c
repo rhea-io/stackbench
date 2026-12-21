@@ -4,6 +4,7 @@
  */
 
 #include "spdk/stdinc.h"
+#include "spdk/worker.h"
 
 #include "spdk/log.h"
 
@@ -154,6 +155,9 @@ spdk_vlog(enum spdk_log_level level, const char *file, const int line, const cha
 	if (severity < 0) {
 		return;
 	}
+
+	/* Only the default libc logger is nonparking; custom callbacks above may yield. */
+	SPDK_WORKER_CRITICAL();
 
 	vsnprintf(buf, sizeof(buf), format, ap);
 
