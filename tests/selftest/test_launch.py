@@ -38,6 +38,7 @@ class Host(unittest.TestCase):
         # a host with 4,700 free pages of 2 MiB and 16 of 1 GiB, as the xl170 nodes have
         self.root = self.tmp / "root"
         self.pages(4700, 16)
+        self.libs = "/libs"
 
     def pages(self, small, large):
         for size, free in ((2048, small), (1048576, large)):
@@ -51,7 +52,7 @@ class Host(unittest.TestCase):
                     stack={}) | changes
 
     def launch(self, on="linux", **changes):
-        cell = dict(self.cell, stack=on, paths={} if on == "linux" else dict(backendLibs="/libs", custom_dpdk="/dpdk"))
+        cell = dict(self.cell, stack=on, paths={} if on == "linux" else dict(backendLibs=self.libs, custom_dpdk="/dpdk"))
         return launch.launch(cell, json.dumps(self.given(**changes)), self.root)
 
     def refused(self, message, on="linux", **changes):

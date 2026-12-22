@@ -313,7 +313,7 @@ MTCP_MAX_NUM_BUFFERS = 256
 SEASTAR_MEMORY = "1G"
 # The stacks whose native configuration here names no MTU: they run at their own default, MTU, and render() refuses
 # another. linux and gvisor take their interface's.
-MTU_UNNAMED = ("iip", "fstack", "tas", "caladan", "vpp")
+MTU_UNNAMED = ("iip", "fstack", "tas", "vpp")
 # The guest kernel's net.core.somaxconn: Linux clamps listen()'s backlog to it, and the ntcp shim compares
 # listen()'s against it as Linux does. F-Stack's kern.ipc.somaxconn is set to it too: FreeBSD's default
 # SOMAXCONN 128 (stacks/fstack/freebsd/sys/socket.h) would clamp mtd's listen(4096) (solisten_proto,
@@ -492,6 +492,8 @@ class Server:
     connections: int = 0
     # The memory of a stack that takes a fixed amount (Seastar's --memory).
     memory: str = None
+    # Caladan's datapath: DirectPath's queue steering, else every packet through iokerneld.
+    directpath: bool = True
     # The live tests' guest: both its ports are the test's, so Seastar's and mTCP's EAL may probe every one, and mTCP
     # runs in its discovery namespace. Elsewhere EAL is told the one port: probing an mlx5 port takes its traffic
     # from the kernel, the control port's too.
@@ -926,10 +928,16 @@ kern.ipc.somaxconn={SOMAXCONN}
                        f"host_gateway {server.peer}\n"
                        + "".join(f"{key} {workers}\n" for key in ("runtime_kthreads", "runtime_guaranteed_kthreads",
                                                                   "runtime_spinning_kthreads"))
-                       + "runtime_priority lc\nlog_level 5\nenable_directpath qs\n")
+                       + "runtime_priority lc\nlog_level 5\n"
+                       # MTU is the runtime's own (ETH_DEFAULT_MTU)
+                       + ("" if server.mtu == MTU else f"host_mtu {server.mtu}\n")
+                       + ("enable_directpath qs\n" if server.directpath else ""))
         native.args = ["--config", config]
-        native.daemon = daemon([f"{runtime}/bin/iokerneld", "ias", "noht", cpu_ranges([*server.daemon, *target]), "nicpci",
-                                server.pci])
+        # iokerneld's control and dataplane threads take the lowest CPUs of the list, the guest's daemon's; elsewhere
+        # they are named, or the application's CPU becomes the control thread's.
+        named = [] if server.guest else ["iokcores", ":".join(map(str, server.daemon))]
+        native.daemon = daemon([f"{runtime}/bin/iokerneld", "ias", "noht", cpu_ranges([*server.daemon, *target]), *named,
+                                "nicpci", server.pci])
     elif stack == "vpp":
         timers = settings.get("tcp")
         require(not timers or set(timers) <= set(VPP_TCP_SHOWN), f"VPP TCP timers are {', '.join(VPP_TCP_SHOWN)}")

@@ -2048,7 +2048,7 @@ class RenderTest(unittest.TestCase):
         self.assertIn("cpu { main-core 7 corelist-workers 8 }", files["startup.conf"])
         self.assertEqual(vpp.daemon.cpus, [7, 8])
         caladan = self.render("caladan")[0].daemon
-        self.assertEqual((caladan.argv[1:4], caladan.cpus), (["ias", "noht", "5,7-8"], [5, 7, 8]))
+        self.assertEqual((caladan.argv[1:6], caladan.cpus), (["ias", "noht", "5,7-8", "iokcores", "7:8"], [5, 7, 8]))
         for changes, message in ((dict(daemon=[7]), r"tas's daemon needs 2 CPUs of its own beside 1 owners, not \[7\]"),
                                  (dict(application=[1, 2, 3]), "tas serves with 1, 2 owners, not on 3 application")):
             with self.subTest(changes=changes), self.assertRaisesRegex(stacks.StackError, message):
@@ -2069,6 +2069,10 @@ class RenderTest(unittest.TestCase):
         demikernel = self.render("demikernel", mtu=9000)[0].env
         self.assertEqual((demikernel["MTU"], demikernel["MSS"]), ("9000", "8960"))
         self.assertEqual(json.loads(self.render("ntcp", mtu=9000)[1]["ntcp.json"])["mtu"], 9000)
+        self.assertIn("\nhost_mtu 9000\n", self.render("caladan", mtu=9000)[1]["runtime.config"])
+        # named only where it is not the runtime's own
+        self.assertEqual(stacks.CALADAN_MTU, stacks.MTU)
+        self.assertNotIn("host_mtu", self.render("caladan")[1]["runtime.config"])
         for stack in native.MTU_UNNAMED:
             with self.subTest(stack=stack), self.assertRaisesRegex(stacks.StackError, "names no MTU: it runs at 1500 "
                                                                    "alone, not 9000"):

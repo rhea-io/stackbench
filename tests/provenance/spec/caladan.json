@@ -22,7 +22,7 @@
    "category": "S",
    "our": {
     "file": "tests/stacks/native.py",
-    "absent": "host_mtu",
+    "absent": "^(?!.*\\(\"\" if server\\.mtu == MTU else f\"host_mtu \\{server\\.mtu\\}).*host_mtu",
     "default": {
      "file": "stacks/caladan/inc/net/ethernet.h",
      "regex": "^#define ETH_DEFAULT_MTU\\s+(\\d+)$"

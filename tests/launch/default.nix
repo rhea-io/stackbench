@@ -9,7 +9,7 @@ let
 
   # The cells whose launcher is written, by application.
   cells = {
-    masstree = [ "linux" "ntcp" ];
+    masstree = [ "linux" "ntcp" "caladan" ];
     memcached = [ "linux" ];
     h2o = [ "linux" ];
   };
@@ -20,6 +20,7 @@ let
       (lib.fileset.fileFilter (file: file.hasExt "py" && file.name != "loopback.py") ./.)
       ../stacks/__init__.py
       ../stacks/native.py
+      ../stacks/platform.py
       ../benchmarks/masstree/masstree_server.py
       ../benchmarks/memcached/memcached_server.py
       ../benchmarks/h2o/h2o_server.py
