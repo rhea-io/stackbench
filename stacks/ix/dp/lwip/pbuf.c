@@ -111,7 +111,7 @@
 #define PBUF_POOL_IS_EMPTY()
 
 /* The largest MTU: tcp_output_packet() copies a frame into one DPDK mbuf,
- * and the port is set up for 9000-byte datagrams (dp/core/dpdk.c). */
+ * and the port is set up for 9000-byte datagrams at most (dp/core/dpdk.c). */
 #define PBUF_MAX_MTU 9000
 
 /**

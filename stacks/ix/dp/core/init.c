@@ -224,6 +224,8 @@ static int init_network_cpu(void)
 			panic("fail to initial device %d tx queue %d\n", port, tx_queue_num[port]);
 		}
 
+		dpdk_check_queues(port, rx_queue_num[port] - 1, tx_queue_num[port]);
+
 		percpu_get(eth_txqs[port]) = rte_zmalloc("eth_tx_queue", sizeof(struct eth_rx_queue), RTE_CACHE_LINE_SIZE);
 		percpu_get(eth_txqs[port])->buffer = rte_zmalloc("rte_eth_dev_tx_buffer", RTE_ETH_TX_BUFFER_SIZE(64), RTE_CACHE_LINE_SIZE);
 

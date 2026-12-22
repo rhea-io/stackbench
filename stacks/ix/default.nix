@@ -75,7 +75,14 @@ let
       # fails with ENOBUFS, and that at MTU 9000 one write of 32 MiB reaches
       # lwIP's unsent queue whole (TCP_SND_QUEUELEN). A seventh, from sockets/mempool.c alone, checks
       # that maximum_flow 80 such rings take 1281 pages of 2 MB and that any
-      # thread takes all 80 after another returned them, and no 81st.
+      # thread takes all 80 after another returned them, and no 81st, and that
+      # a thread takes all of SPDK's sock_bufs. An eighth, from the fourth's
+      # objects, fills 32 MiB windows at MTU 1500 in and out of order and counts
+      # what each segment holds of every pool, and that all are reported in one
+      # pass within the batched events (syscall_init_cpu()). A ninth, from
+      # dp/core/cfg.c and dp/core/dpdk.c alone, checks the packet pool, the
+      # port's MTU and the pools without the pools' settings (as before them),
+      # with SPDK's, and that pools the packet pool can outrun are refused.
       # half_close's cases 20 and 21 count the ooseq nodes each insert
       # visits and check ooseq's tail hint; cases 22 and 23 count the
       # unacked nodes tcp_output() visits and check unacked's tail hint. The
@@ -95,11 +102,13 @@ let
             ./dp/core/syscall.c
             ./dp/core/timer.c
             ./dp/core/ethqueue.c
+            ./dp/core/cfg.c
+            ./dp/core/dpdk.c
             ./tests
           ];
         };
         nativeBuildInputs = [ pkgs.pkg-config ];
-        buildInputs = with pkgs; [ custom_dpdk rdma-core numactl ];
+        buildInputs = with pkgs; [ custom_dpdk rdma-core numactl libconfig ];
         # DPDK's pkg-config flags carry -march=native, as for the package.
         NIX_ENFORCE_NO_NATIVE = 0;
         hardeningDisable = [ "all" ];
@@ -134,6 +143,9 @@ let
           $CC $common $dp -c tests/pbuf_mtu_misc.c -o tests_pbuf_mtu_misc.c.o
           $CC $common $dp -c tests/rcv_wnd.c -o tests_rcv_wnd.c.o
           $CC $common $dp -c tests/snd_buf.c -o tests_snd_buf.c.o
+          $CC $common $dp -c tests/rcv_full.c -o tests_rcv_full.c.o
+          $CC $common $dp -c tests/pool_cfg.c -o tests_pool_cfg.c.o
+          $CC $common $dp -c dp/core/cfg.c -o dp_core_cfg.c.o
           $CC $common -Isockets -c sockets/mempool.c -o sockets_mempool_real.c.o
           $CC $common -Isockets -c tests/send_pool.c -o tests_send_pool.c.o
           $CC $common $dp -c dp/lwip/memp_min.c -o dp_lwip_memp_min.c.o
@@ -152,6 +164,10 @@ let
             $(pkg-config --libs libdpdk) -lm -lpthread
           $CC -fsanitize=address,undefined -no-pie -o send_pool sockets_mempool_real.c.o tests_send_pool.c.o \
             $(pkg-config --libs libdpdk) -lm -lpthread
+          $CC -fsanitize=address,undefined -no-pie -o rcv_full $objs tests_rcv_full.c.o tests_pbuf_mtu_misc.c.o \
+            dp_lwip_memp_min.c.o $(pkg-config --libs libdpdk) -lm -lpthread
+          $CC -fsanitize=address,undefined -no-pie -o pool_cfg tests_pool_cfg.c.o dp_core_cfg.c.o \
+            $(pkg-config --libs libdpdk) -lconfig -lm -lpthread
           runHook postBuild
         '';
         doCheck = true;
@@ -187,6 +203,14 @@ let
             ./send_pool > send_pool.log 2>&1 || { cat send_pool.log; exit 1; }
           cat send_pool.log
           grep -q '^SIMULATED: all IX send ring pool cases passed$' send_pool.log
+          ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 \
+            ./rcv_full > rcv_full.log 2>&1 || { cat rcv_full.log; exit 1; }
+          cat rcv_full.log
+          grep -q '^SIMULATED: all IX full window cases passed$' rcv_full.log
+          ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 \
+            ./pool_cfg > pool_cfg.log 2>&1 || { cat pool_cfg.log; exit 1; }
+          cat pool_cfg.log
+          grep -q '^SIMULATED: all IX pool configuration cases passed$' pool_cfg.log
           runHook postCheck
         '';
         installPhase = ''
@@ -204,6 +228,10 @@ let
           install -Dm644 snd_buf.log "$out/share/ix_snd_buf_simulated.log"
           install -Dm755 send_pool "$out/bin/ix_send_pool_simulated"
           install -Dm644 send_pool.log "$out/share/ix_send_pool_simulated.log"
+          install -Dm755 rcv_full "$out/bin/ix_rcv_full_simulated"
+          install -Dm644 rcv_full.log "$out/share/ix_rcv_full_simulated.log"
+          install -Dm755 pool_cfg "$out/bin/ix_pool_cfg_simulated"
+          install -Dm644 pool_cfg.log "$out/share/ix_pool_cfg_simulated.log"
         '';
       };
     in

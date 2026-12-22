@@ -123,17 +123,16 @@ struct rte_mempool* tcp_pcb_listen_mempool;
 struct rte_mempool* tcp_seg_mempool;
 
 #define MEMP_SIZE (256 * 1024)
-#define PBUF_CAPACITY (256 * 1024)
 
 #define ONE_GB (1024 * 1024 * 1024.0)
 
 int memp_init(void)
 {
-	if ((pbuf_mempool = rte_mempool_create("pbuf", PBUF_CAPACITY, memp_sizes[MEMP_PBUF], 512, 0, NULL, NULL, NULL, NULL, rte_socket_id(), 0)) == NULL) {
+	if ((pbuf_mempool = rte_mempool_create("pbuf", CFG.pbufs, memp_sizes[MEMP_PBUF], 512, 0, NULL, NULL, NULL, NULL, rte_socket_id(), 0)) == NULL) {
 		panic("memp: fail to create pbuf mempool due to %s\n", rte_strerror(rte_errno));
 	}
 
-	log_info("create pbuf mempool with %d elements, size: %d, total size: %lf GB\n", PBUF_CAPACITY, memp_sizes[MEMP_PBUF], PBUF_CAPACITY * memp_sizes[MEMP_PBUF] / ONE_GB);
+	log_info("create pbuf mempool with %d elements, size: %d, total size: %lf GB\n", CFG.pbufs, memp_sizes[MEMP_PBUF], CFG.pbufs * memp_sizes[MEMP_PBUF] / ONE_GB);
 
 	pbuf_check_mtu(CFG.mtu);
 	if ((pbuf_with_payload_mempool = rte_mempool_create("pbuf_payload", MEMP_SIZE, PBUF_WITH_PAYLOAD_SIZE, 512, 0, NULL, NULL, NULL, NULL, rte_socket_id(), 0)) == NULL) {
@@ -154,11 +153,11 @@ int memp_init(void)
 
 	log_info("create tcp_pcb_listen_mempool mempool with %d elements, size: %d, total size: %lf GB\n", MEMP_SIZE, memp_sizes[MEMP_TCP_PCB_LISTEN], MEMP_SIZE * memp_sizes[MEMP_TCP_PCB_LISTEN] / ONE_GB);
 
-	if ((tcp_seg_mempool = rte_mempool_create("tcp_seg", MEMP_SIZE, memp_sizes[MEMP_TCP_SEG], 512, 0, NULL, NULL, NULL, NULL, rte_socket_id(), 0)) == NULL) {
+	if ((tcp_seg_mempool = rte_mempool_create("tcp_seg", CFG.tcp_segs, memp_sizes[MEMP_TCP_SEG], 512, 0, NULL, NULL, NULL, NULL, rte_socket_id(), 0)) == NULL) {
 		panic("memp: fail to create pbuf_payload due to %s\n", rte_strerror(rte_errno));
 	}
 
-	log_info("create tcp_seg mempool with %d elements, size: %d, total size: %lf GB\n", MEMP_SIZE, memp_sizes[MEMP_TCP_SEG], MEMP_SIZE * memp_sizes[MEMP_TCP_SEG] / ONE_GB);
+	log_info("create tcp_seg mempool with %d elements, size: %d, total size: %lf GB\n", CFG.tcp_segs, memp_sizes[MEMP_TCP_SEG], CFG.tcp_segs * memp_sizes[MEMP_TCP_SEG] / ONE_GB);
 
 	return 0;
 }

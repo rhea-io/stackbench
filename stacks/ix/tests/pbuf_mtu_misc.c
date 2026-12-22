@@ -97,7 +97,7 @@ int sim_memp_init(struct sim_pool_args *pools, int max)
 }
 
 #define SIM_ETH_HLEN 14
-#define SIM_RX_MBUFS 65536
+#define SIM_RX_MBUFS 131072
 
 /* Every mbuf IX was given and has not been seen released. */
 static struct rte_mbuf *sim_mbufs[SIM_RX_MBUFS];

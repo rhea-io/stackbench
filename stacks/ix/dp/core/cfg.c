@@ -48,6 +48,8 @@
 #include <net/ethernet.h>
 #include <net/ip.h>
 
+#include <lwipopts.h>	/* TCP_SND_QUEUELEN */
+
 
 #define DEFAULT_CONF_FILE "./ix.conf"
 
@@ -77,6 +79,10 @@ static int parse_tx_descriptor(void);
 static int parse_rx_descriptor(void);
 static int parse_maximum_flow(void);
 static int parse_timestamp(void);
+static int parse_packet_buffers(void);
+static int parse_pbufs(void);
+static int parse_tcp_segs(void);
+static int parse_sock_bufs(void);
 
 struct config_vector_t {
 	const char *name;
@@ -102,6 +108,10 @@ static struct config_vector_t config_tbl[] = {
 	{ "rx_descriptor", parse_rx_descriptor},
 	{ "maximum_flow", parse_maximum_flow},
 	{ "timestamp", 	  parse_timestamp},
+	{ "packet_buffers", parse_packet_buffers},
+	{ "pbufs",         parse_pbufs},
+	{ "tcp_segs",      parse_tcp_segs},
+	{ "sock_bufs",     parse_sock_bufs},
 	{ NULL,           NULL}
 };
 
@@ -472,6 +482,72 @@ static int parse_timestamp(void)
 	return 0;
 }
 
+/* The size @name of a pool, a positive integer, or @def without it. */
+static int parse_pool(const char *name, int *size, int def)
+{
+	const config_setting_t *setting = config_lookup(&cfg, name);
+
+	/* 0 for a setting of another type */
+	*size = setting ? config_setting_get_int(setting) : def;
+	if (*size <= 0) {
+		log_err("cfg: %s is not a positive integer\n", name);
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static int parse_packet_buffers(void)
+{
+	CFG.packet_buffers_given = config_lookup(&cfg, "packet_buffers") != NULL;
+	return parse_pool("packet_buffers", &CFG.packet_buffers, CFG_DEFAULT_PACKET_BUFFERS);
+}
+
+static int parse_pbufs(void)
+{
+	return parse_pool("pbufs", &CFG.pbufs, CFG_DEFAULT_PBUFS);
+}
+
+static int parse_tcp_segs(void)
+{
+	return parse_pool("tcp_segs", &CFG.tcp_segs, CFG_DEFAULT_TCP_SEGS);
+}
+
+static int parse_sock_bufs(void)
+{
+	return parse_pool("sock_bufs", &CFG.sock_bufs, CFG_DEFAULT_SOCK_BUFS);
+}
+
+/*
+ * check_pools - refuses a packet pool that can outrun the pools behind it
+ *
+ * A received segment holds a packet buffer until the application reads it, and
+ * with it a pbuf (dp/lwip/misc.c tcp_input_tmp()) and a tcp_seg while out of
+ * order, then a sock_buf (sockets/events.c on_tcp_recv()), without which IX
+ * panics. Beside a pbuf and a tcp_seg for every packet buffer, one connection's
+ * full send queue must fit: at least two pbufs a segment.
+ */
+static int check_pools(void)
+{
+	const struct {
+		const char *name;
+		long size, sending;
+	} pools[] = {
+		{ "pbufs", CFG.pbufs, TCP_SND_QUEUELEN },
+		{ "tcp_segs", CFG.tcp_segs, TCP_SND_QUEUELEN / 2 },
+		{ "sock_bufs", CFG.sock_bufs, 0 },
+	};
+	unsigned int i;
+
+	for (i = 0; i < sizeof(pools) / sizeof(pools[0]); i++) {
+		if (pools[i].size < CFG.packet_buffers + pools[i].sending) {
+			log_err("cfg: %s %ld is below the %ld that %d packet_buffers need\n", pools[i].name,
+				pools[i].size, CFG.packet_buffers + pools[i].sending, CFG.packet_buffers);
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
 static int parse_conf_file(const char *path)
 {
 	int ret, i;
@@ -573,6 +649,9 @@ int cfg_init(int argc, char *argv[], int *args_parsed)
 	if (ret)
 		return ret;
 	ret = parse_conf_file(config_file);
+	if (ret)
+		return ret;
+	ret = check_pools();
 	if (ret)
 		return ret;
 	ret = net_cfg();

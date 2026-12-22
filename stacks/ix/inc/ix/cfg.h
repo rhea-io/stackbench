@@ -27,6 +27,7 @@
 
 #pragma once
 
+#include <ix/types.h>
 #include <net/ethernet.h>
 
 
@@ -39,6 +40,10 @@
 #define CFG_DEFAULT_RX_DESCRIPTOR	1024
 #define CFG_DEFAULT_TX_DESCRIPTOR	1024
 #define CFG_DEFAULT_MAXIMUM_FLOW	2048
+#define CFG_DEFAULT_PACKET_BUFFERS	(92 * 1024)
+#define CFG_DEFAULT_PBUFS		(256 * 1024)
+#define CFG_DEFAULT_TCP_SEGS		(256 * 1024)
+#define CFG_DEFAULT_SOCK_BUFS		(128 * 1024)
 
 struct cfg_ip_addr {
 	uint32_t addr;
@@ -72,6 +77,16 @@ struct cfg_parameters {
 	int tx_descriptor;
 
 	int maximum_flow;
+
+	/* The packet pool and the pools behind it (dp/core/cfg.c check_pools()).
+	 * Where the configuration names packet_buffers, a buffer holds a frame of
+	 * mtu and the batched events one of each; else one of 9000 bytes. */
+	int packet_buffers;
+	bool packet_buffers_given;
+	int packet_buffer_size;	/* set by dpdk_init() */
+	int pbufs;
+	int tcp_segs;
+	int sock_bufs;
 
 	int timestamp;
 

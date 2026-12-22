@@ -19,6 +19,7 @@
 #include <ix/ethfg.h>
 #include <ix/ethqueue.h>
 #include <ix/log.h>
+#include <ix/page.h>
 #include <ix/syscall.h>
 #include <ix/test_hooks.h>
 #include <ix/timer.h>
@@ -78,6 +79,7 @@ static unsigned char percpu_space[1 << 20] __attribute__((aligned(4096)));
 static struct eth_fg sim_fg;
 static struct command_struct sim_cmd;
 static uint64_t sim_step_us = 1000;
+unsigned sim_event_pages;
 /* IX's timestamp clock (sys_now()) as the timers of this pass started. */
 static u32_t sim_ix_ms;
 
@@ -122,9 +124,14 @@ int utimer_arm(struct utimer_list *tl, int timer_id, uint64_t delay)
 	abort();
 }
 
+/* The batched events of a CPU (syscall_init_cpu()), in fresh memory. */
 void *page_alloc_contig_on_node(unsigned int nr, int numa_node)
 {
-	abort();
+	void *pages = aligned_alloc(PGSIZE_4KB, (size_t) nr * PGSIZE_2MB);
+
+	assert(pages);
+	sim_event_pages = nr;
+	return memset(pages, 0, (size_t) nr * PGSIZE_2MB);
 }
 
 void page_free_contig(void *addr, unsigned int nr)
@@ -911,8 +918,6 @@ int sim_pcbs(void)
 
 void sim_dp_init(void)
 {
-	struct bsys_arr *arr;
-
 	CFG.host_addr.addr = SIM_IX_IP;
 	CFG.mtu = SIM_MSS + 40;
 	CFG.send_buffer = SIM_SND_BUF;
@@ -920,6 +925,10 @@ void sim_dp_init(void)
 	CFG.num_cpus = 1;
 	CFG.cpu[0] = 0;
 	CFG.maximum_flow = 64;
+	CFG.packet_buffers = CFG_DEFAULT_PACKET_BUFFERS;
+	CFG.pbufs = CFG_DEFAULT_PBUFS;
+	CFG.tcp_segs = CFG_DEFAULT_TCP_SEGS;
+	CFG.sock_bufs = CFG_DEFAULT_SOCK_BUFS;
 
 	/* Both production layouts: .percpu at address 0 (offsets), or as
 	 * ordinary data if a toolchain allocates it. */
@@ -933,11 +942,7 @@ void sim_dp_init(void)
 	sim_cmd.cmd_id = CP_CMD_NOP;
 	percpu_get(cp_cmd) = &sim_cmd;
 
-	arr = calloc(1, sizeof(*arr) + 8192 * sizeof(struct bsys_desc));
-	assert(arr);
-	arr->max_len = 8192;
-	percpu_get(usys_arr) = arr;
-	percpu_get(usys_iomap) = arr;
+	assert(syscall_init_cpu() == 0);
 
 	sim_timer_init();
 

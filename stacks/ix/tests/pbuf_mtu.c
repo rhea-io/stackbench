@@ -11,7 +11,8 @@
  * linker (--wrap=pbuf_alloc).
  *
  * Case 1: memp_init() creates the same pools at MTU 1500 and 9000, and the
- * pbuf_payload pool is 1c81c66c's: 262144 elements of 4096 bytes. Case 2:
+ * pbuf_payload pool is 1c81c66c's: 262144 elements of 4096 bytes; pbufs and
+ * tcp_segs of the configuration size their two pools alone. Case 2:
  * at MTU 9000, full frames (8948 bytes of data with timestamps) go out
  * from tcp_write()/tcp_output() and come in through tcp_input_tmp(), and
  * no PBUF_RAM pbuf holds more than headers. Case 3: the same at MTU 1500.
@@ -279,7 +280,7 @@ static void memp_init_at(int mtu)
 
 int main(void)
 {
-	struct sim_pool_args at1500[SIM_POOLS], at9000[SIM_POOLS], *payload = NULL;
+	struct sim_pool_args at1500[SIM_POOLS], at9000[SIM_POOLS], sized[SIM_POOLS], *payload = NULL;
 	int n1500, n9000, i;
 	unsigned fit;
 	char msg[128];
@@ -314,6 +315,18 @@ int main(void)
 	      payload->socket_id == (int) rte_socket_id() && payload->flags == 0,
 	      "pbuf_payload pool: %u x %u bytes, cache %u", payload ? payload->n : 0,
 	      payload ? payload->elt_size : 0, payload ? payload->cache_size : 0);
+	CFG.pbufs = 638976;
+	CFG.tcp_segs = 507904;
+	CHECK(sim_memp_init(sized, SIM_POOLS) == n1500, "memp_init() creates other pools");
+	CFG.pbufs = CFG_DEFAULT_PBUFS;
+	CFG.tcp_segs = CFG_DEFAULT_TCP_SEGS;
+	for (i = 0; i < n1500; i++) {
+		unsigned n = !strcmp(sized[i].name, "pbuf") ? 638976 : !strcmp(sized[i].name, "tcp_seg") ? 507904 : 262144;
+
+		CHECK(at1500[i].n == 262144 && sized[i].n == n, "%s pool: %u, sized %u", sized[i].name, at1500[i].n, sized[i].n);
+		sized[i].n = at1500[i].n;
+	}
+	CHECK(!memcmp(at1500, sized, sizeof(at1500[0]) * n1500), "pbufs and tcp_segs change more than their pools' sizes");
 	printf("SIMULATED case 1 (memp_init() pools identical at MTU 1500 and 9000; pbuf_payload "
 	       "%u x %u bytes = %.2f GiB, as 1c81c66c): ok\n",
 	       payload->n, payload->elt_size, (double) payload->n * payload->elt_size / (1 << 30));

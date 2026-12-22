@@ -63,9 +63,10 @@ DEFINE_PERCPU(void *, usys_iomap);
 DEFINE_PERCPU(unsigned long, syscall_cookie);
 DEFINE_PERCPU(unsigned long, idle_cycles);
 
-static const int usys_nr = div_up(sizeof(struct bsys_arr) +
-				  UARR_MIN_CAPACITY * sizeof(struct bsys_desc),
-				  PGSIZE_2MB);
+/* Pages of the batched events, set by syscall_init_cpu() alike on every CPU.
+ * usys_next() checks no bound, and one segment that fills a hole, or an accept,
+ * reports every packet buffer waiting behind it at once (tcp_api.c recv_a_pbuf()). */
+static int usys_nr;
 
 static bsysfn_t bsys_tbl[] = {
 	(bsysfn_t) bsys_udp_send,
@@ -537,6 +538,9 @@ int syscall_init_cpu(void)
 	void *iomap;
 #endif
 
+	usys_nr = div_up(sizeof(struct bsys_arr) +
+			 (UARR_MIN_CAPACITY + (CFG.packet_buffers_given ? (size_t) CFG.packet_buffers : 0)) *
+			 sizeof(struct bsys_desc), PGSIZE_2MB);
 	arr = (struct bsys_arr *) page_alloc_contig(usys_nr);
 	if (!arr)
 		return -ENOMEM;

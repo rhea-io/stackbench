@@ -42,6 +42,7 @@ extern int rx_timestamp_offset;
 #define RSS_KEY_MAX_LEN 52
 extern uint8_t dpdk_rss_key[RSS_KEY_MAX_LEN];
 extern uint32_t dpdk_rss_key_len;
+void dpdk_check_queues(int port, int rx_queue, int tx_queue);
 struct mbuf_priv {
     int fg_id;
     struct rte_mbuf* next;

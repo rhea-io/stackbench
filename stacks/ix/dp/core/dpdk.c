@@ -72,8 +72,10 @@ enum {
 	DEV_ATTACHED
 };
 
+/* The MTU the port is set up for, for datagrams of @mtu. */
+#define DPDK_PORT_MTU(mtu) (RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN + (mtu))
 /* Leave room for PMD header overhead without requiring scattered RX. */
-#define DPDK_MBUF_SIZE RTE_ALIGN_CEIL(9036 + RTE_PKTMBUF_HEADROOM, 1024)
+#define DPDK_MBUF_SIZE(mtu) RTE_ALIGN_CEIL(DPDK_PORT_MTU(mtu) + 18 + RTE_PKTMBUF_HEADROOM, 1024)
 
 // Default RSS key for initial configuration (MLX5 key)
 // Actual key will be queried from hardware after device start
@@ -95,7 +97,7 @@ static struct rte_eth_conf port_conf = {
 	.link_speeds    =   RTE_ETH_LINK_SPEED_AUTONEG,
 	.rxmode = {
 		.mq_mode	=	RTE_ETH_MQ_RX_RSS,
-      		.mtu 		= 	RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN + 9000,
+      		.mtu 		= 	DPDK_PORT_MTU(9000),
 		.offloads	=	RTE_ETH_RX_OFFLOAD_CHECKSUM | RTE_ETH_RX_OFFLOAD_RSS_HASH,
 	},
 	.rx_adv_conf = {
@@ -115,6 +117,27 @@ static struct rte_eth_conf port_conf = {
 };
 
 
+/* Ends IX unless the queues of @port hold as many descriptors as configured, a
+ * driver may round them, and the port merges no received segments (LRO). */
+void dpdk_check_queues(int port, int rx_queue, int tx_queue)
+{
+	struct rte_eth_rxq_info rx;
+	struct rte_eth_txq_info tx;
+	int ret;
+
+	if ((ret = rte_eth_rx_queue_info_get(port, rx_queue, &rx)) || (ret = rte_eth_tx_queue_info_get(port, tx_queue, &tx))) {
+		if (ret != -ENOTSUP)
+			panic("device %d: no ring information: %s (%d)\n", port, rte_strerror(-ret), ret);
+		log_warn("device %d's driver does not report its rings: they are as configured, unchecked\n", port);
+		return;
+	}
+	if (rx.nb_desc != CFG.rx_descriptor || tx.nb_desc != CFG.tx_descriptor)
+		panic("device %d has rings of %d RX and %d TX descriptors, not %d and %d\n", port, rx.nb_desc, tx.nb_desc,
+		      CFG.rx_descriptor, CFG.tx_descriptor);
+	if (rx.conf.offloads & RTE_ETH_RX_OFFLOAD_TCP_LRO)
+		panic("device %d merges received segments (LRO)\n", port);
+}
+
 int dpdk_init(void)
 {
 	int ret;
@@ -129,7 +152,11 @@ int dpdk_init(void)
 	char *argv[] = { "./ix", "-l", cpu_id_str, "-a", ether_id_str, "--iova-mode=pa" };
 
 	/* pool_size sets an implicit limit on cores * NICs that DPDK allows */
-	const long pool_size = 92 * 1024;
+	const long pool_size = CFG.packet_buffers;
+	const int buffer_mtu = CFG.packet_buffers_given ? CFG.mtu : 9000;
+
+	port_conf.rxmode.mtu = DPDK_PORT_MTU(buffer_mtu);
+	CFG.packet_buffer_size = DPDK_MBUF_SIZE(buffer_mtu);
 
 	/* We want to place DPDK in the desired NUMA node. Otherwise, its memory
 	 * allocations will fail. */
@@ -195,17 +222,18 @@ int dpdk_init(void)
 
 	rte_mbuf_dyn_rx_timestamp_register(&rx_timestamp_offset, NULL);
 
-	int num_pages = (DPDK_MBUF_SIZE * pool_size + PGSIZE_2MB - 1) / PGSIZE_2MB;
+	size_t num_pages = (CFG.packet_buffer_size * pool_size + PGSIZE_2MB - 1) / PGSIZE_2MB;
 
 	log_info("require %.3lf GB memory for packet buffers\n", (double) num_pages * PGSIZE_2MB / (1024 * 1024 * 1024));
 
 	const struct rte_memzone* zone = rte_memzone_reserve_aligned("pktmbuf_zone_reserved", num_pages * PGSIZE_2MB, rte_socket_id(), RTE_MEMZONE_1GB | RTE_MEMZONE_SIZE_HINT_ONLY | RTE_MEMZONE_IOVA_CONTIG, 1 << 21);
 
 	if (zone == NULL) {
-		panic("dpdk: fail to create pktmbuf zone due to %s\n", rte_strerror(rte_errno));
+		panic("dpdk: no %zu contiguous bytes for %ld packet buffers of %d bytes: %s\n", num_pages * PGSIZE_2MB,
+		      pool_size, CFG.packet_buffer_size, rte_strerror(rte_errno));
 	}
 
-	log_warn("dpdk: create a zone start from %lx to %lx (length: %ld [%lx]), require %ld\n", zone->addr, (uint64_t) zone->addr + zone->len, zone->len, zone->len,  DPDK_MBUF_SIZE * pool_size);
+	log_warn("dpdk: create a zone start from %lx to %lx (length: %ld [%lx]), require %ld\n", zone->addr, (uint64_t) zone->addr + zone->len, zone->len, zone->len,  CFG.packet_buffer_size * pool_size);
 	log_warn("dpdk: create a zone addr: %lx, iova: %lx\n", zone->addr, zone->iova);
 
 #if !defined (NO_DUNE)
@@ -219,9 +247,9 @@ int dpdk_init(void)
 	extmem.buf_ptr = zone->addr;
 	extmem.buf_len = zone->len;
 	extmem.buf_iova = zone->iova;
-	extmem.elt_size = DPDK_MBUF_SIZE;
+	extmem.elt_size = CFG.packet_buffer_size;
 
-	dpdk_pool = rte_pktmbuf_pool_create_extbuf("mempool", pool_size, 512, sizeof(struct mbuf_priv), DPDK_MBUF_SIZE, rte_socket_id(), &extmem, 1);
+	dpdk_pool = rte_pktmbuf_pool_create_extbuf("mempool", pool_size, 512, sizeof(struct mbuf_priv), CFG.packet_buffer_size, rte_socket_id(), &extmem, 1);
 
 	if (dpdk_pool == NULL)
 		panic("Cannot create DPDK pool\n");

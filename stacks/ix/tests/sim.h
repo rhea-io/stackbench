@@ -85,6 +85,8 @@ extern const uint32_t sim_tcp_last_ack_ticks;
 extern const uint32_t sim_tcp_ooseq_timeout;
 
 void sim_dp_init(void);
+/* 2 MB pages of batched events syscall_init_cpu() took last. */
+extern unsigned sim_event_pages;
 void sim_socket_init(void);
 uint64_t sim_now(void);
 void sim_advance_us(uint64_t us);

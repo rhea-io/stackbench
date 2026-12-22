@@ -332,7 +332,7 @@ int ix_enable() {
     if ((ret = mempool_create_datastore(&ix_epoll_socket_datastore, 65536, sizeof(struct epoll_socket), 0, 2 * MEMPOOL_DEFAULT_CHUNKSIZE, "epoll_socket")))
         panic("fail to create ix_epoll_socket_datastore datastore");
 
-    if ((ret = mempool_create_datastore(&ix_sock_buf_datastore, 131072, sizeof(struct sock_buf), 0, 2 * MEMPOOL_DEFAULT_CHUNKSIZE, "sock_buf")))
+    if ((ret = mempool_create_datastore(&ix_sock_buf_datastore, align_up(CFG.sock_bufs, 2 * MEMPOOL_DEFAULT_CHUNKSIZE), sizeof(struct sock_buf), 0, 2 * MEMPOOL_DEFAULT_CHUNKSIZE, "sock_buf")))
         panic("fail to create ix_sock_buf_datastore datastore");
 
     if ((ret = mempool_create_datastore(&ix_ip_tuple_datastore, 65536, sizeof(struct ip_tuple), 0, 2 * MEMPOOL_DEFAULT_CHUNKSIZE, "ip_tuple")))
@@ -346,6 +346,13 @@ int ix_enable() {
 
     if ((ret = mempool_create_datastore(&ix_socket_pending_datastore, num_flows, sizeof(struct socket_pending), 0, 2 * MEMPOOL_DEFAULT_CHUNKSIZE, "socket_pending")))
         panic("fail to create ix_socket_pending_datastore datastore");
+
+    /* What IX runs with: it has ended where a ring (dp/core/dpdk.c
+     * dpdk_check_queues()) or a pool is not as configured. */
+    log_info("resources: per CPU an RX ring of %d and a TX ring of %d descriptors, LRO off; %d packet buffers of %d bytes, "
+            "%d pbufs, %d tcp_segs, %d sock_bufs; per connection %d bytes to receive and %d to send\n",
+            CFG.rx_descriptor, CFG.tx_descriptor, CFG.packet_buffers, CFG.packet_buffer_size, CFG.pbufs, CFG.tcp_segs,
+            CFG.sock_bufs, CFG.recv_buffer, CFG.send_buffer);
 
     return ret;
 }
