@@ -659,7 +659,7 @@
    "category": "arguable",
    "category_note": "what setsockopt does; the app sets none on masstree",
    "our": {
-    "runtime": "rmem_max/wmem_max read from /proc/sys/net/core at init"
+    "runtime": "rmem_max/wmem_max read from /proc/sys/net/core at init, or named by the shim's configuration for a launched server that names its buffers (native.Server.buffers)"
    },
    "stock": {
     "none": "no socket layer: per-connection set_send_buffer/set_receive_buffer"

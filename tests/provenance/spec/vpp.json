@@ -32,9 +32,10 @@
   {
    "setting": "buffers per NUMA node (buffers { buffers-per-numa })",
    "category": "H",
+   "category_note": "the live tests' value; a launched server that names its buffers (native.Server.buffers, SPDK's) gets 32,768 a worker, for rings of 1,024 frames",
    "our": {
     "file": "tests/stacks/native.py",
-    "absent": "buffers-per-numa",
+    "absent": "^(?! *#)(?! {12}tcp \\+= f\"buffers \\{\\{ buffers-per-numa \\{workers \\* VPP_WORKER_BUFFERS\\} \\}\\}\\\\n\"$).*buffers-per-numa|^(?! {8}if server\\.buffers is not None:$) {0,8}\\S.*\\n(?: {12}.*\\n)* {12}tcp \\+= f\"buffers",
     "default": {
      "file": "stacks/vpp/src/vlib/buffer.c",
      "regex": "^#define VLIB_BUFFER_DEFAULT_BUFFERS_PER_NUMA (\\d+)$"
@@ -57,9 +58,10 @@
   {
    "setting": "VCL receive fifo (rx-fifo-size)",
    "category": "S",
+   "category_note": "the live tests' value; a launched server that names its buffers (native.Server.buffers, SPDK's) gets 32 MiB",
    "our": {
     "file": "tests/stacks/native.py",
-    "absent": "rx-fifo-size",
+    "absent": "^(?! *#)(?! {12}fifos = \\(f\"  rx-fifo-size \\{server\\.buffers\\}\\\\n  tx-fifo-size \\{server\\.buffers\\}\\\\n\"$).*rx-fifo-size|^(?! {8}if server\\.buffers is not None:$) {0,8}\\S.*\\n(?: {12}.*\\n)* {12}fifos = \\(f\"  rx-fifo-size",
     "default": {
      "file": "stacks/vpp/src/vcl/vcl_cfg.c",
      "regex": "^  vcl_cfg->rx_fifo_size = \\((1 << 20)\\);$",
@@ -80,9 +82,10 @@
   {
    "setting": "VCL transmit fifo (tx-fifo-size)",
    "category": "S",
+   "category_note": "the live tests' value; a launched server that names its buffers (native.Server.buffers, SPDK's) gets 32 MiB",
    "our": {
     "file": "tests/stacks/native.py",
-    "absent": "tx-fifo-size",
+    "absent": "^(?! *#)(?! {12}fifos = \\(f\"  rx-fifo-size \\{server\\.buffers\\}\\\\n  tx-fifo-size \\{server\\.buffers\\}\\\\n\"$).*tx-fifo-size|^(?! {8}if server\\.buffers is not None:$) {0,8}\\S.*\\n(?: {12}.*\\n)* {12}fifos = \\(f\"  rx-fifo-size",
     "default": {
      "file": "stacks/vpp/src/vcl/vcl_cfg.c",
      "regex": "^  vcl_cfg->tx_fifo_size = \\((1 << 20)\\);$",

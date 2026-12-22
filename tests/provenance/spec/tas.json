@@ -32,9 +32,10 @@
   {
    "setting": "flow receive buffer (--tcp-rxbuf-len)",
    "category": "S",
+   "category_note": "the live tests' value; a launched server that names its buffers (native.Server.buffers, SPDK's) gets 32 MiB",
    "our": {
     "file": "tests/stacks/native.py",
-    "absent": "--tcp-rxbuf-len",
+    "absent": "^(?!.*\\(\\[\\] if server\\.buffers is None else \\[f\"--tcp-rxbuf-len=\\{server\\.buffers\\}\",$).*--tcp-rxbuf-len",
     "default": {
      "file": "stacks/tas/tas/config.c",
      "regex": "^  c->tcp_rxbuf_len = (.+);$"
@@ -49,9 +50,10 @@
   {
    "setting": "flow transmit buffer (--tcp-txbuf-len)",
    "category": "S",
+   "category_note": "the live tests' value; a launched server that names its buffers (native.Server.buffers, SPDK's) gets 32 MiB",
    "our": {
     "file": "tests/stacks/native.py",
-    "absent": "--tcp-txbuf-len",
+    "absent": "^(?! *f\"--tcp-txbuf-len=\\{server\\.buffers\\}\"\\]\\),$).*--tcp-txbuf-len|^(?!.*\\(\\[\\] if server\\.buffers is None else \\[f\"--tcp-rxbuf-len=\\{server\\.buffers\\}\",$).*\\n *f\"--tcp-txbuf-len",
     "default": {
      "file": "stacks/tas/tas/config.c",
      "regex": "^  c->tcp_txbuf_len = (.+);$"

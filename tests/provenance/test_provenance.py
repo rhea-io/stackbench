@@ -152,7 +152,7 @@ class GateTest(unittest.TestCase):
                          (True, "chosen", "the lowest allowed CPU; its dataplane the next allowed CPU (noht) or its "
                                           "hyperthread"))
         self.assertTrue(iok["justification"])
-        # The harness passes none of these: each is the stack's default, as the import's.
+        # The live tests pass none of these: each is the stack's default, as the import's.
         for stack, setting, value in (("caladan", "MTU (runtime.config host_mtu)", "1500"),
                                       ("tas", "MTU (tas-dp --mtu)", "1500"),
                                       ("tas", "flow receive buffer (--tcp-rxbuf-len)", "1024 * 1024"),
@@ -174,6 +174,30 @@ class GateTest(unittest.TestCase):
             path.write_text(text.replace(old, new))
             self.assertFails(self.copy.failures(), setting)
             path.write_text(text)
+
+    def test_buffers_set_without_their_condition_fail_their_absent_readers(self):
+        # native.py sets these for a server that names its buffers alone; the lines, their condition gone or
+        # another line that sets the same must fail.
+        path = self.copy.root / "tests/stacks/native.py"
+        text = path.read_text()
+        rx, tx = "tas/flow receive buffer (--tcp-rxbuf-len)", "tas/flow transmit buffer (--tcp-txbuf-len)"
+        numa = "vpp/buffers per NUMA node (buffers { buffers-per-numa })"
+        fifos = ("vpp/VCL receive fifo (rx-fifo-size)", "vpp/VCL transmit fifo (tx-fifo-size)")
+        for old, new, settings in (
+                ('*([] if server.buffers is None else [f"--tcp-rxbuf-len=', '*([f"--tcp-rxbuf-len=', (rx, tx)),
+                ('f"--tcp-txbuf-len={server.buffers}"]),', 'f"--tcp-txbuf-len=33554432"]),', (tx,)),
+                ("        if server.buffers is not None:\n            rings =", "        if server.mtu:\n            rings =",
+                 (numa, *fifos)),
+                ('            fifos = (f"  rx-fifo-size', '        if workers:\n            fifos = (f"  rx-fifo-size', fifos),
+                ("def server_status(native):", 'EXTRA = "--tcp-rxbuf-len=1 --tcp-txbuf-len=1 buffers-per-numa 1"\n\n\n'
+                                               "def server_status(native):", (rx, tx, numa)),
+                ("def server_status(native):", 'EXTRA = "rx-fifo-size 1 tx-fifo-size 1"\n\n\ndef server_status(native):', fifos)):
+            self.assertEqual(text.count(old), 1, old)
+            path.write_text(text.replace(old, new))
+            failures = self.copy.failures()
+            self.assertEqual(len(failures), len(settings), failures)
+            for setting in settings:
+                self.assertFails(failures, setting, "is set at")
 
     def test_iokcores_dropped_from_iokerneld_fails(self):
         path = self.copy.root / "stacks/caladan/iokernel/sched.c"
