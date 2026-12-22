@@ -15,6 +15,7 @@ import "C"
 import (
 	"encoding/binary"
 	"math"
+	"runtime"
 	"syscall"
 	"unsafe"
 
@@ -428,3 +429,13 @@ func gvisor_epoll_wait(epfd C.int, events *C.struct_epoll_event, count, timeout 
 	}
 	return C.int(n)
 }
+
+// gvisor_yield queues the caller's goroutine behind the ready ones. A callback's
+// goroutine is locked to its thread, so the thread hands its P to another one at
+// once (go1.24.9 runtime/proc.go goschedImpl, stoplockedm) and sleeps until its
+// turn. Without it, a thread back in C keeps its P in _Psyscall: a goroutine that
+// wakes can't take it, and sysmon retakes it from a thread that keeps calling
+// only after 10 ms (retake, forcePreemptNS).
+//
+//export gvisor_yield
+func gvisor_yield() { runtime.Gosched() }

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"math"
 	"net/netip"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -263,6 +265,23 @@ func TestPollUnconditionalHUPAndTimeout(t *testing.T) {
 	}
 	if time.Since(start) < 15*time.Millisecond {
 		t.Fatal("timeout returned early")
+	}
+}
+
+// gvisor_yield runs the ready goroutines on the one P of a caller that is locked
+// to its thread, as a callback's goroutine is.
+func TestYieldRunsReadyGoroutines(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var ran atomic.Bool
+	go ran.Store(true)
+	// Every 61st scheduling takes the global queue first, so the caller itself.
+	for i := 0; i < 2 && !ran.Load(); i++ {
+		gvisor_yield()
+	}
+	if !ran.Load() {
+		t.Fatal("the ready goroutine did not run")
 	}
 }
 func TestConcurrentPollCloseAndIO(t *testing.T) {

@@ -38,6 +38,10 @@ ssize_t gvisor_sendmsg(int fd, struct msghdr *message, int flags);
 int gvisor_epoll_create(int flags);
 int gvisor_epoll_ctl(int epfd, int operation, int fd, struct epoll_event *event);
 int gvisor_epoll_wait(int epfd, struct epoll_event *events, int count, int timeout);
+/* Lets the netstack's ready goroutines run before it returns. A thread that polls with
+ * timeout 0 and never waits calls it after a poll that finds nothing: it keeps its P
+ * between calls, and with every P kept so the netstack hardly runs. */
+void gvisor_yield(void);
 #ifdef __cplusplus
 }
 #endif
