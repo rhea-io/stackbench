@@ -41,7 +41,10 @@
     "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
     "regex": "^recv_buffer=(\\S+)$"
    },
-   "observation": "no runtime observation",
+   "observation": {
+    "key": "server log 'resources: per CPU an RX ring of %d and a TX ring of %d descriptors, LRO off; %d packet buffers of %d bytes, %d pbufs, %d tcp_segs, %d sock_bufs; per connection %d bytes to receive and %d to send'",
+    "checked": "unchecked"
+   },
    "upstream_note": "upstream 550bf28: 2048 * TCP_MSS",
    "rhea": {
     "setting": "send_buffer / recv_buffer",
@@ -85,7 +88,10 @@
     "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
     "regex": "^rx_descriptor=(\\S+)$"
    },
-   "observation": "no runtime observation",
+   "observation": {
+    "key": "server log 'resources: per CPU an RX ring of %d and a TX ring of %d descriptors, LRO off; %d packet buffers of %d bytes, %d pbufs, %d tcp_segs, %d sock_bufs; per connection %d bytes to receive and %d to send'",
+    "checked": "unchecked"
+   },
    "upstream_note": "upstream 550bf28: 512",
    "rhea": {
     "setting": "rx_descriptor",
@@ -107,7 +113,10 @@
     "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
     "regex": "^tx_descriptor=(\\S+)$"
    },
-   "observation": "no runtime observation",
+   "observation": {
+    "key": "server log 'resources: per CPU an RX ring of %d and a TX ring of %d descriptors, LRO off; %d packet buffers of %d bytes, %d pbufs, %d tcp_segs, %d sock_bufs; per connection %d bytes to receive and %d to send'",
+    "checked": "unchecked"
+   },
    "upstream_note": "upstream 550bf28: 4096",
    "rhea": {
     "setting": "tx_descriptor",
@@ -512,14 +521,14 @@
    "category": "arguable",
    "category_note": "what the app sees, not TCP",
    "our": {
-    "manual": "reports 1 MiB; set is a no-op"
+    "manual": "reports ix.cfg's send_buffer and recv_buffer; set is a no-op"
    },
    "stock": {
-    "manual": "the same"
+    "manual": "reports 1 MiB; set is a no-op"
    },
-   "chosen_or_inherited": "inherited",
-   "differs": false,
-   "differs_note": "sweep (vs the import)",
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "dd5efe53 against the import",
    "observation": "no runtime observation"
   },
   {
@@ -679,29 +688,35 @@
    "setting": "mbuf pool size",
    "category": "H",
    "our": {
-    "file": "stacks/ix/dp/core/dpdk.c",
-    "regex": "const long pool_size = (\\d+ \\* 1024);"
+    "file": "stacks/ix/inc/ix/cfg.h",
+    "regex": "^#define CFG_DEFAULT_PACKET_BUFFERS\\s+\\((.+)\\)$"
    },
    "stock": {
     "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/core/dpdk.c",
     "regex": "const long pool_size = (\\d+ \\* 1024);"
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 32768"
+   "observation": {
+    "key": "server log 'resources: per CPU an RX ring of %d and a TX ring of %d descriptors, LRO off; %d packet buffers of %d bytes, %d pbufs, %d tcp_segs, %d sock_bufs; per connection %d bytes to receive and %d to send'",
+    "checked": "unchecked"
+   },
+   "upstream_note": "upstream 550bf28: 786432 (dp/core/mbuf.c; the 32768 of its dp/core/dpdk.c serve DPDK's queue setup alone)"
   },
   {
    "setting": "mbuf data size",
    "category": "H",
    "our": {
     "file": "stacks/ix/dp/core/dpdk.c",
-    "regex": "^#define DPDK_MBUF_SIZE (.+)$"
+    "regex": "^#define DPDK_MBUF_SIZE\\(mtu\\) (.+)$"
    },
    "stock": {
     "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/core/dpdk.c",
     "regex": "^#define DPDK_MBUF_SIZE (.+)$"
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 0 (DPDK's default)"
+   "observation": {
+    "key": "server log 'resources: per CPU an RX ring of %d and a TX ring of %d descriptors, LRO off; %d packet buffers of %d bytes, %d pbufs, %d tcp_segs, %d sock_bufs; per connection %d bytes to receive and %d to send'",
+    "checked": "unchecked"
+   },
+   "upstream_note": "upstream 550bf28: 2048 (inc/ix/mbuf.h MBUF_DATA_LEN; DPDK's default is of the queue setup's pool)"
   },
   {
    "setting": "pbuf element",
@@ -721,15 +736,54 @@
    "setting": "lwIP pbuf pool (PBUF_CAPACITY)",
    "category": "H",
    "our": {
-    "file": "stacks/ix/dp/lwip/misc.c",
-    "regex": "^#define PBUF_CAPACITY \\((.+)\\)$"
+    "file": "stacks/ix/inc/ix/cfg.h",
+    "regex": "^#define CFG_DEFAULT_PBUFS\\s+\\((.+)\\)$"
    },
    "stock": {
     "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/lwip/misc.c",
     "regex": "^#define PBUF_CAPACITY \\((.+)\\)$"
    },
-   "observation": "no runtime observation",
+   "observation": {
+    "key": "server log 'resources: per CPU an RX ring of %d and a TX ring of %d descriptors, LRO off; %d packet buffers of %d bytes, %d pbufs, %d tcp_segs, %d sock_bufs; per connection %d bytes to receive and %d to send'",
+    "checked": "unchecked"
+   },
    "upstream_note": "upstream 550bf28: 768*1024"
+  },
+  {
+   "setting": "patch: ix.cfg keys for the packet pool and the pools behind it (packet_buffers, pbufs, tcp_segs, sock_bufs)",
+   "category": "H",
+   "category_note": "without the keys the import's pools: 94,208 packet buffers of 9 KiB; a launched server that names its buffers (native.Server.buffers, SPDK's) gets 376,832 of 2 KiB at MTU 1500 for 16 connections, 638,976 pbufs, 507,904 tcp_segs and 376,832 sock_bufs, and none of the keys at 9000",
+   "our": {
+    "manual": "patched (0689feb3)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "0689feb3 against the import",
+   "observation": {
+    "key": "server log 'resources: per CPU an RX ring of %d and a TX ring of %d descriptors, LRO off; %d packet buffers of %d bytes, %d pbufs, %d tcp_segs, %d sock_bufs; per connection %d bytes to receive and %d to send'",
+    "checked": "unchecked"
+   }
+  },
+  {
+   "setting": "RX LRO",
+   "category": "arguable",
+   "category_note": "NIC aggregation",
+   "our": {
+    "manual": "never requested; IX ends where the port has it on (0689feb3)"
+   },
+   "stock": {
+    "manual": "never requested"
+   },
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "neither requests it",
+   "observation": {
+    "key": "server log 'resources: per CPU an RX ring of %d and a TX ring of %d descriptors, LRO off; %d packet buffers of %d bytes, %d pbufs, %d tcp_segs, %d sock_bufs; per connection %d bytes to receive and %d to send'",
+    "checked": "unchecked"
+   }
   },
   {
    "setting": "software RX queue full",
@@ -764,7 +818,7 @@
    "setting": "socket-layer pools",
    "category": "H",
    "our": {
-    "manual": "send_buf num_flows+8192; sock_buf 131072; socket 65536"
+    "manual": "send_buf num_flows+8192; sock_buf 131072, or ix.cfg's sock_bufs; socket 65536"
    },
    "stock": {
     "manual": "the same"
@@ -892,10 +946,13 @@
   {
    "setting": "NIC max RX frame (port MTU)",
    "category": "H",
-   "category_note": "a fact: hard-coded 9018 since the import, whatever mtu ix.cfg names",
+   "category_note": "a fact: 9018 since the import, whatever mtu ix.cfg names, but where it names packet_buffers",
    "our": {
     "file": "stacks/ix/dp/core/dpdk.c",
-    "regex": "^\\s*\\.mtu\\s*=\\s*(.*9000),"
+    "regex": "^#define DPDK_PORT_MTU\\(mtu\\) \\((.+) \\+ \\(mtu\\)\\)$[\\s\\S]*?^\\s*\\.mtu\\s*=\\s*DPDK_PORT_MTU\\((9000)\\),",
+    "map": {
+     "RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN, 9000": "RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN + 9000"
+    }
    },
    "stock": {
     "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/core/dpdk.c",

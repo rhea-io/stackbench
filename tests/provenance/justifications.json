@@ -724,6 +724,36 @@
    ],
    "text": "6ec2da76: an exhausted pool dropped into a panic; the segment is dropped instead."
   },
+  "patch: ix.cfg keys for the packet pool and the pools behind it (packet_buffers, pbufs, tcp_segs, sock_bufs)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Set for equal resources: 32 MiB received for each of SPDK's 16 connections, all full at once. A received segment holds its packet buffer until the application reads it: 370,784 of them at MTU 1500, where the import's 94,208 hold 4 windows. A buffer of 2 KiB holds a frame of that MTU, so that the pool fits one 1 GiB page. The pools behind it grow with it, and IX refuses ones it can outrun: an empty sock_buf pool ends the process.",
+   "cites": [
+    {
+     "file": "stacks/ix/dp/core/cfg.c",
+     "regex": "^\\s*if \\(pools\\[i\\]\\.size < CFG\\.packet_buffers \\+ pools\\[i\\]\\.sending\\) \\{$"
+    },
+    {
+     "file": "tests/stacks/native.py",
+     "regex": "^\\s*ix_pools\\(server\\.connections, server\\.buffers, server\\.mtu, workers\\)\\.items\\(\\)\\)$"
+    }
+   ]
+  },
+  "SO_SNDBUF/SO_RCVBUF reporting": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Set for equal resources: the sizes a connection has, where the import reports 1 MiB whatever they are.",
+   "cites": [
+    {
+     "file": "stacks/ix/sockets/sock.c",
+     "regex": "^\\s*res = optname == SO_RCVBUF \\? CFG\\.recv_buffer : CFG\\.send_buffer;$"
+    }
+   ]
+  },
   "write half-close": {
    "modes": [
     "native",
