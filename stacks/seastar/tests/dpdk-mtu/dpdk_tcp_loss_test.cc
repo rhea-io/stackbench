@@ -11,6 +11,13 @@
  *   again  One connection loses its flight and, 31 segments into sending it
  *          again, a window of 32 more. The second timeout must halve that.
  *
+ *   shrunk One connection loses a flight but for its first 2 segments, whose ACK
+ *          closes the window over the rest (RFC 9293 3.8.6: a receiver should
+ *          not shrink its window, a sender must take it). Into the closed
+ *          window only 1-byte probes may go; when it opens, the rest. Once
+ *          more with the end of the flight received, whose duplicate ACKs
+ *          start a fast retransmit into the closed window.
+ *
  * After the first timeout the sender must resend the lost segments in slow
  * start as ACKs arrive: everything arrives before another timeout, at least 1 s
  * later, could pass, and nothing the peer lacks is sent twice.
@@ -92,6 +99,7 @@ static struct {
     // Loses the server's segment <index> of the armed flight.
     bool (*lose)(unsigned index) = nullptr;
     bool lose_acks = false;
+    bool close_window = false; // the server's ACKs advertise a window of 0
     unsigned index = 0;    // data segments since the flight was armed
     int64_t flight = 0;    // their bytes
     int64_t lost = 0;      // and those lost
@@ -99,18 +107,25 @@ static struct {
     steady::time_point first_sent;
     uint32_t acked = 0;    // the server's highest ACK, for one connection
     int64_t in_flight = 0; // the most bytes sent beyond it since the repair
+    uint32_t end = 0;      // the end of the data sent, for one connection
+    unsigned resent = 0;   // the largest segment sent again
 } wire;
 
 static int wire_filter(uint8_t* frame, uint32_t len) {
-    auto* eh = reinterpret_cast<const rte_ether_hdr*>(frame);
-    auto* ip = reinterpret_cast<const rte_ipv4_hdr*>(eh + 1);
+    auto* eh = reinterpret_cast<rte_ether_hdr*>(frame);
+    auto* ip = reinterpret_cast<rte_ipv4_hdr*>(eh + 1);
     if (len < sizeof(*eh) + sizeof(*ip) || eh->ether_type != rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)
             || ip->next_proto_id != IPPROTO_TCP) {
         return 0;
     }
-    auto* th = reinterpret_cast<const rte_tcp_hdr*>(reinterpret_cast<const uint8_t*>(ip) + rte_ipv4_hdr_len(ip));
+    auto* th = reinterpret_cast<rte_tcp_hdr*>(reinterpret_cast<uint8_t*>(ip) + rte_ipv4_hdr_len(ip));
     const unsigned payload = rte_be_to_cpu_16(ip->total_length) - rte_ipv4_hdr_len(ip) - (th->data_off >> 4) * 4;
     if (th->dst_port != rte_cpu_to_be_16(port)) {
+        if (wire.close_window) {
+            th->rx_win = 0;
+            th->cksum = 0;
+            th->cksum = rte_ipv4_udptcp_cksum(ip, th);
+        }
         if (!wire.lose_acks) {
             wire.acked = rte_be_to_cpu_32(th->recv_ack);
         }
@@ -118,6 +133,12 @@ static int wire_filter(uint8_t* frame, uint32_t len) {
     }
     if (!payload) {
         return 0;
+    }
+    const uint32_t end = rte_be_to_cpu_32(th->sent_seq) + payload;
+    if (wire.index && int32_t(end - wire.end) <= 0) {
+        wire.resent = std::max(wire.resent, payload);
+    } else {
+        wire.end = end;
     }
     if (wire.lose) {
         const bool lose = wire.lose(wire.index++);
@@ -129,8 +150,7 @@ static int wire_filter(uint8_t* frame, uint32_t len) {
         wire.first_sent = steady::now();
     }
     wire.sent += payload;
-    wire.in_flight = std::max<int64_t>(wire.in_flight,
-                                       int32_t(rte_be_to_cpu_32(th->sent_seq) + payload - wire.acked));
+    wire.in_flight = std::max<int64_t>(wire.in_flight, int32_t(end - wire.acked));
     return 0;
 }
 
@@ -156,7 +176,7 @@ static bool wait_until(steady::duration limit, Condition condition) {
 // The flight leaves at once, well before the first timeout (1 s); then the wire
 // loses nothing more.
 static void repair_after(int64_t bytes) {
-    if (!wait_until(500ms, [bytes] { return wire.flight == bytes; })) {
+    if (!wait_until(500ms, [bytes] { return wire.flight >= bytes; })) {
         throw std::runtime_error(fmt::format("{} bytes sent in 500 ms, want {}", wire.flight, bytes));
     }
     sleep(50ms).get();
@@ -329,9 +349,36 @@ int main(int argc, char** argv) {
                 expect_range("most bytes in flight after it", wire.in_flight, mss, tso ? 65535 : 24 * mss);
             }
 
+            bool (*const shrunk[])(unsigned) = {
+                [] (unsigned i) { return i >= 2; },
+                [] (unsigned i) { return i >= 2 && i < 10; },
+            };
+            for (auto lose : shrunk) {
+                if (failures) {
+                    break;
+                }
+                fmt::print("shrunk: the ACK of segments 0 and 1 closes the window, {} lost\n",
+                           lose(flight) ? "the rest is" : "2..9 are");
+                auto* s = connect();
+                lose_flight(lose, false);
+                wire.close_window = true;
+                s->write(flight_bytes);
+                repair_after(flight_bytes);
+                // Timeouts at 1 s and 3 s, and the window probes' own.
+                sleep(4s).get();
+                expect_range("largest segment sent again into the closed window", wire.resent, 1, 1);
+                const auto open = steady::now();
+                wire.close_window = false;
+                // The next probe or timeout finds it open, 8 s later at most.
+                wait_until(12s, [s] { return s->done(); });
+                const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(steady::now() - open);
+                expect_range("bytes missing", s->written - s->received, 0, 0);
+                expect_range("milliseconds from the open window to the last byte", took.count(), 0, 9000);
+            }
+
             expect_range("loopback overflows", rec.loop_full, 0, 0);
             expect_range("RX frames without mbufs", rec.rx_no_mbuf, 0, 0);
-            fmt::print("{}\n", failures ? "FAIL: loss recovery" : "PASS: lost flights are resent in slow start after one timeout");
+            fmt::print("{}\n", failures ? "FAIL: loss recovery" : "PASS: lost flights are resent in slow start after one timeout, and only probes go into a closed window");
             std::fflush(stdout);
             std::_Exit(failures != 0);
         });

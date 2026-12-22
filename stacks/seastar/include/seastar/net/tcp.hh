@@ -1663,7 +1663,10 @@ void tcp<InetTraits>::tcb::output_one(bool data_retransmit, size_t index, uint32
         return;
     }
 
-    packet p = data_retransmit ? _snd.data[index].p.share() : get_transmit_packet();
+    packet p = !data_retransmit ? get_transmit_packet()
+            // Into a window the peer has shrunk to 0 only a probe goes, see below
+            : _snd.window == 0 ? _snd.data[index].p.share(0, 1)
+            : _snd.data[index].p.share();
     packet clone = p.share();  // early clone to prevent share() from calling packet::unuse_internal_data() on header.
     uint16_t len = p.len();
     bool syn_on = syn_needs_on();
@@ -2063,10 +2066,10 @@ void tcp<InetTraits>::tcb::retransmit() {
         return;
     }
     retransmit_one();
-    // The ACKs that follow send the rest again
+    // The ACKs that follow send the rest again, all of it after a mere probe
     _snd.timeout_recovery = true;
-    _snd.resent = 1;
-    _snd.resend_next = _snd.unacknowledged + unacked_seg.p.len();
+    _snd.resent = _snd.window > 0;
+    _snd.resend_next = _snd.unacknowledged + (_snd.window > 0 ? unacked_seg.p.len() : 0);
 
     output_update_rto();
 }
