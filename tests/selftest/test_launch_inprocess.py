@@ -1,6 +1,11 @@
 """bin/stackbench-launch (tests/launch) on the stacks that live in the application, with no daemon: what each cell
 prints and writes."""
+import subprocess
+import sys
+
 from selftest import test_launch
+
+from parts import in_directory
 
 VARIANT, PCI, RDMA = test_launch.VARIANT, test_launch.PCI, test_launch.RDMA
 MTD = [f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117"]
@@ -12,6 +17,13 @@ def mtd(args, env):
     """mtd as every stack here starts it, on CPU 1, with the stack's arguments and environment."""
     return dict(name="mtd", argv=[*MTD, "--", *args] if args else MTD, env=env, cpus=[1], ready=dict(evalsync=True),
                 stop="SIGINT")
+
+
+def in_dir(output, directory):
+    """<output> with its application started in <directory>."""
+    process = output["processes"][-1]
+    process["argv"] = ["/bin/sh", "-c", 'cd "$0" && exec "$@"', str(directory), *process["argv"]]
+    return output
 
 
 class GvisorTest(test_launch.Host):
@@ -112,3 +124,44 @@ dpdk:
     def test_refusals(self):
         self.refused("demikernel serves with 1 threads, not 2", "demikernel", cpus=[1, 2], app=dict(threads=2))
         self.refusals("demikernel")
+
+
+class FStackTest(Eal):
+    def test_masstree(self):
+        config = self.dir / "fstack.ini"
+        self.assertEqual(self.launch("fstack"), in_dir(self.expected(
+            [f"--conf={config}", "--proc-id=0", "--proc-type=primary"], {}), self.dir))
+        self.assertEqual(config.read_text(), f"""[dpdk]
+lcore_mask=2
+port_list=0
+idle_sleep=0
+allow={PCI}
+[kni]
+enable=0
+[port0]
+addr=10.10.1.2
+netmask=255.255.255.0
+broadcast=10.10.1.255
+gateway=10.10.1.3
+[freebsd.sysctl]
+kern.ipc.somaxconn=4096
+""")
+        self.assertEqual(list(self.dir.iterdir()), [config])
+
+    def test_refusals(self):
+        self.refused("fstack serves with 1 threads, not 2", "fstack", cpus=[1, 2], app=dict(threads=2))
+        self.refused("fstack's configuration names no MTU: it runs at 1500 alone, not 9000", "fstack", mtu=9000)
+        self.refusals("fstack")
+
+
+class InDirectoryTest(test_launch.Host):
+    def test_the_process_is_the_applications_own_in_the_directory(self):
+        directory = self.tmp / "a cell's $directory"
+        directory.mkdir()
+        argv = in_directory(str(directory), [sys.executable, "-c", "import os, sys; print(os.getpid(), os.getcwd(), "
+                                             "sys.argv[1:])", "a b", "$c", ""])
+        found = subprocess.Popen(argv, stdout=subprocess.PIPE, text=True)
+        self.assertEqual((found.communicate()[0], found.returncode),
+                         (f"{found.pid} {directory} ['a b', '$c', '']\n", 0))
+        gone = subprocess.run(in_directory(str(self.tmp / "none"), ["true"]), stderr=subprocess.DEVNULL)
+        self.assertNotEqual(gone.returncode, 0)

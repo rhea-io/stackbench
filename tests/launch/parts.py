@@ -19,6 +19,12 @@ def process(name, argv, env, cpus, ready, stop):
                 stop=Signals(stop).name)
 
 
+def in_directory(directory, argv):
+    """<argv>, started in <directory> whatever the runner's working directory is; the shell is replaced, so that the
+    process is <argv>'s own."""
+    return ["/bin/sh", "-c", 'cd "$0" && exec "$@"', directory, *argv]
+
+
 def dpdk_host(given, leftovers=()):
     """The host fields of a stack that drives the port through DPDK: on mlx5 the kernel driver stays beside it, its
     verbs' modules loaded; any other NIC of stacks.NICS is bound to vfio-pci. <leftovers>: globs outside "dir" the
@@ -59,6 +65,8 @@ class Stack:
     app_pins = False
     # The CPUs it needs beside the owners' and its daemon's (stacks.helper_count()), for threads that stay off both.
     housekeeping = 0
+    # Whether its library writes files into its working directory, so that the application starts in "dir".
+    writes_here = False
     # Its settings in the input's "stack" with their defaults.
     settings = {}
 

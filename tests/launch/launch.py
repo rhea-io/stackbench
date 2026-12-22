@@ -22,7 +22,7 @@ import sys
 import stacks
 from stacks import native, require
 
-from parts import process
+from parts import in_directory, process
 
 # The input's fields and their types; each is required, any other is an error.
 INPUT = dict(dir=str, address=str, prefix=int, peers=list, port=int, connections=int, mtu=int, cpus=list, nic=dict,
@@ -137,6 +137,8 @@ def launch(cell, text, root=Path("/")):
                            connections=given["connections"], **roles, **stack.server(given))
     configured = native.render(name, server, given["dir"], cell["paths"], given["port"], app.requirements)
     argv = app.command(cell["variant"], given, len(cpus), configured.args, cpus if stack.app_pins else ())
+    if stack.writes_here:
+        argv = in_directory(given["dir"], argv)
     return stack.host(given, configured) | dict(processes=[
         *stack.before(given, configured),
         process(app.name, argv, configured.env, cpus, stack.ready(given, configured), app.stop)])
