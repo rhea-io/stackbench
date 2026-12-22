@@ -231,6 +231,21 @@
    "observation": "no runtime observation"
   },
   {
+   "setting": "patch: segments RACK marked lost are not in flight",
+   "category": "S",
+   "our": {
+    "manual": "patched (e631d566)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream google/gvisor d272e9e, and still its tree of 2026-12-22: SetPipe() counts them as in flight, and a split segment's rest loses the mark; after a timeout the lost data fills the congestion window and each further one or two segments wait for a timeout of their own, 200 ms or more"
+  },
+  {
    "setting": "TCP congestion control",
    "category": "S",
    "our": {

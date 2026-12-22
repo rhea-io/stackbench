@@ -96,6 +96,23 @@
     }
    ]
   },
+  "patch: segments RACK marked lost are not in flight": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "e631d566: RFC 6675's SetPipe and RFC 8985 5.2: a segment marked lost is not in flight. The bridge's egress queue of 1,000 packets, runsc's, overflows and drops a burst, which now is repaired within a few round trips of the first timeout (bridge/recovery_test.go). SPDK over a veth pair, 16 connections: the slowest request went from 9.9-15.9 to 0.6-1.2 s and the timeouts from 588-727 to 26-29. Operations fell from 1,564-1,834 to 1,221-1,546 per second and the p50 rose from 13-30 to 32-50 ms, because about 9 of the 16 connections no longer stand still.",
+   "cites": [
+    {
+     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/snd.go",
+     "regex": "^\\s*// 5\\.2\\), even if the scoreboard has too few SACKs for IsLost\\(\\)\\.\\n\\s*if s1\\.lost \\{\\n\\s*continue$"
+    },
+    {
+     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/segment.go",
+     "regex": "^\\s*t\\.lost = s\\.lost$"
+    }
+   ]
+  },
   "Shim epoll_wait timeout clamp": {
    "modes": [
     "native",
