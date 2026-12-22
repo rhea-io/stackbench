@@ -116,6 +116,23 @@
    }
   },
   {
+   "setting": "RX LRO (--lro)",
+   "category": "H",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "\"--lro\", \"([^\"]+)\""
+   },
+   "stock": {
+    "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/native-stack.cc",
+    "regex": "lro\\(\\*this, \"lro\",\\s*\"(\\w+)\","
+   },
+   "observation": {
+    "key": "server log 'LRO is off'",
+    "checked": "unchecked"
+   },
+   "upstream_note": "upstream scylladb/seastar 282fa2a: on"
+  },
+  {
    "setting": "Shards / NIC queues (--smp)",
    "category": "arguable",
    "category_note": "thread and queue count on the owner axis",

@@ -443,6 +443,19 @@
     }
    ]
   },
+  "RX LRO (--lro)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Set for equal resources: every stack's ring holds 1,024 frames, and the card merges none of them before the ring.",
+   "cites": [
+    {
+     "file": "stacks/seastar/src/net/dpdk.cc",
+     "regex": "^    if \\(_use_lro && rx_csum_offload && \\(_dev_info\\.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_LRO\\)\\) \\{$"
+    }
+   ]
+  },
   "Shards / NIC queues (--smp)": {
    "modes": [
     "native"
