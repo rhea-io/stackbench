@@ -1,0 +1,26 @@
+diff --git a/pkg/tcpip/transport/tcp/segment.go b/pkg/tcpip/transport/tcp/segment.go
+--- a/pkg/tcpip/transport/tcp/segment.go
++++ b/pkg/tcpip/transport/tcp/segment.go
+@@ -144,6 +144,7 @@
+ 	t.rcvdTime = s.rcvdTime
+ 	t.xmitTime = s.xmitTime
+ 	t.xmitCount = s.xmitCount
++	t.lost = s.lost
+ 	t.ep = s.ep
+ 	t.qFlags = s.qFlags
+ 	t.dataMemSize = s.dataMemSize
+diff --git a/pkg/tcpip/transport/tcp/snd.go b/pkg/tcpip/transport/tcp/snd.go
+--- a/pkg/tcpip/transport/tcp/snd.go
++++ b/pkg/tcpip/transport/tcp/snd.go
+@@ -1084,6 +1084,11 @@
+ 			if s.ep.scoreboard.IsSACKED(sb) {
+ 				continue
+ 			}
++			// A segment RACK marked lost is not in flight (RFC 8985 section
++			// 5.2), even if the scoreboard has too few SACKs for IsLost().
++			if s1.lost {
++				continue
++			}
+ 
+ 			// SetPipe():
+ 			//

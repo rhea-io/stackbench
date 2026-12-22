@@ -1084,6 +1084,11 @@ func (s *sender) SetPipe() {
 			if s.ep.scoreboard.IsSACKED(sb) {
 				continue
 			}
+			// A segment RACK marked lost is not in flight (RFC 8985 section
+			// 5.2), even if the scoreboard has too few SACKs for IsLost().
+			if s1.lost {
+				continue
+			}
 
 			// SetPipe():
 			//

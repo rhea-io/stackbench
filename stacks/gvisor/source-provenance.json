@@ -1844,8 +1844,9 @@
       "origin": "upstream"
     },
     "pkg/tcpip/transport/tcp/segment.go": {
-      "sha256": "190375aaea206b82291a76887e54cbb0263ed62432b0586567954867df9dccd1",
-      "origin": "upstream"
+      "sha256": "caa68046877cfe19090a9bbca02cd94bcd7fb14affdcb42739459e462ec4b3f7",
+      "origin": "patched",
+      "upstream_sha256": "190375aaea206b82291a76887e54cbb0263ed62432b0586567954867df9dccd1"
     },
     "pkg/tcpip/transport/tcp/segment_heap.go": {
       "sha256": "660ded65b5e290981fac0077c56d668273fac5c71d31e34cd119ce0e3165cb96",
@@ -1864,8 +1865,9 @@
       "origin": "upstream"
     },
     "pkg/tcpip/transport/tcp/snd.go": {
-      "sha256": "3538fcf06f3b7d6f726677942888de62a734288f676b631cea250d9128518638",
-      "origin": "upstream"
+      "sha256": "01a18201f6649b86db84235c8b4327ce21bc89cd08ae7040bd571a6de25ec7dc",
+      "origin": "patched",
+      "upstream_sha256": "3538fcf06f3b7d6f726677942888de62a734288f676b631cea250d9128518638"
     },
     "pkg/tcpip/transport/tcp/tcp_endpoint_list.go": {
       "sha256": "eb345886988f0b2bdc614a3d69572b6f732c6ee787f8eca4fb5307cbe0c8f8cd",
@@ -1923,6 +1925,18 @@
       "ruling": "user decision D3; size per D1: 4 queues x 1,024 packets",
       "reason": "runsc's 32-frame PacketMMap ring dropped 11.1% of RX frames (tp_drops 133,704 / 1,206,142, run 6ef010bf)",
       "description": "Stackbench deviation: the PacketMMap dispatcher's PACKET_RX_RING gets tpBlockNR 128 instead of upstream's 1, so tpFrameNR is 4,096 instead of 32; each block keeps 32 frames of 65,664 B (2,101,248 B, 513 pages, no inter-block tail), so frames stay contiguous in the mmap and ringOffset*tpFrameSize indexes across blocks. 268,959,744 B are mapped; Linux allocates each block at get_order(2,101,248) = order 10, 536,870,912 B in all. PacketMMapRing exports the requested geometry for the bridge's startup report."
+    },
+    {
+      "file": "patches/tcp-rack-lost-not-in-flight.patch",
+      "files": [
+        "pkg/tcpip/transport/tcp/segment.go",
+        "pkg/tcpip/transport/tcp/snd.go"
+      ],
+      "upstream_pull_requests": [
+        "https://github.com/google/gvisor/pull/17868",
+        "https://github.com/google/gvisor/pull/18706"
+      ],
+      "description": "Bug fix, not merged upstream as of 2026-12-22: SetPipe() doesn't count a segment that RACK marked lost as in flight (RFC 8985 section 5.2), and the rest of a split segment keeps the mark. Before, the lost segments above the last SACK filled the congestion window, so after a burst loss the sender resent two segments per retransmission timeout (200 ms or more). The open pull requests make the same changes; 17868 also recomputes pipe in RACK's recover() and moves writeNext past the data already sent in resendSegment(), 18706 also copies acked. Not taken here: without the writeNext change the first segment resent in recovery after a timeout goes out twice."
     }
   ],
   "vendor": {
@@ -2584,12 +2598,12 @@
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/sack.go": "6657232d172fe184164f982c88d6870bb1152d7c1e9c4a36998a9c4fde36b3a0",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/sack_recovery.go": "4f8380eb4728c433e141321a8fcd8612be8f7d80b003b6f66ea2c6a82c55496d",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/sack_scoreboard.go": "dbef16ab2ab455d203e9c100b6ba11e50d7eb4ddce6f8d6e04c96965acc2d198",
-      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment.go": "190375aaea206b82291a76887e54cbb0263ed62432b0586567954867df9dccd1",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment.go": "caa68046877cfe19090a9bbca02cd94bcd7fb14affdcb42739459e462ec4b3f7",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_heap.go": "660ded65b5e290981fac0077c56d668273fac5c71d31e34cd119ce0e3165cb96",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_queue.go": "d01d865f15e8fc388f1e7dcac5815fe4275774df9c1051ee1ad13f6f36a38c8f",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_state.go": "998a1c8d7092d21a22fc2bcf3220ecb3f1e585de9a6c519384833ddac498a3fb",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_unsafe.go": "f5809fc5357ae5d55da4de2a764191250fe980ade84787bf160bbd066c3f270a",
-      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/snd.go": "3538fcf06f3b7d6f726677942888de62a734288f676b631cea250d9128518638",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/snd.go": "01a18201f6649b86db84235c8b4327ce21bc89cd08ae7040bd571a6de25ec7dc",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/tcp_endpoint_list.go": "eb345886988f0b2bdc614a3d69572b6f732c6ee787f8eca4fb5307cbe0c8f8cd",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/tcp_segment_list.go": "979fca46f3b79ddc62c73f95aca70d6c336d9365e80a34f43bd009edbd708fe7",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/tcp_segment_refs.go": "0f58f9003e611202a0506cfa5fc659cbf78a157b77d80d09f826237da3306348",
