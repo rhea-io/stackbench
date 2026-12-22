@@ -2070,7 +2070,9 @@ class RenderTest(unittest.TestCase):
         self.assertEqual((demikernel["MTU"], demikernel["MSS"]), ("9000", "8960"))
         self.assertEqual(json.loads(self.render("ntcp", mtu=9000)[1]["ntcp.json"])["mtu"], 9000)
         self.assertIn("\nhost_mtu 9000\n", self.render("caladan", mtu=9000)[1]["runtime.config"])
-        # named only where it is not the runtime's own
+        self.assertIn("--mtu=9000", self.render("tas", mtu=9000)[0].daemon.argv)
+        # named only where it is not the stack's own
+        self.assertNotIn("--mtu", self.render("tas")[2])
         self.assertEqual(stacks.CALADAN_MTU, stacks.MTU)
         self.assertNotIn("host_mtu", self.render("caladan")[1]["runtime.config"])
         for stack in native.MTU_UNNAMED:

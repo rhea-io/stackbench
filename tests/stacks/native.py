@@ -313,7 +313,7 @@ MTCP_MAX_NUM_BUFFERS = 256
 SEASTAR_MEMORY = "1G"
 # The stacks whose native configuration here names no MTU: they run at their own default, MTU, and render() refuses
 # another. linux and gvisor take their interface's.
-MTU_UNNAMED = ("iip", "fstack", "tas", "vpp")
+MTU_UNNAMED = ("iip", "fstack", "vpp")
 # The guest kernel's net.core.somaxconn: Linux clamps listen()'s backlog to it, and the ntcp shim compares
 # listen()'s against it as Linux does. F-Stack's kern.ipc.somaxconn is set to it too: FreeBSD's default
 # SOMAXCONN 128 (stacks/fstack/freebsd/sys/socket.h) would clamp mtd's listen(4096) (solisten_proto,
@@ -920,6 +920,8 @@ kern.ipc.somaxconn={SOMAXCONN}
         native.daemon = daemon([f"{runtime}/bin/tas-dp", f"--ip-addr={server.address}/{server.prefix}",
                                 f"--fp-cores-max={workers}", "--fp-no-autoscale", "--fp-no-ints",
                                 "--shm-len=4294967296",
+                                # MTU is tas-dp's own (config_defaults())
+                                *([] if server.mtu == MTU else [f"--mtu={server.mtu}"]),
                                 "--dpdk-extra=-a", "--dpdk-extra=" + server.pci, "--dpdk-extra=--socket-mem=1024",
                                 "--dpdk-extra=-l", "--dpdk-extra=" + cpu_list(server.daemon),
                                 f"--dpdk-extra=--main-lcore={server.daemon[0]}"])

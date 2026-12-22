@@ -9,7 +9,7 @@
    "category": "S",
    "our": {
     "file": "tests/stacks/native.py",
-    "absent": "--mtu=",
+    "absent": "^(?!.*\\(\\[\\] if server\\.mtu == MTU else \\[f\"--mtu=\\{server\\.mtu\\}\"\\]\\)).*--mtu=",
     "default": {
      "file": "stacks/tas/tas/config.c",
      "regex": "^  c->mtu = (\\d+);$"

@@ -126,5 +126,33 @@ class CaladanTest(test_launch.Host):
             self.launch("caladan", cpus=[1, 2, 3])
 
 
+class TasTest(test_launch.Host):
+    LEFTOVERS = ["/dev/shm/tas_info", "/dev/hugepages1G/tas_memory", "/dev/hugepages1G/tas_internal",
+                 "/dev/hugepages1G/rtemap_*", "/dev/hugepages/rtemap_*", "/var/run/dpdk/rte"]
+
+    def test_masstree(self):
+        self.assertEqual(self.launch("tas", cpus=[1, 2, 3, 4]), dict(
+            nic="shared", modules=RDMA, leftovers=self.LEFTOVERS, processes=[
+                dict(name="tas-dp", argv=["/libs/bin/tas-dp", "--ip-addr=10.10.1.2/24", "--fp-cores-max=1",
+                                          "--fp-no-autoscale", "--fp-no-ints", "--shm-len=4294967296", "--dpdk-extra=-a",
+                                          f"--dpdk-extra={PCI}", "--dpdk-extra=--socket-mem=1024", "--dpdk-extra=-l",
+                                          "--dpdk-extra=2,3", "--dpdk-extra=--main-lcore=2"],
+                     env={}, cpus=[2, 3], ready=dict(log="TAS ready"), stop="SIGTERM"),
+                dict(name="mtd", argv=MTD, env={}, cpus=[1], ready=dict(evalsync=True), stop="SIGINT")]))
+        self.assertEqual(list(self.dir.iterdir()), [])
+
+    def test_two_threads_at_9000(self):
+        tas, mtd = self.launch("tas", cpus=[1, 2, 5, 7, 9], app=dict(threads=2), mtu=9000)["processes"]
+        self.assertEqual((tas["cpus"], tas["argv"][2], tas["argv"][6], tas["argv"][-2:]), (
+            [5, 7, 9], "--fp-cores-max=2", "--mtu=9000", ["--dpdk-extra=5,7,9", "--dpdk-extra=--main-lcore=5"]))
+        self.assertEqual(mtd["cpus"], [1, 2])
+
+    def test_what_it_refuses(self):
+        self.refused(r"tas needs 3 CPUs \(1 for the application's threads, 2 for its daemon\); cpus names 2", "tas",
+                     cpus=[1, 2])
+        self.pages(4700, 7)
+        self.refused("tas needs 8 free hugepages of 1048576 kB; the host has 7", "tas", cpus=[1, 2, 3])
+
+
 if __name__ == "__main__":
     unittest.main()
