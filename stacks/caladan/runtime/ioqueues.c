@@ -3,6 +3,7 @@
  */
 
 #include <fcntl.h>
+#include <linux/memfd.h>
 #include <pthread.h>
 #include <string.h>
 #include <sys/ipc.h>
@@ -240,8 +241,9 @@ int ioqueues_init(void)
 	int i, flags = 0;
 	struct thread_spec *ts;
 
+	/* the region is a multiple of 2 MiB, whatever the host's default size */
 	if (shm_page_size() > PGSIZE_4KB)
-		flags |= MFD_HUGETLB;
+		flags |= MFD_HUGETLB | MFD_HUGE_2MB;
 
 #ifdef MFD_EXEC
 	flags |= MFD_EXEC;
