@@ -1,6 +1,18 @@
 /* Run: timeout 180 sh frameworks/socket-mux/tests/iip_resources.sh
  * Real DPDK/native adapter internals; no NIC polling or packet API replacements. */
 #define SOCKET_IIP_SELFTEST
+#define _GNU_SOURCE
+#include <rte_ethdev.h>
+/* Every port claims LRO, as a mlx5 one does: start-up must not ask for it.
+ * The pcap driver has none, so rte_eth_dev_configure() would refuse it too. */
+static int lro_dev_info_get(uint16_t port, struct rte_eth_dev_info *info)
+{
+    int rc = rte_eth_dev_info_get(port, info);
+    info->rx_offload_capa |= RTE_ETH_RX_OFFLOAD_TCP_LRO;
+    info->max_lro_pkt_size = 65280;
+    return rc;
+}
+#define rte_eth_dev_info_get(port, info) lro_dev_info_get(port, info)
 #include "../src/iip.c"
 #include <sys/wait.h>
 
@@ -1436,13 +1448,15 @@ static void mtu_refused(const char *mtu)
 }
 /* Full native startup on a pcap port (no NIC), in a child before this
  * process's EAL: the port runs at -m, the engine's MSS follows, and the
- * default leaves ethdev's own default (rxmode.mtu 0, 1500 here). */
+ * default leaves ethdev's own default (rxmode.mtu 0, 1500 here). It has LRO
+ * off, a whole frame fits one mbuf, and one line on stderr tells its sizes. */
 static void mtu_port(int argc, char **argv, const char *mtu, uint16_t expected)
 {
-    char dir[] = "/tmp/iip-mtu-XXXXXX", rx[64], tx[64], vdev[192];
+    char dir[] = "/tmp/iip-mtu-XXXXXX", rx[64], tx[64], err[64], vdev[192];
     assert(mkdtemp(dir));
     snprintf(rx, sizeof(rx), "%s/rx.pcap", dir);
     snprintf(tx, sizeof(tx), "%s/tx.pcap", dir);
+    snprintf(err, sizeof(err), "%s/stderr", dir);
     /* An empty capture: the pcap global header, Ethernet link type. */
     const uint32_t header[] = {0xa1b2c3d4, 0x00040002, 0, 0, 0xffff, 1};
     FILE *file = fopen(rx, "wb");
@@ -1466,19 +1480,31 @@ static void mtu_port(int argc, char **argv, const char *mtu, uint16_t expected)
         if (mtu) { args[n++] = "-m"; args[n++] = (char *)mtu; }
         args[n] = NULL;
         char *const *v = args;
+        assert(freopen(err, "w", stderr));
         iip_dpdk_init(&n, &v);
         uint16_t port_mtu = 0;
         assert(!rte_eth_dev_get_mtu(0, &port_mtu) && port_mtu == expected);
         assert(nic_conf[0].rxmode.mtu == (expected > RTE_ETHER_MTU ? expected : 0));
         assert(iip_dpdk_mtu == expected && iip_tcp_mss == expected - 40U);
+        assert(!(nic_conf[0].rxmode.offloads & (RTE_ETH_RX_OFFLOAD_TCP_LRO | RTE_ETH_RX_OFFLOAD_SCATTER)));
+        assert(!nic_conf[0].rxmode.max_lro_pkt_size);
+        assert(rte_pktmbuf_data_room_size(pktmbuf_pool[rte_socket_id()]) >=
+               RTE_PKTMBUF_HEADROOM + expected + RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN);
         printf("mtu %s: port MTU %u, MSS %u\n", mtu ? mtu : "default", port_mtu, iip_tcp_mss);
-        fflush(stdout);
+        fflush(NULL);
         _exit(0);
     }
     int status;
     assert(waitpid(child, &status, 0) == child);
-    assert(!unlink(rx) && !unlink(tx) && !rmdir(dir));
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    char line[512];
+    unsigned told = 0;
+    assert((file = fopen(err, "r")));
+    while (fgets(line, sizeof(line), file)) {
+        told += !strcmp(line, "iip: port 0: RX ring 1024, TX ring 1024, 37888 mbufs of 65535 bytes, LRO off\n");
+        if (!WIFEXITED(status) || WEXITSTATUS(status) || !strncmp(line, "iip:", 4)) fputs(line, stderr);
+    }
+    assert(!fclose(file) && !unlink(err) && !unlink(rx) && !unlink(tx) && !rmdir(dir));
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0 && told == 1);
 }
 
 int main(int argc, char **argv)
