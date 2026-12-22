@@ -61,6 +61,11 @@ HOST_TOOLS = ("qemu", "squashfsTools", "utilLinux", "iproute2", "kmod")
 PROFILE_TOOLS = "profileTools"
 # The guest's latency-breakdown tracer tools (tests.traceTools), a root of latency-breakdown cases.
 TRACE_TOOLS = "traceTools"
+# evalsync's interpreter for the processes a launcher starts (tests.launchTools), a root of a launcher's cases.
+LAUNCH_TOOLS = "launchTools"
+# The connections a launcher's case tells it to serve, by benchmark (as an outside runner's cells have): the
+# benchmarks whose cells may have a launcher (tests/launch).
+LAUNCHER_CONNECTIONS = dict(masstree=256, memcached=256, h2o=256, spdk=16)
 GUEST_MEMORY_GIB = 32
 # The run's build types (the flake's buildTypes), the default first; profiling needs debug info.
 BUILD_TYPES = ("release", "relwithdebinfo")
@@ -206,7 +211,7 @@ def refused_text(case):
 
 def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repeats=1, open_loop_rps=None,
                repeats_at=None, diagnostic=None, everything=False, concurrencies=None, open_loop_connections=None,
-               points=None, timestamps=None, profile_points=None):
+               points=None, timestamps=None, profile_points=None, launcher=False):
     """The cases, each of the run's `diagnostic` (stacks.DIAGNOSTICS; a variant of a stack it does
     not apply to is refused); an owner count of `workers` a selected variant's stack neither serves
     nor must refuse (no_cases()) is refused, unless the selection is `everything` (--all), which
@@ -225,7 +230,9 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
     (measure.profile_points(): [{workload, point}]) every measured case runs them (Case.profile_point: them
     as "WORKLOAD:POINT[,...]"), a plugin that does not budget them (HostPlugin.profile_points), a measured
     case whose stack does not pin its owners (stacks.PINNED_OWNERS) and `flamegraphs` beside them are
-    refused."""
+    refused. With `launcher` every case's server is started by its launcher (tests/launch): a functional check
+    alone, refused beside `measure`, `flamegraphs` and a diagnostic, and for a variant or an owner count no
+    launcher starts (stock's, a refusal case's)."""
     rates, at = dict(open_loop_rps or {}), dict(repeats_at or {})
     require(measure or (repeats == 1 and not rates and not at and not concurrencies and open_loop_connections is None
                         and points is None and timestamps is None and not profile_points),
@@ -298,6 +305,15 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
                      open_loop_connections=open_loop_connections, measure_points=points,
                      client_timestamps=timestamps, profile_point=point) if case.measure
              else case for case in cases]
+    if launcher:
+        require(not measure and not flamegraphs and diagnostic is None,
+                "--launcher checks that a cell starts, serves and stops: not with --measure, --flamegraphs or "
+                "--diagnostic")
+        require(plugin.name in LAUNCHER_CONNECTIONS, f"--launcher: {plugin.name}'s cells have no launcher "
+                f"(tests/launch: {', '.join(LAUNCHER_CONNECTIONS)})")
+        others = [case.name for case in cases if case.kind != "serve" or case.variant.name != case.stack]
+        require(not others, f"--launcher: no launcher starts {', '.join(others)}")
+        cases = [replace(case, launcher=True) for case in cases]
     load_connection_check(plugin, cases)
     if timestamps == load.HARDWARE:
         missing = [case.name for case in cases if case.measure and load.TIMESTAMPS_ROOT not in plugin.case_roots(case)]
@@ -407,6 +423,12 @@ def root_requests(plugin, cases, kernel):
         if case.diagnostic == stacks.LATENCY_BREAKDOWN:
             requests[f"framework.{TRACE_TOOLS}"] = (("tests", TRACE_TOOLS), ())
             keys.append(f"framework.{TRACE_TOOLS}")
+        if case.launcher:
+            requests[f"framework.{LAUNCH_TOOLS}"] = (("tests", LAUNCH_TOOLS), ())
+            keys.append(f"framework.{LAUNCH_TOOLS}")
+            # launch.<app>.<stack> of the variant benchmarks.<app>.<stack>
+            requests[f"launcher.{case.variant.name}"] = (("launch", *case.variant.attribute[1:]), ())
+            keys.append(f"launcher.{case.variant.name}")
         roots = plugin.case_roots(case)
         require(roots[:1] == plugin.guest_roots[:1], f"{case.name}: the plugin's guest module root must come first")
         for name in roots:
@@ -531,7 +553,8 @@ def plan_json(plugin, kernel_version, workers, cases, entries, per_case, build_t
         build = check_build_record(case.name, entries[f"variant.{case.variant.name}"].get("build"), build_type)
         listed.append(dict(name=case.name, variant=case.variant.name, owners=case.owners, kind=case.kind, roots=roots,
                            build=build, diagnostic=case.diagnostic) | (dict(measure=True) if case.measure else {})
-                      | (dict(profile_point=case.profile_point) if case.profile_point else {}))
+                      | (dict(profile_point=case.profile_point) if case.profile_point else {})
+                      | (dict(launcher=True) if case.launcher else {}))
     one_build_type([case["build"] for case in listed], f"{plugin.name}: the planned cases")
     diagnostic = one_diagnostic([case["diagnostic"] for case in listed], f"{plugin.name}: the planned cases")
     plan = dict(benchmark=plugin.name, kernel=kernel_version, workers=list(workers), build_type=build_type,

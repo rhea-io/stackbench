@@ -45,6 +45,12 @@ let
   # control window helper, and offline 5-bucket joiner.
   traceTools = import ./trace { inherit pkgs; };
 
+  # evalsync's interpreter, a root of the cases whose server its launcher starts (run.py --launcher), for
+  # tests/guest/agent/evalsync_manager.py.
+  launchTools = pkgs.writeShellScriptBin "stackbench-evalsync-python" ''
+    exec ${evalsync.python}/bin/python -s "$@"
+  '';
+
   # Plugins: their guest roots and client tools as derivations. A plugin's
   # default.nix takes the inputs it names of { pkgs, evalsync, stack-executor,
   # benchmarks, benchmarks-trace, profileTools, traceTools, xylem } and may add
@@ -90,7 +96,7 @@ let
   upstream = import ./upstream { inherit pkgs libs; };
 in
 {
-  inherit defaultKernel hostTools bareTools selftest smoke profileTools traceTools provenance upstream launch;
+  inherit defaultKernel hostTools bareTools selftest smoke profileTools traceTools launchTools provenance upstream launch;
   benchmarks = plugins;
   kernels = lib.mapAttrs (_: kp: kp.kernel.version) kernelPackages;
   agent = guest.agent;

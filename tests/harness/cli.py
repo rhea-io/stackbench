@@ -81,6 +81,10 @@ def parser(root=ROOT):
                             "on every owner CPU over the window's first half (around the cycles record), then a perf "
                             "record samples them per symbol on every owner CPU; an interval not counted all of "
                             "the time, or an event the guest cannot count, fails the case")
+    group.add_argument("--launcher", action="store_true",
+                       help="start each case's server as its launcher's output says (launch.<benchmark>.<stack>, "
+                            "tests/launch) instead of from the plugin's server(): a quick check that the cell "
+                            "starts, answers the plugin's client phase and stops, nothing else")
     group.add_argument("--plan", action="store_true", help="print the plan and the time plan, run nothing")
     group.add_argument("--json", action="store_true", help="with --plan: the plan as JSON")
     group.add_argument("--pf", metavar="PF", help="the SR-IOV PF (interface name or PCI address) whose VFs the cases lease")
@@ -128,7 +132,7 @@ def matrix_args(args):
                               measure_points=args.measure_points,
                               measure_client_timestamps=args.measure_client_timestamps, profile_point=args.profile_point,
                               profile_counters=args.profile_counters,
-                              plan=args.plan, json=args.json,
+                              launcher=args.launcher, plan=args.plan, json=args.json,
                               pf=args.pf, site=args.site, state=args.matrix_state, out=args.matrix_out, timeout=args.matrix_timeout,
                               boot_timeout=args.matrix_boot_timeout, build_timeout=args.matrix_build_timeout,
                               image_timeout=args.matrix_image_timeout, build_cores=args.matrix_build_cores)
@@ -151,6 +155,7 @@ def main(argv=None, root=ROOT):
             with cancellation():
                 return boot.prepare(args, root)
         if args.benchmark and args.site:
+            require(not args.launcher, "--launcher runs in a guest, not on a --site")
             with cancellation():
                 return bare.prepare(matrix_args(args), root)
         if args.benchmark:

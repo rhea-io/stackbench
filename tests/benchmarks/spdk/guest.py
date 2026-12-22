@@ -909,6 +909,10 @@ class Spdk(GuestPlugin):
         ctx.spdk.update(argv=argv, env=env, cpus=ctx.cpus["target"])
         return Server(argv, env=env)
 
+    def launched(self, ctx, process):
+        ctx.spdk_rpc = Path(process["argv"][process["argv"].index("--rpc-socket") + 1])
+        ctx.spdk.update(argv=process["argv"], env=process["env"], cpus=process["cpus"], rpc=str(ctx.spdk_rpc))
+
     # -- client namespace ----------------------------------------------------
 
     def client_command(self, ctx, command, *argv):

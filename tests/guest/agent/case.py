@@ -49,6 +49,9 @@ profile point names it as "profile_point", there and in case.json, and its count
 instructions and cycles (--profile-counters) as "profile_counters"). A case of a
 diagnostic configures its stack as the diagnostic says (stacks.native.configure) and its
 case.json names it.
+A case of the launcher (case["launcher"], run.py --launcher) starts the server as the output of its
+bin/stackbench-launch says instead of step 3's configuration and daemon and the plugin's server(), ready()
+and stop() (launcher.py); the plugin's client phase and verdict stay as they are.
 """
 from contextlib import contextmanager
 import importlib.util
@@ -65,6 +68,7 @@ import traceback
 import bare_node
 import hwtstamp
 import latency_trace
+import launcher
 import observe
 import plugin as interface
 import process
@@ -424,6 +428,8 @@ class CaseRunner:
         self.unserved = []
         # The token of the counter snapshot asked for before the server was stopped.
         self.snapshot_token = None
+        # The server's launcher (launcher.py) in a case of it, None in every other.
+        self.launched = launcher.Launched(self) if self.case.get("launcher") else None
 
     # -- steps ---------------------------------------------------------------
 
@@ -672,7 +678,12 @@ class CaseRunner:
                     nstat=observe.nstat(self.system.call(run(list(observe.NSTAT)), "client-nstat",
                                                          observe.NSTAT_SECONDS), ()))
 
+    def serving(self, proc, log):
+        self.ctx.server = Running(proc, log)
+
     def start_server(self):
+        if self.launched is not None:
+            return self.launched.start()
         server = self.plugin.server(self.ctx)
         require(isinstance(server, interface.Server), "the plugin's server() must return a plugin.Server")
         require(server.cpus in ("target", "server"), f"the server's CPUs are the role target or server, not {server.cpus!r}")
@@ -684,7 +695,7 @@ class CaseRunner:
         if self.latency_trace is not None:
             env.update(self.latency_trace.env_vars())
         proc, log = self.system.start(argv, "server", env=env, cwd=server.cwd)
-        self.ctx.server = Running(proc, log)
+        self.serving(proc, log)
         self.record["server"] = dict(argv=argv, pid=proc.pid, cpus=self.ctx.cpus[server.cpus])
         return proc
 
@@ -725,7 +736,10 @@ class CaseRunner:
     def server_ready(self):
         """Whether the server serves: every owner listens on the plugin's ports, as
         far as the stack's status file tells (stacks.native.unserved), and the
-        plugin's own probe answers."""
+        plugin's own probe answers. A launcher's server is ready as its output says,
+        once start_server() returned."""
+        if self.launched is not None:
+            return True
         status = stack_native.server_status(self.ctx.native)
         self.unserved = stack_native.unserved(status, self.ctx.ports) if status is not None else []
         return not self.unserved and self.plugin.ready(self.ctx)
@@ -858,7 +872,8 @@ class CaseRunner:
                      | {key: self.case[key] for key in ("profile_point", "profile_counters") if self.case.get(key)})
         if self.ctx.native.get("status"):
             self.step("snapshot", self.counter_snapshot)
-        problems += self.step("stop", self.plugin.stop, self.ctx) or []
+        stop = self.plugin.stop if self.launched is None else self.launched.stop
+        problems += self.step("stop", stop, self.ctx) or []
         problems += self.server_status()
         if self.latency_trace is not None:
             summary, trace_problems = self.step("latency-trace", self.latency_trace.finish)
@@ -915,11 +930,12 @@ class CaseRunner:
     def execute(self):
         vfs = self.step("identify", self.identify)
         self.step("network", self.network, vfs)
-        native = self.step("platform", self.platform, vfs)
+        native = self.step("platform", self.platform if self.launched is None else self.launched.prepare, vfs)
         if self.diagnostic == stacks.LATENCY_BREAKDOWN:
             self.step("latency-trace-start", self.start_latency_trace, vfs, native)
         self.ctx = self.context(vfs, native)
-        self.step("before-daemon", self.plugin.before_daemon, self.ctx)
+        if self.launched is None:
+            self.step("before-daemon", self.plugin.before_daemon, self.ctx)
         self.step("daemon", self.start_daemon, native)
         self.ctx.daemon = self.daemon
         self.step("prepare", self.plugin.prepare, self.ctx)

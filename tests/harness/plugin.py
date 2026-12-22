@@ -38,7 +38,7 @@ RESERVED_FIELDS = ("name", "benchmark", "variant", "owners", "kind", "passed", "
                    "native_owners", "guest", "server_vf", "client_vf", "server_kernel_inet_sockets", "timeouts",
                    "refused", "served", "exit_status", "diagnostic", "profile_point", "problems", "guest_error",
                    "guest_cleanup",
-                   "guest_passed", "cleanup", "error", "traceback", "fetch_error", "fields")
+                   "guest_passed", "cleanup", "error", "traceback", "fetch_error", "fields", "launcher")
 # Framework scripts a plugin runs with its own interpreter (Context.framework_script):
 # the evalsync manager of one server launch (tests/guest/agent/evalsync_manager.py).
 EVALSYNC_MANAGER = "evalsync_manager.py"
@@ -125,7 +125,8 @@ class Case:
     `measure_points`, load.FIXED for the fixed-rate points alone, and `client_timestamps`, Xylem's
     (load.TIMESTAMPS, whose diagnostic the case is of). `profile_point` is the run's --profile-point
     ("WORKLOAD:POINT", None without one; harness/measure.py profile_point()). `diagnostic` is the run's diagnostic
-    (stacks.DIAGNOSTICS), None in a run without one."""
+    (stacks.DIAGNOSTICS), None in a run without one. `launcher`: its server is started by its launcher
+    (tests/launch), not by the plugin's server() (run.py --launcher)."""
     benchmark: str
     name: str
     variant: Variant
@@ -143,6 +144,7 @@ class Case:
     measure_points: str = None
     client_timestamps: str = None
     profile_point: str = None
+    launcher: bool = False
 
     @property
     def stack(self):
@@ -259,6 +261,10 @@ class GuestPlugin:
 
     def server(self, ctx):
         raise NotImplementedError
+
+    def launched(self, ctx, process):
+        """What the client phase needs to know of a server its launcher started instead of server() (run.py
+        --launcher): <process> is the application's entry of the launcher's output. Nothing by default."""
 
     def ready(self, ctx):
         """One bounded readiness probe from the client namespace."""

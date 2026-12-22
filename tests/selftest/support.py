@@ -158,6 +158,7 @@ def guest_root(root, server="enp0s3", client="enp0s4", driver="mlx5_core", macs=
         (device / "vendor").write_text("0x15b3\n")
         (device / "device").write_text(VF_DEVICE + "\n")
         (device / "net" / interface / "address").write_text(mac + "\n")
+        (device / "net" / interface / "mtu").write_text("1500\n")
         (root / "proc/sys/net/ipv6/conf" / interface).mkdir(parents=True)
     for directory in ("run/netns", "dev/infiniband", "dev/shm", "sys/module"):
         (root / directory).mkdir(parents=True, exist_ok=True)

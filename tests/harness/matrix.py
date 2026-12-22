@@ -85,6 +85,8 @@ def built_view(entries, paths, keys):
             view["roots"][name] = paths[key]
         elif group == "framework":
             view["framework"][name] = paths[key]
+        elif group == "launcher":
+            view["launcher"] = paths[key]
     return view
 
 
@@ -134,11 +136,14 @@ def guest_spec(plugin, case, built, timeouts, build, sources, profile_counters=N
                 | (dict(load=own) if own else {})
                 | (dict(profile_point=case.profile_point) if case.profile_point else {})
                 | (dict(profile_counters=profile_counters) if case.profile_point and profile_counters else {})
+                | (dict(launcher=dict(connections=planning.LAUNCHER_CONNECTIONS[plugin.name])) if case.launcher
+                   else {})
                 | (dict(ntcp_rev=sources["ntcp"]["rev"], ntcp_input=sources["ntcp"]["input"],
                          ntcp_mux=ntcp_mux(case, built, sources))
                    if case.stack == "ntcp" else {}),
                 paths=dict(variant=built["variant"], roots=built["roots"], passthru=built["passthru"],
-                           framework=built["framework"]),
+                           framework=built["framework"])
+                | (dict(launcher=built["launcher"]) if case.launcher else {}),
                 plugin=dict(module=f"{built['roots'][plugin.guest_roots[0]]}/{GUEST_MODULE}",
                             config=config, ports=list(plugin.ports)),
                 requirements=stacks.requirements(plugin.requirements),
@@ -175,7 +180,8 @@ def prepare(args, root):
                      points=measure.get("points"), timestamps=measure.get("client_timestamps")) if measure else {}
         cases = planning.make_cases(plugin, variants, workers, args.flamegraphs, measure is not None, **sweep,
                                     diagnostic=args.diagnostic, everything=args.all,
-                                    profile_points=measure.get("profile_points") if measure else None)
+                                    profile_points=measure.get("profile_points") if measure else None,
+                                    launcher=args.launcher)
         refused = planning.refused(plugin, variants, workers)
         no_case = [planning.no_case_text(variant, owners) for variant, owners in planning.no_cases(variants, workers)]
         if any(case.stack == "ix" for case in cases):
@@ -423,6 +429,8 @@ def merge_guest(record, guest, vfs, measure=False):
             guest["passed"] = False
         else:
             record[key] = value
+    if guest.get("launcher"):
+        record["launcher"] = guest["launcher"]
     if guest.get("error"):
         record["guest_error"] = guest["error"]
     record["guest_cleanup"] = guest.get("cleanup")
