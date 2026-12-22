@@ -130,8 +130,10 @@ static int wire_filter(uint8_t* frame, uint32_t len) {
     auto* th = reinterpret_cast<rte_tcp_hdr*>(reinterpret_cast<uint8_t*>(ip) + rte_ipv4_hdr_len(ip));
     const unsigned payload = rte_be_to_cpu_16(ip->total_length) - rte_ipv4_hdr_len(ip) - (th->data_off >> 4) * 4;
     if (th->dst_port != rte_cpu_to_be_16(port)) {
-        if (wire.close_window) {
-            th->rx_win = 0;
+        // A constant window: the sender counts no duplicate ACK whose window is
+        // not that of the last ACK for new data, and the server's reads move it.
+        if (!(th->tcp_flags & RTE_TCP_SYN_FLAG)) {
+            th->rx_win = wire.close_window ? 0 : rte_cpu_to_be_16(32768);
             th->cksum = 0;
             th->cksum = rte_ipv4_udptcp_cksum(ip, th);
         }
