@@ -323,6 +323,9 @@ private:
             uint16_t data_len;
             unsigned nr_transmits;
             clock_type::time_point tx_time;
+            // Sent again after another segment's timeout, which nr_transmits
+            // doesn't count
+            bool resent = false;
         };
         struct send {
             tcp_seq unacknowledged;
@@ -364,6 +367,12 @@ private:
             uint32_t limited_transfer = 0;
             uint32_t partial_ack = 0;
             tcp_seq recover;
+            // From a retransmission timeout until recover is acknowledged: the
+            // number of segments at the front of data sent again since, and
+            // the sequence number that follows them
+            bool timeout_recovery = false;
+            size_t resent = 0;
+            tcp_seq resend_next;
             bool window_probe = false;
             uint8_t zero_window_probing_out = 0;
         } _snd;
@@ -428,7 +437,9 @@ private:
         void input_handle_listen_state(tcp_hdr* th, packet p);
         void input_handle_syn_sent_state(tcp_hdr* th, packet p);
         void input_handle_other_state(tcp_hdr* th, packet p);
-        void output_one(bool data_retransmit = false);
+        // Retransmits the segment at index in the unacknowledged data, which
+        // starts offset bytes after the first unacknowledged one.
+        void output_one(bool data_retransmit = false, size_t index = 0, uint32_t offset = 0);
         future<> wait_for_data();
         future<> wait_input_shutdown();
         void abort_reader() noexcept;
@@ -464,9 +475,9 @@ private:
         bool should_send_ack(uint16_t seg_len);
         void clear_delayed_ack() noexcept;
         packet get_transmit_packet();
-        void retransmit_one() {
+        void retransmit_one(size_t index = 0, uint32_t offset = 0) {
             bool data_retransmit = true;
-            output_one(data_retransmit);
+            output_one(data_retransmit, index, offset);
         }
         void start_retransmit_timer() {
             auto now = clock_type::now();
@@ -493,6 +504,7 @@ private:
         void persist();
         void retransmit();
         void fast_retransmit();
+        void retransmit_after_timeout();
         void update_rto(clock_type::time_point tx_time);
         void update_cwnd(uint32_t acked_bytes);
         // Resets discard everything, including data the application has not read.
@@ -1064,7 +1076,7 @@ uint32_t tcp<InetTraits>::tcb::data_segment_acked(tcp_seq seg_ack) {
         auto acked_bytes = _snd.data.front().p.len();
         _snd.unacknowledged += acked_bytes;
         // Ignore retransmitted segments when setting the RTO
-        if (_snd.data.front().nr_transmits == 0) {
+        if (_snd.data.front().nr_transmits == 0 && !_snd.data.front().resent) {
             update_rto(_snd.data.front().tx_time);
         }
         update_cwnd(acked_bytes);
@@ -1072,6 +1084,9 @@ uint32_t tcp<InetTraits>::tcb::data_segment_acked(tcp_seq seg_ack) {
         _snd.current_queue_space -= _snd.data.front().data_len;
         signal_send_available();
         _snd.data.pop_front();
+        if (_snd.resent) {
+            _snd.resent--;
+        }
     }
     // Partial ACK of segment
     if (_snd.unacknowledged < seg_ack) {
@@ -1430,7 +1445,8 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                     exit_fast_recovery();
                     set_retransmit_timer();
                 }
-            } else if ((packets_out > 0) && !_snd.data.empty() && seg_len == 0 &&
+            } else if (!_snd.timeout_recovery &&
+                (packets_out > 0) && !_snd.data.empty() && seg_len == 0 &&
                 th->f_fin == 0 && th->f_syn == 0 &&
                 th->ack == _snd.unacknowledged &&
                 uint32_t(th->window << _snd.window_scale) == _snd.window) {
@@ -1441,6 +1457,9 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                 // The TCP sender SHOULD use the "fast retransmit" algorithm to detect
                 // and repair loss, based on incoming duplicate ACKs.
                 // Here, We follow RFC5681.
+                //
+                // After a timeout they are answers to segments sent again that
+                // the peer had, and retransmit_after_timeout() repairs the loss.
                 _snd.dupacks++;
                 uint32_t smss = _snd.mss;
                 // 3 duplicated ACKs trigger a fast retransmit
@@ -1474,6 +1493,7 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                 update_window();
                 do_output_data = true;
             }
+            retransmit_after_timeout();
         }
         // FIN_WAIT_1 STATE
         if (in_state(FIN_WAIT_1)) {
@@ -1638,12 +1658,12 @@ packet tcp<InetTraits>::tcb::get_transmit_packet() {
 }
 
 template <typename InetTraits>
-void tcp<InetTraits>::tcb::output_one(bool data_retransmit) {
+void tcp<InetTraits>::tcb::output_one(bool data_retransmit, size_t index, uint32_t offset) {
     if (in_state(CLOSED)) {
         return;
     }
 
-    packet p = data_retransmit ? _snd.data.front().p.share() : get_transmit_packet();
+    packet p = data_retransmit ? _snd.data[index].p.share() : get_transmit_packet();
     packet clone = p.share();  // early clone to prevent share() from calling packet::unuse_internal_data() on header.
     uint16_t len = p.len();
     bool syn_on = syn_needs_on();
@@ -1666,7 +1686,7 @@ void tcp<InetTraits>::tcb::output_one(bool data_retransmit) {
 
     tcp_seq seq;
     if (data_retransmit) {
-        seq = _snd.unacknowledged;
+        seq = _snd.unacknowledged + offset;
     } else {
         seq = syn_on ? _snd.initial : _snd.next;
         _snd.next += len;
@@ -2022,7 +2042,11 @@ void tcp<InetTraits>::tcb::retransmit() {
     // Update ssthresh only for the first retransmit
     uint32_t smss = _snd.mss;
     if (unacked_seg.nr_transmits == 0) {
-        _snd.ssthresh = std::max(flight_size() / 2, 2 * smss);
+        // Of the data lost at an earlier timeout only what was sent again
+        // since is in flight
+        bool resending = _snd.timeout_recovery && _snd.resend_next <= _snd.recover;
+        uint32_t in_flight = resending ? _snd.resend_next - _snd.unacknowledged : flight_size();
+        _snd.ssthresh = std::max(in_flight / 2, 2 * smss);
     }
     // RFC6582 Step 4
     _snd.recover = _snd.next - 1;
@@ -2039,6 +2063,10 @@ void tcp<InetTraits>::tcb::retransmit() {
         return;
     }
     retransmit_one();
+    // The ACKs that follow send the rest again
+    _snd.timeout_recovery = true;
+    _snd.resent = 1;
+    _snd.resend_next = _snd.unacknowledged + unacked_seg.p.len();
 
     output_update_rto();
 }
@@ -2049,6 +2077,37 @@ void tcp<InetTraits>::tcb::fast_retransmit() {
         auto& unacked_seg = _snd.data.front();
         unacked_seg.nr_transmits++;
         retransmit_one();
+        output();
+    }
+}
+
+template <typename InetTraits>
+void tcp<InetTraits>::tcb::retransmit_after_timeout() {
+    if (!_snd.timeout_recovery) {
+        return;
+    }
+    if (_snd.unacknowledged > _snd.recover) {
+        // All data outstanding at the timeout is acked
+        _snd.timeout_recovery = false;
+        _snd.resent = 0;
+        return;
+    }
+    // RFC5681 3.1: after the timeout's own segment, go on in slow start from
+    // the first segment not sent again yet, as ACKs open the congestion window
+    _snd.resend_next = std::max(_snd.resend_next, _snd.unacknowledged);
+    auto window = std::min(_snd.cwnd, _snd.window);
+    while (window > 0 && _snd.resent < _snd.data.size() && _snd.resend_next <= _snd.recover) {
+        auto& unacked_seg = _snd.data[_snd.resent];
+        uint32_t len = unacked_seg.p.len();
+        uint32_t in_flight = _snd.resend_next - _snd.unacknowledged;
+        // A TSO segment can exceed the window: it goes when nothing is in flight
+        if (in_flight > 0 && in_flight + len > window) {
+            break;
+        }
+        unacked_seg.resent = true;
+        retransmit_one(_snd.resent, in_flight);
+        _snd.resent++;
+        _snd.resend_next += len;
         output();
     }
 }

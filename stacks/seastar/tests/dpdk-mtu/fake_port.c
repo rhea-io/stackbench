@@ -29,6 +29,9 @@ static struct {
     uint8_t data[FAKE_MAX_FRAME];
 } loop[LOOP_SLOTS];
 static unsigned loop_head, loop_tail;
+static fake_port_filter tx_filter;
+static int tso;
+static uint8_t tso_frame[RTE_ETHER_HDR_LEN + UINT16_MAX]; /* one frame to segment */
 
 static struct rte_driver driver;
 static struct rte_device device = { .name = "fake_mtu0", .driver = &driver, .numa_node = SOCKET_ID_ANY };
@@ -53,6 +56,10 @@ static int fake_infos_get(struct rte_eth_dev* dev, struct rte_eth_dev_info* info
     info->max_mtu = FAKE_MAX_MTU;
     info->max_rx_pktlen = FAKE_MAX_FRAME;
     info->rx_offload_capa = RTE_ETH_RX_OFFLOAD_SCATTER;
+    if (tso) {
+        info->tx_offload_capa = RTE_ETH_TX_OFFLOAD_IPV4_CKSUM | RTE_ETH_TX_OFFLOAD_TCP_CKSUM |
+                                RTE_ETH_TX_OFFLOAD_UDP_CKSUM | RTE_ETH_TX_OFFLOAD_TCP_TSO;
+    }
     return 0;
 }
 
@@ -202,25 +209,80 @@ static void inspect(const uint8_t* frame, uint32_t len, uint16_t mbufs)
     }
 }
 
+/* Records the frame in the loop's free slot and loops it back unless the
+ * filter drops it. */
+static void loop_back(uint32_t len, uint16_t mbufs)
+{
+    uint8_t* data = loop[loop_tail % LOOP_SLOTS].data;
+    loop[loop_tail % LOOP_SLOTS].len = len;
+    inspect(data, len, mbufs);
+    if (tx_filter && tx_filter(data, len)) {
+        ++rec.filtered;
+    } else {
+        ++loop_tail;
+    }
+}
+
+static void copy_frame(const struct rte_mbuf* m, uint8_t* to)
+{
+    const uint32_t len = rte_pktmbuf_pkt_len(m);
+    const void* read = rte_pktmbuf_read(m, 0, len, to);
+    if (read != to) {
+        memcpy(to, read, len);
+    }
+}
+
+/* Cuts a TCP frame into segments of the mbuf's tso_segsz, or its whole payload
+ * without TSO, and fills in their checksums. */
+static void segment(const struct rte_mbuf* m)
+{
+    const uint32_t len = rte_pktmbuf_pkt_len(m);
+    copy_frame(m, tso_frame);
+    const struct rte_ipv4_hdr* ip = (const struct rte_ipv4_hdr*)(tso_frame + RTE_ETHER_HDR_LEN);
+    const uint32_t l4 = RTE_ETHER_HDR_LEN + rte_ipv4_hdr_len(ip);
+    const struct rte_tcp_hdr* th = (const struct rte_tcp_hdr*)(tso_frame + l4);
+    const uint32_t headers = l4 + (th->data_off >> 4) * 4;
+    const uint32_t most = m->ol_flags & RTE_MBUF_F_TX_TCP_SEG ? m->tso_segsz : len;
+    uint32_t off = headers;
+    do {
+        const uint32_t payload = RTE_MIN(most, len - off);
+        if (headers + payload > (uint32_t)eth->data->mtu + RTE_ETHER_HDR_LEN) {
+            ++rec.tx_over_mtu;
+        } else if (loop_tail - loop_head == LOOP_SLOTS) {
+            ++rec.loop_full;
+        } else {
+            uint8_t* data = loop[loop_tail % LOOP_SLOTS].data;
+            memcpy(data, tso_frame, headers);
+            memcpy(data + headers, tso_frame + off, payload);
+            struct rte_ipv4_hdr* sip = (struct rte_ipv4_hdr*)(data + RTE_ETHER_HDR_LEN);
+            struct rte_tcp_hdr* sth = (struct rte_tcp_hdr*)(data + l4);
+            sip->total_length = rte_cpu_to_be_16(headers - RTE_ETHER_HDR_LEN + payload);
+            sip->hdr_checksum = 0;
+            sip->hdr_checksum = rte_ipv4_cksum(sip);
+            sth->sent_seq = rte_cpu_to_be_32(rte_be_to_cpu_32(th->sent_seq) + off - headers);
+            sth->cksum = 0;
+            sth->cksum = rte_ipv4_udptcp_cksum(sip, sth);
+            loop_back(headers + payload, m->nb_segs);
+        }
+        off += payload;
+    } while (off < len);
+}
+
 static uint16_t fake_tx(void* queue, struct rte_mbuf** pkts, uint16_t n)
 {
     (void)queue;
     for (uint16_t i = 0; i < n; i++) {
         struct rte_mbuf* m = pkts[i];
         const uint32_t len = rte_pktmbuf_pkt_len(m);
-        if (len > (uint32_t)eth->data->mtu + RTE_ETHER_HDR_LEN) {
+        if (m->ol_flags & (RTE_MBUF_F_TX_TCP_SEG | RTE_MBUF_F_TX_TCP_CKSUM)) {
+            segment(m);
+        } else if (len > (uint32_t)eth->data->mtu + RTE_ETHER_HDR_LEN) {
             ++rec.tx_over_mtu;
         } else if (loop_tail - loop_head == LOOP_SLOTS) {
             ++rec.loop_full;
         } else {
-            uint8_t* data = loop[loop_tail % LOOP_SLOTS].data;
-            const void* read = rte_pktmbuf_read(m, 0, len, data);
-            if (read != data) {
-                memcpy(data, read, len);
-            }
-            loop[loop_tail % LOOP_SLOTS].len = len;
-            inspect(data, len, m->nb_segs);
-            ++loop_tail;
+            copy_frame(m, loop[loop_tail % LOOP_SLOTS].data);
+            loop_back(len, m->nb_segs);
         }
         rte_pktmbuf_free(m);
     }
@@ -303,4 +365,14 @@ int fake_port_create(const char* driver_name)
 const struct fake_port_record* fake_port_record(void)
 {
     return &rec;
+}
+
+void fake_port_enable_tso(void)
+{
+    tso = 1;
+}
+
+void fake_port_set_filter(fake_port_filter filter)
+{
+    tx_filter = filter;
 }

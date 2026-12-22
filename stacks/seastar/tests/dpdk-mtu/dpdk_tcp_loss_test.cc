@@ -1,0 +1,339 @@
+/*
+ * The native TCP sender's recovery from loss on fake_port.c (copy path, no NIC,
+ * no hugepages), whose filter loses frames:
+ *
+ *   fast   One connection loses 3 segments of a flight. The duplicate ACKs of
+ *          the others must repair it by fast retransmit, without a timeout.
+ *   burst  8 connections lose their whole flights, 1,240 segments in one
+ *          burst, so no duplicate ACK arrives and only the timeout is left.
+ *   holes  One connection loses the first and the last third of its flight and
+ *          every ACK of the middle one, which the peer keeps out of order.
+ *   again  One connection loses its flight and, 31 segments into sending it
+ *          again, a window of 32 more. The second timeout must halve that.
+ *
+ * After the first timeout the sender must resend the lost segments in slow
+ * start as ACKs arrive: everything arrives before another timeout, at least 1 s
+ * later, could pass, and nothing the peer lacks is sent twice.
+ *
+ *   dpdk_tcp_loss_test [--port-tso] <seastar native options>
+ *
+ * With --port-tso the port segments, as mlx5 does: an unacknowledged segment is
+ * then up to 64 KiB, larger than the congestion window after a timeout, and is
+ * lost and acknowledged in parts.
+ */
+#include <dlfcn.h>
+#include <netinet/in.h>
+
+#include <chrono>
+#include <cstdio>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <fmt/format.h>
+#include <rte_ether.h>
+#include <rte_ip.h>
+#include <rte_tcp.h>
+#include <seastar/core/app-template.hh>
+#include <seastar/core/loop.hh>
+#include <seastar/core/seastar.hh>
+#include <seastar/core/sleep.hh>
+#include <seastar/core/thread.hh>
+#include <seastar/net/api.hh>
+#include <seastar/net/inet_address.hh>
+
+#include "fake_port.h"
+
+using namespace seastar;
+using namespace std::chrono_literals;
+using steady = std::chrono::steady_clock;
+
+// EAL gets Seastar's arguments and those of a run without NIC and hugepages;
+// then the fake port becomes port 0.
+extern "C" int rte_eal_init(int argc, char** argv) {
+    auto real = reinterpret_cast<int (*)(int, char**)>(dlsym(RTLD_NEXT, "rte_eal_init"));
+    if (!real) {
+        std::fprintf(stderr, "rte_eal_init: %s\n", dlerror());
+        return -1;
+    }
+    static std::string extra[] = {"--no-huge", "-m", "256", "--no-pci", "--no-shconf", "--no-telemetry"};
+    std::vector<char*> args(argv, argv + argc);
+    for (auto& a : extra) {
+        args.push_back(a.data());
+    }
+    int ret = real(int(args.size()), args.data());
+    if (ret >= 0 && fake_port_create("net_fake_mtu") != 0) {
+        std::fprintf(stderr, "the fake port is not port 0\n");
+        return -1;
+    }
+    return ret;
+}
+
+// Every check prints; the run fails at its end if any failed.
+static unsigned failures = 0;
+
+static void expect_range(const char* what, int64_t got, int64_t lo, int64_t hi) {
+    if (got < lo || got > hi) {
+        fmt::print("FAIL: {}: got {}, want {}..{}\n", what, got, lo, hi);
+        ++failures;
+        return;
+    }
+    fmt::print("ok: {} = {} (in {}..{})\n", what, got, lo, hi);
+}
+
+constexpr uint16_t port = 5001;
+constexpr unsigned mss = 1460;    // MTU 1500; native TCP sends no timestamps
+constexpr unsigned flight = 155;  // segments a connection loses or keeps
+constexpr int64_t flight_bytes = int64_t(flight) * mss;
+
+// The segments sent to the server, as the filter sees them.
+static struct {
+    // Loses the server's segment <index> of the armed flight.
+    bool (*lose)(unsigned index) = nullptr;
+    bool lose_acks = false;
+    unsigned index = 0;    // data segments since the flight was armed
+    int64_t flight = 0;    // their bytes
+    int64_t lost = 0;      // and those lost
+    int64_t sent = 0;      // bytes since the wire was repaired
+    steady::time_point first_sent;
+    uint32_t acked = 0;    // the server's highest ACK, for one connection
+    int64_t in_flight = 0; // the most bytes sent beyond it since the repair
+} wire;
+
+static int wire_filter(uint8_t* frame, uint32_t len) {
+    auto* eh = reinterpret_cast<const rte_ether_hdr*>(frame);
+    auto* ip = reinterpret_cast<const rte_ipv4_hdr*>(eh + 1);
+    if (len < sizeof(*eh) + sizeof(*ip) || eh->ether_type != rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)
+            || ip->next_proto_id != IPPROTO_TCP) {
+        return 0;
+    }
+    auto* th = reinterpret_cast<const rte_tcp_hdr*>(reinterpret_cast<const uint8_t*>(ip) + rte_ipv4_hdr_len(ip));
+    const unsigned payload = rte_be_to_cpu_16(ip->total_length) - rte_ipv4_hdr_len(ip) - (th->data_off >> 4) * 4;
+    if (th->dst_port != rte_cpu_to_be_16(port)) {
+        if (!wire.lose_acks) {
+            wire.acked = rte_be_to_cpu_32(th->recv_ack);
+        }
+        return wire.lose_acks;
+    }
+    if (!payload) {
+        return 0;
+    }
+    if (wire.lose) {
+        const bool lose = wire.lose(wire.index++);
+        wire.flight += payload;
+        wire.lost += lose ? payload : 0;
+        return lose;
+    }
+    if (!wire.sent) {
+        wire.first_sent = steady::now();
+    }
+    wire.sent += payload;
+    wire.in_flight = std::max<int64_t>(wire.in_flight,
+                                       int32_t(rte_be_to_cpu_32(th->sent_seq) + payload - wire.acked));
+    return 0;
+}
+
+static void lose_flight(bool (*lose)(unsigned), bool lose_acks) {
+    wire = {};
+    wire.lose = lose;
+    wire.lose_acks = lose_acks;
+}
+
+
+template <typename Condition>
+static bool wait_until(steady::duration limit, Condition condition) {
+    const auto deadline = steady::now() + limit;
+    while (!condition()) {
+        if (steady::now() > deadline) {
+            return false;
+        }
+        sleep(1ms).get();
+    }
+    return true;
+}
+
+// The flight leaves at once, well before the first timeout (1 s); then the wire
+// loses nothing more.
+static void repair_after(int64_t bytes) {
+    if (!wait_until(500ms, [bytes] { return wire.flight == bytes; })) {
+        throw std::runtime_error(fmt::format("{} bytes sent in 500 ms, want {}", wire.flight, bytes));
+    }
+    sleep(50ms).get();
+    wire.lose = nullptr;
+    wire.lose_acks = false;
+}
+
+// A client that writes a known stream and a server that reads and checks it.
+// Never destroyed: a failed run ends with its reads and writes pending.
+struct stream {
+    connected_socket client;
+    connected_socket server;
+    output_stream<char> out;
+    input_stream<char> in;
+    int64_t written = 0;
+    int64_t received = 0;
+
+    stream(connected_socket c, connected_socket s)
+        : client(std::move(c)), server(std::move(s)), out(client.output(1)), in(server.input()) {
+        (void)repeat([this] {
+            return in.read().then([this] (temporary_buffer<char> buf) {
+                for (size_t i = 0; i < buf.size(); i++) {
+                    if (buf[i] != char((received + i) % 251)) {
+                        fmt::print("FAIL: received byte {} differs\n", received + i);
+                        std::_Exit(1);
+                    }
+                }
+                received += buf.size();
+                return stop_iteration(buf.empty());
+            });
+        });
+    }
+
+    void write(int64_t bytes) {
+        temporary_buffer<char> data(bytes);
+        for (int64_t i = 0; i < bytes; i++) {
+            data.get_write()[i] = char((written + i) % 251);
+        }
+        written += bytes;
+        out.write(std::move(data)).get();
+        out.flush().get();
+    }
+
+    bool done() const { return received == written; }
+};
+
+// Opens the congestion window past a flight, by a segment per ACK (with
+// --port-tso an ACK covers a whole poll's segments), and waits out the last
+// delayed ACK (200 ms).
+static void open_window(stream& s) {
+    for (unsigned i = 0; i < 40; i++) {
+        s.write(flight_bytes);
+        if (!wait_until(5s, [&s] { return s.done(); })) {
+            throw std::runtime_error("a connection did not receive on a wire without loss");
+        }
+    }
+    sleep(300ms).get();
+}
+
+static void expect_recovered(const std::vector<stream*>& streams) {
+    int64_t missing = 0;
+    const bool done = wait_until(12s, [&] {
+        missing = 0;
+        for (auto* s : streams) {
+            missing += s->written - s->received;
+        }
+        return missing == 0;
+    });
+    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(steady::now() - wire.first_sent);
+    fmt::print("{} bytes lost, {} sent since, {} missing {} ms after the first timeout\n",
+               wire.lost, wire.sent, missing, took.count());
+    expect_range("bytes missing", missing, 0, 0);
+    if (done) {
+        expect_range("milliseconds from the first timeout to the last byte", took.count(), 0, 900);
+        // Nothing twice; what the peer has out of order can go again.
+        expect_range("bytes sent after the loss", wire.sent, wire.lost, wire.flight);
+    }
+}
+
+int main(int argc, char** argv) {
+    app_template app;
+    app.add_options()("port-tso", "the port segments TCP");
+    bool tso = false;
+    for (int i = 1; i < argc; i++) {
+        tso = tso || std::string(argv[i]) == "--port-tso";
+    }
+    if (tso) {
+        fake_port_enable_tso();
+    }
+    return app.run(argc, argv, [tso] {
+        return seastar::async([tso] {
+            const auto& rec = *fake_port_record();
+            const socket_address address(ipv4_addr("10.0.0.1", port));
+            listen_options lo;
+            lo.reuse_address = true;
+            auto server = seastar::listen(address, lo);
+            fake_port_set_filter(wire_filter);
+
+            auto connect = [&] {
+                auto accepted = server.accept();
+                auto client = seastar::connect(address).get();
+                auto* s = new stream(std::move(client), std::move(accepted.get().connection));
+                open_window(*s);
+                return s;
+            };
+
+            fmt::print("fast: segments 10, 40 and 41 lost\n");
+            auto* one = connect();
+            lose_flight([] (unsigned i) { return i == 10 || i == 40 || i == 41; }, false);
+            const auto start = steady::now();
+            one->write(flight_bytes);
+            wait_until(5s, [one] { return one->done(); });
+            expect_range("milliseconds to the last byte",
+                         std::chrono::duration_cast<std::chrono::milliseconds>(steady::now() - start).count(), 0, 900);
+            // The whole of an unacknowledged segment goes again, which the port
+            // had cut to several with --port-tso.
+            expect_range("bytes sent", wire.flight, flight_bytes + wire.lost, 2 * flight_bytes);
+            sleep(300ms).get();
+
+            std::vector<stream*> streams;
+            for (unsigned i = 0; i < 8; i++) {
+                streams.push_back(connect());
+            }
+
+            fmt::print("burst: {} connections lose {} segments each\n", streams.size(), flight);
+            lose_flight([] (unsigned) { return true; }, false);
+            for (auto* s : streams) {
+                s->write(flight_bytes);
+            }
+            repair_after(streams.size() * flight_bytes);
+            expect_recovered(streams);
+
+            if (!failures) {
+                fmt::print("holes: segments 0..49 and 100..154 lost, 50..99 received, their ACKs lost\n");
+                auto* s = connect();
+                lose_flight([] (unsigned i) { return i < 50 || i >= 100; }, true);
+                s->write(flight_bytes);
+                repair_after(flight_bytes);
+                expect_recovered({s});
+                // The connection goes on without another timeout.
+                wire = {};
+                s->write(2 * flight_bytes);
+                const auto start = steady::now();
+                wait_until(5s, [s] { return s->done(); });
+                expect_range("bytes missing after the next write", s->written - s->received, 0, 0);
+                expect_range("milliseconds it took",
+                             std::chrono::duration_cast<std::chrono::milliseconds>(steady::now() - start).count(), 0, 900);
+                expect_range("bytes it sent", wire.sent, 2 * flight_bytes, 2 * flight_bytes);
+            }
+
+            if (!failures) {
+                fmt::print("again: a flight and, sending it again, all from segment 31 lost\n");
+                auto* s = connect();
+                lose_flight([] (unsigned) { return true; }, false);
+                s->write(flight_bytes);
+                repair_after(flight_bytes);
+                lose_flight([] (unsigned i) { return i >= 31; }, false);
+                if (!wait_until(2s, [] { return wire.lost > 0; })) {
+                    throw std::runtime_error(fmt::format("{} bytes sent again in 2 s", wire.flight));
+                }
+                sleep(50ms).get();
+                fmt::print("{} bytes sent again, {} of them lost\n", wire.flight, wire.lost);
+                wire.lose = nullptr;
+                wait_until(5s, [s] { return s->done(); });
+                const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(steady::now() - wire.first_sent);
+                expect_range("bytes missing", s->written - s->received, 0, 0);
+                expect_range("milliseconds from the second timeout to the last byte", took.count(), 0, 900);
+                // Slow start ends at half of the window lost, and a segment per
+                // round trip follows; a TSO segment goes whole.
+                expect_range("most bytes in flight after it", wire.in_flight, mss, tso ? 65535 : 24 * mss);
+            }
+
+            expect_range("loopback overflows", rec.loop_full, 0, 0);
+            expect_range("RX frames without mbufs", rec.rx_no_mbuf, 0, 0);
+            fmt::print("{}\n", failures ? "FAIL: loss recovery" : "PASS: lost flights are resent in slow start after one timeout");
+            std::fflush(stdout);
+            std::_Exit(failures != 0);
+        });
+    });
+}

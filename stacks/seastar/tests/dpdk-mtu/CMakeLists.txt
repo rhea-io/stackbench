@@ -31,4 +31,10 @@ target_compile_options(dpdk_tcp_buffers_test PRIVATE -Wall -Wextra -Werror)
 # rte_eal_init is interposed for libseastar.
 set_target_properties(dpdk_tcp_buffers_test PROPERTIES ENABLE_EXPORTS ON)
 target_link_libraries(dpdk_tcp_buffers_test PRIVATE fake_port Seastar::seastar PkgConfig::DPDK ${CMAKE_DL_LIBS})
-install(TARGETS dpdk_mtu_test dpdk_rx_memory_test dpdk_tcp_buffers_test)
+
+add_executable(dpdk_tcp_loss_test dpdk_tcp_loss_test.cc)
+target_compile_options(dpdk_tcp_loss_test PRIVATE -Wall -Wextra -Werror)
+# rte_eal_init is interposed for libseastar.
+set_target_properties(dpdk_tcp_loss_test PROPERTIES ENABLE_EXPORTS ON)
+target_link_libraries(dpdk_tcp_loss_test PRIVATE fake_port Seastar::seastar PkgConfig::DPDK ${CMAKE_DL_LIBS})
+install(TARGETS dpdk_mtu_test dpdk_rx_memory_test dpdk_tcp_buffers_test dpdk_tcp_loss_test)
