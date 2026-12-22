@@ -1,0 +1,23 @@
+{
+ "stack": "demikernel",
+ "vendored": [
+  "stacks/demikernel/"
+ ],
+ "rows": [
+  {
+   "setting": "patch: a read announces the window it reopens",
+   "category": "S",
+   "our": {
+    "manual": "patched (aa5a72fd, 9faf92b4)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "later commits against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream demikernel/demikernel eff97baf (1.5 prerelease): ControlBlock::poll_recv() only takes the data; the peer hears of the space with the next segment sent for another reason, at the latest the ACK delayed by 5 ms if one is due, else in answer to its window probe"
+  }
+ ]
+}

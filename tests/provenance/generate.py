@@ -37,7 +37,8 @@ from pathlib import Path
 
 PROVENANCE = "tests/provenance"
 UPSTREAM = f"{PROVENANCE}/upstream"
-STACKS = ("gvisor", "seastar", "mtcp", "ix", "iip", "ntcp", "linux", "caladan", "tas", "vpp")
+STACKS = ("gvisor", "seastar", "mtcp", "ix", "iip", "ntcp", "linux", "caladan", "tas", "vpp",
+          "demikernel")
 CATEGORIES = ("S", "H", "R", "arguable")
 UNREAD = "unread"
 NO_OBSERVATION = "no runtime observation"

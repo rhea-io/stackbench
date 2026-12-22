@@ -1342,5 +1342,20 @@
     }
    ]
   }
+ },
+ "demikernel": {
+  "patch: a read announces the window it reopens": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "9faf92b4: RFC 9293 3.8.6.2.2: the receiver moves the window's edge once it gains an MSS or half of the buffer over the window it advertised. A burst's last ACK leaves the peer less than two segments, it sends one and holds the next back, and a lone segment is acknowledged only after 5 ms, although the application has read everything: SPDK's writes on xl170 nodes had a p50 of 5.2 to 5.3 ms at a quarter and at half of the peak. A peer with less than one MSS left of the window it was last told now hears of it once half of the buffer is open (tcp/tests/window.rs). aa5a72fd compared with the window before the read and stayed silent here.",
+   "cites": [
+    {
+     "file": "stacks/demikernel/src/rust/inetstack/protocols/tcp/established/ctrlblk.rs",
+     "regex": "^        if advertised_edge >= receive_next \\+ SeqNumber::from\\(self\\.window_update_threshold\\) \\{$"
+    }
+   ]
+  }
  }
 }
