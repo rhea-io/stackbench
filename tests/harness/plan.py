@@ -63,9 +63,11 @@ PROFILE_TOOLS = "profileTools"
 TRACE_TOOLS = "traceTools"
 # evalsync's interpreter for the processes a launcher starts (tests.launchTools), a root of a launcher's cases.
 LAUNCH_TOOLS = "launchTools"
-# The connections a launcher's case tells it to serve, by benchmark (as an outside runner's cells have): the
-# benchmarks whose cells may have a launcher (tests/launch).
-LAUNCHER_CONNECTIONS = dict(masstree=256, memcached=256, h2o=256, spdk=16)
+# What a launcher's case tells it, by benchmark: the connections to serve, as an outside runner's cells have, and
+# its application's settings beside the threads. These are the benchmarks whose cells may have a launcher
+# (tests/launch). SPDK's gate reads back what it wrote, so its device must hold data.
+LAUNCHERS = dict(masstree=dict(connections=256, app={}), memcached=dict(connections=256, app={}),
+                 h2o=dict(connections=256, app={}), spdk=dict(connections=16, app=dict(bdev="malloc")))
 GUEST_MEMORY_GIB = 32
 # The run's build types (the flake's buildTypes), the default first; profiling needs debug info.
 BUILD_TYPES = ("release", "relwithdebinfo")
@@ -309,8 +311,8 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
         require(not measure and not flamegraphs and diagnostic is None,
                 "--launcher checks that a cell starts, serves and stops: not with --measure, --flamegraphs or "
                 "--diagnostic")
-        require(plugin.name in LAUNCHER_CONNECTIONS, f"--launcher: {plugin.name}'s cells have no launcher "
-                f"(tests/launch: {', '.join(LAUNCHER_CONNECTIONS)})")
+        require(plugin.name in LAUNCHERS, f"--launcher: {plugin.name}'s cells have no launcher "
+                f"(tests/launch: {', '.join(LAUNCHERS)})")
         others = [case.name for case in cases if case.kind != "serve" or case.variant.name != case.stack]
         require(not others, f"--launcher: no launcher starts {', '.join(others)}")
         cases = [replace(case, launcher=True) for case in cases]

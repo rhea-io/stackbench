@@ -128,7 +128,8 @@ class Launched:
         return dict(dir=str(self.directory), address=net["server"], prefix=net["prefix"], peers=[net["client"]],
                     port=self.runner.spec["plugin"]["ports"][0], connections=case["launcher"]["connections"],
                     mtu=int(mtu), cpus=cpus,
-                    nic={key: server[key] for key in ("interface", "pci", "driver")}, app=dict(threads=case["owners"]),
+                    nic={key: server[key] for key in ("interface", "pci", "driver")},
+                    app=dict(threads=case["owners"], **case["launcher"]["app"]),
                     stack=dict(modules=modules) if modules else {})
 
     def prepare(self, vfs):

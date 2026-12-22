@@ -136,8 +136,7 @@ def guest_spec(plugin, case, built, timeouts, build, sources, profile_counters=N
                 | (dict(load=own) if own else {})
                 | (dict(profile_point=case.profile_point) if case.profile_point else {})
                 | (dict(profile_counters=profile_counters) if case.profile_point and profile_counters else {})
-                | (dict(launcher=dict(connections=planning.LAUNCHER_CONNECTIONS[plugin.name])) if case.launcher
-                   else {})
+                | (dict(launcher=planning.LAUNCHERS[plugin.name]) if case.launcher else {})
                 | (dict(ntcp_rev=sources["ntcp"]["rev"], ntcp_input=sources["ntcp"]["input"],
                          ntcp_mux=ntcp_mux(case, built, sources))
                    if case.stack == "ntcp" else {}),

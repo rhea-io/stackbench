@@ -728,6 +728,39 @@ class MatrixTest(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "unknown benchmark 'nope'"):
             self.prepare(benchmark="nope", plan=True)
 
+    def test_a_run_from_the_launchers(self):
+        launchers = mock.patch.dict(planning.LAUNCHERS, fake=dict(connections=64, app=dict(x=1)))
+        with launchers:
+            # the launcher's program is not in the fake store: the case fails there, before any process starts
+            self.assertEqual(self.prepare(all=False, backend=["linux"], workers="2", launcher=True), 1)
+        self.assertIn("buildTypes.release.launch", self.nix.evaluated)
+        plan, record = self.out("plan.json"), self.out("cases", "linux-2", "case.json")
+        listed, = plan["cases"]
+        self.assertIs(listed["launcher"], True)
+        for root in ("launcher.linux", "framework.launchTools"):
+            self.assertIn(store(f"{root}.drv", "d"), listed["roots"])
+        spec, = self.boundary.specs
+        self.assertEqual((spec["case"]["launcher"], spec["paths"]["launcher"], spec["paths"]["framework"]),
+                         (dict(connections=64, app=dict(x=1)), store("launcher.linux"),
+                          dict(launchTools=store("framework.launchTools"))))
+        self.assertIn(f"{store('launcher.linux')}/bin/stackbench-launch", record["guest_error"])
+        self.assertEqual((record["launcher"]["input"]["app"], record["launcher"]["processes"]),
+                         (dict(threads=2, x=1), []))
+        self.assertTrue(record["cleanup"]["passed"])
+
+    def test_a_run_from_the_launchers_is_a_functional_check_of_cells_that_have_one(self):
+        def refused(message, **changes):
+            with self.assertRaisesRegex(Failure, message):
+                self.prepare(plan=True, launcher=True, **(dict(all=False, backend=["linux"]) | changes))
+        refused("--launcher: fake's cells have no launcher")
+        with mock.patch.dict(planning.LAUNCHERS, fake=dict(connections=64, app={})):
+            refused("no launcher starts stock$", backend=["stock,linux"])
+            refused("no launcher starts fstack-2$", backend=["fstack"])
+            refused("not with --measure, --flamegraphs or --diagnostic", flamegraphs=True)
+        # a run without it plans none of it
+        self.assertEqual(self.prepare(plan=True, json=True, out=None), 0)
+        self.assertNotIn("launch", self.stdout)
+
     def test_budgets_that_cannot_fit_are_refused(self):
         with self.assertRaisesRegex(Failure, "the matrix needs \\d+ s, --timeout gives 600 s"):
             self.prepare(timeout=600)

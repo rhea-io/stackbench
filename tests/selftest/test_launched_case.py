@@ -75,7 +75,7 @@ class LaunchedCaseTest(CaseTestBase):
         self.script(self.tmp / "tools/bin/stackbench-evalsync-python", f"TMP = {str(self.root / 'tmp')!r}\n{MANAGER}")
         spec = case_spec(stack, owners, paths=dict(framework=dict(launchTools=str(self.tmp / "tools"))
                                                       | (dict(caladanModules=caladan) if caladan else {})))
-        spec["case"]["launcher"] = dict(connections=256)
+        spec["case"]["launcher"] = dict(connections=256, app=dict(bdev="malloc"))
         spec["paths"]["launcher"] = str(self.tmp / "package")
         self.hugepages(stack)
         self.plugin = plugin or LaunchedPlugin()
@@ -97,7 +97,7 @@ class LaunchedCaseTest(CaseTestBase):
         self.assertEqual(found["input"], dict(
             dir=str(self.tmp / "work/launcher"), address="127.0.0.1", prefix=24, peers=["127.0.0.1"], port=7007,
             connections=256, mtu=1500, cpus=list(range(9)), nic=dict(interface="enp0s3", pci="0000:00:03.0",
-                                                             driver="mlx5_core"), app=dict(threads=2), stack={}))
+                                                             driver="mlx5_core"), app=dict(threads=2, bdev="malloc"), stack={}))
         self.assertEqual(found["output"]["processes"][0]["name"], "app")
         app, = found["processes"]
         self.assertEqual((app["name"], app["stop"], app["exit_status"], app["cpus"]), ("app", "SIGTERM", 0, [0]))
