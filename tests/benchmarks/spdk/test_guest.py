@@ -895,6 +895,18 @@ class WindowsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             guest_module.socket_buffers("", "linux", ix)
 
+    def test_ix_buffers_are_its_launchers_configurations_where_that_starts_it(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            (Path(scratch) / "ix.cfg").write_text("recv_buffer=33555200\nsend_buffer=33554432\nmtu=9000\n")
+            for stack, extras in (("ix", ["--socket-mux-extras", f"--config {scratch}/ix.cfg"]), ("linux", [])):
+                with self.subTest(stack=stack):
+                    ctx = SimpleNamespace(case=dict(stack=stack), spdk={},
+                                          native=stack_native.Native(stack=stack, owners=1).to_json())
+                    GUEST.launched(ctx, dict(argv=["nvmf_tgt_userspace", "--rpc-socket", f"{scratch}/rpc.sock", *extras],
+                                             env={}, cpus=[0]))
+                    record = guest_module.socket_buffers("", stack, ctx.native["ix"])
+                    self.assertEqual(record.get("effective", {}).get("receive_window"), 33555200 if extras else None)
+
     def test_a_refusal_is_judged_against_a_fixed_receive_buffer(self):
         judge = self.judge_buffers
         # recorded with what sets the buffer, no problem

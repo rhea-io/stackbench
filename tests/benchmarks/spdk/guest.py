@@ -871,6 +871,11 @@ class Spdk(GuestPlugin):
     def launched(self, ctx, process):
         ctx.spdk_rpc = Path(process["argv"][process["argv"].index("--rpc-socket") + 1])
         ctx.spdk.update(argv=process["argv"], env=process["env"], cpus=process["cpus"], rpc=str(ctx.spdk_rpc))
+        if ctx.case["stack"] == "ix":
+            # the buffers its connections run with, which record_socket_buffers() needs: the launcher's ix.cfg
+            extras = process["argv"][process["argv"].index("--socket-mux-extras") + 1].split()
+            config = stack_native.parse_ix_cfg(Path(extras[extras.index("--config") + 1]).read_text())
+            ctx.native["ix"] = dict(config=config, tcp=stack_native.ix_tcp(config))
 
     # -- client namespace ----------------------------------------------------
 
