@@ -53,11 +53,18 @@ class App:
     binds = True
     # Its settings in the input's "app" with their defaults, beside launch.APP_SETTINGS.
     settings = {}
+    # Globs of what it leaves outside "dir" itself, on any stack.
+    leftovers = ()
 
     def command(self, variant, given, owners, native_args, cores):
         """The argument vector of the variant <variant> for the input <given> with <owners> owners, each bound to its
         CPU of <cores> unless that is empty; the stack's <native_args> passed on. Its files go under given["dir"]."""
         raise NotImplementedError
+
+    def ready(self, stack):
+        """How to see that it is ready, <stack> being how the stack says so (Stack.ready()): the same, for an
+        application whose evalsync worker measures from then on."""
+        return stack
 
 
 class Stack:

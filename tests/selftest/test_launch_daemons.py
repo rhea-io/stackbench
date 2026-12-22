@@ -17,7 +17,8 @@ MTD = [f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117"]
 MTU = {"/sys/class/net/eno1/mtu": "1500"}
 
 
-class CaladanTest(test_launch.Host):
+class CaladanHost(test_launch.Host):
+    """The node with what Caladan's launcher reads of it and a make of its own."""
     LEFTOVERS = ["/dev/ksched", "/run/iokernel.sock", "/dev/hugepages/rtemap_*", "/var/run/dpdk/rte"]
     CONFIG = ("host_addr 10.10.1.2\nhost_netmask 255.255.255.0\nhost_gateway 10.10.1.3\nruntime_kthreads 1\n"
               "runtime_guaranteed_kthreads 1\nruntime_spinning_kthreads 1\nruntime_priority lc\nlog_level 5\n")
@@ -51,6 +52,8 @@ class CaladanTest(test_launch.Host):
         path.write_text(f"#!/bin/sh\n{script}\n")
         path.chmod(0o755)
 
+
+class CaladanTest(CaladanHost):
     def test_directpath(self):
         ksched, config = self.dir / "ksched", self.dir / "runtime.config"
         device = "rm -f /dev/ksched && mknod -m 600 /dev/ksched c 280 0"

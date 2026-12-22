@@ -139,9 +139,11 @@ def launch(cell, text, root=Path("/")):
     argv = app.command(cell["variant"], given, len(cpus), configured.args, cpus if stack.app_pins else ())
     if stack.writes_here:
         argv = in_directory(given["dir"], argv)
-    return stack.host(given, configured) | dict(processes=[
+    host = stack.host(given, configured)
+    leftovers = [*host.get("leftovers", ()), *app.leftovers]
+    return host | (dict(leftovers=leftovers) if leftovers else {}) | dict(processes=[
         *stack.before(given, configured),
-        process(app.name, argv, configured.env, cpus, stack.ready(given, configured), app.stop)])
+        process(app.name, argv, configured.env, cpus, app.ready(stack.ready(given, configured)), app.stop)])
 
 
 def main(cell):

@@ -12,6 +12,7 @@ let
     masstree = [ "linux" "ntcp" "caladan" "tas" "gvisor" "iip" "ix" "demikernel" "fstack" ];
     memcached = [ "linux" ];
     h2o = [ "linux" ];
+    spdk = [ "linux" "ntcp" "caladan" ];
   };
 
   source = lib.fileset.toSource {
@@ -25,6 +26,7 @@ let
       ../benchmarks/memcached/memcached_server.py
       ../benchmarks/h2o/h2o_server.py
       ../benchmarks/h2o/h2o_documents.py
+      ../benchmarks/spdk/spdk_server.py
     ];
   };
   library = pkgs.runCommand "stackbench-launch-library" { } ''
@@ -63,8 +65,9 @@ let
     in
     package // {
       # The cell started as the launcher's output says, on loopback: `nix build
-      # .#launch.masstree.linux.tests.loopback`. The kernel's stack alone serves there.
-      tests = lib.optionalAttrs (stack == "linux") {
+      # .#launch.masstree.linux.tests.loopback`. The kernel's stack alone serves there. None for spdk: it needs EAL,
+      # which the build sandbox does not run (tests/benchmarks/spdk/default.nix).
+      tests = lib.optionalAttrs (stack == "linux" && app != "spdk") {
         loopback = pkgs.runCommand "stackbench-launch-${app}-${stack}-loopback" { } ''
           install -Dm444 ${./loopback.py} loopback.py
           install -Dm444 ${../benchmarks/masstree/masstree_client.py} masstree_client.py

@@ -4,7 +4,7 @@
 The target runs on the stack's owner CPUs (target), `--owners <owners>` reactors (one EAL lcore per
 owner CPU), each a socket-mux owner with a listener of its own on PORT (SO_REUSEPORT; on ntcp the
 owners' listeners share the one address, flows divided among them by hash); the stack's native
-arguments go through `--socket-mux-extras`. Its JSON configuration (target_config(), config.json in
+arguments go through `--socket-mux-extras`. Its JSON configuration (spdk_server.target_config(), config.json in
 the case's directory) makes one Malloc namespace, the TCP transport and the subsystem's listener on
 the server address. Its JSON-RPC socket is in a directory of its own. A target whose stack's
 library initialized EAL takes that EAL's lcores and refuses another owner count itself
@@ -35,8 +35,9 @@ SIGINT stops the target: it must exit 0 within the stop budget, and on a stack w
 on their reactors (OWNER_ENDS) every owner must have logged its end. A functional case stops it twice:
 idle after the gate (its connections closed), then, started again, under the active client
 (spdk_client.active: an I/O queue per owner, writing and reading back without pause), whose queues
-must each end by the target closing or resetting them, with no read differing. The helper module
-spdk_client is installed next to this file.
+must each end by the target closing or resetting them, with no read differing. The helper modules
+spdk_client, spdk_windows and spdk_server (the target's command line and configuration) are installed next to
+this file.
 
 Stock (config "stock"): upstream's nvmf_tgt with the same SPDK options, its reactors (its thread knob:
 `--lcores`, reactor k on the Linux case's owner CPU k) the case's owner count, SPDK's posix sock (kernel
@@ -51,20 +52,19 @@ from pathlib import Path
 import re
 import shutil
 import socket
-from signal import SIGINT, SIGKILL, SIGTERM
+from signal import SIGKILL, SIGTERM
 import statistics
 import tempfile
 import time
 
 import load
 from plugin import GuestPlugin, Server
+import spdk_server
 import spdk_windows as windows
 import stacks
 from stacks import native as stack_native
 
 HERE = Path(__file__).resolve().parent
-EXECUTABLE = "bin/nvmf_tgt_userspace"
-STOCK_EXECUTABLE = "bin/nvmf_tgt"
 # In the guest root: the client's interpreter; in the client root: SPDK's initiator.
 PYTHON = "bin/spdk-test-python"
 PERF = "bin/spdk_nvmf_perf"
@@ -74,7 +74,6 @@ CLIENT = HERE / "spdk_client.py"
 WINDOWS = HERE / "spdk_windows.py"
 TCPDUMP = "bin/spdk-tcpdump"
 ATTEMPT_INTERVAL = 1.0
-READY_LINE = "bench ready."
 # The server log's markers are found anywhere in a line, each up to its line's end: the target's
 # stderr lines are whole (one write each), but a stack's own buffered stdout (IX's) shares the log and
 # may leave a partial line before one, as `CPU 03 | Threanvmf: EAL initialized by the stack: ...`.
@@ -95,7 +94,6 @@ ACTIVE_READY = "active.ready"
 IDLE_STATUS_FILE = "idle-status.json"
 # The owners' statistics (SPDK_MUX_STATS), in the work directory.
 STATS_FILE = "owner-stats.json"
-CONFIG_FILE = "config.json"
 # Xylem's workloads over the whole namespace: a block size, the share of reads, the access and the
 # commands each I/O queue keeps in flight (its depth: max_pending_per_connection).
 WORKLOADS = {"4k-randread": dict(block_size=4096, read_percent=100, access="random", pending=16),
@@ -287,30 +285,6 @@ def rpc(path, method, params=None, timeout=10.0):
     return response["result"]
 
 
-def target_config(config, address):
-    """The target's JSON configuration: iobuf's pools, utcp (stock: SPDK's posix sock), the Malloc
-    namespace, the TCP transport, the subsystem with the namespace and its listener on `address`."""
-    def call(method, **params):
-        return dict(method=method, params=params)
-    return dict(subsystems=[
-        dict(subsystem="iobuf", config=[call("iobuf_set_options", **config["iobuf"])]),
-        dict(subsystem="sock", config=[call("sock_set_default_impl",
-                                            impl_name="posix" if config["stock"] else "utcp")]),
-        dict(subsystem="bdev", config=[call("bdev_malloc_create", name="Malloc0", num_blocks=config["blocks"],
-                                            block_size=config["block_size"])]),
-        dict(subsystem="nvmf", config=[
-            call("nvmf_create_transport", **config["transport"]),
-            call("nvmf_create_subsystem", nqn=config["nqn"], serial_number=config["serial"], allow_any_host=True),
-            call("nvmf_subsystem_add_ns", nqn=config["nqn"], namespace=dict(bdev_name="Malloc0", nsid=1)),
-            call("nvmf_subsystem_add_listener", nqn=config["nqn"], listen_address=dict(
-                trtype="TCP", adrfam="IPv4", traddr=address, trsvcid=str(config["port"])))])])
-
-
-def lcores(owners, cpus):
-    """EAL's lcore map: lcore i on the i-th owner CPU (in turn over them for a refused count)."""
-    return ",".join(f"{i}@{cpus[i % len(cpus)]}" for i in range(owners))
-
-
 def served_groups(stats):
     """The poll groups (in their order) that completed I/O on an I/O queue pair."""
     return [index for index, group in enumerate(stats["poll_groups"])
@@ -319,14 +293,14 @@ def served_groups(stats):
 
 def thread_lcores(reactors):
     """{SPDK thread name (a poll group's): the lcore of the reactor running it} of framework_get_reactors'
-    `reactors` (owner k runs on lcore k, lcores())."""
+    `reactors` (owner k runs on lcore k, spdk_server.lcores())."""
     return {thread["name"]: reactor["lcore"] for reactor in reactors for thread in reactor["lw_threads"]}
 
 
 def qpair_owner(reactors, stats):
     """The owner a profile window samples (Context.profile_owner), from framework_get_reactors' `reactors`
     (each lcore's lw_threads: where each poll group runs) and nvmf_get_stats' `stats`: the lcore (owner k
-    runs on lcore k, lcores()) whose poll groups hold the most I/O queue pairs now (current_io_qpairs; the
+    runs on lcore k, spdk_server.lcores()) whose poll groups hold the most I/O queue pairs now (current_io_qpairs; the
     lowest lcore of a tie), and how it chose: each owner's I/O queue pairs and each poll group's lcore."""
     where = thread_lcores(reactors)
     qpairs = {lcore: 0 for lcore in where.values()}
@@ -449,7 +423,7 @@ def perf_argv(path, config, spec, threads, queues, pending, address, settings):
     (-P) with `pending` commands on each (-q counts a worker's commands over its queues)."""
     trid = (f"trtype:TCP adrfam:IPv4 traddr:{address} trsvcid:{config['port']} subnqn:{config['nqn']}")
     return [path, "--no-pci", "--env-context=--no-huge --legacy-mem", "--iova-mode", "va",
-            "--lcores", lcores(len(threads), threads), "-s", str(config["perf_mem_mib"]),
+            "--lcores", spdk_server.lcores(len(threads), threads), "-s", str(config["perf_mem_mib"]),
             "-q", str(queues * pending), "-P", str(queues), "-o", str(spec["block_size"]), "-w", *perf_pattern(spec),
             "-t", str(settings["window"]), "-a", str(settings["warmup"]), "-S", PERF_SOCK, "-r", trid]
 
@@ -876,36 +850,21 @@ class Spdk(GuestPlugin):
     def prepare(self, ctx):
         directory = Path(tempfile.mkdtemp(prefix="spdk-rpc-"))
         ctx.spdk_rpc_dir, ctx.spdk_rpc = directory, directory / "rpc.sock"
-        config = target_config(ctx.config, ctx.server_address)
-        save(ctx.out / CONFIG_FILE, config)
+        config = spdk_server.target_config(ctx.config, ctx.server_address)
+        save(ctx.out / spdk_server.CONFIG_FILE, config)
         ctx.spdk = dict(build=ctx.config.get("build"), memory=ctx.config["memory"], probes=0, rpc=str(ctx.spdk_rpc),
-                        config=str(ctx.out / CONFIG_FILE))
+                        config=str(ctx.out / spdk_server.CONFIG_FILE))
         ctx.spdk_last_probe, ctx.spdk_ready_line = 0.0, False
         # the active client (start_active()); whether the idle stop left the target stopped; the logs
         # of the targets the idle stop stopped and started again
         ctx.spdk_active, ctx.spdk_down, ctx.spdk_stopped_logs = None, False, []
 
     def server(self, ctx):
-        config, owners = ctx.config, ctx.case["owners"]
-        # SPDK's own options (spdk_app_parse_args), stock's as the variants': the reactors on the owner CPUs
-        spdk = ["--no-pci", "--mem-size", str(config["mem_mib"]), "--lcores", lcores(owners, ctx.cpus["target"]),
-                "--env-context=--no-huge --legacy-mem", "--iova-mode", "va", "--num-trace-entries", "0",
-                "--disable-cpumask-locks", "--rpc-socket", str(ctx.spdk_rpc), "--config", str(ctx.out / CONFIG_FILE)]
-        native = list(ctx.native.get("args") or [])
-        if config["stock"]:
-            if native:
-                raise ValueError(f"stock's nvmf_tgt takes no native arguments, not {native}")
-            argv, env = [f"{ctx.paths['variant']}/{STOCK_EXECUTABLE}", *spdk], {}
-            ctx.spdk.update(argv=argv, env=env, cpus=ctx.cpus["target"])
-            return Server(argv, env=env)
-        argv = [f"{ctx.paths['variant']}/{EXECUTABLE}", "--owners", str(owners), *spdk]
-        spaced = [arg for arg in native if not arg or any(c.isspace() for c in arg)]
-        if spaced:
-            # nvmf_main.c splits --socket-mux-extras at spaces
-            raise ValueError(f"native arguments {spaced} do not survive --socket-mux-extras")
-        if native:
-            argv += ["--socket-mux-extras", " ".join(native)]
-        env = dict(SPDK_MUX_STATS=str(ctx.work / STATS_FILE))
+        config = ctx.config
+        argv = spdk_server.argv(ctx.paths["variant"], ctx.case["owners"], ctx.cpus["target"], config["mem_mib"],
+                                ctx.spdk_rpc, ctx.out / spdk_server.CONFIG_FILE, list(ctx.native.get("args") or []),
+                                config["stock"])
+        env = {} if config["stock"] else dict(SPDK_MUX_STATS=str(ctx.work / STATS_FILE))
         ctx.spdk.update(argv=argv, env=env, cpus=ctx.cpus["target"])
         return Server(argv, env=env)
 
@@ -944,7 +903,7 @@ class Spdk(GuestPlugin):
         refusal = ctx.case["kind"] == "refuse"
         if not ctx.spdk_ready_line:
             # stock logs no ready line: its listener over RPC and the probe alone
-            ctx.spdk_ready_line = ctx.config["stock"] or READY_LINE in log
+            ctx.spdk_ready_line = ctx.config["stock"] or spdk_server.READY_LINE in log
             if not ctx.spdk_ready_line and not refusal:
                 return False
         try:
@@ -1049,7 +1008,7 @@ class Spdk(GuestPlugin):
             record["snapshot"] = dict(token=token, unanswered=waiting, seconds=waited)
         ctx.spdk_down = True
         try:
-            code = ctx.stop_server(SIGINT, seconds["stop"])
+            code = ctx.stop_server(spdk_server.STOP, seconds["stop"])
         except Exception:
             ctx.stop_server(SIGKILL, seconds["kill"])
             record.update(signal="SIGKILL", exit_status=None)
@@ -1071,7 +1030,7 @@ class Spdk(GuestPlugin):
             return [f"idle stop: {problem}" for problem in problems]
         # the target exited: this starts it again (server())
         ctx.spdk_stopped_logs.append(log)
-        ctx.restart_server(SIGINT, seconds["stop"])
+        ctx.restart_server(spdk_server.STOP, seconds["stop"])
         ctx.spdk_down = False
         ctx.spdk_ready_line = False
         end = time.monotonic() + ctx.budget.ready
@@ -1286,7 +1245,7 @@ class Spdk(GuestPlugin):
             return []
         log = ctx.server.log
         try:
-            code, signal = ctx.stop_server(SIGINT, seconds["stop"]), "SIGINT"
+            code, signal = ctx.stop_server(spdk_server.STOP, seconds["stop"]), "SIGINT"
         except Exception:
             code, signal = ctx.stop_server(SIGKILL, seconds["kill"]), "SIGKILL"
         stopped = time.monotonic()

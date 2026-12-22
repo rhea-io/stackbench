@@ -37,6 +37,7 @@ HERE = Path(__file__).resolve().parent
 GUEST = case.load_plugin(HERE / "guest.py")
 guest_module = SimpleNamespace(**type(GUEST).server.__globals__)
 import spdk_client as client  # noqa: E402  (next to guest.py)
+import spdk_server  # noqa: E402
 import spdk_windows as windows  # noqa: E402
 
 HOST = plugins.load("spdk")
@@ -354,11 +355,11 @@ def xylem_result(profile, throughput=100.0, mean=2.0):
 
 
 def target_files(tmp, port, blocks=4096):
-    """A target configuration (guest.target_config on loopback) and an RPC socket path in `tmp`."""
+    """A target configuration (spdk_server.target_config on loopback) and an RPC socket path in `tmp`."""
     config = HOST.guest_config(CASES["linux-1"], {})
     config.update(port=port, blocks=blocks)
     path = Path(tmp) / "config.json"
-    path.write_text(json.dumps(guest_module.target_config(config, "127.0.0.1")))
+    path.write_text(json.dumps(spdk_server.target_config(config, "127.0.0.1")))
     return config, path
 
 
@@ -690,7 +691,7 @@ class VerdictTest(unittest.TestCase):
 class ConfigTest(unittest.TestCase):
     def test_target_config(self):
         config = HOST.guest_config(CASES["ntcp-2"], {})
-        target = guest_module.target_config(config, "198.18.0.1")
+        target = spdk_server.target_config(config, "198.18.0.1")
         calls = {call["method"]: call["params"] for s in target["subsystems"] for call in s["config"]}
         self.assertEqual([s["subsystem"] for s in target["subsystems"]], ["iobuf", "sock", "bdev", "nvmf"])
         self.assertEqual(calls["sock_set_default_impl"], dict(impl_name="utcp"))
@@ -699,11 +700,11 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(calls["nvmf_subsystem_add_listener"]["listen_address"],
                          dict(trtype="TCP", adrfam="IPv4", traddr="198.18.0.1", trsvcid="4420"))
         self.assertEqual(calls["nvmf_subsystem_add_ns"], dict(nqn=NQN, namespace=dict(bdev_name="Malloc0", nsid=1)))
-        self.assertEqual(guest_module.lcores(4, [0, 1, 2, 3]), "0@0,1@1,2@2,3@3")
-        self.assertEqual(guest_module.lcores(2, [0]), "0@0,1@0")
+        self.assertEqual(spdk_server.lcores(4, [0, 1, 2, 3]), "0@0,1@1,2@2,3@3")
+        self.assertEqual(spdk_server.lcores(2, [0]), "0@0,1@0")
         # stock: the same configuration on SPDK's posix sock
-        stock = guest_module.target_config(HOST.guest_config(CASES["stock-2"], {}), "198.18.0.1")
-        linux = guest_module.target_config(HOST.guest_config(CASES["linux-2"], {}), "198.18.0.1")
+        stock = spdk_server.target_config(HOST.guest_config(CASES["stock-2"], {}), "198.18.0.1")
+        linux = spdk_server.target_config(HOST.guest_config(CASES["linux-2"], {}), "198.18.0.1")
         self.assertEqual(stock["subsystems"][1], dict(subsystem="sock", config=[dict(
             method="sock_set_default_impl", params=dict(impl_name="posix"))]))
         self.assertEqual([s for i, s in enumerate(stock["subsystems"]) if i != 1],
@@ -1135,7 +1136,7 @@ class ReceiveBuffersSourceTest(unittest.TestCase):
         header = (self.ROOT / "benchmarks/spdk/src/userspace_tcp/sock_internal.h").read_text()
         size = re.search(r"^#define DEFAULT_SO_RCVBUF_SIZE \(([\d *]+)\)$", header, re.M)[1]
         self.assertEqual(c_bytes(size), guest_module.UTCP_RECEIVE_BUFFER)
-        config = guest_module.target_config(HOST.guest_config(CASES["linux-1"], {}), "198.18.0.1")
+        config = spdk_server.target_config(HOST.guest_config(CASES["linux-1"], {}), "198.18.0.1")
         self.assertNotIn("sock_impl_set_options", json.dumps(config))
 
 
