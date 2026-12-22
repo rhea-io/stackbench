@@ -427,8 +427,8 @@ init_mem_pool(void)
     uint32_t nb_rx_queue = lcore_conf.nb_rx_queue * nb_lcores;
     uint16_t max_portid = ff_global_cfg.dpdk.max_portid;
 
-    unsigned nb_mbuf = RTE_ALIGN_CEIL (
-        (nb_rx_queue * (max_portid + 1) * 2 * RX_QUEUE_SIZE          +
+    unsigned nb_needed =
+        nb_rx_queue * (max_portid + 1) * 2 * RX_QUEUE_SIZE          +
         nb_ports * (max_portid + 1) * 2 * nb_lcores * MAX_PKT_BURST    +
         nb_ports * (max_portid + 1) * 2 * nb_tx_queue * TX_QUEUE_SIZE  +
         nb_lcores * MEMPOOL_CACHE_SIZE +
@@ -436,8 +436,16 @@ init_mem_pool(void)
         nb_ports * KNI_MBUF_MAX +
         nb_ports * KNI_QUEUE_SIZE +
 #endif
-        nb_lcores * nb_ports * DISPATCH_RING_SIZE),
-        (unsigned)8192);
+        nb_lcores * nb_ports * DISPATCH_RING_SIZE;
+    unsigned nb_mbuf = RTE_ALIGN_CEIL(nb_needed, (unsigned)8192);
+
+    if (ff_global_cfg.dpdk.nb_mbuf) {
+        nb_mbuf = ff_global_cfg.dpdk.nb_mbuf;
+        if (nb_mbuf < nb_needed) {
+            rte_exit(EXIT_FAILURE, "nb_mbuf %u is below the %u mbufs that the rings, "
+                "bursts and caches need\n", nb_mbuf, nb_needed);
+        }
+    }
 
     unsigned socketid = 0;
     uint16_t i, lcore_id;
@@ -470,7 +478,8 @@ init_mem_pool(void)
         }
 
         if (pktmbuf_pool[socketid] == NULL) {
-            rte_exit(EXIT_FAILURE, "Cannot create mbuf pool on socket %d\n", socketid);
+            rte_exit(EXIT_FAILURE, "Cannot create mbuf pool of %u mbufs on socket %d: %s\n",
+                nb_mbuf, socketid, rte_strerror(rte_errno));
         } else {
             ff_log(FF_LOG_INFO, FF_LOGTYPE_FSTACK_LIB, "create mbuf pool on socket %d\n", socketid);
         }
@@ -911,6 +920,11 @@ init_port_start(void)
             if (ret < 0)
                 ff_log(FF_LOG_ERR, FF_LOGTYPE_FSTACK_LIB, "Could not adjust number of descriptors "
                         "for port%u (%d)\n", (unsigned)port_id, ret);
+            if (nb_rxd != RX_QUEUE_SIZE || nb_txd != TX_QUEUE_SIZE) {
+                rte_exit(EXIT_FAILURE, "port %u: the device takes rings of %u RX and %u TX "
+                    "descriptors, not of %u and %u\n", port_id, nb_rxd, nb_txd,
+                    RX_QUEUE_SIZE, TX_QUEUE_SIZE);
+            }
 
             uint16_t q;
             for (q = 0; q < nb_queues; q++) {
@@ -979,6 +993,8 @@ init_port_start(void)
             if (ret < 0) {
                 return ret;
             }
+            ff_log(FF_LOG_INFO, FF_LOGTYPE_FSTACK_LIB, "Port %u RX ring %u, TX ring %u, mbuf pool %u\n",
+                port_id, nb_rxd, nb_txd, pktmbuf_pool[socketid]->size);
 
 //RSS reta update will failed when enable flow isolate
 #if !defined(FF_FLOW_ISOLATE) && !defined(FF_FLOW_IPIP)

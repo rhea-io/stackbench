@@ -40,7 +40,7 @@ struct direction {
 };
 struct end {
     uint64_t rx_offloads, tx_offloads;
-    uint32_t data_room, rx_segments, lost, shortages, leaked;
+    uint32_t data_room, rx_segments, lost, shortages, leaked, rx_ring, tx_ring, mbufs;
 };
 static struct cable {
     struct direction from[2];
@@ -50,7 +50,7 @@ static struct cable {
 
 static cpu_set_t allowed;
 static int side; /* 0 the server, 1 the client */
-static uint16_t device_max_mtu;
+static uint16_t device_max_mtu, device_max_ring;
 static struct rte_ether_addr mac;
 static struct rte_mempool *rx_pool;
 static struct rte_eth_dev *port;
@@ -76,19 +76,22 @@ static int nic_info(struct rte_eth_dev *dev, struct rte_eth_dev_info *info)
     info->tx_offload_capa = info->tx_queue_offload_capa =
         RTE_ETH_TX_OFFLOAD_IPV4_CKSUM | RTE_ETH_TX_OFFLOAD_UDP_CKSUM | RTE_ETH_TX_OFFLOAD_TCP_CKSUM |
         RTE_ETH_TX_OFFLOAD_TCP_TSO | RTE_ETH_TX_OFFLOAD_MULTI_SEGS | RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE;
+    info->rx_desc_lim.nb_max = info->tx_desc_lim.nb_max = device_max_ring;
     return 0;
 }
 
 static int nic_rx_queue(struct rte_eth_dev *dev, uint16_t queue, uint16_t count, unsigned int socket,
                         const struct rte_eth_rxconf *conf, struct rte_mempool *pool)
 {
-    (void)count; (void)socket;
+    (void)socket;
     const uint64_t offloads = conf->offloads | dev->data->dev_conf.rxmode.offloads;
     uint32_t room = rte_pktmbuf_data_room_size(pool);
     uint32_t frame = dev->data->mtu + RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN;
     if (frame > room - RTE_PKTMBUF_HEADROOM && !(offloads & RTE_ETH_RX_OFFLOAD_SCATTER))
         return -ENOSPC;
     cable->end[side].data_room = room;
+    cable->end[side].rx_ring = count;
+    cable->end[side].mbufs = pool->size;
     cable->end[side].rx_offloads = offloads;
     rx_pool = pool;
     dev->data->rx_queues[queue] = cable;
@@ -97,7 +100,8 @@ static int nic_rx_queue(struct rte_eth_dev *dev, uint16_t queue, uint16_t count,
 static int nic_tx_queue(struct rte_eth_dev *dev, uint16_t queue, uint16_t count, unsigned int socket,
                         const struct rte_eth_txconf *conf)
 {
-    (void)count; (void)socket;
+    (void)socket;
+    cable->end[side].tx_ring = count;
     cable->end[side].tx_offloads = conf->offloads | dev->data->dev_conf.txmode.offloads;
     dev->data->tx_queues[queue] = cable;
     return 0;
@@ -393,22 +397,25 @@ static const struct {
     uint32_t mtu, data_room;
     uint64_t rx_offloads, tx_offloads;
     uint32_t tx_segments, rx_segments; /* the most of one packet, 0: several */
+    uint32_t mbufs;
 } runs[] = {
     {"default", "", "", 1500, RTE_MBUF_DEFAULT_BUF_SIZE,
-     RTE_ETH_RX_OFFLOAD_CHECKSUM, TX_CHECKSUMS | RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE, 1, 1},
+     RTE_ETH_RX_OFFLOAD_CHECKSUM, TX_CHECKSUMS | RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE, 1, 1, 16384},
+    {"nb_mbuf", "nb_mbuf=65536\n", "", 1500, RTE_MBUF_DEFAULT_BUF_SIZE,
+     RTE_ETH_RX_OFFLOAD_CHECKSUM, TX_CHECKSUMS | RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE, 1, 1, 65536},
     {"large", "mtu_enable=1\n", MTU(9000), 9000, 9216,
-     RTE_ETH_RX_OFFLOAD_CHECKSUM, TX_CHECKSUMS | RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE, 1, 1},
+     RTE_ETH_RX_OFFLOAD_CHECKSUM, TX_CHECKSUMS | RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE, 1, 1, 16384},
     {"large, TSO", "mtu_enable=1\ntso=1\n", MTU(9000), 9000, 9216,
-     RTE_ETH_RX_OFFLOAD_CHECKSUM, TX_CHECKSUMS | RTE_ETH_TX_OFFLOAD_TCP_TSO | RTE_ETH_TX_OFFLOAD_MULTI_SEGS, 0, 1},
+     RTE_ETH_RX_OFFLOAD_CHECKSUM, TX_CHECKSUMS | RTE_ETH_TX_OFFLOAD_TCP_TSO | RTE_ETH_TX_OFFLOAD_MULTI_SEGS, 0, 1, 16384},
     {"scatter", "mtu_enable=1\nmbuf_mode=scatter\n", MTU(9000), 9000, RTE_MBUF_DEFAULT_BUF_SIZE,
-     RTE_ETH_RX_OFFLOAD_CHECKSUM | RTE_ETH_RX_OFFLOAD_SCATTER, TX_CHECKSUMS | RTE_ETH_TX_OFFLOAD_MULTI_SEGS, 5, 5},
+     RTE_ETH_RX_OFFLOAD_CHECKSUM | RTE_ETH_RX_OFFLOAD_SCATTER, TX_CHECKSUMS | RTE_ETH_TX_OFFLOAD_MULTI_SEGS, 5, 5, 16384},
     {"scatter, TSO", "mtu_enable=1\nmbuf_mode=scatter\ntso=1\n", MTU(9000), 9000, RTE_MBUF_DEFAULT_BUF_SIZE,
      RTE_ETH_RX_OFFLOAD_CHECKSUM | RTE_ETH_RX_OFFLOAD_SCATTER,
-     TX_CHECKSUMS | RTE_ETH_TX_OFFLOAD_TCP_TSO | RTE_ETH_TX_OFFLOAD_MULTI_SEGS, 0, 5},
+     TX_CHECKSUMS | RTE_ETH_TX_OFFLOAD_TCP_TSO | RTE_ETH_TX_OFFLOAD_MULTI_SEGS, 0, 5, 16384},
 };
 static const struct {
     const char *dpdk, *section, *message;
-    uint16_t device_max_mtu;
+    uint16_t device_max_mtu, device_max_ring;
 } refusals[] = {
     {"", MTU(9000), "port0 mtu 9000 requires mtu_enable=1", 9000},
     {"", MTU(1400), "port0 mtu 1400 requires mtu_enable=1", 9000},
@@ -417,6 +424,10 @@ static const struct {
     {"mtu_enable=1\nmbuf_mode=huge\n", "", "failed on line", 9000},
     {"mtu_enable=1\nmax_mtu=65535\n", "", "max_mtu 65535 is too large for mbuf_mode=large", 9000},
     {"mtu_enable=1\n", MTU(9000), "port 0: mtu 9000 (frame 9018) is out of the device's range", 1500},
+    {"nb_mbuf=10559\n", "", "nb_mbuf 10559 is below the 10560 mbufs that the rings, bursts and caches need", 9000},
+    {"nb_mbuf=0\n", "", "failed on line", 9000},
+    {"nb_mbuf=393216x\n", "", "failed on line", 9000},
+    {"", "", "port 0: the device takes rings of 512 RX and 512 TX descriptors, not of 1024 and 1024", 9000, 512},
 };
 
 int main(void)
@@ -434,6 +445,7 @@ int main(void)
     for (size_t i = 0; i < RTE_DIM(runs); i++) {
         memset(cable, 0, sizeof(*cable));
         device_max_mtu = 9000;
+        device_max_ring = 4096;
         int log[2], status, failed = 0;
         pid_t child[2];
         for (int e = 0; e < 2; e++) {
@@ -467,11 +479,16 @@ int main(void)
             CHECK(end->rx_segments == runs[i].rx_segments);
             CHECK(!!out->tso_packets == tso && end->lost == 0);
             CHECK(!!end->shortages == (end->rx_segments > 1) && end->leaked == 0);
+            CHECK(end->rx_ring == 1024 && end->tx_ring == 1024 && end->mbufs == runs[i].mbufs);
+            char line[80];
+            snprintf(line, sizeof(line), "Port 0 RX ring 1024, TX ring 1024, mbuf pool %u\n", runs[i].mbufs);
+            CHECK(strstr(text(log[e]), line));
             close(log[e]);
         }
     }
     for (size_t i = 0; i < RTE_DIM(refusals); i++) {
         device_max_mtu = refusals[i].device_max_mtu;
+        device_max_ring = refusals[i].device_max_ring ? refusals[i].device_max_ring : 4096;
         int log = memfd_create("log", 0), status;
         CHECK(log >= 0);
         pid_t child = start(0, cpus[0], refusals[i].dpdk, refusals[i].section, log);

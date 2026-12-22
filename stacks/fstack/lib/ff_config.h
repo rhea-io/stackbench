@@ -318,6 +318,8 @@ struct ff_config {
         int mtu_enable;
         uint16_t max_mtu;
         enum ff_mbuf_mode mbuf_mode;
+        /* mbufs of a socket's pool, 0: what the rings, bursts and caches need */
+        uint32_t nb_mbuf;
     } dpdk;
 
     struct {

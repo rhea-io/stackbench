@@ -540,14 +540,26 @@ err:
 #endif
 
 static int
-ff_parse_u16(const char *value, uint16_t min, uint16_t max,
-    uint16_t *out)
+ff_parse_u32(const char *value, uint32_t min, uint32_t max,
+    uint32_t *out)
 {
     errno = 0;
     char *endptr = NULL;
     unsigned long v = strtoul(value, &endptr, 10);
     if (errno != 0 || endptr == value || *endptr != '\0' ||
         v < min || v > max) {
+        return 0;
+    }
+    *out = (uint32_t)v;
+    return 1;
+}
+
+static int
+ff_parse_u16(const char *value, uint16_t min, uint16_t max,
+    uint16_t *out)
+{
+    uint32_t v;
+    if (!ff_parse_u32(value, min, max, &v)) {
         return 0;
     }
     *out = (uint16_t)v;
@@ -1026,6 +1038,8 @@ ini_parse_handler(void* user, const char* section, const char* name,
             &pconfig->dpdk.max_mtu);
     } else if (MATCH("dpdk", "mbuf_mode")) {
         return ff_parse_mbuf_mode(value, &pconfig->dpdk.mbuf_mode);
+    } else if (MATCH("dpdk", "nb_mbuf")) {
+        return ff_parse_u32(value, 1, UINT32_MAX, &pconfig->dpdk.nb_mbuf);
     } else if (MATCH("kni", "enable")) {
         pconfig->kni.enable= atoi(value);
     } else if (MATCH("kni", "console_packets_ratelimit")) {
