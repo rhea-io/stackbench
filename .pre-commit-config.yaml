@@ -37,3 +37,11 @@ repos:
         language: script
         files: ^frameworks/evalsync/(proto|rust/proto)/sync\.proto$
         pass_filenames: false
+
+      # Release builds compile the adapters' asserts out.
+      - id: adapter-asserts
+        name: no assert in the adapters does work
+        entry: python3 -I frameworks/tests/test_asserts.py
+        language: system
+        files: ^frameworks/(socket-mux|libevent-mux|stack-executor|tests)/.*\.(c|h|cc|cpp|hh|hpp|inc|py)$
+        pass_filenames: false
