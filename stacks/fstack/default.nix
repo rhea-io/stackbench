@@ -49,10 +49,15 @@ let
           # ff_ini_parser.c's strncpy0 copies size - 1 bytes and NUL-terminates dest itself;
           # inlined at -O3, gcc still warns stringop-truncation, which lib/Makefile's -Werror
           # makes fatal. For that file only, the warning stays a warning.
+          # tcp_output.c's tcp_output() sets to.to_tsval and to.to_tsecr only with TOF_TS, and
+          # tcp_addoptions() reads them only for TOF_TS; for haswell and broadwell, gcc's SLP
+          # vectorizer makes one vector of the two, initialized before the again: loop from
+          # their unset values, and warns uninitialized. That file's stays a warning as well.
           # MK_SSP=no: no mk/kern.mk -fstack-protector, as the build rule has hardening off
           # (deps/libs/native's wrapper hook fails a compile with it).
           make -C lib -j "$NIX_BUILD_CORES" libfstack.a CC=gcc MK_SSP=no \
             --eval='ff_ini_parser.o: HOST_CFLAGS += -Wno-error=stringop-truncation' \
+            --eval='tcp_output.o: CFLAGS += -Wno-error=uninitialized' \
             ${if build_type == "Debug" then "'DEBUG=-O0 -g'"
               else "'CONF_CFLAGS=-O3${pkgs.lib.optionalString (build_type == "RelWithDebInfo") " -g"}'"}
           runHook postBuild
