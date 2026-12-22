@@ -24,9 +24,15 @@ let
         src = pkgs.lib.cleanSource ./.;
         vendorHash = null;
         env.CGO_ENABLED = "1";
-        # Go has no native target: v4 (AVX-512) is the highest level Go offers, and both
-        # measurement CPUs, Ice Lake and Cascade Lake, support it.
-        env.GOAMD64 = "v4";
+        # Go has no native target, so it gets the level of the CPU that every C compile here is
+        # for (libs.native's wrapper adds -march): v4, the highest Go offers, with AVX-512, else
+        # v3. Go's runtime refuses to start on a CPU below its level.
+        preBuild = ''
+          macros=$($CC -dM -E -x c /dev/null)
+          export GOAMD64=v3
+          if [ "$(grep -cE '__AVX512(F|BW|CD|DQ|VL)__ ' <<< "$macros")" = 5 ]; then GOAMD64=v4; fi
+          echo "GOAMD64=$GOAMD64"
+        '';
         # The build rule's -O3 for the cgo C code (libs.native's wrapper adds -march);
         # Go's default is -O2 -g. -g only where the debug info is kept: cgo's own
         # type probe compiles with -gdwarf-2 whatever CGO_CFLAGS say (cmd/cgo gccCmd).
