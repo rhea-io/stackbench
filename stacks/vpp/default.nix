@@ -149,6 +149,46 @@ let
             install -Dm644 svm_fifo_peek.log "$out/share/svm_fifo_peek.log"
           '';
         };
+        # SIMULATED worker clock across a barrier (upstream 5c19169's clamp):
+        # this tree's vlib/threads.h against the built package's libraries,
+        # with set clocks and main's side of the barrier played by the test.
+        # No VPP process, privileges, hugepages or NIC are needed.
+        workerBarrierClock = vpp: stdenv.mkDerivation {
+          pname = "vpp-worker-barrier-clock-test";
+          inherit (vpp) version;
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [ ./tests/worker_barrier_clock.c ./src/vlib/threads.h ];
+          };
+          dontConfigure = true;
+          env.NIX_CFLAGS_COMPILE = "-Wno-error -Wno-array-bounds -Wno-maybe-uninitialized";
+          sanitizeFlags = pkgs.lib.optionalString (sanitizer == "address") "-fsanitize=address";
+          # Same struct layouts as the package (CLIB_DEBUG only in debug builds).
+          clibFlags =
+            if pkgs.lib.hasInfix "debug" (pkgs.lib.toLower build_type)
+            then "-DCLIB_DEBUG=1" else "";
+          hardeningDisable = [ "all" ];
+          buildPhase = ''
+            runHook preBuild
+            $CC $clibFlags -O2 -g -Wall -Wno-address-of-packed-member $sanitizeFlags \
+              -Isrc -I${vpp}/include -o worker_barrier_clock tests/worker_barrier_clock.c \
+              -L${vpp}/lib -Wl,-rpath,${vpp}/lib \
+              -lvnet -lvlibmemory -lvlibapi -lvlib -lsvm -lvppinfra -lpthread -lm
+            runHook postBuild
+          '';
+          doCheck = true;
+          checkPhase = ''
+            runHook preCheck
+            ASAN_OPTIONS=detect_leaks=0 ./worker_barrier_clock > worker_barrier_clock.log 2>&1 \
+              || { cat worker_barrier_clock.log; exit 1; }
+            cat worker_barrier_clock.log
+            runHook postCheck
+          '';
+          installPhase = ''
+            install -Dm755 worker_barrier_clock "$out/bin/worker_barrier_clock"
+            install -Dm644 worker_barrier_clock.log "$out/share/worker_barrier_clock.log"
+          '';
+        };
       in
       stdenv.mkDerivation (finalAttrs: {
         pname = "vpp";
@@ -216,6 +256,8 @@ let
           tests.tcp-half-close-timers = tcpHalfCloseTimers finalAttrs.finalPackage;
           # nix build .#stacks.vpp.default.tests.svm-fifo-peek
           tests.svm-fifo-peek = svmFifoPeek finalAttrs.finalPackage;
+          # nix build .#stacks.vpp.default.tests.worker-barrier-clock
+          tests.worker-barrier-clock = workerBarrierClock finalAttrs.finalPackage;
           # VPP's src/CMakeLists.txt: a type matching "release" compiles -O3 (with LTO);
           # RelWithDebInfo keeps CMake's -O2 -g.
           stackbenchBuild = libs.buildType.follows {
