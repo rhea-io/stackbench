@@ -54,6 +54,12 @@
 #ifndef IIP_DPDK_APP_MBUFS
 #define IIP_DPDK_APP_MBUFS (0)
 #endif
+/* stackbench: whether the ports merge received segments where they can, as
+ * upstream does. Off: a descriptor of the RX ring holds one frame, as on every
+ * other stack, not up to 64 KiB of them. */
+#ifndef IIP_DPDK_RX_LRO
+#define IIP_DPDK_RX_LRO (0)
+#endif
 /* stackbench: the ports' MTU, -m (default RTE_ETHER_MTU, 1500). It also sets
  * the engine's MSS to MTU - 40 (1460, iip's default, at 1500), so the embedder
  * names an assignable MSS as IIP_DPDK_TCP_MSS (the one it defined
@@ -938,11 +944,15 @@ static void iip_dpdk_init(int *argcp, char *const **argvp)
 					}
 					{
 						printf("RX LRO: ");
+#if IIP_DPDK_RX_LRO
 						if (dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_LRO) {
 							nic_conf[portid].rxmode.offloads |= RTE_ETH_RX_OFFLOAD_TCP_LRO;
 							nic_conf[portid].rxmode.max_lro_pkt_size = dev_info.max_lro_pkt_size;
 							printf("ok (max lro pkt size %u)\n", nic_conf[portid].rxmode.max_lro_pkt_size);
 						} else printf("no\n");
+#else
+						printf("off\n");
+#endif
 					}
 					{
 						printf("TX multi-seg: ");
@@ -1010,6 +1020,23 @@ static void iip_dpdk_init(int *argcp, char *const **argvp)
 				/* start interface */
 				assert(rte_eth_dev_start(portid) >= 0);
 				assert(rte_eth_promiscuous_enable(portid) >= 0);
+
+				{ /* stackbench: what the port runs with, as its driver tells it (one that can't: as set up above) */
+					struct rte_eth_rxq_info rxq = { .nb_desc = nb_rxd, .conf.offloads = nic_conf[portid].rxmode.offloads, };
+					struct rte_eth_txq_info txq = { .nb_desc = nb_txd, };
+					struct rte_mempool *pool = pktmbuf_pool[rte_lcore_to_socket_id(rte_lcore_id())];
+					int ret = rte_eth_rx_queue_info_get(portid, 0, &rxq);
+					assert(!ret || ret == -ENOTSUP);
+					ret = rte_eth_tx_queue_info_get(portid, 0, &txq);
+					assert(!ret || ret == -ENOTSUP);
+					fprintf(stderr, "iip: port %u: RX ring %u, TX ring %u, %u mbufs of %u bytes, LRO %s\n",
+							portid, rxq.nb_desc, txq.nb_desc, pool->size, rte_pktmbuf_data_room_size(pool),
+							rxq.conf.offloads & RTE_ETH_RX_OFFLOAD_TCP_LRO ? "on" : "off");
+					if (rxq.nb_desc != NUM_RX_DESC || txq.nb_desc != NUM_TX_DESC) {
+						fprintf(stderr, "iip: port %u: the rings must hold %u and %u descriptors\n", portid, NUM_RX_DESC, NUM_TX_DESC);
+						abort();
+					}
+				}
 
 				/* obtain mac addr */
 				assert(rte_eth_macaddr_get(portid, &ports_eth_addr[portid]) >= 0);
