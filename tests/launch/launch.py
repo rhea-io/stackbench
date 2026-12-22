@@ -122,6 +122,7 @@ def launch(cell, text, root=Path("/")):
     given = read(text)
     given["app"] = settings(given["app"], APP_SETTINGS | app.settings, "app")
     given["stack"] = settings(given["stack"], stack.settings, "stack")
+    given["buffers"] = app.buffers
     roles = split(name, given["cpus"], given["app"]["threads"], stack.housekeeping)
     cpus, nic = roles["application"], given["nic"]
     require(not stack.app_pins or app.binds or len(cpus) == 1, f"{app.name} can't bind its threads to CPUs on {name}: it "
@@ -134,7 +135,7 @@ def launch(cell, text, root=Path("/")):
     # peers[0]: every client is on the server's link, so a stack that insists on a gateway sends nothing through it
     server = native.Server(address=given["address"], peer=given["peers"][0], prefix=given["prefix"], pci=nic["pci"],
                            interface=nic["interface"], driver=nic["driver"], mtu=given["mtu"],
-                           connections=given["connections"], **roles, **stack.server(given))
+                           connections=given["connections"], buffers=app.buffers, **roles, **stack.server(given))
     configured = native.render(name, server, given["dir"], cell["paths"], given["port"], app.requirements)
     argv = app.command(cell["variant"], given, len(cpus), configured.args, cpus if stack.app_pins else ())
     if stack.writes_here:

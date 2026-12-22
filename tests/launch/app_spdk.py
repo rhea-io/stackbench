@@ -17,6 +17,8 @@ class Spdk(App):
     name, stop, listen_backlog = spdk_server.NAME, spdk_server.STOP, spdk_server.LISTEN_BACKLOG
     requirements = (stacks.OWNERS_ON_EAL_LCORES,)
     settings = spdk_server.SETTINGS
+    # the campaign's rule for every stack
+    buffers = 32 << 20
     # The runtime directory of the EAL that SPDK starts where the stack has started none (SPDK's --file-prefix).
     leftovers = ("/var/run/dpdk/spdk_pid*",)
 

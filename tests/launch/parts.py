@@ -54,6 +54,9 @@ class App:
     # to the application (Stack.app_pins): the process's own affinity keeps it on its CPU, but the kernel would move
     # several between theirs.
     binds = True
+    # The bytes each of its connections must hold in each direction (native.Server.buffers, given["buffers"]); None: the
+    # stacks' own sizes, which small requests don't fill.
+    buffers = None
     # Its settings in the input's "app" with their defaults, beside launch.APP_SETTINGS.
     settings = {}
     # Globs of what it leaves outside "dir" itself, on any stack.

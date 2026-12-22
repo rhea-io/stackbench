@@ -495,6 +495,9 @@ class Server:
     # The connections the server must hold at once, below which no table sized by a configuration here goes; 0: the
     # tables' own sizes (NTCP_MAX_CONNECTIONS, IX_MAXIMUM_FLOW, MTCP_MAX_CONCURRENCY and MTCP_MAX_NUM_BUFFERS).
     connections: int = 0
+    # The bytes a connection must hold in each direction: the window the stack can advertise and what it takes from the
+    # application unacknowledged; None: the sizes each configuration here names, or the stack's own.
+    buffers: int = None
     # The memory of a stack that takes a fixed amount (Seastar's --memory).
     memory: str = None
     # Caladan's datapath: DirectPath's queue steering, else every packet through iokerneld.
