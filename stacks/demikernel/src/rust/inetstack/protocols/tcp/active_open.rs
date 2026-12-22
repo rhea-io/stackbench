@@ -257,6 +257,8 @@ impl ActiveOpenSocket {
             self.tcp_config.get_ack_delay_timeout(),
             rx_window_size,
             local_window_scale,
+            // The ACK above, whose window the peer scales.
+            rx_window_size,
             expected_seq,
             tx_window_size,
             remote_window_scale,

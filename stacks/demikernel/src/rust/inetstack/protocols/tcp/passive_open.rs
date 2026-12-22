@@ -246,6 +246,8 @@ impl PassiveSocket {
                 self.tcp_config.get_ack_delay_timeout(),
                 local_window_size,
                 local_window_scale,
+                // The SYN+ACK, whose window is never scaled.
+                self.tcp_config.get_receive_window_size() as u32,
                 local_isn + SeqNumber::from(1),
                 remote_window_size,
                 remote_window_scale,

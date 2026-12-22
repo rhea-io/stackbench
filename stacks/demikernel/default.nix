@@ -110,6 +110,9 @@ let
           # SIMULATED (in-memory TestRuntime, no NIC); the debug-profile run is passthru.tests.half-close.
           cargo test --frozen --offline --no-default-features --features catnip-libos,mlx4 --lib \
             -j "$NIX_BUILD_CORES" ${pkgs.lib.optionalString (profile == "release") "--release"} native_half_close_simulated
+          # Window updates after reads, in memory like the tests above.
+          cargo test --frozen --offline --no-default-features --features catnip-libos,mlx4 --lib \
+            -j "$NIX_BUILD_CORES" ${pkgs.lib.optionalString (profile == "release") "--release"} tcp::tests::window
           runHook postBuild
         '';
         installPhase = ''

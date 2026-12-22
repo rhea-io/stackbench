@@ -3,6 +3,7 @@
 
 pub mod established;
 pub mod setup;
+pub mod window;
 
 use crate::{
     inetstack::protocols::{

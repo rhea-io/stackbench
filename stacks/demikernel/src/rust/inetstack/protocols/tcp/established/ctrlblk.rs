@@ -115,15 +115,20 @@ struct Receiver {
     // Sequence number of the next byte of data (or FIN) that we expect to receive.  In RFC 793 terms, this is RCV.NXT.
     pub receive_next: Cell<SeqNumber>,
 
+    // Right edge of the window we last advertised.  It trails RCV.NXT + RCV.WND by what the application has read since,
+    // and RCV.NXT itself passes it when we accept a window probe into a window the peer doesn't know to be open.
+    advertised_edge: Cell<SeqNumber>,
+
     // Receive queue.  Contains in-order received (and acknowledged) data ready for the application to read.
     recv_queue: RefCell<VecDeque<DemiBuffer>>,
 }
 
 impl Receiver {
-    pub fn new(reader_next: SeqNumber, receive_next: SeqNumber) -> Self {
+    pub fn new(reader_next: SeqNumber, receive_next: SeqNumber, advertised_edge: SeqNumber) -> Self {
         Self {
             reader_next: Cell::new(reader_next),
             receive_next: Cell::new(receive_next),
+            advertised_edge: Cell::new(advertised_edge),
             recv_queue: RefCell::new(VecDeque::with_capacity(RECV_QUEUE_SZ)),
         }
     }
@@ -208,6 +213,10 @@ pub struct ControlBlock {
     // TODO: Keep this as a u8?
     window_scale: u32,
 
+    // A read announces the reopened window only to a peer with less than this left of the window it was told: one MSS,
+    // or half of a buffer smaller than two.
+    window_update_threshold: u32,
+
     waker: RefCell<Option<Waker>>,
 
     // Queue of out-of-order segments.  This is where we hold onto data that we've received (because it was within our
@@ -254,6 +263,7 @@ impl ControlBlock {
         ack_delay_timeout: Duration,
         receiver_window_size: u32,
         receiver_window_scale: u32,
+        receiver_advertised_window: u32,
         sender_seq_no: SeqNumber,
         sender_window_size: u32,
         sender_window_scale: u8,
@@ -268,6 +278,7 @@ impl ControlBlock {
             sender_window_scale,
             sender_mss,
         );
+        let window_update_threshold: u32 = cmp::min(tcp_config.get_advertised_mss() as u32, receiver_window_size / 2);
         Self {
             local,
             remote,
@@ -286,10 +297,15 @@ impl ControlBlock {
             ack_deadline: WatchedValue::new(None),
             receive_buffer_size: receiver_window_size,
             window_scale: receiver_window_scale,
+            window_update_threshold,
             waker: RefCell::new(None),
             out_of_order: RefCell::new(VecDeque::new()),
             out_of_order_fin: Cell::new(Option::None),
-            receiver: Receiver::new(receiver_seq_no, receiver_seq_no),
+            receiver: Receiver::new(
+                receiver_seq_no,
+                receiver_seq_no,
+                receiver_seq_no + SeqNumber::from(receiver_advertised_window),
+            ),
             user_is_done_sending: Cell::new(false),
             cc: cc_constructor(sender_mss, sender_seq_no, congestion_control_options),
             retransmit_deadline: WatchedValue::new(None),
@@ -958,6 +974,15 @@ impl ControlBlock {
 
         let sent_fin: bool = header.fin;
 
+        // Remember the window this segment advertises, as the peer reads it.  The peer drops a segment from before
+        // SND.UNA (the probe for a FIN behind a zero window) without looking at its window.
+        if header.seq_num >= self.sender.send_unacked.get() {
+            let window: u32 = (header.window_size as u32) << self.window_scale;
+            self.receiver
+                .advertised_edge
+                .set(header.ack_num + SeqNumber::from(window));
+        }
+
         // Prepare description of TCP segment to send.
         // TODO: Change this to call lower levels to fill in their header information, handle routing, ARPing, etc.
         let segment = TcpSegment {
@@ -1039,10 +1064,9 @@ impl ControlBlock {
             return Poll::Pending;
         }
 
-        let old_window: u32 = self.get_receive_window_size();
         match self.receiver.pop(size) {
             Ok(Some(segment)) => {
-                self.announce_reopened_window(old_window);
+                self.announce_reopened_window();
                 Poll::Ready(Ok(segment))
             },
             Ok(None) => {
@@ -1053,16 +1077,28 @@ impl ControlBlock {
         }
     }
 
-    // Receiver silly window syndrome avoidance (RFC 1122 section 4.2.3.3): once a read reopens the window past
-    // min(MSS, buffer / 2), tell the peer, so that a peer blocked on a small or zero window does not have to wait for
-    // its persist timer.
-    fn announce_reopened_window(&self, old_window: u32) {
-        let threshold: u32 = cmp::min(
-            self.tcp_config.get_advertised_mss() as u32,
-            self.receive_buffer_size / 2,
-        );
-        if old_window < threshold
-            && self.get_receive_window_size() >= threshold
+    // Receiver silly window syndrome avoidance (RFC 9293 section 3.8.6.2.2), measured against the window the peer was
+    // last told.  ACKs sent while data was unread may have left that window small although reads have opened ours
+    // since: the peer then holds back a segment that doesn't fit, and would hear of the space only through the delayed
+    // ACK.
+    //
+    // A peer with less than one MSS left is told once half of the buffer is open and the update gives it at least one
+    // MSS more, which both hold at the latest when everything is read.  Announcing at one MSS would send an ACK for
+    // nearly every read of a busy connection.  Until the update, a blocked peer has its persist timer.
+    fn announce_reopened_window(&self) {
+        let receive_next: SeqNumber = self.receiver.receive_next.get();
+        let advertised_edge: SeqNumber = self.receiver.advertised_edge.get();
+        if advertised_edge >= receive_next + SeqNumber::from(self.window_update_threshold) {
+            return;
+        }
+
+        let advertised: u32 = if advertised_edge > receive_next {
+            (advertised_edge - receive_next).into()
+        } else {
+            0
+        };
+        let window: u32 = (self.get_receive_window_size() >> self.window_scale) << self.window_scale;
+        if window >= cmp::max(self.receive_buffer_size / 2, advertised + self.window_update_threshold)
             && matches!(
                 self.state.get(),
                 State::Established | State::FinWait1 | State::FinWait2
@@ -1271,6 +1307,7 @@ mod reset_tests {
                 Duration::from_millis(10),
                 1024,
                 0,
+                1024,
                 SeqNumber::from(1000),
                 1024,
                 0,
