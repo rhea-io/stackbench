@@ -16,6 +16,8 @@ from harness import load, plan as planning, plugins
 from harness.process import Failure
 import stacks
 
+import masstree_server
+
 HERE = Path(__file__).resolve().parent
 PLUGIN = plugins.load("masstree")
 HOST = type(PLUGIN).budget.__globals__
@@ -108,7 +110,7 @@ class PlanTest(unittest.TestCase):
 
     def test_the_runs_own_load_settings(self):
         # mtd listens with a backlog of 4096: c=256 and 105 fixed-rate connections fit every 4-owner stack
-        self.assertEqual(PLUGIN.listen_backlog, 4096)
+        self.assertEqual((PLUGIN.listen_backlog, masstree_server.LISTEN_BACKLOG), (4096, 4096))
         stock, *variants = PLUGIN.variants
         self.assertEqual((stock.listen_backlog, [v.listen_backlog for v in variants]), (100, [None] * len(variants)))
         selected = planning.select(PLUGIN, False, ["linux,ntcp,ix"])

@@ -32,6 +32,7 @@ let
     d=$out/share/stackbench-plugin
     install -Dm444 ${./guest.py} $d/guest.py
     install -Dm444 ${./masstree_client.py} $d/masstree_client.py
+    install -Dm444 ${./masstree_server.py} $d/masstree_server.py
     install -Dm444 ${builds} $d/builds.json
     install -Dm444 ${buildsTrace} $d/builds-trace.json
     mkdir -p $out/bin

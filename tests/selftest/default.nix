@@ -18,6 +18,7 @@ let
       ../stacks
       ../smoke
       ../trace
+      ../launch
       (lib.fileset.maybeMissing ../benchmarks)
       ./.
     ];

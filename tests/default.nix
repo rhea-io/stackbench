@@ -83,11 +83,14 @@ let
     plugins = { inherit smoke; } // plugins;
   };
 
+  # bin/stackbench-launch of each cell (tests/launch), the flake's `launch`.
+  launch = import ./launch { inherit pkgs evalsync benchmarks; };
+
   # Every vendored component's upstream report (tests/upstream).
   upstream = import ./upstream { inherit pkgs libs; };
 in
 {
-  inherit defaultKernel hostTools bareTools selftest smoke profileTools traceTools provenance upstream;
+  inherit defaultKernel hostTools bareTools selftest smoke profileTools traceTools provenance upstream launch;
   benchmarks = plugins;
   kernels = lib.mapAttrs (_: kp: kp.kernel.version) kernelPackages;
   agent = guest.agent;

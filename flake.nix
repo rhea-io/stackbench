@@ -355,6 +355,8 @@
           in
           {
             inherit tests benchmarks-trace benchmarks-symbols;
+            # nix build .#launch.masstree.linux: how a cell starts on a server (tests/launch)
+            inherit (tests) launch;
 
             stacks = {
               gvisor = stackOf gvisor.makeGvisor;
@@ -438,7 +440,7 @@
       {
         # Use legacyPackages for nested structure (nix build .#stacks.ix, etc.)
         legacyPackages = {
-          inherit (release) stacks frameworks tests benchmarks benchmarks-trace benchmarks-symbols;
+          inherit (release) stacks frameworks tests benchmarks benchmarks-trace benchmarks-symbols launch;
 
           tools = {
             latency-trace = release.tests.traceTools;

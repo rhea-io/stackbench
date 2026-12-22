@@ -18,21 +18,22 @@ version, written at exit, is kept as owner-stats.json. Where a stack pins owner 
 (OWNER_PINNED: IX, through socket-mux), every point's observed mtd threads are checked after the
 sweep (pin_problems(); case.json's "mtd_pins"): a thread allowed a CPU outside the target CPUs, or a
 target CPU without exactly one busy thread allowed that CPU alone (mtd names no thread: its owner),
-is a problem of the case. SIGINT stops mtd (its only clean exit). The helper module masstree_client
-is installed next to this file.
+is a problem of the case. SIGINT stops mtd (its only clean exit). The helper modules masstree_client
+and masstree_server (mtd's command line) are installed next to this file.
 """
 import json
 from pathlib import Path
 import re
-from signal import SIGINT, SIGKILL
+from signal import SIGKILL
 import time
 
 import load
 from plugin import GuestPlugin, Server
 from stacks.platform import cpu_set
 
+import masstree_server
+
 HERE = Path(__file__).resolve().parent
-EXECUTABLE = "bin/mtd"
 # In the guest root: the client's interpreter.
 PYTHON = "bin/masstree-test-python"
 CLIENT = HERE / "masstree_client.py"
@@ -168,10 +169,8 @@ class Masstree(GuestPlugin):
         ctx.masstree_last_probe = 0.0
 
     def server(self, ctx):
-        argv = [f"{ctx.paths['variant']}/{EXECUTABLE}", "--no-log", f"--threads={ctx.case['owners']}",
-                f"--port={ctx.config['port']}"]
-        if ctx.native.get("args"):
-            argv += ["--", *ctx.native["args"]]
+        argv = masstree_server.argv(ctx.paths["variant"], ctx.case["owners"], ctx.config["port"],
+                                    ctx.native.get("args"))
         env = {} if ctx.config["stock"] else dict(MASSTREE_MUX_STATS=str(ctx.work / STATS_FILE))
         ctx.masstree.update(argv=argv, env=env, cpus=ctx.cpus["target"])
         return Server(argv, env=env)
@@ -256,7 +255,7 @@ class Masstree(GuestPlugin):
         """SIGINT (mtd's quit) and a clean exit within the stop budget, else SIGKILL and a problem."""
         seconds = ctx.config["seconds"]
         try:
-            code, signal = ctx.stop_server(SIGINT, seconds["stop"]), "SIGINT"
+            code, signal = ctx.stop_server(masstree_server.STOP, seconds["stop"]), "SIGINT"
         except Exception:
             code, signal = ctx.stop_server(SIGKILL, seconds["kill"]), "SIGKILL"
         ctx.masstree["stop"] = dict(signal=signal, exit_status=code)

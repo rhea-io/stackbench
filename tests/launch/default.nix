@@ -1,0 +1,68 @@
+# bin/stackbench-launch of each cell (launch.py): how the application of `benchmarks` on the stack starts on a
+# server, for a runner outside the live tests (Rhea). A package per cell beside its variant, never a part of it: a
+# launcher's edit builds no application, and the package holds the program alone, which names the variant and what
+# the stack needs beside it by their store paths. The program is the live tests' own code: tests/stacks and each
+# plugin's <app>_server.py.
+{ pkgs, evalsync, benchmarks }:
+let
+  inherit (pkgs) lib;
+
+  # The cells whose launcher is written, by application.
+  cells = {
+    masstree = [ "linux" ];
+  };
+
+  source = lib.fileset.toSource {
+    root = ./..;
+    fileset = lib.fileset.unions [
+      ./launch.py
+      ../stacks/__init__.py
+      ../stacks/native.py
+      ../benchmarks/masstree/masstree_server.py
+    ];
+  };
+  library = pkgs.runCommand "stackbench-launch-library" { } ''
+    install -Dm444 -t $out ${source}/launch/launch.py ${source}/benchmarks/*/*_server.py
+    install -Dm444 -t $out/stacks ${source}/stacks/*.py
+  '';
+
+  makeLaunch = app: stack:
+    let
+      variant = benchmarks.${app}.${stack};
+      cell = {
+        inherit app stack;
+        variant = "${variant}";
+        # Linux's socket-mux has no backendLibs ("").
+        paths = lib.filterAttrs (_: path: path != "") { backendLibs = "${variant.backendLibs}"; };
+      };
+      package = pkgs.writeTextFile {
+        name = "stackbench-launch-${app}-${stack}";
+        destination = "/bin/stackbench-launch";
+        executable = true;
+        # -I: neither the environment nor the caller's directory adds a module; -B: nothing is written.
+        text = ''
+          #!${pkgs.python3}/bin/python3 -IB
+          import json
+          import sys
+
+          sys.path.insert(0, "${library}")
+          import launch
+
+          sys.exit(launch.main(json.loads(${builtins.toJSON (builtins.toJSON cell)})))
+        '';
+      };
+    in
+    package // {
+      # The cell started as the launcher's output says, on loopback: `nix build
+      # .#launch.masstree.linux.tests.loopback`. The kernel's stack alone serves there.
+      tests = lib.optionalAttrs (stack == "linux") {
+        loopback = pkgs.runCommand "stackbench-launch-${app}-${stack}-loopback" { } ''
+          install -Dm444 ${./loopback.py} loopback.py
+          install -Dm444 ${../benchmarks/masstree/masstree_client.py} masstree_client.py
+          timeout 300 ${evalsync.python}/bin/python -B loopback.py ${package}/bin/stackbench-launch
+          touch $out
+        '';
+      };
+    };
+in
+lib.mapAttrs (app: stacks: lib.genAttrs stacks (makeLaunch app)) cells
