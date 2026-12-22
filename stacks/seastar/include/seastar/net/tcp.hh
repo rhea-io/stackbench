@@ -362,6 +362,9 @@ private:
             uint32_t ssthresh;
             // Duplicated ACKs
             uint16_t dupacks = 0;
+            // The window of the last incoming ACK. The send window above keeps
+            // that of the last ACK for new data
+            uint32_t last_ack_window = 0;
             unsigned syn_retransmit = 0;
             unsigned fin_retransmit = 0;
             uint32_t limited_transfer = 0;
@@ -1140,6 +1143,7 @@ void tcp<InetTraits>::tcb::init_from_options(tcp_hdr* th, uint8_t* opt_start, ui
 
     _rcv.window = get_default_receive_window_size();
     _snd.window = th->window << _snd.window_scale;
+    _snd.last_ack_window = _snd.window;
 
     // Segment sequence number used for last window update
     _snd.wl1 = th->seq;
@@ -1451,14 +1455,15 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                 (packets_out > 0) && !_snd.data.empty() && seg_len == 0 &&
                 th->f_fin == 0 && th->f_syn == 0 &&
                 th->ack == _snd.unacknowledged &&
-                uint32_t(th->window << _snd.window_scale) == _snd.window) {
+                uint32_t(th->window << _snd.window_scale) == _snd.last_ack_window) {
                 // Note:
                 // RFC793 states:
                 // If the ACK is a duplicate (SEG.ACK < SND.UNA), it can be ignored
                 // RFC5681 states:
                 // The TCP sender SHOULD use the "fast retransmit" algorithm to detect
                 // and repair loss, based on incoming duplicate ACKs.
-                // Here, We follow RFC5681.
+                // Here, We follow RFC5681. The window it compares is that of
+                // the last incoming ACK, not of the last one for new data.
                 //
                 // After a timeout they are answers to segments sent again that
                 // the peer had, and retransmit_after_timeout() repairs the loss.
@@ -1494,6 +1499,10 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
             } else if (_snd.window == 0 && th->window > 0) {
                 update_window();
                 do_output_data = true;
+            }
+            if (seg_ack == _snd.unacknowledged) {
+                // Not an old ACK, which RFC793 lets us ignore
+                _snd.last_ack_window = th->window << _snd.window_scale;
             }
             retransmit_after_timeout();
         }

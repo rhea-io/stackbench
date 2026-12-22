@@ -4,6 +4,12 @@
  *
  *   fast   One connection loses 3 segments of a flight. The duplicate ACKs of
  *          the others must repair it by fast retransmit, without a timeout.
+ *   moved  The same, and the duplicate ACKs' window is not that of the last ACK
+ *          for new data, as after a read of the server in between. RFC 5681 2
+ *          compares it with the last incoming ACK's: again no timeout.
+ *   updates One connection loses a segment, and the window moves with each ACK
+ *          that follows. Those are window updates, not duplicates: only the
+ *          timeout may send the segment again.
  *   deflate One connection loses segment 0, segment 150 each time it is sent and
  *          all but the first duplicate ACKs. The ACK of 0..149 is larger than
  *          the congestion window, which RFC 6582 3.2 deflates by it: no new
@@ -106,6 +112,8 @@ static struct {
     bool close_window = false; // the server's ACKs advertise a window of 0
     bool few_dups = false;     // loses the server's 5th and later duplicate ACKs
     unsigned dups = 0;
+    unsigned dup_windows = 0;  // so many other windows the duplicate ACKs take in turn
+    unsigned dup_window = 0;
     int64_t lose_at = -1;      // loses whatever carries this byte of the flight
     unsigned lost_at = 0;      // how often it did
     uint32_t base = 0;         // the flight's first sequence number
@@ -130,14 +138,17 @@ static int wire_filter(uint8_t* frame, uint32_t len) {
     auto* th = reinterpret_cast<rte_tcp_hdr*>(reinterpret_cast<uint8_t*>(ip) + rte_ipv4_hdr_len(ip));
     const unsigned payload = rte_be_to_cpu_16(ip->total_length) - rte_ipv4_hdr_len(ip) - (th->data_off >> 4) * 4;
     if (th->dst_port != rte_cpu_to_be_16(port)) {
-        // A constant window: the sender counts no duplicate ACK whose window is
-        // not that of the last ACK for new data, and the server's reads move it.
+        const uint32_t ack = rte_be_to_cpu_32(th->recv_ack);
+        // A constant window, unless a case moves it: the sender counts no
+        // duplicate ACK whose window is not that of the ACK before it, and the
+        // server's reads move it.
         if (!(th->tcp_flags & RTE_TCP_SYN_FLAG)) {
-            th->rx_win = wire.close_window ? 0 : rte_cpu_to_be_16(32768);
+            const bool moved = wire.dup_windows && ack == wire.acked;
+            const uint16_t window = moved ? 32767 - wire.dup_window++ % wire.dup_windows : 32768;
+            th->rx_win = wire.close_window ? 0 : rte_cpu_to_be_16(window);
             th->cksum = 0;
             th->cksum = rte_ipv4_udptcp_cksum(ip, th);
         }
-        const uint32_t ack = rte_be_to_cpu_32(th->recv_ack);
         if (wire.few_dups && ack == wire.acked && ++wire.dups > 3) {
             return 1;
         }
@@ -306,17 +317,33 @@ int main(int argc, char** argv) {
                 return s;
             };
 
-            fmt::print("fast: segments 10, 40 and 41 lost\n");
-            auto* one = connect();
-            lose_flight([] (unsigned i) { return i == 10 || i == 40 || i == 41; }, false);
-            const auto start = steady::now();
+            stream* one = nullptr;
+            for (const bool moved : {false, true}) {
+                fmt::print("{}: segments 10, 40 and 41 lost\n", moved ? "moved" : "fast");
+                one = connect();
+                lose_flight([] (unsigned i) { return i == 10 || i == 40 || i == 41; }, false);
+                wire.dup_windows = moved;
+                const auto start = steady::now();
+                one->write(flight_bytes);
+                wait_until(5s, [one] { return one->done(); });
+                expect_range("milliseconds to the last byte",
+                             std::chrono::duration_cast<std::chrono::milliseconds>(steady::now() - start).count(), 0, 900);
+                // The whole of an unacknowledged segment goes again, which the port
+                // had cut to several with --port-tso.
+                expect_range("bytes sent", wire.flight, flight_bytes + wire.lost, 2 * flight_bytes);
+                sleep(300ms).get();
+            }
+
+            fmt::print("updates: segment 10 lost\n");
+            one = connect();
+            lose_flight([] (unsigned i) { return i == 10; }, false);
+            wire.dup_windows = 2;
             one->write(flight_bytes);
+            sleep(500ms).get();
+            expect_range("ACKs that moved the window", wire.dup_window, 3, flight);
+            expect_range("largest segment sent again", wire.resent, 0, 0);
             wait_until(5s, [one] { return one->done(); });
-            expect_range("milliseconds to the last byte",
-                         std::chrono::duration_cast<std::chrono::milliseconds>(steady::now() - start).count(), 0, 900);
-            // The whole of an unacknowledged segment goes again, which the port
-            // had cut to several with --port-tso.
-            expect_range("bytes sent", wire.flight, flight_bytes + wire.lost, 2 * flight_bytes);
+            expect_range("bytes missing", one->written - one->received, 0, 0);
             sleep(300ms).get();
 
             fmt::print("deflate: segments 0 and, twice, 150 lost\n");
