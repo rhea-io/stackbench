@@ -1,20 +1,80 @@
-"""bin/stackbench-launch (tests/launch) for memcached and h2o: the command lines, the files h2o serves, their limits
-and how their threads get onto their CPUs."""
+"""bin/stackbench-launch (tests/launch) for memcached and h2o: the command lines on every stack that has a launcher,
+the files h2o serves, their limits and how their threads get onto their CPUs."""
 import hashlib
 import json
 import os
+import shutil
 import unittest
 from unittest import mock
 
 import selftest.support as support
-from selftest.test_launch import Host
+from selftest.test_launch import CELL, Host
 
 import h2o_documents as documents
+import stack_caladan
+import stacks
 
 ROOT = ((1000, False), (0, True))
+# The stacks with a launcher, which default.nix finds the same way.
+STACKS = sorted(path.stem.removeprefix("stack_") for path in (support.TESTS / "launch").glob("stack_*.py"))
 
 
-class MemcachedTest(Host):
+class AppHost(Host):
+    """The host also ready for Caladan, its modules in a root of their own (stack_caladan.py), and for Seastar."""
+
+    def setUp(self):
+        super().setUp()
+        cpuidle = self.root / "sys/devices/system/cpu/cpuidle"
+        extra = self.tmp / "modules/lib/modules" / os.uname().release / "extra"
+        for path, text in ((cpuidle / "current_driver", "intel_idle\n"), (cpuidle / "current_governor_ro", "menu\n"),
+                           (extra / "ksched.ko", "")):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        # Seastar's preload must exist
+        self.dpdk = str(self.tmp / "dpdk")
+        pmd = self.tmp / "dpdk/lib/librte_net_mlx5.so"
+        pmd.parent.mkdir(parents=True)
+        pmd.touch()
+        patch = mock.patch.object(stack_caladan.STACK, "root", self.root)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def on(self, stack, cell, threads):
+        """The output of the cell <cell> on the stack <stack>, started by no root, and the files it wrote."""
+        for path in self.dir.iterdir():
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+        with mock.patch.object(self, "cell", cell), mock.patch.object(os, "geteuid", return_value=1000):
+            output = self.launch(stack, cpus=list(range(1, 9)), app=dict(threads=threads),
+                                 stack=dict(modules=str(self.tmp / "modules")) if stack == "caladan" else {})
+        return output, {str(p.relative_to(self.dir)): p.read_bytes() for p in self.dir.rglob("*") if p.is_file()}
+
+    def check_every_stack(self, command, own=()):
+        """On every stack, with every number of threads it serves with, the cell is Masstree's (which each stack's own
+        test states whole) but for the application: its name, its stop signal, its command <command>(threads, cpus),
+        cpus the CPUs the launcher has it bind its threads to (Stack.app_pins), and its own files, <own>."""
+        self.assertLessEqual({"linux", "ntcp", "caladan", "tas", "gvisor", "iip"}, set(STACKS))
+        for stack in STACKS:
+            for threads in (n for n in (1, 2) if n in stacks.supported_owners(stack)):
+                cpus = list(range(1, threads + 1)) if stack == "linux" else []
+                expected = command(threads, cpus)
+                if expected is None:
+                    continue
+                with self.subTest(stack=stack, threads=threads):
+                    masstree, wanted = self.on(stack, CELL, threads)
+                    found, written = self.on(stack, self.cell, threads)
+                    mtd = [f"{CELL['variant']}/bin/mtd", "--no-log", f"--threads={threads}", "--port=2117",
+                           *(["--pin", f"--cores={','.join(map(str, cpus))}"] if cpus else [])]
+                    last = masstree["processes"][-1]
+                    at = last["argv"].index(mtd[0])
+                    self.assertEqual(last["argv"][at:at + len(mtd)], mtd)
+                    last.update(name=self.cell["app"], stop="SIGTERM",
+                                argv=[*last["argv"][:at], *expected, *last["argv"][at + len(mtd):]])
+                    self.assertEqual(found, masstree)
+                    self.assertEqual({name: written.pop(name) for name in wanted}, wanted)
+                    self.assertEqual({name.split("/")[0] for name in written}, set(own))
+
+
+class MemcachedTest(AppHost):
     cell = dict(app="memcached", stack="linux", variant=support.store("memcached"), paths={})
 
     def test_on_linux(self):
@@ -26,6 +86,12 @@ class MemcachedTest(Host):
                                                  *(["-u", "root"] if root else [])],
                          env={}, cpus=[1], ready=dict(evalsync=True), stop="SIGTERM")]))
         self.assertEqual(list(self.dir.iterdir()), [])
+
+    def test_on_every_stack(self):
+        # two threads are refused where the launcher would have it bind them
+        self.check_every_stack(lambda threads, cpus: None if len(cpus) > 1 else [
+            f"{self.cell['variant']}/bin/memcached", "-U", "0", "-l", "10.10.1.2", "-p", "2117", "-t", str(threads),
+            "-m", "1024", "-c", "1280"])
 
     def test_its_connections(self):
         # the input's and room to spare, up to what its listener holds
@@ -41,7 +107,7 @@ class MemcachedTest(Host):
                      r"own CPU, not 2", cpus=[4, 2], app=dict(threads=2))
 
 
-class H2OTest(Host):
+class H2OTest(AppHost):
     cell = dict(app="h2o", stack="linux", variant=support.store("h2o"), paths={})
 
     def conf(self, threads, root=False):
@@ -58,6 +124,21 @@ class H2OTest(Host):
                     dict(name="h2o", argv=[f"{self.cell['variant']}/bin/h2o", "-c", str(self.dir / "h2o.conf")], env={},
                          cpus=[1], ready=dict(evalsync=True), stop="SIGTERM")]))
                 self.assertEqual((self.dir / "h2o.conf").read_text().splitlines(), self.conf("[1]", root))
+
+    def test_on_every_stack(self):
+        def command(threads, cpus):
+            return [f"{self.cell['variant']}/bin/h2o", "-c", str(self.dir / "h2o.conf")]
+        self.check_every_stack(command, own=("docs", "documents.json", "h2o.conf"))
+
+    def test_its_threads_on_every_stack(self):
+        # a list of CPUs asks the executor to bind the threads, which it does on Linux, TAS, VPP and gVisor only; the
+        # launcher asks for it on Linux alone
+        for stack in STACKS:
+            for threads in (n for n in (1, 2) if n in stacks.supported_owners(stack)):
+                with self.subTest(stack=stack, threads=threads):
+                    _, written = self.on(stack, self.cell, threads)
+                    self.assertEqual(written["h2o.conf"].decode().splitlines()[0],
+                                     f"num-threads: {list(range(1, threads + 1)) if stack == 'linux' else threads}")
 
     def test_what_it_refuses(self):
         # before it writes a file

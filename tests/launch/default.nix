@@ -2,18 +2,18 @@
 # server, for a runner outside the live tests (Rhea). A package per cell beside its variant, never a part of it: a
 # launcher's edit builds no application, and the package holds the program alone, which names the variant and what
 # the stack needs beside it by their store paths. The program is the live tests' own code: tests/stacks and each
-# plugin's <app>_server.py. A new cell is an entry of `cells`, with app_<app>.py and stack_<stack>.py beside launch.py.
+# plugin's <app>_server.py.
 { pkgs, evalsync, benchmarks }:
 let
   inherit (pkgs) lib;
 
-  # The cells whose launcher is written, by application.
-  cells = {
-    masstree = [ "linux" "ntcp" "caladan" "tas" "vpp" "gvisor" "iip" "ix" "demikernel" "fstack" "mtcp" "seastar" ];
-    memcached = [ "linux" ];
-    h2o = [ "linux" ];
-    spdk = [ "linux" "ntcp" "caladan" ];
-  };
+  # A cell for every application on every stack: app_<app>.py by stack_<stack>.py, found by their names. A new one of
+  # either brings its cells with it.
+  named = prefix: lib.concatMap
+    (name: lib.optional (lib.hasPrefix prefix name) (lib.removeSuffix ".py" (lib.removePrefix prefix name)))
+    (lib.attrNames (builtins.readDir ./.));
+  applications = named "app_";
+  stacks = named "stack_";
 
   source = lib.fileset.toSource {
     root = ./..;
@@ -80,4 +80,4 @@ let
       };
     };
 in
-lib.mapAttrs (app: stacks: lib.genAttrs stacks (makeLaunch app)) cells
+lib.genAttrs applications (app: lib.genAttrs stacks (makeLaunch app))
