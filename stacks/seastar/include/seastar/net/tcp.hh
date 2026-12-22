@@ -1807,13 +1807,17 @@ void tcp<InetTraits>::tcb::connect() {
 
 template <typename InetTraits>
 packet tcp<InetTraits>::tcb::read() {
-    packet p;
-    for (auto&& q : _rcv.data) {
-        p.append(std::move(q));
+    // One queued segment per call, never the queue as one packet: that packet
+    // chains a deleter per segment, and freeing the chain recurses. 32 MiB of
+    // 1448-byte segments took 370 KB of the reader's stack, 128 KiB in a
+    // seastar::thread, and overwrote the heap below it.
+    if (_rcv.data.empty()) {
+        return packet();
     }
-    _rcv.data_size = 0;
-    _rcv.data.clear();
-    _rcv.window = get_default_receive_window_size();
+    auto p = std::move(_rcv.data.front());
+    _rcv.data.pop_front();
+    _rcv.data_size -= p.len();
+    _rcv.window = get_modified_receive_window_size();
     return p;
 }
 

@@ -3,8 +3,10 @@
  * hugepages): a client writes 1 MiB buffers to a server that doesn't read
  * until both stall. The server must have taken 32 MiB (its receive buffer,
  * advertised as window 32768 at window scale 10) and the client must hold
- * 32 MiB more (its send queue) before a write waits. Then the server reads
- * everything.
+ * 32 MiB more (its send queue) before a write waits. Then the server reads one
+ * segment, which must open the window by that segment alone, waits for the
+ * stall again and reads everything on this seastar::thread, whose stack is
+ * 128 KiB: the queue it empties holds one buffer per received segment.
  *
  *   dpdk_tcp_buffers_test <seastar native options>
  */
@@ -106,22 +108,28 @@ int main(int argc, char** argv) {
                 return out.write(data.share()).then([&written] { written += chunk; });
             }).then([&out] { return out.close(); });
 
-            // Stalled: the server advertised a zero window and neither the
-            // writes nor the payload sent moved for a second.
-            const auto deadline = std::chrono::steady_clock::now() + 60s;
-            int64_t last_written = -1;
-            uint64_t last_payload = 0;
-            for (unsigned still = 0; still < 20;) {
-                if (std::chrono::steady_clock::now() > deadline) {
-                    throw std::runtime_error(fmt::format("no stall in 60 s: written {}, payload sent {}, zero windows {}",
-                                                         written, rec.new_payload, rec.zero_windows));
+            // Stalled: the server advertised a zero window and, but for window
+            // probes, neither the writes nor the payload sent moved for 1.2 s,
+            // longer than the first probe's second.
+            auto wait_for_stall = [&] {
+                const auto deadline = std::chrono::steady_clock::now() + 60s;
+                int64_t last_written = -1;
+                uint64_t last_payload = 0;
+                for (unsigned still = 0; still < 24;) {
+                    if (std::chrono::steady_clock::now() > deadline) {
+                        throw std::runtime_error(fmt::format("no stall in 60 s: written {}, payload sent {}, zero windows {}",
+                                                             written, rec.new_payload, rec.zero_windows));
+                    }
+                    sleep(50ms).get();
+                    const bool moved = written != last_written || rec.new_payload > last_payload + probes;
+                    still = rec.zero_windows && !moved ? still + 1 : 0;
+                    if (moved) {
+                        last_written = written;
+                        last_payload = rec.new_payload;
+                    }
                 }
-                sleep(50ms).get();
-                const bool moved = written != last_written || rec.new_payload != last_payload;
-                still = rec.zero_windows && !moved ? still + 1 : 0;
-                last_written = written;
-                last_payload = rec.new_payload;
-            }
+            };
+            wait_for_stall();
             const int64_t taken = rec.new_payload;
             const int64_t queued = written + chunk - taken;
             fmt::print("stalled: written {}, payload sent {}, zero windows {}, TX segments {}, loopback overflows {}\n",
@@ -141,15 +149,25 @@ int main(int argc, char** argv) {
             expect_range("bytes queued with the waiting write", queued, buffer - probes,
                          buffer + chunk - 1);
 
-            auto in = conn.connection.input();
+            auto in = conn.connection.input().detach();
             int64_t received = 0;
-            for (auto buf = in.read().get(); !buf.empty(); buf = in.read().get()) {
+            auto check = [&received] (const temporary_buffer<char>& buf) {
                 for (size_t i = 0; i < buf.size(); i++) {
                     if (buf[i] != char((received + i) % chunk % 251)) {
                         throw std::runtime_error(fmt::format("received byte {} differs", received + i));
                     }
                 }
                 received += buf.size();
+            };
+            auto buf = in.get().get();
+            check(buf);
+            const int64_t first = buf.size();
+            wait_for_stall();
+            expect_range("bytes the server took after one read", int64_t(rec.new_payload), taken,
+                         buffer + first + 2 * probes);
+            while (!buf.empty()) {
+                buf = in.get().get();
+                check(buf);
             }
             writer.get();
             in.close().get();
