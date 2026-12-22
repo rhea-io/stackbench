@@ -8,6 +8,7 @@
 use crate::runtime::network::consts::{
     DEFAULT_MSS,
     MAX_MSS,
+    MAX_SEND_BUFFER_SIZE,
     MAX_WINDOW_SCALE,
     MIN_MSS,
 };
@@ -30,6 +31,8 @@ pub struct TcpConfig {
     receive_window_size: u16,
     /// Scaling Factor for Window Size
     window_scale: u8,
+    /// Bytes Held for Sending, Unsent and Unacknowledged (None: a Number of Unsent Segments)
+    send_buffer_size: Option<u32>,
     /// Timeout for Delayed ACKs
     ack_delay_timeout: Duration,
     /// Offload Checksum to Hardware When Receiving?
@@ -51,6 +54,7 @@ impl TcpConfig {
         handshake_timeout: Option<Duration>,
         receive_window_size: Option<u16>,
         window_scale: Option<u8>,
+        send_buffer_size: Option<u32>,
         ack_delay_timeout: Option<Duration>,
         rx_checksum_offload: Option<bool>,
         tx_checksum_offload: Option<bool>,
@@ -71,6 +75,9 @@ impl TcpConfig {
         }
         if let Some(value) = window_scale {
             options = options.set_window_scale(value);
+        }
+        if let Some(value) = send_buffer_size {
+            options = options.set_send_buffer_size(value);
         }
         if let Some(value) = ack_delay_timeout {
             options = options.set_ack_delay_timeout(value);
@@ -108,6 +115,11 @@ impl TcpConfig {
     /// Gets the window scale in the target [TcpConfig]
     pub fn get_window_scale(&self) -> u8 {
         self.window_scale
+    }
+
+    /// Gets the send buffer size in the target [TcpConfig]
+    pub fn get_send_buffer_size(&self) -> Option<u32> {
+        self.send_buffer_size
     }
 
     /// Gets the acknowledgement delay timeout in the target [TcpConfig].
@@ -161,6 +173,14 @@ impl TcpConfig {
         self
     }
 
+    /// Sets the send buffer size in the target [TcpConfig]: at least the largest buffer that one push can hand over.
+    fn set_send_buffer_size(mut self, value: u32) -> Self {
+        assert!(value >= u16::MAX as u32);
+        assert!(value <= MAX_SEND_BUFFER_SIZE);
+        self.send_buffer_size = Some(value);
+        self
+    }
+
     /// Sets the acknowledgement delay timeout in the target [TcpConfig].
     fn set_ack_delay_timeout(mut self, value: Duration) -> Self {
         assert!(value <= Duration::from_millis(500));
@@ -184,6 +204,7 @@ impl Default for TcpConfig {
             receive_window_size: 0xffff,
             ack_delay_timeout: Duration::from_millis(5),
             window_scale: 0,
+            send_buffer_size: None,
             rx_checksum_offload: false,
             tx_checksum_offload: false,
         }
@@ -212,6 +233,7 @@ mod tests {
         crate::ensure_eq!(config.get_handshake_timeout(), Duration::from_secs(3));
         crate::ensure_eq!(config.get_receive_window_size(), 0xffff);
         crate::ensure_eq!(config.get_window_scale(), 0);
+        crate::ensure_eq!(config.get_send_buffer_size(), None);
         crate::ensure_eq!(config.get_rx_checksum_offload(), false);
         crate::ensure_eq!(config.get_tx_checksum_offload(), false);
 

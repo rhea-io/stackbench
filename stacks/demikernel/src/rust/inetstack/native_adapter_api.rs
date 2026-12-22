@@ -29,7 +29,7 @@ fn stack(ip: Ipv4Addr, mac: MacAddress, mss: usize) -> (InetStack, Rc<TestRuntim
         Some(HashMap::from([(ALICE_IPV4, ALICE_MAC), (BOB_IPV4, BOB_MAC)])),
         Some(false),
     );
-    let tcp = TcpConfig::new(Some(mss), None, None, None, None, None, None, None);
+    let tcp = TcpConfig::new(Some(mss), None, None, None, None, None, None, None, None);
     let rt = Rc::new(TestRuntime::new(
         Instant::now(),
         arp.clone(),

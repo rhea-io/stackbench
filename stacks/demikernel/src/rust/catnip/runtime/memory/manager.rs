@@ -73,8 +73,8 @@ pub struct MemoryManager {
 /// Associated Functions for Memory Managers
 impl MemoryManager {
     /// Instantiates a memory manager.
-    pub fn new(max_body_size: usize) -> Result<Self, Error> {
-        let memory_config: MemoryConfig = MemoryConfig::new(None, None, Some(max_body_size), None, None);
+    pub fn new(max_body_size: usize, body_pool_size: Option<usize>) -> Result<Self, Error> {
+        let memory_config: MemoryConfig = MemoryConfig::new(None, None, Some(max_body_size), body_pool_size, None);
 
         Ok(Self {
             inner: Rc::new(Inner::new(memory_config)?),
@@ -236,6 +236,11 @@ impl MemoryManager {
     /// TODO: Review the need of this function after we are done with the refactor of the DPDK runtime.
     pub fn body_pool(&self) -> *mut rte_mempool {
         self.inner.body_pool.into_raw()
+    }
+
+    /// Returns the number of buffers in the underlying body pool.
+    pub fn body_pool_size(&self) -> usize {
+        self.inner.config.get_body_pool_size()
     }
 }
 

@@ -110,7 +110,7 @@ fn host(ip: Ipv4Addr, mac: MacAddress, now: Instant, window: u16, scale: u8) -> 
         Some(HashMap::from([(ALICE_IPV4, ALICE_MAC), (BOB_IPV4, BOB_MAC)])),
         Some(false),
     );
-    let tcp = TcpConfig::new(Some(MSS), None, None, Some(window), Some(scale), None, None, None);
+    let tcp = TcpConfig::new(Some(MSS), None, None, Some(window), Some(scale), None, None, None, None);
     let rt = Rc::new(TestRuntime::new(now, arp.clone(), UdpConfig::default(), tcp.clone(), mac, ip));
     let stack = InetStack::new(
         rt.clone(),

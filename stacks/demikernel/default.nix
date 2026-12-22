@@ -113,9 +113,9 @@ let
           # Window updates after reads, in memory like the tests above.
           cargo test --frozen --offline --no-default-features --features catnip-libos,mlx4 --lib \
             -j "$NIX_BUILD_CORES" ${pkgs.lib.optionalString (profile == "release") "--release"} tcp::tests::window
-          # Packets that a full TX ring refuses.
+          # Packets that a full TX ring refuses, and the sizes of catnip.yaml.
           cargo test --frozen --offline --no-default-features --features catnip-libos,mlx4 --lib \
-            -j "$NIX_BUILD_CORES" ${pkgs.lib.optionalString (profile == "release") "--release"} catnip::runtime::network
+            -j "$NIX_BUILD_CORES" ${pkgs.lib.optionalString (profile == "release") "--release"} catnip::
           runHook postBuild
         '';
         installPhase = ''

@@ -50,7 +50,8 @@ impl MemoryPool {
 
         // Failed to create memory pool.
         if pool.is_null() {
-            return Err(Fail::new(libc::EAGAIN, "failed to create memory pool"));
+            let cause: String = format!("failed to create memory pool {:?} of {} buffers", name, pool_size);
+            return Err(Fail::new(libc::EAGAIN, &cause));
         }
 
         Ok(Self { pool })

@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-// Tests of the window updates a reading application sends, and of windows beyond 64 KiB.  Two real stacks
+// Tests of the window updates a reading application sends, and of windows and buffers beyond 64 KiB.  Two real stacks
 // share one connection over the in-memory TestRuntime.  Frames move only where a test moves them and the clock stands
 // still unless a test advances it, so an update a test sees after a read is that read's, not the delayed ACK's.
 
@@ -94,7 +94,7 @@ struct Connection {
     now: Instant,
 }
 
-fn engine(now: Instant, mac: MacAddress, ip: Ipv4Addr, window: (u16, u8)) -> Engine {
+fn engine(now: Instant, mac: MacAddress, ip: Ipv4Addr, window: (u16, u8), send_buffer: Option<u32>) -> Engine {
     let arp: ArpConfig = ArpConfig::new(
         Some(Duration::from_secs(600)),
         Some(Duration::from_secs(1)),
@@ -102,7 +102,17 @@ fn engine(now: Instant, mac: MacAddress, ip: Ipv4Addr, window: (u16, u8)) -> Eng
         Some(HashMap::from([(ALICE_IPV4, ALICE_MAC), (BOB_IPV4, BOB_MAC)])),
         Some(false),
     );
-    let tcp: TcpConfig = TcpConfig::new(Some(MSS), None, None, Some(window.0), Some(window.1), None, None, None);
+    let tcp: TcpConfig = TcpConfig::new(
+        Some(MSS),
+        None,
+        None,
+        Some(window.0),
+        Some(window.1),
+        send_buffer,
+        None,
+        None,
+        None,
+    );
     assert_eq!(tcp.get_ack_delay_timeout(), ACK_DELAY);
     let rt: TestRuntime = TestRuntime::new(now, arp, UdpConfig::default(), tcp, mac, ip);
     let scheduler = rt.scheduler.clone();
@@ -177,15 +187,15 @@ fn handshake_frame(frames: &[Frame], scale: Option<Option<u8>>) -> Frame {
 impl Connection {
     /// Receive windows of client and server as their headers carry them, and the server's window scale.
     fn new(client_window: u16, server_window: u16, server_scale: u8) -> Self {
-        Self::with((client_window, 0), (server_window, server_scale))
+        Self::with((client_window, 0), (server_window, server_scale), None)
     }
 
-    /// Receive windows of client and server with their scales.
-    fn with(client_window: (u16, u8), server_window: (u16, u8)) -> Self {
+    /// Receive windows of client and server with their scales, and the client's send buffer.
+    fn with(client_window: (u16, u8), server_window: (u16, u8), send_buffer: Option<u32>) -> Self {
         let mut ctx: Context = Context::from_waker(noop_waker_ref());
         let mut now: Instant = Instant::now();
-        let mut client: Engine = engine(now, ALICE_MAC, ALICE_IPV4, client_window);
-        let mut server: Engine = engine(now, BOB_MAC, BOB_IPV4, server_window);
+        let mut client: Engine = engine(now, ALICE_MAC, ALICE_IPV4, client_window, send_buffer);
+        let mut server: Engine = engine(now, BOB_MAC, BOB_IPV4, server_window, None);
         let address: SocketAddrV4 = SocketAddrV4::new(BOB_IPV4, PORT);
         let ((server_qd, _), client_qd) =
             connection_setup(&mut ctx, &mut now, &mut server, &mut client, PORT, address).unwrap();
@@ -208,8 +218,8 @@ impl Connection {
     ) -> (Self, Frame, Frame) {
         let mut ctx: Context = Context::from_waker(noop_waker_ref());
         let now: Instant = Instant::now();
-        let mut client: Engine = engine(now, ALICE_MAC, ALICE_IPV4, client_window);
-        let mut server: Engine = engine(now, BOB_MAC, BOB_IPV4, LARGE);
+        let mut client: Engine = engine(now, ALICE_MAC, ALICE_IPV4, client_window, None);
+        let mut server: Engine = engine(now, BOB_MAC, BOB_IPV4, LARGE, None);
         let address: SocketAddrV4 = SocketAddrV4::new(BOB_IPV4, PORT);
         let listener: QDesc = server.tcp_socket().unwrap();
         server.tcp_bind(listener, address).unwrap();
@@ -245,6 +255,17 @@ impl Connection {
     fn open_window(&mut self) {
         let segments: Vec<Frame> = self.client_push(2, MSS);
         assert_eq!(self.to_server(&segments).1, 1);
+    }
+
+    /// Pushes buffers of `len` bytes on the client until it refuses one; returns how many it took.
+    fn client_push_all(&mut self, len: usize) -> usize {
+        for count in 0.. {
+            if let Err(e) = try_push(&mut self.client, self.client_qd, len) {
+                assert_eq!(e.errno, libc::EBUSY);
+                return count;
+            }
+        }
+        unreachable!()
     }
 
     /// Pushes `count` buffers of `len` bytes on the client; returns the segments it sends at once.
@@ -543,7 +564,7 @@ fn test_window_update_despite_fin_probe() {
 /// own ACK carries the scaled window of 32 MiB, which the other side may fill at once.
 #[test]
 fn test_scaled_windows_of_handshake() {
-    let mut net: Connection = Connection::with(LARGE, LARGE);
+    let mut net: Connection = Connection::with(LARGE, LARGE, None);
     // 22 segments are 31,900 of 32,768 bytes.
     let segments: Vec<Frame> = net.client_push(30, MSS);
     assert_eq!(segments.len(), 22);
@@ -551,7 +572,7 @@ fn test_scaled_windows_of_handshake() {
     assert_eq!(net.to_server(&segments), (Some(window), 11));
     assert_eq!(sent(&net.client).len(), 8);
 
-    let mut net: Connection = Connection::with(LARGE, LARGE);
+    let mut net: Connection = Connection::with(LARGE, LARGE, None);
     for _ in 0..100 {
         push(&mut net.server, net.server_qd, MSS);
     }
@@ -604,7 +625,7 @@ fn test_window_scale_of_peer_is_limited() {
 /// A window of 32 MiB fills up to the last full segment, and is announced once half of it is open.
 #[test]
 fn test_full_scaled_window() {
-    let mut net: Connection = Connection::with((0xffff, 0), LARGE);
+    let mut net: Connection = Connection::with((0xffff, 0), LARGE, None);
     net.open_window();
     let count: usize = LARGE_SIZE / MSS;
     let segments: Vec<Frame> = net.client_push(count - 1, MSS);
@@ -620,4 +641,104 @@ fn test_full_scaled_window() {
     net.read_silently(unread);
     receive(&mut net.client, &update);
     assert_eq!(sent(&net.client).len(), 1);
+}
+
+/// A send buffer counts bytes, sent or not, until the peer acknowledges them.  The FIN needs no room in it.
+#[test]
+fn test_send_buffer_of_bytes() {
+    let mut net: Connection = Connection::with((0xffff, 0), (0xffff, 0), Some(100_000));
+    assert_eq!(net.client_push_all(MSS), 68);
+    let segments: Vec<Frame> = sent(&net.client);
+    assert_eq!(segments.len(), 45);
+    // Two segments acknowledged make room for two more, sent or not.
+    assert_eq!(net.to_server(&segments[..2]).1, 1);
+    assert_eq!(net.client_push_all(MSS), 2);
+    assert_eq!(net.client_push_all(1400), 1);
+    assert_eq!(net.client_push_all(1), 0);
+    net.client.ipv4.tcp.shutdown_write(net.client_qd).unwrap();
+}
+
+/// 32 MiB for sending hold more than the 1,025 unsent segments that are the limit without a size.
+#[test]
+fn test_send_buffer_limits() {
+    for (send_buffer, count) in [(None, 45 + 1025), (Some(LARGE_SIZE as u32), LARGE_SIZE / MSS)] {
+        let mut net: Connection = Connection::with((0xffff, 0), (0xffff, 0), send_buffer);
+        assert_eq!(net.client_push_all(MSS), count);
+        assert_eq!(sent(&net.client).len(), 45);
+    }
+}
+
+/// A scaled window keeps all the data behind a hole, 64 KiB only 16 segments of it.
+#[test]
+fn test_out_of_order_data() {
+    for (window, count, kept) in [(LARGE, 5000, 5000), ((0xffff, 0), 43, 17)] {
+        let mut net: Connection = Connection::with((0xffff, 0), window, None);
+        net.open_window();
+        let segments: Vec<Frame> = net.client_push(count, MSS);
+        assert_eq!(segments.len(), count);
+
+        // Every segment behind the hole is answered.
+        receive(&mut net.server, &segments[1..]);
+        let answers: Vec<Frame> = sent(&net.server);
+        assert_eq!(answers.len(), count - 1);
+        assert!(answers
+            .iter()
+            .all(|answer| answer.header.ack_num == SeqNumber::from(after(2))));
+
+        receive(&mut net.server, &segments[..1]);
+        net.read_silently(2 + kept);
+        net.advance(ACK_DELAY);
+        let ack: Vec<Frame> = sent(&net.server);
+        assert_eq!(ack.len(), 1);
+        assert_eq!(ack[0].header.ack_num, SeqNumber::from(after(2 + kept)));
+    }
+}
+
+/// Segments that arrive in any order, overlap and repeat each other give the bytes that were sent.
+#[test]
+fn test_out_of_order_overlaps() {
+    const TILE: usize = 500;
+    const TILES: usize = 120;
+    let byte = |at: usize| -> u8 { (at * 31 % 251) as u8 };
+    // A linear congruential generator, so that every run is the same.
+    let mut state: usize = 1;
+    let mut random = |limit: usize| -> usize {
+        state = (state * 1103515245 + 12345) % (1 << 31);
+        (state >> 8) % limit
+    };
+
+    for _ in 0..20 {
+        let mut net: Connection = Connection::with((0xffff, 0), LARGE, None);
+        let template: Frame = net.client_push(1, 1).remove(0);
+        // Every tile but the first once, and as many pieces of any place and length.
+        let mut pieces: Vec<(usize, usize)> = (1..TILES).map(|i| (i * TILE, TILE)).collect();
+        for _ in 1..TILES {
+            let start: usize = 1 + random(TILES * TILE - 1);
+            pieces.push((start, 1 + random(MSS.min(TILES * TILE - start))));
+        }
+        for i in (1..pieces.len()).rev() {
+            pieces.swap(i, random(i + 1));
+        }
+        pieces.push((0, TILE));
+
+        for (start, len) in pieces {
+            let mut segment: TcpSegment = parse(&template.bytes);
+            segment.tcp_hdr.seq_num = SeqNumber::from(1 + start as u32);
+            let data: Vec<u8> = (start..start + len).map(byte).collect();
+            segment.data = Some(DemiBuffer::from_slice(&data).unwrap());
+            net.server.receive(serialize(segment)).unwrap();
+        }
+
+        let mut ctx: Context = Context::from_waker(noop_waker_ref());
+        let mut data: Vec<u8> = Vec::new();
+        loop {
+            let mut pop: PopFuture = net.server.tcp_pop(net.server_qd);
+            match Future::poll(Pin::new(&mut pop), &mut ctx) {
+                Poll::Ready(Ok(bytes)) => data.extend_from_slice(&bytes),
+                Poll::Ready(Err(e)) => panic!("{:?}", e),
+                Poll::Pending => break,
+            }
+        }
+        assert!(data == (0..TILES * TILE).map(byte).collect::<Vec<u8>>());
+    }
 }

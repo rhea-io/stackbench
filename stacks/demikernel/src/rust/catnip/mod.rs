@@ -79,6 +79,10 @@ impl CatnipLibOS {
             config.mss(),
             config.tcp_checksum_offload(),
             config.udp_checksum_offload(),
+            config.receive_window_size(),
+            config.window_scale(),
+            config.send_buffer_size(),
+            config.body_pool_size(),
         ));
         let now: Instant = Instant::now();
         let clock: TimerRc = TimerRc(Rc::new(Timer::new(now)));

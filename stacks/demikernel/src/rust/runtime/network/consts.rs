@@ -22,6 +22,15 @@ pub const DEFAULT_MSS: usize = 1450;
 /// Maximum Window Scale for TCP (RFC 7323 section 2.3)
 pub const MAX_WINDOW_SCALE: u8 = 14;
 
+/// Maximum Send Buffer Size for TCP: the largest window a peer can advertise
+pub const MAX_SEND_BUFFER_SIZE: u32 = 1 << 30;
+
+/// Hard limit for unsent queue.
+/// TODO: Remove this.  We should limit the unsent queue by either having a (configurable) send buffer size (in bytes,
+/// not segments) and rejecting send requests that exceed that, or by limiting the user's send buffer allocations.
+/// A configured send buffer size (TcpConfig) takes its place.
+pub const UNSENT_QUEUE_CUTOFF: usize = 1024;
+
 /// Length of a [crate::memory::DemiBuffer] batch.
 ///
 /// TODO: This Should be Generic

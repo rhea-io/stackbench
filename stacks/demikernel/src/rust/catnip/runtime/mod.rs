@@ -61,6 +61,7 @@ use crate::runtime::{
             TcpConfig,
             UdpConfig,
         },
+        consts::UNSENT_QUEUE_CUTOFF,
         types::MacAddress,
         PacketBuf,
     },
@@ -97,6 +98,15 @@ macro_rules! expect_zero {
 }
 
 //==============================================================================
+// Constants
+//==============================================================================
+
+/// Descriptors in the RX and TX rings: 1,024 full-size frames each way.  A received frame takes one, a sent one two
+/// (header and body).
+const RX_RING_SIZE: u16 = 1024;
+const TX_RING_SIZE: u16 = 2048;
+
+//==============================================================================
 // Structures
 //==============================================================================
 
@@ -129,6 +139,10 @@ impl DPDKRuntime {
         mss: usize,
         tcp_checksum_offload: bool,
         udp_checksum_offload: bool,
+        receive_window_size: Option<u16>,
+        window_scale: Option<u8>,
+        send_buffer_size: Option<u32>,
+        body_pool_size: Option<usize>,
     ) -> DPDKRuntime {
         let (mm, port_id, link_addr) = Self::initialize_dpdk(
             eal_init_args,
@@ -136,6 +150,7 @@ impl DPDKRuntime {
             mtu,
             tcp_checksum_offload,
             udp_checksum_offload,
+            body_pool_size,
         )
         .unwrap();
 
@@ -151,11 +166,27 @@ impl DPDKRuntime {
             Some(mss),
             None,
             None,
-            Some(0xffff),
-            Some(0),
+            receive_window_size,
+            window_scale,
+            send_buffer_size,
             None,
             Some(tcp_checksum_offload),
             Some(tcp_checksum_offload),
+        );
+        // The rings are as large as configured: a port that can't have them so has failed to start.
+        eprintln!(
+            "catnip: RX ring {} descriptors, TX ring {} descriptors, body pool {} buffers, receive window {} bytes ({} << \
+             {}), send limit {}",
+            RX_RING_SIZE,
+            TX_RING_SIZE,
+            mm.body_pool_size(),
+            (tcp_options.get_receive_window_size() as u32) << tcp_options.get_window_scale(),
+            tcp_options.get_receive_window_size(),
+            tcp_options.get_window_scale(),
+            match tcp_options.get_send_buffer_size() {
+                Some(size) => format!("{} bytes unsent and unacknowledged", size),
+                None => format!("{} segments unsent", UNSENT_QUEUE_CUTOFF + 1),
+            }
         );
 
         let udp_options = UdpConfig::new(Some(udp_checksum_offload), Some(udp_checksum_offload));
@@ -179,6 +210,7 @@ impl DPDKRuntime {
         mtu: u16,
         tcp_checksum_offload: bool,
         udp_checksum_offload: bool,
+        body_pool_size: Option<usize>,
     ) -> Result<(MemoryManager, u16, MacAddress), Error> {
         std::env::set_var("MLX5_SHUT_UP_BF", "1");
         std::env::set_var("MLX5_SINGLE_THREADED", "1");
@@ -201,7 +233,7 @@ impl DPDKRuntime {
             DEFAULT_MAX_BODY_SIZE
         };
 
-        let memory_manager = MemoryManager::new(max_body_size)?;
+        let memory_manager = MemoryManager::new(max_body_size, body_pool_size)?;
 
         let owner: u64 = RTE_ETH_DEV_NO_OWNER as u64;
         let port_id: u16 = unsafe { rte_eth_find_next_owned_by(0, owner) as u16 };
@@ -243,11 +275,8 @@ impl DPDKRuntime {
     ) -> Result<(), Error> {
         let rx_rings: u16 = 1;
         let tx_rings: u16 = 1;
-        // 1,024 full-size frames each way: a received one takes one descriptor, a sent one two (header and body).
-        let rx_ring_size: u16 = 1024;
-        let tx_ring_size: u16 = 2048;
-        let nb_rxd: u16 = rx_ring_size;
-        let nb_txd: u16 = tx_ring_size;
+        let nb_rxd: u16 = RX_RING_SIZE;
+        let nb_txd: u16 = TX_RING_SIZE;
 
         let rx_pthresh: u8 = 8;
         let rx_hthresh: u8 = 8;

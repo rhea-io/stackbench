@@ -4,6 +4,7 @@
 use super::ControlBlock;
 use crate::{
     inetstack::protocols::tcp::{
+        constants::UNSENT_QUEUE_CUTOFF,
         segment::TcpHeader,
         SeqNumber,
     },
@@ -45,11 +46,6 @@ pub struct UnackedSegment {
     pub initial_tx: Option<Instant>,
 }
 
-/// Hard limit for unsent queue.
-/// TODO: Remove this.  We should limit the unsent queue by either having a (configurable) send buffer size (in bytes,
-/// not segments) and rejecting send requests that exceed that, or by limiting the user's send buffer allocations.
-const UNSENT_QUEUE_CUTOFF: usize = 1024;
-
 // TODO: Consider moving retransmit timer and congestion control fields out of this structure.
 // TODO: Make all public fields in this structure private.
 pub struct Sender {
@@ -89,6 +85,9 @@ pub struct Sender {
     // RFC 1323: Number of bits to shift advertised window, defaults to zero.
     window_scale: u8,
 
+    // Most bytes we hold for the user, unsent and unacknowledged together.  None: only UNSENT_QUEUE_CUTOFF applies.
+    send_buffer_size: Option<u32>,
+
     // Maximum Segment Size currently in use for this connection.
     // TODO: Revisit this once we support path MTU discovery.
     mss: usize,
@@ -108,7 +107,14 @@ impl fmt::Debug for Sender {
 }
 
 impl Sender {
-    pub fn new(seq_no: SeqNumber, receive_seq_no: SeqNumber, send_window: u32, window_scale: u8, mss: usize) -> Self {
+    pub fn new(
+        seq_no: SeqNumber,
+        receive_seq_no: SeqNumber,
+        send_window: u32,
+        window_scale: u8,
+        send_buffer_size: Option<u32>,
+        mss: usize,
+    ) -> Self {
         Self {
             send_unacked: WatchedValue::new(seq_no),
             unacked_queue: RefCell::new(VecDeque::new()),
@@ -122,6 +128,7 @@ impl Sender {
             send_window_last_update_ack: Cell::new(seq_no),
 
             window_scale,
+            send_buffer_size,
             mss,
         }
     }
@@ -177,6 +184,15 @@ impl Sender {
             .len()
             .try_into()
             .map_err(|_| Fail::new(EINVAL, "buffer too large"))?;
+
+        // Refuse a buffer that doesn't fit beside the data we still hold.
+        // The end-of-send marker is exempt: a write shutdown must always be able to queue its FIN.
+        if let Some(send_buffer_size) = self.send_buffer_size {
+            let held: u32 = (self.unsent_seq_no.get() - self.send_unacked.get()).into();
+            if buf_len != 0 && held + buf_len > send_buffer_size {
+                return Err(Fail::new(EBUSY, "send buffer is full"));
+            }
+        }
 
         // TODO: What we should do here:
         //
@@ -263,7 +279,10 @@ impl Sender {
         // Too fast.
         // TODO: We need to fix this the correct way: limit our send buffer size to the amount we're willing to buffer.
         // The end-of-send marker is exempt: a write shutdown must always be able to queue its FIN.
-        if buf_len != 0 && self.unsent_queue.borrow().len() > UNSENT_QUEUE_CUTOFF {
+        if buf_len != 0
+            && self.send_buffer_size.is_none()
+            && self.unsent_queue.borrow().len() > UNSENT_QUEUE_CUTOFF
+        {
             return Err(Fail::new(EBUSY, "too many packets to send"));
         }
 

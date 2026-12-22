@@ -75,6 +75,37 @@ impl Config {
         disable_arp
     }
 
+    /// Reads the receive window of a TCP connection, as a header without a window scale carries it.
+    pub fn receive_window_size(&self) -> Option<u16> {
+        self.catnip_size("receive_window_size")
+    }
+
+    /// Reads the window scale of the receive window.
+    pub fn window_scale(&self) -> Option<u8> {
+        self.catnip_size("window_scale")
+    }
+
+    /// Reads the bytes that a TCP connection holds for sending, unsent and unacknowledged together.
+    pub fn send_buffer_size(&self) -> Option<u32> {
+        self.catnip_size("send_buffer_size")
+    }
+
+    /// Reads the number of buffers in the body pool.
+    pub fn body_pool_size(&self) -> Option<usize> {
+        self.catnip_size("body_pool_size")
+    }
+
+    /// Reads an optional size from the underlying configuration file.
+    fn catnip_size<T: TryFrom<i64>>(&self, name: &str) -> Option<T> {
+        match &self.0["catnip"][name] {
+            Yaml::BadValue => None,
+            value => match value.as_i64().map(T::try_from) {
+                Some(Ok(size)) => Some(size),
+                _ => panic!("catnip: {} can't be {:?}", name, value),
+            },
+        }
+    }
+
     /// Gets the "MTU" parameter from environment variables.
     pub fn mtu(&self) -> u16 {
         // FIXME: this function should return a Result.
@@ -100,5 +131,45 @@ impl Config {
     /// Gets the "USE_JUMBO" parameter from environment variables.
     pub fn use_jumbo_frames(&self) -> bool {
         ::std::env::var("USE_JUMBO").is_ok()
+    }
+}
+
+//======================================================================================================================
+// Unit Tests
+//======================================================================================================================
+
+#[cfg(test)]
+mod tests {
+    use crate::demikernel::config::Config;
+    use ::yaml_rust::YamlLoader;
+
+    fn config(catnip: &str) -> Config {
+        let text: String = format!("catnip:\n  my_ipv4_addr: \"10.0.0.1\"\n{}", catnip);
+        Config(YamlLoader::load_from_str(&text).unwrap()[0].clone())
+    }
+
+    #[test]
+    fn test_sizes() {
+        let none: Config = config("");
+        assert_eq!((none.receive_window_size(), none.window_scale()), (None, None));
+        assert_eq!((none.send_buffer_size(), none.body_pool_size()), (None, None));
+
+        let sizes: Config = config(
+            "  receive_window_size: 32768\n  window_scale: 10\n  send_buffer_size: 33554432\n  body_pool_size: 1503679\n",
+        );
+        assert_eq!((sizes.receive_window_size(), sizes.window_scale()), (Some(32768), Some(10)));
+        assert_eq!((sizes.send_buffer_size(), sizes.body_pool_size()), (Some(33554432), Some(1503679)));
+    }
+
+    #[test]
+    #[should_panic(expected = "catnip: receive_window_size can't be Integer(65536)")]
+    fn test_size_out_of_range() {
+        config("  receive_window_size: 65536\n").receive_window_size();
+    }
+
+    #[test]
+    #[should_panic(expected = "catnip: send_buffer_size can't be String(\"32M\")")]
+    fn test_size_not_a_number() {
+        config("  send_buffer_size: 32M\n").send_buffer_size();
     }
 }

@@ -76,6 +76,7 @@ const RECV_QUEUE_SZ: usize = 2048;
 // TODO: Review this value (and its purpose).  It (16 segments) seems awfully small (would make fast retransmit less
 // useful), and this mechanism isn't the best way to protect ourselves against deliberate out-of-order segment attacks.
 // Ideally, we'd limit out-of-order data to that which (along with the unread data) will fit in the receive window.
+// With a scaled receive window, we do: this limit then doesn't apply, and receive() has cut the data to the window.
 const MAX_OUT_OF_ORDER: usize = 16;
 
 // TCP Connection State.
@@ -225,6 +226,9 @@ pub struct ControlBlock {
     //
     out_of_order: RefCell<VecDeque<(SeqNumber, DemiBuffer)>>,
 
+    // Most segments kept in that queue.
+    max_out_of_order: usize,
+
     // The sequence number of the FIN, if we received it out-of-order.
     // Note: This could just be a boolean to remember if we got a FIN; the sequence number is for checking correctness.
     pub out_of_order_fin: Cell<Option<SeqNumber>>,
@@ -276,6 +280,7 @@ impl ControlBlock {
             receiver_seq_no,
             sender_window_size,
             sender_window_scale,
+            tcp_config.get_send_buffer_size(),
             sender_mss,
         );
         let window_update_threshold: u32 = cmp::min(tcp_config.get_advertised_mss() as u32, receiver_window_size / 2);
@@ -300,6 +305,11 @@ impl ControlBlock {
             window_update_threshold,
             waker: RefCell::new(None),
             out_of_order: RefCell::new(VecDeque::new()),
+            max_out_of_order: if receiver_window_scale == 0 {
+                MAX_OUT_OF_ORDER
+            } else {
+                usize::MAX
+            },
             out_of_order_fin: Cell::new(Option::None),
             receiver: Receiver::new(
                 receiver_seq_no,
@@ -1120,96 +1130,78 @@ impl ControlBlock {
     //
     pub fn store_out_of_order_segment(&self, mut new_start: SeqNumber, mut new_end: SeqNumber, mut buf: DemiBuffer) {
         let mut out_of_order = self.out_of_order.borrow_mut();
-        let mut action_index: usize = out_of_order.len();
-        let mut another_pass_neeeded: bool = true;
 
-        while another_pass_neeeded {
-            another_pass_neeeded = false;
+        // Find the new segment's place in the out-of-order store.
+        // The out-of-order store is sorted by starting sequence number, and contains no duplicate data.  We search it from
+        // the back, as the segments behind a hole mostly arrive in order: a large window holds many thousands of them.
+        let mut index: usize = out_of_order.len();
+        while index > 0 && new_start < out_of_order[index - 1].0 {
+            index -= 1;
+        }
 
-            // Find the new segment's place in the out-of-order store.
-            // The out-of-order store is sorted by starting sequence number, and contains no duplicate data.
-            action_index = out_of_order.len();
-            for index in 0..out_of_order.len() {
-                let stored_segment: &(SeqNumber, DemiBuffer) = &out_of_order[index];
-
-                // Properties of the segment stored at this index.
-                let stored_start: SeqNumber = stored_segment.0;
-                let stored_len: u32 = stored_segment.1.len() as u32;
-                debug_assert_ne!(stored_len, 0);
-                let stored_end: SeqNumber = stored_start + SeqNumber::from(stored_len - 1);
-
-                //
-                // The new data segment has six possibilites when compared to an existing out-of-order segment:
-                //
-                //                                |<- out-of-order segment ->|
-                //
-                // |<- new before->|    |<- new front overlap ->|    |<- new end overlap ->|    |<- new after ->|
-                //                                   |<- new duplicate ->|
-                //                            |<- new completely encompassing ->|
-                //
-                if new_start < stored_start {
-                    // The new segment starts before the start of this out-of-order segment.
-                    if new_end < stored_start {
-                        // The new segment comes completely before this out-of-order segment.
-                        // Since the out-of-order store is sorted, we don't need to check for overlap with any more.
-                        action_index = index;
-                        break;
-                    }
-                    // The end of the new segment overlaps with the start of this out-of-order segment.
-                    if stored_end < new_end {
-                        // The new segment ends after the end of this out-of-order segment.  In other words, the new
-                        // segment completely encompasses the out-of-order segment.
-
-                        // Set flags to remove the currently stored segment and re-run the insertion loop, as the
-                        // new segment may completely encompass even more segments.
-                        another_pass_neeeded = true;
-                        action_index = index;
-                        break;
-                    }
-                    // We have some data overlap between the new segment and the front of the out-of-order segment.
-                    // Trim the end of the new segment and stop checking for out-of-order overlap.
-                    let excess: u32 = u32::from(new_end - stored_start) + 1;
-                    new_end = new_end - SeqNumber::from(excess);
-                    buf.trim(excess as usize)
-                        .expect("'buf' should contain at least 'excess' bytes");
-                    break;
-                } else {
-                    // The new segment starts at or after the start of this out-of-order segment.
-                    // This is the stored_start <= new_start case.
-                    if new_end <= stored_end {
-                        // And the new segment ends at or before this out-of-order segment.
-                        // The new segment's data is a complete duplicate of this out-of-order segment's data.
-                        // Just drop the new segment.
-                        return;
-                    }
-                    if stored_end < new_start {
-                        // The new segment comes entirely after this out-of-order segment.
-                        // Continue to check the next out-of-order segment for potential overlap.
-                        continue;
-                    }
-                    // We have some data overlap between the new segment and the end of the out-of-order segment.
-                    // Adjust the beginning of the new segment and continue on to check the next out-of-order segment.
-                    let duplicate: u32 = u32::from(stored_end - new_start);
-                    new_start = new_start + SeqNumber::from(duplicate);
-                    buf.adjust(duplicate as usize)
-                        .expect("'buf' should contain at least 'duplicate' bytes");
-                    continue;
-                }
+        //
+        // The new data segment has six possibilites when compared to an existing out-of-order segment:
+        //
+        //                                |<- out-of-order segment ->|
+        //
+        // |<- new before->|    |<- new front overlap ->|    |<- new end overlap ->|    |<- new after ->|
+        //                                   |<- new duplicate ->|
+        //                            |<- new completely encompassing ->|
+        //
+        if index > 0 {
+            // The new segment starts at or after the start of this out-of-order segment.
+            let (stored_start, stored_buf): &(SeqNumber, DemiBuffer) = &out_of_order[index - 1];
+            debug_assert_ne!(stored_buf.len(), 0);
+            let stored_end: SeqNumber = *stored_start + SeqNumber::from(stored_buf.len() as u32 - 1);
+            if new_end <= stored_end {
+                // And the new segment ends at or before this out-of-order segment.
+                // The new segment's data is a complete duplicate of this out-of-order segment's data.
+                // Just drop the new segment.
+                return;
             }
-
-            if another_pass_neeeded {
-                // The new segment completely encompassed an existing segment, which we will now remove.
-                out_of_order.remove(action_index);
+            if new_start <= stored_end {
+                // We have some data overlap between the new segment and the end of the out-of-order segment.
+                // Adjust the beginning of the new segment.
+                let duplicate: u32 = u32::from(stored_end - new_start) + 1;
+                new_start = new_start + SeqNumber::from(duplicate);
+                buf.adjust(duplicate as usize)
+                    .expect("'buf' should contain at least 'duplicate' bytes");
             }
+        }
+        while index < out_of_order.len() {
+            // The new segment starts before the start of this out-of-order segment.
+            let (stored_start, stored_buf): &(SeqNumber, DemiBuffer) = &out_of_order[index];
+            let stored_end: SeqNumber = *stored_start + SeqNumber::from(stored_buf.len() as u32 - 1);
+            if new_end < *stored_start {
+                // The new segment comes completely before this out-of-order segment.
+                break;
+            }
+            if stored_end < new_end {
+                // The new segment completely encompasses this out-of-order segment, which we remove.  It may completely
+                // encompass even more segments.
+                out_of_order.remove(index);
+                continue;
+            }
+            // We have some data overlap between the new segment and the front of the out-of-order segment.
+            // Trim the end of the new segment, or drop it if the segments on both sides of it have all of its data.
+            let excess: u32 = u32::from(new_end - *stored_start) + 1;
+            if new_start == *stored_start {
+                return;
+            }
+            new_end = new_end - SeqNumber::from(excess);
+            buf.trim(excess as usize)
+                .expect("'buf' should contain at least 'excess' bytes");
+            break;
         }
 
         // Insert the new segment into the correct position.
-        out_of_order.insert(action_index, (new_start, buf));
+        debug_assert_eq!(new_end - new_start, SeqNumber::from(buf.len() as u32 - 1));
+        out_of_order.insert(index, (new_start, buf));
 
         // If the out-of-order store now contains too many entries, delete the later entries.
         // TODO: The out-of-order store is already limited (in size) by our receive window, while the below check
         // imposes a limit on the number of entries.  Do we need this?  Presumably for attack mitigation?
-        while out_of_order.len() > MAX_OUT_OF_ORDER {
+        while out_of_order.len() > self.max_out_of_order {
             out_of_order.pop_back();
         }
     }
