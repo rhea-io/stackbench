@@ -8,9 +8,12 @@ mod network;
 // Imports
 //==============================================================================
 
-use self::memory::{
-    consts::DEFAULT_MAX_BODY_SIZE,
-    MemoryManager,
+use self::{
+    memory::{
+        consts::DEFAULT_MAX_BODY_SIZE,
+        MemoryManager,
+    },
+    network::TxBacklog,
 };
 use crate::runtime::{
     libdpdk::{
@@ -51,6 +54,7 @@ use crate::runtime::{
         RTE_ETH_LINK_UP,
         RTE_PKTMBUF_HEADROOM,
     },
+    memory::DemiBuffer,
     network::{
         config::{
             ArpConfig,
@@ -58,6 +62,7 @@ use crate::runtime::{
             UdpConfig,
         },
         types::MacAddress,
+        PacketBuf,
     },
     Runtime,
 };
@@ -67,10 +72,12 @@ use ::anyhow::{
     Error,
 };
 use ::std::{
+    cell::RefCell,
     collections::HashMap,
     ffi::CString,
     mem::MaybeUninit,
     net::Ipv4Addr,
+    rc::Rc,
     time::Duration,
 };
 
@@ -98,6 +105,7 @@ macro_rules! expect_zero {
 pub struct DPDKRuntime {
     mm: MemoryManager,
     port_id: u16,
+    tx_backlog: Rc<RefCell<TxBacklog<Box<dyn PacketBuf>, DemiBuffer>>>,
     pub link_addr: MacAddress,
     pub ipv4_addr: Ipv4Addr,
     pub arp_options: ArpConfig,
@@ -155,6 +163,7 @@ impl DPDKRuntime {
         Self {
             mm,
             port_id,
+            tx_backlog: Rc::new(RefCell::new(TxBacklog::new())),
             link_addr,
             ipv4_addr,
             arp_options,
@@ -234,7 +243,8 @@ impl DPDKRuntime {
     ) -> Result<(), Error> {
         let rx_rings: u16 = 1;
         let tx_rings: u16 = 1;
-        let rx_ring_size: u16 = 2048;
+        // 1,024 full-size frames each way: a received one takes one descriptor, a sent one two (header and body).
+        let rx_ring_size: u16 = 1024;
         let tx_ring_size: u16 = 2048;
         let nb_rxd: u16 = rx_ring_size;
         let nb_txd: u16 = tx_ring_size;
