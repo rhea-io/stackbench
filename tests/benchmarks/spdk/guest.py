@@ -125,7 +125,8 @@ BUFFERS_LINE = re.compile(r"utcp buffers: source port (?P<port>-?\d+) owner (?P<
 RECEIVE_BUFFER_WARNING = "Unable to allocate enough memory for receive buffer"
 RECEIVE_BUFFER_SIZE = re.compile(re.escape(RECEIVE_BUFFER_WARNING) + r" on tqpair=\S+ with size=(\d+)")
 # What utcp makes of that size: at least its sock's recv_buf_size (userspace_tcp.c utcp_sock_set_recvbuf,
-# sock_internal.h DEFAULT_SO_RCVBUF_SIZE; target_config() sets no other). Recorded as what the stack was
+# sock_internal.h DEFAULT_SO_RCVBUF_SIZE; target_config() sets another only for a launcher's target, whose
+# config.json launched_buffers() reads). Recorded as what the stack was
 # asked for, but not what its buffer must cover: nvmf needs the transport's size, the 2 MiB is only utcp's
 # default wish, and Linux does not meet it either (it clamps the request to rmem_max and passes with an
 # sk_rcvbuf of 425984), so that bar would be stricter than the baseline.
@@ -516,7 +517,26 @@ def size_counts(lines):
     return counts
 
 
-def socket_buffers(text, stack, ix=None, stock=False):
+def launched_buffers(stack, argv):
+    """What a launcher's target runs with where the live tests' has the sizes above, from the files its `argv` names:
+    the size utcp asks for at least (`requested`), and mTCP's receive buffer (`receive_buffer`) or the largest size
+    F-Stack takes (`maximum`)."""
+    def native(option):
+        return Path(re.search(rf"{option}[ =](\S+)", argv[argv.index("--socket-mux-extras") + 1])[1]).read_text()
+    target = json.loads(Path(argv[argv.index("--config") + 1]).read_text())
+    calls = {call["method"]: call["params"] for subsystem in target["subsystems"] for call in subsystem["config"]}
+    found = dict(requested=calls.get("sock_impl_set_options", {}).get("recv_buf_size", UTCP_RECEIVE_BUFFER))
+    if stack == "mtcp":
+        found["receive_buffer"] = int(re.search(r"^rcvbuf = (\d+)$", native("--mtcp-config"), re.M)[1])
+    elif stack == "fstack":
+        # sb_max_adj: less the mbufs' overhead, MCLBYTES / (MSIZE + MCLBYTES)
+        limit = re.search(r"^kern\.ipc\.maxsockbuf=(\d+)$", native("--conf"), re.M)
+        if limit:
+            found["maximum"] = int(limit[1]) * 2048 // (256 + 2048)
+    return found
+
+
+def socket_buffers(text, stack, ix=None, stock=False, launched=None):
     """What the target's log `text` on `stack` (`stock`: stock's nvmf_tgt) tells of its queue pairs' socket
     buffers, for case.json: the
     first accepted queue pair's request and the sizes the stack took (`qpair`, None without one), every
@@ -529,7 +549,8 @@ def socket_buffers(text, stack, ix=None, stock=False):
     adapter refuses SO_RCVBUF with, the sizes SPDK's transport asked for (`transport_requested`), what utcp
     made of them (`requested`) and whether the buffer covers the transport's largest (None without a refusal);
     on one of CAPPED_RECEIVE_BUFFERS that refused, the same of the buffer a refused connection keeps, with the
-    largest size the stack takes (`maximum`) and what sets it. (ntcp's departure
+    largest size the stack takes (`maximum`) and what sets it. `launched` (launched_buffers()) has the sizes a
+    launcher's target runs with instead. (ntcp's departure
     from Linux's window under a locked SO_RCVBUF is a deviation of every such case:
     stacks.native.status_deviations().)"""
     lines = buffer_lines(text)
@@ -540,17 +561,20 @@ def socket_buffers(text, stack, ix=None, stock=False):
     if (stack == "ix") != (ix is not None):
         raise ValueError(f"socket buffers on {stack} with{'out' if ix is None else ''} IX's configuration")
     warnings, capped = record["receive_buffer_warnings"], CAPPED_RECEIVE_BUFFERS.get(stack)
-    kept = FIXED_RECEIVE_BUFFERS.get(stack) or (capped if warnings else None)
+    kept, launched = FIXED_RECEIVE_BUFFERS.get(stack) or (capped if warnings else None), launched or {}
     if kept:
+        size = launched.get("receive_buffer", kept["size"])
         asked = [int(size) for size in RECEIVE_BUFFER_SIZE.findall(text)]
         if len(asked) != warnings:
             raise ValueError(f"{warnings} warnings of a refused SO_RCVBUF, {len(asked)} name the size SPDK asked for")
-        record["effective"] = dict(by=kept["by"], receive_buffer=kept["size"], refused_with=kept["errno"],
+        record["effective"] = dict(by=kept["by"], receive_buffer=size, refused_with=kept["errno"],
                                    transport_requested=sorted(set(asked)),
-                                   requested=sorted({max(size, UTCP_RECEIVE_BUFFER) for size in asked}),
-                                   covers_request=kept["size"] >= max(asked) if asked else None)
+                                   requested=sorted({max(ask, launched.get("requested", UTCP_RECEIVE_BUFFER))
+                                                     for ask in asked}),
+                                   covers_request=size >= max(asked) if asked else None)
         if kept is capped:
-            record["effective"].update(maximum=capped["maximum"], maximum_by=capped["maximum_by"])
+            record["effective"].update(maximum=launched.get("maximum", capped["maximum"]),
+                                       maximum_by=capped["maximum_by"])
     if ix is None:
         return record
     tcp, config = ix["tcp"], ix["config"]
@@ -871,8 +895,9 @@ class Spdk(GuestPlugin):
     def launched(self, ctx, process):
         ctx.spdk_rpc = Path(process["argv"][process["argv"].index("--rpc-socket") + 1])
         ctx.spdk.update(argv=process["argv"], env=process["env"], cpus=process["cpus"], rpc=str(ctx.spdk_rpc))
+        # the buffers its connections run with, which record_socket_buffers() needs: the launcher's configurations
+        ctx.spdk["launched_buffers"] = launched_buffers(ctx.case["stack"], process["argv"])
         if ctx.case["stack"] == "ix":
-            # the buffers its connections run with, which record_socket_buffers() needs: the launcher's ix.cfg
             extras = process["argv"][process["argv"].index("--socket-mux-extras") + 1].split()
             config = stack_native.parse_ix_cfg(Path(extras[extras.index("--config") + 1]).read_text())
             ctx.native["ix"] = dict(config=config, tcp=stack_native.ix_tcp(config))
@@ -1277,7 +1302,7 @@ class Spdk(GuestPlugin):
         case.json and spdk.json; returns their problems (receive_buffer_problems())."""
         logs = ctx.spdk_stopped_logs + ([ctx.server.log] if ctx.server else [])
         record = socket_buffers("".join(tail(log, 1 << 30) for log in logs), ctx.case["stack"], ctx.native.get("ix"),
-                                ctx.config["stock"])
+                                ctx.config["stock"], ctx.spdk.get("launched_buffers"))
         ctx.spdk["socket_buffers"] = record
         ctx.case_fields(socket_buffers=record)
         return receive_buffer_problems(record, ctx.case["stack"])

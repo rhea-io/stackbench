@@ -904,14 +904,42 @@ class WindowsTest(unittest.TestCase):
     def test_ix_buffers_are_its_launchers_configurations_where_that_starts_it(self):
         with tempfile.TemporaryDirectory() as scratch:
             (Path(scratch) / "ix.cfg").write_text("recv_buffer=33555200\nsend_buffer=33554432\nmtu=9000\n")
+            (Path(scratch) / "config.json").write_text('{"subsystems": []}')
             for stack, extras in (("ix", ["--socket-mux-extras", f"--config {scratch}/ix.cfg"]), ("linux", [])):
                 with self.subTest(stack=stack):
                     ctx = SimpleNamespace(case=dict(stack=stack), spdk={},
                                           native=stack_native.Native(stack=stack, owners=1).to_json())
-                    GUEST.launched(ctx, dict(argv=["nvmf_tgt_userspace", "--rpc-socket", f"{scratch}/rpc.sock", *extras],
-                                             env={}, cpus=[0]))
+                    GUEST.launched(ctx, dict(argv=["nvmf_tgt_userspace", "--rpc-socket", f"{scratch}/rpc.sock", "--config",
+                                                   f"{scratch}/config.json", *extras], env={}, cpus=[0]))
                     record = guest_module.socket_buffers("", stack, ctx.native["ix"])
                     self.assertEqual(record.get("effective", {}).get("receive_window"), 33555200 if extras else None)
+
+    def test_a_refusal_is_judged_against_its_launchers_configurations_where_that_starts_it(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch)
+            config = HOST.guest_config(CASES["linux-2"], {}) | dict(socket_buffers=32 << 20)
+            (path / "config.json").write_text(json.dumps(spdk_server.target_config(config, "198.18.0.1")))
+            (path / "mtcp.conf").write_text("rcvbuf = 33554432\nsndbuf = 33554432\n")
+            (path / "fstack.ini").write_text("[freebsd.sysctl]\nkern.ipc.maxsockbuf=67108864\n")
+            def judge(stack, *extras):
+                launched = guest_module.launched_buffers(stack, ["nvmf_tgt_userspace", "--config", f"{path}/config.json",
+                                                                 *extras])
+                record = guest_module.socket_buffers(REFUSED, stack, launched=launched)
+                return record["effective"], guest_module.receive_buffer_problems(record, stack)
+            effective, problems = judge("mtcp", "--socket-mux-extras", f"--mtcp-config {path}/mtcp.conf")
+            self.assertEqual((effective["receive_buffer"], effective["requested"], problems), (32 << 20, [32 << 20], []))
+            # one that keeps its own size whatever is asked for
+            effective, problems = judge("caladan")
+            self.assertEqual((effective["receive_buffer"], effective["requested"], problems), (32 << 20, [32 << 20], []))
+            # F-Stack takes 32 MiB under its launcher's maxsockbuf: refusing it is a problem there
+            extras = "--socket-mux-extras", f"--conf={path}/fstack.ini --proc-id=0 --proc-type=primary"
+            effective, [problem] = judge("fstack", *extras)
+            self.assertEqual((effective["maximum"], effective["requested"]), (59652323, [32 << 20]))
+            self.assertIn("though fstack was asked for 33554432 bytes and takes up to 59652323", problem)
+            # and under none, as in the live tests, it takes less
+            (path / "fstack.ini").write_text("[freebsd.sysctl]\nkern.ipc.somaxconn=4096\n")
+            effective, problems = judge("fstack", *extras)
+            self.assertEqual((effective["maximum"], problems), (1864135, []))
 
     def test_a_refusal_is_judged_against_a_fixed_receive_buffer(self):
         judge = self.judge_buffers
