@@ -49,7 +49,9 @@ class SpdkTest(test_launch.Host):
         return process, {call["method"]: call["params"] for s in config["subsystems"] for call in s["config"]}
 
     def test_on_linux(self):
-        self.assertEqual(self.launch(**LOAD), dict(nic="kernel", leftovers=[SPDK_EAL], processes=[
+        # the limits SPDK's request of 32 MiB each way is held to, which the kernel's own cut to 208 KiB
+        limits = {f"/proc/sys/net/core/{name}": "33554432" for name in ("rmem_max", "wmem_max")}
+        self.assertEqual(self.launch(**LOAD), dict(nic="kernel", files=limits, leftovers=[SPDK_EAL], processes=[
             dict(name="nvmf_tgt_userspace", argv=target(self.dir), env={}, cpus=[1], ready=dict(log=r"bench ready\."),
                  stop="SIGINT")]))
         self.assertEqual([path.name for path in self.dir.iterdir()], ["config.json"])
