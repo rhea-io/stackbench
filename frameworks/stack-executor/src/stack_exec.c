@@ -147,7 +147,7 @@ unsigned stack_worker_capabilities(void)
 #if defined(USE_LINUX) || defined(USE_EPOLL_URING)
         | STACK_WORKER_FORK | STACK_WORKER_NATIVE_SOCKETS
 #endif
-#if defined(USE_IX) || defined(USE_MTCP) || defined(USE_TAS) || defined(USE_VPP) || defined(USE_NTCP)
+#if defined(USE_IX) || defined(USE_TAS) || defined(USE_VPP) || defined(USE_NTCP)
         | STACK_WORKER_BUSY_POLL
 #endif
         ;

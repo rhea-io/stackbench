@@ -123,7 +123,7 @@ let
             '';
           };
         # Executor lifecycle and flag checks (tests/) with a provider stub, no
-        # network stack. linux: run here. fstack/demikernel: only the spawn flag
+        # network stack. linux/mtcp: run here. fstack/demikernel: only the spawn flag
         # checks (<backend>_lifecycle flags, ctest label no_eal) run here; they
         # never initialise EAL. Everything else needs a real EAL without
         # hugepages, PCI or NIC, which reads host CPU topology, unavailable in
@@ -131,7 +131,7 @@ let
         # flag checks, and getopt_handoff are built here and only bin/run-tests
         # runs them, outside it.
         lifecycleTests = executor:
-          let sandboxed = backend == "linux"; in
+          let sandboxed = builtins.elem backend [ "linux" "mtcp" ]; in
           stdenv.mkDerivation {
             pname = "stack-executor-${backend}-lifecycle";
             version = "0.0.1";
@@ -173,7 +173,7 @@ let
         } // pkgs.lib.optionalAttrs (backend == "caladan") {
           # Kept out of doCheck: nix build .#frameworks.stack-executor.caladan.tests.worker-tls
           tests.worker-tls = workerTlsTests finalAttrs.finalPackage;
-        } // pkgs.lib.optionalAttrs (builtins.elem backend [ "linux" "fstack" "demikernel" ]) {
+        } // pkgs.lib.optionalAttrs (builtins.elem backend [ "linux" "mtcp" "fstack" "demikernel" ]) {
           # nix build .#frameworks.stack-executor.<backend>.tests.lifecycle
           tests.lifecycle = lifecycleTests finalAttrs.finalPackage;
         };

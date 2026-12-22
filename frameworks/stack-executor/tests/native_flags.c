@@ -60,6 +60,7 @@ int main(void)
 
     unsigned caps = stack_worker_capabilities();
     assert((caps & STACK_WORKER_NATIVE_TLS) && !(caps & STACK_WORKER_NATIVE_TLS_ON_REQUEST));
+    assert(!(caps & STACK_WORKER_BUSY_POLL)); /* The kernel or mTCP's engine wakes a worker. */
 
     assert(stack_workers_start(&group, 1, &unknown, never) == -EINVAL && !group);
     group = (void *)&group;
@@ -90,6 +91,6 @@ int main(void)
     for (unsigned i = 0; i <= WORKERS; ++i) assert(slots[i] != &slot);
     puts("PASS native_flags (provider stub, no network stack): unknown bits fail with -EINVAL; "
          "STACK_WORKER_REQUIRE_NATIVE_TLS is a no-op for groups and spawn, workers report "
-         "STACK_WORKER_NATIVE_TLS on blocks of their own");
+         "STACK_WORKER_NATIVE_TLS on blocks of their own, not STACK_WORKER_BUSY_POLL");
     return 0;
 }

@@ -48,7 +48,7 @@ if(STACK_EXECUTOR_BACKEND STREQUAL "fstack" OR STACK_EXECUTOR_BACKEND STREQUAL "
             "--lcores \"${lcores}@$cpu\" ${eal_line}\n")
     endforeach()
 endif()
-if(STACK_EXECUTOR_BACKEND STREQUAL "linux")
+if(STACK_EXECUTOR_BACKEND STREQUAL "linux" OR STACK_EXECUTOR_BACKEND STREQUAL "mtcp")
     enable_testing()
     # The native-thread executor with a provider stub: worker flags and TLS.
     add_executable(native_flags native_flags.c)
