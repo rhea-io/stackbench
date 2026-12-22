@@ -1,4 +1,4 @@
-/* Run: timeout 180 sh frameworks/socket-mux/tests/iip_resources.sh
+/* Run: timeout 600 sh frameworks/socket-mux/tests/iip_resources.sh
  * Real DPDK/native adapter internals; no NIC polling or packet API replacements. */
 #define SOCKET_IIP_SELFTEST
 #define _GNU_SOURCE
@@ -1449,8 +1449,9 @@ static void mtu_refused(const char *mtu)
 /* Full native startup on a pcap port (no NIC), in a child before this
  * process's EAL: the port runs at -m, the engine's MSS follows, and the
  * default leaves ethdev's own default (rxmode.mtu 0, 1500 here). It has LRO
- * off, a whole frame fits one mbuf, and one line on stderr tells its sizes. */
-static void mtu_port(int argc, char **argv, const char *mtu, uint16_t expected)
+ * off, a whole frame fits one mbuf, and stderr tells its sizes once, and what a
+ * connection holds: iip's own limits, or IIP_SOCKET_BUFFERS (`buffers`). */
+static void mtu_port(int argc, char **argv, const char *mtu, uint16_t expected, const char *buffers, const char *holds)
 {
     char dir[] = "/tmp/iip-mtu-XXXXXX", rx[64], tx[64], err[64], vdev[192];
     assert(mkdtemp(dir));
@@ -1479,9 +1480,10 @@ static void mtu_port(int argc, char **argv, const char *mtu, uint16_t expected)
         args[n++] = "0,10.0.0.1";
         if (mtu) { args[n++] = "-m"; args[n++] = (char *)mtu; }
         args[n] = NULL;
-        char *const *v = args;
         assert(freopen(err, "w", stderr));
-        iip_dpdk_init(&n, &v);
+        assert(buffers ? !setenv("IIP_SOCKET_BUFFERS", buffers, 1) : !unsetenv("IIP_SOCKET_BUFFERS"));
+        struct mux_initializer init = {.program = args[0], .argc = n - 1, .argv = args + 1};
+        assert(!mux_init(&init));
         uint16_t port_mtu = 0;
         assert(!rte_eth_dev_get_mtu(0, &port_mtu) && port_mtu == expected);
         assert(nic_conf[0].rxmode.mtu == (expected > RTE_ETHER_MTU ? expected : 0));
@@ -1501,17 +1503,21 @@ static void mtu_port(int argc, char **argv, const char *mtu, uint16_t expected)
     assert((file = fopen(err, "r")));
     while (fgets(line, sizeof(line), file)) {
         told += !strcmp(line, "iip: port 0: RX ring 1024, TX ring 1024, 37888 mbufs of 65535 bytes, LRO off\n");
+        told += 10 * !strcmp(line, holds);
         if (!WIFEXITED(status) || WEXITSTATUS(status) || !strncmp(line, "iip:", 4)) fputs(line, stderr);
     }
     assert(!fclose(file) && !unlink(err) && !unlink(rx) && !unlink(tx) && !rmdir(dir));
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0 && told == 1);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0 && told == 11);
 }
 
 int main(int argc, char **argv)
 {
-    mtu_port(argc, argv, NULL, 1500);
-    mtu_port(argc, argv, "1500", 1500);
-    mtu_port(argc, argv, "9000", 9000);
+    /* 256 and 22,983 segments of 1448 bytes, 3,745 of 8948; with the setting as
+     * many as hold it. */
+    mtu_port(argc, argv, NULL, 1500, NULL, "iip: a connection holds 370688 bytes to send and 33279384 received\n");
+    mtu_port(argc, argv, "1500", 1500, "33554432", "iip: a connection holds 33554432 bytes to send and 33554504 received\n");
+    mtu_port(argc, argv, "9000", 9000, NULL, "iip: a connection holds 2290688 bytes to send and 33510260 received\n");
+    mtu_port(argc, argv, "9000", 9000, "33554432", "iip: a connection holds 33554432 bytes to send and 33555000 received\n");
     assert(rte_eal_init(argc, argv) >= 0);
     pktmbuf_pool[0] = rte_pktmbuf_pool_create("iip-resources", 255, 0, 0,
                                             RTE_MBUF_DEFAULT_BUF_SIZE, SOCKET_ID_ANY);
