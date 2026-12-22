@@ -161,6 +161,79 @@
     }
    ]
   },
+  "patch: read the receive queue one segment at a time": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "e2c24d3b: freeing the packet of a whole 32 MiB queue (23,173 segments) took 370 KB of stack, more than the 128 KiB of a seastar::thread, and overwrote the shard's heap; HAProxy died of it. read() takes one segment and opens the window by that one, so a connection holds at most 32 MiB unread (dpdk_tcp_buffers_test).",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*// One queued segment per call, never the queue as one packet: that packet$"
+    }
+   ]
+  },
+  "patch: resend in slow start after a retransmission timeout": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "651d4a85: RFC 5681 3.1: after a timeout the sender goes on from the first unacknowledged segment in slow start. ACKs now send the rest again until all data outstanding at the timeout is acknowledged; until then duplicate ACKs are ignored, and a second timeout halves what was sent again. The timer, its backoff, the limit of 5 retransmissions and fast retransmit are upstream's (dpdk_tcp_loss_test burst, holes, again).",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*// RFC5681 3\\.1: after the timeout's own segment, go on in slow start from$"
+    },
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*// Of the data lost at an earlier timeout only what was sent again$"
+    }
+   ]
+  },
+  "patch: retransmit only a probe into a zero window": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "e76beb67: RFC 9293 3.8.6: a sender must cope with a window that shrinks, and probes a closed one. A retransmission, by timeout or by duplicate ACKs, now sends 1 byte, as the assertion allows, and the rest when the window opens. A window closed over 6 timeouts still ends in a reset, as upstream's own window probes do (dpdk_tcp_loss_test shrunk).",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*// Into a window the peer has shrunk to 0 only a probe goes, see below$"
+    }
+   ]
+  },
+  "patch: a partial ACK cannot wrap the congestion window": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "94784b14: RFC 6582 3.2 step 3: deflate the window by the bytes acknowledged and add back one SMSS. It now stops at 0 before the SMSS is added and is never less than one SMSS; where it didn't wrap nothing changes (dpdk_tcp_loss_test deflate).",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*_snd\\.cwnd -= std::min\\(acked_bytes, _snd\\.cwnd\\);$"
+    }
+   ]
+  },
+  "patch: drop a received frame there is no memory for": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "275bc2dc: the exception is treated as from_mbuf()'s empty result: the frame is dropped and counted in network_rx_no_memory_errors_total, and the buffers of a frame of several are freed. The transmit poller is unchanged (dpdk_rx_memory_test --exhaust).",
+   "cites": [
+    {
+     "file": "stacks/seastar/src/net/dpdk.cc",
+     "regex": "^\\s*// No memory for the packet itself; its deleter freed the data$"
+    },
+    {
+     "file": "stacks/seastar/src/net/dpdk.cc",
+     "regex": "^\\s*// Nothing owns the data buffers yet, and rx_gc\\(\\) gives the mbufs new$"
+    }
+   ]
+  },
   "RX ring descriptors": {
    "modes": [
     "native",

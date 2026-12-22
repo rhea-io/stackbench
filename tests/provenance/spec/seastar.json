@@ -522,7 +522,7 @@
    },
    "chosen_or_inherited": "inherited",
    "differs": false,
-   "differs_note": "sweep (no diff hunk)",
+   "differs_note": "the initial window and the growth of the window; the patches to loss recovery have rows of their own",
    "observation": "no runtime observation"
   },
   {
@@ -580,6 +580,82 @@
    "differs": true,
    "differs_note": "a later commit against the import",
    "observation": "no runtime observation"
+  },
+  {
+   "setting": "patch: read the receive queue one segment at a time",
+   "category": "S",
+   "our": {
+    "manual": "patched (e2c24d3b)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: tcb::read() returns the whole queue as one packet and opens the window by all of it; freeing it recurses once per segment on the reader's stack, which its 3,737,600-byte buffer (2,582 segments) keeps within 128 KiB"
+  },
+  {
+   "setting": "patch: resend in slow start after a retransmission timeout",
+   "category": "S",
+   "our": {
+    "manual": "patched (651d4a85)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: resends only the first unacknowledged segment, and its ACK sends nothing: each further lost segment waits for a timeout of its own, 1 s doubling to 60 s"
+  },
+  {
+   "setting": "patch: retransmit only a probe into a zero window",
+   "category": "S",
+   "our": {
+    "manual": "patched (e76beb67)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: sends the whole first segment again into a window the peer has closed over it, which its own assertion (at most 1 byte) refuses: the process dies"
+  },
+  {
+   "setting": "patch: a partial ACK cannot wrap the congestion window",
+   "category": "S",
+   "our": {
+    "manual": "patched (94784b14)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: subtracts the bytes a partial ACK acknowledges from the unsigned window unchecked; an ACK of more wraps it to about 4 GB until fast recovery ends"
+  },
+  {
+   "setting": "patch: drop a received frame there is no memory for",
+   "category": "arguable",
+   "category_note": "only a shard out of memory differs",
+   "our": {
+    "manual": "patched (275bc2dc)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: drops and counts a frame whose data it can't copy, but the packet's own allocation throws std::bad_alloc through the RX poller, which ends the process"
   },
   {
    "setting": "Reactor polling (poll-mode, task-quota-ms, idle-poll-time-us)",
