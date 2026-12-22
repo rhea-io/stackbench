@@ -72,6 +72,9 @@ void fake_port_enable_tso(void);
 typedef int (*fake_port_filter)(uint8_t* frame, uint32_t len);
 void fake_port_set_filter(fake_port_filter filter);
 
+/* The port receives this frame from the wire. */
+void fake_port_receive(const void* frame, uint32_t len);
+
 #ifdef __cplusplus
 }
 #endif

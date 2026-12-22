@@ -2292,20 +2292,31 @@ dpdk_qp<true>::from_mbuf_lro(rte_mbuf* m)
     _frags.clear();
     _bufs.clear();
 
-    for (; m != nullptr; m = m->next) {
-        char* data = rte_pktmbuf_mtod(m, char*);
+    deleter d;
+    try {
+        for (rte_mbuf* m1 = m; m1 != nullptr; m1 = m1->next) {
+            char* data = rte_pktmbuf_mtod(m1, char*);
 
-        _frags.emplace_back(fragment{data, rte_pktmbuf_data_len(m)});
-        _bufs.push_back(static_cast<char*>(m->buf_addr));
+            _frags.emplace_back(fragment{data, rte_pktmbuf_data_len(m1)});
+            _bufs.push_back(static_cast<char*>(m1->buf_addr));
+        }
+
+        d = make_deleter(deleter(),
+                         [bufs_vec = std::move(_bufs)] {
+                             for (auto&& b : bufs_vec) {
+                                 free(b);
+                             }
+                         });
+    } catch (const std::bad_alloc&) {
+        // Nothing owns the data buffers yet, and rx_gc() gives the mbufs new
+        // ones: free them here
+        for (; m != nullptr; m = m->next) {
+            free(m->buf_addr);
+        }
+        return std::nullopt;
     }
 
-    return packet(_frags.begin(), _frags.end(),
-                  make_deleter(deleter(),
-                          [bufs_vec = std::move(_bufs)] {
-                              for (auto&& b : bufs_vec) {
-                                  free(b);
-                              }
-                          }));
+    return packet(_frags.begin(), _frags.end(), std::move(d));
 }
 
 template<>
@@ -2398,7 +2409,12 @@ void dpdk_qp<HugetlbfsMemBackend>::process_packets(
         struct rte_mbuf *m = bufs[i];
         offload_info oi;
 
-        std::optional<packet> p = from_mbuf(m);
+        std::optional<packet> p;
+        try {
+            p = from_mbuf(m);
+        } catch (const std::bad_alloc&) {
+            // No memory for the packet itself; its deleter freed the data
+        }
 
         // Drop the packet if translation above has failed
         if (!p) {

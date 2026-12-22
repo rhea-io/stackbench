@@ -7,7 +7,8 @@
 # what it needed and had; 1 shard at 384M and 4 at 640M must start. EAL finds
 # its lcores in /sys, so this runs on a host, not in the Nix sandbox. The
 # refused process must exit by itself with status 1 within 30 s (rte_exit()
-# never returned there: c388) after printing shard 0's memory report.
+# never returned there: c388) after printing shard 0's memory report. A started
+# shard that runs out of memory must drop and count the frames it receives.
 set -euo pipefail
 test=$(dirname "$0")/dpdk_rx_memory_test
 dir=$(mktemp -d)
@@ -34,6 +35,13 @@ expect_started() {
 
 expect_started 1 384M
 expect_started 4 640M
+
+if ! out=$(run 60s --smp 1 --memory 384M --exhaust 2>&1) || ! grep -q "^a connection is served$" <<<"$out"; then
+    echo "$out"
+    echo "FAIL: 1 shard without memory left did not drop the frames it received"
+    exit 1
+fi
+grep "frames dropped and counted" <<<"$out"
 
 rc=0
 out=$(run 30s --smp 4 --memory 576M 2>&1) || rc=$?
@@ -72,4 +80,4 @@ if ((need != 16384 * 4096 || have >= need)); then
     echo "FAIL: need $need (want $((16384 * 4096))), have $have (want less)"
     exit 1
 fi
-echo "PASS: MTU 9000: 1 shard at 384M and 4 at 640M start; 4 at 576M refused before allocating (exit 1, memory report): need $need, have $have"
+echo "PASS: MTU 9000: 1 shard at 384M and 4 at 640M start; 4 at 576M refused before allocating (exit 1, memory report): need $need, have $have; frames received without memory are dropped"

@@ -376,3 +376,14 @@ void fake_port_set_filter(fake_port_filter filter)
 {
     tx_filter = filter;
 }
+
+void fake_port_receive(const void* frame, uint32_t len)
+{
+    if (loop_tail - loop_head == LOOP_SLOTS) {
+        ++rec.loop_full;
+        return;
+    }
+    memcpy(loop[loop_tail % LOOP_SLOTS].data, frame, len);
+    loop[loop_tail % LOOP_SLOTS].len = len;
+    ++loop_tail;
+}
