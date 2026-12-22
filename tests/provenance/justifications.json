@@ -986,6 +986,19 @@
     }
    ]
   },
+  "RX LRO": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Set for equal resources: every stack's ring holds 1,024 frames. With LRO a descriptor of iip's held up to 64 KiB of merged frames, so its ring was up to 45 times as large in bytes.",
+   "cites": [
+    {
+     "file": "stacks/iip/main.c",
+     "regex": "^ \\* upstream does\\. Off: a descriptor of the RX ring holds one frame, as on every$"
+    }
+   ]
+  },
   "patch: reopen TIME_WAIT 4-tuple on new SYN (ISS bump)": {
    "modes": [
     "native",

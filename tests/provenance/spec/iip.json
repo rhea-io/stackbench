@@ -281,15 +281,24 @@
    "category": "arguable",
    "category_note": "NIC aggregation",
    "our": {
-    "manual": "on if capa"
+    "file": "stacks/iip/main.c",
+    "regex": "^#define IIP_DPDK_RX_LRO \\((\\d)\\)$",
+    "map": {
+     "0": "off"
+    }
    },
    "stock": {
-    "manual": "on if capa"
+    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c",
+    "regex": "rxmode\\.offloads \\|= (RTE_ETH_RX_OFFLOAD_TCP_LRO);$",
+    "map": {
+     "RTE_ETH_RX_OFFLOAD_TCP_LRO": "on if capa"
+    }
    },
-   "chosen_or_inherited": "inherited",
-   "differs": false,
-   "differs_note": "sweep (diff-verified)",
-   "observation": "no runtime observation"
+   "observation": {
+    "key": "server log 'iip: port %u: RX ring %u, TX ring %u, %u mbufs of %u bytes, LRO %s'",
+    "checked": "unchecked"
+   },
+   "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: on if capa"
   },
   {
    "setting": "TX multi-seg offload",
