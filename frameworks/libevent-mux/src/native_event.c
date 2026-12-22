@@ -162,8 +162,13 @@ int lem_backend_dispatch(struct event_base *base, struct timeval *timeout)
     /* C signals cannot interrupt cgo waits; bound them to revisit shutdown/control planes. */
     int n = lem_gvisor_result(gvisor_epoll_wait(state->epfd, events, 64, ms));
 #elif defined(USE_MTCP)
+    /* The engine's thread shares this core and never sleeps: block, so that it runs. */
+    int ms = 10;
+    if (timeout && timeout->tv_sec == 0 && timeout->tv_usec < 10000)
+        ms = (timeout->tv_usec + 999) / 1000;
     struct mtcp_epoll_event events[64];
-    int n = mtcp_epoll_wait(lem_mctx, state->epfd, events, 64, 0);
+    /* It wakes this wait for its events only; bound it to revisit shutdown/control planes. */
+    int n = mtcp_epoll_wait(lem_mctx, state->epfd, events, 64, ms);
 #elif defined(USE_IX)
     struct epoll_event events[64];
     int n = ix_epoll_wait(state->epfd, events, 64, 0);
