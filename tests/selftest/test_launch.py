@@ -1,5 +1,6 @@
 """bin/stackbench-launch (tests/launch): the input's schema, the CPU split, what each cell prints and writes."""
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -12,16 +13,18 @@ from unittest import mock
 
 import selftest.support as support
 
-for path in (support.TESTS / "launch", support.TESTS / "benchmarks/masstree", support.TESTS / "benchmarks/memcached"):
+for path in (support.TESTS / "launch", *(support.TESTS / "benchmarks" / app for app in ("masstree", "memcached", "h2o"))):
     if str(path) not in sys.path:
         sys.path.append(str(path))
 
+import h2o_documents as documents  # noqa: E402
 import launch  # noqa: E402
 from stacks import StackError  # noqa: E402
 
 VARIANT = support.store("masstree")
 CELL = dict(app="masstree", stack="linux", variant=VARIANT, paths={})
 MEMCACHED = dict(app="memcached", stack="linux", variant=support.store("memcached"), paths={})
+H2O = dict(app="h2o", stack="linux", variant=support.store("h2o"), paths={})
 
 
 class LaunchTest(unittest.TestCase):
@@ -40,9 +43,10 @@ class LaunchTest(unittest.TestCase):
         return launch.launch(cell, json.dumps(self.given(**changes)))
 
     def refused(self, message, cell=CELL, **changes):
+        before = {path: path.stat().st_mtime_ns for path in self.dir.rglob("*")}
         with self.assertRaisesRegex(StackError, message):
             self.launch(cell, **changes)
-        self.assertEqual(list(self.dir.iterdir()), [])
+        self.assertEqual({path: path.stat().st_mtime_ns for path in self.dir.rglob("*")}, before)
 
     def test_masstree_on_linux(self):
         self.assertEqual(self.launch(), dict(nic="kernel", processes=[
@@ -70,6 +74,39 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(process["cpus"], [4])
         self.refused(r"memcached can't bind its threads to CPUs on linux: it serves with 1 thread there, on the "
                      r"process's own CPU, not 2", MEMCACHED, cpus=[4, 2], app=dict(threads=2))
+
+    def test_h2o_on_linux(self):
+        for euid, user in ((1000, []), (0, ["user: root"])):
+            # twice into one directory: the same files
+            with self.subTest(euid=euid), mock.patch.object(os, "geteuid", return_value=euid):
+                self.assertEqual(self.launch(H2O, port=8080), dict(nic="kernel", processes=[
+                    dict(name="h2o", argv=[f"{H2O['variant']}/bin/h2o", "-c", str(self.dir / "h2o.conf")], env={},
+                         cpus=[1], ready=dict(evalsync=True), stop="SIGTERM")]))
+                self.assertEqual((self.dir / "h2o.conf").read_text().splitlines(), [
+                    *user, "num-threads: [1]", "tcp-reuseport: ON", "tcp-fastopen: 0", "http1-upgrade-to-http2: OFF",
+                    "max-connections: 1280", "http1-request-timeout: 3600", "http1-request-io-timeout: 3600", "listen:",
+                    "  host: 10.10.1.2", "  port: 8080", "hosts:", "  default:", "    paths:", '      "/":',
+                    f"        file.dir: {self.dir}/docs"])
+        self.assertEqual([p.name for p in self.tmp.iterdir()], ["cell"])
+        self.refused(r"4097 connections, more than 4096 \(Linux: listen\(\) backlog 65535", H2O, connections=4097)
+
+    def test_h2o_serves_the_live_documents_and_small(self):
+        self.launch(H2O)
+        self.assertEqual({p.name for p in self.dir.iterdir()}, {"docs", "documents.json", "h2o.conf"})
+        manifest = json.loads((self.dir / "documents.json").read_text())
+        self.assertEqual(manifest[:-1], documents.manifest())
+        self.assertEqual((manifest[-1]["path"], manifest[-1]["size"]), ("/small", 64))
+        self.assertEqual({p.name for p in (self.dir / "docs").iterdir()}, {entry["file"] for entry in manifest})
+        for entry in manifest:
+            body = (self.dir / "docs" / entry["file"]).read_bytes()
+            self.assertEqual((len(body), hashlib.sha256(body).hexdigest()), (entry["size"], entry["sha256"]))
+        # the live tests' small document under the runner's name
+        self.assertEqual((self.dir / "docs/small").read_bytes(), documents.content("b64.bin", 64))
+
+    def test_h2o_binds_its_threads(self):
+        process, = self.launch(H2O, cpus=[4, 2, 7], app=dict(threads=2))["processes"]
+        self.assertEqual(process["cpus"], [4, 2])
+        self.assertIn("num-threads: [4, 2]\n", (self.dir / "h2o.conf").read_text())
 
     def test_an_application_without_a_command_line(self):
         with self.assertRaisesRegex(StackError, "no command line for 'other'"):

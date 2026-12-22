@@ -1,0 +1,76 @@
+"""How h2o (benchmarks/h2o) starts and stops on every stack, its configuration file included: the one statement
+of it, for the guest module (guest.py) and for bin/stackbench-launch (tests/launch), each of which has this file
+and h2o_documents.py beside it."""
+import hashlib
+import json
+import os
+from pathlib import Path
+from signal import SIGTERM
+
+import h2o_documents as documents
+
+NAME = "h2o"
+EXECUTABLE = "bin/h2o"
+STOP = SIGTERM
+# Its listen() on the load port (benchmarks/h2o/include/h2o.h H2O_SOMAXCONN).
+LISTEN_BACKLOG = 65535
+# Its configuration file, in the directory it is started for.
+CONF = "h2o.conf"
+# What max-connections allows beyond the load's connections: h2o stops accepting at its limit.
+SPARE_CONNECTIONS = 1024
+# The document a runner outside the live tests loads, GET /small: the bytes of the live tests' small one.
+RUNNER_SMALL = "small"
+
+
+def h2o_conf(address, port, docs, threads, user=None, cores=(), connections=None, idle_seconds=None):
+    """h2o.conf (YAML): <threads> event-loop threads, a SO_REUSEPORT listener each on
+    <address>:<port>, HTTP/1.1 static files from <docs>, run as <user> if given. With <cores>, one CPU per
+    thread, h2o binds thread k to cores[k], which only a stack of the executor's STACK_WORKER_THREAD_AFFINITY
+    takes. With <connections>, it accepts that many and SPARE_CONNECTIONS more (its default: 1024 in all). With
+    <idle_seconds>, a connection may wait that long for its next request, or for the client to take a response
+    (its defaults: 5 s, http1-request-io-timeout, and 10 s, http1-request-timeout, both of which run on an idle
+    keep-alive connection: lib/http1.c reqread_start()). It has no limit on a connection's requests."""
+    lines = ([f"user: {user}"] if user else []) + [
+        f"num-threads: {list(cores) if cores else threads}",
+        "tcp-reuseport: ON",
+        "tcp-fastopen: 0",
+        "http1-upgrade-to-http2: OFF"]
+    if connections is not None:
+        lines.append(f"max-connections: {connections + SPARE_CONNECTIONS}")
+    if idle_seconds is not None:
+        lines += [f"http1-request-timeout: {idle_seconds}", f"http1-request-io-timeout: {idle_seconds}"]
+    lines += [
+        "listen:",
+        f"  host: {address}",
+        f"  port: {port}",
+        "hosts:",
+        "  default:",
+        "    paths:",
+        '      "/":',
+        f"        file.dir: {docs}"]
+    return "\n".join(lines) + "\n"
+
+
+def argv(variant, directory, address, port, docs, threads, native_args=(), **settings):
+    """h2o of the variant <variant> (its store path), its configuration (h2o_conf(), <settings> its optional
+    arguments) written to <directory>/h2o.conf, as root if this process is (h2o refuses to run as root without a
+    user); the stack's native arguments follow a standalone `--` (socket-mux's controller splits h2o's arguments
+    there)."""
+    conf = Path(directory) / CONF
+    conf.write_text(h2o_conf(address, port, docs, threads, "root" if os.geteuid() == 0 else None, **settings))
+    command = [f"{variant}/{EXECUTABLE}", "-c", str(conf)]
+    return command + ["--", *native_args] if native_args else command
+
+
+def write_documents(directory):
+    """The live tests' documents under <directory>/docs, RUNNER_SMALL beside them, and the manifest of all in
+    <directory>/documents.json (h2o_documents.py): their directory."""
+    docs = Path(directory) / documents.DOCS
+    docs.mkdir(exist_ok=True)
+    small = next(body for path, _, body in documents.documents() if path == documents.SMALL)
+    for _, name, body in [*documents.documents(), (None, RUNNER_SMALL, small)]:
+        (docs / name).write_bytes(body)
+    manifest = documents.manifest() + [dict(path=f"/{RUNNER_SMALL}", file=RUNNER_SMALL, size=len(small),
+                                            sha256=hashlib.sha256(small).hexdigest())]
+    (Path(directory) / documents.MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n")
+    return docs

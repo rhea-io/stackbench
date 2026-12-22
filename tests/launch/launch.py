@@ -18,6 +18,7 @@ import re
 from signal import Signals
 import sys
 
+import h2o_server
 import masstree_server
 import memcached_server
 import stacks
@@ -29,8 +30,8 @@ INPUT = dict(dir=str, address=str, prefix=int, peers=list, port=int, connections
 NIC = dict(interface=str, pci=str, driver=str)
 # Each application's settings (the input's "app") with their defaults. threads: its owners, each a worker with a
 # listener of its own, on a CPU of its own.
-APP_SETTINGS = {"masstree": dict(threads=1), "memcached": dict(threads=1)}
-APPS = {"masstree": masstree_server, "memcached": memcached_server}
+APP_SETTINGS = {"masstree": dict(threads=1), "memcached": dict(threads=1), "h2o": dict(threads=1)}
+APPS = {"masstree": masstree_server, "memcached": memcached_server, "h2o": h2o_server}
 # The stacks a cell may be on: their settings (the input's "stack") with their defaults, and what the server's NIC
 # must be: "kernel", the kernel's alone.
 STACK_SETTINGS = {"linux": {}}
@@ -40,6 +41,9 @@ APP_PINS = ("linux",)
 # The applications that can't: on those stacks one owner serves, which the process's own affinity ("cpus") keeps on
 # its CPU, and more, which the kernel would move between the owners' CPUs, are refused.
 UNPINNED = ("memcached",)
+# How long h2o lets a connection idle: longer than any load, where its defaults (5 s, 10 s) could close a connection
+# that a slow stack stalls.
+H2O_IDLE_SECONDS = 3600
 
 
 def fields(value, schema, what, optional=False):
@@ -112,10 +116,15 @@ def process(name, argv, env, cpus, ready, stop):
 
 
 def command(app, variant, given, owners, native_args, cores):
-    """The argv of the application <app>, of the variant <variant>, for the input <given>: <owners> owners, the
-    stack's native arguments, and the CPUs <cores> to bind the owners to (none where the stack does)."""
+    """The argv of the application <app>, of the variant <variant>, for the input <given>, the files it names
+    written under the input's directory: <owners> owners, the stack's native arguments, and the CPUs <cores> to bind
+    the owners to (none where the stack does)."""
     if app == "masstree":
         return masstree_server.argv(variant, owners, given["port"], native_args, cores=cores)
+    if app == "h2o":
+        docs = h2o_server.write_documents(given["dir"])
+        return h2o_server.argv(variant, given["dir"], given["address"], given["port"], docs, owners, native_args,
+                               cores=cores, connections=given["connections"], idle_seconds=H2O_IDLE_SECONDS)
     require(app == "memcached", f"no command line for {app!r}")
     return memcached_server.argv(variant, owners, given["address"], given["port"], memcached_server.MEMORY_MB,
                                  native_args, connections=given["connections"])

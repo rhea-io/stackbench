@@ -17,9 +17,11 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 from evalsync.manager import ExperimentManager
 
+import h2o_client
 import masstree_client
 import memcached_client
 
@@ -30,6 +32,8 @@ DEPTH = 1024
 # The runner's budgets.
 READY_SECONDS, STOP_SECONDS = 60, 10
 REQUEST_SECONDS = 30
+# Longer than each of h2o's own limits on an idle connection (10 s, 5 s).
+IDLE_SECONDS = 11
 
 
 def affinities(pid):
@@ -83,9 +87,34 @@ def memcached(directory, port, owners):
             held(port, b"get key:7\r\n", lambda found: found == value))
 
 
+def h2o(directory, port, owners):
+    small = directory / "docs/small"
+    assert small.stat().st_size == 64, small.stat()
+    # its own directory: the server's holds what the launcher wrote alone
+    with tempfile.TemporaryDirectory() as out:
+        status = h2o_client.main(["run", "--host", HOST, "--port", str(port), "--workload", str(directory), "--out", out,
+                                  "--timeout", str(REQUEST_SECONDS)])
+        summary = json.loads((Path(out) / "client.json").read_text())
+    assert status == 0 and "/small" in summary["documents"], summary
+    request = b"GET /small HTTP/1.1\r\nHost: h2o\r\n\r\n"
+
+    def answer(found):
+        head, _, body = found.partition(b"\r\n\r\n")
+        return (head.startswith(b"HTTP/1.1 200 OK\r\n") and b"connection: close" not in head.lower()
+                and body == small.read_bytes())
+
+    connections = held(port, request, answer)
+    time.sleep(IDLE_SECONDS)
+    for connection in connections:
+        connection.sendall(request)
+    assert all(answer(connection.recv(1 << 16)) for connection in connections)
+    return summary["keepalive"]["requests"] + summary["churn"]["server_closed"], connections
+
+
 # Each application: its port, the thread counts it serves with on the kernel's stack, its gate, which returns the
 # requests it had answered right and the connections it leaves open for the stop, and what its log says by its exit.
-APPS = dict(masstree=(2117, (1, 2), masstree, "pin-threads enabled"), memcached=(11211, (1,), memcached, ""))
+APPS = dict(masstree=(2117, (1, 2), masstree, "pin-threads enabled"), memcached=(11211, (1,), memcached, ""),
+            h2o=(8080, (1, 2), h2o, "is ready to serve requests with"))
 
 
 def serve(program, app, cpus):

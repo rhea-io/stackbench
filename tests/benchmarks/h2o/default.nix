@@ -36,6 +36,7 @@ let
     install -Dm444 ${./guest.py} $d/guest.py
     install -Dm444 ${./h2o_client.py} $d/h2o_client.py
     install -Dm444 ${./h2o_documents.py} $d/h2o_documents.py
+    install -Dm444 ${./h2o_server.py} $d/h2o_server.py
     install -Dm444 ${builds} $d/builds.json
     mkdir -p $out/bin
     printf '#!%s\nexec %s "$@"\n' ${pkgs.runtimeShell} ${pkgs.python3}/bin/python3 > $out/bin/h2o-test-python

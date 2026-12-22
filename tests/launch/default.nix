@@ -11,6 +11,7 @@ let
   cells = {
     masstree = [ "linux" ];
     memcached = [ "linux" ];
+    h2o = [ "linux" ];
   };
 
   source = lib.fileset.toSource {
@@ -21,10 +22,12 @@ let
       ../stacks/native.py
       ../benchmarks/masstree/masstree_server.py
       ../benchmarks/memcached/memcached_server.py
+      ../benchmarks/h2o/h2o_server.py
+      ../benchmarks/h2o/h2o_documents.py
     ];
   };
   library = pkgs.runCommand "stackbench-launch-library" { } ''
-    install -Dm444 -t $out ${source}/launch/launch.py ${source}/benchmarks/*/*_server.py
+    install -Dm444 -t $out ${source}/launch/launch.py ${source}/benchmarks/*/*.py
     install -Dm444 -t $out/stacks ${source}/stacks/*.py
   '';
 
@@ -62,6 +65,8 @@ let
           install -Dm444 ${./loopback.py} loopback.py
           install -Dm444 ${../benchmarks/masstree/masstree_client.py} masstree_client.py
           install -Dm444 ${../benchmarks/memcached/memcached_client.py} memcached_client.py
+          install -Dm444 ${../benchmarks/h2o/h2o_client.py} h2o_client.py
+          install -Dm444 ${../benchmarks/h2o/h2o_documents.py} h2o_documents.py
           timeout 300 ${evalsync.python}/bin/python -B loopback.py ${package}/bin/stackbench-launch ${app}
           touch $out
         '';

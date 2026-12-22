@@ -4,7 +4,7 @@ over HTTP/1.1 keep-alive, the client in the client namespace.
 h2o runs `-c <conf>` on the stack's `target` CPUs (its owners: one event loop
 per thread, each with a SO_REUSEPORT listener of its own on the server
 address) and, after a standalone `--`, the stack's native arguments (socket-mux's
-controller splits h2o's arguments there). The configuration (h2o_conf()):
+controller splits h2o's arguments there). The configuration (h2o_server.h2o_conf()):
 num-threads = the case's owners as a count, so the stack places them (a CPU
 list would ask socket-mux for thread affinity, which most stacks refuse);
 tcp-reuseport ON (socket-mux's per-worker listeners); no TCP Fast Open;
@@ -28,22 +28,21 @@ must have carried at least what the client sent and received. Measure mode
 gates its two documents once more, then sweeps GETs of each through the
 harness's Xylem load (load.py), each measured window's point placed by its
 connections per owner from the owners' statistics (load.OwnerStats; stock's by
-the Observer alone). Helper modules (h2o_client, h2o_documents) are installed
-next to this file.
+the Observer alone). Helper modules (h2o_client, h2o_documents, and h2o_server:
+h2o's configuration and command line) are installed next to this file.
 """
 import json
-import os
 from pathlib import Path
-from signal import SIGKILL, SIGTERM
+from signal import SIGKILL
 import time
 
 import load
 from plugin import GuestPlugin, Server
 
 import h2o_documents as documents
+import h2o_server
 
 HERE = Path(__file__).resolve().parent
-EXECUTABLE = "bin/h2o"
 PYTHON = "bin/h2o-test-python"
 CLIENT = HERE / "h2o_client.py"
 ATTEMPT_INTERVAL = 1.0
@@ -67,25 +66,6 @@ def tail(path, size=4000):
         return Path(path).read_text(errors="replace")[-size:]
     except OSError:
         return ""
-
-
-def h2o_conf(address, port, docs, threads, user=None):
-    """h2o.conf (YAML): <threads> event-loop threads, a SO_REUSEPORT listener each on
-    <address>:<port>, HTTP/1.1 static files from <docs>, run as <user> if given."""
-    lines = ([f"user: {user}"] if user else []) + [
-        f"num-threads: {threads}",
-        "tcp-reuseport: ON",
-        "tcp-fastopen: 0",
-        "http1-upgrade-to-http2: OFF",
-        "listen:",
-        f"  host: {address}",
-        f"  port: {port}",
-        "hosts:",
-        "  default:",
-        "    paths:",
-        '      "/":',
-        f"        file.dir: {docs}"]
-    return "\n".join(lines) + "\n"
 
 
 def check_client(summary, connections, rounds, churn, documents_count):
@@ -151,15 +131,12 @@ class H2O(GuestPlugin):
         ctx.h2o_last_probe = 0.0
 
     def server(self, ctx):
-        conf = ctx.work / "h2o.conf"
-        docs = self.root(ctx, "workload") / documents.DOCS
-        user = "root" if os.geteuid() == 0 else None
-        conf.write_text(h2o_conf(ctx.server_address, ctx.config["port"], docs, ctx.case["owners"], user))
-        argv = [f"{ctx.paths['variant']}/{EXECUTABLE}", "-c", str(conf)]
-        if ctx.native.get("args"):
-            argv += ["--", *ctx.native["args"]]
+        argv = h2o_server.argv(ctx.paths["variant"], ctx.work, ctx.server_address, ctx.config["port"],
+                               self.root(ctx, "workload") / documents.DOCS, ctx.case["owners"],
+                               ctx.native.get("args"))
         env = {} if ctx.config["stock"] else dict(H2O_MUX_STATS=str(ctx.work / STATS_FILE))
-        ctx.h2o.update(argv=argv, env=env, cpus=ctx.cpus["target"], threads=ctx.case["owners"], conf=conf.read_text())
+        ctx.h2o.update(argv=argv, env=env, cpus=ctx.cpus["target"], threads=ctx.case["owners"],
+                       conf=(ctx.work / h2o_server.CONF).read_text())
         return Server(argv, env=env, cpus="target")
 
     # -- client namespace ----------------------------------------------------
@@ -241,7 +218,7 @@ class H2O(GuestPlugin):
         """SIGTERM and a clean exit within the stop budget, else SIGKILL and a problem."""
         seconds = ctx.config["seconds"]
         try:
-            code, signal = ctx.stop_server(SIGTERM, seconds["stop"]), "SIGTERM"
+            code, signal = ctx.stop_server(h2o_server.STOP, seconds["stop"]), "SIGTERM"
         except Exception:
             code, signal = ctx.stop_server(SIGKILL, seconds["kill"]), "SIGKILL"
         ctx.h2o["stop"] = dict(signal=signal, exit_status=code)
@@ -250,7 +227,7 @@ class H2O(GuestPlugin):
         return [] if code == 0 else [f"h2o exited with status {code} on SIGTERM"]
 
     def keep_logs(self, ctx):
-        for name in ("h2o.conf", STATS_FILE):
+        for name in (h2o_server.CONF, STATS_FILE):
             text = tail(ctx.work / name, 200000)
             if text:
                 (ctx.out / name).write_text(text)

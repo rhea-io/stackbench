@@ -32,6 +32,7 @@ GUEST = case.load_plugin(HERE / "guest.py")
 guest_module = SimpleNamespace(**type(GUEST).server.__globals__)
 import h2o_client as client  # noqa: E402  (next to guest.py)
 import h2o_documents as documents  # noqa: E402
+import h2o_server  # noqa: E402
 
 HOST = plugins.load("h2o")
 CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4], everything=True)}
@@ -117,12 +118,17 @@ class DocumentsTest(unittest.TestCase):
 
 class ConfigurationTest(unittest.TestCase):
     def test_h2o_conf(self):
-        conf = guest_module.h2o_conf("198.18.0.1", 8080, "/w/docs", 4)
+        conf = h2o_server.h2o_conf("198.18.0.1", 8080, "/w/docs", 4)
         self.assertEqual(conf.splitlines(), ["num-threads: 4", "tcp-reuseport: ON", "tcp-fastopen: 0",
                                              "http1-upgrade-to-http2: OFF", "listen:", "  host: 198.18.0.1",
                                              "  port: 8080", "hosts:", "  default:", "    paths:", '      "/":',
                                              "        file.dir: /w/docs"])
-        self.assertEqual(guest_module.h2o_conf("a", 1, "/d", 1, user="root").splitlines()[0], "user: root")
+        self.assertEqual(h2o_server.h2o_conf("a", 1, "/d", 1, user="root").splitlines()[0], "user: root")
+        # an outside runner's (tests/launch): its CPUs, its connections and no idle connection closed
+        self.assertEqual(h2o_server.h2o_conf("198.18.0.1", 8080, "/w/docs", 2, cores=[4, 2], connections=256,
+                                             idle_seconds=3600).splitlines(),
+                         ["num-threads: [4, 2]", *conf.splitlines()[1:4], "max-connections: 1280",
+                          "http1-request-timeout: 3600", "http1-request-io-timeout: 3600", *conf.splitlines()[4:]])
 
     def ctx(self, stack, owners, args=(), stock=False):
         tmp = Path(tempfile.mkdtemp())
@@ -144,7 +150,7 @@ class ConfigurationTest(unittest.TestCase):
         self.assertEqual(server.argv, ["/nix/store/v/bin/h2o", "-c", str(ctx.work / "h2o.conf"), "--", "--smp", "2"])
         self.assertEqual((server.env, server.cpus), (dict(H2O_MUX_STATS=str(ctx.work / "owner-stats.json")), "target"))
         conf = (ctx.work / "h2o.conf").read_text()
-        self.assertEqual(conf, guest_module.h2o_conf("198.18.0.1", 8080, "/nix/store/w/docs", 2, user="root"))
+        self.assertEqual(conf, h2o_server.h2o_conf("198.18.0.1", 8080, "/nix/store/w/docs", 2, user="root"))
         self.assertEqual((ctx.h2o["threads"], ctx.h2o["cpus"]), (2, [0, 1]))
         # ntcp has no native arguments; four owners are four threads
         ctx = self.ctx("ntcp", 4)
