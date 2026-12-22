@@ -1069,16 +1069,16 @@
     }
    ]
   },
-  "bytes per iip_tcp_send at MTU 1500 (TX_CHUNK)": {
+  "bytes per iip_tcp_send (tx_chunk)": {
    "modes": [
     "native",
     "render"
    ],
-   "text": "Below the minimum native MSS minus timestamp options (3826ee57); 5a9701c8 keeps 512 at MTU 1500.",
+   "text": "One segment per packet buffer, so that each stays one TX_LIMIT slot and one recovery buffer; the wire carries full segments, as from upstream's larger writes.",
    "cites": [
     {
      "file": "frameworks/socket-mux/src/iip.c",
-     "regex": "^#define TX_CHUNK 512 /\\* below minimum native MSS minus timestamp options \\*/$"
+     "regex": "Never more than one segment per PB, so each$"
     }
    ]
   },

@@ -718,18 +718,21 @@
    "upstream_note": "upstream iip e423db4: without it (stacks/iip/tests/rollback/sent-unacked-loss.patch)"
   },
   {
-   "setting": "bytes per iip_tcp_send at MTU 1500 (TX_CHUNK)",
+   "setting": "bytes per iip_tcp_send (tx_chunk)",
    "category": "arguable",
    "category_note": "segment sizes on the wire follow the writes",
    "our": {
     "file": "frameworks/socket-mux/src/iip.c",
-    "regex": "^#define TX_CHUNK (\\d+) "
+    "regex": "^    size_t chunk = (tx_chunk\\(s->conn\\));$",
+    "map": {
+     "tx_chunk(s->conn)": "one full segment: the connection's MSS less the timestamp option (1448 at MTU 1500, 8948 at 9000)"
+    }
    },
    "stock": {
     "none": "no shim in the vendored tree"
    },
    "differs": true,
-   "differs_note": "a shim chunk size",
+   "differs_note": "a shim chunk size; upstream's application writes more and iip or TSO cuts the segments",
    "observation": "no runtime observation",
    "upstream_note": "upstream iip e423db4 / iip-dpdk b493a94 / bench-iip a93f859: 63488"
   },
