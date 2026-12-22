@@ -1,5 +1,6 @@
 """bin/stackbench-launch (tests/launch) for SPDK's target: the configuration it writes, the buffers and memory it sizes
 by the load, and how the target says that it is ready on each stack."""
+import importlib
 import json
 import re
 import sys
@@ -7,17 +8,24 @@ import unittest
 
 import selftest.support as support
 from selftest import test_launch
+from selftest.test_launch_apps import STACKS, AppHost
 from selftest.test_launch_daemons import CaladanHost
 
 sys.path.append(str(support.TESTS / "benchmarks/spdk"))
 
 import app_spdk  # noqa: E402
 import spdk_server  # noqa: E402
+import stack_seastar  # noqa: E402
+import stacks  # noqa: E402
 from harness import plugins  # noqa: E402
 
 CELL = dict(app="spdk", stack="linux", variant=support.store("spdk"), paths={})
 LOAD = dict(port=4420, connections=16, mtu=9000)
 SPDK_EAL = "/var/run/dpdk/spdk_pid*"
+# The stacks whose library starts EAL in the target (on TAS as a secondary process of tas-dp's), as the live target
+# logs on each ("nvmf: EAL initialized by the stack"). SPDK then starts none and its memory is of that EAL's hugepages;
+# on the others it starts the target's only one, which probes no port and takes no hugepage.
+STACK_EAL = ("demikernel", "fstack", "iip", "ix", "mtcp", "ntcp", "seastar", "tas")
 READY = "[2026-12-22 00:34:19.463214] nvmf_main.c: 290:nvmf_tgt_started: *WARNING*: bench ready.\n"
 
 
@@ -118,6 +126,85 @@ class SpdkTest(test_launch.Host):
         # evalsync's MEASURING never comes; every other condition of the stack's stays
         self.assertEqual(app_spdk.APP.ready(dict(evalsync=True)), dict(log=r"bench ready\."))
         self.assertEqual(app_spdk.APP.ready(dict(exec=["/bin/true"])), dict(exec=["/bin/true"], log=r"bench ready\."))
+
+
+class SpdkOnEveryStackTest(AppHost):
+    cell = CELL
+
+    def given(self, **changes):
+        return super().given(**LOAD | changes)
+
+    def on_each(self, check):
+        """<check>(stack) for every stack with a launcher, at LOAD's MTU of 9000."""
+        for stack in STACKS:
+            with self.subTest(stack=stack):
+                check(stack)
+
+    def test_the_cell(self):
+        # Masstree's for the same input, which each stack's own test states whole, but for the target: its command, with
+        # the stack's arguments in one word, its readiness, stop signal and configuration, and what its EAL leaves
+        mtd = [f"{test_launch.VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=4420"]
+        datapath = "directpath: qs ready rxq=1 txq=1\n"
+
+        def check(stack):
+            expected, wanted = self.on(stack, test_launch.CELL, 1)
+            found, written = self.on(stack, CELL, 1)
+            process = expected["processes"][-1]
+            at = process["argv"].index(mtd[0])
+            before, extras = process["argv"][:at], process["argv"][at + len(mtd):]
+            self.assertEqual(extras[:1], {"linux": ["--pin"]}.get(stack, ["--"] if extras else []))
+            words = [] if stack == "linux" or not extras else ["--socket-mux-extras", " ".join(extras[1:])]
+            process.update(name="nvmf_tgt_userspace", stop="SIGINT", argv=[*before, *target(self.dir, *words)])
+            expected["leftovers"] = [*expected.get("leftovers", []), SPDK_EAL]
+            process.pop("ready")
+            ready = found["processes"][-1].pop("ready")
+            self.assertEqual(found, expected)
+            # the target's own line, and on Caladan the datapath's
+            self.assertEqual(set(ready), {"log"})
+            for log, holds in ((READY, stack != "caladan"), (datapath + READY, True), (datapath, False)):
+                self.assertEqual(re.search(ready["log"], log, re.M) is not None, holds, log)
+            written.pop("config.json")
+            if stack == "ntcp":
+                # its EAL has an lcore per owner, the target's reactors
+                wanted["ntcp.json"], written["ntcp.json"] = (
+                    json.loads(wanted["ntcp.json"]) | dict(lcores="owners"), json.loads(written["ntcp.json"]))
+            self.assertEqual(written, wanted)
+        self.on_each(check)
+
+    def test_no_eal_is_given_another_port(self):
+        def check(stack):
+            found, written = self.on(stack, CELL, 1)
+            text = json.dumps(found) + b"\n".join(written.values()).decode()
+            ports = set(re.findall(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", text))
+            self.assertEqual(ports, set() if stack in ("linux", "gvisor") else {test_launch.PCI})
+            # SPDK's own EAL, which would probe every port
+            self.assertIn("--no-pci", found["processes"][-1]["argv"])
+        self.on_each(check)
+
+    def test_the_hugepages_hold_the_stack_and_spdk(self):
+        # The pages asked for are the live tests', in which the live target takes more: its malloc device and its pools
+        # alone, where --mem-size here bounds all of it
+        live = plugins.load("spdk").guest_config.__globals__
+        iobuf = live["IOBUF"]
+        most = (live["BLOCKS"] * live["BLOCK_SIZE"] >> 20) + (iobuf["small_pool_count"] * spdk_server.SMALL_KIB
+                                                              + iobuf["large_pool_count"] * spdk_server.LARGE_KIB >> 10)
+        self.assertLessEqual(set(STACK_EAL), set(STACKS))
+
+        def check(stack):
+            found, _ = self.on(stack, CELL, 1)
+            argv = found["processes"][-1]["argv"]
+            spdk = int(argv[argv.index("--mem-size") + 1])
+            self.assertLess(spdk, most)
+            self.assertIn("--env-context=--no-huge --legacy-mem", argv)
+            if stack not in STACK_EAL:
+                return
+            more = importlib.import_module(f"stack_{stack}").STACK.hugepages(self.given(app=dict(threads=1)))
+            self.assertFalse(any(more.values()), more)
+            if stack == "seastar":
+                # it takes more than in the live tests, all of it at the start
+                taken = stack_seastar.memory(LOAD["connections"]) + 2 * stack_seastar.SPARE_PAGES
+                self.assertLessEqual(taken + spdk, 2 * stacks.HUGEPAGES[stack][2048])
+        self.on_each(check)
 
 
 class SpdkOnCaladanTest(CaladanHost):
