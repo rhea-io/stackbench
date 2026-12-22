@@ -44,6 +44,9 @@ static uint8_t received[32];
  * field of the last segment sent. */
 static unsigned hold_payload, held;
 static uint16_t tx_window;
+/* Resets sent, and the last one's sequence. */
+static unsigned tx_rst;
+static uint32_t rst_seq;
 static unsigned closed_flags; /* flags of the connection at its closed callback */
 static uint32_t clock_ms; /* stands still unless a case moves it: no timers */
 #ifdef NATIVE_SACK_TEST
@@ -107,6 +110,10 @@ static void test_flush(void *opaque)
 		tx_syn += PB_TCP_HDR_HAS_SYN(buf);
 		tx_fin += PB_TCP_HDR_HAS_FIN(buf);
 		tx_window = ntohs(PB_TCP(buf)->win_be);
+		if (PB_TCP_HDR_HAS_RST(buf)) {
+			tx_rst++;
+			rst_seq = ntohl(PB_TCP(buf)->seq_be);
+		}
 		if (PB_TCP_PAYLOAD_LEN(buf)) {
 			REQUIRE(PB_TCP_PAYLOAD_LEN(buf) == packet_size);
 			for (unsigned j = 0; j < packet_size; j++) REQUIRE(PB_TCP_PAYLOAD(buf)[j] == 0xa5);
@@ -198,7 +205,7 @@ static void start(struct fixture *f, uint32_t iss, uint16_t win,
 	f->available = rte_mempool_avail_count(pktmbuf_pool[0]);
 	accepted = acked = closed = tx_data = tx_syn = tx_fin = received_bytes = 0;
 	hold_payload = held = 0;
-	clock_ms = closed_flags = 0;
+	clock_ms = closed_flags = tx_rst = rst_seq = 0;
 	packet_size = 32;
 	ooo_pb_reserve = 0;
 	for (unsigned i = 0; i < 64; i++) iip_add_pb(&f->s, &f->p[i]);
@@ -652,6 +659,25 @@ static void give_up_case(uint32_t iss, void *opaque)
 	REQUIRE(rte_mempool_avail_count(pktmbuf_pool[0]) == f.available);
 }
 
+static void unknown_reset_case(uint32_t iss, void *opaque)
+{
+	struct fixture f;
+	start(&f, iss, 65535, 0, 1, opaque);
+	send_data(&f, opaque);
+	run(&f, NULL, 0, opaque);
+	uint32_t ack = f.c.acked_seq;
+	finish(&f, 0, opaque);
+	REQUIRE(tx_rst == 1);
+	/* The peer missed the segment and the reset. It takes the answer to its
+	 * next ACK only at the sequence it expects, the one that ACK names. */
+	receive(&f, ack, 65535, 0, 0, 0, opaque);
+	REQUIRE(tx_rst == 2 && rst_seq == ack);
+	receive(&f, ack + 70000, 65535, 0, 0, 0, opaque);
+	REQUIRE(tx_rst == 3 && rst_seq == ack + 70000);
+	REQUIRE(f.s.pool.p_cnt == 64 && !f.s.tcp.conns[0]);
+	REQUIRE(rte_mempool_avail_count(pktmbuf_pool[0]) == f.available);
+}
+
 #ifndef NATIVE_SACK_TEST
 int main(int argc, char **argv)
 {
@@ -711,6 +737,8 @@ int main(int argc, char **argv)
 	CASE("wrap-persist-refused", persist_case(UINT32_MAX - 15, 1, opaque));
 	CASE("give-up", give_up_case(1000, opaque));
 	CASE("wrap-give-up", give_up_case(UINT32_MAX - 33, opaque));
+	CASE("unknown-reset", unknown_reset_case(1000, opaque));
+	CASE("wrap-unknown-reset", unknown_reset_case(UINT32_MAX - 15, opaque));
 	CASE("syn", control_case(0, 1, opaque));
 	CASE("fin", control_case(1000, 0, opaque));
 	CASE("wrap-fin", control_case(UINT32_MAX - 1, 0, opaque));
