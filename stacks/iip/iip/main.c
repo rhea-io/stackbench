@@ -3542,8 +3542,11 @@ received_payload:
 											__iip_ntohl(PB_TCP(p->buf)->seq_be), (uint32_t) PB_TCP_PAYLOAD_LEN(p->buf), conn->acked_seq);*/
 									if (((uint32_t) conn->peer_win << conn->ws) < (__iip_ntohl(PB_TCP(p->buf)->seq_be) + (uint32_t) PB_TCP_PAYLOAD_LEN(p->buf)) + PB_TCP_HDR_HAS_FIN(p->buf) - conn->acked_seq /* len to be filled on the rx side */) {
 										/* no space to be sent on the rx side, postpone tx */
-										s->monitor.tcp.fc_stop++;
-										break;
+										/* stackbench: but a timed-out segment (head[3]) goes anyway (RFC 9293 3.8.6): it was counted as resent */
+										if (queue != conn->head[3]) {
+											s->monitor.tcp.fc_stop++;
+											break;
+										}
 									}
 								}
 								__iip_dequeue_obj(queue, p, 0);

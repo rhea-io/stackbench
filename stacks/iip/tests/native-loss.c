@@ -44,6 +44,7 @@ static uint8_t received[32];
  * field of the last segment sent. */
 static unsigned hold_payload, held;
 static uint16_t tx_window;
+static uint32_t clock_ms; /* stands still unless a case moves it: no timers */
 #ifdef NATIVE_SACK_TEST
 static uint32_t tx_seq[64];
 #endif
@@ -121,7 +122,9 @@ static void test_flush(void *opaque)
 static void test_now(uint32_t t[3], void *opaque)
 {
 	(void)opaque;
-	t[0] = t[1] = t[2] = 0; /* no retransmission timers */
+	t[0] = 0;
+	t[1] = clock_ms / 1000;
+	t[2] = clock_ms % 1000 * 1000000;
 }
 
 struct fixture {
@@ -193,6 +196,7 @@ static void start(struct fixture *f, uint32_t iss, uint16_t win,
 	f->available = rte_mempool_avail_count(pktmbuf_pool[0]);
 	accepted = acked = closed = tx_data = tx_syn = tx_fin = received_bytes = 0;
 	hold_payload = held = 0;
+	clock_ms = 0;
 	packet_size = 32;
 	ooo_pb_reserve = 0;
 	for (unsigned i = 0; i < 64; i++) iip_add_pb(&f->s, &f->p[i]);
@@ -534,6 +538,41 @@ static void ooo_reserve_case(uint32_t iss, unsigned reserve, void *opaque)
 	finish(&f, 1, opaque);
 }
 
+/* Runs the engine just past the timeout of the first segment in flight. */
+static void expire(struct fixture *f, void *opaque)
+{
+	REQUIRE(f->c.head[2][0]);
+	clock_ms = f->c.head[2][0]->ts + f->c.head[2][0]->tcp.rto_ms;
+	unsigned before = tx_data;
+	run(f, NULL, 0, opaque);
+	REQUIRE(tx_data == before && !closed);
+	clock_ms++;
+	run(f, NULL, 0, opaque);
+}
+
+static void rto_stale_window_case(uint32_t iss, int sack, void *opaque)
+{
+	struct fixture f;
+	start(&f, iss, 65535, sack, 1, opaque);
+	send_data(&f, opaque);
+	send_data(&f, opaque);
+	run(&f, NULL, 0, opaque);
+	uint32_t ack = f.c.acked_seq, end = ntohl(f.c.seq_be);
+	REQUIRE(tx_data == 2);
+	/* Both segments are lost, and an older ACK, overtaken by the one that
+	 * opened the window, arrives last: its window holds not even one segment.
+	 * The timeout must resend all the same (RFC 9293 3.8.6). */
+	receive(&f, ack, 16, 0, 0, 0, opaque);
+	REQUIRE(f.c.peer_win == 16);
+	expire(&f, opaque);
+	REQUIRE(tx_data == 3);
+	receive(&f, ack + 32, 65535, 0, 0, 0, opaque);
+	REQUIRE(acked == 1 && tx_data == 4); /* the second one is overdue */
+	receive(&f, end, 65535, 0, 0, 0, opaque);
+	REQUIRE(!f.c.head[2][0] && f.c.state == __IIP_TCP_STATE_ESTABLISHED);
+	finish(&f, 2, opaque);
+}
+
 #ifndef NATIVE_SACK_TEST
 int main(int argc, char **argv)
 {
@@ -583,6 +622,9 @@ int main(int argc, char **argv)
 	CASE("wrap-outstanding-sack", recovery_case(UINT32_MAX - 15, 1, opaque));
 	CASE("held-payload-window", held_payload_window_case(1000, opaque));
 	CASE("ooo-pb-reserve", ooo_reserve_case(1000, 8, opaque));
+	CASE("rto-stale-window", rto_stale_window_case(1000, 0, opaque));
+	CASE("rto-stale-window-sack", rto_stale_window_case(1000, 1, opaque));
+	CASE("wrap-rto-stale-window", rto_stale_window_case(UINT32_MAX - 15, 0, opaque));
 	CASE("syn", control_case(0, 1, opaque));
 	CASE("fin", control_case(1000, 0, opaque));
 	CASE("wrap-fin", control_case(UINT32_MAX - 1, 0, opaque));
