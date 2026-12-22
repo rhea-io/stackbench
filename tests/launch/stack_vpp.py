@@ -17,6 +17,17 @@ LISTENS = '[ -S "$1" ] && [ -S "$2" ]'
 # vppctl exits 0 for a refused command too. The commands run here answer nothing when they are obeyed, so that any
 # answer is a refusal ("Interface in the error state", "unknown interface `native0 up'").
 OBEYED = 'answer=$("$@" 2>&1); status=$?; printf "%s\\n" "$answer"; [ "$status" -eq 0 ] && [ -z "$answer" ]'
+# The sum of every thread's "<n> segments retransmitted" (tcp_worker_stats_t rxt_segs), a line that `show tcp stats`
+# leaves out while it is 0; an answer that names no thread is none.
+RETRANSMITS = '''answer=$("$@") || exit 1
+case $answer in *Thread*) ;; *) printf "%s\\n" "$answer" >&2; exit 1 ;; esac
+total=0
+while read -r count what; do
+  case $what in "segments retransmitted"*) total=$((total + count)) ;; esac
+done <<END
+$answer
+END
+echo "$total"'''
 # Its runtime directory (native.py's startup.conf) and that of its EAL, which names itself vpp and runs --in-memory.
 LEFTOVERS = (str(Path(VPP_APP_SOCKET).parents[1]), "/var/run/dpdk/vpp")
 
@@ -29,7 +40,8 @@ class Vpp(Stack):
     def host(self, given, configured):
         # VPP configures the port with the MTU less 4 (dpdk/device/common.c: one VLAN tag in its frame overhead)
         files = port_mtu(given)
-        return dpdk_host(given, LEFTOVERS) | (dict(files=files) if files else {})
+        return dpdk_host(given, LEFTOVERS) | (dict(files=files) if files else {}) \
+            | dict(retransmits=shell(RETRANSMITS, *vpp_cli(configured.daemon), "show", "tcp", "stats"))
 
     def before(self, given, configured):
         daemon = configured.daemon

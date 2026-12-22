@@ -179,7 +179,8 @@ class VppTest(test_launch.Host):
         cli = ["/libs/bin/vppctl", "-s", f"{self.dir}/cli.sock"]
         shell = ["/bin/sh", "-c"]
         self.assertEqual(found, dict(
-            nic="shared", modules=RDMA, leftovers=["/run/vpp", "/var/run/dpdk/vpp", "/var/tmp/dpdk_net_mlx5_*"], files=MTU, processes=[
+            nic="shared", modules=RDMA, leftovers=["/run/vpp", "/var/run/dpdk/vpp", "/var/tmp/dpdk_net_mlx5_*"], files=MTU,
+            retransmits=[*shell, stack_vpp.RETRANSMITS, "sh", *cli, "show", "tcp", "stats"], processes=[
                 dict(name="vpp", argv=["/libs/bin/vpp", "-c", f"{self.dir}/startup.conf"], env={}, cpus=[2, 3],
                      ready=dict(exec=[*shell, '[ -S "$1" ] && [ -S "$2" ]', "sh", cli[-1],
                                       "/run/vpp/app_ns_sockets/default"]), stop="SIGTERM"),
@@ -224,6 +225,15 @@ class VppTest(test_launch.Host):
                 status, output = self.answered(stack_vpp.OBEYED, answer)
                 self.assertEqual((status, output.strip()), (1, answer.decode().strip()))
         self.assertEqual(self.answered(stack_vpp.OBEYED, b"", 1)[0], 1)
+
+    def test_the_retransmits(self):
+        for answer, found in ((b"Thread 0:\r\nThread 1:\r\n", (0, "0\n")),
+                              (b"Thread 0:\r\nThread 1:\r\n 7 timer expirations\r\n 12 segments retransmitted\r\n"
+                               b"Thread 2:\r\n 30 segments retransmitted\r\n 2 timer retransmit events\r\n", (0, "42\n")),
+                              (b"show: unknown input `tcp stats'\r\n", (1, "")), (b"", (1, ""))):
+            with self.subTest(answer=answer):
+                self.assertEqual(self.answered(stack_vpp.RETRANSMITS, answer), found)
+        self.assertEqual(self.answered(stack_vpp.RETRANSMITS, b"Thread 0:\r\n", 1), (1, ""))
 
 
 if __name__ == "__main__":

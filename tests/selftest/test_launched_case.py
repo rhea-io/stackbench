@@ -178,6 +178,7 @@ class LaunchedCaseTest(CaseTestBase):
                 ("exit 0 alone", dict(processes=[process(ready=dict(exit=0, log="x")), process("b")])),
                 ("the application, is a one-shot step", dict(processes=[process(ready=dict(exit=0))])),
                 ("starts no process", dict(processes=[])),
+                ("retransmits is an empty command", dict(retransmits=[])),
                 ("wants the NIC 'vfio-pci'; the guest's VF on linux is 'kernel'", dict(nic="vfio-pci")),
                 ("the launcher's file /etc/hosts is no kernel setting", dict(files={"/etc/hosts": "x"})),
                 (r"the launcher's offloads \['ufo'\] are none of", dict(offloads=["ufo"]))):
@@ -209,6 +210,21 @@ class LaunchedCaseTest(CaseTestBase):
         self.assertNotIn(["modprobe", "rdma_ucm"], calls)
         self.assertEqual(record["launcher"]["host"]["files"],
                          {"/proc/sys/vm/max_map_count": dict(before="65530\n", now="16777216\n")})
+
+    def test_the_retransmits_are_counted_when_ready_and_before_the_stop(self):
+        count = self.tmp / "count"
+        count.write_text("3")
+        # each call prints the count and adds 4 to it
+        code = f"import pathlib; p = pathlib.Path({str(count)!r}); n = int(p.read_text()); p.write_text(str(n + 4)); print(n)"
+        record = self.launch(retransmits=[sys.executable, "-c", code])
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(record["launcher"]["retransmits"], [3, 7])
+
+    def test_retransmits_that_are_no_count(self):
+        for code in ("print('none')", "print(1); raise SystemExit(1)", "pass"):
+            with self.subTest(code):
+                self.fails("the launcher's retransmits printed no count", retransmits=[sys.executable, "-c", code])
+            self.again()
 
     def test_a_file_left_behind(self):
         code = f"open({str(self.root / 'tmp/stray')!r}, 'w').close(); " + LISTENER
