@@ -3,10 +3,13 @@ prints and writes."""
 from pathlib import Path
 import subprocess
 import sys
+from unittest import mock
 
 from selftest import test_launch
+from selftest.test_launch_daemons import SPDK, SPDK_LOAD
 
 from parts import in_directory
+from stacks import StackError, native
 
 VARIANT, PCI, RDMA = test_launch.VARIANT, test_launch.PCI, test_launch.RDMA
 MTD = [f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117"]
@@ -47,6 +50,11 @@ class GvisorTest(test_launch.Host):
 
 class Eal(test_launch.Host):
     """The host fields and the refusals of a stack whose library starts EAL in the application."""
+
+    def spdk(self, on, **changes):
+        """The output for SPDK's cell, whose connections hold 32 MiB each way, for its load."""
+        with mock.patch.object(self, "cell", SPDK):
+            return self.launch(on, **SPDK_LOAD | changes)
 
     def expected(self, args, env, leftovers=LEFTOVERS):
         return dict(nic="shared", modules=RDMA, leftovers=leftovers, processes=[mtd(args, env)])
@@ -103,6 +111,23 @@ maximum_flow=1024
         self.launch("ix", mtu=9000, connections=3000, cpus=[4, 6], app=dict(threads=2))
         self.assertEqual(config.read_text(), self.CONFIG.replace("mtu=1500", "mtu=9000").replace("[1]", "[4,6]")
                          .replace("maximum_flow=1024", "maximum_flow=3000"))
+
+    def test_spdks_buffers(self):
+        # the window is whole segments of 8960 bytes: 3745, the first count that holds 32 MiB
+        config = self.dir / "ix.cfg"
+        wanted = (self.CONFIG.replace("port=2117", "port=4420").replace("mtu=1500", "mtu=9000")
+                  .replace("send_buffer=524288", "send_buffer=33554432")
+                  .replace("recv_buffer=524288", "recv_buffer=33555200"))
+        self.spdk("ix")
+        self.assertEqual(config.read_text(), wanted.replace("maximum_flow=1024", "maximum_flow=64"))
+        tcp = native.ix_tcp(native.parse_ix_cfg(config.read_text()))
+        self.assertEqual((tcp["receive_window"], tcp["socket_send_buffer"], tcp["lwip_send_buffer"]),
+                         (33555200, 32 << 20, 32 << 20))
+        # a send ring for each of 4 x 40 connections: 160 of 32 MiB, 2561 pages, and 1500 are within the live tests'
+        self.spdk("ix", connections=40)
+        self.assertEqual(config.read_text(), wanted.replace("maximum_flow=1024", "maximum_flow=160"))
+        with self.assertRaisesRegex(StackError, "ix needs 5597 free hugepages of 2048 kB; the host has 4700 "):
+            self.spdk("ix", connections=64)
 
     def test_refusals(self):
         # its listener resets beyond listen()'s backlog

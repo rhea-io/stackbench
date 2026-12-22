@@ -10,7 +10,7 @@
    "category_note": "lwIP send window (S) and socket ring (H) from one key",
    "our": {
     "file": "tests/stacks/native.py",
-    "regex": "^send_buffer=(\\d+)$"
+    "regex": "^IX_BUFFER = (\\d+)$"
    },
    "stock": {
     "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
@@ -35,7 +35,7 @@
    "category": "S",
    "our": {
     "file": "tests/stacks/native.py",
-    "regex": "^recv_buffer=(\\d+)$"
+    "regex": "^IX_BUFFER = (\\d+)$"
    },
    "stock": {
     "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",

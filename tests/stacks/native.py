@@ -303,8 +303,14 @@ NTCP_DEVARGS = "dv_flow_en=1"
 NTCP_SNAPSHOT_SECONDS = 5
 # Each ntcp owner's connection limit (the address admits owners times this).
 NTCP_MAX_CONNECTIONS = 1024
-# IX's flow table (its configuration's maximum_flow).
+# IX's flow table (its configuration's maximum_flow), and a connection's receive and send buffers (recv_buffer,
+# send_buffer).
 IX_MAXIMUM_FLOW = 1024
+IX_BUFFER = 524288
+# The send rings, one for each of maximum_flow, that a connection with buffers of a named size (Server.buffers) needs:
+# a closing one keeps its ring until its data is acknowledged (stacks/ix/sockets/sock.c), so that as many may close as
+# are opened in their place. A listener has none.
+IX_PER_CONNECTION = 2
 # mTCP's streams per core (its configuration's max_concurrency) and their send and receive buffers (max_num_buffers).
 MTCP_MAX_CONCURRENCY = 256
 MTCP_MAX_NUM_BUFFERS = 256
@@ -809,6 +815,17 @@ def tas_shared_gib(connections, buffers):
     return max(TAS_SHARED_GIB, TAS_QUEUES_GIB + -(-needed >> 30))
 
 
+def ix_tables(connections, buffers, mtu):
+    """IX's maximum_flow, recv_buffer and send_buffer for a server that must hold <connections> of <buffers> bytes in
+    each direction (Server.buffers) at an MTU of <mtu>. It takes the send rings, send_buffer for each of maximum_flow,
+    at the start (sockets/kern.c ix_enable())."""
+    if buffers is None:
+        return max(IX_MAXIMUM_FLOW, connections), IX_BUFFER, IX_BUFFER
+    # the window is the whole segments of recv_buffer alone (ix_tcp())
+    mss = mtu - 40
+    return IX_PER_CONNECTION * BUFFERED_PER_CONNECTION * connections, -(-buffers // mss) * mss, buffers
+
+
 def configure(stack, owners, out, paths, server_interface, port, requirements=(), diagnostic=None,
               site=None):
     """render() for a case of the live tests: <stack> with <owners> owners (a refusal case's
@@ -866,6 +883,7 @@ def render(stack, server, out, paths, port, requirements=(), diagnostic=None):
         # add_dev(), dpdk.c dpdk_init()).
         devargs = NICS[server.driver]["devargs"] if server.driver is not None else ""
         device = f"{server.pci},{devargs}" if devargs else server.pci
+        maximum_flow, recv_buffer, send_buffer = ix_tables(server.connections, server.buffers, server.mtu)
         # IX reads no port from its configuration; the line names the plugin's.
         config = write("ix.cfg", f'''host_addr="{server.address}/{server.prefix}"
 gateway_addr="{server.peer}"
@@ -874,12 +892,12 @@ devices="{device}"
 cpu=[{cpus}]
 batch=64
 loader_path="/lib64/ld-linux-x86-64.so.2"
-send_buffer=524288
-recv_buffer=524288
+send_buffer={send_buffer}
+recv_buffer={recv_buffer}
 mtu={server.mtu}
 rx_descriptor=1024
 tx_descriptor=1024
-maximum_flow={max(IX_MAXIMUM_FLOW, server.connections)}
+maximum_flow={maximum_flow}
 ''')
         values = parse_ix_cfg(Path(config).read_text())
         ix_owner_cpus(values["cpu"], target)
