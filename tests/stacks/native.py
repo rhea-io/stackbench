@@ -330,6 +330,9 @@ BUFFERED_PER_CONNECTION = 2
 # core (nicif.c adminq_init_core()), 2 MiB an application thread and 16.5 MiB for each core it talks to (appif.c), which
 # TAS_QUEUES_GIB hold.
 TAS_SHARED_GIB, TAS_QUEUES_GIB = 4, 1
+# F-Stack's own number of packet buffers, for its rings, bursts and caches, and the step it rounds that up to
+# (lib/ff_dpdk_if.c init_mem_pool()).
+FSTACK_MBUFS, FSTACK_MBUFS_STEP = 16384, 8192
 # VPP's rings for a server of a named buffer size, in frames each way, and its buffers, one of 2 KiB a descriptor, of
 # which a frame takes as many as its MTU needs (vpp_rings()). VPP's own 1,024 descriptors (512 without an L3 cache to
 # read, plugins/dpdk/device/init.c dpdk_lib_init()) hold 1,024 frames each way at MTU 1500, 128 and 204 at 9000.
@@ -821,6 +824,14 @@ def tas_shared_gib(connections, buffers):
     return max(TAS_SHARED_GIB, TAS_QUEUES_GIB + -(-needed >> 30))
 
 
+def fstack_mbufs(connections, buffers, mtu):
+    """F-Stack's packet buffers (nb_mbuf) for a server that must hold <connections> of <buffers> bytes in each direction
+    (Server.buffers) at an MTU of <mtu>: beside its own, one for each whole segment received (40 bytes of headers and 12
+    of timestamps), which stays in it until the application reads it. What is sent waits in ordinary memory."""
+    needed = FSTACK_MBUFS + connections * -(-buffers // (mtu - 52))
+    return -(-needed // FSTACK_MBUFS_STEP) * FSTACK_MBUFS_STEP
+
+
 def vpp_rings(mtu):
     """The descriptors VPP receives into and sends from for rings of VPP_RING_FRAMES frames at an MTU of <mtu>. The mlx5
     PMD sets a power of two of buffers aside for a received frame, the first of them behind its headroom (DPDK 25.07
@@ -969,7 +980,7 @@ stat_print = {MTCP_PORT}
                        "--mtu", str(server.mtu), *([] if server.guest else ["--dpdk-allow", server.pci])]
     elif stack == "fstack":
         # MTU is F-Stack's own (lib/ff_config.h FF_MTU_DEFAULT); another needs mtu_enable, and mbufs that hold a whole
-        # frame of max_mtu: chained 2 KiB ones (scatter) leave mlx5's ring of 512 room for 64 frames of 9000
+        # frame of max_mtu: chained 2 KiB ones (scatter) leave mlx5's ring of 1,024 room for 128 frames of 9000
         jumbo = ("", "") if server.mtu == MTU else (f"mtu_enable=1\nmax_mtu={server.mtu}\nmbuf_mode=large\n",
                                                     f"mtu={server.mtu}\n")
         # The most a socket buffer may hold with its mbufs, which refuses an SO_RCVBUF or SO_SNDBUF above 8/9 of it
@@ -978,12 +989,14 @@ stat_print = {MTCP_PORT}
         buffers = "" if server.buffers is None else (f"kern.ipc.maxsockbuf={2 * server.buffers}\n"
                                                      f"net.inet.tcp.recvbuf_max={server.buffers}\n"
                                                      f"net.inet.tcp.sendbuf_max={server.buffers}\n")
+        mbufs = "" if server.buffers is None else (
+            f"nb_mbuf={fstack_mbufs(server.connections, server.buffers, server.mtu)}\n")
         config = write("fstack.ini", f'''[dpdk]
 lcore_mask={1 << target[0]:x}
 port_list=0
 idle_sleep=0
 allow={server.pci}
-{jumbo[0]}[kni]
+{jumbo[0]}{mbufs}[kni]
 enable=0
 [port0]
 addr={server.address}

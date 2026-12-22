@@ -203,13 +203,17 @@ kern.ipc.somaxconn=4096
             "[freebsd.sysctl]\n", "mtu=9000\n[freebsd.sysctl]\n"))
 
     def test_spdks_buffers(self):
-        # the sizes SPDK asks for, 32 MiB each way, are within 8/9 of maxsockbuf
-        for load in (SPDK_LOAD, JUMBO):
+        # the sizes SPDK asks for, 32 MiB each way, are within 8/9 of maxsockbuf; a packet buffer for each segment of
+        # 16 full windows, 23173 at MTU 1500 and 3750 at 9000, beside F-Stack's own 16384
+        for load, mbufs in ((SPDK_LOAD, 393216), (JUMBO, 81920)):
             self.spdk("fstack", **load)
             spdk = (self.dir / "fstack.ini").read_text()
             self.launch("fstack", **load)
-            self.assertEqual(spdk, (self.dir / "fstack.ini").read_text() + "kern.ipc.maxsockbuf=67108864\n"
-                             "net.inet.tcp.recvbuf_max=33554432\nnet.inet.tcp.sendbuf_max=33554432\n")
+            own = (self.dir / "fstack.ini").read_text()
+            self.assertNotIn("nb_mbuf", own)
+            self.assertEqual(spdk, own.replace("[kni]\n", f"nb_mbuf={mbufs}\n[kni]\n") +
+                             "kern.ipc.maxsockbuf=67108864\nnet.inet.tcp.recvbuf_max=33554432\n"
+                             "net.inet.tcp.sendbuf_max=33554432\n")
 
     def test_refusals(self):
         self.refused("fstack serves with 1 threads, not 2", "fstack", cpus=[1, 2], app=dict(threads=2))
