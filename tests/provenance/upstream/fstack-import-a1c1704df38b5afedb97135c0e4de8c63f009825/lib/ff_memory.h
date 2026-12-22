@@ -1,0 +1,2 @@
+#define RX_QUEUE_SIZE 512
+#define TX_QUEUE_SIZE 512

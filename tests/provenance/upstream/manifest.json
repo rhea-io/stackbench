@@ -29,6 +29,16 @@
   "sha256": "8529a7524a922f88a4c01654967e4c18279928ca6de49501822670d0a6910dab",
   "upstream_sha256": "6d4f6e2550041d43cc90a7927efe10f7afa3d06bbdabcddc9128e456d049331c"
  },
+ "fstack-import-a1c1704df38b5afedb97135c0e4de8c63f009825/lib/ff_memory.h": {
+  "lines": [
+   [
+    43,
+    44
+   ]
+  ],
+  "sha256": "0cff60b3eba666b86a0ce0661b4aa61a5bd08d4d2a70daa3dedf668cd0e07655",
+  "upstream_sha256": "74d31ec37c2aea261f5d87cfd904cdb9d10714e4aa0181032c57eef4323a5447"
+ },
  "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/pkg/sentry/socket/netstack/netstack.go": {
   "lines": [
    [

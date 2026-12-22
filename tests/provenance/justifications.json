@@ -1387,5 +1387,44 @@
     }
    ]
   }
+ },
+ "fstack": {
+  "NIC RX descriptors per queue (RX_QUEUE_SIZE)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Set for equal resources: 1,024 frames each way on every stack. A device that takes another size ends the start-up.",
+   "cites": [
+    {
+     "file": "stacks/fstack/lib/ff_dpdk_if.c",
+     "regex": "^            if \\(nb_rxd != RX_QUEUE_SIZE \\|\\| nb_txd != TX_QUEUE_SIZE\\) \\{$"
+    }
+   ]
+  },
+  "NIC TX descriptors per queue (TX_QUEUE_SIZE)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Set for equal resources, as the RX ring."
+  },
+  "patch: an ini key for the packet buffers ([dpdk] nb_mbuf)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Set for equal resources: 32 MiB received for each of SPDK's 16 connections, all full at once. What was received stays in its packet buffer until the application reads it, and the formula counts rings, bursts and caches only: its 16,384 held 22 MiB. A value below what those need ends the start-up.",
+   "cites": [
+    {
+     "file": "stacks/fstack/lib/ff_dpdk_if.c",
+     "regex": "^        if \\(nb_mbuf < nb_needed\\) \\{$"
+    },
+    {
+     "file": "tests/stacks/native.py",
+     "regex": "^        mbufs = \"\" if server\\.buffers is None else \\($"
+    }
+   ]
+  }
  }
 }

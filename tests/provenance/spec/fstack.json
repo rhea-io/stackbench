@@ -1,0 +1,58 @@
+{
+ "stack": "fstack",
+ "vendored": [
+  "stacks/fstack/"
+ ],
+ "rows": [
+  {
+   "setting": "NIC RX descriptors per queue (RX_QUEUE_SIZE)",
+   "category": "H",
+   "our": {
+    "file": "stacks/fstack/lib/ff_memory.h",
+    "regex": "^#define RX_QUEUE_SIZE (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "fstack-import-a1c1704df38b5afedb97135c0e4de8c63f009825/lib/ff_memory.h",
+    "regex": "^#define RX_QUEUE_SIZE (\\d+)\\r?$"
+   },
+   "observation": {
+    "key": "server log 'Port %u RX ring %u, TX ring %u, mbuf pool %u'",
+    "checked": "unchecked"
+   }
+  },
+  {
+   "setting": "NIC TX descriptors per queue (TX_QUEUE_SIZE)",
+   "category": "H",
+   "our": {
+    "file": "stacks/fstack/lib/ff_memory.h",
+    "regex": "^#define TX_QUEUE_SIZE (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "fstack-import-a1c1704df38b5afedb97135c0e4de8c63f009825/lib/ff_memory.h",
+    "regex": "^#define TX_QUEUE_SIZE (\\d+)\\r?$"
+   },
+   "observation": {
+    "key": "server log 'Port %u RX ring %u, TX ring %u, mbuf pool %u'",
+    "checked": "unchecked"
+   }
+  },
+  {
+   "setting": "patch: an ini key for the packet buffers ([dpdk] nb_mbuf)",
+   "category": "H",
+   "category_note": "the live tests name none and get the formula's 16,384; a launched server that names its buffers (native.Server.buffers, SPDK's) gets 393,216 at MTU 1500 and 81,920 at 9000 for 16 connections",
+   "our": {
+    "manual": "patched (3f86958d)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "later commits against the import",
+   "observation": {
+    "key": "server log 'Port %u RX ring %u, TX ring %u, mbuf pool %u'",
+    "checked": "unchecked"
+   }
+  }
+ ]
+}
