@@ -4,6 +4,10 @@
  *
  *   fast   One connection loses 3 segments of a flight. The duplicate ACKs of
  *          the others must repair it by fast retransmit, without a timeout.
+ *   deflate One connection loses segment 0, segment 150 each time it is sent and
+ *          all but the first duplicate ACKs. The ACK of 0..149 is larger than
+ *          the congestion window, which RFC 6582 3.2 deflates by it: no new
+ *          data may go while 5 segments are outstanding.
  *   burst  8 connections lose their whole flights, 1,240 segments in one
  *          burst, so no duplicate ACK arrives and only the timeout is left.
  *   holes  One connection loses the first and the last third of its flight and
@@ -100,6 +104,11 @@ static struct {
     bool (*lose)(unsigned index) = nullptr;
     bool lose_acks = false;
     bool close_window = false; // the server's ACKs advertise a window of 0
+    bool few_dups = false;     // loses the server's 5th and later duplicate ACKs
+    unsigned dups = 0;
+    int64_t lose_at = -1;      // loses whatever carries this byte of the flight
+    unsigned lost_at = 0;      // how often it did
+    uint32_t base = 0;         // the flight's first sequence number
     unsigned index = 0;    // data segments since the flight was armed
     int64_t flight = 0;    // their bytes
     int64_t lost = 0;      // and those lost
@@ -126,8 +135,14 @@ static int wire_filter(uint8_t* frame, uint32_t len) {
             th->cksum = 0;
             th->cksum = rte_ipv4_udptcp_cksum(ip, th);
         }
+        const uint32_t ack = rte_be_to_cpu_32(th->recv_ack);
+        if (wire.few_dups && ack == wire.acked && ++wire.dups > 3) {
+            return 1;
+        }
+        // An ACK that repairs the loss ends it
+        wire.few_dups = wire.few_dups && (wire.dups < 3 || ack == wire.acked);
         if (!wire.lose_acks) {
-            wire.acked = rte_be_to_cpu_32(th->recv_ack);
+            wire.acked = ack;
         }
         return wire.lose_acks;
     }
@@ -135,13 +150,19 @@ static int wire_filter(uint8_t* frame, uint32_t len) {
         return 0;
     }
     const uint32_t end = rte_be_to_cpu_32(th->sent_seq) + payload;
+    if (!wire.index) {
+        wire.base = end - payload;
+    }
     if (wire.index && int32_t(end - wire.end) <= 0) {
         wire.resent = std::max(wire.resent, payload);
     } else {
         wire.end = end;
     }
     if (wire.lose) {
-        const bool lose = wire.lose(wire.index++);
+        const int64_t offset = end - payload - wire.base;
+        const bool at = wire.lose_at >= offset && wire.lose_at < offset + payload;
+        wire.lost_at += at;
+        const bool lose = wire.lose(wire.index++) || at;
         wire.flight += payload;
         wire.lost += lose ? payload : 0;
         return lose;
@@ -294,6 +315,23 @@ int main(int argc, char** argv) {
             // The whole of an unacknowledged segment goes again, which the port
             // had cut to several with --port-tso.
             expect_range("bytes sent", wire.flight, flight_bytes + wire.lost, 2 * flight_bytes);
+            sleep(300ms).get();
+
+            fmt::print("deflate: segments 0 and, twice, 150 lost\n");
+            one = connect();
+            lose_flight([] (unsigned i) { return i == 0; }, false);
+            wire.few_dups = true;
+            wire.lose_at = 150 * mss;
+            one->write(flight_bytes);
+            if (!wait_until(500ms, [] { return wire.lost_at == 2; })) {
+                throw std::runtime_error(fmt::format("segment 150 sent {} times in 500 ms, want 2", wire.lost_at));
+            }
+            one->write(flight_bytes);
+            sleep(300ms).get();
+            expect_range("new bytes sent beyond the congestion window", uint32_t(wire.end - wire.base) - flight_bytes, 0, 0);
+            wire.lose = nullptr;
+            wait_until(5s, [one] { return one->done(); });
+            expect_range("bytes missing", one->written - one->received, 0, 0);
             sleep(300ms).get();
 
             std::vector<stream*> streams;

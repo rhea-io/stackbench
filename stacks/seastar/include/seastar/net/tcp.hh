@@ -1419,13 +1419,15 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                         // Retransmit the first unacknowledged segment
                         fast_retransmit();
                         // Deflate the congestion window by the amount of new data
-                        // acknowledged by the Cumulative Acknowledgment field
-                        _snd.cwnd -= acked_bytes;
+                        // acknowledged by the Cumulative Acknowledgment field,
+                        // which can exceed the window
+                        _snd.cwnd -= std::min(acked_bytes, _snd.cwnd);
                         // If the partial ACK acknowledges at least one SMSS of new
                         // data, then add back SMSS bytes to the congestion window
                         if (acked_bytes >= smss) {
                             _snd.cwnd += smss;
                         }
+                        _snd.cwnd = std::max(_snd.cwnd, smss);
                         // Send a new segment if permitted by the new value of
                         // cwnd.  Do not exit the fast recovery procedure For
                         // the first partial ACK that arrives during fast
