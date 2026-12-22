@@ -538,6 +538,23 @@ int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeou
         }
     }
 #endif
+    /* An empty poll hands the core to mTCP's engine, a thread on this core
+     * that never sleeps: wait for it in mtcp_epoll_wait(), at most 1 ms, its
+     * shortest wait. The engine ends the wait when it has published events,
+     * with no stream's buffer lock held. A blind sleep ends on a timer
+     * anywhere in the engine's turn. If the engine holds one of those spin
+     * locks then (mtcp.h SBUF_LOCK), this thread spins on it in mtcp_recv()
+     * or mtcp_write() until its slice is over, about 3 ms.
+     * The caller asked for no wait, so a signal that ends this one is an
+     * empty poll to it, not EINTR. */
+    if (rc == 0 && timeout == 0) {
+        rc = mtcp_epoll_wait(mtcp_context, epfd, batch, maxevents, 1);
+        if (rc < 0 && errno == EINTR) rc = 0;
+#ifdef MUX_LATENCY_TRACE
+        /* Idle since the empty poll; events end it here. */
+        if (mux_trace_tls && rc >= 0) mux_trace_on_epoll_poll_ret(mux_trace_tls, rc);
+#endif
+    }
     /* Native readiness, passed through unchanged (stacks/mtcp eventpoll.c,
      * mtcp_shutdown in api.c, TCPTerminalEvents in tcp_in.h). ERR and HUP
      * are always registered; IN, OUT and RDHUP only when requested.
@@ -563,26 +580,6 @@ int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeou
         events[i].data.u64 = batch[i].data.u64;
     }
     LIKWID_EXIT_FROM_STACK_REGION;
-    /* An empty poll gives the core to this core's mTCP engine thread. Both
-     * spin on it: the engine never sleeps (ENFORCE_RX_IDLE undefined:
-     * stacks/mtcp/mtcp/core.c:995-1115, dpdk_module.c:638-650), and with
-     * timeout 0 (SPDK's reactor, userspace_tcp.c:116) mtcp_epoll_wait skips
-     * its wait (eventpoll.c:596-598), so otherwise they trade it only by
-     * preemption. This side of the spin is our port (lead's ruling).
-     * Only a real sleep hands over under EEVDF. sched_yield only pushes this
-     * thread's deadline (yield_task_fair), pick_eevdf takes eligible tasks
-     * only, and the engine, back from a full slice, is not eligible while
-     * this thread is. A nanosleep(0) at a 1 ns timer slack is already due
-     * when armed, so this thread is queued again before the engine is
-     * picked. At the default 50 us slack it sleeps, and the engine runs.
-     * Two pinned spinners on Guava (Linux 6.12), share of calls during which
-     * the engine ran: sched_yield 0.01-0.03%; nanosleep(0) at 1 ns slack
-     * 0.12% (back in 6.5 us); nanosleep(0) at the default slack 100% (back
-     * in 52.7 us). Known cost: the reactor is off the core ~53 us after
-     * each empty poll; report it if that dominates latency. Risk: Linux 6.8
-     * (r650) has no delayed dequeue, and RUN_TO_PARITY may defer this
-     * thread's wakeup until the engine stops being eligible. */
-    if (rc == 0 && timeout == 0) nanosleep(&(struct timespec){0}, NULL);
     return rc;
 }
 

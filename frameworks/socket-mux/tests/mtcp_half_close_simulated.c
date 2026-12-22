@@ -6,7 +6,8 @@
  * half-close (stacks/mtcp api.c, eventpoll.c RaisePendingStreamEvents and
  * tcp_in.h TCPTerminalEvents). The native engine itself is covered by
  * stacks.mtcp.tests.half-close; this checks that the adapter forwards each
- * call once and unchanged and passes native results and errno through. */
+ * call once and unchanged and passes native results and errno through. The
+ * one call it adds is the wait after an empty poll (check_empty_poll). */
 #include "../src/mtcp.c"
 #include <assert.h>
 #include <stdio.h>
@@ -56,7 +57,9 @@ static struct {
     int write, writev, epoll_create, epoll_ctl, epoll_wait, total;
 } calls;
 static int last_fd = -1, last_how, abort_queue_full, rst_sent, released, flood, wait_error;
-static int ctl_op, wait_maxevents, wait_timeout;
+static int ctl_op, wait_maxevents, wait_timeout, wait_timeout_before;
+/* What happens during the next wait, not at a poll with timeout 0. */
+static int arrives_on = -1, interrupted_by;
 static uint32_t ctl_events;
 static uint64_t ctl_data;
 
@@ -399,6 +402,7 @@ int mtcp_epoll_ctl(mctx_t mctx, int ep, int op, int fd, struct mtcp_epoll_event 
     s->data = event->data.u64;
     return 0;
 }
+static void peer_data(int fd, const char *data);
 int mtcp_epoll_wait(mctx_t mctx, int ep, struct mtcp_epoll_event *events, int maxevents, int timeout)
 {
     static const uint32_t bits[] = {MTCP_EPOLLIN, MTCP_EPOLLOUT | MTCP_EPOLLERR | MTCP_EPOLLHUP,
@@ -406,8 +410,18 @@ int mtcp_epoll_wait(mctx_t mctx, int ep, struct mtcp_epoll_event *events, int ma
     CALL(epoll_wait);
     assert(mctx == CTX);
     wait_maxevents = maxevents;
+    wait_timeout_before = wait_timeout;
     wait_timeout = timeout;
     if (wait_error) return fail(wait_error);
+    if (timeout && interrupted_by) {
+        int error = interrupted_by;
+        interrupted_by = 0;
+        return fail(error);
+    }
+    if (timeout && arrives_on >= 0) {
+        peer_data(arrives_on, "abc");
+        arrives_on = -1;
+    }
     if (ep < 0 || ep >= MAXC || sim[ep].type != MTCP_SOCK_EPOLL) return fail(EBADF);
     if (flood) {
         for (int i = 0; i < maxevents; ++i) {
@@ -810,6 +824,58 @@ static void check_events(int ep)
          "field, at most 64 per native wait; native wait errors passed through");
 }
 
+/* A poll with timeout 0 that finds nothing waits once, 1 ms, for the engine on
+ * this core and hands on what the wait finds. No other call waits twice. */
+static void check_empty_poll(int ep)
+{
+    struct epoll_event out[2];
+    char buf[8];
+    int fd = connected();
+    watch(ep, fd, IN);
+
+    int waits = calls.epoll_wait;
+    assert(!mux_epoll_wait(ep, out, 2, 0));
+    assert(calls.epoll_wait == waits + 2 && !wait_timeout_before && wait_timeout == 1);
+    assert(wait_maxevents == 2);
+
+    /* Data arrives during the wait: the same call returns it. */
+    waits = calls.epoll_wait;
+    arrives_on = fd;
+    assert(mux_epoll_wait(ep, out, 2, 0) == 1);
+    assert(out[0].events == IN && out[0].data.u64 == (UDATA ^ (uint64_t)fd));
+    assert(calls.epoll_wait == waits + 2 && !wait_timeout_before && wait_timeout == 1);
+
+    /* Ready at the poll: no wait. */
+    waits = calls.epoll_wait;
+    assert(mux_epoll_wait(ep, out, 2, 0) == 1 && out[0].events == IN);
+    assert(calls.epoll_wait == waits + 1 && !wait_timeout);
+    assert(mux_recv(fd, buf, sizeof(buf), 0) == 3);
+
+    /* A signal ends the wait, which the caller didn't ask for: an empty poll.
+     * Any other error is the caller's. */
+    waits = calls.epoll_wait;
+    interrupted_by = EINTR;
+    assert(!mux_epoll_wait(ep, out, 2, 0) && calls.epoll_wait == waits + 2);
+    interrupted_by = EINVAL;
+    ERROR(mux_epoll_wait(ep, out, 2, 0), EINVAL);
+    assert(calls.epoll_wait == waits + 4);
+
+    /* A failed poll and the caller's own waits are one call each. */
+    waits = calls.epoll_wait;
+    wait_error = EBADF;
+    ERROR(mux_epoll_wait(ep, out, 2, 0), EBADF);
+    wait_error = 0;
+    assert(calls.epoll_wait == waits + 1 && !wait_timeout);
+    assert(!mux_epoll_wait(ep, out, 2, 1) && calls.epoll_wait == waits + 2 && wait_timeout == 1);
+    assert(!mux_epoll_wait(ep, out, 2, 10) && calls.epoll_wait == waits + 3 && wait_timeout == 10);
+    interrupted_by = EINTR;
+    ERROR(mux_epoll_wait(ep, out, 2, 10), EINTR);
+    assert(calls.epoll_wait == waits + 4);
+    close_released(ep, fd);
+    puts("SIMULATED: an empty poll with timeout 0 waits once for 1 ms and returns what the wait "
+         "finds; a poll with events, a failed one and a caller's own wait are one native call");
+}
+
 /* mux_sendmsg: stop on partial write, skip zero-length iovecs, propagate errors. */
 static void check_sendmsg(int ep)
 {
@@ -927,6 +993,7 @@ int main(int argc, char **argv)
     check_readiness(ep);
     check_abort(ep);
     check_events(ep);
+    check_empty_poll(ep);
     check_sendmsg(ep);
     teardown(ep);
     puts("SIMULATED: mTCP socket-mux half-close contract checks passed");
