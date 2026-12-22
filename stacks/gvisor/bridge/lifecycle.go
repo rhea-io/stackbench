@@ -19,6 +19,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/qdisc/fifo"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 )
 
 // qdiscQueueLen is the capacity in packets of each FIFO queue, as in stock runsc.
@@ -282,6 +283,29 @@ func reportRing(mode fdbased.PacketDispatchMode) {
 		frames, frameSize, blockSize, blocks, blockSize*blocks)
 }
 
+// reportSizes prints, once at init, the sizes in effect: the frames the receive
+// queue holds, which the kernel took as requested or fdbased.New failed, and s's
+// range of each TCP buffer, in bytes. The window is half of a receive buffer
+// (rcvAdvWndScale, endpoint.go:68-71, 1241-1243).
+func reportSizes(mode fdbased.PacketDispatchMode, s *stack.Stack) int {
+	frames := "none"
+	if mode == fdbased.PacketMMap {
+		_, _, _, n := fdbased.PacketMMapRing()
+		frames = strconv.Itoa(n)
+	}
+	var send tcpip.TCPSendBufferSizeRangeOption
+	var receive tcpip.TCPReceiveBufferSizeRangeOption
+	for _, option := range []tcpip.GettableTransportProtocolOption{&send, &receive} {
+		if e := s.TransportProtocolOption(tcp.ProtocolNumber, option); e != nil {
+			fmt.Fprintf(os.Stderr, "gvisor: reading %T: %v\n", option, e)
+			return errno(e)
+		}
+	}
+	fmt.Fprintf(os.Stderr, "gvisor sizes: rx_queue_frames=%s send_buffer=%d send_buffer_max=%d receive_buffer=%d receive_buffer_max=%d receive_window_max=%d\n",
+		frames, send.Default, send.Max, receive.Default, receive.Max, receive.Max/2)
+	return 0
+}
+
 // hostRelease is the running kernel's uname release.
 func hostRelease() (string, error) {
 	var u unix.Utsname
@@ -392,6 +416,10 @@ func initDevice(device, address, gateway string) int {
 	reportRing(opts.PacketDispatchMode)
 	s, n := newStack()
 	if n != 0 {
+		return fail(n)
+	}
+	if n := reportSizes(opts.PacketDispatchMode, s); n != 0 {
+		s.Destroy()
 		return fail(n)
 	}
 	qdisc, tx := newQDisc(link)

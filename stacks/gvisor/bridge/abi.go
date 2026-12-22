@@ -112,6 +112,18 @@ func gvisor_init(device, address, gateway *C.char) C.int {
 	return C.int(initDevice(C.GoString(device), C.GoString(address), gw))
 }
 
+//export gvisor_set_send_buffer
+func gvisor_set_send_buffer(bytes *C.char) C.int {
+	send := tunedSendBuffer
+	if bytes != nil {
+		var e int
+		if send, e = fixedSendBuffer(C.GoString(bytes)); e != 0 {
+			return C.int(e)
+		}
+	}
+	return C.int(setSendBuffer(send))
+}
+
 //export gvisor_fini
 func gvisor_fini() C.int { return C.int(fini()) }
 

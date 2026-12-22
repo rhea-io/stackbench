@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -44,12 +45,46 @@ var registry = struct {
 // (rcvAdvWndScale, endpoint.go:68-71, 1241-1243): 32 MiB in flight.
 const maxBufferSize = 64 << 20
 
+// tunedSendBuffer is the range of every TCP send buffer unless setSendBuffer sets
+// another: it starts at netstack's 1 MiB, and auto-tuning grows it.
+var tunedSendBuffer = tcpip.TCPSendBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: tcp.DefaultSendBufferSize, Max: maxBufferSize}
+
+// sendBuffer is the range newStack gives every TCP send buffer.
+var sendBuffer = tunedSendBuffer
+
+// fixedSendBuffer is the range that holds every TCP send buffer at the size text
+// names, in bytes. An accepted connection starts at Default (endpoint.go:874-877):
+// it doesn't inherit its listener's SO_SNDBUF. Max is the same size, so neither
+// auto-tuning (endpoint.go:3300-3302) nor an SO_SNDBUF that setIntOption doubles
+// goes above it. Netstack counts only payload against a send buffer
+// (endpoint.go:1545-1546, 1628), so the size is what an application can hand over.
+func fixedSendBuffer(text string) (tcpip.TCPSendBufferSizeRangeOption, int) {
+	size, err := strconv.ParseUint(text, 10, 31)
+	if err != nil || size < tcp.MinBufferSize || size > maxBufferSize {
+		fmt.Fprintf(os.Stderr, "gvisor: send buffer %q is not a number of bytes from %d to %d\n", text, tcp.MinBufferSize, maxBufferSize)
+		return tcpip.TCPSendBufferSizeRangeOption{}, -int(syscall.EINVAL)
+	}
+	return tcpip.TCPSendBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: int(size), Max: int(size)}, 0
+}
+
+// setSendBuffer gives the next stack's TCP send buffers their range.
+func setSendBuffer(send tcpip.TCPSendBufferSizeRangeOption) int {
+	registry.Lock()
+	defer registry.Unlock()
+	if registry.s != nil || registry.stopping {
+		return -int(syscall.EBUSY)
+	}
+	sendBuffer = send
+	return 0
+}
+
 // newStack enables SACK as stock runsc does; RACK and TLP need it. It raises
-// only the TCP buffer maximum from netstack's 4 MiB (protocol.go:53).
+// only the TCP buffer maximum from netstack's 4 MiB (protocol.go:53), unless
+// setSendBuffer fixed the send buffer.
 func newStack() (*stack.Stack, int) {
 	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol}, HandleLocal: true})
 	sack := tcpip.TCPSACKEnabled(true)
-	send := tcpip.TCPSendBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: tcp.DefaultSendBufferSize, Max: maxBufferSize}
+	send := sendBuffer
 	receive := tcpip.TCPReceiveBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: tcp.DefaultReceiveBufferSize, Max: maxBufferSize}
 	for _, option := range []struct {
 		what  string
