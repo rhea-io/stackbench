@@ -337,12 +337,15 @@ static void iip_ops_tcp_closed(void *conn, uint8_t local_mac[], uint32_t local_i
     uint16_t local_port, uint8_t peer_mac[], uint32_t peer_ip, uint16_t peer_port,
     void *app, void *opaque)
 {
-    (void)conn; (void)local_mac; (void)local_ip; (void)local_port;
+    (void)local_mac; (void)local_ip; (void)local_port;
     (void)peer_mac; (void)peer_ip; (void)peer_port; (void)opaque;
     struct handle *h = app;
     if (!h || app == conn) return; /* Half-open connections never acquired app ownership. */
     h->conn = NULL;
     h->eof = true;
+    /* iip gave up on a peer that stopped answering: not an orderly end. */
+    if (!h->error && (((struct iip_tcp_conn *)conn)->flags & __IIP_TCP_CONN_FLAGS_TIMED_OUT))
+        h->error = h->pending_error = ETIMEDOUT;
     h->tx_pending = 0;
     if (h->kind == CLOSING && !h->close_queued) release(h);
     else ready(h);
@@ -1437,10 +1440,30 @@ int main(void)
     assert(!workspace.pool.p_cnt && !workspace.pool.p[1]);
     rte_pktmbuf_free(m);
     assert(rte_mempool_full(pktmbuf_pool[0]));
+    /* iip closes a connection whose peer stopped answering without a FIN: an
+     * error for reads, writes and SO_ERROR, unless one was there before. */
+    conn.state = __IIP_TCP_STATE_CLOSED;
+    conn.flags |= __IIP_TCP_CONN_FLAGS_TIMED_OUT;
+    iip_ops_tcp_closed(&conn, NULL, 0, 0, NULL, 0, 0, h, opaque);
+    assert(!h->conn && h->error == ENOBUFS && !h->pending_error);
+    h->error = 0; h->eof = false; h->conn = &conn; h->tx_pending = 1;
+    iip_ops_tcp_closed(&conn, NULL, 0, 0, NULL, 0, 0, h, opaque);
+    assert(!h->conn && !h->tx_pending);
+    assert(readiness(h) == (EV_READ | EV_WRITE | EV_CLOSED));
+    assert(((struct native_base *)base.evbase)->ready);
+    assert(((struct native_base *)other.evbase)->ready);
+    assert(lem_read(fd, buffer, 1) == -1 && errno == ETIMEDOUT);
+    assert(lem_write(fd, "x", 1) == -1 && errno == ETIMEDOUT);
+    assert(!lem_getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &error_len) && error == ETIMEDOUT);
+    assert(!lem_getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &error_len) && !error);
+    assert(readiness(h) == (EV_READ | EV_CLOSED));
+    assert(lem_read(fd, buffer, 1) == -1 && errno == ETIMEDOUT);
     h->error = 0; /* Restore the existing EOF/descriptor cleanup checks. */
+    h->eof = false; h->conn = &conn; conn.flags = 0;
     struct linger linger = { .l_onoff = 1, .l_linger = 0 };
     assert(!lem_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)));
-    h->conn = NULL; h->eof = true; ready(h);
+    iip_ops_tcp_closed(&conn, NULL, 0, 0, NULL, 0, 0, h, opaque); /* An orderly end. */
+    assert(!h->conn && !h->error && !h->pending_error);
     assert(((struct native_base *)base.evbase)->ready);
     assert(lem_read(fd, buffer, 1) == 0);
     assert(!lem_close(fd));
