@@ -221,7 +221,9 @@ let
         # the QP and CQ as rdma-core's mlx5 provider does: a TX queue takes
         # 1024 sends, as many as the NIC's rings hold frames, the completions
         # of a full queue are reaped in 32 transmits, and a device that cannot
-        # hold it fails init. No NIC, verbs, IOKernel or hugepages.
+        # hold it fails init. mlx5_verbs_setup_rss for one kthread, too: each
+        # verbs call that fails is named and fails init, errno set or not. No
+        # NIC, verbs, IOKernel or hugepages.
         txSqTest = stdenv.mkDerivation {
           pname = "caladan-tx-sq-test";
           version = "0-unstable-bdb4dde";

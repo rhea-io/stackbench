@@ -1,5 +1,5 @@
 /*
- * tx_sq.c - SIMULATED check of the DirectPath TX send queue
+ * tx_sq.c - SIMULATED check of the DirectPath TX send queue and RSS setup
  *
  * Runs this tree's runtime/net/directpath/mlx5/mlx5_init_verbs.c (included,
  * for its static mlx5_create_txq_verbs) and mlx5_rxtx.c against test doubles
@@ -17,6 +17,11 @@
  * The NIC's rings are 1024 frames, so a TX queue must take 1024 sends before
  * it is full, and a transmit must reap the full queue's completions in at most
  * 1024 / 32 transmits.
+ *
+ * mlx5_verbs_setup_rss runs for one kthread on a device double with a 128-entry
+ * indirection table: every entry is that kthread's queue, and one TCP and one
+ * UDP rule match the runtime's address. Each verbs call that fails must fail
+ * init and be named in the log, also when it leaves errno unset.
  */
 
 #include <asm/prctl.h>
@@ -46,6 +51,7 @@ DEFINE_PERTHREAD(struct tcache_perthread, mbuf_pt);
 DEFINE_PERTHREAD(void *, perthread_ptr);
 struct kthread ks[NCPU];
 struct net_cfg netcfg;
+struct net_driver_ops net_ops;
 struct iokernel_control iok;
 struct mempool directpath_buf_mp;
 unsigned int eth_mtu = ETH_DEFAULT_MTU;
@@ -92,8 +98,8 @@ int mlx5_init_rxq_wq_stride(struct mlx5_wq *wq, void *seg_buf, uint32_t *dbr,
 { sim_unexpected("mlx5_init_rxq_wq_stride"); }
 
 /*
- * verbs: the calls of mlx5_create_txq_verbs, sized as rdma-core 57 does;
- * the rest of mlx5_init_verbs.c never runs
+ * verbs: the calls of mlx5_create_txq_verbs, sized as rdma-core 57 does, and
+ * of mlx5_verbs_setup_rss; the rest of mlx5_init_verbs.c never runs
  */
 
 static struct {
@@ -112,6 +118,8 @@ static struct {
 	char		bf[2 * MLX5_BF_SIZE];
 } sim_dev;
 static struct ibv_mr sim_mr;
+static bool sim_fail_cq;	/* mlx5dv_create_cq fails with this errno */
+static int sim_create_errno;
 
 static uint32_t sim_pow2(uint32_t n)
 {
@@ -128,6 +136,10 @@ struct ibv_cq_ex *mlx5dv_create_cq(struct ibv_context *ctx,
 {
 	uint32_t i, ncqe = sim_pow2(attr->cqe + 1);
 
+	if (sim_fail_cq) {
+		errno = sim_create_errno;
+		return NULL;
+	}
 	sim_dev.req_cqe = attr->cqe;
 	if (ncqe > (1 << 24)) {
 		errno = EINVAL;
@@ -217,6 +229,8 @@ struct ibv_wq *mlx5dv_create_wq(struct ibv_context *context,
 				struct ibv_wq_init_attr *wq_init_attr,
 				struct mlx5dv_wq_init_attr *mlx5_wq_attr)
 { sim_unexpected("mlx5dv_create_wq"); }
+struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *qp_init_attr)
+{ sim_unexpected("ibv_create_qp"); }
 
 /*
  * the NIC: completes posted WQEs in order, one CQE each
@@ -454,6 +468,148 @@ static void check_refused(void)
 	      "a 512-slot SQ: init logged \"%s\"", sim_log);
 }
 
+/*
+ * mlx5_verbs_setup_rss: its five verbs calls, in order, on one kthread
+ */
+
+#define SIM_RQT_SIZE	128
+#define SIM_RSS_CALLS	5
+
+static struct {
+	int		calls, fail_at, err;	/* call fail_at fails with err */
+	unsigned int	log_size, own_entries, qps;
+	int		flows;
+	uint32_t	dst_ip[2], dst_mask[2];
+	int		l4[2];
+} sim_rss;
+static struct ibv_wq sim_wq;
+static struct ibv_rwq_ind_table sim_rqt;
+static struct ibv_flow sim_flow;
+static struct verbs_context sim_vctx;
+static struct ibv_qp sim_rss_qps[2];
+
+static bool sim_rss_fails(void)
+{
+	if (++sim_rss.calls != sim_rss.fail_at)
+		return false;
+	errno = sim_rss.err;
+	return true;
+}
+
+static struct ibv_rwq_ind_table *
+sim_create_rwq_ind_table(struct ibv_context *ctx,
+			 struct ibv_rwq_ind_table_init_attr *attr)
+{
+	unsigned int i;
+
+	if (sim_rss_fails())
+		return NULL;
+	sim_rss.log_size = attr->log_ind_tbl_size;
+	for (i = 0; i < 1U << attr->log_ind_tbl_size; i++)
+		sim_rss.own_entries += attr->ind_tbl[i] == &sim_wq;
+	return &sim_rqt;
+}
+
+static struct ibv_qp *sim_create_qp_ex(struct ibv_context *ctx,
+				       struct ibv_qp_init_attr_ex *attr)
+{
+	struct ibv_qp *qp;
+
+	if (sim_rss_fails())
+		return NULL;
+	if (attr->rwq_ind_tbl != &sim_rqt)
+		sim_unexpected("rss QP indirection table");
+	qp = &sim_rss_qps[sim_rss.qps++];
+	qp->context = ctx;
+	return qp;
+}
+
+static struct ibv_flow *sim_create_flow(struct ibv_qp *qp,
+					struct ibv_flow_attr *attr)
+{
+	struct ibv_flow_spec_ipv4 *ip = (void *)(attr + 1);
+	struct ibv_flow_spec_tcp_udp *l4 = (void *)(ip + 1);
+
+	if (sim_rss_fails())
+		return NULL;
+	if (qp != &sim_rss_qps[sim_rss.flows])
+		sim_unexpected("flow rule QP");
+	sim_rss.dst_ip[sim_rss.flows] = ip->val.dst_ip;
+	sim_rss.dst_mask[sim_rss.flows] = ip->mask.dst_ip;
+	sim_rss.l4[sim_rss.flows++] = l4->type;
+	return &sim_flow;
+}
+
+static int sim_setup_rss(int fail_at, int err)
+{
+	memset(&sim_rss, 0, sizeof(sim_rss));
+	sim_rss.fail_at = fail_at;
+	sim_rss.err = err;
+	sim_vctx.sz = sizeof(sim_vctx);
+	sim_vctx.context.abi_compat = __VERBS_ABI_IS_EXTENDED;
+	sim_vctx.create_rwq_ind_table = sim_create_rwq_ind_table;
+	sim_vctx.create_qp_ex = sim_create_qp_ex;
+	sim_vctx.ibv_create_flow = sim_create_flow;
+	context = &sim_vctx.context;
+	device_attr.rss_caps.max_rwq_indirection_table_size = SIM_RQT_SIZE;
+	rx_wqs[0] = &sim_wq;
+	maxks = 1;
+	netcfg.addr = MAKE_IP_ADDR(10, 10, 1, 2);
+	return mlx5_verbs_setup_rss();
+}
+
+static void check_rss(void)
+{
+	static const char * const names[SIM_RSS_CALLS] = {
+		"rss create_rwq_ind_table", "tcp rss create_qp_ex",
+		"udp rss create_qp_ex", "tcp create_flow", "udp create_flow",
+	};
+	static const int errs[] = { EOPNOTSUPP, 0 };
+	char want[128];
+	int i, j, ret;
+
+	ret = sim_setup_rss(0, 0);
+	printf("rss: %u of %d entries are the kthread's queue, %d rules\n",
+	       sim_rss.own_entries, SIM_RQT_SIZE, sim_rss.flows);
+	CHECK(ret == 0, "mlx5_verbs_setup_rss returned %d", ret);
+	CHECK(sim_rss.calls == SIM_RSS_CALLS, "%d verbs calls", sim_rss.calls);
+	CHECK(1U << sim_rss.log_size == SIM_RQT_SIZE &&
+	      sim_rss.own_entries == SIM_RQT_SIZE,
+	      "%u of %u entries are the kthread's queue", sim_rss.own_entries,
+	      1U << sim_rss.log_size);
+	for (i = 0; i < 2; i++)
+		CHECK(sim_rss.dst_ip[i] == hton32(netcfg.addr) &&
+		      sim_rss.dst_mask[i] == 0xffffffff, "rule %d matches %08x/%08x",
+		      i, ntoh32(sim_rss.dst_ip[i]), sim_rss.dst_mask[i]);
+	CHECK(sim_rss.l4[0] == IBV_FLOW_SPEC_TCP &&
+	      sim_rss.l4[1] == IBV_FLOW_SPEC_UDP, "rules are of types %x and %x",
+	      sim_rss.l4[0], sim_rss.l4[1]);
+
+	for (i = 0; i < SIM_RSS_CALLS; i++) {
+		for (j = 0; j < ARRAY_SIZE(errs); j++) {
+			int err = errs[j] ? errs[j] : EIO;
+
+			sim_log[0] = '\0';
+			ret = sim_setup_rss(i + 1, errs[j]);
+			snprintf(want, sizeof(want), "mlx5_init: %s failed "
+				 "(errno %d: %s)", names[i], err, strerror(err));
+			CHECK(ret == -err, "%s failing with errno %d: "
+			      "mlx5_verbs_setup_rss returned %d", names[i],
+			      errs[j], ret);
+			CHECK(strcmp(sim_log, want) == 0, "%s failing with errno "
+			      "%d: init logged \"%s\"", names[i], errs[j], sim_log);
+		}
+	}
+
+	/* the TX queue's CQ, too */
+	sim_fail_cq = true;
+	sim_create_errno = 0;
+	ret = sim_txq(32768, 1);
+	CHECK(ret == -EIO, "no TX CQ and errno 0: mlx5_create_txq_verbs "
+	      "returned %d", ret);
+	sim_fail_cq = false;
+}
+
 int main(void)
 {
 	unsigned long gs = 1;
@@ -467,6 +623,7 @@ int main(void)
 	check_steady();
 	check_external();
 	check_refused();
+	check_rss();
 
 	if (failures) {
 		printf("SIMULATED: %d Caladan DirectPath TX send queue checks "
