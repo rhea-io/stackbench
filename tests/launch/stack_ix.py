@@ -12,6 +12,8 @@ from parts import EalStack
 
 class Ix(EalStack):
     devargs = True
+    # 9018 (dp/core/dpdk.c port_conf)
+    sets_mtu = True
 
     def eal_argv(self, native):
         return eal_argv(native.to_json())

@@ -9,6 +9,8 @@ from parts import in_directory
 
 VARIANT, PCI, RDMA = test_launch.VARIANT, test_launch.PCI, test_launch.RDMA
 MTD = [f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117"]
+# The port's MTU, restored after a stack that sets its own.
+MTU = {"/sys/class/net/eno1/mtu": "1500"}
 # What an EAL of the default --file-prefix leaves behind.
 LEFTOVERS = ["/dev/hugepages/rtemap_*", "/dev/hugepages1G/rtemap_*", "/var/run/dpdk/rte"]
 
@@ -93,7 +95,7 @@ maximum_flow=1024
 
     def test_masstree(self):
         config = self.dir / "ix.cfg"
-        self.assertEqual(self.launch("ix"), self.expected(["--config", str(config)], {}))
+        self.assertEqual(self.launch("ix"), self.expected(["--config", str(config)], {}) | dict(files=MTU))
         self.assertEqual(config.read_text(), self.CONFIG)
         self.assertEqual(list(self.dir.iterdir()), [config])
         self.launch("ix", mtu=9000, connections=3000, cpus=[4, 6], app=dict(threads=2))
