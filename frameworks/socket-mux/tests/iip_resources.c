@@ -1085,12 +1085,17 @@ static void send_segments(uint16_t mtu, uint16_t mss, uint16_t data_room, unsign
     assert(s->tx_pending == pbs && current->tx_pbs == pbs && (readiness(s) & EPOLLOUT));
     queued_segments(&conn, 0, pbs, chunk, pdu, len);
     if (limit) {
-        /* TX_LIMIT stops the next one after whole PBs: a short count. */
-        const size_t room = TX_LIMIT - pbs;
-        assert(room < pbs);
+        /* Whole PDUs while TX_LIMIT has room for one; it stops the next one
+         * after whole PBs: a short count. */
+        size_t held_pbs = pbs, room;
+        for (; (room = TX_LIMIT - held_pbs) >= pbs; held_pbs += pbs) {
+            assert(mux_writev(fd, iov, 3) == (ssize_t)len);
+            queued_segments(&conn, held_pbs, pbs, chunk, pdu, len);
+        }
+        assert(room && s->tx_pending == held_pbs);
         assert(mux_writev(fd, iov, 3) == (ssize_t)(room * chunk));
         assert(s->tx_pending == TX_LIMIT && !(readiness(s) & EPOLLOUT) && !s->blocked);
-        queued_segments(&conn, pbs, room, chunk, pdu, room * chunk);
+        queued_segments(&conn, held_pbs, room, chunk, pdu, room * chunk);
         assert(mux_writev(fd, iov, 3) == -1 && errno == EAGAIN);
         assert(mux_send(fd, pdu, len, MSG_DONTWAIT) == -1 && errno == EAGAIN);
         assert(s->tx_pending == TX_LIMIT);
@@ -1487,8 +1492,8 @@ int main(int argc, char **argv)
     assert(pktmbuf_pool[0]);
     send_budget();
     send_budget_held();
-    /* At 1500 PBs stay TX_CHUNK; above, the connection's MSS less timestamps. */
-    send_segments(1500, 1460, RTE_MBUF_DEFAULT_BUF_SIZE, 1023, TX_CHUNK, true);
+    /* At every MTU PBs fill the connection's MSS less timestamps. */
+    send_segments(1500, 1460, RTE_MBUF_DEFAULT_BUF_SIZE, 1023, 1448, true);
     send_segments(9000, 1460, RTE_MBUF_DEFAULT_BUF_SIZE, 1023, 1448, false);
     send_segments(9000, 8960, 0xffff, 127, 8948, false);
     puts("send segments: full PBs across iovecs, PSH on each call's last PB, short counts at TX_LIMIT, PB and mbuf capacity, EAGAIN only at zero");
@@ -1545,14 +1550,16 @@ int main(int argc, char **argv)
     shutdown_case(false, false);
     shutdown_case(false, true);
     puts("shutdown: native FIN_WAIT2 reset, graceful close, port ownership, reserve/orphan, allocation retry, callbacks, pools and bounded failure retention passed");
-    /* At 1500 (default or given) as before: MSS 1460, 512-byte segments. */
-    mtu_case(NULL, 8960, 1460, TX_CHUNK);
-    mtu_case("1500", 8960, 1460, TX_CHUNK);
-    /* At 9000 a segment fills the connection's MSS less timestamps. */
+    /* A segment fills the connection's MSS less timestamps, at 1500 (default
+     * or given: MSS 1460) and at 9000. */
+    mtu_case(NULL, 8960, 1460, 1448);
+    mtu_case("1500", 8960, 1460, 1448);
+    mtu_case("1500", 1000, 1460, 988);
+    mtu_case("1500", 400, 1460, 524); /* iip's floor of 536 less 12. */
+    mtu_case("1500", 0, 1460, 524); /* No peer MSS option: the same 536. */
     mtu_case("9000", 8960, 8960, 8948);
     mtu_case("9000", 1460, 8960, 1448);
     mtu_case("9000", 0, 8960, 524); /* No peer MSS option: iip's 536 less 12. */
-    assert(TX_CHUNK == 512 && 8948 > 1448);
     mtu_refused("9001");
     mtu_refused("1499");
     mtu_refused("9000x");

@@ -88,7 +88,6 @@ static uint64_t selftest_clock(void);
  * of the reserve's PBs (ooo_pb_reserve). */
 #define TX_CONTROL_CONNS (NUM_NETSTACK_TCP_CONN < 512 ? NUM_NETSTACK_TCP_CONN : 512)
 #define TX_CONTROL_PBS (3 * TX_CONTROL_CONNS + ETH_RX_BATCH)
-#define TX_CHUNK 512 /* below minimum native MSS minus timestamp options */
 /* The frames one sync moves from the NIC's RX ring into connections before
  * the caller runs, as Linux's net_rx_action polls NAPI until netdev_budget
  * (300) is spent: polls of one ETH_RX_BATCH burst per port, again while the
@@ -239,9 +238,10 @@ static bool tx_capacity_after(struct slot *s, unsigned sent)
         rte_mempool_avail_count(pktmbuf_pool[io->socketid]) > 64 + sent;
 }
 static bool tx_capacity(struct slot *s) { return tx_capacity_after(s, 0); }
-/* Above MTU 1500 a write fills one native segment of the connection: its MSS,
- * the smaller of both sides' (536 when the peer sent none), less the timestamp
- * option, as __iip_tcp_push cuts data. One PB per write, never a split one. */
+/* A PB fills one native segment of the connection: its MSS, the smaller of
+ * both sides' (536 when the peer sent none or less), less the timestamp
+ * option, as __iip_tcp_push cuts data (it sends SACK blocks on pure ACKs
+ * alone). One PB per segment, never a split one. */
 static size_t tx_chunk(const struct iip_tcp_conn *conn)
 {
     return (conn->mss < 536 ? 536 : conn->mss) -
@@ -938,7 +938,7 @@ static ssize_t send_iov(int fd, const struct iovec *iov, size_t len, int flags)
         if ((s->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT)) return fail(EAGAIN);
     }
     use_io(s);
-    size_t chunk = iip_dpdk_mtu > RTE_ETHER_MTU ? tx_chunk(s->conn) : TX_CHUNK;
+    size_t chunk = tx_chunk(s->conn);
     size_t done = 0, offset = 0; /* offset into *iov */
     struct rte_mbuf *m = iip_ops_pkt_alloc(current->engine.opaque);
     if (!m) block_tx(s);
