@@ -37,7 +37,7 @@
    "category_note": "which lcores host the owners; no wire effect",
    "our": {
     "file": "tests/stacks/native.py",
-    "regex": "^core_mask = \\{(\\(1 << workers\\) - 1):04x\\}$"
+    "regex": "^core_mask = \\{(sum\\(1 << cpu for cpu in target\\)):04x\\}$"
    },
    "stock": {
     "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf",
@@ -85,7 +85,7 @@
    "category_note": "per-core stream table size",
    "our": {
     "file": "tests/stacks/native.py",
-    "regex": "^max_concurrency = (\\d+)$"
+    "regex": "^MTCP_MAX_CONCURRENCY = (\\d+)$"
    },
    "stock": {
     "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf",
@@ -107,7 +107,7 @@
    "category": "H",
    "our": {
     "file": "tests/stacks/native.py",
-    "regex": "^max_num_buffers = (\\d+)$"
+    "regex": "^MTCP_MAX_NUM_BUFFERS = (\\d+)$"
    },
    "stock": {
     "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf",
@@ -178,8 +178,8 @@
    "setting": "mtu -> MSS",
    "category": "S",
    "our": {
-    "file": "tests/stacks/native.py",
-    "regex": "^mtu = (\\d+)$"
+    "file": "tests/stacks/__init__.py",
+    "regex": "^MTU = (\\d+)$"
    },
    "stock": {
     "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf",
@@ -650,7 +650,10 @@
    "category": "H",
    "our": {
     "file": "tests/stacks/native.py",
-    "absent": "^eal_allow"
+    "regex": "\\+ \\((\"\") if server\\.guest else f\"eal_allow = \\{server\\.pci\\}",
+    "map": {
+     "\"\"": "unset"
+    }
    },
    "stock": {
     "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/config.c",

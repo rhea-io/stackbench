@@ -1,6 +1,8 @@
-"""Each stack's native configuration in the guest, its daemon and the daemon's readiness.
+"""Each stack's native configuration on a server, its daemon and the daemon's readiness.
 
-configure() writes the stack's configuration files into a directory and returns
+render() configures a stack for a Server: its addresses, port, MTU and the CPUs of each role.
+configure() does so for a case of the live tests, whose Server is the guest or a bare-metal site's.
+Both write the stack's configuration files into a directory and return
 a Native: the environment and extra arguments of the server, the daemon to start
 before it (or None), the network namespace the server runs in (mTCP's discovery
 namespace, else None), whether the server VF keeps its kernel address, the
@@ -30,16 +32,17 @@ from dataclasses import dataclass, field
 import decimal
 from decimal import Decimal
 import hashlib
+import ipaddress
 import json
 import math
 from pathlib import Path
 import re
 import time
 
-from . import (BROADCAST, CLIENT_ADDRESS, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, NETMASK, NICS, NTCP_NO_AUTOCORK,
+from . import (CLIENT_ADDRESS, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, MTU, NICS, NTCP_NO_AUTOCORK,
                NTCP_OWNER_RESIDENCE, OWNERS_ON_EAL_LCORES, PREFIX, REQUIREMENTS, SERVER_ADDRESS, SERVER_PCI, STACKS, StackError, cpu_list,
-               daemon_cpus, diagnostic as stack_diagnostic, known, native_owners, require,
-               requirements as declared_requirements, roles)
+               cpu_ranges, daemon_cpus, diagnostic as stack_diagnostic, helper_count, known, native_owners, require,
+               requirements as declared_requirements, roles, supported_owners)
 
 # mTCP finds its port by interface name, address and MAC: a dummy interface of
 # this name in the discovery namespace carries them while DPDK owns the VF.
@@ -302,6 +305,15 @@ NTCP_SNAPSHOT_SECONDS = 5
 NTCP_MAX_CONNECTIONS = 1024
 # IX's flow table (its configuration's maximum_flow).
 IX_MAXIMUM_FLOW = 1024
+# mTCP's streams per core (its configuration's max_concurrency) and their send and receive buffers (max_num_buffers).
+MTCP_MAX_CONCURRENCY = 256
+MTCP_MAX_NUM_BUFFERS = 256
+# Seastar's memory in the guest (--memory); any other Server names its own.
+# Native profile: 1-2 owners at MTU 1500 in the 8 GiB HUGEPAGES; BUF32 ran Rhea's render (9G).
+SEASTAR_MEMORY = "1G"
+# The stacks whose native configuration here names no MTU: they run at their own default, MTU, and render() refuses
+# another. linux and gvisor take their interface's.
+MTU_UNNAMED = ("iip", "fstack", "tas", "caladan", "vpp")
 # The guest kernel's net.core.somaxconn: Linux clamps listen()'s backlog to it, and the ntcp shim compares
 # listen()'s against it as Linux does. F-Stack's kern.ipc.somaxconn is set to it too: FreeBSD's default
 # SOMAXCONN 128 (stacks/fstack/freebsd/sys/socket.h) would clamp mtd's listen(4096) (solisten_proto,
@@ -454,12 +466,53 @@ def ix_tcp(config):
     )
 
 
-def site_network(site):
-    """(server PCI, server address, client address, prefix) of the guest (site None) or of a bare-metal
-    site's experiment ports."""
+@dataclass(frozen=True)
+class Server:
+    """What a stack's native configuration names of the server it runs on."""
+    address: str
+    # The client's address, the gateway of a stack that insists on one.
+    peer: str
+    prefix: int
+    # The port: its PCI address and its kernel interface.
+    pci: str
+    interface: str
+    # The CPUs by role: one per owner, owner k on the k-th; the stack's daemon's (stacks.helper_count() of them, its
+    # main one first); those of a stack's threads that must stay off both (ntcp's status writer).
+    application: list
+    daemon: list = field(default_factory=list)
+    housekeeping: list = field(default_factory=list)
+    mtu: int = MTU
+    # The port's MAC address, which mTCP's dummy interface carries (platform.discovery_namespace()).
+    mac: str = None
+    # The port's kernel driver (stacks.NICS), whose device and EAL arguments ntcp's configuration names; None: the
+    # shim's own.
+    driver: str = None
+    # The connections the server must hold at once, below which no table sized by a configuration here goes; 0: the
+    # tables' own sizes (NTCP_MAX_CONNECTIONS, IX_MAXIMUM_FLOW, MTCP_MAX_CONCURRENCY and MTCP_MAX_NUM_BUFFERS).
+    connections: int = 0
+    # The memory of a stack that takes a fixed amount (Seastar's --memory).
+    memory: str = None
+    # The live tests' guest: both its ports are the test's, so Seastar's and mTCP's EAL may probe every one, and mTCP
+    # runs in its discovery namespace. Elsewhere EAL is told the one port: probing an mlx5 port takes its traffic
+    # from the kernel, the control port's too.
+    guest: bool = False
+
+    @property
+    def network(self):
+        return ipaddress.IPv4Network((self.address, self.prefix), strict=False)
+
+
+def case_server(stack, owners, interface, site=None):
+    """The Server of a case of the live tests with <owners> owners: the guest, whose server VF is <interface>, or
+    bare-metal <site>'s server node."""
+    cpu = roles(stack, owners) if site is None else roles(stack, owners, site)
+    cpus = dict(application=cpu["target"], daemon=cpu["helper"], housekeeping=cpu["observer"])
     if site is None:
-        return SERVER_PCI, SERVER_ADDRESS, CLIENT_ADDRESS, PREFIX
-    return site["server"]["pci"], site["server"]["address"], site["client"]["address"], site["prefix"]
+        return Server(address=SERVER_ADDRESS, peer=CLIENT_ADDRESS, prefix=PREFIX, pci=SERVER_PCI, interface=interface,
+                      guest=True, **cpus)
+    node = site["server"]
+    return Server(address=node["address"], peer=site["client"]["address"], prefix=site["prefix"], pci=node["pci"],
+                  interface=interface, mac=node["mac"], driver=site["nic"]["driver"], **cpus)
 
 
 # EAL's options that pick the devices it probes (lib/eal/common/eal_common_options.c): -a (allow),
@@ -628,6 +681,8 @@ class Daemon:
     directory: str
     vpp_tcp_timers: dict = None
     backend_libs: str = None
+    # The server's address/prefix, which VPP takes through its CLI once it runs (ready_commands()).
+    address: str = f"{SERVER_ADDRESS}/{PREFIX}"
 
 
 @dataclass
@@ -709,27 +764,38 @@ def ix_build(backend_libs, wanted):
 
 def configure(stack, owners, out, paths, server_interface, port, requirements=(), diagnostic=None,
               site=None):
-    """The native configuration of <stack> for <owners> owners (a refusal case's
-    count is clamped to the supported one: the server must refuse by itself),
-    written into <out>. <paths> holds the variant's passthru store paths
-    (backendLibs, custom_dpdk), <server_interface> the server VF's guest
-    interface, <port> the plugin's first listen port, <requirements> the
-    plugin's workload requirements (stacks.REQUIREMENTS names), <diagnostic>
+    """render() for a case of the live tests: <stack> with <owners> owners (a refusal case's
+    count is clamped to the supported one: the server must refuse by itself) in the guest, whose
+    server VF is <server_interface>, or on a bare-metal <site> (stacks.site_roles()), where the server's
+    port, addresses and CPUs are the site's and only stacks.BARE_STACKS configure."""
+    workers = native_owners(stack, owners)
+    return render(stack, case_server(stack, workers, server_interface, site), out, paths, port, requirements,
+                  diagnostic)
+
+
+def render(stack, server, out, paths, port, requirements=(), diagnostic=None):
+    """The native configuration of <stack> on <server> (a Server), an owner on each of its application
+    CPUs, written into <out>. <paths> holds the variant's passthru store paths
+    (backendLibs, custom_dpdk), <port> the application's first listen port, <requirements> the
+    workload's requirements (stacks.REQUIREMENTS names), <diagnostic>
     the run's diagnostic (stacks.DIAGNOSTICS, None: none), refused for a
     stack it does not apply to. ntcp's owners keep ntcp's default buffer
-    memory (no "memory_bytes", stacks/ntcp/src/lib.rs GroupMemory). On a bare-metal <site> (stacks.site_roles()) the server's port, addresses
-    and CPUs are the site's, and only stacks.BARE_STACKS configure."""
-    server_pci, server_address, client_address, prefix = site_network(site)
+    memory (no "memory_bytes", stacks/ntcp/src/lib.rs GroupMemory)."""
     diagnostic = stack_diagnostic(diagnostic, stack)
     missing = unmet(stack, requirements)
     require(not missing, f"{stack} is not shown to meet the workload's requirements: "
             + "; ".join(f"{name}: {why}" for name, why in missing.items()))
     settings = required_settings(stack, requirements)
-    workers = native_owners(stack, owners)
+    target = list(server.application)
+    workers = len(target)
+    require(workers in supported_owners(stack), f"{stack} serves with {', '.join(map(str, supported_owners(stack)))} "
+            f"owners, not on {workers} application CPUs")
+    require(len(server.daemon) == helper_count(stack, workers), f"{stack}'s daemon needs {helper_count(stack, workers)} "
+            f"CPUs of its own beside {workers} owners, not {list(server.daemon)}")
+    require(server.mtu == MTU or stack not in MTU_UNNAMED,
+            f"{stack}'s configuration names no MTU: it runs at {MTU} alone, not {server.mtu}")
     out = Path(out)
     runtime = paths.get("backendLibs")
-    cpu_roles = roles(stack, workers) if site is None else roles(stack, workers, site)
-    target = cpu_roles["target"]
     cpus = cpu_list(target)
     native = Native(stack=stack, owners=workers, kernel_address=stack == "linux",
                     requirements=declared_requirements(requirements), settings=settings, diagnostic=diagnostic,
@@ -743,24 +809,26 @@ def configure(stack, owners, out, paths, server_interface, port, requirements=()
 
     def daemon(argv):
         require(runtime, f"{stack} needs the variant's backendLibs in the guest")
-        return Daemon(stack=stack, argv=argv, cpus=daemon_cpus(stack, workers), owners=workers, directory=str(out),
-                      vpp_tcp_timers=settings.get("tcp"), backend_libs=runtime)
+        return Daemon(stack=stack, argv=argv, owners=workers, directory=str(out),
+                      cpus=daemon_cpus(stack, workers, dict(target=target, helper=list(server.daemon))),
+                      vpp_tcp_timers=settings.get("tcp"), backend_libs=runtime,
+                      address=f"{server.address}/{server.prefix}")
 
     if stack == "ix":
         # IX reads no port from its configuration; the line names the plugin's.
-        config = write("ix.cfg", f'''host_addr="{server_address}/{prefix}"
-gateway_addr="{client_address}"
+        config = write("ix.cfg", f'''host_addr="{server.address}/{server.prefix}"
+gateway_addr="{server.peer}"
 port={port}
-devices="{server_pci}"
+devices="{server.pci}"
 cpu=[{cpus}]
 batch=64
 loader_path="/lib64/ld-linux-x86-64.so.2"
 send_buffer=524288
 recv_buffer=524288
-mtu=1500
+mtu={server.mtu}
 rx_descriptor=1024
 tx_descriptor=1024
-maximum_flow={IX_MAXIMUM_FLOW}
+maximum_flow={max(IX_MAXIMUM_FLOW, server.connections)}
 ''')
         values = parse_ix_cfg(Path(config).read_text())
         ix_owner_cpus(values["cpu"], target)
@@ -771,59 +839,59 @@ maximum_flow={IX_MAXIMUM_FLOW}
     elif stack == "mtcp":
         config = write("mtcp.conf", f'''io = dpdk
 num_cores = {workers}
-core_mask = {(1 << workers) - 1:04x}
+core_mask = {sum(1 << cpu for cpu in target):04x}
 num_mem_ch = 4
 port = {MTCP_PORT}
-max_concurrency = 256
-max_num_buffers = 256
+max_concurrency = {max(MTCP_MAX_CONCURRENCY, server.connections)}
+max_num_buffers = {max(MTCP_MAX_NUM_BUFFERS, server.connections)}
 rcvbuf = 1048576
 sndbuf = 1048576
-mtu = 1500
+mtu = {server.mtu}
 rx_descriptor = 1024
 tx_descriptor = 1024
 tcp_timeout = -1
 tcp_timewait = 0
 stat_print = {MTCP_PORT}
-''')
+''' + ("" if server.guest else f"eal_allow = {server.pci}\n"))
         native.args = ["--mtcp-config", config]
-        native.namespace = MTCP_NAMESPACE
+        native.namespace = MTCP_NAMESPACE if server.guest else None
     elif stack == "iip":
-        native.args = ["-l", cpus, "--main-lcore", "0", "-a", SERVER_PCI, "--iova-mode", "pa",
-                       "--", "-a", f"0,{SERVER_ADDRESS}", "-e", "0"]
+        native.args = ["-l", cpus, "--main-lcore", str(target[0]), "-a", server.pci, "--iova-mode", "pa",
+                       "--", "-a", f"0,{server.address}", "-e", "0"]
     elif stack == "seastar":
         dpdk = paths.get("custom_dpdk")
         require(dpdk, "seastar needs the variant's custom_dpdk in the guest")
+        require(server.guest or server.memory, f"seastar needs its server's memory: {SEASTAR_MEMORY} is the guest's")
         pmd = Path(dpdk) / "lib/librte_net_mlx5.so"
         require(pmd.is_file(), f"Seastar's mlx5 PMD {pmd} is missing")
         native.env["LD_PRELOAD"] = str(pmd)
         native.args = ["--reactor-backend", "epoll", "--network-stack", "native", "--dpdk-pmd", "--dhcp", "0",
-                       "--host-ipv4-addr", SERVER_ADDRESS, "--gw-ipv4-addr", CLIENT_ADDRESS,
-                       "--netmask-ipv4-addr", NETMASK, "--smp", str(workers), "--cpuset", cpus,
-                       # Native profile: 1-2 owners at MTU 1500 in the 8 GiB HUGEPAGES; BUF32 ran Rhea's render (9G).
-                       "--memory", "1G", "--hugepages", "/dev/hugepages",
-                       "--mtu", "1500"]
+                       "--host-ipv4-addr", server.address, "--gw-ipv4-addr", server.peer,
+                       "--netmask-ipv4-addr", str(server.network.netmask), "--smp", str(workers), "--cpuset", cpus,
+                       "--memory", server.memory or SEASTAR_MEMORY, "--hugepages", "/dev/hugepages",
+                       "--mtu", str(server.mtu), *([] if server.guest else ["--dpdk-allow", server.pci])]
     elif stack == "fstack":
         config = write("fstack.ini", f'''[dpdk]
-lcore_mask=1
+lcore_mask={1 << target[0]:x}
 port_list=0
 idle_sleep=0
-allow={SERVER_PCI}
+allow={server.pci}
 [kni]
 enable=0
 [port0]
-addr={SERVER_ADDRESS}
-netmask={NETMASK}
-broadcast={BROADCAST}
-gateway={CLIENT_ADDRESS}
+addr={server.address}
+netmask={server.network.netmask}
+broadcast={server.network.broadcast_address}
+gateway={server.peer}
 [freebsd.sysctl]
 kern.ipc.somaxconn={SOMAXCONN}
 ''')
         native.args = ["--conf=" + config, "--proc-id=0", "--proc-type=primary"]
     elif stack == "demikernel":
-        config = write("catnip.yaml", f'catnip:\n  my_ipv4_addr: "{SERVER_ADDRESS}"\ndpdk:\n  eal_init: '
-                       f'["stackbench", "-l", "0", "-n", "4", "-a", "{SERVER_PCI}", '
+        config = write("catnip.yaml", f'catnip:\n  my_ipv4_addr: "{server.address}"\ndpdk:\n  eal_init: '
+                       f'["stackbench", "-l", "{target[0]}", "-n", "4", "-a", "{server.pci}", '
                        f'"--proc-type=primary", "--huge-dir=/dev/hugepages", "--file-prefix={out.name}"]\n')
-        native.env.update(LIBOS="catnip", CONFIG_PATH=config, MTU="1500", MSS="1460")
+        native.env.update(LIBOS="catnip", CONFIG_PATH=config, MTU=str(server.mtu), MSS=str(server.mtu - 40))
     elif stack == "ntcp":
         # The owners share the one server address, one port queue each. The shim's status writer runs on
         # the observer CPU (stacks/ntcp/src/config.rs "housekeeping_cpus"), never an owner's: the server is
@@ -834,41 +902,42 @@ kern.ipc.somaxconn={SOMAXCONN}
         shim = settings.get("shim", {})
         native.lcores = shim.get("lcores", NTCP_LCORES)
         config = write("ntcp.json", json.dumps(dict(
-            io="dpdk", pci=server_pci, address=server_address, owners=workers, prefix_len=prefix,
-            gateway=client_address, mtu=1500, cpus=target, housekeeping_cpus=cpu_roles["observer"],
-            max_connections=NTCP_MAX_CONNECTIONS, status=native.status)
+            io="dpdk", pci=server.pci, address=server.address, owners=workers, prefix_len=server.prefix,
+            gateway=server.peer, mtu=server.mtu, cpus=target, housekeeping_cpus=list(server.housekeeping),
+            max_connections=max(NTCP_MAX_CONNECTIONS, server.connections), status=native.status)
             | (dict(residence=True) if native.residence else {})
             | ({} if native.autocorking else dict(autocorking=False))
-            | (dict(devargs=NICS[site["nic"]["driver"]]["devargs"], eal_args=list(NICS[site["nic"]["driver"]]["eal_args"]))
-               if site is not None else {})
+            | (dict(devargs=NICS[server.driver]["devargs"], eal_args=list(NICS[server.driver]["eal_args"]))
+               if server.driver is not None else {})
             | shim) + "\n")
         native.env["NTCP_MUX_CONFIG"] = config
     elif stack == "gvisor":
-        native.env.update(GOMAXPROCS=str(workers), GVISOR_INTERFACE=server_interface,
-                          GVISOR_ADDRESS=f"{SERVER_ADDRESS}/{PREFIX}", GVISOR_GATEWAY=CLIENT_ADDRESS)
+        native.env.update(GOMAXPROCS=str(workers), GVISOR_INTERFACE=server.interface,
+                          GVISOR_ADDRESS=f"{server.address}/{server.prefix}", GVISOR_GATEWAY=server.peer)
     elif stack == "tas":
-        native.daemon = daemon([f"{runtime}/bin/tas-dp", f"--ip-addr={SERVER_ADDRESS}/{PREFIX}",
+        native.daemon = daemon([f"{runtime}/bin/tas-dp", f"--ip-addr={server.address}/{server.prefix}",
                                 f"--fp-cores-max={workers}", "--fp-no-autoscale", "--fp-no-ints",
                                 "--shm-len=4294967296",
-                                "--dpdk-extra=-a", "--dpdk-extra=" + SERVER_PCI, "--dpdk-extra=--socket-mem=1024",
-                                "--dpdk-extra=-l", "--dpdk-extra=0," + cpu_list(range(5, 5 + workers)),
-                                "--dpdk-extra=--main-lcore=0"])
+                                "--dpdk-extra=-a", "--dpdk-extra=" + server.pci, "--dpdk-extra=--socket-mem=1024",
+                                "--dpdk-extra=-l", "--dpdk-extra=" + cpu_list(server.daemon),
+                                f"--dpdk-extra=--main-lcore={server.daemon[0]}"])
     elif stack == "caladan":
-        config = write("runtime.config", f"host_addr {SERVER_ADDRESS}\nhost_netmask {NETMASK}\n"
-                       f"host_gateway {CLIENT_ADDRESS}\n"
+        config = write("runtime.config", f"host_addr {server.address}\nhost_netmask {server.network.netmask}\n"
+                       f"host_gateway {server.peer}\n"
                        + "".join(f"{key} {workers}\n" for key in ("runtime_kthreads", "runtime_guaranteed_kthreads",
                                                                   "runtime_spinning_kthreads"))
                        + "runtime_priority lc\nlog_level 5\nenable_directpath qs\n")
         native.args = ["--config", config]
-        native.daemon = daemon([f"{runtime}/bin/iokerneld", "ias", "noht", f"0-{workers + 1}", "nicpci", SERVER_PCI])
+        native.daemon = daemon([f"{runtime}/bin/iokerneld", "ias", "noht", cpu_ranges([*server.daemon, *target]), "nicpci",
+                                server.pci])
     elif stack == "vpp":
         timers = settings.get("tcp")
         require(not timers or set(timers) <= set(VPP_TCP_SHOWN), f"VPP TCP timers are {', '.join(VPP_TCP_SHOWN)}")
         tcp = "tcp { " + " ".join(f"{name} {seconds}" for name, seconds in timers.items()) + " }\n" if timers else ""
         startup = write("startup.conf", f'''unix {{ nodaemon runtime-dir /run/vpp log {out}/vpp.log cli-listen {out}/cli.sock }}
-cpu {{ main-core 4 corelist-workers {cpu_list(range(5, 5 + workers))} }}
+cpu {{ main-core {server.daemon[0]} corelist-workers {cpu_list(server.daemon[1:])} }}
 plugins {{ path {runtime}/lib/vpp_plugins plugin default {{ disable }} plugin dpdk_plugin.so {{ enable }} }}
-dpdk {{ dev {SERVER_PCI} {{ name native0 num-rx-queues {workers} num-tx-queues {workers} }} }}
+dpdk {{ dev {server.pci} {{ name native0 num-rx-queues {workers} num-tx-queues {workers} }} }}
 session {{ enable use-app-socket-api }}
 ''' + tcp)
         native.env["VCL_CONFIG"] = write("vcl.conf", "vcl {\n  app-socket-api " + VPP_APP_SOCKET + "\n}\n")
@@ -919,19 +988,20 @@ def unserved(status, ports):
     return reasons
 
 
-def connection_limit(stack, backlog):
+def connection_limit(stack, backlog, connections=0):
     """(The most connections a load point may open to a server of <stack> whose load port listens with
     <backlog> (listen()'s argument) were they all to reach one owner at once, why), or None for a stack
-    of no known limit. ntcp: an owner's connection table (NTCP_MAX_CONNECTIONS), its listener holding
+    of no known limit; the server's tables were sized for <connections> (Server.connections). ntcp: an owner's connection table (NTCP_MAX_CONNECTIONS), its listener holding
     backlog + 1 unaccepted connections of a backlog clamped to the table; IX: its flow table
     (IX_MAXIMUM_FLOW) and listen()'s backlog, beyond which it resets; Linux: listen()'s backlog clamped to
     somaxconn (its descriptors are unlimited for the load: the agent's LimitNOFILE)."""
     if stack == "ntcp":
-        return (min(NTCP_MAX_CONNECTIONS, min(backlog, SOMAXCONN, NTCP_MAX_CONNECTIONS) + 1),
-                f"ntcp: {NTCP_MAX_CONNECTIONS} connections per owner, backlog {backlog} clamped to them")
+        table = max(NTCP_MAX_CONNECTIONS, connections)
+        return (min(table, min(backlog, SOMAXCONN, table) + 1),
+                f"ntcp: {table} connections per owner, backlog {backlog} clamped to them")
     if stack == "ix":
-        return (min(IX_MAXIMUM_FLOW, backlog),
-                f"IX: maximum_flow {IX_MAXIMUM_FLOW}, listen() backlog {backlog}")
+        table = max(IX_MAXIMUM_FLOW, connections)
+        return min(table, backlog), f"IX: maximum_flow {table}, listen() backlog {backlog}"
     if stack == "linux":
         return min(backlog, SOMAXCONN), f"Linux: listen() backlog {backlog} clamped to somaxconn {SOMAXCONN}"
     return None
@@ -2269,14 +2339,27 @@ def vpp_tcp_in_force(text):
     return found
 
 
+def vpp_cli(daemon):
+    return [f"{daemon.backend_libs}/bin/vppctl", "-s", str(Path(daemon.directory) / "cli.sock")]
+
+
+def ready_commands(daemon):
+    """The commands that configure the ready daemon, in order, each an argument vector: VPP's through its CLI, whose
+    exit status is 0 also for a refused one (after_ready() reads its reply). None for any other daemon."""
+    if daemon.stack != "vpp":
+        return []
+    return [[*vpp_cli(daemon), *command.split()] for command in
+            ("set interface state native0 up", f"set interface ip address native0 {daemon.address}")]
+
+
 def after_ready(daemon, call):
     """Configuration through the ready daemon; `call(argv)` returns its output.
     Returns evidence for the case record."""
     if daemon.stack != "vpp":
         return {}
-    cli = [f"{daemon.backend_libs}/bin/vppctl", "-s", str(Path(daemon.directory) / "cli.sock")]
-    for command in ("set interface state native0 up", f"set interface ip address native0 {SERVER_ADDRESS}/{PREFIX}"):
-        reply = call([*cli, *command.split()])
+    cli = vpp_cli(daemon)
+    for argv in ready_commands(daemon):
+        reply, command = call(argv), " ".join(argv[len(cli):])
         require(not re.search("unknown input|not found|error:", reply, re.I), f"VPP CLI {command!r} failed: {reply}")
     evidence = {}
     if daemon.vpp_tcp_timers:

@@ -1,6 +1,5 @@
 """tests/stacks/: owner rules, CPU roles, roots, kernel parameters, native configuration and daemon readiness."""
 import hashlib
-import inspect
 import json
 import math
 import os
@@ -1371,8 +1370,9 @@ class StatusFileTest(unittest.TestCase):
         self.assertEqual([native.connection_limit(stack, 128)[0] for stack in ("ntcp", "ix", "linux")],
                          [129, 128, 128])
         self.assertEqual(native.connection_limit("linux", 1 << 20)[0], native.SOMAXCONN)
-        # the IX configuration names the same flow table
-        self.assertIn("maximum_flow={IX_MAXIMUM_FLOW}\n", inspect.getsource(native))
+        # tables sized for more connections than their own sizes admit those (RenderTest renders them)
+        self.assertEqual([native.connection_limit(stack, 4096, connections)[0] for stack in ("ntcp", "ix", "linux")
+                          for connections in (256, 3000)], [1024, 3000, 1024, 3000, 4096, 4096])
         for stack in ("mtcp", "fstack", "caladan", "gvisor"):
             self.assertIsNone(native.connection_limit(stack, 4096), stack)
 
@@ -1992,6 +1992,103 @@ class CaladanHugepagesTest(unittest.TestCase):
                 self.assertNotIn("host_mtu", config)
                 self.assertNotIn("directpath_strided_rx", config)
                 self.assertNotIn("vfio", caladan.daemon.argv)
+
+
+class RenderTest(unittest.TestCase):
+    """native.render() on a server that is not the guest: its facts, and none of the guest's."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        (self.tmp / "dpdk/lib").mkdir(parents=True)
+        (self.tmp / "dpdk/lib/librte_net_mlx5.so").touch()
+
+    def render(self, stack, **changes):
+        values = dict(address="10.10.1.130", peer="10.10.1.131", prefix=25, pci="0000:03:00.1", interface="eno1",
+                      application=[5], daemon=[7, 8][:stacks.helper_count(stack, 1)], housekeeping=[9],
+                      driver="mlx5_core", memory="4G")
+        out = Path(tempfile.mkdtemp(dir=self.tmp))
+        found = native.render(stack, native.Server(**values | changes), out,
+                              dict(backendLibs="/libs", custom_dpdk=str(self.tmp / "dpdk")), 7000)
+        files = {path.name: path.read_text() for path in out.iterdir()}
+        return found, files, json.dumps([found.to_json(), files, native.ready_commands(found.daemon)
+                                         if found.daemon else []])
+
+    def test_no_stack_names_the_guest(self):
+        for stack in TWELVE:
+            with self.subTest(stack=stack):
+                found, _, text = self.render(stack)
+                for constant in (stacks.SERVER_ADDRESS, stacks.CLIENT_ADDRESS, stacks.SERVER_PCI, "198.18.",
+                                 "255.255.255.0"):
+                    self.assertNotIn(constant, text)
+                self.assertEqual("10.10.1.130" in text, stack not in ("linux", "mtcp"))
+                # EAL is told the one port on every DPDK stack
+                self.assertEqual("0000:03:00.1" in text, stack in stacks.DPDK)
+                self.assertIsNone(found.namespace)
+
+    def test_the_port_is_the_only_one_eal_probes(self):
+        seastar = self.render("seastar")[0].args
+        self.assertEqual(seastar[seastar.index("--dpdk-allow") + 1], "0000:03:00.1")
+        self.assertIn("\neal_allow = 0000:03:00.1\n", self.render("mtcp")[1]["mtcp.conf"])
+        self.assertIn("\nallow=0000:03:00.1\n", self.render("fstack")[1]["fstack.ini"])
+        config = json.loads(self.render("ntcp")[1]["ntcp.json"])
+        self.assertEqual((config["pci"], config["devargs"], config["eal_args"]), ("0000:03:00.1", "dv_flow_en=1", []))
+
+    def test_the_cpus_of_each_role(self):
+        self.assertIn("\nnum_cores = 1\ncore_mask = 0020\n", self.render("mtcp")[1]["mtcp.conf"])
+        self.assertIn("\ncore_mask = 0140\n", self.render("mtcp", application=[6, 8])[1]["mtcp.conf"])
+        self.assertIn("\nlcore_mask=20\n", self.render("fstack")[1]["fstack.ini"])
+        self.assertIn('"-l", "5"', self.render("demikernel")[1]["catnip.yaml"])
+        self.assertEqual(self.render("iip", application=[5, 6])[0].args[:4], ["-l", "5,6", "--main-lcore", "5"])
+        config = json.loads(self.render("ntcp")[1]["ntcp.json"])
+        self.assertEqual((config["cpus"], config["housekeeping_cpus"]), ([5], [9]))
+        tas = self.render("tas")[0].daemon
+        self.assertEqual((tas.argv[-2:], tas.cpus), (["--dpdk-extra=7,8", "--dpdk-extra=--main-lcore=7"], [7, 8]))
+        vpp, files, _ = self.render("vpp")
+        self.assertIn("cpu { main-core 7 corelist-workers 8 }", files["startup.conf"])
+        self.assertEqual(vpp.daemon.cpus, [7, 8])
+        caladan = self.render("caladan")[0].daemon
+        self.assertEqual((caladan.argv[1:4], caladan.cpus), (["ias", "noht", "5,7-8"], [5, 7, 8]))
+        for changes, message in ((dict(daemon=[7]), r"tas's daemon needs 2 CPUs of its own beside 1 owners, not \[7\]"),
+                                 (dict(application=[1, 2, 3]), "tas serves with 1, 2 owners, not on 3 application")):
+            with self.subTest(changes=changes), self.assertRaisesRegex(stacks.StackError, message):
+                self.render("tas", **changes)
+
+    def test_the_network(self):
+        ini = self.render("fstack")[1]["fstack.ini"]
+        self.assertIn("addr=10.10.1.130\nnetmask=255.255.255.128\nbroadcast=10.10.1.255\ngateway=10.10.1.131\n", ini)
+        self.assertEqual([command[3:] for command in native.ready_commands(self.render("vpp")[0].daemon)],
+                         [["set", "interface", "state", "native0", "up"],
+                          ["set", "interface", "ip", "address", "native0", "10.10.1.130/25"]])
+
+    def test_the_mtu_is_named_or_refused(self):
+        self.assertIn("\nmtu=9000\n", self.render("ix", mtu=9000)[1]["ix.cfg"])
+        self.assertIn("\nmtu = 9000\n", self.render("mtcp", mtu=9000)[1]["mtcp.conf"])
+        seastar = self.render("seastar", mtu=9000)[0].args
+        self.assertEqual(seastar[seastar.index("--mtu") + 1], "9000")
+        demikernel = self.render("demikernel", mtu=9000)[0].env
+        self.assertEqual((demikernel["MTU"], demikernel["MSS"]), ("9000", "8960"))
+        self.assertEqual(json.loads(self.render("ntcp", mtu=9000)[1]["ntcp.json"])["mtu"], 9000)
+        for stack in native.MTU_UNNAMED:
+            with self.subTest(stack=stack), self.assertRaisesRegex(stacks.StackError, "names no MTU: it runs at 1500 "
+                                                                   "alone, not 9000"):
+                self.render(stack, mtu=9000)
+
+    def test_tables_hold_the_connections(self):
+        # never below the stack's own size, never below the connections
+        for connections, ix, ntcp, mtcp in ((0, 1024, 1024, 256), (256, 1024, 1024, 256), (3000, 3000, 3000, 3000)):
+            with self.subTest(connections=connections):
+                self.assertIn(f"\nmaximum_flow={ix}\n", self.render("ix", connections=connections)[1]["ix.cfg"])
+                config = json.loads(self.render("ntcp", connections=connections)[1]["ntcp.json"])
+                self.assertEqual(config["max_connections"], ntcp)
+                self.assertIn(f"\nmax_concurrency = {mtcp}\nmax_num_buffers = {mtcp}\n",
+                              self.render("mtcp", connections=connections)[1]["mtcp.conf"])
+
+    def test_seastars_guest_memory_is_not_another_servers(self):
+        seastar = self.render("seastar")[0].args
+        self.assertEqual(seastar[seastar.index("--memory") + 1], "4G")
+        with self.assertRaisesRegex(stacks.StackError, "seastar needs its server's memory: 1G is the guest's"):
+            self.render("seastar", memory=None)
 
 
 class DaemonReadinessTest(unittest.TestCase):

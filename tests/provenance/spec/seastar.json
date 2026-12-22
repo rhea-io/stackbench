@@ -165,7 +165,7 @@
    "category": "H",
    "our": {
     "file": "tests/stacks/native.py",
-    "regex": "\"--memory\", \"([^\"]+)\""
+    "regex": "^SEASTAR_MEMORY = \"([^\"]+)\"$"
    },
    "stock": {
     "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/core/reactor.cc",
@@ -405,8 +405,8 @@
    "category": "arguable",
    "category_note": "stock never sets the port MTU; hw_features default",
    "our": {
-    "file": "tests/stacks/native.py",
-    "regex": "\"--mtu\", \"([^\"]+)\""
+    "file": "tests/stacks/__init__.py",
+    "regex": "^MTU = (\\d+)$"
    },
    "stock": {
     "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/include/seastar/net/net.hh",
@@ -630,7 +630,10 @@
    "category": "H",
    "our": {
     "file": "tests/stacks/native.py",
-    "absent": "--dpdk-allow"
+    "regex": "\\*\\((\\[\\]) if server\\.guest else \\[\"--dpdk-allow\", server\\.pci\\]\\)",
+    "map": {
+     "[]": "unset"
+    }
    },
    "stock": {
     "excerpt": "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/dpdk.cc",

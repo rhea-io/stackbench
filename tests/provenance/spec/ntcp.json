@@ -563,8 +563,8 @@
    "setting": "MTU (and so send MSS = MTU - 40)",
    "category": "S",
    "our": {
-    "file": "tests/stacks/native.py",
-    "regex": "gateway=client_address, mtu=(\\d+),"
+    "file": "tests/stacks/__init__.py",
+    "regex": "^MTU = (\\d+)$"
    },
    "stock": {
     "excerpt": "ntcp-8cb4b850bce09d36b433821421f7f7fe4e3fce80/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",

@@ -56,8 +56,8 @@
    "setting": "mtu -> TCP_MSS",
    "category": "S",
    "our": {
-    "file": "tests/stacks/native.py",
-    "regex": "^mtu=(\\d+)$"
+    "file": "tests/stacks/__init__.py",
+    "regex": "^MTU = (\\d+)$"
    },
    "stock": {
     "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",

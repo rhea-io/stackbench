@@ -141,8 +141,7 @@ CLIENT_PCI = "0000:00:04.0"
 SERVER_ADDRESS = "198.18.0.1"
 CLIENT_ADDRESS = "198.18.0.2"
 PREFIX = 24
-NETMASK = "255.255.255.0"
-BROADCAST = "198.18.0.255"
+MTU = 1500
 
 # Workload requirements a plugin may declare (plugin.HostPlugin.requirements):
 # what its workload needs of whichever stack serves it, stated in workload
@@ -359,15 +358,33 @@ def roles(stack, owners, site=None):
 OBSERVER = roles("linux", 1)["observer"][0]
 
 
-def daemon_cpus(stack, owners):
+def helper_count(stack, owners):
+    """How many CPUs of its own the stack's daemon needs beside <owners> owners: iokerneld's two, and a main
+    CPU and one per owner for tas-dp's fast path and VPP's workers. 0 for a stack without a daemon."""
+    return {"caladan": 2, "tas": 1 + owners, "vpp": 1 + owners}.get(known(stack), 0)
+
+
+def daemon_cpus(stack, owners, cpu=None):
     """CPUs of the stack's daemon: the helper ones, and on Caladan also the
-    target CPUs iokerneld hands out."""
-    cpu = roles(stack, owners)
+    target CPUs iokerneld hands out. <cpu> names them (dict(target=, helper=)),
+    by default the guest's roles()."""
+    cpu = roles(stack, owners) if cpu is None else cpu
     return sorted(set(cpu["helper"] + (cpu["target"] if stack == "caladan" else [])))
 
 
 def cpu_list(cpus):
     return ",".join(map(str, cpus))
+
+
+def cpu_ranges(cpus):
+    """The CPUs <cpus>, ascending, with each run of them as first-last ("0-3,6")."""
+    runs = []
+    for cpu in sorted(set(cpus)):
+        if runs and runs[-1][1] == cpu - 1:
+            runs[-1][1] = cpu
+        else:
+            runs.append([cpu, cpu])
+    return ",".join(str(first) if first == last else f"{first}-{last}" for first, last in runs)
 
 
 # A bare-metal site (tests/harness/bare.py, `run.py --site`): the server's case phase runs on one

@@ -149,7 +149,7 @@
    "category": "H",
    "our": {
     "file": "tests/stacks/native.py",
-    "regex": "f\"0,\\{SERVER_ADDRESS\\}\", \"-e\", \"(\\d+)\"\\]"
+    "regex": "f\"0,\\{server\\.address\\}\", \"-e\", \"(\\d+)\"\\]"
    },
    "stock": {
     "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c",
@@ -353,7 +353,7 @@
    "category_note": "DMA addressing; no wire effect",
    "our": {
     "file": "tests/stacks/native.py",
-    "regex": "\"--main-lcore\", \"0\", \"-a\", SERVER_PCI, \"--iova-mode\", \"(\\w+)\""
+    "regex": "\"--main-lcore\", str\\(target\\[0\\]\\), \"-a\", server\\.pci, \"--iova-mode\", \"(\\w+)\""
    },
    "stock": {
     "none": "EAL's default: the vendored tree passes no EAL options"
