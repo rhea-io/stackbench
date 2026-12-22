@@ -570,7 +570,7 @@ int ix_sock_getsockopt(struct socket* s, int level, int optname, void *optval, s
     if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
         res = 1;
     } else if (level == SOL_SOCKET && (optname == SO_RCVBUF || optname == SO_SNDBUF)) {
-        res = 1024 * 1024;
+        res = optname == SO_RCVBUF ? CFG.recv_buffer : CFG.send_buffer;
     } else if (level == SOL_SOCKET && optname == SO_ERROR) {
         res = s->type == SOCK_CONNECTION ? take_error(s) : 0;
     } else {

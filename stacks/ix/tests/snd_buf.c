@@ -8,7 +8,8 @@
  *
  * At send_buffer 32 MiB and maximum_flow 2: case 1, ix_enable() asks for
  * 2 send rings of 32 MiB in chunks of one. Case 2, an outbound and an
- * accepted connection take both; a third connect fails with ENOBUFS and
+ * accepted connection take both, and SO_SNDBUF and SO_RCVBUF read send_buffer
+ * and recv_buffer; a third connect fails with ENOBUFS and
  * sends nothing, a third accepted connection is reset and its accept
  * fails with ENOBUFS. Case 3, at the peer's zero window, one write queues
  * exactly 32 MiB and the next gets EAGAIN; the peer then opens 4 segments
@@ -88,6 +89,15 @@ static long rings_taken(void)
 	return taken;
 }
 
+static int buffer_size(int fd, int option)
+{
+	socklen_t len = sizeof(int);
+	int size = -1;
+
+	CHECK(ix_getsockopt(fd, SOL_SOCKET, option, &size, &len) == 0 && len == sizeof(int), "ix_getsockopt");
+	return size;
+}
+
 static int connect_to(struct sim_peer *p, uint16_t port)
 {
 	struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(port) };
@@ -158,6 +168,10 @@ int main(void)
 		ix_loop();
 	}
 	CHECK(rings_taken() == FLOWS, "%ld rings taken, not %d", rings_taken(), FLOWS);
+	CHECK(buffer_size(fa, SO_SNDBUF) == RING && buffer_size(fb, SO_SNDBUF) == RING, "SO_SNDBUF reads %d and %d",
+	      buffer_size(fa, SO_SNDBUF), buffer_size(fb, SO_SNDBUF));
+	CHECK(buffer_size(fa, SO_RCVBUF) == SIM_RCV_WND && buffer_size(fb, SO_RCVBUF) == SIM_RCV_WND,
+	      "SO_RCVBUF reads %d and %d", buffer_size(fa, SO_RCVBUF), buffer_size(fb, SO_RCVBUF));
 
 	/* A third connect: ENOBUFS, and no SYN. */
 	sim_peer_init(&c, PEER_PORT + 2);
