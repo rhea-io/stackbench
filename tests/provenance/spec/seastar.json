@@ -642,6 +642,36 @@
    "upstream_note": "upstream scylladb/seastar 282fa2a: subtracts the bytes a partial ACK acknowledges from the unsigned window unchecked; an ACK of more wraps it to about 4 GB until fast recovery ends"
   },
   {
+   "setting": "patch: compare a duplicate ACK's window with the last ACK's",
+   "category": "S",
+   "our": {
+    "manual": "patched (b0786f78)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: compares it with the send window, which only an ACK for new data changes (or one that opens a closed window). After a read of the peer's application no duplicate is counted, and the loss waits for the timeout, at least 1 s"
+  },
+  {
+   "setting": "patch: a peer that answers with a closed window keeps the connection open",
+   "category": "S",
+   "our": {
+    "manual": "patched (2c1a3fd4)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: a window probe's byte is retransmitted 5 times and then resets the connection, whether or not the peer answered: about a minute after it stopped reading"
+  },
+  {
    "setting": "patch: drop a received frame there is no memory for",
    "category": "arguable",
    "category_note": "only a shard out of memory differs",

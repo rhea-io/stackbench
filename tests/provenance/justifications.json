@@ -196,7 +196,7 @@
     "native",
     "render"
    ],
-   "text": "e76beb67: RFC 9293 3.8.6: a sender must cope with a window that shrinks, and probes a closed one. A retransmission, by timeout or by duplicate ACKs, now sends 1 byte, as the assertion allows, and the rest when the window opens. A window closed over 6 timeouts still ends in a reset, as upstream's own window probes do (dpdk_tcp_loss_test shrunk).",
+   "text": "e76beb67: RFC 9293 3.8.6: a sender must cope with a window that shrinks, and probes a closed one. A retransmission, by timeout or by duplicate ACKs, now sends 1 byte, as the assertion allows, and the rest when the window opens (dpdk_tcp_loss_test shrunk).",
    "cites": [
     {
      "file": "stacks/seastar/include/seastar/net/tcp.hh",
@@ -214,6 +214,40 @@
     {
      "file": "stacks/seastar/include/seastar/net/tcp.hh",
      "regex": "^\\s*_snd\\.cwnd -= std::min\\(acked_bytes, _snd\\.cwnd\\);$"
+    }
+   ]
+  },
+  "patch: compare a duplicate ACK's window with the last ACK's": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "b0786f78: RFC 5681 2 (e): a duplicate advertises the window of the last incoming ACK. The sender now remembers that one; an ACK that moves the window is still no duplicate, as in Linux, and the send window is updated as before (dpdk_tcp_loss_test moved, updates).",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*// the last incoming ACK, not of the last one for new data\\.$"
+    },
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*_snd\\.last_ack_window = th->window << _snd\\.window_scale;$"
+    }
+   ]
+  },
+  "patch: a peer that answers with a closed window keeps the connection open": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "2c1a3fd4: RFC 9293 3.8.6.1 (MUST-37), RFC 1122 4.2.2.17: while the peer acknowledges the probes, the connection must stay open. Such an answer restarts the count of retransmissions; the limit of 5 without an answer, the timers and their backoff are upstream's (dpdk_tcp_loss_test closed, silent).",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*// RFC9293 3\\.8\\.6\\.1: a peer may keep its window closed for as long as it$"
+    },
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*_snd\\.data\\.front\\(\\)\\.nr_answered = _snd\\.data\\.front\\(\\)\\.nr_transmits;$"
     }
    ]
   },
@@ -972,6 +1006,32 @@
     {
      "file": "stacks/iip/iip/main.c",
      "regex": "RFC 9293 3\\.10\\.7\\.1, a peer ignores a reset at any other sequence"
+    }
+   ]
+  },
+  "patch: the reset for a refused SYN acknowledges it": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "fe44640e: RFC 9293 3.10.7.1: a segment without ACK is answered with <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>. In SYN-SENT a peer accepts only a reset that acknowledges its SYN (3.10.7.3), and reports the connection as refused (native-loss refused-syn).",
+   "cites": [
+    {
+     "file": "stacks/iip/iip/main.c",
+     "regex": "in SYN-SENT a peer ignores a reset that doesn't acknowledge its SYN"
+    }
+   ]
+  },
+  "patch: no reset in answer to a reset": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "72ca5aa6: RFC 9293 3.10.7.1: a segment with RST for a connection that doesn't exist is discarded (native-loss unknown-rst).",
+   "cites": [
+    {
+     "file": "stacks/iip/iip/main.c",
+     "regex": "RFC 9293 3\\.10\\.7\\.1, a reset is discarded"
     }
    ]
   },

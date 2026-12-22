@@ -658,6 +658,36 @@
    "upstream_note": "upstream iip e423db4: resets at its own initial sequence, which the peer ignores"
   },
   {
+   "setting": "patch: the reset for a refused SYN acknowledges it",
+   "category": "S",
+   "our": {
+    "manual": "patched (fe44640e)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream iip e423db4: resets without the ACK bit and at its own initial sequence; a peer in SYN-SENT ignores that and tries again until it times out"
+  },
+  {
+   "setting": "patch: no reset in answer to a reset",
+   "category": "S",
+   "our": {
+    "manual": "patched (72ca5aa6)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream iip e423db4: answers a reset for a connection it doesn't have with one of its own, so two iip engines reset each other without end"
+  },
+  {
    "setting": "patch: malformed SACK option rejected; SACK sentinel handling",
    "category": "S",
    "our": {
