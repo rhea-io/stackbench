@@ -13,6 +13,7 @@ use crate::{
         tcp::{
             constants::{
                 clamp_send_mss,
+                negotiate_window_scales,
                 FALLBACK_MSS,
             },
             established::{
@@ -51,7 +52,6 @@ use ::libc::{
 };
 use ::std::{
     cell::RefCell,
-    convert::TryInto,
     future::Future,
     net::SocketAddrV4,
     rc::Rc,
@@ -218,25 +218,13 @@ impl ActiveOpenSocket {
         }
         let mss: usize = clamp_send_mss(mss, self.tcp_config.get_advertised_mss());
 
-        let (local_window_scale, remote_window_scale) = match remote_window_scale {
-            Some(w) => (self.tcp_config.get_window_scale() as u32, w),
-            None => (0, 0),
-        };
+        let (local_window_scale, remote_window_scale) =
+            negotiate_window_scales(self.tcp_config.get_window_scale(), remote_window_scale);
 
-        // TODO(RFC1323): Clamp the scale to 14 instead of panicking.
-        assert!(local_window_scale <= 14 && remote_window_scale <= 14);
+        let rx_window_size: u32 = (self.tcp_config.get_receive_window_size() as u32) << local_window_scale;
 
-        let rx_window_size: u32 = (self.tcp_config.get_receive_window_size())
-            .checked_shl(local_window_scale as u32)
-            .expect("TODO: Window size overflow")
-            .try_into()
-            .expect("TODO: Window size overflow");
-
-        let tx_window_size: u32 = (header.window_size)
-            .checked_shl(remote_window_scale as u32)
-            .expect("TODO: Window size overflow")
-            .try_into()
-            .expect("TODO: Window size overflow");
+        // The window of a SYN+ACK is never scaled (RFC 7323 section 2.2).
+        let tx_window_size: u32 = header.window_size as u32;
 
         info!("Window sizes: local {}, remote {}", rx_window_size, tx_window_size);
         info!(
@@ -256,7 +244,7 @@ impl ActiveOpenSocket {
             remote_seq_num,
             self.tcp_config.get_ack_delay_timeout(),
             rx_window_size,
-            local_window_scale,
+            local_window_scale as u32,
             // The ACK above, whose window the peer scales.
             rx_window_size,
             expected_seq,

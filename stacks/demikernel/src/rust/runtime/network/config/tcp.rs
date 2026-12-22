@@ -8,6 +8,7 @@
 use crate::runtime::network::consts::{
     DEFAULT_MSS,
     MAX_MSS,
+    MAX_WINDOW_SCALE,
     MIN_MSS,
 };
 use ::std::time::Duration;
@@ -155,6 +156,7 @@ impl TcpConfig {
 
     /// Gets the window scale in the target [TcpConfig]
     fn set_window_scale(mut self, value: u8) -> Self {
+        assert!(value <= MAX_WINDOW_SCALE);
         self.window_scale = value;
         self
     }

@@ -4,6 +4,7 @@
 use super::{
     constants::{
         clamp_send_mss,
+        negotiate_window_scales,
         FALLBACK_MSS,
     },
     established::ControlBlock,
@@ -58,7 +59,6 @@ use ::std::{
         HashSet,
         VecDeque,
     },
-    convert::TryInto,
     future::Future,
     net::SocketAddrV4,
     rc::Rc,
@@ -73,7 +73,6 @@ use ::std::{
 struct InflightAccept {
     local_isn: SeqNumber,
     remote_isn: SeqNumber,
-    header_window_size: u16,
     remote_window_scale: Option<u8>,
     mss: usize,
 
@@ -202,7 +201,6 @@ impl PassiveSocket {
             let &InflightAccept {
                 local_isn,
                 remote_isn,
-                header_window_size,
                 remote_window_scale,
                 mss,
                 ..
@@ -211,18 +209,11 @@ impl PassiveSocket {
                 return Err(Fail::new(EBADMSG, "invalid SYN+ACK seq num"));
             }
 
-            let (local_window_scale, remote_window_scale) = match remote_window_scale {
-                Some(w) => (self.tcp_config.get_window_scale() as u32, w),
-                None => (0, 0),
-            };
-            let remote_window_size = (header_window_size)
-                .checked_shl(remote_window_scale as u32)
-                .expect("TODO: Window size overflow")
-                .try_into()
-                .expect("TODO: Window size overflow");
-            let local_window_size = (self.tcp_config.get_receive_window_size() as u32)
-                .checked_shl(local_window_scale as u32)
-                .expect("TODO: Window size overflow");
+            let (local_window_scale, remote_window_scale) =
+                negotiate_window_scales(self.tcp_config.get_window_scale(), remote_window_scale);
+            // This ACK's window is scaled, unlike the SYN's (RFC 7323 section 2.2).
+            let remote_window_size: u32 = (header.window_size as u32) << remote_window_scale;
+            let local_window_size: u32 = (self.tcp_config.get_receive_window_size() as u32) << local_window_scale;
             info!(
                 "Window sizes: local {}, remote {}",
                 local_window_size, remote_window_size
@@ -245,7 +236,7 @@ impl PassiveSocket {
                 remote_isn + SeqNumber::from(1),
                 self.tcp_config.get_ack_delay_timeout(),
                 local_window_size,
-                local_window_scale,
+                local_window_scale as u32,
                 // The SYN+ACK, whose window is never scaled.
                 self.tcp_config.get_receive_window_size() as u32,
                 local_isn + SeqNumber::from(1),
@@ -268,29 +259,6 @@ impl PassiveSocket {
             // TODO: Should we send a RST here?
             return Err(Fail::new(ECONNREFUSED, "connection refused"));
         }
-        let local_isn = self.isn_generator.generate(&local, &remote);
-        let remote_isn = header.seq_num;
-        let future = Self::background(
-            local_isn,
-            remote_isn,
-            local,
-            remote,
-            self.rt.clone(),
-            self.clock.clone(),
-            self.tcp_config.clone(),
-            self.local_link_addr,
-            self.arp.clone(),
-            self.ready.clone(),
-        );
-        let task: BackgroundTask = BackgroundTask::new(
-            String::from("Inetstack::TCP::passiveopen::background"),
-            Box::pin(future),
-        );
-        let handle: SchedulerHandle = match self.scheduler.insert(task) {
-            Some(handle) => handle,
-            None => panic!("failed to insert task in the scheduler"),
-        };
-
         let mut remote_window_scale = None;
         let mut mss = FALLBACK_MSS;
         for option in header.iter_options() {
@@ -307,10 +275,35 @@ impl PassiveSocket {
             }
         }
         let mss: usize = clamp_send_mss(mss, self.tcp_config.get_advertised_mss());
+
+        let local_isn = self.isn_generator.generate(&local, &remote);
+        let remote_isn = header.seq_num;
+        let future = Self::background(
+            local_isn,
+            remote_isn,
+            local,
+            remote,
+            self.rt.clone(),
+            self.clock.clone(),
+            self.tcp_config.clone(),
+            // Offered only to a peer that offered its own (RFC 7323 section 2.2).
+            remote_window_scale.map(|_| self.tcp_config.get_window_scale()),
+            self.local_link_addr,
+            self.arp.clone(),
+            self.ready.clone(),
+        );
+        let task: BackgroundTask = BackgroundTask::new(
+            String::from("Inetstack::TCP::passiveopen::background"),
+            Box::pin(future),
+        );
+        let handle: SchedulerHandle = match self.scheduler.insert(task) {
+            Some(handle) => handle,
+            None => panic!("failed to insert task in the scheduler"),
+        };
+
         let accept = InflightAccept {
             local_isn,
             remote_isn,
-            header_window_size: header.window_size,
             remote_window_scale,
             mss,
             handle,
@@ -327,6 +320,7 @@ impl PassiveSocket {
         rt: Rc<dyn NetworkRuntime>,
         clock: TimerRc,
         tcp_config: TcpConfig,
+        window_scale: Option<u8>,
         local_link_addr: MacAddress,
         arp: ArpPeer,
         ready: Rc<RefCell<ReadySockets>>,
@@ -354,8 +348,10 @@ impl PassiveSocket {
                 tcp_hdr.push_option(TcpOptions2::MaximumSegmentSize(mss));
                 info!("Advertising MSS: {}", mss);
 
-                tcp_hdr.push_option(TcpOptions2::WindowScale(tcp_config.get_window_scale()));
-                info!("Advertising window scale: {}", tcp_config.get_window_scale());
+                if let Some(window_scale) = window_scale {
+                    tcp_hdr.push_option(TcpOptions2::WindowScale(window_scale));
+                    info!("Advertising window scale: {}", window_scale);
+                }
 
                 debug!("Sending SYN+ACK: {:?}", tcp_hdr);
                 let segment = TcpSegment {

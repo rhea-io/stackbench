@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-// Tests of the window updates a reading application sends.  Two real stacks share one connection over the in-memory
-// TestRuntime.  Frames move only where a test moves them and the clock stands still unless a test advances it, so an
-// update a test sees after a read is that read's, not the delayed ACK's.
+// Tests of the window updates a reading application sends, and of windows beyond 64 KiB.  Two real stacks
+// share one connection over the in-memory TestRuntime.  Frames move only where a test moves them and the clock stands
+// still unless a test advances it, so an update a test sees after a read is that read's, not the delayed ACK's.
 
 use crate::{
     inetstack::{
@@ -12,10 +12,16 @@ use crate::{
             ipv4::Ipv4Header,
             tcp::{
                 operations::{
+                    AcceptFuture,
+                    ConnectFuture,
                     PopFuture,
                     PushFuture,
                 },
-                segment::TcpHeader,
+                segment::{
+                    TcpHeader,
+                    TcpOptions2,
+                    TcpSegment,
+                },
                 tests::setup::connection_setup,
                 SeqNumber,
                 State,
@@ -31,6 +37,7 @@ use crate::{
         },
     },
     runtime::{
+        fail::Fail,
         memory::DemiBuffer,
         network::{
             config::{
@@ -39,6 +46,7 @@ use crate::{
                 UdpConfig,
             },
             types::MacAddress,
+            PacketBuf,
         },
         QDesc,
     },
@@ -68,6 +76,9 @@ const MSS: usize = 1450;
 const PORT: u16 = 80;
 /// The delayed ACK timeout of [TcpConfig]'s defaults.
 const ACK_DELAY: Duration = Duration::from_millis(5);
+/// A receive window of 32 MiB: as headers carry it, and its scale.
+const LARGE: (u16, u8) = (32768, 10);
+const LARGE_SIZE: usize = 32 << 20;
 
 struct Frame {
     bytes: DemiBuffer,
@@ -83,7 +94,7 @@ struct Connection {
     now: Instant,
 }
 
-fn engine(now: Instant, mac: MacAddress, ip: Ipv4Addr, window: u16, scale: u8) -> Engine {
+fn engine(now: Instant, mac: MacAddress, ip: Ipv4Addr, window: (u16, u8)) -> Engine {
     let arp: ArpConfig = ArpConfig::new(
         Some(Duration::from_secs(600)),
         Some(Duration::from_secs(1)),
@@ -91,7 +102,7 @@ fn engine(now: Instant, mac: MacAddress, ip: Ipv4Addr, window: u16, scale: u8) -
         Some(HashMap::from([(ALICE_IPV4, ALICE_MAC), (BOB_IPV4, BOB_MAC)])),
         Some(false),
     );
-    let tcp: TcpConfig = TcpConfig::new(Some(MSS), None, None, Some(window), Some(scale), None, None, None);
+    let tcp: TcpConfig = TcpConfig::new(Some(MSS), None, None, Some(window.0), Some(window.1), None, None, None);
     assert_eq!(tcp.get_ack_delay_timeout(), ACK_DELAY);
     let rt: TestRuntime = TestRuntime::new(now, arp, UdpConfig::default(), tcp, mac, ip);
     let scheduler = rt.scheduler.clone();
@@ -104,25 +115,77 @@ fn sent(engine: &Engine) -> Vec<Frame> {
     engine.rt.poll_scheduler();
     let mut frames: Vec<Frame> = Vec::new();
     while let Some(bytes) = engine.rt.pop_frame_unchecked() {
-        let (_, payload) = Ethernet2Header::parse(bytes.clone()).unwrap();
-        let (ip, payload) = Ipv4Header::parse(payload).unwrap();
-        let (header, data) = TcpHeader::parse(&ip, payload, false).unwrap();
+        let segment: TcpSegment = parse(&bytes);
         frames.push(Frame {
             bytes,
-            header,
-            len: data.len(),
+            len: segment.body_size(),
+            header: segment.tcp_hdr,
         });
     }
     frames
 }
 
+fn parse(bytes: &DemiBuffer) -> TcpSegment {
+    let (ethernet2_hdr, payload) = Ethernet2Header::parse(bytes.clone()).unwrap();
+    let (ipv4_hdr, payload) = Ipv4Header::parse(payload).unwrap();
+    let (tcp_hdr, data) = TcpHeader::parse(&ipv4_hdr, payload, false).unwrap();
+    TcpSegment {
+        ethernet2_hdr,
+        ipv4_hdr,
+        tcp_hdr,
+        data: Some(data),
+        tx_checksum_offload: false,
+    }
+}
+
+fn serialize(segment: TcpSegment) -> DemiBuffer {
+    let header_size: usize = segment.header_size();
+    let mut bytes: DemiBuffer = DemiBuffer::new((header_size + segment.body_size()) as u16);
+    segment.write_header(&mut bytes[..header_size]);
+    bytes[header_size..].copy_from_slice(&segment.data.unwrap()[..]);
+    bytes
+}
+
+/// The window scale a SYN offers.
+fn offered_scale(header: &TcpHeader) -> Option<u8> {
+    header.iter_options().find_map(|option| match option {
+        TcpOptions2::WindowScale(scale) => Some(*scale),
+        _ => None,
+    })
+}
+
+/// The one frame of a handshake that `frames` holds, with another window scale if `scale` names one.
+fn handshake_frame(frames: &[Frame], scale: Option<Option<u8>>) -> Frame {
+    assert_eq!(frames.len(), 1);
+    let mut segment: TcpSegment = parse(&frames[0].bytes);
+    if let Some(scale) = scale {
+        let mss: TcpOptions2 = TcpOptions2::MaximumSegmentSize(MSS as u16);
+        segment.tcp_hdr.num_options = 0;
+        segment.tcp_hdr.push_option(mss);
+        if let Some(scale) = scale {
+            segment.tcp_hdr.push_option(TcpOptions2::WindowScale(scale));
+        }
+    }
+    let bytes: DemiBuffer = serialize(segment);
+    Frame {
+        header: parse(&bytes).tcp_hdr,
+        len: 0,
+        bytes,
+    }
+}
+
 impl Connection {
     /// Receive windows of client and server as their headers carry them, and the server's window scale.
     fn new(client_window: u16, server_window: u16, server_scale: u8) -> Self {
+        Self::with((client_window, 0), (server_window, server_scale))
+    }
+
+    /// Receive windows of client and server with their scales.
+    fn with(client_window: (u16, u8), server_window: (u16, u8)) -> Self {
         let mut ctx: Context = Context::from_waker(noop_waker_ref());
         let mut now: Instant = Instant::now();
-        let mut client: Engine = engine(now, ALICE_MAC, ALICE_IPV4, client_window, 0);
-        let mut server: Engine = engine(now, BOB_MAC, BOB_IPV4, server_window, server_scale);
+        let mut client: Engine = engine(now, ALICE_MAC, ALICE_IPV4, client_window);
+        let mut server: Engine = engine(now, BOB_MAC, BOB_IPV4, server_window);
         let address: SocketAddrV4 = SocketAddrV4::new(BOB_IPV4, PORT);
         let ((server_qd, _), client_qd) =
             connection_setup(&mut ctx, &mut now, &mut server, &mut client, PORT, address).unwrap();
@@ -134,6 +197,54 @@ impl Connection {
             server_qd,
             now,
         }
+    }
+
+    /// The same between two sides with a large window, the window scales of the client's SYN and of the server's SYN+ACK
+    /// changed on the way.  Returns the SYN+ACK as the server sent it, and the client's ACK.
+    fn with_scales(
+        client_window: (u16, u8),
+        syn: Option<Option<u8>>,
+        syn_ack: Option<Option<u8>>,
+    ) -> (Self, Frame, Frame) {
+        let mut ctx: Context = Context::from_waker(noop_waker_ref());
+        let now: Instant = Instant::now();
+        let mut client: Engine = engine(now, ALICE_MAC, ALICE_IPV4, client_window);
+        let mut server: Engine = engine(now, BOB_MAC, BOB_IPV4, LARGE);
+        let address: SocketAddrV4 = SocketAddrV4::new(BOB_IPV4, PORT);
+        let listener: QDesc = server.tcp_socket().unwrap();
+        server.tcp_bind(listener, address).unwrap();
+        server.tcp_listen(listener, 1).unwrap();
+        let mut accept: AcceptFuture = server.tcp_accept(listener);
+        let client_qd: QDesc = client.tcp_socket().unwrap();
+        let mut connect: ConnectFuture = client.tcp_connect(client_qd, address);
+
+        receive(&mut server, &[handshake_frame(&sent(&client), syn)]);
+        let mut offers: Vec<Frame> = sent(&server);
+        receive(&mut client, &[handshake_frame(&offers, syn_ack)]);
+        let mut acks: Vec<Frame> = sent(&client);
+        receive(&mut server, &acks);
+        assert!(matches!(
+            Future::poll(Pin::new(&mut connect), &mut ctx),
+            Poll::Ready(Ok(()))
+        ));
+        let server_qd: QDesc = match Future::poll(Pin::new(&mut accept), &mut ctx) {
+            Poll::Ready(Ok((qd, _))) => qd,
+            _ => panic!("the server has no connection"),
+        };
+        let net: Self = Self {
+            client,
+            client_qd,
+            server,
+            server_qd,
+            now,
+        };
+        (net, offers.remove(0), acks.remove(0))
+    }
+
+    /// Has the server acknowledge two full segments, which it doesn't read: the client then knows the scaled window.
+    fn open_window(&mut self) {
+        let segments: Vec<Frame> = self.client_push(2, MSS);
+        assert_eq!(self.to_server(&segments).1, 1);
     }
 
     /// Pushes `count` buffers of `len` bytes on the client; returns the segments it sends at once.
@@ -199,12 +310,16 @@ fn receive(engine: &mut Engine, segments: &[Frame]) {
 }
 
 fn push(engine: &mut Engine, qd: QDesc, len: usize) {
+    try_push(engine, qd, len).unwrap();
+}
+
+fn try_push(engine: &mut Engine, qd: QDesc, len: usize) -> Result<(), Fail> {
     let mut ctx: Context = Context::from_waker(noop_waker_ref());
     let mut push: PushFuture = engine.tcp_push(qd, DemiBuffer::new(len as u16));
-    assert!(matches!(
-        Future::poll(Pin::new(&mut push), &mut ctx),
-        Poll::Ready(Ok(()))
-    ));
+    match Future::poll(Pin::new(&mut push), &mut ctx) {
+        Poll::Ready(result) => result,
+        Poll::Pending => panic!("a push completes at once"),
+    }
 }
 
 /// The sequence number of the byte after `segments` full segments (the initial sequence number is 0 in tests).
@@ -367,6 +482,12 @@ fn test_window_update_of_three_segment_buffer() {
 #[test]
 fn test_window_update_of_scaled_window() {
     let mut net: Connection = Connection::new(0xffff, 1088, 4);
+    // The SYN+ACK's window, which has no scale, has room for one segment of 1,000 bytes only.
+    let segment: Vec<Frame> = net.client_push(1, 1000);
+    assert_eq!(net.to_server(&segment), (None, 0));
+    let update: Vec<Frame> = net.read_announcing(1001, 1088);
+    receive(&mut net.client, &update);
+
     let segments: Vec<Frame> = net.client_push(13, MSS);
     assert_eq!(segments.len(), 12);
     // 2,908 bytes are open, 2,896 advertised.
@@ -376,7 +497,7 @@ fn test_window_update_of_scaled_window() {
     assert_eq!(net.to_server(&segments[10..11]), (None, 0));
     net.read_silently(2);
     // Six unread segments leave 8,708 of 17,408 bytes open, 8,704 of them advertised.
-    net.read_announcing(after(11), 544);
+    net.read_announcing(1000 + after(11), 544);
     net.read_silently(6);
 }
 
@@ -414,4 +535,89 @@ fn test_window_update_despite_fin_probe() {
     net.read_silently(12);
     net.read_announcing(after(45), (65535 - 22 * MSS) as u16);
     net.read_silently(22);
+}
+
+//=============================================================================
+
+/// The side that opens a connection takes the SYN+ACK's window as it is, and the scaled one from the first ACK on.  Its
+/// own ACK carries the scaled window of 32 MiB, which the other side may fill at once.
+#[test]
+fn test_scaled_windows_of_handshake() {
+    let mut net: Connection = Connection::with(LARGE, LARGE);
+    // 22 segments are 31,900 of 32,768 bytes.
+    let segments: Vec<Frame> = net.client_push(30, MSS);
+    assert_eq!(segments.len(), 22);
+    let window: u16 = ((LARGE_SIZE - 22 * MSS) >> LARGE.1) as u16;
+    assert_eq!(net.to_server(&segments), (Some(window), 11));
+    assert_eq!(sent(&net.client).len(), 8);
+
+    let mut net: Connection = Connection::with(LARGE, LARGE);
+    for _ in 0..100 {
+        push(&mut net.server, net.server_qd, MSS);
+    }
+    let segments: Vec<Frame> = sent(&net.server);
+    assert_eq!(segments.len(), 100);
+    assert!(segments.iter().all(|segment| segment.header.window_size == LARGE.0));
+    receive(&mut net.client, &segments);
+    let answers: Vec<Frame> = sent(&net.client);
+    assert_eq!(answers.len(), 50);
+    let window: u16 = ((LARGE_SIZE - 100 * MSS) >> LARGE.1) as u16;
+    assert_eq!(answers[49].header.window_size, window);
+}
+
+/// Without the other side's offer neither window is scaled, and the server makes none.
+#[test]
+fn test_window_scale_needs_both_offers() {
+    let unscaled: u16 = LARGE.0 - 2 * MSS as u16;
+
+    let (mut net, offer, _) = Connection::with_scales(LARGE, Some(None), None);
+    assert_eq!(offered_scale(&offer.header), None);
+    let segments: Vec<Frame> = net.client_push(2, MSS);
+    assert_eq!(net.to_server(&segments), (Some(unscaled), 1));
+
+    let (mut net, offer, ack) = Connection::with_scales(LARGE, None, Some(None));
+    assert_eq!(offered_scale(&offer.header), Some(LARGE.1));
+    assert_eq!(ack.header.window_size, LARGE.0);
+    for _ in 0..2 {
+        push(&mut net.server, net.server_qd, MSS);
+    }
+    let segments: Vec<Frame> = sent(&net.server);
+    receive(&mut net.client, &segments);
+    let answers: Vec<Frame> = sent(&net.client);
+    assert!(answers.len() == 1 && answers[0].header.window_size == unscaled);
+}
+
+/// A scale above 14 counts as 14.
+#[test]
+fn test_window_scale_of_peer_is_limited() {
+    for scale in [14, 15, 255] {
+        // The client's window of 1 << 14 bytes holds 11 segments.
+        let (mut net, _, ack) = Connection::with_scales((1, 14), Some(Some(scale)), None);
+        assert_eq!(ack.header.window_size, 1);
+        for _ in 0..20 {
+            push(&mut net.server, net.server_qd, MSS);
+        }
+        assert_eq!(sent(&net.server).len(), 11);
+    }
+}
+
+/// A window of 32 MiB fills up to the last full segment, and is announced once half of it is open.
+#[test]
+fn test_full_scaled_window() {
+    let mut net: Connection = Connection::with((0xffff, 0), LARGE);
+    net.open_window();
+    let count: usize = LARGE_SIZE / MSS;
+    let segments: Vec<Frame> = net.client_push(count - 1, MSS);
+    assert_eq!(segments.len(), count - 2);
+    let left: usize = LARGE_SIZE - count * MSS;
+    assert_eq!(net.to_server(&segments), (Some((left >> LARGE.1) as u16), count / 2 - 1));
+    assert!(sent(&net.client).is_empty());
+
+    let unread: usize = LARGE_SIZE / 2 / MSS;
+    net.read_silently(count - unread - 1);
+    let window: u16 = ((LARGE_SIZE - unread * MSS) >> LARGE.1) as u16;
+    let update: Vec<Frame> = net.read_announcing(after(count), window);
+    net.read_silently(unread);
+    receive(&mut net.client, &update);
+    assert_eq!(sent(&net.client).len(), 1);
 }
