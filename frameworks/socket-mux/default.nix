@@ -272,6 +272,13 @@ let
             stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
             inherit build_type;
           };
+        } // pkgs.lib.optionalAttrs (backend == "gvisor") {
+          # nix build .#frameworks.socket-mux.gvisor.tests.poll-veth
+          tests.poll-veth = gvisorPollVeth {
+            mux = joined;
+            stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
+            inherit build_type;
+          };
         } // pkgs.lib.optionalAttrs (backend == "ntcp" && ntcp_loopback) {
           # nix build .#frameworks.socket-mux.ntcp.tests.loopback
           tests.loopback = ntcpLoopback {
@@ -311,6 +318,25 @@ let
       ];
       postInstall = ''
         install -m 755 ../tests/seastar-pdu-wire.sh $out/bin/run-seastar-pdu-wire-tests
+      '';
+    };
+
+  # An owner that polls the gvisor adapter with timeout 0, against the kernel's
+  # TCP over a veth pair (no NIC, no root). Run its
+  # bin/run-gvisor-poll-veth-tests OWNER_CPU PEER_CPU on a host.
+  gvisorPollVeth = { mux, stdenv, build_type }:
+    stdenv.mkDerivation {
+      pname = "socket-mux-gvisor-poll-veth";
+      version = "0.0.1";
+      src = libs.sourceOf ./.;
+      nativeBuildInputs = [ pkgs.cmake pkgs.makeWrapper pkgs.ninja pkgs.pkg-config ];
+      buildInputs = [ mux ];
+      NIX_ENFORCE_NO_NATIVE = 0;
+      cmakeDir = "../tests";
+      cmakeBuildType = build_type;
+      postInstall = ''
+        install -m 755 ../tests/gvisor-poll-veth.sh $out/bin/run-gvisor-poll-veth-tests
+        wrapProgram $out/bin/run-gvisor-poll-veth-tests --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.bash pkgs.coreutils pkgs.ethtool pkgs.iproute2 pkgs.util-linux ]}
       '';
     };
 

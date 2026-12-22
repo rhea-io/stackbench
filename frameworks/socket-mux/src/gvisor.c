@@ -377,6 +377,18 @@ int mux_epoll_create(int size)
 int mux_epoll_create1(int flags) { return CALL(gvisor_epoll_create(flags)); }
 int mux_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
 { return CALL(gvisor_epoll_ctl(epfd, op, fd, event)); }
+/* An empty poll lets the netstack run. An owner that polls with timeout 0 and
+ * never waits (SPDK's reactor, userspace_tcp.c utcp_poller_poll()) otherwise
+ * keeps Go's P, one per owner, between its calls until sysmon takes it, which is
+ * 10 ms or more: a 64-byte round trip took 50 ms (tests/gvisor_poll_veth.c), and
+ * takes 0.15 ms with the yield, which costs 5 us per empty poll. This side of
+ * the spin is our port, as for mTCP (mtcp.c). gvisor_epoll_wait() can't say it:
+ * its shortest wait, 1 ms, keeps an idle owner from its other work for 1.08 ms. */
+static int polled(int rc, int timeout)
+{
+    if (rc == 0 && timeout == 0) gvisor_yield();
+    return rc;
+}
 int mux_epoll_wait(int epfd, struct epoll_event *events, int count, int timeout)
 {
     /* C signals cannot interrupt cgo waits; bound them to revisit shutdown/control planes. */
@@ -399,9 +411,9 @@ int mux_epoll_wait(int epfd, struct epoll_event *events, int count, int timeout)
         }
         errno = saved_errno;
     }
-    return rc;
+    return polled(rc, timeout);
 #else
-    return CALL(gvisor_epoll_wait(epfd, events, count, mux_epoll_timeout(timeout)));
+    return polled(CALL(gvisor_epoll_wait(epfd, events, count, mux_epoll_timeout(timeout))), timeout);
 #endif
 }
 #endif

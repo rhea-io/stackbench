@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory(prefix="gvisor-contract-") as temp:
 #include "stack_exec_backend.h"
 #define FD 100000003
 #define EP 100000005
-static int calls, fini, wait_timeout, error;
+static int calls, fini, wait_timeout, error, empty, yields;
 static struct epoll_event saved;
 int gvisor_init(char *dev, char *addr, char *gw)
 { assert(!strcmp(dev,"mock0") && !strcmp(addr,"192.0.2.2/24") && !gw); ++calls; return 0; }
@@ -50,7 +50,8 @@ int gvisor_epoll_create(int flags) { assert(!flags); ++calls; return EP; }
 int gvisor_epoll_ctl(int ep,int op,int fd,struct epoll_event *ev)
 { assert(ep==EP && fd==FD && op==EPOLL_CTL_ADD); saved=*ev; ++calls; return 0; }
 int gvisor_epoll_wait(int ep,struct epoll_event *ev,int count,int timeout)
-{ assert(ep==EP && count>0); ++calls; wait_timeout=timeout; if(error) return -error; *ev=saved; return 1; }
+{ assert(ep==EP && count>0); ++calls; wait_timeout=timeout; if(error) return -error; if(empty) return 0; *ev=saved; return 1; }
+void gvisor_yield(void) { ++yields; }
 ssize_t gvisor_recv(int fd,void *buf,size_t len,int flags)
 { assert(fd==FD && len==1 && !flags); ++calls; if(error) return -error; *(char*)buf='x'; return 1; }
 ssize_t gvisor_sendmsg(int fd,struct msghdr *msg,int flags)
@@ -89,7 +90,11 @@ int main(void)
     assert(!mux_epoll_ctl(EP,EPOLL_CTL_ADD,FD,&ev));
     assert(mux_epoll_wait(EP,&out,1,-1)==1 && wait_timeout==10 && out.data.u64==ev.data.u64);
     assert(mux_epoll_wait(EP,&out,1,2)==1 && wait_timeout==2);
-    error=EINTR; ERROR(mux_epoll_wait(EP,&out,1,0),EINTR);
+    assert(mux_epoll_wait(EP,&out,1,0)==1 && wait_timeout==0);
+    error=EINTR; ERROR(mux_epoll_wait(EP,&out,1,0),EINTR); error=0;
+    empty=1; assert(mux_epoll_wait(EP,&out,1,2)==0 && mux_epoll_wait(EP,&out,1,-1)==0);
+    /* Only an empty poll that did not wait hands over, once. */
+    assert(!yields && mux_epoll_wait(EP,&out,1,0)==0 && wait_timeout==0 && yields==1); empty=0;
     error=EAGAIN; char byte; ERROR(mux_read(FD,&byte,1),EAGAIN);
     error=0; assert(mux_read(FD,&byte,1)==1 && byte=='x');
     struct msghdr msg={0}; ERROR(mux_sendmsg(FD,&msg,MSG_NOSIGNAL),EPIPE);
