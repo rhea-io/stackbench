@@ -44,6 +44,7 @@ static uint8_t received[32];
  * field of the last segment sent. */
 static unsigned hold_payload, held;
 static uint16_t tx_window;
+static unsigned closed_flags; /* flags of the connection at its closed callback */
 static uint32_t clock_ms; /* stands still unless a case moves it: no timers */
 #ifdef NATIVE_SACK_TEST
 static uint32_t tx_seq[64];
@@ -94,6 +95,7 @@ static void test_closed(void *handle, uint8_t lm[], uint32_t li, uint16_t lp,
 	(void)lm; (void)li; (void)lp; (void)pm; (void)pi; (void)pp; (void)opaque;
 	REQUIRE(((struct iip_tcp_conn *)handle)->state == __IIP_TCP_STATE_CLOSED);
 	REQUIRE(app == &cookie && !closed++);
+	closed_flags = ((struct iip_tcp_conn *)handle)->flags;
 }
 
 static void test_flush(void *opaque)
@@ -196,7 +198,7 @@ static void start(struct fixture *f, uint32_t iss, uint16_t win,
 	f->available = rte_mempool_avail_count(pktmbuf_pool[0]);
 	accepted = acked = closed = tx_data = tx_syn = tx_fin = received_bytes = 0;
 	hold_payload = held = 0;
-	clock_ms = 0;
+	clock_ms = closed_flags = 0;
 	packet_size = 32;
 	ooo_pb_reserve = 0;
 	for (unsigned i = 0; i < 64; i++) iip_add_pb(&f->s, &f->p[i]);
@@ -250,6 +252,7 @@ static void finish(struct fixture *f, unsigned expected_acks, void *opaque)
 	REQUIRE(iip_tcp_abort(&f->s, &f->c, opaque) == IIP_TCP_ABORT_RESET_QUEUED);
 	run(f, NULL, 0, opaque);
 	REQUIRE(closed == 1 && acked == expected_acks);
+	REQUIRE(!(closed_flags & __IIP_TCP_CONN_FLAGS_TIMED_OUT));
 	REQUIRE(!f->s.tcp.conns[0] && !f->s.tcp.closed_conns[0]);
 	REQUIRE(f->s.pool.conn[0] == &f->c && f->s.pool.p_cnt == 64);
 	REQUIRE(rte_mempool_avail_count(pktmbuf_pool[0]) == f->available);
@@ -630,6 +633,25 @@ static void persist_case(uint32_t iss, unsigned refused, void *opaque)
 	finish(&f, 1, opaque);
 }
 
+static void give_up_case(uint32_t iss, void *opaque)
+{
+	struct fixture f;
+	start(&f, iss, 65535, 1, 1, opaque);
+	send_data(&f, opaque);
+	send_data(&f, opaque);
+	run(&f, NULL, 0, opaque);
+	for (unsigned i = 1; i <= IIP_CONF_TCP_RETRANS_CNT; i++) {
+		expire(&f, opaque);
+		REQUIRE(tx_data == 2 + i && !closed);
+	}
+	/* The peer never answered: the closed callback must be able to tell. */
+	expire(&f, opaque);
+	REQUIRE(closed == 1 && !acked && tx_data == 2 + IIP_CONF_TCP_RETRANS_CNT);
+	REQUIRE(closed_flags & __IIP_TCP_CONN_FLAGS_TIMED_OUT);
+	REQUIRE(!f.s.tcp.conns[0] && f.s.pool.conn[0] == &f.c && f.s.pool.p_cnt == 64);
+	REQUIRE(rte_mempool_avail_count(pktmbuf_pool[0]) == f.available);
+}
+
 #ifndef NATIVE_SACK_TEST
 int main(int argc, char **argv)
 {
@@ -687,6 +709,8 @@ int main(int argc, char **argv)
 	CASE("persist-accepted", persist_case(1000, 0, opaque));
 	CASE("persist-refused", persist_case(1000, 3 * IIP_CONF_TCP_RETRANS_CNT, opaque));
 	CASE("wrap-persist-refused", persist_case(UINT32_MAX - 15, 1, opaque));
+	CASE("give-up", give_up_case(1000, opaque));
+	CASE("wrap-give-up", give_up_case(UINT32_MAX - 33, opaque));
 	CASE("syn", control_case(0, 1, opaque));
 	CASE("fin", control_case(1000, 0, opaque));
 	CASE("wrap-fin", control_case(UINT32_MAX - 1, 0, opaque));

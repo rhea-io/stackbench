@@ -428,6 +428,7 @@ struct iip_tcp_conn {
 
 	uint8_t flags;
 #define __IIP_TCP_CONN_FLAGS_PEER_RX_FAILED	(1U << 5)
+#define __IIP_TCP_CONN_FLAGS_TIMED_OUT		(1U << 6) /* stackbench: closed for want of an answer, for the closed callback */
 
 	uint32_t do_ack_cnt;
 	uint32_t sent_seq_when_loss_detected;
@@ -3437,6 +3438,7 @@ received_payload:
 										conn->flags |= __IIP_TCP_CONN_FLAGS_PEER_RX_FAILED;
 									}
 								} else {
+									conn->flags |= __IIP_TCP_CONN_FLAGS_TIMED_OUT;
 									conn->state = __IIP_TCP_STATE_CLOSED;
 									__iip_dequeue_obj(s->tcp.conns_ht[(conn->peer_ip4_be + conn->local_port_be + conn->peer_port_be) % IIP_CONF_TCP_CONN_HT_SIZE], conn, 1);
 									__iip_dequeue_obj(s->tcp.conns, conn, 0);
