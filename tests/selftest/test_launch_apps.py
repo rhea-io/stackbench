@@ -74,6 +74,10 @@ class AppHost(Host):
                     self.assertEqual({name.split("/")[0] for name in written}, set(own))
 
 
+# memcached without its background threads, its hash table large enough for the load's 100,000 keys.
+NO_BACKGROUND = "hashpower=17,no_hashexpand,no_lru_crawler,no_lru_maintainer,no_slab_reassign"
+
+
 class MemcachedTest(AppHost):
     cell = dict(app="memcached", stack="linux", variant=support.store("memcached"), paths={})
 
@@ -82,7 +86,7 @@ class MemcachedTest(AppHost):
             with self.subTest(euid=euid), mock.patch.object(os, "geteuid", return_value=euid):
                 self.assertEqual(self.launch(port=11211), dict(nic="kernel", processes=[
                     dict(name="memcached", argv=[f"{self.cell['variant']}/bin/memcached", "-U", "0", "-l", "10.10.1.2",
-                                                 "-p", "11211", "-t", "1", "-m", "1024", "-c", "1280",
+                                                 "-p", "11211", "-t", "1", "-m", "1024", "-c", "1280", "-o", NO_BACKGROUND,
                                                  *(["-u", "root"] if root else [])],
                          env={}, cpus=[1], ready=dict(evalsync=True), stop="SIGTERM")]))
         self.assertEqual(list(self.dir.iterdir()), [])
@@ -91,7 +95,7 @@ class MemcachedTest(AppHost):
         # two threads are refused where the launcher would have it bind them
         self.check_every_stack(lambda threads, cpus: None if len(cpus) > 1 else [
             f"{self.cell['variant']}/bin/memcached", "-U", "0", "-l", "10.10.1.2", "-p", "2117", "-t", str(threads),
-            "-m", "1024", "-c", "1280"])
+            "-m", "1024", "-c", "1280", "-o", NO_BACKGROUND])
 
     def test_its_connections(self):
         # the input's and room to spare, up to what its listener holds

@@ -42,6 +42,11 @@ def affinities(pid):
                        if line.startswith("Cpus_allowed_list:")) for task in Path(f"/proc/{pid}/task").iterdir())
 
 
+def threads(pid):
+    """The names of the process's threads."""
+    return sorted((task / "comm").read_text().strip() for task in Path(f"/proc/{pid}/task").iterdir())
+
+
 def received(connection, size):
     data = bytearray()
     while len(data) < size:
@@ -76,9 +81,10 @@ def masstree(directory, port, owners):
 def memcached(directory, port, owners):
     gate = memcached_client.gate(HOST, port, owners, 2048, REQUEST_SECONDS)
     assert not gate["problems"], gate["problems"]
-    found = {name: gate["settings"][name] for name in ("num_threads", "maxconns", "maxbytes", "tcp_nodelay")}
-    assert found == dict(num_threads=str(owners), maxconns=str(CONNECTIONS + 1024), maxbytes=str(1 << 30),
-                         tcp_nodelay="yes"), found
+    expected = dict(num_threads=str(owners), maxconns=str(CONNECTIONS + 1024), maxbytes=str(1 << 30), tcp_nodelay="yes",
+                    hashpower_init="17", lru_crawler="no", lru_maintainer_thread="no", slab_reassign="no")
+    found = {name: gate["settings"][name] for name in expected}
+    assert found == expected, found
     # the load's key set, with no eviction
     preload = memcached_client.preload(HOST, port, 100_000, 64, REQUEST_SECONDS)
     assert not preload["problems"], preload["problems"]
@@ -150,6 +156,9 @@ def serve(program, app, cpus):
             assert set(bound) == {str(cpus[0])} if len(cpus) == 1 else all(bound.count(str(c)) == 1 for c in cpus), \
                 f"threads on CPUs {bound}, not one worker on each of {cpus}"
             requests, open_connections = gate(directory, port, len(cpus))
+            print(f"{app}'s threads: {threads(server.pid)}")
+            background = {name for name in threads(server.pid) if name.startswith("mc-")} - {"mc-worker", "mc-log"}
+            assert not background, f"memcached runs background threads: {background}"
             server.send_signal(signal.Signals[process["stop"]])
             status = server.wait(STOP_SECONDS)
             assert status == 0, f"exit status {status} on {process['stop']}: {log.read_text()}"
