@@ -326,6 +326,8 @@ private:
             // Sent again after another segment's timeout, which nr_transmits
             // doesn't count
             bool resent = false;
+            // nr_transmits when the peer last answered with a closed window
+            unsigned nr_answered = 0;
         };
         struct send {
             tcp_seq unacknowledged;
@@ -1503,6 +1505,9 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
             if (seg_ack == _snd.unacknowledged) {
                 // Not an old ACK, which RFC793 lets us ignore
                 _snd.last_ack_window = th->window << _snd.window_scale;
+                if (th->window == 0 && !_snd.data.empty()) {
+                    _snd.data.front().nr_answered = _snd.data.front().nr_transmits;
+                }
             }
             retransmit_after_timeout();
         }
@@ -2069,7 +2074,9 @@ void tcp<InetTraits>::tcb::retransmit() {
     // End fast recovery
     exit_fast_recovery();
 
-    if (unacked_seg.nr_transmits < _max_nr_retransmit) {
+    // RFC9293 3.8.6.1: a peer may keep its window closed for as long as it
+    // acknowledges the probes, so only those since its last answer count
+    if (unacked_seg.nr_transmits - unacked_seg.nr_answered < _max_nr_retransmit) {
         unacked_seg.nr_transmits++;
     } else {
         // Delete connection when max num of retransmission is reached

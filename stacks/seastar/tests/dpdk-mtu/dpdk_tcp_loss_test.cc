@@ -27,6 +27,11 @@
  *          window only 1-byte probes may go; when it opens, the rest. Once
  *          more with the end of the flight received, whose duplicate ACKs
  *          start a fast retransmit into the closed window.
+ *   closed One connection's peer closes its window, and for 10 minutes refuses
+ *          every probe and answers it. RFC 9293 3.8.6.1: the connection stays
+ *          open, and delivers the rest when the window opens.
+ *   silent The same, but then no answer arrives any more. The peer is gone: the
+ *          sixth timeout without one resets the connection.
  *
  * After the first timeout the sender must resend the lost segments in slow
  * start as ACKs arrive: everything arrives before another timeout, at least 1 s
@@ -40,7 +45,9 @@
  */
 #include <dlfcn.h>
 #include <netinet/in.h>
+#include <time.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <memory>
@@ -87,6 +94,20 @@ extern "C" int rte_eal_init(int argc, char** argv) {
     return ret;
 }
 
+// The monotonic clock is ahead of the kernel's by this, for cases that let
+// minutes pass. Timers of lowres_clock follow, TCP's among them; those of
+// steady_clock are the kernel's and don't.
+static std::atomic<time_t> seconds_ahead{0};
+
+extern "C" int clock_gettime(clockid_t id, timespec* ts) noexcept {
+    static const auto real = reinterpret_cast<int (*)(clockid_t, timespec*)>(dlsym(RTLD_NEXT, "clock_gettime"));
+    int ret = real(id, ts);
+    if (id == CLOCK_MONOTONIC) {
+        ts->tv_sec += seconds_ahead;
+    }
+    return ret;
+}
+
 // Every check prints; the run fails at its end if any failed.
 static unsigned failures = 0;
 
@@ -110,6 +131,8 @@ static struct {
     bool (*lose)(unsigned index) = nullptr;
     bool lose_acks = false;
     bool close_window = false; // the server's ACKs advertise a window of 0
+    bool refuse = false;       // the server takes no data, but answers it
+    unsigned refused = 0;
     bool few_dups = false;     // loses the server's 5th and later duplicate ACKs
     unsigned dups = 0;
     unsigned dup_windows = 0;  // so many other windows the duplicate ACKs take in turn
@@ -125,7 +148,7 @@ static struct {
     uint32_t acked = 0;    // the server's highest ACK, for one connection
     int64_t in_flight = 0; // the most bytes sent beyond it since the repair
     uint32_t end = 0;      // the end of the data sent, for one connection
-    unsigned resent = 0;   // the largest segment sent again
+    unsigned resent = 0;   // the largest segment sent again, or refused
 } wire;
 
 static int wire_filter(uint8_t* frame, uint32_t len) {
@@ -163,6 +186,15 @@ static int wire_filter(uint8_t* frame, uint32_t len) {
         return 0;
     }
     const uint32_t end = rte_be_to_cpu_32(th->sent_seq) + payload;
+    if (wire.refuse) {
+        // Data the server has had long ago: it is not acceptable either
+        th->sent_seq = rte_cpu_to_be_32(end - payload - flight_bytes);
+        th->cksum = 0;
+        th->cksum = rte_ipv4_udptcp_cksum(ip, th);
+        wire.refused++;
+        wire.resent = std::max(wire.resent, payload);
+        return 0;
+    }
     if (!wire.index) {
         wire.base = end - payload;
     }
@@ -202,9 +234,21 @@ static bool wait_until(steady::duration limit, Condition condition) {
         if (steady::now() > deadline) {
             return false;
         }
-        sleep(1ms).get();
+        sleep<lowres_clock>(1ms).get();
     }
     return true;
+}
+
+// Lets time pass until the condition holds, a second per 2 ms, and returns the
+// seconds. After this only sleeps of lowres_clock end.
+template <typename Condition>
+static int64_t pass_until(std::chrono::seconds limit, Condition condition) {
+    int64_t passed = 0;
+    for (; passed < limit.count() && !condition(); passed++) {
+        seconds_ahead++;
+        sleep<lowres_clock>(2ms).get();
+    }
+    return passed;
 }
 
 // The flight leaves at once, well before the first timeout (1 s); then the wire
@@ -443,9 +487,43 @@ int main(int argc, char** argv) {
                 expect_range("milliseconds from the open window to the last byte", took.count(), 0, 9000);
             }
 
+            if (!failures) {
+                stream* peers[] = {connect(), connect()}; // before time passes
+                for (const bool silent : {false, true}) {
+                    fmt::print("{}: the window closes, and for 10 minutes every probe is refused and answered{}\n",
+                               silent ? "silent" : "closed", silent ? ", then none" : "");
+                    auto* s = peers[silent];
+                    auto reset = s->client.wait_input_shutdown();
+                    wire = {};
+                    wire.close_window = true;
+                    s->write(mss); // its ACK, delayed by 200 ms, closes the window
+                    sleep<lowres_clock>(300ms).get();
+                    wire.refuse = true;
+                    s->write(flight_bytes);
+                    const auto passed = pass_until(600s, [&reset] { return reset.available(); });
+                    expect_range("seconds the connection stayed open", passed, 600, 600);
+                    expect_range("probes answered", wire.refused, 15, 40);
+                    expect_range("largest of them", wire.resent, 1, 1);
+                    if (silent) {
+                        // The timeouts are 60 s apart by now
+                        wire.lose_acks = true;
+                        expect_range("seconds without an answer until it was reset",
+                                     pass_until(600s, [&reset] { return reset.available(); }), 300, 362);
+                        continue;
+                    }
+                    wire = {};
+                    // The next probe or timeout finds it open.
+                    const auto received = s->received;
+                    expect_range("seconds from the open window to the next byte",
+                                 pass_until(120s, [s, received] { return s->received > received; }), 0, 62);
+                    wait_until(12s, [s] { return s->done(); });
+                    expect_range("bytes missing", s->written - s->received, 0, 0);
+                }
+            }
+
             expect_range("loopback overflows", rec.loop_full, 0, 0);
             expect_range("RX frames without mbufs", rec.rx_no_mbuf, 0, 0);
-            fmt::print("{}\n", failures ? "FAIL: loss recovery" : "PASS: lost flights are resent in slow start after one timeout, and only probes go into a closed window");
+            fmt::print("{}\n", failures ? "FAIL: loss recovery" : "PASS: lost flights are resent in slow start after one timeout, only probes go into a closed window, and answers to them keep the connection open");
             std::fflush(stdout);
             std::_Exit(failures != 0);
         });
