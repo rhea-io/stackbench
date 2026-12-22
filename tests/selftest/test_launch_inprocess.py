@@ -150,10 +150,14 @@ gateway=10.10.1.3
 kern.ipc.somaxconn=4096
 """)
         self.assertEqual(list(self.dir.iterdir()), [config])
+        at_1500 = config.read_text()
+        self.launch("fstack", mtu=9000)
+        self.assertEqual(config.read_text(), at_1500.replace(
+            "[kni]\n", "mtu_enable=1\nmax_mtu=9000\nmbuf_mode=large\n[kni]\n").replace(
+            "[freebsd.sysctl]\n", "mtu=9000\n[freebsd.sysctl]\n"))
 
     def test_refusals(self):
         self.refused("fstack serves with 1 threads, not 2", "fstack", cpus=[1, 2], app=dict(threads=2))
-        self.refused("fstack's configuration names no MTU: it runs at 1500 alone, not 9000", "fstack", mtu=9000)
         self.refusals("fstack")
 
 

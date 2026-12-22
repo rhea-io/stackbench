@@ -315,10 +315,7 @@ MTCP_PER_CONNECTION = 2
 # Seastar's memory in the guest (--memory); any other Server names its own.
 # Native profile: 1-2 owners at MTU 1500 in the 8 GiB HUGEPAGES; BUF32 ran Rhea's render (9G).
 SEASTAR_MEMORY = "1G"
-# The stacks whose native configuration here names no MTU: they run at their own default, MTU, and render() refuses
-# another. linux and gvisor take their interface's.
-MTU_UNNAMED = ("fstack",)
-# The largest MTU any DPDK stack runs at here, jumbo frames': the most iip (stacks/iip/main.c IIP_DPDK_MTU_MAX) and IX
+# The largest MTU any DPDK stack runs at here (linux and gvisor take their interface's), jumbo frames': the most iip (stacks/iip/main.c IIP_DPDK_MTU_MAX) and IX
 # (inc/lwip/lwip/pbuf.h PBUF_MAX_MTU) take, and what mTCP's port is set to hold (dpdk_module.c port_conf). MTU is the
 # least: iip takes no smaller one, and no link here has one.
 MTU_MAX = 9000
@@ -810,8 +807,6 @@ def render(stack, server, out, paths, port, requirements=(), diagnostic=None):
             f"owners, not on {workers} application CPUs")
     require(len(server.daemon) == helper_count(stack, workers), f"{stack}'s daemon needs {helper_count(stack, workers)} "
             f"CPUs of its own beside {workers} owners, not {list(server.daemon)}")
-    require(server.mtu == MTU or stack not in MTU_UNNAMED,
-            f"{stack}'s configuration names no MTU: it runs at {MTU} alone, not {server.mtu}")
     require(stack not in DPDK or MTU <= server.mtu <= MTU_MAX,
             f"{stack} runs at an MTU of {MTU} to {MTU_MAX} here, not {server.mtu}")
     out = Path(out)
@@ -903,19 +898,23 @@ stat_print = {MTCP_PORT}
                        "--memory", server.memory or SEASTAR_MEMORY, "--hugepages", "/dev/hugepages",
                        "--mtu", str(server.mtu), *([] if server.guest else ["--dpdk-allow", server.pci])]
     elif stack == "fstack":
+        # MTU is F-Stack's own (lib/ff_config.h FF_MTU_DEFAULT); another needs mtu_enable, and mbufs that hold a whole
+        # frame of max_mtu: chained 2 KiB ones (scatter) leave mlx5's ring of 512 room for 64 frames of 9000
+        jumbo = ("", "") if server.mtu == MTU else (f"mtu_enable=1\nmax_mtu={server.mtu}\nmbuf_mode=large\n",
+                                                    f"mtu={server.mtu}\n")
         config = write("fstack.ini", f'''[dpdk]
 lcore_mask={1 << target[0]:x}
 port_list=0
 idle_sleep=0
 allow={server.pci}
-[kni]
+{jumbo[0]}[kni]
 enable=0
 [port0]
 addr={server.address}
 netmask={server.network.netmask}
 broadcast={server.network.broadcast_address}
 gateway={server.peer}
-[freebsd.sysctl]
+{jumbo[1]}[freebsd.sysctl]
 kern.ipc.somaxconn={SOMAXCONN}
 ''')
         native.args = ["--conf=" + config, "--proc-id=0", "--proc-type=primary"]

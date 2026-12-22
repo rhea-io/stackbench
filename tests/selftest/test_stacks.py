@@ -2082,10 +2082,10 @@ class RenderTest(unittest.TestCase):
         self.assertTrue(self.render("vpp")[1]["startup.conf"].endswith("\nethernet { default-mtu 1500 }\n"))
         self.assertEqual(stacks.CALADAN_MTU, stacks.MTU)
         self.assertNotIn("host_mtu", self.render("caladan")[1]["runtime.config"])
-        for stack in native.MTU_UNNAMED:
-            with self.subTest(stack=stack), self.assertRaisesRegex(stacks.StackError, "names no MTU: it runs at 1500 "
-                                                                   "alone, not 9000"):
-                self.render(stack, mtu=9000)
+        ini = self.render("fstack", mtu=9000)[1]["fstack.ini"]
+        self.assertIn("allow=0000:03:00.1\nmtu_enable=1\nmax_mtu=9000\nmbuf_mode=large\n[kni]\n", ini)
+        self.assertIn("gateway=10.10.1.131\nmtu=9000\n[freebsd.sysctl]\n", ini)
+        self.assertNotIn("mtu", self.render("fstack")[1]["fstack.ini"])
         for stack in stacks.DPDK:
             for mtu in (1499, 9001):
                 with self.subTest(stack=stack, mtu=mtu), self.assertRaisesRegex(stacks.StackError, f"not {mtu}$"):
