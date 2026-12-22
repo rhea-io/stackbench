@@ -187,6 +187,7 @@ class ConfigureTest(unittest.TestCase):
         self.assertEqual(seastar.args[seastar.args.index("--smp") + 1], "2")
         self.assertEqual(seastar.args[seastar.args.index("--cpuset") + 1], "0,1")
         self.assertEqual(seastar.args[seastar.args.index("--mtu") + 1], "1500")
+        self.assertEqual(seastar.args[seastar.args.index("--lro") + 1], "off")
         gvisor = self.configure("gvisor", 2)
         self.assertEqual(gvisor.env, dict(GOMAXPROCS="2", GVISOR_INTERFACE="enp0s3", GVISOR_ADDRESS="198.18.0.1/24",
                                           GVISOR_GATEWAY="198.18.0.2"))

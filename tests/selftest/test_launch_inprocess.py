@@ -280,7 +280,7 @@ class SeastarTest(Eal):
         self.pmd.touch()
 
     def args(self, mtu="1500", memory="4096M"):
-        return ["--reactor-backend", "epoll", "--network-stack", "native", "--dpdk-pmd", "--dhcp", "0",
+        return ["--reactor-backend", "epoll", "--network-stack", "native", "--dpdk-pmd", "--lro", "off", "--dhcp", "0",
                 "--host-ipv4-addr", "10.10.1.2", "--gw-ipv4-addr", "10.10.1.3", "--netmask-ipv4-addr", "255.255.255.0",
                 "--smp", "1", "--cpuset", "1", "--memory", memory, "--hugepages", "/dev/hugepages", "--mtu", mtu,
                 "--dpdk-allow", PCI]

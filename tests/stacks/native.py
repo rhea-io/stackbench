@@ -959,8 +959,10 @@ stat_print = {MTCP_PORT}
         # that search: without the preload Seastar exits on mlx5.
         native.env["LD_PRELOAD"] = str(pmd)
         # The reactor backend is always named: without it Seastar takes the first one the host allows and says nothing
-        # (reactor_backend.cc reactor_backend_selector::available()).
-        native.args = ["--reactor-backend", "epoll", "--network-stack", "native", "--dpdk-pmd", "--dhcp", "0",
+        # (reactor_backend.cc reactor_backend_selector::available()). LRO is on by default: the card would merge
+        # segments before its ring of 1,024 packets.
+        native.args = ["--reactor-backend", "epoll", "--network-stack", "native", "--dpdk-pmd", "--lro", "off",
+                       "--dhcp", "0",
                        "--host-ipv4-addr", server.address, "--gw-ipv4-addr", server.peer,
                        "--netmask-ipv4-addr", str(server.network.netmask), "--smp", str(workers), "--cpuset", cpus,
                        "--memory", server.memory or SEASTAR_MEMORY, "--hugepages", "/dev/hugepages",
