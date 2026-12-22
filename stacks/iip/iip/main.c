@@ -70,6 +70,12 @@
  * not take: at or below it the segment is dropped, as if lost, and counted in
  * pool.ooo_reserve_drops, so a large window's out-of-order queue cannot take
  * the PBs TX recovery and control packets need */
+/* stackbench: no default. An embedder that takes data it hands to iip only
+ * later may define IIP_CONF_TCP_HOLD_FIN(conn) as an expression saying whether
+ * it still has some for conn, whose peer sent a FIN. iip then acknowledges the
+ * FIN and stays in CLOSE_WAIT instead of ending its own side at once, so that
+ * the data can follow: iip_tcp_send() and iip_tcp_close() work there, and the
+ * embedder owes the close */
 
 /* functions implemented by app and io subsystems */
 
@@ -826,7 +832,11 @@ again:
 static uint16_t iip_tcp_send(void *_mem, void *_handle, void *pkt, uint16_t tcp_flags, void *opaque)
 {
 	struct iip_tcp_conn *conn = (struct iip_tcp_conn *) _handle;
-	if (conn->state != __IIP_TCP_STATE_ESTABLISHED)
+	if (conn->state != __IIP_TCP_STATE_ESTABLISHED
+#ifdef IIP_CONF_TCP_HOLD_FIN
+			&& conn->state != __IIP_TCP_STATE_CLOSE_WAIT
+#endif
+			)
 		return 0;
 	return __iip_tcp_push((struct workspace *) _mem, conn, pkt, 0, 1, 0, 0, tcp_flags, NULL, opaque);
 }
@@ -834,9 +844,13 @@ static uint16_t iip_tcp_send(void *_mem, void *_handle, void *pkt, uint16_t tcp_
 static uint16_t iip_tcp_close(void *_mem, void *_handle, void *opaque)
 {
 	struct iip_tcp_conn *conn = (struct iip_tcp_conn *) _handle;
-	if (conn->state == __IIP_TCP_STATE_ESTABLISHED) {
-		conn->state = __IIP_TCP_STATE_FIN_WAIT1;
-		IIP_OPS_DEBUG_PRINTF("%p: TCP_STATE_FIN_WAIT1\n", (void *) conn);
+	if (conn->state == __IIP_TCP_STATE_ESTABLISHED
+#ifdef IIP_CONF_TCP_HOLD_FIN
+			|| conn->state == __IIP_TCP_STATE_CLOSE_WAIT
+#endif
+			) {
+		conn->state = (conn->state == __IIP_TCP_STATE_ESTABLISHED ? __IIP_TCP_STATE_FIN_WAIT1 : __IIP_TCP_STATE_LAST_ACK);
+		IIP_OPS_DEBUG_PRINTF("%p: TCP_STATE_FIN_WAIT1 or TCP_STATE_LAST_ACK\n", (void *) conn);
 		{
 			uint16_t ret = __iip_tcp_push((struct workspace *) _mem, conn, NULL, 0, 1, 1, 0, 0, NULL, opaque);
 			conn->fin_ack_seq_be = conn->seq_be;
@@ -2668,7 +2682,11 @@ received_payload:
 												}
 												/* fall through */
 											case __IIP_TCP_STATE_CLOSE_WAIT:
-												if (PB_TCP_HDR_HAS_FIN(p->buf)) {
+												if (PB_TCP_HDR_HAS_FIN(p->buf)
+#ifdef IIP_CONF_TCP_HOLD_FIN
+														&& !(IIP_CONF_TCP_HOLD_FIN(conn))
+#endif
+														) {
 													fin = 1;
 													conn->state = __IIP_TCP_STATE_LAST_ACK;
 													IIP_OPS_DEBUG_PRINTF("%p: TCP_STATE_CLOSE_WAIT - TCP_STATE_LAST_ACK\n", (void *) conn);
