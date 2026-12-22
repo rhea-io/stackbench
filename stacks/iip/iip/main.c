@@ -2300,8 +2300,10 @@ static uint16_t iip_run(void *_mem, uint8_t mac[], uint32_t ip4_be, void *pkt[],
 												__IIP_TCP_STATE_SYN_RECVD, opaque);
 										if (PB_TCP_HDR_HAS_ACK(p->buf))
 											_conn.seq_be = PB_TCP(p->buf)->ack_seq_be; /* stackbench: RFC 9293 3.10.7.1, a peer ignores a reset at any other sequence */
+										else
+											_conn.seq_be = 0; /* stackbench: the same, with the ack bit: in SYN-SENT a peer ignores a reset that doesn't acknowledge its SYN */
 										_conn.ack_seq_be = __iip_htonl(__iip_ntohl(PB_TCP(p->buf)->seq_be) + PB_TCP_HDR_HAS_SYN(p->buf) + PB_TCP_HDR_HAS_FIN(p->buf) + PB_TCP_PAYLOAD_LEN(p->buf) - p->tcp.dec_tail);
-										__iip_tcp_push(s, &_conn, NULL, 0, 0, 0, 1, 0, NULL, opaque);
+										__iip_tcp_push(s, &_conn, NULL, 0, !PB_TCP_HDR_HAS_ACK(p->buf), 0, 1, 0, NULL, opaque);
 										{
 											struct pb *out_p = _conn.head[1][1];
 											__iip_dequeue_obj(_conn.head[1], out_p, 0);

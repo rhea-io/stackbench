@@ -44,9 +44,11 @@ static uint8_t received[32];
  * field of the last segment sent. */
 static unsigned hold_payload, held;
 static uint16_t tx_window;
-/* Resets sent, and the last one's sequence. */
+/* Resets sent, and the last one's sequence, acknowledgment and flags. */
 static unsigned tx_rst;
-static uint32_t rst_seq;
+static uint32_t rst_seq, rst_ack;
+static uint8_t rst_flags;
+static unsigned refuse_syn; /* nobody listens */
 static unsigned closed_flags; /* flags of the connection at its closed callback */
 static uint32_t clock_ms; /* stands still unless a case moves it: no timers */
 #ifdef NATIVE_SACK_TEST
@@ -56,7 +58,7 @@ static uint32_t tx_seq[64];
 static uint8_t test_accept(void *s, void *m, void *opaque)
 {
 	(void)s; (void)m; (void)opaque;
-	return 1;
+	return !refuse_syn;
 }
 
 static void *test_accepted(void *s, void *handle, void *m, void *opaque)
@@ -113,6 +115,8 @@ static void test_flush(void *opaque)
 		if (PB_TCP_HDR_HAS_RST(buf)) {
 			tx_rst++;
 			rst_seq = ntohl(PB_TCP(buf)->seq_be);
+			rst_ack = ntohl(PB_TCP(buf)->ack_seq_be);
+			rst_flags = ntohs(PB_TCP(buf)->flags) & 0x3f;
 		}
 		if (PB_TCP_PAYLOAD_LEN(buf)) {
 			REQUIRE(PB_TCP_PAYLOAD_LEN(buf) == packet_size);
@@ -205,7 +209,7 @@ static void start(struct fixture *f, uint32_t iss, uint16_t win,
 	f->available = rte_mempool_avail_count(pktmbuf_pool[0]);
 	accepted = acked = closed = tx_data = tx_syn = tx_fin = received_bytes = 0;
 	hold_payload = held = 0;
-	clock_ms = closed_flags = tx_rst = rst_seq = 0;
+	clock_ms = closed_flags = tx_rst = rst_seq = rst_ack = rst_flags = refuse_syn = 0;
 	packet_size = 32;
 	ooo_pb_reserve = 0;
 	for (unsigned i = 0; i < 64; i++) iip_add_pb(&f->s, &f->p[i]);
@@ -678,6 +682,28 @@ static void unknown_reset_case(uint32_t iss, void *opaque)
 	REQUIRE(rte_mempool_avail_count(pktmbuf_pool[0]) == f.available);
 }
 
+static void refused_syn_case(uint32_t iss, void *opaque)
+{
+	struct fixture f;
+	start(&f, iss, 65535, 0, 1, opaque);
+	finish(&f, 0, opaque);
+	/* In SYN-SENT a peer takes a reset only if it acknowledges the SYN, and
+	 * tries again until it times out otherwise. */
+	refuse_syn = 1;
+	for (unsigned i = 1; i <= 2; i++) {
+		void *rx[] = {packet(RTE_TCP_SYN_FLAG, 0, 65535, 0, 0, 0, opaque)};
+		run(&f, rx, 1, opaque);
+		REQUIRE(tx_rst == 1 + i && tx_syn == 1);
+		REQUIRE(rst_flags == (RTE_TCP_RST_FLAG | RTE_TCP_ACK_FLAG));
+		REQUIRE(rst_seq == 0 && rst_ack == 101);
+	}
+	/* The reset for a segment with ACK is at that sequence and has none. */
+	receive(&f, iss, 65535, 0, 0, 0, opaque);
+	REQUIRE(tx_rst == 4 && rst_flags == RTE_TCP_RST_FLAG && rst_seq == iss);
+	REQUIRE(f.s.pool.p_cnt == 64 && !f.s.tcp.conns[0]);
+	REQUIRE(rte_mempool_avail_count(pktmbuf_pool[0]) == f.available);
+}
+
 #ifndef NATIVE_SACK_TEST
 int main(int argc, char **argv)
 {
@@ -739,6 +765,7 @@ int main(int argc, char **argv)
 	CASE("wrap-give-up", give_up_case(UINT32_MAX - 33, opaque));
 	CASE("unknown-reset", unknown_reset_case(1000, opaque));
 	CASE("wrap-unknown-reset", unknown_reset_case(UINT32_MAX - 15, opaque));
+	CASE("refused-syn", refused_syn_case(1000, opaque));
 	CASE("syn", control_case(0, 1, opaque));
 	CASE("fin", control_case(1000, 0, opaque));
 	CASE("wrap-fin", control_case(UINT32_MAX - 1, 0, opaque));
