@@ -32,6 +32,10 @@
  *          open, and delivers the rest when the window opens.
  *   silent The same, but then no answer arrives any more. The peer is gone: the
  *          sixth timeout without one resets the connection.
+ *   window Nothing is lost. The server's ACKs that acknowledge nothing new open a
+ *          small window that blocks the sender, then close it and open it again,
+ *          as after a read or a shrink (RFC 9293 3.10.7.4). The sender must
+ *          follow each at once, but not an ACK older than the last.
  *
  * After the first timeout the sender must resend the lost segments in slow
  * start as ACKs arrive: everything arrives before another timeout, at least 1 s
@@ -50,6 +54,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -149,7 +154,14 @@ static struct {
     int64_t in_flight = 0; // the most bytes sent beyond it since the repair
     uint32_t end = 0;      // the end of the data sent, for one connection
     unsigned resent = 0;   // the largest segment sent again, or refused
+    uint16_t window = 32768; // of the server's ACKs, scaled by 10
 } wire;
+
+// The last ACK from the server that wasn't lost, for receive_ack()
+static struct {
+    uint8_t frame[128]; // the server sends no data
+    uint32_t len = 0;
+} last_ack;
 
 static int wire_filter(uint8_t* frame, uint32_t len) {
     auto* eh = reinterpret_cast<rte_ether_hdr*>(frame);
@@ -167,7 +179,7 @@ static int wire_filter(uint8_t* frame, uint32_t len) {
         // server's reads move it.
         if (!(th->tcp_flags & RTE_TCP_SYN_FLAG)) {
             const bool moved = wire.dup_windows && ack == wire.acked;
-            const uint16_t window = moved ? 32767 - wire.dup_window++ % wire.dup_windows : 32768;
+            const uint16_t window = moved ? 32767 - wire.dup_window++ % wire.dup_windows : wire.window;
             th->rx_win = wire.close_window ? 0 : rte_cpu_to_be_16(window);
             th->cksum = 0;
             th->cksum = rte_ipv4_udptcp_cksum(ip, th);
@@ -179,6 +191,8 @@ static int wire_filter(uint8_t* frame, uint32_t len) {
         wire.few_dups = wire.few_dups && (wire.dups < 3 || ack == wire.acked);
         if (!wire.lose_acks) {
             wire.acked = ack;
+            last_ack.len = std::min<uint32_t>(len, sizeof(last_ack.frame));
+            std::memcpy(last_ack.frame, frame, last_ack.len);
         }
         return wire.lose_acks;
     }
@@ -226,6 +240,19 @@ static void lose_flight(bool (*lose)(unsigned), bool lose_acks) {
     wire.lose_acks = lose_acks;
 }
 
+// The client receives the server's last ACK once more with another window, or an
+// ACK of <older> bytes less.
+static void receive_ack(uint16_t window, uint32_t older = 0) {
+    auto* ip = reinterpret_cast<rte_ipv4_hdr*>(last_ack.frame + sizeof(rte_ether_hdr));
+    auto* th = reinterpret_cast<rte_tcp_hdr*>(reinterpret_cast<uint8_t*>(ip) + rte_ipv4_hdr_len(ip));
+    const uint32_t ack = th->recv_ack;
+    th->rx_win = rte_cpu_to_be_16(window);
+    th->recv_ack = rte_cpu_to_be_32(rte_be_to_cpu_32(ack) - older);
+    th->cksum = 0;
+    th->cksum = rte_ipv4_udptcp_cksum(ip, th);
+    fake_port_receive(last_ack.frame, last_ack.len);
+    th->recv_ack = ack;
+}
 
 template <typename Condition>
 static bool wait_until(steady::duration limit, Condition condition) {
@@ -485,6 +512,44 @@ int main(int argc, char** argv) {
                 const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(steady::now() - open);
                 expect_range("bytes missing", s->written - s->received, 0, 0);
                 expect_range("milliseconds from the open window to the last byte", took.count(), 0, 9000);
+            }
+
+            if (!failures) {
+                fmt::print("window: ACKs that acknowledge nothing new open the window, close it and open it again\n");
+                auto* s = connect();
+                wire = {};
+                wire.window = 4;
+                s->write(mss);
+                sleep(300ms).get(); // its ACK is delayed by 200 ms
+                lose_flight([] (unsigned) { return false; }, true);
+                s->write(flight_bytes);
+                sleep(50ms).get();
+                expect_range("bytes sent into a window of 4096", wire.flight, 4096, 4096);
+                receive_ack(32768);
+                sleep(50ms).get();
+                expect_range("bytes sent once it is open", wire.flight, flight_bytes, flight_bytes);
+                wire.lose_acks = false;
+                s->write(mss);
+                wait_until(5s, [s] { return s->done(); });
+                sleep(300ms).get();
+
+                lose_flight([] (unsigned) { return false; }, false);
+                wire.close_window = true;
+                receive_ack(0);
+                sleep(50ms).get();
+                s->write(flight_bytes);
+                sleep(1500ms).get();
+                expect_range("bytes sent into the closed window, probes", wire.flight, 1, 2);
+                receive_ack(32768, mss);
+                sleep(50ms).get();
+                expect_range("after an older ACK with an open one", wire.flight, 1, 2);
+                wire.close_window = false;
+                receive_ack(32768);
+                sleep(50ms).get();
+                expect_range("bytes sent once it is open", wire.flight, flight_bytes, flight_bytes);
+                wait_until(5s, [s] { return s->done(); });
+                expect_range("bytes missing", s->written - s->received, 0, 0);
+                sleep(300ms).get();
             }
 
             if (!failures) {
