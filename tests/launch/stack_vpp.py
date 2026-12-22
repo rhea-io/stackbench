@@ -37,6 +37,8 @@ def shell(script, *arguments):
 
 
 class Vpp(Stack):
+    # Its buffers and EAL's pools alone are of hugepages, fewer than the live tests' at any size of its rings
+    # (native.VPP_WORKER_BUFFERS: 40 pages a worker); the connections' fifos are of the kernel's own pages.
     def host(self, given, configured):
         # VPP configures the port with the MTU less 4 (dpdk/device/common.c: one VLAN tag in its frame overhead)
         files = port_mtu(given)

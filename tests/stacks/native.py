@@ -320,6 +320,18 @@ BUFFERED_PER_CONNECTION = 2
 # core (nicif.c adminq_init_core()), 2 MiB an application thread and 16.5 MiB for each core it talks to (appif.c), which
 # TAS_QUEUES_GIB hold.
 TAS_SHARED_GIB, TAS_QUEUES_GIB = 4, 1
+# VPP's rings for a server of a named buffer size, in descriptors of a 2 KiB buffer each: the fewest that hold 1,024
+# frames of 9,000 bytes, and the most ConnectX-4 Lx takes. A frame is received into 5 buffers, for which the mlx5 PMD
+# sets a power of two aside, 8 (DPDK 25.07 mlx5_rxq.c mlx5_rxq_new()), and sent from 5: 1,024 and 1,638 frames. VPP's
+# own 1,024 descriptors (512 without an L3 cache to read, plugins/dpdk/device/init.c dpdk_lib_init()) hold 128 and 204.
+VPP_RING_DESCRIPTORS = 8192
+# Its buffers (buffers-per-numa) for each worker's two rings, as many again for the frames between them and the threads'
+# caches; its own are 16384 for all, which one worker's rings would take whole.
+VPP_WORKER_BUFFERS = 4 * VPP_RING_DESCRIPTORS
+# The memory a listener's connections have their fifos from (vcl.conf's segment-size) beside those of a named size: its
+# default. A fifo takes its memory as it fills (svm/svm_fifo.c f_try_chunk_alloc()) but advertises its whole size, so a
+# segment that did not hold them all full would drop what the window let in.
+VPP_SEGMENT = 256 << 20
 # Seastar's memory in the guest (--memory); any other Server names its own.
 # Native profile: 1-2 owners at MTU 1500 in the 8 GiB HUGEPAGES; BUF32 ran Rhea's render (9G).
 SEASTAR_MEMORY = "1G"
@@ -1004,13 +1016,22 @@ kern.ipc.somaxconn={SOMAXCONN}
         options += [f"{name} {seconds}" for name, seconds in (timers or {}).items()]
         tcp = "" if server.guest else f"ethernet {{ default-mtu {server.mtu} }}\n"
         tcp += "tcp { " + " ".join(options) + " }\n" if options else ""
+        rings, fifos = "", ""
+        if server.buffers is not None:
+            rings = f" num-rx-desc {VPP_RING_DESCRIPTORS} num-tx-desc {VPP_RING_DESCRIPTORS}"
+            tcp += f"buffers {{ buffers-per-numa {workers * VPP_WORKER_BUFFERS} }}\n"
+            # TCP advertises the receive fifo's free part, its scale chosen for max-rx-fifo, 32 MiB unless "tcp" names
+            # another: up to 64 MiB (tcp_output.c tcp_window_compute_scale(), tcp_update_rcv_wnd()).
+            segment = VPP_SEGMENT + BUFFERED_PER_CONNECTION * server.connections * 2 * server.buffers
+            fifos = (f"  rx-fifo-size {server.buffers}\n  tx-fifo-size {server.buffers}\n"
+                     f"  segment-size {segment}\n")
         startup = write("startup.conf", f'''unix {{ nodaemon runtime-dir /run/vpp log {out}/vpp.log cli-listen {out}/cli.sock }}
 cpu {{ main-core {server.daemon[0]} corelist-workers {cpu_list(server.daemon[1:])} }}
 plugins {{ path {runtime}/lib/vpp_plugins plugin default {{ disable }} plugin dpdk_plugin.so {{ enable }} }}
-dpdk {{ dev {server.pci} {{ name native0 num-rx-queues {workers} num-tx-queues {workers} }} }}
+dpdk {{ dev {server.pci} {{ name native0 num-rx-queues {workers} num-tx-queues {workers}{rings} }} }}
 session {{ enable use-app-socket-api }}
 ''' + tcp)
-        native.env["VCL_CONFIG"] = write("vcl.conf", "vcl {\n  app-socket-api " + VPP_APP_SOCKET + "\n}\n")
+        native.env["VCL_CONFIG"] = write("vcl.conf", "vcl {\n  app-socket-api " + VPP_APP_SOCKET + "\n" + fifos + "}\n")
         native.daemon = daemon([f"{runtime}/bin/vpp", "-c", startup])
     else:
         require(stack == "linux", f"no native configuration for {stack!r}")

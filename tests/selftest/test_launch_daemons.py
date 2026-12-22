@@ -191,11 +191,11 @@ class TasTest(test_launch.Host):
 
 
 class VppTest(test_launch.Host):
-    def startup(self, main, workers, count, tail):
+    def startup(self, main, workers, count, tail, rings=""):
         return (f"unix {{ nodaemon runtime-dir /run/vpp log {self.dir}/vpp.log cli-listen {self.dir}/cli.sock }}\n"
                 f"cpu {{ main-core {main} corelist-workers {workers} }}\n"
                 "plugins { path /libs/lib/vpp_plugins plugin default { disable } plugin dpdk_plugin.so { enable } }\n"
-                f"dpdk {{ dev {PCI} {{ name native0 num-rx-queues {count} num-tx-queues {count} }} }}\n"
+                f"dpdk {{ dev {PCI} {{ name native0 num-rx-queues {count} num-tx-queues {count}{rings} }} }}\n"
                 f"session {{ enable use-app-socket-api }}\n{tail}")
 
     def test_masstree(self):
@@ -224,6 +224,20 @@ class VppTest(test_launch.Host):
         self.assertEqual((self.dir / "startup.conf").read_text(),
                          self.startup(5, "7,9", 2, "ethernet { default-mtu 9000 }\ntcp { mtu 9000 }\n"))
         self.assertEqual((found["processes"][0]["cpus"], found["processes"][-1]["cpus"]), ([5, 7, 9], [1, 2]))
+
+    def test_spdks_buffers(self):
+        rings = " num-rx-desc 8192 num-tx-desc 8192"
+        tail = "ethernet {{ default-mtu 9000 }}\ntcp {{ mtu 9000 }}\nbuffers {{ buffers-per-numa {} }}\n"
+        with mock.patch.object(self, "cell", SPDK):
+            self.launch("vpp", cpus=[1, 2, 3], **SPDK_LOAD)
+            self.assertEqual((self.dir / "startup.conf").read_text(), self.startup(2, 3, 1, tail.format(32768), rings))
+            # 16 I/O and as many admin queue pairs of 64 MiB, and VPP's own 256 MiB
+            self.assertEqual((self.dir / "vcl.conf").read_text(), (
+                "vcl {\n  app-socket-api /run/vpp/app_ns_sockets/default\n  rx-fifo-size 33554432\n"
+                "  tx-fifo-size 33554432\n  segment-size 2415919104\n}\n"))
+            self.launch("vpp", cpus=[1, 2, 3, 4, 5], app=dict(threads=2), **SPDK_LOAD)
+            self.assertEqual((self.dir / "startup.conf").read_text(),
+                             self.startup(3, "4,5", 2, tail.format(65536), rings))
 
     def test_what_it_refuses(self):
         self.refused(r"vpp needs 3 CPUs \(1 for the application's threads, 2 for its daemon\); cpus names 2", "vpp",
