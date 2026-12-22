@@ -3004,6 +3004,16 @@ mod tests {
         ) -> engine::TurnStatus {
             Engine::write_turn(&mut self.net, id, data, push_short, clock, turn)
         }
+        fn write_turn_vectored(
+            &mut self,
+            id: ConnId,
+            bufs: &[std::io::IoSlice<'_>],
+            push_short: bool,
+            clock: engine::Clock,
+            turn: &mut engine::WriteTurn,
+        ) -> engine::TurnStatus {
+            Engine::write_turn_vectored(&mut self.net, id, bufs, push_short, clock, turn)
+        }
         fn try_write_vectored(
             &mut self,
             id: ConnId,
@@ -3519,21 +3529,21 @@ mod tests {
         u32::from_be_bytes(p[ip + 4..ip + 8].try_into().unwrap())
     }
 
-    /// Carry `relay` until the client has read `bytes` from `fd`.
-    fn read_at_client(relay: &mut Relay, fd: i32, bytes: usize) {
-        let (mut read, mut buffer) = (0, vec![0u8; 65536]);
+    /// Carry `relay` until the client has read `bytes` from `fd`: them.
+    fn read_at_client(relay: &mut Relay, fd: i32, bytes: usize) -> Vec<u8> {
+        let (mut read, mut buffer) = (Vec::new(), vec![0u8; 65536]);
         for _ in 0..10_000 {
             relay.step();
             match relay.client.read(fd, &mut [&mut buffer]) {
-                Ok(n) => read += n as usize,
+                Ok(n) => read.extend_from_slice(&buffer[..n as usize]),
                 Err(libc::EAGAIN) => {}
                 Err(e) => panic!("read: {e}"),
             }
-            if read == bytes {
-                return;
+            if read.len() == bytes {
+                return read;
             }
         }
-        panic!("the client read {read} of {bytes} bytes");
+        panic!("the client read {} of {bytes} bytes", read.len());
     }
 
     #[test]
@@ -3645,8 +3655,12 @@ mod tests {
     }
 
     /// An engine whose calls' allocations are not counted: ntcp's own (its
-    /// send ring grows per write), not the shim's.
-    struct Uncounted(Box<dyn Engine>);
+    /// send ring grows per write), not the shim's. It names its calls of
+    /// `&mut self`, in order.
+    struct Uncounted(Box<dyn Engine>, Calls);
+
+    /// The methods called on an Uncounted engine.
+    type Calls = Rc<RefCell<Vec<&'static str>>>;
 
     /// Leaves the allocations uncounted while it lives.
     struct Pause;
@@ -3664,12 +3678,13 @@ mod tests {
         }
     }
 
-    /// An Engine method of Uncounted (`mut`: of `&mut self`): the
-    /// engine's, paused.
+    /// An Engine method of Uncounted (`mut`: of `&mut self`, named in its
+    /// calls): the engine's, paused.
     macro_rules! uncounted {
         (mut $name:ident($($arg:ident: $ty:ty),*) -> $out:ty) => {
             fn $name(&mut self, $($arg: $ty),*) -> $out {
                 let _pause = Pause::new();
+                self.1.borrow_mut().push(stringify!($name));
                 self.0.$name($($arg),*)
             }
         };
@@ -3694,6 +3709,9 @@ mod tests {
             turn: &mut engine::WriteTurn) -> engine::TurnStatus);
         uncounted!(mut try_write_vectored(id: ConnId, bufs: &[std::io::IoSlice<'_>])
             -> ntcp_native::Result<ntcp_native::WriteReceipt>);
+        uncounted!(mut write_turn_vectored(id: ConnId, bufs: &[std::io::IoSlice<'_>],
+            push_short: bool, clock: engine::Clock, turn: &mut engine::WriteTurn)
+            -> engine::TurnStatus);
         uncounted!(mut try_write_with(id: ConnId, data: &[u8], options: ntcp_native::WriteOptions)
             -> ntcp_native::Result<ntcp_native::WriteReceipt>);
         uncounted!(mut drain_timestamps(out: &mut [ntcp_native::TimestampEvent])
@@ -3750,7 +3768,7 @@ mod tests {
     fn readv_writev_and_epoll_wait_allocate_nothing_once_warm() {
         // The count sees the shim's allocations, not its engines'.
         assert_eq!(allocations(|| Vec::<u8>::with_capacity(1)).1, 1);
-        let uncounted = |net| Box::new(Uncounted(net)) as Box<dyn Engine>;
+        let uncounted = |net| Box::new(Uncounted(net, Calls::default())) as Box<dyn Engine>;
         let (server_near, server_far) = datagram_pair();
         let (client_near, client_far) = datagram_pair();
         let server = owner_over(SERVER, server_near, 1, ROOM, LIMITS, uncounted);
@@ -3837,6 +3855,135 @@ mod tests {
         // The call counts once, as a write of two slices.
         let shim = relay.server.shim();
         assert_eq!(shim.write_slices[2], 1);
+    }
+
+    /// A connection of `relay` from its client to its server on port
+    /// `port`, the handshake over: (client fd, the server's accepted fd).
+    fn settled(relay: &mut Relay, port: u16) -> (i32, i32) {
+        let listener = nodelay_listener(relay, port, true);
+        let connection = relay.connect(listener, port);
+        for _ in 0..20 {
+            relay.step();
+        }
+        connection
+    }
+
+    #[test]
+    fn a_reply_in_slices_that_fits_a_packet_is_one_whole_turn_write() {
+        let calls = Calls::default();
+        let named = Rc::clone(&calls);
+        let mut relay = Relay::over(ROOM, move |net| Box::new(Uncounted(net, named)));
+        let (client, accepted) = settled(&mut relay, 7310);
+        let start = next_sequence(&relay);
+        calls.borrow_mut().clear();
+        // The writes and pushes ntcp was called for since the last look.
+        let sends = || {
+            let mut sends = std::mem::take(&mut *calls.borrow_mut());
+            sends.retain(|call| call.contains("write") || *call == "push");
+            sends
+        };
+        // memcached's reply to a GET: header, value and trailer. ntcp gets
+        // it as one whole-turn write, which goes the way of a write of one
+        // buffer there, not as a queued write and a push of its own.
+        let (header, value, trailer) = ([1u8; 24], [2u8; 34], [3u8; 22]);
+        assert_eq!(
+            relay.server.write(accepted, &[&header, &value, &trailer]),
+            Ok(80)
+        );
+        assert_eq!(sends(), ["write_turn_vectored"]);
+        assert_eq!(
+            read_at_client(&mut relay, client, 80),
+            [&header[..], &value, &trailer].concat()
+        );
+        assert_eq!(pushes(&relay.from_server, start), [(80, true)]);
+        // Counted as the three slices it had.
+        assert_eq!(relay.server.shim().write_slices[3], 1);
+        // One buffer is a whole-turn write too.
+        assert_eq!(relay.server.write(accepted, &[&header]), Ok(24));
+        assert_eq!(sends(), ["write_turn"]);
+    }
+
+    #[test]
+    fn a_reply_in_slices_a_byte_over_a_packet_is_two_with_one_push() {
+        // The MTU's segment less the timestamp option.
+        const SEGMENT: usize = 1448;
+        let mut relay = Relay::new(ROOM);
+        let (client, accepted) = settled(&mut relay, 7311);
+        let reply: Vec<u8> = (0..=SEGMENT).map(|i| (i * 7 % 251) as u8).collect();
+        let cases: [(usize, &[(u32, bool)]); 2] = [
+            (SEGMENT, &[(1448, true)]),
+            (SEGMENT + 1, &[(1448, false), (1449, true)]),
+        ];
+        for (len, segments) in cases {
+            let start = next_sequence(&relay);
+            let slices = [&reply[..24], &reply[24..1400], &reply[1400..len]];
+            assert_eq!(relay.server.write(accepted, &slices), Ok(len as isize));
+            assert_eq!(read_at_client(&mut relay, client, len), reply[..len]);
+            assert_eq!(pushes(&relay.from_server, start), segments);
+        }
+    }
+
+    #[test]
+    fn a_reply_in_slices_into_a_nearly_full_send_buffer_is_taken_in_part() {
+        // A connection with the smallest send size, which the window lets
+        // the server fill, and what that takes of a write.
+        let small = |port: u16| {
+            let mut relay = Relay::new(ROOM);
+            let (client, accepted) = settled(&mut relay, port);
+            relay
+                .server
+                .set_buffer(accepted, owner::Direction::Send, Ok(1))
+                .unwrap();
+            (relay, client, accepted)
+        };
+        let (mut relay, _, accepted) = small(7312);
+        let room = relay.server.write(accepted, &[&[0u8; 65536]]).unwrap() as usize;
+        // All of it but 50 bytes, then a reply of 80.
+        let (mut relay, client, accepted) = small(7313);
+        let start = next_sequence(&relay);
+        let filled = vec![9u8; room - 50];
+        assert_eq!(
+            relay.server.write(accepted, &[&filled]),
+            Ok(filled.len() as isize)
+        );
+        let reply: Vec<u8> = (1..=80).collect();
+        let slices = [&reply[..24], &reply[24..58], &reply[58..]];
+        let taken = relay.server.write(accepted, &slices).unwrap() as usize;
+        assert!(taken > 0 && taken < reply.len(), "took {taken}");
+        // The call returns the bytes ntcp took, pushed at their end; the
+        // caller writes the rest once there is room.
+        let mut read = read_at_client(&mut relay, client, filled.len() + taken);
+        let sent = pushes(&relay.from_server, start);
+        assert_eq!(
+            sent.last(),
+            Some(&((filled.len() + taken) as u32, true)),
+            "{sent:?}"
+        );
+        for _ in 0..20 {
+            relay.step();
+        }
+        assert_eq!(
+            relay.server.write(accepted, &[&reply[taken..]]),
+            Ok((reply.len() - taken) as isize)
+        );
+        read.extend(read_at_client(&mut relay, client, reply.len() - taken));
+        assert_eq!(read, [filled, reply].concat());
+    }
+
+    #[test]
+    fn an_empty_slice_of_a_reply_changes_nothing() {
+        let mut relay = Relay::new(ROOM);
+        let (client, accepted) = settled(&mut relay, 7314);
+        let (header, value) = ([1u8; 24], [2u8; 34]);
+        let replies: [&[&[u8]]; 2] = [&[&header, &[], &value], &[&[], &header, &value, &[]]];
+        for reply in replies {
+            let start = next_sequence(&relay);
+            assert_eq!(relay.server.write(accepted, reply), Ok(58));
+            assert_eq!(read_at_client(&mut relay, client, 58), reply.concat());
+            assert_eq!(pushes(&relay.from_server, start), [(58, true)]);
+        }
+        // Each counted as the two slices it had.
+        assert_eq!(relay.server.shim().write_slices[2], 2);
     }
 
     #[test]
