@@ -891,7 +891,12 @@ stat_print = {MTCP_PORT}
         require(server.guest or server.memory, f"seastar needs its server's memory: {SEASTAR_MEMORY} is the guest's")
         pmd = Path(dpdk) / "lib/librte_net_mlx5.so"
         require(pmd.is_file(), f"Seastar's mlx5 PMD {pmd} is missing")
+        # Seastar looks up rte_pmd_mlx5_rx_mempool_register_range() with dlsym(RTLD_DEFAULT) (stacks/seastar
+        # src/net/dpdk.cc init_local_queue()), but EAL opens its PMDs RTLD_NOW alone, which keeps their symbols from
+        # that search: without the preload Seastar exits on mlx5.
         native.env["LD_PRELOAD"] = str(pmd)
+        # The reactor backend is always named: without it Seastar takes the first one the host allows and says nothing
+        # (reactor_backend.cc reactor_backend_selector::available()).
         native.args = ["--reactor-backend", "epoll", "--network-stack", "native", "--dpdk-pmd", "--dhcp", "0",
                        "--host-ipv4-addr", server.address, "--gw-ipv4-addr", server.peer,
                        "--netmask-ipv4-addr", str(server.network.netmask), "--smp", str(workers), "--cpuset", cpus,

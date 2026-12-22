@@ -1,5 +1,6 @@
 """bin/stackbench-launch (tests/launch) on the stacks that live in the application, with no daemon: what each cell
 prints and writes."""
+from pathlib import Path
 import subprocess
 import sys
 
@@ -189,6 +190,35 @@ eal_allow = {PCI}
         # its buffers' pages: 2 x 2 x 1200 + 132 + 512
         self.refused("mtcp needs 5444 free hugepages of 2048 kB; the host has 4700 ", "mtcp", connections=1200)
         self.refusals("mtcp", large=2)
+
+
+class SeastarTest(Eal):
+    def setUp(self):
+        super().setUp()
+        # the preload must exist
+        self.dpdk = str(self.tmp / "dpdk")
+        self.pmd = Path(self.dpdk) / "lib/librte_net_mlx5.so"
+        self.pmd.parent.mkdir(parents=True)
+        self.pmd.touch()
+
+    def args(self, mtu="1500", memory="4096M"):
+        return ["--reactor-backend", "epoll", "--network-stack", "native", "--dpdk-pmd", "--dhcp", "0",
+                "--host-ipv4-addr", "10.10.1.2", "--gw-ipv4-addr", "10.10.1.3", "--netmask-ipv4-addr", "255.255.255.0",
+                "--smp", "1", "--cpuset", "1", "--memory", memory, "--hugepages", "/dev/hugepages", "--mtu", mtu,
+                "--dpdk-allow", PCI]
+
+    def test_masstree(self):
+        env = dict(LD_PRELOAD=str(self.pmd))
+        self.assertEqual(self.launch("seastar"), self.expected(self.args(), env))
+        self.assertEqual(self.launch("seastar", mtu=9000, connections=16), self.expected(self.args("9000"), env))
+        # beyond 256 connections its memory grows with them
+        self.assertEqual(self.launch("seastar", connections=600), self.expected(self.args(memory="8224M"), env))
+        self.assertEqual(list(self.dir.iterdir()), [])
+
+    def test_refusals(self):
+        # 1024 + 12 x 1000 MiB, and 256 pages
+        self.refused("seastar needs 6768 free hugepages of 2048 kB; the host has 4700 ", "seastar", connections=1000)
+        self.refusals("seastar")
 
 
 class InDirectoryTest(test_launch.Host):
