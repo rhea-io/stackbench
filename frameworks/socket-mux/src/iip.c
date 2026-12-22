@@ -427,6 +427,8 @@ static void iip_ops_tcp_closed(void *handle, uint8_t local_mac[], uint32_t local
     current->tx_pbs -= s->tx_pending;
     s->tx_pending = 0;
     s->eof = true;
+    /* iip gave up on a peer that stopped answering: not an orderly end. */
+    if (((struct iip_tcp_conn *)handle)->flags & __IIP_TCP_CONN_FLAGS_TIMED_OUT) s->error = ETIMEDOUT;
     unblock(s);
     if (s->kind == CLOSING) { discard_rx(s); release(s); }
     else ready(s);

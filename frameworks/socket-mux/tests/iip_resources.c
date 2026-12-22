@@ -462,6 +462,36 @@ static void clone_failure(struct rte_mbuf *m)
     free(w);
 }
 
+/* iip closes a connection whose peer stopped answering without a FIN: the
+ * application must see an error, not the end of the stream. */
+static void timed_out_close(bool timed_out)
+{
+    struct workspace *w = calloc(1, sizeof(*w));
+    struct iip_tcp_conn conn;
+    assert(w);
+    init_conn(w, &conn, __IIP_TCP_STATE_ESTABLISHED, 12345);
+    int fd = allocate(CONNECTION);
+    assert(fd >= 0);
+    struct slot *s = &current->slots[fd];
+    s->conn = &conn;
+    s->io = current->engine.opaque[0];
+    s->tx_pending = current->tx_pbs = 2;
+    conn.state = __IIP_TCP_STATE_CLOSED;
+    if (timed_out) conn.flags |= __IIP_TCP_CONN_FLAGS_TIMED_OUT;
+    iip_ops_tcp_closed(&conn, NULL, 0, 0, NULL, 0, 0, s, current->engine.opaque);
+    assert(!s->conn && !s->tx_pending && !current->tx_pbs);
+    assert(!!(readiness(s) & EPOLLERR) == timed_out && (readiness(s) & EPOLLHUP));
+    char byte;
+    int error = -1;
+    socklen_t len = sizeof(error);
+    if (timed_out) assert(mux_recv(fd, &byte, 1, MSG_DONTWAIT) == -1 && errno == ETIMEDOUT);
+    assert(!mux_getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) && error == (timed_out ? ETIMEDOUT : 0));
+    assert(!mux_recv(fd, &byte, 1, MSG_DONTWAIT));
+    assert(mux_send(fd, "x", 1, MSG_DONTWAIT) == -1 && errno == EPIPE);
+    assert(!mux_close(fd));
+    free(w);
+}
+
 static void queued_abort(struct rte_mbuf *m, int listener_fd, bool rejected)
 {
     struct workspace *w = calloc(1, sizeof(*w));
@@ -1502,6 +1532,8 @@ int main(int argc, char **argv)
     peek_receive(m);
     rx_hold_budget(m);
     clone_failure(m);
+    timed_out_close(true);
+    timed_out_close(false);
     queued_abort(m, listener, false);
     queued_abort(m, listener, true);
     assert(!mux_close(listener));
