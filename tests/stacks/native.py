@@ -958,6 +958,12 @@ stat_print = {MTCP_PORT}
         # frame of max_mtu: chained 2 KiB ones (scatter) leave mlx5's ring of 512 room for 64 frames of 9000
         jumbo = ("", "") if server.mtu == MTU else (f"mtu_enable=1\nmax_mtu={server.mtu}\nmbuf_mode=large\n",
                                                     f"mtu={server.mtu}\n")
+        # The most a socket buffer may hold with its mbufs, which refuses an SO_RCVBUF or SO_SNDBUF above 8/9 of it
+        # (freebsd/kern/uipc_sockbuf.c sb_max_adj) and gives the window's scale (tcp_syncache.c), and what a connection
+        # whose application asks for no size is tuned up to.
+        buffers = "" if server.buffers is None else (f"kern.ipc.maxsockbuf={2 * server.buffers}\n"
+                                                     f"net.inet.tcp.recvbuf_max={server.buffers}\n"
+                                                     f"net.inet.tcp.sendbuf_max={server.buffers}\n")
         config = write("fstack.ini", f'''[dpdk]
 lcore_mask={1 << target[0]:x}
 port_list=0
@@ -972,7 +978,7 @@ broadcast={server.network.broadcast_address}
 gateway={server.peer}
 {jumbo[1]}[freebsd.sysctl]
 kern.ipc.somaxconn={SOMAXCONN}
-''')
+{buffers}''')
         native.args = ["--conf=" + config, "--proc-id=0", "--proc-type=primary"]
     elif stack == "demikernel":
         config = write("catnip.yaml", f'catnip:\n  my_ipv4_addr: "{server.address}"\ndpdk:\n  eal_init: '

@@ -196,6 +196,14 @@ kern.ipc.somaxconn=4096
             "[kni]\n", "mtu_enable=1\nmax_mtu=9000\nmbuf_mode=large\n[kni]\n").replace(
             "[freebsd.sysctl]\n", "mtu=9000\n[freebsd.sysctl]\n"))
 
+    def test_spdks_buffers(self):
+        # the sizes SPDK asks for, 32 MiB each way, are within 8/9 of maxsockbuf
+        self.spdk("fstack")
+        spdk = (self.dir / "fstack.ini").read_text()
+        self.launch("fstack", **SPDK_LOAD)
+        self.assertEqual(spdk, (self.dir / "fstack.ini").read_text() + "kern.ipc.maxsockbuf=67108864\n"
+                         "net.inet.tcp.recvbuf_max=33554432\nnet.inet.tcp.sendbuf_max=33554432\n")
+
     def test_refusals(self):
         self.refused("fstack serves with 1 threads, not 2", "fstack", cpus=[1, 2], app=dict(threads=2))
         self.refusals("fstack")
