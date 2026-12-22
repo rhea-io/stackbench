@@ -583,6 +583,81 @@
    "observation": "no runtime observation"
   },
   {
+   "setting": "patch: resend a timed-out segment beyond the peer's window",
+   "category": "S",
+   "our": {
+    "manual": "patched (63d7685f)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream iip e423db4: holds the resend back and counts it as sent, so four unsent resends close the connection"
+  },
+  {
+   "setting": "patch: a refused segment's answers keep the connection open",
+   "category": "S",
+   "our": {
+    "manual": "patched (386cca40)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream iip e423db4: clears retrans_cnt only for an ACK that moves the window or acknowledges data, so a peer that answers four resends with a closed window is given up on"
+  },
+  {
+   "setting": "patch: window probe with nothing in flight (persist timer)",
+   "category": "S",
+   "our": {
+    "manual": "patched (9668466b)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream iip e423db4: has no persist timer: only a window update resumes sending, and a lost one hangs the connection for ever"
+  },
+  {
+   "setting": "patch: a connection given up on is reported as timed out",
+   "category": "S",
+   "our": {
+    "manual": "patched (3f14b0cc)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream iip e423db4: calls the closed callback as after a FIN, so the application reads an orderly end of stream; it sends the peer no reset, and neither do we"
+  },
+  {
+   "setting": "patch: sequence of the reset for an unknown connection",
+   "category": "S",
+   "our": {
+    "manual": "patched (b22ea915)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream iip e423db4: resets at its own initial sequence, which the peer ignores"
+  },
+  {
    "setting": "patch: malformed SACK option rejected; SACK sentinel handling",
    "category": "S",
    "our": {

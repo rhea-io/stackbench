@@ -825,6 +825,83 @@
    ],
    "text": "34234a70: deliver in-order payload with an older cumulative ACK without regressing transmit ACK state."
   },
+  "patch: resend a timed-out segment beyond the peer's window": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "63d7685f: RFC 9293 3.8.6 (SHLD-17, MUST-35): a sender should not time out over data beyond the window and must probe one that shrank to zero. An overtaken ACK that shrinks iip's view of the window kept every counted resend at home; the timed-out segment now goes regardless (native-loss rto-stale-window).",
+   "cites": [
+    {
+     "file": "stacks/iip/iip/main.c",
+     "regex": "but a timed-out segment \\(head\\[3\\]\\) goes anyway \\(RFC 9293 3\\.8\\.6\\): it was counted as resent"
+    }
+   ]
+  },
+  "patch: a refused segment's answers keep the connection open": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "386cca40: RFC 9293 3.8.6.1 (MUST-37): while the receiver answers the probes, the sender must allow the connection to stay open. A duplicate ACK for a segment beyond the window now clears the retransmission count (native-loss window-refused).",
+   "cites": [
+    {
+     "file": "stacks/iip/iip/main.c",
+     "regex": "the peer refuses the segment but answers, so it is alive \\(RFC 9293 3\\.8\\.6\\.1\\)"
+    }
+   ]
+  },
+  "patch: window probe with nothing in flight (persist timer)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "9668466b: RFC 9293 3.8.6.1 (MUST-36, SHLD-29, SHLD-30): a closed window must be probed, after the retransmission timeout and then with backoff. The blocked segment itself is the probe, and a window update that covers a refused one resends it at once, as it releases a segment not yet sent (native-loss persist-accepted, persist-refused).",
+   "cites": [
+    {
+     "file": "stacks/iip/iip/main.c",
+     "regex": "and new data with nothing in flight goes after an RTO, as the window probe \\(3\\.8\\.6\\.1\\)"
+    },
+    {
+     "file": "stacks/iip/iip/main.c",
+     "regex": "the window opened over a probe the peer refused: resend it now"
+    }
+   ]
+  },
+  "patch: a connection given up on is reported as timed out": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "3f14b0cc: RFC 9293 3.10.8 and RFC 1122 4.2.3.5: the application must be told that the connection failed. The closed callback sees a timed-out flag, and socket-mux (158032bb) and libevent-mux (36e6d30d) report ETIMEDOUT, as Linux does (native-loss give-up, iip_resources, LEM_IIP_SELFTEST).",
+   "cites": [
+    {
+     "file": "stacks/iip/iip/main.c",
+     "regex": "^#define __IIP_TCP_CONN_FLAGS_TIMED_OUT\\s+\\(1U << 6\\)"
+    },
+    {
+     "file": "frameworks/socket-mux/src/iip.c",
+     "regex": "iip gave up on a peer that stopped answering: not an orderly end\\."
+    },
+    {
+     "file": "frameworks/libevent-mux/src/iip.c",
+     "regex": "iip gave up on a peer that stopped answering: not an orderly end\\."
+    }
+   ]
+  },
+  "patch: sequence of the reset for an unknown connection": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "b22ea915: RFC 9293 3.10.7.1: the reset that answers a segment with an ACK takes its sequence from that ACK. At any other the peer doesn't accept it, so it never learned that the connection was gone (native-loss unknown-reset).",
+   "cites": [
+    {
+     "file": "stacks/iip/iip/main.c",
+     "regex": "RFC 9293 3\\.10\\.7\\.1, a peer ignores a reset at any other sequence"
+    }
+   ]
+  },
   "bytes per iip_tcp_send at MTU 1500 (TX_CHUNK)": {
    "modes": [
     "native",
