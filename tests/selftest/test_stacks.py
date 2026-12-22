@@ -2076,6 +2076,10 @@ class RenderTest(unittest.TestCase):
         # named only where it is not the stack's own
         self.assertNotIn("-m", self.render("iip")[0].args)
         self.assertNotIn("--mtu", self.render("tas")[2])
+        # an Ethernet port's own is 9000 on VPP, so that off the guest it is always named
+        self.assertTrue(self.render("vpp", mtu=9000)[1]["startup.conf"].endswith(
+            "\nethernet { default-mtu 9000 }\ntcp { mtu 9000 }\n"))
+        self.assertTrue(self.render("vpp")[1]["startup.conf"].endswith("\nethernet { default-mtu 1500 }\n"))
         self.assertEqual(stacks.CALADAN_MTU, stacks.MTU)
         self.assertNotIn("host_mtu", self.render("caladan")[1]["runtime.config"])
         for stack in native.MTU_UNNAMED:

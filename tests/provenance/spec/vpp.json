@@ -9,7 +9,7 @@
    "category": "S",
    "our": {
     "file": "tests/stacks/native.py",
-    "absent": "^VPP_TCP_SHOWN = .*\"mtu\"",
+    "absent": "^VPP_TCP_SHOWN = .*\"mtu\"|^(?!.*\\[\\] if server\\.mtu == MTU else \\[f\"mtu \\{server\\.mtu\\}\"\\]).*(\"mtu |tcp \\{+[^\"]*\\bmtu )",
     "default": {
      "file": "stacks/vpp/src/vnet/tcp/tcp.c",
      "regex": "^  tcp_cfg\\.default_mtu = (\\d+);$"

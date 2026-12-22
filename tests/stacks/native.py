@@ -313,7 +313,7 @@ MTCP_MAX_NUM_BUFFERS = 256
 SEASTAR_MEMORY = "1G"
 # The stacks whose native configuration here names no MTU: they run at their own default, MTU, and render() refuses
 # another. linux and gvisor take their interface's.
-MTU_UNNAMED = ("fstack", "vpp")
+MTU_UNNAMED = ("fstack",)
 # The largest MTU any DPDK stack runs at here, jumbo frames': the most iip (stacks/iip/main.c IIP_DPDK_MTU_MAX) and IX
 # (inc/lwip/lwip/pbuf.h PBUF_MAX_MTU) take, and what mTCP's port is set to hold (dpdk_module.c port_conf). MTU is the
 # least: iip takes no smaller one, and no link here has one.
@@ -959,7 +959,11 @@ kern.ipc.somaxconn={SOMAXCONN}
     elif stack == "vpp":
         timers = settings.get("tcp")
         require(not timers or set(timers) <= set(VPP_TCP_SHOWN), f"VPP TCP timers are {', '.join(VPP_TCP_SHOWN)}")
-        tcp = "tcp { " + " ".join(f"{name} {seconds}" for name, seconds in timers.items()) + " }\n" if timers else ""
+        # VPP names its MTU twice: TCP's own (tcp_configuration_init()) is MTU, an Ethernet port's 9000.
+        options = [] if server.mtu == MTU else [f"mtu {server.mtu}"]
+        options += [f"{name} {seconds}" for name, seconds in (timers or {}).items()]
+        tcp = "" if server.guest else f"ethernet {{ default-mtu {server.mtu} }}\n"
+        tcp += "tcp { " + " ".join(options) + " }\n" if options else ""
         startup = write("startup.conf", f'''unix {{ nodaemon runtime-dir /run/vpp log {out}/vpp.log cli-listen {out}/cli.sock }}
 cpu {{ main-core {server.daemon[0]} corelist-workers {cpu_list(server.daemon[1:])} }}
 plugins {{ path {runtime}/lib/vpp_plugins plugin default {{ disable }} plugin dpdk_plugin.so {{ enable }} }}

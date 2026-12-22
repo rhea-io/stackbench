@@ -1,0 +1,42 @@
+"""VPP in a cell: the vpp process on CPUs of its own, the main thread's and then one worker's per application thread;
+the application is its client through VCL (vcl.conf) and the application socket in /run/vpp.
+
+The port gets its address through VPP's CLI once VPP runs, a one-shot step per command. VPP leaves an mlx5 port with
+its kernel driver: it binds a whitelisted port to UIO, but none of Mellanox's (dpdk/device/init.c
+dpdk_bind_devices_to_uio()).
+"""
+from pathlib import Path
+from signal import SIGTERM
+
+from stacks.native import VPP_APP_SOCKET, ready_commands, vpp_cli
+
+from parts import Stack, dpdk_host, port_mtu, process
+
+# VPP listens for its CLI and, its session layer enabled, for applications (native.daemon_ready()).
+LISTENS = '[ -S "$1" ] && [ -S "$2" ]'
+# vppctl exits 0 for a refused command too. The commands run here answer nothing when they are obeyed, so that any
+# answer is a refusal ("Interface in the error state", "unknown interface `native0 up'").
+OBEYED = 'answer=$("$@" 2>&1); status=$?; printf "%s\\n" "$answer"; [ "$status" -eq 0 ] && [ -z "$answer" ]'
+# Its runtime directory (native.py's startup.conf) and that of its EAL, which names itself vpp and runs --in-memory.
+LEFTOVERS = (str(Path(VPP_APP_SOCKET).parents[1]), "/var/run/dpdk/vpp")
+
+
+def shell(script, *arguments):
+    return ["/bin/sh", "-c", script, "sh", *arguments]
+
+
+class Vpp(Stack):
+    def host(self, given, configured):
+        # VPP configures the port with the MTU less 4 (dpdk/device/common.c: one VLAN tag in its frame overhead)
+        files = port_mtu(given)
+        return dpdk_host(given, LEFTOVERS) | (dict(files=files) if files else {})
+
+    def before(self, given, configured):
+        daemon = configured.daemon
+        listens = shell(LISTENS, vpp_cli(daemon)[-1], VPP_APP_SOCKET)
+        return [process("vpp", daemon.argv, {}, daemon.cpus, dict(exec=listens), SIGTERM),
+                *(process(f"vpp-cli-{number}", shell(OBEYED, *command), {}, daemon.cpus, dict(exit=0), SIGTERM)
+                  for number, command in enumerate(ready_commands(daemon), 1))]
+
+
+STACK = Vpp()

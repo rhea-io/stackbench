@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -9,6 +10,7 @@ from unittest import mock
 from selftest import test_launch
 
 import stack_caladan
+import stack_vpp
 import stacks
 
 VARIANT, PCI, RDMA = test_launch.VARIANT, test_launch.PCI, test_launch.RDMA
@@ -162,6 +164,66 @@ class TasTest(test_launch.Host):
                      cpus=[1, 2])
         self.pages(4700, 7)
         self.refused("tas needs 8 free hugepages of 1048576 kB; the host has 7", "tas", cpus=[1, 2, 3])
+
+
+class VppTest(test_launch.Host):
+    def startup(self, main, workers, count, tail):
+        return (f"unix {{ nodaemon runtime-dir /run/vpp log {self.dir}/vpp.log cli-listen {self.dir}/cli.sock }}\n"
+                f"cpu {{ main-core {main} corelist-workers {workers} }}\n"
+                "plugins { path /libs/lib/vpp_plugins plugin default { disable } plugin dpdk_plugin.so { enable } }\n"
+                f"dpdk {{ dev {PCI} {{ name native0 num-rx-queues {count} num-tx-queues {count} }} }}\n"
+                f"session {{ enable use-app-socket-api }}\n{tail}")
+
+    def test_masstree(self):
+        found = self.launch("vpp", cpus=[1, 2, 3, 4])
+        cli = ["/libs/bin/vppctl", "-s", f"{self.dir}/cli.sock"]
+        shell = ["/bin/sh", "-c"]
+        self.assertEqual(found, dict(
+            nic="shared", modules=RDMA, leftovers=["/run/vpp", "/var/run/dpdk/vpp", "/var/tmp/dpdk_net_mlx5_*"], files=MTU, processes=[
+                dict(name="vpp", argv=["/libs/bin/vpp", "-c", f"{self.dir}/startup.conf"], env={}, cpus=[2, 3],
+                     ready=dict(exec=[*shell, '[ -S "$1" ] && [ -S "$2" ]', "sh", cli[-1],
+                                      "/run/vpp/app_ns_sockets/default"]), stop="SIGTERM"),
+                dict(name="vpp-cli-1", argv=[*shell, stack_vpp.OBEYED, "sh", *cli, "set", "interface", "state", "native0",
+                                             "up"], env={}, cpus=[2, 3], ready=dict(exit=0), stop="SIGTERM"),
+                dict(name="vpp-cli-2", argv=[*shell, stack_vpp.OBEYED, "sh", *cli, "set", "interface", "ip", "address",
+                                             "native0", "10.10.1.2/24"],
+                     env={}, cpus=[2, 3], ready=dict(exit=0), stop="SIGTERM"),
+                dict(name="mtd", argv=MTD, env=dict(VCL_CONFIG=f"{self.dir}/vcl.conf"), cpus=[1],
+                     ready=dict(evalsync=True), stop="SIGINT")]))
+        self.assertEqual({path.name: path.read_text() for path in self.dir.iterdir()}, {
+            "startup.conf": self.startup(2, 3, 1, "ethernet { default-mtu 1500 }\n"),
+            "vcl.conf": "vcl {\n  app-socket-api /run/vpp/app_ns_sockets/default\n}\n"})
+
+    def test_two_threads_at_9000(self):
+        found = self.launch("vpp", cpus=[1, 2, 5, 7, 9], app=dict(threads=2), mtu=9000)
+        self.assertEqual((self.dir / "startup.conf").read_text(),
+                         self.startup(5, "7,9", 2, "ethernet { default-mtu 9000 }\ntcp { mtu 9000 }\n"))
+        self.assertEqual((found["processes"][0]["cpus"], found["processes"][-1]["cpus"]), ([5, 7, 9], [1, 2]))
+
+    def test_what_it_refuses(self):
+        self.refused(r"vpp needs 3 CPUs \(1 for the application's threads, 2 for its daemon\); cpus names 2", "vpp",
+                     cpus=[1, 2])
+        self.pages(4095, 16)
+        self.refused("vpp needs 4096 free hugepages of 2048 kB; the host has 4095", "vpp", cpus=[1, 2, 3])
+
+    def answered(self, script, answer, status=0):
+        """What <script> makes of a vppctl that answers <answer> with exit status <status>: (status, output)."""
+        vppctl = self.tmp / "vppctl"
+        (self.tmp / "answer").write_bytes(answer)
+        vppctl.write_text(f"#!/bin/sh\ncat {self.tmp}/answer\nexit {status}\n")
+        vppctl.chmod(0o755)
+        found = subprocess.run(stack_vpp.shell(script, str(vppctl), "show"), capture_output=True, text=True)
+        return found.returncode, found.stdout
+
+    def test_a_refused_cli_command_fails_its_step(self):
+        self.assertEqual(self.answered(stack_vpp.OBEYED, b"")[0], 0)
+        # as VPP 25.06 answers, with exit status 0
+        for answer in (b"set interface state: Interface in the error state\r\n",
+                       b"set interface state: unknown interface `native0 up'\r\n"):
+            with self.subTest(answer=answer):
+                status, output = self.answered(stack_vpp.OBEYED, answer)
+                self.assertEqual((status, output.strip()), (1, answer.decode().strip()))
+        self.assertEqual(self.answered(stack_vpp.OBEYED, b"", 1)[0], 1)
 
 
 if __name__ == "__main__":
