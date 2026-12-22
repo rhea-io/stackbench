@@ -19,7 +19,8 @@ MTU = {"/sys/class/net/eno1/mtu": "1500"}
 
 class CaladanHost(test_launch.Host):
     """The node with what Caladan's launcher reads of it and a make of its own."""
-    LEFTOVERS = ["/dev/ksched", "/run/iokernel.sock", "/dev/hugepages/rtemap_*", "/var/run/dpdk/rte"]
+    LEFTOVERS = ["/dev/ksched", "/run/iokernel.sock", "/dev/hugepages/rtemap_*", "/var/run/dpdk/rte",
+                 "/var/tmp/dpdk_net_mlx5_*"]
     CONFIG = ("host_addr 10.10.1.2\nhost_netmask 255.255.255.0\nhost_gateway 10.10.1.3\nruntime_kthreads 1\n"
               "runtime_guaranteed_kthreads 1\nruntime_spinning_kthreads 1\nruntime_priority lc\nlog_level 5\n")
 
@@ -134,7 +135,8 @@ class CaladanTest(CaladanHost):
 
 class TasTest(test_launch.Host):
     LEFTOVERS = ["/dev/shm/tas_info", "/dev/hugepages1G/tas_memory", "/dev/hugepages1G/tas_internal",
-                 "/dev/hugepages1G/rtemap_*", "/dev/hugepages/rtemap_*", "/var/run/dpdk/rte"]
+                 "/dev/hugepages1G/rtemap_*", "/dev/hugepages/rtemap_*", "/var/run/dpdk/rte",
+                 "/var/tmp/dpdk_net_mlx5_*"]
 
     def test_masstree(self):
         self.assertEqual(self.launch("tas", cpus=[1, 2, 3, 4]), dict(

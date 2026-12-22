@@ -73,7 +73,7 @@ class LaunchTest(Host):
     def test_masstree_on_ntcp(self):
         config = str(self.dir / "ntcp.json")
         self.assertEqual(self.launch("ntcp", cpus=[1, 2, 3]), dict(
-            nic="shared", modules=RDMA, leftovers=["/var/run/dpdk/rte"], processes=[
+            nic="shared", modules=RDMA, leftovers=["/var/run/dpdk/rte", "/var/tmp/dpdk_net_mlx5_*"], processes=[
             dict(name="mtd", argv=[f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117"],
                  env=dict(NTCP_MUX_CONFIG=config), cpus=[1], ready=dict(evalsync=True), stop="SIGINT")]))
         self.assertEqual([path.name for path in self.dir.iterdir()], ["ntcp.json"])
@@ -119,8 +119,9 @@ class LaunchTest(Host):
 
     def test_a_dpdk_stacks_leftovers(self):
         given = self.given()
-        self.assertEqual(parts.dpdk_host(given), dict(nic="shared", modules=RDMA))
-        self.assertEqual(parts.dpdk_host(given, ["/dev/hugepages/rtemap_*"])["leftovers"], ["/dev/hugepages/rtemap_*"])
+        self.assertEqual(parts.dpdk_host(given), dict(nic="shared", modules=RDMA, leftovers=["/var/tmp/dpdk_net_mlx5_*"]))
+        self.assertEqual(parts.dpdk_host(given, ["/dev/hugepages/rtemap_*"])["leftovers"],
+                         ["/dev/hugepages/rtemap_*", "/var/tmp/dpdk_net_mlx5_*"])
 
     def test_the_application_gets_the_first_cpus(self):
         process, = self.launch(cpus=[4, 2, 7, 9, 11], app=dict(threads=2), port=7000)["processes"]

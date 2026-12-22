@@ -12,7 +12,7 @@ MTD = [f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117"]
 # The port's MTU, restored after a stack that sets its own.
 MTU = {"/sys/class/net/eno1/mtu": "1500"}
 # What an EAL of the default --file-prefix leaves behind.
-LEFTOVERS = ["/dev/hugepages/rtemap_*", "/dev/hugepages1G/rtemap_*", "/var/run/dpdk/rte"]
+LEFTOVERS = ["/dev/hugepages/rtemap_*", "/dev/hugepages1G/rtemap_*", "/var/run/dpdk/rte", "/var/tmp/dpdk_net_mlx5_*"]
 
 
 def mtd(args, env):
@@ -112,7 +112,7 @@ class DemikernelTest(Eal):
     def test_masstree(self):
         config = self.dir / "catnip.yaml"
         env = dict(LIBOS="catnip", CONFIG_PATH=str(config), MTU="1500", MSS="1460")
-        leftovers = ["/dev/hugepages/cellmap_*", "/dev/hugepages1G/cellmap_*", "/var/run/dpdk/cell"]
+        leftovers = ["/dev/hugepages/cellmap_*", "/dev/hugepages1G/cellmap_*", "/var/run/dpdk/cell", "/var/tmp/dpdk_net_mlx5_*"]
         self.assertEqual(self.launch("demikernel"), self.expected([], env, leftovers))
         self.assertEqual(config.read_text(), f'''catnip:
   my_ipv4_addr: "10.10.1.2"

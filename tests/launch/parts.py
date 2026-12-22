@@ -10,6 +10,9 @@ EVALSYNC = dict(evalsync=True)
 # EAL's runtime directory as root, without a --file-prefix: every EAL makes it, also one run --in-memory
 # (lib/eal/common/eal_common_options.c eal_create_runtime_dir(), DPDK 26.03), and none removes it.
 EAL_RUNTIME = "/var/run/dpdk/rte"
+# The socket each process of DPDK's mlx5 driver binds, by its pid (drivers/net/mlx5/linux/mlx5_socket.c), and leaves
+# behind where it ends without closing the port.
+MLX5_SOCKET = "/var/tmp/dpdk_net_mlx5_*"
 
 
 def process(name, argv, env, cpus, ready, stop):
@@ -29,9 +32,9 @@ def dpdk_host(given, leftovers=()):
     """The host fields of a stack that drives the port through DPDK: on mlx5 the kernel driver stays beside it, its
     verbs' modules loaded; any other NIC of stacks.NICS is bound to vfio-pci. <leftovers>: globs outside "dir" the
     stack leaves behind."""
-    found = dict(nic="shared", modules=[[name] for name in RDMA_MODULES]) \
-        if NICS[given["nic"]["driver"]]["dpdk"] == "bifurcated" else dict(nic="vfio-pci", modules=[["vfio-pci"]])
-    return found | (dict(leftovers=list(leftovers)) if leftovers else {})
+    if NICS[given["nic"]["driver"]]["dpdk"] == "bifurcated":
+        return dict(nic="shared", modules=[[name] for name in RDMA_MODULES], leftovers=[*leftovers, MLX5_SOCKET])
+    return dict(nic="vfio-pci", modules=[["vfio-pci"]]) | (dict(leftovers=list(leftovers)) if leftovers else {})
 
 
 def port_mtu(given):
