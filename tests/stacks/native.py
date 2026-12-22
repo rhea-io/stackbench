@@ -593,9 +593,10 @@ def ntcp_eal_argv(config):
 def ix_eal_argv(config):
     """The arguments IX hands EAL for its parsed ix.cfg <config> (parse_ix_cfg()), as stacks/ix
     dp/core/dpdk.c:129-145 dpdk_init builds them (one of IX_SOURCE_FILES): its cpu list and its first
-    device, CFG.ethdev[0] (a `devices` of more than one PCI address is refused)."""
+    device, CFG.ethdev[0], with its device arguments (a `devices` of more than one PCI address is refused)."""
     devices = config["devices"]
-    require(PCI_ADDRESS.fullmatch(devices), f"ix.cfg devices {devices!r} is not one PCI address")
+    require(PCI_ADDRESS.fullmatch(devices.partition(",")[0]) and len(PCI_ADDRESS.findall(devices)) == 1,
+            f"ix.cfg devices {devices!r} is not one PCI address")
     return ["./ix", "-l", ",".join(map(str, config["cpu"])), "-a", devices, "--iova-mode=pa"]
 
 
@@ -823,11 +824,15 @@ def render(stack, server, out, paths, port, requirements=(), diagnostic=None):
                       address=f"{server.address}/{server.prefix}")
 
     if stack == "ix":
+        # The device with the NIC's arguments, as ntcp's: IX hands the string to EAL's -a as it is (dp/core/cfg.c
+        # add_dev(), dpdk.c dpdk_init()).
+        devargs = NICS[server.driver]["devargs"] if server.driver is not None else ""
+        device = f"{server.pci},{devargs}" if devargs else server.pci
         # IX reads no port from its configuration; the line names the plugin's.
         config = write("ix.cfg", f'''host_addr="{server.address}/{server.prefix}"
 gateway_addr="{server.peer}"
 port={port}
-devices="{server.pci}"
+devices="{device}"
 cpu=[{cpus}]
 batch=64
 loader_path="/lib64/ld-linux-x86-64.so.2"

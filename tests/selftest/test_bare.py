@@ -156,6 +156,15 @@ class SiteConfigurationTest(unittest.TestCase):
         with self.assertRaises(stacks.StackError):
             bare_node.check_eal(found.to_json(), SITE)
 
+    def test_ix_on_an_mlx5_site_gives_the_nics_device_arguments(self):
+        found = native.configure("ix", 1, self.out, {}, PORT, 2117, site=MLX5_SITE).to_json()
+        self.assertEqual(bare_node.check_eal(found, MLX5_SITE)["device"], f"{PCI},dv_flow_en=1")
+        config = (self.out / "ix.cfg").read_text()
+        for device in (f"{PCI},{SSH_PCI}", f"{SSH_PCI},dv_flow_en=1", PCI):
+            (self.out / "ix.cfg").write_text(config.replace(f"{PCI},dv_flow_en=1", device))
+            with self.subTest(device=device), self.assertRaises(stacks.StackError):
+                bare_node.check_eal(found, MLX5_SITE)
+
     def test_linux_starts_no_eal(self):
         found = native.configure("linux", 1, self.out, {}, PORT, 2117, site=SITE)
         self.assertIsNone(bare_node.check_eal(found.to_json(), SITE))

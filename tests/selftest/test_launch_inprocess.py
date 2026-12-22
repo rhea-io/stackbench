@@ -61,3 +61,34 @@ class IipTest(Eal):
 
     def test_refusals(self):
         self.refusals("iip")
+
+
+class IxTest(Eal):
+    CONFIG = """host_addr="10.10.1.2/24"
+gateway_addr="10.10.1.3"
+port=2117
+devices="0000:03:00.1,dv_flow_en=1"
+cpu=[1]
+batch=64
+loader_path="/lib64/ld-linux-x86-64.so.2"
+send_buffer=524288
+recv_buffer=524288
+mtu=1500
+rx_descriptor=1024
+tx_descriptor=1024
+maximum_flow=1024
+"""
+
+    def test_masstree(self):
+        config = self.dir / "ix.cfg"
+        self.assertEqual(self.launch("ix"), self.expected(["--config", str(config)], {}))
+        self.assertEqual(config.read_text(), self.CONFIG)
+        self.assertEqual(list(self.dir.iterdir()), [config])
+        self.launch("ix", mtu=9000, connections=3000, cpus=[4, 6], app=dict(threads=2))
+        self.assertEqual(config.read_text(), self.CONFIG.replace("mtu=1500", "mtu=9000").replace("[1]", "[4,6]")
+                         .replace("maximum_flow=1024", "maximum_flow=3000"))
+
+    def test_refusals(self):
+        # its listener resets beyond listen()'s backlog
+        self.refused(r"5000 connections, more than 4096 \(IX: ", "ix", connections=5000)
+        self.refusals("ix", large=2)
