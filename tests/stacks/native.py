@@ -907,6 +907,9 @@ kern.ipc.somaxconn={SOMAXCONN}
                        f'["stackbench", "-l", "{target[0]}", "-n", "4", "-a", "{server.pci}", '
                        f'"--proc-type=primary", "--huge-dir=/dev/hugepages", "--file-prefix={out.name}"]\n')
         native.env.update(LIBOS="catnip", CONFIG_PATH=config, MTU=str(server.mtu), MSS=str(server.mtu - 40))
+        if server.mtu != MTU:
+            # set at all, it is on (catnip/config.rs use_jumbo_frames()): mbufs that hold a jumbo frame
+            native.env["USE_JUMBO"] = "1"
     elif stack == "ntcp":
         # The owners share the one server address, one port queue each. The shim's status writer runs on
         # the observer CPU (stacks/ntcp/src/config.rs "housekeeping_cpus"), never an owner's: the server is

@@ -92,3 +92,23 @@ maximum_flow=1024
         # its listener resets beyond listen()'s backlog
         self.refused(r"5000 connections, more than 4096 \(IX: ", "ix", connections=5000)
         self.refusals("ix", large=2)
+
+
+class DemikernelTest(Eal):
+    def test_masstree(self):
+        config = self.dir / "catnip.yaml"
+        env = dict(LIBOS="catnip", CONFIG_PATH=str(config), MTU="1500", MSS="1460")
+        leftovers = ["/dev/hugepages/cellmap_*", "/dev/hugepages1G/cellmap_*", "/var/run/dpdk/cell"]
+        self.assertEqual(self.launch("demikernel"), self.expected([], env, leftovers))
+        self.assertEqual(config.read_text(), f'''catnip:
+  my_ipv4_addr: "10.10.1.2"
+dpdk:
+  eal_init: ["stackbench", "-l", "1", "-n", "4", "-a", "{PCI}", "--proc-type=primary", "--huge-dir=/dev/hugepages", "--file-prefix=cell"]
+''')
+        self.assertEqual(list(self.dir.iterdir()), [config])
+        self.assertEqual(self.launch("demikernel", mtu=9000), self.expected(
+            [], env | dict(MTU="9000", MSS="8960", USE_JUMBO="1"), leftovers))
+
+    def test_refusals(self):
+        self.refused("demikernel serves with 1 threads, not 2", "demikernel", cpus=[1, 2], app=dict(threads=2))
+        self.refusals("demikernel")

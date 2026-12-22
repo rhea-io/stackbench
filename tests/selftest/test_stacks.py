@@ -2067,7 +2067,8 @@ class RenderTest(unittest.TestCase):
         seastar = self.render("seastar", mtu=9000)[0].args
         self.assertEqual(seastar[seastar.index("--mtu") + 1], "9000")
         demikernel = self.render("demikernel", mtu=9000)[0].env
-        self.assertEqual((demikernel["MTU"], demikernel["MSS"]), ("9000", "8960"))
+        self.assertEqual((demikernel["MTU"], demikernel["MSS"], demikernel["USE_JUMBO"]), ("9000", "8960", "1"))
+        self.assertNotIn("USE_JUMBO", self.render("demikernel")[0].env)
         self.assertEqual(json.loads(self.render("ntcp", mtu=9000)[1]["ntcp.json"])["mtu"], 9000)
         self.assertIn("\nhost_mtu 9000\n", self.render("caladan", mtu=9000)[1]["runtime.config"])
         self.assertIn("--mtu=9000", self.render("tas", mtu=9000)[0].daemon.argv)
