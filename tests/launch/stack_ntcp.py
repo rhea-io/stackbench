@@ -1,7 +1,7 @@
 """ntcp in a cell: EAL and the owners live in the application; the shim binds each owner (ntcp.json's "cpus").
 
-EAL runs --in-memory (stacks/ntcp/src/dpdk.rs eal_args): it makes no file under /dev/hugepages and no runtime
-directory, so nothing is left outside "dir". The status file, <dir>/ntcp-status.json (native.NTCP_STATUS), has a
+EAL runs --in-memory (stacks/ntcp/src/dpdk.rs eal_args): it makes no file under /dev/hugepages, and all it leaves
+outside "dir" is its runtime directory. The status file, <dir>/ntcp-status.json (native.NTCP_STATUS), has a
 writer thread, which the shim refuses to run on an owner's CPU: it binds itself to a CPU of its own, though the
 process starts on the owners' alone. The application reports through evalsync only once every owner has returned
 from listen(), so its readiness needs no look at the status file.
@@ -9,7 +9,7 @@ from listen(), so its readiness needs no look at the status file.
 from stacks import NICS
 from stacks.native import check_eal_devices, eal_argv
 
-from parts import Stack, dpdk_host
+from parts import EAL_RUNTIME, Stack, dpdk_host
 
 
 class Ntcp(Stack):
@@ -19,7 +19,7 @@ class Ntcp(Stack):
         nic = given["nic"]
         # the live tests' guard: EAL may probe this one port, never the control NIC
         check_eal_devices(eal_argv(native.to_json()), nic["pci"], "ntcp's EAL arguments", NICS[nic["driver"]]["devargs"])
-        return dpdk_host(given)
+        return dpdk_host(given, [EAL_RUNTIME])
 
 
 STACK = Ntcp()

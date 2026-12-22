@@ -71,7 +71,8 @@ class LaunchTest(Host):
 
     def test_masstree_on_ntcp(self):
         config = str(self.dir / "ntcp.json")
-        self.assertEqual(self.launch("ntcp", cpus=[1, 2, 3]), dict(nic="shared", modules=RDMA, processes=[
+        self.assertEqual(self.launch("ntcp", cpus=[1, 2, 3]), dict(
+            nic="shared", modules=RDMA, leftovers=["/var/run/dpdk/rte"], processes=[
             dict(name="mtd", argv=[f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117"],
                  env=dict(NTCP_MUX_CONFIG=config), cpus=[1], ready=dict(evalsync=True), stop="SIGINT")]))
         self.assertEqual([path.name for path in self.dir.iterdir()], ["ntcp.json"])

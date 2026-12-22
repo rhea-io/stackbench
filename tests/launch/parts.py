@@ -5,6 +5,9 @@ from signal import Signals
 from stacks import NICS, RDMA_MODULES
 
 EVALSYNC = dict(evalsync=True)
+# EAL's runtime directory as root, without a --file-prefix: every EAL makes it, also one run --in-memory
+# (lib/eal/common/eal_common_options.c eal_create_runtime_dir(), DPDK 26.03), and none removes it.
+EAL_RUNTIME = "/var/run/dpdk/rte"
 
 
 def process(name, argv, env, cpus, ready, stop):
