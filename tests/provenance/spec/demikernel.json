@@ -18,6 +18,124 @@
    "differs_note": "later commits against the import",
    "observation": "no runtime observation",
    "upstream_note": "upstream demikernel/demikernel eff97baf (1.5 prerelease): ControlBlock::poll_recv() only takes the data; the peer hears of the space with the next segment sent for another reason, at the latest the ACK delayed by 5 ms if one is due, else in answer to its window probe"
+  },
+  {
+   "setting": "RX ring descriptors",
+   "category": "H",
+   "our": {
+    "file": "stacks/demikernel/src/rust/catnip/runtime/mod.rs",
+    "regex": "^const RX_RING_SIZE: u16 = (\\d+);$"
+   },
+   "stock": {
+    "manual": "2048"
+   },
+   "differs": true,
+   "differs_note": "later commits against the import",
+   "observation": {
+    "key": "server log 'catnip: RX ring %u descriptors, TX ring %u descriptors, body pool %u buffers, receive window %u bytes (%u << %u), send limit %s'",
+    "checked": "unchecked"
+   },
+   "upstream_note": "upstream demikernel/demikernel eff97baf (1.5 prerelease): 2048"
+  },
+  {
+   "setting": "patch: a full TX ring is retried",
+   "category": "arguable",
+   "category_note": "overload behaviour; no effect while the ring has room",
+   "our": {
+    "manual": "patched: the packet waits and is offered again, in order"
+   },
+   "stock": {
+    "manual": "the process ends by an assert"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "later commits against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream demikernel/demikernel eff97baf (1.5 prerelease): DPDKRuntime::transmit() asserts that rte_eth_tx_burst() took the packet"
+  },
+  {
+   "setting": "receive window (receive_window_size, window_scale)",
+   "category": "S",
+   "our": {
+    "manual": "SPDK under the launcher: 32768 << 10 = 32 MiB; every other server 65535 << 0"
+   },
+   "stock": {
+    "manual": "65535 << 0"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "later commits against the import",
+   "observation": {
+    "key": "server log 'catnip: RX ring %u descriptors, TX ring %u descriptors, body pool %u buffers, receive window %u bytes (%u << %u), send limit %s'",
+    "checked": "unchecked"
+   },
+   "upstream_note": "upstream demikernel/demikernel eff97baf (1.5 prerelease): 65535 << 0, no setting"
+  },
+  {
+   "setting": "send limit (send_buffer_size)",
+   "category": "S",
+   "our": {
+    "manual": "SPDK under the launcher: 33554432 bytes unsent and unacknowledged; every other server 1025 unsent segments"
+   },
+   "stock": {
+    "manual": "1025 unsent segments"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "later commits against the import",
+   "observation": {
+    "key": "server log 'catnip: RX ring %u descriptors, TX ring %u descriptors, body pool %u buffers, receive window %u bytes (%u << %u), send limit %s'",
+    "checked": "unchecked"
+   },
+   "upstream_note": "upstream demikernel/demikernel eff97baf (1.5 prerelease): 1025 unsent segments, whatever their size; unacknowledged data is limited by the peer's window alone"
+  },
+  {
+   "setting": "packet buffers for named sizes (body_pool_size)",
+   "category": "H",
+   "our": {
+    "file": "tests/stacks/native.py",
+    "regex": "^CATNIP_POOL, CATNIP_PER_SEGMENT = (\\d+), (\\d+)$"
+   },
+   "stock": {
+    "manual": "no setting"
+   },
+   "differs": true,
+   "differs_note": "SPDK under the launcher: 1503679 for 16 connections at MTU 1500, 272447 at 9000; every other server the pool's own number",
+   "observation": {
+    "key": "server log 'catnip: RX ring %u descriptors, TX ring %u descriptors, body pool %u buffers, receive window %u bytes (%u << %u), send limit %s'",
+    "checked": "unchecked"
+   },
+   "upstream_note": "upstream demikernel/demikernel eff97baf (1.5 prerelease): 8191, no setting"
+  },
+  {
+   "setting": "out-of-order data kept",
+   "category": "S",
+   "our": {
+    "manual": "with a window scale all that the window lets in; without one 16 segments"
+   },
+   "stock": {
+    "manual": "16 segments"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "later commits against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream demikernel/demikernel eff97baf (1.5 prerelease): 16 segments (MAX_OUT_OF_ORDER)"
+  },
+  {
+   "setting": "patch: the handshake's windows follow RFC 7323",
+   "category": "S",
+   "our": {
+    "manual": "patched: 32-bit shifts; the window of a SYN is not scaled; a scale is offered only in answer to one and counts as 14 at most"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "later commits against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream demikernel/demikernel eff97baf (1.5 prerelease): shifts both windows as 16-bit numbers, so that 32768 << 10 is 0; scales the window of the peer's SYN; a scale above 14 ends the process"
   }
  ]
 }
