@@ -1180,6 +1180,19 @@
     }
    ]
   },
+  "patch: our FIN waits for what the embedder still holds": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "iip answers a peer's FIN with its own at once and takes no more data. With SPDK's send buffer that would end the stream cleanly before data the application was told is taken. iip now acknowledges the FIN and stays in CLOSE_WAIT until the buffer is empty (RFC 9293 3.10.4: what was sent before a close goes first). Without data there, and so in every other application, it answers as before (iip_send_buffer).",
+   "cites": [
+    {
+     "file": "frameworks/socket-mux/src/iip.c",
+     "regex": "^#define IIP_CONF_TCP_HOLD_FIN\\(conn\\) tx_unsent\\(conn\\)$"
+    }
+   ]
+  },
   "bytes per iip_tcp_send (tx_chunk)": {
    "modes": [
     "native",
@@ -1233,6 +1246,23 @@
     {
      "file": "frameworks/socket-mux/src/iip.c",
      "regex": "Room for pipelined small writes while their buffers await native ACKs\\."
+    }
+   ]
+  },
+  "send buffer and window per connection (SPDK's launcher)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Set for equal resources: 32 MiB per SPDK connection each way. iip needs two packet buffers a segment, so a connection took 362 KiB and all together 4.6 MiB. IIP_SOCKET_BUFFERS lets it take 32 MiB: what iip admits goes the same way as before, the rest waits in heap memory and is copied once more. TX_LIMIT and the pools stay. iip's window counts a segment as 1,460 bytes, of which timestamps leave 1,448, so it ended 0.8% short of 32 MiB; under the setting it counts 23,173 segments, not 22,983. Without it, for every other application, both are as before.",
+   "cites": [
+    {
+     "file": "tests/stacks/native.py",
+     "regex": "dict\\(IIP_SOCKET_BUFFERS=str\\(server\\.buffers\\)\\)"
+    },
+    {
+     "file": "frameworks/socket-mux/src/iip.c",
+     "regex": "getenv\\(\"IIP_SOCKET_BUFFERS\"\\)"
     }
    ]
   },

@@ -1004,6 +1004,9 @@ stat_print = {MTCP_PORT}
                        "--", "-a", f"0,{server.address}", "-e", "0"]
         # MTU is iip's own (RTE_ETHER_MTU); its MSS follows it (stacks/iip/main.c iip_dpdk_parse_args())
         native.args += ([] if server.mtu == MTU else ["-m", str(server.mtu)])
+        # What a connection takes to send beyond iip's own packet buffers, and the window it holds
+        # (frameworks/socket-mux/src/iip.c mux_init()).
+        native.env.update({} if server.buffers is None else dict(IIP_SOCKET_BUFFERS=str(server.buffers)))
     elif stack == "seastar":
         dpdk = paths.get("custom_dpdk")
         require(dpdk, "seastar needs the variant's custom_dpdk in the guest")

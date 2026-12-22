@@ -924,7 +924,7 @@ class WindowsTest(unittest.TestCase):
             (path / "fstack.ini").write_text("[freebsd.sysctl]\nkern.ipc.maxsockbuf=67108864\n")
             def judge(stack, *extras):
                 launched = guest_module.launched_buffers(stack, ["nvmf_tgt_userspace", "--config", f"{path}/config.json",
-                                                                 *extras])
+                                                                 *extras], {})
                 record = guest_module.socket_buffers(REFUSED, stack, launched=launched)
                 return record["effective"], guest_module.receive_buffer_problems(record, stack)
             effective, problems = judge("mtcp", "--socket-mux-extras", f"--mtcp-config {path}/mtcp.conf")
@@ -963,6 +963,21 @@ class WindowsTest(unittest.TestCase):
                                      (sizes.get("receive_buffer", 65535), bool(sizes)))
                     self.assertEqual("catnip.yaml naming neither" in record["effective"]["by"], not sizes)
                     self.assertEqual(len(guest_module.receive_buffer_problems(record, "demikernel")), 0 if sizes else 1)
+
+    def test_iip_takes_the_request_under_its_launchers_setting_alone(self):
+        took = "utcp buffers: source port 1 owner 0 requested 33554432 SO_RCVBUF 33554504 (errno 0) SO_SNDBUF 33554432 (errno 0)\n"
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "config.json"
+            path.write_text('{"subsystems": []}')
+            launched = {bool(env): guest_module.launched_buffers("iip", ["nvmf_tgt_userspace", "--config", str(path)], env)
+                        for env in ({}, dict(IIP_SOCKET_BUFFERS="33554432"))}
+        record, problems = self.judge_buffers(took, "iip", launched=launched[True])
+        self.assertEqual((record["qpairs"], record["sizes_are"], problems), (1, guest_module.SIZES_UNCHECKED, []))
+        self.assertNotIn("effective", record)
+        # there a refusal is a problem, and without the setting it is taking the request
+        self.assertEqual(len(self.judge_buffers(REFUSED, "iip", launched=launched[True])[1]), 1)
+        self.assertEqual(self.judge_buffers(REFUSED, "iip", launched=launched[False])[1], [])
+        self.assertEqual(len(self.judge_buffers(took, "iip", launched=launched[False])[1]), 1)
 
     def test_a_refusal_is_judged_against_a_fixed_receive_buffer(self):
         judge = self.judge_buffers
@@ -1084,7 +1099,9 @@ def c_bytes(text):
 def refuses_receive_buffer(source):
     """The errno with which the socket-mux adapter `source` (its text) refuses SO_RCVBUF, None where it has the
     option: it names SO_RCVBUF, or its mux_setsockopt has no refusal of its own for every option it does not
-    name (a guard of the options it takes, or its last statement), as where it hands them to the stack."""
+    name (a guard of the options it takes, or its last statement), as where it hands them to the stack. An option an
+    adapter has only under a launcher's setting (iip's buffer_option()) is none here."""
+    source = re.sub(r"/\* Only with IIP_SOCKET_BUFFERS\..*?^}\n", "", source, flags=re.M | re.S)
     body = re.search(r"^int mux_setsockopt\([^)]*\)(?: try)?\s*(\{[^\n]*\}$|\{\n.*?^\})", source, re.M | re.S)
     assert body, "no mux_setsockopt"
     guard = re.search(r"if \((?:!\(level == |level != )[^;{}]*\)\s*(?:return fail|reject)\((E\w+)\);", body[1])

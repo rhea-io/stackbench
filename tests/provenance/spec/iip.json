@@ -697,6 +697,19 @@
    "upstream_note": "upstream iip e423db4: answers a reset for a connection it doesn't have with one of its own, so two iip engines reset each other without end"
   },
   {
+   "setting": "patch: our FIN waits for what the embedder still holds",
+   "category": "S",
+   "our": {
+    "file": "stacks/iip/iip/main.c",
+    "regex": "&& !\\((IIP_CONF_TCP_HOLD_FIN)\\(conn\\)\\)$"
+   },
+   "stock": {
+    "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/iip/main.c",
+    "absent": "HOLD_FIN"
+   },
+   "observation": "no runtime observation"
+  },
+  {
    "setting": "patch: malformed SACK option rejected; SACK sentinel handling",
    "category": "S",
    "our": {
@@ -778,6 +791,24 @@
    "differs_note": "a shim limit",
    "observation": "no runtime observation",
    "upstream_note": "upstream bench-iip a93f859: bench-iip sends directly"
+  },
+  {
+   "setting": "send buffer and window per connection (SPDK's launcher)",
+   "category": "S",
+   "our": {
+    "file": "tests/launch/app_spdk.py",
+    "regex": "^    buffers = (.+)$"
+   },
+   "stock": {
+    "none": "iip has no send buffer: its caller keeps what iip's packet buffers don't take"
+   },
+   "differs": true,
+   "differs_note": "32 MiB each way for SPDK alone; the other applications keep TX_LIMIT's segments and iip's window",
+   "chosen_or_inherited": "chosen",
+   "observation": {
+    "key": "server log 'iip: a connection holds %zu bytes to send and %u received'",
+    "checked": "unchecked"
+   }
   },
   {
    "setting": "TX admission reserve (TX_CONTROL_PBS)",

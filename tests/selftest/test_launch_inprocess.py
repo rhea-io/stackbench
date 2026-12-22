@@ -103,6 +103,11 @@ class IipTest(Eal):
         self.assertEqual(self.launch("iip", mtu=9000), self.expected([*self.ARGS, "-m", "9000"], {}))
         self.assertEqual(list(self.dir.iterdir()), [])
 
+    def test_spdks_buffers(self):
+        # each way, for every connection; no other application's launcher names them
+        for mtu in (1500, 9000):
+            self.assertEqual(self.spdk("iip", mtu=mtu)["processes"][0]["env"], dict(IIP_SOCKET_BUFFERS="33554432"))
+
     def test_refusals(self):
         self.refusals("iip")
 
