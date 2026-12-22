@@ -49,14 +49,16 @@ class GvisorTest(test_launch.Host):
         self.assertEqual(self.launch("gvisor", mtu=9000, nic=dict(interface="eno1", pci=PCI, driver="e1000")), expected)
 
     def test_spdks_buffers(self):
-        # its request alone sizes them: 32 MiB, which gVisor doubles to a window of 32 MiB
+        # receiving, its request alone sizes them: 32 MiB, which gVisor doubles to a window of 32 MiB; sending, the
+        # variable, which no other application's cell sets
         found = self.launch("gvisor", **SPDK_LOAD)
         with mock.patch.object(self, "cell", SPDK):
             spdk = self.launch("gvisor", **SPDK_LOAD)
         self.assertEqual([path.name for path in self.dir.iterdir()], ["config.json"])
         self.assertEqual({key: spdk[key] for key in found if key != "processes"},
                          {key: value for key, value in found.items() if key != "processes"})
-        self.assertEqual(spdk["processes"][0]["env"], found["processes"][0]["env"])
+        self.assertEqual(spdk["processes"][0]["env"], found["processes"][0]["env"] | dict(GVISOR_SEND_BUFFER="33554432"))
+        self.assertNotIn("GVISOR_SEND_BUFFER", found["processes"][0]["env"])
         sock, = (s for s in json.loads((self.dir / "config.json").read_text())["subsystems"] if s["subsystem"] == "sock")
         self.assertEqual(sock["config"][1:], [dict(method="sock_impl_set_options", params=dict(
             impl_name="utcp", recv_buf_size=33554432, send_buf_size=33554432))])

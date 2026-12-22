@@ -1041,6 +1041,10 @@ kern.ipc.somaxconn={SOMAXCONN}
     elif stack == "gvisor":
         native.env.update(GOMAXPROCS=str(workers), GVISOR_INTERFACE=server.interface,
                           GVISOR_ADDRESS=f"{server.address}/{server.prefix}", GVISOR_GATEWAY=server.peer)
+        if server.buffers is not None:
+            # all of it payload, which an accepted connection has from its start on; its receive buffer is what the
+            # application asks its listener for (stacks/gvisor/bridge/core.go fixedSendBuffer())
+            native.env["GVISOR_SEND_BUFFER"] = str(server.buffers)
     elif stack == "tas":
         native.daemon = daemon([f"{runtime}/bin/tas-dp", f"--ip-addr={server.address}/{server.prefix}",
                                 f"--fp-cores-max={workers}", "--fp-no-autoscale", "--fp-no-ints",
