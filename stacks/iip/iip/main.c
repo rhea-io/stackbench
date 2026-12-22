@@ -2292,7 +2292,7 @@ static uint16_t iip_run(void *_mem, uint8_t mac[], uint32_t ip4_be, void *pkt[],
 											__iip_ntohl(PB_TCP(p->buf)->seq_be), __iip_ntohl(PB_TCP(p->buf)->ack_seq_be),
 											PB_TCP_PAYLOAD_LEN(p->buf));
 									/* we send rst as a reply */
-									{
+									if (!PB_TCP_HDR_HAS_RST(p->buf)) { /* stackbench: RFC 9293 3.10.7.1, a reset is discarded */
 										struct iip_tcp_conn _conn;
 										__iip_tcp_conn_init(s, &_conn,
 												iip_ops_l2_hdr_dst_ptr(p->pkt, opaque), PB_IP4(p->buf)->dst_be, PB_TCP(p->buf)->dst_be,

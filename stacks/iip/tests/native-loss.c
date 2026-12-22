@@ -704,6 +704,21 @@ static void refused_syn_case(uint32_t iss, void *opaque)
 	REQUIRE(rte_mempool_avail_count(pktmbuf_pool[0]) == f.available);
 }
 
+static void unknown_rst_case(uint32_t iss, void *opaque)
+{
+	struct fixture f;
+	start(&f, iss, 65535, 0, 1, opaque);
+	finish(&f, 0, opaque);
+	/* A reset for a connection that is gone gets no answer: two engines
+	 * would reset each other for ever. */
+	void *rx[] = {packet(RTE_TCP_RST_FLAG | RTE_TCP_ACK_FLAG, iss + 1, 0, 0, 0, 0, opaque),
+	              packet(RTE_TCP_RST_FLAG, 0, 0, 0, 0, 0, opaque)};
+	run(&f, rx, 2, opaque);
+	REQUIRE(tx_rst == 1); /* finish()'s own */
+	REQUIRE(f.s.pool.p_cnt == 64 && !f.s.tcp.conns[0]);
+	REQUIRE(rte_mempool_avail_count(pktmbuf_pool[0]) == f.available);
+}
+
 #ifndef NATIVE_SACK_TEST
 int main(int argc, char **argv)
 {
@@ -766,6 +781,7 @@ int main(int argc, char **argv)
 	CASE("unknown-reset", unknown_reset_case(1000, opaque));
 	CASE("wrap-unknown-reset", unknown_reset_case(UINT32_MAX - 15, opaque));
 	CASE("refused-syn", refused_syn_case(1000, opaque));
+	CASE("unknown-rst", unknown_rst_case(1000, opaque));
 	CASE("syn", control_case(0, 1, opaque));
 	CASE("fin", control_case(1000, 0, opaque));
 	CASE("wrap-fin", control_case(UINT32_MAX - 1, 0, opaque));
