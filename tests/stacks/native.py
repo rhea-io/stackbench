@@ -311,9 +311,11 @@ IX_BUFFER = 524288
 # a closing one keeps its ring until its data is acknowledged (stacks/ix/sockets/sock.c), so that as many may close as
 # are opened in their place. A listener has none.
 IX_PER_CONNECTION = 2
-# mTCP's streams per core (its configuration's max_concurrency) and their send and receive buffers (max_num_buffers).
+# mTCP's streams per core (its configuration's max_concurrency), their send and receive buffers (max_num_buffers) and
+# the size of either (sndbuf, rcvbuf).
 MTCP_MAX_CONCURRENCY = 256
 MTCP_MAX_NUM_BUFFERS = 256
+MTCP_BUFFER = 1048576
 # Both for each connection a server must hold at once: the listener and the epoll instance take streams' socket slots
 # (stacks/mtcp/mtcp/api.c), and a closing connection keeps its stream and buffers until it is destroyed
 # (tcp_stream.c DestroyTCPStream()), so that as many may close as are opened in their place.
@@ -799,11 +801,15 @@ def ix_build(backend_libs, wanted):
     return found
 
 
-def mtcp_tables(connections):
-    """mTCP's max_concurrency and max_num_buffers, each per core, for a server that must hold <connections> at once:
-    all of them may reach one core."""
+def mtcp_tables(connections, buffers):
+    """mTCP's max_concurrency and max_num_buffers, each per core, and the size of a buffer, for a server that must hold
+    <connections> of <buffers> bytes in each direction (Server.buffers) at once: all of them may reach one core. It
+    takes the buffers at the start (mtcp/core.c InitializeMTCPManager())."""
     needed = MTCP_PER_CONNECTION * connections
-    return max(MTCP_MAX_CONCURRENCY, needed), max(MTCP_MAX_NUM_BUFFERS, needed)
+    if buffers is None:
+        return max(MTCP_MAX_CONCURRENCY, needed), max(MTCP_MAX_NUM_BUFFERS, needed), MTCP_BUFFER
+    needed *= BUFFERED_PER_CONNECTION
+    return max(MTCP_MAX_CONCURRENCY, needed), needed, buffers
 
 
 def tas_shared_gib(connections, buffers):
@@ -906,7 +912,7 @@ maximum_flow={maximum_flow}
             native.ix["build"] = ix_build(runtime, settings["build"])
         native.args = ["--config", config]
     elif stack == "mtcp":
-        max_concurrency, max_num_buffers = mtcp_tables(server.connections)
+        max_concurrency, max_num_buffers, buffer = mtcp_tables(server.connections, server.buffers)
         config = write("mtcp.conf", f'''io = dpdk
 num_cores = {workers}
 core_mask = {sum(1 << cpu for cpu in target):04x}
@@ -914,8 +920,8 @@ num_mem_ch = 4
 port = {MTCP_PORT}
 max_concurrency = {max_concurrency}
 max_num_buffers = {max_num_buffers}
-rcvbuf = 1048576
-sndbuf = 1048576
+rcvbuf = {buffer}
+sndbuf = {buffer}
 mtu = {server.mtu}
 rx_descriptor = 1024
 tx_descriptor = 1024

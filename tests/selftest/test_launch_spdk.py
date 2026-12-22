@@ -190,7 +190,7 @@ class SpdkOnEveryStackTest(AppHost):
 
     def test_the_hugepages_hold_the_stack_and_spdk(self):
         # The pages asked for are the live tests', in which the live target takes more: its malloc device and its pools
-        # alone, where --mem-size here bounds all of it
+        # alone, where --mem-size here bounds all of it; and on mTCP more of 1 GiB, for its buffers
         live = plugins.load("spdk").guest_config.__globals__
         iobuf = live["IOBUF"]
         most = (live["BLOCKS"] * live["BLOCK_SIZE"] >> 20) + (iobuf["small_pool_count"] * spdk_server.SMALL_KIB
@@ -207,7 +207,8 @@ class SpdkOnEveryStackTest(AppHost):
                 return
             more = importlib.import_module(f"stack_{stack}").STACK.hugepages(
                 self.given(app=dict(threads=1)) | dict(buffers=app_spdk.APP.buffers))
-            self.assertFalse(any(more.values()), more)
+            self.assertEqual({size: count for size, count in more.items() if count},
+                             {1048576: 5} if stack == "mtcp" else {})
             if stack == "seastar":
                 # it takes more than in the live tests, all of it at the start
                 taken = stack_seastar.memory(LOAD["connections"]) + 2 * stack_seastar.SPARE_PAGES

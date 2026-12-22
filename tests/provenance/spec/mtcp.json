@@ -129,7 +129,7 @@
    "category": "S",
    "our": {
     "file": "tests/stacks/native.py",
-    "regex": "^rcvbuf = (\\d+)$"
+    "regex": "^MTCP_BUFFER = (\\d+)$"
    },
    "stock": {
     "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf",
@@ -154,7 +154,7 @@
    "category": "S",
    "our": {
     "file": "tests/stacks/native.py",
-    "regex": "^sndbuf = (\\d+)$"
+    "regex": "^MTCP_BUFFER = (\\d+)$"
    },
    "stock": {
     "excerpt": "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/config/sample_mtcp.conf",

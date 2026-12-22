@@ -14,6 +14,7 @@ from parts import EalStack, written
 # 2 MiB pages. Of an owner beside its buffers: 16,384 packet buffers of 16 KiB (dpdk_module.c NB_MBUF, MBUF_SIZE), 125
 # a page. Of the process for all else: EAL's heap, the port's rings, the tables of streams.
 PACKET_PAGES, SPARE_PAGES = 132, 512
+SMALL_PAGE, LARGE_PAGE = 2 << 20, 1 << 30
 
 
 class Mtcp(EalStack):
@@ -22,11 +23,20 @@ class Mtcp(EalStack):
     sets_mtu = True
 
     def hugepages(self, given):
-        # A send and a receive buffer of 1 MiB for each of max_num_buffers, a page each: with its header a buffer is
-        # larger than half a page, and DPDK puts no object across two. 256 connections: 2 x 512 pages, 2 GiB an owner.
-        _, buffers = mtcp_tables(given["connections"])
-        pages = given["app"]["threads"] * (2 * buffers + PACKET_PAGES) + SPARE_PAGES
-        return {2048: max(0, pages - HUGEPAGES["mtcp"][2048])}
+        owners, (_, count, size) = given["app"]["threads"], mtcp_tables(given["connections"], given["buffers"])
+        if size < SMALL_PAGE:
+            # A send and a receive buffer of 1 MiB for each of max_num_buffers, a page each: with its header a buffer is
+            # larger than half a page, and DPDK puts no object across two. 256 connections: 2 x 512 pages, 2 GiB an owner.
+            pages = owners * (2 * count + PACKET_PAGES) + SPARE_PAGES
+            return {2048: max(0, pages - HUGEPAGES["mtcp"][2048])}
+        # A larger buffer must be contiguous in physical memory, which 2 MiB pages are by chance alone: DPDK then finds
+        # no room and mTCP exits. It takes a pool of 1 GiB pages where they are enough for all of it, new ones for each
+        # (lib/mempool/rte_mempool.c rte_mempool_populate_default(), lib/eal/common/malloc_heap.c try_expand_heap()),
+        # its size counted in 2 MiB steps an object. The packet buffers come first, in a page of their own that small
+        # pools share. SPDK's 16 connections: 64 send and 64 receive buffers of 34 MiB, 3 pages each, and 1.
+        pool = count * (size // SMALL_PAGE + 1) * SMALL_PAGE // LARGE_PAGE + 1
+        packets = -(-owners * PACKET_PAGES * SMALL_PAGE // LARGE_PAGE)
+        return {1048576: max(0, owners * 2 * pool + packets - HUGEPAGES["mtcp"][1048576])}
 
     def eal_argv(self, native):
         # its one use of the configuration in EAL's arguments that pick devices (io_module.c)

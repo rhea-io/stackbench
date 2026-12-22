@@ -216,6 +216,24 @@ eal_allow = {PCI}
         self.assertEqual(config.read_text(), self.CONFIG.replace("mtu = 1500", "mtu = 9000").replace("512", "256")
                          .replace("num_cores = 1\ncore_mask = 0002", "num_cores = 2\ncore_mask = 0050"))
 
+    def test_spdks_buffers(self):
+        # 64 buffers each way: 16 connections, as many admin queue pairs and as many of both closing
+        config = self.dir / "mtcp.conf"
+        wanted = (self.CONFIG.replace("mtu = 1500", "mtu = 9000").replace("max_concurrency = 512", "max_concurrency = 256")
+                  .replace("buf = 1048576", "buf = 33554432"))
+        self.spdk("mtcp")
+        self.assertEqual(config.read_text(), wanted.replace("max_num_buffers = 512", "max_num_buffers = 64"))
+        # each pool in 1 GiB pages of its own: 2 x 3 and one of packet buffers
+        config.unlink()
+        self.pages(4700, 6)
+        with self.assertRaisesRegex(StackError, "mtcp needs 7 free hugepages of 1048576 kB; the host has 6 "):
+            self.spdk("mtcp")
+        self.pages(4096, 7)
+        self.spdk("mtcp")
+        # 100 connections: 400 buffers of 34 MiB, 14 pages a pool
+        with self.assertRaisesRegex(StackError, "mtcp needs 29 free hugepages of 1048576 kB; the host has 7 "):
+            self.spdk("mtcp", connections=100)
+
     def test_refusals(self):
         # its buffers' pages: 2 x 2 x 1200 + 132 + 512
         self.refused("mtcp needs 5444 free hugepages of 2048 kB; the host has 4700 ", "mtcp", connections=1200)
