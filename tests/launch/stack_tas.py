@@ -2,12 +2,13 @@
 application reaches it through shared memory, with nothing to configure.
 
 tas-dp maps its shared memory and its state from /dev/hugepages1G, whatever the host's default page size
-(include/tas_memif.h FLEXNIC_HUGE_PREFIX): 4 GiB and 1 GiB, beside EAL's --socket-mem. It has no signal handler and so
-removes none of its files.
+(include/tas_memif.h FLEXNIC_HUGE_PREFIX): native.tas_shared_gib() and 1 GiB, beside EAL's --socket-mem. It has no
+signal handler and so removes none of its files. Its rings are 1,024 descriptors each way (config.c), a frame of any MTU
+here in one buffer of 16 KiB (fast/internal.h BUFFER_SIZE).
 """
 from signal import SIGTERM
 
-from stacks.native import TAS_INFO
+from stacks.native import TAS_INFO, TAS_SHARED_GIB, tas_shared_gib
 
 from parts import Stack, dpdk_host, port_mtu, process
 
@@ -20,6 +21,9 @@ LEFTOVERS = (TAS_INFO, "/dev/hugepages1G/tas_memory", "/dev/hugepages1G/tas_inte
 
 
 class Tas(Stack):
+    def hugepages(self, given):
+        return {1048576: tas_shared_gib(given["connections"], given["buffers"]) - TAS_SHARED_GIB}
+
     def host(self, given, configured):
         # tas-dp configures the port with 9018, whatever --mtu is (fast/network.c port_conf)
         files = port_mtu(given)

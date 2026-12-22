@@ -5,6 +5,7 @@ import json
 import re
 import sys
 import unittest
+from unittest import mock
 
 import selftest.support as support
 from selftest import test_launch
@@ -13,6 +14,7 @@ from selftest.test_launch_daemons import CaladanHost
 
 sys.path.append(str(support.TESTS / "benchmarks/spdk"))
 
+import app_masstree  # noqa: E402
 import app_spdk  # noqa: E402
 import spdk_server  # noqa: E402
 import stack_seastar  # noqa: E402
@@ -147,7 +149,8 @@ class SpdkOnEveryStackTest(AppHost):
         datapath = "directpath: qs ready rxq=1 txq=1\n"
 
         def check(stack):
-            expected, wanted = self.on(stack, test_launch.CELL, 1)
+            with mock.patch.object(app_masstree.APP, "buffers", app_spdk.APP.buffers):
+                expected, wanted = self.on(stack, test_launch.CELL, 1)
             found, written = self.on(stack, CELL, 1)
             process = expected["processes"][-1]
             at = process["argv"].index(mtd[0])
@@ -198,7 +201,8 @@ class SpdkOnEveryStackTest(AppHost):
             self.assertIn("--env-context=--no-huge --legacy-mem", argv)
             if stack not in STACK_EAL:
                 return
-            more = importlib.import_module(f"stack_{stack}").STACK.hugepages(self.given(app=dict(threads=1)))
+            more = importlib.import_module(f"stack_{stack}").STACK.hugepages(
+                self.given(app=dict(threads=1)) | dict(buffers=app_spdk.APP.buffers))
             self.assertFalse(any(more.values()), more)
             if stack == "seastar":
                 # it takes more than in the live tests, all of it at the start

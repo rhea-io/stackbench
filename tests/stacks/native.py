@@ -312,6 +312,14 @@ MTCP_MAX_NUM_BUFFERS = 256
 # (stacks/mtcp/mtcp/api.c), and a closing connection keeps its stream and buffers until it is destroyed
 # (tcp_stream.c DestroyTCPStream()), so that as many may close as are opened in their place.
 MTCP_PER_CONNECTION = 2
+# The connections that need their buffers at once for each one a server of a named size (Server.buffers) must hold: an
+# I/O queue pair of SPDK's has an admin queue pair beside it at most (benchmarks/spdk/spdk_server.py launch_config()).
+BUFFERED_PER_CONNECTION = 2
+# TAS's shared memory (tas-dp's --shm-len) in GiB, the pages it is mapped from (tas/shm.c). Every connection's two
+# buffers lie in it, allocated whole as it opens (tas/slow/tcp.c conn_alloc()), beside the queues: 12.5 MiB a fast-path
+# core (nicif.c adminq_init_core()), 2 MiB an application thread and 16.5 MiB for each core it talks to (appif.c), which
+# TAS_QUEUES_GIB hold.
+TAS_SHARED_GIB, TAS_QUEUES_GIB = 4, 1
 # Seastar's memory in the guest (--memory); any other Server names its own.
 # Native profile: 1-2 owners at MTU 1500 in the 8 GiB HUGEPAGES; BUF32 ran Rhea's render (9G).
 SEASTAR_MEMORY = "1G"
@@ -780,6 +788,15 @@ def mtcp_tables(connections):
     return max(MTCP_MAX_CONCURRENCY, needed), max(MTCP_MAX_NUM_BUFFERS, needed)
 
 
+def tas_shared_gib(connections, buffers):
+    """TAS's shared memory in GiB for a server that must hold <connections> of <buffers> bytes in each direction
+    (Server.buffers)."""
+    if buffers is None:
+        return TAS_SHARED_GIB
+    needed = BUFFERED_PER_CONNECTION * connections * 2 * buffers
+    return max(TAS_SHARED_GIB, TAS_QUEUES_GIB + -(-needed >> 30))
+
+
 def configure(stack, owners, out, paths, server_interface, port, requirements=(), diagnostic=None,
               site=None):
     """render() for a case of the live tests: <stack> with <owners> owners (a refusal case's
@@ -954,7 +971,11 @@ kern.ipc.somaxconn={SOMAXCONN}
     elif stack == "tas":
         native.daemon = daemon([f"{runtime}/bin/tas-dp", f"--ip-addr={server.address}/{server.prefix}",
                                 f"--fp-cores-max={workers}", "--fp-no-autoscale", "--fp-no-ints",
-                                "--shm-len=4294967296",
+                                f"--shm-len={tas_shared_gib(server.connections, server.buffers) << 30}",
+                                # 1 MiB each is tas-dp's own. It advertises the whole free part of the receive buffer
+                                # (fast_flows.c flow_tx_ack()), the window's scale chosen for its size (conn_alloc()).
+                                *([] if server.buffers is None else [f"--tcp-rxbuf-len={server.buffers}",
+                                                                     f"--tcp-txbuf-len={server.buffers}"]),
                                 # MTU is tas-dp's own (config_defaults())
                                 *([] if server.mtu == MTU else [f"--mtu={server.mtu}"]),
                                 "--dpdk-extra=-a", "--dpdk-extra=" + server.pci, "--dpdk-extra=--socket-mem=1024",

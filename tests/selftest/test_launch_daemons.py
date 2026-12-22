@@ -3,20 +3,27 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
+import selftest.support as support
 from selftest import test_launch
 
-import stack_caladan
-import stack_vpp
-import stacks
+sys.path.append(str(support.TESTS / "benchmarks/spdk"))
+
+import stack_caladan  # noqa: E402
+import stack_vpp  # noqa: E402
+import stacks  # noqa: E402
 
 VARIANT, PCI, RDMA = test_launch.VARIANT, test_launch.PCI, test_launch.RDMA
 MTD = [f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117"]
 # The port's MTU, which the daemon changes and the runner restores.
 MTU = {"/sys/class/net/eno1/mtu": "1500"}
+# SPDK's cell, whose 16 connections must hold 32 MiB each way.
+SPDK = dict(app="spdk", stack="linux", variant=support.store("spdk"), paths={})
+SPDK_LOAD = dict(port=4420, connections=16, mtu=9000)
 
 
 class CaladanHost(test_launch.Host):
@@ -158,6 +165,23 @@ class TasTest(test_launch.Host):
         self.assertEqual((tas["cpus"], tas["argv"][2], tas["argv"][6], tas["argv"][-2:]), (
             [5, 7, 9], "--fp-cores-max=2", "--mtu=9000", ["--dpdk-extra=5,7,9", "--dpdk-extra=--main-lcore=5"]))
         self.assertEqual(mtd["cpus"], [1, 2])
+
+    def test_spdks_buffers(self):
+        with mock.patch.object(self, "cell", SPDK):
+            found = self.launch("tas", cpus=[1, 2, 3], **SPDK_LOAD)
+            self.assertEqual(found["processes"][0], dict(
+                name="tas-dp", argv=["/libs/bin/tas-dp", "--ip-addr=10.10.1.2/24", "--fp-cores-max=1",
+                                     "--fp-no-autoscale", "--fp-no-ints", "--shm-len=4294967296",
+                                     "--tcp-rxbuf-len=33554432", "--tcp-txbuf-len=33554432", "--mtu=9000",
+                                     "--dpdk-extra=-a", f"--dpdk-extra={PCI}", "--dpdk-extra=--socket-mem=1024",
+                                     "--dpdk-extra=-l", "--dpdk-extra=2,3", "--dpdk-extra=--main-lcore=2"],
+                env={}, cpus=[2, 3], ready=dict(log="TAS ready"), stop="SIGTERM"))
+            # 64 I/O and as many admin queue pairs of 64 MiB, and the queues: 5 pages beyond the live tests' 8
+            found = self.launch("tas", cpus=[1, 2, 3], **SPDK_LOAD | dict(connections=64))
+            self.assertIn(f"--shm-len={9 << 30}", found["processes"][0]["argv"])
+            self.pages(4700, 12)
+            with self.assertRaisesRegex(stacks.StackError, "tas needs 13 free hugepages of 1048576 kB; the host has 12"):
+                self.launch("tas", cpus=[1, 2, 3], **SPDK_LOAD | dict(connections=64))
 
     def test_what_it_refuses(self):
         self.refused(r"tas needs 3 CPUs \(1 for the application's threads, 2 for its daemon\); cpus names 2", "tas",
