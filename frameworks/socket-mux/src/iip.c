@@ -162,7 +162,9 @@ static void iip_ops_util_now_ns(uint32_t t[3], void *opaque)
 {
     struct timespec ts;
     (void)opaque;
-    assert(!clock_gettime(CLOCK_REALTIME, &ts));
+    /* Never in an assert: IIP_ADAPTER_NDEBUG compiles those out, and without a
+     * clock iip's timers (RTO, TIME_WAIT) never expire. */
+    if (clock_gettime(CLOCK_REALTIME, &ts)) { perror("iip: clock_gettime"); abort(); }
     t[0] = (uint64_t)ts.tv_sec >> 32;
     t[1] = ts.tv_sec;
     t[2] = ts.tv_nsec;
