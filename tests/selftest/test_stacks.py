@@ -1875,7 +1875,7 @@ CALADAN_CONSTANTS = {
 CALADAN_SIZING = {
     "runtime/ioqueues.c": {"static size_t calculate_egress_pool_size(void)": "ca3ab61619483dec",
                            "static size_t estimate_shm_space(void)": "902457aaca3f2ab8",
-                           "int ioqueues_init(void)": "c62db3baad16a1c1"},
+                           "int ioqueues_init(void)": "8c4c2cc276205be2"},
     "runtime/net/directpath/common.c": {"static size_t directpath_rx_buf_nr(unsigned int nrqs)": "5ec36f4f1cfc49cd",
                                         "size_t directpath_rx_buf_pool_sz(unsigned int nrqs)": "f7471b187258b979",
                                         "static size_t directpath_tx_buf_nr(unsigned int ntqs)": "a35fd73a012f8b86",
