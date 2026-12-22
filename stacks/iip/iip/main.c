@@ -648,6 +648,12 @@ static void iip_arp_request(void *_mem,
 	}
 }
 
+/* stackbench: whether p, at the head of head[2], ends beyond a peer window of win (unscaled) */
+static uint8_t __iip_tcp_beyond_window(const struct iip_tcp_conn *conn, const struct pb *p, uint16_t win, void *opaque)
+{
+	return ((uint32_t) win << conn->ws) < __iip_ntohl(PB_TCP(p->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(p->buf) - conn->acked_seq;
+}
+
 /* stackbench: the receive window's free segments, 0 once the application holds
  * more than the limit: the window counts segments of the MSS, so smaller ones
  * the peer may send within the advertised bytes can pass the count */
@@ -2395,6 +2401,8 @@ static uint16_t iip_run(void *_mem, uint8_t mac[], uint32_t ip4_be, void *pkt[],
 														 */
 														/* this is dup ack */
 														s->monitor.tcp.rx_pkt_dupack++;
+														if (__iip_tcp_beyond_window(conn, conn->head[2][0], conn->peer_win, opaque))
+															conn->retrans_cnt = 0; /* stackbench: the peer refuses the segment but answers, so it is alive (RFC 9293 3.8.6.1) */
 														conn->dup_ack_received++;
 														IIP_OPS_DEBUG_PRINTF("%p Received Dup ACK (cnt %u) %u (has sack %u) (win %u sent %u)\n",
 																(void *) conn, conn->dup_ack_received, conn->acked_seq, p->tcp.opt.sack_opt_off,

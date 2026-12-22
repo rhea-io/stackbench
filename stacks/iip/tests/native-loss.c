@@ -573,6 +573,28 @@ static void rto_stale_window_case(uint32_t iss, int sack, void *opaque)
 	finish(&f, 2, opaque);
 }
 
+static void window_refused_case(uint32_t iss, unsigned refused, void *opaque)
+{
+	struct fixture f;
+	start(&f, iss, 65535, 0, 1, opaque);
+	send_data(&f, opaque);
+	run(&f, NULL, 0, opaque);
+	uint32_t ack = f.c.acked_seq, end = ntohl(f.c.seq_be);
+	REQUIRE(tx_data == 1);
+	/* The peer's window shrank under the segment: it refuses it and every
+	 * resend, but answers each. However often, an answer means a live peer. */
+	receive(&f, ack, 16, 0, 0, 0, opaque);
+	for (unsigned i = 1; i <= refused; i++) {
+		expire(&f, opaque);
+		REQUIRE(tx_data == 1 + i && !closed && f.c.state == __IIP_TCP_STATE_ESTABLISHED);
+		receive(&f, ack, 16, 0, 0, 0, opaque);
+		REQUIRE(tx_data == 1 + i && !acked);
+	}
+	receive(&f, end, 65535, 0, 0, 0, opaque);
+	REQUIRE(!f.c.head[2][0]);
+	finish(&f, 1, opaque);
+}
+
 #ifndef NATIVE_SACK_TEST
 int main(int argc, char **argv)
 {
@@ -625,6 +647,8 @@ int main(int argc, char **argv)
 	CASE("rto-stale-window", rto_stale_window_case(1000, 0, opaque));
 	CASE("rto-stale-window-sack", rto_stale_window_case(1000, 1, opaque));
 	CASE("wrap-rto-stale-window", rto_stale_window_case(UINT32_MAX - 15, 0, opaque));
+	CASE("window-refused", window_refused_case(1000, 3 * IIP_CONF_TCP_RETRANS_CNT, opaque));
+	CASE("wrap-window-refused", window_refused_case(UINT32_MAX - 15, 3 * IIP_CONF_TCP_RETRANS_CNT, opaque));
 	CASE("syn", control_case(0, 1, opaque));
 	CASE("fin", control_case(1000, 0, opaque));
 	CASE("wrap-fin", control_case(UINT32_MAX - 1, 0, opaque));
