@@ -4,6 +4,8 @@ from selftest import test_launch
 
 VARIANT, PCI, RDMA = test_launch.VARIANT, test_launch.PCI, test_launch.RDMA
 MTD = [f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117"]
+# What an EAL of the default --file-prefix leaves behind.
+LEFTOVERS = ["/dev/hugepages/rtemap_*", "/dev/hugepages1G/rtemap_*", "/var/run/dpdk/rte"]
 
 
 def mtd(args, env):
@@ -26,3 +28,36 @@ class GvisorTest(test_launch.Host):
         self.refused(r"gvisor needs 2 CPUs \(2 for the application's threads\); cpus names 1", "gvisor",
                      app=dict(threads=2))
         self.refused("gvisor serves with 1, 2 threads, not 4", "gvisor", cpus=[1, 2, 3, 4], app=dict(threads=4))
+
+
+class Eal(test_launch.Host):
+    """The host fields and the refusals of a stack whose library starts EAL in the application."""
+
+    def expected(self, args, env, leftovers=LEFTOVERS):
+        return dict(nic="shared", modules=RDMA, leftovers=leftovers, processes=[mtd(args, env)])
+
+    def refusals(self, stack, small=4096, large=0):
+        self.refused(rf"{stack} needs 1 CPUs \(1 for the application's threads\); cpus names 0", stack, cpus=[])
+        for mtu in (1499, 9001):
+            self.refused(rf"not {mtu}$", stack, mtu=mtu)
+        self.refused("no DPDK stack is known to run on a NIC of e1000 ", stack,
+                     nic=dict(interface="eno1", pci=PCI, driver="e1000"))
+        self.pages(small - 1, 16)
+        self.refused(rf"{stack} needs {small} free hugepages of 2048 kB; the host has {small - 1} ", stack)
+        if large:
+            self.pages(small, large - 1)
+            self.refused(rf"{stack} needs {large} free hugepages of 1048576 kB; the host has {large - 1} ", stack)
+        self.pages(small, large)
+        self.launch(stack)
+
+
+class IipTest(Eal):
+    ARGS = ["-l", "1", "--main-lcore", "1", "-a", PCI, "--iova-mode", "pa", "--", "-a", "0,10.10.1.2", "-e", "0"]
+
+    def test_masstree(self):
+        self.assertEqual(self.launch("iip"), self.expected(self.ARGS, {}))
+        self.assertEqual(self.launch("iip", mtu=9000), self.expected([*self.ARGS, "-m", "9000"], {}))
+        self.assertEqual(list(self.dir.iterdir()), [])
+
+    def test_refusals(self):
+        self.refusals("iip")

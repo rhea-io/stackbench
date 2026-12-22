@@ -1,8 +1,10 @@
 """The parts of a cell: App, a benchmark's in app_<app>.py (its APP), and Stack, in stack_<stack>.py (its STACK), whose
 defaults here suit a stack that lives in the application; and what several of them share."""
+from pathlib import Path
 from signal import Signals
 
-from stacks import NICS, RDMA_MODULES
+from stacks import HUGEPAGE_MOUNTS, NICS, RDMA_MODULES
+from stacks.native import check_eal_devices
 
 EVALSYNC = dict(evalsync=True)
 # EAL's runtime directory as root, without a --file-prefix: every EAL makes it, also one run --in-memory
@@ -64,6 +66,11 @@ class Stack:
         """The fields of native.Server it sets beyond the input's."""
         return {}
 
+    def hugepages(self, given):
+        """The free hugepages it needs beyond those the live tests run it with (stacks.HUGEPAGES), whose tables may be
+        smaller: {size in KiB: count}."""
+        return {}
+
     def host(self, given, native):
         """The output's fields but "processes": "nic", and what else it needs of the host, for its configuration
         <native> (a native.Native)."""
@@ -76,3 +83,33 @@ class Stack:
     def ready(self, given, native):
         """How to see that the application is ready."""
         return EVALSYNC
+
+
+class EalStack(Stack):
+    """A stack whose library starts EAL in the application, on the one port of the input."""
+    # Whether the device it gives EAL carries the NIC's arguments (stacks.NICS); without, the PMD's defaults hold, which
+    # are the same on mlx5 (dv_flow_en 1, DPDK 25.07's mlx5.c mlx5_port_args_config).
+    devargs = False
+
+    def eal_argv(self, native):
+        """The arguments the library gives EAL that pick its devices, read back from what render() configured."""
+        raise NotImplementedError
+
+    def file_prefix(self, given):
+        """EAL's --file-prefix, which its files carry; "rte" unless the library names one."""
+        return "rte"
+
+    def host(self, given, native):
+        nic, prefix = given["nic"], self.file_prefix(given)
+        # the live tests' guard: EAL may probe this one port, never the control NIC
+        check_eal_devices(self.eal_argv(native), nic["pci"], f"{native.stack}'s EAL arguments",
+                          NICS[nic["driver"]]["devargs"] if self.devargs else "")
+        # its hugepages' files, in any mount it may take pages from, and its runtime directory
+        return dpdk_host(given, [*(f"{mount}/{prefix}map_*" for mount in HUGEPAGE_MOUNTS.values()),
+                                 f"/var/run/dpdk/{prefix}"])
+
+
+def written(native, name):
+    """The text of the configuration file <name> render() wrote."""
+    path, = (path for path in map(Path, native.files) if path.name == name)
+    return path.read_text()

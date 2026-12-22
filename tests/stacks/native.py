@@ -39,7 +39,7 @@ from pathlib import Path
 import re
 import time
 
-from . import (CLIENT_ADDRESS, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, MTU, NICS, NTCP_NO_AUTOCORK,
+from . import (CLIENT_ADDRESS, DPDK, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, MTU, NICS, NTCP_NO_AUTOCORK,
                NTCP_OWNER_RESIDENCE, OWNERS_ON_EAL_LCORES, PREFIX, REQUIREMENTS, SERVER_ADDRESS, SERVER_PCI, STACKS, StackError, cpu_list,
                cpu_ranges, daemon_cpus, diagnostic as stack_diagnostic, helper_count, known, native_owners, require,
                requirements as declared_requirements, roles, supported_owners)
@@ -313,7 +313,11 @@ MTCP_MAX_NUM_BUFFERS = 256
 SEASTAR_MEMORY = "1G"
 # The stacks whose native configuration here names no MTU: they run at their own default, MTU, and render() refuses
 # another. linux and gvisor take their interface's.
-MTU_UNNAMED = ("iip", "fstack", "vpp")
+MTU_UNNAMED = ("fstack", "vpp")
+# The largest MTU any DPDK stack runs at here, jumbo frames': the most iip (stacks/iip/main.c IIP_DPDK_MTU_MAX) and IX
+# (inc/lwip/lwip/pbuf.h PBUF_MAX_MTU) take, and what mTCP's port is set to hold (dpdk_module.c port_conf). MTU is the
+# least: iip takes no smaller one, and no link here has one.
+MTU_MAX = 9000
 # The guest kernel's net.core.somaxconn: Linux clamps listen()'s backlog to it, and the ntcp shim compares
 # listen()'s against it as Linux does. F-Stack's kern.ipc.somaxconn is set to it too: FreeBSD's default
 # SOMAXCONN 128 (stacks/fstack/freebsd/sys/socket.h) would clamp mtd's listen(4096) (solisten_proto,
@@ -796,6 +800,8 @@ def render(stack, server, out, paths, port, requirements=(), diagnostic=None):
             f"CPUs of its own beside {workers} owners, not {list(server.daemon)}")
     require(server.mtu == MTU or stack not in MTU_UNNAMED,
             f"{stack}'s configuration names no MTU: it runs at {MTU} alone, not {server.mtu}")
+    require(stack not in DPDK or MTU <= server.mtu <= MTU_MAX,
+            f"{stack} runs at an MTU of {MTU} to {MTU_MAX} here, not {server.mtu}")
     out = Path(out)
     runtime = paths.get("backendLibs")
     cpus = cpu_list(target)
@@ -860,6 +866,8 @@ stat_print = {MTCP_PORT}
     elif stack == "iip":
         native.args = ["-l", cpus, "--main-lcore", str(target[0]), "-a", server.pci, "--iova-mode", "pa",
                        "--", "-a", f"0,{server.address}", "-e", "0"]
+        # MTU is iip's own (RTE_ETHER_MTU); its MSS follows it (stacks/iip/main.c iip_dpdk_parse_args())
+        native.args += ([] if server.mtu == MTU else ["-m", str(server.mtu)])
     elif stack == "seastar":
         dpdk = paths.get("custom_dpdk")
         require(dpdk, "seastar needs the variant's custom_dpdk in the guest")

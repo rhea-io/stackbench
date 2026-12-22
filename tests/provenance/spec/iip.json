@@ -167,7 +167,7 @@
    "category": "S",
    "our": {
     "file": "tests/stacks/native.py",
-    "absent": "\"-m\""
+    "absent": "^(?!.*\\(\\[\\] if server\\.mtu == MTU else \\[\"-m\", str\\(server\\.mtu\\)\\]\\)).*\"-m\""
    },
    "stock": {
     "excerpt": "iip-import-fad6ffb447438d4d7a18f82a076779ea6ebd2d75/main.c",

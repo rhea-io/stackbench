@@ -103,9 +103,11 @@ def split(stack, cpus, owners, housekeeping=0):
                 housekeeping=cpus[owners + daemon:needed])
 
 
-def check_hugepages(stack, root=Path("/")):
-    """Refuses a host without the free hugepages the live tests run <stack> with (stacks.HUGEPAGES)."""
+def check_hugepages(stack, more, root=Path("/")):
+    """Refuses a host without the free hugepages the live tests run <stack> with (stacks.HUGEPAGES) and <more> of each
+    size ({KiB: count}) beyond them."""
     for size, count in sorted(stacks.HUGEPAGES[stack].items()):
+        count += more.get(size, 0)
         path = root / f"sys/kernel/mm/hugepages/hugepages-{size}kB/free_hugepages"
         free = int(path.read_text()) if path.is_file() else 0
         require(free >= count, f"{stack} needs {count} free hugepages of {size} kB; the host has {free} ({path})")
@@ -128,7 +130,7 @@ def launch(cell, text, root=Path("/")):
             f"no DPDK stack is known to run on a NIC of {nic['driver']} (only {', '.join(stacks.NICS)})")
     most, why = native.connection_limit(name, app.listen_backlog, given["connections"]) or (given["connections"], "")
     require(given["connections"] <= most, f"{given['connections']} connections, more than {most} ({why})")
-    check_hugepages(name, root)
+    check_hugepages(name, stack.hugepages(given), root)
     # peers[0]: every client is on the server's link, so a stack that insists on a gateway sends nothing through it
     server = native.Server(address=given["address"], peer=given["peers"][0], prefix=given["prefix"], pci=nic["pci"],
                            interface=nic["interface"], driver=nic["driver"], mtu=given["mtu"],

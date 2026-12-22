@@ -2071,7 +2071,9 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(json.loads(self.render("ntcp", mtu=9000)[1]["ntcp.json"])["mtu"], 9000)
         self.assertIn("\nhost_mtu 9000\n", self.render("caladan", mtu=9000)[1]["runtime.config"])
         self.assertIn("--mtu=9000", self.render("tas", mtu=9000)[0].daemon.argv)
+        self.assertEqual(self.render("iip", mtu=9000)[0].args[-4:], ["-e", "0", "-m", "9000"])
         # named only where it is not the stack's own
+        self.assertNotIn("-m", self.render("iip")[0].args)
         self.assertNotIn("--mtu", self.render("tas")[2])
         self.assertEqual(stacks.CALADAN_MTU, stacks.MTU)
         self.assertNotIn("host_mtu", self.render("caladan")[1]["runtime.config"])
@@ -2079,6 +2081,10 @@ class RenderTest(unittest.TestCase):
             with self.subTest(stack=stack), self.assertRaisesRegex(stacks.StackError, "names no MTU: it runs at 1500 "
                                                                    "alone, not 9000"):
                 self.render(stack, mtu=9000)
+        for stack in stacks.DPDK:
+            for mtu in (1499, 9001):
+                with self.subTest(stack=stack, mtu=mtu), self.assertRaisesRegex(stacks.StackError, f"not {mtu}$"):
+                    self.render(stack, mtu=mtu)
 
     def test_tables_hold_the_connections(self):
         # never below the stack's own size, never below the connections
