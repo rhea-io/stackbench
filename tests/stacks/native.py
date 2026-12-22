@@ -351,6 +351,12 @@ VPP_BUFFERS = 16384
 # default. A fifo takes its memory as it fills (svm/svm_fifo.c f_try_chunk_alloc()) but advertises its whole size, so a
 # segment that did not hold them all full would drop what the window let in.
 VPP_SEGMENT = 256 << 20
+# Catnip's packet buffers (body_pool_size) for a server of a named buffer size: its own number, for the RX ring and what is
+# not of full size, and four for each full-size segment a connection holds. A received one keeps its buffer until the
+# application reads it; a sent one keeps three until it is acknowledged: the application's, the stack's clone of it
+# (memory/manager.rs clone_sgarray()) and, while it waits for room in the TX ring, its packet's (network.rs TxBacklog).
+# An empty pool ends the server (demibuffer.rs clone()).
+CATNIP_POOL, CATNIP_PER_SEGMENT = 32767, 4
 # Seastar's memory in the guest (--memory); any other Server names its own.
 # Native profile: 1-2 owners at MTU 1500 in the 8 GiB HUGEPAGES; BUF32 ran Rhea's render (9G).
 SEASTAR_MEMORY = "1G"
@@ -853,6 +859,17 @@ def vpp_rings(mtu):
     return tuple(VPP_RING_FRAMES << (buffers - 1).bit_length() for buffers in (received, sent))
 
 
+def catnip_sizes(connections, buffers, mtu):
+    """Catnip's settings (catnip.yaml) for a server that must hold <connections> of <buffers> bytes in each direction
+    (Server.buffers) at once at an MTU of <mtu>; none without, where its own sizes hold. SPDK's 16 connections of 32 MiB
+    take 1,503,679 packet buffers of 2,496 bytes at 1500, 1,791 of the 4,096 pages of 2 MiB it has with SPDK."""
+    if buffers is None:
+        return {}
+    scale = window_scale(buffers)
+    return dict(receive_window_size=-(-buffers >> scale), window_scale=scale, send_buffer_size=buffers,
+                body_pool_size=CATNIP_POOL + connections * CATNIP_PER_SEGMENT * -(-buffers // (mtu - 40)))
+
+
 def ix_tables(connections, buffers, mtu):
     """IX's maximum_flow, recv_buffer and send_buffer for a server that must hold <connections> of <buffers> bytes in
     each direction (Server.buffers) at an MTU of <mtu>. It takes the send rings, send_buffer for each of maximum_flow,
@@ -1036,7 +1053,9 @@ kern.ipc.somaxconn={SOMAXCONN}
 {buffers}''')
         native.args = ["--conf=" + config, "--proc-id=0", "--proc-type=primary"]
     elif stack == "demikernel":
-        config = write("catnip.yaml", f'catnip:\n  my_ipv4_addr: "{server.address}"\ndpdk:\n  eal_init: '
+        sizes = "".join(f"  {name}: {size}\n" for name, size in
+                        catnip_sizes(server.connections, server.buffers, server.mtu).items())
+        config = write("catnip.yaml", f'catnip:\n  my_ipv4_addr: "{server.address}"\n{sizes}dpdk:\n  eal_init: '
                        f'["stackbench", "-l", "{target[0]}", "-n", "4", "-a", "{server.pci}", '
                        f'"--proc-type=primary", "--huge-dir=/dev/hugepages", "--file-prefix={out.name}"]\n')
         native.env.update(LIBOS="catnip", CONFIG_PATH=config, MTU=str(server.mtu), MSS=str(server.mtu - 40))

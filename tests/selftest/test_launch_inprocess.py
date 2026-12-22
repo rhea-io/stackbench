@@ -181,6 +181,23 @@ dpdk:
         self.assertEqual(self.launch("demikernel", mtu=9000), self.expected(
             [], env | dict(MTU="9000", MSS="8960", USE_JUMBO="1"), leftovers))
 
+    def test_spdks_buffers(self):
+        # 32 MiB each way: 22983 segments of 1460 bytes, 3745 of 8960, on 16 connections with four packet buffers each
+        for mtu, pool, element in ((1500, 32767 + 16 * 4 * 22983, 2496), (9000, 32767 + 16 * 4 * 3745, 16448)):
+            with self.subTest(mtu=mtu):
+                argv = self.spdk("demikernel", mtu=mtu)["processes"][0]["argv"]
+                self.assertEqual((self.dir / "catnip.yaml").read_text().partition("dpdk:\n")[0], f'''catnip:
+  my_ipv4_addr: "10.10.1.2"
+  receive_window_size: 32768
+  window_scale: 10
+  send_buffer_size: 33554432
+  body_pool_size: {pool}
+''')
+                # The 4,096 pages of 2 MiB hold that pool, whose buffers (with DPDK's headers) don't cross a page, SPDK's
+                # memory and a hundred for all else
+                pages = -(-pool // ((2 << 20) // element)) + int(argv[argv.index("--mem-size") + 1]) // 2 + 100
+                self.assertLess(pages, 4096)
+
     def test_refusals(self):
         self.refused("demikernel serves with 1 threads, not 2", "demikernel", cpus=[1, 2], app=dict(threads=2))
         self.refusals("demikernel")

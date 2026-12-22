@@ -149,7 +149,7 @@ FIXED_RECEIVE_BUFFERS = {
                 by="IIP_CONF_TCP_RX_BUF_BYTES, rounded up to whole segments (stacks/iip iip/main.c:39)"),
     "demikernel": dict(size=65535, errno="ENOPROTOOPT",
                        by="catnip's default receive_window_size at window scale 0, catnip.yaml naming neither "
-                          "(stacks/demikernel src/rust/runtime/network/config/tcp.rs:182)")}
+                          "(stacks/demikernel src/rust/runtime/network/config/tcp.rs:204)")}
 # The stacks that have SO_RCVBUF but refuse a size above `maximum`, which `maximum_by` sets, where Linux clamps
 # it: with `errno` (the source's too), and the connection keeps its receive buffer of `size` bytes, which `by`
 # sets. An SO_RCVBUF they take is no problem, a refusal of a size up to the maximum is. test_guest.py compares
@@ -517,10 +517,11 @@ def size_counts(lines):
     return counts
 
 
-def launched_buffers(stack, argv):
-    """What a launcher's target runs with where the live tests' has the sizes above, from the files its `argv` names:
-    the size utcp asks for at least (`requested`), and mTCP's receive buffer (`receive_buffer`) or the largest size
-    F-Stack takes (`maximum`)."""
+def launched_buffers(stack, argv, env=None):
+    """What a launcher's target runs with where the live tests' has the sizes above, from the files its `argv` names,
+    and for Demikernel its `env`: the size utcp asks for at least (`requested`), and mTCP's receive buffer
+    (`receive_buffer`), the largest size F-Stack takes (`maximum`) or the sizes in Demikernel's catnip.yaml, with what
+    sets the receive buffer (`by`)."""
     def native(option):
         return Path(re.search(rf"{option}[ =](\S+)", argv[argv.index("--socket-mux-extras") + 1])[1]).read_text()
     target = json.loads(Path(argv[argv.index("--config") + 1]).read_text())
@@ -533,6 +534,13 @@ def launched_buffers(stack, argv):
         limit = re.search(r"^kern\.ipc\.maxsockbuf=(\d+)$", native("--conf"), re.M)
         if limit:
             found["maximum"] = int(limit[1]) * 2048 // (256 + 2048)
+    elif stack == "demikernel":
+        config = Path(env["CONFIG_PATH"]).read_text()
+        sizes = {name: int(size) for name, size in re.findall(r"^  (\w+): (\d+)$", config, re.M)}
+        if sizes:
+            found.update(receive_buffer=sizes["receive_window_size"] << sizes["window_scale"],
+                         send_buffer=sizes["send_buffer_size"], packet_buffers=sizes["body_pool_size"],
+                         by="catnip.yaml's receive_window_size and window_scale (stacks.native.catnip_sizes())")
     return found
 
 
@@ -567,7 +575,7 @@ def socket_buffers(text, stack, ix=None, stock=False, launched=None):
         asked = [int(size) for size in RECEIVE_BUFFER_SIZE.findall(text)]
         if len(asked) != warnings:
             raise ValueError(f"{warnings} warnings of a refused SO_RCVBUF, {len(asked)} name the size SPDK asked for")
-        record["effective"] = dict(by=kept["by"], receive_buffer=size, refused_with=kept["errno"],
+        record["effective"] = dict(by=launched.get("by", kept["by"]), receive_buffer=size, refused_with=kept["errno"],
                                    transport_requested=sorted(set(asked)),
                                    requested=sorted({max(ask, launched.get("requested", UTCP_RECEIVE_BUFFER))
                                                      for ask in asked}),
@@ -896,7 +904,7 @@ class Spdk(GuestPlugin):
         ctx.spdk_rpc = Path(process["argv"][process["argv"].index("--rpc-socket") + 1])
         ctx.spdk.update(argv=process["argv"], env=process["env"], cpus=process["cpus"], rpc=str(ctx.spdk_rpc))
         # the buffers its connections run with, which record_socket_buffers() needs: the launcher's configurations
-        ctx.spdk["launched_buffers"] = launched_buffers(ctx.case["stack"], process["argv"])
+        ctx.spdk["launched_buffers"] = launched_buffers(ctx.case["stack"], process["argv"], process["env"])
         if ctx.case["stack"] == "ix":
             extras = process["argv"][process["argv"].index("--socket-mux-extras") + 1].split()
             config = stack_native.parse_ix_cfg(Path(extras[extras.index("--config") + 1]).read_text())

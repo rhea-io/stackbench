@@ -942,6 +942,28 @@ class WindowsTest(unittest.TestCase):
             effective, problems = judge("fstack", *extras)
             self.assertEqual((effective["maximum"], problems), (1864135, []))
 
+    def test_a_refusal_is_judged_against_catnips_configuration_where_the_launcher_starts_it(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            config = HOST.guest_config(CASES["linux-2"], {}) | dict(socket_buffers=32 << 20)
+            (Path(scratch) / "config.json").write_text(json.dumps(spdk_server.target_config(config, "198.18.0.1")))
+            server = stack_native.Server(address="198.18.0.1", peer="198.18.0.2", prefix=24, pci="0000:00:03.0",
+                                         interface="enp0s3", application=[0], connections=16, buffers=32 << 20)
+            for buffers, sizes in ((server.buffers, dict(receive_buffer=32 << 20, send_buffer=32 << 20,
+                                                         packet_buffers=1503679)), (None, {})):
+                with self.subTest(buffers=buffers):
+                    native = stack_native.render("demikernel", replace(server, buffers=buffers), scratch, {}, 4420)
+                    launched = guest_module.launched_buffers(
+                        "demikernel", ["nvmf_tgt_userspace", "--config", f"{scratch}/config.json"], native.env)
+                    by = launched.pop("by", None)
+                    self.assertEqual(launched, dict(requested=32 << 20) | sizes)
+                    # what SPDK's transport asks for with commands of 128 KiB
+                    asked = REFUSED.replace("33344", str(1 << 20))
+                    record = guest_module.socket_buffers(asked, "demikernel", launched=launched | (dict(by=by) if by else {}))
+                    self.assertEqual((record["effective"]["receive_buffer"], record["effective"]["covers_request"]),
+                                     (sizes.get("receive_buffer", 65535), bool(sizes)))
+                    self.assertEqual("catnip.yaml naming neither" in record["effective"]["by"], not sizes)
+                    self.assertEqual(len(guest_module.receive_buffer_problems(record, "demikernel")), 0 if sizes else 1)
+
     def test_a_refusal_is_judged_against_a_fixed_receive_buffer(self):
         judge = self.judge_buffers
         # recorded with what sets the buffer, no problem
