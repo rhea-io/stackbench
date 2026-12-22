@@ -78,6 +78,9 @@ class SpdkTest(test_launch.Host):
         self.assertEqual(calls["nvmf_create_transport"], dict(
             trtype="TCP", max_queue_depth=128, max_io_qpairs_per_ctrlr=64, in_capsule_data_size=4096,
             max_io_size=131072, io_unit_size=131072, num_shared_buffers=2048, buf_cache_size=32, c2h_success=True))
+        # the buffers it asks the stack for on every connection, before it listens
+        self.assertEqual(calls["sock_impl_set_options"], dict(impl_name="utcp", recv_buf_size=32 << 20,
+                                                              send_buf_size=32 << 20))
         # a large buffer for each of 16 x 128 commands, and what one owner's and the app thread's caches may hold
         self.assertEqual(calls["iobuf_set_options"], dict(small_pool_count=8192, large_pool_count=2048 + 2 * 96))
 

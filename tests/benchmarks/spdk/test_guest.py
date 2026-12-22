@@ -700,6 +700,12 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(calls["nvmf_subsystem_add_listener"]["listen_address"],
                          dict(trtype="TCP", adrfam="IPv4", traddr="198.18.0.1", trsvcid="4420"))
         self.assertEqual(calls["nvmf_subsystem_add_ns"], dict(nqn=NQN, namespace=dict(bdev_name="Malloc0", nsid=1)))
+        # the launcher's request for its connections' buffers; the live tests' target keeps utcp's own
+        self.assertNotIn("sock_impl_set_options", calls)
+        asking = spdk_server.target_config(config | dict(socket_buffers=32 << 20), "198.18.0.1")["subsystems"]
+        self.assertEqual(asking[1]["config"], [*target["subsystems"][1]["config"], dict(
+            method="sock_impl_set_options", params=dict(impl_name="utcp", recv_buf_size=32 << 20, send_buf_size=32 << 20))])
+        self.assertEqual([*asking[:1], *asking[2:]], [*target["subsystems"][:1], *target["subsystems"][2:]])
         self.assertEqual(spdk_server.lcores(4, [0, 1, 2, 3]), "0@0,1@1,2@2,3@3")
         self.assertEqual(spdk_server.lcores(2, [0]), "0@0,1@0")
         # stock: the same configuration on SPDK's posix sock

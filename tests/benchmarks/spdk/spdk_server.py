@@ -46,16 +46,18 @@ OTHER_MIB = 512
 
 
 def target_config(config, address):
-    """The target's JSON configuration: iobuf's pools, utcp (stock: SPDK's posix sock), the namespace's bdev
-    (BDEVS; Malloc unless named), the TCP transport, the subsystem with the namespace and its listener on
-    `address`."""
+    """The target's JSON configuration: iobuf's pools, utcp (stock: SPDK's posix sock) and the receive and send
+    buffer it asks the stack for on every connection ("socket_buffers", in bytes; utcp's own 2 MiB unless named), the
+    namespace's bdev (BDEVS; Malloc unless named), the TCP transport, the subsystem with the namespace and its listener
+    on `address`."""
     def call(method, **params):
         return dict(method=method, params=params)
     create, name = BDEVS[config.get("bdev", "malloc")]
+    sock, size = "posix" if config["stock"] else "utcp", config.get("socket_buffers")
+    asked = [call("sock_impl_set_options", impl_name=sock, recv_buf_size=size, send_buf_size=size)] if size else []
     return dict(subsystems=[
         dict(subsystem="iobuf", config=[call("iobuf_set_options", **config["iobuf"])]),
-        dict(subsystem="sock", config=[call("sock_set_default_impl",
-                                            impl_name="posix" if config["stock"] else "utcp")]),
+        dict(subsystem="sock", config=[call("sock_set_default_impl", impl_name=sock), *asked]),
         dict(subsystem="bdev", config=[call(create, name=name, num_blocks=config["blocks"],
                                             block_size=config["block_size"])]),
         dict(subsystem="nvmf", config=[

@@ -35,6 +35,9 @@ class Spdk(App):
         require(len(str(rpc).encode()) <= UNIX_PATH, f"dir is too long: {rpc} is over the {UNIX_PATH} bytes of a Unix "
                 "socket's path")
         config, mem_mib = spdk_server.launch_config(chosen, given["connections"], owners, given["port"])
+        # A stack that sizes a connection's buffers by what the application asks for would keep utcp's 2 MiB; the others
+        # refuse any request alike and keep their own (guest.py FIXED_RECEIVE_BUFFERS, CAPPED_RECEIVE_BUFFERS).
+        config["socket_buffers"] = given["buffers"]
         argv = spdk_server.argv(variant, owners, cpus, mem_mib, rpc, path, native_args)
         path.write_text(json.dumps(spdk_server.target_config(config, given["address"]), indent=2) + "\n")
         return argv
