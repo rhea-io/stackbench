@@ -672,6 +672,36 @@
    "upstream_note": "upstream scylladb/seastar 282fa2a: a window probe's byte is retransmitted 5 times and then resets the connection, whether or not the peer answered: about a minute after it stopped reading"
   },
   {
+   "setting": "patch: take the send window from ACKs that acknowledge nothing new",
+   "category": "S",
+   "our": {
+    "manual": "patched (d68b8df8)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: updates it only with an ACK for new data, or when a closed window opens. A sender blocked by a small window doesn't see it grow, and sends into a window that closed since"
+  },
+  {
+   "setting": "patch: the window of a SYN or SYN-ACK is not scaled",
+   "category": "S",
+   "our": {
+    "manual": "patched (f5a3384d)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: scales it, so that until the next ACK a connection it opened takes the peer's window for up to 2^14 times what it is"
+  },
+  {
    "setting": "patch: drop a received frame there is no memory for",
    "category": "arguable",
    "category_note": "only a shard out of memory differs",
