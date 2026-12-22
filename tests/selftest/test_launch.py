@@ -1,9 +1,7 @@
 """bin/stackbench-launch (tests/launch): the input's schema, the CPU split, what each cell prints and writes."""
 import contextlib
-import hashlib
 import io
 import json
-import os
 from pathlib import Path
 import shutil
 import sys
@@ -17,100 +15,110 @@ for path in (support.TESTS / "launch", *(support.TESTS / "benchmarks" / app for 
     if str(path) not in sys.path:
         sys.path.append(str(path))
 
-import h2o_documents as documents  # noqa: E402
 import launch  # noqa: E402
+import parts  # noqa: E402
+import stacks  # noqa: E402
 from stacks import StackError  # noqa: E402
 
 VARIANT = support.store("masstree")
 CELL = dict(app="masstree", stack="linux", variant=VARIANT, paths={})
-MEMCACHED = dict(app="memcached", stack="linux", variant=support.store("memcached"), paths={})
-H2O = dict(app="h2o", stack="linux", variant=support.store("h2o"), paths={})
+PCI = "0000:03:00.1"
+RDMA = [["mlx5_ib"], ["ib_uverbs"], ["rdma_ucm"]]
 
 
-class LaunchTest(unittest.TestCase):
+class Host(unittest.TestCase):
+    """A runner's input on an xl170 node, and the launcher run on it."""
+    cell = CELL
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.dir = self.tmp / "cell"
         self.dir.mkdir()
+        # a host with 4,700 free pages of 2 MiB and 16 of 1 GiB, as the xl170 nodes have
+        self.root = self.tmp / "root"
+        self.pages(4700, 16)
+
+    def pages(self, small, large):
+        for size, free in ((2048, small), (1048576, large)):
+            path = self.root / f"sys/kernel/mm/hugepages/hugepages-{size}kB/free_hugepages"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{free}\n")
 
     def given(self, **changes):
         return dict(dir=str(self.dir), address="10.10.1.2", prefix=24, peers=["10.10.1.3"], port=2117, connections=256,
                     mtu=1500, cpus=[1], nic=dict(interface="eno1", pci="0000:03:00.1", driver="mlx5_core"), app={},
                     stack={}) | changes
 
-    def launch(self, cell=CELL, **changes):
-        return launch.launch(cell, json.dumps(self.given(**changes)))
+    def launch(self, on="linux", **changes):
+        cell = dict(self.cell, stack=on, paths={} if on == "linux" else dict(backendLibs="/libs", custom_dpdk="/dpdk"))
+        return launch.launch(cell, json.dumps(self.given(**changes)), self.root)
 
-    def refused(self, message, cell=CELL, **changes):
-        before = {path: path.stat().st_mtime_ns for path in self.dir.rglob("*")}
+    def refused(self, message, on="linux", **changes):
         with self.assertRaisesRegex(StackError, message):
-            self.launch(cell, **changes)
-        self.assertEqual({path: path.stat().st_mtime_ns for path in self.dir.rglob("*")}, before)
+            self.launch(on, **changes)
+        self.assertEqual(list(self.dir.iterdir()), [])
 
+
+class LaunchTest(Host):
     def test_masstree_on_linux(self):
         self.assertEqual(self.launch(), dict(nic="kernel", processes=[
             dict(name="mtd", argv=[f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117", "--pin", "--cores=1"],
                  env={}, cpus=[1], ready=dict(evalsync=True), stop="SIGINT")]))
         # nothing to configure, and nothing written beside the cell's directory either
-        self.assertEqual([p.name for p in self.tmp.rglob("*")], ["cell"])
+        self.assertEqual({p.name for p in self.tmp.iterdir()}, {"cell", "root"})
+        self.assertEqual(list(self.dir.iterdir()), [])
 
-    def test_memcached_on_linux(self):
-        for euid, user in ((1000, []), (0, ["-u", "root"])):
-            with self.subTest(euid=euid), mock.patch.object(os, "geteuid", return_value=euid):
-                self.assertEqual(self.launch(MEMCACHED, port=11211), dict(nic="kernel", processes=[
-                    dict(name="memcached", argv=[f"{MEMCACHED['variant']}/bin/memcached", "-U", "0", "-l", "10.10.1.2",
-                                                 "-p", "11211", "-t", "1", "-m", "1024", "-c", "1280", *user],
-                         env={}, cpus=[1], ready=dict(evalsync=True), stop="SIGTERM")]))
-        self.assertEqual([p.name for p in self.tmp.rglob("*")], ["cell"])
-        # the connections and room to spare, up to what its listener holds
-        process, = self.launch(MEMCACHED, connections=1024)["processes"]
-        self.assertEqual(process["argv"][process["argv"].index("-c") + 1], "2048")
-        self.refused(r"1025 connections, more than 1024 \(Linux: listen\(\) backlog 1024", MEMCACHED, connections=1025)
+    def test_masstree_on_ntcp(self):
+        config = str(self.dir / "ntcp.json")
+        self.assertEqual(self.launch("ntcp", cpus=[1, 2, 3]), dict(nic="shared", modules=RDMA, processes=[
+            dict(name="mtd", argv=[f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117"],
+                 env=dict(NTCP_MUX_CONFIG=config), cpus=[1], ready=dict(evalsync=True), stop="SIGINT")]))
+        self.assertEqual([path.name for path in self.dir.iterdir()], ["ntcp.json"])
+        self.assertEqual(json.loads(Path(config).read_text()), dict(
+            io="dpdk", pci=PCI, address="10.10.1.2", owners=1, prefix_len=24, gateway="10.10.1.3", mtu=1500, cpus=[1],
+            housekeeping_cpus=[2], max_connections=1024, status=str(self.dir / "ntcp-status.json"),
+            devargs="dv_flow_en=1", eal_args=[]))
 
-    def test_memcached_binds_no_thread(self):
-        # one thread is on its CPU by the process's affinity, whichever CPUs are left over
-        process, = self.launch(MEMCACHED, cpus=[4, 2])["processes"]
-        self.assertEqual(process["cpus"], [4])
-        self.refused(r"memcached can't bind its threads to CPUs on linux: it serves with 1 thread there, on the "
-                     r"process's own CPU, not 2", MEMCACHED, cpus=[4, 2], app=dict(threads=2))
+    def test_ntcp_follows_its_input(self):
+        found = self.launch("ntcp", cpus=[4, 6, 8], app=dict(threads=2), mtu=9000, connections=3000)
+        config = json.loads((self.dir / "ntcp.json").read_text())
+        self.assertEqual((config["cpus"], config["housekeeping_cpus"], config["owners"], config["mtu"],
+                          config["max_connections"]), ([4, 6], [8], 2, 9000, 3000))
+        self.assertEqual((found["processes"][0]["cpus"], found["processes"][0]["argv"][2]), ([4, 6], "--threads=2"))
+        # an Intel port leaves its kernel driver, and takes no mlx5 device argument
+        found = self.launch("ntcp", cpus=[1, 2], nic=dict(interface="eno1", pci=PCI, driver="i40e"))
+        self.assertEqual((found["nic"], found["modules"]), ("vfio-pci", [["vfio-pci"]]))
+        self.assertEqual(json.loads((self.dir / "ntcp.json").read_text())["devargs"], "")
 
-    def test_h2o_on_linux(self):
-        for euid, user in ((1000, []), (0, ["user: root"])):
-            # twice into one directory: the same files
-            with self.subTest(euid=euid), mock.patch.object(os, "geteuid", return_value=euid):
-                self.assertEqual(self.launch(H2O, port=8080), dict(nic="kernel", processes=[
-                    dict(name="h2o", argv=[f"{H2O['variant']}/bin/h2o", "-c", str(self.dir / "h2o.conf")], env={},
-                         cpus=[1], ready=dict(evalsync=True), stop="SIGTERM")]))
-                self.assertEqual((self.dir / "h2o.conf").read_text().splitlines(), [
-                    *user, "num-threads: [1]", "tcp-reuseport: ON", "tcp-fastopen: 0", "http1-upgrade-to-http2: OFF",
-                    "max-connections: 1280", "http1-request-timeout: 3600", "http1-request-io-timeout: 3600", "listen:",
-                    "  host: 10.10.1.2", "  port: 8080", "hosts:", "  default:", "    paths:", '      "/":',
-                    f"        file.dir: {self.dir}/docs"])
-        self.assertEqual([p.name for p in self.tmp.iterdir()], ["cell"])
-        self.refused(r"4097 connections, more than 4096 \(Linux: listen\(\) backlog 65535", H2O, connections=4097)
+    def test_what_ntcp_refuses(self):
+        self.refused(r"ntcp needs 2 CPUs \(1 for the application's threads, 1 for its housekeeping\); cpus names 1", "ntcp")
+        self.refused("no DPDK stack is known to run on a NIC of e1000 ", "ntcp", cpus=[1, 2],
+                     nic=dict(interface="eno1", pci=PCI, driver="e1000"))
+        self.refused("5000 connections, more than 4097 \\(ntcp: 5000 connections per owner, backlog 4096", "ntcp",
+                     cpus=[1, 2], connections=5000)
+        self.pages(4095, 16)
+        self.refused(r"ntcp needs 4096 free hugepages of 2048 kB; the host has 4095 \(.*free_hugepages\)", "ntcp",
+                     cpus=[1, 2])
+        shutil.rmtree(self.root)
+        self.refused("ntcp needs 4096 free hugepages of 2048 kB; the host has 0", "ntcp", cpus=[1, 2])
 
-    def test_h2o_serves_the_live_documents_and_small(self):
-        self.launch(H2O)
-        self.assertEqual({p.name for p in self.dir.iterdir()}, {"docs", "documents.json", "h2o.conf"})
-        manifest = json.loads((self.dir / "documents.json").read_text())
-        self.assertEqual(manifest[:-1], documents.manifest())
-        self.assertEqual((manifest[-1]["path"], manifest[-1]["size"]), ("/small", 64))
-        self.assertEqual({p.name for p in (self.dir / "docs").iterdir()}, {entry["file"] for entry in manifest})
-        for entry in manifest:
-            body = (self.dir / "docs" / entry["file"]).read_bytes()
-            self.assertEqual((len(body), hashlib.sha256(body).hexdigest()), (entry["size"], entry["sha256"]))
-        # the live tests' small document under the runner's name
-        self.assertEqual((self.dir / "docs/small").read_bytes(), documents.content("b64.bin", 64))
+    def test_the_cpus_of_every_stack(self):
+        # the application's first on each, so that every stack's runs on the same ones
+        cpus = list(range(1, 9))
+        for stack in stacks.STACKS:
+            with self.subTest(stack=stack):
+                self.assertEqual(launch.split(stack, cpus, 1, 1)["application"], [1])
+        self.assertEqual(launch.split("caladan", cpus, 1), dict(application=[1], daemon=[2, 3], housekeeping=[]))
+        self.assertEqual(launch.split("tas", cpus, 2, 1), dict(application=[1, 2], daemon=[3, 4, 5], housekeeping=[6]))
+        with self.assertRaisesRegex(StackError, r"vpp needs 3 CPUs \(1 for the application's threads, 2 for its daemon\); "
+                                    "cpus names 2"):
+            launch.split("vpp", [1, 2], 1)
 
-    def test_h2o_binds_its_threads(self):
-        process, = self.launch(H2O, cpus=[4, 2, 7], app=dict(threads=2))["processes"]
-        self.assertEqual(process["cpus"], [4, 2])
-        self.assertIn("num-threads: [4, 2]\n", (self.dir / "h2o.conf").read_text())
-
-    def test_an_application_without_a_command_line(self):
-        with self.assertRaisesRegex(StackError, "no command line for 'other'"):
-            launch.command("other", VARIANT, self.given(), 1, [], [1])
+    def test_a_dpdk_stacks_leftovers(self):
+        given = self.given()
+        self.assertEqual(parts.dpdk_host(given), dict(nic="shared", modules=RDMA))
+        self.assertEqual(parts.dpdk_host(given, ["/dev/hugepages/rtemap_*"])["leftovers"], ["/dev/hugepages/rtemap_*"])
 
     def test_the_application_gets_the_first_cpus(self):
         process, = self.launch(cpus=[4, 2, 7, 9, 11], app=dict(threads=2), port=7000)["processes"]
@@ -121,8 +129,8 @@ class LaunchTest(unittest.TestCase):
                                                                         "--cores=4"]))
 
     def test_too_few_cpus(self):
-        self.refused("linux needs 1 CPUs, one per application thread; cpus names 0", cpus=[])
-        self.refused("linux needs 4 CPUs, one per application thread; cpus names 3", cpus=[1, 2, 3],
+        self.refused(r"linux needs 1 CPUs \(1 for the application's threads\); cpus names 0", cpus=[])
+        self.refused(r"linux needs 4 CPUs \(4 for the application's threads\); cpus names 3", cpus=[1, 2, 3],
                      app=dict(threads=4))
         self.refused("linux serves with 1, 2, 4 threads, not 3", cpus=[1, 2, 3], app=dict(threads=3))
 
@@ -165,8 +173,8 @@ class LaunchTest(unittest.TestCase):
                 self.assertEqual(launch.main(CELL), status)
             if status:
                 self.assertEqual((out.getvalue(), err.getvalue()), (
-                    "", "stackbench-launch masstree.linux: linux needs 1 CPUs, one per application thread; cpus names "
-                        "0\n"))
+                    "", "stackbench-launch masstree.linux: linux needs 1 CPUs (1 for the application's threads); cpus "
+                        "names 0\n"))
             else:
                 self.assertEqual((json.loads(out.getvalue()), err.getvalue()), (self.launch(), ""))
 

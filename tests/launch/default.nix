@@ -2,14 +2,14 @@
 # server, for a runner outside the live tests (Rhea). A package per cell beside its variant, never a part of it: a
 # launcher's edit builds no application, and the package holds the program alone, which names the variant and what
 # the stack needs beside it by their store paths. The program is the live tests' own code: tests/stacks and each
-# plugin's <app>_server.py.
+# plugin's <app>_server.py. A new cell is an entry of `cells`, with app_<app>.py and stack_<stack>.py beside launch.py.
 { pkgs, evalsync, benchmarks }:
 let
   inherit (pkgs) lib;
 
   # The cells whose launcher is written, by application.
   cells = {
-    masstree = [ "linux" ];
+    masstree = [ "linux" "ntcp" ];
     memcached = [ "linux" ];
     h2o = [ "linux" ];
   };
@@ -17,7 +17,7 @@ let
   source = lib.fileset.toSource {
     root = ./..;
     fileset = lib.fileset.unions [
-      ./launch.py
+      (lib.fileset.fileFilter (file: file.hasExt "py" && file.name != "loopback.py") ./.)
       ../stacks/__init__.py
       ../stacks/native.py
       ../benchmarks/masstree/masstree_server.py
@@ -27,7 +27,7 @@ let
     ];
   };
   library = pkgs.runCommand "stackbench-launch-library" { } ''
-    install -Dm444 -t $out ${source}/launch/launch.py ${source}/benchmarks/*/*.py
+    install -Dm444 -t $out ${source}/launch/*.py ${source}/benchmarks/*/*.py
     install -Dm444 -t $out/stacks ${source}/stacks/*.py
   '';
 
@@ -37,8 +37,11 @@ let
       cell = {
         inherit app stack;
         variant = "${variant}";
-        # Linux has no backendLibs: "" of socket-mux, null of libevent-mux.
-        paths = lib.optionalAttrs (! lib.elem variant.backendLibs [ null "" ]) { backendLibs = "${variant.backendLibs}"; };
+        # What native.render() needs of the variant beside it (stacks.PASSTHRU_ROOTS): nothing on Linux.
+        paths = lib.optionalAttrs (stack != "linux") {
+          backendLibs = "${variant.backendLibs}";
+          custom_dpdk = "${variant.custom_dpdk}";
+        };
       };
       package = pkgs.writeTextFile {
         name = "stackbench-launch-${app}-${stack}";
