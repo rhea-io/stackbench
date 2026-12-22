@@ -32,10 +32,10 @@
   {
    "setting": "buffers per NUMA node (buffers { buffers-per-numa })",
    "category": "H",
-   "category_note": "the live tests' value; a launched server that names its buffers (native.Server.buffers, SPDK's) gets 32,768 a worker, for rings of 1,024 frames",
+   "category_note": "the live tests' value; a launched server that names its buffers (native.Server.buffers, SPDK's) gets twice what rings of 1,024 frames take, never fewer than VPP's own: 32,768 a worker at MTU 9000, 16,384 at 1500",
    "our": {
     "file": "tests/stacks/native.py",
-    "absent": "^(?! *#)(?! {12}tcp \\+= f\"buffers \\{\\{ buffers-per-numa \\{workers \\* VPP_WORKER_BUFFERS\\} \\}\\}\\\\n\"$).*buffers-per-numa|^(?! {8}if server\\.buffers is not None:$) {0,8}\\S.*\\n(?: {12}.*\\n)* {12}tcp \\+= f\"buffers",
+    "absent": "^(?! *#)(?! {12}tcp \\+= f\"buffers \\{\\{ buffers-per-numa \\{max\\(VPP_BUFFERS, workers \\* 2 \\* sum\\(vpp_rings\\(server\\.mtu\\)\\)\\)\\} \\}\\}\\\\n\"$).*buffers-per-numa|^(?! {8}if server\\.buffers is not None:$) {0,8}\\S.*\\n(?: {12}.*\\n)* {12}tcp \\+= f\"buffers",
     "default": {
      "file": "stacks/vpp/src/vlib/buffer.c",
      "regex": "^#define VLIB_BUFFER_DEFAULT_BUFFERS_PER_NUMA (\\d+)$"

@@ -6,7 +6,8 @@ writer thread, which the shim refuses to run on an owner's CPU: it binds itself 
 process starts on the owners' alone. The application reports through evalsync only once every owner has returned
 from listen(), so its readiness needs no look at the status file.
 
-Its rings hold 1,024 frames each way, a frame of any MTU in one buffer (dpdk.rs mbuf_room()). An owner's connections
+Its rings hold 1,024 frames each way, a frame of any MTU in one buffer (dpdk.rs mbuf_room()). An owner keeps up to 9,671
+received frames there (3/4 of its rx_frame_budget), 13 MiB at MTU 1500 and 82 at 9000, and copies more. Its connections
 share 256 MiB for what they hold, under pressure from 171 MiB on (lib.rs GroupMemory), which no configuration changes.
 
 "retransmits" is this module as a program (COUNT), the live tests' own reader (native.snapshot()): each owner copies its

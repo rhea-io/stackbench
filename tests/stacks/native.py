@@ -330,14 +330,12 @@ BUFFERED_PER_CONNECTION = 2
 # core (nicif.c adminq_init_core()), 2 MiB an application thread and 16.5 MiB for each core it talks to (appif.c), which
 # TAS_QUEUES_GIB hold.
 TAS_SHARED_GIB, TAS_QUEUES_GIB = 4, 1
-# VPP's rings for a server of a named buffer size, in descriptors of a 2 KiB buffer each: the fewest that hold 1,024
-# frames of 9,000 bytes, and the most ConnectX-4 Lx takes. A frame is received into 5 buffers, for which the mlx5 PMD
-# sets a power of two aside, 8 (DPDK 25.07 mlx5_rxq.c mlx5_rxq_new()), and sent from 5: 1,024 and 1,638 frames. VPP's
-# own 1,024 descriptors (512 without an L3 cache to read, plugins/dpdk/device/init.c dpdk_lib_init()) hold 128 and 204.
-VPP_RING_DESCRIPTORS = 8192
-# Its buffers (buffers-per-numa) for each worker's two rings, as many again for the frames between them and the threads'
-# caches; its own are 16384 for all, which one worker's rings would take whole.
-VPP_WORKER_BUFFERS = 4 * VPP_RING_DESCRIPTORS
+# VPP's rings for a server of a named buffer size, in frames each way, and its buffers, one of 2 KiB a descriptor, of
+# which a frame takes as many as its MTU needs (vpp_rings()). VPP's own 1,024 descriptors (512 without an L3 cache to
+# read, plugins/dpdk/device/init.c dpdk_lib_init()) hold 1,024 frames each way at MTU 1500, 128 and 204 at 9000.
+VPP_RING_FRAMES, VPP_BUFFER = 1024, 2048
+# VPP's own number of them (buffers-per-numa), the least it gets here: at MTU 1500 twice the rings of four workers.
+VPP_BUFFERS = 16384
 # The memory a listener's connections have their fifos from (vcl.conf's segment-size) beside those of a named size: its
 # default. A fifo takes its memory as it fills (svm/svm_fifo.c f_try_chunk_alloc()) but advertises its whole size, so a
 # segment that did not hold them all full would drop what the window let in.
@@ -823,6 +821,18 @@ def tas_shared_gib(connections, buffers):
     return max(TAS_SHARED_GIB, TAS_QUEUES_GIB + -(-needed >> 30))
 
 
+def vpp_rings(mtu):
+    """The descriptors VPP receives into and sends from for rings of VPP_RING_FRAMES frames at an MTU of <mtu>. The mlx5
+    PMD sets a power of two of buffers aside for a received frame, the first of them behind its headroom (DPDK 25.07
+    mlx5_rxq.c mlx5_rxq_new()), and rounds a send ring up to a power of two (mlx5_txq.c). At 1500 a frame takes one
+    buffer. At 9000 it takes 5: 8,192 descriptors each way, the most ConnectX-4 Lx has, hold 1,024 and 1,638 frames."""
+    # a port's MTU is VPP's less 4 (dpdk/device/common.c), its frame 18 more; a segment leaves 140 bytes for its headers
+    # (vnet/session/transport_types.h TRANSPORT_MAX_HDRS_LEN)
+    received = 1 + -(-max(0, mtu + 14 - VPP_BUFFER) // (VPP_BUFFER + 128))
+    sent = -(-(mtu - 40 + 140) // VPP_BUFFER)
+    return tuple(VPP_RING_FRAMES << (buffers - 1).bit_length() for buffers in (received, sent))
+
+
 def ix_tables(connections, buffers, mtu):
     """IX's maximum_flow, recv_buffer and send_buffer for a server that must hold <connections> of <buffers> bytes in
     each direction (Server.buffers) at an MTU of <mtu>. It takes the send rings, send_buffer for each of maximum_flow,
@@ -1054,8 +1064,9 @@ kern.ipc.somaxconn={SOMAXCONN}
         tcp += "tcp { " + " ".join(options) + " }\n" if options else ""
         rings, fifos = "", ""
         if server.buffers is not None:
-            rings = f" num-rx-desc {VPP_RING_DESCRIPTORS} num-tx-desc {VPP_RING_DESCRIPTORS}"
-            tcp += f"buffers {{ buffers-per-numa {workers * VPP_WORKER_BUFFERS} }}\n"
+            rings = " num-rx-desc {} num-tx-desc {}".format(*vpp_rings(server.mtu))
+            # as many again as the rings take, for the frames between them and the threads' caches
+            tcp += f"buffers {{ buffers-per-numa {max(VPP_BUFFERS, workers * 2 * sum(vpp_rings(server.mtu)))} }}\n"
             # TCP advertises the receive fifo's free part, its scale chosen for max-rx-fifo, 32 MiB unless "tcp" names
             # another: up to 64 MiB (tcp_output.c tcp_window_compute_scale(), tcp_update_rcv_wnd()).
             segment = VPP_SEGMENT + BUFFERED_PER_CONNECTION * server.connections * 2 * server.buffers

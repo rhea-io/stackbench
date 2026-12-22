@@ -16,6 +16,7 @@ sys.path.append(str(support.TESTS / "benchmarks/spdk"))
 import stack_caladan  # noqa: E402
 import stack_vpp  # noqa: E402
 import stacks  # noqa: E402
+from stacks import native  # noqa: E402
 
 VARIANT, PCI, RDMA = test_launch.VARIANT, test_launch.PCI, test_launch.RDMA
 MTD = [f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117"]
@@ -23,7 +24,8 @@ MTD = [f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117"]
 MTU = {"/sys/class/net/eno1/mtu": "1500"}
 # SPDK's cell, whose 16 connections must hold 32 MiB each way.
 SPDK = dict(app="spdk", stack="linux", variant=support.store("spdk"), paths={})
-SPDK_LOAD = dict(port=4420, connections=16, mtu=9000)
+SPDK_LOAD = dict(port=4420, connections=16, mtu=1500)
+JUMBO = SPDK_LOAD | dict(mtu=9000)
 
 
 class CaladanHost(test_launch.Host):
@@ -168,14 +170,16 @@ class TasTest(test_launch.Host):
 
     def test_spdks_buffers(self):
         with mock.patch.object(self, "cell", SPDK):
-            found = self.launch("tas", cpus=[1, 2, 3], **SPDK_LOAD)
-            self.assertEqual(found["processes"][0], dict(
-                name="tas-dp", argv=["/libs/bin/tas-dp", "--ip-addr=10.10.1.2/24", "--fp-cores-max=1",
-                                     "--fp-no-autoscale", "--fp-no-ints", "--shm-len=4294967296",
-                                     "--tcp-rxbuf-len=33554432", "--tcp-txbuf-len=33554432", "--mtu=9000",
-                                     "--dpdk-extra=-a", f"--dpdk-extra={PCI}", "--dpdk-extra=--socket-mem=1024",
-                                     "--dpdk-extra=-l", "--dpdk-extra=2,3", "--dpdk-extra=--main-lcore=2"],
-                env={}, cpus=[2, 3], ready=dict(log="TAS ready"), stop="SIGTERM"))
+            for load, mtu in ((SPDK_LOAD, []), (JUMBO, ["--mtu=9000"])):
+                found = self.launch("tas", cpus=[1, 2, 3], **load)
+                self.assertEqual(found["files"], {"/sys/class/net/eno1/mtu": str(load["mtu"])})
+                self.assertEqual(found["processes"][0], dict(
+                    name="tas-dp", argv=["/libs/bin/tas-dp", "--ip-addr=10.10.1.2/24", "--fp-cores-max=1",
+                                         "--fp-no-autoscale", "--fp-no-ints", "--shm-len=4294967296",
+                                         "--tcp-rxbuf-len=33554432", "--tcp-txbuf-len=33554432", *mtu,
+                                         "--dpdk-extra=-a", f"--dpdk-extra={PCI}", "--dpdk-extra=--socket-mem=1024",
+                                         "--dpdk-extra=-l", "--dpdk-extra=2,3", "--dpdk-extra=--main-lcore=2"],
+                    env={}, cpus=[2, 3], ready=dict(log="TAS ready"), stop="SIGTERM"))
             # 64 I/O and as many admin queue pairs of 64 MiB, and the queues: 5 pages beyond the live tests' 8
             found = self.launch("tas", cpus=[1, 2, 3], **SPDK_LOAD | dict(connections=64))
             self.assertIn(f"--shm-len={9 << 30}", found["processes"][0]["argv"])
@@ -226,18 +230,29 @@ class VppTest(test_launch.Host):
         self.assertEqual((found["processes"][0]["cpus"], found["processes"][-1]["cpus"]), ([5, 7, 9], [1, 2]))
 
     def test_spdks_buffers(self):
-        rings = " num-rx-desc 8192 num-tx-desc 8192"
-        tail = "ethernet {{ default-mtu 9000 }}\ntcp {{ mtu 9000 }}\nbuffers {{ buffers-per-numa {} }}\n"
+        # rings of 1,024 frames each way, of a buffer each at 1500 and of 5, for which the port sets 8 aside, at 9000;
+        # twice the buffers they take, and no fewer than VPP's own 16384
+        rings = " num-rx-desc {0} num-tx-desc {0}"
+        numa = "buffers {{ buffers-per-numa {} }}\n"
         with mock.patch.object(self, "cell", SPDK):
-            self.launch("vpp", cpus=[1, 2, 3], **SPDK_LOAD)
-            self.assertEqual((self.dir / "startup.conf").read_text(), self.startup(2, 3, 1, tail.format(32768), rings))
-            # 16 I/O and as many admin queue pairs of 64 MiB, and VPP's own 256 MiB
-            self.assertEqual((self.dir / "vcl.conf").read_text(), (
-                "vcl {\n  app-socket-api /run/vpp/app_ns_sockets/default\n  rx-fifo-size 33554432\n"
-                "  tx-fifo-size 33554432\n  segment-size 2415919104\n}\n"))
-            self.launch("vpp", cpus=[1, 2, 3, 4, 5], app=dict(threads=2), **SPDK_LOAD)
-            self.assertEqual((self.dir / "startup.conf").read_text(),
-                             self.startup(3, "4,5", 2, tail.format(65536), rings))
+            for load, tail, descriptors, one, two in (
+                    (SPDK_LOAD, "ethernet { default-mtu 1500 }\n", 1024, 16384, 16384),
+                    (JUMBO, "ethernet { default-mtu 9000 }\ntcp { mtu 9000 }\n", 8192, 32768, 65536)):
+                self.launch("vpp", cpus=[1, 2, 3], **load)
+                self.assertEqual((self.dir / "startup.conf").read_text(),
+                                 self.startup(2, 3, 1, tail + numa.format(one), rings.format(descriptors)))
+                # 16 I/O and as many admin queue pairs of 64 MiB, and VPP's own 256 MiB
+                self.assertEqual((self.dir / "vcl.conf").read_text(), (
+                    "vcl {\n  app-socket-api /run/vpp/app_ns_sockets/default\n  rx-fifo-size 33554432\n"
+                    "  tx-fifo-size 33554432\n  segment-size 2415919104\n}\n"))
+                self.launch("vpp", cpus=[1, 2, 3, 4, 5], app=dict(threads=2), **load)
+                self.assertEqual((self.dir / "startup.conf").read_text(),
+                                 self.startup(3, "4,5", 2, tail + numa.format(two), rings.format(descriptors)))
+
+    def test_its_rings_at_other_mtus(self):
+        # a frame is sent from one buffer up to 1948 and received into one up to 2034; at 4000 sent from 3, received into 2
+        self.assertEqual([native.vpp_rings(mtu) for mtu in (1948, 1949, 2034, 2035, 4000)],
+                         [(1024, 1024), (1024, 2048), (1024, 2048), (2048, 2048), (2048, 4096)])
 
     def test_what_it_refuses(self):
         self.refused(r"vpp needs 3 CPUs \(1 for the application's threads, 2 for its daemon\); cpus names 2", "vpp",

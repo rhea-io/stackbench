@@ -22,7 +22,7 @@ import stacks  # noqa: E402
 from harness import plugins  # noqa: E402
 
 CELL = dict(app="spdk", stack="linux", variant=support.store("spdk"), paths={})
-LOAD = dict(port=4420, connections=16, mtu=9000)
+LOAD = dict(port=4420, connections=16, mtu=1500)
 SPDK_EAL = "/var/run/dpdk/spdk_pid*"
 # The stacks whose library starts EAL in the target (on TAS as a secondary process of tas-dp's), as the live target
 # logs on each ("nvmf: EAL initialized by the stack"). SPDK then starts none and its memory is of that EAL's hugepages;
@@ -64,7 +64,7 @@ class SpdkTest(test_launch.Host):
                 dict(name="nvmf_tgt_userspace", argv=target(self.dir), env=dict(NTCP_MUX_CONFIG=f"{self.dir}/ntcp.json"),
                      cpus=[1], ready=dict(log=r"bench ready\."), stop="SIGINT")]))
         config = json.loads((self.dir / "ntcp.json").read_text())
-        self.assertEqual((config["mtu"], config["lcores"], config["cpus"]), (9000, "owners", [1]))
+        self.assertEqual((config["mtu"], config["lcores"], config["cpus"]), (1500, "owners", [1]))
         # doubled, 64 MiB to receive, half of it window, and 32 MiB to send
         self.assertEqual((config["rmem_max"], config["wmem_max"]), (33554432, 16777216))
 
@@ -140,15 +140,17 @@ class SpdkTest(test_launch.Host):
 
 class SpdkOnEveryStackTest(AppHost):
     cell = CELL
+    mtu = LOAD["mtu"]
 
     def given(self, **changes):
-        return super().given(**LOAD | changes)
+        return super().given(**LOAD | dict(mtu=self.mtu) | changes)
 
     def on_each(self, check):
-        """<check>(stack) for every stack with a launcher, at LOAD's MTU of 9000."""
-        for stack in STACKS:
-            with self.subTest(stack=stack):
-                check(stack)
+        """<check>(stack) for every stack with a launcher, at an MTU of 1500, the campaign's, and at 9000."""
+        for self.mtu in (1500, 9000):
+            for stack in STACKS:
+                with self.subTest(stack=stack, mtu=self.mtu):
+                    check(stack)
 
     def test_the_cell(self):
         # Masstree's for the same input, which each stack's own test states whole, but for the target: its command, with
@@ -230,7 +232,14 @@ class SpdkOnCaladanTest(CaladanHost):
         self.assertEqual(process["argv"],
                          target(self.dir, "--socket-mux-extras", f"--config {self.dir}/runtime.config"))
         self.assertEqual((process["env"], process["cpus"], process["stop"]), ({}, [1], "SIGINT"))
-        self.assertIn("\nhost_mtu 9000\n", (self.dir / "runtime.config").read_text())
+        # no MTU named at the runtime's own
+        self.assertEqual((self.dir / "runtime.config").read_text(), self.CONFIG + "enable_directpath qs\n")
+        # ksched is built once in a directory
+        directory = self.tmp / "9000"
+        directory.mkdir()
+        self.launch("caladan", cpus=[1, 2, 3], dir=str(directory), **LOAD | dict(mtu=9000))
+        self.assertEqual((directory / "runtime.config").read_text(),
+                         self.CONFIG + "host_mtu 9000\nenable_directpath qs\n")
 
     def test_ready_needs_the_datapath_and_the_target(self):
         for datapath, line in (("directpath", "directpath: qs ready rxq=1 txq=1\n"),

@@ -11,7 +11,7 @@ import time
 from unittest import mock
 
 from selftest import test_launch
-from selftest.test_launch_daemons import SPDK, SPDK_LOAD
+from selftest.test_launch_daemons import JUMBO, SPDK, SPDK_LOAD
 
 from parts import in_directory
 import stack_ntcp
@@ -132,16 +132,17 @@ maximum_flow=1024
                          .replace("maximum_flow=1024", "maximum_flow=3000"))
 
     def test_spdks_buffers(self):
-        # the window is whole segments of 8960 bytes: 3745, the first count that holds 32 MiB
+        # the window is whole segments, the first count that holds 32 MiB: 22983 of 1460 bytes, 3745 of 8960
         config = self.dir / "ix.cfg"
-        wanted = (self.CONFIG.replace("port=2117", "port=4420").replace("mtu=1500", "mtu=9000")
-                  .replace("send_buffer=524288", "send_buffer=33554432")
-                  .replace("recv_buffer=524288", "recv_buffer=33555200"))
-        self.spdk("ix")
-        self.assertEqual(config.read_text(), wanted.replace("maximum_flow=1024", "maximum_flow=64"))
-        tcp = native.ix_tcp(native.parse_ix_cfg(config.read_text()))
-        self.assertEqual((tcp["receive_window"], tcp["socket_send_buffer"], tcp["lwip_send_buffer"]),
-                         (33555200, 32 << 20, 32 << 20))
+        for mtu, window in ((9000, 33555200), (1500, 33555180)):
+            wanted = (self.CONFIG.replace("port=2117", "port=4420").replace("mtu=1500", f"mtu={mtu}")
+                      .replace("send_buffer=524288", "send_buffer=33554432")
+                      .replace("recv_buffer=524288", f"recv_buffer={window}"))
+            self.spdk("ix", mtu=mtu)
+            self.assertEqual(config.read_text(), wanted.replace("maximum_flow=1024", "maximum_flow=64"))
+            tcp = native.ix_tcp(native.parse_ix_cfg(config.read_text()))
+            self.assertEqual((tcp["receive_window"], tcp["socket_send_buffer"], tcp["lwip_send_buffer"]),
+                             (window, 32 << 20, 32 << 20))
         # a send ring for each of 4 x 40 connections: 160 of 32 MiB, 2561 pages, and 1500 are within the live tests'
         self.spdk("ix", connections=40)
         self.assertEqual(config.read_text(), wanted.replace("maximum_flow=1024", "maximum_flow=160"))
@@ -203,11 +204,12 @@ kern.ipc.somaxconn=4096
 
     def test_spdks_buffers(self):
         # the sizes SPDK asks for, 32 MiB each way, are within 8/9 of maxsockbuf
-        self.spdk("fstack")
-        spdk = (self.dir / "fstack.ini").read_text()
-        self.launch("fstack", **SPDK_LOAD)
-        self.assertEqual(spdk, (self.dir / "fstack.ini").read_text() + "kern.ipc.maxsockbuf=67108864\n"
-                         "net.inet.tcp.recvbuf_max=33554432\nnet.inet.tcp.sendbuf_max=33554432\n")
+        for load in (SPDK_LOAD, JUMBO):
+            self.spdk("fstack", **load)
+            spdk = (self.dir / "fstack.ini").read_text()
+            self.launch("fstack", **load)
+            self.assertEqual(spdk, (self.dir / "fstack.ini").read_text() + "kern.ipc.maxsockbuf=67108864\n"
+                             "net.inet.tcp.recvbuf_max=33554432\nnet.inet.tcp.sendbuf_max=33554432\n")
 
     def test_refusals(self):
         self.refused("fstack serves with 1 threads, not 2", "fstack", cpus=[1, 2], app=dict(threads=2))
@@ -246,10 +248,11 @@ eal_allow = {PCI}
     def test_spdks_buffers(self):
         # 64 buffers each way: 16 connections, as many admin queue pairs and as many of both closing
         config = self.dir / "mtcp.conf"
-        wanted = (self.CONFIG.replace("mtu = 1500", "mtu = 9000").replace("max_concurrency = 512", "max_concurrency = 256")
-                  .replace("buf = 1048576", "buf = 33554432"))
-        self.spdk("mtcp")
-        self.assertEqual(config.read_text(), wanted.replace("max_num_buffers = 512", "max_num_buffers = 64"))
+        wanted = (self.CONFIG.replace("max_concurrency = 512", "max_concurrency = 256")
+                  .replace("max_num_buffers = 512", "max_num_buffers = 64").replace("buf = 1048576", "buf = 33554432"))
+        for mtu in (1500, 9000):
+            self.spdk("mtcp", mtu=mtu)
+            self.assertEqual(config.read_text(), wanted.replace("mtu = 1500", f"mtu = {mtu}"))
         # each pool in 1 GiB pages of its own: 2 x 3 and one of packet buffers
         config.unlink()
         self.pages(4700, 6)

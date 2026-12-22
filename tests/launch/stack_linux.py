@@ -1,6 +1,7 @@
 """The kernel's stack in a cell: nothing to load; the application binds its own threads. The port's rings are the
 driver's own: mlx5's 1,024 frames to receive into and 1,024 blocks of 64 bytes to send from, of which an aggregate of
-64 KiB, 7 frames of 9,000 bytes, takes at most 6 (6.12 mlx5/core/en.h MLX5E_PARAMS_DEFAULT_LOG_RQ_SIZE and _SQ_SIZE)."""
+64 KiB, 45 frames of 1,500 bytes or 7 of 9,000, takes at most 6 (6.12 mlx5/core/en.h MLX5E_PARAMS_DEFAULT_LOG_RQ_SIZE
+and _SQ_SIZE)."""
 from stacks.native import KERNEL_BUFFERS
 
 from parts import Stack
