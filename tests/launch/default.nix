@@ -34,8 +34,8 @@ let
       cell = {
         inherit app stack;
         variant = "${variant}";
-        # Linux's socket-mux has no backendLibs ("").
-        paths = lib.filterAttrs (_: path: path != "") { backendLibs = "${variant.backendLibs}"; };
+        # Linux has no backendLibs: "" of socket-mux, null of libevent-mux.
+        paths = lib.optionalAttrs (! lib.elem variant.backendLibs [ null "" ]) { backendLibs = "${variant.backendLibs}"; };
       };
       package = pkgs.writeTextFile {
         name = "stackbench-launch-${app}-${stack}";
