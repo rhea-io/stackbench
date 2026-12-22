@@ -9,8 +9,9 @@
 # h2o_documents.py, installed beside guest.py),
 # Caladan's worker-TLS probe (a case root of Caladan's cases), the measure-mode
 # load root: xylem (bin/xylem), and the plugin's own sandbox test: whole cases
-# of the real stock binary and Linux variant on loopback, and the refusal of two
-# owners by the owner-limit probe (a TEST BUILD).
+# of the real stock binary and Linux variant on loopback, the refusal of two
+# owners by the owner-limit probe (a TEST BUILD), and the backpressure cases'
+# limit against the stacks' sources, which tests.selftest's tree lacks.
 { pkgs, evalsync, stack-executor, benchmarks, xylem }:
 let
   inherit (pkgs) lib;
@@ -58,8 +59,18 @@ let
   workerTls = stack-executor.caladan.tests.worker-tls;
 
   src = lib.fileset.toSource {
-    root = ../..;
-    fileset = lib.fileset.unions [ ../../harness ../../guest/agent ../../stacks ../../selftest ./. ];
+    root = ../../..;
+    fileset = lib.fileset.unions [
+      ../../harness
+      ../../guest/agent
+      ../../stacks
+      ../../selftest
+      ./.
+      ../../../frameworks/socket-mux/src
+      ../../../stacks/caladan/runtime/net/tcp.h
+      ../../../stacks/gvisor/bridge/core.go
+      ../../../stacks/seastar/include/seastar/net/tcp.hh
+    ];
   };
 
   selftest = pkgs.runCommand "stackbench-haproxy-selftest"
@@ -73,8 +84,9 @@ let
     } ''
     cp -r ${src} work
     chmod -R u+w work
-    cd work/benchmarks/haproxy
-    PYTHONPATH=$PWD/../.. ${guest}/bin/haproxy-test-python -B -m unittest -v test_loopback
+    cd work/tests/benchmarks/haproxy
+    PYTHONPATH=$PWD/../.. ${guest}/bin/haproxy-test-python -B -m unittest -v test_loopback \
+      test_host.PlanTest.test_the_backpressure_cases_need_more_than_any_stack_holds
     touch $out
   '';
 in

@@ -267,6 +267,8 @@ class PlanTest(unittest.TestCase):
             self.assertIn(f"bind 198.18.0.1:{port}\n", config)
         self.assertIn("log /run/x.sock format raw local0 info", config)
 
+    @unittest.skipUnless((HERE.parents[2] / "frameworks/socket-mux/src").is_dir(),
+                         "needs the checkout's frameworks/ and stacks/ (the plugin's selftest derivation has them)")
     def test_the_backpressure_cases_need_more_than_any_stack_holds(self):
         """haproxy_peer's derivation of BLOCK_LIMIT, from the sources it names: a stack that
         grows its buffers beyond the limit fails here, not in a run."""
