@@ -110,6 +110,8 @@ class EalStack(Stack):
     devargs = False
     # Whether it configures the port with an MTU of its own, whatever the input's is: the runner restores the port's.
     sets_mtu = False
+    # Globs of what the stack itself leaves outside "dir", beside its EAL.
+    leftovers = ()
 
     def eal_argv(self, native):
         """The arguments the library gives EAL that pick its devices, read back from what render() configured."""
@@ -126,7 +128,7 @@ class EalStack(Stack):
                           NICS[nic["driver"]]["devargs"] if self.devargs else "")
         # its hugepages' files, in any mount it may take pages from, and its runtime directory
         host = dpdk_host(given, [*(f"{mount}/{prefix}map_*" for mount in HUGEPAGE_MOUNTS.values()),
-                                 f"/var/run/dpdk/{prefix}"])
+                                 f"/var/run/dpdk/{prefix}", *self.leftovers])
         files = port_mtu(given) if self.sets_mtu else {}
         return host | (dict(files=files) if files else {})
 

@@ -14,6 +14,8 @@ class Ix(EalStack):
     devargs = True
     # 9018 (dp/core/dpdk.c port_conf)
     sets_mtu = True
+    # its control plane's shared memory (dp/core/control_plane.c), which nothing unlinks
+    leftovers = ("/dev/shm/ix",)
 
     def eal_argv(self, native):
         return eal_argv(native.to_json())

@@ -96,7 +96,8 @@ maximum_flow=1024
 
     def test_masstree(self):
         config = self.dir / "ix.cfg"
-        self.assertEqual(self.launch("ix"), self.expected(["--config", str(config)], {}) | dict(files=MTU))
+        self.assertEqual(self.launch("ix"), self.expected(["--config", str(config)], {}, LEFTOVERS[:-1] + [
+            "/dev/shm/ix", LEFTOVERS[-1]]) | dict(files=MTU))
         self.assertEqual(config.read_text(), self.CONFIG)
         self.assertEqual(list(self.dir.iterdir()), [config])
         self.launch("ix", mtu=9000, connections=3000, cpus=[4, 6], app=dict(threads=2))
