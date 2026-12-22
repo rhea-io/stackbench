@@ -58,25 +58,26 @@
 //! every write call that ntcp accepted bytes of (all the slices of a writev
 //! or sendmsg, or the writes of one buffer, are one call), and after
 //! setsockopt(TCP_NODELAY, 1) and shutdown(SHUT_WR) on a connection, which
-//! Linux pushes inside the call. A write call of one buffer without a probe
-//! makes its write and that push one turn of the network
-//! (`Network::write_turn`), the push's tick read after the write; a push
-//! that leaves more pushes on as any. A push sends that connection's output
-//! alone, again while it stops at ntcp's frame limit with backend room
-//! left; timers, input and the other connections' output stay with the
-//! drives. With autocorking (ntcp's `tcp.autocorking`, the configuration's
-//! "autocorking", on by default) a push on a device that completes frames
-//! later (DPDK) holds a small write while an earlier data frame of the
-//! connection is still in the device, as Linux's tcp_should_autocork; the
-//! next drive sends it. A push that held output, left output for want of
-//! backend room or stopped at the frame limit reports more work: the owner
-//! drives before it sleeps, and it sleeps no later than the earliest of its
-//! last drive's deadline and those its pushes reported since (`idle`). No
-//! write waits for a later flush (the hybrid flush that drove only the
-//! first write since the last flush at once is retired). The owner counts
-//! (`Shim`) how many events each epoll_wait returned, the drives of each
-//! kind and how long epoll_waits took and spun with nothing ready, and
-//! every read of the clock it makes (`Shim::clock_reads`).
+//! Linux pushes inside the call. A write call without a probe makes its
+//! write and that push one turn of the network (`Network::write_turn`, of
+//! several slices `Network::write_turn_vectored`), the push's tick read
+//! after the write; a push that leaves more pushes on as any. A push sends
+//! that connection's output alone, again while it stops at ntcp's frame
+//! limit with backend room left; timers, input and the other connections'
+//! output stay with the drives. With autocorking (ntcp's `tcp.autocorking`,
+//! the configuration's "autocorking", on by default) a push on a device
+//! that completes frames later (DPDK) holds a small write while an earlier
+//! data frame of the connection is still in the device, as Linux's
+//! tcp_should_autocork; the next drive sends it. A push that held output,
+//! left output for want of backend room or stopped at the frame limit
+//! reports more work: the owner drives before it sleeps, and it sleeps no
+//! later than the earliest of its last drive's deadline and those its
+//! pushes reported since (`idle`). No write waits for a later flush (the
+//! hybrid flush that drove only the first write since the last flush at
+//! once is retired). The owner counts (`Shim`) how many events each
+//! epoll_wait returned, the drives of each kind and how long epoll_waits
+//! took and spun with nothing ready, and every read of the clock it makes
+//! (`Shim::clock_reads`).
 //!
 //! Clock. Every drive, a flush's too, and every push reads the clock afresh
 //! for the tick it gives ntcp (`Owner::now`), never one taken before: a
@@ -2705,19 +2706,30 @@ impl Owner {
             // to the first it cannot take whole, and that many bytes are
             // the call's, as sendmsg's copy. The residence diagnostic
             // writes slice by slice, each with its timestamps.
-            if let [buffer] = buffers
-                && self.probe.is_none()
-            {
-                // One buffer and no probe: the write and the push that ends
-                // the call, if it does, in one turn of the network (the
-                // push's tick read after the write, as `now` reads it), as
-                // `written` pushes; a push that reports more goes on as
-                // `push`.
+            if self.probe.is_none() {
+                // No probe: the write and the push that ends the call, if
+                // it does, in one turn of the network (the push's tick read
+                // after the write, as `now` reads it), as `written` pushes;
+                // a push that reports more goes on as `push`.
                 let clock = self.clock_source();
                 let turn = &mut self.turn;
-                let status = self
-                    .net
-                    .write_turn(id, &buffer[skip..], nonblocking, clock, turn);
+                let status = if let [buffer] = buffers {
+                    self.net
+                        .write_turn(id, &buffer[skip..], nonblocking, clock, turn)
+                } else {
+                    let slices = buffers.iter().filter_map(|buffer| {
+                        let from = skip;
+                        skip = skip.saturating_sub(buffer.len());
+                        (from < buffer.len()).then(|| std::io::IoSlice::new(&buffer[from..]))
+                    });
+                    let mut vectored = std::mem::take(&mut self.vectored);
+                    let status = vectored.gather(slices, |rest| {
+                        self.net
+                            .write_turn_vectored(id, rest, nonblocking, clock, turn)
+                    });
+                    self.vectored = vectored;
+                    status
+                };
                 match status {
                     TurnStatus::Written => total += turn.accepted,
                     TurnStatus::Pushed | TurnStatus::PushFailed => {
@@ -2738,20 +2750,6 @@ impl Owner {
                     }
                     TurnStatus::WouldBlock => {}
                     TurnStatus::WriteFailed => failure = turn.error.take(),
-                }
-            } else if buffers.len() > 1 && self.probe.is_none() {
-                let slices = buffers.iter().filter_map(|buffer| {
-                    let from = skip;
-                    skip = skip.saturating_sub(buffer.len());
-                    (from < buffer.len()).then(|| std::io::IoSlice::new(&buffer[from..]))
-                });
-                let mut vectored = std::mem::take(&mut self.vectored);
-                let written = vectored.gather(slices, |rest| self.net.try_write_vectored(id, rest));
-                self.vectored = vectored;
-                match written {
-                    Ok(receipt) => total += receipt.accepted,
-                    Err(Error::WouldBlock(_)) => {}
-                    Err(e) => failure = Some(e),
                 }
             } else {
                 'buffers: for buffer in buffers {

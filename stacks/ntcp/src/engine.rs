@@ -156,10 +156,11 @@ impl Clock {
     }
 }
 
-/// What a whole-turn write did (`Engine::write_turn`), written in place by
-/// the engine; its TurnStatus tells which fields hold it. Flat, so that no
-/// nested Option<Result<..>> is moved across the vtable; the error alone,
-/// written only on a failure's cold path, is no plain value.
+/// What a whole-turn write did (`Engine::write_turn`, of slices
+/// `Engine::write_turn_vectored`), written in place by the engine; its
+/// TurnStatus tells which fields hold it. Flat, so that no nested
+/// Option<Result<..>> is moved across the vtable; the error alone, written
+/// only on a failure's cold path, is no plain value.
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct WriteTurn {
@@ -260,6 +261,37 @@ pub trait Engine {
     /// Network::try_write_vectored: `bufs` as one send, PUSH only on the
     /// last byte taken; partial at the first slice it cannot take whole.
     fn try_write_vectored(&mut self, id: ConnId, bufs: &[io::IoSlice<'_>]) -> Result<WriteReceipt>;
+    /// Network::write_turn_vectored (ntcp 30e50a08): `write_turn` of `bufs`
+    /// as one send, PUSH only on the last byte taken. In ntcp, slices that
+    /// together fit a segment take the path of a write of one buffer, more
+    /// that of try_write_vectored and push. The default makes it of those
+    /// two, so that a wrapper's hooks of either stay effective.
+    fn write_turn_vectored(
+        &mut self,
+        id: ConnId,
+        bufs: &[io::IoSlice<'_>],
+        push_short: bool,
+        clock: Clock,
+        turn: &mut WriteTurn,
+    ) -> TurnStatus {
+        let accepted = match self.try_write_vectored(id, bufs) {
+            Ok(receipt) => receipt.accepted,
+            Err(e) => return turn.write_failed(e),
+        };
+        turn.accepted = accepted;
+        let offered: usize = bufs.iter().map(|b| b.len()).sum();
+        if accepted == 0 || (accepted < offered && !push_short) {
+            return TurnStatus::Written;
+        }
+        turn.tick = clock.now();
+        match self.push(id, turn.tick) {
+            Ok(report) => {
+                turn.push = report;
+                TurnStatus::Pushed
+            }
+            Err(e) => turn.push_failed(e),
+        }
+    }
     /// A write with `options` (the residence diagnostic's timestamped ones).
     fn try_write_with(
         &mut self,
@@ -403,6 +435,33 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn try_write_vectored(&mut self, id: ConnId, bufs: &[io::IoSlice<'_>]) -> Result<WriteReceipt> {
         Network::try_write_vectored(self, id, bufs)
+    }
+    fn write_turn_vectored(
+        &mut self,
+        id: ConnId,
+        bufs: &[io::IoSlice<'_>],
+        push_short: bool,
+        clock: Clock,
+        turn: &mut WriteTurn,
+    ) -> TurnStatus {
+        match Network::write_turn_vectored(self, id, bufs, push_short, || clock.now()) {
+            Ok((accepted, None)) => {
+                turn.accepted = accepted;
+                TurnStatus::Written
+            }
+            Ok((accepted, Some((tick, Ok(report))))) => {
+                turn.accepted = accepted;
+                turn.tick = tick;
+                turn.push = report;
+                TurnStatus::Pushed
+            }
+            Ok((accepted, Some((tick, Err(e))))) => {
+                turn.accepted = accepted;
+                turn.tick = tick;
+                turn.push_failed(e)
+            }
+            Err(e) => turn.write_failed(e),
+        }
     }
     fn drain_timestamps(&mut self, out: &mut [TimestampEvent]) -> DrainReport {
         Network::drain_timestamps(self, out)
