@@ -654,6 +654,15 @@ static uint8_t __iip_tcp_beyond_window(const struct iip_tcp_conn *conn, const st
 	return ((uint32_t) win << conn->ws) < __iip_ntohl(PB_TCP(p->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(p->buf) - conn->acked_seq;
 }
 
+/* stackbench: the retransmission timeout a segment sent now gets */
+static uint32_t __iip_tcp_rto_ms(const struct iip_tcp_conn *conn)
+{
+	uint32_t rto_ms = (conn->rtt.srtt + 4 * conn->rtt.rttvar) * 200 /* tick is incremented every 200 ms by fast timer */;
+	if (!rto_ms)
+		return 200U;
+	return 60000U /* 60 sec */ < rto_ms ? 60000U : rto_ms;
+}
+
 /* stackbench: the receive window's free segments, 0 once the application holds
  * more than the limit: the window counts segments of the MSS, so smaller ones
  * the peer may send within the advertised bytes can pass the count */
@@ -2469,6 +2478,12 @@ static uint16_t iip_run(void *_mem, uint8_t mac[], uint32_t ip4_be, void *pkt[],
 												}
 											} else {
 												s->monitor.tcp.rx_pkt_winupdate++;
+												if (conn->head[2][0] && __iip_tcp_beyond_window(conn, conn->head[2][0], conn->peer_win, opaque)
+														&& !__iip_tcp_beyond_window(conn, conn->head[2][0], __iip_ntohs(PB_TCP(p->buf)->win_be), opaque)) {
+													/* stackbench: the window opened over a probe the peer refused: resend it now, not after its backed-off timeout */
+													conn->head[2][0]->tcp.rto_ms = __iip_tcp_rto_ms(conn);
+													conn->head[2][0]->ts = now_ms - conn->head[2][0]->tcp.rto_ms - 1;
+												}
 												IIP_OPS_DEBUG_PRINTF("%p Received Window Update\n", (void *) conn);
 											}
 										} else { /* packet has the payload */
@@ -3550,10 +3565,25 @@ received_payload:
 											__iip_ntohl(PB_TCP(p->buf)->seq_be), (uint32_t) PB_TCP_PAYLOAD_LEN(p->buf), conn->acked_seq);*/
 									if (((uint32_t) conn->peer_win << conn->ws) < (__iip_ntohl(PB_TCP(p->buf)->seq_be) + (uint32_t) PB_TCP_PAYLOAD_LEN(p->buf)) + PB_TCP_HDR_HAS_FIN(p->buf) - conn->acked_seq /* len to be filled on the rx side */) {
 										/* no space to be sent on the rx side, postpone tx */
-										/* stackbench: but a timed-out segment (head[3]) goes anyway (RFC 9293 3.8.6): it was counted as resent */
+										/* stackbench: but a timed-out segment (head[3]) goes anyway (RFC 9293 3.8.6): it was counted as resent;
+										 * and new data with nothing in flight goes after an RTO, as the window probe (3.8.6.1) that head[2]'s
+										 * timer repeats: no ACK is due that would show a window update the peer sent and the network lost */
 										if (queue != conn->head[3]) {
-											s->monitor.tcp.fc_stop++;
-											break;
+											if (conn->head[2][0]) {
+												s->monitor.tcp.fc_stop++;
+												break;
+											}
+											if (!p->tcp.rto_ms) {
+												p->tcp.rto_ms = __iip_tcp_rto_ms(conn);
+												p->ts = now_ms;
+											}
+											if (now_ms - p->ts <= p->tcp.rto_ms) {
+												uint32_t _next_us_tmp = (p->tcp.rto_ms - (now_ms - p->ts)) * 1000U;
+												if (_next_us_tmp < _next_us)
+													_next_us = _next_us_tmp;
+												s->monitor.tcp.fc_stop++;
+												break;
+											}
 										}
 									}
 								}

@@ -595,6 +595,41 @@ static void window_refused_case(uint32_t iss, unsigned refused, void *opaque)
 	finish(&f, 1, opaque);
 }
 
+static void persist_case(uint32_t iss, unsigned refused, void *opaque)
+{
+	struct fixture f;
+	start(&f, iss, 16, 0, 1, opaque);
+	struct pb *p = send_data(&f, opaque);
+	run(&f, NULL, 0, opaque);
+	REQUIRE(!tx_data && f.c.head[1][0] == p && !f.c.head[2][0]);
+	/* The window update that would release the segment is lost and nothing is
+	 * in flight: after an RTO the segment itself is the probe (3.8.6.1). */
+	clock_ms = p->tcp.rto_ms;
+	run(&f, NULL, 0, opaque);
+	REQUIRE(!tx_data);
+	clock_ms++;
+	run(&f, NULL, 0, opaque);
+	REQUIRE(tx_data == 1 && f.c.head[2][0] == p);
+	for (unsigned i = 1; i <= refused; i++) {
+		/* A closed window refuses it, and the timer repeats it. */
+		receive(&f, f.c.acked_seq, 16, 0, 0, 0, opaque);
+		REQUIRE(tx_data == i && !acked);
+		expire(&f, opaque);
+		REQUIRE(tx_data == i + 1 && !closed);
+		REQUIRE(f.c.state == __IIP_TCP_STATE_ESTABLISHED);
+	}
+	if (refused) {
+		receive(&f, f.c.acked_seq, 16, 0, 0, 0, opaque);
+		/* The window opens: resend now, not after the backed-off timeout. */
+		clock_ms++;
+		receive(&f, f.c.acked_seq, 65535, 0, 0, 0, opaque);
+		REQUIRE(tx_data == refused + 2);
+	}
+	receive(&f, ntohl(f.c.seq_be), 65535, 0, 0, 0, opaque);
+	REQUIRE(!f.c.head[2][0]);
+	finish(&f, 1, opaque);
+}
+
 #ifndef NATIVE_SACK_TEST
 int main(int argc, char **argv)
 {
@@ -649,6 +684,9 @@ int main(int argc, char **argv)
 	CASE("wrap-rto-stale-window", rto_stale_window_case(UINT32_MAX - 15, 0, opaque));
 	CASE("window-refused", window_refused_case(1000, 3 * IIP_CONF_TCP_RETRANS_CNT, opaque));
 	CASE("wrap-window-refused", window_refused_case(UINT32_MAX - 15, 3 * IIP_CONF_TCP_RETRANS_CNT, opaque));
+	CASE("persist-accepted", persist_case(1000, 0, opaque));
+	CASE("persist-refused", persist_case(1000, 3 * IIP_CONF_TCP_RETRANS_CNT, opaque));
+	CASE("wrap-persist-refused", persist_case(UINT32_MAX - 15, 1, opaque));
 	CASE("syn", control_case(0, 1, opaque));
 	CASE("fin", control_case(1000, 0, opaque));
 	CASE("wrap-fin", control_case(UINT32_MAX - 1, 0, opaque));
