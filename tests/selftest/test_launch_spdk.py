@@ -59,7 +59,8 @@ class SpdkTest(test_launch.Host):
     def test_on_ntcp(self):
         # the target's reactors are the lcores of ntcp's EAL, one per owner
         self.assertEqual(self.launch("ntcp", cpus=[1, 2], **LOAD), dict(
-            nic="shared", modules=test_launch.RDMA, leftovers=["/var/run/dpdk/rte", "/var/tmp/dpdk_net_mlx5_*", SPDK_EAL], processes=[
+            nic="shared", modules=test_launch.RDMA, leftovers=["/var/run/dpdk/rte", "/var/tmp/dpdk_net_mlx5_*", SPDK_EAL],
+            retransmits=self.ntcp_retransmits("2"), processes=[
                 dict(name="nvmf_tgt_userspace", argv=target(self.dir), env=dict(NTCP_MUX_CONFIG=f"{self.dir}/ntcp.json"),
                      cpus=[1], ready=dict(log=r"bench ready\."), stop="SIGINT")]))
         config = json.loads((self.dir / "ntcp.json").read_text())

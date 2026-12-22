@@ -17,6 +17,7 @@ for path in (support.TESTS / "launch", *(support.TESTS / "benchmarks" / app for 
 
 import launch  # noqa: E402
 import parts  # noqa: E402
+import stack_ntcp  # noqa: E402
 import stacks  # noqa: E402
 from stacks import StackError  # noqa: E402
 
@@ -55,6 +56,11 @@ class Host(unittest.TestCase):
         cell = dict(self.cell, stack=on, paths={} if on == "linux" else dict(backendLibs=self.libs, custom_dpdk=self.dpdk))
         return launch.launch(cell, json.dumps(self.given(**changes)), self.root)
 
+    def ntcp_retransmits(self, cpus):
+        """ntcp's "retransmits", read on the CPUs <cpus>."""
+        return [sys.executable, "-IBc", stack_ntcp.COUNT, str(self.dir / "ntcp-status.json"), cpus,
+                str(support.TESTS / "launch"), str(support.TESTS)]
+
     def refused(self, message, on="linux", **changes):
         with self.assertRaisesRegex(StackError, message):
             self.launch(on, **changes)
@@ -73,7 +79,8 @@ class LaunchTest(Host):
     def test_masstree_on_ntcp(self):
         config = str(self.dir / "ntcp.json")
         self.assertEqual(self.launch("ntcp", cpus=[1, 2, 3]), dict(
-            nic="shared", modules=RDMA, leftovers=["/var/run/dpdk/rte", "/var/tmp/dpdk_net_mlx5_*"], processes=[
+            nic="shared", modules=RDMA, leftovers=["/var/run/dpdk/rte", "/var/tmp/dpdk_net_mlx5_*"],
+            retransmits=self.ntcp_retransmits("2"), processes=[
             dict(name="mtd", argv=[f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117"],
                  env=dict(NTCP_MUX_CONFIG=config), cpus=[1], ready=dict(evalsync=True), stop="SIGINT")]))
         self.assertEqual([path.name for path in self.dir.iterdir()], ["ntcp.json"])
@@ -88,6 +95,8 @@ class LaunchTest(Host):
         self.assertEqual((config["cpus"], config["housekeeping_cpus"], config["owners"], config["mtu"],
                           config["max_connections"]), ([4, 6], [8], 2, 9000, 3000))
         self.assertEqual((found["processes"][0]["cpus"], found["processes"][0]["argv"][2]), ([4, 6], "--threads=2"))
+        # its retransmissions are read on the status writer's CPU
+        self.assertEqual(found["retransmits"], self.ntcp_retransmits("8"))
         # an Intel port leaves its kernel driver, and takes no mlx5 device argument
         found = self.launch("ntcp", cpus=[1, 2], nic=dict(interface="eno1", pci=PCI, driver="i40e"))
         self.assertEqual((found["nic"], found["modules"]), ("vfio-pci", [["vfio-pci"]]))

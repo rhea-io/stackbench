@@ -1,15 +1,20 @@
 """bin/stackbench-launch (tests/launch) on the stacks that live in the application, with no daemon: what each cell
 prints and writes."""
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
+import time
 from unittest import mock
 
 from selftest import test_launch
 from selftest.test_launch_daemons import SPDK, SPDK_LOAD
 
 from parts import in_directory
+import stack_ntcp
 from stacks import StackError, native
 
 VARIANT, PCI, RDMA = test_launch.VARIANT, test_launch.PCI, test_launch.RDMA
@@ -289,6 +294,166 @@ class SeastarTest(Eal):
         # 1024 + 12 x 1000 MiB, and 256 pages
         self.refused("seastar needs 6768 free hugepages of 2048 kB; the host has 4700 ", "seastar", connections=1000)
         self.refusals("seastar")
+
+
+class Shim(threading.Thread):
+    """ntcp's status writer (stacks/ntcp/src/status.rs): it answers the latest request alone, each token once, owner o
+    <delays>[o] seconds after the request (None: never) with its counters, <counts>[o] more segments retransmitted at each
+    answer. `tokens`: the requests it took."""
+
+    def __init__(self, path, counts, delays=None, **header):
+        super().__init__(daemon=True)
+        self.path, self.counts, self.delays = path, counts, delays or [0] * len(counts)
+        self.header = dict(schema=native.NTCP_STATUS_SCHEMA, address="10.10.1.2") | header
+        self.members = [dict(owner=owner, address="10.10.1.2", state="running", listening=[2117], snapshot=None)
+                        for owner in range(len(counts))]
+        self.tokens, self.total, self.ended = [], [0] * len(counts), threading.Event()
+        self.write()
+
+    def write(self):
+        temporary = self.path.with_name(self.path.name + ".tmp")
+        temporary.write_text(json.dumps(dict(self.header, members=self.members)))
+        temporary.replace(self.path)
+
+    def counters(self, owner):
+        self.total[owner] += self.counts[owner]
+        return dict(retransmitted_segments=self.total[owner], timeout_retransmitted_segments=1)
+
+    def run(self):
+        since, waiting = 0, []
+        while not self.ended.wait(0.001):
+            token = native.requested_snapshot(dict(status=str(self.path)))
+            if token is not None and token not in self.tokens[-1:]:
+                self.tokens.append(token)
+                since, waiting = time.monotonic(), list(range(len(self.members)))
+            due = [owner for owner in waiting if self.delays[owner] is not None
+                   and time.monotonic() >= since + self.delays[owner]]
+            for owner in due:
+                self.members[owner]["snapshot"] = dict(token=self.tokens[-1], counters=self.counters(owner))
+                waiting.remove(owner)
+            if due:
+                self.write()
+
+
+class NtcpRetransmitsTest(test_launch.Host):
+    def setUp(self):
+        super().setUp()
+        self.status = self.dir / native.NTCP_STATUS
+
+    def shim(self, *args, **options):
+        shim = Shim(self.status, *args, **options)
+        shim.start()
+        self.addCleanup(shim.join)
+        self.addCleanup(shim.ended.set)
+        return shim
+
+    def count(self):
+        return stack_ntcp.retransmitted(str(self.status))
+
+    def fails(self, message, seconds=0.1):
+        with mock.patch.object(native, "NTCP_SNAPSHOT_SECONDS", seconds), \
+                self.assertRaisesRegex(StackError, message):
+            self.count()
+
+    def test_the_command_from_outside(self):
+        # as a runner starts it: nothing but the output's own words, on a CPU this test may run on
+        cpu = min(os.sched_getaffinity(0))
+        for threads, counts in ((1, [3]), (2, [3, 40])):
+            with self.subTest(threads=threads):
+                argv = self.launch("ntcp", app=dict(threads=threads),
+                                   cpus=[*range(1000, 1000 + threads), cpu])["retransmits"]
+                shim = Shim(self.status, counts, delays=[0.03 * owner for owner in range(threads)])
+                shim.start()
+                try:
+                    # each call has a snapshot of its own
+                    for calls in (1, 2):
+                        found = subprocess.run(argv, cwd="/", env={}, capture_output=True, text=True)
+                        self.assertEqual((found.returncode, found.stdout, found.stderr),
+                                         (0, f"{calls * sum(counts)}\n", ""))
+                    self.assertEqual(len(set(shim.tokens)), 2)
+                finally:
+                    shim.ended.set()
+                    shim.join()
+                self.assertEqual({path.name for path in self.dir.iterdir()},
+                                 {"ntcp.json", "ntcp-status.json", "ntcp-status.json.snapshot"})
+                for path in self.dir.iterdir():
+                    path.unlink()
+        # no count is never 0
+        found = subprocess.run(argv, cwd="/", env={}, capture_output=True, text=True)
+        self.assertEqual((found.returncode, found.stdout, found.stderr), (
+            1, "", f"ntcp's retransmitted segments: {self.status}: no such file: ntcp has not started\n"))
+
+    def test_what_is_no_count(self):
+        self.fails("no such file: ntcp has not started")
+        self.shim([1], schema="ntcp-mux-status-v4")
+        self.fails("not an ntcp-mux-status-v5 status")
+
+    def test_an_owner_that_does_not_answer(self):
+        self.shim([1, 1], delays=[0, None])
+        self.fails(r"owner 1 did not answer the counter snapshot in [\d.]+ s")
+
+    def test_a_status_left_by_a_server_that_is_gone(self):
+        # killed after it answered a request
+        native.request_snapshot(dict(status=str(self.status)), "old")
+        shim = Shim(self.status, [5])
+        shim.members[0]["snapshot"] = dict(token="old", counters=shim.counters(0))
+        shim.write()
+        self.fails(r"owner 0 did not answer the counter snapshot in [\d.]+ s")
+        # and stopped
+        shim.members[0]["state"] = "finished"
+        shim.write()
+        self.fails("owner 0 is finished, not running")
+
+    def test_an_answer_without_the_count(self):
+        for counters in (dict(timeouts=1), dict(retransmitted_segments=None)):
+            with self.subTest(counters=counters):
+                shim = Shim(self.status, [1, 1])
+                shim.counters = lambda owner: counters if owner else dict(retransmitted_segments=1)
+                shim.start()
+                try:
+                    self.fails("owner 1 has no count retransmitted_segments", 5)
+                finally:
+                    shim.ended.set()
+                    shim.join()
+        self.shim([])
+        self.fails("names no owner")
+
+    def test_beside_another_reader(self):
+        # the status holds the latest request's answers alone: whoever asks second waits until the first has read its own
+        server = dict(status=str(self.status))
+        for first in ("command", "other"):
+            with self.subTest(first=first), ThreadPoolExecutor(2) as pool:
+                shim = Shim(self.status, [1, 1], delays=[0, 0.05])
+                shim.start()
+                try:
+                    readers = dict(command=self.count, other=lambda: native.snapshot(server, "other")[1])
+                    begun = {first: pool.submit(readers.pop(first))}
+                    while not shim.tokens and not begun[first].done():
+                        time.sleep(0.001)
+                    begun |= {name: pool.submit(reader) for name, reader in readers.items()}
+                    self.assertEqual((begun["other"].result(), begun["command"].result()),
+                                     ([], 2 if first == "command" else 4))
+                    self.assertEqual((len(shim.tokens), shim.tokens.index("other")), (2, first == "command"))
+                finally:
+                    shim.ended.set()
+                    shim.join()
+                for path in self.dir.iterdir():
+                    path.unlink()
+
+    def test_several_at_once(self):
+        shim = self.shim([1, 1], delays=[0, 0.01])
+        with ThreadPoolExecutor(8) as pool:
+            found = [future.result() for future in [pool.submit(self.count) for _ in range(8)]]
+        self.assertEqual(sorted(found), [2 * n for n in range(1, 9)])
+        self.assertEqual(len(set(shim.tokens)), 8)
+
+    def test_several_without_an_answer_take_no_longer_than_one(self):
+        self.shim([1], delays=[None])
+        started = time.monotonic()
+        with ThreadPoolExecutor(8) as pool, mock.patch.object(native, "NTCP_SNAPSHOT_SECONDS", 0.5):
+            for future in [pool.submit(self.count) for _ in range(8)]:
+                self.assertRaisesRegex(StackError, "owner 0 did not answer", future.result)
+        self.assertLess(time.monotonic() - started, 2)
 
 
 class InDirectoryTest(test_launch.Host):

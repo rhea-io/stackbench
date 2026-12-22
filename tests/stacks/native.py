@@ -31,10 +31,12 @@ which owner a TCP flow belongs to (flow_owner(), toeplitz()).
 from dataclasses import dataclass, field
 import decimal
 from decimal import Decimal
+import fcntl
 import hashlib
 import ipaddress
 import json
 import math
+import os
 from pathlib import Path
 import re
 import time
@@ -1379,16 +1381,24 @@ def unanswered(status, token):
 def snapshot(native, token, sleep=time.sleep, poll=0.02):
     """Ask every owner of the server of <native> for a counter snapshot answering
     <token> and wait until each answered or NTCP_SNAPSHOT_SECONDS passed. Returns
-    (the status then, the owners that did not answer, the seconds waited)."""
-    request_snapshot(native, token)
+    (the status then, the owners that did not answer, the seconds waited). A request
+    takes the place of the one before and its answers that of theirs, so one reader
+    asks at a time, whatever its process: each locks the status file's directory until
+    it has read its answers, and its seconds count the wait for that lock."""
     started = time.monotonic()
     end = started + NTCP_SNAPSHOT_SECONDS
-    while True:
-        status = server_status(native)
-        waiting = unanswered(status, token)
-        if not waiting or time.monotonic() >= end:
-            return status, waiting, round(time.monotonic() - started, 3)
-        sleep(poll)
+    directory = os.open(Path(native["status"]).parent, os.O_RDONLY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        request_snapshot(native, token)
+        while True:
+            status = server_status(native)
+            waiting = unanswered(status, token)
+            if not waiting or time.monotonic() >= end:
+                return status, waiting, round(time.monotonic() - started, 3)
+            sleep(poll)
+    finally:
+        os.close(directory)
 
 
 def toeplitz(key, data):
