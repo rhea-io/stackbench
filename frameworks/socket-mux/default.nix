@@ -321,8 +321,8 @@ let
       '';
     };
 
-  # An owner that polls the gvisor adapter with timeout 0, against the kernel's
-  # TCP over a veth pair (no NIC, no root). Run its
+  # An owner that polls the gvisor adapter with timeout 0, and what a connection's
+  # buffers hold, against the kernel's TCP over a veth pair (no NIC, no root). Run its
   # bin/run-gvisor-poll-veth-tests OWNER_CPU PEER_CPU on a host.
   gvisorPollVeth = { mux, stdenv, build_type }:
     stdenv.mkDerivation {

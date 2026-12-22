@@ -17,7 +17,7 @@ def run(*args):
 with tempfile.TemporaryDirectory(prefix="gvisor-contract-") as temp:
     tmp = Path(temp)
     # Unexercised ABI calls fail explicitly instead of falling back to Linux.
-    special = {"init", "fini", "socket", "fcntl", "epoll_create", "epoll_ctl", "epoll_wait", "close", "recv", "sendmsg"}
+    special = {"set_send_buffer", "init", "fini", "socket", "fcntl", "epoll_create", "epoll_ctl", "epoll_wait", "close", "recv", "sendmsg"}
     mocks = '#include <gvisor_netstack.h>\n#include <errno.h>\n'
     for result, name, args in re.findall(r"(int|ssize_t) gvisor_(\w+)\((.*?)\);", (SDK / "gvisor_netstack.h").read_text(), re.S):
         if name not in special:
@@ -36,8 +36,10 @@ with tempfile.TemporaryDirectory(prefix="gvisor-contract-") as temp:
 #include "stack_exec_backend.h"
 #define FD 100000003
 #define EP 100000005
-static int calls, fini, wait_timeout, error, empty, yields;
+static int calls, fini, wait_timeout, error, empty, yields, sized;
 static struct epoll_event saved;
+int gvisor_set_send_buffer(char *bytes)
+{ assert(!calls); if(!bytes) { sized=0; return 0; } if(strcmp(bytes,"33554432")) return -EINVAL; sized=1; return 0; }
 int gvisor_init(char *dev, char *addr, char *gw)
 { assert(!strcmp(dev,"mock0") && !strcmp(addr,"192.0.2.2/24") && !gw); ++calls; return 0; }
 int gvisor_fini(void) { ++fini; return 0; }
@@ -66,15 +68,20 @@ static void worker(struct stack_worker *w,void *arg)
     assert(mux_socket(AF_INET,SOCK_STREAM,0)==FD);
     stack_worker_ready(w);
 }
-int main(void)
+int main(int argc,char **argv)
 {
     alarm(10);
+    char *send_buffer=argc>1 ? argv[1] : NULL;
     struct mux_initializer init={.program="test"};
     ERROR(mux_init(&init),EINVAL);
     setenv("GVISOR_INTERFACE","mock0",1); setenv("GVISOR_ADDRESS","192.0.2.2/24",1);
     unsetenv("GVISOR_GATEWAY");
     init.argc=1; ERROR(mux_init(&init),EINVAL); init.argc=0;
-    assert(mux_init(&init)==0 && mux_backend==MUX_BACKEND_GVISOR);
+    /* The bridge's refusal of a send buffer ends the start-up before the stack is made. */
+    setenv("GVISOR_SEND_BUFFER","32M",1); ERROR(mux_init(&init),EINVAL); assert(!calls);
+    if(send_buffer) setenv("GVISOR_SEND_BUFFER",send_buffer,1); else unsetenv("GVISOR_SEND_BUFFER");
+    sized=!send_buffer;
+    assert(mux_init(&init)==0 && mux_backend==MUX_BACKEND_GVISOR && sized==!!send_buffer);
     int before=calls;
     ERROR(mux_socket(AF_INET,SOCK_STREAM,0),EPERM); assert(calls==before);
     /* SPDK's native EAL threads initialize directly, without executor membership. */
@@ -173,4 +180,6 @@ int main(void)
         test.write_text(common + body)
         run(os.environ.get("CC", "cc"), "-DUSE_GVISOR", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-pthread", f"-I{SDK}", f"-I{tmp}", f"-I{ROOT / 'frameworks/stack-executor/include'}", *[f"-I{ROOT / p}" for p in includes], str(test), str(tmp / "mocks.c"), *[str(ROOT / p) for p in sources], "-o", str(tmp / name))
         run(str(tmp / name))
+        if name == "socket":
+            run(str(tmp / name), "33554432")
         print(f"{name}: PASS")

@@ -225,13 +225,16 @@ if(BACKEND STREQUAL "ntcp")
 endif()
 
 if(BACKEND STREQUAL "gvisor")
-    # An owner that polls with timeout 0 against the kernel's TCP over a veth
-    # pair. It needs a network namespace, two CPUs and their timing:
-    # run-gvisor-poll-veth-tests runs it on a host, never CTest.
-    add_executable(gvisor_poll_veth gvisor_poll_veth.c)
-    target_compile_options(gvisor_poll_veth PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-    target_link_libraries(gvisor_poll_veth PRIVATE socket_mux)
-    install(TARGETS gvisor_poll_veth)
+    # An owner that polls with timeout 0, and a connection's buffers, against the
+    # kernel's TCP over a veth pair. They need a network namespace, and the first
+    # two CPUs and their timing: run-gvisor-poll-veth-tests runs them on a host,
+    # never CTest.
+    foreach(test gvisor_poll_veth gvisor_buffers_veth)
+        add_executable(${test} ${test}.c)
+        target_compile_options(${test} PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+        target_link_libraries(${test} PRIVATE socket_mux)
+        install(TARGETS ${test})
+    endforeach()
 endif()
 
 if(MUX_LATENCY_TRACE)
