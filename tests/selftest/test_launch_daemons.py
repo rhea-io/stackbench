@@ -13,6 +13,8 @@ import stacks
 
 VARIANT, PCI, RDMA = test_launch.VARIANT, test_launch.PCI, test_launch.RDMA
 MTD = [f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117"]
+# The port's MTU, which the daemon changes and the runner restores.
+MTU = {"/sys/class/net/eno1/mtu": "1500"}
 
 
 class CaladanTest(test_launch.Host):
@@ -54,7 +56,8 @@ class CaladanTest(test_launch.Host):
         device = "rm -f /dev/ksched && mknod -m 600 /dev/ksched c 280 0"
         self.assertEqual(self.launch("caladan", cpus=[1, 2, 3, 4]), dict(
             nic="shared", modules=[*RDMA, [str(ksched / "ksched.ko"), "enable_pmu=0", "nouintr=1"]],
-            files={"/proc/sys/vm/max_map_count": "16777216", "/proc/sys/kernel/shm_rmid_forced": "1"},
+            files={"/sys/class/net/eno1/mtu": "1500", "/proc/sys/vm/max_map_count": "16777216",
+                   "/proc/sys/kernel/shm_rmid_forced": "1"},
             leftovers=self.LEFTOVERS, processes=[
                 dict(name="ksched-device", argv=["/bin/sh", "-c", device], env={}, cpus=[2, 3], ready=dict(exit=0),
                      stop="SIGINT"),
@@ -132,7 +135,7 @@ class TasTest(test_launch.Host):
 
     def test_masstree(self):
         self.assertEqual(self.launch("tas", cpus=[1, 2, 3, 4]), dict(
-            nic="shared", modules=RDMA, leftovers=self.LEFTOVERS, processes=[
+            nic="shared", modules=RDMA, leftovers=self.LEFTOVERS, files=MTU, processes=[
                 dict(name="tas-dp", argv=["/libs/bin/tas-dp", "--ip-addr=10.10.1.2/24", "--fp-cores-max=1",
                                           "--fp-no-autoscale", "--fp-no-ints", "--shm-len=4294967296", "--dpdk-extra=-a",
                                           f"--dpdk-extra={PCI}", "--dpdk-extra=--socket-mem=1024", "--dpdk-extra=-l",
@@ -142,7 +145,9 @@ class TasTest(test_launch.Host):
         self.assertEqual(list(self.dir.iterdir()), [])
 
     def test_two_threads_at_9000(self):
-        tas, mtd = self.launch("tas", cpus=[1, 2, 5, 7, 9], app=dict(threads=2), mtu=9000)["processes"]
+        found = self.launch("tas", cpus=[1, 2, 5, 7, 9], app=dict(threads=2), mtu=9000)
+        self.assertEqual(found["files"], {"/sys/class/net/eno1/mtu": "9000"})
+        tas, mtd = found["processes"]
         self.assertEqual((tas["cpus"], tas["argv"][2], tas["argv"][6], tas["argv"][-2:]), (
             [5, 7, 9], "--fp-cores-max=2", "--mtu=9000", ["--dpdk-extra=5,7,9", "--dpdk-extra=--main-lcore=5"]))
         self.assertEqual(mtd["cpus"], [1, 2])

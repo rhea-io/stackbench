@@ -26,6 +26,14 @@ def dpdk_host(given, leftovers=()):
     return found | (dict(leftovers=list(leftovers)) if leftovers else {})
 
 
+def port_mtu(given):
+    """The output's "files" entry that has the runner restore the port's MTU: DPDK's mlx5 driver gives the kernel's
+    interface the MTU its application configures the port with (25.07, mlx5_dev_configure()), and it stays."""
+    nic = given["nic"]
+    return {f"/sys/class/net/{nic['interface']}/mtu": str(given["mtu"])} \
+        if NICS[nic["driver"]]["dpdk"] == "bifurcated" else {}
+
+
 class App:
     # The process's name, the signal of its clean exit and listen()'s backlog on the load port.
     name = stop = listen_backlog = None

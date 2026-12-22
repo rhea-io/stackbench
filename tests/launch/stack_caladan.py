@@ -16,7 +16,7 @@ import subprocess
 
 from stacks import NICS, native, platform, require
 
-from parts import EVALSYNC, Stack, dpdk_host, process
+from parts import EVALSYNC, Stack, dpdk_host, port_mtu, process
 
 # As the guest loads it (tests/guest/agent/guest.py KSCHED_PARAMS, KSCHED_MAJOR).
 KSCHED_PARAMS = ("enable_pmu=0", "nouintr=1")
@@ -48,8 +48,10 @@ class Caladan(Stack):
     def host(self, given, configured):
         host = dpdk_host(given, LEFTOVERS)
         host["modules"] += self.modules(given, configured)
-        return host | dict(files={f"/proc/sys/{name.replace('.', '/')}": value for name, _, value in
-                                  (setting.partition("=") for setting in platform.CALADAN_SYSCTLS)})
+        sysctls = (setting.partition("=") for setting in platform.CALADAN_SYSCTLS)
+        # iokerneld configures the port with IOKERNEL_MAX_MTU, whatever host_mtu is
+        return host | dict(files=port_mtu(given) | {f"/proc/sys/{name.replace('.', '/')}": value
+                                                    for name, _, value in sysctls})
 
     def modules(self, given, configured):
         """ksched and its parameters, before it fake_idle where a module root brings it and the host has no cpuidle
