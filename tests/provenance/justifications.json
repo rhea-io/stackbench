@@ -109,6 +109,23 @@
     }
    ]
   },
+  "Shim yield after an empty epoll_wait with timeout 0": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Port-necessary: an owner that polls with timeout 0 and never waits (SPDK's reactor) keeps Go's P, one per owner, between its calls, and netstack's goroutines get it only when sysmon takes it, after 10 ms or more. The shim gives it up after each empty poll (runtime.Gosched, 5 us). On one CPU over a veth pair SPDK went from 415-497 to 1,829-1,894 operations of 128 KiB per second. Polls that wait or return events are unchanged.",
+   "cites": [
+    {
+     "file": "frameworks/socket-mux/src/gvisor.c",
+     "regex": "^/\\* An empty poll lets the netstack run\\. An owner that polls with timeout 0 and$"
+    },
+    {
+     "file": "stacks/gvisor/bridge/abi.go",
+     "regex": "^func gvisor_yield\\(\\) \\{ runtime\\.Gosched\\(\\) \\}$"
+    }
+   ]
+  },
   "PACKET_IGNORE_OUTGOING on the AF_PACKET socket": {
    "modes": [
     "native",

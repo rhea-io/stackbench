@@ -475,6 +475,20 @@
    "differs": true,
    "differs_note": "a shim-only bound with no stock counterpart",
    "observation": "no runtime observation"
+  },
+  {
+   "setting": "Shim yield after an empty epoll_wait with timeout 0",
+   "category": "H",
+   "our": {
+    "file": "frameworks/socket-mux/src/gvisor.c",
+    "regex": "^    if \\(rc == 0 && timeout == 0\\) (gvisor_yield)\\(\\);$"
+   },
+   "stock": {
+    "none": "no shim in runsc"
+   },
+   "differs": true,
+   "differs_note": "a shim-only call with no stock counterpart",
+   "observation": "no runtime observation"
   }
  ]
 }
