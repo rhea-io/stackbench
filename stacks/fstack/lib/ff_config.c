@@ -30,6 +30,7 @@
 #include <stdint.h>
 #include <getopt.h>
 #include <ctype.h>
+#include <errno.h>
 #include <arpa/inet.h>
 #include <rte_config.h>
 #include <rte_string_fns.h>
@@ -539,6 +540,35 @@ err:
 #endif
 
 static int
+ff_parse_u16(const char *value, uint16_t min, uint16_t max,
+    uint16_t *out)
+{
+    errno = 0;
+    char *endptr = NULL;
+    unsigned long v = strtoul(value, &endptr, 10);
+    if (errno != 0 || endptr == value || *endptr != '\0' ||
+        v < min || v > max) {
+        return 0;
+    }
+    *out = (uint16_t)v;
+    return 1;
+}
+
+static int
+ff_parse_mbuf_mode(const char *value, enum ff_mbuf_mode *out)
+{
+    if (strcmp(value, "large") == 0) {
+        *out = FF_MBUF_MODE_LARGE;
+        return 1;
+    }
+    if (strcmp(value, "scatter") == 0) {
+        *out = FF_MBUF_MODE_SCATTER;
+        return 1;
+    }
+    return 0;
+}
+
+static int
 port_cfg_handler(struct ff_config *cfg, const char *section,
     const char *name, const char *value) {
 
@@ -563,6 +593,7 @@ port_cfg_handler(struct ff_config *cfg, const char *section,
             pconf->nb_lcores = ff_global_cfg.dpdk.nb_procs;
             memcpy(pconf->lcore_list, ff_global_cfg.dpdk.proc_lcore,
                    pconf->nb_lcores*sizeof(uint16_t));
+            pconf->mtu = FF_MTU_DEFAULT;
         }
         cfg->dpdk.port_cfgs = pc;
     }
@@ -607,6 +638,8 @@ port_cfg_handler(struct ff_config *cfg, const char *section,
         }
     } else if (strcmp(name, "vip_ifname") == 0) {
         cur->vip_ifname = strdup(value);
+    } else if (strcmp(name, "mtu") == 0) {
+        return ff_parse_u16(value, FF_MTU_MIN, UINT16_MAX, &cur->mtu);
     }
 
 #ifdef FF_IPFW
@@ -986,6 +1019,13 @@ ini_parse_handler(void* user, const char* section, const char* name,
         pconfig->dpdk.pkt_tx_delay = atoi(value);
     } else if (MATCH("dpdk", "symmetric_rss")) {
         pconfig->dpdk.symmetric_rss = atoi(value);
+    } else if (MATCH("dpdk", "mtu_enable")) {
+        pconfig->dpdk.mtu_enable = atoi(value);
+    } else if (MATCH("dpdk", "max_mtu")) {
+        return ff_parse_u16(value, FF_MTU_DEFAULT, UINT16_MAX,
+            &pconfig->dpdk.max_mtu);
+    } else if (MATCH("dpdk", "mbuf_mode")) {
+        return ff_parse_mbuf_mode(value, &pconfig->dpdk.mbuf_mode);
     } else if (MATCH("kni", "enable")) {
         pconfig->kni.enable= atoi(value);
     } else if (MATCH("kni", "console_packets_ratelimit")) {
@@ -1280,6 +1320,17 @@ ff_check_config(struct ff_config *cfg)
         CHECK_VALID(netmask);
         CHECK_VALID(broadcast);
         CHECK_VALID(gateway);
+        if (cfg->dpdk.mtu_enable) {
+            if (pc->mtu > cfg->dpdk.max_mtu) {
+                fprintf(stderr, "port%d mtu %u exceeds max_mtu %u\n",
+                    portid, pc->mtu, cfg->dpdk.max_mtu);
+                return -1;
+            }
+        } else if (pc->mtu != FF_MTU_DEFAULT) {
+            fprintf(stderr, "port%d mtu %u requires mtu_enable=1\n",
+                portid, pc->mtu);
+            return -1;
+        }
         // check if the lcores in lcore_list are enabled.
         int k;
         for (k = 0; k < pc->nb_lcores; k++) {
@@ -1327,6 +1378,10 @@ ff_default_config(struct ff_config *cfg)
     cfg->dpdk.numa_on = 1;
     cfg->dpdk.promiscuous = 1;
     cfg->dpdk.pkt_tx_delay = BURST_TX_DRAIN_US;
+
+    cfg->dpdk.mtu_enable = 0;
+    cfg->dpdk.max_mtu = FF_MTU_JUMBO_DEFAULT;
+    cfg->dpdk.mbuf_mode = FF_MBUF_MODE_LARGE;
 
     /* KNI ratelimit default disabled */
     //cfg->kni.console_packets_ratelimit = KNI_RATELIMT_CONSOLE;

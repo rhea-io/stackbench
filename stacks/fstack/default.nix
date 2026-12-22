@@ -86,7 +86,7 @@ let
           runHook preInstallCheck
           tar -xOf "$out/share/licenses/fstack/native-sources.tar.gz" \
             freebsd/kern/uipc_socket.c | cmp - "$src/freebsd/kern/uipc_socket.c"
-          # Offline guards only; never initialize EAL or touch a NIC.
+          # Offline guards; none touches a NIC, and only jumbo-frames, the last, starts EAL.
           cat > consumer.c <<'EOF'
           #include <stdint.h>
           #include <pthread.h>
@@ -132,6 +132,16 @@ let
           for case_id in 0 1 2 3 4 5 6 7 8 9 10; do
             ./single-init-guard "$case_id"
           done
+          # Two live engines joined by a cable in shared memory, at MTU 1500 and 9000:
+          # EAL without PCI, hugepages or files, so still no NIC.
+          $CC -O2 -I"$out/include" $(pkg-config --cflags libdpdk) \
+            "$src/tests/jumbo_frames.c" -o jumbo-frames \
+            -Wl,--whole-archive "$out/lib/libfstack.a" -Wl,--no-whole-archive \
+            -Wl,--wrap=rte_eal_init,--wrap=ff_mbuf_get \
+            -Wl,--wrap=eal_cpu_detected,--wrap=eal_cpu_socket_id,--wrap=eal_cpu_core_id \
+            -Wl,--wrap=rte_vfio_enable \
+            $(pkg-config --static --libs libdpdk) -lrt -lm -ldl -lcrypto -pthread -lnuma
+          ./jumbo-frames
           runHook postInstallCheck
         '';
         NIX_ENFORCE_NO_NATIVE = 0;

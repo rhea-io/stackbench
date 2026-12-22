@@ -55,6 +55,10 @@ extern char *dpdk_argv[DPDK_CONFIG_NUM + 1];
 #define MAX_PKT_BURST 32
 #define BURST_TX_DRAIN_US 100 /* TX drain every ~100us */
 
+#define FF_MTU_MIN           68    /* minimum MTU (IPv4) */
+#define FF_MTU_DEFAULT       1500  /* default Ethernet MTU */
+#define FF_MTU_JUMBO_DEFAULT 9000  /* default jumbo MTU */
+
 #define VIP_MAX_NUM 64
 
 /* ff_rss_check table args */
@@ -160,6 +164,11 @@ struct ff_vlan_cfg {
 #endif
 };
 
+enum ff_mbuf_mode {
+    FF_MBUF_MODE_LARGE = 0,
+    FF_MBUF_MODE_SCATTER,
+};
+
 struct ff_port_cfg {
     char *name;
     char *ifname;
@@ -201,6 +210,7 @@ struct ff_port_cfg {
 
     int nb_vlan;
     struct ff_vlan_cfg *vlan_cfgs[DPDK_MAX_VLAN_FILTER];
+    uint16_t mtu;
 };
 
 struct ff_vdev_cfg {
@@ -305,6 +315,9 @@ struct ff_config {
         struct ff_vdev_cfg *vdev_cfgs;
         struct ff_bond_cfg *bond_cfgs;
         struct ff_rss_check_cfg *rss_check_cfgs;
+        int mtu_enable;
+        uint16_t max_mtu;
+        enum ff_mbuf_mode mbuf_mode;
     } dpdk;
 
     struct {

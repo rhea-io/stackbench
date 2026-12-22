@@ -839,6 +839,12 @@ ff_veth_setup_interface(struct ff_veth_softc *sc, struct ff_port_cfg *cfg)
     ifp->if_transmit = ff_veth_transmit;
     ifp->if_qflush = ff_veth_qflush;
     ether_ifattach(ifp, sc->mac);
+    if (ff_global_cfg.dpdk.mtu_enable) {
+        if_setmtu(ifp, cfg->mtu);
+#ifdef INET6
+        nd6_setmtu(ifp);
+#endif
+    }
 
     if (cfg->hw_features.rx_csum) {
         ifp->if_capabilities |= IFCAP_RXCSUM;

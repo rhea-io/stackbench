@@ -395,6 +395,29 @@ init_lcore_conf(void)
     return 0;
 }
 
+/*
+ * An mbuf's data room: F-Stack's 2 KiB, or with mbuf_mode=large enough for a
+ * whole frame of max_mtu.
+ */
+static uint16_t
+ff_mbuf_data_room_size(void)
+{
+    if (!ff_global_cfg.dpdk.mtu_enable ||
+        ff_global_cfg.dpdk.mbuf_mode != FF_MBUF_MODE_LARGE) {
+        return RTE_MBUF_DEFAULT_BUF_SIZE;
+    }
+
+    size_t room = RTE_PKTMBUF_HEADROOM + (size_t)ff_global_cfg.dpdk.max_mtu +
+        RTE_ETHER_HDR_LEN + 2 * RTE_VLAN_HLEN + RTE_ETHER_CRC_LEN;
+    room = RTE_MAX(RTE_ALIGN_CEIL(room, RTE_CACHE_LINE_SIZE),
+        (size_t)RTE_MBUF_DEFAULT_BUF_SIZE);
+    if (room > UINT16_MAX) {
+        rte_exit(EXIT_FAILURE, "max_mtu %u is too large for mbuf_mode=large\n",
+            ff_global_cfg.dpdk.max_mtu);
+    }
+    return (uint16_t)room;
+}
+
 static int
 init_mem_pool(void)
 {
@@ -440,7 +463,7 @@ init_mem_pool(void)
             pktmbuf_pool[socketid] =
                 rte_pktmbuf_pool_create(s, nb_mbuf,
                     MEMPOOL_CACHE_SIZE, 0,
-                    RTE_MBUF_DEFAULT_BUF_SIZE, socketid);
+                    ff_mbuf_data_room_size(), socketid);
         } else {
             snprintf(s, sizeof(s), "mbuf_pool_%d", socketid);
             pktmbuf_pool[socketid] = rte_mempool_lookup(s);
@@ -838,6 +861,41 @@ init_port_start(void)
                 }
             }
 
+            uint16_t mtu = pconf ? pconf->mtu : FF_MTU_DEFAULT;
+            if (ff_global_cfg.dpdk.mtu_enable) {
+                uint32_t frame = (uint32_t)mtu + RTE_ETHER_HDR_LEN +
+                    RTE_ETHER_CRC_LEN;
+                if (mtu < dev_info.min_mtu || mtu > dev_info.max_mtu ||
+                    frame > dev_info.max_rx_pktlen) {
+                    rte_exit(EXIT_FAILURE, "port %u: mtu %u (frame %u) is out of the "
+                        "device's range: mtu %u to %u, frame up to %u\n",
+                        port_id, mtu, frame, dev_info.min_mtu,
+                        dev_info.max_mtu, dev_info.max_rx_pktlen);
+                }
+                port_conf.rxmode.mtu = mtu;
+
+                uint64_t rx_need = 0, tx_need = 0;
+                if (ff_global_cfg.dpdk.mbuf_mode == FF_MBUF_MODE_SCATTER) {
+                    rx_need = RTE_ETH_RX_OFFLOAD_SCATTER;
+                    tx_need = RTE_ETH_TX_OFFLOAD_MULTI_SEGS;
+                } else if (port_conf.txmode.offloads & RTE_ETH_TX_OFFLOAD_TCP_TSO) {
+                    /* A TSO packet is larger than a frame. */
+                    tx_need = RTE_ETH_TX_OFFLOAD_MULTI_SEGS;
+                }
+                if ((dev_info.rx_offload_capa & rx_need) != rx_need ||
+                    (dev_info.tx_offload_capa & tx_need) != tx_need) {
+                    rte_exit(EXIT_FAILURE, "port %u: mbuf_mode=scatter needs RX scatter "
+                        "and TX multi-segment offloads, and tso=1 the latter\n",
+                        port_id);
+                }
+                port_conf.rxmode.offloads |= rx_need;
+                port_conf.txmode.offloads |= tx_need;
+                if (tx_need) {
+                    /* Only for packets of one segment. */
+                    port_conf.txmode.offloads &= ~RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE;
+                }
+            }
+
             if (rte_eal_process_type() != RTE_PROC_PRIMARY) {
                 continue;
             }
@@ -902,6 +960,19 @@ init_port_start(void)
                     ff_log(FF_LOG_INFO, FF_LOGTYPE_FSTACK_LIB, "Port %u, %s's slave port[%u]\n", port_id,
                             ff_global_cfg.dpdk.bond_cfgs->name, slaves[x]);
                 }
+            }
+
+            if (ff_global_cfg.dpdk.mtu_enable) {
+                uint16_t dev_mtu = 0;
+                ret = rte_eth_dev_set_mtu(port_id, mtu);
+                if (ret == 0)
+                    ret = rte_eth_dev_get_mtu(port_id, &dev_mtu);
+                if (ret != 0 || dev_mtu != mtu) {
+                    rte_exit(EXIT_FAILURE, "port %u: cannot set mtu %u: %s, mtu is %u\n",
+                        port_id, mtu, strerror(-ret), dev_mtu);
+                }
+                ff_log(FF_LOG_INFO, FF_LOGTYPE_FSTACK_LIB, "Port %u mtu %u, mbuf data room %u\n",
+                    port_id, mtu, rte_pktmbuf_data_room_size(pktmbuf_pool[socketid]));
             }
 
             ret = rte_eth_dev_start(port_id);
@@ -1518,8 +1589,9 @@ ff_veth_input(const struct ff_dpdk_if_context *ctx, struct rte_mbuf *pkt)
 
         void *mb = ff_mbuf_get(prev, pn, data, len);
         if (mb == NULL) {
+            /* hdr's chain owns the segments before pn. */
             ff_mbuf_free(hdr);
-            rte_pktmbuf_free(pkt);
+            rte_pktmbuf_free(pn);
             return;
         }
         pn = pn->next;
@@ -2149,7 +2221,8 @@ ff_dpdk_if_send(struct ff_dpdk_if_context *ctx, void *m,
 
         prev = cur;
         void *data = rte_pktmbuf_mtod(cur, void*);
-        int len = total > RTE_MBUF_DEFAULT_DATAROOM ? RTE_MBUF_DEFAULT_DATAROOM : total;
+        int cap = rte_pktmbuf_tailroom(cur);
+        int len = total > cap ? cap : total;
         int ret = ff_mbuf_copydata(m, data, off, len);
         if (ret < 0) {
             ff_traffic.tx_dropped += head->nb_segs;
@@ -2271,7 +2344,8 @@ ff_dpdk_raw_packet_send(void *data, int total, uint16_t port_id)
 
         prev = cur;
         void *cur_data = rte_pktmbuf_mtod(cur, void*);
-        int len = total > RTE_MBUF_DEFAULT_DATAROOM ? RTE_MBUF_DEFAULT_DATAROOM : total;
+        int cap = rte_pktmbuf_tailroom(cur);
+        int len = total > cap ? cap : total;
         memcpy(cur_data, data + off, len);
 
         cur->data_len = len;
