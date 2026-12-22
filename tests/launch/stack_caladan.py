@@ -28,8 +28,10 @@ BUILD_ENVIRONMENT = dict(PATH="/usr/sbin:/usr/bin:/sbin:/bin")
 IN_FORCE = {"directpath": "directpath: qs ready rxq={threads} txq={threads}", "iokernel": "WARNING: DIRECTPATH DISABLED"}
 # iokerneld's (iokernel/main.c), once every one of its parts has started.
 RUNNING = "running dataplane"
-# Its socket, its hugepage files and EAL's runtime directory (iokernel/dpdk.c).
-LEFTOVERS = (KSCHED_DEVICE, "/run/iokernel.sock", "/dev/hugepages/rtemap_*", "/var/run/dpdk/rte")
+# Its socket, its hugepages' files, in either mount (EAL takes pages from both), and EAL's runtime directory
+# (iokernel/dpdk.c).
+LEFTOVERS = (KSCHED_DEVICE, "/run/iokernel.sock", "/dev/hugepages/rtemap_*", "/dev/hugepages1G/rtemap_*",
+             "/var/run/dpdk/rte")
 
 
 class Caladan(Stack):
