@@ -1310,5 +1310,20 @@
     }
    ]
   }
+ },
+ "vpp": {
+  "patch: a worker's clock does not step back at a barrier": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "f0d9b706: RFC 7323 5.4: the timestamp clock must not go back, since the peer discards what carries an older timestamp (5.3). Each thread estimates the TSC's rate for itself, so a worker can be ahead of the main thread; a barrier, as any CLI command that is not mp-safe takes, then set it back, and replies waited for the retransmission timer, 0.2 s. The worker now keeps its time until the main thread's is past it: the barrier's part of upstream's 5c19169 (worker-barrier-clock).",
+   "cites": [
+    {
+     "file": "stacks/vpp/src/vlib/threads.h",
+     "regex": "^\\s*if \\(PREDICT_FALSE \\(now \\+ new_offset < t\\)\\)$"
+    }
+   ]
+  }
  }
 }

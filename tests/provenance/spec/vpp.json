@@ -102,6 +102,21 @@
     }
    },
    "observation": "no runtime observation"
+  },
+  {
+   "setting": "patch: a worker's clock does not step back at a barrier",
+   "category": "S",
+   "our": {
+    "manual": "patched (f0d9b706)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream FDio/vpp 1573e75 (25.06): at the end of a barrier a worker takes the main thread's time, also when its own is ahead, and the TCP timestamps made from it go back; upstream's 5c19169 (in v26.06, not in v26.02) stops that"
   }
  ]
 }
