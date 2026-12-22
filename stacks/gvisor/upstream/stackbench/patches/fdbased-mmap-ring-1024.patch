@@ -1,22 +1,22 @@
 Stackbench delivery-path deviation: the PacketMMap dispatcher's PACKET_RX_RING
-gets 128 blocks of 32 frames (4,096 frames) instead of upstream's 1 block
+gets 32 blocks of 32 frames (1,024 frames) instead of upstream's 1 block
 (32 frames).
 
 Reason: runsc's 32-frame PacketMMap ring dropped 11.1% of RX frames (tp_drops 133,704 / 1,206,142, run 6ef010bf).
-Ruling: user decision D3; size per D1: 4 queues x 1,024 packets.
+Size: set for equal resources, 1,024 frames as every stack's receive ring.
 
 tpBlockSize stays 32 frames (2,101,248 B, 513 pages, no inter-block tail),
 so the frames stay contiguous in the mmap and ringOffset*tpFrameSize indexes
 across blocks. Linux v6.8 packet_set_ring accepts it (page-aligned block,
-frames_per_block 32, 32*128 == tp_frame_nr) and alloc_pg_vec allocates each
+frames_per_block 32, 32*32 == tp_frame_nr) and alloc_pg_vec allocates each
 block at get_order(2,101,248) = order 10 (4 MiB), falling back to vzalloc:
-268,959,744 B mapped, 536,870,912 B allocated.
+67,239,936 B mapped, 134,217,728 B allocated.
 
 PacketMMapRing exports the requested geometry so the bridge can print it once
 at startup.
 
 diff --git a/pkg/tcpip/link/fdbased/mmap.go b/pkg/tcpip/link/fdbased/mmap.go
-index 8985f9b54..4b3d5d32a 100644
+index 8985f9b54..717aeef31 100644
 --- a/pkg/tcpip/link/fdbased/mmap.go
 +++ b/pkg/tcpip/link/fdbased/mmap.go
 @@ -41,7 +41,7 @@ const (
@@ -24,7 +24,7 @@ index 8985f9b54..4b3d5d32a 100644
  // TPacketHdr+RawSockAddrLinkLayer+MAC header and any padding.
  //
 -// Memory allocated for the ring buffer: tpBlockSize * tpBlockNR = 2 MiB
-+// Memory mapped for the ring buffer: tpBlockSize * tpBlockNR = 268,959,744 B
++// Memory mapped for the ring buffer: tpBlockSize * tpBlockNR = 67,239,936 B
  //
  // NOTE:
  //
@@ -33,10 +33,10 @@ index 8985f9b54..4b3d5d32a 100644
  //	For details see PACKET_MMAP setting constraints in
  //	https://www.kernel.org/doc/Documentation/networking/packet_mmap.txt
 +//
-+// STACKBENCH: tpBlockNR is 128, not upstream's 1, so the ring has 4,096
++// STACKBENCH: tpBlockNR is 32, not upstream's 1, so the ring has 1,024
 +// frames instead of 32. Reason:
 +// runsc's 32-frame PacketMMap ring dropped 11.1% of RX frames (tp_drops 133,704 / 1,206,142, run 6ef010bf)
-+// user decision D3; size per D1: 4 queues x 1,024 packets
++// size set for equal resources: 1,024 frames, as every stack's receive ring
 +//
 +// Each block still holds 32 frames, 2,101,248 B = 513 pages with no tail, and
 +// packet_mmap maps the blocks back to back, so frame i is at i*tpFrameSize in
@@ -46,7 +46,7 @@ index 8985f9b54..4b3d5d32a 100644
  	tpFrameSize = 65536 + 128
  	tpBlockSize = tpFrameSize * 32
 -	tpBlockNR   = 1
-+	tpBlockNR   = 128
++	tpBlockNR   = 32
  	tpFrameNR   = (tpBlockSize * tpBlockNR) / tpFrameSize
  )
  

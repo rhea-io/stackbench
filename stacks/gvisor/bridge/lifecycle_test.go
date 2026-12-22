@@ -208,22 +208,22 @@ func TestPacketMMapRingOnPacketSocket(t *testing.T) {
 	if _, err := fdbased.New(opts); err != nil {
 		t.Fatal(err)
 	}
-	req := unix.TpacketReq{Block_size: 65664 * 32, Block_nr: 128, Frame_size: 65664, Frame_nr: 4096}
+	req := unix.TpacketReq{Block_size: 65664 * 32, Block_nr: 32, Frame_size: 65664, Frame_nr: 1024}
 	if err := unix.SetsockoptTpacketReq(fd, unix.SOL_PACKET, unix.PACKET_RX_RING, &req); err != unix.EBUSY {
 		t.Fatalf("second PACKET_RX_RING: %v, want EBUSY from the link's ring", err)
 	}
 }
 
-// ringFrames is the PacketMMap ring's frame count: 128 blocks of 32 frames, the
-// D3 deviation from runsc's 32 (fdbased/mmap.go).
-const ringFrames = 4096
+// ringFrames is the PacketMMap ring's frame count: 32 blocks of 32 frames, set
+// for equal resources in place of runsc's 32 frames (fdbased/mmap.go).
+const ringFrames = 1024
 
-// The link's ring is 4,096 frames of 65,664 B: packet_mmap maps only the whole
+// The link's ring is 1,024 frames of 65,664 B: packet_mmap maps only the whole
 // ring (Linux v6.8 af_packet.c:4567-4577), so a mapping of that size succeeds
 // and one of runsc's 32-frame ring fails with EINVAL. With nothing reading it,
-// the ring fills with exactly 4,096 frames and the kernel drops the rest; the
-// attached dispatcher then delivers all 4,096, reading every block.
-func TestPacketMMapRingHolds4096Frames(t *testing.T) {
+// the ring fills with exactly 1,024 frames and the kernel drops the rest; the
+// attached dispatcher then delivers all 1,024, reading every block.
+func TestPacketMMapRingHolds1024Frames(t *testing.T) {
 	fd := packetSocket(t)
 	release, err := hostRelease()
 	if err != nil {
@@ -305,7 +305,7 @@ func TestPacketMMapRingHolds4096Frames(t *testing.T) {
 func htons(v uint16) uint16 { return v<<8 | v>>8 }
 
 // countingDispatcher counts the frames the link delivers, and those that are not
-// TestPacketMMapRingHolds4096Frames' 50 B payloads.
+// TestPacketMMapRingHolds1024Frames' 50 B payloads.
 type countingDispatcher struct {
 	n, bad atomic.Int64
 }
@@ -325,7 +325,7 @@ func TestReportRing(t *testing.T) {
 		mode fdbased.PacketDispatchMode
 		want string
 	}{
-		{fdbased.PacketMMap, "gvisor packet_mmap ring: frames=4096 frame_size=65664 block_size=2101248 blocks=128 bytes=268959744\n"},
+		{fdbased.PacketMMap, "gvisor packet_mmap ring: frames=1024 frame_size=65664 block_size=2101248 blocks=32 bytes=67239936\n"},
 		{fdbased.RecvMMsg, "gvisor packet_mmap ring: off (dispatch=RecvMMsg)\n"},
 		{fdbased.Readv, "gvisor packet_mmap ring: off (dispatch=Readv)\n"},
 	} {

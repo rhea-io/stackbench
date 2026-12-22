@@ -41,7 +41,7 @@ const (
 // We overallocate the frame size to accommodate space for the
 // TPacketHdr+RawSockAddrLinkLayer+MAC header and any padding.
 //
-// Memory mapped for the ring buffer: tpBlockSize * tpBlockNR = 268,959,744 B
+// Memory mapped for the ring buffer: tpBlockSize * tpBlockNR = 67,239,936 B
 //
 // NOTE:
 //
@@ -51,10 +51,10 @@ const (
 //	For details see PACKET_MMAP setting constraints in
 //	https://www.kernel.org/doc/Documentation/networking/packet_mmap.txt
 //
-// STACKBENCH: tpBlockNR is 128, not upstream's 1, so the ring has 4,096
+// STACKBENCH: tpBlockNR is 32, not upstream's 1, so the ring has 1,024
 // frames instead of 32. Reason:
 // runsc's 32-frame PacketMMap ring dropped 11.1% of RX frames (tp_drops 133,704 / 1,206,142, run 6ef010bf)
-// user decision D3; size per D1: 4 queues x 1,024 packets
+// size set for equal resources: 1,024 frames, as every stack's receive ring
 //
 // Each block still holds 32 frames, 2,101,248 B = 513 pages with no tail, and
 // packet_mmap maps the blocks back to back, so frame i is at i*tpFrameSize in
@@ -63,7 +63,7 @@ const (
 const (
 	tpFrameSize = 65536 + 128
 	tpBlockSize = tpFrameSize * 32
-	tpBlockNR   = 128
+	tpBlockNR   = 32
 	tpFrameNR   = (tpBlockSize * tpBlockNR) / tpFrameSize
 )
 
