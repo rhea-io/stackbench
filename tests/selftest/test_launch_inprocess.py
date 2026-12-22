@@ -135,20 +135,29 @@ maximum_flow=1024
 
     def test_spdks_buffers(self):
         # the window is whole segments, the first count that holds 32 MiB: 22983 of 1460 bytes, 3745 of 8960
+        # IX's own packet pool holds 16 of them at 9000; at 1500 a frame fits 2 KiB and the pools hold 23174 of each window
         config = self.dir / "ix.cfg"
-        for mtu, window in ((9000, 33555200), (1500, 33555180)):
+        pools = "packet_buffers=376832\npbufs=638976\ntcp_segs=507904\nsock_bufs=376832\n"
+        for mtu, window, sized in ((9000, 33555200, ""), (1500, 33555180, pools)):
             wanted = (self.CONFIG.replace("port=2117", "port=4420").replace("mtu=1500", f"mtu={mtu}")
                       .replace("send_buffer=524288", "send_buffer=33554432")
-                      .replace("recv_buffer=524288", f"recv_buffer={window}"))
+                      .replace("recv_buffer=524288", f"recv_buffer={window}")) + sized
             self.spdk("ix", mtu=mtu)
             self.assertEqual(config.read_text(), wanted.replace("maximum_flow=1024", "maximum_flow=64"))
             tcp = native.ix_tcp(native.parse_ix_cfg(config.read_text()))
             self.assertEqual((tcp["receive_window"], tcp["socket_send_buffer"], tcp["lwip_send_buffer"]),
                              (window, 32 << 20, 32 << 20))
-        # a send ring for each of 4 x 40 connections: 160 of 32 MiB, 2561 pages, and 1500 are within the live tests'
-        self.spdk("ix", connections=40)
-        self.assertEqual(config.read_text(), wanted.replace("maximum_flow=1024", "maximum_flow=160"))
-        with self.assertRaisesRegex(StackError, "ix needs 5597 free hugepages of 2048 kB; the host has 4700 "):
+        # a send ring for each of 4 x 32 connections: 128 of 32 MiB, 2049 pages, 1750 and 371 for the larger pools
+        self.pages(4170, 2)
+        self.spdk("ix", connections=32)
+        self.assertEqual(config.read_text(), wanted.replace("maximum_flow=1024", "maximum_flow=128").replace(
+            pools, "packet_buffers=745472\npbufs=1269760\ntcp_segs=1007616\nsock_bufs=745472\n"))
+        self.pages(4169, 2)
+        with self.assertRaisesRegex(StackError, "ix needs 4170 free hugepages of 2048 kB; the host has 4169 "):
+            self.spdk("ix", connections=32)
+        # 1490944 packet buffers of 2 KiB are 2.8 GiB
+        self.pages(8192, 2)
+        with self.assertRaisesRegex(StackError, "ix needs 3 free hugepages of 1048576 kB; the host has 2 "):
             self.spdk("ix", connections=64)
 
     def test_refusals(self):

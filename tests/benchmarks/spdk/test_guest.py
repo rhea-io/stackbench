@@ -880,19 +880,20 @@ class WindowsTest(unittest.TestCase):
         self.assertEqual((record["qpairs"], record["receive_buffer_warnings"], record["sizes_are"]),
                          (0, 1, guest_module.SIZES_NOT_LOGGED))
 
-    def test_ix_socket_buffers_are_its_report_beside_its_configurations(self):
-        values = stack_native.parse_ix_cfg('recv_buffer=524288\nsend_buffer=524288\nmtu=1500\n')
+    def test_ix_socket_buffers_are_its_configurations(self):
+        values = stack_native.parse_ix_cfg('recv_buffer=524288\nsend_buffer=262144\nmtu=1500\n')
         ix = dict(config=values, tcp=stack_native.ix_tcp(values))
-        line = "utcp buffers: source port {} owner 0 requested 2097152 SO_RCVBUF {} (errno 0) SO_SNDBUF 1048576 (errno 0)\n"
-        record = guest_module.socket_buffers(line.format(40000, 1048576) + line.format(40001, 1048576), "ix", ix)
-        self.assertEqual(record["sizes"], {"1048576/1048576": 2})
-        self.assertIn("IX's report, not its buffers", record["sizes_are"])
+        line = "utcp buffers: source port {} owner 0 requested 2097152 SO_RCVBUF {} (errno 0) SO_SNDBUF 262144 (errno 0)\n"
+        record = guest_module.socket_buffers(line.format(40000, 524288) + line.format(40001, 524288), "ix", ix)
+        self.assertEqual(record["sizes"], {"524288/262144": 2})
+        self.assertIn("whatever was asked for", record["sizes_are"])
         # 524288 // 1460 * 1460 (MSS mtu - 40); the send ring is send_buffer
-        self.assertEqual(record["effective"], dict(by="ix.cfg", recv_buffer=524288, send_buffer=524288,
+        self.assertEqual(record["effective"], dict(by="ix.cfg", recv_buffer=524288, send_buffer=262144,
                                                    receive_window=524140, receive_window_scale=10,
-                                                   socket_send_buffer=524288, lwip_send_buffer=524288,
-                                                   reported=1048576, logged_as_reported=True))
-        record = guest_module.socket_buffers(line.format(40000, 212992), "ix", ix)
+                                                   socket_send_buffer=262144, lwip_send_buffer=262144,
+                                                   reported=dict(so_rcvbuf=524288, so_sndbuf=262144),
+                                                   logged_as_reported=True))
+        record = guest_module.socket_buffers(line.format(40000, 1048576), "ix", ix)
         self.assertFalse(record["effective"]["logged_as_reported"])
         self.assertIsNone(guest_module.socket_buffers("", "ix", ix)["effective"]["logged_as_reported"])
         # IX's configuration on IX only

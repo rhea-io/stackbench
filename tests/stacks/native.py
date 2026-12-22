@@ -313,6 +313,14 @@ IX_BUFFER = 524288
 # a closing one keeps its ring until its data is acknowledged (stacks/ix/sockets/sock.c), so that as many may close as
 # are opened in their place. A listener has none.
 IX_PER_CONNECTION = 2
+# IX's own packet pool (inc/ix/cfg.h CFG_DEFAULT_PACKET_BUFFERS), and what an owner takes of one beside the windows: its
+# rings, the burst it sends (dp/core/init.c) and its lcore's cache of 512, filled to half as many again. ix_pools() gives
+# whole steps. A connection's send queue is at most IX_SEND_PBUFS pbufs (inc/lwip/lwipopts.h TCP_SND_QUEUELEN), two or
+# more a segment.
+IX_PACKET_BUFFERS = 92 * 1024
+IX_OWNER_PACKET_BUFFERS = 1024 + 1024 + 64 + 768
+IX_POOL_STEP = 8192
+IX_SEND_PBUFS = 16384
 # mTCP's streams per core (its configuration's max_concurrency), their send and receive buffers (max_num_buffers) and
 # the size of either (sndbuf, rcvbuf).
 MTCP_MAX_CONCURRENCY = 256
@@ -387,7 +395,7 @@ IX_SOURCE_FILES = ("dp/core/cfg.c", "dp/core/dpdk.c", "dp/core/init.c", "dp/lwip
                    "inc/ix/ethqueue.h", "inc/lwip/lwip/opt.h", "inc/lwip/lwip/tcp.h", "inc/lwip/lwip/tcp_impl.h",
                    "inc/lwip/lwipopts.h",
                    "sockets/events.c", "sockets/internal.h", "sockets/kern.c", "sockets/sock.c")
-IX_SOURCE = "d952ee7e191191c5b2c31cb5110cef0c3e8adc1ee573739258012b2b7553576a"
+IX_SOURCE = "75843da3072b73d03859270174470bf20dfab451f27eff07ce5d5084ad26cd82"
 # ix.cfg's values as configure() writes them: strings quoted, lists of integers bracketed, integers.
 IX_CFG_LINE = re.compile(r'^([a-z_]+)=("[^"]*"|\[[0-9, ]*\]|-?[0-9]+)$')
 
@@ -460,20 +468,21 @@ def ix_tcp(config):
         min_rto_us=1500000,
         # tcp_in.c:1932-2000 tcp_parseopt reads EOL, NOP, MSS, window scale and timestamps only: no SACK
         sack=False,
-        # dp/core/dpdk.c:109-113: TX offloads are the IPv4, UDP and TCP checksums: no TSO
+        # dp/core/dpdk.c:111-115: TX offloads are the IPv4, UDP and TCP checksums: no TSO
         tso=False,
         # lwipopts.h:26 LWIP_TCP_TIMESTAMPS; tcp_in.c:1979-1994 on once the peer's SYN carries one; its own
-        # SYNs carry one only with the configuration's timestamp (tcp.c:928-929; dp/core/cfg.c:463-470
+        # SYNs carry one only with the configuration's timestamp (tcp.c:928-929; dp/core/cfg.c:473-480
         # default 0)
         timestamps="always" if config.get("timestamp") else "if the peer's SYN carries them",
         # dp/net/tcp_api.c:980,1155: Nagle off on every PCB; sockets/sock.c:570-571 TCP_NODELAY reads 1,
         # sock.c:590-591 setting it does nothing
         nagle=False,
         tcp_nodelay_settable=False,
-        # sockets/sock.c:572-573: SO_RCVBUF and SO_SNDBUF read 1 MiB whatever the buffers are
-        reported_socket_buffers=1048576,
+        # sockets/sock.c:572-573: SO_RCVBUF and SO_SNDBUF read the configured sizes; setting them does
+        # nothing (sock.c:603-606)
+        reported_socket_buffers=dict(so_rcvbuf=config["recv_buffer"], so_sndbuf=config["send_buffer"]),
         # inc/lwip/lwipopts.h:76-77 CHECKSUM_CHECK_IP/TCP 0: tcp_in.c:214-225's check is compiled out and
-        # dp/net/ip.c:94-146 ip_input checks none; the RX checksum offload is requested (dp/core/dpdk.c:99)
+        # dp/net/ip.c:94-146 ip_input checks none; the RX checksum offload is requested (dp/core/dpdk.c:101)
         # but of an RX mbuf's ol_flags only RTE_MBUF_F_RX_RSS_HASH is read (inc/ix/ethqueue.h:82): a
         # segment with a bad IP or TCP checksum is taken in
         rx_checksums_verified=False,
@@ -495,8 +504,8 @@ def ix_tcp(config):
         # dp/net/tcp.c:665 discards it
         listen_backlog="listen()'s, then reset",
         native_listen_backlog=None,
-        # dp/core/init.c:444-449: min(the port's RETA size, ETH_MAX_NUM_FG 512, inc/ix/ethfg.h:41) RSS flow
-        # groups (512 where it reports 1); the mlx5 VF reports 512. init.c:470: group j on owner j % owners
+        # dp/core/init.c:446-451: min(the port's RETA size, ETH_MAX_NUM_FG 512, inc/ix/ethfg.h:41) RSS flow
+        # groups (512 where it reports 1); the mlx5 VF reports 512. init.c:472: group j on owner j % owners
         rss_flow_groups=512,
         rss_group_owner="j % owners",
     )
@@ -627,7 +636,7 @@ def ntcp_eal_argv(config):
 
 def ix_eal_argv(config):
     """The arguments IX hands EAL for its parsed ix.cfg <config> (parse_ix_cfg()), as stacks/ix
-    dp/core/dpdk.c:129-145 dpdk_init builds them (one of IX_SOURCE_FILES): its cpu list and its first
+    dp/core/dpdk.c:152-172 dpdk_init builds them (one of IX_SOURCE_FILES): its cpu list and its first
     device, CFG.ethdev[0], with its device arguments (a `devices` of more than one PCI address is refused)."""
     devices = config["devices"]
     require(PCI_ADDRESS.fullmatch(devices.partition(",")[0]) and len(PCI_ADDRESS.findall(devices)) == 1,
@@ -648,7 +657,7 @@ def eal_argv(native):
     return None
 
 
-# IX's log line of the EAL arguments it gives (stacks/ix dp/core/dpdk.c:142).
+# IX's log line of the EAL arguments it gives (stacks/ix dp/core/dpdk.c:169).
 IX_EAL_LOG = re.compile(r"dpdk: given cores (\S+), given devices (\S+)")
 
 
@@ -855,6 +864,23 @@ def ix_tables(connections, buffers, mtu):
     return IX_PER_CONNECTION * BUFFERED_PER_CONNECTION * connections, -(-buffers // mss) * mss, buffers
 
 
+def ix_pools(connections, buffers, mtu, owners):
+    """The sizes of IX's packet pool and of the pools behind it, by their names in ix.cfg, for ix_tables()'s server of
+    <owners> owners; none where IX's own packet pool holds every connection's window. A received segment holds a packet
+    buffer and a pbuf until the application reads it, a tcp_seg while it is out of order and a sock_buf from then on;
+    a sent one a tcp_seg and its pbufs until it is acknowledged."""
+    if buffers is None:
+        return {}
+    window = ix_tables(connections, buffers, mtu)[1]
+    # segments of mtu - 52 bytes, as timestamps leave them
+    packets = connections * -(-window // (mtu - 52)) + owners * IX_OWNER_PACKET_BUFFERS
+    if packets <= IX_PACKET_BUFFERS:
+        return {}
+    packets = -(-packets // IX_POOL_STEP) * IX_POOL_STEP
+    return dict(packet_buffers=packets, pbufs=packets + connections * IX_SEND_PBUFS,
+                tcp_segs=packets + connections * IX_SEND_PBUFS // 2, sock_bufs=packets)
+
+
 def configure(stack, owners, out, paths, server_interface, port, requirements=(), diagnostic=None,
               site=None):
     """render() for a case of the live tests: <stack> with <owners> owners (a refusal case's
@@ -913,6 +939,8 @@ def render(stack, server, out, paths, port, requirements=(), diagnostic=None):
         devargs = NICS[server.driver]["devargs"] if server.driver is not None else ""
         device = f"{server.pci},{devargs}" if devargs else server.pci
         maximum_flow, recv_buffer, send_buffer = ix_tables(server.connections, server.buffers, server.mtu)
+        pools = "".join(f"{name}={size}\n" for name, size in
+                        ix_pools(server.connections, server.buffers, server.mtu, workers).items())
         # IX reads no port from its configuration; the line names the plugin's.
         config = write("ix.cfg", f'''host_addr="{server.address}/{server.prefix}"
 gateway_addr="{server.peer}"
@@ -927,7 +955,7 @@ mtu={server.mtu}
 rx_descriptor=1024
 tx_descriptor=1024
 maximum_flow={maximum_flow}
-''')
+{pools}''')
         values = parse_ix_cfg(Path(config).read_text())
         ix_owner_cpus(values["cpu"], target)
         native.ix = dict(config=values, tcp=ix_tcp(values))

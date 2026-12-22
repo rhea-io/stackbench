@@ -214,7 +214,8 @@ class ConfigureTest(unittest.TestCase):
                     congestion_control="reno", delayed_ack_us=1000, delayed_ack_segments=2,
                     rto_tick_us=500000, initial_rto_us=3000000, min_rto_us=1500000,
                     sack=False, tso=False, timestamps="if the peer's SYN carries them", nagle=False,
-                    tcp_nodelay_settable=False, reported_socket_buffers=1048576, rx_checksums_verified=False,
+                    tcp_nodelay_settable=False, reported_socket_buffers=dict(so_rcvbuf=524288, so_sndbuf=524288),
+                    rx_checksums_verified=False,
                     paws=False, tx_copies=2, rx_copies=1, listen_backlog="listen()'s, then reset",
                     native_listen_backlog=None, rss_flow_groups=512,
                     rss_group_owner="j % owners"))
@@ -224,6 +225,26 @@ class ConfigureTest(unittest.TestCase):
         for bad in ("cpu=[0,1]\ncpu=[2]\n", "devices=0000:00:03.0\n", "mtu = 1500\n"):
             with self.subTest(bad=bad), self.assertRaisesRegex(stacks.StackError, "is not one new name=value"):
                 native.parse_ix_cfg(bad)
+
+    def test_ix_pools_hold_every_window(self):
+        # none for a server that names no buffers, and none where IX's own 94208 packet buffers hold the windows
+        size = 32 << 20
+        for load in ((1000, None, 1500, 4), (16, size, 9000, 1), (3, size, 1500, 1)):
+            with self.subTest(load=load):
+                self.assertEqual(native.ix_pools(*load), {})
+        # 16 windows of 33555180 bytes in 23174 segments of 1448, and 2880 packet buffers an owner, in steps of 8192
+        self.assertEqual(native.ix_pools(16, size, 1500, 1), dict(packet_buffers=376832, pbufs=638976, tcp_segs=507904,
+                                                                  sock_bufs=376832))
+        for connections, mtu, owners in ((4, 1500, 1), (16, 1500, 4), (64, 1500, 2), (40, 9000, 1)):
+            with self.subTest(connections=connections, mtu=mtu, owners=owners):
+                pools = native.ix_pools(connections, size, mtu, owners)
+                packets = pools["packet_buffers"]
+                _, window, _ = native.ix_tables(connections, size, mtu)
+                self.assertGreaterEqual((packets - 2880 * owners) // connections * (mtu - 52), window)
+                # what IX starts with (dp/core/cfg.c check_pools()), for every connection's send queue
+                self.assertGreaterEqual(pools["pbufs"] - packets, 16384 * connections)
+                self.assertGreaterEqual(pools["tcp_segs"] - packets, 8192 * connections)
+                self.assertGreaterEqual(pools["sock_bufs"], packets)
 
     def test_ix_cpu_list_is_the_owners_cpus_ascending(self):
         # owner i binds cpu[i] and, on SPDK, is the i-th lowest lcore of IX's EAL: the two agree only so
