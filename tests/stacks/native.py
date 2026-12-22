@@ -973,6 +973,10 @@ kern.ipc.somaxconn={SOMAXCONN}
             max_connections=max(NTCP_MAX_CONNECTIONS, server.connections), status=native.status)
             | (dict(residence=True) if native.residence else {})
             | ({} if native.autocorking else dict(autocorking=False))
+            # What an application's SO_RCVBUF and SO_SNDBUF are cut to, in place of the host's rmem_max and wmem_max.
+            # The shim doubles both as Linux does; half of a receive buffer is window, all of a send buffer payload
+            # (owner.rs size_from_memory()), so that both hold server.buffers.
+            | ({} if server.buffers is None else dict(rmem_max=server.buffers, wmem_max=server.buffers // 2))
             | (dict(devargs=NICS[server.driver]["devargs"], eal_args=list(NICS[server.driver]["eal_args"]))
                if server.driver is not None else {})
             | shim) + "\n")

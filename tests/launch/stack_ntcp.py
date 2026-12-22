@@ -5,6 +5,9 @@ outside "dir" is its runtime directory. The status file, <dir>/ntcp-status.json 
 writer thread, which the shim refuses to run on an owner's CPU: it binds itself to a CPU of its own, though the
 process starts on the owners' alone. The application reports through evalsync only once every owner has returned
 from listen(), so its readiness needs no look at the status file.
+
+Its rings hold 1,024 frames each way, a frame of any MTU in one buffer (dpdk.rs mbuf_room()). An owner's connections
+share 256 MiB for what they hold, under pressure from 171 MiB on (lib.rs GroupMemory), which no configuration changes.
 """
 from stacks import NICS
 from stacks.native import check_eal_devices, eal_argv
