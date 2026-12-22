@@ -61,7 +61,7 @@
     "file": "stacks/gvisor/upstream/pkg/tcpip/link/fdbased/mmap.go",
     "regex": "^\\s*tpBlockSize\\s*=\\s*tpFrameSize \\* (\\d+)\\n\\s*tpBlockNR\\s*=\\s*(\\d+)\\n\\s*tpFrameNR\\s*=\\s*\\(tpBlockSize \\* tpBlockNR\\) / tpFrameSize$",
     "map": {
-     "32, 128": "4096"
+     "32, 32": "1024"
     }
    },
    "stock": {
@@ -71,7 +71,10 @@
      "32, 1": "32"
     }
    },
-   "observation": "no runtime observation"
+   "observation": {
+    "key": "server log 'gvisor sizes: rx_queue_frames=%d'",
+    "checked": "unchecked"
+   }
   },
   {
    "setting": "netstack egress QDisc",
@@ -299,6 +302,26 @@
     }
    },
    "observation": "no runtime observation"
+  },
+  {
+   "setting": "TCP send buffer (SPDK's launcher)",
+   "category": "S",
+   "our": {
+    "file": "tests/launch/app_spdk.py",
+    "regex": "^    buffers = (.+)$"
+   },
+   "stock": {
+    "excerpt": "gvisor-d272e9e5524ddd39132d71d4d1adee26d72426db/runsc/boot/loader.go",
+    "absent": "BufferSizeRangeOption",
+    "default": {
+     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go",
+     "regex": "^\\s*DefaultSendBufferSize = (.+?) //"
+    }
+   },
+   "observation": {
+    "key": "server log 'gvisor sizes: send_buffer=%d send_buffer_max=%d'",
+    "checked": "unchecked"
+   }
   },
   {
    "setting": "TCP TIME_WAIT timeout",

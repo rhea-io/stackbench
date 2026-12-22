@@ -22,7 +22,7 @@
     "native",
     "render"
    ],
-   "text": "Recorded delivery-path deviation, user decision D3: runsc's 32-frame PacketMMap ring dropped 11.1% of RX frames (tp_drops 133,704 / 1,206,142, run 6ef010bf). Size per D1: 4 queues x 1,024 packets, so one ring of 4,096 frames, as 128 blocks of runsc's 32-frame block.",
+   "text": "Set for equal resources: 1,024 frames, as every stack's receive ring, as 32 blocks of runsc's 32-frame block. The port's own ring belongs to the kernel's driver. Not runsc's 32 frames: that ring dropped 11.1% of RX frames (tp_drops 133,704 / 1,206,142, run 6ef010bf).",
    "cites": [
     {
      "file": "stacks/gvisor/upstream/pkg/tcpip/link/fdbased/mmap.go",
@@ -30,7 +30,7 @@
     },
     {
      "file": "stacks/gvisor/upstream/pkg/tcpip/link/fdbased/mmap.go",
-     "regex": "^// user decision D3; size per D1: 4 queues x 1,024 packets$"
+     "regex": "^// size set for equal resources: 1,024 frames, as every stack's receive ring$"
     }
    ]
   },
@@ -52,6 +52,27 @@
     {
      "file": "stacks/gvisor/bridge/core.go",
      "regex": "^\\s*receive := tcpip\\.TCPReceiveBufferSizeRangeOption\\{Min: tcp\\.MinBufferSize, Default: tcp\\.DefaultReceiveBufferSize, Max: maxBufferSize\\}$"
+    }
+   ]
+  },
+  "TCP send buffer (SPDK's launcher)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Set for equal resources: 32 MiB per SPDK connection each way. An accepted connection takes the protocol's Default, not its listener's SO_SNDBUF, so GVISOR_SEND_BUFFER sets Default and Max: the buffer starts at 32 MiB, and SO_SNDBUF, which the bridge doubles, and auto-tuning stay at it. Netstack counts only payload against it. Without the variable, for every other application, it starts at upstream's 1 MiB and is tuned up to the maximum.",
+   "cites": [
+    {
+     "file": "tests/stacks/native.py",
+     "regex": "^\\s*native\\.env\\[\"GVISOR_SEND_BUFFER\"\\] = str\\(server\\.buffers\\)$"
+    },
+    {
+     "file": "frameworks/socket-mux/src/gvisor.c",
+     "regex": "gvisor_set_send_buffer\\(getenv\\(\"GVISOR_SEND_BUFFER\"\\)\\)"
+    },
+    {
+     "file": "stacks/gvisor/bridge/core.go",
+     "regex": "^\\s*return tcpip\\.TCPSendBufferSizeRangeOption\\{Min: tcp\\.MinBufferSize, Default: int\\(size\\), Max: int\\(size\\)\\}, 0$"
     }
    ]
   },
