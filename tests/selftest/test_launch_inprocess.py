@@ -156,6 +156,41 @@ kern.ipc.somaxconn=4096
         self.refusals("fstack")
 
 
+class MtcpTest(Eal):
+    CONFIG = f"""io = dpdk
+num_cores = 1
+core_mask = 0002
+num_mem_ch = 4
+port = mtcp0
+max_concurrency = 512
+max_num_buffers = 512
+rcvbuf = 1048576
+sndbuf = 1048576
+mtu = 1500
+rx_descriptor = 1024
+tx_descriptor = 1024
+tcp_timeout = -1
+tcp_timewait = 0
+stat_print = mtcp0
+eal_allow = {PCI}
+"""
+
+    def test_masstree(self):
+        config = self.dir / "mtcp.conf"
+        self.assertEqual(self.launch("mtcp"), in_dir(self.expected(["--mtcp-config", str(config)], {}), self.dir)
+                         | dict(dummy="mtcp0", files=MTU))
+        self.assertEqual(config.read_text(), self.CONFIG)
+        self.assertEqual(list(self.dir.iterdir()), [config])
+        self.launch("mtcp", mtu=9000, connections=16, cpus=[4, 6], app=dict(threads=2))
+        self.assertEqual(config.read_text(), self.CONFIG.replace("mtu = 1500", "mtu = 9000").replace("512", "256")
+                         .replace("num_cores = 1\ncore_mask = 0002", "num_cores = 2\ncore_mask = 0050"))
+
+    def test_refusals(self):
+        # its buffers' pages: 2 x 2 x 1200 + 132 + 512
+        self.refused("mtcp needs 5444 free hugepages of 2048 kB; the host has 4700 ", "mtcp", connections=1200)
+        self.refusals("mtcp", large=2)
+
+
 class InDirectoryTest(test_launch.Host):
     def test_the_process_is_the_applications_own_in_the_directory(self):
         directory = self.tmp / "a cell's $directory"

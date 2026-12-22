@@ -308,6 +308,10 @@ IX_MAXIMUM_FLOW = 1024
 # mTCP's streams per core (its configuration's max_concurrency) and their send and receive buffers (max_num_buffers).
 MTCP_MAX_CONCURRENCY = 256
 MTCP_MAX_NUM_BUFFERS = 256
+# Both for each connection a server must hold at once: the listener and the epoll instance take streams' socket slots
+# (stacks/mtcp/mtcp/api.c), and a closing connection keeps its stream and buffers until it is destroyed
+# (tcp_stream.c DestroyTCPStream()), so that as many may close as are opened in their place.
+MTCP_PER_CONNECTION = 2
 # Seastar's memory in the guest (--memory); any other Server names its own.
 # Native profile: 1-2 owners at MTU 1500 in the 8 GiB HUGEPAGES; BUF32 ran Rhea's render (9G).
 SEASTAR_MEMORY = "1G"
@@ -769,6 +773,13 @@ def ix_build(backend_libs, wanted):
     return found
 
 
+def mtcp_tables(connections):
+    """mTCP's max_concurrency and max_num_buffers, each per core, for a server that must hold <connections> at once:
+    all of them may reach one core."""
+    needed = MTCP_PER_CONNECTION * connections
+    return max(MTCP_MAX_CONCURRENCY, needed), max(MTCP_MAX_NUM_BUFFERS, needed)
+
+
 def configure(stack, owners, out, paths, server_interface, port, requirements=(), diagnostic=None,
               site=None):
     """render() for a case of the live tests: <stack> with <owners> owners (a refusal case's
@@ -850,13 +861,14 @@ maximum_flow={max(IX_MAXIMUM_FLOW, server.connections)}
             native.ix["build"] = ix_build(runtime, settings["build"])
         native.args = ["--config", config]
     elif stack == "mtcp":
+        max_concurrency, max_num_buffers = mtcp_tables(server.connections)
         config = write("mtcp.conf", f'''io = dpdk
 num_cores = {workers}
 core_mask = {sum(1 << cpu for cpu in target):04x}
 num_mem_ch = 4
 port = {MTCP_PORT}
-max_concurrency = {max(MTCP_MAX_CONCURRENCY, server.connections)}
-max_num_buffers = {max(MTCP_MAX_NUM_BUFFERS, server.connections)}
+max_concurrency = {max_concurrency}
+max_num_buffers = {max_num_buffers}
 rcvbuf = 1048576
 sndbuf = 1048576
 mtu = {server.mtu}

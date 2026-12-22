@@ -9,7 +9,7 @@ let
 
   # The cells whose launcher is written, by application.
   cells = {
-    masstree = [ "linux" "ntcp" "caladan" "tas" "vpp" "gvisor" "iip" "ix" "demikernel" "fstack" ];
+    masstree = [ "linux" "ntcp" "caladan" "tas" "vpp" "gvisor" "iip" "ix" "demikernel" "fstack" "mtcp" ];
     memcached = [ "linux" ];
     h2o = [ "linux" ];
     spdk = [ "linux" "ntcp" "caladan" ];
