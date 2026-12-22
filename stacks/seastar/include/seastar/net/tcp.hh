@@ -1141,7 +1141,8 @@ void tcp<InetTraits>::tcb::init_from_options(tcp_hdr* th, uint8_t* opt_start, ui
     _rcv.mss = _option._local_mss = local_mss();
 
     _rcv.window = get_default_receive_window_size();
-    _snd.window = th->window << _snd.window_scale;
+    // RFC7323 2.2: the window of a segment with SYN is not scaled
+    _snd.window = th->window;
 
     // Segment sequence number used for last window update
     _snd.wl1 = th->seq;
@@ -1157,7 +1158,8 @@ void tcp<InetTraits>::tcb::init_from_options(tcp_hdr* th, uint8_t* opt_start, ui
         _snd.cwnd = 4 * _snd.mss;
     }
 
-    // Setup initial slow start threshold
+    // Setup initial slow start threshold, which RFC5681 3.1 wants arbitrarily
+    // high: the peer's later windows are scaled
     _snd.ssthresh = th->window << _snd.window_scale;
 }
 

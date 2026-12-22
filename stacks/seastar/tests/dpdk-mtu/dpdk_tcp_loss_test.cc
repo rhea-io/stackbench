@@ -36,6 +36,8 @@
  *          small window that blocks the sender, then close it and open it again,
  *          as after a read or a shrink (RFC 9293 3.10.7.4). The sender must
  *          follow each at once, but not an ACK older than the last.
+ *   syn    Nothing is lost. The server's SYN-ACK has a window of 2,000, which is
+ *          never scaled (RFC 7323 2.2): only 2,000 bytes may go before an ACK.
  *
  * After the first timeout the sender must resend the lost segments in slow
  * start as ACKs arrive: everything arrives before another timeout, at least 1 s
@@ -155,6 +157,7 @@ static struct {
     uint32_t end = 0;      // the end of the data sent, for one connection
     unsigned resent = 0;   // the largest segment sent again, or refused
     uint16_t window = 32768; // of the server's ACKs, scaled by 10
+    uint16_t syn_window = 0; // of its SYN-ACK, unless 0
 } wire;
 
 // The last ACK from the server that wasn't lost, for receive_ack()
@@ -181,9 +184,11 @@ static int wire_filter(uint8_t* frame, uint32_t len) {
             const bool moved = wire.dup_windows && ack == wire.acked;
             const uint16_t window = moved ? 32767 - wire.dup_window++ % wire.dup_windows : wire.window;
             th->rx_win = wire.close_window ? 0 : rte_cpu_to_be_16(window);
-            th->cksum = 0;
-            th->cksum = rte_ipv4_udptcp_cksum(ip, th);
+        } else if (wire.syn_window) {
+            th->rx_win = rte_cpu_to_be_16(wire.syn_window);
         }
+        th->cksum = 0;
+        th->cksum = rte_ipv4_udptcp_cksum(ip, th);
         if (wire.few_dups && ack == wire.acked && ++wire.dups > 3) {
             return 1;
         }
@@ -380,10 +385,13 @@ int main(int argc, char** argv) {
             auto server = seastar::listen(address, lo);
             fake_port_set_filter(wire_filter);
 
-            auto connect = [&] {
+            auto connect_only = [&] {
                 auto accepted = server.accept();
                 auto client = seastar::connect(address).get();
-                auto* s = new stream(std::move(client), std::move(accepted.get().connection));
+                return new stream(std::move(client), std::move(accepted.get().connection));
+            };
+            auto connect = [&] {
+                auto* s = connect_only();
                 open_window(*s);
                 return s;
             };
@@ -547,6 +555,21 @@ int main(int argc, char** argv) {
                 receive_ack(32768);
                 sleep(50ms).get();
                 expect_range("bytes sent once it is open", wire.flight, flight_bytes, flight_bytes);
+                wait_until(5s, [s] { return s->done(); });
+                expect_range("bytes missing", s->written - s->received, 0, 0);
+                sleep(300ms).get();
+            }
+
+            if (!failures) {
+                fmt::print("syn: the SYN-ACK has a window of 2000\n");
+                wire = {};
+                wire.syn_window = 2000;
+                auto* s = connect_only();
+                lose_flight([] (unsigned) { return false; }, true);
+                s->write(flight_bytes);
+                sleep(50ms).get();
+                expect_range("bytes sent into it", wire.flight, 2000, 2000);
+                wire.lose_acks = false;
                 wait_until(5s, [s] { return s->done(); });
                 expect_range("bytes missing", s->written - s->received, 0, 0);
                 sleep(300ms).get();
