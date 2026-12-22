@@ -127,7 +127,9 @@ int stack_exec_backend_errno(void) { return errno; }
 static uint64_t now_ns(void)
 {
     struct timespec ts;
-    assert(!clock_gettime(CLOCK_MONOTONIC, &ts));
+    /* Never in an assert: IIP_ADAPTER_NDEBUG compiles those out, and without a
+     * clock iip's timers (RTO, TIME_WAIT) and the event loop's never expire. */
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) { perror("iip: clock_gettime"); abort(); }
     return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 }
 static void iip_ops_util_now_ns(uint32_t t[3], void *opaque)
