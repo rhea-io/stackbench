@@ -1,17 +1,19 @@
 """A cell on the kernel's stack, started as its launcher says and nothing else, on loopback:
 
-    loopback.py STACKBENCH_LAUNCH
+    loopback.py STACKBENCH_LAUNCH APPLICATION
 
-With one application thread and with two: runs the program with a runner's input, starts its process with its
-environment on its CPUs, waits for it to be ready, checks that mtd bound each worker to its own CPU (with two, the
-process may run on both, so only mtd can have), has masstree_client's correctness gate served, stops it with its
-signal and checks that it exits 0 in time and that nothing was written outside the case. Runs with evalsync's
-interpreter, masstree_client.py beside it.
+With one application thread and, where the application binds its threads to CPUs itself, with two: runs the program
+with a runner's input, starts its process with its environment on its CPUs, waits for it to be ready, checks that
+each worker is on its own CPU (with two, the process may run on both, so only the application can have bound them),
+has the plugin's correctness gate served, stops it with its signal and checks that it exits 0 in time and that
+nothing was written outside the case's directory, nor in it but by the launcher. Runs with evalsync's interpreter,
+the plugins' clients beside it.
 """
 import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -19,11 +21,15 @@ import tempfile
 from evalsync.manager import ExperimentManager
 
 import masstree_client
+import memcached_client
 
-PORT = 2117
-GATE_KEYS = 8192
+HOST = "127.0.0.1"
+CONNECTIONS = 256
+# Requests in flight on each of the connections that held() opens.
+DEPTH = 1024
 # The runner's budgets.
 READY_SECONDS, STOP_SECONDS = 60, 10
+REQUEST_SECONDS = 30
 
 
 def affinities(pid):
@@ -32,13 +38,65 @@ def affinities(pid):
                        if line.startswith("Cpus_allowed_list:")) for task in Path(f"/proc/{pid}/task").iterdir())
 
 
-def serve(program, cpus):
+def received(connection, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = connection.recv(min(1 << 16, size - len(data)))
+        assert chunk, f"closed by the server after {len(data)} of {size} bytes: {bytes(data[-200:])}"
+        data += chunk
+    return bytes(data)
+
+
+def held(port, request, answer):
+    """The input's connections, all open at once, each answered <request> right, DEPTH in flight: <answer> says
+    whether some bytes are one right answer, and every answer is as long as the first. They stay open."""
+    connections = [socket.create_connection((HOST, port), timeout=REQUEST_SECONDS) for _ in range(CONNECTIONS)]
+    connections[0].sendall(request)
+    first = connections[0].recv(1 << 16)
+    assert answer(first), first
+    for connection in connections:
+        connection.sendall(request * DEPTH)
+    for number, connection in enumerate(connections):
+        data = received(connection, len(first) * DEPTH)
+        wrong = [found for found in (data[i:i + len(first)] for i in range(0, len(data), len(first))) if not answer(found)]
+        assert not wrong, f"connection {number}: {len(wrong)} of {DEPTH} answers wrong, the first {wrong[0]}"
+    return connections
+
+
+def masstree(directory, port, owners):
+    gate = masstree_client.gate(HOST, port, owners, 8192, REQUEST_SECONDS)
+    assert not gate["problems"], gate["problems"]
+    return sum(phase["requests"] for phase in gate["phases"].values()), []
+
+
+def memcached(directory, port, owners):
+    gate = memcached_client.gate(HOST, port, owners, 2048, REQUEST_SECONDS)
+    assert not gate["problems"], gate["problems"]
+    found = {name: gate["settings"][name] for name in ("num_threads", "maxconns", "maxbytes", "tcp_nodelay")}
+    assert found == dict(num_threads=str(owners), maxconns=str(CONNECTIONS + 1024), maxbytes=str(1 << 30),
+                         tcp_nodelay="yes"), found
+    # the load's key set, with no eviction
+    preload = memcached_client.preload(HOST, port, 100_000, 64, REQUEST_SECONDS)
+    assert not preload["problems"], preload["problems"]
+    value = b"VALUE key:7 0 64\r\n" + b"x" * 64 + b"\r\nEND\r\n"
+    return (sum(phase["requests"] for phase in gate["phases"].values()),
+            held(port, b"get key:7\r\n", lambda found: found == value))
+
+
+# Each application: its port, the thread counts it serves with on the kernel's stack, its gate, which returns the
+# requests it had answered right and the connections it leaves open for the stop, and what its log says by its exit.
+APPS = dict(masstree=(2117, (1, 2), masstree, "pin-threads enabled"), memcached=(11211, (1,), memcached, ""))
+
+
+def serve(program, app, cpus):
+    port, _, gate, said = APPS[app]
     with tempfile.TemporaryDirectory() as scratch:
         directory = Path(scratch) / "cell"
         directory.mkdir()
-        given = dict(dir=str(directory), address="127.0.0.1", prefix=8, peers=["127.0.0.2"], port=PORT, connections=256,
-                     mtu=1500, cpus=cpus, nic=dict(interface="lo", pci="0000:03:00.1", driver="mlx5_core"),
-                     app=dict(threads=len(cpus)), stack={})
+        given = dict(dir=str(directory), address=HOST, prefix=8, peers=["127.0.0.2"], port=port,
+                     connections=CONNECTIONS, mtu=1500, cpus=cpus,
+                     nic=dict(interface="lo", pci="0000:03:00.1", driver="mlx5_core"), app=dict(threads=len(cpus)),
+                     stack={})
         found = subprocess.run([program], input=json.dumps(given), text=True, capture_output=True, check=True)
         assert not found.stderr, found.stderr
         output = json.loads(found.stdout)
@@ -46,6 +104,7 @@ def serve(program, cpus):
         assert output["nic"] == "kernel" and set(output) == {"nic", "processes"}, output
         (process,) = output["processes"]
         assert process["ready"] == {"evalsync": True}, process
+        written = {path: path.read_bytes() for path in directory.rglob("*") if path.is_file()}
         experiment = f"stackbench-launch-{os.getpid()}-{len(cpus)}"
         manager = ExperimentManager(experiment, 1)
         environment = dict(os.environ, EVALSYNC_EXPERIMENT_ID=experiment, EVALSYNC_CLIENT_ID="server", **process["env"])
@@ -53,6 +112,7 @@ def serve(program, cpus):
         with log.open("wb") as sink:
             server = subprocess.Popen(process["argv"], env=environment, stdout=sink, stderr=sink, cwd=scratch,
                                       preexec_fn=lambda: os.sched_setaffinity(0, process["cpus"]))
+        open_connections = []
         try:
             manager.wait_for_all_measuring(timeout=READY_SECONDS)
             assert manager.all_workers_entered_measurement(), f"not ready in {READY_SECONDS} s: {log.read_text()}"
@@ -60,9 +120,7 @@ def serve(program, cpus):
             # one CPU: the process's own affinity binds every thread; more: each worker alone on its own
             assert set(bound) == {str(cpus[0])} if len(cpus) == 1 else all(bound.count(str(c)) == 1 for c in cpus), \
                 f"threads on CPUs {bound}, not one worker on each of {cpus}"
-            gate = masstree_client.gate("127.0.0.1", PORT, len(cpus), GATE_KEYS, 30)
-            assert not gate["problems"], gate["problems"]
-            requests = sum(phase["requests"] for phase in gate["phases"].values())
+            requests, open_connections = gate(directory, port, len(cpus))
             server.send_signal(signal.Signals[process["stop"]])
             status = server.wait(STOP_SECONDS)
             assert status == 0, f"exit status {status} on {process['stop']}: {log.read_text()}"
@@ -70,22 +128,25 @@ def serve(program, cpus):
             if server.poll() is None:
                 server.kill()
                 server.wait()
+            for connection in open_connections:
+                connection.close()
             manager.cleanup()
             # the manager's own sockets, which it leaves behind
             for channel in ("STATE", "COMMAND"):
                 Path(f"/tmp/{experiment}-{channel}").unlink(missing_ok=True)
-        assert "pin-threads enabled" in log.read_text(errors="replace"), log.read_text(errors="replace")
-        assert not list(directory.iterdir()), list(directory.iterdir())
+        assert said in log.read_text(errors="replace"), log.read_text(errors="replace")
+        left = {path: path.read_bytes() for path in directory.rglob("*") if path.is_file()}
+        assert left == written, f"{sorted(map(str, left))}, not {sorted(map(str, written))} as the launcher wrote them"
         assert {path.name for path in Path(scratch).iterdir()} == {"cell", "log"}, list(Path(scratch).iterdir())
-        print(f"{process['name']} on CPUs {process['cpus']}, its threads on {bound}, pin-threads enabled: {requests} "
-              f"requests of the gate answered right, exit status 0 on {process['stop']}")
+        print(f"{process['name']} on CPUs {process['cpus']}, its threads on {bound}: {requests} requests of the gate "
+              f"answered right, exit status 0 on {process['stop']} with {len(open_connections)} connections open")
 
 
-def main(program):
+def main(program, app):
     cpus = sorted(os.sched_getaffinity(0))
-    for threads in (1, 2):
-        serve(program, cpus[:threads])
+    for threads in APPS[app][1]:
+        serve(program, app, cpus[:threads])
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(*sys.argv[1:])

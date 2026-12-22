@@ -10,6 +10,7 @@ let
   # The cells whose launcher is written, by application.
   cells = {
     masstree = [ "linux" ];
+    memcached = [ "linux" ];
   };
 
   source = lib.fileset.toSource {
@@ -19,6 +20,7 @@ let
       ../stacks/__init__.py
       ../stacks/native.py
       ../benchmarks/masstree/masstree_server.py
+      ../benchmarks/memcached/memcached_server.py
     ];
   };
   library = pkgs.runCommand "stackbench-launch-library" { } ''
@@ -59,7 +61,8 @@ let
         loopback = pkgs.runCommand "stackbench-launch-${app}-${stack}-loopback" { } ''
           install -Dm444 ${./loopback.py} loopback.py
           install -Dm444 ${../benchmarks/masstree/masstree_client.py} masstree_client.py
-          timeout 300 ${evalsync.python}/bin/python -B loopback.py ${package}/bin/stackbench-launch
+          install -Dm444 ${../benchmarks/memcached/memcached_client.py} memcached_client.py
+          timeout 300 ${evalsync.python}/bin/python -B loopback.py ${package}/bin/stackbench-launch ${app}
           touch $out
         '';
       };

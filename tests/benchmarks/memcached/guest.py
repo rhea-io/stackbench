@@ -19,20 +19,21 @@ its worker threads, and the same gate and load, without what only the port repor
 connection in `stats conns` (the gate's connections are MIN_CONNECTIONS per protocol, no owner
 must serve), no `stats owners` (the Observer places the points) and no tcp_nodelay setting
 (upstream sets TCP_NODELAY on its listener, which accepted connections inherit).
-The helper module memcached_client is installed next to this file.
+The helper modules memcached_client and memcached_server (memcached's command line) are installed next
+to this file.
 """
 import json
-import os
 from pathlib import Path
 import re
-from signal import SIGKILL, SIGTERM
+from signal import SIGKILL
 import time
 
 import load
 from plugin import GuestPlugin, Server
 
+import memcached_server
+
 HERE = Path(__file__).resolve().parent
-EXECUTABLE = "bin/memcached"
 # In the guest root: the client's interpreter.
 PYTHON = "bin/memcached-test-python"
 CLIENT = HERE / "memcached_client.py"
@@ -192,12 +193,8 @@ class Memcached(GuestPlugin):
 
     def server(self, ctx):
         config = ctx.config
-        argv = [f"{ctx.paths['variant']}/{EXECUTABLE}", "-U", "0", "-l", ctx.server_address, "-p",
-                str(config["port"]), "-t", str(ctx.case["owners"]), "-m", str(config["memory_mb"])]
-        if os.geteuid() == 0:
-            argv += ["-u", "root"]
-        if ctx.native.get("args"):
-            argv += ["--", *ctx.native["args"]]
+        argv = memcached_server.argv(ctx.paths["variant"], ctx.case["owners"], ctx.server_address, config["port"],
+                                     config["memory_mb"], ctx.native.get("args"))
         ctx.memcached.update(argv=argv, cpus=ctx.cpus["target"])
         return Server(argv)
 
@@ -280,7 +277,7 @@ class Memcached(GuestPlugin):
         """SIGTERM and a clean exit within the stop budget, else SIGKILL and a problem."""
         seconds = ctx.config["seconds"]
         try:
-            code, signal = ctx.stop_server(SIGTERM, seconds["stop"]), "SIGTERM"
+            code, signal = ctx.stop_server(memcached_server.STOP, seconds["stop"]), "SIGTERM"
         except Exception:
             code, signal = ctx.stop_server(SIGKILL, seconds["kill"]), "SIGKILL"
         ctx.memcached["stop"] = dict(signal=signal, exit_status=code)

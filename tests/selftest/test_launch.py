@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -11,7 +12,7 @@ from unittest import mock
 
 import selftest.support as support
 
-for path in (support.TESTS / "launch", support.TESTS / "benchmarks/masstree"):
+for path in (support.TESTS / "launch", support.TESTS / "benchmarks/masstree", support.TESTS / "benchmarks/memcached"):
     if str(path) not in sys.path:
         sys.path.append(str(path))
 
@@ -20,6 +21,7 @@ from stacks import StackError  # noqa: E402
 
 VARIANT = support.store("masstree")
 CELL = dict(app="masstree", stack="linux", variant=VARIANT, paths={})
+MEMCACHED = dict(app="memcached", stack="linux", variant=support.store("memcached"), paths={})
 
 
 class LaunchTest(unittest.TestCase):
@@ -34,12 +36,12 @@ class LaunchTest(unittest.TestCase):
                     mtu=1500, cpus=[1], nic=dict(interface="eno1", pci="0000:03:00.1", driver="mlx5_core"), app={},
                     stack={}) | changes
 
-    def launch(self, **changes):
-        return launch.launch(CELL, json.dumps(self.given(**changes)))
+    def launch(self, cell=CELL, **changes):
+        return launch.launch(cell, json.dumps(self.given(**changes)))
 
-    def refused(self, message, **changes):
+    def refused(self, message, cell=CELL, **changes):
         with self.assertRaisesRegex(StackError, message):
-            self.launch(**changes)
+            self.launch(cell, **changes)
         self.assertEqual(list(self.dir.iterdir()), [])
 
     def test_masstree_on_linux(self):
@@ -48,6 +50,30 @@ class LaunchTest(unittest.TestCase):
                  env={}, cpus=[1], ready=dict(evalsync=True), stop="SIGINT")]))
         # nothing to configure, and nothing written beside the cell's directory either
         self.assertEqual([p.name for p in self.tmp.rglob("*")], ["cell"])
+
+    def test_memcached_on_linux(self):
+        for euid, user in ((1000, []), (0, ["-u", "root"])):
+            with self.subTest(euid=euid), mock.patch.object(os, "geteuid", return_value=euid):
+                self.assertEqual(self.launch(MEMCACHED, port=11211), dict(nic="kernel", processes=[
+                    dict(name="memcached", argv=[f"{MEMCACHED['variant']}/bin/memcached", "-U", "0", "-l", "10.10.1.2",
+                                                 "-p", "11211", "-t", "1", "-m", "1024", "-c", "1280", *user],
+                         env={}, cpus=[1], ready=dict(evalsync=True), stop="SIGTERM")]))
+        self.assertEqual([p.name for p in self.tmp.rglob("*")], ["cell"])
+        # the connections and room to spare, up to what its listener holds
+        process, = self.launch(MEMCACHED, connections=1024)["processes"]
+        self.assertEqual(process["argv"][process["argv"].index("-c") + 1], "2048")
+        self.refused(r"1025 connections, more than 1024 \(Linux: listen\(\) backlog 1024", MEMCACHED, connections=1025)
+
+    def test_memcached_binds_no_thread(self):
+        # one thread is on its CPU by the process's affinity, whichever CPUs are left over
+        process, = self.launch(MEMCACHED, cpus=[4, 2])["processes"]
+        self.assertEqual(process["cpus"], [4])
+        self.refused(r"memcached can't bind its threads to CPUs on linux: it serves with 1 thread there, on the "
+                     r"process's own CPU, not 2", MEMCACHED, cpus=[4, 2], app=dict(threads=2))
+
+    def test_an_application_without_a_command_line(self):
+        with self.assertRaisesRegex(StackError, "no command line for 'other'"):
+            launch.command("other", VARIANT, self.given(), 1, [], [1])
 
     def test_the_application_gets_the_first_cpus(self):
         process, = self.launch(cpus=[4, 2, 7, 9, 11], app=dict(threads=2), port=7000)["processes"]

@@ -27,6 +27,7 @@ let
     d=$out/share/stackbench-plugin
     install -Dm444 ${./guest.py} $d/guest.py
     install -Dm444 ${./memcached_client.py} $d/memcached_client.py
+    install -Dm444 ${./memcached_server.py} $d/memcached_server.py
     install -Dm444 ${builds} $d/builds.json
     mkdir -p $out/bin
     printf '#!%s\nexec %s "$@"\n' ${pkgs.runtimeShell} ${pkgs.python3}/bin/python3 > $out/bin/memcached-test-python

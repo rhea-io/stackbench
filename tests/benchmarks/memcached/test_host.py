@@ -16,6 +16,8 @@ from harness import load, plan as planning, plugins
 from harness.process import Failure
 import stacks
 
+import memcached_server
+
 HERE = Path(__file__).resolve().parent
 PLUGIN = plugins.load("memcached")
 HOST = type(PLUGIN).budget.__globals__
@@ -94,6 +96,7 @@ class PlanTest(unittest.TestCase):
         config = PLUGIN.guest_config(cases["linux-2"], {})
         self.assertEqual((config["port"], config["memory_mb"], config["gate_keys"], config["load_keys"],
                           config["value_size"]), (11211, 1024, 2048, 100000, 64))
+        self.assertEqual(memcached_server.MEMORY_MB, config["memory_mb"])
         # stock: the same bounds and workload
         stock = PLUGIN.guest_config(cases["stock-2"], {})
         self.assertEqual((config["stock"], stock), (False, dict(config, stock=True)))

@@ -19,6 +19,7 @@ from signal import Signals
 import sys
 
 import masstree_server
+import memcached_server
 import stacks
 from stacks import native, require
 
@@ -28,14 +29,17 @@ INPUT = dict(dir=str, address=str, prefix=int, peers=list, port=int, connections
 NIC = dict(interface=str, pci=str, driver=str)
 # Each application's settings (the input's "app") with their defaults. threads: its owners, each a worker with a
 # listener of its own, on a CPU of its own.
-APP_SETTINGS = {"masstree": dict(threads=1)}
-APPS = {"masstree": masstree_server}
+APP_SETTINGS = {"masstree": dict(threads=1), "memcached": dict(threads=1)}
+APPS = {"masstree": masstree_server, "memcached": memcached_server}
 # The stacks a cell may be on: their settings (the input's "stack") with their defaults, and what the server's NIC
 # must be: "kernel", the kernel's alone.
 STACK_SETTINGS = {"linux": {}}
 STACK_NIC = {"linux": "kernel"}
 # The stacks on which the application itself binds each owner's thread to its CPU.
 APP_PINS = ("linux",)
+# The applications that can't: on those stacks one owner serves, which the process's own affinity ("cpus") keeps on
+# its CPU, and more, which the kernel would move between the owners' CPUs, are refused.
+UNPINNED = ("memcached",)
 
 
 def fields(value, schema, what, optional=False):
@@ -107,6 +111,16 @@ def process(name, argv, env, cpus, ready, stop):
     return dict(name=name, argv=argv, env=env, cpus=cpus, ready=ready, stop=Signals(stop).name)
 
 
+def command(app, variant, given, owners, native_args, cores):
+    """The argv of the application <app>, of the variant <variant>, for the input <given>: <owners> owners, the
+    stack's native arguments, and the CPUs <cores> to bind the owners to (none where the stack does)."""
+    if app == "masstree":
+        return masstree_server.argv(variant, owners, given["port"], native_args, cores=cores)
+    require(app == "memcached", f"no command line for {app!r}")
+    return memcached_server.argv(variant, owners, given["address"], given["port"], memcached_server.MEMORY_MB,
+                                 native_args, connections=given["connections"])
+
+
 def launch(cell, text):
     """The output for the input <text> of the cell <cell> (dict(app=, stack=, variant=, paths=), the store paths of
     the variant and of what the stack needs beside it), its configuration files written."""
@@ -116,12 +130,14 @@ def launch(cell, text):
     chosen = settings(given["app"], APP_SETTINGS[app], "app")
     settings(given["stack"], STACK_SETTINGS[stack], "stack")
     owners, _ = split(stack, given["cpus"], chosen["threads"])
+    pins = stack in APP_PINS
+    require(not pins or app not in UNPINNED or len(owners) == 1, f"{app} can't bind its threads to CPUs on {stack}: it "
+            f"serves with 1 thread there, on the process's own CPU, not {len(owners)}")
     most, why = native.connection_limit(stack, server.LISTEN_BACKLOG)
     require(given["connections"] <= most, f"{given['connections']} connections, more than {most} ({why})")
     configured = native.configure(stack, len(owners), given["dir"], cell["paths"], given["nic"]["interface"],
                                   given["port"])
-    argv = server.argv(cell["variant"], len(owners), given["port"], configured.args,
-                       cores=owners if stack in APP_PINS else ())
+    argv = command(app, cell["variant"], given, len(owners), configured.args, owners if pins else ())
     return dict(nic=STACK_NIC[stack],
                 processes=[process(server.NAME, argv, configured.env, owners, dict(evalsync=True), server.STOP)])
 
