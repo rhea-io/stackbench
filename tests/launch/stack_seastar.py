@@ -4,14 +4,15 @@ from stacks import HUGEPAGES
 
 from parts import EalStack
 
-# --memory, in MiB, by arithmetic and not by measurement. A shard whose memory is used up ends the process. Of it
-#   - DPDK gets 64, and 4 a shard (src/core/dpdk_rte.cc eal::mem_size()), and a shard's receive ring 8 at MTU 1500 or 64
-#     at 9000 (src/net/dpdk.cc: twice the ring, 4 KiB a buffer);
-#   - memcached's items get up to 1024 (its -m): its variant alone shares its allocator with Seastar;
-#   - the rest is for queued data. A connection may queue 32 each way (tcp.hh), 256 of them 16 GiB, which no host here
-#     has; with small requests each has about one in flight. PER_CONNECTION is room for 3,000 unread segments, a 4 KiB
-#     buffer each. SPDK's 16 connections could fill their windows both ways, received data at two bytes a byte: 1536.
-# 256 connections: 4096.
+# --memory, in MiB. A shard whose memory is used up ends the process. By the measurement of one shard of 1 GiB on a port
+# without a NIC (what the mlx5 driver itself takes is not in it), a shard of C connections needs
+#     F + 20 + C x (1/64 + received + sent)
+# with F, its buffer pools, EAL and runtime, 105 at MTU 1500 and 168 at 9000, and 20 its free floor; received, unread
+# data, 4,480 B a segment however small, or 2.33 B a byte in full ones at 9000; sent, unacknowledged data, at most 2 B a
+# byte. Beside that memcached's items get up to 1024 (its -m): its variant alone shares its allocator with Seastar.
+#   - 256 connections: with memcached's items 11.5 are left for each, 2,700 unread segments; a client with small
+#     requests has about one in flight. Their windows (tcp.hh: 32 each way) would take far more than a host here has.
+#   - SPDK's 16 at MTU 9000 with every window full both ways: 2405.
 APPLICATION, PER_CONNECTION, LEAST = 1024, 12, 4096
 # DPDK's 2 MiB pages beyond its part of --memory: the port's rings and EAL's heap.
 SPARE_PAGES = 256
