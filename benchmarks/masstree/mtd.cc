@@ -710,8 +710,8 @@ int conn::hard_check(int tryhard) {
         struct timeval tv = {0, 0};
         if (select(fd + 1, &rfds, NULL, NULL, &tv) <= 0)
             return 0;
-    } else
-        kvflush(kvout);
+    } else if (kvflush(kvout) < 0)
+        return -1;
 
     ssize_t r = mux_recv(fd, inbuf_ + inbufpos_, inbufsz - inbufpos_, 0);
     if (r > 0) {
@@ -1770,11 +1770,9 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                     int ret = handshake(request, *ti);
                     msgpack::unparse(*c->kvout, request);
 #if defined(MASSTREE_TRACE_FRAMES)
-                    if (kvflush(c->kvout) >= 0)
-                        mux_trace_response_end(c->fd, c->kvout->trace_tx);
-#else
-                    kvflush(c->kvout);
+                    kvout_response_end(c->kvout);
 #endif
+                    kvflush(c->kvout);
                     if (ret < 0) {
                         goto closed;
                     }
@@ -1803,19 +1801,27 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
 
                 msgpack::unparse(*c->kvout, request);
                 request.clear();
-                if (likely(ret >= 0)) {
-                    ret = kvflush(c->kvout);
-                    if (ret < 0) {
-                        network_error("socket write");
-                        goto closed;
-                    }
 #if defined(MASSTREE_TRACE_FRAMES)
-                    mux_trace_response_end(c->fd, c->kvout->trace_tx);
+                kvout_response_end(c->kvout);
 #endif
-                    response++;
+                if (likely(ret >= 0)) {
+#if defined(SOCKET_MUX_USE_COMPLETION)
+                    // A flush only submits: answers that follow a send in flight already leave together.
+                    kvflush(c->kvout);
                     if (c->check(0)) {
                         ready.push_back(c);
                     }
+#else
+                    // As upstream: the answers to requests read together leave together. No kept answer waits
+                    // for the client: try_receive flushes before it receives.
+                    if (c->check(0)) {
+                        ready.push_back(c);
+                    } else if (kvflush(c->kvout) < 0) {
+                        network_error("socket write");
+                        goto closed;
+                    }
+#endif
+                    response++;
                     continue;
                 }
                 // char buffer[128];
@@ -1828,6 +1834,8 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                 c->begin_close();
                 closing.push_back(c);
 #else
+                // As upstream: what was answered before the end still leaves.
+                kvflush(c->kvout);
 #line 1733
                 delete c;
 #line 1733
@@ -1871,6 +1879,13 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
 #endif
     }
 
+#if !defined(SOCKET_MUX_USE_COMPLETION)
+    // The stop can come between a connection's requests: what is answered already still leaves.
+    for (conn* c : ready)
+        if (c && c != (conn *) 1)
+            kvflush(c->kvout);
+#line 1781
+#endif
     mux_worker_guard guard;
     printf("handle %ld transactions, send %ld response during lifetime\n", transactions, response);
     fflush(stdout);
