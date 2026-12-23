@@ -21,6 +21,9 @@
 #include <runtime/poll.h>
 #include <runtime/timer.h>
 #include <runtime/tcp.h>
+#ifdef STACKBENCH_USEFUL_CPU
+#include <runtime/useful_cpu.h>
+#endif
 
 /* No TCP calls or application locks in callbacks: another worker can invoke
  * them with the TCP lock held. Callback removal takes that same TCP lock. */
@@ -69,6 +72,9 @@ struct worker_context {
 static _Thread_local bool runtime_member;
 static char *config;
 static bool run_started;
+#ifdef STACKBENCH_USEFUL_CPU
+static atomic_uint useful_workers; /* the last to end prints the CPUs' useful time */
+#endif
 static struct worker_context *context(void);
 
 int mux_caladan_in_runtime(void)
@@ -308,6 +314,9 @@ int mux_thread_init(struct caladan_thread_initializer *init)
     poll_trigger_init(&w->wake);
     poll_arm(&w->waiter, &w->wake, 0);
     set_uthread_specific((uintptr_t)w);
+#ifdef STACKBENCH_USEFUL_CPU
+    atomic_fetch_add(&useful_workers, 1);
+#endif
 #ifdef MUX_LATENCY_TRACE
     preempt_disable();
     w->trace = mux_trace_worker_init(w->index, "caladan");
@@ -319,6 +328,9 @@ int mux_caladan_worker_fini(void)
 {
     if (worker()) return -1;
     struct worker_context *w = context();
+#ifdef STACKBENCH_USEFUL_CPU
+    if (atomic_fetch_sub(&useful_workers, 1) == 1) useful_cpu_report();
+#endif
     while (w->handles)
         if (mux_close(w->handles->fd)) return -1;
 #ifdef MUX_LATENCY_TRACE
@@ -778,6 +790,9 @@ int mux_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int time
                 else if (n > 0)
                     mux_trace_on_epoll_ret(w->trace, n);
             }
+#endif
+#ifdef STACKBENCH_USEFUL_CPU
+            useful_cpu_poll_done(n);
 #endif
             return n;
         }

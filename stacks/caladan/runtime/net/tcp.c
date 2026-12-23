@@ -628,6 +628,8 @@ int tcp_accept(tcpqueue_t *q, tcpconn_t **c_out)
 
 	spin_unlock_np(&q->l);
 
+	useful_cpu_handled();
+
 	*c_out = c;
 	return 0;
 }
@@ -953,6 +955,8 @@ static inline void tcp_exclusive_finish(tcpconn_t *c)
 
 static void tcp_read_finish(tcpconn_t *c, struct mbuf *m)
 {
+	useful_cpu_handled();
+
 	if (m)
 		tcp_exclusive_finish(c);
 }
@@ -1645,6 +1649,8 @@ void tcp_abort(tcpconn_t *c)
 void tcp_close(tcpconn_t *c)
 {
 	int ret;
+
+	useful_cpu_handled();
 
 	spin_lock_np(&c->lock);
 	BUG_ON(!waitq_empty(&c->rx_wq));

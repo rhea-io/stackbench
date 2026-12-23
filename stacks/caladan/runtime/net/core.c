@@ -311,6 +311,8 @@ void net_rx_batch(struct mbuf **ms, unsigned int nr)
 {
 	int i;
 
+	useful_cpu_handled();
+
 	for (i = 0; i < nr; i++) {
 		if (i + RX_PREFETCH_STRIDE < nr)
 			prefetch(ms[i + RX_PREFETCH_STRIDE]->data);
@@ -337,6 +339,8 @@ static void iokernel_softirq_poll(struct kthread *k)
 	while (true) {
 		if (!lrpc_recv(&k->rxq, &cmd.lrpc_cmd, &payload))
 			break;
+
+		useful_cpu_handled();
 
 		switch (cmd.rxcmd) {
 		case RX_NET_RECV:
@@ -485,6 +489,7 @@ int __noinline net_tx_drain_overflow(void)
 		m = mbufq_peak_head(&k->txpktq_overflow);
 		if (net_ops.tx_single(m))
 			return 1;
+		useful_cpu_handled();
 		mbufq_pop_head(&k->txpktq_overflow);
 	}
 
@@ -534,6 +539,8 @@ static void net_tx_raw(struct mbuf *m)
 	unsigned int len = mbuf_length(m);
 
 	k = getk();
+
+	useful_cpu_handled();
 
 	STAT(TX_PACKETS)++;
 	STAT(TX_BYTES) += len;
