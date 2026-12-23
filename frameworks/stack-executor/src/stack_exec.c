@@ -14,6 +14,8 @@
 #include <string.h>
 #include <stddef.h>
 #if defined(USE_CALADAN)
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #include <runtime/thread.h>
 #include "worker_tls.h"
 #endif
@@ -45,6 +47,26 @@ struct stack_worker_group {
 };
 #if defined(USE_CALADAN)
 static atomic_flag runtime_claimed = ATOMIC_FLAG_INIT;
+
+/* The controller sleeps until a worker is done, as in pthread_join: it often
+ * shares the worker's CPU. */
+static void done_wait(atomic_int *done)
+{
+    while (!atomic_load_explicit(done, memory_order_acquire))
+        syscall(SYS_futex, done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
+}
+/* The store is the last access: control may free the group and the worker's TLS
+ * block right after it. The wake only names the address, and it is no libc
+ * call, which could touch errno in that block. */
+static inline __attribute__((always_inline)) void done_set(atomic_int *done)
+{
+    long ret;
+    atomic_store_explicit(done, 1, memory_order_release);
+    __asm__ volatile("syscall" : "=a"(ret)
+                     : "0"((long)SYS_futex), "D"(done), "S"((long)FUTEX_WAKE_PRIVATE), "d"(1L)
+                     : "rcx", "r11", "memory");
+    (void)ret;
+}
 #else
 static _Thread_local struct stack_worker *current;
 #endif
@@ -269,8 +291,12 @@ static void worker_entry(void *arg)
 {
     struct stack_worker *w = arg;
     worker_run(w, 0);
+#if defined(USE_CALADAN)
+    done_set(&w->done);
+#else
     /* Last access: control may free the group immediately after this store. */
     atomic_store_explicit(&w->done, 1, memory_order_release);
+#endif
 }
 #if defined(USE_CALADAN)
 /* First function of a worker with its own block. It must not read thread-local
@@ -287,8 +313,7 @@ static __attribute__((noinline, no_stack_protector)) void worker_tls_entry(void 
     preempt_enable();
     worker_run(w, stack_exec_backend_tls_attach());
     stack_exec_backend_tls_detach();
-    /* Last access: control may free the group and the block after this store. */
-    atomic_store_explicit(&w->done, 1, memory_order_release);
+    done_set(&w->done);
 }
 static void runtime_main(void *arg)
 {
@@ -400,7 +425,7 @@ int stack_workers_join(struct stack_worker_group *g)
     for (unsigned i = 0; i < g->count; ++i) {
         struct stack_worker *w = &g->workers[i];
 #if defined(USE_CALADAN)
-        while (!atomic_load_explicit(&w->done, memory_order_acquire)) usleep(1);
+        done_wait(&w->done);
         if (own_tls(w)) worker_tls_release(&w->tls);
 #else
         int ret = pthread_join(w->thread, NULL);
