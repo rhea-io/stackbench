@@ -34,6 +34,8 @@
  * Only atomic readiness and scheduler wakeups are safe there; libevent is
  * activated by dispatch on the owning green worker, never by a TCP callback. */
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "readiness requires lock-free atomics");
+/* In handle.ready, besides the poll masks: the handle is on worker_context.changed. */
+#define READY_CHANGED (1u << 31)
 struct worker_context;
 struct interest;
 struct native_base;
@@ -46,17 +48,22 @@ struct handle {
     bind_token_t *token;
     struct netaddr local;
     atomic_uint ready;
+    struct handle *changed_next;
+    struct interest *interests; /* one per base */
     struct handle *next;
 };
 struct interest {
     struct handle *socket;
+    struct native_base *base;
     short events;
     struct interest *next;
+    struct list_node ready_link;
+    bool listed;
 };
 struct native_base {
     struct event_base *base;
     struct worker_context *owner;
-    struct interest *interests;
+    struct list_head ready; /* its interests that may be ready */
     struct native_base *next;
 };
 struct handle_slot {
@@ -72,6 +79,7 @@ struct worker_context {
     struct native_base *bases;
     poll_waiter_t waiter;
     poll_trigger_t wake;
+    _Atomic(struct handle *) changed; /* pushed by ready_set, taken by the worker */
 };
 /* Only membership in a runtime kthread is pthread-local, never ownership. A
  * worker with its own TLS block holds it there between the executor's attach
@@ -213,8 +221,15 @@ static struct handle *allocate(void)
 static void ready_set(unsigned long data, unsigned int mask)
 {
     struct handle *h = (void *)data;
-    atomic_fetch_or_explicit(&h->ready, mask, memory_order_release);
-    poll_trigger(&h->owner->waiter, &h->owner->wake);
+    struct worker_context *w = h->owner;
+    /* Already pushed: changed_take() has yet to clear the bit and then sees
+     * this mask, and whoever pushed wakes the worker after the push. */
+    if (atomic_fetch_or_explicit(&h->ready, mask | READY_CHANGED, memory_order_acq_rel) &
+        READY_CHANGED) return;
+    h->changed_next = atomic_load_explicit(&w->changed, memory_order_relaxed);
+    while (!atomic_compare_exchange_weak_explicit(&w->changed, &h->changed_next, h,
+                                                  memory_order_release, memory_order_relaxed));
+    poll_trigger(&w->waiter, &w->wake);
 }
 static void ready_clear(unsigned long data, unsigned int mask)
 {
@@ -227,6 +242,51 @@ static void callbacks(struct handle *h, bool install)
     if (h->c) tcp_poll_install_cb(h->c, set, clear, (unsigned long)h);
     if (h->q) tcpq_poll_install_cb(h->q, set, clear, (unsigned long)h);
 }
+static void ready_append(struct interest *i)
+{
+    if (i->listed) return;
+    i->listed = true;
+    list_add_tail(&i->base->ready, &i->ready_link);
+}
+static void ready_remove(struct interest *i)
+{
+    if (!i->listed) return;
+    i->listed = false;
+    list_del_from(&i->base->ready, &i->ready_link);
+}
+/* Puts the interests in the changed sockets on their bases' ready lists, which
+ * only the worker touches. activate() drops those that are not ready. */
+static void changed_take(struct worker_context *w)
+{
+    if (!atomic_load_explicit(&w->changed, memory_order_relaxed)) return;
+    struct handle *h = atomic_exchange_explicit(&w->changed, NULL, memory_order_acquire);
+    struct handle *first = NULL;
+    while (h) { /* the last pushed comes first */
+        struct handle *next = h->changed_next;
+        h->changed_next = first;
+        first = h;
+        h = next;
+    }
+    while ((h = first)) {
+        first = h->changed_next; /* the next push overwrites it */
+        atomic_fetch_and_explicit(&h->ready, ~READY_CHANGED, memory_order_acq_rel);
+        for (struct interest *i = h->interests; i; i = i->next) ready_append(i);
+    }
+}
+/* The base's interest in <h>, or the end of the socket's list. */
+static struct interest **interest(struct handle *h, struct native_base *b)
+{
+    struct interest **p = &h->interests;
+    while (*p && (*p)->base != b) p = &(*p)->next;
+    return p;
+}
+static void forget(struct interest **p)
+{
+    struct interest *i = *p;
+    *p = i->next;
+    ready_remove(i);
+    worker_free(i);
+}
 
 int lem_socket_release(int fd, struct lem_socket_transfer **out)
 {
@@ -234,10 +294,9 @@ int lem_socket_release(int fd, struct lem_socket_transfer **out)
     *out = NULL;
     struct handle *h = lookup(fd);
     if (!h) return -1;
-    for (struct native_base *b = context()->bases; b; b = b->next)
-        for (struct interest *i = b->interests; i; i = i->next)
-            if (i->socket == h) return fail(EBUSY);
+    if (h->interests) return fail(EBUSY);
     callbacks(h, false); /* TCP lock joins callbacks before owner detaches. */
+    changed_take(context()); /* and this takes <h> off the owner's list */
     detach(h);
     *out = (struct lem_socket_transfer *)h;
     return 0;
@@ -358,14 +417,8 @@ int lem_close(int fd)
     }
     if (h->q) tcp_qclose(h->q);
     if (h->token) tcp_release_port(h->token);
-    for (struct native_base *b = context()->bases; b; b = b->next) {
-        struct interest **p = &b->interests;
-        while (*p) {
-            struct interest *i = *p;
-            if (i->socket == h) { *p = i->next; worker_free(i); }
-            else p = &i->next;
-        }
-    }
+    changed_take(context()); /* <h> may be on the list, never again after this */
+    while (h->interests) forget(&h->interests);
     detach(h);
     worker_free(h);
     return 0;
@@ -580,6 +633,7 @@ void *lem_backend_init(struct event_base *base)
     if (!b) return NULL;
     b->base = base;
     b->owner = context();
+    list_head_init(&b->ready);
     b->next = b->owner->bases;
     b->owner->bases = b;
     return b;
@@ -594,14 +648,15 @@ int lem_backend_add(struct event_base *base, evutil_socket_t fd,
     if (events & ~(EV_READ | EV_WRITE | EV_CLOSED)) return fail(EOPNOTSUPP);
     struct handle *h = lookup(fd);
     if (!h) return -1;
-    struct interest **p = &b->interests;
-    while (*p && (*p)->socket != h) p = &(*p)->next;
+    struct interest **p = interest(h, b);
     if (!*p) {
         *p = worker_alloc(sizeof(**p), NULL);
         if (!*p) return -1;
         (*p)->socket = h;
+        (*p)->base = b;
     }
     (*p)->events |= events;
+    ready_append(*p); /* what it asks for may hold already */
     return 0;
 }
 int lem_backend_del(struct event_base *base, evutil_socket_t fd,
@@ -610,16 +665,12 @@ int lem_backend_del(struct event_base *base, evutil_socket_t fd,
     (void)old; (void)fdinfo;
     struct native_base *b = owned_base(base);
     if (!b) return -1;
-    struct interest **p = &b->interests;
-    while (*p && (*p)->socket->fd != fd) p = &(*p)->next;
+    struct handle *h = fd >= 0 && fd < b->owner->slot_count ? b->owner->slots[fd].handle : NULL;
+    struct interest **p = h ? interest(h, b) : NULL;
     /* Close already removed this base's interest. */
-    if (!*p) return 0;
+    if (!p || !*p) return 0;
     (*p)->events &= ~events;
-    if (!(*p)->events) {
-        struct interest *i = *p;
-        *p = i->next;
-        worker_free(i);
-    }
+    if (!(*p)->events) forget(p);
     return 0;
 }
 static void timeout_wake(unsigned long arg)
@@ -630,9 +681,10 @@ static void timeout_wake(unsigned long arg)
 static int activate(struct native_base *b)
 {
     int active = 0;
-    /* ponytail: scan this base's interests; add a ready queue only if scans
-     * dominate measured dispatch cost. Callbacks never traverse this list. */
-    for (struct interest *i = b->interests; i; i = i->next) {
+    struct interest *i, *next;
+    changed_take(b->owner);
+    /* Those still ready stay on the list; all are activated, none can starve. */
+    list_for_each_safe(&b->ready, i, next, ready_link) {
         unsigned mask = atomic_load_explicit(&i->socket->ready, memory_order_acquire);
         short events = 0;
         /* EOF remains readable even after draining clears native POLLIN. */
@@ -646,7 +698,7 @@ static int activate(struct native_base *b)
         if (events) {
             evmap_io_active_(b->base, i->socket->fd, events);
             active = 1;
-        }
+        } else ready_remove(i);
     }
     return active;
 }
@@ -698,10 +750,9 @@ void lem_backend_dealloc(struct event_base *base)
     struct native_base **p = &b->owner->bases;
     while (*p != b) p = &(*p)->next;
     *p = b->next;
-    while (b->interests) {
-        struct interest *i = b->interests;
-        b->interests = i->next;
-        worker_free(i);
+    for (struct handle *h = b->owner->handles; h; h = h->next) {
+        struct interest **i = interest(h, b);
+        if (*i) forget(i);
     }
     /* Callbacks reference only stable socket handles and their worker waiter,
      * never a base. Socket close/transfer joins callbacks before freeing it. */

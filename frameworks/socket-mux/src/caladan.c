@@ -30,6 +30,8 @@
 _Static_assert(POLLIN == EPOLLIN && POLLOUT == EPOLLOUT && POLLERR == EPOLLERR &&
                POLLHUP == EPOLLHUP && POLLRDHUP == EPOLLRDHUP, "Linux poll masks required");
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "readiness callbacks require lock-free atomics");
+/* In handle.ready, besides the poll masks: the handle is on worker_context.changed. */
+#define READY_CHANGED (1u << 31)
 struct registration;
 struct worker_context;
 struct handle {
@@ -41,13 +43,17 @@ struct handle {
     bind_token_t *token;
     struct netaddr local;
     atomic_uint ready;
-    struct registration *regs;
+    struct handle *changed_next;
+    struct registration *regs; /* a socket's, one per epoll */
+    struct list_head ready_regs; /* an epoll's that may be ready */
     struct handle *next;
 };
 struct registration {
-    struct handle *socket;
+    struct handle *socket, *epoll;
     struct epoll_event event;
     struct registration *next;
+    struct list_node ready_link;
+    bool listed;
 };
 struct handle_slot {
     struct handle *handle;
@@ -62,6 +68,7 @@ struct worker_context {
     void *execution_worker;
     poll_waiter_t waiter;
     poll_trigger_t wake;
+    _Atomic(struct handle *) changed; /* pushed by ready_set, taken by the worker */
 #ifdef MUX_LATENCY_TRACE
     struct mux_trace_worker *trace;
 #endif
@@ -202,6 +209,7 @@ static struct handle *allocate(bool epoll)
     struct handle *h = worker_alloc(sizeof(*h), NULL);
     if (!h) return NULL;
     atomic_init(&h->ready, 0);
+    list_head_init(&h->ready_regs);
     h->epoll = epoll;
     if (attach(h) < 0) { worker_free(h); return NULL; }
     return h;
@@ -209,8 +217,15 @@ static struct handle *allocate(bool epoll)
 static void ready_set(unsigned long data, unsigned int mask)
 {
     struct handle *h = (void *)data;
-    atomic_fetch_or_explicit(&h->ready, mask, memory_order_release);
-    poll_trigger(&h->owner->waiter, &h->owner->wake);
+    struct worker_context *w = h->owner;
+    /* Already pushed: changed_take() has yet to clear the bit and then sees
+     * this mask, and whoever pushed wakes the worker after the push. */
+    if (atomic_fetch_or_explicit(&h->ready, mask | READY_CHANGED, memory_order_acq_rel) &
+        READY_CHANGED) return;
+    h->changed_next = atomic_load_explicit(&w->changed, memory_order_relaxed);
+    while (!atomic_compare_exchange_weak_explicit(&w->changed, &h->changed_next, h,
+                                                  memory_order_release, memory_order_relaxed));
+    poll_trigger(&w->waiter, &w->wake);
 }
 static void ready_clear(unsigned long data, unsigned int mask)
 {
@@ -223,6 +238,51 @@ static void callbacks(struct handle *h, bool install)
     if (h->c) tcp_poll_install_cb(h->c, set, clear, (unsigned long)h);
     if (h->q) tcpq_poll_install_cb(h->q, set, clear, (unsigned long)h);
 }
+static void ready_append(struct registration *r)
+{
+    if (r->listed) return;
+    r->listed = true;
+    list_add_tail(&r->epoll->ready_regs, &r->ready_link);
+}
+static void ready_remove(struct registration *r)
+{
+    if (!r->listed) return;
+    r->listed = false;
+    list_del_from(&r->epoll->ready_regs, &r->ready_link);
+}
+/* Puts the registrations of the changed sockets on their epolls' ready lists,
+ * which only the worker touches. The wait drops those that are not ready. */
+static void changed_take(struct worker_context *w)
+{
+    if (!atomic_load_explicit(&w->changed, memory_order_relaxed)) return;
+    struct handle *h = atomic_exchange_explicit(&w->changed, NULL, memory_order_acquire);
+    struct handle *first = NULL;
+    while (h) { /* the last pushed comes first */
+        struct handle *next = h->changed_next;
+        h->changed_next = first;
+        first = h;
+        h = next;
+    }
+    while ((h = first)) {
+        first = h->changed_next; /* the next push overwrites it */
+        atomic_fetch_and_explicit(&h->ready, ~READY_CHANGED, memory_order_acq_rel);
+        for (struct registration *r = h->regs; r; r = r->next) ready_append(r);
+    }
+}
+/* The socket's registration with <e>, or the end of its list. */
+static struct registration **registration(struct handle *h, struct handle *e)
+{
+    struct registration **p = &h->regs;
+    while (*p && (*p)->epoll != e) p = &(*p)->next;
+    return p;
+}
+static void unregister(struct registration **p)
+{
+    struct registration *r = *p;
+    *p = r->next;
+    ready_remove(r);
+    worker_free(r);
+}
 
 int mux_socket_release(int fd, struct mux_socket_transfer **out)
 {
@@ -230,10 +290,9 @@ int mux_socket_release(int fd, struct mux_socket_transfer **out)
     *out = NULL;
     struct handle *h = socket_handle(fd);
     if (!h) return -1;
-    for (struct handle *e = context()->handles; e; e = e->next)
-        for (struct registration *r = e->regs; r; r = r->next)
-            if (r->socket == h) return fail(EBUSY);
+    if (h->regs) return fail(EBUSY);
     callbacks(h, false); /* TCP lock joins all callbacks before owner detaches. */
+    changed_take(context()); /* and this takes <h> off the owner's list */
 #ifdef MUX_LATENCY_TRACE
     struct worker_context *w = context();
     if (w && w->trace) mux_trace_on_close(w->trace, fd);
@@ -405,14 +464,13 @@ int mux_close(int fd)
     }
     if (h->q) tcp_qclose(h->q);
     if (h->token) tcp_release_port(h->token);
-    for (struct handle *e = context()->handles; e; e = e->next) {
-        struct registration **p = &e->regs;
-        while (*p) {
-            struct registration *r = *p;
-            if (e == h || r->socket == h) { *p = r->next; worker_free(r); }
-            else p = &r->next;
+    changed_take(context()); /* <h> may be on the list, never again after this */
+    while (h->regs) unregister(&h->regs);
+    if (h->epoll)
+        for (struct handle *s = context()->handles; s; s = s->next) {
+            struct registration **p = registration(s, h);
+            if (*p) unregister(p);
         }
-    }
     detach(h);
 #ifdef MUX_LATENCY_TRACE
     struct worker_context *w = context();
@@ -730,19 +788,19 @@ int mux_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
         if (event->events & ~(EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP))
             return fail(EOPNOTSUPP);
     }
-    struct registration **p = &e->regs;
-    while (*p && (*p)->socket != h) p = &(*p)->next;
+    struct registration **p = registration(h, e);
     if (op == EPOLL_CTL_ADD) {
         if (*p) return fail(EEXIST);
         *p = worker_alloc(sizeof(**p), NULL);
         if (!*p) return -1;
         (*p)->socket = h;
+        (*p)->epoll = e;
     } else if (!*p) return fail(ENOENT);
-    if (op == EPOLL_CTL_DEL) {
-        struct registration *r = *p;
-        *p = r->next;
-        worker_free(r);
-    } else (*p)->event = *event;
+    if (op == EPOLL_CTL_DEL) unregister(p);
+    else {
+        (*p)->event = *event;
+        ready_append(*p); /* what it asks for may hold already */
+    }
     return 0;
 }
 static void timeout_wake(unsigned long arg)
@@ -765,22 +823,21 @@ int mux_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int time
     if (timeout > 0) deadline = microtime() + (uint64_t)timeout * 1000;
     for (;;) {
         int n = 0;
-        struct registration *r = e->regs, *last = NULL;
-        while (r && n < maxevents) {
+        changed_take(w);
+        /* Each at most once. Those still ready go to the end: with more than
+         * <maxevents> of them the next wait starts with the others. */
+        struct registration *r, *last = list_tail(&e->ready_regs, struct registration, ready_link);
+        while (n < maxevents && (r = list_top(&e->ready_regs, struct registration, ready_link))) {
+            ready_remove(r);
             unsigned int mask = caladan_epoll_events(
                 atomic_load_explicit(&r->socket->ready, memory_order_acquire),
                 r->socket->c, r->event.events);
-            if (mask) { events[n] = r->event; events[n++].events = mask; }
-            last = r;
-            r = r->next;
-        }
-        /* Rotate past the scanned prefix, including unready entries. */
-        if (r && last) {
-            struct registration *tail = r;
-            while (tail->next) tail = tail->next;
-            tail->next = e->regs;
-            e->regs = r;
-            last->next = NULL;
+            if (mask) {
+                events[n] = r->event;
+                events[n++].events = mask;
+                ready_append(r);
+            }
+            if (r == last) break;
         }
         if (n || timeout == 0 || (timeout > 0 && microtime() >= deadline)) {
 #ifdef MUX_LATENCY_TRACE
