@@ -218,6 +218,27 @@ ssize_t lem_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *
     if (rc > 0 && addr) address(&ep, addr, addrlen);
     return rc;
 }
+/* Queues all of a message of two or more parts with one native write and at
+ * most one event to VPP, or none of it (0). VCL's segment write is all or
+ * nothing: it would refuse a message above the free TX space, or wait for the
+ * whole of it on a blocking socket, forever above FIFO capacity. Only VPP
+ * frees TX space, so what fits now still fits in the write. */
+static ssize_t write_whole(int fd, const struct iovec *iov, size_t count, size_t total)
+{
+    if (count < 2) return 0;
+    vppcom_data_segment_t segments[count]; /* At most IOV_MAX. */
+    uint32_t used = 0;
+    /* VCL takes an empty first segment for an empty message. */
+    for (size_t i = 0; i < count; ++i)
+        if (iov[i].iov_len)
+            segments[used++] = (vppcom_data_segment_t){iov[i].iov_base, iov[i].iov_len};
+    if (used < 2) return 0;
+    int space = vppcom_session_attr(fd, VPPCOM_ATTR_GET_NWRITE, NULL, NULL);
+    if (space < 0 || (size_t)space < total) return 0;
+    /* An error queued nothing; the caller's plain write reports it. */
+    int rc = vppcom_session_write_segments(fd, segments, used);
+    return rc > 0 ? rc : 0;
+}
 ssize_t lem_sendmsg(int fd, const struct msghdr *msg, int flags)
 {
     if (lem_vpp_owner(fd)) return -1;
@@ -225,7 +246,6 @@ ssize_t lem_sendmsg(int fd, const struct msghdr *msg, int flags)
     if (msg->msg_name || msg->msg_namelen || msg->msg_controllen ||
         (flags & ~(MSG_NOSIGNAL | MSG_DONTWAIT))) return fail(EOPNOTSUPP);
     if (msg->msg_iovlen > IOV_MAX) return fail(EMSGSIZE);
-    /* One native write preserves partial progress even above FIFO capacity. */
     const struct iovec *first = NULL;
     size_t total = 0;
     for (size_t i = 0; i < msg->msg_iovlen; ++i) {
@@ -240,6 +260,9 @@ ssize_t lem_sendmsg(int fd, const struct msghdr *msg, int flags)
         if (mode < 0) return -1;
         if (!(mode & O_NONBLOCK)) return fail(EOPNOTSUPP);
     }
+    ssize_t sent = write_whole(fd, msg->msg_iov, msg->msg_iovlen, total);
+    if (sent) return sent;
+    /* One native write preserves partial progress even above FIFO capacity. */
     return lem_vpp_result(vppcom_session_write(fd, first ? first->iov_base : NULL,
                                                first ? first->iov_len : 0));
 }
