@@ -39,6 +39,24 @@
  *   syn    Nothing is lost. The server's SYN-ACK has a window of 2,000, which is
  *          never scaled (RFC 7323 2.2): only 2,000 bytes may go before an ACK.
  *
+ * In five cases the client misses bytes of the server, and all that the server
+ * sends after them has a sequence number beyond that gap. Only their text has to
+ * wait for the missing bytes: the client must read their ACK and window at once.
+ * The test writes them by hand:
+ *
+ *   gap    They carry data, ACKs and larger windows: the client must go on at
+ *          once. A RST, a SYN and an ACK of what it hasn't sent change nothing.
+ *   dups   3 of them that carry no data are duplicate ACKs, those with data are
+ *          not (RFC 5681 2). Limited transmit, fast retransmit and partial ACKs
+ *          must work as without a gap.
+ *   resume A whole flight was lost: they must send it again in slow start after
+ *          the timeout.
+ *   beyond They open the closed window. Neither an older segment that arrives
+ *          later nor the one that fills the gap may leave an older window.
+ *   lock   The server misses a segment as well, and its window is full: it drops
+ *          the client's pure ACKs, which are not in it. Each side must learn what
+ *          the other misses, or both send again only what has arrived.
+ *
  * After the first timeout the sender must resend the lost segments in slow
  * start as ACKs arrive: everything arrives before another timeout, at least 1 s
  * later, could pass, and nothing the peer lacks is sent twice.
@@ -53,6 +71,7 @@
 #include <netinet/in.h>
 #include <time.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -166,6 +185,60 @@ static struct {
     uint32_t len = 0;
 } last_ack;
 
+// The server written by hand: from now on the wire loses all, and reply() sends
+// what the client receives. Both sides' bytes count from there.
+static struct {
+    struct segment {
+        int64_t offset;
+        unsigned payload;
+        int64_t ack;
+        bool fin;
+    };
+    bool on = false;
+    std::vector<segment> got;   // what the client sent
+    std::vector<segment> again; // the data in it sent before
+    int64_t sent = 0;           // the end of the data
+} by_hand;
+
+static rte_tcp_hdr* tcp_header(uint8_t* frame) {
+    auto* ip = reinterpret_cast<rte_ipv4_hdr*>(frame + sizeof(rte_ether_hdr));
+    return reinterpret_cast<rte_tcp_hdr*>(reinterpret_cast<uint8_t*>(ip) + rte_ipv4_hdr_len(ip));
+}
+
+static void by_hand_receive(const rte_tcp_hdr* th, unsigned payload) {
+    const auto* start = tcp_header(last_ack.frame);
+    const int64_t offset = int32_t(rte_be_to_cpu_32(th->sent_seq) - rte_be_to_cpu_32(start->recv_ack));
+    const int64_t ack = int32_t(rte_be_to_cpu_32(th->recv_ack) - rte_be_to_cpu_32(start->sent_seq));
+    by_hand.got.push_back({offset, payload, ack, (th->tcp_flags & RTE_TCP_FIN_FLAG) != 0});
+    if (payload && offset < by_hand.sent) {
+        by_hand.again.push_back(by_hand.got.back());
+    }
+    by_hand.sent = std::max(by_hand.sent, offset + payload);
+}
+
+// The client receives <payload> bytes of the server from <seq> on.
+static void reply(int64_t seq, unsigned payload, int64_t ack, uint16_t window, uint8_t flags = 0) {
+    uint8_t frame[RTE_ETHER_MAX_LEN];
+    std::memcpy(frame, last_ack.frame, last_ack.len);
+    auto* ip = reinterpret_cast<rte_ipv4_hdr*>(frame + sizeof(rte_ether_hdr));
+    auto* th = tcp_header(frame);
+    auto* data = reinterpret_cast<uint8_t*>(th) + (th->data_off >> 4) * 4;
+    for (unsigned i = 0; i < payload; i++) {
+        data[i] = (seq + i) % 251;
+    }
+    const uint32_t len = data + payload - frame;
+    ip->total_length = rte_cpu_to_be_16(len - sizeof(rte_ether_hdr));
+    ip->hdr_checksum = 0;
+    ip->hdr_checksum = rte_ipv4_cksum(ip);
+    th->sent_seq = rte_cpu_to_be_32(rte_be_to_cpu_32(th->sent_seq) + seq);
+    th->recv_ack = rte_cpu_to_be_32(rte_be_to_cpu_32(th->recv_ack) + ack);
+    th->rx_win = rte_cpu_to_be_16(window);
+    th->tcp_flags = RTE_TCP_ACK_FLAG | flags;
+    th->cksum = 0;
+    th->cksum = rte_ipv4_udptcp_cksum(ip, th);
+    fake_port_receive(frame, len);
+}
+
 static int wire_filter(uint8_t* frame, uint32_t len) {
     auto* eh = reinterpret_cast<rte_ether_hdr*>(frame);
     auto* ip = reinterpret_cast<rte_ipv4_hdr*>(eh + 1);
@@ -175,6 +248,10 @@ static int wire_filter(uint8_t* frame, uint32_t len) {
     }
     auto* th = reinterpret_cast<rte_tcp_hdr*>(reinterpret_cast<uint8_t*>(ip) + rte_ipv4_hdr_len(ip));
     const unsigned payload = rte_be_to_cpu_16(ip->total_length) - rte_ipv4_hdr_len(ip) - (th->data_off >> 4) * 4;
+    if (by_hand.on) {
+        by_hand_receive(th, payload);
+        return 1;
+    }
     if (th->dst_port != rte_cpu_to_be_16(port)) {
         const uint32_t ack = rte_be_to_cpu_32(th->recv_ack);
         // A constant window, unless a case moves it: the sender counts no
@@ -303,11 +380,18 @@ struct stream {
     input_stream<char> in;
     int64_t written = 0;
     int64_t received = 0;
+    input_stream<char> replies; // written by hand
+    int64_t replied = 0;
 
     stream(connected_socket c, connected_socket s)
-        : client(std::move(c)), server(std::move(s)), out(client.output(1)), in(server.input()) {
-        (void)repeat([this] {
-            return in.read().then([this] (temporary_buffer<char> buf) {
+        : client(std::move(c)), server(std::move(s)), out(client.output(1)), in(server.input()),
+          replies(client.input()) {
+        read(in, received);
+    }
+
+    static void read(input_stream<char>& in, int64_t& received) {
+        (void)repeat([&in, &received] {
+            return in.read().then([&received] (temporary_buffer<char> buf) {
                 for (size_t i = 0; i < buf.size(); i++) {
                     if (buf[i] != char((received + i) % 251)) {
                         fmt::print("FAIL: received byte {} differs\n", received + i);
@@ -394,6 +478,29 @@ int main(int argc, char** argv) {
                 auto* s = connect_only();
                 open_window(*s);
                 return s;
+            };
+            auto take_over = [&] {
+                wire = {};
+                auto* s = connect();
+                stream::read(s->replies, s->replied);
+                by_hand = {};
+                by_hand.on = true;
+                return s;
+            };
+            // What the client sends in return leaves at once
+            auto expect_sent = [] (const char* what, int64_t bytes) {
+                sleep(50ms).get();
+                expect_range(what, by_hand.sent, bytes, bytes);
+            };
+            auto expect_again = [] (const char* what, int64_t offset) {
+                sleep(50ms).get();
+                expect_range(what, by_hand.again.empty() ? -1 : by_hand.again.front().offset, offset, offset);
+                by_hand.again.clear();
+            };
+            auto expect_replied = [] (stream* s, int64_t bytes) {
+                sleep(50ms).get();
+                expect_range("bytes of the server read", s->replied, bytes, bytes);
+                expect_range("the client's last ACK", by_hand.got.empty() ? -1 : by_hand.got.back().ack, bytes, bytes);
             };
 
             stream* one = nullptr;
@@ -576,6 +683,204 @@ int main(int argc, char** argv) {
             }
 
             if (!failures) {
+                fmt::print("gap: ACKs and windows come with data beyond a gap\n");
+                auto* s = take_over();
+                reply(0, 0, 0, 4);
+                sleep(50ms).get();
+                s->write(flight_bytes);
+                expect_sent("bytes sent into a window of 4096", 4096);
+                reply(100, 0, 4096, 8, RTE_TCP_RST_FLAG);
+                expect_sent("after a RST beyond the gap", 4096);
+                reply(100, 0, 4096, 8, RTE_TCP_SYN_FLAG);
+                expect_sent("after a SYN", 4096);
+                reply(400, 100, 4097, 8);
+                expect_sent("after an ACK of a byte not sent yet", 4096);
+                reply(100, 100, 4096, 8);
+                expect_sent("after an ACK of all, window 8192", 4096 + 8192);
+                reply(200, 100, 4096 + 8192, 32768);
+                expect_sent("after an ACK of all with an open one", flight_bytes);
+                const auto answers = by_hand.got.size();
+                reply(300, 100, 4096, 0);
+                sleep(50ms).get();
+                expect_range("duplicate ACKs in return for an older ACK", by_hand.got.size() - answers, 1, 1);
+                expect_range("its ACK, before the gap is filled", by_hand.got.back().ack, 0, 0);
+                reply(0, 100, flight_bytes, 32768);
+                // Without the segment that acknowledged too much
+                expect_replied(s, 400);
+                s->write(mss);
+                expect_sent("bytes sent into the open window", flight_bytes + mss);
+                reply(400, 0, flight_bytes + mss, 32768);
+                sleep(1200ms).get();
+                expect_range("segments sent again", by_hand.again.size(), 0, 0);
+                by_hand.on = false;
+            }
+
+            if (!failures) {
+                fmt::print("dups: duplicate ACKs come beyond a gap\n");
+                auto* s = take_over();
+                s->write(flight_bytes);
+                expect_sent("bytes sent", flight_bytes);
+                for (unsigned i = 1; i <= 5; i++) {
+                    reply(100 * i, 100, 10 * mss, 32768);
+                    sleep(50ms).get();
+                }
+                expect_again("sent again after 5 ACKs of segments 0..9 with data", -1);
+                for (unsigned i = 0; i < 2; i++) {
+                    reply(600, 0, 10 * mss, 32768);
+                    sleep(50ms).get();
+                }
+                expect_again("after 2 without", -1);
+                reply(600, 0, 10 * mss, 32768);
+                expect_again("after the third", 10 * mss);
+                reply(600, 100, 60 * mss, 32768);
+                expect_again("after a partial ACK", 60 * mss);
+                reply(700, 0, flight_bytes, 32768);
+                expect_again("after the ACK of all", -1);
+
+                // Fast recovery left a congestion window of 2 segments
+                s->write(flight_bytes);
+                expect_sent("bytes sent after it", flight_bytes + 2 * mss);
+                reply(700, 0, flight_bytes + mss, 32768);
+                sleep(50ms).get();
+                const auto sent = by_hand.sent;
+                reply(700, 0, flight_bytes + mss, 32768);
+                expect_sent("bytes sent after the first duplicate, limited transmit", sent + 2 * mss);
+                reply(700, 0, flight_bytes + mss, 32768);
+                expect_again("after the second", -1);
+                reply(700, 0, flight_bytes + mss, 32768);
+                expect_again("after the third", flight_bytes + mss);
+                reply(0, 100, by_hand.sent, 32768);
+                expect_replied(s, 700);
+                wait_until(500ms, [] {
+                    reply(700, 0, by_hand.sent, 32768);
+                    sleep(1ms).get();
+                    return by_hand.sent == 2 * flight_bytes;
+                });
+                expect_sent("bytes sent in the end", 2 * flight_bytes);
+                reply(700, 0, 2 * flight_bytes, 32768);
+                sleep(300ms).get();
+                by_hand.on = false;
+            }
+
+            if (!failures) {
+                fmt::print("resume: all of a flight lost, the ACKs of what is sent again come beyond a gap\n");
+                auto* s = take_over();
+                reply(100, 100, 0, 32768);
+                sleep(50ms).get();
+                s->write(flight_bytes);
+                expect_sent("bytes sent", flight_bytes);
+                wait_until(1500ms, [] { return !by_hand.again.empty(); });
+                const auto start = steady::now();
+                int64_t end = 0;
+                wait_until(1500ms, [&end] {
+                    sleep(1ms).get();
+                    end = by_hand.again.empty() ? 0 : by_hand.again.back().offset + by_hand.again.back().payload;
+                    reply(200, 0, end, 32768);
+                    return end == flight_bytes;
+                });
+                expect_range("end of the data sent again", end, flight_bytes, flight_bytes);
+                expect_range("milliseconds from the timeout to the last of them",
+                             std::chrono::duration_cast<std::chrono::milliseconds>(steady::now() - start).count(), 0, 900);
+                reply(0, 100, flight_bytes, 32768);
+                expect_replied(s, 200);
+                sleep(300ms).get();
+                by_hand.on = false;
+            }
+
+            if (!failures) {
+                fmt::print("beyond: the window opens beyond a gap\n");
+                auto* s = take_over();
+                reply(0, 0, 0, 0);
+                sleep(50ms).get();
+                s->write(flight_bytes);
+                expect_sent("bytes sent into the closed window", 0);
+                reply(150, 0, 0, 8);
+                expect_sent("after one of 8192", 8192);
+                reply(250, 50, 0, 8); // the same
+                reply(200, 50, 0, 32768);
+                expect_sent("after an open one from before it", 8192);
+                reply(0, 200, 8192, 16);
+                expect_sent("after a later ACK of all, window 16384, that fills the gap", 8192 + 16384);
+                expect_replied(s, 300);
+                reply(300, 0, 8192 + 16384, 32768);
+                expect_sent("after an ACK of all with an open one", flight_bytes);
+                reply(300, 0, flight_bytes, 32768);
+                sleep(300ms).get();
+                by_hand.on = false;
+            }
+
+            if (!failures) {
+                fmt::print("lock: the client misses bytes 100..199, the server segment 60 and what is not in its window\n");
+                auto* s = take_over();
+                // The server's application reads whole blocks: the window ends with one
+                constexpr int64_t block = 160 * 1024;
+                std::vector<bool> have(flight_bytes + 1);
+                int64_t next = 0;  // RCV.NXT
+                int64_t acked = 0; // SND.UNA
+                int64_t written = 300;
+                size_t read = 0;
+                bool lost = false;
+                auto window_end = [&] { return (next / block + 1) * block; };
+                auto window = [&] { return uint16_t((window_end() - next) / 1024); };
+                auto receive = [&] {
+                    for (; read < by_hand.got.size(); read++) {
+                        const auto segment = by_hand.got[read];
+                        const auto end = segment.offset + segment.payload;
+                        if (!lost && segment.offset <= 60 * mss && end > 60 * mss) {
+                            lost = true;
+                            continue;
+                        }
+                        if (segment.offset < window_end() && (segment.payload ? end > next : end >= next)) {
+                            acked = std::max(acked, segment.ack);
+                            std::fill(have.begin() + segment.offset, have.begin() + end, true);
+                            next = std::find(have.begin() + next, have.end(), false) - have.begin();
+                        }
+                        if (segment.payload) {
+                            reply(written, 0, next, window());
+                        }
+                    }
+                };
+                reply(0, 0, 0, window());
+                sleep(50ms).get();
+                s->write(flight_bytes);
+                expect_sent("bytes sent, the server's window", block);
+                reply(0, 100, 0, window());
+                reply(200, 100, 0, window());
+                sleep(50ms).get();
+                const auto start = steady::now();
+                auto timeout = start + 200ms;
+                wait_until(5s, [&] {
+                    receive();
+                    if (acked < written && steady::now() >= timeout) {
+                        reply(acked, 100, next, window());
+                        timeout += 200ms;
+                    }
+                    return next == flight_bytes && acked == written;
+                });
+                expect_range("bytes the server misses", flight_bytes - next, 0, 0);
+                expect_range("bytes the client hasn't acknowledged", written - acked, 0, 0);
+                expect_range("milliseconds it took",
+                             std::chrono::duration_cast<std::chrono::milliseconds>(steady::now() - start).count(), 0, 900);
+                expect_replied(s, written);
+
+                // The connection ends, the ACK of the client's FIN again beyond a gap
+                auto fins = [] {
+                    return std::count_if(by_hand.got.begin(), by_hand.got.end(), [] (auto& segment) { return segment.fin; });
+                };
+                (void)s->out.close();
+                sleep(50ms).get();
+                expect_range("FINs sent", fins(), 1, 1);
+                reply(written + 100, 0, flight_bytes + 1, 160);
+                sleep(1500ms).get();
+                expect_range("FINs sent once its ACK has arrived", fins(), 1, 1);
+                reply(written, 100, flight_bytes + 1, 160, RTE_TCP_FIN_FLAG);
+                sleep(300ms).get();
+                expect_range("bytes of the server read", s->replied, written + 100, written + 100);
+                expect_range("the client's last ACK, of a FIN", by_hand.got.back().ack, written + 101, written + 101);
+                by_hand.on = false;
+            }
+
+            if (!failures) {
                 stream* peers[] = {connect(), connect()}; // before time passes
                 for (const bool silent : {false, true}) {
                     fmt::print("{}: the window closes, and for 10 minutes every probe is refused and answered{}\n",
@@ -611,7 +916,7 @@ int main(int argc, char** argv) {
 
             expect_range("loopback overflows", rec.loop_full, 0, 0);
             expect_range("RX frames without mbufs", rec.rx_no_mbuf, 0, 0);
-            fmt::print("{}\n", failures ? "FAIL: loss recovery" : "PASS: lost flights are resent in slow start after one timeout, only probes go into a closed window, and answers to them keep the connection open");
+            fmt::print("{}\n", failures ? "FAIL: loss recovery" : "PASS: lost flights are resent in slow start after one timeout, only probes go into a closed window, answers to them keep the connection open, and ACKs beyond a gap are read");
             std::fflush(stdout);
             std::_Exit(failures != 0);
         });

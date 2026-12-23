@@ -1288,10 +1288,11 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
     }
     // FIXME: We should trim data outside the right edge of the receive window as well
 
-    if (seg_seq != _rcv.next) {
+    // The ACK field of a segment beyond a gap is read before its text is put
+    // aside, see below; its RST or SYN isn't acted on.
+    bool out_of_order = seg_seq != _rcv.next;
+    if (out_of_order && (th->f_rst || th->f_syn || !th->f_ack)) {
         insert_out_of_order(seg_seq, std::move(p));
-        // A TCP receiver SHOULD send an immediate duplicate ACK
-        // when an out-of-order segment arrives.
         return output();
     }
 
@@ -1389,9 +1390,9 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                 auto acked_bytes = data_segment_acked(seg_ack);
 
                 // If SND.UNA < SEG.ACK =< SND.NXT, the send window should be updated.
-                if (_snd.wl1 < seg_seq || (_snd.wl1 == seg_seq && _snd.wl2 <= seg_ack)) {
-                    update_window();
-                }
+                // No earlier segment had this ACK, so its window is the latest even
+                // if it fills a gap and SEG.SEQ is less than SND.WL1.
+                update_window();
 
                 // some data is acked, try send more data
                 do_output_data = true;
@@ -1497,13 +1498,20 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                 // then send an ACK, drop the segment, and return
                 return output();
             } else if (seg_ack == _snd.unacknowledged &&
+                (_snd.wl1 < seg_seq || (_snd.wl1 == seg_seq && _snd.wl2 <= seg_ack)) &&
                 uint32_t(th->window << _snd.window_scale) != _snd.window) {
                 // RFC9293 3.10.7.4: an ACK that acknowledges nothing new updates
-                // the send window too. It can't be older than SND.WL1 and
-                // SND.WL2: SEG.SEQ is RCV.NXT here, SEG.ACK is SND.UNA. The same
-                // window again must not restart the persist timer.
+                // the send window too, unless it is older than SND.WL1 and
+                // SND.WL2: SEG.SEQ is less than SND.WL1 if the last window came
+                // from beyond a gap. The same window again must not restart the
+                // persist timer.
                 update_window();
                 do_output_data = true;
+            }
+            if (seg_ack == _snd.unacknowledged && _snd.wl1 < seg_seq) {
+                // The same window again: a segment sent before this one, but
+                // received later, must not change it
+                _snd.wl1 = seg_seq;
             }
             if (th->window == 0 && seg_ack == _snd.unacknowledged && !_snd.data.empty()) {
                 _snd.data.front().nr_answered = _snd.data.front().nr_transmits;
@@ -1553,6 +1561,13 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
             // the 2 MSL timeout.
             // TODO
         }
+    }
+
+    if (out_of_order) {
+        insert_out_of_order(seg_seq, std::move(p));
+        // A TCP receiver SHOULD send an immediate duplicate ACK
+        // when an out-of-order segment arrives.
+        return output();
     }
 
     // 4.6 sixth, check the URG bit
