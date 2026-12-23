@@ -57,6 +57,12 @@
  *          the client's pure ACKs, which are not in it. Each side must learn what
  *          the other misses, or both send again only what has arrived.
  *
+ * In one more the server's segments are written by hand, all of them in order:
+ *
+ *   limited One segment of a few is lost, 3 times. What limited transmit sends
+ *          beyond the congestion window, and only that, doesn't count in the
+ *          FlightSize that is halved (RFC 5681 3.2).
+ *
  * After the first timeout the sender must resend the lost segments in slow
  * start as ACKs arrive: everything arrives before another timeout, at least 1 s
  * later, could pass, and nothing the peer lacks is sent twice.
@@ -207,6 +213,9 @@ static rte_tcp_hdr* tcp_header(uint8_t* frame) {
 
 static void by_hand_receive(const rte_tcp_hdr* th, unsigned payload) {
     const auto* start = tcp_header(last_ack.frame);
+    if (th->src_port != start->dst_port) {
+        return; // the client of an earlier case, whose window is still closed
+    }
     const int64_t offset = int32_t(rte_be_to_cpu_32(th->sent_seq) - rte_be_to_cpu_32(start->recv_ack));
     const int64_t ack = int32_t(rte_be_to_cpu_32(th->recv_ack) - rte_be_to_cpu_32(start->sent_seq));
     by_hand.got.push_back({offset, payload, ack, (th->tcp_flags & RTE_TCP_FIN_FLAG) != 0});
@@ -758,6 +767,68 @@ int main(int argc, char** argv) {
                 });
                 expect_sent("bytes sent in the end", 2 * flight_bytes);
                 reply(700, 0, 2 * flight_bytes, 32768);
+                sleep(300ms).get();
+                by_hand.on = false;
+            }
+
+            if (!failures) {
+                fmt::print("limited: a segment of a few in flight lost, 3 times\n");
+                auto* s = take_over();
+                int64_t acked = 0;
+                auto in_flight = [&acked] { return by_hand.sent - acked; };
+                auto duplicate = [&acked] {
+                    reply(0, 0, acked, 32768);
+                    sleep(50ms).get();
+                };
+                // After the third duplicate ACK the congestion window is half of
+                // <flight>, at least 2 segments, and 3 more. Each further one
+                // opens it by one.
+                auto expect_halved = [&] (int64_t flight) {
+                    const int64_t half = std::max<int64_t>(flight / 2, 2 * mss);
+                    expect_again("sent again after the third duplicate ACK", acked);
+                    for (unsigned i = 4; i <= 8; i++) {
+                        duplicate();
+                    }
+                    expect_range("bytes in flight after 8", in_flight(), half + 8 * mss, half + 8 * mss);
+                    acked = by_hand.sent;
+                    reply(0, 0, acked, 32768);
+                    sleep(50ms).get();
+                    expect_range("after the ACK of all", in_flight(), 2 * mss, 2 * mss);
+                };
+
+                s->write(4 * mss);
+                sleep(50ms).get();
+                duplicate();
+                s->write(6 * mss);
+                expect_sent("bytes sent, all in the congestion window", 10 * mss);
+                duplicate();
+                duplicate();
+                s->write(flight_bytes);
+                expect_halved(10 * mss);
+
+                for (const unsigned acks : {1, 12}) {
+                    for (unsigned i = 0; i < acks; i++) {
+                        acked = std::min(acked + mss, by_hand.sent);
+                        reply(0, 0, acked, 32768);
+                        sleep(10ms).get();
+                    }
+                    // The 12 come after the threshold: 14 segments, if slow start went on
+                    const auto flight = in_flight();
+                    expect_range("after ACKs of a segment each", flight, 3 * mss, 8 * mss);
+                    duplicate();
+                    expect_range("after a duplicate ACK, limited transmit", in_flight(), flight + 2 * mss, flight + 2 * mss);
+                    duplicate();
+                    expect_range("after 2", in_flight(), flight + 2 * mss, flight + 2 * mss);
+                    duplicate();
+                    expect_halved(flight);
+                }
+                wait_until(500ms, [] {
+                    reply(0, 0, by_hand.sent, 32768);
+                    sleep(1ms).get();
+                    return by_hand.sent == 10 * mss + flight_bytes;
+                });
+                expect_sent("bytes sent in the end", 10 * mss + flight_bytes);
+                reply(0, 0, by_hand.sent, 32768);
                 sleep(300ms).get();
                 by_hand.on = false;
             }

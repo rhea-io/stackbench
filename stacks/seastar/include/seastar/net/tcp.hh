@@ -513,7 +513,7 @@ private:
         void cleanup();
         // An orderly close keeps that in-order data; read() returns it before EOF.
         void orderly_cleanup();
-        uint32_t can_send() {
+        uint32_t can_send() const {
             if (_snd.window_probe) {
                 return 1;
             }
@@ -544,14 +544,7 @@ private:
                 return 0;
             }
             x = std::min(congestion_window - window_used, x);
-            if (_snd.dupacks == 1 || _snd.dupacks == 2) {
-                // RFC5681 Step 3.1
-                // Send cwnd + 2 * smss per RFC3042
-                // Note: the flight_size() cap that was here is already applied
-                // above via std::min(congestion_window - window_used, x), since
-                // flight_size() == window_used (both measure in-flight bytes).
-                _snd.limited_transfer += x;
-            } else if (_snd.dupacks >= 3) {
+            if (_snd.dupacks >= 3) {
                 // RFC5681 Step 3.5
                 // Sent 1 full-sized segment at most
                 x = std::min(uint32_t(_snd.mss), x);
@@ -1723,6 +1716,13 @@ void tcp<InetTraits>::tcb::output_one(bool data_retransmit, size_t index, uint32
     } else {
         seq = syn_on ? _snd.initial : _snd.next;
         _snd.next += len;
+        if (_snd.dupacks == 1 || _snd.dupacks == 2) {
+            // RFC5681 Step 3.2: what Limited Transmit sends beyond the
+            // congestion window doesn't count in FlightSize
+            uint32_t in_flight = _snd.next - _snd.unacknowledged;
+            uint32_t beyond = in_flight > _snd.cwnd ? in_flight - _snd.cwnd : 0;
+            _snd.limited_transfer += std::min(uint32_t(len), beyond);
+        }
     }
     h.seq = seq;
     h.ack = _rcv.next;
