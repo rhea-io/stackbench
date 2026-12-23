@@ -1161,6 +1161,135 @@ static void send_segments(uint16_t mtu, uint16_t mss, uint16_t data_room, unsign
     free(w);
 }
 
+/* Calls of the common ring's count: none when this lcore's cache decides, one
+ * when the ring with it does, one more by each rte_mempool_avail_count(). */
+static rte_mempool_get_count ring_count;
+static unsigned ring_counts;
+static unsigned counted_ring_count(const struct rte_mempool *pool)
+{
+    ++ring_counts;
+    return ring_count(pool);
+}
+/* A pool's free mbufs: `own` in this lcore's cache, `ring` in the common ring
+ * and `other` in another lcore's cache. The rest is taken. */
+static void lay_mbufs(struct rte_mempool *pool, unsigned own, unsigned ring, unsigned other)
+{
+    static void *all[1023];
+    static unsigned taken;
+    struct rte_mempool_cache *mine = rte_mempool_default_cache(pool, rte_lcore_id());
+    struct rte_mempool_cache *theirs = rte_mempool_default_cache(pool, rte_lcore_id() + 1);
+    assert(mine && theirs && pool->size == RTE_DIM(all) && own + ring + other <= pool->size);
+    rte_mempool_cache_flush(mine, pool);
+    rte_mempool_cache_flush(theirs, pool);
+    if (taken) rte_mempool_generic_put(pool, all, taken, NULL);
+    assert(!rte_mempool_generic_get(pool, all, pool->size, NULL) && !rte_mempool_avail_count(pool));
+    taken = pool->size;
+    if (own) rte_mempool_generic_put(pool, &all[taken -= own], own, mine);
+    if (ring) rte_mempool_generic_put(pool, &all[taken -= ring], ring, NULL);
+    if (other) rte_mempool_generic_put(pool, &all[taken -= other], other, theirs);
+    assert(mine->len == own && theirs->len == other);
+    assert(rte_mempool_avail_count(pool) == own + ring + other);
+}
+/* The peer ACKs all that was sent: its PBs and mbufs are free again. */
+static void ack_all(struct workspace *w, struct iip_tcp_conn *conn, struct slot *s)
+{
+    void *opaque = current->engine.opaque;
+    for (struct pb *p; (p = conn->head[1][0]);) {
+        iip_ops_tcp_acked(w, conn, p->ack_cb_pkt, s, opaque);
+        __iip_dequeue_obj(conn->head[1], p, 0);
+        __iip_free_pb(w, p, opaque);
+    }
+    assert(!s->tx_pending && !current->tx_pbs);
+}
+/* Admission counts every free mbuf, wherever it lies, and reads no more of the
+ * pool than it takes to know that there are enough. */
+static void mbuf_reserve(void)
+{
+    static char data[65536];
+    const unsigned chunk = 1448, segments = (sizeof(data) + chunk - 1) / chunk;
+    struct workspace *w = calloc(1, sizeof(*w));
+    struct pb *packets = calloc(NUM_NETSTACK_PB, sizeof(*packets));
+    struct rte_mempool *saved = pktmbuf_pool[0], *pool;
+    pktmbuf_pool[0] = pool = rte_pktmbuf_pool_create("iip-tx-reserve", 1023, 256, 0,
+                                                     RTE_MBUF_DEFAULT_BUF_SIZE, SOCKET_ID_ANY);
+    struct iip_tcp_conn conn;
+    struct io_opaque io = {0};
+    assert(!current && w && packets && pool);
+    current = calloc(1, sizeof(*current));
+    assert(current);
+    current->blocked_head = -1;
+    current->reserve_head = HANDLE_COUNT;
+    for (int i = 0; i < SLOT_COUNT; ++i) current->slots[i].next_free = i + 1;
+    current->slots[HANDLE_COUNT - 1].next_free = current->slots[SLOT_COUNT - 1].next_free = -1;
+    current->engine.workspace = w;
+    current->engine.lcore_id = rte_lcore_id();
+    current->engine.opaque[0] = &io;
+    for (unsigned i = 0; i < NUM_NETSTACK_PB; ++i) iip_add_pb(w, &packets[i]);
+    int fd = budget_connection(w, &conn, &io, 12354);
+    conn.mss = 1460;
+    struct slot *s = &current->slots[fd];
+    struct rte_mempool_ops *ops = rte_mempool_get_ops(pool->ops_index);
+    ring_count = ops->get_count;
+    ops->get_count = counted_ring_count;
+    const unsigned parts[] = {0, 1, 7, 32, 63, 64, 65, 66, 67, 70};
+    unsigned cases = 0;
+    for (unsigned total = 62; total <= 70; ++total)
+        for (unsigned i = 0; i < RTE_DIM(parts); ++i)
+            for (unsigned j = 0; j < RTE_DIM(parts); ++j) {
+                unsigned own = parts[i], ring = parts[j];
+                /* A PB takes two mbufs, never from another lcore's cache. */
+                if (own + ring > total || own + ring < 6) continue;
+                unsigned pbs = total > 64 ? (total - 64 + 1) / 2 : 0;
+                lay_mbufs(pool, own, ring, total - own - ring);
+                assert(capacity(s) == (total > 64) && tx_capacity(s) == (total > 64));
+                assert(tx_capacity_after(s, 1) == (total > 65));
+                assert(!mux_sync() && s->blocked == (total <= 64 && cases));
+                ssize_t sent = mux_send(fd, data, sizeof(data), MSG_DONTWAIT);
+                assert(pbs ? sent == (ssize_t)(pbs * chunk) : sent == -1 && errno == EAGAIN);
+                assert(s->tx_pending == pbs && s->blocked && !(readiness(s) & EPOLLOUT));
+                assert(rte_mempool_avail_count(pool) == total - 2 * pbs);
+                assert(mux_send(fd, data, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+                ack_all(w, &conn, s);
+                assert(rte_mempool_avail_count(pool) == total);
+                ++cases;
+            }
+    /* What each check reads. This lcore's cache holds enough for the whole send. */
+    lay_mbufs(pool, 256, 400, 0);
+    assert(!mux_sync() && !s->blocked);
+    ring_counts = 0;
+    assert(mux_send(fd, data, sizeof(data), MSG_DONTWAIT) == (ssize_t)sizeof(data));
+    assert(s->tx_pending == segments && !ring_counts);
+    ack_all(w, &conn, s);
+    /* It holds too few, and the ring makes up for it: that is counted once. */
+    lay_mbufs(pool, 64, 1, 100);
+    ring_counts = 0;
+    assert(capacity(s) && ring_counts == 1);
+    /* Neither does, and the other caches are asked. */
+    lay_mbufs(pool, 32, 32, 1);
+    ring_counts = 0;
+    assert(capacity(s) && ring_counts == 2);
+    lay_mbufs(pool, 32, 32, 0);
+    ring_counts = 0;
+    assert(!capacity(s) && ring_counts == 2);
+    ops->get_count = ring_count;
+    lay_mbufs(pool, 0, pool->size, 0);
+    assert(!mux_sync() && !s->blocked);
+    struct linger linger = {1, 0};
+    assert(!mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)) && !mux_close(fd));
+    assert(!mux_sync());
+    uint32_t next;
+    iip_run(w, local_mac, htonl(0x0a000001), NULL, 0, &next, current->engine.opaque);
+    assert(s->kind == FREE && current->blocked_head == -1 && !current->tx_pbs);
+    assert(w->pool.p_cnt == NUM_NETSTACK_PB && rte_mempool_full(pool));
+    rte_mempool_free(pool);
+    pktmbuf_pool[0] = saved;
+    free(current);
+    current = NULL;
+    free(packets);
+    free(w);
+    printf("mbuf reserve: %u places of 62 to 70 free mbufs admit the same sends, and the full count is read near the limit alone\n", cases);
+}
+
 /* Simulated RX ring: each poll takes at most one ETH_RX_BATCH burst from it. */
 static bool poll_simulated;
 static unsigned poll_backlog, poll_calls;
@@ -1529,6 +1658,7 @@ int main(int argc, char **argv)
     send_segments(9000, 1460, RTE_MBUF_DEFAULT_BUF_SIZE, 1023, 1448, false);
     send_segments(9000, 8960, 0xffff, 127, 8948, false);
     puts("send segments: full PBs across iovecs, PSH on each call's last PB, short counts at TX_LIMIT, PB and mbuf capacity, EAGAIN only at zero");
+    mbuf_reserve();
     sync_rx_budget();
     sync_gap_gate();
     current = calloc(1, sizeof(*current));

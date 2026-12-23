@@ -262,12 +262,26 @@ static void block_tx(struct slot *s)
     if (current->blocked_head >= 0) current->slots[current->blocked_head].blocked_prev = number(s);
     current->blocked_head = number(s);
 }
+/* Whether more than n mbufs are free: rte_mempool_avail_count(pool) > n. That
+ * adds the cache of each of RTE_MAX_LCORE lcores, a cache line apiece, to the
+ * common ring's count. None is negative, so where a part of the sum is above n
+ * the whole of the same reads is too, also while other lcores use the pool:
+ * first our own cache, which this thread alone changes, then the ring with it.
+ * Only near the limit is all of it read. DPDK's shared library does not export
+ * rte_mempool_ops_get_count(), so the ring's count goes through the ops table. */
+static bool mbufs_above(struct rte_mempool *pool, unsigned n)
+{
+    const struct rte_mempool_cache *own = rte_mempool_default_cache(pool, rte_lcore_id());
+    unsigned part = own ? own->len : 0;
+    return part > n || part + rte_mempool_get_ops(pool->ops_index)->get_count(pool) > n ||
+        rte_mempool_avail_count(pool) > n;
+}
 static bool capacity(struct slot *s)
 {
     struct workspace *w = current->engine.workspace;
     struct io_opaque *io = s->io;
     return io && w->pool.p_cnt > 64 &&
-        rte_mempool_avail_count(pktmbuf_pool[io->socketid]) > 64;
+        mbufs_above(pktmbuf_pool[io->socketid], 64);
 }
 /* Admission of a PB once `sent` more one-segment PBs are sent: native send
  * takes one pool PB and one header mbuf for each, and each adds one to tx_pbs. */
@@ -277,7 +291,7 @@ static bool tx_capacity_after(struct slot *s, unsigned sent)
     struct io_opaque *io = s->io;
     /* After this PB: free >= (tx_pbs + 1) recovery PBs + control PBs. */
     return io && w->pool.p_cnt > current->tx_pbs + 2 * sent + 1 + TX_CONTROL_PBS &&
-        rte_mempool_avail_count(pktmbuf_pool[io->socketid]) > 64 + sent;
+        mbufs_above(pktmbuf_pool[io->socketid], 64 + sent);
 }
 static bool tx_capacity(struct slot *s) { return tx_capacity_after(s, 0); }
 /* A PB fills one native segment of the connection: its MSS, the smaller of
