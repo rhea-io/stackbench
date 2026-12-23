@@ -55,7 +55,7 @@
             shim.overrideAttrs (old: {
               postBuild = old.postBuild + ''
                 $AR p "$archive" "$(cat rust-objects)" > lto.o
-                $READELF -S -W lto.o | grep -q ' \.debug_info ' || { echo "the fat-LTO object has no debug info" >&2; exit 1; }
+                [[ $($READELF -S -W lto.o) == *" .debug_info "* ]] || { echo "the fat-LTO object has no debug info" >&2; exit 1; }
                 rm lto.o
               '';
               passthru = old.passthru // {
@@ -142,7 +142,7 @@
               done
               [ ''${#args[@]} -gt 0 ] || { echo "the debug build has no debug sections" >&2; exit 1; }
               objcopy "''${args[@]}" $lib
-              readelf -SW $lib | grep -q ' \.debug_line ' || { echo "no line tables in $lib" >&2; exit 1; }
+              [[ $(readelf -SW $lib) == *" .debug_line "* ]] || { echo "no line tables in $lib" >&2; exit 1; }
             '';
         };
 
@@ -247,7 +247,7 @@
                 postFixup = (old.postFixup or "") + ''
                   elf=$out/bin/.${program}-wrapped
                   [ -e $elf ] || elf=$out/bin/${program}
-                  $READELF -S -W $elf | grep -q ' \.debug_line ' || { echo "$elf has no line tables" >&2; exit 1; }
+                  [[ $($READELF -S -W $elf) == *" .debug_line "* ]] || { echo "$elf has no line tables" >&2; exit 1; }
                 '';
                 passthru = old.passthru // {
                   tests = (old.passthru.tests or { }) // {
