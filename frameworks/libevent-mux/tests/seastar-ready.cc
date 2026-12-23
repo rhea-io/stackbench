@@ -119,6 +119,7 @@ using buffer = seastar::temporary_buffer<char>;
 struct wire {
     std::deque<std::string> data; // An empty one is the peer's FIN.
     int error = 0;
+    unsigned char sent = 0, taken = 0; // Counts that the random test sends and expects as bytes.
     bool full = false; // The send queue has no space: a put waits for drained().
     std::optional<seastar::promise<buffer>> read;
     std::optional<seastar::promise<>> put;
@@ -456,11 +457,96 @@ void partial_read()
     CHECK(t.poll(b) == (events{{fd, EV_READ}}));
     CHECK(lem_read(fd, c, 4) == 4 && !memcmp(c, "abcd", 4));
     CHECK(t.poll(b) == (events{{fd, EV_READ}}));
-    CHECK(lem_read(fd, c, 8) == 2 && !memcmp(c, "ef", 2));
+    CHECK(lem_read(fd, c, 2) == 2 && !memcmp(c, "ef", 2));
     CHECK(t.poll(b) == (events{{fd, EV_READ}})); // The second segment, there already.
     CHECK(lem_read(fd, c, 8) == 2 && !memcmp(c, "gh", 2));
     CHECK(t.poll(b).empty());
     CHECK(t.wait(b, [&] { t.open[fd]->send("i"); return true; }) == (events{{fd, EV_READ}}));
+}
+// Not for the deferred mode: there the next segment comes with a later task.
+void one_read_takes_every_segment()
+{
+    test t;
+    auto &b = t.add_base();
+    int fd = t.connect(t.listen());
+    auto &w = *t.open[fd];
+    t.add(b, fd, EV_READ);
+    std::string all;
+    auto queue = [&] {
+        all.clear();
+        for (int i = 0; i < 8; ++i) {
+            std::string s(size_t(i + 3), char('a' + i));
+            w.send(s);
+            all += s;
+        }
+        CHECK(t.poll(b) == (events{{fd, EV_READ}}));
+    };
+    auto rest = [&] { // One more read takes all that is left, then nothing is.
+        char c[128];
+        CHECK(lem_read(fd, c, sizeof(c)) == ssize_t(all.size()) && !memcmp(c, all.data(), all.size()));
+        CHECK(lem_read(fd, c, sizeof(c)) == -1 && lem_errno() == EAGAIN);
+        CHECK(t.poll(b).empty());
+    };
+    char c[128];
+    queue();
+    rest();
+    CHECK(t.wait(b, [&] { w.send("later"); return true; }) == (events{{fd, EV_READ}}));
+    all = "later";
+    rest();
+    // Every size that ends in, at the end of, or before a segment.
+    for (size_t room = 1; room < 52; ++room) {
+        queue();
+        memset(c, '#', sizeof(c));
+        CHECK(lem_read(fd, c, room) == ssize_t(room) && !memcmp(c, all.data(), room) && c[room] == '#');
+        CHECK(t.poll(b) == (events{{fd, EV_READ}}));
+        all.erase(0, room);
+        rest();
+    }
+    // A peek consumes nothing: it sees the first segment, again and again.
+    queue();
+    for (int i = 0; i < 2; ++i) {
+        CHECK(lem_recvfrom(fd, c, sizeof(c), MSG_PEEK, nullptr, nullptr) == 3 && !memcmp(c, "aaa", 3));
+        CHECK(t.poll(b) == (events{{fd, EV_READ}}));
+    }
+    rest();
+    // Buffers whose bounds are not the segments', and empty ones between them.
+    queue();
+    memset(c, '#', sizeof(c));
+    iovec v[] = {{c, 0}, {c, 4}, {c + 10, 1}, {nullptr, 0}, {c + 20, 20}, {c + 50, 2}, {c, 0}};
+    CHECK(vector_io(fd, v, 7, 0, false) == 27);
+    CHECK(!memcmp(c, all.data(), 4) && c[4] == '#' && c[10] == all[4] && c[11] == '#');
+    CHECK(!memcmp(c + 20, all.data() + 5, 20) && c[40] == '#');
+    CHECK(!memcmp(c + 50, all.data() + 25, 2) && c[52] == '#');
+    CHECK(t.poll(b) == (events{{fd, EV_READ}}));
+    all.erase(0, 27);
+    rest();
+}
+void end_and_error_after_data()
+{
+    for (int error : {0, ECONNRESET}) for (size_t room : {5, 4, 64}) {
+        test t;
+        auto &b = t.add_base();
+        int fd = t.connect(t.listen());
+        auto &w = *t.open[fd];
+        t.add(b, fd, EV_READ | EV_CLOSED);
+        w.send("abc");
+        fake::all(); // The adapter holds the first segment, the stack the rest.
+        if (error) w.reset(error);
+        else { w.send("de"); w.fin(); }
+        std::string all = error ? "abc" : "abcde";
+        CHECK(t.poll(b) == (events{{fd, EV_READ}})); // Not the end yet.
+        char c[64];
+        // What was copied is returned, and the end only by the read after it.
+        for (size_t left = all.size(); left; left -= std::min(left, room)) {
+            size_t n = std::min(left, room);
+            CHECK(lem_read(fd, c, room) == ssize_t(n) && !memcmp(c, all.data() + all.size() - left, n));
+            CHECK(t.poll(b).count(fd));
+        }
+        for (int i = 0; i < 2; ++i) {
+            CHECK(t.poll(b) == (events{{fd, EV_READ | EV_CLOSED}}));
+            CHECK(lem_read(fd, c, room) == (error ? -1 : 0) && (!error || lem_errno() == error));
+        }
+    }
 }
 void end_and_error()
 {
@@ -606,7 +692,7 @@ void idle_connections_cost_nothing()
     CHECK(times == 4 && fake::wakes == wakes + 1);
 }
 
-struct counts { long dispatches = 0, waits = 0, reported = 0, adds = 0, closes = 0, writes = 0; } total;
+struct counts { long dispatches = 0, waits = 0, reported = 0, adds = 0, closes = 0, writes = 0, read = 0; } total;
 void random_calls(unsigned long seed, long steps)
 {
     using fake::pick;
@@ -635,7 +721,10 @@ void random_calls(unsigned long seed, long steps)
         case 1: w.reset(pick(2) ? ECONNRESET : EPIPE); break;
         case 2: w.full = true; break;
         case 3: case 4: case 5: w.drained(); break;
-        default: w.send(std::string(1 + pick(9), 'x'));
+        default:
+            std::string s(1 + pick(9), 0);
+            for (auto &c : s) c = char(w.sent++);
+            w.send(s);
         }
     };
     for (fake::step = 0; fake::step < steps; ++fake::step) {
@@ -655,8 +744,19 @@ void random_calls(unsigned long seed, long steps)
         case 35 ... 46: if (fd >= 0) { t.add(b, fd, some_events()); ++total.adds; } break;
         case 47 ... 52: if (fd >= 0) t.del(b, fd, some_events()); break;
         case 53 ... 64:
-            if (!t.open.empty())
-                lem_recvfrom(some(t.open)->first, buf, 1 + pick(12), pick(6) ? 0 : MSG_PEEK, nullptr, nullptr);
+            if (!t.open.empty()) {
+                auto &[from, w] = *some(t.open);
+                size_t room = 1 + pick(16), first = pick(unsigned(room) + 1);
+                bool peek = !pick(6);
+                iovec v[] = {{buf, first}, {buf + first, room - first}};
+                ssize_t n = vector_io(from, v, 2, peek ? MSG_PEEK : 0, false);
+                for (ssize_t i = 0; i < n; ++i) CHECK((unsigned char)buf[i] == (unsigned char)(w->taken + i));
+                if (n <= 0 || peek) break;
+                w->taken += (unsigned char)n;
+                total.read += n;
+                // A read that leaves room has left nothing.
+                CHECK(size_t(n) == room || !current()->sockets[size_t(from)]->received.size());
+            }
             break;
         case 65 ... 72:
             if (!t.open.empty() && lem_write(some(t.open)->first, "answer", 6) == 6) ++total.writes;
@@ -696,6 +796,8 @@ int main(int argc, char **argv)
         RUN(ready_before_added);
         RUN(interest_changed_while_ready);
         RUN(partial_read);
+        if (!deferred) RUN(one_read_takes_every_segment);
+        if (!deferred) RUN(end_and_error_after_data);
         RUN(end_and_error);
         RUN(write_finishes);
         RUN(close_while_listed);
@@ -705,9 +807,9 @@ int main(int argc, char **argv)
     }
     for (unsigned long seed = 1; seed <= seeds; ++seed) random_calls(seed, 3000);
     printf("random_calls: pass, %lu seeds, %ld dispatches, %ld of them waiting, %ld events, "
-           "%ld adds, %ld closes, %ld writes\n", seeds, total.dispatches, total.waits,
-           total.reported, total.adds, total.closes, total.writes);
-    CHECK(total.reported && total.waits && total.closes && total.writes);
+           "%ld adds, %ld closes, %ld writes, %ld bytes read\n", seeds, total.dispatches, total.waits,
+           total.reported, total.adds, total.closes, total.writes, total.read);
+    CHECK(total.reported && total.waits && total.closes && total.writes && total.read);
     fake::deferred = false;
     idle_connections_cost_nothing();
     printf("idle_connections_cost_nothing: pass\n");
