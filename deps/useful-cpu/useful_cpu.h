@@ -5,7 +5,7 @@
  *
  * Built only with STACKBENCH_USEFUL_CPU. The loop reads the clock once per
  * round and makes no system call. About once a second (2^31 cycles) it keeps
- * the cycles so far in a fixed array, printed when the thread has ended:
+ * the cycles so far in a fixed array, printed at the end with the last round:
  *
  *   useful_cpu thread=NAME lost=0 UNIX_US/USEFUL_CYCLES/TOTAL_CYCLES ...
  *
@@ -72,7 +72,8 @@ static inline __attribute__((always_inline)) void useful_cpu_round(struct useful
     if (__builtin_expect(now >= u->next, 0)) useful_cpu_sample(u, now);
 }
 
-/* From any thread; the samples taken until now. */
+/* From any thread: the samples and the last round that has ended. A thread that
+ * still runs may be a round ahead. */
 static __attribute__((noinline, cold, unused)) void useful_cpu_print(const struct useful_cpu *u, const char *thread, FILE *out)
 {
     unsigned n = __atomic_load_n(&u->samples, __ATOMIC_ACQUIRE);
@@ -80,10 +81,13 @@ static __attribute__((noinline, cold, unused)) void useful_cpu_print(const struc
     double ns = (double)(end_ns - u->begin_ns) / (double)(end - u->begin);
     flockfile(out);
     fprintf(out, "useful_cpu thread=%s lost=%u", thread, u->lost);
-    for (unsigned i = 0; i < n; i++) {
-        uint64_t total = u->sample[i].tsc - u->begin;
+    uint64_t round = __atomic_load_n(&u->round, __ATOMIC_RELAXED), last = __atomic_load_n(&u->useful, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i <= n; i++) {
+        uint64_t tsc = i < n ? u->sample[i].tsc : round, useful = i < n ? u->sample[i].useful : last;
+        if (i == n && n && tsc <= u->sample[n - 1].tsc) break;
+        uint64_t total = tsc - u->begin;
         fprintf(out, " %" PRIu64 "/%" PRIu64 "/%" PRIu64, (u->begin_ns + (uint64_t)((double)total * ns)) / 1000,
-                u->sample[i].useful, total);
+                useful, total);
     }
     fputc('\n', out);
     fflush(out);
