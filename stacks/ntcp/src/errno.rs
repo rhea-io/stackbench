@@ -59,8 +59,11 @@ fn tcp(error: &EndpointError) -> i32 {
         EndpointError::InvalidHandle => libc::EBADF,
         EndpointError::OutputReserved => libc::EAGAIN,
         // The connection leaves the fast path and its handover waits (for
-        // memory): the call did nothing and can be made again.
-        EndpointError::FastPathPending => libc::EAGAIN,
+        // memory). ntcp-native answers this itself, with a WouldBlock whose
+        // event it owes or with NoMemory: no event follows this one, so
+        // after EAGAIN a caller would wait for good. A bug in ntcp, which
+        // the owner tells on stderr (Owner::errno_of).
+        EndpointError::FastPathPending => libc::EIO,
         EndpointError::ReservationMtuTooSmall => libc::EMSGSIZE,
         EndpointError::LimitReached => libc::EMFILE,
         EndpointError::AddressInUse => libc::EADDRINUSE,
@@ -112,8 +115,8 @@ mod tests {
     }
 
     #[test]
-    fn a_call_refused_while_the_fast_paths_handover_waits_is_tried_again() {
+    fn a_call_refused_while_the_fast_paths_handover_waits_is_a_hard_error() {
         let core = Error::from(EndpointError::FastPathPending);
-        assert_eq!(of(&core), libc::EAGAIN);
+        assert_eq!(of(&core), libc::EIO);
     }
 }
