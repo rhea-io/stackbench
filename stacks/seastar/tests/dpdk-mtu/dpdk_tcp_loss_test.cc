@@ -57,11 +57,15 @@
  *          the client's pure ACKs, which are not in it. Each side must learn what
  *          the other misses, or both send again only what has arrived.
  *
- * In two more the server's segments are written by hand as well:
+ * In three more the server's segments are written by hand as well:
  *
  *   limited One segment of a few is lost, 3 times. What limited transmit sends
  *          beyond the congestion window, and only that, doesn't count in the
  *          FlightSize that is halved (RFC 5681 3.2).
+ *   ended  Duplicate ACKs follow the ACK that ended a recovery and covers no more
+ *          than it, so no fast retransmit starts (RFC 6582 3.2 step 2). Neither
+ *          they nor the next ACK may move the congestion window as in one, and
+ *          a segment lost there is left to the timeout.
  *   owed   The third duplicate ACK or a partial one, and data right after it. The
  *          segment sent again was built between them. One ACK of the data must
  *          follow it at once, unless it may be delayed or none is due.
@@ -831,6 +835,75 @@ int main(int argc, char** argv) {
                     return by_hand.sent == 10 * mss + flight_bytes;
                 });
                 expect_sent("bytes sent in the end", 10 * mss + flight_bytes);
+                reply(0, 0, by_hand.sent, 32768);
+                sleep(300ms).get();
+                by_hand.on = false;
+            }
+
+            if (!failures) {
+                fmt::print("ended: duplicate ACKs follow the ACK that ended a recovery\n");
+                auto* s = take_over();
+                int64_t acked = 0;
+                auto acknowledge = [&acked] (int64_t bytes) {
+                    acked += bytes;
+                    reply(0, 0, acked, 32768);
+                    sleep(20ms).get();
+                };
+                auto expect_in_flight = [&acked] (const char* what, unsigned segments) {
+                    sleep(50ms).get();
+                    expect_range(what, by_hand.sent - acked, segments * mss, segments * mss);
+                };
+                s->write(10 * mss);
+                sleep(50ms).get();
+                for (unsigned i = 0; i < 3; i++) {
+                    acknowledge(0);
+                }
+                expect_again("sent again after 3 duplicate ACKs", 0);
+                // Leaves a congestion window of 2 segments, and a threshold of 5
+                acknowledge(10 * mss);
+
+                s->write(mss);
+                for (unsigned i = 0; i < 3; i++) {
+                    acknowledge(0);
+                }
+                s->write(flight_bytes);
+                expect_in_flight("bytes in flight after 3 more, the window and limited transmit", 4);
+                for (unsigned i = 4; i <= 12; i++) {
+                    acknowledge(0);
+                }
+                expect_in_flight("after 12", 4);
+                expect_again("sent again", -1);
+                acknowledge(mss);
+                expect_in_flight("after an ACK of a segment, slow start", 3);
+                acknowledge(mss);
+                expect_in_flight("after another", 4);
+
+                // These cover more than the recovery: the next one starts
+                for (unsigned i = 0; i < 3; i++) {
+                    acknowledge(0);
+                }
+                expect_again("sent again after 3 duplicate ACKs", acked);
+                acknowledge(by_hand.sent - acked);
+                expect_in_flight("after the ACK that ends it", 2);
+
+                // The server misses the first and the third segment of 4
+                for (unsigned i = 0; i < 3; i++) {
+                    reply(0, 0, acked, 32768);
+                }
+                expect_in_flight("after 3 duplicate ACKs in one burst", 4);
+                expect_again("sent again", -1);
+                wait_until(1500ms, [] { return !by_hand.again.empty(); });
+                expect_again("sent again after the timeout", acked);
+                acknowledge(2 * mss);
+                expect_again("after its ACK", acked);
+                acknowledge(by_hand.sent - acked);
+                expect_again("after the ACK of all", -1);
+                wait_until(500ms, [] {
+                    reply(0, 0, by_hand.sent, 32768);
+                    sleep(1ms).get();
+                    return by_hand.sent == 11 * mss + flight_bytes;
+                });
+                expect_sent("bytes sent in the end", 11 * mss + flight_bytes);
                 reply(0, 0, by_hand.sent, 32768);
                 sleep(300ms).get();
                 by_hand.on = false;

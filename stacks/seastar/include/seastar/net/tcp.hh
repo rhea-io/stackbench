@@ -1477,11 +1477,14 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                         // RFC5681 Step 3.2
                         _snd.ssthresh = std::max((flight_size() - _snd.limited_transfer) / 2, 2 * smss);
                         fast_retransmit();
+                        // RFC5681 Step 3.3
+                        _snd.cwnd = _snd.ssthresh + 3 * smss;
                     } else {
-                        // Do not enter fast retransmit and do not reset ssthresh
+                        // Do not enter fast retransmit and do not reset ssthresh.
+                        // 3 and more mean fast recovery, so this duplicate and
+                        // those that follow count as the second.
+                        _snd.dupacks = 2;
                     }
-                    // RFC5681 Step 3.3
-                    _snd.cwnd = _snd.ssthresh + 3 * smss;
                 } else if (_snd.dupacks > 3) {
                     // RFC5681 Step 3.4
                     _snd.cwnd += smss;
