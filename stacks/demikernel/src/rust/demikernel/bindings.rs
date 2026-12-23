@@ -799,6 +799,20 @@ pub extern "C" fn demi_tcp_mss(qd: c_int, mss: *mut usize) -> c_int {
     }
 }
 
+#[no_mangle]
+pub extern "C" fn demi_tcp_send_room(qd: c_int, room: *mut usize) -> c_int {
+    if room.is_null() {
+        return libc::EINVAL;
+    }
+    match do_syscall(|libos| libos.tcp_send_room(qd.into())).and_then(|result| result) {
+        Ok(value) => {
+            unsafe { *room = value };
+            0
+        },
+        Err(e) => e.errno,
+    }
+}
+
 fn get_socket_name(qd: c_int, saddr: *mut sockaddr, size: *mut Socklen, peer: bool) -> c_int {
     if saddr.is_null() || size.is_null() {
         return libc::EINVAL;

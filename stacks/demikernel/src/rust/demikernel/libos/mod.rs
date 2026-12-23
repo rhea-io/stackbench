@@ -390,6 +390,15 @@ impl LibOS {
     }
 
     #[allow(unused_variables)]
+    pub fn tcp_send_room(&self, qd: QDesc) -> Result<usize, Fail> {
+        match self {
+            #[cfg(feature = "catnip-libos")]
+            LibOS::NetworkLibOS(NetworkLibOS::Catnip(libos)) => libos.tcp_send_room(qd),
+            _ => Err(Fail::new(libc::ENOTSUP, "operation requires Catnip")),
+        }
+    }
+
+    #[allow(unused_variables)]
     pub fn shutdown(&mut self, qd: QDesc, how: libc::c_int) -> Result<(), Fail> {
         match self {
             #[cfg(feature = "catnip-libos")]

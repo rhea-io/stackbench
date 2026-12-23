@@ -1031,6 +1031,10 @@ impl ControlBlock {
         self.sender.remote_mss()
     }
 
+    pub fn send_room(&self) -> usize {
+        self.sender.send_room()
+    }
+
     pub fn get_ack_deadline(&self) -> (Option<Instant>, WatchFuture<Option<Instant>>) {
         self.ack_deadline.watch()
     }

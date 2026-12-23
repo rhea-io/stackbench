@@ -136,6 +136,11 @@ impl InetStack {
         self.ipv4.tcp.remote_mss(qd)
     }
 
+    pub fn tcp_send_room(&self, qd: QDesc) -> Result<usize, Fail> {
+        self.check_tcp(qd)?;
+        self.ipv4.tcp.send_room(qd)
+    }
+
     /// Shuts down a direction of a connected TCP socket.  Only `SHUT_WR` is supported: it sends a FIN after all data
     /// already accepted for sending, and the socket keeps receiving until the peer's FIN.  Repeated calls succeed.
     pub fn shutdown(&mut self, qd: QDesc, how: c_int) -> Result<(), Fail> {
