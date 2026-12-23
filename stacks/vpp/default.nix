@@ -240,7 +240,8 @@ let
           "-DVPP_ENABLE_SANITIZE_ADDR=${if sanitizer == "address" then "ON" else "OFF"}"
         ] ++ pkgs.lib.optional profiling
           "-DCMAKE_C_FLAGS=-fno-omit-frame-pointer -fno-optimize-sibling-calls";
-        env.NIX_CFLAGS_COMPILE = "-Wno-error -Wno-array-bounds -Wno-maybe-uninitialized";
+        # The workers' useful time, printed to stderr at the end (vlib/main.c).
+        env.NIX_CFLAGS_COMPILE = "-Wno-error -Wno-array-bounds -Wno-maybe-uninitialized -DSTACKBENCH_USEFUL_CPU -I${../../deps/useful-cpu}";
         NIX_ENFORCE_NO_NATIVE = 0;
         hardeningDisable = [ "all" ];
         # Debug info of the debug-info types stays in the libraries.

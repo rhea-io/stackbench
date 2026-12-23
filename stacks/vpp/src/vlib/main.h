@@ -439,6 +439,20 @@ vlib_increment_main_loop_counter (vlib_main_t * vm)
     clib_longjmp (&vm->main_loop_exit, VLIB_MAIN_LOOP_EXIT_CLI);
 }
 
+#ifdef STACKBENCH_USEFUL_CPU
+/* The loop round handled n things that no node returns as vectors. A session's
+ * old io events don't count: they are tried again each round, and what they
+ * send is in the node's return value. Nothing else reads the counter. */
+#define vlib_useful_cpu_handled(vm, n)                                        \
+  ((vm)->main_loop_vectors_processed += (n))
+#else
+#define vlib_useful_cpu_handled(vm, n)                                        \
+  do                                                                          \
+    {                                                                         \
+    }                                                                         \
+  while (0)
+#endif
+
 always_inline u32
 vlib_last_vectors_per_main_loop (vlib_main_t * vm)
 {
