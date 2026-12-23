@@ -330,9 +330,19 @@ void flexnic_loadmon(uint32_t ts)
       clock_gettime(CLOCK_REALTIME, &now);
       localtime_r(&now.tv_sec, &tm);
 
+#ifdef STACKBENCH_USEFUL_CPU
+      /* cumulative, of all fast-path cores, at tsc */
+      uint64_t useful_fast = 0;
+      for (i = 0; i < fp_cores_max; i++)
+        useful_fast += core_loads[i].cyc_busy;
+      fprintf(stderr, "[%02d:%02d:%02d.%06ld] flexnic_loadmon: status cores = %u   busy = %lu  "
+          "cycles =%lu  kdrops=%lu  useful_fast=%lu useful_slow=%lu tsc=%lu\n", tm.tm_hour, tm.tm_min, tm.tm_sec,
+          now.tv_nsec / 1000, num_cores, ewma_busy, ewma_cycles, kdrops, useful_fast, useful_slow, tsc);
+#else
       fprintf(stderr, "[%02d:%02d:%02d.%06ld] flexnic_loadmon: status cores = %u   busy = %lu  "
           "cycles =%lu  kdrops=%lu\n", tm.tm_hour, tm.tm_min, tm.tm_sec, now.tv_nsec / 1000, num_cores, ewma_busy, ewma_cycles,
           kdrops);
+#endif
 #if defined (UTILIZATION_TRACKING)
 
       for (i = 0; i < num_cores; i++) {

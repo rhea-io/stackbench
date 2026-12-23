@@ -47,6 +47,11 @@ extern struct timeout_manager timeout_mgr;
 extern struct kernel_statistics kstats;
 extern uint32_t cur_ts;
 extern int kernel_notifyfd;
+#ifdef STACKBENCH_USEFUL_CPU
+/** What the slow path handled in this round of its loop: packets, application
+ * requests, connections updated or completed, timers that fired. */
+extern unsigned slow_handled;
+#endif
 
 struct nicif_completion {
   struct nbqueue_el el;

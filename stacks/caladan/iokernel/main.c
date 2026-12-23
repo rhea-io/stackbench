@@ -12,6 +12,7 @@
 #include <sys/utsname.h>
 
 #include <ctype.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -125,6 +126,37 @@ static void dataplane_loop_vfio(void)
 	}
 }
 
+#ifdef STACKBENCH_USEFUL_CPU
+struct useful_cpu dp_cpu;
+bool dp_handled;
+volatile sig_atomic_t stop_signal;
+
+/* wakes the control thread, which prints dp_cpu and ends the process */
+static void handle_stop(int sig)
+{
+	int err = errno;
+
+	stop_signal = sig;
+	if (write(data_to_control_efd, &(uint64_t){ 1 }, sizeof(uint64_t)) < 0) {
+		/* the counter is full, so the control thread wakes anyway */
+	}
+	errno = err;
+}
+
+static void catch_stop(int sig)
+{
+	/* the second one kills at once */
+	struct sigaction old, act = {
+		.sa_handler = handle_stop,
+		.sa_flags = SA_RESETHAND | SA_RESTART,
+	};
+
+	/* a signal that our parent had us ignore stays ignored */
+	if (!sigaction(sig, NULL, &old) && old.sa_handler == SIG_DFL)
+		sigaction(sig, &act, NULL);
+}
+#endif
+
 /*
  * The main dataplane thread.
  */
@@ -147,6 +179,12 @@ void dataplane_loop(void)
 	log_info("main: core %u running dataplane. [Ctrl+C to quit]",
 			rte_lcore_id());
 	fflush(stdout);
+
+#ifdef STACKBENCH_USEFUL_CPU
+	catch_stop(SIGINT);
+	catch_stop(SIGTERM);
+	useful_cpu_begin(&dp_cpu);
+#endif
 
 	/* run until quit or killed */
 	for (;;) {

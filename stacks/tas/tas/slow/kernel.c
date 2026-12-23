@@ -47,6 +47,20 @@ uint32_t cur_ts;
 int kernel_notifyfd = 0;
 static int epfd;
 
+#ifdef STACKBENCH_USEFUL_CPU
+unsigned slow_handled = 0;
+uint64_t useful_slow = 0;
+static uint64_t round_tsc;
+
+/** A round of the main loop ends at tsc, and the next one begins. */
+static inline void useful_round(uint64_t tsc)
+{
+  if (slow_handled != 0)
+    useful_slow += tsc - round_tsc;
+  slow_handled = 0;
+  round_tsc = tsc;
+}
+#endif
 
 int slowpath_main(void)
 {
@@ -131,6 +145,9 @@ int slowpath_main(void)
 #if defined (UTILIZATION_TRACKING)
   prev_tsc = util_rdtsc();
 #endif
+#ifdef STACKBENCH_USEFUL_CPU
+  round_tsc = util_rdtsc();
+#endif
   while (exited == 0) {
     unsigned n = 0;
 
@@ -141,13 +158,26 @@ int slowpath_main(void)
     n += kni_poll();
     tcp_poll();
     util_timeout_poll_ts(&timeout_mgr, cur_ts);
+#ifdef STACKBENCH_USEFUL_CPU
+    slow_handled += n;
+#endif
 
     if (cur_ts - loadmon_ts >= 10000) {
+#ifdef STACKBENCH_USEFUL_CPU
+      /* It prints useful_slow; the time to print isn't work. */
+      useful_round(util_rdtsc());
+#endif
       flexnic_loadmon(cur_ts);
       loadmon_ts = cur_ts;
     }
 
+#ifdef STACKBENCH_USEFUL_CPU
+    uint64_t now = util_rdtsc();
+    useful_round(now);
+    if (notify_canblock(&nbs, n != 0, now)) {
+#else
     if (notify_canblock(&nbs, n != 0, util_rdtsc())) {
+#endif
       slowpath_block(cur_ts);
       notify_canblock_reset(&nbs);
     }
@@ -196,6 +226,9 @@ int slowpath_main(void)
 #endif
       }
       last_print = cur_ts;
+#ifdef STACKBENCH_USEFUL_CPU
+      useful_round(util_rdtsc());
+#endif
     }
   }
 
@@ -253,6 +286,9 @@ again:
 
 static void timeout_trigger(struct timeout *to, uint8_t type, void *opaque)
 {
+#ifdef STACKBENCH_USEFUL_CPU
+  slow_handled++;
+#endif
   switch (type) {
     case TO_ARP_REQ:
       arp_timeout(to, type);

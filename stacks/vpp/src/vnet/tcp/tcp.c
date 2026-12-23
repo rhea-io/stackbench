@@ -1419,6 +1419,7 @@ tcp_dispatch_pending_timers (tcp_worker_ctx_t * wrk)
       if (PREDICT_FALSE (tc->timers[timer_id] != TCP_TIMER_HANDLE_INVALID))
 	continue;
 
+      vlib_useful_cpu_handled (wrk->vm, 1);
       (*timer_expiration_handlers[timer_id]) (tc);
     }
 
@@ -1439,6 +1440,7 @@ tcp_handle_cleanups (tcp_worker_ctx_t * wrk, clib_time_type_t now)
       if (req->free_time > now)
 	break;
       clib_fifo_sub2 (wrk->pending_cleanups, req);
+      vlib_useful_cpu_handled (wrk->vm, 1);
       tc = tcp_connection_get (req->connection_index, thread_index);
       if (PREDICT_FALSE (!tc))
 	continue;

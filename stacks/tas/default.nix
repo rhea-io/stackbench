@@ -25,7 +25,7 @@ let
       };
 
       configureTAS = extraArgs: ''
-        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} ${extraArgs}
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} -DUSEFUL_CPU=ON ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} ${extraArgs}
       '';
 
       # SIMULATED regression tests (tests/CMakeLists.txt, run with ctest):

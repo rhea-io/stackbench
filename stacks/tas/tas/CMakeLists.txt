@@ -43,6 +43,12 @@ target_compile_definitions(tas-dp PUBLIC
 )
 endif()
 
+if (USEFUL_CPU)
+target_compile_definitions(tas-dp PRIVATE
+    STACKBENCH_USEFUL_CPU
+)
+endif()
+
 target_include_directories(tas-dp PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/include

@@ -2002,6 +2002,7 @@ session_queue_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
       elt = clib_llist_elt (wrk->event_elts, next_ei);
       next_ei = clib_llist_next_index (elt, evt_list);
       clib_llist_remove (wrk->event_elts, evt_list, elt);
+      vlib_useful_cpu_handled (vm, 1);
       session_event_dispatch_ctrl (wrk, elt);
     }
 
@@ -2021,6 +2022,7 @@ session_queue_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
       elt = clib_llist_elt (wrk->event_elts, ei);
       ei = clib_llist_next_index (elt, evt_list);
       clib_llist_remove (wrk->event_elts, evt_list, elt);
+      vlib_useful_cpu_handled (vm, 1);
       session_event_dispatch_io (wrk, node, elt, &n_tx_packets);
     }
 

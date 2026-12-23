@@ -38,12 +38,34 @@
  */
 
 #include <math.h>
+#ifdef STACKBENCH_USEFUL_CPU
+#include <useful_cpu.h> /* before vppinfra's always_inline */
+#endif
 #include <vppinfra/format.h>
 #include <vlib/vlib.h>
 #include <vlib/threads.h>
 #include <vlib/file.h>
 #include <vlib/stats/stats.h>
 #include <vppinfra/tw_timer_1t_3w_1024sl_ov.h>
+
+#ifdef STACKBENCH_USEFUL_CPU
+/* One per worker; the main thread sleeps in vlib_file_poll. */
+static struct useful_cpu *vlib_useful_cpu;
+
+/* The workers are held at the barrier. */
+static void
+vlib_useful_cpu_print (void)
+{
+  struct useful_cpu *u;
+  char name[32];
+
+  vec_foreach (u, vlib_useful_cpu)
+    {
+      snprintf (name, sizeof (name), "vpp_wk_%u", (u32) (u - vlib_useful_cpu));
+      useful_cpu_print (u, name, stderr);
+    }
+}
+#endif
 
 #define VLIB_FRAME_MAGIC (0xabadc0ed)
 
@@ -1485,6 +1507,10 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
   vlib_frame_queue_main_t *fqm;
   u32 frame_queue_check_counter = 0;
   u32 *expired_timers = 0;
+#ifdef STACKBENCH_USEFUL_CPU
+  struct useful_cpu *useful = 0;
+  u32 handled = 0;
+#endif
 
   /* Initialize pending node vector. */
   if (is_main)
@@ -1529,6 +1555,15 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
 					 cpu_time_now);
     }
 
+#ifdef STACKBENCH_USEFUL_CPU
+  if (!is_main)
+    {
+      useful = vec_elt_at_index (vlib_useful_cpu, vm->thread_index - 1);
+      handled = vm->main_loop_vectors_processed + vm->epoll_files_ready;
+      useful_cpu_begin (useful);
+    }
+#endif
+
   while (1)
     {
       vlib_node_runtime_t *n;
@@ -1536,11 +1571,23 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
       if (PREDICT_FALSE (_vec_len (vm->pending_rpc_requests) > 0))
 	{
 	  if (!is_main)
-	    vlib_worker_flush_pending_rpc_requests (vm);
+	    {
+	      vlib_useful_cpu_handled (vm, 1);
+	      vlib_worker_flush_pending_rpc_requests (vm);
+	    }
 	}
 
+#ifdef STACKBENCH_USEFUL_CPU
+      f64 released = vm->time_last_barrier_release;
+#endif
       if (!is_main)
 	vlib_worker_thread_barrier_check ();
+#ifdef STACKBENCH_USEFUL_CPU
+      /* A wait at the barrier is idle: the round begins at the release, when
+       * the check last read the clock. */
+      if (!is_main && PREDICT_FALSE (vm->time_last_barrier_release != released))
+	useful_cpu_round (useful, vm->clib_time.last_cpu_time, 0);
+#endif
 
       if (PREDICT_FALSE (vm->check_frame_queues + frame_queue_check_counter))
 	{
@@ -1558,6 +1605,8 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
 	      fn = fqm->frame_queue_dequeue_fn;
 	      processed += (fn) (vm, fqm);
 	    }
+	  if (!is_main)
+	    vlib_useful_cpu_handled (vm, processed);
 
 	  /* No handoff queue work found? */
 	  if (processed)
@@ -1633,6 +1682,8 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
          All pending vectors will be processed from input -> output. */
       for (i = 0; i < _vec_len (nm->pending_frames); i++)
 	cpu_time_now = dispatch_pending_node (vm, i, cpu_time_now);
+      if (!is_main)
+	vlib_useful_cpu_handled (vm, i);
       /* Reset pending vector for next iteration. */
       vec_set_len (nm->pending_frames, 0);
 
@@ -1719,12 +1770,24 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
 	    }
 	}
       else
-	expired_timers = process_expired_timers (expired_timers);
+	{
+	  expired_timers = process_expired_timers (expired_timers);
+	  vlib_useful_cpu_handled (vm, vec_len (expired_timers));
+	}
 
       vlib_increment_main_loop_counter (vm);
       /* Record time stamp in case there are no enabled nodes and above
          calls do not update time stamp. */
       cpu_time_now = clib_cpu_time_now ();
+#ifdef STACKBENCH_USEFUL_CPU
+      if (!is_main)
+	{
+	  u32 n = vm->main_loop_vectors_processed + vm->epoll_files_ready;
+
+	  useful_cpu_round (useful, cpu_time_now, n != handled);
+	  handled = n;
+	}
+#endif
       vm->loops_this_reporting_interval++;
       now = clib_time_now_internal (&vm->clib_time, cpu_time_now);
       /* Time to update loops_per_second? */
@@ -2012,6 +2075,12 @@ vlib_main (vlib_main_t * volatile vm, unformat_input_t * input)
    */
   vm->damping_constant = exp (-1.0 / 20.0);
 
+#ifdef STACKBENCH_USEFUL_CPU
+  if (vlib_num_workers () > 0)
+    vec_validate_aligned (vlib_useful_cpu, vlib_num_workers () - 1,
+			  CLIB_CACHE_LINE_BYTES);
+#endif
+
   /* Sort per-thread init functions before we start threads */
   vlib_sort_init_exit_functions (&vgm->worker_init_function_registrations);
 
@@ -2042,6 +2111,10 @@ vlib_main (vlib_main_t * volatile vm, unformat_input_t * input)
 done:
   /* Stop worker threads, barrier will not be released */
   vlib_worker_thread_barrier_sync (vm);
+
+#ifdef STACKBENCH_USEFUL_CPU
+  vlib_useful_cpu_print ();
+#endif
 
   /* Call all exit functions. */
   {

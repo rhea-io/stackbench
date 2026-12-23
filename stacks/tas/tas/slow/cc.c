@@ -171,10 +171,17 @@ unsigned cc_poll(uint32_t cur_ts)
 
     c->cc_last_ts = cur_ts;
 
+#ifdef STACKBENCH_USEFUL_CPU
+    slow_handled++;
+#endif
   }
 
   next_conn = c;
   last_ts = cur_ts;
+#ifdef STACKBENCH_USEFUL_CPU
+  /* The caller adds n, which also has the connections only looked at. */
+  slow_handled -= n;
+#endif
 
 /*
   struct timespec ts;
