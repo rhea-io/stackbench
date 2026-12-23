@@ -78,7 +78,7 @@ struct native_base {
     struct event_base *base;
     struct owner *owner;
     struct native_base *next;
-    struct interest *interests, *ready;
+    struct interest *interests, *ready, *ready_tail;
 };
 struct rx_packet {
     struct rx_packet *next;
@@ -202,6 +202,7 @@ static void unready(struct interest *i)
     if (i->ready_prev) i->ready_prev->ready_next = i->ready_next;
     else i->base->ready = i->ready_next;
     if (i->ready_next) i->ready_next->ready_prev = i->ready_prev;
+    else i->base->ready_tail = i->ready_prev;
     i->ready_prev = i->ready_next = NULL;
     i->queued = false;
 }
@@ -211,9 +212,11 @@ static void ready(struct handle *h)
     for (struct interest *i = h->interests; i; i = i->socket_next) {
         if (!(events & i->events)) { unready(i); continue; }
         if (!i->queued) {
-            i->ready_next = i->base->ready;
-            if (i->ready_next) i->ready_next->ready_prev = i;
-            i->base->ready = i;
+            /* At the tail: first come, first served, as with epoll. */
+            i->ready_prev = i->base->ready_tail;
+            if (i->ready_prev) i->ready_prev->ready_next = i;
+            else i->base->ready = i;
+            i->base->ready_tail = i;
             i->queued = true;
         }
     }
