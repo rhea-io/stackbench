@@ -10,6 +10,7 @@
 #include <seastar/net/api.hh>
 #include <seastar/net/inet_address.hh>
 #include <algorithm>
+#include <boost/intrusive/list.hpp>
 #include <cerrno>
 #include <climits>
 #include <cstdarg>
@@ -26,6 +27,23 @@ namespace {
 namespace ss = seastar;
 constexpr size_t io_limit = 64 * 1024;
 struct context;
+struct handle;
+struct native_base;
+using list_hook = boost::intrusive::list_member_hook<
+    boost::intrusive::link_mode<boost::intrusive::auto_unlink>>;
+// One base's interest in one socket. Its end takes it off both lists.
+struct interest {
+    native_base *base;
+    handle *socket;
+    int fd;
+    short events = 0;
+    list_hook of_socket, of_ready;
+    interest(native_base *b, handle *h, int f) : base(b), socket(h), fd(f) {}
+};
+template <list_hook interest::*hook>
+using interest_list = boost::intrusive::list<interest,
+    boost::intrusive::member_hook<interest, list_hook, hook>,
+    boost::intrusive::constant_time_size<false>>;
 struct handle {
     context *owner;
     sockaddr_in local{.sin_family = AF_INET};
@@ -41,12 +59,15 @@ struct handle {
     ss::future<> read_task = ss::make_ready_future<>();
     ss::future<> write_task = ss::make_ready_future<>();
     ss::future<> accept_task = ss::make_ready_future<>();
+    interest_list<&interest::of_socket> interests; // At most one per base.
     explicit handle(context *w) : owner(w) {}
 };
 struct native_base {
     event_base *base;
     context *owner;
-    std::unordered_map<int, short> interests;
+    std::unordered_map<int, interest> interests;
+    // Holds every interest whose condition holds, and maybe others.
+    interest_list<&interest::of_ready> ready;
 };
 struct context {
     int error = 0;
@@ -102,6 +123,29 @@ int attach(std::unique_ptr<handle> h)
     w->sockets.push_back(std::move(h));
     return int(w->sockets.size() - 1);
 }
+short readiness(const handle &h)
+{
+    short ready = 0;
+    if (h.accepted || h.received.size() || h.eof) ready |= EV_READ;
+    if (h.connection && !h.writing) ready |= EV_WRITE;
+    if (h.eof) ready |= EV_CLOSED;
+    if (h.error) ready |= EV_READ | EV_WRITE | EV_CLOSED;
+    return ready;
+}
+bool list_ready(interest &i)
+{
+    if (!(readiness(*i.socket) & i.events)) return false;
+    if (!i.of_ready.is_linked()) i.base->ready.push_back(i);
+    return true;
+}
+// Follows every change that can make a condition true. A closed socket has no
+// interests left, so its late completions list and wake nothing.
+void announce(handle *h)
+{
+    bool wake = false;
+    for (auto &i : h->interests) wake |= list_ready(i);
+    if (wake) h->owner->changed.broadcast();
+}
 void read_start(handle *h)
 {
     if (h->closing || h->reading || h->received.size() || h->eof || h->error) return;
@@ -112,7 +156,7 @@ void read_start(handle *h)
             h->eof = h->received.empty();
         } catch (...) { h->error = exception_error(); }
         h->reading = false;
-        h->owner->changed.broadcast();
+        announce(h);
     });
 }
 void accept_start(handle *h)
@@ -124,7 +168,7 @@ void accept_start(handle *h)
             try { h->accepted.emplace(result.get()); }
             catch (...) { h->error = exception_error(); }
             h->accepting = false;
-            h->owner->changed.broadcast();
+            announce(h);
         });
 }
 int address_out(const sockaddr_in &a, sockaddr *addr, socklen_t *len)
@@ -143,15 +187,13 @@ native_base *owned_base(event_base *base)
 int activate(native_base *b)
 {
     int active = 0;
-    // ponytail: scan interests; use a ready queue if measured dispatch cost warrants it.
-    for (auto [fd, interest] : b->interests) {
-        auto h = b->owner->sockets[fd].get();
-        short ready = 0;
-        if (h->accepted || h->received.size() || h->eof) ready |= EV_READ;
-        if (h->connection && !h->writing) ready |= EV_WRITE;
-        if (h->eof) ready |= EV_CLOSED;
-        if (h->error) ready |= EV_READ | EV_WRITE | EV_CLOSED;
-        if (ready &= interest) { lem_seastar_activate(b->base, fd, ready); active = 1; }
+    // Those still ready stay listed; all are activated, so none can starve.
+    for (auto p = b->ready.begin(); p != b->ready.end();) {
+        auto &i = *p++;
+        if (short ready = readiness(*i.socket) & i.events) {
+            lem_seastar_activate(b->base, i.fd, ready);
+            active = 1;
+        } else i.of_ready.unlink();
     }
     return active;
 }
@@ -405,7 +447,7 @@ ssize_t vector_io(int fd, const iovec *iov, size_t count, int flags, bool write)
             h->write_task = h->output->put(std::move(owned)).then_wrapped([h](auto result) noexcept {
                 try { result.get(); } catch (...) { if (!h->closing) h->error = exception_error(); }
                 h->writing = false;
-                h->owner->changed.broadcast();
+                announce(h);
             });
             return ssize_t(n);
         }
@@ -472,9 +514,13 @@ extern "C" int lem_backend_add(event_base *base, int fd, short, short events, vo
 {
     try {
         auto b = owned_base(base);
-        if (!b || !lookup(fd)) return -1;
+        auto h = b ? lookup(fd) : nullptr;
+        if (!h) return -1;
         if (events & ~(EV_READ | EV_WRITE | EV_CLOSED)) return fail(EOPNOTSUPP);
-        b->interests[fd] |= events;
+        auto [p, added] = b->interests.try_emplace(fd, b, h, fd);
+        if (added) h->interests.push_back(p->second);
+        p->second.events |= events;
+        list_ready(p->second); // Nothing announces a condition that already holds.
         return 0;
     } catch (...) { return fail(exception_error()); }
 }
@@ -483,7 +529,7 @@ extern "C" int lem_backend_del(event_base *base, int fd, short, short events, vo
     auto b = owned_base(base);
     if (!b) return -1;
     auto i = b->interests.find(fd);
-    if (i != b->interests.end() && !(i->second &= ~events)) b->interests.erase(i);
+    if (i != b->interests.end() && !(i->second.events &= ~events)) b->interests.erase(i);
     return 0;
 }
 extern "C" int lem_backend_dispatch(event_base *base, timeval *timeout)
@@ -505,7 +551,7 @@ extern "C" int lem_backend_dispatch(event_base *base, timeval *timeout)
         ss::thread::yield();
         while (!activate(b)) {
             if (timeout && clock::now() >= deadline) break;
-            // Owner-local callbacks cannot interleave between the scan and wait registration.
+            // Owner-local callbacks cannot interleave between activate and wait registration.
             try {
                 if (timeout) b->owner->changed.wait(deadline).get();
                 else b->owner->changed.wait().get();
