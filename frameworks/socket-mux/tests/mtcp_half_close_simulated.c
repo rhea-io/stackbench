@@ -788,20 +788,23 @@ static void check_abort(int ep)
          "released also on EAGAIN without a following mtcp_close; ENOTCONN falls back to mtcp_close");
 }
 
-/* Interest and events are copied field by field, at most 64 per wait. */
+/* Interest and events are copied field by field, as many as asked for up to 512 per wait. */
 static void check_events(int ep)
 {
     static const uint32_t bits[] = {EPOLLIN, EPOLLOUT | EPOLLERR | EPOLLHUP, EPOLLIN | EPOLLRDHUP, EPOLLHUP};
-    struct epoll_event out[100], sentinel;
+    struct epoll_event out[600], sentinel;
     memset(out, 0xa5, sizeof(out));
     memset(&sentinel, 0xa5, sizeof(sentinel));
     int waits = calls.epoll_wait;
     flood = 1;
-    assert(mux_epoll_wait(ep, out, 100, 7) == 64);
+    assert(mux_epoll_wait(ep, out, 256, 7) == 256);
+    assert(calls.epoll_wait == waits + 1 && wait_maxevents == 256 && wait_timeout == 7);
+    for (int i = 256; i < 600; ++i) assert(!memcmp(&out[i], &sentinel, sizeof(sentinel)));
+    assert(mux_epoll_wait(ep, out, 600, 7) == 512);
     flood = 0;
-    assert(calls.epoll_wait == waits + 1 && wait_maxevents == 64 && wait_timeout == 7);
-    for (int i = 0; i < 64; ++i) assert(out[i].events == bits[i % 4] && out[i].data.u64 == UDATA + i);
-    for (int i = 64; i < 100; ++i) assert(!memcmp(&out[i], &sentinel, sizeof(sentinel)));
+    assert(calls.epoll_wait == waits + 2 && wait_maxevents == 512 && wait_timeout == 7);
+    for (int i = 0; i < 512; ++i) assert(out[i].events == bits[i % 4] && out[i].data.u64 == UDATA + i);
+    for (int i = 512; i < 600; ++i) assert(!memcmp(&out[i], &sentinel, sizeof(sentinel)));
     wait_error = EINTR;
     ERROR(mux_epoll_wait(ep, out, 4, -1), EINTR);
     wait_error = 0;
@@ -821,7 +824,7 @@ static void check_events(int ep)
     assert(!mux_epoll_ctl(ep, EPOLL_CTL_DEL, fd, NULL) && ctl_op == EPOLL_CTL_DEL && !sim[fd].registered);
     close_released(ep, fd);
     puts("SIMULATED: epoll interest forwarded unchanged; events and data.u64 converted field by "
-         "field, at most 64 per native wait; native wait errors passed through");
+         "field, at most 512 per native wait; native wait errors passed through");
 }
 
 /* A poll with timeout 0 that finds nothing waits once, 1 ms, for the engine on

@@ -516,9 +516,12 @@ int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeou
         errno = EINVAL; return -1;
     }
     if (!events) { errno = EFAULT; return -1; }
-    /* Bounded stack conversion: mTCP's event layout differs from Linux's. */
-    struct mtcp_epoll_event batch[64];
-    if (maxevents > 64) maxevents = 64;
+    /* Bounded stack conversion: mTCP's event layout differs from Linux's.
+     * The bound covers masstree's 512, the largest fixed batch asked for; only
+     * the entries that events come for are touched. */
+    struct mtcp_epoll_event batch[512];
+    if (maxevents > (int)(sizeof(batch) / sizeof(batch[0])))
+        maxevents = (int)(sizeof(batch) / sizeof(batch[0]));
     LIKWID_SWITCH_TO_STACK_REGION;
 #ifdef MUX_LATENCY_TRACE
     if (mux_trace_tls && timeout != 0) {
