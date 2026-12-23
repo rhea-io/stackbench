@@ -952,18 +952,20 @@ fn receive_due(now: u64, last: u64, gap: u64) -> bool {
 const LONG_GAP_US: u64 = 1_000;
 const LONG_GAPS: usize = 64;
 
-/// The wall clock and the calling thread's page faults and context switches
-/// so far (getrusage RUSAGE_THREAD), as USAGE names them.
+/// The wall clock, the calling thread's page faults and context switches so
+/// far (getrusage RUSAGE_THREAD), as USAGE names them, and the flow marks
+/// the owner's Network installed so far (FastPathStats).
 #[derive(Clone, Copy, Default)]
 struct Usage {
     unix_us: u64,
+    flow_marks: u64,
     totals: [i64; USAGE.len()],
 }
 
 const USAGE: [&str; 4] = ["ru_minflt", "ru_majflt", "ru_nvcsw", "ru_nivcsw"];
 
 impl Usage {
-    fn now() -> Self {
+    fn now(flow_marks: u64) -> Self {
         // SAFETY: all zeroes is a valid rusage, which the call writes.
         let (result, u) = unsafe {
             let mut usage: libc::rusage = std::mem::zeroed();
@@ -972,12 +974,14 @@ impl Usage {
         assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
         Self {
             unix_us: crate::status::unix_us(),
+            flow_marks,
             totals: [u.ru_minflt, u.ru_majflt, u.ru_nvcsw, u.ru_nivcsw],
         }
     }
 
     fn value(&self) -> serde_json::Value {
-        let mut value = serde_json::json!({"unix_us": self.unix_us});
+        let mut value = serde_json::json!({"unix_us": self.unix_us,
+                                           "flow_marks_installed": self.flow_marks});
         for (name, total) in USAGE.iter().zip(self.totals) {
             value[*name] = total.into();
         }
@@ -1161,9 +1165,10 @@ impl PollGap {
     }
 
     /// A service started at TSC `now`. A TSC behind the last (another CPU's,
-    /// unsynchronized) is a gap of 0.
+    /// unsynchronized) is a gap of 0. `flow_marks` tells the flow marks
+    /// installed so far, asked only for a record of the thread's usage.
     #[inline(always)]
-    fn record(&mut self, now: u64) {
+    fn record(&mut self, now: u64, flow_marks: impl FnOnce() -> u64) {
         if let Some(last) = self.last.replace(now) {
             let gap = now.saturating_sub(last);
             self.buckets[crate::residence::bucket(gap)] += 1;
@@ -1171,30 +1176,30 @@ impl PollGap {
             self.sum += gap;
             self.max_since_read = self.max_since_read.max(gap);
             if gap >= self.long.threshold {
-                self.record_long(gap);
+                self.record_long(gap, flow_marks);
             }
         } else {
-            self.serving();
+            self.serving(flow_marks);
         }
     }
 
     /// The owner's first service: the baseline of the long gaps' usage.
     #[cold]
     #[inline(never)]
-    fn serving(&mut self) {
-        self.long.baseline = Some(Usage::now());
+    fn serving(&mut self, flow_marks: impl FnOnce() -> u64) {
+        self.long.baseline = Some(Usage::now(flow_marks()));
     }
 
     /// A gap of LONG_GAP_US or more, `gap` cycles, ended now, counted in
     /// `count` already.
     #[cold]
     #[inline(never)]
-    fn record_long(&mut self, gap: u64) {
+    fn record_long(&mut self, gap: u64, flow_marks: impl FnOnce() -> u64) {
         if let Some(record) = self.long.first.get_mut(self.long.count as usize) {
             *record = LongGap {
                 cycles: gap,
                 services: self.count,
-                end: Usage::now(),
+                end: Usage::now(flow_marks()),
             };
         }
         self.long.count += 1;
@@ -1911,7 +1916,9 @@ impl Owner {
 
     /// `service`, started at TSC `now`.
     fn serve(&mut self, now: u64) -> (Option<DriveReport>, bool) {
-        self.poll_gap.record(now);
+        let net = &self.net;
+        self.poll_gap
+            .record(now, || net.fast_path_stats().flow_marks_installed);
         // The Readables of reads that left something to read, before an
         // arrival the drive receives joins them.
         if self.read_left {
@@ -3598,6 +3605,8 @@ mod tests {
         deadline: Option<u64>,
         deadline_asks: u64,
         poll_window: Option<ntcp_io::RxPollWindow>,
+        /// What fast_path_stats tells of the flow marks installed.
+        flow_marks: u64,
         /// What stack_counters tells.
         stack_counters: Counters,
         /// What tx_external tells (None: no DPDK queue, as loopback).
@@ -3634,6 +3643,12 @@ mod tests {
         }
         fn close_listener(&mut self, _: ListenerId) -> ntcp_native::Result<()> {
             unimplemented!()
+        }
+        fn fast_path_stats(&self) -> ntcp_native::FastPathStats {
+            ntcp_native::FastPathStats {
+                flow_marks_installed: self.drives.borrow().flow_marks,
+                ..Default::default()
+            }
         }
         fn try_read(&mut self, _: ConnId, _: &mut [u8]) -> ntcp_native::Result<ReadOutcome> {
             unimplemented!()
@@ -4161,12 +4176,12 @@ mod tests {
         let mut gaps = PollGap::new(3_000_000_000);
         let mut tsc = 1 << 40;
         // The first service has no gap.
-        gaps.record(tsc);
+        gaps.record(tsc, || 0);
         let baseline = gaps.long.baseline.unwrap().value();
         let mut serve = |gaps: &mut PollGap, gap: u64, times: u64| {
             for _ in 0..times {
                 tsc += gap;
-                gaps.record(tsc);
+                gaps.record(tsc, || 0);
             }
         };
         assert_eq!(
@@ -4219,7 +4234,7 @@ mod tests {
             (&2001.into(), &serde_json::Value::Null)
         );
         // A TSC behind the last is a gap of 0.
-        gaps.record(tsc - 10);
+        gaps.record(tsc - 10, || 0);
         let behind = gaps.take();
         assert_eq!(
             (&behind["buckets"]["0"], &behind["max_since_read"]),
@@ -4234,10 +4249,16 @@ mod tests {
         assert_eq!(gaps.take()["long"]["baseline"], serde_json::Value::Null);
         let before = crate::status::unix_us();
         let mut tsc = 1 << 40;
-        gaps.record(tsc);
+        // The flow marks, asked for the baseline and each record alone.
+        let marks = std::cell::Cell::new(6);
+        let installed = || {
+            marks.set(marks.get() + 1);
+            marks.get()
+        };
+        gaps.record(tsc, installed);
         let mut serve = |gaps: &mut PollGap, gap: u64| {
             tsc += gap;
-            gaps.record(tsc);
+            gaps.record(tsc, installed);
         };
         // Just below the threshold: not one. At it, after 3 services: one.
         serve(&mut gaps, 100);
@@ -4275,6 +4296,8 @@ mod tests {
         };
         assert_eq!(named("gap_us"), [1000, 1400]);
         assert_eq!(named("services"), [3, 5]);
+        assert_eq!(long["baseline"]["flow_marks_installed"], 7);
+        assert_eq!(named("flow_marks_installed"), [8, 9]);
         let ends = named("unix_us");
         let start = long["baseline"]["unix_us"].as_u64().unwrap();
         assert!(before <= start && start <= ends[0] && ends[0] <= ends[1] && ends[1] <= after);
@@ -4298,6 +4321,7 @@ mod tests {
         assert_eq!(kept.len(), 64);
         assert_eq!(kept[..2], first[..]);
         assert_eq!(kept[63]["gap_us"], 2000);
+        assert_eq!(marks.get(), 7 + 64);
     }
 
     #[test]
@@ -4305,10 +4329,10 @@ mod tests {
         let mut gaps = PollGap::new(3_000_000_000);
         // A copy before the first service moves no clock; it is counted.
         gaps.copied(40);
-        gaps.record(1_000);
+        gaps.record(1_000, || 0);
         // A copy of 300 cycles in a gap of 1000: a gap of 700.
         gaps.copied(300);
-        gaps.record(2_000);
+        gaps.record(2_000, || 0);
         let read = gaps.take();
         assert_eq!(
             (
@@ -4345,7 +4369,7 @@ mod tests {
         // Two copies in one gap of 1000: a gap of 870, the max the longer.
         gaps.copied(50);
         gaps.copied(80);
-        gaps.record(3_000);
+        gaps.record(3_000, || 0);
         let next = gaps.take();
         assert_eq!(
             (&next["count"], &next["sum"], &next["max_since_read"]),
@@ -4363,7 +4387,8 @@ mod tests {
 
     #[test]
     fn every_service_after_the_first_counts_a_poll_gap_and_each_answer_reads_its_max() {
-        let (mut owner, _drives) = busy(1, &[]);
+        let (mut owner, drives) = busy(1, &[]);
+        drives.borrow_mut().flow_marks = 5;
         let path = std::env::temp_dir().join(format!("ntcp-poll-gap-{}.json", std::process::id()));
         let (status, mut writer) = status::Status::unstarted(
             path.clone(),
@@ -4415,6 +4440,8 @@ mod tests {
             (&start["count"], &start["max_since_read"], &start["tsc_hz"]),
             (&0.into(), &serde_json::Value::Null, &tsc_hz().into())
         );
+        // The engine's own count at the first service.
+        assert_eq!(start["long"]["baseline"]["flow_marks_installed"], 5);
         // No copy before the first answer's own.
         assert_eq!(
             (

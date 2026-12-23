@@ -310,8 +310,9 @@
 //! its end's wall clock ("unix_us"), its length ("gap_us"), the "services"
 //! before the one that ended it and the owner thread's ru_minflt,
 //! ru_majflt, ru_nvcsw and ru_nivcsw at its end (getrusage RUSAGE_THREAD,
-//! totals since the thread began), and "baseline" the same clock and totals
-//! at the owner's first service, null before it.
+//! totals since the thread began) and "flow_marks_installed" then (as in
+//! "counters"' "fast_path"), and "baseline" the same clock and totals at the
+//! owner's first service, null before it.
 //!
 //! "socket_buffers" is how SO_SNDBUF and SO_RCVBUF are taken (owner.rs
 //! SocketBuffers): Linux's net.core.rmem_max and wmem_max, which a request
