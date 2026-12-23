@@ -54,9 +54,13 @@ struct kvout {
 #else
 // Other backends keep bd68defc's line numbers (see mtd.cc).
 #line 52
+    bool failed;  // a flush failed, perhaps after a part of buf: nothing may follow it
 #endif
 #if defined(MASSTREE_TRACE_FRAMES)
     uint64_t trace_tx; // bytes sent since the connection began: the TX stream offset
+    uint64_t* trace_ends; // TX stream offsets after the answers in buf: marked once they are sent
+    unsigned trace_nends;
+    unsigned trace_capacity; // allocated size of trace_ends
 #endif
 
     inline void append(char c);
@@ -80,6 +84,10 @@ void kvout_reset(kvout* kv);
 void free_kvout(kvout* kv);
 int kvwrite(kvout* kv, const void* buf, unsigned int n);
 int kvflush(kvout* kv);
+#if defined(MASSTREE_TRACE_FRAMES)
+// An answer ends at buf's end: the flush that sends its last byte tells the tracer.
+void kvout_response_end(kvout* kv);
+#endif
 
 inline void kvout::append(char c) {
     if (n == capacity)

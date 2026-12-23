@@ -85,6 +85,9 @@ void free_kvout(kvout* kv) {
     if (kv->buf)
         free(kv->buf);
     kv->buf = 0;
+#if defined(MASSTREE_TRACE_FRAMES)
+    free(kv->trace_ends);
+#endif
     free(kv);
 }
 
@@ -118,6 +121,11 @@ int kvflush(kvout* kv) {
 #line 109
     size_t sent = 0;
 
+    if (kv->failed) {
+        kv->n = 0;
+        return -1;
+    }
+
     while (kv->n > sent) {
 
 #ifdef SOCKET_MUX_ENABLED
@@ -133,7 +141,11 @@ int kvflush(kvout* kv) {
 #endif
             if (error == EWOULDBLOCK || error == EAGAIN) {
 #ifdef SOCKET_MUX_ENABLED
-                if (masstree_worker_stopping()) return -1;
+                if (masstree_worker_stopping()) {
+                    kv->failed = true;
+                    kv->n = 0;
+                    return -1;
+                }
                 mux_worker_yield();
 #else
                 usleep(1);
@@ -144,6 +156,8 @@ int kvflush(kvout* kv) {
             mux_worker_guard guard;
 #endif
             printf("write error! %d: %s\n", error, strerror(error));
+            kv->failed = true;
+            kv->n = 0;
             return -1;
         }
         sent += cc;
@@ -152,10 +166,26 @@ int kvflush(kvout* kv) {
 #endif
     }
     kv->n = 0;
+#if defined(MASSTREE_TRACE_FRAMES)
+    for (unsigned i = 0; i < kv->trace_nends; ++i)
+        mux_trace_response_end(kv->fd, kv->trace_ends[i]);
+    kv->trace_nends = 0;
+#endif
     return sent;
 #endif
 
 }
+
+#if defined(MASSTREE_TRACE_FRAMES)
+void kvout_response_end(kvout* kv) {
+    if (kv->trace_nends == kv->trace_capacity) {
+        kv->trace_capacity = kv->trace_capacity ? 2 * kv->trace_capacity : 64;
+        kv->trace_ends = (uint64_t*) realloc(kv->trace_ends, kv->trace_capacity * sizeof(uint64_t));
+        always_assert(kv->trace_ends);
+    }
+    kv->trace_ends[kv->trace_nends++] = kv->trace_tx + kv->n;
+}
+#endif
 
 // API
 void kvout::grow(unsigned want) {
