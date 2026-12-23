@@ -395,6 +395,61 @@ func TestYieldRunsReadyGoroutines(t *testing.T) {
 		t.Fatal("the ready goroutine did not run")
 	}
 }
+
+// A caller whose waits always find events, as one with a backlog does, still lets
+// the other goroutines run on its one P after maxUnyielded events: with a timeout
+// or without.
+func TestPollWithEventsRunsReadyGoroutines(t *testing.T) {
+	setup(t)
+	_, client, serverFD, _ := pair(t)
+	epfd := newPoller(0)
+	p, _ := getPoller(epfd)
+	if n := p.ctl(syscall.EPOLL_CTL_ADD, serverFD, syscall.EPOLLIN, 7); n != 0 {
+		t.Fatal(n)
+	}
+	// Never read, so that every wait reports it.
+	if n, e := client.ep.Write(bytes.NewReader([]byte("x")), tcpip.WriteOptions{}); n != 1 || e != nil {
+		t.Fatal(n, e)
+	}
+	if _, n := p.wait(1, 3000); n != 1 {
+		t.Fatal(n)
+	}
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	for _, timeout := range []int{0, 10} {
+		var ran atomic.Bool
+		go ran.Store(true)
+		// Two yields, as every 61st scheduling takes the caller itself first.
+		for i := 0; i < 2*(maxUnyielded+1); i++ {
+			if events, n := p.wait(1, timeout); n != 1 || events[0].data != 7 {
+				t.Fatal(events, n)
+			}
+		}
+		if !ran.Load() {
+			t.Fatalf("timeout %d: the ready goroutine did not run", timeout)
+		}
+	}
+}
+
+// A caller that answers many requests between two waits lets them run too.
+func TestSendsRunReadyGoroutines(t *testing.T) {
+	setup(t)
+	_, _, serverFD, _ := pair(t)
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var ran atomic.Bool
+	go ran.Store(true)
+	for i := 0; i < 2*(maxUnyielded+1); i++ {
+		if n := send(serverFD, [][]byte{[]byte("x")}, 0); n != 1 {
+			t.Fatal(n)
+		}
+	}
+	if !ran.Load() {
+		t.Fatal("the ready goroutine did not run")
+	}
+}
 func TestConcurrentPollCloseAndIO(t *testing.T) {
 	setup(t)
 	c, _, s, _ := pair(t)

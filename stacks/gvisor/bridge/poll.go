@@ -2,6 +2,7 @@ package main
 
 import (
 	"math"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -22,6 +23,28 @@ type pollEvent struct {
 	mask uint32
 	data uint64
 }
+
+// maxUnyielded is how many events waits report, and how many sends callers make,
+// before the netstack gets a turn. A callback's thread keeps its P between calls
+// (gvisor_yield), and under a backlog no wait blocks: the netstack would receive and
+// send nothing until sysmon takes the P, after 10 ms or more, and the receive ring
+// (1,024 frames) and the qdisc (qdiscQueueLen) overflow meanwhile. 512 still
+// overflowed both. Events alone don't bound a caller that answers every request it
+// has read on one event. A wait that finds fewer events at once doesn't yield: without
+// a backlog these are a few leftover requests, which would each wait for a round of
+// the netstack first.
+const maxUnyielded = 256
+
+// unyielded counts both since an owner last blocked in a wait or yielded here. Owners
+// share it: a P that any of them gives up runs the netstack.
+var unyielded struct{ events, sends atomic.Int32 }
+
+func yield() {
+	unyielded.events.Store(0)
+	unyielded.sends.Store(0)
+	runtime.Gosched()
+}
+
 type poller struct {
 	cloexec atomic.Bool
 	opMu    sync.Mutex // Never held by callbacks.
@@ -222,7 +245,7 @@ func (p *poller) wait(max, timeout int) ([]pollEvent, int) {
 		defer timer.Stop()
 		deadline = timer.C
 	}
-	for {
+	for waited := false; ; waited = true {
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
@@ -258,6 +281,14 @@ func (p *poller) wait(max, timeout int) ([]pollEvent, int) {
 			p.enqueue(r)
 		}
 		if len(out) != 0 {
+			n := int32(len(out))
+			if waited {
+				unyielded.events.Store(n)
+				unyielded.sends.Store(0)
+			} else if unyielded.events.Add(n) > maxUnyielded {
+				yield()
+				unyielded.events.Store(n)
+			}
 			return out, len(out)
 		}
 		if timeout == 0 {

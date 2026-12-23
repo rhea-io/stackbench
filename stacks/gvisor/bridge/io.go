@@ -102,11 +102,15 @@ func send(fd int, v [][]byte, flags int) int64 {
 	// anything (endpoint.go readFromPayloader) and keeps no reference to the
 	// reader, so it may read the caller's buffers: they outlive this call. A
 	// retry follows only a Write that accepted nothing, and starts anew.
-	return s.retry(waiter.WritableEvents, flags&syscall.MSG_DONTWAIT != 0, func() int64 {
+	sent := s.retry(waiter.WritableEvents, flags&syscall.MSG_DONTWAIT != 0, func() int64 {
 		n, err := s.ep.Write(&gatherReader{vectors: v, left: length}, tcpip.WriteOptions{})
 		if n > 0 {
 			return n
 		}
 		return int64(errno(err))
 	})
+	if unyielded.sends.Add(1) > maxUnyielded {
+		yield()
+	}
+	return sent
 }
