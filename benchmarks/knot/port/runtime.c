@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <netinet/tcp.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -174,7 +175,14 @@ static void accept_clients(struct kb_owner *owner)
 		client->remote = remote;
 		memcpy(&client->local, &service->address, sizeof(service->address));
 		client->deadline = owner->now + service->idle_ms;
-		if (mux_fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+		/* As the other applications, on every stack, though knotd doesn't:
+		 * several stacks have no Nagle, and with it answers wait for the
+		 * client's delayed ACK. A stack that refuses it stops the server; a
+		 * connection already reset (F-Stack tells here) fails its first read. */
+		int nodelay = 1;
+		if ((mux_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) < 0 &&
+		     mux_errno() != ECONNRESET) ||
+		    mux_fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
 			int error = mux_errno();
 			mux_close(fd);
 			kb_free(client);

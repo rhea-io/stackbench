@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -24,7 +25,7 @@ struct stack_worker {
 	void *argument;
 	unsigned index;
 	atomic_bool ready, exited;
-	bool listener, epoll, client, listener_added, client_added;
+	bool listener, epoll, client, listener_added, client_added, nodelay;
 	uint32_t interests;
 	uint64_t key;
 	unsigned received, sent, io_calls, connections, responses, aborted, admission_calls;
@@ -160,8 +161,14 @@ int mux_fcntl(int fd, int command, ...)
 }
 int mux_setsockopt(int fd, int level, int option, const void *value, socklen_t size)
 {
-	assert(current && fd == 10 && level == SOL_SOCKET && option == SO_REUSEPORT);
-	assert(size == sizeof(int) && *(const int *)value == 1);
+	assert(current && size == sizeof(int) && *(const int *)value == 1);
+	if (fd == 12) {
+		assert(current->client && level == IPPROTO_TCP && option == TCP_NODELAY);
+		current->nodelay = true;
+		if (fault == 16) { errno = ECONNRESET; return -1; } /* Reset before the accept. */
+		return failed(15) ? -1 : 0;
+	}
+	assert(fd == 10 && level == SOL_SOCKET && option == SO_REUSEPORT);
 	++current->reuseport_calls;
 	if (unsupported_reuseport) { errno = ENOPROTOOPT; return -1; }
 	return failed(2) ? -1 : 0;
@@ -229,6 +236,7 @@ int mux_accept(int fd, struct sockaddr *address, socklen_t *length)
 	}
 	if (peer) { peer->accepted_at = peer->now; }
 	current->client = true;
+	current->nodelay = false;
 	++current->connections;
 	current->received = current->sent = current->io_calls = 0;
 	memset(address, 0, *length); address->sa_family = AF_INET;
@@ -236,7 +244,7 @@ int mux_accept(int fd, struct sockaddr *address, socklen_t *length)
 }
 ssize_t mux_recv(int fd, void *buffer, size_t size, int flags)
 {
-	assert(current && fd == 12 && current->client && !flags && size > 0);
+	assert(current && fd == 12 && current->client && current->nodelay && !flags && size > 0);
 	if (failed(10)) { return -1; }
 	if (peer) {
 		++peer->recvs;
@@ -471,13 +479,13 @@ int main(int argc, char **argv)
 	serve_arguments = arguments;
 	peers();
 	arguments[4] = "2";
-	for (fault = 1; fault <= 14; ++fault) {
+	for (fault = 1; fault <= 16; ++fault) {
 		responses = closes = 0;
 		int result = kb_controller(7, arguments);
-		assert((fault == 10 || fault == 11 || fault >= 13) ? result == 0 : result != 0);
+		assert((fault == 10 || fault == 11 || fault == 13 || fault == 14 || fault == 16) ? result == 0 : result != 0);
 		assert(closes == 2);
 	}
 	assert(unlink(path) == 0);
-	puts("PASS real owner loop with overlapping fds, per-owner accepted statistics, single-owner unsupported reuseport, required multi-owner reuseport failure, bounded aborted accepts, subsequent clients, partial IO, one query per event with two reads, one send and no epoll_ctl, EPOLLOUT only for an answer that doesn't fit, deadlines of idle, trickling and unread clients by sweep, no yield, one clock read per round, buffer cleanup and 14 startup/runtime/allocation failures");
+	puts("PASS real owner loop with overlapping fds, per-owner accepted statistics, single-owner unsupported reuseport, required multi-owner reuseport failure, bounded aborted accepts, subsequent clients, partial IO, one query per event with two reads, one send and no epoll_ctl, EPOLLOUT only for an answer that doesn't fit, deadlines of idle, trickling and unread clients by sweep, no yield, one clock read per round, buffer cleanup, TCP_NODELAY before the first read and 16 startup/runtime/allocation failures");
 	return 0;
 }

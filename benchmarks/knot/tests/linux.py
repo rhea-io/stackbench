@@ -153,6 +153,16 @@ def run_case(tmp, config, workers):
                 answer(sock, 1)
                 sock.sendall(wire[3][cut:])
                 answer(sock, 3)
+        # Two answers in a row don't wait for the client's delayed ACK, 40 ms or more (TCP_NODELAY).
+        with connect(port) as sock:
+            rounds = []
+            for _ in range(15):
+                start = time.monotonic()
+                sock.sendall(frame(query(ident=1)) + frame(query(ident=2)))
+                answer(sock, 1)
+                answer(sock, 2)
+                rounds.append(time.monotonic() - start)
+            require(sorted(rounds)[7] < 0.03, f"answers held back: {rounds}")
         # Many queries and the client's FIN in one go: all answered, then closed.
         with connect(port) as sock:
             sock.sendall(b"".join(frame(query(ident=i)) for i in range(200)))
