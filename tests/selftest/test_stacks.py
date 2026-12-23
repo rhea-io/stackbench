@@ -1704,20 +1704,20 @@ class StatusFileTest(unittest.TestCase):
         reasons = native.NTCP_DROP_REASONS
         self.assertEqual(reasons[reasons.index("IP_NOPROTO"):reasons.index("IP_NOPROTO") + 3],
                          ("IP_NOPROTO", "IPV6DISABLED", "IPV6_BAD_EXTHDR"))
-        self.assertEqual(len(reasons), 69)
+        self.assertEqual(len(reasons), 70)
         status = ntcp_status(finished(discarded=2, drops=drops(IPV6DISABLED=2)))
         self.assertEqual(native.drop_counts(status, TOKEN)["summed"],
                          dict(reasons=dict(IPV6DISABLED=2), total=2, events_lost=0))
         # a shim before ntcp 6579535, without it, is refused
         old = {reason: count for reason, count in drops().items() if reason != "IPV6DISABLED"}
         with self.assertRaisesRegex(stacks.StackError,
-                                    r"drops does not name ntcp's 69 drop reasons, each a count \(\['IPV6DISABLED'\]\)"):
+                                    r"drops does not name ntcp's 70 drop reasons, each a count \(\['IPV6DISABLED'\]\)"):
             native.drop_counts(ntcp_status(finished(discarded=0, drops=old)), TOKEN)
 
     def test_ntcp_239fc292_reasons_follow_icmp_invalid_and_tcp_ofomerge(self):
         # ntcp bf37551 and n0bw stage 1, in DropReason::ALL order
         reasons = native.NTCP_DROP_REASONS
-        self.assertEqual(len(reasons), 69)
+        self.assertEqual(len(reasons), 70)
         self.assertEqual(reasons[reasons.index("ICMP_INVALID"):reasons.index("ICMP_INVALID") + 3],
                          ("ICMP_INVALID", "IPV6_NDISC_IGNORED", "ICMP_SOURCE_QUENCH"))
         self.assertEqual(reasons[reasons.index("TCP_OFOMERGE"):reasons.index("TCP_OFOMERGE") + 4],
@@ -1734,16 +1734,16 @@ class StatusFileTest(unittest.TestCase):
         new = ("IPV6_NDISC_IGNORED", "PROTO_MEM", "TCP_OFO_QUEUE_PRUNE")
         old = {reason: count for reason, count in drops().items() if reason not in new}
         with self.assertRaisesRegex(stacks.StackError,
-                                    r"drops does not name ntcp's 69 drop reasons, each a count "
+                                    r"drops does not name ntcp's 70 drop reasons, each a count "
                                     r"\(\['IPV6_NDISC_IGNORED', 'PROTO_MEM', 'TCP_OFO_QUEUE_PRUNE'\]\)"):
             native.drop_counts(ntcp_status(finished(discarded=0, drops=old)), TOKEN)
 
     def test_ntcp_f51c6a52_reasons_follow_invalid_metadata(self):
-        # ntcp f51c6a52, in DropReason::ALL order: 69 reasons
+        # ntcp f51c6a52, in DropReason::ALL order
         reasons = native.NTCP_DROP_REASONS
-        self.assertEqual(len(reasons), 69)
-        self.assertEqual(reasons[reasons.index("INVALID_METADATA"):reasons.index("INVALID_METADATA") + 4],
-                         ("INVALID_METADATA", "FAST_PATH_SYNC_PENDING", "FAST_PATH_RX_REWIND", "IP_OUTNOROUTES"))
+        self.assertEqual(len(reasons), 70)
+        self.assertEqual(reasons[reasons.index("INVALID_METADATA"):reasons.index("INVALID_METADATA") + 3],
+                         ("INVALID_METADATA", "FAST_PATH_SYNC_PENDING", "FAST_PATH_RX_REWIND"))
         status = ntcp_status(finished(discarded=3, drops=drops(FAST_PATH_SYNC_PENDING=2, FAST_PATH_RX_REWIND=1)))
         self.assertEqual(native.drop_counts(status, TOKEN)["summed"],
                          dict(reasons=dict(FAST_PATH_SYNC_PENDING=2, FAST_PATH_RX_REWIND=1), total=3, events_lost=0))
@@ -1751,8 +1751,24 @@ class StatusFileTest(unittest.TestCase):
         new = ("FAST_PATH_SYNC_PENDING", "FAST_PATH_RX_REWIND")
         old = {reason: count for reason, count in drops().items() if reason not in new}
         with self.assertRaisesRegex(stacks.StackError,
-                                    r"drops does not name ntcp's 69 drop reasons, each a count "
+                                    r"drops does not name ntcp's 70 drop reasons, each a count "
                                     r"\(\['FAST_PATH_RX_REWIND', 'FAST_PATH_SYNC_PENDING'\]\)"):
+            native.drop_counts(ntcp_status(finished(discarded=0, drops=old)), TOKEN)
+
+    def test_ntcp_76a6f567_reason_follows_fast_path_rx_rewind(self):
+        # ntcp 76a6f567, in DropReason::ALL order: 70 reasons
+        reasons = native.NTCP_DROP_REASONS
+        self.assertEqual(len(reasons), 70)
+        self.assertEqual(reasons[reasons.index("FAST_PATH_RX_REWIND"):reasons.index("FAST_PATH_RX_REWIND") + 3],
+                         ("FAST_PATH_RX_REWIND", "FAST_PATH_FLIGHT_MISMATCH", "IP_OUTNOROUTES"))
+        status = ntcp_status(finished(discarded=1, drops=drops(FAST_PATH_FLIGHT_MISMATCH=1)))
+        self.assertEqual(native.drop_counts(status, TOKEN)["summed"],
+                         dict(reasons=dict(FAST_PATH_FLIGHT_MISMATCH=1), total=1, events_lost=0))
+        # a shim before ntcp 76a6f567, without it, is refused: the set is exact
+        old = {reason: count for reason, count in drops().items() if reason != "FAST_PATH_FLIGHT_MISMATCH"}
+        with self.assertRaisesRegex(stacks.StackError,
+                                    r"drops does not name ntcp's 70 drop reasons, each a count "
+                                    r"\(\['FAST_PATH_FLIGHT_MISMATCH'\]\)"):
             native.drop_counts(ntcp_status(finished(discarded=0, drops=old)), TOKEN)
 
     def test_the_growth_of_discards_by_reason_is_only_recorded(self):
