@@ -64,7 +64,8 @@ class App:
 
     def command(self, variant, given, owners, native_args, cores):
         """The argument vector of the variant <variant> for the input <given> with <owners> owners, each bound to its
-        CPU of <cores> unless that is empty; the stack's <native_args> passed on. Its files go under given["dir"]."""
+        CPU of <cores> unless that is empty; the stack's <native_args> passed on. Its files go under given["dir"]; what it
+        reads of the store is given["data"] (default.nix)."""
         raise NotImplementedError
 
     def ready(self, stack):

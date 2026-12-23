@@ -11,7 +11,7 @@ from unittest import mock
 
 import selftest.support as support
 
-for path in (support.TESTS / "launch", *(support.TESTS / "benchmarks" / app for app in ("masstree", "memcached", "h2o"))):
+for path in (support.TESTS / "launch", *(support.TESTS / "benchmarks" / app for app in ("masstree", "memcached", "h2o", "knot"))):
     if str(path) not in sys.path:
         sys.path.append(str(path))
 
