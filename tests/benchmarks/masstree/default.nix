@@ -1,7 +1,7 @@
 # The Masstree plugin's derivations: the guest root (the guest module and its client, each
 # variant's identity as evaluated for the build-identity checks, and bin/masstree-test-python, the
 # client's interpreter), the plugin's own sandbox test: whole cases of the real stock binary and
-# Linux variant on loopback, and the measure-mode load roots: xylem (bin/xylem) and linuxptp (bin/hwstamp_ctl).
+# Linux variant on loopback, and the variant under pipelined requests, and the measure-mode load roots: xylem (bin/xylem) and linuxptp (bin/hwstamp_ctl).
 { pkgs, benchmarks, benchmarks-trace ? { }, xylem }:
 let
   inherit (pkgs) lib;
@@ -54,7 +54,7 @@ let
     cp -r ${src} work
     chmod -R u+w work
     cd work/benchmarks/masstree
-    PYTHONPATH=$PWD/../.. ${pkgs.python3}/bin/python3 -B -m unittest -v test_loopback
+    PYTHONPATH=$PWD/../.. ${pkgs.python3}/bin/python3 -B -m unittest -v test_loopback test_pipeline
     touch $out
   '';
 in
