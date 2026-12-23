@@ -25,6 +25,9 @@ from evalsync.proto.sync_pb2 import ServiceState
 
 program = None
 fixtures = None
+IDLE = 0.7  # --idle-ms
+# The server sweeps deadlines every 2 s (KB_SWEEP_MS); the rest is for a busy host.
+CLOSE = IDLE + 2 + 3
 
 
 def require(value, message):
@@ -64,8 +67,8 @@ def answer(sock, ident=1234, expected="192.0.2.80", rcode=0, aa=True):
     return message
 
 
-def closed(sock):
-    sock.settimeout(3)
+def closed(sock, seconds=3):
+    sock.settimeout(seconds)
     try:
         require(sock.recv(1) == b"", "connection unexpectedly remained open")
     except ConnectionResetError:
@@ -107,7 +110,7 @@ def run_case(tmp, config, workers):
     env.update(EVALSYNC_EXPERIMENT_ID=experiment, EVALSYNC_CLIENT_ID="knot")
     log = (tmp / f"linux-{workers}.log").open("w+")
     proc = subprocess.Popen([program, "--config", str(config), "--port", str(port),
-                             "--workers", str(workers), "--idle-ms", "700",
+                             "--workers", str(workers), "--idle-ms", str(int(IDLE * 1000)),
                              "--max-clients", "16"], env=env, stdout=log, stderr=subprocess.STDOUT)
     try:
         manager.wait_for_all_measuring(timeout=10)
@@ -134,6 +137,29 @@ def run_case(tmp, config, workers):
                 sock.sendall(bytes([byte]))
                 time.sleep(0.001)
             answer(sock, 93)
+        # Length and body apart, then two queries in one segment and a third cut anywhere.
+        with connect(port) as sock:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            wire = [frame(query(ident=ident)) for ident in range(4)]
+            sock.sendall(wire[0][:2])
+            time.sleep(0.05)
+            sock.sendall(wire[0][2:])
+            answer(sock, 0)
+            sock.sendall(wire[1] + wire[2])
+            answer(sock, 1)
+            answer(sock, 2)
+            for cut in range(1, len(wire[3])):
+                sock.sendall(wire[1] + wire[3][:cut])
+                answer(sock, 1)
+                sock.sendall(wire[3][cut:])
+                answer(sock, 3)
+        # Many queries and the client's FIN in one go: all answered, then closed.
+        with connect(port) as sock:
+            sock.sendall(b"".join(frame(query(ident=i)) for i in range(200)))
+            sock.shutdown(socket.SHUT_WR)
+            for ident in range(200):
+                answer(sock, ident)
+            closed(sock)
         def exchange(ident):
             with connect(port) as sock:
                 sock.sendall(frame(query(ident=ident)))
@@ -145,7 +171,22 @@ def run_case(tmp, config, workers):
             slow.sendall(b"\x00\x40\x01")
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                 list(pool.map(exchange, range(200, 216)))
-            closed(slow)
+            closed(slow, CLOSE)
+        # Nor do its bytes extend its time: it is closed while it still trickles.
+        with connect(port) as slow:
+            slow.settimeout(0.1)
+            slow.sendall(b"\x01\x00")
+            start, data = time.monotonic(), None
+            while data is None:
+                require(time.monotonic() - start < CLOSE, "trickling client held its connection")
+                try:
+                    slow.sendall(b"x")
+                    data = slow.recv(1)
+                except TimeoutError:
+                    pass
+                except (ConnectionResetError, BrokenPipeError):
+                    data = b""
+            require(data == b"" and time.monotonic() - start >= IDLE * 0.9, "trickling client closed early")
         # Genuine upstream negative, CNAME, wildcard, second-zone and EDNS paths.
         with connect(port) as sock:
             cases = [("absent.example.test.", "A", None, 3),
@@ -206,8 +247,17 @@ def run_case(tmp, config, workers):
                 sock.sendall(data)
                 sock.shutdown(socket.SHUT_WR)
                 closed(sock)
+        with connect(port) as sock:  # Idle expiry, with an absolute finite deadline.
+            start = time.monotonic()
+            closed(sock, CLOSE)
+            require(time.monotonic() - start >= IDLE * 0.9, "idle client closed early")
+        # An active client outlives the sweeps.
         with connect(port) as sock:
-            closed(sock)  # Idle expiry, with an absolute finite deadline.
+            start = time.monotonic()
+            while time.monotonic() - start < IDLE + 2.5:
+                sock.sendall(frame(query(ident=7)))
+                answer(sock, 7)
+                time.sleep(IDLE / 4)
         # Fill beyond the aggregate per-owner limit. All retained connections expire.
         sockets = [connect(port) for _ in range(16 * workers + 8)]
         try:
@@ -222,7 +272,7 @@ def run_case(tmp, config, workers):
                     pending.remove(sock)
             require(len(rejected) >= 8, "connection cap did not reject excess clients before idle expiry")
             for sock in pending:
-                closed(sock)
+                closed(sock, CLOSE)
         finally:
             for sock in sockets:
                 sock.close()
@@ -231,12 +281,21 @@ def run_case(tmp, config, workers):
         with connect(port) as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             sock.sendall(frame(query()))
+        # Answers far beyond the socket buffers, taken slowly: whole and in order.
+        with socket.socket() as reader:
+            reader.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            reader.settimeout(3)
+            reader.connect(("127.0.0.1", port))
+            reader.sendall(b"".join(frame(query("bulk.example.test.", "TXT", ident)) for ident in range(100)))
+            for ident in range(100):
+                if ident % 10 == 0:
+                    time.sleep(0.02)
+                require(len(answer(reader, ident, None).answer[0]) == 192, "bulk answer cut")
         with connect(port) as stalled:
             stalled.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
             stalled.sendall(frame(query("bulk.example.test.", "TXT")) * 128)
             exchange(778)
-            time.sleep(0.8)  # The absolute output deadline expires despite backpressure.
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + CLOSE  # The output deadline expires despite backpressure.
             while server_tcp_handles(proc.pid, port) > workers and time.monotonic() < deadline:
                 time.sleep(0.01)
             require(server_tcp_handles(proc.pid, port) == workers,

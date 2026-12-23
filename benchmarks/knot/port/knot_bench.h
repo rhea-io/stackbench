@@ -35,11 +35,16 @@ struct kb_io {
 	ssize_t (*send)(void *, int, const void *, size_t);
 	int (*error)(void *);
 };
-/* One bounded syscall per step: -1 close, 0 incomplete, 1 frame complete. */
-int kb_receive(struct kb_connection *, const struct kb_io *);
+/* Every step: -1 close, 0 incomplete, 1 complete. */
+/* Read one query, its length and then its body, as far as they are there. The
+ * body is in input, if set, else in the worker's scratch (KB_WIRE_MAX bytes):
+ * only a body that comes in parts gets a buffer of its own. */
+int kb_receive(struct kb_connection *, const struct kb_io *, uint8_t *scratch);
+/* Drop the consumed query and send the answer of <size> bytes at frame + 2 with
+ * its length in front in one call; the connection keeps what doesn't fit. */
+int kb_respond(struct kb_connection *, const struct kb_io *, uint8_t *frame, size_t size);
+/* Send more of the answer the connection kept. */
 int kb_transmit(struct kb_connection *, const struct kb_io *);
-/* Copy only the completed wire answer; drop the consumed input on every path. */
-int kb_response(struct kb_connection *, const uint8_t *, size_t);
 /* Release any pending buffers, for reuse or final connection cleanup. */
 void kb_next_query(struct kb_connection *);
 int kb_controller(int argc, char **argv);

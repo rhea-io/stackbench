@@ -68,7 +68,7 @@ if(BACKEND STREQUAL "linux")
   foreach(symbol mux_socket mux_close mux_fcntl mux_setsockopt mux_bind mux_listen mux_listen_postprocess
       mux_epoll_create1 mux_epoll_ctl mux_accept mux_recv mux_send mux_epoll_wait
       stack_worker_capabilities stack_worker_yield stack_worker_ready stack_worker_listen_epoll
-      stack_workers_start stack_workers_join stack_controller_run)
+      stack_workers_start stack_workers_join stack_controller_run clock_gettime)
     target_compile_definitions(owner-contract PRIVATE "${symbol}=kb_fake_${symbol}")
   endforeach()
   foreach(symbol kb_malloc kb_free)

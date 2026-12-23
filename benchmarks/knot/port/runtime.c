@@ -24,6 +24,11 @@
 #define KB_MAX_WORKERS 4
 /* How often the controller rewrites the owners' statistics (KNOT_MUX_STATS). */
 #define KB_STATS_PERIOD_MS 500
+/* How often an owner looks for connections past their deadline, Knot's
+ * TCP_SWEEP_INTERVAL: one is closed up to this much later. */
+#define KB_SWEEP_MS 2000
+/* Events of one round: Knot's first fdset size (FDSET_RESIZE_STEP). */
+#define KB_EVENTS 256
 
 struct kb_service;
 /* One owner's argument and counts: written by that owner only (relaxed), read
@@ -46,7 +51,10 @@ struct kb_owner {
 	_Atomic uint64_t *accepted;
 	struct kb_query *query;
 	struct kb_connection **clients;
-	uint8_t *answer;
+	/* A query's body, and an answer behind its length. */
+	uint8_t *input, *output;
+	/* The time the round's events were there: one clock read per round. */
+	uint64_t now;
 	int listener, epoll;
 	bool listener_added;
 };
@@ -162,7 +170,7 @@ static void accept_clients(struct kb_owner *owner)
 		client->fd = fd;
 		client->remote = remote;
 		memcpy(&client->local, &service->address, sizeof(service->address));
-		client->deadline = now_ms() + service->idle_ms;
+		client->deadline = owner->now + service->idle_ms;
 		if (mux_fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
 			int error = mux_errno();
 			mux_close(fd);
@@ -181,6 +189,8 @@ static void accept_clients(struct kb_owner *owner)
 		}
 	}
 }
+/* One query per connection and event, as Knot: every backend's epoll is level
+ * triggered and reports a query left in the buffer again in the next round. */
 static void serve(struct kb_owner *owner, unsigned slot, uint32_t events)
 {
 	struct kb_connection *client = owner->clients[slot];
@@ -192,28 +202,26 @@ static void serve(struct kb_owner *owner, unsigned slot, uint32_t events)
 	}
 	/* A frame or send gets a fixed deadline, not extended by trickle bytes. */
 	int result;
-	if (client->output_size) {
+	if (client->output) {
 		result = kb_transmit(client, &io);
 		if (result == 1) {
 			kb_next_query(client);
-			client->deadline = now_ms() + owner->service->idle_ms;
+			client->deadline = owner->now + owner->service->idle_ms;
 			if (interest(owner, slot, EPOLLIN, EPOLL_CTL_MOD) < 0) {
 				fail(owner, mux_errno());
 			}
 		}
 	} else {
-		result = kb_receive(client, &io);
+		result = kb_receive(client, &io, owner->input);
 		if (result == 1) {
 			size_t size = kb_answer(owner->service->engine, owner->query,
-			                       client->input, client->body_size, owner->answer,
-			                       &client->remote, &client->local);
-			if (kb_response(client, owner->answer, size) < 0) {
-				result = -1;
-			} else {
-				client->deadline = now_ms() + owner->service->idle_ms;
-				if (interest(owner, slot, EPOLLOUT, EPOLL_CTL_MOD) < 0) {
-					fail(owner, mux_errno());
-				}
+			                       client->input ? client->input : owner->input, client->body_size,
+			                       owner->output + 2, &client->remote, &client->local);
+			result = kb_respond(client, &io, owner->output, size);
+			client->deadline = owner->now + owner->service->idle_ms;
+			/* The rest of the answer waits for room. */
+			if (result == 0 && interest(owner, slot, EPOLLOUT, EPOLL_CTL_MOD) < 0) {
+				fail(owner, mux_errno());
 			}
 		}
 	}
@@ -227,8 +235,9 @@ static void run_owner(struct mux_worker *worker, void *argument)
 	struct kb_owner owner = { .service = service, .accepted = &self->accepted, .listener = -1, .epoll = -1 };
 	owner.query = kb_query_new((mux_worker_capabilities() & MUX_WORKER_NATIVE_TLS) != 0);
 	owner.clients = kb_calloc(service->limit, sizeof(*owner.clients));
-	owner.answer = kb_malloc(KB_WIRE_MAX);
-	if (owner.query == NULL || owner.clients == NULL || owner.answer == NULL) {
+	owner.input = kb_malloc(KB_WIRE_MAX);
+	owner.output = kb_malloc(KB_WIRE_MAX + 2);
+	if (owner.query == NULL || owner.clients == NULL || owner.input == NULL || owner.output == NULL) {
 		fail(&owner, ENOMEM); goto cleanup;
 	}
 	owner.listener = mux_socket(AF_INET, SOCK_STREAM, 0);
@@ -256,24 +265,31 @@ static void run_owner(struct mux_worker *worker, void *argument)
 	if (ret != 0) { fail(&owner, ret < 0 ? -ret : ret); goto cleanup; }
 	if (atomic_load(&service->stop)) { goto cleanup; }
 	mux_worker_ready(worker);
+	/* Stacks that advance only while polled never wait. The others wait in
+	 * mux_epoll_wait, which also lets Caladan's and Seastar's runtimes run:
+	 * no yield of our own, which on some stacks is a sleep of 55 us. */
+	const int timeout = mux_worker_capabilities() & MUX_WORKER_BUSY_POLL ? 0 : 10;
+	uint64_t sweep = now_ms() + KB_SWEEP_MS;
 	while (!atomic_load(&service->stop)) {
-		struct epoll_event events[64];
-		int count = mux_epoll_wait(owner.epoll, events, 64, 10);
+		struct epoll_event events[KB_EVENTS];
+		int count = mux_epoll_wait(owner.epoll, events, KB_EVENTS, timeout);
 		if (count < 0) {
 			int error = mux_errno();
 			if (!retry(error)) { fail(&owner, error); }
 			continue;
 		}
+		owner.now = now_ms();
 		for (int i = 0; i < count && !atomic_load(&service->stop); ++i) {
 			uint64_t key = events[i].data.u64;
 			if (key == 0) { accept_clients(&owner); }
 			else if (key <= service->limit) { serve(&owner, key - 1, events[i].events); }
 		}
-		uint64_t now = now_ms();
-		for (unsigned i = 0; i < service->limit; ++i) {
-			if (owner.clients[i] && now >= owner.clients[i]->deadline) { close_client(&owner, i); }
+		if (owner.now >= sweep) {
+			for (unsigned i = 0; i < service->limit; ++i) {
+				if (owner.clients[i] && owner.now >= owner.clients[i]->deadline) { close_client(&owner, i); }
+			}
+			sweep = owner.now + KB_SWEEP_MS;
 		}
-		mux_worker_yield();
 	}
 cleanup:
 	if (owner.clients) {
@@ -287,7 +303,8 @@ cleanup:
 	}
 	if (owner.epoll >= 0 && mux_close(owner.epoll) < 0) { fail(&owner, mux_errno()); }
 	kb_query_free(owner.query);
-	kb_free(owner.answer);
+	kb_free(owner.input);
+	kb_free(owner.output);
 	kb_free(owner.clients);
 }
 
