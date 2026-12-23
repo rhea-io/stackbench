@@ -65,7 +65,7 @@ class LoopbackTest(unittest.TestCase):
         self.assertTrue(record["passed"], json.dumps(record, indent=2)[-4000:])
         client = json.loads((out / "case/client.json").read_text())
         self.assertTrue(client["passed"])
-        self.assertEqual(client["protocol_valid_replies"], 177)
+        self.assertEqual(client["protocol_valid_replies"], 308)
         self.assertEqual((client["churn_completed_valid_replies"], client["churn_errors"]), (0, 0))
         server = json.loads((out / "case/server.json").read_text())
         self.assertEqual(server["owners"]["requested"], owners)

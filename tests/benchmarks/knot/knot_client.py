@@ -5,7 +5,7 @@ the plugin's interpreter (dnspython parses and checks every reply).
                    [--churn K --churn-seconds S [--churn-only]] [--knotd-idle-timeout SECONDS]
 
 Moved from benchmarks/knot/tests/mlx5_client.py (and the helpers it took from
-benchmarks/knot/tests/linux.py) with today's workload: 177 protocol-valid
+benchmarks/knot/tests/linux.py) with today's workload: 308 protocol-valid
 replies, the capacity probe and, with --churn, K short-lived connections; with
 --churn-only those connections alone (the guest runs the churn apart, so that it can
 take the server's counters right before and after it).
@@ -17,7 +17,7 @@ where knot-bench's differ: an UPDATE (its zone section A, not SOA), a NOTIFY, an
 AXFR, an IXFR or a query under an unknown TSIG key gets one reply without records,
 its rcode KNOTD_REFUSALS's, on a connection knotd keeps open (knot-bench closes
 it); a silent connection is closed within knot_zones.knotd_close_seconds() (its
-idle sweep), not 3 s; and the capacity probe is knotd's throttling
+idle sweep), not EXPIRY_SECONDS; and the capacity probe is knotd's throttling
 (knot_peer.throttle_phase), not knot-bench's rejection.
 """
 import argparse
@@ -36,8 +36,8 @@ import dns.rcode
 import dns.rdatatype
 import dns.tsigkeyring
 
-from knot_peer import capacity_phase, connect_peer, require, throttle_phase
-from knot_zones import knotd_close_seconds
+from knot_peer import EXPIRY_SECONDS, capacity_phase, connect_peer, require, throttle_phase
+from knot_zones import BULK_RECORDS, knotd_close_seconds
 
 CHURN_BATCH = 256
 CHURN_THREADS = 8
@@ -102,6 +102,23 @@ def refused(sock, message, name):
     require(answers == authority == 0, f"{name}: refusal with records")
 
 
+def trickle(sock, seconds):
+    """Send a byte of an unfinished query every 100 ms: the server must close the connection within `seconds`."""
+    sock.sendall(b"\x01\x00")
+    sock.settimeout(0.1)
+    end = time.monotonic() + seconds
+    while True:
+        require(time.monotonic() < end, "a trickling client held its connection")
+        try:
+            sock.sendall(b"x")
+            require(sock.recv(1) == b"", "a reply to an unfinished query")
+            return
+        except TimeoutError:
+            continue
+        except (ConnectionResetError, BrokenPipeError):
+            return
+
+
 def protocol(connect, exchange, workers, capacity_probe, knotd=None):
     """The protocol phase over connections from `connect`: the protocol-valid replies, the refusals and the
     capacity probe (`capacity_probe()`). `knotd`: knotd's tcp-idle-timeout where the server is knotd (the
@@ -124,13 +141,35 @@ def protocol(connect, exchange, workers, capacity_probe, knotd=None):
             time.sleep(0.001)
         answer(sock, 81)
         valid += 1
+    # Length and body apart, then two queries in one segment.
+    with connect() as sock:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        wire = frame(query(ident=82))
+        sock.sendall(wire[:2])
+        time.sleep(0.05)
+        sock.sendall(wire[2:])
+        answer(sock, 82)
+        sock.sendall(frame(query(ident=83)) + frame(query(ident=84)))
+        answer(sock, 83)
+        answer(sock, 84)
+        valid += 3
+    # Answers of 40 KB each, beyond the buffers of both ends while nobody reads: whole and in order.
+    with connect() as sock:
+        sock.sendall(b"".join(frame(query("bulk.example.test.", "TXT", ident)) for ident in range(128)))
+        time.sleep(0.3)
+        for ident in range(128):
+            records = [rr for rrset in answer(sock, ident, None).answer for rr in rrset]
+            require(len(records) == BULK_RECORDS, f"bulk answer with {len(records)} records")
+            valid += 1
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         valid += sum(pool.map(exchange, range(100, 164)))
     with connect() as slow:
         slow.sendall(b"\x00\x40\x01")
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             valid += sum(pool.map(exchange, range(200, 216)))
-        closed(slow)
+        closed(slow, EXPIRY_SECONDS)
+    with connect() as slow:
+        trickle(slow, EXPIRY_SECONDS)
     with connect() as sock:
         cases = [("absent.example.test.", "A", None, 3),
                  ("www.example.test.", "AAAA", None, 0),
@@ -195,7 +234,7 @@ def protocol(connect, exchange, workers, capacity_probe, knotd=None):
             sock.shutdown(socket.SHUT_WR)
             closed(sock)
     with connect() as sock:
-        closed(sock, knotd_close_seconds(knotd) if knotd else 3)
+        closed(sock, knotd_close_seconds(knotd) if knotd else EXPIRY_SECONDS)
     capacity = capacity_probe()
     valid += exchange(899)
     with connect() as sock:
