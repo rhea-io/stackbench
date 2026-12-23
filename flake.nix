@@ -97,6 +97,22 @@
             (libs.selectStdenv args);
         };
 
+        # pkgs for the libs of a debugInfo set. clang's -g changes code (19.1.7: ten functions of
+        # Knot's Seastar), -gline-tables-only doesn't: without variables, with every line and
+        # inlined call (whose function's name lacks its namespace and parameters). It replaces the
+        # -g that deps/libs/native gives each compiler wrapper.
+        clangLineTables = pkgs // {
+          overrideCC = stdenv: cc: pkgs.overrideCC stdenv (
+            if !cc.isClang then cc
+            else
+              cc.override (old: {
+                nixSupport = (old.nixSupport or { }) // {
+                  cc-cflags = map (flag: if flag == "-g" then "-gline-tables-only" else flag) (old.nixSupport.cc-cflags or [ ]);
+                };
+              })
+          );
+        };
+
         demikernelOf = libs: import ./stacks/demikernel { inherit pkgs libs; };
         # demikernel of a debugInfo set. Its rustc (1.70 nightly) predates
         # debuginfo=line-tables-only (1.71), so the debug build takes debuginfo=1 (line
@@ -152,7 +168,7 @@
         # debugInfo twin (null in the twin itself).
         stacksFor = machine: debugInfo:
           let
-            libsOf = import ./deps/libs { inherit pkgs machine debugInfo; };
+            libsOf = import ./deps/libs { inherit machine debugInfo; pkgs = if debugInfo then clangLineTables else pkgs; };
             libs = if debugInfo then ipsecMbLineTables libsOf else libsOf;
             ntcpOf = import ./stacks/ntcp { inherit pkgs libs ntcp; };
           in
@@ -232,12 +248,12 @@
             # Each of them of the twin set (stacksFor's symbols): every layer of the server (the
             # application, socket-mux or libevent-mux, stack-executor, the stack's library and
             # daemons, DPDK with its mlx5 PMD, masstree's jemalloc, SPDK, Knot's core, Rust and Go
-            # code) built as this tree's, plus debug info (C/C++: the compiler wrapper's -g; Rust:
-            # RUSTFLAGS -C debuginfo=line-tables-only; Go: its DWARF kept), unstripped, for perf's
-            # symbol, srcline and inline views. The code is this tree's: no optimisation level,
-            # frame pointers, sibling-call or profiling switch differs (call stacks come from LBR,
-            # perf record --call-graph lbr, so no frame pointers are needed). The twin is a separate
-            # libs, so this tree's sources and derivations do not change.
+            # code) built as this tree's, plus debug info (C/C++: the compiler wrapper's -g, or
+            # clangLineTables; Rust: RUSTFLAGS -C debuginfo=line-tables-only; Go: its DWARF kept),
+            # unstripped, for perf's symbol, srcline and inline views. The code is this tree's: no
+            # optimisation level, frame pointers, sibling-call or profiling switch differs (call
+            # stacks come from LBR, perf record --call-graph lbr, so no frame pointers are needed).
+            # The twin is a separate libs, so this tree's sources and derivations do not change.
             # PCs of a record on the measured build resolve through it only if the code is the
             # same bytes: tests.text-identity (textIdentity) compares them. -march=native: both
             # sides must be built on the same host.
@@ -257,7 +273,7 @@
               }))))
               tablePrograms;
             # The twin with the sources its line tables name, in a directory for each component: each
-            # package (application, framework, stack, library) that the set's compiler (-g) built.
+            # package (application, framework, stack, library) that the set's compiler (-g...) built.
             #   /build/<X>/a.c is share/rhea/sources/<component>/<X>/a.c
             #   any other name is share/rhea/sources/<component>/<the name without a leading />:
             #   /rustc/<hash>/library/..., Go's <module>@<version>/... and bufio/bufio.go, and
@@ -322,7 +338,7 @@
                     (builtins.filter lib.isDerivation (lib.concatMap (name: lib.toList (item.package.${name} or [ ]))
                       [ "buildInputs" "propagatedBuildInputs" "joined" "debugBuild" "custom_dpdk" ]));
                 });
-                built = builtins.filter (package: builtins.elem "-g" (package.stdenv.cc.nixSupport.cc-cflags or [ ])) packages;
+                built = builtins.filter (package: lib.any (lib.hasPrefix "-g") (package.stdenv.cc.nixSupport.cc-cflags or [ ])) packages;
                 nameOf = package:
                   let name = lib.removeSuffix "-${stack}" (lib.getName package); in
                     { evalsync-cpp = "evalsync"; gvisor-netstack = "gvisor"; knot-native-core = "knot"; ntcp-mux = "ntcp"; }.${name} or name;
