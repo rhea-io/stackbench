@@ -57,11 +57,14 @@
  *          the client's pure ACKs, which are not in it. Each side must learn what
  *          the other misses, or both send again only what has arrived.
  *
- * In one more the server's segments are written by hand, all of them in order:
+ * In two more the server's segments are written by hand as well:
  *
  *   limited One segment of a few is lost, 3 times. What limited transmit sends
  *          beyond the congestion window, and only that, doesn't count in the
  *          FlightSize that is halved (RFC 5681 3.2).
+ *   owed   The third duplicate ACK or a partial one, and data right after it. The
+ *          segment sent again was built between them. One ACK of the data must
+ *          follow it at once, unless it may be delayed or none is due.
  *
  * After the first timeout the sender must resend the lost segments in slow
  * start as ACKs arrive: everything arrives before another timeout, at least 1 s
@@ -829,6 +832,87 @@ int main(int argc, char** argv) {
                 });
                 expect_sent("bytes sent in the end", 10 * mss + flight_bytes);
                 reply(0, 0, by_hand.sent, 32768);
+                sleep(300ms).get();
+                by_hand.on = false;
+            }
+
+            if (!failures) {
+                fmt::print("owed: data comes with the ACK that starts a fast retransmit\n");
+                auto* s = take_over();
+                int64_t acked = 0;
+                int64_t next = 0; // of the server
+                s->write(10 * mss);
+                sleep(50ms).get();
+                for (unsigned i = 0; i < 5; i++) {
+                    reply(0, 0, 0, 32768);
+                    sleep(50ms).get();
+                }
+                expect_again("sent again after 5 duplicate ACKs", 0);
+                s->write(2 * mss);
+                expect_sent("bytes sent into the full congestion window", 10 * mss);
+                reply(0, 100, mss, 32768);
+                expect_again("after a partial ACK with 100 bytes", mss);
+                expect_range("the client's last ACK", by_hand.got.back().ack, 100, 100);
+
+                // One burst: 3 duplicate ACKs and, before or after them, <segments>
+                auto burst = [&] (const char* what, bool before, auto segments, int64_t seq, int64_t ack, unsigned acks) {
+                    acked = by_hand.sent;
+                    reply(next, 0, acked, 32768);
+                    sleep(50ms).get();
+                    s->write(2 * mss);
+                    sleep(50ms).get();
+                    acked += mss;
+                    reply(next, 0, acked, 32768);
+                    sleep(50ms).get();
+                    by_hand.got.clear();
+                    if (before) {
+                        segments();
+                    }
+                    for (unsigned i = 0; i < 3; i++) {
+                        reply(seq, 0, acked, 32768);
+                    }
+                    if (!before) {
+                        segments();
+                    }
+                    fmt::print("3 duplicate ACKs {} {}\n", before ? "after" : "and then", what);
+                    expect_again("sent again", acked);
+                    expect_range("segments without data", std::count_if(by_hand.got.begin(), by_hand.got.end(),
+                                 [] (auto& segment) { return segment.payload == 0; }), acks, acks);
+                    expect_range("the client's last ACK", by_hand.got.back().ack, ack, ack);
+                    next = ack;
+                };
+                next = 100;
+                burst("nothing", false, [] {}, next, next, 0);
+                burst("2 full segments", false, [&] {
+                    reply(next, mss, acked, 32768);
+                    reply(next + mss, mss, acked, 32768);
+                }, next, next + 2 * mss, 1);
+                burst("2 full segments", true, [&] {
+                    reply(next, mss, acked, 32768);
+                    reply(next + mss, mss, acked, 32768);
+                }, next + 2 * mss, next + 2 * mss, 0);
+                burst("100 bytes", false, [&] { reply(next, 100, acked, 32768); }, next, next, 0);
+                sleep(200ms).get();
+                next += 100;
+                expect_range("after the delayed ACK's 200 ms", by_hand.got.back().ack, next, next);
+                burst("100 bytes and a segment beyond a gap", false, [&] {
+                    reply(next, 100, acked, 32768);
+                    reply(next + 200, 100, acked, 32768);
+                }, next, next + 100, 1);
+                burst("3 segments beyond the gap", false, [&] {
+                    for (unsigned i = 2; i <= 4; i++) {
+                        reply(next + 100 * i, 100, acked, 32768);
+                    }
+                }, next, next, 1);
+                burst("nothing, beyond the gap", false, [] {}, next + 500, next, 0);
+                burst("the segment that fills the gap", false, [&] {
+                    reply(next, 100, acked, 32768);
+                }, next + 500, next + 500, 1);
+                expect_range("bytes of the server read", s->replied, next, next);
+                burst("a FIN", false, [&] {
+                    reply(next, 0, acked, 32768, RTE_TCP_FIN_FLAG);
+                }, next, next + 1, 1);
+                reply(next, 0, by_hand.sent, 32768);
                 sleep(300ms).get();
                 by_hand.on = false;
             }
