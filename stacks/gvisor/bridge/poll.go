@@ -69,10 +69,26 @@ func (p *poller) enqueue(r *registration) {
 	}
 	r.queued = true
 	p.ready = append(p.ready, r)
+	p.signalLocked()
+}
+func (p *poller) signalLocked() {
 	select {
 	case p.wake <- struct{}{}:
 	default:
 	}
+}
+
+// putBack returns the rest of a detached batch, still marked queued, to the front:
+// before what this wait reported, as Linux does, or connections that stay ready
+// keep the others from ever being reported.
+func (p *poller) putBack(rest []*registration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return
+	}
+	p.ready = append(rest, p.ready...)
+	p.signalLocked()
 }
 func (p *poller) removeLocked(fd int) *registration {
 	p.mu.Lock()
@@ -215,20 +231,19 @@ func (p *poller) wait(max, timeout int) ([]pollEvent, int) {
 		// Detach one batch so level-triggered requeue cannot repeat an fd in a result.
 		batch := p.ready
 		p.ready = nil
-		for _, r := range batch {
-			r.queued = false
-		}
 		p.mu.Unlock()
 		out := make([]pollEvent, 0)
-		for _, r := range batch {
+		for i, r := range batch {
+			if len(out) == max {
+				p.putBack(batch[i:])
+				break
+			}
+			// Before the check: a callback from here on queues it again.
 			p.mu.Lock()
+			r.queued = false
 			active := r.active
 			p.mu.Unlock()
 			if !active {
-				continue
-			}
-			if len(out) == max {
-				p.enqueue(r)
 				continue
 			}
 			mask := r.s.readiness(r.mask)

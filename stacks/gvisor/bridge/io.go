@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"io"
 	"syscall"
 
@@ -28,6 +27,32 @@ func (w *scatterWriter) Write(p []byte) (int, error) {
 	}
 	if len(p) != 0 {
 		return total, io.ErrShortWrite
+	}
+	return total, nil
+}
+
+// gatherReader is the tcpip.Payloader of a send. Len must be exact: netstack asks
+// for that many bytes until it has them.
+type gatherReader struct {
+	vectors      [][]byte
+	offset, left int
+}
+
+func (r *gatherReader) Len() int { return r.left }
+func (r *gatherReader) Read(p []byte) (int, error) {
+	if r.left == 0 {
+		return 0, io.EOF
+	}
+	total := 0
+	for total < len(p) && r.left != 0 {
+		n := copy(p[total:], r.vectors[0][r.offset:])
+		total += n
+		r.left -= n
+		r.offset += n
+		if r.offset == len(r.vectors[0]) {
+			r.vectors = r.vectors[1:]
+			r.offset = 0
+		}
 	}
 	return total, nil
 }
@@ -73,13 +98,12 @@ func send(fd int, v [][]byte, flags int) int64 {
 	if length == 0 {
 		return 0
 	}
-	// Write may retain payload bytes: never lend it a C buffer, even temporarily.
-	owned := make([]byte, 0, length)
-	for _, b := range v {
-		owned = append(owned, b...)
-	}
+	// TCP's Write copies what it accepts into its own chunks before it queues
+	// anything (endpoint.go readFromPayloader) and keeps no reference to the
+	// reader, so it may read the caller's buffers: they outlive this call. A
+	// retry follows only a Write that accepted nothing, and starts anew.
 	return s.retry(waiter.WritableEvents, flags&syscall.MSG_DONTWAIT != 0, func() int64 {
-		n, err := s.ep.Write(bytes.NewReader(owned), tcpip.WriteOptions{})
+		n, err := s.ep.Write(&gatherReader{vectors: v, left: length}, tcpip.WriteOptions{})
 		if n > 0 {
 			return n
 		}

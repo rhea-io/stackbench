@@ -176,6 +176,60 @@ func TestShortWriteOwnedPrefix(t *testing.T) {
 		}
 	}
 }
+
+// Sends read the caller's vectors in place: every byte arrives once and in order over
+// vector and chunk boundaries, short writes and blocking retries, whatever the caller
+// does to its buffer once a send has returned.
+func TestSendGathersCallerVectors(t *testing.T) {
+	setup(t)
+	c, cs, s, _ := pair(t)
+	value := func(i int) byte { return byte(i*31 + i>>8) }
+	for _, sndbuf := range []int64{4096, 1 << 20} {
+		cs.ep.SocketOptions().SetSendBufferSize(sndbuf, true)
+		const total = 1 << 20
+		sent := make(chan int64, 1)
+		go func() {
+			for off := 0; off < total; {
+				var v [][]byte
+				for _, n := range []int{0, 1, 0, 3, 70000, 131072, 0, 5} {
+					b := make([]byte, min(n, total-off))
+					for i := range b {
+						b[i] = value(off + i)
+					}
+					off += len(b)
+					v = append(v, b)
+				}
+				off -= totalLength(v)
+				n := send(c, v, 0)
+				if n <= 0 {
+					sent <- n
+					return
+				}
+				off += int(n)
+				for _, b := range v {
+					clear(b)
+				}
+			}
+			sent <- total
+		}()
+		got := make([]byte, total)
+		for off := 0; off < total; {
+			k := receive(s, [][]byte{got[off:]}, 0)
+			if k <= 0 {
+				t.Fatal(k)
+			}
+			off += int(k)
+		}
+		if n := <-sent; n != total {
+			t.Fatal(n)
+		}
+		for i, b := range got {
+			if b != value(i) {
+				t.Fatalf("send buffer %d: byte %d is %#x, not %#x", sndbuf, i, b, value(i))
+			}
+		}
+	}
+}
 func TestPollLevelMasksUserdataAndCtl(t *testing.T) {
 	setup(t)
 	c, cs, s, ss := pair(t)
@@ -265,6 +319,63 @@ func TestPollUnconditionalHUPAndTimeout(t *testing.T) {
 	}
 	if time.Since(start) < 15*time.Millisecond {
 		t.Fatal("timeout returned early")
+	}
+}
+
+// A wait that finds more ready than it may report leaves the others first in line:
+// ones that stay ready, or are notified again meanwhile, don't keep them from their turn.
+func TestPollFullWaitsTakeTurns(t *testing.T) {
+	setup(t)
+	p, _ := getPoller(newPoller(0))
+	const count, max = 5, 2
+	fds := make([]int, count)
+	for i := range fds {
+		// Never connected: ready with EPOLLHUP as long as it is open.
+		fds[i], _ = mustSocket(t, true)
+		if n := p.ctl(syscall.EPOLL_CTL_ADD, fds[i], 0, uint64(i)); n != 0 {
+			t.Fatal(n)
+		}
+	}
+	reported := make([]int, count)
+	round := func(waits int) {
+		t.Helper()
+		for ; waits > 0; waits-- {
+			out, n := p.wait(max, 0)
+			if n != max || out[0].data == out[1].data {
+				t.Fatalf("%d %#v", n, out)
+			}
+			for _, e := range out {
+				reported[e.data]++
+				p.regs[fds[e.data]].entry.NotifyEvent(waiter.EventHUp)
+			}
+		}
+	}
+	round(count)
+	for i, n := range reported {
+		if n != max {
+			t.Fatalf("socket %d reported %d times in %d waits: %v", i, n, count, reported)
+		}
+	}
+	// One that waits for its turn and is deregistered or closed isn't reported.
+	round(1)
+	next, after := uint64(max), uint64(max+1)
+	if n := p.ctl(syscall.EPOLL_CTL_DEL, fds[next], 0, 0); n != 0 {
+		t.Fatal(n)
+	}
+	if n := closeSocket(fds[after]); n != 0 {
+		t.Fatal(n)
+	}
+	out, n := p.wait(count, 0)
+	if n != count-2 {
+		t.Fatalf("%d %#v", n, out)
+	}
+	for _, e := range out {
+		if e.data == next || e.data == after {
+			t.Fatalf("reported after its removal: %#v", out)
+		}
+	}
+	if out[0].data != count-1 {
+		t.Fatalf("not the one whose turn it was: %#v", out)
 	}
 }
 
