@@ -2665,6 +2665,8 @@ mod tests {
         empty_reads: usize,
         /// The next try_read to fail with this error instead.
         read_error: Option<fn() -> ntcp_native::Error>,
+        /// Every write fails with this error instead.
+        write_error: Option<fn() -> ntcp_native::Error>,
         /// The record of the connection whose Readable the next flush drive
         /// or push raises, as ntcp's did when it released the connection's
         /// output reservation.
@@ -2738,6 +2740,9 @@ mod tests {
             id: ntcp_native::ConnId,
             data: &[u8],
         ) -> ntcp_native::Result<usize> {
+            if let Some(error) = self.hooks.borrow().write_error {
+                return Err(error());
+            }
             self.net.try_write(id, data)
         }
         fn try_write_vectored(
@@ -2745,6 +2750,9 @@ mod tests {
             id: ntcp_native::ConnId,
             bufs: &[std::io::IoSlice<'_>],
         ) -> ntcp_native::Result<ntcp_native::WriteReceipt> {
+            if let Some(error) = self.hooks.borrow().write_error {
+                return Err(error());
+            }
             self.net.try_write_vectored(id, bufs)
         }
         fn try_write_with(
@@ -2918,6 +2926,57 @@ mod tests {
         fn set_wake_fd(&mut self, fd: std::os::fd::OwnedFd) -> ntcp_native::Result<()> {
             self.net.set_wake_fd(fd)
         }
+    }
+
+    /// Names the child process of the test below, whose stderr libtest does
+    /// not capture.
+    const REFUSED_CHILD: &str = "NTCP_MUX_TEST_REFUSED_CHILD";
+
+    #[test]
+    fn a_refusal_ntcp_should_have_kept_to_itself_is_eio_and_logged_once_per_connection() {
+        const NAME: &str = "tests::a_refusal_ntcp_should_have_kept_to_itself_is_eio_and_logged_once_per_connection";
+        if std::env::var_os(REFUSED_CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(REFUSED_CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{stderr}"
+            );
+            let told: Vec<_> = stderr
+                .lines()
+                .filter(|l| l.contains("FastPathPending"))
+                .collect();
+            assert_eq!(told.len(), 2, "{stderr}");
+            assert!(told[0].contains("a write on descriptor"), "{stderr}");
+            assert!(told[1].contains("a read on descriptor"), "{stderr}");
+            return;
+        }
+        let pending = || ntcp_native::Error::from(ntcp::EndpointError::FastPathPending);
+        let hooks = Rc::new(RefCell::new(Hooks::default()));
+        let mut relay = Relay::hooked(ROOM, hooks.clone());
+        let listener = listening(&mut relay, 7000);
+        let (_, first) = relay.connect(listener, 7000);
+        let (_, second) = relay.connect(listener, 7000);
+        let mut data = [0u8; 4];
+        // Never EAGAIN: no Writable follows. Blocking calls return as well.
+        hooks.borrow_mut().write_error = Some(pending);
+        for nonblocking in [true, true, false] {
+            relay.server.set_nonblocking(first, nonblocking).unwrap();
+            assert_eq!(relay.server.write(first, &[b"ab"]), Err(libc::EIO));
+            assert_eq!(relay.server.write(first, &[b"a", b"b"]), Err(libc::EIO));
+        }
+        for fd in [first, second, second] {
+            hooks.borrow_mut().read_error = Some(pending);
+            assert_eq!(relay.server.read(fd, &mut [&mut data]), Err(libc::EIO));
+        }
+        // The connection itself goes on.
+        hooks.borrow_mut().write_error = None;
+        assert_eq!(relay.server.write(first, &[b"ab"]), Ok(2));
     }
 
     #[test]

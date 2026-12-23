@@ -215,6 +215,7 @@
  *   retransmissions timed out                                  -ETIMEDOUT
  *   ICMP error ended the connection                            -EHOSTUNREACH
  *   connection ended without a reason (the Network stopped)    -EIO
+ *   a refusal ntcp should have kept to itself (a bug in ntcp)  -EIO
  *   unsupported ntcp operation                                 -EOPNOTSUPP
  *   invalid argument, malformed configuration                  -EINVAL
  *

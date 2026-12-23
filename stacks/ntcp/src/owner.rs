@@ -298,6 +298,8 @@ struct Socket {
     /// The connection ended (both FINs, a reset, a timeout, the network
     /// stopped).
     closed: bool,
+    /// `Owner::errno_of` told of its connection.
+    refusal_logged: bool,
     /// Its registrations with epoll instances, at most one each, in the
     /// order they were made.
     registrations: Vec<Registration>,
@@ -328,6 +330,7 @@ impl Socket {
             read_shut: false,
             write_shut: false,
             closed: false,
+            refusal_logged: false,
             registrations: Vec::new(),
             edge_watchers: 0,
         }
@@ -2622,7 +2625,7 @@ impl Owner {
                         (error, _) => Err(error),
                     };
                 }
-                Some(e) => return Err(errno::of(&e)),
+                Some(e) => return Err(self.errno_of(fd, "read", &e)),
                 None => {}
             }
             if socket.eof {
@@ -2781,6 +2784,7 @@ impl Owner {
                 }
             }
             if let Some(e) = failure {
+                let errno = self.errno_of(fd, "write", &e);
                 if total > 0 {
                     self.written(id);
                     return Ok(total as isize);
@@ -2794,7 +2798,7 @@ impl Owner {
                     Error::Tcp(ntcp::EndpointError::Connection(ntcp::Error::InvalidState)) => {
                         libc::EPIPE
                     }
-                    e => errno::of(&e),
+                    _ => errno,
                 });
             }
             if total == wanted || (nonblocking && total > 0) {
@@ -2808,6 +2812,27 @@ impl Owner {
             }
             self.block();
         }
+    }
+
+    /// The errno of ntcp's refusal `error` of `call` on socket `fd`. A
+    /// FastPathPending, which ntcp-native keeps to itself, is a bug in ntcp:
+    /// told on stderr, once per connection.
+    #[cold]
+    #[inline(never)]
+    fn errno_of(&mut self, fd: Fd, call: &str, error: &Error) -> i32 {
+        if matches!(error, Error::Tcp(ntcp::EndpointError::FastPathPending))
+            && let Some(Some(Descriptor::Socket(socket))) = self.descriptors.get_mut(fd)
+            && !std::mem::replace(&mut socket.refusal_logged, true)
+        {
+            crate::diagnose(
+                &format!(
+                    "a {call} on descriptor {fd} ({:?}, peer {:?}) fails with EIO",
+                    socket.state, socket.peer
+                ),
+                format_args!("{error}, which ntcp must not return: a bug in ntcp"),
+            );
+        }
+        errno::of(error)
     }
 
     pub fn shutdown(&mut self, fd: i32, how: i32) -> Result<i32> {
@@ -2824,7 +2849,9 @@ impl Owner {
         let socket = self.socket_mut(fd)?;
         let shut = write && !socket.write_shut && !socket.closed;
         if shut {
-            self.net.shutdown_write(id).map_err(|e| errno::of(&e))?;
+            self.net
+                .shutdown_write(id)
+                .map_err(|e| self.errno_of(fd, "shutdown", &e))?;
         }
         let socket = self.socket_mut(fd)?;
         socket.read_shut |= read;
@@ -2987,7 +3014,7 @@ impl Owner {
             Err(Error::ConnectionClosed(_) | Error::InvalidHandle | Error::Stopped) => {}
             Err(e) => {
                 self.shim.buffer_refusals += u64::from(matches!(e, Error::NoMemory));
-                return Err(errno::of(&e));
+                return Err(self.errno_of(fd, "setsockopt", &e));
             }
         }
         let socket = self.socket_mut(fd)?;
@@ -3056,7 +3083,7 @@ impl Owner {
         name: i32,
         value: Option<i32>,
     ) -> Result<i32> {
-        let (_, socket) = self.socket(fd)?;
+        let (fd, socket) = self.socket(fd)?;
         let value = || value.ok_or(libc::EINVAL);
         match (level, name) {
             (libc::SOL_SOCKET, libc::SO_REUSEADDR) => socket.reuseaddr = value()? != 0,
@@ -3076,7 +3103,7 @@ impl Owner {
                         Ok(()) => {}
                         // An ended connection keeps the option.
                         Err(Error::ConnectionClosed(_) | Error::InvalidHandle) => {}
-                        Err(e) => return Err(errno::of(&e)),
+                        Err(e) => return Err(self.errno_of(fd, "setsockopt", &e)),
                     }
                 }
             }
