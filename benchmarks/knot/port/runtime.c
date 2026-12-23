@@ -27,6 +27,9 @@
 /* How often an owner looks for connections past their deadline, Knot's
  * TCP_SWEEP_INTERVAL: one is closed up to this much later. */
 #define KB_SWEEP_MS 2000
+/* A load opens all its connections at once: room for --max-clients of them
+ * (mtd's backlog too). */
+#define KB_BACKLOG 4096
 /* Events of one round: Knot's first fdset size (FDSET_RESIZE_STEP). */
 #define KB_EVENTS 256
 
@@ -251,7 +254,7 @@ static void run_owner(struct mux_worker *worker, void *argument)
 	    (service->workers > 1 &&
 	     mux_setsockopt(owner.listener, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) < 0) ||
 	    mux_bind(owner.listener, (struct sockaddr *)&service->address, sizeof(service->address)) < 0 ||
-	    mux_listen(owner.listener, 128) < 0 || mux_listen_postprocess(owner.listener) < 0) {
+	    mux_listen(owner.listener, KB_BACKLOG) < 0 || mux_listen_postprocess(owner.listener) < 0) {
 		fail(&owner, mux_errno()); goto cleanup;
 	}
 	owner.epoll = mux_epoll_create1(0);
