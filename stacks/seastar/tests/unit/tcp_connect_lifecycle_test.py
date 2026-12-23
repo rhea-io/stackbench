@@ -227,6 +227,7 @@ struct tcp {
         static constexpr uint16_t _max_nr_retransmit = 5;
         std::deque<InetTraits::l4packet> _packetq;
         bool _poll_active = false;
+        bool _ack_owed = false;
         unsigned outputs = 0, updates = 0;
         lifetime& observed;
         explicit tcb(tcp& owner, lifetime& counts) : _tcp(owner), observed(counts) {

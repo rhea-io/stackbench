@@ -340,6 +340,86 @@
     }
    ]
   },
+  "patch: read the ACK of a segment beyond a gap": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "077ec595: an upstream defect. RFC 9293 3.10.7.4 (SHLD-31) wants a segment beyond a gap held for later processing, not its ACK dropped; its A.2 leaves ACK fields that the sequence check blocks to implementations. The ACK and the window are now read on arrival, as in Linux, and the text waits. Older windows are told by SND.WL1 and SND.WL2. A RST or SYN beyond the gap is still not acted on. Without loss or reordering nothing changes (dpdk_tcp_loss_test gap, dups, resume, beyond, lock).",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*// The ACK field of a segment beyond a gap is read before its text is put$"
+    },
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*if \\(out_of_order && \\(th->f_rst \\|\\| th->f_syn \\|\\| !th->f_ack\\)\\) \\{$"
+    },
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*\\(_snd\\.wl1 < seg_seq \\|\\| \\(_snd\\.wl1 == seg_seq && _snd\\.wl2 <= seg_ack\\)\\) &&$"
+    }
+   ]
+  },
+  "patch: count what limited transmit sent once": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "e656cdab: an upstream defect. RFC 5681 3.2 step 2: what limited transmit sends must not count in the FlightSize halved at the third duplicate ACK. It is now counted once, in output_one() as it leaves, and only beyond the congestion window (RFC 3042); can_send() is const. What limited transmit may send is unchanged, and without duplicate ACKs nothing changes (dpdk_tcp_loss_test limited).",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*uint32_t can_send\\(\\) const \\{$"
+    },
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*uint32_t beyond = in_flight > _snd\\.cwnd \\? in_flight - _snd\\.cwnd : 0;$"
+    },
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*_snd\\.limited_transfer \\+= std::min\\(uint32_t\\(len\\), beyond\\);$"
+    }
+   ]
+  },
+  "patch: send the ACK of data that arrives after a queued segment": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "ee7c4aaf: an upstream defect. RFC 9293 3.8.6.3 (MUST-40, SHLD-19) and RFC 5681 4.2: data is acknowledged within 0.5 s, and at once for every second full segment, beyond a gap and in it. Text or a FIN marks an ACK as owed until a segment is built; one follows the queue if it is owed and not delayed. The queue holds only what is sent again, a window probe or a FIN, so nothing else changes (dpdk_tcp_loss_test owed).",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*_ack_owed \\|= seg_len > 0 \\|\\| th->f_fin;$"
+    },
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*_ack_owed = false;$"
+    },
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*if \\(!_packetq\\.empty\\(\\) \\|\\| \\(_ack_owed && !_delayed_ack\\.armed\\(\\)\\) \\|\\|$"
+    }
+   ]
+  },
+  "patch: keep the congestion window without a fast retransmit": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "d02073a1: an upstream defect. RFC 6582 3.2 step 2: a third duplicate ACK that covers no more than recover doesn't enter fast retransmit, so steps 3 and 4 of RFC 5681 3.2 don't open the congestion window either. The window is set only with the fast retransmit; without one the count of duplicate ACKs stays at 2, so 3 and more always mean fast recovery. A fast retransmit that starts, and all without 3 duplicate ACKs, is unchanged (dpdk_tcp_loss_test ended).",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^ {24}_snd\\.cwnd = _snd\\.ssthresh \\+ 3 \\* smss;$"
+    },
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*_snd\\.dupacks = 2;$"
+    }
+   ]
+  },
   "patch: drop a received frame there is no memory for": {
    "modes": [
     "native",
@@ -427,6 +507,19 @@
     {
      "file": "stacks/seastar/include/seastar/net/tcp.hh",
      "regex": "^\\s*// 32 MiB at window scale 10; without window scaling 32768 still$"
+    }
+   ]
+  },
+  "Send queue limit": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Set for equal resources: 32 MiB per connection each way. The limit counts what the application has handed over, sent or not, until it is acknowledged; stock's is 212,992 B.",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*// Limit number of data queued into send queue: 32 MiB$"
     }
    ]
   },

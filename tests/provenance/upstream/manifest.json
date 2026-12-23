@@ -297,12 +297,12 @@
  "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/include/seastar/net/tcp.hh": {
   "lines": [
    [
-    381,
-    420
+    345,
+    346
    ],
    [
-    670,
-    676
+    381,
+    420
    ],
    [
     1788,
@@ -313,7 +313,7 @@
     1931
    ]
   ],
-  "sha256": "c81ed0add3a7ae6b9a10c02fb10fd7f66bed9fbe21c0ec04b5fb2b50c1a89b4b",
+  "sha256": "1467b0a8848357dff77cb43552e2c12752f823624d4e58e7215118be5036da4a",
   "upstream_sha256": "da69a9518862c6b32abb0d2da3e0a51d7b4291523c48479a0f6358e3e6f5fd4f"
  },
  "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/core/dpdk_rte.cc": {
