@@ -551,6 +551,8 @@ struct conn {
     // Off the event loop, waiting for its operations in flight to complete before its delete.
     bool closing;
 #else
+    bool queued = false; // on the ready list
+    bool event = false;  // an event came, and no receive has followed it
 #line 545
 #endif
     enum { inbufsz = 20 * 1024, inbufrefill = 16 * 1024 };
@@ -687,6 +689,7 @@ int conn::hard_check(int tryhard) {
     if (peer_closed_)
         return -1;
 #else
+    event = false;
 #line 664
 #endif
 
@@ -795,7 +798,30 @@ void conn::begin_close() {
         _Exit(EXIT_FAILURE);
     }
 }
+
+typedef std::deque<conn*> readylist;
 #else
+// The connections waiting for a turn, each once at most, and the listener's marker. The loop asks for
+// events while connections wait here, so one that waits can get another.
+struct readylist : std::deque<conn*> {
+    void push_back(conn* c) {
+        if (c != (conn *) 1) {
+            if (c->queued)
+                return;
+            c->queued = true;
+        }
+        std::deque<conn*>::push_back(c);
+    }
+    void pop_front() {
+        if (front() != (conn *) 1)
+            front()->queued = false;
+        std::deque<conn*>::pop_front();
+    }
+    void remove(conn* c) {
+        if (c->queued)
+            erase(std::find(begin(), end(), c));
+    }
+};
 #line 742
 #endif
 
@@ -1413,11 +1439,11 @@ struct tcpfds {
 
     enum { max_events = 512 };
     typedef EPOLL_EVENT_TYPE eventset[max_events];
-    int wait(eventset &es) {
-        return mux_epoll_wait(epollfd, es, max_events, 1);
+    int wait(eventset &es, int timeout) {
+        return mux_epoll_wait(epollfd, es, max_events, timeout);
     }
 
-    conn *event_conn(eventset &es, int i) {
+    conn *event_conn(eventset &es, int i, readylist &ready) {
         struct conn* conn;
         conn = (struct conn *)es[i].data.ptr;
 
@@ -1426,6 +1452,10 @@ struct tcpfds {
             if (mux_socket_process_error(conn->fd)) {
                 // printf("got EPOLLERR, remove connection %d\n", conn->fd);
                 this->remove(conn->fd);
+#ifndef SOCKET_MUX_USE_COMPLETION
+                ready.remove(conn);
+#line 1370
+#endif
                 delete conn;
             }
             return NULL;
@@ -1611,7 +1641,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
     }
     mux_worker_ready(worker);
     tcpfds::eventset events;
-    std::deque<conn*> ready;
+    readylist ready;
     query<row_type> q;
 
 #if defined(SOCKET_MUX_USE_COMPLETION)
@@ -1639,7 +1669,12 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
 
     while (ti->is_running()) {
 
-        int nev = sloop.wait(events);
+#if defined(SOCKET_MUX_USE_COMPLETION)
+        int nev = sloop.wait(events, 1);
+#else
+        int nev = sloop.wait(events, ready.empty() ? 1 : 0);
+#line 1533
+#endif
         if (nev < 0) {
             if (mux_errno() == EINTR) continue; // Recheck the worker stop flag.
             network_error("epoll_wait");
@@ -1653,13 +1688,14 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
 #endif
 
         for (int i = 0; i < nev; i++)
-            if (conn *c = sloop.event_conn(events, i)) {
+            if (conn *c = sloop.event_conn(events, i, ready)) {
                 if (c == (conn *) 1) {
                     ready.push_back(c);
                 } else {
 #if defined(SOCKET_MUX_USE_COMPLETION)
                     c->issue_recv();
 #else
+                    c->event = true;
                     ready.push_back(c);
 #endif
                 }
@@ -1683,7 +1719,15 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
 #line 1603
 #endif
 
+#if defined(SOCKET_MUX_USE_COMPLETION)
         while (!ready.empty() && ti->is_running()) {
+#else
+        // Upstream empties the list before it asks for events again. Under a backlog that is tens of
+        // milliseconds without a call of the network stack, and some stacks receive only inside one: ask
+        // after one turn of each connection that is ready now.
+        for (size_t turns = ready.size(); turns != 0 && ti->is_running(); --turns) {
+#line 1605
+#endif
             conn* c = ready.front();
             ready.pop_front();
 
@@ -1819,6 +1863,9 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                     } else if (kvflush(c->kvout) < 0) {
                         network_error("socket write");
                         goto closed;
+                    } else if (c->event) {
+                        // More came while it waited: receive it, a stack need not tell twice.
+                        ready.push_back(c);
                     }
 #endif
                     response++;
