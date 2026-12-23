@@ -36,6 +36,21 @@ if(BACKEND STREQUAL "caladan")
     add_test(NAME caladan_simulated_status COMMAND caladan_status_simulated)
     set_tests_properties(caladan_simulated_status PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "SIMULATED: caladan status cases passed")
+    # SIMULATED ready lists: the adapter source on doubles of the runtime, with
+    # callbacks from other threads. libevent-mux's adapter: see the test's head.
+    add_executable(caladan_ready_simulated caladan_ready_simulated.c)
+    target_compile_options(caladan_ready_simulated PRIVATE -UNDEBUG -Wall -Wextra -Werror
+        $<TARGET_PROPERTY:Caladan::runtime,INTERFACE_COMPILE_OPTIONS>)
+    target_compile_definitions(caladan_ready_simulated PRIVATE USE_CALADAN
+        $<TARGET_PROPERTY:Caladan::runtime,INTERFACE_COMPILE_DEFINITIONS>)
+    target_include_directories(caladan_ready_simulated PRIVATE ../src ../src/include)
+    target_include_directories(caladan_ready_simulated SYSTEM PRIVATE
+        $<TARGET_PROPERTY:socket_mux,INTERFACE_INCLUDE_DIRECTORIES>
+        $<TARGET_PROPERTY:Caladan::runtime,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_link_libraries(caladan_ready_simulated PRIVATE Threads::Threads)
+    add_test(NAME caladan_simulated_ready COMMAND caladan_ready_simulated)
+    set_tests_properties(caladan_simulated_ready PROPERTIES TIMEOUT 120
+        PASS_REGULAR_EXPRESSION "SIMULATED: Caladan ready list cases passed")
 endif()
 
 if(BACKEND STREQUAL "linux")
