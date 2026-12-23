@@ -316,8 +316,6 @@ let
           "-DCALADAN_BUILD_TESTS=${if build_tests then "ON" else "OFF"}"
         ] ++ pkgs.lib.optional pmu "-DPCM_LIBRARY=${pcm}/lib/libpcm.a"
         ++ pkgs.lib.optional directpath "-DRDMA_CORE_PRIVATE_INCLUDE=${rdmaCorePrivate}/include";
-        # The useful CPU time of the dataplane loop and of the kthreads.
-        env.NIX_CFLAGS_COMPILE = "-DSTACKBENCH_USEFUL_CPU -I${../../deps/useful-cpu}";
         # Upstream uses custom stacks, GS state and assembly; match its unhardened build.
         hardeningDisable = [ "all" ];
         # Debug info of the debug-info types stays in the archives.
