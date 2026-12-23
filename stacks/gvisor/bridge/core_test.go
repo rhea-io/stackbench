@@ -176,6 +176,7 @@ func TestShortWriteOwnedPrefix(t *testing.T) {
 		}
 	}
 }
+
 func TestPollLevelMasksUserdataAndCtl(t *testing.T) {
 	setup(t)
 	c, cs, s, ss := pair(t)
@@ -265,6 +266,63 @@ func TestPollUnconditionalHUPAndTimeout(t *testing.T) {
 	}
 	if time.Since(start) < 15*time.Millisecond {
 		t.Fatal("timeout returned early")
+	}
+}
+
+// A wait that finds more ready than it may report leaves the others first in line:
+// ones that stay ready, or are notified again meanwhile, don't keep them from their turn.
+func TestPollFullWaitsTakeTurns(t *testing.T) {
+	setup(t)
+	p, _ := getPoller(newPoller(0))
+	const count, max = 5, 2
+	fds := make([]int, count)
+	for i := range fds {
+		// Never connected: ready with EPOLLHUP as long as it is open.
+		fds[i], _ = mustSocket(t, true)
+		if n := p.ctl(syscall.EPOLL_CTL_ADD, fds[i], 0, uint64(i)); n != 0 {
+			t.Fatal(n)
+		}
+	}
+	reported := make([]int, count)
+	round := func(waits int) {
+		t.Helper()
+		for ; waits > 0; waits-- {
+			out, n := p.wait(max, 0)
+			if n != max || out[0].data == out[1].data {
+				t.Fatalf("%d %#v", n, out)
+			}
+			for _, e := range out {
+				reported[e.data]++
+				p.regs[fds[e.data]].entry.NotifyEvent(waiter.EventHUp)
+			}
+		}
+	}
+	round(count)
+	for i, n := range reported {
+		if n != max {
+			t.Fatalf("socket %d reported %d times in %d waits: %v", i, n, count, reported)
+		}
+	}
+	// One that waits for its turn and is deregistered or closed isn't reported.
+	round(1)
+	next, after := uint64(max), uint64(max+1)
+	if n := p.ctl(syscall.EPOLL_CTL_DEL, fds[next], 0, 0); n != 0 {
+		t.Fatal(n)
+	}
+	if n := closeSocket(fds[after]); n != 0 {
+		t.Fatal(n)
+	}
+	out, n := p.wait(count, 0)
+	if n != count-2 {
+		t.Fatalf("%d %#v", n, out)
+	}
+	for _, e := range out {
+		if e.data == next || e.data == after {
+			t.Fatalf("reported after its removal: %#v", out)
+		}
+	}
+	if out[0].data != count-1 {
+		t.Fatalf("not the one whose turn it was: %#v", out)
 	}
 }
 
