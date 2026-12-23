@@ -442,6 +442,27 @@ ssize_t mux_send(int fd, const void *buf, size_t len, int flags)
 }
 ssize_t mux_read(int fd, void *buf, size_t len) { return mux_recv(fd, buf, len, 0); }
 ssize_t mux_write(int fd, const void *buf, size_t len) { return mux_send(fd, buf, len, 0); }
+/* Queues all of a message of two or more parts with one native write and at
+ * most one event to VPP, or none of it (0). VCL's segment write is all or
+ * nothing: it would refuse a message above the free TX space, or wait for the
+ * whole of it on a blocking socket, forever above FIFO capacity. Only VPP
+ * frees TX space, so what fits now still fits in the write. */
+static ssize_t write_whole(int fd, const struct iovec *iov, int count, size_t length)
+{
+    if (count < 2) return 0;
+    vppcom_data_segment_t segments[count]; /* At most IOV_MAX. */
+    uint32_t used = 0;
+    /* VCL takes an empty first segment for an empty message. */
+    for (int i = 0; i < count; ++i)
+        if (iov[i].iov_len)
+            segments[used++] = (vppcom_data_segment_t){iov[i].iov_base, iov[i].iov_len};
+    if (used < 2) return 0;
+    int space = vppcom_session_attr(fd, VPPCOM_ATTR_GET_NWRITE, NULL, NULL);
+    if (space < 0 || (size_t)space < length) return 0;
+    /* An error queued nothing; the caller's plain writes report it. */
+    int rc = vppcom_session_write_segments(fd, segments, used);
+    return rc > 0 ? rc : 0;
+}
 static ssize_t vector_io(int fd, const struct iovec *iov, int count, int flags, int writing)
 {
     if (count < 0 || count > IOV_MAX) return fail(EINVAL);
@@ -460,8 +481,8 @@ static ssize_t vector_io(int fd, const struct iovec *iov, int count, int flags, 
     int prev_suppress = mux_trace_suppress;
     if (mux_trace_tls) mux_trace_suppress = 1;
 #endif
-    ssize_t total = 0;
-    for (int i = 0; i < count; ++i) {
+    ssize_t total = writing ? write_whole(fd, iov, count, length) : 0;
+    for (int i = 0; i < count && (size_t)total < length; ++i) {
         if (!iov[i].iov_len) continue;
         ssize_t n = writing ? mux_send(fd, iov[i].iov_base, iov[i].iov_len, flags) :
                               mux_recv(fd, iov[i].iov_base, iov[i].iov_len,
