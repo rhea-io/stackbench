@@ -361,6 +361,48 @@
     }
    ]
   },
+  "patch: count what limited transmit sent once": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "e656cdab: an upstream defect. RFC 5681 3.2 step 2: what limited transmit sends must not count in the FlightSize halved at the third duplicate ACK. It is now counted once, in output_one() as it leaves, and only beyond the congestion window (RFC 3042); can_send() is const. What limited transmit may send is unchanged, and without duplicate ACKs nothing changes (dpdk_tcp_loss_test limited).",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*uint32_t can_send\\(\\) const \\{$"
+    },
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*uint32_t beyond = in_flight > _snd\\.cwnd \\? in_flight - _snd\\.cwnd : 0;$"
+    },
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*_snd\\.limited_transfer \\+= std::min\\(uint32_t\\(len\\), beyond\\);$"
+    }
+   ]
+  },
+  "patch: send the ACK of data that arrives after a queued segment": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "ee7c4aaf: an upstream defect. RFC 9293 3.8.6.3 (MUST-40, SHLD-19) and RFC 5681 4.2: data is acknowledged within 0.5 s, and at once for every second full segment, beyond a gap and in it. Text or a FIN marks an ACK as owed until a segment is built; one follows the queue if it is owed and not delayed. The queue holds only what is sent again, a window probe or a FIN, so nothing else changes (dpdk_tcp_loss_test owed).",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*_ack_owed \\|= seg_len > 0 \\|\\| th->f_fin;$"
+    },
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*_ack_owed = false;$"
+    },
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*if \\(!_packetq\\.empty\\(\\) \\|\\| \\(_ack_owed && !_delayed_ack\\.armed\\(\\)\\) \\|\\|$"
+    }
+   ]
+  },
   "patch: drop a received frame there is no memory for": {
    "modes": [
     "native",

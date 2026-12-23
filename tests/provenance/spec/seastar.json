@@ -734,6 +734,36 @@
    "upstream_note": "upstream scylladb/seastar 282fa2a: puts a segment that arrives out of order aside without reading its ACK and window, which are lost. While a piece from the peer is missing it doesn't learn what the peer has or misses; if both miss one, the connection can stop until it is reset"
   },
   {
+   "setting": "patch: count what limited transmit sent once",
+   "category": "S",
+   "our": {
+    "manual": "patched (e656cdab)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: counts what may be sent after the first and second duplicate ACK each time it asks, 2 or 3 times a segment, and subtracts it from FlightSize. With few segments in flight the slow start threshold becomes about 2^31 or too small, and slow start goes on after the recovery"
+  },
+  {
+   "setting": "patch: send the ACK of data that arrives after a queued segment",
+   "category": "S",
+   "our": {
+    "manual": "patched (ee7c4aaf)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: if data arrives after the ACK that starts a retransmission, in the same burst or segment, only the retransmission leaves, with the older ACK. The data's own ACK is never sent, unless something else is or the peer sends again"
+  },
+  {
    "setting": "patch: drop a received frame there is no memory for",
    "category": "arguable",
    "category_note": "only a shard out of memory differs",
