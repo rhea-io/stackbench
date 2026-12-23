@@ -764,6 +764,21 @@
    "upstream_note": "upstream scylladb/seastar 282fa2a: if data arrives after the ACK that starts a retransmission, in the same burst or segment, only the retransmission leaves, with the older ACK. The data's own ACK is never sent, unless something else is or the peer sends again"
   },
   {
+   "setting": "patch: keep the congestion window without a fast retransmit",
+   "category": "S",
+   "our": {
+    "manual": "patched (d02073a1)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: opens the congestion window at the third duplicate ACK, and by a segment at each further one, even if it starts no fast retransmit because the ACK covers no more than the last recovery. Nothing is sent again, but a new segment goes for each duplicate, and the next ACK is handled as one of a recovery"
+  },
+  {
    "setting": "patch: drop a received frame there is no memory for",
    "category": "arguable",
    "category_note": "only a shard out of memory differs",

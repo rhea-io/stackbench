@@ -403,6 +403,23 @@
     }
    ]
   },
+  "patch: keep the congestion window without a fast retransmit": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "d02073a1: an upstream defect. RFC 6582 3.2 step 2: a third duplicate ACK that covers no more than recover doesn't enter fast retransmit, so steps 3 and 4 of RFC 5681 3.2 don't open the congestion window either. The window is set only with the fast retransmit; without one the count of duplicate ACKs stays at 2, so 3 and more always mean fast recovery. A fast retransmit that starts, and all without 3 duplicate ACKs, is unchanged (dpdk_tcp_loss_test ended).",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^ {24}_snd\\.cwnd = _snd\\.ssthresh \\+ 3 \\* smss;$"
+    },
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*_snd\\.dupacks = 2;$"
+    }
+   ]
+  },
   "patch: drop a received frame there is no memory for": {
    "modes": [
     "native",
