@@ -1,3 +1,5 @@
+            // Limit number of data queued into send queue
+            size_t max_queue_space = 212992;
             std::optional<promise<>> _data_received_promise;
             // The maximun memory buffer size allowed for receiving
             // Currently, it is the same as default receive window size when window scaling is enabled
@@ -38,13 +40,6 @@
             return size << _rcv.window_scale;
         }
         // Returns the current receive window according to available receiving buffer size
-    circular_buffer<std::pair<lw_shared_ptr<tcb>, ethernet_address>> _poll_tcbs;
-    // queue for packets that do not belong to any tcb
-    circular_buffer<ipv4_traits::l4packet> _packetq;
-    semaphore _queue_space = {212992};
-    metrics::metric_groups _metrics;
-public:
-    const inet_type& inet() const {
     do_setup_isn();
 
     // Local receive window scale factor
