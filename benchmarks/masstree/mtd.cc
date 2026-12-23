@@ -995,7 +995,7 @@ main(int argc, char *argv[])
 
   // for -pg profiling
   signal(SIGINT, catchint);
-
+  signal(SIGPIPE, SIG_IGN); // a client's early close is a write error of its connection
   // log epoch starts at 1
   global_log_epoch = 1;
   global_wake_epoch = 0;
