@@ -26,6 +26,9 @@
 #include <runtime/poll.h>
 #include <runtime/timer.h>
 #include <runtime/tcp.h>
+#ifdef STACKBENCH_USEFUL_CPU
+#include <runtime/useful_cpu.h>
+#endif
 
 /* TCP invokes callbacks under its locks, potentially on another kthread.
  * Only atomic readiness and scheduler wakeups are safe there; libevent is
@@ -76,6 +79,9 @@ struct worker_context {
 static _Thread_local bool runtime_member;
 static char *config;
 static bool run_started;
+#ifdef STACKBENCH_USEFUL_CPU
+static atomic_uint useful_workers; /* the last to end prints the CPUs' useful time */
+#endif
 static struct worker_context *context(void);
 
 int stack_exec_backend_in_runtime(void)
@@ -296,12 +302,18 @@ int stack_exec_backend_thread_init(const struct stack_worker_config *init)
     poll_trigger_init(&w->wake);
     poll_arm(&w->waiter, &w->wake, 0);
     set_uthread_specific((uintptr_t)w);
+#ifdef STACKBENCH_USEFUL_CPU
+    atomic_fetch_add(&useful_workers, 1);
+#endif
     return 0;
 }
 int stack_exec_backend_thread_fini(void)
 {
     if (worker()) return -1;
     struct worker_context *w = context();
+#ifdef STACKBENCH_USEFUL_CPU
+    if (atomic_fetch_sub(&useful_workers, 1) == 1) useful_cpu_report();
+#endif
     /* Invalidate any surviving bases before releasing their owner. A later
      * libevent dealloc is harmless; dispatch/add on them fails explicitly. */
     while (w->bases) lem_backend_dealloc(w->bases->base);
@@ -658,7 +670,13 @@ int lem_backend_dispatch(struct event_base *base, struct timeval *timeout)
     thread_yield();
     EVBASE_ACQUIRE_LOCK(base, th_base_lock);
     for (;;) {
-        if (activate(b) || (timeout && microtime() >= deadline)) return 0;
+        int active = activate(b);
+        if (active || (timeout && microtime() >= deadline)) {
+#ifdef STACKBENCH_USEFUL_CPU
+            useful_cpu_poll_done(active);
+#endif
+            return 0;
+        }
         struct timer_entry timer;
         EVBASE_RELEASE_LOCK(base, th_base_lock);
         if (timeout) {
