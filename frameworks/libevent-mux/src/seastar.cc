@@ -455,17 +455,24 @@ ssize_t vector_io(int fd, const iovec *iov, size_t count, int flags, bool write)
             if (h->error) return fail(h->error);
             return h->eof ? 0 : fail(EAGAIN);
         }
-        size_t n = std::min(total, h->received.size()), offset = 0;
-        for (size_t i = 0; i < count && offset < n; ++i) {
-            size_t part = std::min(iov[i].iov_len, n - offset);
-            if (part) memcpy(iov[i].iov_base, h->received.get() + offset, part);
-            offset += part;
-        }
-        if (!(flags & MSG_PEEK)) {
+        // Take every segment that is there: read_start refills received inline
+        // when the native stack has the next one. An end or error it meets stays
+        // for the next call. A peek consumes nothing, so it sees one segment.
+        size_t done = 0, i = 0, at = 0;
+        do {
+            size_t n = std::min(total - done, h->received.size());
+            for (size_t offset = 0; offset < n;) {
+                size_t part = std::min(iov[i].iov_len - at, n - offset);
+                if (part) memcpy(static_cast<char *>(iov[i].iov_base) + at, h->received.get() + offset, part);
+                offset += part;
+                if ((at += part) == iov[i].iov_len) { ++i; at = 0; }
+            }
+            done += n;
+            if (flags & MSG_PEEK) break;
             h->received.trim_front(n);
             read_start(h);
-        }
-        return ssize_t(n);
+        } while (done < total && h->received.size());
+        return ssize_t(done);
     } catch (...) { return fail(exception_error()); }
 }
 }
