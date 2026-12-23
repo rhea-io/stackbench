@@ -34,6 +34,10 @@ int main(void)
     assert(demi_tcp_mss(0, NULL) == EINVAL);
     assert(demi_tcp_mss(0, &mss) == ENOSYS);
     assert(mss == 123);
+    size_t room = 123;
+    assert(demi_tcp_send_room(0, NULL) == EINVAL);
+    assert(demi_tcp_send_room(0, &room) == ENOSYS);
+    assert(room == 123);
     struct sockaddr_storage addr, before;
     memset(&addr, 0xa5, sizeof(addr));
     before = addr;

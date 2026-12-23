@@ -532,6 +532,19 @@ impl TcpPeer {
         }
     }
 
+    /// Returns how many more bytes pushes are sure to add now, 0 without a configured send buffer size.
+    pub fn send_room(&self, qd: QDesc) -> Result<usize, Fail> {
+        let inner = self.inner.borrow();
+        let qtable: Ref<IoQueueTable<InetQueue>> = inner.qtable.borrow();
+        match qtable.get(&qd) {
+            Some(InetQueue::Tcp(queue)) => match queue.get_socket() {
+                Socket::Established(socket) => Ok(socket.send_room()),
+                _ => Err(Fail::new(libc::ENOTCONN, "connection not established")),
+            },
+            _ => Err(Fail::new(libc::EBADF, "bad queue descriptor")),
+        }
+    }
+
     pub fn current_rto(&self, qd: QDesc) -> Result<Duration, Fail> {
         let inner = self.inner.borrow();
         let qtable: Ref<IoQueueTable<InetQueue>> = inner.qtable.borrow();
