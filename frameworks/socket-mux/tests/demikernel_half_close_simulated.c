@@ -1,21 +1,27 @@
-/* SIMULATED write half-close, readiness, release and pipelined sends, NOT
+/* SIMULATED write half-close, readiness, release, pipelined and long sends, NOT
  * real-backend evidence: the actual adapter compiled against link-local doubles of the
  * native C ABI. The doubles model the native close/shutdown semantics (close
  * frees a connection's qd and ends its pop with ECANCELED, a listener keeps
  * its qd, SHUT_WR queues a FIN, SO_LINGER {1, 0} aborts at close, and freed
  * qds are handed out again oldest first once 16384 distinct qds were handed
- * out). No native stack, EAL or device is started. */
+ * out). With a send buffer size a push is taken or refused (EBUSY) at once, by
+ * the bytes held, and says so at the next poll, as native does. No native
+ * stack, EAL or device is started. */
 #include "../src/demikernel.c"
 #include <assert.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
+#include <sys/wait.h>
 #define ERROR(call, e) do { errno = 0; assert((call) == -1); assert(errno == (e)); } while (0)
 #define NATIVE_QDS (QLIMIT + 512)
 #define NATIVE_FRESH_QDS (QLIMIT - QBASE) /* The native reuse threshold this run sets. */
 #define TOKENS 524288
 #define MSS 4
 int mux_backend;
-static int allocs, frees, pushes, socket_calls;
+static int allocs, frees, pushes, socket_calls, mss_calls, room_calls, waits;
+/* Test hooks: the allocation and the push from now on that fail, 1 the next. */
+static int alloc_fails, push_fails, lie_about_room;
 /* forced_qd: test hook handing out one given qd next, e.g. one beyond the table. */
 static int push_submit_error, shutdown_error, forced_qd, cancel_on_close = 1;
 static int next_qd = QBASE, free_qds[NATIVE_QDS], free_head, free_tail;
@@ -27,6 +33,8 @@ static struct {
     int closes, shutdowns, last_how, setsockopts;
     unsigned gen;
     char log[64];
+    /* The send buffer, 0 for none, and what it holds; bytes taken so far. */
+    size_t sndbuf, held, taken;
 } native[NATIVE_QDS];
 static unsigned next_token, first_live_token = 1;
 static struct {
@@ -35,7 +43,10 @@ static struct {
     demi_opcode_t op;
     demi_qresult_t qr;
     char data[MSS + 1];
+    int refused;
 } fake[TOKENS];
+/* Byte `at` of every stream of the long sends: no two neighbours alike. */
+static char pattern(size_t at) { return (char)(at * 7 + at / 251); }
 static void note(int qd, const char *what)
 {
     assert(strlen(native[qd].log) + strlen(what) < sizeof(native[qd].log));
@@ -73,20 +84,24 @@ int demi_init(int argc, char *const argv[]) { (void)argc; (void)argv; abort(); }
 /* Pipeline cases: demi_poll, the only call that runs the stack, completes
  * every outstanding push, with poll_push_error as its result. */
 static int poll_completes_pushes, poll_push_error, polls;
+static int poll_resets; /* The connection whose pop the next poll fails. */
 int demi_poll(void)
 {
     assert(is_owner);
     ++polls;
     for (unsigned t = first_live_token; poll_completes_pushes && t <= next_token; ++t)
         if (fake[t].op == DEMI_OPC_PUSH && !fake[t].ready && !fake[t].consumed) {
-            if (!poll_push_error) note(fake[t].fd, fake[t].data);
-            complete(t, poll_push_error);
+            if (!poll_push_error && !native[fake[t].fd].sndbuf) note(fake[t].fd, fake[t].data);
+            complete(t, poll_push_error ? poll_push_error : fake[t].refused);
         }
+    if (poll_resets) complete(sockets[poll_resets].pop.qt, ECONNRESET);
+    poll_resets = 0;
     return 0;
 }
 int demi_try_wait(demi_qresult_t *qr, demi_qtoken_t qt)
 {
     assert(is_owner && qr != NULL);
+    ++waits;
     assert(qt && qt <= next_token && !fake[qt].consumed);
     if (fake[qt].wait_error) return fake[qt].wait_error;
     if (!fake[qt].ready) return EAGAIN;
@@ -178,11 +193,26 @@ int demi_push(demi_qtoken_t *qt, int fd, const demi_sgarray_t *sga)
     assert(sga->sga_buf && sga->sga_numsegs == 1 && sga->sga_segs[0].sgaseg_len <= MSS);
     ++pushes;
     if (push_submit_error) return push_submit_error;
+    if (push_fails && !--push_fails) return EIO;
     submit(qt, fd, DEMI_OPC_PUSH);
-    memcpy(fake[*qt].data, sga->sga_segs[0].sgaseg_buf, sga->sga_segs[0].sgaseg_len);
+    const char *data = sga->sga_segs[0].sgaseg_buf;
+    size_t n = sga->sga_segs[0].sgaseg_len;
+    memcpy(fake[*qt].data, data, n);
+    if (!native[fd].sndbuf) return 0;
+    if (native[fd].held + n > native[fd].sndbuf) { fake[*qt].refused = EBUSY; return 0; }
+    for (size_t i = 0; i < n; ++i) assert(lie_about_room || data[i] == pattern(native[fd].taken + i));
+    native[fd].held += n;
+    native[fd].taken += n;
     return 0;
 }
-int demi_tcp_mss(int fd, size_t *mss) { assert(native[fd].connected); *mss = MSS; return 0; }
+int demi_tcp_mss(int fd, size_t *mss) { ++mss_calls; assert(native[fd].connected); *mss = MSS; return 0; }
+int demi_tcp_send_room(int fd, size_t *room)
+{
+    ++room_calls;
+    assert(native[fd].connected);
+    *room = lie_about_room ? (size_t)lie_about_room : native[fd].sndbuf - native[fd].held;
+    return 0;
+}
 int demi_getsockname(int fd, struct sockaddr *a, socklen_t *n)
 {
     assert(live(fd));
@@ -193,6 +223,7 @@ int demi_getsockname(int fd, struct sockaddr *a, socklen_t *n)
 int demi_getpeername(int fd, struct sockaddr *a, socklen_t *n) { return demi_getsockname(fd, a, n); }
 demi_sgarray_t demi_sgaalloc(size_t n)
 {
+    if (alloc_fails && !--alloc_fails) return (demi_sgarray_t){0};
     ++allocs;
     void *p = malloc(n ? n : 1); assert(p);
     return (demi_sgarray_t){.sga_buf = p, .sga_numsegs = 1, .sga_segs = {{p, n}}};
@@ -831,6 +862,273 @@ static void pipeline_cases(void)
     assert(!mux_close(fd) && !strcmp(native[fd].log, "abcdefgh|FIN|close"));
     assert(allocs == frees);
 }
+static int open_pushes(int fd)
+{
+    int n = 0;
+    for (int i = 0; i < more_count; ++i) n += more_pushes[i].fd == fd;
+    assert(n == sockets[fd].more);
+    return !!sockets[fd].push.pending + n;
+}
+static int buffered(size_t sndbuf)
+{
+    int fd = connected();
+    native[fd].sndbuf = sndbuf;
+    return fd;
+}
+/* The next `len` bytes of the stream, in iovecs that no segment lines up with,
+ * empty ones between them; what lies behind them must not be sent. */
+static ssize_t send_next(int fd, size_t len)
+{
+    static char data[8192];
+    struct iovec iov[256];
+    int count = 0;
+    assert(len <= sizeof(data));
+    for (size_t i = 0; i < len; ++i) data[i] = pattern(native[fd].taken + i);
+    for (size_t at = 0, piece = 1; at < len; piece = piece % 97 + 5) {
+        size_t n = piece < len - at ? piece : len - at;
+        iov[count++] = (struct iovec){data + at, n};
+        iov[count++] = (struct iovec){NULL, 0};
+        assert(count < 255);
+        at += n;
+    }
+    struct msghdr msg = {.msg_iov = iov, .msg_iovlen = (size_t)count};
+    ssize_t rc = mux_sendmsg(fd, &msg, MSG_NOSIGNAL);
+    memset(data, 0x55, sizeof(data)); /* The caller has its buffer back. */
+    return rc;
+}
+static void long_cases(void)
+{
+    enum { MOST = SEND_SEGMENTS * MSS };
+    poll_completes_pushes = 1;
+    /* A long send is taken by one call and completes in one poll. */
+    int fd = buffered(4096);
+    int before = pushes, polled = polls;
+    assert(send_next(fd, 299) == 299 && native[fd].taken == 299);
+    assert(pushes == before + 75 && open_pushes(fd) == 75 && polls == polled);
+    assert(poll_events(fd, EPOLLOUT) == EPOLLOUT && polls == polled + 1);
+    assert(!tx_open(&sockets[fd]) && allocs == frees);
+    /* One call takes so much and no more; the next one polls once first. */
+    polled = polls;
+    assert(send_next(fd, 2 * MOST) == MOST && open_pushes(fd) == SEND_SEGMENTS && polls == polled);
+    assert(send_next(fd, MOST) == MOST && open_pushes(fd) == SEND_SEGMENTS && polls == polled + 1);
+    assert(!mux_sync() && allocs == frees);
+
+    /* Pushes still open: not writable, and EAGAIN after one poll. */
+    poll_completes_pushes = 0;
+    assert(send_next(fd, 40) == 40);
+    assert(!poll_events(fd, EPOLLOUT));
+    ERROR(send_next(fd, 1), EAGAIN);
+    assert(open_pushes(fd) == 10);
+    poll_completes_pushes = 1;
+    assert(poll_events(fd, EPOLLOUT) == EPOLLOUT && allocs == frees);
+
+    /* The send buffer takes 12 segments of these 100 bytes. The 13th, which
+     * is refused, waits here: not writable until the peer makes room. */
+    native[fd].sndbuf = native[fd].held + 50;
+    before = pushes;
+    assert(send_next(fd, 100) == 48 && pushes == before + 12);
+    assert(!mux_sync() && send_next(fd, 100) == MSS && pushes == before + 13);
+    for (int i = 0; i < 5; ++i) {
+        assert(!poll_events(fd, EPOLLOUT));
+        ERROR(send_next(fd, 100), EAGAIN);
+    }
+    native[fd].held -= 60;
+    assert(!mux_sync() && poll_events(fd, EPOLLOUT) == EPOLLOUT && !tx_open(&sockets[fd]));
+    assert(send_next(fd, 100) == 56 && !mux_sync() && allocs == frees);
+    assert(!mux_close(fd) && !strcmp(native[fd].log, "|FIN|close") && !sockets[fd].used);
+
+    /* Without a send buffer size one segment at a time, as ever. */
+    fd = connected();
+    assert(mux_write(fd, "abcdefghij", 10) == MSS && open_pushes(fd) == 1);
+    assert(!mux_close(fd) && !mux_sync() && !strcmp(native[fd].log, "abcd|FIN|close"));
+
+    /* A send of one segment costs what it did: no query of the room. */
+    fd = buffered(4096);
+    int calls[] = {allocs, frees, pushes, polls, mss_calls, room_calls, waits};
+    for (int i = 0; i < 10; ++i) assert(send_next(fd, 1 + i % MSS) == 1 + i % MSS && !mux_sync());
+    int now[] = {allocs, frees, pushes, polls, mss_calls, room_calls, waits};
+    for (int i = 0; i < 7; ++i) {
+        assert(now[i] - calls[i] == (i == 5 ? 0 : 10));
+        calls[i] = now[i];
+    }
+    assert(!mux_close(fd));
+
+    /* Many connections send in one round: each its whole message, after one
+     * poll that completes the one before. Short sends don't poll. */
+    int fds[20];
+    for (int i = 0; i < 20; ++i) fds[i] = buffered(4096);
+    polled = polls;
+    for (int i = 0; i < 20; ++i) {
+        assert(send_next(fds[i], MOST) == MOST && polls == polled + i);
+        assert(open_pushes(fds[i]) == SEND_SEGMENTS && (!i || !tx_open(&sockets[fds[i - 1]])));
+    }
+    assert(send_next(fds[0], MSS) == MSS && polls == polled + 19 && open_pushes(fds[19]) == SEND_SEGMENTS);
+    /* A long send that no poll completes leaves the others one segment. */
+    poll_completes_pushes = 0;
+    assert(send_next(fds[1], 100) == MSS && open_pushes(fds[19]) == SEND_SEGMENTS);
+    poll_completes_pushes = 1;
+    assert(!mux_sync() && !more_count && allocs == frees);
+    /* Sends of a few segments share the table: no poll until one doesn't fit. */
+    polled = polls;
+    for (int i = 0; i < 20; ++i) assert(send_next(fds[i], 7 * MSS - 1) == 7 * MSS - 1 && open_pushes(fds[i]) == 7);
+    assert(polls == polled && more_count == 120);
+    complete(sockets[fds[3]].push.qt, 0);
+    for (int i = 0; i < more_count; ++i) if (more_pushes[i].fd == fds[3]) complete(more_pushes[i].push.qt, 0);
+    poll_completes_pushes = 0;
+    assert(!mux_sync() && !tx_open(&sockets[fds[3]]) && more_count == 114);
+    for (int i = 0; i < 20; ++i) assert(i == 3 || open_pushes(fds[i]) == 7);
+    poll_completes_pushes = 1;
+    polled = polls;
+    assert(send_next(fds[3], 14 * MSS) == 14 * MSS && polls == polled && more_count == SEND_SEGMENTS - 1);
+    fd = buffered(4096); /* Its connect polled: all of those are done. */
+    assert(!more_count && send_next(fd, 100) == 100 && send_next(fds[0], 103 * MSS) == 103 * MSS);
+    polled = polls;
+    assert(more_count == 126 && send_next(fds[1], 3 * MSS) == 3 * MSS && polls == polled + 1 && more_count == 2);
+    assert(!mux_close(fd));
+    for (int i = 0; i < 20; ++i) assert(!mux_close(fds[i]));
+    assert(!mux_sync() && !admitted && !more_count && allocs == frees);
+
+    /* The poll before a long send finds this connection reset: no push. */
+    fd = buffered(4096);
+    int other = buffered(4096);
+    char byte;
+    ERROR(mux_read(fd, &byte, 1), EAGAIN);
+    assert(send_next(other, MOST) == MOST);
+    before = pushes;
+    polled = polls;
+    poll_resets = fd;
+    ERROR(send_next(fd, 100), ECONNRESET);
+    assert(pushes == before && polls == polled + 1 && send_next(other, 100) == 100 && !mux_close(fd) && !mux_close(other));
+    assert(!mux_sync() && !admitted && allocs == frees);
+
+    /* No buffer for the fourth segment: three are taken, nothing is lost. */
+    fd = buffered(4096);
+    alloc_fails = 4;
+    assert(send_next(fd, 100) == 3 * MSS && !alloc_fails);
+    assert(send_next(fd, 100) == 100 && !mux_sync() && allocs == frees);
+
+    /* Writable only once every push of the send has its result. */
+    poll_completes_pushes = 0;
+    assert(send_next(fd, 100) == 100);
+    complete(sockets[fd].push.qt, 0);
+    assert(!poll_events(fd, EPOLLOUT) && open_pushes(fd) == 24);
+    ERROR(send_next(fd, 1), EAGAIN);
+    poll_completes_pushes = 1;
+    assert(poll_events(fd, EPOLLOUT) == EPOLLOUT && !open_pushes(fd));
+
+    /* The FIN and the close wait for every push. */
+    poll_completes_pushes = 0;
+    assert(send_next(fd, 100) == 100 && !mux_shutdown(fd, SHUT_WR) && !native[fd].shutdowns);
+    complete(sockets[fd].push.qt, 0);
+    assert(!mux_sync() && !native[fd].shutdowns && open_pushes(fd) == 24);
+    assert(!mux_close(fd) && !native[fd].closes);
+    complete(more_pushes[0].push.qt, 0);
+    assert(!mux_sync() && !native[fd].closes && open_pushes(fd) == 23);
+    poll_completes_pushes = 1;
+    assert(!mux_sync() && !strcmp(native[fd].log, "|FIN|close") && !sockets[fd].used);
+    fd = buffered(4096);
+    assert(send_next(fd, 100) == 100 && !mux_shutdown(fd, SHUT_WR) && !native[fd].shutdowns);
+    assert(!mux_sync() && native[fd].shutdowns == 1 && !mux_close(fd) && !admitted);
+
+    /* A reset with pushes open: reported once, every buffer back, close at once. */
+    for (int first = 0; first < 3; ++first) {
+        fd = buffered(4096);
+        assert(send_next(fd, 100) == 100);
+        poll_push_error = ECONNRESET;
+        assert(!mux_sync() && !more_count && allocs == frees);
+        poll_push_error = 0;
+        reported_once(fd, first, ECONNRESET);
+        assert(!mux_close(fd) && !sockets[fd].used);
+        /* The same with the socket closed first. */
+        fd = buffered(4096);
+        assert(send_next(fd, 100) == 100 && !mux_close(fd) && sockets[fd].used);
+        poll_push_error = first ? ECONNRESET : 0;
+        assert(!mux_sync() && !sockets[fd].used && allocs == frees);
+        poll_push_error = 0;
+    }
+    assert(!admitted);
+
+    /* The third push fails at submission, in doubt: two are reported, then
+     * the error; its buffer is never freed and the FIN never sent. */
+    fd = buffered(4096);
+    push_fails = 3;
+    assert(send_next(fd, 100) == 2 * MSS);
+    ERROR(send_next(fd, 100), EIO);
+    assert(!mux_sync() && !mux_close(fd) && !mux_sync() && !native[fd].closes && sockets[fd].used);
+    assert(allocs == frees + 1 && !more_count);
+
+    /* A token without a result keeps its buffer and the connection, not the
+     * other pushes of the send. */
+    fd = buffered(4096);
+    assert(send_next(fd, 100) == 100);
+    fake[more_pushes[1].push.qt].wait_error = EINVAL;
+    assert(!mux_sync() && !open_pushes(fd) && sockets[fd].terminal == EINVAL);
+    assert(allocs == frees + 2);
+    assert(!mux_close(fd) && !mux_sync() && !native[fd].closes);
+
+    /* A push refused although native had room, the first or a later one, would
+     * be a hole in the stream. */
+    fflush(stdout);
+    for (int i = 0; i < 2; ++i) {
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            fd = buffered(i ? 10 : 3);
+            lie_about_room = 100;
+            (void)!freopen("/dev/null", "w", stderr);
+            assert(send_next(fd, 6) == 6 && (!i || (!mux_sync() && send_next(fd, 6) == 6)));
+            mux_sync();
+            _exit(0);
+        }
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    }
+}
+/* Sends of any length against a peer that reads when it likes: the double
+ * checks every byte, and the adapter must neither lose nor hold one. */
+static void random_cases(void)
+{
+    enum { CONNECTIONS = 24 };
+    int fds[CONNECTIONS];
+    size_t offered[CONNECTIONS] = {0};
+    unsigned x = 12345;
+    poll_completes_pushes = 1;
+    for (int i = 0; i < CONNECTIONS; ++i) fds[i] = buffered(MSS + 211u * (unsigned)i);
+    for (int step = 0; step < 12000; ++step) {
+        x = x * 1103515245u + 12345u;
+        int i = (int)((x >> 8) % CONNECTIONS), fd = fds[i];
+        unsigned what = (x >> 16) % 16;
+        size_t room = native[fd].sndbuf - native[fd].held, len = 1 + (x >> 20) % (what & 1 ? 12 : 900);
+        if (what < 8) {
+            /* A segment refused and held here is in offered, not yet in taken. */
+            if (tx_open(&sockets[fd]) && offered[i] != native[fd].taken) continue;
+            ssize_t rc = send_next(fd, len);
+            if (rc < 0) assert(errno == EAGAIN);
+            else {
+                size_t one = len < MSS ? len : MSS;
+                assert(rc > 0 && (size_t)rc <= len && ((size_t)rc <= room || (size_t)rc <= one));
+                assert((size_t)rc == len || rc % MSS == 0);
+                offered[i] += (size_t)rc;
+            }
+        } else if (what < 12) native[fd].held -= native[fd].held ? 1 + (x >> 20) % native[fd].held : 0;
+        else {
+            assert(!mux_sync());
+            for (int j = 0; j < CONNECTIONS; ++j) {
+                /* Only a refused segment is left, or its second push. */
+                size_t kept = offered[j] - native[fds[j]].taken;
+                assert(kept <= MSS && open_pushes(fds[j]) <= 1);
+                assert(!kept || tx_open(&sockets[fds[j]]));
+            }
+        }
+    }
+    for (int i = 0; i < CONNECTIONS; ++i) native[fds[i]].held = 0;
+    assert(!mux_sync() && !mux_sync());
+    for (int i = 0; i < CONNECTIONS; ++i) {
+        assert(offered[i] == native[fds[i]].taken && offered[i] > 100);
+        assert(!mux_close(fds[i]));
+    }
+    assert(!mux_sync() && !admitted && !more_count && allocs == frees);
+}
 int main(int argc, char **argv)
 {
     const char *name = argc > 1 ? argv[1] : "";
@@ -845,6 +1143,8 @@ int main(int argc, char **argv)
     else if (!strcmp(name, "capacity")) capacity_cases();
     else if (!strcmp(name, "reuse")) reuse_cases();
     else if (!strcmp(name, "pipeline")) pipeline_cases();
+    else if (!strcmp(name, "long")) long_cases();
+    else if (!strcmp(name, "random")) random_cases();
     else return 2;
     printf("SIMULATED: %s cases passed\n", name);
     return 0;

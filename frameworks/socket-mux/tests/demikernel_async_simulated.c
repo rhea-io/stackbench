@@ -158,6 +158,7 @@ int demi_push(demi_qtoken_t *qt, int fd, const demi_sgarray_t *sga)
     return submit(qt, fd, DEMI_OPC_PUSH);
 }
 int demi_tcp_mss(int fd, size_t *mss) { (void)fd; assert(is_owner); *mss = 3; return 0; }
+int demi_tcp_send_room(int fd, size_t *room) { (void)fd; assert(is_owner); *room = 0; return 0; }
 int demi_getsockname(int fd, struct sockaddr *a, socklen_t *n)
 {
     (void)fd; assert(is_owner);
