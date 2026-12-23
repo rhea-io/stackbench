@@ -39,10 +39,14 @@ if(BACKEND STREQUAL "caladan" OR BACKEND STREQUAL "seastar")
     # builtin. All other builtins (memcpy, strlen, ...) stay, to be inlined. A
     # compiler ignores names it doesn't know; the stdio names Clang ignores, its
     # optimizer still rewrites, but only into each other.
+    # Seastar still turns off every builtin, as when its programs were measured.
     function(stack_executor_wrap target)
+        if(BACKEND STREQUAL "seastar")
+            target_compile_options(${target} INTERFACE -fno-builtin)
+        endif()
         foreach(symbol IN LISTS ARGN)
             target_link_options(${target} INTERFACE "LINKER:--wrap=${symbol}")
-            if(NOT symbol MATCHES "^_Z") # mangled operators are no builtin names
+            if(BACKEND STREQUAL "caladan" AND NOT symbol MATCHES "^_Z") # mangled operators are no builtin names
                 target_compile_options(${target} INTERFACE "-fno-builtin-${symbol}")
             endif()
         endforeach()
