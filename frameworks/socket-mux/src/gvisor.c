@@ -42,6 +42,7 @@ static int global_fini(void)
     if (!rc) initialized = 0;
     return rc;
 }
+/* For exits that skip the executor's cleanup: exit() in the entry, or no executor. */
 static void destroy(void) { (void)global_fini(); }
 static int global_init(int argc)
 {

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bounded offline adapter contracts: native ABI mocked, no NIC or Go toolchain."""
 from pathlib import Path
+import errno
 import os
 import re
 import subprocess
@@ -36,13 +37,15 @@ with tempfile.TemporaryDirectory(prefix="gvisor-contract-") as temp:
 #include "stack_exec_backend.h"
 #define FD 100000003
 #define EP 100000005
-static int calls, fini, wait_timeout, error, empty, yields, sized;
+static int calls, fini, fini_error, wait_timeout, error, empty, yields, sized;
 static struct epoll_event saved;
 int gvisor_set_send_buffer(char *bytes)
 { assert(!calls); if(!bytes) { sized=0; return 0; } if(strcmp(bytes,"33554432")) return -EINVAL; sized=1; return 0; }
 int gvisor_init(char *dev, char *addr, char *gw)
 { assert(!strcmp(dev,"mock0") && !strcmp(addr,"192.0.2.2/24") && !gw); ++calls; return 0; }
-int gvisor_fini(void) { ++fini; return 0; }
+static int reporting;
+static void event(const char *text) { if(reporting && write(1,text,strlen(text))<0) _exit(99); }
+int gvisor_fini(void) { ++fini; event("fini "); return -fini_error; }
 int gvisor_socket(int d,int t,int p)
 { assert(d==AF_INET && t==SOCK_STREAM && !p); ++calls; return FD; }
 int gvisor_close(int fd) { assert(fd==FD || fd==EP); ++calls; return 0; }
@@ -165,6 +168,99 @@ int main(void)
     ERROR(lem_close(FD),EPERM);
 }
 '''
+    # How a process ends: argv[1] names what the entry does, argv[2] how main leaves.
+    ending = r'''
+#include <pthread.h>
+#include <stdio.h>
+static const char *scenario;
+static int is(const char *name) { return !strcmp(scenario,name); }
+void *__real_calloc(size_t count,size_t size);
+void *__wrap_calloc(size_t count,size_t size) { return is("no-memory") ? NULL : __real_calloc(count,size); }
+static int entry(int argc,char **argv);
+static int leave(int (*run)(int,char **,int (*)(int,char **)),char **argv)
+{
+    int ret=run(1,argv,entry);
+    char text[32]; snprintf(text,sizeof(text),"returned:%d ",ret); event(text);
+    return ret<0 ? 71 : ret;
+}
+static void begin(char **argv)
+{
+    alarm(10);
+    scenario=argv[1]; reporting=1;
+    setenv("GVISOR_ADDRESS","192.0.2.2/24",1); unsetenv("GVISOR_GATEWAY"); unsetenv("GVISOR_SEND_BUFFER");
+    if(is("no-init")) unsetenv("GVISOR_INTERFACE"); else setenv("GVISOR_INTERFACE","mock0",1);
+}
+'''
+    controller = ending + r'''
+#include "socket_mux.h"
+#include "socket_mux_worker.h"
+static pthread_barrier_t step;
+static pthread_t thread;
+/* As SPDK's EAL threads: an owner the executor doesn't know. */
+static void *owner(void *arg)
+{
+    (void)arg;
+    struct gvisor_thread_initializer t={.index=0};
+    assert(!mux_thread_init(&t));
+    pthread_barrier_wait(&step); pthread_barrier_wait(&step);
+    assert(!mux_gvisor_worker_fini());
+    return NULL;
+}
+static void serve(struct mux_worker *w,void *arg) { (void)arg; mux_worker_ready(w); }
+static int entry(int argc,char **argv)
+{
+    (void)argc; (void)argv;
+    event("entry ");
+    if(is("exits")) exit(5);
+    if(is("cleanup-fails") || is("both-fail")) fini_error=EIO;
+    if(is("live-owner")) {
+        assert(!pthread_barrier_init(&step,NULL,2) && !pthread_create(&thread,NULL,owner,NULL));
+        pthread_barrier_wait(&step);
+    } else if(!mux_worker_active()) {
+        struct mux_worker_config config={.cpu=-1};
+        struct mux_worker_group *group=NULL;
+        assert(!mux_workers_start(&group,1,&config,serve) && !mux_workers_join(group));
+    }
+    if(is("ends-it-itself")) assert(!mux_fini());
+    return is("fails") || is("both-fail") ? 7 : 0;
+}
+int main(int argc,char **argv)
+{
+    assert(argc==3);
+    begin(argv);
+    int status=leave(is("worker-run") ? mux_worker_run : mux_controller_run,argv);
+    if(is("live-owner")) { pthread_barrier_wait(&step); assert(!pthread_join(thread,NULL)); }
+    if(!strcmp(argv[2],"_exit")) _exit(status);
+    return status;
+}
+'''
+    libevent_controller = ending + r'''
+static int entry(int argc,char **argv) { (void)argc; (void)argv; event("entry "); return is("fails") ? 7 : 0; }
+int main(int argc,char **argv) { assert(argc==3); begin(argv); return leave(stack_controller_run,argv); }
+'''
+    busy, broken = (f"socket-mux gvisor: ending the netstack: {os.strerror(e)}\n" for e in (errno.EBUSY, errno.EIO))
+    # The netstack ends once, on the controller, before the run returns: a caller may _exit() then, as h2o does.
+    socket_endings = [
+        ("serves", "_exit", "entry fini returned:0", 0, ""),
+        ("serves", "return", "entry fini returned:0", 0, ""),
+        ("worker-run", "_exit", "entry fini returned:0", 0, ""),
+        ("fails", "_exit", "entry fini returned:7", 7, ""),
+        ("ends-it-itself", "return", "entry fini returned:0", 0, ""),
+        ("no-init", "return", f"returned:{-errno.EINVAL}", 71, ""),
+        ("no-memory", "_exit", f"fini returned:{-errno.ENOMEM}", 71, ""),
+        # exit() in the entry leaves it to the exit handler.
+        ("exits", "return", "entry fini", 5, ""),
+        # An owner still runs: refused, not waited for. The exit handler ends the netstack if the owner is gone by then.
+        ("live-owner", "_exit", f"entry returned:{-errno.EBUSY}", 71, busy),
+        ("live-owner", "return", f"entry returned:{-errno.EBUSY} fini", 71, busy),
+        ("cleanup-fails", "_exit", f"entry fini returned:{-errno.EIO}", 71, broken),
+        ("both-fail", "_exit", "entry fini returned:7", 7, broken),
+    ]
+    # libevent-mux has no hook for the executor: its exit handler ends the netstack.
+    libevent_endings = [
+        ("serves", "return", "entry returned:0 fini", 0, ""),
+        ("fails", "return", "entry returned:7 fini", 7, ""),
+    ]
     # Mock libevent's event-map boundary, not its allocation/hash implementation.
     (tmp / "event2").mkdir()
     (tmp / "event2/event-config.h").write_text("")
@@ -172,14 +268,22 @@ int main(void)
     (tmp / "event2/event.h").write_text("#include <sys/time.h>\n#define EV_READ 2\n#define EV_WRITE 4\n")
     (tmp / "event-internal.h").write_text('#include <event2/event.h>\nstruct event_base { void *evbase; };\n')
     (tmp / "evmap-internal.h").write_text('void evmap_io_active_(struct event_base *, int, short);\n')
-    for name, body, includes, sources in [
-        ("socket", socket, ["frameworks/socket-mux/src/include"], ["frameworks/socket-mux/src/gvisor.c", "frameworks/socket-mux/src/socket_mux.c", "frameworks/socket-mux/src/stack_exec_backend.c", "frameworks/stack-executor/src/stack_exec.c"]),
-        ("libevent", libevent, ["frameworks/libevent-mux/include", "frameworks/libevent-mux/src"], ["frameworks/libevent-mux/src/gvisor.c", "frameworks/libevent-mux/src/native_event.c"]),
+    socket_sources = ["frameworks/socket-mux/src/gvisor.c", "frameworks/socket-mux/src/socket_mux.c", "frameworks/socket-mux/src/stack_exec_backend.c", "frameworks/stack-executor/src/stack_exec.c"]
+    for name, body, includes, sources, endings in [
+        ("socket", socket, ["frameworks/socket-mux/src/include"], socket_sources, []),
+        ("libevent", libevent, ["frameworks/libevent-mux/include", "frameworks/libevent-mux/src"], ["frameworks/libevent-mux/src/gvisor.c", "frameworks/libevent-mux/src/native_event.c"], []),
+        ("socket-ending", controller, ["frameworks/socket-mux/src/include"], socket_sources, socket_endings),
+        ("libevent-ending", libevent_controller, ["frameworks/libevent-mux/include", "frameworks/libevent-mux/src"], ["frameworks/libevent-mux/src/gvisor.c", "frameworks/stack-executor/src/stack_exec.c"], libevent_endings),
     ]:
         test = tmp / f"{name}.c"
         test.write_text(common + body)
-        run(os.environ.get("CC", "cc"), "-DUSE_GVISOR", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-pthread", f"-I{SDK}", f"-I{tmp}", f"-I{ROOT / 'frameworks/stack-executor/include'}", *[f"-I{ROOT / p}" for p in includes], str(test), str(tmp / "mocks.c"), *[str(ROOT / p) for p in sources], "-o", str(tmp / name))
-        run(str(tmp / name))
+        run(os.environ.get("CC", "cc"), "-DUSE_GVISOR", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-pthread", f"-I{SDK}", f"-I{tmp}", f"-I{ROOT / 'frameworks/stack-executor/include'}", *[f"-I{ROOT / p}" for p in includes], str(test), str(tmp / "mocks.c"), *[str(ROOT / p) for p in sources], *(["-Wl,--wrap=calloc"] if endings else []), "-o", str(tmp / name))
+        for scenario, leave, events, status, message in endings:
+            ended = subprocess.run([str(tmp / name), scenario, leave], capture_output=True, text=True, timeout=30)
+            assert (ended.stdout.split(), ended.returncode, ended.stderr) == (events.split(), status, message), \
+                (name, scenario, leave, ended)
+        if not endings:
+            run(str(tmp / name))
         if name == "socket":
             run(str(tmp / name), "33554432")
         print(f"{name}: PASS")

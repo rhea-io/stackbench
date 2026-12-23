@@ -1,6 +1,10 @@
 #include "socket_mux.h"
 #include "stack_exec_backend.h"
 #include "backend_context.h"
+#if defined(USE_GVISOR)
+#include <stdio.h>
+#include <string.h>
+#endif
 
 static BACKEND_THREAD_INITIALIZER initializer(const struct stack_worker_config *config)
 {
@@ -87,6 +91,16 @@ int stack_exec_backend_thread_fini(void)
 }
 #if defined(USE_NTCP)
 int stack_exec_backend_owners(unsigned count) { return mux_ntcp_owners(count) ? -mux_errno() : 0; }
+#endif
+#if defined(USE_GVISOR)
+int stack_exec_backend_global_fini(void)
+{
+    if (!mux_fini()) return 0;
+    int error = mux_errno();
+    /* The entry's own status may hide it. */
+    fprintf(stderr, "socket-mux gvisor: ending the netstack: %s\n", strerror(error));
+    return -error;
+}
 #endif
 #if defined(USE_CALADAN)
 extern void *mux_caladan_execution_worker(void);

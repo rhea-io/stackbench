@@ -30,6 +30,12 @@ int stack_exec_backend_errno(void);
  * configured address; stack_workers_start refuses such groups. */
 int stack_exec_backend_owners(unsigned count);
 #endif
+#if defined(USE_GVISOR)
+/* Ends what init began: called on init's thread once the entry returned, also
+ * when starting the entry failed. Zero, also if nothing is left to end, or
+ * negative errno. Weak: libevent-mux has none and ends it at exit(). */
+int stack_exec_backend_global_fini(void) __attribute__((weak));
+#endif
 #if defined(USE_CALADAN)
 int stack_exec_backend_in_runtime(void);
 void *stack_exec_backend_current_worker(void);

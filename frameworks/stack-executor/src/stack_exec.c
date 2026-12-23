@@ -504,6 +504,15 @@ static void root_run(struct stack_worker *worker, void *arg)
     stack_worker_ready(worker);
     root->status = root->fn(root->argc, root->argv);
 }
+/* As in stack_exec_dpdk.c, a failed cleanup fails a run that succeeded. */
+static int run_end(int ret)
+{
+#if defined(USE_GVISOR)
+    int fini = stack_exec_backend_global_fini ? stack_exec_backend_global_fini() : 0;
+    if (!ret) ret = fini;
+#endif
+    return ret;
+}
 static int run_entry(int argc, char **argv, int (*entry)(int, char **), int controller)
 {
     if (stack_worker_active()) return -EPERM;
@@ -516,13 +525,13 @@ static int run_entry(int argc, char **argv, int (*entry)(int, char **), int cont
     if (ret < 0) return ret == -1 ? -stack_exec_backend_errno() : ret;
     int app_argc = split;
     char **app_argv = calloc((size_t)app_argc + 1, sizeof(*app_argv));
-    if (!app_argv) return -ENOMEM;
+    if (!app_argv) return run_end(-ENOMEM);
     app_argv[0] = argv[0];
     for (int i = 1; i < app_argc; ++i) app_argv[i] = argv[i];
     if (controller) {
         ret = entry(app_argc, app_argv);
         free(app_argv);
-        return ret;
+        return run_end(ret);
     }
     struct root_entry root = {app_argc, app_argv, entry, 0};
     struct stack_worker_config cfg = {.cpu = -1, .arg = &root};
@@ -533,7 +542,7 @@ static int run_entry(int argc, char **argv, int (*entry)(int, char **), int cont
         if (!ret) ret = joined;
     }
     free(app_argv);
-    return ret ? ret : root.status;
+    return run_end(ret ? ret : root.status);
 }
 
 int stack_worker_run(int argc, char **argv, int (*entry)(int, char **))
