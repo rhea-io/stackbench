@@ -12,8 +12,9 @@ for forbidden in ("mux_", "kb_receive(", "kb_transmit(", "poll(", "yield(", "sle
     assert forbidden not in helper, forbidden
 for operation in ("knot_pkt_parse", "knot_layer_begin", "knot_layer_consume", "knot_layer_produce", "knot_layer_finish", "mp_flush"):
     assert operation in helper, operation
-assert helper.index("kb_guard_enter") < helper.index("rcu_register_thread") < helper.index("knot_pkt_parse")
-assert helper.index("knot_layer_finish") < helper.index("mp_flush") < helper.index("rcu_unregister_thread") < helper.index("kb_guard_exit")
+assert helper.index("kb_guard_enter") < helper.index("reader_begin") < helper.index("knot_pkt_parse")
+assert helper.index("knot_layer_finish") < helper.index("mp_flush") < helper.index("kb_guard_exit")
+assert "rcu_unregister_thread" not in helper  # a thread stays registered between its queries
 for forbidden in ("KNOT_OPCODE_QUERY", "KNOT_RRTYPE_AXFR", "KNOT_RRTYPE_IXFR", "KNOT_RRTYPE_TSIG", "query->tsig_rr"):
     assert helper.index(forbidden) < helper.index("knot_layer_begin"), forbidden
 assert "mux_worker_spawn" not in runtime

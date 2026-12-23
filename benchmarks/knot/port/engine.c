@@ -1,6 +1,7 @@
 #include "knot_bench.h"
 
 #include <assert.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <time.h>
 #include <urcu.h>
@@ -25,6 +26,24 @@ struct kb_query {
 	struct mempool pool;
 	bool native_tls;
 };
+
+/* A worker without native TLS of its own answers on whichever native thread
+ * carries it, one of Caladan's kthreads. Each registers with RCU at its first
+ * query and stays registered until it ends, as Knot's threads do. */
+static pthread_key_t reader;
+static pthread_once_t reader_once = PTHREAD_ONCE_INIT;
+static void reader_end(void *registered) { (void)registered; rcu_unregister_thread(); }
+static void reader_init(void)
+{
+	if (pthread_key_create(&reader, reader_end) != 0) { abort(); }
+}
+static void reader_begin(void)
+{
+	if (pthread_getspecific(reader) == NULL) {
+		rcu_register_thread();
+		if (pthread_setspecific(reader, &reader) != 0) { abort(); }
+	}
+}
 
 static void *pool_alloc(void *pool, size_t size) { return mp_alloc(pool, size); }
 static void pool_free(void *ptr) { (void)ptr; }
@@ -106,6 +125,7 @@ static int load_zones(struct kb_engine *engine)
 struct kb_engine *kb_engine_load(const char *path)
 {
 	/* This runs only on the native controller, before managed workers exist. */
+	pthread_once(&reader_once, reader_init);
 	log_init();
 	for (int target = LOG_TARGET_SYSLOG; target <= LOG_TARGET_STDOUT; ++target) {
 		log_levels_set(target, LOG_SOURCE_ANY, 0);
@@ -209,7 +229,7 @@ __attribute__((noinline)) size_t kb_answer(struct kb_engine *engine, struct kb_q
 {
 	int guard = kb_guard_enter();
 	if (!ctx->native_tls) {
-		rcu_register_thread();
+		reader_begin();
 	}
 	size_t result = 0;
 	knot_layer_t layer;
@@ -257,9 +277,6 @@ __attribute__((noinline)) size_t kb_answer(struct kb_engine *engine, struct kb_q
 	knot_layer_finish(&layer);
 done:
 	mp_flush(ctx->mm.ctx);
-	if (!ctx->native_tls) {
-		rcu_unregister_thread();
-	}
 	kb_guard_exit(guard);
 	return result;
 }

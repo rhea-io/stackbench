@@ -7,7 +7,7 @@
 #include <string.h>
 #include <unistd.h>
 
-static _Thread_local unsigned guarded, registered, read_depth;
+static _Thread_local unsigned guarded, registered, read_depth, ending;
 static unsigned enters, exits, registrations, unregistrations;
 static bool testing;
 static int fail_allocation = -1, allocation;
@@ -33,7 +33,7 @@ void __wrap_urcu_memb_register_thread(void)
 }
 void __wrap_urcu_memb_unregister_thread(void)
 {
-	assert(guarded && registered && !read_depth);
+	assert((guarded || ending) && registered && !read_depth);
 	__real_urcu_memb_unregister_thread();
 	registered = 0;
 	++unregistrations;
@@ -74,8 +74,39 @@ static void *answer_on_thread(void *opaque)
 	for (unsigned i = 0; i < 100; ++i) {
 		size_t size = kb_answer(work->engine, work->query, input, sizeof(input), output, &remote, &remote);
 		assert(size > 12 && output[0] == 0x12 && output[1] == work->id && (output[2] & 0x84) == 0x84);
-		assert(!guarded && !registered && !read_depth);
+		assert(!guarded && registered && !read_depth);
 	}
+	ending = 1;
+	return NULL;
+}
+/* What a query may fail of, on a thread that outlives the engine: Caladan's
+ * kthreads never end, and freeing the engine waits for RCU's readers. */
+static pthread_barrier_t refused, freed;
+static void *refuse_on_thread(void *opaque)
+{
+	struct work *work = opaque;
+	uint8_t output[KB_WIRE_MAX], input[sizeof(request)];
+	struct sockaddr_storage remote = {.ss_family=AF_INET};
+	/* Fail every early pool allocation, including both begin allocations. */
+	for (int failure = 0; failure < 12; ++failure) {
+		fail_allocation = failure;
+		allocation = 0;
+		(void)kb_answer(work->engine, work->query, request, sizeof(request), output, &remote, &remote);
+		assert(!guarded && registered && !read_depth);
+	}
+	fail_allocation = -1;
+	for (unsigned feature = 0; feature < 4; ++feature) {
+		memcpy(input, request, sizeof(input));
+		if (feature < 2) { input[2] = (feature ? 5 : 4) << 3; }
+		else { input[sizeof(input) - 3] = feature == 2 ? 251 : 252; }
+		assert(kb_answer(work->engine, work->query, input, sizeof(input), output, &remote, &remote) == 0);
+		assert(!guarded && registered && !read_depth);
+	}
+	/* A malformed ordinary query still finishes/flushes within the boundary. */
+	(void)kb_answer(work->engine, work->query, request, 17, output, &remote, &remote);
+	pthread_barrier_wait(&refused);
+	pthread_barrier_wait(&freed);
+	ending = 1;
 	return NULL;
 }
 int main(int argc, char **argv)
@@ -94,32 +125,22 @@ int main(int argc, char **argv)
 	struct kb_query *query = kb_query_new(false);
 	assert(query && !registered);
 	/* The same logical worker's pool survives movement to actual native threads.
-	 * Every synchronous answer registers on the executing native thread. */
+	 * Each registers once, at its first answer, until it ends. */
 	for (unsigned i = 0; i < 4; ++i) {
 		struct work work = {engine, query, i};
 		pthread_t thread;
 		assert(pthread_create(&thread, NULL, answer_on_thread, &work) == 0);
 		assert(pthread_join(thread, NULL) == 0);
+		assert(registrations == i + 1 && unregistrations == i + 1);
 	}
-	uint8_t output[KB_WIRE_MAX], input[sizeof(request)];
+	assert(pthread_barrier_init(&refused, NULL, 2) == 0 && pthread_barrier_init(&freed, NULL, 2) == 0);
+	struct work work = {engine, query, 0};
+	pthread_t reader;
+	assert(pthread_create(&reader, NULL, refuse_on_thread, &work) == 0);
+	pthread_barrier_wait(&refused);
+	assert(!registered && registrations == 5 && unregistrations == 4);
+	uint8_t output[KB_WIRE_MAX];
 	struct sockaddr_storage remote = {.ss_family=AF_INET};
-	/* Fail every early pool allocation, including both begin allocations. */
-	for (int failure = 0; failure < 12; ++failure) {
-		fail_allocation = failure;
-		allocation = 0;
-		(void)kb_answer(engine, query, request, sizeof(request), output, &remote, &remote);
-		assert(!guarded && !registered && !read_depth);
-	}
-	fail_allocation = -1;
-	for (unsigned feature = 0; feature < 4; ++feature) {
-		memcpy(input, request, sizeof(input));
-		if (feature < 2) { input[2] = (feature ? 5 : 4) << 3; }
-		else { input[sizeof(input) - 3] = feature == 2 ? 251 : 252; }
-		assert(kb_answer(engine, query, input, sizeof(input), output, &remote, &remote) == 0);
-		assert(!guarded && !registered);
-	}
-	/* A malformed ordinary query still finishes/flushes within the boundary. */
-	(void)kb_answer(engine, query, request, 17, output, &remote, &remote);
 	kb_query_free(query);
 	query = kb_query_new(true);
 	assert(query && registered);
@@ -128,10 +149,12 @@ int main(int argc, char **argv)
 		assert(!guarded && registered && !read_depth);
 	}
 	kb_query_free(query);
-	assert(enters == exits && registrations == unregistrations && !registered);
+	assert(enters == exits && registrations == 6 && unregistrations == 5 && !registered);
 	testing = false;
 	kb_engine_free(engine);
+	pthread_barrier_wait(&freed);
+	assert(pthread_join(reader, NULL) == 0 && unregistrations == 6);
 	assert(unlink(file) == 0);
-	puts("PASS real query guard/RCU balance, native-thread migration, allocation failures and forbidden dispatch");
+	puts("PASS real query guard/RCU balance, native-thread migration with one registration per thread, allocation failures and forbidden dispatch");
 	return 0;
 }
