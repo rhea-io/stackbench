@@ -162,11 +162,25 @@ static struct handle *allocate(enum kind kind)
     h->local.sin_family = h->peer.sin_family = AF_INET;
     return h;
 }
+/* Whether more than n mbufs are free: rte_mempool_avail_count(pool) > n. That
+ * adds the cache of each of RTE_MAX_LCORE lcores, a cache line apiece, to the
+ * common ring's count. None is negative, so where a part of the sum is above n
+ * the whole of the same reads is too, also while other lcores use the pool:
+ * first our own cache, which this thread alone changes, then the ring with it.
+ * Only near the limit is all of it read. DPDK's shared library does not export
+ * rte_mempool_ops_get_count(), so the ring's count goes through the ops table. */
+static bool mbufs_above(struct rte_mempool *pool, unsigned n)
+{
+    const struct rte_mempool_cache *own = rte_mempool_default_cache(pool, rte_lcore_id());
+    unsigned part = own ? own->len : 0;
+    return part > n || part + rte_mempool_get_ops(pool->ops_index)->get_count(pool) > n ||
+        rte_mempool_avail_count(pool) > n;
+}
 static bool capacity(struct handle *h)
 {
     struct workspace *w = current->engine.workspace;
     return h->io && w->pool.p_cnt > 64 &&
-        rte_mempool_avail_count(pktmbuf_pool[h->io->socketid]) > 64;
+        mbufs_above(pktmbuf_pool[h->io->socketid], 64);
 }
 static short readiness(struct handle *h)
 {
@@ -1254,6 +1268,109 @@ static void shutdown_case(bool graceful, bool reserve)
     assert(!stack_exec_backend_thread_fini());
     assert(!current && !owners[rte_lcore_id()] && !iip_dpdk_engine_active[rte_lcore_id()]);
 }
+/* Calls of the common ring's count: none when this lcore's cache decides, one
+ * when the ring with it does, one more by each rte_mempool_avail_count(). */
+static rte_mempool_get_count ring_count;
+static unsigned ring_counts;
+static unsigned counted_ring_count(const struct rte_mempool *pool)
+{
+    ++ring_counts;
+    return ring_count(pool);
+}
+/* A pool's free mbufs: `own` in this lcore's cache, `ring` in the common ring
+ * and `other` in another lcore's cache. The rest is taken. */
+static void lay_mbufs(struct rte_mempool *pool, unsigned own, unsigned ring, unsigned other)
+{
+    static void *all[1023];
+    static unsigned taken;
+    struct rte_mempool_cache *mine = rte_mempool_default_cache(pool, rte_lcore_id());
+    struct rte_mempool_cache *theirs = rte_mempool_default_cache(pool, rte_lcore_id() + 1);
+    assert(mine && theirs && pool->size == RTE_DIM(all) && own + ring + other <= pool->size);
+    rte_mempool_cache_flush(mine, pool);
+    rte_mempool_cache_flush(theirs, pool);
+    if (taken) rte_mempool_generic_put(pool, all, taken, NULL);
+    assert(!rte_mempool_generic_get(pool, all, pool->size, NULL) && !rte_mempool_avail_count(pool));
+    taken = pool->size;
+    if (own) rte_mempool_generic_put(pool, &all[taken -= own], own, mine);
+    if (ring) rte_mempool_generic_put(pool, &all[taken -= ring], ring, NULL);
+    if (other) rte_mempool_generic_put(pool, &all[taken -= other], other, theirs);
+    assert(mine->len == own && theirs->len == other);
+    assert(rte_mempool_avail_count(pool) == own + ring + other);
+}
+/* Admission counts every free mbuf, wherever it lies, and reads no more of the
+ * pool than it takes to know that there are enough. */
+static void mbuf_reserve(void)
+{
+    struct workspace *w = calloc(1, sizeof(*w));
+    struct pb packets[128] = { 0 };
+    struct rte_mempool *saved = pktmbuf_pool[0], *pool;
+    pktmbuf_pool[0] = pool = rte_pktmbuf_pool_create("lem-iip-reserve", 1023, 256, 0,
+                                                     RTE_MBUF_DEFAULT_BUF_SIZE, SOCKET_ID_ANY);
+    struct iip_tcp_conn conn;
+    struct io_opaque io = { 0 };
+    uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
+    assert(!current && w && pool);
+    current = calloc(1, sizeof(*current));
+    assert(current);
+    for (int i = 0; i < LEM_SLOTS; ++i) current->handles[i].next_free = i + 1;
+    current->handles[LEM_SLOTS - 1].next_free = -1;
+    current->engine.workspace = w;
+    current->engine.lcore_id = rte_lcore_id();
+    current->engine.opaque[0] = &io;
+    void *opaque = current->engine.opaque;
+    for (unsigned i = 0; i < 128; ++i) iip_add_pb(w, &packets[i]);
+    __iip_tcp_conn_init(w, &conn, mac, htonl(0x0a000001), htons(8080), mac, htonl(0x0a000009),
+                        htons(12003), __IIP_TCP_STATE_ESTABLISHED, opaque);
+    struct handle *h = allocate(CONNECTION);
+    assert(h);
+    int fd = number(h);
+    h->conn = &conn;
+    h->io = &io;
+    struct rte_mempool_ops *ops = rte_mempool_get_ops(pool->ops_index);
+    ring_count = ops->get_count;
+    ops->get_count = counted_ring_count;
+    const unsigned parts[] = {0, 1, 7, 32, 63, 64, 65, 66, 67, 70};
+    unsigned cases = 0;
+    for (unsigned total = 62; total <= 70; ++total)
+        for (unsigned i = 0; i < RTE_DIM(parts); ++i)
+            for (unsigned j = 0; j < RTE_DIM(parts); ++j) {
+                unsigned own = parts[i], ring = parts[j], sent = 0;
+                /* A write takes two mbufs, never from another lcore's cache. */
+                if (own + ring > total || own + ring < 6) continue;
+                lay_mbufs(pool, own, ring, total - own - ring);
+                assert(capacity(h) == (total > 64));
+                while (lem_write(fd, "x", 1) == 1) ++sent;
+                assert(errno == EAGAIN && sent == (total > 64 ? (total - 64 + 1) / 2 : 0));
+                assert(h->tx_pending == sent && rte_mempool_avail_count(pool) == total - 2 * sent);
+                for (struct pb *p; (p = conn.head[1][0]);) {
+                    iip_ops_tcp_acked(w, &conn, p->ack_cb_pkt, h, opaque);
+                    __iip_dequeue_obj(conn.head[1], p, 0);
+                    __iip_free_pb(w, p, opaque);
+                }
+                assert(!h->tx_pending && rte_mempool_avail_count(pool) == total);
+                ++cases;
+            }
+    /* What a check reads: this lcore's cache alone, the ring with it once, and
+     * only when both are not enough the other caches. */
+    const unsigned places[][4] = {{65, 0, 0, 0}, {64, 1, 100, 1}, {0, 65, 0, 1}, {32, 32, 1, 2}, {32, 32, 0, 2}};
+    for (unsigned i = 0; i < RTE_DIM(places); ++i) {
+        const unsigned *n = places[i];
+        lay_mbufs(pool, n[0], n[1], n[2]);
+        ring_counts = 0;
+        assert(capacity(h) == (n[0] + n[1] + n[2] > 64) && ring_counts == n[3]);
+    }
+    ops->get_count = ring_count;
+    lay_mbufs(pool, 0, pool->size, 0);
+    h->conn = NULL;
+    assert(!lem_close(fd));
+    assert(w->pool.p_cnt == 128 && rte_mempool_full(pool));
+    rte_mempool_free(pool);
+    pktmbuf_pool[0] = saved;
+    free(current);
+    current = NULL;
+    free(w);
+    printf("mbuf reserve: %u places of 62 to 70 free mbufs admit the same writes, and the full count is read near the limit alone\n", cases);
+}
 
 int main(void)
 {
@@ -1479,6 +1596,7 @@ int main(void)
     current = NULL;
     free(w);
     assert(rte_mempool_full(pktmbuf_pool[0]));
+    mbuf_reserve();
     shutdown_case(true, false);
     shutdown_case(false, false);
     shutdown_case(false, true);
