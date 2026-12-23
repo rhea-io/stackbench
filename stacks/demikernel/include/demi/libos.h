@@ -129,6 +129,11 @@ extern "C"
     extern int demi_getpeername(int qd, struct sockaddr *addr, socklen_t *len);
     /* Remote advertised MSS of an established TCP connection. Positive errno on failure. */
     extern int demi_tcp_mss(int qd, size_t *mss);
+    /* Bytes that pushes on an established TCP connection are sure to be taken for until the next poll, together: what
+     * is left of its send buffer, which counts unsent and unacknowledged data. Always 0 if catnip.yaml sets no
+     * send_buffer_size, as a push may then fail with EBUSY after any number of others. A push longer than the MSS isn't
+     * cut into segments: the caller has to. Positive errno on failure. */
+    extern int demi_tcp_send_room(int qd, size_t *room);
     /* Shuts down the sending direction of a connected TCP socket: SHUT_WR queues a FIN after all data already
      * accepted for sending; the socket keeps receiving until the peer's FIN. Repeated SHUT_WR returns 0. SHUT_RD and
      * SHUT_RDWR return ENOTSUP; other values EINVAL. Positive errno on failure. */

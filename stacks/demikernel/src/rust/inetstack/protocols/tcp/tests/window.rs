@@ -658,6 +658,41 @@ fn test_send_buffer_of_bytes() {
     net.client.ipv4.tcp.shutdown_write(net.client_qd).unwrap();
 }
 
+/// Buffers that fit the room together are all taken, sent or not, and a longer one is refused.  Only an ACK makes room.
+#[test]
+fn test_send_room() {
+    let mut net: Connection = Connection::with((0xffff, 0), (0xffff, 0), Some(100_000));
+    let room = |net: &Connection| net.client.ipv4.tcp.send_room(net.client_qd).unwrap();
+    assert_eq!(room(&net), 100_000);
+    for pushed in 1..=68 {
+        push(&mut net.client, net.client_qd, MSS);
+        assert_eq!(room(&net), 100_000 - pushed * MSS);
+    }
+    let segments: Vec<Frame> = sent(&net.client);
+    assert_eq!((segments.len(), room(&net)), (45, 1400));
+    assert_eq!(try_push(&mut net.client, net.client_qd, 1401).unwrap_err().errno, libc::EBUSY);
+    push(&mut net.client, net.client_qd, 1399);
+    push(&mut net.client, net.client_qd, 1);
+    assert_eq!(room(&net), 0);
+    assert_eq!(try_push(&mut net.client, net.client_qd, 1).unwrap_err().errno, libc::EBUSY);
+
+    // The FIN goes beyond the limit and leaves no room, not a negative one.
+    net.client.ipv4.tcp.shutdown_write(net.client_qd).unwrap();
+    assert_eq!(room(&net), 0);
+    assert_eq!(net.to_server(&segments[..2]).1, 1);
+    assert_eq!(room(&net), 2 * MSS - 1);
+    assert_eq!(net.client.ipv4.tcp.send_room(QDesc::from(0)).unwrap_err().errno, libc::EBADF);
+}
+
+/// Without a size in bytes nothing is promised, however little is held.
+#[test]
+fn test_no_send_room_without_size() {
+    let mut net: Connection = Connection::with((0xffff, 0), (0xffff, 0), None);
+    assert_eq!(net.client.ipv4.tcp.send_room(net.client_qd).unwrap(), 0);
+    push(&mut net.client, net.client_qd, 1);
+    assert_eq!(net.client.ipv4.tcp.send_room(net.client_qd).unwrap(), 0);
+}
+
 /// 32 MiB for sending hold more than the 1,025 unsent segments that are the limit without a size.
 #[test]
 fn test_send_buffer_limits() {

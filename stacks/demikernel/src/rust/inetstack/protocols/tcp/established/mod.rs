@@ -81,6 +81,10 @@ impl EstablishedSocket {
         self.cb.remote_mss()
     }
 
+    pub fn send_room(&self) -> usize {
+        self.cb.send_room()
+    }
+
     pub fn current_rto(&self) -> Duration {
         self.cb.rto()
     }

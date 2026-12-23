@@ -161,6 +161,20 @@ impl Sender {
         self.unacked_queue.borrow_mut().push_back(segment)
     }
 
+    // Bytes we hold for the user, unsent and unacknowledged together.
+    fn held(&self) -> u32 {
+        (self.unsent_seq_no.get() - self.send_unacked.get()).into()
+    }
+
+    /// Returns how many more bytes [Self::send] is sure to take now, in one buffer or in many.  Without a send buffer
+    /// size there is no limit in bytes, and nothing is promised: 0.
+    pub fn send_room(&self) -> usize {
+        match self.send_buffer_size {
+            Some(send_buffer_size) => send_buffer_size.saturating_sub(self.held()) as usize,
+            None => 0,
+        }
+    }
+
     // This is the main TCP send routine.
     //
     pub fn send(&self, buf: DemiBuffer, cb: &ControlBlock) -> Result<(), Fail> {
@@ -188,7 +202,7 @@ impl Sender {
         // Refuse a buffer that doesn't fit beside the data we still hold.
         // The end-of-send marker is exempt: a write shutdown must always be able to queue its FIN.
         if let Some(send_buffer_size) = self.send_buffer_size {
-            let held: u32 = (self.unsent_seq_no.get() - self.send_unacked.get()).into();
+            let held: u32 = self.held();
             if buf_len != 0 && held + buf_len > send_buffer_size {
                 return Err(Fail::new(EBUSY, "send buffer is full"));
             }
