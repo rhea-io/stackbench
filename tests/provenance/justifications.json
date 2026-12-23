@@ -340,6 +340,27 @@
     }
    ]
   },
+  "patch: read the ACK of a segment beyond a gap": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "077ec595: an upstream defect. RFC 9293 3.10.7.4 (SHLD-31) wants a segment beyond a gap held for later processing, not its ACK dropped; its A.2 leaves ACK fields that the sequence check blocks to implementations. The ACK and the window are now read on arrival, as in Linux, and the text waits. Older windows are told by SND.WL1 and SND.WL2. A RST or SYN beyond the gap is still not acted on. Without loss or reordering nothing changes (dpdk_tcp_loss_test gap, dups, resume, beyond, lock).",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*// The ACK field of a segment beyond a gap is read before its text is put$"
+    },
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*if \\(out_of_order && \\(th->f_rst \\|\\| th->f_syn \\|\\| !th->f_ack\\)\\) \\{$"
+    },
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*\\(_snd\\.wl1 < seg_seq \\|\\| \\(_snd\\.wl1 == seg_seq && _snd\\.wl2 <= seg_ack\\)\\) &&$"
+    }
+   ]
+  },
   "patch: drop a received frame there is no memory for": {
    "modes": [
     "native",

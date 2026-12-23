@@ -719,6 +719,21 @@
    "upstream_note": "upstream scylladb/seastar 282fa2a: scales it, so that until the next ACK a connection it opened takes the peer's window for up to 2^14 times what it is"
   },
   {
+   "setting": "patch: read the ACK of a segment beyond a gap",
+   "category": "S",
+   "our": {
+    "manual": "patched (077ec595)"
+   },
+   "stock": {
+    "manual": "unpatched"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "a later commit against the import",
+   "observation": "no runtime observation",
+   "upstream_note": "upstream scylladb/seastar 282fa2a: puts a segment that arrives out of order aside without reading its ACK and window, which are lost. While a piece from the peer is missing it doesn't learn what the peer has or misses; if both miss one, the connection can stop until it is reset"
+  },
+  {
    "setting": "patch: drop a received frame there is no memory for",
    "category": "arguable",
    "category_note": "only a shard out of memory differs",
