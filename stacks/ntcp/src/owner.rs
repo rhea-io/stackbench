@@ -1630,6 +1630,7 @@ impl Owner {
             };
             raw.refusals = *refusals;
             raw.shim = *shim;
+            raw.unix_us = crate::status::unix_us();
             established(descriptors, net, &mut raw.connections);
             raw.tx = net.tx_external();
             raw.probe = probe.as_deref_mut().map(|p| p.snapshot());
@@ -3865,12 +3866,17 @@ mod tests {
         for (token, n) in [("start", 1), ("end", 2)] {
             std::fs::write(&request, token).unwrap();
             writer.step(true, 0).unwrap();
+            let before = status::unix_us();
             owner.sync().unwrap();
+            let after = status::unix_us();
             assert!(writer.step(false, 0).unwrap());
             let value: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             let snapshot = &value["members"][0]["snapshot"];
             assert_eq!(snapshot["token"], token);
+            // Timed by the wall clock as the owner answered, not as written.
+            let at = snapshot["unix_us"].as_u64().unwrap();
+            assert!((before..=after).contains(&at), "{before} {at} {after}");
             let counters = &snapshot["counters"];
             assert_eq!(
                 ["tx_nombuf", "out_segments"].map(|name| counters[name].as_u64().unwrap()),

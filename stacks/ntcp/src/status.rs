@@ -99,7 +99,8 @@
 //!                                   "snapshot_copy_count": 0,
 //!                                   "snapshot_copy_sum": 0,
 //!                                   "snapshot_copy_max_since_read": null | 0},
-//!               "snapshot": null | {"token": "...", "counters": {...},
+//!               "snapshot": null | {"token": "...", "unix_us": 0,
+//!                                   "counters": {...},
 //!                                   "refusals": {...}, "shim": {...},
 //!                                   "poll_gap": {...}}},
 //!  ...]}
@@ -513,7 +514,9 @@
 //! counters while all of them still run, before any stops: it writes a
 //! token to "<status>.snapshot" (renamed over it whole). Each owner answers
 //! a token it has not answered with its "snapshot": the token, its counters,
-//! refusals, shim counts and poll gap at that moment.
+//! refusals, shim counts and poll gap at that moment, and "unix_us", the
+//! wall clock then (CLOCK_REALTIME, microseconds since 1970), read by the
+//! owner right before it collects its connections' states.
 //!
 //! The owners do no more of it than copy their counts: the status writer,
 //! one thread per process started with the status file, does the rest. It
@@ -1849,12 +1852,20 @@ impl Status {
     }
 }
 
+/// The wall clock in microseconds since 1970 (CLOCK_REALTIME).
+pub fn unix_us() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.expect("a clock after 1970").as_micros() as u64
+}
+
 /// An owner's counts as its snapshot answer copies them (owner.rs
 /// Owner::answer): plain data, which the status writer names as the status
 /// file does (answer_values).
 pub struct Raw {
     /// The request answered.
     seq: u64,
+    /// unix_us() as the connections' states were collected.
+    pub unix_us: u64,
     pub counters: ntcp_native::Counters,
     pub icmp: ntcp_native::IcmpOutputCounters,
     pub rx_poll_window: Option<ntcp_io::RxPollWindow>,
@@ -1872,6 +1883,7 @@ impl Raw {
     fn new() -> Box<Self> {
         Box::new(Self {
             seq: 0,
+            unix_us: 0,
             counters: Default::default(),
             icmp: Default::default(),
             rx_poll_window: None,
@@ -1887,9 +1899,10 @@ impl Raw {
 }
 
 /// An owner's answer `raw` as the status file names it, with `run_ns`, its
-/// thread's CPU time: its counters, refusals, shim counts and poll gap.
-fn answer_values(raw: &mut Raw, run_ns: u64) -> [Value; 4] {
+/// thread's CPU time: its time, counters, refusals, shim counts and poll gap.
+fn answer_values(raw: &mut Raw, run_ns: u64) -> [Value; 5] {
     [
+        raw.unix_us.into(),
         counters_value(&raw.counters, &raw.icmp, raw.rx_poll_window, &raw.fast_path),
         refusals(raw.refusals),
         crate::owner::shim_value(raw.shim, run_ns, &raw.connections, raw.probe.take(), raw.tx),
@@ -2120,7 +2133,7 @@ pub(crate) struct Writer {
     /// Per owner, the request its latest collected answer answers.
     collected: Vec<u64>,
     /// The answers collected and not written yet: (owner, token, values).
-    pending: Vec<(usize, String, [Value; 4])>,
+    pending: Vec<(usize, String, [Value; 5])>,
     /// When the writer stops waiting for every running owner to answer the
     /// latest request (CLOCK_MONOTONIC ns); none once it wrote them or
     /// stopped waiting.
@@ -2294,9 +2307,12 @@ impl Writer {
                 put_device(&mut read, device.as_ref());
                 port.snapshot = Value::Object(read);
             }
-            for (owner, token, [counters, refusals, shim, poll_gap]) in self.pending.drain(..) {
+            for (owner, token, [unix_us, counters, refusals, shim, poll_gap]) in
+                self.pending.drain(..)
+            {
                 state.sync_fast_path_active(owner, &counters);
-                state.members[owner].snapshot = json!({"token": token, "counters": counters,
+                state.members[owner].snapshot = json!({"token": token, "unix_us": unix_us,
+                                                       "counters": counters,
                                                        "refusals": refusals, "shim": shim,
                                                        "poll_gap": poll_gap});
             }
