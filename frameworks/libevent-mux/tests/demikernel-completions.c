@@ -12,6 +12,7 @@
 #define demi_poll fake_poll
 #define demi_wait fake_wait
 #define demi_try_wait fake_try_wait
+#define demi_ready_qtokens fake_ready
 #define demi_sgaalloc fake_alloc
 #define demi_sgafree fake_free
 #define demi_getsockname fake_sockname
@@ -55,7 +56,7 @@ static unsigned closes[QD_END];
  * with native_cancel it ends their pending POP with ECANCELED. Tasks, also
  * those that end a POP or a PUSH, run in demi_poll and demi_wait alone. */
 static unsigned short bound_port[QD_END];
-static int native_poll_error, bind_calls, listener_close = ENOTSUP;
+static int native_poll_error, native_ready_error, bind_calls, listener_close = ENOTSUP;
 static int fresh_qds = QD_COUNT, free_qds[QD_COUNT];
 static unsigned free_head, free_tail, reused;
 static bool native_cancel;
@@ -160,6 +161,16 @@ int fake_try_wait(demi_qresult_t *qr, demi_qtoken_t token)
     *qr = ops[token].result;
     ops[token].live = false;
     assert(++ops[token].collected == 1);
+    return 0;
+}
+/* Native lists completed tokens in slab order until they are consumed. */
+int fake_ready(demi_qtoken_t *tokens, size_t max, size_t *count)
+{
+    native_check(); assert(tokens && max && count);
+    *count = 0;
+    if (native_ready_error) return native_ready_error;
+    for (unsigned i = 1; i <= issued && *count < max; ++i)
+        if (ops[i].live && (ops[i].ready || ops[i].wait_error)) tokens[(*count)++] = i;
     return 0;
 }
 /* Unused by the adapter: it would run the whole stack for one token. */
@@ -1402,7 +1413,7 @@ static void release_checks(void)
 /* Many connections, few of them ready: what one round of the event loop costs
  * the stack, and that nothing waits for a poll that nobody makes. */
 enum { ROUND_CONNECTIONS = 256 };
-static unsigned round_reads, round_errors;
+static unsigned round_reads, round_errors, extra_waits;
 static void round_callback(evutil_socket_t fd, short events, void *arg)
 {
     char buf[8];
@@ -1422,6 +1433,9 @@ static void round_callback(evutil_socket_t fd, short events, void *arg)
 }
 static void one_round(struct event_base *base, unsigned reads, unsigned errors)
 {
+    unsigned completions = 0, waits = waited;
+    for (unsigned i = 1; i <= issued; ++i)
+        completions += ops[i].live && (ops[i].ready || ops[i].scheduled);
     unsigned polls = polled, read = round_reads, failed = round_errors;
     assert(!event_base_loop(base, EVLOOP_ONCE | EVLOOP_NONBLOCK));
     if (polled != polls + 1) {
@@ -1429,6 +1443,8 @@ static void one_round(struct event_base *base, unsigned reads, unsigned errors)
         abort();
     }
     assert(round_reads == read + reads && round_errors == failed + errors);
+    /* Pending tokens aren't looked at, but for the extra ones a case expects. */
+    assert(waited - waits >= completions && waited - waits <= completions + extra_waits);
 }
 static void round_checks(void)
 {
@@ -1462,6 +1478,48 @@ static void round_checks(void)
     one_round(base, ROUND_CONNECTIONS, 0);
     one_round(base, 0, 0);
 
+    /* More completed tokens than one list holds, POPs and PUSHes of other
+     * connections among them: none is missed. */
+    static int extra[600];
+    for (int i = 0; i < 600; ++i) {
+        extra[i] = connected();
+        assert(lem_write(extra[i], "x", 1) == 1);
+        schedule(sockets[extra[i]].tx_token, 0);
+    }
+    for (int i = 0; i < ROUND_CONNECTIONS; ++i) receive_on(fds[i], "get", true);
+    one_round(base, ROUND_CONNECTIONS, 0);
+    for (int i = 0; i < 600; ++i) {
+        assert(!sockets[extra[i]].tx_held);
+        assert(!lem_close(extra[i]));
+    }
+    one_round(base, 0, 0);
+    for (int i = 0; i < 600; ++i) assert(!sockets[extra[i]].kind);
+    /* Tokens with the same low bits are told apart. */
+    demi_qtoken_t low = sockets[fds[5]].rx_token;
+    while ((issued + 2) % TOKEN_BITS != low % TOKEN_BITS) { /* A PUSH, then the POP. */
+        demi_qtoken_t unused;
+        assert(!issue(&unused, 0, DEMI_OPC_INVALID));
+        ops[unused].live = false;
+    }
+    extra_waits = 1; /* The other token of a pair is looked at too. */
+    receive_on(fds[6], "get", true);
+    one_round(base, 1, 0);
+    one_round(base, 0, 0);
+    demi_qtoken_t alias = sockets[fds[6]].rx_token;
+    assert(alias != low && alias % TOKEN_BITS == low % TOKEN_BITS);
+    for (int i = 5; i < 7; ++i) {
+        receive_on(fds[i], "get", true);
+        one_round(base, 1, 0);
+        one_round(base, 0, 0);
+    }
+    /* A failed look ends the wait with its error and loses nothing. */
+    receive_on(fds[5], "get", true);
+    native_ready_error = EIO;
+    assert(event_base_loop(base, EVLOOP_ONCE | EVLOOP_NONBLOCK) == -1);
+    native_ready_error = 0;
+    one_round(base, 1, 0);
+    one_round(base, 0, 0);
+
     /* A peer's reset reaches its own connection alone, whose record goes. */
     schedule(sockets[fds[7]].rx_token, ECONNRESET);
     receive_on(fds[8], "get", true);
@@ -1475,7 +1533,9 @@ static void round_checks(void)
     one_round(base, 0, 0);
     assert(!sockets[fds[9]].kind && ops[rx].collected == 1 && admitted == admissions - 2);
 
-    /* Close with a pending PUSH too: the bytes go first, then the FIN. */
+    /* Close with a pending PUSH too: the bytes go first, then the FIN. Closed
+     * records are looked at in every round. */
+    extra_waits += 2;
     rx = sockets[fds[10]].rx_token;
     assert(lem_write(fds[10], "last", 4) == 4);
     demi_qtoken_t tx = sockets[fds[10]].tx_token;
@@ -1522,6 +1582,6 @@ static void round_checks(void)
     for (int i = 0; i < ROUND_CONNECTIONS; ++i) event_free(events[i]);
     event_base_free(base);
     assert(freed == allocated);
-    printf("SIMULATED round checks passed: 1 stack poll per round at %d connections; NOT native proof\n",
+    printf("SIMULATED round checks passed: 1 stack poll per round, tokens looked at only once completed, at %d connections; NOT native proof\n",
            ROUND_CONNECTIONS);
 }
