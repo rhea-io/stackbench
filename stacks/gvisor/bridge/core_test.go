@@ -177,6 +177,59 @@ func TestShortWriteOwnedPrefix(t *testing.T) {
 	}
 }
 
+// Sends read the caller's vectors in place: every byte arrives once and in order over
+// vector and chunk boundaries, short writes and blocking retries, whatever the caller
+// does to its buffer once a send has returned.
+func TestSendGathersCallerVectors(t *testing.T) {
+	setup(t)
+	c, cs, s, _ := pair(t)
+	value := func(i int) byte { return byte(i*31 + i>>8) }
+	for _, sndbuf := range []int64{4096, 1 << 20} {
+		cs.ep.SocketOptions().SetSendBufferSize(sndbuf, true)
+		const total = 1 << 20
+		sent := make(chan int64, 1)
+		go func() {
+			for off := 0; off < total; {
+				var v [][]byte
+				for _, n := range []int{0, 1, 0, 3, 70000, 131072, 0, 5} {
+					b := make([]byte, min(n, total-off))
+					for i := range b {
+						b[i] = value(off + i)
+					}
+					off += len(b)
+					v = append(v, b)
+				}
+				off -= totalLength(v)
+				n := send(c, v, 0)
+				if n <= 0 {
+					sent <- n
+					return
+				}
+				off += int(n)
+				for _, b := range v {
+					clear(b)
+				}
+			}
+			sent <- total
+		}()
+		got := make([]byte, total)
+		for off := 0; off < total; {
+			k := receive(s, [][]byte{got[off:]}, 0)
+			if k <= 0 {
+				t.Fatal(k)
+			}
+			off += int(k)
+		}
+		if n := <-sent; n != total {
+			t.Fatal(n)
+		}
+		for i, b := range got {
+			if b != value(i) {
+				t.Fatalf("send buffer %d: byte %d is %#x, not %#x", sndbuf, i, b, value(i))
+			}
+		}
+	}
+}
 func TestPollLevelMasksUserdataAndCtl(t *testing.T) {
 	setup(t)
 	c, cs, s, ss := pair(t)
