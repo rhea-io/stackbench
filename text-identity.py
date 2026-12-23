@@ -1,0 +1,519 @@
+"""Whether a benchmark's twin with debug information (flake.nix, benchmarks-symbols) resolves what perf recorded on the
+measured build: every executable section of what runs has the same name, address, size and bytes in both builds, and
+the twin's code has line tables. Any difference is exit status 1, named by file, section and function.
+
+Compared, pair by pair: the program (the ELF behind a wrapper in bin/), every ELF of the stack's package (libraries,
+daemons, plugins), every shared object of its DPDK (EAL opens the PMDs by path), what a wrapper preloads, and every
+shared object these need (DT_NEEDED, transitively, resolved the loader's way). A line of the output each:
+
+  same LABEL MEASURED TWIN .text=SHA256 lines=PERCENT   two files, the same code; the share of the functions' bytes
+                                                        that the twin's line tables cover
+  shared LABEL FILE                                     one store file on both sides, not built by either
+
+Not compared, because the builds may differ in it: data, symbols, .eh_frame, .comment, notes. A store path in data has
+another hash of the same length in the twin; one of another length would move what follows it, and with that addresses.
+
+What this cannot see is a failure too, not a match: an executable segment without a section of code (a file without
+section headers), a wrapper it cannot read, a DPDK that is loaded but is not the one whose drivers are compared.
+
+Two differences in the bytes of an executable section are masked, and each is reported (`masked`), nothing else:
+  - a piece (4 bytes or more) of a store path that the compiler put into instructions as an immediate, where the twin
+    has the same piece, at the same place in the path, of the path of the same name;
+  - only between the measured library and the debug build of `debugBuild` (flake.nix demikernelWithDebugInfo), whose
+    .debug_* sections alone are the twin's: the displacement of an operand in a data section that the debug build has at
+    another address, off by exactly that section's move.
+
+Line tables: each ELF and each object in a static library that the twin's build made itself has a .debug_line, but for
+objects assembled from a source of its own language (nasm, yasm) and the Rust toolchain's compiler_builtins, which are
+listed; and one covers the program's main().
+
+`text-identity.py test` runs the tests below instead, on this interpreter's own ELF.
+"""
+import bisect
+import collections
+import hashlib
+import io
+import os
+from pathlib import Path
+import re
+import struct
+import sys
+import tempfile
+import unittest
+
+from elftools.dwarf.ranges import BaseAddressEntry
+from elftools.elf.elffile import ELFFile
+
+EXECINSTR, ALLOC, PF_X = 0x4, 0x2, 0x1
+STORE_PATH = re.compile(rb"/nix/store/[0-9a-z]{32}-[0-9A-Za-z+._?=-]+")
+NAME = len("/nix/store/") + 32
+# Objects without a line table in a static library: their source's language has none (an ELF's file symbol names it), or
+# they came with the Rust toolchain, whose compiler_builtins also has compiler-rt's C functions, this one among them.
+NO_LINES = re.compile(r"\.(asm|s)$|^compiler_builtins-")
+COMPILER_RT = "-absvdi2.o"
+
+
+def is_elf(path):
+    with open(path, "rb") as file:
+        head = file.read(18)
+    return head[:4] == b"\x7fELF" and struct.unpack_from("<H", head, 16)[0] in (2, 3)  # ET_EXEC, ET_DYN
+
+
+class Elf:
+    def __init__(self, data):
+        self.data = data
+        self.elf = ELFFile(io.BytesIO(data))
+        self.sections = {}
+        for section in self.elf.iter_sections():
+            if section["sh_flags"] & EXECINSTR and section["sh_type"] != "SHT_NOBITS":
+                assert section.name not in self.sections, f"two sections {section.name}"
+                self.sections[section.name] = section
+
+    def unseen(self):
+        """The addresses of its executable segments that no section of code is in."""
+        return [segment["p_vaddr"] for segment in self.elf.iter_segments("PT_LOAD") if segment["p_flags"] & PF_X
+                and not any(0 <= section["sh_addr"] - segment["p_vaddr"] < segment["p_memsz"]
+                            for section in self.sections.values())]
+
+    def functions(self):
+        """The functions of its symbol table, by address: [(address, size, name)]."""
+        table = self.elf.get_section_by_name(".symtab")
+        found = {}
+        for symbol in table.iter_symbols() if table else ():
+            if symbol["st_info"]["type"] in ("STT_FUNC", "STT_GNU_IFUNC") and symbol["st_shndx"] != "SHN_UNDEF" \
+                    and symbol["st_size"]:
+                found.setdefault(symbol["st_value"], (symbol["st_value"], symbol["st_size"], symbol.name))
+        return sorted(found.values())
+
+    def dynamic(self):
+        """Its DT_NEEDED, and the directories the loader takes from it."""
+        section = self.elf.get_section_by_name(".dynamic")
+        tags = list(section.iter_tags()) if section else []
+        needed = [tag.needed for tag in tags if tag.entry.d_tag == "DT_NEEDED"]
+        paths = [getattr(tag, name) for name in ("runpath", "rpath") for tag in tags if hasattr(tag, name)]
+        origin = [part for path in paths for part in path.split(":") if part]
+        return needed, origin
+
+    def interpreter(self):
+        return next((segment.get_interp_name() for segment in self.elf.iter_segments("PT_INTERP")), None)
+
+    def line_spans(self):
+        """The address ranges of its compilation units with a line table, merged and sorted."""
+        dwarf = self.elf.get_dwarf_info(relocate_dwarf_sections=False)
+        lists, spans = dwarf.range_lists(), []
+        for unit in dwarf.iter_CUs():
+            top = unit.get_top_DIE()
+            if "DW_AT_stmt_list" not in top.attributes:
+                continue
+            low = top.attributes.get("DW_AT_low_pc")
+            base = low.value if low else 0
+            if "DW_AT_ranges" in top.attributes:
+                for entry in lists.get_range_list_at_offset(top.attributes["DW_AT_ranges"].value, unit):
+                    if isinstance(entry, BaseAddressEntry):
+                        base = entry.base_address
+                    else:
+                        start = 0 if getattr(entry, "is_absolute", False) else base
+                        spans.append((start + entry.begin_offset, start + entry.end_offset))
+            elif low and "DW_AT_high_pc" in top.attributes:
+                high = top.attributes["DW_AT_high_pc"]
+                spans.append((base, high.value if high.form == "DW_FORM_addr" else base + high.value))
+        merged = []
+        for low, high in sorted(spans):
+            if merged and low <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], high)
+            elif high > low:
+                merged.append([low, high])
+        return merged
+
+
+def load(path):
+    return Elf(Path(path).read_bytes())
+
+
+def program(package, name):
+    """The ELF of <package>/bin/<name>; the library directories and the preloaded objects its wrapper puts first, if it
+    is one (makeWrapper's script, the ELF beside it)."""
+    path = Path(package, "bin", name)
+    wrapped = path.with_name(f".{name}-wrapped")
+    if is_elf(path):
+        assert not wrapped.exists(), f"{path}: a compiled wrapper of {wrapped}"
+        return str(path), [], []
+    lines = path.read_text().splitlines()
+    assert any(line.startswith("exec ") and str(wrapped) in line for line in lines) and is_elf(wrapped), \
+        f"{path}: neither an ELF nor a wrapper of {wrapped}"
+    first = {variable: list(dict.fromkeys(part for line in lines
+                                          if line.removeprefix("export ").startswith(f"{variable}=")
+                                          for part in re.findall(r"/nix/store/[^':\s]+", line)))
+             for variable in ("LD_LIBRARY_PATH", "LD_PRELOAD")}
+    for variable, paths in first.items():
+        assert len(paths) < 2, f"{path}: {variable} has several paths, whose order is not read here: {' '.join(paths)}"
+    return str(wrapped), first["LD_LIBRARY_PATH"], first["LD_PRELOAD"]
+
+
+def elves(root, below=""):
+    """The ELF programs and shared objects in <root>/<below>: {path below root: path}. A link to one in <root> is left
+    out, one to another package's is its file."""
+    found = {}
+    for path in sorted(Path(root, below).rglob("*")):
+        target = path.resolve()
+        if path.is_symlink() and Path(root).resolve() in target.parents:
+            continue
+        assert not (path.is_symlink() and path.is_dir()), f"{path}: a link to a directory of another package"
+        if path.is_file() and is_elf(path):
+            found[str(path.relative_to(root))] = str(target)
+    return found
+
+
+def other_dpdk(loaded, dpdk):
+    """The EALs among the files <loaded> that are not the package <dpdk>'s: EAL opens the drivers of its own build."""
+    return sorted(path for path in loaded if os.path.basename(path).startswith("librte_eal.so")
+                  and Path(dpdk) not in Path(path).parents)
+
+
+def first_difference(ours, theirs, start):
+    """The offset from <start> on at which two byte strings of one length differ, or None."""
+    step = 4096
+    for offset in range(start, len(ours), step):
+        if ours[offset:offset + step] != theirs[offset:offset + step]:
+            for at in range(offset, len(ours)):
+                if ours[at] != theirs[at]:
+                    return at
+    return None
+
+
+def store_path_piece(ours, theirs, at, paths):
+    """The end of the piece of a store path in instructions that covers the difference at <at>, and what it is."""
+    for length in (32, 16, 8, 4):
+        for start in range(max(0, at - length + 1), at + 1):
+            piece, other = ours[start:start + length], theirs[start:start + length]
+            for measured, twin in paths:
+                place = measured.find(piece) if len(piece) == length else -1
+                if place >= 0 and twin[place:place + length] == other:
+                    return start + length, (f"pieces of {measured.decode()} in instructions, of {twin.decode()} in the "
+                                            "twin's")
+    return None
+
+
+def moved_operand(ours, theirs, at, address, moves):
+    """The end of the 32-bit displacement that covers the difference at <at>, and which moved section it reaches."""
+    for start in range(max(0, at - 3), at + 1):
+        if start + 4 > len(ours):
+            break
+        measured, debug = (struct.unpack_from("<i", data, start)[0] for data in (ours, theirs))
+        for name, low, high, move in moves:
+            # the instruction ends behind the displacement or behind an immediate of 1, 2 or 4 bytes
+            if debug - measured == move and any(low <= address + start + 4 + immediate + measured <= high
+                                                for immediate in (0, 1, 2, 4)):
+                return start + 4, f"displacements into {name}, which the debug build has {move:+#x} away"
+    return None
+
+
+def moved_sections(measured, debug):
+    """The data sections of one name at another address in the debug build: [(name, low, high, move)]."""
+    found = []
+    for section in measured.elf.iter_sections():
+        other = debug.elf.get_section_by_name(section.name) if section.name else None
+        if other and section["sh_flags"] & ALLOC and section["sh_addr"] != other["sh_addr"]:
+            low = section["sh_addr"]
+            found.append((section.name, low, low + section["sh_size"], other["sh_addr"] - low))
+    return found
+
+
+def compare(measured, twin, known=((), ()), debug_build=False):
+    """What differs between the executable sections of two Elfs, a line each, and what was masked ({reason: count}).
+    <known>: store paths the code of either may name although no string in the file does, as the compiler put all of it
+    into instructions."""
+    differences, masked = [], collections.Counter()
+    for elf, side in ((measured, "measured build"), (twin, "twin")):
+        differences += [f"the {side}'s executable segment at {address:#x} has no section of code"
+                        for address in elf.unseen()]
+    for name in measured.sections.keys() ^ twin.sections.keys():
+        differences.append(f"{name}: only in the {'measured build' if name in measured.sections else 'twin'}")
+    if list(measured.sections) != list(twin.sections) and not differences:
+        differences.append(f"order of the sections: {' '.join(measured.sections)}; the twin's "
+                           f"{' '.join(twin.sections)}")
+    paths = moves = None
+    for name in (name for name in measured.sections if name in twin.sections):
+        ours, theirs = measured.sections[name], twin.sections[name]
+        for field, what in (("sh_addr", "address"), ("sh_size", "size")):
+            if ours[field] != theirs[field]:
+                differences.append(f"{name}: {what} {ours[field]:#x}, the twin's {theirs[field]:#x}")
+        if ours["sh_size"] != theirs["sh_size"]:
+            continue
+        address, ours, theirs = ours["sh_addr"], ours.data(), theirs.data()
+        at = first_difference(ours, theirs, 0)
+        if at is not None and paths is None:
+            ours_named, theirs_named = ({*STORE_PATH.findall(elf.data), *map(os.fsencode, more)}
+                                        for elf, more in zip((measured, twin), known))
+            paths = [(path, other) for path in sorted(ours_named) for other in sorted(theirs_named)
+                     if path != other and path[NAME:] == other[NAME:]]
+            moves = moved_sections(measured, twin) if debug_build else []
+        while at is not None:
+            found = store_path_piece(ours, theirs, at, paths) or moved_operand(ours, theirs, at, address, moves)
+            if not found:
+                count = sum(a != b for a, b in zip(ours, theirs))
+                functions = twin.functions()
+                place = bisect.bisect_right(functions, (address + at, float("inf"))) - 1
+                where = f" ({functions[place][2]}+{address + at - functions[place][0]:#x})" \
+                    if place >= 0 and address + at < functions[place][0] + functions[place][1] else ""
+                window = slice(max(0, at - 4), at + 12)
+                differences.append(f"{name}: {count} of {len(ours)} bytes differ, the first unmasked one at "
+                                   f"{address + at:#x}{where}: {ours[window].hex(' ')}; the twin's "
+                                   f"{theirs[window].hex(' ')}")
+                break
+            end, reason = found
+            masked[f"{name}: {reason}"] += 1
+            at = first_difference(ours, theirs, end)
+    return differences, masked
+
+
+def coverage(elf):
+    """The share of its functions' bytes that a line table covers, the largest functions without one, and whether one
+    covers main()."""
+    spans, functions = elf.line_spans(), elf.functions()
+    starts = [low for low, _ in spans]
+
+    def covered(address):
+        place = bisect.bisect_right(starts, address) - 1
+        return place >= 0 and address < spans[place][1]
+    total = sum(size for _, size, _ in functions)
+    without = sorted(((size, name) for address, size, name in functions if not covered(address)), reverse=True)
+    main = [covered(address) for address, _, name in functions if name == "main"]
+    share = 1 - sum(size for size, _ in without) / total if total else 1.0
+    return share, [name for _, name in without], bool(main) and all(main)
+
+
+def members(path):
+    """The members of the static library <path>: (name, data)."""
+    data = Path(path).read_bytes()
+    assert data[:8] == b"!<arch>\n", f"{path} is no archive (or a thin one)"
+    at, names = 8, b""
+    while at < len(data):
+        name, size = data[at:at + 16].decode().rstrip(), int(data[at + 48:at + 58])
+        body = data[at + 60:at + 60 + size]
+        at += 60 + size + size % 2
+        if name == "//":
+            names = body
+        elif name not in ("/", "/SYM64/"):
+            if name[0] == "/":
+                name = names[int(name[1:]):].split(b"/\n", 1)[0].decode()
+            yield name.rstrip("/"), body
+
+
+def layers(inputs):
+    """The build inputs <inputs> and what they propagate, transitively."""
+    found, todo = [], list(inputs)
+    while todo:
+        path = todo.pop()
+        if path not in found:
+            found.append(path)
+            propagated = Path(path, "nix-support/propagated-build-inputs")
+            todo += propagated.read_text().split() if propagated.is_file() else []
+    return found
+
+
+def static_libraries(packages):
+    return {os.path.realpath(path) for package in packages for path in Path(package).rglob("*.a")}
+
+
+def objects_without_lines(path):
+    """The objects of the static library <path> with code and no line table: those that must have one, the rest."""
+    missing, excused = [], []
+    objects = [(name, data) for name, data in members(path) if data[:4] == b"\x7fELF"]
+    # cc-rs names an object <hash of its source's directory>-<file>.o
+    compiler_rt = tuple(name.removesuffix(COMPILER_RT) + "-" for name, _ in objects if name.endswith(COMPILER_RT))
+    for name, data in objects:
+        elf = Elf(data)
+        lines = elf.elf.get_section_by_name(".debug_line")
+        if any(section["sh_size"] for section in elf.sections.values()) and not (lines and lines["sh_size"]):
+            table = elf.elf.get_section_by_name(".symtab")
+            sources = [symbol.name for symbol in table.iter_symbols() if symbol["st_info"]["type"] == "STT_FILE"]
+            known = name.startswith(compiler_rt) or any(NO_LINES.search(source) for source in [name, *sources])
+            (excused if known else missing).append(name)
+    return missing, excused
+
+
+class Check:
+    def __init__(self, given):
+        self.given, self.failures, self.seen = given, [], set()
+        self.compared = self.shared = 0
+        self.programs = [program(given[f"{side}App"], given["program"]) for side in ("measured", "twin")]
+        # Where a shared object without a path of its own finds its libraries: as the program does.
+        self.fallback = []
+        for path, first, _ in self.programs:
+            elf = load(path)
+            self.fallback.append((first, [*elf.dynamic()[1], os.path.dirname(elf.interpreter())]))
+        self.known = [[given[f"{side}App"], *layers(given[f"{side}Inputs"].split())] for side in ("measured", "twin")]
+
+    def fail(self, label, measured, twin, reasons):
+        self.failures.append("\n  ".join([f"{label}: {len(reasons)} difference(s)", f"measured {measured}",
+                                          f"twin {twin}", *reasons]))
+
+    def report(self, masked):
+        for reason, count in masked.items():
+            print(f"masked {count} {reason}")
+
+    def pair(self, label, measured, twin):
+        """Compares one pair, and returns what both need: [(name, measured, twin)]."""
+        if (measured, twin) in self.seen:
+            return []
+        self.seen.add((measured, twin))
+        both = ours, theirs = load(measured), load(twin)
+        if measured == twin:
+            self.shared += 1
+            print(f"shared {label} {measured}")
+        else:
+            self.compared += 1
+            differences, masked = compare(ours, theirs, self.known)
+            share, without, _ = coverage(theirs)
+            lines = theirs.elf.get_section_by_name(".debug_line")
+            if ours.sections and not (lines and lines["sh_size"]):
+                differences.append("the twin has no line table")
+            if differences:
+                self.fail(label, measured, twin, differences)
+            else:
+                text = hashlib.sha256(ours.sections[".text"].data()).hexdigest() if ".text" in ours.sections else "none"
+                print(f"same {label} {measured} {twin} .text={text} lines={100 * share:.1f}%")
+                self.report(masked)
+                if without:
+                    print(f"  {len(without)} functions without lines, the largest: {' '.join(without[:8])}")
+        return self.needed(label, both, (measured, twin))
+
+    def needed(self, label, both, paths):
+        """What the two Elfs <both>, the files <paths>, need: [(name, measured, twin)]."""
+        found, names = [], [elf.dynamic()[0] for elf in both]
+        if names[0] != names[1]:
+            self.fail(label, *paths, [f"DT_NEEDED {' '.join(names[0])}; the twin's {' '.join(names[1])}"])
+        for name in (name for name in names[0] if name in names[1]):
+            sides = []
+            for elf, path, (first, last) in zip(both, paths, self.fallback):
+                own = [part.replace("$ORIGIN", os.path.dirname(path)) for part in elf.dynamic()[1]]
+                candidates = [os.path.join(directory, name) for directory in [*first, *own, *last]]
+                sides.append(next((os.path.realpath(path) for path in candidates if os.path.exists(path)), None))
+            if None in sides:
+                self.fail(label, *paths, [f"needs {name}, which resolves to {sides[0]}; the twin's to {sides[1]}"])
+            else:
+                found.append((name, *sides))
+        return found
+
+    def run(self):
+        given = self.given
+        (measured, _, preloads), (twin, _, twin_preloads) = self.programs
+        todo = [(os.path.relpath(measured, given["measuredApp"]), measured, twin)]
+        assert len(preloads) == len(twin_preloads), "the wrappers preload different objects"
+        todo += [(os.path.basename(path), os.path.realpath(path), os.path.realpath(other))
+                 for path, other in zip(preloads, twin_preloads)]
+        for what, below in (("Stack", ""), ("Dpdk", "lib")):
+            roots = [given[f"{side}{what}"] for side in ("measured", "twin")]
+            assert bool(roots[0]) == bool(roots[1]), f"{what}: only one build has it"
+            if not roots[0]:
+                continue
+            ours, theirs = (elves(root, below) for root in roots)
+            if ours.keys() != theirs.keys():
+                self.fail(what, *roots, [f"ELF files: only measured {sorted(ours.keys() - theirs.keys())}, only the "
+                                         f"twin's {sorted(theirs.keys() - ours.keys())}"])
+            todo += [(f"{what.lower()}/{name}", ours[name], theirs[name]) for name in ours if name in theirs]
+        while todo:
+            todo += self.pair(*todo.pop(0))
+        for side, loaded in zip(("measured", "twin"), zip(*self.seen)):
+            dpdk = given[f"{side}Dpdk"]
+            self.failures += [f"{path}: loaded, but the drivers compared are those of {dpdk or 'no DPDK'}"
+                              for path in other_dpdk(loaded, dpdk)]
+
+        if given["debugBuild"]:
+            for name, path in elves(given["debugBuild"]).items():
+                library = os.path.join(given["measuredStack"], name)
+                differences, masked = compare(load(library), load(path), self.known, debug_build=True)
+                if differences:
+                    self.fail(f"debug build of {name}", library, path, differences)
+                else:
+                    print(f"same debug build of {name} {library} {path}")
+                    self.report(masked)
+
+        if not coverage(load(twin))[2]:
+            self.failures.append(f"{twin}: no line table covers main()")
+        built = static_libraries(self.known[1][1:]) - static_libraries(self.known[0][1:])
+        for path in sorted(built):
+            missing, excused = objects_without_lines(path)
+            if missing:
+                self.failures.append(f"{path}: {len(missing)} objects without a line table: {' '.join(missing[:20])}")
+            if excused:
+                print(f"static {path}: {len(excused)} objects without lines: {' '.join(sorted(set(excused))[:8])}")
+        print(f"{self.compared} pairs of ELF files compared, {self.shared} files shared, {len(built)} static libraries "
+              "of the twin's build")
+        return self.failures
+
+
+class Tests(unittest.TestCase):
+    OWN = Path("/proc/self/exe")
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+
+    def package(self, script):
+        """A package whose bin/app is <script>, the wrapper of an ELF."""
+        (self.root / "bin").mkdir()
+        (self.root / "bin/.app-wrapped").write_bytes(self.OWN.read_bytes())
+        (self.root / "bin/app").write_bytes(script if isinstance(script, bytes) else
+                                            f'{script}\nexec "{self.root}/bin/.app-wrapped" "$@"\n'.encode())
+        return program(str(self.root), "app")
+
+    def changed(self, headers):
+        """This interpreter's ELF, and a copy with one other byte of code, both with or without section headers."""
+        ours = bytearray(self.OWN.read_bytes())
+        at = Elf(bytes(ours)).sections[".text"]["sh_offset"] + 5
+        if not headers:
+            ours[0x28:0x30], ours[0x3a:0x40] = bytes(8), bytes(6)  # e_shoff; e_shentsize, e_shnum, e_shstrndx
+        theirs = bytearray(ours)
+        theirs[at] ^= 0xff
+        return Elf(bytes(ours)), Elf(bytes(theirs))
+
+    def test_one_byte_of_code(self):
+        ours, theirs = self.changed(headers=True)
+        self.assertEqual(compare(ours, ours), ([], {}))
+        self.assertRegex(compare(ours, theirs)[0][0], r"^\.text: 1 of \d+ bytes differ")
+
+    def test_code_without_section_headers(self):
+        differences, _ = compare(*self.changed(headers=False))
+        self.assertEqual(["no section of code" in line for line in differences], [True, True])
+
+    def test_wrapper(self):
+        _, libraries, preloads = self.package("LD_PRELOAD=$LD_PRELOAD'/nix/store/a/lib/p.so'\n"
+                                              "export LD_LIBRARY_PATH='/nix/store/b/lib'")
+        self.assertEqual((libraries, preloads), (["/nix/store/b/lib"], ["/nix/store/a/lib/p.so"]))
+
+    def test_wrapper_with_several_paths(self):
+        with self.assertRaisesRegex(AssertionError, "several paths"):
+            self.package("LD_LIBRARY_PATH='/nix/store/a/lib:/nix/store/b/lib'")
+
+    def test_compiled_wrapper(self):
+        with self.assertRaisesRegex(AssertionError, "a compiled wrapper"):
+            self.package(self.OWN.read_bytes())
+
+    def test_links(self):
+        for package in ("one", "two"):
+            (self.root / package).mkdir()
+            (self.root / package / "a.so").write_bytes(self.OWN.read_bytes())
+        (self.root / "one/a.so.1").symlink_to("a.so")
+        (self.root / "one/b.so").symlink_to(self.root / "two/a.so")
+        one = str(self.root / "one")
+        self.assertEqual(elves(one), {"a.so": f"{one}/a.so", "b.so": f"{self.root}/two/a.so"})
+        (self.root / "one/drivers").symlink_to(self.root / "two")
+        with self.assertRaisesRegex(AssertionError, "another package"):
+            elves(one)
+
+    def test_other_dpdk(self):
+        loaded = ["/nix/store/a-dpdk/lib/librte_eal.so.25.2", "/nix/store/b/lib/libc.so.6"]
+        self.assertEqual(other_dpdk(loaded, "/nix/store/a-dpdk"), [])
+        for dpdk in ("/nix/store/b-dpdk", ""):
+            self.assertEqual(other_dpdk(loaded, dpdk), loaded[:1])
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["test"]:
+        unittest.main(argv=sys.argv[:1])
+    failures = Check(os.environ).run()
+    if failures:
+        sys.exit("\n".join(failures))
