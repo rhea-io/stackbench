@@ -10,7 +10,6 @@
 #include "evmap-internal.h"
 #include <demi/libos.h>
 #include <demi/sga.h>
-#include <demi/wait.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -102,8 +101,12 @@ static void terminal(struct socket_state *s, int error)
 static struct socket_state *adopt(int fd, int kind)
 {
     /* Native may reuse a freed qd before its closed record was drained. Native
-     * close ended that record's POP and every wait polls first: collect it now. */
-    if (fd >= QD_FIRST && fd < QD_END && sockets[fd].qd_freed) retire(fd, &sockets[fd]);
+     * close ended that record's POP, which completes in the next poll: collect
+     * it now. A record that stays, also after a failed poll, is fatal below. */
+    if (fd >= QD_FIRST && fd < QD_END && sockets[fd].qd_freed) {
+        if (sockets[fd].rx_pending) (void)demi_poll();
+        retire(fd, &sockets[fd]);
+    }
     if (fd < QD_FIRST || fd >= QD_END || sockets[fd].kind) {
         /* An invalid native qd cannot be indexed safely, nor can a record with
          * outstanding native ownership be reused. Retain fatal ownership. */
@@ -283,15 +286,15 @@ int lem_getsockname(int fd, struct sockaddr *addr, socklen_t *len)
 int lem_getpeername(int fd, struct sockaddr *addr, socklen_t *len)
 { return getname(fd, addr, len, true); }
 
-/* Timeout never consumes a token. A non-timeout wait failure leaves ownership
+/* Only demi_poll runs the stack; this looks whether it completed the token.
+ * EAGAIN never consumes a token. Any other failure leaves ownership
  * quarantined and terminal. Close cannot cancel that ownership obligation. */
 static int completion(int fd, struct socket_state *s, bool tx, demi_qresult_t *qr)
 {
     if (worker()) return -1;
     demi_qtoken_t token = tx ? s->tx_token : s->rx_token;
-    const struct timespec zero = {0};
-    int rc = demi_wait(qr, token, &zero);
-    if (rc == ETIMEDOUT) return 0;
+    int rc = demi_try_wait(qr, token);
+    if (rc == EAGAIN) return 0;
     if (rc) {
         if (tx) s->tx_quarantined = true;
         else s->rx_quarantined = true;
@@ -377,6 +380,15 @@ static void progress_socket(int fd, struct socket_state *s)
         else s->tx_held = s->tx_releasable = false;
     }
 }
+/* Before EAGAIN for a pending token: a caller that only repeats its call, with
+ * no event loop between, still gets the stack run once per call. */
+static int drive(int fd, struct socket_state *s)
+{
+    int rc = demi_poll();
+    if (rc) return fail(rc);
+    progress_socket(fd, s);
+    return 0;
+}
 /* Drain only proven completions. SGAs are adapter-owned, never exposed to
  * callbacks. A record is released once native close freed its qd and its
  * tokens and SGAs are collected; uncertain native ownership remains until exit. */
@@ -434,6 +446,7 @@ int lem_accept(int fd, struct sockaddr *addr, socklen_t *len)
     if (s->kind != LISTENER) return fail(EINVAL);
     if (addr && !len) return fail(EFAULT);
     progress_socket(fd, s);
+    if (s->rx_pending && drive(fd, s)) return -1;
     if (s->accepted < 0) {
         if (s->error) return fail(s->error);
         if (arm_read(fd, s)) return -1;
@@ -462,6 +475,7 @@ ssize_t lem_recvfrom(int fd, void *buf, size_t len, int flags,
     if (addr && lem_getpeername(fd, addr, addrlen)) return -1;
     if (!len) return 0;
     progress_socket(fd, s);
+    if (s->rx_pending && drive(fd, s)) return -1;
     /* Deliver already-completed bytes before a later terminal TX error. */
     if (s->rx_held && s->rx_valid) {
         size_t n = s->rx.sga_segs[0].sgaseg_len - s->rx_offset;
@@ -501,6 +515,7 @@ ssize_t lem_sendmsg(int fd, const struct msghdr *msg, int flags)
     }
     if (!total) return 0;
     progress_socket(fd, s);
+    if (s->tx_pending && drive(fd, s)) return -1;
     if (s->error) return fail(s->error);
     if (s->tx_held) return fail(EAGAIN);
     size_t mss;
