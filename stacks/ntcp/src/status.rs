@@ -98,7 +98,10 @@
 //!                                   "max_since_read": null | 0,
 //!                                   "snapshot_copy_count": 0,
 //!                                   "snapshot_copy_sum": 0,
-//!                                   "snapshot_copy_max_since_read": null | 0},
+//!                                   "snapshot_copy_max_since_read": null | 0,
+//!                                   "long": {"threshold_us": 1000, "count": 0,
+//!                                            "baseline": null | {...},
+//!                                            "first": [{...}]}},
 //!               "snapshot": null | {"token": "...", "unix_us": 0,
 //!                                   "counters": {...},
 //!                                   "refusals": {...}, "shim": {...},
@@ -302,7 +305,13 @@
 //! cycles, exact, since the owner's previous snapshot answer (or its start),
 //! null if there was none: it starts anew at each answer and at the finish,
 //! the only reads of it, so a snapshot series shows each interval's worst
-//! gap, snapshot copies left out.
+//! gap, snapshot copies left out. "long" are the gaps of "threshold_us" or
+//! more: their "count" and the "first" 64, which no read clears, each with
+//! its end's wall clock ("unix_us"), its length ("gap_us"), the "services"
+//! before the one that ended it and the owner thread's ru_minflt,
+//! ru_majflt, ru_nvcsw and ru_nivcsw at its end (getrusage RUSAGE_THREAD,
+//! totals since the thread began), and "baseline" the same clock and totals
+//! at the owner's first service, null before it.
 //!
 //! "socket_buffers" is how SO_SNDBUF and SO_RCVBUF are taken (owner.rs
 //! SocketBuffers): Linux's net.core.rmem_max and wmem_max, which a request

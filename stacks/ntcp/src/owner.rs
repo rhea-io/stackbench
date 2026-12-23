@@ -947,6 +947,96 @@ fn receive_due(now: u64, last: u64, gap: u64) -> bool {
     now.saturating_sub(last) >= gap
 }
 
+/// A poll gap of this many microseconds or more is recorded by itself, the
+/// first LONG_GAPS of them (`LongGaps`).
+const LONG_GAP_US: u64 = 1_000;
+const LONG_GAPS: usize = 64;
+
+/// The wall clock and the calling thread's page faults and context switches
+/// so far (getrusage RUSAGE_THREAD), as USAGE names them.
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    unix_us: u64,
+    totals: [i64; USAGE.len()],
+}
+
+const USAGE: [&str; 4] = ["ru_minflt", "ru_majflt", "ru_nvcsw", "ru_nivcsw"];
+
+impl Usage {
+    fn now() -> Self {
+        // SAFETY: all zeroes is a valid rusage, which the call writes.
+        let (result, u) = unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            (libc::getrusage(libc::RUSAGE_THREAD, &mut usage), usage)
+        };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        Self {
+            unix_us: crate::status::unix_us(),
+            totals: [u.ru_minflt, u.ru_majflt, u.ru_nvcsw, u.ru_nivcsw],
+        }
+    }
+
+    fn value(&self) -> serde_json::Value {
+        let mut value = serde_json::json!({"unix_us": self.unix_us});
+        for (name, total) in USAGE.iter().zip(self.totals) {
+            value[*name] = total.into();
+        }
+        value
+    }
+}
+
+/// A long poll gap: its cycles, the services before the one that ended it,
+/// and the thread's usage then.
+#[derive(Clone, Copy, Default)]
+struct LongGap {
+    cycles: u64,
+    services: u64,
+    end: Usage,
+}
+
+/// The poll gaps of `threshold` cycles or more: their count and the first
+/// LONG_GAPS of them, which no read clears, with the thread's usage at the
+/// owner's first service. The records are part of the owner, so that one
+/// touches no new page.
+#[derive(Clone, Copy)]
+struct LongGaps {
+    threshold: u64,
+    count: u64,
+    baseline: Option<Usage>,
+    first: [LongGap; LONG_GAPS],
+}
+
+impl LongGaps {
+    fn new(tsc_hz: u64) -> Self {
+        Self {
+            threshold: cycles_of(LONG_GAP_US * 1_000, tsc_hz),
+            count: 0,
+            baseline: None,
+            first: [LongGap::default(); LONG_GAPS],
+        }
+    }
+
+    /// They as the status file names them (status.rs "poll_gap"'s "long").
+    fn value(&self, tsc_hz: u64) -> serde_json::Value {
+        let recorded = self.first.iter().take(self.count as usize);
+        let first: Vec<serde_json::Value> = recorded
+            .map(|gap| {
+                let mut value = gap.end.value();
+                let us = u128::from(gap.cycles) * 1_000_000 / u128::from(tsc_hz);
+                value["gap_us"] = (us as u64).into();
+                value["services"] = gap.services.into();
+                value
+            })
+            .collect();
+        serde_json::json!({
+            "threshold_us": LONG_GAP_US,
+            "count": self.count,
+            "baseline": self.baseline.map(|usage| usage.value()),
+            "first": first,
+        })
+    }
+}
+
 /// The time from the start of each of an owner's services (`Owner::service`:
 /// one per pass of epoll_wait's loop, per sync and per step of a blocking
 /// call or a lingering close; `Owner::serve_now`: one per read or write call
@@ -954,7 +1044,8 @@ fn receive_due(now: u64, last: u64, gap: u64) -> bool {
 /// longest the owner went without a receive, in TSC cycles, over
 /// the owner's whole run whatever its connections: its first service has no
 /// gap. A service reads the TSC once; the rest is a few additions, a
-/// leading-zero count and a compare. The owner's copies of its counts for a
+/// leading-zero count and two compares, and for a gap of LONG_GAP_US or
+/// more its record (`long`). The owner's copies of its counts for a
 /// snapshot (`Owner::answer`) are taken out of the gap they fall in and
 /// counted apart (`copied`).
 pub struct PollGap {
@@ -975,6 +1066,7 @@ pub struct PollGap {
     copy_sum: u64,
     copy_max_since_read: u64,
     copies_at_read: u64,
+    long: LongGaps,
     /// tsc_hz(), with which the gaps are read.
     tsc_hz: u64,
 }
@@ -990,6 +1082,7 @@ pub struct PollGapRead {
     copies: u64,
     copy_sum: u64,
     copy_max_since_read: Option<u64>,
+    long: LongGaps,
     tsc_hz: u64,
 }
 
@@ -1003,6 +1096,7 @@ impl Default for PollGapRead {
             copies: 0,
             copy_sum: 0,
             copy_max_since_read: None,
+            long: LongGaps::new(0),
             tsc_hz: 0,
         }
     }
@@ -1043,6 +1137,7 @@ impl PollGapRead {
             "snapshot_copy_count": self.copies,
             "snapshot_copy_sum": self.copy_sum,
             "snapshot_copy_max_since_read": self.copy_max_since_read,
+            "long": self.long.value(self.tsc_hz),
         })
     }
 }
@@ -1060,6 +1155,7 @@ impl PollGap {
             copy_sum: 0,
             copy_max_since_read: 0,
             copies_at_read: 0,
+            long: LongGaps::new(tsc_hz),
             tsc_hz,
         }
     }
@@ -1074,7 +1170,34 @@ impl PollGap {
             self.count += 1;
             self.sum += gap;
             self.max_since_read = self.max_since_read.max(gap);
+            if gap >= self.long.threshold {
+                self.record_long(gap);
+            }
+        } else {
+            self.serving();
         }
+    }
+
+    /// The owner's first service: the baseline of the long gaps' usage.
+    #[cold]
+    #[inline(never)]
+    fn serving(&mut self) {
+        self.long.baseline = Some(Usage::now());
+    }
+
+    /// A gap of LONG_GAP_US or more, `gap` cycles, ended now, counted in
+    /// `count` already.
+    #[cold]
+    #[inline(never)]
+    fn record_long(&mut self, gap: u64) {
+        if let Some(record) = self.long.first.get_mut(self.long.count as usize) {
+            *record = LongGap {
+                cycles: gap,
+                services: self.count,
+                end: Usage::now(),
+            };
+        }
+        self.long.count += 1;
     }
 
     /// Whether a service is due at TSC `now`: `gap` cycles or more since
@@ -1109,6 +1232,7 @@ impl PollGap {
         out.copy_sum = self.copy_sum;
         out.copy_max_since_read =
             (self.copies != self.copies_at_read).then_some(self.copy_max_since_read);
+        out.long = self.long;
         out.tsc_hz = self.tsc_hz;
         self.max_since_read = 0;
         self.count_at_read = self.count;
@@ -4038,6 +4162,7 @@ mod tests {
         let mut tsc = 1 << 40;
         // The first service has no gap.
         gaps.record(tsc);
+        let baseline = gaps.long.baseline.unwrap().value();
         let mut serve = |gaps: &mut PollGap, gap: u64, times: u64| {
             for _ in 0..times {
                 tsc += gap;
@@ -4050,7 +4175,9 @@ mod tests {
                                "bucket_scheme": POLL_GAP_SCHEME, "count": 0, "sum": 0,
                                "buckets": {}, "max_since_read": null,
                                "snapshot_copy_count": 0, "snapshot_copy_sum": 0,
-                               "snapshot_copy_max_since_read": null})
+                               "snapshot_copy_max_since_read": null,
+                               "long": {"threshold_us": 1000, "count": 0,
+                                        "baseline": baseline, "first": []}})
         );
         // Warm-up, then a second idle: the window's start.
         serve(&mut gaps, 100, 1000);
@@ -4098,6 +4225,79 @@ mod tests {
             (&behind["buckets"]["0"], &behind["max_since_read"]),
             (&1.into(), &0.into())
         );
+    }
+
+    #[test]
+    fn the_first_long_poll_gaps_are_recorded_and_no_read_clears_them() {
+        // 3 GHz: 1 ms is 3,000,000 cycles.
+        let mut gaps = PollGap::new(3_000_000_000);
+        assert_eq!(gaps.take()["long"]["baseline"], serde_json::Value::Null);
+        let before = crate::status::unix_us();
+        let mut tsc = 1 << 40;
+        gaps.record(tsc);
+        let mut serve = |gaps: &mut PollGap, gap: u64| {
+            tsc += gap;
+            gaps.record(tsc);
+        };
+        // Just below the threshold: not one. At it, after 3 services: one.
+        serve(&mut gaps, 100);
+        serve(&mut gaps, 2_999_999);
+        assert_eq!(gaps.take()["long"]["count"], 0);
+        serve(&mut gaps, 3_000_000);
+        // A snapshot copy's cycles are no part of the gap they fall in.
+        gaps.copied(2_000_000);
+        serve(&mut gaps, 4_000_000);
+        // 1.4 ms, with a page fault before it that the usage counts.
+        // SAFETY: a new private mapping, at no address asked for.
+        let page = unsafe {
+            let (read_write, private) = (
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            );
+            libc::mmap(std::ptr::null_mut(), 4096, read_write, private, -1, 0)
+        };
+        assert_ne!(page, libc::MAP_FAILED);
+        // SAFETY: a page just mapped, unmapped after its only use.
+        unsafe {
+            page.cast::<u8>().write_volatile(1);
+            libc::munmap(page, 4096);
+        }
+        serve(&mut gaps, 4_200_000);
+        let after = crate::status::unix_us();
+        let long = gaps.take()["long"].clone();
+        assert_eq!(long["count"], 2, "{long}");
+        let first = long["first"].as_array().unwrap();
+        let named = |name: &str| -> Vec<u64> {
+            first
+                .iter()
+                .map(|gap| gap[name].as_u64().unwrap())
+                .collect()
+        };
+        assert_eq!(named("gap_us"), [1000, 1400]);
+        assert_eq!(named("services"), [3, 5]);
+        let ends = named("unix_us");
+        let start = long["baseline"]["unix_us"].as_u64().unwrap();
+        assert!(before <= start && start <= ends[0] && ends[0] <= ends[1] && ends[1] <= after);
+        let faults = named("ru_minflt");
+        assert!(faults[1] > faults[0], "{long}");
+        for name in USAGE {
+            let (totals, base) = (named(name), long["baseline"][name].as_u64().unwrap());
+            assert!(
+                base <= totals[0] && totals[0] <= totals[1],
+                "{name}: {long}"
+            );
+        }
+        // A read clears none, and the 65th is counted, not recorded.
+        assert_eq!(gaps.take()["long"], long);
+        for _ in 2..65 {
+            serve(&mut gaps, 6_000_000);
+        }
+        let full = gaps.take()["long"].clone();
+        assert_eq!(full["count"], 65);
+        let kept = full["first"].as_array().unwrap();
+        assert_eq!(kept.len(), 64);
+        assert_eq!(kept[..2], first[..]);
+        assert_eq!(kept[63]["gap_us"], 2000);
     }
 
     #[test]
@@ -4201,6 +4401,7 @@ mod tests {
                 "bucket_scheme",
                 "buckets",
                 "count",
+                "long",
                 "max_since_read",
                 "snapshot_copy_count",
                 "snapshot_copy_max_since_read",
