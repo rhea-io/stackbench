@@ -200,6 +200,12 @@ if(BACKEND STREQUAL "demikernel")
         COMMAND demikernel_half_close_simulated pipeline)
     set_tests_properties(demikernel_simulated_pipelined_send PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "SIMULATED: pipeline cases passed")
+    # SIMULATED sends of many segments into a send buffer of a known size.
+    foreach(case long random)
+        add_test(NAME demikernel_simulated_${case}_send COMMAND demikernel_half_close_simulated ${case})
+        set_tests_properties(demikernel_simulated_${case}_send PROPERTIES TIMEOUT 30
+            PASS_REGULAR_EXPRESSION "SIMULATED: ${case} cases passed")
+    endforeach()
 endif()
 
 if(BACKEND STREQUAL "ntcp")

@@ -13,6 +13,7 @@
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/uio.h>
@@ -30,6 +31,8 @@
 #define EP_COUNT 64
 #define QT_MAP_CAP 131072u
 #define QT_MAP_MASK (QT_MAP_CAP - 1u)
+/* Most segments one send takes: 128 KiB at an MTU of 1500 and headers fit. */
+#define SEND_SEGMENTS 128
 struct token { demi_qtoken_t qt; int pending, quarantined; };
 struct socket_state {
     int used, connected, listener, accepted, error, terminal, eof, cloexec;
@@ -38,12 +41,19 @@ struct socket_state {
      * dropped: an accepted child was refused; qd_freed: native close freed it;
      * reset: native failed the connection, its error pending until reported. */
     int wr_shut, shut_pending, linger_abort, dropped, qd_freed, reset;
+    int more; /* The open pushes behind push, in more_pushes. */
     uint64_t ep_mask;
     struct token accept, connect, pop, push;
     demi_sgarray_t rx, tx;
     size_t offset;
 };
 static struct socket_state sockets[QLIMIT];
+/* The segments of long sends behind their first ones, which are the sockets'
+ * push and tx. A send that doesn't fit beside those of other sockets polls
+ * first, which completes them and takes in the ACKs they draw before those
+ * fill the RX ring. */
+static struct { int fd; struct token push; demi_sgarray_t tx; } more_pushes[SEND_SEGMENTS - 1];
+static int more_count;
 static struct {
     demi_qtoken_t qt;
     uint16_t fd;
@@ -129,6 +139,7 @@ static void qt_map_del(demi_qtoken_t qt)
     }
     qt_map[hole].used = 0;
 }
+static int tx_open(const struct socket_state *s) { return s->tx.sga_buf || s->push.pending || s->more; }
 /* Linux tcp_poll: a reset or failed connection is closed both ways, with ERR
  * until its error is reported; HUP needs both directions closed; after
  * SHUT_WR sends fail at once, so OUT. */
@@ -139,7 +150,7 @@ static uint32_t readiness(struct socket_state *s)
     if (s->terminal) return events | EPOLLIN | EPOLLRDHUP | EPOLLOUT;
     if (s->rx.sga_buf || s->eof) events |= EPOLLIN;
     if (s->eof) events |= EPOLLRDHUP | (s->wr_shut ? EPOLLHUP : 0);
-    if (s->connected && (s->wr_shut || (!s->tx.sga_buf && !s->push.pending))) events |= EPOLLOUT;
+    if (s->connected && (s->wr_shut || !tx_open(s))) events |= EPOLLOUT;
     return events;
 }
 static void epoll_ready_add(int ep, int fd)
@@ -313,7 +324,7 @@ static int close_native(int fd)
     /* Accepted TX (including proven-EBUSY retries) must precede FIN, and a
      * connecting socket has no native close. Unknown submission/completion
      * ownership may defer this attempt until exit. */
-    if (s->close_attempted || s->tx_accepted || s->tx_uncertain || s->connect.pending) return 0;
+    if (s->close_attempted || s->tx_accepted || s->more || s->tx_uncertain || s->connect.pending) return 0;
     s->close_attempted = 1;
     s->shut_pending = 0; /* Native close queues the FIN itself. */
     /* A failed abort still closes; its error is reported, never hidden. */
@@ -428,11 +439,43 @@ static int completion(int fd, struct token *t, demi_opcode_t op, demi_qresult_t 
 static int shut_native(int fd)
 {
     struct socket_state *s = &sockets[fd];
-    if (s->tx_accepted || s->tx_uncertain || s->closing || s->terminal) return 0;
+    if (s->tx_accepted || s->more || s->tx_uncertain || s->closing || s->terminal) return 0;
     s->shut_pending = 0;
     int e = demi_shutdown(fd, SHUT_WR);
     if (e) native_failure(s, e);
     return result(e);
+}
+/* Native took other pushes of the same send although it refused this one: the
+ * stream has a hole. The room asked for before the send rules it out. */
+static void refused(int fd)
+{
+    fprintf(stderr, "demikernel: qd %d: a push was refused despite room in the send buffer\n", fd);
+    abort();
+}
+/* One poll completes every push of a send. A segment whose result can't be
+ * had keeps its buffer until exit, and the connection stays in doubt. */
+static void progress_more(int fd)
+{
+    struct socket_state *s = &sockets[fd];
+    demi_qresult_t qr;
+    int left = 0;
+    for (int i = 0; i < more_count; ++i) {
+        int rc = more_pushes[i].fd == fd ? completion(fd, &more_pushes[i].push, DEMI_OPC_PUSH, &qr) : 0;
+        if (!rc) {
+            if (left != i) more_pushes[left] = more_pushes[i];
+            ++left;
+            continue;
+        }
+        --s->more;
+        if (rc < 0) { s->tx_uncertain = 1; terminal(s, errno); continue; }
+        if (qr.qr_opcode == DEMI_OPC_FAILED) {
+            if (qr.qr_ret == EBUSY) refused(fd);
+            native_failure(s, qr.qr_ret);
+        }
+        if (free_sga(&more_pushes[i].tx)) terminal(s, errno);
+    }
+    more_count = left;
+    if (!s->more && s->shut_pending) shut_native(fd);
 }
 static void progress(int fd)
 {
@@ -477,6 +520,7 @@ static void progress(int fd)
         if (qr.qr_opcode == DEMI_OPC_FAILED && qr.qr_ret == EBUSY && !s->close_attempted) {
             /* Native EBUSY completion precedes admission; only this failure
              * permits retry, also while draining a deferred graceful close. */
+            if (s->more) refused(fd);
             s->tx_retry = 1;
         } else {
             s->tx_retry = s->tx_accepted = 0;
@@ -485,6 +529,7 @@ static void progress(int fd)
             if (s->shut_pending) shut_native(fd);
         }
     }
+    if (s->more && (!s->push.pending || s->push.quarantined)) progress_more(fd);
     if (!s->close_attempted && (!s->terminal || s->closing) && s->tx_retry &&
         !s->tx_uncertain && !s->push.pending) {
         s->tx_retry = 0;
@@ -771,6 +816,37 @@ static ssize_t io_error(struct socket_state *s, int sending)
     sync_epoll((int)(s - sockets));
     return e ? fail(e) : sending ? fail(EPIPE) : 0;
 }
+/* Pushes up to `rest` bytes of iov, from byte `skip` on, behind the first push
+ * of a send. A push tells only after the next poll that native refused it, when
+ * later ones may be on the wire: the caller has asked for the room, which only
+ * the pushes themselves use up until then. Returns the bytes taken. */
+static size_t push_more(int fd, const struct iovec *iov, size_t skip, size_t rest, size_t mss)
+{
+    size_t done = 0;
+    while (done < rest && more_count < SEND_SEGMENTS - 1) {
+        size_t n = rest - done < mss ? rest - done : mss;
+        demi_sgarray_t tx = demi_sgaalloc(n);
+        if (!tx.sga_buf) break;
+        for (size_t copied = 0; copied < n; ) {
+            while (skip >= iov->iov_len) skip -= iov++->iov_len;
+            size_t bytes = iov->iov_len - skip < n - copied ? iov->iov_len - skip : n - copied;
+            memcpy((char *)tx.sga_segs[0].sgaseg_buf + copied, (char *)iov->iov_base + skip, bytes);
+            copied += bytes;
+            skip += bytes;
+        }
+        struct token push = {.pending = 1};
+        int e = demi_push(&push.qt, fd, &tx);
+        /* As for the first push, but the segments before this one were taken. */
+        if (e) { sockets[fd].tx_uncertain = 1; terminal(&sockets[fd], e); break; }
+        qt_map_add(push.qt, fd);
+        more_pushes[more_count].fd = fd;
+        more_pushes[more_count].push = push;
+        more_pushes[more_count++].tx = tx;
+        ++sockets[fd].more;
+        done += n;
+    }
+    return done;
+}
 static ssize_t io(int fd, const struct iovec *iov, size_t count, int flags, int sending)
 {
     int allowed = MSG_DONTWAIT | (sending ? MSG_NOSIGNAL : MSG_PEEK);
@@ -786,19 +862,30 @@ static ssize_t io(int fd, const struct iovec *iov, size_t count, int flags, int 
     if (sending && s->wr_shut) return fail(EPIPE);
     if (!s->connected) return fail(s->connect.pending ? EAGAIN : ENOTCONN);
     if (!total) return 0;
-    size_t n = total;
+    size_t n = total, rest = 0, mss = 0;
     void *data;
     if (sending) {
-        if (s->tx.sga_buf || s->push.pending) {
+        if (tx_open(s)) {
             /* The push completes only in demi_poll: drive the stack once. */
             if (mux_sync()) return -1;
             if (s->terminal) return io_error(s, 1);
-            if (s->tx.sga_buf || s->push.pending) return fail(EAGAIN);
+            if (tx_open(s)) return fail(EAGAIN);
         }
-        size_t mss;
         if (result(demi_tcp_mss(fd, &mss))) return -1;
         if (!mss || mss > 65535) return fail(EPROTO);
-        if (n > mss) n = mss;
+        if (n > mss) {
+            size_t segments = (n - 1) / mss;
+            if (more_count && more_count + segments > SEND_SEGMENTS - 1) {
+                if (mux_sync()) return -1;
+                if (s->terminal) return io_error(s, 1);
+            }
+            /* 0 without a send buffer size: then one segment at a time. */
+            size_t room;
+            if (result(demi_tcp_send_room(fd, &room))) return -1;
+            room = room < n ? room - room % mss : n;
+            if (room > mss) rest = room - mss;
+            n = mss;
+        }
         s->tx = demi_sgaalloc(n);
         if (!s->tx.sga_buf) return fail(ENOMEM);
         data = s->tx.sga_segs[0].sgaseg_buf;
@@ -832,8 +919,9 @@ static ssize_t io(int fd, const struct iovec *iov, size_t count, int flags, int 
         }
         s->push.pending = s->tx_accepted = 1;
         qt_map_add(s->push.qt, fd);
+        if (rest) n += push_more(fd, iov, n, rest, mss);
         sync_epoll(fd);
-        /* Accepted into one bounded adapter buffer, not native completion. */
+        /* Accepted into bounded adapter buffers, not native completion. */
     } else if (!(flags & MSG_PEEK)) {
         s->offset += n;
         if (s->offset == s->rx.sga_segs[0].sgaseg_len) {
