@@ -15,6 +15,9 @@
 #include "socket_mux.h"
 #include "socket_profile.h"
 #include "internal.h"
+#ifdef STACKBENCH_USEFUL_CPU
+#include <useful_app.h>
+#endif
 #ifdef MUX_LATENCY_TRACE
 #include <netinet/in.h>
 #include <pthread.h>
@@ -153,6 +156,9 @@ int mux_tas_executor_init(struct mux_initializer *initializer) {
 int mux_fini() {
 #ifdef MUX_LATENCY_TRACE
     tas_trace_fini_tls();
+#endif
+#ifdef STACKBENCH_USEFUL_CPU
+    useful_app_print();
 #endif
     return 0;
 }
