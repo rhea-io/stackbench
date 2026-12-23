@@ -18,7 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { EPOLL = 3, SOCKET = 1 };
+enum { EPOLL = 3, SOCKET = 1, FIRST = 10, MANY = 256 };
 /* What native_event.c takes from execution.c and transport.c. */
 _Thread_local mctx_t lem_mctx;
 _Thread_local int lem_network_epoll = -1;
@@ -31,18 +31,21 @@ unsigned stack_worker_capabilities(void) { return 0; }
 int stack_worker_listen_epoll(struct stack_worker *w, int fd, int epfd)
 { (void)w; (void)fd; (void)epfd; assert(0); return -1; }
 
-static struct mtcp_epoll_event interest;
+static struct mtcp_epoll_event interest, many[MANY];
 static unsigned waits;
 static int waited, ready_after = -1; /* the wait that finds SOCKET readable */
+static int many_ready = MANY; /* the next of many[] to report; MANY: none is ready */
 int mtcp_getconf(struct mtcp_conf *conf)
 { memset(conf, 0, sizeof(*conf)); conf->max_concurrency = 8; return 0; }
 int mtcp_epoll_create(mctx_t mctx, int size) { (void)mctx; assert(size == 24); return EPOLL; }
 int mtcp_epoll_ctl(mctx_t mctx, int epfd, int op, int fd, struct mtcp_epoll_event *event)
 {
     (void)mctx;
-    assert(epfd == EPOLL && fd == SOCKET && event);
-    interest = *event;
-    if (op == MTCP_EPOLL_CTL_DEL) interest.events = 0;
+    assert(epfd == EPOLL && event);
+    assert(fd == SOCKET || (fd >= FIRST && fd < FIRST + MANY));
+    struct mtcp_epoll_event *slot = fd == SOCKET ? &interest : &many[fd - FIRST];
+    *slot = *event;
+    if (op == MTCP_EPOLL_CTL_DEL) slot->events = 0;
     return 0;
 }
 /* As the engine's: it sleeps out its timeout unless an event is there. */
@@ -52,6 +55,9 @@ int mtcp_epoll_wait(mctx_t mctx, int epfd, struct mtcp_epoll_event *events, int 
     assert(epfd == EPOLL && maxevents > 0);
     assert(timeout >= 0); /* The control plane doesn't wake it. */
     waited = timeout;
+    int n = 0;
+    while (n < maxevents && many_ready < MANY) events[n++] = many[many_ready++];
+    if (n) { ++waits; return n; }
     if ((int)waits++ == ready_after) { events[0] = interest; return 1; }
     struct timespec ts = { .tv_nsec = timeout * 1000000L };
     nanosleep(&ts, NULL);
@@ -92,6 +98,23 @@ int main(void)
     assert(event_base_loop(base, EVLOOP_ONCE) == 0 && ticks == 3 && waited == 0);
     waited = -1;
     assert(event_base_loop(base, EVLOOP_NONBLOCK) == 0 && reads == 2 && waited == 0);
+
+    /* All that is ready at once comes with one wait. */
+    struct event *each[MANY];
+    unsigned calls[MANY] = { 0 };
+    for (int i = 0; i < MANY; ++i) {
+        each[i] = event_new(base, FIRST + i, EV_READ | EV_PERSIST, called, &calls[i]);
+        assert(each[i] && event_add(each[i], NULL) == 0);
+    }
+    before = waits;
+    many_ready = 0;
+    assert(event_base_loop(base, EVLOOP_ONCE) == 0);
+    unsigned served = 0;
+    for (int i = 0; i < MANY; ++i) { assert(calls[i] <= 1); served += calls[i]; }
+    if (served != MANY || waits != before + 1)
+        fprintf(stderr, "%u of %d ready connections served by %u wait(s)\n", served, MANY, waits - before);
+    assert(served == MANY && waits == before + 1);
+    for (int i = 0; i < MANY; ++i) event_free(each[i]);
 
     event_free(read);
     event_free(timer);
