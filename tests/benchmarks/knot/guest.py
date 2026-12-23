@@ -4,7 +4,7 @@ the DNS-over-TCP client in the client namespace.
 Moved from benchmarks/knot/tests/mlx5_guest.py (Guest.run): the same server
 command, configuration and zones, readiness (evalsync measurement and the
 `backend=<stack> workers=<n> ready` line), client, stop rule and refusal
-diagnostic. Helpers next to this file: knot_zones (configuration), and run by
+diagnostic. Helpers next to this file: knot_server (its command line), knot_zones (configuration), and run by
 the guest root's bin/knot-test-python (evalsync and dnspython): the framework's
 evalsync manager, knot_client (the client, with knot_peer) and knot_load (the
 load's questions and their probe).
@@ -68,6 +68,7 @@ import stacks
 from stacks import native as stack_native
 
 import knot_load
+import knot_server
 import knot_zones
 
 HERE = Path(__file__).resolve().parent
@@ -234,11 +235,8 @@ class Knot(GuestPlugin):
         limits = ctx.config["measure_limits"] if measuring else ctx.config
         if ctx.config["stock"]:
             return self.knotd(ctx, limits, ctx.knot["measure"] if measuring else ctx.knot)
-        argv = [f"{ctx.paths['variant']}/bin/knot-bench", "--config", ctx.knot["config"],
-                "--address", ctx.server_address, "--port", str(ctx.ports[0]), "--workers", str(ctx.case["owners"]),
-                "--idle-ms", str(limits["idle_ms"]), "--max-clients", str(limits["max_clients"])]
-        if ctx.native.get("args"):
-            argv += ["--", *ctx.native["args"]]
+        argv = knot_server.argv(ctx.paths["variant"], ctx.knot["config"], ctx.server_address, ctx.ports[0],
+                                ctx.case["owners"], limits["idle_ms"], limits["max_clients"], ctx.native.get("args"))
         env = dict(KNOT_MUX_STATS=str(ctx.work / (STATS_FILE if measuring else GATE_STATS_FILE)))
         if ctx.case["kind"] == "serve" and not measuring:
             env.update(EVALSYNC_EXPERIMENT_ID=ctx.knot["evalsync"]["experiment"], EVALSYNC_CLIENT_ID=CLIENT_ID)
