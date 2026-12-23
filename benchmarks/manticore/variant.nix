@@ -66,11 +66,11 @@ let
         };
       });
       # Seastar and Caladan owners run behind the executor's libc wrappers,
-      # which need every object running there compiled without implicit
-      # builtins (as HAProxy). Owners run all of searchd's request code, so
-      # every compile gets it, the bundled dependencies' too; the owner core's
-      # CMakeLists.txt checks it against the executor's worker options.
-      workerCflags = lib.optionalString (backend == "seastar" || backend == "caladan") "-fno-builtin";
+      # which need every object running there compiled with the executor's
+      # worker options (as HAProxy). Owners run all of searchd's request code,
+      # so every compile gets them, the bundled dependencies' too; the owner
+      # core's CMakeLists.txt checks them against the executor's.
+      managedWorkers = backend == "seastar" || backend == "caladan";
       # The owner unit tests link like searchd, against socket-mux's Linux backend.
       withTests = backend == "linux";
     in
@@ -90,9 +90,11 @@ let
       # searchd's and the owner core's compile commands follow the type.
       postBuild = core.check;
       dontStrip = backend == "ix" || core.stackbenchBuild.debug;
-      env = lib.optionalAttrs (workerCflags != "") { NIX_CFLAGS_COMPILE = workerCflags; };
       preConfigure = ''
         cmakeFlagsArray+=("-DCACHEB=$NIX_BUILD_TOP/manticore-cache")
+      '' + lib.optionalString managedWorkers ''
+        cmake -S ${../worker-cflags} -B "$NIX_BUILD_TOP/worker-cflags"
+        export NIX_CFLAGS_COMPILE="''${NIX_CFLAGS_COMPILE-} $(<"$NIX_BUILD_TOP/worker-cflags/worker-cflags")"
       '' + lib.optionalString (picFstack != null) ''
         export PKG_CONFIG_PATH="${picFstack}/lib/pkgconfig:''${PKG_CONFIG_PATH-}"
       '';

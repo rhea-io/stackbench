@@ -152,9 +152,9 @@ let
       });
       # Seastar and Caladan workers run behind the executor's libc wrappers
       # (the ordinary ones, link/CMakeLists.txt), which need every HAProxy
-      # object compiled without implicit builtins; the link checks them
-      # against the executor's options.
-      workerCflags = lib.optionalString (backend == "seastar" || backend == "caladan") "-fno-builtin";
+      # object compiled with the executor's worker options (no builtins for
+      # the wrapped functions); the link checks them against the executor's.
+      managedWorkers = backend == "seastar" || backend == "caladan";
       # Caladan's runtime defines a process-global cpu_map (libruntime.a,
       # kthread.c), as HAProxy does (src/cpu_topo.c): HAProxy's own one is
       # renamed, in every HAProxy object alike.
@@ -189,10 +189,12 @@ let
       buildInputs = [ mux evalsync.cpp ];
 
       makeFlags = socketMuxMakeFlags;
-      preBuild = ''
+      preBuild = lib.optionalString managedWorkers ''
+        cmake -S ${../worker-cflags} -B worker-cflags
+      '' + ''
         makeFlagsArray+=(
           "DEFINE=${socketMuxDefine backend}${symbolDefines}${lib.optionalString (define != "") " ${define}"}"
-          "EXTRA_OBJS=${socketMuxObjs}"${lib.optionalString (workerCflags != "") " \"CFLAGS=${workerCflags}\""}
+          "EXTRA_OBJS=${socketMuxObjs}"${lib.optionalString managedWorkers " \"CFLAGS=$(<worker-cflags/worker-cflags)\""}
         )
       '';
       buildPhase = ''
