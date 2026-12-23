@@ -14,7 +14,9 @@ import time
 CLIENTS_PER_OWNER = 16      # knot-bench --max-clients
 EXCESS = 8                  # attempts beyond the cap, all of which must be rejected
 CAPACITY_SECONDS = 0.4      # within the 700 ms idle timeout
-EXPIRY_SECONDS = 3
+# A client that sends nothing, or a query that never ends, is closed within this: the 700 ms idle timeout,
+# knot-bench's sweep every 2 s (benchmarks/knot/port/runtime.c KB_SWEEP_MS) and a margin.
+EXPIRY_SECONDS = 6
 
 
 def require(value, message):

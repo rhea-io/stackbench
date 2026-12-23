@@ -140,7 +140,7 @@ class CapacityTests(unittest.TestCase):
         with self.boundary([float("inf")] * 16 + [self.reset()] * 8) as (connect, sockets, now, _):
             with self.assertRaisesRegex(AssertionError, "retained clients did not expire"):
                 peer.capacity_phase(connect, 1)
-            self.assertAlmostEqual(now[0], 3.4)
+            self.assertAlmostEqual(now[0], peer.CAPACITY_SECONDS + peer.EXPIRY_SECONDS)
             self.assertTrue(all(s.closes == 1 for s in sockets))
 
 
