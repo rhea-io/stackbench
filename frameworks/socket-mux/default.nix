@@ -81,6 +81,9 @@ let
         profilingArgs = if profiling then "-DPROFILING=ON" else "";
         tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
         latencyTraceArgs = if latency_trace then "-DMUX_LATENCY_TRACE=ON" else "";
+        # These occupy three CPUs: their polling threads count their useful time (deps/useful-cpu).
+        usefulCpuArgs = pkgs.lib.optionalString (builtins.elem backend [ "tas" "caladan" "vpp" ])
+          " -DCMAKE_C_FLAGS='-DSTACKBENCH_USEFUL_CPU -I${../../deps/useful-cpu}'";
         picArgs = pkgs.lib.optionalString pic " -DCMAKE_POSITION_INDEPENDENT_CODE=ON";
         sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
 
@@ -199,7 +202,7 @@ let
         ];
 
         configurePhase = ''
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${latencyTraceArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DBACKEND=${backend} -DStackExecutor_DIR=${executor}/lib/cmake/StackExecutor${picArgs}
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${latencyTraceArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DBACKEND=${backend} -DStackExecutor_DIR=${executor}/lib/cmake/StackExecutor${usefulCpuArgs}${picArgs}
         '';
 
         buildPhase = ''

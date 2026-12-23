@@ -43,6 +43,8 @@ let
         else if backend == "linux" then null
         else throw "Unsupported libevent-mux raw backend: ${backend}";
       stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
+      # These occupy three CPUs: their polling threads count their useful time (deps/useful-cpu).
+      usefulCpu = builtins.elem backend [ "tas" "caladan" "vpp" ];
       deps = [ executor ] ++ pkgs.lib.optional (raw != null) raw
         ++ pkgs.lib.optional (backend == "iip") pkgs.numactl;
       record = libs.buildType.follows {
@@ -65,6 +67,8 @@ let
         cat ${./cmake/libevent-mux.cmake} >> CMakeLists.txt
       '' + pkgs.lib.optionalString (backend == "ntcp") ''
         cp ${./cmake/FindNtcpMux.cmake} cmake/FindNtcpMux.cmake
+      '' + pkgs.lib.optionalString usefulCpu ''
+        cat ${./cmake/useful-cpu.cmake} >> CMakeLists.txt
       '';
       postFixup = (old.postFixup or "") + ''
         substituteInPlace "$dev/lib/pkgconfig/"*.pc \
@@ -84,7 +88,7 @@ let
         "-DEVENT__DISABLE_BENCHMARK=ON"
         "-DLIBEVENT_MUX_BACKEND=${backend}"
         "-DLIBEVENT_MUX_EXECUTOR_PREFIX=${executor}"
-      ];
+      ] ++ pkgs.lib.optional usefulCpu "-DUSEFUL_CPU_DIR=${../../deps/useful-cpu}";
       postBuild = (old.postBuild or "") + pkgs.lib.optionalString (!profiling) ''
         ${libs.buildType.check { inherit record; }}
       '';

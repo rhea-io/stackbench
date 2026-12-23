@@ -4,6 +4,9 @@
 #include "mux_trace.h"
 #endif
 #include <vcl/vppcom.h>
+#ifdef STACKBENCH_USEFUL_CPU
+#include <useful_app.h>
+#endif
 #include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
@@ -118,6 +121,9 @@ int mux_vpp_worker_fini(void)
         errno = saved_errno;
     }
     mux_trace_suppress = 0;
+#endif
+#ifdef STACKBENCH_USEFUL_CPU
+    useful_app_print();
 #endif
     /* TLS, not stack_worker_local: executor frees locals before this hook.
      * Native unregister releases resources; it does not confirm TCP drain. */

@@ -165,6 +165,9 @@ void tcp_poll(void) {
     } else {
       fprintf(stderr, "tcp_poll: unexpected conn state %u\n", conn->status);
     }
+#ifdef STACKBENCH_USEFUL_CPU
+    slow_handled++;
+#endif
   }
 }
 
