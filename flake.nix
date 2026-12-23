@@ -35,7 +35,11 @@
   outputs = { self, nixpkgs, flake-utils, ntcp, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
     flake-utils.lib.eachDefaultSystem (system:
       let
-        pkgs = nixpkgs.legacyPackages.${system};
+        # (a symlinkJoin's result names what it joins, for benchmarks-symbols' sources)
+        pkgs = nixpkgs.legacyPackages.${system} // {
+          symlinkJoin = args: nixpkgs.legacyPackages.${system}.symlinkJoin
+            (args // { passthru = (args.passthru or { }) // { joined = args.paths; }; });
+        };
 
         # ntcp of a debugInfo set: libs.native.rustflags (the shim's RUSTFLAGS) carry the
         # line tables. Not the Cargo profile's debug level: Cargo hashes that into -C
@@ -83,6 +87,15 @@
               });
           in
           libs // { inherit intel-ipsec-mb makeDPDK; dpdk = makeDPDK { }; };
+
+        # libs for the SPDK of a debugInfo set: built in /build/spdk23, as DPDK has another
+        # lib/log/log.c in /build/source, and line tables can't say whose they mean. A name of the
+        # same length, so that the strings with it (__FILE__) move no address in the program.
+        spdkDirectory = libs: libs // {
+          selectStdenv = args: pkgs.stdenvAdapters.addAttrsToDerivation
+            { postUnpack = "mv source spdk23; sourceRoot=spdk23"; }
+            (libs.selectStdenv args);
+        };
 
         demikernelOf = libs: import ./stacks/demikernel { inherit pkgs libs; };
         # demikernel of a debugInfo set. Its rustc (1.70 nightly) predates
@@ -230,7 +243,7 @@
             # sides must be built on the same host.
             symbolsTree = tree symbols build_type;
             benchmarks-symbols = builtins.mapAttrs
-              (app: program: pkgs.lib.genAttrs tableStacks (stack: symbolsTree.lib.${app}.${stack}.overrideAttrs (final: old: {
+              (app: program: pkgs.lib.genAttrs tableStacks (stack: withSources stack (symbolsTree.lib.${app}.${stack}.overrideAttrs (final: old: {
                 postFixup = (old.postFixup or "") + ''
                   elf=$out/bin/.${program}-wrapped
                   [ -e $elf ] || elf=$out/bin/${program}
@@ -241,8 +254,150 @@
                     text-identity = textIdentity program measuredPrograms.${app}.${stack} final.finalPackage;
                   };
                 };
-              })))
+              }))))
               tablePrograms;
+            # The twin with the sources its line tables name, in a directory for each component: each
+            # package (application, framework, stack, library) that the set's compiler (-g) built.
+            #   /build/<X>/a.c is share/rhea/sources/<component>/<X>/a.c
+            #   any other name is share/rhea/sources/<component>/<the name without a leading />:
+            #   /rustc/<hash>/library/..., Go's <module>@<version>/... and bufio/bufio.go, and
+            #   /nix/store/<package>/include/..., for which gcc, glibc, ... are components too.
+            # The trees are the derivations' own, unpacked and patched; what a build generates is
+            # missing. No path has different texts in two components of a twin. tests.sources
+            # (symbols-sources.py) looks up every name.
+            withSources = stack: twin:
+              let
+                inherit (pkgs) lib;
+                components = sourceTrees stack twin;
+                sources = pkgs.runCommand "${twin.name}-sources" { } (''
+                  mkdir -p $out/share/rhea/sources
+                  cd $out/share/rhea/sources
+                '' + lib.concatMapStrings
+                  ({ name, tree }: ''
+                    mkdir -p ${name}
+                    ln -s ${tree}/* ${name}/
+                  '')
+                  components + ''
+                  # libevent-mux is lem/ in the libevent tree it is built in.
+                  if [ -d libevent-mux ]; then
+                    tree=$(basename libevent-mux/*) from=$(readlink libevent-mux/*)
+                    rm libevent-mux/$tree
+                    mkdir -p libevent-mux/$tree libevent/$tree
+                    ln -s $from/* libevent/$tree/
+                    mv libevent/$tree/lem libevent-mux/$tree/
+                  fi
+                '');
+                complete = pkgs.symlinkJoin {
+                  inherit (twin) name;
+                  paths = [ twin sources ];
+                  # The packages with headers in the closure of the twin and its DPDK.
+                  postBuild = ''
+                    cd $out/share/rhea/sources
+                    for package in $(cat ${pkgs.closureInfo { rootPaths = [ twin ] ++ lib.filter lib.isDerivation [ twin.custom_dpdk ]; }}/store-paths); do
+                      [ -d $package/include ] || continue
+                      name=$(stripHash $package | sed -E 's/-dev$//; s/-[0-9].*//; s/-${stack}$//')
+                      mkdir -p $name/nix/store
+                      ln -s $package $name/nix/store/
+                    done
+                  '';
+                  passthru = twin.passthru // {
+                    inherit twin sources;
+                    tests = twin.tests // {
+                      sources = pkgs.runCommand "${twin.name}-sources-found"
+                        { nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.pyelftools ])) ]; } ''
+                        python3 -I ${./symbols-sources.py} ${complete} ${twin.tests.text-identity} | tee $out
+                      '';
+                    };
+                  };
+                };
+              in
+              complete;
+            # [{ name, tree }]: the components, and trees whose entries make up theirs.
+            sourceTrees = stack: twin:
+              let
+                inherit (pkgs) lib;
+                packages = map (item: item.package) (builtins.genericClosure {
+                  startSet = [{ key = twin.drvPath; package = twin; }];
+                  operator = item: map (package: { key = package.drvPath; inherit package; })
+                    (builtins.filter lib.isDerivation (lib.concatMap (name: lib.toList (item.package.${name} or [ ]))
+                      [ "buildInputs" "propagatedBuildInputs" "joined" "debugBuild" "custom_dpdk" ]));
+                });
+                built = builtins.filter (package: builtins.elem "-g" (package.stdenv.cc.nixSupport.cc-cflags or [ ])) packages;
+                nameOf = package:
+                  let name = lib.removeSuffix "-${stack}" (lib.getName package); in
+                    { evalsync-cpp = "evalsync"; gvisor-netstack = "gvisor"; knot-native-core = "knot"; ntcp-mux = "ntcp"; }.${name} or name;
+                patched = package: pkgs.stdenvNoCC.mkDerivation (builtins.intersectAttrs
+                  (lib.genAttrs
+                    (lib.splitString " " ("src srcs sourceRoot preUnpack unpackPhase postUnpack prePatch patches patchFlags patchPhase "
+                      + "postPatch nativeBuildInputs cargoDeps cargoRoot cargoVendorDir"))
+                    (_: null))
+                  package.drvAttrs // {
+                  name = "${nameOf package}-sources";
+                  phases = [ "unpackPhase" "patchPhase" "installPhase" ];
+                  installPhase = "mkdir $out; cp -r $NIX_BUILD_TOP/*/ $out";
+                });
+                named = name: lib.findFirst (package: nameOf package == name) null packages;
+              in
+              map (package: { name = nameOf package; tree = patched package; }) built
+              ++ lib.optional (rustSourcesOf ? ${stack}) { name = "rust"; tree = rustSourcesOf.${stack}; }
+              ++ lib.optionals (stack == "gvisor") [
+                {
+                  name = "go";
+                  tree = pkgs.runCommand "go-sources" { } ''
+                    mkdir -p $out/_
+                    ln -s ${(named "gvisor").go}/share/go/src/* $out/
+                    ln -s ${(named "gvisor").go}/share/go $out/_/GOROOT
+                  '';
+                }
+                {
+                  name = "gvisor";
+                  tree = pkgs.runCommand "gvisor-module-sources" { source = "${patched (named "gvisor")}/source"; } ''
+                    mkdir -p $out/stackbench.local $out/_
+                    ln -s $source $out/stackbench.local/gvisor
+                    ln -s ../stackbench.local $out/_/stackbench.local
+                    sed -nE 's/^# (\S+) (v\S+).*/\1 \2/p' $source/vendor/modules.txt | while read -r module version; do
+                      mkdir -p $out/$(dirname $module)
+                      ln -s $source/vendor/$module $out/$module@$version
+                    done
+                  '';
+                }
+              ]
+              # nixpkgs' Boost headers begin with #line 1 "include/boost/...", which names them below the
+              # directory of the compile, and counts from the line after.
+              ++ lib.optional (stack == "seastar") {
+                name = "boost";
+                tree = pkgs.runCommand "boost-sources" { } ''
+                  mkdir $out
+                  cp -r --no-preserve=mode ${lib.getDev (named "boost")}/include $out/
+                  find $out/include -type f -exec sed -i '1{/^#line 1 /d}' {} +
+                  for directory in source spdk23 libevent-${pkgs.libevent.version}-stable; do
+                    mkdir -p $out/$directory/build
+                    ln -s ../../include $out/$directory/build/include
+                  done
+                '';
+              };
+            # The standard library of a Rust stack's rustc (the release's rust-src), and its hash table, a
+            # crate, where the release's build had it.
+            rustSources = release: hash: crates: pkgs.runCommand "rust-sources" { } ''
+              tar -xf ${pkgs.fetchurl { url = "https://static.rust-lang.org/dist/${release}.tar.xz"; inherit hash; }} --strip-components=1
+              mkdir -p $out/rustc
+              mv rust-src/lib/rustlib/src/rust $out/rustc/$(cat git-commit-hash)
+              ${crates}
+            '';
+            rustSourcesOf = {
+              ntcp = rustSources "rust-src-${ntcp.inputs.nixpkgs.legacyPackages.${system}.rustc.version}"
+                "sha256-Px+bftSPRZb8h4ibezxhdHM2pVycItsasMaX4Krbd6o=" ''
+                mkdir $out/rust
+                ln -s $out/rustc/*/library/vendor $out/rust/deps
+              '';
+              demikernel = rustSources "2023-03-28/rust-src-nightly" "sha256-AcBA3BwALvzSnjoFpcWKx3GO9DmzzK6tJirekmHrk5U=" ''
+                mkdir -p $out/cargo/registry/src/index.crates.io-6f17d22bba15001f
+                tar -C $out/cargo/registry/src/* -xf ${pkgs.fetchurl {
+                  url = "https://static.crates.io/crates/hashbrown/hashbrown-0.12.3.crate";
+                  sha256 = "8a9ee70c43aaf417c914396645a0fa852624801b24ebb7ae78fe8272889ac888";
+                }}
+              '';
+            };
             # The executable sections of the measured program and the twin's, of every ELF of the
             # stack's package (daemons, plugins) and of its DPDK (dlopen'd PMDs), and of every shared
             # object these load, are the same, and every layer of the twin has line tables: what is
@@ -283,7 +438,10 @@
                 })
                 benchmarks-symbols));
             h2o = import ./benchmarks/h2o { inherit pkgs libs evalsync socket-mux build_type; };
-            spdk = import ./benchmarks/spdk { inherit pkgs libs evalsync socket-mux build_type; };
+            spdk = import ./benchmarks/spdk {
+              inherit pkgs evalsync socket-mux build_type;
+              libs = if libs.native.debugInfo then spdkDirectory libs else libs;
+            };
             memcached = import ./benchmarks/memcached { inherit pkgs libs evalsync libevent-mux build_type; };
             knot = import ./benchmarks/knot { inherit pkgs libs evalsync socket-mux build_type; };
             haproxy = import ./benchmarks/haproxy { inherit pkgs libs evalsync socket-mux build_type; };
