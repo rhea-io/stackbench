@@ -115,14 +115,15 @@ def check_hugepages(stack, more, root=Path("/")):
 
 def launch(cell, text, root=Path("/")):
     """The output for the input <text> of the cell <cell> (dict(app=, stack=, variant=, paths=), the store paths of
-    the variant and of what the stack needs beside it) on the host under <root>, its files written."""
+    the variant and of what the stack needs beside it, and data= where the application reads files of the store) on the
+    host under <root>, its files written."""
     name = cell["stack"]
     app = importlib.import_module(f"app_{cell['app']}").APP
     stack = importlib.import_module(f"stack_{name}").STACK
     given = read(text)
     given["app"] = settings(given["app"], APP_SETTINGS | app.settings, "app")
     given["stack"] = settings(given["stack"], stack.settings, "stack")
-    given["buffers"] = app.buffers
+    given["buffers"], given["data"] = app.buffers, cell.get("data")
     roles = split(name, given["cpus"], given["app"]["threads"], stack.housekeeping)
     cpus, nic = roles["application"], given["nic"]
     require(not stack.app_pins or app.binds or len(cpus) == 1, f"{app.name} can't bind its threads to CPUs on {name}: it "

@@ -22,6 +22,7 @@ import time
 from evalsync.manager import ExperimentManager
 
 import h2o_client
+import knot_names
 import masstree_client
 import memcached_client
 
@@ -32,7 +33,7 @@ DEPTH = 1024
 # The runner's budgets.
 READY_SECONDS, STOP_SECONDS = 60, 10
 REQUEST_SECONDS = 30
-# Longer than each of h2o's own limits on an idle connection (10 s, 5 s).
+# Longer than each of h2o's own limits on an idle connection (10 s, 5 s), and than knot-bench's (1 s).
 IDLE_SECONDS = 11
 
 
@@ -70,6 +71,14 @@ def held(port, request, answer):
         wrong = [found for found in (data[i:i + len(first)] for i in range(0, len(data), len(first))) if not answer(found)]
         assert not wrong, f"connection {number}: {len(wrong)} of {DEPTH} answers wrong, the first {wrong[0]}"
     return connections
+
+
+def idled(connections, request, answer):
+    """Each of <connections>, on which nothing was asked for IDLE_SECONDS, is still open and answers <request> right."""
+    time.sleep(IDLE_SECONDS)
+    for connection in connections:
+        connection.sendall(request)
+    assert all(answer(connection.recv(1 << 16)) for connection in connections)
 
 
 def masstree(directory, port, owners):
@@ -110,17 +119,30 @@ def h2o(directory, port, owners):
                 and body == small.read_bytes())
 
     connections = held(port, request, answer)
-    time.sleep(IDLE_SECONDS)
-    for connection in connections:
-        connection.sendall(request)
-    assert all(answer(connection.recv(1 << 16)) for connection in connections)
+    idled(connections, request, answer)
     return summary["keepalive"]["requests"] + summary["churn"]["server_closed"], connections
+
+
+def knot(directory, port, owners):
+    names, _ = knot_names.check(HOST, port, sample=1000, seconds=REQUEST_SECONDS)
+    key = knot_names.NAMES - 1
+    name = knot_names.PATTERN.format(key=key)
+    asked = knot_names.question(name)
+
+    def answer(found):
+        return knot_names.judge(name, asked, knot_names.address(key), found[2:]) is None
+
+    # the load's connections and, before they close, as many that open again
+    connections = [connection for _ in range(2) for connection in held(port, knot_names.query(asked), answer)]
+    idled(connections, knot_names.query(asked), answer)
+    return names, connections
 
 
 # Each application: its port, the thread counts it serves with on the kernel's stack, its gate, which returns the
 # requests it had answered right and the connections it leaves open for the stop, and what its log says by its exit.
 APPS = dict(masstree=(2117, (1, 2), masstree, "pin-threads enabled"), memcached=(11211, (1,), memcached, ""),
-            h2o=(8080, (1, 2), h2o, "is ready to serve requests with"))
+            h2o=(8080, (1, 2), h2o, "is ready to serve requests with"),
+            knot=(5353, (1,), knot, "backend=linux workers=1 ready"))
 
 
 def serve(program, app, cpus):

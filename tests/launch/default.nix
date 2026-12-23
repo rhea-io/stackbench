@@ -27,6 +27,7 @@ let
       ../benchmarks/h2o/h2o_server.py
       ../benchmarks/h2o/h2o_documents.py
       ../benchmarks/spdk/spdk_server.py
+      ../benchmarks/knot/knot_server.py
     ];
   };
   library = pkgs.runCommand "stackbench-launch-library" { } ''
@@ -34,10 +35,21 @@ let
     install -Dm444 -t $out/stacks ${source}/stacks/*.py
   '';
 
+  # The zone knot-bench serves in every cell, which its clients' pattern and number of keys must match: another one is
+  # these three.
+  knotZone = { names = 1000000; zone = "bench.test."; pattern = "h{key}.bench.test."; };
+  knotZoneFile = pkgs.runCommand "stackbench-knot-zone" { } ''
+    mkdir $out
+    ${pkgs.python3}/bin/python3 -IB ${../benchmarks/knot/knot_names.py} write $out --names ${toString knotZone.names} \
+      --zone ${lib.escapeShellArg knotZone.zone} --pattern ${lib.escapeShellArg knotZone.pattern}
+  '';
+  # What an application reads of the store, the same for every stack and start (the cell's "data").
+  data = { knot = { inherit (knotZone) zone; file = "${knotZoneFile}/${knotZone.zone}zone"; }; };
+
   makeLaunch = app: stack:
     let
       variant = benchmarks.${app}.${stack};
-      cell = {
+      cell = lib.optionalAttrs (data ? ${app}) { data = data.${app}; } // {
         inherit app stack;
         variant = "${variant}";
         # What native.render() needs of the variant beside it (stacks.PASSTHRU_ROOTS): nothing on Linux.
@@ -74,6 +86,7 @@ let
           install -Dm444 ${../benchmarks/memcached/memcached_client.py} memcached_client.py
           install -Dm444 ${../benchmarks/h2o/h2o_client.py} h2o_client.py
           install -Dm444 ${../benchmarks/h2o/h2o_documents.py} h2o_documents.py
+          install -Dm444 ${../benchmarks/knot/knot_names.py} knot_names.py
           timeout 300 ${evalsync.python}/bin/python -B loopback.py ${package}/bin/stackbench-launch ${app}
           touch $out
         '';

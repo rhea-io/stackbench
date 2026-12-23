@@ -1,5 +1,5 @@
-"""bin/stackbench-launch (tests/launch) for memcached and h2o: the command lines on every stack that has a launcher,
-the files h2o serves, their limits and how their threads get onto their CPUs."""
+"""bin/stackbench-launch (tests/launch) for memcached, h2o and knot-bench: the command lines on every stack that has a
+launcher, the files h2o serves, knot-bench's configuration, their limits and how their threads get onto their CPUs."""
 import hashlib
 import json
 import os
@@ -48,9 +48,9 @@ class AppHost(Host):
                                  stack=dict(modules=str(self.tmp / "modules")) if stack == "caladan" else {})
         return output, {str(p.relative_to(self.dir)): p.read_bytes() for p in self.dir.rglob("*") if p.is_file()}
 
-    def check_every_stack(self, command, own=()):
+    def check_every_stack(self, command, own=(), name=None):
         """On every stack, with every number of threads it serves with, the cell is Masstree's (which each stack's own
-        test states whole) but for the application: its name, its stop signal, its command <command>(threads, cpus),
+        test states whole) but for the application: its name (the cell's, or <name>), its stop signal, its command <command>(threads, cpus),
         cpus the CPUs the launcher has it bind its threads to (Stack.app_pins), and its own files, <own>."""
         self.assertLessEqual({"linux", "ntcp", "caladan", "tas", "gvisor", "iip"}, set(STACKS))
         for stack in STACKS:
@@ -67,7 +67,7 @@ class AppHost(Host):
                     last = masstree["processes"][-1]
                     at = last["argv"].index(mtd[0])
                     self.assertEqual(last["argv"][at:at + len(mtd)], mtd)
-                    last.update(name=self.cell["app"], stop="SIGTERM",
+                    last.update(name=name or self.cell["app"], stop="SIGTERM",
                                 argv=[*last["argv"][:at], *expected, *last["argv"][at + len(mtd):]])
                     self.assertEqual(found, masstree)
                     self.assertEqual({name: written.pop(name) for name in wanted}, wanted)
@@ -165,6 +165,41 @@ class H2OTest(AppHost):
         process, = self.launch(cpus=[4, 2, 7], app=dict(threads=2))["processes"]
         self.assertEqual(process["cpus"], [4, 2])
         self.assertIn("num-threads: [4, 2]\n", (self.dir / "h2o.conf").read_text())
+
+
+class KnotTest(AppHost):
+    FILE = "/nix/store/zone/bench.test.zone"
+    cell = dict(app="knot", stack="linux", variant=support.store("knot"), paths={}, data=dict(zone="bench.test.", file=FILE))
+
+    def argv(self, port=2117, threads=1, clients=576):
+        """256 connections, as many again while those close and 64 to spare; none is closed for idling in any run."""
+        return [f"{self.cell['variant']}/bin/knot-bench", "--config", str(self.dir / "knot.conf"), "--address", "10.10.1.2",
+                "--port", str(port), "--workers", str(threads), "--idle-ms", "600000", "--max-clients", str(clients)]
+
+    def test_on_linux(self):
+        self.assertEqual(self.launch(port=53), dict(nic="kernel", processes=[
+            dict(name="knot-bench", argv=self.argv(53), env={}, cpus=[1], ready=dict(evalsync=True), stop="SIGTERM")]))
+        # the zone is the store's, not a copy of it
+        self.assertEqual({path.name: path.read_text() for path in self.dir.iterdir()}, {"knot.conf": (
+            f'database:\n  storage: "{self.dir}"\nzone:\n  - domain: bench.test.\n    file: "{self.FILE}"\n')})
+
+    def test_on_every_stack(self):
+        # two threads are refused where the launcher would have it bind them
+        self.check_every_stack(lambda threads, cpus: None if len(cpus) > 1 else self.argv(threads=threads),
+                               own=("knot.conf",), name="knot-bench")
+
+    def test_its_connections(self):
+        # up to --max-clients' most, which must leave the 64 beside the load's
+        for connections, clients in ((1, 66), (2016, 4096), (4032, 4096)):
+            process, = self.launch(connections=connections)["processes"]
+            self.assertEqual(process["argv"], self.argv(clients=clients))
+        (self.dir / "knot.conf").unlink()
+        self.refused(r"4033 connections, more than 4032 \(knot-bench: --max-clients 4096 at most\)", connections=4033)
+        self.refused(r"4097 connections, more than 4096 \(Linux: listen\(\) backlog 4096", connections=4097)
+
+    def test_it_binds_no_thread(self):
+        self.refused(r"knot-bench can't bind its threads to CPUs on linux: it serves with 1 thread there", cpus=[4, 2],
+                     app=dict(threads=2))
 
 
 if __name__ == "__main__":
