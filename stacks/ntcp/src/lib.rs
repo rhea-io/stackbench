@@ -2838,6 +2838,18 @@ mod tests {
         ) -> ntcp_native::Result<ntcp::TransportInfo> {
             self.net.transport_info(id)
         }
+        fn connection_fast_path_state(
+            &self,
+            id: ntcp_native::ConnId,
+        ) -> ntcp_native::Result<ntcp_native::FastPathConnState> {
+            self.net.connection_fast_path_state(id)
+        }
+        fn send_progress(
+            &self,
+            id: ntcp_native::ConnId,
+        ) -> ntcp_native::Result<ntcp::SendProgress> {
+            self.net.send_progress(id)
+        }
         fn readiness(
             &mut self,
             id: ntcp_native::ConnId,
@@ -2959,9 +2971,10 @@ mod tests {
         assert_eq!(&data[..1], b"b");
     }
 
-    /// A Network whose set_nodelay and transport_info fail while `refuse`
-    /// is set, as ntcp's do for a connection it no longer has; the rest is
-    /// the Network's.
+    /// A Network whose set_nodelay and reads of a connection's state
+    /// (transport_info, connection_fast_path_state, send_progress) fail
+    /// while `refuse` is set, as ntcp's do for a connection it no longer
+    /// has; the rest is the Network's.
     struct Refusing {
         net: Network<Wire>,
         refuse: Rc<Cell<bool>>,
@@ -3093,6 +3106,21 @@ mod tests {
                 return Err(ntcp_native::Error::InvalidHandle);
             }
             Engine::transport_info(&self.net, id)
+        }
+        fn connection_fast_path_state(
+            &self,
+            id: ConnId,
+        ) -> ntcp_native::Result<ntcp_native::FastPathConnState> {
+            if self.refuse.get() {
+                return Err(ntcp_native::Error::InvalidHandle);
+            }
+            Engine::connection_fast_path_state(&self.net, id)
+        }
+        fn send_progress(&self, id: ConnId) -> ntcp_native::Result<ntcp::SendProgress> {
+            if self.refuse.get() {
+                return Err(ntcp_native::Error::InvalidHandle);
+            }
+            Engine::send_progress(&self.net, id)
         }
         fn connection_info(&self, id: ConnId) -> ntcp_native::Result<ntcp_native::ConnectionInfo> {
             Engine::connection_info(&self.net, id)
@@ -3295,6 +3323,15 @@ mod tests {
         assert_eq!(tcp["unacked"], 3, "{tcp}");
         assert_eq!(tcp["notsent_bytes"], 0, "{tcp}");
         assert!(tcp["busy_time_us"].as_u64().is_some(), "{tcp}");
+        // The PDU is queued, none of it acknowledged.
+        let progress = &status["connections"]["listed"][0]["send_progress"];
+        assert_eq!(progress["acknowledged"], 0, "{progress}");
+        assert_eq!(progress["queued_end"], 4120, "{progress}");
+        assert_eq!(
+            progress["next_write_sequence"].as_u64().unwrap() as u32,
+            (progress["unacknowledged_sequence"].as_u64().unwrap() as u32).wrapping_add(4120),
+            "{progress}"
+        );
         // The writev's size and slices, and a write of one slice.
         assert_eq!(status["write_bytes"]["4096-8191"], 1);
         assert_eq!(status["write_slices"]["2"], 1);
@@ -3320,14 +3357,88 @@ mod tests {
             shim.transmitted_per_service_drive.iter().sum::<u64>(),
             shim.drives_service
         );
-        // ntcp refusing the read is recorded as the listed connection's
-        // error, for the harness to fail.
+        // ntcp refusing the reads is recorded as the listed connection's
+        // errors, for the harness to fail; it stays listed.
         refuse.set(true);
         let status = relay.server.shim_status(0);
+        for state in ["tcp", "fast_path", "send_progress"] {
+            assert_eq!(
+                status["connections"]["listed"][0][state],
+                serde_json::json!({"error": "InvalidHandle"}),
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_listed_connections_bytes_read_are_the_payload_its_reads_took() {
+        let mut relay = Relay::new(ROOM);
+        let listener = listening(&mut relay, 7000);
+        let (client, server) = relay.connect(listener, 7000);
+        let id = relay.server.connection_of(server);
+        let listed = |relay: &Relay| {
+            let status = relay.server.shim_status(0);
+            status["connections"]["listed"][0].clone()
+        };
+        let carry = |relay: &mut Relay| {
+            for _ in 0..5 {
+                relay.step();
+            }
+        };
+        let mut buffer = [0u8; 16];
+        // An empty read takes nothing; what arrived counts once it is read.
         assert_eq!(
-            status["connections"]["listed"][0]["tcp"],
-            serde_json::json!({"error": "InvalidHandle"})
+            relay.server.read(server, &mut [&mut buffer]),
+            Err(libc::EAGAIN)
         );
+        assert_eq!(relay.client.write(client, &[b"abcdefgh"]), Ok(8));
+        carry(&mut relay);
+        assert_eq!(listed(&relay)["bytes_read"], 0);
+        assert_eq!(listed(&relay)["tcp"]["receive_used"], 8);
+        // read, readv filled in both buffers, and readv whose second buffer
+        // finds nothing.
+        assert_eq!(relay.server.read_one(server, &mut buffer[..1]), Ok(1));
+        assert_eq!(listed(&relay)["bytes_read"], 1);
+        let (one, more) = buffer.split_at_mut(2);
+        assert_eq!(relay.server.read(server, &mut [one, &mut more[..3]]), Ok(5));
+        assert_eq!(listed(&relay)["bytes_read"], 6);
+        let (one, more) = buffer.split_at_mut(2);
+        assert_eq!(relay.server.read(server, &mut [one, more]), Ok(2));
+        assert_eq!(listed(&relay)["bytes_read"], 8);
+        // Three bytes lost, two behind the gap (without Nagle, which would
+        // hold them): held, not readable, and bytes_read tells where the gap
+        // is.
+        relay
+            .client
+            .setsockopt(client, libc::IPPROTO_TCP, libc::TCP_NODELAY, Some(1))
+            .unwrap();
+        carry(&mut relay);
+        assert_eq!(relay.client.write(client, &[b"ijk"]), Ok(3));
+        assert_eq!(relay.client.write(client, &[b"lm"]), Ok(2));
+        relay.client.epoll_wait(relay.client_epoll, 8, 0).unwrap();
+        let sent = received(&relay.client_far);
+        assert!(sent.iter().any(|packet| packet.ends_with(b"ijk")));
+        let behind = sent.iter().find(|packet| packet.ends_with(b"lm")).unwrap();
+        relay.server_far.send(behind).unwrap();
+        relay.server.epoll_wait(relay.server_epoll, 8, 0).unwrap();
+        let entry = listed(&relay);
+        assert_eq!(entry["tcp"]["receive_used"], 2, "{entry}");
+        assert!(!relay.server.net_readable(id));
+        assert_eq!(
+            relay.server.read(server, &mut [&mut buffer]),
+            Err(libc::EAGAIN)
+        );
+        assert_eq!(listed(&relay)["bytes_read"], 8);
+        // The client's own view agrees: what the server acknowledged.
+        let progress =
+            relay.client.shim_status(0)["connections"]["listed"][0]["send_progress"].clone();
+        assert_eq!(progress["acknowledged"], 8, "{progress}");
+        assert_eq!(progress["queued_end"], 13, "{progress}");
+        // A connection that takes the closed one's descriptor starts at 0.
+        assert_eq!(relay.server.close(server), Ok(0));
+        let (_, next) = relay.connect(listener, 7000);
+        assert_eq!(next, server);
+        assert_eq!(listed(&relay)["bytes_read"], 0);
     }
 
     /// A hooked relay with a connection on port `port`: (relay, hooks,
@@ -3735,6 +3846,9 @@ mod tests {
         uncounted!(ref connection_info(id: ConnId)
             -> ntcp_native::Result<ntcp_native::ConnectionInfo>);
         uncounted!(ref transport_info(id: ConnId) -> ntcp_native::Result<ntcp::TransportInfo>);
+        uncounted!(ref connection_fast_path_state(id: ConnId)
+            -> ntcp_native::Result<ntcp_native::FastPathConnState>);
+        uncounted!(ref send_progress(id: ConnId) -> ntcp_native::Result<ntcp::SendProgress>);
         uncounted!(mut readiness(id: ConnId) -> ntcp_native::Result<ntcp_native::Readiness>);
         uncounted!(ref acceptable(listener: ListenerId) -> ntcp_native::Result<bool>);
         uncounted!(mut drive(now: ntcp_native::Instant, budget: ntcp_native::WorkBudget)
@@ -4006,13 +4120,24 @@ mod tests {
             relay.server.peername(nodelay).unwrap().to_string(),
         );
         let mut listed = connections["listed"].as_array().unwrap().to_vec();
-        // Each listed one with its TCP state, read from ntcp.
+        // Each listed one with its TCP state, fast-path state and send
+        // progress, read from ntcp.
         for entry in &mut listed {
-            let tcp = entry
-                .as_object_mut()
-                .unwrap()
-                .remove("tcp")
-                .expect("a listed connection's tcp");
+            let entry = entry.as_object_mut().unwrap();
+            let fast_path = entry
+                .remove("fast_path")
+                .expect("a listed connection's fast_path");
+            assert_eq!(fast_path["local"], entry["local"], "{fast_path}");
+            assert_eq!(fast_path["peer"], entry["peer"], "{fast_path}");
+            assert_eq!(fast_path["pending_rx_bytes"], 0, "{fast_path}");
+            assert_eq!(fast_path["handoff_pending"], false, "{fast_path}");
+            let progress = entry
+                .remove("send_progress")
+                .expect("a listed connection's send_progress");
+            assert_eq!(progress["acknowledged"], 0, "{progress}");
+            assert_eq!(progress["queued_end"], 0, "{progress}");
+            assert_eq!(entry.remove("bytes_read").unwrap(), 0);
+            let tcp = entry.remove("tcp").expect("a listed connection's tcp");
             assert_eq!(tcp["state"], "Established", "{tcp}");
             assert!(tcp["mss"].as_u64().unwrap() > 0, "{tcp}");
             assert!(
@@ -4036,11 +4161,10 @@ mod tests {
             .unwrap();
         relay.server.close(nodelay).unwrap();
         let mut status = relay.server.shim_status(0);
-        status["connections"]["listed"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("tcp")
-            .unwrap();
+        let entry = status["connections"]["listed"][0].as_object_mut().unwrap();
+        for state in ["tcp", "fast_path", "send_progress", "bytes_read"] {
+            entry.remove(state).unwrap();
+        }
         assert_eq!(
             status["connections"],
             serde_json::json!({"open": 1, "nagle": 0, "listed": [

@@ -289,6 +289,9 @@ struct Socket {
     blocked_write: u64,
     /// What the events since the last read tell of its readability.
     read: ReadState,
+    /// The payload bytes its reads took from ntcp since the connection
+    /// opened, which the status lists (a socket has one connection at most).
+    bytes_read: u64,
     /// A read returned the end of the stream.
     eof: bool,
     /// shutdown(SHUT_RD): reads return 0.
@@ -324,6 +327,7 @@ impl Socket {
             read_drain: 0,
             blocked_write: 0,
             read: ReadState::Unknown,
+            bytes_read: 0,
             eof: false,
             read_shut: false,
             write_shut: false,
@@ -1224,8 +1228,8 @@ pub const CONNECTIONS_LISTED: usize = 64;
 
 /// The established connections of `descriptors` (those the application
 /// holds and that have not ended) into `out` (status::Connections): whether
-/// each has TCP_NODELAY on and, for the first CONNECTIONS_LISTED, its TCP
-/// state from `net` (status::transport). Allocates nothing past `out`'s
+/// each has TCP_NODELAY on and, for the first CONNECTIONS_LISTED, its state
+/// from `net` (status::ConnectionState). Allocates nothing past `out`'s
 /// room for CONNECTIONS_LISTED, but for an error's text.
 fn established(
     descriptors: &[Option<Descriptor>],
@@ -1234,7 +1238,7 @@ fn established(
 ) {
     let established = descriptors.iter().filter_map(|d| match d {
         Some(Descriptor::Socket(s)) if !s.closed => match s.state {
-            State::Connected(id) => Some((s.local, s.peer, s.nodelay, id)),
+            State::Connected(id) => Some((s.local, s.peer, s.nodelay, (id, s.bytes_read))),
             _ => None,
         },
         _ => None,
@@ -1242,8 +1246,15 @@ fn established(
     // A listed connection is the Network's until the application closes
     // it: an error (InvalidHandle) is recorded as such, which the harness
     // judges a failure.
-    out.fill(established, CONNECTIONS_LISTED, |id| {
-        Some(net.transport_info(id).map_err(|e| format!("{e:?}")))
+    out.fill(established, CONNECTIONS_LISTED, |(id, bytes_read)| {
+        Some(crate::status::ConnectionState {
+            tcp: net.transport_info(id).map_err(|e| format!("{e:?}")),
+            fast_path: net
+                .connection_fast_path_state(id)
+                .map_err(|e| format!("{e:?}")),
+            send_progress: net.send_progress(id).map_err(|e| format!("{e:?}")),
+            bytes_read,
+        })
     });
 }
 
@@ -2608,6 +2619,7 @@ impl Owner {
             self.read_left |=
                 !empty && !(drained && Self::level_only(socket, self.probe.is_none()));
             if total > 0 {
+                socket.bytes_read += total as u64;
                 return Ok(total as isize);
             }
             match failure {
@@ -3546,6 +3558,15 @@ mod tests {
             unimplemented!()
         }
         fn transport_info(&self, _: ConnId) -> ntcp_native::Result<ntcp::TransportInfo> {
+            unimplemented!()
+        }
+        fn connection_fast_path_state(
+            &self,
+            _: ConnId,
+        ) -> ntcp_native::Result<ntcp_native::FastPathConnState> {
+            unimplemented!()
+        }
+        fn send_progress(&self, _: ConnId) -> ntcp_native::Result<ntcp::SendProgress> {
             unimplemented!()
         }
         fn connection_info(&self, _: ConnId) -> ntcp_native::Result<ConnectionInfo> {

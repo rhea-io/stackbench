@@ -6,9 +6,9 @@ use ntcp_io::PacketIo;
 use ntcp_io::{PacketLayer, TxOutcome};
 use ntcp_native::{
     ConnId, ConnectOptions, ConnectionInfo, Counters, DrainReport, DriveReport, Error, Event,
-    FastPathStats, IcmpOutputCounters, Instant, ListenerId, Network, PushReport, ReadOutcome,
-    Readiness, RecordKey, RecordTarget, Result, TimestampEvent, WorkBudget, WriteOptions,
-    WriteReceipt,
+    FastPathConnState, FastPathStats, IcmpOutputCounters, Instant, ListenerId, Network, PushReport,
+    ReadOutcome, Readiness, RecordKey, RecordTarget, Result, TimestampEvent, WorkBudget,
+    WriteOptions, WriteReceipt,
 };
 use std::io;
 use std::net::SocketAddr;
@@ -321,6 +321,12 @@ pub trait Engine {
     fn connection_info(&self, id: ConnId) -> Result<ConnectionInfo>;
     /// Network::transport_info: the connection's TCP state now (TCP_INFO).
     fn transport_info(&self, id: ConnId) -> Result<ntcp::TransportInfo>;
+    /// Network::connection_fast_path_state: the connection's fast-path state
+    /// now, a diagnostic read.
+    fn connection_fast_path_state(&self, id: ConnId) -> Result<FastPathConnState>;
+    /// Network::send_progress: how far the connection's output is sent and
+    /// acknowledged now, with SND.UNA.
+    fn send_progress(&self, id: ConnId) -> Result<ntcp::SendProgress>;
     fn readiness(&mut self, id: ConnId) -> Result<Readiness>;
     fn acceptable(&self, listener: ListenerId) -> Result<bool>;
     fn drive(&mut self, now: Instant, budget: WorkBudget) -> Result<DriveReport>;
@@ -507,6 +513,12 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn transport_info(&self, id: ConnId) -> Result<ntcp::TransportInfo> {
         Network::transport_info(self, id)
+    }
+    fn connection_fast_path_state(&self, id: ConnId) -> Result<FastPathConnState> {
+        Network::connection_fast_path_state(self, id)
+    }
+    fn send_progress(&self, id: ConnId) -> Result<ntcp::SendProgress> {
+        Network::send_progress(self, id)
     }
     fn connection_info(&self, id: ConnId) -> Result<ConnectionInfo> {
         Network::connection_info(self, id)

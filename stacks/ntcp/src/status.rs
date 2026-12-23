@@ -223,7 +223,8 @@
 //! were taken (those the application holds and that have not ended): "open"
 //! of them, "nagle" of those with TCP_NODELAY off, and "listed", the first
 //! CONNECTIONS_LISTED (owner.rs) by descriptor, each {"local": "a.b.c.d:p",
-//! "peer": "a.b.c.d:p", "nodelay": true, "tcp": {...}}, so that a capture's
+//! "peer": "a.b.c.d:p", "nodelay": true, "tcp": {...}, "fast_path": {...},
+//! "send_progress": {...}, "bytes_read": 0}, so that a capture's
 //! connection can be matched to its option by its tuple. "tcp" is its TCP
 //! state from ntcp's Network::transport_info when the counts were taken
 //! (transport(): state, cwnd, ssthresh, mss, unacked, sacked, lost,
@@ -232,7 +233,17 @@
 //! busy, rwnd-limited and sndbuf-limited microseconds, delivered_segments),
 //! or {"error": "..."} where ntcp refused to read it (InvalidHandle: the
 //! shim lists a connection ntcp no longer has, which the harness fails). It
-//! is no count.
+//! is no count. "fast_path" is its fast-path state then, every field of
+//! ntcp's Network::connection_fast_path_state (fast_path()): among them
+//! "pending_rx_bytes", received on the fast path and not read (also in
+//! "tcp"'s "receive_used"), and "handoff_pending"; and "send_progress" how
+//! far its output is acknowledged, ntcp's Network::send_progress:
+//! "unacknowledged_sequence" is SND.UNA, the peer's last acknowledgment.
+//! Each is {"error": "..."} where ntcp refused to read it. ntcp gives no
+//! RCV.NXT and no split of "receive_used" into in-order and out-of-order
+//! bytes: "bytes_read" is the shim's own count of the payload bytes the
+//! application's reads took since the connection opened, so the peer's
+//! stream was received in order at least that far.
 //! "tx", on an owner of a DPDK queue alone, is that queue's TX when the
 //! counts were taken (engine.rs TxExternal): "zero_copy", whether it sends
 //! payload by extbuf (ntcp-io-dpdk's zero_copy_error is none);
@@ -1233,14 +1244,22 @@ pub fn shim(shim: crate::owner::Shim, run_ns: u64) -> Value {
     })
 }
 
+/// What ntcp told of a listed connection, each the answer or the name of the
+/// error it refused it with, and the payload bytes read from it.
+pub struct ConnectionState {
+    pub tcp: Result<ntcp::TransportInfo, String>,
+    pub fast_path: Result<ntcp_native::FastPathConnState, String>,
+    pub send_progress: Result<ntcp::SendProgress, String>,
+    pub bytes_read: u64,
+}
+
 /// A listed connection (Connections): its tuple, whether TCP_NODELAY is
-/// on, and its TCP state as ntcp gave it or the error it refused it with
-/// (none: not asked).
+/// on, and its state as ntcp gave it (none: not asked).
 pub struct Listed {
     local: Option<SocketAddrV4>,
     peer: Option<SocketAddrV4>,
     nodelay: bool,
-    tcp: Option<Result<ntcp::TransportInfo, String>>,
+    state: Option<ConnectionState>,
 }
 
 /// An owner's established connections as plain data: how many, how many
@@ -1264,12 +1283,12 @@ impl Connections {
 
     /// Take `established`, each (local, peer, TCP_NODELAY, handle), in
     /// place of what it held: their count, those with TCP_NODELAY off and
-    /// the first `listed`, each with what `tcp` gives of its handle.
+    /// the first `listed`, each with what `state` gives of its handle.
     pub fn fill<I>(
         &mut self,
         established: impl Iterator<Item = (Option<SocketAddrV4>, Option<SocketAddrV4>, bool, I)>,
         listed: usize,
-        mut tcp: impl FnMut(I) -> Option<Result<ntcp::TransportInfo, String>>,
+        mut state: impl FnMut(I) -> Option<ConnectionState>,
     ) {
         (self.open, self.nagle) = (0, 0);
         self.listed.clear();
@@ -1281,15 +1300,17 @@ impl Connections {
                     local,
                     peer,
                     nodelay,
-                    tcp: tcp(handle),
+                    state: state(handle),
                 });
             }
         }
     }
 
     /// The shim section's "connections": "open", "nagle" and "listed",
-    /// each listed connection with its TCP state as "tcp" (transport(), or
-    /// {"error": ...}) if it was asked for.
+    /// each listed connection with its state as "tcp" (transport()),
+    /// "fast_path" (fast_path()) and "send_progress" (send_progress()), each
+    /// {"error": ...} where ntcp refused it, and "bytes_read", if it was
+    /// asked for.
     pub fn value(&self) -> Value {
         let named: Vec<Value> = self
             .listed
@@ -1298,10 +1319,11 @@ impl Connections {
                 let mut entry = json!({"local": c.local.map(|a| a.to_string()),
                                        "peer": c.peer.map(|a| a.to_string()),
                                        "nodelay": c.nodelay});
-                match &c.tcp {
-                    Some(Ok(info)) => entry["tcp"] = transport(info),
-                    Some(Err(error)) => entry["tcp"] = json!({"error": error}),
-                    None => {}
+                if let Some(state) = &c.state {
+                    entry["tcp"] = answered(&state.tcp, transport);
+                    entry["fast_path"] = answered(&state.fast_path, fast_path);
+                    entry["send_progress"] = answered(&state.send_progress, send_progress);
+                    entry["bytes_read"] = state.bytes_read.into();
                 }
                 entry
             })
@@ -1316,11 +1338,84 @@ impl Connections {
 pub fn connections<I>(
     established: impl Iterator<Item = (Option<SocketAddrV4>, Option<SocketAddrV4>, bool, I)>,
     listed: usize,
-    tcp: impl FnMut(I) -> Option<Result<ntcp::TransportInfo, String>>,
+    state: impl FnMut(I) -> Option<ConnectionState>,
 ) -> Value {
     let mut connections = Connections::default();
-    connections.fill(established, listed, tcp);
+    connections.fill(established, listed, state);
     connections.value()
+}
+
+/// `answer` as `value` names it, or the error as {"error": ...}.
+fn answered<T>(answer: &Result<T, String>, value: impl FnOnce(&T) -> Value) -> Value {
+    match answer {
+        Ok(answer) => value(answer),
+        Err(error) => json!({"error": error}),
+    }
+}
+
+/// A connection's fast-path state (ntcp's FastPathConnState) as a listed
+/// connection's "fast_path" names it: every field under ntcp's name, the
+/// handle by its parts and a reason by ntcp's name of it, null for none.
+pub fn fast_path(state: &ntcp_native::FastPathConnState) -> Value {
+    let ntcp_native::FastPathConnState {
+        conn_id,
+        local,
+        peer,
+        fast_ok,
+        sync_pending,
+        handoff_pending,
+        has_flight,
+        pipe_mode,
+        egress_armed,
+        in_flight_segs,
+        flight_bytes,
+        pending_tx_bytes,
+        pending_rx_bytes,
+        graduations,
+        exits,
+        graduate_rejects,
+        last_exit_reason,
+        last_graduate_reject,
+    } = *state;
+    json!({
+        "conn_id": conn_id.map(|id| json!({"instance": id.instance(), "slot": id.slot(),
+                                           "generation": id.generation()})),
+        "local": local.map(|a| a.to_string()),
+        "peer": peer.map(|a| a.to_string()),
+        "fast_ok": fast_ok,
+        "sync_pending": sync_pending,
+        "handoff_pending": handoff_pending,
+        "has_flight": has_flight,
+        "pipe_mode": pipe_mode,
+        "egress_armed": egress_armed,
+        "in_flight_segs": in_flight_segs,
+        "flight_bytes": flight_bytes,
+        "pending_tx_bytes": pending_tx_bytes,
+        "pending_rx_bytes": pending_rx_bytes,
+        "graduations": graduations,
+        "exits": exits,
+        "graduate_rejects": graduate_rejects,
+        "last_exit_reason": last_exit_reason.map(|r| r.name()),
+        "last_graduate_reject": last_graduate_reject.map(|r| r.name()),
+    })
+}
+
+/// How far a connection's output is (ntcp's SendProgress) as a listed
+/// connection's "send_progress" names it: "acknowledged" and "queued_end"
+/// count payload bytes since the start, the sequence numbers are the wire's.
+pub fn send_progress(progress: &ntcp::SendProgress) -> Value {
+    let ntcp::SendProgress {
+        acknowledged,
+        queued_end,
+        unacknowledged_sequence,
+        next_write_sequence,
+    } = *progress;
+    json!({
+        "acknowledged": acknowledged,
+        "queued_end": queued_end,
+        "unacknowledged_sequence": unacknowledged_sequence,
+        "next_write_sequence": next_write_sequence,
+    })
 }
 
 /// A connection's TCP state (ntcp's TransportInfo, getsockopt(TCP_INFO)'s
@@ -4081,6 +4176,18 @@ mod tests {
                 &self,
                 _: ntcp_native::ConnId,
             ) -> ntcp_native::Result<ntcp::TransportInfo> {
+                unimplemented!()
+            }
+            fn connection_fast_path_state(
+                &self,
+                _: ntcp_native::ConnId,
+            ) -> ntcp_native::Result<ntcp_native::FastPathConnState> {
+                unimplemented!()
+            }
+            fn send_progress(
+                &self,
+                _: ntcp_native::ConnId,
+            ) -> ntcp_native::Result<ntcp::SendProgress> {
                 unimplemented!()
             }
             fn readiness(
