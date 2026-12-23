@@ -269,6 +269,21 @@ static void changed_take(struct worker_context *w)
         for (struct registration *r = h->regs; r; r = r->next) ready_append(r);
     }
 }
+/* The runtime receives at most 32 frames per yield (RUNTIME_RX_BATCH_SIZE), and
+ * the NIC's queue holds 1,024 (RQ_NUM_DESC). This one worker serves all its
+ * connections between two waits: with one yield in each, a backlog overflows the
+ * queue and stays. Yield until a yield brings no event, at most until a full queue
+ * has been received. 32 frames without an event, such as ACKs, end it too: the
+ * runtime has no public call that tells whether more frames wait. */
+enum { MAX_YIELDS = 1024 / 32 };
+static void receive(struct worker_context *w)
+{
+    for (int i = 0; i < MAX_YIELDS; i++) {
+        thread_yield();
+        if (!atomic_load_explicit(&w->changed, memory_order_relaxed)) return;
+        changed_take(w);
+    }
+}
 /* The socket's registration with <e>, or the end of its list. */
 static struct registration **registration(struct handle *h, struct handle *e)
 {
@@ -819,7 +834,7 @@ int mux_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int time
     struct timer_entry timer;
     uint64_t deadline = 0;
     /* Even an always-ready worker must let runtime networking make progress. */
-    thread_yield();
+    receive(w);
     if (timeout > 0) deadline = microtime() + (uint64_t)timeout * 1000;
     for (;;) {
         int n = 0;

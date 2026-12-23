@@ -73,7 +73,9 @@ uint64_t start_tsc;
 int runtime_init(const char *f, thread_fn_t fn, void *arg) { (void)f; (void)fn; (void)arg; return -1; }
 int runtime_set_initializers(initializer_fn_t g, initializer_fn_t t, initializer_fn_t l)
 { (void)g; (void)t; (void)l; return -1; }
-void thread_yield(void) { }
+static _Thread_local void (*on_yield)(void); /* the runtime's receive work */
+static _Thread_local int yields;
+void thread_yield(void) { ++yields; if (on_yield) on_yield(); }
 
 static _Thread_local int rounds, round_events; /* what the wait reported last */
 void useful_cpu_poll_done(int n) { ++rounds; round_events = n; }
@@ -648,6 +650,60 @@ static void windows(void)
 #endif
     puts("  callbacks between the look at the lists and the park");
 }
+/* The NIC's queue behind DirectPath: 1,024 frames, of which a yield receives 32
+ * (RUNTIME_RX_BATCH_SIZE). A frame without a connection is one without an event. */
+enum { RING = 1024, RX_BATCH = 32 };
+static tcpconn_t *ring[RING];
+static unsigned int ring_head, ring_tail;
+static tcpconn_t *refill; /* sends a frame for each that is received */
+static void ring_put(tcpconn_t *c) { CHECK(ring_tail - ring_head < RING); ring[ring_tail++ % RING] = c; }
+static void ring_receive(void)
+{
+    unsigned int n = ring_tail - ring_head < RX_BATCH ? ring_tail - ring_head : RX_BATCH;
+    while (n--) {
+        tcpconn_t *c = ring[ring_head++ % RING];
+        if (c) post(c, 1);
+        if (refill) ring_put(refill);
+    }
+}
+static void backlog(void)
+{
+    struct listener l = listener();
+    poller_t p = poller();
+    tcpconn_t *c[N];
+    int fd[N];
+    for (int i = 0; i < N; i++) add(p, fd[i] = connected(l, &c[i]), IN);
+    CHECK(!wait_for(p, &g, MAXFD, 0)); /* takes the connections' first masks */
+    on_yield = ring_receive;
+    for (int timeout = 0; timeout < 50; timeout += 20) {
+        /* A full queue is empty after one wait, and every connection has its events. */
+        for (int i = 0; i < RING; i++) ring_put(c[i % N]);
+        yields = 0;
+        CHECK(wait_for(p, &g, MAXFD, timeout) == N && ring_head == ring_tail && yields == RING / RX_BATCH);
+        for (int i = 0; i < N; i++) CHECK(events_of(fd[i]) == IN && read_all(fd[i]) == RING / N);
+        /* Nothing waits: one yield, as ever. */
+        yields = 0;
+        CHECK(!wait_for(p, &g, MAXFD, 0) && yields == 1);
+        /* One frame: one more yield tells that it was the last. */
+        ring_put(c[3]);
+        yields = 0;
+        CHECK(wait_for(p, &g, MAXFD, timeout) == 1 && yields == 2 && read_all(fd[3]) == 1);
+        /* Frames that come as fast as they are received don't hold the wait. */
+        refill = c[5];
+        for (int i = 0; i < RX_BATCH; i++) ring_put(c[5]);
+        yields = 0;
+        CHECK(wait_for(p, &g, MAXFD, timeout) == 1 && yields == RING / RX_BATCH);
+        refill = NULL;
+        CHECK(wait_for(p, &g, MAXFD, timeout) == 1 && ring_head == ring_tail && read_all(fd[5]) == RING + RX_BATCH);
+        /* Neither do frames without an event. */
+        for (int i = 0; i < 2 * RX_BATCH; i++) ring_put(NULL);
+        yields = 0;
+        CHECK(!wait_for(p, &g, MAXFD, 0) && yields == 1);
+        CHECK(!wait_for(p, &g, MAXFD, 0) && ring_head == ring_tail && nothing_listed(p));
+    }
+    on_yield = NULL;
+    puts("  a wait takes in what the NIC's queue holds, 32 frames per yield");
+}
 #ifndef TEST_LIBEVENT_MUX
 static void fairness(void)
 {
@@ -846,7 +902,7 @@ int main(int argc, char **argv)
     int scale = argc > 1 ? atoi(argv[1]) : 1;
     setvbuf(stdout, NULL, _IOLBF, 0);
     printf("SIMULATED: ready list of Caladan's %s adapter on doubles of the runtime\n", ADAPTER);
-    void (*cases[])(void) = {levels, ends, pollers, changes, transfers, windows,
+    void (*cases[])(void) = {levels, ends, pollers, changes, transfers, windows, backlog,
 #ifndef TEST_LIBEVENT_MUX
         fairness,
 #endif
