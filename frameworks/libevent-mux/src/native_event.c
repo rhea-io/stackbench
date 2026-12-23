@@ -18,6 +18,9 @@ struct raw_base {
     int context;
     pthread_t owner;
 };
+/* Events per wait; what is ready beyond them takes another dispatch. The array is
+ * left uninitialised, and no stack clears or copies more than the events it finds. */
+enum { LEM_MAX_EVENTS = 512 };
 static int owned(struct raw_base *state)
 {
     if (!state || !stack_worker_active() || !pthread_equal(state->owner, pthread_self())) {
@@ -158,35 +161,35 @@ int lem_backend_dispatch(struct event_base *base, struct timeval *timeout)
     int ms = 10;
     if (timeout && timeout->tv_sec == 0 && timeout->tv_usec < 10000)
         ms = (timeout->tv_usec + 999) / 1000;
-    struct epoll_event events[64];
+    struct epoll_event events[LEM_MAX_EVENTS];
     /* C signals cannot interrupt cgo waits; bound them to revisit shutdown/control planes. */
-    int n = lem_gvisor_result(gvisor_epoll_wait(state->epfd, events, 64, ms));
+    int n = lem_gvisor_result(gvisor_epoll_wait(state->epfd, events, LEM_MAX_EVENTS, ms));
 #elif defined(USE_MTCP)
     /* The engine's thread shares this core and never sleeps: block, so that it runs. */
     int ms = 10;
     if (timeout && timeout->tv_sec == 0 && timeout->tv_usec < 10000)
         ms = (timeout->tv_usec + 999) / 1000;
-    struct mtcp_epoll_event events[64];
+    struct mtcp_epoll_event events[LEM_MAX_EVENTS];
     /* It wakes this wait for its events only; bound it to revisit shutdown/control planes. */
-    int n = mtcp_epoll_wait(lem_mctx, state->epfd, events, 64, ms);
+    int n = mtcp_epoll_wait(lem_mctx, state->epfd, events, LEM_MAX_EVENTS, ms);
 #elif defined(USE_IX)
-    struct epoll_event events[64];
-    int n = ix_epoll_wait(state->epfd, events, 64, 0);
+    struct epoll_event events[LEM_MAX_EVENTS];
+    int n = ix_epoll_wait(state->epfd, events, LEM_MAX_EVENTS, 0);
 #elif defined(USE_VPP)
-    struct epoll_event events[64];
-    int n = lem_vpp_result(vppcom_epoll_wait(state->epfd, events, 64, 0));
+    struct epoll_event events[LEM_MAX_EVENTS];
+    int n = lem_vpp_result(vppcom_epoll_wait(state->epfd, events, LEM_MAX_EVENTS, 0));
 #elif defined(USE_FSTACK)
     int rc = ff_run_once();
     if (rc < 0) { errno = -rc; return -1; }
-    struct epoll_event events[64];
-    int n = ff_epoll_wait(state->epfd, events, 64, 0);
+    struct epoll_event events[LEM_MAX_EVENTS];
+    int n = ff_epoll_wait(state->epfd, events, LEM_MAX_EVENTS, 0);
 #elif defined(USE_TAS)
-    struct epoll_event events[64];
-    int n = tas_epoll_wait(state->epfd, events, 64, 0);
+    struct epoll_event events[LEM_MAX_EVENTS];
+    int n = tas_epoll_wait(state->epfd, events, LEM_MAX_EVENTS, 0);
 #elif defined(USE_NTCP)
     /* One pass: flush this owner's pending writes, then drive its Network. */
-    struct epoll_event events[64];
-    int n = lem_ntcp_result(ntcp_mux_epoll_wait(state->epfd, events, 64, 0));
+    struct epoll_event events[LEM_MAX_EVENTS];
+    int n = lem_ntcp_result(ntcp_mux_epoll_wait(state->epfd, events, LEM_MAX_EVENTS, 0));
 #endif
     if (n < 0) return lem_errno() == EINTR ? 0 : -1;
     for (int i = 0; i < n; ++i) {
