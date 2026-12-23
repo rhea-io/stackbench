@@ -1777,6 +1777,10 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                         goto closed;
                     }
                     c->set_handshake_done();
+                    // Requests that came with the handshake: no event tells of them again.
+                    if (c->check(0)) {
+                        ready.push_back(c);
+                    }
                     continue;
                 }
 
