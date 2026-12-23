@@ -44,7 +44,7 @@ let
         else throw "Unsupported libevent-mux raw backend: ${backend}";
       stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
       # These occupy three CPUs: their polling threads count their useful time (deps/useful-cpu).
-      usefulCpu = builtins.elem backend [ "tas" "caladan" "vpp" ];
+      usefulCpu = builtins.elem backend [ "tas" "vpp" ];
       deps = [ executor ] ++ pkgs.lib.optional (raw != null) raw
         ++ pkgs.lib.optional (backend == "iip") pkgs.numactl;
       record = libs.buildType.follows {

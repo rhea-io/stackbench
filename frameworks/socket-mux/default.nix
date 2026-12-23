@@ -82,7 +82,7 @@ let
         tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
         latencyTraceArgs = if latency_trace then "-DMUX_LATENCY_TRACE=ON" else "";
         # These occupy three CPUs: their polling threads count their useful time (deps/useful-cpu).
-        usefulCpuArgs = pkgs.lib.optionalString (builtins.elem backend [ "tas" "caladan" "vpp" ])
+        usefulCpuArgs = pkgs.lib.optionalString (builtins.elem backend [ "tas" "vpp" ])
           " -DCMAKE_C_FLAGS='-DSTACKBENCH_USEFUL_CPU -I${../../deps/useful-cpu}'";
         picArgs = pkgs.lib.optionalString pic " -DCMAKE_POSITION_INDEPENDENT_CODE=ON";
         sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
