@@ -430,6 +430,19 @@
     }
    ]
   },
+  "Send queue limit": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Set for equal resources: 32 MiB per connection each way. The limit counts what the application has handed over, sent or not, until it is acknowledged; stock's is 212,992 B.",
+   "cites": [
+    {
+     "file": "stacks/seastar/include/seastar/net/tcp.hh",
+     "regex": "^\\s*// Limit number of data queued into send queue: 32 MiB$"
+    }
+   ]
+  },
   "Window scale shift": {
    "modes": [
     "native",
