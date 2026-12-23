@@ -20,7 +20,13 @@ struct raw_base {
 };
 /* Events per wait; what is ready beyond them takes another dispatch. The array is
  * left uninitialised, and no stack clears or copies more than the events it finds. */
+#if defined(USE_NTCP)
+/* 64 only for the comparison in ntcp's row of the table, whose memcached was
+ * measured with it: not for main. */
+enum { LEM_MAX_EVENTS = 64 };
+#else
 enum { LEM_MAX_EVENTS = 512 };
+#endif
 static int owned(struct raw_base *state)
 {
     if (!state || !stack_worker_active() || !pthread_equal(state->owner, pthread_self())) {
