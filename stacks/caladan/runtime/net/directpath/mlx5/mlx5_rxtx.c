@@ -310,7 +310,10 @@ static struct mbuf *mbuf_fill_cqe(struct mbuf *m, struct mlx5_cqe64 *cqe)
 
 	if (len <= MBUF_INL_DATA_SZ) {
 		struct mbuf *m2;
+		/* the thread that frees these mbufs may run at a preemption */
+		preempt_disable();
 		m2 = tcache_alloc(perthread_ptr(mbuf_pt));
+		preempt_enable();
 		if (unlikely(!m2)) {
 			log_warn_ratelimited("dropping packet; oom");
 			directpath_rx_completion(m);
