@@ -66,6 +66,8 @@ static void __app_exit(void *);
 #define LEM_SLOTS 1024
 #define LEM_TX_LIMIT 64
 #define LEM_TX_CHUNK 512 /* Fits even the minimum native MSS with timestamps. */
+/* Unread segments that stay in their mbufs, two each; past it their payload is
+ * copied. TCP's window alone bounds what a connection may leave unread. */
 #define LEM_RX_LIMIT 8192
 /* An empty PB pool is an assert in iip. Each sent PB can need a second one:
  * native SACK recovery clones every unSACKed sent PB in one run. A write is
@@ -96,8 +98,9 @@ struct native_base {
 };
 struct rx_packet {
     struct rx_packet *next;
-    struct rte_mbuf *mbuf;
+    struct rte_mbuf *mbuf; /* NULL: the payload was copied into data */
     uint32_t offset, length;
+    char data[];
 };
 enum kind { FREE, SOCKET, LISTENER, CONNECTION, CLOSING };
 struct handle {
@@ -125,7 +128,7 @@ struct owner {
     uint16_t listeners[UINT16_MAX + 1U];
     struct native_base *bases;
     struct handle *closing;
-    unsigned rx_count;
+    unsigned rx_count; /* unread segments in mbufs, <= LEM_RX_LIMIT */
     unsigned tx_pbs; /* native PBs held by unACKed writes: all tx_pending */
     int free_head, orphan_free;
     bool stopping;
@@ -259,14 +262,20 @@ static void remove_interest(struct interest *i)
     free(i);
 }
 static void use_io(struct handle *h) { current->engine.opaque[0] = h->io; }
+static void rx_free(struct rx_packet *p)
+{
+    if (p->mbuf) {
+        rte_pktmbuf_free(p->mbuf);
+        current->rx_count--;
+    }
+    free(p);
+}
 static void discard_rx(struct handle *h)
 {
     while (h->rx_head) {
         struct rx_packet *p = h->rx_head;
         h->rx_head = p->next;
-        rte_pktmbuf_free(p->mbuf);
-        free(p);
-        current->rx_count--;
+        rx_free(p);
     }
     h->rx_tail = NULL;
     /* Discarding on close is not an application drain/window credit. */
@@ -353,19 +362,28 @@ static void iip_ops_tcp_payload(void *mem, void *conn, void *m, void *app,
     void *data = iip_ops_pkt_get_data(m, opaque);
     unsigned length = PB_TCP_PAYLOAD_LEN(data);
     if ((unsigned)head + tail > length) { h->error = h->pending_error = EPROTO; queue_close(h); ready(h); return; }
-    struct rx_packet *p = current->rx_count < LEM_RX_LIMIT ? malloc(sizeof(*p)) : NULL;
-    if (p) {
-        p->mbuf = iip_ops_pkt_clone(m, opaque);
-        if (!p->mbuf) { free(p); p = NULL; }
+    uint32_t offset = (uintptr_t)PB_TCP_PAYLOAD(data) - (uintptr_t)data + head;
+    length -= head + tail;
+    bool pin = current->rx_count < LEM_RX_LIMIT;
+    struct rx_packet *p = malloc(sizeof(*p) + (pin ? 0 : length));
+    struct rte_mbuf *clone = p && pin ? iip_ops_pkt_clone(m, opaque) : NULL;
+    const void *copied = p && !pin ? rte_pktmbuf_read(m, offset, length, p->data) : NULL;
+    if (!clone && !copied) {
+        free(p);
+        h->error = h->pending_error = ENOBUFS;
+        queue_close(h);
+        ready(h);
+        return;
     }
-    if (!p) { h->error = h->pending_error = ENOBUFS; queue_close(h); ready(h); return; }
+    if (copied && copied != p->data) memcpy(p->data, copied, length);
     p->next = NULL;
-    p->offset = (uintptr_t)PB_TCP_PAYLOAD(data) - (uintptr_t)data + head;
-    p->length = length - head - tail;
+    p->mbuf = clone;
+    p->offset = clone ? offset : 0;
+    p->length = length;
     if (h->rx_tail) h->rx_tail->next = p;
     else h->rx_head = p;
     h->rx_tail = p;
-    current->rx_count++;
+    if (clone) current->rx_count++;
     ready(h);
 }
 static void iip_ops_tcp_acked(void *mem, void *conn, void *m, void *app, void *opaque)
@@ -754,7 +772,8 @@ ssize_t lem_read(int fd, void *buf, size_t len)
     while (h->rx_head && done < len) {
         struct rx_packet *p = h->rx_head;
         size_t n = p->length < len - done ? p->length : len - done;
-        const void *src = rte_pktmbuf_read(p->mbuf, p->offset, n, (char *)buf + done);
+        const void *src = p->mbuf ? rte_pktmbuf_read(p->mbuf, p->offset, n, (char *)buf + done)
+                                  : p->data + p->offset;
         if (!src) return done ? (ssize_t)done : fail(EIO);
         if (src != (char *)buf + done) memcpy((char *)buf + done, src, n);
         done += n; p->offset += n; p->length -= n;
@@ -765,9 +784,7 @@ ssize_t lem_read(int fd, void *buf, size_t len)
                 use_io(h);
                 iip_tcp_rxbuf_consumed(current->engine.workspace, h->conn, 1, current->engine.opaque);
             }
-            rte_pktmbuf_free(p->mbuf);
-            free(p);
-            current->rx_count--;
+            rx_free(p);
         }
     }
     ready(h);

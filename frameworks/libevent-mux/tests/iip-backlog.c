@@ -1,5 +1,5 @@
 /* A backlog on src/iip.c: many segments beyond a gap, many sends without an
- * ACK. The adapter, iip's TCP and DPDK's mbufs are the real ones; the port is
+ * ACK, many segments that nobody has read yet. The adapter, iip's TCP and DPDK's mbufs are the real ones; the port is
  * this file: a queue of frames to iip and a sink that keeps what a peer needs.
  * The tests use the adapter's interface alone, so that they run on an older
  * adapter too. iip-backlog.py builds and runs them. */
@@ -14,6 +14,7 @@ static struct rte_mbuf *arriving[FRAMES];
 static unsigned first, last;
 static struct peer peers[PEERS];
 static unsigned reported, least_free;
+size_t __sanitizer_get_current_allocated_bytes(void); /* AddressSanitizer's */
 
 /* The port. Only what rte_eth_rx_burst() and rte_eth_tx_burst() look at. */
 uint64_t rte_eth_find_next_owned_by(uint16_t port, const uint64_t owner)
@@ -278,6 +279,41 @@ static void lost_sends(void)
     printf("lost_sends: pass, %u sends without an ACK, %u sent again, at least %u packet buffers free\n", all, resent, least);
 }
 
+/* The application is late: more segments wait to be read than the adapter
+ * keeps in their mbufs. No connection pays for it, and every byte is there. */
+static void unread(void)
+{
+    enum { CONNECTIONS = 8, SEGMENTS = 1500, SIZE = 16 };
+    start(CONNECTIONS + 1);
+    for (unsigned s = 0; s < SEGMENTS; ++s) {
+        for (unsigned i = 0; i <= CONNECTIONS; ++i) data(i, s * SIZE, SIZE);
+        dispatch();
+    }
+    dispatch_all();
+    unsigned held = rte_mempool_in_use_count(pktmbuf_pool[0]);
+    for (unsigned i = 0; i < CONNECTIONS; ++i) {
+        /* In pieces that end inside a segment, and then the rest. */
+        uint8_t bytes[7];
+        for (; peers[i].seq < 700; peers[i].seq += sizeof(bytes)) {
+            ssize_t n = lem_read(peers[i].fd, bytes, sizeof(bytes));
+            if (n < 0) fprintf(stderr, "peer %u: read at %u: %s\n", i, peers[i].seq, strerror(errno));
+            assert(n == sizeof(bytes));
+            for (unsigned k = 0; k < sizeof(bytes); ++k) assert(bytes[k] == pattern(i, peers[i].seq + k));
+        }
+        assert((peers[i].seq = read_all(i, peers[i].seq)) == SEGMENTS * SIZE);
+        assert(!peers[i].resets && lem_write(peers[i].fd, "x", 1) == 1);
+        dispatch_all();
+    }
+    /* The last one is closed with all of its data unread. */
+    struct linger linger = {1, 0};
+    assert(!lem_setsockopt(peers[CONNECTIONS].fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)));
+    assert(!lem_close(peers[CONNECTIONS].fd));
+    dispatch_all();
+    assert(peers[CONNECTIONS].resets == 1);
+    stop(CONNECTIONS);
+    printf("unread: pass, %u segments unread, %u mbufs held\n", SEGMENTS * (CONNECTIONS + 1), held);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -304,11 +340,17 @@ int main(int argc, char **argv)
     ip4_addr_be[0] = htonl(0x0a000001);
     memcpy(ports_eth_addr[0].addr_bytes, "\2\0\0\0\0\1", 6);
     static const struct { const char *name; void (*run)(void); } tests[] = {
-        {"beyond_a_gap", beyond_a_gap}, {"lost_sends", lost_sends},
+        {"beyond_a_gap", beyond_a_gap}, {"lost_sends", lost_sends}, {"unread", unread},
     };
     unsigned ran = 0;
     for (unsigned i = 0; i < sizeof(tests) / sizeof(*tests); ++i)
-        if (argc < 2 || !strcmp(argv[1], tests[i].name)) { tests[i].run(); ++ran; }
+        if (argc < 2 || !strcmp(argv[1], tests[i].name)) {
+            puts(tests[i].name); /* stdout has its buffer before the heap is measured. */
+            size_t heap = __sanitizer_get_current_allocated_bytes();
+            tests[i].run();
+            assert(__sanitizer_get_current_allocated_bytes() == heap);
+            ++ran;
+        }
     assert(ran);
     return 0;
 }
