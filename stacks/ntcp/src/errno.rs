@@ -58,6 +58,9 @@ fn tcp(error: &EndpointError) -> i32 {
         EndpointError::Connection(_) => libc::EINVAL,
         EndpointError::InvalidHandle => libc::EBADF,
         EndpointError::OutputReserved => libc::EAGAIN,
+        // The connection leaves the fast path and its handover waits (for
+        // memory): the call did nothing and can be made again.
+        EndpointError::FastPathPending => libc::EAGAIN,
         EndpointError::ReservationMtuTooSmall => libc::EMSGSIZE,
         EndpointError::LimitReached => libc::EMFILE,
         EndpointError::AddressInUse => libc::EADDRINUSE,
@@ -106,5 +109,11 @@ mod tests {
         let core = Error::from(EndpointError::Connection(TcpError::NoMemory));
         assert!(matches!(core, Error::NoMemory));
         assert_eq!(of(&core), libc::ENOMEM);
+    }
+
+    #[test]
+    fn a_call_refused_while_the_fast_paths_handover_waits_is_tried_again() {
+        let core = Error::from(EndpointError::FastPathPending);
+        assert_eq!(of(&core), libc::EAGAIN);
     }
 }
