@@ -18,6 +18,7 @@ SUFFIXES = {".c", ".h", ".cc", ".cpp", ".hh", ".hpp", ".inc"}
 PREDICATES = {
     "sizeof",
     "rx_pinned",  # socket-mux/src/iip.c: a packet's mbuf count
+    "tx_buffered",  # socket-mux/src/iip.c: whether a slot's send buffer holds bytes
 }
 
 ASSERT = re.compile(r"(?<!\w)(?:assert|RTE_ASSERT|SEASTAR_ASSERT|DCHECK)\s*\(")
