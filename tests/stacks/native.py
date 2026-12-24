@@ -369,6 +369,8 @@ MTU_MAX = 9000
 # SOMAXCONN 128 (stacks/fstack/freebsd/sys/socket.h) would clamp mtd's listen(4096) (solisten_proto,
 # stacks/fstack/freebsd/kern/uipc_socket.c); upstream's config.ini sets 32768.
 SOMAXCONN = 4096
+# The kernel's limit of an RDMA listener's backlog, net.rdma_ucm.max_backlog's default (drivers/infiniband/core/ucma.c).
+RDMA_MAX_BACKLOG = 1024
 # The guest kernel's TCP buffer sysctls under its root (kernel_buffers()), read at case start in every case:
 # net.ipv4.tcp_rmem and tcp_wmem ("min default max" in bytes) and net.core.rmem_max and wmem_max (where
 # SO_RCVBUF and SO_SNDBUF requests are clamped before they are doubled).
@@ -546,6 +548,11 @@ class Server:
     buffers: int = None
     # The memory of a stack that takes a fixed amount (Seastar's --memory).
     memory: str = None
+    # rdma's receive slots per connection, the messages a client may have on their way to it, and its places beyond the
+    # load's connections: one that ended keeps its place until the server has closed it. Every place takes slots + 3
+    # buffers of the one shared receive queue, of which a ConnectX-4 Lx holds 32,767 (max_srq_wr).
+    slots: int = 32
+    spare: int = 128
     # Caladan's datapath: DirectPath's queue steering, else every packet through iokerneld.
     directpath: bool = True
     # The live tests' guest: both its ports are the test's, so Seastar's and mTCP's EAL may probe every one, and mTCP
@@ -1149,6 +1156,11 @@ session {{ enable use-app-socket-api }}
 ''' + tcp)
         native.env["VCL_CONFIG"] = write("vcl.conf", "vcl {\n  app-socket-api " + VPP_APP_SOCKET + "\n" + fifos + "}\n")
         native.daemon = daemon([f"{runtime}/bin/vpp", "-c", startup])
+    elif stack == "rdma":
+        # stacks/rdma/include/rdma_mux.h. What the device can't hold, the server refuses as it starts.
+        native.env["RDMA_MUX_CONFIG"] = write("rdma.json", json.dumps(dict(
+            address=server.address, max_connections=server.connections + server.spare,
+            slots=server.slots)) + "\n")
     else:
         require(stack == "linux", f"no native configuration for {stack!r}")
     return native
@@ -1201,7 +1213,8 @@ def connection_limit(stack, backlog, connections=0):
     of no known limit; the server's tables were sized for <connections> (Server.connections). ntcp: an owner's connection table (NTCP_MAX_CONNECTIONS), its listener holding
     backlog + 1 unaccepted connections of a backlog clamped to the table; IX: its flow table
     (IX_MAXIMUM_FLOW) and listen()'s backlog, beyond which it resets; Linux: listen()'s backlog clamped to
-    somaxconn (its descriptors are unlimited for the load: the agent's LimitNOFILE)."""
+    somaxconn (its descriptors are unlimited for the load: the agent's LimitNOFILE); rdma: listen()'s backlog
+    clamped to the kernel's limit, beyond which a client connects only after 4 s."""
     if stack == "ntcp":
         table = max(NTCP_MAX_CONNECTIONS, connections)
         return (min(table, min(backlog, SOMAXCONN, table) + 1),
@@ -1211,6 +1224,9 @@ def connection_limit(stack, backlog, connections=0):
         return min(table, backlog), f"IX: maximum_flow {table}, listen() backlog {backlog}"
     if stack == "linux":
         return min(backlog, SOMAXCONN), f"Linux: listen() backlog {backlog} clamped to somaxconn {SOMAXCONN}"
+    if stack == "rdma":
+        return (min(backlog, RDMA_MAX_BACKLOG),
+                f"rdma: listen() backlog {backlog} clamped to net.rdma_ucm.max_backlog {RDMA_MAX_BACKLOG}")
     return None
 
 

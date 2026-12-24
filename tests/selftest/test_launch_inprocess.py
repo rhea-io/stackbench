@@ -15,6 +15,7 @@ from selftest.test_launch_daemons import JUMBO, SPDK, SPDK_LOAD
 
 from parts import in_directory
 import stack_ntcp
+import stacks
 from stacks import StackError, native
 
 VARIANT, PCI, RDMA = test_launch.VARIANT, test_launch.PCI, test_launch.RDMA
@@ -67,6 +68,45 @@ class GvisorTest(test_launch.Host):
         self.refused(r"gvisor needs 2 CPUs \(2 for the application's threads\); cpus names 1", "gvisor",
                      app=dict(threads=2))
         self.refused("gvisor serves with 1, 2 threads, not 4", "gvisor", cpus=[1, 2, 3, 4], app=dict(threads=4))
+
+
+class RdmaTest(test_launch.Host):
+    def config(self):
+        path, = self.dir.iterdir()
+        self.assertEqual(path.name, "rdma.json")
+        return json.loads(path.read_text())
+
+    def test_masstree(self):
+        # the port stays the kernel's, with its address
+        process = mtd([], dict(RDMA_MUX_CONFIG=str(self.dir / "rdma.json")))
+        process["argv"] = [*MTD, "--pin", "--cores=1"]
+        self.pages(0, 0)
+        self.assertEqual(self.launch("rdma"), dict(nic="kernel", modules=RDMA, processes=[process]))
+        config = self.config()
+        self.assertEqual(config, dict(address="10.10.1.2", max_connections=384, slots=32))
+        # a ConnectX-4 Lx's max_srq_wr, against what the engine asks for (stacks/rdma/include/rdma_mux.h)
+        self.assertLessEqual(config["max_connections"] * (config["slots"] + 3), 32767)
+
+    def test_it_follows_its_input(self):
+        self.launch("rdma", connections=1000, stack=dict(slots=12, spare=1000), mtu=9000)
+        self.assertEqual(self.config(), dict(address="10.10.1.2", max_connections=2000, slots=12))
+        self.launch("rdma", stack=dict(spare=0))
+        self.assertEqual(self.config(), dict(address="10.10.1.2", max_connections=256, slots=32))
+
+    def test_what_it_refuses(self):
+        self.refused("rdma serves with 1 threads, not 2", "rdma", cpus=[1, 2], app=dict(threads=2))
+        self.refused(r"1025 connections, more than 1024 \(rdma: listen\(\) backlog 4096 clamped to "
+                     "net.rdma_ucm.max_backlog 1024", "rdma", connections=1025)
+        for slots in (0, 65536):
+            self.refused(f"stack: slots {slots} is not 1 to 65535", "rdma", stack=dict(slots=slots))
+        self.refused("stack: spare -1 is negative", "rdma", stack=dict(spare=-1))
+        self.refused("stack has unknown fields: slot ", "rdma", stack=dict(slot=1))
+
+    def test_no_list_of_the_live_tests_names_it(self):
+        self.assertEqual(len(stacks.STACKS), 12)
+        for names in (stacks.STACKS, stacks.BARE_STACKS, stacks.DPDK, stacks.KNOWN_LIMITATIONS, stacks.PASSTHRU_ROOTS,
+                      *(diagnostic["stacks"] for diagnostic in stacks.DIAGNOSTICS.values())):
+            self.assertNotIn("rdma", names)
 
 
 class Eal(test_launch.Host):

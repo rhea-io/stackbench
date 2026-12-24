@@ -57,9 +57,22 @@ let
     PYTHONPATH=$PWD/../.. ${pkgs.python3}/bin/python3 -B -m unittest -v test_loopback test_pipeline
     touch $out
   '';
+
+  # mtd over the rdma backend, on software RDMA in a VM (rdma-vm.sh): nix build .#tests.benchmarks.masstree.rdma-vm
+  rdma-vm = pkgs.runCommand "stackbench-masstree-rdma-vm" { } ''
+    mkdir vm
+    install -t vm ${masstree.rdma}/bin/mtd ${masstree.rdma.backendLibs.peer}/bin/peer
+    install -m444 ${./masstree_client.py} vm/masstree_client.py
+    install -m444 ${./rdma-vm.sh} vm/rdma-vm.sh
+    install -m444 ${./rdma_exchange.py} vm/rdma_exchange.py
+    ln -s ${pkgs.python3}/bin/python3 vm/python3
+    ${pkgs.python3}/bin/python3 -B vm/rdma_exchange.py vm
+    ${masstree.rdma.backendLibs.vm}/bin/rdma-vm vm rdma-vm.sh || { tail -n 50 vm/*.log; exit 1; }
+    install -Dm444 -t $out vm/*.log
+  '';
 in
 {
-  inherit guest selftest;
+  inherit guest selftest rdma-vm;
 
   # xylem's package installs bin/xylem itself.
   load = xylem;

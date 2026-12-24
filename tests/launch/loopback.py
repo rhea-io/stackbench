@@ -1,6 +1,9 @@
 """A cell on the kernel's stack, started as its launcher says and nothing else, on loopback:
 
-    loopback.py STACKBENCH_LAUNCH APPLICATION
+    loopback.py STACKBENCH_LAUNCH APPLICATION [PEER]
+
+or, with PEER, a cell on rdma, in the VM with software RDMA (stacks/rdma/tests/vm), whose client there, PEER, carries
+the gate's connections over RDMA.
 
 With one application thread and, where the application binds its threads to CPUs itself, with two: runs the program
 with a runner's input, starts its process with its environment on its CPUs, waits for it to be ready, checks that
@@ -32,6 +35,9 @@ CONNECTIONS = 256
 DEPTH = 1024
 # The runner's budgets.
 READY_SECONDS, STOP_SECONDS = 60, 10
+# The VM's server side (its init), and a setting that needs more completion entries than its device has.
+RDMA = dict(address="10.0.0.2", prefix=24, peers=["10.0.0.1"])
+TOO_LARGE, TOO_LARGE_SAYS = dict(slots=64), "max_cqe is too small"
 REQUEST_SECONDS = 30
 # Longer than each of h2o's own limits on an idle connection (10 s, 5 s), and than knot-bench's (1 s).
 IDLE_SECONDS = 11
@@ -145,22 +151,58 @@ APPS = dict(masstree=(2117, (1, 2), masstree, "pin-threads enabled"), memcached=
             knot=(5353, (1,), knot, "backend=linux workers=1 ready"))
 
 
-def serve(program, app, cpus):
+def relayed(peer, port):
+    """The process that carries 127.0.0.1:<port + 1000> to the server's <port> over RDMA, ready."""
+    relay = subprocess.Popen([peer, f"{RDMA['address']}:{port}", "relay", str(port + 1000), "0"], text=True,
+                             stdout=subprocess.PIPE)
+    assert relay.stdout.readline() == "relaying\n", f"the relay ended with {relay.wait()}"
+    return relay
+
+
+def launched(program, app, cpus, directory, rdma, **changes):
+    """The process that the launcher <program> says to start for a runner's input, its files under <directory>."""
+    directory.mkdir()
+    given = dict(dir=str(directory), address=HOST, prefix=8, peers=["127.0.0.2"], port=APPS[app][0],
+                 connections=CONNECTIONS, mtu=1500, cpus=cpus,
+                 nic=dict(interface="lo", pci="0000:03:00.1", driver="mlx5_core"), app=dict(threads=len(cpus)),
+                 stack={}) | (RDMA if rdma else {}) | changes
+    found = subprocess.run([program], input=json.dumps(given), text=True, capture_output=True, check=True)
+    assert not found.stderr, found.stderr
+    output = json.loads(found.stdout)
+    print(json.dumps(given), found.stdout, sep="\n")
+    # the VM has loaded its own modules
+    assert output["nic"] == "kernel" and set(output) - ({"modules"} if rdma else set()) == {"nic", "processes"}, output
+    (process,) = output["processes"]
+    assert process["ready"] == {"evalsync": True}, process
+    return process
+
+
+def refused(program, app, cpus):
+    """A cell on rdma that its device can't hold: the process ends with status 1 before it is ready, and its log says
+    why."""
+    with tempfile.TemporaryDirectory() as scratch:
+        process = launched(program, app, cpus, Path(scratch) / "cell", True, stack=TOO_LARGE)
+        experiment = f"stackbench-launch-{os.getpid()}-refused"
+        manager = ExperimentManager(experiment, 1)
+        try:
+            found = subprocess.run(process["argv"], env=dict(os.environ, EVALSYNC_EXPERIMENT_ID=experiment,
+                                                             EVALSYNC_CLIENT_ID="server", **process["env"]),
+                                   text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=scratch,
+                                   timeout=READY_SECONDS)
+            assert found.returncode == 1 and TOO_LARGE_SAYS in found.stdout, found
+            assert not manager.all_workers_entered_measurement(), f"ready, and then refused: {found.stdout}"
+        finally:
+            manager.cleanup()
+            for channel in ("STATE", "COMMAND"):
+                Path(f"/tmp/{experiment}-{channel}").unlink(missing_ok=True)
+        print("refused with status 1:", next(line for line in found.stdout.splitlines() if TOO_LARGE_SAYS in line))
+
+
+def serve(program, app, cpus, peer=None):
     port, _, gate, said = APPS[app]
     with tempfile.TemporaryDirectory() as scratch:
         directory = Path(scratch) / "cell"
-        directory.mkdir()
-        given = dict(dir=str(directory), address=HOST, prefix=8, peers=["127.0.0.2"], port=port,
-                     connections=CONNECTIONS, mtu=1500, cpus=cpus,
-                     nic=dict(interface="lo", pci="0000:03:00.1", driver="mlx5_core"), app=dict(threads=len(cpus)),
-                     stack={})
-        found = subprocess.run([program], input=json.dumps(given), text=True, capture_output=True, check=True)
-        assert not found.stderr, found.stderr
-        output = json.loads(found.stdout)
-        print(json.dumps(given), found.stdout, sep="\n")
-        assert output["nic"] == "kernel" and set(output) == {"nic", "processes"}, output
-        (process,) = output["processes"]
-        assert process["ready"] == {"evalsync": True}, process
+        process = launched(program, app, cpus, directory, bool(peer))
         written = {path: path.read_bytes() for path in directory.rglob("*") if path.is_file()}
         experiment = f"stackbench-launch-{os.getpid()}-{len(cpus)}"
         manager = ExperimentManager(experiment, 1)
@@ -169,7 +211,7 @@ def serve(program, app, cpus):
         with log.open("wb") as sink:
             server = subprocess.Popen(process["argv"], env=environment, stdout=sink, stderr=sink, cwd=scratch,
                                       preexec_fn=lambda: os.sched_setaffinity(0, process["cpus"]))
-        open_connections = []
+        open_connections, relay = [], None
         try:
             manager.wait_for_all_measuring(timeout=READY_SECONDS)
             assert manager.all_workers_entered_measurement(), f"not ready in {READY_SECONDS} s: {log.read_text()}"
@@ -177,7 +219,8 @@ def serve(program, app, cpus):
             # one CPU: the process's own affinity binds every thread; more: each worker alone on its own
             assert set(bound) == {str(cpus[0])} if len(cpus) == 1 else all(bound.count(str(c)) == 1 for c in cpus), \
                 f"threads on CPUs {bound}, not one worker on each of {cpus}"
-            requests, open_connections = gate(directory, port, len(cpus))
+            relay = relayed(peer, port) if peer else None
+            requests, open_connections = gate(directory, port + 1000 if peer else port, len(cpus))
             print(f"{app}'s threads: {threads(server.pid)}")
             background = {name for name in threads(server.pid) if name.startswith("mc-")} - {"mc-worker", "mc-log"}
             assert not background, f"memcached runs background threads: {background}"
@@ -190,6 +233,9 @@ def serve(program, app, cpus):
                 server.wait()
             for connection in open_connections:
                 connection.close()
+            if relay:
+                relay.kill()
+                relay.wait()
             manager.cleanup()
             # the manager's own sockets, which it leaves behind
             for channel in ("STATE", "COMMAND"):
@@ -202,10 +248,12 @@ def serve(program, app, cpus):
               f"answered right, exit status 0 on {process['stop']} with {len(open_connections)} connections open")
 
 
-def main(program, app):
+def main(program, app, peer=None):
     cpus = sorted(os.sched_getaffinity(0))
-    for threads in APPS[app][1]:
-        serve(program, app, cpus[:threads])
+    if peer:
+        refused(program, app, cpus[:1])
+    for threads in (1,) if peer else APPS[app][1]:
+        serve(program, app, cpus[:threads], peer)
 
 
 if __name__ == "__main__":

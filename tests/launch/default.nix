@@ -14,6 +14,8 @@ let
     (lib.attrNames (builtins.readDir ./.));
   applications = named "app_";
   stacks = named "stack_";
+  # The applications of a stack that doesn't serve every one yet.
+  only = { rdma = [ "masstree" ]; };
 
   source = lib.fileset.toSource {
     root = ./..;
@@ -46,14 +48,29 @@ let
   # What an application reads of the store, the same for every stack and start (the cell's "data").
   data = { knot = { inherit (knotZone) zone; file = "${knotZoneFile}/${knotZone.zone}zone"; }; };
 
+  # loopback.py with the clients of its gates beside it.
+  loopback = pkgs.runCommand "stackbench-launch-loopback" { } ''
+    install -Dm444 -t $out ${lib.fileset.toSource {
+      root = ./..;
+      fileset = lib.fileset.unions [
+        ./loopback.py
+        ../benchmarks/masstree/masstree_client.py
+        ../benchmarks/memcached/memcached_client.py
+        ../benchmarks/h2o/h2o_client.py
+        ../benchmarks/h2o/h2o_documents.py
+        ../benchmarks/knot/knot_names.py
+      ];
+    }}/{launch,benchmarks/*}/*.py
+  '';
+
   makeLaunch = app: stack:
     let
       variant = benchmarks.${app}.${stack};
       cell = lib.optionalAttrs (data ? ${app}) { data = data.${app}; } // {
         inherit app stack;
         variant = "${variant}";
-        # What native.render() needs of the variant beside it (stacks.PASSTHRU_ROOTS): nothing on Linux.
-        paths = lib.optionalAttrs (stack != "linux") {
+        # What native.render() needs of the variant beside it (stacks.PASSTHRU_ROOTS): nothing on Linux and rdma.
+        paths = lib.optionalAttrs (!(builtins.elem stack [ "linux" "rdma" ])) {
           backendLibs = "${variant.backendLibs}";
           custom_dpdk = "${variant.custom_dpdk}";
         };
@@ -79,18 +96,24 @@ let
       # The cell started as the launcher's output says, on loopback: `nix build
       # .#launch.masstree.linux.tests.loopback`. The kernel's stack alone serves there. None for spdk: it needs EAL,
       # which the build sandbox does not run (tests/benchmarks/spdk/default.nix).
-      tests = lib.optionalAttrs (stack == "linux" && app != "spdk") {
-        loopback = pkgs.runCommand "stackbench-launch-${app}-${stack}-loopback" { } ''
-          install -Dm444 ${./loopback.py} loopback.py
-          install -Dm444 ${../benchmarks/masstree/masstree_client.py} masstree_client.py
-          install -Dm444 ${../benchmarks/memcached/memcached_client.py} memcached_client.py
-          install -Dm444 ${../benchmarks/h2o/h2o_client.py} h2o_client.py
-          install -Dm444 ${../benchmarks/h2o/h2o_documents.py} h2o_documents.py
-          install -Dm444 ${../benchmarks/knot/knot_names.py} knot_names.py
-          timeout 300 ${evalsync.python}/bin/python -B loopback.py ${package}/bin/stackbench-launch ${app}
-          touch $out
+      tests = lib.optionalAttrs (stack == "linux" && app != "spdk")
+        {
+          loopback = pkgs.runCommand "stackbench-launch-${app}-${stack}-loopback" { } ''
+            timeout 300 ${evalsync.python}/bin/python -B ${loopback}/loopback.py ${package}/bin/stackbench-launch ${app}
+            touch $out
+          '';
+        } // lib.optionalAttrs (stack == "rdma") {
+        # The same in a VM with software RDMA (stacks/rdma tests/vm): nix build .#launch.masstree.rdma.tests.vm
+        vm = pkgs.runCommand "stackbench-launch-${app}-${stack}-vm" { } ''
+          mkdir work
+          echo "${evalsync.python}/bin/python -B ${loopback}/loopback.py ${package}/bin/stackbench-launch ${app} \
+            ${variant.backendLibs.peer}/bin/peer" > work/started.sh
+          ${variant.backendLibs.vm}/bin/rdma-vm work started.sh || { cat work/console.log; exit 1; }
+          install -Dm444 work/console.log $out
         '';
       };
     };
 in
-lib.genAttrs applications (app: lib.genAttrs stacks (makeLaunch app))
+lib.genAttrs applications (app: lib.genAttrs
+  (lib.filter (stack: builtins.elem app (only.${stack} or applications)) stacks)
+  (makeLaunch app))
