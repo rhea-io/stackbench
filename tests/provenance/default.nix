@@ -25,12 +25,16 @@ let
   drvs = lib.listToAttrs (lib.concatLists (lib.mapAttrsToList
     (bench: stacks: map (stack: lib.nameValuePair "${bench}.${stack}" benchmarks.${bench}.${stack}) stacks)
     official));
+  # Not a benchmark of the table, but held to the same build rule.
+  held = drvs // { "masstree.rdma" = benchmarks.masstree.rdma; };
   dpdkGate = import ./dpdk-gate.nix {
-    inherit pkgs drvs;
+    inherit pkgs;
+    drvs = held;
     expectedFailures = lib.importJSON ./dpdk_expected_failures.json;
   };
   hardeningGate = import ./hardening-gate.nix {
-    inherit pkgs drvs;
+    inherit pkgs;
+    drvs = held;
     sourceRoots = [ root ];
     expectedFailures = lib.importJSON ./hardening_expected_failures.json;
   };
