@@ -163,13 +163,14 @@ unsigned stack_worker_capabilities(void)
         (own_tls(current_worker()) ? STACK_WORKER_NATIVE_TLS : 0);
 #else
     return STACK_WORKER_BLOCKING_CALLS | STACK_WORKER_NATIVE_TLS
-#if defined(USE_LINUX) || defined(USE_TAS) || defined(USE_EPOLL_URING) || defined(USE_VPP) || defined(USE_GVISOR)
+#if defined(USE_LINUX) || defined(USE_TAS) || defined(USE_EPOLL_URING) || defined(USE_VPP) || defined(USE_GVISOR) \
+    || defined(USE_RDMA)
         | STACK_WORKER_THREAD_AFFINITY
 #endif
 #if defined(USE_LINUX) || defined(USE_EPOLL_URING)
         | STACK_WORKER_FORK | STACK_WORKER_NATIVE_SOCKETS
 #endif
-#if defined(USE_IX) || defined(USE_TAS) || defined(USE_VPP) || defined(USE_NTCP)
+#if defined(USE_IX) || defined(USE_TAS) || defined(USE_VPP) || defined(USE_NTCP) || defined(USE_RDMA)
         | STACK_WORKER_BUSY_POLL
 #endif
         ;
@@ -210,7 +211,7 @@ void stack_worker_yield(void)
 {
 #if defined(USE_CALADAN)
     if (stack_exec_backend_in_runtime()) { thread_yield(); return; }
-#elif defined(USE_IX) || defined(USE_TAS) || defined(USE_VPP) || defined(USE_NTCP)
+#elif defined(USE_IX) || defined(USE_TAS) || defined(USE_VPP) || defined(USE_NTCP) || defined(USE_RDMA)
     /* Busy-poll owners: the next stack call makes progress, and usleep(1)
      * costs ~55 us. */
     if (current) {
@@ -350,7 +351,7 @@ int stack_workers_start(struct stack_worker_group **out, unsigned count,
         if (configs[i].cpu != -1 &&
             !(stack_worker_capabilities() & STACK_WORKER_THREAD_AFFINITY)) return -ENOTSUP;
     }
-#if defined(USE_NTCP)
+#if defined(USE_NTCP) || defined(USE_RDMA)
     /* No stack thread: each worker drives its own owner, every configured one. */
     int owners = stack_exec_backend_owners(count);
     if (owners) return owners;

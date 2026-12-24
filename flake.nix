@@ -508,7 +508,7 @@
             frameworks = {
               evalsync = evalsync.combined;
               stack-executor = {
-                inherit (stack-executor) default gvisor linux ix mtcp tas caladan seastar vpp iip fstack demikernel ntcp;
+                inherit (stack-executor) default gvisor linux ix mtcp tas caladan seastar vpp iip fstack demikernel ntcp rdma;
                 make = stack-executor.makeStackExecutor;
               };
               libevent-mux = {
