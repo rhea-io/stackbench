@@ -35,6 +35,10 @@
 #define __iip_memmove memmove
 #define __iip_assert assert
 #define IIP_OPS_DEBUG_PRINTF(...) ((void)0)
+/* Free PBs a newly arriving out-of-order segment may not take
+ * (ooo_pb_reserve, below). */
+static uint32_t ooo_pb_reserve(void);
+#define IIP_CONF_TCP_OOO_PB_RESERVE ooo_pb_reserve()
 /* Include the real protocol engine before its native DPDK implementation. */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -63,6 +67,16 @@ static void __app_exit(void *);
 #define LEM_TX_LIMIT 64
 #define LEM_TX_CHUNK 512 /* Fits even the minimum native MSS with timestamps. */
 #define LEM_RX_LIMIT 8192
+/* An empty PB pool is an assert in iip. Each sent PB can need a second one:
+ * native SACK recovery clones every unSACKed sent PB in one run. A write is
+ * admitted while that many stay free for the PBs held, plus three urgent
+ * control PBs per connection, for 512 of them, and one RX burst. */
+#define TX_CONTROL_CONNS (NUM_NETSTACK_TCP_CONN < 512 ? NUM_NETSTACK_TCP_CONN : 512)
+#define TX_CONTROL_PBS (3 * TX_CONTROL_CONNS + ETH_RX_BATCH)
+/* Segments beyond a gap leave all of that free, and as much as TX_SHARE_PBS
+ * writes need: iip drops the others, as if lost. Otherwise peers that never
+ * send what is missing would keep every connection from writing. */
+#define TX_SHARE_PBS 1024
 struct owner;
 struct native_base;
 struct handle;
@@ -112,6 +126,7 @@ struct owner {
     struct native_base *bases;
     struct handle *closing;
     unsigned rx_count;
+    unsigned tx_pbs; /* native PBs held by unACKed writes: all tx_pending */
     int free_head, orphan_free;
     bool stopping;
 };
@@ -151,6 +166,11 @@ static struct handle *lookup(int fd)
     return &current->handles[fd];
 }
 static int number(struct handle *h) { return (int)(h - current->handles); }
+static uint32_t ooo_pb_reserve(void)
+{
+    unsigned used = current->tx_pbs, left = used < TX_SHARE_PBS ? TX_SHARE_PBS - used : 0;
+    return used + 2 * left + TX_CONTROL_PBS;
+}
 static struct handle *allocate(enum kind kind)
 {
     if (!current || current->stopping) { fail(EPERM); return NULL; }
@@ -181,6 +201,12 @@ static bool capacity(struct handle *h)
     struct workspace *w = current->engine.workspace;
     return h->io && w->pool.p_cnt > 64 &&
         mbufs_above(pktmbuf_pool[h->io->socketid], 64);
+}
+/* For a write: after its PB, one free PB for each one held and the control PBs. */
+static bool tx_capacity(struct handle *h)
+{
+    struct workspace *w = current->engine.workspace;
+    return w->pool.p_cnt > current->tx_pbs + 1 + TX_CONTROL_PBS && capacity(h);
 }
 static short readiness(struct handle *h)
 {
@@ -347,7 +373,11 @@ static void iip_ops_tcp_acked(void *mem, void *conn, void *m, void *app, void *o
     (void)mem; (void)conn; (void)m; (void)opaque;
     struct handle *h = app;
     if (!h || app == conn) return;
-    if (h->tx_pending) h->tx_pending--;
+    if (h->tx_pending) {
+        assert(current->tx_pbs);
+        h->tx_pending--;
+        current->tx_pbs--;
+    }
     ready(h); /* Native engine, not the application, releases acknowledged TX. */
 }
 static void iip_ops_tcp_closed(void *conn, uint8_t local_mac[], uint32_t local_ip,
@@ -363,6 +393,9 @@ static void iip_ops_tcp_closed(void *conn, uint8_t local_mac[], uint32_t local_i
     /* iip gave up on a peer that stopped answering: not an orderly end. */
     if (!h->error && (((struct iip_tcp_conn *)conn)->flags & __IIP_TCP_CONN_FLAGS_TIMED_OUT))
         h->error = h->pending_error = ETIMEDOUT;
+    /* iip frees the PBs of what the peer never acknowledged without a callback. */
+    assert(current->tx_pbs >= h->tx_pending);
+    current->tx_pbs -= h->tx_pending;
     h->tx_pending = 0;
     if (h->kind == CLOSING && !h->close_queued) release(h);
     else ready(h);
@@ -749,7 +782,7 @@ ssize_t lem_write(int fd, const void *buf, size_t len)
     if (len > SSIZE_MAX) return fail(EINVAL);
     if (h->error) return fail(h->error);
     if (!h->conn || h->conn->state != __IIP_TCP_STATE_ESTABLISHED) return fail(EPIPE);
-    if (h->tx_pending >= LEM_TX_LIMIT || !capacity(h)) return fail(EAGAIN);
+    if (h->tx_pending >= LEM_TX_LIMIT || !tx_capacity(h)) return fail(EAGAIN);
     use_io(h);
     struct rte_mbuf *m = iip_ops_pkt_alloc(current->engine.opaque);
     if (!m) return fail(EAGAIN);
@@ -761,6 +794,7 @@ ssize_t lem_write(int fd, const void *buf, size_t len)
      * silently ignores a non-ESTABLISHED connection, and asserts on shortage. */
     iip_tcp_send(current->engine.workspace, h->conn, m, 0, current->engine.opaque);
     h->tx_pending++;
+    current->tx_pbs++;
     ready(h);
     return n;
 }
@@ -1305,7 +1339,7 @@ static void lay_mbufs(struct rte_mempool *pool, unsigned own, unsigned ring, uns
 static void mbuf_reserve(void)
 {
     struct workspace *w = calloc(1, sizeof(*w));
-    struct pb packets[128] = { 0 };
+    static struct pb packets[TX_CONTROL_PBS + 128]; /* PBs are never short here. */
     struct rte_mempool *saved = pktmbuf_pool[0], *pool;
     pktmbuf_pool[0] = pool = rte_pktmbuf_pool_create("lem-iip-reserve", 1023, 256, 0,
                                                      RTE_MBUF_DEFAULT_BUF_SIZE, SOCKET_ID_ANY);
@@ -1321,7 +1355,7 @@ static void mbuf_reserve(void)
     current->engine.lcore_id = rte_lcore_id();
     current->engine.opaque[0] = &io;
     void *opaque = current->engine.opaque;
-    for (unsigned i = 0; i < 128; ++i) iip_add_pb(w, &packets[i]);
+    for (unsigned i = 0; i < RTE_DIM(packets); ++i) iip_add_pb(w, &packets[i]);
     __iip_tcp_conn_init(w, &conn, mac, htonl(0x0a000001), htons(8080), mac, htonl(0x0a000009),
                         htons(12003), __IIP_TCP_STATE_ESTABLISHED, opaque);
     struct handle *h = allocate(CONNECTION);
@@ -1366,7 +1400,7 @@ static void mbuf_reserve(void)
     lay_mbufs(pool, 0, pool->size, 0);
     h->conn = NULL;
     assert(!lem_close(fd));
-    assert(w->pool.p_cnt == 128 && rte_mempool_full(pool));
+    assert(w->pool.p_cnt == RTE_DIM(packets) && rte_mempool_full(pool));
     rte_mempool_free(pool);
     pktmbuf_pool[0] = saved;
     free(current);
@@ -1566,9 +1600,9 @@ int main(void)
     conn.flags |= __IIP_TCP_CONN_FLAGS_TIMED_OUT;
     iip_ops_tcp_closed(&conn, NULL, 0, 0, NULL, 0, 0, h, opaque);
     assert(!h->conn && h->error == ENOBUFS && !h->pending_error);
-    h->error = 0; h->eof = false; h->conn = &conn; h->tx_pending = 1;
+    h->error = 0; h->eof = false; h->conn = &conn; h->tx_pending = w->tx_pbs = 1;
     iip_ops_tcp_closed(&conn, NULL, 0, 0, NULL, 0, 0, h, opaque);
-    assert(!h->conn && !h->tx_pending);
+    assert(!h->conn && !h->tx_pending && !w->tx_pbs);
     assert(readiness(h) == (EV_READ | EV_WRITE | EV_CLOSED));
     assert(((struct native_base *)base.evbase)->ready);
     assert(((struct native_base *)other.evbase)->ready);
