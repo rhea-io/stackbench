@@ -1,0 +1,103 @@
+# Licenses
+
+StackBench is a multi-license repository. **Every embedded codebase keeps its original license, and our changes to it
+are under that same license.** This holds for a whole tree, for a patch, and for a single file copied or derived from
+another project, wherever it lies.
+
+Our own code is under the MIT license ([LICENSE](LICENSE)): `frameworks/`, `tests/`, `deps/`, `stacks/ntcp`, the
+engines, clients and native code we wrote under `benchmarks/`, and the Nix files. The tables below take precedence, and
+a file with its own `SPDX-License-Identifier` or license header is under what that line says.
+
+StackBench has modified the embedded trees below, except where the last column says "none", from the date it gives until
+now. Each `upstream.json` records the original revision, `nix build .#tests.upstream.<component>` lists every file we
+changed against it, and the Git history holds the date of each change.
+
+## Embedded codebases
+
+| Directory | Project | License (SPDX) | License text | Our changes since |
+|---|---|---|---|---|
+| `stacks/caladan` | Caladan | Apache-2.0 | `LICENSE` | 2026-10-06 |
+| `stacks/demikernel` | Demikernel | MIT | `LICENSE.txt`, `NOTICE.md` | 2026-10-12 |
+| `stacks/fstack` | F-Stack, with DPDK, FreeBSD, nginx and Redis | BSD-2-Clause; parts below | `LICENSE` | 2026-10-12 |
+| `stacks/gvisor/upstream`, `stacks/gvisor/vendor/gvisor.dev` | gVisor | Apache-2.0 | `LICENSE`, `AUTHORS` | 2026-10-16 |
+| `stacks/iip` | iip-dpdk | Apache-2.0 | `LICENSE` | 2026-10-10 |
+| `stacks/iip/iip` | iip | Apache-2.0 | `LICENSE` | 2026-10-10 |
+| `stacks/ix` | IX | MIT | `LICENSE` | 2025-11-29 |
+| `stacks/mtcp` | mTCP | BSD-3-Clause | `license/mtcp.COPYING` | 2025-11-29 |
+| `stacks/seastar` | Seastar | Apache-2.0 | `LICENSE`, `NOTICE` | 2026-10-09 |
+| `stacks/tas` | TAS | MIT | `LICENSE` | 2025-11-29 |
+| `stacks/vpp` | FD.io VPP | Apache-2.0 | `LICENSE` | 2026-10-10 |
+| `benchmarks/h2o` | H2O | MIT | `LICENSE` | 2026-10-05 |
+| `benchmarks/haproxy/upstream` | HAProxy | GPL-2.0-or-later with an exception for OpenSSL; most headers LGPL-2.1-only | `LICENSE`, `doc/gpl.txt`, `doc/lgpl.txt` | 2026-11-03 |
+| `benchmarks/knot/upstream` | Knot DNS | GPL-2.0-or-later | `COPYING` | 2026-10-29 |
+| `benchmarks/manticore/upstream` | Manticore Search | GPL-3.0-or-later | `LICENSE` | 2026-11-08 |
+| `benchmarks/manticore/upstream/mcl` | Manticore Columnar Library | Apache-2.0 | `LICENSE`, `NOTICE` | none |
+| `benchmarks/masstree` | Masstree | MIT-Click | `LICENSE` | 2025-11-29 |
+| `benchmarks/memcached` | memcached | BSD-3-Clause | `LICENSE` | 2026-04-13 |
+| `benchmarks/spdk/upstream` | SPDK | BSD-3-Clause | `LICENSE`, `licenses/` | 2026-10-05 |
+| `benchmarks/spdk/upstream/isa-l` | ISA-L | BSD-3-Clause | `LICENSE` | none |
+
+## Parts under another license than the tree around them
+
+Paths are relative to the tree. Permissive single files that carry their full license in their own header are left out.
+
+| Tree | Part | License (SPDX) |
+|---|---|---|
+| `stacks/caladan` | `ksched/` (Linux kernel module) | `MODULE_LICENSE("GPL")`, no version named |
+| | `iokernel/directpath/mlx5_ifc.h` | GPL-2.0-only OR Linux-OpenIB |
+| | `base/list.c`, `inc/base/list.h` (CCAN) | MIT |
+| | `apps/stream/stream.cc`, `apps/streamcluster/` | their own notices |
+| `stacks/fstack` | `dpdk/` | BSD-3-Clause; `dpdk/kernel/` GPL-2.0; see `dpdk/license/` |
+| | `freebsd/` | BSD-2-Clause, BSD-3-Clause, BSD-4-Clause and others, per file |
+| | `freebsd/contrib/openzfs/` | CDDL-1.0; Linux parts GPL-2.0-or-later |
+| | `freebsd/contrib/device-tree/` | GPL-2.0, in part OR BSD-2-Clause or MIT, per file |
+| | `freebsd/contrib/dev/*/` (firmware) | the vendor's `LICENSE` in each directory |
+| | `freebsd/contrib/zstd/` | BSD-3-Clause OR GPL-2.0-only |
+| | `adapter/micro_thread/` | GPL-2.0-only |
+| | `app/nginx-1.28.0/`, `app/redis-6.2.6/` | BSD-2-Clause; BSD-3-Clause |
+| `stacks/gvisor` | `upstream/pkg/sync/`, `vendor/gvisor.dev/gvisor/pkg/sync/`: files that name "the LICENSE file" (from Go) | BSD-3-Clause, text in `vendor/golang.org/x/sys/LICENSE` |
+| | `vendor/golang.org/x/{sys,time}/`; `vendor/github.com/google/btree/` | BSD-3-Clause; Apache-2.0 |
+| | `bridge/lifecycle.go` (parts of gVisor's `runsc`) | Apache-2.0 |
+| `stacks/ix` | `dp/lwip/`, `inc/lwip/`, `dp/net/tcp*.c` (lwIP) | MIT AND BSD-3-Clause |
+| `stacks/mtcp` | `mtcp/tcp_rb_frag_queue.c`, `mtcp/tcp_sb_queue.c`, `mtcp/tcp_stream_queue.c` | BSD-3-Clause AND MIT-Click |
+| | `mtcp/libccp/` | no license in the imported revision; ISC upstream since December 2018 |
+| `stacks/mtcp`, `stacks/tas` | `deps/cmake/test/test-dpdk/main.c` (DPDK's `helloworld`, Copyright(c) 2010-2014 Intel Corporation) | BSD-3-Clause |
+| `stacks/seastar` | `include/seastar/http/mime_types.hh`, `src/http/mime_types.cc` | BSL-1.0, text in `LICENSES/BSL-1.0.txt` |
+| | `include/seastar/http/retry_strategy.hh`, `src/http/retry_strategy.cc` | tagged LicenseRef-ScyllaDB-Source-Available-1.0 |
+| `stacks/vpp` | `extras/bpf/af_xdp.bpf.c` | GPL-2.0-only OR Apache-2.0 |
+| | `extras/deprecated/vom/test/vom_test.cpp` | EPL-1.0 |
+| | `test/patches/scapy-*/` | as Scapy: GPL-2.0 |
+| `benchmarks/h2o` | `deps/`: brotli, mruby, quicly, picotls, neverbleed, yaml and others | MIT |
+| | `deps/hiredis/`; `deps/libyrmcds/` | BSD-3-Clause; BSD-2-Clause |
+| | `deps/picotls/deps/cifra/`; `deps/picotls/deps/micro-ecc/` | CC0-1.0, single files BSD-3-Clause, CC-BY-4.0 and LGPL-2.1-or-later; BSD-2-Clause |
+| | `deps/yaml/` build scripts (Autotools), `deps/yaml/doc/html/` (Doxygen scripts) | GPL-2.0-or-later, GPL-3.0-or-later, with their exceptions |
+| `benchmarks/haproxy/upstream` | `addons/51degrees/dummy/{pattern,trie}/`; `addons/51degrees/dummy/v4hash/` | MPL-2.0-no-copyleft-exception; EUPL-1.2 |
+| | `addons/wurfl/dummy/` | its own notice |
+| | ebtree, cebtree, HPACK, QPACK, mjson, slz; xxhash; `src/systemd.c` | LGPL-2.1-only or MIT; BSD-2-Clause; MIT-0 |
+| `benchmarks/knot/upstream` | `src/contrib/*/`, `src/redis/` | per directory, as `distro/pkg/deb/copyright` lists |
+| `benchmarks/manticore/upstream` | `api/libsphinxclient/` | LGPL-3.0-or-later |
+| | `src/lz4/`; `src/json/cJSON.*`, `src/http/http_parser.*`, `src/farmhash/` | BSD-2-Clause; MIT |
+| | `component-licenses/` | texts of further components |
+| `benchmarks/masstree` | `clp.c`, `clp.h` | GPL-2.0-only OR MIT-Click |
+| `benchmarks/memcached` | `bipbuffer.*`, `itoa_ljust.*` | BSD-3-Clause, `LICENSE.bipbuffer`, `LICENSE.itoa_ljust` |
+| | `crc32c.*`, `md5.*`; `murmur3_hash.*`; `xxhash.h` | Zlib; public domain; BSD-2-Clause |
+| `benchmarks/spdk/upstream` | `include/spdk/tree.h`, `include/spdk/queue_extras.h`, `lib/util/base64_neon.c` | BSD-2-Clause |
+| | `docker/` | Apache-2.0 |
+
+## Patches and copied files
+
+| Path | Follows | License (SPDX) |
+|---|---|---|
+| `benchmarks/clickhouse/patches` | ClickHouse; in `base/poco`: POCO, Copyright (c) 2005-2006, Applied Informatics Software Engineering GmbH and Contributors | Apache-2.0; BSL-1.0, text in `LICENSES/BSL-1.0.txt` |
+| `benchmarks/{manticore,memcached,spdk}/patches`, `benchmarks/h2o/fuzz/gather-data.patch` | the tree they patch | as that tree |
+| `deps/libs/dpdk/patches`, `deps/libs/dpdk/trace` | DPDK | BSD-3-Clause |
+| `frameworks/libevent-mux/libevent-mux.patch` | libevent, Copyright (c) 2000-2007 Niels Provos, 2007-2012 Niels Provos and Nick Mathewson | BSD-3-Clause |
+| `frameworks/socket-mux/src/dumpcap.c`, `frameworks/socket-mux/src/pdump.c` | DPDK's `app/dumpcap`, `app/pdump` | BSD-3-Clause |
+| `benchmarks/spdk/src` | SPDK | BSD-3-Clause |
+| `tests/trace/kernel` | Linux | GPL-2.0-only; `include/uapi` WITH Linux-syscall-note |
+| `tests/trace/ebpf/collector.bpf.c` | ours | GPL-2.0-only OR MIT |
+| `tests/provenance/upstream/linux-v6.12` | Linux | GPL-2.0-only, in part GPL-2.0-or-later |
+| `tests/provenance/upstream/*` | the project each directory names | as that tree above; ntcp: MIT |
+
+Full texts not named above: BSD-3-Clause in `stacks/fstack/dpdk/license/bsd-3-clause.txt`, GPL-2.0 in
+`stacks/fstack/dpdk/license/gpl-2.0.txt`.
