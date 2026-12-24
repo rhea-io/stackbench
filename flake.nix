@@ -218,7 +218,7 @@
             # Independent network interfaces share only executor support.
             stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan seastar fstack demikernel build_type; };
             socket-mux = import ./frameworks/socket-mux {
-              inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor build_type;
+              inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor rdma stack-executor build_type;
               ntcp = ntcpStack;
             };
             libevent-mux = import ./frameworks/libevent-mux {
@@ -516,7 +516,7 @@
                 make = libevent-mux.makeLibeventMux;
               };
               socket-mux = {
-                inherit (socket-mux) default gvisor ix mtcp tas caladan seastar vpp iip fstack demikernel ntcp linux lyco epoll_uring;
+                inherit (socket-mux) default gvisor ix mtcp tas caladan seastar vpp iip fstack demikernel ntcp rdma linux lyco epoll_uring;
                 make = socket-mux.makeSocketMux;
               };
             };

@@ -245,6 +245,13 @@ if(BACKEND STREQUAL "ntcp")
     endforeach()
 endif()
 
+if(BACKEND STREQUAL "rdma")
+    # A server for a VM with software RDMA (rdma-vm.sh), never run by CTest.
+    add_executable(rdma_server rdma_server.c)
+    target_compile_options(rdma_server PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    socket_mux_configure_workers(rdma_server)
+endif()
+
 if(BACKEND STREQUAL "gvisor")
     # An owner that polls with timeout 0, and a connection's buffers, against the
     # kernel's TCP over a veth pair. They need a network namespace, and the first

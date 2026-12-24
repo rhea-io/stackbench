@@ -4,6 +4,8 @@
 #include "demikernel.h"
 #elif defined (USE_NTCP)
 #include "ntcp.h"
+#elif defined (USE_RDMA)
+#include "rdma.h"
 #elif defined (USE_FSTACK)
 #include "fstack.h"
 #elif defined (USE_IIP)
