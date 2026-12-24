@@ -266,6 +266,56 @@ let
             install -Dm644 tx_sq.log "$out/share/caladan_tx_sq_simulated.log"
           '';
         };
+        # SIMULATED writev test: this tree's runtime/net/tcp.c, tcp_in.c,
+        # tcp_out.c and tcp_debug.c (with base/list.c and net/netdump.c) against
+        # the runtime test doubles of tests/sim/runtime.c and a scripted peer:
+        # the vectors of one tcp_writev2() leave in full segments and one with
+        # the rest, whatever their lengths. No IOKernel, ksched, DPDK or NIC.
+        writevSegmentsTest = stdenv.mkDerivation {
+          pname = "caladan-writev-segments-test";
+          version = "0-unstable-bdb4dde";
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./inc
+              ./runtime/defs.h
+              ./runtime/net
+              ./base/list.c
+              ./net/netdump.c
+              ./tests/sim/runtime.c
+              ./tests/sim/sim.h
+              ./tests/sim/writev_segments.c
+            ];
+          };
+          hardeningDisable = [ "all" ];
+          dontConfigure = true;
+          buildPhase = ''
+            runHook preBuild
+            common="-std=gnu11 -O1 -g -Wall -D_GNU_SOURCE -DDEBUG -m64 -mxsavec -mxsave -mfsgsbase -mssse3
+              -fsanitize=address,undefined -fno-sanitize=alignment,shift-base -fno-sanitize-recover=undefined
+              -fno-omit-frame-pointer -Iinc -Iruntime/net"
+            objs=
+            for f in runtime/net/tcp.c runtime/net/tcp_in.c runtime/net/tcp_out.c runtime/net/tcp_debug.c \
+                     base/list.c net/netdump.c tests/sim/runtime.c tests/sim/writev_segments.c; do
+              $CC $common -c $f -o "''${f//\//_}.o"
+              objs="$objs ''${f//\//_}.o"
+            done
+            $CC -fsanitize=address,undefined -o writev_segments $objs
+            runHook postBuild
+          '';
+          doCheck = true;
+          checkPhase = ''
+            runHook preCheck
+            ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 \
+              ./writev_segments > writev_segments.log 2>&1 || { cat writev_segments.log; exit 1; }
+            cat writev_segments.log
+            grep -q '^SIMULATED: all Caladan writev segment cases passed$' writev_segments.log
+            runHook postCheck
+          '';
+          installPhase = ''
+            install -Dm644 writev_segments.log "$out/share/caladan_writev_segments_simulated.log"
+          '';
+        };
         # SIMULATED preemption test of the per-kthread mbuf caches: one kthread
         # of this build's libruntime.a, libnet.a and libbase.a, so the servers'
         # machine code with its flags, on the RX queue in memory of
@@ -377,6 +427,7 @@ let
         doCheck = false;
         # Kept out of doCheck so every Caladan configuration builds as before:
         # nix build .#stacks.caladan.default.tests.close-after-fin
+        # nix build .#stacks.caladan.default.tests.writev-segments
         # nix build .#stacks.caladan.default.tests.iokcores
         # nix build .#stacks.caladan.default.tests.rx-pool
         # nix build .#stacks.caladan.default.tests.directpath-build
@@ -385,6 +436,7 @@ let
         passthru.dpdk = dpdk;
         passthru.tests = {
           close-after-fin = closeAfterFinTest;
+          writev-segments = writevSegmentsTest;
           iokcores = iokcoresTest finalAttrs.finalPackage;
           rx-pool = rxPoolTest;
         } // pkgs.lib.optionalAttrs directpath {
