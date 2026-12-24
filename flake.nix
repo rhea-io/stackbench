@@ -30,9 +30,15 @@
       url = "github:minhuw/xylem/7594e4c38263014e59a45e298431e900ede4e50c";
       inputs.ntcp.follows = "ntcp";
     };
+
+    # The RDMA engine of stacks/rdma, xylem's crate xylem-rdma, whose Cargo.toml there pins the same rev.
+    xylem-rdma = {
+      url = "github:minhuw/xylem/dd865f1acbed5f3ec73465554b3aa242a5f51365";
+      flake = false;
+    };
   };
 
-  outputs = { self, nixpkgs, flake-utils, ntcp, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
+  outputs = { self, nixpkgs, flake-utils, ntcp, pyproject-nix, uv2nix, pyproject-build-systems, xylem, xylem-rdma }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         # (a symlinkJoin's result names what it joins, for benchmarks-symbols' sources)
@@ -198,15 +204,16 @@
                   }))
               else demikernelOf libs;
             ntcpStack = if debugInfo then ntcpLineTables ntcpOf else ntcpOf;
+            rdma = import ./stacks/rdma { inherit pkgs libs ntcp xylem-rdma; };
             symbols = if debugInfo then null else stacksFor machine true;
           };
         native = stacksFor null false;
-        inherit (native) libs evalsync ix mtcp tas caladan seastar iip vpp fstack gvisor demikernel ntcpStack;
+        inherit (native) libs evalsync ix mtcp tas caladan seastar iip vpp fstack gvisor demikernel ntcpStack rdma;
 
         # Everything a run builds, of one build type (libs.buildType: the run's
         # one switch, tests/run.py --build-type): the stacks, frameworks,
         # benchmarks and the live test framework, of one CPU's stacks (stacksFor).
-        tree = { libs, evalsync, ix, mtcp, tas, caladan, seastar, iip, vpp, fstack, gvisor, demikernel, ntcpStack, symbols }: build_type:
+        tree = { libs, evalsync, ix, mtcp, tas, caladan, seastar, iip, vpp, fstack, gvisor, demikernel, ntcpStack, rdma, symbols }: build_type:
           let
             # Independent network interfaces share only executor support.
             stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan seastar fstack demikernel build_type; };
@@ -495,6 +502,7 @@
               demikernel = stackOf demikernel.makeDemikernel;
               # the shim and ntcp's DPDK example of the type
               ntcp = { default = ntcpBuild.shim; make = ntcpStack.makeNtcp; } // builtins.removeAttrs ntcpBuild [ "shim" ];
+              rdma = stackOf rdma.makeRdma;
             };
 
             frameworks = {

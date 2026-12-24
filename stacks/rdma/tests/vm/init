@@ -1,0 +1,51 @@
+#!/bin/busybox sh
+# The VM's init (run.sh): modules, mounts, the two software RDMA devices, then
+# the command.
+/bin/busybox --install -s /bin 2>/dev/null
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mkdir -p /dev/shm && mount -t tmpfs shm /dev/shm
+
+status=0
+die() { echo "FAIL setup: $*"; status=1; }
+for module in $(cat /modules/order); do
+    insmod "/modules/$module.ko" || die "cannot load $module"
+done
+for share in store:/nix/store work:/work; do
+    mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 "${share%%:*}" "${share#*:}" ||
+        die "cannot mount ${share%%:*}"
+done
+
+# Both ends of a veth pair are in this one namespace. The rules hide each
+# address from the other side, so that packets cross the pair instead of
+# staying in the kernel.
+client=10.0.0.1 server=10.0.0.2
+ip link set lo up
+ip link add veth0 type veth peer name veth1 || die veth
+for i in all veth0 veth1; do
+    echo 0 >/proc/sys/net/ipv4/conf/$i/rp_filter
+    echo 1 >/proc/sys/net/ipv4/conf/$i/accept_local
+done
+ip addr add $client/24 dev veth0 && ip addr add $server/24 dev veth1 || die addresses
+ip link set veth0 up && ip link set veth1 up || die links
+ip route add local $client dev veth0 table 11 && ip route add local $server dev veth1 table 12 &&
+    ip route add $server dev veth0 src $client table 100 &&
+    ip route add $client dev veth1 src $server table 100 &&
+    ip rule add pref 10 iif veth0 lookup 11 && ip rule add pref 11 iif veth1 lookup 12 &&
+    ip rule add pref 20 lookup 100 && ip rule add pref 1000 lookup local && ip rule del pref 0 ||
+    die routes
+rdma link add rxe0 type rxe netdev veth0 && rdma link add rxe1 type rxe netdev veth1 || die rxe
+sleep 1
+
+if [ $status = 0 ]; then
+    cd /work && sh $(cat /command)
+    status=$?
+fi
+if dmesg | grep -E 'Oops|BUG:|soft lockup|hung task|Out of memory|rcu.*stall'; then
+    echo "FAIL the guest's kernel reported a problem"
+    status=1
+fi
+echo "GUEST EXIT $status"
+poweroff -f

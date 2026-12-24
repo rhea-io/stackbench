@@ -1,0 +1,38 @@
+[package]
+name = "rdma-mux"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "socket-mux's C ABI over xylem-rdma, one caller-driven Context per worker thread"
+publish = false
+
+# Not a member of any enclosing workspace.
+[workspace]
+
+[lib]
+name = "rdma_mux"
+crate-type = ["staticlib", "rlib"]
+
+# The flake input "xylem-rdma" pins the same rev; default.nix compares them.
+[dependencies]
+xylem-rdma = { git = "https://github.com/minhuw/xylem", rev = "dd865f1acbed5f3ec73465554b3aa242a5f51365", features = ["verbs"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# No panic unwinds across the C ABI.
+[profile.dev]
+panic = "abort"
+
+# As stacks/ntcp: one codegen unit and fat LTO, which default.nix gets by
+# building the archive as a staticlib alone.
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = "fat"
+
+# The clients of the tests in the VM (tests/vm)
+[[example]]
+name = "peer"
+path = "tests/vm/peer.rs"
