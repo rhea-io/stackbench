@@ -79,6 +79,20 @@ static void __app_exit(void *);
  * writes need: iip drops the others, as if lost. Otherwise peers that never
  * send what is missing would keep every connection from writing. */
 #define TX_SHARE_PBS 1024
+/* A dispatch takes one burst of ETH_RX_BATCH frames, with a request each a
+ * short pass. But the application serves every ready connection before it comes
+ * back, and many requests of each once they have piled up: milliseconds, which
+ * the ring's NUM_RX_DESC frames don't last. So a read or write receives, too,
+ * when the last receive is SYNC_GAP_NS ago: up to SYNC_RX_BUDGET frames, and
+ * the rest of the burst, as socket-mux's adapter does.
+ * It looks at the clock only in a pass that has come to SYNC_WORK, in bytes
+ * moved and SYNC_CALL for each call, refused ones included: after a stall most
+ * writes are refused and move nothing. A burst of 32 requests of 16 bytes with
+ * answers of 94 stays below that. */
+#define SYNC_GAP_NS 200000
+#define SYNC_RX_BUDGET 300
+#define SYNC_WORK 8192
+#define SYNC_CALL 64
 struct owner;
 struct native_base;
 struct handle;
@@ -130,6 +144,8 @@ struct owner {
     struct handle *closing;
     unsigned rx_count; /* unread segments in mbufs, <= LEM_RX_LIMIT */
     unsigned tx_pbs; /* native PBs held by unACKed writes: all tx_pending */
+    size_t work;       /* of reads and writes since the last receive (SYNC_WORK) */
+    uint64_t sync_due; /* when the last receive is SYNC_GAP_NS ago */
     int free_head, orphan_free;
     bool stopping;
 };
@@ -760,6 +776,28 @@ static struct handle *connection(int fd)
     if (h && h->kind != CONNECTION) { fail(ENOTCONN); return NULL; }
     return h;
 }
+static uint64_t receive(uint64_t now)
+{
+    uint32_t next;
+    current->work = 0;
+    current->sync_due = now + SYNC_GAP_NS;
+    return iip_dpdk_poll(&current->engine, &next);
+}
+static void __attribute__((noinline)) receive_if_due(void)
+{
+    uint64_t now = now_ns(), received = 0, burst;
+    if (now < current->sync_due) return;
+    do {
+        burst = receive(now);
+        received += burst;
+    } while (burst >= ETH_RX_BATCH && received < SYNC_RX_BUDGET);
+}
+/* In a read or write, before it looks at the connection: iip may close it here. */
+static inline void receive_between(void)
+{
+    current->work += SYNC_CALL;
+    if (unlikely(current->work > SYNC_WORK)) receive_if_due();
+}
 ssize_t lem_read(int fd, void *buf, size_t len)
 {
     struct handle *h = connection(fd);
@@ -767,6 +805,7 @@ ssize_t lem_read(int fd, void *buf, size_t len)
     if (len && !buf) return fail(EFAULT);
     if (!len) return 0;
     if (len > SSIZE_MAX) return fail(EINVAL);
+    receive_between();
     if (!h->rx_head) return h->error ? fail(h->error) : h->eof ? 0 : fail(EAGAIN);
     size_t done = 0;
     while (h->rx_head && done < len) {
@@ -787,6 +826,7 @@ ssize_t lem_read(int fd, void *buf, size_t len)
             rx_free(p);
         }
     }
+    current->work += done;
     ready(h);
     return done;
 }
@@ -797,6 +837,7 @@ ssize_t lem_write(int fd, const void *buf, size_t len)
     if (len && !buf) return fail(EFAULT);
     if (!len) return 0;
     if (len > SSIZE_MAX) return fail(EINVAL);
+    receive_between();
     if (h->error) return fail(h->error);
     if (!h->conn || h->conn->state != __IIP_TCP_STATE_ESTABLISHED) return fail(EPIPE);
     if (h->tx_pending >= LEM_TX_LIMIT || !tx_capacity(h)) return fail(EAGAIN);
@@ -812,6 +853,7 @@ ssize_t lem_write(int fd, const void *buf, size_t len)
     iip_tcp_send(current->engine.workspace, h->conn, m, 0, current->engine.opaque);
     h->tx_pending++;
     current->tx_pbs++;
+    current->work += n;
     ready(h);
     return n;
 }
@@ -935,8 +977,7 @@ int lem_backend_dispatch(struct event_base *base, struct timeval *timeout)
         deadline = now + (uint64_t)timeout->tv_sec * 1000000000ULL + timeout->tv_usec * 1000ULL;
     }
     do {
-        uint32_t next;
-        iip_dpdk_poll(&current->engine, &next);
+        receive(now);
         bool active = false;
         struct interest *i = b->ready;
         while (i) {
@@ -947,7 +988,8 @@ int lem_backend_dispatch(struct event_base *base, struct timeval *timeout)
             i = following;
         }
         if (active) return 0;
-    } while (now_ns() < deadline);
+        now = now_ns();
+    } while (now < deadline);
     return 0;
 }
 void lem_backend_dealloc(struct event_base *base)

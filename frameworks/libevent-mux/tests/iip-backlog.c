@@ -1,12 +1,27 @@
 /* A backlog on src/iip.c: many segments beyond a gap, many sends without an
- * ACK, many segments that nobody has read yet. The adapter, iip's TCP and DPDK's mbufs are the real ones; the port is
+ * ACK, many segments that nobody has read yet, many frames that arrive while
+ * the application serves others. The adapter, iip's TCP and DPDK's mbufs are the real ones; the port is
  * this file: a queue of frames to iip and a sink that keeps what a peer needs.
  * The tests use the adapter's interface alone, so that they run on an older
  * adapter too. iip-backlog.py builds and runs them. */
+#define clock_gettime adapter_clock
 #include ADAPTER
+#undef clock_gettime
 #undef NDEBUG
 #include <assert.h>
 #include <sched.h>
+
+/* The adapter's clock: the host's, or `stopped` while that isn't 0. */
+int clock_gettime(clockid_t id, struct timespec *t);
+static uint64_t stopped;
+static unsigned asked;
+int adapter_clock(clockid_t id, struct timespec *t)
+{
+    ++asked;
+    if (!stopped) return clock_gettime(id, t);
+    *t = (struct timespec){.tv_sec = stopped / 1000000000, .tv_nsec = stopped % 1000000000};
+    return 0;
+}
 
 enum { FRAMES = 65536, PEERS = 256 };
 struct peer { uint32_t seq, ack; unsigned resets, segments; int fd; };
@@ -314,6 +329,80 @@ static void unread(void)
     printf("unread: pass, %u segments unread, %u mbufs held\n", SEGMENTS * (CONNECTIONS + 1), held);
 }
 
+/* A dispatch reports many ready connections, and the application takes 5 ms to
+ * serve them. 400 frames arrive in each millisecond, and the card's ring keeps
+ * NUM_RX_DESC: the reads and writes have to take them, or they are lost. */
+static void long_pass(void)
+{
+    enum { CONNECTIONS = 200, SIZE = 16, STEPS = 2500 };
+    static const char answer[94];
+    start(CONNECTIONS + 2);
+    uint32_t got[CONNECTIONS] = {0};
+    uint8_t bytes[2048];
+    ssize_t n = 0;
+    stopped = now_ns();
+    /* A short pass: the next dispatch is soon enough, and costs no look at the clock. */
+    for (unsigned i = 0; i < ETH_RX_BATCH; ++i) { data(i, 0, SIZE); peers[i].seq = SIZE; }
+    dispatch();
+    data(ETH_RX_BATCH, 0, SIZE);
+    peers[ETH_RX_BATCH].seq = SIZE;
+    stopped += 1000000;
+    asked = 0;
+    for (unsigned i = 0; i < ETH_RX_BATCH; ++i) {
+        assert(lem_read(peers[i].fd, bytes, sizeof(bytes)) == SIZE);
+        assert(lem_write(peers[i].fd, answer, sizeof(answer)) == sizeof(answer));
+        got[i] = SIZE;
+    }
+    assert(!asked && last - first == 1);
+    dispatch_all();
+    /* The long one: 2 us for a request, or for finding none. */
+    unsigned most = 0, sent = 0;
+    for (unsigned step = 0; step < STEPS; ++step) {
+        stopped += 2000;
+        if (step % 5) {
+            struct peer *p = &peers[sent++ % CONNECTIONS];
+            data((unsigned)(p - peers), p->seq, SIZE);
+            p->seq += SIZE;
+        }
+        if (last - first > most) most = last - first;
+        unsigned i = step * 7 % CONNECTIONS;
+        n = lem_read(peers[i].fd, bytes, SIZE);
+        assert(n == SIZE || (n == -1 && errno == EAGAIN));
+        if (n < 0) continue;
+        for (unsigned k = 0; k < SIZE; ++k) assert(bytes[k] == pattern(i, got[i] + k));
+        got[i] += SIZE;
+        n = lem_write(peers[i].fd, answer, sizeof(answer));
+        assert(n == sizeof(answer) || (n == -1 && errno == EAGAIN));
+    }
+    if (most > NUM_RX_DESC) {
+        fprintf(stderr, "peer 0: %u frames waited, the ring keeps %u\n", most, NUM_RX_DESC);
+        abort();
+    }
+    dispatch_all();
+    for (unsigned i = 0; i < CONNECTIONS; ++i) assert(read_all(i, got[i]) == peers[i].seq);
+    dispatch_all();
+    /* A reset that iip takes in within the read or the write itself. The adapter
+     * reports it as the end of the stream. */
+    for (unsigned i = CONNECTIONS; i < CONNECTIONS + 2; ++i) {
+        frame(i, RTE_TCP_RST_FLAG | RTE_TCP_ACK_FLAG, 0, 0, peers[i].ack, 0);
+        stopped += 1000000;
+        for (unsigned calls = 0; first != last; ++calls) {
+            assert(calls < 1000);
+            n = i == CONNECTIONS ? lem_read(peers[i].fd, bytes, SIZE) : lem_write(peers[i].fd, answer, 1);
+            assert(first == last || n == 1 || (n == -1 && errno == EAGAIN));
+        }
+        assert(i == CONNECTIONS ? !n : n == -1 && errno == EPIPE);
+        assert(!lem_close(peers[i].fd));
+        dispatch_all();
+    }
+    /* The host's clock goes on where the stopped one is. */
+    uint64_t then = stopped;
+    stopped = 0;
+    while (now_ns() < then) sched_yield();
+    stop(CONNECTIONS);
+    printf("long_pass: pass, %u frames arrived, at most %u waited\n", sent, most);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -341,6 +430,7 @@ int main(int argc, char **argv)
     memcpy(ports_eth_addr[0].addr_bytes, "\2\0\0\0\0\1", 6);
     static const struct { const char *name; void (*run)(void); } tests[] = {
         {"beyond_a_gap", beyond_a_gap}, {"lost_sends", lost_sends}, {"unread", unread},
+        {"long_pass", long_pass},
     };
     unsigned ran = 0;
     for (unsigned i = 0; i < sizeof(tests) / sizeof(*tests); ++i)
