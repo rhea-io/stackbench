@@ -590,7 +590,7 @@
    },
    "observation": {
     "key": "ntcp_status.json max_connections_per_owner",
-    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+    "checked": "r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
    },
    "render": {
     "role": "server",
@@ -612,7 +612,7 @@
    "differs_note": "TIMER_WHEEL is Datacenter, whose geometry is Internet's since ntcp 9ec0cd9",
    "observation": {
     "key": "ntcp_status.json timer_wheel",
-    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+    "checked": "r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
    }
   },
   {
@@ -630,7 +630,7 @@
    "differs_note": "config.autocorking is true unless the no-autocork diagnostic runs (native.py)",
    "observation": {
     "key": "ntcp_status.json autocorking",
-    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+    "checked": "r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
    }
   },
   {
@@ -669,7 +669,7 @@
    "differs_note": "stock has no sockets",
    "observation": {
     "key": "ntcp_status.json socket_buffers",
-    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+    "checked": "r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
    }
   },
   {
@@ -700,7 +700,7 @@
    },
    "observation": {
     "key": "ntcp_status.json members[].tcp_segmentation",
-    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)",
+    "checked": "r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)",
     "reader": "ntcp_tso",
     "input": "ntcp_status",
     "detail": [
@@ -727,7 +727,7 @@
    },
    "observation": {
     "key": "ntcp_status.json checksum_offload",
-    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+    "checked": "r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
    }
   },
   {
@@ -793,7 +793,7 @@
    },
    "observation": {
     "key": "ntcp_status.json mbufs_per_queue",
-    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+    "checked": "r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
    }
   },
   {
@@ -826,7 +826,7 @@
    "differs_note": "both spread over RSS with more than one member",
    "observation": {
     "key": "ntcp_status.json steering",
-    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+    "checked": "r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
    }
   },
   {
@@ -918,7 +918,7 @@
    "differs_note": "ntcp has no default",
    "observation": {
     "key": "ntcp_status.json eal_args",
-    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+    "checked": "r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
    }
   },
   {
@@ -948,7 +948,7 @@
    "differs_note": "300 frames per service against one 64-frame drive per iteration",
    "observation": {
     "key": "ntcp_status.json members[].rx_frame_budget",
-    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+    "checked": "r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
    }
   },
   {
@@ -965,7 +965,7 @@
    "differs_note": "a shim interval",
    "observation": {
     "key": "ntcp_status.json members[].poll_gap",
-    "checked": "/home/minhu/projects/ntcp/.pi/workspaces/r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
+    "checked": "r650-campaign2/pilot9k/raw/7eb31596-7aeb-44e1-b44c-11a1a607fce2/server_workdir/ntcp_status.json (7eb31596)"
    }
   },
   {

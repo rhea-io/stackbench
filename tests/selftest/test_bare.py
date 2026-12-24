@@ -31,13 +31,13 @@ SSH_PCI = "0000:3b:00.0"
 PORT = "enp94s0f0np0"
 CONTROL = dict(interface="eno1", pci=SSH_PCI)
 NODE = dict(pci=PCI, interface=PORT, numa_node=0, control=CONTROL)
-NODE_ACCESS = dict(ssh_options="-F cfg", measure="/users/minhuw/bin/measure", gcroots="/mydata/stackbench/gcroots",
+NODE_ACCESS = dict(ssh_options="-F cfg", measure="/users/u/bin/measure", gcroots="/mydata/stackbench/gcroots",
                    nix_store="/nix/var/nix/profiles/default/bin/nix-store", idle_units=["rhea-worker.service"])
 SITE = dict(site="c220g5", prefix=24, root="/tmp/stackbench-c220g5", irqbalance="stop", machine="skylake-avx512",
             nic=dict(driver="i40e", dpdk="vfio-pci", speed_mbps=10000),
             server=dict(NODE, address="10.10.1.2", mac="3c:fd:fe:b0:f1:18", firmware="5.05", owner_cpus=[2, 4, 6, 8], observer_cpu=10),
             client=dict(NODE, address="10.10.1.1", mac="3c:fd:fe:b0:f1:ec", firmware="8.50", load_cpus=[2, 4, 6, 8, 10, 12],
-                        irq_cpus=[2, 4, 6, 8, 10, 12], observer_cpu=18, ssh=["-i", "/users/minhuw/.ssh/c220", "minhuw@10.0.0.1"]),
+                        irq_cpus=[2, 4, 6, 8, 10, 12], observer_cpu=18, ssh=["-i", "/users/u/.ssh/c220", "u@10.0.0.1"]),
             notes=["server FW 5.05, below DPDK's validated 9.56"],
             nodes=dict(server=dict(NODE_ACCESS, ssh=["ssh", "-F", "cfg", "node-1"], store="ssh-ng://node-1",
                                    agent_identity="/home/x/id_ed25519"),

@@ -489,10 +489,10 @@ class MatrixTest(unittest.TestCase):
                 planning.sources(self.commands, repo)
         # an unmerged local branch, pinned by its commit: its file URL and branch are the source
         local = dict(FLAKE_LOCK, nodes=dict(FLAKE_LOCK["nodes"], ntcp=dict(locked=dict(
-            type="git", url="file:///home/minhu/projects/ntcp", ref="n0cc-fix", rev=NTCP_REV, lastModified=1))))
+            type="git", url="file:///home/u/projects/ntcp", ref="n0cc-fix", rev=NTCP_REV, lastModified=1))))
         (repo / "flake.lock").write_text(json.dumps(local))
         self.assertEqual(planning.sources(self.commands, repo)["ntcp"],
-                         dict(rev=NTCP_REV, input="git+file:///home/minhu/projects/ntcp?ref=n0cc-fix"))
+                         dict(rev=NTCP_REV, input="git+file:///home/u/projects/ntcp?ref=n0cc-fix"))
         for locked in (dict(type="path", path="/x", rev=NTCP_REV), dict(type="github", owner="minhuw", rev=NTCP_REV),
                        dict(type="git", rev=NTCP_REV)):
             with self.subTest(locked=locked), self.assertRaisesRegex(Failure, "is neither a github nor a git input"):
