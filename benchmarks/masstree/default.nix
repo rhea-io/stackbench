@@ -63,8 +63,10 @@ let
       nativeDpdkInputs = pkgs.lib.unique (pkgs.lib.filter
         (dep: pkgs.lib.isDerivation dep && pkgs.lib.getName dep == pkgs.lib.getName socketMuxPkg.custom_dpdk)
         ((socketMuxPkg.backendLibs.buildInputs or [ ]) ++ (socketMuxPkg.backendLibs.propagatedBuildInputs or [ ])));
+      # null: rdma, which has none.
       custom_dpdk =
-        if socketMuxPkg.backendLibs ? dpdk then socketMuxPkg.backendLibs.dpdk
+        if backend == "rdma" then null
+        else if socketMuxPkg.backendLibs ? dpdk then socketMuxPkg.backendLibs.dpdk
         else if nativeDpdkInputs == [ ] then socketMuxPkg.custom_dpdk
         else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
     in
@@ -95,7 +97,7 @@ let
           layers = socketMuxPkg.stackbenchLayers // {
             app = record;
             jemalloc = jemallocRecord;
-            dpdk = libs.buildType.recordOf custom_dpdk;
+            dpdk = if custom_dpdk == null then null else libs.buildType.recordOf custom_dpdk;
           };
         };
       } // pkgs.lib.optionalAttrs (backend == "epoll_uring") {
@@ -179,6 +181,7 @@ in
   gvisor = makeMasstree { backend = "gvisor"; };
   ntcp = makeMasstree { backend = "ntcp"; };
   ntcp-rx-poll-window = makeMasstree { backend = "ntcp"; ntcp_rx_poll_window = true; };
+  rdma = makeMasstree { backend = "rdma"; };
   lyco = makeMasstree { backend = "lyco"; };
   epoll_uring = makeMasstree { backend = "epoll_uring"; };
 }
