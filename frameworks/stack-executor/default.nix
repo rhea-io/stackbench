@@ -224,4 +224,5 @@ in
   demikernel = makeStackExecutor { backend = "demikernel"; };
   vpp = makeStackExecutor { backend = "vpp"; };
   ntcp = makeStackExecutor { backend = "ntcp"; };
+  rdma = makeStackExecutor { backend = "rdma"; };
 }

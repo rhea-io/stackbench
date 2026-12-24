@@ -34,7 +34,7 @@ enum {
     STACK_WORKER_NATIVE_SOCKETS = 1u << 4,
     /* Native busy-poll network execution (not control-plane notifications):
      * poll without waiting. The engine runs inside the worker's own calls (IX,
-     * ntcp, the DPDK executors) or on cores of its own (TAS, VPP). Not mTCP:
+     * ntcp, rdma, the DPDK executors) or on cores of its own (TAS, VPP). Not mTCP:
      * its engine's thread shares the worker's core and wakes it from a wait. */
     STACK_WORKER_BUSY_POLL = 1u << 5,
     /* stack_workers_start honors STACK_WORKER_REQUIRE_NATIVE_TLS; such workers
