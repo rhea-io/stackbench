@@ -1,5 +1,5 @@
 # build_type: the type of every build of this set without one of its own (libs.buildType).
-{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null, fstack ? null, demikernel ? null, gvisor ? null, ntcp ? null, build_type ? "Release" }:
+{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null, fstack ? null, demikernel ? null, gvisor ? null, ntcp ? null, rdma ? null, build_type ? "Release" }:
 
 let
   defaultBuildType = build_type;
@@ -17,6 +17,7 @@ let
     lyco = [ ./src/lyco.c ];
     mtcp = [ ./src/mtcp.c ./src/backend_context.c ];
     ntcp = [ ./src/ntcp.c ];
+    rdma = [ ./src/rdma.c ];
     seastar = [ ./src/seastar.cc ];
     tas = [ ./src/tas.c ];
     vpp = [ ./src/vpp.c ];
@@ -63,6 +64,8 @@ let
         "ntcp_loopback is only for the ntcp backend";
       assert pkgs.lib.assertMsg (!ntcp_rx_poll_window || backend == "ntcp")
         "ntcp_rx_poll_window requires the ntcp backend";
+      assert pkgs.lib.assertMsg (!latency_trace || backend != "rdma")
+        "the rdma backend has no latency trace";
       let
         executor = stack-executor.makeStackExecutor ({
           inherit backend profiling build_type local_dev sanitizer compiler seastarPrivateAllocator;
@@ -70,7 +73,8 @@ let
         // pkgs.lib.optionalAttrs pic { inherit pic; });
 
         custom_dpdk =
-          if pkgs.lib.isDerivation backendLibs && backendLibs ? dpdk then backendLibs.dpdk
+          if backend == "rdma" then null
+          else if pkgs.lib.isDerivation backendLibs && backendLibs ? dpdk then backendLibs.dpdk
           else
             libs.makeDPDK ({
               inherit profiling build_type compiler sanitizer;
@@ -98,6 +102,9 @@ let
               // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; }
               // pkgs.lib.optionalAttrs ntcp_rx_poll_window { rx_poll_window = true; }
               // pkgs.lib.optionalAttrs (!ntcp_loopback) { loopback = false; })
+          else if backend == "rdma" then
+            assert rdma != null;
+            rdma.makeRdma { inherit profiling sanitizer build_type compiler; }
           else if backend == "gvisor" then
             assert gvisor != null;
             gvisor.makeGvisor { inherit profiling sanitizer build_type compiler; }
@@ -150,11 +157,12 @@ let
           inherit build_type profiling;
           source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (frameworks/socket-mux)";
         };
-        # The stack layers the package links: ntcp's shim, or the stack's own library.
+        # The stack layers the package links: ntcp's or rdma's shim, or the stack's own library.
+        isShim = builtins.elem backend [ "ntcp" "rdma" ];
         stackLayers = {
           stack_executor = libs.buildType.recordOf executor;
-          shim = if backend == "ntcp" then libs.buildType.recordOf backendLibs else null;
-          stack = if backendLibs == "" || backend == "ntcp" then null else libs.buildType.recordOf backendLibs;
+          shim = if isShim then libs.buildType.recordOf backendLibs else null;
+          stack = if backendLibs == "" || isShim then null else libs.buildType.recordOf backendLibs;
         };
       in
       selectedStdenv.mkDerivation rec {
@@ -289,6 +297,13 @@ let
             stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
             inherit build_type;
           };
+        } // pkgs.lib.optionalAttrs (backend == "rdma") {
+          # nix build .#frameworks.socket-mux.rdma.tests.vm
+          tests.vm = rdmaVm {
+            mux = joined;
+            stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
+            inherit build_type;
+          };
         } // pkgs.lib.optionalAttrs (backend == "tas") {
           # nix build .#frameworks.socket-mux.tas.tests.main-lcore
           tests.main-lcore = tasMainLcore {
@@ -376,6 +391,34 @@ let
         runHook postInstall
       '';
     };
+
+  # The mux_* API as a server on software RDMA in a VM (stacks/rdma tests/vm), against xylem-rdma's
+  # client side: no RDMA device, no root.
+  rdmaVm = { mux, stdenv, build_type }:
+    stdenv.mkDerivation {
+      pname = "socket-mux-rdma-vm";
+      version = "0.0.1";
+      src = libs.sourceOf ./.;
+      nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
+      buildInputs = [ mux ];
+      NIX_ENFORCE_NO_NATIVE = 0;
+      cmakeDir = "../tests";
+      cmakeBuildType = build_type;
+      doCheck = true;
+      checkPhase = ''
+        runHook preCheck
+        mkdir vm
+        cp rdma_server ../tests/rdma-vm.sh ${mux.backendLibs.peer}/bin/peer vm/
+        ${mux.backendLibs.vm}/bin/rdma-vm vm rdma-vm.sh || { tail -n 50 vm/*.log; exit 1; }
+        runHook postCheck
+      '';
+      installPhase = ''
+        runHook preInstall
+        install -Dm644 -t "$out/share/socket-mux/rdma-vm" vm/*.log
+        runHook postInstall
+      '';
+    };
+
   # SIMULATED: the caller's affinity after TAS init, on SPDK's direct mux_init
   # and on the executor's path, against EAL doubles (no TAS, no DPDK, no NIC).
   # bin/tas_main_lcore_simulated reruns a case on a host's CPUs.
@@ -411,6 +454,7 @@ in
   iip = makeSocketMux { backend = "iip"; };
   demikernel = makeSocketMux { backend = "demikernel"; };
   ntcp = makeSocketMux { backend = "ntcp"; };
+  rdma = makeSocketMux { backend = "rdma"; };
   fstack = makeSocketMux { backend = "fstack"; };
   linux = makeSocketMux { backend = "linux"; };
   lyco = makeSocketMux { backend = "lyco"; };

@@ -9,7 +9,7 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-set(BACKEND "mtcp" CACHE STRING "applied stack backend, currently supports mtcp, ix, tas, linux, lyco, epoll_uring, caladan, seastar, vpp, iip, fstack, ntcp")
+set(BACKEND "mtcp" CACHE STRING "applied stack backend, currently supports mtcp, ix, tas, linux, lyco, epoll_uring, caladan, seastar, vpp, iip, fstack, ntcp, rdma")
 set(SANITIZER "" CACHE STRING "enable sanitizer (address, thread, or empty for none)")
 set_property(CACHE SANITIZER PROPERTY STRINGS "" "address" "thread")
 option(TRACEPOINT "compile lttng tracepoint" OFF)
@@ -43,6 +43,13 @@ if (BACKEND STREQUAL "ntcp")
     # The shim links its own DPDK (FindNtcpMux.cmake); socket-mux none.
     find_package(NtcpMux REQUIRED)
     add_library(PkgConfig::DPDK INTERFACE IMPORTED)
+elseif (BACKEND STREQUAL "rdma")
+    if (MUX_LATENCY_TRACE)
+        message(FATAL_ERROR "the rdma backend has no latency trace")
+    endif()
+    # Verbs only, no DPDK.
+    find_package(RdmaMux REQUIRED)
+    add_library(PkgConfig::DPDK INTERFACE IMPORTED)
 else()
     pkg_check_modules(DPDK REQUIRED IMPORTED_TARGET libdpdk)
 endif()
@@ -65,4 +72,4 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/SocketMuxConfig.cmake"
 add_subdirectory(src)
 
 include(cmake/SocketMuxWorkers.cmake)
-install(FILES cmake/SocketMuxWorkers.cmake cmake/FindVPPCom.cmake cmake/FindNtcpMux.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/socketmux)
+install(FILES cmake/SocketMuxWorkers.cmake cmake/FindVPPCom.cmake cmake/FindNtcpMux.cmake cmake/FindRdmaMux.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/socketmux)

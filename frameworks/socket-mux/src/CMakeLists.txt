@@ -5,7 +5,7 @@ endif()
 # The common files and the backend's own adapter; Nix's source of a backend
 # holds no other (default.nix). They keep their place in the list that once
 # compiled every adapter: archive member order sets each consumer's link layout.
-set(_socket_mux_order caladan gvisor ix iip demikernel fstack ntcp epoll_uring linux lyco mtcp
+set(_socket_mux_order caladan gvisor ix iip demikernel fstack ntcp rdma epoll_uring linux lyco mtcp
                        backend_context socket_bench socket_mux stack_exec_backend socket_mux_tp tas vpp)
 if (NOT BACKEND IN_LIST _socket_mux_order AND NOT BACKEND STREQUAL "seastar")
     message(FATAL_ERROR "socket-mux backend '${BACKEND}' has no place in _socket_mux_order")
@@ -17,7 +17,7 @@ foreach (_src ${_socket_mux_order})
     endif()
 endforeach()
 # Linux's flow tracker, on DPDK's hash and mempool.
-if (NOT BACKEND STREQUAL "ntcp")
+if (NOT BACKEND MATCHES "^(ntcp|rdma)$")
     target_sources(socket_mux PRIVATE latency_diag.c)
 endif()
 
@@ -96,6 +96,9 @@ elseif (BACKEND STREQUAL "demikernel")
 elseif (BACKEND STREQUAL "ntcp")
     target_compile_definitions(socket_mux PUBLIC USE_NTCP SOCKET_MUX_USE_NOTIFICATION)
     target_link_libraries(socket_mux PUBLIC NtcpMux::ntcp_mux)
+elseif (BACKEND STREQUAL "rdma")
+    target_compile_definitions(socket_mux PUBLIC USE_RDMA SOCKET_MUX_USE_NOTIFICATION)
+    target_link_libraries(socket_mux PUBLIC RdmaMux::rdma_mux)
 elseif (BACKEND STREQUAL "fstack")
     target_compile_definitions(socket_mux PUBLIC USE_FSTACK SOCKET_MUX_USE_NOTIFICATION)
     # The native archive is a link option; legacy consumers (e.g. H2O) do
@@ -184,7 +187,7 @@ elseif (BACKEND STREQUAL "epoll_uring")
     )
 endif()
 
-set_target_properties(socket_mux PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_LIST_DIR}/include/gvisor.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux_worker.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux.h;${CMAKE_CURRENT_LIST_DIR}/include/caladan.h;${CMAKE_CURRENT_LIST_DIR}/include/seastar.h;${CMAKE_CURRENT_LIST_DIR}/include/backend.h;${CMAKE_CURRENT_LIST_DIR}/include/vpp.h;${CMAKE_CURRENT_LIST_DIR}/include/iip.h;${CMAKE_CURRENT_LIST_DIR}/include/fstack.h;${CMAKE_CURRENT_LIST_DIR}/include/demikernel.h;${CMAKE_CURRENT_LIST_DIR}/include/ntcp.h;${CMAKE_CURRENT_LIST_DIR}/include/ix.h;${CMAKE_CURRENT_LIST_DIR}/include/mtcp.h;${CMAKE_CURRENT_LIST_DIR}/include/tas.h;${CMAKE_CURRENT_LIST_DIR}/include/linux.h;${CMAKE_CURRENT_LIST_DIR}/include/lyco.h;${CMAKE_CURRENT_LIST_DIR}/include/epoll_uring.h")
+set_target_properties(socket_mux PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_LIST_DIR}/include/gvisor.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux_worker.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux.h;${CMAKE_CURRENT_LIST_DIR}/include/caladan.h;${CMAKE_CURRENT_LIST_DIR}/include/seastar.h;${CMAKE_CURRENT_LIST_DIR}/include/backend.h;${CMAKE_CURRENT_LIST_DIR}/include/vpp.h;${CMAKE_CURRENT_LIST_DIR}/include/iip.h;${CMAKE_CURRENT_LIST_DIR}/include/fstack.h;${CMAKE_CURRENT_LIST_DIR}/include/demikernel.h;${CMAKE_CURRENT_LIST_DIR}/include/ntcp.h;${CMAKE_CURRENT_LIST_DIR}/include/rdma.h;${CMAKE_CURRENT_LIST_DIR}/include/ix.h;${CMAKE_CURRENT_LIST_DIR}/include/mtcp.h;${CMAKE_CURRENT_LIST_DIR}/include/tas.h;${CMAKE_CURRENT_LIST_DIR}/include/linux.h;${CMAKE_CURRENT_LIST_DIR}/include/lyco.h;${CMAKE_CURRENT_LIST_DIR}/include/epoll_uring.h")
 
 install(TARGETS socket_mux
     EXPORT SocketMuxTargets
@@ -204,8 +207,8 @@ install(TARGETS socket_mux_workers socket_mux_workers_errno EXPORT SocketMuxTarg
 install(EXPORT SocketMuxTargets DESTINATION ${CMAKE_INSTALL_LIBDIR}/socketmux)
 
 # DPDK's capture tools attach to a primary process's shared memory; ntcp's
-# EAL runs --in-memory, with nothing to attach to.
-if (NOT BACKEND STREQUAL "ntcp")
+# EAL runs --in-memory, with nothing to attach to, and rdma has none.
+if (NOT BACKEND MATCHES "^(ntcp|rdma)$")
 add_executable(pdump pdump.c)
 
 target_link_libraries(pdump

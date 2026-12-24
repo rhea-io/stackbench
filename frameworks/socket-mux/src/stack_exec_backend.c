@@ -27,7 +27,8 @@ extern int mux_tas_executor_init(struct mux_initializer *initializer);
 int stack_exec_backend_init(const char *program, int argc, char **argv)
 {
     struct mux_initializer init = {.program = (char *)program, .argc = argc, .argv = argv};
-#if defined(USE_FSTACK) || defined(USE_DEMIKERNEL) || defined(USE_GVISOR) || defined(USE_NTCP)
+#if defined(USE_FSTACK) || defined(USE_DEMIKERNEL) || defined(USE_GVISOR) || defined(USE_NTCP) \
+    || defined(USE_RDMA)
     return mux_init(&init) ? -mux_errno() : 0;
 #elif defined(USE_TAS)
     return mux_tas_executor_init(&init);
@@ -41,7 +42,8 @@ int stack_exec_backend_thread_init(const struct stack_worker_config *config)
     if (!config || config->index != 0 || config->cpu != -1) return -EINVAL;
 #endif
     BACKEND_THREAD_INITIALIZER init = initializer(config);
-#if defined(USE_IIP) || defined(USE_FSTACK) || defined(USE_DEMIKERNEL) || defined(USE_GVISOR) || defined(USE_NTCP)
+#if defined(USE_IIP) || defined(USE_FSTACK) || defined(USE_DEMIKERNEL) || defined(USE_GVISOR) || defined(USE_NTCP) \
+    || defined(USE_RDMA)
     return mux_thread_init(&init) ? -mux_errno() : 0;
 #else
     return mux_thread_init(&init);
@@ -54,7 +56,8 @@ int stack_exec_backend_listen(int listenfd, int eventfd,
     if (!config || config->index != 0 || config->cpu != -1) return -EINVAL;
 #endif
     BACKEND_THREAD_INITIALIZER init = initializer(config);
-#if defined(USE_FSTACK) || defined(USE_DEMIKERNEL) || defined(USE_GVISOR) || defined(USE_NTCP)
+#if defined(USE_FSTACK) || defined(USE_DEMIKERNEL) || defined(USE_GVISOR) || defined(USE_NTCP) \
+    || defined(USE_RDMA)
     return mux_listen_epoll_postprocess(listenfd, eventfd, &init) ? -mux_errno() : 0;
 #else
     return mux_listen_epoll_postprocess(listenfd, eventfd, &init);
@@ -79,6 +82,8 @@ int stack_exec_backend_thread_fini(void)
     if (mux_vpp_worker_fini()) return -errno;
 #elif defined(USE_NTCP)
     if (mux_ntcp_worker_fini()) return -mux_errno();
+#elif defined(USE_RDMA)
+    if (mux_rdma_worker_fini()) return -mux_errno();
 #elif defined(USE_IX) || defined(USE_MTCP)
     if (mux_context_fini()) return errno ? -errno : -EIO;
 #elif defined(USE_SEASTAR)
@@ -91,6 +96,8 @@ int stack_exec_backend_thread_fini(void)
 }
 #if defined(USE_NTCP)
 int stack_exec_backend_owners(unsigned count) { return mux_ntcp_owners(count) ? -mux_errno() : 0; }
+#elif defined(USE_RDMA)
+int stack_exec_backend_owners(unsigned count) { return mux_rdma_owners(count) ? -mux_errno() : 0; }
 #endif
 #if defined(USE_GVISOR)
 int stack_exec_backend_global_fini(void)
