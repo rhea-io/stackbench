@@ -184,7 +184,10 @@ def throttle_phase(address, port, source, workers, request, expiry_seconds):
                 connecting.remove(sock)
                 received[sock] = b""
             for sock in readable:
-                data = sock.recv(65537)
+                try:
+                    data = sock.recv(65537)
+                except ConnectionResetError:  # closed with the query unread
+                    data = b""
                 require(data, "capacity client closed before idle expiry")
                 received[sock] += data
                 found = reply_id(received[sock])
