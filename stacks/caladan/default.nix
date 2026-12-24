@@ -266,6 +266,57 @@ let
             install -Dm644 tx_sq.log "$out/share/caladan_tx_sq_simulated.log"
           '';
         };
+        # SIMULATED preemption test of the per-kthread mbuf caches: one kthread
+        # of this build's libruntime.a, libnet.a and libbase.a, so the servers'
+        # machine code with its flags, on the RX queue in memory of
+        # tests/sim/mbuf_caches.c. The CPU single-steps the calls that receive,
+        # allocate and free mbufs, and another thread uses the same caches after
+        # every instruction where preemption is enabled: no mbuf may be in two
+        # places or lost. With the preemption guards ignored the caches must
+        # break. The trap flag needs no ptrace, so build sandboxes allow it. No
+        # NIC, verbs calls, IOKernel or hugepages.
+        mbufCachesTest = caladan: stdenv.mkDerivation {
+          pname = "caladan-mbuf-caches-test";
+          version = caladan.version;
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./runtime/defs.h
+              ./runtime/net
+              ./tests/sim/mbuf_caches.c
+            ];
+          };
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          buildInputs = [ caladan ];
+          hardeningDisable = [ "all" ];
+          dontConfigure = true;
+          # --wrap: the test learns the address of core.c's static cache.
+          buildPhase = ''
+            runHook preBuild
+            $CC -std=gnu11 -O2 -g -Wall -DDIRECTPATH -DCALADAN_NO_FLOW_STEERING \
+              -Iruntime/net -I${rdmaCorePrivate}/include $(pkg-config --cflags caladan) \
+              -o mbuf_caches tests/sim/mbuf_caches.c \
+              -Wl,--wrap=tcache_init_perthread -Wl,-z,now $(pkg-config --libs caladan)
+            runHook postBuild
+          '';
+          doCheck = true;
+          # A failure names the code at each yield that broke a cache.
+          checkPhase = ''
+            runHook preCheck
+            ./mbuf_caches > mbuf_caches.log 2>&1 || {
+              sed -n 's/.*yield at rip \(0x[0-9a-f]*\) .*/\1/p' mbuf_caches.log | sort -u \
+                | addr2line -fipe mbuf_caches | sort | uniq -c
+              cat mbuf_caches.log
+              exit 1
+            }
+            cat mbuf_caches.log
+            grep -q '^SIMULATED: all Caladan mbuf cache cases passed$' mbuf_caches.log
+            runHook postCheck
+          '';
+          installPhase = ''
+            install -Dm644 mbuf_caches.log "$out/share/caladan_mbuf_caches_simulated.log"
+          '';
+        };
         # The DirectPath build, read from this build's outputs: libruntime.a
         # defines the mlx5 queue steering init and data path and calls verbs,
         # flow steering is left out, the upstream test programs need
@@ -330,6 +381,7 @@ let
         # nix build .#stacks.caladan.default.tests.rx-pool
         # nix build .#stacks.caladan.default.tests.directpath-build
         # nix build .#stacks.caladan.default.tests.tx-sq
+        # nix build .#stacks.caladan.default.tests.mbuf-caches
         passthru.dpdk = dpdk;
         passthru.tests = {
           close-after-fin = closeAfterFinTest;
@@ -338,6 +390,7 @@ let
         } // pkgs.lib.optionalAttrs directpath {
           directpath-build = directpathBuildTest finalAttrs.finalPackage;
           tx-sq = txSqTest;
+          mbuf-caches = mbufCachesTest finalAttrs.finalPackage;
         };
         passthru.stackbenchBuild = libs.buildType.follows {
           inherit build_type profiling;
