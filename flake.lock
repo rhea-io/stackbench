@@ -158,7 +158,8 @@
         "pyproject-build-systems": "pyproject-build-systems",
         "pyproject-nix": "pyproject-nix",
         "uv2nix": "uv2nix",
-        "xylem": "xylem"
+        "xylem": "xylem",
+        "xylem-rdma": "xylem-rdma"
       }
     },
     "rust-overlay": {
@@ -295,6 +296,23 @@
         "owner": "minhuw",
         "repo": "xylem",
         "rev": "7594e4c38263014e59a45e298431e900ede4e50c",
+        "type": "github"
+      }
+    },
+    "xylem-rdma": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798068518,
+        "narHash": "sha256-MyCtKHajzaRScbGkUtOTdPEFD4hJnWiOdtOZujNs1NQ=",
+        "owner": "minhuw",
+        "repo": "xylem",
+        "rev": "dd865f1acbed5f3ec73465554b3aa242a5f51365",
+        "type": "github"
+      },
+      "original": {
+        "owner": "minhuw",
+        "repo": "xylem",
+        "rev": "dd865f1acbed5f3ec73465554b3aa242a5f51365",
         "type": "github"
       }
     }
