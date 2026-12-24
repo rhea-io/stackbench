@@ -1985,7 +1985,7 @@ bool tcp<InetTraits>::tcb::merge_out_of_order() {
         return false;
     }
     for (auto it = _rcv.out_of_order.map.begin(); it != _rcv.out_of_order.map.end();) {
-        auto& p = it->second;
+        auto& p = it->second.data;
         auto seg_beg = it->first;
         auto seg_len = p.len();
         auto seg_end = seg_beg + seg_len;

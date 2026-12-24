@@ -47,10 +47,11 @@ struct timer {
 };
 struct fixture {
  static constexpr unsigned M=1460;
+ struct segment {packet data;};
  struct receive_state {
   unsigned next=10000,mss=M,window=1000000,data_size=0;
   std::vector<packet> data;
-  struct {std::map<unsigned,packet> map;} out_of_order;
+  struct {std::map<unsigned,segment> map;} out_of_order;
  } _rcv;
  unsigned _nr_full_seg_received=0;timer _delayed_ack;std::vector<unsigned> acks;int notifications=0;
  unsigned get_modified_receive_window_size() const{return 1000000;}
@@ -84,7 +85,7 @@ int main(){
    if(t.acks.size()!=1||t._delayed_ack.armed()){std::cerr<<"REGRESSION: partial gap fill delayed its ACK\n";return 10;}
    assert(t.acks.back()==N+M&&t._rcv.out_of_order.map.size()==1&&t._rcv.data_size==M);
    t.receive_in_order(packet(M,'b'));assert(t.acks.size()==2&&t.acks.back()==N+2*M&&!t._delayed_ack.armed());
-   assert(t._rcv.out_of_order.map.size()==1&&t._rcv.out_of_order.map.begin()->second.bytes==std::string(M,'d'));
+   assert(t._rcv.out_of_order.map.size()==1&&t._rcv.out_of_order.map.begin()->second.data.bytes==std::string(M,'d'));
    t.receive_in_order(packet(M,'c'));assert(t.acks.size()==3&&t.acks.back()==N+4*M&&t._rcv.out_of_order.map.empty());
    assert(t._rcv.data_size==4*M&&t.delivered()==std::string(M,'a')+std::string(M,'b')+std::string(M,'c')+std::string(M,'d')); }
  // Overlap trims only already delivered bytes.

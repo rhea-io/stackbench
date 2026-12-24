@@ -22,7 +22,10 @@
 #pragma once
 
 #include <seastar/net/packet.hh>
+#include <bit>
+#include <cstdlib>
 #include <map>
+#include <new>
 
 namespace seastar {
 
@@ -36,19 +39,60 @@ private:
         return linearization_count;
     }
 public:
-    std::map<Offset, packet> map;
+    struct segment {
+        packet data;
+        // Free bytes behind data, in a buffer allocated by extend()
+        size_t room = 0;
+    };
+    std::map<Offset, segment> map;
 
     static uint64_t linearizations() {
         return linearizations_ref();
     }
 
+private:
+    static char* copy(const packet& from, char* to) noexcept {
+        for (auto& f : from.fragments()) {
+            to = std::copy(f.base, f.base + f.size, to);
+        }
+        return to;
+    }
+
+    // Copies p behind the data of seg. What waits there is copied again only
+    // when its buffer is full, into one at least twice as large, so that all
+    // copying is linear in the bytes. One buffer also means one deleter: a
+    // deleter per arrived packet would make a chain, and freeing that recurses.
+    static void extend(segment& seg, const packet& p) {
+        size_t len = seg.data.len();
+        if (seg.room < p.len()) {
+            size_t size = std::bit_ceil(len + p.len());
+            auto buf = static_cast<char*>(::malloc(size));
+            if (!buf) {
+                throw std::bad_alloc();
+            }
+            packet grown(fragment{buf, len}, make_free_deleter(buf));
+            copy(seg.data, buf);
+            grown.set_offload_info(seg.data.get_offload_info());
+            if (auto hash = seg.data.rss_hash()) {
+                grown.set_rss_hash(*hash);
+            }
+            seg.data = std::move(grown);
+            seg.room = size - len;
+            ++linearizations_ref();
+        }
+        copy(p, seg.data.frag(0).base + len);
+        seg.data.extend_back(p.len());
+        seg.room -= p.len();
+    }
+
+public:
     void merge(Offset offset, packet p) {
         bool insert = true;
         auto beg = offset;
         auto end = beg + p.len();
         // Fisrt, try to merge the packet with existing segment
         for (auto it = map.begin(); it != map.end();) {
-            auto& seg_pkt = it->second;
+            auto& seg_pkt = it->second.data;
             auto seg_beg = it->first;
             auto seg_end = seg_beg + seg_pkt.len();
             // There are 6 cases:
@@ -79,9 +123,7 @@ public:
                 auto trim = seg_end - beg;
                 p.trim_front(trim);
                 // Append new data to the old segment, keep the old segment
-                seg_pkt.append(std::move(p));
-                seg_pkt.linearize();
-                ++linearizations_ref();
+                extend(it->second, p);
                 insert = false;
                 break;
             } else {
@@ -97,7 +139,7 @@ public:
         if (insert) {
             p.linearize();
             ++linearizations_ref();
-            map.emplace(beg, std::move(p));
+            map.emplace(beg, segment{std::move(p)});
         }
 
         // Second, merge adjacent segments after this packet has been merged,
@@ -105,7 +147,7 @@ public:
         // segments mergable
         for (auto it = map.begin(); it != map.end();) {
             // The first segment
-            auto& seg_pkt = it->second;
+            auto& seg_pkt = it->second.data;
             auto seg_beg = it->first;
             auto seg_end = seg_beg + seg_pkt.len();
 
@@ -115,7 +157,7 @@ public:
             if (it_next == map.end()) {
                 break;
             }
-            auto& p = it_next->second;
+            auto& p = it_next->second.data;
             auto beg = it_next->first;
             auto end = beg + p.len();
 
@@ -126,6 +168,7 @@ public:
                 p.trim_front(trim);
                 // Append new data to the first segment, keep the first segment
                 seg_pkt.append(std::move(p));
+                it->second.room = 0;
 
                 // Delete the second segment
                 map.erase(it_next);

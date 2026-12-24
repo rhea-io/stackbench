@@ -182,7 +182,7 @@ ipv4::handle_received_packet(packet p, ethernet_address from) {
         if (frag.is_complete()) {
             // All the fragments are received
             auto dropped_size = frag.mem_size;
-            auto& ip_data = frag.data.map.begin()->second;
+            auto& ip_data = frag.data.map.begin()->second.data;
             // Choose a cpu to forward this packet
             auto cpu_id = this_shard_id();
             auto l4 = _l4[h.ip_proto];
@@ -424,7 +424,7 @@ int32_t ipv4::frag::merge(ip_hdr &h, uint16_t offset, packet p) {
     // Update mem size
     mem_size = header.memory();
     for (const auto& x : data.map) {
-        mem_size += x.second.memory();
+        mem_size += x.second.data.memory();
     }
     auto added_size = mem_size - old;
     return added_size;
@@ -440,7 +440,7 @@ bool ipv4::frag::is_complete() {
 
 packet ipv4::frag::get_assembled_packet(ethernet_address from, ethernet_address to) {
     auto& ip_header = header;
-    auto& ip_data = data.map.begin()->second;
+    auto& ip_data = data.map.begin()->second.data;
     // Append a ethernet header, needed for forwarding
     auto eh = ip_header.prepend_header<eth_hdr>();
     eh->src_mac = from;

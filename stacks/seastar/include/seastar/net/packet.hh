@@ -253,6 +253,8 @@ public:
 
     void trim_front(size_t how_much) noexcept;
     void trim_back(size_t how_much) noexcept;
+    // take in how_much bytes that lie behind the last fragment, in its buffer
+    void extend_back(size_t how_much) noexcept;
 
     // get a header pointer, linearizing if necessary
     template <typename Header>
@@ -578,6 +580,12 @@ void packet::trim_back(size_t how_much) noexcept {
             _impl->_headroom += how_much;
         }
     }
+}
+
+inline
+void packet::extend_back(size_t how_much) noexcept {
+    _impl->_len += how_much;
+    _impl->_frags[_impl->_nr_frags - 1].size += how_much;
 }
 
 template <typename Header>
