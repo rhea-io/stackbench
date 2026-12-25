@@ -1,3 +1,4 @@
+# Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
 """modules.py MODULES OUT MODULE...: unpacks kernel modules of MODULES (a lib/modules/<version>) and what
 they depend on into OUT as <name>.ko, and writes the order to load them in to OUT/order. A module the
 kernel lacks is an error."""

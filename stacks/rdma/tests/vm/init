@@ -1,4 +1,5 @@
 #!/bin/busybox sh
+# Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
 # The VM's init (run.sh): modules, mounts, the two software RDMA devices, then
 # the command.
 /bin/busybox --install -s /bin 2>/dev/null

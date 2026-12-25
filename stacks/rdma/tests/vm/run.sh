@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
 # Runs a script as root in a VM with two software RDMA devices (rdma_rxe),
 # 10.0.0.1 for clients and 10.0.0.2 for the server. No host needs an RDMA
 # device, a kernel module or root for it. Without /dev/kvm it is emulated, and

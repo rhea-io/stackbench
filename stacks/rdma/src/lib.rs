@@ -1,3 +1,5 @@
+// Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
+
 //! socket-mux's C ABI over xylem-rdma (include/rdma_mux.h).
 //!
 //! One engine Context, opened by rdma_mux_thread_init on the worker's thread

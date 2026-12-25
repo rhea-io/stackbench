@@ -1,3 +1,4 @@
+/* Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT */
 /* Links librdma_mux.a through rdma-mux.pc alone; without rdma_mux_init, no
  * thread is the worker and every call fails with an errno. */
 #include <errno.h>

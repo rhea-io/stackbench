@@ -1,3 +1,5 @@
+// Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
+
 //! The clients of the tests in the VM, on xylem-rdma's own client side.
 //!
 //! peer SERVER CASE [NUMBER...]    one case against a test server, whose

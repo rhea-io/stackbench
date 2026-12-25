@@ -1,3 +1,4 @@
+/* Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT */
 /*
  * rdma_mux.h - socket-mux's C ABI over xylem-rdma: byte streams over RDMA
  * SEND and RECV on reliable connections. Servers only: nothing connects.

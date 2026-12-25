@@ -1,3 +1,5 @@
+// Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
+
 //! The configuration file (include/rdma_mux.h has its form).
 
 use serde::Deserialize;

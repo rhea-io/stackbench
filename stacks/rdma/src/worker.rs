@@ -1,3 +1,5 @@
+// Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
+
 //! One worker's descriptors over its engine context.
 //!
 //! The engine reports readiness by level, so none is cached here: a
