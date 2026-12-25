@@ -67,9 +67,17 @@ def exact(sock, count):
     return result
 
 
+def receive(sock):
+    """The next whole reply on `sock`, not parsed."""
+    return exact(sock, struct.unpack("!H", exact(sock, 2))[0])
+
+
 def answer(sock, ident=1234, expected="192.0.2.80", rcode=0, aa=True):
-    size = struct.unpack("!H", exact(sock, 2))[0]
-    message = dns.message.from_wire(exact(sock, size))
+    return check(receive(sock), ident, expected, rcode, aa)
+
+
+def check(wire, ident=1234, expected="192.0.2.80", rcode=0, aa=True):
+    message = dns.message.from_wire(wire)
     require(message.id == ident, "wrong query ID")
     require(message.flags & dns.flags.QR, "QR missing")
     require(bool(message.flags & dns.flags.AA) == aa, "wrong AA")
@@ -157,8 +165,10 @@ def protocol(connect, exchange, workers, capacity_probe, knotd=None):
     with connect() as sock:
         sock.sendall(b"".join(frame(query("bulk.example.test.", "TXT", ident)) for ident in range(128)))
         time.sleep(0.3)
-        for ident in range(128):
-            records = [rr for rrset in answer(sock, ident, None).answer for rr in rrset]
+        # All off the socket before the first is parsed: dnspython takes 15 ms and more for each, and knot-bench
+        # closes a connection whose next answer waits --idle-ms for room.
+        for ident, wire in enumerate([receive(sock) for _ in range(128)]):
+            records = [rr for rrset in check(wire, ident, None).answer for rr in rrset]
             require(len(records) == BULK_RECORDS, f"bulk answer with {len(records)} records")
             valid += 1
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
