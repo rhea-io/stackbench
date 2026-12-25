@@ -15,6 +15,11 @@
 //! switches EPOLLOUT on when it refuses a write; it is switched off only by the
 //! wait after the one that reported it, so that a write in between finds the
 //! room it was told of.
+//!
+//! The peer's end is watched only where epoll reports it: as EPOLLRDHUP to who
+//! asked for it, and as EPOLLHUP to everybody once this side has ended as well.
+//! The engine repeats it in every wait, so watched for anybody else it would
+//! end each of them at once with nothing to report.
 
 use crate::config::Config;
 use crate::tell::tell;
@@ -64,6 +69,11 @@ struct Interest {
 impl Interest {
     fn has(&self, bits: u32) -> bool {
         self.events & bits == bits
+    }
+
+    /// Whether the peer's end is an event, this side having ended or not
+    fn peer_end(&self, write_shut: bool) -> bool {
+        write_shut || self.has(RDHUP)
     }
 }
 
@@ -244,15 +254,18 @@ impl Worker {
         done.map_err(|error| self.context_error(error))
     }
 
-    /// Give the engine the interest of the connection of `fd`
-    fn watch(&mut self, conn: ConnId, interest: Option<Interest>) {
+    /// Give the engine the interest of a connection, which has ended its own
+    /// side or not
+    fn watch(&mut self, conn: ConnId, interest: Option<Interest>, write_shut: bool) {
         let wants = |bits| interest.is_some_and(|interest| interest.events & bits != 0);
+        let peer_end = interest.is_some_and(|interest| interest.peer_end(write_shut));
         let own = "the connection is ours until close";
         self.context.watch_readable(conn, wants(IN)).expect(own);
         self.context.watch_writable(conn, wants(OUT)).expect(own);
         self.context
             .watch_broken(conn, interest.is_some())
             .expect(own);
+        self.context.watch_peer_end(conn, peer_end).expect(own);
     }
 
     // ---- Sockets ----
@@ -362,7 +375,7 @@ impl Worker {
             if *own == tag {
                 queue.push_back(conn);
                 *reported = false;
-                return self.watch(conn, None);
+                return self.watch(conn, None, false);
             }
         }
         // Its listener was closed meanwhile: as on Linux, nobody can accept it
@@ -528,8 +541,15 @@ impl Worker {
         self.context
             .shutdown(conn)
             .expect("the connection is ours until close");
-        if let State::Connected { write_shut, .. } = &mut self.socket_at(fd)?.state {
+        let socket = self.socket_at(fd)?;
+        if let State::Connected { write_shut, .. } = &mut socket.state {
             *write_shut = true;
+        }
+        if socket.interest.is_some() {
+            // The peer's end is EPOLLHUP now, also one that was reported before
+            self.context
+                .watch_peer_end(conn, true)
+                .expect("it was shut down just now");
         }
         Ok(())
     }
@@ -546,7 +566,7 @@ impl Worker {
                         && socket.interest.take().is_some()
                         && let State::Connected { conn, .. } = socket.state
                     {
-                        self.watch(conn, None);
+                        self.watch(conn, None, false);
                     }
                 }
             }
@@ -659,10 +679,8 @@ impl Worker {
             (libc::EPOLL_CTL_DEL, Some(_)) => None,
             (libc::EPOLL_CTL_ADD | libc::EPOLL_CTL_MOD, _) => {
                 let (events, data) = event.ok_or(libc::EFAULT)?;
-                // EPOLLONESHOT and EPOLLEXCLUSIVE among them. The engine tells
-                // the peer's end only together with the bytes before it, so
-                // EPOLLRDHUP needs EPOLLIN.
-                if events & !INTERESTS != 0 || events & (RDHUP | IN) == RDHUP {
+                // EPOLLONESHOT and EPOLLEXCLUSIVE among them
+                if events & !INTERESTS != 0 {
                     tell!("rdma_mux: epoll events {events:#x} are not supported");
                     return Err(libc::EINVAL);
                 }
@@ -678,9 +696,11 @@ impl Worker {
         match &mut socket.state {
             State::New { .. } => {}
             State::Listening { reported, .. } => *reported = false,
-            State::Connected { conn, .. } => {
-                let conn = *conn;
-                self.watch(conn, interest);
+            State::Connected {
+                conn, write_shut, ..
+            } => {
+                let (conn, write_shut) = (*conn, *write_shut);
+                self.watch(conn, interest, write_shut);
             }
         }
         Ok(())
@@ -791,14 +811,13 @@ impl Worker {
             if !*error_taken {
                 mask |= libc::EPOLLERR as u32;
             }
-        } else if event.readable && (*write_shut || interest.events & RDHUP != 0) {
-            // Costs a copy of the engine's counters, so only for who asks
-            let info = self.context.info(*conn).expect("it was reported just now");
-            if info.end_received {
-                mask |= interest.events & RDHUP;
-                if *write_shut {
-                    mask |= libc::EPOLLHUP as u32;
-                }
+        }
+        if event.peer_ended {
+            // EPOLLIN as well, as on Linux: an edge-triggered caller may not
+            // have read since the last one
+            mask |= interest.events & (IN | RDHUP);
+            if *write_shut {
+                mask |= libc::EPOLLHUP as u32;
             }
         }
         if interest.has(EDGE) {
@@ -815,6 +834,9 @@ impl Worker {
             }
             if event.broken {
                 self.context.watch_broken(*conn, false).expect(own);
+            }
+            if event.peer_ended {
+                self.context.watch_peer_end(*conn, false).expect(own);
             }
             if mask == 0 {
                 return None;
@@ -886,5 +908,33 @@ impl Worker {
             }
         }
         done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_peers_end_is_watched_only_where_epoll_reports_it() {
+        let peer_end = |events, write_shut| {
+            let interest = Interest {
+                events,
+                data: 0,
+                out_owed: true,
+            };
+            interest.peer_end(write_shut)
+        };
+        // masstree's: by level, bytes alone, and it never shuts down
+        assert!(!peer_end(IN, false));
+        for events in [0, IN | OUT, IN | EDGE, IN | OUT | EDGE] {
+            assert!(!peer_end(events, false), "{events:#x}");
+        }
+        for events in [RDHUP, IN | RDHUP, RDHUP | EDGE] {
+            assert!(peer_end(events, false), "{events:#x}");
+        }
+        for events in [0, IN, EDGE, RDHUP] {
+            assert!(peer_end(events, true), "{events:#x}");
+        }
     }
 }

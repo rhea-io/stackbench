@@ -274,6 +274,35 @@ fn server_ends_first(server: SocketAddr) {
     client.close(&[id]);
 }
 
+/// Both sides end, or this one breaks off, with the interest and in the order
+/// that each number stands for (rdma_server.c's `ends`)
+fn ends(server: SocketAddr) {
+    for how in 0..16 {
+        let mut client = Client::new(server, 1, 4);
+        let id = client.connect(server, 1)[0];
+        client.write_all(id, &[b'p', how]);
+        // The server's end may come with its answer
+        let (mut got, limit) = (Vec::new(), Instant::now() + STUCK);
+        while got.is_empty() {
+            client.read(id, &mut got);
+            assert!(Instant::now() < limit, "no answer");
+            client.work();
+        }
+        assert_eq!(got, b"p");
+        if how / 4 == 3 {
+            client.context.abort(id).expect("it is open");
+            while client.context.totals().closing > 0 {
+                client.work();
+            }
+            continue;
+        }
+        client.write_all(id, b"xyz");
+        client.context.shutdown(id).expect("it is open");
+        assert_eq!(client.read_to_end(id), (Vec::new(), Ended::End));
+        client.close(&[id]);
+    }
+}
+
 /// The server breaks the connection off (SO_LINGER {1, 0})
 fn reset(server: SocketAddr) {
     let mut client = Client::new(server, 1, 16);
@@ -631,6 +660,7 @@ fn main() {
         ("source", &[bytes, pause]) => source(server, bytes, pause as u64),
         ("half-close", []) => half_close(server),
         ("server-ends-first", []) => server_ends_first(server),
+        ("ends", []) => ends(server),
         ("reset", []) => reset(server),
         ("full", &[count]) => full(server, count),
         ("in-turn", []) => in_turn(server),

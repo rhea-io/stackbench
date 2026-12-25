@@ -52,13 +52,13 @@
  * -ENOPROTOOPT.
  *
  * epoll: one instance per worker (a second is -EMFILE). EPOLLIN, EPOLLOUT,
- * EPOLLET and, only together with EPOLLIN, EPOLLRDHUP; any other bit,
- * EPOLLONESHOT and EPOLLEXCLUSIVE among them, is -EINVAL. EPOLLIN is
- * for bytes, the peer's end, a failure, or a connection to accept. A broken
- * connection has EPOLLHUP, and EPOLLERR until its error was returned once, by
- * SO_ERROR or by a read or write. After shutdown there is no EPOLLOUT. Once
- * both ends have ended there is EPOLLHUP, but unlike Linux's only with EPOLLIN:
- * the engine tells the peer's end together with the bytes before it.
+ * EPOLLRDHUP and EPOLLET; any other bit, EPOLLONESHOT and EPOLLEXCLUSIVE among
+ * them, is -EINVAL. EPOLLIN is for bytes, the peer's end, a failure, or a
+ * connection to accept. A broken connection has EPOLLHUP, and EPOLLERR until
+ * its error was returned once, by SO_ERROR or by a read or write. After
+ * shutdown there is no EPOLLOUT. EPOLLRDHUP comes with the peer's end, whether
+ * the bytes before it were read or not, and EPOLLHUP once both ends have ended,
+ * whatever was asked for.
  * With EPOLLET each event has only what is new, and EPOLLIN comes again after
  * any read or accept if something is left or arrives: at least the events Linux
  * gives, but none for bytes that arrive while a reported EPOLLIN was not
