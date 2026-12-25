@@ -2,9 +2,9 @@
   "sources": [
     {
       "dir": "upstream",
-      "url": "https://github.com/haproxy/haproxy/archive/refs/tags/v3.2.0.tar.gz",
+      "url": "https://github.com/haproxy/haproxy",
       "rev": "e134140d282c006417945d78e7964cc8fa14586a",
-      "fetch": "archive",
+      "fetch": "git",
       "hash": "sha256-/enWPzhgH402z4F1ayNSZh3faHEYrFSH0nOJNMHsmok="
     }
   ]

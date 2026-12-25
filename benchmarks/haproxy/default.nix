@@ -23,7 +23,7 @@ let
   '';
   version = "3.2.0";
   # The release vendored in upstream/ (upstream.json), with our changes for the
-  # socket-mux variants; `source` is its pristine archive, which stock builds.
+  # socket-mux variants; `source` is its pristine tree, which stock builds.
   upstream =
     let sources = (lib.importJSON ./upstream.json).sources; in
     assert lib.assertMsg (map (s: s.dir) sources == [ "upstream" ]) "benchmarks/haproxy/upstream.json: one source, upstream/";
