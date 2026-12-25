@@ -134,6 +134,8 @@ pub struct Worker {
     /// Listeners left the last place of an epoll_wait to connections, and have
     /// it the next time
     left_place: bool,
+    /// It was told that every place is taken
+    full_told: bool,
     has_epoll: bool,
     events: Vec<Event>,
     context_failed: bool,
@@ -171,6 +173,7 @@ impl Worker {
             listeners: Vec::new(),
             listeners_made: 0,
             left_place: false,
+            full_told: false,
             has_epoll: false,
             events: Vec::new(),
             context_failed: false,
@@ -322,8 +325,26 @@ impl Worker {
         Ok(())
     }
 
+    /// Say once that new clients are refused. The engine only counts them, in
+    /// totals too dear for every wait, so it is told as the last place is taken
+    fn tell_if_full(&mut self) {
+        let (totals, places) = (self.context.totals(), self.context.config().max_connections);
+        let taken = totals.open + totals.closing;
+        if taken == places || totals.refused_full > 0 {
+            self.full_told = true;
+            tell!(
+                "rdma_mux: {taken} of {places} places (max_connections) are taken, {} clients \
+                 were refused so far; while none is free, every new client is refused (told once)",
+                totals.refused_full
+            );
+        }
+    }
+
     /// The engine has completed a handshake
     fn arrived(&mut self, conn: ConnId, tag: u64) {
+        if !self.full_told {
+            self.tell_if_full();
+        }
         for &fd in &self.listeners {
             let Entry::Socket(Socket {
                 state:

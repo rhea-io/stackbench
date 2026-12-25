@@ -310,6 +310,28 @@ fn in_turn(server: SocketAddr) {
     client.close(&[first, second]);
 }
 
+/// `count` connections take every place of the server, and two more clients are
+/// refused for want of one
+fn full(server: SocketAddr, count: usize) {
+    let mut client = Client::new(server, count as u32, 4);
+    let ids = client.connect(server, count);
+    for _ in 0..2 {
+        let mut late = Client::new(server, 1, 4);
+        let id = late.context.connect(server, 0).expect("it has a place");
+        let limit = Instant::now() + STUCK;
+        let failure = loop {
+            let info = late.context.info(id).expect("it is open");
+            if let Some(failure) = info.failure {
+                break failure;
+            }
+            assert!(info.peer_slots == 0 && Instant::now() < limit, "{info:?}");
+            late.work();
+        };
+        assert_eq!(failure.cause, Cause::PeerFull, "{failure}");
+    }
+    client.close(&ids);
+}
+
 /// `count` connections at once get `bytes` each from a server with one send
 /// buffer more than places, for which they stand in line
 fn pool(server: SocketAddr, count: usize, bytes: usize) {
@@ -610,6 +632,7 @@ fn main() {
         ("half-close", []) => half_close(server),
         ("server-ends-first", []) => server_ends_first(server),
         ("reset", []) => reset(server),
+        ("full", &[count]) => full(server, count),
         ("in-turn", []) => in_turn(server),
         ("room", []) => room(server),
         ("pool", &[count, bytes]) => pool(server, count, bytes),
