@@ -282,6 +282,21 @@ fn reset(server: SocketAddr) {
     assert_eq!(client.read_to_end(id).1, Ended::Broken(Cause::Disconnected));
 }
 
+/// The server writes until it is refused, then once more, `bytes` (0 or 1)
+/// that are taken whole, and closes when epoll tells it of room
+fn room(server: SocketAddr) {
+    for bytes in [0, 1] {
+        let mut client = Client::new(server, 1, 4);
+        let id = client.connect(server, 1)[0];
+        client.write_all(id, &[b'o', bytes]);
+        std::thread::sleep(Duration::from_millis(500));
+        let (got, ended) = client.read_to_end(id);
+        assert_eq!(ended, Ended::End);
+        check("room", 0, &got, 0);
+        client.close(&[id]);
+    }
+}
+
 /// This side breaks `count` connections off, half of them with bytes under way
 fn abort(server: SocketAddr, count: usize) {
     let mut client = Client::new(server, count as u32, 16);
@@ -552,6 +567,7 @@ fn main() {
         ("half-close", []) => half_close(server),
         ("server-ends-first", []) => server_ends_first(server),
         ("reset", []) => reset(server),
+        ("room", []) => room(server),
         ("abort", &[count]) => abort(server, count),
         ("endless", &[count]) => endless(server, count),
         ("quit", &[count]) => quit(server, count),

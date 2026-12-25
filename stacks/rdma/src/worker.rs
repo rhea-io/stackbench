@@ -53,8 +53,9 @@ const FINISH_MARGIN: Duration = Duration::from_secs(10);
 struct Interest {
     events: u32,
     data: u64,
-    /// EPOLLOUT hasn't been reported since epoll_ctl: an edge-triggered caller
-    /// is owed it even if its writes were all taken
+    /// EPOLLOUT hasn't been reported since epoll_ctl or since a write was
+    /// refused: an edge-triggered caller is owed it, whatever is taken until
+    /// then
     out_owed: bool,
 }
 
@@ -466,12 +467,17 @@ impl Worker {
         let Ok(Socket { interest, .. }) = self.socket_at(fd) else {
             panic!("descriptor {fd} is a connection");
         };
-        let wanted = interest.is_some_and(|interest| interest.has(OUT));
-        // Edge-triggered, no event follows a write that was taken whole
-        let kept = interest.is_some_and(|i| i.has(OUT) && (!i.has(EDGE) || i.out_owed));
-        if if whole { kept } else { !wanted } {
+        let watch = match interest {
+            Some(interest) if interest.has(OUT) => {
+                interest.out_owed |= !whole;
+                // Edge-triggered, a write that was taken whole causes no event
+                (whole && (!interest.has(EDGE) || interest.out_owed)).then_some(true)
+            }
+            _ => (!whole).then_some(false),
+        };
+        if let Some(watch) = watch {
             self.context
-                .watch_writable(conn, whole)
+                .watch_writable(conn, watch)
                 .expect("it was written to just now");
         }
     }
