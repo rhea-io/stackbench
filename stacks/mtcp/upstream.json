@@ -21,9 +21,9 @@
     {
       "dir": "mtcp/libccp",
       "url": "https://github.com/ccp-project/libccp",
-      "rev": "68cce87ae82008371d101ff56df971d24ec6acdd",
+      "rev": "24ff89373eee83f601c2bf93f17f09c7830d7ab2",
       "fetch": "git",
-      "hash": "sha256-r8ilSAFPlC/mHacq+BvW81FeFqbHqUXNkhDZEJLEvms="
+      "hash": "sha256-GzcMUTZgxgnV5TIY7hnKx6AmEPqpgGqSXUW4BCPdOHE="
     }
   ]
 }
