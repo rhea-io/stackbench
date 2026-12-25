@@ -131,6 +131,14 @@ static size_t socket_buffers;
 #ifndef TX_SPARE_BLOCKS
 #define TX_SPARE_BLOCKS 64
 #endif
+/* The PBs one sync hands to iip from all send buffers together. RX is not
+ * polled meanwhile: 16 full connections took 2,430 PBs in one sync, over 1 ms,
+ * and the ring lasts 0.5 ms at 25 Gb/s. 128 take 0.06 ms, and iip's next run
+ * has as few to send. The rest waits for the next sync, which starts behind
+ * the connection that took the last PB: one may hold TX_LIMIT, two budgets,
+ * and would else keep every turn. No wait here sleeps: each one syncs until
+ * it returns. */
+#define SYNC_TX_BUDGET 128
 struct tx_block {
     struct tx_block *next;
     char data[TX_BLOCK_DATA];
@@ -163,7 +171,7 @@ struct slot {
     int ep, ready_prev, ready_next;
     bool queued;
     struct epoll_event interest;
-    int blocked_prev, blocked_next;
+    int blocked_prev, blocked_next; /* a ring, from the owner's blocked_head */
     bool blocked;
     bool has_tx_buffer, tx_full; /* a connection with a tx_buffer; no room there */
 };
@@ -248,19 +256,22 @@ static void unready(struct slot *s)
 static void unblock(struct slot *s)
 {
     if (!s->blocked) return;
-    if (s->blocked_prev >= 0) current->slots[s->blocked_prev].blocked_next = s->blocked_next;
-    else current->blocked_head = s->blocked_next;
-    if (s->blocked_next >= 0) current->slots[s->blocked_next].blocked_prev = s->blocked_prev;
+    current->slots[s->blocked_prev].blocked_next = s->blocked_next;
+    current->slots[s->blocked_next].blocked_prev = s->blocked_prev;
+    if (current->blocked_head == number(s))
+        current->blocked_head = s->blocked_next == number(s) ? -1 : s->blocked_next;
     s->blocked = false;
     s->blocked_prev = s->blocked_next = -1;
 }
 static void block_tx(struct slot *s)
 {
     if (s->blocked) return;
+    int fd = number(s), head = current->blocked_head;
     s->blocked = true;
-    s->blocked_next = current->blocked_head;
-    if (current->blocked_head >= 0) current->slots[current->blocked_head].blocked_prev = number(s);
-    current->blocked_head = number(s);
+    if (head < 0) current->blocked_head = head = s->blocked_prev = fd;
+    else s->blocked_prev = current->slots[head].blocked_prev;
+    s->blocked_next = head;
+    current->slots[s->blocked_prev].blocked_next = current->slots[head].blocked_prev = fd;
 }
 /* Whether more than n mbufs are free: rte_mempool_avail_count(pool) > n. That
  * adds the cache of each of RTE_MAX_LCORE lcores, a cache line apiece, to the
@@ -419,19 +430,21 @@ static void tx_send(struct slot *s, struct rte_mbuf *m, size_t n, bool last)
     s->tx_pending++;
     current->tx_pbs++;
 }
-/* Hands iip what admission lets it take of the socket's buffer, in full
- * segments, PSH on the one that empties it. Whether nothing is left. */
-static bool tx_drain(struct slot *s)
+/* Hands iip what admission and the sync's budget let it take of the blocked
+ * socket's buffer, in full segments, PSH on the one that empties it. Whether
+ * nothing is left. */
+static bool tx_drain(struct slot *s, unsigned *budget)
 {
     struct tx_buffer *b = tx_buffer(s);
     struct rte_mbuf *m;
     if (!b->used) return true;
     use_io(s);
-    for (size_t chunk = tx_chunk(s->conn); b->used && tx_admitted(s) &&
+    for (size_t chunk = tx_chunk(s->conn); b->used && *budget && tx_admitted(s) &&
          (m = iip_ops_pkt_alloc(current->engine.opaque));) {
         size_t n = b->used < chunk ? b->used : chunk;
         tx_take(b, rte_pktmbuf_mtod(m, char *), n);
         tx_send(s, m, n, !b->used);
+        if (!--*budget) current->blocked_head = s->blocked_next; /* the next sync's first */
     }
     return !b->used;
 }
@@ -670,17 +683,23 @@ int mux_sync(void)
         burst = iip_dpdk_poll(&current->engine, &next);
         received += burst;
     } while (burst >= ETH_RX_BATCH && received < SYNC_RX_BUDGET);
-    /* Only resource-blocked sockets, never the full slot array. */
-    for (int fd = current->blocked_head, next_fd; fd >= 0; fd = next_fd) {
+    /* Only resource-blocked sockets, never the full slot array: once around,
+     * also when the budget is spent, as those that close need none of it. */
+    int fd = current->blocked_head;
+    if (fd < 0) return 0;
+    unsigned budget = SYNC_TX_BUDGET;
+    bool more = true;
+    for (int last = current->slots[fd].blocked_prev, next_fd; more; fd = next_fd) {
         struct slot *s = &current->slots[fd];
         next_fd = s->blocked_next;
+        more = fd != last;
         if (s->kind == CLOSING && s->linger.l_onoff) {
             use_io(s);
             int rc = iip_tcp_abort(current->engine.workspace, s->conn, current->engine.opaque);
             if (rc >= 0) unblock(s); /* Native closed callback releases the slot. */
             else if (rc == IIP_TCP_ABORT_INVALID) s->error = EINVAL;
         } else {
-            if (s->has_tx_buffer && !tx_drain(s)) continue;
+            if (s->has_tx_buffer && !tx_drain(s, &budget)) continue;
             /* CLOSE_WAIT: the peer's FIN came while the buffer held data. */
             bool terminal = s->kind == CLOSING || s->shut || s->error ||
                 s->conn->state == __IIP_TCP_STATE_CLOSE_WAIT;

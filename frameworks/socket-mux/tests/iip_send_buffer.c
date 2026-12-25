@@ -31,13 +31,15 @@ struct peer {
     uint64_t taken;          /* bytes of the stream that arrived */
     uint64_t written;        /* bytes the application was told are taken */
     size_t room, unread;
-    bool reading, answers, owes;
+    bool reading, answers, owes, asks; /* asks: one byte, once it has all there is */
     unsigned fins, resets, pushes, after_end;
     uint32_t acked, window; /* what iip told: of our bytes, and its window's right edge */
 };
 static struct peer peers[PEERS];
 static bool simulated;
-static uint64_t selftest_clock(void) { return 0; }
+/* It stands still, but in the test of an application that only writes. */
+static uint64_t ticks, tick;
+static uint64_t selftest_clock(void) { return ticks += tick; }
 static uint8_t pattern(unsigned peer, uint64_t i) { return (uint8_t)(i * 7 + (i >> 8) * 13 + (i >> 16) * 29 + peer * 31); }
 
 static void selftest_flush(void *opaque) { iip_ops_l2_flush(opaque); }
@@ -123,7 +125,9 @@ static void answer(unsigned n, uint8_t flags)
     void *packets[] = {segment(n, flags, NULL, 0)};
     run_engine(packets, 1);
 }
-/* mux_sync() polls the simulated port: what the peers owe, and iip's own run. */
+/* mux_sync() polls the simulated port: what the peers owe, and iip's own run.
+ * What it hands to iip after that is tx_pbs less what they are here. */
+static unsigned polls, polled_pbs;
 static uint64_t selftest_poll(struct iip_dpdk_engine *engine, uint32_t *next_us)
 {
     if (!simulated) return (iip_dpdk_poll)(engine, next_us);
@@ -132,9 +136,13 @@ static uint64_t selftest_poll(struct iip_dpdk_engine *engine, uint32_t *next_us)
     for (unsigned n = 0; n < PEERS; ++n) {
         if (!peers[n].owes || !peers[n].answers) continue;
         peers[n].owes = false;
-        packets[count++] = segment(n, RTE_TCP_ACK_FLAG, NULL, 0);
+        bool ask = peers[n].asks && peers[n].taken == peers[n].written;
+        if (ask) peers[n].asks = false;
+        packets[count++] = segment(n, RTE_TCP_ACK_FLAG, (const uint8_t *)"x", ask);
     }
     run_engine(packets, count);
+    ++polls;
+    polled_pbs = current->tx_pbs;
     *next_us = 0;
     return 0;
 }
@@ -486,6 +494,151 @@ static void endings(void)
     stop();
 }
 
+/* The PBs the last sync drained: never more than its budget. */
+static unsigned drained(void)
+{
+    unsigned pbs = current->tx_pbs - polled_pbs;
+    assert(pbs <= SYNC_TX_BUDGET);
+    return pbs;
+}
+/* Connections that could hand iip more, were it not for the budget. */
+static unsigned drainable(unsigned count)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < count; ++i)
+        n += peers[i].slot->conn && tx_buffered(peers[i].slot) && tx_admitted(peers[i].slot);
+    return n;
+}
+/* `count` connections with `bytes` each, most of it in their send buffers,
+ * and all they gave iip ACKed: many budgets could go at once. */
+static void backlog(unsigned count, size_t bytes)
+{
+    for (unsigned n = 0; n < count; ++n) join(n, 4 * MIB, true);
+    for (unsigned n = 0; n < count; ++n)
+        while (peers[n].written < bytes) assert(put(n, 65536) == 65536);
+    for (unsigned i = 0; current->tx_pbs; ++i) {
+        assert(i < 1000);
+        for (unsigned n = 0; n < count; ++n) if (peers[n].owes) { peers[n].owes = false; answer(n, RTE_TCP_ACK_FLAG); }
+        run_engine(NULL, 0);
+    }
+    assert(drainable(count) == count);
+}
+/* No sync drains more than its budget, however many connections wait, and what
+ * it leaves goes with later ones though nothing arrives and nothing is ready:
+ * in a wait that ends by its timeout, in one without a timeout, in waits that
+ * return at once, and under an application that only writes. */
+static void budget(void)
+{
+    enum { TIMEOUT, FOREVER, READY, WRITES, LAST };
+    enum { COUNT = 16, BYTES = 4 * MIB };
+    static const char *const names[] = {"a wait with a timeout", "a wait without one", "waits with an event", "writes"};
+    for (unsigned way = 0; way < LAST; ++way) {
+        start(8 * MIB);
+        EPOLL_EVENT_TYPE event = {.events = EPOLLIN}, got;
+        int ep = mux_epoll_create1(0);
+        backlog(COUNT, BYTES);
+        for (unsigned n = 0; n < COUNT; ++n) {
+            peers[n].answers = way == FOREVER;
+            event.data.u32 = n;
+            assert(!mux_epoll_ctl(ep, EPOLL_CTL_ADD, peers[n].fd, &event));
+        }
+        assert(!mux_sync() && drained() == SYNC_TX_BUDGET && drainable(COUNT) > COUNT / 2);
+        unsigned before = current->tx_pbs, first = polls;
+        if (way == TIMEOUT) {
+            assert(!mux_epoll_wait(ep, &got, 1, 100));
+        } else if (way == FOREVER) {
+            /* The one event is a byte from a peer that has all of its data. */
+            peers[COUNT - 1].asks = true;
+            assert(mux_epoll_wait(ep, &got, 1, -1) == 1 && got.data.u32 == COUNT - 1);
+            assert(peers[COUNT - 1].taken == BYTES);
+        } else if (way == READY) {
+            void *packets[] = {segment(0, RTE_TCP_ACK_FLAG, (const uint8_t *)"x", 1)};
+            run_engine(packets, 1);
+            for (unsigned left = 1; left; left = drainable(COUNT)) {
+                assert(mux_epoll_wait(ep, &got, 1, -1) == 1 && !got.data.u32);
+                assert(drained() == SYNC_TX_BUDGET || !drainable(COUNT));
+            }
+        } else {
+            /* There is room, so that only the time since the last sync starts one. */
+            struct peer *p = &peers[0];
+            sync_gap = 10;
+            tick = 1;
+            assert(!mux_sync());
+            for (unsigned i = 0; drainable(COUNT); ++i) {
+                assert(i < 1000 && tx_room(p->slot) && put(0, 1) == 1);
+                drained();
+            }
+            tick = ticks = sync_gap = 0;
+        }
+        drained();
+        assert(!drainable(COUNT) && (way == FOREVER || current->tx_pbs - before > 4 * SYNC_TX_BUDGET));
+        printf("send buffer: %s drained %u connections, at most %u PBs in each of %u syncs\n", names[way],
+               COUNT, SYNC_TX_BUDGET, polls - first);
+        for (unsigned n = 0; n < COUNT; ++n) peers[n].answers = peers[n].owes = true;
+        for (unsigned n = 0; n < COUNT; ++n) { sync_until(NULL, &peers[n].taken, peers[n].written); drop(n); }
+        assert(!mux_close(ep));
+        stop();
+    }
+}
+/* While the budget is short, every connection that could hand iip something
+ * gets its turn within as many syncs as there are connections, also when the
+ * one whose turn comes next is reset, closed or aborted, and others join. */
+static void turns(void)
+{
+    enum { COUNT = 24, FIRST = 16, SYNCS = 400 };
+    start(8 * MIB);
+    backlog(FIRST, 8 * MIB);
+    unsigned waits[COUNT] = {0}, longest = 0, served[COUNT] = {0}, joined = FIRST, changes = 0, spent = 0;
+    uint64_t given[COUNT] = {0}; /* to iip; accepts and aborts sync as well */
+    bool closed[COUNT] = {false}, gone[COUNT] = {false};
+    for (unsigned i = 1; i <= SYNCS; ++i) {
+        assert(!mux_sync());
+        spent += drained() == SYNC_TX_BUDGET;
+        for (unsigned n = 0; n < joined; ++n) {
+            struct slot *s = peers[n].slot;
+            if (gone[n]) continue;
+            uint64_t now = peers[n].written - tx_buffer(s)->used;
+            bool moved = now > given[n];
+            given[n] = now;
+            served[n] += moved;
+            waits[n] = moved || !tx_buffered(s) || !tx_admitted(s) ? 0 : waits[n] + 1;
+            if (waits[n] > longest) longest = waits[n];
+            assert(waits[n] < joined);
+            /* The applications write on, so that nobody runs dry. */
+            if (!closed[n] && tx_room(s) > 65536) assert(put(n, 65536) == 65536);
+        }
+        if (i % 40 || joined == COUNT) continue;
+        /* Whoever is first in the next sync ends, and one more joins. */
+        unsigned n = 0;
+        while (n < joined && (gone[n] || number(peers[n].slot) != current->blocked_head)) ++n;
+        assert(n < joined);
+        switch (changes++ % 3) {
+        case 0: drop(n); gone[n] = true; break;
+        case 1:
+            answer(n, RTE_TCP_RST_FLAG | RTE_TCP_ACK_FLAG);
+            peers[n].answers = false;
+            assert(!mux_close(peers[n].fd) && peers[n].slot->kind == FREE);
+            gone[n] = true;
+            break;
+        case 2: if (!closed[n]) assert(!mux_close(peers[n].fd)); closed[n] = true; break;
+        }
+        join(joined, 4 * MIB, true);
+        while (tx_room(peers[joined].slot) > 65536) assert(put(joined, 65536) == 65536);
+        ++joined;
+    }
+    unsigned least = SYNCS;
+    for (unsigned n = 0; n < FIRST; ++n) if (!gone[n] && !closed[n] && served[n] < least) least = served[n];
+    printf("send buffer: turns: %u of %u syncs spent their budget, the longest wait was %u syncs, the least served went in %u\n",
+           spent, SYNCS, longest, least);
+    assert(spent > SYNCS / 2 && least > SYNCS / FIRST / 2);
+    for (unsigned n = 0; n < joined; ++n) {
+        if (gone[n]) continue;
+        if (closed[n]) ended(n);
+        else drop(n);
+    }
+    stop();
+}
+
 /* Random pieces, windows, sizes and endings: the peers check the order. */
 static void random_streams(unsigned steps)
 {
@@ -640,6 +793,8 @@ int main(int argc, char **argv)
     options();
     behind();
     endings();
+    budget();
+    turns();
     random_streams(SANITIZED ? 6000 : 20000);
     all_full(1, IIP_CONF_TCP_RX_BUF_BYTES);
     all_full(16, SANITIZED ? 4 * MIB : IIP_CONF_TCP_RX_BUF_BYTES);
