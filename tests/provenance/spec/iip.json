@@ -855,6 +855,21 @@
    "observation": "no runtime observation"
   },
   {
+   "setting": "send-buffer PBs drained per sync (SYNC_TX_BUDGET)",
+   "category": "H",
+   "category_note": "SPDK alone: only its connections have send buffers (IIP_SOCKET_BUFFERS)",
+   "our": {
+    "file": "frameworks/socket-mux/src/iip.c",
+    "regex": "^#define SYNC_TX_BUDGET (\\d+)$"
+   },
+   "stock": {
+    "none": "no shim in the vendored tree"
+   },
+   "differs": true,
+   "differs_note": "a shim budget",
+   "observation": "no runtime observation"
+  },
+  {
    "setting": "forced sync in recv/send after gap (SYNC_GAP_NS)",
    "category": "H",
    "our": {

@@ -1373,6 +1373,19 @@
    ],
    "text": "1977d3de: with 1024 RX descriptors the ring overflowed (rx_out_of_buffer, rx_nombuf 0); drain up to 300 frames, Linux's netdev_budget, as the ntcp shim's service()."
   },
+  "send-buffer PBs drained per sync (SYNC_TX_BUDGET)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "RX is not polled while a sync hands the send buffers to iip: 16 full connections took 2,430 PBs in one sync, over 1 ms, and the 1024-descriptor ring lasts 0.5 ms at 25 Gb/s. 128 PBs take 0.06 ms; the rest goes with the next syncs, which start behind the connection that took the last PB.",
+   "cites": [
+    {
+     "file": "frameworks/socket-mux/src/iip.c",
+     "regex": "^/\\* The PBs one sync hands to iip from all send buffers together\\. RX is not$"
+    }
+   ]
+  },
   "TX admission reserve (TX_CONTROL_PBS)": {
    "modes": [
     "native",
