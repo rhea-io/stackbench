@@ -8,6 +8,9 @@
 #include <seastar/core/thread.hh>
 #include <seastar/net/api.hh>
 #include <seastar/net/inet_address.hh>
+#ifdef SEASTAR_RX_DIAG
+#include <seastar/net/rx_diag.hh>
+#endif
 #include <algorithm>
 #include <climits>
 #include <cstdarg>
@@ -60,6 +63,11 @@ struct owner {
     std::vector<int> free_slots;
 #ifdef MUX_LATENCY_TRACE
     mux_trace_worker* trace = nullptr;
+#endif
+#ifdef SEASTAR_RX_DIAG
+    // What the thread does between two polls of the card's ring: the
+    // application's own code, its reads and writes, or the reactor.
+    ss::net::rx_diag& diag = ss::net::rx_diag::local();
 #endif
 };
 static const char owner_key = 0;
@@ -299,6 +307,11 @@ ssize_t vector_io(int fd, const iovec* iov, size_t count, int flags, bool write)
         total += iov[i].iov_len;
     }
     if (!total) return 0;
+#ifdef SEASTAR_RX_DIAG
+    using diag_scope = ss::net::rx_diag_scope;
+    auto& diag = h.worker->diag;
+    diag_scope diag_call(diag, write ? ss::net::rx_diag::write : ss::net::rx_diag::read);
+#endif
 #ifdef MUX_LATENCY_TRACE
     mux_trace_worker* tw = h.worker ? h.worker->trace : nullptr;
     uint64_t t_enter = (tw && (write || !(flags & MSG_PEEK))) ? mux_trace_rdtsc() : 0;
@@ -308,6 +321,9 @@ ssize_t vector_io(int fd, const iovec* iov, size_t count, int flags, bool write)
         if (!h.sink || h.write_shutdown) reject(EPIPE);
         if (h.writing) {
             // The put completes only in the reactor: run it once.
+#ifdef SEASTAR_RX_DIAG
+            diag_scope diag_yield(diag, ss::net::rx_diag::reactor);
+#endif
             ss::thread::yield();
             if (h.error) reject(h.error);
             if (h.writing) return fail(EAGAIN);
@@ -336,6 +352,9 @@ ssize_t vector_io(int fd, const iovec* iov, size_t count, int flags, bool write)
             sync_epoll(h);
         });
         if (h.error) reject(h.error);
+#ifdef SEASTAR_RX_DIAG
+        diag.wrote(total);
+#endif
 #ifdef MUX_LATENCY_TRACE
         if (tw && total > 0) mux_trace_on_send(tw, fd, static_cast<ssize_t>(total), t_enter);
 #endif
@@ -369,6 +388,9 @@ ssize_t vector_io(int fd, const iovec* iov, size_t count, int flags, bool write)
         receive_start(h);
     } while (done < total && h.received.size());
     sync_epoll(h, false);
+#ifdef SEASTAR_RX_DIAG
+    diag.did_read(done);
+#endif
 #ifdef MUX_LATENCY_TRACE
     if (tw && done > 0) mux_trace_on_recv(tw, fd, static_cast<ssize_t>(done), t_enter);
 #endif
@@ -422,6 +444,9 @@ int mux_thread_init(seastar_thread_initializer* init) try {
 int mux_seastar_worker_fini(void) try {
     auto p = owner_slot();
     if (!p) return 0;
+#ifdef SEASTAR_RX_DIAG
+    ss::net::rx_diag::report();
+#endif
     auto& w = *p;
     int error = 0;
     for (size_t fd = 0; fd < w.slots.size(); ++fd) {
@@ -440,7 +465,12 @@ int mux_seastar_worker_fini(void) try {
     return error ? fail(error) : 0;
 } API_CATCH
 int mux_fini(void) { return 0; }
-int mux_sync(void) try { current(); ss::thread::yield(); return 0; } API_CATCH
+int mux_sync(void) try {
+#ifdef SEASTAR_RX_DIAG
+    ss::net::rx_diag_scope diag(current().diag, ss::net::rx_diag::reactor, ss::net::rx_diag::app);
+#endif
+    current(); ss::thread::yield(); return 0;
+} API_CATCH
 int mux_getcpu_index(void) try { current(); return int(ss::this_shard_id()); } API_CATCH
 int mux_getcpu(void) try { current(); return sched_getcpu(); } API_CATCH
 int mux_setport_affinity(int, int) { return fail(EOPNOTSUPP); }
@@ -757,6 +787,9 @@ int mux_epoll_wait(int epfd, epoll_event* events, int maxevents, int timeout) tr
     // bare yield leaves the reactor polling only on task-quota preemption; request
     // one poll first, as check_for_io_immediately does.
     if (!timeout) ss::engine().force_poll();
+#ifdef SEASTAR_RX_DIAG
+    ss::net::rx_diag_scope diag(w.diag, ss::net::rx_diag::reactor, ss::net::rx_diag::app);
+#endif
     ss::thread::yield();
     for (;;) {
         int n = 0;
