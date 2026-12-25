@@ -1186,6 +1186,13 @@ static int _sock_check_zcopy(struct spdk_sock *sock) {
 }
 #endif
 
+#if defined(USE_NTCP)
+/* ntcp's adapter copies and sends all that one call offers and receives only
+ * between calls: 32 answers of 128 KiB (IOV_BATCH_SIZE) take longer than a
+ * receive ring of 1,024 frames lasts at 25 Gb/s (0.5 ms). */
+#define FLUSH_BYTES (256u << 10)
+#endif
+
 static int _sock_flush(struct spdk_sock *sock) {
     struct spdk_utcp_sock *psock = __utcp_sock(sock);
     struct msghdr msg = {};
@@ -1219,6 +1226,19 @@ static int _sock_flush(struct spdk_sock *sock) {
     if (iovcnt == 0) {
         return 0;
     }
+
+#ifdef FLUSH_BYTES
+    /* Up to the element that reaches FLUSH_BYTES; the rest stays queued for
+     * the next flush. */
+    size_t taken = 0;
+    for (i = 0; i < iovcnt; i++) {
+        taken += iovs[i].iov_len;
+        if (taken >= FLUSH_BYTES) {
+            iovcnt = i + 1;
+            break;
+        }
+    }
+#endif
 
 #ifdef SPDK_ZEROCOPY
     is_zcopy = flags & MSG_ZEROCOPY;
