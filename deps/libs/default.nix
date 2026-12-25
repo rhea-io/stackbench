@@ -28,11 +28,22 @@ let
   # { "sources": [ { dir, url, rev, fetch, hash, include?, exclude? } ] }: the tree
   # vendored at `dir` (relative to the component) came from `url` at `rev`;
   # `fetch` "git" checks out the rev (no submodules: a vendored submodule is a
-  # source of its own), "archive" unpacks the archive `url` names, which ends in
+  # source of its own; export-subst expanded, with commit ids of 12 digits,
+  # export-ignore kept), "archive" unpacks the archive `url` names, which ends in
   # its extension (export-subst expanded, export-ignore dropped); `hash` is that fetcher's; `include` and
   # `exclude` are globs over upstream paths: what the vendored tree keeps.
+  # An archive the server makes on demand is no "archive" if it expands %h: the
+  # digits git abbreviates to grow with the server's repository, and the hash breaks.
   fetchUpstream = source:
-    if source.fetch == "git" then pkgs.fetchgit { inherit (source) url rev hash; fetchSubmodules = false; }
+    if source.fetch == "git" then
+      pkgs.fetchgit {
+        inherit (source) url rev hash;
+        fetchSubmodules = false;
+        # The hook runs after the checkout, before .git is removed.
+        preFetch = ''
+          export NIX_PREFETCH_GIT_CHECKOUT_HOOK='git -C "$out" -c core.abbrev=12 archive HEAD | tar -x -C "$out"'
+        '';
+      }
     else if source.fetch == "archive" then pkgs.fetchzip { inherit (source) url hash; }
     else throw "upstream.json: ${source.url}: fetch is \"git\" or \"archive\", not \"${source.fetch}\"";
 in
