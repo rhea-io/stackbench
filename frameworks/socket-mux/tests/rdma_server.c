@@ -22,6 +22,9 @@
  *      that a send after an EPOLLOUT is never refused; closes after them
  *   o  edge only: sends until it is refused, then as many bytes more (0 or 1)
  *      as the next one says, and closes at the EPOLLOUT that has to follow
+ *   p  answers "p"; both sides end, or the peer breaks off, with the interest and
+ *      in the order the next byte stands for, and epoll has to say what it says
+ *      on Linux TCP
  *   w  answers "w" and expects the peer to break the connection off
  *   q  stops the server, which closes everything
  *
@@ -82,6 +85,7 @@ struct connection {
 static int port;
 /* EPOLLET or 0 */
 static uint32_t edge;
+static int listener;
 
 static unsigned char pattern(uint32_t number, uint32_t at)
 {
@@ -149,7 +153,7 @@ static void refusals(int ep)
     FAILS(mux_epoll_ctl(ep, EPOLL_CTL_DEL, s, NULL), ENOENT);
     FAILS(mux_epoll_ctl(ep, EPOLL_CTL_ADD, ep, &ev), EINVAL);
     FAILS(mux_epoll_ctl(s, EPOLL_CTL_ADD, s, &ev), EINVAL);
-    static const uint32_t refused[] = {EPOLLIN | EPOLLONESHOT, EPOLLIN | EPOLLEXCLUSIVE, EPOLLRDHUP};
+    static const uint32_t refused[] = {EPOLLIN | EPOLLONESHOT, EPOLLIN | EPOLLEXCLUSIVE};
     for (size_t i = 0; i < sizeof refused / sizeof refused[0]; ++i) {
         ev.events = refused[i];
         FAILS(mux_epoll_ctl(ep, EPOLL_CTL_ADD, s, &ev), EINVAL);
@@ -269,6 +273,85 @@ static void in_turn(int ep, const struct connection *c)
             exit(EXIT_FAILURE);
         }
     }
+}
+
+/* epoll comes to report `wanted` for the connection, and nothing beyond it on
+ * the way there: again and again by level, once by edge. 0: nothing at all. */
+static void expect(int ep, const struct connection *c, uint32_t wanted)
+{
+    struct epoll_event events[EVENTS];
+    unsigned times = !wanted ? 0 : edge ? 1 : 10;
+    time_t limit = time(NULL) + 20; /* less than the client's patience */
+    while (times) {
+        int n = mux_epoll_wait(ep, events, EVENTS, 100);
+        CHECK(n >= 0);
+        for (int i = 0; i < n; ++i) {
+            if (events[i].data.ptr != c) continue;
+            CHECK(!(events[i].events & ~wanted));
+            if (events[i].events == wanted && times) --times;
+        }
+        if (time(NULL) > limit) {
+            fprintf(stderr, "events %#x were not reported\n", wanted);
+            exit(EXIT_FAILURE);
+        }
+    }
+    for (int round = 0; round < 2 && (edge || !wanted); ++round) {
+        int n = mux_epoll_wait(ep, events, EVENTS, 50);
+        CHECK(n >= 0);
+        for (int i = 0; i < n; ++i) CHECK(events[i].data.ptr != c);
+    }
+}
+
+static void ctl(int ep, int op, const struct connection *c, uint32_t events)
+{
+    struct epoll_event ev = {.events = events | edge, .data.ptr = (void *)c};
+    CHECK(mux_epoll_ctl(ep, op, c->fd, &ev) == 0);
+}
+
+/* What epoll says of both ends, the bytes before the peer's still unread. The
+ * masks are those of the same calls on Linux TCP. */
+static void ends(int ep, const struct connection *c, unsigned how)
+{
+    static const uint32_t interests[] = {0, EPOLLRDHUP, EPOLLIN, EPOLLIN | EPOLLRDHUP};
+    uint32_t asked = interests[how % 4], all = asked | EPOLLHUP;
+    char data[8];
+    CHECK(how < 16);
+    ctl(ep, EPOLL_CTL_MOD, c, asked);
+    send_all(c->fd, "p", 1);
+    switch (how / 4) {
+    case 0: /* the peer ends first */
+        expect(ep, c, asked);
+        CHECK(mux_shutdown(c->fd, SHUT_WR) == 0);
+        break;
+    case 1: /* the server does */
+        CHECK(mux_shutdown(c->fd, SHUT_WR) == 0);
+        break;
+    case 2: /* both end while epoll doesn't have the connection */
+        ctl(ep, EPOLL_CTL_DEL, c, 0);
+        CHECK(mux_shutdown(c->fd, SHUT_WR) == 0);
+        expect(ep, c, 0);
+        ctl(ep, EPOLL_CTL_ADD, c, asked);
+        break;
+    case 3: /* the peer breaks off */
+        all |= EPOLLERR;
+        break;
+    }
+    expect(ep, c, all);
+    if (how / 4 != 3) {
+        CHECK(mux_read(c->fd, data, sizeof data) == 3);
+        CHECK(mux_read(c->fd, data, sizeof data) == 0);
+        if (!edge) expect(ep, c, all);
+        /* EPOLLHUP is for everybody who is registered, and nobody else */
+        ctl(ep, EPOLL_CTL_MOD, c, 0);
+        expect(ep, c, EPOLLHUP);
+    }
+    ctl(ep, EPOLL_CTL_DEL, c, 0);
+    expect(ep, c, 0);
+    ctl(ep, EPOLL_CTL_ADD, c, asked);
+    expect(ep, c, all);
+    /* The next client's arrival may have been reported meanwhile */
+    struct epoll_event ev = {.events = EPOLLIN | edge, .data.u64 = LISTENER};
+    CHECK(mux_epoll_ctl(ep, EPOLL_CTL_MOD, listener, &ev) == 0);
 }
 
 /* Send pattern bytes until all are sent or a send is refused. False if the
@@ -445,6 +528,11 @@ static bool serve(int ep, struct connection *c, uint32_t events, bool *stop)
         c->idle = true;
         return true;
     }
+    case 'p':
+        CHECK(n == 2);
+        ends(ep, c, (unsigned char)c->buffer[1]);
+        end(c);
+        return false;
     case 'w':
         if (first) send_all(c->fd, "w", 1);
         return true;
@@ -464,7 +552,7 @@ static void run(struct stack_worker *worker, void *arg)
     CHECK(ep >= 0);
     refusals(ep);
     unwatched_listener();
-    int l = listen_on(ep);
+    int l = listener = listen_on(ep);
     CHECK(stack_worker_listen_epoll(worker, l, ep) == 0);
     stack_worker_ready(worker);
     printf("listening\n");
