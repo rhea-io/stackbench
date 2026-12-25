@@ -1082,8 +1082,9 @@ kern.ipc.somaxconn={SOMAXCONN}
             | ({} if native.autocorking else dict(autocorking=False))
             # What an application's SO_RCVBUF and SO_SNDBUF are cut to, in place of the host's rmem_max and wmem_max.
             # The shim doubles both as Linux does; half of a receive buffer is window, all of a send buffer payload
-            # (owner.rs size_from_memory()), so that both hold server.buffers.
-            | ({} if server.buffers is None else dict(rmem_max=server.buffers, wmem_max=server.buffers // 2))
+            # (owner.rs size_from_memory()), so that both hold server.buffers. A diagnosis, not for results: 128 KiB of
+            # window here, whatever the application asks for.
+            | ({} if server.buffers is None else dict(rmem_max=128 << 10, wmem_max=server.buffers // 2))
             | (dict(devargs=NICS[server.driver]["devargs"], eal_args=list(NICS[server.driver]["eal_args"]))
                if server.driver is not None else {})
             | shim) + "\n")

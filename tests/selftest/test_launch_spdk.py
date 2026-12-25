@@ -66,7 +66,7 @@ class SpdkTest(test_launch.Host):
         config = json.loads((self.dir / "ntcp.json").read_text())
         self.assertEqual((config["mtu"], config["lcores"], config["cpus"]), (1500, "owners", [1]))
         # doubled, 64 MiB to receive, half of it window, and 32 MiB to send
-        self.assertEqual((config["rmem_max"], config["wmem_max"]), (33554432, 16777216))
+        self.assertEqual((config["rmem_max"], config["wmem_max"]), (131072, 16777216))
 
     def test_its_configuration(self):
         # a null device of 1 GiB, 128 KiB commands, 127 in flight on a queue pair
