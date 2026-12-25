@@ -118,6 +118,15 @@ let
           doCheck = true;
           checkPhase = "ctest --output-on-failure --no-tests=error --verbose";
         });
+      } // pkgs.lib.optionalAttrs (builtins.elem backend [ "caladan" "fstack" ]) {
+        # SIMULATED: utcp on doubles of socket-mux never leaves the NIC's queue
+        # alone for longer than it lasts (tests/receive_between.c); no NIC, no EAL:
+        # nix build .#benchmarks.spdk.{caladan,fstack}.tests.receive-between
+        tests.receive-between = finalAttrs.finalPackage.overrideAttrs (old: {
+          pname = "${old.pname}-receive-between";
+          doCheck = true;
+          checkPhase = "ctest --output-on-failure --no-tests=error --verbose --tests-regex '^receive-between$'";
+        });
       };
       NIX_ENFORCE_NO_NATIVE = 0;
       buildInputs = [ pkgs.openssl spdk evalsync.cpp socketMuxPkg ];
