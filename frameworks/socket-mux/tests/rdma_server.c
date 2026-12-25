@@ -240,19 +240,21 @@ static void send_all(int fd, const char *data, size_t n)
     }
 }
 
-/* Send what was read. False while some of it is left. */
-static bool flush(struct connection *c)
+/* Send what was read: 1 once all is sent, 0 while some is left. -1 if the
+ * connection has broken since the event: a write tells of that as a read does,
+ * once. The counts at the end say how many may break. */
+static int flush(struct connection *c)
 {
     while (c->from < c->to) {
         ssize_t rc = mux_write(c->fd, c->buffer + c->from, c->to - c->from);
         if (rc < 0) {
-            CHECK(errno == EAGAIN);
-            return false;
+            CHECK(errno == EAGAIN || errno == ECONNRESET);
+            return errno == EAGAIN ? 0 : -1;
         }
         c->from += (size_t)rc;
     }
     c->from = c->to = 0;
-    return true;
+    return 1;
 }
 
 /* With room for one event, neither a listener nobody accepts from nor a
@@ -431,14 +433,15 @@ static bool serve(int ep, struct connection *c, uint32_t events, bool *stop)
         end(c);
         return false;
     }
-    if (edge) {
-        if (!flush(c)) {
-            c->idle = true;
-            return true;
+    if (edge || events & EPOLLOUT) {
+        int sent = flush(c);
+        if (sent < 0) {
+            end(c);
+            return false;
         }
-    } else if (events & EPOLLOUT) {
-        if (flush(c)) interest(ep, c, EPOLLIN | EPOLLRDHUP);
-        return true;
+        if (edge && !sent) c->idle = true;
+        if (!edge && sent) interest(ep, c, EPOLLIN | EPOLLRDHUP);
+        if (!edge || !sent) return true;
     } else {
         CHECK(events & EPOLLIN);
     }
@@ -470,7 +473,10 @@ static bool serve(int ep, struct connection *c, uint32_t events, bool *stop)
     case 'e':
         c->from = first;
         c->to = (size_t)n;
-        if (!flush(c)) interest(ep, c, EPOLLOUT);
+        switch (flush(c)) {
+        case 0: interest(ep, c, EPOLLOUT); break;
+        case -1: end(c); return false;
+        }
         return true;
     case 'h':
         return true;
