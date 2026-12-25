@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench on 2026-12-21; see upstream.json.
  * Connection management functions
  *
  * Copyright 2000-2012 Willy Tarreau <w@1wt.eu>

@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench on 2026-12-21; see upstream.json.
  * include/haproxy/server.h
  * This file defines everything related to servers.
  *

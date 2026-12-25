@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench on 2026-11-03; see upstream.json.
  * FD polling functions for socket-mux engines.
  *
  * Derived from ev_epoll.c (Copyright 2000-2014 Willy Tarreau <w@1wt.eu>).

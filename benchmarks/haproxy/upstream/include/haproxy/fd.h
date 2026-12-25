@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench on 2026-12-21; see upstream.json.
  * include/haproxy/fd.h
  * File descriptors states - exported variables and functions
  *

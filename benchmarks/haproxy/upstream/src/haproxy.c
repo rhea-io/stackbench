@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench on 2026-12-21; see upstream.json.
  * HAProxy : High Availability-enabled HTTP/TCP proxy
  * Copyright 2000-2025 Willy Tarreau <willy@haproxy.org>.
  *

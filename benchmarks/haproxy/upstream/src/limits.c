@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench on 2026-12-21; see upstream.json.
  * Handlers for process resources limits.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later.

@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench on 2026-12-21; see upstream.json.
  * include/haproxy/proxy.h
  * This file defines function prototypes for proxy management.
  *

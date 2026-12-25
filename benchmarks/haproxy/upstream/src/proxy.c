@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench on 2026-12-21; see upstream.json.
  * Proxy variables and functions.
  *
  * Copyright 2000-2009 Willy Tarreau <w@1wt.eu>

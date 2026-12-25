@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench on 2026-12-21; see upstream.json.
  * include/haproxy/sock.h
  * This file contains declarations for native (BSD-compatible) sockets.
  *

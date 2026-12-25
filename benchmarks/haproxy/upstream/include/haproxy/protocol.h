@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench on 2026-12-21; see upstream.json.
  * include/haproxy/protocol.h
  * This file declares generic protocol management primitives.
  *

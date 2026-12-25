@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench on 2026-12-21; see upstream.json.
  * AF_INET/AF_INET6 socket management
  *
  * Copyright 2000-2020 Willy Tarreau <w@1wt.eu>

@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench on 2026-12-21; see upstream.json.
  * File descriptors management functions.
  *
  * Copyright 2000-2014 Willy Tarreau <w@1wt.eu>
