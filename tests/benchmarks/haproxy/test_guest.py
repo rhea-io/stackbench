@@ -750,7 +750,10 @@ class StatusFileTest(ContextTest):
         def owners():
             # the restarted owners answer the request once it is there
             wait_for(lambda: stack_native.requested_snapshot(ctx.native) == TOKEN)
-            path.write_text(json.dumps(ntcp_status(finished(), finished())))
+            # renamed over it whole, as ntcp's shim does: restart_snapshot() is polling the file
+            temporary = path.with_name(path.name + ".tmp")
+            temporary.write_text(json.dumps(ntcp_status(finished(), finished())))
+            os.replace(temporary, path)
 
         answering = threading.Thread(target=owners)
         answering.start()
