@@ -1,0 +1,53 @@
+Apache-2.0 section 4(b): each file the patches before this one change says so, on the blank comment
+line of its header, so no line number moves. Applied last.
+
+diff --git a/pkg/tcpip/link/fdbased/endpoint.go b/pkg/tcpip/link/fdbased/endpoint.go
+--- a/pkg/tcpip/link/fdbased/endpoint.go
++++ b/pkg/tcpip/link/fdbased/endpoint.go
+@@ -1,5 +1,5 @@
+ // Copyright 2018 The gVisor Authors.
+-//
++// Modified for StackBench; see upstream.json.
+ // Licensed under the Apache License, Version 2.0 (the "License");
+ // you may not use this file except in compliance with the License.
+ // You may obtain a copy of the License at
+diff --git a/pkg/tcpip/link/fdbased/mmap.go b/pkg/tcpip/link/fdbased/mmap.go
+--- a/pkg/tcpip/link/fdbased/mmap.go
++++ b/pkg/tcpip/link/fdbased/mmap.go
+@@ -1,5 +1,5 @@
+ // Copyright 2019 The gVisor Authors.
+-//
++// Modified for StackBench; see upstream.json.
+ // Licensed under the Apache License, Version 2.0 (the "License");
+ // you may not use this file except in compliance with the License.
+ // You may obtain a copy of the License at
+diff --git a/pkg/tcpip/link/fdbased/packet_dispatchers.go b/pkg/tcpip/link/fdbased/packet_dispatchers.go
+--- a/pkg/tcpip/link/fdbased/packet_dispatchers.go
++++ b/pkg/tcpip/link/fdbased/packet_dispatchers.go
+@@ -1,5 +1,5 @@
+ // Copyright 2018 The gVisor Authors.
+-//
++// Modified for StackBench; see upstream.json.
+ // Licensed under the Apache License, Version 2.0 (the "License");
+ // you may not use this file except in compliance with the License.
+ // You may obtain a copy of the License at
+diff --git a/pkg/tcpip/transport/tcp/segment.go b/pkg/tcpip/transport/tcp/segment.go
+--- a/pkg/tcpip/transport/tcp/segment.go
++++ b/pkg/tcpip/transport/tcp/segment.go
+@@ -1,5 +1,5 @@
+ // Copyright 2018 The gVisor Authors.
+-//
++// Modified for StackBench; see upstream.json.
+ // Licensed under the Apache License, Version 2.0 (the "License");
+ // you may not use this file except in compliance with the License.
+ // You may obtain a copy of the License at
+diff --git a/pkg/tcpip/transport/tcp/snd.go b/pkg/tcpip/transport/tcp/snd.go
+--- a/pkg/tcpip/transport/tcp/snd.go
++++ b/pkg/tcpip/transport/tcp/snd.go
+@@ -1,5 +1,5 @@
+ // Copyright 2018 The gVisor Authors.
+-//
++// Modified for StackBench; see upstream.json.
+ // Licensed under the Apache License, Version 2.0 (the "License");
+ // you may not use this file except in compliance with the License.
+ // You may obtain a copy of the License at

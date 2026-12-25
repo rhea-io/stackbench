@@ -1361,7 +1361,7 @@
       "origin": "upstream"
     },
     "pkg/tcpip/link/fdbased/endpoint.go": {
-      "sha256": "d1c1c68ad62ccd4717e04c047d294bf72df4ff1d49c4f2de9f6f5fbd669856f5",
+      "sha256": "02423835e45fe0ad95b57ad456e56a8e9ad70b04b48b04a80233c957758bfbb9",
       "origin": "patched",
       "upstream_sha256": "d311eeac8b0d693602795148d6a643e7fccd43f99ee0c9cb9e0ca6df53b47eac"
     },
@@ -1370,7 +1370,7 @@
       "origin": "upstream"
     },
     "pkg/tcpip/link/fdbased/mmap.go": {
-      "sha256": "1c1b914d1abf20dc63a7dcff5522e24e7f66b9482c2bd850dad25a51faf526c8",
+      "sha256": "7cad24aba5cb45886bbc13d99012cb72f9e71b6aad7df0c2f68eaaf39ad20d13",
       "origin": "patched",
       "upstream_sha256": "24f0f98ad6d082438d3d571b733745b806e40e3b75cfaafb1fea09209de03509"
     },
@@ -1383,7 +1383,7 @@
       "origin": "upstream"
     },
     "pkg/tcpip/link/fdbased/packet_dispatchers.go": {
-      "sha256": "0ef13bf313766896b58127c04a52be24a96e3e826b397e18dc5f4498da4b1892",
+      "sha256": "b8f729efc99e19fdf0e8d15730558e55df75692fbc9eac7782ba9ebb559d8cb1",
       "origin": "patched",
       "upstream_sha256": "583997959522ee6e387323388e79f9cc13e8338cad08da890589102af98a53c7"
     },
@@ -1844,7 +1844,7 @@
       "origin": "upstream"
     },
     "pkg/tcpip/transport/tcp/segment.go": {
-      "sha256": "caa68046877cfe19090a9bbca02cd94bcd7fb14affdcb42739459e462ec4b3f7",
+      "sha256": "173bb674b009ecf3505b189a762ea38923e08d5e02b06d0c8217bad8e603def8",
       "origin": "patched",
       "upstream_sha256": "190375aaea206b82291a76887e54cbb0263ed62432b0586567954867df9dccd1"
     },
@@ -1865,7 +1865,7 @@
       "origin": "upstream"
     },
     "pkg/tcpip/transport/tcp/snd.go": {
-      "sha256": "01a18201f6649b86db84235c8b4327ce21bc89cd08ae7040bd571a6de25ec7dc",
+      "sha256": "178c38ee03b8c9a5ab40856ba79df3c09cb94437210480e79fabcb5bedcef129",
       "origin": "patched",
       "upstream_sha256": "3538fcf06f3b7d6f726677942888de62a734288f676b631cea250d9128518638"
     },
@@ -1937,6 +1937,17 @@
         "https://github.com/google/gvisor/pull/18706"
       ],
       "description": "Bug fix, not merged upstream as of 2026-12-22: SetPipe() doesn't count a segment that RACK marked lost as in flight (RFC 8985 section 5.2), and the rest of a split segment keeps the mark. Before, the lost segments above the last SACK filled the congestion window, so after a burst loss the sender resent two segments per retransmission timeout (200 ms or more). The open pull requests make the same changes; 17868 also recomputes pipe in RACK's recover() and moves writeNext past the data already sent in resendSegment(), 18706 also copies acked. Not taken here: without the writeNext change the first segment resent in recovery after a timeout goes out twice."
+    },
+    {
+      "file": "patches/change-notices.patch",
+      "files": [
+        "pkg/tcpip/link/fdbased/endpoint.go",
+        "pkg/tcpip/link/fdbased/mmap.go",
+        "pkg/tcpip/link/fdbased/packet_dispatchers.go",
+        "pkg/tcpip/transport/tcp/segment.go",
+        "pkg/tcpip/transport/tcp/snd.go"
+      ],
+      "description": "Apache-2.0 section 4(b): each file changed by the other patches states it, on the blank comment line of its header. No code change."
     }
   ],
   "vendor": {
@@ -2478,12 +2489,12 @@
       "gvisor.dev/gvisor/pkg/tcpip/header/virtionet.go": "cc8220bbccc70764d2d0b043e6314abd0d0bfb976adb36a18806056c7316e973",
       "gvisor.dev/gvisor/pkg/tcpip/internal/tcp/tcp.go": "25efd81764be01c0254b607311056cf63bf18cb0665f4baa345768295dfae106",
       "gvisor.dev/gvisor/pkg/tcpip/link/channel/channel.go": "fc45bfb0bb219ed24696cc9b67f499a235dba3359f07706b1ded96d73f25d071",
-      "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/endpoint.go": "d1c1c68ad62ccd4717e04c047d294bf72df4ff1d49c4f2de9f6f5fbd669856f5",
+      "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/endpoint.go": "02423835e45fe0ad95b57ad456e56a8e9ad70b04b48b04a80233c957758bfbb9",
       "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/endpoint_unsafe.go": "a57c74d7808a72b5c076f929921e3987679c26859c5ae0162b63e0d3006dc041",
-      "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/mmap.go": "1c1b914d1abf20dc63a7dcff5522e24e7f66b9482c2bd850dad25a51faf526c8",
+      "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/mmap.go": "7cad24aba5cb45886bbc13d99012cb72f9e71b6aad7df0c2f68eaaf39ad20d13",
       "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/mmap_stub.go": "d398b134b5b84723fd1b33e1d2bf0881b30ada7bdaf466539c442def874430fd",
       "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/mmap_unsafe.go": "7aa617171fb476d9075033414deadde10fe7559f410772ccf6298a1dff1afaea",
-      "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/packet_dispatchers.go": "0ef13bf313766896b58127c04a52be24a96e3e826b397e18dc5f4498da4b1892",
+      "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/packet_dispatchers.go": "b8f729efc99e19fdf0e8d15730558e55df75692fbc9eac7782ba9ebb559d8cb1",
       "gvisor.dev/gvisor/pkg/tcpip/link/loopback/loopback.go": "bddd788d5d61591902a772ae4393f94d90d216b5affdd3599159b474cb5c9e93",
       "gvisor.dev/gvisor/pkg/tcpip/link/qdisc/fifo/fifo.go": "a0ef28a682cbb5ed34d7f9eec0c05562349efc272da428ef8ae47dfdda578fae",
       "gvisor.dev/gvisor/pkg/tcpip/link/qdisc/fifo/packet_buffer_circular_list.go": "943a03c43d57c94fdca609eab6c6925e0212b32b47d1d2937390019aa43b99a3",
@@ -2598,12 +2609,12 @@
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/sack.go": "6657232d172fe184164f982c88d6870bb1152d7c1e9c4a36998a9c4fde36b3a0",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/sack_recovery.go": "4f8380eb4728c433e141321a8fcd8612be8f7d80b003b6f66ea2c6a82c55496d",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/sack_scoreboard.go": "dbef16ab2ab455d203e9c100b6ba11e50d7eb4ddce6f8d6e04c96965acc2d198",
-      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment.go": "caa68046877cfe19090a9bbca02cd94bcd7fb14affdcb42739459e462ec4b3f7",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment.go": "173bb674b009ecf3505b189a762ea38923e08d5e02b06d0c8217bad8e603def8",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_heap.go": "660ded65b5e290981fac0077c56d668273fac5c71d31e34cd119ce0e3165cb96",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_queue.go": "d01d865f15e8fc388f1e7dcac5815fe4275774df9c1051ee1ad13f6f36a38c8f",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_state.go": "998a1c8d7092d21a22fc2bcf3220ecb3f1e585de9a6c519384833ddac498a3fb",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_unsafe.go": "f5809fc5357ae5d55da4de2a764191250fe980ade84787bf160bbd066c3f270a",
-      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/snd.go": "01a18201f6649b86db84235c8b4327ce21bc89cd08ae7040bd571a6de25ec7dc",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/snd.go": "178c38ee03b8c9a5ab40856ba79df3c09cb94437210480e79fabcb5bedcef129",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/tcp_endpoint_list.go": "eb345886988f0b2bdc614a3d69572b6f732c6ee787f8eca4fb5307cbe0c8f8cd",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/tcp_segment_list.go": "979fca46f3b79ddc62c73f95aca70d6c336d9365e80a34f43bd009edbd708fe7",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/tcp_segment_refs.go": "0f58f9003e611202a0506cfa5fc659cbf78a157b77d80d09f826237da3306348",
