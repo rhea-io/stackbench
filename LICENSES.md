@@ -5,12 +5,25 @@ are under that same license.** This holds for a whole tree, for a patch, and for
 another project, wherever it lies.
 
 Our own code is under the MIT license ([LICENSE](LICENSE)): `frameworks/`, `tests/`, `deps/`, `stacks/ntcp`, the
-engines, clients and native code we wrote under `benchmarks/`, and the Nix files. The tables below take precedence, and
-a file with its own `SPDX-License-Identifier` or license header is under what that line says.
+engines, clients and native code we wrote under `benchmarks/`, the Nix files, and the new files we added inside the
+embedded trees. A file that began as a copy of an upstream file isn't ours: it keeps that file's license. The tables
+below take precedence, and a file with its own `SPDX-License-Identifier` or license header is under what that line says.
+
+**Exception: don't edit `stacks/seastar/include/seastar/http/retry_strategy.hh` and
+`stacks/seastar/src/http/retry_strategy.cc`.** They are not open source but under the ScyllaDB Source Available License
+1.0 ([text](LICENSES/ScyllaDB-Source-Available-1.0.md)), which limits their use and makes every modified version the
+property of ScyllaDB. They are here byte for byte as Seastar ships them.
+
+**Have the licenses checked before you publish binaries:** this repository holds source only, and a built program can
+combine licenses that conflict: HAProxy or Knot DNS (GPL-2.0-or-later) with an Apache-2.0 stack (by the FSF's reading
+only under GPL-3.0), a GPL program with F-Stack's BSD-4-Clause files, any program with Seastar's two ScyllaDB files.
 
 StackBench has modified the embedded trees below, except where the last column says "none", from the date it gives until
 now. Each `upstream.json` records the original revision, `nix build .#tests.upstream.<component>` lists every file we
-changed against it, and the Git history holds the date of each change.
+changed or added against it, and the Git history holds the date of each change. Under Apache-2.0, GPL-2.0 and LGPL-2.1
+each changed file says so itself, except two that have no comment to say it in: `stacks/seastar/.gitignore` (one line
+dropped) and `benchmarks/haproxy/upstream/.gitattributes` (two lines dropped). Our changes to HAProxy, Knot DNS and
+Manticore Search were patches until 2026-12-21, when they went into the trees.
 
 ## Embedded codebases
 
@@ -39,7 +52,8 @@ changed against it, and the Git history holds the date of each change.
 
 ## Parts under another license than the tree around them
 
-Paths are relative to the tree. Permissive single files that carry their full license in their own header are left out.
+Paths are relative to the tree. Permissive single files that carry their full license in their own header are left out,
+and so are our own new files, which are MIT.
 
 | Tree | Part | License (SPDX) |
 |---|---|---|
@@ -55,15 +69,17 @@ Paths are relative to the tree. Permissive single files that carry their full li
 | | `freebsd/contrib/zstd/` | BSD-3-Clause OR GPL-2.0-only |
 | | `adapter/micro_thread/` | GPL-2.0-only |
 | | `app/nginx-1.28.0/`, `app/redis-6.2.6/` | BSD-2-Clause; BSD-3-Clause |
-| `stacks/gvisor` | `upstream/pkg/sync/`, `vendor/gvisor.dev/gvisor/pkg/sync/`: files that name "the LICENSE file" (from Go) | BSD-3-Clause, text in `vendor/golang.org/x/sys/LICENSE` |
+| `stacks/gvisor` | `upstream/pkg/sync/`, `vendor/gvisor.dev/gvisor/pkg/sync/`: files that name "the LICENSE file" (from Go) | BSD-3-Clause, text in `upstream/pkg/sync/LICENSE` |
 | | `vendor/golang.org/x/{sys,time}/`; `vendor/github.com/google/btree/` | BSD-3-Clause; Apache-2.0 |
-| | `bridge/lifecycle.go` (parts of gVisor's `runsc`) | Apache-2.0 |
+| | `bridge/`, `include/` (our C API) | MIT; what `bridge/lifecycle.go` quotes from gVisor's `runsc`: Apache-2.0, notice in the file |
 | `stacks/ix` | `dp/lwip/`, `inc/lwip/`, `dp/net/tcp*.c` (lwIP) | MIT AND BSD-3-Clause |
+| | `sockets/` (ours, modelled on TAS; seven files from IX) | MIT, with TAS's notice in `sockets/LICENSE` |
 | `stacks/mtcp` | `mtcp/tcp_rb_frag_queue.c`, `mtcp/tcp_sb_queue.c`, `mtcp/tcp_stream_queue.c` | BSD-3-Clause AND MIT-Click |
-| | `mtcp/libccp/` | no license in the imported revision; ISC upstream since December 2018 |
-| `stacks/mtcp`, `stacks/tas` | `deps/cmake/test/test-dpdk/main.c` (DPDK's `helloworld`, Copyright(c) 2010-2014 Intel Corporation) | BSD-3-Clause |
+| | `mtcp/libccp/` | ISC, text in `mtcp/libccp/LICENSE.md` |
+| `stacks/mtcp`, `stacks/tas` | `deps/cmake/` (our CMake utilities) | MIT |
+| | `deps/cmake/test/test-dpdk/main.c` (DPDK's `helloworld`), `deps/cmake/dpdk/patches/` (patch to DPDK) | BSD-3-Clause |
 | `stacks/seastar` | `include/seastar/http/mime_types.hh`, `src/http/mime_types.cc` | BSL-1.0, text in `LICENSES/BSL-1.0.txt` |
-| | `include/seastar/http/retry_strategy.hh`, `src/http/retry_strategy.cc` | tagged LicenseRef-ScyllaDB-Source-Available-1.0 |
+| | `include/seastar/http/retry_strategy.hh`, `src/http/retry_strategy.cc` | LicenseRef-ScyllaDB-Source-Available-1.0, text in `LICENSES/ScyllaDB-Source-Available-1.0.md`; see the exception above |
 | `stacks/vpp` | `extras/bpf/af_xdp.bpf.c` | GPL-2.0-only OR Apache-2.0 |
 | | `extras/deprecated/vom/test/vom_test.cpp` | EPL-1.0 |
 | | `test/patches/scapy-*/` | as Scapy: GPL-2.0 |
@@ -90,14 +106,32 @@ Paths are relative to the tree. Permissive single files that carry their full li
 |---|---|---|
 | `benchmarks/clickhouse/patches` | ClickHouse; in `base/poco`: POCO, Copyright (c) 2005-2006, Applied Informatics Software Engineering GmbH and Contributors | Apache-2.0; BSL-1.0, text in `LICENSES/BSL-1.0.txt` |
 | `benchmarks/{manticore,memcached,spdk}/patches`, `benchmarks/h2o/fuzz/gather-data.patch` | the tree they patch | as that tree |
-| `deps/libs/dpdk/patches`, `deps/libs/dpdk/trace` | DPDK | BSD-3-Clause |
+| `deps/libs/dpdk/patches` | DPDK | BSD-3-Clause |
 | `frameworks/libevent-mux/libevent-mux.patch` | libevent, Copyright (c) 2000-2007 Niels Provos, 2007-2012 Niels Provos and Nick Mathewson | BSD-3-Clause |
 | `frameworks/socket-mux/src/dumpcap.c`, `frameworks/socket-mux/src/pdump.c` | DPDK's `app/dumpcap`, `app/pdump` | BSD-3-Clause |
-| `benchmarks/spdk/src` | SPDK | BSD-3-Clause |
-| `tests/trace/kernel` | Linux | GPL-2.0-only; `include/uapi` WITH Linux-syscall-note |
+| `benchmarks/spdk/src/nvmf_main.c`, `benchmarks/spdk/src/nvmf_perf.c`, `benchmarks/spdk/src/userspace_tcp/{userspace_tcp.c,sock_internal.h,sock_kernel.h}` | SPDK | BSD-3-Clause |
+| `tests/trace/kernel` | Linux | GPL-2.0-only; files under include/uapi WITH Linux-syscall-note |
 | `tests/trace/ebpf/collector.bpf.c` | ours | GPL-2.0-only OR MIT |
 | `tests/provenance/upstream/linux-v6.12` | Linux | GPL-2.0-only, in part GPL-2.0-or-later |
 | `tests/provenance/upstream/*` | the project each directory names | as that tree above; ntcp: MIT |
+
+## Files we added to an embedded tree that keep its license
+
+`tests.upstream.<component>` counts them as added, but they began as copies of the tree's own files, are patches to it,
+or hold parts of its code.
+
+| Tree | Files | From |
+|---|---|---|
+| `stacks/gvisor/upstream` | `pkg/**`; `stackbench/patches/` | generated from gVisor's templates by `stackbench/regenerate.py`; patches to gVisor |
+| `stacks/iip` | `tests/rollback/` | patches to iip and iip-dpdk |
+| `stacks/ix` | `examples/`, without `CMakeLists.txt` | `apps/` |
+| | `ix.conf.client`, `ix.conf.server` | `ix.conf.sample` |
+| | `sockets/{log.c,log.h,mem.c,mempool.c,mempool.h,syscall.h,bsyscall.h}` | `libix/`, `dp/core/log.c`, `inc/ix/log.h` |
+| `stacks/mtcp` | `mtcp/`, without `mtcp/CMakeLists.txt`, `mtcp/mtcp_signal.h`, `mtcp/equal_flow_tp.c` and `mtcp/include/equal_flow_tp.h` | upstream's `mtcp/src/`, moved |
+| | `config/mtcp_ll.conf`, `config/mtcp_ss.conf` | `config/sample_mtcp.conf` |
+| `stacks/vpp` | `src/svm/timedwait.h`, `tests/svm_fifo_peek.c` | `src/svm/queue.c`; `src/plugins/unittest/svm_fifo_test.c` |
+| `benchmarks/h2o` | `lib/common/socket/evloop/socket_mux.c.h` | `lib/common/socket/evloop/epoll.c.h` |
+| `benchmarks/haproxy/upstream` | `src/ev_mux.c` | `src/ev_epoll.c` (GPL-2.0-or-later) |
 
 Full texts not named above: BSD-3-Clause in `stacks/fstack/dpdk/license/bsd-3-clause.txt`, GPL-2.0 in
 `stacks/fstack/dpdk/license/gpl-2.0.txt`.
