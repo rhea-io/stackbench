@@ -102,6 +102,19 @@ struct Socket {
     interest: Option<Interest>,
 }
 
+impl Socket {
+    /// A listener that epoll has to report
+    fn has_arrivals(&self) -> bool {
+        let State::Listening {
+            queue, reported, ..
+        } = &self.state
+        else {
+            return false;
+        };
+        !queue.is_empty() && !reported && self.interest.is_some_and(|i| i.has(IN))
+    }
+}
+
 #[derive(Debug)]
 enum Entry {
     Free,
@@ -118,6 +131,9 @@ pub struct Worker {
     /// Descriptors of the listeners
     listeners: Vec<usize>,
     listeners_made: u64,
+    /// Listeners left the last place of an epoll_wait to connections, and have
+    /// it the next time
+    left_place: bool,
     has_epoll: bool,
     events: Vec<Event>,
     context_failed: bool,
@@ -154,6 +170,7 @@ impl Worker {
             entries: Vec::new(),
             listeners: Vec::new(),
             listeners_made: 0,
+            left_place: false,
             has_epoll: false,
             events: Vec::new(),
             context_failed: false,
@@ -659,12 +676,15 @@ impl Worker {
         self.epoll_at(epoll)?;
         let mut events = std::mem::take(&mut self.events);
         let ready = loop {
-            let mut ready = self.listeners_ready(out);
-            let limit = if ready > 0 {
-                Some(Duration::ZERO)
-            } else {
-                timeout
-            };
+            let (mut ready, mut limit) = (0, timeout);
+            if self.has_arrivals() {
+                // Listeners nobody accepts from may fill `out` each time, and
+                // connections as well: the last place is each side's in turn
+                self.left_place = !self.left_place;
+                let places = out.len() - usize::from(self.left_place);
+                ready = self.listeners_ready(&mut out[..places]);
+                limit = Some(Duration::ZERO);
+            }
             // Without room it still does the engine's work
             if let Err(error) = self.context.wait(&mut events, out.len() - ready, limit) {
                 break Err(self.context_error(error));
@@ -686,20 +706,19 @@ impl Worker {
         ready
     }
 
+    fn has_arrivals(&self) -> bool {
+        let mut entries = self.listeners.iter().map(|&fd| &self.entries[fd]);
+        entries.any(|entry| matches!(entry, Entry::Socket(socket) if socket.has_arrivals()))
+    }
+
     fn listeners_ready(&mut self, out: &mut [libc::epoll_event]) -> usize {
         let mut ready = 0;
         for &fd in &self.listeners {
-            if let Entry::Socket(Socket {
-                state: State::Listening {
-                    queue, reported, ..
-                },
-                interest: Some(interest),
-                ..
-            }) = &mut self.entries[fd]
-                && !queue.is_empty()
-                && !*reported
-                && interest.has(IN)
+            if let Entry::Socket(socket) = &mut self.entries[fd]
+                && socket.has_arrivals()
                 && ready < out.len()
+                && let State::Listening { reported, .. } = &mut socket.state
+                && let Some(interest) = socket.interest
             {
                 *reported = interest.has(EDGE);
                 out[ready] = libc::epoll_event {

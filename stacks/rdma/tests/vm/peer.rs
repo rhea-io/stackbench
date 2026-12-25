@@ -297,6 +297,19 @@ fn room(server: SocketAddr) {
     }
 }
 
+/// One connection has bytes for a server that takes one event at a time, while
+/// another waits to be accepted: the server answers once both were reported
+fn in_turn(server: SocketAddr) {
+    let mut client = Client::new(server, 2, 4);
+    let first = client.connect(server, 1)[0];
+    client.write_all(first, b"n");
+    assert_eq!(client.first_answer(first), b"n");
+    let second = client.connect(server, 1)[0];
+    client.write_all(first, b"!");
+    assert_eq!(client.first_answer(first), b"!");
+    client.close(&[first, second]);
+}
+
 /// `count` connections at once get `bytes` each from a server with one send
 /// buffer more than places, for which they stand in line
 fn pool(server: SocketAddr, count: usize, bytes: usize) {
@@ -597,6 +610,7 @@ fn main() {
         ("half-close", []) => half_close(server),
         ("server-ends-first", []) => server_ends_first(server),
         ("reset", []) => reset(server),
+        ("in-turn", []) => in_turn(server),
         ("room", []) => room(server),
         ("pool", &[count, bytes]) => pool(server, count, bytes),
         ("abort", &[count]) => abort(server, count),
