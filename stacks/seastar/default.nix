@@ -8,7 +8,7 @@ let
     , privateAllocator ? false
     , latency_trace ? false
       # Record what kept a shard from polling its port, printed at the end (rx_diag.hh).
-    , rx_diag ? false
+    , rx_diag ? true
     }:
       assert pkgs.lib.assertMsg
         (!privateAllocator ||
