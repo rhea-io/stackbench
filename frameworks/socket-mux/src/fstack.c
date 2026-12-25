@@ -3,6 +3,7 @@
 #include "mux_trace.h"
 #include <pthread.h>
 #include <ff_api.h>
+#include <ff_config.h>
 #include <ff_epoll.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -104,6 +105,21 @@ int stack_exec_fstack_global_fini(void)
 }
 int mux_fini(void) { return result(stack_exec_fstack_global_fini()); }
 int mux_sync(void) { return ready() ? -1 : result(ff_run_once()); }
+/* A run receives at most MAX_PKT_BURST frames: run until one receives fewer, at
+ * most for a full ring of 1,024 (lib/ff_memory.h RX_QUEUE_SIZE). */
+int mux_receive(void)
+{
+    uint64_t traffic[16]; /* struct ff_traffic_args, not installed: 6 words, rx_packets first */
+    if (ready()) return -1;
+    ff_get_traffic(traffic);
+    for (int i = 0; i < 1024 / MAX_PKT_BURST; ++i) {
+        uint64_t before = traffic[0];
+        if (mux_sync()) return -1;
+        ff_get_traffic(traffic);
+        if (traffic[0] - before < MAX_PKT_BURST) break;
+    }
+    return 0;
+}
 int mux_getcpu_index(void) { return ready() ? -1 : 0; }
 int mux_getcpu(void) { return ready() ? -1 : sched_getcpu(); }
 int mux_setport_affinity(int cpu, int port) { (void)cpu; (void)port; return fail(ENOTSUP); }

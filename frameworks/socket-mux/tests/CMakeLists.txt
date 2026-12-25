@@ -109,6 +109,10 @@ if(BACKEND STREQUAL "fstack")
     add_test(NAME fstack_simulated_pipelined_send COMMAND fstack_events_simulated pipeline)
     set_tests_properties(fstack_simulated_pipelined_send PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "SIMULATED: pipelined send cases passed")
+    # SIMULATED receives between two waits, from a double of the NIC's queue.
+    add_test(NAME fstack_simulated_receive COMMAND fstack_events_simulated receive)
+    set_tests_properties(fstack_simulated_receive PROPERTIES TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "SIMULATED: receive between waits cases passed")
 endif()
 
 if(BACKEND STREQUAL "demikernel")

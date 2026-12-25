@@ -6,6 +6,7 @@
  * event's own direction and fflags carries so_error (FreeBSD errno values). */
 #define ff_init_single simulated_init_single
 #define ff_run_once simulated_run_once
+#define ff_get_traffic simulated_get_traffic
 #define ff_epoll_ctl simulated_epoll_ctl
 #define ff_kevent_do_each simulated_kevent_do_each
 #define ff_send simulated_send
@@ -35,18 +36,25 @@ enum { SNDBUF = 8 };
 static char so_snd[SNDBUF], wire[64];
 static size_t queued, sent;
 static int window_closed, run_error;
+/* The NIC's queue, of which a run receives at most MAX_PKT_BURST frames, and what
+ * arrives during a run. */
+static uint64_t waiting, received, arriving;
 
 int simulated_init_single(int argc, char *const argv[]) { (void)argc; (void)argv; return 0; }
 int simulated_run_once(void)
 {
     ++runs;
     if (run_error) return run_error;
+    uint64_t burst = waiting < MAX_PKT_BURST ? waiting : MAX_PKT_BURST;
+    waiting += arriving - burst; received += burst;
     if (window_closed) return 0;
     assert(sent + queued <= sizeof(wire));
     memcpy(wire + sent, so_snd, queued);
     sent += queued; queued = 0;
     return 0;
 }
+void simulated_get_traffic(void *buffer) /* struct ff_traffic_args, lib/ff_msg.h */
+{ memcpy(buffer, (uint64_t[6]){received}, 6 * sizeof(uint64_t)); }
 /* A nonblocking stream send takes what fits in so_snd, or fails with EAGAIN
  * when it is full (sosend_generic). */
 static ssize_t enqueue(int fd, const struct iovec *iov, int count)
@@ -242,10 +250,38 @@ static void check_pipelined_send(void)
     }
 }
 
+/* mux_receive() empties the queue, however full, in runs of MAX_PKT_BURST, and
+ * is no wait: the next wait reports the events. */
+static void check_receive(void)
+{
+    static const struct { uint64_t waiting; int runs; } fill[] = {
+        {0, 1}, {1, 1}, {MAX_PKT_BURST - 1, 1}, {MAX_PKT_BURST, 2}, {100, 4}, {1023, 32}, {1024, 32}};
+    for (size_t i = 0; i < sizeof(fill) / sizeof(fill[0]); ++i) {
+        waiting = fill[i].waiting; runs = waits = 0;
+        assert(mux_receive() == 0 && !waiting && runs == fill[i].runs && !waits);
+    }
+    /* Frames that come as fast as they are received don't hold the call. */
+    waiting = arriving = MAX_PKT_BURST; runs = 0;
+    assert(mux_receive() == 0 && runs == 1024 / MAX_PKT_BURST && waiting == MAX_PKT_BURST);
+    waiting = arriving = 0;
+    /* A run that fails ends it with the run's error, and a wrong thread never runs. */
+    waiting = 100; run_error = -ESHUTDOWN; runs = 0;
+    ERROR(mux_receive(), ESHUTDOWN);
+    assert(runs == 1 && waiting == 100);
+    run_error = 0; waiting = 0;
+    struct thread *own = simulated_curthread;
+    simulated_curthread = NULL; runs = 0;
+    ERROR(mux_receive(), EPERM);
+    assert(!runs);
+    simulated_curthread = own;
+}
+
 int main(int argc, char **argv)
 {
-    assert(argc == 1 || (argc == 2 && !strcmp(argv[1], "pipeline")));
-    if (argc == 2) puts("SIMULATED: F-Stack socket-mux pipelined sends on a bounded so_snd double "
+    assert(argc == 1 || (argc == 2 && (!strcmp(argv[1], "pipeline") || !strcmp(argv[1], "receive"))));
+    if (argc == 2 && argv[1][0] == 'r') puts("SIMULATED: F-Stack socket-mux receives between waits, from a queue double "
+                        "(adapter source with native hooks replaced; no EAL, no native stack)");
+    else if (argc == 2) puts("SIMULATED: F-Stack socket-mux pipelined sends on a bounded so_snd double "
                         "(adapter source with native hooks replaced; no EAL, no native stack)");
     else puts("SIMULATED: F-Stack socket-mux readiness conversion fed with crafted kevents "
               "(adapter source with native hooks replaced; no EAL, no native wait)");
@@ -259,6 +295,11 @@ int main(int argc, char **argv)
     assert(mux_init(&init) == 0);
     struct fstack_thread_initializer worker = {.index = 0};
     assert(mux_thread_init(&worker) == 0);
+    if (argc == 2 && argv[1][0] == 'r') {
+        check_receive();
+        puts("SIMULATED: receive between waits cases passed");
+        return 0;
+    }
     if (argc == 2) {
         check_pipelined_send();
         puts("SIMULATED: pipelined send cases passed");

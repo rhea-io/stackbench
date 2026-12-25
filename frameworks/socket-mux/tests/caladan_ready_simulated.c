@@ -705,6 +705,47 @@ static void backlog(void)
     puts("  a wait takes in what the NIC's queue holds, 32 frames per yield");
 }
 #ifndef TEST_LIBEVENT_MUX
+/* A worker that writes and reads for long receives in between, without a wait. */
+static void between(void)
+{
+    struct listener l = listener();
+    poller_t p = poller();
+    tcpconn_t *c[N];
+    int fd[N];
+    for (int i = 0; i < N; i++) add(p, fd[i] = connected(l, &c[i]), IN);
+    CHECK(!wait_for(p, &g, MAXFD, 0));
+    on_yield = ring_receive;
+    /* A full queue twice, received by two calls: the next wait has every event
+     * once and every byte is there. */
+    for (int round = 0; round < 2; round++) {
+        for (int i = 0; i < RING; i++) ring_put(c[i % N]);
+        yields = 0;
+        CHECK(!mux_receive() && ring_head == ring_tail && yields == RING / RX_BATCH);
+    }
+    CHECK(wait_for(p, &g, MAXFD, 0) == N);
+    for (int i = 0; i < N; i++) CHECK(events_of(fd[i]) == IN);
+    /* A socket still unread when more arrives stays ready, one read meanwhile isn't. */
+    CHECK(read_all(fd[0]) == 2 * RING / N);
+    ring_put(c[1]);
+    CHECK(!mux_receive());
+    CHECK(wait_for(p, &g, MAXFD, 0) == N - 1 && !events_of(fd[0]) && events_of(fd[1]) == IN);
+    CHECK(read_all(fd[1]) == 2 * RING / N + 1);
+    for (int i = 2; i < N; i++) CHECK(read_all(fd[i]) == 2 * RING / N);
+    /* Nothing waits: one yield. Frames that keep coming don't hold the call. */
+    yields = 0;
+    CHECK(!mux_receive() && yields == 1);
+    refill = c[5];
+    for (int i = 0; i < RX_BATCH; i++) ring_put(c[5]);
+    yields = 0;
+    CHECK(!mux_receive() && yields == RING / RX_BATCH);
+    refill = NULL;
+    /* A socket closed between the receive and the wait leaves no event behind. */
+    CHECK(!mux_receive() && ring_head == ring_tail);
+    CHECK(!x_close(fd[5]));
+    CHECK(!wait_for(p, &g, MAXFD, 0) && nothing_listed(p));
+    on_yield = NULL;
+    puts("  a receive between two waits takes in the same and loses no event");
+}
 static void fairness(void)
 {
     struct listener l = listener();
@@ -904,7 +945,7 @@ int main(int argc, char **argv)
     printf("SIMULATED: ready list of Caladan's %s adapter on doubles of the runtime\n", ADAPTER);
     void (*cases[])(void) = {levels, ends, pollers, changes, transfers, windows, backlog,
 #ifndef TEST_LIBEVENT_MUX
-        fairness,
+        between, fairness,
 #endif
         idle_cost};
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
