@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  *------------------------------------------------------------------
  * svm_queue.c - unidirectional shared-memory queues
  *

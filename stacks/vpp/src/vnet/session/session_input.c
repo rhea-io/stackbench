@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * Copyright(c) 2023 Cisco Systems, Inc.
- */
+ * Modified for StackBench; see upstream.json. */
 
 #include <vnet/session/session.h>
 #include <vnet/session/application.h>

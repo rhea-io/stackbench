@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * Copyright (c) 2016-2019 Cisco and/or its affiliates.
  * Copyright (c) 2019 Arm Limited
  * Copyright (c) 2010-2017 Intel Corporation and/or its affiliates.

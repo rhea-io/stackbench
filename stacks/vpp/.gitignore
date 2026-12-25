@@ -164,5 +164,5 @@ compile_commands.json
 # log file archives
 /archives
 
-# Keep vendored native build definitions visible despite the parent ignore.
+# Modified for StackBench: keep vendored native build definitions visible despite the parent ignore.
 !build/
