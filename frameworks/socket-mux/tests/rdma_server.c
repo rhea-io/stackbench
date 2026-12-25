@@ -15,6 +15,9 @@
  *   h  reads to the peer's end, answers with the number of bytes, closes
  *   d  sends "bye", shuts down, reads to the peer's end
  *   l  closes with SO_LINGER {1, 0}
+ *   n  level only: answers "n", takes one event at a time and handles none until
+ *      the listener and then this connection were reported again and again,
+ *      and answers "!"
  *   b  edge only: sends as many pattern bytes as the next 4 say, and expects
  *      that a send after an EPOLLOUT is never refused; closes after them
  *   o  edge only: sends until it is refused, then as many bytes more (0 or 1)
@@ -34,6 +37,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define CHECK(cond)                                                            \
     do {                                                                       \
@@ -224,6 +228,26 @@ static bool flush(struct connection *c)
     return true;
 }
 
+/* With room for one event, neither a listener nobody accepts from nor a
+ * connection nobody reads from keeps the other from being reported. */
+static void in_turn(int ep, const struct connection *c)
+{
+    unsigned listener = 0, connection = 0;
+    time_t limit = time(NULL) + 20; /* less than the client's patience */
+    while (listener < 10 || connection < 10) {
+        struct epoll_event event;
+        int n = mux_epoll_wait(ep, &event, 1, 100);
+        CHECK(n == 0 || n == 1);
+        if (n && event.data.u64 == LISTENER) ++listener;
+        if (n && event.data.ptr == c && listener) ++connection;
+        if (time(NULL) > limit) {
+            fprintf(stderr, "listener reported %u times, then the connection %u times\n",
+                    listener, connection);
+            exit(EXIT_FAILURE);
+        }
+    }
+}
+
 /* Send pattern bytes until all are sent or a send is refused. False if the
  * first one was. */
 static bool fill(struct connection *c)
@@ -365,6 +389,14 @@ static bool serve(int ep, struct connection *c, uint32_t events, bool *stop)
         end(c);
         return false;
     }
+    case 'n':
+        if (first) {
+            CHECK(!edge);
+            send_all(c->fd, "n", 1);
+            in_turn(ep, c);
+            send_all(c->fd, "!", 1);
+        }
+        return true;
     case 'b':
         CHECK(edge && n == 1 + sizeof c->bytes);
         memcpy(&c->bytes, c->buffer + 1, sizeof c->bytes);
