@@ -64,6 +64,13 @@ int mux_listen_postprocess(int sockfd);
 int mux_listen_epoll_postprocess(int listenfd, int epollfd, BACKEND_THREAD_INITIALIZER* initializer);
 int mux_epoll_timeout(int timeout);
 int mux_sync(void);
+#if defined(USE_CALADAN)
+/* Receives the frames that wait in the NIC's queue, at most a full one (1,024).
+ * With DirectPath no read or write call receives: a caller that is long at them
+ * between two waits calls this in between. Calls nothing of the application's;
+ * the next wait reports what arrived. 0 or -1. */
+int mux_receive(void);
+#endif
 
 /* Caladan errors follow the logical worker, not libc's kthread-local errno.
  * Read after a failed mux operation, before another mux operation fails. */

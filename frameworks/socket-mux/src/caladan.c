@@ -426,6 +426,12 @@ int mux_sync(void)
     thread_yield();
     return 0;
 }
+int mux_receive(void)
+{
+    if (worker()) return -1;
+    receive(context());
+    return 0;
+}
 int mux_getcpu_index(void) { return worker() ? -1 : (int)context()->index; }
 int mux_getcpu(void)
 {
