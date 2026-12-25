@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-3-Clause
+/* Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
  * Real SPDK/EAL startup, with only the second pinned launch fault-injected.
  * No sockets, packet engine, huge pages, or NIC are used.
  */

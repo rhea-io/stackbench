@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-3-Clause */
+/* Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT */
 #include "worker_execution.h"
 #include "spdk/event.h"
 #include "spdk/thread.h"

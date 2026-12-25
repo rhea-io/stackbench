@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-3-Clause */
+/* Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT */
 #ifndef SPDK_NATIVE_REACTOR_H
 #define SPDK_NATIVE_REACTOR_H
 

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-3-Clause */
+/* Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT */
 #include "spdk/worker.h"
 
 const struct spdk_worker_ops *g_spdk_worker_ops;

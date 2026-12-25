@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-3-Clause */
+/* Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT */
 #include "spdk/env.h"
 #include "spdk/event.h"
 #include "spdk/native_reactor.h"
