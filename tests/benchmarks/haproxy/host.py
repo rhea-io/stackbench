@@ -353,7 +353,7 @@ def sha256(path):
 def pinned_source(default_nix, upstream_json):
     """(version, commit, upstream hash) of the HAProxy release pinned by
     benchmarks/haproxy/default.nix (its version) and upstream.json (the source of
-    upstream/, whose archive stock builds; its SRI hash as is)."""
+    upstream/, which stock builds; its SRI hash as is)."""
     version = re.search(r'^\s*version = "([^"]+)";', Path(default_nix).read_text(), re.M)
     sources = json.loads(Path(upstream_json).read_text()).get("sources", [])
     sources = [source for source in sources if source.get("dir") == "upstream"]

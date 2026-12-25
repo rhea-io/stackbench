@@ -2,7 +2,7 @@
 # helpers; bin/haproxy-test-python, evalsync's interpreter, which runs the
 # upstream, the clients and the evalsync managers; bin/haproxy-test-gdb, the
 # debugger of the bounded diagnostic captures; the release facts of the pinned
-# source, benchmarks/haproxy/upstream.json's archive, and each variant's known
+# source, benchmarks/haproxy/upstream.json's, and each variant's known
 # deviations, for the build-identity checks; the measurement's upstream,
 # upstream.json: h2o-linux of the run's build type
 # with its build record and the h2o plugin's document set, generated here by its

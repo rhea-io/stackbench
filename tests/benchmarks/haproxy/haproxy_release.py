@@ -8,7 +8,7 @@ Writes OUTPUT (JSON): the release VERSION, HAPROXY_VERSION and HAPROXY_DATE as
 the Makefile derives them with IGNOREGIT=1 (the binary embeds both), the
 abbreviated commit SUBVERS names, and upstream_hash, the SRI sha256 hash of the
 tree's NAR serialisation, as upstream.json's hash pins it. Run by default.nix on
-.#benchmarks.haproxy.source, the release archive as libs.fetchUpstream unpacks it.
+.#benchmarks.haproxy.source, the release as libs.fetchUpstream fetches it.
 """
 import base64
 import hashlib
