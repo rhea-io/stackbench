@@ -15,6 +15,7 @@
 //! switches EPOLLOUT on when it refuses a write.
 
 use crate::config::Config;
+use crate::tell::tell;
 use std::collections::VecDeque;
 use std::io::{IoSlice, IoSliceMut};
 use std::net::{SocketAddr, SocketAddrV4};
@@ -130,7 +131,7 @@ fn v4(address: SocketAddr) -> SocketAddrV4 {
 /// which is a TCP reset's counterpart, is told on stderr as well.
 fn errno_of(conn: ConnId, failure: &Failure) -> i32 {
     if failure.cause != Cause::Disconnected {
-        eprintln!("rdma_mux: connection {}: {}", conn.index(), failure.detail);
+        tell!("rdma_mux: connection {}: {}", conn.index(), failure.detail);
     }
     match failure.cause {
         Cause::Disconnected => libc::ECONNRESET,
@@ -209,7 +210,7 @@ impl Worker {
     fn context_error(&mut self, error: ContextError) -> i32 {
         if !self.context_failed {
             self.context_failed = true;
-            eprintln!("rdma_mux: every connection is lost: {}", error.0);
+            tell!("rdma_mux: every connection is lost: {}", error.0);
         }
         libc::ENETDOWN
     }
@@ -268,15 +269,16 @@ impl Worker {
         // on Linux; Linux's 0 leaves room for one
         let asked = u32::try_from(backlog).map_or(0, |backlog| backlog.max(1));
         let listener = Listener::bind(SocketAddr::V4(address), asked).map_err(|error| {
-            eprintln!(
+            tell!(
                 "rdma_mux: cannot listen on {address}: {}: {}",
-                error.call, error.error
+                error.call,
+                error.error
             );
             error.error.raw_os_error().unwrap_or(libc::EIO)
         })?;
         let local = v4(listener.local_addr());
         match listener.backlog() {
-            Some(got) if asked > got => eprintln!(
+            Some(got) if asked > got => tell!(
                 "rdma_mux: {local}: backlog {got}, not {asked} (net.rdma_ucm.max_backlog); \
                  a client beyond it connects only after 4 s"
             ),
@@ -586,7 +588,7 @@ impl Worker {
         // The engine reports to one place. A second instance would need its
         // events kept apart
         if std::mem::replace(&mut self.has_epoll, true) {
-            eprintln!("rdma_mux: a worker has one epoll instance, a second is not supported");
+            tell!("rdma_mux: a worker has one epoll instance, a second is not supported");
             return Err(libc::EMFILE);
         }
         Ok(self.insert(Entry::Epoll))
@@ -614,7 +616,7 @@ impl Worker {
                 // the peer's end only together with the bytes before it, so
                 // EPOLLRDHUP needs EPOLLIN.
                 if events & !INTERESTS != 0 || events & (RDHUP | IN) == RDHUP {
-                    eprintln!("rdma_mux: epoll events {events:#x} are not supported");
+                    tell!("rdma_mux: epoll events {events:#x} are not supported");
                     return Err(libc::EINVAL);
                 }
                 Some(Interest {
@@ -782,7 +784,7 @@ impl Worker {
         let mut done = Ok(());
         while self.context.totals().closing > 0 {
             if Instant::now() > limit {
-                eprintln!(
+                tell!(
                     "rdma_mux: gave up on {} closes",
                     self.context.totals().closing
                 );
@@ -799,7 +801,7 @@ impl Worker {
         }
         let totals = self.context.totals();
         let counters = totals.counters;
-        eprintln!(
+        tell!(
             "rdma_mux: {} accepted, {} broken, {} refused for want of a place, {} for their hello, \
              {} handshakes failed; {} closes cut off; bytes: {} received, {} sent, {} never sent, \
              {} unconfirmed, {} not read; messages: {} received, {} sent; {} of {} writes refused",
@@ -824,7 +826,7 @@ impl Worker {
             ("close that was cut off", &totals.last_cut),
         ] {
             if let Some(why) = last {
-                eprintln!("rdma_mux: the last {what}: {why}");
+                tell!("rdma_mux: the last {what}: {why}");
             }
         }
         done

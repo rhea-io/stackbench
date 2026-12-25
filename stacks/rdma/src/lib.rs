@@ -8,6 +8,7 @@
 //! none unwinds across the C ABI.
 
 mod config;
+mod tell;
 mod worker;
 
 use config::Config;
@@ -19,6 +20,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::ptr::null_mut;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
+use tell::tell;
 use worker::{Result, Worker};
 
 struct Global {
@@ -87,7 +89,7 @@ pub unsafe extern "C" fn rdma_mux_init(path: *const c_char) -> c_int {
     let text = match std::fs::read_to_string(&*path) {
         Ok(text) => text,
         Err(error) => {
-            eprintln!("rdma_mux: {path}: {error}");
+            tell!("rdma_mux: {path}: {error}");
             return -error.raw_os_error().unwrap_or(libc::EINVAL);
         }
     };
@@ -99,7 +101,7 @@ pub unsafe extern "C" fn rdma_mux_init(path: *const c_char) -> c_int {
             })
         }
         Err(why) => {
-            eprintln!("rdma_mux: {path}: {why}");
+            tell!("rdma_mux: {path}: {why}");
             return -libc::EINVAL;
         }
     }
@@ -133,9 +135,9 @@ pub extern "C" fn rdma_mux_thread_init() -> c_int {
             0
         }
         Err(error) => {
-            eprintln!("rdma_mux: {error}");
+            tell!("rdma_mux: {error}");
             if let xylem_rdma::OpenError::Limit { .. } = error {
-                eprintln!("rdma_mux: these come from {}", global.config.sizes());
+                tell!("rdma_mux: these come from {}", global.config.sizes());
             }
             match error {
                 xylem_rdma::OpenError::Setting { .. } => -libc::EINVAL,
@@ -583,4 +585,44 @@ pub unsafe extern "C" fn rdma_mux_epoll_wait(
 #[unsafe(no_mangle)]
 pub extern "C" fn rdma_mux_sync() -> c_int {
     act(Worker::drive)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    const CHILD: &str = "RDMA_MUX_TEST_CHILD";
+    /// The child's status, which no failure and no empty selection has
+    const WENT_ON: i32 = 42;
+
+    /// A call that tells of its failure, in a process of its own
+    #[test]
+    fn a_stderr_that_cannot_be_written_ends_nothing() {
+        if std::env::var_os(CHILD).is_some() {
+            // SAFETY: no handler. The Rust runtime ignores it, C programs don't
+            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+            // SAFETY: a C string
+            let done = unsafe { rdma_mux_init(c"/nonexistent/rdma-mux.json".as_ptr()) };
+            assert_eq!(done, -libc::ENOENT);
+            std::process::exit(WENT_ON);
+        }
+        let full = std::fs::File::options().write(true).open("/dev/full");
+        let (reader, closed) = std::io::pipe().unwrap();
+        drop(reader);
+        for (what, stderr) in [
+            ("full", Stdio::from(full.unwrap())),
+            ("closed", closed.into()),
+        ] {
+            let name = "tests::a_stderr_that_cannot_be_written_ends_nothing";
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .stdout(Stdio::null())
+                .stderr(stderr)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(WENT_ON), "{what}: {status}");
+        }
+    }
 }
