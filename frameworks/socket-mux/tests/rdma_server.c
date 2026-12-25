@@ -15,6 +15,8 @@
  *   h  reads to the peer's end, answers with the number of bytes, closes
  *   d  sends "bye", shuts down, reads to the peer's end
  *   l  closes with SO_LINGER {1, 0}
+ *   b  edge only: sends as many pattern bytes as the next 4 say, and expects
+ *      that a send after an EPOLLOUT is never refused; closes after them
  *   o  edge only: sends until it is refused, then as many bytes more (0 or 1)
  *      as the next one says, and closes at the EPOLLOUT that has to follow
  *   w  answers "w" and expects the peer to break the connection off
@@ -65,8 +67,8 @@ struct connection {
     /* Read and not yet sent */
     char buffer[16384];
     size_t from, to;
-    /* Pattern bytes sent */
-    uint32_t sent;
+    /* Pattern bytes sent, and all there are to send */
+    uint32_t sent, bytes;
     /* Edge-triggered: nothing to do until the next event */
     bool idle;
     /* Edge-triggered: it broke, which is reported once */
@@ -222,17 +224,24 @@ static bool flush(struct connection *c)
     return true;
 }
 
-/* Send pattern bytes until a send is refused. */
-static void fill(struct connection *c)
+/* Send pattern bytes until all are sent or a send is refused. False if the
+ * first one was. */
+static bool fill(struct connection *c)
 {
-    char data[4096];
-    ssize_t rc;
-    do {
-        for (uint32_t i = 0; i < sizeof data; ++i) data[i] = (char)pattern(0, c->sent + i);
-        rc = mux_write(c->fd, data, sizeof data);
-        if (rc > 0) c->sent += (uint32_t)rc;
-    } while (rc > 0);
-    CHECK(rc < 0 && errno == EAGAIN);
+    uint32_t before = c->sent;
+    while (c->sent < c->bytes) {
+        char data[4096];
+        uint32_t n = c->bytes - c->sent;
+        if (n > sizeof data) n = sizeof data;
+        for (uint32_t i = 0; i < n; ++i) data[i] = (char)pattern(0, c->sent + i);
+        ssize_t rc = mux_write(c->fd, data, n);
+        if (rc < 0) {
+            CHECK(errno == EAGAIN);
+            break;
+        }
+        c->sent += (uint32_t)rc;
+    }
+    return c->sent > before;
 }
 
 /* The connection is broken: each way to learn of it, once. */
@@ -269,6 +278,14 @@ static bool serve(int ep, struct connection *c, uint32_t events, bool *stop)
         int n = mux_epoll_wait(ep, again, EVENTS, 0);
         for (int i = 0; i < n; ++i)
             CHECK(again[i].data.ptr != c || (again[i].events & (EPOLLERR | EPOLLHUP)) == EPOLLHUP);
+        end(c);
+        return false;
+    }
+    if (edge && c->mode == 'b') {
+        CHECK(events & EPOLLOUT);
+        CHECK(fill(c));
+        c->idle = true;
+        if (c->sent < c->bytes) return true;
         end(c);
         return false;
     }
@@ -348,9 +365,17 @@ static bool serve(int ep, struct connection *c, uint32_t events, bool *stop)
         end(c);
         return false;
     }
+    case 'b':
+        CHECK(edge && n == 1 + sizeof c->bytes);
+        memcpy(&c->bytes, c->buffer + 1, sizeof c->bytes);
+        fill(c);
+        c->idle = true;
+        CHECK(c->sent < c->bytes);
+        return true;
     case 'o': {
         CHECK(edge && n == 2);
         size_t more = (size_t)c->buffer[1];
+        c->bytes = UINT32_MAX;
         fill(c);
         /* Each refused one does a round of the engine's work */
         char next = (char)pattern(0, c->sent);
