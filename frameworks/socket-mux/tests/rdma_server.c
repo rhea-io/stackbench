@@ -168,6 +168,29 @@ static void refusals(int ep)
     FAILS(mux_close(s), EBADF);
 }
 
+static void set_epoll_watches(const char *most)
+{
+    FILE *f = fopen("/proc/sys/fs/epoll/max_user_watches", "w");
+    CHECK(f && fputs(most, f) >= 0 && fclose(f) == 0);
+}
+
+/* The kernel lets the backend watch no more descriptors: that listener fails,
+ * alone, and can be tried again. */
+static void unwatched_listener(void)
+{
+    char most[32];
+    FILE *f = fopen("/proc/sys/fs/epoll/max_user_watches", "r");
+    CHECK(f && fgets(most, sizeof most, f) && fclose(f) == 0);
+    int s = mux_socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = address(ADDRESS, port + 1000);
+    CHECK(s >= 0 && mux_bind(s, (struct sockaddr *)&a, sizeof a) == 0);
+    set_epoll_watches("0");
+    FAILS(mux_listen(s, 1), EIO);
+    set_epoll_watches(most);
+    CHECK(mux_listen(s, 1) == 0);
+    CHECK(mux_close(s) == 0);
+}
+
 static int listen_on(int ep)
 {
     int l = mux_socket(AF_INET, SOCK_STREAM, 0), one = 1;
@@ -436,6 +459,7 @@ static void run(struct stack_worker *worker, void *arg)
     int ep = mux_epoll_create(1);
     CHECK(ep >= 0);
     refusals(ep);
+    unwatched_listener();
     int l = listen_on(ep);
     CHECK(stack_worker_listen_epoll(worker, l, ep) == 0);
     stack_worker_ready(worker);
