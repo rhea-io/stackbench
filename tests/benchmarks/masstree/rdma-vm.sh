@@ -1,3 +1,4 @@
+# Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
 # mtd over the rdma backend, run as root in the VM by stacks/rdma/tests/vm/run.sh, whose directory holds ./mtd,
 # ./peer, ./python3, masstree_client.py and the files of rdma_exchange.py.
 #

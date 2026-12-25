@@ -1,3 +1,4 @@
+# Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
 """RDMA in a cell: the engine lives in the application (stacks/rdma), over the port's verbs device. The port keeps its
 kernel driver and its address, by which the engine finds the device and rdma_cm the way to the peer. Nothing stays
 behind: the kernel frees a process's queues and memory with it.

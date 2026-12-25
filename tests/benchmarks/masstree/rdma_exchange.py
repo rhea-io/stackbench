@@ -1,3 +1,4 @@
+# Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
 """rdma_exchange.py OUT: what a connection sends to mtd and the exact bytes it gets back, for the cases of
 rdma-vm.sh, encoded by the live tests' client.
 
