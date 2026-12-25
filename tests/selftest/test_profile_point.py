@@ -349,6 +349,7 @@ elif args[0] == "stat":
         time.sleep(0.1)
         stop()
     signal.signal(signal.SIGINT, stop)
+    Path({log!r}).joinpath("stat-handles-sigint").touch()
     while True:
         time.sleep(0.05)
 elif args[0] == "report" and "--header-only" in args:
@@ -474,9 +475,24 @@ class WindowProfileTest(unittest.TestCase):
         perf.chmod(0o755)
         # with the misses, perf stat starts at STAT_STARTED (its intervals end before the misses' samples)
         clock = (lambda: STAT_STARTED) if counters else time.time
-        return profiling.WindowProfile(self.system, [16], cpus, None if choose else 0, self.tmp / "out/profile/w",
-                                       self.tmp / "work", "mtd", self.binary, "profile/w", perf=str(perf),
-                                       clock=clock, sleep=lambda s: None, choose=choose, counters=counters)
+        profile = profiling.WindowProfile(self.system, [16], cpus, None if choose else 0, self.tmp / "out/profile/w",
+                                          self.tmp / "work", "mtd", self.binary, "profile/w", perf=str(perf),
+                                          clock=clock, sleep=lambda s: None, choose=choose, counters=counters)
+        handles = self.tmp / "argv/stat-handles-sigint"
+        handles.unlink(missing_ok=True)
+        stop = profile.stop
+
+        def stop_after_the_window():
+            # a window outlasts perf's start: no SIGINT before the fake perf stat handles it or ended by itself,
+            # which takes its interpreter longer than any fixed sleep on a busy host
+            if "stat" in profile.procs and "stat" not in profile.ends:
+                end = time.monotonic() + 30
+                while profile.procs["stat"][0].poll() is None and not handles.exists():
+                    self.assertLess(time.monotonic(), end, "the fake perf stat did not start")
+                    time.sleep(0.01)
+            stop()
+        profile.stop = stop_after_the_window
+        return profile
 
     def test_a_bounded_record_inside_the_load_loop_then_its_self_samples(self):
         profile = self.profile().start()
