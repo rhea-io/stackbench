@@ -72,6 +72,7 @@
 #include <seastar/net/dpdk.hh>
 #include <seastar/net/toeplitz.hh>
 #include <seastar/net/native-stack.hh>
+#include <seastar/net/rx_diag.hh>
 #include "core/vla.hh"
 
 #if RTE_VERSION <= RTE_VERSION_NUM(2,0,0,16)
@@ -1377,6 +1378,10 @@ private:
         _stats.tx.good.update_frags_stats(nr_frags, bytes);
 
         _tx_burst_idx += sent;
+#ifdef SEASTAR_RX_DIAG
+        // With the segments that the stack built since the last mark.
+        _diag.mark(rx_diag::tx);
+#endif
 
         if (_tx_burst_idx == _tx_burst.size()) {
             _tx_burst_idx = 0;
@@ -1523,6 +1528,9 @@ private:
     std::unique_ptr<void, free_deleter> _rx_xmem;
     tx_buf_factory _tx_buf_factory;
     std::optional<reactor::poller> _rx_poller;
+#ifdef SEASTAR_RX_DIAG
+    rx_diag& _diag = rx_diag::local();
+#endif
     std::optional<internal::poller> _tx_gc_poller;
     std::vector<rte_mbuf*> _tx_burst;
     uint16_t _tx_burst_idx = 0;
@@ -1927,7 +1935,14 @@ void dpdk_device::init_port_fini()
 
     _stats_collector.set_callback([&] {
         rte_eth_stats rte_stats = {};
+#ifdef SEASTAR_RX_DIAG
+        rx_diag_scope diag(rx_diag::local(), rx_diag::stats);
+        uint64_t diag_begin = __rdtsc();
+#endif
         int rc = rte_eth_stats_get(_port_idx, &rte_stats);
+#ifdef SEASTAR_RX_DIAG
+        rx_diag::local().read_stats(diag_begin, rte_stats.imissed);
+#endif
 
         if (rc) {
             printf("Failed to get port statistics: %s\n", strerror(rc));
@@ -2218,6 +2233,9 @@ dpdk_qp<HugetlbfsMemBackend>::dpdk_qp(dpdk_device* dev, uint16_t qid, std::strin
 
 template <bool HugetlbfsMemBackend>
 void dpdk_qp<HugetlbfsMemBackend>::rx_start() {
+#ifdef SEASTAR_RX_DIAG
+    _diag.attach(_dev->port_idx(), _qid);
+#endif
     _rx_poller = reactor::poller::simple([&] { return poll_rx_once(); });
 }
 
@@ -2465,6 +2483,10 @@ bool dpdk_qp<HugetlbfsMemBackend>::poll_rx_once()
 {
     struct rte_mbuf *buf[packet_read_size];
 
+#ifdef SEASTAR_RX_DIAG
+    static_assert(packet_read_size == rx_diag::burst_size);
+    _diag.poll_begin();
+#endif
     /* read a port */
     uint16_t rx_count = rte_eth_rx_burst(_dev->port_idx(), _qid,
                                          buf, packet_read_size);
@@ -2473,6 +2495,9 @@ bool dpdk_qp<HugetlbfsMemBackend>::poll_rx_once()
     if (likely(rx_count > 0)) {
         process_packets(buf, rx_count);
     }
+#ifdef SEASTAR_RX_DIAG
+    _diag.poll_end(rx_count);
+#endif
 
     return rx_count;
 }

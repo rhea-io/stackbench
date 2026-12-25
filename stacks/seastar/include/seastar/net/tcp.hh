@@ -39,6 +39,7 @@
 #include <seastar/net/ip.hh>
 #include <seastar/net/const.hh>
 #include <seastar/net/packet-util.hh>
+#include <seastar/net/rx_diag.hh>
 #include <seastar/util/assert.hh>
 
 namespace seastar {
@@ -480,6 +481,9 @@ private:
         void clear_delayed_ack() noexcept;
         packet get_transmit_packet();
         void retransmit_one(size_t index = 0, uint32_t offset = 0) {
+#ifdef SEASTAR_RX_DIAG
+            rx_diag::local().resent();
+#endif
             bool data_retransmit = true;
             output_one(data_retransmit, index, offset);
         }
@@ -2017,6 +2021,10 @@ bool tcp<InetTraits>::tcb::merge_out_of_order() {
 
 template <typename InetTraits>
 void tcp<InetTraits>::tcb::insert_out_of_order(tcp_seq seg, packet p) {
+#ifdef SEASTAR_RX_DIAG
+    rx_diag_scope diag(rx_diag::local(), rx_diag::merge);
+    rx_diag::local().beyond_gap(_foreign_port, uint32_t(seg - _rcv.next), p.len());
+#endif
     _rcv.out_of_order.merge(seg, std::move(p));
 }
 
@@ -2080,6 +2088,9 @@ void tcp<InetTraits>::tcb::retransmit() {
 
     // If there are unacked data, retransmit the earliest segment
     auto& unacked_seg = _snd.data.front();
+#ifdef SEASTAR_RX_DIAG
+    rx_diag::local().timed_out();
+#endif
 
     // According to RFC5681
     // Update ssthresh only for the first retransmit
@@ -2119,6 +2130,9 @@ void tcp<InetTraits>::tcb::retransmit() {
 template <typename InetTraits>
 void tcp<InetTraits>::tcb::fast_retransmit() {
     if (!_snd.data.empty()) {
+#ifdef SEASTAR_RX_DIAG
+        rx_diag::local().fast_retransmit();
+#endif
         auto& unacked_seg = _snd.data.front();
         unacked_seg.nr_transmits++;
         retransmit_one();

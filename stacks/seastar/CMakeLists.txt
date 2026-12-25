@@ -289,6 +289,10 @@ option (Seastar_DPDK
   "Enable DPDK support."
   OFF)
 
+option (Seastar_RX_DIAG
+  "Record in memory when each shard polled its DPDK port and what kept it from it, and print that at the end (needs `Seastar_DPDK`)."
+  OFF)
+
 option (Seastar_EXCLUDE_APPS_FROM_ALL
   "When enabled alongside Seastar_APPS, do not build applications by default."
   OFF)
@@ -683,6 +687,7 @@ add_library (seastar
   include/seastar/net/packet.hh
   include/seastar/net/posix-stack.hh
   include/seastar/net/proxy.hh
+  include/seastar/net/rx_diag.hh
   include/seastar/net/socket_defs.hh
   include/seastar/net/stack.hh
   include/seastar/net/tcp-stack.hh
@@ -1173,6 +1178,11 @@ if (Seastar_DPDK)
   endif ()
   target_compile_definitions (seastar
     PUBLIC SEASTAR_HAVE_DPDK)
+  if (Seastar_RX_DIAG)
+    target_sources (seastar PRIVATE src/net/rx_diag.cc)
+    target_compile_definitions (seastar
+      PUBLIC SEASTAR_RX_DIAG)
+  endif ()
 endif ()
 
 if (Seastar_HWLOC)

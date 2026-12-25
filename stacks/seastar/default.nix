@@ -7,6 +7,8 @@ let
     , sanitizer ? ""
     , privateAllocator ? false
     , latency_trace ? false
+      # Record what kept a shard from polling its port, printed at the end (rx_diag.hh).
+    , rx_diag ? false
     }:
       assert pkgs.lib.assertMsg
         (!privateAllocator ||
@@ -56,7 +58,8 @@ let
           "-DSeastar_INSTALL=ON"
           "-DSeastar_PRIVATE_ALLOCATOR=${if privateAllocator then "ON" else "OFF"}"
           "-DSeastar_SANITIZE=${if sanitizer == "" then "OFF" else "ON"}"
-        ] ++ pkgs.lib.optional profiling
+        ] ++ pkgs.lib.optional rx_diag "-DSeastar_RX_DIAG=ON"
+        ++ pkgs.lib.optional profiling
           "-DSeastar_CXX_FLAGS=-fno-omit-frame-pointer;-fno-optimize-sibling-calls";
         # Native DPDK and Seastar's allocator follow upstream benchmark settings.
         NIX_ENFORCE_NO_NATIVE = 0;
