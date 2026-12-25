@@ -17,7 +17,7 @@ crate-type = ["staticlib", "rlib"]
 
 # The flake input "xylem-rdma" pins the same rev; default.nix compares them.
 [dependencies]
-xylem-rdma = { git = "https://github.com/minhuw/xylem", rev = "dd865f1acbed5f3ec73465554b3aa242a5f51365", features = ["verbs"] }
+xylem-rdma = { git = "https://github.com/minhuw/xylem", rev = "6c6b31a7b82a772109c3d8eb81a41e34834bbc7b", features = ["verbs"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

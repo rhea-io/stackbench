@@ -33,7 +33,7 @@
 
     # The RDMA engine of stacks/rdma, xylem's crate xylem-rdma, whose Cargo.toml there pins the same rev.
     xylem-rdma = {
-      url = "github:minhuw/xylem/dd865f1acbed5f3ec73465554b3aa242a5f51365";
+      url = "github:minhuw/xylem/6c6b31a7b82a772109c3d8eb81a41e34834bbc7b";
       flake = false;
     };
   };

@@ -139,7 +139,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "xylem-rdma"
 version = "0.1.0"
-source = "git+https://github.com/minhuw/xylem?rev=dd865f1acbed5f3ec73465554b3aa242a5f51365#dd865f1acbed5f3ec73465554b3aa242a5f51365"
+source = "git+https://github.com/minhuw/xylem?rev=6c6b31a7b82a772109c3d8eb81a41e34834bbc7b#6c6b31a7b82a772109c3d8eb81a41e34834bbc7b"
 dependencies = [
  "cc",
  "libc",

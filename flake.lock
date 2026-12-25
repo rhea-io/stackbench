@@ -302,17 +302,17 @@
     "xylem-rdma": {
       "flake": false,
       "locked": {
-        "lastModified": 1798068518,
-        "narHash": "sha256-MyCtKHajzaRScbGkUtOTdPEFD4hJnWiOdtOZujNs1NQ=",
+        "lastModified": 1798226665,
+        "narHash": "sha256-lGBCjuRP4SQPu1MAGcdthXrYia97ipD53Eiyj5+kmFE=",
         "owner": "minhuw",
         "repo": "xylem",
-        "rev": "dd865f1acbed5f3ec73465554b3aa242a5f51365",
+        "rev": "6c6b31a7b82a772109c3d8eb81a41e34834bbc7b",
         "type": "github"
       },
       "original": {
         "owner": "minhuw",
         "repo": "xylem",
-        "rev": "dd865f1acbed5f3ec73465554b3aa242a5f51365",
+        "rev": "6c6b31a7b82a772109c3d8eb81a41e34834bbc7b",
         "type": "github"
       }
     }

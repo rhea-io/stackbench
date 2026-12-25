@@ -16,8 +16,10 @@
  * at rdma_mux_thread_init, max_connections * (slots + 3) of max_message bytes
  * to receive into among them, and fails if the device or RLIMIT_MEMLOCK allows
  * less. A closed connection counts among max_connections until its close is
- * complete. While all are taken, new clients are refused: stderr says so once,
- * as the last one is taken for the first time. Every failure of the
+ * complete. The queue pair of one whose peer didn't confirm everything stays
+ * 4 s longer, so the device can have more of them than max_connections
+ * meanwhile. While all places are taken, new clients are refused: stderr says
+ * so once, as the last one is taken for the first time. Every failure of the
  * initialization is described on stderr.
  *
  * Execution. There is no thread but the caller's. One thread, the worker,
