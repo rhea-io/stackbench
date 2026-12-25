@@ -297,6 +297,10 @@ static void broken(struct connection *c)
     int error = 0;
     socklen_t length = sizeof error;
     if (c->mode == 'w') {
+        /* A call that is refused doesn't take the error */
+        length = (socklen_t)-1;
+        FAILS(mux_getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &error, &length), EINVAL);
+        length = sizeof error;
         CHECK(mux_getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0);
         CHECK(error == ECONNRESET);
         CHECK(mux_socket_process_error(c->fd) == 0);
