@@ -24,13 +24,14 @@ async def test_async_manager_lifecycle():
     """Test async manager start and cleanup."""
     manager = ExperimentManager("test-lifecycle", num_workers=1, verbose=False)
     
-    # Start the manager
-    await manager.start()
-    assert manager._state_task is not None
-    assert not manager._state_task.done()
-    
-    # Cleanup
-    await manager.cleanup()
+    try:
+        # Start the manager
+        await manager.start()
+        assert manager._state_task is not None
+        assert not manager._state_task.done()
+    finally:
+        # Cleanup
+        await manager.cleanup()
     assert not manager.running
 
 
