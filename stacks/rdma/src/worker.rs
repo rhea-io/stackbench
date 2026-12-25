@@ -306,10 +306,11 @@ impl Worker {
         }
         self.listeners_made += 1;
         let tag = LISTENER + self.listeners_made;
-        let id = self
-            .context
-            .attach(listener, tag)
-            .map_err(|error| self.context_error(error))?;
+        let id = self.context.attach(listener, tag).map_err(|error| {
+            // A ContextError by its type, but the context goes on without it
+            tell!("rdma_mux: cannot listen on {local}: {}", error.0);
+            libc::EIO
+        })?;
         self.socket_at(fd)?.state = State::Listening {
             id,
             tag,
