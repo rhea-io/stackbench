@@ -45,11 +45,11 @@ class ExperimentManager:
                 f"[evalsync-manager] command channel: {self.command_socket_path}"
             )
 
+        self.state_cond = threading.Condition()
         self.running = True
+        # Last: the thread uses the fields above from its first message on.
         self._thread = threading.Thread(target=self.state_tracking_thread, daemon=True)
         self._thread.start()
-
-        self.state_cond = threading.Condition()
 
     def cleanup(self):
         self.running = False

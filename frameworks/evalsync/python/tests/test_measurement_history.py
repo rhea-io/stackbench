@@ -4,8 +4,10 @@ import asyncio
 import importlib
 import pathlib
 import threading
+import time
 import unittest
 import uuid
+from unittest.mock import patch
 
 import zmq
 import zmq.asyncio
@@ -88,6 +90,40 @@ class TestSyncMeasurementHistory(unittest.TestCase):
                 socket.close()
             context.term()
             manager.cleanup()
+            unlink_channels(experiment_id)
+
+    def test_a_message_handled_before_the_thread_start_returns_is_kept(self):
+        """The scheduler may run the state thread first: here it has handled a worker's
+        message, or died of it, before the constructor goes on."""
+        experiment_id = f"history-first-{uuid.uuid4().hex}"
+        context = zmq.Context()
+        socket = context.socket(zmq.DEALER)
+        socket.setsockopt(zmq.LINGER, 0)
+        socket.setsockopt(zmq.IDENTITY, b"early")
+        start = threading.Thread.start
+
+        def start_and_let_it_run(thread):
+            workers = thread._target.__self__.connected_workers
+            start(thread)
+            socket.connect(f"ipc:///tmp/{experiment_id}-STATE")
+            socket.send_multipart(encode_state(ServiceState.READY))
+            deadline = time.monotonic() + 10
+            while "early" not in workers and thread.is_alive():
+                self.assertLess(time.monotonic(), deadline, "message not handled")
+                thread.join(0.01)
+
+        manager = None
+        try:
+            with patch.object(threading.Thread, "start", start_and_let_it_run):
+                manager = ExperimentManager(experiment_id, num_workers=1)
+            self.assertTrue(manager._thread.is_alive(), "the state thread died")
+            manager.wait_for_all_workers(timeout=0)
+            self.assertEqual(manager.connected_workers, {"early": ServiceState.READY})
+        finally:
+            socket.close()
+            context.term()
+            if manager:
+                manager.cleanup()
             unlink_channels(experiment_id)
 
     def test_protocol_still_requires_measurement(self):
