@@ -1186,6 +1186,8 @@ static int _sock_check_zcopy(struct spdk_sock *sock) {
 }
 #endif
 
+#define FLUSH_BYTES (256u << 10)
+
 static int _sock_flush(struct spdk_sock *sock) {
     struct spdk_utcp_sock *psock = __utcp_sock(sock);
     struct msghdr msg = {};
@@ -1218,6 +1220,19 @@ static int _sock_flush(struct spdk_sock *sock) {
     iovcnt = spdk_sock_prep_reqs(sock, iovs, 0, NULL, &flags);
     if (iovcnt == 0) {
         return 0;
+    }
+
+    /* At most FLUSH_BYTES and the rest of the element that reaches them: a
+     * stack that receives only between calls would take no frame in while one
+     * call copies and sends all that waits, up to 32 answers of 128 KiB. The
+     * rest stays queued for the next flush. */
+    size_t taken = 0;
+    for (i = 0; i < iovcnt; i++) {
+        taken += iovs[i].iov_len;
+        if (taken >= FLUSH_BYTES) {
+            iovcnt = i + 1;
+            break;
+        }
     }
 
 #ifdef SPDK_ZEROCOPY
