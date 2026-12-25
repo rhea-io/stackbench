@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * defs.h - shared definitions local to the iokernel
  */
 

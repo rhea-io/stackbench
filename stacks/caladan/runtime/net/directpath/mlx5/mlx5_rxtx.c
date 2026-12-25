@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * mlx5_rxtx.c - interactions with tx and rx queues
  */
 

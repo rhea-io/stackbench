@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * tcp_out.c - the egress datapath for TCP
  */
 

@@ -1,4 +1,4 @@
-
+/* Modified for StackBench; see upstream.json. */
 #include <base/fd_transfer.h>
 #include <base/log.h>
 #include <base/stddef.h>

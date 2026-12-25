@@ -1,4 +1,4 @@
-/*-
+/*- Modified for StackBench; see upstream.json.
  *   BSD LICENSE
  *
  *   Copyright(c) 2010-2015 Intel Corporation. All rights reserved.

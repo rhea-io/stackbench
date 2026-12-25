@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * hw_timestamp.c - methods for tracking hardware timestamps in MLX5
  */
 

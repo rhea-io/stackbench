@@ -1,4 +1,4 @@
-
+/* Modified for StackBench; see upstream.json. */
 #include <base/kref.h>
 #include <base/mempool.h>
 #include <runtime/sync.h>

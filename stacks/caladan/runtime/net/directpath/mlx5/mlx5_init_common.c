@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * mlx5_init_common.c - Initialize mlx5 driver in one of several possible modes
  */
 

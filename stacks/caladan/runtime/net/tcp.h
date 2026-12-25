@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * tcp.h - local header for TCP support
  */
 

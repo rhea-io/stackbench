@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * main.c - initialization and main dataplane loop for the iokernel
  */
 

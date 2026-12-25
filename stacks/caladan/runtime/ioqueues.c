@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * ioqueues.c
  */
 

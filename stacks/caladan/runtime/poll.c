@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * poll.h - support for event polling (similar to select/epoll/poll, etc.)
  */
 

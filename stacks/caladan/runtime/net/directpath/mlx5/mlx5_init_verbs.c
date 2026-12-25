@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * mlx5_init_verbs.c - create mlx5 queue pairs using libibverbs
  */
 

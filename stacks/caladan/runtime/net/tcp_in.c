@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * tcp_in.c - the ingress datapath for TCP
  *
  * Based on RFC 793 and RFC 1122 (errata).

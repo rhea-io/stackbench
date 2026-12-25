@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * init.c - initializes the runtime
  */
 

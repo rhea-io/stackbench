@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * dp_clients.c - functions for registering/unregistering dataplane clients
  */
 

@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * sched.c - a scheduler for user-level threads
  */
 

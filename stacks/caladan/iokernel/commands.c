@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * commands.c - dataplane commands to/from runtimes
  */
 
