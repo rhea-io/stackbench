@@ -467,9 +467,13 @@ pub unsafe extern "C" fn rdma_mux_getsockopt(
 ) -> c_int {
     act(|worker| {
         let options = *worker.options(fd)?;
+        // Before SO_ERROR is taken
         if value.is_null() || len.is_null() {
-            // Before SO_ERROR is taken
             return Err(libc::EFAULT);
+        }
+        // SAFETY: the caller's promise
+        if unsafe { *len } > c_int::MAX as socklen_t {
+            return Err(libc::EINVAL);
         }
         let found = match (level, name) {
             (libc::SOL_SOCKET, libc::SO_ERROR) => worker.take_error(fd)?,
