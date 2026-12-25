@@ -568,6 +568,7 @@
       "pkg/sleep/BUILD": "f2757d0a89fbaa45981a0660c2ddb255f5ed95e7b7a69cbdb9a0fb0517ea6fcd",
       "pkg/sleep/sleep_unsafe.go": "3cecc0bb7389dc9e47743e6bec0c59e4fcf126215a0cf240a759015bbc378af4",
       "pkg/sync/BUILD": "9829b17bb0619e65c1b93aae4078428a0a0baba47c53ed777135b0b71e36b9bf",
+      "pkg/sync/LICENSE": "2d36597f7117c38b006835ae7f537487207d8ec407aa9d9980794b2030cbc067",
       "pkg/sync/aliases.go": "c0a88ecb6b1300eab1c02ce63d4b90aa9eeb32032a8a45f5c409d60aa74807eb",
       "pkg/sync/atomicptrmap/BUILD": "1295e81cb8d374bfa27c361d962b0d251c1a5224611d69fb826b36b4f9646955",
       "pkg/sync/atomicptrmap/generic_atomicptrmap_unsafe.go": "c26b72da3b3a28face7f12dad1a746d799fd46b98fd990daee49e6afbe683493",
@@ -1090,6 +1091,10 @@
     },
     "pkg/sleep/sleep_unsafe.go": {
       "sha256": "3cecc0bb7389dc9e47743e6bec0c59e4fcf126215a0cf240a759015bbc378af4",
+      "origin": "upstream"
+    },
+    "pkg/sync/LICENSE": {
+      "sha256": "2d36597f7117c38b006835ae7f537487207d8ec407aa9d9980794b2030cbc067",
       "origin": "upstream"
     },
     "pkg/sync/aliases.go": {
@@ -2422,6 +2427,7 @@
       "gvisor.dev/gvisor/pkg/refs/refcounter.go": "de5ab3accb95e86d36c226f0f8be351da10a078329821dcac49b838ff222cb7c",
       "gvisor.dev/gvisor/pkg/refs/refs_map.go": "d1b381b6f35f29f1bd28771d6a25200916e6f7b45f408a355e2de6992255f097",
       "gvisor.dev/gvisor/pkg/sleep/sleep_unsafe.go": "3cecc0bb7389dc9e47743e6bec0c59e4fcf126215a0cf240a759015bbc378af4",
+      "gvisor.dev/gvisor/pkg/sync/LICENSE": "2d36597f7117c38b006835ae7f537487207d8ec407aa9d9980794b2030cbc067",
       "gvisor.dev/gvisor/pkg/sync/aliases.go": "c0a88ecb6b1300eab1c02ce63d4b90aa9eeb32032a8a45f5c409d60aa74807eb",
       "gvisor.dev/gvisor/pkg/sync/checklocks_off_unsafe.go": "a0e2a3cc3e336640567e66be101bb8997e7b37c131bee893057b1982033df144",
       "gvisor.dev/gvisor/pkg/sync/checklocks_on_unsafe.go": "a17d9bf4b717d7462a0ac54de1c60b34c9faef1b027599536fa43325dff8c74b",

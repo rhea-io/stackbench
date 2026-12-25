@@ -62,7 +62,6 @@
         "pkg/bits/bits_template.go",
         "pkg/refs/README.md",
         "pkg/refs/refs_template.go",
-        "pkg/sync/LICENSE",
         "pkg/sync/README.md",
         "pkg/sync/locking/generic_mutex.go",
         "pkg/sync/locking/generic_rwmutex.go",

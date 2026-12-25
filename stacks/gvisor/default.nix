@@ -57,6 +57,7 @@ let
           install -Dm644 include/gvisor_netstack.h "$out/include/gvisor_netstack.h"
           install -Dm644 upstream/LICENSE "$out/share/licenses/gvisor-netstack/LICENSE"
           install -Dm644 upstream/AUTHORS "$out/share/licenses/gvisor-netstack/AUTHORS"
+          install -Dm644 upstream/pkg/sync/LICENSE "$out/share/licenses/gvisor-netstack/pkg/sync/LICENSE"
           for dep in github.com/google/btree golang.org/x/sys golang.org/x/time; do
             install -Dm644 "vendor/$dep/LICENSE" "$out/share/licenses/gvisor-netstack/$dep/LICENSE"
             if [ -f "vendor/$dep/PATENTS" ]; then
