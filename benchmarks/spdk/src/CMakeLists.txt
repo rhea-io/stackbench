@@ -85,6 +85,27 @@ if(BUILD_TESTING)
     add_executable(spdk_nvme_integrity ../tests/nvme_integrity.c)
     target_link_libraries(spdk_nvme_integrity PRIVATE spdk_combined)
     install(TARGETS spdk_external_eal spdk_nvme_integrity RUNTIME DESTINATION libexec/spdk)
+    if(BACKEND STREQUAL "caladan")
+        # SIMULATED: utcp's source on doubles of socket-mux, whose library is
+        # not linked, and a clock by --wrap: no runtime, EAL or NIC
+        # (benchmarks.spdk.caladan.tests.receive-between).
+        add_executable(spdk_receive_between ../tests/receive_between.c userspace_tcp/userspace_tcp.c)
+        set_source_files_properties(../tests/receive_between.c PROPERTIES COMPILE_OPTIONS "-UNDEBUG;-Wall;-Wextra")
+        target_include_directories(spdk_receive_between PRIVATE
+            $<TARGET_PROPERTY:socket_mux,INTERFACE_INCLUDE_DIRECTORIES>)
+        target_compile_definitions(spdk_receive_between PRIVATE
+            $<TARGET_PROPERTY:socket_mux,INTERFACE_COMPILE_DEFINITIONS>)
+        target_compile_options(spdk_receive_between PRIVATE
+            $<TARGET_PROPERTY:socket_mux,INTERFACE_COMPILE_OPTIONS>)
+        target_link_libraries(spdk_receive_between PRIVATE PkgConfig::SPDK_SOCK_POSIX PkgConfig::SPDK_ENV_DPDK)
+        target_link_options(spdk_receive_between PRIVATE
+            "LINKER:--wrap=spdk_env_get_core_count,--wrap=spdk_env_get_first_core"
+            "LINKER:--wrap=spdk_env_get_next_core,--wrap=spdk_env_get_current_core"
+            "LINKER:--wrap=spdk_get_ticks,--wrap=spdk_get_ticks_hz")
+        add_test(NAME receive-between COMMAND spdk_receive_between)
+        set_tests_properties(receive-between PROPERTIES TIMEOUT 30
+            PASS_REGULAR_EXPRESSION "SIMULATED: utcp receives between long writes and reads: PASS")
+    endif()
     if(BACKEND STREQUAL "ntcp")
         # Every owner ends on its reactor (benchmarks.spdk.ntcp.tests.loopback):
         # two reactors over ntcp's loopback-pair link, SPDK's cores by --wrap.

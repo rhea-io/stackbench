@@ -628,6 +628,9 @@ struct utcp_thread_state {
     /* The owner's open sock groups and sockets (atomic: a socket may close on
      * another thread). */
     unsigned groups, sockets;
+#if defined(USE_CALADAN)
+    uint64_t received; /* spdk_get_ticks() after the last receive (receive_between) */
+#endif
 };
 
 /* Owners whose end failed, and owners utcp started that did not end yet
@@ -1186,11 +1189,32 @@ static int _sock_check_zcopy(struct spdk_sock *sock) {
 }
 #endif
 
-#if defined(USE_NTCP)
-/* ntcp's adapter copies and sends all that one call offers and receives only
+#if defined(USE_NTCP) || defined(USE_CALADAN)
+/* These adapters copy and send all that one call offers and receive only
  * between calls: 32 answers of 128 KiB (IOV_BATCH_SIZE) take longer than a
  * receive ring of 1,024 frames lasts at 25 Gb/s (0.5 ms). */
 #define FLUSH_BYTES (256u << 10)
+#endif
+
+#if defined(USE_CALADAN)
+/* ntcp's adapter also receives at the start of a read or write call once 200 us
+ * have passed since it last did; Caladan's receives in a wait only. One group
+ * poll writes on every socket before its wait, and then a socket is read until
+ * it is empty: either can take milliseconds. */
+#define RECEIVE_GAP_US 200
+
+static int receive_between(struct utcp_thread_state *owner) {
+    if (spdk_get_ticks() - owner->received <
+        spdk_get_ticks_hz() * RECEIVE_GAP_US / SPDK_SEC_TO_USEC) {
+        return 0;
+    }
+    if (mux_receive() < 0) {
+        errno = mux_errno();
+        return -1;
+    }
+    owner->received = spdk_get_ticks();
+    return 0;
+}
 #endif
 
 static int _sock_flush(struct spdk_sock *sock) {
@@ -1226,6 +1250,12 @@ static int _sock_flush(struct spdk_sock *sock) {
     if (iovcnt == 0) {
         return 0;
     }
+
+#ifdef RECEIVE_GAP_US
+    if (receive_between(psock->owner) < 0) {
+        return -1;
+    }
+#endif
 
 #ifdef FLUSH_BYTES
     /* Up to the element that reaches FLUSH_BYTES; the rest stays queued for
@@ -1474,6 +1504,12 @@ static ssize_t utcp_sock_readv(struct spdk_sock *_sock, struct iovec *iov,
         __utcp_group_impl(sock->base.group_impl);
     int rc, i;
     size_t len;
+
+#ifdef RECEIVE_GAP_US
+    if (!sock->pipe_has_data && receive_between(sock->owner) < 0) {
+        return -1;
+    }
+#endif
 
     if (sock->recv_pipe == NULL) {
         assert(sock->pipe_has_data == false);
@@ -1841,6 +1877,9 @@ static int utcp_sock_group_impl_poll(struct spdk_sock_group_impl *_group,
     if (utcp_poller_poll(group->poller, max_events) < 0) {
         return -1;
     }
+#ifdef RECEIVE_GAP_US
+    group->owner->received = spdk_get_ticks();
+#endif
 
     num_events = 0;
 
