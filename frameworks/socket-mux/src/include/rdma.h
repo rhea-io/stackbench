@@ -1,3 +1,4 @@
+/* Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT */
 #ifndef SOCKET_MUX_RDMA_H
 #define SOCKET_MUX_RDMA_H
 #include <sys/epoll.h>

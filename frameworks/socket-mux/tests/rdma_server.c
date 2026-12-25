@@ -1,3 +1,4 @@
+/* Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT */
 /* The rdma backend through mux_* calls, as a server in a VM with software RDMA
  * (stacks/rdma/tests/vm); its clients are peer.rs there.
  *

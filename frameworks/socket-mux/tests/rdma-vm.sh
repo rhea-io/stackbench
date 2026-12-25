@@ -1,3 +1,4 @@
+# Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
 # The rdma backend against xylem-rdma's client side, run as root in the VM by
 # stacks/rdma/tests/vm/run.sh, whose directory holds ./rdma_server and ./peer.
 #

@@ -1,3 +1,4 @@
+# Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
 # The rdma shim (rdma-mux.pc). Its flags are kept as they are: pkg-config's
 # IMPORTED_TARGET would make -lrdmacm and -libverbs paths, whose run path
 # CMake drops from an installed program.

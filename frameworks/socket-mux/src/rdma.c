@@ -1,3 +1,4 @@
+/* Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT */
 #if defined(USE_RDMA)
 #include "socket_mux.h"
 #include <rdma_mux.h>
