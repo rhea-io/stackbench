@@ -7,8 +7,8 @@
  * worker API: the native controller runs main(), and each HAProxy thread is a
  * socket-mux worker owning its descriptors for its whole life.
  *
- * This file is part of the Stackbench HAProxy port and is distributed under
- * the same terms as HAProxy (GPL v2 or later).
+ * This file is part of the StackBench HAProxy port, not of HAProxy itself.
+ * Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
  */
 
 #include <limits.h>
