@@ -4,9 +4,9 @@ StackBench is a multi-license repository. **Every embedded codebase keeps its or
 are under that same license.** This holds for a whole tree, for a patch, and for a single file copied or derived from
 another project, wherever it lies.
 
-Our own code is under the MIT license ([LICENSE](LICENSE)): `frameworks/`, `tests/`, `deps/`, `stacks/ntcp`, the
-engines, clients and native code we wrote under `benchmarks/`, the Nix files, and the new files we added inside the
-embedded trees. A file that began as a copy of an upstream file isn't ours: it keeps that file's license. The tables
+Our own code is under the MIT license ([LICENSE](LICENSE)): `frameworks/`, `tests/`, `deps/`, `stacks/ntcp`,
+`stacks/rdma`, the engines, clients and native code we wrote under `benchmarks/`, the Nix files, and the new files we
+added inside the embedded trees. A file that began as a copy of an upstream file isn't ours: it keeps that file's license. The tables
 below take precedence, and a file with its own `SPDX-License-Identifier` or license header is under what that line says.
 
 **Exception: don't edit `stacks/seastar/include/seastar/http/retry_strategy.hh` and
@@ -133,6 +133,19 @@ or hold parts of its code.
 | `stacks/vpp` | `src/svm/timedwait.h`, `tests/svm_fifo_peek.c` | `src/svm/queue.c`; `src/plugins/unittest/svm_fifo_test.c` |
 | `benchmarks/h2o` | `lib/common/socket/evloop/socket_mux.c.h` | `lib/common/socket/evloop/epoll.c.h` |
 | `benchmarks/haproxy/upstream` | `src/ev_mux.c` | `src/ev_epoll.c` (GPL-2.0-or-later) |
+
+## Crates that `stacks/rdma` builds with
+
+Cargo fetches them at the versions of `stacks/rdma/Cargo.lock`; this repository holds none of them. The licenses are
+what each crate's own `Cargo.toml` states.
+
+| Crates | License (SPDX) | Used |
+|---|---|---|
+| `xylem-rdma` (from `github.com/minhuw/xylem`), `itoa`, `libc`, `serde`, `serde_core`, `serde_json` | MIT OR Apache-2.0 | linked |
+| `memchr` | Unlicense OR MIT | linked |
+| `zmij` | MIT | linked |
+| `cc`, `find-msvc-tools`, `pkg-config`, `proc-macro2`, `quote`, `serde_derive`, `shlex`, `syn` | MIT OR Apache-2.0 | only while building |
+| `unicode-ident` | (MIT OR Apache-2.0) AND Unicode-3.0 | only while building |
 
 Full texts not named above: BSD-3-Clause in `stacks/fstack/dpdk/license/bsd-3-clause.txt`, GPL-2.0 in
 `stacks/fstack/dpdk/license/gpl-2.0.txt`.
