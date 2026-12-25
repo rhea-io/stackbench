@@ -525,8 +525,8 @@ class MeasureTest(unittest.TestCase):
             concurrency = int(name.split("-r")[0].rsplit("-", 1)[1])
             return [concurrency // 4 + (owner < concurrency % 4) for owner in range(4)]
         self.accepted = accepted
-        # searchd writes it from its start
-        owner_stats(self.tmp / "stats.json", self.counts)
+        # searchd writes it from its start, and again before the first window
+        owner_stats(self.tmp / "stats.json", self.counts, time.time_ns() + 10 ** 10)
         self.ctx.config["measure"] = load.settings(3)
         self.assertEqual(self.run_measure(), [])
         eight = [p for p in self.points if p["window"].startswith("id-closed-loop-8-")]

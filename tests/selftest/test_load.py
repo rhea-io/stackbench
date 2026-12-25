@@ -1861,20 +1861,22 @@ def owner_stats(path, accepted, mtime_ns=None, received=None, sent=None):
 
 
 class OwnerStatsTest(unittest.TestCase):
-    """The owners' statistics of a measured window, with a fake clock: `now` the wall clock in ns,
-    the monotonic one advanced by each sleep, which may rewrite the file (`rewrite`)."""
+    """The owners' statistics of a measured window, with a fake clock: `now` the wall clock in ns (BEGAN
+    at the window's beginning, ENDED at its end), the monotonic one advanced by each sleep, which may
+    rewrite the file (`rewrite`)."""
     ENDED = 1_700_000_100 * 10 ** 9
+    BEGAN = ENDED - 30 * 10 ** 9
     COUNTERS = ("accepted", "received_bytes", "sent_bytes")
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.path = self.tmp / "stats.json"
-        self.monotonic, self.sleeps, self.rewrite = 0.0, 0, None
+        self.now, self.monotonic, self.sleeps, self.rewrite = self.BEGAN, 0.0, 0, None
         self.hook = self.make(self.COUNTERS)
 
     def make(self, *counters):
-        return load.OwnerStats(self.path, *counters, sleep=self.sleep, clock=lambda: self.ENDED,
+        return load.OwnerStats(self.path, *counters, sleep=self.sleep, clock=lambda: self.now,
                                monotonic=lambda: self.monotonic)
 
     def sleep(self, seconds):
@@ -1887,7 +1889,9 @@ class OwnerStatsTest(unittest.TestCase):
     def window(self, begin, end=None, connections=8, pending=1):
         if begin is not None:
             owner_stats(self.path, *begin)
+        self.now = self.BEGAN
         state = self.hook.begin(None, "w")
+        self.now = self.ENDED
         if end is not None:
             owner_stats(self.path, *end)
         fields, problems = self.hook.end(None, "w", state)
@@ -1919,6 +1923,23 @@ class OwnerStatsTest(unittest.TestCase):
                                               pending=4)
         self.assertEqual((problems, marks, fields["connections"], fields["flags"]), ([], dict(placement="5-4"), 9, []))
 
+    def test_a_connection_accepted_before_the_window_does_not_count_into_it(self):
+        # owner 1 accepted one after the server's last file before the window: waited for until rewritten past the
+        # window's beginning. A file at the clock's very value may be of before it (timestamps are the last tick's)
+        for before in (self.BEGAN - 10 ** 8, self.BEGAN):
+            with self.subTest(before=before - self.BEGAN):
+                self.sleeps, self.rewrite = 0, (3, [2, 1], self.BEGAN + 1)
+                fields, marks, problems = self.window(([2, 0], before), ([2, 5], self.ENDED + 1), connections=4)
+                self.assertEqual((problems, marks, fields["flags"], self.sleeps), ([], dict(placement="4-0"), [], 3))
+                self.assertEqual({owner: row["accepted"] for owner, row in fields["owners"].items()}, {"0": 0, "1": 4})
+                # the end's wait alone
+                self.assertEqual(fields["wait_seconds"], 0)
+        # rewritten since: no wait
+        self.sleeps, self.rewrite = 0, None
+        self.assertEqual(self.window(([2, 1], self.BEGAN + 1), ([2, 5], self.ENDED + 1), connections=4)[1:],
+                         (dict(placement="4-0"), []))
+        self.assertEqual(self.sleeps, 0)
+
     def test_accepted_alone_by_default(self):
         # h2o's and mtd's files: {"owners": [{"accepted": N}]}
         self.hook = self.make()
@@ -1926,6 +1947,7 @@ class OwnerStatsTest(unittest.TestCase):
         self.path.write_text(json.dumps(dict(owners=[dict(accepted=4), dict(accepted=1)])))
         os.utime(self.path, ns=(self.ENDED - 1, self.ENDED - 1))
         state = self.hook.begin(None, "w")
+        self.now = self.ENDED
         self.path.write_text(json.dumps(dict(owners=[dict(accepted=5), dict(accepted=8)])))
         os.utime(self.path, ns=(self.ENDED + 1, self.ENDED + 1))
         fields, problems = self.hook.end(None, "w", state)
@@ -1945,7 +1967,7 @@ class OwnerStatsTest(unittest.TestCase):
         fields, problems = self.hook.end(None, "w", None)
         self.assertEqual(problems, ["the owners' statistics were not written at the window's beginning and at its end"])
         self.assertEqual(self.hook.complete(fields, dict(concurrency=1, connections=1))[1], {})
-        state = self.hook.read()
+        state = self.hook.begin(None, "w")
         self.path.unlink()
         fields, problems = self.hook.end(None, "w", state)
         self.assertEqual(problems, ["the owners' statistics were written at the window's beginning and not at its end"])
@@ -1958,6 +1980,16 @@ class OwnerStatsTest(unittest.TestCase):
         # it polled up to the bound, no longer
         self.assertGreaterEqual(self.monotonic, load.OWNER_STATS_REWRITE_SECONDS)
         self.assertLess(self.monotonic, load.OWNER_STATS_REWRITE_SECONDS + 2 * load.OWNER_STATS_POLL)
+
+    def test_statistics_not_rewritten_at_the_beginning_are_a_problem_too(self):
+        fields, marks, problems = self.window(([1, 1], self.BEGAN), ([2, 2], self.ENDED + 1))
+        why = f"the owners' statistics were not rewritten within {load.OWNER_STATS_REWRITE_SECONDS} s of the window's "
+        self.assertEqual(problems, [why + "beginning"])
+        self.assertEqual((marks, fields["owners"], fields["unknown"]), ({}, None, why + "beginning"))
+        self.assertGreaterEqual(self.monotonic, load.OWNER_STATS_REWRITE_SECONDS)
+        self.assertLess(self.monotonic, load.OWNER_STATS_REWRITE_SECONDS + 2 * load.OWNER_STATS_POLL)
+        # a server that stopped writing altogether
+        self.assertEqual(self.window(([1, 1], self.BEGAN))[2], [why + "beginning and end"])
 
     def test_counts_that_went_back_or_another_owner_count_are_problems(self):
         fields, marks, problems = self.window(([5, 5], self.ENDED - 5), ([6, 4], self.ENDED + 5))

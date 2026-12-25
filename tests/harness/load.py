@@ -215,8 +215,9 @@ EXIT_STATUS = {"pass": 0, "thresholds_failed": 2, "invalid_run": 3}
 WINDOW_SCHEDSTAT = ("window_run_ns", "window_wait_ns")
 TAIL = 4000
 KEY = re.compile(r"[A-Za-z0-9_-]+")
-# The most a measured window's end waits for a server's owners' statistics file (OwnerStats) to be
-# rewritten after its run (the servers rewrite theirs every 500 ms), and how often it looks.
+# The most a measured window's beginning, before its run, and its end, after it, each wait for a server's
+# owners' statistics file (OwnerStats) to be rewritten (the servers rewrite theirs every 500 ms), and how
+# often they look.
 OWNER_STATS_REWRITE_SECONDS = 2.0
 OWNER_STATS_POLL = 0.05
 
@@ -393,10 +394,12 @@ class OwnerStats(OwnerAccepted):
     """A server's owners' statistics file at `path` ({"owners": [{counter: count}, ...]}, per
     owner its cumulative `counters`, `accepted` first; rewritten whole by a rename every so often
     by a thread of the server's own, not an owner) over each measured window: read at its
-    beginning and at its end once rewritten after its run ended (mtime past the end, within
-    OWNER_STATS_REWRITE_SECONDS). No file at either boundary leaves the point unmarked (the
-    Observer places it); one boundary only, a file not rewritten in time, another owner count or
-    a count that went back is a problem and leaves it unmarked too; an unreadable file raises."""
+    beginning, before its run, and at its end, after it, each once rewritten since then
+    (rewritten(), within OWNER_STATS_REWRITE_SECONDS): the server's last file before the beginning can
+    lack connections accepted before it, which would count into the window. No file at either boundary
+    leaves the point unmarked (the Observer places it); one boundary only, a file not rewritten in time,
+    another owner count or a count that went back is a problem and leaves it unmarked too; an unreadable
+    file raises."""
 
     def __init__(self, path, counters=("accepted",), sleep=time.sleep, clock=time.time_ns, monotonic=time.monotonic):
         if counters[:1] != ("accepted",):
@@ -419,25 +422,37 @@ class OwnerStats(OwnerAccepted):
             raise ValueError(f"{self.path}: unreadable owners {owners!r}")
         return dict(mtime_ns=mtime, owners=owners)
 
-    def begin(self, ctx, window):
-        return self.read()
-
-    def end(self, ctx, window, state):
-        ended, started = self.clock(), self.monotonic()
+    def rewritten(self):
+        """(read() once the file was written after this call, or as it is after OWNER_STATS_REWRITE_SECONDS, None
+        at once while there is no file; whether it was; the seconds waited). Written after: its mtime is past the
+        clock now. File timestamps are the clock's last tick, never ahead of it, so a file of before this call
+        can't pass; one written in the tick of this call doesn't either and costs another rewrite. A connection
+        accepted before this call is in the counts, unless the server was between reading them and writing them."""
+        called, started = self.clock(), self.monotonic()
         last = self.read()
-        while last is not None and last["mtime_ns"] <= ended and \
+        while last is not None and last["mtime_ns"] <= called and \
                 self.monotonic() - started < OWNER_STATS_REWRITE_SECONDS:
             self.sleep(OWNER_STATS_POLL)
             last = self.read()
-        fields = dict(path=str(self.path), wait_seconds=round(self.monotonic() - started, 3), owners=None)
+        return last, last is not None and last["mtime_ns"] > called, self.monotonic() - started
+
+    def begin(self, ctx, window):
+        first, rewritten, _ = self.rewritten()
+        return None if first is None else dict(first, rewritten=rewritten)
+
+    def end(self, ctx, window, state):
+        last, rewritten, waited = self.rewritten()
+        fields = dict(path=str(self.path), wait_seconds=round(waited, 3), owners=None)
         if state is None and last is None:
             return dict(fields, unknown="the server wrote no statistics"), []
         if state is None or last is None:
             why = (f"the owners' statistics were {'not ' if state is None else ''}written at the window's beginning "
                    f"and {'not ' if last is None else ''}at its end")
             return dict(fields, unknown=why), [why]
-        if last["mtime_ns"] <= ended:
-            why = f"the owners' statistics were not rewritten within {OWNER_STATS_REWRITE_SECONDS} s of the window's end"
+        late = [edge for edge, on_time in (("beginning", state["rewritten"]), ("end", rewritten)) if not on_time]
+        if late:
+            why = (f"the owners' statistics were not rewritten within {OWNER_STATS_REWRITE_SECONDS} s of the window's "
+                   f"{' and '.join(late)}")
             return dict(fields, unknown=why), [why]
         old, new = state["owners"], last["owners"]
         if len(old) != len(new):
