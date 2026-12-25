@@ -15,6 +15,8 @@
  *   h  reads to the peer's end, answers with the number of bytes, closes
  *   d  sends "bye", shuts down, reads to the peer's end
  *   l  closes with SO_LINGER {1, 0}
+ *   o  edge only: sends until it is refused, then as many bytes more (0 or 1)
+ *      as the next one says, and closes at the EPOLLOUT that has to follow
  *   w  answers "w" and expects the peer to break the connection off
  *   q  stops the server, which closes everything
  *
@@ -63,6 +65,8 @@ struct connection {
     /* Read and not yet sent */
     char buffer[16384];
     size_t from, to;
+    /* Pattern bytes sent */
+    uint32_t sent;
     /* Edge-triggered: nothing to do until the next event */
     bool idle;
     /* Edge-triggered: it broke, which is reported once */
@@ -218,6 +222,19 @@ static bool flush(struct connection *c)
     return true;
 }
 
+/* Send pattern bytes until a send is refused. */
+static void fill(struct connection *c)
+{
+    char data[4096];
+    ssize_t rc;
+    do {
+        for (uint32_t i = 0; i < sizeof data; ++i) data[i] = (char)pattern(0, c->sent + i);
+        rc = mux_write(c->fd, data, sizeof data);
+        if (rc > 0) c->sent += (uint32_t)rc;
+    } while (rc > 0);
+    CHECK(rc < 0 && errno == EAGAIN);
+}
+
 /* The connection is broken: each way to learn of it, once. */
 static void broken(struct connection *c)
 {
@@ -252,6 +269,14 @@ static bool serve(int ep, struct connection *c, uint32_t events, bool *stop)
         int n = mux_epoll_wait(ep, again, EVENTS, 0);
         for (int i = 0; i < n; ++i)
             CHECK(again[i].data.ptr != c || (again[i].events & (EPOLLERR | EPOLLHUP)) == EPOLLHUP);
+        end(c);
+        return false;
+    }
+    if (edge && c->mode == 'o') {
+        /* A send was refused before, and there is room now */
+        CHECK(events & EPOLLOUT);
+        char next = (char)pattern(0, c->sent);
+        CHECK(mux_write(c->fd, &next, 1) == 1);
         end(c);
         return false;
     }
@@ -322,6 +347,19 @@ static bool serve(int ep, struct connection *c, uint32_t events, bool *stop)
         CHECK(mux_setsockopt(c->fd, SOL_SOCKET, SO_LINGER, &linger, sizeof linger) == 0);
         end(c);
         return false;
+    }
+    case 'o': {
+        CHECK(edge && n == 2);
+        size_t more = (size_t)c->buffer[1];
+        fill(c);
+        /* Each refused one does a round of the engine's work */
+        char next = (char)pattern(0, c->sent);
+        ssize_t rc;
+        while ((rc = mux_write(c->fd, &next, more)) < 0) CHECK(errno == EAGAIN);
+        CHECK((size_t)rc == more);
+        c->sent += (uint32_t)more;
+        c->idle = true;
+        return true;
     }
     case 'w':
         if (first) send_all(c->fd, "w", 1);

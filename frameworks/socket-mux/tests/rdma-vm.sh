@@ -50,6 +50,7 @@ case_tight() {
 }
 case_slow_reader() { start "$SMALL"; peer source 300000 1500; stop "5 accepted, 0 broken, .* 0 closes cut off"; }
 case_half_close() { start "$SMALL"; peer half-close; peer server-ends-first; stop "6 accepted, 0 broken, .* 0 closes cut off"; }
+case_room() { start "$SMALL"; peer room; stop "6 accepted, 0 broken, .* 0 closes cut off"; }
 case_reset() { start "$SMALL"; peer reset; stop "5 accepted, 0 broken"; }
 case_abort() { start "$SMALL"; peer abort 8; stop "12 accepted, 8 broken"; }
 case_killed() {
@@ -80,7 +81,7 @@ refused() { # LIMIT NEEDED AVAILABLE CONNECTIONS SLOTS
 case_too_large() { refused max_srq_wr 1072000 1048576 16000 64; refused max_cqe 51840 32767 384 64; }
 
 for name in ${*:-echo many tight slow-reader half-close reset abort killed too-large \
-    edge-echo edge-many edge-tight edge-half-close edge-reset edge-abort edge-killed}; do
+    edge-echo edge-many edge-tight edge-half-close edge-reset edge-abort edge-killed edge-room}; do
     failed=0
     edge=
     case $name in edge-*) edge=edge ;; esac
