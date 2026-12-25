@@ -60,7 +60,8 @@ and so are our own new files, which are MIT.
 | `stacks/caladan` | `ksched/` (Linux kernel module) | `MODULE_LICENSE("GPL")`, no version named |
 | | `iokernel/directpath/mlx5_ifc.h` | GPL-2.0-only OR Linux-OpenIB |
 | | `base/list.c`, `inc/base/list.h` (CCAN) | MIT |
-| | `apps/stream/stream.cc`, `apps/streamcluster/` | their own notices |
+| | `apps/stream/stream.cc` | its own notice |
+| | `apps/streamcluster/` (PARSEC; we don't build it) | none stated: "Copyright (C) 2008 Princeton University, All rights reserved" |
 | `stacks/fstack` | `dpdk/` | BSD-3-Clause; `dpdk/kernel/` GPL-2.0; see `dpdk/license/` |
 | | `freebsd/` | BSD-2-Clause, BSD-3-Clause, BSD-4-Clause and others, per file |
 | | `freebsd/contrib/openzfs/` | CDDL-1.0; Linux parts GPL-2.0-or-later |
