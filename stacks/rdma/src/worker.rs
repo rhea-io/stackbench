@@ -12,7 +12,9 @@
 //! reported. A read, whatever it returned, switches EPOLLIN on again, so a
 //! caller that reads no more than it needs isn't left without an event; one
 //! that leaves bytes unread gets an event more than Linux gives it. The engine
-//! switches EPOLLOUT on when it refuses a write.
+//! switches EPOLLOUT on when it refuses a write; it is switched off only by the
+//! wait after the one that reported it, so that a write in between finds the
+//! room it was told of.
 
 use crate::config::Config;
 use crate::tell::tell;
@@ -646,7 +648,8 @@ impl Worker {
     }
 
     /// Fills `out`, and returns how many are ready. `None` waits for ever. New
-    /// connections that nobody asked epoll about start the time again.
+    /// connections that nobody asked epoll about start the time again, and so
+    /// does room that an edge-triggered caller was told of and didn't use.
     pub fn epoll_wait(
         &mut self,
         epoll: i32,
@@ -762,12 +765,18 @@ impl Worker {
             if event.readable {
                 self.context.watch_readable(*conn, false).expect(own);
             }
-            if event.writable {
-                interest.out_owed = false;
+            if event.writable && !std::mem::take(&mut interest.out_owed) {
+                // Reported before, and nothing was written since. Not switched
+                // off when it was: the engine then gives the send buffer it
+                // promised to the next in line, and the write is refused again
+                mask &= !OUT;
                 self.context.watch_writable(*conn, false).expect(own);
             }
             if event.broken {
                 self.context.watch_broken(*conn, false).expect(own);
+            }
+            if mask == 0 {
+                return None;
             }
         }
         Some(libc::epoll_event {

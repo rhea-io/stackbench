@@ -297,6 +297,36 @@ fn room(server: SocketAddr) {
     }
 }
 
+/// `count` connections at once get `bytes` each from a server with one send
+/// buffer more than places, for which they stand in line
+fn pool(server: SocketAddr, count: usize, bytes: usize) {
+    let mut client = Client::new(server, count as u32, 4);
+    let ids = client.connect(server, count);
+    for &id in &ids {
+        client.write_all(id, &[b"b", &(bytes as u32).to_le_bytes()[..]].concat());
+    }
+    let (mut got, mut limit) = (vec![Vec::new(); count], Instant::now() + STUCK);
+    let mut open: Vec<usize> = (0..count).collect();
+    while !open.is_empty() {
+        open.retain(|&n| {
+            let before = got[n].len();
+            let ended = client.read(ids[n], &mut got[n]);
+            if got[n].len() > before {
+                limit = Instant::now() + STUCK;
+            }
+            assert!(matches!(ended, Ended::No | Ended::End), "{ended:?}");
+            ended == Ended::No
+        });
+        assert!(Instant::now() < limit, "stuck: {open:?}");
+        client.work();
+    }
+    for got in &got {
+        assert_eq!(got.len(), bytes);
+        check("pool", 0, got, 0);
+    }
+    client.close(&ids);
+}
+
 /// This side breaks `count` connections off, half of them with bytes under way
 fn abort(server: SocketAddr, count: usize) {
     let mut client = Client::new(server, count as u32, 16);
@@ -568,6 +598,7 @@ fn main() {
         ("server-ends-first", []) => server_ends_first(server),
         ("reset", []) => reset(server),
         ("room", []) => room(server),
+        ("pool", &[count, bytes]) => pool(server, count, bytes),
         ("abort", &[count]) => abort(server, count),
         ("endless", &[count]) => endless(server, count),
         ("quit", &[count]) => quit(server, count),
