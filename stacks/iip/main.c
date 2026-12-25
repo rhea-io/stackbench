@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  *
  * Copyright 2023 Kenichi Yasukata
  *
