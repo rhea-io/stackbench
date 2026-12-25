@@ -25,7 +25,8 @@
  * inside the worker's calls: rdma_mux_epoll_wait and rdma_mux_sync, calls on
  * blocking sockets, and a write that is refused at first. epoll_wait polls
  * without sleeping until something is ready or the timeout passes (-1:
- * for ever).
+ * for ever). A signal doesn't end it: its handler runs, and there is no
+ * -EINTR.
  *
  * Descriptors are small non-negative integers of the worker's own namespace,
  * not Linux descriptors. Any other thread's calls fail with -ENOTSUP.
@@ -53,7 +54,9 @@
  * EPOLLONESHOT and EPOLLEXCLUSIVE among them, is -EINVAL. EPOLLIN is
  * for bytes, the peer's end, a failure, or a connection to accept. A broken
  * connection has EPOLLHUP, and EPOLLERR until its error was returned once, by
- * SO_ERROR or by a read or write. After shutdown there is no EPOLLOUT.
+ * SO_ERROR or by a read or write. After shutdown there is no EPOLLOUT. Once
+ * both ends have ended there is EPOLLHUP, but unlike Linux's only with EPOLLIN:
+ * the engine tells the peer's end together with the bytes before it.
  * With EPOLLET each event has only what is new, and EPOLLIN comes again after
  * any read or accept if something is left or arrives: at least the events Linux
  * gives, but none for bytes that arrive while a reported EPOLLIN was not
