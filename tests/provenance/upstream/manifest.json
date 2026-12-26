@@ -241,13 +241,13 @@
  "mtcp-import-f7edb29db7ccd639a719f8e6706617a156156778/mtcp/tcp_ring_buffer.c": {
   "sha256": "e214ca5ebb5b99efd15692c17a0055ea3f011637d1129dba0dc9d4ffc26729f2"
  },
- "ntcp-20692eb71e73d755bbbc1cdada649c0e3878531b/crates/adapters/ntcp-native/src/config.rs": {
-  "sha256": "e73d3ec6f9b562027b5c63f838193f1c613dcc7541e74bfa89534625b09421ac"
+ "ntcp-334967a93971785524238282f36ef23303d4d86c/crates/adapters/ntcp-native/src/config.rs": {
+  "sha256": "812182384f18608226180c97fde57743564ecd018898a4fab8c6ec5d82fef2dc"
  },
- "ntcp-20692eb71e73d755bbbc1cdada649c0e3878531b/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs": {
+ "ntcp-334967a93971785524238282f36ef23303d4d86c/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs": {
   "sha256": "d6772516b94ea93d8268eb3d24083baef90ac3bc35471c945ae8cc35af83dc69"
  },
- "ntcp-20692eb71e73d755bbbc1cdada649c0e3878531b/crates/io/ntcp-io-dpdk/src/host.rs": {
+ "ntcp-334967a93971785524238282f36ef23303d4d86c/crates/io/ntcp-io-dpdk/src/host.rs": {
   "lines": [
    [
     248,
@@ -257,7 +257,7 @@
   "sha256": "91d88f6b398cfda79a2b918a7488e8a5c03c061f62f03e6cdb15b6c1b9b37a77",
   "upstream_sha256": "bd5540d6d2428d32ff95be10705606dc9885e300ecbefba7c6a1770f38eccda0"
  },
- "ntcp-20692eb71e73d755bbbc1cdada649c0e3878531b/crates/io/ntcp-io-dpdk/src/native.rs": {
+ "ntcp-334967a93971785524238282f36ef23303d4d86c/crates/io/ntcp-io-dpdk/src/native.rs": {
   "lines": [
    [
     25,
@@ -267,7 +267,7 @@
   "sha256": "64f571db06bcd830f79b8a6dfab22dd5d0b91a6c1b0d3a2bf5bc134fb1e7bae0",
   "upstream_sha256": "755e8b000a84d1f03d1deb12f2f75ff00f544cbf09ad3640e7e32bc683805d37"
  },
- "ntcp-20692eb71e73d755bbbc1cdada649c0e3878531b/crates/stacks/ntcp/src/connection.rs": {
+ "ntcp-334967a93971785524238282f36ef23303d4d86c/crates/stacks/ntcp/src/connection.rs": {
   "lines": [
    [
     391,
@@ -281,7 +281,7 @@
   "sha256": "ba9d4af2875b2ca62df19adb089fa67d2f9d3ed563c0e9c0b58e2fd5a0fb14b1",
   "upstream_sha256": "bc9ce367d2f3506c6a0cff0bb627bc1bdda6f6c18dff2af5a33ef26c7e3ad65e"
  },
- "ntcp-20692eb71e73d755bbbc1cdada649c0e3878531b/crates/stacks/ntcp/src/endpoint.rs": {
+ "ntcp-334967a93971785524238282f36ef23303d4d86c/crates/stacks/ntcp/src/endpoint.rs": {
   "lines": [
    [
     912,
@@ -289,7 +289,7 @@
    ]
   ],
   "sha256": "52b11bbf4e56fec95ae143c6c0279ce5b0dd186c1e06da821970ddb99ee51d2e",
-  "upstream_sha256": "db25ecc9bb44944c2840695e172ce533c9a501a4c7daa4e8fd73792365bcdd6a"
+  "upstream_sha256": "161ea9725f806b25ca159d6237ad38d6a0d39feb5380fceb13bc81c5cd2c1729"
  },
  "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/include/seastar/net/net.hh": {
   "sha256": "06706a5420b13fa66e735d3346aeee1e8ed9e4a45590be5f29b6a53976261322"
