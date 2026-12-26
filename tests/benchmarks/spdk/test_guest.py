@@ -1351,14 +1351,15 @@ class SegmentCaptureTest(unittest.TestCase):
                                    wait=lambda proc, seconds: proc.wait(seconds))
 
     def tcpdump(self, exit_after, status=0, listening=True):
-        """A fake tcpdump that writes its pcap, then sleeps, or exits `status` after `exit_after` s."""
+        """A fake tcpdump that writes its pcap, says that it listens (the test may stop it from then on),
+        then sleeps, or exits `status` after `exit_after` s."""
         tcpdump = self.root / guest_module.TCPDUMP
         tcpdump.write_text(f"#!{sys.executable}\n" + textwrap.dedent(f'''\
             import signal, sys, time
             signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+            open(sys.argv[sys.argv.index("-w") + 1], "wb").write(b"pcap")
             if {listening!r}:
                 print("listening on enp0s4", file=sys.stderr, flush=True)
-            open(sys.argv[sys.argv.index("-w") + 1], "wb").write(b"pcap")
             time.sleep({60 if exit_after is None else exit_after!r})
             sys.exit({status!r})
         '''))
