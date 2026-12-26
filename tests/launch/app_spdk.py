@@ -22,19 +22,28 @@ class Spdk(App):
     # The runtime directory of the EAL that SPDK starts where the stack has started none (SPDK's --file-prefix).
     leftovers = ("/var/run/dpdk/spdk_pid*",)
 
-    def command(self, variant, given, owners, native_args, cores):
-        # the owners' CPUs on every stack: EAL binds SPDK's reactors where SPDK starts it, whatever binds the owners
-        chosen, cpus, directory = given["app"], given["cpus"][:owners], Path(given["dir"])
+    def sized(self, given, owners):
+        """The target's configuration and memory in MiB (spdk_server.launch_config()) for the input's checked
+        settings."""
+        chosen = given["app"]
         bdev, depth, capsule = (chosen[name] for name in ("bdev", "max_queue_depth", "in_capsule_data_size"))
         require(bdev in spdk_server.BDEVS, f"app: bdev is {bdev!r}, not one of {', '.join(spdk_server.BDEVS)}")
         # what SPDK would replace with a value of its own and go on; it refuses to start with other wrong ones
         require(2 <= depth <= 65535, f"app: max_queue_depth {depth} is not 2 to 65535")
         require(0 <= capsule <= chosen["max_io_size"], f"app: in_capsule_data_size {capsule} is not 0 to max_io_size, "
                 f"{chosen['max_io_size']}")
+        return spdk_server.launch_config(chosen, given["connections"], owners, given["port"])
+
+    def hugepages(self, stack, given, owners):
+        return spdk_server.own_pages(stack, self.sized(given, owners)[1])
+
+    def command(self, variant, given, owners, native_args, cores):
+        # the owners' CPUs on every stack: EAL binds SPDK's reactors where SPDK starts it, whatever binds the owners
+        cpus, directory = given["cpus"][:owners], Path(given["dir"])
+        config, mem_mib = self.sized(given, owners)
         path, rpc = directory / spdk_server.CONFIG_FILE, directory / spdk_server.RPC_SOCKET
         require(len(str(rpc).encode()) <= UNIX_PATH, f"dir is too long: {rpc} is over the {UNIX_PATH} bytes of a Unix "
                 "socket's path")
-        config, mem_mib = spdk_server.launch_config(chosen, given["connections"], owners, given["port"])
         # A stack that sizes a connection's buffers by what the application asks for would keep utcp's 2 MiB; the others
         # refuse any request alike and keep their own (guest.py FIXED_RECEIVE_BUFFERS, CAPPED_RECEIVE_BUFFERS).
         config["socket_buffers"] = given["buffers"]

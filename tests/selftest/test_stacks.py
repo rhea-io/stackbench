@@ -145,6 +145,11 @@ class RootsAndKernelTest(unittest.TestCase):
         for stack in ("ix", "mtcp"):
             self.assertEqual(stacks.kernel_params(stack)[2:], ("hugepagesz=1G", "hugepages=2"))
         self.assertEqual(stacks.kernel_params("ntcp"), ("hugepagesz=2M", "hugepages=4096"))
+        # those a server takes itself come on top
+        self.assertEqual(stacks.kernel_params("linux", {2048: 1536}), ("hugepagesz=2M", "hugepages=1536"))
+        self.assertEqual(stacks.kernel_params("tas", {2048: 1536}),
+                         ("hugepagesz=2M", "hugepages=5632", "hugepagesz=1G", "hugepages=8"))
+        self.assertEqual(stacks.kernel_params("vpp"), ("hugepagesz=2M", "hugepages=4096"))
 
 
 class ConfigureTest(unittest.TestCase):

@@ -1679,7 +1679,8 @@ class WholeCaseTest(unittest.TestCase):
         host_case = replace(CASES[name], measure=measure)
         out = self.tmp / f"{name}{run}"
         root = guest_root(out / "root")
-        for size, count in stacks.HUGEPAGES[host_case.stack].items():
+        own = HOST.hugepages(host_case)
+        for size, count in stacks.hugepages(host_case.stack, own).items():
             (root / f"sys/kernel/mm/hugepages/hugepages-{size}kB/nr_hugepages").write_text(f"{count}\n")
         (out / "guest/logs").mkdir(parents=True)
         system = FakeGuest(root, out / "guest/logs", counters_step=10 ** 7)
@@ -1691,6 +1692,7 @@ class WholeCaseTest(unittest.TestCase):
                          ports=HOST.ports, config=config,
                          budget=dict(asdict(HOST.budget(host_case)), ready=20, refuse=20),
                          paths=dict(variant=str(self.variant), roots=roots))
+        spec["plugin"]["hugepages"] = {str(size): count for size, count in own.items()}
         spec["case"].update(name=name, owners=host_case.owners, **({"measure": True} if measure else {}))
         saved = {k: os.environ.get(k) for k in (env or {})}
         os.environ.update(env or {})
@@ -1730,6 +1732,10 @@ class WholeCaseTest(unittest.TestCase):
         self.assertEqual(spdk["argv"][1:5], ["--owners", "4", "--no-pci", "--mem-size"])
         self.assertEqual(spdk["argv"][spdk["argv"].index("--lcores") + 1], "0@0,1@1,2@2,3@3")
         self.assertNotIn("--socket-mux-extras", spdk["argv"])
+        # its memory: 3 GiB of hugepages, reserved for it
+        self.assertEqual(spdk["argv"][spdk["argv"].index("--huge-dir") + 1], "/dev/hugepages")
+        self.assertFalse([word for word in spdk["argv"] if "no-huge" in word or "legacy-mem" in word])
+        self.assertEqual(record["platform"]["hugepages"], {"2048": dict(count=1536, mount="/dev/hugepages")})
         self.assertEqual((spdk["reactors"], spdk["eal"]), ([0, 1, 2, 3], "initialized by SPDK"))
         gate = json.loads((out / "gate.json").read_text())
         self.assertEqual((gate["served"], gate["problems"]), ([0, 1, 2, 3], []))

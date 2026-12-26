@@ -62,6 +62,11 @@ class App:
     # Globs of what it leaves outside "dir" itself, on any stack.
     leftovers = ()
 
+    def hugepages(self, stack, given, owners):
+        """The free hugepages it takes itself on the stack <stack> with <owners> owners, beside the stack's:
+        {size in KiB: count}."""
+        return {}
+
     def command(self, variant, given, owners, native_args, cores):
         """The argument vector of the variant <variant> for the input <given> with <owners> owners, each bound to its
         CPU of <cores> unless that is empty; the stack's <native_args> passed on. Its files go under given["dir"]; what it

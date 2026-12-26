@@ -138,7 +138,7 @@ class Launched:
     def prepare(self, vfs):
         """The program run and its host changes made; returns the case's native configuration, an empty one."""
         # What a runner's host has before the launcher runs: the hugepages, mounted.
-        stack_platform.hugepages(self.runner.stack, self.system, self.record["host"])
+        stack_platform.hugepages(self.runner.stack, self.system, self.record["host"], self.runner.plugin_hugepages())
         self.directory.mkdir(parents=True)
         given = self.record["input"] = self.given(vfs["server"])
         paths = [self.runner.out / "guest" / f"launcher-{name}.json" for name in ("input", "output")]

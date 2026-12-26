@@ -506,6 +506,15 @@ class MatrixTest(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "flake.lock: the ntcp input's locked revision"):
             self.prepare(plan=True, pf=None, out=None)
 
+    def test_a_cases_spec_names_the_servers_own_hugepages(self):
+        built = dict(variant=store("variant"), roots=dict(guest=store("guest")), passthru={}, framework={})
+        (case,) = planning.make_cases(self.host_plugin, [self.host_plugin.variants[1]], [1])
+        for pages, expected in (({}, None), ({2048: 1536}, {"2048": 1536})):
+            with mock.patch.object(self.host_plugin, "hugepages", lambda case, pages=pages: pages):
+                guest = matrix.guest_spec(self.host_plugin, case, built, mock.Mock(guest=100),
+                                          dict(requested="release"), {})
+            self.assertEqual(guest["plugin"].get("hugepages"), expected)
+
     def test_an_ntcp_cases_spec_and_record_name_the_ntcp_revision(self):
         variant = Variant("ntcp", "ntcp", ("benchmarks", "fake", "ntcp"))
         sources = dict(stackbench=dict(commit=COMMIT, dirty=True), ntcp=dict(rev=NTCP_REV, input="github:minhuw/ntcp"))

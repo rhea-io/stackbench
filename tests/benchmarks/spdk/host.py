@@ -36,16 +36,19 @@ PERF = "bin/spdk_nvmf_perf"
 # The namespace: one Malloc bdev of BLOCKS blocks of BLOCK_SIZE bytes (1 GiB), the range every
 # workload addresses.
 BLOCK_SIZE, BLOCKS = 4096, 262144
-# The guest's memory (harness.vm.VMSpec.memory_gib) and SPDK's share of it. Where SPDK initializes
-# EAL itself, it takes MEM_MIB of anonymous 4 KiB pages (--no-huge --legacy-mem, as SPDK's
-# runtime_smoke): the namespace, iobuf's pools (SPDK's defaults: 8192 small of 8 KiB, 1024 large of
-# 132 KiB), the transport's buffers and each queue pair's. Where the stack's library initialized EAL
-# before SPDK (ntcp, iip, fstack, demikernel, IX and TAS's libraries; nvmf_main.c prints which), SPDK
-# allocates the same from that EAL's hugepages (the stack's reservation, stacks.HUGEPAGES) and its
-# own --mem-size does not apply. spdk_nvmf_perf runs on PERF_MEM_MIB of anonymous pages.
+# The guest's memory (harness.vm.VMSpec.memory_gib) and SPDK's share of it, in hugepages on every
+# stack: the namespace, iobuf's pools (SPDK's defaults: 8192 small of 8 KiB, 1024 large of 132 KiB),
+# the transport's buffers and each queue pair's. Where SPDK initializes EAL itself (linux, gvisor,
+# caladan and vpp: SPDK_EAL), it takes MEM_MIB of 2 MiB pages, reserved beside the stack's. Where the
+# stack's library initialized EAL before SPDK (ntcp, iip, fstack, demikernel, IX, mTCP, Seastar and
+# TAS's; nvmf_main.c prints which), SPDK allocates the same from that EAL's hugepages (the stack's
+# reservation, stacks.HUGEPAGES) and its own --mem-size does not apply. spdk_nvmf_perf runs on
+# PERF_MEM_MIB of anonymous 4 KiB pages.
 GUEST_MIB = 32 * 1024
 MEM_MIB = 3072
 PERF_MEM_MIB = 1024
+# spdk_server.py's, which the guest and the launchers have beside them.
+SPDK_EAL, PAGE_KIB = ("linux", "gvisor", "caladan", "vpp"), 2048
 IOBUF = dict(small_pool_count=8192, large_pool_count=1024)
 # The TCP transport: queue depth and I/O queues per controller beyond every workload's (Xylem's
 # controllers have a load thread's queues, spdk_nvmf_perf's one has all of them), 4 KiB in capsule,
@@ -130,15 +133,19 @@ def measure_seconds(case):
             + count * parity_seconds())
 
 
+def own_pages(stack):
+    """The hugepages SPDK's own EAL takes on `stack` beside the stack's: {size in KiB: count}."""
+    return {PAGE_KIB: MEM_MIB * 1024 // PAGE_KIB} if stack in SPDK_EAL else {}
+
+
 def memory(stack):
     """The guest memory budget of a case on `stack` (MiB)."""
-    hugepages = sum(size * count for size, count in stacks.HUGEPAGES[stack].items()) // 1024
+    hugepages = sum(size * count for size, count in stacks.hugepages(stack, own_pages(stack)).items()) // 1024
     namespace = BLOCKS * BLOCK_SIZE >> 20
     return dict(guest_mib=GUEST_MIB, hugepages_mib=hugepages, namespace_mib=namespace,
-                spdk_own_eal=dict(mem_size_mib=MEM_MIB, pages="anonymous 4 KiB (--no-huge --legacy-mem)"),
-                spdk_stack_eal="the stack's EAL hugepages (--mem-size does not apply)",
-                perf_mib=PERF_MEM_MIB,
-                left_mib=GUEST_MIB - hugepages - MEM_MIB - PERF_MEM_MIB)
+                spdk_eal="SPDK's own" if stack in SPDK_EAL else "the stack's (--mem-size does not apply)",
+                spdk_own_mib=MEM_MIB if stack in SPDK_EAL else 0, perf_mib=PERF_MEM_MIB,
+                left_mib=GUEST_MIB - hugepages - PERF_MEM_MIB)
 
 
 class BuildError(ValueError):
@@ -247,6 +254,9 @@ class SpdkPlugin(HostPlugin):
         if key not in self.verified:
             self.verified[key] = build_identity(case, built)
         self.identities[case.name] = self.verified[key]
+
+    def hugepages(self, case):
+        return own_pages(case.stack)
 
     def guest_config(self, case, built):
         config = dict(stock=case.variant.name == STOCK, port=PORT, nqn=NQN, serial=SERIAL, block_size=BLOCK_SIZE,

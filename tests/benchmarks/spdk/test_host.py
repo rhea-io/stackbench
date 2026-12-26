@@ -157,9 +157,14 @@ class PlanTest(unittest.TestCase):
 
     def test_memory_budget(self):
         linux, ntcp, tas = (HOST["memory"](stack) for stack in ("linux", "ntcp", "tas"))
-        self.assertEqual((linux["guest_mib"], linux["hugepages_mib"], linux["namespace_mib"]), (32768, 0, 1024))
-        self.assertEqual(ntcp["hugepages_mib"], 8192)
+        # on Linux SPDK's own EAL takes 3 GiB of hugepages; on ntcp and TAS SPDK allocates from the stack's
+        self.assertEqual((linux["guest_mib"], linux["hugepages_mib"], linux["namespace_mib"]), (32768, 3072, 1024))
+        self.assertEqual((ntcp["hugepages_mib"], ntcp["spdk_own_mib"]), (8192, 0))
         self.assertEqual(tas["hugepages_mib"], 8192 + 8192)
+        cases = planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2, 4], everything=True)
+        self.assertEqual({(case.stack, *PLUGIN.hugepages(case).items()) for case in cases},
+                         {(stack, *([(2048, 1536)] if stack in ("linux", "gvisor", "caladan", "vpp") else []))
+                          for stack in stacks.STACKS})
         # the namespace fits SPDK's own memory, and the guest keeps room beside every stack's
         self.assertLess(linux["namespace_mib"], HOST["MEM_MIB"])
         self.assertGreater(min(m["left_mib"] for m in map(HOST["memory"], stacks.STACKS)), 8192)

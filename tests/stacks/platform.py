@@ -17,8 +17,8 @@ chose (pin_client_irqs()).
 import json
 import re
 
-from . import (DPDK, HUGEPAGE_MOUNTS, HUGEPAGES, PREFIX, RDMA_MODULES, SERVER_ADDRESS, StackError, cpu_list,
-               native_owners, require)
+from . import (DPDK, HUGEPAGE_MOUNTS, PREFIX, RDMA_MODULES, SERVER_ADDRESS, StackError, cpu_list,
+               hugepages as stack_hugepages, native_owners, require)
 from .native import MTCP_NAMESPACE, MTCP_PORT
 
 GVISOR_OFFLOADS = ("tso", "gso", "gro", "lro")
@@ -218,9 +218,10 @@ def server_interface(stack, owners, guest, interface):
         offloads_off(guest, interface, GVISOR_OFFLOADS)
 
 
-def hugepages(stack, guest, record):
-    """Check the pages the case's kernel parameters reserved and mount them."""
-    for size, count in sorted(HUGEPAGES[stack].items()):
+def hugepages(stack, guest, record, more=None):
+    """Check the pages the case's kernel parameters reserved, the application's own <more> among them, and
+    mount them."""
+    for size, count in sorted(stack_hugepages(stack, more).items()):
         path = guest.path(f"/sys/kernel/mm/hugepages/hugepages-{size}kB/nr_hugepages")
         reserved = int(path.read_text())
         require(reserved == count, f"{reserved} guest {size} kB hugepages reserved, {count} expected")
@@ -248,16 +249,16 @@ def discovery_namespace(guest, interface, mac, record):
     record["namespace"] = namespace
 
 
-def setup(stack, owners, guest, interface, mac, paths, record):
+def setup(stack, owners, guest, interface, mac, paths, record, more=None):
     """The stack's platform after the reachability check and the removal of the
-    server VF's kernel address: RDMA modules and hugepages for DPDK stacks,
-    mTCP's discovery namespace, Caladan's modules."""
+    server VF's kernel address: RDMA modules for DPDK stacks, the hugepages (with the
+    application's own, <more>), mTCP's discovery namespace, Caladan's modules."""
     if stack in DPDK:
         for module in RDMA_MODULES:
             guest.call(["modprobe", module], "modprobe")
         require(list(guest.path("/dev/infiniband").glob("uverbs*")), "no RDMA userspace verbs device")
         record["rdma_modules"] = list(RDMA_MODULES)
-        hugepages(stack, guest, record)
+    hugepages(stack, guest, record, more)
     if stack == "mtcp":
         discovery_namespace(guest, interface, mac, record)
     if stack == "caladan":

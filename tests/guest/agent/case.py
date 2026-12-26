@@ -599,6 +599,10 @@ class CaseRunner:
         paths = self.spec["paths"]
         return {**paths.get("passthru", {}), **paths.get("framework", {})}
 
+    def plugin_hugepages(self):
+        """The hugepages the plugin's server takes itself (HostPlugin.hugepages()), as the spec names them."""
+        return {int(size): count for size, count in self.spec["plugin"].get("hugepages", {}).items()}
+
     def platform(self, vfs):
         # An ntcp case records the ntcp revision it was built from (harness/plan.py sources()).
         rev = self.case.get("ntcp_rev") if self.stack == "ntcp" else None
@@ -628,10 +632,11 @@ class CaseRunner:
                     for module in stacks.RDMA_MODULES:
                         self.system.call(["modprobe", module], "modprobe")
                     record["rdma_modules"] = list(stacks.RDMA_MODULES)
-                bare_node.reserve_hugepages(self.stack, self.system, record, self.site["server"]["numa_node"])
+            bare_node.reserve_hugepages(self.stack, self.system, record, self.site["server"]["numa_node"],
+                                        self.plugin_hugepages())
         else:
             stack_platform.setup(self.stack, self.case["owners"], self.system, vfs["server"]["interface"],
-                                 vfs["server"]["mac"], self.paths(), record)
+                                 vfs["server"]["mac"], self.paths(), record, self.plugin_hugepages())
         directory = self.work / "native"
         directory.mkdir(parents=True, exist_ok=True)
         native = stack_native.configure(self.stack, self.case["owners"], directory, self.paths(),

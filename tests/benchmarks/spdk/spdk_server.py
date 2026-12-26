@@ -3,6 +3,8 @@ and its JSON configuration, for the guest module (guest.py) and for bin/stackben
 which has this file beside it. The guest module's settings are host.py's; launch_config() makes the launcher's."""
 from signal import SIGINT
 
+from stacks import HUGEPAGE_MOUNTS
+
 NAME = "nvmf_tgt_userspace"
 EXECUTABLE = "bin/nvmf_tgt_userspace"
 STOCK_EXECUTABLE = "bin/nvmf_tgt"
@@ -43,6 +45,11 @@ CACHED_SMALL, CACHED_LARGE = 320, 96
 # queue depth and one) and the rest (its messages, the bdev layer's I/Os, the poll groups'), 195 MiB with one owner.
 PDU_BYTES = 1072
 OTHER_MIB = 512
+# The stacks on which SPDK starts EAL (nvmf_main.c: nothing in the target has started one before spdk_app_start(); it
+# logs "EAL initialized by SPDK"). On the others the stack's library has, on TAS as a secondary process of tas-dp's.
+SPDK_EAL = ("linux", "gvisor", "caladan", "vpp")
+# The size of the pages it takes its memory in there, in KiB.
+PAGE_KIB = 2048
 
 
 def target_config(config, address):
@@ -76,10 +83,14 @@ def lcores(owners, cpus):
 def argv(variant, owners, cpus, mem_mib, rpc, config, native_args=(), stock=False):
     """The target of the variant <variant> (its store path) with <owners> reactors on <cpus>, its JSON-RPC socket
     <rpc> and its configuration file <config>; <stock>: upstream's nvmf_tgt with the same SPDK options. Where the
-    stack's library starts EAL (nvmf_main.c logs which), --mem-size, --lcores, --no-pci, --env-context and
-    --iova-mode do nothing: SPDK allocates from that EAL's memory and takes its lcores, --owners of them."""
-    spdk = ["--no-pci", "--mem-size", str(mem_mib), "--lcores", lcores(owners, cpus),
-            "--env-context=--no-huge --legacy-mem", "--iova-mode", "va", "--num-trace-entries", "0",
+    stack's library starts EAL (nvmf_main.c logs which), --mem-size, --huge-dir, --lcores, --no-pci and --iova-mode do
+    nothing: SPDK allocates from that EAL's hugepages and takes its lcores, --owners of them. Where SPDK does
+    (SPDK_EAL), its memory is <mem_mib> of hugepages (own_pages()), its own default: all of them mapped and populated as
+    it starts, which fails without enough free ones, and each file unlinked before (lib/env_dpdk/init.c --huge-unlink),
+    so that none outlives the target. They come from the mount of 2 MiB pages alone: with one of 1 GiB pages beside it,
+    DPDK's mempools would take those first, beyond --mem-size (rte_mempool.c rte_mempool_populate_default())."""
+    spdk = ["--no-pci", "--mem-size", str(mem_mib), "--huge-dir", HUGEPAGE_MOUNTS[PAGE_KIB],
+            "--lcores", lcores(owners, cpus), "--iova-mode", "va", "--num-trace-entries", "0",
             "--disable-cpumask-locks", "--rpc-socket", str(rpc), "--config", str(config)]
     if stock:
         if native_args:
@@ -91,6 +102,12 @@ def argv(variant, owners, cpus, mem_mib, rpc, config, native_args=(), stock=Fals
         # nvmf_main.c splits --socket-mux-extras at spaces
         raise ValueError(f"native arguments {spaced} do not survive --socket-mux-extras")
     return command + ["--socket-mux-extras", " ".join(native_args)] if native_args else command
+
+
+def own_pages(stack, mem_mib):
+    """The hugepages SPDK's EAL takes on <stack> beside the stack's own, for a --mem-size of <mem_mib>: {size in KiB:
+    count}."""
+    return {PAGE_KIB: -(-mem_mib * 1024 // PAGE_KIB)} if stack in SPDK_EAL else {}
 
 
 def launch_config(settings, connections, owners, port):
