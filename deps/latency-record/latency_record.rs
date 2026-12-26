@@ -42,9 +42,10 @@ pub const H_MAX_FRAME_DATA: Field = Field(6, 32, 32); // most octets of data one
 pub const H_STOP_THRESHOLD: Field = Field(7, 0, 64); // shortest stop the clock watcher writes
 pub const H_PLACE_START: Field = Field(8, 0, 64); // words of F that ntcp had written
 pub const H_PLACE_END: Field = Field(9, 0, 64);
-pub const FLAG_TAKEN: u64 = 1; // section TAKEN holds every interval in which something else had the server's CPU
-pub const FLAG_COUNTS: u64 = 2; // the words from COUNTS_AT on are filled in: always
-pub const FLAG_READINGS: u64 = 4; // the words from H_SERVER_CPU on are filled in: always without FLAG_TAKEN
+// Both are always set. Bit 0, the last stream and the last section are unused and 0: what else had the server's CPU is in
+// a file of its own, which stackbench-linux-record writes.
+pub const FLAG_COUNTS: u64 = 2; // the words from COUNTS_AT on are filled in
+pub const FLAG_READINGS: u64 = 4; // the words from H_SERVER_CPU on are filled in
 
 // Counters: two words each, at the window's start and at its end.
 pub const COUNTERS_AT: usize = 10;
@@ -55,7 +56,7 @@ pub const COUNTER_RECEIVED: usize = 3; // frames all drives received, ACKs inclu
 pub const COUNTER_REQUESTS: usize = 4; // requests the application served
 pub const COUNTER_FLUSHES: usize = 5; // times at least one staged frame went to the driver
 
-// Entries lost, a word for each stream: F, S, R, X, clock pairs, stops, CPU taken.
+// Entries lost, a word for each stream: F, S, R, X, clock pairs, stops, unused (0).
 pub const LOST_AT: usize = 22;
 pub const STREAMS: usize = 7;
 
@@ -73,7 +74,7 @@ pub const SECTION_CONN_START: usize = 4; // every connection open at the window'
 pub const SECTION_CONN_END: usize = 5;
 pub const SECTION_PAIRS: usize = 6;
 pub const SECTION_STOPS: usize = 7;
-pub const SECTION_TAKEN: usize = 8;
+pub const SECTION_UNUSED: usize = 8; // no entries
 
 // What became of each stream's entries (F: words), three words each in the order of LOST_AT: produced, taken out of the
 // buffer, written to disk. Each from a counter of its own; all three must be the section's number of entries.
@@ -171,10 +172,6 @@ pub const PAIR_BEFORE: Field = Field(0, 0, 64);
 pub const PAIR_CARD: Field = Field(1, 0, 64);
 pub const PAIR_AFTER: Field = Field(2, 0, 64);
 
-// Stops of the whole machine, and intervals in which the server's CPU alone was taken.
+// Stops of the whole machine.
 pub const STOP_BEGIN: Field = Field(0, 0, 64);
 pub const STOP_END: Field = Field(1, 0, 64);
-pub const TAKEN_SOURCE: Field = Field(2, 0, 32); // begin and end as a stop's
-pub const TAKEN_ZERO: Field = Field(2, 32, 32);
-pub const TAKEN_INTERRUPT: u64 = 1;
-pub const TAKEN_THREAD: u64 = 2;
