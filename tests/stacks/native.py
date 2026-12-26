@@ -1096,7 +1096,7 @@ kern.ipc.somaxconn={SOMAXCONN}
             | shim) + "\n")
         native.env["NTCP_MUX_CONFIG"] = config
     elif stack == "gvisor":
-        native.env.update(GOMAXPROCS=str(workers), GVISOR_INTERFACE=server.interface,
+        native.env.update(GOMAXPROCS=str(2 * workers), GVISOR_INTERFACE=server.interface,
                           GVISOR_ADDRESS=f"{server.address}/{server.prefix}", GVISOR_GATEWAY=server.peer)
         if server.buffers is not None:
             # all of it payload, which an accepted connection has from its start on; its receive buffer is what the
