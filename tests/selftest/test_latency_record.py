@@ -9,6 +9,7 @@ from bisect import bisect_right
 import copy
 import csv
 from dataclasses import dataclass
+from itertools import accumulate
 import os
 from pathlib import Path
 import random
@@ -360,6 +361,25 @@ def held() -> Setup:
     return load(19, hold=0.2)
 
 
+def held_and_joined() -> Setup:
+    """ntcp holds back every answer. Requests come in pairs, a part of the second one in the first one's frame: if the rest
+    comes in time, the first answer is held when the second one is written, which joins it."""
+    rng = random.Random(20)
+    frames: list[Frame] = []
+    ends: dict[int, list[int]] = {c: [0] for c in range(64)}
+    t = 0
+    for i in range(1200):
+        t += round(rng.expovariate(200_000 / TSC_HZ))
+        c = i % 64
+        begin = ends[c][-1]
+        first = begin + rng.randrange(20, 60)
+        middle = first + rng.randrange(1, 20)
+        end = middle + rng.randrange(1, 40)
+        frames += [Frame(t, c, begin, middle), Frame(t + rng.randrange(500, 4 * US), c, middle, end)]
+        ends[c] += [first, end]
+    return Setup(spaced(frames), {c: e[1:] for c, e in ends.items()}, t + MS, hold=1)
+
+
 def in_the_middle() -> Setup:
     """The recorder starts and ends while requests are open."""
     s = load(20, rate=780_000, connections=60)
@@ -424,6 +444,14 @@ def rare(o: Outcome, kind: int, arg: int | None = None) -> int:
     return sum(x[0] == kind and (arg is None or x[1] == arg) for x in o.server.rec.x)
 
 
+def joined(o: Outcome) -> int:
+    """Held answers with the start of the one before: that moves on when an answer leaves."""
+    assert o.server.rec is not None
+    f = o.server.rec.f
+    starts = [f[i + 1] for i, w in enumerate(f) if w >> 32 & 0xFFFF == 0xFFFF and f[i + 1] >> 49 & 1]
+    return len(starts) - len(set(starts))
+
+
 CASES: dict[str, tuple[Callable[[], Setup], Callable[[Outcome], bool]]] = {
     "quiet": (quiet, lambda o: rounds_up_to(o) == 1 and o.requests == 900),
     "load": (load, lambda o: o.check("requests_whose_answer_waited_after_its_write") > 100
@@ -446,6 +474,7 @@ CASES: dict[str, tuple[Callable[[], Setup], Callable[[Outcome], bool]]] = {
     "not recorded": (not_recorded, lambda o: o.table["share.preemption"] == ["not_recorded"] * 3),
     "openings": (openings, lambda o: rare(o, 5) >= 5 and rare(o, 6) >= 5),
     "held": (held, lambda o: o.check("answers_held") > 500),
+    "held and joined": (held_and_joined, lambda o: joined(o) > 20),
     "in the middle": (in_the_middle, lambda o: o.check("requests_left_out_arrived_before_window") > 0
                       and o.check("requests_left_out_answered_after_window") > 0),
     "other order": (other_order, lambda o: rounds_up_to(o) >= 300),
@@ -505,6 +534,38 @@ class TruthTest(Program):
             fine = sum(float(table[f"share.{n}"][column]) for n in PARTS)
             self.assertAlmostEqual(whole, 1, places=5)
             self.assertAlmostEqual(fine, 1, places=5)
+
+    def test_the_bound_of_preemption(self) -> None:
+        names = [f"interrupt.{n}" for n in ("timer", "reschedule", "function_call", "tlb", "devices", "other")]
+        names += [f"softirq.{n}" for n in ("hi", "timer", "net_tx", "net_rx", "block", "irq_poll", "tasklet", "sched", "hrtimer", "rcu")]
+        names += ["involuntary_switch"]
+        o = compare(self.program, not_recorded(), self.path)
+        record = copy.deepcopy(o.server.rec)
+        assert record is not None
+        window_ns = (record.header["end"] - record.header["start"]) * NS
+        changes = sorted(change for row in o.server.truth() for change in ((row["arrival"], 1), (row["handed_over"], -1)))
+        alive = max(accumulate(by for _, by in changes))
+        for what, grown, reaches, above in (
+                ("nothing", {}, "no", False), ("a timer", {0: 1}, "yes", False), ("a softirq for frames", {9: 1}, "yes", True),
+                ("a switch", {16: 1, 17: 9000}, "yes", False), ("a long switch", {16: 1, 17: 90_000}, "yes", True),
+                ("each another number", {row: row + 1 for row in range(17)}, "yes", True)):
+            with self.subTest(what):
+                record.readings[:18] = [[70, 70 + grown.get(row, 0)] for row in range(18)]
+                done, path, _ = run_program(self.program, record, o.server.unaligned(), self.path)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                with path.open() as f:
+                    table = {row[0]: row[1] for row in csv.reader(f)}
+                self.assertEqual((table["bound.server_cpu"], table["bound.server_thread"]), ("7", "4321"))
+                self.assertEqual(float(table["bound.run_queue_wait.ns"]), grown.get(17, 0))
+                most = [grown.get(row, 0) * {9: 2_000_000, 16: 5000}.get(row, 20_000) for row in range(17)]
+                self.assertEqual([int(table[f"bound.{name}.count"]) for name in names], [grown.get(row, 0) for row in range(17)])
+                self.assertEqual([float(table[f"bound.{name}.at_most_ns"]) for name in names], most)
+                self.assertAlmostEqual(float(table["bound.share_of_window"]), (sum(most) + grown.get(17, 0)) / window_ns, places=5)
+                self.assertTrue(alive <= int(table["bound.most_requests_alive"]) <= alive + 12)  # it counts in steps of 7 us
+                self.assertEqual(table["bound.could_reach_p99"], reaches)
+                self.assertEqual(table.get("bound.preemption"), "ABOVE 1 %" if above else None)
+        recorded = compare(self.program, taken(), self.path).table
+        self.assertFalse([name for name in recorded if name.startswith("bound.")])
 
     def test_an_old_table_is_kept_and_named(self) -> None:
         server = Server(quiet())
@@ -664,6 +725,27 @@ def damaged() -> dict[str, tuple[str, Callable[[Record], object], str]]:
     def header(**values: int) -> Callable[[Record], object]:
         return lambda r: r.header.update(values)
 
+    def miscounted(stream: int, step: int) -> Callable[[Record], object]:
+        return lambda r: r.miscounted[stream].__setitem__(step, 1)
+
+    def read_at(i: int, by: int) -> Callable[[Record], object]:
+        return lambda r: r.reading_times.__setitem__(i, r.header[("start", "end")[i]] + by)
+
+    def count_goes_back(row: int) -> Callable[[Record], object]:
+        return lambda r: r.readings.__setitem__(row, [5, 4])
+
+    def another_thread(r: Record) -> None:
+        r.readings[18][1] = r.readings[18][0] + round((r.header["end"] - r.header["start"]) * NS * 0.79)
+
+    def at_a_closing(field: int) -> Callable[[Record], object]:
+        return lambda r: next(x for x in r.x if x[0] == 6).__setitem__(field, 1 << 32)
+
+    def held_answers(r: Record) -> list[int]:
+        return [i for i, w in enumerate(r.f) if w >> 32 & 0xFFFF == 0xFFFF and r.f[i + 1] >> 49 & 1]
+
+    def held_in_order(r: Record) -> None:
+        r.f[held_answers(r)[5] + 1] |= 1 << 48
+
     def wider_window(r: Record) -> None:
         del r.pairs[-3:]
 
@@ -715,8 +797,26 @@ def damaged() -> dict[str, tuple[str, Callable[[Record], object], str]]:
         "an unknown rare entry": ("backlog", lambda r: r.x[0].__setitem__(0, 9), "unknown kind"),
         "a held answer without a write": ("held", hold_nobody, "fit no write|wrote twice"),
         "octets that no frame brought": ("lost", drop_early, "octets that no frame brought"),
-        "another version": ("load", header(version=2), "version 2"),
+        "a frame with more data than one can carry": ("even", header(max_data=255), "a frame in order ends 256 octets on"),
+        "ntcp's position at the end, 2^32 on": ("load", change("conn_end", 3, 4, 1 << 32), "at the window's end, ntcp says"),
+        "ntcp's position at a closing": ("openings", at_a_closing(7), "differ at its closing: frames"),
+        "the application's position at a closing": ("openings", at_a_closing(8), "differ at its closing: requests"),
+        "a held answer in order": ("held", held_in_order, "a held answer of fd [0-9]+ with a frame's fields"),
+        "held answers counted as frames": ("held", lambda r: count_down(r, 0, -len(held_answers(r))),
+                                           "frames with data in the file, but the counter"),
+        "version 1": ("load", header(version=1), "version 1 with a header"),
+        "no counts per stream": ("load", header(flags=1), "didn't fill in its counts"),
+        "neither T nor the kernel's counts": ("bound", header(flags=2), "tell what else had the server's CPU"),
+        "the first reading in the window": ("bound", read_at(0, 1), "read inside the window"),
+        "the second reading in the window": ("bound", read_at(1, -1), "read inside the window"),
+        "another thread's time": ("bound", another_thread, "ran for 79.0 % of the window"),
     }
+    out |= {f"{stream} {what}": ("load", miscounted(i, step), f" {stream} entries in the file, but")
+            for i, stream in enumerate(("F", "S", "R", "X", "clock pair", "stop", "CPU taken"))
+            for step, what in enumerate(("produced", "taken out", "on disk"))}
+    out |= {f"the kernel's count {row} goes back": ("bound", count_goes_back(row), f"the kernel's count {row} goes back")
+            for row in range(19)}
+    out |= {f"counter {i} goes back": ("load", lambda r, i=i: r.counters[i].reverse(), f"counter {i} goes back") for i in (0, 3, 4, 5)}
     return out
 
 
@@ -751,7 +851,8 @@ def busy_end() -> Setup:
 
 RECORDS: dict[str, Callable[[], Setup]] = {
     "load": lambda: load(length=6 * MS), "idle": idle_seconds, "backlog": backlog, "taken": taken, "slow": slow_path,
-    "held": lambda: load(19, hold=0.2, length=4 * MS), "lost": lost_frame, "even": even_octets, "busy end": busy_end}
+    "held": lambda: load(19, hold=0.2, length=4 * MS), "lost": lost_frame, "even": even_octets, "busy end": busy_end,
+    "bound": lambda: load(17, length=4 * MS, taken_recorded=False), "openings": openings}
 
 
 class DamageTest(Program):
@@ -788,6 +889,14 @@ class DamageTest(Program):
     def test_another_number_of_shared_frames_is_refused(self) -> None:
         record, unaligned = self.record("load")
         self.refused(record, unaligned + 20, "don't end where a frame ends, 20 are expected")
+
+    def test_bits_without_a_meaning_are_refused(self) -> None:
+        record, unaligned = self.record("taken")
+        raw = record.to_bytes()
+        taken_at = int.from_bytes(raw[256 + 8 * 24:][:8], "little")
+        for what, at, reason in (("section table", 256 + 23, "section F .* has entries of"), ("T", taken_at + 23, "entry 0 of T has the unknown")):
+            with self.subTest(what):
+                self.refused(record, unaligned, reason, raw[:at] + b"\x80" + raw[at + 1:])
 
     def test_a_file_cut_off_or_with_a_tail_is_refused(self) -> None:
         record, unaligned = self.record("load")

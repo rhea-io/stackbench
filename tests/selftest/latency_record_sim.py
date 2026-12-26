@@ -74,6 +74,8 @@ class Connection:
     newest: int = 0
     buffered: int = 0  # octets the application has read
     served: int = 0
+    answered: int = 0  # octets of the answers written so far, each as long as its request
+    holding: int = 0  # the last of these, which ntcp holds back
     kept: list[Request] = field(default_factory=list)
     ready: bool = False
     told: bool = False  # data came since its last read
@@ -95,6 +97,9 @@ class Record:
     pairs: list[list[int]] = field(default_factory=list)
     stops: list[tuple[int, int]] = field(default_factory=list)
     taken: list[tuple[int, int, int]] = field(default_factory=list)
+    miscounted: list[list[int]] = field(default_factory=lambda: [[0, 0, 0] for _ in range(7)])  # F S R X P W T: produced, emptied, on disk
+    reading_times: list[int] = field(default_factory=lambda: [0, 0])
+    readings: list[list[int]] = field(default_factory=lambda: [[0, 0] for _ in range(19)])
 
     def to_bytes(self) -> bytes:
         sections = [
@@ -110,7 +115,7 @@ class Record:
         ]
         h = self.header
         head = struct.pack("<8sIIQQQQIIQQQ", b"SBLATREC", h["version"], 4096, h["tsc_hz"], h["card_hz"], h["start"], h["end"],
-                           h["flags"], MAX_FRAME_DATA, h["stop_threshold"], h["place_start"], h["place_end"])
+                           h["flags"], h["max_data"], h["stop_threshold"], h["place_start"], h["place_end"])
         head += b"".join(struct.pack("<QQ", *c) for c in self.counters) + struct.pack("<7Q", *self.lost)
         head = head.ljust(256, b"\0")
         body = bytearray()
@@ -118,6 +123,11 @@ class Record:
             body += b"\0" * (-(4096 + len(body)) % 64)
             head += struct.pack("<QQII", 4096 + len(body), count, size, 0)
             body += data
+        head = head.ljust(512, b"\0")
+        for section, off in zip((self.f, self.s, self.r, self.x, self.pairs, self.stops, self.taken), self.miscounted):
+            head += struct.pack("<3Q", *(len(section) + n for n in off))
+        head = head.ljust(704, b"\0") + struct.pack("<IIQQQ", 7, 4321, *self.reading_times, 0)
+        head += b"".join(struct.pack("<QQ", *row) for row in self.readings)
         return head.ljust(4096, b"\0") + bytes(body)
 
 
@@ -291,8 +301,8 @@ class Server:
         return [[c.fd, c.slot, c.first, (c.first + c.accepted) & 0xFFFFFFFF, c.buffered, c.served] for c in self.conns.values()]
 
     def begin_record(self) -> None:
-        self.rec = Record({"version": 1, "tsc_hz": TSC_HZ, "card_hz": CARD_HZ, "start": self.t, "end": 0,
-                           "flags": int(self.setup.taken_recorded), "stop_threshold": 20 * US, "place_start": self.place,
+        self.rec = Record({"version": 2, "tsc_hz": TSC_HZ, "card_hz": CARD_HZ, "start": self.t, "end": 0,
+                           "flags": 2 | (1 if self.setup.taken_recorded else 4), "max_data": MAX_FRAME_DATA, "stop_threshold": 20 * US, "place_start": self.place,
                            "place_end": 0}, self.counts(), [0] * 7, conn_start=self.table())
         self.last_time = {"S": self.t, "R": self.t}
         self.flushes_seen = self.flushes
@@ -316,6 +326,10 @@ class Server:
             t += s.pair_every
         rec.stops = [(s.start + a, s.start + b) for a, b in s.stops if s.start + b > rec.header["start"] and s.start + a < self.t]
         rec.taken = [(s.start + a, s.start + b, source) for a, b, source in s.taken]
+        if not s.taken_recorded:
+            rec.reading_times = [rec.header["start"] - 20 * US, self.t + 20 * US]
+            ran = round((self.t - rec.header["start"]) / TSC_HZ * 1e9 * 0.97)
+            rec.readings = [[row * 1000, row * 1000 + n] for row, n in enumerate([8, 1, 0, 0, 2, 1, 0, 3] + [0] * 8 + [1, 9000, ran])]
 
     # --- the stack ---
 
@@ -333,6 +347,8 @@ class Server:
         start, place = self.t, self.place
         self.last_round = start
         if self.held:
+            for c in self.conns.values():
+                c.holding = 0
             self.staged += self.held
             self.held = []
             self.staged_writes += 1
@@ -407,8 +423,14 @@ class Server:
         for r in answers:
             r.written = self.t
         self.burst.discard(conn)
+        length = sum(r.end - r.begin for r in answers)
+        c.answered += length
         if self.setup.hold and self.rng.random() < self.setup.hold:
-            self.write_words(0xFFFF << 32 | 40 << 48, 123456 | c.slot << 32 | 1 << 49, 0)
+            # What joins a held answer is written with it: the same start, more octets. The server's stream begins with the
+            # number of the client's, so that a held answer looks like octets the client sent.
+            c.holding += length
+            self.write_words(0xFFFF << 32 | c.holding << 48,
+                             (c.first + c.answered - c.holding) & 0xFFFFFFFF | c.slot << 32 | 1 << 49, 0)
             self.held += answers
             return
         self.staged += answers

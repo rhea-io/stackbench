@@ -20,7 +20,6 @@
 //! Built with overflow checks: arithmetic that may wrap says so.
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)] // some names only the recorder needs
 #[path = "../../deps/latency-record/latency_record.rs"]
 mod latency_record;
 
@@ -40,6 +39,7 @@ const PAIR_MAX_WIDTH_S: f64 = 10e-6; // a clock pair wider than this says too li
 const PAIR_MAX_GAP_S: f64 = 1.0;
 const PAIR_SLACK_S: f64 = 50e-9; // beside the pairs' own widths, before the card's clock counts as having jumped
 const CLOCK_MAX_DEVIATION: f64 = 500e-6; // of the card's clock from its nominal rate
+const ON_CPU_LEAST: f64 = 0.8; // of the window, by the kernel's count: a polling server never sleeps
 const CUT_EDGE_CYCLES: i64 = 500; // how far a stop's edges may reach over a clock read of the server
 
 /// Files written so far: they go too when the program ends early.
@@ -103,7 +103,7 @@ impl<'a> Record<'a> {
         refuse_if!(version != VERSION || bytes != HEADER_BYTES,
             "version {version} with a header of {bytes} bytes, this program reads version {VERSION} with {HEADER_BYTES}");
         let flags = H_FLAGS.get(header);
-        refuse_if!(flags & !FLAG_TAKEN != 0, "unknown flags {flags:#x}");
+        refuse_if!(flags & !(FLAG_TAKEN | FLAG_COUNTS | FLAG_READINGS) != 0, "unknown flags {flags:#x}");
 
         // In the order of their offsets the sections follow each other with at most the padding between them.
         let row = |i: usize| &header[SECTIONS_AT + 3 * i..];
@@ -149,8 +149,13 @@ impl<'a> Record<'a> {
         tsc.wrapping_sub(self.start) as i64
     }
 
-    fn taken_recorded(&self) -> bool {
-        H_FLAGS.get(self.header) & FLAG_TAKEN != 0
+    fn has(&self, flag: u64) -> bool {
+        H_FLAGS.get(self.header) & flag != 0
+    }
+
+    /// Nanoseconds in a cycle.
+    fn ns(&self) -> f64 {
+        1e9 / H_TSC_HZ.get(self.header) as f64
     }
 
     fn counted(&self, id: usize) -> u64 {
@@ -180,8 +185,36 @@ impl<'a> Record<'a> {
         refuse_if!(unstamped != 0, "{unstamped} frames had no stamp of the card");
         let (words, written) = (self.f.len() as u64, H_PLACE_END.get(h).wrapping_sub(H_PLACE_START.get(h)));
         refuse_if!(words != written, "F has {words} words, but ntcp wrote {written}");
-        refuse_if!(!self.taken_recorded() && !self.taken.is_empty(), "section T has entries, but its flag isn't set");
+        refuse_if!(!self.has(FLAG_TAKEN) && !self.taken.is_empty(), "section T has entries, but its flag isn't set");
         refuse_if!(self.s.is_empty() || self.r.is_empty(), "no requests or no rounds");
+        refuse_if!(!self.has(FLAG_COUNTS), "the recorder didn't fill in its counts per stream");
+        let (x, pairs, stops, taken) = (self.x.len(), self.pairs.len(), self.stops.len(), self.taken.len());
+        let entries = [self.f.len(), self.s.len(), self.r.len(), x, pairs, stops, taken];
+        for ((count, entries), stream) in h[COUNTS_AT..].chunks_exact(3).zip(entries).zip(STREAM_NAMES) {
+            refuse_if!(count.iter().any(|&n| n != entries as u64), "{entries} {stream} entries in the file, but {} were \
+                produced, {} taken out of the buffer and {} written to disk", count[0], count[1], count[2]);
+        }
+    }
+
+    /// What the kernel counted between the two readings.
+    fn grown(&self, row: usize) -> u64 {
+        let (first, second) = (self.header[READINGS_AT + 2 * row], self.header[READINGS_AT + 2 * row + 1]);
+        second.checked_sub(first).unwrap_or_else(|| refuse!("the kernel's count {row} goes back from {first} to {second}"))
+    }
+
+    fn check_readings(&self) {
+        refuse_if!(!self.has(FLAG_TAKEN) && !self.has(FLAG_READINGS),
+            "neither stream T nor the kernel's counts tell what else had the server's CPU");
+        if !self.has(FLAG_READINGS) {
+            return;
+        }
+        let (before, after) = (H_READ_BEFORE.get(self.header), H_READ_AFTER.get(self.header));
+        refuse_if!(before > self.start || after < H_WINDOW_END.get(self.header),
+            "the kernel's counts were read inside the window");
+        (0..READINGS).for_each(|row| _ = self.grown(row));
+        let share = self.grown(READING_ON_CPU) as f64 / (self.length as f64 * self.ns());
+        refuse_if!(share < ON_CPU_LEAST, "by the kernel's count the server's thread ran for {:.1} % of the window: the wrong \
+            thread, or the kernel doesn't count", share * 100.0);
     }
 
     fn check_rare_entries(&self) {
@@ -281,6 +314,7 @@ const EMPTY: usize = 5; // a round that found nothing, with the application's wo
 const IDLE: usize = 6; // polling until a round finds something
 const ROUND: usize = 7; // owner = round
 const KINDS: usize = 8;
+const ALIVE_SHIFT: u32 = 14;
 const KIND_SHIFT: u32 = 29;
 const PIECE_LAST: u32 = 1 << 28; // the round's last piece
 const OWNER_MASK: u32 = PIECE_LAST - 1;
@@ -404,6 +438,7 @@ struct Split<'a> {
 
     // For the table.
     totals: Vec<u64>,
+    alive: Vec<i32>, // requests alive in each step of 2^ALIVE_SHIFT cycles, as differences to the step before
     received_frames: u64,
     held_answers: u32,
     late_frames: u32,
@@ -571,6 +606,7 @@ impl<'a> Split<'a> {
             connections.push(Connection::new(fd, slot, first, next, X_B.get(x), X_C.get(x)));
         }
         Split {
+            alive: vec![0; (record.length >> ALIVE_SHIFT) as usize + 2],
             record,
             clocks,
             cuts,
@@ -1433,6 +1469,8 @@ impl Split<'_> {
             let life = self.split(request, p, self.handed_piece[i] as usize, &now);
             if first {
                 self.totals.push(life.total);
+                self.alive[(life.arrival >> ALIVE_SHIFT) as usize] += 1;
+                self.alive[(life.end >> ALIVE_SHIFT) as usize + 1] -= 1;
                 self.during_round += life.during_round as u32;
                 self.over_frames += life.over_frames as u32;
                 self.shares_frame += (self.request_frame[request] & SHARES_FRAME != 0) as u32;
@@ -1470,6 +1508,17 @@ impl Split<'_> {
 
 // ---- The table ----
 
+/// The rows at READINGS_AT, up to READING_SWITCHES.
+const EVENTS: [&str; READING_SWITCHES + 1] = [
+    "interrupt.timer", "interrupt.reschedule", "interrupt.function_call", "interrupt.tlb", "interrupt.devices",
+    "interrupt.other", "softirq.hi", "softirq.timer", "softirq.net_tx", "softirq.net_rx", "softirq.block",
+    "softirq.irq_poll", "softirq.tasklet", "softirq.sched", "softirq.hrtimer", "softirq.rcu", "involuntary_switch",
+];
+// The most that one of them takes: ASSUMED, not measured.
+const INTERRUPT_HIGHEST_NS: f64 = 20e3; // softirqs too
+const NET_RX_HIGHEST_NS: f64 = 2e6; // the kernel's limit, netdev_budget_usecs = 2 ticks, at HZ = 1000
+const SWITCH_HIGHEST_NS: f64 = 5e3; // away and back; the time between is the measured wait on the run queue
+
 /// As C's "%.12g".
 fn general(value: f64) -> String {
     let scientific = format!("{value:.11e}");
@@ -1484,7 +1533,7 @@ fn general(value: f64) -> String {
 
 fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: u64) -> String {
     let (record, clocks) = (&split.record, &split.clocks);
-    let ns = 1e9 / H_TSC_HZ.get(record.header) as f64;
+    let ns = record.ns();
     let mut out = "name,all,around_p50,around_p99\n".to_string();
     let mut row = |name: &str, values: [String; 3]| out += &format!("{name},{}\n", values.join(","));
 
@@ -1497,7 +1546,7 @@ fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: u64)
     let fine = PARTS.iter().filter(|part| part.contains('.'));
     for name in whole.iter().chain(&["queueing.interrupt"]).chain(fine) {
         let share = |group: &Group| match *name {
-            "preemption" if !record.taken_recorded() => "not_recorded".to_string(),
+            "preemption" if !record.has(FLAG_TAKEN) => "not_recorded".to_string(),
             // ntcp polls its card: no interrupt works for a request. A stack with interrupts needs entries of its own.
             "queueing.interrupt" => "0".to_string(),
             _ => format!("{:.6}", group.share(name)),
@@ -1541,6 +1590,39 @@ fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: u64)
         ("frames_after_their_round_within_clock_error", split.late_frames as f64),
     ] {
         row(&format!("check.{name}"), [general(value), String::new(), String::new()]);
+    }
+    if record.has(FLAG_TAKEN) {
+        return out;
+    }
+
+    // Without stream T: what else can have had the CPU at most. An event that came while the CPU idled counts too.
+    let mut row = |name: &str, value: String| row(&format!("bound.{name}"), [value, String::new(), String::new()]);
+    let (mut events, mut total) = (0, record.grown(READING_WAIT) as f64);
+    row("server_cpu", H_SERVER_CPU.get(record.header).to_string());
+    row("server_thread", H_SERVER_THREAD.get(record.header).to_string());
+    row("run_queue_wait.ns", general(total));
+    for (i, name) in EVENTS.iter().enumerate() {
+        let highest = match i {
+            READING_NET_RX => NET_RX_HIGHEST_NS,
+            READING_SWITCHES => SWITCH_HIGHEST_NS,
+            _ => INTERRUPT_HIGHEST_NS,
+        };
+        let count = record.grown(i);
+        events += count;
+        total += count as f64 * highest;
+        row(&format!("{name}.count"), count.to_string());
+        row(&format!("{name}.at_most_ns"), general(count as f64 * highest));
+    }
+    let share = total / (record.length as f64 * ns);
+    let most_alive = split.alive.iter().scan(0, |alive, step| { *alive += step; Some(*alive) }).max().unwrap() as u64;
+    // An event delays the requests that are alive at its end.
+    let reaches = events as u128 * most_alive as u128 * 1000 >= split.totals.len() as u128;
+    row("events", events.to_string());
+    row("most_requests_alive", most_alive.to_string());
+    row("could_reach_p99", if reaches { "yes" } else { "no" }.to_string());
+    row("share_of_window", format!("{share:.6}"));
+    if share > 0.01 {
+        row("preemption", "ABOVE 1 %".to_string());
     }
     out
 }
@@ -1609,6 +1691,7 @@ fn main() {
     drop(bytes);
     let record = Record::new(&words, size);
     record.check_header();
+    record.check_readings();
     record.check_rare_entries();
     let clocks = Clocks::new(&record);
     let mut split = Split::new(record, clocks, requests_path.is_some());
