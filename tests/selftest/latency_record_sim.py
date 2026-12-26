@@ -1,4 +1,4 @@
-"""A made-up server that writes a latency record (tests/trace/latency_record.h) and knows the truth about every request.
+"""A made-up server that writes a latency record (deps/latency-record) and knows the truth about every request.
 
 It plays one CPU step by step: frames arrive at a card, a poll loop in ntcp's manner takes them in rounds, an application
 in masstree's manner serves one request a turn, answers are staged and flushed. Two things come out of one play: the

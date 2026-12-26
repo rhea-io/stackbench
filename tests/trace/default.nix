@@ -2,18 +2,18 @@
 # - stackbench-ebpf-trace (CO-RE eBPF collector, Nix-sandbox-safe, no /sys/kernel/btf/vmlinux)
 # - stackbench-trace-ctrl (mmap control window helper: init/open/close/pulse)
 # - stackbench-trace-join (offline joiner; its 5-bucket sum == latency check is an arithmetic self-check)
-# - stackbench-latency-split (offline breakdown of a latency recorder's file, latency_record.h: a program of its own)
+# - stackbench-latency-split (offline breakdown of a latency recorder's file, deps/latency-record: a program of its own)
 { pkgs }:
 let
   inherit (pkgs) lib;
 
   src = lib.fileset.toSource {
-    root = ./.;
+    root = ../..;
     fileset = lib.fileset.unions [
       ./ebpf
       ./join.py
-      ./latency_record.h
-      ./stackbench_latency_split.c
+      ./stackbench_latency_split.rs
+      ../../deps/latency-record/latency_record.rs
     ];
   };
 in
@@ -21,9 +21,11 @@ pkgs.stdenv.mkDerivation {
   pname = "stackbench-latency-trace";
   version = "0.1.0";
   inherit src;
+  sourceRoot = "${src.name}/tests/trace";
 
   nativeBuildInputs = [
     pkgs.bpftools
+    pkgs.rustc
   ];
 
   buildInputs = [
@@ -70,10 +72,9 @@ pkgs.stdenv.mkDerivation {
       -lm
 
     # 6. Compile the offline breakdown of a latency recorder's file
-    $CC -O3 -std=c11 -Wall -Wextra -Werror \
-      stackbench_latency_split.c \
-      -o stackbench-latency-split \
-      -lm
+    rustc --edition 2024 -C opt-level=3 -C codegen-units=1 -C overflow-checks=on -D warnings \
+      stackbench_latency_split.rs \
+      -o stackbench-latency-split
 
     runHook postBuild
   '';

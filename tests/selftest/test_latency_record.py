@@ -42,11 +42,11 @@ def build_program(directory: Path) -> str:
     tools = os.environ.get("STACKBENCH_TRACE_TOOLS")
     if tools and (Path(tools) / "bin" / "stackbench-latency-split").is_file():
         return str(Path(tools) / "bin" / "stackbench-latency-split")
-    cc = shutil.which("cc") or shutil.which("gcc")
-    assert cc, "a C compiler is required when stackbench-latency-split isn't in STACKBENCH_TRACE_TOOLS"
+    rustc = shutil.which("rustc")
+    assert rustc, "rustc is required when stackbench-latency-split isn't in STACKBENCH_TRACE_TOOLS"
     out = directory / "stackbench-latency-split"
-    subprocess.run([cc, "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", str(TESTS_ROOT / "trace" / "stackbench_latency_split.c"),
-                    "-o", str(out), "-lm"], check=True)
+    subprocess.run([rustc, "--edition", "2024", "-C", "opt-level=3", "-C", "codegen-units=1", "-C", "overflow-checks=on",
+                    "-D", "warnings", str(TESTS_ROOT / "trace" / "stackbench_latency_split.rs"), "-o", str(out)], check=True)
     return str(out)
 
 
