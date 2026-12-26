@@ -100,8 +100,8 @@ class Record:
     conn_end: list[list[int]] = field(default_factory=list)
     pairs: list[list[int]] = field(default_factory=list)
     stops: list[tuple[int, int]] = field(default_factory=list)
-    taken: list[tuple[int, int, int]] = field(default_factory=list)
-    miscounted: list[list[int]] = field(default_factory=lambda: [[0, 0, 0] for _ in range(7)])  # F S R X P W T: produced, emptied, on disk
+    unused: list[tuple[int, int, int]] = field(default_factory=list)  # the last section: always empty
+    miscounted: list[list[int]] = field(default_factory=lambda: [[0, 0, 0] for _ in range(7)])  # F S R X P W, unused: produced, emptied, on disk
     reading_times: list[int] = field(default_factory=lambda: [0, 0])
     readings: list[list[int]] = field(default_factory=lambda: [[0, 0] for _ in range(19)])
 
@@ -115,7 +115,7 @@ class Record:
             (b"".join(struct.pack("<IIIIQQ", *c) for c in self.conn_end), 32, len(self.conn_end)),
             (b"".join(struct.pack("<QQQ", *p) for p in self.pairs), 24, len(self.pairs)),
             (b"".join(struct.pack("<QQ", *p) for p in self.stops), 16, len(self.stops)),
-            (b"".join(struct.pack("<QQII", *p, 0) for p in self.taken), 24, len(self.taken)),
+            (b"".join(struct.pack("<QQII", *p, 0) for p in self.unused), 24, len(self.unused)),
         ]
         h = self.header
         head = struct.pack("<8sIIQQQQIIQQQ", b"SBLATREC", h["version"], 4096, h["tsc_hz"], h["card_hz"], h["start"], h["end"],
@@ -128,19 +128,53 @@ class Record:
             head += struct.pack("<QQII", 4096 + len(body), count, size, 0)
             body += data
         head = head.ljust(512, b"\0")
-        for section, off in zip((self.f, self.s, self.r, self.x, self.pairs, self.stops, self.taken), self.miscounted):
+        for section, off in zip((self.f, self.s, self.r, self.x, self.pairs, self.stops, self.unused), self.miscounted):
             head += struct.pack("<3Q", *(len(section) + n for n in off))
         head = head.ljust(704, b"\0") + struct.pack("<IIQQQ", 7, 4321, *self.reading_times, h["count_from"])
         head += b"".join(struct.pack("<QQ", *row) for row in self.readings)
         return head.ljust(4096, b"\0") + bytes(body)
 
 
-def card_clock(start: int, base: int, ppm: float = 0.0, swing_ppm: float = 0.0, period_s: float = 1.0) -> Callable[[int], int]:
+@dataclass
+class Loader:
+    """What stackbench-linux-record writes beside the record, times in ns of CLOCK_MONOTONIC."""
+    pieces: list[tuple[int, int, int]]  # begin, end, kind: 1 interrupt, 2 thread, 3 softirqs, 5 idle; in the order of their ends
+    clocks: list[tuple[int, int, int]]  # TSC, ns, TSC
+    begin: int
+    end: int
+    tid: int = 4321
+    cpu: int = 7
+    port: int = 0
+    running: int = 4321  # another one than tid: the loader wrote the last piece itself
+    lost: int = 0
+    unmatched: int = 1
+    too_deep: int = 0
+    frames: int = 0  # words of F
+    written_off: int = 0  # the programs' count and the loader's, off the pieces in the file
+    read_off: int = 0
+
+    def to_bytes(self) -> bytes:
+        def block(tag: bytes, data: bytes) -> bytes:
+            return struct.pack("<4sI", tag, len(data)) + data
+        # Above the kind stand the softirqs that ran in the piece, here NET_RX.
+        pieces = [struct.pack("<QQII", begin, end, kind | (kind in (1, 3)) << 11, 99) for begin, end, kind in self.pieces]
+        written, half = len(pieces) - (self.running != self.tid), len(pieces) // 2
+        clocks = [block(b"K", struct.pack("<QQQ", *c)) for c in self.clocks]
+        counters = struct.pack("<4I2Q", self.tid, self.cpu, self.port, 80, self.begin, self.end)
+        counters += struct.pack("<2Q2I144xQ4I56xQ120x", written + self.written_off, self.lost, 0, 0, self.begin, self.running,
+                                self.unmatched, self.too_deep, 0, written + self.read_off)
+        counters += (bytes(256 * self.cpu) + struct.pack("<Q", self.frames)).ljust(256 * 256, b"\0")
+        return b"".join([clocks[0], block(b"T", b"".join(pieces[:half])), *clocks[1:-1], block(b"T", b"".join(pieces[half:])),
+                         clocks[-1], block(b"C", counters)])
+
+
+def card_clock(start: int, base: int, ppm: float = 0.0, swing_ppm: float = 0.0, period_s: float = 1.0,
+               hz: int = CARD_HZ) -> Callable[[int], int]:
     """The card's ticks at a TSC time: a constant deviation and one that swings."""
     def ticks(t: int) -> int:
         s = (t - start) / TSC_HZ
         swing = swing_ppm * 1e-6 * period_s / (2 * math.pi) * (1 - math.cos(2 * math.pi * s / period_s))
-        return base + math.floor(CARD_HZ * (s * (1 + ppm * 1e-6) + swing))
+        return base + math.floor(hz * (s * (1 + ppm * 1e-6) + swing))
     return ticks
 
 
@@ -158,8 +192,7 @@ class Setup:
     pair_width: int = 0
     pair_jitter: float = 0.0  # how far from the middle of a pair the card is read, as a share of the half width
     stops: list[tuple[int, int]] = field(default_factory=list)  # from `start`
-    taken: list[tuple[int, int, int]] = field(default_factory=list)
-    taken_recorded: bool = True
+    taken: Optional[list[tuple[int, int, int]]] = None  # pieces of the loader's file, with their kind; None: no such file
     frame_cost: Callable[[random.Random], int] = lambda rng: 250
     turn_cost: Callable[[random.Random], int] = lambda rng: rng.randrange(1200, 2600)
     freeing: Callable[[int], int] = lambda nth: 0  # cycles of freeing in the n-th turn
@@ -186,11 +219,12 @@ class Server:
         self.t = setup.start
         self.limit = setup.start + setup.length
         # From edge to edge: a moment in which the machine stands still is that, whatever else claims it.
-        edges = sorted({edge for a, b, *_ in (*setup.stops, *setup.taken) for edge in (a, b)})
-        self.cuts = [(setup.start + a, setup.start + b, "preemption.machine_stopped" if stopped else "preemption.cpu_taken")
-                     for a, b in zip(edges, edges[1:])
-                     if (stopped := any(x <= a and b <= y for x, y in setup.stops))
-                     or any(x <= a and b <= y for x, y, _ in setup.taken)]
+        pieces = setup.taken or []
+        claims = {"preemption.machine_stopped": setup.stops, "preemption.cpu_taken": [p[:2] for p in pieces if p[2] != 5],
+                  "sleep": [p[:2] for p in pieces if p[2] == 5]}
+        edges = sorted({edge for spans in claims.values() for span in spans for edge in span})
+        self.cuts = [(setup.start + a, setup.start + b, what) for a, b in zip(edges, edges[1:])
+                     if (what := next((w for w, spans in claims.items() if any(x <= a and b <= y for x, y in spans)), None))]
         self.next_cut = 0
         self.clock = setup.clock or card_clock(setup.start, 5 << 34)
         frames = sorted(setup.frames, key=lambda f: f.arrival)
@@ -215,6 +249,7 @@ class Server:
         self.flushes = self.flushes_seen = 5
         self.data_frames, self.received, self.served = 11, 17, 23
         self.rec: Optional[Record] = None
+        self.loader: Optional[Loader] = None
         self.unseen: set[int] = set()  # frames that waited behind a gap when the recorder began: they have no entry
         self.seen_again = 0  # octets of theirs that came once more while they waited: these copies have one
         self.repeated_in_order = 0  # entries that say "in order" of frames that brought nothing new
@@ -314,8 +349,8 @@ class Server:
     def begin_record(self) -> None:
         self.rec = Record({"version": 2, "tsc_hz": TSC_HZ, "card_hz": CARD_HZ, "start": self.t, "end": 0,
                            "count_from": self.t + self.setup.count_from,
-                           "flags": 2 | (1 if self.setup.taken_recorded else 4), "max_data": MAX_FRAME_DATA, "stop_threshold": 20 * US, "place_start": self.place,
-                           "place_end": 0}, self.counts(), [0] * 7, conn_start=self.table())
+                           "flags": 6, "max_data": MAX_FRAME_DATA, "stop_threshold": 20 * US,
+                           "place_start": self.place, "place_end": 0}, self.counts(), [0] * 7, conn_start=self.table())
         self.unseen = {id(f) for c in self.conns.values() for f in c.early.values()}
         self.last_time = {"S": self.t, "R": self.t}
         self.flushes_seen = self.flushes
@@ -338,11 +373,15 @@ class Server:
             rec.pairs.append([t - half, self.clock(read), t + half])
             t += s.pair_every
         rec.stops = [(s.start + a, s.start + b) for a, b in s.stops if s.start + b > rec.header["start"] and s.start + a < self.t]
-        rec.taken = [(s.start + a, s.start + b, source) for a, b, source in s.taken]
-        if not s.taken_recorded:
-            rec.reading_times = [rec.header["start"] - 20 * US, self.t + 20 * US]
-            ran = round((self.t - rec.header["start"]) / TSC_HZ * 1e9 * 0.97)
-            rec.readings = [[row * 1000, row * 1000 + n] for row, n in enumerate([8, 1, 0, 0, 2, 1, 0, 3] + [0] * 8 + [1, 9000, ran])]
+        rec.reading_times = [rec.header["start"] - 20 * US, self.t + 20 * US]
+        ran = round((self.t - rec.header["start"]) / TSC_HZ * 1e9 * 0.97)
+        rec.readings = [[row * 1000, row * 1000 + n] for row, n in enumerate([8, 1, 0, 0, 2, 1, 0, 3] + [0] * 8 + [1, 9000, ran])]
+        if s.taken is not None:
+            ns = card_clock(s.start, 987 * 10**12, ppm=50, hz=10**9)
+            first, step = rec.header["start"] - MS, (self.t - rec.header["start"] + 2 * MS) // 4
+            self.loader = Loader(
+                [(ns(s.start + a), ns(s.start + b), kind) for a, b, kind in sorted(s.taken, key=lambda p: p[1])],
+                [(t - 30, ns(t), t + 30) for t in range(first, first + 5 * step, step)], ns(first + 100), ns(self.t + MS // 2))
 
     # --- the stack ---
 
@@ -611,12 +650,12 @@ class Server:
         if what in ("preemption.machine_stopped", "preemption.cpu_taken"):
             return what
         if begin >= r.written:
-            return "waiting.answer_held_while_idle" if what in ("poll", "empty") else "queueing.batching.answer_waits"
+            return "waiting.answer_held_while_idle" if what in ("poll", "empty", "sleep") else "queueing.batching.answer_waits"
         if what == "freeing":
             return "queueing.system.freeing"
         if what in ("empty turn", "write"):  # a write outside a request's turn: of kept answers, nobody is served
             return "queueing.system.other"
-        if what == "poll":
+        if what in ("poll", "sleep"):
             return "waiting.poll"
         if what in ("empty", "empty round inside"):
             return "queueing.system.other" if r.readable <= begin else "waiting.poll"

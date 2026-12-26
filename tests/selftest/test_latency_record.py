@@ -26,7 +26,7 @@ if str(TESTS_ROOT) not in sys.path:
     sys.path.append(str(TESTS_ROOT))
 
 from selftest.latency_record_sim import (  # noqa: E402
-    CARD_HZ, MS, PARTS, TSC_HZ, US, Frame, Record, Server, Setup, card_clock, spaced, steady)
+    CARD_HZ, MS, PARTS, TSC_HZ, US, Frame, Loader, Record, Server, Setup, card_clock, spaced, steady)
 
 NS = 1e9 / TSC_HZ
 INVALID = 3
@@ -57,19 +57,23 @@ class Outcome:
     table: dict[str, list[str]]
     errors: dict[str, float]  # largest difference to the truth, ns
     requests: int
+    pieces_met: int  # of the loader's file, by one request at most
 
     def check(self, name: str) -> float:
         return float(self.table[f"check.{name}"][0])
 
 
 def run_program(program: str, record: Record, unaligned: int, directory: Path,
-                raw: bytes | None = None) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
-    paths = [directory / name for name in ("record", "table.csv", "requests.csv")]
+                raw: bytes | None = None, taken: bytes | None = None) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+    paths = [directory / name for name in ("record", "table.csv", "requests.csv", "taken")]
     for path in paths:
         path.unlink(missing_ok=True)
     paths[0].write_bytes(record.to_bytes() if raw is None else raw)
-    done = subprocess.run([program, "--unaligned", str(unaligned), "--requests", str(paths[2]), str(paths[0]), str(paths[1])],
-                          capture_output=True, text=True, timeout=120)
+    argv = [program, "--unaligned", str(unaligned), "--requests", str(paths[2]), str(paths[0]), str(paths[1])]
+    if taken is not None:
+        paths[3].write_bytes(taken)
+        argv += ["--taken", str(paths[3])]
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=120)
     return done, paths[1], paths[2]
 
 
@@ -88,7 +92,8 @@ def quantile(values: list[float], share: float) -> float:
 def compare(program: str, setup: Setup, directory: Path) -> Outcome:
     server = Server(setup)
     assert server.rec is not None
-    done, table_path, requests_path = run_program(program, server.rec, server.unaligned(), directory)
+    done, table_path, requests_path = run_program(program, server.rec, server.unaligned(), directory,
+                                                  taken=server.loader and server.loader.to_bytes())
     if done.returncode != 0:
         raise AssertionError(done.stderr)
     with table_path.open() as f:
@@ -122,11 +127,13 @@ def compare(program: str, setup: Setup, directory: Path) -> Outcome:
         errors[name] = abs(float(table[name][0]) - quantile(totals, share))
     errors["mean_ns"] = abs(float(table["mean_ns"][0]) - sum(totals) / len(totals))
     for part in PARTS:
-        if part == "preemption.cpu_taken" and not setup.taken_recorded:
+        if part == "preemption.cpu_taken" and setup.taken is None:
             continue
         true_share = sum(row[part] for row in truth_rows) / sum(row["total"] for row in truth_rows)
         errors[f"share.{part}"] = abs(float(table[f"share.{part}"][0]) - true_share)
-    return Outcome(server, table, errors, len(truth_rows))
+    met = max(sum(row["arrival"] < setup.start + b and setup.start + a < row["handed_over"] for a, b, _ in setup.taken or [])
+              for row in truth_rows)
+    return Outcome(server, table, errors, len(truth_rows), met)
 
 
 # --- the cases ---
@@ -281,6 +288,7 @@ def merged() -> Setup:
     which the frame that closes the gap comes first, in the middle or last, and others go on behind a second gap."""
     s = sent_again(23)
     s.merge = True
+    s.taken = []
     rng = random.Random(23)
     at = 13 * MS
     for i in range(120):
@@ -423,16 +431,20 @@ def acks_only() -> Setup:
 
 
 def taken() -> Setup:
-    """Interrupts and another thread take the server's CPU, one next to a stop."""
+    """Interrupts, softirqs with an interrupt inside and another thread take the server's CPU, one next to a stop, and the
+    server sleeps, with an interrupt inside."""
     s = load(16)
     s.stops = [(4 * MS, 4 * MS + 300 * US)]
     s.taken = [(i * 100 * US + 7 * US, i * 100 * US + 7 * US + (3 + i % 5) * US, 1) for i in range(39)]
-    s.taken += [(4 * MS - 9 * US, 4 * MS, 1), (5 * MS, 5 * MS + 400 * US, 2)]
+    s.taken += [(4 * MS - 9 * US, 4 * MS, 1), (5 * MS, 5 * MS + 400 * US, 2), (5 * MS + 30 * US, 5 * MS + 33 * US, 1)]
+    for i in range(30):
+        s.taken += [(i * 100 * US + 50 * US, i * 100 * US + 60 * US, 3), (i * 100 * US + 52 * US, i * 100 * US + (54 + i % 7) * US, 1)]
+    s.taken += [(5 * MS + 600 * US, 5 * MS + 800 * US, 5), (5 * MS + 650 * US, 5 * MS + 660 * US, 1)]
     return s
 
 
 def taken_while_stopped() -> Setup:
-    """Stops and entries of T that claim the same time: a part, the whole, the middle, and two stops in one entry."""
+    """Stops and pieces of the loader's file that claim the same time: a part, the whole, the middle, and two stops in one entry."""
     s = load(25)
     s.stops = [(MS, MS + 200 * US), (2 * MS, 2 * MS + 100 * US), (3 * MS, 3 * MS + 50 * US), (4 * MS, 4 * MS + 30 * US),
                (4 * MS + 60 * US, 4 * MS + 90 * US), (5 * MS, 5 * MS + 80 * US)]
@@ -442,8 +454,8 @@ def taken_while_stopped() -> Setup:
 
 
 def not_recorded() -> Setup:
-    """No stream T, but the machine's stops."""
-    return load(17, taken_recorded=False, stops=[(4 * MS, 4 * MS + 300 * US)])
+    """No loader's file, but the machine's stops."""
+    return load(17, stops=[(4 * MS, 4 * MS + 300 * US)])
 
 
 def openings() -> Setup:
@@ -596,7 +608,8 @@ CASES: dict[str, tuple[Callable[[], Setup], Callable[[Outcome], bool]]] = {
     "wraps": (wraps, lambda o: all(c.accepted > 1 << 17 for c in o.server.conns.values())),
     "idle seconds": (idle_seconds, lambda o: rare(o, 1) >= 1),
     "acks only": (acks_only, lambda o: rare(o, 1) >= 1),
-    "taken": (taken, lambda o: float(o.table["share.preemption"][0]) > 0),
+    "taken": (taken, lambda o: float(o.table["share.preemption"][0]) > 0 and o.check("taken_softirq_pieces") == 30
+              and o.check("taken_switches") == 1 and abs(o.check("taken_idle_ns") - 190 * US * NS) < 3),
     "taken while stopped": (taken_while_stopped, lambda o: all(
         float(o.table[f"share.preemption.{part}"][0]) > 0 for part in ("machine_stopped", "cpu_taken"))),
     "not recorded": (not_recorded, lambda o: o.table["share.preemption"] == ["not_recorded"] * 3
@@ -636,25 +649,34 @@ def longest_round_ns(o: Outcome) -> float:
     return max(work.values()) * NS
 
 
-def stop_until_a_rounds_end(short_by: int) -> Record:
-    """By hand, a cycle and a tick are 1 ns. A round from 100 to 1,164 us: it works for 64 us, then the machine stands still
-    until its end, or until `short_by` before it. In the stop, from 264 us on, 64 requests arrive, 1 us apart, and the round
-    takes them all. Then their turns, 2 us each, and at 1,292 us a round sends all answers."""
-    us, ghz, start, first, place = 1000, 1_000_000_000, 7 << 40, 1000, 500
+def by_hand(arrivals: list[int], turns: list[int], rounds: list[tuple[int, int, int]], stops: list[tuple[int, int]] = []) -> Record:
+    """By hand, a cycle and a tick are 1 ns, and all times count from the begin of the window of 2,000 us. Request i is the
+    only one of connection i. Rounds: begin, frames taken, whether answers left at the begin."""
+    ghz, start, place, n = 1_000_000_000, 7 << 40, 500, len(arrivals)
     def word(t: int) -> int:
         return (start + t) & 0xFFFFFFFF
     def table(octets: int) -> list[list[int]]:
-        return [[3 + i, 1 + i, first, first + octets, octets, octets] for i in range(64)]
-    header = {"version": 2, "tsc_hz": ghz, "card_hz": ghz, "start": start, "end": start + 2000 * us, "count_from": start, "flags": 3,
-              "max_data": 1448, "stop_threshold": 20 * us, "place_start": place, "place_end": place + 64}
+        return [[3 + i, 1 + i, 1000, 1000 + octets, octets, octets] for i in range(n)]
+    r = [word(t) | place + sum(frames for _, frames, _ in rounds[:i]) << 32 | taken << 48 | left << 63
+         for i, (t, taken, left) in enumerate(rounds)]
+    header = {"version": 2, "tsc_hz": ghz, "card_hz": ghz, "start": start, "end": start + 2_000_000, "count_from": start, "flags": 6,
+              "max_data": 1448, "stop_threshold": 20_000, "place_start": place, "place_end": place + n}
     return Record(
-        header, [[0, 64], [0, 0], [0, 0], [0, 64], [0, 64], [0, 1]], [0] * 7,
-        f=[word((264 + i) * us) + 5 | 1 + i << 32 | first + 24 << 48 for i in range(64)],  # the card's clock is 5 ahead
-        s=[word((1164 + 2 * i) * us) | 3 + i << 32 | 24 << 48 for i in range(64)],
-        r=[word(0) | place << 32, word(100 * us) | place << 32 | 64 << 48, word(1292 * us) | place + 64 << 32 | 1 << 63],
-        conn_start=table(0), conn_end=table(24),
-        pairs=[[start + t * us, start + t * us + 5, start + t * us] for t in (-1, 1000, 2001)],
-        stops=[(start + 164 * us, start + 1164 * us - short_by)])
+        header, [[0, n], [0, 0], [0, 0], [0, n], [0, n], [0, 1]], [0] * 7,
+        f=[word(t) + 5 | 1 + i << 32 | 1024 << 48 for i, t in enumerate(arrivals)],  # the card's clock is 5 ahead
+        s=[word(t) | 3 + i << 32 | 24 << 48 for i, t in enumerate(turns)], r=r, conn_start=table(0), conn_end=table(24),
+        pairs=[[start + t, start + t + 5, start + t] for t in (-1000, 1_000_000, 2_001_000)],
+        stops=[(start + a, start + b) for a, b in stops],
+        reading_times=[start, start + 2_000_000], readings=[[0, 0] for _ in range(18)] + [[0, 2_000_000]])
+
+
+def stop_until_a_rounds_end(short_by: int) -> Record:
+    """A round from 100 to 1,164 us: it works for 64 us, then the machine stands still until its end, or until `short_by`
+    before it. In the stop, from 264 us on, 64 requests arrive, 1 us apart, and the round takes them all. Then their turns,
+    2 us each, and at 1,292 us a round sends all answers."""
+    us = 1000
+    return by_hand([(264 + i) * us for i in range(64)], [(1164 + 2 * i) * us for i in range(64)],
+                   [(0, 0, 0), (100 * us, 64, 0), (1292 * us, 0, 1)], [(164 * us, 1164 * us - short_by)])
 
 
 class TruthTest(Program):
@@ -665,7 +687,8 @@ class TruthTest(Program):
                 o = compare(self.program, setup, self.path)
                 self.assertTrue(contains(o), "the case doesn't contain what it is for")
                 # A stamp is a tick wide; the pairs are read up to jitter x half width off their middle.
-                clock = 1.3 * TICK_NS + setup.pair_width / 2 * setup.pair_jitter * NS
+                # Both edges of the loader's pieces are whole ns.
+                clock = 1.3 * TICK_NS + setup.pair_width / 2 * setup.pair_jitter * NS + 2 * o.pieces_met
                 for what in ("round", "work_start", "work_end", "handed_over"):
                     self.assertEqual(o.errors[what], 0, what)
                 for what in ("arrival", "total", ROUND_WORK, "mean_ns", "p50_ns", "p99_ns", "p99.9_ns",
@@ -686,9 +709,9 @@ class TruthTest(Program):
             self.assertAlmostEqual(whole, 1, places=5)
             self.assertAlmostEqual(fine, 1, places=5)
 
-    def rows(self, record: Record, unaligned: int) -> tuple[dict[str, str], list[dict[str, str]]]:
+    def rows(self, record: Record, unaligned: int, taken: bytes | None = None) -> tuple[dict[str, str], list[dict[str, str]]]:
         """The table's first column, and the requests."""
-        done, table, requests = run_program(self.program, record, unaligned, self.path)
+        done, table, requests = run_program(self.program, record, unaligned, self.path, taken=taken)
         self.assertEqual(done.returncode, 0, done.stderr)
         with table.open() as f, requests.open() as g:
             return {row[0]: row[1] for row in csv.reader(f)}, list(csv.DictReader(g))
@@ -710,9 +733,47 @@ class TruthTest(Program):
                     for part, ns in by_hand.items():
                         self.assertAlmostEqual(float(row[part]), ns, delta=short_by, msg=f"request {i}: {part}")
                 # Sums over the 64, in us: 63,776 in all, 55,584 stopped, 4,032 for earlier ones, 4,032 until the flush, 128 own.
-                self.assertAlmostEqual(float(table["share.preemption"]), 55_584 / 63_776, places=5)
+                self.assertAlmostEqual(float(table["share.preemption.machine_stopped"]), 55_584 / 63_776, places=5)
                 self.assertAlmostEqual(float(table["share.queueing"]), 8_064 / 63_776, places=5)
                 self.assertAlmostEqual(float(table["share.execution"]), 128 / 63_776, places=5)
+
+    def test_pieces_of_every_kind_by_hand(self) -> None:
+        """Two requests arrive at 60 and 62 us. A round from 100 us takes both, their turns begin at 140 and 150 us, and at
+        180 us both answers leave."""
+        us = 1000
+        record = by_hand([60 * us, 62 * us], [140 * us, 150 * us], [(0, 0, 0), (100 * us, 2, 0), (180 * us, 0, 1)])
+        pieces = [(-25 * us, -22 * us, 1), (-30 * us, 20 * us, 5),  # an idle CPU over the window's begin, with an interrupt before it
+                  (50 * us, 65 * us, 1),  # over both arrivals
+                  (110 * us, 120 * us, 1),  # in the round
+                  (142 * us, 145 * us, 1),  # in the first turn
+                  (154 * us, 155 * us, 1), (152 * us, 157 * us, 3),  # in the second one: an interrupt inside softirqs,
+                  (163 * us, 164 * us, 1), (160 * us, 165 * us, 2), (165 * us, 168 * us, 2),  # and inside the first of two threads,
+                  (175 * us, 180 * us + 800, 1),  # and one over the hand-over, 0.8 us too long: 0.4 us of it the clocks' error
+                  (1990 * us, 2010 * us, 2)]  # goes on behind the window's end; the loader writes it
+        first = {"preemption.cpu_taken": 5 + 10 + 3 + (5 + 8 + 5), "waiting.poll": 35, "execution.receive": 15,
+                 "queueing.batching.later_requests": 15, "execution.own_turn": 7, "queueing.batching.answer_waits": 12}
+        second = {"preemption.cpu_taken": 3 + 10 + 3 + (5 + 8 + 5), "waiting.poll": 35, "execution.receive": 15,
+                  "queueing.earlier_requests": 15 + 7, "execution.own_turn": 12}
+        self.assertEqual((sum(first.values()), sum(second.values())), (180 - 60, 180 - 62))
+        for ppm in (0, 50):  # 50: 2 us in the 40 ms since the loader's first clock triple
+            def ns(t: int) -> int:
+                return 10**15 + t + round(t * ppm / 10**6)
+            loader = Loader([(ns(a), ns(b), kind) for a, b, kind in pieces],
+                            [(record.header["start"] + t - 400, ns(t), record.header["start"] + t + 400) for t in (-40_000 * us, 10_000 * us, 60_000 * us)],
+                            ns(-39_000 * us), ns(2010 * us), running=99)
+            with self.subTest(ppm=ppm):
+                table, rows = self.rows(record, 0, loader.to_bytes())
+                for row, by_hand_us in zip(rows, (first, second), strict=True):
+                    for part, value in (dict.fromkeys(PARTS, 0) | by_hand_us).items():
+                        self.assertAlmostEqual(float(row[part]), value * us, delta=2, msg=part)
+                self.assertAlmostEqual(float(table["share.preemption"]), (36 + 34) / 238, places=4)
+                self.assertAlmostEqual(float(table["check.taken_idle_ns"]), 20 * us, delta=1)
+                self.assertEqual([table[f"check.taken_{n}"] for n in ("interrupts", "softirq_pieces", "switches", "clock_pair_half_width_max_ns")],
+                                 ["6", "1", "2", "400"])
+                loader.clocks = [(before + 380, at, after - 380) for before, at, after in loader.clocks]
+                done, _, _ = run_program(self.program, record, 0, self.path, taken=loader.to_bytes())
+                self.assertEqual(done.returncode, INVALID)
+                self.assertIn("in which its CPU is said to be taken", done.stderr)
 
     def test_what_the_later_count_is_for(self) -> None:
         """Counted from the window's start, requests whose first copy has no entry seem to arrive with the second one."""
@@ -787,6 +848,34 @@ class DefinitionTest(unittest.TestCase):
         for name, numbers in header:
             with self.subTest(name):
                 self.assertEqual(numbers, rust.get(name))
+
+
+    def test_the_loaders_header_says_the_same(self) -> None:
+        """The program's numbers of stackbench-linux-record's file, as the compiler lays out linux_record.h."""
+        fields = {"L_TAG": "lr_block, tag", "L_BYTES": "lr_block, bytes", "L_BEGIN": "lr_taken, begin", "L_END": "lr_taken, end",
+                  "PAIR_BEFORE": "lr_clock, tsc_before", "PAIR_CARD": "lr_clock, monotonic_ns", "PAIR_AFTER": "lr_clock, tsc_after"}
+        fields |= {f"L_{name}": f"lr_counters, {member}" for name, member in (
+            ("TID", "tid"), ("CPU", "server_cpu"), ("PORT", "port"), ("FROM", "begin"), ("TO", "end"), ("WRITTEN", "cpu.head"),
+            ("LOST", "cpu.lost"), ("RUNNING", "cpu.running"), ("UNMATCHED", "cpu.unmatched"), ("TOO_DEEP", "cpu.too_deep"),
+            ("READ", "cpu.tail"))}
+        numbers = {"L_PIECE_WORDS": "sizeof(struct lr_taken) / 8", "L_COUNTERS_WORDS": "sizeof(struct lr_counters) / 8",
+                   "L_FRAMES_AT": "offsetof(struct lr_counters, rings) / 8", "L_INTERRUPT": "LR_IRQ", "L_THREAD": "LR_THREAD",
+                   "L_SOFTIRQ": "LR_SOFTIRQ", "L_IDLE": "LR_IDLE"}
+        lines = [f'printf("{name} %zu, %zu, %zu\\n", offsetof(struct {of}) / 8, offsetof(struct {of}) % 8 * 8, 8 * sizeof(((struct '
+                 f'{of.split(", ")[0]} *)0)->{of.split(", ")[1]}));' for name, of in fields.items()]
+        lines += [f'printf("{name} %zu\\n", (size_t)({value}));' for name, value in numbers.items()]
+        lines += ['printf("L_KIND %zu, 0, 8\\n", offsetof(struct lr_taken, source) / 8);']  # the header's comment: bits 0-7
+        cc = shutil.which("cc") or shutil.which("gcc")
+        assert cc, "a C compiler is required to lay out linux_record.h"
+        with tempfile.TemporaryDirectory() as d:
+            source = '#include <stddef.h>\n#include <stdio.h>\n#include "linux_record.h"\nint main(void)\n{\n' + "\n".join(lines) + "\n}\n"
+            subprocess.run([cc, "-Wall", "-Werror", f"-I{TESTS_ROOT / 'trace' / 'ebpf'}", "-x", "c", "-", "-o", f"{d}/layout"],
+                           input=source, text=True, check=True)
+            layout = subprocess.run([f"{d}/layout"], capture_output=True, text=True, check=True).stdout
+        directory = Path(os.environ.get("STACKBENCH_LATENCY_RECORD") or TESTS_ROOT.parent / "deps" / "latency-record")
+        rust = (TESTS_ROOT / "trace" / "stackbench_latency_split.rs").read_text() + (directory / "latency_record.rs").read_text()
+        ours = dict(re.findall(r"^(?:pub )?const (L_\w+|PAIR_(?:BEFORE|CARD|AFTER)): \w+ = (?:Field\()?([\d, ]+)\)?;", rust, re.M))
+        self.assertEqual(ours, dict(line.split(" ", 1) for line in layout.splitlines()))
 
 
 # --- damaged records ---
@@ -877,6 +966,8 @@ def damaged() -> dict[str, tuple[str, Callable[[Record], object], str]]:
     def stopped_early(r: Record) -> None:
         """The recorder ended in a turn, 1 ms before the window did, and every count and table agrees with it."""
         r.header["end"] += MS
+        r.reading_times[1] += MS
+        r.readings[18][1] += 1_000_000
         for p in range(3):
             r.pairs.append([v + (r.pairs[-1][0] - r.pairs[-2][0] if k != 1 else CARD_HZ // 1000) for k, v in enumerate(r.pairs[-1])])
         while r.r[-1] >> 48 & 0x3FFF == 0:
@@ -954,6 +1045,10 @@ def damaged() -> dict[str, tuple[str, Callable[[Record], object], str]]:
         for words, i, bit in told[::2]:
             words[i] &= ~(1 << bit)
 
+    def window_from_zero(r: Record) -> None:
+        r.header["start"] = r.reading_times[0] = 0
+        r.readings[18][1] = r.readings[18][0] + round(r.header["end"] * NS)
+
     def wider_window(r: Record) -> None:
         del r.pairs[-3:]
 
@@ -984,7 +1079,7 @@ def damaged() -> dict[str, tuple[str, Callable[[Record], object], str]]:
         "half of the flushes not told": ("load", half_untold, "entries say that answers left, .* and 0 rounds sent held"),
         "more flushes than counted": ("load", lambda r: r.counters[5].__setitem__(1, r.counters[5][0] + 3), "entries say that answers left"),
         "the recorder stopped early": ("busy end", stopped_early, "don't add up to the window"),
-        "the window begins before the first round": ("load", header(start=0), "outside the window|clock pair|first|begin"),
+        "the window begins before the first round": ("load", window_from_zero, "outside the window|clock pair|first|begin"),
         "the card's clock jumps by 1 us": ("load", clock_jumps, "clock jumps"),
         "a pair of 12 us": ("load", lambda r: r.pairs.__setitem__(4, [r.pairs[4][0] - 6 * US, r.pairs[4][1], r.pairs[4][2] + 6 * US]), "ns wide"),
         "pairs that end before the window": ("load", wider_window, "don't cover the window"),
@@ -998,9 +1093,8 @@ def damaged() -> dict[str, tuple[str, Callable[[Record], object], str]]:
         "times out of order": ("load", lambda r: r.s.__setitem__(slice(80, 82), [r.s[81], r.s[80]]), "aren't in order|has no octets|ends at octet"),
         "a stop in which the server ran": ("load", lambda r: r.stops.append((r.header["start"] + MS, r.header["start"] + 2 * MS)),
                                           "said to have stood still"),
-        "an interrupt in which the server ran": ("load", lambda r: r.taken.append((r.header["start"] + MS, r.header["start"] + 2 * MS, 1)),
-                                                "said to be taken"),
-        "taken time without its flag": ("taken", header(flags=0), "its flag isn't set"),
+        "an entry in the unused section": ("load", lambda r: r.unused.append((1, 2, 1)), "section CPU taken has entries"),
+        "the unused flag": ("load", header(flags=7), "unknown flags 0x7"),
         "an unknown slot": ("load", lambda r: r.f.__setitem__(70, r.f[70] | 0x7000 << 32), "isn't open"),
         "a round inside a call without its end": ("backlog", lambda r: r.x.__setitem__(slice(None), [x for x in r.x if x[0] != 2]),
                                                  "its end isn't recorded"),
@@ -1017,19 +1111,59 @@ def damaged() -> dict[str, tuple[str, Callable[[Record], object], str]]:
         "held answers counted as frames": ("held", lambda r: count_down(r, 0, -len(held_answers(r))),
                                            "frames with data in the file, but the counter"),
         "version 1": ("load", header(version=1), "version 1 with a header"),
-        "no counts per stream": ("load", header(flags=1), "didn't fill in its counts"),
-        "neither T nor the kernel's counts": ("bound", header(flags=2), "tell what else had the server's CPU"),
-        "the first reading in the window": ("bound", read_at(0, 1), "read inside the window"),
-        "the second reading in the window": ("bound", read_at(1, -1), "read inside the window"),
-        "another thread's time": ("bound", another_thread, "ran for 79.0 % of the window"),
+        "no counts per stream": ("load", header(flags=4), "didn't fill in its counts"),
+        "no kernel's counts": ("load", header(flags=2), "didn't fill in the kernel's counts"),
+        "the first reading in the window": ("load", read_at(0, 1), "read inside the window"),
+        "the second reading in the window": ("load", read_at(1, -1), "read inside the window"),
+        "another thread's time": ("load", another_thread, "ran for 79.0 % of the window"),
     }
     out |= {f"{stream} {what}": ("load", miscounted(i, step), f" {stream} entries in the file, but")
             for i, stream in enumerate(("F", "S", "R", "X", "clock pair", "stop", "CPU taken"))
             for step, what in enumerate(("produced", "taken out", "on disk"))}
-    out |= {f"the kernel's count {row} goes back": ("bound", count_goes_back(row), f"the kernel's count {row} goes back")
+    out |= {f"the kernel's count {row} goes back": ("load", count_goes_back(row), f"the kernel's count {row} goes back")
             for row in range(19)}
     out |= {f"counter {i} goes back": ("load", lambda r, i=i: r.counters[i].reverse(), f"counter {i} goes back") for i in (0, 3, 4, 5)}
     return out
+
+
+def damaged_loader() -> dict[str, tuple[Callable[[Loader], object], str]]:
+    """name: (damage of the loader's file, or the bytes that are left of it, words of the reason)."""
+    def put(**values: int) -> Callable[[Loader], object]:
+        return lambda w: [setattr(w, name, value) for name, value in values.items()] and None
+
+    def piece(i: int, by: tuple[int, int, int]) -> Callable[[Loader], object]:
+        return lambda w: w.pieces.__setitem__(i, tuple(a + b for a, b in zip(w.pieces[i], by)))
+
+    counters = 8 + 8 * 8243
+    return {
+        "no counters": (lambda w: w.to_bytes()[:-counters], "doesn't end with its counters"),
+        "empty": (lambda w: b"", "doesn't end with its counters"),
+        "cut in the counters": (lambda w: w.to_bytes()[:-8], "tag 0x43 and 65944 bytes .* doesn't fit"),
+        "four bytes behind the counters": (lambda w: w.to_bytes() + bytes(4), "doesn't end with its counters"),
+        "a block behind the counters": (lambda w: w.to_bytes() + w.to_bytes()[:32], "tag 0x4b .* doesn't fit"),
+        "an unknown tag": (lambda w: b"X" + w.to_bytes()[1:], "tag 0x58 and 24 bytes at byte 0, .* doesn't fit"),
+        "a clock triple of 16 bytes": (lambda w: b"K\0\0\0\x10" + w.to_bytes()[5:], "tag 0x4b and 16 bytes at byte 0, .* doesn't fit"),
+        "a piece of 16 bytes": (lambda w: b"T\0\0\0\x10" + w.to_bytes()[5:], "tag 0x54 and 16 bytes at byte 0, .* doesn't fit"),
+        "another thread": (put(tid=4322), "watched thread 4322 on CPU 7, the recording is of thread 4321 on CPU 7"),
+        "another CPU": (put(cpu=8), "watched thread 4321 on CPU 8, the recording is of thread 4321 on CPU 7"),
+        "a port": (put(port=80), "frames to port 80"),
+        "frames without a port": (put(frames=1), "counted frames, but had no port"),
+        "begun in the window": (lambda w: setattr(w, "begin", w.begin + 1_100_000), "loader's file runs from"),
+        "ended in the window": (lambda w: setattr(w, "end", w.end - 600_000), "loader's file runs from"),
+        "a piece not written": (lambda w: w.pieces.pop() and put(written_off=1, read_off=1)(w), "pieces, but its programs wrote"),
+        "a piece not read": (put(read_off=-1), "pieces, but its programs wrote"),
+        "a last piece that the loader didn't add": (put(running=99, written_off=1, read_off=1), "and added 1"),
+        "lost pieces": (put(lost=1), "lost 1 pieces"),
+        "an interrupt in two others": (put(too_deep=1), "1 interrupts were in two others"),
+        "two ends without a begin": (put(unmatched=2), "2 had no begin"),
+        "an unknown kind": (piece(3, (0, 0, 3)), "piece 3 has the unknown kind 4"),
+        "a piece that ends before it begins": (piece(3, (10**6, 0, 0)), "piece 3 of the loader ends before it begins"),
+        "two clock triples": (lambda w: w.clocks.__delitem__(slice(2, 5)), "CLOCK_MONOTONIC: 2 clock pairs"),
+        "clock triples that end in the window": (lambda w: w.clocks.__delitem__(slice(3, 5)), "CLOCK_MONOTONIC: the clock pairs don't cover"),
+        "a clock that jumps": (lambda w: w.clocks.__setitem__(2, (w.clocks[2][0], w.clocks[2][1] + 1000, w.clocks[2][2])), "CLOCK_MONOTONIC jumps"),
+        "an interrupt in which the server ran": (lambda w: w.pieces.append((w.begin + 2_000_000, w.begin + 3_000_000, 1)), "CPU is said to be taken"),
+        "a sleep in which the server ran": (lambda w: w.pieces.append((w.begin + 2_000_000, w.begin + 3_000_000, 5)), "is said to have slept"),
+    }
 
 
 def hold_nobody(rec: Record) -> None:
@@ -1062,9 +1196,9 @@ def busy_end() -> Setup:
 
 
 RECORDS: dict[str, Callable[[], Setup]] = {
-    "load": lambda: load(length=6 * MS), "idle": idle_seconds, "backlog": backlog, "taken": taken, "slow": slow_path,
+    "load": lambda: load(length=6 * MS), "idle": idle_seconds, "backlog": backlog, "slow": slow_path,
     "held": lambda: load(19, hold=0.2, length=4 * MS), "lost": lost_frame, "even": even_octets, "busy end": busy_end,
-    "bound": lambda: load(17, length=4 * MS, taken_recorded=False), "openings": openings}
+    "openings": openings}
 
 
 class DamageTest(Program):
@@ -1077,8 +1211,8 @@ class DamageTest(Program):
         assert server.rec is not None
         return copy.deepcopy(server.rec), server.unaligned()
 
-    def refused(self, record: Record, unaligned: int, reason: str, raw: bytes | None = None) -> None:
-        done, table, requests = run_program(self.program, record, unaligned, self.path, raw)
+    def refused(self, record: Record, unaligned: int, reason: str, raw: bytes | None = None, taken: bytes | None = None) -> None:
+        done, table, requests = run_program(self.program, record, unaligned, self.path, raw, taken)
         self.assertEqual(done.returncode, INVALID, done.stderr or "it was accepted")
         self.assertRegex(done.stderr, "INVALID FILE: .*(" + reason + ")")
         self.assertFalse(table.exists() or requests.exists(), "a table was written")
@@ -1098,17 +1232,23 @@ class DamageTest(Program):
                 damage(record)
                 self.refused(record, unaligned, reason)
 
+    def test_each_damage_of_the_loaders_file_is_refused(self) -> None:
+        server = Server(taken())
+        assert server.rec is not None and server.loader is not None
+        for name, (damage, reason) in damaged_loader().items():
+            with self.subTest(name):
+                loader = copy.deepcopy(server.loader)
+                left = damage(loader)
+                self.refused(server.rec, server.unaligned(), reason, taken=left if isinstance(left, bytes) else loader.to_bytes())
+
     def test_another_number_of_shared_frames_is_refused(self) -> None:
         record, unaligned = self.record("load")
         self.refused(record, unaligned + 20, "don't end where a frame ends, 20 are expected")
 
     def test_bits_without_a_meaning_are_refused(self) -> None:
-        record, unaligned = self.record("taken")
-        raw = record.to_bytes()
-        taken_at = int.from_bytes(raw[256 + 8 * 24:][:8], "little")
-        for what, at, reason in (("section table", 256 + 23, "section F .* has entries of"), ("T", taken_at + 23, "entry 0 of T has the unknown")):
-            with self.subTest(what):
-                self.refused(record, unaligned, reason, raw[:at] + b"\x80" + raw[at + 1:])
+        record, unaligned = self.record("load")
+        raw, at = record.to_bytes(), 256 + 23
+        self.refused(record, unaligned, "section F .* has entries of", raw[:at] + b"\x80" + raw[at + 1:])
 
     def test_a_file_cut_off_or_with_a_tail_is_refused(self) -> None:
         record, unaligned = self.record("load")

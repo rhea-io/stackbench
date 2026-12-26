@@ -1,4 +1,5 @@
-//! Where every request's time in the server went, from the file its recorder left (deps/latency-record).
+//! Where every request's time in the server went, from the file its recorder left (deps/latency-record) and the one that
+//! stackbench-linux-record wrote beside it: who else had the server's CPU (tests/trace/ebpf/linux_record.h).
 //!
 //! A request's time runs from the arrival of its last octet at the card to the hand-over of its answer to the card's
 //! driver. Every moment of it has one name:
@@ -89,7 +90,6 @@ struct Record<'a> {
     conn_end: Vec<&'a [u64]>,
     pairs: Vec<&'a [u64]>,
     stops: Vec<&'a [u64]>,
-    taken: Vec<&'a [u64]>,
     start: u64, // the window's, full TSC: every other time is relative to it
     length: i64,
     count_from: i64,
@@ -104,7 +104,7 @@ impl<'a> Record<'a> {
         refuse_if!(version != VERSION || bytes != HEADER_BYTES,
             "version {version} with a header of {bytes} bytes, this program reads version {VERSION} with {HEADER_BYTES}");
         let flags = H_FLAGS.get(header);
-        refuse_if!(flags & !(FLAG_TAKEN | FLAG_COUNTS | FLAG_READINGS) != 0, "unknown flags {flags:#x}");
+        refuse_if!(flags & !(FLAG_COUNTS | FLAG_READINGS) != 0, "unknown flags {flags:#x}");
 
         // In the order of their offsets the sections follow each other with at most the padding between them.
         let row = |i: usize| &header[SECTIONS_AT + 3 * i..];
@@ -120,13 +120,13 @@ impl<'a> Record<'a> {
                 "section {name} has entries of {bytes} bytes, not {width}");
             let aligned = end.next_multiple_of(ALIGN);
             refuse_if!(offset != aligned, "section {name} starts at byte {offset}, not at {aligned}");
-            // Pieces have 28 bits for their owner.
-            refuse_if!(entries >= 1 << 28, "section {name} has {entries} entries, more than this program takes");
+            refuse_if!(entries > OWNER_MASK as u64, "section {name} has {entries} entries, more than this program takes");
             end = offset + entries * width;
             refuse_if!(end > size, "the file is cut off: section {name} ends at byte {end} of {size}");
             at[i] = &words[offset as usize / 8..end as usize / 8];
         }
         refuse_if!(size - end >= ALIGN, "{} bytes follow the last section", size - end);
+        refuse_if!(!at[SECTION_UNUSED].is_empty(), "section CPU taken has entries: they belong into a file of their own");
 
         let rows = |i: usize| at[i].chunks_exact(ENTRY_WORDS[i]).collect();
         let start = H_WINDOW_START.get(header);
@@ -140,7 +140,6 @@ impl<'a> Record<'a> {
             conn_end: rows(SECTION_CONN_END),
             pairs: rows(SECTION_PAIRS),
             stops: rows(SECTION_STOPS),
-            taken: rows(SECTION_TAKEN),
             start,
             length: H_WINDOW_END.get(header).wrapping_sub(start) as i64,
             count_from: H_COUNT_FROM.get(header).wrapping_sub(start) as i64,
@@ -189,11 +188,10 @@ impl<'a> Record<'a> {
         refuse_if!(unstamped != 0, "{unstamped} frames had no stamp of the card");
         let (words, written) = (self.f.len() as u64, H_PLACE_END.get(h).wrapping_sub(H_PLACE_START.get(h)));
         refuse_if!(words != written, "F has {words} words, but ntcp wrote {written}");
-        refuse_if!(!self.has(FLAG_TAKEN) && !self.taken.is_empty(), "section T has entries, but its flag isn't set");
         refuse_if!(self.s.is_empty() || self.r.is_empty(), "no requests or no rounds");
         refuse_if!(!self.has(FLAG_COUNTS), "the recorder didn't fill in its counts per stream");
-        let (x, pairs, stops, taken) = (self.x.len(), self.pairs.len(), self.stops.len(), self.taken.len());
-        let entries = [self.f.len(), self.s.len(), self.r.len(), x, pairs, stops, taken];
+        let (x, pairs, stops) = (self.x.len(), self.pairs.len(), self.stops.len());
+        let entries = [self.f.len(), self.s.len(), self.r.len(), x, pairs, stops, 0];
         for ((count, entries), stream) in h[COUNTS_AT..].chunks_exact(3).zip(entries).zip(STREAM_NAMES) {
             refuse_if!(count.iter().any(|&n| n != entries as u64), "{entries} {stream} entries in the file, but {} were \
                 produced, {} taken out of the buffer and {} written to disk", count[0], count[1], count[2]);
@@ -212,11 +210,7 @@ impl<'a> Record<'a> {
     }
 
     fn check_readings(&self) {
-        refuse_if!(!self.has(FLAG_TAKEN) && !self.has(FLAG_READINGS),
-            "neither stream T nor the kernel's counts tell what else had the server's CPU");
-        if !self.has(FLAG_READINGS) {
-            return;
-        }
+        refuse_if!(!self.has(FLAG_READINGS), "the recorder didn't fill in the kernel's counts");
         let (before, after) = (H_READ_BEFORE.get(self.header), H_READ_AFTER.get(self.header));
         refuse_if!(before > self.start || after < H_WINDOW_END.get(self.header),
             "the kernel's counts were read inside the window");
@@ -247,54 +241,58 @@ impl<'a> Record<'a> {
     }
 }
 
-// ---- The card's clock ----
+// ---- The other clocks: the card's, and the kernel's ----
 
 #[derive(Default)]
 struct Clocks {
-    tsc: Vec<f64>, // of each pair: cycles from the window's start, ticks from the first pair
-    card: Vec<f64>,
-    card0: u64,
+    tsc: Vec<f64>, // of each pair: cycles from the window's start, the other clock's ticks from the first pair
+    ticks: Vec<f64>,
+    first: u64,
     tolerance: f64, // cycles: the widest pair's half
     residual: f64,  // cycles: the largest distance of a pair from the line through its neighbours
     deviation: f64, // of the whole window's rate from the nominal one
 }
 
 impl Clocks {
-    fn new(record: &Record) -> Self {
-        let (n, hz, nominal) = (record.pairs.len(), H_TSC_HZ.get(record.header) as f64, H_CARD_HZ.get(record.header));
-        refuse_if!(n < 3, "{n} clock pairs, at least 3 are needed");
-        let width = |i: usize| {
-            PAIR_AFTER.get(record.pairs[i]).wrapping_sub(PAIR_BEFORE.get(record.pairs[i])) as i64 as f64
-        };
-        let mut c = Clocks { card0: PAIR_CARD.get(record.pairs[0]), ..Default::default() };
-        for (i, pair) in record.pairs.iter().enumerate() {
+    fn new(record: &Record, name: &str, pairs: &[&[u64]], nominal: u64) -> Self {
+        let (n, hz) = (pairs.len(), H_TSC_HZ.get(record.header) as f64);
+        refuse_if!(n < 3, "{name}: {n} clock pairs, at least 3 are needed");
+        let width = |i: usize| PAIR_AFTER.get(pairs[i]).wrapping_sub(PAIR_BEFORE.get(pairs[i])) as i64 as f64;
+        let mut c = Clocks { first: PAIR_CARD.get(pairs[0]), ..Default::default() };
+        for (i, pair) in pairs.iter().enumerate() {
             c.tsc.push(record.since_start(PAIR_BEFORE.get(pair)) as f64 + width(i) / 2.0);
-            c.card.push(PAIR_CARD.get(pair).wrapping_sub(c.card0) as i64 as f64);
+            c.ticks.push(PAIR_CARD.get(pair).wrapping_sub(c.first) as i64 as f64);
             refuse_if!(width(i) < 0.0 || width(i) > PAIR_MAX_WIDTH_S * hz,
-                "clock pair {i} is {:.0} ns wide", width(i) / hz * 1e9);
+                "{name}: clock pair {i} is {:.0} ns wide", width(i) / hz * 1e9);
             c.tolerance = c.tolerance.max(width(i) / 2.0);
             if i > 0 {
                 let gap = c.tsc[i] - c.tsc[i - 1];
-                refuse_if!(gap <= 0.0 || c.card[i] <= c.card[i - 1], "clock pair {i} isn't later than the one before it");
-                refuse_if!(gap > PAIR_MAX_GAP_S * hz, "{:.2} s without a clock pair before pair {i}", gap / hz);
+                refuse_if!(gap <= 0.0 || c.ticks[i] <= c.ticks[i - 1],
+                    "{name}: clock pair {i} isn't later than the one before it");
+                refuse_if!(gap > PAIR_MAX_GAP_S * hz, "{name}: {:.2} s without a clock pair before pair {i}", gap / hz);
             }
         }
-        refuse_if!(c.tsc[0] > 0.0 || c.tsc[n - 1] < record.length as f64, "the clock pairs don't cover the window");
+        refuse_if!(c.tsc[0] > 0.0 || c.tsc[n - 1] < record.length as f64, "{name}: the clock pairs don't cover the window");
         for i in 1..n - 1 {
             let (before, after) = (c.tsc[i] - c.tsc[i - 1], c.tsc[i + 1] - c.tsc[i]);
-            let rate = (c.card[i + 1] - c.card[i - 1]) / (before + after);
-            let off = (c.card[i] - c.card[i - 1] - before * rate).abs() / rate;
+            let rate = (c.ticks[i + 1] - c.ticks[i - 1]) / (before + after);
+            let off = (c.ticks[i] - c.ticks[i - 1] - before * rate).abs() / rate;
             let nearer = after / (before + after);
             let widths = width(i) + nearer * width(i - 1) + (1.0 - nearer) * width(i + 1);
             c.residual = c.residual.max(off);
             refuse_if!(off > widths / 2.0 + PAIR_SLACK_S * hz,
-                "the card's clock jumps at clock pair {i}: {:.0} ns off the line through its neighbours", off / hz * 1e9);
+                "{name} jumps at clock pair {i}: {:.0} ns off the line through its neighbours", off / hz * 1e9);
         }
-        let rate = c.card[n - 1] / (c.tsc[n - 1] - c.tsc[0]) * hz;
+        let rate = c.ticks[n - 1] / (c.tsc[n - 1] - c.tsc[0]) * hz;
         c.deviation = rate / nominal as f64 - 1.0;
         refuse_if!(c.deviation.abs() > CLOCK_MAX_DEVIATION,
-            "the card's clock runs at {rate:.0} Hz, the header says {nominal}");
+            "{name} runs at {rate:.0} Hz, not at {nominal}");
         c
+    }
+
+    /// The TSC, from the window's start, at a time of the other clock.
+    fn tsc_at(&self, time: u64, hint: &mut usize) -> i64 {
+        interpolate(&self.ticks, &self.tsc, time.wrapping_sub(self.first) as i64 as f64, hint).round() as i64
     }
 }
 
@@ -316,15 +314,16 @@ fn interpolate(xs: &[f64], ys: &[f64], x: f64, hint: &mut usize) -> f64 {
 // Kinds of the pieces that the server's time is laid out in.
 const STOPPED: usize = 0; // the machine stood still
 const TAKEN: usize = 1; // something else had the CPU
-const FREE: usize = 2; // freeing of old values
-const SYSTEM: usize = 3; // a turn that served nobody
-const TURN: usize = 4; // a request's turn; owner = request
-const EMPTY: usize = 5; // a round that found nothing, with the application's work behind it
-const IDLE: usize = 6; // polling until a round finds something
-const ROUND: usize = 7; // owner = round
-const KINDS: usize = 8;
-const KIND_SHIFT: u32 = 29;
-const PIECE_LAST: u32 = 1 << 28; // the round's last piece
+const ASLEEP: usize = 2; // nothing had it: the server slept
+const FREE: usize = 3; // freeing of old values
+const SYSTEM: usize = 4; // a turn that served nobody
+const TURN: usize = 5; // a request's turn; owner = request
+const EMPTY: usize = 6; // a round that found nothing, with the application's work behind it
+const IDLE: usize = 7; // polling until a round finds something
+const ROUND: usize = 8; // owner = round
+const KINDS: usize = 9;
+const KIND_SHIFT: u32 = 28;
+const PIECE_LAST: u32 = 1 << 27; // the round's last piece
 const OWNER_MASK: u32 = PIECE_LAST - 1;
 
 // In request_frame.
@@ -332,11 +331,20 @@ const SPECIAL: u32 = 1 << 31; // the place in `specials`, not the frame
 const SHARES_FRAME: u32 = 1 << 30; // its frame has octets of another request too
 const FRAME_MASK: u32 = SHARES_FRAME - 1;
 
-/// A stretch in which the server's CPU didn't run its program.
+/// A stretch in which the server's CPU didn't run its program: STOPPED, TAKEN or ASLEEP.
 struct Cut {
     begin: i64,
     end: i64,
     kind: usize,
+}
+
+/// What stackbench-linux-record wrote.
+struct Taken {
+    pieces: Vec<Cut>, // some lie inside others
+    clocks: Clocks,
+    interrupts: u32, // begun in the window, as the other two
+    softirqs: u32,
+    switches: u32, // from the server to another thread
 }
 
 /// Octets of the stream up to `end` came with `frame`, and could be read once `taken` was in. NONE: they have no entry,
@@ -403,6 +411,7 @@ struct Split<'a> {
     clocks: Clocks,
     hint_tsc: usize,
     hint_card: usize,
+    taken: Option<Taken>,
     cuts: Vec<Cut>, // disjoint and in order
     cut_at: usize,
     running_at: usize,
@@ -464,47 +473,124 @@ struct Split<'a> {
     missing_octets: u32,
 }
 
+// ---- Who else had the server's CPU ----
+
+// The file is blocks of a word and a payload; a test holds these numbers against tests/trace/ebpf/linux_record.h.
+const L_TAG: Field = Field(0, 0, 32);
+const L_BYTES: Field = Field(0, 32, 32);
+const L_PIECES: u64 = b'T' as u64; // L_PIECE_WORDS each
+const L_CLOCK: u64 = b'K' as u64; // PAIR_*, with CLOCK_MONOTONIC in ns for the card's clock
+const L_COUNTERS: u64 = b'C' as u64;
+const L_PIECE_WORDS: usize = 3;
+const L_BEGIN: Field = Field(0, 0, 64); // CLOCK_MONOTONIC, ns
+const L_END: Field = Field(1, 0, 64);
+const L_KIND: Field = Field(2, 0, 8);
+const L_INTERRUPT: u64 = 1; // with the softirqs that follow it
+const L_THREAD: u64 = 2;
+const L_SOFTIRQ: u64 = 3; // in a thread's time
+const L_IDLE: u64 = 5;
+const L_COUNTERS_WORDS: usize = 8243;
+const L_TID: Field = Field(0, 0, 32);
+const L_CPU: Field = Field(0, 32, 32);
+const L_PORT: Field = Field(1, 0, 32);
+const L_FROM: Field = Field(2, 0, 64); // CLOCK_MONOTONIC, ns
+const L_TO: Field = Field(3, 0, 64);
+const L_WRITTEN: Field = Field(4, 0, 64); // pieces, but for the one that the loader adds at the end
+const L_LOST: Field = Field(5, 0, 64);
+const L_RUNNING: Field = Field(26, 0, 32); // the thread at the end
+const L_UNMATCHED: Field = Field(26, 32, 32);
+const L_TOO_DEEP: Field = Field(27, 0, 32);
+const L_READ: Field = Field(35, 0, 64);
+const L_FRAMES_AT: usize = 51; // from here on: counts of linux's frames
+
+impl Taken {
+    fn new(record: &Record, (words, size): (Vec<u64>, u64)) -> Self {
+        let (mut entries, mut pairs, mut counters, mut rest) = (Vec::new(), Vec::new(), None, &words[..]);
+        while !rest.is_empty() {
+            let (tag, bytes) = (L_TAG.get(rest), L_BYTES.get(rest) as usize);
+            let entry = match tag { L_PIECES => L_PIECE_WORDS, L_CLOCK => 3, L_COUNTERS => L_COUNTERS_WORDS, _ => 0 };
+            let fits = entry != 0 && bytes % (8 * entry) == 0 && (tag == L_PIECES || bytes == 8 * entry);
+            refuse_if!(!fits || bytes / 8 >= rest.len() || counters.is_some(), "the loader's file has a block with tag \
+                {tag:#x} and {bytes} bytes at byte {}, which doesn't fit", 8 * (words.len() - rest.len()));
+            let (payload, behind) = rest[1..].split_at(bytes / 8);
+            match tag {
+                L_PIECES => entries.extend(payload.chunks_exact(entry)),
+                L_CLOCK => pairs.push(payload),
+                _ => counters = Some(payload),
+            }
+            rest = behind;
+        }
+        let c = counters.filter(|_| size % 8 == 0);
+        let c = c.unwrap_or_else(|| refuse!("the loader's file doesn't end with its counters: it isn't complete"));
+
+        let (tid, cpu, port) = (L_TID.get(c), L_CPU.get(c), L_PORT.get(c));
+        let (thread, server_cpu) = (H_SERVER_THREAD.get(record.header), H_SERVER_CPU.get(record.header));
+        refuse_if!(tid != thread || cpu != server_cpu,
+            "the loader watched thread {tid} on CPU {cpu}, the recording is of thread {thread} on CPU {server_cpu}");
+        refuse_if!(port != 0, "the loader recorded the frames to port {port}, which this program doesn't read");
+        refuse_if!(c[L_FRAMES_AT..].iter().any(|&n| n != 0), "the loader counted frames, but had no port");
+        let (lost, too_deep, unmatched) = (L_LOST.get(c), L_TOO_DEEP.get(c), L_UNMATCHED.get(c));
+        refuse_if!(lost != 0 || too_deep != 0 || unmatched > 1,
+            "the loader lost {lost} pieces, {too_deep} interrupts were in two others, {unmatched} had no begin");
+        let (written, read, added) = (L_WRITTEN.get(c), L_READ.get(c), (L_RUNNING.get(c) != tid) as u64);
+        refuse_if!(entries.len() as u64 != written + added || read != written, "the loader's file has {} pieces, but its \
+            programs wrote {written}, it read {read} and added {added}", entries.len());
+
+        let clocks = Clocks::new(record, "CLOCK_MONOTONIC", &pairs, 1_000_000_000);
+        let mut hint = 0;
+        let mut at = |ns| clocks.tsc_at(ns, &mut hint);
+        let (from, to) = (at(L_FROM.get(c)), at(L_TO.get(c)));
+        refuse_if!(from > 0 || to < record.length, "the loader's file runs from {from:+} to {to:+} cycles from the window's \
+            start, the window until {:+}", record.length);
+        let (mut pieces, mut begun, mut away_until) = (Vec::with_capacity(entries.len()), [0; L_IDLE as usize + 1], 0);
+        for (i, entry) in entries.iter().enumerate() {
+            let (kind, begin, end) = (L_KIND.get(entry), L_BEGIN.get(entry), L_END.get(entry));
+            refuse_if!(![L_INTERRUPT, L_THREAD, L_SOFTIRQ, L_IDLE].contains(&kind), "piece {i} has the unknown kind {kind}");
+            refuse_if!(end < begin, "piece {i} of the loader ends before it begins");
+            let piece = Cut { begin: at(begin), end: at(end), kind: if kind == L_IDLE { ASLEEP } else { TAKEN } };
+            // The next thread's piece begins when the last one's ends: the server left the CPU only once.
+            let goes_on = kind == L_THREAD && begin == away_until;
+            begun[kind as usize] += ((0..record.length).contains(&piece.begin) && !goes_on) as u32;
+            if kind == L_THREAD || kind == L_IDLE {
+                away_until = end;
+            }
+            pieces.push(piece);
+        }
+        let [interrupts, softirqs, switches] = [L_INTERRUPT, L_SOFTIRQ, L_THREAD].map(|kind| begun[kind as usize]);
+        Taken { pieces, clocks, interrupts, softirqs, switches }
+    }
+}
+
 // ---- First pass: entries to pieces, requests to frames ----
 
-/// Stops and taken time, the stop first where both claim a moment.
-fn lay_out_cuts(record: &Record) -> Vec<Cut> {
-    let mut cuts = Vec::new();
-    let mut add = |begin: i64, end: i64, kind| {
-        let (begin, end) = (begin.max(0), end.min(record.length));
-        if begin < end {
-            cuts.push(Cut { begin, end, kind });
-        }
+/// The stretches without the server, disjoint and in order. They may lie inside each other or overlap: a moment counts
+/// once, for the first of STOPPED, TAKEN and ASLEEP that claims it.
+fn lay_out_cuts(record: &Record, taken: &[Cut]) -> Vec<Cut> {
+    let mut edges = Vec::new();
+    let mut claim = |begin: i64, end: i64, kind: usize| {
+        edges.extend([(begin.clamp(0, record.length), kind, 1), (end.clamp(0, record.length), kind, -1)]);
     };
-    let span = |row: &[u64]| (record.since_start(STOP_BEGIN.get(row)), record.since_start(STOP_END.get(row)));
-    let wrong = |rows: &[&[u64]], i: usize| {
-        let begin = STOP_BEGIN.get(rows[i]);
-        STOP_END.get(rows[i]) <= begin || i > 0 && begin < STOP_END.get(rows[i - 1])
-    };
-    for (i, stop) in record.stops.iter().enumerate() {
-        refuse_if!(wrong(&record.stops, i),
+    for (i, &stop) in record.stops.iter().enumerate() {
+        let (begin, end) = (STOP_BEGIN.get(stop), STOP_END.get(stop));
+        refuse_if!(end <= begin || i > 0 && begin < STOP_END.get(record.stops[i - 1]),
             "stop {i} of the machine ends before it begins or overlaps the one before it");
-        refuse_if!(STOP_END.get(stop) - STOP_BEGIN.get(stop) < H_STOP_THRESHOLD.get(record.header),
-            "stop {i} is shorter than the watcher's threshold");
+        refuse_if!(end - begin < H_STOP_THRESHOLD.get(record.header), "stop {i} is shorter than the watcher's threshold");
+        claim(record.since_start(begin), record.since_start(end), STOPPED);
     }
-    let mut stops = record.stops.iter().map(|stop| span(stop)).peekable();
-    for (i, taken) in record.taken.iter().enumerate() {
-        refuse_if!(wrong(&record.taken, i), "entry {i} of T ends before it begins or overlaps the one before it");
-        let source = TAKEN_SOURCE.get(taken);
-        refuse_if!(source != TAKEN_INTERRUPT && source != TAKEN_THREAD || TAKEN_ZERO.get(taken) != 0,
-            "entry {i} of T has the unknown source {source}");
-        let (mut from, to) = span(taken);
-        while let Some(&(begin, end)) = stops.peek().filter(|stop| stop.0 < to) {
-            add(from, begin, TAKEN);
-            from = from.max(end);
-            if end > to {
-                break; // it goes on behind this entry: the next one meets it again
+    taken.iter().for_each(|piece| claim(piece.begin, piece.end, piece.kind));
+    edges.sort_unstable();
+
+    let (mut cuts, mut claims, mut since): (Vec<Cut>, _, _) = (Vec::new(), [0i32; ASLEEP + 1], 0);
+    for (at, kind, step) in edges {
+        if let Some(kind) = claims.iter().position(|&n| n > 0).filter(|_| since < at) {
+            match cuts.last_mut() {
+                Some(cut) if cut.end == since && cut.kind == kind => cut.end = at,
+                _ => cuts.push(Cut { begin: since, end: at, kind }),
             }
-            add(begin, end, STOPPED);
-            stops.next();
         }
-        add(from, to, TAKEN);
+        claims[kind] += step;
+        since = at;
     }
-    stops.for_each(|(begin, end)| add(begin, end, STOPPED));
     cuts
 }
 
@@ -597,9 +683,9 @@ enum Doing {
 }
 
 impl<'a> Split<'a> {
-    fn new(record: Record<'a>, clocks: Clocks, with_details: bool) -> Self {
+    fn new(record: Record<'a>, clocks: Clocks, taken: Option<Taken>, with_details: bool) -> Self {
         let (nf, ns, nr) = (record.f.len(), record.s.len(), record.r.len());
-        let cuts = lay_out_cuts(&record);
+        let cuts = lay_out_cuts(&record, taken.as_ref().map_or(&[], |taken| &taken.pieces));
         let pieces = ns + nr + 3 * record.x.len() + 3 * cuts.len() + 16;
         let open = || Open { map: vec![NONE; 1 << 16], x: 0, next: record.conn_start.len() as u32 };
         let (mut by_fd, mut by_slot) = (open(), open());
@@ -618,6 +704,7 @@ impl<'a> Split<'a> {
         Split {
             record,
             clocks,
+            taken,
             cuts,
             connections,
             by_fd,
@@ -706,8 +793,11 @@ impl<'a> Split<'a> {
             self.running_at += 1;
         }
         if let Some(&Cut { begin, end, kind }) = self.cuts.get(self.running_at) {
-            let what = ["the whole machine is said to have stood still", "its CPU is said to be taken"][kind];
-            refuse_if!(begin + CUT_EDGE_CYCLES < t && t + CUT_EDGE_CYCLES < end,
+            let what = ["the whole machine is said to have stood still", "its CPU is said to be taken",
+                "it is said to have slept"][kind];
+            // The kernel's clock is known only so well.
+            let blur = self.taken.as_ref().filter(|_| kind != STOPPED).map_or(0, |taken| taken.clocks.tolerance as i64);
+            refuse_if!(begin + CUT_EDGE_CYCLES + blur < t && t + CUT_EDGE_CYCLES + blur < end,
                 "the server read its clock {} cycles into a stretch of {} in which {what}", t - begin, end - begin);
         }
     }
@@ -740,8 +830,8 @@ impl<'a> Split<'a> {
     /// F's words from `from` to `to`, logged after round `round` began; the round ended at `end`.
     fn take_frames(&mut self, round: usize, from: usize, to: usize, end: i64) {
         let (f, header) = (self.record.f, self.record.header);
-        let card_end = interpolate(&self.clocks.tsc, &self.clocks.card, end as f64, &mut self.hint_tsc);
-        let ticks_end = self.clocks.card0.wrapping_add_signed(card_end.round() as i64);
+        let card_end = interpolate(&self.clocks.tsc, &self.clocks.ticks, end as f64, &mut self.hint_tsc);
+        let ticks_end = self.clocks.first.wrapping_add_signed(card_end.round() as i64);
         let card_hz = H_CARD_HZ.get(header) as f64;
         let early_limit = (self.clocks.tolerance * (card_hz / H_TSC_HZ.get(header) as f64)) as i32 + 2;
         let max_data = H_MAX_FRAME_DATA.get(header);
@@ -780,8 +870,7 @@ impl<'a> Split<'a> {
             let since_end = stamp.wrapping_sub(ticks_end as u32) as i32;
             refuse_if!(since_end > early_limit, "a frame of fd {fd} arrived {:.0} ns after the end of the round that took it",
                 since_end as f64 / card_hz * 1e9);
-            let ticks = ticks_end.wrapping_add_signed(since_end as i64).wrapping_sub(self.clocks.card0) as i64;
-            let arrival = interpolate(&self.clocks.card, &self.clocks.tsc, ticks as f64, &mut self.hint_card).round() as i64;
+            let arrival = self.clocks.tsc_at(ticks_end.wrapping_add_signed(since_end as i64), &mut self.hint_card);
             self.late_frames += (arrival > end) as u32; // within the clock pairs' own error
             let frame = self.frame_arrival.len() as u32;
             self.frame_arrival.push(arrival.min(end));
@@ -1317,7 +1406,7 @@ impl Split<'_> {
 
     /// The round under way in piece `p`, stops inside it included.
     fn round_at(&self, p: usize) -> Option<usize> {
-        let q = (p..self.pieces()).find(|&q| self.kind(q) != STOPPED && self.kind(q) != TAKEN)?;
+        let q = (p..self.pieces()).find(|&q| self.kind(q) > ASLEEP)?;
         (self.kind(q) == ROUND && self.round_piece[self.owner(q)] as usize <= p).then(|| self.owner(q))
     }
 
@@ -1406,7 +1495,7 @@ impl Split<'_> {
         if by[EMPTY] != 0 && round_piece > p {
             missed = self.sums_at(round_piece, self.piece_start[round_piece]).by[EMPTY] - then.by[EMPTY];
         }
-        let (poll, system) = (by[IDLE] + missed, by[SYSTEM] + by[EMPTY] - missed);
+        let (poll, system) = (by[IDLE] + by[ASLEEP] + missed, by[SYSTEM] + by[EMPTY] - missed);
         // From the write until the answer leaves, whoever the CPU works for: its answer waits for a batch.
         let end = self.piece_start[handed];
         let (mut batch, mut idle) = (0, 0);
@@ -1415,7 +1504,7 @@ impl Split<'_> {
             for kind in 0..KINDS {
                 let to = match kind {
                     STOPPED | TAKEN => &mut by[kind],
-                    IDLE | EMPTY => &mut idle,
+                    IDLE | EMPTY | ASLEEP => &mut idle,
                     _ => &mut batch,
                 };
                 *to += left.by[kind] - now.by[kind];
@@ -1557,7 +1646,7 @@ fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: u64)
     let fine = PARTS.iter().filter(|part| part.contains('.'));
     for name in whole.iter().chain(&["queueing.interrupt"]).chain(fine) {
         let share = |group: &Group| match *name {
-            "preemption" | "preemption.cpu_taken" if !record.has(FLAG_TAKEN) => "not_recorded".to_string(),
+            "preemption" | "preemption.cpu_taken" if split.taken.is_none() => "not_recorded".to_string(),
             // ntcp polls its card: no interrupt works for a request. A stack with interrupts needs entries of its own.
             "queueing.interrupt" => "0".to_string(),
             _ => format!("{:.6}", group.share(name)),
@@ -1606,17 +1695,27 @@ fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: u64)
     ] {
         row(&format!("check.{name}"), [general(value), String::new(), String::new()]);
     }
-    if record.has(FLAG_READINGS) {
-        // How often something else had the CPU, not whom it delayed or for how long: only stream T tells that.
-        let mut row = |name: &str, value: String| row(&format!("kernel.{name}"), [value, String::new(), String::new()]);
-        row("server_cpu", H_SERVER_CPU.get(record.header).to_string());
-        row("server_thread", H_SERVER_THREAD.get(record.header).to_string());
-        for (i, name) in EVENTS.iter().enumerate() {
-            row(name, record.grown(i).to_string());
+    if let Some(taken) = &split.taken {
+        let asleep: i64 = split.cuts.iter().filter(|cut| cut.kind == ASLEEP).map(|cut| cut.end - cut.begin).sum();
+        for (name, value) in [
+            ("interrupts", taken.interrupts as f64),
+            ("softirq_pieces", taken.softirqs as f64),
+            ("switches", taken.switches as f64),
+            ("idle_ns", asleep as f64 * ns),
+            ("clock_pair_half_width_max_ns", taken.clocks.tolerance * ns),
+        ] {
+            row(&format!("check.taken_{name}"), [general(value), String::new(), String::new()]);
         }
-        row("run_queue_wait_ns", record.grown(READING_WAIT).to_string());
-        row("thread_on_cpu_share_of_window", format!("{:.6}", record.on_cpu_share()));
     }
+    // How often something else had the CPU, not whom it delayed or for how long: only the loader's file tells that.
+    let mut row = |name: &str, value: String| row(&format!("kernel.{name}"), [value, String::new(), String::new()]);
+    row("server_cpu", H_SERVER_CPU.get(record.header).to_string());
+    row("server_thread", H_SERVER_THREAD.get(record.header).to_string());
+    for (i, name) in EVENTS.iter().enumerate() {
+        row(name, record.grown(i).to_string());
+    }
+    row("run_queue_wait_ns", record.grown(READING_WAIT).to_string());
+    row("thread_on_cpu_share_of_window", format!("{:.6}", record.on_cpu_share()));
     out
 }
 
@@ -1645,12 +1744,20 @@ fn usage() -> Option<(f64, f64)> {
 }
 
 const USAGE: &str = "\
-usage: stackbench-latency-split --unaligned N [--requests REQUESTS.csv] RECORD TABLE.csv
+usage: stackbench-latency-split --unaligned N [--taken TAKEN] [--requests REQUESTS.csv] RECORD TABLE.csv
   --unaligned N  requests that the client sent in one frame with a later one, so that they don't end where
                  their frame ends: the check against missing frames needs it
+  --taken        what stackbench-linux-record wrote of the same server at the same time: who else had its CPU
   --requests     every request with its times (TSC) and parts (cycles) too
 Exit status: 0 the table is written, 2 the program failed, 3 the record must not be used.
 ";
+
+/// The whole ones, and the file's size in bytes.
+fn read_words(path: &str) -> (Vec<u64>, u64) {
+    let bytes = fs::read(path).unwrap_or_else(|error| fail!("{path}: {error}"));
+    let words = bytes.chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap())).collect();
+    (words, bytes.len() as u64)
+}
 
 fn wrong_usage() -> ! {
     eprint!("{USAGE}");
@@ -1658,7 +1765,7 @@ fn wrong_usage() -> ! {
 }
 
 fn main() {
-    let (mut expected, mut requests_path, mut paths) = (None, None, Vec::new());
+    let (mut expected, mut taken_path, mut requests_path, mut paths) = (None, None, None, Vec::new());
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().unwrap_or_else(|| wrong_usage());
@@ -1668,6 +1775,7 @@ fn main() {
                 let n = value();
                 expected = Some(n.parse::<u64>().unwrap_or_else(|_| fail!("--unaligned {n}: not a count")));
             }
+            "--taken" => taken_path = Some(value()),
             "--requests" => requests_path = Some(value()),
             _ if argument.starts_with('-') => wrong_usage(),
             _ => paths.push(argument),
@@ -1678,16 +1786,14 @@ fn main() {
         fail!("{table_path} exists already");
     }
 
-    let bytes = fs::read(record_path).unwrap_or_else(|error| fail!("{record_path}: {error}"));
-    let size = bytes.len() as u64;
-    let words: Vec<u64> = bytes.chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap())).collect();
-    drop(bytes);
+    let (words, size) = read_words(record_path);
     let record = Record::new(&words, size);
     record.check_header();
     record.check_readings();
     record.check_rare_entries();
-    let clocks = Clocks::new(&record);
-    let mut split = Split::new(record, clocks, requests_path.is_some());
+    let clocks = Clocks::new(&record, "the card's clock", &record.pairs, H_CARD_HZ.get(record.header));
+    let taken = taken_path.map(|path| Taken::new(&record, read_words(&path)));
+    let mut split = Split::new(record, clocks, taken, requests_path.is_some());
     split.lay_out();
     split.check_positions();
     split.check_counts(expected);
