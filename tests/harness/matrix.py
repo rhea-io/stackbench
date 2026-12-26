@@ -123,7 +123,7 @@ def guest_spec(plugin, case, built, timeouts, build, sources, profile_counters=N
     budget = asdict(plugin.budget(case))
     if not case.measure:
         del budget["measure"]
-    config = plugin.guest_config(case, built)
+    config, pages = plugin.guest_config(case, built), plugin.hugepages(case)
     own = own_load_settings(case) if case.measure else {}
     passed = {key: config.get("measure", {}).get(key) for key in own}
     require(passed == own, f"{case.name}: {plugin.name}'s load settings carry {passed}, not the run's {own}")
@@ -144,7 +144,8 @@ def guest_spec(plugin, case, built, timeouts, build, sources, profile_counters=N
                            framework=built["framework"])
                 | (dict(launcher=built["launcher"]) if case.launcher else {}),
                 plugin=dict(module=f"{built['roots'][plugin.guest_roots[0]]}/{GUEST_MODULE}",
-                            config=config, ports=list(plugin.ports)),
+                            config=config, ports=list(plugin.ports))
+                | (dict(hugepages={str(size): count for size, count in pages.items()}) if pages else {}),
                 requirements=stacks.requirements(plugin.requirements),
                 budget=budget, timeouts=dict(guest=timeouts.guest, cleanup=planning.GUEST_CLEANUP_SECONDS))
 
@@ -239,7 +240,7 @@ def prepare(args, root):
             pinning = dict(vcpu_cpus=tuple(measure["vcpus"]), emulator_cpu=measure["emulator"],
                            numa_node=node) if case.measure else {}
             spec = spec_from_system(tools["qemu"], paths["guest.system"], paths["guest.agent"], image,
-                                    parameters=stacks.kernel_params(case.stack)
+                                    parameters=stacks.kernel_params(case.stack, plugin.hugepages(case))
                                     + (f"stackbench.observer={stacks.OBSERVER}",)
                                     + (planning.PROFILE_KERNEL_PARAMS if case.profile_point else ()),
                                     memory_gib=planning.GUEST_MEMORY_GIB, pmu=bool(case.profile_point), **pinning)

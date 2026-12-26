@@ -26,15 +26,17 @@ LOAD = dict(port=4420, connections=16, mtu=1500)
 SPDK_EAL = "/var/run/dpdk/spdk_pid*"
 # The stacks whose library starts EAL in the target (on TAS as a secondary process of tas-dp's), as the live target
 # logs on each ("nvmf: EAL initialized by the stack"). SPDK then starts none and its memory is of that EAL's hugepages;
-# on the others it starts the target's only one, which probes no port and takes no hugepage.
+# on the others it starts the target's only one, which probes no port and takes its --mem-size of 2 MiB pages.
 STACK_EAL = ("demikernel", "fstack", "iip", "ix", "mtcp", "ntcp", "seastar", "tas")
+# The 2 MiB pages SPDK on Caladan needs, more than test_launch.Host has: Caladan's and SPDK's own.
+CALADAN_PAGES = 4642 + 445
 READY = "[2026-12-22 00:34:19.463214] nvmf_main.c: 290:nvmf_tgt_started: *WARNING*: bench ready.\n"
 
 
 def target(directory, *extras):
     """The one-owner target's argument vector on CPU 1 for LOAD."""
-    return [f"{CELL['variant']}/bin/nvmf_tgt_userspace", "--owners", "1", "--no-pci", "--mem-size", "890", "--lcores",
-            "0@1", "--env-context=--no-huge --legacy-mem", "--iova-mode", "va", "--num-trace-entries", "0",
+    return [f"{CELL['variant']}/bin/nvmf_tgt_userspace", "--owners", "1", "--no-pci", "--mem-size", "890", "--huge-dir",
+            "/dev/hugepages", "--lcores", "0@1", "--iova-mode", "va", "--num-trace-entries", "0",
             "--disable-cpumask-locks", "--rpc-socket", f"{directory}/rpc.sock", "--config", f"{directory}/config.json",
             *extras]
 
@@ -111,7 +113,7 @@ class SpdkTest(test_launch.Host):
         for on, cpus in (("linux", [4, 2, 7]), ("ntcp", [4, 2, 7])):
             with self.subTest(on=on):
                 process, _ = self.calls(on, cpus=cpus, app=dict(threads=2))
-                self.assertEqual((process["argv"][2], process["argv"][7], process["cpus"]), ("2", "0@4,1@2", [4, 2]))
+                self.assertEqual((process["argv"][2], process["argv"][9], process["cpus"]), ("2", "0@4,1@2", [4, 2]))
 
     def test_what_it_refuses(self):
         self.refused(r"app: bdev is 'nvme', not one of malloc, null", app=dict(bdev="nvme"))
@@ -123,9 +125,53 @@ class SpdkTest(test_launch.Host):
         self.dir.mkdir()
         self.refused(r"dir is too long: .*/rpc\.sock is over the 107 bytes of a Unix socket's path")
 
+    def test_its_hugepages(self):
+        self.assertNotRegex(" ".join(self.calls()[0]["argv"]), "no-huge|legacy-mem|env-context")
+        # SPDK's EAL takes 890 MiB of 2 MiB pages beside the stack's, and nothing starts on a host without them
+        for on, own, changes, more in (("linux", 0, {}, 445), ("linux", 0, dict(app=dict(bdev="malloc")), 957),
+                                       ("gvisor", 0, {}, 445), ("vpp", 4096, dict(cpus=[1, 2, 3]), 445)):
+            with self.subTest(on=on, changes=changes):
+                self.pages(own + more, 0)
+                self.calls(on, **changes)
+                self.pages(own + more - 1, 16)
+                with self.assertRaisesRegex(stacks.StackError, rf"{on} needs {own + more} free hugepages of 2048 kB "
+                                            rf"\({more} of them for the application\); the host has {own + more - 1} "):
+                    self.calls(on, **changes)
+        # where the stack's EAL has SPDK's memory, the stack's alone
+        self.pages(4095, 16)
+        with self.assertRaisesRegex(stacks.StackError, "ntcp needs 4096 free hugepages of 2048 kB; the host has 4095 "):
+            self.calls("ntcp", cpus=[1, 2])
+        self.pages(4096, 0)
+        self.calls("ntcp", cpus=[1, 2])
+
+    def test_its_hugepages_mount(self):
+        # nothing starts where EAL would find no 2 MiB pages, or others in their place
+        small, large = (f"none /dev/hugepages hugetlbfs rw,relatime,pagesize={size} 0 0" for size in ("2M", "1024M"))
+        for lines, has in (([], "nothing"), (["none /dev/hugepages1G hugetlbfs rw,pagesize=1024M 0 0"], "nothing"),
+                           (["none /dev/hugepages tmpfs rw 0 0"], r"tmpfs \(rw\)"),
+                           ([large], r"hugetlbfs \(rw,relatime,pagesize=1024M\)"),
+                           ([small, large], r"hugetlbfs \(.*=2M\) and hugetlbfs \(.*=1024M\)")):
+            for on, cpus in (("linux", [1]), ("gvisor", [1]), ("vpp", [1, 2, 3])):
+                with self.subTest(lines=lines, on=on):
+                    self.mounts(*lines)
+                    with self.assertRaisesRegex(stacks.StackError, "nvmf_tgt_userspace takes its hugepages from "
+                                                rf"/dev/hugepages, a hugetlbfs with pagesize=2M; the host has {has} "
+                                                "mounted there"):
+                        self.calls(on, cpus=cpus)
+            # not asked where the stack's EAL has its memory
+            self.calls("ntcp", cpus=[1, 2])
+        self.mounts(small, small)
+        self.calls()
+
+    def test_where_spdk_starts_eal(self):
+        self.assertEqual(sorted(spdk_server.SPDK_EAL + STACK_EAL), sorted(stacks.STACKS))
+        self.assertEqual([spdk_server.own_pages(stack, 891) for stack in ("linux", "seastar")], [{2048: 446}, {}])
+
     def test_it_is_the_live_tests_target(self):
         host = plugins.load("spdk")
         live = host.guest_config.__globals__
+        for stack in stacks.STACKS:
+            self.assertEqual(live["own_pages"](stack), spdk_server.own_pages(stack, live["MEM_MIB"]))
         self.assertEqual((spdk_server.NQN, spdk_server.SERIAL, spdk_server.EXECUTABLE, spdk_server.STOCK_EXECUTABLE),
                          tuple(live[name] for name in ("NQN", "SERIAL", "EXECUTABLE", "STOCK_EXECUTABLE")))
         self.assertEqual((app_spdk.APP.listen_backlog, app_spdk.APP.requirements),
@@ -141,6 +187,10 @@ class SpdkTest(test_launch.Host):
 class SpdkOnEveryStackTest(AppHost):
     cell = CELL
     mtu = LOAD["mtu"]
+
+    def setUp(self):
+        super().setUp()
+        self.pages(CALADAN_PAGES, 16)
 
     def given(self, **changes):
         return super().given(**LOAD | dict(mtu=self.mtu) | changes)
@@ -194,6 +244,18 @@ class SpdkOnEveryStackTest(AppHost):
             self.assertIn("--no-pci", found["processes"][-1]["argv"])
         self.on_each(check)
 
+    def test_the_hosts_pages_are_enough_but_on_caladan(self):
+        self.pages(4700, 16)
+
+        def check(stack):
+            if stack != "caladan":
+                self.on(stack, CELL, 1)
+                return
+            with self.assertRaisesRegex(stacks.StackError, rf"caladan needs {CALADAN_PAGES} free hugepages of 2048 kB "
+                                        r"\(445 of them for the application\); the host has 4700 "):
+                self.on(stack, CELL, 1)
+        self.on_each(check)
+
     def test_the_hugepages_hold_the_stack_and_spdk(self):
         # The pages asked for are the live tests', in which the live target takes more: its malloc device and its pools
         # alone, where --mem-size here bounds all of it; and on mTCP more of 1 GiB, for its buffers
@@ -208,7 +270,7 @@ class SpdkOnEveryStackTest(AppHost):
             argv = found["processes"][-1]["argv"]
             spdk = int(argv[argv.index("--mem-size") + 1])
             self.assertLess(spdk, most)
-            self.assertIn("--env-context=--no-huge --legacy-mem", argv)
+            self.assertEqual(argv[argv.index("--huge-dir") + 1], "/dev/hugepages")
             if stack not in STACK_EAL:
                 return
             more = importlib.import_module(f"stack_{stack}").STACK.hugepages(
@@ -224,6 +286,10 @@ class SpdkOnEveryStackTest(AppHost):
 
 class SpdkOnCaladanTest(CaladanHost):
     cell = CELL
+
+    def setUp(self):
+        super().setUp()
+        self.pages(CALADAN_PAGES, 16)
 
     def test_on_caladan(self):
         found = self.launch("caladan", cpus=[1, 2, 3], **LOAD)

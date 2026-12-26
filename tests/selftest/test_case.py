@@ -1231,6 +1231,23 @@ class PlatformTest(CaseTestBase):
         record = self.run_case(case_spec("tas", 1), FakePlugin(NO_SOCKET))
         self.assertIn("0 guest 2048 kB hugepages reserved, 4096 expected", record["error"])
 
+    def test_the_servers_own_hugepages_come_beside_the_stacks(self):
+        self.hugepages("vpp")
+        spec = case_spec("vpp", 1)
+        spec["plugin"]["hugepages"] = {"2048": 1536}
+        self.assertIn("4096 guest 2048 kB hugepages reserved, 5632 expected",
+                      self.run_case(spec, FakePlugin(NO_SOCKET))["error"])
+        for stack, count in (("vpp", 5632), ("linux", 1536)):
+            shutil.rmtree(self.out)
+            shutil.rmtree(self.root)
+            self.root = guest_root(self.tmp / "root")
+            (self.root / "sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages").write_text(f"{count}\n")
+            spec = case_spec(stack, 1)
+            spec["plugin"]["hugepages"] = {"2048": 1536}
+            record = self.run_case(spec, FakePlugin())
+            self.assertEqual(record["platform"]["hugepages"], {"2048": dict(count=count, mount="/dev/hugepages")})
+            self.assertIn(["umount", str(self.root / "dev/hugepages")], self.system.calls)
+
     def test_hugepage_files_and_mounts_are_cleaned_up(self):
         self.hugepages("vpp")
         guest = self.guest()

@@ -212,6 +212,10 @@ class HostPlugin:
         """Host-side build-identity checks before any VM boots; raise to refuse.
         built = {"variant": path, "passthru": {name: path}, "roots": {attribute: path}}."""
 
+    def hugepages(self, case):
+        """The hugepages the case's server takes itself, beside its stack's (stacks.HUGEPAGES): {size in KiB: count}."""
+        return {}
+
     def guest_config(self, case, built):
         """JSON-able configuration handed to the guest side as ctx.config."""
         return {}

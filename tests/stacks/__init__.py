@@ -323,10 +323,19 @@ def framework_roots(stack):
     return FRAMEWORK_ROOTS[known(stack)]
 
 
-def kernel_params(stack):
-    """Guest kernel parameters of a case on this stack."""
+def hugepages(stack, more=None):
+    """The hugepages of the stack (HUGEPAGES) and, beside them, <more>, those its application takes itself:
+    {size in KiB: count}."""
+    pages = dict(HUGEPAGES[known(stack)])
+    for size, count in (more or {}).items():
+        pages[size] = pages.get(size, 0) + count
+    return pages
+
+
+def kernel_params(stack, more=None):
+    """Guest kernel parameters of a case on this stack, whose application takes the hugepages <more> itself."""
     params = []
-    for size, count in sorted(HUGEPAGES[known(stack)].items()):
+    for size, count in sorted(hugepages(stack, more).items()):
         params += [f"hugepagesz={size // 1024}M" if size < 1048576 else f"hugepagesz={size // 1048576}G",
                    f"hugepages={count}"]
     return tuple(params)

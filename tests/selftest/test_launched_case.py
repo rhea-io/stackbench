@@ -65,7 +65,8 @@ class LaunchedCaseTest(CaseTestBase):
         path.write_text(f"#!{sys.executable} -B\n{textwrap.dedent(code)}")
         path.chmod(0o755)
 
-    def launch(self, processes=None, code="", stack="linux", owners=1, plugin=None, caladan=None, **output):
+    def launch(self, processes=None, code="", stack="linux", owners=1, plugin=None, caladan=None, hugepages=None,
+               **output):
         """The record of a case whose launcher runs <code> and prints <output> with <processes>."""
         output = dict(nic="kernel" if stack in stacks.KERNEL_SOCKETS else "shared",
                       processes=[process()] if processes is None else processes) | output
@@ -77,6 +78,7 @@ class LaunchedCaseTest(CaseTestBase):
                                                       | (dict(caladanModules=caladan) if caladan else {})))
         spec["case"]["launcher"] = dict(connections=256, app=dict(bdev="malloc"))
         spec["paths"]["launcher"] = str(self.tmp / "package")
+        spec["plugin"].update(dict(hugepages=hugepages) if hugepages else {})
         self.hugepages(stack)
         self.plugin = plugin or LaunchedPlugin()
         return self.run_case(spec, self.plugin)
@@ -104,6 +106,13 @@ class LaunchedCaseTest(CaseTestBase):
         self.assertTrue(app["ready_seconds"] >= 0 and app["stop_seconds"] >= 0 and found["seconds"] > 0)
         self.assertEqual((found["problems"], found["skipped"]), ([], list(launcher.SKIPPED)))
         self.assertGreaterEqual(record["server_kernel_inet_sockets"], 1)
+
+    def test_the_servers_own_hugepages_are_mounted_before_the_launcher_runs(self):
+        (self.root / "sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages").write_text("1536\n")
+        record = self.launch(code=f"assert pathlib.Path({str(self.root / 'dev/hugepages')!r}).is_dir()",
+                             hugepages={"2048": 1536})
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(record["launcher"]["host"]["hugepages"], {"2048": dict(count=1536, mount="/dev/hugepages")})
 
     def test_processes_start_in_order_and_stop_in_reverse(self):
         log = self.tmp / "order"

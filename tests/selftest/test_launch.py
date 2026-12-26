@@ -39,6 +39,7 @@ class Host(unittest.TestCase):
         # a host with 4,700 free pages of 2 MiB and 16 of 1 GiB, as the xl170 nodes have
         self.root = self.tmp / "root"
         self.pages(4700, 16)
+        self.mounts("hugetlbfs /dev/hugepages hugetlbfs rw,relatime,pagesize=2M 0 0")
         self.libs, self.dpdk = "/libs", "/dpdk"
 
     def pages(self, small, large):
@@ -46,6 +47,11 @@ class Host(unittest.TestCase):
             path = self.root / f"sys/kernel/mm/hugepages/hugepages-{size}kB/free_hugepages"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f"{free}\n")
+
+    def mounts(self, *lines):
+        path = self.root / "proc/mounts"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("".join(f"{line}\n" for line in ("proc /proc proc rw 0 0", *lines)))
 
     def given(self, **changes):
         return dict(dir=str(self.dir), address="10.10.1.2", prefix=24, peers=["10.10.1.3"], port=2117, connections=256,

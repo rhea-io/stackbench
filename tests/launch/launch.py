@@ -103,14 +103,27 @@ def split(stack, cpus, owners, housekeeping=0):
                 housekeeping=cpus[owners + daemon:needed])
 
 
-def check_hugepages(stack, more, root=Path("/")):
-    """Refuses a host without the free hugepages the live tests run <stack> with (stacks.HUGEPAGES) and <more> of each
-    size ({KiB: count}) beyond them."""
-    for size, count in sorted(stacks.HUGEPAGES[stack].items()):
+def check_hugepages(stack, more, app, root=Path("/")):
+    """Refuses a host without the free hugepages the live tests run <stack> with (stacks.HUGEPAGES), <more> of each size
+    ({KiB: count}) beyond them and <app>, those the application takes itself."""
+    for size, count in sorted(stacks.hugepages(stack, app).items()):
         count += more.get(size, 0)
         path = root / f"sys/kernel/mm/hugepages/hugepages-{size}kB/free_hugepages"
         free = int(path.read_text()) if path.is_file() else 0
-        require(free >= count, f"{stack} needs {count} free hugepages of {size} kB; the host has {free} ({path})")
+        own = f" ({app[size]} of them for the application)" if app.get(size) else ""
+        require(free >= count, f"{stack} needs {count} free hugepages of {size} kB{own}; the host has {free} ({path})")
+
+
+def check_mount(app, size, root=Path("/")):
+    """Refuses a host without a hugetlbfs of pages of <size> KiB where <app> takes its own from
+    (stacks.HUGEPAGE_MOUNTS). With one of another size there, DPDK would take those pages instead, without a word
+    (lib/eal/linux/eal_hugepage_info.c get_hugepage_dir())."""
+    path, wanted = stacks.HUGEPAGE_MOUNTS[size], f"pagesize={size >> 10}M"
+    mounts = [line.split() for line in (root / "proc/mounts").read_text().splitlines()]
+    found = [(kind, options) for _, where, kind, options, *_ in mounts if where == path]
+    require(found and all(kind == "hugetlbfs" and wanted in options.split(",") for kind, options in found),
+            f"{app} takes its hugepages from {path}, a hugetlbfs with {wanted}; the host has "
+            f"{' and '.join(f'{kind} ({options})' for kind, options in found) or 'nothing'} mounted there")
 
 
 def launch(cell, text, root=Path("/")):
@@ -132,7 +145,10 @@ def launch(cell, text, root=Path("/")):
             f"no DPDK stack is known to run on a NIC of {nic['driver']} (only {', '.join(stacks.NICS)})")
     most, why = native.connection_limit(name, app.listen_backlog, given["connections"]) or (given["connections"], "")
     require(given["connections"] <= most, f"{given['connections']} connections, more than {most} ({why})")
-    check_hugepages(name, stack.hugepages(given), root)
+    own = app.hugepages(name, given, len(cpus))
+    check_hugepages(name, stack.hugepages(given), own, root)
+    for size in own:
+        check_mount(app.name, size, root)
     # peers[0]: every client is on the server's link, so a stack that insists on a gateway sends nothing through it
     server = native.Server(address=given["address"], peer=given["peers"][0], prefix=given["prefix"], pci=nic["pci"],
                            interface=nic["interface"], driver=nic["driver"], mtu=given["mtu"],

@@ -356,11 +356,11 @@ def bind_vfio(system, site, record, write=write_sysfs, sleep=time.sleep):
     return record["vfio"]
 
 
-def reserve_hugepages(stack, system, record, numa_node):
-    """The hugepages stacks.HUGEPAGES gives the stack, reserved at run time on the port's NUMA node (sysfs
-    nr_hugepages of node<N>; a guest's come from its kernel parameters), each count set back at cleanup, and
-    mounted (stacks.HUGEPAGE_MOUNTS)."""
-    for size, count in sorted(stacks.HUGEPAGES[stack].items()):
+def reserve_hugepages(stack, system, record, numa_node, more=None):
+    """The hugepages stacks.HUGEPAGES gives the stack and the server's own <more>, reserved at run time on the port's
+    NUMA node (sysfs nr_hugepages of node<N>; a guest's come from its kernel parameters), each count set back at
+    cleanup, and mounted (stacks.HUGEPAGE_MOUNTS)."""
+    for size, count in sorted(stacks.hugepages(stack, more).items()):
         path = system.path(f"/sys/devices/system/node/node{numa_node}/hugepages/hugepages-{size}kB/nr_hugepages")
         before = int(path.read_text())
 
