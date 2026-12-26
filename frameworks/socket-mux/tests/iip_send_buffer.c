@@ -624,11 +624,11 @@ static unsigned empty_segments(const struct slot *s)
  * lost two segments of their own: they answer every segment that is no good to
  * them, and resend the first one iip has not acknowledged to them. All of it
  * arrives, both ways, and a connection beside them goes on all the while. */
-static void gaps(unsigned count, uint32_t first_sequence)
+static void gaps(unsigned count, uint32_t first_sequence, size_t bytes)
 {
     enum { SENT = 12, SYNCS = 12000 };
     static char got[SENT * SEGMENT];
-    start(4 * MIB);
+    start(bytes);
     struct workspace *w = current->engine.workspace;
     w->tcp.iss = first_sequence;
     uint32_t first[PEERS];
@@ -641,7 +641,7 @@ static void gaps(unsigned count, uint32_t first_sequence)
         p->slot->conn->ack_seq_be = htonl(p->sent);
         p->slot->conn->ack_seq_sent = p->slot->conn->seq_next_expected = p->sent;
         first[n] = p->acked = p->sent;
-        assert(fill(n, 200000) >= 4 * MIB);
+        assert(fill(n, 200000) >= bytes);
         for (unsigned i = 0; i < SENT; ++i) {
             struct rte_mbuf *m = data_of(n, first[n], first[n] + i * SEGMENT, SEGMENT);
             void *packets[] = {m};
@@ -804,8 +804,9 @@ int main(int argc, char **argv)
     reopened();
     beyond_a_gap(4 * MIB);
     beyond_a_gap(0);
-    gaps(3, 1000);
-    gaps(3, UINT32_MAX - 3 * SEGMENT);
+    gaps(3, 1000, 4 * MIB);
+    gaps(3, 1000, 0);
+    gaps(3, UINT32_MAX - 3 * SEGMENT, 4 * MIB);
     random_streams(SANITIZED ? 6000 : 20000);
     all_full(1, IIP_CONF_TCP_RX_BUF_BYTES);
     all_full(16, SANITIZED ? 4 * MIB : IIP_CONF_TCP_RX_BUF_BYTES);
