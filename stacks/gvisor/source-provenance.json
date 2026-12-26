@@ -1870,7 +1870,7 @@
       "origin": "upstream"
     },
     "pkg/tcpip/transport/tcp/snd.go": {
-      "sha256": "178c38ee03b8c9a5ab40856ba79df3c09cb94437210480e79fabcb5bedcef129",
+      "sha256": "7c2ff80dbe79d4b74884149af22a6b345d824cec4b955e675b84ca6d46a04457",
       "origin": "patched",
       "upstream_sha256": "3538fcf06f3b7d6f726677942888de62a734288f676b631cea250d9128518638"
     },
@@ -1942,6 +1942,13 @@
         "https://github.com/google/gvisor/pull/18706"
       ],
       "description": "Bug fix, not merged upstream as of 2026-12-22: SetPipe() doesn't count a segment that RACK marked lost as in flight (RFC 8985 section 5.2), and the rest of a split segment keeps the mark. Before, the lost segments above the last SACK filled the congestion window, so after a burst loss the sender resent two segments per retransmission timeout (200 ms or more). The open pull requests make the same changes; 17868 also recomputes pipe in RACK's recover() and moves writeNext past the data already sent in resendSegment(), 18706 also copies acked. Not taken here: without the writeNext change the first segment resent in recovery after a timeout goes out twice."
+    },
+    {
+      "file": "patches/tcp-loss-probe-not-put-off.patch",
+      "files": [
+        "pkg/tcpip/transport/tcp/snd.go"
+      ],
+      "description": "Our own bug fix, not in upstream's tree of 2026-12-26: postXmit() starts the loss probe's timer only after data was sent, or if no timer runs (RFC 8985 section 7.2; Linux's tcp_write_xmit() schedules the probe only if it sent something). Before, every write restarted it and stopped the retransmission timer, also when the congestion window, full of lost segments, let nothing go: with writes closer together than the probe timeout neither timer fired until they ended. handleRcvdSegment() now schedules the probe again once the acknowledged segments are off the flight, which until now only the call in postXmit() did: with one segment left the timeout allows for a delayed acknowledgement."
     },
     {
       "file": "patches/change-notices.patch",
@@ -2620,7 +2627,7 @@
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_queue.go": "d01d865f15e8fc388f1e7dcac5815fe4275774df9c1051ee1ad13f6f36a38c8f",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_state.go": "998a1c8d7092d21a22fc2bcf3220ecb3f1e585de9a6c519384833ddac498a3fb",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_unsafe.go": "f5809fc5357ae5d55da4de2a764191250fe980ade84787bf160bbd066c3f270a",
-      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/snd.go": "178c38ee03b8c9a5ab40856ba79df3c09cb94437210480e79fabcb5bedcef129",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/snd.go": "7c2ff80dbe79d4b74884149af22a6b345d824cec4b955e675b84ca6d46a04457",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/tcp_endpoint_list.go": "eb345886988f0b2bdc614a3d69572b6f732c6ee787f8eca4fb5307cbe0c8f8cd",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/tcp_segment_list.go": "979fca46f3b79ddc62c73f95aca70d6c336d9365e80a34f43bd009edbd708fe7",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/tcp_segment_refs.go": "0f58f9003e611202a0506cfa5fc659cbf78a157b77d80d09f826237da3306348",

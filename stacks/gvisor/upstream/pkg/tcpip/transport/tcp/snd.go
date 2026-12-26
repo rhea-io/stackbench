@@ -935,7 +935,13 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
 		// Enable timers if we have pending data.
 		if shouldScheduleProbe && s.shouldSchedulePTO() {
 			// Schedule PTO after transmitting new data that wasn't itself a TLP probe.
-			s.schedulePTO()
+			// If nothing was sent, a running timer keeps its time (RFC 8985 section
+			// 7.2): every write gets here, also with the congestion window full of
+			// lost segments, and writes closer together than the PTO would put off
+			// the probe, and the RTO that schedulePTO() stops, until they end.
+			if dataSent || (!s.probeTimer.enabled() && !s.resendTimer.enabled()) {
+				s.schedulePTO()
+			}
 		} else if !s.resendTimer.enabled() {
 			s.probeTimer.disable()
 			if s.Outstanding > 0 {
@@ -1590,6 +1596,11 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			s.firstRetransmittedSegXmitTime = tcpip.MonotonicTime{}
 			s.resendTimer.disable()
 			s.probeTimer.disable()
+		} else if s.shouldSchedulePTO() {
+			// The PTO depends on what is still in flight, and the ACK may have
+			// ended recovery: schedule it again now that both are known, as
+			// postXmit() below only does if data was sent.
+			s.schedulePTO()
 		}
 	}
 

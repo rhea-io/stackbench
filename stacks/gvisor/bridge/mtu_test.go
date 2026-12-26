@@ -309,7 +309,7 @@ func transferOverMTU(t *testing.T, mtu int) (client, server tcpTrace, sender sen
 // SACK negotiated, netstack keeps room for timestamps (12 B with NOPs) and three
 // SACK blocks (2 B NOPs, 26 B option) in every segment, so one carries MSS - 40 B
 // (snd.go:171, maxOptionSize). At MTU 65535 gVisor GSO's own cap is lower: it
-// sends at most GSOMaxSize - 160 - 1 B per segment (snd.go:955-956), 65375 B.
+// sends at most GSOMaxSize - 160 - 1 B per segment (snd.go:961-962), 65375 B.
 func TestTCPSegmentsFollowLinkMTU(t *testing.T) {
 	for _, tc := range []struct{ mtu, mss, payload int }{
 		{1500, 1460, 1420},
