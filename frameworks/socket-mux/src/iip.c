@@ -331,6 +331,22 @@ static size_t tx_room(const struct slot *s)
     size_t held = b->used + b->native;
     return held < b->limit ? b->limit - held : 0;
 }
+/* Whether iip would send n more bytes of the connection at once: its own tests
+ * of the congestion and the peer's window, for a PB behind all it was given.
+ * What waits for either stays in the send buffer, tried again at every sync,
+ * because data iip holds unsent spoils its pure ACKs: they carry the sequence
+ * number behind it, and a peer drops a segment beyond its window with the ACK
+ * in it; they also queue behind it. A peer with two gaps in what it sent then
+ * resends the first one forever, and iip takes no ACK from beyond a gap. The
+ * window's edge itself is outside, too (RFC 9293 3.10.7.4). With nothing in
+ * iip one PB always goes: iip's timer probes a closed window with it. */
+static bool tx_sendable(const struct slot *s, size_t n)
+{
+    const struct iip_tcp_conn *conn = s->conn;
+    uint32_t end = ntohl(conn->seq_be) - conn->acked_seq + (uint32_t)n;
+    return !s->tx_pending ||
+        (end <= conn->cc.win * (uint32_t)n && end < (uint32_t)conn->peer_win << conn->ws);
+}
 /* Admission of one more PB from a connection with a send buffer. Within
  * TX_SHARE it needs what any PB does. Above, it also holds fewer than are left
  * once every share is kept, so that full connections divide the rest as ACKs
@@ -419,17 +435,17 @@ static void tx_send(struct slot *s, struct rte_mbuf *m, size_t n, bool last)
     s->tx_pending++;
     current->tx_pbs++;
 }
-/* Hands iip what admission lets it take of the socket's buffer, in full
- * segments, PSH on the one that empties it. Whether nothing is left. */
+/* Hands iip what it can send and admission lets it take of the socket's
+ * buffer, in full segments, PSH on the one that empties it. Whether nothing
+ * is left. */
 static bool tx_drain(struct slot *s)
 {
     struct tx_buffer *b = tx_buffer(s);
     struct rte_mbuf *m;
     if (!b->used) return true;
     use_io(s);
-    for (size_t chunk = tx_chunk(s->conn); b->used && tx_admitted(s) &&
-         (m = iip_ops_pkt_alloc(current->engine.opaque));) {
-        size_t n = b->used < chunk ? b->used : chunk;
+    for (size_t chunk = tx_chunk(s->conn), n; (n = b->used < chunk ? b->used : chunk) &&
+         tx_sendable(s, n) && tx_admitted(s) && (m = iip_ops_pkt_alloc(current->engine.opaque));) {
         tx_take(b, rte_pktmbuf_mtod(m, char *), n);
         tx_send(s, m, n, !b->used);
     }
@@ -1260,9 +1276,8 @@ send_buffered(struct slot *s, const struct iovec *iov, size_t len, int flags)
     if (!tx_buffer(s)->used) {
         use_io(s);
         struct rte_mbuf *m;
-        for (size_t chunk = tx_chunk(s->conn); done < len && tx_admitted(s) &&
-             (m = iip_ops_pkt_alloc(current->engine.opaque));) {
-            size_t n = len - done < chunk ? len - done : chunk;
+        for (size_t chunk = tx_chunk(s->conn), n; (n = len - done < chunk ? len - done : chunk) &&
+             tx_sendable(s, n) && tx_admitted(s) && (m = iip_ops_pkt_alloc(current->engine.opaque));) {
             iov_read(&iov, &offset, rte_pktmbuf_mtod(m, char *), n);
             done += n;
             tx_send(s, m, n, done == len);
