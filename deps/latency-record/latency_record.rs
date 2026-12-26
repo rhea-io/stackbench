@@ -79,16 +79,19 @@ pub const SECTION_TAKEN: usize = 8;
 // buffer, written to disk. Each from a counter of its own; all three must be the section's number of entries.
 pub const COUNTS_AT: usize = 64;
 
-// The kernel's counts for the server's CPU and thread, for a bound of the time that something else had the CPU. Read once
+// The kernel's counts for the server's CPU and thread: how often something else had the CPU, not for how long. Read once
 // before the window and once after it; a row has two words, the first and the second reading.
 pub const H_SERVER_CPU: Field = Field(88, 0, 32);
 pub const H_SERVER_THREAD: Field = Field(88, 32, 32);
 pub const H_READ_BEFORE: Field = Field(89, 0, 64); // TSC when the first reading was complete
 pub const H_READ_AFTER: Field = Field(90, 0, 64); // TSC when the second one began
+// Requests that arrived from here on (TSC, in the window) are counted in the figures; the ones before it are only matched
+// and split. A frame that waited out of order when the window began has no entry, and if it is sent again before the gap in
+// front of it closes, only the copy has one: its request would seem to arrive too late.
+pub const H_COUNT_FROM: Field = Field(91, 0, 64);
 pub const READINGS_AT: usize = 92;
 // Rows 0 to 5, /proc/interrupts: LOC, RES, CAL, TLB, the sum of the numbered lines, the sum of the others. Rows 6 to 15,
 // /proc/softirqs: its ten lines, HI to RCU.
-pub const READING_NET_RX: usize = 9;
 pub const READING_SWITCHES: usize = 16; // status: nonvoluntary_ctxt_switches
 pub const READING_WAIT: usize = 17; // schedstat, ns: waited on the run queue
 pub const READING_ON_CPU: usize = 18; // schedstat, ns: ran
@@ -105,7 +108,7 @@ pub const F_LONG_WORDS: usize = 3;
 pub const F_LONG_OCTETS: Field = Field(0, 48, 16);
 pub const F_LONG_SEQ: Field = Field(1, 0, 32); // of the first octet
 pub const F_LONG_SLOT: Field = Field(1, 32, 16);
-pub const F_LONG_IN_ORDER: Field = Field(1, 48, 1);
+pub const F_LONG_IN_ORDER: Field = Field(1, 48, 1); // it began at the number expected; its octets may have come before
 // No frame, but an answer that ntcp holds back: F_LONG_SEQ is the first octet held, in the SERVER's stream, F_LONG_OCTETS
 // how many; stamp, order and F_LONG_NEXT are 0. An answer that joins it has an entry of its own: same start, more octets.
 pub const F_LONG_HELD: Field = Field(1, 49, 1);
