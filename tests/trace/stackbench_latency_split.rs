@@ -454,6 +454,7 @@ struct Split<'a> {
     without_stamp: u32,
     before_count: u32,
     flush_bits: u32,
+    held_rounds: u32, // rounds that sent held answers
     came_before: u32,
     left_after: u32,
     during_round: u32,
@@ -892,6 +893,7 @@ impl<'a> Split<'a> {
     fn hand_over(&mut self, round: bool) {
         self.flush_bits += 1;
         let held = if round { self.held.len() } else { 0 };
+        self.held_rounds += (held != 0) as u32;
         for at in self.staged.drain(..).chain(self.held.drain(..held)) {
             self.handed_piece[at as usize] = self.piece_what.len() as u32;
         }
@@ -1100,8 +1102,11 @@ impl<'a> Split<'a> {
         self.record.check_counter("frames received by rounds", self.received_frames, COUNTER_RECEIVED);
         self.record.check_counter("requests", requests, COUNTER_REQUESTS);
         let (told, flushes) = (self.flush_bits as u64, self.record.counted(COUNTER_FLUSHES));
-        refuse_if!(told > flushes || told == 0 && flushes != 0,
-            "{told} entries say that answers left, but ntcp counts {flushes} flushes");
+        // An entry follows each write, so each flush has one of its own. Only a round that sends held answers may flush a
+        // second time, behind what the last write flushed, and has one entry for both.
+        let untold = flushes.saturating_sub(told + self.held_rounds as u64);
+        refuse_if!(told > flushes || too_far(untold, 0, flushes), "{told} entries say that answers left, but ntcp counts \
+            {flushes} flushes, and {} rounds sent held answers (more than 0.1 % untold)", self.held_rounds);
         let (unaligned, late) = (self.unaligned as u64, self.late_frames as u64);
         refuse_if!(too_far(unaligned, expected, requests), "{unaligned} requests don't end where a frame ends, {expected} \
             are expected (more than 0.1 % of the requests off)");
@@ -1588,6 +1593,7 @@ fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: u64)
         ("answers_held", split.held_answers as f64),
         ("entries_with_a_flush", split.flush_bits as f64),
         ("flushes_counted", counted(COUNTER_FLUSHES)),
+        ("flushes_allowed_untold_for_held_answers", split.held_rounds as f64),
         ("machine_stops", record.stops.len() as f64),
         ("machine_stop_threshold_ns", H_STOP_THRESHOLD.get(record.header) as f64 * ns),
         ("clock_pairs", record.pairs.len() as f64),

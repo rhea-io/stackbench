@@ -557,6 +557,13 @@ def rare(o: Outcome, kind: int, arg: int | None = None) -> int:
     return sum(x[0] == kind and (arg is None or x[1] == arg) for x in o.server.rec.x)
 
 
+def untold(o: Outcome) -> float:
+    """Flushes without an entry of their own; what is allowed for held answers covers them."""
+    n = o.check("flushes_counted") - o.check("entries_with_a_flush")
+    assert n <= o.check("flushes_allowed_untold_for_held_answers")
+    return n
+
+
 def joined(o: Outcome) -> int:
     """Held answers with the start of the one before: that moves on when an answer leaves."""
     assert o.server.rec is not None
@@ -596,13 +603,13 @@ CASES: dict[str, tuple[Callable[[], Setup], Callable[[Outcome], bool]]] = {
                      and o.table["share.preemption.cpu_taken"] == ["not_recorded"] * 3
                      and float(o.table["share.preemption.machine_stopped"][0]) > 0),
     "openings": (openings, lambda o: rare(o, 5) >= 5 and rare(o, 6) >= 5),
-    "held": (held, lambda o: o.check("answers_held") > 500),
+    "held": (held, lambda o: o.check("answers_held") > 500 and untold(o) > 100),
     "held and joined": (held_and_joined, lambda o: joined(o) > 20),
     "in the middle": (in_the_middle, lambda o: o.check("requests_left_out_arrived_before_window") > 0
                       and o.check("requests_left_out_answered_after_window") > 0),
     "other order": (other_order, lambda o: rounds_up_to(o) >= 300),
     "uneven": (uneven, lambda o: True),
-    "everything 1": (lambda: everything(1), lambda o: o.check("requests_with_octets_missing_in_front") > 0),
+    "everything 1": (lambda: everything(1), lambda o: o.check("requests_with_octets_missing_in_front") > 0 and untold(o) > 5),
     "everything 2": (lambda: everything(2), lambda o: o.check("requests_with_octets_missing_in_front") > 0),
 }
 
@@ -890,6 +897,21 @@ def damaged() -> dict[str, tuple[str, Callable[[Record], object], str]]:
     def held_in_order(r: Record) -> None:
         r.f[held_answers(r)[5] + 1] |= 1 << 48
 
+    def told_by_the_round(r: Record) -> None:
+        """The recorder looked at ntcp's count in rounds only: each S's bit is in the next R instead."""
+        starts = [w & 0xFFFFFFFF for w in r.r]
+        for i, w in enumerate(r.s):
+            if w >> 47 & 1:
+                r.s[i] = w & ~(1 << 47)
+                following = bisect_right(starts, w & 0xFFFFFFFF)
+                if following < len(starts):
+                    r.r[following] |= 1 << 63
+
+    def half_untold(r: Record) -> None:
+        told = [(r.s, i, 47) for i, w in enumerate(r.s) if w >> 47 & 1] + [(r.r, i, 63) for i, w in enumerate(r.r) if w >> 63]
+        for words, i, bit in told[::2]:
+            words[i] &= ~(1 << bit)
+
     def wider_window(r: Record) -> None:
         del r.pairs[-3:]
 
@@ -916,6 +938,8 @@ def damaged() -> dict[str, tuple[str, Callable[[Record], object], str]]:
         "a round at another place": ("load", lambda r: r.r.__setitem__(40, r.r[40] ^ 1 << 40), "another place of F|beyond the end|with data for it|after the end of the round"),
         "no answer ever left": ("load", lambda r: r.s.__setitem__(slice(None), [w & ~(1 << 47) for w in r.s])
                                 or r.r.__setitem__(slice(None), [w & ~(1 << 63) for w in r.r]), "0 entries say that answers left"),
+        "flushes of requests told by the next round": ("backlog", told_by_the_round, "20 entries say .* 364 flushes, and 0 rounds sent held"),
+        "half of the flushes not told": ("load", half_untold, "entries say that answers left, .* and 0 rounds sent held"),
         "more flushes than counted": ("load", lambda r: r.counters[5].__setitem__(1, r.counters[5][0] + 3), "entries say that answers left"),
         "the recorder stopped early": ("busy end", stopped_early, "don't add up to the window"),
         "the window begins before the first round": ("load", header(start=0), "outside the window|clock pair|first|begin"),
