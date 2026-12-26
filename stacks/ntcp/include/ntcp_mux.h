@@ -223,7 +223,10 @@
  * reset (the peer had no listener), -ETIMEDOUT, -ECONNABORTED or
  * -EHOSTUNREACH, from a blocking connect or through SO_ERROR. A read of an
  * ended connection returns the bytes still buffered, then its error once
- * (-ECONNRESET, -ETIMEDOUT, ...), then 0. Other failures: -EBADF (no such
+ * (-ECONNRESET, -ETIMEDOUT, ...), then 0. If the peer's FIN and all before it
+ * had arrived, it returns 0 after the bytes and never the error of a later
+ * reset or timeout: EPOLLERR, SO_ERROR and writes tell of that one, and
+ * nothing does of a reset in TIME_WAIT. Other failures: -EBADF (no such
  * descriptor), -ENOTSOCK (an epoll instance given as a socket), -EFAULT
  * (NULL pointer), -EAFNOSUPPORT, -EPROTONOSUPPORT, -EISCONN, -EALREADY,
  * -EBUSY (initialized twice, an owner taken twice, ntcp_mux_fini with owner
