@@ -58,6 +58,8 @@ pkgs.runCommand "stackbench-tests-selftest"
     root = ../../stacks/ntcp/src;
     fileset = lib.fileset.unions [ ../../stacks/ntcp/src/status.rs ../../stacks/ntcp/src/engine.rs ];
   };
+  # the definition of a latency recorder's file, for test_latency_record's DefinitionTest
+  STACKBENCH_LATENCY_RECORD = ../../deps/latency-record;
   # Caladan's sources that size its hugepages, for test_stacks' CaladanHugepagesTest
   STACKBENCH_CALADAN_SRC = lib.fileset.toSource {
     root = ../../stacks/caladan;

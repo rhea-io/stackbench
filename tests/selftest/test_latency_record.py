@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -520,6 +521,18 @@ class TruthTest(Program):
         done = subprocess.run([self.program, "a", "b"], capture_output=True, text=True)
         self.assertEqual(done.returncode, 2)
         self.assertIn("--unaligned", done.stderr)
+
+
+class DefinitionTest(unittest.TestCase):
+    def test_the_header_for_c_says_the_same(self) -> None:
+        """The recorder and the program share latency_record.rs; C and C++ write by latency_record.h."""
+        directory = Path(os.environ.get("STACKBENCH_LATENCY_RECORD") or TESTS_ROOT.parent / "deps" / "latency-record")
+        rust = dict(re.findall(r"^pub const (\w+): \w+ = (?:Field\()?([\d, ]+)\)?;", (directory / "latency_record.rs").read_text(), re.M))
+        header = re.findall(r"^#define SBL_(\w+) (.*)$", (directory / "latency_record.h").read_text(), re.M)
+        self.assertTrue(header)
+        for name, numbers in header:
+            with self.subTest(name):
+                self.assertEqual(numbers, rust.get(name))
 
 
 # --- damaged records ---
