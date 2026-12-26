@@ -90,7 +90,7 @@ static uint64_t selftest_clock(void);
  * cannot push the reserve past NUM_NETSTACK_PB) and one RX burst. Other held
  * PBs (out-of-order RX, retransmit clones) need no recovery PB of their own,
  * and native RX drops an arriving out-of-order segment rather than take one
- * of the reserve's PBs (ooo_pb_reserve). */
+ * of the reserve's PBs, or of the TX_SHAREs' below (ooo_pb_reserve). */
 #define TX_CONTROL_CONNS (NUM_NETSTACK_TCP_CONN < 512 ? NUM_NETSTACK_TCP_CONN : 512)
 #define TX_CONTROL_PBS (3 * TX_CONTROL_CONNS + ETH_RX_BATCH)
 /* The frames one sync moves from the NIC's RX ring into connections before
@@ -176,7 +176,7 @@ struct owner {
     unsigned rx_held; /* mbufs pinned by unread RX clones, <= RX_HOLD_MBUFS */
     unsigned tx_pbs; /* native PBs held by admitted, unACKed sends */
     unsigned tx_open;     /* connections with a send buffer */
-    unsigned tx_reserved; /* of their shares, the PBs not taken */
+    unsigned tx_reserved; /* of their shares, the PBs not taken: all, without send buffers */
     struct tx_buffer *tx_buffers; /* by slot; NULL without IIP_SOCKET_BUFFERS */
     struct tx_block *tx_spare;
     unsigned tx_spares;
@@ -217,7 +217,14 @@ static struct slot *lookup(int fd)
     return &current->slots[fd];
 }
 static int number(struct slot *s) { return s - current->slots; }
-static uint32_t ooo_pb_reserve(void) { return current->tx_pbs + TX_CONTROL_PBS; }
+/* What TX keeps, and what the shares not taken yet need, of TX_SHARES at most:
+ * else peers that never send what is missing could fill the pool to where
+ * admission ends, and no other connection could send any more. */
+static uint32_t ooo_pb_reserve(void)
+{
+    unsigned left = current->tx_reserved < TX_SHARE * TX_SHARES ? current->tx_reserved : TX_SHARE * TX_SHARES;
+    return current->tx_pbs + 2 * left + TX_CONTROL_PBS;
+}
 static int allocate(enum slot_kind kind)
 {
     int *head = &current->free_head;
