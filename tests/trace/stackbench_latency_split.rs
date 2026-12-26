@@ -1362,7 +1362,9 @@ impl Split<'_> {
             later -= self.later_work_between(order, arrival, from, p);
         }
         let mut no_data = now.no_data - then.no_data;
-        let under_way = self.round_at(p);
+        // A frame arrives before the end of the round that takes it, so that one is under way, if it had begun; a stop until
+        // its end leaves none of its pieces behind the arrival to tell.
+        let under_way = (round_piece <= p).then_some(round).or_else(|| self.round_at(p));
         let rounds = own.iter().map(|&f| self.frame_round[f as usize] as usize);
         let coming = |round: &usize| under_way == Some(*round) || self.round_piece[*round] as usize > p;
         let mut receive: i64 = rounds.filter(coming).map(|round| self.share_of(round)).sum();

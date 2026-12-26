@@ -636,6 +636,27 @@ def longest_round_ns(o: Outcome) -> float:
     return max(work.values()) * NS
 
 
+def stop_until_a_rounds_end(short_by: int) -> Record:
+    """By hand, a cycle and a tick are 1 ns. A round from 100 to 1,164 us: it works for 64 us, then the machine stands still
+    until its end, or until `short_by` before it. In the stop, from 264 us on, 64 requests arrive, 1 us apart, and the round
+    takes them all. Then their turns, 2 us each, and at 1,292 us a round sends all answers."""
+    us, ghz, start, first, place = 1000, 1_000_000_000, 7 << 40, 1000, 500
+    def word(t: int) -> int:
+        return (start + t) & 0xFFFFFFFF
+    def table(octets: int) -> list[list[int]]:
+        return [[3 + i, 1 + i, first, first + octets, octets, octets] for i in range(64)]
+    header = {"version": 2, "tsc_hz": ghz, "card_hz": ghz, "start": start, "end": start + 2000 * us, "count_from": start, "flags": 3,
+              "max_data": 1448, "stop_threshold": 20 * us, "place_start": place, "place_end": place + 64}
+    return Record(
+        header, [[0, 64], [0, 0], [0, 0], [0, 64], [0, 64], [0, 1]], [0] * 7,
+        f=[word((264 + i) * us) + 5 | 1 + i << 32 | first + 24 << 48 for i in range(64)],  # the card's clock is 5 ahead
+        s=[word((1164 + 2 * i) * us) | 3 + i << 32 | 24 << 48 for i in range(64)],
+        r=[word(0) | place << 32, word(100 * us) | place << 32 | 64 << 48, word(1292 * us) | place + 64 << 32 | 1 << 63],
+        conn_start=table(0), conn_end=table(24),
+        pairs=[[start + t * us, start + t * us + 5, start + t * us] for t in (-1, 1000, 2001)],
+        stops=[(start + 164 * us, start + 1164 * us - short_by)])
+
+
 class TruthTest(Program):
     def test_every_request_of_every_case(self) -> None:
         for name, (make, contains) in CASES.items():
@@ -671,6 +692,27 @@ class TruthTest(Program):
         self.assertEqual(done.returncode, 0, done.stderr)
         with table.open() as f, requests.open() as g:
             return {row[0]: row[1] for row in csv.reader(f)}, list(csv.DictReader(g))
+
+    def test_a_stop_until_the_end_of_a_round(self) -> None:
+        """What the round did was before the arrivals, so it is in nobody's life. If it goes on for 1 ns behind the stop, that
+        ns is all that changes."""
+        for short_by in (1, 0):
+            with self.subTest(short_by):
+                table, rows = self.rows(stop_until_a_rounds_end(short_by), 0)
+                self.assertEqual(len(rows), 64)
+                for i, row in enumerate(rows):
+                    by_hand = dict.fromkeys(PARTS, 0) | {
+                        "preemption.machine_stopped": 1_164_000 - (264_000 + 1000 * i),
+                        "queueing.earlier_requests": 2000 * i,  # the turns before its own
+                        "execution.own_turn": 2000,
+                        "queueing.batching.answer_waits": 1_292_000 - (1_164_000 + 2000 * (i + 1))}
+                    self.assertEqual(sum(by_hand.values()), 1_292_000 - (264_000 + 1000 * i))
+                    for part, ns in by_hand.items():
+                        self.assertAlmostEqual(float(row[part]), ns, delta=short_by, msg=f"request {i}: {part}")
+                # Sums over the 64, in us: 63,776 in all, 55,584 stopped, 4,032 for earlier ones, 4,032 until the flush, 128 own.
+                self.assertAlmostEqual(float(table["share.preemption"]), 55_584 / 63_776, places=5)
+                self.assertAlmostEqual(float(table["share.queueing"]), 8_064 / 63_776, places=5)
+                self.assertAlmostEqual(float(table["share.execution"]), 128 / 63_776, places=5)
 
     def test_what_the_later_count_is_for(self) -> None:
         """Counted from the window's start, requests whose first copy has no entry seem to arrive with the second one."""
