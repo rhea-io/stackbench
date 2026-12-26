@@ -2,6 +2,7 @@
 # - stackbench-ebpf-trace (CO-RE eBPF collector, Nix-sandbox-safe, no /sys/kernel/btf/vmlinux)
 # - stackbench-trace-ctrl (mmap control window helper: init/open/close/pulse)
 # - stackbench-trace-join (offline joiner; its 5-bucket sum == latency check is an arithmetic self-check)
+# - stackbench-latency-split (offline breakdown of a latency recorder's file, latency_record.h: a program of its own)
 { pkgs }:
 let
   inherit (pkgs) lib;
@@ -11,6 +12,8 @@ let
     fileset = lib.fileset.unions [
       ./ebpf
       ./join.py
+      ./latency_record.h
+      ./stackbench_latency_split.c
     ];
   };
 in
@@ -66,6 +69,12 @@ pkgs.stdenv.mkDerivation {
       -o stackbench-trace-join \
       -lm
 
+    # 6. Compile the offline breakdown of a latency recorder's file
+    $CC -O3 -std=c11 -Wall -Wextra -Werror \
+      stackbench_latency_split.c \
+      -o stackbench-latency-split \
+      -lm
+
     runHook postBuild
   '';
 
@@ -89,6 +98,7 @@ pkgs.stdenv.mkDerivation {
     install -m 0755 stackbench-ebpf-trace $out/bin/stackbench-ebpf-trace
     install -m 0755 stackbench-trace-ctrl $out/bin/stackbench-trace-ctrl
     install -m 0755 stackbench-trace-join $out/bin/stackbench-trace-join
+    install -m 0755 stackbench-latency-split $out/bin/stackbench-latency-split
     install -m 0755 join.py $out/libexec/stackbench-trace-join.py
 
     runHook postInstall
