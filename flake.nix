@@ -252,6 +252,37 @@
             tablePrograms = { masstree = "mtd"; memcached = "memcached"; h2o = "h2o"; spdk = "nvmf_tgt_userspace"; knot = "knot-bench"; };
             tableStacks = [ "linux" "gvisor" "ntcp" "caladan" "seastar" "fstack" "mtcp" "iip" "demikernel" "ix" "tas" "vpp" ];
             measuredPrograms = { inherit masstree memcached h2o spdk knot; };
+            # The same compilation supplies the normal server and all 30 other links. Only the
+            # server target gets the launcher, including when CMake builds clients and tests too.
+            orders = builtins.mapAttrs (app: program:
+              let
+                original = measuredPrograms.${app}.ntcp;
+                # Match the compiler seed, self-RPATH (part of the build ID) and H2O's compiled-in
+                # paths without making the ordinary build an input to the compilation.
+                originalPath = builtins.unsafeDiscardStringContext original.outPath;
+                elf = if app == "memcached" then ".memcached-wrapped" else program;
+              in
+              original.overrideAttrs (old: {
+                NIX_OUTPATH_USED_AS_RANDOM_SEED = originalPath;
+                postPatch = ''
+                  export NIX_LDFLAGS="''${NIX_LDFLAGS//$out/${originalPath}}"
+                  echo 'set_property(TARGET ${program} PROPERTY RULE_LAUNCH_LINK "${pkgs.python3}/bin/python3 ${./deps/libs/text_order.py}")' >> CMakeLists.txt
+                '' + pkgs.lib.optionalString (app == "h2o") ''
+                  substituteInPlace CMakeLists.txt \
+                    --replace-fail 'H2O_ROOT="''${CMAKE_INSTALL_PREFIX}"' 'H2O_ROOT="${originalPath}"' \
+                    --replace-fail 'H2O_CONFIG_PATH="''${CMAKE_INSTALL_FULL_SYSCONFDIR}/h2o.conf"' 'H2O_CONFIG_PATH="${originalPath}/etc/h2o.conf"'
+                '';
+                stripDebugList = [ "." ];
+                preFixup = ''
+                  mkdir $out/normal
+                  ln -s ../bin $out/normal/bin
+                '' + pkgs.lib.optionalString (app == "memcached") ''
+                  for dir in $out/n{1..30}; do
+                    wrapProgram $dir/bin/memcached --prefix LD_LIBRARY_PATH : ${evalsync.combined}/lib
+                  done
+                '';
+                passthru = old.passthru // { inherit elf; };
+              })) tablePrograms;
             # Each of them of the twin set (stacksFor's symbols): every layer of the server (the
             # application, socket-mux or libevent-mux, stack-executor, the stack's library and
             # daemons, DPDK with its mlx5 PMD, masstree's jemalloc, SPDK, Knot's core, Rust and Go
