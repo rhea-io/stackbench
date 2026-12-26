@@ -33,6 +33,10 @@ target_include_directories(knot_engine SYSTEM PRIVATE ${KNOT_DEPS_INCLUDE_DIRS})
 target_link_libraries(knot_runtime PRIVATE PkgConfig::EVALSYNC)
 add_executable(knot-bench port/main.c port/framing.c)
 set_target_properties(knot-bench PROPERTIES LINKER_LANGUAGE CXX)
+if(BACKEND STREQUAL "ntcp")
+  # Test only: the functions in another order, to tell what their addresses cost.
+  set_target_properties(knot-bench PROPERTIES RULE_LAUNCH_LINK "python3 ${CMAKE_CURRENT_SOURCE_DIR}/text_order.py")
+endif()
 target_link_libraries(knot-bench PRIVATE knot_runtime knot_engine PkgConfig::EVALSYNC)
 target_link_libraries(knot_engine PUBLIC
   "-Wl,--start-group"
