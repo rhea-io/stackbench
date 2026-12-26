@@ -657,6 +657,7 @@ static tcpconn_t *ring[RING];
 static unsigned int ring_head, ring_tail;
 static tcpconn_t *refill; /* sends a frame for each that is received */
 static void ring_put(tcpconn_t *c) { CHECK(ring_tail - ring_head < RING); ring[ring_tail++ % RING] = c; }
+bool softirq_run(void) { return ring_head != ring_tail; }
 static void ring_receive(void)
 {
     unsigned int n = ring_tail - ring_head < RX_BATCH ? ring_tail - ring_head : RX_BATCH;
@@ -724,13 +725,19 @@ static void between(void)
     }
     CHECK(wait_for(p, &g, MAXFD, 0) == N);
     for (int i = 0; i < N; i++) CHECK(events_of(fd[i]) == IN);
+    /* A queue full of segments beyond a gap, which bring no event, is received too,
+     * and with it the one behind them that does. */
+    for (int i = 0; i < RING - 1; i++) ring_put(NULL);
+    ring_put(c[2]);
+    yields = 0;
+    CHECK(!mux_receive() && ring_head == ring_tail && yields == RING / RX_BATCH);
     /* A socket still unread when more arrives stays ready, one read meanwhile isn't. */
     CHECK(read_all(fd[0]) == 2 * RING / N);
     ring_put(c[1]);
     CHECK(!mux_receive());
     CHECK(wait_for(p, &g, MAXFD, 0) == N - 1 && !events_of(fd[0]) && events_of(fd[1]) == IN);
     CHECK(read_all(fd[1]) == 2 * RING / N + 1);
-    for (int i = 2; i < N; i++) CHECK(read_all(fd[i]) == 2 * RING / N);
+    for (int i = 2; i < N; i++) CHECK(read_all(fd[i]) == 2 * RING / N + (i == 2));
     /* Nothing waits: one yield. Frames that keep coming don't hold the call. */
     yields = 0;
     CHECK(!mux_receive() && yields == 1);

@@ -281,8 +281,7 @@ static void changed_take(struct worker_context *w)
  * the NIC's queue holds 1,024 (RQ_NUM_DESC). This one worker serves all its
  * connections between two waits: with one yield in each, a backlog overflows the
  * queue and stays. Yield until a yield brings no event, at most until a full queue
- * has been received. 32 frames without an event, such as ACKs, end it too: the
- * runtime has no public call that tells whether more frames wait. */
+ * has been received. */
 enum { MAX_YIELDS = 1024 / 32 };
 static void receive(struct worker_context *w)
 {
@@ -290,6 +289,20 @@ static void receive(struct worker_context *w)
         thread_yield();
         if (!atomic_load_explicit(&w->changed, memory_order_relaxed)) return;
         changed_take(w);
+    }
+}
+/* Between two waits, amid long work, that isn't enough: ACKs bring no event, nor do
+ * segments beyond a gap, and a queue left full after a loss loses the next frames
+ * too. Yield until nothing waits. The runtime's softirq_run() tells (runtime/softirq.c,
+ * in no public header): thread_yield() starts with it, and it is true if it found
+ * work for the next yield. */
+bool softirq_run(void);
+static void receive_all(struct worker_context *w)
+{
+    for (int i = 0; i < MAX_YIELDS; i++) {
+        thread_yield();
+        changed_take(w);
+        if (!softirq_run()) return;
     }
 }
 /* The socket's registration with <e>, or the end of its list. */
@@ -437,7 +450,7 @@ int mux_sync(void)
 int mux_receive(void)
 {
     if (worker()) return -1;
-    receive(context());
+    receive_all(context());
     return 0;
 }
 int mux_getcpu_index(void) { return worker() ? -1 : (int)context()->index; }
