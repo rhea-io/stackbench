@@ -3,7 +3,7 @@
  * What linux_record.bpf.c writes: stream F, arrivals of TCP data frames, in
  * 64-bit words, and stream T, who had the server's CPU, in 24-byte entries. The
  * long F's bits from 49 up and T's source are proposals: the format's owner
- * decides. Times are bpf_ktime_get_ns(), CLOCK_MONOTONIC.
+ * decides. T uses CLOCK_MONOTONIC in ns. F uses the card's clock in ns.
  *
  * F, short, one word: bits 0-31 the low half of the card's stamp (skb_hwtstamps,
  * ns), 32-47 the client's port, 48-63 the low half of the TCP sequence number
@@ -85,6 +85,25 @@ struct lr_cpu {
 	unsigned long long pad[7];
 	unsigned long long tail;	/* written by the reader only: entries read */
 	unsigned long long pad2[15];
+};
+
+/* File: each lr_block is followed by bytes of payload, all little-endian.
+ * 'T' lr_taken entries, 'F' frame words, 'K' one lr_clock (reader CPU).
+ * The first and last K bracket recording. Only a complete file ends with
+ * 'C', one lr_counters. cpu.head excludes the loader's final T piece. */
+struct lr_block {
+	unsigned int tag, bytes;
+};
+
+struct lr_clock {
+	unsigned long long tsc_before, monotonic_ns, tsc_after;
+};
+
+struct lr_counters {
+	unsigned int tid, server_cpu, port, cpus;
+	unsigned long long begin, end;	/* CLOCK_MONOTONIC, ns */
+	struct lr_cpu cpu;
+	struct lr_ring rings[LR_MAX_CPUS];
 };
 
 #endif

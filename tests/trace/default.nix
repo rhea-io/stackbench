@@ -76,6 +76,14 @@ pkgs.stdenv.mkDerivation {
       stackbench_latency_split.rs \
       -o stackbench-latency-split
 
+    ${pkgs.llvmPackages.clang-unwrapped}/bin/clang -O2 -g -Wall -Wextra -Werror \
+      -target bpf -mcpu=v3 -D__TARGET_ARCH_x86 -Iebpf \
+      -I${pkgs.libbpf}/include -I${pkgs.linuxHeaders}/include \
+      -c ebpf/linux_record.bpf.c -o linux_record.bpf.o
+    bpftool gen skeleton linux_record.bpf.o name linux_record > linux_record.skel.h
+    $CC -O2 -Wall -Wextra -Werror -I. -Iebpf ebpf/linux_record.c \
+      -o stackbench-linux-record -lbpf -lelf -lz
+
     runHook postBuild
   '';
 
@@ -89,6 +97,12 @@ pkgs.stdenv.mkDerivation {
       -o test-ebpf-flush \
       -lbpf -lelf -lz
     ./test-ebpf-flush
+
+    printf '\004\0\0\0\024\0\0\0\003\0\0\0GNU\0%020d' 0 > notes
+    sed 's|/sys/kernel/notes|notes|' ebpf/linux_record.c > test-linux-record.c
+    $CC -O2 -Wall -Wextra -Werror -I. -Iebpf test-linux-record.c -o test-linux-record -lbpf -lelf -lz
+    if ./test-linux-record 1 0 1 unused 2>error; then exit 1; fi
+    grep -F 'unknown kernel build ID 3030303030303030303030303030303030303030' error
     runHook postCheck
   '';
 
@@ -97,6 +111,7 @@ pkgs.stdenv.mkDerivation {
 
     mkdir -p $out/bin $out/libexec
     install -m 0755 stackbench-ebpf-trace $out/bin/stackbench-ebpf-trace
+    install -m 0755 stackbench-linux-record $out/bin/stackbench-linux-record
     install -m 0755 stackbench-trace-ctrl $out/bin/stackbench-trace-ctrl
     install -m 0755 stackbench-trace-join $out/bin/stackbench-trace-join
     install -m 0755 stackbench-latency-split $out/bin/stackbench-latency-split
