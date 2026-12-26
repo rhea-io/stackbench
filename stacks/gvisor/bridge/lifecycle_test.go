@@ -5,7 +5,6 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
-	"runtime"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -388,8 +387,8 @@ func TestFIFOQDiscAsStockRunsc(t *testing.T) {
 		t.Fatalf("NIC qdisc %s, want *fifo.discipline", got)
 	}
 	queues := qdisc.Elem().FieldByName("dispatchers")
-	if queues.Len() != runtime.GOMAXPROCS(0) {
-		t.Fatalf("%d FIFO queues, want GOMAXPROCS %d", queues.Len(), runtime.GOMAXPROCS(0))
+	if queues.Len() != 1 {
+		t.Fatalf("%d FIFO queues, want 1", queues.Len())
 	}
 	for i := 0; i < queues.Len(); i++ {
 		if got := queues.Index(i).FieldByName("queue").FieldByName("pbs").Len(); got != 1000 {

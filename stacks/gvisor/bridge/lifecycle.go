@@ -27,7 +27,6 @@ import (
 	"net/netip"
 	"os"
 	"regexp"
-	"runtime"
 	"strconv"
 	"sync/atomic"
 	"syscall"
@@ -67,7 +66,8 @@ const qdiscQueueLen = 1000
 func newQDisc(link stack.LinkWriter) (stack.QueueingDiscipline, *txWriter) {
 	tx := &txWriter{link: link}
 	// runsc wraps its link in sniffer and packetsocket endpoints (runsc/boot/network.go:322-336): not copied, since both pass writes through and return the lower link's result (sniffer.go:165-169, packetsocket.go:50-55 at d272e9e5); no other reason recorded.
-	return fifo.New(tx, runtime.GOMAXPROCS(0), qdiscQueueLen), tx
+	// DIAGNOSIS ONLY: one queue, whatever GOMAXPROCS is.
+	return fifo.New(tx, 1, qdiscQueueLen), tx
 }
 
 // txWriter passes the qdisc's batches to link and counts the batches link
