@@ -119,7 +119,15 @@ static int fail(int error)
 {
     struct worker_context *w = context();
     if (w) w->last_error = error;
-    errno = error; /* Best effort only: libc errno belongs to the kthread. */
+    /* Only mux_errno() is sure to be this call's error, also after the worker
+     * was preempted: last_error is the worker's, and nothing but its own failed
+     * calls writes it. errno is a copy. It is the worker's too if it has its own
+     * TLS block (STACK_WORKER_REQUIRE_NATIVE_TLS), which the scheduler switches
+     * with it, or if the program links workers_errno, which turns errno into a
+     * slot of the worker. Otherwise it is the kthread's: a worker preempted
+     * before it reads errno may find what others left there since, or go on on
+     * another kthread and find that one's. */
+    errno = error;
     return -1;
 }
 int mux_caladan_error(int error) { return fail(error); }
