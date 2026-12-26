@@ -126,6 +126,7 @@ struct packet {
     void append(packet p) { bytes += p.bytes; }
     void append(temporary_buffer<char> b) { bytes += b.bytes; }
     packet share() const { return *this; }
+    packet share(size_t offset, size_t n) const { return packet(bytes.substr(offset, n)); }
 };
 struct tcp_packet_merger {
     std::map<tcp_seq, packet> map;
@@ -185,13 +186,14 @@ struct tcb : std::enable_shared_from_this<tcb> {
     uint16_t _nr_full_seg_received = 0;
     std::deque<InetTraits::l4packet> _packetq;
     bool _poll_active = false;
+    bool _ack_owed = false;
     explicit tcb(tcp& t) : _tcp(t) {}
     bool in_state(tcp_state state) const noexcept IN_STATE_BODY
     bool syn_needs_on() const noexcept SYN_NEEDS_BODY
     bool fin_needs_on() const noexcept FIN_NEEDS_BODY
     bool ack_needs_on() const noexcept ACK_NEEDS_BODY
     bool foreign_will_not_send() const noexcept FOREIGN_BODY
-    uint32_t can_send() CAN_SEND_BODY
+    uint32_t can_send() const CAN_SEND_BODY
     uint32_t flight_size() FLIGHT_BODY
     void exit_fast_recovery() EXIT_RECOVERY_BODY
     void signal_data_received() SIGNAL_DATA_BODY
@@ -227,8 +229,9 @@ struct tcb : std::enable_shared_from_this<tcb> {
     bool merge_out_of_order() MERGE_BODY
     void insert_out_of_order(tcp_seq seg, packet p) INSERT_BODY
     void retransmit() RETRANSMIT_BODY
-    void retransmit_one() RETRANSMIT_ONE_BODY
+    void retransmit_one(size_t index = 0, uint32_t offset = 0) RETRANSMIT_ONE_BODY
     void fast_retransmit() FAST_RETRANSMIT_BODY
+    void retransmit_after_timeout() AFTER_TIMEOUT_BODY
     void update_cwnd(uint32_t acked_bytes) UPDATE_CWND_BODY
     packet get_transmit_packet() TRANSMIT_PACKET_BODY
     std::optional<InetTraits::l4packet> get_packet() GET_PACKET_BODY
@@ -238,15 +241,24 @@ struct tcb : std::enable_shared_from_this<tcb> {
     void do_established() { assert(!"not in SYN_RECEIVED"); }
     // Model of output_one(): its sequence, FIN, retransmission-queue, timer and
     // zero-window effects, without header bytes, options or checksums.
-    void output_one(bool data_retransmit = false) {
+    void output_one(bool data_retransmit = false, size_t index = 0, uint32_t offset = 0) {
         if (in_state(CLOSED)) return;
-        packet p = data_retransmit ? _snd.data.front().p.share() : get_transmit_packet();
+        packet p = !data_retransmit ? get_transmit_packet()
+                : _snd.window == 0 ? _snd.data[index].p.share(0, 1)
+                : _snd.data[index].p.share();
         packet clone = p.share();
         uint16_t len = p.len();
         bool syn_on = syn_needs_on();
-        if (ack_needs_on()) clear_delayed_ack();
-        p.seq = data_retransmit ? _snd.unacknowledged : syn_on ? _snd.initial : _snd.next;
-        if (!data_retransmit) _snd.next += len;
+        if (ack_needs_on()) { clear_delayed_ack(); _ack_owed = false; }
+        p.seq = data_retransmit ? _snd.unacknowledged + offset : syn_on ? _snd.initial : _snd.next;
+        if (!data_retransmit) {
+            _snd.next += len;
+            if (_snd.dupacks == 1 || _snd.dupacks == 2) {
+                uint32_t in_flight = _snd.next - _snd.unacknowledged;
+                uint32_t beyond = in_flight > _snd.cwnd ? in_flight - _snd.cwnd : 0;
+                _snd.limited_transfer += std::min(uint32_t(len), beyond);
+            }
+        }
         p.ack = _rcv.next;
         p.fin = fin_needs_on();
         if (!data_retransmit && (len || syn_on || p.fin)) {
@@ -430,9 +442,10 @@ void reset_discards(unsigned path) {
 // peer closed first (CLOSE_WAIT) or not (ESTABLISHED, the control).
 void ack_clocked_output(bool zero_window, bool peer_closed_first) {
     const char* where = peer_closed_first ? "CLOSE_WAIT" : "ESTABLISHED";
-    fixture f(zero_window ? 64 * M : 3 * M, zero_window ? 2 * M : 65535);
+    uint16_t peer_window = zero_window ? 2 * M : 65535;
+    fixture f(zero_window ? 64 * M : 3 * M, peer_window);
     if (peer_closed_first) {
-        f.segment("", true);
+        f.segment("", true, {}, peer_window);
         check(f.t->_state == CLOSE_WAIT, "peer FIN did not enter CLOSE_WAIT");
     }
     auto payload = pattern(40 * M, 4);
@@ -552,8 +565,9 @@ def code(source):
         "MERGE_BODY": "bool tcp<InetTraits>::tcb::merge_out_of_order()",
         "INSERT_BODY": "void tcp<InetTraits>::tcb::insert_out_of_order(",
         "RETRANSMIT_BODY": "void tcp<InetTraits>::tcb::retransmit()",
-        "RETRANSMIT_ONE_BODY": "void retransmit_one()",
+        "RETRANSMIT_ONE_BODY": "void retransmit_one(",
         "FAST_RETRANSMIT_BODY": "void tcp<InetTraits>::tcb::fast_retransmit()",
+        "AFTER_TIMEOUT_BODY": "void tcp<InetTraits>::tcb::retransmit_after_timeout()",
         "UPDATE_CWND_BODY": "void tcp<InetTraits>::tcb::update_cwnd(",
         "TRANSMIT_PACKET_BODY": "packet tcp<InetTraits>::tcb::get_transmit_packet()",
         "GET_PACKET_BODY": "tcp<InetTraits>::tcb::get_packet()",
