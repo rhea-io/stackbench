@@ -3,7 +3,7 @@
 # launcher's edit builds no application, and the package holds the program alone, which names the variant and what
 # the stack needs beside it by their store paths. The program is the live tests' own code: tests/stacks and each
 # plugin's <app>_server.py.
-{ pkgs, evalsync, benchmarks }:
+{ pkgs, evalsync, benchmarks, orders }:
 let
   inherit (pkgs) lib;
 
@@ -63,12 +63,13 @@ let
     }}/{launch,benchmarks/*}/*.py
   '';
 
-  makeLaunch = app: stack:
+  makeLaunch = app: stack: order:
     let
       variant = benchmarks.${app}.${stack};
+      batch = orders.${app};
       cell = lib.optionalAttrs (data ? ${app}) { data = data.${app}; } // {
         inherit app stack;
-        variant = "${variant}";
+        variant = if order == null then "${variant}" else "${batch}/${order}";
         # What native.render() needs of the variant beside it (stacks.PASSTHRU_ROOTS): nothing on Linux and rdma.
         paths = lib.optionalAttrs (!(builtins.elem stack [ "linux" "rdma" ])) {
           backendLibs = "${variant.backendLibs}";
@@ -76,7 +77,7 @@ let
         };
       };
       package = pkgs.writeTextFile {
-        name = "stackbench-launch-${app}-${stack}";
+        name = "stackbench-launch-${app}-${stack}" + lib.optionalString (order != null) "-${order}";
         destination = "/bin/stackbench-launch";
         executable = true;
         # -I: neither the environment nor the caller's directory adds a module; -B: nothing is written.
@@ -111,9 +112,17 @@ let
           ${variant.backendLibs.vm}/bin/rdma-vm work started.sh || { cat work/console.log; exit 1; }
           install -Dm444 work/console.log $out
         '';
+      } // lib.optionalAttrs (order == "normal") {
+        # Only this test needs a separate compilation of the ordinary package.
+        identical = pkgs.runCommand "${app}-normal-identical" { } ''
+          cmp ${variant}/bin/${batch.elf} ${batch}/normal/bin/${batch.elf}
+          touch $out
+        '';
       };
+    } // lib.optionalAttrs (stack == "ntcp" && order == null) {
+      orders = lib.genAttrs ([ "normal" ] ++ map (n: "n${toString n}") (lib.range 1 30)) (makeLaunch app stack);
     };
 in
 lib.genAttrs applications (app: lib.genAttrs
   (lib.filter (stack: builtins.elem app (only.${stack} or applications)) stacks)
-  (makeLaunch app))
+  (stack: makeLaunch app stack null))
