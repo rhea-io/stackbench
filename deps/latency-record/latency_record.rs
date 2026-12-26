@@ -27,7 +27,7 @@ impl Field {
 
 // The header.
 pub const MAGIC: u64 = u64::from_le_bytes(*b"SBLATREC");
-pub const VERSION: u64 = 1;
+pub const VERSION: u64 = 2;
 pub const HEADER_BYTES: u64 = 4096;
 pub const ALIGN: u64 = 64;
 pub const H_MAGIC: Field = Field(0, 0, 64);
@@ -43,6 +43,8 @@ pub const H_STOP_THRESHOLD: Field = Field(7, 0, 64); // shortest stop the clock 
 pub const H_PLACE_START: Field = Field(8, 0, 64); // words of F that ntcp had written
 pub const H_PLACE_END: Field = Field(9, 0, 64);
 pub const FLAG_TAKEN: u64 = 1; // section TAKEN holds every interval in which something else had the server's CPU
+pub const FLAG_COUNTS: u64 = 2; // the words from COUNTS_AT on are filled in: always
+pub const FLAG_READINGS: u64 = 4; // the words from H_SERVER_CPU on are filled in: always without FLAG_TAKEN
 
 // Counters: two words each, at the window's start and at its end.
 pub const COUNTERS_AT: usize = 10;
@@ -72,6 +74,25 @@ pub const SECTION_CONN_END: usize = 5;
 pub const SECTION_PAIRS: usize = 6;
 pub const SECTION_STOPS: usize = 7;
 pub const SECTION_TAKEN: usize = 8;
+
+// What became of each stream's entries (F: words), three words each in the order of LOST_AT: produced, taken out of the
+// buffer, written to disk. Each from a counter of its own; all three must be the section's number of entries.
+pub const COUNTS_AT: usize = 64;
+
+// The kernel's counts for the server's CPU and thread, for a bound of the time that something else had the CPU. Read once
+// before the window and once after it; a row has two words, the first and the second reading.
+pub const H_SERVER_CPU: Field = Field(88, 0, 32);
+pub const H_SERVER_THREAD: Field = Field(88, 32, 32);
+pub const H_READ_BEFORE: Field = Field(89, 0, 64); // TSC when the first reading was complete
+pub const H_READ_AFTER: Field = Field(90, 0, 64); // TSC when the second one began
+pub const READINGS_AT: usize = 92;
+// Rows 0 to 5, /proc/interrupts: LOC, RES, CAL, TLB, the sum of the numbered lines, the sum of the others. Rows 6 to 15,
+// /proc/softirqs: its ten lines, HI to RCU.
+pub const READING_NET_RX: usize = 9;
+pub const READING_SWITCHES: usize = 16; // status: nonvoluntary_ctxt_switches
+pub const READING_WAIT: usize = 17; // schedstat, ns: waited on the run queue
+pub const READING_ON_CPU: usize = 18; // schedstat, ns: ran
+pub const READINGS: usize = READING_ON_CPU + 1;
 pub const ENTRY_WORDS: [usize; 9] = [1, 1, 1, 8, 4, 4, 3, 2, 3];
 
 // F, frames with data and held answers, as ntcp's arrival log writes them. A short entry is one word; a long one has
@@ -85,7 +106,9 @@ pub const F_LONG_OCTETS: Field = Field(0, 48, 16);
 pub const F_LONG_SEQ: Field = Field(1, 0, 32); // of the first octet
 pub const F_LONG_SLOT: Field = Field(1, 32, 16);
 pub const F_LONG_IN_ORDER: Field = Field(1, 48, 1);
-pub const F_LONG_HELD: Field = Field(1, 49, 1); // no frame: octets of the server's own stream that ntcp holds back
+// No frame, but an answer that ntcp holds back: F_LONG_SEQ is the first octet held, in the SERVER's stream, F_LONG_OCTETS
+// how many; stamp, order and F_LONG_NEXT are 0. An answer that joins it has an entry of its own: same start, more octets.
+pub const F_LONG_HELD: Field = Field(1, 49, 1);
 pub const F_LONG_ZERO: Field = Field(1, 50, 14);
 pub const F_LONG_NEXT: Field = Field(2, 0, 32); // the number ntcp expects after it; 0 if held
 pub const F_LONG_ZERO_TOO: Field = Field(2, 32, 32);
@@ -94,7 +117,7 @@ pub const F_LONG_ZERO_TOO: Field = Field(2, 32, 32);
 pub const S_TSC: Field = Field(0, 0, 32); // start of the request's own work
 pub const S_FD: Field = Field(0, 32, 14);
 pub const S_KEPT: Field = Field(0, 46, 1); // its turn wrote nothing: the answer leaves with a later one
-pub const S_FLUSHED: Field = Field(0, 47, 1); // staged answers went to the driver since the S, R or KIND_EMPTY_TURN before
+pub const S_FLUSHED: Field = Field(0, 47, 1); // staged answers went to the driver since the last S, R or KIND_EMPTY_TURN
 pub const S_END: Field = Field(0, 48, 16); // of the request's end in the stream
 
 // R, rounds that received.
