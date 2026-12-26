@@ -134,6 +134,23 @@
     }
    ]
   },
+  "patch: a write that sends nothing leaves the loss probe's timer running": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "c787cb44, our own fix: RFC 8985 7.2 starts the probe's timer after new data was sent or acknowledged, and so does Linux's tcp_write_xmit(). Without it a connection whose window is full of lost segments stands still for as long as the application goes on writing (bridge/loss_probe_test.go). Knot and h2o over a veth pair, 256 connections, 22,000 requests per second, at most 1,024 open on each: the longest stop went from 12.2-12.9 to 0.3-0.7 s and the p99 from 5.7-8.6 s to 102-160 ms. The served rate and the p50 stayed the same within the spread of the runs.",
+   "cites": [
+    {
+     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/snd.go",
+     "regex": "^\\s*if dataSent \\|\\| \\(!s\\.probeTimer\\.enabled\\(\\) && !s\\.resendTimer\\.enabled\\(\\)\\) \\{\\n\\s*s\\.schedulePTO\\(\\)$"
+    },
+    {
+     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/snd.go",
+     "regex": "^\\s*\\} else if s\\.shouldSchedulePTO\\(\\) \\{$"
+    }
+   ]
+  },
   "Shim epoll_wait timeout clamp": {
    "modes": [
     "native",
