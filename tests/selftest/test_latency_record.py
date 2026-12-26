@@ -9,7 +9,6 @@ from bisect import bisect_right
 import copy
 import csv
 from dataclasses import dataclass
-from itertools import accumulate
 import os
 from pathlib import Path
 import random
@@ -97,6 +96,12 @@ def compare(program: str, setup: Setup, directory: Path) -> Outcome:
     with requests_path.open() as f:
         got_rows = [{k: float(v) if "." in v else int(v) for k, v in row.items()} for row in csv.DictReader(f)]
     truth_rows = server.truth()
+    count_from = server.rec.header["count_from"]
+    if table["check.requests_before_count_from"][0] != str(sum(r["arrival"] < count_from for r in got_rows)):
+        raise AssertionError(f"{table['check.requests_before_count_from'][0]} requests are said to be before the count")
+    got_rows, truth_rows = ([r for r in rows if r["arrival"] >= count_from] for rows in (got_rows, truth_rows))
+    if table["requests"][0] != str(len(got_rows)):
+        raise AssertionError(f"{table['requests'][0]} requests counted, {len(got_rows)} arrived since the count began")
     got, truth = by_place(got_rows), by_place(truth_rows)
     if {k: len(v) for k, v in got.items()} != {k: len(v) for k, v in truth.items()}:
         missing, more = set(truth) - set(got), set(got) - set(truth)
@@ -117,7 +122,7 @@ def compare(program: str, setup: Setup, directory: Path) -> Outcome:
         errors[name] = abs(float(table[name][0]) - quantile(totals, share))
     errors["mean_ns"] = abs(float(table["mean_ns"][0]) - sum(totals) / len(totals))
     for part in PARTS:
-        if part == "preemption" and not setup.taken_recorded:
+        if part == "preemption.cpu_taken" and not setup.taken_recorded:
             continue
         true_share = sum(row[part] for row in truth_rows) / sum(row["total"] for row in truth_rows)
         errors[f"share.{part}"] = abs(float(table[f"share.{part}"][0]) - true_share)
@@ -233,6 +238,103 @@ def out_of_order() -> Setup:
     return s
 
 
+def sent_again(seed: int) -> Setup:
+    """Each connection loses a frame at times, and the client sends it again in another shape than the first time."""
+    s = load(seed, rate=500_000, connections=40, length=12 * MS)
+    rng = random.Random(seed)
+    more: list[Frame] = []
+    for c in range(40):
+        data = [f for f in s.frames if f.conn == c and f.end > f.begin]
+        for shape, at in enumerate(range(5 + c % 7, len(data) - 5, 20)):
+            f = data[at:at + 5]
+            back = f[4].arrival + rng.randrange(50 * US, 400 * US)
+            if back > 11 * MS:
+                break
+            begin = f[1].begin
+            sent = tuple(x.end for x in f)
+            if shape % 7 == 0:  # f1 and what had come behind it, in one frame
+                f[1].arrival, f[1].end, f[1].sent_as = back, f[2].end, sent
+            elif shape % 7 == 1:  # with what was there already
+                f[1].arrival, f[1].begin, f[1].sent_as = back, f[0].begin, sent
+            elif shape % 7 == 2:  # f1 and f3 are lost, f2 isn't: one frame with all three
+                f[1].arrival, f[1].end, f[1].sent_as = back, f[3].end, sent
+                f[3].begin = f[3].end = begin
+            elif shape % 7 == 3:  # f2 comes early twice
+                more.append(Frame(f[4].arrival + 20 * US, c, f[2].begin, f[2].end))
+                f[1].arrival = back
+            elif shape % 7 == 4:  # f3 comes early, then f2 and f3 in one frame, then f1
+                f[2].arrival, f[2].end, f[2].sent_as = f[4].arrival + 20 * US, f[3].end, sent
+                f[1].arrival = back
+            elif shape % 7 == 5:  # the stack has room for a part of f1 only: the rest comes again
+                f[1].room = begin + 7
+                more.append(Frame(back, c, begin + 7, f[1].end))
+            else:  # f1 to f4 again, one behind the other, although only f1 was lost
+                more += [Frame(back + i * 70, c, x.begin, x.end) for i, x in enumerate(f[2:5], 1)]
+                f[1].arrival = back
+    s.frames += more
+    spaced(s.frames)
+    return s
+
+
+def merged() -> Setup:
+    """The same, and the stack takes a connection's frames that follow each other in one go. Bursts of one connection, in
+    which the frame that closes the gap comes first, in the middle or last, and others go on behind a second gap."""
+    s = sent_again(23)
+    s.merge = True
+    rng = random.Random(23)
+    at = 13 * MS
+    for i in range(120):
+        c = 100 + i
+        places = [0]
+        for _ in range(7):
+            places.append(places[-1] + octets(rng))
+        f = [Frame(0, c, a, b) for a, b in zip(places, places[1:])]
+        again = [Frame(0, c, x.begin, x.end) for x in f]
+        # f0 comes, f1 is lost, f2 (and f3) wait; then a burst; f4 or f5 is missing until later.
+        early, burst, late = [([f[2]], [f[1], again[2], f[3]], [f[4], f[5], f[6]]),
+                              ([f[2]], [f[1], f[5]], [f[3], f[4], f[6]]),
+                              ([], [f[2], f[1], f[3]], [f[4], f[5], f[6]]),
+                              ([f[2], f[3]], [f[1], again[2], again[3], f[4]], [f[5], f[6]]),
+                              ([f[2], f[3]], [f[1], again[2]], [f[4], f[5], f[6]]),
+                              ([f[3]], [f[1], f[5], f[2]], [f[4], f[6]])][i % 6]
+        for frames, when in (([f[0]], at), (early, at + 5 * US), (burst, at + 60 * US), (late, at + 90 * US)):
+            for k, x in enumerate(frames):
+                x.arrival = when + k * 70
+        s.taken.append((at + 60 * US + 500, at + 60 * US + 2500, 1))  # so that one round finds the whole burst
+        s.frames += [f[0], *early, *burst, *late]
+        s.requests[c] = places[1:]
+        at += 25 * US
+    s.length = at + MS
+    spaced(s.frames)
+    return s
+
+
+def waiting_at_the_start() -> Setup:
+    """Data waits behind gaps when the recorder begins: nothing tells when it came."""
+    s = lost_frame()
+    s.record_from = 5 * MS // 2
+    return s
+
+
+def counted_later() -> Setup:
+    """The same, but the client sends what waits once more before the gap closes: only the copies have entries. The requests
+    are counted from when all this is over."""
+    s = load(24, connections=24, length=10 * MS)
+    rng = random.Random(24)
+    begin = 5 * MS // 2
+    more: list[Frame] = []
+    for c in range(0, 24, 2):
+        data = [f for f in s.frames if f.conn == c and f.end > f.begin]
+        lost = next(f for f in data if f.arrival > 2 * MS + rng.randrange(MS // 4))
+        more += [Frame(begin + 100 * US + rng.randrange(200 * US), c, f.begin, f.end)
+                 for f in data if f.begin > lost.begin and f.arrival < begin + 10 * US]
+        lost.arrival = begin + rng.randrange(MS, 2 * MS)
+    s.frames += more
+    spaced(s.frames)
+    s.record_from, s.count_from = begin, 5 * MS // 2
+    return s
+
+
 def many_in_a_frame() -> Setup:
     """One to seven requests in a frame."""
     rng = random.Random(9)
@@ -329,8 +431,19 @@ def taken() -> Setup:
     return s
 
 
+def taken_while_stopped() -> Setup:
+    """Stops and entries of T that claim the same time: a part, the whole, the middle, and two stops in one entry."""
+    s = load(25)
+    s.stops = [(MS, MS + 200 * US), (2 * MS, 2 * MS + 100 * US), (3 * MS, 3 * MS + 50 * US), (4 * MS, 4 * MS + 30 * US),
+               (4 * MS + 60 * US, 4 * MS + 90 * US), (5 * MS, 5 * MS + 80 * US)]
+    s.taken = [(MS - 20 * US, MS + 40 * US, 1), (MS + 150 * US, MS + 230 * US, 2), (2 * MS + 30 * US, 2 * MS + 60 * US, 1),
+               (3 * MS - 20 * US, 3 * MS + 90 * US, 2), (4 * MS - 10 * US, 4 * MS + 120 * US, 2), (5 * MS, 5 * MS + 80 * US, 1)]
+    return s
+
+
 def not_recorded() -> Setup:
-    return load(17, taken_recorded=False)
+    """No stream T, but the machine's stops."""
+    return load(17, taken_recorded=False, stops=[(4 * MS, 4 * MS + 300 * US)])
 
 
 def openings() -> Setup:
@@ -458,11 +571,17 @@ CASES: dict[str, tuple[Callable[[], Setup], Callable[[Outcome], bool]]] = {
              and o.check("requests_that_arrived_during_a_round") > 100),
     "backlog": (backlog, lambda o: rounds_up_to(o) >= 300 and without_read_or_write(o) > 100 and rare(o, 2, 1) + rare(o, 2, 2) > 0),
     "machine stop": (machine_stop, lambda o: o.check("machine_stops") == 2 and rounds_up_to(o) >= 300),
-    "idle stop": (idle_stop, lambda o: float(o.table["share.machine_stopped"][0]) > 0),
+    "idle stop": (idle_stop, lambda o: float(o.table["share.preemption.machine_stopped"][0]) > 0),
     "freeing": (freeing, lambda o: rare(o, 3) == 281),
     "lost frame": (lost_frame, lambda o: o.check("requests_with_octets_missing_in_front") > 20),
     "lost and doubled": (lost_and_doubled, lambda o: o.check("requests_with_octets_missing_in_front") > 20),
     "out of order": (out_of_order, lambda o: o.check("requests_with_octets_missing_in_front") > 50),
+    "sent again": (lambda: sent_again(22), lambda o: o.check("requests_with_octets_missing_in_front") > 200
+                   and o.server.repeated_in_order == 0),
+    "merged": (merged, lambda o: o.server.repeated_in_order >= 80),
+    "waiting at the start": (waiting_at_the_start, lambda o: o.check("requests_left_out_octets_without_a_stamp")
+                             == o.server.without_stamp() > 100),
+    "counted later": (counted_later, lambda o: o.server.seen_again > 100 and o.check("requests_before_count_from") > 1000),
     "many in a frame": (many_in_a_frame, lambda o: o.check("requests_sharing_a_frame") > 1000 and without_read_or_write(o) > 500),
     "over frames": (over_frames, lambda o: o.check("requests_over_several_frames") > 500 and rare(o, 4) > 100),
     "slow path": (slow_path, lambda o: True),
@@ -471,7 +590,11 @@ CASES: dict[str, tuple[Callable[[], Setup], Callable[[Outcome], bool]]] = {
     "idle seconds": (idle_seconds, lambda o: rare(o, 1) >= 1),
     "acks only": (acks_only, lambda o: rare(o, 1) >= 1),
     "taken": (taken, lambda o: float(o.table["share.preemption"][0]) > 0),
-    "not recorded": (not_recorded, lambda o: o.table["share.preemption"] == ["not_recorded"] * 3),
+    "taken while stopped": (taken_while_stopped, lambda o: all(
+        float(o.table[f"share.preemption.{part}"][0]) > 0 for part in ("machine_stopped", "cpu_taken"))),
+    "not recorded": (not_recorded, lambda o: o.table["share.preemption"] == ["not_recorded"] * 3
+                     and o.table["share.preemption.cpu_taken"] == ["not_recorded"] * 3
+                     and float(o.table["share.preemption.machine_stopped"][0]) > 0),
     "openings": (openings, lambda o: rare(o, 5) >= 5 and rare(o, 6) >= 5),
     "held": (held, lambda o: o.check("answers_held") > 500),
     "held and joined": (held_and_joined, lambda o: joined(o) > 20),
@@ -530,42 +653,63 @@ class TruthTest(Program):
         table = compare(self.program, everything(2), self.path).table
         for column in range(3):
             whole = sum(float(table[f"share.{n}"][column])
-                        for n in ("execution", "queueing", "waiting", "preemption", "machine_stopped"))
+                        for n in ("execution", "queueing", "waiting", "preemption"))
             fine = sum(float(table[f"share.{n}"][column]) for n in PARTS)
             self.assertAlmostEqual(whole, 1, places=5)
             self.assertAlmostEqual(fine, 1, places=5)
 
-    def test_the_bound_of_preemption(self) -> None:
+    def rows(self, record: Record, unaligned: int) -> tuple[dict[str, str], list[dict[str, str]]]:
+        """The table's first column, and the requests."""
+        done, table, requests = run_program(self.program, record, unaligned, self.path)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        with table.open() as f, requests.open() as g:
+            return {row[0]: row[1] for row in csv.reader(f)}, list(csv.DictReader(g))
+
+    def test_what_the_later_count_is_for(self) -> None:
+        """Counted from the window's start, requests whose first copy has no entry seem to arrive with the second one."""
+        server = Server(counted_later())
+        record = server.rec
+        assert record is not None
+        known = {(r["fd"], r["end"]) for r in server.truth()}
+        late, rows = self.rows(record, server.unaligned())
+        wrong = [int(r["arrival"]) for r in rows if (int(r["fd"]), int(r["end"])) not in known]
+        self.assertGreater(len(wrong), 100)
+        self.assertLess(max(wrong), record.header["count_from"])
+        record.header["count_from"] = record.header["start"]
+        early, same = self.rows(record, server.unaligned())
+        self.assertEqual(same, rows)
+        self.assertEqual((early["requests"], early["check.requests_before_count_from"]), (str(len(rows)), "0"))
+        self.assertNotEqual(early["p99_ns"], late["p99_ns"])
+        self.assertEqual({k for k in early if k.startswith("check.") and early[k] != late[k]}, {"check.requests_before_count_from"})
+
+    def test_an_octet_without_an_entry_costs_its_request_only(self) -> None:
+        server = Server(lost_frame())
+        assert server.rec is not None
+        before = self.rows(server.rec, server.unaligned())[1]
+        drop_early(server.rec)
+        table, after = self.rows(server.rec, server.unaligned())
+        self.assertEqual(table["check.requests_left_out_octets_without_a_stamp"], "1")
+        self.assertEqual(len(after), len(before) - 1)
+        kept = {(r["fd"], r["end"]): r for r in after}
+        for r in before:
+            if (r["fd"], r["end"]) in kept:  # nobody else's times move
+                self.assertEqual([r[t] for t in TIMES], [kept[r["fd"], r["end"]][t] for t in TIMES])
+
+    def test_the_kernels_counts(self) -> None:
+        """Each row by its name, and no figure made of them."""
         names = [f"interrupt.{n}" for n in ("timer", "reschedule", "function_call", "tlb", "devices", "other")]
         names += [f"softirq.{n}" for n in ("hi", "timer", "net_tx", "net_rx", "block", "irq_poll", "tasklet", "sched", "hrtimer", "rcu")]
-        names += ["involuntary_switch"]
-        o = compare(self.program, not_recorded(), self.path)
-        record = copy.deepcopy(o.server.rec)
-        assert record is not None
-        window_ns = (record.header["end"] - record.header["start"]) * NS
-        changes = sorted(change for row in o.server.truth() for change in ((row["arrival"], 1), (row["handed_over"], -1)))
-        alive = max(accumulate(by for _, by in changes))
-        for what, grown, reaches, above in (
-                ("nothing", {}, "no", False), ("a timer", {0: 1}, "yes", False), ("a softirq for frames", {9: 1}, "yes", True),
-                ("a switch", {16: 1, 17: 9000}, "yes", False), ("a long switch", {16: 1, 17: 90_000}, "yes", True),
-                ("each another number", {row: row + 1 for row in range(17)}, "yes", True)):
-            with self.subTest(what):
-                record.readings[:18] = [[70, 70 + grown.get(row, 0)] for row in range(18)]
-                done, path, _ = run_program(self.program, record, o.server.unaligned(), self.path)
-                self.assertEqual(done.returncode, 0, done.stderr)
-                with path.open() as f:
-                    table = {row[0]: row[1] for row in csv.reader(f)}
-                self.assertEqual((table["bound.server_cpu"], table["bound.server_thread"]), ("7", "4321"))
-                self.assertEqual(float(table["bound.run_queue_wait.ns"]), grown.get(17, 0))
-                most = [grown.get(row, 0) * {9: 2_000_000, 16: 5000}.get(row, 20_000) for row in range(17)]
-                self.assertEqual([int(table[f"bound.{name}.count"]) for name in names], [grown.get(row, 0) for row in range(17)])
-                self.assertEqual([float(table[f"bound.{name}.at_most_ns"]) for name in names], most)
-                self.assertAlmostEqual(float(table["bound.share_of_window"]), (sum(most) + grown.get(17, 0)) / window_ns, places=5)
-                self.assertTrue(alive <= int(table["bound.most_requests_alive"]) <= alive + 12)  # it counts in steps of 7 us
-                self.assertEqual(table["bound.could_reach_p99"], reaches)
-                self.assertEqual(table.get("bound.preemption"), "ABOVE 1 %" if above else None)
-        recorded = compare(self.program, taken(), self.path).table
-        self.assertFalse([name for name in recorded if name.startswith("bound.")])
+        names += ["involuntary_switch", "run_queue_wait_ns"]
+        server = Server(not_recorded())
+        assert server.rec is not None
+        server.rec.readings[:18] = [[70, 71 + row] for row in range(18)]
+        done, path, _ = run_program(self.program, server.rec, server.unaligned(), self.path)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        with path.open() as f:
+            table = {row[0]: row[1] for row in csv.reader(f) if row[0].startswith("kernel.")}
+        self.assertEqual(table, {"kernel.server_cpu": "7", "kernel.server_thread": "4321",
+                                 **{f"kernel.{name}": str(row + 1) for row, name in enumerate(names)},
+                                 "kernel.thread_on_cpu_share_of_window": "0.970000"})
 
     def test_an_old_table_is_kept_and_named(self) -> None:
         server = Server(quiet())
@@ -796,7 +940,9 @@ def damaged() -> dict[str, tuple[str, Callable[[Record], object], str]]:
                                                  "its end isn't recorded"),
         "an unknown rare entry": ("backlog", lambda r: r.x[0].__setitem__(0, 9), "unknown kind"),
         "a held answer without a write": ("held", hold_nobody, "fit no write|wrote twice"),
-        "octets that no frame brought": ("lost", drop_early, "octets that no frame brought"),
+        "a count from before the window": ("load", lambda r: r.header.update(count_from=r.header["start"] - 1), "isn't in the window"),
+        "a count from after the window": ("load", lambda r: r.header.update(count_from=r.header["end"] + 1), "isn't in the window"),
+        "no count from anywhere": ("load", header(count_from=0), "counted from 0, which isn't in the window"),
         "a frame with more data than one can carry": ("even", header(max_data=255), "a frame in order ends 256 octets on"),
         "ntcp's position at the end, 2^32 on": ("load", change("conn_end", 3, 4, 1 << 32), "at the window's end, ntcp says"),
         "ntcp's position at a closing": ("openings", at_a_closing(7), "differ at its closing: frames"),

@@ -9,7 +9,7 @@
 //!               or the system (freeing old values, empty rounds and turns)
 //!   waiting     for a condition: the poll that finds the frame, octets missing in front of it, an idle CPU while the
 //!               answer is held
-//!   preemption  something else has the server's CPU; and the stops of the whole machine
+//!   preemption  something else has the server's CPU, or the whole machine stands still
 //! A file that fails a check gives a reason and no table.
 //!
 //! One pass over the entries lays the CPU's time out in pieces without gaps and matches requests to frames by their
@@ -92,6 +92,7 @@ struct Record<'a> {
     taken: Vec<&'a [u64]>,
     start: u64, // the window's, full TSC: every other time is relative to it
     length: i64,
+    count_from: i64,
 }
 
 impl<'a> Record<'a> {
@@ -142,6 +143,7 @@ impl<'a> Record<'a> {
             taken: rows(SECTION_TAKEN),
             start,
             length: H_WINDOW_END.get(header).wrapping_sub(start) as i64,
+            count_from: H_COUNT_FROM.get(header).wrapping_sub(start) as i64,
         }
     }
 
@@ -176,6 +178,8 @@ impl<'a> Record<'a> {
         refuse_if!(!(1_000_000..=10_000_000_000).contains(&card_hz), "a card's clock of {card_hz} Hz");
         let (start, end) = (self.start, H_WINDOW_END.get(h));
         refuse_if!(end <= start || end - start > 1 << 50, "the window runs from {start} to {end}");
+        refuse_if!(self.count_from < 0 || self.count_from > self.length,
+            "requests are counted from {}, which isn't in the window", H_COUNT_FROM.get(h));
         refuse_if!(max_data == 0 || max_data >= 0x8000, "frames of up to {max_data} octets of data");
         for (lost, stream) in h[LOST_AT..].iter().zip(STREAM_NAMES) {
             refuse_if!(*lost != 0, "the recorder lost {lost} {stream} entries");
@@ -202,6 +206,11 @@ impl<'a> Record<'a> {
         second.checked_sub(first).unwrap_or_else(|| refuse!("the kernel's count {row} goes back from {first} to {second}"))
     }
 
+    /// The server's thread, of the window.
+    fn on_cpu_share(&self) -> f64 {
+        self.grown(READING_ON_CPU) as f64 / (self.length as f64 * self.ns())
+    }
+
     fn check_readings(&self) {
         refuse_if!(!self.has(FLAG_TAKEN) && !self.has(FLAG_READINGS),
             "neither stream T nor the kernel's counts tell what else had the server's CPU");
@@ -212,7 +221,7 @@ impl<'a> Record<'a> {
         refuse_if!(before > self.start || after < H_WINDOW_END.get(self.header),
             "the kernel's counts were read inside the window");
         (0..READINGS).for_each(|row| _ = self.grown(row));
-        let share = self.grown(READING_ON_CPU) as f64 / (self.length as f64 * self.ns());
+        let share = self.on_cpu_share();
         refuse_if!(share < ON_CPU_LEAST, "by the kernel's count the server's thread ran for {:.1} % of the window: the wrong \
             thread, or the kernel doesn't count", share * 100.0);
     }
@@ -314,7 +323,6 @@ const EMPTY: usize = 5; // a round that found nothing, with the application's wo
 const IDLE: usize = 6; // polling until a round finds something
 const ROUND: usize = 7; // owner = round
 const KINDS: usize = 8;
-const ALIVE_SHIFT: u32 = 14;
 const KIND_SHIFT: u32 = 29;
 const PIECE_LAST: u32 = 1 << 28; // the round's last piece
 const OWNER_MASK: u32 = PIECE_LAST - 1;
@@ -331,7 +339,8 @@ struct Cut {
     kind: usize,
 }
 
-/// Octets of the stream up to `end` came with `frame`, and could be read once `taken` was in.
+/// Octets of the stream up to `end` came with `frame`, and could be read once `taken` was in. NONE: they have no entry,
+/// as those that waited behind a gap when the window began, or it is a FIN's number.
 struct Segment {
     end: u64,
     frame: u32,
@@ -339,7 +348,7 @@ struct Segment {
 }
 
 /// Octets that came before those in front of them.
-struct Early {
+struct Copy {
     begin: u64,
     end: u64,
     frame: u32,
@@ -353,10 +362,9 @@ struct Connection {
     accepted: u64,  // full positions so far
     served: u64,
     newest: i64, // latest arrival among the octets looked at
-    fin: bool,
     inside_frame: bool, // the last request ended before its frame did
     segments: VecDeque<Segment>, // not yet served
-    early: Vec<Early>,
+    copies: Vec<Copy>, // not yet accepted, in the order of F
     kept: Vec<u32>, // requests whose answers wait in the application's buffer
     held: u32,      // held answers after round `held_after`, writes since
     held_after: u32,
@@ -438,12 +446,13 @@ struct Split<'a> {
 
     // For the table.
     totals: Vec<u64>,
-    alive: Vec<i32>, // requests alive in each step of 2^ALIVE_SHIFT cycles, as differences to the step before
     received_frames: u64,
     held_answers: u32,
     late_frames: u32,
     unaligned: u32,
     unknown_arrival: u32,
+    without_stamp: u32,
+    before_count: u32,
     flush_bits: u32,
     came_before: u32,
     left_after: u32,
@@ -517,25 +526,25 @@ impl Connection {
 
     /// `frame` holds [begin, end) of the stream, and after it ntcp expects `next`.
     fn accept(&mut self, frame: u32, begin: u64, end: u64, next: u64) {
-        refuse_if!(self.fin, "fd {} got data after the end of its stream", self.fd);
-        let mut at = self.accepted;
-        if begin <= at && end > at {
-            at = end.min(next);
-            self.segments.push_back(Segment { end: at, frame, taken: frame });
+        // The first copy of an octet counts: of those that came early, then this frame's.
+        self.copies.push(Copy { begin, end, frame });
+        while self.accepted < next {
+            let at = self.accepted;
+            let mut segment = Segment { end: next, frame: NONE, taken: frame };
+            for copy in self.copies.iter().rev() {
+                if copy.begin <= at && at < copy.end {
+                    (segment.end, segment.frame) = (copy.end.min(next), copy.frame);
+                } else if copy.begin > at {
+                    segment.end = segment.end.min(copy.begin);
+                }
+            }
+            self.accepted = segment.end;
+            self.segments.push_back(segment);
         }
-        while at < next {
-            let Some(found) = self.early.iter().find(|e| e.begin <= at && e.end > at) else {
-                // One number without an octet is the FIN's.
-                refuse_if!(at + 1 != next, "fd {}: ntcp went from {at} to {next} over octets that no frame brought: \
-                    entries are missing, or a gap was open when the window began", self.fd);
-                self.fin = true;
-                break;
-            };
-            at = found.end.min(next);
-            self.segments.push_back(Segment { end: at, frame: found.frame, taken: frame });
+        if begin <= next {
+            self.copies.pop(); // ntcp kept no more of it
         }
-        self.accepted = next;
-        self.early.retain(|e| e.end > next);
+        self.copies.retain(|copy| copy.end > next);
     }
 }
 
@@ -606,7 +615,6 @@ impl<'a> Split<'a> {
             connections.push(Connection::new(fd, slot, first, next, X_B.get(x), X_C.get(x)));
         }
         Split {
-            alive: vec![0; (record.length >> ALIVE_SHIFT) as usize + 2],
             record,
             clocks,
             cuts,
@@ -721,7 +729,7 @@ impl<'a> Split<'a> {
                 let c = &self.connections[*id as usize];
                 let accepted = accepted_position(OPEN_FIRST.get(x), OPEN_NEXT.get(x), X_B.get(x));
                 refuse_if!(requests && c.served != X_C.get(x), "positions of fd {fd} differ at its closing: requests");
-                let fin = !c.fin && accepted == c.accepted + 1; // it has a number, but came without data: not in F
+                let fin = accepted == c.accepted + 1; // it has a number, but came without data: not in F
                 refuse_if!(!requests && c.accepted != accepted && !fin, "positions of fd {fd} differ at its closing: frames");
                 *id = NONE;
             }
@@ -794,13 +802,8 @@ impl<'a> Split<'a> {
                 "fd {fd} after {accepted} octets: the same octets were accepted twice in order");
             refuse_if!(in_order != (offset == 0),
                 "fd {fd} after {accepted} octets: a long entry's order doesn't fit, entries are missing");
-            let begin = accepted.checked_add_signed(offset);
-            let begin = begin.unwrap_or_else(|| refuse!("a frame of fd {fd} begins before its stream"));
-            if step > 0 {
-                c.accept(frame, begin, begin + octets, accepted + step as u64);
-            } else if offset > 0 {
-                c.early.push(Early { begin, end: begin + octets, frame });
-            } // else ntcp didn't take it: it comes again
+            let at = |offset| accepted.saturating_add_signed(offset);
+            c.accept(frame, at(offset), at(offset + octets as i64), at(step));
         }
         let (frames, first) = (self.frames_of(round), self.round_frame[round] as usize);
         let with_data = (self.frame_arrival.len() - first) as u64;
@@ -828,7 +831,8 @@ impl<'a> Split<'a> {
             return id;
         }
 
-        let arrival = |frame: u32| self.frame_arrival[frame as usize];
+        // Octets without a stamp came before the frame that closed the gap in front of them.
+        let arrival = |frame: u32| self.frame_arrival.get(frame as usize).copied().unwrap_or(i64::MIN);
         let n = 1 + c.segments.iter().take_while(|segment| segment.end < end).count();
         let (mut last_in, first_own) = (c.segments[0].frame, self.own_frames.len());
         for segment in c.segments.iter().take(n) {
@@ -840,6 +844,10 @@ impl<'a> Split<'a> {
         let last = &c.segments[n - 1];
         let shares = if c.inside_frame || last.end != end { SHARES_FRAME } else { 0 };
         c.inside_frame = last.end != end;
+        if c.segments.iter().take(n).any(|segment| segment.frame == NONE) {
+            self.without_stamp += 1; // its frame stays NONE too
+            return id;
+        }
         self.unaligned += c.inside_frame as u32;
         let before_window = begin < c.accepted0; // a part of it, not the last one to come
         if n == 1 && last.taken == last.frame && c.newest <= arrival(last_in) && !before_window {
@@ -1192,8 +1200,8 @@ const PARTS: [&str; 13] = [
     "waiting.poll",
     "waiting.missing_octets",
     "waiting.answer_held_while_idle",
-    "preemption",
-    "machine_stopped",
+    "preemption.cpu_taken",
+    "preemption.machine_stopped",
 ];
 
 /// Time by kind up to a moment, and the shares of frames without data in the rounds that ended by then.
@@ -1468,17 +1476,16 @@ impl Split<'_> {
                 continue;
             }
             let life = self.split(request, p, self.handed_piece[i] as usize, &now);
+            let counted = life.arrival >= self.record.count_from;
             if first {
-                self.totals.push(life.total);
-                self.alive[(life.arrival >> ALIVE_SHIFT) as usize] += 1;
-                self.alive[(life.end >> ALIVE_SHIFT) as usize + 1] -= 1;
+                if counted { self.totals.push(life.total) } else { self.before_count += 1 }
                 self.during_round += life.during_round as u32;
                 self.over_frames += life.over_frames as u32;
                 self.shares_frame += (self.request_frame[request] & SHARES_FRAME != 0) as u32;
                 self.waited += life.waited as u32;
                 self.missing_octets += (life.complete > life.arrival) as u32;
             }
-            for group in groups.iter_mut().filter(|group| group.range.contains(&life.total)) {
+            for group in groups.iter_mut().filter(|group| counted && group.range.contains(&life.total)) {
                 group.count += 1;
                 group.total += life.total as u128;
                 for (sum, part) in group.parts.iter_mut().zip(life.parts) {
@@ -1515,10 +1522,6 @@ const EVENTS: [&str; READING_SWITCHES + 1] = [
     "interrupt.other", "softirq.hi", "softirq.timer", "softirq.net_tx", "softirq.net_rx", "softirq.block",
     "softirq.irq_poll", "softirq.tasklet", "softirq.sched", "softirq.hrtimer", "softirq.rcu", "involuntary_switch",
 ];
-// The most that one of them takes: ASSUMED, not measured.
-const INTERRUPT_HIGHEST_NS: f64 = 20e3; // softirqs too
-const NET_RX_HIGHEST_NS: f64 = 2e6; // the kernel's limit, netdev_budget_usecs = 2 ticks, at HZ = 1000
-const SWITCH_HIGHEST_NS: f64 = 5e3; // away and back; the time between is the measured wait on the run queue
 
 /// As C's "%.12g".
 fn general(value: f64) -> String {
@@ -1543,11 +1546,11 @@ fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: u64)
     for (name, value) in ["p50_ns", "p99_ns", "p99.9_ns"].iter().zip(quantiles) {
         row(name, [format!("{:.3}", value as f64 * ns), String::new(), String::new()]);
     }
-    let whole = ["execution", "queueing", "waiting", "preemption", "machine_stopped", "queueing.batching", "queueing.system"];
+    let whole = ["execution", "queueing", "waiting", "preemption", "queueing.batching", "queueing.system"];
     let fine = PARTS.iter().filter(|part| part.contains('.'));
     for name in whole.iter().chain(&["queueing.interrupt"]).chain(fine) {
         let share = |group: &Group| match *name {
-            "preemption" if !record.has(FLAG_TAKEN) => "not_recorded".to_string(),
+            "preemption" | "preemption.cpu_taken" if !record.has(FLAG_TAKEN) => "not_recorded".to_string(),
             // ntcp polls its card: no interrupt works for a request. A stack with interrupts needs entries of its own.
             "queueing.interrupt" => "0".to_string(),
             _ => format!("{:.6}", group.share(name)),
@@ -1557,6 +1560,7 @@ fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: u64)
 
     let (requests, frames) = (record.s.len() as f64, split.frame_arrival.len() as f64);
     let (received, unknown) = (split.received_frames as f64, split.unknown_arrival as f64);
+    let without_stamp = split.without_stamp as f64;
     let counted = |id| record.counted(id) as f64;
     for (name, value) in [
         ("window_s", record.length as f64 * ns / 1e9),
@@ -1564,8 +1568,10 @@ fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: u64)
         ("requests_left_out_arrived_before_window", unknown + split.came_before as f64),
         (
             "requests_left_out_answered_after_window",
-            split.left_after as f64 + requests - unknown - split.written_request.len() as f64,
+            split.left_after as f64 + requests - unknown - without_stamp - split.written_request.len() as f64,
         ),
+        ("requests_left_out_octets_without_a_stamp", without_stamp),
+        ("requests_before_count_from", split.before_count as f64),
         ("requests_off_counter", requests - counted(COUNTER_REQUESTS)),
         ("data_frames", frames),
         ("data_frames_off_counter", frames - counted(COUNTER_DATA_FRAMES)),
@@ -1592,38 +1598,16 @@ fn table(split: &Split, groups: [&Group; 3], quantiles: [u64; 3], expected: u64)
     ] {
         row(&format!("check.{name}"), [general(value), String::new(), String::new()]);
     }
-    if record.has(FLAG_TAKEN) {
-        return out;
-    }
-
-    // Without stream T: what else can have had the CPU at most. An event that came while the CPU idled counts too.
-    let mut row = |name: &str, value: String| row(&format!("bound.{name}"), [value, String::new(), String::new()]);
-    let (mut events, mut total) = (0, record.grown(READING_WAIT) as f64);
-    row("server_cpu", H_SERVER_CPU.get(record.header).to_string());
-    row("server_thread", H_SERVER_THREAD.get(record.header).to_string());
-    row("run_queue_wait.ns", general(total));
-    for (i, name) in EVENTS.iter().enumerate() {
-        let highest = match i {
-            READING_NET_RX => NET_RX_HIGHEST_NS,
-            READING_SWITCHES => SWITCH_HIGHEST_NS,
-            _ => INTERRUPT_HIGHEST_NS,
-        };
-        let count = record.grown(i);
-        events += count;
-        total += count as f64 * highest;
-        row(&format!("{name}.count"), count.to_string());
-        row(&format!("{name}.at_most_ns"), general(count as f64 * highest));
-    }
-    let share = total / (record.length as f64 * ns);
-    let most_alive = split.alive.iter().scan(0, |alive, step| { *alive += step; Some(*alive) }).max().unwrap() as u64;
-    // An event delays the requests that are alive at its end.
-    let reaches = events as u128 * most_alive as u128 * 1000 >= split.totals.len() as u128;
-    row("events", events.to_string());
-    row("most_requests_alive", most_alive.to_string());
-    row("could_reach_p99", if reaches { "yes" } else { "no" }.to_string());
-    row("share_of_window", format!("{share:.6}"));
-    if share > 0.01 {
-        row("preemption", "ABOVE 1 %".to_string());
+    if record.has(FLAG_READINGS) {
+        // How often something else had the CPU, not whom it delayed or for how long: only stream T tells that.
+        let mut row = |name: &str, value: String| row(&format!("kernel.{name}"), [value, String::new(), String::new()]);
+        row("server_cpu", H_SERVER_CPU.get(record.header).to_string());
+        row("server_thread", H_SERVER_THREAD.get(record.header).to_string());
+        for (i, name) in EVENTS.iter().enumerate() {
+            row(name, record.grown(i).to_string());
+        }
+        row("run_queue_wait_ns", record.grown(READING_WAIT).to_string());
+        row("thread_on_cpu_share_of_window", format!("{:.6}", record.on_cpu_share()));
     }
     out
 }
@@ -1710,7 +1694,7 @@ fn main() {
     split.totals.reserve_exact(split.written_request.len());
     split.walk(&mut all, true, requests.as_mut());
     requests.map(finish);
-    refuse_if!(split.totals.is_empty(), "no request both arrived and was answered in the window");
+    refuse_if!(split.totals.is_empty(), "no request both arrived since the count began and was answered in the window");
     let quantiles = [500_000, 990_000, 999_000].map(|q| split.quantile(q));
     let [low50, high50, low99, high99] = [495_000, 505_000, 989_000, 991_000].map(|q| split.quantile(q));
     let mut around = [Group::new(low50..=high50), Group::new(low99..=high99)];

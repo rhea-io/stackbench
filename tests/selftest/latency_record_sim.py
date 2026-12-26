@@ -14,6 +14,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections import deque
 from dataclasses import dataclass, field
+from itertools import groupby
 import math
 import random
 import struct
@@ -27,7 +28,8 @@ MAX_FRAME_DATA = 1448
 
 PARTS = ("execution.receive", "execution.own_turn", "queueing.earlier_requests", "queueing.batching.later_requests",
          "queueing.batching.answer_waits", "queueing.frames_without_data", "queueing.system.freeing", "queueing.system.other",
-         "waiting.poll", "waiting.missing_octets", "waiting.answer_held_while_idle", "preemption", "machine_stopped")
+         "waiting.poll", "waiting.missing_octets", "waiting.answer_held_while_idle", "preemption.cpu_taken",
+         "preemption.machine_stopped")
 OWN_TURN, EARLIER, LATER = PARTS[1:4]
 
 
@@ -38,6 +40,8 @@ class Frame:
     begin: int = 0  # place in the connection's stream; begin == end: no data
     end: int = 0
     slow: bool = False  # taken off the fast path although it is in order
+    room: Optional[int] = None  # the stack has no room for octets from here on
+    sent_as: tuple[int, ...] = ()  # ends of the frames that the client had sent before it sent them again as this one
     order: int = -1  # among all frames, by arrival
     cost: int = 0
 
@@ -70,7 +74,7 @@ class Connection:
     accepted: int
     ends: deque[int] = field(default_factory=deque)  # of the requests not served yet
     owners: list[tuple[int, int, Frame]] = field(default_factory=list)  # accepted octets and who brought them
-    early: list[tuple[int, int, Frame]] = field(default_factory=list)
+    early: dict[int, Frame] = field(default_factory=dict)  # octets behind a gap: whose copy of each came first
     newest: int = 0
     buffered: int = 0  # octets the application has read
     served: int = 0
@@ -126,7 +130,7 @@ class Record:
         head = head.ljust(512, b"\0")
         for section, off in zip((self.f, self.s, self.r, self.x, self.pairs, self.stops, self.taken), self.miscounted):
             head += struct.pack("<3Q", *(len(section) + n for n in off))
-        head = head.ljust(704, b"\0") + struct.pack("<IIQQQ", 7, 4321, *self.reading_times, 0)
+        head = head.ljust(704, b"\0") + struct.pack("<IIQQQ", 7, 4321, *self.reading_times, h["count_from"])
         head += b"".join(struct.pack("<QQ", *row) for row in self.readings)
         return head.ljust(4096, b"\0") + bytes(body)
 
@@ -161,6 +165,8 @@ class Setup:
     freeing: Callable[[int], int] = lambda nth: 0  # cycles of freeing in the n-th turn
     hold: float = 0.0  # share of the writes that ntcp holds back
     reorder_in_round: bool = False  # the stack takes a burst's frames in another order than they came
+    merge: bool = False  # the stack takes a connection's frames that follow each other in a burst in one go
+    count_from: int = 0  # the header's H_COUNT_FROM, from the recorder's start
     openings: dict[int, tuple[int, int, int]] = field(default_factory=dict)  # conn: fd, slot, opened after (from start)
     closings: dict[int, int] = field(default_factory=dict)  # conn: closed after
     seed: int = 1
@@ -179,10 +185,12 @@ class Server:
         self.rng = random.Random(setup.seed)
         self.t = setup.start
         self.limit = setup.start + setup.length
-        self.cuts = sorted([(setup.start + a, setup.start + b, "machine_stopped") for a, b in setup.stops]
-                           + [(setup.start + a, setup.start + b, "preemption") for a, b, _ in setup.taken])
-        for a, b in zip(self.cuts, self.cuts[1:]):
-            assert a[1] <= b[0], "stops overlap"
+        # From edge to edge: a moment in which the machine stands still is that, whatever else claims it.
+        edges = sorted({edge for a, b, *_ in (*setup.stops, *setup.taken) for edge in (a, b)})
+        self.cuts = [(setup.start + a, setup.start + b, "preemption.machine_stopped" if stopped else "preemption.cpu_taken")
+                     for a, b in zip(edges, edges[1:])
+                     if (stopped := any(x <= a and b <= y for x, y in setup.stops))
+                     or any(x <= a and b <= y for x, y, _ in setup.taken)]
         self.next_cut = 0
         self.clock = setup.clock or card_clock(setup.start, 5 << 34)
         frames = sorted(setup.frames, key=lambda f: f.arrival)
@@ -207,6 +215,9 @@ class Server:
         self.flushes = self.flushes_seen = 5
         self.data_frames, self.received, self.served = 11, 17, 23
         self.rec: Optional[Record] = None
+        self.unseen: set[int] = set()  # frames that waited behind a gap when the recorder began: they have no entry
+        self.seen_again = 0  # octets of theirs that came once more while they waited: these copies have one
+        self.repeated_in_order = 0  # entries that say "in order" of frames that brought nothing new
         self.place = 1000
         self.last_entry = ""
         self.last_time = {"S": 0, "R": 0}
@@ -286,24 +297,26 @@ class Server:
         if self.rec:
             self.rec.f.extend(words)
 
-    def log_frame(self, c: Connection, f: Frame, was: int, in_order: bool) -> None:
+    def log_frame(self, c: Connection, f: Frame, in_order: bool, following: int, alone: bool) -> None:
+        """`following`: the octet that ntcp says it expects after the frame."""
         self.data_frames += 1
         stamp = self.clock(f.arrival) & 0xFFFFFFFF
         assert stamp, "a stamp of 0 means none"
-        if in_order and not f.slow and c.accepted == f.end:
+        if in_order and alone and not f.slow and following == f.end:
             self.write_words(stamp | c.slot << 32 | ((c.first + f.end) & 0xFFFF) << 48)
             return
-        assert was <= c.accepted
         self.write_words(stamp | 0xFFFF << 32 | (f.end - f.begin) << 48,
-                         (c.first + f.begin) & 0xFFFFFFFF | c.slot << 32 | in_order << 48, (c.first + c.accepted) & 0xFFFFFFFF)
+                         (c.first + f.begin) & 0xFFFFFFFF | c.slot << 32 | in_order << 48, (c.first + following) & 0xFFFFFFFF)
 
     def table(self) -> list[list[int]]:
         return [[c.fd, c.slot, c.first, (c.first + c.accepted) & 0xFFFFFFFF, c.buffered, c.served] for c in self.conns.values()]
 
     def begin_record(self) -> None:
         self.rec = Record({"version": 2, "tsc_hz": TSC_HZ, "card_hz": CARD_HZ, "start": self.t, "end": 0,
+                           "count_from": self.t + self.setup.count_from,
                            "flags": 2 | (1 if self.setup.taken_recorded else 4), "max_data": MAX_FRAME_DATA, "stop_threshold": 20 * US, "place_start": self.place,
                            "place_end": 0}, self.counts(), [0] * 7, conn_start=self.table())
+        self.unseen = {id(f) for c in self.conns.values() for f in c.early.values()}
         self.last_time = {"S": self.t, "R": self.t}
         self.flushes_seen = self.flushes
         self.last_entry = ""
@@ -363,9 +376,12 @@ class Server:
                 self.next_frame += 1
             if self.setup.reorder_in_round:
                 burst = self.swap_connections(burst)
-            for f in burst:
-                self.step("frame", f, f.cost or self.setup.frame_cost(self.rng))
-                self.accept(f, start)
+            together = (lambda f: (f.conn, f.begin < f.end)) if self.setup.merge else id
+            for _, frames in groupby(burst, together):
+                run = list(frames)
+                for f in run:
+                    self.step("frame", f, f.cost or self.setup.frame_cost(self.rng))
+                self.accept([f for f in run if f.begin < f.end], start)
             total += len(burst)
             if len(burst) < 64 or total >= 300:
                 break
@@ -386,33 +402,42 @@ class Server:
                 out[i], out[i + 1] = out[i + 1], out[i]
         return out
 
-    def accept(self, f: Frame, round_start: int) -> None:
-        if f.begin == f.end:
+    def accept(self, run: list[Frame], round_start: int) -> None:
+        """Frames with data of one connection that the stack takes in one go: mostly one."""
+        if not run:
             return
-        c = self.conns[f.conn]
-        if f.end <= c.accepted:  # it was here already: not logged
-            f.begin = f.end = 0
-            return
-        was, in_order = c.accepted, f.begin == c.accepted
-        assert f.begin >= was, "partly new frames aren't played"
-        if in_order:
-            pieces = [(f.begin, f.end, f)]
-            c.accepted = f.end
-            while found := next((e for e in c.early if e[0] <= c.accepted < e[1]), None):
-                pieces.append((c.accepted, found[1], found[2]))
-                c.accepted = found[1]
-            c.early = [e for e in c.early if e[1] > c.accepted]
-            c.owners += pieces
+        conn = run[0].conn
+        c = self.conns[conn]
+        was = c.accepted
+        for f in run:
+            if f.begin > c.accepted:
+                self.seen_again += sum(id(c.early.get(octet)) in self.unseen for octet in range(f.begin, f.end))
+                for octet in range(f.begin, f.end):
+                    c.early.setdefault(octet, f)
+                continue
+            end = f.end if f.room is None else f.room
+            while owner := c.early.pop(c.accepted, None) or (f if c.accepted < end else None):
+                begin = c.owners.pop()[0] if c.owners and c.owners[-1][1:] == (c.accepted, owner) else c.accepted
+                c.accepted = c.accepted + 1 if c.early or owner is not f else end
+                c.owners.append((begin, c.accepted, owner))
+        # ntcp tells of each frame what it would have expected after it, had the ones behind it not come yet; only the last
+        # one's entry knows of the octets that had waited.
+        following = was
+        for f in run:
+            in_order = f.begin == following
+            if f is run[-1]:
+                following = c.accepted
+            elif f.begin <= following <= f.end:
+                following = min(f.end, c.accepted)
+            self.log_frame(c, f, in_order, following, len(run) == 1)
+            self.repeated_in_order += in_order and all(owner is not f for _, _, owner in c.owners)
+        if c.accepted > was:
             c.readable_at.append((c.accepted, self.t, round_start))
-        else:
-            c.early.append((f.begin, f.end, f))
-        self.log_frame(c, f, was, in_order)
-        if in_order:
-            self.burst.add(f.conn)
+            self.burst.add(conn)
             c.told = True
             if not c.ready:
                 c.ready = True
-                self.ready.append(f.conn)
+                self.ready.append(conn)
 
     def maybe_receive(self, call: int) -> None:
         if self.t - self.last_round >= CALL_GAP:
@@ -559,6 +584,8 @@ class Server:
             # No entry is left to tell of a flush after the last one.
             if r.handed is None or r.handed > end or r.flush > self.flushes_seen or r.work_start < start or r.arrival < start:
                 continue
+            if any(id(f) in self.unseen for f in r.brought_by):
+                continue
             key, own = r.key, set(map(id, r.brought_by))
             parts = dict.fromkeys(PARTS, 0)
             parts["waiting.missing_octets"] = r.complete - r.arrival
@@ -581,7 +608,7 @@ class Server:
 
     @staticmethod
     def name(what: str, whose: object, r: Request, key: tuple[int, int], own: set[int], begin: int) -> str:
-        if what in ("machine_stopped", "preemption"):
+        if what in ("preemption.machine_stopped", "preemption.cpu_taken"):
             return what
         if begin >= r.written:
             return "waiting.answer_held_while_idle" if what in ("poll", "empty") else "queueing.batching.answer_waits"
@@ -600,13 +627,18 @@ class Server:
             return "queueing.frames_without_data"
         return EARLIER if whose.order < key[0] else LATER
 
+    def without_stamp(self) -> int:
+        """Requests with an octet that no entry tells of."""
+        assert self.rec is not None
+        return sum(1 for r in self.done if r.work_start >= self.rec.header["start"] and any(id(f) in self.unseen for f in r.brought_by))
+
     def unaligned(self) -> int:
-        """What the client knows: requests that don't end where the frame with their last octet ends."""
+        """What the client knows: requests that don't end where the frame ended in which it first sent their last octet."""
         assert self.rec is not None
         start = self.rec.header["start"]
         accepted0 = {row[0]: row[4] + ((row[3] - row[2] - row[4] + (1 << 31)) % (1 << 32)) - (1 << 31) for row in self.rec.conn_start}
         return sum(1 for r in self.done if r.work_start >= start and r.end > accepted0.get(r.fd, 0)
-                   and all(f.end != r.end for f in r.brought_by))
+                   and all(r.end not in (f.end, *f.sent_as) for f in r.brought_by))
 
 
 # --- clients ---
