@@ -683,6 +683,35 @@ static void gaps(unsigned count, uint32_t first_sequence)
     for (unsigned n = 0; n <= count; ++n) drop(n);
     stop();
 }
+/* A peer that sends more beyond a gap than iip has PBs and then vanishes, with
+ * and without send buffers: connections that held nothing meanwhile still send. */
+static void beyond_a_gap(size_t bytes)
+{
+    enum { OTHERS = 8, SYNCS = 2000 };
+    start(bytes);
+    struct workspace *w = current->engine.workspace;
+    struct peer *p = join(0, 4 * MIB, true);
+    for (unsigned n = 1; n <= OTHERS; ++n) join(n, 4 * MIB, true);
+    assert(!mux_sync() && !mux_sync());
+    uint32_t first = p->sent;
+    for (unsigned i = 1; i <= NUM_NETSTACK_PB + 64; ++i) {
+        void *packets[] = {data_of(0, first, first + i * 1000, 1000)};
+        run_engine(packets, 1);
+    }
+    p->answers = false;
+    unsigned free_pbs = w->pool.p_cnt;
+    for (unsigned i = 0; i < SYNCS; ++i) {
+        for (unsigned n = 1; n <= OTHERS; ++n) if (put(n, 65536) < 0) assert(errno == EAGAIN);
+        assert(!mux_sync());
+    }
+    uint64_t least = UINT64_MAX;
+    for (unsigned n = 1; n <= OTHERS; ++n) if (peers[n].taken < least) least = peers[n].taken;
+    printf("beyond a gap: %zu bytes of buffer, %" PRIu64 " segments dropped, %u free PBs, the slowest other connection "
+           "sent %" PRIu64 " bytes in %u syncs\n", bytes, w->pool.ooo_reserve_drops, free_pbs, least, SYNCS);
+    assert(w->pool.ooo_reserve_drops && least > (uint64_t)SYNCS * SEGMENT);
+    for (unsigned n = 0; n <= OTHERS; ++n) drop(n);
+    stop();
+}
 /* Nobody writes any more and no event comes: what waits goes out on syncs
  * alone, whichever way the peer's window opens. */
 static void reopened(void)
@@ -773,6 +802,8 @@ int main(int argc, char **argv)
     behind();
     endings();
     reopened();
+    beyond_a_gap(4 * MIB);
+    beyond_a_gap(0);
     gaps(3, 1000);
     gaps(3, UINT32_MAX - 3 * SEGMENT);
     random_streams(SANITIZED ? 6000 : 20000);
