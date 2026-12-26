@@ -2,8 +2,9 @@
 """Pinned rollback parity, allowing only the writev correctness restoration,
 the approved close-after-FIN fixes (no window update after the peer's FIN,
 a RST in TIME_WAIT keeps received data, a read shuts the receive side only
-once the FIN's segment is read in full) and the approved close in SYN_RECEIVED
-(the FIN waits for the handshake's ACK, no RST)."""
+once the FIN's segment is read in full), the approved close in SYN_RECEIVED
+(the FIN waits for the handshake's ACK, no RST), the 32 MiB receive window, the
+useful-CPU marks and the line that says we changed the file."""
 
 from pathlib import Path
 import subprocess
@@ -11,8 +12,10 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[3]
 BASELINE = "19862ae2d7bb4318606c7de4a6fcc30477520b25"
-BUFFERED_POLLIN = "47389a7648898838c17b300512dbd6ae6ddf6713"
-BEFORE = "bce0a8d77fc0a4afd33cb2e08c5815f32d2389a0"
+# "signal readiness for buffered TCP payload"
+BUFFERED_POLLIN = "1cbb6cdebf50a1ec3c92cef0ec45df241a1bca15"
+# The parent of "restore native TCP readiness", the rollback.
+BEFORE = "5c0bc43230721d04078c7d026f9dc3f4cdfdd71f"
 NET = "stacks/caladan/runtime/net/"
 
 
@@ -122,11 +125,36 @@ SYN_RECEIVED_FIN = (
     "\t\t\ttcp_conn_set_state(c, TCP_STATE_ESTABLISHED);\n"
     "\t\t}\n",
 )
+# "32 MiB default TCP receive window", in tcp.h.
+DEFAULT_WINDOW = (
+    "#define TCP_DEFAULT_WIN\t\t0x1FFFF\n",
+    "#define TCP_DEFAULT_WIN\t\t0x2000000 /* 32 MiB, window scale 10 */\n",
+)
+# "record the useful CPU time": an accept, a read and a close count as work.
+USEFUL_ACCEPT = (
+    "\tspin_unlock_np(&q->l);\n\n\t*c_out = c;\n",
+    "\tspin_unlock_np(&q->l);\n\n\tuseful_cpu_handled();\n\n\t*c_out = c;\n",
+)
+USEFUL_READ = (
+    "static void tcp_read_finish(tcpconn_t *c, struct mbuf *m)\n{\n",
+    "static void tcp_read_finish(tcpconn_t *c, struct mbuf *m)\n{\n"
+    "\tuseful_cpu_handled();\n\n",
+)
+USEFUL_CLOSE = (
+    "void tcp_close(tcpconn_t *c)\n{\n\tint ret;\n\n",
+    "void tcp_close(tcpconn_t *c)\n{\n\tint ret;\n\n\tuseful_cpu_handled();\n\n",
+)
 
 
 def approved(source, fix):
     assert source.count(fix[0]) == 1
     return source.replace(fix[0], fix[1])
+
+
+def marked(source):
+    """The source with its first line saying that we changed the file."""
+    assert source.startswith("/*\n")
+    return "/* Modified for StackBench; see upstream.json." + source[2:]
 
 
 def writev_function(source):
@@ -141,10 +169,12 @@ def test_rollback_parity():
     expected = baseline.replace(
         writev_function(baseline), writev_function(pinned(BEFORE, path)), 1
     )
-    for fix in (WINDOW_UPDATE, FIN_READ, SYN_RECEIVED_CLOSE, CLOSED_LABEL):
+    for fix in (WINDOW_UPDATE, FIN_READ, SYN_RECEIVED_CLOSE, CLOSED_LABEL,
+                USEFUL_ACCEPT, USEFUL_READ, USEFUL_CLOSE):
         expected = approved(expected, fix)
-    assert current(path) == expected, path
-    assert current(NET + "tcp.h") == pinned(BASELINE, NET + "tcp.h")
+    assert current(path) == marked(expected), path
+    path = NET + "tcp.h"
+    assert current(path) == marked(approved(pinned(BASELINE, path), DEFAULT_WINDOW)), path
 
     path = NET + "tcp_in.c"
     ack = (
@@ -161,7 +191,7 @@ def test_rollback_parity():
     # SYN_RECEIVED differ from the pinned buffered-POLLIN source.
     expected = approved(buffered.replace(guarded_ack, ack), TIME_WAIT_RST)
     expected = approved(expected, SYN_RECEIVED_FIN)
-    assert current(path) == expected, path
+    assert current(path) == marked(expected), path
     assert (
         "\tlist_add_tail(&c->rxq, &m->link);\n"
         "\t/* Read readiness follows buffered bytes, not blocking-reader batching. */\n"
@@ -174,13 +204,13 @@ def test_rollback_parity():
     ) in current(path)
 
     path = "stacks/caladan/runtime/poll.c"
-    assert current(path) == pinned(BEFORE, path), path
+    assert current(path) == marked(pinned(BEFORE, path)), path
     assert (
         "\t\tt = list_pop(&w->triggered, poll_trigger_t, link);\n"
         "\t\tif (t) {\n\t\t\tt->triggered = false;\n"
     ) in current(path)
     print("PASS: rollback parity plus writev fixes, buffered POLLIN, close-after-FIN fixes, "
-          "the close in SYN_RECEIVED and unchanged poll rearming")
+          "the close in SYN_RECEIVED, 32 MiB window, useful-CPU marks and unchanged poll rearming")
 
 
 if __name__ == "__main__":
