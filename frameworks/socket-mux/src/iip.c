@@ -338,21 +338,28 @@ static size_t tx_room(const struct slot *s)
     size_t held = b->used + b->native;
     return held < b->limit ? b->limit - held : 0;
 }
+/* Whether n more bytes, behind all iip was given, end within the peer's window.
+ * Its edge itself is outside, too (RFC 9293 3.10.7.4). With nothing in iip one
+ * PB always goes: iip's timer probes a closed window with it. */
+static bool tx_in_window(const struct slot *s, size_t n)
+{
+    const struct iip_tcp_conn *conn = s->conn;
+    return !s->tx_pending ||
+        ntohl(conn->seq_be) - conn->acked_seq + (uint32_t)n < (uint32_t)conn->peer_win << conn->ws;
+}
 /* Whether iip would send n more bytes of the connection at once: its own tests
  * of the congestion and the peer's window, for a PB behind all it was given.
  * What waits for either stays in the send buffer, tried again at every sync,
  * because data iip holds unsent spoils its pure ACKs: they carry the sequence
  * number behind it, and a peer drops a segment beyond its window with the ACK
  * in it; they also queue behind it. A peer with two gaps in what it sent then
- * resends the first one forever, and iip takes no ACK from beyond a gap. The
- * window's edge itself is outside, too (RFC 9293 3.10.7.4). With nothing in
- * iip one PB always goes: iip's timer probes a closed window with it. */
+ * resends the first one forever, and iip takes no ACK from beyond a gap. A
+ * connection without a send buffer keeps to the window alone (send_iov). */
 static bool tx_sendable(const struct slot *s, size_t n)
 {
     const struct iip_tcp_conn *conn = s->conn;
     uint32_t end = ntohl(conn->seq_be) - conn->acked_seq + (uint32_t)n;
-    return !s->tx_pending ||
-        (end <= conn->cc.win * (uint32_t)n && end < (uint32_t)conn->peer_win << conn->ws);
+    return tx_in_window(s, n) && (!s->tx_pending || end <= conn->cc.win * (uint32_t)n);
 }
 /* Admission of one more PB from a connection with a send buffer. Within
  * TX_SHARE it needs what any PB does. Above, it also holds fewer than are left
@@ -707,7 +714,7 @@ int mux_sync(void)
             /* CLOSE_WAIT: the peer's FIN came while the buffer held data. */
             bool terminal = s->kind == CLOSING || s->shut || s->error ||
                 s->conn->state == __IIP_TCP_STATE_CLOSE_WAIT;
-            if (terminal ? capacity(s) : tx_capacity(s)) {
+            if (terminal ? capacity(s) : tx_capacity(s) && (s->has_tx_buffer || tx_in_window(s, tx_chunk(s->conn)))) {
                 unblock(s);
                 if (terminal) close_native(s);
                 ready(s);
@@ -1214,8 +1221,9 @@ static ssize_t send_iov(int fd, const struct iovec *iov, size_t len, int flags)
     for (;;) {
         if (s->error) return fail(s->error);
         if (s->shut || !s->conn || s->conn->state != __IIP_TCP_STATE_ESTABLISHED) return fail(EPIPE);
-        if (s->tx_pending < TX_LIMIT && tx_capacity(s)) break;
-        if (!tx_capacity(s)) block_tx(s);
+        bool admitted = tx_capacity(s) && tx_in_window(s, tx_chunk(s->conn));
+        if (s->tx_pending < TX_LIMIT && admitted) break;
+        if (!admitted) block_tx(s);
         ready(s);
         mux_sync();
         if ((s->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT)) return fail(EAGAIN);
@@ -1240,6 +1248,8 @@ static ssize_t send_iov(int fd, const struct iovec *iov, size_t len, int flags)
          * PSH exactly when it is the call's last. */
         struct rte_mbuf *next = NULL;
         if (done + n < len && s->tx_pending + 1 < TX_LIMIT && tx_capacity_after(s, 1) &&
+            ntohl(s->conn->seq_be) - s->conn->acked_seq + (uint32_t)(n + chunk) <
+                (uint32_t)s->conn->peer_win << s->conn->ws &&
             !(next = iip_ops_pkt_alloc(current->engine.opaque)))
             block_tx(s);
         /* Native send consumes m only in ESTABLISHED; checked above on this owner. */
@@ -1250,8 +1260,8 @@ static ssize_t send_iov(int fd, const struct iovec *iov, size_t len, int flags)
         done += n;
         m = next;
     }
-    /* A short count for want of PBs leaves the socket unwritable until a sync. */
-    if (done < len && !tx_capacity(s)) block_tx(s);
+    /* A short count for want of PBs or window leaves the socket unwritable until a sync. */
+    if (done < len && !(tx_capacity(s) && tx_in_window(s, chunk))) block_tx(s);
     ready(s);
     if (!done) return fail(EAGAIN);
 #ifdef MUX_LATENCY_TRACE

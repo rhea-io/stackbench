@@ -117,6 +117,9 @@ static void init_conn(struct workspace *w, struct iip_tcp_conn *c, uint8_t state
     __iip_tcp_conn_init(w, c, local_mac, htonl(0x0a000001), htons(8080),
                         peer_mac, htonl(0x0a000002), htons(port), state,
                         current->engine.opaque);
+    c->acked_seq = ntohl(c->seq_be);
+    c->peer_win = UINT16_MAX; /* open: admission also asks for the peer's window */
+    c->ws = 4;
 }
 
 /* Check both retained packet nodes, mbuf chains, native credit and ready links. */
