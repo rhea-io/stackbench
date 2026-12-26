@@ -721,7 +721,8 @@ impl<'a> Split<'a> {
                 let c = &self.connections[*id as usize];
                 let accepted = accepted_position(OPEN_FIRST.get(x), OPEN_NEXT.get(x), X_B.get(x));
                 refuse_if!(requests && c.served != X_C.get(x), "positions of fd {fd} differ at its closing: requests");
-                refuse_if!(!requests && c.accepted != accepted, "positions of fd {fd} differ at its closing: frames");
+                let fin = !c.fin && accepted == c.accepted + 1; // it has a number, but came without data: not in F
+                refuse_if!(!requests && c.accepted != accepted && !fin, "positions of fd {fd} differ at its closing: frames");
                 *id = NONE;
             }
         }

@@ -515,7 +515,8 @@ class Server:
         for conn, after in list(s.closings.items()):
             c = self.conns.get(conn)
             if c and self.t >= s.start + after and not c.ends and not c.ready and not c.kept:
-                self.rare(6, c.fd | c.slot << 16, self.t, c.first | ((c.first + c.accepted) & 0xFFFFFFFF) << 32, c.buffered, c.served)
+                fin = conn % 2  # the client's FIN has a number, but is no octet; the others end by a reset
+                self.rare(6, c.fd | c.slot << 16, self.t, c.first | ((c.first + c.accepted + fin) & 0xFFFFFFFF) << 32, c.buffered, c.served)
                 del self.conns[conn]
         for conn, (fd, slot, after) in list(s.openings.items()):
             if self.t >= s.start + after and conn not in self.conns and s.requests[conn] is not None:
