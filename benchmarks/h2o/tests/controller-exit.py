@@ -50,6 +50,8 @@ static int mux_workers_start(struct mux_worker_group **g, size_t n, void *c, voi
 }
 static int mux_workers_join(struct mux_worker_group *g)
 { (void)g; event("join\n"); return is("join-error") ? -EIO : 0; }
+static int owner_stats_start(void) { event("stats-start\n"); return 0; }
+static int owner_stats_finish(void) { event("stats-finish\n"); return 0; }
 static void h2o_set_signal_handler(int sig, void *fn) { (void)sig; (void)fn; }
 #define on_sigterm_set_flag_notify_threads NULL
 #define on_sigterm_set_flag_only NULL
@@ -105,8 +107,8 @@ with tempfile.TemporaryDirectory(prefix='h2o-controller-exit-') as directory:
         result = subprocess.run([str(root / 'fixture'), scenario], capture_output=True, text=True, timeout=5)
         events = [] if scenario == 'init-error' else ['callback']
         if scenario not in ('init-error', 'config-error'):
-            events += ['start'] + ([] if scenario == 'start-error' else ['join'])
-            events += ['evalsync-stop', 'evalsync-fini', 'pid-unlink']
+            events += ['start'] + ([] if scenario == 'start-error' else ['stats-start', 'join'])
+            events += ['stats-finish', 'evalsync-stop', 'evalsync-fini', 'pid-unlink']
         if scenario != 'init-error':
             events += ['provider-fini', 'controller-return']
         events += ['argv-free']
