@@ -10,7 +10,8 @@
  * extra calls are the wait after an empty poll, a scalar retry when writev
  * hides an allocation failure, EPOLL_CTL_MOD for a socket that was reported
  * and not used, and the local address an accepted socket gets
- * (check_empty_poll, check_sendmsg, check_unread, check_names). */
+ * (check_empty_poll, check_sendmsg, check_unread, check_names). A listener and
+ * the epoll object are never closed natively: engine_ends. */
 #include "../src/mtcp.c"
 #include <arpa/inet.h>
 #include <assert.h>
@@ -58,6 +59,9 @@ static struct sim {
     struct sockaddr_in local;           /* socket_map.saddr */
     int bound;                          /* MTCP_ADDR_BIND */
 } sim[MAXC];
+/* The memory of each listener and epoll object, by descriptor. */
+static struct { int type, freed, port; } engine_object[MAXC];
+static int context_ended;
 static struct {
     int init, getconf, create, affinitize, destroy, socket, nonblock, bind, connect, listen;
     int accept, close, getabort, abort, shutdown, getsockopt, setsockopt, name, read, recv;
@@ -77,11 +81,14 @@ static int reports_once;
 static int fail(int error) { errno = error; return -1; }
 static void failed(const char *what, int fd)
 {
-    printf("FAILED: %s (descriptor %d)\n", what, fd);
+    printf("FAILED: %s (descriptor %d, port %d)\n", what, fd, engine_object[fd].port);
     exit(1);
 }
 static struct sim *slot(mctx_t mctx, int fd)
 {
+    /* It frees the handle and leaves nothing that a call could still close. */
+    if (context_ended && fd >= 0 && fd < MAXC)
+        failed("mTCP was called with the context that mtcp_destroy_context_wait() freed", fd);
     assert(mctx == CTX);
     if (fd < 0 || fd >= MAXC || sim[fd].type == MTCP_SOCK_UNUSED) { errno = EBADF; return NULL; }
     return &sim[fd];
@@ -102,6 +109,16 @@ static void release(int fd)
 {
     if (sim[fd].type == MTCP_SOCK_STREAM && sim[fd].stream) ++released;
     memset(&sim[fd], 0, sizeof(sim[fd]));
+}
+/* RunMainLoop's end, once mtcp_destroy_context_wait() returned: InterruptApplication
+ * locks the epoll object and looks at every listener that was ever installed. */
+static void engine_ends(void)
+{
+    for (int fd = 0; fd < MAXC; ++fd)
+        if (engine_object[fd].freed)
+            failed(engine_object[fd].type == MTCP_SOCK_EPOLL ?
+                   "mTCP's thread uses the epoll object that mux_close() freed" :
+                   "mTCP's thread uses the listener that mux_close() freed", fd);
 }
 static int peer_finished(int state)
 {
@@ -158,6 +175,7 @@ int mtcp_destroy_context_wait(mctx_t mctx, unsigned timeout_ms)
 {
     CALL(destroy);
     assert(mctx == CTX && timeout_ms == 5000);
+    context_ended = 1;
     return 0;
 }
 int mtcp_getcpu(mctx_t mctx) { assert(mctx == CTX); return 0; }
@@ -209,6 +227,8 @@ int mtcp_listen(mctx_t mctx, int fd, int backlog)
     assert(s->type == MTCP_SOCK_STREAM && !s->stream);
     last_backlog = backlog;
     s->type = MTCP_SOCK_LISTENER;
+    engine_object[fd].type = MTCP_SOCK_LISTENER;
+    engine_object[fd].port = ntohs(s->local.sin_port);
     return 0;
 }
 static const struct sockaddr_in client = {.sin_family = AF_INET, .sin_port = 0x50c3 /* 50000 */,
@@ -316,6 +336,7 @@ int mtcp_close(mctx_t mctx, int fd)
     struct sim *s = slot(mctx, fd);
     if (!s) return -1;
     int rc = 0;
+    if (s->type == MTCP_SOCK_LISTENER || s->type == MTCP_SOCK_EPOLL) engine_object[fd].freed = 1;
     if (s->type == MTCP_SOCK_STREAM && !s->stream) {
         rc = fail(ENOTCONN); /* CloseStreamSocket; FreeSocket still runs */
     } else if (s->type == MTCP_SOCK_STREAM && !s->shut_wr &&
@@ -428,7 +449,9 @@ int mtcp_epoll_create(mctx_t mctx, int size)
     assert(mctx == CTX);
     /* Room for every event of every descriptor of the context. */
     assert(size == MAXC * 3);
-    return allocate(MTCP_SOCK_EPOLL);
+    int fd = allocate(MTCP_SOCK_EPOLL);
+    if (fd >= 0) engine_object[fd].type = MTCP_SOCK_EPOLL;
+    return fd;
 }
 int mtcp_epoll_ctl(mctx_t mctx, int ep, int op, int fd, struct mtcp_epoll_event *event)
 {
@@ -699,8 +722,7 @@ static void check_rejections(int ep)
      * releasing it. */
     ERROR(mux_close(idle), ENOTCONN);
     assert(!mux_close(pending) && !mux_close(listener));
-    assert(sim[idle].type == MTCP_SOCK_UNUSED && sim[pending].type == MTCP_SOCK_UNUSED &&
-           sim[listener].type == MTCP_SOCK_UNUSED);
+    assert(sim[idle].type == MTCP_SOCK_UNUSED && sim[pending].type == MTCP_SOCK_UNUSED);
     close_released(ep, fd);
     puts("SIMULATED: SHUT_RD/SHUT_RDWR rejected with EOPNOTSUPP and other values with EINVAL, each "
          "forwarded once without changing the connection; EBADF/ENOTSOCK/ENOTCONN passed through");
@@ -1152,20 +1174,21 @@ static void check_names(int ep)
 }
 
 /* Closing the network epoll clears every native interest; fini waits for
- * the engine's pending closes. */
+ * the engine's pending closes. The engine keeps its objects to its end. */
 static void teardown(int ep)
 {
     int fd = connected();
     watch(ep, fd, IN);
     int ctls = calls.epoll_ctl, closes = calls.close;
     assert(!mux_close(ep));
-    assert(calls.epoll_ctl == ctls + MAXC - 1 && calls.close == closes + 1);
-    assert(sim[ep].type == MTCP_SOCK_UNUSED && !sim[fd].registered);
+    assert(calls.epoll_ctl == ctls + MAXC - 1 && !sim[fd].registered);
     int again = mux_epoll_create1(0);
     assert(again >= 0 && !mux_close(again));
     assert(!mux_close(fd));
-    for (int i = 0; i < MAXC; ++i) assert(sim[i].type == MTCP_SOCK_UNUSED);
+    for (int i = 0; i < MAXC; ++i) assert(sim[i].type != MTCP_SOCK_STREAM);
     assert(!mux_fini() && calls.destroy == 1 && !mtcp_context && mux_context_index() < 0);
+    engine_ends();
+    assert(calls.close == closes + 1);
     ERROR(mux_socket(AF_INET, SOCK_STREAM, 0), EPERM);
 }
 

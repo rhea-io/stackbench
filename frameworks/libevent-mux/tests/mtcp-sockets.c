@@ -6,8 +6,10 @@
  *   frameworks/libevent-mux/src/execution.c -pthread -o mtcp-sockets
  * ./mtcp-sockets
  * The doubles keep what mTCP does (stacks/mtcp api.c, core.c): mtcp_accept()
- * enters the client's address as the new socket's own. No engine or network is
- * used.
+ * enters the client's address as the new socket's own, mtcp_close() frees a
+ * listener or the epoll object at once, and the engine's thread looks at every
+ * one of them once more after mtcp_destroy_context_wait() returned. No engine
+ * or network is used.
  */
 #define _GNU_SOURCE
 #include "native.h"
@@ -27,7 +29,8 @@ _Thread_local int lem_interest_count;
 static char marker;
 #define CTX ((mctx_t)(void *)&marker)
 static struct { int type, bound, waiting, registered; struct sockaddr_in local; } sockets[MAXC];
-static int closes, aborts;
+static struct { int type, freed; } engine_object[MAXC];
+static int context_ended, closes, aborts;
 static const struct sockaddr_in client = { .sin_family = AF_INET, .sin_port = 0x50c3 /* 50000 */,
                                            .sin_addr.s_addr = 0x02010a0a /* 10.10.1.2 */ };
 
@@ -35,6 +38,7 @@ static void failed(const char *what, int fd) { printf("FAILED: %s (descriptor %d
 static int fail(int error) { errno = error; return -1; }
 static int known(mctx_t mctx, int fd)
 {
+    if (context_ended) failed("mTCP was called with the context that mtcp_destroy_context_wait() freed", fd);
     assert(mctx == CTX);
     return fd >= 0 && fd < MAXC && sockets[fd].type != UNUSED ? 1 : (errno = EBADF, 0);
 }
@@ -44,7 +48,7 @@ int mtcp_init_main(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 mctx_t mtcp_create_context(int cpu) { assert(cpu == 0); return CTX; }
 int mtcp_core_affinitize(int cpu) { (void)cpu; return 0; }
 int mtcp_destroy_context_wait(mctx_t mctx, unsigned ms)
-{ assert(mctx == CTX && ms == 5000); return 0; }
+{ assert(mctx == CTX && ms == 5000); context_ended = 1; return 0; }
 static int allocate(int type)
 {
     for (int fd = 0; fd < MAXC; ++fd)
@@ -65,7 +69,7 @@ int mtcp_listen(mctx_t mctx, int fd, int backlog)
 {
     if (!known(mctx, fd)) return -1;
     assert(backlog > 0 && backlog <= MAXC);
-    sockets[fd].type = LISTENER;
+    engine_object[fd].type = sockets[fd].type = LISTENER;
     return 0;
 }
 int mtcp_accept(mctx_t mctx, int fd, struct sockaddr *addr, socklen_t *len)
@@ -78,6 +82,14 @@ int mtcp_accept(mctx_t mctx, int fd, struct sockaddr *addr, socklen_t *len)
     sockets[child].local = client;
     if (addr && len) { memcpy(addr, &client, sizeof(client)); *len = sizeof(client); }
     return child;
+}
+int mtcp_connect(mctx_t mctx, int fd, const struct sockaddr *addr, socklen_t len)
+{
+    (void)len;
+    if (!known(mctx, fd)) return -1;
+    if (sockets[fd].type != STREAM) return fail(ENOTSOCK);
+    assert(!addr); /* only asked for the kind of the socket */
+    return fail(EFAULT);
 }
 int mtcp_getsockname(mctx_t mctx, int fd, struct sockaddr *addr, socklen_t *len)
 {
@@ -101,7 +113,8 @@ int mtcp_abort(mctx_t mctx, int fd) { (void)mctx; (void)fd; ++aborts; return fai
 int mtcp_close(mctx_t mctx, int fd)
 {
     if (!known(mctx, fd)) return -1;
-    ++closes;
+    if (sockets[fd].type != STREAM) engine_object[fd].freed = 1;
+    else ++closes;
     sockets[fd].type = UNUSED;
     sockets[fd].registered = 0;
     return 0;
@@ -144,7 +157,7 @@ int main(void)
     assert(!stack_exec_backend_thread_init(&config));
 
     /* What lem_backend_init() leaves. */
-    sockets[EPFD].type = EPOLL;
+    engine_object[EPFD].type = sockets[EPFD].type = EPOLL;
     lem_network_epoll = EPFD;
     lem_interests = calloc(MAXC, sizeof(*lem_interests));
     lem_interest_count = MAXC;
@@ -173,9 +186,14 @@ int main(void)
         if (sockets[listener[i]].registered) failed("a closed listener still reports connections", listener[i]);
     }
     for (int i = 0; i < N; ++i) { expect_name(fd[i], at[i]); assert(!lem_close(fd[i])); }
-    assert(closes == 2 * N && !aborts);
+    assert(closes == N && !aborts);
     assert(!lem_close(EPFD) && lem_network_epoll == -1 && !lem_interests);
     assert(!stack_exec_backend_thread_fini() && !lem_mctx);
+    /* RunMainLoop's end: InterruptApplication. */
+    for (int i = 0; i < MAXC; ++i)
+        if (engine_object[i].freed)
+            failed(engine_object[i].type == EPOLL ? "mTCP's thread uses the epoll object that lem_close() freed" :
+                   "mTCP's thread uses the listener that lem_close() freed", i);
     puts("mTCP Libevent sockets passed");
     return 0;
 }

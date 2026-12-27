@@ -207,7 +207,20 @@ int mux_close(int sockfd) {
         free(interests);
         interests = NULL;
         interest_count = reported_count = 0;
-    } else if (mtcp_getsock_abort(mtcp_context, sockfd) > 0) {
+        rc = 0;
+        goto out;
+    }
+    /* mTCP's thread uses each listener and the epoll object until it ends, after
+     * mtcp_destroy_context_wait() returned, but mtcp_close() frees them at once:
+     * leave them open, without events. mtcp_connect() without an address changes
+     * nothing and says ENOTSOCK of all that is no connection. */
+    if (mtcp_connect(mtcp_context, sockfd, NULL, 0) && errno == ENOTSOCK) {
+        if (network_epoll >= 0)
+            mtcp_epoll_ctl(mtcp_context, network_epoll, MTCP_EPOLL_CTL_DEL, sockfd, NULL);
+        rc = 0;
+        goto out;
+    }
+    if (mtcp_getsock_abort(mtcp_context, sockfd) > 0) {
         /* SO_LINGER {1,0}: in every connection state, also after SHUT_WR or a
          * reset, the engine resets a connection the peer may still use and
          * the call releases the descriptor, even when the engine queue is

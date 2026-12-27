@@ -71,7 +71,18 @@ int lem_close(int fd)
         free(lem_interests);
         lem_interests = NULL;
         lem_interest_count = 0;
-    } else if (mtcp_getsock_abort(lem_mctx, fd) > 0) {
+        return 0;
+    }
+    /* mTCP's thread uses each listener and the epoll object until it ends, after
+     * mtcp_destroy_context_wait() returned, but mtcp_close() frees them at once:
+     * leave them open, without events. mtcp_connect() without an address changes
+     * nothing and says ENOTSOCK of all that is no connection. */
+    if (mtcp_connect(lem_mctx, fd, NULL, 0) && errno == ENOTSOCK) {
+        if (lem_network_epoll >= 0)
+            mtcp_epoll_ctl(lem_mctx, lem_network_epoll, MTCP_EPOLL_CTL_DEL, fd, NULL);
+        return 0;
+    }
+    if (mtcp_getsock_abort(lem_mctx, fd) > 0) {
         int rc = mtcp_abort(lem_mctx, fd);
         if (!rc || (errno != ENOTCONN && errno != ENOTSOCK)) return rc;
     }
