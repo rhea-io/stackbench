@@ -174,8 +174,9 @@ def launch(cell, text, root=Path("/")):
         host["ring_losses"] = ring_losses(reported, "rx_out_of_buffer:", cell["ethtool"], "-S", nic["interface"])
     app_settings = cell["workload"] | given["app"] | dict(port=app.port, connections=app.connections)
     if buffers == 64 << 10:
-        # iip's send queue has a fixed 7 slots; IIP_SOCKET_BUFFERS sets its receive window alone.
-        app_settings["buffers"] = dict(receive=buffers) if name == "iip" else buffers
+        # iip's send queue has a fixed 7 slots; IIP_SOCKET_BUFFERS sets its receive window alone. A setting's value is a
+        # number, a text or a boolean: the runner takes no other.
+        app_settings["buffers"] = f"{buffers} to receive only" if name == "iip" else buffers
     host["settings"] = {
         group: {key: dict(value=value, source="passed") for key, value in values.items()}
         for group, values in (("app", app_settings), ("stack", given["stack"]))
