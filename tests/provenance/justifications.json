@@ -34,7 +34,7 @@
     },
     {
      "file": "stacks/gvisor/bridge/core.go",
-     "regex": "^\\s*return tcpip\\.TCPSendBufferSizeRangeOption\\{Min: tcp\\.MinBufferSize, Default: int\\(size\\), Max: int\\(size\\)\\}, 0$"
+     "regex": "^\\s*return tcpip\\.TCPSendBufferSizeRangeOption\\{Min: tcp\\.MinBufferSize, Default: size, Max: size\\}, n$"
     },
     {
      "file": "stacks/gvisor/bridge/abi.go",
@@ -130,11 +130,11 @@
     },
     {
      "file": "stacks/gvisor/bridge/core.go",
-     "regex": "if sendBuffer == tunedSendBuffer \\{\\n\\s*return s, 0\\n\\s*\\}"
+     "regex": "if sendBuffer == tunedSendBuffer && receiveBuffer == tunedReceiveBuffer \\{\\n\\s*return s, 0\\n\\s*\\}"
     },
     {
      "file": "stacks/gvisor/bridge/core.go",
-     "regex": "^\\s*receive := tcpip\\.TCPReceiveBufferSizeRangeOption\\{Min: tcp\\.MinBufferSize, Default: tcp\\.DefaultReceiveBufferSize, Max: maxBufferSize\\}$"
+     "regex": "^var tunedReceiveBuffer = tcpip\\.TCPReceiveBufferSizeRangeOption\\{Min: tcp\\.MinBufferSize, Default: tcp\\.DefaultReceiveBufferSize, Max: maxBufferSize\\}$"
     },
     {
      "file": "stacks/gvisor/bridge/options.go",
@@ -155,7 +155,7 @@
     },
     {
      "file": "stacks/gvisor/bridge/core.go",
-     "regex": "^\\s*return tcpip\\.TCPSendBufferSizeRangeOption\\{Min: tcp\\.MinBufferSize, Default: int\\(size\\), Max: int\\(size\\)\\}, 0$"
+     "regex": "^\\s*return tcpip\\.TCPSendBufferSizeRangeOption\\{Min: tcp\\.MinBufferSize, Default: size, Max: size\\}, n$"
     },
     {
      "file": "stacks/gvisor/bridge/core.go",
