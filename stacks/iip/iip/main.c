@@ -3088,7 +3088,12 @@ static enum iip_rc ii_tcp_craft_sackbuf(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_
 						{
 							II_PB_P pending_pb_id = &w->pbs.array[idx];
 							/*@ assert \valid_read(pending_pb_id); */
+#ifdef NETSTACKBENCH_FIXED
+							enum iip_rc rc = ii_extent_queue_add(II_TCP_CONN(conn_id).rx_cnt, &eq, ii_tcp_seq_le_raw(pending_pb_id), ii_tcp_seq_re_raw(pending_pb_id) - ii_tcp_seq_le_raw(pending_pb_id), II_PB(pending_pb_id).tcp.rx_cnt);
+							if (IE_UNLIKELY(rc != IIP_ERR_OK && rc != IIP_ERR_BUF_FULL)) { /* a fifth gap: the option has room for three blocks anyway */
+#else
 							if (IE_UNLIKELY(ii_extent_queue_add(II_TCP_CONN(conn_id).rx_cnt, &eq, ii_tcp_seq_le_raw(pending_pb_id), ii_tcp_seq_re_raw(pending_pb_id) - ii_tcp_seq_le_raw(pending_pb_id), II_PB(pending_pb_id).tcp.rx_cnt) != IIP_ERR_OK)) {
+#endif
 								IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
 							}
 						}
