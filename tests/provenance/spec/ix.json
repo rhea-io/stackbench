@@ -1,5 +1,6 @@
 {
  "stack": "ix",
+ "note": "Passing proves nothing about the authors' values yet: \"stock\" is our first commit, in which 105 of the 132 files shared with the authors were already changed. A clean import will replace it.",
  "vendored": [
   "stacks/ix/"
  ],

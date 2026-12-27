@@ -1,5 +1,6 @@
 {
  "stack": "mtcp",
+ "note": "Passing proves nothing about the authors' values yet: \"stock\" is our first commit, in which 21 of the 26 files shared with the authors were already changed. A clean import will replace it.",
  "vendored": [
   "stacks/mtcp/mtcp/"
  ],
