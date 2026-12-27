@@ -123,9 +123,7 @@ or hold parts of its code.
 |---|---|---|
 | `stacks/gvisor/upstream` | `pkg/**`; `stackbench/patches/` | generated from gVisor's templates by `stackbench/regenerate.py`; patches to gVisor |
 | `stacks/iip` | `tests/rollback/` | patches to iip and iip-dpdk |
-| `stacks/ix` | `examples/`, without `CMakeLists.txt` | `apps/` |
-| | `ix.conf.client`, `ix.conf.server` | `ix.conf.sample` |
-| | `sockets/{log.c,log.h,mem.c,mempool.c,mempool.h,syscall.h,bsyscall.h}` | `libix/`, `dp/core/log.c`, `inc/ix/log.h` |
+| `stacks/ix` | `sockets/{log.c,log.h,mem.c,mempool.c,mempool.h,syscall.h,bsyscall.h}` | `libix/`, `dp/core/log.c`, `inc/ix/log.h` |
 | `stacks/vpp` | `src/svm/timedwait.h`, `tests/svm_fifo_peek.c` | `src/svm/queue.c`; `src/plugins/unittest/svm_fifo_test.c` |
 | `benchmarks/h2o` | `lib/common/socket/evloop/socket_mux.c.h` | `lib/common/socket/evloop/epoll.c.h` |
 | `benchmarks/haproxy/upstream` | `src/ev_mux.c` | `src/ev_epoll.c` (GPL-2.0-or-later) |
