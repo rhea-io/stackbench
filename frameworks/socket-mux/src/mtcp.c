@@ -444,37 +444,18 @@ ssize_t mux_sendmsg(int sockfd, const struct msghdr *msg, int flags) {
         return -1;
     }
 
-#ifdef MUX_LATENCY_TRACE
-    (void)flags;
-    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
-#endif
-    ssize_t len = 0, ret = 0;
-    size_t i;
-    for (i = 0; i < msg->msg_iovlen; i++) {
-        if (msg->msg_iov[i].iov_len == 0) {
-            continue;
-        }
-#ifdef MUX_LATENCY_TRACE
-        LIKWID_SWITCH_TO_STACK_REGION;
-        ret = mtcp_write(mtcp_context, sockfd, msg->msg_iov[i].iov_base, msg->msg_iov[i].iov_len);
-        LIKWID_EXIT_FROM_STACK_REGION;
-#else
-        ret = mux_send(sockfd, msg->msg_iov[i].iov_base, msg->msg_iov[i].iov_len, flags);
-#endif
-        if (ret <= 0) {
-            break;
-        }
-        len += ret;
-        if ((size_t)ret < msg->msg_iov[i].iov_len) {
-            break;
-        }
+    if (msg->msg_iovlen > INT_MAX) { errno = EMSGSIZE; return -1; }
+    const struct iovec *iov = msg->msg_iov;
+    int count = msg->msg_iovlen;
+    while (count && !iov->iov_len) { ++iov; --count; }
+    if (!count) return 0;
+    if (count > 1) {
+        ssize_t rc = mux_writev(sockfd, iov, count);
+        /* mTCP hides a first-buffer allocation failure as EAGAIN or zero.
+         * Only retry if nothing moved. Scalar write reports ENOMEM. */
+        if (rc > 0 || (rc < 0 && errno != EAGAIN)) return rc;
     }
-#ifdef MUX_LATENCY_TRACE
-    if (mux_trace_tls && len > 0) {
-        mux_trace_on_send(mux_trace_tls, sockfd, len, t_enter);
-    }
-#endif
-    return len > 0 ? len : (ret < 0 ? ret : 0);
+    return mux_send(sockfd, iov->iov_base, iov->iov_len, flags);
 }
 
 int mux_epoll_create(int size) {

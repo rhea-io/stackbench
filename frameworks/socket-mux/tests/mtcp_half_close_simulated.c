@@ -7,7 +7,8 @@
  * tcp_in.h TCPTerminalEvents). The native engine itself is covered by
  * stacks.mtcp.tests.half-close; this checks that the adapter forwards each
  * call once and unchanged and passes native results and errno through. The
- * one call it adds is the wait after an empty poll (check_empty_poll). */
+ * extra calls are the wait after an empty poll and a scalar retry when
+ * writev hides an allocation failure (check_empty_poll and check_sendmsg). */
 #include "../src/mtcp.c"
 #include <assert.h>
 #include <stdio.h>
@@ -41,6 +42,7 @@ static struct sim {
     int type, stream, state, error;     /* error: close reason as errno, 0 if orderly */
     int nonblock, abort_on_close, shut_wr, room, pending_accept;
     size_t accepted, fin_at;            /* bytes accepted for sending; FIN position */
+    int no_memory, refill;
     size_t tx_cap;                      /* when > 0, max bytes before send buffer fills */
     int fins;                           /* FIN requests the engine acted on */
     char rx[32];
@@ -317,6 +319,7 @@ static ssize_t accept_data(mctx_t mctx, int fd, const char *buf, size_t len)
     if (s->shut_wr) return fail(EPIPE);
     if (s->state != ESTABLISHED && s->state != CLOSE_WAIT) return fail(ENOTCONN);
     if (!s->room) return fail(EAGAIN);
+    if (s->no_memory) return fail(ENOMEM);
     if (s->tx_cap) {
         if (len > s->tx_cap) len = s->tx_cap;
         s->tx_cap -= len;
@@ -338,9 +341,20 @@ ssize_t mtcp_write(mctx_t mctx, int fd, const char *buf, size_t len)
 int mtcp_writev(mctx_t mctx, int fd, const struct iovec *iov, int count)
 {
     CALL(writev);
-    size_t len = 0;
-    for (int i = 0; i < count; ++i) len += iov[i].iov_len;
-    return accept_data(mctx, fd, NULL, len);
+    int total = 0;
+    for (int i = 0; i < count; ++i) {
+        if (!iov[i].iov_len) continue;
+        int n = accept_data(mctx, fd, iov[i].iov_base, iov[i].iov_len);
+        if (n < 0) {
+            if (total) break;
+            if (errno == ENOMEM) return sim[fd].nonblock ? fail(EAGAIN) : 0;
+            if (errno == EAGAIN && sim[fd].refill) sim[fd].room = 1;
+            return -1;
+        }
+        total += n;
+        if ((size_t)n < iov[i].iov_len) break;
+    }
+    return total;
 }
 /* Buffered data first, then end of input: 0 after the peer's FIN or an
  * orderly end, the error after a failure. */
@@ -885,7 +899,7 @@ static void check_empty_poll(int ep)
 static void check_sendmsg(int ep)
 {
     int fd = connected();
-    int writes = calls.write;
+    int writes = calls.write, vectors = calls.writev;
 
     /* NULL msghdr or non-empty NULL msg_iov fails with EFAULT without calling mtcp_write. */
     struct msghdr bad = {.msg_iov = NULL, .msg_iovlen = 1};
@@ -899,15 +913,23 @@ static void check_sendmsg(int ep)
     struct iovec zeroes[] = {{NULL, 0}, {(void *)"x", 0}};
     struct msghdr zero_msg = {.msg_iov = zeroes, .msg_iovlen = 2};
     assert(mux_sendmsg(fd, &zero_msg, 0) == 0);
-    assert(calls.write == writes);
+    assert(calls.write == writes && calls.writev == vectors);
 
     /* Partial write on first iovec stops immediately: next iovec is not sent. */
     struct iovec partial_iov[] = {{(void *)"hello", 5}, {(void *)"world", 5}};
     struct msghdr partial_msg = {.msg_iov = partial_iov, .msg_iovlen = 2};
+    sim[fd].no_memory = 1;
+    ERROR(mux_sendmsg(fd, &partial_msg, 0), ENOMEM);
+    sim[fd].nonblock = 0;
+    ERROR(mux_sendmsg(fd, &partial_msg, 0), ENOMEM);
+    assert(calls.writev == vectors + 2 && calls.write == writes + 2 && !sim[fd].accepted);
+    sim[fd].nonblock = 1;
+    sim[fd].no_memory = 0;
     sim[fd].tx_cap = 3;
     assert(mux_sendmsg(fd, &partial_msg, 0) == 3);
-    assert(calls.write == writes + 1);
+    assert(calls.writev == vectors + 3 && calls.write == writes + 2);
     assert(sim[fd].accepted == 3 && sim[fd].tx_len == 3 && !memcmp(sim[fd].tx, "hel", 3));
+    vectors = calls.writev;
     writes = calls.write;
 
     /* Partial write on a later iovec returns accumulated bytes and stops before the tail iovec. */
@@ -917,9 +939,9 @@ static void check_sendmsg(int ep)
     struct iovec partial_mid_iov[] = {{(void *)"ab", 2}, {(void *)"cdefg", 5}, {(void *)"hij", 3}};
     struct msghdr partial_mid_msg = {.msg_iov = partial_mid_iov, .msg_iovlen = 3};
     assert(mux_sendmsg(fd, &partial_mid_msg, 0) == 5);
-    assert(calls.write == writes + 2);
+    assert(calls.writev == vectors + 1 && calls.write == writes);
     assert(sim[fd].tx_len == 5 && !memcmp(sim[fd].tx, "abcde", 5));
-    writes = calls.write;
+    vectors = calls.writev;
 
     /* Leading, middle, and trailing zero-length iovecs are skipped; non-empty iovecs are sent. */
     sim[fd].room = 1;
@@ -934,16 +956,22 @@ static void check_sendmsg(int ep)
     };
     struct msghdr skip_msg = {.msg_iov = skip_iov, .msg_iovlen = 5};
     assert(mux_sendmsg(fd, &skip_msg, 0) == 6);
-    assert(calls.write == writes + 2);
+    assert(calls.writev == vectors + 1 && calls.write == writes);
     assert(sim[fd].tx_len == 6 && !memcmp(sim[fd].tx, "foobar", 6));
-    writes = calls.write;
+    vectors = calls.writev;
 
     /* First non-empty iovec fails: returns -1 with errno preserved and stops. */
     sim[fd].room = 0;
     struct iovec fail_first_iov[] = {{NULL, 0}, {(void *)"ab", 2}, {(void *)"cd", 2}};
     struct msghdr fail_first_msg = {.msg_iov = fail_first_iov, .msg_iovlen = 3};
     ERROR(mux_sendmsg(fd, &fail_first_msg, 0), EAGAIN);
-    assert(calls.write == writes + 1);
+    assert(calls.writev == vectors + 1 && calls.write == writes + 1 && sim[fd].tx_len == 6);
+    sim[fd].refill = 1;
+    sim[fd].tx_cap = 1;
+    assert(mux_sendmsg(fd, &fail_first_msg, 0) == 1);
+    assert(sim[fd].tx_len == 7 && !memcmp(sim[fd].tx, "foobara", 7));
+    sim[fd].refill = 0;
+    vectors = calls.writev;
     writes = calls.write;
 
     /* Later iovec fails with EAGAIN after earlier bytes were sent: returns accumulated len. */
@@ -953,14 +981,16 @@ static void check_sendmsg(int ep)
     struct iovec fail_later_iov[] = {{(void *)"xy", 2}, {(void *)"zw", 2}};
     struct msghdr fail_later_msg = {.msg_iov = fail_later_iov, .msg_iovlen = 2};
     assert(mux_sendmsg(fd, &fail_later_msg, 0) == 2);
-    assert(calls.write == writes + 2);
+    assert(calls.writev == vectors + 1 && calls.write == writes);
     assert(sim[fd].tx_len == 2 && !memcmp(sim[fd].tx, "xy", 2));
-    writes = calls.write;
 
     /* Error propagation after SHUT_WR (EPIPE) on first non-empty iovec. */
     assert(!mux_shutdown(fd, SHUT_WR));
     ERROR(mux_sendmsg(fd, &fail_first_msg, 0), EPIPE);
-    assert(calls.write == writes + 1);
+    assert(calls.write == writes && sim[fd].tx_len == 2);
+    peer_rst(fd);
+    ERROR(mux_sendmsg(fd, &fail_first_msg, 0), ECONNRESET);
+    assert(calls.write == writes && sim[fd].tx_len == 2);
 
     close_released(ep, fd);
     puts("SIMULATED: mux_sendmsg stops on partial writes, skips zero-length iovecs, returns -1 "
