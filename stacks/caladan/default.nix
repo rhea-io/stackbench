@@ -159,6 +159,7 @@ let
             $CC $flags -DDEBUG runtime/poll.c base/list.c tests/sim/poll_rearm.c -o poll_rearm
             $CC $flags -DDEBUG $tcp tests/sim/ask_for_room.c -o ask_for_room
             $CC $flags -DDEBUG $tcp tests/sim/window_on_resend.c -o window_on_resend
+            $CC $flags -DDEBUG $tcp tests/sim/writev_segments.c -o writev_segments
             $CC $flags $tcp tests/sim/window_32mib.c -o window_32mib
             # The machine code of this build's archives, as it is before link-time optimization.
             $CC $flags -DDIRECTPATH -DCALADAN_NO_FLOW_STEERING -I${rdmaCorePrivate}/include -fno-lto -fno-use-linker-plugin \
@@ -181,6 +182,7 @@ let
             }
             fault ask_for_room "FAIL window 2000: Caladan did not ask for room in 60 s"
             fault window_on_resend "FAIL 2000 bytes written before: Caladan sent up to byte 5000, the window ends at 4000"
+            fault writev_segments "FAIL 8 and 100 bytes: nr == div_up(total, PEER_MSS)"
             fault mbuf_caches "FAIL receive 4 small frames, preemption"
             runHook postCheck
           '';
