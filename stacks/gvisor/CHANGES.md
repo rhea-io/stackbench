@@ -37,6 +37,6 @@ This is `gvisor`: the authors' release and what it needs to run here. **None of 
 
 ## Known faults, not repaired in this version
 
-- **Lost segments are resent one per timeout.** When many segments in a row are lost, TCP resends one, then waits for a full timeout before the next. We dropped about 90 segments in a row between two programs on one machine: this release needed 24 to 38 timeouts of 0.2 s until all had been resent.
+- **After a burst of losses, TCP can need one timeout after another.** It resends a few segments, then waits for a full timeout before the next. We dropped 40 to 95 segments in a row between two copies of the stack in one program, with one processor for Go and an MTU of 1,500. In 19 of 293 tries this release needed 11 to 44 timeouts of about 0.2 s until all had been resent, in the others one.
 - **A lost reply can be resent very late.** The timer that notices the loss starts again whenever the application writes, even if TCP can't send anything at that moment. A test with a simulated clock shows it in this release. In the release we used before, a busy server left a connection without an answer for up to 12.9 s.
 - **After losses a connection can be left without a resend timer.** Whether the timer runs depends on an estimate of the packets under way, and that estimate can be 0 while data is still unacknowledged. A simulated test shows it in this release. Reported as [#18418](https://github.com/gvisor/gvisor/issues/18418).
