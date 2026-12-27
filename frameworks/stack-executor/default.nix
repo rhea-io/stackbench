@@ -19,7 +19,7 @@ let
     , fixed ? false
     , local_dev ? false
     , sanitizer ? ""
-    , compiler ? "gcc"
+    , compiler ? libs.compiler
     , seastarPrivateAllocator ? false
     , latency_trace ? false
       # -fPIC archives, for consumers that link a PIE with another compiler

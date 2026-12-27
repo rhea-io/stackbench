@@ -11,7 +11,7 @@ let
     , fixed ? defaultFixed
     , local_dev ? false
     , sanitizer ? ""
-    , compiler ? "gcc"
+    , compiler ? libs.compiler
     }:
     let
       executor = stack-executor.makeStackExecutor {

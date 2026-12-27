@@ -44,7 +44,7 @@ let
     , build_type ? defaultBuildType
     , fixed ? defaultFixed
     , backend ? "linux"
-    , compiler ? "gcc"
+    , compiler ? libs.compiler
     , local_dev ? false
     , seastarPrivateAllocator ? false
       # ntcp's loopback link ("io": "loopback-pair"), which tests.loopback runs on.
@@ -240,7 +240,7 @@ let
     , build_type ? defaultBuildType
     , fixed ? defaultFixed
     , backend ? "linux"
-    , compiler ? "gcc"
+    , compiler ? libs.compiler
     , local_dev ? false
     , seastarPrivateAllocator ? false
     , ntcp_rx_poll_window ? false
