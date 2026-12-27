@@ -97,12 +97,13 @@ static void check_writes(ssize_t (*sendmsg_fn)(int, const struct msghdr *, int))
     assert(used == 6 && !memcmp(wire, "abcdef", 6));
     room = 1;
     assert(sendmsg_fn(TCP, &msg, 0) == 1);
+    int before_error = scalar;
     assert(!mux_shutdown(TCP, SHUT_WR));
     room = 3;
     ERROR(sendmsg_fn(TCP, &msg, 0), EPIPE);
     write_error = -ECONNRESET;
     ERROR(sendmsg_fn(TCP, &msg, 0), ECONNRESET);
-    assert(used == 7 && wire[6] == 'c');
+    assert(scalar == before_error && used == 7 && wire[6] == 'c');
     write_error = 0;
     msg.msg_iovlen = 1;
     assert(sendmsg_fn(TCP, &msg, 0) == 0);
@@ -119,6 +120,7 @@ int main(void)
     struct mux_initializer init = {.program = "simulated-options"};
     assert(mux_init(&init) == 0);
     check_writes(mux_sendmsg);
+    check_writes(lem_sendmsg);
     int (*set[])(int, int, int, const void *, socklen_t) = {mux_setsockopt, lem_setsockopt};
     int (*get[])(int, int, int, void *, socklen_t *) = {mux_getsockopt, lem_getsockopt};
     const int errors[] = {0, VPPCOM_EADDRINUSE, VPPCOM_ECONNREFUSED, VPPCOM_EFAULT};

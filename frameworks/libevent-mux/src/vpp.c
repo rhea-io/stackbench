@@ -225,7 +225,7 @@ ssize_t lem_sendmsg(int fd, const struct msghdr *msg, int flags)
     if (msg->msg_name || msg->msg_namelen || msg->msg_controllen ||
         (flags & ~(MSG_NOSIGNAL | MSG_DONTWAIT))) return fail(EOPNOTSUPP);
     if (msg->msg_iovlen > IOV_MAX) return fail(EMSGSIZE);
-    /* One native write preserves partial progress even above FIFO capacity. */
+    /* Keep the first nonempty part for scalar progress on FIFO refusal. */
     const struct iovec *first = NULL;
     size_t total = 0;
     for (size_t i = 0; i < msg->msg_iovlen; ++i) {
@@ -235,10 +235,24 @@ ssize_t lem_sendmsg(int fd, const struct msghdr *msg, int flags)
         total += iov->iov_len;
         if (!first && iov->iov_len) first = iov;
     }
-    if (flags & MSG_DONTWAIT) {
+    int gather = first && total > first->iov_len;
+    if ((flags & MSG_DONTWAIT) || gather) {
         int mode = integer(fd, VPPCOM_ATTR_GET_FLAGS);
         if (mode < 0) return -1;
-        if (!(mode & O_NONBLOCK)) return fail(EOPNOTSUPP);
+        if (!(mode & O_NONBLOCK)) {
+            if (flags & MSG_DONTWAIT) return fail(EOPNOTSUPP);
+            /* A blocking vector larger than the FIFO would wait forever. */
+        } else if (gather) {
+            vppcom_data_segment_t segments[msg->msg_iovlen];
+            unsigned n = 0;
+            for (size_t i = 0; i < msg->msg_iovlen; ++i) {
+                const struct iovec *iov = &msg->msg_iov[i];
+                if (iov->iov_len)
+                    segments[n++] = (vppcom_data_segment_t){iov->iov_base, iov->iov_len};
+            }
+            int rc = vppcom_session_write_segments(fd, segments, n);
+            if (rc != VPPCOM_EAGAIN && rc != VPPCOM_EWOULDBLOCK) return lem_vpp_result(rc);
+        }
     }
     return lem_vpp_result(vppcom_session_write(fd, first ? first->iov_base : NULL,
                                                first ? first->iov_len : 0));
