@@ -66,7 +66,10 @@ let
           # Installed with pip, which a Nix build doesn't have; nothing here uses it.
           "-DVPP_BUILD_PYTHON_API=OFF"
           "-DVPP_ENABLE_SANITIZE_ADDR=${if sanitizer == "address" then "ON" else "OFF"}"
-        ] ++ pkgs.lib.optional profiling
+        ]
+        # CMake's own check wants llvm-ar, which the compiler wrapper lacks, and would leave LTO out.
+        ++ pkgs.lib.optional (compiler == "clang" && build_type == "Release") "-DVPP_USE_LTO=ON"
+        ++ pkgs.lib.optional profiling
           "-DCMAKE_C_FLAGS=-fno-omit-frame-pointer -fno-optimize-sibling-calls";
         # The workers' useful time, printed to stderr at the end (vlib/main.c).
         env.NIX_CFLAGS_COMPILE = "-DSTACKBENCH_USEFUL_CPU -I${usefulCpu}";
