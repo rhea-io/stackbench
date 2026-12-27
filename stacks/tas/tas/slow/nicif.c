@@ -37,6 +37,7 @@
 
 #include <rte_config.h>
 #include <rte_hash_crc.h>
+#include <rte_version.h>
 
 #define PKTBUF_SIZE 1536
 
@@ -84,7 +85,9 @@ static uint32_t *txq_tail;
 
 int nicif_init(void)
 {
+#if RTE_VER_YEAR < 24
   rte_hash_crc_init_alg();
+#endif
 
   /* wait for fastpath to be ready */
   while (!(tas_info->flags & FLEXNIC_FLAG_READY));
