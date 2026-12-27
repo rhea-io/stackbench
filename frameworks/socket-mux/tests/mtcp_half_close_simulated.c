@@ -8,9 +8,11 @@
  * stacks.mtcp.tests.half-close; this checks that the adapter forwards each
  * call once and unchanged and passes native results and errno through. The
  * extra calls are the wait after an empty poll, a scalar retry when writev
- * hides an allocation failure, and EPOLL_CTL_MOD for a socket that was
- * reported and not used (check_empty_poll, check_sendmsg, check_unread). */
+ * hides an allocation failure, EPOLL_CTL_MOD for a socket that was reported
+ * and not used, and the local address an accepted socket gets
+ * (check_empty_poll, check_sendmsg, check_unread, check_names). */
 #include "../src/mtcp.c"
+#include <arpa/inet.h>
 #include <assert.h>
 #include <stdio.h>
 
@@ -53,6 +55,8 @@ static struct sim {
     int registered, reported;           /* reported: only used with reports_once */
     uint32_t interest;
     uint64_t data;
+    struct sockaddr_in local;           /* socket_map.saddr */
+    int bound;                          /* MTCP_ADDR_BIND */
 } sim[MAXC];
 static struct {
     int init, getconf, create, affinitize, destroy, socket, nonblock, bind, connect, listen;
@@ -71,6 +75,11 @@ static int flood_fd;
 static int reports_once;
 
 static int fail(int error) { errno = error; return -1; }
+static void failed(const char *what, int fd)
+{
+    printf("FAILED: %s (descriptor %d)\n", what, fd);
+    exit(1);
+}
 static struct sim *slot(mctx_t mctx, int fd)
 {
     assert(mctx == CTX);
@@ -183,7 +192,12 @@ int mtcp_bind(mctx_t mctx, int fd, const struct sockaddr *addr, socklen_t len)
 {
     CALL(bind);
     assert(addr && len == sizeof(struct sockaddr_in));
-    return slot(mctx, fd) ? 0 : -1;
+    struct sim *s = slot(mctx, fd);
+    if (!s) return -1;
+    if (s->bound || addr->sa_family != AF_INET) return fail(EINVAL);
+    s->local = *(const struct sockaddr_in *)addr;
+    s->bound = 1;
+    return 0;
 }
 static int last_backlog;
 int mtcp_listen(mctx_t mctx, int fd, int backlog)
@@ -197,10 +211,11 @@ int mtcp_listen(mctx_t mctx, int fd, int backlog)
     s->type = MTCP_SOCK_LISTENER;
     return 0;
 }
+static const struct sockaddr_in client = {.sin_family = AF_INET, .sin_port = 0x50c3 /* 50000 */,
+                                          .sin_addr.s_addr = 0x02010a0a /* 10.10.1.2 */};
 int mtcp_accept(mctx_t mctx, int fd, struct sockaddr *addr, socklen_t *len)
 {
     CALL(accept);
-    (void)addr; (void)len;
     struct sim *s = slot(mctx, fd);
     if (!s) return -1;
     assert(s->type == MTCP_SOCK_LISTENER);
@@ -210,6 +225,12 @@ int mtcp_accept(mctx_t mctx, int fd, struct sockaddr *addr, socklen_t *len)
     --s->pending_accept;
     sim[child].stream = 1;
     sim[child].state = ESTABLISHED;
+    /* As mTCP: the client's address, also as the socket's own. */
+    sim[child].local = client;
+    if (addr && len) {
+        memcpy(addr, &client, sizeof(client));
+        *len = sizeof(client);
+    }
     return child;
 }
 int mtcp_connect(mctx_t mctx, int fd, const struct sockaddr *addr, socklen_t len)
@@ -217,8 +238,9 @@ int mtcp_connect(mctx_t mctx, int fd, const struct sockaddr *addr, socklen_t len
     CALL(connect);
     struct sim *s = slot(mctx, fd);
     if (!s) return -1;
-    assert(addr && len == sizeof(struct sockaddr_in));
     if (s->type != MTCP_SOCK_STREAM) return fail(ENOTSOCK);
+    if (!addr) return fail(EFAULT);
+    assert(len == sizeof(struct sockaddr_in));
     if (s->stream) return fail(s->state >= ESTABLISHED || s->state == CLOSED ? EISCONN : EALREADY);
     assert(s->nonblock); /* blocking connect is not modeled */
     s->stream = 1;
@@ -228,8 +250,12 @@ int mtcp_connect(mctx_t mctx, int fd, const struct sockaddr *addr, socklen_t len
 int mtcp_getsockname(mctx_t mctx, int fd, struct sockaddr *addr, socklen_t *len)
 {
     CALL(name);
-    (void)addr; (void)len;
-    return slot(mctx, fd) ? fail(ENOSYS) : -1;
+    struct sim *s = slot(mctx, fd);
+    if (!s) return -1;
+    if (s->type != MTCP_SOCK_STREAM && s->type != MTCP_SOCK_LISTENER) return fail(ENOTSOCK);
+    memcpy(addr, &s->local, sizeof(s->local));
+    *len = sizeof(s->local);
+    return 0;
 }
 int mtcp_getpeername(mctx_t mctx, int fd, struct sockaddr *addr, socklen_t *len)
 {
@@ -1069,6 +1095,62 @@ static void check_sendmsg(int ep)
          "with errno on first error, and returns accumulated bytes when a later iovec hits EAGAIN");
 }
 
+/* An accepted connection's own address is that of the listener it came through,
+ * not the client's, and stays so once the listener is closed. A closed listener
+ * reports nothing. */
+static struct sockaddr_in address(const char *ip, int port)
+{
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};
+    assert(inet_pton(AF_INET, ip, &a.sin_addr) == 1);
+    return a;
+}
+static void expect_name(int fd, struct sockaddr_in want)
+{
+    char got_ip[INET_ADDRSTRLEN], want_ip[INET_ADDRSTRLEN];
+    struct sockaddr_in got = {0};
+    socklen_t len = sizeof(got);
+    assert(!mux_getsockname(fd, (struct sockaddr *)&got, &len) && len == sizeof(got));
+    if (got.sin_family == AF_INET && got.sin_port == want.sin_port && got.sin_addr.s_addr == want.sin_addr.s_addr)
+        return;
+    inet_ntop(AF_INET, &got.sin_addr, got_ip, sizeof(got_ip));
+    inet_ntop(AF_INET, &want.sin_addr, want_ip, sizeof(want_ip));
+    printf("FAILED: a connection accepted on %s:%d has the local address %s:%d (family %d)\n", want_ip,
+           ntohs(want.sin_port), got_ip, ntohs(got.sin_port), got.sin_family);
+    exit(1);
+}
+static void check_names(int ep)
+{
+    const struct sockaddr_in at[] = {address("10.10.1.1", 4420), address("10.10.1.9", 4421), address("0.0.0.0", 53)};
+    enum { N = sizeof(at) / sizeof(at[0]) };
+    int listener[N], fd[N];
+    for (int i = 0; i < N; ++i) {
+        listener[i] = mux_socket(AF_INET, SOCK_STREAM, 0);
+        assert(!mux_bind(listener[i], (const struct sockaddr *)&at[i], sizeof(at[i])) && !mux_listen(listener[i], 4));
+    }
+    for (int i = 0; i < N; ++i) {
+        struct sockaddr_in peer = {0};
+        socklen_t len = sizeof(peer);
+        sim[listener[i]].pending_accept = 1;
+        fd[i] = mux_accept(listener[i], (struct sockaddr *)&peer, &len);
+        assert(fd[i] >= 0 && len == sizeof(peer) && !memcmp(&peer, &client, sizeof(peer)));
+    }
+    for (int i = 0; i < N; ++i) {
+        expect_name(listener[i], at[i]);
+        expect_name(fd[i], at[i]);
+    }
+    watch(ep, listener[0], IN);
+    sim[listener[0]].pending_accept = 1;
+    assert(ready(ep, listener[0]) == IN);
+    for (int i = 0; i < N; ++i) assert(!mux_close(listener[i]));
+    struct epoll_event out;
+    if (mux_epoll_wait(ep, &out, 1, 0)) failed("a closed listener still reports a connection", listener[0]);
+    for (int i = 0; i < N; ++i) {
+        expect_name(fd[i], at[i]);
+        assert(!mux_close(fd[i]));
+    }
+    puts("SIMULATED: an accepted connection has its listener's address and port; a closed listener reports nothing");
+}
+
 /* Closing the network epoll clears every native interest; fini waits for
  * the engine's pending closes. */
 static void teardown(int ep)
@@ -1103,6 +1185,7 @@ int main(int argc, char **argv)
     check_empty_poll(ep);
     check_unread(ep);
     check_sendmsg(ep);
+    check_names(ep);
     teardown(ep);
     puts("SIMULATED: mTCP socket-mux half-close contract checks passed");
     return 0;

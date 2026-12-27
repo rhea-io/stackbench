@@ -94,6 +94,16 @@ int lem_accept(int fd, struct sockaddr *addr, socklen_t *len)
 {
     if (owner()) return -1;
     int rc = RAW(accept, fd, addr, len);
+#if defined(USE_MTCP)
+    /* mTCP enters the client's address as the new socket's own, and
+     * mtcp_getsockname() returns it: enter the listener's. This fails only
+     * once the context has ended (EPERM). */
+    struct sockaddr_in local;
+    socklen_t length = sizeof(local);
+    if (rc >= 0 && (mtcp_getsockname(lem_mctx, fd, (struct sockaddr *)&local, &length) ||
+                    mtcp_bind(lem_mctx, rc, (struct sockaddr *)&local, length)))
+        rc = -1;
+#endif
     (void)USED(fd, EPOLLIN, rc < 0 ? rc : 1);
     return rc;
 }

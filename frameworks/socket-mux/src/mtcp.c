@@ -9,6 +9,7 @@
 #include <string.h>
 #include <limits.h>
 #include <signal.h>
+#include <netinet/in.h>
 #include <netinet/tcp.h>
 
 #include <mtcp_api.h>
@@ -19,7 +20,6 @@
 #include "socket_mux.h"
 #include "backend_context.h"
 #ifdef MUX_LATENCY_TRACE
-#include <netinet/in.h>
 #include <pthread.h>
 #include "mux_trace.h"
 #endif
@@ -273,6 +273,18 @@ int mux_accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
     struct sockaddr *use_addr = addr ? addr : (mux_trace_tls ? (struct sockaddr *)&peer_ss : NULL);
     socklen_t *use_len = addr ? addrlen : (mux_trace_tls ? &peer_len : NULL);
     int rc = mtcp_accept(mtcp_context, sockfd, use_addr, use_len);
+#else
+    int rc = mtcp_accept(mtcp_context, sockfd, addr, addrlen);
+#endif
+    /* mTCP enters the client's address as the new socket's own, and
+     * mtcp_getsockname() returns it: enter the listener's. This fails only
+     * once the context has ended (EPERM). */
+    struct sockaddr_in local;
+    socklen_t length = sizeof(local);
+    if (rc >= 0 && (mtcp_getsockname(mtcp_context, sockfd, (struct sockaddr *)&local, &length) ||
+                    mtcp_bind(mtcp_context, rc, (struct sockaddr *)&local, length)))
+        rc = -1;
+#ifdef MUX_LATENCY_TRACE
     if (rc >= 0 && mux_trace_tls) {
         const struct sockaddr *peer_p = (use_addr && use_len) ? use_addr : NULL;
         socklen_t p_len = (use_addr && use_len) ? *use_len : 0;
@@ -291,8 +303,6 @@ int mux_accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
         }
         mux_trace_on_accept(mux_trace_tls, sockfd, rc, peer_p, p_len, local_p, local_len);
     }
-#else
-    int rc = mtcp_accept(mtcp_context, sockfd, addr, addrlen);
 #endif
     event_used(sockfd, EPOLLIN, rc < 0 ? rc : 1);
     LIKWID_EXIT_FROM_STACK_REGION;
