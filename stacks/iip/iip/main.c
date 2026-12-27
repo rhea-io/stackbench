@@ -5938,7 +5938,11 @@ static enum iip_rc ii_tcp_conn__zero_window_probe_send(IIP_MEM_P w, IIP_TCP_CONN
 								} else if (II_PB(probe_pb_id).tcp.payload_len > II_TCP_CONN(conn_id).acked_seq - II_PB(probe_pb_id).tcp.seq) {
 									uint16_t head_forwarded, xmitted_len;
 									if (IE_UNLIKELY(ii_tcp_xmit_queued_data_one__trigger(conn_id, probe_pb_id, II_TCP_FLAG_ACK | (i == cnt - 1 ? II_TCP_FLAG_PSH : 0),
+#ifdef NETSTACKBENCH_FIXED
+												0, II_TCP_CONN(conn_id).acked_seq - II_PB(probe_pb_id).tcp.seq,
+#else
 												II_TCP_CONN(conn_id).acked_seq - II_PB(probe_pb_id).tcp.seq, 0,
+#endif
 												1, II_TCP_CONN(conn_id).acked_seq - II_PB(probe_pb_id).tcp.seq, &head_forwarded, &xmitted_len, opaque) != IIP_ERR_OK)) {
 										IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
 									}
