@@ -503,6 +503,9 @@ int main(void)
     /* (e) Zero-window reopen when rx_avail crosses from <1024 (scaled 0) to >=1024 (scaled 1). */
     fs->tx_avail = 0;
     fs->rx_avail = 512; /* wire wnd == 512 >> 10 == 0 */
+#ifdef NETSTACKBENCH_FIXED
+    fs->rx_wnd_told = 0;
+#endif
     mb_tx->data_off = 0;
     dctx.tx_num = 0;
     int bret = fast_flows_bump(&dctx, c_active->flow_id, fs->bump_seq + 1,

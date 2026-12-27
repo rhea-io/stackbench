@@ -155,6 +155,23 @@ target_link_libraries(tas_window_scale_32m_test PRIVATE
 )
 add_test(NAME tas_window_scale_32m COMMAND tas_window_scale_32m_test)
 
+# Window updates once the peer can send a full segment again.
+add_executable(tas_fast_win_update_test
+    tas_unit/fast_win_update.c
+    ../tas/fast/fast_flows.c
+)
+target_include_directories(tas_fast_win_update_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tas/include
+    $<TARGET_PROPERTY:PkgConfig::DPDK,INTERFACE_INCLUDE_DIRECTORIES>
+)
+target_compile_options(tas_fast_win_update_test PRIVATE
+    $<TARGET_PROPERTY:PkgConfig::DPDK,INTERFACE_COMPILE_OPTIONS>
+    -UNDEBUG
+)
+target_link_libraries(tas_fast_win_update_test PRIVATE tas_utils)
+add_test(NAME tas_fast_win_update COMMAND tas_fast_win_update_test)
+
 # Without the repairs each test of one must still find its fault and say so.
 if (NOT NETSTACKBENCH_FIXED)
     get_property(FAULT_TESTS DIRECTORY PROPERTY TESTS)

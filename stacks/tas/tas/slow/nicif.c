@@ -235,6 +235,7 @@ int nicif_connection_add(uint32_t db, uint64_t mac_remote, uint32_t ip_local,
 #ifdef NETSTACKBENCH_FIXED
   fs->rx_remote_avail = remote_wnd;
   fs->rx_scale = rx_scale;
+  fs->rx_wnd_told = MIN(0xFFFFU, rx_len >> rx_scale);
   fs->tx_scale = tx_scale;
 #else
   fs->rx_remote_avail = rx_len; /* XXX */

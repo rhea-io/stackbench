@@ -280,12 +280,14 @@ struct flextcp_pl_flowst {
   /** Bytes available in remote end for received segments */
   uint32_t rx_remote_avail;
 #ifdef NETSTACKBENCH_FIXED
-  /** Duplicate ack count */
-  uint16_t rx_dupack_cnt;
+  /** Window field of the last segment sent: what the peer was last told */
+  uint16_t rx_wnd_told;
+  /** Duplicate ack count (at most 3) */
+  uint16_t rx_dupack_cnt: 8;
   /** Window scale shift we advertised (at most 14, RFC 7323) */
-  uint8_t rx_scale;
+  uint16_t rx_scale: 4;
   /** Window scale shift the peer advertised (at most 14, RFC 7323) */
-  uint8_t tx_scale;
+  uint16_t tx_scale: 4;
 #else
   /** Duplicate ack count */
   uint32_t rx_dupack_cnt;
