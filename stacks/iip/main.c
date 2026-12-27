@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench.
  *
  * Copyright 2023 Kenichi Yasukata
  *
@@ -18,6 +18,7 @@
 
 #ifndef SKIP_IOSUB_DEFINITION
 
+#include <errno.h>
 #include <rte_common.h>
 #include <rte_log.h>
 #include <rte_malloc.h>
@@ -265,10 +266,24 @@ static bool dpdk_iip_ops_ipv4_addr_match(uint32_t ipv4_addr_be, IIP_OPAQUE_P opa
 		return false;
 }
 
-/* thread loop */
-static int lcore_thread_fn(void *__app_global_opaque)
+/* The owner keeps its workspace and callback arguments between polls. */
+struct iip_dpdk_engine {
+	struct iip_workspace *workspace;
+	void *opaque[3];
+	unsigned lcore_id;
+	uint16_t queue_id;
+};
+
+static uint8_t iip_dpdk_engine_active[RTE_MAX_LCORE];
+
+static void iip_dpdk_engine_init(struct iip_dpdk_engine *engine, void *app_global)
 {
 	uint16_t core_idx = rte_lcore_index(rte_lcore_id());
+	assert(engine && !engine->workspace);
+	assert(rte_lcore_id() < RTE_MAX_LCORE && !iip_dpdk_engine_active[rte_lcore_id()]);
+	assert(rte_lcore_is_enabled(rte_lcore_id()));
+	engine->lcore_id = rte_lcore_id();
+	engine->queue_id = core_idx;
 	{ /* set queue id */
 		uint16_t portid;
 		RTE_ETH_FOREACH_DEV(portid) {
@@ -289,139 +304,190 @@ static int lcore_thread_fn(void *__app_global_opaque)
 			io_opaque[core_idx][portid].ipv4_addr_be = ip4_addr_be[portid];
 		}
 	}
-	{
-		void *workspace = rte_zmalloc(NULL, sizeof(struct iip_workspace), 8);
-		assert(workspace);
-		{
-			struct iip_workspace *w = workspace;
-			for (uint32_t i = 0; i < II_CONF_POOL_NUM_PB; i++)
-				w->pbs.queue[i] = i;
-			for (uint32_t i = 0; i < II_CONF_POOL_NUM_TCP_CONN; i++)
-				w->tcp_conns.queue[i] = i;
-		}
-		{ /* call app thread init */
-			void *opaque[3] = { &io_opaque[core_idx], __app_global_opaque, NULL, };
-			{
-				opaque[2] = __app_thread_init(workspace, core_idx, opaque); /* TODO: for every port? */
-				{
-					uint64_t prev_print = 0;
-					do {
-						uint64_t total_rx_cnt = 0;
-						uint32_t next_us = (__iosub_max_epoll_wait_ms < 0 ? UINT32_MAX : __iosub_max_epoll_wait_ms * 1000U);
-						{
-							uint16_t portid;
-							RTE_ETH_FOREACH_DEV(portid) {
-								opaque[0] = (void *) &io_opaque[core_idx][portid];
-								{
-									uint32_t t[3];
-									iip_ops_util_now_ns(t, opaque);
-									{
-										struct iip_workspace *w = workspace;
-										w->now_ms = (t[1] * 1000UL + t[2] / 1000000UL);
-									}
-								}
-								{
-									struct rte_mbuf *m[ETH_RX_BATCH];
-									uint16_t cnt = rte_eth_rx_burst(portid, core_idx, m, ETH_RX_BATCH);
-									total_rx_cnt += cnt;
-									io_opaque[core_idx][portid].stat[stat_idx].eth.rx_pkt += cnt;
-									{
-										uint32_t _next_us;
-										iip_run(workspace, m, cnt, &_next_us, opaque);
-										next_us = _next_us < next_us ? _next_us : next_us;
-									}
-								}
-								{
-									uint32_t _next_us;
-									__app_loop(workspace, ports_eth_addr[portid].addr_bytes, ip4_addr_be[portid], &_next_us, opaque);
-									next_us = _next_us < next_us ? _next_us : next_us;
-								}
-							}
-							if (!total_rx_cnt && next_us) {
-								{
-									uint16_t portid;
-									RTE_ETH_FOREACH_DEV(portid)
-										assert(!rte_eth_dev_rx_intr_enable(portid, core_idx));
-								}
-								{
-									struct rte_epoll_event ev;
-									(void) rte_epoll_wait(RTE_EPOLL_PER_THREAD, &ev, 1, ((next_us == UINT32_MAX) ? __iosub_max_epoll_wait_ms : (int32_t)(next_us / 1000U)));
-								}
-								{
-									uint16_t portid;
-									RTE_ETH_FOREACH_DEV(portid)
-										rte_eth_dev_rx_intr_disable(portid, core_idx);
-								}
-							}
-						}
-						if (!core_idx) {
-							struct timespec ts;
-							assert(!clock_gettime(CLOCK_REALTIME, &ts));
-							if (prev_print + 1000000000UL < ts.tv_sec * 1000000000UL + ts.tv_nsec) {
-#if 0
-								stat_idx = (stat_idx ? 0 : 1);
-								asm volatile ("" ::: "memory");
-								{
-									uint16_t portid;
-									RTE_ETH_FOREACH_DEV(portid) {
-										{
-											uint64_t total_rx = 0, total_tx = 0;
-											struct rte_eth_stats s;
-											assert(!rte_eth_stats_get(portid, &s));
-											assert(!rte_eth_stats_reset(portid));
-											{
-												uint16_t i;
-												for (i = 0; i < rte_lcore_count(); i++) {
-													printf("\x1b[33mport[%u]:queue[%u]: rx %lu drop %lu tx %lu fail %lu (rx-error %lu, rx-nobuf %lu tx-error %lu)\n\x1b[39m",
-															portid, i,
-															io_opaque[i][portid].stat[stat_idx ? 0 : 1].eth.rx_pkt,
-															io_opaque[i][portid].stat[stat_idx ? 0 : 1].eth.rx_drop,
-															io_opaque[i][portid].stat[stat_idx ? 0 : 1].eth.tx_pkt,
-															io_opaque[i][portid].stat[stat_idx ? 0 : 1].eth.tx_fail,
-															s.ierrors,
-															s.rx_nombuf,
-															s.oerrors);
-													total_rx += io_opaque[i][portid].stat[stat_idx ? 0 : 1].eth.rx_pkt;
-													total_tx += io_opaque[i][portid].stat[stat_idx ? 0 : 1].eth.tx_pkt;
-													memset(&io_opaque[i][portid].stat[stat_idx ? 0 : 1], 0, sizeof(io_opaque[i][portid].stat[stat_idx ? 0 : 1]));
-												}
-											}
-											printf("\x1b[33meth total: rx %lu tx %lu\n\x1b[39m", total_rx, total_tx);
-										}
-									}
-								}
-#endif
-								prev_print = ts.tv_sec * 1000000000UL + ts.tv_nsec;
-							}
-						}
-					} while (!__app_should_stop(opaque));
-				}
-			}
-		}
+	struct iip_workspace *w = rte_zmalloc(NULL, sizeof(*w), 8);
+	assert(w);
+	for (uint32_t i = 0; i < II_CONF_POOL_NUM_PB; i++)
+		w->pbs.queue[i] = i;
+	for (uint32_t i = 0; i < II_CONF_POOL_NUM_TCP_CONN; i++)
+		w->tcp_conns.queue[i] = i;
+	engine->workspace = w;
+	engine->opaque[0] = &io_opaque[core_idx];
+	engine->opaque[1] = app_global;
+	engine->opaque[2] = __app_thread_init(engine->workspace, core_idx, engine->opaque);
+	iip_dpdk_engine_active[engine->lcore_id] = 1;
+}
+
+static uint64_t iip_dpdk_poll(struct iip_dpdk_engine *engine, uint32_t *next_us)
+{
+	assert(engine && engine->workspace && engine->lcore_id == rte_lcore_id());
+	assert(next_us);
+	struct iip_workspace *workspace = engine->workspace;
+	void **opaque = engine->opaque;
+	uint16_t core_idx = engine->queue_id;
+	uint64_t total_rx_cnt = 0;
+	*next_us = (__iosub_max_epoll_wait_ms < 0 ? UINT32_MAX : __iosub_max_epoll_wait_ms * 1000U);
+	uint16_t portid;
+	RTE_ETH_FOREACH_DEV(portid) {
+		struct rte_mbuf *m[ETH_RX_BATCH];
+		uint32_t t[3], delay;
+		struct io_opaque *io = &io_opaque[core_idx][portid];
+		opaque[0] = io;
+		iip_ops_util_now_ns(t, opaque);
+		workspace->now_ms = t[1] * 1000UL + t[2] / 1000000UL;
+		uint16_t cnt = rte_eth_rx_burst(portid, core_idx, m, ETH_RX_BATCH);
+		total_rx_cnt += cnt;
+		io->stat[stat_idx].eth.rx_pkt += cnt;
+		iip_run(workspace, m, cnt, &delay, opaque);
+		if (delay < *next_us)
+			*next_us = delay;
+		__app_loop(workspace, ports_eth_addr[portid].addr_bytes, ip4_addr_be[portid], &delay, opaque);
+		if (delay < *next_us)
+			*next_us = delay;
 	}
+	return total_rx_cnt;
+}
+
+/* Let the owner keep polling until native cleanup has returned all packets. */
+static int __attribute__((unused)) iip_dpdk_engine_destroy(struct iip_dpdk_engine *engine)
+{
+	if (!engine)
+		return -EINVAL;
+	if (!engine->workspace)
+		return 0;
+	if (engine->lcore_id != rte_lcore_id())
+		return -EINVAL;
+	struct iip_workspace *w = engine->workspace;
+	if (w->tcp.used_conns.cnt || w->tcp_conns.used_cnt || w->pbs.used_cnt)
+		return -EBUSY;
+	for (unsigned i = 0; i < II_CONF_IPV4_FRAG_ARRAY_LEN; i++)
+		if (w->ipv4_frag[i].cnt)
+			return -EBUSY;
+
+	uint16_t portid;
+	RTE_ETH_FOREACH_DEV(portid) {
+		engine->opaque[0] = &io_opaque[engine->queue_id][portid];
+		dpdk_iip_ops_ethernet_flush(engine->opaque);
+		if (__iosub_max_epoll_wait_ms)
+			assert(!rte_eth_dev_rx_intr_ctl_q(portid, engine->queue_id,
+					RTE_EPOLL_PER_THREAD, RTE_INTR_EVENT_DEL, NULL));
+	}
+	rte_free(w);
+	iip_dpdk_engine_active[engine->lcore_id] = 0;
+	memset(engine, 0, sizeof(*engine));
 	return 0;
 }
 
-static int __iosub_main(int argc, char *const *argv)
+/* Main-lcore only, after owners destroyed engines and workers were joined.
+ * Stop/close ports before checking pools: RX/TX rings still hold buffers
+ * even when every engine is quiescent. Never free pools that still have
+ * application- or driver-owned buffers after this teardown. */
+static int __attribute__((unused)) iip_dpdk_cleanup(void)
 {
-	{ /* zero clear global variables */
-		memset(ports_eth_addr, 0, sizeof(ports_eth_addr));
-		memset(nic_conf, 0, sizeof(nic_conf));
-		memset(pktmbuf_pool, 0, sizeof(pktmbuf_pool));
-		memset(io_opaque, 0, sizeof(io_opaque));
+	if (rte_lcore_id() != rte_get_main_lcore())
+		return -EINVAL;
+	for (unsigned i = 0; i < RTE_MAX_LCORE; i++) {
+		if (iip_dpdk_engine_active[i])
+			return -EBUSY;
 	}
-
-	{ /* dpdk init */
-		int ret;
-		assert((ret = rte_eal_init(argc, (char **) argv)) >= 0);
-		argc -= ret;
-		argv += ret;
+	uint16_t portid;
+	RTE_ETH_FOREACH_DEV(portid) {
+		int ret = rte_eth_dev_stop(portid);
+		if (ret)
+			return ret;
+		ret = rte_eth_dev_close(portid);
+		if (ret)
+			return ret;
 	}
+	for (unsigned i = 0; i < RTE_MAX_LCORE; i++) {
+		if (pktmbuf_pool[i] && !rte_mempool_full(pktmbuf_pool[i]))
+			return -EBUSY;
+		if (pktmbuf_pool[i]) {
+			rte_mempool_free(pktmbuf_pool[i]);
+			pktmbuf_pool[i] = NULL;
+		}
+	}
+	return rte_eal_cleanup();
+}
 
-	assert(0 < rte_eth_dev_count_avail());
+/* Original benchmark loop, including its interrupt wait/statistics/stop policy. */
+static int lcore_thread_fn(void *app_global)
+{
+	struct iip_dpdk_engine engine = { 0 };
+	iip_dpdk_engine_init(&engine, app_global);
+	uint16_t core_idx = engine.queue_id;
+	void **opaque = engine.opaque;
+	uint64_t prev_print = 0;
+	do {
+		uint32_t next_us;
+		uint64_t total_rx_cnt = iip_dpdk_poll(&engine, &next_us);
+		{
+			if (!total_rx_cnt && next_us) {
+				{
+					uint16_t portid;
+					RTE_ETH_FOREACH_DEV(portid)
+						assert(!rte_eth_dev_rx_intr_enable(portid, core_idx));
+				}
+				{
+					struct rte_epoll_event ev;
+					(void) rte_epoll_wait(RTE_EPOLL_PER_THREAD, &ev, 1, ((next_us == UINT32_MAX) ? __iosub_max_epoll_wait_ms : (int32_t)(next_us / 1000U)));
+				}
+				{
+					uint16_t portid;
+					RTE_ETH_FOREACH_DEV(portid)
+						rte_eth_dev_rx_intr_disable(portid, core_idx);
+				}
+			}
+		}
+		if (!core_idx) {
+			struct timespec ts;
+			assert(!clock_gettime(CLOCK_REALTIME, &ts));
+			if (prev_print + 1000000000UL < ts.tv_sec * 1000000000UL + ts.tv_nsec) {
+#if 0
+				stat_idx = (stat_idx ? 0 : 1);
+				asm volatile ("" ::: "memory");
+				{
+					uint16_t portid;
+					RTE_ETH_FOREACH_DEV(portid) {
+						{
+							uint64_t total_rx = 0, total_tx = 0;
+							struct rte_eth_stats s;
+							assert(!rte_eth_stats_get(portid, &s));
+							assert(!rte_eth_stats_reset(portid));
+							{
+								uint16_t i;
+								for (i = 0; i < rte_lcore_count(); i++) {
+									printf("\x1b[33mport[%u]:queue[%u]: rx %lu drop %lu tx %lu fail %lu (rx-error %lu, rx-nobuf %lu tx-error %lu)\n\x1b[39m",
+											portid, i,
+											io_opaque[i][portid].stat[stat_idx ? 0 : 1].eth.rx_pkt,
+											io_opaque[i][portid].stat[stat_idx ? 0 : 1].eth.rx_drop,
+											io_opaque[i][portid].stat[stat_idx ? 0 : 1].eth.tx_pkt,
+											io_opaque[i][portid].stat[stat_idx ? 0 : 1].eth.tx_fail,
+											s.ierrors,
+											s.rx_nombuf,
+											s.oerrors);
+									total_rx += io_opaque[i][portid].stat[stat_idx ? 0 : 1].eth.rx_pkt;
+									total_tx += io_opaque[i][portid].stat[stat_idx ? 0 : 1].eth.tx_pkt;
+									memset(&io_opaque[i][portid].stat[stat_idx ? 0 : 1], 0, sizeof(io_opaque[i][portid].stat[stat_idx ? 0 : 1]));
+								}
+							}
+							printf("\x1b[33meth total: rx %lu tx %lu\n\x1b[39m", total_rx, total_tx);
+						}
+					}
+				}
+#endif
+				prev_print = ts.tv_sec * 1000000000UL + ts.tv_nsec;
+			}
+		}
+	} while (!__app_should_stop(opaque));
+	return 0;
+}
 
+static void iip_dpdk_parse_args(int argc, char *const *argv)
+{
 	{ /* parse arguments */
 		int ch;
+		/* The application may have left getopt inside an option cluster. */
+		optind = 0;
 		while ((ch = getopt(argc, argv, "a:e:")) != -1) {
 			switch (ch) {
 				case 'a':
@@ -463,6 +529,29 @@ static int __iosub_main(int argc, char *const *argv)
 			}
 		}
 	}
+}
+
+static void iip_dpdk_init(int *argcp, char *const **argvp)
+{
+	int argc = *argcp;
+	char *const *argv = *argvp;
+	{ /* zero clear global variables */
+		memset(ports_eth_addr, 0, sizeof(ports_eth_addr));
+		memset(nic_conf, 0, sizeof(nic_conf));
+		memset(pktmbuf_pool, 0, sizeof(pktmbuf_pool));
+		memset(io_opaque, 0, sizeof(io_opaque));
+	}
+
+	{ /* dpdk init */
+		int ret;
+		assert((ret = rte_eal_init(argc, (char **) argv)) >= 0);
+		argc -= ret;
+		argv += ret;
+	}
+
+	assert(0 < rte_eth_dev_count_avail());
+
+	iip_dpdk_parse_args(argc, argv);
 
 	{
 		uint32_t socket_core_cnt[RTE_MAX_NUMA_NODES];
@@ -657,6 +746,13 @@ static int __iosub_main(int argc, char *const *argv)
 		}
 	}
 
+	*argcp = argc;
+	*argvp = argv;
+}
+
+static int __iosub_main(int argc, char *const *argv)
+{
+	iip_dpdk_init(&argc, &argv);
 	{
 		void *app_global_opaque = __app_init(argc, argv);
 		rte_eal_mp_remote_launch(lcore_thread_fn, app_global_opaque, CALL_MAIN); /* start worker threads */
