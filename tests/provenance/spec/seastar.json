@@ -18,14 +18,7 @@
    "category_note": "reactor scheduling, not TCP or NIC, but it changes CPU per request",
    "our": {
     "file": "launch/stacks/native.py",
-    "absent": "\"--reactor-backend\"",
-    "default": {
-     "file": "stacks/seastar/src/core/reactor.cc",
-     "regex": "return be\\.name\\(\\) != \"(asymmetric_io_uring)\";",
-     "map": {
-      "asymmetric_io_uring": "first available (skipping asymmetric_io_uring)"
-     }
-    }
+    "regex": "\"--reactor-backend\", \"([^\"]+)\""
    },
    "stock": {
     "excerpt": "seastar-7cbf032d587ea37b9f4abb23e7635d6af2de88ec/src/core/reactor.cc",

@@ -165,6 +165,22 @@
   }
  },
  "seastar": {
+  "Reactor backend (--reactor-backend)": {
+   "modes": [
+    "native"
+   ],
+   "text": "The authors' default, io_uring where the host allows it, loses its timers while the reactor never sleeps, and with --dpdk-pmd it never does: it watches the timer again only when a task runs. masstree, memcached, h2o and knot-bench then don't see that they shall stop (tests/launch/seastar_stop.py). linux-aio, the next one the authors take, watches the timer in every poll.",
+   "cites": [
+    {
+     "file": "stacks/seastar/src/core/reactor_backend.cc",
+     "regex": "^void preempt_io_context::reset_preemption_monitor\\(\\) \\{$"
+    },
+    {
+     "file": "stacks/seastar/src/core/reactor_backend.cc",
+     "regex": "^bool reactor_backend_aio::kernel_submit_work\\(\\) \\{$"
+    }
+   ]
+  },
   "Network stack (--network-stack)": {
    "modes": [
     "native",
