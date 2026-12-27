@@ -144,7 +144,7 @@ FIXED_RECEIVE_BUFFERS = {
     "seastar": dict(size=3737600, errno="ENOPROTOOPT",
                     by="max_receive_buf_size, the window at scale 7 (stacks/seastar include/seastar/net/tcp.hh:383)"),
     "vpp": dict(size=1 << 20, errno="ENOPROTOOPT",
-                by="VCL's default rx_fifo_size, vcl.conf naming none (stacks/vpp src/vcl/vcl_cfg.c:40)"),
+                by="VCL's default rx_fifo_size, vcl.conf naming none (stacks/vpp src/vcl/vcl_cfg.c:29)"),
     "iip": dict(size=32 << 20, errno="ENOPROTOOPT",
                 by="IIP_CONF_TCP_RX_BUF_BYTES, rounded up to whole segments (stacks/iip iip/main.c:39)"),
     "demikernel": dict(size=65535, errno="ENOPROTOOPT",
