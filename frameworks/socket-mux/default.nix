@@ -185,7 +185,6 @@ let
           pkgs.lttng-ust
           backendLibs
         ] ++ pkgs.lib.optional (backend == "gvisor" || backend == "vpp" || backend == "linux" || backend == "lyco" || backend == "epoll_uring" || backend == "caladan" || backend == "seastar") [ custom_dpdk ]
-        ++ pkgs.lib.optional (backend == "iip") pkgs.numactl
         ++ pkgs.lib.optional profiling [ pkgs.likwid ]
         ++ pkgs.lib.optional (backend == "epoll_uring") pkgs.liburing;
 

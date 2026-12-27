@@ -1,6 +1,7 @@
 /* Run: timeout 600 sh frameworks/socket-mux/tests/iip_resources.sh
- * The send buffer of IIP_SOCKET_BUFFERS over the real native engine, against
- * simulated peers that check every byte of what leaves. No NIC. */
+ * The adapter's send buffer (socket_buffers, which no setting reaches) over the
+ * real native engine, against simulated peers that check every byte of what
+ * leaves. No NIC. */
 #define SOCKET_IIP_SELFTEST
 #define _GNU_SOURCE
 #include <rte_ethdev.h>
@@ -627,7 +628,7 @@ static void receive(size_t bytes, uint64_t least, uint64_t most)
         assert(p->acked == p->sent);
     }
     uint64_t unread = p->sent - first, read = 0;
-    printf("receive: %" PRIu64 " bytes unread in order in segments of %u, IIP_SOCKET_BUFFERS %zu\n", unread, SEGMENT, bytes);
+    printf("receive: %" PRIu64 " bytes unread in order in segments of %u, socket_buffers %zu\n", unread, SEGMENT, bytes);
     assert(unread >= least && unread <= most);
     for (ssize_t rc; read < unread; read += rc) {
         rc = mux_recv(p->fd, got, sizeof(got), 0);
@@ -825,7 +826,6 @@ int main(int argc, char **argv)
     stalled(16, false);
     stalled(63, false);
     stalled(76, true);
-    receive(SOCKET_BUFFERS_MAX, SOCKET_BUFFERS_MAX - SEGMENT - (1U << 10), SOCKET_BUFFERS_MAX + 2 * SEGMENT);
     receive(0, IIP_CONF_TCP_RX_BUF_CAPACITY - SEGMENT - (1U << 7), IIP_CONF_TCP_RX_BUF_CAPACITY + 2 * SEGMENT);
     owner_ends();
     rte_mempool_free(pktmbuf_pool[0]);
