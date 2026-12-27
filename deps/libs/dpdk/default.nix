@@ -58,7 +58,6 @@ selectedStdenv.mkDerivation ({
     ./patches/packed-indirect-id.patch
     ./patches/vfio-user-map-capacity.patch
     ./patches/mlx5-rx-mempool-range.patch
-    ./patches/rx-timestamp-offload.patch
     ./patches/mlx5-stats-fail-loud.patch
   ] ++ pkgs.lib.optional latency_trace ./patches/stackbench-latency-trace.patch;
 
