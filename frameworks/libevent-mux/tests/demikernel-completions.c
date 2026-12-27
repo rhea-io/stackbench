@@ -18,6 +18,7 @@
 #define demi_getsockname fake_sockname
 #define demi_getpeername fake_peername
 #define demi_tcp_mss fake_mss
+#define demi_tcp_send_room fake_room
 #include "../src/demikernel.c"
 #include <assert.h>
 #include <stdio.h>
@@ -45,6 +46,7 @@ static struct fake_op ops[16384];
 static unsigned issued, waited, pushed, popped, accepted_calls, freed, allocated, polled;
 static int next_qd = QD_FIRST, accept_error, push_error;
 static bool native_allowed, auto_busy;
+static size_t send_room = SIZE_MAX; /* Of the send buffer; no push may go beyond it. */
 static int close_error[QD_END], free_error;
 static demi_qtoken_t scheduled[16384];
 static unsigned schedule_count;
@@ -126,6 +128,7 @@ int fake_pop(demi_qtoken_t *token, int fd)
 int fake_push(demi_qtoken_t *token, int fd, const demi_sgarray_t *sga)
 {
     assert(sga->sga_numsegs == 1 && sga->sga_segs[0].sgaseg_len <= 7);
+    assert(sga->sga_segs[0].sgaseg_len <= send_room);
     assert(!begun[fd]);
     ++pushed;
     if (push_error) return push_error;
@@ -209,6 +212,8 @@ int fake_peername(int fd, struct sockaddr *addr, socklen_t *len)
 { return fake_sockname(fd, addr, len); }
 int fake_mss(int fd, size_t *mss)
 { native_check(); assert(fd >= QD_FIRST); *mss = 7; return 0; }
+int fake_room(int fd, size_t *room)
+{ native_check(); assert(fd >= QD_FIRST); *room = send_room; return 0; }
 static void complete(demi_qtoken_t token, int error)
 {
     schedule(token, error);
@@ -327,6 +332,31 @@ static void completion_drain_checks(void)
             fatal = 0; /* Isolate deliberately corrupt ABI cases. */
         }
     }
+    assert(freed == allocated);
+}
+/* Only what the send buffer has room for is pushed. Without room a write
+ * runs the stack once and says EAGAIN, holding nothing. */
+static void room_checks(void)
+{
+    int fd = lem_socket(AF_INET, SOCK_STREAM, 0);
+    struct socket_state *s = &sockets[fd];
+    s->kind = CONNECTION;
+    const size_t rooms[] = {0, 3, 7, 100, 0}, taken[] = {0, 3, 7, 7, 0};
+    for (int i = 0; i < 5; ++i) {
+        send_room = rooms[i];
+        unsigned pushes = pushed, polls = polled, buffers = allocated;
+        if (!send_room) {
+            ERROR(lem_write(fd, "abcdefghij", 10), EAGAIN);
+            assert(pushed == pushes && polled == polls + 1 && allocated == buffers && !s->tx_held);
+            continue;
+        }
+        assert(lem_write(fd, "abcdefghij", 10) == (ssize_t)taken[i]);
+        assert(pushed == pushes + 1 && polled == polls);
+        complete(s->tx_token, 0);
+        progress_socket(fd, s);
+        assert(!s->tx_held);
+    }
+    send_room = SIZE_MAX;
     assert(freed == allocated);
 }
 static unsigned callbacks;
@@ -553,6 +583,7 @@ int main(int argc, char **argv)
     assert(freed == allocated);
     admission_checks();
     completion_drain_checks();
+    room_checks();
     /* Malformed result identity is consumed once and quarantined, never retried. */
     ERROR(lem_accept(l, NULL, NULL), EAGAIN);
     accept_token = sockets[l].rx_token;

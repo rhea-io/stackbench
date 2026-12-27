@@ -524,6 +524,17 @@ ssize_t lem_sendmsg(int fd, const struct msghdr *msg, int flags)
     if (rc) return fail(rc);
     if (!mss || mss > 65535) return fail(EPROTO);
     if (total > mss) total = mss;
+    /* Only what the send buffer has room for: native refuses a push beyond
+     * it. Without room the stack runs once. */
+    size_t room;
+    for (int driven = 0;; driven = 1) {
+        if ((rc = demi_tcp_send_room(fd, &room))) return fail(rc);
+        if (room) break;
+        if (driven) return fail(EAGAIN);
+        if (drive(fd, s)) return -1;
+        if (s->error) return fail(s->error);
+    }
+    if (total > room) total = room;
     s->tx = demi_sgaalloc(total);
     if (!s->tx.sga_buf) return fail(ENOMEM);
     s->tx_held = true;
