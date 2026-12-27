@@ -78,8 +78,12 @@ int fast_kernel_poll(struct dataplane_context *ctx,
       abort();
     }
 
+#ifdef NETSTACKBENCH_FIXED
+    ret = fast_flows_retransmit(ctx, flow_id, nbh, ts);
+#else
     fast_flows_retransmit(ctx, flow_id);
     ret = 1;
+#endif
   } else {
     fprintf(stderr, "fast_appctx_poll: unknown type: %u\n", ktx->type);
     abort();

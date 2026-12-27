@@ -816,10 +816,19 @@ unlock:
 }
 
 /* start retransmitting */
+#ifdef NETSTACKBENCH_FIXED
+/* Returns 0 if a probe of the peer's window left in the buffer, 1 if not. */
+int fast_flows_retransmit(struct dataplane_context *ctx, uint32_t flow_id,
+    struct network_buf_handle *nbh, uint32_t ts)
+#else
 void fast_flows_retransmit(struct dataplane_context *ctx, uint32_t flow_id)
+#endif
 {
   struct flextcp_pl_flowst *fs = &fp_state->flowst[flow_id];
   uint32_t old_avail, new_avail = -1;
+#ifdef NETSTACKBENCH_FIXED
+  int ret = 1;
+#endif
 
   fs_lock(fs);
 
@@ -850,6 +859,16 @@ void fast_flows_retransmit(struct dataplane_context *ctx, uint32_t flow_id)
           "old_sent=%u old_pos=%u new_pos=%u\n", old_avail, new_avail,
           fs->tx_head, fs->tx_next_seq, old_head, old_sent, old_pos,
           fs->tx_next_pos);*/
+#ifdef NETSTACKBENCH_FIXED
+    /* The ACK that opened the peer's window may be lost. The peer answers an
+     * empty segment before the byte it expects with its window (RFC 9293,
+     * 3.8.6.1 and 3.10.7.4). */
+    if (fs->tx_avail != 0 && fs->rx_remote_avail == 0) {
+      flow_tx_segment(ctx, nbh, fs, fs->tx_next_seq - 1, fs->rx_next_seq,
+          fs->rx_avail, 0, 0, fs->tx_next_ts, ts, 0);
+      ret = 0;
+    }
+#endif
     goto out;
   }
 
@@ -875,7 +894,11 @@ void fast_flows_retransmit(struct dataplane_context *ctx, uint32_t flow_id)
 
 out:
   fs_unlock(fs);
+#ifdef NETSTACKBENCH_FIXED
+  return ret;
+#else
   return;
+#endif
 }
 
 /* read `len` bytes from position `pos` in cirucular transmit buffer */

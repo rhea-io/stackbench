@@ -149,7 +149,8 @@ enum scenario {
   CLEAN,        /* nothing is lost, the client reads in every round */
   CLOSED,       /* its thread is away: the window closes, then opens at once */
   OVERTAKEN,    /* the same, and some ACKs arrive <arg> us after the next one */
-  LOST_OPENING, /* the same, and the ACK that opens the window is lost, once */
+  LOST_OPENING, /* it is away for 50 us << <arg>, and the ACK that opens the
+                   window is lost, once */
   LOSS_1,       /* segment <arg> is lost, counted from 0 */
   LOSS_4,       /* the last segment and three others, by chance from <arg> */
   PACED,        /* nothing is lost, READS answers at the connection's rate; the
@@ -161,7 +162,7 @@ static const char *const names[] = {
 };
 
 struct result {
-  uint32_t got, wrong, beyond, resends, resets, waited, took;
+  uint32_t got, wrong, beyond, resends, resets, waited, took, buffers;
 };
 
 struct segment {
@@ -424,6 +425,7 @@ static void run(uint32_t buf)
   uint32_t written = 0, used = 0, head = 0, n, i, start;
   unsigned k, ids[2];
   uint16_t bytes[2];
+  int polled;
 
   memset(&config, 0, sizeof(config));
   config.ip = 0x0a000001U;
@@ -495,8 +497,10 @@ static void run(uint32_t buf)
   fast_flows_packet(&dctx, (struct network_buf_handle *) mb_rx, fs, &opts,
       cur_ts);
   dctx.tx_num = dctx.arx_num = 0;
-  if (scenario == CLOSED || scenario == OVERTAKEN || scenario == LOST_OPENING) {
+  if (scenario == CLOSED || scenario == OVERTAKEN) {
     away_until = cur_ts + AWAY;
+  } else if (scenario == LOST_OPENING) {
+    away_until = cur_ts + (50U << arg);
   }
 
   start = last_new = cur_ts;
@@ -534,9 +538,12 @@ static void run(uint32_t buf)
     cc_poll(cur_ts);
     do {
       mb_tx->data_off = 0;
-      k = fast_kernel_poll(&dctx, (struct network_buf_handle *) mb_tx, cur_ts) >= 0;
+      polled = fast_kernel_poll(&dctx, (struct network_buf_handle *) mb_tx,
+          cur_ts);
+      /* 0 says that the buffer has left, and only then may it have */
+      res.buffers += (polled == 0) != (dctx.tx_num != 0);
       leave();
-    } while (k);
+    } while (polled >= 0);
     /* ACKs reach TAS in the order of their times. */
     for (i = up_h; i != up_t; i++) {
       struct ack *a = &up[i % QUEUE];
@@ -625,6 +632,11 @@ static struct result result(uint32_t buf, enum scenario s, uint32_t a)
         r.wrong);
     failures++;
   }
+  if (r.buffers != 0) {
+    fprintf(stderr, "FAIL: %s, %s (%u): %u buffers left and were free as well, "
+        "or neither\n", size, names[s], a, r.buffers);
+    failures++;
+  }
   if (r.beyond != 0) {
     fprintf(stderr, "FAIL: %s, %s (%u): TAS sent %u bytes beyond the client's "
         "window\n", size, names[s], a, r.beyond);
@@ -671,6 +683,7 @@ int main(void)
     sweep(bufs[i], CLEAN, 1);
     sweep(bufs[i], CLOSED, 1);
     sweep(bufs[i], OVERTAKEN, 40);
+    sweep(bufs[i], LOST_OPENING, 7);
     sweep(bufs[i], LOSS_1, 92);
     sweep(bufs[i], LOSS_4, 30);
     sweep(bufs[i], PACED, 1);

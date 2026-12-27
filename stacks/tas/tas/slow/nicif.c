@@ -317,7 +317,13 @@ int nicif_connection_stats(uint32_t f_id,
   p_stats->c_acks = fs->cnt_rx_acks;
   p_stats->c_ackb = fs->cnt_rx_ack_bytes;
   p_stats->c_ecnb = fs->cnt_rx_ecn_bytes;
+#ifdef NETSTACKBENCH_FIXED
+  /* also what waits for the peer to open its window */
+  p_stats->txp = fs->tx_sent != 0 ||
+      (fs->tx_avail != 0 && fs->rx_remote_avail == 0);
+#else
   p_stats->txp = fs->tx_sent != 0;
+#endif
   p_stats->rtt = fs->rtt_est;
 
   return 0;

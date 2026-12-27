@@ -199,7 +199,7 @@ target_link_libraries(tas_small_answers_test PRIVATE
 add_test(NAME tas_small_answers COMMAND tas_small_answers_test)
 
 # 128 KiB to a client whose window is 64 KiB at first: closed, opened, with
-# overtaken ACKs, with one and four lost segments;
+# overtaken ACKs, a lost ACK that opens the window, one and four lost segments;
 # and many such answers in a row at the rate TAS itself gives the connection.
 add_executable(tas_spdk_case_test
     tas_unit/spdk_case.c

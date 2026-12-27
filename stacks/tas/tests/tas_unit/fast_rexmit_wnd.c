@@ -76,11 +76,26 @@ int nicif_connection_setrate(uint32_t f_id, uint32_t rate)
   return 0;
 }
 
+static void retransmit(uint32_t f_id)
+{
+#ifdef NETSTACKBENCH_FIXED
+  static struct {
+    struct rte_mbuf mb;
+    uint8_t data[2048];
+  } probe;
+  probe.mb.buf_addr = probe.data;
+  fast_flows_retransmit(&g_ctx, f_id, (struct network_buf_handle *)&probe.mb,
+      cur_ts);
+#else
+  fast_flows_retransmit(&g_ctx, f_id);
+#endif
+}
+
 int nicif_connection_retransmit(uint32_t f_id, uint16_t flow_group)
 {
   (void)flow_group;
   cc_rexmit_triggers++;
-  fast_flows_retransmit(&g_ctx, f_id);
+  retransmit(f_id);
   return 0;
 }
 
@@ -194,7 +209,7 @@ int main(void)
   /* Case 2: Peer shrank window to 500 B while 1448 B in flight; retransmit
    * must keep rx_remote_avail=500 and transmit at most 500 B. */
   init_flow(fs, 4096, 1448, 500);
-  fast_flows_retransmit(&g_ctx, 0);
+  retransmit(0);
   CHECK(fs->rx_remote_avail == 500 && tcp_txavail(fs, NULL) == 500 &&
       qman_add_total == 500,
       "case 2 (500 B shrunk window): rx_remote_avail=%u tcp_txavail=%u qman_add=%u "
