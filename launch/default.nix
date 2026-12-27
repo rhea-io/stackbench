@@ -66,6 +66,7 @@ let
       cell = lib.optionalAttrs (data ? ${app}) { data = data.${app}; } // {
         inherit app;
         stack = backend;
+        fixed = backend != stack;
         workload = (workloads.${app}.server or { }) // workloads.${app}.shared;
         variant = if order == null then "${variant}" else "${batch}/${order}";
         # What native.render() needs of the variant beside it (stacks.PASSTHRU_ROOTS): nothing on Linux and rdma.

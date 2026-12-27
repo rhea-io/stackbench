@@ -148,6 +148,7 @@ def launch(cell, text, root=Path("/")):
     if buffers == 64 << 10 and name not in ("linux", "gvisor", "ntcp", "tas", "mtcp", "fstack", "vpp", "demikernel", "iip"):
         buffers = None
     given["buffers"], given["data"], given["root"] = buffers, cell.get("data"), root
+    given["fixed"] = cell.get("fixed", False)
     roles = split(name, given["cpus"], given["app"]["threads"], stack.housekeeping)
     cpus, nic = roles["application"], given["nic"]
     require(not stack.app_pins or app.binds or len(cpus) == 1, f"{app.name} can't bind its threads to CPUs on {name}: it "

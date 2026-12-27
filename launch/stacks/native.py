@@ -301,7 +301,7 @@ BUFFERED_PER_CONNECTION = 2
 # core (nicif.c adminq_init_core()), 2 MiB an application thread and 16.5 MiB for each core it talks to (appif.c), which
 # TAS_QUEUES_GIB hold.
 TAS_SHARED_GIB, TAS_QUEUES_GIB = 4, 1
-# A connection's receive and send buffer: its window has no scale (tas/fast/fast_flows.c flow_tx_ack()).
+# A connection's receive and send buffer where its window has no scale (tas_buffer()).
 TAS_BUFFER = 64 << 10
 # VPP's rings, in frames each way, and its buffers, one of 2 KiB a descriptor, of which a frame takes as many as its
 # MTU needs (vpp_rings()). VPP's own 1,024 descriptors (512 without an L3 cache to read, plugins/dpdk/device/init.c
@@ -490,6 +490,8 @@ class Server:
     buffers: int = None
     # The memory of a stack that takes a fixed amount (Seastar's --memory).
     memory: str = None
+    # Whether the variant is TAS's with our repairs (tas_buffer()).
+    fixed: bool = False
     # rdma's receive slots per connection, the messages a client may have on their way to it, and its places beyond the
     # load's connections: one that ended keeps its place until the server has closed it. Every place takes slots + 3
     # buffers of the one shared receive queue, of which a ConnectX-4 Lx holds 32,767 (max_srq_wr).
@@ -758,6 +760,12 @@ def mtcp_tables(connections, buffers):
         return max(MTCP_MAX_CONCURRENCY, needed), max(MTCP_MAX_NUM_BUFFERS, needed), 64 << 10
     needed *= BUFFERED_PER_CONNECTION
     return max(MTCP_MAX_CONCURRENCY, needed), needed, buffers
+
+
+def tas_buffer(buffers, fixed):
+    """The receive and send buffer of a TAS connection for a server that asks for <buffers> bytes: the original's window
+    has no scale (tas/fast/fast_flows.c flow_tx_ack()), the one with our repairs, <fixed>, has."""
+    return buffers if fixed and buffers else TAS_BUFFER
 
 
 def tas_shared_gib(connections, buffers):
@@ -1043,10 +1051,11 @@ net.inet.tcp.hpts.maxsleep=51200
                 native.env["GVISOR_RECEIVE_BUFFER"] = str(2 * server.buffers)
     elif stack == "tas":
         require(server.mtu == MTU, f"tas runs at MTU {MTU}, not {server.mtu}")
+        buffer = tas_buffer(server.buffers, server.fixed)
         native.daemon = daemon([f"{runtime}/bin/tas-dp", f"--ip-addr={server.address}/{server.prefix}",
                                 f"--fp-cores-max={workers}", "--nic-rx-descriptor=1024", "--nic-tx-descriptor=1024",
-                                "--tcp-link-bw=25", f"--shm-len={tas_shared_gib(server.connections, TAS_BUFFER) << 30}",
-                                f"--tcp-rxbuf-len={TAS_BUFFER}", f"--tcp-txbuf-len={TAS_BUFFER}",
+                                "--tcp-link-bw=25", f"--shm-len={tas_shared_gib(server.connections, buffer) << 30}",
+                                f"--tcp-rxbuf-len={buffer}", f"--tcp-txbuf-len={buffer}",
                                 "--dpdk-extra=-a", "--dpdk-extra=" + server.pci, "--dpdk-extra=--socket-mem=1024",
                                 "--dpdk-extra=-l", "--dpdk-extra=" + cpu_list(server.daemon),
                                 f"--dpdk-extra=--main-lcore={server.daemon[0]}"])

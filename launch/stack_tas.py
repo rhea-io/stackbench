@@ -6,11 +6,12 @@ tas-dp maps its shared memory, native.tas_shared_gib(), and its state of 32 MiB 
 pages. SPDK takes its own from that EAL, 445 with 16 connections. tas-dp has no signal handler and so removes none of
 its files.
 
-A connection's window has no scale, so 64 KiB each way is the most it can use, on SPDK, too, which asks for 32 MiB.
+A connection's window has no scale in the original, so 64 KiB each way is the most it can use, on SPDK, too. The fixed
+version has one and gets SPDK's 32 MiB: up to 24 connections in the same pages, 512 more for each GiB beyond.
 """
 from signal import SIGTERM
 
-from stacks.native import TAS_BUFFER, TAS_INFO, TAS_SHARED_GIB, tas_shared_gib
+from stacks.native import TAS_INFO, TAS_SHARED_GIB, tas_buffer, tas_shared_gib
 
 from parts import Stack, dpdk_host, dpdk_losses, process
 
@@ -23,8 +24,12 @@ LEFTOVERS = (TAS_INFO, "/dev/hugepages/tas_memory", "/dev/hugepages/tas_internal
 
 
 class Tas(Stack):
+    def server(self, given):
+        return dict(fixed=given["fixed"])
+
     def hugepages(self, given):
-        return {2048: (tas_shared_gib(given["connections"], TAS_BUFFER) - TAS_SHARED_GIB) * 512}
+        buffer = tas_buffer(given["buffers"], given["fixed"])
+        return {2048: (tas_shared_gib(given["connections"], buffer) - TAS_SHARED_GIB) * 512}
 
     def host(self, given, configured):
         return dpdk_host(given, LEFTOVERS) | dict(ring_losses=dpdk_losses(given))
