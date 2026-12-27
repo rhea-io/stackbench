@@ -37,6 +37,9 @@ struct mtcp_config CONFIG = {
 	.tcp_timeout	  =			TCP_TIMEOUT,
 	.tcp_timewait	  =			TCP_TIMEWAIT,
 	.num_mem_ch	  =			0,
+	.rx_descriptor	  =			128,
+	.tx_descriptor	  =			128,
+	.mtu		  =			1500,
 #if USE_CCP
 	.cc           	  =         		"reno\n",
 #endif
@@ -660,7 +663,22 @@ ParseConfiguration(char *line)
         exit(EXIT_FAILURE);
 #endif
 
-    } else {
+    } else if (strcmp(p, "rx_descriptor") == 0) {
+		CONFIG.rx_descriptor = mystrtol(q, 10);
+	} else if (strcmp(p, "tx_descriptor") == 0) {
+		CONFIG.tx_descriptor = mystrtol(q, 10);
+	} else if (strcmp(p, "mtu") == 0) {
+		CONFIG.mtu = mystrtol(q, 10);
+	} else if (strcmp(p, "eal_allow") == 0) {
+		/* the whole value: devargs hold '=' */
+		q = line + strlen(p);
+		q += strspn(q, " \t=");
+		if (strlen(q) >= sizeof(CONFIG.eal_allow)) {
+			TRACE_CONFIG("eal_allow value too long: %s\n", q);
+			return -1;
+		}
+		strcpy(CONFIG.eal_allow, q);
+	} else {
 		TRACE_CONFIG("Unknown option type: %s\n", line);
 		return -1;
 	}

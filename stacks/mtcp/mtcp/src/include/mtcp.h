@@ -217,6 +217,12 @@ struct mtcp_config
 	int tcp_timewait;
 	int tcp_timeout;
 
+	uint16_t rx_descriptor;
+	uint16_t tx_descriptor;
+	int mtu;
+	/* EAL's -a value (<pci>[,devargs]); empty: EAL probes every device */
+	char eal_allow[256];
+
 	/* adding multi-process support */
 	uint8_t multi_process;
 	uint8_t multi_process_is_master;

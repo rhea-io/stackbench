@@ -117,7 +117,7 @@ static struct rte_eth_conf port_conf = {
 #elif RTE_VERSION < RTE_VERSION_NUM(21, 11, 0, 0)
 		.max_rx_pkt_len = 	RTE_ETHER_MAX_LEN,
 #else
-		.mtu		=	RTE_ETHER_MTU,
+		/* .mtu is CONFIG.mtu, set per port in dpdk_load_module() */
 #endif
 #if RTE_VERSION > RTE_VERSION_NUM(17, 8, 0, 0)
 		.offloads	=	(
@@ -704,22 +704,68 @@ dpdk_load_module(void)
 		/* Initialise each port */
 		int i;
 		for (i = 0; i < num_devices_attached; ++i) {
+			struct rte_eth_conf local_port_conf = port_conf;
+			uint16_t rxd = CONFIG.rx_descriptor ? CONFIG.rx_descriptor : nb_rxd;
+			uint16_t txd = CONFIG.tx_descriptor ? CONFIG.tx_descriptor : nb_txd;
 		        /* get portid form the index of attached devices */
 		        portid = devices_attached[i];
 
 			/* check port capabilities */
-			rte_eth_dev_info_get(portid, &dev_info[portid]);
+			ret = rte_eth_dev_info_get(portid, &dev_info[portid]);
+			if (ret != 0)
+				rte_exit(EXIT_FAILURE,
+					 "Error during getting device (port %u) info: %s\n",
+					 (unsigned) portid, strerror(-ret));
 #if RTE_VERSION >= RTE_VERSION_NUM(18, 5, 0, 0)
-			/* re-adjust rss_hf */
-			port_conf.rx_adv_conf.rss_conf.rss_hf &= dev_info[portid].flow_type_rss_offloads;
+			/* re-adjust offloads and rss_hf to device capabilities */
+			local_port_conf.rx_adv_conf.rss_conf.rss_hf &= dev_info[portid].flow_type_rss_offloads;
+			local_port_conf.rxmode.offloads &= dev_info[portid].rx_offload_capa;
+			local_port_conf.txmode.offloads &= dev_info[portid].tx_offload_capa;
+			if (local_port_conf.rx_adv_conf.rss_conf.rss_hf == 0) {
+				local_port_conf.rxmode.mq_mode = RTE_ETH_MQ_RX_NONE;
+				local_port_conf.rx_adv_conf.rss_conf.rss_key = NULL;
+				local_port_conf.rx_adv_conf.rss_conf.rss_key_len = 0;
+			}
+#endif
+#if RTE_VERSION >= RTE_VERSION_NUM(21, 11, 0, 0)
+			/*
+			 * rxmode.mtu is the L3 MTU, not the frame length: the port's
+			 * largest frame is mtu plus the PMD's L2 overhead, which is
+			 * max_rx_pktlen - max_mtu where the PMD sets max_mtu, else
+			 * RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN = 18 (mlx5 sets none).
+			 * Refuse a frame the mbufs can't hold.
+			 */
+			{
+				uint32_t overhead, frame, room;
+
+				if (dev_info[portid].max_mtu != UINT16_MAX &&
+				    dev_info[portid].max_rx_pktlen > dev_info[portid].max_mtu)
+					overhead = dev_info[portid].max_rx_pktlen - dev_info[portid].max_mtu;
+				else
+					overhead = RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN;
+				room = rte_pktmbuf_data_room_size(pktmbuf_pool[0]) - RTE_PKTMBUF_HEADROOM;
+				if (CONFIG.mtu <= 0)
+					rte_exit(EXIT_FAILURE, "mtu %d is not a positive MTU\n", CONFIG.mtu);
+				frame = (uint32_t)CONFIG.mtu + overhead;
+				if (frame > room)
+					rte_exit(EXIT_FAILURE, "mtu %d needs %u-byte frames on port %u, "
+						 "but the mbufs hold %u bytes of frame data\n",
+						 CONFIG.mtu, frame, (unsigned) portid, room);
+				local_port_conf.rxmode.mtu = CONFIG.mtu;
+			}
 #endif
 			/* init port */
 			printf("Initializing port %u... ", (unsigned) portid);
 			fflush(stdout);
-			if (!strncmp(dev_info[portid].driver_name, "net_mlx", 7))
-				port_conf.rx_adv_conf.rss_conf.rss_key_len = 40;
+			if (local_port_conf.rx_adv_conf.rss_conf.rss_key != NULL) {
+				if (dev_info[portid].hash_key_size > 0 &&
+				    dev_info[portid].hash_key_size < local_port_conf.rx_adv_conf.rss_conf.rss_key_len)
+					local_port_conf.rx_adv_conf.rss_conf.rss_key_len = dev_info[portid].hash_key_size;
+				else if (!strncmp(dev_info[portid].driver_name, "net_mlx", 7))
+					local_port_conf.rx_adv_conf.rss_conf.rss_key_len = 40;
+			}
 			
-			ret = rte_eth_dev_configure(portid, CONFIG.num_cores, CONFIG.num_cores, &port_conf);
+			ret = rte_eth_dev_configure(portid, CONFIG.num_cores, CONFIG.num_cores, &local_port_conf);
 			if (ret < 0)
 				rte_exit(EXIT_FAILURE, "Cannot configure device: err=%d, port=%u, cores: %d\n",
 					 ret, (unsigned) portid, CONFIG.num_cores);
@@ -731,7 +777,7 @@ dpdk_load_module(void)
 #endif
 
 			for (rxlcore_id = 0; rxlcore_id < CONFIG.num_cores; rxlcore_id++) {
-				ret = rte_eth_rx_queue_setup(portid, rxlcore_id, nb_rxd,
+				ret = rte_eth_rx_queue_setup(portid, rxlcore_id, rxd,
 							     rte_eth_dev_socket_id(portid), &rx_conf,
 							     pktmbuf_pool[rxlcore_id]);
 				if (ret < 0)
@@ -743,7 +789,7 @@ dpdk_load_module(void)
 			/* init one TX queue on each port per CPU (this is redundant for this app) */
 			fflush(stdout);
 			for (rxlcore_id = 0; rxlcore_id < CONFIG.num_cores; rxlcore_id++) {
-				ret = rte_eth_tx_queue_setup(portid, rxlcore_id, nb_txd,
+				ret = rte_eth_tx_queue_setup(portid, rxlcore_id, txd,
 							     rte_eth_dev_socket_id(portid), &tx_conf);
 				if (ret < 0)
 					rte_exit(EXIT_FAILURE,

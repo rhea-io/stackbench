@@ -33,9 +33,9 @@
 #define TCP_OPT_SACK_LEN		10
 #define TCP_OPT_TIMESTAMP_LEN	10
 
-#define TCP_DEFAULT_MSS			1460
+#define TCP_DEFAULT_MSS			(CONFIG.mtu - 40)
 #define TCP_DEFAULT_WSCALE		7
-#define TCP_INITIAL_WINDOW		14600	// initial window size
+#define TCP_INITIAL_WINDOW		(10 * TCP_DEFAULT_MSS)	// initial window size
 
 #define TCP_SEQ_LT(a,b) 		((int32_t)((a)-(b)) < 0)
 #define TCP_SEQ_LEQ(a,b)		((int32_t)((a)-(b)) <= 0)
