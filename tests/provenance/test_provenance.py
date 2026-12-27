@@ -145,7 +145,9 @@ class GateTest(unittest.TestCase):
             return r["our_value"], r["stock_value"], r["differs"], bool(r["justification"])
 
         self.assertEqual(values("caladan", "TCP receive window (TCP_DEFAULT_WIN)"), ("0x2000000", "0x1FFFF", True, True))
-        self.assertEqual(values("tas", "flow state buffer length bits (rx_len/tx_len)"), ("28", "24", True, True))
+        self.assertEqual(values("tas", "NIC RX ring descriptors (--nic-rx-descriptor)"), ("1024", "256", True, True))
+        for setting in ("flow receive buffer (--tcp-rxbuf-len)", "flow transmit buffer (--tcp-txbuf-len)"):
+            self.assertEqual(values("tas", setting), ("65536", "8192", True, True), setting)
         iok = by[("caladan", IOKCORES)]
         self.assertTrue(iok["our_value"].startswith("named by iokcores CTRL:DP"))
         self.assertEqual((iok["differs"], iok["chosen_or_inherited"], iok["stock_value"]),
@@ -155,7 +157,6 @@ class GateTest(unittest.TestCase):
         # The live tests pass none of these: each is the stack's default, as the import's.
         for stack, setting, value in (("caladan", "MTU (runtime.config host_mtu)", "1500"),
                                       ("tas", "MTU (tas-dp --mtu)", "1500"),
-                                      ("tas", "flow receive buffer (--tcp-rxbuf-len)", "1024 * 1024"),
                                       ("vpp", "TCP MTU (startup.conf tcp { mtu })", "1500"),
                                       ("vpp", "buffers per NUMA node (buffers { buffers-per-numa })", "16384"),
                                       ("vpp", "VCL receive fifo (rx-fifo-size)", "1048576")):
@@ -166,8 +167,8 @@ class GateTest(unittest.TestCase):
         for name, old, new, setting in (
                 ("stacks/caladan/runtime/net/tcp.h", "0x2000000 /* 32 MiB, window scale 10 */", "0x1FFFF",
                  "caladan/TCP receive window (TCP_DEFAULT_WIN)"),
-                ("stacks/tas/include/tas_memif.h", "#define FLEXNIC_PL_FLOWST_LEN_BITS 28",
-                 "#define FLEXNIC_PL_FLOWST_LEN_BITS 24", "tas/flow state buffer length bits (rx_len/tx_len)")):
+                ("launch/stacks/native.py", "TAS_BUFFER = 64 << 10", "TAS_BUFFER = 8192",
+                 "tas/flow receive buffer (--tcp-rxbuf-len)")):
             path = self.copy.root / name
             text = path.read_text()
             self.assertEqual(text.count(old), 1)
@@ -180,17 +181,13 @@ class GateTest(unittest.TestCase):
         # another line that sets the same must fail.
         path = self.copy.root / "launch/stacks/native.py"
         text = path.read_text()
-        rx, tx = "tas/flow receive buffer (--tcp-rxbuf-len)", "tas/flow transmit buffer (--tcp-txbuf-len)"
         numa = "vpp/buffers per NUMA node (buffers { buffers-per-numa })"
         fifos = ("vpp/VCL receive fifo (rx-fifo-size)", "vpp/VCL transmit fifo (tx-fifo-size)")
         for old, new, settings in (
-                ('*([] if server.buffers is None else [f"--tcp-rxbuf-len=', '*([f"--tcp-rxbuf-len=', (rx, tx)),
-                ('f"--tcp-txbuf-len={server.buffers}"]),', 'f"--tcp-txbuf-len=33554432"]),', (tx,)),
                 ("        if server.buffers is not None:\n            rings =", "        if server.mtu:\n            rings =",
                  (numa, *fifos)),
                 ('            fifos = (f"  rx-fifo-size', '        if workers:\n            fifos = (f"  rx-fifo-size', fifos),
-                ("def server_status(native):", 'EXTRA = "--tcp-rxbuf-len=1 --tcp-txbuf-len=1 buffers-per-numa 1"\n\n\n'
-                                               "def server_status(native):", (rx, tx, numa)),
+                ("def server_status(native):", 'EXTRA = "buffers-per-numa 1"\n\n\ndef server_status(native):', (numa,)),
                 ("def server_status(native):", 'EXTRA = "rx-fifo-size 1 tx-fifo-size 1"\n\n\ndef server_status(native):', fifos)):
             self.assertEqual(text.count(old), 1, old)
             path.write_text(text.replace(old, new))

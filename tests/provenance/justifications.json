@@ -1554,20 +1554,114 @@
   }
  },
  "tas": {
-  "flow state buffer length bits (rx_len/tx_len)": {
+  "NIC RX ring descriptors (--nic-rx-descriptor)": {
    "modes": [
     "native",
     "render"
    ],
-   "text": "User ruling (buf32): 32 MiB buffers. The flow state kept rx_len and tx_len in 24 bits, so a 32 MiB (2^25) buffer was stored as 0 and the fast path's position and wrap arithmetic ran outside the buffer (e87b8185). 28 bits hold any length below 2^28; the window scales beside them take 4 bits, which hold RFC 7323's maximum of 14, and the flow state stays 128 bytes.",
+   "text": "Set for equal resources: 1,024 descriptors each way via TAS's own --nic-rx-descriptor option, instead of the authors' hardcoded 256 (whose default is unchanged when the option is omitted).",
    "cites": [
     {
-     "file": "stacks/tas/include/tas_memif.h",
-     "regex": "^/\\*\\* Width of flow state rx_len/tx_len: buffers must be shorter than 2\\^28 \\*/$"
+     "file": "launch/stacks/native.py",
+     "regex": "\"--nic-rx-descriptor=1024\""
     },
     {
-     "file": "stacks/tas/include/tas_memif.h",
-     "regex": "^STATIC_ASSERT\\(sizeof\\(struct flextcp_pl_flowst\\) == 128, flowst_size\\);$"
+     "file": "stacks/tas/tas/config.c",
+     "regex": "^  c->nix_rx_descriptor = 256;$"
+    }
+   ]
+  },
+  "NIC TX ring descriptors (--nic-tx-descriptor)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Set for equal resources: 1,024 descriptors each way via TAS's own --nic-tx-descriptor option, instead of the authors' hardcoded 128 (whose default is unchanged when the option is omitted).",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "\"--nic-tx-descriptor=1024\""
+    },
+    {
+     "file": "stacks/tas/tas/config.c",
+     "regex": "^  c->nix_tx_descriptor = 128;$"
+    }
+   ]
+  },
+  "per-thread packet mbuf pool (PERTHREAD_MBUFS)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Scales the per-thread DPDK mbuf pool to twice the sum of the configured RX and TX ring descriptors so raising both rings to 1,024 does not exhaust the authors' fixed 2,048-mbuf pool.",
+   "cites": [
+    {
+     "file": "stacks/tas/tas/fast/network.c",
+     "regex": "^#define PERTHREAD_MBUFS \\(2 \\* \\(config\\.nix_rx_descriptor \\+ config\\.nix_tx_descriptor\\)\\)$"
+    }
+   ]
+  },
+  "link bandwidth (--tcp-link-bw)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Set via TAS's own --tcp-link-bw option to the testbed's 25 Gb/s link rate instead of the authors' 10 Gb/s default.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "\"--tcp-link-bw=25\""
+    },
+    {
+     "file": "stacks/tas/tas/config.c",
+     "regex": "^  c->tcp_link_bw = 10;$"
+    }
+   ]
+  },
+  "shared memory size (--shm-len)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Sized via TAS's own --shm-len option to hold the per-core and per-application queues plus all connections' receive and transmit buffers (4 GiB, more by tas_shared_gib() beyond 12,288 connections).",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "^def tas_shared_gib\\(connections, buffers\\):$"
+    }
+   ]
+  },
+  "flow receive buffer (--tcp-rxbuf-len)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "64 KiB each way, one value for all stacks, set by the launcher (owner's decision 2026-12-27). SPDK gets the same here: the window has no scale, so a connection can't use more, and the authors' 8 KiB are less than the 33,344 bytes SPDK's transport asks for.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "--tcp-rxbuf-len=\\{TAS_BUFFER\\}"
+    },
+    {
+     "file": "stacks/tas/tas/fast/fast_flows.c",
+     "regex": "p->tcp\\.wnd = t_beui16\\(MIN\\(0xFFFF, rxwnd\\)\\);\\n  p->tcp\\.urgp"
+    }
+   ]
+  },
+  "flow transmit buffer (--tcp-txbuf-len)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "64 KiB each way, one value for all stacks, set by the launcher (owner's decision 2026-12-27). SPDK gets the same here: the window has no scale, so a connection can't use more, and the authors' 8 KiB are less than the 33,344 bytes SPDK's transport asks for.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "--tcp-txbuf-len=\\{TAS_BUFFER\\}"
+    },
+    {
+     "file": "stacks/tas/tas/fast/fast_flows.c",
+     "regex": "p->tcp\\.wnd = t_beui16\\(MIN\\(0xFFFF, rxwnd\\)\\);\\n  p->tcp\\.urgp"
     }
    ]
   }

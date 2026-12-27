@@ -1,6 +1,13 @@
 {
  "stack": "tas",
- "note": "Passing proves nothing about the authors' values yet: \"stock\" is our first commit, in which 44 of the authors' 127 files were already changed. A clean import will replace it.",
+ "pins": [
+  {
+   "upstream": "tas-d3926baf6ad65211dc724206a8420715eb5ab645",
+   "file": "stacks/tas/upstream.json",
+   "regex": "\"rev\": \"([0-9a-f]{40})\"",
+   "value": "d3926baf6ad65211dc724206a8420715eb5ab645"
+  }
+ ],
  "vendored": [
   "stacks/tas/"
  ],
@@ -10,40 +17,48 @@
    "category": "S",
    "our": {
     "file": "launch/stacks/native.py",
-    "absent": "^(?!.*\\(\\[\\] if server\\.mtu == MTU else \\[f\"--mtu=\\{server\\.mtu\\}\"\\]\\)).*--mtu=",
+    "absent": "--mtu=",
     "default": {
-     "file": "stacks/tas/tas/config.c",
-     "regex": "^  c->mtu = (\\d+);$"
+     "file": "stacks/tas/tas/fast/fast_flows.c",
+     "regex": "^#define TCP_MSS (\\d+)$",
+     "map": {
+      "1448": "1500"
+     }
     }
    },
    "stock": {
-    "excerpt": "tas-import-9a920dc535166fc06d5c75a265409d7ae9a02755/tas/config.c",
-    "regex": "^  c->mtu = (\\d+);$"
+    "excerpt": "tas-d3926baf6ad65211dc724206a8420715eb5ab645/tas/fast/fast_flows.c",
+    "regex": "^#define TCP_MSS (\\d+)$",
+    "map": {
+     "1448": "1500"
+    }
    },
    "observation": "no runtime observation",
    "render": {
     "role": "server",
     "key": "--mtu",
     "default": {
-     "file": "stacks/tas/tas/config.c",
-     "regex": "^  c->mtu = (\\d+);$"
+     "file": "stacks/tas/tas/fast/fast_flows.c",
+     "regex": "^#define TCP_MSS (\\d+)$",
+     "map": {
+      "1448": "1500"
+     }
     }
    }
   },
   {
    "setting": "flow receive buffer (--tcp-rxbuf-len)",
    "category": "S",
-   "category_note": "the live tests' value; a launched server that names its buffers (native.Server.buffers, SPDK's) gets 32 MiB",
+   "category_note": "the live tests' and every application's; SPDK's 32 MiB don't reach this version, whose window has no scale",
    "our": {
     "file": "launch/stacks/native.py",
-    "absent": "^(?!.*\\(\\[\\] if server\\.buffers is None else \\[f\"--tcp-rxbuf-len=\\{server\\.buffers\\}\",$).*--tcp-rxbuf-len",
-    "default": {
-     "file": "stacks/tas/tas/config.c",
-     "regex": "^  c->tcp_rxbuf_len = (.+);$"
+    "regex": "^TAS_BUFFER = (.+)$",
+    "map": {
+     "64 << 10": "65536"
     }
    },
    "stock": {
-    "excerpt": "tas-import-9a920dc535166fc06d5c75a265409d7ae9a02755/tas/config.c",
+    "excerpt": "tas-d3926baf6ad65211dc724206a8420715eb5ab645/tas/config.c",
     "regex": "^  c->tcp_rxbuf_len = (.+);$"
    },
    "observation": "no runtime observation"
@@ -51,32 +66,181 @@
   {
    "setting": "flow transmit buffer (--tcp-txbuf-len)",
    "category": "S",
-   "category_note": "the live tests' value; a launched server that names its buffers (native.Server.buffers, SPDK's) gets 32 MiB",
+   "category_note": "the live tests' and every application's; SPDK's 32 MiB don't reach this version, whose window has no scale",
    "our": {
     "file": "launch/stacks/native.py",
-    "absent": "^(?! *f\"--tcp-txbuf-len=\\{server\\.buffers\\}\"\\]\\),$).*--tcp-txbuf-len|^(?!.*\\(\\[\\] if server\\.buffers is None else \\[f\"--tcp-rxbuf-len=\\{server\\.buffers\\}\",$).*\\n *f\"--tcp-txbuf-len",
-    "default": {
-     "file": "stacks/tas/tas/config.c",
-     "regex": "^  c->tcp_txbuf_len = (.+);$"
+    "regex": "^TAS_BUFFER = (.+)$",
+    "map": {
+     "64 << 10": "65536"
     }
    },
    "stock": {
-    "excerpt": "tas-import-9a920dc535166fc06d5c75a265409d7ae9a02755/tas/config.c",
+    "excerpt": "tas-d3926baf6ad65211dc724206a8420715eb5ab645/tas/config.c",
     "regex": "^  c->tcp_txbuf_len = (.+);$"
    },
    "observation": "no runtime observation"
   },
   {
-   "setting": "flow state buffer length bits (rx_len/tx_len)",
-   "category": "arguable",
-   "category_note": "a storage width: bounds the flow buffer lengths, no wire effect below it",
+   "setting": "NIC RX ring descriptors (--nic-rx-descriptor)",
+   "category": "H",
    "our": {
-    "file": "stacks/tas/include/tas_memif.h",
-    "regex": "^#define FLEXNIC_PL_FLOWST_LEN_BITS (\\d+)$"
+    "file": "launch/stacks/native.py",
+    "regex": "\"--nic-rx-descriptor=(\\d+)\""
    },
    "stock": {
-    "excerpt": "tas-import-9a920dc535166fc06d5c75a265409d7ae9a02755/include/tas_memif.h",
-    "regex": "^  uint32_t rx_len: (\\d+);$"
+    "excerpt": "tas-d3926baf6ad65211dc724206a8420715eb5ab645/tas/fast/network.c",
+    "regex": "^#define RX_DESCRIPTORS (\\d+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "NIC TX ring descriptors (--nic-tx-descriptor)",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "\"--nic-tx-descriptor=(\\d+)\""
+   },
+   "stock": {
+    "excerpt": "tas-d3926baf6ad65211dc724206a8420715eb5ab645/tas/fast/network.c",
+    "regex": "^#define TX_DESCRIPTORS (\\d+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "per-thread packet mbuf pool (PERTHREAD_MBUFS)",
+   "category": "H",
+   "our": {
+    "file": "stacks/tas/tas/fast/network.c",
+    "regex": "^#define PERTHREAD_MBUFS (.+)$"
+   },
+   "stock": {
+    "excerpt": "tas-d3926baf6ad65211dc724206a8420715eb5ab645/tas/fast/network.c",
+    "regex": "^#define PERTHREAD_MBUFS (.+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "link bandwidth (--tcp-link-bw)",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "\"--tcp-link-bw=(\\d+)\""
+   },
+   "stock": {
+    "excerpt": "tas-d3926baf6ad65211dc724206a8420715eb5ab645/tas/config.c",
+    "regex": "^  c->tcp_link_bw = (\\d+);$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "shared memory size (--shm-len)",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "^TAS_SHARED_GIB, TAS_QUEUES_GIB = (\\d+), \\d+$",
+    "map": {
+     "4": "4 GiB"
+    }
+   },
+   "stock": {
+    "excerpt": "tas-d3926baf6ad65211dc724206a8420715eb5ab645/tas/config.c",
+    "regex": "^  c->shm_len = (.+);$",
+    "map": {
+     "1024 * 1024 * 1024": "1 GiB"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "hugepage mount (FLEXNIC_HUGE_PREFIX)",
+   "category": "H",
+   "our": {
+    "file": "stacks/tas/include/tas_memif.h",
+    "regex": "^#define FLEXNIC_HUGE_PREFIX \"([^\"]+)\"$"
+   },
+   "stock": {
+    "excerpt": "tas-d3926baf6ad65211dc724206a8420715eb5ab645/include/tas_memif.h",
+    "regex": "^#define FLEXNIC_HUGE_PREFIX \"([^\"]+)\"$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "packet buffer size (BUFFER_SIZE)",
+   "category": "H",
+   "our": {
+    "file": "stacks/tas/tas/fast/internal.h",
+    "regex": "^#define BUFFER_SIZE (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "tas-d3926baf6ad65211dc724206a8420715eb5ab645/tas/fast/internal.h",
+    "regex": "^#define BUFFER_SIZE (\\d+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "congestion control (--cc)",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "absent": "--cc=",
+    "default": {
+     "file": "stacks/tas/tas/config.c",
+     "regex": "^  c->cc_algorithm = (\\w+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "tas-d3926baf6ad65211dc724206a8420715eb5ab645/tas/config.c",
+    "regex": "^  c->cc_algorithm = (\\w+);$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "fast-path interrupts (--fp-no-ints)",
+   "category": "arguable",
+   "category_note": "CPU sleep vs busy-poll under light load; under load the fast path never sleeps",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "absent": "--fp-no-ints",
+    "default": {
+     "file": "stacks/tas/tas/config.c",
+     "regex": "^  c->fp_interrupts = (\\d+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "tas-d3926baf6ad65211dc724206a8420715eb5ab645/tas/config.c",
+    "regex": "^  c->fp_interrupts = (\\d+);$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "fast-path autoscaling (--fp-no-autoscale)",
+   "category": "arguable",
+   "category_note": "controls fast-path core scaling; disabling it triggers an out-of-bounds read and hides useful CPU accounting",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "absent": "--fp-no-autoscale",
+    "default": {
+     "file": "stacks/tas/tas/config.c",
+     "regex": "^  c->fp_autoscale = (\\d+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "tas-d3926baf6ad65211dc724206a8420715eb5ab645/tas/config.c",
+    "regex": "^  c->fp_autoscale = (\\d+);$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "flow state buffer lengths (rx_len/tx_len)",
+   "category": "arguable",
+   "category_note": "storage width of flow receive/transmit buffer lengths in struct flextcp_pl_flowst",
+   "our": {
+    "file": "stacks/tas/include/tas_memif.h",
+    "regex": "^  (uint32_t) rx_len;$[\\s\\S]*^  uint32_t tx_len;$"
+   },
+   "stock": {
+    "excerpt": "tas-d3926baf6ad65211dc724206a8420715eb5ab645/include/tas_memif.h",
+    "regex": "^  (uint32_t) rx_len;$[\\s\\S]*^  uint32_t tx_len;$"
    },
    "observation": "no runtime observation"
   }
