@@ -169,8 +169,8 @@ int mux_close(int sockfd) {
 }
 
 int mux_shutdown(int sockfd, int how) {
-    /* IX has a native write half-close only (its FIN follows all accepted
-     * data); never substitute a full close for the other directions. */
+    /* The authors' IX has no half-close: ix_shutdown() fails with EOPNOTSUPP.
+     * Never substitute a full close, for any direction. */
     if (how == SHUT_RD || how == SHUT_RDWR) { errno = EOPNOTSUPP; return -1; }
     if (how != SHUT_WR) { errno = EINVAL; return -1; }
     LIKWID_SWITCH_TO_STACK_REGION;
