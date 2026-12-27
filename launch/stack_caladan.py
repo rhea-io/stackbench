@@ -10,6 +10,7 @@ without either (tests.caladanModules, the live tests' guests).
 """
 import os
 from pathlib import Path
+import re
 import shutil
 from signal import SIGINT
 import subprocess
@@ -33,6 +34,8 @@ NO_COUNTER = ["/bin/sh", "-c", "echo 'DirectPath exposes no loss counter for its
 # (iokernel/dpdk.c).
 LEFTOVERS = (KSCHED_DEVICE, "/run/iokernel.sock", "/dev/hugepages/rtemap_*", "/dev/hugepages1G/rtemap_*",
              "/var/run/dpdk/rte")
+# /proc/meminfo's line for the host's default hugepage size.
+HUGEPAGESIZE = re.compile(r"^Hugepagesize:\s*(\d+)\s*kB\s*$", re.M)
 
 
 class Caladan(Stack):
@@ -40,12 +43,20 @@ class Caladan(Stack):
     # The host the launcher runs on; tests use another.
     root = Path("/")
 
+    def default_hugepages(self):
+        """The runtime's memfd_create() takes hugepages of the host's default size and sizes them as 2 MiB."""
+        path = self.root / "proc/meminfo"
+        found = HUGEPAGESIZE.search(path.read_text()) if path.is_file() else None
+        require(found and found[1] == "2048", f"caladan needs a default hugepage size of 2048 kB; {path} reports "
+                f"{f'{found[1]} kB' if found else 'no Hugepagesize'}")
+
     def server(self, given):
         datapath = given["stack"]["datapath"]
         require(datapath in IN_FORCE, f"stack: datapath is {datapath!r}, not one of {', '.join(IN_FORCE)}")
         driver = given["nic"]["driver"]
         require(datapath != "directpath" or NICS[driver]["dpdk"] == "bifurcated",
                 f"DirectPath drives mlx5 queues, not a NIC of {driver}: only datapath iokernel does")
+        self.default_hugepages()
         return dict(directpath=datapath == "directpath")
 
     def host(self, given, configured):
