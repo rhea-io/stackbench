@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * This file is open source software, licensed to you under the terms
  * of the Apache License, Version 2.0 (the "License").  See the NOTICE file
  * distributed with this work for additional information regarding copyright
@@ -66,7 +66,7 @@ public:
 
 template <typename Protocol>
 native_server_socket_impl<Protocol>::native_server_socket_impl(Protocol& proto, uint16_t port, listen_options opt)
-    : _listener(proto.listen(port)) {
+    : _listener(proto.listen(port, opt.listen_backlog)) {
 }
 
 template <typename Protocol>
