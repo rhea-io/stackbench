@@ -7,6 +7,7 @@ let
     , profiling ? false
     , sanitizer ? ""
     , latency_trace ? false
+    , fixed ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
         "iip: build_type must be Debug, Release or RelWithDebInfo";
@@ -31,6 +32,7 @@ let
         backendSource = pkgs.lib.cleanSource ./.;
         cflags = (if build_type == "Debug" then "-O0 -g"
         else if build_type == "Release" then "-O3" else "-O2 -g")
+        + pkgs.lib.optionalString fixed " -DNETSTACKBENCH_FIXED"
         + pkgs.lib.optionalString profiling " -g -fno-omit-frame-pointer -fno-optimize-sibling-calls";
       in
       stdenv.mkDerivation {
