@@ -9,7 +9,8 @@ In place of the plugin's server() and launch/stacks' configuration, daemon and s
   3. starts its processes in order, each with its environment on its CPUs and ready within READY_SECONDS, the last
      one the case's server, which the plugin's client phase then runs against;
   4. stops them in reverse order, each with its signal: exit status 0 or death by that signal within STOP_SECONDS;
-     where the output's "retransmits" says how, the stack's retransmitted segments are counted before and once ready;
+     where the output's "retransmits" says how, the stack's retransmitted segments are counted before and once ready,
+     and where its "anon_huge_pages" does, the application's memory in huge pages once, before the stop;
   5. checks that no file is left outside "dir" but the output's "leftovers".
 The guest is discarded after the case, so the changes of 2 stay. case.json's "launcher" is the record of all of it:
 input, output, each process's times and exit status, and what the case skipped (SKIPPED).
@@ -40,7 +41,7 @@ MANAGER_SECONDS, KILL_SECONDS, COUNT_SECONDS = 20, 10, 10
 POLL = 0.2
 # The output's fields and a process's, with their types; the output needs REQUIRED, a process every one.
 OUTPUT = dict(nic=str, processes=list, modules=list, files=dict, offloads=list, dummy=str, leftovers=list,
-              retransmits=list, ring_losses=list, settings=dict)
+              retransmits=list, ring_losses=list, anon_huge_pages=list, settings=dict)
 REQUIRED = ("nic", "processes")
 PROCESS = dict(name=str, argv=list, env=dict, cpus=list, ready=dict, stop=str)
 READY = dict(evalsync=bool, log=str, exec=list, exit=int)
@@ -78,12 +79,12 @@ def check(output, cpus):
         require(type(entry) is list and entry, f"the launcher's module {json.dumps(entry)} is not a list of a name "
                 "and its parameters")
         strings(entry, "a module and its parameters")
-    for key in ("offloads", "leftovers", "retransmits", "ring_losses"):
+    for key in ("offloads", "leftovers", "retransmits", "ring_losses", "anon_huge_pages"):
         strings(output.get(key, []), key)
     require(all(pattern.startswith("/") for pattern in output.get("leftovers", [])),
             f"the leftovers {output.get('leftovers')} are not all absolute")
-    require(output.get("retransmits", True), "the launcher's retransmits is an empty command")
-    require(output.get("ring_losses", True), "the launcher's ring_losses is an empty command")
+    for key in ("retransmits", "ring_losses", "anon_huge_pages"):
+        require(output.get(key, True), f"the launcher's {key} is an empty command")
     for process in output["processes"]:
         name = process.get("name") if type(process) is dict else None
         what = f"process {name!r}"
@@ -116,7 +117,8 @@ class Launched:
         self.managers = []
         self.output, self.before = None, None
         self.record = runner.record["launcher"] = dict(input=None, output=None, seconds=None, host={}, processes=[],
-                                                       retransmits=[], evalsync=[], problems=[], skipped=list(SKIPPED))
+                                                       retransmits=[], anon_huge_pages=[], evalsync=[], problems=[],
+                                                       skipped=list(SKIPPED))
 
     # -- the program ---------------------------------------------------------
 
@@ -277,15 +279,15 @@ class Launched:
     def tail(log):
         return Path(log).read_text(errors="replace")[-4000:]
 
-    def count_retransmits(self):
-        """Records the segments the stack has retransmitted so far, where the output has a command that prints them."""
-        argv = self.output.get("retransmits")
+    def count(self, key, *arguments):
+        """Records what the output's command <key> prints with <arguments>, a count, where the output has it."""
+        argv = self.output.get(key)
         if argv is None:
             return
-        code, text = self.system.run(argv, "retransmits", COUNT_SECONDS, env=interface.base_environment())
+        code, text = self.system.run([*argv, *arguments], key, COUNT_SECONDS, env=interface.base_environment())
         require(code == 0 and re.fullmatch(r"\d+", text.strip()),
-                f"the launcher's retransmits printed no count (exit status {code}): {text[-1000:]!r}")
-        self.record["retransmits"].append(int(text))
+                f"the launcher's {key} printed no count (exit status {code}): {text[-1000:]!r}")
+        self.record[key].append(int(text))
 
     def start(self):
         """Every process that does not run (all of them, or the application a plugin stopped to start it again), in
@@ -314,15 +316,18 @@ class Launched:
                         f"{READY_SECONDS} s: {self.tail(log)}")
                 self.runner.sleep(POLL)
             record["ready_seconds"] = round(time.monotonic() - begun, 3)
-        self.count_retransmits()
+        self.count("retransmits")
         self.runner.plugin.launched(self.runner.ctx, self.output["processes"][-1])
         return proc
 
     def stop(self, _=None):
         """Every process stopped, the last started first, and no file left behind; returns the problems."""
         problems = self.record["problems"]
+        application = self.started.get(self.output["processes"][-1]["name"])
         try:
-            self.count_retransmits()
+            self.count("retransmits")
+            if application and application[1].poll() is None:
+                self.count("anon_huge_pages", str(application[1].pid))
         except Failure as error:
             problems.append(str(error))
         for name, (process, proc, log) in reversed(self.started.items()):

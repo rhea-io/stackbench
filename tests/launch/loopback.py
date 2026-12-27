@@ -169,24 +169,31 @@ def launched(program, app, cpus, directory, rdma, **changes):
                  connections=CONNECTIONS, mtu=1500, cpus=cpus,
                  nic=dict(interface="lo", pci="0000:03:00.1", driver="mlx5_core"), app=dict(threads=len(cpus)),
                  stack={}) | (RDMA if rdma else {}) | changes
-    found = subprocess.run([program], input=json.dumps(given), text=True, capture_output=True, check=True)
+    with tempfile.TemporaryDirectory() as host:
+        # Nix's build sandbox has no /sys, where Masstree's launcher reads the host's transparent huge pages
+        thp = Path(host) / "sys/kernel/mm/transparent_hugepage"
+        thp.mkdir(parents=True)
+        for name in ("enabled", "defrag"):
+            (thp / name).write_text("always [madvise] never\n")
+        found = subprocess.run([program, *([] if Path("/sys/kernel").is_dir() else [host])], input=json.dumps(given),
+                               text=True, capture_output=True, check=True)
     assert not found.stderr, found.stderr
     output = json.loads(found.stdout)
     print(json.dumps(given), found.stdout, sep="\n")
     # the VM has loaded its own modules, and only root can write the kernel's buffer limits ("files")
-    expected = {"nic", "processes", "settings"}
+    expected = {"nic", "processes", "settings"} | ({"anon_huge_pages"} if app == "masstree" else set())
     others = {"modules"} if rdma else {"ring_losses", "files"}
     assert output["nic"] == "kernel" and set(output) - others == expected, output
     (process,) = output["processes"]
     assert process["ready"] == {"evalsync": True}, process
-    return process
+    return process, output.get("anon_huge_pages")
 
 
 def refused(program, app, cpus):
     """A cell on rdma that its device can't hold: the process ends with status 1 before it is ready, and its log says
     why."""
     with tempfile.TemporaryDirectory() as scratch:
-        process = launched(program, app, cpus, Path(scratch) / "cell", True, stack=TOO_LARGE)
+        process, _ = launched(program, app, cpus, Path(scratch) / "cell", True, stack=TOO_LARGE)
         experiment = f"stackbench-launch-{os.getpid()}-refused"
         manager = ExperimentManager(experiment, 1)
         try:
@@ -207,7 +214,7 @@ def serve(program, app, cpus, peer=None):
     port, _, gate, said = APPS[app]
     with tempfile.TemporaryDirectory() as scratch:
         directory = Path(scratch) / "cell"
-        process = launched(program, app, cpus, directory, bool(peer))
+        process, huge_pages = launched(program, app, cpus, directory, bool(peer))
         written = {path: path.read_bytes() for path in directory.rglob("*") if path.is_file()}
         experiment = f"stackbench-launch-{os.getpid()}-{len(cpus)}"
         manager = ExperimentManager(experiment, 1)
@@ -229,6 +236,8 @@ def serve(program, app, cpus, peer=None):
             print(f"{app}'s threads: {threads(server.pid)}")
             background = {name for name in threads(server.pid) if name.startswith("mc-")} - {"mc-worker", "mc-log"}
             assert not background, f"memcached runs background threads: {background}"
+            if huge_pages:
+                print("in huge pages, kB:", int(subprocess.check_output([*huge_pages, str(server.pid)])))
             server.send_signal(signal.Signals[process["stop"]])
             status = server.wait(STOP_SECONDS)
             assert status == 0, f"exit status {status} on {process['stop']}: {log.read_text()}"

@@ -190,6 +190,7 @@ class LaunchedCaseTest(CaseTestBase):
                 ("the application, is a one-shot step", dict(processes=[process(ready=dict(exit=0))])),
                 ("starts no process", dict(processes=[])),
                 ("retransmits is an empty command", dict(retransmits=[])),
+                ("anon_huge_pages is an empty command", dict(anon_huge_pages=[])),
                 ("wants the NIC 'vfio-pci'; the guest's VF on linux is 'kernel'", dict(nic="vfio-pci")),
                 ("the launcher's file /etc/hosts is no kernel setting", dict(files={"/etc/hosts": "x"})),
                 (r"the launcher's offloads \['ufo'\] are none of", dict(offloads=["ufo"]))):
@@ -230,6 +231,12 @@ class LaunchedCaseTest(CaseTestBase):
         record = self.launch(retransmits=[sys.executable, "-c", code])
         self.assertTrue(record["passed"], record)
         self.assertEqual(record["launcher"]["retransmits"], [3, 7])
+
+    def test_the_applications_huge_pages_are_read_once_by_its_pid(self):
+        code = "import os, sys; os.kill(int(sys.argv[1]), 0); print(sys.argv[1])"
+        record = self.launch(anon_huge_pages=[sys.executable, "-c", code])
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(record["launcher"]["anon_huge_pages"], [record["launcher"]["processes"][-1]["pid"]])
 
     def test_retransmits_that_are_no_count(self):
         for code in ("print('none')", "print(1); raise SystemExit(1)", "pass"):

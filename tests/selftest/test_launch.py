@@ -2,8 +2,10 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -43,6 +45,7 @@ class Host(unittest.TestCase):
         self.root = self.tmp / "root"
         self.pages(4700, 16)
         self.mounts("hugetlbfs /dev/hugepages hugetlbfs rw,relatime,pagesize=2M 0 0")
+        self.transparent()
         self.libs, self.dpdk = "/libs", "/dpdk"
 
     def pages(self, small, large):
@@ -50,6 +53,12 @@ class Host(unittest.TestCase):
             path = self.root / f"sys/kernel/mm/hugepages/hugepages-{size}kB/free_hugepages"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f"{free}\n")
+
+    def transparent(self, enabled="always [madvise] never"):
+        for name, text in (("enabled", enabled), ("defrag", "always defer [defer+madvise] madvise never")):
+            path = self.root / "sys/kernel/mm/transparent_hugepage" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{text}\n")
 
     def mounts(self, *lines):
         path = self.root / "proc/mounts"
@@ -64,8 +73,9 @@ class Host(unittest.TestCase):
     def launch(self, on="linux", **changes):
         output = self.output(on, **changes)
         self.assertEqual(set(output.pop("settings")), {"app", "stack"})
-        if on != "rdma":
-            argv = output.pop("ring_losses")
+        for key in (["ring_losses"] if on != "rdma" else []) + (
+                ["anon_huge_pages"] if self.cell["app"] == "masstree" else []):
+            argv = output.pop(key)
             self.assertTrue(type(argv) is list and argv and all(type(word) is str for word in argv))
         return output
 
@@ -201,7 +211,44 @@ class LaunchTest(Host):
         self.assertEqual(found["settings"], dict(stack={}, app=dict(
             threads=dict(value=2, source="passed"), buffers=dict(value=65536, source="passed"),
             logging=dict(value=False, source="passed"),
-            port=dict(value=7000, source="passed"), connections=dict(value=32, source="passed"))))
+            port=dict(value=7000, source="passed"), connections=dict(value=32, source="passed"),
+            transparent_hugepage_enabled=dict(value="madvise", source="read"),
+            transparent_hugepage_defrag=dict(value="defer+madvise", source="read"))))
+
+    def test_masstree_needs_transparent_huge_pages(self):
+        for on in ("linux", "gvisor", "ntcp"):
+            self.transparent("always madvise [never]")
+            self.refused("mtd needs huge pages; .*/transparent_hugepage/enabled says never", on, cpus=[1, 2])
+            self.transparent("[always] madvise never")
+            self.assertEqual(self.output(on, cpus=[1, 2])["settings"]["app"]["transparent_hugepage_enabled"],
+                             dict(value="always", source="read"))
+        (self.root / "sys/kernel/mm/transparent_hugepage/enabled").unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.output()
+
+    def test_anon_huge_pages(self):
+        argv = self.output()["anon_huge_pages"]
+
+        def read(*pid):
+            run = subprocess.run([*argv, *pid], cwd="/", env={}, capture_output=True, text=True, timeout=10)
+            return run.returncode, run.stdout, run.stderr
+
+        # a process whose program is called mtd, with 8 MiB it asked huge pages for, says what the kernel says of it
+        program, code = self.tmp / "mtd", ("import mmap; m = mmap.mmap(-1, 8 << 20); m.madvise(mmap.MADV_HUGEPAGE); "
+                                           "m.write(b'x' * (8 << 20)); print(flush=True); input()")
+        shutil.copy(os.path.realpath(sys.executable), program)
+        with subprocess.Popen([sys.executable, "-c", code], executable=program, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as server:
+            server.stdout.readline()
+            kernel = Path(f"/proc/{server.pid}/smaps_rollup").read_text().split("AnonHugePages:")[1].split()[0]
+            self.assertEqual(read(str(server.pid)), (0, f"{kernel}\n", ""))
+            server.communicate(b"\n")
+        # another process, as a wrapper around the server would be; one that has ended; none
+        for pid, message in (([str(os.getpid())], f"process {os.getpid()} is .*, not mtd"),
+                             ([str(server.pid)], "No such file or directory"), ([], "missing 1 required positional")):
+            status, out, error = read(*pid)
+            self.assertEqual((status, out), (1, ""))
+            self.assertRegex(error, f"^anon_huge_pages: .*{message}")
 
     def test_workload_keywords(self):
         for workload, error in ((dict(port=2117, connections=256), "missing.*logging"),
@@ -214,7 +261,7 @@ class LaunchTest(Host):
             out, err = io.StringIO(), io.StringIO()
             with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(self.given(**changes)))), \
                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                self.assertEqual(launch.main(CELL), status)
+                self.assertEqual(launch.main(CELL, self.root), status)
             if status:
                 self.assertEqual((out.getvalue(), err.getvalue()), (
                     "", "stackbench-launch masstree.linux: linux needs 1 CPUs (1 for the application's threads); cpus "
