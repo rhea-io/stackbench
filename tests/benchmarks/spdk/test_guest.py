@@ -934,7 +934,7 @@ class WindowsTest(unittest.TestCase):
             self.assertEqual((effective["receive_buffer"], effective["requested"], problems), (32 << 20, [32 << 20], []))
             # one that keeps its own size whatever is asked for
             effective, problems = judge("caladan")
-            self.assertEqual((effective["receive_buffer"], effective["requested"], problems), (32 << 20, [32 << 20], []))
+            self.assertEqual((effective["receive_buffer"], effective["requested"], problems), (0x1FFFF, [32 << 20], []))
             # F-Stack takes 32 MiB under its launcher's maxsockbuf: refusing it is a problem there
             extras = "--socket-mux-extras", f"--conf={path}/fstack.ini --proc-id=0 --proc-type=primary"
             effective, problems = judge("fstack", *extras)
@@ -995,7 +995,7 @@ class WindowsTest(unittest.TestCase):
         self.assertEqual((record["qpairs"], record["receive_buffer_warnings"], record["sizes_are"]),
                          (0, 2, guest_module.SIZES_FIXED))
         self.assertEqual(record["effective"], dict(
-            by=guest_module.FIXED_RECEIVE_BUFFERS["caladan"]["by"], receive_buffer=32 << 20, refused_with="ENOPROTOOPT",
+            by=guest_module.FIXED_RECEIVE_BUFFERS["caladan"]["by"], receive_buffer=0x1FFFF, refused_with="ENOPROTOOPT",
             transport_requested=[33344], requested=[2 << 20], covers_request=True))
         # the transport's size counts, not utcp's 2 MiB: a buffer of exactly that size covers it, whatever utcp
         # asked for, and one a byte below fails and says so
@@ -1084,7 +1084,7 @@ class WindowsTest(unittest.TestCase):
 
 # What sets each size of FIXED_RECEIVE_BUFFERS and CAPPED_RECEIVE_BUFFERS: the stack's source, and its line with
 # the bytes.
-BUFFER_SIZES = {"caladan": ("runtime/net/tcp.h", r"^#define TCP_DEFAULT_WIN\s+(\w+) "),
+BUFFER_SIZES = {"caladan": ("runtime/net/tcp.h", r"^#define TCP_DEFAULT_WIN\s+(\w+)$"),
                 "seastar": ("include/seastar/net/tcp.hh", r"^ +size_t max_receive_buf_size = (\w+);$"),
                 "vpp": ("src/vcl/vcl_cfg.c", r"^  vcl_cfg->rx_fifo_size = \((1 << \d+)\);$"),
                 "iip": ("iip/main.c", r"^#define IIP_CONF_TCP_RX_BUF_BYTES\s+\((\d+)U\)"),

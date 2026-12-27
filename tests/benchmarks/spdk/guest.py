@@ -139,7 +139,7 @@ FIXED_RECEIVE_BUFFERS = {
     "mtcp": dict(size=64 << 10, errno="ENOTSUP",
                  by="mtcp.conf's rcvbuf (stacks.native.configure()), the ring of every stream (stacks/mtcp "
                     "mtcp/src/core.c:1134)"),
-    "caladan": dict(size=32 << 20, errno="ENOPROTOOPT",
+    "caladan": dict(size=0x1FFFF, errno="ENOPROTOOPT",
                     by="TCP_DEFAULT_WIN, every connection's window (stacks/caladan runtime/net/tcp.h:20)"),
     "seastar": dict(size=3737600, errno="ENOPROTOOPT",
                     by="max_receive_buf_size, the window at scale 7 (stacks/seastar include/seastar/net/tcp.hh:383)"),
