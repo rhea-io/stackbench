@@ -818,7 +818,7 @@
     "native",
     "render"
    ],
-   "text": "Set for equal resources: SPDK requests 32 MiB per connection via IIP_SOCKET_BUFFERS, a size for SPDK alone (user, 2026-12-27). iip takes no more than its 1 MiB default, so a connection keeps the authors' 1 MiB window and 7-slot send queue.",
+   "text": "Set for equal resources: SPDK requests 32 MiB per connection via IIP_SOCKET_BUFFERS, a size for SPDK alone (user, 2026-12-27). The original takes no more than its 1 MiB default, so a connection keeps the authors' 1 MiB window; the repaired version (iip-fixed) offers all 32 MiB, with window scale 10. The authors' 7-slot send queue stays in both.",
    "cites": [
     {
      "file": "launch/stacks/native.py",

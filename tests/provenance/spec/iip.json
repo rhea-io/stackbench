@@ -646,7 +646,7 @@
     "none": "iip has a 1 MiB default receive window and no send buffer beyond its 7-slot ring"
    },
    "differs": true,
-   "differs_note": "launcher passes IIP_SOCKET_BUFFERS=33554432 for SPDK; iip takes no more than its 1 MiB default and keeps the authors' limits",
+   "differs_note": "launcher passes IIP_SOCKET_BUFFERS=33554432 for SPDK; the original takes no more than its 1 MiB default and keeps the authors' limits; the repaired version offers all of it",
    "chosen_or_inherited": "chosen",
    "observation": {
     "key": "server log 'iip: a connection holds %zu bytes to send and %u received'",
