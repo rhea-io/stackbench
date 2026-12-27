@@ -143,12 +143,13 @@ class IipTest(Eal):
     ARGS = ["-l", "1", "--main-lcore", "1", "-a", PCI, "--iova-mode", "pa", "--", "-a", "0,10.10.1.2", "-e", "0"]
 
     def test_masstree(self):
-        self.assertEqual(self.launch("iip"), self.expected(self.ARGS, {}))
-        self.assertEqual(self.launch("iip", mtu=9000), self.expected([*self.ARGS, "-m", "9000"], {}))
+        env = dict(IIP_SOCKET_BUFFERS="65536")
+        self.assertEqual(self.launch("iip"), self.expected(self.ARGS, env))
+        self.assertEqual(self.launch("iip", mtu=9000), self.expected([*self.ARGS, "-m", "9000"], env))
         self.assertEqual(list(self.dir.iterdir()), [])
 
     def test_spdks_buffers(self):
-        # each way, for every connection; no other application's launcher names them
+        # what SPDK asks for on every stack; iip keeps its 1 MiB window and its 7 slots to send
         for mtu in (1500, 9000):
             self.assertEqual(self.spdk("iip", mtu=mtu)["processes"][0]["env"],
                              test_launch.EAL | dict(IIP_SOCKET_BUFFERS="33554432"))

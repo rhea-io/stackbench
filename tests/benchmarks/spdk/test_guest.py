@@ -1083,7 +1083,7 @@ class WindowsTest(unittest.TestCase):
 BUFFER_SIZES = {"caladan": ("runtime/net/tcp.h", r"^#define TCP_DEFAULT_WIN\s+(\w+)$"),
                 "seastar": ("include/seastar/net/tcp.hh", r"^ +size_t max_receive_buf_size = (\w+);$"),
                 "vpp": ("src/vcl/vcl_cfg.c", r"^  vcl_cfg->rx_fifo_size = \((1 << \d+)\);$"),
-                "iip": ("iip/main.c", r"^#define IIP_CONF_TCP_RX_BUF_BYTES\s+\((\d+)U\)"),
+                "iip": ("iip/main.c", r"^#define IIP_CONF_TCP_RX_BUF_CAPACITY\s+\((0x[0-9a-fA-F]+)\)$"),
                 "demikernel": ("src/inetstack/config/tcp.rs", r"^ +receive_window_size: (0x\w+),$"),
                 "mtcp": ("mtcp/src/core.c", r"RBManagerCreate\(mtcp, (CONFIG\.rcvbuf_size), "),
                 "tas": ("tas/config.c", r"parse_int64\(optarg, &(c->tcp_rxbuf_len)\)"),

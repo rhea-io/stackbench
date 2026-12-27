@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 import selftest.support as support
-from selftest.test_launch import CELL, Host
+from selftest.test_launch import CELL, EAL, Host
 
 import h2o_documents as documents
 import stack_caladan
@@ -108,6 +108,9 @@ class BufferTest(AppHost):
                         if stack == "vpp":
                             self.assertIn("\n  rx-fifo-size 65536\n  tx-fifo-size 65536\n",
                                           (self.dir / "vcl.conf").read_text())
+                    elif stack == "iip":
+                        self.assertEqual(app["buffers"], dict(value=dict(receive=65536), source="passed"))
+                        self.assertEqual(output["processes"][0]["env"], EAL | dict(IIP_SOCKET_BUFFERS="65536"))
                     else:
                         self.assertNotIn("buffers", app)
 
