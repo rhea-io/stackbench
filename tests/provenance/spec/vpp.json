@@ -1,5 +1,14 @@
 {
  "stack": "vpp",
+ "note": "Stock is the v26.10 release, upstream 4acb320269bc4f3533e35c80afedac38853b2f60. Values are configuration requests and build settings, not runtime readbacks.",
+ "pins": [
+  {
+   "upstream": "vpp-4acb320269bc4f3533e35c80afedac38853b2f60",
+   "file": "stacks/vpp/upstream.json",
+   "regex": "\"rev\": \"([0-9a-f]{40})\"",
+   "value": "4acb320269bc4f3533e35c80afedac38853b2f60"
+  }
+ ],
  "vendored": [
   "stacks/vpp/"
  ],
@@ -16,7 +25,7 @@
     }
    },
    "stock": {
-    "excerpt": "vpp-import-e9d4cc1b1a7430f94d0c8a00b07f98e6a1f259b9/src/vnet/tcp/tcp.c",
+    "excerpt": "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/vnet/tcp/tcp.c",
     "regex": "^  tcp_cfg\\.default_mtu = (\\d+);$"
    },
    "observation": "no runtime observation",
@@ -32,17 +41,17 @@
   {
    "setting": "buffers per NUMA node (buffers { buffers-per-numa })",
    "category": "H",
-   "category_note": "the live tests' value; a launched server that names its buffers (native.Server.buffers, SPDK's) gets twice what rings of 1,024 frames take, never fewer than VPP's own: 32,768 a worker at MTU 9000, 16,384 at 1500",
+   "category_note": "the live tests' and MTU-1500 value; at jumbo MTU where rings of 1,024 frames need more than VPP's own 16,384 buffers, the launcher sets buffers-per-numa to twice what the rings take (32,768 a worker at MTU 9000)",
    "our": {
     "file": "launch/stacks/native.py",
-    "absent": "^(?! *#)(?! {12}tcp \\+= f\"buffers \\{\\{ buffers-per-numa \\{max\\(VPP_BUFFERS, workers \\* 2 \\* sum\\(vpp_rings\\(server\\.mtu\\)\\)\\)\\} \\}\\}\\\\n\"$).*buffers-per-numa|^(?! {8}if server\\.buffers is not None:$) {0,8}\\S.*\\n(?: {12}.*\\n)* {12}tcp \\+= f\"buffers",
+    "absent": "^(?! *#)(?! {8}tail = f\"buffers \\{\\{ buffers-per-numa \\{needed_buffers\\} \\}\\}\\\\n\" if needed_buffers > VPP_BUFFERS else \"\"$).*buffers-per-numa|^(?! {8}needed_buffers = workers \\* 2 \\* sum\\(rings\\)$) {0,8}\\S.*\\n {8}tail = f\"buffers",
     "default": {
      "file": "stacks/vpp/src/vlib/buffer.c",
      "regex": "^#define VLIB_BUFFER_DEFAULT_BUFFERS_PER_NUMA (\\d+)$"
     }
    },
    "stock": {
-    "excerpt": "vpp-import-e9d4cc1b1a7430f94d0c8a00b07f98e6a1f259b9/src/vlib/buffer.c",
+    "excerpt": "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/vlib/buffer.c",
     "regex": "^#define VLIB_BUFFER_DEFAULT_BUFFERS_PER_NUMA (\\d+)$"
    },
    "observation": "no runtime observation",
@@ -58,10 +67,10 @@
   {
    "setting": "VCL receive fifo (rx-fifo-size)",
    "category": "S",
-   "category_note": "the live tests' value; a launched server that names its buffers (native.Server.buffers, SPDK's) gets 32 MiB",
+   "category_note": "the live tests' value; launched small applications (masstree, memcached, h2o, knot) get 64 KiB and SPDK gets 32 MiB (Server.buffers)",
    "our": {
     "file": "launch/stacks/native.py",
-    "absent": "^(?! *#)(?! {12}fifos = \\(f\"  rx-fifo-size \\{server\\.buffers\\}\\\\n  tx-fifo-size \\{server\\.buffers\\}\\\\n\"$).*rx-fifo-size|^(?! {8}if server\\.buffers is not None:$) {0,8}\\S.*\\n(?: {12}.*\\n)* {12}fifos = \\(f\"  rx-fifo-size",
+    "absent": "^(?! *#)(?! {12}fifos = \\(f\"  rx-fifo-size \\{buffers\\}\\\\n  tx-fifo-size \\{buffers\\}\\\\n\"$).*rx-fifo-size|^(?! {8}if buffers is not None:$) {0,8}\\S.*\\n(?: {12}.*\\n)* {12}fifos = \\(f\"  rx-fifo-size|^(?! {8}buffers, fifos = server\\.buffers, \"\"$) {0,8}\\S.*\\n {8}if buffers is not None:$",
     "default": {
      "file": "stacks/vpp/src/vcl/vcl_cfg.c",
      "regex": "^  vcl_cfg->rx_fifo_size = \\((1 << 20)\\);$",
@@ -71,7 +80,7 @@
     }
    },
    "stock": {
-    "excerpt": "vpp-import-e9d4cc1b1a7430f94d0c8a00b07f98e6a1f259b9/src/vcl/vcl_cfg.c",
+    "excerpt": "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/vcl/vcl_cfg.c",
     "regex": "^  vcl_cfg->rx_fifo_size = \\((1 << 20)\\);$",
     "map": {
      "1 << 20": "1048576"
@@ -82,10 +91,10 @@
   {
    "setting": "VCL transmit fifo (tx-fifo-size)",
    "category": "S",
-   "category_note": "the live tests' value; a launched server that names its buffers (native.Server.buffers, SPDK's) gets 32 MiB",
+   "category_note": "the live tests' value; launched small applications (masstree, memcached, h2o, knot) get 64 KiB and SPDK gets 32 MiB (Server.buffers)",
    "our": {
     "file": "launch/stacks/native.py",
-    "absent": "^(?! *#)(?! {12}fifos = \\(f\"  rx-fifo-size \\{server\\.buffers\\}\\\\n  tx-fifo-size \\{server\\.buffers\\}\\\\n\"$).*tx-fifo-size|^(?! {8}if server\\.buffers is not None:$) {0,8}\\S.*\\n(?: {12}.*\\n)* {12}fifos = \\(f\"  rx-fifo-size",
+    "absent": "^(?! *#)(?! {12}fifos = \\(f\"  rx-fifo-size \\{buffers\\}\\\\n  tx-fifo-size \\{buffers\\}\\\\n\"$).*tx-fifo-size|^(?! {8}if buffers is not None:$) {0,8}\\S.*\\n(?: {12}.*\\n)* {12}fifos = \\(f\"  rx-fifo-size|^(?! {8}buffers, fifos = server\\.buffers, \"\"$) {0,8}\\S.*\\n {8}if buffers is not None:$",
     "default": {
      "file": "stacks/vpp/src/vcl/vcl_cfg.c",
      "regex": "^  vcl_cfg->tx_fifo_size = \\((1 << 20)\\);$",
@@ -95,7 +104,7 @@
     }
    },
    "stock": {
-    "excerpt": "vpp-import-e9d4cc1b1a7430f94d0c8a00b07f98e6a1f259b9/src/vcl/vcl_cfg.c",
+    "excerpt": "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/vcl/vcl_cfg.c",
     "regex": "^  vcl_cfg->tx_fifo_size = \\((1 << 20)\\);$",
     "map": {
      "1 << 20": "1048576"
@@ -104,19 +113,196 @@
    "observation": "no runtime observation"
   },
   {
-   "setting": "patch: a worker's clock does not step back at a barrier",
+   "setting": "VCL receive fifo (rx-fifo-size, launched small applications)",
    "category": "S",
    "our": {
-    "manual": "patched (f0d9b706)"
+    "file": "launch/app_masstree.py",
+    "regex": "^    buffers = (\\d+ << \\d+)$",
+    "map": {
+     "64 << 10": "65536"
+    }
    },
    "stock": {
-    "manual": "unpatched"
+    "excerpt": "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/vcl/vcl_cfg.c",
+    "regex": "^  vcl_cfg->rx_fifo_size = \\((1 << 20)\\);$",
+    "map": {
+     "1 << 20": "1048576"
+    }
    },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "a later commit against the import",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream FDio/vpp 1573e75 (25.06): at the end of a barrier a worker takes the main thread's time, also when its own is ahead, and the TCP timestamps made from it go back; upstream's 5c19169 (in v26.06, not in v26.02) stops that"
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "VCL transmit fifo (tx-fifo-size, launched small applications)",
+   "category": "S",
+   "our": {
+    "file": "launch/app_masstree.py",
+    "regex": "^    buffers = (\\d+ << \\d+)$",
+    "map": {
+     "64 << 10": "65536"
+    }
+   },
+   "stock": {
+    "excerpt": "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/vcl/vcl_cfg.c",
+    "regex": "^  vcl_cfg->tx_fifo_size = \\((1 << 20)\\);$",
+    "map": {
+     "1 << 20": "1048576"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "VCL receive fifo (rx-fifo-size, SPDK)",
+   "category": "S",
+   "our": {
+    "file": "launch/app_spdk.py",
+    "regex": "^    buffers = (\\d+ << \\d+)$",
+    "map": {
+     "32 << 20": "33554432"
+    }
+   },
+   "stock": {
+    "excerpt": "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/vcl/vcl_cfg.c",
+    "regex": "^  vcl_cfg->rx_fifo_size = \\((1 << 20)\\);$",
+    "map": {
+     "1 << 20": "1048576"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "VCL transmit fifo (tx-fifo-size, SPDK)",
+   "category": "S",
+   "our": {
+    "file": "launch/app_spdk.py",
+    "regex": "^    buffers = (\\d+ << \\d+)$",
+    "map": {
+     "32 << 20": "33554432"
+    }
+   },
+   "stock": {
+    "excerpt": "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/vcl/vcl_cfg.c",
+    "regex": "^  vcl_cfg->tx_fifo_size = \\((1 << 20)\\);$",
+    "map": {
+     "1 << 20": "1048576"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "VCL initial segment size (segment-size, launched applications)",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "^ {12}segment = (VPP_SEGMENT \\+ BUFFERED_PER_CONNECTION \\* server\\.connections \\* 2 \\* buffers)$"
+   },
+   "stock": {
+    "excerpt": "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/vcl/vcl_cfg.c",
+    "regex": "^  vcl_cfg->segment_size = \\((256 << 20)\\);$",
+    "map": {
+     "256 << 20": "268435456"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "NIC RX descriptors per queue (dpdk dev num-rx-desc, MTU 1500)",
+   "category": "H",
+   "category_note": "1,024 frames each way at MTU 1500; vpp_rings() scales descriptors to 8,192 at MTU 9000 for multi-buffer frames",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "^VPP_RING_FRAMES, VPP_BUFFER = (\\d+), 2048$"
+   },
+   "stock": {
+    "excerpt": "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/plugins/dpdk/device/dpdk_priv.h",
+    "regex": "^#define DPDK_NB_RX_DESC_DEFAULT\\s+(\\d+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "NIC TX descriptors per queue (dpdk dev num-tx-desc, MTU 1500)",
+   "category": "H",
+   "category_note": "1,024 frames each way at MTU 1500; vpp_rings() scales descriptors to 8,192 at MTU 9000 for multi-buffer frames",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "^VPP_RING_FRAMES, VPP_BUFFER = (\\d+), 2048$"
+   },
+   "stock": {
+    "excerpt": "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/plugins/dpdk/device/dpdk_priv.h",
+    "regex": "^#define DPDK_NB_TX_DESC_DEFAULT\\s+(\\d+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "Ethernet default MTU (ethernet { default-mtu }, MTU 1500)",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/__init__.py",
+    "regex": "^MTU = (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/vnet/ethernet/init.c",
+    "regex": "^  em->default_mtu = (\\d+);$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "TCP TSO (tcp { tso })",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "absent": "^(?! *#).*tcp \\{+[^\"]*\\btso\\b",
+    "default": {
+     "file": "stacks/vpp/src/vnet/tcp/tcp.c",
+     "regex": "^  tcp_cfg\\.allow_tso = (\\d+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/vnet/tcp/tcp.c",
+    "regex": "^  tcp_cfg\\.allow_tso = (\\d+);$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "Session layer (session { enable })",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "^session \\{\\{ (enable) \\}\\}$",
+    "map": {
+     "enable": "1"
+    }
+   },
+   "stock": {
+    "excerpt": "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/vnet/session/session.c",
+    "regex": "^  smm->is_enabled = (\\d+);$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "DPDK version",
+   "category": "H",
+   "our": {
+    "file": "stacks/vpp/default.nix",
+    "regex": "dpdk = \\(libs\\.makeDPDK \\{\\n\\s*version = \"([0-9.]+)\";"
+   },
+   "stock": {
+    "excerpt": "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/build/external/packages/dpdk.mk",
+    "regex": "^dpdk_version\\s+\\?=\\s+([0-9.]+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "Compiler",
+   "category": "H",
+   "our": {
+    "file": "stacks/vpp/default.nix",
+    "regex": ", compiler \\? \"(gcc|clang)\""
+   },
+   "stock": {
+    "excerpt": "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/Makefile",
+    "regex": "^  CC=(clang)$"
+   },
+   "observation": "no runtime observation"
   }
  ]
 }

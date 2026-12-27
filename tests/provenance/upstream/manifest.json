@@ -560,34 +560,92 @@
   "sha256": "03ef29f274b6ba95a1d084757fe4965339bbac92da777a48ba3d9aa38359eede",
   "upstream_sha256": "0fb13a60a9340edbf50024bd6a53f1191a14caaa0ad231dce48b45f42a8c6329"
  },
- "vpp-import-e9d4cc1b1a7430f94d0c8a00b07f98e6a1f259b9/src/vcl/vcl_cfg.c": {
+ "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/Makefile": {
   "lines": [
    [
-    40,
-    41
+    30,
+    33
    ]
   ],
-  "sha256": "1b0e986c988a24057c67cb181d36bd37cc11cb37e49302b68e26e2192438994b",
-  "upstream_sha256": "ee3fae3b3b3d20ea93a90990b096fc8c388966fa9353dd8c41c143de6e4ce24b"
+  "sha256": "121dd50c4fdea9b7b0a6844a0d9519e79dda95fbe1c2242512504bb5f8ea50ca",
+  "upstream_sha256": "c3da0361f6121ae69d4e469da76ad2670f5e5a2a8d7dbbe13978fa66d2552e06"
  },
- "vpp-import-e9d4cc1b1a7430f94d0c8a00b07f98e6a1f259b9/src/vlib/buffer.c": {
+ "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/build/external/packages/dpdk.mk": {
   "lines": [
    [
-    52,
-    53
+    24,
+    24
+   ]
+  ],
+  "sha256": "32dc403caeb4fc8b0c4d9a49bed0fd435c10a49531bede573fc39c2b8045fa9f",
+  "upstream_sha256": "2d3994b70f961edf1a7fc0a6c5c0e8bbf081b153940a6e2e74cd52c6008a3acc"
+ },
+ "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/plugins/dpdk/device/dpdk_priv.h": {
+  "lines": [
+   [
+    6,
+    7
+   ]
+  ],
+  "sha256": "31ef8011d03d36a390878629dcec7f173b84f627ad40f4a568835e12beba670d",
+  "upstream_sha256": "15de6117468d50ac0e56c5850b13074ec0b7c2a25c2c46786d1d227b096af354"
+ },
+ "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/vcl/vcl_cfg.c": {
+  "lines": [
+   [
+    26,
+    26
+   ],
+   [
+    29,
+    30
+   ]
+  ],
+  "sha256": "8c36fd2b6eca8275c1aa18361d5cdeb28b91c639ccc304e6a9eaadcbacdfdd27",
+  "upstream_sha256": "cbc7b4113d0c3813717961b2272589f07c76f1222f5701c73d220447312a30bc"
+ },
+ "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/vlib/buffer.c": {
+  "lines": [
+   [
+    20,
+    21
    ]
   ],
   "sha256": "7520065f4f115aad9208346e597c3f9d1725eeef857c21fe68328452cfc55a74",
-  "upstream_sha256": "0369bf057694fb9454f011d49c0d18406f9890ac5a3842cc0f13367dfa4fcf39"
+  "upstream_sha256": "2c621a678e3fc56ad2fbce7abb5d6db78bde6370131c9d75b72eb3c3c1d70654"
  },
- "vpp-import-e9d4cc1b1a7430f94d0c8a00b07f98e6a1f259b9/src/vnet/tcp/tcp.c": {
+ "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/vnet/ethernet/init.c": {
   "lines": [
    [
-    1638,
-    1638
+    61,
+    61
    ]
   ],
-  "sha256": "78f0b91c0c84451ca8721c19332aab307f03fd55d1f011b62e935a4e3fa0b704",
-  "upstream_sha256": "d1de406e599abc33e876ddfbc440b7251801013fcc796e81919452a429452882"
+  "sha256": "fa31753bde9edbad5e3d45c6b14f3ec006696e2bd57c9024c6ef889172878f9f",
+  "upstream_sha256": "60e9d091614225bebfd6d4d635ea71510648a3ab91f135a4b65b62e4b6a67189"
+ },
+ "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/vnet/session/session.c": {
+  "lines": [
+   [
+    2281,
+    2281
+   ]
+  ],
+  "sha256": "8342a55c0df4d210910fb48a7a4e8d6eebfcd2e48b11c238c1d22f25c41038d1",
+  "upstream_sha256": "183457636050ec304bba1b43da2d5ba1272f311bcaec578e84a12ee11c49d40a"
+ },
+ "vpp-4acb320269bc4f3533e35c80afedac38853b2f60/src/vnet/tcp/tcp.c": {
+  "lines": [
+   [
+    1726,
+    1726
+   ],
+   [
+    1730,
+    1730
+   ]
+  ],
+  "sha256": "f085845cefab485fd80d0d8ca4c2c93e903b2cc9a7215adea40a58d038a52e77",
+  "upstream_sha256": "06c8e12564f01da528c46ed7e180dbb62bfef12ed2e65a08c3dbbeceda7bcd2a"
  }
 }

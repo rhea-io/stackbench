@@ -165,15 +165,16 @@ class GateTest(unittest.TestCase):
             path.write_text(text)
 
     def test_buffers_set_without_their_condition_fail_their_absent_readers(self):
-        # native.py sets these for a server that names its buffers alone; the lines, their condition gone or
-        # another line that sets the same must fail.
+        # native.py sets the fifos for a server that names its buffers alone, buffers-per-numa where the rings need more
+        # than VPP's own; the lines, their condition gone or another line that sets the same must fail.
         path = self.copy.root / "launch/stacks/native.py"
         text = path.read_text()
         numa = "vpp/buffers per NUMA node (buffers { buffers-per-numa })"
         fifos = ("vpp/VCL receive fifo (rx-fifo-size)", "vpp/VCL transmit fifo (tx-fifo-size)")
         for old, new, settings in (
-                ("        if server.buffers is not None:\n            rings =", "        if server.mtu:\n            rings =",
-                 (numa, *fifos)),
+                (' if needed_buffers > VPP_BUFFERS else ""', ' if needed_buffers else ""', (numa,)),
+                ('        buffers, fifos = server.buffers, ""\n', '        buffers, fifos = 65536, ""\n', fifos),
+                ('server.buffers, ""\n        if buffers is not None:\n', 'server.buffers, ""\n        if server.mtu:\n', fifos),
                 ('            fifos = (f"  rx-fifo-size', '        if workers:\n            fifos = (f"  rx-fifo-size', fifos),
                 ("def server_status(native):", 'EXTRA = "buffers-per-numa 1"\n\n\ndef server_status(native):', (numa,)),
                 ("def server_status(native):", 'EXTRA = "rx-fifo-size 1 tx-fifo-size 1"\n\n\ndef server_status(native):', fifos)):

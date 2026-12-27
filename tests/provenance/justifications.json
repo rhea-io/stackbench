@@ -1156,16 +1156,152 @@
   }
  },
  "vpp": {
-  "patch: a worker's clock does not step back at a barrier": {
+  "VCL receive fifo (rx-fifo-size, launched small applications)": {
    "modes": [
     "native",
     "render"
    ],
-   "text": "f0d9b706: RFC 7323 5.4: the timestamp clock must not go back, since the peer discards what carries an older timestamp (5.3). Each thread estimates the TSC's rate for itself, so a worker can be ahead of the main thread; a barrier, as any CLI command that is not mp-safe takes, then set it back, and replies waited for the retransmission timer, 0.2 s. The worker now keeps its time until the main thread's is past it: the barrier's part of upstream's 5c19169 (worker-barrier-clock).",
+   "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27). The live tests keep VCL's 1 MiB.",
    "cites": [
     {
-     "file": "stacks/vpp/src/vlib/threads.h",
-     "regex": "^\\s*if \\(PREDICT_FALSE \\(now \\+ new_offset < t\\)\\)$"
+     "file": "launch/app_masstree.py",
+     "regex": "^    buffers = 64 << 10$"
+    },
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "^ {12}fifos = \\(f\"  rx-fifo-size \\{buffers\\}\\\\n  tx-fifo-size \\{buffers\\}\\\\n\"$"
+    }
+   ]
+  },
+  "VCL transmit fifo (tx-fifo-size, launched small applications)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27). The live tests keep VCL's 1 MiB.",
+   "cites": [
+    {
+     "file": "launch/app_masstree.py",
+     "regex": "^    buffers = 64 << 10$"
+    },
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "^ {12}fifos = \\(f\"  rx-fifo-size \\{buffers\\}\\\\n  tx-fifo-size \\{buffers\\}\\\\n\"$"
+    }
+   ]
+  },
+  "VCL receive fifo (rx-fifo-size, SPDK)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "SPDK requests 32 MiB per direction on every stack for consistent resource sizing, passed into VCL's rx-fifo-size and tx-fifo-size.",
+   "cites": [
+    {
+     "file": "launch/app_spdk.py",
+     "regex": "^    buffers = 32 << 20$"
+    },
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "^ {12}fifos = \\(f\"  rx-fifo-size \\{buffers\\}\\\\n  tx-fifo-size \\{buffers\\}\\\\n\"$"
+    }
+   ]
+  },
+  "VCL transmit fifo (tx-fifo-size, SPDK)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "SPDK requests 32 MiB per direction on every stack for consistent resource sizing, passed into VCL's rx-fifo-size and tx-fifo-size.",
+   "cites": [
+    {
+     "file": "launch/app_spdk.py",
+     "regex": "^    buffers = 32 << 20$"
+    },
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "^ {12}fifos = \\(f\"  rx-fifo-size \\{buffers\\}\\\\n  tx-fifo-size \\{buffers\\}\\\\n\"$"
+    }
+   ]
+  },
+  "VCL initial segment size (segment-size, launched applications)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "VCL FIFOs allocate chunks on demand while advertising their full size, so the initial segment is sized for every connection's pair of FIFOs beside VPP's 256 MiB baseline.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "^VPP_SEGMENT = 256 << 20$"
+    },
+    {
+     "file": "stacks/vpp/src/svm/svm_fifo.c",
+     "regex": "^f_try_chunk_alloc \\(svm_fifo_t \\* f, u32 head, u32 tail, u32 len\\)$"
+    }
+   ]
+  },
+  "Ethernet default MTU (ethernet { default-mtu }, MTU 1500)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "VPP's Ethernet layer defaults to 9000 bytes while TCP defaults to 1500; the launcher sets ethernet default-mtu to the cell's requested MTU so the port matches 1500 or 9000.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "^ {8}tail \\+= f\"ethernet \\{\\{ default-mtu \\{server\\.mtu\\} \\}\\}\\\\n\"$"
+    }
+   ]
+  },
+  "Session layer (session { enable })": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "VCL applications attach to VPP through the session layer's application socket API, which requires enabling the session layer at startup.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "^session \\{\\{ enable \\}\\}$"
+    },
+    {
+     "file": "stacks/vpp/src/vnet/session/session.c",
+     "regex": "^  /\\* default enable app socket api \\*/$"
+    }
+   ]
+  },
+  "DPDK version": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "VPP uses the repository's shared DPDK 26.03 build instead of the 26.07 tarball bundled with VPP, enabling the driver SDK and bus/vmbus because VPP's DPDK plugin includes their headers.",
+   "cites": [
+    {
+     "file": "stacks/vpp/default.nix",
+     "regex": "dpdk_option = \"-Denable_driver_sdk=true\";"
+    },
+    {
+     "file": "stacks/vpp/default.nix",
+     "regex": "'bus/pci bus/vdev' 'bus/pci bus/vmbus bus/vdev'"
+    }
+   ]
+  },
+  "Compiler": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "VPP's authors prefer Clang; StackBench builds VPP with GCC so all C and C++ stacks use the same compiler, and what that costs or gains VPP is not measured.",
+   "cites": [
+    {
+     "file": "stacks/vpp/Makefile",
+     "regex": "^# we prefer clang by default$"
+    },
+    {
+     "file": "stacks/vpp/default.nix",
+     "regex": ", compiler \\? \"gcc\""
     }
    ]
   }
