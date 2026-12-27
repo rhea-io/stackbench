@@ -198,6 +198,33 @@ target_link_libraries(tas_small_answers_test PRIVATE
 )
 add_test(NAME tas_small_answers COMMAND tas_small_answers_test)
 
+# 128 KiB to a client whose window is 64 KiB at first: closed, opened, with
+# overtaken ACKs, with one and four lost segments;
+# and many such answers in a row at the rate TAS itself gives the connection.
+add_executable(tas_spdk_case_test
+    tas_unit/spdk_case.c
+    ../tas/slow/packetmem.c
+    ../tas/slow/nicif.c
+    ../tas/slow/tcp.c
+    ../tas/slow/cc.c
+    ../tas/fast/fast_flows.c
+    ../tas/fast/fast_kernel.c
+)
+target_include_directories(tas_spdk_case_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tas/include
+    $<TARGET_PROPERTY:PkgConfig::DPDK,INTERFACE_INCLUDE_DIRECTORIES>
+)
+target_compile_options(tas_spdk_case_test PRIVATE
+    $<TARGET_PROPERTY:PkgConfig::DPDK,INTERFACE_COMPILE_OPTIONS>
+    -UNDEBUG
+)
+target_link_libraries(tas_spdk_case_test PRIVATE
+    tas_utils
+    Threads::Threads
+)
+add_test(NAME tas_spdk_case COMMAND tas_spdk_case_test)
+
 # Without the repairs each test of one must still find its fault and say so.
 if (NOT NETSTACKBENCH_FIXED)
     get_property(FAULT_TESTS DIRECTORY PROPERTY TESTS)
