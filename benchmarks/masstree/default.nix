@@ -25,7 +25,7 @@ let
     , sanitizer ? ""
     , build_type ? defaultBuildType
     , backend ? "linux"
-    , compiler ? "gcc"
+    , compiler ? libs.compiler
     , ntcp_rx_poll_window ? false
     , local_dev ? false
     }:

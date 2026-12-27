@@ -24,7 +24,7 @@ let
   #   `git describe`; the fetched tree has no .git).
   patches = [ ./patches/stock-version.patch ];
 
-  stdenv = libs.selectStdenv { inherit build_type; compiler = "gcc"; };
+  stdenv = libs.selectStdenv { inherit build_type; };
 
   libeventRecord = libs.buildType.follows {
     checked = true;

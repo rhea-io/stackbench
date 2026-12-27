@@ -9,7 +9,7 @@ let
     , sanitizer ? ""
     , build_type ? defaultBuildType
     , backend ? "linux"
-    , compiler ? "gcc"
+    , compiler ? libs.compiler
     , local_dev ? false
     }:
     let

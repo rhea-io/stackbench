@@ -42,7 +42,7 @@ let
     set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "")
   '';
 in
-(libs.selectStdenv { compiler = "gcc"; inherit build_type; }).mkDerivation {
+(libs.selectStdenv { inherit build_type; }).mkDerivation {
   pname = "h2o-stock";
   version = builtins.substring 0 7 upstream.rev;
   inherit src;

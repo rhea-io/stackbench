@@ -9,18 +9,19 @@ let
     , profiling ? false
     , sanitizer ? null
     , build_type ? defaultBuildType
+    , compiler ? libs.compiler
     , local_dev ? false
     }:
     let
-      selectedStdenv = libs.selectStdenv { inherit profiling build_type; compiler = "gcc"; sanitizer = if sanitizer == null then "" else sanitizer; };
+      selectedStdenv = libs.selectStdenv { inherit compiler profiling build_type; sanitizer = if sanitizer == null then "" else sanitizer; };
       muxEvent = libevent-mux.makeLibeventMux {
-        inherit backend profiling build_type local_dev;
+        inherit backend profiling build_type compiler local_dev;
       };
       # The raw stack libevent-mux links (null on linux) and the DPDK it runs with: its own,
       # as an attribute or the one DPDK among its inputs, else the default DPDK of the raw
       # stack's configuration, which h2o's and masstree's socket-mux builds of it carry too.
       backendLibs = muxEvent.backendLibs;
-      defaultDpdk = libs.makeDPDK { inherit profiling build_type; compiler = "gcc"; sanitizer = ""; };
+      defaultDpdk = libs.makeDPDK { inherit compiler profiling build_type; sanitizer = ""; };
       nativeDpdkInputs = pkgs.lib.unique (pkgs.lib.filter
         (dep: pkgs.lib.isDerivation dep && pkgs.lib.getName dep == pkgs.lib.getName defaultDpdk)
         ((backendLibs.buildInputs or [ ]) ++ (backendLibs.propagatedBuildInputs or [ ])));
