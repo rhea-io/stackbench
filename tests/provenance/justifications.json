@@ -1007,23 +1007,6 @@
   }
  },
  "caladan": {
-  "TCP receive window (TCP_DEFAULT_WIN)": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "User ruling (buf32): a 32 MiB receive window. tcp_scale_window() advertises 0x2000000 at window scale 10; stock's 0x1FFFF is 128 KiB at scale 1. A peer without window scaling still clamps it to 65535 (67e39537).",
-   "cites": [
-    {
-     "file": "stacks/caladan/runtime/net/tcp.h",
-     "regex": "^#define TCP_DEFAULT_WIN\\s+0x2000000 /\\* 32 MiB, window scale 10 \\*/$"
-    },
-    {
-     "file": "stacks/caladan/runtime/net/tcp.c",
-     "regex": "while \\(maxwin > UINT16_MAX && wscale < 14\\) \\{"
-    }
-   ]
-  },
   "IOKernel control and dataplane CPUs (iokcores)": {
    "modes": [
     "native",
@@ -1038,6 +1021,173 @@
     {
      "file": "stacks/caladan/iokernel/sched.c",
      "regex": "^\\t\\t/\\* iokcores: main\\(\\) checked them against the core list \\*/$"
+    }
+   ]
+  },
+  "IOKernel mlx5 RX ring descriptors (MLX5_RX_RING_SIZE)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "The benchmark gives every stack's NIC rings 1,024 descriptors each way (f19ecf31b), enforced by a build-time assertion.",
+   "cites": [
+    {
+     "file": "stacks/caladan/iokernel/dpdk.c",
+     "regex": "^/\\* stackbench gives every stack's NIC rings 1024 frames \\*/$"
+    },
+    {
+     "file": "stacks/caladan/iokernel/dpdk.c",
+     "regex": "^BUILD_ASSERT\\(MLX5_RX_RING_SIZE == 1024 && MLX5_TX_RING_SIZE == 1024\\);$"
+    }
+   ]
+  },
+  "IOKernel mlx5 TX ring descriptors (MLX5_TX_RING_SIZE)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "The benchmark gives every stack's NIC rings 1,024 descriptors each way (f19ecf31b), enforced by a build-time assertion.",
+   "cites": [
+    {
+     "file": "stacks/caladan/iokernel/dpdk.c",
+     "regex": "^/\\* stackbench gives every stack's NIC rings 1024 frames \\*/$"
+    },
+    {
+     "file": "stacks/caladan/iokernel/dpdk.c",
+     "regex": "^BUILD_ASSERT\\(MLX5_RX_RING_SIZE == 1024 && MLX5_TX_RING_SIZE == 1024\\);$"
+    }
+   ]
+  },
+  "DirectPath TX queue descriptors (SQ_NUM_DESC)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "The DirectPath verbs send queue matches the 1,024-entry NIC rings used across stacks (f19ecf31b).",
+   "cites": [
+    {
+     "file": "stacks/caladan/runtime/net/directpath/defs.h",
+     "regex": "^/\\* 1024-entry verbs TX queue, matching the NIC's 1024-frame rings \\*/$"
+    }
+   ]
+  },
+  "IOKernel mlx5 NIC loopback (lpbk_mode)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "mlx5 hardware loopback is removed (f19ecf31b): under Verbs it creates a dummy loopback QP that nothing here needs.",
+   "cites": [
+    {
+     "file": "stacks/caladan/iokernel/dpdk.c",
+     "regex": "^\\t \\* No NIC loopback \\(lpbk_mode\\) on mlx5:"
+    }
+   ]
+  },
+  "DirectPath mode (enable_directpath / flow steering)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Flow steering requires Caladan's patched rdma-core submodule; against stock rdma-core the runtime builds with queue steering (qs) and rejects flow steering (f19ecf31b).",
+   "cites": [
+    {
+     "file": "stacks/caladan/runtime/net/directpath/mlx5/mlx5_init_common.c",
+     "regex": "^\\t/\\* flow steering needs the patched rdma-core of build/patches/rdma-core \\*/$"
+    }
+   ]
+  },
+  "IOKernel RX offloads (port_conf_default.rxmode.offloads)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Shared DPDK 25.07+ requires masking requested offloads against device capabilities and enabling RSS hash reporting for supported drivers (ebe12acd1, 7cafb36c1).",
+   "cites": [
+    {
+     "file": "stacks/caladan/iokernel/dpdk.c",
+     "regex": "^\\tport_conf\\.rxmode\\.offloads &= dev_info\\.rx_offload_capa;$"
+    }
+   ]
+  },
+  "IOKernel TX thresholds (tx_rs_thresh / tx_free_thresh)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Upstream Caladan raised tx_rs_thresh to 64 via a local DPDK patch; against shared DPDK, iokerneld respects non-zero PMD defaults and falls back to 64 (7cafb36c1).",
+   "cites": [
+    {
+     "file": "stacks/caladan/iokernel/dpdk.c",
+     "regex": "^\\t \\* Respect non-zero PMD defaults"
+    }
+   ]
+  },
+  "User interrupts (CONFIG_NO_UINTR)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "User interrupts stay off by default in the build and ksched module parameters because the measured machines' CPUs do not support UINTR (4ab6db102).",
+   "cites": [
+    {
+     "file": "stacks/caladan/default.nix",
+     "regex": "\"-DCONFIG_NO_UINTR=\\$\\{if uintr then \"OFF\" else \"ON\"\\}\""
+    },
+    {
+     "file": "launch/stack_caladan.py",
+     "regex": "^KSCHED_PARAMS = \\(\"enable_pmu=0\", \"nouintr=1\"\\)$"
+    }
+   ]
+  },
+  "PMU / IAS bandwidth control (CONFIG_PMU, ksched enable_pmu, cfg.nobw)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "PMU setup and PCM-backed memory-bandwidth polling stay opt-in so ksched does not program performance counter MSRs and compete with external monitors (7cafb36c1, 104cc68b9).",
+   "cites": [
+    {
+     "file": "stacks/caladan/ksched/ksched_main.c",
+     "regex": "^/\\* Leave performance counters to external monitors unless explicitly enabled\\. \\*/$"
+    },
+    {
+     "file": "stacks/caladan/iokernel/main.c",
+     "regex": "^#ifdef CALADAN_NO_PMU\\n\\t\\.nobw = true,$"
+    }
+   ]
+  },
+  "IOKernel hardware timestamps (CALADAN_NO_HW_TIMESTAMP)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "IOKernel hardware timestamps are excluded by the shared-DPDK packaging (7cafb36c1).",
+   "cites": [
+    {
+     "file": "stacks/caladan/default.nix",
+     "regex": "\"Caladan: native IAS is required; SPDK and hardware timestamps are excluded\""
+    },
+    {
+     "file": "stacks/caladan/iokernel/main.c",
+     "regex": "^#ifndef CALADAN_NO_HW_TIMESTAMP\\n\\tIOK_INITIALIZER\\(hw_timestamp\\),$"
+    }
+   ]
+  },
+  "IOKernel hyperthreading (noht)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Without noht, IAS rejects processes with an odd number of guaranteed cores, so 1-owner runs fail with -EINVAL; bare-metal layouts also assign one owner per physical core with SMT siblings idle.",
+   "cites": [
+    {
+     "file": "stacks/caladan/iokernel/ias.c",
+     "regex": "^\\tif \\(!cfg\\.noht && sched_cfg->guaranteed_cores % 2 != 0\\) \\{$"
+    },
+    {
+     "file": "launch/stacks/__init__.py",
+     "regex": "one per physical core, their SMT\\n\\s+siblings left idle"
     }
    ]
   }

@@ -132,7 +132,8 @@ class GateTest(unittest.TestCase):
             r = by[(stack, setting)]
             return r["our_value"], r["stock_value"], r["differs"], bool(r["justification"])
 
-        self.assertEqual(values("caladan", "TCP receive window (TCP_DEFAULT_WIN)"), ("0x2000000", "0x1FFFF", True, True))
+        self.assertEqual(values("caladan", "TCP receive window (TCP_DEFAULT_WIN)"), ("0x1FFFF", "0x1FFFF", False, False))
+        self.assertEqual(by[("caladan", "TCP receive window (TCP_DEFAULT_WIN)")]["chosen_or_inherited"], "inherited")
         self.assertEqual(values("tas", "NIC RX ring descriptors (--nic-rx-descriptor)"), ("1024", "256", True, True))
         for setting in ("flow receive buffer (--tcp-rxbuf-len)", "flow transmit buffer (--tcp-txbuf-len)"):
             self.assertEqual(values("tas", setting), ("65536", "8192", True, True), setting)
@@ -153,7 +154,8 @@ class GateTest(unittest.TestCase):
 
     def test_the_caladan_and_tas_buffer_code_back_to_the_import_fails(self):
         for name, old, new, setting in (
-                ("stacks/caladan/runtime/net/tcp.h", "0x2000000 /* 32 MiB, window scale 10 */", "0x1FFFF",
+                ("stacks/caladan/runtime/net/tcp.h", "#define TCP_DEFAULT_WIN\t\t0x1FFFF",
+                 "#define TCP_DEFAULT_WIN\t\t0x2000000",
                  "caladan/TCP receive window (TCP_DEFAULT_WIN)"),
                 ("launch/stacks/native.py", "TAS_BUFFER = 64 << 10", "TAS_BUFFER = 8192",
                  "tas/flow receive buffer (--tcp-rxbuf-len)")):

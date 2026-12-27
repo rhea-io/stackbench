@@ -1,5 +1,14 @@
 {
  "stack": "caladan",
+ "note": "Stock is the bdb4ddeb import 96e51889a7db57dcdda00e8168135fe7bc7ef48e. Values are configuration requests and compile-time defaults, not runtime readbacks.",
+ "pins": [
+  {
+   "upstream": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3",
+   "file": "stacks/caladan/upstream.json",
+   "regex": "\"rev\": \"([0-9a-f]{40})\"",
+   "value": "bdb4ddebc2198cd95991079ed20e44a5f210d6d3"
+  }
+ ],
  "vendored": [
   "stacks/caladan/"
  ],
@@ -12,7 +21,7 @@
     "regex": "^#define TCP_DEFAULT_WIN\\s+(0x[0-9A-Fa-f]+)"
    },
    "stock": {
-    "excerpt": "caladan-import-19862ae2d7bb4318606c7de4a6fcc30477520b25/runtime/net/tcp.h",
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/runtime/net/tcp.h",
     "regex": "^#define TCP_DEFAULT_WIN\\s+(0x[0-9A-Fa-f]+)"
    },
    "observation": "no runtime observation"
@@ -29,7 +38,7 @@
     }
    },
    "stock": {
-    "excerpt": "caladan-import-19862ae2d7bb4318606c7de4a6fcc30477520b25/inc/net/ethernet.h",
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/inc/net/ethernet.h",
     "regex": "^#define ETH_DEFAULT_MTU\\s+(\\d+)$"
    },
    "observation": "no runtime observation",
@@ -53,7 +62,7 @@
     }
    },
    "stock": {
-    "excerpt": "caladan-import-19862ae2d7bb4318606c7de4a6fcc30477520b25/iokernel/sched.c",
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/iokernel/sched.c",
     "regex": "^\\tsched_ctrl_core = (bitmap_find_next_set\\(sched_allowed_cores, NCPU, 0\\));$",
     "map": {
      "bitmap_find_next_set(sched_allowed_cores, NCPU, 0)": "the lowest allowed CPU; its dataplane the next allowed CPU (noht) or its hyperthread"
@@ -74,6 +83,294 @@
      }
     }
    }
+  },
+  {
+   "setting": "IOKernel mlx5 RX ring descriptors (MLX5_RX_RING_SIZE)",
+   "category": "H",
+   "our": {
+    "file": "stacks/caladan/iokernel/dpdk.c",
+    "regex": "^#define MLX5_RX_RING_SIZE (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/iokernel/dpdk.c",
+    "regex": "^#define MLX5_RX_RING_SIZE (\\d+)$"
+   },
+   "observation": {
+    "key": "iokerneld log 'dpdk: port %u rx_desc=%u tx_desc=%u'",
+    "checked": "unchecked"
+   }
+  },
+  {
+   "setting": "IOKernel mlx5 TX ring descriptors (MLX5_TX_RING_SIZE)",
+   "category": "H",
+   "our": {
+    "file": "stacks/caladan/iokernel/dpdk.c",
+    "regex": "^#define MLX5_TX_RING_SIZE (\\d+)$"
+   },
+   "stock": {
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/iokernel/dpdk.c",
+    "regex": "^#define MLX5_TX_RING_SIZE (\\d+)$"
+   },
+   "observation": {
+    "key": "iokerneld log 'dpdk: port %u rx_desc=%u tx_desc=%u'",
+    "checked": "unchecked"
+   }
+  },
+  {
+   "setting": "DirectPath RX queue descriptors (RQ_NUM_DESC)",
+   "category": "H",
+   "our": {
+    "file": "stacks/caladan/runtime/net/directpath/defs.h",
+    "regex": "^#define RQ_NUM_DESC\\s+(\\d+)$"
+   },
+   "stock": {
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/runtime/net/directpath/defs.h",
+    "regex": "^#define RQ_NUM_DESC\\s+(\\d+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "DirectPath TX queue descriptors (SQ_NUM_DESC)",
+   "category": "H",
+   "our": {
+    "file": "stacks/caladan/runtime/net/directpath/defs.h",
+    "regex": "^#define SQ_NUM_DESC\\s+(\\d+)$"
+   },
+   "stock": {
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/runtime/net/directpath/defs.h",
+    "regex": "^#define SQ_NUM_DESC\\s+(\\d+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "IOKernel mlx5 NIC loopback (lpbk_mode)",
+   "category": "H",
+   "our": {
+    "file": "stacks/caladan/iokernel/dpdk.c",
+    "absent": "port_conf\\.lpbk_mode\\s*="
+   },
+   "stock": {
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/iokernel/dpdk.c",
+    "regex": "^\\t\\tport_conf\\.lpbk_mode = (\\d+);$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "DirectPath mode (enable_directpath / flow steering)",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "enable_directpath (\\w+)\\\\n",
+    "map": {
+     "qs": "queue steering (qs); flow steering excluded at build time"
+    }
+   },
+   "stock": {
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/runtime/net/directpath/mlx5/mlx5_init_common.c",
+    "regex": "^\\t\\t\\treturn (mlx5_init_flow_steering\\(\\));$",
+    "map": {
+     "mlx5_init_flow_steering()": "flow steering (fs) or queue steering (qs)"
+    }
+   },
+   "observation": {
+    "key": "runtime log 'directpath: qs ready rxq=%u txq=%u'",
+    "checked": "unchecked"
+   }
+  },
+  {
+   "setting": "IOKernel RX offloads (port_conf_default.rxmode.offloads)",
+   "category": "H",
+   "our": {
+    "file": "stacks/caladan/iokernel/dpdk.c",
+    "regex": "^\\t\\t\\.offloads = (RTE_ETH_RX_OFFLOAD_[^,]+),$"
+   },
+   "stock": {
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/iokernel/dpdk.c",
+    "regex": "^\\t\\t\\.offloads = (RTE_ETH_RX_OFFLOAD_[^,]+),$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "IOKernel TX thresholds (tx_rs_thresh / tx_free_thresh)",
+   "category": "H",
+   "our": {
+    "file": "stacks/caladan/iokernel/dpdk.c",
+    "regex": "^\\tif \\((!txconf->tx_free_thresh)\\)$",
+    "map": {
+     "!txconf->tx_free_thresh": "PMD default (fallback 64)"
+    }
+   },
+   "stock": {
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/iokernel/dpdk.c",
+    "regex": "^\\ttxconf->tx_rs_thresh = (\\d+);\\n\\ttxconf->tx_free_thresh = (\\d+);$",
+    "map": {
+     "64, 64": "64"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "DirectPath strided RX (directpath_strided_rx)",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "absent": "directpath_strided_rx",
+    "default": {
+     "file": "stacks/caladan/runtime/net/directpath/mlx5/mlx5_init_common.c",
+     "regex": "^bool cfg_directpath_strided = (\\w+);$"
+    }
+   },
+   "stock": {
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/runtime/net/directpath/mlx5/mlx5_init_common.c",
+    "regex": "^bool cfg_directpath_strided = (\\w+);$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "DirectPath RX pool (directpath_rx_buf_pool_sz)",
+   "category": "H",
+   "our": {
+    "file": "stacks/caladan/runtime/net/directpath/common.c",
+    "regex": "^\\tbuflen \\*= (MAX\\(8, guaranteedks\\) \\* \\(16 \\* RQ_NUM_DESC\\) \\* 2UL);$"
+   },
+   "stock": {
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/runtime/net/directpath/common.c",
+    "regex": "^\\tbuflen \\*= (MAX\\(8, guaranteedks\\) \\* \\(16 \\* RQ_NUM_DESC\\) \\* 2UL);$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "Egress buffer pool (calculate_egress_pool_size)",
+   "category": "H",
+   "our": {
+    "file": "stacks/caladan/runtime/ioqueues.c",
+    "regex": "^\\treturn align_up\\((PACKET_QUEUE_MCOUNT \\*\\n\\t\\t\\tbuflen \\* MAX\\(1, guaranteedks\\) \\* 8UL),$"
+   },
+   "stock": {
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/runtime/ioqueues.c",
+    "regex": "^\\treturn align_up\\((PACKET_QUEUE_MCOUNT \\*\\n\\t\\t\\tbuflen \\* MAX\\(1, guaranteedks\\) \\* 8UL),$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "User interrupts (CONFIG_NO_UINTR)",
+   "category": "H",
+   "our": {
+    "file": "stacks/caladan/default.nix",
+    "regex": "^\\s*, uintr \\? (false)$",
+    "map": {
+     "false": "CONFIG_NO_UINTR=y (off)"
+    }
+   },
+   "stock": {
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/build/config",
+    "regex": "^CONFIG_NO_UINTR=([yn])$",
+    "map": {
+     "n": "CONFIG_NO_UINTR=n (on)"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "PMU / IAS bandwidth control (CONFIG_PMU, ksched enable_pmu, cfg.nobw)",
+   "category": "H",
+   "our": {
+    "file": "stacks/caladan/default.nix",
+    "regex": "^\\s*, pmu \\? (false)$",
+    "map": {
+     "false": "off (CALADAN_NO_PMU, nobw=true, ksched enable_pmu=0)"
+    }
+   },
+   "stock": {
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/iokernel/main.c",
+    "regex": "^struct iokernel_cfg (cfg);$",
+    "map": {
+     "cfg": "on (nobw=false, ksched PMC MSRs enabled)"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "IOKernel hardware timestamps (CALADAN_NO_HW_TIMESTAMP)",
+   "category": "H",
+   "our": {
+    "file": "stacks/caladan/default.nix",
+    "regex": "^\\s*, hw_timestamp \\? (false)$",
+    "map": {
+     "false": "off (CALADAN_NO_HW_TIMESTAMP)"
+    }
+   },
+   "stock": {
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/iokernel/main.c",
+    "regex": "^\\t(IOK_INITIALIZER\\(hw_timestamp\\)),$",
+    "map": {
+     "IOK_INITIALIZER(hw_timestamp)": "on"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "IOKernel scheduler policy (ias)",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "bin/iokerneld\", \"(ias)\""
+   },
+   "stock": {
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/iokernel/main.c",
+    "regex": "^\\t\\tsched_ops = &(ias)_ops;$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "IOKernel hyperthreading (noht)",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "bin/iokerneld\", \"ias\", \"(noht)\""
+   },
+   "stock": {
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/iokernel/main.c",
+    "regex": "^struct iokernel_cfg (cfg);$",
+    "map": {
+     "cfg": "ht enabled (noht off)"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "Runtime priority (runtime_priority)",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "runtime_priority (lc)\\\\n"
+   },
+   "stock": {
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/server.config",
+    "regex": "^runtime_priority (lc)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "Runtime log level (log_level)",
+   "category": "R",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "log_level (\\d+)\\\\n",
+    "map": {
+     "5": "5 (LOG_INFO)"
+    }
+   },
+   "stock": {
+    "excerpt": "caladan-bdb4ddebc2198cd95991079ed20e44a5f210d6d3/base/log.c",
+    "regex": "^int max_loglevel = (LOG_DEBUG);$",
+    "map": {
+     "LOG_DEBUG": "6 (LOG_DEBUG)"
+    }
+   },
+   "differs": "value only",
+   "differs_note": "Outside Debug builds log_debug() compiles to a no-op (inc/base/log.h), so log_level 5 (LOG_INFO) and stock's LOG_DEBUG (6) emit the same messages",
+   "observation": "no runtime observation"
   }
  ]
 }
