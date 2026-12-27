@@ -125,6 +125,9 @@ impl Receiver {
         loop {
             if let Some(size) = size.as_mut() {
                 if buf.len() > *size {
+                    #[cfg(feature = "fixed")]
+                    let remaining_buf = buf.split_back(*size)?;
+                    #[cfg(not(feature = "fixed"))]
                     let remaining_buf = buf.split_front(*size)?;
                     self.pop_queue.push_front(remaining_buf);
                 }
@@ -143,6 +146,10 @@ impl Receiver {
                 },
             }
             bufs.push(buf);
+            #[cfg(feature = "fixed")]
+            if bufs.is_full() {
+                break;
+            }
             match size {
                 Some(0) => break,
                 _ => match self.pop_queue.try_pop() {
@@ -713,5 +720,106 @@ impl Receiver {
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::{ensure, Context, Result};
+    use futures::FutureExt;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[test]
+    fn tcp_fault_jumbo_read() -> Result<()> {
+        // A 9,000-byte MTU leaves 8,960 bytes after IPv4 and TCP headers.
+        let bytes: Vec<u8> = (0..8960).map(|i| (i % 251) as u8).collect();
+        let mut rx = Receiver::new(0.into(), 0.into(), Duration::ZERO, 65535, 0);
+        rx.receive_data(0.into(), DemiBuffer::from_slice(&bytes)?);
+        let first = catch_unwind(AssertUnwindSafe(|| rx.pop(Some(8192)).now_or_never()))
+            .map_err(|_| anyhow::anyhow!("jumbo read overflowed while taking the first 8192 bytes"))?
+            .context("jumbo read stalled")??;
+        ensure!(
+            first.iter().flat_map(|b| b.iter()).eq(bytes[..8192].iter()),
+            "wrong TCP prefix: expected the first 8192 bytes, received {} bytes",
+            first.iter().map(DemiBuffer::len).sum::<usize>()
+        );
+        let room = rx.receive_window_size();
+        ensure!(room == 65535 - 768, "768 bytes wait, but {room} of 65535 are offered");
+        let tail = rx.pop(Some(8192)).now_or_never().context("lost jumbo suffix")??;
+        ensure!(
+            tail.iter().flat_map(|b| b.iter()).eq(bytes[8192..].iter()),
+            "wrong 768-byte suffix"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tcp_fault_batch_capacity() -> Result<()> {
+        let mut rx = Receiver::new(0.into(), 0.into(), Duration::ZERO, 65535, 0);
+        for i in 0..21u8 {
+            rx.receive_data((i as u32).into(), DemiBuffer::from_slice(&[i])?);
+        }
+        rx.pop_queue.push(DemiBuffer::new(0));
+        let first = catch_unwind(AssertUnwindSafe(|| rx.pop(Some(8192)).now_or_never()))
+            .map_err(|_| anyhow::anyhow!("TCP read exceeded its 20-segment result capacity"))?
+            .context("first read stalled")??;
+        ensure!(
+            first.iter().flat_map(|b| b.iter().copied()).eq(0..20),
+            "wrong first 20 bytes"
+        );
+        let tail = rx
+            .pop(Some(8192))
+            .now_or_never()
+            .context("lost last segment or FIN")??;
+        ensure!(
+            tail.len() == 2 && tail[0][..] == [20] && tail[1].is_empty(),
+            "expected byte 21 before EOF"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tcp_fault_spdk_128k_write_read() -> Result<()> {
+        // SPDK 128 KiB write at MTU 1500 (MSS 1460) arrives as 90 segments (89 * 1460 + 1132)
+        // and is read in RECVBUF_SIZE_MAX (8192-byte) pops.
+        const TOTAL: usize = 128 * 1024;
+        const MSS: usize = 1460;
+        let expected: Vec<u8> = (0..TOTAL).map(|i| (i.wrapping_mul(31) ^ (i >> 8)) as u8).collect();
+        let mut rx = Receiver::new(0.into(), 0.into(), Duration::ZERO, 32768 << 10, 10);
+        let mut off = 0usize;
+        let mut segs = 0usize;
+        while off < TOTAL {
+            let n = MSS.min(TOTAL - off);
+            rx.receive_data((off as u32).into(), DemiBuffer::from_slice(&expected[off..off + n])?);
+            off += n;
+            segs += 1;
+        }
+        ensure!(segs == 90, "expected 90 MSS segments for 128 KiB, got {segs}");
+
+        let mut got = Vec::with_capacity(TOTAL);
+        let mut pops = 0usize;
+        while got.len() < TOTAL {
+            let batch = catch_unwind(AssertUnwindSafe(|| rx.pop(Some(8192)).now_or_never()))
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "SPDK 128 KiB read ({segs} segments) overflowed its 20-segment batch after {} bytes ({pops} pops)",
+                        got.len()
+                    )
+                })?
+                .context("SPDK 128 KiB read stalled")??;
+            for b in batch {
+                got.extend_from_slice(&b);
+            }
+            pops += 1;
+            ensure!(pops <= 64, "too many pops reading 128 KiB");
+        }
+        ensure!(
+            got == expected,
+            "SPDK 128 KiB write read corrupted: got {} bytes, first mismatch at {:?}",
+            got.len(),
+            got.iter().zip(expected.iter()).position(|(a, b)| a != b)
+        );
+        Ok(())
     }
 }
