@@ -403,20 +403,24 @@ static void deliver(const demi_qresult_t *qr)
     }
     release_tx(s);
 }
+/* The library writes its results 448 bytes apart, aligned to 8; types.h
+ * declares them packed, 444 bytes. */
+struct native_result { _Alignas(8) demi_qresult_t qr; };
+_Static_assert(sizeof(struct native_result) == 448, "demi_wait_next_n places results 448 bytes apart");
 /* The only call that runs the stack, once, and the only one that brings
  * results. A child may have the qd of a socket closed before, whose own
  * results are in the same batch: accepts come last. */
 static int poll_native(void)
 {
     static const struct timespec no_wait;
-    static demi_qresult_t batch[BATCH];
+    static struct native_result batch[BATCH];
     int count = 0, accepts = 0;
-    int rc = demi_wait_next_n(batch, BATCH, &count, &no_wait);
+    int rc = demi_wait_next_n(&batch[0].qr, BATCH, &count, &no_wait);
     for (int i = 0; i < count; ++i)
-        if (batch[i].qr_opcode == DEMI_OPC_ACCEPT) ++accepts;
-        else deliver(&batch[i]);
+        if (batch[i].qr.qr_opcode == DEMI_OPC_ACCEPT) ++accepts;
+        else deliver(&batch[i].qr);
     for (int i = 0; accepts; ++i)
-        if (batch[i].qr_opcode == DEMI_OPC_ACCEPT) { --accepts; deliver(&batch[i]); }
+        if (batch[i].qr.qr_opcode == DEMI_OPC_ACCEPT) { --accepts; deliver(&batch[i].qr); }
     return rc == ETIMEDOUT ? 0 : rc; /* No result yet. */
 }
 /* Before EAGAIN for a pending token: a caller that only repeats its call, with

@@ -154,7 +154,8 @@ int fake_wait_next_n(demi_qresult_t *qr, int most, int *count, const struct time
     while (first <= issued && !ops[first].live) ++first;
     for (unsigned i = first; i <= issued && *count < most; ++i)
         if (ops[i].live && ops[i].ready) {
-            qr[(*count)++] = ops[i].result;
+            /* As native places them: 448 bytes apart, not the 444 of types.h. */
+            *(demi_qresult_t *)((char *)qr + 448 * (*count)++) = ops[i].result;
             ops[i].live = false;
             assert(++ops[i].collected == 1);
         }
