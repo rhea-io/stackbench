@@ -172,6 +172,31 @@ target_compile_options(tas_fast_win_update_test PRIVATE
 target_link_libraries(tas_fast_win_update_test PRIVATE tas_utils)
 add_test(NAME tas_fast_win_update COMMAND tas_fast_win_update_test)
 
+# Small answers whose ACKs come late, and one that is lost.
+add_executable(tas_small_answers_test
+    tas_unit/small_answers.c
+    ../tas/slow/packetmem.c
+    ../tas/slow/nicif.c
+    ../tas/slow/tcp.c
+    ../tas/slow/cc.c
+    ../tas/fast/fast_flows.c
+    ../tas/fast/fast_kernel.c
+)
+target_include_directories(tas_small_answers_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tas/include
+    $<TARGET_PROPERTY:PkgConfig::DPDK,INTERFACE_INCLUDE_DIRECTORIES>
+)
+target_compile_options(tas_small_answers_test PRIVATE
+    $<TARGET_PROPERTY:PkgConfig::DPDK,INTERFACE_COMPILE_OPTIONS>
+    -UNDEBUG
+)
+target_link_libraries(tas_small_answers_test PRIVATE
+    tas_utils
+    Threads::Threads
+)
+add_test(NAME tas_small_answers COMMAND tas_small_answers_test)
+
 # Without the repairs each test of one must still find its fault and say so.
 if (NOT NETSTACKBENCH_FIXED)
     get_property(FAULT_TESTS DIRECTORY PROPERTY TESTS)

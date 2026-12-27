@@ -248,7 +248,12 @@ static inline void issue_retransmits(struct connection *c,
     if (c->cnt_tx_pending++ == 0) {
       c->ts_tx_pending = cur_ts;
     } else if (c->cnt_tx_pending >= config.cc_rexmit_ints &&
+#ifdef NETSTACKBENCH_FIXED
+        /* a peer may hold back an ACK for up to 200 ms */
+        (cur_ts - c->ts_tx_pending) >= rtt + 200000)
+#else
         (cur_ts - c->ts_tx_pending) >= 2 * rtt)
+#endif
     {
       if (nicif_connection_retransmit(c->flow_id, c->flow_group) == 0) {
         c->cnt_tx_pending = 0;

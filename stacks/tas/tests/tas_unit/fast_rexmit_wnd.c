@@ -172,7 +172,7 @@ int main(void)
   cc_conn_init(&conn);
   cc_rexmit_triggers = 0;
   for (int i = 0; i < 10 && cc_rexmit_triggers == 0; i++) {
-    cur_ts += 200;
+    cur_ts += 60000;
     cc_poll(cur_ts);
   }
   cc_conn_remove(&conn);
