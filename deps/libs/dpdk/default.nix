@@ -69,6 +69,7 @@ selectedStdenv.mkDerivation ({
       ./patches/mlx5-stats-fail-loud.patch
     ] ++ pkgs.lib.optional latency_trace ./patches/stackbench-latency-trace.patch else [
       ./patches/mlx5-stats-fail-loud.patch
+      ./patches/virtio-packed-tx.patch
     ];
 
   # disable all hardening and enable native binary for performance benchmarking
