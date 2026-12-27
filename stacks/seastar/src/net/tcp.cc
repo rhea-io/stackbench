@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * This file is open source software, licensed to you under the terms
  * of the Apache License, Version 2.0 (the "License").  See the NOTICE file
  * distributed with this work for additional information regarding copyright
@@ -52,8 +52,8 @@ void tcp_option::parse(uint8_t* beg1, uint8_t* end1) {
         case option_kind::win_scale:
             _win_scale_received = true;
             _remote_win_scale = win_scale::read(beg).shift;
-            // We can turn on win_scale option: 10 scales the 32 MiB receive window
-            _local_win_scale = 10;
+            // We can turn on win_scale option, 7 is Linux's default win scale size
+            _local_win_scale = 7;
             beg += option_len::win_scale;
             break;
         case option_kind::sack:

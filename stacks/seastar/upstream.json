@@ -3,9 +3,9 @@
     {
       "dir": ".",
       "url": "https://github.com/scylladb/seastar",
-      "rev": "282fa2a0ff0048f690bd767dca210715fedd71f0",
+      "rev": "7cbf032d587ea37b9f4abb23e7635d6af2de88ec",
       "fetch": "git",
-      "hash": "sha256-nFJe1hrWoJQy+gSbQKXgMmECQUo7LsFKAfwYTUSpkpY="
+      "hash": "sha256-zIsfVexbxo1Wtjahoobcf6B1KIObHuy/hrw3+h2MprU="
     }
   ]
 }

@@ -36,6 +36,10 @@
 #include <ostream>
 #include <functional>
 #include <type_traits>
+#include <version>
+#ifdef __cpp_lib_format
+#include <format>
+#endif
 #include <seastar/core/internal/fmt.hh>
 #include <seastar/util/assert.hh>
 #include <seastar/core/temporary_buffer.hh>
@@ -342,6 +346,9 @@ public:
 
     /**
      *  Resize string and use the specified @c op to modify the content and the length
+     *  The buffer passed to @c op preserves the first min(old_size, n)
+     *  characters, where old_size is size() before this call. The remaining
+     *  buffer contents are unspecified.
      *  @param n  new size
      *  @param op the function object used for setting the new content of the string
      */
@@ -349,7 +356,9 @@ public:
     requires std::is_invocable_r_v<size_t, Operation, char_type*, size_t>
     void resize_and_overwrite(size_t n, Operation op) {
         if (n > size()) {
-            *this = basic_sstring(initialized_later(), n);
+            basic_sstring ret(initialized_later(), n);
+            std::copy(begin(), end(), ret.begin());
+            *this = std::move(ret);
         }
         size_t r = std::move(op)(data(), n);
         SEASTAR_ASSERT(r <= n);
@@ -923,4 +932,17 @@ struct fmt::formatter<seastar::basic_sstring<char_type, Size, max_size, NulTermi
         return base::format(format_as_t{s.c_str(), s.size()}, ctx);
     }
 };
+
+#ifdef __cpp_lib_format
+
+// std::format() does not use the fmt::formatter above.  Without this
+// specialization, it would format basic_sstring as a range of characters,
+// e.g. ['a', 'b', 'c'] rather than abc.
+
+template <typename char_type, typename Size, Size max_size, bool NulTerminate>
+struct std::formatter<seastar::basic_sstring<char_type, Size, max_size, NulTerminate>, char_type>
+    : public std::formatter<std::basic_string_view<char_type>, char_type> {
+};
+
+#endif
 

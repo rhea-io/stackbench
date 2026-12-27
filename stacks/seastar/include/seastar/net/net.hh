@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * This file is open source software, licensed to you under the terms
  * of the Apache License, Version 2.0 (the "License").  See the NOTICE file
  * distributed with this work for additional information regarding copyright
@@ -256,8 +256,6 @@ public:
     void register_packet_provider(packet_provider_type func) {
         _pkt_providers.push_back(std::move(func));
     }
-    // Cold shutdown only; call on the owning shard before stopping DMA.
-    void quiesce_tx_poller();
     bool poll_tx();
     friend class device;
 };

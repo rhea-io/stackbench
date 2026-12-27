@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * This file is open source software, licensed to you under the terms
  * of the Apache License, Version 2.0 (the "License").  See the NOTICE file
  * distributed with this work for additional information regarding copyright
@@ -49,6 +49,7 @@
 #include <sys/socket.h>
 #include <sys/inotify.h>
 #include <sys/wait.h>
+#include <sys/auxv.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/eventfd.h>
@@ -127,6 +128,7 @@
 #include <seastar/core/sleep.hh>
 #include <seastar/core/smp.hh>
 #include <seastar/core/smp_options.hh>
+#include <seastar/core/stall_detector.hh>
 #include <seastar/core/stall_sampler.hh>
 #include <seastar/core/task.hh>
 #include <seastar/core/thread.hh>
@@ -575,7 +577,7 @@ future<size_t> pollable_fd_state::sendto(socket_address addr, const void* buf, s
 namespace internal {
 
 #ifdef SEASTAR_BUILD_SHARED_LIBS
-const preemption_monitor*& get_need_preempt_var() {
+const preemption_monitor*& get_need_preempt_var() noexcept {
     static preemption_monitor bootstrap_preemption_monitor;
     static thread_local const preemption_monitor* g_need_preempt = &bootstrap_preemption_monitor;
     return g_need_preempt;
@@ -912,8 +914,25 @@ static void print_with_backtrace(const char* cause, bool oneline = true, bool im
 // Installs signal handler stack for current thread.
 // The stack remains installed as long as the returned object is kept alive.
 // When it goes out of scope the previous handler is restored.
+//
+// SIGSTKSZ can't be trusted to be large enough. The signal frame the kernel
+// pushes holds the CPU's extended register state, and once the process has
+// been granted AMX (see ARCH_REQ_XCOMP_PERM) it includes the 8k tile data
+// too, so the kernel rejects (with ENOMEM) an alternate stack smaller than
+// about 12k. That is more than musl's constant SIGSTKSZ (8k), and
+// AT_MINSIGSTKSZ doesn't account for AMX either. So use a generous floor,
+// and also follow glibc's sysconf(_SC_SIGSTKSZ) in using four times the
+// kernel's minimum frame size, should the CPU need even more.
+static size_t signal_handler_stack_size() {
+    size_t size = std::max<size_t>(SIGSTKSZ, 64 * 1024);
+#ifdef AT_MINSIGSTKSZ
+    size = std::max<size_t>(size, getauxval(AT_MINSIGSTKSZ) * 4);
+#endif
+    return size;
+}
+
 static decltype(auto) install_signal_handler_stack() {
-    size_t size = SIGSTKSZ;
+    size_t size = signal_handler_stack_size();
     auto mem = std::make_unique<char[]>(size);
     stack_t stack;
     stack_t prev_stack;
@@ -921,11 +940,11 @@ static decltype(auto) install_signal_handler_stack() {
     stack.ss_flags = 0;
     stack.ss_size = size;
     auto r = sigaltstack(&stack, &prev_stack);
-    throw_system_error_on(r == -1);
+    throw_system_error_on(r == -1, "sigaltstack");
     return defer([mem = std::move(mem), prev_stack] () mutable noexcept {
         try {
             auto r = sigaltstack(&prev_stack, NULL);
-            throw_system_error_on(r == -1);
+            throw_system_error_on(r == -1, "sigaltstack");
         } catch (...) {
             mem.release(); // We failed to restore previous stack, must leak it.
             seastar_logger.error("Failed to restore signal stack: {}", seastar::formattable(std::current_exception()));
@@ -1086,11 +1105,16 @@ void reactor::sched_entity::set_shares(float shares) noexcept {
 void
 reactor::task_queue_group::account_runtime(reactor& r, sched_entity& tq, sched_clock::duration runtime) {
     if (runtime > (2 * r._cfg.task_quota)) {
-        r._stalls_histogram.add(runtime);
-        tq._time_spent_on_task_quota_violations += runtime - r._cfg.task_quota;
+        tq.account_task_quota_violation(r, runtime);
     }
     tq._vruntime += tq.to_vruntime(runtime);
     tq._runtime += runtime;
+}
+
+void
+reactor::task_queue::account_task_quota_violation(reactor& r, sched_clock::duration runtime) {
+    r._stalls_histogram.add(runtime);
+    _time_spent_on_task_quota_violations += runtime - r._cfg.task_quota;
 }
 
 
@@ -1213,6 +1237,8 @@ void reactor::start_handling_signal() {
 }
 
 namespace internal {
+
+constinit thread_local std::atomic_flag g_stall_detector_suppress_backtrace{};
 
 cpu_stall_detector::cpu_stall_detector(cpu_stall_detector_config cfg)
         : _shard_id(this_shard_id()) {
@@ -1528,8 +1554,8 @@ void cpu_stall_detector::generate_trace() {
     buf.append(" ms");
     if (std::uncaught_exceptions() > 0) {
         buf.append(", backtrace omitted (uncaught exception in progress)\n");
-    } else if (thread_impl::is_context_switch_in_progress()) {
-        buf.append(", backtrace omitted (context switch in progress)\n");
+    } else if (stall_detector_backtrace_suppressed()) {
+        buf.append(", backtrace omitted (stall_detector_suppress_backtrace)\n");
     } else {
         print_with_backtrace(buf, _config.oneline);
     }
@@ -1713,6 +1739,10 @@ void pollable_fd_state::maybe_no_more_send() {
 
 void pollable_fd_state::forget() {
     engine()._backend->forget(*this);
+}
+
+void pollable_fd_state::detach() {
+    engine()._backend->detach(*this);
 }
 
 void pollable_fd_state::shutdown(int how) {
@@ -2403,16 +2433,20 @@ reactor::fstatfs(int fd) noexcept {
 }
 
 future<std::filesystem::space_info>
-reactor::file_system_space(std::string_view pathname) noexcept {
+reactor::file_system_space(std::string_view pathname_view) noexcept {
+    auto pathname = fs::path(pathname_view);
     auto sr = co_await _thread_pool->submit<syscall_result_extra<std::filesystem::space_info>>(
-            internal::thread_pool_submit_reason::file_operation, [path = std::filesystem::path(pathname)] {
+            internal::thread_pool_submit_reason::file_operation, [&] {
         std::error_code ec;
-        auto si = std::filesystem::space(path, ec);
-        return wrap_syscall(ec.value(), si);
+        auto si = std::filesystem::space(pathname, ec);
+        // Unlike a system call, std::filesystem::space() doesn't report a
+        // failure by returning -1 and setting errno, but in ec, so we can't
+        // use wrap_syscall().
+        return syscall_result_extra<std::filesystem::space_info>(ec ? -1 : 0, ec.value(), si);
     });
     if (sr.failed()) {
         co_return coroutine::exception(
-          sr.make_fs_exception_ptr("std::filesystem::space failed", fs::path(pathname)));
+          sr.make_fs_exception_ptr("std::filesystem::space failed", pathname));
     }
     co_return sr.extra;
 }
@@ -3256,6 +3290,11 @@ reactor::task_queue_group::run_some_tasks() {
     }
 
     reactor& r = engine();
+    // do_run() ends the idle period when a poll reports work, but tasks can
+    // become runnable without one: the events handled when waking from
+    // sleep, or work a poller picks up in its last check before sleeping.
+    // End it here too, so time spent running tasks is never counted as idle.
+    r.end_idle();
     r.reset_preemption_monitor();
     lowres_clock::update();
 
@@ -3402,14 +3441,11 @@ int reactor::do_run() {
     poller sig_poller(std::make_unique<signal_pollfn>(*this));
 
     using namespace std::chrono_literals;
-    auto last_idle = _total_idle;
-    auto idle_start = now(), idle_end = idle_start;
-    _load_timer.set_callback([this, &last_idle, &idle_start, &idle_end] () mutable {
-        _total_idle += idle_end - idle_start;
+    _load_timer.set_callback([this, last_idle = sched_clock::duration(0)] () mutable {
+        update_idle();
         auto load = double((_total_idle - last_idle).count()) / double(std::chrono::duration_cast<sched_clock::duration>(1s).count());
         last_idle = _total_idle;
         load = std::min(load, 1.0);
-        idle_start = idle_end;
         _load -= _loads.back() / loads_size;
         _loads.pop_back();
         _loads.push_front(load);
@@ -3427,7 +3463,12 @@ int reactor::do_run() {
     auto r = sigaction(internal::cpu_stall_detector::signal_number(), &sa_block_notifier, nullptr);
     SEASTAR_ASSERT(r == 0);
 
-    bool idle = false;
+    // While the reactor is in a run of empty polls, when the run began, which
+    // decides when to sleep. Tasks end the idle period but not the run, so
+    // when the tasks a wakeup made runnable leave nothing else to do, the
+    // reactor sleeps again after one empty poll rather than polling for
+    // max_poll_time first.
+    std::optional<sched_clock::time_point> idle_poll_start;
 
     auto check_for_work = [this] () {
         return poll_once() || have_more_tasks();
@@ -3445,16 +3486,13 @@ int reactor::do_run() {
 
         lowres_clock::update(); // Don't delay expiring lowres timers
         if (check_for_work()) {
-            if (idle) {
-                _total_idle += idle_end - idle_start;
-                idle_start = idle_end;
-                idle = false;
-            }
+            end_idle();
+            idle_poll_start.reset();
         } else {
-            idle_end = now();
-            if (!idle) {
-                idle_start = idle_end;
-                idle = true;
+            auto t = now();
+            mark_idle(t);
+            if (!idle_poll_start) {
+                idle_poll_start = t;
             }
             bool go_to_sleep = true;
             try {
@@ -3468,7 +3506,7 @@ int reactor::do_run() {
             }
             if (go_to_sleep) {
                 internal::cpu_relax();
-                if (idle_end - idle_start > _cfg.max_poll_time) {
+                if (t - *idle_poll_start > _cfg.max_poll_time) {
                     if (pollers_enter_interrupt_mode()) {
                         // Turn off the task quota timer to avoid spurious wakeups
                         struct itimerspec zero_itimerspec = {};
@@ -3479,8 +3517,8 @@ int reactor::do_run() {
                         pollers_exit_interrupt_mode();
 
                         _cpu_stall_detector->end_sleep();
-                        // We may have slept for a while, so freshen idle_end
-                        idle_end = now();
+                        // We may have slept for a while, so freshen _idle_end
+                        mark_idle(now());
                         _task_quota_timer.timerfd_settime(0, task_quote_itimerspec);
                     }
                 }
@@ -3501,6 +3539,11 @@ int reactor::do_run() {
         // keep running while it's active
     }
     _finished_running_tasks = true;
+    // Nothing polls the backend anymore, so let it destroy its AIO contexts
+    // now, on all the shards at once. Otherwise each would wait for its
+    // contexts when its reactor is destroyed, and shard 0's reactor is
+    // destroyed only after the other shards' threads have exited.
+    _backend->start_destroying_aio_contexts();
     _smp->arrive_at_event_loop_end();
     if (_id == 0) {
         _smp->join_all();
@@ -4013,17 +4056,28 @@ static program_options::selection_value<network_stack_factory> create_network_st
             fmt::format("select network stack (valid values: {})", fmt::join(net_stack_names, ", ")));
 }
 
-static program_options::selection_value<reactor_backend_selector>::candidates backend_selector_candidates() {
+static program_options::selection_value<reactor_backend_selector> create_reactor_backend_option(reactor_options& zis) {
     using value_type = program_options::selection_value<reactor_backend_selector>;
     value_type::candidates candidates;
 
     auto deleter = [] (reactor_backend_selector* p) { delete p; };
 
-    for (auto&& be : reactor_backend_selector::available()) {
+    // Probe the available backends only once, and take the candidates, the
+    // default and the description from the same result: probing again may
+    // give a different answer (e.g., creating an io_uring can fail when
+    // memory is short), and then the default may not be one of the candidates.
+    auto available = reactor_backend_selector::available();
+    // asymmetric_io_uring needs --async-workers-cpuset, so it can't be the
+    // default (it is only first if the io_uring probe failed).
+    auto default_backend = std::ranges::find_if(available, [] (const reactor_backend_selector& be) {
+        return be.name() != "asymmetric_io_uring";
+    })->name();
+    auto description = fmt::format("Internal reactor implementation ({})", available);
+    for (auto&& be : available) {
         auto name = be.name();
         candidates.push_back({std::move(name), {new reactor_backend_selector(std::move(be)), deleter}, {}});
     }
-    return candidates;
+    return value_type(zis, "reactor-backend", std::move(candidates), std::move(default_backend), std::move(description));
 }
 
 reactor_options::reactor_options(program_options::option_group* parent_group)
@@ -4061,8 +4115,7 @@ reactor_options::reactor_options(program_options::option_group* parent_group)
                  " Accepted values: none, critical (default), all. When set to critical, only allocations marked as critical will trigger diagnostics dump."
                  " The diagnostics will be written to the seastar_memory logger, with error level."
                  " Note that if the seastar_memory logger is set to debug or trace level, the diagnostics will be logged irrespective of this setting.")
-    , reactor_backend(*this, "reactor-backend", backend_selector_candidates(), reactor_backend_selector::default_backend().name(),
-                fmt::format("Internal reactor implementation ({})", reactor_backend_selector::available()))
+    , reactor_backend(create_reactor_backend_option(*this))
     , async_workers_cpuset(*this, "async-workers-cpuset", resource::cpuset{},
                 "CPUs to use (in cpuset(7) format) for backend's async workers."
                 " Only applicable to, and required by, the asymmetric_io_uring reactor backend (see --reactor-backend)."
@@ -4402,9 +4455,6 @@ unsigned smp::adjust_max_networking_aio_io_control_blocks(unsigned network_iocbs
 
 void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_opts)
 {
-    // Line-buffer stdout, even into a file: a process that dies in startup
-    // (rte_exit, abort, a kill) keeps the lines it printed before.
-    setvbuf(stdout, nullptr, _IOLBF, 0);
     // Install the crypto provider before anything else, so it is
     // available to all reactors from the moment they start.
     internal::crypto::set_provider(reactor_opts.crypto_provider.get_selected_candidate()());
@@ -4459,6 +4509,7 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
     resource::configuration rc;
 
     rc.overcommit = reactor_opts.overprovisioned;
+    rc.thread_affinity = thread_affinity;
 
     smp::_tmain = std::this_thread::get_id();
     resource::cpuset cpu_set = get_current_cpuset();
@@ -4674,11 +4725,7 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
         for (auto&& a : allocations) {
             cpus[a.cpu_id] = true;
         }
-        std::optional<std::string> allow;
-        if (native_stack && native_stack->dpdk_opts.dpdk_allow) {
-            allow = native_stack->dpdk_opts.dpdk_allow.get_value();
-        }
-        dpdk::eal::init(cpus, reactor_opts._argv0, hugepages_path, native_stack ? bool(native_stack->dpdk_pmd) : false, allow);
+        dpdk::eal::init(cpus, reactor_opts._argv0, hugepages_path, native_stack ? bool(native_stack->dpdk_pmd) : false);
     }
 #endif
 
@@ -4827,15 +4874,6 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
         });
     }
 
-#ifdef SEASTAR_HAVE_DPDK
-    if (_using_dpdk) {
-        auto it = _thread_loops.begin();
-        RTE_LCORE_FOREACH_WORKER(i) {
-            rte_eal_remote_launch(dpdk_thread_adaptor, static_cast<void*>(&*(it++)), i);
-        }
-    }
-#endif
-
     init_default_smp_service_group(0);
     lowres_clock::update();
 
@@ -4851,6 +4889,15 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
 
     reactors[0] = &engine();
     alloc_io_queues(0);
+
+#ifdef SEASTAR_HAVE_DPDK
+    if (_using_dpdk) {
+        auto it = _thread_loops.begin();
+        RTE_LCORE_FOREACH_WORKER(i) {
+            rte_eal_remote_launch(dpdk_thread_adaptor, static_cast<void*>(&*(it++)), i);
+        }
+    }
+#endif
 
     allocate_qs_owner(0);
     reactors_registered.arrive_and_wait();
@@ -5039,8 +5086,32 @@ steady_clock_type::duration reactor::total_idle_time() const {
     return _total_idle;
 }
 
+void reactor::mark_idle(sched_clock::time_point t) noexcept {
+    _idle_end = t;
+    if (!_idle_start) {
+        _idle_start = t;
+    }
+}
+
+void reactor::update_idle() noexcept {
+    if (_idle_start) {
+        _total_idle += _idle_end - *_idle_start;
+        _idle_start = _idle_end;
+    }
+}
+
+void reactor::end_idle() noexcept {
+    update_idle();
+    _idle_start.reset();
+}
+
 steady_clock_type::duration reactor::total_busy_time() const {
-    return now() - _start_time - _total_idle;
+    // Busy time is exported as a counter, so it must never decrease. While the
+    // reactor is idle it holds at its value from the start of the idle period.
+    // Ending the period adds at most the time elapsed since then to _total_idle,
+    // so the value can only go up from there.
+    auto end = _idle_start ? *_idle_start : now();
+    return end - _start_time - _total_idle;
 }
 
 steady_clock_type::duration reactor::total_awake_time() const {

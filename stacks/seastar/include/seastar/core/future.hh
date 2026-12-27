@@ -355,17 +355,17 @@ public:
     }
     void uninitialized_emplace() {
     }
-    void uninitialized_set_from_tuple(std::tuple<>&& v) {
+    void uninitialized_set_from_tuple(std::tuple<>&&) {
     }
-    void uninitialized_set_from_tuple(const std::tuple<>& v) {
+    void uninitialized_set_from_tuple(const std::tuple<>&) {
     }
     void uninitialized_set_loose_type_conversion() {
     }
     void uninitialized_set_loose_type_conversion(internal::monostate) {
     }
-    void uninitialized_set_loose_type_conversion(std::tuple<>&& v) {
+    void uninitialized_set_loose_type_conversion(std::tuple<>&&) {
     }
-    void uninitialized_set_loose_type_conversion(const std::tuple<>& v) {
+    void uninitialized_set_loose_type_conversion(const std::tuple<>&) {
     }
     internal::monostate& uninitialized_get() {
         return _v;
@@ -410,7 +410,7 @@ static constexpr bool is_tuple_effectively_trivially_move_constructible_and_dest
 // to rvalues. This helper handles both references to callable objects such as lambdas,
 // copying them, and references to functions, decaying them to function pointers.
 template <typename Func>
-static constexpr auto func_to_rvalue(Func&& func) {
+constexpr auto func_to_rvalue(Func&& func) {
     static_assert(std::is_lvalue_reference_v<Func>, "call with lvalue reference");
     if constexpr (std::is_function_v<std::remove_reference_t<Func>>) {
         // return decayed function pointer
@@ -548,8 +548,20 @@ protected:
     future_state_base(nested_exception_marker, future_state_base&& n, future_state_base&& old) noexcept;
     ~future_state_base() noexcept = default;
 
-    void rethrow_exception() &&;
-    void rethrow_exception() const&;
+    // These functions throw the exception when a coroutine co_awaits a
+    // failed future, or when get() is called on one. They must be inlined
+    // into their caller: as separate functions, they add a frame for the
+    // unwinder to go through, and a cleanup of the temporary exception_ptr,
+    // which makes the unwinder stop and restart, and both make catching
+    // the exception much slower. Neither GCC nor Clang inlines them
+    // without always_inline.
+    [[gnu::always_inline]] [[noreturn]] void rethrow_exception() && {
+        // Move ex out so future::~future() knows we've handled it
+        std::rethrow_exception(std::move(*this).get_exception());
+    }
+    [[gnu::always_inline]] [[noreturn]] void rethrow_exception() const& {
+        std::rethrow_exception(_u.ex);
+    }
 
 public:
 
@@ -588,6 +600,8 @@ public:
 };
 
 namespace internal {
+template <bool CheckPreempt, typename T>
+struct awaiter;
 void report_failed_future(const std::exception_ptr& ex) noexcept;
 void report_failed_future(const future_state_base& state) noexcept;
 void report_failed_future(future_state_base::any&& state) noexcept;
@@ -1547,6 +1561,8 @@ private:
 
     template<typename... U>
     friend class shared_future;
+    template <bool, typename>
+    friend struct internal::awaiter;
 public:
     /// \brief The data type carried by the future.
     using value_type = internal::future_stored_type_t<T>;

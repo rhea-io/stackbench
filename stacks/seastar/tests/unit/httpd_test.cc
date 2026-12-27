@@ -45,7 +45,10 @@
 #include <seastar/util/short_streams.hh>
 #include <seastar/util/string_utils.hh>
 #include <seastar/http/internal/content_source.hh>
+#include <seastar/core/abort_on_expiry.hh>
+#include <seastar/core/with_timeout.hh>
 #include <seastar/util/closeable.hh>
+#include <seastar/util/defer.hh>
 #include <seastar/net/tls.hh>
 
 using namespace seastar;
@@ -637,8 +640,6 @@ public:
         return do_with(loopback_connection_factory(1), foreign_ptr<shared_ptr<http_server>>(make_shared<http_server>("test")),
                 [reader, &write_func] (loopback_connection_factory& lcf, auto& server) {
             return do_with(loopback_socket_impl(lcf), [&server, &lcf, reader, &write_func](loopback_socket_impl& lsi) {
-                httpd::http_server_tester::listeners(*server).emplace_back(lcf.get_server_socket());
-
                 auto client = seastar::async([&lsi, reader] {
                     connected_socket c_socket = lsi.connect(socket_address(ipv4_addr()), socket_address(ipv4_addr())).get();
                     input_stream<char> input(c_socket.input());
@@ -656,7 +657,7 @@ public:
                     }
                 });
 
-                auto server_setup = seastar::async([&server, &write_func] {
+                auto server_setup = seastar::async([&server, &lcf, &write_func] {
                     class test_handler : public handler_base {
                         size_t count = 0;
                         http_server& _server;
@@ -678,7 +679,10 @@ public:
                     };
                     auto handler = new test_handler(*server, std::move(write_func));
                     server->_routes.put(GET, "/test", handler);
-                    when_all(server->do_accepts(0), handler->wait_for_message()).get();
+                    // Accepting starts here, once the route is in place, so that a request
+                    // cannot arrive before there is something to answer it.
+                    server->listen(lcf.get_server_socket()).get();
+                    handler->wait_for_message().get();
                 });
                 return when_all(std::move(client), std::move(server_setup));
             }).discard_result().then_wrapped([&server] (auto f) {
@@ -691,8 +695,6 @@ public:
         return do_with(loopback_connection_factory(1), foreign_ptr<shared_ptr<http_server>>(make_shared<http_server>("test")),
                 [tests] (loopback_connection_factory& lcf, auto& server) {
             return do_with(loopback_socket_impl(lcf), [&server, &lcf, tests](loopback_socket_impl& lsi) {
-                httpd::http_server_tester::listeners(*server).emplace_back(lcf.get_server_socket());
-
                 auto client = seastar::async([&lsi, tests] {
                     connected_socket c_socket = lsi.connect(socket_address(ipv4_addr()), socket_address(ipv4_addr())).get();
                     input_stream<char> input(c_socket.input());
@@ -723,7 +725,7 @@ public:
                     }
                 });
 
-                auto server_setup = seastar::async([&server, tests] {
+                auto server_setup = seastar::async([&server, &lcf, tests] {
                     class test_handler : public handler_base {
                         size_t count = 0;
                         http_server& _server;
@@ -747,7 +749,10 @@ public:
                     };
                     auto handler = new test_handler(*server, tests);
                     server->_routes.put(GET, "/test", handler);
-                    when_all(server->do_accepts(0), handler->wait_for_message()).get();
+                    // Accepting starts here, once the route is in place, so that a request
+                    // cannot arrive before there is something to answer it.
+                    server->listen(lcf.get_server_socket()).get();
+                    handler->wait_for_message().get();
                 });
                 return when_all(std::move(client), std::move(server_setup));
             }).discard_result().then_wrapped([&server] (auto f) {
@@ -952,7 +957,7 @@ SEASTAR_TEST_CASE(content_length_limit) {
         loopback_connection_factory lcf(1);
         http_server server("test");
         server.set_content_length_limit(11);
-        httpd::http_server_tester::listeners(server).emplace_back(lcf.get_server_socket());
+        server.listen(lcf.get_server_socket()).get();
 
         future<> client = seastar::async([&lcf] {
             auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
@@ -982,7 +987,6 @@ SEASTAR_TEST_CASE(content_length_limit) {
 
         auto handler = new json_test_handler(json::stream_object("hello"));
         server._routes.put(GET, "/test", handler);
-        server.do_accepts(0).get();
 
         client.get();
         server.stop().get();
@@ -1045,7 +1049,7 @@ SEASTAR_TEST_CASE(test_client_unexpected_reply_status) {
 
         loopback_connection_factory lcf(1);
         http_server server("test");
-        httpd::http_server_tester::listeners(server).emplace_back(lcf.get_server_socket());
+        server.listen(lcf.get_server_socket()).get();
 
         future<> client = seastar::async([&lcf] {
             auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
@@ -1071,7 +1075,6 @@ SEASTAR_TEST_CASE(test_client_unexpected_reply_status) {
         });
 
         server._routes.put(GET, "/test", new handl());
-        server.do_accepts(0).get();
         client.get();
         server.stop().get();
     });
@@ -1221,6 +1224,112 @@ SEASTAR_TEST_CASE(test_client_chunked_body_ends_early) {
         });
 
         when_all(std::move(client), std::move(server)).discard_result().get();
+    });
+}
+
+// A reply body without a length or chunked framing runs until the server closes the
+// connection: the handler gets all of it, and the connection is not reused.
+static void check_close_delimited_reply_body(sstring framing_lines) {
+    loopback_connection_factory lcf(1);
+    auto ss = lcf.get_server_socket();
+    const sstring body = "a body that ends when the connection does";
+    future<> server = ss.accept().then([&body, framing_lines] (accept_result ar) {
+        return seastar::async([sk = std::move(ar.connection), &body, framing_lines] () mutable {
+            input_stream<char> in = sk.input();
+            output_stream<char> out = sk.output();
+            read_simple_http_request(in);
+            out.write(sstring("HTTP/1.1 200 OK\r\nHost: localhost\r\n") + framing_lines + "\r\n" + body).get();
+            out.flush().get();
+            out.close().get();
+        });
+    }).then([&ss] {
+        return ss.accept().then([] (accept_result ar) {
+            return seastar::async([sk = std::move(ar.connection)] () mutable {
+                input_stream<char> in = sk.input();
+                output_stream<char> out = sk.output();
+                read_simple_http_request(in);
+                out.write(sstring("HTTP/1.1 200 OK\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")).get();
+                out.flush().get();
+                out.close().get();
+            });
+        });
+    });
+
+    auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
+    auto stop = defer([&] () noexcept {
+        cln.close().get();
+        ss.abort_accept();
+        server.handle_exception([] (auto) {}).get();
+    });
+    sstring got;
+    cln.make_request(http::request::make("GET", "test", "/test"), [&got] (const http::reply&, input_stream<char>&& in) {
+        return do_with(std::move(in), [&got] (auto& in) {
+            return util::read_entire_stream_contiguous(in).then([&got] (sstring s) {
+                got = std::move(s);
+            });
+        });
+    }).get();
+    BOOST_REQUIRE_EQUAL(got, body);
+    cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply&, input_stream<char>&&) {
+        return make_ready_future<>();
+    }).get();
+    BOOST_REQUIRE_EQUAL(cln.total_new_connections_nr(), 2);
+}
+
+SEASTAR_THREAD_TEST_CASE(test_client_reads_close_delimited_reply_body) {
+    check_close_delimited_reply_body("");
+    // A transfer coding without chunked last does not frame the body either (RFC 9112 6.3).
+    check_close_delimited_reply_body("Transfer-Encoding: gzip\r\n");
+    // Transfer-Encoding overrides Content-Length (RFC 9112 6.3).
+    check_close_delimited_reply_body("Transfer-Encoding: gzip\r\nContent-Length: 4\r\n");
+}
+
+// A final reply instead of 100 Continue leaves the request body unsent, while the server
+// may still be reading it, so the connection must not carry the next request.
+SEASTAR_TEST_CASE(test_client_drops_connection_after_refused_expect_continue) {
+    return seastar::async([] {
+        loopback_connection_factory lcf(1);
+        auto ss = lcf.get_server_socket();
+        auto serve = [] (accept_result ar, sstring first_reply) {
+            return seastar::async([sk = std::move(ar.connection), first_reply] () mutable {
+                input_stream<char> in = sk.input();
+                output_stream<char> out = sk.output();
+                read_simple_http_request(in);
+                out.write(first_reply).get();
+                out.flush().get();
+                // Whatever arrives next is a request the client should not have sent here.
+                while (!in.read().get().empty()) {
+                    out.write(sstring("HTTP/1.1 200 OK\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")).get();
+                    out.flush().get();
+                }
+                out.close().get();
+            });
+        };
+        future<> server = ss.accept().then([&ss, serve] (accept_result ar) {
+            auto first = serve(std::move(ar), "HTTP/1.1 417 Expectation Failed\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+            auto second = ss.accept().then([serve] (accept_result ar) {
+                return serve(std::move(ar), "HTTP/1.1 200 OK\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+            }).handle_exception([] (auto) {});
+            return when_all_succeed(std::move(first), std::move(second)).discard_result();
+        });
+
+        auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
+        auto req = http::request::make("PUT", "test", "/test");
+        req._headers["Expect"] = "100-continue";
+        req.write_body("txt", sstring("a body the server never asked for"));
+        cln.make_request(std::move(req), [] (const http::reply& rep, input_stream<char>&&) {
+            BOOST_REQUIRE_EQUAL(rep._status, http::reply::status_type::expectation_failed);
+            return make_ready_future<>();
+        }).get();
+        cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply& rep, input_stream<char>&&) {
+            BOOST_REQUIRE_EQUAL(rep._status, http::reply::status_type::ok);
+            return make_ready_future<>();
+        }).get();
+        BOOST_REQUIRE_EQUAL(cln.total_new_connections_nr(), 2);
+
+        cln.close().get();
+        ss.abort_accept();
+        server.get();
     });
 }
 
@@ -1653,13 +1762,546 @@ SEASTAR_TEST_CASE(test_client_retry_body_ends_early) {
     });
 }
 
+// Returns false when the client closed the connection before sending a request.
+static bool read_http_request_or_eof(input_stream<char>& in) {
+    sstring req;
+    while (!req.ends_with("\r\n\r\n")) {
+        auto r = in.read().get();
+        if (r.empty()) {
+            return false;
+        }
+        req += sstring(r.get(), r.size());
+    }
+    return true;
+}
+
+// Answers requests with `replies` in order, on as many connections as the client opens,
+// so a test can count the client's connections instead of hanging on an unanswered dial.
+// Ends after abort_accept() once the client has closed every connection.
+static future<> serve_replies(server_socket& ss, std::vector<sstring> replies) {
+    return seastar::async([&ss, replies = std::move(replies)] {
+        size_t next = 0;
+        std::vector<future<>> connections;
+        while (true) {
+            accept_result ar;
+            try {
+                ar = ss.accept().get();
+            } catch (...) {
+                break;
+            }
+            connections.push_back(seastar::async([sk = std::move(ar.connection), &replies, &next] () mutable {
+                input_stream<char> in = sk.input();
+                output_stream<char> out = sk.output();
+                try {
+                    while (next < replies.size() && read_http_request_or_eof(in)) {
+                        out.write(replies[next++]).get();
+                        out.flush().get();
+                    }
+                } catch (...) {
+                    // The client is allowed to drop the connection mid-reply.
+                }
+                out.close().handle_exception([] (auto) {}).get();
+            }));
+        }
+        when_all(connections.begin(), connections.end()).discard_result().get();
+    });
+}
+
+static sstring make_reply(sstring status, size_t body_length) {
+    return format("HTTP/1.1 {}\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}", status, body_length, sstring(body_length, 'a'));
+}
+
+// An unexpected status leaves a short body unread, which is drained to keep the
+// connection.
+SEASTAR_TEST_CASE(test_client_keeps_connection_after_unexpected_status) {
+    return seastar::async([] {
+        loopback_connection_factory lcf(1);
+        auto ss = lcf.get_server_socket();
+        auto server = serve_replies(ss, {make_reply("404 Not Found", 64), make_reply("200 OK", 0)});
+
+        auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
+        auto stop = defer([&] () noexcept {
+            cln.close().get();
+            ss.abort_accept();
+            server.get();
+        });
+        BOOST_REQUIRE_THROW(cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply&, input_stream<char>&&) {
+            BOOST_FAIL("the handler must not see an unexpected status");
+            return make_ready_future<>();
+        }, http::reply::status_type::ok).get(), httpd::unexpected_status_error);
+        cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply&, input_stream<char>&&) {
+            return make_ready_future<>();
+        }, http::reply::status_type::ok).get();
+        BOOST_REQUIRE_EQUAL(cln.total_new_connections_nr(), 1);
+    });
+}
+
+// A handler that failed without reading a short body: the rest is drained to keep the
+// connection.
+SEASTAR_TEST_CASE(test_client_drains_body_after_handler_error) {
+    return seastar::async([] {
+        loopback_connection_factory lcf(1);
+        auto ss = lcf.get_server_socket();
+        auto server = serve_replies(ss, {make_reply("503 Service Unavailable", 64), make_reply("200 OK", 0)});
+
+        auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
+        auto stop = defer([&] () noexcept {
+            cln.close().get();
+            ss.abort_accept();
+            server.get();
+        });
+        BOOST_REQUIRE_THROW(cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply&, input_stream<char>&&) {
+            return make_exception_future<>(std::runtime_error("refused"));
+        }).get(), std::runtime_error);
+        cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply& rep, input_stream<char>&&) {
+            BOOST_REQUIRE_EQUAL(rep._status, http::reply::status_type::ok);
+            return make_ready_future<>();
+        }).get();
+        BOOST_REQUIRE_EQUAL(cln.total_new_connections_nr(), 1);
+    });
+}
+
+// A handler that throws instead of returning a failed future gets the same treatment:
+// the rest of the body is drained, so the next request does not read it as a reply.
+SEASTAR_TEST_CASE(test_client_drains_body_after_handler_throws) {
+    return seastar::async([] {
+        loopback_connection_factory lcf(1);
+        auto ss = lcf.get_server_socket();
+        auto server = serve_replies(ss, {make_reply("503 Service Unavailable", 64), make_reply("200 OK", 0)});
+
+        auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
+        auto stop = defer([&] () noexcept {
+            cln.close().get();
+            ss.abort_accept();
+            server.get();
+        });
+        BOOST_REQUIRE_THROW(cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply&, input_stream<char>&&) -> future<> {
+            throw std::runtime_error("refused");
+        }).get(), std::runtime_error);
+        cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply& rep, input_stream<char>&&) {
+            BOOST_REQUIRE_EQUAL(rep._status, http::reply::status_type::ok);
+            return make_ready_future<>();
+        }).get();
+        BOOST_REQUIRE_EQUAL(cln.total_new_connections_nr(), 1);
+    });
+}
+
+// A chunked body that breaks its framing leaves no way to find where the next reply
+// starts, so the connection is dropped even though the handler read to the error, and
+// even with no limit on draining.
+SEASTAR_THREAD_TEST_CASE(test_client_drops_connection_after_bad_chunk) {
+    loopback_connection_factory lcf(1);
+    auto ss = lcf.get_server_socket();
+    auto server = serve_replies(ss, {
+        "HTTP/1.1 200 OK\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcdXX",
+        make_reply("200 OK", 0)});
+
+    auto cln = http::client(std::make_unique<loopback_http_factory>(lcf), 1, http::client::retry_requests::no, std::numeric_limits<size_t>::max());
+    auto stop = defer([&] () noexcept {
+        cln.close().get();
+        ss.abort_accept();
+        server.get();
+    });
+    BOOST_REQUIRE_THROW(cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply&, input_stream<char>&& in) {
+        return do_with(std::move(in), [] (auto& in) {
+            return util::read_entire_stream_contiguous(in).discard_result();
+        });
+    }).get(), std::exception);
+    cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply& rep, input_stream<char>&&) {
+        BOOST_REQUIRE_EQUAL(rep._status, http::reply::status_type::ok);
+        return make_ready_future<>();
+    }).get();
+    BOOST_REQUIRE_EQUAL(cln.total_new_connections_nr(), 2);
+}
+
+// A chunked body the handler did not read has no known length, so an unlimited drain
+// limit must not skip it: that skip would read on into the next reply.
+SEASTAR_THREAD_TEST_CASE(test_client_drops_connection_after_unread_chunked_body_unlimited_drain) {
+    loopback_connection_factory lcf(1);
+    auto ss = lcf.get_server_socket();
+    auto server = serve_replies(ss, {
+        "HTTP/1.1 503 Service Unavailable\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n",
+        make_reply("200 OK", 0)});
+
+    auto cln = http::client(std::make_unique<loopback_http_factory>(lcf), 1, http::client::retry_requests::no, std::numeric_limits<size_t>::max());
+    auto stop = defer([&] () noexcept {
+        cln.close().get();
+        ss.abort_accept();
+        server.get();
+    });
+    // That skip would wait for the server to close; the deadline turns it into a failure.
+    abort_on_expiry<lowres_clock> deadline(lowres_clock::now() + std::chrono::seconds(10));
+    BOOST_REQUIRE_THROW(cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply&, input_stream<char>&&) {
+        return make_exception_future<>(std::runtime_error("refused"));
+    }, std::nullopt, &deadline.abort_source()).get(), std::runtime_error);
+    cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply& rep, input_stream<char>&&) {
+        BOOST_REQUIRE_EQUAL(rep._status, http::reply::status_type::ok);
+        return make_ready_future<>();
+    }).get();
+    BOOST_REQUIRE_EQUAL(cln.total_new_connections_nr(), 2);
+}
+
+// An abort that fails a retry attempt ends the request without asking the retry strategy
+// again, as it does for the first attempt.
+SEASTAR_THREAD_TEST_CASE(test_client_no_retry_decision_after_abort_during_retry) {
+    class counting_retry_strategy final : public http::retry_strategy {
+        unsigned& _calls;
+    public:
+        explicit counting_retry_strategy(unsigned& calls) : _calls(calls) {}
+        future<bool> should_retry(std::exception_ptr, unsigned) const override {
+            ++_calls;
+            return make_ready_future<bool>(true);
+        }
+    };
+
+    loopback_connection_factory lcf(1);
+    auto ss = lcf.get_server_socket();
+    auto server = serve_replies(ss, {make_reply("503 Service Unavailable", 0), make_reply("503 Service Unavailable", 0)});
+
+    abort_source as;
+    unsigned calls = 0;
+    counting_retry_strategy strategy(calls);
+    auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
+    auto stop = defer([&] () noexcept {
+        cln.close().get();
+        ss.abort_accept();
+        server.get();
+    });
+    unsigned handled = 0;
+    BOOST_REQUIRE_THROW(cln.make_request(http::request::make("GET", "test", "/test"), [&handled, &as] (const http::reply&, input_stream<char>&&) {
+        if (++handled == 2) {
+            as.request_abort();
+        }
+        return make_exception_future<>(std::runtime_error("refused"));
+    }, strategy, std::nullopt, &as).get(), abort_requested_exception);
+    BOOST_REQUIRE_EQUAL(handled, 2);
+    BOOST_REQUIRE_EQUAL(calls, 1);
+}
+
+// The server closes right after a framed reply, before the client has seen its FIN, and the
+// handler fails with a transport error. The retry that error causes must go out on a new
+// connection, not on this one taken back from the pool.
+SEASTAR_THREAD_TEST_CASE(test_client_retries_transport_error_on_new_connection) {
+    loopback_connection_factory lcf(1);
+    auto ss = lcf.get_server_socket();
+    unsigned accepted = 0;
+    auto reply_and_close = [&accepted] (accept_result ar) {
+        ++accepted;
+        return seastar::async([sk = std::move(ar.connection)] () mutable {
+            input_stream<char> in = sk.input();
+            output_stream<char> out = sk.output();
+            read_simple_http_request(in);
+            out.write(make_reply("200 OK", 0)).get();
+            out.flush().get();
+            out.close().get();
+        });
+    };
+    future<> server = ss.accept().then(reply_and_close).then([&ss, reply_and_close] {
+        return ss.accept().then(reply_and_close);
+    });
+
+    auto cln = http::client(std::make_unique<loopback_http_factory>(lcf), 2, http::client::retry_requests::yes);
+    auto stop = defer([&] () noexcept {
+        cln.close().get();
+        ss.abort_accept();
+        server.handle_exception([] (auto) {}).get();
+    });
+    unsigned handled = 0;
+    BOOST_REQUIRE_EXCEPTION(cln.make_request(http::request::make("GET", "test", "/test"), [&handled] (const http::reply&, input_stream<char>&&) {
+        ++handled;
+        return make_exception_future<>(std::system_error(EPIPE, std::system_category()));
+    }).get(), std::system_error, [] (const std::system_error& e) {
+        return e.code().value() == EPIPE;
+    });
+    BOOST_REQUIRE_EQUAL(handled, 2);
+    BOOST_REQUIRE_EQUAL(accepted, 2);
+}
+
+// The client takes an interim 1xx reply for the reply, so the final reply behind it must
+// not be left on a pooled connection for the next request to read.
+SEASTAR_THREAD_TEST_CASE(test_client_drops_connection_after_interim_reply) {
+    loopback_connection_factory lcf(1);
+    auto ss = lcf.get_server_socket();
+    auto server = serve_replies(ss, {
+        "HTTP/1.1 103 Early Hints\r\nHost: localhost\r\n\r\n" + make_reply("200 OK", 0),
+        make_reply("200 OK", 0)});
+
+    auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
+    auto stop = defer([&] () noexcept {
+        cln.close().get();
+        ss.abort_accept();
+        server.get();
+    });
+    BOOST_REQUIRE_THROW(cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply&, input_stream<char>&&) {
+        return make_ready_future<>();
+    }, http::reply::status_type::ok).get(), httpd::unexpected_status_error);
+    cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply& rep, input_stream<char>&&) {
+        BOOST_REQUIRE_EQUAL(rep._status, http::reply::status_type::ok);
+        return make_ready_future<>();
+    }).get();
+    BOOST_REQUIRE_EQUAL(cln.total_new_connections_nr(), 2);
+}
+
+// Sends one reply with the given framing field lines and body, whose content is "abcd", then
+// a second reply. Valid framing delivers the content and keeps the connection; invalid
+// framing fails the request as a malformed reply and closes the connection (RFC 9112 6.3).
+static void check_reply_framing(sstring status, sstring framing_lines, sstring body, bool valid) {
+    loopback_connection_factory lcf(1);
+    auto ss = lcf.get_server_socket();
+    auto server = serve_replies(ss, {
+        format("HTTP/1.1 {}\r\nHost: localhost\r\n{}\r\n{}", status, framing_lines, body),
+        make_reply("200 OK", 0)});
+
+    auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
+    auto stop = defer([&] () noexcept {
+        cln.close().get();
+        ss.abort_accept();
+        server.get();
+    });
+    // Misread framing waits for bytes that never come; the deadline turns that into a failure.
+    abort_on_expiry<lowres_clock> deadline(lowres_clock::now() + std::chrono::seconds(5));
+    auto first = cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply& rep, input_stream<char>&& in) {
+        if (rep._status != http::reply::status_type::ok) {
+            return make_ready_future<>();
+        }
+        return do_with(std::move(in), [] (auto& in) {
+            return util::read_entire_stream_contiguous(in).then([] (sstring body) {
+                BOOST_REQUIRE_EQUAL(body, "abcd");
+            });
+        });
+    }, std::nullopt, &deadline.abort_source());
+    if (valid) {
+        first.get();
+    } else {
+        BOOST_REQUIRE_THROW(first.get(), httpd::response_parsing_exception);
+    }
+    cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply& rep, input_stream<char>&&) {
+        BOOST_REQUIRE_EQUAL(rep._status, http::reply::status_type::ok);
+        return make_ready_future<>();
+    }).get();
+    BOOST_REQUIRE_EQUAL(cln.total_new_connections_nr(), valid ? 1 : 2);
+}
+
+SEASTAR_THREAD_TEST_CASE(test_client_accepts_valid_content_length) {
+    check_reply_framing("200 OK", "Content-Length: 4\r\n", "abcd", true);
+    // Repeated field lines are joined into a list, valid when all values are equal.
+    check_reply_framing("200 OK", "Content-Length: 4\r\nContent-Length: 4\r\n", "abcd", true);
+    check_reply_framing("200 OK", "Content-Length: 4 ,\t04, ,\r\n", "abcd", true);
+}
+
+SEASTAR_THREAD_TEST_CASE(test_client_rejects_invalid_content_length) {
+    for (auto lines : {"Content-Length: 4x\r\n", "Content-Length: 4\r\nContent-Length: 5\r\n", "Content-Length: 4 4\r\n",
+            "Content-Length: +4\r\n", "Content-Length: -4\r\n", "Content-Length:\r\n", "Content-Length: ,\r\n",
+            "Content-Length: 99999999999999999999999\r\n"}) {
+        BOOST_TEST_MESSAGE(lines);
+        check_reply_framing("200 OK", lines, "abcd", false);
+    }
+}
+
+// The body is chunked-framed when chunked is the final transfer coding (RFC 9112 6.3);
+// codings before it are left for the handler.
+SEASTAR_THREAD_TEST_CASE(test_client_reads_chunked_framed_reply_body) {
+    for (auto coding : {"chunked", "Chunked", "chunked ,", "gzip, chunked"}) {
+        BOOST_TEST_MESSAGE(coding);
+        check_reply_framing("200 OK", format("Transfer-Encoding: {}\r\n", coding), "4\r\nabcd\r\n0\r\n\r\n", true);
+    }
+}
+
+// A 204 has no body whatever its Content-Length says (RFC 9112 6.3), so a value that would
+// be invalid elsewhere neither fails the reply nor costs the connection.
+SEASTAR_THREAD_TEST_CASE(test_client_ignores_content_length_of_bodiless_reply) {
+    loopback_connection_factory lcf(1);
+    auto ss = lcf.get_server_socket();
+    auto server = serve_replies(ss, {"HTTP/1.1 204 No Content\r\nHost: localhost\r\nContent-Length: 4x\r\n\r\n", make_reply("200 OK", 0)});
+
+    auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
+    auto stop = defer([&] () noexcept {
+        cln.close().get();
+        ss.abort_accept();
+        server.get();
+    });
+    for (auto status : {http::reply::status_type::no_content, http::reply::status_type::ok}) {
+        cln.make_request(http::request::make("GET", "test", "/test"), [status] (const http::reply& rep, input_stream<char>&&) {
+            BOOST_REQUIRE_EQUAL(rep._status, status);
+            return make_ready_future<>();
+        }).get();
+    }
+    BOOST_REQUIRE_EQUAL(cln.total_new_connections_nr(), 1);
+}
+
+// An abort that comes while the retry strategy decides ends the request with the abort,
+// and the request is not sent again.
+SEASTAR_THREAD_TEST_CASE(test_client_no_retry_after_abort_during_should_retry) {
+    class aborting_retry_strategy final : public http::retry_strategy {
+        abort_source& _as;
+    public:
+        explicit aborting_retry_strategy(abort_source& as) : _as(as) {}
+        future<bool> should_retry(std::exception_ptr, unsigned) const override {
+            _as.request_abort();
+            return make_ready_future<bool>(true);
+        }
+    };
+
+    loopback_connection_factory lcf(1);
+    auto ss = lcf.get_server_socket();
+    auto server = serve_replies(ss, {make_reply("503 Service Unavailable", 0), make_reply("200 OK", 0)});
+
+    abort_source as;
+    aborting_retry_strategy strategy(as);
+    auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
+    auto stop = defer([&] () noexcept {
+        cln.close().get();
+        ss.abort_accept();
+        server.get();
+    });
+    unsigned handled = 0;
+    BOOST_REQUIRE_THROW(cln.make_request(http::request::make("GET", "test", "/test"), [&handled] (const http::reply& rep, input_stream<char>&&) {
+        ++handled;
+        if (rep._status != http::reply::status_type::ok) {
+            return make_exception_future<>(std::runtime_error("refused"));
+        }
+        return make_ready_future<>();
+    }, strategy, std::nullopt, &as).get(), abort_requested_exception);
+    BOOST_REQUIRE_EQUAL(handled, 1);
+}
+
+// A pooled connection the server closes leaves the pool by itself, so the next request
+// dials instead of failing on it.
+SEASTAR_TEST_CASE(test_client_drops_pooled_connection_closed_by_server) {
+    return seastar::async([] {
+        loopback_connection_factory lcf(1);
+        auto ss = lcf.get_server_socket();
+        // The first connection is closed only once it is in the pool, not while in use.
+        promise<> pooled;
+        auto reply_once = [] (accept_result ar, future<> close_when) {
+            return seastar::async([sk = std::move(ar.connection), close_when = std::move(close_when)] () mutable {
+                input_stream<char> in = sk.input();
+                output_stream<char> out = sk.output();
+                read_simple_http_request(in);
+                out.write(make_reply("200 OK", 0)).get();
+                out.flush().get();
+                close_when.get();
+                out.close().get();
+            });
+        };
+        future<> server = ss.accept().then([&pooled, reply_once] (accept_result ar) {
+            return reply_once(std::move(ar), pooled.get_future());
+        }).then([&ss, reply_once] {
+            return ss.accept().then([reply_once] (accept_result ar) {
+                return reply_once(std::move(ar), make_ready_future<>());
+            });
+        });
+
+        auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
+        bool released = false;
+        auto release = [&pooled, &released] {
+            if (!released) {
+                released = true;
+                pooled.set_value();
+            }
+        };
+        auto stop = defer([&] () noexcept {
+            release();
+            cln.close().get();
+            ss.abort_accept();
+            server.handle_exception([] (auto) {}).get();
+        });
+        auto send_request = [&cln] {
+            cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply& rep, input_stream<char>&&) {
+                BOOST_REQUIRE_EQUAL(rep._status, http::reply::status_type::ok);
+                return make_ready_future<>();
+            }).get();
+        };
+        send_request();
+        BOOST_REQUIRE_EQUAL(cln.idle_connections_nr(), 1);
+        release();
+        for (int i = 0; i < 200 && cln.idle_connections_nr() != 0; i++) {
+            seastar::sleep(std::chrono::milliseconds(10)).get();
+        }
+        BOOST_REQUIRE_EQUAL(cln.idle_connections_nr(), 0);
+        send_request();
+        BOOST_REQUIRE_EQUAL(cln.total_new_connections_nr(), 2);
+    });
+}
+
+// A connection the server shuts down while a request is still using it is closed when the
+// request ends, not put into the pool, where dropping its last reference would destroy it
+// without closing it. The server sees the client close its side.
+SEASTAR_THREAD_TEST_CASE(test_client_closes_connection_shut_down_while_in_use) {
+    loopback_connection_factory lcf(1);
+    auto ss = lcf.get_server_socket();
+    promise<> server_closed;
+    promise<> client_closed;
+    // Set while the server waits for the client to close, so teardown can stop that wait.
+    connected_socket* waiting = nullptr;
+    auto server = ss.accept().then([&server_closed, &client_closed, &waiting] (accept_result ar) {
+        return seastar::async([sk = std::move(ar.connection), &server_closed, &client_closed, &waiting] () mutable {
+            input_stream<char> in = sk.input();
+            output_stream<char> out = sk.output();
+            read_simple_http_request(in);
+            out.write(make_reply("200 OK", 0)).get();
+            out.flush().get();
+            out.close().get();
+            server_closed.set_value();
+            waiting = &sk;
+            auto stop_waiting = defer([&waiting] () noexcept { waiting = nullptr; });
+            while (!in.read().get().empty()) {
+            }
+            client_closed.set_value();
+        });
+    });
+
+    auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
+    auto stop = defer([&] () noexcept {
+        if (waiting) {
+            waiting->shutdown_input();
+        }
+        cln.close().get();
+        ss.abort_accept();
+        server.handle_exception([] (auto) {}).get();
+    });
+    auto deadline = lowres_clock::now() + std::chrono::seconds(10);
+    with_timeout(deadline, cln.make_request(http::request::make("GET", "test", "/test"), [&server_closed] (const http::reply& rep, input_stream<char>&&) {
+        // Finish only once the shutdown has reached the client.
+        return server_closed.get_future().then([] {
+            return seastar::sleep(std::chrono::milliseconds(10));
+        });
+    })).get();
+    BOOST_REQUIRE_EQUAL(cln.idle_connections_nr(), 0);
+    with_timeout(deadline, client_closed.get_future()).get();
+}
+
+// A handler that failed with more body unread than is worth draining leaves the
+// connection mid-reply, so it cannot be reused.
+SEASTAR_TEST_CASE(test_client_drops_connection_after_handler_error_mid_body) {
+    return seastar::async([] {
+        loopback_connection_factory lcf(1);
+        auto ss = lcf.get_server_socket();
+        auto server = serve_replies(ss, {make_reply("200 OK", 256 * 1024), make_reply("200 OK", 0)});
+
+        auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
+        auto stop = defer([&] () noexcept {
+            cln.close().get();
+            ss.abort_accept();
+            server.get();
+        });
+        BOOST_REQUIRE_THROW(cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply&, input_stream<char>&&) {
+            return make_exception_future<>(std::runtime_error("gave up"));
+        }).get(), std::runtime_error);
+        cln.make_request(http::request::make("GET", "test", "/test"), [] (const http::reply&, input_stream<char>&&) {
+            return make_ready_future<>();
+        }).get();
+        BOOST_REQUIRE_EQUAL(cln.total_new_connections_nr(), 2);
+    });
+}
+
 SEASTAR_TEST_CASE(test_100_continue) {
     return seastar::async([] {
         loopback_connection_factory lcf(1);
         http_server server("test");
         server.set_content_length_limit(11);
         loopback_socket_impl lsi(lcf);
-        httpd::http_server_tester::listeners(server).emplace_back(lcf.get_server_socket());
+        server.listen(lcf.get_server_socket()).get();
         future<> client = seastar::async([&lsi] {
             connected_socket c_socket = lsi.connect(socket_address(ipv4_addr()), socket_address(ipv4_addr())).get();
             input_stream<char> input(c_socket.input());
@@ -1720,7 +2362,6 @@ SEASTAR_TEST_CASE(test_100_continue) {
 
         auto handler = new json_test_handler(json::stream_object("hello"));
         server._routes.put(GET, "/test", handler);
-        server.do_accepts(0).get();
 
         client.get();
         server.stop().get();
@@ -1734,7 +2375,7 @@ SEASTAR_TEST_CASE(test_unparsable_request) {
         loopback_connection_factory lcf(1);
         http_server server("test");
         loopback_socket_impl lsi(lcf);
-        httpd::http_server_tester::listeners(server).emplace_back(lcf.get_server_socket());
+        server.listen(lcf.get_server_socket()).get();
         future<> client = seastar::async([&lsi] {
             connected_socket c_socket = lsi.connect(socket_address(ipv4_addr()), socket_address(ipv4_addr())).get();
             input_stream<char> input(c_socket.input());
@@ -1752,7 +2393,6 @@ SEASTAR_TEST_CASE(test_unparsable_request) {
 
         auto handler = new json_test_handler(json::stream_object("hello"));
         server._routes.put(GET, "/test", handler);
-        server.do_accepts(0).get();
 
         client.get();
         server.stop().get();
@@ -1837,7 +2477,7 @@ future<> check_http_reply(std::vector<sstring>&& req_parts, std::vector<std::str
             configure_server(server);
         }
         loopback_socket_impl lsi(lcf);
-        httpd::http_server_tester::listeners(server).emplace_back(lcf.get_server_socket());
+        server.listen(lcf.get_server_socket()).get();
         future<> client = seastar::async([req_parts = std::move(req_parts), resp_parts = std::move(resp_parts),
                 absent_parts = std::move(absent_parts), &lsi] {
             connected_socket c_socket = lsi.connect(socket_address(ipv4_addr()), socket_address(ipv4_addr())).get();
@@ -1862,7 +2502,6 @@ future<> check_http_reply(std::vector<sstring>&& req_parts, std::vector<std::str
         });
 
         server._routes.put(GET, "/test", handl);
-        server.do_accepts(0).get();
 
         client.get();
         server.stop().get();
@@ -1874,7 +2513,7 @@ future<> head_handler_no_body(bool chunked) {
         loopback_connection_factory lcf(1);
         http_server server("test");
         loopback_socket_impl lsi(lcf);
-        httpd::http_server_tester::listeners(server).emplace_back(lcf.get_server_socket());
+        server.listen(lcf.get_server_socket()).get();
 
         future<> client = seastar::async([&lsi, chunked] {
             connected_socket c_socket = lsi.connect(socket_address(ipv4_addr()), socket_address(ipv4_addr())).get();
@@ -1912,7 +2551,6 @@ future<> head_handler_no_body(bool chunked) {
         });
 
         server._routes.put(HEAD, "/test", new echo_string_handler(chunked));
-        server.do_accepts(0).get();
 
         client.get();
         server.stop().get();
@@ -1934,7 +2572,7 @@ static future<> test_basic_content(bool streamed, bool chunked_reply) {
         if (streamed) {
             server.set_content_streaming(true);
         }
-        httpd::http_server_tester::listeners(server).emplace_back(lcf.get_server_socket());
+        server.listen(lcf.get_server_socket()).get();
         future<> client = seastar::async([&lcf, chunked_reply] {
             auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
 
@@ -2108,7 +2746,6 @@ static future<> test_basic_content(bool streamed, bool chunked_reply) {
             handler = new echo_string_handler(chunked_reply);
         }
         server._routes.put(GET, "/test", handler);
-        server.do_accepts(0).get();
 
         client.get();
         server.stop().get();
@@ -2296,7 +2933,7 @@ SEASTAR_TEST_CASE(case_insensitive_header_reply) {
 SEASTAR_THREAD_TEST_CASE(multiple_connections) {
     loopback_connection_factory lcf = loopback_connection_factory::with_pending_capacity(this_smp_shard_count() + 1, 1);
     http_server server("test");
-    httpd::http_server_tester::listeners(server).emplace_back(lcf.get_server_socket());
+    server.listen(lcf.get_server_socket()).get();
     socket_address addr{ipv4_addr()};
 
     std::vector<connected_socket> socks;
@@ -2305,7 +2942,6 @@ SEASTAR_THREAD_TEST_CASE(multiple_connections) {
         socks.push_back(loopback_socket_impl(lcf).connect(addr, addr).get());
     }
 
-    server.do_accepts(0).get();
     server.stop().get();
     lcf.destroy_all_shards().get();
 }
@@ -2523,7 +3159,7 @@ SEASTAR_TEST_CASE(test_redirect_exception) {
 
         loopback_connection_factory lcf(1);
         http_server server("test");
-        httpd::http_server_tester::listeners(server).emplace_back(lcf.get_server_socket());
+        server.listen(lcf.get_server_socket()).get();
 
         future<> client = seastar::async([&lcf] {
             auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
@@ -2550,7 +3186,6 @@ SEASTAR_TEST_CASE(test_redirect_exception) {
 
         server._routes.put(GET, "/perm", new perm_handle());
         server._routes.put(GET, "/temp", new temp_handle());
-        server.do_accepts(0).get();
         client.get();
         server.stop().get();
     });
@@ -2589,7 +3224,7 @@ SEASTAR_TEST_CASE(test_redirect_exception_sync_throw) {
 
         loopback_connection_factory lcf(1);
         http_server server("test");
-        httpd::http_server_tester::listeners(server).emplace_back(lcf.get_server_socket());
+        server.listen(lcf.get_server_socket()).get();
 
         future<> client = seastar::async([&lcf] {
             auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
@@ -2611,7 +3246,6 @@ SEASTAR_TEST_CASE(test_redirect_exception_sync_throw) {
         });
 
         server._routes.put(GET, "/sync", new sync_redirect_handle());
-        server.do_accepts(0).get();
         client.get();
         server.stop().get();
     });
@@ -2788,6 +3422,12 @@ future<> test_client_close_connection(bool chunked) {
                     } catch (...) {
                         break;
                     }
+                }
+                // A keep-alive server keeps the connection until the client closes it. Closing
+                // it here would race the client's second request, which reuses the connection.
+                try {
+                    while (!in.read().get().empty()) {}
+                } catch (...) {
                 }
                 out.close().handle_exception_type([](std::system_error& ex){
                     if (ex.code().value() == EPIPE) {
@@ -3077,7 +3717,7 @@ SEASTAR_TEST_CASE(test_request_scheduling_group) {
             }, "txt"));
 
             server.listen(addr, lo, server_creds).get();
-            auto actual_addr = http_server_tester::listeners(server)[0].local_address();
+            auto actual_addr = server.listening_addresses().front();
 
             // Run the client in a separate fiber so the reactor can
             // interleave client and server TLS handshake progress.
@@ -3156,7 +3796,7 @@ SEASTAR_TEST_CASE(test_mtls_dn_propagation) {
         }, "txt"));
 
         server.listen(addr, lo, server_creds).get();
-        auto actual_addr = http_server_tester::listeners(server)[0].local_address();
+        auto actual_addr = server.listening_addresses().front();
 
         // Run the client in a separate fiber so the reactor can
         // interleave client and server TLS handshake progress.
@@ -3226,7 +3866,7 @@ SEASTAR_TEST_CASE(test_mtls_san_propagation) {
         }, "txt"));
 
         server.listen(addr, lo, server_creds).get();
-        auto actual_addr = http_server_tester::listeners(server)[0].local_address();
+        auto actual_addr = server.listening_addresses().front();
 
         future<> client_fiber = seastar::async([&] {
             auto c_socket = tls::connect(client_creds, actual_addr,
@@ -3284,7 +3924,7 @@ SEASTAR_TEST_CASE(test_tls_handshake_error_metric) {
         }, "txt"));
 
         server.listen(addr, lo, server_creds).get();
-        auto actual_addr = http_server_tester::listeners(server)[0].local_address();
+        auto actual_addr = server.listening_addresses().front();
 
         BOOST_REQUIRE_EQUAL(server.tls_handshake_errors(), 0u);
 
@@ -3333,3 +3973,464 @@ SEASTAR_TEST_CASE(test_tls_handshake_error_metric) {
         server.stop().get();
     });
 }
+
+// Serve /test on a fresh listener, for as long as the returned abort_source is not
+// aborted, and hand back the address it was given.
+static socket_address serve_on_ephemeral_port(http_server& server, abort_source& as,
+        future<>& served, const char* address = "127.0.0.1") {
+    listen_options lo;
+    lo.reuse_address = true;
+    lo.set_fixed_cpu(this_shard_id());
+    auto listener = server.bind(socket_address(ipv4_addr(address, 0)), lo).get();
+    // The address is live as soon as bind() resolves, whether or not anything is being
+    // accepted on it yet.
+    auto addr = listener.address();
+    BOOST_REQUIRE_EQUAL(server.listening_addresses().size(), 1u);
+    served = listener.serve(as);
+    return addr;
+}
+
+static sstring get_test_response(socket_address addr) {
+    auto c_socket = connect(addr).get();
+    auto input = c_socket.input();
+    auto output = c_socket.output();
+    output.write(sstring("GET /test HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")).get();
+    output.flush().get();
+    auto response = util::read_entire_stream_contiguous(input).get();
+    input.close().get();
+    output.close().get();
+    return response;
+}
+
+static void put_hello_route(http_server& server) {
+    server._routes.put(GET, "/test", new function_handler([] (const_req) {
+        return "hello";
+    }, "txt"));
+}
+
+SEASTAR_TEST_CASE(test_aborting_a_listener_stops_serving_its_address) {
+    return seastar::async([] {
+        http_server server("test");
+        put_hello_route(server);
+
+        abort_source as;
+        future<> served = make_ready_future<>();
+        auto addr = serve_on_ephemeral_port(server, as, served);
+        BOOST_REQUIRE(get_test_response(addr).find("hello") != sstring::npos);
+
+        as.request_abort();
+        served.get();
+
+        BOOST_REQUIRE(server.listening_addresses().empty());
+        // Nothing is accepting on it any more.
+        BOOST_REQUIRE_THROW(connect(addr).get(), std::system_error);
+
+        server.stop().get();
+    });
+}
+
+SEASTAR_TEST_CASE(test_aborting_a_listener_leaves_the_others_alone) {
+    return seastar::async([] {
+        http_server server("test");
+        put_hello_route(server);
+
+        listen_options lo;
+        lo.reuse_address = true;
+        lo.set_fixed_cpu(this_shard_id());
+        abort_source removed_as, kept_as;
+        auto removed_listener = server.bind(socket_address(ipv4_addr("127.0.0.1", 0)), lo).get();
+        auto kept_listener = server.bind(socket_address(ipv4_addr("127.0.0.1", 0)), lo).get();
+        auto kept = kept_listener.address();
+        auto removed_served = removed_listener.serve(removed_as);
+        auto kept_served = kept_listener.serve(kept_as);
+
+        BOOST_REQUIRE_EQUAL(server.listening_addresses().size(), 2u);
+
+        removed_as.request_abort();
+        removed_served.get();
+
+        BOOST_REQUIRE_EQUAL(server.listening_addresses().size(), 1u);
+        BOOST_REQUIRE_EQUAL(server.listening_addresses().front(), kept);
+        // The one that stayed is still serving, and the routes and the server itself are
+        // untouched by its neighbour going away.
+        BOOST_REQUIRE(get_test_response(kept).find("hello") != sstring::npos);
+
+        kept_as.request_abort();
+        kept_served.get();
+        server.stop().get();
+    });
+}
+
+SEASTAR_TEST_CASE(test_aborting_a_listener_twice_is_harmless) {
+    return seastar::async([] {
+        http_server server("test");
+        abort_source as;
+        future<> served = make_ready_future<>();
+        serve_on_ephemeral_port(server, as, served);
+
+        as.request_abort();
+        as.request_abort();
+        served.get();
+
+        server.stop().get();
+    });
+}
+
+SEASTAR_TEST_CASE(test_stopping_the_server_finishes_serve) {
+    return seastar::async([] {
+        http_server server("test");
+        abort_source as;
+        future<> served = make_ready_future<>();
+        serve_on_ephemeral_port(server, as, served);
+
+        // Never aborted: stopping the whole server has to finish serve() too, or its
+        // caller would wait forever.
+        server.stop().get();
+        served.get();
+    });
+}
+
+SEASTAR_TEST_CASE(test_aborting_a_listener_drains_the_request_in_flight) {
+    return seastar::async([] {
+        promise<> handler_entered;
+        promise<> let_handler_finish;
+        bool handler_finished = false;
+
+        http_server server("test");
+        server._routes.put(GET, "/test", new function_handler(
+                [&] (std::unique_ptr<http::request>, std::unique_ptr<http::reply> rep) -> future<std::unique_ptr<http::reply>> {
+            handler_entered.set_value();
+            co_await let_handler_finish.get_future();
+            handler_finished = true;
+            rep->write_body("txt", sstring("drained"));
+            co_return rep;
+        }, "txt"));
+
+        abort_source as;
+        future<> served = make_ready_future<>();
+        auto addr = serve_on_ephemeral_port(server, as, served);
+
+        auto c_socket = connect(addr).get();
+        auto input = c_socket.input();
+        auto output = c_socket.output();
+        output.write(sstring("GET /test HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")).get();
+        output.flush().get();
+
+        // The request is now inside the handler, so the connection has work outstanding.
+        handler_entered.get_future().get();
+
+        as.request_abort();
+        // serve() cannot be finished while the handler is still running: that is what
+        // draining means. Give it a chance to finish wrongly before letting the handler go.
+        seastar::sleep(std::chrono::milliseconds(100)).get();
+        BOOST_REQUIRE(!served.available());
+        BOOST_REQUIRE(!handler_finished);
+
+        let_handler_finish.set_value();
+        served.get();
+        BOOST_REQUIRE(handler_finished);
+
+        // ... and the client got the answer rather than a severed connection.
+        auto response = util::read_entire_stream_contiguous(input).get();
+        BOOST_REQUIRE(response.find("drained") != sstring::npos);
+        input.close().get();
+        output.close().get();
+
+        server.stop().get();
+    });
+}
+
+SEASTAR_TEST_CASE(test_aborting_a_listener_drains_a_keep_alive_request_in_flight) {
+    return seastar::async([] {
+        promise<> handler_entered;
+        promise<> let_handler_finish;
+
+        http_server server("test");
+        server._routes.put(GET, "/test", new function_handler(
+                [&] (std::unique_ptr<http::request>, std::unique_ptr<http::reply> rep) -> future<std::unique_ptr<http::reply>> {
+            handler_entered.set_value();
+            co_await let_handler_finish.get_future();
+            rep->write_body("txt", sstring("drained"));
+            co_return rep;
+        }, "txt"));
+
+        abort_source as;
+        future<> served = make_ready_future<>();
+        auto addr = serve_on_ephemeral_port(server, as, served);
+
+        // No "Connection: close": the request in flight is one the connection means to
+        // keep alive afterwards, so finishing it puts the connection back to waiting for
+        // another request unless draining says otherwise.
+        auto c_socket = connect(addr).get();
+        auto input = c_socket.input();
+        auto output = c_socket.output();
+        output.write(sstring("GET /test HTTP/1.1\r\nHost: test\r\n\r\n")).get();
+        output.flush().get();
+        handler_entered.get_future().get();
+
+        as.request_abort();
+        // Let the drain reach this connection while its request is still in the handler:
+        // that is the case where finishing the request would otherwise put the connection
+        // back to waiting for another one.
+        seastar::sleep(std::chrono::milliseconds(200)).get();
+        BOOST_REQUIRE(!served.available());
+
+        let_handler_finish.set_value();
+
+        // The reply is sent, and then the connection goes away rather than waiting for a
+        // request that is never coming.
+        served.get();
+        BOOST_REQUIRE(input.read().get().size() != 0);
+
+        input.close().get();
+        output.close().get();
+        server.stop().get();
+    });
+}
+
+SEASTAR_TEST_CASE(test_aborting_a_wildcard_listener_drains_its_connections) {
+    return seastar::async([] {
+        http_server server("test");
+        put_hello_route(server);
+
+        // A wildcard bind, which is what a server does by default. Its own address is
+        // 0.0.0.0, while every connection accepted on it has a concrete local address,
+        // so a listener that identified its connections by address would find none of
+        // them and wait for them forever.
+        abort_source as;
+        future<> served = make_ready_future<>();
+        auto bound = serve_on_ephemeral_port(server, as, served, "0.0.0.0");
+        auto connect_to = socket_address(ipv4_addr("127.0.0.1", bound.port()));
+
+        // An idle keep-alive connection: one request answered, then nothing. Nothing will
+        // make it go away on its own, so draining has to.
+        auto c_socket = connect(connect_to).get();
+        auto input = c_socket.input();
+        auto output = c_socket.output();
+        output.write(sstring("GET /test HTTP/1.1\r\nHost: test\r\n\r\n")).get();
+        output.flush().get();
+        input.read().get();
+
+        as.request_abort();
+        served.get();
+
+        input.close().get();
+        output.close().get();
+        server.stop().get();
+    });
+}
+
+SEASTAR_TEST_CASE(test_aborting_a_listener_does_not_cut_off_a_request_body) {
+    return seastar::async([] {
+        sstring received;
+        http_server server("test");
+        server._routes.put(PUT, "/test", new function_handler(
+                [&] (std::unique_ptr<http::request> req, std::unique_ptr<http::reply> rep) -> future<std::unique_ptr<http::reply>> {
+            received = co_await util::read_entire_stream_contiguous(*req->content_stream);
+            rep->write_body("txt", sstring("got it"));
+            co_return rep;
+        }, "txt"));
+        server.set_content_streaming(true);
+
+        abort_source as;
+        future<> served = make_ready_future<>();
+        auto addr = serve_on_ephemeral_port(server, as, served);
+
+        auto c_socket = connect(addr).get();
+        auto input = c_socket.input();
+        auto output = c_socket.output();
+        // Headers and the first half of the body, then abort the listener before the
+        // rest of it is sent. The body has to arrive whole even so.
+        output.write(sstring("PUT /test HTTP/1.1\r\nHost: test\r\nContent-Length: 8\r\nConnection: close\r\n\r\nabcd")).get();
+        output.flush().get();
+        seastar::sleep(std::chrono::milliseconds(100)).get();
+
+        as.request_abort();
+        seastar::sleep(std::chrono::milliseconds(100)).get();
+        BOOST_REQUIRE(!served.available());
+
+        output.write(sstring("efgh")).get();
+        output.flush().get();
+        served.get();
+
+        BOOST_REQUIRE_EQUAL(received, sstring("abcdefgh"));
+        input.close().get();
+        output.close().get();
+        server.stop().get();
+    });
+}
+
+SEASTAR_TEST_CASE(test_aborting_a_listener_does_not_cut_off_request_headers) {
+    return seastar::async([] {
+        sstring received;
+        http_server server("test");
+        server._routes.put(PUT, "/test", new function_handler(
+                [&] (std::unique_ptr<http::request> req, std::unique_ptr<http::reply> rep) -> future<std::unique_ptr<http::reply>> {
+            received = co_await util::read_entire_stream_contiguous(*req->content_stream);
+            rep->write_body("txt", sstring("got it"));
+            co_return rep;
+        }, "txt"));
+        server.set_content_streaming(true);
+
+        abort_source as;
+        future<> served = make_ready_future<>();
+        auto addr = serve_on_ephemeral_port(server, as, served);
+
+        auto c_socket = connect(addr).get();
+        auto input = c_socket.input();
+        auto output = c_socket.output();
+        // Only part of the headers, then abort the listener before the rest of them are
+        // sent. The request has been started, so it has to be read and answered.
+        output.write(sstring("PUT /test HTTP/1.1\r\nHost: test\r\n")).get();
+        output.flush().get();
+        seastar::sleep(std::chrono::milliseconds(100)).get();
+
+        as.request_abort();
+        seastar::sleep(std::chrono::milliseconds(100)).get();
+        BOOST_REQUIRE(!served.available());
+
+        output.write(sstring("Content-Length: 8\r\n\r\nabcdefgh")).get();
+        output.flush().get();
+        auto response = util::read_entire_stream_contiguous(input).get();
+        served.get();
+
+        BOOST_REQUIRE_EQUAL(received, sstring("abcdefgh"));
+        BOOST_REQUIRE(response.starts_with("HTTP/1.1 200 OK"));
+        BOOST_REQUIRE(response.ends_with("got it"));
+        input.close().get();
+        output.close().get();
+        server.stop().get();
+    });
+}
+
+SEASTAR_TEST_CASE(test_aborting_a_listener_cuts_off_a_stalled_client) {
+    return seastar::async([] {
+        http_server server("test");
+        server._routes.put(PUT, "/test", new function_handler(
+                [] (std::unique_ptr<http::request> req, std::unique_ptr<http::reply> rep) -> future<std::unique_ptr<http::reply>> {
+            co_await util::skip_entire_stream(*req->content_stream);
+            rep->write_body("txt", sstring("got it"));
+            co_return rep;
+        }, "txt"));
+        server.set_content_streaming(true);
+
+        abort_source as;
+        future<> served = make_ready_future<>();
+        auto addr = serve_on_ephemeral_port(server, as, served);
+
+        auto c_socket = connect(addr).get();
+        auto input = c_socket.input();
+        auto output = c_socket.output();
+        // Half a body, and then nothing: the client never sends the rest of it.
+        output.write(sstring("PUT /test HTTP/1.1\r\nHost: test\r\nContent-Length: 8\r\nConnection: close\r\n\r\nabcd")).get();
+        output.flush().get();
+        seastar::sleep(std::chrono::milliseconds(100)).get();
+
+        auto aborted_at = lowres_clock::now();
+        as.request_abort();
+        seastar::sleep(std::chrono::milliseconds(100)).get();
+        BOOST_REQUIRE(!served.available());
+
+        // The drain gives up on the client rather than waiting for it forever.
+        served.get();
+        BOOST_REQUIRE_GE(lowres_clock::now() - aborted_at, std::chrono::seconds(4));
+        // And the client finds its connection closed.
+        util::read_entire_stream_contiguous(input).get();
+        input.close().get();
+        output.close().get();
+        server.stop().get();
+    });
+}
+
+SEASTAR_TEST_CASE(test_a_bound_listener_is_live_before_it_is_served) {
+    return seastar::async([] {
+        http_server server("test");
+        put_hello_route(server);
+
+        listen_options lo;
+        lo.reuse_address = true;
+        lo.set_fixed_cpu(this_shard_id());
+        auto listener = server.bind(socket_address(ipv4_addr("127.0.0.1", 0)), lo).get();
+
+        // Bound, so the address is known and a client can connect - the kernel queues it -
+        // even though nothing is accepting yet. This is what lets a caller announce where
+        // it can be found before it starts serving.
+        auto addr = listener.address();
+        BOOST_REQUIRE_NE(addr.port(), 0);
+        auto c_socket = connect(addr).get();
+
+        abort_source as;
+        auto served = listener.serve(as);
+        auto input = c_socket.input();
+        auto output = c_socket.output();
+        output.write(sstring("GET /test HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")).get();
+        output.flush().get();
+        BOOST_REQUIRE(util::read_entire_stream_contiguous(input).get().find("hello") != sstring::npos);
+        input.close().get();
+        output.close().get();
+
+        as.request_abort();
+        served.get();
+        server.stop().get();
+    });
+}
+
+SEASTAR_TEST_CASE(test_a_listener_that_is_never_served_gives_its_address_up) {
+    return seastar::async([] {
+        http_server server("test");
+        listen_options lo;
+        lo.reuse_address = true;
+        lo.set_fixed_cpu(this_shard_id());
+
+        socket_address addr;
+        {
+            auto listener = server.bind(socket_address(ipv4_addr("127.0.0.1", 0)), lo).get();
+            addr = listener.address();
+            BOOST_REQUIRE_EQUAL(server.listening_addresses().size(), 1u);
+        }
+        // Dropped without being served, so the server is not holding it any more.
+        BOOST_REQUIRE(server.listening_addresses().empty());
+
+        server.stop().get();
+    });
+}
+
+// The deprecated http_server_tester::listeners() still answers what its callers used to
+// ask of it, so that they have a release to move off it in rather than a build break.
+// NOTE: remove this once http_server_tester is removed.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+SEASTAR_TEST_CASE(test_deprecated_listeners_view_still_works) {
+    return seastar::async([] {
+        loopback_connection_factory lcf(1);
+        http_server server("test");
+        put_hello_route(server);
+
+        // How a caller of the old interface served a socket of its own: push it in, then
+        // start accepting on it by position.
+        auto& listeners = httpd::http_server_tester::listeners(server);
+        BOOST_REQUIRE(listeners.empty());
+        listeners.push_back(lcf.get_server_socket());
+        BOOST_REQUIRE_EQUAL(listeners.size(), 1u);
+        server.do_accepts(listeners.size() - 1).get();
+
+        // ... and how it read back what was bound.
+        BOOST_REQUIRE_EQUAL(listeners.at(0).local_address(), server.listening_addresses().front());
+        BOOST_REQUIRE_EQUAL(listeners.back().local_address(), listeners.front().local_address());
+        BOOST_REQUIRE_THROW(listeners.at(1), std::out_of_range);
+
+        loopback_socket_impl lsi(lcf);
+        auto c_socket = lsi.connect(socket_address(ipv4_addr()), socket_address(ipv4_addr())).get();
+        auto input = c_socket.input();
+        auto output = c_socket.output();
+        output.write(sstring("GET /test HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")).get();
+        output.flush().get();
+        BOOST_REQUIRE(util::read_entire_stream_contiguous(input).get().find("hello") != sstring::npos);
+        input.close().get();
+        output.close().get();
+
+        server.stop().get();
+        lcf.destroy_all_shards().get();
+    });
+}
+#pragma GCC diagnostic pop

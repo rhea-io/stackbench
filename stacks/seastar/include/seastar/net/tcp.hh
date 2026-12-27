@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * This file is open source software, licensed to you under the terms
  * of the Apache License, Version 2.0 (the "License").  See the NOTICE file
  * distributed with this work for additional information regarding copyright
@@ -323,11 +323,6 @@ private:
             uint16_t data_len;
             unsigned nr_transmits;
             clock_type::time_point tx_time;
-            // Sent again after another segment's timeout, which nr_transmits
-            // doesn't count
-            bool resent = false;
-            // nr_transmits when the peer last answered with a closed window
-            unsigned nr_answered = 0;
         };
         struct send {
             tcp_seq unacknowledged;
@@ -342,13 +337,12 @@ private:
             std::deque<unacked_segment> data;
             std::deque<temporary_buffer<char>> unsent;
             uint32_t unsent_len = 0;
-            bool close_requested = false;
             bool closed = false;
             promise<> _window_opened;
             // Wait for all data are acked
             std::optional<promise<>> _all_data_acked_promise;
-            // Limit number of data queued into send queue: 32 MiB
-            size_t max_queue_space = 33554432;
+            // Limit number of data queued into send queue
+            size_t max_queue_space = 212992;
             size_t current_queue_space = 0;
             // wait for there is at least one byte available in the queue
             std::optional<promise<>> _send_available_promise;
@@ -369,12 +363,6 @@ private:
             uint32_t limited_transfer = 0;
             uint32_t partial_ack = 0;
             tcp_seq recover;
-            // From a retransmission timeout until recover is acknowledged: the
-            // number of segments at the front of data sent again since, and
-            // the sequence number that follows them
-            bool timeout_recovery = false;
-            size_t resent = 0;
-            tcp_seq resend_next;
             bool window_probe = false;
             uint8_t zero_window_probing_out = 0;
         } _snd;
@@ -392,7 +380,7 @@ private:
             std::optional<promise<>> _data_received_promise;
             // The maximun memory buffer size allowed for receiving
             // Currently, it is the same as default receive window size when window scaling is enabled
-            size_t max_receive_buf_size = 33554432;
+            size_t max_receive_buf_size = 3737600;
         } _rcv;
         tcp_option _option;
         timer<lowres_clock> _delayed_ack;
@@ -423,12 +411,9 @@ private:
         tcp_seq get_isn();
         circular_buffer<typename InetTraits::l4packet> _packetq;
         bool _poll_active = false;
-        // Text or a FIN has arrived since the last segment was built
-        bool _ack_owed = false;
         uint32_t get_default_receive_window_size() {
-            // 32 MiB at window scale 10; without window scaling 32768 still
-            // fits the 16-bit window field.
-            constexpr uint32_t size = 32768;
+            // Linux's default window size
+            constexpr uint32_t size = 29200;
             return size << _rcv.window_scale;
         }
         // Returns the current receive window according to available receiving buffer size
@@ -441,9 +426,7 @@ private:
         void input_handle_listen_state(tcp_hdr* th, packet p);
         void input_handle_syn_sent_state(tcp_hdr* th, packet p);
         void input_handle_other_state(tcp_hdr* th, packet p);
-        // Retransmits the segment at index in the unacknowledged data, which
-        // starts offset bytes after the first unacknowledged one.
-        void output_one(bool data_retransmit = false, size_t index = 0, uint32_t offset = 0);
+        void output_one(bool data_retransmit = false);
         future<> wait_for_data();
         future<> wait_input_shutdown();
         void abort_reader() noexcept;
@@ -459,10 +442,24 @@ private:
         }
         std::optional<typename InetTraits::l4packet> get_packet();
         void output() {
-            if (!in_state(CLOSED) && !_poll_active) {
+            if (!_poll_active) {
                 _poll_active = true;
                 // FIXME: future is discarded
-                (void)_tcp.poll_tcb(_foreign_ip, this->shared_from_this());
+                (void)_tcp.poll_tcb(_foreign_ip, this->shared_from_this()).then_wrapped([this] (auto&& f) {
+                    try {
+                        f.get();
+                    } catch(arp_queue_full_error& ex) {
+                        // retry later
+                        _poll_active = false;
+                        this->start_retransmit_timer();
+                    } catch(arp_timeout_error& ex) {
+                        if (this->in_state(SYN_SENT)) {
+                            _connect_done.set_exception(ex);
+                            this->cleanup();
+                        }
+                        // in other states connection should time out
+                    }
+                });
             }
         }
         future<> connect_done() {
@@ -479,9 +476,9 @@ private:
         bool should_send_ack(uint16_t seg_len);
         void clear_delayed_ack() noexcept;
         packet get_transmit_packet();
-        void retransmit_one(size_t index = 0, uint32_t offset = 0) {
+        void retransmit_one() {
             bool data_retransmit = true;
-            output_one(data_retransmit, index, offset);
+            output_one(data_retransmit);
         }
         void start_retransmit_timer() {
             auto now = clock_type::now();
@@ -508,14 +505,10 @@ private:
         void persist();
         void retransmit();
         void fast_retransmit();
-        void retransmit_after_timeout();
         void update_rto(clock_type::time_point tx_time);
         void update_cwnd(uint32_t acked_bytes);
-        // Resets discard everything, including data the application has not read.
         void cleanup();
-        // An orderly close keeps that in-order data; read() returns it before EOF.
-        void orderly_cleanup();
-        uint32_t can_send() const {
+        uint32_t can_send() {
             if (_snd.window_probe) {
                 return 1;
             }
@@ -546,7 +539,14 @@ private:
                 return 0;
             }
             x = std::min(congestion_window - window_used, x);
-            if (_snd.dupacks >= 3) {
+            if (_snd.dupacks == 1 || _snd.dupacks == 2) {
+                // RFC5681 Step 3.1
+                // Send cwnd + 2 * smss per RFC3042
+                // Note: the flight_size() cap that was here is already applied
+                // above via std::min(congestion_window - window_used, x), since
+                // flight_size() == window_used (both measure in-flight bytes).
+                _snd.limited_transfer += x;
+            } else if (_snd.dupacks >= 3) {
                 // RFC5681 Step 3.5
                 // Sent 1 full-sized segment at most
                 x = std::min(uint32_t(_snd.mss), x);
@@ -600,13 +600,8 @@ private:
             _connect_done.set_value();
         }
         void do_reset() {
-            auto zis = this->shared_from_this(); // cleanup can drop the last map reference.
             _state = CLOSED;
             cleanup();
-            if (_fin_recvd_promise) {
-                _fin_recvd_promise->set_value();
-                _fin_recvd_promise.reset();
-            }
             if (_rcv._data_received_promise) {
                 _rcv._data_received_promise->set_exception(tcp_reset_error());
                 _rcv._data_received_promise = std::nullopt;
@@ -620,25 +615,14 @@ private:
                 _snd._send_available_promise = std::nullopt;
             }
         }
-        template <typename Exception>
-        void fail_connect(Exception&& ex) {
-            if (!syn_needs_on()) {
-                return;
-            }
-            // Keep the native context alive through cleanup and result delivery.
-            auto zis = this->shared_from_this();
-            _packetq.clear();
-            do_reset();
-            _connect_done.set_exception(std::forward<Exception>(ex));
-        }
         void do_time_wait() {
             // FIXME: Implement TIME_WAIT state timer
             _state = TIME_WAIT;
-            orderly_cleanup();
+            cleanup();
         }
         void do_closed() {
             _state = CLOSED;
-            orderly_cleanup();
+            cleanup();
         }
         void do_setup_isn() {
             _snd.initial = get_isn();
@@ -675,7 +659,6 @@ private:
         bool segment_acceptable(tcp_seq seg_seq, unsigned seg_len);
         void init_from_options(tcp_hdr* th, uint8_t* opt_start, uint8_t* opt_end);
         friend class connection;
-        friend class tcp;
     };
     inet_type& _inet;
     std::unordered_map<connid, lw_shared_ptr<tcb>, connid_hash> _tcbs;
@@ -839,25 +822,8 @@ tcp<InetTraits>::tcp(inet_type& inet)
 
 template <typename InetTraits>
 future<> tcp<InetTraits>::poll_tcb(ipaddr to, lw_shared_ptr<tcb> tcb) {
-    return _inet.get_l2_dst_address(to).then_wrapped([this, tcb = std::move(tcb)] (auto&& f) mutable {
-        // This callback owns the TCB until both resolution and error handling finish.
-        try {
-            auto dst = f.get();
-            if (!tcb->in_state(tcp_state::CLOSED)) {
-                _poll_tcbs.emplace_back(std::move(tcb), dst);
-            }
-        } catch(arp_queue_full_error& ex) {
-            if (!tcb->in_state(tcp_state::CLOSED)) {
-                // retry later
-                tcb->_poll_active = false;
-                tcb->start_retransmit_timer();
-            }
-        } catch(arp_timeout_error& ex) {
-            if (tcb->in_state(tcp_state::SYN_SENT)) {
-                tcb->fail_connect(ex);
-            }
-            // in other states connection should time out
-        }
+    return  _inet.get_l2_dst_address(to).then([this, tcb = std::move(tcb)] (ethernet_address dst) {
+            _poll_tcbs.emplace_back(std::move(tcb), dst);
     });
 }
 
@@ -909,7 +875,7 @@ void tcp<InetTraits>::received(packet p, ipaddr from, ipaddr to) {
     }
     // data_offset is correct even before ntoh()
     auto data_offset = uint8_t(th[12]) >> 4;
-    if (size_t(data_offset * 4) < tcp_hdr::len) {
+    if (size_t(data_offset * 4) < tcp_hdr::len || size_t(data_offset * 4) > p.len()) {
         return;
     }
 
@@ -984,12 +950,10 @@ void tcp<InetTraits>::received(packet p, ipaddr from, ipaddr to) {
 // Send packet does not belong to any tcb
 template <typename InetTraits>
 void tcp<InetTraits>::send_packet_without_tcb(ipaddr from, ipaddr to, packet p) {
-    auto len = p.len();
-    if (_queue_space.try_wait(len)) { // drop packets that do not fit the queue
+    if (_queue_space.try_wait(p.len())) { // drop packets that do not fit the queue
+        // FIXME: future is discarded
         (void)_inet.get_l2_dst_address(to).then([this, to, p = std::move(p)] (ethernet_address e_dst) mutable {
                 _packetq.emplace_back(ipv4_traits::l4packet{to, std::move(p), e_dst, ip_protocol_num::tcp});
-        }).handle_exception([this, len] (std::exception_ptr) {
-            _queue_space.signal(len);
         });
     }
 }
@@ -1073,7 +1037,7 @@ uint32_t tcp<InetTraits>::tcb::data_segment_acked(tcp_seq seg_ack) {
         auto acked_bytes = _snd.data.front().p.len();
         _snd.unacknowledged += acked_bytes;
         // Ignore retransmitted segments when setting the RTO
-        if (_snd.data.front().nr_transmits == 0 && !_snd.data.front().resent) {
+        if (_snd.data.front().nr_transmits == 0) {
             update_rto(_snd.data.front().tx_time);
         }
         update_cwnd(acked_bytes);
@@ -1081,9 +1045,6 @@ uint32_t tcp<InetTraits>::tcb::data_segment_acked(tcp_seq seg_ack) {
         _snd.current_queue_space -= _snd.data.front().data_len;
         signal_send_available();
         _snd.data.pop_front();
-        if (_snd.resent) {
-            _snd.resent--;
-        }
     }
     // Partial ACK of segment
     if (_snd.unacknowledged < seg_ack) {
@@ -1136,8 +1097,7 @@ void tcp<InetTraits>::tcb::init_from_options(tcp_hdr* th, uint8_t* opt_start, ui
     _rcv.mss = _option._local_mss = local_mss();
 
     _rcv.window = get_default_receive_window_size();
-    // RFC7323 2.2: the window of a segment with SYN is not scaled
-    _snd.window = th->window;
+    _snd.window = th->window << _snd.window_scale;
 
     // Segment sequence number used for last window update
     _snd.wl1 = th->seq;
@@ -1153,8 +1113,7 @@ void tcp<InetTraits>::tcb::init_from_options(tcp_hdr* th, uint8_t* opt_start, ui
         _snd.cwnd = 4 * _snd.mss;
     }
 
-    // Setup initial slow start threshold, which RFC5681 3.1 wants arbitrarily
-    // high: the peer's later windows are scaled
+    // Setup initial slow start threshold
     _snd.ssthresh = th->window << _snd.window_scale;
 }
 
@@ -1215,7 +1174,8 @@ void tcp<InetTraits>::tcb::input_handle_syn_sent_state(tcp_hdr* th, packet p) {
         // reset", drop the segment, enter CLOSED state, delete TCB, and
         // return.  Otherwise (no ACK) drop the segment and return.
         if (acceptable) {
-            return fail_connect(tcp_refused_error());
+            _connect_done.set_exception(tcp_refused_error());
+            return do_reset();
         } else {
             return;
         }
@@ -1283,11 +1243,10 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
     }
     // FIXME: We should trim data outside the right edge of the receive window as well
 
-    // The ACK field of a segment beyond a gap is read before its text is put
-    // aside, see below; its RST or SYN isn't acted on.
-    bool out_of_order = seg_seq != _rcv.next;
-    if (out_of_order && (th->f_rst || th->f_syn || !th->f_ack)) {
+    if (seg_seq != _rcv.next) {
         insert_out_of_order(seg_seq, std::move(p));
+        // A TCP receiver SHOULD send an immediate duplicate ACK
+        // when an out-of-order segment arrives.
         return output();
     }
 
@@ -1303,7 +1262,8 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
             // on the retransmission queue should be removed.  And in the
             // active OPEN case, enter the CLOSED state and delete the TCB,
             // and return.
-            return fail_connect(tcp_refused_error());
+            _connect_done.set_exception(tcp_refused_error());
+            return do_reset();
         }
         if (in_state(ESTABLISHED | FIN_WAIT_1 | FIN_WAIT_2 | CLOSE_WAIT)) {
             // If the RST bit is set then, any outstanding RECEIVEs and SEND
@@ -1315,9 +1275,8 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
         }
         if (in_state(CLOSING | LAST_ACK | TIME_WAIT)) {
             // If the RST bit is set then, enter the CLOSED state, delete the
-            // TCB, and return. Like any reset, discard unread data.
-            _state = CLOSED;
-            return cleanup();
+            // TCB, and return.
+            return do_closed();
         }
     }
 
@@ -1385,9 +1344,9 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                 auto acked_bytes = data_segment_acked(seg_ack);
 
                 // If SND.UNA < SEG.ACK =< SND.NXT, the send window should be updated.
-                // No earlier segment had this ACK, so its window is the latest even
-                // if it fills a gap and SEG.SEQ is less than SND.WL1.
-                update_window();
+                if (_snd.wl1 < seg_seq || (_snd.wl1 == seg_seq && _snd.wl2 <= seg_ack)) {
+                    update_window();
+                }
 
                 // some data is acked, try send more data
                 do_output_data = true;
@@ -1419,15 +1378,13 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                         // Retransmit the first unacknowledged segment
                         fast_retransmit();
                         // Deflate the congestion window by the amount of new data
-                        // acknowledged by the Cumulative Acknowledgment field,
-                        // which can exceed the window
-                        _snd.cwnd -= std::min(acked_bytes, _snd.cwnd);
+                        // acknowledged by the Cumulative Acknowledgment field
+                        _snd.cwnd -= acked_bytes;
                         // If the partial ACK acknowledges at least one SMSS of new
                         // data, then add back SMSS bytes to the congestion window
                         if (acked_bytes >= smss) {
                             _snd.cwnd += smss;
                         }
-                        _snd.cwnd = std::max(_snd.cwnd, smss);
                         // Send a new segment if permitted by the new value of
                         // cwnd.  Do not exit the fast recovery procedure For
                         // the first partial ACK that arrives during fast
@@ -1447,8 +1404,7 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                     exit_fast_recovery();
                     set_retransmit_timer();
                 }
-            } else if (!_snd.timeout_recovery &&
-                (packets_out > 0) && !_snd.data.empty() && seg_len == 0 &&
+            } else if ((packets_out > 0) && !_snd.data.empty() && seg_len == 0 &&
                 th->f_fin == 0 && th->f_syn == 0 &&
                 th->ack == _snd.unacknowledged &&
                 uint32_t(th->window << _snd.window_scale) == _snd.window) {
@@ -1458,11 +1414,7 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                 // RFC5681 states:
                 // The TCP sender SHOULD use the "fast retransmit" algorithm to detect
                 // and repair loss, based on incoming duplicate ACKs.
-                // Here, We follow RFC5681. The window it compares is that of
-                // the last incoming ACK, which the send window is.
-                //
-                // After a timeout they are answers to segments sent again that
-                // the peer had, and retransmit_after_timeout() repairs the loss.
+                // Here, We follow RFC5681.
                 _snd.dupacks++;
                 uint32_t smss = _snd.mss;
                 // 3 duplicated ACKs trigger a fast retransmit
@@ -1477,14 +1429,11 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                         // RFC5681 Step 3.2
                         _snd.ssthresh = std::max((flight_size() - _snd.limited_transfer) / 2, 2 * smss);
                         fast_retransmit();
-                        // RFC5681 Step 3.3
-                        _snd.cwnd = _snd.ssthresh + 3 * smss;
                     } else {
-                        // Do not enter fast retransmit and do not reset ssthresh.
-                        // 3 and more mean fast recovery, so this duplicate and
-                        // those that follow count as the second.
-                        _snd.dupacks = 2;
+                        // Do not enter fast retransmit and do not reset ssthresh
                     }
+                    // RFC5681 Step 3.3
+                    _snd.cwnd = _snd.ssthresh + 3 * smss;
                 } else if (_snd.dupacks > 3) {
                     // RFC5681 Step 3.4
                     _snd.cwnd += smss;
@@ -1495,26 +1444,10 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
                 // If the ACK acks something not yet sent (SEG.ACK > SND.NXT)
                 // then send an ACK, drop the segment, and return
                 return output();
-            } else if (seg_ack == _snd.unacknowledged &&
-                (_snd.wl1 < seg_seq || (_snd.wl1 == seg_seq && _snd.wl2 <= seg_ack)) &&
-                uint32_t(th->window << _snd.window_scale) != _snd.window) {
-                // RFC9293 3.10.7.4: an ACK that acknowledges nothing new updates
-                // the send window too, unless it is older than SND.WL1 and
-                // SND.WL2: SEG.SEQ is less than SND.WL1 if the last window came
-                // from beyond a gap. The same window again must not restart the
-                // persist timer.
+            } else if (_snd.window == 0 && th->window > 0) {
                 update_window();
                 do_output_data = true;
             }
-            if (seg_ack == _snd.unacknowledged && _snd.wl1 < seg_seq) {
-                // The same window again: a segment sent before this one, but
-                // received later, must not change it
-                _snd.wl1 = seg_seq;
-            }
-            if (th->window == 0 && seg_ack == _snd.unacknowledged && !_snd.data.empty()) {
-                _snd.data.front().nr_answered = _snd.data.front().nr_transmits;
-            }
-            retransmit_after_timeout();
         }
         // FIN_WAIT_1 STATE
         if (in_state(FIN_WAIT_1)) {
@@ -1561,17 +1494,6 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
         }
     }
 
-    // What is in _packetq, to be sent again, was built before and has an older ACK
-    _ack_owed |= seg_len > 0 || th->f_fin;
-
-    if (out_of_order) {
-        insert_out_of_order(seg_seq, std::move(p));
-        // A TCP receiver SHOULD send an immediate duplicate ACK
-        // when an out-of-order segment arrives.
-        clear_delayed_ack();
-        return output();
-    }
-
     // 4.6 sixth, check the URG bit
     if (th->f_urg) {
         // TODO
@@ -1587,14 +1509,14 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
             _rcv.data_size += p.len();
             _rcv.data.push_back(std::move(p));
             _rcv.next += seg_len;
-            auto filling_gap = merge_out_of_order();
+            auto merged = merge_out_of_order();
             _rcv.window = get_modified_receive_window_size();
             signal_data_received();
             // Send an acknowledgment of the form:
             // <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>
             // This acknowledgment should be piggybacked on a segment being
             // transmitted if possible without incurring undue delay.
-            if (filling_gap) {
+            if (merged) {
                 // TCP receiver SHOULD send an immediate ACK when the
                 // incoming segment fills in all or part of a gap in the
                 // sequence space.
@@ -1605,8 +1527,8 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
         }
     } else if (in_state(CLOSE_WAIT | CLOSING | LAST_ACK | TIME_WAIT)) {
         // This should not occur, since a FIN has been received from the
-        // remote side. Ignore the segment text, but continue: an ACK or
-        // window update must reach the output decision, as in ESTABLISHED.
+        // remote side. Ignore the segment text.
+        return;
     }
 
     // 4.8 eighth, check the FIN bit
@@ -1690,15 +1612,12 @@ packet tcp<InetTraits>::tcb::get_transmit_packet() {
 }
 
 template <typename InetTraits>
-void tcp<InetTraits>::tcb::output_one(bool data_retransmit, size_t index, uint32_t offset) {
+void tcp<InetTraits>::tcb::output_one(bool data_retransmit) {
     if (in_state(CLOSED)) {
         return;
     }
 
-    packet p = !data_retransmit ? get_transmit_packet()
-            // Into a window the peer has shrunk to 0 only a probe goes, see below
-            : _snd.window == 0 ? _snd.data[index].p.share(0, 1)
-            : _snd.data[index].p.share();
+    packet p = data_retransmit ? _snd.data.front().p.share() : get_transmit_packet();
     packet clone = p.share();  // early clone to prevent share() from calling packet::unuse_internal_data() on header.
     uint16_t len = p.len();
     bool syn_on = syn_needs_on();
@@ -1715,24 +1634,16 @@ void tcp<InetTraits>::tcb::output_one(bool data_retransmit, size_t index, uint32
     h.f_ack = ack_on;
     if (ack_on) {
         clear_delayed_ack();
-        _ack_owed = false;
     }
     h.f_urg = false;
     h.f_psh = false;
 
     tcp_seq seq;
     if (data_retransmit) {
-        seq = _snd.unacknowledged + offset;
+        seq = _snd.unacknowledged;
     } else {
         seq = syn_on ? _snd.initial : _snd.next;
         _snd.next += len;
-        if (_snd.dupacks == 1 || _snd.dupacks == 2) {
-            // RFC5681 Step 3.2: what Limited Transmit sends beyond the
-            // congestion window doesn't count in FlightSize
-            uint32_t in_flight = _snd.next - _snd.unacknowledged;
-            uint32_t beyond = in_flight > _snd.cwnd ? in_flight - _snd.cwnd : 0;
-            _snd.limited_transfer += std::min(uint32_t(len), beyond);
-        }
     }
     h.seq = seq;
     h.ack = _rcv.next;
@@ -1860,7 +1771,7 @@ void tcp<InetTraits>::tcb::connect() {
     do_setup_isn();
 
     // Local receive window scale factor
-    _rcv.window_scale = _option._local_win_scale = 10;
+    _rcv.window_scale = _option._local_win_scale = 7;
     // Maximum segment size local can receive
     _rcv.mss = _option._local_mss = local_mss();
     _rcv.window = get_default_receive_window_size();
@@ -1870,17 +1781,13 @@ void tcp<InetTraits>::tcb::connect() {
 
 template <typename InetTraits>
 packet tcp<InetTraits>::tcb::read() {
-    // One queued segment per call, never the queue as one packet: that packet
-    // chains a deleter per segment, and freeing the chain recurses. 32 MiB of
-    // 1448-byte segments took 370 KB of the reader's stack, 128 KiB in a
-    // seastar::thread, and overwrote the heap below it.
-    if (_rcv.data.empty()) {
-        return packet();
+    packet p;
+    for (auto&& q : _rcv.data) {
+        p.append(std::move(q));
     }
-    auto p = std::move(_rcv.data.front());
-    _rcv.data.pop_front();
-    _rcv.data_size -= p.len();
-    _rcv.window = get_modified_receive_window_size();
+    _rcv.data_size = 0;
+    _rcv.data.clear();
+    _rcv.window = get_default_receive_window_size();
     return p;
 }
 
@@ -1917,11 +1824,9 @@ future<> tcp<InetTraits>::tcb::send(std::span<temporary_buffer<char>> data) {
 
 template <typename InetTraits>
 void tcp<InetTraits>::tcb::close() noexcept {
-    if (in_state(CLOSED) || _snd.closed || _snd.close_requested) {
+    if (in_state(CLOSED) || _snd.closed) {
         return;
     }
-    // Repeated close must not replace the pending ACK waiter.
-    _snd.close_requested = true;
     // TODO: We should return a future to upper layer
     (void)wait_for_all_data_acked().then([this, zis = this->shared_from_this()] () mutable {
         _snd.closed = true;
@@ -1979,10 +1884,9 @@ void tcp<InetTraits>::tcb::clear_delayed_ack() noexcept {
 
 template <typename InetTraits>
 bool tcp<InetTraits>::tcb::merge_out_of_order() {
-    // Report whether out-of-order entries existed on entry, including
-    // when the incoming data only partially fills a gap.
+    bool merged = false;
     if (_rcv.out_of_order.map.empty()) {
-        return false;
+        return merged;
     }
     for (auto it = _rcv.out_of_order.map.begin(); it != _rcv.out_of_order.map.end();) {
         auto& p = it->second;
@@ -2002,6 +1906,7 @@ bool tcp<InetTraits>::tcb::merge_out_of_order() {
             _rcv.data.push_back(std::move(p));
             // Since c++11, erase() always returns the value of the following element
             it = _rcv.out_of_order.map.erase(it);
+            merged = true;
         } else if (_rcv.next >= seg_end) {
             // This segment has been receive already, drop it
             it = _rcv.out_of_order.map.erase(it);
@@ -2012,7 +1917,7 @@ bool tcp<InetTraits>::tcb::merge_out_of_order() {
             break;
         }
     }
-    return true;
+    return merged;
 }
 
 template <typename InetTraits>
@@ -2052,15 +1957,12 @@ void tcp<InetTraits>::tcb::retransmit() {
     // Retransmit SYN
     if (syn_needs_on()) {
         if (_snd.syn_retransmit++ < _max_nr_retransmit) {
-            // Resolution may fail inline. Set up the retry before output so
-            // terminal cleanup cancels it, and do not touch the TCB afterwards.
-            _rto = std::min(_rto * 2, _rto_max);
-            start_retransmit_timer();
-            output();
+            output_update_rto();
         } else {
-            fail_connect(tcp_connect_error());
+            _connect_done.set_exception(tcp_connect_error());
+            cleanup();
+            return;
         }
-        return;
     }
 
     // Retransmit FIN
@@ -2085,11 +1987,7 @@ void tcp<InetTraits>::tcb::retransmit() {
     // Update ssthresh only for the first retransmit
     uint32_t smss = _snd.mss;
     if (unacked_seg.nr_transmits == 0) {
-        // Of the data lost at an earlier timeout only what was sent again
-        // since is in flight
-        bool resending = _snd.timeout_recovery && _snd.resend_next <= _snd.recover;
-        uint32_t in_flight = resending ? _snd.resend_next - _snd.unacknowledged : flight_size();
-        _snd.ssthresh = std::max(in_flight / 2, 2 * smss);
+        _snd.ssthresh = std::max(flight_size() / 2, 2 * smss);
     }
     // RFC6582 Step 4
     _snd.recover = _snd.next - 1;
@@ -2098,9 +1996,7 @@ void tcp<InetTraits>::tcb::retransmit() {
     // End fast recovery
     exit_fast_recovery();
 
-    // RFC9293 3.8.6.1: a peer may keep its window closed for as long as it
-    // acknowledges the probes, so only those since its last answer count
-    if (unacked_seg.nr_transmits - unacked_seg.nr_answered < _max_nr_retransmit) {
+    if (unacked_seg.nr_transmits < _max_nr_retransmit) {
         unacked_seg.nr_transmits++;
     } else {
         // Delete connection when max num of retransmission is reached
@@ -2108,10 +2004,6 @@ void tcp<InetTraits>::tcb::retransmit() {
         return;
     }
     retransmit_one();
-    // The ACKs that follow send the rest again, all of it after a mere probe
-    _snd.timeout_recovery = true;
-    _snd.resent = _snd.window > 0;
-    _snd.resend_next = _snd.unacknowledged + (_snd.window > 0 ? unacked_seg.p.len() : 0);
 
     output_update_rto();
 }
@@ -2122,37 +2014,6 @@ void tcp<InetTraits>::tcb::fast_retransmit() {
         auto& unacked_seg = _snd.data.front();
         unacked_seg.nr_transmits++;
         retransmit_one();
-        output();
-    }
-}
-
-template <typename InetTraits>
-void tcp<InetTraits>::tcb::retransmit_after_timeout() {
-    if (!_snd.timeout_recovery) {
-        return;
-    }
-    if (_snd.unacknowledged > _snd.recover) {
-        // All data outstanding at the timeout is acked
-        _snd.timeout_recovery = false;
-        _snd.resent = 0;
-        return;
-    }
-    // RFC5681 3.1: after the timeout's own segment, go on in slow start from
-    // the first segment not sent again yet, as ACKs open the congestion window
-    _snd.resend_next = std::max(_snd.resend_next, _snd.unacknowledged);
-    auto window = std::min(_snd.cwnd, _snd.window);
-    while (window > 0 && _snd.resent < _snd.data.size() && _snd.resend_next <= _snd.recover) {
-        auto& unacked_seg = _snd.data[_snd.resent];
-        uint32_t len = unacked_seg.p.len();
-        uint32_t in_flight = _snd.resend_next - _snd.unacknowledged;
-        // A TSO segment can exceed the window: it goes when nothing is in flight
-        if (in_flight > 0 && in_flight + len > window) {
-            break;
-        }
-        unacked_seg.resent = true;
-        retransmit_one(_snd.resent, in_flight);
-        _snd.resent++;
-        _snd.resend_next += len;
         output();
     }
 }
@@ -2204,18 +2065,6 @@ void tcp<InetTraits>::tcb::cleanup() {
     _rcv.data_size = 0;
     _rcv.data.clear();
     stop_retransmit_timer();
-    stop_persist_timer();
-    clear_delayed_ack();
-    remove_from_tcbs();
-}
-
-template <typename InetTraits>
-void tcp<InetTraits>::tcb::orderly_cleanup() {
-    _snd.unsent.clear();
-    _snd.data.clear();
-    _rcv.out_of_order.map.clear();
-    stop_retransmit_timer();
-    stop_persist_timer();
     clear_delayed_ack();
     remove_from_tcbs();
 }
@@ -2257,13 +2106,11 @@ std::optional<typename InetTraits::l4packet> tcp<InetTraits>::tcb::get_packet() 
 
     auto p = std::move(_packetq.front());
     _packetq.pop_front();
-    if (!_packetq.empty() || (_ack_owed && !_delayed_ack.armed()) ||
-            (_snd.dupacks < 3 && can_send() > 0 && (_snd.window > 0))) {
+    if (!_packetq.empty() || (_snd.dupacks < 3 && can_send() > 0 && (_snd.window > 0))) {
         // If there are packets to send in the queue or tcb is allowed to send
         // more add tcp back to polling set to keep sending. In addition, dupacks >= 3
         // is an indication that an segment is lost, stop sending more in this case.
         // Finally - we can't send more until window is opened again.
-        // An ACK that is owed and not delayed must follow the queue in any case.
         output();
     }
     return p;
@@ -2282,7 +2129,8 @@ void tcp<InetTraits>::connection::close_write() noexcept {
 template <typename InetTraits>
 void tcp<InetTraits>::connection::shutdown_connect() {
     if (_tcb->syn_needs_on()) {
-        _tcb->fail_connect(tcp_refused_error());
+      _tcb->_connect_done.set_exception(tcp_refused_error());
+      _tcb->cleanup();
     } else {
         close_read();
         close_write();

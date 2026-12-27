@@ -380,7 +380,8 @@ seastar_add_test (abortable_fifo
 seastar_add_test (io_queue
   SOURCES io_queue_test.cc)
 
-if (Seastar_LTTNG)
+# The test runs io_tester, so it needs the applications to be built.
+if (Seastar_LTTNG AND Seastar_APPS)
   add_custom_target (test_unit_io_trace_lttng_run
     COMMAND ${CMAKE_COMMAND} -E env ${Seastar_TEST_ENVIRONMENT}
       ${CMAKE_CURRENT_SOURCE_DIR}/io_trace_test.py
@@ -439,6 +440,9 @@ seastar_add_test (httpd
 
 seastar_add_test (websocket
   SOURCES websocket_test.cc)
+
+seastar_add_test (ip
+  SOURCES ip_test.cc)
 
 seastar_add_test (ipv6
   SOURCES ipv6_test.cc)
@@ -537,6 +541,9 @@ seastar_add_test (epoll
   SOURCES epoll_test.cc
   RUN_ARGS --reactor-backend epoll)
 
+seastar_add_test (reactor
+  SOURCES reactor_test.cc)
+
 seastar_add_test (reactor_backend
   SOURCES reactor_backend_test.cc)
 
@@ -558,6 +565,9 @@ seastar_add_test (scheduling_group
 
 seastar_add_test (scheduling_group_nesting
   SOURCES scheduling_group_nesting_test.cc)
+
+seastar_add_test (tcp
+  SOURCES tcp_test.cc)
 
 seastar_add_test (timer
   SOURCES timer_test.cc)
@@ -802,12 +812,25 @@ function(seastar_gen_mtls_certs)
     COMMON_NAME "san-client.server.com"
     SANS "DNS:san-client.server.com" "URI:spiffe://example.com/client")
 
+  seastar_sign_cert("oversized_ip_san"
+    CA ${cert_ca}
+    SERIAL_NUM 5
+    COMMON_NAME "oversized-ip"
+    SANS "DER:302287204141414141414141414141414141414141414141414141414141414141414141")
+  seastar_sign_cert("nul_dns_san"
+    CA ${cert_ca}
+    SERIAL_NUM 6
+    COMMON_NAME "nul-dns"
+    SANS "DER:3003820100")
+
   add_custom_target(mtls_certs
     DEPENDS
       "${CMAKE_CURRENT_BINARY_DIR}/mtls_client1.crt"
       "${CMAKE_CURRENT_BINARY_DIR}/mtls_client2.crt"
       "${CMAKE_CURRENT_BINARY_DIR}/mtls_server.crt"
       "${CMAKE_CURRENT_BINARY_DIR}/mtls_client_san.crt"
+      "${CMAKE_CURRENT_BINARY_DIR}/oversized_ip_san.crt"
+      "${CMAKE_CURRENT_BINARY_DIR}/nul_dns_san.crt"
   )
 endfunction()
 

@@ -47,6 +47,7 @@
 #include <seastar/core/scheduling_specific.hh>
 #include <seastar/core/seastar.hh>
 #include <seastar/core/semaphore.hh>
+#include <seastar/core/shard_id.hh>
 #include <seastar/core/shared_mutex.hh>
 #include <seastar/core/sstring.hh>
 #include <seastar/core/temporary_buffer.hh>
@@ -77,8 +78,6 @@ struct statfs;
 struct _Unwind_Exception;
 
 namespace seastar {
-
-using shard_id = unsigned;
 
 namespace alien {
 class instance;
@@ -285,11 +284,11 @@ private:
         sched_clock::duration _runtime = {};
         sched_clock::duration _waittime = {};
         sched_clock::duration _starvetime = {};
-        sched_clock::duration _time_spent_on_task_quota_violations = {};
 
         void set_shares(float shares) noexcept;
 
         virtual bool run_tasks() = 0;
+        virtual void account_task_quota_violation(reactor&, sched_clock::duration runtime) = 0;
         void wakeup();
         int64_t to_vruntime(sched_clock::duration runtime) const;
     };
@@ -305,7 +304,9 @@ private:
         static constexpr size_t shortname_size = 4;
         sstring _shortname;
         seastar::metrics::metric_groups _metrics;
+        sched_clock::duration _time_spent_on_task_quota_violations = {};
         virtual bool run_tasks() override;
+        virtual void account_task_quota_violation(reactor&, sched_clock::duration runtime) override;
         void rename(sstring new_name, sstring new_shortname);
     private:
         void register_stats();
@@ -321,6 +322,8 @@ private:
         unsigned _nr_children = 0;
 
         virtual bool run_tasks() override;
+        // Children account for their own overruns, so a run must not be counted twice.
+        virtual void account_task_quota_violation(reactor&, sched_clock::duration) override {}
         void run_some_tasks();
 
         bool active() const noexcept;
@@ -366,6 +369,12 @@ private:
     // decrease it. See total_steal_time() for details.
     mutable sched_clock::duration _last_mono_steal{0};
     sched_clock::duration _total_idle{0};
+    // While the reactor is idle, the start of the part of the idle period not
+    // yet added to _total_idle.
+    std::optional<sched_clock::time_point> _idle_start;
+    // The last time the reactor was seen to be idle. When work turns up, the
+    // idle period ends here.
+    sched_clock::time_point _idle_end;
     sched_clock::duration _total_sleep{0};
     sched_clock::time_point _start_time = now();
     output_stream<char>::batch_flush_list_t _flush_batching;
@@ -389,6 +398,15 @@ private:
     void expire_manual_timers() noexcept;
     void start_aio_eventfd_loop();
     void stop_aio_eventfd_loop();
+    // Record that the reactor was idle at `t`, starting an idle period if
+    // none is open.
+    void mark_idle(sched_clock::time_point t) noexcept;
+    // Add the open idle period up to _idle_end to _total_idle, leaving it
+    // open from there. Does nothing when not idle.
+    void update_idle() noexcept;
+    // Add the open idle period up to _idle_end to _total_idle and close it.
+    // Does nothing when not idle.
+    void end_idle() noexcept;
 
     /**
      * Returns TRUE if all pollers allow blocking.

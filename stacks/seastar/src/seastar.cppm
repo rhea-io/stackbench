@@ -131,6 +131,7 @@ module;
 #include <seastar/core/smp.hh>
 #include <seastar/core/smp_options.hh>
 #include <seastar/core/sstring.hh>
+#include <seastar/core/stall_detector.hh>
 #include <seastar/core/stall_sampler.hh>
 #include <seastar/core/stream.hh>
 #include <seastar/core/task.hh>
@@ -245,6 +246,7 @@ using seastar::basic_rwlock;
 using seastar::basic_semaphore;
 using seastar::basic_sstring;
 using seastar::be_to_cpu;
+using seastar::begin_stall_detector_suppress_backtrace;
 using seastar::bool_class;
 using seastar::broken_condition_variable;
 using seastar::broken_named_semaphore;
@@ -305,6 +307,7 @@ using seastar::do_with;
 using seastar::dynamic_pointer_cast;
 using seastar::enable_lw_shared_from_this;
 using seastar::enable_shared_from_this;
+using seastar::end_stall_detector_suppress_backtrace;
 using seastar::engine;
 using seastar::engine_is_ready;
 using seastar::enum_hash;
@@ -652,6 +655,7 @@ using seastar::httpd::http_server;
 using seastar::httpd::http_server_control;
 using seastar::httpd::http_server_tester;
 using seastar::httpd::json_request_function;
+using seastar::httpd::listener;
 using seastar::httpd::not_found_exception;
 using seastar::httpd::operation_type;
 using seastar::httpd::path_description;
@@ -719,6 +723,9 @@ using seastar::memory::with_allocation_failures;
 
 export namespace seastar::metrics {
 
+using seastar::metrics::collector;
+using seastar::metrics::collector_projection;
+using seastar::metrics::collector_ptr;
 using seastar::metrics::description;
 using seastar::metrics::double_registration;
 using seastar::metrics::get_relabel_configs;
@@ -726,6 +733,7 @@ using seastar::metrics::histogram;
 using seastar::metrics::histogram_bucket;
 using seastar::metrics::label;
 using seastar::metrics::label_instance;
+using seastar::metrics::make_collector;
 using seastar::metrics::make_counter;
 using seastar::metrics::make_current_bytes;
 using seastar::metrics::make_gauge;
@@ -901,6 +909,7 @@ using seastar::util::basic_memory_data_sink;
 using seastar::util::basic_memory_data_source;
 using seastar::util::memory_data_sink;
 using seastar::util::memory_data_source;
+using seastar::util::read_entire_file;
 using seastar::util::read_entire_file_contiguous;
 using seastar::util::read_entire_stream;
 using seastar::util::read_entire_stream_contiguous;

@@ -25,7 +25,9 @@
 #include <seastar/core/sharded.hh>
 #include <seastar/core/smp.hh>
 #include <seastar/util/assert.hh>
+#include <seastar/util/defer.hh>
 
+#include <atomic>
 #include <ranges>
 
 using namespace seastar;
@@ -120,6 +122,29 @@ public:
     }
 };
 
+SEASTAR_THREAD_TEST_CASE(invoke_on_preserves_lvalues_and_moves_rvalues) {
+    sharded<mydata> s;
+    s.start().get();
+    auto stop = defer([&s] () noexcept { s.stop().get(); });
+
+    for (unsigned shard = 0; shard < this_smp_shard_count(); ++shard) {
+        sstring value = "preserved argument";
+        const auto receive = [] (mydata&, sstring arg) { return arg; };
+        BOOST_REQUIRE_EQUAL(s.invoke_on(shard, receive, value).get(), "preserved argument");
+        BOOST_REQUIRE_EQUAL(value, "preserved argument");
+        BOOST_REQUIRE_EQUAL(s.invoke_on(shard, smp_submit_to_options{}, receive, value).get(), "preserved argument");
+        BOOST_REQUIRE_EQUAL(value, "preserved argument");
+
+        const auto consume = [] (mydata&, std::unique_ptr<int> arg) { return *arg; };
+        auto owned = std::make_unique<int>(42);
+        BOOST_REQUIRE_EQUAL(s.invoke_on(shard, consume, std::move(owned)).get(), 42);
+        BOOST_REQUIRE(!owned);
+        owned = std::make_unique<int>(43);
+        BOOST_REQUIRE_EQUAL(s.invoke_on(shard, smp_submit_to_options{}, consume, std::move(owned)).get(), 43);
+        BOOST_REQUIRE(!owned);
+    }
+}
+
 SEASTAR_THREAD_TEST_CASE(invoke_map_returns_non_future_value) {
     seastar::sharded<mydata> s;
     s.start().get();
@@ -169,6 +194,78 @@ SEASTAR_THREAD_TEST_CASE(failed_sharded_start_doesnt_hang) {
 
     seastar::sharded<fail_to_start> s;
     s.start().then_wrapped([] (auto&& fut) { fut.ignore_ready_future(); }).get();
+}
+
+// If constructing the service fails on just one shard, start() should stop
+// and destroy the instances it already constructed on the other shards, and
+// fail with the constructor's exception.
+SEASTAR_THREAD_TEST_CASE(failed_sharded_start_stops_started_instances) {
+    static std::atomic<unsigned> constructed;
+    static std::atomic<unsigned> stopped;
+    static std::atomic<unsigned> destroyed;
+    class fail_on_last_shard {
+    public:
+        fail_on_last_shard() {
+            if (this_shard_id() == this_smp_shard_count() - 1) {
+                throw std::runtime_error("fail_on_last_shard");
+            }
+            ++constructed;
+        }
+        ~fail_on_last_shard() { ++destroyed; }
+        future<> stop() {
+            ++stopped;
+            return make_ready_future<>();
+        }
+    };
+
+    seastar::sharded<fail_on_last_shard> s;
+    BOOST_REQUIRE_EXCEPTION(s.start().get(), std::runtime_error, [] (const std::runtime_error& e) {
+        return std::string_view(e.what()) == "fail_on_last_shard";
+    });
+    BOOST_REQUIRE_EQUAL(constructed.load(), this_smp_shard_count() - 1);
+    BOOST_REQUIRE_EQUAL(stopped.load(), this_smp_shard_count() - 1);
+    BOOST_REQUIRE_EQUAL(destroyed.load(), this_smp_shard_count() - 1);
+}
+
+// A service with an overloaded stop() must still have stop() called by
+// sharded<>::stop(), even though &Service::stop is ambiguous.
+SEASTAR_THREAD_TEST_CASE(overloaded_stop_is_called) {
+    static std::atomic<unsigned> stopped;
+    class overloaded_stop {
+    public:
+        future<> stop() {
+            ++stopped;
+            return make_ready_future<>();
+        }
+        future<> stop(bool) {
+            return stop();
+        }
+    };
+    static_assert(internal::sharded_has_stop<overloaded_stop>);
+
+    struct unique_stop {
+        // Declare a valid, unambiguous stop signature for the trait check.
+        future<> stop();
+    };
+    struct stop_requires_argument {
+        // Require an argument to preserve detection of invalid stop signatures.
+        future<> stop(bool);
+    };
+    struct stop_returns_void {
+        // Return void to preserve detection of invalid stop return types.
+        void stop();
+    };
+    struct without_stop {};
+    static_assert(internal::sharded_has_stop<unique_stop>);
+    // Invalid unique signatures must be detected so invoking stop() fails.
+    static_assert(internal::sharded_has_stop<stop_requires_argument>);
+    static_assert(internal::sharded_has_stop<stop_returns_void>);
+    static_assert(!internal::sharded_has_stop<without_stop>);
+
+    seastar::sharded<overloaded_stop> s;
+    s.start().get();
+    s.stop().get();
+    BOOST_REQUIRE_EQUAL(stopped.load(), this_smp_shard_count());
 }
 
 class argument {

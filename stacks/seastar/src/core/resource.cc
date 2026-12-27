@@ -30,7 +30,9 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <limits>
+#include <optional>
 #include <filesystem>
+#include <map>
 #include <unordered_map>
 #include <seastar/core/internal/fmt.hh>
 #include <seastar/util/assert.hh>
@@ -384,7 +386,7 @@ struct distribute_objects {
 };
 
 static io_queue_topology
-allocate_io_queues(hwloc_topology_t topology, const std::vector<cpu>& cpus, const std::unordered_map<unsigned, hwloc_obj_t>& cpu_to_node, unsigned num_io_groups, unsigned& last_node_idx) {
+allocate_io_queues(const std::vector<cpu>& cpus, const std::unordered_map<unsigned, hwloc_obj_t>& cpu_to_node, unsigned num_io_groups, unsigned& last_node_idx) {
     auto node_of_shard = [&cpus, &cpu_to_node] (unsigned shard) {
         auto node = cpu_to_node.at(cpus[shard].cpu_id);
         return hwloc_bitmap_first(node->nodeset);
@@ -425,36 +427,64 @@ allocate_io_queues(hwloc_topology_t topology, const std::vector<cpu>& cpus, cons
         num_io_groups = cpus.size();
     }
 
-    auto find_shard = [&cpus] (unsigned cpu_id) {
-        auto idx = 0u;
-        for (auto& c: cpus) {
-            if (c.cpu_id == cpu_id) {
-                return idx;
-            }
-            idx++;
+    // Decide how many IO groups each node gets, looking only at the shards that
+    // were actually booted (see the numa_nodes comment above). Every node with
+    // shards gets a group first, larger nodes first if there are fewer groups
+    // than nodes. Each further group goes to the node with the most shards per
+    // group, and a node never gets more groups than it has shards.
+    std::map<unsigned, unsigned> node_groups;
+    for (auto& [node_id, shards] : numa_nodes) {
+        node_groups.emplace(node_id, 0);
+    }
+    // Returns true if the candidate node deserves the next IO group more than the current one
+    auto is_better = [&numa_nodes, &node_groups] (unsigned candidate, unsigned current) {
+        auto c_groups = node_groups.at(candidate);
+        auto c_shards = numa_nodes.at(candidate).size();
+        auto cur_groups = node_groups.at(current);
+        auto cur_shards = numa_nodes.at(current).size();
+        if (c_groups == 0 && cur_groups == 0) {
+            // Among nodes without a group, the larger wins
+            return c_shards > cur_shards;
         }
-        SEASTAR_ASSERT(0);
+        // The node with more shards per group wins. A node without a group
+        // always beats one with a group, since every node has shards.
+        return c_shards * cur_groups > cur_shards * c_groups;
     };
+    for (unsigned g = 0; g < num_io_groups; g++) {
+        std::optional<unsigned> best;
+        for (auto& [node_id, groups] : node_groups) {
+            if (groups == numa_nodes.at(node_id).size()) {
+                continue;
+            }
+            if (!best || is_better(node_id, *best)) {
+                best = node_id;
+            }
+        }
+        // num_io_groups <= cpus.size(), so some node always has room left
+        SEASTAR_ASSERT(best);
+        node_groups.at(*best)++;
+    }
 
-    auto cpu_sets = distribute_objects(topology, num_io_groups);
     ret.queues.resize(cpus.size());
     unsigned nr_groups = 0;
 
-    // First step: distribute the IO queues given the information returned in cpu_sets.
-    // If there is one IO queue per processor, only this loop will be executed.
+    // First step: pick the coordinators of each node's IO groups, spread evenly
+    // over the node's shards. If there is one IO queue per processor, only this
+    // loop will be executed.
     std::unordered_map<unsigned, std::vector<unsigned>> node_coordinators;
-    for (auto&& cs : cpu_sets()) {
-        auto io_coordinator = find_shard(hwloc_bitmap_first(cs));
-        unsigned group_idx = nr_groups++;
-        ret.shard_to_group[io_coordinator] = group_idx;
-        ret.shards_in_group[group_idx]++;
-
-        auto node_id = node_of_shard(io_coordinator);
-        if (node_coordinators.count(node_id) == 0) {
-            node_coordinators.emplace(node_id, std::vector<unsigned>());
+    for (auto& [node_id, groups] : node_groups) {
+        if (groups == 0) {
+            continue;
         }
-        node_coordinators.at(node_id).push_back(io_coordinator);
-        numa_nodes[node_id].erase(io_coordinator);
+        auto shards = std::vector<unsigned>(numa_nodes.at(node_id).begin(), numa_nodes.at(node_id).end());
+        for (unsigned g = 0; g < groups; g++) {
+            auto io_coordinator = shards[g * shards.size() / groups];
+            unsigned group_idx = nr_groups++;
+            ret.shard_to_group[io_coordinator] = group_idx;
+            ret.shards_in_group[group_idx]++;
+            node_coordinators[node_id].push_back(io_coordinator);
+            numa_nodes[node_id].erase(io_coordinator);
+        }
     }
 
     ret.groups.resize(nr_groups);
@@ -539,7 +569,13 @@ numa_node_id_to_cpuset(hwloc_topology_t topo) {
     return ret;
 }
 
+static resources allocate_without_topology(configuration& c);
+
 resources allocate(configuration& c) {
+    if (!c.thread_affinity) {
+        // Shards may run on any cpu, so NUMA placement is meaningless
+        return allocate_without_topology(c);
+    }
     auto topology = c.topology.get();
     auto bm = hwloc_bitmap_alloc();
     auto free_bm = defer([&] () noexcept { hwloc_bitmap_free(bm); });
@@ -701,7 +737,7 @@ resources allocate(configuration& c) {
 
     unsigned last_node_idx = 0;
     for (auto q : c.io_queues) {
-        ret.ioq_topology.emplace(q, allocate_io_queues(topology, ret.cpus, cpu_to_node, c.num_io_groups, last_node_idx));
+        ret.ioq_topology.emplace(q, allocate_io_queues(ret.cpus, cpu_to_node, c.num_io_groups, last_node_idx));
     }
 
     ret.numa_node_id_to_cpuset = numa_node_id_to_cpuset(topology);
@@ -717,54 +753,86 @@ unsigned nr_processing_units(configuration& c) {
 
 }
 
-#else
+#endif
 
 namespace seastar {
 
 namespace resource {
 
-// Without hwloc, we don't support tuning the number of IO queues. So each CPU gets their.
+// Without a topology, shards are split into num_io_groups contiguous ranges
+// of (nearly) equal size, regardless of NUMA nodes.
 static io_queue_topology
-allocate_io_queues(configuration c, std::vector<cpu> cpus) {
+allocate_io_queues_without_topology(const configuration& c, const std::vector<cpu>& cpus) {
     io_queue_topology ret;
 
     unsigned nr_cpus = unsigned(cpus.size());
+    unsigned num_io_groups = c.num_io_groups;
+    if (num_io_groups == 0) {
+        num_io_groups = 1;
+    } else if (num_io_groups > nr_cpus) {
+        fmt::print("Warning: number of IO queues ({:d}) greater than logical cores ({:d}). Adjusting downwards.\n", num_io_groups, nr_cpus);
+        num_io_groups = nr_cpus;
+    }
     ret.queues.resize(nr_cpus);
     ret.shard_to_group.resize(nr_cpus);
-    ret.shards_in_group.resize(1, 0);
-    ret.groups.resize(1);
+    ret.shards_in_group.resize(num_io_groups, 0);
+    ret.groups.resize(num_io_groups);
 
     for (unsigned shard = 0; shard < nr_cpus; ++shard) {
-        ret.shard_to_group[shard] = 0;
-        ret.shards_in_group[0]++;
+        auto group_idx = shard * num_io_groups / nr_cpus;
+        ret.shard_to_group[shard] = group_idx;
+        ret.shards_in_group[group_idx]++;
     }
     return ret;
 }
 
 
-resources allocate(configuration& c) {
+// Allocates resources without consulting the machine topology. Used when
+// hwloc is not available, or when shards are not pinned to their cpus and
+// so cannot benefit from NUMA locality anyway. All memory is reported as
+// belonging to NUMA node 0.
+static resources allocate_without_topology(configuration& c) {
     resources ret;
 
-    auto available_memory = get_machine_memory_from_sysconf();
-    auto mem = calculate_memory(c, available_memory);
     auto procs = c.cpus;
+    if (procs == 0) {
+        throw std::runtime_error("number of processing units must be positive");
+    }
+    if (!c.overcommit && procs > c.cpu_set.size()) {
+        throw std::runtime_error(format("insufficient processing units: needed {} available {}", procs, c.cpu_set.size()));
+    }
+    auto available_memory = std::min<size_t>(get_machine_memory_from_sysconf(), cgroup::memory_limit());
+    auto mem = calculate_memory(c, available_memory);
     ret.cpus.reserve(procs);
     seastar::memory::internal::global_setup(procs);
     auto mem_per_proc = seastar::memory::internal::per_shard_memory(mem, procs);
-    for (auto cpuid : c.cpu_set) {
-        ret.cpus.push_back(cpu{cpuid, {{mem_per_proc, 0}}});
+    // With overcommit there may be more shards than cpus, so wrap around
+    auto cpu_it = c.cpu_set.begin();
+    for (unsigned i = 0; i < procs; ++i) {
+        if (cpu_it == c.cpu_set.end()) {
+            cpu_it = c.cpu_set.begin();
+        }
+        ret.cpus.push_back(cpu{*cpu_it++, {{mem_per_proc, 0}}});
     }
 
-    ret.ioq_topology.emplace(0, allocate_io_queues(c, ret.cpus));
+    for (auto q : c.io_queues) {
+        ret.ioq_topology.emplace(q, allocate_io_queues_without_topology(c, ret.cpus));
+    }
     return ret;
+}
+
+#ifndef SEASTAR_HAVE_HWLOC
+
+resources allocate(configuration& c) {
+    return allocate_without_topology(c);
 }
 
 unsigned nr_processing_units(configuration&) {
     return ::sysconf(_SC_NPROCESSORS_ONLN);
 }
 
-}
-
-}
-
 #endif
+
+}
+
+}

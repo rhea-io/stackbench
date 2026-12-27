@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * This file is open source software, licensed to you under the terms
  * of the Apache License, Version 2.0 (the "License").  See the NOTICE file
  * distributed with this work for additional information regarding copyright
@@ -25,17 +25,6 @@
 #include <queue>
 #include <getopt.h>
 #include <malloc.h>
-#include <unistd.h>
-#include <cstdarg>
-#include <cstring>
-#include <dlfcn.h>
-#include <limits>
-#include <mutex>
-#include <stdexcept>
-
-#include <rte_dev.h>
-#include <rte_errno.h>
-#include <rte_memory.h>
 
 #include <cinttypes>
 #include <rte_config.h>
@@ -55,14 +44,12 @@
 #include <seastar/core/stream.hh>
 #include <seastar/core/circular_buffer.hh>
 #include <seastar/core/align.hh>
-#include <seastar/core/format.hh>
 #include <seastar/core/sstring.hh>
 #include <seastar/core/memory.hh>
 #include <seastar/core/metrics.hh>
 #include <seastar/core/internal/poll.hh>
 #include <seastar/core/units.hh>
 #include <seastar/util/assert.hh>
-#include <seastar/util/memory_diagnostics.hh>
 #include <seastar/util/function_input_iterator.hh>
 #include <seastar/util/transform_iterator.hh>
 #include <seastar/util/std-compat.hh>
@@ -129,29 +116,21 @@ namespace seastar {
 
 namespace dpdk {
 
-// Ends the process on a failure in port or queue setup, or in the mlx5
-// teardown at exit. rte_exit() can't: its rte_eal_cleanup() ->
-// rte_service_finalize() -> rte_eal_mp_wait_lcore() waits for every worker
-// lcore to return, and the other shards' reactors run on those lcores from
-// before shard 0 creates the port until after its exit tasks, so it never
-// returns and the shard that called it never handles SIGTERM. exit() would run
-// static destructors under the live reactors. A refused start is a
-// configuration error, not a crash: exit status 1, no core.
-[[noreturn]] [[gnu::format(printf, 1, 2)]]
-static void startup_failure(const char* format, ...) {
-    va_list ap;
-    va_start(ap, format);
-    vfprintf(stderr, format, ap);
-    va_end(ap);
-    fflush(stdout);
-    fflush(stderr);
-    _exit(EXIT_FAILURE);
-}
-
 /******************* Net device related constatns *****************************/
 static constexpr uint16_t default_ring_size      = 512;
 
+//
+// We need 2 times the ring size of buffers because of the way PMDs
+// refill the ring.
+//
+static constexpr uint16_t mbufs_per_queue_rx     = 2 * default_ring_size;
 static constexpr uint16_t rx_gc_thresh           = 64;
+
+//
+// No need to keep more descriptors in the air than can be sent in a single
+// rte_eth_tx_burst() call.
+//
+static constexpr uint16_t mbufs_per_queue_tx     = 2 * default_ring_size;
 
 static constexpr uint16_t mbuf_cache_size        = 512;
 static constexpr uint16_t mbuf_overhead          =
@@ -175,12 +154,6 @@ static constexpr size_t   mbuf_data_size         = 2048;
 
 // (INLINE_MBUF_DATA_SIZE(2K)*32 = 64K = Max TSO/LRO size) + 1 mbuf for headers
 static constexpr uint8_t  max_frags              = 32 + 1;
-
-//
-// Zero-copy send breaks a buffer on a 15K boundary because 82599 devices have
-// a 15.5K limitation on a maximum single fragment size.
-//
-static constexpr size_t   zc_max_frag_len        = 15_KiB;
 
 //
 // Intel's 40G NIC HW limit for a number of fragments in an xmit segment.
@@ -368,9 +341,6 @@ class dpdk_device : public device {
     unsigned _home_cpu;
     bool _use_lro;
     bool _enable_fc;
-    uint16_t _mtu;
-    // RX may deliver multi-segment mbuf clusters (LRO or scatter).
-    bool _rx_chains = false;
     std::vector<uint8_t> _redir_table;
     rss_key_type _rss_key;
     port_stats _stats;
@@ -380,23 +350,6 @@ class dpdk_device : public device {
     bool _is_i40e_device = false;
     bool _is_vmxnet3_device = false;
     dpdk_xstats _xstats;
-
-    // Only the mlx5 cold path uses these fields. Reserve before shard startup.
-    using rx_pool_range_fn = int (*)(uint16_t, rte_mempool*, void*, size_t);
-    struct arena_registration {
-        uintptr_t start;
-        size_t len;
-        rte_iova_t iova;
-        bool mapped = false;
-    };
-    bool _is_mlx5 = false;
-    bool _mlx5_cold_enabled = false;
-    uint16_t _rx_ring_size = default_ring_size;
-    uint16_t _tx_ring_size = default_ring_size;
-    std::mutex _mlx5_cold_mutex;
-    rx_pool_range_fn _mlx5_rx_pool_range = nullptr;
-    std::vector<arena_registration> _mlx5_arenas;
-    std::vector<rte_mempool*> _mlx5_pools;
 
 public:
     rte_eth_dev_info _dev_info = {};
@@ -431,9 +384,6 @@ private:
      *       initialized.
      */
     void init_port_fini();
-    void mlx5_register_local_arena();
-    void mlx5_release_dma();
-    future<> mlx5_shutdown();
 
     /**
      * Check the link status of out port in up to 9s, and print them finally.
@@ -447,13 +397,12 @@ private:
 
 public:
     dpdk_device(uint16_t port_idx, uint16_t num_queues, bool use_lro,
-                bool enable_fc, uint16_t mtu)
+                bool enable_fc)
         : _port_idx(port_idx)
         , _num_queues(num_queues)
         , _home_cpu(this_shard_id())
         , _use_lro(use_lro)
         , _enable_fc(enable_fc)
-        , _mtu(mtu)
         , _stats_plugin_inst(std::string("port") + std::to_string(_port_idx))
         , _xstats(port_idx)
     {
@@ -461,7 +410,7 @@ public:
         /* now initialise the port we will use */
         int ret = init_port_start();
         if (ret != 0) {
-            startup_failure("Cannot initialise port %u\n", _port_idx);
+            rte_exit(EXIT_FAILURE, "Cannot initialise port %u\n", _port_idx);
         }
 
         // Register port statistics pollers
@@ -531,7 +480,6 @@ public:
     }
 
     net::hw_features& hw_features_ref() { return _hw_features; }
-    bool rx_chains() const { return _rx_chains; }
 
     const rte_eth_rxconf* def_rx_conf() const {
         return &_dev_info.default_rxconf;
@@ -559,34 +507,6 @@ public:
     }
     bool is_vmxnet3_device() const {
         return _is_vmxnet3_device;
-    }
-
-    bool is_mlx5() const { return _mlx5_cold_enabled; }
-    uint16_t rx_ring_size() const { return _rx_ring_size; }
-    uint16_t tx_ring_size() const { return _tx_ring_size; }
-
-    // These helpers are only used while constructing a queue, under the mutex.
-    void remember_mlx5_pool(rte_mempool* pool) {
-        if (_mlx5_cold_enabled && pool) {
-            _mlx5_pools.push_back(pool);
-        }
-    }
-    [[noreturn]] void queue_setup_failure(const char* message) {
-        // Process-fatal: do not unwind queue backing while another shard's GC
-        // poller is live.
-        startup_failure("%s\n", message);
-    }
-    void mlx5_register_rx_pool(rte_mempool* pool) {
-        auto m = memory::get_memory_layout();
-        int ret = _mlx5_rx_pool_range(_port_idx, pool,
-                reinterpret_cast<void*>(m.start), m.end - m.start);
-        if (ret != 0) {
-            startup_failure("mlx5 RX arena registration failed: port=%u shard=%u rc=%d rte_errno=%d\n",
-                    _port_idx, this_shard_id(), ret, rte_errno);
-        }
-        printf("mlx5 cold RX pool range: port=%u shard=%u start=%p end=%p len=%zu\n",
-                _port_idx, this_shard_id(), reinterpret_cast<void*>(m.start),
-                reinterpret_cast<void*>(m.end), size_t(m.end - m.start));
     }
 
     virtual rss_key_type rss_key() const override { return _rss_key; }
@@ -1022,6 +942,13 @@ build_mbuf_cluster:
          */
         static size_t set_one_data_buf(
             dpdk_qp& qp, rte_mbuf*& m, char* va, size_t buf_len) {
+            static constexpr size_t max_frag_len = 15_KiB;
+
+            //
+            // Currently we break a buffer on a 15K boundary because 82599
+            // devices have a 15.5K limitation on a maximum single fragment
+            // size.
+            //
             rte_iova_t iova = rte_mem_virt2iova(va);
 
             if (iova == RTE_BAD_IOVA) {
@@ -1033,7 +960,7 @@ build_mbuf_cluster:
                 return 0;
             }
 
-            size_t len = std::min(buf_len, zc_max_frag_len);
+            size_t len = std::min(buf_len, max_frag_len);
 
             buf->set_zc_info(va, iova, len);
             m = buf->rte_mbuf_p();
@@ -1161,11 +1088,9 @@ build_mbuf_cluster:
         //
         static constexpr int gc_count = 1;
     public:
-        tx_buf_factory(uint16_t qid, dpdk_device* dev) {
+        tx_buf_factory(uint16_t qid) {
             using namespace memory;
 
-            // Twice the TX ring, as the Rx pool is twice the Rx ring.
-            const uint16_t mbufs_per_queue_tx = 2 * dev->tx_ring_size();
             sstring name = sstring(pktmbuf_pool_name) + to_sstring(qid) + "_tx";
             printf("Creating Tx mbuf pool '%s' [%u mbufs] ...\n",
                    name.c_str(), mbufs_per_queue_tx);
@@ -1177,7 +1102,8 @@ build_mbuf_cluster:
                                                         inline_mbuf_size,
                                                         xmem_size));
                 if (!_xmem.get()) {
-                    dev->queue_setup_failure("Can't allocate a memory for Tx buffers");
+                    printf("Can't allocate a memory for Tx buffers\n");
+                    exit(1);
                 }
 
                 //
@@ -1192,14 +1118,14 @@ build_mbuf_cluster:
                                              mbuf_cache_size,
                                              sizeof(struct rte_pktmbuf_pool_private),
                                              rte_socket_id(), 0);
-                dev->remember_mlx5_pool(_pool);
                 if (_pool) {
                     rte_pktmbuf_pool_init(_pool, nullptr);
 
                     if (rte_mempool_populate_virt(_pool, (char*)(_xmem.get()),
                                                   xmem_size, page_size,
                                                   nullptr, nullptr) <= 0) {
-                        dev->queue_setup_failure("Failed to populate mempool for Tx");
+                        printf("Failed to populate mempool for Tx\n");
+                        exit(1);
                     }
 
                     rte_mempool_obj_iter(_pool, rte_pktmbuf_init, nullptr);
@@ -1217,7 +1143,8 @@ build_mbuf_cluster:
             }
 
             if (!_pool) {
-                dev->queue_setup_failure("Failed to create mempool for Tx");
+                printf("Failed to create mempool for Tx\n");
+                exit(1);
             }
 
             //
@@ -1314,13 +1241,6 @@ build_mbuf_cluster:
 public:
     explicit dpdk_qp(dpdk_device* dev, uint16_t qid, std::string port_name);
 
-    // Keep all backing storage alive until the ordinary at_destroy callback.
-    void quiesce_pollers() {
-        quiesce_tx_poller();
-        _rx_poller.reset();
-        _rx_gc_poller.reset();
-        _tx_gc_poller.reset();
-    }
     virtual void rx_start() override;
     virtual future<> send(packet p) override {
         abort();
@@ -1389,22 +1309,30 @@ private:
     /**
      * Allocate a new data buffer and set the mbuf to point to it.
      *
-     * Own the headroom too: PMDs may write headers before the packet data.
+     * Do some DPDK hacks to work on PMD: it assumes that the buf_addr
+     * points to the private data of RTE_PKTMBUF_HEADROOM before the actual
+     * data buffer.
      *
      * @param m mbuf to update
      */
     static bool refill_rx_mbuf(rte_mbuf* m, size_t size = mbuf_data_size) {
         char* data;
 
-        if (posix_memalign((void**)&data, size, size + RTE_PKTMBUF_HEADROOM)) {
+        if (posix_memalign((void**)&data, size, size)) {
             return false;
         }
 
         rte_iova_t iova = rte_mem_virt2iova(data);
 
-        // Keep the allocation base; data_off locates the packet payload.
-        m->buf_addr      = data;
-        m->buf_iova      = iova;
+        //
+        // Set the mbuf to point to our data.
+        //
+        // Do some DPDK hacks to work on PMD: it assumes that the buf_addr
+        // points to the private data of RTE_PKTMBUF_HEADROOM before the
+        // actual data buffer.
+        //
+        m->buf_addr      = data - RTE_PKTMBUF_HEADROOM;
+        m->buf_iova      = iova - RTE_PKTMBUF_HEADROOM;
         return true;
     }
 
@@ -1417,39 +1345,6 @@ private:
         m->buf_len       = size + RTE_PKTMBUF_HEADROOM;
         m->data_off      = RTE_PKTMBUF_HEADROOM;
         return true;
-    }
-
-    /**
-     * The bytes the allocator takes for one refill_rx_mbuf() buffer: the
-     * object size of the same allocation, read back from the allocator.
-     */
-    static size_t rx_buffer_object_size() {
-        char* data;
-        if (posix_memalign((void**)&data, mbuf_data_size, mbuf_data_size + RTE_PKTMBUF_HEADROOM)) {
-            return 0;
-        }
-        size_t size = ::malloc_usable_size(data);
-        ::free(data);
-        return size;
-    }
-
-    [[noreturn]] void rx_buffers_refused(unsigned allocated, size_t object_size, size_t need, size_t have) {
-        const unsigned buffers = 2 * _dev->rx_ring_size();
-        // object_size 0: not even one buffer could be allocated.
-        auto message = seastar::format("Rx ring data buffers do not fit in shard {}'s memory: need {} bytes "
-                "({} buffers of {} bytes, {}-byte allocator objects), have {} bytes free; "
-                "{} allocated; RX ring {} descriptors; {} shards. "
-                "Consider increasing the amount of memory.",
-                this_shard_id(), need, buffers, mbuf_data_size + RTE_PKTMBUF_HEADROOM, object_size,
-                have, allocated, _dev->rx_ring_size(), this_smp_shard_count());
-        // Name what holds this shard's memory: Seastar's report of its heap
-        // (used/free/total, small pools, page spans by size). It logs through
-        // the allocation-failure path, which doesn't need free memory.
-        fprintf(stderr, "Shard %u memory at the Rx buffer refusal:\n", this_shard_id());
-        fflush(stdout);
-        fflush(stderr);
-        memory::internal::log_memory_diagnostics_report(log_level::error);
-        _dev->queue_setup_failure(message.c_str());
     }
 
     bool init_rx_mbuf_pool();
@@ -1501,11 +1396,10 @@ private:
     std::optional<packet> from_mbuf(rte_mbuf* m);
 
     /**
-     * Transform a multi-segment (LRO or scattered) rte_mbuf cluster into the
-     * "packet" object.
+     * Transform an LRO rte_mbuf cluster into the "packet" object.
      * @param m HEAD of the mbufs' cluster to transform
      *
-     * @return a "optional" object representing the newly received packet if
+     * @return a "optional" object representing the newly received LRO packet if
      *         in an "engaged" state or an error if in a "disengaged" state.
      */
     std::optional<packet> from_mbuf_lro(rte_mbuf* m);
@@ -1519,140 +1413,21 @@ private:
     std::vector<fragment> _frags;
     std::vector<char*> _bufs;
     size_t _num_rx_free_segs = 0;
-    std::optional<internal::poller> _rx_gc_poller;
+    internal::poller _rx_gc_poller;
     std::unique_ptr<void, free_deleter> _rx_xmem;
     tx_buf_factory _tx_buf_factory;
     std::optional<reactor::poller> _rx_poller;
-    std::optional<internal::poller> _tx_gc_poller;
+    internal::poller _tx_gc_poller;
     std::vector<rte_mbuf*> _tx_burst;
     uint16_t _tx_burst_idx = 0;
     static constexpr phys_addr_t page_mask = ~(memory::page_size - 1);
 };
-
-void dpdk_device::mlx5_register_local_arena()
-{
-    auto m = memory::get_memory_layout();
-    constexpr size_t page_size = memory::huge_page_size;
-    if (!m.start || m.end <= m.start || m.start % page_size || (m.end - m.start) % page_size) {
-        startup_failure("mlx5 requires a hugepage-aligned local arena\n");
-    }
-    for (const auto& a : _mlx5_arenas) {
-        if (a.start == m.start && a.len == m.end - m.start) {
-            return; // This ledger belongs to exactly one rte_device.
-        }
-        if (m.start < a.start + a.len && a.start < m.end) {
-            startup_failure("mlx5 local shard arenas overlap\n");
-        }
-    }
-    const size_t nr_pages = (m.end - m.start) / page_size;
-    if (nr_pages > std::numeric_limits<unsigned>::max()) {
-        startup_failure("mlx5 arena has too many hugepages\n");
-    }
-    std::vector<rte_iova_t> pages(nr_pages);
-    for (size_t i = 0; i < nr_pages; ++i) {
-        // Fault each owned hugepage in before reading its actual pagemap IOVA.
-        (void)*reinterpret_cast<volatile const char*>(m.start + i * page_size);
-        pages[i] = rte_mem_virt2phy(reinterpret_cast<void*>(m.start + i * page_size));
-        if (pages[i] == RTE_BAD_IOVA || pages[i] % page_size) {
-            startup_failure("mlx5 cannot translate a hugepage to an aligned physical IOVA\n");
-        }
-    }
-    auto addr = reinterpret_cast<void*>(m.start);
-    size_t len = m.end - m.start;
-    if (rte_extmem_register(addr, len, pages.data(), unsigned(nr_pages), page_size) != 0) {
-        startup_failure("mlx5 rte_extmem_register failed: rte_errno=%d\n",rte_errno);
-    }
-    // The reserved ledger permits allocation-free commit after registration.
-    // The complete page table describes noncontiguous backing; the mlx5
-    // generic map uses the VA range, with the first page IOVA as its API token.
-    _mlx5_arenas.push_back({m.start, len, pages.front()});
-    if (rte_dev_dma_map(_dev_info.device, addr, pages.front(), len) != 0) {
-        int error = rte_errno;
-        (void)rte_extmem_unregister(addr, len);
-        _mlx5_arenas.pop_back();
-        startup_failure("mlx5 rte_dev_dma_map failed: rte_errno=%d\n",error);
-    }
-    _mlx5_arenas.back().mapped = true;
-    printf("mlx5 cold arena mapped: port=%u shard=%u start=%p end=%p len=%zu page_size=%zu pages=%zu iova=%" PRIx64 "\n",
-            _port_idx, this_shard_id(), addr, reinterpret_cast<void*>(m.end),
-            len, page_size, nr_pages, uint64_t(pages.front()));
-}
-
-// Normal shutdown only: hold the cold mutex after every queue poller has
-// been quiesced. Startup keeps the original process-fatal failure contract.
-void dpdk_device::mlx5_release_dma()
-{
-    int ret = rte_eth_dev_stop(_port_idx);
-    if (ret != 0) {
-        startup_failure("mlx5 stop failed: rc=%d; refusing arena teardown\n",ret);
-    }
-    printf("mlx5 cold stop: port=%u\n", _port_idx);
-    for (auto& a : _mlx5_arenas) {
-        if (a.mapped) {
-            ret = rte_dev_dma_unmap(_dev_info.device, reinterpret_cast<void*>(a.start), a.iova, a.len);
-            if (ret != 0) {
-                startup_failure("mlx5 DMA unmap failed: rc=%d rte_errno=%d\n",ret,rte_errno);
-            }
-            a.mapped = false;
-            printf("mlx5 cold unmap: port=%u start=%p len=%zu\n",
-                    _port_idx, reinterpret_cast<void*>(a.start), a.len);
-        }
-    }
-    ret = rte_eth_dev_close(_port_idx);
-    if (ret != 0) {
-        startup_failure("mlx5 close failed: rc=%d\n",ret);
-    }
-    printf("mlx5 cold close: port=%u\n", _port_idx);
-    // Close releases queue references, but automatic mempool MR subscriptions
-    // can outlive the port. DESTROY releases those registrations as well. These
-    // pools use external chunks with null free callbacks: retain all actual
-    // header/payload storage in the qps until their normal at_destroy lifetime.
-    for (auto* pool : _mlx5_pools) {
-        rte_mempool_free(pool);
-    }
-    _mlx5_pools.clear();
-    printf("mlx5 cold pool metadata released: port=%u\n", _port_idx);
-    for (auto& a : _mlx5_arenas) {
-        if (rte_extmem_unregister(reinterpret_cast<void*>(a.start), a.len) != 0) {
-            startup_failure("mlx5 extmem unregister failed: rte_errno=%d\n",rte_errno);
-        }
-        printf("mlx5 cold unregister: port=%u start=%p len=%zu\n",
-                _port_idx, reinterpret_cast<void*>(a.start), a.len);
-    }
-    _mlx5_arenas.clear();
-}
-
-future<> dpdk_device::mlx5_shutdown()
-{
-    SEASTAR_ASSERT(this_shard_id() == _home_cpu);
-    _stats_collector.cancel();
-    return smp::invoke_on_all([this] {
-        // Proxy queues have only the base TX poller; hardware queues use the
-        // hugepage specialization, enforced before mlx5 queue construction.
-        local_queue().quiesce_tx_poller();
-        if (this_shard_id() < _num_queues) {
-            static_cast<dpdk_qp<true>&>(local_queue()).quiesce_pollers();
-        }
-        printf("mlx5 cold pollers quiesced: port=%u shard=%u\n", _port_idx, this_shard_id());
-    }).then([this] {
-        // Poller destruction installs dummy callbacks immediately. Completion
-        // on all shards is the barrier before hardware stop and arena unmap.
-        std::lock_guard<std::mutex> guard(_mlx5_cold_mutex);
-        mlx5_release_dma();
-    });
-}
 
 int dpdk_device::init_port_start()
 {
     SEASTAR_ASSERT(_port_idx < rte_eth_dev_count_avail());
 
     rte_eth_dev_info_get(_port_idx, &_dev_info);
-
-    _is_mlx5 = _dev_info.driver_name && std::strstr(_dev_info.driver_name, "mlx5");
-    if (_is_mlx5) {
-        _mlx5_arenas.reserve(_num_queues);
-        _mlx5_pools.reserve(2 * size_t(_num_queues));
-    }
 
     //
     // This is a workaround for a missing handling of a HW limitation in the
@@ -1735,7 +1510,8 @@ int dpdk_device::init_port_start()
             _rss_key = default_rsskey_52bytes;
         } else if (_dev_info.hash_key_size != 0) {
             // WTF?!!
-            startup_failure("Port %d: We support only 40 or 52 bytes RSS hash keys, %d bytes key requested\n",
+            rte_exit(EXIT_FAILURE,
+                "Port %d: We support only 40 or 52 bytes RSS hash keys, %d bytes key requested",
                 _port_idx, _dev_info.hash_key_size);
         } else {
             _rss_key = default_rsskey_40bytes;
@@ -1743,9 +1519,6 @@ int dpdk_device::init_port_start()
         }
 
         port_conf.rxmode.mq_mode = RTE_ETH_MQ_RX_RSS;
-        // Queue steering alone does not request per-packet RSS hash metadata.
-        port_conf.rxmode.offloads |=
-            _dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_RSS_HASH;
         /* enable all supported rss offloads */
         port_conf.rx_adv_conf.rss_conf.rss_hf = _dev_info.flow_type_rss_offloads;
         if (_dev_info.hash_key_size) {
@@ -1778,14 +1551,9 @@ int dpdk_device::init_port_start()
         port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_VLAN_STRIP;
     }
 
-    // The native stack has one RX-checksum capability bit. For partial NIC
-    // support, retain its existing software validation and disable LRO.
-    const bool rx_csum_offload = (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_CHECKSUM)
-        == RTE_ETH_RX_OFFLOAD_CHECKSUM;
-
 #ifdef RTE_ETHDEV_HAS_LRO_SUPPORT
     // Enable LRO
-    if (_use_lro && rx_csum_offload && (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_LRO)) {
+    if (_use_lro && (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_LRO)) {
         printf("LRO is on\n");
         port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_TCP_LRO;
         _hw_features.rx_lro = true;
@@ -1793,23 +1561,21 @@ int dpdk_device::init_port_start()
 #endif
         printf("LRO is off\n");
 
-    // Native TCP's MSS is the hardware MTU minus 40 (tcp.hh local_mss()).
-    port_conf.rxmode.mtu = _mtu;
-    _hw_features.mtu = _mtu;
-    // A frame larger than one RX data buffer arrives as an mbuf cluster.
-    const uint32_t max_rx_frame = _mtu + RTE_ETHER_HDR_LEN + RTE_VLAN_HLEN + RTE_ETHER_CRC_LEN;
-    if (max_rx_frame > std::min(mbuf_data_size, inline_mbuf_data_size)) {
-        if (!(_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_SCATTER)) {
-            startup_failure("Port %u: MTU %u needs RX scatter, which the port lacks\n",
-                     _port_idx, _mtu);
-        }
-        printf("RX scatter is on (MTU %u)\n", _mtu);
-        port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_SCATTER;
-    }
-    _rx_chains = _hw_features.rx_lro || (port_conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_SCATTER);
+    // Check that all CSUM features are either all set all together or not set
+    // all together. If this assumption breaks we need to rework the below logic
+    // by splitting the csum offload feature bit into separate bits for IPv4,
+    // TCP and UDP.
+    SEASTAR_ASSERT(((_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_IPV4_CKSUM) &&
+            (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_UDP_CKSUM) &&
+            (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_CKSUM)) ||
+           (!(_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_IPV4_CKSUM) &&
+            !(_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_UDP_CKSUM) &&
+            !(_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_CKSUM)));
 
     // Set Rx checksum checking
-    if (rx_csum_offload) {
+    if (  (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_IPV4_CKSUM) &&
+          (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_UDP_CKSUM) &&
+          (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_CKSUM)) {
         printf("RX checksum offload supported\n");
         port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_CHECKSUM;
         _hw_features.rx_csum_offload = 1;
@@ -1820,9 +1586,8 @@ int dpdk_device::init_port_start()
         _hw_features.tx_csum_ip_offload = 1;
     }
 
-    // This packet builder requires IPv4 checksum offload for TSO. Otherwise
-    // retain native TCP's software segmentation and IPv4 checksum generation.
-    if ((_dev_info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_TCP_TSO) && _hw_features.tx_csum_ip_offload) {
+    // TSO is supported starting from DPDK v1.8
+    if (_dev_info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_TCP_TSO) {
         printf("TSO is supported\n");
         _hw_features.tx_tso = 1;
     }
@@ -1881,7 +1646,7 @@ void dpdk_device::set_hw_flow_control()
     }
 
     if (ret < 0) {
-        startup_failure("Port %u: failed to get hardware flow control settings: (error %d)\n", _port_idx, ret);
+        rte_exit(EXIT_FAILURE, "Port %u: failed to get hardware flow control settings: (error %d)\n", _port_idx, ret);
     }
 
     if (_enable_fc) {
@@ -1896,7 +1661,7 @@ void dpdk_device::set_hw_flow_control()
     }
 
     if (ret < 0) {
-        startup_failure("Port %u: failed to set hardware flow control (error %d)\n", _port_idx, ret);
+        rte_exit(EXIT_FAILURE, "Port %u: failed to set hardware flow control (error %d)\n", _port_idx, ret);
     }
 
     printf("Port %u: %s HW FC\n", _port_idx,
@@ -1913,12 +1678,7 @@ void dpdk_device::init_port_fini()
     set_hw_flow_control();
 
     if (rte_eth_dev_start(_port_idx) < 0) {
-        queue_setup_failure("Cannot start DPDK port");
-    }
-    if (_mlx5_cold_enabled) {
-        // The device and queue storage survive until at_destroy. Register once,
-        // on the home reactor, before any subsequent startup step can fail.
-        engine().at_exit([this] { return mlx5_shutdown(); });
+        rte_exit(EXIT_FAILURE, "Cannot start port %d\n", _port_idx);
     }
 
     /* need to defer initialize xstats since NIC specific xstat entries
@@ -1998,9 +1758,6 @@ template <bool HugetlbfsMemBackend>
 bool dpdk_qp<HugetlbfsMemBackend>::init_rx_mbuf_pool()
 {
     using namespace memory;
-    // PMDs may refill a ring while its previous buffers are still in flight.
-    // Both sizing and allocation happen only during queue construction.
-    const uint16_t mbufs_per_queue_rx = 2 * _dev->rx_ring_size();
     sstring name = sstring(pktmbuf_pool_name) + to_sstring(_qid) + "_rx";
 
     printf("Creating Rx mbuf pool '%s' [%u mbufs] ...\n",
@@ -2034,9 +1791,9 @@ bool dpdk_qp<HugetlbfsMemBackend>::init_rx_mbuf_pool()
                                      mbuf_cache_size,
                                      sizeof(struct rte_pktmbuf_pool_private),
                                      rte_socket_id(), 0);
-        _dev->remember_mlx5_pool(_pktmbuf_pool_rx);
         if (!_pktmbuf_pool_rx) {
-            _dev->queue_setup_failure("Failed to create mempool for Rx");
+            printf("Failed to create mempool for Rx\n");
+            exit(1);
         }
 
         rte_pktmbuf_pool_init(_pktmbuf_pool_rx, as_cookie(roomsz));
@@ -2045,7 +1802,8 @@ bool dpdk_qp<HugetlbfsMemBackend>::init_rx_mbuf_pool()
                                       (char*)(_rx_xmem.get()), xmem_size,
                                       page_size,
                                       nullptr, nullptr) < 0) {
-            _dev->queue_setup_failure("Failed to populate mempool for Rx");
+            printf("Failed to populate mempool for Rx\n");
+            exit(1);
         }
 
         rte_mempool_obj_iter(_pktmbuf_pool_rx, rte_pktmbuf_init, nullptr);
@@ -2065,20 +1823,12 @@ bool dpdk_qp<HugetlbfsMemBackend>::init_rx_mbuf_pool()
             _rx_free_bufs.push_back(m);
         }
 
-        // Every data buffer is one allocation from this shard's heap: refuse
-        // before the loop when the heap's free memory can't hold them all.
-        const size_t object_size = rx_buffer_object_size();
-        const size_t need = object_size * mbufs_per_queue_rx;
-        const size_t have = free_memory();
-        if (!object_size || need > have) {
-            rx_buffers_refused(0, object_size, need, have);
-        }
-        unsigned allocated = 0;
         for (auto&& m : _rx_free_bufs) {
             if (!init_noninline_rx_mbuf(m)) {
-                rx_buffers_refused(allocated, object_size, need, have);
+                printf("Failed to allocate data buffers for Rx ring. "
+                       "Consider increasing the amount of memory.\n");
+                exit(1);
             }
-            ++allocated;
         }
 
         rte_mempool_put_bulk(_pktmbuf_pool_rx, (void**)_rx_free_bufs.data(),
@@ -2158,18 +1908,15 @@ template <bool HugetlbfsMemBackend>
 dpdk_qp<HugetlbfsMemBackend>::dpdk_qp(dpdk_device* dev, uint16_t qid, std::string port_name)
      : qp(true, port_name, qid), _dev(dev), _qid(qid),
        _rx_gc_poller(reactor::poller::simple([&] { return rx_gc(); })),
-       _tx_buf_factory(qid, dev),
+       _tx_buf_factory(qid),
        _tx_gc_poller(reactor::poller::simple([&] { return _tx_buf_factory.gc(); }))
 {
     if (!init_rx_mbuf_pool()) {
-        _dev->queue_setup_failure("Cannot initialize mbuf pools");
+        rte_exit(EXIT_FAILURE, "Cannot initialize mbuf pools\n");
     }
 
-    if (HugetlbfsMemBackend && _dev->is_mlx5()) {
-        // Payload addresses are valid now; the pool must not be attached yet.
-        _dev->mlx5_register_rx_pool(_pktmbuf_pool_rx);
-    } else if (HugetlbfsMemBackend && !map_dma()) {
-        startup_failure("Cannot map DMA\n");
+    if (HugetlbfsMemBackend && !map_dma()) {
+        rte_exit(EXIT_FAILURE, "Cannot map DMA\n");
     }
 
     static_assert(offsetof(class tx_buf, private_end) -
@@ -2182,15 +1929,15 @@ dpdk_qp<HugetlbfsMemBackend>::dpdk_qp(dpdk_device* dev, uint16_t qid, std::strin
     static_assert((inline_mbuf_data_size & (inline_mbuf_data_size - 1)) == 0,
                   "inline_mbuf_data_size has to be a power of two!");
 
-    if (rte_eth_rx_queue_setup(_dev->port_idx(), _qid, _dev->rx_ring_size(),
+    if (rte_eth_rx_queue_setup(_dev->port_idx(), _qid, default_ring_size,
             rte_eth_dev_socket_id(_dev->port_idx()),
             _dev->def_rx_conf(), _pktmbuf_pool_rx) < 0) {
-        _dev->queue_setup_failure("Cannot initialize rx queue");
+        rte_exit(EXIT_FAILURE, "Cannot initialize rx queue\n");
     }
 
-    if (rte_eth_tx_queue_setup(_dev->port_idx(), _qid, _dev->tx_ring_size(),
+    if (rte_eth_tx_queue_setup(_dev->port_idx(), _qid, default_ring_size,
             rte_eth_dev_socket_id(_dev->port_idx()), _dev->def_tx_conf()) < 0) {
-        _dev->queue_setup_failure("Cannot initialize tx queue");
+        rte_exit(EXIT_FAILURE, "Cannot initialize tx queue\n");
     }
 
     // Register error statistics: Rx total and checksum errors
@@ -2259,7 +2006,7 @@ template<>
 inline std::optional<packet>
 dpdk_qp<false>::from_mbuf(rte_mbuf* m)
 {
-    if (!_dev->rx_chains() || rte_pktmbuf_is_contiguous(m)) {
+    if (!_dev->hw_features_ref().rx_lro || rte_pktmbuf_is_contiguous(m)) {
         //
         // Try to allocate a buffer for packet's data. If we fail - give the
         // application an mbuf itself. If we succeed - copy the data into this
@@ -2292,31 +2039,20 @@ dpdk_qp<true>::from_mbuf_lro(rte_mbuf* m)
     _frags.clear();
     _bufs.clear();
 
-    deleter d;
-    try {
-        for (rte_mbuf* m1 = m; m1 != nullptr; m1 = m1->next) {
-            char* data = rte_pktmbuf_mtod(m1, char*);
+    for (; m != nullptr; m = m->next) {
+        char* data = rte_pktmbuf_mtod(m, char*);
 
-            _frags.emplace_back(fragment{data, rte_pktmbuf_data_len(m1)});
-            _bufs.push_back(static_cast<char*>(m1->buf_addr));
-        }
-
-        d = make_deleter(deleter(),
-                         [bufs_vec = std::move(_bufs)] {
-                             for (auto&& b : bufs_vec) {
-                                 free(b);
-                             }
-                         });
-    } catch (const std::bad_alloc&) {
-        // Nothing owns the data buffers yet, and rx_gc() gives the mbufs new
-        // ones: free them here
-        for (; m != nullptr; m = m->next) {
-            free(m->buf_addr);
-        }
-        return std::nullopt;
+        _frags.emplace_back(fragment{data, rte_pktmbuf_data_len(m)});
+        _bufs.push_back(data);
     }
 
-    return packet(_frags.begin(), _frags.end(), std::move(d));
+    return packet(_frags.begin(), _frags.end(),
+                  make_deleter(deleter(),
+                          [bufs_vec = std::move(_bufs)] {
+                              for (auto&& b : bufs_vec) {
+                                  free(b);
+                              }
+                          }));
 }
 
 template<>
@@ -2325,11 +2061,11 @@ inline std::optional<packet> dpdk_qp<true>::from_mbuf(rte_mbuf* m)
     _rx_free_pkts.push_back(m);
     _num_rx_free_segs += m->nb_segs;
 
-    if (!_dev->rx_chains() || rte_pktmbuf_is_contiguous(m)) {
+    if (!_dev->hw_features_ref().rx_lro || rte_pktmbuf_is_contiguous(m)) {
         char* data = rte_pktmbuf_mtod(m, char*);
 
         return packet(fragment{data, rte_pktmbuf_data_len(m)},
-                      make_free_deleter(m->buf_addr));
+                      make_free_deleter(data));
     } else {
         return from_mbuf_lro(m);
     }
@@ -2338,8 +2074,7 @@ inline std::optional<packet> dpdk_qp<true>::from_mbuf(rte_mbuf* m)
 template <bool HugetlbfsMemBackend>
 inline bool dpdk_qp<HugetlbfsMemBackend>::refill_one_cluster(rte_mbuf* head)
 {
-    while (head != nullptr) {
-        rte_mbuf* next = head->next;
+    for (; head != nullptr; head = head->next) {
         if (!refill_rx_mbuf(head)) {
             //
             // If we failed to allocate a new buffer - push the rest of the
@@ -2348,13 +2083,7 @@ inline bool dpdk_qp<HugetlbfsMemBackend>::refill_one_cluster(rte_mbuf* head)
             _rx_free_pkts.push_back(head);
             return false;
         }
-        // Restore the DPDK mempool invariant (like rte_pktmbuf_prefree_seg):
-        // LRO PMDs such as ixgbe assume pooled mbufs have next == nullptr and
-        // nb_segs == 1 and only overwrite next on non-final segments.
-        head->next = nullptr;
-        head->nb_segs = 1;
         _rx_free_bufs.push_back(head);
-        head = next;
     }
 
     return true;
@@ -2409,12 +2138,7 @@ void dpdk_qp<HugetlbfsMemBackend>::process_packets(
         struct rte_mbuf *m = bufs[i];
         offload_info oi;
 
-        std::optional<packet> p;
-        try {
-            p = from_mbuf(m);
-        } catch (const std::bad_alloc&) {
-            // No memory for the packet itself; its deleter freed the data
-        }
+        std::optional<packet> p = from_mbuf(m);
 
         // Drop the packet if translation above has failed
         if (!p) {
@@ -2496,7 +2220,7 @@ void dpdk_device::set_rss_table()
     }
 
     if (rte_eth_dev_rss_reta_update(_port_idx, reta_conf.data(), _dev_info.reta_size)) {
-        startup_failure("Port %d: Failed to update an RSS indirection table\n", _port_idx);
+        rte_exit(EXIT_FAILURE, "Port %d: Failed to update an RSS indirection table", _port_idx);
     }
 
     // Fill our local indirection table. Make it in a separate loop to keep things simple.
@@ -2509,57 +2233,6 @@ void dpdk_device::set_rss_table()
 std::unique_ptr<qp> dpdk_device::init_local_queue(const program_options::option_group& opts, uint16_t qid) {
     auto net_opts = dynamic_cast<const net::native_stack_options*>(&opts);
     SEASTAR_ASSERT(net_opts);
-
-    // Serialize only mlx5 hugepage queue bootstrap. Packet polling and worker
-    // execution remain unchanged after initialization.
-    std::unique_lock<std::mutex> cold_lock(_mlx5_cold_mutex, std::defer_lock);
-    if (_is_mlx5 && net_opts->_hugepages) {
-        cold_lock.lock();
-        if (_num_queues != this_smp_shard_count()) {
-            startup_failure("mlx5 zero-copy arena registration requires one hardware queue per shard\n");
-        }
-        _mlx5_cold_enabled = true;
-        // User decision D1: each ring holds 1,024 packets at the port's MTU.
-        // Other PMDs and mlx5 copy mode retain their existing ring budget.
-        //
-        // Rx: mlx5 takes one descriptor per receive buffer and gives every
-        // packet a power-of-two number of buffers; the first one loses its
-        // headroom (mlx5_rxq.c, sges_n). MTU 9000: a 9018-byte frame needs
-        // ceil((9018 + 128) / 2176) = 5 buffers, rounded to 8, so 8192
-        // descriptors; MTU 1500: 1 buffer, 1024 descriptors.
-        //
-        // Tx: zero-copy send gives a frame one mbuf for its headers and one
-        // per payload piece of up to zc_max_frag_len, and mlx5 takes one
-        // descriptor per mbuf (mlx5_tx.h, elts_free < NB_SEGS). A payload of
-        // one buffer, an MSS of up to 15K, takes 1 + 1 = 2 mbufs: 2048
-        // descriptors. A frame spanning two writes takes 3; a TSO packet of
-        // 64K from one write takes 6 for 7 frames at MSS 8960.
-        constexpr unsigned ring_packets = 1024;
-        const unsigned rx_frame = _mtu + RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN;
-        const unsigned rx_room = mbuf_data_size + RTE_PKTMBUF_HEADROOM;
-        const unsigned rx_buffers = rte_align32pow2((rx_frame + RTE_PKTMBUF_HEADROOM + rx_room - 1) / rx_room);
-        // Native TCP's MSS is the hardware MTU minus 40 (tcp.hh local_mss()).
-        const unsigned tx_mbufs = 1 + (_mtu - 40 + zc_max_frag_len - 1) / zc_max_frag_len;
-        // The pools hold twice the ring in 16 bits.
-        if (2 * ring_packets * std::max(rx_buffers, tx_mbufs) > std::numeric_limits<uint16_t>::max()) {
-            startup_failure("Port %u: MTU %u needs %u Rx buffers and %u Tx mbufs per packet, "
-                     "too many for %u-packet rings\n", _port_idx, _mtu, rx_buffers, tx_mbufs, ring_packets);
-        }
-        _rx_ring_size = ring_packets * rx_buffers;
-        _tx_ring_size = ring_packets * tx_mbufs;
-        if (qid == 0) {
-            printf("Port %u: MTU %u: Rx ring %u descriptors (%u per packet), Tx ring %u (%u per packet)\n",
-                   _port_idx, _mtu, _rx_ring_size, rx_buffers, _tx_ring_size, tx_mbufs);
-        }
-        if (!_mlx5_rx_pool_range) {
-            _mlx5_rx_pool_range = reinterpret_cast<rx_pool_range_fn>(
-                    dlsym(RTLD_DEFAULT, "rte_pmd_mlx5_rx_mempool_register_range"));
-            if (!_mlx5_rx_pool_range) {
-                startup_failure("mlx5 requires DPDK cold RX arena registration API\n");
-            }
-        }
-        mlx5_register_local_arena();
-    }
 
     std::unique_ptr<qp> qp;
     if (net_opts->_hugepages) {
@@ -2584,28 +2257,24 @@ std::unique_ptr<net::device> create_dpdk_net_device(
                                     uint16_t port_idx,
                                     uint16_t num_queues,
                                     bool use_lro,
-                                    bool enable_fc,
-                                    unsigned mtu)
+                                    bool enable_fc)
 {
     static bool called = false;
 
     SEASTAR_ASSERT(!called);
     SEASTAR_ASSERT(dpdk::eal::initialized);
-    if (mtu > std::numeric_limits<uint16_t>::max()) {
-        dpdk::startup_failure("MTU %u does not fit in 16 bits\n", mtu);
-    }
 
     called = true;
 
     // Check that we have at least one DPDK-able port
     if (rte_eth_dev_count_avail() == 0) {
-        dpdk::startup_failure("No Ethernet ports - bye\n");
+        rte_exit(EXIT_FAILURE, "No Ethernet ports - bye\n");
     } else {
         printf("ports number: %d\n", rte_eth_dev_count_avail());
     }
 
     return std::make_unique<dpdk::dpdk_device>(port_idx, num_queues, use_lro,
-                                               enable_fc, mtu);
+                                               enable_fc);
 }
 
 std::unique_ptr<net::device> create_dpdk_net_device(
@@ -2634,18 +2303,10 @@ dpdk_options::dpdk_options(program_options::option_group* parent_group)
     , hw_fc(*this, "hw-fc",
                 "on",
                 "Enable HW Flow Control (on / off)")
-    , dpdk_allow(*this, "dpdk-allow",
-                {},
-                "The one device EAL probes, EAL's -a value (<pci>[,devargs])")
-    , mtu(*this, "mtu",
-                net::hw_features{}.mtu,
-                "The port's MTU; native TCP's MSS is the MTU minus 40")
 #else
     : program_options::option_group(parent_group, "DPDK net options", program_options::unused{})
     , dpdk_port_index(*this, "dpdk-port-index", program_options::unused{})
     , hw_fc(*this, "hw-fc", program_options::unused{})
-    , dpdk_allow(*this, "dpdk-allow", program_options::unused{})
-    , mtu(*this, "mtu", program_options::unused{})
 #endif
 #if 0
     opts.add_options()
