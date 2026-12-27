@@ -7,5 +7,5 @@ Name: caladan
 Description: Caladan native network runtime (IAS IOKernel; @CALADAN_PC_DIRECTPATH@, storage disabled)
 Version: @PROJECT_VERSION@
 Requires: numa@CALADAN_PC_REQUIRES@
-Libs: -L${libdir} -lruntime -lnet -lbase -pthread -Wl,-T,${libdir}/caladan/base.ld
+Libs: -L${libdir} -lruntime -lnet -lbase -pthread -Wl,-T,${libdir}/caladan/base.ld@CALADAN_LTO_LDFLAGS@
 Cflags: -I${includedir} -D_GNU_SOURCE -m64 -mxsavec -mxsave -mfsgsbase -mssse3 @CALADAN_UINTR_CFLAGS@
