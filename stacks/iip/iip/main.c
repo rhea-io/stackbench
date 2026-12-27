@@ -5354,15 +5354,28 @@ static enum iip_rc ii_tcp_conn_copy_sent_payload(IIP_MEM_P w, IIP_TCP_CONN_P con
 				loop assigns i, buf_off, payload[0 .. len - 1], found_fin, found_syn, found_ack;
 				loop variant cnt - i;
 			 */
+#ifdef NETSTACKBENCH_FIXED
+			/* After sent_ring the first buffer in tx_ring, which may be sent in part. */
+			for (i = 0; i < cnt + (II_TCP_CONN(conn_id).tx_ring.head != II_TCP_CONN(conn_id).tx_ring.tail); i++) {
+#else
 			for (i = 0; i < cnt; i++) {
+#endif
 				uint16_t slot_idx = II_TCP_CONN(conn_id).sent_ring.tail + i;
 				if (slot_idx >= II_CONF_TCP_RING_SLOT_LEN)
 					slot_idx %= II_CONF_TCP_RING_SLOT_LEN;
 				{
+#ifdef NETSTACKBENCH_FIXED
+					uint16_t idx = i < cnt ? II_TCP_CONN(conn_id).sent_ring.slot[slot_idx] : II_TCP_CONN(conn_id).tx_ring.slot[II_TCP_CONN(conn_id).tx_ring.tail];
+#else
 					uint16_t idx = II_TCP_CONN(conn_id).sent_ring.slot[slot_idx];
+#endif
 					if (idx >= II_CONF_POOL_NUM_PB) {
 						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
 					}
+#ifdef NETSTACKBENCH_FIXED
+					if (i == cnt && !ii_seq_ordered(ii_tcp_seq_le_raw(&w->pbs.array[idx]), le + len))
+						break; /* none of it is asked for */
+#endif
 					{
 						II_PB_P pb_id = &w->pbs.array[idx];
 						if (le == ii_tcp_seq_le_raw(pb_id) || ii_seq_ordered(le, ii_tcp_seq_le_raw(pb_id))) {
@@ -5682,13 +5695,22 @@ static enum iip_rc ii_tcp_conn_queue_retx_data__trigger(IIP_MEM_P w, struct ii_e
  */
 static enum iip_rc ii_tcp_conn_retx(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, uint32_t tx_space, uint32_t *retx_bytes, IIP_OPAQUE_P opaque)
 {
+#ifdef NETSTACKBENCH_FIXED
+	if (II_TCP_CONN(conn_id).sent_seq != II_TCP_CONN(conn_id).acked_seq) { /* maybe in tx_ring alone */
+#else
 	if (II_TCP_CONN(conn_id).sent_ring.head != II_TCP_CONN(conn_id).sent_ring.tail) {
+#endif
 		struct ii_extent_queue eq;
 		if (II_TCP_CONN(conn_id).sack.cnt)
 			eq = II_TCP_CONN(conn_id).sack;
 		else {
 			eq.cnt = 1;
+#ifdef NETSTACKBENCH_FIXED
+			uint32_t unacked = II_TCP_CONN(conn_id).sent_seq - II_TCP_CONN(conn_id).acked_seq;
+			eq.extent[0].v = II_TCP_CONN(conn_id).acked_seq + (unacked > tx_space ? tx_space : unacked);
+#else
 			eq.extent[0].v = II_TCP_CONN(conn_id).acked_seq + (II_TCP_CONN(conn_id).seq - II_TCP_CONN(conn_id).acked_seq > tx_space ? tx_space : II_TCP_CONN(conn_id).seq - II_TCP_CONN(conn_id).acked_seq);
+#endif
 			eq.extent[0].l = 0;
 		}
 		return ii_tcp_conn_queue_retx_data__trigger(w, &eq, eq.cnt, conn_id, tx_space, retx_bytes, opaque);
