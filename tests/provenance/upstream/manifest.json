@@ -448,13 +448,13 @@
   "sha256": "52b11bbf4e56fec95ae143c6c0279ce5b0dd186c1e06da821970ddb99ee51d2e",
   "upstream_sha256": "3eead4bdb6cda92cf44da7c8023272bcdcd3332bdb0bf2467929363ccf6ee4d4"
  },
- "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/include/seastar/net/net.hh": {
+ "seastar-7cbf032d587ea37b9f4abb23e7635d6af2de88ec/include/seastar/net/net.hh": {
   "sha256": "06706a5420b13fa66e735d3346aeee1e8ed9e4a45590be5f29b6a53976261322"
  },
- "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/include/seastar/net/tcp.hh": {
+ "seastar-7cbf032d587ea37b9f4abb23e7635d6af2de88ec/include/seastar/net/tcp.hh": {
   "lines": [
    [
-    345,
+    344,
     346
    ],
    [
@@ -462,55 +462,49 @@
     420
    ],
    [
-    1788,
-    1794
+    1771,
+    1777
    ],
    [
-    1926,
-    1931
+    1873,
+    1878
    ]
   ],
-  "sha256": "1467b0a8848357dff77cb43552e2c12752f823624d4e58e7215118be5036da4a",
-  "upstream_sha256": "da69a9518862c6b32abb0d2da3e0a51d7b4291523c48479a0f6358e3e6f5fd4f"
+  "sha256": "3eb3465c79ee69e50689306126ec8bac8b65a824f98878576c934957f454448f",
+  "upstream_sha256": "ddae6b844fa996aa771400f7feba4e5149be572256200ea9d98faf9549e241e9"
  },
- "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/core/dpdk_rte.cc": {
+ "seastar-7cbf032d587ea37b9f4abb23e7635d6af2de88ec/src/core/dpdk_rte.cc": {
   "sha256": "c51f53bfffa4ca17febd10d6729e5ae9debda4fddaf4cc526755d3cc087128a4"
  },
- "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/core/reactor.cc": {
+ "seastar-7cbf032d587ea37b9f4abb23e7635d6af2de88ec/src/core/reactor.cc": {
   "lines": [
    [
-    4086,
-    4094
-   ]
-  ],
-  "sha256": "4ee381a1484ddef08991b7dcb005e23b46ca2fa556a98d5e88ede2cb5c6cb4e7",
-  "upstream_sha256": "0ea9caa698bc0595f67fb7dac87a1c2d3c0b16fa9c9423de99ce1504cc3d4b3d"
- },
- "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/core/reactor_backend.cc": {
-  "lines": [
+    4066,
+    4081
+   ],
    [
-    2647,
-    2653
+    4140,
+    4148
    ]
   ],
-  "sha256": "8068422ca2bd5d3025f4af4569ae604d6cc22aef533b59eed3a37088cc66058c",
-  "upstream_sha256": "76a51a3af23113f1139a61ae548cea72910c15298b4dcc43983067909e2582c7"
+  "sha256": "252b2dbd99ba3525e6f72d7251e8f678cfd9ef6da28f8e419a659d6728749e67",
+  "upstream_sha256": "df4557b64de4e8101552b676fbb50d0cae7539c52679797941b84b622f4dcf67"
  },
- "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/dpdk.cc": {
-  "sha256": "c5491fc9fa2c1eb4be2b2c11d386bdcdd9f0adbf2296819adfc62f52b6a6294b"
+ "seastar-7cbf032d587ea37b9f4abb23e7635d6af2de88ec/src/net/dpdk.cc": {
+  "sha256": "cda09fbae327f410ef7d2576d486e8e44b491681869b65b084652e801bda4577"
  },
- "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/native-stack.cc": {
+ "seastar-7cbf032d587ea37b9f4abb23e7635d6af2de88ec/src/net/native-stack.cc": {
   "sha256": "1cf717ff4f129d41cc6b63d04db66a1b8eca3e719cc9abf0f42ae9ac9228241f"
  },
- "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/posix-stack.cc": {
+ "seastar-7cbf032d587ea37b9f4abb23e7635d6af2de88ec/src/net/posix-stack.cc": {
   "lines": [
    [
-    1174,
-    1185
+    1182,
+    1190
    ]
   ],
-  "sha256": "fce4c6f93863612471eb6e9c2e0bd8d4f34f459dbecdb7fc9b7977b34db87ca6",
-  "upstream_sha256": "9e3f4fec59b0248041c4c53bd4ad928dd9c4636dec5a47752d6c5f3460ea1b7e"
+  "sha256": "40755c100ef66ee23d76ba1b60a1f9438810325e6fe5914d456097849eb3daee",
+  "upstream_sha256": "6d885c326b662b21bad7a0dd9c6c63c7e8f412066c08335f5bef366f6735a2a3"
  },
  "tas-d3926baf6ad65211dc724206a8420715eb5ab645/include/tas_memif.h": {
   "lines": [

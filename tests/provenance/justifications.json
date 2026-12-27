@@ -178,257 +178,16 @@
     }
    ]
   },
-  "Immediate ACK on partial gap fill": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "48b3705f: acknowledge partial TCP gap fills immediately, as RFC 5681 asks (already quoted in the stock comment)."
-  },
-  "SYN/ARP retry: RTO doubling before output": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "Resolution may fail inline; the retry is set up before output so terminal cleanup cancels it.",
-   "cites": [
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "// Resolution may fail inline\\. Set up the retry before output so"
-    }
-   ]
-  },
-  "patch: read the receive queue one segment at a time": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "e2c24d3b: freeing the packet of a whole 32 MiB queue (23,173 segments) took 370 KB of stack, more than the 128 KiB of a seastar::thread, and overwrote the shard's heap; HAProxy died of it. read() takes one segment and opens the window by that one, so a connection holds at most 32 MiB unread (dpdk_tcp_buffers_test).",
-   "cites": [
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*// One queued segment per call, never the queue as one packet: that packet$"
-    }
-   ]
-  },
-  "patch: resend in slow start after a retransmission timeout": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "651d4a85: RFC 5681 3.1: after a timeout the sender goes on from the first unacknowledged segment in slow start. ACKs now send the rest again until all data outstanding at the timeout is acknowledged; until then duplicate ACKs are ignored, and a second timeout halves what was sent again. The timer, its backoff, the limit of 5 retransmissions and fast retransmit are upstream's (dpdk_tcp_loss_test burst, holes, again).",
-   "cites": [
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*// RFC5681 3\\.1: after the timeout's own segment, go on in slow start from$"
-    },
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*// Of the data lost at an earlier timeout only what was sent again$"
-    }
-   ]
-  },
-  "patch: retransmit only a probe into a zero window": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "e76beb67: RFC 9293 3.8.6: a sender must cope with a window that shrinks, and probes a closed one. A retransmission, by timeout or by duplicate ACKs, now sends 1 byte, as the assertion allows, and the rest when the window opens (dpdk_tcp_loss_test shrunk).",
-   "cites": [
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*// Into a window the peer has shrunk to 0 only a probe goes, see below$"
-    }
-   ]
-  },
-  "patch: a partial ACK cannot wrap the congestion window": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "94784b14: RFC 6582 3.2 step 3: deflate the window by the bytes acknowledged and add back one SMSS. It now stops at 0 before the SMSS is added and is never less than one SMSS; where it didn't wrap nothing changes (dpdk_tcp_loss_test deflate).",
-   "cites": [
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*_snd\\.cwnd -= std::min\\(acked_bytes, _snd\\.cwnd\\);$"
-    }
-   ]
-  },
-  "patch: compare a duplicate ACK's window with the last ACK's": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "b0786f78: RFC 5681 2 (e): a duplicate advertises the window of the last incoming ACK. The sender compares with that one, which the send window is since d68b8df8; an ACK that moves the window is still no duplicate, as in Linux (dpdk_tcp_loss_test moved, updates).",
-   "cites": [
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*// the last incoming ACK, which the send window is\\.$"
-    },
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*uint32_t\\(th->window << _snd\\.window_scale\\) == _snd\\.window\\) \\{$"
-    }
-   ]
-  },
-  "patch: a peer that answers with a closed window keeps the connection open": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "2c1a3fd4: RFC 9293 3.8.6.1 (MUST-37), RFC 1122 4.2.2.17: while the peer acknowledges the probes, the connection must stay open. Such an answer restarts the count of retransmissions; the limit of 5 without an answer, the timers and their backoff are upstream's (dpdk_tcp_loss_test closed, silent).",
-   "cites": [
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*// RFC9293 3\\.8\\.6\\.1: a peer may keep its window closed for as long as it$"
-    },
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*_snd\\.data\\.front\\(\\)\\.nr_answered = _snd\\.data\\.front\\(\\)\\.nr_transmits;$"
-    }
-   ]
-  },
-  "patch: take the send window from ACKs that acknowledge nothing new": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "d68b8df8: RFC 9293 3.10.7.4: an ACK updates the send window for SND.UNA =< SEG.ACK =< SND.NXT. An ACK of SND.UNA with another window now does, so a sender blocked by a small window sees it grow, and one whose window closed stops. The data segments change only where one of the two windows limits the sender (dpdk_tcp_loss_test window).",
-   "cites": [
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*uint32_t\\(th->window << _snd\\.window_scale\\) != _snd\\.window\\) \\{$"
-    },
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*// RFC9293 3\\.10\\.7\\.4: an ACK that acknowledges nothing new updates$"
-    }
-   ]
-  },
-  "patch: the window of a SYN or SYN-ACK is not scaled": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "f5a3384d: RFC 7323 2.2: the window of a segment with SYN is never scaled. It limits only what a connection that Seastar opened sends before the next ACK. The initial slow start threshold is still the scaled field: RFC 5681 3.1 wants it arbitrarily high (dpdk_tcp_loss_test syn).",
-   "cites": [
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*// RFC7323 2\\.2: the window of a segment with SYN is not scaled$"
-    },
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*_snd\\.window = th->window;$"
-    }
-   ]
-  },
-  "patch: read the ACK of a segment beyond a gap": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "077ec595: an upstream defect. RFC 9293 3.10.7.4 (SHLD-31) wants a segment beyond a gap held for later processing, not its ACK dropped; its A.2 leaves ACK fields that the sequence check blocks to implementations. The ACK and the window are now read on arrival, as in Linux, and the text waits. Older windows are told by SND.WL1 and SND.WL2. A RST or SYN beyond the gap is still not acted on. Without loss or reordering nothing changes (dpdk_tcp_loss_test gap, dups, resume, beyond, lock).",
-   "cites": [
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*// The ACK field of a segment beyond a gap is read before its text is put$"
-    },
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*if \\(out_of_order && \\(th->f_rst \\|\\| th->f_syn \\|\\| !th->f_ack\\)\\) \\{$"
-    },
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*\\(_snd\\.wl1 < seg_seq \\|\\| \\(_snd\\.wl1 == seg_seq && _snd\\.wl2 <= seg_ack\\)\\) &&$"
-    }
-   ]
-  },
-  "patch: count what limited transmit sent once": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "e656cdab: an upstream defect. RFC 5681 3.2 step 2: what limited transmit sends must not count in the FlightSize halved at the third duplicate ACK. It is now counted once, in output_one() as it leaves, and only beyond the congestion window (RFC 3042); can_send() is const. What limited transmit may send is unchanged, and without duplicate ACKs nothing changes (dpdk_tcp_loss_test limited).",
-   "cites": [
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*uint32_t can_send\\(\\) const \\{$"
-    },
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*uint32_t beyond = in_flight > _snd\\.cwnd \\? in_flight - _snd\\.cwnd : 0;$"
-    },
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*_snd\\.limited_transfer \\+= std::min\\(uint32_t\\(len\\), beyond\\);$"
-    }
-   ]
-  },
-  "patch: send the ACK of data that arrives after a queued segment": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "ee7c4aaf: an upstream defect. RFC 9293 3.8.6.3 (MUST-40, SHLD-19) and RFC 5681 4.2: data is acknowledged within 0.5 s, and at once for every second full segment, beyond a gap and in it. Text or a FIN marks an ACK as owed until a segment is built; one follows the queue if it is owed and not delayed. The queue holds only what is sent again, a window probe or a FIN, so nothing else changes (dpdk_tcp_loss_test owed).",
-   "cites": [
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*_ack_owed \\|= seg_len > 0 \\|\\| th->f_fin;$"
-    },
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*_ack_owed = false;$"
-    },
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*if \\(!_packetq\\.empty\\(\\) \\|\\| \\(_ack_owed && !_delayed_ack\\.armed\\(\\)\\) \\|\\|$"
-    }
-   ]
-  },
-  "patch: keep the congestion window without a fast retransmit": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "d02073a1: an upstream defect. RFC 6582 3.2 step 2: a third duplicate ACK that covers no more than recover doesn't enter fast retransmit, so steps 3 and 4 of RFC 5681 3.2 don't open the congestion window either. The window is set only with the fast retransmit; without one the count of duplicate ACKs stays at 2, so 3 and more always mean fast recovery. A fast retransmit that starts, and all without 3 duplicate ACKs, is unchanged (dpdk_tcp_loss_test ended).",
-   "cites": [
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^ {24}_snd\\.cwnd = _snd\\.ssthresh \\+ 3 \\* smss;$"
-    },
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*_snd\\.dupacks = 2;$"
-    }
-   ]
-  },
-  "patch: drop a received frame there is no memory for": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "275bc2dc: the exception is treated as from_mbuf()'s empty result: the frame is dropped and counted in network_rx_no_memory_errors_total, and the buffers of a frame of several are freed. The transmit poller is unchanged (dpdk_rx_memory_test --exhaust).",
-   "cites": [
-    {
-     "file": "stacks/seastar/src/net/dpdk.cc",
-     "regex": "^\\s*// No memory for the packet itself; its deleter freed the data$"
-    },
-    {
-     "file": "stacks/seastar/src/net/dpdk.cc",
-     "regex": "^\\s*// Nothing owns the data buffers yet, and rx_gc\\(\\) gives the mbufs new$"
-    }
-   ]
-  },
   "RX ring descriptors": {
    "modes": [
     "native",
     "render"
    ],
-   "text": "User decision D1: 1,024 packets per queue, RX and TX. mlx5 takes a descriptor per receive buffer, so the ring is 1,024 x a frame's buffers at the port's MTU (the arithmetic in the comment).",
+   "text": "User decision D1: 1,024 packets per queue, RX and TX.",
    "cites": [
     {
      "file": "stacks/seastar/src/net/dpdk.cc",
-     "regex": "^\\s*// User decision D1: each ring holds 1,024 packets at the port's MTU\\."
+     "regex": "^static constexpr uint16_t default_ring_size\\s+= 1024;"
     }
    ]
   },
@@ -437,11 +196,11 @@
     "native",
     "render"
    ],
-   "text": "User decision D1: 1,024 packets per queue, RX and TX. mlx5 takes a descriptor per mbuf, so the ring is 1,024 x a full frame's zero-copy mbufs (the arithmetic in the comment).",
+   "text": "User decision D1: 1,024 packets per queue, RX and TX.",
    "cites": [
     {
      "file": "stacks/seastar/src/net/dpdk.cc",
-     "regex": "^\\s*// User decision D1: each ring holds 1,024 packets at the port's MTU\\."
+     "regex": "^static constexpr uint16_t default_ring_size\\s+= 1024;"
     }
    ]
   },
@@ -454,7 +213,7 @@
    "cites": [
     {
      "file": "stacks/seastar/src/net/dpdk.cc",
-     "regex": "^\\s*// User decision D1: each ring holds 1,024 packets at the port's MTU\\."
+     "regex": "^static constexpr uint16_t mbufs_per_queue_rx\\s+= 2 \\* default_ring_size;"
     }
    ]
   },
@@ -467,58 +226,7 @@
    "cites": [
     {
      "file": "stacks/seastar/src/net/dpdk.cc",
-     "regex": "^\\s*// Twice the TX ring, as the Rx pool is twice the Rx ring\\."
-    },
-    {
-     "file": "stacks/seastar/src/net/dpdk.cc",
-     "regex": "^\\s*// User decision D1: each ring holds 1,024 packets at the port's MTU\\."
-    }
-   ]
-  },
-  "Receive window / buffer cap": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "User ruling (buf32): 32 MiB TCP buffers. The receive buffer is 32 MiB and the default window 32768 << window scale, 32 MiB at shift 10; stock's 29200 << 7 is 3,737,600 B. Without window scaling 32768 still fits the 16-bit window field.",
-   "cites": [
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*size_t max_receive_buf_size = 33554432;$"
-    },
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*// 32 MiB at window scale 10; without window scaling 32768 still$"
-    }
-   ]
-  },
-  "Send queue limit": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "Set for equal resources: 32 MiB per connection each way. The limit counts what the application has handed over, sent or not, until it is acknowledged; stock's is 212,992 B.",
-   "cites": [
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "^\\s*// Limit number of data queued into send queue: 32 MiB$"
-    }
-   ]
-  },
-  "Window scale shift": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "User ruling (buf32): 32 MiB TCP buffers. Shift 10 advertises the 32 MiB default window (32768 << 10); stock's shift 7 advertises at most 65535 << 7 (8 MiB). The shift offered on connect and in reply to a peer's option is the same.",
-   "cites": [
-    {
-     "file": "stacks/seastar/include/seastar/net/tcp.hh",
-     "regex": "_rcv\\.window_scale = _option\\._local_win_scale = 10;"
-    },
-    {
-     "file": "stacks/seastar/src/net/tcp.cc",
-     "regex": "^\\s*// We can turn on win_scale option: 10 scales the 32 MiB receive window$"
+     "regex": "^static constexpr uint16_t mbufs_per_queue_tx\\s+= 2 \\* default_ring_size;"
     }
    ]
   },
@@ -609,36 +317,11 @@
    "modes": [
     "native"
    ],
-   "text": "native.py's 1G is the native profile's value: 1-2 owners at MTU 1500, held within the 8 GiB of 2 MiB hugepages the guest reserves for seastar (HUGEPAGES, 4,096 x 2 MiB). The BUF32 table rows ran Rhea's render, which passes 9G; that is the render's value, not native.py's.",
+   "text": "native.py's 1G is the native profile's value: 1-2 owners at MTU 1500, in ordinary memory beside the hugepages the guest reserves for DPDK. The BUF32 table rows ran Rhea's render, which passes 9G; that is the render's value, not native.py's.",
    "cites": [
     {
      "file": "launch/stacks/native.py",
-     "regex": "^\\s*# Native profile: 1-2 owners at MTU 1500 in the 8 GiB HUGEPAGES; BUF32 ran Rhea's render \\(9G\\)\\.$"
-    },
-    {
-     "file": "launch/stacks/__init__.py",
-     "regex": "^HUGEPAGES = \\{stack: \\(\\{2048: 4096\\}"
-    }
-   ]
-  },
-  "Hugepage backing and zero-copy mlx5 RX/TX (--hugepages)": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "Kept (user ruling): --hugepages gates our port's zero-copy mlx5 path (77d05afc). With an mlx5 port and a hugetlbfs memory backend each shard registers its hugepage-backed memory as an mlx5 DMA arena and the rings are sized for zero-copy receive and send (user decision D1); without it mlx5 runs in copy mode on the import's ring budget.",
-   "cites": [
-    {
-     "file": "stacks/seastar/src/net/dpdk.cc",
-     "regex": "^    if \\(_is_mlx5 && net_opts->_hugepages\\) \\{$"
-    },
-    {
-     "file": "stacks/seastar/src/net/dpdk.cc",
-     "regex": "startup_failure\\(\"mlx5 zero-copy arena registration requires one hardware queue per shard\\\\n\"\\);"
-    },
-    {
-     "file": "stacks/seastar/src/net/dpdk.cc",
-     "regex": "^\\s*// Other PMDs and mlx5 copy mode retain their existing ring budget\\.$"
+     "regex": "^# Native profile: 1-2 owners at MTU 1500, in ordinary memory; BUF32 ran Rhea's render \\(9G\\)\\.$"
     }
    ]
   }

@@ -1309,22 +1309,30 @@ private:
     /**
      * Allocate a new data buffer and set the mbuf to point to it.
      *
-     * Own the headroom too: PMDs may write headers before the packet data.
+     * Do some DPDK hacks to work on PMD: it assumes that the buf_addr
+     * points to the private data of RTE_PKTMBUF_HEADROOM before the actual
+     * data buffer.
      *
      * @param m mbuf to update
      */
     static bool refill_rx_mbuf(rte_mbuf* m, size_t size = mbuf_data_size) {
         char* data;
 
-        if (posix_memalign((void**)&data, size, size + RTE_PKTMBUF_HEADROOM)) {
+        if (posix_memalign((void**)&data, size, size)) {
             return false;
         }
 
         rte_iova_t iova = rte_mem_virt2iova(data);
 
-        // Keep the allocation base; data_off locates the packet payload.
-        m->buf_addr      = data;
-        m->buf_iova      = iova;
+        //
+        // Set the mbuf to point to our data.
+        //
+        // Do some DPDK hacks to work on PMD: it assumes that the buf_addr
+        // points to the private data of RTE_PKTMBUF_HEADROOM before the
+        // actual data buffer.
+        //
+        m->buf_addr      = data - RTE_PKTMBUF_HEADROOM;
+        m->buf_iova      = iova - RTE_PKTMBUF_HEADROOM;
         return true;
     }
 
@@ -1511,9 +1519,6 @@ int dpdk_device::init_port_start()
         }
 
         port_conf.rxmode.mq_mode = RTE_ETH_MQ_RX_RSS;
-        // Queue steering alone does not request per-packet RSS hash metadata.
-        port_conf.rxmode.offloads |=
-            _dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_RSS_HASH;
         /* enable all supported rss offloads */
         port_conf.rx_adv_conf.rss_conf.rss_hf = _dev_info.flow_type_rss_offloads;
         if (_dev_info.hash_key_size) {
@@ -1546,14 +1551,9 @@ int dpdk_device::init_port_start()
         port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_VLAN_STRIP;
     }
 
-    // The native stack has one RX-checksum capability bit. For partial NIC
-    // support, retain its existing software validation and disable LRO.
-    const bool rx_csum_offload = (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_CHECKSUM)
-        == RTE_ETH_RX_OFFLOAD_CHECKSUM;
-
 #ifdef RTE_ETHDEV_HAS_LRO_SUPPORT
     // Enable LRO
-    if (_use_lro && rx_csum_offload && (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_LRO)) {
+    if (_use_lro && (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_LRO)) {
         printf("LRO is on\n");
         port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_TCP_LRO;
         _hw_features.rx_lro = true;
@@ -1561,8 +1561,21 @@ int dpdk_device::init_port_start()
 #endif
         printf("LRO is off\n");
 
+    // Check that all CSUM features are either all set all together or not set
+    // all together. If this assumption breaks we need to rework the below logic
+    // by splitting the csum offload feature bit into separate bits for IPv4,
+    // TCP and UDP.
+    SEASTAR_ASSERT(((_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_IPV4_CKSUM) &&
+            (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_UDP_CKSUM) &&
+            (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_CKSUM)) ||
+           (!(_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_IPV4_CKSUM) &&
+            !(_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_UDP_CKSUM) &&
+            !(_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_CKSUM)));
+
     // Set Rx checksum checking
-    if (rx_csum_offload) {
+    if (  (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_IPV4_CKSUM) &&
+          (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_UDP_CKSUM) &&
+          (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_CKSUM)) {
         printf("RX checksum offload supported\n");
         port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_CHECKSUM;
         _hw_features.rx_csum_offload = 1;
@@ -1573,9 +1586,8 @@ int dpdk_device::init_port_start()
         _hw_features.tx_csum_ip_offload = 1;
     }
 
-    // This packet builder requires IPv4 checksum offload for TSO. Otherwise
-    // retain native TCP's software segmentation and IPv4 checksum generation.
-    if ((_dev_info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_TCP_TSO) && _hw_features.tx_csum_ip_offload) {
+    // TSO is supported starting from DPDK v1.8
+    if (_dev_info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_TCP_TSO) {
         printf("TSO is supported\n");
         _hw_features.tx_tso = 1;
     }
@@ -2031,7 +2043,7 @@ dpdk_qp<true>::from_mbuf_lro(rte_mbuf* m)
         char* data = rte_pktmbuf_mtod(m, char*);
 
         _frags.emplace_back(fragment{data, rte_pktmbuf_data_len(m)});
-        _bufs.push_back(static_cast<char*>(m->buf_addr));
+        _bufs.push_back(data);
     }
 
     return packet(_frags.begin(), _frags.end(),
@@ -2053,7 +2065,7 @@ inline std::optional<packet> dpdk_qp<true>::from_mbuf(rte_mbuf* m)
         char* data = rte_pktmbuf_mtod(m, char*);
 
         return packet(fragment{data, rte_pktmbuf_data_len(m)},
-                      make_free_deleter(m->buf_addr));
+                      make_free_deleter(data));
     } else {
         return from_mbuf_lro(m);
     }

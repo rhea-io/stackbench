@@ -1,15 +1,5 @@
 [
  {
-  "stack": "seastar",
-  "setting": "Reactor backend (--reactor-backend)",
-  "card": "c346"
- },
- {
-  "stack": "seastar",
-  "setting": "LD_PRELOAD of the mlx5 PMD",
-  "card": "c346"
- },
- {
   "stack": "linux",
   "setting": "client VF offloads",
   "card": "c349"
@@ -148,6 +138,12 @@
   "stack": "mtcp",
   "setting": "core_mask",
   "card": "c365",
+  "mode": "render"
+ },
+ {
+  "stack": "seastar",
+  "setting": "Reactor backend (--reactor-backend)",
+  "card": "c346",
   "mode": "render"
  },
  {

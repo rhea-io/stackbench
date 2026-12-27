@@ -82,7 +82,7 @@ class GateTest(unittest.TestCase):
         self.assertFails(self.copy.failures(), "gvisor/fdbased TXChecksumOffload", "is set at")
 
     def test_a_corrupt_excerpt_fails(self):
-        name = "seastar-import-8716518aa06ea266869a7fd7b3f4b495d22b5fdf/src/net/dpdk.cc"
+        name = "seastar-7cbf032d587ea37b9f4abb23e7635d6af2de88ec/src/net/dpdk.cc"
         path = self.copy.root / generate.UPSTREAM / name
         path.write_text(path.read_text() + " ")
         failures = self.copy.failures()

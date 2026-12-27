@@ -1,6 +1,6 @@
             // Limit number of data queued into send queue
             size_t max_queue_space = 212992;
-            std::optional<promise<>> _data_received_promise;
+            size_t current_queue_space = 0;
             // The maximun memory buffer size allowed for receiving
             // Currently, it is the same as default receive window size when window scaling is enabled
             size_t max_receive_buf_size = 3737600;
@@ -40,6 +40,7 @@
             return size << _rcv.window_scale;
         }
         // Returns the current receive window according to available receiving buffer size
+        uint32_t get_modified_receive_window_size() {
     do_setup_isn();
 
     // Local receive window scale factor

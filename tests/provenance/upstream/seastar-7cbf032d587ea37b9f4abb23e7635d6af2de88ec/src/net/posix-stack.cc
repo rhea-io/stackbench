@@ -1,4 +1,3 @@
-
 network_stack_entry register_posix_stack() {
     return network_stack_entry{
         "posix", std::make_unique<program_options::option_group>(nullptr, "Posix"),
@@ -8,5 +7,3 @@ network_stack_entry register_posix_stack() {
         },
         true};
 }
-
-// nw interface stuff
