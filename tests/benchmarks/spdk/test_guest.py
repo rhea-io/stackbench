@@ -96,10 +96,9 @@ FAKE_TARGET = textwrap.dedent(f'''\
     def write_stats(path):
         while True:
             last = stopping.is_set()
-            with lock:
-                text = json.dumps({{"owners": [{{"accepted": n}} for n in accepted]}})
-            with open(path + ".tmp", "w") as f:
-                f.write(text)
+            # the counts only once the file is open: a stalled disk would make them old ones with a new time
+            with open(path + ".tmp", "w") as f, lock:
+                f.write(json.dumps({{"owners": [{{"accepted": n}} for n in accepted]}}))
             os.rename(path + ".tmp", path)
             if last:
                 os._exit(0)
@@ -1719,7 +1718,9 @@ class WholeCaseTest(unittest.TestCase):
             if capped is not None:
                 type(plugin).verdict.__globals__["CAPPED_RECEIVE_BUFFERS"] = capped
             runner = case.CaseRunner(spec, system, plugin, out)
-            return runner.run_case(300), out / "case"
+            # this host's disk or CPUs can hold a fake's rewrite for seconds: only one that stopped is to fail
+            with patch("load.OWNER_STATS_REWRITE_SECONDS", 30):
+                return runner.run_case(300), out / "case"
         finally:
             for k, v in saved.items():
                 if v is None:

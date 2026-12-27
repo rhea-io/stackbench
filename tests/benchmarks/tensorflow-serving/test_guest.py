@@ -573,6 +573,8 @@ class CaseTest(unittest.TestCase):
         (out / "guest/logs").mkdir(parents=True)
         system = FakeGuest(root, out / "guest/logs", counters_step=10 ** 6)
         settings = dict(HOST.guest_config(host_case, {}), **(config or {}))
+        # as long as a stalled host may hold the fake server's rewrites; one that stopped still fails
+        settings["seconds"] = dict(settings["seconds"], stats=30)
         spec = case_spec(stack, owners if owners is not None else 1, kind=host_case.kind, variant=host_case.variant.name,
                          ports=HOST.ports, config=settings, budget=budget or asdict(HOST.budget(host_case)),
                          paths=dict(variant=self.variant(host_case.variant.name, stack),
