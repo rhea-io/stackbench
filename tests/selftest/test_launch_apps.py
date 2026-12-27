@@ -200,8 +200,8 @@ class H2OTest(AppHost):
         for entry in manifest:
             body = (self.dir / "docs" / entry["file"]).read_bytes()
             self.assertEqual((len(body), hashlib.sha256(body).hexdigest()), (entry["size"], entry["sha256"]))
-        # the live tests' small document under the runner's name
-        self.assertEqual((self.dir / "docs/small").read_bytes(), documents.content("b64.bin", 64))
+        # what the runner's client expects of /small, by its owner's digest
+        self.assertEqual(manifest[-1]["sha256"], "66274eba8c5ef79ed66de01dbe2f04033030964c651121b0341583d480ba262c")
 
     def test_it_binds_its_threads(self):
         process, = self.launch(cpus=[4, 2, 7], app=dict(threads=2))["processes"]
