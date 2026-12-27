@@ -1,5 +1,5 @@
 # build_type: the type of every build of this set without one of its own (libs.buildType).
-{ pkgs, libs, caladan, seastar, fstack ? null, demikernel ? null, build_type ? "Release", fixedStacks ? [ ] }:
+{ pkgs, libs, caladan, seastar, iip ? null, fstack ? null, demikernel ? null, build_type ? "Release", fixedStacks ? [ ] }:
 let
   defaultBuildType = build_type;
   # The Caladan worker-TLS checks link the executor under socket-mux, the
@@ -46,8 +46,11 @@ let
         backendLibs = pkgs.lib.optional (backend == "caladan") caladanLib
           ++ pkgs.lib.optional (backend == "seastar") seastarLib
           ++ pkgs.lib.optional (backend == "iip")
-          (libs.makeDPDK ({ inherit profiling sanitizer build_type compiler; }
-            // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; }))
+          (
+            assert iip != null;
+            (iip.makeIIP ({ inherit profiling sanitizer build_type compiler; }
+              // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })).dpdk
+          )
           ++ pkgs.lib.optional (backend == "fstack")
           (
             assert fstack != null;
