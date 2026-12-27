@@ -2,21 +2,76 @@
 
 Authors' commit: [0463aad5](https://github.com/mtcp-stack/mtcp/commit/0463aad5ecb6b5bca85903156ce1e314a58efc19). Left out are the authors' copy of DPDK, their kernel modules, their sample applications and the generated `Makefile.in` files. Settings aren't listed here; they are in the launcher's settings file.
 
-This is `mtcp`: the authors' code and what it needs to run here. A second version, `mtcp-fixed`, repairs the faults named at the end.
+`mtcp` is the authors' code and what it needs to run here. `mtcp-fixed` also has the fixes and the improvement below.
 
-| | Change | In `mtcp` | Commit |
-|---|---|:-:|---|
-| **Fixes** | none | | |
-| **Faults our side avoids** | | | |
-| A1 | Leave listening sockets and the `epoll` object open until the process ends | ✓ | [15e9380](https://github.com/rhea-io/stackbench/commit/15e9380a0) |
-| A2 | Give an accepted connection the server's address | ✓ | [2e83702](https://github.com/rhea-io/stackbench/commit/2e83702c4) |
-| **Integration** | | | |
-| I1 | Build `libmtcp.a` with CMake and Nix against DPDK 26.03 | ✓ | [ec8edfa](https://github.com/rhea-io/stackbench/commit/ec8edfa6e) |
-| I2 | Configure card offloads, PCI allow-list, ring sizes, and port MTU | ✓ | [32b96e7](https://github.com/rhea-io/stackbench/commit/32b96e7f6) |
-| I3 | Load config before CPU cap, fault-lock memory lazily, and run workers as pthreads | ✓ | [9943438](https://github.com/rhea-io/stackbench/commit/99434380b) |
-| I4 | Add adapter interface for init, context lookup, half-close, abort, and drain | ✓ | [823958c](https://github.com/rhea-io/stackbench/commit/823958cdf) |
-| I5 | Ask again for sockets with unread data | ✓ | [744fcb0](https://github.com/rhea-io/stackbench/commit/744fcb0a2) |
-| **Improvements** | none | | |
+| | Change | In `mtcp` | In `mtcp-fixed` | Commit |
+|---|---|:-:|:-:|---|
+| **Fixes** | | | | |
+| F1 | Send a reply that is written while the last one leaves | | ✓ | [e6f4771](https://github.com/rhea-io/stackbench/commit/e6f477106) |
+| F2 | Keep the newest window when an older ACK arrives late | | ✓ | [3c62115](https://github.com/rhea-io/stackbench/commit/3c6211506) |
+| F3 | Forget which bytes the client had once they are acknowledged | | ✓ | [480b9c2](https://github.com/rhea-io/stackbench/commit/480b9c2e7) |
+| **Faults our side avoids** | | | | |
+| A1 | Leave listening sockets and the `epoll` object open until the process ends | ✓ | ✓ | [15e9380](https://github.com/rhea-io/stackbench/commit/15e9380a0) |
+| A2 | Give an accepted connection the server's address | ✓ | ✓ | [2e83702](https://github.com/rhea-io/stackbench/commit/2e83702c4) |
+| **Integration** | | | | |
+| I1 | Build `libmtcp.a` with CMake and Nix against DPDK 26.03 | ✓ | ✓ | [ec8edfa](https://github.com/rhea-io/stackbench/commit/ec8edfa6e) |
+| I2 | Configure card offloads, PCI allow-list, ring sizes, and port MTU | ✓ | ✓ | [32b96e7](https://github.com/rhea-io/stackbench/commit/32b96e7f6) |
+| I3 | Load config before CPU cap, fault-lock memory lazily, and run workers as pthreads | ✓ | ✓ | [9943438](https://github.com/rhea-io/stackbench/commit/99434380b) |
+| I4 | Add adapter interface for init, context lookup, half-close, abort, and drain | ✓ | ✓ | [823958c](https://github.com/rhea-io/stackbench/commit/823958cdf) |
+| I5 | Ask again for sockets with unread data | ✓ | ✓ | [744fcb0](https://github.com/rhea-io/stackbench/commit/744fcb0a2) |
+| **Improvements** | | | | |
+| P1 | Let a client have 32 MiB under way to the storage server | | ✓ | [46e73b4](https://github.com/rhea-io/stackbench/commit/46e73b4f0) |
+
+## Fixes
+
+We ran the same tests on both versions on one machine ([9a6e139](https://github.com/rhea-io/stackbench/commit/9a6e1393b)). mTCP's own code answers a simulated client that keeps four reads of 128 KiB open, as the storage server (SPDK) gets them, and every byte is compared. The client offers its receive window as our load generator does: 64 KiB at first, and it never repeats an ACK that says that there is room again. A round trip takes 0.1 ms. No traffic went over a network card.
+
+### F1 · Send a reply that is written while the last one leaves
+- **Needed by:** SPDK, and the key-value stores memcached and masstree, the web server h2o and the name server Knot when several requests are open on one connection.
+- **Problem:** a reply can stay in the send buffer until the server writes on that connection again. If the client has nothing more to ask, it waits for good.
+- **Reason:** `mtcp_write` and `mtcp_writev` don't tell the network thread about new data while the connection is on its list of senders. The thread takes it off that list a moment after it has looked for data for the last time. The application's thread shares the CPU with it and can write in between.
+- **Change:** always tell the network thread, unless an earlier notice still waits in the queue.
+- **Test:** the last reply is written exactly in between, once with each of the two calls.
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | Bytes that stay in the send buffer | 131,072 | 0 |
+  | The client | stands still for good | has the reply within a round trip |
+
+- **Side effect:** a write to a connection that is still sending costs one more entry in that queue.
+- **Upstream:** [not fixed](https://github.com/mtcp-stack/mtcp/blob/0463aad5ecb6b5bca85903156ce1e314a58efc19/mtcp/src/api.c).
+- **Commit:** [e6f4771](https://github.com/rhea-io/stackbench/commit/e6f477106)
+
+### F2 · Keep the newest window when an older ACK arrives late
+- **Needed by:** SPDK. A client that reads 128 KiB blocks uses up its receive window and opens it again with ACKs that carry no data, and the network can deliver two of them in the wrong order.
+- **Problem:** after such a pair the server can pause for 500 ms although the client has room, or send more than the client offered.
+- **Reason:** mTCP takes the window from every packet, also from an ACK that a newer one has overtaken.
+- **Change:** take the window only from an ACK that acknowledges more than the ones before, or as much with a larger window.
+- **Test:** two ACKs change places, once alone and once together with a lost segment.
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | Longest time without data, ACKs alone | 501.1 ms | 0.1 ms |
+  | Bytes beyond the offered window, with the loss | 976 | 0 |
+
+- **Side effect:** a client that makes its window smaller without acknowledging anything new is obeyed only from its next new ACK on. Our client never does.
+- **Upstream:** [not fixed](https://github.com/mtcp-stack/mtcp/blob/0463aad5ecb6b5bca85903156ce1e314a58efc19/mtcp/src/tcp_in.c).
+- **Commit:** [3c62115](https://github.com/rhea-io/stackbench/commit/3c6211506)
+
+### F3 · Forget which bytes the client had once they are acknowledged
+- **Needed by:** SPDK. A connection that reads 128 KiB blocks passes 4 GiB within a run, and one lost segment before that is enough.
+- **Problem:** after a lost segment the connection stands still for good, 4 GiB later.
+- **Reason:** after a loss the client names the bytes behind the gap that it already has (SACK), and mTCP doesn't send those again. It never forgets them. Sequence numbers start over after 4 GiB, so new bytes with the same numbers count as received.
+- **Change:** with each ACK, empty the entries that it acknowledges.
+- **Test:** the client loses two segments in its first 260,000 bytes and reads on until it is past 4 GiB.
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | Bytes that arrive | 4,295,169,264, then none | 4,303,749,120, all right |
+
+- **Side effect:** eight comparisons for each ACK.
+- **Upstream:** [not fixed](https://github.com/mtcp-stack/mtcp/blob/0463aad5ecb6b5bca85903156ce1e314a58efc19/mtcp/src/tcp_util.c).
+- **Commit:** [480b9c2](https://github.com/rhea-io/stackbench/commit/480b9c2e7)
 
 ## Faults our side avoids
 
@@ -34,7 +89,7 @@ The two adapters between applications and mTCP do this with `mtcp` and with `mtc
   | Knot, memcached, masstree, h2o, SPDK | signal 11, all five | 0, all five |
 
   Without overwriting, only Knot and memcached crashed, and memcached not every time: masstree and h2o use another memory allocator (jemalloc), which leaves freed memory as it was.
-- **Side effect:** a client that connects after the server has closed its listening socket gets a connection that nobody answers, until the process ends. The socket's port can't be used again; in `mtcp` it can't be anyway.
+- **Side effect:** a client that connects after the server has closed its listening socket gets a connection that nobody answers, until the process ends. The socket's port can't be used again; mTCP doesn't allow that after a close either.
 - **Commit:** [15e9380](https://github.com/rhea-io/stackbench/commit/15e9380a0)
 
 ### A2 · Give an accepted connection the server's address
@@ -44,7 +99,7 @@ The two adapters between applications and mTCP do this with `mtcp` and with `mtc
 - **To meet it without our adapter,** an application calls `mtcp_getsockname` on a connection from `mtcp_accept`.
 - **Test:** SPDK on a virtual network port answered 4 of 4 Connect commands with "invalid host" (SCT 0x1, SC 0x84) without the change, and accepted 4 of 4 with it.
 - **Side effect:** two more calls for each accepted connection, none for a request.
-- **Limit:** for a listening socket on 0.0.0.0, `mtcp` gives 0.0.0.0 and the right port, because it has no call that tells the card's address; `mtcp-fixed` gives the address. Of our applications only the key-value store masstree listens there, and it never asks.
+- **Limit:** for a listening socket on 0.0.0.0, both versions give 0.0.0.0 and the right port, because mTCP has no call that tells the card's address. Of our applications only the key-value store masstree listens there, and it never asks.
 - **Commit:** [2e83702](https://github.com/rhea-io/stackbench/commit/2e83702c4)
 
 ## Integration
@@ -81,24 +136,46 @@ The two adapters between applications and mTCP do this with `mtcp` and with `mtc
 - **Side effect:** every event costs 2.4 ns more in one adapter (57.0 to 59.4) and 4.6 ns in the other, which memcached uses (80.8 to 85.4) (256 connections, a busy machine). An application that reads at every event makes no further call.
 - **Commit:** [744fcb0](https://github.com/rhea-io/stackbench/commit/744fcb0a2)
 
+## Improvements
+
+### P1 · Let a client have 32 MiB under way to the storage server
+- **Needed by:** SPDK, whose connections get buffers of 32 MiB each way from the launcher (`rcvbuf` and `sndbuf` in `mtcp.conf`). The other four applications have 64 KiB, and nothing changes for them.
+- **Reason:** the window field has 16 bits, and mTCP always multiplies it by 128. In the other direction, one ACK for more than 1,007 segments overflows the 32 bits in which mTCP calculates how much more it may send.
+- **Change:** multiply by 1,024 if the receive buffer is larger than 8 MiB, and calculate that growth in 64 bits.
+- **Test:** the client has as much as it may under way to the server, then the server 32 MiB to the client.
+
+  | | `mtcp` | `mtcp-fixed` |
+  |---|---|---|
+  | Bytes a client can have under way | 8,388,480 | 33,554,432 less at most 1,024 |
+
+- **Side effect:** the window is offered in steps of 1,024 bytes instead of 128, so its edge can move back by up to 1,023 bytes. mTCP still accepts every byte below the highest edge that it offered, which we tested with 64 KiB and 32 MiB.
+- **Commit:** [46e73b4](https://github.com/rhea-io/stackbench/commit/46e73b4f0)
+
 ## Known faults of the original
 
-We called the authors' functions directly on one machine; no traffic went over a network card.
+`mtcp` keeps F1, F2, F3 and the limit of 8 MiB in P1. Our runs notice a connection that stands still. No reply had a wrong byte in the tests of either version.
 
-- `epoll` reports a socket with unread data only once. Our adapters ask again (I5), so that applications don't notice.
-- Packets with a wrong checksum are accepted when the card doesn't say whether the checksum is right.
-- Data written at a bad moment is never sent, or the connection ends before the last bytes; a reset while data waits can make mTCP use freed memory.
-- `mtcp_getsockname` gives the client's address instead of the server's for an accepted connection. Our adapters enter the server's (A2).
-- A client that asks for a window scale above 14, which the standard forbids, gets a wrong send window.
-- A number in the configuration that is too large for 64 bits becomes -1, and a core outside the configured set is accepted.
-- Closing a connection with unsent data can send the end before the data, and stops asking a client whose window is closed.
-- After the server has ended its own direction, data from the client can be lost, and a client whose window stays closed loses the connection.
-- A connection that waits before the listening socket is added to `epoll` isn't reported until the next one arrives.
-- A closed listening socket leaves its unaccepted connections behind, and its port can't be used again. mTCP's thread still uses its freed memory; our adapters leave it open (A1).
-- The queues between the application's thread and the network's don't tell the compiler to keep their order. A checker for such races (ThreadSanitizer) reports it; we saw no wrong result.
-- Closing the `epoll` socket while the network thread raises an event makes mTCP use freed memory. Our adapters leave it open (A1).
-- An event for a full `epoll` queue is lost.
-- When the client ends its direction and the application asked for `EPOLLRDHUP` as well, `EPOLLIN` is missing.
-- A new connection that gets the number of a closed one can receive an event of the closed one.
-- After a reset, the connection counts as closed by the client in order, and `SO_ERROR` gives wrong values.
-- One connection can't have more than 8 MiB under way towards the server (65,535 x 128 bytes), whatever its buffer.
+## Known faults we don't repair
+
+Both versions have these. We called the authors' functions directly, used the simulated client, or read the code. Each line says what has to happen to meet the fault, so check them when you add an application.
+
+- **`epoll` reports unread data once.** An application meets this if it waits again without having read. Our adapters ask again (I5).
+- **An accepted connection has the client's address as its own.** An application meets this if it calls `mtcp_getsockname`. Our adapters enter the server's (A2).
+- **Closed listening and `epoll` sockets are freed while mTCP's thread still uses them.** An application meets this if it closes one before mTCP has ended. Our adapters leave them open (A1). A closed listening socket also keeps its port and the connections nobody has accepted.
+- **A lost ACK costs 500 ms if it was the one that reopens the client's closed window.** All bytes arrive and are right: mTCP asks again after that time. A client meets this if it fills its window and that one packet is lost.
+- **Several lost segments wait for the timer.** When mTCP comes to a byte that the client already has, it skips all that wait behind it. With two lost segments the longest pause was 3 ms, and all bytes were right. A client meets this if it reports what it has behind a gap (SACK).
+- **mTCP agrees to SACK but never says itself what it has behind a gap.** A client meets this if data on its way to the server is lost: it can send more again than necessary.
+- **The edge of the offered window can move back,** by less than 128 bytes, or 1,024 with 32 MiB. A client meets this if it drops data or resets the connection when that happens.
+- **The window is wrong for a client that doesn't ask for window scaling.** mTCP scales it anyway, so such a client sees only a small part of it.
+- **A window scale above 14 is taken as it is.** A client meets this if it asks for one, which the standard forbids.
+- **Packets with a wrong checksum are accepted** when the card doesn't say whether the checksum is right. The application can then get a wrong byte, and our runs wouldn't show it, because nothing in them compares the data. A client meets this if it sends such a packet, or if one is damaged on its way, and the card doesn't check it.
+- **A read or write can leave a freed connection in a queue of mTCP's thread.** An application meets this if it reads or writes on a connection that the client has just reset and closes it before that thread runs. In our test the thread skipped it, also when a new connection had taken its memory.
+- **Closing with unsent data** can send the end before the data, and stops asking a client whose window is closed. An application meets this if it closes a connection right after a write.
+- **After the server has ended its own direction,** data from the client can be lost, and a client whose window stays closed loses the connection. An application meets this if it closes its sending side and goes on reading.
+- **A waiting connection isn't reported** if it came before the listening socket was added to `epoll`, until the next one arrives. An application meets this if clients connect between the two calls.
+- **An event for a full `epoll` queue is lost.** An application meets this if it creates the queue with fewer places than its sockets can have events.
+- **`EPOLLIN` is missing when the client ends its direction,** if the application asked for `EPOLLRDHUP` as well.
+- **A new connection can receive an event of a closed one.** An application meets this if it closes connections and accepts new ones that get the same number.
+- **After a reset, the connection counts as closed by the client in order,** and `SO_ERROR` gives wrong values. An application meets this if it wants to tell the two apart.
+- **A number in the configuration that is too large for 64 bits becomes -1,** and a core outside the configured set is accepted. Only a wrong configuration meets this.
+- **The queues between the application's thread and the network's don't tell the compiler to keep their order.** A checker for such races (ThreadSanitizer) reports it; we saw no wrong result. This can matter on a CPU that reorders writes, such as Arm.
