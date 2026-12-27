@@ -1,9 +1,8 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * ioqueues.c
  */
 
 #include <fcntl.h>
-#include <linux/memfd.h>
 #include <pthread.h>
 #include <string.h>
 #include <sys/ipc.h>
@@ -46,10 +45,6 @@ static size_t calculate_egress_pool_size(void)
 {
 	if (cfg_directpath_external())
 		return 0;
-
-	/* the runtime's own TX queues: full send windows and full SQs */
-	if (cfg_directpath_enabled())
-		return directpath_tx_buf_pool_sz(maxks);
 
 	size_t buflen = MBUF_DEFAULT_LEN;
 	return align_up(PACKET_QUEUE_MCOUNT *
@@ -241,9 +236,8 @@ int ioqueues_init(void)
 	int i, flags = 0;
 	struct thread_spec *ts;
 
-	/* the region is a multiple of 2 MiB, whatever the host's default size */
 	if (shm_page_size() > PGSIZE_4KB)
-		flags |= MFD_HUGETLB | MFD_HUGE_2MB;
+		flags |= MFD_HUGETLB;
 
 #ifdef MFD_EXEC
 	flags |= MFD_EXEC;

@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * dp_clients.c - functions for registering/unregistering dataplane clients
  */
 
@@ -320,7 +320,6 @@ void dp_clients_rx_control_lrpcs(void)
 
 		n_rx++;
 	}
-	DP_HANDLED(n_rx > 0);
 }
 
 /*

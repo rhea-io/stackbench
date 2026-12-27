@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * control.c - the control-plane for the I/O kernel
  */
 
@@ -28,9 +28,7 @@
 #include <iokernel/control.h>
 #include <iokernel/directpath.h>
 
-#ifndef CALADAN_NO_HW_TIMESTAMP
 #include "hw_timestamp.h"
-#endif
 #include "defs.h"
 #include "sched.h"
 
@@ -268,10 +266,6 @@ static struct proc *control_create_proc(int mem_fd, size_t len,
 		goto fail;
 	memset(&p->runtime_info->congestion, 0, sizeof(p->runtime_info->congestion));
 	if (hdr.request_directpath_queues != DIRECTPATH_REQUEST_NONE) {
-#ifndef DIRECTPATH
-		log_err("control: DirectPath is not supported by this build");
-		goto fail;
-#endif
 		p->has_vfio_directpath = p->has_directpath = true;
 		if (hdr.request_directpath_queues == DIRECTPATH_REQUEST_STRIDED_RMP)
 			p->vfio_directpath_rmp = true;
@@ -319,18 +313,6 @@ static struct proc *control_create_proc(int mem_fd, size_t len,
 		p->has_directpath |= th->directpath_hwq.enabled;
 		p->has_storage |= th->storage_hwq.enabled;
 	}
-
-#ifndef DIRECTPATH
-	/* a queue steering runtime drives its own queues: only the generic
-	 * hardware queue checks of sched.c run on them here */
-	for (i = 0; i < hdr.thread_count; i++) {
-		if (p->threads[i].directpath_hwq.enabled &&
-		    p->threads[i].directpath_hwq.hwq_type != HWQ_MLX5_QSTEER) {
-			log_err("control: DirectPath queues other than queue steering are not supported by this build");
-			goto fail;
-		}
-	}
-#endif
 
 	if (cfg.azure_arp_mode && !p->has_directpath) {
 		log_err("control: runtimes must use directpath when running on Azure");
@@ -487,13 +469,6 @@ static void control_loop(void)
 	pthread_barrier_wait(&init_barrier);
 
 	while (1) {
-#ifdef STACKBENCH_USEFUL_CPU
-		if (stop_signal) {
-			useful_cpu_print(&dp_cpu, "iokernel", stderr);
-			/* its handler is gone (SA_RESETHAND): die by it */
-			raise(stop_signal);
-		}
-#endif
 		ret = epoll_wait(epoll_fd, &ev, 1, -1);
 		while (ret == -1 && errno == EINTR)
 			ret = epoll_wait(epoll_fd, &ev, 1, -1);

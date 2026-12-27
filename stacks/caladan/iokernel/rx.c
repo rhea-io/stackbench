@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * rx.c - the receive path for the I/O kernel (network -> runtimes)
  */
 
@@ -275,7 +275,6 @@ bool rx_burst(void)
 	/* retrieve packets from NIC queue */
 	nb_rx = rte_eth_rx_burst(dp.port, 0, bufs, IOKERNEL_RX_BURST_SIZE);
 	STAT_INC(RX_PULLED, nb_rx);
-	DP_HANDLED(nb_rx > 0);
 	if (nb_rx > 0)
 		log_debug("rx: received %d packets on port %d", nb_rx, dp.port);
 
@@ -323,7 +322,6 @@ static struct rte_mempool *rx_pktmbuf_pool_create_in_shm(const char *name,
 	unsigned elt_size;
 	struct rte_pktmbuf_pool_private mbp_priv = {0};
 	struct rte_mempool *mp;
-	struct rte_mempool_ops *ops;
 	int ret;
 	size_t pg_size, pg_shift, min_chunk_size, align, len;
 	void *shbuf;
@@ -353,12 +351,7 @@ static struct rte_mempool *rx_pktmbuf_pool_create_in_shm(const char *name,
 	/* check necessary size and map shared memory */
 	pg_size = PGSIZE_2MB;
 	pg_shift = rte_bsf32(pg_size);
-	/* The wrapper is not exported by shared DPDK 24.11. */
-	ops = rte_mempool_get_ops(mp->ops_index);
-	len = ops->calc_mem_size ?
-		ops->calc_mem_size(mp, n, pg_shift, &min_chunk_size, &align) :
-		rte_mempool_op_calc_mem_size_default(mp, n, pg_shift,
-						   &min_chunk_size, &align);
+	len = rte_mempool_ops_calc_mem_size(mp, n, pg_shift, &min_chunk_size, &align);
 	if (len > INGRESS_MBUF_SHM_SIZE) {
 		log_err("rx: shared memory is too small for number of mbufs");
 		goto fail_free_mempool;
@@ -407,11 +400,10 @@ int rx_init(void)
 	if (cfg.vfio_directpath)
 		return 0;
 
-	/* Leave room for PMD header overhead without requiring scattered RX. */
+	/* create a mempool in shared memory to hold the rx mbufs */
 	dp.rx_mbuf_pool = rx_pktmbuf_pool_create_in_shm("RX_MBUF_POOL",
 			IOKERNEL_NUM_MBUFS, MBUF_CACHE_SIZE,
-			sizeof(struct rx_priv_data),
-			RTE_ALIGN_CEIL(ETH_MAX_LEN_JUMBO + RTE_PKTMBUF_HEADROOM, 1024),
+			sizeof(struct rx_priv_data), ETH_MAX_LEN_JUMBO + RTE_PKTMBUF_HEADROOM,
 			rte_socket_id());
 
 	if (dp.rx_mbuf_pool == NULL) {

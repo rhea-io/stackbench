@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * mlx5_init_verbs.c - create mlx5 queue pairs using libibverbs
  */
 
@@ -73,19 +73,6 @@ static int ibv_device_to_pci_addr(const struct ibv_device *device,
 }
 
 /*
- * verbs_fail - logs the verbs call that failed, for its caller to return
- * @call: the call
- * @err: its error; 0 if it left errno unset, which must not read as success
- */
-static int verbs_fail(const char *call, int err)
-{
-	if (!err)
-		err = EIO;
-	log_err("mlx5_init: %s failed (errno %d: %s)", call, err, strerror(err));
-	return -err;
-}
-
-/*
  * simple_alloc - simple memory allocator for internal MLX5 structures
  */
 static void *simple_alloc(size_t size, void *priv_data)
@@ -150,7 +137,7 @@ static int mlx5_verbs_setup_rss(void)
 	rwq_ind_table = ibv_create_rwq_ind_table(context, &rwq_attr);
 
 	if (!rwq_ind_table)
-		return verbs_fail("rss create_rwq_ind_table", errno);
+		return -errno;
 
 	/* Create the main RX QP using the indirection table */
 	struct ibv_rx_hash_conf rss_cnf = {
@@ -173,7 +160,7 @@ static int mlx5_verbs_setup_rss(void)
 
 	tcp_qp = ibv_create_qp_ex(context, &qp_ex_attr);
 	if (!tcp_qp)
-		return verbs_fail("tcp rss create_qp_ex", errno);
+		return -errno;
 
 	rss_cnf.rx_hash_fields_mask = IBV_RX_HASH_SRC_IPV4 | IBV_RX_HASH_DST_IPV4 |
 	                              IBV_RX_HASH_SRC_PORT_UDP |
@@ -181,7 +168,7 @@ static int mlx5_verbs_setup_rss(void)
 	qp_ex_attr.rx_hash_conf = rss_cnf;
 	other_qp = ibv_create_qp_ex(context, &qp_ex_attr);
 	if (!other_qp)
-		return verbs_fail("udp rss create_qp_ex", errno);
+		return -errno;
 
 	/* Route TCP packets for our MAC address to the QP with TCP RSS configuration */
 	struct raw_eth_flow_attr {
@@ -225,13 +212,13 @@ static int mlx5_verbs_setup_rss(void)
 
 	tcp_flow = ibv_create_flow(tcp_qp, attr);
 	if (!tcp_flow)
-		return verbs_fail("tcp create_flow", errno);
+		return -errno;
 
 	/* Route UDP packets to the QP with the UDP RSS configuration */
 	flow_attr.spec_l4.type = IBV_FLOW_SPEC_UDP;
 	other_flow = ibv_create_flow(other_qp, attr);
 	if (!other_flow)
-		return verbs_fail("udp create_flow", errno);
+		return -errno;
 
 	net_ops.get_flow_affinity = mlx5_rss_flow_affinity;
 
@@ -269,7 +256,7 @@ static int mlx5_create_rxq_verbs(int index, struct mlx5_rxq *v, bool use_rss)
 	};
 	rx_cq = mlx5dv_create_cq(context, &cq_attr, &dv_cq_attr);
 	if (!rx_cq)
-		return verbs_fail("rxq create_cq", errno);
+		return -errno;
 
 	/* Create the work queue for RX */
 	struct ibv_wq_init_attr wq_init_attr = {
@@ -294,7 +281,7 @@ static int mlx5_create_rxq_verbs(int index, struct mlx5_rxq *v, bool use_rss)
 
 	rx_wq = mlx5dv_create_wq(context, &wq_init_attr, &dv_wq_attr);
 	if (!rx_wq)
-		return verbs_fail("rxq create_wq", errno);
+		return -errno;
 
 	if (wq_init_attr.max_wr != max_wr)
 		log_warn("Ring size is larger than anticipated");
@@ -305,7 +292,7 @@ static int mlx5_create_rxq_verbs(int index, struct mlx5_rxq *v, bool use_rss)
 	wq_attr.wq_state = IBV_WQS_RDY;
 	ret = ibv_modify_wq(rx_wq, &wq_attr);
 	if (ret)
-		return verbs_fail("rxq modify_wq", ret);
+		return -ret;
 
 	/* Create 1 QP per WQ if not using RSS */
 	if (!use_rss) {
@@ -314,7 +301,7 @@ static int mlx5_create_rxq_verbs(int index, struct mlx5_rxq *v, bool use_rss)
 		rwq_attr.ind_tbl = ind_tbl;
 		rwq_ind_tbl = ibv_create_rwq_ind_table(context, &rwq_attr);
 		if (!rwq_ind_tbl)
-			return verbs_fail("rxq create_rwq_ind_table", errno);
+			return -errno;
 
 		static unsigned char null_rss[40];
 		struct ibv_rx_hash_conf rss_cnf = {
@@ -338,7 +325,7 @@ static int mlx5_create_rxq_verbs(int index, struct mlx5_rxq *v, bool use_rss)
 
 		rx_qps[index] = ibv_create_qp_ex(context, &qp_ex_attr);
 		if (!rx_qps[index])
-			return verbs_fail("rxq create_qp_ex", errno);
+			return -errno;
 	} else {
 		rx_wqs[index] = rx_wq;
 	}
@@ -356,7 +343,7 @@ static int mlx5_create_rxq_verbs(int index, struct mlx5_rxq *v, bool use_rss)
 	};
 	ret = mlx5dv_init_obj(&obj, MLX5DV_OBJ_CQ | MLX5DV_OBJ_RWQ);
 	if (ret)
-		return verbs_fail("rxq init_obj", ret);
+		return -ret;
 
 	if (unlikely(rx_cq_dv.cqe_size != sizeof(struct mlx5_cqe64)))
 		return -EINVAL;
@@ -375,8 +362,6 @@ static int mlx5_create_txq_verbs(int index, struct mlx5_txq *v)
 	struct mlx5dv_qp tx_qp_dv;
 	struct mlx5dv_cq tx_cq_dv;
 
-	BUILD_ASSERT(SQ_CLEAN_MAX <= SQ_NUM_DESC);
-
 	/* Create a CQ */
 	struct ibv_cq_init_attr_ex cq_attr = {
 		.cqe = SQ_NUM_DESC,
@@ -390,12 +375,8 @@ static int mlx5_create_txq_verbs(int index, struct mlx5_txq *v)
 		.comp_mask = 0,
 	};
 	v->tx_cq = mlx5dv_create_cq(context, &cq_attr, &dv_cq_attr);
-	if (!v->tx_cq) {
-		ret = errno ? errno : EIO;
-		log_err("mlx5_init: txq %d: no CQ of %d CQEs (errno %d)",
-			index, SQ_NUM_DESC, ret);
-		return -ret;
-	}
+	if (!v->tx_cq)
+		return -errno;
 
 	/* Create a 1-sided queue pair for sending packets */
 	struct ibv_qp_init_attr_ex qp_init_attr = {
@@ -416,12 +397,8 @@ static int mlx5_create_txq_verbs(int index, struct mlx5_txq *v)
 		.comp_mask = 0,
 	};
 	v->tx_qp = mlx5dv_create_qp(context, &qp_init_attr, &dv_qp_attr);
-	if (!v->tx_qp) {
-		ret = errno ? errno : EIO;
-		log_err("mlx5_init: txq %d: no QP of %d WQEs (errno %d)",
-			index, SQ_NUM_DESC, ret);
-		return -ret;
-	}
+	if (!v->tx_qp)
+		return -errno;
 
 	/* Turn on TX QP in 3 steps */
 	struct ibv_qp_attr qp_attr;
@@ -430,19 +407,19 @@ static int mlx5_create_txq_verbs(int index, struct mlx5_txq *v)
 	qp_attr.port_num = PORT_NUM;
 	ret = ibv_modify_qp(v->tx_qp, &qp_attr, IBV_QP_STATE | IBV_QP_PORT);
 	if (ret)
-		return verbs_fail("txq modify_qp to INIT", ret);
+		return -ret;
 
 	memset(&qp_attr, 0, sizeof(qp_attr));
 	qp_attr.qp_state = IBV_QPS_RTR;
 	ret = ibv_modify_qp(v->tx_qp, &qp_attr, IBV_QP_STATE);
 	if (ret)
-		return verbs_fail("txq modify_qp to RTR", ret);
+		return -ret;
 
 	memset(&qp_attr, 0, sizeof(qp_attr));
 	qp_attr.qp_state = IBV_QPS_RTS;
 	ret = ibv_modify_qp(v->tx_qp, &qp_attr, IBV_QP_STATE);
 	if (ret)
-		return verbs_fail("txq modify_qp to RTS", ret);
+		return -ret;
 
 	struct mlx5dv_obj obj = {
 		.cq = {
@@ -456,24 +433,10 @@ static int mlx5_create_txq_verbs(int index, struct mlx5_txq *v)
 	};
 	ret = mlx5dv_init_obj(&obj, MLX5DV_OBJ_CQ | MLX5DV_OBJ_QP);
 	if (ret)
-		return verbs_fail("txq init_obj", ret);
+		return -ret;
 
 	if (unlikely(tx_cq_dv.cqe_size != sizeof(struct mlx5_cqe64)))
 		return -EINVAL;
-
-	/*
-	 * a send takes one 64 B WQE slot and signals one CQE; the provider
-	 * sizes WQEs for max_inline_data, so the SQ may have more slots
-	 */
-	if (tx_qp_dv.sq.wqe_cnt < SQ_NUM_DESC ||
-	    tx_cq_dv.cqe_cnt < SQ_NUM_DESC) {
-		log_err("mlx5_init: txq %d has %u WQE slots and %u CQEs, "
-			"needs %d of each", index, tx_qp_dv.sq.wqe_cnt,
-			tx_cq_dv.cqe_cnt, SQ_NUM_DESC);
-		return -EINVAL;
-	}
-	log_info("directpath: txq %d: %d sends, %u wqe slots, %u cqes",
-		 index, SQ_NUM_DESC, tx_qp_dv.sq.wqe_cnt, tx_cq_dv.cqe_cnt);
 
 	ret = mlx5_init_cq(&v->cq, tx_cq_dv.buf, tx_cq_dv.cqe_cnt, tx_cq_dv.dbrec);
 	if (unlikely(ret))

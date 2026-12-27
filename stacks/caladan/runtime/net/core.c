@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * core.c - core networking infrastructure
  */
 
@@ -42,6 +42,11 @@ static struct slab mbuf_slab;
 static struct tcache *mbuf_tcache;
 DEFINE_PERTHREAD(struct tcache_perthread, mbuf_pt);
 
+struct tx_completion_data {
+	struct mbuf	*m;
+	char		payload[];	/* packet data */
+} __attribute__((__packed__));
+
 int net_init_mempool_threads(void)
 {
 	int i;
@@ -59,6 +64,16 @@ int net_init_mempool_threads(void)
 	return 0;
 }
 
+size_t calculate_egress_buf_size(void)
+{
+	size_t iok_headroom = 0;
+	if (!cfg_directpath_enabled())
+		iok_headroom = align_up(sizeof(struct tx_completion_data),
+			                CACHE_LINE_SIZE);
+	return align_up(iok_headroom + net_get_mtu() + eth_headroom() + MBUF_HEAD_LEN,
+	                CACHE_LINE_SIZE * 2);
+}
+
 int net_init_mempool(void)
 {
 	int ret;
@@ -74,12 +89,6 @@ int net_init_mempool(void)
 			     calculate_egress_buf_size());
 	if (unlikely(ret))
 		return ret;
-
-	if (cfg_directpath_enabled()) {
-		ret = directpath_tx_pool_check(&net_tx_buf_mp);
-		if (unlikely(ret))
-			return ret;
-	}
 
 	net_tx_buf_tcache = mempool_create_tcache(&net_tx_buf_mp,
 		"runtime_tx_bufs", TCACHE_DEFAULT_MAG_SIZE);
@@ -311,8 +320,6 @@ void net_rx_batch(struct mbuf **ms, unsigned int nr)
 {
 	int i;
 
-	useful_cpu_handled();
-
 	for (i = 0; i < nr; i++) {
 		if (i + RX_PREFETCH_STRIDE < nr)
 			prefetch(ms[i + RX_PREFETCH_STRIDE]->data);
@@ -339,8 +346,6 @@ static void iokernel_softirq_poll(struct kthread *k)
 	while (true) {
 		if (!lrpc_recv(&k->rxq, &cmd.lrpc_cmd, &payload))
 			break;
-
-		useful_cpu_handled();
 
 		switch (cmd.rxcmd) {
 		case RX_NET_RECV:
@@ -489,7 +494,6 @@ int __noinline net_tx_drain_overflow(void)
 		m = mbufq_peak_head(&k->txpktq_overflow);
 		if (net_ops.tx_single(m))
 			return 1;
-		useful_cpu_handled();
 		mbufq_pop_head(&k->txpktq_overflow);
 	}
 
@@ -539,8 +543,6 @@ static void net_tx_raw(struct mbuf *m)
 	unsigned int len = mbuf_length(m);
 
 	k = getk();
-
-	useful_cpu_handled();
 
 	STAT(TX_PACKETS)++;
 	STAT(TX_BYTES) += len;

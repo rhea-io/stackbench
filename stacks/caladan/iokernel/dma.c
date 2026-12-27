@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json. */
+
 #include <inttypes.h>
 #include <rte_dmadev.h>
 #include <rte_eal.h>
@@ -82,7 +82,6 @@ bool dma_dequeue(void)
 	for (i = 0; i < dma_devices_active; i++)
 		completed += dma_dequeue_chan(&rx_dma_chan[i], IOKERNEL_DMA_BURST_SIZE);
 	STAT_INC(DMA_DEQUEUE, completed);
-	DP_HANDLED(completed > 0);
 	return completed > 0;
 }
 

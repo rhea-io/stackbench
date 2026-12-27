@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * tx.c - the transmission path for the I/O kernel (runtimes -> network)
  */
 
@@ -192,7 +192,6 @@ bool tx_drain_completions(void)
 	list_append_list(&overflow_procs, &done);
 
 	STAT_INC(COMPLETION_DRAINED, drained);
-	DP_HANDLED(drained > 0);
 
 	return drained > 0;
 
@@ -263,7 +262,6 @@ bool tx_burst(void)
 		t = ts[pos];
 		ret = tx_drain_queue(t, budget, &pkts[n_pkts]);
 		STAT_INC(TX_PULLED, ret);
-		DP_HANDLED(ret > 0);
 		n_pkts += ret;
 		budget -= ret;
 	}
@@ -301,8 +299,6 @@ bool tx_burst(void)
 		/* finally, send the packets on the wire */
 		ret = rte_eth_tx_burst(dp.port, 0, pending_bufs, n_pending);
 		log_debug("tx: transmitted %d packets on port %d", ret, dp.port);
-		/* a retry on a full ring is work_done, but handles nothing */
-		DP_HANDLED(ret > 0);
 
 		/* apply back pressure if the NIC TX ring was full */
 		if (unlikely(ret < n_pending)) {

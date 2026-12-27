@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json. */
+
 #pragma once
 
 #include <base/pci.h>
@@ -11,13 +11,7 @@
 
 
 #define RQ_NUM_DESC			1024
-/* sends in flight per verbs TX queue, as many as the NIC's 1024-frame rings */
-#define SQ_NUM_DESC			1024
-/*
- * every WQE signals a CQE, so a transmit reaps up to SQ_CLEAN_MAX WQEs and
- * posts one: a full SQ the NIC has sent is reaped in
- * SQ_NUM_DESC / SQ_CLEAN_MAX transmits
- */
+#define SQ_NUM_DESC			128
 #define SQ_CLEAN_THRESH			RUNTIME_RX_BATCH_SIZE
 #define SQ_CLEAN_MAX			SQ_CLEAN_THRESH
 
@@ -26,12 +20,6 @@
  (align_up(sizeof(struct mbuf), 2 * CACHE_LINE_SIZE))
 /* some NICs expect enough padding for CRC etc., even if they strip it */
 #define RX_BUF_TAIL			64
-/*
- * connections whose full TCP_DEFAULT_WIN windows the buffer pools hold: their
- * receive windows in the RX pool and their unacked send windows in the
- * egress pool
- */
-#define DIRECTPATH_CONNS		80
 
 static inline size_t directpath_get_buf_size(void)
 {

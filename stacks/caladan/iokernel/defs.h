@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * defs.h - shared definitions local to the iokernel
  */
 
@@ -35,8 +35,6 @@ enum {
 	// High performance.
 	IOK_NET_MODE_DPDK_MLX5,
 	IOK_NET_MODE_VFIO_MLX5,
-
-	IOK_NET_MODE_DPDK_GENERIC,
 };
 
 /*
@@ -56,9 +54,6 @@ struct iokernel_cfg {
 	bool	directpath_active_rss; /* vfio directpath: keep all qs active */
 	bool	azure_arp_mode; /* support Azure by responding to local ARP messages */
 	bool	no_hugepages; /* disable use of reserved hugepages for directpath */
-	bool	iok_cores_named; /* iokcores given: control and dataplane CPUs below */
-	unsigned int ctrl_core; /* named control CPU (iokcores) */
-	unsigned int dp_core; /* named dataplane CPU (iokcores) */
 } __aligned(CACHE_LINE_SIZE);
 
 extern struct iokernel_cfg cfg;
@@ -465,25 +460,6 @@ extern uint64_t stats[NR_STATS];
 #endif
 
 /*
- * Useful CPU time of the dataplane loop (deps/useful-cpu)
- */
-
-#ifdef STACKBENCH_USEFUL_CPU
-#include <signal.h>
-#include <useful_cpu.h>
-
-extern struct useful_cpu dp_cpu;
-/* the loop's current round handled something */
-extern bool dp_handled;
-/* the signal that ends the iokernel, once it came (see control_loop) */
-extern volatile sig_atomic_t stop_signal;
-
-#define DP_HANDLED(cond) do { if (cond) dp_handled = true; } while (0)
-#else
-#define DP_HANDLED(cond) do { } while (0)
-#endif
-
-/*
  * RXQ command steering
  */
 
@@ -524,8 +500,8 @@ extern pthread_barrier_t init_barrier;
 extern int pin_thread(pid_t tid, int core);
 
 /* Constants are validated in rx.c */
-// 64 obj hdr + 128 mbuf + 24 priv + 9216 data room + 104 DPDK padding
-#define RX_ELT_SIZE	9536
+// align_up(64 obj hdr + 128 mbuf + 24 priv + 128 headroom + 9018 len, 64)
+#define RX_ELT_SIZE	9408
 #define RX_ELT_PER_PAGE	(PGSIZE_2MB / RX_ELT_SIZE)
 #define RX_OBJ_HDR_SZ	64
 

@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * commands.c - dataplane commands to/from runtimes
  */
 
@@ -101,7 +101,6 @@ bool commands_rx(void)
 	}
 
 	STAT_INC(COMMANDS_PULLED, n_bufs);
-	DP_HANDLED(n_bufs > 0);
 	rte_pktmbuf_free_bulk(bufs, n_bufs);
 	return n_bufs > 0;
 }

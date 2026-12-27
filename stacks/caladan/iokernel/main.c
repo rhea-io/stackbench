@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * main.c - initialization and main dataplane loop for the iokernel
  */
 
@@ -11,21 +11,14 @@
 
 #include <sys/utsname.h>
 
-#include <ctype.h>
-#include <errno.h>
 #include <pthread.h>
-#include <stdlib.h>
 #include <unistd.h>
 
 #include "defs.h"
 #include "sched.h"
 
 #define LOG_INTERVAL_US		(1000 * 1000)
-struct iokernel_cfg cfg = {
-#ifdef CALADAN_NO_PMU
-	.nobw = true,
-#endif
-};
+struct iokernel_cfg cfg;
 struct dataplane dp;
 
 int dataplane_mode;
@@ -70,9 +63,7 @@ static const struct init_entry iok_init_handlers[] = {
 	IOK_INITIALIZER(dp_clients),
 	IOK_INITIALIZER(dpdk_late),
 	IOK_INITIALIZER(directpath),
-#ifndef CALADAN_NO_HW_TIMESTAMP
 	IOK_INITIALIZER(hw_timestamp),
-#endif
 	IOK_INITIALIZER(dma),
 
 };
@@ -126,37 +117,6 @@ static void dataplane_loop_vfio(void)
 	}
 }
 
-#ifdef STACKBENCH_USEFUL_CPU
-struct useful_cpu dp_cpu;
-bool dp_handled;
-volatile sig_atomic_t stop_signal;
-
-/* wakes the control thread, which prints dp_cpu and ends the process */
-static void handle_stop(int sig)
-{
-	int err = errno;
-
-	stop_signal = sig;
-	if (write(data_to_control_efd, &(uint64_t){ 1 }, sizeof(uint64_t)) < 0) {
-		/* the counter is full, so the control thread wakes anyway */
-	}
-	errno = err;
-}
-
-static void catch_stop(int sig)
-{
-	/* the second one kills at once */
-	struct sigaction old, act = {
-		.sa_handler = handle_stop,
-		.sa_flags = SA_RESETHAND | SA_RESTART,
-	};
-
-	/* a signal that our parent had us ignore stays ignored */
-	if (!sigaction(sig, NULL, &old) && old.sa_handler == SIG_DFL)
-		sigaction(sig, &act, NULL);
-}
-#endif
-
 /*
  * The main dataplane thread.
  */
@@ -179,12 +139,6 @@ void dataplane_loop(void)
 	log_info("main: core %u running dataplane. [Ctrl+C to quit]",
 			rte_lcore_id());
 	fflush(stdout);
-
-#ifdef STACKBENCH_USEFUL_CPU
-	catch_stop(SIGINT);
-	catch_stop(SIGTERM);
-	useful_cpu_begin(&dp_cpu);
-#endif
 
 	/* run until quit or killed */
 	for (;;) {
@@ -222,30 +176,9 @@ void dataplane_loop(void)
 	}
 }
 
-/* parses CTRL:DP, the CPUs of the control and dataplane threads */
-static int parse_iok_cores(const char *str)
-{
-	unsigned long ctrl, dp;
-	char *end;
-
-	if (!isdigit((unsigned char)str[0]))
-		return -EINVAL;
-	ctrl = strtoul(str, &end, 10);
-	if (*end != ':' || !isdigit((unsigned char)end[1]))
-		return -EINVAL;
-	dp = strtoul(end + 1, &end, 10);
-	if (*end != '\0' || ctrl >= NCPU || dp >= NCPU)
-		return -EINVAL;
-
-	cfg.iok_cores_named = true;
-	cfg.ctrl_core = ctrl;
-	cfg.dp_core = dp;
-	return 0;
-}
-
 static void print_usage(void)
 {
-	printf("usage: POLICY [noht/core_list/nobw/mutualpair/iokcores CTRL:DP]\n");
+	printf("usage: POLICY [noht/core_list/nobw/mutualpair]\n");
 	printf("\tsimple: a simplified scheduler policy intended for testing\n");
 	printf("\tias: the Caladan scheduler policy (manages CPU interference)\n");
 	printf("\tnuma: an incomplete and experimental policy for NUMA architectures\n");
@@ -278,13 +211,6 @@ int main(int argc, char *argv[])
 	}
 
 	for (i = 2; i < argc; i++) {
-#ifndef DIRECTPATH
-		if (!strcmp(argv[i], "vfio") || !strcmp(argv[i], "vfioprealloc") ||
-		    !strcmp(argv[i], "dpactiverss")) {
-			fprintf(stderr, "DirectPath is not supported by this build\n");
-			return -ENOTSUP;
-		}
-#endif
 		if (!strcmp(argv[i], "noht")) {
 			cfg.noht = true;
 		} else if (!strcmp(argv[i], "nobw")) {
@@ -315,17 +241,12 @@ int main(int argc, char *argv[])
 #endif
 			cfg.vfio_directpath = true;
 		} else if (!strcmp(argv[i], "bwlimit")) {
-#ifdef CALADAN_NO_PMU
-			fprintf(stderr, "bwlimit requires IAS bandwidth control; rebuild with CONFIG_PMU=ON\n");
-			return -ENOTSUP;
-#else
 			if (i == argc - 1) {
 				fprintf(stderr, "missing bwlimit argument\n");
 				return -EINVAL;
 			}
 			cfg.ias_bw_limit = atof(argv[++i]);
 			log_info("setting bwlimit to %.5f", cfg.ias_bw_limit);
-#endif
 		} else if (!strcmp(argv[i], "nicpci")) {
 			if (i == argc - 1) {
 				fprintf(stderr, "missing nicpci argument\n");
@@ -351,16 +272,6 @@ int main(int argc, char *argv[])
 			cfg.noidlefastwake = true;
 		} else if (!strcmp(argv[i], "dpactiverss")) {
 			cfg.directpath_active_rss = true;
-		} else if (!strcmp(argv[i], "iokcores")) {
-			if (i == argc - 1) {
-				fprintf(stderr, "missing iokcores argument\n");
-				return -EINVAL;
-			}
-			if (parse_iok_cores(argv[++i])) {
-				fprintf(stderr, "invalid iokcores argument: %s (expected CTRL:DP, CPUs below %d)\n",
-					argv[i], NCPU);
-				return -EINVAL;
-			}
 		} else if (!strcmp(argv[i], "nohugepages")) {
 			cfg.no_hugepages = true;
 			cfg_transparent_hugepages_enabled = true;
@@ -374,29 +285,6 @@ int main(int argc, char *argv[])
 			return -EINVAL;
 		} else {
 			allowed_cores_supplied = true;
-		}
-	}
-
-	/* named IOKernel CPUs are checked before any device is touched */
-	if (cfg.iok_cores_named) {
-		if (!allowed_cores_supplied) {
-			fprintf(stderr, "iokcores needs an explicit core list\n");
-			return -EINVAL;
-		}
-		if (cfg.ctrl_core == cfg.dp_core) {
-			fprintf(stderr, "iokcores: control and dataplane are both CPU %u\n",
-				cfg.ctrl_core);
-			return -EINVAL;
-		}
-		if (!bitmap_test(input_allowed_cores, cfg.ctrl_core)) {
-			fprintf(stderr, "iokcores: control CPU %u is not in the core list\n",
-				cfg.ctrl_core);
-			return -EINVAL;
-		}
-		if (!bitmap_test(input_allowed_cores, cfg.dp_core)) {
-			fprintf(stderr, "iokcores: dataplane CPU %u is not in the core list\n",
-				cfg.dp_core);
-			return -EINVAL;
 		}
 	}
 

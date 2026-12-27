@@ -1,4 +1,4 @@
-/*- Modified for StackBench; see upstream.json.
+/*-
  *   BSD LICENSE
  *
  *   Copyright(c) 2010-2015 Intel Corporation. All rights reserved.
@@ -50,10 +50,8 @@
 #define RX_RING_SIZE 256
 #define TX_RING_SIZE 256
 
-/* stackbench gives every stack's NIC rings 1024 frames */
-#define MLX5_RX_RING_SIZE 1024
-#define MLX5_TX_RING_SIZE 1024
-BUILD_ASSERT(MLX5_RX_RING_SIZE == 1024 && MLX5_TX_RING_SIZE == 1024);
+#define MLX5_RX_RING_SIZE 2048
+#define MLX5_TX_RING_SIZE 2048
 
 char *nic_pci_addr_str;
 struct pci_addr nic_pci_addr;
@@ -69,7 +67,7 @@ bool rss_conf_present;
 static const struct rte_eth_conf port_conf_default = {
 	.rxmode = {
 		.mtu = IOKERNEL_MAX_MTU,
-		.offloads = RTE_ETH_RX_OFFLOAD_IPV4_CKSUM | RTE_ETH_RX_OFFLOAD_RSS_HASH,
+		.offloads = RTE_ETH_RX_OFFLOAD_IPV4_CKSUM,
 		.mq_mode = RTE_ETH_MQ_RX_RSS | RTE_ETH_MQ_RX_RSS_FLAG,
 	},
 	.rx_adv_conf = {
@@ -106,9 +104,7 @@ static inline int dpdk_port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 		log_err("dpdk_port_init: failed to get eth dev info");
 		return retval;
 	}
-	port_conf.rxmode.offloads &= dev_info.rx_offload_capa;
 	rxconf = &dev_info.default_rxconf;
-	rxconf->offloads = port_conf.rxmode.offloads;
 	rxconf->rx_free_thresh = 64;
 
 	bool is_mlx5 =
@@ -116,7 +112,6 @@ static inline int dpdk_port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 	                strlen("mlx5_pci")) ||
 	       !strncmp(dev_info.driver_name, "net_mlx5", strlen("net_mlx5"));
 
-	dp.dataplane_mode = IOK_NET_MODE_DPDK_GENERIC;
 	if (is_mlx5) {
 		dp.dataplane_mode = IOK_NET_MODE_DPDK_MLX5;
 	} else if (!strncmp(dev_info.driver_name, "net_tap", strlen("net_tap"))) {
@@ -129,17 +124,10 @@ static inline int dpdk_port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 		dp.dataplane_mode = IOK_NET_MODE_DPDK_BNXT;
 	}
 
-	/*
-	 * No NIC loopback (lpbk_mode) on mlx5: the PMD maps it to a self-
-	 * loopback TIR under DevX (mlx5_devx.c) but to a dummy loopback QP
-	 * under Verbs (linux/mlx5_verbs.c), and nothing here needs it. Every
-	 * runtime shares the port MAC, packets between runtimes are looped in
-	 * software (tx.c, dp.loopback_en), and DirectPath runtimes, the only
-	 * other senders on this port, are not built.
-	 */
 	if (dp.dataplane_mode == IOK_NET_MODE_DPDK_MLX5) {
 		nb_rxd = MLX5_RX_RING_SIZE;
 		nb_txd = MLX5_TX_RING_SIZE;
+		port_conf.lpbk_mode = 1;
 	}
 
 	if (dp.dataplane_mode == IOK_NET_MODE_DPDK_MANA) {
@@ -159,11 +147,6 @@ static inline int dpdk_port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 		cfg.tx_offloads_disabled = iok_info->no_tx_offloads = true;
 	}
 
-	if (port_conf.txmode.offloads & ~dev_info.tx_offload_capa)
-		cfg.tx_offloads_disabled = iok_info->no_tx_offloads = true;
-	if (cfg.tx_offloads_disabled)
-		port_conf.txmode.offloads = 0;
-
 	// bnxt requires packets to be at least 52 bytes.
 	if (dp.dataplane_mode == IOK_NET_MODE_DPDK_BNXT)
 		iok_info->min_pkt_size = 52;
@@ -176,8 +159,6 @@ static inline int dpdk_port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 	retval = rte_eth_dev_adjust_nb_rx_tx_desc(port, &nb_rxd, &nb_txd);
 	if (retval != 0)
 		return retval;
-	log_info("dpdk: port %u rx_desc=%u tx_desc=%u", (unsigned)port,
-		 (unsigned)nb_rxd, (unsigned)nb_txd);
 
 	/* Allocate and set up 1 RX queue per Ethernet port. */
 	for (q = 0; q < rx_rings; q++) {
@@ -189,16 +170,8 @@ static inline int dpdk_port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 
 	/* Enable TX offloading */
 	txconf = &dev_info.default_txconf;
-	txconf->offloads = port_conf.txmode.offloads;
-	/*
-	 * Respect non-zero PMD defaults (e.g. stock DPDK ixgbe caps
-	 * tx_rs_thresh at 32; upstream Caladan only raised it to 64 via a
-	 * local DPDK patch).
-	 */
-	if (!txconf->tx_free_thresh)
-		txconf->tx_free_thresh = txconf->tx_rs_thresh ? txconf->tx_rs_thresh : 64;
-	if (!txconf->tx_rs_thresh)
-		txconf->tx_rs_thresh = txconf->tx_free_thresh < 64 ? txconf->tx_free_thresh : 64;
+	txconf->tx_rs_thresh = 64;
+	txconf->tx_free_thresh = 64;
 
 	/* Allocate and set up 1 TX queue per Ethernet port. */
 	for (q = 0; q < tx_rings; q++) {

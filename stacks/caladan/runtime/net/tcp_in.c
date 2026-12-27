@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * tcp_in.c - the ingress datapath for TCP
  *
  * Based on RFC 793 and RFC 1122 (errata).
@@ -270,6 +270,7 @@ void tcp_rx_conn(struct trans_entry *e, struct mbuf *m)
 	/* should we wake a thread */
 	if (!list_empty(&c->rxq) || (tcphdr->flags & TCP_PUSH) > 0) {
 		rx_th = waitq_signal(&c->rx_wq, &c->lock);
+		poll_set(&c->poll_src, POLLIN);
 	}
 
 	/* handle delayed acks */
@@ -284,8 +285,6 @@ void tcp_rx_conn(struct trans_entry *e, struct mbuf *m)
 	}
 
 	list_add_tail(&c->rxq, &m->link);
-	/* Read readiness follows buffered bytes, not blocking-reader batching. */
-	poll_set(&c->poll_src, POLLIN);
 	tcp_debug_ingress_pkt(c, m);
 	spin_unlock_np(&c->lock);
 
@@ -443,13 +442,6 @@ __tcp_rx_conn(tcpconn_t *c, struct mbuf *m, uint32_t ack, uint32_t snd_nxt,
 
 	/* step 2 - RST */
 	if (unlikely((m->flags & TCP_RST) > 0)) {
-		/* Both directions are done: end the connection as the TIME_WAIT
-		 * timeout does, keeping received data readable and no error. */
-		if (c->pcb.state == TCP_STATE_TIME_WAIT) {
-			tcp_conn_set_state(c, TCP_STATE_CLOSED);
-			tcp_conn_put(c); /* safe because RCU + preempt is disabled */
-			goto done;
-		}
 		tcp_conn_fail(c, ECONNRESET);
 		goto done;
 	}
@@ -474,25 +466,10 @@ __tcp_rx_conn(tcpconn_t *c, struct mbuf *m, uint32_t ack, uint32_t snd_nxt,
 			do_drop = true;
 			goto done;
 		}
-		/* tcp_retransmit() owns the txq while it resends our SYN|ACK: feign
-		 * packet loss, the peer acknowledges that SYN|ACK again */
-		if (unlikely(c->tx_closed && c->tx_exclusive))
-			goto done;
 		c->pcb.snd_wnd = win;
 		c->pcb.snd_wl1 = seq;
 		c->pcb.snd_wl2 = ack;
-		if (unlikely(c->tx_closed)) {
-			/* closed during the handshake: send the FIN it held back */
-			ret = tcp_tx_ctl(c, TCP_FIN | TCP_ACK, NULL);
-			if (unlikely(ret)) {
-				tcp_conn_fail(c, ret);
-				goto done;
-			}
-			snd_nxt = c->pcb.snd_nxt;
-			tcp_conn_set_state(c, TCP_STATE_FIN_WAIT1);
-		} else {
-			tcp_conn_set_state(c, TCP_STATE_ESTABLISHED);
-		}
+		tcp_conn_set_state(c, TCP_STATE_ESTABLISHED);
 	}
 
 	/* process ack and window update */
@@ -586,9 +563,8 @@ __tcp_rx_conn(tcpconn_t *c, struct mbuf *m, uint32_t ack, uint32_t snd_nxt,
 			assert(!list_empty(&c->rxq));
 			assert(do_drop == false);
 			rx_th = waitq_signal(&c->rx_wq, &c->lock);
-		}
-		if (!list_empty(&c->rxq))
 			poll_set(&c->poll_src, POLLIN);
+		}
 		if (++c->acks_delayed_cnt >= 2) {
 			do_ack = true;
 		} else if (!c->ack_delayed) {

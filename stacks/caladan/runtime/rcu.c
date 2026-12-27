@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * rcu.c - support for read-copy-update
  *
  * The main challenge of RCU is determining when it's safe to free objects. The
@@ -82,7 +82,6 @@ static void rcu_worker(void *arg)
 			while (head) {
 				next = head->next;
 				head->func(head);
-				useful_cpu_handled();
 				head = next;
 			}
 

@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * tcp.c - support for Transmission Control Protocol (RFC 793)
  */
 
@@ -628,8 +628,6 @@ int tcp_accept(tcpqueue_t *q, tcpconn_t **c_out)
 
 	spin_unlock_np(&q->l);
 
-	useful_cpu_handled();
-
 	*c_out = c;
 	return 0;
 }
@@ -900,19 +898,17 @@ static ssize_t tcp_read_wait(tcpconn_t *c, size_t len, struct list_head *q,
 		if (!m)
 			break;
 
+		if (unlikely((m->flags & TCP_FIN) > 0)) {
+			tcp_conn_shutdown_rx(c);
+			if (mbuf_length(m) == 0)
+				break;
+		}
+
 		if (len - readlen < mbuf_length(m)) {
 			c->rx_exclusive = true;
 			*mout = m;
 			readlen = len;
 			break;
-		}
-
-		/* End the stream only once the FIN's segment is read in full:
-		 * a read ending inside its data leaves the rest to the next. */
-		if (unlikely((m->flags & TCP_FIN) > 0)) {
-			tcp_conn_shutdown_rx(c);
-			if (mbuf_length(m) == 0)
-				break;
 		}
 
 		list_del_from(&c->rxq, &m->link);
@@ -922,12 +918,8 @@ static ssize_t tcp_read_wait(tcpconn_t *c, size_t len, struct list_head *q,
 	}
 
 	c->pcb.rcv_wnd += readlen;
-	/* Once the peer's FIN is in (CLOSE_WAIT and later states), it sends
-	 * nothing more, and a peer that has closed answers a window update
-	 * with a RST. Linux sends none after RCV_SHUTDOWN either. */
 	if (wraps_gte(c->pcb.rcv_nxt + c->pcb.rcv_wnd,
-	              c->tx_last_ack + c->tx_last_win + c->winmax / 4) &&
-	    c->pcb.state < TCP_STATE_CLOSE_WAIT) {
+	              c->tx_last_ack + c->tx_last_win + c->winmax / 4)) {
 		do_ack = true;
 	}
 
@@ -955,8 +947,6 @@ static inline void tcp_exclusive_finish(tcpconn_t *c)
 
 static void tcp_read_finish(tcpconn_t *c, struct mbuf *m)
 {
-	useful_cpu_handled();
-
 	if (m)
 		tcp_exclusive_finish(c);
 }
@@ -1406,12 +1396,6 @@ ssize_t tcp_writev2(tcpconn_t *c, const struct iovec *iov, int iovcnt,
 	ssize_t sent = 0, ret;
 	int i;
 
-	if (iovcnt < 0)
-		return -EINVAL;
-	for (i = 0; i < iovcnt && !iov[i].iov_len; i++);
-	if (i == iovcnt)
-		return 0;
-
 	/* block until the data can be sent */
 	ret = tcp_write_wait(c, &winlen, nonblocking, 0);
 	if (ret)
@@ -1423,23 +1407,12 @@ ssize_t tcp_writev2(tcpconn_t *c, const struct iovec *iov, int iovcnt,
 			break;
 		if (!iov->iov_len)
 			continue;
-		size_t chunk = MIN(iov->iov_len, winlen);
-		ret = tcp_tx_send(c, iov->iov_base, chunk, false);
+		ret = tcp_tx_send(c, iov->iov_base, MIN(iov->iov_len, winlen),
+		                  i == iovcnt - 1 && iov->iov_len <= winlen);
 		if (ret <= 0)
 			break;
 		winlen -= ret;
 		sent += ret;
-		/* A short allocation-limited send must not skip to the next iov. */
-		if (ret < chunk)
-			break;
-	}
-
-	/* Flush the accepted prefix even if the window ended mid-vector or
-	 * empty vectors followed it. Reuses tx_pending without allocating. */
-	if (c->tx_pending) {
-		int flush_ret = tcp_tx_send(c, "", 0, true);
-		if (!sent)
-			ret = flush_ret;
 	}
 
 	/* catch up on any pending work */
@@ -1537,16 +1510,11 @@ static int tcp_conn_shutdown_tx(tcpconn_t *c, bool interruptible)
 	if (c->tx_closed)
 		return 0;
 
-	if (unlikely(c->pcb.state == TCP_STATE_SYN_SENT)) {
+	if (unlikely(c->pcb.state < TCP_STATE_ESTABLISHED)) {
 		tcp_conn_fail(c, ECONNABORTED);
 		tcp_tx_raw_rst(c->e.laddr, c->e.raddr, c->pcb.snd_nxt);
 		return 0;
 	}
-
-	/* RFC 9293 3.10.4: a close in SYN_RECEIVED may wait for ESTABLISHED.
-	 * __tcp_rx_conn() sends the FIN when the peer acknowledges our SYN. */
-	if (unlikely(c->pcb.state == TCP_STATE_SYN_RECEIVED))
-		goto closed;
 
 	while (c->tx_exclusive) {
 		if (interruptible) {
@@ -1570,7 +1538,6 @@ static int tcp_conn_shutdown_tx(tcpconn_t *c, bool interruptible)
 	else
 		WARN();
 
-closed:
 	poll_set(&c->poll_src, POLLHUP);
 	c->tx_closed = true;
 	waitq_release(&c->tx_wq, &c->lock);
@@ -1649,8 +1616,6 @@ void tcp_abort(tcpconn_t *c)
 void tcp_close(tcpconn_t *c)
 {
 	int ret;
-
-	useful_cpu_handled();
 
 	spin_lock_np(&c->lock);
 	BUG_ON(!waitq_empty(&c->rx_wq));

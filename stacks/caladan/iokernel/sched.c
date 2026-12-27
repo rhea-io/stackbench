@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  * sched.c - low-level scheduler routines (e.g. adding and preempting cores)
  */
 
@@ -18,9 +18,7 @@
 #include "defs.h"
 #include "sched.h"
 #include "ksched.h"
-#ifndef CALADAN_NO_HW_TIMESTAMP
 #include "hw_timestamp.h"
-#endif
 
 #define PROC_TIMER_WHEEL_THRESH_US 100
 #define PROC_TIMER_WHEEL_ENABLE_THRESH 200
@@ -209,8 +207,6 @@ static struct thread *sched_pick_kthread(struct proc *p, uint16_t core)
 static int
 __sched_run(struct core_state *s, struct thread *th, unsigned int core)
 {
-	DP_HANDLED(true);
-
 	/* if we're still busy with the last run request than stop here */
 	if (s->wait) {
 		if (s->pending_th) {
@@ -351,7 +347,6 @@ int sched_yield_on_core(unsigned int core)
 		return 0;
 
 	/* send the yield signal */
-	DP_HANDLED(true);
 	th->last_yield_rcu_gen = th->metrics.rcu_gen;
 	ACCESS_ONCE(th->q_ptrs->yield_rcu_gen) = th->metrics.rcu_gen;
 	ksched_enqueue_intr(core, KSCHED_INTR_YIELD);
@@ -385,7 +380,6 @@ static uint32_t hwq_find_head(struct hwq *h, uint32_t cur_tail, uint32_t last_he
 	return i + start_idx;
 }
 
-#ifndef CALADAN_NO_HW_TIMESTAMP
 static uint64_t sched_measure_mlx5_delay(struct hwq *h)
 {
 	uint32_t cur_tail;
@@ -409,22 +403,17 @@ static bool sched_queue_has_hw_timestamp(struct hwq *h)
 	return h->hwq_type == HWQ_MLX5 || h->hwq_type == HWQ_MLX5_QSTEER;
 }
 
-#endif
-
 static void
 sched_measure_hardware_delay(struct thread *th, struct hwq *h,
 			     bool update_pointers, bool *has_work,
 			     bool *standing_queue, uint64_t *delay_cycles)
 {
 	uint32_t cur_tail, cur_head, last_head, last_tail;
-#ifndef CALADAN_NO_HW_TIMESTAMP
 	uint64_t delay;
-#endif
 
 	if (!h->enabled)
 		return;
 
-#ifndef CALADAN_NO_HW_TIMESTAMP
 	/* fast way to measuring queueing in MLX hardware queues */
 	if (sched_queue_has_hw_timestamp(h)) {
 		delay = sched_measure_mlx5_delay(h);
@@ -438,8 +427,6 @@ sched_measure_hardware_delay(struct thread *th, struct hwq *h,
 		*delay_cycles = delay;
 		return;
 	}
-
-#endif
 
 	/*
 	 * slow path - will use hwq_find_head() to scan the queue
@@ -794,20 +781,13 @@ void sched_poll(void)
 	 */
 
 	cur_tsc = rdtsc();
-#ifdef STACKBENCH_USEFUL_CPU
-	/* the dataplane loop's rounds end here, at the clock it reads anyway */
-	useful_cpu_round(&dp_cpu, cur_tsc, dp_handled);
-	dp_handled = false;
-#endif
 	now = (cur_tsc - start_tsc) / cycles_per_us;
 	if (cur_tsc - last_time >= IOKERNEL_POLL_INTERVAL * cycles_per_us) {
 
 		STAT_INC(SCHED_RUN, 1);
 
-#ifndef CALADAN_NO_HW_TIMESTAMP
 		/* retrieve current network device tick */
 		hw_timestamp_update();
-#endif
 
 		proc_timer_run(now);
 
@@ -835,7 +815,6 @@ void sched_poll(void)
 
 		/* check if a pending context switch finished */
 		if (s->wait && ksched_poll_run_done(core)) {
-			DP_HANDLED(true);
 			if (s->last_th) {
 				sched_disable_kthread(s->last_th, core);
 				proc_put(s->last_th->p);
@@ -861,7 +840,6 @@ void sched_poll(void)
 
 		/* check if a core went idle */
 		if (!s->wait && !s->idle && ksched_poll_idle(core)) {
-			DP_HANDLED(true);
 			if (s->cur_th) {
 				if (!cfg.vfio_directpath && sched_try_fast_rewake(s->cur_th) == 0)
 					continue;
@@ -1040,23 +1018,11 @@ int sched_init(void)
 	 * third pass: reserve cores for iokernel and system
 	 */
 
-	if (cfg.iok_cores_named) {
-		/* iokcores: main() checked them against the core list */
-		sched_ctrl_core = cfg.ctrl_core;
-		sched_dp_core = cfg.dp_core;
-		if (!bitmap_test(sched_allowed_cores, sched_ctrl_core) ||
-		    !bitmap_test(sched_allowed_cores, sched_dp_core)) {
-			log_err("sched: iokcores %u:%u are not both allowed CPUs (core list, numanode)",
-				sched_ctrl_core, sched_dp_core);
-			return -EINVAL;
-		}
-	} else {
-		sched_ctrl_core = bitmap_find_next_set(sched_allowed_cores, NCPU, 0);
-		if (cfg.noht)
-			sched_dp_core = bitmap_find_next_set(sched_allowed_cores, NCPU, sched_ctrl_core + 1);
-		else
-			sched_dp_core = sched_siblings[sched_ctrl_core];
-	}
+	sched_ctrl_core = bitmap_find_next_set(sched_allowed_cores, NCPU, 0);
+	if (cfg.noht)
+		sched_dp_core = bitmap_find_next_set(sched_allowed_cores, NCPU, sched_ctrl_core + 1);
+	else
+		sched_dp_core = sched_siblings[sched_ctrl_core];
 	bitmap_clear(sched_allowed_cores, sched_ctrl_core);
 	bitmap_clear(sched_allowed_cores, sched_dp_core);
 	log_info("sched: dataplane on %d, control on %d",
@@ -1072,18 +1038,6 @@ int sched_init(void)
 				continue;
 
 			bitmap_clear(sched_allowed_cores, sched_siblings[i]);
-		}
-	}
-
-	/* named IOKernel CPUs: no runtime CPU may be one of their hyperthreads */
-	if (cfg.iok_cores_named) {
-		bitmap_for_each_set(sched_allowed_cores, NCPU, i) {
-			if (sched_siblings[i] != sched_ctrl_core &&
-			    sched_siblings[i] != sched_dp_core)
-				continue;
-			log_err("sched: runtime CPU %d is the hyperthread of iokcores CPU %u",
-				i, sched_siblings[i]);
-			return -EINVAL;
 		}
 	}
 
