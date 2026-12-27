@@ -42,6 +42,7 @@ let
           buildInputs = nativeDeps;
           # (configure's own default is -g -O2)
           env.CFLAGS = libs.buildType.cflags build_type
+            + " -ffunction-sections"
             + lib.optionalString profiling " -g -fno-omit-frame-pointer -fno-optimize-sibling-calls";
           dontUpdateAutotoolsGnuConfigScripts = true;
           postPatch = ''
@@ -153,6 +154,8 @@ let
           "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
           "-DSANITIZER=${sanitizer}"
           "-DPROFILING=${if profiling then "ON" else "OFF"}"
+          "-DCMAKE_C_FLAGS=-ffunction-sections"
+          "-DCMAKE_CXX_FLAGS=-ffunction-sections"
         ];
         postBuild = lib.optionalString (!profiling) (libs.buildType.check { inherit record; });
         postInstall = ''

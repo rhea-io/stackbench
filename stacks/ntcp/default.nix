@@ -59,6 +59,7 @@ let
             # nixpkgs' meson hook builds buildtype plain (no -O but the
             # wrapper's fortify -O2) unless told: the switch's type instead.
             mesonBuildType = dpdkBuildType;
+            mesonFlags = old.mesonFlags ++ [ "-Dc_args=-ffunction-sections" ];
             dontStrip = dpdkRecord.debug;
             postBuild = (old.postBuild or "") + ''
               ${libs.buildType.check { record = dpdkRecord; }}
@@ -171,6 +172,8 @@ let
           CARGO_PROFILE_RELEASE_OPT_LEVEL = optLevel;
           CARGO_PROFILE_RELEASE_DEBUG = debugLevel;
           RUSTFLAGS = libs.native.rustflags;
+          env.CFLAGS = "-ffunction-sections";
+          env.CXXFLAGS = "-ffunction-sections";
 
           nativeBuildInputs = [
             pkgs.pkg-config

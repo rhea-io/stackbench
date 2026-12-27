@@ -4,6 +4,7 @@ A section holds one function where the compiler gives it its own section (Rust),
 functions that move together (most C objects). The normal link supplies the map for all the orders.
 """
 
+from collections import Counter
 import hashlib
 import os
 from pathlib import Path
@@ -27,7 +28,7 @@ def link(command, *options):
     subprocess.run([*command, f"-Wl,-Map={MAP}", *options], check=True)
     text = re.search(r"^\.text\s.*?(?=^\.)", MAP.read_text(), re.M | re.S)[0]
     found = re.findall(r"^ (\.\S+)\s+0x[0-9a-f]+\s+0x([0-9a-f]+) (.+)$", text, re.M)
-    return [(section, file, int(size, 16)) for section, size, file in found if shifts or int(size, 16)]
+    return [(section, file, int(size, 16)) for section, size, file in found]
 
 
 def names(sections):
@@ -47,9 +48,14 @@ output = command.index("-o") + 1
 program = Path(command[output]).name
 stay = [s for s in before if STAYS.fullmatch(s[0])]
 move = [s for s in before if not STAYS.fullmatch(s[0])]
-named = list(zip(names(move), move))
-for number in (range(25) if shifts else range(1, 31)):
-    order = before if shifts else [s for _, s in sorted(named, key=lambda pair: hashlib.sha256(f"{pair[0]}\0{number}".encode()).digest())]
+# Keep the old key for the first occurrence; suffix repeats in map order.
+seen = Counter()
+named = []
+for name, piece in zip(names(move), move, strict=True):
+    named.append((f"{name}\0{seen[name]}" if seen[name] else name, piece))
+    seen[name] += 1
+for number in (range(25) if shifts else range(31)):
+    order = before if shifts else move if not number else [s for _, s in sorted(named, key=lambda pair: hashlib.sha256(f"{pair[0]}\0{number}".encode()).digest())]
     # libx.a(y.o) in the map is libx.a:y.o in a script.
     lines = [f"    {re.sub(r'[(](.*)[)]$', r':\1', file)}({section})\n" for section, file, _ in order]
     if shifts:
@@ -64,7 +70,7 @@ for number in (range(25) if shifts else range(1, 31)):
         stay = []
     SCRIPT.write_text(f".text :\n{{\n{FIRST}{''.join(lines)}}}\n")
     target = Path(os.environ["out"]) / f"n{number}" / "bin" / program
-    if shifts:
+    if shifts or not number:
         target = SCRIPT.with_suffix("") / "bin" / program if number else Path(command[output])
     target.parent.mkdir(parents=True, exist_ok=not number)
     command[output] = target

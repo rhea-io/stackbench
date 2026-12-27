@@ -182,6 +182,8 @@ let
         cmakeBuildType = build_type;
         cmakeFlags = [
           "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
+          "-DCMAKE_C_FLAGS=-ffunction-sections"
+          "-DCMAKE_CXX_FLAGS=-ffunction-sections"
           "-DBACKEND=${backend}"
           "-DPROFILING=${if profiling then "ON" else "OFF"}"
           "-DSANITIZER=${sanitizer}"

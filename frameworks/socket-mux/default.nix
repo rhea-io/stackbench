@@ -210,7 +210,7 @@ let
         ];
 
         configurePhase = ''
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${latencyTraceArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DBACKEND=${backend} -DStackExecutor_DIR=${executor}/lib/cmake/StackExecutor${usefulCpuArgs}${picArgs}
+          cmake -S . -B build -G Ninja -DCMAKE_C_FLAGS=-ffunction-sections -DCMAKE_CXX_FLAGS=-ffunction-sections -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${latencyTraceArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DBACKEND=${backend} -DStackExecutor_DIR=${executor}/lib/cmake/StackExecutor${usefulCpuArgs}${picArgs}
         '';
 
         buildPhase = ''
