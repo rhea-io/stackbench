@@ -246,7 +246,7 @@
         tree = inputs@{ libs, evalsync, ix, mtcp, tas, caladan, seastar, iip, vpp, fstack, gvisor, demikernel, ntcpStack, rdma, symbols, fixed ? false }: build_type:
           let
             # Independent network interfaces share only executor support.
-            stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan seastar fstack demikernel build_type fixedStacks; };
+            stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan seastar iip fstack demikernel build_type fixedStacks; };
             socket-mux = import ./frameworks/socket-mux {
               inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor rdma stack-executor build_type;
               defaultFixed = fixed;
