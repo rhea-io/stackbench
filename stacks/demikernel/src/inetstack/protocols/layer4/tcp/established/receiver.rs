@@ -714,7 +714,11 @@ impl Receiver {
         // If the out-of-order store now contains too many entries, delete the later entries.
         // TODO: The out-of-order store is already limited (in size) by our receive window, while the below check
         // imposes a limit on the number of entries.  Do we need this?  Presumably for attack mitigation?
-        while self.out_of_order_frames.len() > MAX_OUT_OF_ORDER_SIZE_FRAMES {
+        #[cfg(feature = "fixed")]
+        let most = MAX_OUT_OF_ORDER_SIZE_FRAMES.max(self.buffer_size_bytes as usize / 1024);
+        #[cfg(not(feature = "fixed"))]
+        let most = MAX_OUT_OF_ORDER_SIZE_FRAMES;
+        while self.out_of_order_frames.len() > most {
             self.out_of_order_frames.pop_back();
         }
     }
@@ -916,6 +920,52 @@ mod tests {
             got.len(),
             got.iter().zip(expected.iter()).position(|(a, b)| a != b)
         );
+        Ok(())
+    }
+
+    /// With a window of 32 MiB, more segments may wait behind a lost one than the 1,024 of a window of 64 KiB.
+    #[test]
+    fn tcp_fault_3000_segments_behind_a_lost_one() -> Result<()> {
+        const MSS: u32 = 1460;
+        for (window, scale, kept) in [(32_768 << 10, 10, 3000), (32_768 << 1, 1, MAX_OUT_OF_ORDER_SIZE_FRAMES)] {
+            let mut rx = Receiver::new(0.into(), 0.into(), Duration::ZERO, window, scale);
+            for i in 1..=3000 {
+                let data = DemiBuffer::from_slice(&[i as u8; MSS as usize])?;
+                rx.store_out_of_order_segment((i * MSS).into(), (i * MSS + MSS - 1).into(), data);
+            }
+            let held = rx.out_of_order_frames.len();
+            ensure!(
+                held == kept,
+                "{held} of 3000 segments kept with a window of {window} bytes"
+            );
+            rx.receive_data(0.into(), DemiBuffer::from_slice(&[0; MSS as usize])?);
+            for i in 0..=kept {
+                let data = rx
+                    .pop(Some(MSS as usize))
+                    .now_or_never()
+                    .context("a segment is missing")??;
+                ensure!(data[0][..] == [i as u8; MSS as usize], "segment {i} is wrong");
+            }
+        }
+        Ok(())
+    }
+
+    /// The window field is rounded down, so the edge it names may move back by less than one unit. Every byte before
+    /// the highest edge ever offered is still accepted, until the buffer is full.
+    #[test]
+    fn everything_ever_offered_is_accepted() -> Result<()> {
+        for (window, scale) in [(32_768u32 << 10, 10), (32_768 << 1, 1)] {
+            let mut rx = Receiver::new(0.into(), 0.into(), Duration::ZERO, window, scale);
+            let (mut received, mut offered) = (0, 0);
+            while received < window {
+                offered = offered.max(received + ((rx.hdr_window_size() as u32) << scale));
+                let accepted = received + rx.receive_window_size();
+                ensure!(accepted >= offered, "{accepted} bytes accepted, {offered} offered");
+                let len = 1459.min(window - received);
+                rx.receive_data(received.into(), DemiBuffer::from_slice(&vec![0; len as usize])?);
+                received += len;
+            }
+        }
         Ok(())
     }
 }

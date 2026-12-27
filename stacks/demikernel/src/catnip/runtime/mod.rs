@@ -78,6 +78,14 @@ impl SharedDPDKRuntime {
             DEFAULT_MAX_BODY_SIZE
         };
 
+        #[cfg(feature = "fixed")]
+        let mem_pool = MemoryPool::new(
+            CString::new("body_pool").unwrap(),
+            max_body_size,
+            Self::body_pool_size(config)?,
+            DEFAULT_CACHE_SIZE,
+        )?;
+        #[cfg(not(feature = "fixed"))]
         let mem_pool = Self::initialize_mempool(max_body_size)?;
 
         let tcp_offload = config.tcp_checksum_offload().is_ok_and(|x| x);
@@ -124,6 +132,13 @@ impl SharedDPDKRuntime {
         Ok(port as u16)
     }
 
+    #[cfg(feature = "fixed")]
+    fn body_pool_size(config: &Config) -> Result<usize, Fail> {
+        let size = config.tcp_buffer_size("body_pool_size")?;
+        Ok(size.unwrap_or(DEFAULT_BODY_POOL_SIZE))
+    }
+
+    #[cfg(not(feature = "fixed"))]
     fn initialize_mempool(max_body_size: usize) -> Result<MemoryPool, Fail> {
         MemoryPool::new(
             CString::new("body_pool").unwrap(),
@@ -380,5 +395,25 @@ impl DemiMemoryAllocator for SharedDPDKRuntime {
     fn allocate_demi_buffer(&self, size: usize) -> Result<DemiBuffer, Fail> {
         debug_assert!(size < self.max_body_size);
         self.dpdk_allocate_mbuf(size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yaml_rust::YamlLoader;
+
+    #[test]
+    fn tcp_fault_body_pool_size() -> anyhow::Result<()> {
+        for (setting, expected) in [("mtu: 1500", DEFAULT_BODY_POOL_SIZE), ("body_pool_size: 16383", 16_383)] {
+            let text = format!("inetstack_config:\n  {setting}");
+            let config = Config(YamlLoader::load_from_str(&text)?.remove(0));
+            #[cfg(feature = "fixed")]
+            let size = SharedDPDKRuntime::body_pool_size(&config)?;
+            #[cfg(not(feature = "fixed"))]
+            let (size, _) = (DEFAULT_BODY_POOL_SIZE, config);
+            anyhow::ensure!(size == expected, "{size} packet buffers with {setting}, not {expected}");
+        }
+        Ok(())
     }
 }
