@@ -633,7 +633,7 @@
         # machines.<cpu>.<build type>, every DPDK built for that CPU.
         machines = builtins.listToAttrs (map
           (cpu: { name = cpu; value = builtins.mapAttrs (_: tree (stacksFor cpu false)) libs.buildType.switch; })
-          [ "skylake-avx512" ]);
+          [ "skylake-avx512" "broadwell" ]);
         release = trees.release;
 
       in
