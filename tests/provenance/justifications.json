@@ -1457,111 +1457,55 @@
   }
  },
  "demikernel": {
-  "patch: a read announces the window it reopens": {
+  "RX and TX ring descriptors": {
    "modes": [
     "native",
     "render"
    ],
-   "text": "9faf92b4: RFC 9293 3.8.6.2.2: the receiver moves the window's edge once it gains an MSS or half of the buffer over the window it advertised. A burst's last ACK leaves the peer less than two segments, it sends one and holds the next back, and a lone segment is acknowledged only after 5 ms, although the application has read everything: SPDK's writes on xl170 nodes had a p50 of 5.2 to 5.3 ms at a quarter and at half of the peak. A peer with less than one MSS left of the window it was last told now hears of it once half of the buffer is open (tcp/tests/window.rs). aa5a72fd compared with the window before the read and stayed silent here.",
+   "text": "1,024 packets each way at the port's MTU, the same on every stack (user decision).",
    "cites": [
     {
-     "file": "stacks/demikernel/src/rust/inetstack/protocols/tcp/established/ctrlblk.rs",
-     "regex": "^        if advertised_edge >= receive_next \\+ SeqNumber::from\\(self\\.window_update_threshold\\) \\{$"
+     "file": "stacks/demikernel/src/catnip/runtime/mod.rs",
+     "regex": "^        let \\(rx_ring_size, tx_ring_size\\) = \\(1024, 1024\\);$"
     }
    ]
   },
-  "RX ring descriptors": {
+  "receive hash modes asked of the port": {
    "modes": [
     "native",
     "render"
    ],
-   "text": "Set for equal resources: every stack gets rings of 1,024 frames each way for one application core. The TX ring keeps its 2,048 descriptors, which hold 1,024 full-size frames: a header and a body each.",
+   "text": "The authors ask for the IP modes together with all that the port has. A port without one of the IP modes refuses that and doesn't start. Only what it has is asked for; the one queue takes everything either way.",
    "cites": [
     {
-     "file": "stacks/demikernel/src/rust/catnip/runtime/mod.rs",
-     "regex": "^const TX_RING_SIZE: u16 = 2048;$"
+     "file": "stacks/demikernel/src/catnip/runtime/mod.rs",
+     "regex": "^        port_conf\\.rx_adv_conf\\.rss_conf\\.rss_hf = rss_hf;$"
     }
    ]
   },
-  "patch: a full TX ring is retried": {
+  "receive window (receive_window_size, window_scale; small applications)": {
    "modes": [
     "native",
     "render"
    ],
-   "text": "Set for equal resources: with 32 MiB for sending, a window that opens releases more frames at once than the ring holds, and the assert ended the server. A refused packet waits behind the ring and is offered again before each later one and on every poll; nothing blocks, and each frame is freed once.",
-   "cites": [
-    {
-     "file": "stacks/demikernel/src/rust/catnip/runtime/network.rs",
-     "regex": "^pub struct TxBacklog<P, F> \\{$"
-    }
-   ]
-  },
-  "receive window (receive_window_size, window_scale)": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "Set for equal resources: each of SPDK's 16 connections may hold 32 MiB in each direction. The launcher names it in catnip.yaml, so that the other applications keep the window they had.",
+   "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27). The field holds at most 65,535, so 64 KiB takes a scale of 1.",
    "cites": [
     {
      "file": "launch/stacks/native.py",
-     "regex": "^def catnip_sizes\\(connections, buffers, mtu\\):$"
+     "regex": "^    return dict\\(receive_window_size="
     }
    ]
   },
-  "send limit (send_buffer_size)": {
+  "send limit (send_buffer_size; small applications)": {
    "modes": [
     "native",
     "render"
    ],
-   "text": "Set for equal resources: the 32 MiB that an application can hand over, sent or not, count alike on every stack. The number of unsent segments still holds where no size is named.",
+   "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27). It counts unsent and unacknowledged bytes together.",
    "cites": [
     {
-     "file": "stacks/demikernel/src/rust/inetstack/protocols/tcp/established/sender.rs",
-     "regex": "^        if let Some\\(send_buffer_size\\) = self\\.send_buffer_size \\{$"
-    }
-   ]
-  },
-  "packet buffers for named sizes (body_pool_size)": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "Set for equal resources: the pool holds all 16 connections full in both directions at once, since an empty one ends the server. A received segment takes one buffer until it is read. A sent one takes three until it is acknowledged: the application's, the stack's clone and, while the TX ring is full, its waiting packet's.",
-   "cites": [
-    {
-     "file": "stacks/demikernel/src/rust/runtime/memory/demibuffer.rs",
-     "regex": "^                    panic!\\(\"failed to clone mbuf\"\\);$"
-    }
-   ]
-  },
-  "out-of-order data kept": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "Set for equal resources: catnip has no SACK, so behind one lost segment all but 16 of what the peer sent into 32 MiB would have to be sent again. It hangs on the window's scale, which only SPDK has. The search from the back also mends two faults with overlapping segments, for every window.",
-   "cites": [
-    {
-     "file": "stacks/demikernel/src/rust/inetstack/protocols/tcp/established/ctrlblk.rs",
-     "regex": "^            max_out_of_order: if receiver_window_scale == 0 \\{$"
-    }
-   ]
-  },
-  "patch: the handshake's windows follow RFC 7323": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "RFC 7323 2.2 and 2.3. With a scale of its own catnip gave a connection that it opened a receive buffer of 0 bytes, and it took a peer's window modulo 65536 until the next segment.",
-   "cites": [
-    {
-     "file": "stacks/demikernel/src/rust/inetstack/protocols/tcp/active_open.rs",
-     "regex": "^        let tx_window_size: u32 = header\\.window_size as u32;$"
-    },
-    {
-     "file": "stacks/demikernel/src/rust/inetstack/protocols/tcp/passive_open.rs",
-     "regex": "^            let remote_window_size: u32 = \\(header\\.window_size as u32\\) << remote_window_scale;$"
+     "file": "stacks/demikernel/src/inetstack/protocols/layer4/tcp/established/sender.rs",
+     "regex": "^        if let Some\\(limit\\) = cb\\.tcp_config\\.get_send_buffer_size\\(\\) \\{$"
     }
    ]
   }

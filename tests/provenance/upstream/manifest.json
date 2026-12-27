@@ -141,6 +141,24 @@
   "sha256": "8e2e30b62bd0d8fd6aaff2890d4769f92db47c53606d541dc7fedfd68167775e",
   "upstream_sha256": "8e2e30b62bd0d8fd6aaff2890d4769f92db47c53606d541dc7fedfd68167775e"
  },
+ "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/scripts/config-templates/baremetal-config-template.yaml": {
+  "sha256": "4b3ee45e06d4e7827eb2f31878840e7cc76fbac52e4fac4139132210b483f814"
+ },
+ "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/src/catnip/runtime/consts.rs": {
+  "sha256": "5cc7df797641a927c0b4c643e156869da5090638ec2967595ad8290f15a74092"
+ },
+ "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/src/catnip/runtime/mod.rs": {
+  "sha256": "40efc3f2d18f1680e00b852a27531c599b7a4d147b324fff2785ea27001b8e97"
+ },
+ "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/src/inetstack/config/tcp.rs": {
+  "sha256": "aa52ae4c8d16e4496ca0472246ec802d9eace8361166a7213009ffcd7cf309fd"
+ },
+ "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/src/inetstack/consts.rs": {
+  "sha256": "3817f865f540fa70c0af685d7aeaa8dc13b4f6d970362dd82db22fc6e1f92661"
+ },
+ "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/src/inetstack/protocols/layer4/tcp/established/sender.rs": {
+  "sha256": "61a02c4bdb55f37218fde2438632066a1041ae8cd6592fc5104c52725c34114b"
+ },
  "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini": {
   "sha256": "ef12c6c89436c8ceed07454ceb005407f1f9ed092fb76c229890d706888bfcde",
   "upstream_sha256": "ef12c6c89436c8ceed07454ceb005407f1f9ed092fb76c229890d706888bfcde"

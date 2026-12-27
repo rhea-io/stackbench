@@ -1,141 +1,216 @@
 {
  "stack": "demikernel",
+ "pins": [
+  {
+   "upstream": "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f",
+   "file": "stacks/demikernel/upstream.json",
+   "regex": "\"url\": \"https://github\\.com/microsoft/demikernel\",\\n\\s+\"rev\": \"([0-9a-f]{40})\"",
+   "value": "4974d516f5a08bdd0652cd608f1f047adb17402f"
+  }
+ ],
  "vendored": [
   "stacks/demikernel/"
  ],
  "rows": [
   {
-   "setting": "patch: a read announces the window it reopens",
+   "setting": "MTU (mtu)",
    "category": "S",
    "our": {
-    "manual": "patched (aa5a72fd, 9faf92b4)"
+    "file": "launch/stacks/__init__.py",
+    "regex": "^MTU = (\\d+)$"
    },
    "stock": {
-    "manual": "unpatched"
+    "excerpt": "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/scripts/config-templates/baremetal-config-template.yaml",
+    "regex": "^  mtu: (\\d+)$"
    },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "later commits against the import",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream demikernel/demikernel eff97baf (1.5 prerelease): ControlBlock::poll_recv() only takes the data; the peer hears of the space with the next segment sent for another reason, at the latest the ACK delayed by 5 ms if one is due, else in answer to its window probe"
+   "observation": "no runtime observation"
   },
   {
-   "setting": "RX ring descriptors",
-   "category": "H",
-   "our": {
-    "file": "stacks/demikernel/src/rust/catnip/runtime/mod.rs",
-    "regex": "^const RX_RING_SIZE: u16 = (\\d+);$"
-   },
-   "stock": {
-    "manual": "2048"
-   },
-   "differs": true,
-   "differs_note": "later commits against the import",
-   "observation": {
-    "key": "server log 'catnip: RX ring %u descriptors, TX ring %u descriptors, body pool %u buffers, receive window %u bytes (%u << %u), send limit %s'",
-    "checked": "unchecked"
-   },
-   "upstream_note": "upstream demikernel/demikernel eff97baf (1.5 prerelease): 2048"
-  },
-  {
-   "setting": "patch: a full TX ring is retried",
-   "category": "arguable",
-   "category_note": "overload behaviour; no effect while the ring has room",
-   "our": {
-    "manual": "patched: the packet waits and is offered again, in order"
-   },
-   "stock": {
-    "manual": "the process ends by an assert"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "later commits against the import",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream demikernel/demikernel eff97baf (1.5 prerelease): DPDKRuntime::transmit() asserts that rte_eth_tx_burst() took the packet"
-  },
-  {
-   "setting": "receive window (receive_window_size, window_scale)",
+   "setting": "advertised MSS",
    "category": "S",
    "our": {
-    "manual": "SPDK under the launcher: 32768 << 10 = 32 MiB; every other server 65535 << 0"
+    "file": "stacks/demikernel/src/inetstack/consts.rs",
+    "regex": "^pub const DEFAULT_MSS: usize = (\\d+);$"
    },
    "stock": {
-    "manual": "65535 << 0"
+    "excerpt": "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/src/inetstack/consts.rs",
+    "regex": "^pub const DEFAULT_MSS: usize = (\\d+);$"
    },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "later commits against the import",
-   "observation": {
-    "key": "server log 'catnip: RX ring %u descriptors, TX ring %u descriptors, body pool %u buffers, receive window %u bytes (%u << %u), send limit %s'",
-    "checked": "unchecked"
-   },
-   "upstream_note": "upstream demikernel/demikernel eff97baf (1.5 prerelease): 65535 << 0, no setting"
+   "observation": "no runtime observation"
   },
   {
-   "setting": "send limit (send_buffer_size)",
+   "setting": "TCP checksum offload (tcp_checksum_offload)",
    "category": "S",
-   "our": {
-    "manual": "SPDK under the launcher: 33554432 bytes unsent and unacknowledged; every other server 1025 unsent segments"
-   },
-   "stock": {
-    "manual": "1025 unsent segments"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "later commits against the import",
-   "observation": {
-    "key": "server log 'catnip: RX ring %u descriptors, TX ring %u descriptors, body pool %u buffers, receive window %u bytes (%u << %u), send limit %s'",
-    "checked": "unchecked"
-   },
-   "upstream_note": "upstream demikernel/demikernel eff97baf (1.5 prerelease): 1025 unsent segments, whatever their size; unacknowledged data is limited by the peer's window alone"
-  },
-  {
-   "setting": "packet buffers for named sizes (body_pool_size)",
-   "category": "H",
    "our": {
     "file": "launch/stacks/native.py",
-    "regex": "^CATNIP_POOL, CATNIP_PER_SEGMENT = (\\d+), (\\d+)$"
+    "regex": "tcp_checksum_offload=\"(\\w+)\""
    },
    "stock": {
-    "manual": "no setting"
+    "excerpt": "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/scripts/config-templates/baremetal-config-template.yaml",
+    "regex": "^  tcp_checksum_offload: (\\w+)$"
    },
-   "differs": true,
-   "differs_note": "SPDK under the launcher: 1503679 for 16 connections at MTU 1500, 272447 at 9000; every other server the pool's own number",
-   "observation": {
-    "key": "server log 'catnip: RX ring %u descriptors, TX ring %u descriptors, body pool %u buffers, receive window %u bytes (%u << %u), send limit %s'",
-    "checked": "unchecked"
-   },
-   "upstream_note": "upstream demikernel/demikernel eff97baf (1.5 prerelease): 8191, no setting"
+   "observation": "no runtime observation"
   },
   {
-   "setting": "out-of-order data kept",
+   "setting": "UDP checksum offload (udp_checksum_offload)",
    "category": "S",
    "our": {
-    "manual": "with a window scale all that the window lets in; without one 16 segments"
+    "file": "launch/stacks/native.py",
+    "regex": "udp_checksum_offload=\"(\\w+)\""
    },
    "stock": {
-    "manual": "16 segments"
+    "excerpt": "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/scripts/config-templates/baremetal-config-template.yaml",
+    "regex": "^  udp_checksum_offload: (\\w+)$"
    },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "later commits against the import",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream demikernel/demikernel eff97baf (1.5 prerelease): 16 segments (MAX_OUT_OF_ORDER)"
+   "observation": "no runtime observation"
   },
   {
-   "setting": "patch: the handshake's windows follow RFC 7323",
-   "category": "S",
+   "setting": "ARP request retries",
+   "category": "arguable",
+   "category_note": "resolving the peer once; no effect afterwards",
    "our": {
-    "manual": "patched: 32-bit shifts; the window of a SYN is not scaled; a scale is offered only in answer to one and counts as 14 at most"
+    "file": "launch/stacks/native.py",
+    "regex": "arp_request_retries=(\\d+)"
    },
    "stock": {
-    "manual": "unpatched"
+    "excerpt": "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/scripts/config-templates/baremetal-config-template.yaml",
+    "regex": "^  arp_request_retries: (\\d+)$"
    },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "later commits against the import",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "ARP request timeout in seconds",
+   "category": "arguable",
+   "category_note": "resolving the peer once; no effect afterwards",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "arp_request_timeout=(\\d+)"
+   },
+   "stock": {
+    "excerpt": "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/scripts/config-templates/baremetal-config-template.yaml",
+    "regex": "^  arp_request_timeout: (\\d+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "ARP cache lifetime in seconds",
+   "category": "arguable",
+   "category_note": "one request each time an entry has expired",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "arp_cache_ttl=(\\d+)"
+   },
+   "stock": {
+    "excerpt": "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/scripts/config-templates/baremetal-config-template.yaml",
+    "regex": "^  arp_cache_ttl: (\\d+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "EAL process type",
+   "category": "arguable",
+   "category_note": "one process owns the port; no wire effect",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "^ +f\\'\"--proc-type=(\\w+)\", \"--file-prefix"
+   },
+   "stock": {
+    "excerpt": "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/scripts/config-templates/baremetal-config-template.yaml",
+    "regex": "\"--proc-type=(\\w+)\""
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "RX and TX ring descriptors",
+   "category": "H",
+   "our": {
+    "file": "stacks/demikernel/src/catnip/runtime/mod.rs",
+    "regex": "^        let \\(rx_ring_size, tx_ring_size\\) = \\((\\d+), (\\d+)\\);$"
+   },
+   "stock": {
+    "excerpt": "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/src/catnip/runtime/mod.rs",
+    "regex": "^        let \\(rx_ring_size, tx_ring_size\\) = \\((\\d+), (\\d+)\\);$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "packet buffers (DEFAULT_BODY_POOL_SIZE)",
+   "category": "H",
+   "our": {
+    "file": "stacks/demikernel/src/catnip/runtime/consts.rs",
+    "regex": "^pub const DEFAULT_BODY_POOL_SIZE: usize = (.+);$"
+   },
+   "stock": {
+    "excerpt": "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/src/catnip/runtime/consts.rs",
+    "regex": "^pub const DEFAULT_BODY_POOL_SIZE: usize = (.+);$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "receive hash modes asked of the port",
+   "category": "H",
+   "our": {
+    "file": "stacks/demikernel/src/catnip/runtime/mod.rs",
+    "regex": "^        let rss_hf = (unsafe \\{ rte_eth_rss_ip\\(\\) as u64 \\} . dev_info\\.flow_type_rss_offloads);$"
+   },
+   "stock": {
+    "excerpt": "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/src/catnip/runtime/mod.rs",
+    "regex": "^        port_conf\\.rx_adv_conf\\.rss_conf\\.rss_hf = (unsafe \\{ rte_eth_rss_ip\\(\\) as u64 \\} . dev_info\\.flow_type_rss_offloads);$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "receive window (receive_window_size, window_scale; small applications)",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "^    if buffers != (64 << 10):$",
+    "map": {
+     "64 << 10": "65536"
+    }
+   },
+   "stock": {
+    "excerpt": "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/src/inetstack/config/tcp.rs",
+    "regex": "^            receive_window_size: (0xffff),$",
+    "map": {
+     "0xffff": "65535"
+    }
+   },
    "observation": "no runtime observation",
-   "upstream_note": "upstream demikernel/demikernel eff97baf (1.5 prerelease): shifts both windows as 16-bit numbers, so that 32768 << 10 is 0; scales the window of the peer's SYN; a scale above 14 ends the process"
+   "upstream_note": "no setting for the window or its scale, which is 0; SPDK keeps the authors' 65,535"
+  },
+  {
+   "setting": "send limit (send_buffer_size; small applications)",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "^    if buffers != (64 << 10):$",
+    "map": {
+     "64 << 10": "65536 bytes"
+    }
+   },
+   "stock": {
+    "excerpt": "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/src/inetstack/protocols/layer4/tcp/established/sender.rs",
+    "regex": "^const UNSENT_QUEUE_CUTOFF: usize = (1024);$",
+    "map": {
+     "1024": "1024 unsent segments"
+    }
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "no limit in bytes; SPDK keeps the authors' limit"
+  },
+  {
+   "setting": "delayed ACK (TCP_ACK_DELAY_TIMEOUT)",
+   "category": "S",
+   "our": {
+    "file": "stacks/demikernel/src/inetstack/consts.rs",
+    "regex": "^pub const TCP_ACK_DELAY_TIMEOUT: Duration = Duration::(from_millis\\(\\d+\\));$"
+   },
+   "stock": {
+    "excerpt": "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/src/inetstack/consts.rs",
+    "regex": "^pub const TCP_ACK_DELAY_TIMEOUT: Duration = Duration::(from_millis\\(\\d+\\));$"
+   },
+   "observation": "no runtime observation"
   }
  ]
 }
