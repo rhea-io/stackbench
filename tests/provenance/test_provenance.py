@@ -95,7 +95,7 @@ class GateTest(unittest.TestCase):
 
     def test_a_pin_that_moves_fails(self):
         self.spec("ntcp", lambda s: s["pins"][0].update(value="0" * 40))
-        self.assertFails(self.copy.failures(), "ntcp pin", "pins b7266f55")
+        self.assertFails(self.copy.failures(), "ntcp pin", "pins 6c675931")
 
     def test_a_justification_for_no_setting_fails(self):
         self.copy.json(PROVENANCE / "justifications.json",
