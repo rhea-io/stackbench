@@ -43,7 +43,7 @@
     "native",
     "render"
    ],
-   "text": "SPDK requests 32 MiB per connection in each direction. An accepted socket starts at the protocol default rather than inheriting its listener's SO_SNDBUF, so the launcher sets GVISOR_SEND_BUFFER to start it at 32 MiB instead of 1 MiB.",
+   "text": "32 MiB per connection in each direction are for SPDK alone (user, 2026-12-27). An accepted socket starts at the protocol default rather than inheriting its listener's SO_SNDBUF, so the launcher sets GVISOR_SEND_BUFFER to start it at 32 MiB instead of 1 MiB.",
    "cites": [
     {
      "file": "launch/stacks/native.py",
@@ -143,7 +143,7 @@
     "native",
     "render"
    ],
-   "text": "When GVISOR_SEND_BUFFER selects a fixed send buffer, the bridge also raises the receive maximum to 64 MiB. SPDK requests 32 MiB with SO_RCVBUF. The bridge doubles that request, and Netstack can advertise half the buffer as its window.",
+   "text": "When GVISOR_SEND_BUFFER selects a fixed send buffer, the bridge also raises the receive maximum to 64 MiB. SPDK requests 32 MiB with SO_RCVBUF, a size for SPDK alone (user, 2026-12-27). The bridge doubles that request, and Netstack can advertise half the buffer as its window.",
    "cites": [
     {
      "file": "stacks/gvisor/bridge/core.go",
@@ -168,7 +168,7 @@
     "native",
     "render"
    ],
-   "text": "SPDK budgets 32 MiB of payload per connection for sends. Setting the maximum to the same value as the initial size keeps auto-tuning and SO_SNDBUF from exceeding that budget.",
+   "text": "SPDK budgets 32 MiB of payload per connection for sends, a size for SPDK alone (user, 2026-12-27). Setting the maximum to the same value as the initial size keeps auto-tuning and SO_SNDBUF from exceeding that budget.",
    "cites": [
     {
      "file": "launch/stacks/native.py",
@@ -801,7 +801,7 @@
     "native",
     "render"
    ],
-   "text": "Set for equal resources: SPDK requests 32 MiB per connection via IIP_SOCKET_BUFFERS. iip takes no more than its 1 MiB default, so a connection keeps the authors' 1 MiB window and 7-slot send queue.",
+   "text": "Set for equal resources: SPDK requests 32 MiB per connection via IIP_SOCKET_BUFFERS, a size for SPDK alone (user, 2026-12-27). iip takes no more than its 1 MiB default, so a connection keeps the authors' 1 MiB window and 7-slot send queue.",
    "cites": [
     {
      "file": "launch/stacks/native.py",
@@ -1372,7 +1372,7 @@
     "native",
     "render"
    ],
-   "text": "SPDK requests 32 MiB per direction on every stack for consistent resource sizing, passed into VCL's rx-fifo-size and tx-fifo-size.",
+   "text": "32 MiB per direction are for SPDK alone (user, 2026-12-27). SPDK requests them on every stack for consistent resource sizing, passed into VCL's rx-fifo-size and tx-fifo-size.",
    "cites": [
     {
      "file": "launch/app_spdk.py",
@@ -1389,7 +1389,7 @@
     "native",
     "render"
    ],
-   "text": "SPDK requests 32 MiB per direction on every stack for consistent resource sizing, passed into VCL's rx-fifo-size and tx-fifo-size.",
+   "text": "32 MiB per direction are for SPDK alone (user, 2026-12-27). SPDK requests them on every stack for consistent resource sizing, passed into VCL's rx-fifo-size and tx-fifo-size.",
    "cites": [
     {
      "file": "launch/app_spdk.py",
@@ -1788,7 +1788,7 @@
     "native",
     "render"
    ],
-   "text": "FreeBSD reserves part of the socket budget for mbuf overhead. The launcher doubles the limit so SPDK can request 32 MiB per direction.",
+   "text": "FreeBSD reserves part of the socket budget for mbuf overhead. The launcher doubles the limit so SPDK can request 32 MiB per direction, a size for SPDK alone (user, 2026-12-27).",
    "cites": [
     {
      "file": "launch/app_spdk.py",
@@ -1809,7 +1809,7 @@
     "native",
     "render"
    ],
-   "text": "The campaign gives SPDK 32 MiB per connection in each direction on every stack. The launcher raises the TCP limit only when the server specifies a buffer size.",
+   "text": "The campaign gives SPDK, and SPDK alone, 32 MiB per connection in each direction on every stack (user, 2026-12-27). The launcher raises the TCP limit only when the server specifies a buffer size.",
    "cites": [
     {
      "file": "launch/app_spdk.py",
@@ -1826,7 +1826,7 @@
     "native",
     "render"
    ],
-   "text": "The campaign gives SPDK 32 MiB per connection in each direction on every stack. The launcher raises the TCP limit only when the server specifies a buffer size.",
+   "text": "The campaign gives SPDK, and SPDK alone, 32 MiB per connection in each direction on every stack (user, 2026-12-27). The launcher raises the TCP limit only when the server specifies a buffer size.",
    "cites": [
     {
      "file": "launch/app_spdk.py",
