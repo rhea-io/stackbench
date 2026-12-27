@@ -27,17 +27,22 @@
 
 #pragma once
 
-#include <ix/pci.h>
+#include <ix/types.h>
 #include <net/ethernet.h>
 
-
-#define CFG_MAX_PORTS    16
-#define CFG_MAX_CPU     128
-#define CFG_MAX_ETHDEV   16
-
+#define CFG_MAX_PORTS			16
+#define CFG_MAX_CPU			128
+#define CFG_MAX_ETHDEV			16
+#define CFG_DEFAULT_MTU			1500
+#define CFG_DEFAULT_RX_DESCRIPTOR	1024
+#define CFG_DEFAULT_TX_DESCRIPTOR	1024
 
 struct cfg_ip_addr {
 	uint32_t addr;
+};
+struct cfg_arp_entry {
+	struct cfg_ip_addr addr;
+	struct eth_addr mac;
 };
 
 struct cfg_parameters {
@@ -49,21 +54,25 @@ struct cfg_parameters {
 	struct eth_addr mac;
 
 	int num_cpus;
-	unsigned int cpu[CFG_MAX_CPU];
+	int cpu[CFG_MAX_CPU];
 
 	int num_ethdev;
-	struct pci_addr ethdev[CFG_MAX_ETHDEV];
+	char ethdev[CFG_MAX_ETHDEV][128];
 
 	int num_ports;
 	uint16_t ports[CFG_MAX_PORTS];
 
 	char loader_path[256];
+
+	int mtu;
+	int rx_descriptor;
+	int tx_descriptor;
+
+	struct cfg_arp_entry arp_config_table[16];
+	int static_arp_entries;
 };
 
 extern struct cfg_parameters CFG;
-
-
-
+extern int eth_dev_count;
 
 extern int cfg_init(int argc, char *argv[], int *args_parsed);
-

@@ -28,24 +28,23 @@
 #pragma once
 
 #include <ix/stddef.h>
-#include <ix/list.h>
 #include <ix/lock.h>
 #include <ix/cpu.h>
 #include <assert.h>
 #include <ix/timer.h>
 #include <ix/bitmap.h>
+#undef LIST_HEAD
+#include <ix/list.h>
 
 #define ETH_MAX_NUM_FG	512
-
-#define NETHDEV	16
+#define NETHDEV		RTE_MAX_ETHPORTS
 #define ETH_MAX_TOTAL_FG (ETH_MAX_NUM_FG * NETHDEV)
 #define TCP_ACTIVE_PCBS_MAX_BUCKETS (512)    // per flow group
 
-//FIXME - should be a function of max_cpu * NETDEV
 #define NQUEUE 64
+#define INVALID_FG_ID 0xFFFF
 
 struct eth_rx_queue;
-
 
 struct tcp_hash_entry {
 	struct hlist_head pcbs;
@@ -55,19 +54,20 @@ struct tcp_hash_entry {
 struct eth_fg {
 	uint16_t        fg_id;          /* self */
 	bool		in_transition;	/* is the fg being migrated? */
-	unsigned int	cur_cpu;	/* the current CPU */
-	unsigned int	target_cpu;	/* the migration target CPU */
-	unsigned int	prev_cpu;
+	int		cur_cpu;	/* the current CPU */
+	int		target_cpu;	/* the migration target CPU */
+	int		prev_cpu;
 	unsigned int	idx;		/* the flow index */
 	unsigned int	dev_idx;
 
 	spinlock_t	lock;		/* protects fg data during migration */
 
 	void 		*perfg;		/* per-flowgroup variables */
+	struct rte_flow	*fdir_id;
 
 	void (*steer)(struct eth_rx_queue *target);
 
-	struct		ix_rte_eth_dev *eth;
+	int		eth;
 
 	// LWIP/TCP globals (per flow)
 	struct timer          tcpip_timer;
@@ -77,11 +77,13 @@ struct eth_fg {
 
 	uint32_t              iss;
 	uint32_t              tcp_ticks;
-	struct hlist_head     active_buckets; // tcp_hash_entry list
-	struct hlist_head     tw_pcbs;        // tcp_pcb
-	struct hlist_head     bound_pcbs;     // tcp_pcb
+
+	struct hlist_head     active_buckets;
 	struct tcp_hash_entry active_tbl[TCP_ACTIVE_PCBS_MAX_BUCKETS];
 
+	struct hlist_head     tw_pcbs;
+	struct hlist_head     bound_pcbs;
+	struct hlist_head     listen_pcbs;
 };
 
 struct eth_fg_listener {
@@ -93,48 +95,28 @@ struct eth_fg_listener {
 extern void eth_fg_register_listener(struct eth_fg_listener *l);
 extern void eth_fg_unregister_listener(struct eth_fg_listener *l);
 
-/*
- * READ THIS IF YOU ARE HACKING LWIP:
- *
- * The litteral "cur_fg" is implicitly used in MANY macros defines in tcp.h and tcp_impl.h
- * cur_fg should NEVER be used other than to carry the current flow group
- */
-
-
-//DECLARE_PERCPU(struct eth_fg *,the_cur_fg); // ugly - avoid using
-
-
-/**
- * eth_fg_set_current - sets the current flowgroup
- * @fg: the flow group
- *
- * Per-flowgroup memory references are made relative to the
- * current flowgroup.
- */
 static inline void eth_fg_set_current(struct eth_fg *fg)
 {
 	assert(fg->cur_cpu == percpu_get(cpu_id));
-//	percpu_get(the_cur_fg) = fg;
 }
 
 static inline void unset_current_fg(void)
 {
-//	percpu_get(the_cur_fg) = NULL;
 }
-
 
 extern void eth_fg_init(struct eth_fg *fg, unsigned int idx);
 extern int eth_fg_init_cpu(struct eth_fg *fg);
 extern void eth_fg_free(struct eth_fg *fg);
 extern void eth_fg_assign_to_cpu(bitmap_ptr fg_bitmap, int cpu);
 
-extern int nr_flow_groups;
+extern struct eth_fg *dev_fgs[RTE_MAX_ETHPORTS];
+extern int nr_flow_groups[RTE_MAX_ETHPORTS];
 
 extern struct eth_fg *fgs[ETH_MAX_TOTAL_FG + NCPU];
 
 static inline int outbound_fg_idx(void)
 {
-	return ETH_MAX_TOTAL_FG + percpu_get(cpu_id);
+	return ETH_MAX_TOTAL_FG + percpu_get(cpu_nr);
 }
 
 static inline int outbound_fg_idx_remote(int cpu)
@@ -160,28 +142,8 @@ static inline struct eth_fg *get_ethfg_from_id(int fg_id)
 		return fgs[fg_id];
 }
 
-/**
- * for_each_active_fg -- iterates over all fg owned by this cpu
- * @fgid: integer to store the fg
- *                                                                                                                                                                           */
-
-static inline unsigned int __fg_next_active(unsigned int fgid)
-{
-	while (fgid < nr_flow_groups) {
-		fgid++;
-
-		if (fgs[fgid]->cur_cpu == percpu_get(cpu_id))
-			return fgid;
-	}
-
-	return fgid;
-}
-
-#define for_each_active_fg(fgid) \
-	for ((fgid) = -1; (fgid) = __fgid_next_active(fgid); (fgid) < nr_flow_groups)
-
 DECLARE_PERCPU(unsigned int, cpu_numa_node);
 
-struct mbuf;
+struct rte_mbuf;
 
-int eth_recv_handle_fg_transition(struct eth_rx_queue *rx_queue, struct mbuf *pkt);
+int eth_recv_handle_fg_transition(struct eth_rx_queue *rx_queue, struct rte_mbuf *pkt);

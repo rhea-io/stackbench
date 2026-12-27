@@ -25,11 +25,15 @@
  * ethqueue.c - ethernet queue support
  */
 
+#include <rte_ethdev.h>
+#include <rte_ip.h>
+#include <ix/cfg.h>
+#include <ix/dpdk.h>
 #include <ix/stddef.h>
 #include <ix/kstats.h>
-#include <ix/ethdev.h>
 #include <ix/log.h>
 #include <ix/control_plane.h>
+#include <ix/ethqueue.h>
 
 /* Accumulate metrics period (in us) */
 #define METRICS_PERIOD_US 10000
@@ -45,6 +49,9 @@
 DEFINE_PERCPU(int, eth_num_queues);
 DEFINE_PERCPU(struct eth_rx_queue *, eth_rxqs[NETHDEV]);
 DEFINE_PERCPU(struct eth_tx_queue *, eth_txqs[NETHDEV]);
+
+int tx_queue_num[RTE_MAX_ETHPORTS];
+int rx_queue_num[RTE_MAX_ETHPORTS];
 
 struct metrics_accumulator {
 	long timestamp;
@@ -65,10 +72,10 @@ struct power_accumulator {
 
 static struct power_accumulator power_acc;
 
-/* FIXME: convert to per-flowgroup */
-//DEFINE_PERQUEUE(struct eth_tx_queue *, eth_txq);
-
 unsigned int eth_rx_max_batch = 64;
+
+/* Frames eth_rx_poll() dropped because eth_recv() refused them. */
+static DEFINE_PERCPU(unsigned long, eth_rx_refused);
 
 /**
  * eth_process_poll - polls HW for new packets
@@ -90,7 +97,7 @@ int eth_process_poll(void)
 
 static int eth_process_recv_queue(struct eth_rx_queue *rxq)
 {
-	struct mbuf *pos = rxq->head;
+	struct rte_mbuf *pos = rxq->head;
 #ifdef ENABLE_KSTATS
 	kstats_accumulate tmp;
 #endif
@@ -99,7 +106,7 @@ static int eth_process_recv_queue(struct eth_rx_queue *rxq)
 		return -EAGAIN;
 
 	/* NOTE: pos could get freed after eth_input(), so check next here */
-	rxq->head = pos->next;
+	rxq->head = *MBUF_NEXT(pos);
 	rxq->len--;
 
 	KSTATS_PUSH(eth_input, &tmp);
@@ -116,7 +123,8 @@ static int eth_process_recv_queue(struct eth_rx_queue *rxq)
  */
 int eth_process_recv(void)
 {
-	int i, count = 0;
+	int i;
+	unsigned count = 0;
 	bool empty;
 	unsigned long min_timestamp = -1;
 	unsigned long timestamp;
@@ -127,20 +135,13 @@ int eth_process_recv(void)
 	unsigned int energy;
 	int energy_diff;
 
-	/*
-	 * We round robin through each queue one packet at
-	 * a time for fairness, and stop when all queues are
-	 * empty or the batch limit is hit. We're okay with
-	 * going a little over the batch limit if it means
-	 * we're not favoring one queue over another.
-	 */
 	do {
 		empty = true;
 		for (i = 0; i < percpu_get(eth_num_queues); i++) {
 			struct eth_rx_queue *rxq = percpu_get(eth_rxqs[i]);
-			struct mbuf *pos = rxq->head;
+			struct rte_mbuf *pos = rxq->head;
 			if (pos)
-				min_timestamp = min(min_timestamp, pos->timestamp);
+				min_timestamp = min(min_timestamp, *MBUF_TIMESTAMP(pos));
 			if (!eth_process_recv_queue(rxq)) {
 				count++;
 				empty = false;
@@ -160,7 +161,7 @@ int eth_process_recv(void)
 	this_metrics_acc->queue_size += count + backlog;
 	this_metrics_acc->loop_duration += timestamp - this_metrics_acc->prv_timestamp;
 	this_metrics_acc->prv_timestamp = timestamp;
-	if (timestamp - this_metrics_acc->timestamp > (long) cycles_per_us * METRICS_PERIOD_US) {
+	if (timestamp - this_metrics_acc->timestamp > (unsigned long) cycles_per_us * METRICS_PERIOD_US) {
 		idle = (double) percpu_get(idle_cycles) / (timestamp - this_metrics_acc->timestamp);
 		EMA_UPDATE(cp_shmem->cpu_metrics[percpu_get(cpu_nr)].idle[0], idle, EMA_SMOOTH_FACTOR_0);
 		EMA_UPDATE(cp_shmem->cpu_metrics[percpu_get(cpu_nr)].idle[1], idle, EMA_SMOOTH_FACTOR_1);
@@ -190,13 +191,10 @@ int eth_process_recv(void)
 		this_metrics_acc->queue_size = 0;
 		this_metrics_acc->loop_duration = 0;
 	}
+
 	/* NOTE: assuming that the first CPU never idles */
-	if (percpu_get(cpu_nr) == 0 && timestamp - power_acc.prv_timestamp > (long) cycles_per_us * POWER_PERIOD_US) {
-#if !defined (NO_DUNE)
-		energy = rdmsr(MSR_PKG_ENERGY_STATUS);
-#else
+	if (percpu_get(cpu_nr) == 0 && timestamp - power_acc.prv_timestamp > (long unsigned) cycles_per_us * POWER_PERIOD_US) {
 		energy = 0;
-#endif
 		if (power_acc.prv_timestamp) {
 			energy_diff = energy - power_acc.prv_energy;
 			if (energy_diff < 0)
@@ -230,26 +228,42 @@ void eth_process_send(void)
 	for (i = 0; i < percpu_get(eth_num_queues); i++) {
 		txq = percpu_get(eth_txqs[i]);
 
-		nr = eth_tx_xmit(txq, txq->len, txq->bufs);
-		if (unlikely(nr != txq->len))
-			panic("transmit buffer size mismatch\n");
+		nr = eth_tx_xmit(txq);
 
-		txq->len = 0;
+		txq->added -= nr;
 	}
 }
 
-/**
- * eth_process_reclaim - processs packets that have completed sending
- */
-void eth_process_reclaim(void)
+int eth_rx_poll(struct eth_rx_queue *rx)
 {
-	int i;
-	struct eth_tx_queue *txq;
+	int i, ret, total_recv = 0;
+	int ring_limit = CFG.rx_descriptor > 0 ? CFG.rx_descriptor : CFG_DEFAULT_RX_DESCRIPTOR;
+	struct rte_mbuf *batch[32];
 
-	for (i = 0; i < percpu_get(eth_num_queues); i++) {
-		txq = percpu_get(eth_txqs[i]);
-		txq->cap = eth_tx_reclaim(txq);
+	/* Drain up to a full RX ring per pass, as the authors' ixgbe driver did. */
+	while (total_recv < ring_limit) {
+		ret = rte_eth_rx_burst(rx->dev, rx->queue_idx, batch, 32);
+
+		if (ret == 0)
+			break;
+
+		total_recv += ret;
+
+		for (i = 0; i < ret; i++) {
+			/* Drop frames with bad checksums or when the software RX queue
+			 * is full, as IX's ixgbe driver did, so mbufs are not lost. */
+			if (unlikely(eth_recv(rx, batch[i]))) {
+				unsigned long n = ++percpu_get(eth_rx_refused);
+
+				if ((n & (n - 1)) == 0)
+					log_err("eth_rx_poll: RX queue %d refused frame (qlen %d, %lu dropped so far on this CPU)\n",
+						rx->queue_idx, rx->len, n);
+				rte_pktmbuf_free(batch[i]);
+			}
+		}
 	}
+
+	return total_recv;
 }
 
 bool eth_rx_idle_wait(uint64_t usecs)
@@ -262,11 +276,58 @@ bool eth_rx_idle_wait(uint64_t usecs)
 	do {
 		for (i = 0; i < percpu_get(eth_num_queues); i++) {
 			rxq = percpu_get(eth_rxqs[i]);
-			if(rxq->ready(rxq))
+			if (rte_eth_rx_queue_count(rxq->dev, rxq->queue_idx))
 				return true;
 		}
 		cpu_relax();
 	} while (rdtsc() - start < cycles);
-
 	return false;
+}
+
+int eth_tx_xmit(struct eth_tx_queue *tx)
+{
+	int sent;
+	tx->sent += rte_eth_tx_buffer_flush(tx->dev, tx->queue_idx, tx->buffer);
+	sent = tx->sent;
+	tx->sent = 0;
+	return sent;
+}
+
+int eth_send(struct eth_tx_queue *txq, struct rte_mbuf *mbuf)
+{
+	if ((mbuf->ol_flags & RTE_MBUF_F_TX_IP_CKSUM) &&
+	    !(dpdk_tx_offloads[txq->dev] & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM)) {
+		struct rte_ipv4_hdr *iphdr;
+		uint16_t hdrlen;
+
+		/* Only access a complete IPv4 header in the first segment.
+		 * On error the caller retains ownership of the packet. */
+		if (unlikely(!(mbuf->ol_flags & RTE_MBUF_F_TX_IPV4) ||
+			     (mbuf->ol_flags & RTE_MBUF_F_TX_IPV6) ||
+			     mbuf->l2_len < RTE_ETHER_HDR_LEN ||
+			     mbuf->data_len < mbuf->l2_len + sizeof(*iphdr)))
+			return -EINVAL;
+
+		iphdr = rte_pktmbuf_mtod_offset(mbuf, struct rte_ipv4_hdr *, mbuf->l2_len);
+		hdrlen = rte_ipv4_hdr_len(iphdr);
+		if (unlikely((iphdr->version_ihl >> 4) != 4 ||
+			     hdrlen < sizeof(*iphdr) ||
+			     mbuf->data_len < mbuf->l2_len + hdrlen))
+			return -EINVAL;
+
+		iphdr->hdr_checksum = 0;
+		iphdr->hdr_checksum = rte_ipv4_cksum(iphdr);
+		mbuf->ol_flags &= ~RTE_MBUF_F_TX_IP_CKSUM;
+	}
+
+	txq->added += 1;
+	txq->sent += rte_eth_tx_buffer(txq->dev, txq->queue_idx, txq->buffer, mbuf);
+
+	return 0;
+}
+
+/* for ip_output_hinted() (dp/net/ip.c), whose headers conflict with rte_ip.h */
+uint16_t ipv4_pseudo_cksum(const void *ipv4_hdr, uint64_t ol_flags)
+{
+	return rte_ipv4_phdr_cksum(ipv4_hdr, ol_flags);
 }

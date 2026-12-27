@@ -101,6 +101,7 @@
 #endif
 
 #include <string.h>
+#include <rte_mbuf.h>
 
 #define SIZEOF_STRUCT_PBUF        LWIP_MEM_ALIGN_SIZE(sizeof(struct pbuf))
 /* Since the pool is created in memp, PBUF_POOL_BUFSIZE will be automatically
@@ -242,9 +243,7 @@ pbuf_alloc(pbuf_layer layer, u16_t length, pbuf_type type)
     break;
   case PBUF_RAM:
     /* If pbuf is to be allocated in RAM, allocate memory for it. */
-    //p = (struct pbuf*)mem_malloc(LWIP_MEM_ALIGN_SIZE(SIZEOF_STRUCT_PBUF + offset) + LWIP_MEM_ALIGN_SIZE(length));
-    p = mempool_alloc(&percpu_get(pbuf_with_payload_mempool));
-    if (p == NULL) {
+    if (unlikely(rte_mempool_get(pbuf_with_payload_mempool, (void **)&p))) {
       return NULL;
     }
     /* Set up internal structure of the pbuf. */
@@ -594,7 +593,7 @@ pbuf_free(struct pbuf *p)
     /* this pbuf is no longer referenced to? */
     if (ref == 0) {
       if (p->mbuf) {
-        mbuf_free(p->mbuf);
+        rte_pktmbuf_free(p->mbuf);
         p->mbuf = NULL;
       }
       /* remember next pbuf in chain for next iteration */

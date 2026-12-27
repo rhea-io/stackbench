@@ -230,8 +230,8 @@ struct icmp_pkt {
 	(type) == ICMP_MASKREQ || (type) == ICMP_MASKREPLY)
 
 #ifdef _KERNEL
-void	icmp_error(struct mbuf *, int, int, uint32_t, int);
-void	icmp_input(struct eth_fg *, struct mbuf *, int);
+void	icmp_error(struct rte_mbuf *, int, int, uint32_t, int);
+void	icmp_input(struct eth_fg *, struct rte_mbuf *, int);
 int	ip_next_mtu(int, int);
 #endif
 

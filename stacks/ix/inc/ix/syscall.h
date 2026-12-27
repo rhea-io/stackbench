@@ -476,7 +476,7 @@ extern long bsys_udp_sendv(struct sg_entry __user *ents,
 			   unsigned int nrents,
 			   struct ip_tuple __user *id,
 			   unsigned long cookie);
-extern long bsys_udp_recv_done(void *iomap);
+extern long bsys_udp_recv_done(void *iomap, uint64_t pkt_handle);
 
 extern long bsys_tcp_connect(struct ip_tuple __user *id,
 			     unsigned long cookie);

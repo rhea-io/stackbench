@@ -25,13 +25,18 @@
  * ethfg.c - Support for flow groups, the basic unit of load balancing
  */
 
+#include <rte_ethdev.h>
+#include <rte_flow.h>
+
+#include <ix/dpdk.h>
+#include <ix/log.h>
 #include <ix/stddef.h>
 #include <ix/ethfg.h>
+#include <ix/ethqueue.h>
 #include <ix/mem.h>
-#include <errno.h>
-#include <ix/ethdev.h>
 #include <ix/control_plane.h>
 #include <ix/cfg.h>
+#include <string.h>
 
 #define TRANSITION_TIMEOUT (1 * ONE_MS)
 
@@ -40,20 +45,22 @@ extern const char __perfg_end[];
 
 DEFINE_PERCPU(void *, fg_offset);
 
-int nr_flow_groups;
+int nr_flow_groups[RTE_MAX_ETHPORTS];
+
+struct eth_fg *dev_fgs[RTE_MAX_ETHPORTS];
 
 struct eth_fg *fgs[ETH_MAX_TOTAL_FG + NCPU];
 
 
 struct queue {
-	struct mbuf *head;
-	struct mbuf *tail;
+	struct rte_mbuf *head;
+	struct rte_mbuf *tail;
 };
 
 struct migration_info {
 	struct timer transition_timeout;
-	unsigned int prev_cpu;
-	unsigned int target_cpu;
+	int prev_cpu;
+	int target_cpu;
 	DEFINE_BITMAP(fg_bitmap, ETH_MAX_TOTAL_FG);
 };
 
@@ -68,7 +75,7 @@ static void transition_handler_target(void *fg_);
 static void migrate_pkts_to_remote(struct eth_fg *fg);
 static void migrate_timers_to_remote(int fg_id);
 static void migrate_timers_from_remote(void);
-static void enqueue(struct queue *q, struct mbuf *pkt);
+static void enqueue(struct queue *q, struct rte_mbuf *pkt);
 
 int init_migration_cpu(void)
 {
@@ -137,7 +144,7 @@ void eth_fg_free(struct eth_fg *fg)
 		mem_free_pages(fg->perfg, div_up(len, PGSIZE_2MB), PGSIZE_2MB);
 }
 
-static int eth_fg_assign_single_to_cpu(int fg_id, int cpu, struct rte_eth_rss_reta *rss_reta, struct ix_rte_eth_dev **eth)
+static int eth_fg_assign_single_to_cpu(int fg_id, int cpu, struct rte_eth_rss_reta_entry64 *rss_reta, int* port)
 {
 	struct eth_fg *fg = fgs[fg_id];
 	int ret;
@@ -160,59 +167,62 @@ static int eth_fg_assign_single_to_cpu(int fg_id, int cpu, struct rte_eth_rss_re
 		ret = 1;
 	}
 
-	bitmap_set(rss_reta->mask, fg->idx);
-	rss_reta->reta[fg->idx] = cpu;
+	bitmap_set(&rss_reta->mask, fg->idx % RTE_ETH_RETA_GROUP_SIZE);
+	rss_reta->reta[fg->idx % RTE_ETH_RETA_GROUP_SIZE] = cpu;
 	cp_shmem->flow_group[fg_id].cpu = cpu;
-	*eth = fg->eth;
+	*port = fg->eth;
 
 	return ret;
 }
 
+#undef IP_DF
+#undef IP_RF
+#undef IP_MF
+#undef IP_OFFMASK
 #include <lwip/tcp.h>
 #include <lwip/tcp_impl.h>
 
-static void migrate_fdir(struct ix_rte_eth_dev *dev, struct eth_fg *cur_fg,
+static void migrate_fdir(int port_id, struct eth_fg *cur_fg,
 			 int cpu)
 {
-	int ret;
-	int idx;
-	struct tcp_hash_entry *he;
-	struct hlist_node *cur, *n, *tmp;
-	struct tcp_pcb *pcb;
-	struct rte_fdir_filter fdir_ftr;
+	cur_fg->cur_cpu = CFG.cpu[cpu];
+}
 
-	assert(cur_fg->cur_cpu == percpu_get(cpu_id));
-	cur_fg->target_cpu = CFG.cpu[cpu];
-	/* FIXME: implement */
-	/* migrate_pkts_to_remote(cur_fg); */
-	/* migrate_timers_to_remote(outbound_fg_idx()); */
+static spinlock_t RETA_LOCK = RTE_SPINLOCK_INITIALIZER;
 
-	fdir_ftr.iptype = RTE_FDIR_IPTYPE_IPV4;
-	fdir_ftr.l4type = RTE_FDIR_L4TYPE_TCP;
+void query_reta(int port_id) {
+	struct rte_eth_rss_reta_entry64* reta_entries;
+	struct rte_eth_dev_info dev_info;
 
-	hlist_for_each(&cur_fg->active_buckets, cur) {
-		he = hlist_entry(cur, struct tcp_hash_entry, hash_link);
-		hlist_for_each_safe(&he->pcbs, n, tmp) {
-			pcb = hlist_entry(n, struct tcp_pcb, link);
+	rte_eth_dev_info_get(port_id, &dev_info);
 
-			fdir_ftr.ip_src.ipv4_addr = ntoh32(pcb->remote_ip.addr);
-			fdir_ftr.ip_dst.ipv4_addr = ntoh32(pcb->local_ip.addr);
-			fdir_ftr.port_src = pcb->remote_port;
-			fdir_ftr.port_dst = pcb->local_port;
+	spin_lock(&RETA_LOCK);
 
-			ret = dev->dev_ops->fdir_remove_perfect_filter(dev, &fdir_ftr, 0);
-			assert(ret >= 0);
+	int num_entries = (dev_info.reta_size + RTE_ETH_RETA_GROUP_SIZE - 1) / RTE_ETH_RETA_GROUP_SIZE;
 
-			ret = dev->dev_ops->fdir_add_perfect_filter(dev, &fdir_ftr, 0, cpu, 0);
-			assert(ret >= 0);
+	printf("need %d reta entries\n", num_entries);
 
-			idx = tcp_to_idx(&pcb->local_ip, &pcb->remote_ip, pcb->local_port, pcb->remote_port);
-			TCP_RMV_ACTIVE(pcb);
-			TCP_REG_ACTIVE(pcb, idx, outbound_fg_remote(cur_fg->target_cpu));
-		}
+	reta_entries = calloc(sizeof(struct rte_eth_rss_reta_entry64), num_entries);
+	for (int i = 0; i < num_entries; i++) {
+		reta_entries[i].mask = 0xFFFFFFFFFFFFFFFF;
 	}
 
-	cur_fg->cur_cpu = CFG.cpu[cpu];
+	int ret = rte_eth_dev_rss_reta_query(port_id, reta_entries, dev_info.reta_size);
+	if (ret < 0) {
+		panic("unable to query reta table due to %s\n", rte_strerror(-ret));
+	}
+
+	printf("reta table for port %d (size: %d):\n", port_id, dev_info.reta_size);
+	for (int i = 0; i < dev_info.reta_size; i+=16) {
+		for (int j = 0; j < 16; j++) {
+			int index = i + j;
+			printf("%03d:%02d ", index, reta_entries[index / RTE_ETH_RETA_GROUP_SIZE].reta[index % RTE_ETH_RETA_GROUP_SIZE]);
+		}
+		printf("\n");
+	}
+
+	free(reta_entries);
+	spin_unlock(&RETA_LOCK);
 }
 
 /**
@@ -222,19 +232,19 @@ static void migrate_fdir(struct ix_rte_eth_dev *dev, struct eth_fg *cur_fg,
  */
 void eth_fg_assign_to_cpu(bitmap_ptr fg_bitmap, int cpu)
 {
-	int i, j;
-	struct rte_eth_rss_reta rss_reta[NETHDEV];
-	struct ix_rte_eth_dev *eth[NETHDEV], *first_eth;
+	int i, j, fg_id, assigned_eth;
+	struct rte_eth_rss_reta_entry64 rss_reta[NETHDEV][ETH_MAX_NUM_FG / RTE_ETH_RETA_GROUP_SIZE];
 	int ret;
 	int real = 0;
 	int count;
 	int migrate;
+	int port_id;
 
 	count = 0;
 	for (i = 0; i < percpu_get(eth_num_queues); i++)
 		count += percpu_get(eth_rxqs[i])->len;
-	SCRATCHPAD->backlog_before = count;
 
+	SCRATCHPAD->backlog_before = count;
 	SCRATCHPAD->ts_migration_start = rdtsc();
 
 	assert(percpu_get(migration_info).prev_cpu == -1);
@@ -242,29 +252,39 @@ void eth_fg_assign_to_cpu(bitmap_ptr fg_bitmap, int cpu)
 
 	bitmap_init(percpu_get(migration_info).fg_bitmap, ETH_MAX_TOTAL_FG, 0);
 
-	for (i = 0; i < NETHDEV; i++) {
-		first_eth = NULL;
-		bitmap_init(rss_reta[i].mask, ETH_MAX_NUM_FG, 0);
-		eth[i] = NULL;
+	RTE_ETH_FOREACH_DEV(port_id) {
+		log_info("fg: update flow groups of device %d for core index %d\n", port_id, cpu);
+		if (!rte_eth_dev_is_valid_port(port_id)) {
+			break;
+		}
 
-		for (j = 0; j < ETH_MAX_NUM_FG; j++) {
-			if (!bitmap_test(fg_bitmap, i * ETH_MAX_NUM_FG + j))
+		for (i = 0; i < nr_flow_groups[port_id] / RTE_ETH_RETA_GROUP_SIZE; i++) {
+			bitmap_init(&rss_reta[port_id][i].mask, RTE_ETH_RETA_GROUP_SIZE, 0);
+		}
+
+		for (j = 0; j < nr_flow_groups[port_id]; j++) {
+			fg_id = port_id * ETH_MAX_NUM_FG + j;
+
+			if (!bitmap_test(fg_bitmap, fg_id)) {
 				continue;
-			ret = eth_fg_assign_single_to_cpu(i * ETH_MAX_NUM_FG + j, cpu, &rss_reta[i], &eth[i]);
+			}
+
+			ret = eth_fg_assign_single_to_cpu(fg_id, cpu, &rss_reta[port_id][j / RTE_ETH_RETA_GROUP_SIZE], &assigned_eth);
+
+			// migrate to another core.
 			if (ret) {
-				bitmap_set(percpu_get(migration_info).fg_bitmap, i * ETH_MAX_NUM_FG + j);
+				bitmap_set(percpu_get(migration_info).fg_bitmap, port_id * ETH_MAX_NUM_FG + j);
 				real = 1;
 			}
-			if (!first_eth)
-				first_eth = eth[i];
-			else
-				assert(first_eth == eth[i]);
 
+			if (assigned_eth != port_id) {
+				log_err("assigned ether port %d is not expected port %d \n", assigned_eth, port_id);
+			}
 		}
 	}
 
 	count = 0;
-	struct mbuf *pkt = percpu_get_remote(remote_mbuf_queue, CFG.cpu[cpu]).head;
+	struct rte_mbuf *pkt = percpu_get_remote(remote_mbuf_queue, CFG.cpu[cpu]).head;
 	while (pkt) {
 		pkt = pkt->next;
 		count++;
@@ -280,9 +300,11 @@ void eth_fg_assign_to_cpu(bitmap_ptr fg_bitmap, int cpu)
 		percpu_get_remote(migration_info, CFG.cpu[cpu]) = percpu_get(migration_info);
 	}
 
-	for (i = 0; i < NETHDEV; i++) {
-		if (eth[i])
-			eth[i]->dev_ops->reta_update(eth[i], &rss_reta[i]);
+	RTE_ETH_FOREACH_DEV(port_id) {
+		ret = rte_eth_dev_rss_reta_update(port_id, rss_reta[port_id], nr_flow_groups[port_id]);
+		if (ret) {
+			panic("fail to update reta table of port %d, due to %s\n", port_id, rte_strerror(-ret));
+		}
 	}
 
 	SCRATCHPAD->ts_data_structures_done = rdtsc();
@@ -300,7 +322,7 @@ void eth_fg_assign_to_cpu(bitmap_ptr fg_bitmap, int cpu)
 			if (outbound_fg_remote(i)->cur_cpu !=
 			    percpu_get(cpu_id))
 				continue;
-			migrate_fdir(eth[0], outbound_fg_remote(i), cpu);
+			migrate_fdir(0, outbound_fg_remote(i), cpu);
 		}
 	}
 
@@ -313,7 +335,7 @@ void eth_fg_assign_to_cpu(bitmap_ptr fg_bitmap, int cpu)
 			continue;
 		if (!migrate)
 			continue;
-		migrate_fdir(eth[0], outbound_fg_remote(i), cpu);
+		migrate_fdir(0, outbound_fg_remote(i), cpu);
 		migrate = !migrate;
 	}
 
@@ -329,7 +351,7 @@ static void transition_handler_prev(struct timer *t, struct eth_fg *cur_fg)
 	cpu_run_on_one(transition_handler_target, info, info->target_cpu);
 }
 
-static void early_transition_handler_prev(void *unused)
+static void early_transition_handler_prev(__attribute__((unused)) void *unused)
 {
 	struct migration_info *info = &percpu_get(migration_info);
 
@@ -362,7 +384,7 @@ static struct eth_rx_queue *queue_from_fg(struct eth_fg *fg)
 
 static void transition_handler_target(void *info_)
 {
-	struct mbuf *pkt, *next;
+	struct rte_mbuf *pkt, *next;
 	struct queue *q;
 	struct migration_info *info = (struct migration_info *) info_;
 	struct eth_fg *fg;
@@ -433,12 +455,12 @@ static void transition_handler_target(void *info_)
 static void migrate_pkts_to_remote(struct eth_fg *fg)
 {
 	struct eth_rx_queue *rxq = queue_from_fg(fg);
-	struct mbuf *pkt = rxq->head;
-	struct mbuf **prv = &rxq->head;
+	struct rte_mbuf *pkt = rxq->head;
+	struct rte_mbuf **prv = &rxq->head;
 	struct queue *q = &percpu_get_remote(remote_mbuf_queue, fg->target_cpu);
 
 	while (pkt) {
-		if (fg->fg_id == pkt->fg_id) {
+		if (fg->fg_id == *MBUF_FG_ID(pkt)) {
 			*prv = pkt->next;
 			enqueue(q, pkt);
 			pkt = *prv;
@@ -448,22 +470,22 @@ static void migrate_pkts_to_remote(struct eth_fg *fg)
 			pkt = pkt->next;
 		}
 	}
-	rxq->tail = container_of(prv, struct mbuf, next);
+	rxq->tail = container_of(prv, struct rte_mbuf, next);
 }
 
-static void enqueue(struct queue *q, struct mbuf *pkt)
+static void enqueue(struct queue *q, struct rte_mbuf *pkt)
 {
-	pkt->next = NULL;
+	*MBUF_NEXT(pkt) = NULL;
 	if (!q->head) {
 		q->head = pkt;
 		q->tail = pkt;
 	} else {
-		q->tail->next = pkt;
+		*MBUF_NEXT(q->tail) = pkt;
 		q->tail = pkt;
 	}
 }
 
-void eth_recv_at_prev(struct eth_rx_queue *rx_queue, struct mbuf *pkt)
+void eth_recv_at_prev(__attribute__((unused)) struct eth_rx_queue *rx_queue, struct rte_mbuf *pkt)
 {
 	if (SCRATCHPAD->ts_last_pkt_at_prev == 0) {
 		SCRATCHPAD->ts_last_pkt_at_prev = rdtsc();
@@ -472,12 +494,12 @@ void eth_recv_at_prev(struct eth_rx_queue *rx_queue, struct mbuf *pkt)
 		SCRATCHPAD->ts_last_pkt_at_prev = rdtsc();
 	}
 
-	struct eth_fg *fg = fgs[pkt->fg_id];
+	struct eth_fg *fg = fgs[*MBUF_FG_ID(pkt)];
 	struct queue *q = &percpu_get_remote(remote_mbuf_queue, fg->target_cpu);
 	enqueue(q, pkt);
 }
 
-void eth_recv_at_target(struct eth_rx_queue *rx_queue, struct mbuf *pkt)
+void eth_recv_at_target(__attribute__((unused)) struct eth_rx_queue *rx_queue, struct rte_mbuf *pkt)
 {
 	if (SCRATCHPAD->ts_last_pkt_at_target == 0) {
 		SCRATCHPAD->ts_last_pkt_at_target = rdtsc();
@@ -499,11 +521,11 @@ void eth_recv_at_target(struct eth_rx_queue *rx_queue, struct mbuf *pkt)
 	enqueue(q, pkt);
 }
 
-int eth_recv_handle_fg_transition(struct eth_rx_queue *rx_queue, struct mbuf *pkt)
+int eth_recv_handle_fg_transition(struct eth_rx_queue *rx_queue, struct rte_mbuf *pkt)
 {
-	if (pkt->fg_id == MBUF_INVALID_FG_ID)
-		pkt->fg_id = outbound_fg_idx();
-	struct eth_fg *fg = fgs[pkt->fg_id];
+	if (*MBUF_FG_ID(pkt) == INVALID_FG_ID)
+		*MBUF_FG_ID(pkt) = outbound_fg_idx();
+	struct eth_fg *fg = fgs[*MBUF_FG_ID(pkt)];
 
 	if (!fg->in_transition && fg->cur_cpu == percpu_get(cpu_id)) {
 		/* continue processing */
@@ -515,9 +537,13 @@ int eth_recv_handle_fg_transition(struct eth_rx_queue *rx_queue, struct mbuf *pk
 		eth_recv_at_target(rx_queue, pkt);
 		return 1;
 	} else {
-		/* FIXME: somebody must mbuf_free(pkt) but we cannot do it here
+		/* FIXME: somebody must rte_pktmbuf_free(pkt) but we cannot do it here
 		   because we don't own the memory pool */
-		log_warn("dropping packet: flow group %d of device %d should be handled by cpu %d\n", fg->idx, fg->dev_idx, fg->cur_cpu);
+		query_reta(0);
+		log_err("dropping packet from queue: %d, %d: packet rss: %lx, flow group %d of device %d should be handled by cpu %d, but on cpu %d\n", rx_queue->dev, rx_queue->queue_idx, pkt->hash.rss, fg->idx, fg->dev_idx, fg->cur_cpu, percpu_get(cpu_id));
+		fflush(stdout);
+		// panic("fg transition should not happen\n");
+		rte_pktmbuf_free(pkt);
 		return 1;
 	}
 }

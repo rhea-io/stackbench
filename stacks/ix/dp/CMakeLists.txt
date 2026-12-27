@@ -9,14 +9,12 @@ set(CORE_SRC
     core/ethfg.c
     core/ethqueue.c
     core/init.c
-    core/kstats.c
     core/log.c
     core/mem.c
     core/page.c
     core/perf.c
     core/stats.c
     core/syscall.c
-    core/tailqueue.c
     core/timer.c
     core/utimer.c
     core/vm.c

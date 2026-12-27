@@ -33,6 +33,8 @@
 #define NCPU	128
 extern int cpu_count; /* the number of available CPUs */
 extern int cpus_active; /* the number of in-use CPUs */
+extern struct rte_mempool *runners_mempool;
+#define MAX_RUNNERS 1024
 
 /* used to define percpu variables */
 #define DEFINE_PERCPU(type, name) \
@@ -126,6 +128,12 @@ DECLARE_PERCPU(unsigned int, cpu_nr);
 extern void cpu_do_bookkeeping(void);
 
 typedef void (*cpu_func_t)(void *data);
+struct cpu_runner {
+	struct cpu_runner *next;
+	cpu_func_t func;
+	void *data;
+};
+
 extern int cpu_run_on_one(cpu_func_t func, void *data,
 			  int cpu);
 

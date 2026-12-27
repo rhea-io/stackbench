@@ -59,8 +59,6 @@
 #include "lwip/opt.h"
 #include "lwip/err.h"
 
-#include <ix/mbuf.h>
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -109,7 +107,7 @@ typedef enum {
 #define PBUF_FLAG_TCP_FIN   0x20U
 
 struct pbuf {
-  struct mempool *pool;
+  struct rte_mempool *pool;
   /** next pbuf in singly linked pbuf chain */
   struct pbuf *next;
   struct pbuf *tcp_api_next;
@@ -118,7 +116,7 @@ struct pbuf {
   void *payload;
 
   /** pointer to the IX mbuf */
-  struct mbuf *mbuf;
+  struct rte_mbuf *mbuf;
 
   /**
    * total length of this buffer and all next buffers in chain

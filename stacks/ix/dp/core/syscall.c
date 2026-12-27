@@ -35,12 +35,14 @@
 #define _GNU_SOURCE
 #include <unistd.h>
 
+#include <rte_lcore.h>
+
 #include <ix/cfg.h>
 #include <ix/stddef.h>
 #include <ix/syscall.h>
 #include <ix/uaccess.h>
 #include <ix/timer.h>
-#include <ix/ethdev.h>
+#include <ix/ethqueue.h>
 #include <ix/cpu.h>
 #include <ix/page.h>
 #include <ix/vm.h>
@@ -164,10 +166,6 @@ int kern_sys_bpoll(struct bsys_desc __user *d, unsigned int nr)
 
 	usys_reset();
 
-	KSTATS_PUSH(tx_reclaim, NULL);
-	eth_process_reclaim();
-	KSTATS_POP(NULL);
-
 	KSTATS_PUSH(bsys, NULL);
 	ret = bsys_dispatch(d, nr);
 	KSTATS_POP(NULL);
@@ -208,7 +206,6 @@ again:
 
 	KSTATS_PUSH(timer, NULL);
 	timer_run();
-	unset_current_fg();
 	KSTATS_POP(NULL);
 
 	KSTATS_PUSH(rx_poll, NULL);
@@ -268,10 +265,6 @@ int kern_sys_bcall(struct bsys_desc __user *d, unsigned int nr)
 #endif
 {
 	int ret;
-
-	KSTATS_PUSH(tx_reclaim, NULL);
-	eth_process_reclaim();
-	KSTATS_POP(NULL);
 
 	KSTATS_PUSH(bsys, NULL);
 	ret = bsys_dispatch(d, nr);
@@ -464,6 +457,16 @@ __sighandler_t kern_sys_signal(int sig, __sighandler_t handler)
 int kern_sys_coreid(void)
 {
 	return percpu_get(cpu_id);
+}
+
+void kern_sys_register_thread(void)
+{
+	if (rte_lcore_id() == LCORE_ID_ANY) {
+		int ret = rte_thread_register();
+		if (ret < 0)
+			panic("abort due to DPDK thread registration error\n");
+		log_info("register non-EAL thread as %d\n", rte_lcore_id());
+	}
 }
 
 extern int init_main(int argc, char *argv[]);

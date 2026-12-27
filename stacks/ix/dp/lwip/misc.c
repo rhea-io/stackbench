@@ -21,115 +21,133 @@
  * THE SOFTWARE.
  */
 
+#include <arpa/inet.h>
+#include <rte_errno.h>
+#include <rte_mbuf.h>
+#include <rte_mempool.h>
 
-
-#include <ix/mbuf.h>
 #include <ix/timer.h>
 #include <ix/ethfg.h>
+#include <ix/log.h>
 
+#undef IPPROTO_IP
+#undef IPPROTO_ICMP
+#undef IPPROTO_TCP
+#undef IPPROTO_UDP
+#undef IPPROTO_HOPOPTS
+#undef IPPROTO_IGMP
+#undef IPPROTO_IPIP
+#undef IPPROTO_EGP
+#undef IPPROTO_PUP
+#undef IPPROTO_IDP
+#undef IPPROTO_TP
+#undef IPPROTO_IPV6
+#undef IPPROTO_ROUTING
+#undef IPPROTO_FRAGMENT
+#undef IPPROTO_RSVP
+#undef IPPROTO_GRE
+#undef IPPROTO_ESP
+#undef IPPROTO_AH
+#undef IPPROTO_ICMPV6
+#undef IPPROTO_NONE
+#undef IPPROTO_DSTOPTS
+#undef IPPROTO_MTP
+#undef IPPROTO_ENCAP
+#undef IPPROTO_SCTP
+#undef IPPROTO_MH
+#undef IPPROTO_PIM
+#undef IPPROTO_MPLS
+#undef IPPROTO_RAW
 #include <net/ip.h>
 
 #include <lwip/memp.h>
 #include <lwip/pbuf.h>
-#include <ix/ethfg.h>
 
 static struct netif {
 	char unused[32];
 } netif;
 
-struct ip_globals
-{
-	char unused[20];
-	struct ip_addr current_iphdr_src;
-	struct ip_addr current_iphdr_dest;
-};
-
-void tcp_input(struct eth_fg *cur_fg,struct pbuf *p, struct ip_addr *src, struct ip_addr *dest);
-
-//DEFINE_PERCPU(struct ip_globals, ip_data);
-
+void tcp_input(struct eth_fg *cur_fg, struct pbuf *p, struct ip_addr *src, struct ip_addr *dest);
 
 struct netif *ip_route(struct ip_addr *dest)
 {
 	return &netif;
 }
 
-void tcp_input_tmp(struct eth_fg *cur_fg, struct mbuf *pkt, struct ip_hdr *iphdr, void *tcphdr)
+void tcp_input_tmp(struct eth_fg *cur_fg, struct rte_mbuf *pkt)
 {
 	struct pbuf *pbuf;
+	struct ip_hdr *ip_hdr;
+	struct ip_addr src_addr;
+	struct ip_addr dst_addr;
 
-	pbuf = pbuf_alloc(PBUF_RAW, ntoh16(iphdr->len) - iphdr->header_len * 4, PBUF_ROM);
-	pbuf->payload = tcphdr;
+	ip_hdr = rte_pktmbuf_mtod_offset(pkt, void *, pkt->l2_len);
+
+	pbuf = pbuf_alloc(PBUF_RAW, ntoh16(ip_hdr->len) - ip_hdr->header_len * 4, PBUF_ROM);
+	pbuf->payload = rte_pktmbuf_mtod_offset(pkt, void *, pkt->l2_len + pkt->l3_len);
 	pbuf->mbuf = pkt;
-//	percpu_get(ip_data).current_iphdr_dest.addr = iphdr->dst_addr.addr;
-//	percpu_get(ip_data).current_iphdr_src.addr = iphdr->src_addr.addr;
-	tcp_input(cur_fg,pbuf, &iphdr->src_addr,&iphdr->dst_addr);
+
+	src_addr = ip_hdr->src_addr;
+	dst_addr = ip_hdr->dst_addr;
+
+	tcp_input(cur_fg, pbuf, &src_addr, &dst_addr);
 }
 
+struct rte_mempool *pbuf_mempool;
+struct rte_mempool *pbuf_with_payload_mempool;
+struct rte_mempool *tcp_pcb_mempool;
+struct rte_mempool *tcp_pcb_listen_mempool;
+struct rte_mempool *tcp_seg_mempool;
 
-static struct mempool_datastore  pbuf_ds;
-static struct mempool_datastore  pbuf_with_payload_ds;
-static struct mempool_datastore  tcp_pcb_ds;
-static struct mempool_datastore  tcp_seg_ds;
-
-DEFINE_PERCPU(struct mempool, pbuf_mempool __attribute__ ((aligned (64))));
-DEFINE_PERCPU(struct mempool, pbuf_with_payload_mempool __attribute__ ((aligned (64))));
-DEFINE_PERCPU(struct mempool, tcp_pcb_mempool __attribute__ ((aligned (64))));
-DEFINE_PERCPU(struct mempool, tcp_pcb_listen_mempool __attribute__ ((aligned (64))));
-DEFINE_PERCPU(struct mempool, tcp_seg_mempool __attribute__ ((aligned (64))));
-
-#define MEMP_SIZE (256*1024)
-#define PBUF_CAPACITY (768*1024)
-
+/* Authors' pool sizes (dp/lwip/misc.c) and cache size (inc/ix/mempool.h). */
+#define MEMP_SIZE (256 * 1024)
+#define PBUF_CAPACITY (768 * 1024)
 #define PBUF_WITH_PAYLOAD_SIZE 4096
-
-static int init_mempool(struct mempool_datastore *m, int nr_elems, size_t elem_len, const char *prettyname)
-{
-	return mempool_create_datastore(m, nr_elems, elem_len, 0, MEMPOOL_DEFAULT_CHUNKSIZE,prettyname);
-}
+#define MEMP_CACHE_SIZE 128
 
 int memp_init(void)
 {
-	if (init_mempool(&pbuf_ds, PBUF_CAPACITY, memp_sizes[MEMP_PBUF],"pbuf"))
-		return 1;
+	if ((pbuf_mempool = rte_mempool_create("pbuf", PBUF_CAPACITY, memp_sizes[MEMP_PBUF],
+					       MEMP_CACHE_SIZE, 0, NULL, NULL, NULL, NULL,
+					       rte_socket_id(), 0)) == NULL)
+		panic("memp: fail to create pbuf mempool due to %s\n", rte_strerror(rte_errno));
 
-	if (init_mempool(&pbuf_with_payload_ds, MEMP_SIZE, PBUF_WITH_PAYLOAD_SIZE,"pbuf_payload"))
-		return 1;
+	if ((pbuf_with_payload_mempool = rte_mempool_create("pbuf_payload", MEMP_SIZE,
+							    PBUF_WITH_PAYLOAD_SIZE,
+							    MEMP_CACHE_SIZE, 0, NULL, NULL, NULL,
+							    NULL, rte_socket_id(), 0)) == NULL)
+		panic("memp: fail to create pbuf_payload due to %s\n", rte_strerror(rte_errno));
 
-	if (init_mempool(&tcp_pcb_ds, MEMP_SIZE, memp_sizes[MEMP_TCP_PCB],"tcp_pcb"))
-		return 1;
+	if ((tcp_pcb_mempool = rte_mempool_create("tcp_pcb", MEMP_SIZE, memp_sizes[MEMP_TCP_PCB],
+						  MEMP_CACHE_SIZE, 0, NULL, NULL, NULL, NULL,
+						  rte_socket_id(), 0)) == NULL)
+		panic("memp: fail to create tcp_pcb due to %s\n", rte_strerror(rte_errno));
 
-	if (init_mempool(&tcp_seg_ds, MEMP_SIZE, memp_sizes[MEMP_TCP_SEG],"tcp_seg"))
-		return 1;
-	return 0;
-}
+	if ((tcp_pcb_listen_mempool = rte_mempool_create("tcp_pcb_listen", MEMP_SIZE,
+							 memp_sizes[MEMP_TCP_PCB_LISTEN],
+							 MEMP_CACHE_SIZE, 0, NULL, NULL, NULL,
+							 NULL, rte_socket_id(), 0)) == NULL)
+		panic("memp: fail to create tcp_pcb_listen due to %s\n", rte_strerror(rte_errno));
 
-int memp_init_cpu(void)
-{
-	int cpu = percpu_get(cpu_id);
-
-	if (mempool_create(&percpu_get(pbuf_mempool),&pbuf_ds,MEMPOOL_SANITY_PERCPU, cpu))
-		return 1;
-
-	if (mempool_create(&percpu_get(pbuf_with_payload_mempool), &pbuf_with_payload_ds, MEMPOOL_SANITY_PERCPU, cpu))
-		return 1;
-
-	if (mempool_create(&percpu_get(tcp_pcb_mempool), &tcp_pcb_ds, MEMPOOL_SANITY_PERCPU, cpu))
-		return 1;
-
-	if (mempool_create(&percpu_get(tcp_seg_mempool), &tcp_seg_ds, MEMPOOL_SANITY_PERCPU, cpu))
-		return 1;
+	if ((tcp_seg_mempool = rte_mempool_create("tcp_seg", MEMP_SIZE, memp_sizes[MEMP_TCP_SEG],
+						  MEMP_CACHE_SIZE, 0, NULL, NULL, NULL, NULL,
+						  rte_socket_id(), 0)) == NULL)
+		panic("memp: fail to create tcp_seg due to %s\n", rte_strerror(rte_errno));
 
 	return 0;
 }
 
 void *mem_malloc(size_t size)
 {
+	void *object;
+
 	LWIP_ASSERT("mem_malloc", size <= PBUF_WITH_PAYLOAD_SIZE);
-	return mempool_alloc(&percpu_get(pbuf_with_payload_mempool));
+	if (unlikely(rte_mempool_get(pbuf_with_payload_mempool, &object)))
+		return NULL;
+	return object;
 }
 
 void mem_free(void *ptr)
 {
-	mempool_free(&percpu_get(pbuf_with_payload_mempool), ptr);
+	rte_mempool_put(pbuf_with_payload_mempool, ptr);
 }

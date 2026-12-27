@@ -26,32 +26,34 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 
+#include <rte_errno.h>
+#include <rte_ethdev.h>
+
+#include <ix/dpdk.h>
+#include <ix/ethqueue.h>
 #include <ix/stddef.h>
 #include <ix/log.h>
-#include <ix/pci.h>
-#include <ix/ethdev.h>
 #include <ix/timer.h>
 #include <ix/cpu.h>
-#include <ix/mbuf.h>
 #include <ix/syscall.h>
 #include <ix/kstats.h>
 #include <ix/profiler.h>
 #include <ix/lock.h>
 #include <ix/cfg.h>
 #include <ix/control_plane.h>
-#include <ix/log.h>
-#include <ix/drivers.h>
 #include <ix/stats.h>
 
-#include <net/ip.h>
-
 #if !defined (NO_DUNE)
+#undef PRIx64
+#undef PRIu64
 #include <dune.h>
 #endif
 
@@ -66,20 +68,18 @@ static int init_cfg(void);
 static int init_firstcpu(void);
 static int init_hw(void);
 static int init_network_cpu(void);
-static int init_pci(void);
-static int init_ethdev(void);
+static int init_fgs(void);
+static int init_fgs_cpu(void);
 
 extern int net_init(void);
 extern int tcp_api_init(void);
 extern int tcp_api_init_cpu(void);
-extern int tcp_api_init_fg(void);
+extern int tcp_api_init_fg(struct eth_fg *);
 extern int sandbox_init(int argc, char *argv[]);
 extern void tcp_init(struct eth_fg *);
 extern int cp_init(void);
-extern int mempool_init(void);
 extern int init_migration_cpu(void);
 extern int dpdk_init(void);
-
 
 struct init_vector_t {
 	const char *name;
@@ -88,42 +88,38 @@ struct init_vector_t {
 	int (*ffg)(unsigned int);
 };
 
-
 static struct init_vector_t init_tbl[] = {
-	{ "Dune",    init_dune,    NULL, NULL},
-	{ "CPU",     cpu_init,     NULL, NULL},
-	{ "timer",   ix_timer_init,   timer_init_cpu, NULL},
-	{ "net",     net_init,     NULL, NULL},
-	{ "cfg",     init_cfg,     NULL, NULL},              // after net
-	{ "cp",      cp_init,      NULL, NULL},
+	{ "Dune",      init_dune,     NULL,             NULL },
+	{ "CPU",       cpu_init,      NULL,             NULL },
+	{ "cfg",       init_cfg,      NULL,             NULL },
+	{ "dpdk",      dpdk_init,     NULL,             NULL },
+	{ "timer",     ix_timer_init, timer_init_cpu,   NULL },
+	{ "net",       net_init,      NULL,             NULL },
+	{ "cp",        cp_init,       NULL,             NULL },
 #if CONFIG_STATS
-	{ "stats", stats_init, stats_init_cpu, NULL},
+	{ "stats",     stats_init,    stats_init_cpu,   NULL },
 #endif
-	{ "pci",     init_pci,     NULL, NULL},
-	{ "dpdk",    dpdk_init,    NULL, NULL},
-	{ "ethdev",  init_ethdev,  NULL, NULL},
-	{ "firstcpu", init_firstcpu, NULL, NULL},             // after cfg
-	{ "mbuf",    mbuf_init,    mbuf_init_cpu, NULL},      // after firstcpu
-	{ "memp",    memp_init,    memp_init_cpu, NULL},
-	{ "tcpapi",  tcp_api_init, tcp_api_init_cpu, NULL},
-	{ "migration", NULL, init_migration_cpu, NULL},
-	{ "hw",      init_hw,      NULL, NULL},               // spaws per-cpu init sequence
-	{ "syscall", NULL,         syscall_init_cpu, NULL},
+	{ "firstcpu",  init_firstcpu, NULL,             NULL },
+	{ "memp",      memp_init,     NULL,             NULL },
+	{ "fg",        init_fgs,      init_fgs_cpu,     NULL },
+	{ "hw",        init_hw,       NULL,             NULL },
+	{ "tcpapi",    tcp_api_init,  tcp_api_init_cpu, NULL },
+	{ "migration", NULL,          init_migration_cpu, NULL },
+	{ "syscall",   NULL,          syscall_init_cpu, NULL },
 #ifdef ENABLE_KSTATS
-	{ "kstats",  NULL,         kstats_init_cpu, NULL},    // after timer
+	{ "kstats",    NULL,          kstats_init_cpu,  NULL },
 #endif
-	{ "init-net", NULL,         init_network_cpu, NULL},  // FIXME should be split
-	{ NULL, NULL, NULL, NULL}
+	{ "init-net",  NULL,          init_network_cpu, NULL },
+	{ NULL,        NULL,          NULL,             NULL }
 };
-
 
 static int init_argc;
 static char **init_argv;
 static int args_parsed;
 
-volatile int uaccess_fault;
+static struct rte_eth_rss_reta_entry64 *reta_conf[CFG_MAX_PORTS];
 
-static struct pci_dev *pci_devices[CFG_MAX_ETHDEV];
+volatile int uaccess_fault;
 
 #if !defined (NO_DUNE)
 static void
@@ -147,140 +143,81 @@ pgflt_handler(uintptr_t addr, uint64_t fec, struct dune_tf *tf)
 }
 #endif
 
-static int init_pci(void)
-{
-	int ret;
-	int i;
-	for (i = 0; i < CFG.num_ethdev; i++) {
-		const struct pci_addr *addr = &CFG.ethdev[i];
-		struct pci_dev *dev;
-
-		dev = pci_alloc_dev(addr);
-		if (!dev)
-			return -ENOMEM;
-
-		ret = pci_enable_device(dev);
-		if (ret) {
-			log_err("init: failed to enable PCI device\n");
-			free(dev);
-			goto err;
-		}
-
-		ret = pci_set_master(dev);
-		if (ret) {
-			log_err("init: failed to set master\n");
-			free(dev);
-			goto err;
-		}
-
-		pci_devices[i] = dev;
-	}
-
-err:
-	return ret;
-}
-
-/**
- * init_ethdev - initializes an ethernet device
- * @pci_addr: the PCI address of the device
- *
- * FIXME: For now this is IXGBE-specific.
- *
- * Returns 0 if successful, otherwise fail.
- */
-static int init_ethdev(void)
-{
-	int ret;
-	int i;
-	for (i = 0; i < CFG.num_ethdev; i++) {
-		struct ix_rte_eth_dev *eth;
-
-		ret = driver_init(pci_devices[i], &eth);
-		if (ret) {
-			log_err("init: failed to start driver\n");
-			goto err;
-		}
-
-		ret = eth_dev_add(eth);
-		if (ret) {
-			log_err("init: unable to add ethernet device\n");
-			eth_dev_destroy(eth);
-			goto err;
-		}
-	}
-	return 0;
-
-err:
-	return ret;
-}
-
 static DEFINE_SPINLOCK(assign_lock);
 
 static int init_network_cpu(void)
 {
-	int ret, i;
+	int ret, port;
+
 	spin_lock(&assign_lock);
 	ret = 0;
-	for (i = 0; i < eth_dev_count; i++) {
-		struct ix_rte_eth_dev *eth = eth_dev[i];
-		ret = eth_dev_get_rx_queue(eth, &percpu_get(eth_rxqs[i]));
+
+	RTE_ETH_FOREACH_DEV(port) {
+		ret = rte_eth_rx_queue_setup(port, rx_queue_num[port], CFG.rx_descriptor, -1, NULL, dpdk_pool);
 		if (ret) {
-			spin_unlock(&assign_lock);
-			return ret;
+			panic("fail to initial device %d rx queue %d, %s (%d)\n",
+			      port, rx_queue_num[port], rte_strerror(rte_errno), rte_errno);
+		}
+		percpu_get(eth_rxqs[port]) = rte_zmalloc("eth_rx_queue", sizeof(struct eth_rx_queue), RTE_CACHE_LINE_SIZE);
+		percpu_get(eth_rxqs[port])->queue_idx = rx_queue_num[port];
+		percpu_get(eth_rxqs[port])->dev = port;
+
+		rx_queue_num[port]++;
+
+		ret = rte_eth_tx_queue_setup(port, tx_queue_num[port], CFG.tx_descriptor, -1, NULL);
+		if (ret) {
+			panic("fail to initial device %d tx queue %d\n", port, tx_queue_num[port]);
 		}
 
-		ret = eth_dev_get_tx_queue(eth, &percpu_get(eth_txqs[i]));
-		if (ret) {
-			spin_unlock(&assign_lock);
-			return ret;
-		}
+		dpdk_check_queues(port, rx_queue_num[port] - 1, tx_queue_num[port]);
+
+		percpu_get(eth_txqs[port]) = rte_zmalloc("eth_tx_queue", sizeof(struct eth_tx_queue), RTE_CACHE_LINE_SIZE);
+		percpu_get(eth_txqs[port])->buffer = rte_zmalloc("rte_eth_dev_tx_buffer", RTE_ETH_TX_BUFFER_SIZE(64), RTE_CACHE_LINE_SIZE);
+		percpu_get(eth_txqs[port])->added = 0;
+		percpu_get(eth_txqs[port])->sent = 0;
+		percpu_get(eth_txqs[port])->queue_idx = tx_queue_num[port];
+		percpu_get(eth_txqs[port])->dev = port;
+		rte_eth_tx_buffer_init(percpu_get(eth_txqs[port])->buffer, 64);
+
+		tx_queue_num[port]++;
 	}
+
 	spin_unlock(&assign_lock);
-
 	percpu_get(eth_num_queues) = eth_dev_count;
-
-
-#if 0	/* initialize perqueue data structures */
-	for_each_queue(idx) {
-		perqueue_get(eth_txq) = percpu_get(eth_txqs[idx]);
-	}
-#endif
-
 
 	return 0;
 }
 
-/**
- * init_create_cpu - initializes a CPU
- * @cpu: the CPU number
- * @eth: the ethernet device to assign to this CPU
- *
- * Returns 0 if successful, otherwise fail.
- */
-static int init_create_cpu(unsigned int cpu, int first)
+static int create_cpu(unsigned int cpu, int first)
 {
-	int ret = 0, i;
+	int ret = 0;
 
 	if (!first)
 		ret = cpu_init_one(cpu);
 
 	if (ret) {
-		log_err("init: unable to initialize CPU %d\n", cpu);
+		log_err("init: unable to create CPU %d\n", cpu);
 		return ret;
 	}
 
-	log_info("init: percpu phase %d\n", cpu);
+	return 0;
+}
+
+static int init_cpu(unsigned int cpu)
+{
+	int ret = 0, i;
+
+	log_info("init: cpu %d\n", cpu);
 	for (i = 0; init_tbl[i].name; i++)
 		if (init_tbl[i].fcpu) {
 			ret = init_tbl[i].fcpu();
-			log_info("init: module %-10s on %d: %s \n", init_tbl[i].name, percpu_get(cpu_id), (ret ? "FAILURE" : "SUCESS"));
+			log_info("init: module %-10s on %d: %s \n",
+				 init_tbl[i].name, percpu_get(cpu_id), (ret ? "FAILURE" : "SUCESS"));
 			if (ret)
 				panic("could not initialize IX\n");
 		}
 
-
 	log_info("init: CPU %d ready\n", cpu);
-	printf("init:CPU %d ready\n", cpu);
 	return 0;
 }
 
@@ -293,6 +230,7 @@ struct spawn_req {
 };
 
 static struct spawn_req *spawn_reqs;
+
 #if !defined (NO_DUNE)
 extern void *pthread_entry(void *arg);
 #endif
@@ -315,6 +253,8 @@ static void wait_for_spawn(void)
 	log_info("init: user spawned cpu %d\n", percpu_get(cpu_id));
 #if !defined (NO_DUNE)
 	pthread_entry(arg);
+#else
+	(void) arg;
 #endif
 }
 
@@ -338,50 +278,32 @@ int init_do_spawn(void *arg)
 	return 0;
 }
 
-static int init_fg_cpu(void)
+static void init_fg(int fg_id, int cpu_id, int port)
 {
-	int fg_id, ret;
-	int start, i;
-	DEFINE_BITMAP(fg_bitmap, ETH_MAX_TOTAL_FG);
+	(void) port;
+	fgs[fg_id]->cur_cpu = cpu_id;
+	tcp_init(fgs[fg_id]);
+	tcp_api_init_fg(fgs[fg_id]);
+	timer_init_fg();
+}
 
-	start = percpu_get(cpu_nr);
+static int init_fgs_cpu(void)
+{
+	int fg_id, port_id = 0;
 
-	bitmap_init(fg_bitmap, ETH_MAX_TOTAL_FG, 0);
-	for (i = 0; i < CFG.num_ethdev; i++) {
-		for (fg_id = i * ETH_MAX_NUM_FG + start; fg_id < i * ETH_MAX_NUM_FG + nr_flow_groups; fg_id += CFG.num_cpus)
-			bitmap_set(fg_bitmap, fg_id);
-	}
+	log_info("init: init flow group for cpu %d (id: %d)\n", percpu_get(cpu_id), percpu_get(cpu_nr));
 
-	eth_fg_assign_to_cpu(fg_bitmap, percpu_get(cpu_nr));
-
-	for (i = 0; i < CFG.num_ethdev; i++) {
-		for (fg_id = i * ETH_MAX_NUM_FG + start; fg_id < i * ETH_MAX_NUM_FG + nr_flow_groups; fg_id += CFG.num_cpus) {
-			eth_fg_set_current(fgs[fg_id]);
-
-			assert(fgs[fg_id]->cur_cpu == percpu_get(cpu_id));
-
-			tcp_init(fgs[fg_id]);
-			ret = tcp_api_init_fg();
-			if (ret) {
-				log_err("init: failed to initialize tcp_api \n");
-				return ret;
+	RTE_ETH_FOREACH_DEV(port_id) {
+		for (int i = 0; i < nr_flow_groups[port_id]; i++) {
+			if (reta_conf[port_id][i / RTE_ETH_RETA_GROUP_SIZE].reta[i % RTE_ETH_RETA_GROUP_SIZE] == percpu_get(cpu_nr)) {
+				init_fg(port_id * ETH_MAX_NUM_FG + i, percpu_get(cpu_id), port_id);
 			}
-
-			timer_init_fg();
 		}
 	}
 
-	unset_current_fg();
-
 	fg_id = outbound_fg_idx();
-	fgs[fg_id] = malloc(sizeof(struct eth_fg));
-	memset(fgs[fg_id], 0, sizeof(struct eth_fg));
-	eth_fg_init(fgs[fg_id], fg_id);
-	eth_fg_init_cpu(fgs[fg_id]);
-	fgs[fg_id]->cur_cpu = percpu_get(cpu_id);
-	fgs[fg_id]->fg_id = fg_id;
-	fgs[fg_id]->eth = percpu_get(eth_rxqs[0])->dev;
-	tcp_init(fgs[fg_id]);
+	fgs[fg_id] = calloc(1, sizeof(struct eth_fg));
+	init_fg(fg_id, percpu_get(cpu_id), port_id);
 
 	return 0;
 }
@@ -395,8 +317,17 @@ void *start_cpu(void *arg)
 	unsigned int cpu_nr_ = (unsigned int)(unsigned long) arg;
 	unsigned int cpu = CFG.cpu[cpu_nr_];
 
+	ret = create_cpu(cpu, 0);
+	if (ret) {
+		log_err("init: failed to create CPU %d\n", cpu);
+		exit(ret);
+	}
 
-	ret = init_create_cpu(cpu, 0);
+	percpu_get(cpu_nr) = cpu_nr_;
+	percpu_get(cp_cmd) = &cp_shmem->command[started_cpus];
+	percpu_get(cp_cmd)->cpu_state = CP_CPU_STATE_RUNNING;
+
+	ret = init_cpu(cpu);
 	if (ret) {
 		log_err("init: failed to initialize CPU %d\n", cpu);
 		exit(ret);
@@ -404,36 +335,90 @@ void *start_cpu(void *arg)
 
 	started_cpus++;
 
-	/* percpu_get(cp_cmd) of the first CPU is initialized in init_hw. */
-
-	percpu_get(cpu_nr) = cpu_nr_;
-	percpu_get(cp_cmd) = &cp_shmem->command[started_cpus];
-	percpu_get(cp_cmd)->cpu_state = CP_CPU_STATE_RUNNING;
-
 	pthread_barrier_wait(&start_barrier);
-
-	ret = init_fg_cpu();
-	if (ret) {
-		log_err("init: failed to initialize flow groups\n");
-		exit(ret);
-	}
-
 	wait_for_spawn();
 
 	return NULL;
 }
 
+static int init_fgs(void)
+{
+	int port_id, j;
+	struct rte_eth_dev_info dev_info;
+	int fg_id;
+
+	RTE_ETH_FOREACH_DEV(port_id) {
+		rte_eth_dev_info_get(port_id, &dev_info);
+
+		nr_flow_groups[port_id] = dev_info.reta_size > ETH_MAX_NUM_FG ? ETH_MAX_NUM_FG : dev_info.reta_size;
+		if (dev_info.reta_size == 1)
+			nr_flow_groups[port_id] = ETH_MAX_NUM_FG;
+
+		log_info("fg: device %d supports at most %d flow groups, use %d\n",
+			 port_id, dev_info.reta_size, nr_flow_groups[port_id]);
+
+		dev_fgs[port_id] = malloc(sizeof(struct eth_fg) * nr_flow_groups[port_id]);
+
+		fg_id = port_id * ETH_MAX_NUM_FG;
+		for (j = 0; j < nr_flow_groups[port_id]; j++) {
+			eth_fg_init(&dev_fgs[port_id][j], fg_id);
+			eth_fg_init_cpu(&dev_fgs[port_id][j]);
+			fgs[fg_id] = &dev_fgs[port_id][j];
+			fgs[fg_id]->dev_idx = port_id;
+			fgs[fg_id]->fg_id = fg_id;
+			fg_id++;
+		}
+
+		reta_conf[port_id] = calloc((dev_info.reta_size + RTE_ETH_RETA_GROUP_SIZE - 1) / RTE_ETH_RETA_GROUP_SIZE,
+					    sizeof(struct rte_eth_rss_reta_entry64));
+
+		for (j = 0; j < nr_flow_groups[port_id]; j++) {
+			reta_conf[port_id][j / RTE_ETH_RETA_GROUP_SIZE].mask = 0xFFFFFFFFFFFFFFFFULL;
+			reta_conf[port_id][j / RTE_ETH_RETA_GROUP_SIZE].reta[j % RTE_ETH_RETA_GROUP_SIZE] = j % CFG.num_cpus;
+		}
+	}
+
+	cp_shmem->nr_flow_groups = nr_flow_groups[0];
+	return 0;
+}
+
 static int init_hw(void)
 {
 	int i, ret = 0;
+	int port_id = 0;
 	pthread_t tid;
-	int j;
-	int fg_id;
 
-	// will spawn per-cpu initialization sequence on CPU0
-	ret = init_create_cpu(CFG.cpu[0], 1);
+	RTE_ETH_FOREACH_DEV(port_id) {
+		if (port_id == 0 && dpdk_rss_key_len == 0) {
+			struct rte_eth_dev_info dev_info;
+			struct rte_eth_rss_conf rss_conf;
+
+			ret = rte_eth_dev_info_get(port_id, &dev_info);
+			if (ret == 0 && dev_info.hash_key_size > 0 && dev_info.hash_key_size <= RSS_KEY_MAX_LEN) {
+				memset(&rss_conf, 0, sizeof(rss_conf));
+				rss_conf.rss_key = dpdk_rss_key;
+				rss_conf.rss_key_len = dev_info.hash_key_size;
+
+				ret = rte_eth_dev_rss_hash_conf_get(port_id, &rss_conf);
+				if (ret == 0) {
+					dpdk_rss_key_len = dev_info.hash_key_size;
+					log_info("Queried RSS key from hardware (port %d): %u bytes\n", port_id, dpdk_rss_key_len);
+				} else {
+					log_warn("Failed to query RSS key from port %d: %s\n", port_id, rte_strerror(-ret));
+				}
+			}
+		}
+	}
+
+	ret = create_cpu(CFG.cpu[0], 1);
 	if (ret) {
 		log_err("init: failed to create CPU 0\n");
+		return ret;
+	}
+
+	ret = init_cpu(CFG.cpu[0]);
+	if (ret) {
+		log_err("init: failed to initialize CPU 0\n");
 		return ret;
 	}
 
@@ -451,45 +436,20 @@ static int init_hw(void)
 			usleep(100);
 	}
 
-	for (i = 0; i < CFG.num_ethdev; i++) {
-		struct ix_rte_eth_dev *eth = eth_dev[i];
-
-		if (!eth->data->nb_rx_queues)
-			continue;
-
-		ret = eth_dev_start(eth);
-		if (ret) {
-			log_err("init: failed to start eth%d\n", i);
-			return ret;
-		}
-
-		fg_id = i * ETH_MAX_NUM_FG;
-		for (j = 0; j < eth->data->nb_rx_fgs; j++) {
-			eth_fg_init_cpu(&eth->data->rx_fgs[j]);
-			fgs[fg_id] = &eth->data->rx_fgs[j];
-			fgs[fg_id]->dev_idx = i;
-			fgs[fg_id]->fg_id = fg_id;
-			fg_id++;
-		}
-	}
-
-	nr_flow_groups = eth_dev[0]->data->nb_rx_fgs;
-	cp_shmem->nr_flow_groups = nr_flow_groups;
-
-	mempool_init();
-
-	if (CFG.num_cpus > 1) {
+	if (CFG.num_cpus > 1)
 		pthread_barrier_wait(&start_barrier);
+
+	RTE_ETH_FOREACH_DEV(port_id) {
+		log_info("start NIC (port: %d)\n", port_id);
+		ret = rte_eth_dev_start(port_id);
+		if (ret)
+			panic("init: failed to start eth%d\n", port_id);
+		ret = rte_eth_dev_rss_reta_update(port_id, reta_conf[port_id], nr_flow_groups[port_id]);
+		if (ret)
+			panic("init: failed to update reta table for eth%d\n", port_id);
 	}
 
-	init_fg_cpu();
-	if (ret) {
-		log_err("init: failed to initialize flow groups\n");
-		exit(ret);
-	}
-
-	log_info("init: barrier after al CPU initialization\n");
-
+	log_info("init: barrier after all CPU initialization\n");
 	return 0;
 }
 
@@ -498,7 +458,7 @@ static int init_dune(void)
 #if !defined (NO_DUNE)
 	int ret = dune_init(false);
 	if (ret)
-		return ret;
+		panic("fail to initialize dune\n");
 	dune_register_pgflt_handler(pgflt_handler);
 	return ret;
 #else
@@ -509,7 +469,6 @@ static int init_dune(void)
 static int init_cfg(void)
 {
 	return cfg_init(init_argc, init_argv, &args_parsed);
-
 }
 
 static int init_firstcpu(void)
@@ -521,16 +480,15 @@ static int init_firstcpu(void)
 
 	cpus_active = CFG.num_cpus;
 	cp_shmem->nr_cpus = CFG.num_cpus;
-	if (CFG.num_cpus > 1) {
+	if (CFG.num_cpus > 1)
 		pthread_barrier_init(&start_barrier, NULL, CFG.num_cpus);
-	}
 
 	for (i = 0; i < CFG.num_cpus; i++)
 		cp_shmem->cpu[i] = CFG.cpu[i];
 
 	ret = cpu_init_one(CFG.cpu[0]);
 	if (ret) {
-		log_err("init: failed to initialize CPU 0\n");
+		log_err("init: failed to initialize CPU 0: %s\n", strerror(ret));
 		return ret;
 	}
 
@@ -553,7 +511,6 @@ int init_main(int argc, char *argv[])
 	init_argv = argv;
 
 	log_info("init: starting IX\n");
-
 	log_info("init: cpu phase\n");
 	for (i = 0; init_tbl[i].name; i++)
 		if (init_tbl[i].f) {
@@ -577,8 +534,7 @@ int main(int argc, char *argv[])
 		return ret;
 	}
 
-	log_info("init done\n");
+	log_info("done\n");
 	return 0;
 }
 #endif
-
