@@ -83,7 +83,7 @@ class BufferTest(AppHost):
                     options = dict(modules=str(self.tmp / "modules")) if stack == "caladan" else {}
                     output = self.output(stack, cpus=[1, 2, 3], stack=options)
                     app = output["settings"]["app"]
-                    if stack in ("linux", "gvisor", "ntcp", "tas", "mtcp", "fstack", "vpp"):
+                    if stack in ("linux", "gvisor", "ntcp", "tas", "mtcp", "fstack", "vpp", "demikernel"):
                         self.assertEqual(app["buffers"], dict(value=65536, source="passed"))
                         if stack == "ntcp":
                             config = json.loads((self.dir / "ntcp.json").read_text())
@@ -92,6 +92,10 @@ class BufferTest(AppHost):
                         if stack == "mtcp":
                             self.assertIn("\nmax_num_buffers = 10000\nrcvbuf = 65536\nsndbuf = 65536\n",
                                           (self.dir / "mtcp.conf").read_text())
+                        if stack == "demikernel":
+                            # its field for the window holds at most 65,535
+                            self.assertTrue((self.dir / "catnip.yaml").read_text().endswith(
+                                "\n  receive_window_size: 32768\n  window_scale: 1\n  send_buffer_size: 65536\n"))
                         if stack == "fstack":
                             config = dict(line.split("=", 1) for line in (self.dir / "fstack.ini").read_text().splitlines()
                                           if "=" in line)

@@ -26,7 +26,7 @@ from stacks import StackError  # noqa: E402
 VARIANT = support.store("masstree")
 CELL = dict(app="masstree", stack="linux", ethtool="/ethtool", variant=VARIANT, paths={},
             workload=dict(port=2117, connections=256, logging=False))
-PCI = "0000:03:00.1"
+PCI, MAC = "0000:03:00.1", "52:54:00:51:00:01"
 RDMA = [["mlx5_ib"], ["ib_uverbs"], ["rdma_ucm"]]
 # What every process of a DPDK stack gets, so that EAL's telemetry and leftovers are where the output says.
 EAL = dict(RUNTIME_DIRECTORY="/var/run")
@@ -49,6 +49,9 @@ class Host(unittest.TestCase):
         self.mounts("hugetlbfs /dev/hugepages hugetlbfs rw,relatime,pagesize=2M 0 0")
         self.transparent()
         self.meminfo(2048)
+        port = self.root / "sys/class/net/eno1"
+        port.mkdir(parents=True)
+        (port / "address").write_text(f"{MAC}\n")
         self.libs, self.dpdk = "/libs", "/dpdk"
 
     def pages(self, small, large):

@@ -149,7 +149,7 @@ FIXED_RECEIVE_BUFFERS = {
                 by="IIP_CONF_TCP_RX_BUF_BYTES, rounded up to whole segments (stacks/iip iip/main.c:39)"),
     "demikernel": dict(size=65535, errno="ENOPROTOOPT",
                        by="catnip's default receive_window_size at window scale 0, catnip.yaml naming neither "
-                          "(stacks/demikernel src/rust/runtime/network/config/tcp.rs:204)")}
+                          "(stacks/demikernel src/inetstack/config/tcp.rs:114)")}
 # The stacks that have SO_RCVBUF but refuse a size above `maximum`, which `maximum_by` sets, where Linux clamps
 # it: with `errno` (the source's too), and the connection keeps its receive buffer of `size` bytes, which `by`
 # sets. An SO_RCVBUF they take is no problem, a refusal of a size up to the maximum is. test_guest.py compares
@@ -521,8 +521,8 @@ def size_counts(lines):
 def launched_buffers(stack, argv, env):
     """What a launcher's target runs with where the live tests' has the sizes above, from the files its `argv` names and
     its `env`: the size utcp asks for at least (`requested`), and mTCP's receive buffer (`receive_buffer`), the largest
-    size F-Stack takes (`maximum`), the sizes in Demikernel's catnip.yaml, with what sets the receive buffer (`by`), or
-    that iip takes the request, which it does with IIP_SOCKET_BUFFERS alone (`takes_request`)."""
+    size F-Stack takes (`maximum`), with what sets the receive buffer (`by`), or that iip takes the request, which it does
+    with IIP_SOCKET_BUFFERS alone (`takes_request`). Demikernel's catnip.yaml names no size for SPDK (native.catnip_sizes())."""
     def native(option):
         return Path(re.search(rf"{option}[ =](\S+)", argv[argv.index("--socket-mux-extras") + 1])[1]).read_text()
     target = json.loads(Path(argv[argv.index("--config") + 1]).read_text())
@@ -542,13 +542,6 @@ def launched_buffers(stack, argv, env):
             found["receive_buffer"] = int(space[1])
         else:
             found.update(receive_buffer=64 << 10, by="FreeBSD's initial tcp_recvspace")
-    elif stack == "demikernel":
-        config = Path(env["CONFIG_PATH"]).read_text()
-        sizes = {name: int(size) for name, size in re.findall(r"^  (\w+): (\d+)$", config, re.M)}
-        if sizes:
-            found.update(receive_buffer=sizes["receive_window_size"] << sizes["window_scale"],
-                         send_buffer=sizes["send_buffer_size"], packet_buffers=sizes["body_pool_size"],
-                         by="catnip.yaml's receive_window_size and window_scale (stacks.native.catnip_sizes())")
     elif stack == "iip" and "IIP_SOCKET_BUFFERS" in env:
         found["takes_request"] = True
     return found

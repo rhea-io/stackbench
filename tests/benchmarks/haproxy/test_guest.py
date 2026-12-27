@@ -298,7 +298,7 @@ class HooksTest(ContextTest):
                     (directory / "lib").mkdir()
                     (directory / "lib/librte_net_mlx5.so").write_text("")
                     native = stack_native.configure(stack, owners, directory, passthru, "enp0s3", HOST.ports[0],
-                                                    HOST.requirements)
+                                                    HOST.requirements, mac="52:54:00:51:00:01")
                     ctx = self.context(stack=stack, owners=owners, native=native.to_json(),
                                        kind=stacks.case_kind(stack, owners))
                     st = self.plugin.state(ctx)

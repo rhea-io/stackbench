@@ -197,7 +197,7 @@ LINKS = {
     "ix": dict(archived=("ix_init_global", "ix_init_thread", "ix_socket", "ix_epoll_wait", "ix_shutdown",
                          "ix_get_coreid")),
     "demikernel": dict(library="libdemikernel.so", prefix="demi_",
-                       undefined=("demi_init", "demi_socket", "demi_shutdown", "demi_poll")),
+                       undefined=("demi_init", "demi_socket", "demi_shutdown", "demi_wait_next_n")),
     # the executor's per-worker native TLS blocks and its ordinary libc
     # wrappers, not the errno variant
     "caladan": dict(archived=("runtime_init", "thread_set_fsbase", "thread_yield", "tcp_shutdown"),

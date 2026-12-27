@@ -641,7 +641,8 @@ class CaseRunner:
         directory.mkdir(parents=True, exist_ok=True)
         native = stack_native.configure(self.stack, self.case["owners"], directory, self.paths(),
                                         vfs["server"]["interface"], (self.spec["plugin"]["ports"] or [0])[0],
-                                        self.spec.get("requirements", ()), self.diagnostic, self.site)
+                                        self.spec.get("requirements", ()), self.diagnostic, self.site,
+                                        vfs["server"]["mac"])
         self.record["native"] = native.to_json() | (dict(ntcp_rev=rev, ntcp_input=source, ntcp_mux=shim)
                                                     if self.stack == "ntcp" else {})
         return native

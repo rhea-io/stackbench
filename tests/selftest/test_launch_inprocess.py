@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -197,36 +198,51 @@ maximum_flow=1024
 
 
 class DemikernelTest(Eal):
+    CONFIG = f"""demikernel:
+  local_ipv4_addr: "10.10.1.2"
+  local_link_addr: "{test_launch.MAC}"
+dpdk:
+  eal_init: ["stackbench", "-l", "1", "-n", "4", "-a", "{PCI}", "--proc-type=auto", "--file-prefix=cell"]
+inetstack_config:
+  mtu: 1500
+  enable_jumbo_frames: false
+  udp_checksum_offload: false
+  tcp_checksum_offload: false
+  arp_table: {{}}
+  arp_request_retries: 5
+  arp_request_timeout: 20
+  arp_cache_ttl: 15
+"""
+    # 64 KiB each way
+    SIZES = "  receive_window_size: 32768\n  window_scale: 1\n  send_buffer_size: 65536\n"
+
     def test_masstree(self):
         config = self.dir / "catnip.yaml"
-        env = dict(LIBOS="catnip", CONFIG_PATH=str(config), MTU="1500", MSS="1460")
+        env = dict(LIBOS="catnip", CONFIG_PATH=str(config))
         leftovers = ["/dev/hugepages/cellmap_*", "/dev/hugepages1G/cellmap_*", "/var/run/dpdk/cell", "/var/tmp/dpdk_net_mlx5_*"]
         self.assertEqual(self.launch("demikernel"), self.expected([], env, leftovers))
-        self.assertEqual(config.read_text(), f'''catnip:
-  my_ipv4_addr: "10.10.1.2"
-dpdk:
-  eal_init: ["stackbench", "-l", "1", "-n", "4", "-a", "{PCI}", "--proc-type=primary", "--huge-dir=/dev/hugepages", "--file-prefix=cell"]
-''')
+        self.assertEqual(config.read_text(), self.CONFIG + self.SIZES)
         self.assertEqual(list(self.dir.iterdir()), [config])
-        self.assertEqual(self.launch("demikernel", mtu=9000), self.expected(
-            [], env | dict(MTU="9000", MSS="8960", USE_JUMBO="1"), leftovers))
+        self.assertEqual(self.launch("demikernel", mtu=9000), self.expected([], env, leftovers))
+        self.assertEqual(config.read_text(), self.CONFIG.replace("mtu: 1500", "mtu: 9000").replace(
+            "jumbo_frames: false", "jumbo_frames: true") + self.SIZES)
 
     def test_spdks_buffers(self):
-        # 32 MiB each way: 22983 segments of 1460 bytes, 3745 of 8960, on 16 connections with four packet buffers each
-        for mtu, pool, element in ((1500, 32767 + 16 * 4 * 22983, 2496), (9000, 32767 + 16 * 4 * 3745, 16448)):
+        # 32 MiB don't fit its fixed 8,191 packet buffers: SPDK runs with the authors' own window and send limit
+        for mtu in (1500, 9000):
             with self.subTest(mtu=mtu):
-                argv = self.spdk("demikernel", mtu=mtu)["processes"][0]["argv"]
-                self.assertEqual((self.dir / "catnip.yaml").read_text().partition("dpdk:\n")[0], f'''catnip:
-  my_ipv4_addr: "10.10.1.2"
-  receive_window_size: 32768
-  window_scale: 10
-  send_buffer_size: 33554432
-  body_pool_size: {pool}
-''')
-                # The 4,096 pages of 2 MiB hold that pool, whose buffers (with DPDK's headers) don't cross a page, SPDK's
-                # memory and a hundred for all else
-                pages = -(-pool // ((2 << 20) // element)) + int(argv[argv.index("--mem-size") + 1]) // 2 + 100
-                self.assertLess(pages, 4096)
+                self.spdk("demikernel", mtu=mtu)
+                self.assertNotRegex((self.dir / "catnip.yaml").read_text(), "receive_window_size|window_scale|send_buffer_size")
+
+    def test_every_key_is_one_the_library_reads(self):
+        # its YAML parser passes over a key nobody asks for
+        self.launch("demikernel")
+        root = Path(__file__).resolve().parents[2] / "stacks/demikernel/src"
+        if not root.is_dir():
+            self.skipTest("needs the checkout's stacks/")
+        source = "".join((root / name).read_text() for name in ("demikernel/config.rs", "inetstack/config/tcp.rs"))
+        keys = re.findall(r"^ *(\w+):", (self.dir / "catnip.yaml").read_text(), re.M)
+        self.assertEqual([key for key in keys if f'"{key}"' not in source], [])
 
     def test_refusals(self):
         self.refused("demikernel serves with 1 threads, not 2", "demikernel", cpus=[1, 2], app=dict(threads=2))

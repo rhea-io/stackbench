@@ -162,7 +162,7 @@ class ConfigureTest(unittest.TestCase):
     def configure(self, stack, owners=1, requirements=()):
         # a directory of its own: a test may configure a stack and owner count more than once
         out = Path(tempfile.mkdtemp(prefix=f"{stack}-{owners}-", dir=self.tmp))
-        return native.configure(stack, owners, out, self.paths, "enp0s3", 5353, requirements)
+        return native.configure(stack, owners, out, self.paths, "enp0s3", 5353, requirements, mac="52:54:00:51:00:01")
 
     def test_every_stack(self):
         for stack in TWELVE:
@@ -196,7 +196,11 @@ class ConfigureTest(unittest.TestCase):
                                           GVISOR_GATEWAY="198.18.0.2"))
         demikernel = self.configure("demikernel")
         self.assertEqual(demikernel.env["LIBOS"], "catnip")
-        self.assertIn('"-a", "0000:00:03.0"', Path(demikernel.env["CONFIG_PATH"]).read_text())
+        config = Path(demikernel.env["CONFIG_PATH"]).read_text()
+        self.assertIn('"-a", "0000:00:03.0"', config)
+        self.assertIn('\n  local_link_addr: "52:54:00:51:00:01"\n', config)
+        with self.assertRaisesRegex(stacks.StackError, "names the port's MAC address, which is not known"):
+            native.configure("demikernel", 1, self.tmp, self.paths, "enp0s3", 5353)
         iip = self.configure("iip", 2)
         self.assertEqual(iip.args[:2], ["-l", "0,1"])
 
@@ -1984,7 +1988,7 @@ class RenderTest(unittest.TestCase):
     def render(self, stack, **changes):
         values = dict(address="10.10.1.130", peer="10.10.1.131", prefix=25, pci="0000:03:00.1", interface="eno1",
                       application=[5], daemon=[7, 8][:stacks.helper_count(stack, 1)], housekeeping=[9],
-                      driver="mlx5_core", memory="4G")
+                      driver="mlx5_core", memory="4G", mac="52:54:00:51:00:01")
         out = Path(tempfile.mkdtemp(dir=self.tmp))
         found = native.render(stack, native.Server(**values | changes), out,
                               dict(backendLibs="/libs", custom_dpdk=str(self.tmp / "dpdk")), 7000)
@@ -2046,9 +2050,8 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(seastar[seastar.index("--mtu") + 1], "2026")
         with self.assertRaisesRegex(stacks.StackError, "seastar runs at an MTU of up to 2026, .*, not 2027"):
             self.render("seastar", mtu=2027)
-        demikernel = self.render("demikernel", mtu=9000)[0].env
-        self.assertEqual((demikernel["MTU"], demikernel["MSS"], demikernel["USE_JUMBO"]), ("9000", "8960", "1"))
-        self.assertNotIn("USE_JUMBO", self.render("demikernel")[0].env)
+        self.assertIn("\n  mtu: 9000\n  enable_jumbo_frames: true\n", self.render("demikernel", mtu=9000)[1]["catnip.yaml"])
+        self.assertIn("\n  mtu: 1500\n  enable_jumbo_frames: false\n", self.render("demikernel")[1]["catnip.yaml"])
         self.assertEqual(json.loads(self.render("ntcp", mtu=9000)[1]["ntcp.json"])["mtu"], 9000)
         self.assertIn("\nhost_mtu 9000\n", self.render("caladan", mtu=9000)[1]["runtime.config"])
         with self.assertRaisesRegex(stacks.StackError, "tas runs at MTU 1500, not 9000"):

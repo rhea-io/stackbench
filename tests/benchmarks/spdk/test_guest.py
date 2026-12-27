@@ -950,27 +950,23 @@ class WindowsTest(unittest.TestCase):
             effective, problems = judge("fstack", *extras)
             self.assertEqual((effective["maximum"], effective["receive_buffer"], problems), (7456540, 65536, []))
 
-    def test_a_refusal_is_judged_against_catnips_configuration_where_the_launcher_starts_it(self):
+    def test_demikernel_is_judged_by_the_authors_window_where_the_launcher_starts_it(self):
         with tempfile.TemporaryDirectory() as scratch:
             config = HOST.guest_config(CASES["linux-2"], {}) | dict(socket_buffers=32 << 20)
             (Path(scratch) / "config.json").write_text(json.dumps(spdk_server.target_config(config, "198.18.0.1")))
-            server = stack_native.Server(address="198.18.0.1", peer="198.18.0.2", prefix=24, pci="0000:00:03.0",
-                                         interface="enp0s3", application=[0], connections=16, buffers=32 << 20)
-            for buffers, sizes in ((server.buffers, dict(receive_buffer=32 << 20, send_buffer=32 << 20,
-                                                         packet_buffers=1503679)), (None, {})):
-                with self.subTest(buffers=buffers):
-                    native = stack_native.render("demikernel", replace(server, buffers=buffers), scratch, {}, 4420)
-                    launched = guest_module.launched_buffers(
-                        "demikernel", ["nvmf_tgt_userspace", "--config", f"{scratch}/config.json"], native.env)
-                    by = launched.pop("by", None)
-                    self.assertEqual(launched, dict(requested=32 << 20) | sizes)
-                    # what SPDK's transport asks for with commands of 128 KiB
-                    asked = REFUSED.replace("33344", str(1 << 20))
-                    record = guest_module.socket_buffers(asked, "demikernel", launched=launched | (dict(by=by) if by else {}))
-                    self.assertEqual((record["effective"]["receive_buffer"], record["effective"]["covers_request"]),
-                                     (sizes.get("receive_buffer", 65535), bool(sizes)))
-                    self.assertEqual("catnip.yaml naming neither" in record["effective"]["by"], not sizes)
-                    self.assertEqual(len(guest_module.receive_buffer_problems(record, "demikernel")), 0 if sizes else 1)
+            native = stack_native.render("demikernel", stack_native.Server(
+                address="198.18.0.1", peer="198.18.0.2", prefix=24, pci="0000:00:03.0", interface="enp0s3", application=[0],
+                connections=16, buffers=32 << 20, mac="52:54:00:51:00:01"), Path(scratch), {}, 4420)
+            self.assertNotRegex(Path(native.env["CONFIG_PATH"]).read_text(), "receive_window_size|window_scale|send_buffer_size")
+            launched = guest_module.launched_buffers(
+                "demikernel", ["nvmf_tgt_userspace", "--config", f"{scratch}/config.json"], native.env)
+            self.assertEqual(launched, dict(requested=32 << 20))
+            # what SPDK's transport asks for with commands of 4 KiB in the capsule, and of 128 KiB
+            for size, problems in ((33344, 0), (1 << 20, 1)):
+                record = guest_module.socket_buffers(REFUSED.replace("33344", str(size)), "demikernel", launched=launched)
+                self.assertEqual((record["effective"]["receive_buffer"], record["effective"]["covers_request"]), (65535, not problems))
+                self.assertIn("catnip.yaml naming neither", record["effective"]["by"])
+                self.assertEqual(len(guest_module.receive_buffer_problems(record, "demikernel")), problems)
 
     def test_iip_takes_the_request_under_its_launchers_setting_alone(self):
         took = "utcp buffers: source port 1 owner 0 requested 33554432 SO_RCVBUF 33554504 (errno 0) SO_SNDBUF 33554432 (errno 0)\n"
@@ -1088,7 +1084,7 @@ BUFFER_SIZES = {"caladan": ("runtime/net/tcp.h", r"^#define TCP_DEFAULT_WIN\s+(\
                 "seastar": ("include/seastar/net/tcp.hh", r"^ +size_t max_receive_buf_size = (\w+);$"),
                 "vpp": ("src/vcl/vcl_cfg.c", r"^  vcl_cfg->rx_fifo_size = \((1 << \d+)\);$"),
                 "iip": ("iip/main.c", r"^#define IIP_CONF_TCP_RX_BUF_BYTES\s+\((\d+)U\)"),
-                "demikernel": ("src/rust/runtime/network/config/tcp.rs", r"^ +receive_window_size: (0x\w+),$"),
+                "demikernel": ("src/inetstack/config/tcp.rs", r"^ +receive_window_size: (0x\w+),$"),
                 "mtcp": ("mtcp/src/core.c", r"RBManagerCreate\(mtcp, (CONFIG\.rcvbuf_size), "),
                 "tas": ("tas/config.c", r"parse_int64\(optarg, &(c->tcp_rxbuf_len)\)"),
                 "fstack": ("config.ini", r"^net\.inet\.tcp\.recvspace=(\d+)$")}
@@ -1142,7 +1138,7 @@ class ReceiveBuffersSourceTest(unittest.TestCase):
         for stack in names:
             with tempfile.TemporaryDirectory() as scratch:
                 native = stack_native.configure(stack, 1, scratch, dict(backendLibs=scratch, custom_dpdk=scratch), "enp0s3",
-                                                4420)
+                                                4420, mac="52:54:00:51:00:01")
                 texts[stack] = "\n".join([Path(name).read_text() for name in native.files] + native.args
                                          + (native.daemon.argv if native.daemon else []))
         return texts
