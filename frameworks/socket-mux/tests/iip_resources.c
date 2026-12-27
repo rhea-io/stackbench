@@ -14,6 +14,9 @@ static int lro_dev_info_get(uint16_t port, struct rte_eth_dev_info *info)
 }
 #define rte_eth_dev_info_get(port, info) lro_dev_info_get(port, info)
 #include "../src/iip.c"
+/* Release has no assertions in the adapter; the test keeps its own. */
+#undef NDEBUG
+#include <assert.h>
 #include <sys/wait.h>
 
 static void intrinsic_options(void)

@@ -9,6 +9,9 @@ static uint16_t peers_receive(struct rte_mbuf **frames, uint16_t count);
 #define rte_eth_tx_prepare(port, queue, frames, count) (count)
 #define rte_eth_tx_burst(port, queue, frames, count) peers_receive(frames, count)
 #include "../src/iip.c"
+/* Release has no assertions in the adapter; the test keeps its own. */
+#undef NDEBUG
+#include <assert.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 
