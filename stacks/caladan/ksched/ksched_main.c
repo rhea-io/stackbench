@@ -30,7 +30,6 @@
 #include "ksched.h"
 #include "uintr.h"
 #include "defs.h"
-#include "../iokernel/pmc.h"
 
 #define CORE_PERF_GLOBAL_CTRL_ENABLE_PMC_0 (0x1)
 #define CORE_PERF_GLOBAL_CTRL_ENABLE_PMC_1 (0x2)
@@ -40,6 +39,11 @@
 #endif
 
 #define PF_KSCHED_PARKED PF__HOLE__40000000
+
+/* Leave performance counters to external monitors unless explicitly enabled. */
+static bool enable_pmu;
+module_param(enable_pmu, bool, 0444);
+MODULE_PARM_DESC(enable_pmu, "Enable ksched PMU setup and sampling (default: off)");
 
 /* the character device that provides the ksched IOCTL interface */
 static struct cdev ksched_cdev;
@@ -380,9 +384,9 @@ static void ksched_ipi(void *unused)
 		smp_store_release(&s->sig, 0);
 	}
 
-	/* check if a performance counter has been requested */
+	/* Disabled PMU requests stay pending; do not publish a fake sample. */
 	tmp = smp_load_acquire(&s->pmc);
-	if (tmp != 0) {
+	if (enable_pmu && tmp != 0) {
 		s->pmcval = ksched_measure_pmc(READ_ONCE(s->pmcsel));
 		s->pmctsc = rdtsc();
 		smp_store_release(&s->pmc, 0);
@@ -532,6 +536,9 @@ static void __exit ksched_cpuidle_unhijack(void)
 
 static void __init ksched_init_pmc(void *arg)
 {
+	if (!enable_pmu)
+		return;
+
 	wrmsrl(MSR_CORE_PERF_FIXED_CTR_CTRL, 0x333);
 	wrmsrl(MSR_CORE_PERF_GLOBAL_CTRL,
 	       CORE_PERF_GLOBAL_CTRL_ENABLE_PMC_0 |
