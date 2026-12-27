@@ -10,7 +10,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -99,16 +98,10 @@ func TestSizeBuffersAsStockRunsc(t *testing.T) {
 	}
 }
 
-// newPairLink builds the bridge's link on one end of a socketpair. A socketpair
-// can't hold a PACKET_RX_RING, so the link reads it with the readv dispatcher;
-// its other options are linkOptions'.
+// Exercise the production receive path over a socket pair.
 func newPairLink(t *testing.T, fd, mtu int, mac net.HardwareAddr) stack.LinkEndpoint {
 	t.Helper()
-	opts, err := linkOptions(fd, mtu, mac)
-	if err != nil {
-		t.Fatal(err)
-	}
-	opts.PacketDispatchMode = fdbased.Readv
+	opts := linkOptions(fd, mtu, mac)
 	link, err := fdbased.New(opts)
 	if err != nil {
 		t.Fatal(err)
@@ -129,7 +122,7 @@ func packetSocket(t *testing.T) int {
 		t.Skip("lo is down")
 	}
 	protocol := int((uint16(unix.ETH_P_ALL)<<8)&0xff00 | uint16(unix.ETH_P_ALL)>>8)
-	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, protocol)
+	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 0)
 	if err == unix.EPERM {
 		t.Skip("no CAP_NET_RAW")
 	}
@@ -143,195 +136,19 @@ func packetSocket(t *testing.T) int {
 	return fd
 }
 
-// The link dispatches with PacketMMap on a kernel at least 5.6 and with
-// RecvMMsg below it, as stock runsc does.
+func TestPacketSocketWithoutRing(t *testing.T) {
+	fd := packetSocket(t)
+	link := newPairLink(t, fd, 1500, net.HardwareAddr{2, 0, 0, 0, 0, 1})
+	defer link.Close()
+	if _, err := unix.Mmap(fd, 0, 4096, unix.PROT_READ, unix.MAP_SHARED); err != unix.EINVAL {
+		t.Fatalf("mmap on a socket without a ring: %v, want EINVAL", err)
+	}
+}
+
 func TestDispatchModeAsStockRunsc(t *testing.T) {
-	for _, tc := range []struct {
-		release string
-		want    fdbased.PacketDispatchMode
-		stderr  string
-	}{
-		{"6.12.19-vanilla-generic", fdbased.PacketMMap, ""},
-		{"5.6.0", fdbased.PacketMMap, ""},
-		{"5.10", fdbased.PacketMMap, ""},
-		{"10.0.1", fdbased.PacketMMap, ""},
-		{"5.5.19", fdbased.RecvMMsg, "gvisor: host kernel version < 5.6, falling back to RecvMMsg dispatch\n"},
-		{"4.19.0-26-amd64", fdbased.RecvMMsg, "gvisor: host kernel version < 5.6, falling back to RecvMMsg dispatch\n"},
-	} {
-		var got fdbased.PacketDispatchMode
-		var err error
-		stderr := captureStderr(t, func() { got, err = dispatchMode(tc.release) })
-		if err != nil || got != tc.want || stderr != tc.stderr {
-			t.Fatalf("dispatchMode(%q) = %v, %v, stderr %q; want %v, stderr %q", tc.release, got, err, stderr, tc.want, tc.stderr)
-		}
-	}
-	for _, release := range []string{"", "6", "linux"} {
-		if got, err := dispatchMode(release); err == nil {
-			t.Fatalf("dispatchMode(%q) = %v, want an error", release, got)
-		}
-	}
-	release, err := hostRelease()
-	if err != nil {
-		t.Fatal(err)
-	}
-	want, err := dispatchMode(release)
-	if err != nil {
-		t.Fatal(err)
-	}
-	opts, err := linkOptions(-1, 1500, net.HardwareAddr{2, 0, 0, 0, 0, 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if opts.PacketDispatchMode != want {
-		t.Fatalf("link dispatch mode %v on kernel %s, want %v", opts.PacketDispatchMode, release, want)
-	}
-}
-
-// On a packet socket, the link's options set up and map a PACKET_RX_RING, after
-// the PACKET_FANOUT that fdbased.New sets first. A second ring request then
-// fails with EBUSY (Linux v6.12 af_packet.c packet_set_ring: :4485-4488 for a
-// mapped ring, :4497-4499 for an existing one); without a ring it succeeds.
-func TestPacketMMapRingOnPacketSocket(t *testing.T) {
-	fd := packetSocket(t)
-	release, err := hostRelease()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mode, err := dispatchMode(release); err != nil || mode != fdbased.PacketMMap {
-		t.Skipf("dispatch mode %v, %v on kernel %s", mode, err, release)
-	}
-	opts, err := linkOptions(fd, 1500, net.HardwareAddr{2, 0, 0, 0, 0, 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Never attached, so no dispatcher goroutine reads the ring.
-	if _, err := fdbased.New(opts); err != nil {
-		t.Fatal(err)
-	}
-	req := unix.TpacketReq{Block_size: 65664 * 32, Block_nr: 32, Frame_size: 65664, Frame_nr: 1024}
-	if err := unix.SetsockoptTpacketReq(fd, unix.SOL_PACKET, unix.PACKET_RX_RING, &req); err != unix.EBUSY {
-		t.Fatalf("second PACKET_RX_RING: %v, want EBUSY from the link's ring", err)
-	}
-}
-
-// ringFrames is the PacketMMap ring's frame count: 32 blocks of 32 frames, set
-// for equal resources in place of runsc's 32 frames (fdbased/mmap.go).
-const ringFrames = 1024
-
-// The link's ring is 1,024 frames of 65,664 B: packet_mmap maps only the whole
-// ring (Linux v6.8 af_packet.c:4567-4577), so a mapping of that size succeeds
-// and one of runsc's 32-frame ring fails with EINVAL. With nothing reading it,
-// the ring fills with exactly 1,024 frames and the kernel drops the rest; the
-// attached dispatcher then delivers all 1,024, reading every block.
-func TestPacketMMapRingHolds1024Frames(t *testing.T) {
-	fd := packetSocket(t)
-	release, err := hostRelease()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mode, err := dispatchMode(release); err != nil || mode != fdbased.PacketMMap {
-		t.Skipf("dispatch mode %v, %v on kernel %s", mode, err, release)
-	}
-	mac := net.HardwareAddr{2, 0, 0, 0, 0, 1}
-	opts, err := linkOptions(fd, 1500, mac)
-	if err != nil {
-		t.Fatal(err)
-	}
-	link, err := fdbased.New(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := unix.Mmap(fd, 0, 65664*32, unix.PROT_READ, unix.MAP_SHARED); err != unix.EINVAL {
-		t.Fatalf("mmap of a 32-frame ring: %v, want EINVAL", err)
-	}
-	ring, err := unix.Mmap(fd, 0, 65664*ringFrames, unix.PROT_READ, unix.MAP_SHARED)
-	if err != nil {
-		t.Fatalf("mmap of a %d-frame ring: %v", ringFrames, err)
-	}
-	defer unix.Munmap(ring)
-
-	sender := packetSocket(t)
-	lo, err := net.InterfaceByName("lo")
-	if err != nil {
-		t.Fatal(err)
-	}
-	const etherType = 0x88b5 // IEEE 802 local experimental
-	frame := make([]byte, 64)
-	copy(frame, mac)
-	copy(frame[6:], mac)
-	frame[12], frame[13] = etherType>>8, etherType&0xff
-	to := &unix.SockaddrLinklayer{Protocol: htons(etherType), Ifindex: lo.Index}
-	for i := 0; i < ringFrames+1000; i++ {
-		frame[14], frame[15] = byte(i>>8), byte(i)
-		if err := unix.Sendto(sender, frame, 0, to); err != nil {
-			t.Fatalf("frame %d: %v", i, err)
-		}
-	}
-	full := 0
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		full = 0
-		for i := 0; i < ringFrames; i++ {
-			// tp_status is the first word of each TPACKET_V1 frame header.
-			if atomic.LoadUint32((*uint32)(unsafe.Pointer(&ring[i*65664])))&unix.TP_STATUS_USER != 0 {
-				full++
-			}
-		}
-		if full == ringFrames {
-			break
-		}
-	}
-	if full != ringFrames {
-		t.Fatalf("%d ring frames hold a packet, want %d", full, ringFrames)
-	}
-	st, err := unix.GetsockoptTpacketStats(fd, unix.SOL_PACKET, unix.PACKET_STATISTICS)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Packets < ringFrames+1000 || st.Packets-st.Drops != ringFrames {
-		t.Fatalf("tp_packets=%d tp_drops=%d, want %d kept of at least %d", st.Packets, st.Drops, ringFrames, ringFrames+1000)
-	}
-
-	d := &countingDispatcher{}
-	link.Attach(d)
-	defer link.Attach(nil)
-	for deadline := time.Now().Add(5 * time.Second); d.n.Load() < ringFrames && time.Now().Before(deadline); {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if n, bad := d.n.Load(), d.bad.Load(); n != ringFrames || bad != 0 {
-		t.Fatalf("dispatcher delivered %d frames (%d not ours), want %d", n, bad, ringFrames)
-	}
-}
-
-func htons(v uint16) uint16 { return v<<8 | v>>8 }
-
-// countingDispatcher counts the frames the link delivers, and those that are not
-// TestPacketMMapRingHolds1024Frames' 50 B payloads.
-type countingDispatcher struct {
-	n, bad atomic.Int64
-}
-
-func (d *countingDispatcher) DeliverNetworkPacket(p tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
-	if p != 0x88b5 || pkt.Data().Size() != 50 {
-		d.bad.Add(1)
-	}
-	d.n.Add(1)
-}
-
-func (*countingDispatcher) DeliverLinkPacket(tcpip.NetworkProtocolNumber, *stack.PacketBuffer) {}
-
-// The bridge prints the ring geometry fdbased requests, or that it has no ring.
-func TestReportRing(t *testing.T) {
-	for _, tc := range []struct {
-		mode fdbased.PacketDispatchMode
-		want string
-	}{
-		{fdbased.PacketMMap, "gvisor packet_mmap ring: frames=1024 frame_size=65664 block_size=2101248 blocks=32 bytes=67239936\n"},
-		{fdbased.RecvMMsg, "gvisor packet_mmap ring: off (dispatch=RecvMMsg)\n"},
-		{fdbased.Readv, "gvisor packet_mmap ring: off (dispatch=Readv)\n"},
-	} {
-		if got := captureStderr(t, func() { reportRing(tc.mode) }); got != tc.want {
-			t.Fatalf("reportRing(%v) printed %q, want %q", tc.mode, got, tc.want)
-		}
+	opts := linkOptions(-1, 1500, net.HardwareAddr{2, 0, 0, 0, 0, 1})
+	if opts.PacketDispatchMode != fdbased.RecvMMsg {
+		t.Fatal(opts.PacketDispatchMode)
 	}
 }
 
@@ -346,6 +163,7 @@ func TestChecksumOffloadAsStockRunsc(t *testing.T) {
 	defer unix.Close(fds[1])
 	// Never attached, so no dispatcher goroutine reads fds[0].
 	link := newPairLink(t, fds[0], 1500, net.HardwareAddr{2, 0, 0, 0, 0, 1})
+	defer link.Close()
 	caps := link.Capabilities()
 	if caps&stack.CapabilityRXChecksumOffload == 0 || caps&stack.CapabilityTXChecksumOffload != 0 {
 		t.Fatalf("capabilities %#x: want RX checksum offload and not TX", caps)
@@ -373,7 +191,7 @@ func (l *blockingLink) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Err
 // 1000 packets, which the qdisc's goroutines write to the link.
 func TestFIFOQDiscAsStockRunsc(t *testing.T) {
 	link := &blockingLink{Endpoint: channel.New(0, 1500, ""), entered: make(chan int, 1), release: make(chan struct{})}
-	s, n := newStack()
+	s, n := newStack(nil)
 	if n != 0 {
 		t.Fatal(n)
 	}
@@ -381,7 +199,7 @@ func TestFIFOQDiscAsStockRunsc(t *testing.T) {
 	if n := configure(s, link, q, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{}); n != 0 {
 		t.Fatal(n)
 	}
-	defer stopStack(s, link)
+	defer s.Destroy()
 	// The NIC's qdisc (stack/nic.go:79), which netstack exports nowhere.
 	qdisc := reflect.ValueOf(s).Elem().FieldByName("nics").MapIndex(reflect.ValueOf(tcpip.NICID(1))).Elem().FieldByName("qDisc").Elem()
 	if got := qdisc.Type().String(); got != "*fifo.discipline" {

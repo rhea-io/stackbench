@@ -108,7 +108,7 @@ func (r *relay) record(frame []byte) {
 type senderState struct {
 	sackPermitted  bool
 	sndUna, sndNxt seqnum.Value
-	rack           stack.TCPRACKState
+	rack           tcp.TCPRACKState
 	gso            stack.GSOType
 }
 
@@ -127,12 +127,11 @@ func gsoType(t *testing.T, ep tcpip.Endpoint) stack.GSOType {
 // the relay holds the other end.
 type fdLink struct {
 	s      *stack.Stack
-	link   stack.LinkEndpoint
 	fd     int
 	peerFD int
 }
 
-func newFDLink(t *testing.T, mtu int, mac net.HardwareAddr, address string) fdLink {
+func newFDLink(t *testing.T, mtu int, mac net.HardwareAddr, address string, probe tcp.TCPProbeFunc) fdLink {
 	t.Helper()
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
@@ -142,7 +141,7 @@ func newFDLink(t *testing.T, mtu int, mac net.HardwareAddr, address string) fdLi
 	if got := link.MTU(); got != uint32(mtu) {
 		t.Fatalf("fdbased MTU %d want %d", got, mtu)
 	}
-	s, n := newStack()
+	s, n := newStack(probe)
 	if n != 0 {
 		t.Fatal(n)
 	}
@@ -150,12 +149,12 @@ func newFDLink(t *testing.T, mtu int, mac net.HardwareAddr, address string) fdLi
 	if n := configure(s, link, qdisc, netip.MustParsePrefix(address), netip.Addr{}); n != 0 {
 		t.Fatal(n)
 	}
-	return fdLink{s: s, link: link, fd: fds[0], peerFD: fds[1]}
+	return fdLink{s: s, fd: fds[0], peerFD: fds[1]}
 }
 
 // close stops the stack as fini does, while the relay may still deliver frames.
 func (l fdLink) close() {
-	stopStack(l.s, l.link)
+	l.s.Destroy()
 	unix.Close(l.fd)
 }
 
@@ -178,8 +177,23 @@ func waitFor(t *testing.T, q *waiter.Queue, mask waiter.EventMask, ready func() 
 // once all its data is acknowledged.
 func transferOverMTU(t *testing.T, mtu int) (client, server tcpTrace, sender senderState) {
 	macA, macB := net.HardwareAddr{2, 0, 0, 0, 0, 1}, net.HardwareAddr{2, 0, 0, 0, 0, 2}
-	a := newFDLink(t, mtu, macA, "10.0.0.1/24")
-	b := newFDLink(t, mtu, macB, "10.0.0.2/24")
+	// The probe sees the client endpoint's state after each segment it handles.
+	var probeMu sync.Mutex
+	var probed senderState
+	acked := make(chan struct{}, 1)
+	probe := func(st *tcp.TCPEndpointState) {
+		probeMu.Lock()
+		probed = senderState{sackPermitted: st.SACKPermitted, sndUna: st.Sender.SndUna, sndNxt: st.Sender.SndNxt, rack: st.Sender.RACKState}
+		probeMu.Unlock()
+		if st.Sender.SndUna == st.Sender.SndNxt {
+			select {
+			case acked <- struct{}{}:
+			default:
+			}
+		}
+	}
+	a := newFDLink(t, mtu, macA, "10.0.0.1/24", probe)
+	b := newFDLink(t, mtu, macB, "10.0.0.2/24", nil)
 	r := &relay{trace: make(map[tcpip.LinkAddress]*tcpTrace), t: t}
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -193,21 +207,6 @@ func transferOverMTU(t *testing.T, mtu int) (client, server tcpTrace, sender sen
 		unix.Close(b.peerFD)
 	})
 	sa, sb := a.s, b.s
-	// The probe sees the client endpoint's state after each segment it handles.
-	var probeMu sync.Mutex
-	var probed senderState
-	acked := make(chan struct{}, 1)
-	sa.AddTCPProbe(func(st *stack.TCPEndpointState) {
-		probeMu.Lock()
-		probed = senderState{sackPermitted: st.SACKPermitted, sndUna: st.Sender.SndUna, sndNxt: st.Sender.SndNxt, rack: st.Sender.RACKState}
-		probeMu.Unlock()
-		if st.Sender.SndUna == st.Sender.SndNxt {
-			select {
-			case acked <- struct{}{}:
-			default:
-			}
-		}
-	})
 
 	var lq, cq waiter.Queue
 	listener, e := sb.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &lq)
@@ -314,7 +313,7 @@ func TestTCPSegmentsFollowLinkMTU(t *testing.T) {
 	for _, tc := range []struct{ mtu, mss, payload int }{
 		{1500, 1460, 1420},
 		{9000, 8960, 8920},
-		{ipv4.MaxTotalSize, 65495, stack.GvisorGSOMaxSize - header.TCPTotalHeaderMaximumSize - 1},
+		{ipv4.MaxTotalSize, 65495, tcpip.GVisorGSOMaxSize - header.TCPTotalHeaderMaximumSize - 1},
 	} {
 		t.Run(fmt.Sprint(tc.mtu), func(t *testing.T) {
 			client, server, _ := transferOverMTU(t, tc.mtu)
@@ -334,7 +333,7 @@ func TestTCPSegmentsFollowLinkMTU(t *testing.T) {
 // both SYNs on the wire carry SACK-permitted, the connection negotiates it,
 // and so RACK, the protocol's default recovery, is in effect for the sender.
 func TestSACKAsStockRunsc(t *testing.T) {
-	s, n := newStack()
+	s, n := newStack(nil)
 	if n != 0 {
 		t.Fatal(n)
 	}

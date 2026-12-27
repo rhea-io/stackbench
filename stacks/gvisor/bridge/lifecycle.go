@@ -1,4 +1,5 @@
 // Copyright (c) 2025-2026 Minhu Wang
+// Modified for StackBench
 // Licensed under the MIT license; see LICENSE at the root of the repository.
 //
 // The parts that quote or follow gVisor's runsc name its files and keep its notice (runsc/boot/network.go,
@@ -26,9 +27,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"regexp"
 	"runtime"
-	"strconv"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
@@ -46,27 +45,9 @@ import (
 // qdiscQueueLen is the capacity in packets of each FIFO queue, as in stock runsc.
 const qdiscQueueLen = 1000
 
-// newQDisc is the egress qdisc of the NIC on the packet socket: a FIFO of
-// GOMAXPROCS queues of 1000 packets each, as stock runsc (at d272e9e5) gives
-// its fdbased links by default:
-//
-//	runsc/config/flags.go:120
-//	flagSet.Var(queueingDisciplinePtr(QDiscFIFO), "qdisc", "specifies which queueing discipline to apply by default to the non loopback nics used by the sandbox.")
-//	runsc/boot/network.go:339-345
-//	var qDisc stack.QueueingDiscipline
-//	switch link.QDisc {
-//	case config.QDiscNone:
-//	case config.QDiscFIFO:
-//		log.Infof("Enabling FIFO QDisc on %q", link.Name)
-//		qDisc = fifo.New(sniffEP, runtime.GOMAXPROCS(0), 1000)
-//	}
-//
-// runsc's sniffEP wraps the fdbased endpoint in a sniffer and a packetsocket
-// endpoint, which pass writes through; here the qdisc writes to link through a
-// txWriter, which counts the writes link fails.
+// runsc/boot/network.go uses one FIFO queue per processor.
 func newQDisc(link stack.LinkWriter) (stack.QueueingDiscipline, *txWriter) {
 	tx := &txWriter{link: link}
-	// runsc wraps its link in sniffer and packetsocket endpoints (runsc/boot/network.go:322-336): not copied, since both pass writes through and return the lower link's result (sniffer.go:165-169, packetsocket.go:50-55 at d272e9e5); no other reason recorded.
 	return fifo.New(tx, runtime.GOMAXPROCS(0), qdiscQueueLen), tx
 }
 
@@ -104,15 +85,15 @@ func configure(s *stack.Stack, link stack.LinkEndpoint, qdisc stack.QueueingDisc
 		if qdisc != nil {
 			qdisc.Close()
 		}
+		link.Close()
 		return errno(e)
 	}
-	addr := tcpip.AddrFrom4(prefix.Addr().As4())
-	if e := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: header.IPv4ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: addr, PrefixLen: prefix.Bits()}}, stack.AddressProperties{}); e != nil {
+	if e := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: header.IPv4ProtocolNumber, AddressWithPrefix: prefix}, stack.AddressProperties{}); e != nil {
 		return errno(e)
 	}
-	routes := []tcpip.Route{{Destination: (tcpip.AddressWithPrefix{Address: addr, PrefixLen: prefix.Bits()}).Subnet(), NIC: 1}}
+	routes := []tcpip.Route{{Destination: prefix.Masked(), NIC: 1}}
 	if gateway.IsValid() {
-		routes = append(routes, tcpip.Route{Destination: header.IPv4EmptySubnet, Gateway: tcpip.AddrFrom4(gateway.As4()), NIC: 1})
+		routes = append(routes, tcpip.Route{Destination: header.IPv4EmptySubnet, Gateway: gateway, NIC: 1})
 	}
 	s.SetRouteTable(routes)
 	return 0
@@ -171,9 +152,7 @@ func checkOffloads(name string) int {
 
 // maxMTU is the largest MTU whose frames fdbased's readv and recvmmsg
 // dispatchers read whole: they read into the fdbased.BufConfig buffers and cannot
-// tell a longer frame was cut. The PacketMMap dispatcher's 65664 B ring frames
-// (fdbased/mmap.go:64) hold any such frame after the kernel's 66 B TPACKET_V1
-// offset.
+// tell a longer frame was cut.
 func maxMTU() int {
 	frame := 0
 	for _, n := range fdbased.BufConfig {
@@ -190,41 +169,7 @@ func checkMTU(name string, mtu int) int {
 	return 0
 }
 
-// packetBufSize is the size sizeBuffers asks for on the packet socket's receive
-// and send buffers, as stock runsc (at d272e9e5) does:
-//
-//	runsc/sandbox/network.go:401-423
-//	// Use SO_RCVBUFFORCE/SO_SNDBUFFORCE because on linux the receive/send buffer
-//	// for an AF_PACKET socket is capped by "net.core.rmem_max/wmem_max".
-//	// wmem_max/rmem_max default to a unusually low value of 208KB. This is too
-//	// low for gVisor to be able to receive packets at high throughputs without
-//	// incurring packet drops.
-//	const bufSize = 4 << 20 // 4MB.
-//
-//	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, bufSize); err != nil {
-//		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, bufSize)
-//		sz, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF)
-//
-//		if sz < bufSize {
-//			log.Warningf("Failed to increase rcv buffer to %d on SOCK_RAW on %s. Current buffer %d: %v", bufSize, iface.Name, sz, err)
-//		}
-//	}
-//
-//	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, bufSize); err != nil {
-//		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, bufSize)
-//		sz, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF)
-//		if sz < bufSize {
-//			log.Warningf("Failed to increase snd buffer to %d on SOCK_RAW on %s. Current buffer %d: %v", bufSize, iface.Name, sz, err)
-//		}
-//	}
-//
-// With the PacketMMap dispatcher the receive buffer doesn't decide RX loss:
-// Linux checks only for a free ring frame there (v6.12 af_packet.c:1342-1365,
-// 2346-2349) and reads sk_rcvbuf only for PACKET_COPY_THRESH copies (:2381-2382),
-// which fdbased doesn't set. The send buffer bounds the frames the qdisc has
-// sent that the NIC hasn't freed yet: past it packet_snd's allocation fails with
-// EAGAIN under MSG_DONTWAIT (af_packet.c:2994, 3089), and the qdisc drops the
-// rest of its batch.
+// runsc/sandbox/network.go createSocket requests 4 MiB per direction.
 const packetBufSize = 4 << 20
 
 // sizeBuffers sizes the packet socket's buffers as stock runsc does, then
@@ -254,66 +199,7 @@ func sizeBuffers(fd int, name string) int {
 	return 0
 }
 
-// dispatchMode picks the inbound dispatcher as stock runsc does for its fdbased
-// links (runsc at d272e9e5, runsc/boot/network.go:276-286):
-//
-//	// Choose a dispatch mode.
-//	dispatchMode := fdbased.RecvMMsg
-//	version, err := hostos.KernelVersion()
-//	if err != nil {
-//		return err
-//	}
-//	if version.AtLeast(5, 6) {
-//		dispatchMode = fdbased.PacketMMap
-//	} else {
-//		log.Infof("Host kernel version < 5.6, falling back to RecvMMsg dispatch")
-//	}
-//
-// release is a uname release; it is read as pkg/hostos.KernelVersion reads it,
-// by its first [0-9]+\.[0-9]+(\.[0-9]+)?.
-func dispatchMode(release string) (fdbased.PacketDispatchMode, error) {
-	m := regexp.MustCompile(`([0-9]+)\.([0-9]+)(\.[0-9]+)?`).FindStringSubmatch(release)
-	if m == nil {
-		return 0, fmt.Errorf("invalid version found in release %q", release)
-	}
-	major, err := strconv.Atoi(m[1])
-	if err != nil {
-		return 0, err
-	}
-	minor, err := strconv.Atoi(m[2])
-	if err != nil {
-		return 0, err
-	}
-	if major > 5 || major == 5 && minor >= 6 {
-		return fdbased.PacketMMap, nil
-	}
-	fmt.Fprintf(os.Stderr, "gvisor: host kernel version < 5.6, falling back to RecvMMsg dispatch\n")
-	return fdbased.RecvMMsg, nil
-}
-
-// reportRing prints, once at init, the PACKET_RX_RING geometry the PacketMMap
-// dispatcher requests (fdbased.PacketMMapRing, the constants its tPacketReq is
-// built from), or that the link reads without a ring.
-func reportRing(mode fdbased.PacketDispatchMode) {
-	if mode != fdbased.PacketMMap {
-		fmt.Fprintf(os.Stderr, "gvisor packet_mmap ring: off (dispatch=%v)\n", mode)
-		return
-	}
-	frameSize, blockSize, blocks, frames := fdbased.PacketMMapRing()
-	fmt.Fprintf(os.Stderr, "gvisor packet_mmap ring: frames=%d frame_size=%d block_size=%d blocks=%d bytes=%d\n",
-		frames, frameSize, blockSize, blocks, blockSize*blocks)
-}
-
-// reportSizes prints, once at init, the sizes in effect: the frames the receive
-// queue holds, which the kernel took as requested or fdbased.New failed, and s's
-// range of each TCP buffer, in bytes. The window is half of a receive buffer
-// (rcvAdvWndScale, endpoint.go:68-71, 1241-1243).
-func reportSizes(mode fdbased.PacketDispatchMode, s *stack.Stack) int {
-	frames := "none"
-	if mode == fdbased.PacketMMap {
-		_, _, _, n := fdbased.PacketMMapRing()
-		frames = strconv.Itoa(n)
-	}
+func reportSizes(s *stack.Stack) int {
 	var send tcpip.TCPSendBufferSizeRangeOption
 	var receive tcpip.TCPReceiveBufferSizeRangeOption
 	for _, option := range []tcpip.GettableTransportProtocolOption{&send, &receive} {
@@ -322,57 +208,14 @@ func reportSizes(mode fdbased.PacketDispatchMode, s *stack.Stack) int {
 			return errno(e)
 		}
 	}
-	fmt.Fprintf(os.Stderr, "gvisor sizes: rx_queue_frames=%s send_buffer=%d send_buffer_max=%d receive_buffer=%d receive_buffer_max=%d receive_window_max=%d\n",
-		frames, send.Default, send.Max, receive.Default, receive.Max, receive.Max/2)
+	fmt.Fprintf(os.Stderr, "gvisor sizes: rx_queue_frames=none send_buffer=%d send_buffer_max=%d receive_buffer=%d receive_buffer_max=%d receive_window_max=%d\n",
+		send.Default, send.Max, receive.Default, receive.Max, receive.Max/2)
 	return 0
 }
 
-// hostRelease is the running kernel's uname release.
-func hostRelease() (string, error) {
-	var u unix.Utsname
-	if err := unix.Uname(&u); err != nil {
-		return "", err
-	}
-	return unix.ByteSliceToString(u.Release[:]), nil
-}
-
-// linkOptions are the fdbased options of the link on the packet socket fd.
-//
-// The dispatcher is dispatchMode's, on the host kernel.
-//
-// It enables gVisor GSO as stock runsc does when host GSO is off (runsc
-// at d272e9e5):
-//
-//	runsc/config/flags.go:116
-//	flagSet.Bool("software-gso", true, "enable gVisor segmentation offload when host offload can't be enabled.")
-//	runsc/sandbox/network.go:315-318
-//	if link.GSOMaxSize == 0 && conf.GvisorGSO {
-//		// Host GSO is disabled. Let's enable gVisor GSO.
-//		link.GSOMaxSize = stack.GvisorGSOMaxSize
-//		link.GvisorGSOEnabled = true
-//
-// This keeps checkOffloads' refusal of host TSO/GSO/GRO intact: netstack cuts
-// each large segment into MSS-sized packets itself (sendTCPBatch,
-// tcp/connect.go:851-895, 907-908), and fdbased writes a virtio header only for
-// host GSO (fdbased/endpoint.go:553, 623), so the packet socket gets only
-// Ethernet frames that fit the MTU.
-//
-// It trusts RX checksums and leaves TX checksums to netstack, as stock runsc
-// does by default and passes to fdbased (runsc/boot/network.go:307-316):
-//
-//	runsc/config/flags.go:118-119
-//	flagSet.Bool("tx-checksum-offload", false, "enable TX checksum offload.")
-//	flagSet.Bool("rx-checksum-offload", true, "enable RX checksum offload.")
-func linkOptions(fd, mtu int, address net.HardwareAddr) (*fdbased.Options, error) {
-	release, err := hostRelease()
-	if err != nil {
-		return nil, err
-	}
-	mode, err := dispatchMode(release)
-	if err != nil {
-		return nil, err
-	}
-	return &fdbased.Options{FDs: []int{fd}, MTU: uint32(mtu), EthernetHeader: true, Address: tcpip.LinkAddress(address), PacketDispatchMode: mode, GSOMaxSize: stack.GvisorGSOMaxSize, GvisorGSOEnabled: true, RXChecksumOffload: true}, nil
+// Match runsc's RecvMMsg dispatch and software GSO when host GSO is off.
+func linkOptions(fd, mtu int, address net.HardwareAddr) *fdbased.Options {
+	return &fdbased.Options{FDs: []int{fd}, MTU: uint32(mtu), EthernetHeader: true, Address: tcpip.LinkAddress(address), PacketDispatchMode: fdbased.RecvMMsg, GSOMaxSize: tcpip.GVisorGSOMaxSize, GVisorGSOEnabled: true, RXChecksumOffload: true}
 }
 
 func initDevice(device, address, gateway string) int {
@@ -409,8 +252,7 @@ func initDevice(device, address, gateway string) int {
 		return n
 	}
 	protocol := int((uint16(unix.ETH_P_ALL)<<8)&0xff00 | uint16(unix.ETH_P_ALL)>>8)
-	// runsc opens it with protocol 0 and binds ETH_P_ALL ("to avoid slow bind()"): not copied; no reason recorded.
-	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, protocol)
+	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return -int(err.(syscall.Errno))
 	}
@@ -421,52 +263,33 @@ func initDevice(device, address, gateway string) int {
 	if n := sizeBuffers(fd, device); n != 0 {
 		return fail(n)
 	}
-	if err = unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_IGNORE_OUTGOING, 1); err != nil {
-		return fail(-int(err.(syscall.Errno)))
-	}
-	opts, err := linkOptions(fd, iface.MTU, iface.HardwareAddr)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "gvisor: link options: %v\n", err)
-		return fail(-int(syscall.EIO))
-	}
+	opts := linkOptions(fd, iface.MTU, iface.HardwareAddr)
 	link, err := fdbased.New(opts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gvisor: fdbased link: %v\n", err)
 		return fail(-int(syscall.EIO))
 	}
-	reportRing(opts.PacketDispatchMode)
-	s, n := newStack()
+	s, n := newStack(nil)
 	if n != 0 {
+		link.Close()
 		return fail(n)
 	}
-	if n := reportSizes(opts.PacketDispatchMode, s); n != 0 {
+	if n := reportSizes(s); n != 0 {
+		link.Close()
 		s.Destroy()
 		return fail(n)
 	}
 	qdisc, tx := newQDisc(link)
 	if n := configure(s, link, qdisc, prefix, gw); n != 0 {
-		s.Close()
-		link.Attach(nil)
-		s.Wait()
+		s.Destroy()
 		return fail(n)
 	}
 	registry.s = s
 	registry.sockets = nil
 	registry.pollers = make(map[int]*poller)
-	registry.link = link
 	registry.tx = tx
 	registry.rawFD = fd
 	return 0
-}
-
-// stopStack stops the link's dispatchers outside the stack lock: RemoveNIC
-// waits for them under it, and a dispatcher delivering a frame takes it, e.g.
-// to answer a late segment with a RST.
-func stopStack(s *stack.Stack, link stack.LinkEndpoint) {
-	s.Close()
-	link.Attach(nil)
-	s.RemoveNIC(1)
-	s.Wait()
 }
 
 // packetStatistics reads the packet socket's PACKET_STATISTICS, which the
@@ -504,7 +327,6 @@ func fini() int {
 	}
 	registry.stopping = true
 	s := registry.s
-	link := registry.link
 	tx := registry.tx
 	rawFD := registry.rawFD
 	sockets := registry.sockets
@@ -530,14 +352,14 @@ func fini() int {
 		so.ep.Close()
 	}
 	reportDrops(s, rawFD, tx)
-	stopStack(s, link)
+	s.Destroy()
 	registry.Lock()
 	if registry.rawFD >= 0 {
 		unix.Close(registry.rawFD)
 		registry.rawFD = -1
 	}
 	registry.s = nil
-	registry.link = nil
+	registry.lastID = 0
 	registry.tx = nil
 	registry.stopping = false
 	registry.Unlock()

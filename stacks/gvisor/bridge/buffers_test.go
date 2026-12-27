@@ -9,8 +9,6 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
-	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 )
 
@@ -21,13 +19,14 @@ import (
 // socket without SO_RCVBUF, are auto-tuned up to the same maximum.
 func TestBuffersCarry32MiB(t *testing.T) {
 	const request = 32 << 20
-	setup(t)
+	sendBuffer.Max = 2 * request
+	t.Cleanup(func() { sendBuffer = tunedSendBuffer })
 	// The probe sees each endpoint's state, by local port, after each segment it handles.
 	var probeMu sync.Mutex
-	probed := map[uint16]stack.TCPEndpointState{}
-	registry.s.AddTCPProbe(func(st *stack.TCPEndpointState) {
+	probed := map[uint16]tcp.TCPEndpointState{}
+	setupProbe(t, func(st *tcp.TCPEndpointState) {
 		probeMu.Lock()
-		probed[st.ID.LocalPort] = *st
+		probed[st.ID.Local.Port()] = *st
 		probeMu.Unlock()
 	})
 	sized := func(s *socket) {
@@ -80,7 +79,7 @@ func TestBuffersCarry32MiB(t *testing.T) {
 		}
 	}
 	// await returns the state of the endpoint on port once ready holds for it.
-	await := func(port uint16, ready func(stack.TCPEndpointState) bool) stack.TCPEndpointState {
+	await := func(port uint16, ready func(tcp.TCPEndpointState) bool) tcp.TCPEndpointState {
 		t.Helper()
 		deadline := time.Now().Add(3 * time.Second)
 		for {
@@ -114,7 +113,7 @@ func TestBuffersCarry32MiB(t *testing.T) {
 	// unit; a 32 MiB buffer would advertise at most 16 MiB.
 	const window = request - 64<<10
 	for _, port := range ports(client, server) {
-		await(port, func(st stack.TCPEndpointState) bool { return st.Sender.SndWnd >= window })
+		await(port, func(st tcp.TCPEndpointState) bool { return st.Sender.SndWnd >= window })
 	}
 
 	// Without SO_RCVBUF the handshake offers the scale of the maximum buffer
@@ -122,7 +121,7 @@ func TestBuffersCarry32MiB(t *testing.T) {
 	c, cs, s, ss := pair(t)
 	exchange(c, s)
 	for _, port := range ports(cs, ss) {
-		await(port, func(st stack.TCPEndpointState) bool {
+		await(port, func(st tcp.TCPEndpointState) bool {
 			return st.Receiver.RcvWndScale == uint8(tcp.FindWndScale(2*request)) && math.MaxUint16<<st.Receiver.RcvWndScale >= request
 		})
 	}
@@ -165,7 +164,7 @@ func fillSendBuffer(t *testing.T, fd int) int {
 // connection, which setIntOption doubles, doesn't raise it, and the application can
 // hand over exactly that much beyond what the peer's stack took. Without it a
 // connection starts at netstack's 1 MiB, grows with the congestion window, whose
-// segments are 64 KiB on loopback, and a request of 32 MiB takes 64.
+// segments are 64 KiB on loopback, and a request of 32 MiB is capped at 4 MiB.
 func TestSendBuffer(t *testing.T) {
 	const mib = 1 << 20
 	for _, tc := range []struct {
@@ -173,7 +172,7 @@ func TestSendBuffer(t *testing.T) {
 		fixed          string
 		start, doubled int
 	}{
-		{"default", "", 1 * mib, 64 * mib},
+		{"default", "", 1 * mib, 4 * mib},
 		{"32 MiB", "33554432", 32 * mib, 32 * mib},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -252,21 +251,19 @@ func TestReportSizes(t *testing.T) {
 	t.Cleanup(func() { sendBuffer = tunedSendBuffer })
 	for _, tc := range []struct {
 		send tcpip.TCPSendBufferSizeRangeOption
-		mode fdbased.PacketDispatchMode
 		want string
 	}{
-		{tunedSendBuffer, fdbased.PacketMMap, "gvisor sizes: rx_queue_frames=1024 send_buffer=1048576 send_buffer_max=67108864 receive_buffer=1048576 receive_buffer_max=67108864 receive_window_max=33554432\n"},
-		{fixed, fdbased.PacketMMap, "gvisor sizes: rx_queue_frames=1024 send_buffer=33554432 send_buffer_max=33554432 receive_buffer=1048576 receive_buffer_max=67108864 receive_window_max=33554432\n"},
-		{tunedSendBuffer, fdbased.RecvMMsg, "gvisor sizes: rx_queue_frames=none send_buffer=1048576 send_buffer_max=67108864 receive_buffer=1048576 receive_buffer_max=67108864 receive_window_max=33554432\n"},
+		{fixed, "gvisor sizes: rx_queue_frames=none send_buffer=33554432 send_buffer_max=33554432 receive_buffer=1048576 receive_buffer_max=67108864 receive_window_max=33554432\n"},
+		{tunedSendBuffer, "gvisor sizes: rx_queue_frames=none send_buffer=1048576 send_buffer_max=4194304 receive_buffer=1048576 receive_buffer_max=33554432 receive_window_max=16777216\n"},
 	} {
 		if n := setSendBuffer(tc.send); n != 0 {
 			t.Fatal(n)
 		}
-		s, n := newStack()
+		s, n := newStack(nil)
 		if n != 0 {
 			t.Fatal(n)
 		}
-		got := captureStderr(t, func() { n = reportSizes(tc.mode, s) })
+		got := captureStderr(t, func() { n = reportSizes(s) })
 		s.Destroy()
 		if n != 0 || got != tc.want {
 			t.Fatalf("reportSizes = %d, printed %q, want %q", n, got, tc.want)
