@@ -631,21 +631,21 @@
         # The release tree is the flake's own; buildTypes.<name> is each type's.
         trees = builtins.mapAttrs (_: tree native) libs.buildType.switch;
         # Machines other than the build host (a bare-metal site's, tests/harness/bare.py):
-        # machines.<cpu>.<build type>, every DPDK built for that CPU.
+        # machines.<cpu>.<build type>, every DPDK built for that CPU; machines.<cpu>.clang as clang.
         machines = builtins.listToAttrs (map
-          (cpu: { name = cpu; value = builtins.mapAttrs (_: tree (stacksFor cpu false "gcc")) libs.buildType.switch; })
+          (cpu: { name = cpu; value = builtins.mapAttrs (_: tree (stacksFor cpu false "gcc")) libs.buildType.switch // { clang = clangOf cpu; }; })
           [ "skylake-avx512" "broadwell" ]);
         # The programs beside GCC's that Clang compiles: clang.<build type>. Not the four applications
         # whose Nix files pin compilers of their own, nor the live tests, which take them.
-        clangStacks = stacksFor null false "clang";
-        clangTrees = builtins.mapAttrs (_: tree clangStacks) libs.buildType.switch;
-        clang = builtins.mapAttrs
+        clangStacks = machine: stacksFor machine false "clang";
+        clangTrees = machine: builtins.mapAttrs (_: tree (clangStacks machine)) libs.buildType.switch;
+        clangOf = machine: builtins.mapAttrs
           (_: set: {
             inherit (set) stacks frameworks benchmarks-trace benchmarks-symbols benchmarks-symbols-of launch;
             benchmarks = lib.genAttrs apps (app: set.benchmarks.${app});
-            deps = { inherit (clangStacks.libs) dpdk dpdk2603; };
+            deps = { inherit ((clangStacks machine).libs) dpdk dpdk2603; };
           })
-          clangTrees;
+          (clangTrees machine);
         release = trees.release;
 
       in
@@ -662,7 +662,8 @@
 
           # nix build .#buildTypes.relwithdebinfo.benchmarks.h2o.ntcp
           buildTypes = trees;
-          inherit machines clang;
+          inherit machines;
+          clang = clangOf null;
 
           deps = {
             dpdk = libs.dpdk;
@@ -676,7 +677,7 @@
               (app: variants: lib.mapAttrs' (stack: lib.nameValuePair "${type}.${app}.${stack}")
                 (removeAttrs set.benchmarks.${app} [ "make" "tests" ] // lib.filterAttrs (stack: _: lib.hasSuffix "-fixed" stack) variants))
               set.lib.measuredPrograms))
-            { gcc = trees; clang = clangTrees; };
+            { gcc = trees; clang = clangTrees null; };
         };
         checks.fstack-fixed = import ./tests/selftest/fstack-fixed.nix { inherit pkgs; inherit (release.lib) measuredPrograms; };
         checks.mtcp-fixed = import ./tests/selftest/mtcp-fixed.nix { inherit pkgs; inherit (release.lib) measuredPrograms; };
