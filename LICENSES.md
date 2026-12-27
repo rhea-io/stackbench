@@ -81,6 +81,9 @@ and so are our own new files, which are MIT.
 | | `include/seastar/http/retry_strategy.hh`, `src/http/retry_strategy.cc` | LicenseRef-ScyllaDB-Source-Available-1.0, text in `LICENSES/ScyllaDB-Source-Available-1.0.md`; see the exception above |
 | `stacks/vpp` | `extras/bpf/af_xdp.bpf.c` | GPL-2.0-only OR Apache-2.0 |
 | | `extras/deprecated/vom/test/vom_test.cpp` | EPL-1.0 |
+| | `src/drivers/armada/pp2/` | BSD-3-Clause AND Apache-2.0 |
+| | `src/plugins/snort/daq/` | GPL-2.0-only |
+| | `src/plugins/tap/{if_tun.h,vhost.h}`; `src/plugins/tap/virtio_net.h` | GPL-2.0-or-later WITH Linux-syscall-note, GPL-2.0-only WITH Linux-syscall-note; BSD-3-Clause |
 | | `test/patches/scapy-*/` | as Scapy: GPL-2.0 |
 | `benchmarks/h2o` | `deps/`: brotli, mruby, quicly, picotls, neverbleed, yaml and others | MIT |
 | | `deps/hiredis/`; `deps/libyrmcds/` | BSD-3-Clause; BSD-2-Clause |
@@ -124,7 +127,6 @@ or hold parts of its code.
 | `stacks/gvisor/upstream` | `pkg/**`; `stackbench/patches/` | generated from gVisor's templates by `stackbench/regenerate.py`; patches to gVisor |
 | `stacks/iip` | `tests/rollback/` | patches to iip and iip-dpdk |
 | `stacks/ix` | `sockets/{log.c,log.h,mem.c,mempool.c,mempool.h,syscall.h,bsyscall.h}` | `libix/`, `dp/core/log.c`, `inc/ix/log.h` |
-| `stacks/vpp` | `src/svm/timedwait.h`, `tests/svm_fifo_peek.c` | `src/svm/queue.c`; `src/plugins/unittest/svm_fifo_test.c` |
 | `benchmarks/h2o` | `lib/common/socket/evloop/socket_mux.c.h` | `lib/common/socket/evloop/epoll.c.h` |
 | `benchmarks/haproxy/upstream` | `src/ev_mux.c` | `src/ev_epoll.c` (GPL-2.0-or-later) |
 
