@@ -6,8 +6,8 @@
 # src: upstream.json's source (the vendored tree's upstream), pristine, built by
 # upstream's own autotools (bootstrap.sh's autoreconf -i, configure,
 # GNUmakefile) with the choices of the variants' CMake build (CMakeLists.txt,
-# cmake-config.h.in): assertions, preconditions and invariants off, no
-# superpages, jemalloc (`jemalloc`, the linux variant's), CXXFLAGS of the build
+# cmake-config.h.in): assertions, preconditions and invariants off, superpages,
+# jemalloc (`jemalloc`, the linux variant's), CXXFLAGS of the build
 # type on the linux variant's `stdenv` (-march, hardening off); configure's
 # default row type (bag) and maximum key length (255) are the variants'. Only
 # mtd is built; its compile commands (bear) are checked against the record.
@@ -40,7 +40,6 @@ stdenv.mkDerivation {
     "--disable-assertions"
     "--disable-preconditions"
     "--disable-invariants"
-    "--disable-superpage"
     "--with-malloc=jemalloc"
   ];
   # One argument: CXXFLAGS of a type with debug info has a space.
