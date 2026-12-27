@@ -2,24 +2,193 @@
 
 Authors' releases: [iip `cd9daa3`](https://github.com/yasukata/iip/tree/cd9daa337d891c49c2fe031abdf9239a0ee38063) and [iip-dpdk `803247a`](https://github.com/yasukata/iip-dpdk/tree/803247a8db927634672151aafae7cb35f54b1c89). Settings aren't listed here; they are in the launcher ([`launch/`](../../launch)).
 
-iip runs inside the application. It keeps the authors' limits: a connection has at most 7 packets under way (9,156 bytes) and offers a receive window of 1 MiB. The storage server (SPDK) asks for 32 MiB and gets that 1 MiB too. For Masstree, Memcached, h2o and Knot DNS we set the window to 64 KiB; iip has no setting for how much a connection may hold to send.
+There are two versions. `iip` is the authors' release and what it needs to run here. `iip-fixed` adds nine repairs and one improvement. Both are built from the same files: the repairs are in the authors' TCP code, `iip/main.c`, behind the switch `NETSTACKBENCH_FIXED`. **Without the switch, the code that the compiler sees is the same, byte for byte, as without the repairs.**
 
-| | Change | In `iip` | Commit |
-|---|---|:-:|---|
-| **Fixes** | none | | |
-| **Faults our side avoids** | | | |
-| A1 | Hand iip no more packets than it can keep | ✓ | [a4c57c9](https://github.com/rhea-io/stackbench/commit/a4c57c9c69d67e6d20d04b9f176f4de0a62c8a19), [5df708b](https://github.com/rhea-io/stackbench/commit/5df708bb3969186d5097272cff41004099032622) |
-| **Integration** | | | |
-| I1 | Package the TCP engine and backend for DPDK 26.03 | ✓ | [d88cac3](https://github.com/rhea-io/stackbench/commit/d88cac30b535815ed8e707ca6453007e28dbaea0), [9c24e4a](https://github.com/rhea-io/stackbench/commit/9c24e4a8567ef99fa0e99f604ecb7c12ce83dcdd) |
-| I2 | Let application threads poll and release iip's engines | ✓ | [bb5c869](https://github.com/rhea-io/stackbench/commit/bb5c869bdaf000cc6aa0acacc7e5960bc2373814) |
-| I3 | Configure the network card for the requested frame size and offloads | ✓ | [d1637dd](https://github.com/rhea-io/stackbench/commit/d1637dd9ec74a128b53ced84c385a1e8d192f58b) |
-| I4 | Size the engine and packet pools for concurrent connections | ✓ | [c84bdfd](https://github.com/rhea-io/stackbench/commit/c84bdfd5269db3b75784f6a85231b1de24c7661c) |
-| I5 | Report acknowledged writes and allow an immediate reset | ✓ | [ce58d20](https://github.com/rhea-io/stackbench/commit/ce58d20cb91e305fbb415546ff26bc7d6cc3701d) |
-| **Improvements** | none | | |
+iip runs inside the application. A connection has at most 7 packets under way (9,156 bytes) and offers a receive window of 1 MiB; both are the authors' limits. The storage server (SPDK) asks for 32 MiB. In `iip` it gets that 1 MiB too, in `iip-fixed` the 32 MiB. For Masstree, Memcached, h2o and Knot DNS we set the window to 64 KiB; iip has no setting for how much a connection may hold to send.
+
+| | Change | In `iip` | In `iip-fixed` | Commit |
+|---|---|:-:|:-:|---|
+| **Fixes** | | | | |
+| F1 | Resend a lost packet as soon as the client reports the gap | | ✓ | [77dc359](https://github.com/rhea-io/stackbench/commit/77dc359fd01b61272a3c83955d6c13ed431b0ca3) |
+| F2 | Resend the lost part of a packet that is sent in parts | | ✓ | [970ba56](https://github.com/rhea-io/stackbench/commit/970ba56fdd7dd1fe83af0873da0b184d02565898) |
+| F3 | Keep the list of reported gaps in order | | ✓ | [71da5fd](https://github.com/rhea-io/stackbench/commit/71da5fdda13454fb4093bb1844b6b2251546ab5c) |
+| F4 | End the recovery from a loss, and keep to the client's window | | ✓ | [b930f1e](https://github.com/rhea-io/stackbench/commit/b930f1e1ccfa319f1c71c81402ab4d918dfadc4c) |
+| F5 | Run the resend timer only for data that is under way | | ✓ | [b108f0b](https://github.com/rhea-io/stackbench/commit/b108f0b49a7b06e9bd4178e50dd4ed7d9a5da4b3) |
+| F6 | Report gaps also if there are more than four | | ✓ | [9c31d20](https://github.com/rhea-io/stackbench/commit/9c31d204910073bcd0f06e0b04b3ceb62197f612) |
+| F7 | Ask a client without room with the right byte | | ✓ | [1cb97e2](https://github.com/rhea-io/stackbench/commit/1cb97e2ec193a54b24478fc9de457b5607844178) |
+| F8 | Take every byte that the window has offered | | ✓ | [57feb45](https://github.com/rhea-io/stackbench/commit/57feb45083dd5993ffeed0052b8b6144a772cc8e) |
+| F9 | Stamp data with the time it leaves | | ✓ | [affb707](https://github.com/rhea-io/stackbench/commit/affb707d423d3ee7d76e4b33e5dc425556e7cd31) |
+| **Faults our side avoids** | | | | |
+| A1 | Hand iip no more packets than it can keep | ✓ | ✓ | [a4c57c9](https://github.com/rhea-io/stackbench/commit/a4c57c9c69d67e6d20d04b9f176f4de0a62c8a19), [5df708b](https://github.com/rhea-io/stackbench/commit/5df708bb3969186d5097272cff41004099032622) |
+| **Integration** | | | | |
+| I1 | Package the TCP engine and backend for DPDK 26.03 | ✓ | ✓ | [d88cac3](https://github.com/rhea-io/stackbench/commit/d88cac30b535815ed8e707ca6453007e28dbaea0), [9c24e4a](https://github.com/rhea-io/stackbench/commit/9c24e4a8567ef99fa0e99f604ecb7c12ce83dcdd) |
+| I2 | Let application threads poll and release iip's engines | ✓ | ✓ | [bb5c869](https://github.com/rhea-io/stackbench/commit/bb5c869bdaf000cc6aa0acacc7e5960bc2373814) |
+| I3 | Configure the network card for the requested frame size and offloads | ✓ | ✓ | [d1637dd](https://github.com/rhea-io/stackbench/commit/d1637dd9ec74a128b53ced84c385a1e8d192f58b) |
+| I4 | Size the engine and packet pools for concurrent connections | ✓ | ✓ | [c84bdfd](https://github.com/rhea-io/stackbench/commit/c84bdfd5269db3b75784f6a85231b1de24c7661c) |
+| I5 | Report acknowledged writes and allow an immediate reset | ✓ | ✓ | [ce58d20](https://github.com/rhea-io/stackbench/commit/ce58d20cb91e305fbb415546ff26bc7d6cc3701d) |
+| **Improvements** | | | | |
+| P1 | Offer the 32 MiB receive window that SPDK asks for | | ✓ | [d062dd2](https://github.com/rhea-io/stackbench/commit/d062dd273760550ce980f6a9f67b5da048776bc2), [2198849](https://github.com/rhea-io/stackbench/commit/21988498536d52249683795d97144c076ebc9dd3) |
 
 ## Fixes
 
-None. The TCP code is the authors', apart from the two additions in I5.
+We tested the fixes in memory, with the real TCP code, a simulated network ([dfe04ef](https://github.com/rhea-io/stackbench/commit/dfe04ef74947f062b1bcef6e8ee4e1bf881eb1e4)) and a client that offers its window as our load generator does ([ef9d0fe](https://github.com/rhea-io/stackbench/commit/ef9d0feef7fa8770db64824e6f69fc26222ea188)), not over a network card. All of these tests, and at least one simulated case for each fix and for the 32 MiB window, gave the same results in the build that we install as with `-O1`, which the figures come from: GCC 14.3 with `-O3 -march=broadwell`, strict aliasing, no link-time optimisation, assertions on in iip and off in our adapter.
+
+### F1 · Resend a lost packet as soon as the client reports the gap
+- **Problem:** a packet lost in the middle of a reply is resent only after 0.2 s.
+- **Reason:** after three reports of the same gap iip would resend at once, but only if it doesn't know about a loss yet. The first report already tells it.
+- **Why we repair it:** iip goes against its authors' own code, which means to resend after the third report ([code](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L5270-L5275)), and against [RFC 5681, section 3.2](https://www.rfc-editor.org/rfc/rfc5681#section-3.2): a sender should resend then without waiting for its timer.
+- **Change:** resend after the third report in that case, too, unless something is being resent already.
+- **Test:** reports of a gap of 32 bytes, with the clock stopped (`fast-sack.c`).
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | Bytes resent after 3, 4 or 7 reports | 0 | 32 |
+
+- **Needed by:** the storage server (SPDK), with every lost packet: in 6 of 6 simulated runs with one lost packet, answers waited 0.2 s without this fix, and in 0 of 20 with it.
+- **Side effect:** none found.
+- **Upstream:** not fixed ([code](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L5267-L5277)).
+- **Commit:** [77dc359](https://github.com/rhea-io/stackbench/commit/77dc359fd01b61272a3c83955d6c13ed431b0ca3)
+
+### F2 · Resend the lost part of a packet that is sent in parts
+- **Problem:** the client's window ends inside a packet, and the part that was sent, or the client's acknowledgement of it, gets lost. The original goes on, but only by sending beyond the client's window. F4 stops that, and then this one loss is enough: the connection stands still, and iip ends it after 342 s.
+- **Reason:** iip keeps a packet among the unsent ones until its last byte is sent, and looks for what to resend among the sent ones alone.
+- **Why we repair it:** without it a connection breaks.
+- **Change:** look at the first unsent packet, too, and never ask for more than was sent.
+- **Test:** half of a packet sent and lost (`lost-prefix.c`), and simulated connections whose window ends inside a packet. In the last three rows "without" means with all other fixes in place.
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | Bytes that the timer resends, of 16 lost | 0 | 16 |
+  | The part lost, in the original: connections that got data beyond their window | 189 of 189 | 0 of 189 |
+  | The part lost: connections that stand still | 189 of 189 | 0 of 189 |
+  | One acknowledgement lost, no data: connections that stand still | 239 of 1,069 | 0 of 1,069 |
+  | The part and the next message about the window lost: connections that stand still (`spdk-window.c`) | 17 of 40 | 0 of 40 |
+
+- **Needed by:** the storage server (SPDK), if the client reads late: an answer of 128 KiB is larger than the client's first window of 64 KiB.
+- **Side effect:** none found.
+- **Upstream:** not fixed ([1](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L5323-L5344), [2](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L5665-L5681)).
+- **Commit:** [970ba56](https://github.com/rhea-io/stackbench/commit/970ba56fdd7dd1fe83af0873da0b184d02565898)
+
+### F3 · Keep the list of reported gaps in order
+- **Problem:** a client reports a known gap with another length, or an acknowledgement closes two gaps at once. iip takes that for an error of its own and gives up the round, so the connections behind this one wait.
+- **Reason:** the list compares a report with the wrong length, goes on with an entry it has just removed, cuts an entry that contains the new one, and calls itself full even if the report is already in it.
+- **Why we repair it:** iip goes against its authors' own drawing ([code](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L1132-L1141)): a report that ends before the queued one is part of it, but the code compares it with its own length. The small applications meet it under loss.
+- **Change:** compare with the right length, start again after a removal, leave a longer entry alone, and ask for room only before adding one.
+- **Test:** `sack-extent.c`, with a second connection that has data to send.
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | Errors: a known gap again, shorter or longer | 2 | 0 |
+  | Errors: an acknowledgement that closes two gaps | 1 | 0 |
+
+- **Needed by:** all five servers under loss: a client repeats its reports, and acknowledgements can overtake each other.
+- **Side effect:** none found.
+- **Upstream:** not fixed ([1](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L1096-L1157), [2](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L1223-L1249), [3](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L1320-L1321)).
+- **Commit:** [71da5fd](https://github.com/rhea-io/stackbench/commit/71da5fdda13454fb4093bb1844b6b2251546ab5c)
+
+### F4 · End the recovery from a loss, and keep to the client's window
+- **Problem:** after two losses a few packets apart the connection stands still for good. During the recovery from a loss iip also sends new data beyond the client's window.
+- **Reason:** the recovery ends only if an acknowledgement ends exactly at the point iip noted, or below. One beyond it leaves a count of resent bytes that uses up all room to send. And bytes under way count as 0 during the recovery.
+- **Why we repair it:** without it a connection breaks.
+- **Change:** note the end of what was sent, end the recovery at or beyond it, and clear the count with each acknowledgement of new data. New data gets only the room that unacknowledged bytes leave in the window.
+- **Test:** two packets lost, 3 to 150 apart, and a window of 2,640 bytes (`recovery-window.c`); a window that ends inside a packet (`window-32m.c`).
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | Streams that stand still | 71 of 135 | 0 of 135 |
+  | Bytes under way in a window of 2,640 | 2,740 | 2,640 |
+  | Bytes under way in a window of 3,441 | 3,960 | 3,441 |
+
+- **Needed by:** the storage server (SPDK), whose answers are many packets.
+- **Side effect:** none found.
+- **Upstream:** not fixed ([1](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L3822-L3838), [2](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L3907-L3917), [3](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L5689-L5714)).
+- **Commit:** [b930f1e](https://github.com/rhea-io/stackbench/commit/b930f1e1ccfa319f1c71c81402ab4d918dfadc4c)
+
+### F5 · Run the resend timer only for data that is under way
+- **Problem:** a lost reply is resent late or never while the client goes on sending requests.
+- **Reason:** each packet from the client and each write of the application starts the timer again.
+- **Why we repair it:** iip goes against [RFC 6298, section 5](https://www.rfc-editor.org/rfc/rfc6298#section-5), steps 5.1 to 5.3: start the timer when data goes out and it isn't running, and again when new data is acknowledged.
+- **Change:** as RFC 6298 says: start it when data goes out and none is under way, and again only when new data is acknowledged.
+- **Test:** `rto-timer.c`, with one byte from the client every 0.1 s. The last row is a simulated connection with 20 requests per second and 2 % loss, with all other fixes in place.
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | Times the lost data is sent in 1 s | 1 | 3 |
+  | Longest wait for an answer | 4.2 s | 0.4 s |
+
+- **Needed by:** the DNS server (Knot), the web server (h2o), Memcached and Masstree at low rates.
+- **Side effect:** none found.
+- **Upstream:** not fixed ([1](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L3147-L3148), [2](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L3223-L3224), [3](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L3921-L3922), [4](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L5186-L5261)).
+- **Commit:** [b108f0b](https://github.com/rhea-io/stackbench/commit/b108f0b49a7b06e9bd4178e50dd4ed7d9a5da4b3)
+
+### F6 · Report gaps also if there are more than four
+- **Problem:** five separate gaps in what a client sends make iip stop the round, so the connections behind this one wait, and some connections end.
+- **Reason:** up to seven packets can wait behind gaps, but the table for the reports has four places, and a full table counts as an error.
+- **Why we repair it:** without it a connection can break: 1 of 40 simulated runs with five packets of a write lost ended with a closed connection.
+- **Change:** take a full table as it is. A report has room for three gaps anyway.
+- **Test:** `five-gaps.c`, with a second connection that has data to send.
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | Errors | 3 | 0 |
+  | Gaps reported to the client | 0 | 3 |
+  | Packets sent on the second connection | 0 | 1 |
+
+- **Needed by:** the storage server (SPDK), when a write of 128 KiB loses five packets.
+- **Side effect:** none found.
+- **Upstream:** not fixed ([code](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L3054-L3056)).
+- **Commit:** [9c31d20](https://github.com/rhea-io/stackbench/commit/9c31d204910073bcd0f06e0b04b3ceb62197f612)
+
+### F7 · Ask a client without room with the right byte
+- **Problem:** **one wrong byte reaches the client, without any error.** It happens when the client's window closes inside a packet and the one message that it is open again gets lost. Our own Runs would not show it, because the load generator doesn't compare what it reads.
+- **Reason:** iip then asks with a single byte whether there is room. Two arguments are swapped, so it takes the first byte of the packet instead of the first one that is due.
+- **Why we repair it:** without it a client gets wrong data.
+- **Change:** swap them back.
+- **Test:** every byte of an answer of 128 KiB compared, with the window closed at 40 places (`spdk-window.c`), and the question itself (`zwp-data.c`).
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | Answers with a wrong byte | 40 of 40 | 0 of 40 |
+
+- **Needed by:** the storage server (SPDK), if the client reads late and the one message is lost.
+- **Side effect:** none found.
+- **Upstream:** not fixed ([code](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L5818-L5834)).
+- **Commit:** [1cb97e2](https://github.com/rhea-io/stackbench/commit/1cb97e2ec193a54b24478fc9de457b5607844178)
+
+### F8 · Take every byte that the window has offered
+- **Problem:** a connection stands still for good, without any loss, when the receive buffer is nearly full.
+- **Reason:** the window is offered in units of 128 bytes (1,024 with 32 MiB) and rounded down. iip checks what arrives against the rounded value: it refuses the last bytes it had offered, and every acknowledgement.
+- **Why we repair it:** without it a connection breaks.
+- **Change:** compare with the free room itself. What is offered is still rounded down.
+- **Test:** 8,192 requests of h2o, up to 1,024 of them open, for each of the nine request sizes (`full-window.c`), and a buffer of 32 MiB filled to its last byte (`window-32m.c`).
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | Request sizes at which the connection stands still | 8 of 9 | 0 of 9 |
+  | Bytes taken of the last 115 of 32 MiB | 0 | 115 |
+
+- **Needed by:** the web server (h2o) in overload: 1,024 open requests of 68 to 76 bytes are more than the 64 KiB that we set.
+- **Side effect:** none found.
+- **Upstream:** not fixed ([1](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L3308-L3344), [2](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L3478-L3482)).
+- **Commit:** [57feb45](https://github.com/rhea-io/stackbench/commit/57feb45083dd5993ffeed0052b8b6144a772cc8e)
+
+### F9 · Stamp data with the time it leaves
+- **Problem:** an answer comes about 0.2 s late. No packet has to be lost for it. Our load generator refuses the answer, because its time stamp is older than one it has already seen. In `iip`, which lacks the other fixes too, a connection with several open requests can also get no answer for many seconds.
+- **Reason:** each packet carries a time stamp, and iip's clock for it goes on every 0.2 s. iip stamps data when the application hands it over, but an acknowledgement when it leaves. If the clock goes on in between, the acknowledgement can go first with the newer stamp. RFC 7323 lets a client drop the older data that follows; iip sends it again when its timer runs out.
+- **Why we repair it:** iip goes against [RFC 7323, section 3.2](https://www.rfc-editor.org/rfc/rfc7323#section-3.2) and [RFC 7323, section 4.3](https://www.rfc-editor.org/rfc/rfc7323#section-4.3): a packet carries the clock's time and the client's last stamp as they are when it is sent.
+- **Change:** write both time stamps, iip's own and the one it returns to the client, when data leaves, also for the single byte that asks a client for room.
+- **Test:** data and an acknowledgement on both sides of a clock step (`late-stamp.c`), and our real adapter with a simulated client that refuses every older stamp. In the last two rows "without" is `iip`.
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | Replies that the client drops (`late-stamp.c`) | 2 of 2 | 0 of 2 |
+  | Small answers about 0.2 s late, of 12,006,464 | 69 | 0 |
+  | Storage server: connections without an answer for more than 1 s | 3 of 160 | 0 of 160 |
+
+- **Needed by:** all five servers: a client may refuse any older stamp, and ours does.
+- **Side effect:** none found.
+- **Upstream:** not fixed ([1](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L3194), [2](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L4709), [3](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L5997), [4](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L8635)).
+- **Commit:** [affb707](https://github.com/rhea-io/stackbench/commit/affb707d423d3ee7d76e4b33e5dc425556e7cd31)
 
 ## Faults our side avoids
 
@@ -65,55 +234,91 @@ None. The TCP code is the authors', apart from the two additions in I5.
 
 ### I5 · Report acknowledged writes and allow an immediate reset
 - **Reason:** iip doesn't say when a sent packet was acknowledged, so a waiting writer would never wake. And it can only close in the orderly way, which is too slow for an application that asks for a reset or for the end of a server.
-- **Change:** call the adapter (`IIP_OPS_TCP_ACKED`) before an acknowledged packet is freed, and add `iip_tcp_abort()`, which sends a reset at once. These are the only changes in the TCP code (`iip/main.c`).
+- **Change:** call the adapter (`IIP_OPS_TCP_ACKED`) before an acknowledged packet is freed, and add `iip_tcp_abort()`, which sends a reset at once. In `iip` these are the only changes in the TCP code (`iip/main.c`).
 - **Commit:** [ce58d20](https://github.com/rhea-io/stackbench/commit/ce58d20cb91e305fbb415546ff26bc7d6cc3701d)
 
 ## Improvements
 
-None.
+### P1 · Offer the 32 MiB receive window that SPDK asks for
+- **Reason:** the storage server (SPDK) asks for 32 MiB on every stack. iip counts its window in units of 128 bytes, and a packet has room for 65,535 of them, less than 8 MiB.
+- **Change:** units of 1,024 bytes if the receive buffer is larger than that. Our adapter now hands on sizes above 1 MiB. The other four servers keep 64 KiB and units of 128 bytes. What a connection may hold to send stays at 7 packets.
+- **Test:** a client fills a receive buffer of 32 MiB, given to both versions (`window-32m.c`).
 
-## Known faults
+  | | `iip` | `iip-fixed` |
+  |---|---|---|
+  | Bytes offered at first | 8,388,480 | 33,554,432 |
+  | Bytes taken | 33,554,317 | 33,554,432 |
 
-Faults of the authors' version that stay in `iip`. Each line says what must happen to meet it, so check them when you add an application. All figures are simulated: the real TCP code and, for the storage server's case, our real adapter, with a simulated client and clock, not over a network card. The first three come with losses; the storage server's case shows how often:
+- **Side effect:** the offered window can move back by up to 1,023 bytes instead of 127; see the known faults.
+- **Commits:** [d062dd2](https://github.com/rhea-io/stackbench/commit/d062dd273760550ce980f6a9f67b5da048776bc2) (stack), [2198849](https://github.com/rhea-io/stackbench/commit/21988498536d52249683795d97144c076ebc9dd3) (adapter)
 
-| 16 connections, 4 open requests of 128 KiB each | Runs | A connection stands still for good |
-|---|---|---|
-| no loss | 50 | 0 |
-| one packet to the client lost | 200 | 0, but it waits 0.2 s each time |
-| two lost, 1 or 2 packets apart | 38 | 0 |
-| two lost, 3 to 150 packets apart | 152 | 152 |
-| 0.01 % lost at random, both ways | 20 | 1 |
-| 0.1 % lost at random, both ways | 20 | 20 |
+## Known faults of the original
 
-With one small open request on each of 256 connections, nothing stood still in 40 runs with 0.01 % and 0.1 % loss.
+`iip` still has these faults; `iip-fixed` repairs them. Each line says what must happen to meet it, so check them when you add an application. Unless a line says "measured", the figures are simulated: the real TCP code and, for whole servers, our real adapter, with a simulated clock and a client that refuses older time stamps as our load generator does, not over a network card. The storage server's case shows how often a connection stands still:
 
-Faults our applications can meet, or that give wrong data:
+| Lost, with 16 connections and 4 open requests of 128 KiB each | `iip`: runs in which an answer waits 0.2 s or more | `iip`: runs in which a connection stands still for good | `iip-fixed`: waits 0.2 s or more | `iip-fixed`: stands still |
+|---|---|---|---|---|
+| none, 2 s of load | 1 of 10 | 0 of 10 | 0 of 10 | 0 of 10 |
+| none, 30 s of load | 3 of 4 | 0 of 4 | 0 of 1 | 0 of 1 |
+| one packet to the client | 20 of 20 | 1 of 20 | 0 of 20 | 0 of 20 |
+| one packet to the server | 4 of 20 | 0 of 20 | 4 of 20 | 0 of 20 |
+| two packets to clients, 3 to 50 apart | 12 of 12: late in 8, never in 4 | 6 of 12 | 1 of 12 | 0 of 12 |
+| four packets to the server, close together | 1 of 6 | 0 of 6 | 1 of 6 | 0 of 6 |
+| 0.01 % at random, both ways | 6 of 6 | 6 of 6 | 6 of 6 | 0 of 6 |
+| 0.1 % at random, both ways | 4 of 4 | 4 of 4 | 4 of 4 | 0 of 4 |
 
-- **One wrong byte, without an error:** the client's window closes inside a packet, and the one message that it is open again gets lost. iip then asks with a single byte whether there is room, and takes that byte from the wrong place in the packet ([code](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L5832-L5834): two swapped arguments). The client takes it for the right one.
-  - It happened in 54 of 110 runs in which we closed the window for 0.5 ms and lost that message, and in none of 110 in which the message arrived. On a fast network iip asks for the first time after 0.2 s, then after twice as long each time, up to 60 s.
+The longest that a connection stood still and then went on was 18 s, without any loss (see the time stamps below).
+
+- **Answers come late, or a connection stands still, because data carries an old time stamp:** iip stamps data when the application hands it over, but an acknowledgement when it leaves ([code](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L3194)), and its clock for the stamps goes on every 0.2 s. If that happens in between, older data follows a newer acknowledgement, and a client may drop it (RFC 7323). The client in our Runs drops every older one. Linux's accepts one step of the clock, so by our simulation it wouldn't have shown this fault. Repaired by F9.
+  - Any application meets this, at any load and without losing a packet, if its client refuses every older stamp.
+  - Measured over a network card with `iip`, one start each. No packet was lost at the server's ring, and every request was answered:
+
+    | | Packets that the client dropped for an old stamp | Slowest answer |
+    |---|---|---|
+    | Masstree | 162 | 199.7 ms |
+    | Memcached | 131 | 199.7 ms |
+    | h2o | 412 | 201.0 ms |
+    | Knot DNS | 340 | 200.1 ms |
+
+    About 0.2 s fits a dropped packet that iip sends again. We didn't match single packets to single answers.
+  - Measured with the storage server (SPDK), one Run of 30 s: the client dropped 1,021 packets for an old stamp, four of 16 connections stood still, two of them for the whole Run, and 6 of 466,358 requests were never answered. The server's ring lost 63 packets in this Run. That SPDK needs no loss for it is therefore only simulated.
+  - Simulated, without a loss, with a client that drops every older stamp:
+    - 256 connections with one small open request each: 69 packets dropped and 69 of 12,006,464 answers about 0.2 s late, in 20 s of load.
+    - The storage server: in 1 of 10 runs of 2 s and 3 of 4 of 30 s, connections got no answer for 17 to 18 s, then they went on. 10 of 224 connections did.
+    - With a client that accepts one step of the clock, none of this happened, in 4 runs of the first kind and 10 of the second.
+- **One wrong byte, without an error:** the client's window closes inside a packet, and the one message that it is open again gets lost. iip then asks with a single byte whether there is room, and takes that byte from the wrong place in the packet ([code](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L5832-L5834): two swapped arguments). The client takes it for the right one. Repaired by F7.
+  - It happened in 21 of 44 runs in which we closed the window for 0.5 ms and lost that message. On a fast network iip asks for the first time after 0.2 s, then after twice as long each time, up to 60 s.
   - A client whose window stays closed for more than 0.2 s needs no loss for it if it takes a byte beyond its window (22 of 22 runs). Our load generator doesn't: it drops such a byte. Its window didn't come near closing either: with at most 7 packets under way it always offered 55,296 bytes or more, simulated without loss.
   - Our Runs would not show this fault. The load generator doesn't compare what it reads, the storage server's null device throws away what is written, and checksums over the data (digests) are off. The throughput stays right, because one byte replaces another: in all those runs every request was answered in full length.
   - An application meets this only if its client's window closes, or gets smaller than 7 packets, while a reply is under way.
-- **A connection stands still for good after two losses:** iip leaves its recovery from a loss only if an acknowledgement ends exactly at the point it noted, or below. If the acknowledgement jumps past that point, iip stays in recovery, and after the next loss it sends nothing any more ([code](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L3914)). An application meets this only if a connection has several packets under way and loses two of them, 3 or more packets apart. The table has the figures. Our Runs do show it: the open requests are never answered, and the Run counts as faulty.
-- **Five gaps end a connection:** if what arrives from the client has five separate gaps, iip refuses to send. That only means "try again later", but iip reports it like any other error, and our adapter then ends the connection with an I/O error. An application meets this only if five packets that a client sends close together get lost, with others arriving in between: 7 of 120 runs with five such losses.
-- **A full receive buffer stops a connection for good, without any loss:** iip rounds the window it offers down to 128 bytes and checks what arrives against the rounded value. With less than that free it refuses the last bytes it had offered and every acknowledgement, so its replies stay unacknowledged and the server never reads on. An application meets this only if a client has more unread requests open on one connection than the buffer holds, that is, in overload.
+- **A connection stands still for good after two losses:** iip leaves its recovery from a loss only if an acknowledgement ends exactly at the point it noted, or below. If the acknowledgement jumps past that point, iip stays in recovery, and after the next loss it sends nothing any more ([code](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L3914)). An application meets this only if a connection has several packets under way and loses two of them, 3 or more packets apart. A packet that the client drops for an old time stamp counts like a lost one, so a single loss can be enough. The table has the figures. Our Runs do show it: the open requests are never answered, and the Run counts as faulty. Repaired by F4.
+- **Five gaps end a connection:** if what arrives from the client has five separate gaps, iip refuses to send. That only means "try again later", but iip reports it like any other error, and our adapter then ends the connection with an I/O error. An application meets this only if five packets that a client sends close together get lost, with others arriving in between. Of 120 runs with five such losses, 1 ended a connection and 2 more weren't over in the time we gave them. Repaired by F6.
+- **A full receive buffer stops a connection for good, without any loss:** iip rounds the window it offers down to 128 bytes and checks what arrives against the rounded value. With less than that free it refuses the last bytes it had offered and every acknowledgement, so its replies stay unacknowledged and the server never reads on. An application meets this only if a client has more unread requests open on one connection than the buffer holds, that is, in overload. Repaired by F8.
   - h2o does with 1,024 open requests of 68 to 76 bytes: 8 of 9 request sizes stood still, after 894 to 1,878 of 8,192 answers.
   - iip's own buffer of 1 MiB wouldn't be filled by this load. The 64 KiB are our setting, the same on every stack where we can set it.
-- **Every lost packet costs 0.2 s:** iip doesn't resend at once when the client reports a gap; it waits for its timer. An application meets this with any packet lost on the way to a client that reports gaps, as ours does (200 of 200 runs).
-- **The timer starts again and again:** each packet from the client and each new write restarts the timer that resends a lost packet. An application meets this only if a packet is lost while the client or the server keeps sending on that connection more often than every 0.2 s.
-- **One connection's error stops the round for others:** if an acknowledgement closes two gaps at once, or the client reports a known gap with another length, iip gives up the round, and the connections behind it on that thread wait. An application meets this only if a client misses two or more packets of one connection at the same time.
-- **Fewer packets under way than possible:** iip takes a client's report of a packet that arrived twice for a loss, and forgets reported gaps when more than four are open. It then sends only one or two packets at a time for a while. An application meets this only if packets are lost or arrive twice.
-- **More data than the client has room for:** during recovery from a loss, iip sends new data beyond the client's window. An application meets this only if a packet is lost while the client's window is smaller than 7 packets.
-- **Bytes of another connection, if packet buffers run out:** if iip gets no packet buffer in the middle of sending, a packet can stay in both of its lists. It is freed twice, and its place can then hold another connection's data. We read this in the code. An application meets this only if iip's 8,192 packets or DPDK's buffers are used up; our adapters hand over no new data below 65 free ones, but resending and acknowledging also need some.
+- **Every lost packet costs 0.2 s:** iip doesn't resend at once when the client reports a gap; it waits for its timer. An application meets this with any packet lost on the way to a client that reports gaps, as ours does (200 of 200 runs). Repaired by F1.
+- **The timer starts again and again:** each packet from the client and each new write restarts the timer that resends a lost packet. An application meets this only if a packet is lost while the client or the server keeps sending on that connection more often than every 0.2 s. Repaired by F5.
+- **One connection's error stops the round for others:** if an acknowledgement closes two gaps at once, or the client reports a known gap with another length, iip gives up the round, and the connections behind it on that thread wait. An application meets this only if a client misses two or more packets of one connection at the same time. Repaired by F3.
+- **More data than the client has room for:** during recovery from a loss, iip sends new data beyond the client's window. An application meets this only if a packet is lost while the client's window is smaller than 7 packets. Repaired by F4.
+- **A lost part of a packet is resent only by breaking a rule:** if the client's window ended inside a packet and the part that was sent gets lost, iip's timer doesn't resend it. iip goes on only because it then sends the rest beyond the client's window, as above (188 of 189 runs; with a window of one byte it stands still). An application meets this only if its client's window gets smaller than 7 packets and a packet is lost. Repaired by F2.
 
-Faults that take a client or an application other than ours:
+## Known faults we don't repair
 
+Both versions have these faults. We repair what breaks a connection or its data, and what goes against an RFC's rule or the authors' own intention, if one of our applications meets it. What the RFCs leave open stays, also where it is slow. Each line says what must happen to meet it. Our applications can meet the first five when packets are lost; every byte stays right. For the others it takes a client or an application other than ours.
+
+- **Several lost packets are resent one after the other:** after a loss iip resends one gap at a time, and waits for its timer if the client can't report the gap three times, because fewer than three packets came after it. Each wait is 0.2 s or more. An application meets this with several packets lost close together, or with one of the last three of a reply ([code](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L3907-L3917)).
+- **Fewer packets under way than possible:** iip takes a client's report of a packet that arrived twice for a loss, and forgets reported gaps when more than four are open. It then sends only one or two packets at a time for a while. RFC 5681 lets a sender be more careful than it asks for. An application meets this only if packets are lost or arrive twice.
 - **Data already sent waits up to 60 s after the window opens again:** iip doesn't resend at once what the client had refused; that waits for the timer, 0.2 s at first and up to 60 s later. No byte is lost. An application meets this only if its client drops packets that are under way because its window has closed or shrunk.
-- **The lost part of a packet isn't resent:** if only the first part of a packet fitted in the window and that part is lost, iip doesn't resend it and ends the connection after 12 tries. An application meets this only if the client's window ends inside a packet and that packet is lost.
+- **Packets that waited behind a gap are dropped:** when a client has filled a gap, iip checks the time stamps of the packets behind it once more, now against the newer stamp of the packet that filled it ([code](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L3487-L3488)). It drops the older ones, and the client has to send them again. [RFC 7323, section 5.3](https://www.rfc-editor.org/rfc/rfc7323#section-5.3) lets a stamp be checked only when a packet arrives. An application meets this if its client loses a packet, has sent more behind it, and its clock for the stamps goes on before it sends the lost one again; the storage server's writes do. We found this last; the repair is to follow. If the server has closed its side first, which ours don't, iip takes these packets, but the time stamp it returns goes back, which disturbs the client's measurement of the round trip.
+- **The longer waits for a lost packet end early:** iip waits twice as long after each try, but goes back to its shortest wait, 0.2 s, with the first acknowledgement of resent data ([code](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L3921-L3922)). RFC 6298 allows that if the client uses time stamps, as ours does. An application meets this only if its client loses the same packet several times.
+- **A receive buffer that is full to its last byte:** iip then drops acknowledgements without data, so its replies stay unacknowledged ([code](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L3448-L3461)). An application meets this only if its requests fill the buffer exactly while it doesn't read. Ours can't: h2o's requests of 68 to 76 bytes don't add up to 65,536, and the others have less than that open.
+- **The offered window can move back by less than one unit,** 128 bytes, or 1,024 with the 32 MiB of `iip-fixed`: iip rounds it down, as RFC 7323 allows ([code](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L3294-L3300)). An application meets this only if its client drops data or resets the connection when the window moves back by so little. Ours sends such data again.
+- **Connections end if packet buffers run out:** if there is no buffer for what arrives or leaves, our adapters end the connection with an error; the bytes that came before are right. An application meets this only if its clients keep iip's 8,192 packets or DPDK's buffers in use, all at once. Ours don't: we had to cut DPDK's buffers to 700 to see it.
+- **Bytes of another connection, if packet buffers run out:** if iip gets no packet buffer in the middle of sending, a packet can stay in both of its lists. It is freed twice, and its place can then hold another connection's data. We read this in the code. An application meets this only if iip's 8,192 packets or DPDK's buffers are used up; our adapters hand over no new data below 65 free ones, but resending and acknowledging also need some.
 - **A client that shrinks its window loses the connection:** iip ends it after 12 tries, although the client answers each one. An application meets this only if its client takes back room it had offered and leaves it so.
 - **A connection stands still after a closed window:** an application meets this only if its client keeps its window closed for more than 0.2 s, takes the single bytes that iip sends meanwhile, and then opens the window by even less than those.
 - **Clients without a window are never given up:** one that connects with a window of 0 gets no answer and keeps its place for ever; one that falls silent with a closed window is asked for ever. An application meets this only with such a client.
 - **The end comes too early or too often:** when iip resends data together with the end of a connection, the client can get the end before the last bytes. With a closed window iip sends the end again and again. An application meets this only if it closes a connection first, while data isn't acknowledged or the client's window is closed. Our servers don't.
 - **An acknowledgement of data never sent is accepted:** an application meets this only if a client acknowledges exactly 2³¹ bytes too much.
-- **Reports of 64 KiB or more are cut:** an application meets this only if more than 65,535 bytes are under way on a connection. Our adapters stop at 7 packets, 62,720 bytes with frames of 9,000.
+- **Reports of 64 KiB or more are cut** ([code](https://github.com/yasukata/iip/blob/cd9daa337d891c49c2fe031abdf9239a0ee38063/main.c#L155)): iip then resends what the client has and leaves the gap. An application meets this only if iip's two queues of 7 packets grow. Today at most 9,240 bytes are under way, and at most 62,720 bytes from a client wait behind a gap.
 - **Errors where iip should refuse or drop:** an application meets this only if it opens connections itself while all 512 are in use, or if a client sends packets in fragments (three or more at a time), unknown ICMP messages, or offers packets of less than 40 bytes. We read this in the code.
