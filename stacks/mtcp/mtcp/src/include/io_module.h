@@ -3,8 +3,10 @@
 /*----------------------------------------------------------------------------*/
 /* for type def'ns */
 #include <stdint.h>
+#ifndef DISABLE_PSIO
 /* for ps lib funcs */
 #include "ps.h"
+#endif
 #ifndef DISABLE_DPDK
 /* for dpdk/onvm big ints */
 #include <gmp.h>
@@ -95,7 +97,9 @@ extern io_module_func *current_iomodule_func;
 #define ps_list_devices(x) 		0
 #endif
 extern io_module_func ps_module_func;
+#ifndef DISABLE_PSIO
 extern struct ps_device devices[MAX_DEVICES];
+#endif
 
 /* registered dpdk context */
 extern io_module_func dpdk_module_func;

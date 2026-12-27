@@ -16,7 +16,9 @@
 #define RTE_ARGC_MAX		(RTE_MAX_ETHPORTS << 1) + 9
 /* for dpdk ethernet functions (get mac addresses) */
 #include <rte_ethdev.h>
+#ifdef ENABLE_STATS_IOCTL
 #include <dpdk_iface_common.h>
+#endif
 /* for ceil func */
 #include <math.h>
 /* for retrieving rte version(s) */
@@ -48,7 +50,9 @@
 /*----------------------------------------------------------------------------*/
 io_module_func *current_iomodule_func = &dpdk_module_func;
 #ifndef DISABLE_DPDK
+#if RTE_VERSION < RTE_VERSION_NUM(20, 11, 0, 0)
 enum rte_proc_type_t eal_proc_type_detect(void);
+#endif
 /**
  * DPDK's RTE consumes some huge pages for internal bookkeeping.
  * Therefore, it is not always safe to reserve the exact amount
@@ -98,7 +102,7 @@ GetNumQueues()
 }
 #endif /* !PSIO */
 /*----------------------------------------------------------------------------*/
-#ifndef DISABLE_DPDK
+#if !defined(DISABLE_DPDK) && defined(ENABLE_STATS_IOCTL)
 /**
  * returns max numa ID while probing for rte devices
  */
@@ -315,7 +319,9 @@ SetNetEnv(char *dev_name_list, char *port_stat_list)
 #endif
 					    "--proc-type=auto"
 		};
+#ifdef ENABLE_STATS_IOCTL
 		ret = probe_all_rte_devices(argv, &argc, dev_name_list);
+#endif
 
 
 		/* STEP 4: build up socket mem parameter */
@@ -458,8 +464,13 @@ SetNetEnv(char *dev_name_list, char *port_stat_list)
 		}
 #endif
 		/* check if process is primary or secondary */
+#if RTE_VERSION < RTE_VERSION_NUM(20, 11, 0, 0)
 		CONFIG.multi_process_is_master = (eal_proc_type_detect() == RTE_PROC_PRIMARY) ?
 			1 : 0;
+#else
+		CONFIG.multi_process_is_master = (rte_eal_process_type() == RTE_PROC_PRIMARY) ?
+			1 : 0;
+#endif
 		
 #endif /* !DISABLE_DPDK */
 	} else if (current_iomodule_func == &netmap_module_func) {

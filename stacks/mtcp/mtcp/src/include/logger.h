@@ -6,7 +6,7 @@
 #define LOG_BUFF_SIZE (256*1024)
 #define NUM_LOG_BUFF (100)
 
-enum {
+typedef enum {
 	IDLE_LOGT,
 	ACTIVE_LOGT
 } log_thread_state;

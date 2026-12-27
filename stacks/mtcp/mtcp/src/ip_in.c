@@ -4,7 +4,9 @@
 #include "ip_in.h"
 #include "tcp_in.h"
 #include "mtcp_api.h"
+#ifndef DISABLE_PSIO
 #include "ps.h"
+#endif
 #include "debug.h"
 #include "icmp.h"
 

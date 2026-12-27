@@ -1,7 +1,13 @@
 #ifndef CONFIG_H
 #define CONFIG_H
 
+#ifndef DISABLE_PSIO
 #include "ps.h"
+#else
+#ifndef MAX_DEVICES
+#define MAX_DEVICES 16
+#endif
+#endif
 
 extern int num_cpus;
 extern int num_queues;

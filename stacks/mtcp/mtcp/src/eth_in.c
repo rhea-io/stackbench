@@ -1,4 +1,6 @@
+#ifndef DISABLE_PSIO
 #include "ps.h"
+#endif
 #include "ip_in.h"
 #include "eth_in.h"
 #include "arp.h"

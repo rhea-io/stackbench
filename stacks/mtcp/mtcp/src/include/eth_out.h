@@ -5,7 +5,9 @@
 
 #include "mtcp.h"
 #include "tcp_stream.h"
+#ifndef DISABLE_PSIO
 #include "ps.h"
+#endif
 
 #define MAX_SEND_PCK_CHUNK 64
 
