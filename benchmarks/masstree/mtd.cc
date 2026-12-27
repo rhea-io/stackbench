@@ -1437,7 +1437,7 @@ struct tcpfds {
         always_assert(r == 0);
     }
 
-    enum { max_events = 512 };
+    enum { max_events = 100 };
     typedef EPOLL_EVENT_TYPE eventset[max_events];
     int wait(eventset &es, int timeout) {
         return mux_epoll_wait(epollfd, es, max_events, timeout);

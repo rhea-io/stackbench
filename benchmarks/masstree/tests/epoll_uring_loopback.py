@@ -33,9 +33,10 @@ ANSWER_TIMEOUT = 5
 # mtd's fixed-file slots per owner (mtd.cc FIXED_FILES), and the churn's connections past them.
 FIXED_FILES = 8192
 CHURN, WINDOW = FIXED_FILES + 808, 64
-# sq-full's submission queue and connections; sq-full-1024's connections, past mtd's 1024 entries.
+# sq-full's submission queue and connections; sq-full-1024's connections: with mtd's 100 events per
+# wait, 1600 no longer filled its 1024 entries between two submits.
 SQ_ENTRIES, SQ_SHRUNK_CONNECTIONS = 16, 64
-SQ_FULL_CONNECTIONS = 1600
+SQ_FULL_CONNECTIONS = 3000
 
 
 def pack(value):
