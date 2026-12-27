@@ -60,9 +60,22 @@ extern __thread struct thread *pcurthread;
 
 int ff_init(int argc, char * const argv[]);
 
+/* Claim initialization once, before EAL. Manual polling needs one primary
+ * lcore, one queue per port, thread_mode=0 and idle_sleep=0. A rejected
+ * initialization returns negative errno and cannot be retried. */
+int ff_init_single(int argc, char * const argv[]);
+
 void ff_run(loop_func_t loop, void *arg);
 
 void ff_stop_run(void);
+
+/* Run one native iteration on the initializing thread without an application
+ * callback. Returns zero or negative errno. Do not mix with ff_run. */
+int ff_run_once(void);
+
+/* After ff_stop_run, submit staged TX once and perform terminal cleanup
+ * on the owner. A cleanup error returns -EIO and cannot be retried. */
+int ff_run_fini(void);
 
 /*
  * Resident slim primary helpers (graceful_reload=1).

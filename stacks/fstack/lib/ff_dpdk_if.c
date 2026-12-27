@@ -24,6 +24,8 @@
  *
  */
 #include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -152,6 +154,65 @@ static uint64_t usr_cb_tsc;
 /* thread mode: ff_dpdk_stop only stops the calling thread's own loop;
  * cross-thread broadcast-stop semantics deferred to CM7/runtime. */
 static __thread int stop_loop;
+
+/* Only lifecycle publication is atomic; packet progress remains owner-only. */
+enum run_state { RUN_UNINITIALIZED, RUN_INITIALIZING, RUN_READY,
+    RUN_CALLBACK, RUN_MANUAL, RUN_FINALIZED };
+static atomic_int run_state = RUN_UNINITIALIZED;
+static pthread_t run_owner;
+static __thread int is_run_owner;
+static struct thread *run_thread;
+
+int
+ff_dpdk_init_begin(void)
+{
+    int expected = RUN_UNINITIALIZED;
+    return atomic_compare_exchange_strong(&run_state, &expected,
+        RUN_INITIALIZING) ? 0 : -EALREADY;
+}
+
+void
+ff_dpdk_init_complete(void)
+{
+    run_owner = pthread_self();
+    is_run_owner = 1;
+    run_thread = pcurthread;
+    atomic_store(&run_state, RUN_READY);
+}
+
+static int
+run_owner_check(void)
+{
+    int state = atomic_load(&run_state);
+    if (state == RUN_UNINITIALIZED || state == RUN_INITIALIZING)
+        return -ENODEV;
+    if (state == RUN_FINALIZED)
+        return -ESHUTDOWN;
+    if (!is_run_owner || !pthread_equal(run_owner, pthread_self()) ||
+        !run_thread || pcurthread != run_thread ||
+        rte_lcore_id() != rte_get_main_lcore())
+        return -EPERM;
+    return 0;
+}
+
+static int iteration_active;
+
+static int
+manual_run_check(void)
+{
+    int ret = run_owner_check();
+    if (ret)
+        return ret;
+    if (atomic_load(&run_state) == RUN_CALLBACK || iteration_active)
+        return -EBUSY;
+    if (rte_lcore_count() != 1 ||
+        rte_eal_process_type() != RTE_PROC_PRIMARY ||
+        ff_global_cfg.dpdk.nb_procs != 1 || ff_global_cfg.dpdk.thread_mode)
+        return -ENOTSUP;
+    if (idle_sleep)
+        return -EINVAL;
+    return 0;
+}
 
 static __thread struct rte_timer freebsd_clock;
 
@@ -3721,35 +3782,36 @@ static int g_hw_user_state = -1;
 static int g_hw_user_warned;
 static int g_hw_locked_seen;
 
-static int
-main_loop(void *arg)
-{
-    struct loop_routine *lr = (struct loop_routine *)arg;
-
-    struct rte_mbuf *pkts_burst[MAX_PKT_BURST];
-    uint64_t prev_tsc, diff_tsc, cur_tsc, usch_tsc, div_tsc, usr_tsc, sys_tsc, end_tsc, idle_sleep_tsc;
-    uint64_t idle_cb_tsc;
-    int i, j, nb_rx, idle;
-    uint16_t port_id, queue_id;
+struct loop_state {
+    uint64_t prev_tsc, usch_tsc, drain_tsc, idle_loop_tsc;
     struct lcore_conf *qconf;
-    uint64_t drain_tsc = 0;
-    uint64_t idle_loop_tsc = 0;
-    struct ff_dpdk_if_context *ctx;
+    int graceful_reload;
+};
 
+static struct loop_state manual_state;
+
+static inline void
+loop_state_init(struct loop_state *state)
+{
+    struct lcore_conf *qconf;
+    int i;
+    uint16_t port_id;
+
+    state->drain_tsc = 0;
     if (pkt_tx_delay) {
-        drain_tsc = (rte_get_tsc_hz() + US_PER_S - 1) / US_PER_S * pkt_tx_delay;
+        state->drain_tsc = (rte_get_tsc_hz() + US_PER_S - 1) / US_PER_S * pkt_tx_delay;
     }
 
     /* Interval between user loop() calls while idle; 0 = every pass. */
-    idle_loop_tsc = (rte_get_tsc_hz() + US_PER_S - 1) / US_PER_S *
+    state->idle_loop_tsc = (rte_get_tsc_hz() + US_PER_S - 1) / US_PER_S *
         idle_loop_interval;
 
-    prev_tsc = 0;
-    usch_tsc = 0;
+    state->prev_tsc = 0;
+    state->usch_tsc = 0;
 
     qconf = ff_cur_lcore_conf();
-
-    const int graceful_reload = ff_global_cfg.dpdk.graceful_reload;
+    state->qconf = qconf;
+    state->graceful_reload = ff_global_cfg.dpdk.graceful_reload;
 
     /* CM5-A: per-thread stack init. thread_mode=0 main thread is already
      * initialized (ff_freebsd_init) and skips here (zero regression);
@@ -3778,13 +3840,21 @@ main_loop(void *arg)
     if (ff_global_cfg.pcap.enable) {
         ff_enable_pcap(ff_global_cfg.pcap.save_path, ff_global_cfg.pcap.snap_len, ff_global_cfg.pcap.timestamp_precision);
     }
+}
 
-    while (1) {
+static inline int
+loop_iteration(struct loop_state *state, struct loop_routine *lr)
+{
+    struct rte_mbuf *pkts_burst[MAX_PKT_BURST];
+    uint64_t diff_tsc, cur_tsc, div_tsc, usr_tsc, sys_tsc, end_tsc, idle_sleep_tsc;
+    uint64_t idle_cb_tsc;
+    int i, j, nb_rx, idle;
+    uint16_t port_id, queue_id;
+    struct lcore_conf *qconf = state->qconf;
+    const int graceful_reload = state->graceful_reload;
+    struct ff_dpdk_if_context *ctx;
 
-        if (unlikely(stop_loop)) {
-            break;
-        }
-
+    if (likely(!stop_loop)) {
         /* reload heartbeat — the rx-owner generation advances the
          * shared counter once per loop pass (before anything that could
          * sleep), so the sampling side sees progress even when idle.
@@ -3897,8 +3967,8 @@ main_loop(void *arg)
         /*
          * TX burst queue drain
          */
-        diff_tsc = cur_tsc - prev_tsc;
-        if (unlikely(diff_tsc >= drain_tsc)) {
+        diff_tsc = cur_tsc - state->prev_tsc;
+        if (unlikely(diff_tsc >= state->drain_tsc)) {
             for (i = 0; i < qconf->nb_tx_port; i++) {
                 port_id = qconf->tx_port_id[i];
                 if (qconf->tx_mbufs[port_id].len == 0)
@@ -3925,7 +3995,7 @@ main_loop(void *arg)
                 qconf->tx_mbufs[port_id].len = 0;
             }
 
-            prev_tsc = cur_tsc;
+            state->prev_tsc = cur_tsc;
         }
 
         /*
@@ -4039,8 +4109,8 @@ main_loop(void *arg)
 #endif
         div_tsc = rte_rdtsc();
 
-        if (likely(lr->loop != NULL && (!idle || cur_tsc - usch_tsc >= idle_loop_tsc))) {
-            usch_tsc = cur_tsc;
+        if (likely(lr->loop != NULL && (!idle || cur_tsc - state->usch_tsc >= state->idle_loop_tsc))) {
+            state->usch_tsc = cur_tsc;
             lr->loop(lr->arg);
         }
 
@@ -4112,7 +4182,7 @@ main_loop(void *arg)
         }
 
         usr_tsc = usr_cb_tsc + idle_cb_tsc;
-        if (usch_tsc == cur_tsc) {
+        if (state->usch_tsc == cur_tsc) {
             usr_tsc += idle_sleep_tsc - div_tsc;
         }
 
@@ -4126,9 +4196,77 @@ main_loop(void *arg)
         ff_top_status.idle_tsc += end_tsc - cur_tsc - usr_tsc - sys_tsc;
 
         ff_top_status.loops++;
+        return 0;
     }
+    return -ESHUTDOWN;
+}
 
+static int
+main_loop(void *arg)
+{
+    struct loop_routine *lr = (struct loop_routine *)arg;
+    struct loop_state state;
+
+    loop_state_init(&state);
+    while (loop_iteration(&state, lr) == 0) {
+    }
     return 0;
+}
+
+int
+ff_run_once(void)
+{
+    struct loop_routine lr = { .loop = NULL, .arg = NULL };
+    int ret;
+    if (atomic_load(&run_state) == RUN_MANUAL) {
+        /* Eligibility and main-lcore affiliation were checked on entry.
+         * Owner TLS is not inherited by other pthreads. */
+        if (!is_run_owner || !run_thread || pcurthread != run_thread)
+            return -EPERM;
+        if (iteration_active)
+            return -EBUSY;
+    } else {
+        ret = manual_run_check();
+        if (ret)
+            return ret;
+        if (stop_loop)
+            return -ESHUTDOWN;
+        loop_state_init(&manual_state);
+        atomic_store(&run_state, RUN_MANUAL);
+    }
+    if (stop_loop)
+        return -ESHUTDOWN;
+    iteration_active = 1;
+    ret = loop_iteration(&manual_state, &lr);
+    iteration_active = 0;
+    return ret;
+}
+
+int
+ff_run_fini(void)
+{
+    int ret = manual_run_check();
+    if (ret)
+        return ret;
+    if (!stop_loop)
+        return -EBUSY;
+    /* Submit pending packets before EAL teardown; send_burst retains its
+     * native drop policy for unaccepted packets. This is not a TCP drain. */
+    struct lcore_conf *qconf = ff_cur_lcore_conf();
+    for (int i = 0; i < qconf->nb_tx_port; i++) {
+        uint16_t port_id = qconf->tx_port_id[i];
+        if (qconf->tx_mbufs[port_id].len == 0)
+            continue;
+        send_burst(qconf, qconf->tx_mbufs[port_id].len, port_id);
+        qconf->tx_mbufs[port_id].len = 0;
+    }
+    /* Terminal even on cleanup failure: neither retry nor FreeBSD reinit is safe. */
+    atomic_store(&run_state, RUN_FINALIZED);
+    stop_clock();
+    ff_unload_config();
+    ret = rte_eal_cleanup();
+    ff_log_close();
+    return ret < 0 ? -EIO : 0;
 }
 
 int
@@ -4155,13 +4293,20 @@ ff_dpdk_if_up(void) {
 
 void
 ff_dpdk_run(loop_func_t loop, void *arg) {
+    int ret = run_owner_check();
+    if (ret || atomic_load(&run_state) != RUN_READY) {
+        fprintf(stderr, "ff_run rejected: %d\n", ret ? ret : -EBUSY);
+        return;
+    }
     struct loop_routine *lr = rte_malloc(NULL,
         sizeof(struct loop_routine), 0);
+    atomic_store(&run_state, RUN_CALLBACK);
     stop_loop = 0;
     lr->loop = loop;
     lr->arg = arg;
     rte_eal_mp_remote_launch(main_loop, lr, CALL_MAIN);
     rte_eal_mp_wait_lcore();
+    atomic_store(&run_state, RUN_FINALIZED);
     stop_clock();
     rte_free(lr);
 
@@ -4179,6 +4324,14 @@ ff_dpdk_run(loop_func_t loop, void *arg) {
 
 void
 ff_dpdk_stop(void) {
+    /* Preserve callback-mode stop behavior; manual mode is owner-only. */
+    if (atomic_load(&run_state) != RUN_CALLBACK) {
+        int ret = run_owner_check();
+        if (ret) {
+            fprintf(stderr, "ff_stop_run rejected: %d\n", ret);
+            return;
+        }
+    }
     if (ff_global_cfg.dpdk.primary_slim &&
         rte_eal_process_type() == RTE_PROC_PRIMARY) {
         fprintf(stderr, "WARNING: slim primary stopping - control plane degraded, need planned full restart\n");

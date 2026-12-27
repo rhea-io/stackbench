@@ -54,6 +54,8 @@ int ff_dpdk_if_set_mtu(struct ff_dpdk_if_context *ctx, uint16_t mtu);
 int ff_dpdk_if_get_mtu_capability(struct ff_dpdk_if_context *ctx,
     struct ff_mtu_capability *cap);
 
+int ff_dpdk_init_begin(void);
+void ff_dpdk_init_complete(void);
 int ff_dpdk_init(int argc, char **argv);
 int ff_dpdk_if_up(void);
 void ff_dpdk_run(loop_func_t loop, void *arg);

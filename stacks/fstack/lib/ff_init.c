@@ -24,7 +24,9 @@
  *
  */
 
+#include <errno.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <rte_eal.h>
 
@@ -34,13 +36,37 @@
 
 extern int ff_freebsd_init();
 
-int
-ff_init(int argc, char * const argv[])
+static int
+ff_init_impl(int argc, char * const argv[], int single)
 {
     int ret;
+    ret = ff_dpdk_init_begin();
+    if (ret < 0)
+        return ret;
+
     ret = ff_load_config(argc, argv);
     if (ret < 0)
         exit(1);
+
+    if (single) {
+        if (ff_global_cfg.dpdk.thread_mode || ff_global_cfg.dpdk.nb_procs != 1 ||
+            ff_global_cfg.dpdk.proc_id != 0 ||
+            !ff_global_cfg.dpdk.proc_type ||
+            strcmp(ff_global_cfg.dpdk.proc_type, "primary") != 0)
+            return -ENOTSUP;
+        if (!ff_global_cfg.dpdk.proc_mask || !ff_global_cfg.dpdk.proc_lcore)
+            return -EINVAL;
+        /* Duplicate owner entries create RX queues this process cannot poll. */
+        for (int i = 0; i < ff_global_cfg.dpdk.nb_ports; i++) {
+            uint16_t port = ff_global_cfg.dpdk.portid_list[i];
+            struct ff_port_cfg *pc = &ff_global_cfg.dpdk.port_cfgs[port];
+            if (pc->nb_lcores != 1 ||
+                pc->lcore_list[0] != ff_global_cfg.dpdk.proc_lcore[0])
+                return -ENOTSUP;
+        }
+        if (ff_global_cfg.dpdk.idle_sleep != 0)
+            return -EINVAL;
+    }
 
     ret = ff_dpdk_init(dpdk_argc, (char **)&dpdk_argv);
     if (ret < 0)
@@ -54,7 +80,20 @@ ff_init(int argc, char * const argv[])
     if (ret < 0)
         exit(1);
 
+    ff_dpdk_init_complete();
     return 0;
+}
+
+int
+ff_init(int argc, char * const argv[])
+{
+    return ff_init_impl(argc, argv, 0);
+}
+
+int
+ff_init_single(int argc, char * const argv[])
+{
+    return ff_init_impl(argc, argv, 1);
 }
 
 void
