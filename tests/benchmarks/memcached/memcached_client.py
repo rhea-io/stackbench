@@ -558,8 +558,8 @@ def load_key(i):
     return b"key:%d" % i
 
 
-def preload(host, port, keys, value_size, timeout):
-    """Keys key:0..key:<keys-1>, each of value_size bytes 'x' and flags 0 (as Xylem's set writes
+def preload(host, port, keys, value_size, timeout, load_key):
+    """Keys load_key(0)..load_key(keys-1), each of value_size bytes 'x' and flags 0 (as Xylem's set writes
     them), added (STORED: none existed) over PRELOAD_CONNECTIONS, PRELOAD_SAMPLES of them and the
     last read back, then exactly `keys` items and no eviction."""
     started = time.monotonic()
@@ -629,7 +629,7 @@ def main(argv=None):
     if args.command == "gate":
         result, name = gate(args.host, args.port, args.owners, args.keys, args.timeout, args.stock), "gate.json"
     else:
-        result, name = preload(args.host, args.port, args.keys, args.value_size, args.timeout), "preload.json"
+        result, name = preload(args.host, args.port, args.keys, args.value_size, args.timeout, load_key), "preload.json"
     Path(args.out).mkdir(parents=True, exist_ok=True)
     (Path(args.out) / name).write_text(json.dumps(result, indent=2) + "\n")
     for problem in result["problems"]:

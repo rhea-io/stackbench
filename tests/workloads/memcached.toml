@@ -6,7 +6,7 @@ source = "default memcached 1.6.39"
 [shared.connections]
 value = 256
 reason = "nobody knows"
-source = "nobody knows"
+source = "user 2026-12-27"
 
 [client.protocol]
 value = "memcached-ascii"
@@ -16,17 +16,17 @@ source = "nobody knows"
 [client.in_flight]
 value = 1
 reason = "nobody knows"
-source = "nobody knows"
+source = "user 2026-12-27"
 
 [client.cap]
 value = 1024
-reason = "nobody knows"
-source = "nobody knows"
+reason = "This cap is a safety limit. If it holds back even one send, Xylem reports 'failed' with the reason 'cap-blocked sends'."
+source = "user 2026-12-27"
 
 [client.curve]
 value = { policy = "poisson", dispatch = "connection" }
 reason = "nobody knows"
-source = "nobody knows"
+source = "user 2026-12-27"
 
 [client.poisson_start]
 value = "full"
@@ -34,19 +34,24 @@ reason = "nobody knows"
 source = "nobody knows"
 
 [client.keys]
-value = 100000
-reason = "nobody knows"
-source = "nobody knows"
+value = 1000000
+reason = "The store should be much larger than the server's L3 cache, like a real in-memory store."
+source = "user 2026-12-27"
+
+[client.key_size]
+value = 10
+reason = "Pad the digits with leading zeros after the prefix so every key costs the same."
+source = "user 2026-12-27"
 
 [client.value_size]
 value = 64
 reason = "nobody knows"
-source = "nobody knows"
+source = "user 2026-12-27"
 
 [client.mix]
 value = { get = 0.95, set = 0.05 }
 reason = "nobody knows"
-source = "nobody knows"
+source = "user 2026-12-27"
 
 [client.prefix]
 value = "key:"
@@ -56,16 +61,16 @@ source = "nobody knows"
 [client.key_strategy]
 value = "random"
 reason = "nobody knows"
-source = "nobody knows"
+source = "user 2026-12-27"
 
 [server.memory_mb]
 value = 1024
-reason = "nobody knows"
-source = "nobody knows"
+reason = "At 6,898 chunks of 152 bytes per MiB, 1,000,000 items plus 256 simultaneous SETs need 146 MiB of the 1,024 MiB limit."
+source = "technical limit"
 
 [server.hashpower]
-value = 17
-reason = "A smaller table would need to expand before all keys fit."
+value = 20
+reason = "Growth starts above 1.5 times the bucket count, so 2^19 covers 786,432 items and 2^20 covers 1,572,864 for a store of 1,000,000."
 source = "technical limit"
 
 [fixed.flags]
@@ -81,7 +86,7 @@ source = "default Xylem 52831205"
 [fixed.preload]
 value = { writes_per_key = 1, order = "thread t of client_threads writes keys t, t + client_threads, t + 2 * client_threads, ..." }
 reason = "Writing a key again leaves a freed value in the server, and random keys can leave some out."
-source = "the user's representative 2026-12-27, confirmed in Xylem 52831205"
+source = "user 2026-12-27 for one write per key, default Xylem 52831205 for the order"
 
 [fixed.preload_depth]
 value = 1

@@ -6,7 +6,7 @@ source = "nobody knows"
 [shared.connections]
 value = 256
 reason = "nobody knows"
-source = "nobody knows"
+source = "user 2026-12-27"
 
 [client.protocol]
 value = "dns"
@@ -16,17 +16,17 @@ source = "nobody knows"
 [client.in_flight]
 value = 1
 reason = "nobody knows"
-source = "nobody knows"
+source = "user 2026-12-27"
 
 [client.cap]
 value = 1024
-reason = "nobody knows"
-source = "nobody knows"
+reason = "This cap is a safety limit. If it holds back even one send, Xylem reports 'failed' with the reason 'cap-blocked sends'."
+source = "user 2026-12-27"
 
 [client.curve]
 value = { policy = "poisson", dispatch = "connection" }
 reason = "nobody knows"
-source = "nobody knows"
+source = "user 2026-12-27"
 
 [client.poisson_start]
 value = "full"
@@ -46,12 +46,12 @@ source = "technical limit"
 [shared.names]
 value = 1000000
 reason = "nobody knows"
-source = "nobody knows"
+source = "user 2026-12-27"
 
 [client.key_strategy]
 value = "random"
 reason = "nobody knows"
-source = "nobody knows"
+source = "user 2026-12-27"
 
 [client.recursion_desired]
 value = false

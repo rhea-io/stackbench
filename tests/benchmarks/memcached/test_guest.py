@@ -281,10 +281,11 @@ class ClientTest(unittest.TestCase):
         self.assertTrue(all(entry["mismatches"] == 0 for entry in phases.values()))
         self.assertEqual(result["settings"]["tcp_nodelay"], "yes")
         self.assertEqual(result["stats"]["curr_items"], "0")
-        preload = client.preload("127.0.0.1", port, 3000, 64, 5)
+        preload = client.preload("127.0.0.1", port, 3000, 64, 5, client.load_key)
         self.assertEqual((preload["inserted"], preload["problems"]), (3000, []))
         # a second preload finds every key: add does not store
-        self.assertIn("answered b'NOT_STORED'", client.preload("127.0.0.1", port, 10, 64, 5)["problems"][0])
+        again = client.preload("127.0.0.1", port, 10, 64, 5, client.load_key)
+        self.assertIn("answered b'NOT_STORED'", again["problems"][0])
 
     def test_a_wrong_answer(self):
         result = client.gate("127.0.0.1", self.server(2, dict(FAKE_WRONG="1")), 2, 100, 5)

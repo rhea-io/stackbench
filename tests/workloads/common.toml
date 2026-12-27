@@ -35,7 +35,7 @@ source = "nobody knows"
 
 [client.peak]
 value = "closed-loop"
-reason = "Use peak throughput as the reference for the load curve."
+reason = "Its throughput is the basis of the cycle breakdown and of top-down."
 source = "user 2026-12-26"
 
 [fixed.late_us]

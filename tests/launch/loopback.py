@@ -12,6 +12,7 @@ has the plugin's correctness gate served, stops it with its signal and checks th
 nothing was written outside the case's directory, nor in it but by the launcher. Runs with evalsync's interpreter,
 the plugins' clients beside it.
 """
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -97,15 +98,17 @@ def memcached(directory, port, owners):
     gate = memcached_client.gate(HOST, port, owners, 2048, REQUEST_SECONDS)
     assert not gate["problems"], gate["problems"]
     expected = dict(num_threads=str(owners), maxconns=str(CONNECTIONS + 1024), maxbytes=str(1 << 30), tcp_nodelay="yes",
-                    hashpower_init="17", lru_crawler="no", lru_maintainer_thread="no", slab_reassign="no")
+                    hashpower_init="20", lru_crawler="no", lru_maintainer_thread="no", slab_reassign="no")
     found = {name: gate["settings"][name] for name in expected}
     assert found == expected, found
     # the load's key set, with no eviction
-    preload = memcached_client.preload(HOST, port, 100_000, 64, REQUEST_SECONDS)
+    preload = memcached_client.preload(HOST, port, 1_000_000, 64, REQUEST_SECONDS, lambda i: b"key:%06d" % i)
     assert not preload["problems"], preload["problems"]
-    value = b"VALUE key:7 0 64\r\n" + b"x" * 64 + b"\r\nEND\r\n"
-    return (sum(phase["requests"] for phase in gate["phases"].values()),
-            held(port, b"get key:7\r\n", lambda found: found == value))
+    value = b"VALUE key:000007 0 64\r\n" + b"x" * 64 + b"\r\nEND\r\n"
+    connections = held(port, b"get key:000007\r\n", lambda found: found == value)
+    with closing(memcached_client.Connection(HOST, port, REQUEST_SECONDS)) as connection:
+        assert connection.stats()["evictions"] == "0"
+    return sum(phase["requests"] for phase in gate["phases"].values()), connections
 
 
 def h2o(directory, port, owners):

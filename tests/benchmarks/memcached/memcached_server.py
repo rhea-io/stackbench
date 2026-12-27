@@ -11,9 +11,9 @@ LISTEN_BACKLOG = 1024
 # What -c allows beyond the load's connections. On kernel sockets it bounds every descriptor of the process
 # (memcached.c account_startup_fds(), RLIMIT_NOFILE), and a connection over it is answered with an error.
 SPARE_CONNECTIONS = 1024
-# -o: no background thread, for a load of at most 196,608 keys, none of which expires or is evicted: the LRU maintainer
-# and crawler, the slab mover and the hash table's expansion have nothing to do for it. The table has the size it would
-# grow to for the load's 100,000 keys: 2^16 buckets, the default, expand beyond 98,304 (assoc.c assoc_start_expand()).
+# -o: no background thread, for a load whose keys neither expire nor are evicted: the LRU maintainer and crawler, the slab
+# mover and the hash table's expansion have nothing to do for it. The caller's hashpower must hold all keys, as a table
+# expands beyond 1.5 keys per bucket (assoc.c assoc_start_expand()).
 # Left are the main thread, which sets the clock once a second (memcached.c clock_handler()), and the logger, which
 # has no option and sleeps for as long as nobody watches (logger.c logger_thread()). Without the maintainer the LRU
 # lists are not segmented, and a worker moves an item to its list's head itself, at most once in 60 s (items.c

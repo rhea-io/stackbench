@@ -76,13 +76,13 @@ class AppHost(Host):
                     self.assertEqual({name.split("/")[0] for name in written}, set(own))
 
 
-# memcached without its background threads, its hash table large enough for the load's 100,000 keys.
-NO_BACKGROUND = "hashpower=17,no_hashexpand,no_lru_crawler,no_lru_maintainer,no_slab_reassign"
+# memcached without its background threads, its hash table large enough for the load's 1,000,000 keys.
+NO_BACKGROUND = "hashpower=20,no_hashexpand,no_lru_crawler,no_lru_maintainer,no_slab_reassign"
 
 
 class MemcachedTest(AppHost):
     cell = dict(app="memcached", stack="linux", variant=support.store("memcached"), paths={},
-                workload=dict(port=11211, connections=256, memory_mb=1024, hashpower=17))
+                workload=dict(port=11211, connections=256, memory_mb=1024, hashpower=20))
 
     def test_on_linux(self):
         for euid, root in ROOT:
