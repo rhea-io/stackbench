@@ -241,8 +241,8 @@ impl Sender {
         }
 
         if let Some(limit) = cb.tcp_config.get_send_buffer_size() {
-            // Count both unsent and unacknowledged data. An empty push sends FIN.
-            let held = u32::from(cb.sender.unsent_next_seq_no - cb.sender.send_unacked.get());
+            // An empty push sends FIN.
+            let held = cb.sender.held();
             let len: usize = bufs.iter().map(DemiBuffer::len).sum();
             if len > limit.saturating_sub(held) as usize {
                 return Err(Fail::new(libc::EBUSY, "send buffer full"));
@@ -275,6 +275,24 @@ impl Sender {
         }
 
         cb.sender.wait_for_ack().await
+    }
+
+    /// Both unsent and unacknowledged data.
+    pub(super) fn held(&self) -> u32 {
+        u32::from(self.unsent_next_seq_no - self.send_unacked.get())
+    }
+
+    pub(super) fn mss(&self) -> usize {
+        self.mss
+    }
+
+    /// Bytes that pushes of up to one MSS each are sure to be taken for: what the send buffer has left, or the queue
+    /// without a send buffer size.
+    pub(super) fn send_room(cb: &ControlBlock) -> usize {
+        match cb.tcp_config.get_send_buffer_size() {
+            Some(limit) => limit.saturating_sub(cb.sender.held()) as usize,
+            None => UNSENT_QUEUE_CUTOFF.saturating_sub(cb.sender.unsent_queue.len()) * cb.sender.mss,
+        }
     }
 
     pub(super) fn fin_acked(&self) -> bool {

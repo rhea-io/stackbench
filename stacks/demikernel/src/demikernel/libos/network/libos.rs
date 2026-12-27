@@ -547,6 +547,11 @@ impl<T: NetworkTransport> SharedNetworkLibOS<T> {
         self.runtime.get_shared_queue::<SharedNetworkQueue<T>>(qd)
     }
 
+    #[cfg(test)]
+    pub fn with_socket<R>(&self, qd: QDesc, f: impl FnOnce(&mut T::SocketDescriptor) -> R) -> Result<R, Fail> {
+        Ok(f(&mut self.get_shared_queue(&qd)?.socket))
+    }
+
     /// For testing only.
     pub fn transport(&self) -> T {
         self.transport.clone()

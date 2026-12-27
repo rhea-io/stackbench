@@ -225,6 +225,22 @@ impl SharedTcpSocket {
         }
     }
 
+    /// The size above which this connection cuts a pushed buffer into several segments.
+    pub fn mss(&self) -> Result<usize, Fail> {
+        match self.state {
+            SocketState::Established(ref socket) => Ok(socket.mss()),
+            _ => Err(Fail::new(libc::ENOTCONN, "connection not established")),
+        }
+    }
+
+    /// Bytes that pushes of up to one MSS each are sure to be taken for until the next poll.
+    pub fn send_room(&self) -> Result<usize, Fail> {
+        match self.state {
+            SocketState::Established(ref socket) => Ok(socket.send_room()),
+            _ => Err(Fail::new(libc::ENOTCONN, "connection not established")),
+        }
+    }
+
     pub async fn close(&mut self) -> Result<Option<SocketId>, Fail> {
         match self.state {
             // Closing an active socket.

@@ -278,6 +278,40 @@ pub extern "C" fn demi_shutdown(qd: c_int, how: c_int) -> c_int {
 }
 
 /// # Safety
+/// `mss` must point to writable storage for a size.
+#[cfg(feature = "catnip-libos")]
+#[no_mangle]
+pub unsafe extern "C" fn demi_tcp_mss(qd: c_int, mss: *mut usize) -> c_int {
+    unsafe { tcp_size(qd, mss, |socket| socket.mss()) }
+}
+
+/// # Safety
+/// `room` must point to writable storage for a size.
+#[cfg(feature = "catnip-libos")]
+#[no_mangle]
+pub unsafe extern "C" fn demi_tcp_send_room(qd: c_int, room: *mut usize) -> c_int {
+    unsafe { tcp_size(qd, room, |socket| socket.send_room()) }
+}
+
+#[cfg(feature = "catnip-libos")]
+unsafe fn tcp_size(
+    qd: c_int,
+    out: *mut usize,
+    get: impl FnOnce(&mut crate::inetstack::protocols::layer4::tcp::SharedTcpSocket) -> Result<usize, Fail>,
+) -> c_int {
+    if out.is_null() {
+        return libc::EINVAL;
+    }
+    match do_syscall(|LibOS::NetworkLibOS(network)| get(&mut network.tcp_socket(qd.into())?)).and_then(|result| result) {
+        Ok(value) => {
+            unsafe { *out = value };
+            0
+        },
+        Err(e) => e.errno,
+    }
+}
+
+/// # Safety
 /// `qt_out` must point to writable storage for a queue token.
 #[no_mangle]
 pub unsafe extern "C" fn demi_async_close(qt_out: *mut demi_qtoken_t, qd: c_int) -> c_int {

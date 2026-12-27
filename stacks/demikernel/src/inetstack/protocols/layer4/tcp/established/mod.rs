@@ -292,6 +292,14 @@ impl SharedEstablishedSocket {
         self.control_block.receiver.pop(size).await
     }
 
+    pub fn mss(&self) -> usize {
+        self.control_block.sender.mss()
+    }
+
+    pub fn send_room(&self) -> usize {
+        Sender::send_room(&self.control_block)
+    }
+
     pub fn endpoints(&self) -> (SocketAddrV4, SocketAddrV4) {
         (self.control_block.local, self.control_block.remote)
     }

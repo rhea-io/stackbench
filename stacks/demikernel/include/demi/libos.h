@@ -107,6 +107,13 @@ extern "C"
     /* Stop writing on a Catnip TCP connection, keeping the read side open. */
     extern int demi_shutdown(_In_ int qd, _In_ int how);
 
+    /* Longest buffer an established Catnip TCP connection sends as one segment; it cuts a longer one. */
+    extern int demi_tcp_mss(_In_ int qd, _Out_ size_t *mss);
+
+    /* Bytes that pushes on an established Catnip TCP connection, none longer than the MSS, are sure to be taken for
+     * until the next poll, together: what is left of send_buffer_size, or of the send queue without that setting. */
+    extern int demi_tcp_send_room(_In_ int qd, _Out_ size_t *room);
+
     /* Catnip TCP/IPv4 local endpoint. Return the full size even for a short buffer. */
     extern int demi_getsockname(_In_ int qd, _Out_writes_to_(*addrlen, *addrlen) struct sockaddr *addr,
                                _Inout_ socklen_t *addrlen);

@@ -8,7 +8,9 @@
 use crate::{
     demi_sgarray_t,
     demikernel::{config::Config, libos::network::libos::SharedNetworkLibOS},
-    inetstack::{test_helpers::SharedTestPhysicalLayer, types::MacAddress, SharedInetStack},
+    inetstack::{
+        protocols::layer4::Socket, test_helpers::SharedTestPhysicalLayer, types::MacAddress, SharedInetStack,
+    },
     runtime::{
         fail::Fail,
         memory::{into_sgarray, DemiBuffer},
@@ -153,6 +155,14 @@ impl SharedEngine {
 
     pub fn tcp_listen(&mut self, socket_fd: QDesc, backlog: usize) -> Result<(), Fail> {
         self.libos.listen(socket_fd, backlog)
+    }
+
+    /// The MSS and the send room.
+    pub fn tcp_sizes(&self, socket_fd: QDesc) -> Result<(usize, usize), Fail> {
+        self.libos.with_socket(socket_fd, |socket| match socket {
+            Socket::Tcp(socket) => Ok((socket.mss()?, socket.send_room()?)),
+            Socket::Udp(_) => Err(Fail::new(libc::ENOTSUP, "requires TCP")),
+        })?
     }
 
     pub async fn arp_query(self, ipv4_addr: Ipv4Addr) -> Result<MacAddress, Fail> {
