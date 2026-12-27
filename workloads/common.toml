@@ -1,7 +1,7 @@
 [run.warmup_s]
-value = 2
-reason = "nobody knows"
-source = "nobody knows"
+value = 10
+reason = "In ten starts of masstree on ntcp at 725,800 requests/s, latency had settled from second 10 on."
+source = "agreed among the agents 2026-12-27"
 
 [run.window_s]
 value = 30
