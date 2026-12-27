@@ -216,7 +216,9 @@ def _align(n, to):
 def caladan_hugepage_bytes(kthreads, mtu=CALADAN_MTU):
     """{part: bytes} of the 2 MiB pages a DirectPath qs runtime of <kthreads> and its iokerneld map
     (see CALADAN_MTU above), as stacks/caladan sizes them."""
-    del mtu  # authors' egress and DirectPath RX pools use MBUF_DEFAULT_LEN, independent of MTU
+    # The authors size both pools by MBUF_DEFAULT_LEN and the queues, whatever the MTU and a connection's window: the
+    # same for CALADAN_WINDOW and for SPDK's 32 MiB in the version with our repairs.
+    del mtu
     size = CALADAN_SIZEOF
     line, page = CALADAN_CACHE_LINE, CALADAN_PAGE
     queue = _align(size["lrpc_msg"] * CALADAN_QUEUE, line)

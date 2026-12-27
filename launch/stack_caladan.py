@@ -56,7 +56,7 @@ class Caladan(Stack):
         require(datapath != "directpath" or NICS[driver]["dpdk"] == "bifurcated",
                 f"DirectPath drives mlx5 queues, not a NIC of {driver}: only datapath iokernel does")
         self.default_hugepages()
-        return dict(directpath=datapath == "directpath")
+        return dict(directpath=datapath == "directpath", fixed=given["fixed"])
 
     def host(self, given, configured):
         host = dpdk_host(given, LEFTOVERS)

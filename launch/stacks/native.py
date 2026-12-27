@@ -501,7 +501,8 @@ class Server:
     buffers: int = None
     # The memory of a stack that takes a fixed amount (Seastar's --memory).
     memory: str = None
-    # Whether the variant is TAS's or IX's with our repairs (tas_buffer(), ix_tables()).
+    # Whether the variant is the one with our repairs: of TAS (tas_buffer()), IX (ix_tables()) or Caladan, whose receive
+    # window it sets.
     fixed: bool = False
     # rdma's receive slots per connection, the messages a client may have on their way to it, and its places beyond the
     # load's connections: one that ended keeps its place until the server has closed it. Every place takes slots + 3
@@ -1080,6 +1081,9 @@ net.inet.tcp.hpts.maxsleep=51200
                        + ("" if server.mtu == MTU else f"host_mtu {server.mtu}\n")
                        + ("enable_directpath qs\n" if server.directpath else ""))
         native.args = ["--config", config]
+        # The original's is a constant (TCP_DEFAULT_WIN); what a connection sends has no limit of its own.
+        if server.fixed and server.buffers is not None:
+            native.env["CALADAN_RECEIVE_WINDOW"] = str(server.buffers)
         # iokerneld's control and dataplane threads take the lowest CPUs of the list, the guest's daemon's; elsewhere
         # they are named, or the application's CPU becomes the control thread's.
         named = [] if server.guest else ["iokcores", ":".join(map(str, server.daemon))]
