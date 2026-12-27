@@ -1339,6 +1339,13 @@ static void tcp_write_finish(tcpconn_t *c)
 			retransmit = tcp_tx_fast_retransmit_start(c);
 	}
 
+#ifdef NETSTACKBENCH_FIXED
+	/* the application may wait for POLLOUT instead of writing again */
+	if (!c->zero_wnd && tcp_is_snd_full(c)) {
+		c->zero_wnd = true;
+		c->zero_wnd_ts = microtime();
+	}
+#endif
 	tcp_timer_update(c);
 	waitq_release_start(&c->tx_wq, &waiters, &c->lock);
 

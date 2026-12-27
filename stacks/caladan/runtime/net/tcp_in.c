@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * tcp_in.c - the ingress datapath for TCP
  *
  * Based on RFC 793 and RFC 1122 (errata).
@@ -500,6 +500,9 @@ __tcp_rx_conn(tcpconn_t *c, struct mbuf *m, uint32_t ack, uint32_t snd_nxt,
 		goto done;
 	}
 	if (snd_was_full && !tcp_is_snd_full(c)) {
+#ifdef NETSTACKBENCH_FIXED
+		c->zero_wnd = false;
+#endif
 		poll_set(&c->poll_src, POLLOUT);
 		waitq_release_start(&c->tx_wq, &waiters, &c->lock);
 	}
