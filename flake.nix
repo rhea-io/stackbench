@@ -276,11 +276,11 @@
             tablePrograms = { masstree = "mtd"; memcached = "memcached"; h2o = "h2o"; spdk = "nvmf_tgt_userspace"; knot = "knot-bench"; };
             tableStacks = [ "linux" "gvisor" "ntcp" "caladan" "seastar" "fstack" "mtcp" "iip" "demikernel" "ix" "tas" "vpp" ];
             measuredPrograms = { inherit masstree memcached h2o spdk knot; };
-            # The same compilation supplies the normal server and all 30 other links. Only the
+            # The same compilation supplies the normal server and all 40 other links. Only the
             # server target gets the launcher, including when CMake builds clients and tests too.
-            orders = builtins.mapAttrs (app: program:
+            orders = programs: builtins.mapAttrs (app: program:
               let
-                original = measuredPrograms.${app}.ntcp;
+                original = programs.${app}.ntcp;
                 # Match the compiler seed, self-RPATH (part of the build ID) and H2O's compiled-in
                 # paths without making the ordinary build an input to the compilation.
                 originalPath = builtins.unsafeDiscardStringContext original.outPath;
@@ -301,7 +301,7 @@
                   mkdir $out/normal
                   ln -s ../bin $out/normal/bin
                 '' + pkgs.lib.optionalString (app == "memcached") ''
-                  for dir in $out/n{1..30}; do
+                  for dir in $out/n{1..40}; do
                     wrapProgram $dir/bin/memcached --prefix LD_LIBRARY_PATH : ${evalsync.combined}/lib
                   done
                 '';
@@ -527,12 +527,14 @@
             manticore = import ./benchmarks/manticore { inherit pkgs libs evalsync socket-mux build_type; };
             clickhouse = import ./benchmarks/clickhouse { inherit pkgs libs evalsync socket-mux build_type; };
 
-            launch = import ./launch { inherit pkgs evalsync orders workloads; benchmarks = measuredPrograms; };
+            launch = import ./launch { inherit pkgs evalsync workloads; benchmarks = measuredPrograms; orders = orders measuredPrograms; };
+            launch-record = import ./launch/record { inherit pkgs evalsync masstree workloads orders; };
 
             # Live test framework (NixOS guest, host tools, self-tests); xylem built
             # for the tree's CPU (libs.native.march: "native" is its packages.default)
             tests = import ./tests {
               inherit pkgs libs evalsync stack-executor benchmarks-trace launch workload;
+              inherit (launch-record) recordTools;
               inherit (nixpkgs.lib) nixosSystem;
               xylem = (xylem.lib.${system}.packagesFor libs.native.march).default;
               benchmarks = { inherit knot haproxy tensorflow-serving manticore h2o masstree memcached clickhouse spdk; };
@@ -544,7 +546,7 @@
           {
             inherit tests benchmarks-trace benchmarks-symbols benchmarks-symbols-of;
             # nix build .#launch.masstree.linux: how a cell starts on a server (launch)
-            inherit launch;
+            inherit launch launch-record;
 
             stacks = {
               gvisor = stackOf gvisor.makeGvisor;
@@ -629,7 +631,7 @@
       {
         # Use legacyPackages for nested structure (nix build .#stacks.ix, etc.)
         legacyPackages = {
-          inherit (release) stacks frameworks tests benchmarks benchmarks-trace benchmarks-symbols benchmarks-symbols-of launch;
+          inherit (release) stacks frameworks tests benchmarks benchmarks-trace benchmarks-symbols benchmarks-symbols-of launch launch-record;
 
           tools = {
             latency-trace = release.tests.traceTools;
