@@ -67,7 +67,9 @@ selectedStdenv.mkDerivation ({
       ./patches/vfio-user-map-capacity.patch
       ./patches/mlx5-rx-mempool-range.patch
       ./patches/mlx5-stats-fail-loud.patch
-    ] ++ pkgs.lib.optional latency_trace ./patches/stackbench-latency-trace.patch else [ ];
+    ] ++ pkgs.lib.optional latency_trace ./patches/stackbench-latency-trace.patch else [
+      ./patches/mlx5-stats-fail-loud.patch
+    ];
 
   # disable all hardening and enable native binary for performance benchmarking
   NIX_ENFORCE_NO_NATIVE = 0;
