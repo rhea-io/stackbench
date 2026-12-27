@@ -242,10 +242,10 @@ void retire(std::unique_ptr<handle> h) noexcept {
             return;
         }
     }
-    // All adapter borrowers have returned. Native fail_connect enters CLOSED
-    // before delivering failure, and pending native address callbacks own their
-    // TCB separately. Both successful and failed wrappers can now be destroyed;
-    // native TCP's idempotent output close also permits destruction before ACKs.
+    // All adapter borrowers have returned, so the wrappers can be destroyed. That
+    // closes the output once more: before the last ACK the authors' TCP drops the
+    // first close's waiter, logs it and sends the FIN for the second. It doesn't
+    // guard the address lookup of a connect that failed or was given up.
 }
 int close_handle(handle& h) {
     h.closing = true;
