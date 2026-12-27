@@ -209,6 +209,8 @@ static struct thread *sched_pick_kthread(struct proc *p, uint16_t core)
 static int
 __sched_run(struct core_state *s, struct thread *th, unsigned int core)
 {
+	DP_HANDLED(true);
+
 	/* if we're still busy with the last run request than stop here */
 	if (s->wait) {
 		if (s->pending_th) {
@@ -349,6 +351,7 @@ int sched_yield_on_core(unsigned int core)
 		return 0;
 
 	/* send the yield signal */
+	DP_HANDLED(true);
 	th->last_yield_rcu_gen = th->metrics.rcu_gen;
 	ACCESS_ONCE(th->q_ptrs->yield_rcu_gen) = th->metrics.rcu_gen;
 	ksched_enqueue_intr(core, KSCHED_INTR_YIELD);
@@ -791,6 +794,11 @@ void sched_poll(void)
 	 */
 
 	cur_tsc = rdtsc();
+#ifdef STACKBENCH_USEFUL_CPU
+	/* the dataplane loop's rounds end here, at the clock it reads anyway */
+	useful_cpu_round(&dp_cpu, cur_tsc, dp_handled);
+	dp_handled = false;
+#endif
 	now = (cur_tsc - start_tsc) / cycles_per_us;
 	if (cur_tsc - last_time >= IOKERNEL_POLL_INTERVAL * cycles_per_us) {
 
@@ -827,6 +835,7 @@ void sched_poll(void)
 
 		/* check if a pending context switch finished */
 		if (s->wait && ksched_poll_run_done(core)) {
+			DP_HANDLED(true);
 			if (s->last_th) {
 				sched_disable_kthread(s->last_th, core);
 				proc_put(s->last_th->p);
@@ -852,6 +861,7 @@ void sched_poll(void)
 
 		/* check if a core went idle */
 		if (!s->wait && !s->idle && ksched_poll_idle(core)) {
+			DP_HANDLED(true);
 			if (s->cur_th) {
 				if (!cfg.vfio_directpath && sched_try_fast_rewake(s->cur_th) == 0)
 					continue;

@@ -82,6 +82,7 @@ static void rcu_worker(void *arg)
 			while (head) {
 				next = head->next;
 				head->func(head);
+				useful_cpu_handled();
 				head = next;
 			}
 

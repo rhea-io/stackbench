@@ -465,6 +465,25 @@ extern uint64_t stats[NR_STATS];
 #endif
 
 /*
+ * Useful CPU time of the dataplane loop (deps/useful-cpu)
+ */
+
+#ifdef STACKBENCH_USEFUL_CPU
+#include <signal.h>
+#include <useful_cpu.h>
+
+extern struct useful_cpu dp_cpu;
+/* the loop's current round handled something */
+extern bool dp_handled;
+/* the signal that ends the iokernel, once it came (see control_loop) */
+extern volatile sig_atomic_t stop_signal;
+
+#define DP_HANDLED(cond) do { if (cond) dp_handled = true; } while (0)
+#else
+#define DP_HANDLED(cond) do { } while (0)
+#endif
+
+/*
  * RXQ command steering
  */
 

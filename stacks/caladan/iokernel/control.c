@@ -487,6 +487,13 @@ static void control_loop(void)
 	pthread_barrier_wait(&init_barrier);
 
 	while (1) {
+#ifdef STACKBENCH_USEFUL_CPU
+		if (stop_signal) {
+			useful_cpu_print(&dp_cpu, "iokernel", stderr);
+			/* its handler is gone (SA_RESETHAND): die by it */
+			raise(stop_signal);
+		}
+#endif
 		ret = epoll_wait(epoll_fd, &ev, 1, -1);
 		while (ret == -1 && errno == EINTR)
 			ret = epoll_wait(epoll_fd, &ev, 1, -1);

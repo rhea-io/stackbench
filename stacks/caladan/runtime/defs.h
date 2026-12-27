@@ -518,6 +518,23 @@ extern int preferred_socket;
 
 
 /*
+ * Useful CPU time (see runtime/useful_cpu.h)
+ */
+
+#ifdef STACKBENCH_USEFUL_CPU
+DECLARE_PERTHREAD(bool, useful_handled);
+#endif
+
+/* useful_cpu_handled - the kthread's current round handled something */
+static __always_inline void useful_cpu_handled(void)
+{
+#ifdef STACKBENCH_USEFUL_CPU
+	perthread_store(useful_handled, true);
+#endif
+}
+
+
+/*
  * Softirq support
  */
 

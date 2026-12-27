@@ -16,6 +16,10 @@
 #include <runtime/sync.h>
 #include <runtime/thread.h>
 #include <runtime/interruptible_wait.h>
+#ifdef STACKBENCH_USEFUL_CPU
+#include <runtime/useful_cpu.h>
+#include <useful_cpu.h>
+#endif
 
 #include "defs.h"
 
@@ -39,6 +43,44 @@ static DEFINE_PERTHREAD(struct tcache_perthread, thread_pt);
 
 /* used to track cycle usage in scheduler */
 static DEFINE_PERTHREAD(uint64_t, last_tsc);
+
+#ifdef STACKBENCH_USEFUL_CPU
+DEFINE_PERTHREAD(bool, useful_handled);
+static struct useful_cpu useful_cpus[NCPU];
+
+/* a round of the local kthread @k ends at @now */
+static __always_inline void useful_round(struct kthread *k, uint64_t now, bool handled)
+{
+	useful_cpu_round(&useful_cpus[kthread_idx(k)], now, handled);
+	perthread_store(useful_handled, false);
+}
+
+void useful_cpu_poll_done(int nr_events)
+{
+	struct kthread *k = getk();
+
+	useful_round(k, rdtsc(), nr_events > 0 || perthread_read(useful_handled));
+	/* the round that begins handles the events */
+	if (nr_events > 0)
+		useful_cpu_handled();
+	putk();
+}
+
+void useful_cpu_report(void)
+{
+	char name[16] = "app";
+	int i;
+
+	/* stdio must not be preempted, its lock belongs to the kthread */
+	preempt_disable();
+	for (i = 0; i < maxks; i++) {
+		if (i > 0)
+			snprintf(name, sizeof(name), "app%d", i);
+		useful_cpu_print(&useful_cpus[i], name, stderr);
+	}
+	preempt_enable();
+}
+#endif
 
 /**
  * In inc/runtime/thread.h, this function is declared inline (rather than static
@@ -353,8 +395,14 @@ static __noinline void schedule(void)
 	if (unlikely(preempt_cede_needed(l))) {
 		l->parked = true;
 		spin_unlock(&l->lock);
+#ifdef STACKBENCH_USEFUL_CPU
+		useful_round(l, start_tsc, perthread_read(useful_handled));
+#endif
 		kthread_park_now();
 		start_tsc = rdtsc();
+#ifdef STACKBENCH_USEFUL_CPU
+		useful_round(l, start_tsc, false);
+#endif
 		iters = 0;
 		spin_lock(&l->lock);
 		l->parked = false;
@@ -410,6 +458,11 @@ again:
 
 	/* keep trying to find work until the polling timeout expires */
 	perthread_get_stable(last_tsc) = rdtsc();
+#ifdef STACKBENCH_USEFUL_CPU
+	/* the first pass also ends the round of the uthread that parked */
+	useful_round(l, perthread_get_stable(last_tsc),
+		     perthread_read(useful_handled));
+#endif
 	if (!preempt_cede_needed(l) &&
 	    (++iters < RUNTIME_SCHED_POLL_ITERS ||
 	     perthread_get_stable(last_tsc) - start_tsc < cycles_per_us * RUNTIME_SCHED_MIN_POLL_US ||
@@ -425,6 +478,9 @@ again:
 	/* we may have got a preempt signal before voluntarily yielding */
 	kthread_park();
 	start_tsc = rdtsc();
+#ifdef STACKBENCH_USEFUL_CPU
+	useful_round(l, start_tsc, false);
+#endif
 	iters = 0;
 
 	l->parked = false;
@@ -773,8 +829,14 @@ void thread_finish_cede(void)
 
 	/* cede this kthread to the iokernel */
 	ACCESS_ONCE(k->parked) = true; /* deliberately racy */
+#ifdef STACKBENCH_USEFUL_CPU
+	useful_round(k, tsc, perthread_read(useful_handled));
+#endif
 	kthread_park_now();
 	perthread_get_stable(last_tsc) = rdtsc();
+#ifdef STACKBENCH_USEFUL_CPU
+	useful_round(k, perthread_get_stable(last_tsc), false);
+#endif
 
 	/* increment the RCU generation number (odd - back in thread) */
 	store_release(&k->rcu_gen, k->rcu_gen + 1);
@@ -988,6 +1050,9 @@ static void schedule_start(void)
 	ACCESS_ONCE(k->parked) = true;
 	kthread_wait_to_attach();
 	perthread_store(last_tsc, rdtsc());
+#ifdef STACKBENCH_USEFUL_CPU
+	useful_round(k, perthread_read(last_tsc), false);
+#endif
 	store_release(&k->rcu_gen, 1);
 	ACCESS_ONCE(k->q_ptrs->rcu_gen) = 1;
 
@@ -1027,6 +1092,10 @@ int sched_init_thread(void)
 
 	perthread_store(runtime_stack, (void *)runtime_stack_init_to_rsp(s, runtime_top_of_stack));
 	perthread_store(runtime_fsbase, _readfsbase_u64());
+
+#ifdef STACKBENCH_USEFUL_CPU
+	useful_cpu_begin(&useful_cpus[myk_index()]);
+#endif
 
 	return 0;
 }
