@@ -278,7 +278,7 @@
             measuredPrograms = { inherit masstree memcached h2o spdk knot; };
             # The same compilation supplies the normal server and all 30 other links. Only the
             # server target gets the launcher, including when CMake builds clients and tests too.
-            orders = builtins.mapAttrs (app: program:
+            linkBatch = mode: app: program:
               let
                 original = measuredPrograms.${app}.ntcp;
                 # Match the compiler seed, self-RPATH (part of the build ID) and H2O's compiled-in
@@ -290,7 +290,7 @@
                 NIX_OUTPATH_USED_AS_RANDOM_SEED = originalPath;
                 postPatch = ''
                   export NIX_LDFLAGS="''${NIX_LDFLAGS//$out/${originalPath}}"
-                  echo 'set_property(TARGET ${program} PROPERTY RULE_LAUNCH_LINK "${pkgs.python3}/bin/python3 ${./deps/libs/text_order.py}")' >> CMakeLists.txt
+                  echo 'set_property(TARGET ${program} PROPERTY RULE_LAUNCH_LINK "${pkgs.python3}/bin/python3 ${./deps/libs/text_order.py}${mode}")' >> CMakeLists.txt
                 '' + pkgs.lib.optionalString (app == "h2o") ''
                   substituteInPlace CMakeLists.txt \
                     --replace-fail 'H2O_ROOT="''${CMAKE_INSTALL_PREFIX}"' 'H2O_ROOT="${originalPath}"' \
@@ -306,7 +306,8 @@
                   done
                 '';
                 passthru = old.passthru // { inherit elf; };
-              })) tablePrograms;
+              });
+            orders = builtins.mapAttrs (linkBatch "") tablePrograms // { shifts = linkBatch " shifts" "knot" tablePrograms.knot; };
             # Each of them of the twin set (stacksFor's symbols): every layer of the server (the
             # application, socket-mux or libevent-mux, stack-executor, the stack's library and
             # daemons, DPDK with its mlx5 PMD, masstree's jemalloc, SPDK, Knot's core, Rust and Go

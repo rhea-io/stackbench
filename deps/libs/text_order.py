@@ -7,6 +7,7 @@ functions that move together (most C objects). The normal link supplies the map 
 import hashlib
 import os
 from pathlib import Path
+import random
 import re
 import subprocess
 import sys
@@ -26,7 +27,7 @@ def link(command, *options):
     subprocess.run([*command, f"-Wl,-Map={MAP}", *options], check=True)
     text = re.search(r"^\.text\s.*?(?=^\.)", MAP.read_text(), re.M | re.S)[0]
     found = re.findall(r"^ (\.\S+)\s+0x[0-9a-f]+\s+0x([0-9a-f]+) (.+)$", text, re.M)
-    return [(section, file, int(size, 16)) for section, size, file in found if int(size, 16)]
+    return [(section, file, int(size, 16)) for section, size, file in found if shifts or int(size, 16)]
 
 
 def names(sections):
@@ -37,7 +38,8 @@ def names(sections):
             for function, (_, file, _) in zip(functions, sections, strict=True)]
 
 
-command = sys.argv[1:]
+shifts = sys.argv[1] == "shifts"
+command = sys.argv[2:] if shifts else sys.argv[1:]
 before = link(command)
 # Only the normal link owns Ninja's depfile. Replacing it would trigger another link at install.
 command = [arg for arg in command if not arg.startswith("-Wl,--dependency-file=")]
@@ -46,13 +48,25 @@ program = Path(command[output]).name
 stay = [s for s in before if STAYS.fullmatch(s[0])]
 move = [s for s in before if not STAYS.fullmatch(s[0])]
 named = list(zip(names(move), move))
-for number in range(1, 31):
-    order = [s for _, s in sorted(named, key=lambda pair: hashlib.sha256(f"{pair[0]}\0{number}".encode()).digest())]
+for number in (range(25) if shifts else range(1, 31)):
+    order = before if shifts else [s for _, s in sorted(named, key=lambda pair: hashlib.sha256(f"{pair[0]}\0{number}".encode()).digest())]
     # libx.a(y.o) in the map is libx.a:y.o in a script.
     lines = [f"    {re.sub(r'[(](.*)[)]$', r':\1', file)}({section})\n" for section, file, _ in order]
+    if shifts:
+        rng = random.Random(number)
+        # Keep empty inputs for ld's normal alignment, but pad only code.
+        FIRST = f"    . += {16 * rng.randrange(256) if number else 0};\n"
+        for i, (_, _, size) in enumerate(order):
+            if number and size and rng.randrange(16) == 0:
+                lines[i] = "    . += 16;\n" + lines[i]
+        SCRIPT = Path(os.environ["out"]) / f"s{number}.ld"
+        SCRIPT.parent.mkdir(exist_ok=True)
+        stay = []
     SCRIPT.write_text(f".text :\n{{\n{FIRST}{''.join(lines)}}}\n")
     target = Path(os.environ["out"]) / f"n{number}" / "bin" / program
-    target.parent.mkdir(parents=True)
+    if shifts:
+        target = SCRIPT.with_suffix("") / "bin" / program if number else Path(command[output])
+    target.parent.mkdir(parents=True, exist_ok=not number)
     command[output] = target
     if link(command, f"-Wl,--section-ordering-file={SCRIPT}") != stay + order:
         sys.exit(f"{target}: .text sections differ in name, size or order")

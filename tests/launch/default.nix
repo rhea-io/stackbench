@@ -63,10 +63,9 @@ let
     }}/{launch,benchmarks/*}/*.py
   '';
 
-  makeLaunch = app: stack: order:
+  makeLaunch = app: stack: batch: order:
     let
       variant = benchmarks.${app}.${stack};
-      batch = orders.${app};
       cell = lib.optionalAttrs (data ? ${app}) { data = data.${app}; } // {
         inherit app stack;
         workload = (workloads.${app}.server or { }) // workloads.${app}.shared;
@@ -121,9 +120,11 @@ let
         '';
       };
     } // lib.optionalAttrs (stack == "ntcp" && order == null) {
-      orders = lib.genAttrs ([ "normal" ] ++ map (n: "n${toString n}") (lib.range 1 30)) (makeLaunch app stack);
+      orders = lib.genAttrs ([ "normal" ] ++ map (n: "n${toString n}") (lib.range 1 30)) (makeLaunch app stack batch);
+    } // lib.optionalAttrs (app == "knot" && stack == "ntcp" && order == null) {
+      shifts = lib.genAttrs ([ "normal" ] ++ map (n: "s${toString n}") (lib.range 1 24)) (makeLaunch app stack orders.shifts);
     };
 in
 lib.genAttrs applications (app: lib.genAttrs
   (lib.filter (stack: builtins.elem app (only.${stack} or applications)) stacks)
-  (stack: makeLaunch app stack null))
+  (stack: makeLaunch app stack orders.${app} null))
