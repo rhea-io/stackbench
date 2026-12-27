@@ -1634,6 +1634,9 @@ ff_fcntl(int fd, int cmd, ...)
 
     cmd = linux2freebsd_fcntl(cmd, &argp);
 
+#ifdef NETSTACKBENCH_FIXED
+    curthread->td_retval[0] = 0;
+#endif
     if ((rc = kern_fcntl(curthread, fd, cmd, argp)))
         goto kern_fail;
     rc = freebsd2linux_fcntl(cmd, curthread->td_retval[0]);
