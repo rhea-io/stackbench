@@ -1548,7 +1548,6 @@ init_clock(void)
     }
 
     rte_timer_subsystem_init();
-    rte_timer_meta_init();
     uint64_t hz = rte_get_timer_hz();
     uint64_t intrs = US_PER_S / ff_global_cfg.freebsd.hz;
     uint64_t tsc = (hz + US_PER_S - 1) / US_PER_S * intrs;
