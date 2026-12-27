@@ -2,24 +2,114 @@
 
 Authors' version: commit [550bf28](https://github.com/ix-project/ix/tree/550bf28a4ddd5fafcec707a14acd502712a10dae), the newest one. Settings aren't listed here; they are in the launcher's settings file.
 
-| | Change | In `ix` | Commit |
-|---|---|:-:|---|
-| **Fixes** | none | | |
-| **Faults our side avoids** | | | |
-| A1 | Report received data to IX only when all of it has been read | ✓ | [7c745a0](https://github.com/rhea-io/stackbench/commit/7c745a05d) |
-| **Integration** | | | |
-| I1 | Build IX as a C library | ✓ | [6c7a131](https://github.com/rhea-io/stackbench/commit/6c7a13184) |
-| I2 | Run IX inside the application, without a kernel module | ✓ | [f7c6b11](https://github.com/rhea-io/stackbench/commit/f7c6b1142) |
-| I3 | Map large memory pages directly | ✓ | [8c73178](https://github.com/rhea-io/stackbench/commit/8c731784b) |
-| I4 | Drive the network card through DPDK | ✓ | [36d5266](https://github.com/rhea-io/stackbench/commit/36d52660b), [ca554a1](https://github.com/rhea-io/stackbench/commit/ca554a164) |
-| I5 | Give C applications sockets and `epoll` | ✓ | [f2478ff](https://github.com/rhea-io/stackbench/commit/f2478ff82) |
-| **Improvements** | none | | |
+`ix` is the authors' code and what it needs to run here. `ix-fixed` is the same source with the repairs and the improvement.
 
-The authors fix a connection's buffers in the source: 64 KiB to send and 2.85 MiB to receive. No setting changes them. So every application sends from 64 KiB, the storage server (SPDK) too, which has 32 MiB each way on stacks that can take it; and the receive window is larger than the 64 KiB the other four applications get elsewhere.
+| | Change | In `ix` | In `ix-fixed` | Commit |
+|---|---|:-:|:-:|---|
+| **Fixes** | | | | |
+| F1 | Notice an ACK that only opens the client's window | | ✓ | [c3d913c](https://github.com/rhea-io/stackbench/commit/c3d913cdf) |
+| F2 | Let the timer for lost packets run while new ones are sent | | ✓ | [e9abcb4](https://github.com/rhea-io/stackbench/commit/e9abcb487) |
+| F3 | Keep packets that are sent again apart from new data, and in order | | ✓ | [6984f45](https://github.com/rhea-io/stackbench/commit/6984f456a) |
+| F4 | Place timers without losing one or writing out of bounds | | ✓ | [90171b1](https://github.com/rhea-io/stackbench/commit/90171b1af) |
+| F5 | Ask again when the ACK that opens the client's window is lost | | ✓ | [c6a87e7](https://github.com/rhea-io/stackbench/commit/c6a87e75a) |
+| **Faults our side avoids** | | | | |
+| A1 | Report received data to IX only when all of it has been read | ✓ | ✓ | [7c745a0](https://github.com/rhea-io/stackbench/commit/7c745a05d) |
+| **Integration** | | | | |
+| I1 | Build IX as a C library | ✓ | ✓ | [6c7a131](https://github.com/rhea-io/stackbench/commit/6c7a13184) |
+| I2 | Run IX inside the application, without a kernel module | ✓ | ✓ | [f7c6b11](https://github.com/rhea-io/stackbench/commit/f7c6b1142) |
+| I3 | Map large memory pages directly | ✓ | ✓ | [8c73178](https://github.com/rhea-io/stackbench/commit/8c731784b) |
+| I4 | Drive the network card through DPDK | ✓ | ✓ | [36d5266](https://github.com/rhea-io/stackbench/commit/36d52660b), [ca554a1](https://github.com/rhea-io/stackbench/commit/ca554a164) |
+| I5 | Give C applications sockets and `epoll` | ✓ | ✓ | [f2478ff](https://github.com/rhea-io/stackbench/commit/f2478ff82) |
+| **Improvements** | | | | |
+| P1 | Use 32 MiB each way on a connection | | ✓ | [3c6e41d](https://github.com/rhea-io/stackbench/commit/3c6e41d35) |
 
 ## Fixes
 
-None. The code of IX's TCP is the authors', line by line.
+An ACK is the client's message that data has arrived; it also carries the window, the amount of data the client can still take. IX sends data in segments of up to 1,460 bytes and never splits one that is waiting. We tested every fix in a simulation on one machine: IX's real TCP code runs in it, but no network card. "Without the fix" is `ix`, unless we say otherwise. "The SPDK case" is a test with 80 connections in which the storage server SPDK answers reads of 128 KiB to a client that offers its window as ours does, 64 KiB at first. So that this window runs out, every second connection starts with 90 small commands, which our client doesn't send; on the others it never ran out. Every byte is compared; in both versions none was wrong or beyond the window.
+
+### F1 · Notice an ACK that only opens the client's window
+- **Problem:** IX can overlook that the client has opened its window, and then sends nothing more on this connection until the client has sent two more packets.
+- **Who meets it:** masstree, memcached, h2o and Knot with hundreds of open requests on a connection, when the client has no more to send. In a simulation of that, 5 of 640 connections stood still in `ix` without any loss, and none in `ix-fixed`. SPDK's window runs out only if IX has sent about 40 small answers on a connection before the first read, so after some 20 writes in a row. Exactly 1,024 bytes have to be left of the window, with all data acknowledged: from a window of 0 IX notices every opening, and with 2,048 bytes or more it can still send. In the one Run we made with `ix`, SPDK's 24 connections all went on, and the slowest answer took 11.6 ms.
+- **Reason:** the client counts its window in units of 1,024 bytes. IX compares the number of units with a number of bytes, so an opening from 1,024 bytes to 64 KiB looks like one to 64 bytes.
+- **Change:** compare bytes with bytes, and ignore the window of a packet that a newer one has overtaken.
+- **Test:** the window opens from 1,024 bytes to 64 KiB. Then the SPDK case with nothing lost, on `ix-fixed` with and without this fix.
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | Sent after the opening | 0 of 16,384 bytes | all |
+  | SPDK: connections that only F5 gets going again | 11 of 80 | 0 |
+  | SPDK: longest wait for the next byte | 1,528 ms | 5.8 ms, the client's own pause |
+
+- **Side effect:** none found.
+- **Upstream:** not fixed in IX. lwIP, from which IX's TCP comes, has fixed it since.
+- **Commit:** [c3d913c](https://github.com/rhea-io/stackbench/commit/c3d913cdf)
+
+### F2 · Let the timer for lost packets run while new ones are sent
+- **Problem:** while a server keeps sending on a connection, the timer that resends a lost packet never fires.
+- **Who meets it:** all five applications, when a packet is lost and the three repeated ACKs that also report a loss don't come: SPDK with 4 open requests on a connection, and masstree, memcached, h2o and Knot when a connection has several requests open.
+- **Reason:** IX starts this timer again with each packet it sends. The comment above that line says it should only do so if the timer isn't running.
+- **Change:** do what the comment says.
+- **Test:** the network loses everything while the server sends a small answer each second. The timer is set to 3 s.
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | Sent again after 5 s | no | yes |
+
+- **Side effect:** none found.
+- **Upstream:** not fixed in IX. lwIP does it right.
+- **Commit:** [e9abcb4](https://github.com/rhea-io/stackbench/commit/e9abcb487)
+
+### F3 · Keep packets that are sent again apart from new data, and in order
+- **Problem:** after a loss, the client can get wrong bytes, or some are missing, or the connection stands still for good.
+- **Who meets it:** the same connections as in F1, when a packet is lost while the client's window is small. Our own Runs wouldn't show the wrong bytes: our client doesn't compare what it gets, and SPDK's storage throws writes away.
+- **Reason:** a packet that has to be sent again waits in the same queue as new data. IX adds new data or the end of the connection to it, although the client may have the packet already. And when the timer fires, IX puts all unacknowledged packets in front of an earlier one that waits there, so that neither can be sent.
+- **Change:** mark such packets, add nothing to them, and keep the queue in order.
+- **Test:** four cases with a lost packet and a small window.
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | New data after three repeated ACKs | 440 of 640 bytes arrive | 640 |
+  | New data after the timer | added to the old packet | sent on its own |
+  | End of the connection | after 200 of 400 bytes | after 400 |
+  | Timer after three repeated ACKs | 0 of 2,920 bytes arrive | 2,920 |
+
+- **Side effect:** none found. New data is still added to packets that haven't been sent.
+- **Upstream:** not fixed.
+- **Commit:** [6984f45](https://github.com/rhea-io/stackbench/commit/6984f456a)
+
+### F4 · Place timers without losing one or writing out of bounds
+- **Problem:** a timer that is set while IX works through its timers can be lost, and a timer of more than 268 s is written outside its table and never fires.
+- **Who meets it:** all five applications; every connection's timers are in this table. When a packet is lost, the connection can stand still for good. A connection that gets no answer at all sets one of 384 s with its seventh retry.
+- **Reason:** IX chooses the place by the distance to the present time. That distance is negative when IX is behind, and above 268 s it points to a fourth part of the table, which has three. Timers that belong to no group of connections also read in front of another table.
+- **Change:** count from the place IX has worked up to, put a late timer into the next step and a distant one into the last, from where it is placed again.
+- **Test:** six cases, among them the first three of these.
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | Timers set while others are worked through | written out of bounds | all 4 fire once |
+  | A timer of 4,065 us | fires too early | fires in time |
+  | A silent client: retries before IX gives up | written out of bounds at the seventh | all 12 |
+  | The SPDK case with 1 to 4 lost packets: connections that stand still | 4 of 80 | 0 of 80 |
+
+- **Side effect:** none found.
+- **Upstream:** not fixed.
+- **Commit:** [90171b1](https://github.com/rhea-io/stackbench/commit/90171b1af)
+
+### F5 · Ask again when the ACK that opens the client's window is lost
+- **Problem:** if the client's window is closed, or smaller than the next segment, and the one ACK that opens it is lost, the connection stands still for good.
+- **Who meets it:** the same connections as in F1, as the client announces new room only once. In the simulation with hundreds of open requests, 25 of 40 connections lost such an ACK; 14 stood still in `ix`, none in `ix-fixed`.
+- **Reason:** IX has a timer for this and a packet that asks, but the line that would start the timer only runs if it is running already.
+- **Change:** start it when IX has data to send and the window doesn't take it. IX's own packet with one byte does the rest.
+- **Test:** the SPDK case loses 22 such ACKs, on `ix-fixed` with and without this fix.
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | Connections that stand still | 5 of 80 | 0 of 80 |
+  | Longest wait for the next byte | no end within 10 minutes | 1.5 s |
+
+- **Side effect:** a client that keeps its window closed gets such a packet after 1.5 s, then at growing intervals of up to 60 s.
+- **Upstream:** not fixed in IX. lwIP starts the timer in the same place by now.
+- **Commit:** [c6a87e7](https://github.com/rhea-io/stackbench/commit/c6a87e75a)
 
 ## Faults our side avoids
 
@@ -35,7 +125,7 @@ None. The code of IX's TCP is the authors', line by line.
   | Buffers lost, 64 KiB in pieces of 4 KiB | 13 of 46 | 0 of 46 |
   | Buffers lost, small requests in two parts | 1,000 of 1,000 | 0 of 1,000 |
 
-- **Side effect:** the client may send more only when the server has read everything that is waiting. A client that has filled the 2.85 MiB waits until then. In a test over three full windows it went on each time, and all bytes were right.
+- **Side effect:** the client may send more only when the server has read everything that is waiting. A client that has filled the 2.85 MiB, or SPDK's 32 MiB in `ix-fixed`, waits until then. In a test over three full windows it went on each time, and all bytes were right.
 - **Upstream:** not fixed.
 - **Commit:** [7c745a0](https://github.com/rhea-io/stackbench/commit/7c745a05d)
 
@@ -43,8 +133,8 @@ None. The code of IX's TCP is the authors', line by line.
 
 ### I1 · Build IX as a C library
 - **Reason:** IX ships as a program of its own that loads the application; our applications link a library, against the DPDK that all stacks share (26.03).
-- **Change:** build files of our own. As the authors do, we compile with `-O3`; assertions are off, as for every stack.
-- **Commit:** [6c7a131](https://github.com/rhea-io/stackbench/commit/6c7a13184)
+- **Change:** build files of our own. As the authors do, we compile with `-O3`; assertions are off, as for every stack. The option `NETSTACKBENCH_FIXED` builds `ix-fixed`; without it the TCP code is the authors', line by line.
+- **Commits:** [6c7a131](https://github.com/rhea-io/stackbench/commit/6c7a13184), [ca49696](https://github.com/rhea-io/stackbench/commit/ca4969643)
 
 ### I2 · Run IX inside the application, without a kernel module
 - **Reason:** IX needs Dune, a kernel module that doesn't exist for today's Linux.
@@ -70,22 +160,37 @@ None. The code of IX's TCP is the authors', line by line.
 
 ## Improvements
 
-None.
+### P1 · Use 32 MiB each way on a connection
+- **Problem:** a connection sends from 64 KiB and receives into 2.85 MiB, but SPDK asks for 32 MiB each way on every stack.
+- **Reason:** the authors fix both sizes in the source, and larger numbers there aren't enough. Lengths are kept in 16 bits, the amount under way stops growing at 2.03 MiB after a loss, and the window in the first packet of a connection would be 0. IX also multiplies the window in a client's first packet, by 1,024 for ours, so it would send more than the client takes; only the 64 KiB hide that.
+- **Change:** the configuration takes `tcp_buffer`, the bytes a connection sends from and receives into. Without it, both sizes are the authors'. The lengths become 32 bits wide, and the first packet offers at most 65,535 bytes. Only SPDK gets this setting.
+- **Test:** a client that offers 32 MiB, and one that sends 32 MiB.
 
-## Known faults
+  | | Without the change | With the change |
+  |---|---|---|
+  | Under way to the client | 65,536 bytes | 33,554,432 bytes |
+  | Largest window offered to the client | 2,989,952 bytes | 33,553,408 bytes |
+  | Growth beyond 2.03 MiB after a loss | none | one segment per round trip |
 
-Faults of the authors' version that stay in `ix`. We showed them with the simulated client, unless we say otherwise. Each entry says what an application or its client has to do to meet the fault. Our five applications are the key-value stores masstree and memcached, the web server h2o, the DNS server Knot and the storage server SPDK. An ACK is the client's message that data has arrived; it also carries the window, the amount of data the client can still take.
+- **Side effect:** the send buffers of SPDK take 2 GiB for up to 32 connections instead of 64 MiB for 1,024, and 64 MiB more for each connection beyond 32. The other four applications take as much as in `ix`.
+- **Upstream:** not there.
+- **Commit:** [3c6e41d](https://github.com/rhea-io/stackbench/commit/3c6e41d35)
 
-- **F1:** after a loss, IX frees data that hasn't been read, and it loses buffers that are read in parts. *Met when* an application reports each read to IX, while more data waits or a packet is only partly read. Our side avoids both (A1).
-- **F2:** when a client's window is closed, or smaller than one packet, IX stops sending and never asks whether it has opened again. The connection can then stand still for good. *Met when* the one ACK that opens the window is lost: masstree, memcached, h2o and Knot with hundreds of open requests on a connection; SPDK only after about 40 small answers before the first read, in a simulation.
-- **F2a:** IX can overlook an ACK that only opens the client's window, and then sends nothing more until the client has sent two more packets. It compares the window in units of 1,024 bytes with a number of bytes. *Met when* exactly 1,024 bytes are left of the window, all data is acknowledged, and the client opens the window to at most 1 MiB and has no more to send: masstree, memcached, h2o and Knot with hundreds of open requests on a connection; SPDK only after about 40 small answers before the first read, in a simulation. In the one Run we made, SPDK's 24 connections all went on, and the slowest answer took 11.6 ms.
-- **F3:** connections that are never fully opened stay for ever. *Met when* a client sends the first packet of a connection and never answers IX's reply. An attempt to connect to a machine that doesn't answer never ends either; our applications don't connect.
-- **F4:** each newly sent packet restarts the timer that resends a lost one, so it never fires while a server keeps sending on a connection. *Met when* a packet is lost, three repeated ACKs don't report it, and further answers follow on the same connection. All five applications can meet it.
-- **F5:** the first packet of a connection offers a window of 40,960 bytes instead of 65,535. *Met by* every client, but it only matters to one that sends more than that before IX's first ACK.
-- **F6:** a client that connects to a port nobody listens on gets no refusal while the server listens on another one; it waits until it gives up. *Met when* a client uses a wrong port.
-- **F7:** new data can be attached to a packet that is being sent again. The client then gets wrong bytes, or some are missing, or the connection stands still. *Met when* a packet is lost while the client's window is too small for sending it again at once: masstree, memcached, h2o and Knot with hundreds of open requests on a connection; SPDK only after about 40 small answers before the first read, in a simulation. Our own Runs wouldn't show it: our client doesn't compare what it gets, and SPDK's storage throws writes away.
-- **F8:** a timer that is set while IX works through its timers can be lost, one of more than 268 s is written outside its table, and timers of no connection group read outside another. *Met by* every application, as each connection's timers are there: after an ordinary lost packet the connection can stand still for good (6 of 150 in a simulation of SPDK). The long timer takes a client that answers nothing until the seventh retry.
-- **F9:** a failed attempt to connect loses a port and memory, and can end the program. *Met when* an application opens connections itself; ours don't.
-- **F10:** when no packet buffer is free, IX loses an ACK it owes, and an arriving packet ends the program. *Met when* all 786,432 buffers are taken at once.
-- **F11:** an application can't close only its sending side. *Met when* it calls `shutdown()` and goes on reading; none of ours does.
-- A client that doesn't offer window scaling reads a wrong window, which can be 0 though there is room. *Met by* a client without this option; Linux and our client always offer it.
+## Limits
+
+- **64 KiB to send and 2.85 MiB to receive per connection in `ix`.** No setting changes them. SPDK runs with that, too: its answers of 128 KiB pass in pieces. masstree, memcached, h2o and Knot have the same sizes in `ix-fixed`; on most other stacks they receive into 64 KiB.
+- **No end of only one direction, in both.** An application can't close its sending side and go on reading. None of ours does.
+
+## Known faults we don't repair
+
+Both versions have them, unless we say otherwise. None of our five applications is harmed by them: masstree, memcached, h2o, Knot and SPDK open no connections themselves, and our client opens its connections once, keeps them for the whole Run and always reads. Each entry says what an application or its client has to do to meet the fault.
+
+- **Connections that are never fully opened stay for ever.** *Met when* a client sends the first packet of a connection and never answers IX's reply.
+- **A client that vanishes.** After 12 retries IX forgets the connection without telling the application, whose next answer uses memory that has been freed. In `ix`, F4 comes first. In a simulation of `ix-fixed` this took 45 minutes. If the client's window was closed, `ix-fixed` asks once a minute for ever. *Met when* a client disappears without a word while an answer is under way, and the application still sends more than 20 minutes later.
+- **A window that stays smaller than a packet.** `ix` sends such a client nothing more; `ix-fixed` keeps asking, but sends only a single byte. *Met when* a client has read everything and still offers less than 1,460 bytes. Ours then offers at least 64 KiB.
+- **No refusal on a wrong port.** While the server listens on one port, a client that tries another gets no answer it can use and waits until it gives up. *Met when* a client connects to a port nobody listens on.
+- **Outgoing connections.** An attempt that fails loses a port and memory and can end the program, and one to a machine that doesn't answer never ends. *Met when* an application opens connections itself.
+- **No free packet buffer.** IX loses an ACK it owes, and the next packet that arrives ends the program. *Met when* all 786,432 buffers are taken at once.
+- **The end of the offered window can move back,** by up to 127 bytes, for SPDK in `ix-fixed` by up to 1,023, by rounding, which RFC 7323 allows. *Met by* a client that drops data or resets when that happens. Ours sends such data again, and IX accepts everything up to the furthest end it ever offered.
+- **The first window is too small** (`ix` only): 40,960 bytes instead of 65,535. *Met by* every client, but it only matters to one that sends more than 40,960 bytes before IX's first ACK.
+- **Clients without window scaling** (`ix` only) read a wrong window, which can be 0 though there is room. *Met by* a client that doesn't offer this option. Linux and our client always do.
