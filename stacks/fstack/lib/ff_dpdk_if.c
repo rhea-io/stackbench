@@ -2399,8 +2399,14 @@ ff_veth_input(struct ff_dpdk_if_context *ctx, struct rte_mbuf *pkt)
 
         void *mb = ff_mbuf_get(prev, pn, data, len);
         if (mb == NULL) {
+#ifdef NETSTACKBENCH_FIXED
+            ff_mbuf_free(hdr);
+            /* The wrappers already released the segments before pn. */
+            rte_pktmbuf_free(pn);
+#else
             ff_mbuf_free(hdr);
             rte_pktmbuf_free(pkt);
+#endif
             return;
         }
         pn = pn->next;
