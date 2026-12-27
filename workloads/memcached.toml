@@ -94,9 +94,14 @@ reason = "One insert at a time per connection prevents bursts during preload."
 source = "default Xylem 52831205"
 
 [fixed.fill]
-value = "x"
-reason = "nobody knows"
-source = "default Xylem 52831205"
+value = "bytes made from the key and seed 0"
+reason = "The client can tell from the key alone which value a GET must return."
+source = "the user's representative 2026-12-27"
+
+[fixed.verify]
+value = true
+reason = "Every byte of every GET is compared: a wrong answer would otherwise count as a good one."
+source = "the user's representative 2026-12-27"
 
 [fixed.get_miss_outcome]
 value = "invalid"

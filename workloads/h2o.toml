@@ -52,3 +52,8 @@ source = "user 2026-12-27"
 value = true
 reason = "nobody knows"
 source = "default Xylem 52831205"
+
+[fixed.verify]
+value = true
+reason = "Every byte of every GET is compared: a wrong answer would otherwise count as a good one."
+source = "the user's representative 2026-12-27"
