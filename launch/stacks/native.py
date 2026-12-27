@@ -306,6 +306,9 @@ BUFFERED_PER_CONNECTION = 2
 TAS_SHARED_GIB, TAS_QUEUES_GIB = 4, 1
 # A connection's receive and send buffer where its window has no scale (tas_buffer()).
 TAS_BUFFER = 64 << 10
+# Demikernel's packet buffers where the configuration sets their number (catnip_sizes()): the authors' 8,191 and more
+# for each connection. SPDK's 4 open requests of 128 KiB on one are 360 segments at MTU 1500.
+CATNIP_BUFFERS, CATNIP_CONNECTION_BUFFERS = 8191, 512
 # VPP's rings, in frames each way, and its buffers, one of 2 KiB a descriptor, of which a frame takes as many as its
 # MTU needs (vpp_rings()). VPP's own 1,024 descriptors (512 without an L3 cache to read, plugins/dpdk/device/init.c
 # dpdk_lib_init()) hold 1,024 frames each way at MTU 1500, 128 and 204 at 9000.
@@ -501,8 +504,8 @@ class Server:
     buffers: int = None
     # The memory of a stack that takes a fixed amount (Seastar's --memory).
     memory: str = None
-    # Whether the variant is the one with our repairs: of TAS (tas_buffer()), IX (ix_tables()) or Caladan, whose receive
-    # window it sets.
+    # Whether the variant is the one with our repairs: of TAS (tas_buffer()), IX (ix_tables()), Demikernel
+    # (catnip_sizes()) or Caladan, whose receive window it sets.
     fixed: bool = False
     # rdma's receive slots per connection, the messages a client may have on their way to it, and its places beyond the
     # load's connections: one that ended keeps its place until the server has closed it. Every place takes slots + 3
@@ -799,15 +802,19 @@ def vpp_rings(mtu):
     return tuple(VPP_RING_FRAMES << (buffers - 1).bit_length() for buffers in (received, sent))
 
 
-def catnip_sizes(buffers):
-    """Catnip's settings (catnip.yaml's inetstack_config) for connections of <buffers> bytes in each direction
-    (Server.buffers). SPDK's 32 MiB don't reach it: its 8,191 packet buffers are fixed (stacks/demikernel
-    src/catnip/runtime/consts.rs), and an empty pool ends the server. SPDK and a server without a size have the authors'
-    own: 65,535 bytes to receive, 1,024 waiting segments to send."""
+def catnip_sizes(buffers, connections, fixed):
+    """Catnip's settings (catnip.yaml's inetstack_config) for <connections> of <buffers> bytes in each direction
+    (Server.buffers). SPDK's 32 MiB don't reach the original: its 8,191 packet buffers are fixed (stacks/demikernel
+    src/catnip/runtime/consts.rs), and an empty pool ends the server. The version with our repairs, <fixed>, takes them
+    and the number of its packet buffers. SPDK on the original and a server without a size have the authors' own: 65,535
+    bytes to receive, 1,024 waiting segments to send."""
+    pool = {}
     if buffers != 64 << 10:
-        return {}
+        if not (fixed and buffers):
+            return {}
+        pool = dict(body_pool_size=CATNIP_BUFFERS + CATNIP_CONNECTION_BUFFERS * connections)
     scale = window_scale(buffers)
-    return dict(receive_window_size=-(-buffers >> scale), window_scale=scale, send_buffer_size=buffers)
+    return dict(receive_window_size=-(-buffers >> scale), window_scale=scale, send_buffer_size=buffers) | pool
 
 
 def configure(stack, owners, out, paths, server_interface, port, requirements=(), diagnostic=None,
@@ -1022,7 +1029,8 @@ net.inet.tcp.hpts.maxsleep=51200
         require(server.mac, "demikernel's configuration names the port's MAC address, which is not known")
         inetstack = dict(mtu=server.mtu, enable_jumbo_frames=str(server.mtu != MTU).lower(),
                          udp_checksum_offload="false", tcp_checksum_offload="false", arp_table="{}",
-                         arp_request_retries=5, arp_request_timeout=20, arp_cache_ttl=15) | catnip_sizes(server.buffers)
+                         arp_request_retries=5, arp_request_timeout=20, arp_cache_ttl=15) \
+            | catnip_sizes(server.buffers, server.connections, server.fixed)
         config = write("catnip.yaml", f'demikernel:\n  local_ipv4_addr: "{server.address}"\n'
                        f'  local_link_addr: "{server.mac}"\ndpdk:\n  eal_init: '
                        f'["stackbench", "-l", "{target[0]}", "-n", "4", "-a", "{server.pci}", '
