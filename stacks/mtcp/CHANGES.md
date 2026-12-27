@@ -7,9 +7,10 @@ Authors' commit: [0463aad5](https://github.com/mtcp-stack/mtcp/commit/0463aad5ec
 | | Change | In `mtcp` | In `mtcp-fixed` | Commit |
 |---|---|:-:|:-:|---|
 | **Fixes** | | | | |
-| F1 | Send a reply that is written while the last one leaves | | ✓ | [e6f4771](https://github.com/rhea-io/stackbench/commit/e6f477106) |
-| F2 | Keep the newest window when an older ACK arrives late | | ✓ | [3c62115](https://github.com/rhea-io/stackbench/commit/3c6211506) |
-| F3 | Forget which bytes the client had once they are acknowledged | | ✓ | [480b9c2](https://github.com/rhea-io/stackbench/commit/480b9c2e7) |
+| F1 | Send a reply that is written while the last one leaves | | ✓ | [d8fd446](https://github.com/rhea-io/stackbench/commit/d8fd4464f) |
+| F2 | Keep the newest window when an older ACK arrives late | | ✓ | [f3ebea8](https://github.com/rhea-io/stackbench/commit/f3ebea8ed) |
+| F3 | Forget which bytes the client had once they are acknowledged | | ✓ | [1a43701](https://github.com/rhea-io/stackbench/commit/1a4370195) |
+| F4 | Ignore an ACK that a newer one has overtaken | | ✓ | [fb124b1](https://github.com/rhea-io/stackbench/commit/fb124b174) |
 | **Faults our side avoids** | | | | |
 | A1 | Leave listening sockets and the `epoll` object open until the process ends | ✓ | ✓ | [15e9380](https://github.com/rhea-io/stackbench/commit/15e9380a0) |
 | A2 | Give an accepted connection the server's address | ✓ | ✓ | [2e83702](https://github.com/rhea-io/stackbench/commit/2e83702c4) |
@@ -20,14 +21,15 @@ Authors' commit: [0463aad5](https://github.com/mtcp-stack/mtcp/commit/0463aad5ec
 | I4 | Add adapter interface for init, context lookup, half-close, abort, and drain | ✓ | ✓ | [823958c](https://github.com/rhea-io/stackbench/commit/823958cdf) |
 | I5 | Ask again for sockets with unread data | ✓ | ✓ | [744fcb0](https://github.com/rhea-io/stackbench/commit/744fcb0a2) |
 | **Improvements** | | | | |
-| P1 | Let a client have 32 MiB under way to the storage server | | ✓ | [46e73b4](https://github.com/rhea-io/stackbench/commit/46e73b4f0) |
+| P1 | Let a client have 32 MiB under way to the storage server | | ✓ | [b17039e](https://github.com/rhea-io/stackbench/commit/b17039e87) |
 
 ## Fixes
 
-We ran the same tests on both versions on one machine ([9a6e139](https://github.com/rhea-io/stackbench/commit/9a6e1393b)). mTCP's own code answers a simulated client that keeps four reads of 128 KiB open, as the storage server (SPDK) gets them, and every byte is compared. The client offers its receive window as our load generator does: 64 KiB at first, and it never repeats an ACK that says that there is room again. A round trip takes 0.1 ms. No traffic went over a network card.
+We ran the same tests on both versions on one machine ([409ee9a](https://github.com/rhea-io/stackbench/commit/409ee9a1b), [992fd3d](https://github.com/rhea-io/stackbench/commit/992fd3dd4)). mTCP's own code answers a simulated client that keeps four reads of 128 KiB open, as the storage server (SPDK) gets them, and every byte is compared. The client offers its receive window as our load generator does: 64 KiB at first, and it never repeats an ACK that says that there is room again. It drops a segment whose time stamp is older than one before, and that fails the test. A round trip takes 0.1 ms. No traffic went over a network card.
 
 ### F1 · Send a reply that is written while the last one leaves
 - **Needed by:** SPDK, and the key-value stores memcached and masstree, the web server h2o and the name server Knot when several requests are open on one connection.
+- **Why we repair it:** it breaks a connection, which stands still for good.
 - **Problem:** a reply can stay in the send buffer until the server writes on that connection again. If the client has nothing more to ask, it waits for good.
 - **Reason:** `mtcp_write` and `mtcp_writev` don't tell the network thread about new data while the connection is on its list of senders. The thread takes it off that list a moment after it has looked for data for the last time. The application's thread shares the CPU with it and can write in between.
 - **Change:** always tell the network thread, unless an earlier notice still waits in the queue.
@@ -40,13 +42,14 @@ We ran the same tests on both versions on one machine ([9a6e139](https://github.
 
 - **Side effect:** a write to a connection that is still sending costs one more entry in that queue.
 - **Upstream:** [not fixed](https://github.com/mtcp-stack/mtcp/blob/0463aad5ecb6b5bca85903156ce1e314a58efc19/mtcp/src/api.c).
-- **Commit:** [e6f4771](https://github.com/rhea-io/stackbench/commit/e6f477106)
+- **Commit:** [d8fd446](https://github.com/rhea-io/stackbench/commit/d8fd4464f)
 
 ### F2 · Keep the newest window when an older ACK arrives late
 - **Needed by:** SPDK. A client that reads 128 KiB blocks uses up its receive window and opens it again with ACKs that carry no data, and the network can deliver two of them in the wrong order.
+- **Why we repair it:** the authors' own [window rule](https://github.com/mtcp-stack/mtcp/blob/0463aad5ecb6b5bca85903156ce1e314a58efc19/mtcp/src/tcp_in.c#L347-L352) passes over an ACK that is older than the last one it used, as [RFC 9293, section 3.10.7.4](https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4), says, but [another line](https://github.com/mtcp-stack/mtcp/blob/0463aad5ecb6b5bca85903156ce1e314a58efc19/mtcp/src/tcp_in.c#L1281) has taken its window before.
 - **Problem:** after such a pair the server can pause for 500 ms although the client has room, or send more than the client offered.
 - **Reason:** mTCP takes the window from every packet, also from an ACK that a newer one has overtaken.
-- **Change:** take the window only from an ACK that acknowledges more than the ones before, or as much with a larger window.
+- **Change:** take the window only from an ACK that acknowledges more than the ones before, or as much with a larger window or a new request. An overtaken ACK that comes with a request needs F4 as well.
 - **Test:** two ACKs change places, once alone and once together with a lost segment.
 
   | | Without the fix | With the fix |
@@ -54,12 +57,13 @@ We ran the same tests on both versions on one machine ([9a6e139](https://github.
   | Longest time without data, ACKs alone | 501.1 ms | 0.1 ms |
   | Bytes beyond the offered window, with the loss | 976 | 0 |
 
-- **Side effect:** a client that makes its window smaller without acknowledging anything new is obeyed only from its next new ACK on. Our client never does.
+- **Side effect:** a client that makes its window smaller without acknowledging anything new is obeyed only from its next new ACK or its next request on. Our client never does.
 - **Upstream:** [not fixed](https://github.com/mtcp-stack/mtcp/blob/0463aad5ecb6b5bca85903156ce1e314a58efc19/mtcp/src/tcp_in.c).
-- **Commit:** [3c62115](https://github.com/rhea-io/stackbench/commit/3c6211506)
+- **Commit:** [f3ebea8](https://github.com/rhea-io/stackbench/commit/f3ebea8ed)
 
 ### F3 · Forget which bytes the client had once they are acknowledged
 - **Needed by:** SPDK. A connection that reads 128 KiB blocks passes 4 GiB within a run, and one lost segment before that is enough.
+- **Why we repair it:** it breaks a connection, which stands still for good.
 - **Problem:** after a lost segment the connection stands still for good, 4 GiB later.
 - **Reason:** after a loss the client names the bytes behind the gap that it already has (SACK), and mTCP doesn't send those again. It never forgets them. Sequence numbers start over after 4 GiB, so new bytes with the same numbers count as received.
 - **Change:** with each ACK, empty the entries that it acknowledges.
@@ -71,7 +75,24 @@ We ran the same tests on both versions on one machine ([9a6e139](https://github.
 
 - **Side effect:** eight comparisons for each ACK.
 - **Upstream:** [not fixed](https://github.com/mtcp-stack/mtcp/blob/0463aad5ecb6b5bca85903156ce1e314a58efc19/mtcp/src/tcp_util.c).
-- **Commit:** [480b9c2](https://github.com/rhea-io/stackbench/commit/480b9c2e7)
+- **Commit:** [1a43701](https://github.com/rhea-io/stackbench/commit/1a4370195)
+
+### F4 · Ignore an ACK that a newer one has overtaken
+- **Needed by:** SPDK. A client that reads 128 KiB blocks has many ACKs and its next requests under way at once, and the network can deliver them in another order.
+- **Why we repair it:** it breaks a connection, which stands still for good, and the authors' own [comment](https://github.com/mtcp-stack/mtcp/blob/0463aad5ecb6b5bca85903156ce1e314a58efc19/mtcp/src/tcp_in.c#L374-L379) above that code asks for `ack_seq == snd_una`, which the code doesn't check.
+- **Problem:** the connection can stand still for good, or the server sends more than the client offered.
+- **Reason:** mTCP counts repeated ACKs also if a newer one has come before them. The third sets the next byte to send back to a place that is already acknowledged. mTCP refuses to send from there, and with nothing under way no timer runs. It also takes the window of such an ACK if a request came with it.
+- **Change:** ignore an ACK that is older than the newest one. Data that comes with it still reaches the application.
+- **Test:** one segment arrives last, and the ACKs that miss it arrive after the newest one. In a second case a request is lost, and its second copy overtakes the next request.
+
+  | | Without the fix | With the fix |
+  |---|---|---|
+  | The client, after the late segment | stands still for good after 65,160 bytes | waits 0.1 ms at most |
+  | Bytes beyond the offered window, after the lost request | 28,584 | 0 |
+
+- **Side effect:** one comparison for each ACK. What an overtaken ACK says about bytes behind a gap (SACK) isn't read.
+- **Upstream:** [not fixed](https://github.com/mtcp-stack/mtcp/blob/0463aad5ecb6b5bca85903156ce1e314a58efc19/mtcp/src/tcp_in.c).
+- **Commit:** [fb124b1](https://github.com/rhea-io/stackbench/commit/fb124b174)
 
 ## Faults our side avoids
 
@@ -149,11 +170,11 @@ The two adapters between applications and mTCP do this with `mtcp` and with `mtc
   | Bytes a client can have under way | 8,388,480 | 33,554,432 less at most 1,024 |
 
 - **Side effect:** the window is offered in steps of 1,024 bytes instead of 128, so its edge can move back by up to 1,023 bytes. mTCP still accepts every byte below the highest edge that it offered, which we tested with 64 KiB and 32 MiB.
-- **Commit:** [46e73b4](https://github.com/rhea-io/stackbench/commit/46e73b4f0)
+- **Commit:** [b17039e](https://github.com/rhea-io/stackbench/commit/b17039e87)
 
 ## Known faults of the original
 
-`mtcp` keeps F1, F2, F3 and the limit of 8 MiB in P1. Our runs notice a connection that stands still. No reply had a wrong byte in the tests of either version.
+`mtcp` keeps F1, F2, F3, F4 and the limit of 8 MiB in P1. Our runs notice a connection that stands still. No reply had a wrong byte in the tests of either version.
 
 ## Known faults we don't repair
 
@@ -164,7 +185,9 @@ Both versions have these. We called the authors' functions directly, used the si
 - **Closed listening and `epoll` sockets are freed while mTCP's thread still uses them.** An application meets this if it closes one before mTCP has ended. Our adapters leave them open (A1). A closed listening socket also keeps its port and the connections nobody has accepted.
 - **A lost ACK costs 500 ms if it was the one that reopens the client's closed window.** All bytes arrive and are right: mTCP asks again after that time. A client meets this if it fills its window and that one packet is lost.
 - **Several lost segments wait for the timer.** When mTCP comes to a byte that the client already has, it skips all that wait behind it. With two lost segments the longest pause was 3 ms, and all bytes were right. A client meets this if it reports what it has behind a gap (SACK).
-- **mTCP agrees to SACK but never says itself what it has behind a gap.** A client meets this if data on its way to the server is lost: it can send more again than necessary.
+- **mTCP agrees to SACK but never sends a block.** A client that uses SACK then waits for its timer: about 200 ms for each lost segment of its own, and seconds if its first packet (SYN) was lost too. All bytes arrive and are right, and the connection goes on. [RFC 2018, section 4](https://www.rfc-editor.org/rfc/rfc2018#section-4), leaves it to the receiver to send blocks, and the authors' [comment](https://github.com/mtcp-stack/mtcp/blob/0463aad5ecb6b5bca85903156ce1e314a58efc19/mtcp/src/include/mtcp.h#L53) says that only the receiving side is implemented. A client meets this if it uses SACK and data on its way to the server is lost.
+- **A client's data that arrives late is dropped; repair to follow in `mtcp-fixed`.** mTCP takes the time stamp to compare with also from packets beyond a gap, which [RFC 7323, section 4.3](https://www.rfc-editor.org/rfc/rfc7323#section-4.3), doesn't do. A packet that others have overtaken then looks too old. The client sends it again after about 200 ms, and all bytes are right. A client meets this without any loss if two of its packets change places; SPDK's writes are long enough for it. Simulated, with 1 % of the client's packets up to 0.1 ms late: 26 of 30 runs paused.
+- **The timeout grows with each of several pauses in a row,** because mTCP measures round trips also from packets that it sent again. If that takes longer than `tcp_timeout`, 30 s in our settings, mTCP closes the connection although the client still answers. We saw it with 10 % of the packets lost and 40 % out of order. A client meets this if packets sent again, or their ACKs, are lost again and again.
 - **The edge of the offered window can move back,** by less than 128 bytes, or 1,024 with 32 MiB. A client meets this if it drops data or resets the connection when that happens.
 - **The window is wrong for a client that doesn't ask for window scaling.** mTCP scales it anyway, so such a client sees only a small part of it.
 - **A window scale above 14 is taken as it is.** A client meets this if it asks for one, which the standard forbids.
