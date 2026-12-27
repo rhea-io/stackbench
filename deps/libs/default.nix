@@ -3,16 +3,17 @@
 # (-march=native), or a -march name such as "skylake-avx512" (DPDK's
 # cpu_instruction_set) for machines other than the build host.
 # `debugInfo`: native/default.nix's (the flake's benchmarks-symbols).
-{ pkgs, machine ? null, debugInfo ? false }:
+# `compiler`: "gcc" or "clang", of every C and C++ compile that names none itself.
+{ pkgs, machine ? null, debugInfo ? false, compiler ? "gcc" }:
 
 let
   native = import ./native { inherit pkgs debugInfo; march = if machine == null then "native" else machine; };
-  selectStdenv = args: native.stdenv (import ./select-stdenv { inherit pkgs; } args);
+  selectStdenv = args: native.stdenv (import ./select-stdenv { inherit pkgs; } ({ inherit compiler; } // args));
   dpdkOf = import ./dpdk { inherit pkgs selectStdenv intel-ipsec-mb; };
-  makeDPDK = args: dpdkOf (args // pkgs.lib.optionalAttrs (machine != null) {
+  makeDPDK = args: dpdkOf ({ inherit compiler; } // args // pkgs.lib.optionalAttrs (machine != null) {
     dpdk_option = "${args.dpdk_option or ""} -Dcpu_instruction_set=${machine}";
   });
-  intel-ipsec-mb = import ./intel-ipsec-mb { inherit pkgs; stdenv = native.stdenv pkgs.stdenv; };
+  intel-ipsec-mb = import ./intel-ipsec-mb { inherit pkgs; stdenv = selectStdenv { }; };
   likwid = import ./likwid { inherit pkgs; };
   profile-stdenv = import ./profile-stdenv { inherit pkgs; };
   profile-clang-stdenv = import ./profile-clang-stdenv { inherit pkgs; };
@@ -49,7 +50,7 @@ let
     else throw "upstream.json: ${source.url}: fetch is \"git\" or \"archive\", not \"${source.fetch}\"";
 in
 {
-  inherit native sourceOf fetchUpstream makeDPDK intel-ipsec-mb selectStdenv likwid profile-stdenv profile-clang-stdenv buildType;
+  inherit compiler native sourceOf fetchUpstream makeDPDK intel-ipsec-mb selectStdenv likwid profile-stdenv profile-clang-stdenv buildType;
 
   # Default DPDK package
   dpdk = makeDPDK { };
