@@ -5305,6 +5305,10 @@ static enum iip_rc ii_tcp_conn_xmit_queued_data(IIP_MEM_P w, IIP_TCP_CONN_P conn
 							uint16_t l = II_PB(pb_id).tcp.payload_len - II_PB(pb_id).tcp.sent_bytes;
 							if (tx_space - sent < l)
 								l = tx_space - sent;
+#ifdef NETSTACKBENCH_FIXED
+							II_PB(pb_id).tcp.opt.ts[0] = w->tcp.pkt_ts; /* it may have waited since the application gave it */
+							II_PB(pb_id).tcp.opt.ts[1] = II_TCP_CONN(conn_id).ts;
+#endif
 							if (IE_UNLIKELY(ii_tcp_xmit_queued_data_one(conn_id, pb_id,
 											II_PB(pb_id).tcp.sent_bytes, l, opaque) != IIP_ERR_OK)) {
 								IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
@@ -5910,6 +5914,10 @@ static enum iip_rc ii_tcp_conn__zero_window_probe_send(IIP_MEM_P w, IIP_TCP_CONN
 							}
 							{
 								II_PB_P probe_pb_id = &w->pbs.array[idx];
+#ifdef NETSTACKBENCH_FIXED
+								II_PB(probe_pb_id).tcp.opt.ts[0] = w->tcp.pkt_ts; /* the time of the probe */
+								II_PB(probe_pb_id).tcp.opt.ts[1] = II_TCP_CONN(conn_id).ts;
+#endif
 								if (!II_PB(probe_pb_id).tcp.payload_len) {
 									if (II_PB(probe_pb_id).tcp.flags & II_TCP_FLAG_FIN) {
 										uint16_t head_forwarded, xmitted_len;
