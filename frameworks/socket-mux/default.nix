@@ -1,5 +1,5 @@
 # build_type: the type of every build of this set without one of its own (libs.buildType).
-{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null, fstack ? null, demikernel ? null, gvisor ? null, ntcp ? null, rdma ? null, build_type ? "Release" }:
+{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null, fstack ? null, demikernel ? null, gvisor ? null, ntcp ? null, rdma ? null, build_type ? "Release", defaultFixed ? false }:
 
 let
   defaultBuildType = build_type;
@@ -42,6 +42,7 @@ let
     , latency_trace ? false
     , sanitizer ? ""
     , build_type ? defaultBuildType
+    , fixed ? defaultFixed
     , backend ? "linux"
     , compiler ? "gcc"
     , local_dev ? false
@@ -68,7 +69,7 @@ let
         "the rdma backend has no latency trace";
       let
         executor = stack-executor.makeStackExecutor ({
-          inherit backend profiling build_type local_dev sanitizer compiler seastarPrivateAllocator;
+          inherit backend profiling build_type local_dev sanitizer compiler seastarPrivateAllocator fixed;
         } // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; }
         // pkgs.lib.optionalAttrs pic { inherit pic; });
 
@@ -95,6 +96,7 @@ let
           inherit compiler profiling build_type sanitizer;
         };
 
+        stackArgs = { inherit profiling sanitizer build_type compiler; } // pkgs.lib.optionalAttrs fixed { inherit fixed; };
         backendLibs =
           if backend == "ntcp" then
             assert ntcp != null;
@@ -107,46 +109,44 @@ let
             rdma.makeRdma { inherit profiling sanitizer build_type compiler; }
           else if backend == "gvisor" then
             assert gvisor != null;
-            gvisor.makeGvisor { inherit profiling sanitizer build_type compiler; }
+            gvisor.makeGvisor stackArgs
           else if backend == "demikernel" then
             assert demikernel != null;
-            demikernel.makeDemikernel ({ inherit profiling sanitizer build_type compiler; }
+            demikernel.makeDemikernel (stackArgs
               // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "fstack" then
             assert fstack != null;
-            fstack.makeFStack { inherit profiling sanitizer build_type compiler; }
+            fstack.makeFStack stackArgs
           else if backend == "iip" then
             assert iip != null;
-            iip.makeIIP ({ inherit profiling sanitizer build_type compiler; }
+            iip.makeIIP (stackArgs
               // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "vpp" then
             assert vpp != null;
-            vpp.makeVPP ({ inherit profiling sanitizer build_type compiler; }
+            vpp.makeVPP (stackArgs
               // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "seastar" then
             seastar.makeSeastar
-              ({
-                inherit profiling sanitizer build_type compiler;
-                privateAllocator = seastarPrivateAllocator;
-              } // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
+              (stackArgs // { privateAllocator = seastarPrivateAllocator; }
+                // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "caladan" then
             caladan.makeCaladan
-              ({ inherit profiling sanitizer build_type compiler; }
+              (stackArgs
                 // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "ix" then
             ix.makeIX
-              ({ inherit profiling tracepoint sanitizer build_type compiler; }
+              (stackArgs // { inherit tracepoint; }
                 // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; }
                 // pkgs.lib.optionalAttrs (ix_tcp_fin_wait_timeout_ms != null) {
                 tcp_fin_wait_timeout_ms = ix_tcp_fin_wait_timeout_ms;
               })
           else if backend == "mtcp" then
             mtcp.makeMTCP
-              ({ inherit profiling tracepoint sanitizer build_type compiler; }
+              (stackArgs // { inherit tracepoint; }
                 // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "tas" then
             tas.makeTAS
-              ({ inherit profiling tracepoint sanitizer build_type compiler; }
+              (stackArgs // { inherit tracepoint; }
                 // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else
             "";
@@ -175,6 +175,7 @@ let
         stripDebugList = [ "bin" ];
 
         NIX_ENFORCE_NO_NATIVE = 0;
+        ${if fixed then "NIX_CFLAGS_COMPILE" else null} = "-DNETSTACKBENCH_FIXED";
 
         inherit backendLibs;
 
@@ -251,6 +252,7 @@ let
     , latency_trace ? false
     , sanitizer ? ""
     , build_type ? defaultBuildType
+    , fixed ? defaultFixed
     , backend ? "linux"
     , compiler ? "gcc"
     , local_dev ? false
@@ -262,7 +264,7 @@ let
     }:
     let
       socketMuxLib = makeSocketMuxLib {
-        inherit profiling tracepoint latency_trace sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window pic ix_tcp_fin_wait_timeout_ms;
+        inherit profiling tracepoint latency_trace sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window pic ix_tcp_fin_wait_timeout_ms fixed;
       };
     in
     let

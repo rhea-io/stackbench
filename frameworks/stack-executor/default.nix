@@ -1,5 +1,5 @@
 # build_type: the type of every build of this set without one of its own (libs.buildType).
-{ pkgs, libs, caladan, seastar, fstack ? null, demikernel ? null, build_type ? "Release" }:
+{ pkgs, libs, caladan, seastar, fstack ? null, demikernel ? null, build_type ? "Release", fixedStacks ? [ ] }:
 let
   defaultBuildType = build_type;
   # The Caladan worker-TLS checks link the executor under socket-mux, the
@@ -16,6 +16,7 @@ let
     { backend ? "linux"
     , profiling ? false
     , build_type ? defaultBuildType
+    , fixed ? false
     , local_dev ? false
     , sanitizer ? ""
     , compiler ? "gcc"
@@ -26,10 +27,12 @@ let
     , pic ? false
     , ...
     }:
+      assert pkgs.lib.assertMsg (!fixed || builtins.elem backend fixedStacks) "${backend} has no fixed version";
       assert pkgs.lib.assertMsg (!seastarPrivateAllocator || backend == "seastar")
         "Private Seastar allocator is only available for the Seastar backend";
       let
-        seastarLib = seastar.makeSeastar ({
+        fixes = pkgs.lib.optionalAttrs fixed { inherit fixed; };
+        seastarLib = seastar.makeSeastar (fixes // {
           inherit profiling sanitizer build_type compiler;
           privateAllocator = seastarPrivateAllocator;
         } // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; });
@@ -39,7 +42,7 @@ let
           inherit build_type profiling;
           source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (frameworks/stack-executor)";
         };
-        caladanLib = caladan.makeCaladan ({ inherit profiling sanitizer build_type compiler; }
+        caladanLib = caladan.makeCaladan (fixes // { inherit profiling sanitizer build_type compiler; }
           // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; });
         backendLibs = pkgs.lib.optional (backend == "caladan") caladanLib
           ++ pkgs.lib.optional (backend == "seastar") seastarLib
@@ -49,12 +52,12 @@ let
           ++ pkgs.lib.optional (backend == "fstack")
           (
             assert fstack != null;
-            (fstack.makeFStack { inherit profiling sanitizer build_type compiler; }).dpdk
+            (fstack.makeFStack (fixes // { inherit profiling sanitizer build_type compiler; })).dpdk
           )
           ++ pkgs.lib.optional (backend == "demikernel")
           (
             assert demikernel != null;
-            (demikernel.makeDemikernel ({ inherit profiling sanitizer build_type compiler; }
+            (demikernel.makeDemikernel (fixes // { inherit profiling sanitizer build_type compiler; }
               // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })).dpdk
           );
         # Per-worker TLS blocks on Caladan (tests/worker_tls_*.c), with this
@@ -166,6 +169,7 @@ let
         nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
         propagatedBuildInputs = backendLibs;
         stackbench_backend = backend;
+        ${if fixed then "NIX_CFLAGS_COMPILE" else null} = "-DNETSTACKBENCH_FIXED";
         passthru = {
           requiresWorkerExecution = builtins.elem backend [ "caladan" "seastar" "iip" "fstack" "demikernel" "gvisor" ];
           stackbenchBuild = record;

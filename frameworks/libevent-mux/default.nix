@@ -1,5 +1,5 @@
 # build_type: the type of every build of this set without one of its own (libs.buildType).
-{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null, fstack ? null, demikernel ? null, gvisor ? null, ntcp ? null, build_type ? "Release" }:
+{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null, fstack ? null, demikernel ? null, gvisor ? null, ntcp ? null, build_type ? "Release", defaultFixed ? false }:
 
 let
   defaultBuildType = build_type;
@@ -8,35 +8,37 @@ let
     { backend ? "linux"
     , profiling ? false
     , build_type ? defaultBuildType
+    , fixed ? defaultFixed
     , local_dev ? false
     , sanitizer ? ""
     , compiler ? "gcc"
     }:
     let
       executor = stack-executor.makeStackExecutor {
-        inherit backend profiling build_type local_dev sanitizer compiler;
+        inherit backend profiling build_type local_dev sanitizer compiler fixed;
       };
+      stackArgs = { inherit profiling build_type sanitizer compiler; } // pkgs.lib.optionalAttrs fixed { inherit fixed; };
       raw =
         if backend == "gvisor" then
           assert gvisor != null;
-          gvisor.makeGvisor { inherit profiling build_type sanitizer compiler; }
-        else if backend == "ix" then ix.makeIX { inherit profiling build_type sanitizer compiler; }
-        else if backend == "mtcp" then mtcp.makeMTCP { inherit profiling build_type sanitizer compiler; }
-        else if backend == "tas" then tas.makeTAS { inherit profiling build_type sanitizer compiler; }
-        else if backend == "caladan" then caladan.makeCaladan { inherit profiling build_type sanitizer compiler; }
-        else if backend == "seastar" then seastar.makeSeastar { inherit profiling build_type sanitizer compiler; }
+          gvisor.makeGvisor stackArgs
+        else if backend == "ix" then ix.makeIX stackArgs
+        else if backend == "mtcp" then mtcp.makeMTCP stackArgs
+        else if backend == "tas" then tas.makeTAS stackArgs
+        else if backend == "caladan" then caladan.makeCaladan stackArgs
+        else if backend == "seastar" then seastar.makeSeastar stackArgs
         else if backend == "vpp" then
           if vpp == null then throw "libevent-mux: VPP dependency not supplied"
-          else vpp.makeVPP { inherit profiling build_type sanitizer compiler; }
+          else vpp.makeVPP stackArgs
         else if backend == "iip" then
           if iip == null then throw "libevent-mux: IIP dependency not supplied"
-          else iip.makeIIP { inherit profiling build_type sanitizer compiler; }
+          else iip.makeIIP stackArgs
         else if backend == "fstack" then
           if fstack == null then throw "libevent-mux: F-Stack dependency not supplied"
-          else fstack.makeFStack { inherit profiling build_type sanitizer compiler; }
+          else fstack.makeFStack stackArgs
         else if backend == "demikernel" then
           if demikernel == null then throw "libevent-mux: Demikernel dependency not supplied"
-          else demikernel.makeDemikernel { inherit profiling build_type sanitizer compiler; }
+          else demikernel.makeDemikernel stackArgs
         else if backend == "ntcp" then
           if ntcp == null then throw "libevent-mux: ntcp dependency not supplied"
           else ntcp.makeNtcp { inherit profiling build_type sanitizer compiler; }
@@ -77,6 +79,7 @@ let
           --replace-fail "\''${_IMPORT_PREFIX}/include" "$dev/include"
       '';
       NIX_ENFORCE_NO_NATIVE = 0;
+      ${if fixed then "NIX_CFLAGS_COMPILE" else null} = "-DNETSTACKBENCH_FIXED";
       dontStrip = backend == "ix" || record.debug;
       cmakeBuildType = build_type;
       cmakeFlags = [
