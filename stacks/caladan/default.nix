@@ -140,7 +140,11 @@ let
       stdenv.mkDerivation (finalAttrs: {
         pname = "caladan";
         version = "0-unstable-bdb4dde";
-        src = pkgs.lib.cleanSource ./.;
+        # Stackbench's simulated tests (./tests/sim) are not part of the build.
+        src = pkgs.lib.cleanSourceWith {
+          src = pkgs.lib.cleanSource ./.;
+          filter = path: _type: path != toString ./tests/sim;
+        };
         nativeBuildInputs = with pkgs; [ cmake ninja pkg-config ];
         buildInputs = [ dpdk ] ++ pkgs.lib.optional pmu pcm;
         propagatedBuildInputs = [ pkgs.numactl ] ++ pkgs.lib.optional directpath pkgs.rdma-core;
