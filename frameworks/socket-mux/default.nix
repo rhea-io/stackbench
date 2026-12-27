@@ -118,8 +118,7 @@ let
               // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "vpp" then
             assert vpp != null;
-            vpp.makeVPP (stackArgs
-              // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
+            vpp.makeVPP stackArgs
           else if backend == "seastar" then
             seastar.makeSeastar
               (stackArgs // { privateAllocator = seastarPrivateAllocator; }
