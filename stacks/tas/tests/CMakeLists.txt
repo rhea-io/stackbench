@@ -68,3 +68,20 @@ target_compile_options(tas_fast_rexmit_wnd_test PRIVATE
 )
 target_link_libraries(tas_fast_rexmit_wnd_test PRIVATE tas_utils)
 add_test(NAME tas_fast_rexmit_wnd COMMAND tas_fast_rexmit_wnd_test)
+
+# Fast-path out-of-order/stale ACKs must not overwrite peer receive window.
+add_executable(tas_fast_ooo_ack_test
+    tas_unit/fast_ooo_ack.c
+    ../tas/fast/fast_flows.c
+)
+target_include_directories(tas_fast_ooo_ack_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tas/include
+    $<TARGET_PROPERTY:PkgConfig::DPDK,INTERFACE_INCLUDE_DIRECTORIES>
+)
+target_compile_options(tas_fast_ooo_ack_test PRIVATE
+    $<TARGET_PROPERTY:PkgConfig::DPDK,INTERFACE_COMPILE_OPTIONS>
+    -UNDEBUG
+)
+target_link_libraries(tas_fast_ooo_ack_test PRIVATE tas_utils)
+add_test(NAME tas_fast_ooo_ack COMMAND tas_fast_ooo_ack_test)

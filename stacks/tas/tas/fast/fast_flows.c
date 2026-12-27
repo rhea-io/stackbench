@@ -289,6 +289,9 @@ int fast_flows_packet(struct dataplane_context *ctx,
   uint16_t tcp_extra_hlen, trim_start, trim_end;
   uint16_t flow_id = fs - fp_state->flowst;
   int trigger_ack = 0, fin_bump = 0;
+#ifdef NETSTACKBENCH_FIXED
+  int valid_rxack = 0;
+#endif
 
   tcp_extra_hlen = (TCPH_HDRLEN(&p->tcp) - 5) * 4;
   payload_off = sizeof(*p) + tcp_extra_hlen;
@@ -383,6 +386,9 @@ int fast_flows_packet(struct dataplane_context *ctx,
   if (LIKELY((TCPH_FLAGS(&p->tcp) & TCP_ACK) == TCP_ACK &&
       tcp_valid_rxack(fs, ack, &tx_bump) == 0))
   {
+#ifdef NETSTACKBENCH_FIXED
+    valid_rxack = 1;
+#endif
     fs->cnt_rx_ack_bytes += tx_bump;
     if ((TCPH_FLAGS(&p->tcp) & TCP_ECE) == TCP_ECE) {
       fs->cnt_rx_ecn_bytes += tx_bump;
@@ -499,7 +505,16 @@ int fast_flows_packet(struct dataplane_context *ctx,
     }
   }
 
+#ifdef NETSTACKBENCH_FIXED
+  /* An ACK that others have overtaken acknowledges less, or as much with a
+   * smaller window: a peer doesn't take back what it has offered. */
+  if (valid_rxack && (tx_bump > 0 ||
+        f_beui16(p->tcp.wnd) > fs->rx_remote_avail)) {
+    fs->rx_remote_avail = f_beui16(p->tcp.wnd);
+  }
+#else
   fs->rx_remote_avail = f_beui16(p->tcp.wnd);
+#endif
 
   /* make sure we don't receive anymore payload after FIN */
   if ((fs->rx_base_sp & FLEXNIC_PL_FLOWST_RXFIN) == FLEXNIC_PL_FLOWST_RXFIN &&
