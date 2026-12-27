@@ -59,8 +59,9 @@ let
             burst=TestBurstLossIsRepairedWithoutATimeoutPerSegment
             timer=TestATimerRunsUntilEverythingIsAcknowledged
             twice=TestABurstLostTwiceTakesFewTimeouts
-            ../bridge.test -test.timeout=180s -test.skip="^($burst|$timer|$twice)$"
-            for fault in "$timer" "$twice"; do
+            probe=TestWritesDoNotPutOffTheLossProbe
+            ../bridge.test -test.timeout=180s -test.skip="^($burst|$timer|$twice|$probe)$"
+            for fault in "$timer" "$twice" "$probe"; do
               status=0
               ../bridge.test -test.timeout=90s -test.run="^$fault$" > fault.log 2>&1 || status=$?
               cat fault.log
@@ -76,6 +77,7 @@ let
                   grep -q 'no timer runs after' fault.log
                   ;;
                 "$twice") grep -q 'not everything acknowledged within a minute$' fault.log ;;
+                "$probe") grep -Eq '0 segments sent again within the probe timeout of .+, want the probe$' fault.log ;;
               esac
             done
           ''}

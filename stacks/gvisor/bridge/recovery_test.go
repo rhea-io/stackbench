@@ -206,17 +206,30 @@ func TestBurstLossIsRepairedWithoutATimeoutPerSegment(t *testing.T) {
 	}
 }
 
-// checkTimers fails if data is unacknowledged and neither the resend nor the probe timer
-// runs. netstack exports neither of them.
-func (c *clockedSender) checkTimers(after string) (unacked bool) {
-	c.t.Helper()
+// timers says which of the sender's timers run. netstack exports neither of them.
+func (c *clockedSender) timers() (resend, probe bool) {
 	snd := reflect.ValueOf(c.ep).Elem().FieldByName("snd").Elem()
 	runs := func(name string) bool {
 		return snd.FieldByName(name).FieldByName("state").Int() == 2 // timerStateEnabled
 	}
+	return runs("resendTimer"), runs("probeTimer")
+}
+
+// checkTimers fails if data is unacknowledged and neither the resend nor the probe timer
+// runs, if both run, or if the probe's runs with nothing to resend.
+func (c *clockedSender) checkTimers(after string) (unacked bool) {
+	c.t.Helper()
+	snd := reflect.ValueOf(c.ep).Elem().FieldByName("snd").Elem()
 	una, nxt := snd.FieldByName("SndUna").Uint(), snd.FieldByName("SndNxt").Uint()
-	if una != nxt && !runs("resendTimer") && !runs("probeTimer") {
+	resend, probe := c.timers()
+	if una != nxt && !resend && !probe {
 		c.t.Fatalf("no timer runs after %s with %d bytes unacknowledged, Outstanding %d", after, uint32(nxt-una), snd.FieldByName("Outstanding").Int())
+	}
+	if resend && probe {
+		c.t.Fatalf("the resend timer and the loss probe's run after %s, want one of them", after)
+	}
+	if una == nxt && probe {
+		c.t.Fatalf("the loss probe's timer runs after %s with everything acknowledged", after)
 	}
 	return una != nxt
 }

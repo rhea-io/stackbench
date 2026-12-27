@@ -2272,7 +2272,7 @@
       "origin": "upstream"
     },
     "pkg/tcpip/transport/tcp/snd.go": {
-      "sha256": "3aebcd9887be617e986c24ec9e467936a230ddbf4b9a52d10b5812e45abdd55b",
+      "sha256": "039664c7fee547675181be038725eabcc4794e6ebf236731baa09b03727d81b1",
       "origin": "patched",
       "upstream_sha256": "f7916a30fa8dafaa9d2be4079ec8905a681078a015c23ff824eb722a8798b51b"
     },
@@ -2325,6 +2325,13 @@
         "pkg/tcpip/transport/tcp/snd.go"
       ],
       "description": "Leave segments that RACK marked lost out of the flight size until they are sent again, and run a timer while data is unacknowledged, in fixed builds."
+    },
+    {
+      "file": "patches/tcp-loss-probe-not-put-off.patch",
+      "files": [
+        "pkg/tcpip/transport/tcp/snd.go"
+      ],
+      "description": "Keep the deadlines of the loss probe and the resend timer on writes that send nothing, set the probe again after an acknowledgement, and stop it while window probes run, in fixed builds."
     }
   ],
   "vendor": {
@@ -3069,7 +3076,7 @@
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_queue_mutex.go": "5cad558de1193c535a48bb9b8e1c10b01cda8f1f73660ece17b6849471958bdf",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_state.go": "0f1b03f01489b4faa56e2a0fc5e417134f2fb010eb8ff290fbaff48007e32ca9",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_unsafe.go": "f5809fc5357ae5d55da4de2a764191250fe980ade84787bf160bbd066c3f270a",
-      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/snd.go": "3aebcd9887be617e986c24ec9e467936a230ddbf4b9a52d10b5812e45abdd55b",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/snd.go": "039664c7fee547675181be038725eabcc4794e6ebf236731baa09b03727d81b1",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/snd_queue_mutex.go": "605d2a3fb0cde62c1c9c4d1fe4586bf13bc5f969d287e886418c4e42d2835179",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/state.go": "1559a692f04747f7881822083d0c590416a29a07eaea78a38bc95b848dfbd1cb",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/tcp_endpoint_list.go": "adb91f2ec12e1c497e07db4fce7f981ca0ae7683673a68c706158167bbd7f26a",

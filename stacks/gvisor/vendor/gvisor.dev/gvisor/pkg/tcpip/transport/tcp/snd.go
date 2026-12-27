@@ -1084,6 +1084,11 @@ func (s *sender) enableZeroWindowProbing() {
 		s.resendTimer.enable(s.RTO)
 	}
 	s.zeroWindowProbing = true
+	if netstackbenchFixed {
+		// The window probes use the resend timer. postXmit no longer moves
+		// the loss probe's timer then, so stop it here.
+		s.probeTimer.disable()
+	}
 	if s.firstRetransmittedSegXmitTime == (tcpip.MonotonicTime{}) {
 		s.firstRetransmittedSegXmitTime = s.ep.stack.Clock().NowMonotonic()
 	}
@@ -1119,8 +1124,11 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
 	} else {
 		// Enable timers if we have pending data.
 		if shouldScheduleProbe && s.shouldSchedulePTO() {
-			// Schedule PTO after transmitting new data that wasn't itself a TLP probe.
-			s.schedulePTO()
+			// A write at a full congestion window must not postpone a live
+			// probe or the retransmission timeout (RFC 8985 §7.2).
+			if !netstackbenchFixed || dataSent || (!s.probeTimer.enabled() && !s.resendTimer.enabled()) {
+				s.schedulePTO()
+			}
 		} else if !s.resendTimer.enabled() {
 			s.probeTimer.disable()
 			// Outstanding leaves out lost data and can be 0 here. The timer runs
@@ -1806,6 +1814,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			s.firstRetransmittedSegXmitTime = tcpip.MonotonicTime{}
 			s.resendTimer.disable()
 			s.probeTimer.disable()
+		} else if netstackbenchFixed && s.shouldSchedulePTO() {
+			// Account for the delayed ACK allowance if only one segment remains.
+			s.schedulePTO()
 		}
 	}
 

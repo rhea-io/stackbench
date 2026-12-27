@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -130,6 +131,19 @@ func (h holdData) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
 	return pkts.Len(), nil
 }
 
+// fullQueue refuses data segments while full is set, as the send queue does without room.
+type fullQueue struct {
+	stack.QueueingDiscipline
+	full *atomic.Bool
+}
+
+func (q fullQueue) WritePacket(pkt *stack.PacketBuffer) tcpip.Error {
+	if q.full.Load() && pkt.Data().Size() > 0 {
+		return &tcpip.ErrNoBufferSpace{}
+	}
+	return q.QueueingDiscipline.WritePacket(pkt)
+}
+
 // clockedSender is a connection whose sender's stack runs on a stillClock. The sender's
 // data segments reach the peer only through deliver, everything else passes at once: a
 // segment never delivered is lost.
@@ -142,6 +156,8 @@ type clockedSender struct {
 	data   chan []byte             // the data segments sent, and a FIN
 	states chan tcp.TCPSenderState // after each segment the sender handled
 	peerFD int
+	full   atomic.Bool        // the send queue refuses data segments
+	ownFD  int                // a frame written here reaches the sender
 	state  tcp.TCPSenderState // after the last acknowledgement
 }
 
@@ -161,12 +177,12 @@ func newClockedSender(t *testing.T, mtu int) *clockedSender {
 	c.s = stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocolProbe(func(st *tcp.TCPEndpointState) { c.states <- st.Sender })}, HandleLocal: true, Clock: c.clock})
 	link := newPairLink(t, fds[0], mtu, net.HardwareAddr{2, 0, 0, 0, 0, 1})
 	qdisc, _ := newQDisc(holdData{link, c.data})
-	if n := configure(c.s, link, qdisc, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{}); n != 0 {
+	if n := configure(c.s, link, fullQueue{qdisc, &c.full}, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{}); n != 0 {
 		t.Fatal(n)
 	}
 	a := fdLink{s: c.s, fd: fds[0], peerFD: fds[1]}
 	b := newFDLink(t, mtu, net.HardwareAddr{2, 0, 0, 0, 0, 2}, "10.0.0.2/24", nil)
-	c.peerFD = b.peerFD
+	c.peerFD, c.ownFD = b.peerFD, a.peerFD
 	// One acknowledgement per segment, at once.
 	delayed := tcpip.TCPDelayedACKEnabled(false)
 	if e := b.s.SetTransportProtocolOption(tcp.ProtocolNumber, &delayed); e != nil {
