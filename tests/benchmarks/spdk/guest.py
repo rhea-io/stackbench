@@ -223,10 +223,10 @@ MERGING_OFFLOADS = ("generic-receive-offload", "large-receive-offload", "rx-gro-
 COMMAND_SECONDS = 10
 # When the sampler of the target's kernel sockets samples, in seconds after the window's run starts:
 # once early, after the first data, and once WINDOW_LATE_MARGIN before its end; and how long it has
-# to exit once signalled.
+# to exit once signalled, a sample's ss (at most SS_SECONDS) included.
 WINDOW_EARLY_SECONDS = 1.5
 WINDOW_LATE_MARGIN = 2.0
-SAMPLER_STOP_SECONDS = 5
+SAMPLER_STOP_SECONDS = windows.SS_SECONDS + 5
 # Its output's table rows and each table's header (perf_totals()), found anywhere in a line as the
 # server log's markers.
 PERF_LINE = re.compile(r"(?P<what>Total|.+ from core\s+(?P<core>\d+))\s*:\s+(?P<values>(?:-?[0-9.]+\s+){4}-?[0-9.]+)"

@@ -25,6 +25,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import statistics
 import struct
@@ -282,10 +283,13 @@ def main(argv=None):
     start, samples, out = time.monotonic(), [], Path(args.out)
     for at in args.at:
         time.sleep(max(0.0, start + at - time.monotonic()))
+        # SIGTERM waits for the sample's end: its ss would outlive this process
+        signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGTERM,))
         samples.append(dict(sample(args.port), after_seconds=round(time.monotonic() - start, 3)))
         temporary = out.with_name(out.name + ".tmp")
         temporary.write_text(json.dumps(dict(port=args.port, samples=samples)) + "\n")
         temporary.replace(out)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGTERM,))
 
 
 if __name__ == "__main__":
