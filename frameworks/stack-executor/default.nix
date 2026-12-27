@@ -49,8 +49,7 @@ let
           ++ pkgs.lib.optional (backend == "fstack")
           (
             assert fstack != null;
-            (fstack.makeFStack ({ inherit profiling sanitizer build_type compiler; }
-              // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })).dpdk
+            (fstack.makeFStack { inherit profiling sanitizer build_type compiler; }).dpdk
           )
           ++ pkgs.lib.optional (backend == "demikernel")
           (
