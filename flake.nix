@@ -146,9 +146,8 @@
         };
 
         demikernelOf = libs: import ./stacks/demikernel { inherit pkgs libs; };
-        # demikernel of a debugInfo set. Its rustc (1.70 nightly) predates
-        # debuginfo=line-tables-only (1.71), so the debug build takes debuginfo=1 (line
-        # tables and function scopes). Its release profile aborts on panic, so its Rust
+        # demikernel of a debugInfo set. The debug build takes debuginfo=1 (line tables
+        # and function scopes). Its release profile aborts on panic, so its Rust
         # functions have no unwind tables, and with debug info LLVM writes their CFI into
         # .eh_frame (the module's CFI section, as other functions need unwinding): .text
         # keeps its addresses but every section after .eh_frame moves. The library is
@@ -479,11 +478,11 @@
                 mkdir $out/rust
                 ln -s $out/rustc/*/library/vendor $out/rust/deps
               '';
-              demikernel = rustSources "2023-03-28/rust-src-nightly" "sha256-AcBA3BwALvzSnjoFpcWKx3GO9DmzzK6tJirekmHrk5U=" ''
-                mkdir -p $out/cargo/registry/src/index.crates.io-6f17d22bba15001f
-                tar -C $out/cargo/registry/src/* -xf ${pkgs.fetchurl {
-                  url = "https://static.crates.io/crates/hashbrown/hashbrown-0.12.3.crate";
-                  sha256 = "8a9ee70c43aaf417c914396645a0fa852624801b24ebb7ae78fe8272889ac888";
+              demikernel = rustSources "2025-02-17/rust-src-nightly" "sha256-Juuacu9ZdYKIWCxohEV4gLLjlT/Vo4Nfk/ckZg1Ai4I=" ''
+                mkdir -p $out/rust/deps
+                tar -C $out/rust/deps -xf ${pkgs.fetchurl {
+                  url = "https://static.crates.io/crates/hashbrown/hashbrown-0.15.2.crate";
+                  sha256 = "bf151400ff0baff5465007dd2f3e717f3fe502074ca563069ce3a6629d07b289";
                 }}
               '';
             };
