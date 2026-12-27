@@ -451,7 +451,7 @@ func initDevice(device, address, gateway string) int {
 		return fail(n)
 	}
 	registry.s = s
-	registry.sockets = make(map[int]*socket)
+	registry.sockets = nil
 	registry.pollers = make(map[int]*poller)
 	registry.link = link
 	registry.tx = tx
@@ -509,16 +509,24 @@ func fini() int {
 	rawFD := registry.rawFD
 	sockets := registry.sockets
 	pollers := registry.pollers
-	registry.sockets = make(map[int]*socket)
+	registry.sockets = nil
 	registry.pollers = make(map[int]*poller)
-	for _, so := range sockets {
-		close(so.done)
+	var live []*socket
+	for _, page := range sockets {
+		if page != nil {
+			for _, so := range page.entries {
+				if so != nil {
+					close(so.done)
+					live = append(live, so)
+				}
+			}
+		}
 	}
 	registry.Unlock()
 	for _, p := range pollers {
 		p.close()
 	}
-	for _, so := range sockets {
+	for _, so := range live {
 		so.ep.Close()
 	}
 	reportDrops(s, rawFD, tx)

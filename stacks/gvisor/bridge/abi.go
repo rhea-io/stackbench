@@ -439,6 +439,9 @@ func gvisor_epoll_wait(epfd C.int, events *C.struct_epoll_event, count, timeout 
 	for i, r := range ready {
 		C.bridge_event_set(&out[i], C.uint32_t(r.mask), C.uint64_t(r.data))
 	}
+	if n > 0 {
+		p.recycle(ready)
+	}
 	return C.int(n)
 }
 

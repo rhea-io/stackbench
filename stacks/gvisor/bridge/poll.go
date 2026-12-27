@@ -2,6 +2,7 @@ package main
 
 import (
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -28,6 +29,8 @@ type poller struct {
 	mu      sync.Mutex
 	regs    map[int]*registration
 	ready   []*registration
+	spare   []*registration
+	events  []pollEvent
 	wake    chan struct{}
 	done    chan struct{}
 	closed  bool
@@ -64,6 +67,9 @@ func getPoller(fd int) (*poller, int) {
 func (p *poller) enqueue(r *registration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.enqueueLocked(r)
+}
+func (p *poller) enqueueLocked(r *registration) {
 	if p.closed || !r.active || r.queued {
 		return
 	}
@@ -87,7 +93,10 @@ func (p *poller) putBack(rest []*registration) {
 	if p.closed {
 		return
 	}
-	p.ready = append(rest, p.ready...)
+	n := len(p.ready)
+	p.ready = slices.Grow(p.ready, len(rest))[:n+len(rest)]
+	copy(p.ready[len(rest):], p.ready[:n])
+	copy(p.ready, rest)
 	p.signalLocked()
 }
 func (p *poller) removeLocked(fd int) *registration {
@@ -211,6 +220,14 @@ func closePoller(fd int) bool {
 	registry.Unlock()
 	return true
 }
+
+// The caller owns its results through the last copy, even with concurrent waits.
+func (p *poller) recycle(out []pollEvent) {
+	p.mu.Lock()
+	p.events = out[:0]
+	p.mu.Unlock()
+}
+
 func (p *poller) wait(max, timeout int) ([]pollEvent, int) {
 	if max <= 0 {
 		return nil, -int(syscall.EINVAL)
@@ -230,9 +247,12 @@ func (p *poller) wait(max, timeout int) ([]pollEvent, int) {
 		}
 		// Detach one batch so level-triggered requeue cannot repeat an fd in a result.
 		batch := p.ready
-		p.ready = nil
+		var out []pollEvent
+		if len(batch) != 0 {
+			p.ready, p.spare = p.spare, nil
+			out, p.events = p.events, nil
+		}
 		p.mu.Unlock()
-		out := make([]pollEvent, 0)
 		for i, r := range batch {
 			if len(out) == max {
 				p.putBack(batch[i:])
@@ -254,8 +274,17 @@ func (p *poller) wait(max, timeout int) ([]pollEvent, int) {
 			if r.active && !p.closed {
 				out = append(out, pollEvent{uint32(mask), r.data})
 			}
+			p.enqueueLocked(r)
 			p.mu.Unlock()
-			p.enqueue(r)
+		}
+		if len(batch) != 0 {
+			clear(batch)
+			p.mu.Lock()
+			p.spare = batch[:0]
+			if len(out) == 0 {
+				p.events = out
+			}
+			p.mu.Unlock()
 		}
 		if len(out) != 0 {
 			return out, len(out)

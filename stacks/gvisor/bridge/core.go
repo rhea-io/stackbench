@@ -27,10 +27,55 @@ type socket struct {
 	done       chan struct{}
 }
 
+// Endpoint IDs increase over the stack lifetime. Release empty pages so
+// closed connections don't leave a socket pointer per historical ID.
+const pageSize = 4096
+
+type socketPage struct {
+	entries [pageSize]*socket
+	live    int
+}
+
+type socketTable []*socketPage
+
+func (t socketTable) get(fd int) *socket {
+	if uint(fd)/pageSize >= uint(len(t)) || t[fd/pageSize] == nil {
+		return nil
+	}
+	return t[fd/pageSize].entries[fd%pageSize]
+}
+
+func (t *socketTable) add(fd int, s *socket) {
+	i := fd / pageSize
+	if i >= len(*t) {
+		// Keep the newest page through sequential connect/close cycles.
+		if last := len(*t) - 1; last >= 0 && (*t)[last].live == 0 {
+			(*t)[last] = nil
+		}
+		*t = append(*t, make(socketTable, i+1-len(*t))...)
+	}
+	p := (*t)[i]
+	if p == nil {
+		p = new(socketPage)
+		(*t)[i] = p
+	}
+	p.entries[fd%pageSize] = s
+	p.live++
+}
+
+func (t socketTable) remove(fd int) {
+	p := t[fd/pageSize]
+	p.entries[fd%pageSize] = nil
+	p.live--
+	if p.live == 0 && fd/pageSize != len(t)-1 {
+		t[fd/pageSize] = nil
+	}
+}
+
 var registry = struct {
 	sync.Mutex
 	s        *stack.Stack
-	sockets  map[int]*socket
+	sockets  socketTable
 	pollers  map[int]*poller
 	stopping bool
 	link     stack.LinkEndpoint
@@ -110,14 +155,14 @@ func publishLocked(ep tcpip.Endpoint, q *waiter.Queue, flags int) int {
 	s := &socket{ep: ep, q: q, done: make(chan struct{})}
 	s.nonblock.Store(flags&syscall.SOCK_NONBLOCK != 0)
 	s.cloexec.Store(flags&syscall.SOCK_CLOEXEC != 0)
-	registry.sockets[fd] = s
+	registry.sockets.add(fd, s)
 	return fd
 }
 
 func getSocket(fd int) (*socket, int) {
 	registry.Lock()
 	defer registry.Unlock()
-	s := registry.sockets[fd]
+	s := registry.sockets.get(fd)
 	if s == nil {
 		return nil, -int(syscall.EBADF)
 	}
@@ -149,12 +194,12 @@ func socketNew(domain, typ, protocol int) int {
 
 func closeSocket(fd int) int {
 	registry.Lock()
-	s := registry.sockets[fd]
+	s := registry.sockets.get(fd)
 	if s == nil {
 		registry.Unlock()
 		return -int(syscall.EBADF)
 	}
-	delete(registry.sockets, fd)
+	registry.sockets.remove(fd)
 	close(s.done)
 	ps := make([]*poller, 0, len(registry.pollers))
 	for _, p := range registry.pollers {
@@ -344,7 +389,7 @@ func fcntl(fd, command, value int) int {
 	if command == syscall.F_GETFD || command == syscall.F_SETFD {
 		registry.Lock()
 		var cloexec *atomic.Bool
-		if s := registry.sockets[fd]; s != nil {
+		if s := registry.sockets.get(fd); s != nil {
 			cloexec = &s.cloexec
 		} else if p := registry.pollers[fd]; p != nil && !p.closing {
 			cloexec = &p.cloexec

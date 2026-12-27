@@ -62,7 +62,7 @@ func setupFDLink(t *testing.T, mac net.HardwareAddr) int {
 func register(s *stack.Stack, link stack.LinkEndpoint, tx *txWriter, fd int) {
 	registry.Lock()
 	registry.s = s
-	registry.sockets = make(map[int]*socket)
+	registry.sockets = nil
 	registry.pollers = make(map[int]*poller)
 	registry.link = link
 	registry.tx = tx

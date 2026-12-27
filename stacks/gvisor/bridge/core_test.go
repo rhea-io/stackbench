@@ -38,7 +38,7 @@ func setup(t *testing.T) {
 		t.Fatal("stack already initialized")
 	}
 	registry.s = s
-	registry.sockets = make(map[int]*socket)
+	registry.sockets = nil
 	registry.pollers = make(map[int]*poller)
 	registry.link = link
 	// No qdisc writes through it, so fini prints its zero counts.
@@ -322,6 +322,58 @@ func TestPollUnconditionalHUPAndTimeout(t *testing.T) {
 	}
 }
 
+func TestSocketPages(t *testing.T) {
+	var table socketTable
+	a, b, c := new(socket), new(socket), new(socket)
+	table.add(0, a)
+	page := table[0]
+	table.remove(0)
+	table.add(1, a)
+	if table[0] != page || table.get(0) != nil {
+		t.Fatal("sequential connections should reuse the current page")
+	}
+	table.remove(1)
+	table.add(pageSize-1, a)
+	table.add(pageSize, b)
+	table.add(3*pageSize, c)
+	for _, fd := range []int{-1, 0, 2 * pageSize, 4 * pageSize} {
+		if table.get(fd) != nil {
+			t.Fatalf("unexpected socket for %d", fd)
+		}
+	}
+	table.remove(pageSize)
+	if table[1] != nil || table.get(pageSize-1) != a || table.get(3*pageSize) != c {
+		t.Fatal("removing a socket did not release exactly its empty page")
+	}
+}
+
+func TestPollReuse(t *testing.T) {
+	setup(t)
+	p, _ := getPoller(newPoller(0))
+	fd, _ := mustSocket(t, true)
+	if n := p.ctl(syscall.EPOLL_CTL_ADD, fd, 0, 42); n != 0 {
+		t.Fatal(n)
+	}
+	first, n := p.wait(1, 0)
+	if n != 1 {
+		t.Fatal(n)
+	}
+	second, n := p.wait(1, 0)
+	if n != 1 || &first[0] == &second[0] {
+		t.Fatal("overlapping callers share results")
+	}
+	p.recycle(second)
+	if allocs := testing.AllocsPerRun(20, func() {
+		out, n := p.wait(1, 0)
+		if n != 1 || out[0].data != 42 {
+			t.Fatal(n, out)
+		}
+		p.recycle(out)
+	}); allocs != 0 {
+		t.Fatalf("%g allocations per warmed level wait", allocs)
+	}
+}
+
 // A wait that finds more ready than it may report leaves the others first in line:
 // ones that stay ready, or are notified again meanwhile, don't keep them from their turn.
 func TestPollFullWaitsTakeTurns(t *testing.T) {
@@ -348,6 +400,7 @@ func TestPollFullWaitsTakeTurns(t *testing.T) {
 				reported[e.data]++
 				p.regs[fds[e.data]].entry.NotifyEvent(waiter.EventHUp)
 			}
+			p.recycle(out)
 		}
 	}
 	round(count)
