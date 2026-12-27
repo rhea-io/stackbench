@@ -53,4 +53,5 @@ in
 
   # Default DPDK package
   dpdk = makeDPDK { };
+  dpdk2603 = makeDPDK { version = "26.03"; build_type = "Release"; };
 }

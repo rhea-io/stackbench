@@ -1,6 +1,7 @@
 # selectStdenv, intel-ipsec-mb: deps/libs's, of its machine (native).
 { pkgs, selectStdenv, intel-ipsec-mb }:
-{ profiling ? false
+{ version ? "25.07"
+, profiling ? false
 , build_type ? "RelWithDebInfo"
 , dpdk_option ? ""
 , sanitizer ? ""
@@ -35,7 +36,7 @@ let
     inherit build_type profiling;
     source = "meson -Dbuildtype=${mesonBuildType} (deps/libs/dpdk)";
   };
-  version = "25.07";
+  legacy = version == "25.07";
   # The CPU DPDK compiles for: dpdk_option's, else DPDK's default (platform native gives
   # cpu_instruction_set native, config/meson.build).
   machineOption = builtins.match ".*-D(cpu_instruction_set|machine)=([^ ]+).*" dpdk_option;
@@ -43,23 +44,30 @@ let
 in
 selectedStdenv.mkDerivation ({
   name = "dpdk";
-  src = pkgs.fetchFromGitHub {
-    repo = "dpdk";
-    owner = "DPDK";
-    rev = "v${version}";
-    sha256 = "sha256-AXEQ2R+S/MrdEkYGwfiKN4sPWlzn6vyE+ZA4wqOqf4k=";
-  };
+  src = {
+    "25.07" = pkgs.fetchFromGitHub {
+      repo = "dpdk";
+      owner = "DPDK";
+      rev = "v${version}";
+      sha256 = "sha256-AXEQ2R+S/MrdEkYGwfiKN4sPWlzn6vyE+ZA4wqOqf4k=";
+    };
+    "26.03" = pkgs.fetchzip {
+      url = "https://fast.dpdk.org/rel/dpdk-${version}.tar.xz";
+      hash = "sha256-i1+wRbypbSldicGXSe4YXI3NbDA9K0rYdy+R8XX2aXs=";
+    };
+  }.${version};
 
-  patches = [
-    ./patches/rpath.patch
-    ./patches/pmdinfogen-deduplicate.patch
-    ./patches/e1000-ledctl-mmio.patch
-    ./patches/virtio-packed-tx.patch
-    ./patches/packed-indirect-id.patch
-    ./patches/vfio-user-map-capacity.patch
-    ./patches/mlx5-rx-mempool-range.patch
-    ./patches/mlx5-stats-fail-loud.patch
-  ] ++ pkgs.lib.optional latency_trace ./patches/stackbench-latency-trace.patch;
+  patches =
+    if legacy then [
+      ./patches/rpath.patch
+      ./patches/pmdinfogen-deduplicate.patch
+      ./patches/e1000-ledctl-mmio.patch
+      ./patches/virtio-packed-tx.patch
+      ./patches/packed-indirect-id.patch
+      ./patches/vfio-user-map-capacity.patch
+      ./patches/mlx5-rx-mempool-range.patch
+      ./patches/mlx5-stats-fail-loud.patch
+    ] ++ pkgs.lib.optional latency_trace ./patches/stackbench-latency-trace.patch else [ ];
 
   # disable all hardening and enable native binary for performance benchmarking
   NIX_ENFORCE_NO_NATIVE = 0;
@@ -101,42 +109,44 @@ selectedStdenv.mkDerivation ({
     ${buildType.check { inherit record; files = [ "build/compile_commands.json" ]; }}
   '';
 
-  passthru.stackbenchBuild = record;
-  # What the DPDK gate (tests/provenance/dpdk-gate.nix) checks beside the patches.
-  passthru.stackbenchDpdk = { inherit version machine; buildtype = mesonBuildType; };
-  # The latency tracer's userspace unit test (trace/test_stackbench_trace.c, which #includes
-  # stackbench_trace.c against a mock of the DPDK API it uses): no NIC, no DPDK build. Its rings
-  # go to a mkdtemp directory under /tmp, as socket-mux's mux_trace_test.c does.
-  passthru.tests.trace = pkgs.stdenv.mkDerivation {
-    name = "dpdk-stackbench-trace-test";
-    src = pkgs.lib.fileset.toSource {
-      root = ./trace;
-      fileset = ./trace;
+  passthru = {
+    stackbenchBuild = record;
+    # What the DPDK gate (tests/provenance/dpdk-gate.nix) checks beside the patches.
+    stackbenchDpdk = { inherit version machine; buildtype = mesonBuildType; };
+  } // pkgs.lib.optionalAttrs legacy {
+    # The latency tracer's userspace unit test (trace/test_stackbench_trace.c, which #includes
+    # stackbench_trace.c against a mock of the DPDK API it uses): no NIC, no DPDK build.
+    tests.trace = pkgs.stdenv.mkDerivation {
+      name = "dpdk-stackbench-trace-test";
+      src = pkgs.lib.fileset.toSource {
+        root = ./trace;
+        fileset = ./trace;
+      };
+      hardeningDisable = [ "all" ];
+      dontConfigure = true;
+      buildPhase = ''
+        runHook preBuild
+        $CC -std=gnu11 -UNDEBUG -Wall -Wextra -Werror -I. test_stackbench_trace.c -o test_stackbench_trace
+        runHook postBuild
+      '';
+      doCheck = true;
+      checkPhase = ''
+        runHook preCheck
+        ./test_stackbench_trace > test.log 2>&1 || { cat test.log; exit 1; }
+        cat test.log
+        grep -q '^PASS: all stackbench_trace unit tests succeeded$' test.log
+        runHook postCheck
+      '';
+      installPhase = ''
+        install -Dm644 test.log $out/share/stackbench_trace_test.log
+      '';
     };
-    hardeningDisable = [ "all" ];
-    dontConfigure = true;
-    buildPhase = ''
-      runHook preBuild
-      $CC -std=gnu11 -UNDEBUG -Wall -Wextra -Werror -I. test_stackbench_trace.c -o test_stackbench_trace
-      runHook postBuild
-    '';
-    doCheck = true;
-    checkPhase = ''
-      runHook preCheck
-      ./test_stackbench_trace > test.log 2>&1 || { cat test.log; exit 1; }
-      cat test.log
-      grep -q '^PASS: all stackbench_trace unit tests succeeded$' test.log
-      runHook postCheck
-    '';
-    installPhase = ''
-      install -Dm644 test.log $out/share/stackbench_trace_test.log
-    '';
   };
 
   installPhase = ''
     meson install -C $(pwd)/build
   '';
-} // pkgs.lib.optionalAttrs latency_trace {
+} // pkgs.lib.optionalAttrs (legacy && latency_trace) {
   postPatch = ''
     install -m 644 ${./trace/stackbench_trace.h} lib/ethdev/stackbench_trace.h
     install -m 644 ${./trace/stackbench_trace.c} lib/ethdev/stackbench_trace.c
