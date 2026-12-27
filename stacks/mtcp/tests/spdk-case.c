@@ -463,6 +463,7 @@ static const struct {
 	{ "written-late-plain", .1, 1000000, 64 * REPLY, .late = 2 },
 	{ "overtaken", .1, 1000000, 64 * REPLY, .overtake = 1 },
 	{ "overtaken-and-lost", 10, 200000, 64 * REPLY, { 300000 }, .overtake = 1 },
+	{ "4-gib-after-loss", 10, 0, (1ull << 32) + 64 * REPLY, { 200000, 260000 } },
 };
 
 int main(int argc, char **argv)

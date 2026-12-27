@@ -26,6 +26,7 @@ CASES = {
     "written-late-plain": "stands still for good .* 131072 in the send buffer",
     "overtaken": "nothing arrived for 501.1 ms",
     "overtaken-and-lost": "976 bytes sent beyond the offered window",
+    "4-gib-after-loss": "stands still for good after 4295169264 bytes",
 }
 
 

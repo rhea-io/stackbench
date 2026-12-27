@@ -475,6 +475,15 @@ ProcessACK(mtcp_manager_t mtcp, tcp_stream *cur_stream, uint32_t cur_ts,
 #if TCP_OPT_SACK_ENABLED
 	ParseSACKOption(cur_stream, ack_seq, (uint8_t *)tcph + TCP_HEADER_LEN, 
 			(tcph->doff << 2) - TCP_HEADER_LEN);
+#ifdef NETSTACKBENCH_FIXED
+	/* forget what is acknowledged: its numbers come again after 4 GiB */
+	for (int i = 0; i < MAX_SACK_ENTRY; i++) {
+		struct sack_entry *sacked = &cur_stream->rcvvar->sack_table[i];
+
+		if (TCP_SEQ_GEQ(ack_seq, sacked->left_edge))
+			sacked->right_edge = sacked->left_edge;
+	}
+#endif
 #endif /* TCP_OPT_SACK_ENABLED */
 
 #if RECOVERY_AFTER_LOSS
