@@ -81,8 +81,10 @@ let
       };
       # SIMULATED: this tree's TCP, batched syscalls and socket layer against a scripted peer, with
       # AddressSanitizer and UndefinedBehaviorSanitizer; no EAL, hugepages, privileges or NIC.
-      passthru.tests.sockets = selectedStdenv.mkDerivation {
-        pname = "ix-sockets-test";
+      # The test of each repair must fail on the original with its own message.
+      # nix build .#stacks.ix.{default,fixed}.tests.simulated
+      passthru.tests.simulated = selectedStdenv.mkDerivation {
+        pname = if fixed then "ix-fixed-simulated-tests" else "ix-simulated-tests";
         version = "0.0.1";
         src = pkgs.lib.fileset.toSource {
           root = ./.;
@@ -91,6 +93,7 @@ let
             ./sockets
             ./dp/net
             ./dp/lwip
+            ./dp/core/cfg.c
             ./dp/core/syscall.c
             ./dp/core/timer.c
             ./tests
@@ -101,12 +104,14 @@ let
         NIX_ENFORCE_NO_NATIVE = 0;
         hardeningDisable = [ "all" ];
         dontConfigure = true;
+        faults = "window_update rto_reset rexmit_coalesce timer_wheel window_32m spdk_window tcp_buffer_key";
         # Non-PIE as the package's programs (dp/ix.ld): .percpu variables are offsets from address 0.
         # lwIP's TCP options are misaligned by design, so UBSan's alignment check is left out.
         buildPhase = ''
           runHook preBuild
-          common="-O1 -g -w -fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize-recover=undefined
-            -fno-omit-frame-pointer -fno-pie -UNDEBUG -DNO_DUNE -Iinc $(pkg-config --cflags libdpdk)"
+          common="-O1 -g -w -fsanitize=address,undefined,bounds-strict -fno-sanitize=alignment -fno-sanitize-recover=undefined
+            -fno-omit-frame-pointer -fno-pie -UNDEBUG -DNO_DUNE -Iinc $(pkg-config --cflags libdpdk)
+            ${pkgs.lib.optionalString fixed "-DNETSTACKBENCH_FIXED"}"
           dp="-D__KERNEL__ -Iinc/lwip -Iinc/lwip/ipv4 -Iinc/lwip/ipv6 -include tests/mempool_shim.h"
           sock="-Isockets -Isockets/include -Iinc/lwip -include tests/socket_shim.h"
           for f in dp/net/tcp.c dp/net/tcp_in.c dp/net/tcp_out.c dp/lwip/pbuf.c dp/lwip/inet_chksum.c \
@@ -117,22 +122,30 @@ let
                    tests/sim_kern.c; do
             $CC $common $sock -c $f -o "''${f//\//_}.o"
           done
-          for t in partial_recv client_close; do
+          for t in partial_recv client_close ''${faults/tcp_buffer_key/}; do
             $CC $common $sock -no-pie -o $t tests/$t.c *.o $(pkg-config --libs libdpdk) -lm -lpthread
           done
+          $CC $common -D__KERNEL__ -Iinc/lwip -no-pie -o tcp_buffer_key tests/tcp_buffer_key.c $(pkg-config --libs libdpdk) -lconfig
           runHook postBuild
         '';
         doCheck = true;
         checkPhase = ''
           runHook preCheck
           export ASAN_OPTIONS=detect_leaks=0
-          ./partial_recv | tee partial_recv.log
-          ./client_close | tee client_close.log
+          for t in partial_recv client_close ${pkgs.lib.optionalString fixed "$faults"}; do
+            ./$t 2>&1 | tee $t.log
+          done
+        '' + pkgs.lib.optionalString (!fixed) ''
+          for t in $faults; do
+            if ./$t > $t.log 2>&1; then echo "$t passes on the original" >&2; exit 1; fi
+            grep '^FAIL' $t.log
+          done
+        '' + ''
           runHook postCheck
         '';
         installPhase = ''
           runHook preInstall
-          install -Dm644 partial_recv.log client_close.log -t $out
+          install -Dm644 *.log -t $out
           runHook postInstall
         '';
       };
