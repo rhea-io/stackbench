@@ -7,14 +7,16 @@
 //!  "max_connections": 1024, "eal_args": [], "status": "/run/ntcp-status.json",
 //!  "lcores": "main" | "owners",
 //!  "rmem_max": 212992, "wmem_max": 212992,
+//!  "send_capacity": 65536, "receive_capacity": 65536,
 //!  "mbufs_per_queue": 16383, "residence": false, "autocorking": true}
 //!
 //! "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
 //! required, "pci" for (and only for) dpdk, "peer"
 //! for (and only for) loopback-pair; "devargs", "gateway", "cpus",
 //! "housekeeping_cpus", "eal_args", "status", "lcores", "rmem_max", "wmem_max", "mbufs_per_queue",
-//! "residence" and "autocorking" are optional. "residence" (default
-//! false), a diagnostic of a build with the "dpdk" feature, has every owner
+//! "send_capacity", "receive_capacity", "residence" and "autocorking" are
+//! optional. "residence" (default false), a diagnostic of a build with
+//! the "dpdk" feature, has every owner
 //! record how long each request stays in it (residence.rs).
 //! The owners share "address": its TCP flows are divided among them by
 //! hash. "max_connections" bounds each owner's connections, and its buffer
@@ -47,6 +49,9 @@
 //! and wmem_max that SO_RCVBUF and SO_SNDBUF requests are clamped to
 //! (owner.rs SocketBuffers), 1 to INT_MAX as the sysctls; without them
 //! ntcp_mux_init reads the kernel's from /proc/sys/net/core.
+//! "send_capacity" and "receive_capacity", both or neither, set ntcp's
+//! initial and maximum payload bytes per connection, not socket memory.
+//! Without them ntcp's autotuning defaults apply.
 //! "mbufs_per_queue" (dpdk only) is the mbufs of each port queue's pool
 //! (ntcp's PortConfig::mbufs_per_queue), a positive count that must exceed
 //! the queue's ring descriptors (ntcp refuses the port otherwise); without
@@ -117,6 +122,7 @@ pub struct Config {
     pub lcores: Lcores,
     /// The configuration's (rmem_max, wmem_max); None: the kernel's.
     pub socket_buffer_max: Option<(u32, u32)>,
+    pub capacities: Option<(usize, usize)>,
     /// The mbufs of each port queue's pool (dpdk only); None: ntcp's
     /// default.
     pub mbufs_per_queue: Option<u32>,
@@ -126,7 +132,7 @@ pub struct Config {
     pub autocorking: bool,
 }
 
-const KEYS: [&str; 20] = [
+const KEYS: [&str; 22] = [
     "io",
     "pci",
     "devargs",
@@ -145,6 +151,8 @@ const KEYS: [&str; 20] = [
     "mbufs_per_queue",
     "rmem_max",
     "wmem_max",
+    "send_capacity",
+    "receive_capacity",
     "residence",
     "autocorking",
 ];
@@ -391,6 +399,22 @@ impl Config {
             (Some(_), Some(_)) => Some((limit("rmem_max")?, limit("wmem_max")?)),
             _ => return Err("\"rmem_max\" and \"wmem_max\" go together".into()),
         };
+        // ntcp ConnectionConfig::validate: TCP sequence space and the largest scaled window.
+        let capacity = |key: &str, max: u64| {
+            let bytes = unsigned(object, key)?;
+            if !(1..=max).contains(&bytes) {
+                return Err(format!("\"{key}\" {bytes} is not 1 to {max}"));
+            }
+            Ok(bytes as usize)
+        };
+        let capacities = match (object.get("send_capacity"), object.get("receive_capacity")) {
+            (None, None) => None,
+            (Some(_), Some(_)) => Some((
+                capacity("send_capacity", (1 << 30) - 1)?,
+                capacity("receive_capacity", 65535 << 14)?,
+            )),
+            _ => return Err("\"send_capacity\" and \"receive_capacity\" go together".into()),
+        };
         let residence = match object.get("residence") {
             None => false,
             Some(Value::Bool(on)) => *on,
@@ -421,6 +445,7 @@ impl Config {
             status,
             lcores,
             socket_buffer_max,
+            capacities,
             mbufs_per_queue,
             residence,
             autocorking,
@@ -482,6 +507,7 @@ mod tests {
         assert_eq!(config.status, Some(PathBuf::from("/run/s.json")));
         assert_eq!(config.lcores, Lcores::Main);
         assert_eq!(config.socket_buffer_max, None);
+        assert_eq!(config.capacities, None);
         assert_eq!(config.address_of(1), config.address);
         let limited = Config::parse(&DPDK.replace(
             "\"status\"",
@@ -489,6 +515,12 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(limited.socket_buffer_max, Some((212992, i32::MAX as u32)));
+        let sized = Config::parse(&DPDK.replace(
+            "\"status\"",
+            "\"send_capacity\": 1073741823, \"receive_capacity\": 1073725440, \"status\"",
+        ))
+        .unwrap();
+        assert_eq!(sized.capacities, Some(((1 << 30) - 1, 65535 << 14)));
         assert_eq!(config.mbufs_per_queue, None);
         let mbufs =
             Config::parse(&DPDK.replace("\"status\"", "\"mbufs_per_queue\": 4095, \"status\""))
@@ -811,6 +843,28 @@ mod tests {
             (
                 &DPDK.replace("\"status\"", "\"wmem_max\": 212992, \"status\""),
                 "\"rmem_max\" and \"wmem_max\" go together",
+            ),
+            (
+                &DPDK.replace("\"status\"", "\"send_capacity\": 65536, \"status\""),
+                "\"send_capacity\" and \"receive_capacity\" go together",
+            ),
+            (
+                &DPDK.replace("\"status\"", "\"receive_capacity\": 65536, \"status\""),
+                "\"send_capacity\" and \"receive_capacity\" go together",
+            ),
+            (
+                &DPDK.replace(
+                    "\"status\"",
+                    "\"send_capacity\": 0, \"receive_capacity\": 65536, \"status\"",
+                ),
+                "\"send_capacity\" 0 is not 1 to",
+            ),
+            (
+                &DPDK.replace(
+                    "\"status\"",
+                    "\"send_capacity\": 65536, \"receive_capacity\": 1073725441, \"status\"",
+                ),
+                "\"receive_capacity\" 1073725441 is not 1 to",
             ),
             (
                 &DPDK.replace(

@@ -245,6 +245,13 @@ fn secret() -> std::io::Result<[u8; 32]> {
 fn network_config(config: &Config, address: Ipv4Addr) -> NetworkConfig {
     let mut network = NetworkConfig::new(IpAddr::V4(address), u32::from(config.mtu));
     network.tcp.max_connections = config.max_connections;
+    if let Some((send, receive)) = config.capacities {
+        let c = &mut network.tcp.connection;
+        c.send_capacity = send;
+        c.receive_capacity = receive;
+        c.send_capacity_max = send;
+        c.receive_capacity_max = receive;
+    }
     // Ticks are CLOCK_MONOTONIC nanoseconds (owner::monotonic_ns).
     network.tcp.connection.timebase.units_per_second = 1_000_000_000;
     network.ephemeral_ports = owner::CONNECT_PORTS;
@@ -1971,6 +1978,22 @@ mod tests {
             assert_eq!(config.autocorking, on);
             assert_eq!(network_config(&config, config.address).tcp.autocorking, on);
         }
+    }
+
+    #[test]
+    fn configured_capacities_replace_both_initial_sizes_and_ceilings() {
+        let config = Config::parse(
+            r#"{"io":"loopback-pair", "address":"198.18.0.1", "owners":1, "peer":"198.18.0.2",
+                "prefix_len":24, "mtu":1500, "max_connections":8,
+                "send_capacity":32768, "receive_capacity":131072}"#,
+        )
+        .unwrap();
+        let buffers = network_config(&config, config.address).tcp.buffers();
+        assert_eq!((buffers.send.initial, buffers.send.max), (32768, 32768));
+        assert_eq!(
+            (buffers.receive.initial, buffers.receive.max),
+            (131072, 131072)
+        );
     }
 
     #[test]
@@ -4833,17 +4856,11 @@ mod tests {
         listener
     }
 
-    /// A server and a client owner over links of `mtu`, each Network built
-    /// as the shim builds an owner's (network_config): the server writes
-    /// 64 KiB that the client reads whole. The largest TCP payload the server
-    /// sent, its connection's send MSS (the status file's "tcp" "mss", less
-    /// the timestamp option) and the MSS its SYN-ACK offered (ntcp's, of the
-    /// MTU).
-    fn largest_segment_at(mtu: u16) -> (usize, u64, u16) {
+    fn relay_at(mtu: u16, extra: &str) -> Relay {
         let config = Config::parse(&format!(
             r#"{{"io": "loopback-pair", "address": "198.18.0.1", "owners": 1,
                 "peer": "198.18.0.2", "prefix_len": 24, "mtu": {mtu},
-                "max_connections": {CONNECTIONS}}}"#
+                "max_connections": {CONNECTIONS}{extra}}}"#
         ))
         .unwrap();
         let at = |address, near| {
@@ -4855,7 +4872,61 @@ mod tests {
         let (server_near, server_far) = datagram_pair();
         let (client_near, client_far) = datagram_pair();
         let (server, client) = (at(SERVER, server_near), at(CLIENT, client_near));
-        let mut relay = Relay::of(server, client, server_far, client_far);
+        Relay::of(server, client, server_far, client_far)
+    }
+
+    #[test]
+    fn fixed_capacities_bound_both_send_queues_and_both_unread_windows() {
+        let mut relay = relay_at(
+            1500,
+            r#", "send_capacity": 65536, "receive_capacity": 65536"#,
+        );
+        let (client, server) = settled(&mut relay, 7000);
+        assert_eq!(relay.syn_ack_scale(), Some(1));
+        let window = |p: &[u8]| u16::from_be_bytes([p[34], p[35]]);
+        assert_eq!(window(&relay.from_server[0]), 65535);
+        // Drive TCP (including ACKs) but neither application reads. Acknowledged
+        // bytes in the peer's receive queue no longer count in the send queue.
+        let start = next_sequence(&relay);
+        let data = vec![7; 128 << 10];
+        for _ in 0..128 {
+            for (owner, fd) in [(&mut relay.client, client), (&mut relay.server, server)] {
+                match owner.write_one(fd, &data) {
+                    Ok(n) => assert!(n > 0),
+                    Err(errno) => assert_eq!(errno, libc::EAGAIN),
+                }
+            }
+            relay.step();
+        }
+        assert!(next_sequence(&relay).wrapping_sub(start) <= 65536);
+        for (owner, fd) in [(&mut relay.client, client), (&mut relay.server, server)] {
+            assert_eq!(owner.write_one(fd, b"x"), Err(libc::EAGAIN));
+            let status = owner.shim_status(0);
+            let tcp = &status["connections"]["listed"][0]["tcp"];
+            for name in ["send_used", "receive_used"] {
+                let used = tcp[name].as_u64().unwrap();
+                assert!((65536 - 1448..=65536).contains(&used), "{name}: {tcp}");
+            }
+            assert_eq!(tcp["send_capacity"], 65536);
+            assert_eq!(tcp["receive_capacity"], 65536);
+            assert_eq!(tcp["max_send_window"], 65536, "{tcp}");
+        }
+        assert!(
+            relay
+                .from_server
+                .iter()
+                .any(|p| tcp_flags(p) & 2 == 0 && window(p) == 32768)
+        );
+    }
+
+    /// A server and a client owner over links of `mtu`, each Network built
+    /// as the shim builds an owner's (network_config): the server writes
+    /// 64 KiB that the client reads whole. The largest TCP payload the server
+    /// sent, its connection's send MSS (the status file's "tcp" "mss", less
+    /// the timestamp option) and the MSS its SYN-ACK offered (ntcp's, of the
+    /// MTU).
+    fn largest_segment_at(mtu: u16) -> (usize, u64, u16) {
+        let mut relay = relay_at(mtu, "");
         let listener = listening(&mut relay, 7000);
         let (client, server) = relay.connect(listener, 7000);
         let data: Vec<u8> = (0..65536).map(|i| (i % 251) as u8).collect();

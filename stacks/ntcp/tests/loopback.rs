@@ -1636,8 +1636,15 @@ fn exchange(fd: i32, edge: bool, mine: (u8, usize), theirs: (u8, usize)) -> usiz
 
 /// Owner 0's and owner 1's `bytes` to the other at once (`exchange`), over
 /// sockets of SO_SNDBUF and SO_RCVBUF `buffer`, None: ntcp's own sizes,
-/// which grow. How often the link refused a packet, of either owner.
-fn duplex(name: &str, port: u16, edge: bool, bytes: [usize; 2], buffer: Option<i32>) -> u64 {
+/// fixed at 64 KiB if `fixed`. How often the link refused a packet.
+fn duplex(
+    name: &str,
+    port: u16,
+    edge: bool,
+    bytes: [usize; 2],
+    buffer: Option<i32>,
+    fixed: bool,
+) -> u64 {
     let (zero, one) = ((0x11, bytes[0]), (0x22, bytes[1]));
     let (ready_tx, ready_rx) = channel();
     let (zero_tx, zero_rx) = channel();
@@ -1650,9 +1657,16 @@ fn duplex(name: &str, port: u16, edge: bool, bytes: [usize; 2], buffer: Option<i
         }
     };
     let path = status_path(name);
+    let mut config = shared(1, 8, &path);
+    if fixed {
+        config = config.replace(
+            LIMITS,
+            &format!(r#"{LIMITS}, "send_capacity": 65536, "receive_capacity": 65536"#),
+        );
+    }
     pair_config(
         name,
-        &shared(1, 8, &path),
+        &config,
         move || {
             let fd = dial(port, &ready_rx);
             size(fd);
@@ -1674,6 +1688,20 @@ fn duplex(name: &str, port: u16, edge: bool, bytes: [usize; 2], buffer: Option<i
     );
     let end = status(&path);
     std::fs::remove_file(&path).unwrap();
+    if fixed {
+        for owner in [0, 1] {
+            let buffers = &end["members"][owner]["buffers"];
+            assert_eq!(buffers["window_scale"], 1);
+            for direction in ["send", "receive"] {
+                assert_eq!(
+                    buffers[direction],
+                    serde_json::json!({
+                        "min": 4096, "initial": 65536, "max": 65536, "tuned": false
+                    })
+                );
+            }
+        }
+    }
     [0, 1]
         .map(|owner| {
             end["members"][owner]["counters"]["backend_backpressure"]
@@ -1686,7 +1714,12 @@ fn duplex(name: &str, port: u16, edge: bool, bytes: [usize; 2], buffer: Option<i
 
 #[test]
 fn a_level_triggered_epoll_loop_moves_megabytes_both_ways() {
-    duplex("duplex-level", 7012, false, [2 << 20; 2], None);
+    duplex("duplex-level", 7012, false, [2 << 20; 2], None, false);
+}
+
+#[test]
+fn configured_capacities_move_megabytes_both_ways_without_socket_options() {
+    duplex("capacities", 7012, false, [2 << 20; 2], None, true);
 }
 
 /// Writes are refused by TCP's full send buffer, never packets by the link:
@@ -1703,6 +1736,7 @@ fn an_edge_triggered_epoll_loop_moves_megabytes_both_ways() {
         true,
         [4 << 20, 2 << 20],
         Some(64 << 10),
+        false,
     );
     assert_eq!(refused, 0, "packets the link refused");
 }
@@ -1721,7 +1755,7 @@ fn an_edge_triggered_epoll_loop_moves_megabytes_both_ways() {
 #[ignore = "ntcp can stand still for good after the link refused a packet"]
 fn an_edge_triggered_epoll_loop_moves_megabytes_over_a_link_that_refuses_packets() {
     // A run in which the link happens to refuse none passes as well.
-    duplex("duplex-refused", 7025, true, [2 << 20; 2], None);
+    duplex("duplex-refused", 7025, true, [2 << 20; 2], None, false);
 }
 
 #[test]
