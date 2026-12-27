@@ -86,6 +86,9 @@
 
 // direct into IX (tcp_api)
 extern int tcp_output_packet(struct eth_fg *,struct tcp_pcb *pcb, struct pbuf *p);
+#ifdef NETSTACKBENCH_FIXED
+extern const u8_t tcp_persist_backoff[];
+#endif
 
 /* Define some copy-macros for checksum-on-copy so that the code looks
    nicer by preventing too many ifdef's. */
@@ -1057,6 +1060,19 @@ tcp_output(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
   wnd = LWIP_MIN(pcb->snd_wnd, pcb->cwnd);
 
   seg = pcb->unsent;
+
+#ifdef NETSTACKBENCH_FIXED
+  /* A window that is closed, or too small for the next segment with nothing in
+   * flight: probe it, the ACK that opens it may be lost (lwIP 2 does it here,
+   * too; tcp_receive() stops the probes once the window opens). */
+  if (pcb->timer_persist_expires == 0 &&
+      (pcb->unacked != NULL ? pcb->snd_wnd == 0 :
+       seg != NULL && ntohl(seg->tcphdr->seqno) - pcb->lastack + seg->len > pcb->snd_wnd)) {
+    pcb->persist_backoff = 1;
+    pcb->timer_persist_expires = timer_now() + tcp_persist_backoff[0] * RTO_UNITS;
+    tcp_recompute_timers(cur_fg,pcb);
+  }
+#endif
 
   /* If the TF_ACK_NOW flag is set and no data will be sent (either
    * because the ->unsent queue is empty or because the window does

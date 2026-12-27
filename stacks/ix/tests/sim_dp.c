@@ -320,7 +320,7 @@ static void peer_emit(struct sim_peer *p, u8_t flags, uint32_t seq, const void *
 	unsigned hlen = ((flags & TCP_SYN) ? (offer_ws ? 28 : 24) : 20) + (ts ? 12 : 0);
 	uint32_t wnd = p->wnd, adv, v;
 
-	if (p->stalled)
+	if ((p->exact_edge && !(flags & TCP_SYN)) || p->stalled)
 		wnd = TCP_SEQ_GT(p->adv_edge, p->rcv_nxt) ? p->adv_edge - p->rcv_nxt : 0;
 
 	assert(hlen + len <= sizeof(seg));
@@ -405,6 +405,7 @@ void sim_peer_fini(struct sim_peer *p)
 			peers[i] = NULL;
 	free(p->tx);
 	free(p->rx);
+	free(p->rx_have);
 	p->tx = NULL;
 	p->rx = NULL;
 }
@@ -517,6 +518,37 @@ static void peer_negotiate(struct sim_peer *p, const struct sim_frame *f,
 	p->ts_ok = p->timestamps && ix_ts;
 }
 
+/* Keep the bytes [@seq, @end) that have not arrived yet, in order or not. */
+static void peer_keep(struct sim_peer *p, uint32_t seq, uint32_t end, const unsigned char *data)
+{
+	size_t at, last = SIM_RX_MAX;
+
+	if (!p->rx_have)
+		p->rx_have = calloc(1, SIM_RX_MAX + 1);
+	assert(p->rx_have);
+	for (; TCP_SEQ_LT(seq, end); seq++, data++) {
+		if (TCP_SEQ_LT(seq, p->rcv_nxt) && p->rcv_nxt - seq > p->rx_len)
+			continue;
+		at = p->rx_len + (int32_t) (seq - p->rcv_nxt);
+		assert(at < SIM_RX_MAX);
+		if (p->rx_have[at]) {
+			p->rx_wrong += p->rx[at] != *data;
+			continue;
+		}
+		p->rx[at] = *data;
+		p->rx_have[at] = 1;
+		last = at;
+	}
+	if (last < SIM_RX_MAX) {
+		p->rx_have[last] = 2;
+		p->rx_segs++;
+	}
+	while (p->rx_have[p->rx_len]) {
+		p->rx_len++;
+		p->rcv_nxt++;
+	}
+}
+
 static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 {
 	struct tcp_hdr hdr;
@@ -547,6 +579,16 @@ static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 		p->drop_fin--;
 		p->fins_dropped++;
 		return;
+	}
+
+	if (plen && p->drop_data_count > 0) {
+		if (p->drop_data_skip > 0) {
+			p->drop_data_skip--;
+		} else {
+			p->drop_data_count--;
+			p->dropped++;
+			return;
+		}
 	}
 
 	if (flags & TCP_RST) {
@@ -630,9 +672,13 @@ static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 	if (plen) {
 		uint32_t end = seq + plen;
 
-		if (TCP_SEQ_GT(end, p->adv_edge))
+		if (p->exact_edge && plen == 1 && seq == p->rcv_nxt)
+			p->byte_probes++; /* allowed at a closed window (RFC 9293 3.8.6.1) */
+		else if (TCP_SEQ_GT(end, p->adv_edge))
 			p->beyond_window++;
-		if (TCP_SEQ_LEQ(seq, p->rcv_nxt) && TCP_SEQ_GT(end, p->rcv_nxt)) {
+		if (p->exact_edge) {
+			peer_keep(p, seq, TCP_SEQ_GT(end, p->adv_edge) ? p->adv_edge : end, data);
+		} else if (TCP_SEQ_LEQ(seq, p->rcv_nxt) && TCP_SEQ_GT(end, p->rcv_nxt)) {
 			unsigned skip = p->rcv_nxt - seq;
 
 			if (!p->rx_discard) {
@@ -656,6 +702,7 @@ static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 		need_ack = 1;
 	}
 
+	p->ack_due |= need_ack;
 	if (need_ack && p->auto_ack) {
 		p->probes_answered += probe;
 		sim_peer_ack(p);
@@ -743,6 +790,10 @@ int eth_process_recv(void)
 
 		memcpy(&hdr, f->seg, sizeof(hdr));
 		p = route(ntohs(hdr.dest), ntohs(hdr.src), TCPH_FLAGS(&hdr));
+		if (p && p->exact_edge && p->frames-- <= 0) {
+			to_peer.f[to_peer.n++] = f;
+			continue;
+		}
 		if (p)
 			peer_input(p, f);
 		free(f);

@@ -20,7 +20,7 @@
 #define SIM_MSS 1460
 #define SIM_SND_BUF 8192           /* the socket send ring and lwIP snd_buf */
 #define SIM_RCV_WND (4 * SIM_MSS)  /* IX's receive window (TCP_WND) */
-#define SIM_RX_MAX (1u << 20)
+#define SIM_RX_MAX (2u << 20)
 
 enum sim_peer_listen {
     SIM_PEER_CLOSED = 0, /* the peer opens the connection */
@@ -40,6 +40,12 @@ struct sim_peer {
     uint32_t wnd;        /* window the peer advertises, in bytes */
     int stalled;         /* its application stopped reading: the window's
                             right edge stays put, as on Linux */
+    int exact_edge;      /* offers up to adv_edge, which the test moves, rounded
+                            down; takes nothing beyond it and keeps what arrives
+                            out of order, as ntcp does */
+    int frames;          /* exact_edge: segments it takes in before the test
+                            looks again; the others wait */
+    int ack_due;         /* something arrived that needs an ACK (auto_ack off) */
     int wscale;          /* window scale shift its SYN offers (0: no option) */
     int scaled;          /* both SYNs offered window scaling */
     int ix_wscale;       /* the shift IX's SYN offered */
@@ -54,6 +60,8 @@ struct sim_peer {
     uint32_t ts_delivered; /* TSval of the peer's latest segment IX got */
     int auto_ack;        /* ACK every IX segment with data or FIN, and probes */
     int drop_fin;        /* lose this many of IX's FIN segments */
+    unsigned drop_data_skip;  /* let this many data segments pass before dropping */
+    unsigned drop_data_count; /* drop this many subsequent data segments */
     int blackhole;       /* lose every IX segment */
 
     unsigned char *tx; /* queued data, sent as IX's window allows */
@@ -63,6 +71,10 @@ struct sim_peer {
     unsigned char *rx; /* in-order bytes received from IX */
     size_t rx_len;
     int rx_discard;    /* count rx_len without copying into rx[] */
+    unsigned char *rx_have; /* exact_edge: which bytes of rx[] have arrived,
+                               2 for the last one of a segment */
+    unsigned rx_segs;       /* exact_edge: segments that brought new bytes */
+    unsigned rx_wrong;      /* exact_edge: bytes sent again with another value */
 
     int established, wnd_known, got_fin, got_rst, refused;
     uint32_t fin_seq;
@@ -72,6 +84,7 @@ struct sim_peer {
     unsigned data_segs, fin_segs, fin_data_segs, fin_early_segs;
     unsigned max_data_seg; /* bytes of IX's largest data segment */
     unsigned fins_dropped, beyond_window;
+    unsigned byte_probes; /* exact_edge: segments of one byte at rcv_nxt */
     unsigned dropped; /* SYN, FIN or data segments the blackhole lost */
     unsigned wnd_updates; /* pure ACKs from IX that opened its window */
     unsigned wnd_shrinks; /* ACKs from IX that moved its right edge backward */

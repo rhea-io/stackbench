@@ -214,6 +214,114 @@ static int test_stale_and_shrink_updates(int lfd)
     return failed;
 }
 
+/* Case 3: the peer leaves 1,024 bytes of its window, then opens it, and that one
+ * ACK is lost. The server has its answer only 5 s later, when no timer of the
+ * connection runs any more: it has to ask for the window. The answer to its first
+ * question is lost, too; the second comes 3 s later, and none once the window is open. */
+static int test_opening_lost_late_answer(int lfd)
+{
+    struct sim_peer peer;
+    unsigned char tx[16384];
+    int fd = accept_peer(lfd, &peer, 41004, 10);
+    int i, waited, first = 0, failed = 0;
+    char c[2];
+
+    for (i = 0; i < (int) sizeof(tx); i++)
+        tx[i] = (unsigned char) ((i * 41 + 3) & 0xff);
+    sim_peer_send(&peer, "a", 1);
+    for (i = 0; i < 4; i++)
+        ix_loop();
+    peer.wnd = 1024;
+    sim_peer_send(&peer, "b", 1);
+    for (i = 0; i < 4; i++)
+        ix_loop();
+    ix_read(fd, c, 2);
+    peer.wnd = 65536; /* lost: IX hears of it only when the peer answers */
+    for (i = 0; i < 5000; i++)
+        ix_loop();
+
+    if (sim_pcb_snd_wnd(&peer) != 1024 || ix_write(fd, tx, sizeof(tx)) != (ssize_t) sizeof(tx)) {
+        fprintf(stderr, "FAIL [opening_lost_late_answer]: setup, snd_wnd=%ld\n", sim_pcb_snd_wnd(&peer));
+        exit(1);
+    }
+    peer.auto_ack = 0;
+    for (waited = 0; waited < 60000 && peer.rx_len < sizeof(tx); waited++) {
+        ix_loop();
+        if (waited == 2000) {
+            first = peer.rx_len;
+            peer.auto_ack = 1;
+        }
+    }
+    printf("case late_answer       : delivered=%zu/%zu after %d ms\n", peer.rx_len, sizeof(tx), waited);
+    if (peer.rx_len != sizeof(tx) || memcmp(peer.rx, tx, sizeof(tx)) != 0 || first != 1 || waited > 5000 ||
+        sim_pcb_persist(&peer)) {
+        fprintf(stderr, "FAIL [opening_lost_late_answer]: %zu of %zu bytes after %d ms (snd_wnd=%ld, %d by the first question)\n",
+                peer.rx_len, sizeof(tx), waited, sim_pcb_snd_wnd(&peer), first);
+        failed = 1;
+    }
+
+    ix_close(fd);
+    for (i = 0; i < 8; i++)
+        ix_loop();
+    sim_peer_fini(&peer);
+    return failed;
+}
+
+/* Case 4: two segments fill 1,960 of 2,048 bytes. The ACK of the first offers 0,
+ * as less than 1,024 bytes are left, and the one ACK is lost that covers the
+ * second and opens the window. IX sends nothing again at a window of 0. */
+static int test_opening_lost_with_data_in_flight(int lfd)
+{
+    enum { FIRST = SIM_MSS + 500 };
+    struct sim_peer peer;
+    unsigned char tx[16384];
+    int fd = accept_peer(lfd, &peer, 41005, 10);
+    int i, waited, failed = 0;
+    uint32_t base;
+
+    for (i = 0; i < (int) sizeof(tx); i++)
+        tx[i] = (unsigned char) ((i * 43 + 7) & 0xff);
+    peer.exact_edge = 1;
+    peer.frames = 1 << 30;
+    peer.auto_ack = 0;
+    base = peer.rcv_nxt;
+    peer.adv_edge = base + 2048;
+    sim_peer_send(&peer, "a", 1);
+    for (i = 0; i < 4; i++)
+        ix_loop();
+    if (ix_write(fd, tx, FIRST) != FIRST)
+        exit(1);
+    ix_loop();
+    if (ix_write(fd, tx + FIRST, sizeof(tx) - FIRST) != (ssize_t) sizeof(tx) - FIRST)
+        exit(1);
+    for (i = 0; i < 4; i++)
+        ix_loop();
+    sim_peer_ack_at(&peer, base + SIM_MSS);
+    ix_loop();
+    if (peer.rx_len != FIRST || sim_pcb_snd_wnd(&peer) != 0 || sim_pcb_unacked_bytes(&peer) != 500) {
+        fprintf(stderr, "FAIL [opening_lost_in_flight]: setup, rx=%zu snd_wnd=%ld unacked=%ld\n", peer.rx_len,
+                sim_pcb_snd_wnd(&peer), sim_pcb_unacked_bytes(&peer));
+        exit(1);
+    }
+    peer.adv_edge = peer.rcv_nxt + 65536; /* lost: IX hears of it only when the peer answers */
+    peer.auto_ack = 1;
+    for (waited = 0; waited < 60000 && peer.rx_len < sizeof(tx); waited++)
+        ix_loop();
+    printf("case lost_in_flight    : delivered=%zu/%zu after %d ms\n", peer.rx_len, sizeof(tx), waited);
+    if (peer.rx_len != sizeof(tx) || memcmp(peer.rx, tx, sizeof(tx)) != 0 || peer.rx_wrong || peer.beyond_window ||
+        waited > 2000 || sim_pcb_persist(&peer)) {
+        fprintf(stderr, "FAIL [opening_lost_in_flight]: %zu of %zu bytes after %d ms (snd_wnd=%ld)\n",
+                peer.rx_len, sizeof(tx), waited, sim_pcb_snd_wnd(&peer));
+        failed = 1;
+    }
+
+    ix_close(fd);
+    for (i = 0; i < 8; i++)
+        ix_loop();
+    sim_peer_fini(&peer);
+    return failed;
+}
+
 int main(void)
 {
     int lfd, fails = 0;
@@ -224,14 +332,16 @@ int main(void)
     lfd = make_listener(8080);
     fails += test_sub_mss_update_ws10(lfd);
     fails += test_stale_and_shrink_updates(lfd);
+    fails += test_opening_lost_late_answer(lfd);
+    fails += test_opening_lost_with_data_in_flight(lfd);
 
     ix_close(lfd);
     ix_loop();
 
     if (fails) {
-        fprintf(stderr, "FAIL: window_update (%d of 2 cases failed)\n", fails);
+        fprintf(stderr, "FAIL: window_update (%d of 4 cases failed)\n", fails);
         return 1;
     }
-    printf("PASS: window_update (all 2 cases)\n");
+    printf("PASS: window_update (all 4 cases)\n");
     return 0;
 }
