@@ -49,6 +49,13 @@ def h2o_conf(address, port, docs, threads, user=None, cores=(), connections=None
     return "\n".join(lines) + "\n"
 
 
+# The runner's file by path and size. Its client compares every byte of it, and makes them from the path and seed 0
+# (Xylem's http payload): another path or size needs its own bytes from there.
+RUNNER = {("/small", 64): bytes.fromhex(
+    "d7a3485cbd8ddcc5174ce7b3e7e6a6bfacbb71e4d0d08ea7b84837e2205fcbeb"
+    "e1e8cc4fedcfb53de4d4a601d8cb15438d34af1c8fd81166d122dcba2a94027e")}
+
+
 def argv(variant, directory, address, port, docs, threads, native_args=(), **settings):
     """h2o of the variant <variant> (its store path), its configuration (h2o_conf(), <settings> its optional
     arguments) written to <directory>/h2o.conf, as root if this process is (h2o refuses to run as root without a
@@ -66,7 +73,7 @@ def write_documents(directory, *, path, body_bytes):
     docs = Path(directory) / documents.DOCS
     docs.mkdir(exist_ok=True)
     filename = path.removeprefix("/")
-    small = documents.content(f"b{body_bytes}.bin", body_bytes)
+    small = RUNNER[path, body_bytes]
     for _, name, body in [*documents.documents(), (None, filename, small)]:
         (docs / name).write_bytes(body)
     manifest = documents.manifest() + [dict(path=path, file=filename, size=len(small),
