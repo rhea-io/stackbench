@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
+ * Modified for StackBench.
  * Copyright(c) 2023 Cisco Systems, Inc.
  */
 
@@ -336,6 +337,9 @@ app_worker_flush_events_inline (app_worker_t *app_wrk,
 	}
       clib_fifo_advance_head (app_wrk->wrk_evts[thread_index], 1);
     }
+
+  /* The node returns 0. */
+  vlib_useful_cpu_handled (vlib_get_main (), i);
 
   if (!is_builtin)
     {

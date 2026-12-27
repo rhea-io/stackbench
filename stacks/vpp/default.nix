@@ -1,5 +1,7 @@
 { pkgs, libs }:
 let
+  usefulCpu = pkgs.lib.fileset.toSource { root = ../../deps/useful-cpu; fileset = ../../deps/useful-cpu/useful_cpu.h; };
+
   makeVPP =
     { build_type ? "RelWithDebInfo"
     , compiler ? "gcc"
@@ -65,6 +67,8 @@ let
           "-DVPP_ENABLE_SANITIZE_ADDR=${if sanitizer == "address" then "ON" else "OFF"}"
         ] ++ pkgs.lib.optional profiling
           "-DCMAKE_C_FLAGS=-fno-omit-frame-pointer -fno-optimize-sibling-calls";
+        # The workers' useful time, printed to stderr at the end (vlib/main.c).
+        env.NIX_CFLAGS_COMPILE = "-DSTACKBENCH_USEFUL_CPU -I${usefulCpu}";
         # Debug info of the debug-info types stays in the libraries.
         dontStrip = profiling || libs.buildType.debug build_type;
         enableParallelBuilding = true;
