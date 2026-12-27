@@ -6,43 +6,21 @@
 //======================================================================================================================
 
 use anyhow::Result;
-use clap::{
-    Arg,
-    ArgMatches,
-    Command,
-};
-use std::{
-    net::SocketAddrV4,
-    str::FromStr,
-};
+use clap::{Arg, ArgMatches, Command};
+use std::net::SocketAddr;
 
-//======================================================================================================================
-// Program Arguments
-//======================================================================================================================
-
-/// Program Arguments
 #[derive(Debug)]
 pub struct ProgramArguments {
-    /// Run mode.
     run_mode: String,
-    /// Socket IPv4 address.
-    addr: SocketAddrV4,
-    /// Number of clients
-    nclients: Option<usize>,
-    /// Peer type.
+    socket_addr: SocketAddr,
+    num_clients: Option<usize>,
     peer_type: Option<String>,
-    /// Who closes sockets?
     who_closes: Option<String>,
-    /// Should async close?
-    should_async_close: bool,
 }
 
 impl ProgramArguments {
-    /// Parses the program arguments from the command line interface.
-    pub fn new(app_name: &'static str, app_author: &'static str, app_about: &'static str) -> Result<Self> {
-        let matches: ArgMatches = Command::new(app_name)
-            .author(app_author)
-            .about(app_about)
+    pub fn new() -> Result<Self> {
+        let matches: ArgMatches = Command::new("tcp-close")
             .arg(
                 Arg::new("addr")
                     .long("address")
@@ -68,14 +46,6 @@ impl ProgramArguments {
                     .help("Sets who_closes the sockets"),
             )
             .arg(
-                Arg::new("should_async_close")
-                    .long("should_async_close")
-                    .value_parser(clap::value_parser!(bool))
-                    .required(false)
-                    .value_name("true|false")
-                    .help("Sets should_async_close"),
-            )
-            .arg(
                 Arg::new("nclients")
                     .long("nclients")
                     .value_parser(clap::value_parser!(usize))
@@ -93,36 +63,31 @@ impl ProgramArguments {
             )
             .get_matches();
 
-        // Run mode.
         let run_mode: String = matches
             .get_one::<String>("run-mode")
             .ok_or(anyhow::anyhow!("missing run mode"))?
             .to_string();
 
-        // Socket address.
-        let addr: SocketAddrV4 = {
+        let socket_addr: SocketAddr = {
             let addr: &String = matches.get_one::<String>("addr").expect("missing address");
-            SocketAddrV4::from_str(addr)?
+            addr.parse()?
         };
 
         let mut args: ProgramArguments = Self {
             run_mode,
-            addr,
-            nclients: None,
+            socket_addr,
+            num_clients: None,
             peer_type: None,
             who_closes: None,
-            should_async_close: false,
         };
 
-        // Number of clients.
-        if let Some(nclients) = matches.get_one::<usize>("nclients") {
-            if *nclients == 0 {
+        if let Some(num_clients) = matches.get_one::<usize>("nclients") {
+            if *num_clients == 0 {
                 anyhow::bail!("invalid nclients");
             }
-            args.nclients = Some(*nclients);
+            args.num_clients = Some(*num_clients);
         }
 
-        // Peer type.
         if let Some(peer_type) = matches.get_one::<String>("peer") {
             if peer_type != "server" && peer_type != "client" {
                 anyhow::bail!("invalid peer type");
@@ -130,7 +95,6 @@ impl ProgramArguments {
             args.peer_type = Some(peer_type.to_string());
         }
 
-        // Who closes the sockets.
         if let Some(who_closes) = matches.get_one::<String>("whocloses") {
             if who_closes != "server" && who_closes != "client" {
                 anyhow::bail!("invalid whocloses type");
@@ -138,43 +102,25 @@ impl ProgramArguments {
             args.who_closes = Some(who_closes.to_string());
         }
 
-        // Should close sockets using async_close()/close()?
-        if let Some(should_async_close) = matches.get_one::<bool>("should_async_close") {
-            match Some(should_async_close) {
-                Some(_) => args.should_async_close = *should_async_close,
-                None => anyhow::bail!("invalid should_async_close type"),
-            }
-        }
-
         Ok(args)
     }
 
-    /// Returns the `addr` command line argument.
-    pub fn addr(&self) -> SocketAddrV4 {
-        self.addr
+    pub fn socket_addr(&self) -> SocketAddr {
+        self.socket_addr
     }
 
-    /// Returns the `nclients` command line argument.
-    pub fn nclients(&self) -> Option<usize> {
-        self.nclients
+    pub fn num_clients(&self) -> Option<usize> {
+        self.num_clients
     }
 
-    /// Returns the `peer_type` command line argument.
     pub fn peer_type(&self) -> Option<String> {
         self.peer_type.clone()
     }
 
-    /// Returns the `peer_type` command line argument.
     pub fn who_closes(&self) -> Option<String> {
         self.who_closes.clone()
     }
 
-    /// Returns the `should_async_close` command line argument.
-    pub fn should_async_close(&self) -> bool {
-        self.should_async_close
-    }
-
-    /// Returns the `run_mode` command line argument.
     pub fn run_mode(&self) -> String {
         self.run_mode.clone()
     }

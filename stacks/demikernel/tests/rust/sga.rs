@@ -1,20 +1,16 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//==============================================================================
+//======================================================================================================================
 // Imports
-//==============================================================================
+//======================================================================================================================
 
 use ::anyhow::Result;
-use ::demikernel::{
-    runtime::types::demi_sgarray_t,
-    LibOS,
-    LibOSName,
-};
+use ::demikernel::{runtime::types::demi_sgarray_t, LibOS, LibOSName};
 
-//==============================================================================
+//======================================================================================================================
 // Constants
-//==============================================================================
+//======================================================================================================================
 
 /// Size for small scatter-gather arrays.
 const SGA_SIZE_SMALL: usize = 64;
@@ -22,9 +18,9 @@ const SGA_SIZE_SMALL: usize = 64;
 /// Size for big scatter-gather arrays.
 const SGA_SIZE_BIG: usize = 1280;
 
-//==============================================================================
+//======================================================================================================================
 // test_unit_sga_alloc_free_single()
-//==============================================================================
+//======================================================================================================================
 
 /// Tests for a single scatter-gather array allocation and deallocation.
 fn do_test_unit_sga_alloc_free_single(size: usize) -> Result<()> {
@@ -32,7 +28,7 @@ fn do_test_unit_sga_alloc_free_single(size: usize) -> Result<()> {
         Ok(libos_name) => libos_name.into(),
         Err(e) => anyhow::bail!("{:?}", e),
     };
-    let libos: LibOS = match LibOS::new(libos_name) {
+    let mut libos: LibOS = match LibOS::new(libos_name, None) {
         Ok(libos) => libos,
         Err(e) => anyhow::bail!("failed to initialize libos: {:?}", e),
     };
@@ -59,9 +55,9 @@ fn test_unit_sga_alloc_free_single_big() -> Result<()> {
     do_test_unit_sga_alloc_free_single(SGA_SIZE_BIG)
 }
 
-//==============================================================================
+//======================================================================================================================
 // test_unit_sga_alloc_free_loop_tight()
-//==============================================================================
+//======================================================================================================================
 
 /// Tests looped allocation and deallocation of scatter-gather arrays.
 fn do_test_unit_sga_alloc_free_loop_tight(size: usize) -> Result<()> {
@@ -69,7 +65,7 @@ fn do_test_unit_sga_alloc_free_loop_tight(size: usize) -> Result<()> {
         Ok(libos_name) => libos_name.into(),
         Err(e) => anyhow::bail!("{:?}", e),
     };
-    let libos: LibOS = match LibOS::new(libos_name) {
+    let mut libos: LibOS = match LibOS::new(libos_name, None) {
         Ok(libos) => libos,
         Err(e) => anyhow::bail!("failed to initialize libos: {:?}", e),
     };
@@ -109,9 +105,9 @@ fn test_unit_sga_alloc_free_loop_tight_big() -> Result<()> {
     do_test_unit_sga_alloc_free_loop_tight(SGA_SIZE_BIG)
 }
 
-//==============================================================================
+//======================================================================================================================
 // test_unit_sga_alloc_free_loop_decoupled()
-//==============================================================================
+//======================================================================================================================
 
 /// Tests decoupled looped allocation and deallocation of scatter-gather arrays.
 fn do_test_unit_sga_alloc_free_loop_decoupled(size: usize) -> Result<()> {
@@ -120,7 +116,7 @@ fn do_test_unit_sga_alloc_free_loop_decoupled(size: usize) -> Result<()> {
         Ok(libos_name) => libos_name.into(),
         Err(e) => anyhow::bail!("{:?}", e),
     };
-    let libos: LibOS = match LibOS::new(libos_name) {
+    let mut libos: LibOS = match LibOS::new(libos_name, None) {
         Ok(libos) => libos,
         Err(e) => anyhow::bail!("failed to initialize libos: {:?}", e),
     };

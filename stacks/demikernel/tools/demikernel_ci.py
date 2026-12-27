@@ -1,444 +1,162 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
+import copy
 import sys
 import argparse
-import subprocess
-import time
 from os import mkdir
 from shutil import move, rmtree
 from os.path import isdir
-from typing import List
-
-# ======================================================================================================================
-# Utilities
-# ======================================================================================================================
-
-
-def timing(f):
-    def wrap(*args, **kwargs):
-        time1 = time.time()
-        ret = f(*args, **kwargs)
-        time2 = time.time()
-        duration: float = (time2-time1)*1000.0
-        return (ret, duration)
-    return wrap
+import yaml
+from ci.job.utils import set_commit_hash, set_libos
+from ci.job.factory import JobFactory
+import ci.git as git
 
 
-def wait_jobs(log_directory: str, jobs: dict):
-    @timing
-    def wait_jobs2(log_directory: str, jobs: dict) -> List:
-        status: list[int] = []
-
-        for job_name, j in jobs.items():
-            stdout, stderr = j.communicate()
-            status.append((j.pid, j.returncode))
-            with open(log_directory + "/" + job_name + ".stdout.txt", "w") as file:
-                file.write("{}".format(stdout))
-            with open(log_directory + "/" + job_name + ".stderr.txt", "w") as file:
-                file.write("{}".format(stderr))
-
-        # Cleanup list of jobs.
-        jobs.clear()
-
-        return status
-    return wait_jobs2(log_directory, jobs)
-
-
-def wait_and_report(name: str, log_directory: str, jobs: dict, all_pass=True):
-    ret = wait_jobs(log_directory, jobs)
-    passed: bool = False
-    status: List = ret[0]
-    duration: float = ret[1]
-    if len(status) > 1:
-        if all_pass:
-            passed: bool = True if status[0][1] == 0 and status[1][1] == 0 else False
-        else:
-            passed: bool = True if status[0][1] == 0 or status[1][1] == 0 else False
-    else:
-        passed: bool = True if status[0][1] == 0 else False
-    print("[{}] in {:9.2f} ms {}".format("PASSED" if passed else "FAILED", duration, name))
-
-    return passed
-
-# ======================================================================================================================
-# Remote Commands
-# ======================================================================================================================
-
-
-# Executes a checkout command in a remote host.
-def remote_checkout(host: str, repository: str, branch: str):
-    cmd = "cd {} && git pull origin && git checkout {}".format(repository, branch)
-    ssh_cmd = "ssh {} \"bash -l -c \'{}\'\"".format(host, cmd)
-    return subprocess.Popen(ssh_cmd, shell=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-
-# Executes a compile command in a remote host.
-def remote_compile(host: str, repository: str, target: str, is_debug: bool):
-    debug_flag: str = "DEBUG=yes" if is_debug else "DEBUG=no"
-    cmd = "cd {} && make PROFILER=yes {} {}".format(repository, debug_flag, target)
-    ssh_cmd = "ssh {} \"bash -l -c \'{}\'\"".format(host, cmd)
-    return subprocess.Popen(ssh_cmd, shell=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-
-# Executes a test in a remote host.
-def remote_run(host: str, repository: str, is_debug: bool, target: str, is_sudo: bool, config_path: str):
-    debug_flag: str = "DEBUG=yes" if is_debug else "DEBUG=no"
-    sudo_cmd: str = "sudo -E" if is_sudo else ""
-    cmd = "cd {} && {} make CONFIG_PATH={} {} {}".format(repository, sudo_cmd, config_path, debug_flag, target)
-    ssh_cmd = "ssh {} \"bash -l -c \'{}\'\"".format(host, cmd)
-    return subprocess.Popen(ssh_cmd, shell=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-
-# Executes a cleanup command in a remote host.
-def remote_cleanup(host: str, workspace: str, is_sudo: bool, default_branch: str = "dev"):
-    sudo_cmd: str = "sudo -E" if is_sudo else ""
-    cmd = "cd {} && {} make clean && git checkout {} && git clean -fdx".format(workspace, sudo_cmd, default_branch)
-    ssh_cmd = "ssh {} \"bash -l -c \'{}\'\"".format(host, cmd)
-    return subprocess.Popen(ssh_cmd, shell=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-
-# ======================================================================================================================
-# Generic Jobs
-# ======================================================================================================================
-
-
-def job_checkout(repository: str, branch: str, server: str, client: str, enable_nfs: bool,
-                 log_directory: str) -> bool:
-    # Jobs is a map of job names (server name, repository and compile mode)
-    jobs: dict[str, subprocess.Popen[str]] = {}
-    test_name = "checkout"
-    jobs[test_name + "-server-" + server] = remote_checkout(server, repository, branch)
-    if not enable_nfs:
-        jobs[test_name + "-client-" + client] = remote_checkout(client, repository, branch)
-    return wait_and_report(test_name, log_directory, jobs)
-
-
-def job_compile(
-        repository: str, libos: str, is_debug: bool, server: str, client: str, enable_nfs: bool,
-        log_directory: str) -> bool:
-    jobs: dict[str, subprocess.Popen[str]] = {}
-    test_name = "compile-{}".format("debug" if is_debug else "release")
-    jobs[test_name + "-server-" + server] = remote_compile(server, repository, "all LIBOS={}".format(libos), is_debug)
-    if not enable_nfs:
-        jobs[test_name + "-client-" + client] = remote_compile(client,
-                                                               repository, "all LIBOS={}".format(libos), is_debug)
-    return wait_and_report(test_name, log_directory, jobs)
-
-
-def job_test_system_rust(
-        test_alias: str, test_name: str, repo: str, libos: str, is_debug: bool, server: str, client: str,
-        server_args: str, client_args: str, is_sudo: bool, all_pass: bool, delay: float, config_path: str,
-        log_directory: str) -> bool:
-    server_cmd: str = "test-system-rust LIBOS={} TEST={} ARGS=\\\"{}\\\"".format(libos, test_name, server_args)
-    client_cmd: str = "test-system-rust LIBOS={} TEST={} ARGS=\\\"{}\\\"".format(libos, test_name, client_args)
-    jobs: dict[str, subprocess.Popen[str]] = {}
-    jobs[test_alias + "-server-" + server] = remote_run(server, repo, is_debug, server_cmd, is_sudo, config_path)
-    time.sleep(delay)
-    jobs[test_alias + "-client-" + client] = remote_run(client, repo, is_debug, client_cmd, is_sudo, config_path)
-    return wait_and_report(test_alias, log_directory, jobs, all_pass)
-
-
-def job_test_unit_rust(repo: str, libos: str, is_debug: bool, server: str, client: str,
-                       is_sudo: bool, config_path: str, log_directory: str) -> bool:
-    server_cmd: str = "test-unit-rust LIBOS={}".format(libos)
-    client_cmd: str = "test-unit-rust LIBOS={}".format(libos)
-    test_name = "unit-test"
-    jobs: dict[str, subprocess.Popen[str]] = {}
-    jobs[test_name + "-server-" + server] = remote_run(server, repo, is_debug, server_cmd, is_sudo, config_path)
-    jobs[test_name + "-client-" + client] = remote_run(client, repo, is_debug, client_cmd, is_sudo, config_path)
-    return wait_and_report(test_name, log_directory, jobs, True)
-
-
-def job_test_integration_tcp_rust(
-        repo: str, libos: str, is_debug: bool, server: str, client: str, server_addr: str, client_addr: str,
-        is_sudo: bool, config_path: str, log_directory: str) -> bool:
-    server_args: str = "--local-address {}:12345 --remote-address {}:23456".format(server_addr, client_addr)
-    client_args: str = "--local-address {}:23456 --remote-address {}:12345".format(client_addr, server_addr)
-    server_cmd: str = "test-integration-rust TEST_INTEGRATION=tcp-test LIBOS={} ARGS=\\\"{}\\\"".format(
-        libos, server_args)
-    client_cmd: str = "test-integration-rust TEST_INTEGRATION=tcp-test LIBOS={} ARGS=\\\"{}\\\"".format(
-        libos, client_args)
-    test_name = "integration-test"
-    jobs: dict[str, subprocess.Popen[str]] = {}
-    jobs[test_name + "-server-" + server] = remote_run(server, repo, is_debug, server_cmd, is_sudo, config_path)
-    jobs[test_name + "-client-" + client] = remote_run(client, repo, is_debug, client_cmd, is_sudo, config_path)
-    return wait_and_report(test_name, log_directory, jobs, True)
-
-
-def job_cleanup(repository: str, server: str, client: str, is_sudo: bool, enable_nfs: bool, log_directory: str) -> bool:
-    test_name = "cleanup"
-    jobs: dict[str, subprocess.Popen[str]] = {}
-    jobs[test_name + "-server-" + server] = remote_cleanup(server, repository, is_sudo)
-    if not enable_nfs:
-        jobs[test_name + "-client-" + client + "-"] = remote_cleanup(client, repository, is_sudo)
-    return wait_and_report(test_name, log_directory, jobs)
-
-
-# ======================================================================================================================
-# System Test Jobs
-# ======================================================================================================================
-
-def test_udp_ping_pong(
-        server: str, client: str, libos: str, is_debug: bool, is_sudo: bool, repository: str,
-        server_addr: str, client_addr: str, delay: float, config_path: str, log_directory: str) -> bool:
-    test_alias: str = "udp-ping-pong"
-    test_name: str = "udp-ping-pong"
-    server_args: str = "--server {}:12345 {}:23456".format(server_addr, client_addr)
-    client_args: str = "--client {}:23456 {}:12345".format(client_addr, server_addr)
-    return job_test_system_rust(
-        test_alias, test_name, repository, libos, is_debug, server, client, server_args, client_args, is_sudo, False,
-        delay, config_path, log_directory)
-
-
-def test_udp_push_pop(
-        server: str, client: str, libos: str, is_debug: bool, is_sudo: bool, repository: str,
-        server_addr: str, client_addr: str, delay: float, config_path: str, log_directory: str) -> bool:
-    test_alias: str = "udp-push-pop"
-    test_name: str = "udp-push-pop"
-    server_args: str = "--server {}:12345 {}:23456".format(server_addr, client_addr)
-    client_args: str = "--client {}:23456 {}:12345".format(client_addr, server_addr)
-    return job_test_system_rust(
-        test_alias, test_name, repository, libos, is_debug, server, client, server_args, client_args, is_sudo, True,
-        delay, config_path, log_directory)
-
-
-def test_tcp_ping_pong(
-        server: str, client: str, libos: str, is_debug: bool, is_sudo: bool, repository: str,
-        server_addr: str, delay: float, config_path: str, log_directory: str) -> bool:
-    test_alias: str = "tcp-ping-pong"
-    test_name: str = "tcp-ping-pong"
-    server_args: str = "--server {}:12345".format(server_addr)
-    client_args: str = "--client {}:12345".format(server_addr)
-    return job_test_system_rust(
-        test_alias, test_name, repository, libos, is_debug, server, client, server_args, client_args, is_sudo, True,
-        delay, config_path, log_directory)
-
-
-def test_tcp_push_pop(
-        server: str, client: str, libos: str, is_debug: bool, is_sudo: bool, repository: str,
-        server_addr: str, delay: float, config_path: str, log_directory: str) -> bool:
-    test_alias: str = "tcp-push-pop"
-    test_name: str = "tcp-push-pop"
-    server_args: str = "--server {}:12345".format(server_addr)
-    client_args: str = "--client {}:12345".format(server_addr)
-    return job_test_system_rust(
-        test_alias, test_name, repository, libos, is_debug, server, client, server_args, client_args, is_sudo, True,
-        delay, config_path, log_directory)
-
-
-def test_tcp_close(
-        server: str, client: str, libos: str, is_debug: bool, is_sudo: bool, repository: str, server_addr: str,
-        client_addr: str, delay: float, config_path: str, log_directory: str, nclients: int, run_mode: str,
-        who_closes: str) -> bool:
-    test_alias: str = "tcp-close-{}-{}-closes-sockets".format(run_mode, who_closes)
-    test_name: str = "tcp-close"
-    server_args: str = "--peer server --address {}:12345 --nclients {} --run-mode {} --whocloses {}".format(
-        server_addr, nclients, run_mode, who_closes)
-    client_args: str = "--peer client --address {}:12345 --nclients {} --run-mode {} --whocloses {}".format(
-        client_addr, nclients, run_mode, who_closes)
-    return job_test_system_rust(
-        test_alias, test_name, repository, libos, is_debug, server, client, server_args, client_args, is_sudo, True,
-        delay, config_path, log_directory)
-
-
-def test_tcp_echo(server: str, client: str, libos: str, is_debug: bool, is_sudo: bool, repository: str,
-                  server_addr: str, client_addr: str, delay: float, config_path: str, log_directory: str,
-                  nclients: int, nrequests: int, bufsize: int, run_mode: str) -> bool:
-    test_alias: str = "tcp-echo-{}-{}".format(run_mode, bufsize)
-    test_name: str = "tcp-echo"
-    server_args: str = "--peer server --address {}:12345".format(server_addr)
-    client_args: str = "--peer client --address {}:12345 --nclients {} --nrequests {} --bufsize {} --run-mode {}".format(
-        client_addr, nclients, nrequests, bufsize, run_mode)
-    return job_test_system_rust(
-        test_alias, test_name, repository, libos, is_debug, server, client, server_args, client_args, is_sudo, True,
-        delay, config_path, log_directory)
-
-
-def test_tcp_wait(
-        server: str, client: str, libos: str, is_debug: bool, is_sudo: bool, repository: str, server_addr: str,
-        client_addr: str, delay: float, config_path: str, log_directory: str, nclients: int,
-        scenario: str) -> bool:
-    test_alias: str = "tcp-wait-scenario-{}".format(scenario)
-    test_name: str = "tcp-wait"
-    server_args: str = "--peer server --address {}:12345 --nclients {} --scenario {}".format(
-        server_addr, nclients, scenario)
-    client_args: str = "--peer client --address {}:12345 --nclients {} --scenario {}".format(
-        client_addr, nclients, scenario)
-    return job_test_system_rust(
-        test_alias, test_name, repository, libos, is_debug, server, client, server_args, client_args, is_sudo, True,
-        delay, config_path, log_directory)
-
-
-def test_pipe_open(
-        server: str, client: str, is_debug: bool, repository: str, delay: float,
-        config_path: str, log_directory: str) -> bool:
-    test_alias: str = "pipe-open"
-    test_name: str = "pipe-open"
-    pipe_name: str = "demikernel-test-pipe-open"
-    niterations: int = 128
-    server_args: str = "--peer server --pipe-name {} --niterations {}".format(pipe_name, niterations)
-    client_args: str = "--peer client --pipe-name {} --niterations {}".format(pipe_name, niterations)
-    return job_test_system_rust(
-        test_alias, test_name, repository, "catmem", is_debug, server, client, server_args, client_args, False, True,
-        delay, config_path, log_directory)
-
-
-def test_pipe_ping_pong(
-        server: str, client: str, is_debug: bool, repository: str, delay: float,
-        config_path: str, log_directory: str) -> bool:
-    test_alias: str = "pipe-ping-pong"
-    test_name: str = "pipe-ping-pong"
-    pipe_name: str = "demikernel-test-pipe-ping-pong"
-    server_args: str = "--server demikernel-test-pipe-ping-pong".format(pipe_name)
-    client_args: str = "--client demikernel-test-pipe-ping-pong".format(pipe_name)
-    return job_test_system_rust(
-        test_alias, test_name, repository, "catmem", is_debug, server, client, server_args, client_args, False, True,
-        delay, config_path, log_directory)
-
-
-def test_pipe_push_pop(server: str, client: str, is_debug: bool, repository: str, delay: float,
-                       config_path: str, log_directory: str) -> bool:
-    test_alias: str = "pipe-push-pop"
-    test_name: str = "pipe-push-pop"
-    pipe_name: str = "demikernel-test-pipe-push-pop"
-    server_args: str = "--server demikernel-test-pipe-push-pop".format(pipe_name)
-    client_args: str = "--client demikernel-test-pipe-push-pop".format(pipe_name)
-    return job_test_system_rust(
-        test_alias, test_name, repository, "catmem", is_debug, server, client, server_args, client_args, False, True,
-        delay, config_path, log_directory)
-
-# =====================================================================================================================
-
-
-# Runs the CI pipeline.
-def run_pipeline(
-        repository: str, branch: str, libos: str, is_debug: bool, server: str, client: str,
-        test_unit: bool, test_system: str, server_addr: str, client_addr: str, delay: float, config_path: str,
-        output_dir: str, enable_nfs: bool) -> int:
-    is_sudo: bool = True if libos == "catnip" or libos == "catpowder" or libos == "catloop" else False
-    step: int = 0
-    status: dict[str, bool] = {}
-
-    # Create folder for test logs
-    log_directory: str = "{}/{}".format(output_dir, "{}-{}-{}".format(libos, branch,
-                                                                      "debug" if is_debug else "release").replace("/", "_"))
-
-    if isdir(log_directory):
-        # Keep the last run
-        old_dir: str = log_directory + ".old"
-        if isdir(old_dir):
-            rmtree(old_dir)
-        move(log_directory, old_dir)
-    mkdir(log_directory)
+def run_pipeline(platform, log_directory, repository, branch, libos, is_debug, server, client, test_unit,
+                 test_integration, test_system, server_addr, client_addr, delay, config_path, output_dir, enable_nfs,
+                 install_prefix):
+    is_sudo = True if libos == "catnip" or libos == "catpowder" else False
+    status = {}
+    config = {
+        "server": server,
+        "server_name": server,
+        "client": client,
+        "client_name": client,
+        "repository": repository,
+        "branch": branch,
+        "libos": libos,
+        "is_debug": is_debug,
+        "test_unit": test_unit,
+        "test_system": test_system,
+        "server_addr": server_addr,
+        "server_ip": server_addr,
+        "client_addr": client_addr,
+        "client_ip": client_addr,
+        "delay": delay,
+        "config_path": config_path,
+        "output_dir": output_dir,
+        "enable_nfs": enable_nfs,
+        "log_directory": log_directory,
+        "is_sudo": is_sudo,
+        "platform": platform,
+        "install_prefix": install_prefix,
+    }
+    factory = JobFactory(config)
 
     # STEP 1: Check out.
-    status["checkout"] = job_checkout(repository, branch, server, client, enable_nfs, log_directory)
+    status["checkout"] = factory.checkout().execute()
 
     # STEP 2: Compile debug.
     if status["checkout"]:
-        status["compile"] = job_compile(repository, libos, is_debug, server, client, enable_nfs, log_directory)
+        status["compile"] = True
+        status["compile"] &= factory.compile().execute()
+        if config["platform"] == "linux":
+            status["compile"] &= factory.install().execute()
 
     # STEP 3: Run unit tests.
     if test_unit:
         if status["checkout"] and status["compile"]:
-            status["unit_tests"] = job_test_unit_rust(repository, libos, is_debug, server, client,
-                                                      is_sudo, config_path, log_directory)
-            if libos == "catnap":
-                status["integration_tests"] = job_test_integration_tcp_rust(
-                    repository, libos, is_debug, server, client, server_addr, client_addr, is_sudo, config_path, log_directory)
+            status["unit_tests"] = True
+            status["unit_tests"] &= factory.unit_test(test_name="test-unit-rust").execute()
+            status["unit_tests"] &= factory.unit_test(test_name="test-unit-c").execute()
 
-    # STEP 4: Run system tests.
-    if test_system:
+    # STEP 4: Run integration tests.
+    if test_integration:
         if status["checkout"] and status["compile"]:
-            if libos != "catmem":
-                if libos != "catloop":
-                    if test_system == "all" or test_system == "udp_ping_pong":
-                        status["udp_ping_pong"] = test_udp_ping_pong(server, client, libos, is_debug, is_sudo,
-                                                                     repository, server_addr, client_addr, delay,
-                                                                     config_path, log_directory)
-                    if test_system == "all" or test_system == "udp_push_pop":
-                        status["udp_push_pop"] = test_udp_push_pop(
-                            server, client, libos, is_debug, is_sudo, repository, server_addr, client_addr, delay,
-                            config_path, log_directory)
-                if test_system == "all" or test_system == "tcp_ping_pong":
-                    status["tcp_ping_pong"] = test_tcp_ping_pong(server, client, libos, is_debug, is_sudo,
-                                                                 repository, server_addr, delay, config_path,
-                                                                 log_directory)
-                if libos != "catpowder" and (test_system == "all" or test_system == "tcp_push_pop"):
-                    status["tcp_push_pop"] = test_tcp_push_pop(server, client, libos, is_debug, is_sudo,
-                                                               repository, server_addr, delay, config_path,
-                                                               log_directory)
-                # TCP Close (optional)
-                if test_system == "all" or test_system == "tcp_close":
-                    if libos != "catnip" and libos != "catpowder":
-                        status["tcp_close"] = test_tcp_close(server, client, libos, is_debug, is_sudo,
-                                                             repository, server_addr, server_addr, delay, config_path,
-                                                             log_directory, nclients=32, run_mode="sequential",
-                                                             who_closes="client")
-                        status["tcp_close"] = test_tcp_close(server, client, libos, is_debug, is_sudo,
-                                                             repository, server_addr, server_addr, delay, config_path,
-                                                             log_directory, nclients=32, run_mode="sequential",
-                                                             who_closes="server")
-                        status["tcp_close"] = test_tcp_close(server, client, libos, is_debug, is_sudo,
-                                                             repository, server_addr,  server_addr, delay, config_path,
-                                                             log_directory, nclients=32, run_mode="concurrent",
-                                                             who_closes="client")
-                        status["tcp_close"] = test_tcp_close(server, client, libos, is_debug, is_sudo,
-                                                             repository, server_addr,  server_addr, delay, config_path,
-                                                             log_directory, nclients=32, run_mode="concurrent",
-                                                             who_closes="server")
+            if libos in ["catnap", "catnip", "catpowder"]:
+                status["integration_tests"] = True
+                status["integration_tests"] &= factory.integration_test(test_name="tcp-tests").execute()
+                status["integration_tests"] &= factory.integration_test(test_name="udp-tests").execute()
 
-                # TCP Echo (optional)
-                if test_system == "all" or test_system == "tcp_echo":
-                    if libos != "catnip" and libos != "catpowder" and libos != "catloop" and libos != "catcollar":
-                        for run_mode in ["sequential", "concurrent"]:
-                            status["tcp_echo"] = test_tcp_echo(
-                                server, client, libos, is_debug, is_sudo, repository, server_addr, server_addr, delay,
-                                config_path, log_directory, nclients=32, nrequests="100", bufsize="64",
-                                run_mode=run_mode)
-                            status["tcp_echo"] = test_tcp_echo(
-                                server, client, libos, is_debug, is_sudo, repository, server_addr, server_addr, delay,
-                                config_path, log_directory, nclients=32, nrequests="100", bufsize="1024",
-                                run_mode=run_mode)
+    # STEP 5: Run system tests.
+    if test_system and config["platform"]:
+        if status["checkout"] and status["compile"]:
+            ci_map = read_yaml(platform, libos)
+            if __should_run(ci_map[libos], "tcp_echo", test_system):
+                status["tcp_echo"] = True
+                test_config = ci_map[libos]['tcp_echo']
+                names = [p for p in test_config]
+                scenarios = build_combinations(test_config, names, {})
+                for scenario in scenarios:
+                    # Skipt if scenario requires more threads then clients.
+                    if scenario['nthreads'] > scenario['nclients']:
+                        continue
 
-                # TCP Wait (optional)
-                if test_system == "all" or test_system == "tcp_wait":
                     if libos == "catnap":
-                        status["tcp_wait"] = test_tcp_wait(server, client, libos, is_debug, is_sudo,
-                                                           repository, server_addr, server_addr, delay, config_path,
-                                                           log_directory, nclients=32, scenario="push_async_close_wait")
-                        status["tcp_wait"] = test_tcp_wait(server, client, libos, is_debug, is_sudo,
-                                                           repository, server_addr, server_addr, delay, config_path,
-                                                           log_directory, nclients=32, scenario="pop_async_close_wait")
-            else:
-                if test_system == "all" or test_system == "pipe_open":
-                    status["pipe_open"] = test_pipe_open(server, server, is_debug, repository, delay,
-                                                         config_path, log_directory)
-                if test_system == "all" or test_system == "pipe_ping_pong":
-                    status["pipe_ping_pong"] = test_pipe_ping_pong(server, server, is_debug, repository, delay,
-                                                                   config_path, log_directory)
-                if test_system == "all" or test_system == "pipe_push_pop":
-                    status["pipe_push_pop"] = test_pipe_push_pop(client, client, is_debug, repository, delay,
-                                                                 config_path, log_directory)
+                        status["tcp_echo"] &= factory.system_test(
+                            test_name="tcp_echo", run_mode=scenario['run_mode'], nclients=scenario['nclients'], bufsize=scenario['bufsize'], nrequests=scenario['nrequests'], nthreads=scenario['nthreads']).execute()
+                    else:
+                        status["tcp_echo"] &= factory.system_test(
+                            test_name="tcp_echo", run_mode=scenario['run_mode'], nclients=scenario['nclients'],
+                            bufsize=scenario['bufsize'], nrequests=scenario['nrequests'], nthreads=1).execute()
+            if __should_run(ci_map[libos], "tcp_close", test_system):
+                status["tcp_close"] = True
+                test_config = ci_map[libos]['tcp_close']
+                names = [p for p in test_config]
+                scenarios = build_combinations(test_config, names, {})
+                for scenario in scenarios:
+                    status["tcp_close"] &= factory.system_test(
+                        test_name="tcp_close", run_mode=scenario['run_mode'], who_closes=scenario['who_closes'], nclients=scenario['nclients']).execute()
+            if __should_run(ci_map[libos], "tcp_wait", test_system):
+                status["tcp_wait"] = True
+                test_config = ci_map[libos]['tcp_wait']
+                names = [p for p in test_config]
+                scenarios = build_combinations(test_config, names, {})
+                for scenario in scenarios:
+                    status["tcp_wait"] &= factory.system_test(test_name="tcp_wait", scenario=scenario['scenario'],
+                                                              nclients=scenario['nclients']).execute()
+            if __should_run(ci_map[libos], "tcp_ping_pong", test_system):
+                status["tcp_ping_pong"] = factory.system_test(test_name="tcp_ping_pong").execute()
+            if __should_run(ci_map[libos], "tcp_push_pop", test_system):
+                status["tcp_push_pop"] = factory.system_test(test_name="tcp_push_pop").execute()
+            if __should_run(ci_map[libos], "udp_ping_pong", test_system):
+                status["udp_ping_pong"] = factory.system_test(test_name="udp_ping_pong").execute()
+            if __should_run(ci_map[libos], "udp_push_pop", test_system):
+                status["udp_push_pop"] = factory.system_test(test_name="udp_push_pop").execute()
 
-    # Setp 5: Clean up.
-    status["cleanup"] = job_cleanup(repository, server, client, is_sudo, enable_nfs, log_directory)
+    # Step 5: Clean up.
+    status["cleanup"] = factory.cleanup().execute()
 
     return status
 
+# Recursively builds all combinations
+def build_combinations(scenario, names, params):
+    if len(names) == 0:
+        l = [copy.deepcopy(params)]
+        return l
+    else:
+        name = names[0]
+        values = [v for v in scenario[name]]
+        scenarios = []
+        for value in values:
+            params[name] = value
+            scenarios += build_combinations(scenario, names[1:], params)
+            del params[name]
+        return scenarios
 
-# Reads and parses command line arguments.
-def read_args() -> argparse.Namespace:
-    description: str = ""
-    description += "Use this utility to run the regression system of Demikernel on a pair of remote host machines.\n"
+
+def __should_run(ci_map, test_name, test_system):
+    return test_name in ci_map and (test_system == "all" or test_system == test_name)
+
+
+def read_yaml(platform, libos):
+    path = f"tools/ci/config/test/{platform}/{libos}.yaml"
+    yaml_str = ""
+    with open(path) as f:
+        yaml_str = f.read()
+    return yaml.safe_load(yaml_str)
+
+
+def read_args():
+    description = "Use this utility to run the regression system of Demikernel on a pair of remote host machines.\n"
     description += "Before using this utility, ensure that you have correctly setup the development environment on the remote machines.\n"
     description += "For more information, check out the README.md file of the project."
 
-    # Initialize parser.
     parser = argparse.ArgumentParser(prog="demikernel_ci.py", description=description)
 
     # Host options.
+    parser.add_argument("--platform", required=True, help="set platform")
     parser.add_argument("--server", required=True, help="set server host name")
     parser.add_argument("--client", required=True, help="set client host name")
 
@@ -449,53 +167,75 @@ def read_args() -> argparse.Namespace:
     parser.add_argument("--debug", required=False, action='store_true', help="sets debug build mode")
     parser.add_argument("--delay", default=1.0, type=float, required=False,
                         help="set delay between server and host for system-level tests")
-    parser.add_argument("--enable-nfs", required=False, default=False,
-                        action="store_true", help="enable building on nfs directories")
+    parser.add_argument("--enable-nfs", required=False, default=False, action="store_true",
+                        help="enable building on nfs directories")
+    parser.add_argument("--install-prefix", required=False, default="/tmp/demikernel",
+                        help="set install prefix for building")
 
     # Test options.
     parser.add_argument("--test-unit", action='store_true', required=False, help="run unit tests")
+    parser.add_argument("--test-integration", action='store_true', required=False, help="run integration tests")
     parser.add_argument("--test-system", type=str, required=False, help="run system tests")
     parser.add_argument("--server-addr", required="--test-system" in sys.argv, help="sets server address in tests")
     parser.add_argument("--client-addr", required="--test-system" in sys.argv, help="sets client address in tests")
-    parser.add_argument("--config-path", required=False, default="\$HOME/config.yaml", help="sets config path")
+    parser.add_argument("--config-path", required=False, default="\\$HOME/config.yaml", help="sets config path")
 
-    # Other options.
     parser.add_argument("--output-dir", required=False, default=".", help="output directory for logs")
 
-    # Read arguments from command line.
     return parser.parse_args()
 
 
-# Drives the program.
 def main():
-    # Parse and read arguments from command line.
-    args: argparse.Namespace = read_args()
+    args = read_args()
 
     # Extract host options.
-    server: str = args.server
-    client: str = args.client
+    platform = args.platform
+    server = args.server
+    client = args.client
 
     # Extract build options.
-    repository: str = args.repository
-    branch: str = args.branch
-    libos: str = args.libos
-    is_debug: bool = args.debug
-    delay: float = args.delay
-    config_path: str = args.config_path
-    enable_nfs: bool = args.enable_nfs
+    repository = args.repository
+    branch = args.branch
+    libos = args.libos
+    is_debug = args.debug
+    delay = args.delay
+    config_path = args.config_path
+    enable_nfs = args.enable_nfs
+    install_prefix = args.install_prefix
 
     # Extract test options.
-    test_unit: bool = args.test_unit
-    test_system: str = args.test_system
-    server_addr: str = args.server_addr if test_system else ""
-    client_addr: str = args.client_addr if test_system else ""
+    test_unit = args.test_unit
+    test_integration = args.test_integration
+    test_system = args.test_system
+    server_addr = args.server_addr
+    client_addr = args.client_addr
 
-    # Output directory.
-    output_dir: str = args.output_dir
+    output_dir = args.output_dir
 
-    status: dict = run_pipeline(repository, branch, libos, is_debug, server,
-                                client, test_unit, test_system, server_addr,
-                                client_addr, delay, config_path, output_dir, enable_nfs)
+    # Initialize global variables.
+    head_commit = git.head_commit(branch)
+    set_commit_hash(head_commit)
+    set_libos(libos)
+
+    # Create folder for test logs
+    log_directory = "{}/{}".format(output_dir, "{}-{}".format(libos, branch).replace("/", "_"))
+    if isdir(log_directory):
+        # Keep the last run
+        old_dir = log_directory + ".old"
+        if isdir(old_dir):
+            rmtree(old_dir)
+        move(log_directory, old_dir)
+    mkdir(log_directory)
+
+    # Check if (platform, libos) combination is invalid.
+    if platform == "windows" and libos not in ["catnap", "catpowder"]:
+        print("Invalid (platform, libos) combination.")
+        sys.exit(-1)
+
+    status = run_pipeline(platform, log_directory, repository, branch, libos, is_debug, server, client, test_unit,
+                          test_integration, test_system, server_addr, client_addr, delay, config_path, output_dir,
+                          enable_nfs, install_prefix)
+
     if False in status.values():
         sys.exit(-1)
     else:

@@ -1,10 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-#![cfg_attr(feature = "strict", deny(warnings))]
 #![deny(clippy::all)]
-#![feature(drain_filter)]
-#![feature(hash_drain_filter)]
+#![feature(extract_if)]
+#![feature(hash_extract_if)]
 
 //======================================================================================================================
 // Modules
@@ -18,16 +17,16 @@ mod server;
 // Imports
 //======================================================================================================================
 
-use crate::{
-    args::ProgramArguments,
-    client::TcpClient,
-    server::TcpServer,
-};
+use crate::{args::ProgramArguments, client::TcpClient, server::TcpServer};
 use ::anyhow::Result;
-use ::demikernel::{
-    LibOS,
-    LibOSName,
-};
+use ::demikernel::{LibOS, LibOSName};
+use ::std::time::Duration;
+
+//======================================================================================================================
+// Constants
+//======================================================================================================================
+
+const TIMEOUT_SECONDS: Duration = Duration::from_secs(256);
 
 //======================================================================================================================
 // main
@@ -42,7 +41,7 @@ fn main() -> Result<()> {
 
     let libos: LibOS = {
         let libos_name: LibOSName = LibOSName::from_env()?.into();
-        LibOS::new(libos_name)?
+        LibOS::new(libos_name, None)?
     };
 
     match args.peer_type().expect("missing peer_type").as_str() {

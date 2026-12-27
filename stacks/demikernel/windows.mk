@@ -17,6 +17,10 @@ INSTALL_PREFIX = $(USERPROFILE)
 LD_LIBRARY_PATH = $(USERPROFILE)/lib
 !endif
 
+!ifndef XDP_PATH
+XDP_PATH = $(USERPROFILE)\xdp
+!endif
+
 #=======================================================================================================================
 # Build Configuration
 #=======================================================================================================================
@@ -24,6 +28,9 @@ LD_LIBRARY_PATH = $(USERPROFILE)/lib
 BUILD = release
 !if "$(DEBUG)" == "yes"
 BUILD = dev
+!ifndef RUST_LOG
+RUST_LOG = trace
+!endif
 !endif
 
 #=======================================================================================================================
@@ -45,6 +52,10 @@ BUILD_DIR = $(MAKEDIR)\target\release
 BUILD_DIR = $(MAKEDIR)\target\debug
 !endif
 
+!ifndef INPUT
+INPUT = $(MAKEDIR)\network_simulator\input
+!endif
+
 #=======================================================================================================================
 # Toolchain Configuration
 #=======================================================================================================================
@@ -54,6 +65,10 @@ BUILD_DIR = $(MAKEDIR)\target\debug
 CARGO = $(USERPROFILE)\.cargo\bin\cargo.exe
 !endif
 CARGO_FLAGS = $(CARGO_FLAGS) --profile $(BUILD)
+
+!ifndef RUSTFLAGS
+RUSTFLAGS = -D warnings
+!endif
 
 #=======================================================================================================================
 # Libraries
@@ -70,7 +85,7 @@ RECURSIVE_COPY_FORCE_NO_PROMPT = xcopy /S /E /Y /I
 #=======================================================================================================================
 
 !ifndef LIBOS
-LIBOS = catnapw
+LIBOS = catnap
 !endif
 CARGO_FEATURES = $(CARGO_FEATURES) --features=$(LIBOS)-libos
 
@@ -82,18 +97,40 @@ DRIVER = mlx5	# defaults to mlx5, set the DRIVER env var if you want to change t
 CARGO_FEATURES = $(CARGO_FEATURES) --features=$(DRIVER)
 !endif
 
-# Switch for profiler.
+# Switch for XDP
+!if "$(LIBOS)" == "catpowder"
+CARGO_FEATURES = $(CARGO_FEATURES) --features=libxdp
+!endif
+
 !if "$(PROFILER)" == "yes"
 CARGO_FEATURES = $(CARGO_FEATURES) --features=profiler
+!endif
+
+!ifndef DIRECT_MAPPING
+DIRECT_MAPPING = "not-set"
+!endif
+
+!if $(DIRECT_MAPPING) == "yes"
+CARGO_FEATURES = $(CARGO_FEATURES) --features=direct-mapping
+!else
+!if $(DIRECT_MAPPING) != "no"
+!if "$(DEBUG)" == "no"
+CARGO_FEATURES = $(CARGO_FEATURES) --features=direct-mapping
+!endif
+!endif
 !endif
 
 CARGO_FEATURES = $(CARGO_FEATURES) $(FEATURES)
 
 #=======================================================================================================================
+# Targets
+#=======================================================================================================================
 
-all: all-libs all-tests all-examples
+all: init all-libs all-tests all-examples
 
-# Builds documentation.
+init:
+	git config --local core.hooksPath .githooks
+
 doc:
 	$(CARGO) doc $(FLAGS) --no-deps
 
@@ -109,11 +146,13 @@ install:
 # Libs
 #=======================================================================================================================
 
-# Builds all libraries.
 all-libs:
 	@echo "LD_LIBRARY_PATH: $(LD_LIBRARY_PATH)"
-	@echo "$(CARGO) build --libs $(CARGO_FEATURES) $(CARGO_FLAGS)"
+	@echo "XDP_PATH: $(XDP_PATH)"
+	set XDP_PATH=$(XDP_PATH)
+	set RUSTFLAGS=$(RUSTFLAGS)
 	$(CARGO) build --lib $(CARGO_FEATURES) $(CARGO_FLAGS)
+	IF NOT EXIST $(BINDIR) mkdir $(BINDIR)
 	$(RECURSIVE_COPY_FORCE_NO_PROMPT) $(DEMIKERNEL_DLL) $(BINDIR)
 	$(RECURSIVE_COPY_FORCE_NO_PROMPT) $(DEMIKERNEL_LIB) $(BINDIR)
 
@@ -121,25 +160,20 @@ all-libs:
 # Tests
 #=======================================================================================================================
 
-# Builds all tests.
 all-tests: all-tests-rust all-tests-c
 
-# Builds all Rust tests.
 all-tests-rust: all-libs
-	@echo "$(CARGO) build --tests $(CARGO_FEATURES) $(CARGO_FLAGS)"
+	set RUSTFLAGS=$(RUSTFLAGS)
 	$(CARGO) build --tests $(CARGO_FEATURES) $(CARGO_FLAGS)
 
-# Builds all C tests.
 all-tests-c: all-libs
 	set BINDIR=$(BINDIR)
 	set INCDIR=$(INCDIR)
 	set LIBS=$(LIBS)
 	$(MAKE) /C /F tests/windows.mk all
 
-# Cleans up all build artifactos for tests.
 clean-tests: clean-tests-c
 
-# Cleans up all C build artifacts for tests.
 clean-tests-c:
 	set BINDIR=$(BINDIR)
 	$(MAKE) /C /F tests/windows.mk clean
@@ -148,62 +182,62 @@ clean-tests-c:
 # Examples
 #=======================================================================================================================
 
-# Builds all examples.
 all-examples: all-examples-c all-examples-rust
 
-# Builds all C examples.
 all-examples-c: all-libs
 	set BINDIR=$(BINDIR)
 	set INCDIR=$(INCDIR)
 	set LIBS=$(LIBS)
 	$(MAKE) /C /F examples/c/windows.mk all
 
-# Builds all Rust examples.
 all-examples-rust: all-libs
 	set BINDIR=$(BINDIR)
 	set BUILD_DIR=$(BUILD_DIR)
 	set CARGO_FEATURES=$(CARGO_FEATURES)
+	set RUSTFLAGS=$(RUSTFLAGS)
 	set CARGO_FLAGS=$(CARGO_FLAGS)
 	set CARGO=$(CARGO)
 	set INCDIR=$(INCDIR)
 	$(MAKE) /C /F examples/rust/windows.mk all
 
-# Cleans all examples.
 clean-examples: clean-examples-c clean-examples-rust
 
-# Cleans all C examples.
 clean-examples-c:
 	set BINDIR=$(BINDIR)
 	$(MAKE) /C /F examples/c/windows.mk clean
 
-# Cleans all Rust examples.
 clean-examples-rust:
 	set BINDIR=$(BINDIR)
 	$(MAKE) /C /F examples/rust/windows.mk clean
 
 #=======================================================================================================================
-# Check
+# Benchmarks
 #=======================================================================================================================
 
-# Check code style formatting.
+bench:
+	$(CARGO) bench $(CARGO_FEATURES) $(CARGO_FLAGS) -- --nocapture
+
+#=======================================================================================================================
+# Code formatting
+#=======================================================================================================================
+
 check-fmt: check-fmt-rust
 
-# Check code style formatting for Rust.
 check-fmt-rust:
+	set RUSTFLAGS=$(RUSTFLAGS)
 	$(CARGO) fmt --all -- --check
 
 #=======================================================================================================================
 # Clean
 #=======================================================================================================================
 
-# Cleans up all build artifacts.
 clean: clean-examples clean-tests
 	del /S /Q target
 	del /Q Cargo.lock
 	$(CARGO) clean
 
 #=======================================================================================================================
-# Tests section
+# Tests
 #=======================================================================================================================
 
 !ifndef CONFIG_PATH
@@ -214,10 +248,6 @@ CONFIG_PATH = $(USERPROFILE)/config.yaml
 MTU = 1500
 !endif
 
-!ifndef MSS
-MSS = 1500
-!endif
-
 !ifndef PEER
 PEER = server
 !endif
@@ -226,28 +256,58 @@ PEER = server
 TEST = udp-push-pop
 !endif
 
-# Runs system tests.
+!ifndef TEST_INTEGRATION
+TEST_INTEGRATION = tcp-tests
+!endif
+
 test-system: test-system-rust
 
-# Rust system tests.
 test-system-rust:
-	$(BINDIR)/examples/rust/$(TEST).exe $(ARGS)
+	set RUST_LOG=$(RUST_LOG)
+	set RUSTFLAGS=$(RUSTFLAGS)
+	$(BINDIR)\examples\rust\$(TEST).exe $(ARGS)
 
-# Runs unit tests.
 test-unit: test-unit-rust
 
-# C unit tests.
-test-unit-c: all-tests-c
+test-unit-c: all-tests-c test-unit-c-sizes test-unit-c-syscalls
+
+test-unit-c-sizes: all-tests-c
+	set RUST_LOG=$(RUST_LOG)
+	set RUSTFLAGS=$(RUSTFLAGS)
+	$(BINDIR)\sizes.exe
+
+test-unit-c-syscalls: all-tests-c
+	set RUST_LOG=$(RUST_LOG)
+	set RUSTFLAGS=$(RUSTFLAGS)
 	$(BINDIR)\syscalls.exe
 
-# Rust unit tests.
-test-unit-rust:
-	$(CARGO) test --lib $(CARGO_FLAGS) $(CARGO_FEATURES) -- --nocapture
-	$(CARGO) test --test udp $(CARGO_FLAGS) $(CARGO_FEATURES) -- --nocapture
-	$(CARGO) test --test tcp $(CARGO_FLAGS) $(CARGO_FEATURES) -- --nocapture
+test-unit-rust: test-unit-rust-lib test-unit-rust-udp test-unit-rust-tcp
+	set RUST_LOG=$(RUST_LOG)
+	set RUSTFLAGS=$(RUSTFLAGS)
 	$(CARGO) test --test sga $(BUILD) $(CARGO_FEATURES) -- --nocapture --test-threads=1 test_unit_sga_alloc_free_single_small
 	$(CARGO) test --test sga $(BUILD) $(CARGO_FEATURES) -- --nocapture --test-threads=1 test_unit_sga_alloc_free_loop_tight_small
 	$(CARGO) test --test sga $(BUILD) $(CARGO_FEATURES) -- --nocapture --test-threads=1 test_unit_sga_alloc_free_loop_decoupled_small
 	$(CARGO) test --test sga $(BUILD) $(CARGO_FEATURES) -- --nocapture --test-threads=1 test_unit_sga_alloc_free_single_big
 	$(CARGO) test --test sga $(BUILD) $(CARGO_FEATURES) -- --nocapture --test-threads=1 test_unit_sga_alloc_free_loop_tight_big
 	$(CARGO) test --test sga $(BUILD) $(CARGO_FEATURES) -- --nocapture --test-threads=1 test_unit_sga_alloc_free_loop_decoupled_big
+
+test-unit-rust-lib: all-tests-rust
+	set INPUT=$(INPUT)
+	set RUST_LOG=$(RUST_LOG)
+	set RUSTFLAGS=$(RUSTFLAGS)
+	$(CARGO) test --lib $(CARGO_FLAGS) $(CARGO_FEATURES) -- --nocapture $(TEST_UNIT)
+
+test-unit-rust-udp: all-tests-rust
+	set RUST_LOG=$(RUST_LOG)
+	set RUSTFLAGS=$(RUSTFLAGS)
+	$(CARGO) test --test udp $(CARGO_FLAGS) $(CARGO_FEATURES) -- --nocapture $(TEST_UNIT)
+
+test-unit-rust-tcp: all-tests-rust
+	set RUST_LOG=$(RUST_LOG)
+	set RUSTFLAGS=$(RUSTFLAGS)
+	$(CARGO) test --test tcp $(CARGO_FLAGS) $(CARGO_FEATURES) -- --nocapture $(TEST_UNIT)
+
+test-integration-rust:
+	set RUST_LOG=$(RUST_LOG)
+	set RUSTFLAGS=$(RUSTFLAGS)
+	$(CARGO) test --test $(TEST_INTEGRATION) $(CARGO_FLAGS) $(CARGO_FEATURES) -- $(ARGS)

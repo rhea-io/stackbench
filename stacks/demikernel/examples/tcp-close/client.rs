@@ -1,25 +1,18 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// This program is a client that tests the TCP close operation. It can run in two modes: 1) sequential, 2) concurrent.
+// Within each mode, it can run in two variations: 1) client closes the sockets right after connecting, 2) expecting the
+// server to close the sockets.
+
 //======================================================================================================================
 // Imports
 //======================================================================================================================
 
+use crate::{helper_functions, TIMEOUT_SECONDS};
 use anyhow::Result;
-use demikernel::{
-    demi_sgarray_t,
-    runtime::types::{
-        demi_opcode_t,
-        demi_qresult_t,
-    },
-    LibOS,
-    QDesc,
-    QToken,
-};
-use std::{
-    collections::HashMap,
-    net::SocketAddrV4,
-};
+use demikernel::{runtime::types::demi_opcode_t, LibOS, QDesc};
+use std::{collections::HashSet, net::SocketAddr};
 
 //======================================================================================================================
 // Constants
@@ -29,7 +22,7 @@ use std::{
 pub const AF_INET: i32 = windows::Win32::Networking::WinSock::AF_INET.0 as i32;
 
 #[cfg(target_os = "windows")]
-pub const SOCK_STREAM: i32 = windows::Win32::Networking::WinSock::SOCK_STREAM as i32;
+pub const SOCK_STREAM: i32 = windows::Win32::Networking::WinSock::SOCK_STREAM.0 as i32;
 
 #[cfg(target_os = "linux")]
 pub const AF_INET: i32 = libc::AF_INET;
@@ -41,18 +34,12 @@ pub const SOCK_STREAM: i32 = libc::SOCK_STREAM;
 // Structures
 //======================================================================================================================
 
-/// TCP Client
 pub struct TcpClient {
-    /// Underlying libOS.
     libos: LibOS,
-    /// Address of remote peer.
-    remote: SocketAddrV4,
-    /// Number of clients that established a connection.
-    clients_connected: usize,
-    /// Number of clients that closed their connection.
-    clients_closed: usize,
-    /// Governs if the sockets are closed using async_close() or close().
-    should_async_close: bool,
+    remote_addr: SocketAddr,
+    open_qds: HashSet<QDesc>,
+    num_connected_clients: usize,
+    num_closed_clients: usize,
 }
 
 //======================================================================================================================
@@ -60,115 +47,78 @@ pub struct TcpClient {
 //======================================================================================================================
 
 impl TcpClient {
-    /// Creates a new TCP client.
-    pub fn new(libos: LibOS, remote: SocketAddrV4, should_async_close: bool) -> Result<Self> {
-        println!("Connecting to: {:?}", remote);
+    pub fn new(libos: LibOS, remote_addr: SocketAddr) -> Result<Self> {
+        println!("Connecting to: {:?}", remote_addr);
         Ok(Self {
             libos,
-            remote,
-            clients_connected: 0,
-            clients_closed: 0,
-            should_async_close,
+            remote_addr,
+            open_qds: HashSet::<QDesc>::default(),
+            num_connected_clients: 0,
+            num_closed_clients: 0,
         })
     }
 
-    /// Attempts to close several connections sequentially.
-    pub fn run_sequential(&mut self, nclients: usize) -> Result<()> {
-        // Open several connections.
-        for i in 0..nclients {
-            // Create TCP socket.
-            let sockqd: QDesc = self.libos.socket(AF_INET, SOCK_STREAM, 0)?;
+    pub fn run_sequential(&mut self, num_clients: usize) -> Result<()> {
+        for i in 0..num_clients {
+            let qd = self.create_and_register_socket()?;
+            let qt = self.libos.connect(qd, self.remote_addr)?;
+            let qr = self.libos.wait(qt, Some(TIMEOUT_SECONDS))?;
 
-            // Connect TCP socket.
-            // If error, close sockets.
-            // FIXME: https://github.com/demikernel/demikernel/issues/640
-            let qt: QToken = self.libos.connect(sockqd, self.remote)?;
-
-            // Wait for connection to be established.
-            // If error, close sockets.
-            // FIXME: https://github.com/demikernel/demikernel/issues/640
-            let qr: demi_qresult_t = self.libos.wait(qt, None)?;
-
-            // Parse result.
             match qr.qr_opcode {
                 demi_opcode_t::DEMI_OPC_CONNECT => {
                     println!("{} clients connected", i + 1);
                 },
                 demi_opcode_t::DEMI_OPC_FAILED => {
-                    // Close socket on error.
-                    // FIXME: https://github.com/demikernel/demikernel/issues/640
                     anyhow::bail!("operation failed (qr_ret={:?})", qr.qr_ret)
                 },
                 qr_opcode => {
-                    // Close socket on error.
-                    // FIXME: https://github.com/demikernel/demikernel/issues/640
                     anyhow::bail!("unexpected result (qr_opcode={:?})", qr_opcode)
                 },
             }
 
-            self.issue_close(sockqd)?;
+            self.issue_close_and_deregister_qd(qd)?;
         }
 
         Ok(())
     }
 
-    /// Attempts to close several connections concurrently.
-    pub fn run_concurrent(&mut self, nclients: usize) -> Result<()> {
-        let mut qds: Vec<QDesc> = Vec::default();
-        let mut qts: Vec<QToken> = Vec::default();
-        let mut qts_reverse: HashMap<QToken, QDesc> = HashMap::default();
+    pub fn run_concurrent(&mut self, num_clients: usize) -> Result<()> {
+        let mut qtokens = Vec::default();
 
-        // Open several connections.
-        for _ in 0..nclients {
-            // Create TCP socket.
-            let qd: QDesc = self.libos.socket(AF_INET, SOCK_STREAM, 0)?;
-            qds.push(qd);
+        for _ in 0..num_clients {
+            let qd = self.create_and_register_socket()?;
+            let qt = self.libos.connect(qd, self.remote_addr)?;
 
-            // Connect TCP socket.
-            // If error, close sockets.
-            // FIXME: https://github.com/demikernel/demikernel/issues/640
-            let qt: QToken = self.libos.connect(qd, self.remote)?;
-            qts_reverse.insert(qt, qd);
-            qts.push(qt);
+            qtokens.push(qt);
         }
 
         // Wait for all connections to be established.
         loop {
             // Stop when enough connections were closed.
-            if self.clients_closed >= nclients {
+            if self.num_closed_clients >= num_clients {
                 break;
             }
 
-            let qr: demi_qresult_t = {
-                // If error, close sockets.
-                // FIXME: https://github.com/demikernel/demikernel/issues/640
-                let (index, qr): (usize, demi_qresult_t) = self.libos.wait_any(&qts, None)?;
-                let qt: QToken = qts.remove(index);
-                qts_reverse
-                    .remove(&qt)
-                    .ok_or(anyhow::anyhow!("unregistered queue token"))?;
+            let qr = {
+                let (index, qr) = self.libos.wait_any(&qtokens, Some(TIMEOUT_SECONDS))?;
+                qtokens.remove(index);
                 qr
             };
 
-            // Parse result.
             match qr.qr_opcode {
                 demi_opcode_t::DEMI_OPC_CONNECT => {
-                    let qd: QDesc = qr.qr_qd.into();
+                    let qd = qr.qr_qd.into();
 
-                    self.clients_connected += 1;
-                    println!("{} clients connected", self.clients_connected);
+                    self.num_connected_clients += 1;
+                    println!("{} clients connected", self.num_connected_clients);
 
-                    self.clients_closed += 1;
-                    self.issue_close(qd)?;
+                    self.num_closed_clients += 1;
+                    self.issue_close_and_deregister_qd(qd)?;
                 },
                 demi_opcode_t::DEMI_OPC_FAILED => {
-                    // Close socket on error.
-                    // FIXME: https://github.com/demikernel/demikernel/issues/640
                     anyhow::bail!("operation failed (qr_ret={:?})", qr.qr_ret)
                 },
                 qr_opcode => {
-                    // Close socket on error.
-                    // FIXME: https://github.com/demikernel/demikernel/issues/640
                     anyhow::bail!("unexpected result (qr_opcode={:?})", qr_opcode)
                 },
             }
@@ -177,150 +127,116 @@ impl TcpClient {
         Ok(())
     }
 
-    /// Attempts to close several connections sequentially with the expectation
-    /// that the server will close sockets.
-    pub fn run_sequential_expecting_server_to_close_sockets(&mut self, nclients: usize) -> Result<()> {
-        for i in 0..nclients {
-            // Connect to the server and wait.
-            let sockqd: QDesc = self.libos.socket(AF_INET, SOCK_STREAM, 0)?;
-            let qt: QToken = self.libos.connect(sockqd, self.remote)?;
-            let qr: demi_qresult_t = self.libos.wait(qt, None)?;
+    pub fn run_sequential_expecting_server_to_close_sockets(&mut self, num_clients: usize) -> Result<()> {
+        for i in 0..num_clients {
+            let qd = self.create_and_register_socket()?;
+            let qt = self.libos.connect(qd, self.remote_addr)?;
+            let qr = self.libos.wait(qt, Some(TIMEOUT_SECONDS))?;
 
             match qr.qr_opcode {
                 demi_opcode_t::DEMI_OPC_CONNECT => {
                     println!("{} clients connected", i + 1);
 
                     // Pop immediately after connect and wait.
-                    // If error, close sockets.
-                    // FIXME: https://github.com/demikernel/demikernel/issues/640
-                    let pop_qt: QToken = self.libos.pop(sockqd, None)?;
-                    // If error, close sockets.
-                    // FIXME: https://github.com/demikernel/demikernel/issues/640
-                    let pop_qr: demi_qresult_t = self.libos.wait(pop_qt, None)?;
+                    let pop_qt = self.libos.pop(qd, None)?;
+                    let pop_qr = self.libos.wait(pop_qt, Some(TIMEOUT_SECONDS))?;
 
                     match pop_qr.qr_opcode {
                         demi_opcode_t::DEMI_OPC_POP => {
-                            let sga: demi_sgarray_t = unsafe { pop_qr.qr_value.sga };
-                            let received_len: u32 = sga.sga_segs[0].sgaseg_len;
-                            // If error, close sockets.
-                            // FIXME: https://github.com/demikernel/demikernel/issues/640
+                            let sga = unsafe { pop_qr.qr_value.sga };
+                            let received_len = sga.segments[0].data_len_bytes;
                             self.libos.sgafree(sga)?;
                             // 0 len pop represents socket closed from other side.
-                            assert_eq!(
-                                received_len, 0,
+                            demikernel::ensure_eq!(
+                                received_len,
+                                0,
                                 "server should have had closed the connection, but it has not"
                             );
                             println!("server disconnected (pop returned 0 len buffer)");
                         },
                         demi_opcode_t::DEMI_OPC_FAILED => {
-                            let errno: i32 = qr.qr_ret;
-                            assert_eq!(
-                                errno,
-                                libc::ECONNRESET,
-                                "server should have had closed the connection, but it has not"
-                            );
+                            if !helper_functions::is_closed(qr.qr_ret) {
+                                anyhow::bail!("server should have had terminated the connection, but it has not")
+                            }
                             println!("server disconnected (ECONNRESET)");
                         },
                         qr_opcode => {
-                            // If error, close sockets.
-                            // FIXME: https://github.com/demikernel/demikernel/issues/640
                             anyhow::bail!("unexpected result (qr_opcode={:?})", qr_opcode)
                         },
                     }
                 },
                 demi_opcode_t::DEMI_OPC_FAILED => {
-                    // If error, close sockets.
-                    // FIXME: https://github.com/demikernel/demikernel/issues/640
                     anyhow::bail!("operation failed (qr_ret={:?})", qr.qr_ret)
                 },
                 qr_opcode => {
-                    // If error, close sockets.
-                    // FIXME: https://github.com/demikernel/demikernel/issues/640
                     anyhow::bail!("unexpected result (qr_opcode={:?})", qr_opcode)
                 },
             }
 
-            // FIXME: https://github.com/demikernel/demikernel/issues/646
-            self.issue_close(sockqd)?;
+            self.issue_close_and_deregister_qd(qd)?;
         }
 
         Ok(())
     }
 
-    /// Attempts to make several connections concurrently.
     pub fn run_concurrent_expecting_server_to_close_sockets(&mut self, num_clients: usize) -> Result<()> {
-        let mut qds: Vec<QDesc> = Vec::default();
-        let mut qts: Vec<QToken> = Vec::default();
+        let mut qts = Vec::default();
 
-        // Create several TCP sockets and connect.
         for _i in 0..num_clients {
-            let qd: QDesc = self.libos.socket(AF_INET, SOCK_STREAM, 0)?;
-            qds.push(qd);
-            // If error, close sockets.
-            // FIXME: https://github.com/demikernel/demikernel/issues/640
-            let qt: QToken = self.libos.connect(qd, self.remote)?;
+            let qd = self.create_and_register_socket()?;
+            let qt = self.libos.connect(qd, self.remote_addr)?;
             qts.push(qt);
         }
 
         // Wait for all connections to be established and then closed by the server.
         loop {
-            if self.clients_closed == num_clients {
+            if self.num_closed_clients == num_clients {
                 // Stop when enough connections were closed.
                 break;
             }
 
-            let qr: demi_qresult_t = {
-                // If error, close sockets.
-                // FIXME: https://github.com/demikernel/demikernel/issues/640
-                let (index, qr): (usize, demi_qresult_t) = self.libos.wait_any(&qts, None)?;
-                let _qt: QToken = qts.remove(index);
+            let qr = {
+                let (index, qr) = self.libos.wait_any(&qts, Some(TIMEOUT_SECONDS))?;
+                let _qt = qts.remove(index);
                 qr
             };
 
             match qr.qr_opcode {
                 demi_opcode_t::DEMI_OPC_CONNECT => {
-                    let sockqd: QDesc = qr.qr_qd.into();
-                    self.clients_connected += 1;
-                    println!("{} clients connected", self.clients_connected);
+                    let qd = qr.qr_qd.into();
+                    self.num_connected_clients += 1;
+                    println!("{} clients connected", self.num_connected_clients);
                     // pop immediately after connect.
-                    // If error, close sockets.
-                    // FIXME: https://github.com/demikernel/demikernel/issues/640
-                    let pop_qt: QToken = self.libos.pop(sockqd, None)?;
+                    let pop_qt = self.libos.pop(qd, None)?;
                     qts.push(pop_qt);
                 },
                 demi_opcode_t::DEMI_OPC_POP => {
-                    let sga: demi_sgarray_t = unsafe { qr.qr_value.sga };
-                    let received_len: u32 = sga.sga_segs[0].sgaseg_len;
-                    // If error, close sockets.
-                    // FIXME: https://github.com/demikernel/demikernel/issues/640
+                    let sga = unsafe { qr.qr_value.sga };
+                    let received_len = sga.segments[0].data_len_bytes;
                     self.libos.sgafree(sga)?;
 
                     // 0 len pop represents socket closed from other side.
-                    // If error, close sockets.
-                    // FIXME: https://github.com/demikernel/demikernel/issues/640
                     assert_eq!(
                         received_len, 0,
                         "server should have had closed the connection, but it has not"
                     );
 
                     println!("server disconnected (pop returned 0 len buffer)");
-                    self.clients_closed += 1;
-                    self.issue_close(qr.qr_qd.into())?;
+                    self.num_closed_clients += 1;
+                    self.issue_close_and_deregister_qd(qr.qr_qd.into())?;
                 },
                 demi_opcode_t::DEMI_OPC_FAILED => {
-                    let errno: i32 = qr.qr_ret;
+                    let errno = qr.qr_ret;
                     assert_eq!(
                         errno,
-                        libc::ECONNRESET,
+                        libc::ECONNRESET as i64,
                         "server should have had closed the connection, but it has not"
                     );
                     println!("server disconnected (ECONNRESET)");
-                    self.clients_closed += 1;
-                    self.issue_close(qr.qr_qd.into())?;
+                    self.num_closed_clients += 1;
+                    self.issue_close_and_deregister_qd(qr.qr_qd.into())?;
                 },
                 qr_opcode => {
-                    // If error, close sockets.
-                    // FIXME: https://github.com/demikernel/demikernel/issues/640
                     anyhow::bail!("unexpected result (qr_opcode={:?})", qr_opcode)
                 },
             }
@@ -329,22 +245,32 @@ impl TcpClient {
         Ok(())
     }
 
-    /// Issues a close() operation.
-    fn issue_close(&mut self, qd: QDesc) -> Result<()> {
-        if self.should_async_close {
-            let qt: QToken = self.libos.async_close(qd)?;
+    /// Issues an open socket() operation and registers the queue descriptor for cleanup.
+    fn create_and_register_socket(&mut self) -> Result<QDesc> {
+        let qd = self.libos.socket(AF_INET, SOCK_STREAM, 0)?;
+        self.open_qds.insert(qd);
+        Ok(qd)
+    }
 
-            match self.libos.wait(qt, None) {
-                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_CLOSE && qr.qr_ret == 0 => Ok(()),
-                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_FAILED && qr.qr_ret == libc::ECONNRESET => Ok(()),
-                Ok(_) => anyhow::bail!("wait() should succeed with async_close()"),
-                Err(_) => anyhow::bail!("wait() should succeed with async_close()"),
-            }
-        } else {
-            match self.libos.close(qd) {
-                Ok(_) => Ok(()),
-                Err(e) if e.errno == libc::ECONNRESET => Ok(()),
-                Err(_) => anyhow::bail!("wait() should succeed with close()"),
+    /// Issues the close() and wait() operations, and deregisters the queue descriptor.
+    fn issue_close_and_deregister_qd(&mut self, qd: QDesc) -> Result<()> {
+        if self.open_qds.remove(&qd) {
+            helper_functions::close_and_wait(&mut self.libos, qd)?;
+        }
+        Ok(())
+    }
+}
+
+//======================================================================================================================
+// Trait Implementations
+//======================================================================================================================
+
+impl Drop for TcpClient {
+    fn drop(&mut self) {
+        for qd in self.open_qds.clone().drain() {
+            if let Err(e) = self.issue_close_and_deregister_qd(qd) {
+                println!("ERROR: close() failed (error={:?}", e);
+                println!("WARN: leaking qd={:?}", qd);
             }
         }
     }

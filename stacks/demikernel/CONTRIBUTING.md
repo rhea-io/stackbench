@@ -3,38 +3,31 @@ Contributing
 
 Everyone is welcome to contribute to this project.
 
-Bellow, you find some guidelines to help you on this.
+Here are some guidelines to help you.
 
 Special Branches
 -----------------
 
 There are three special branches in this project:
 
-- `master`: which you get all extensively-tested features
+- `main`: which you get all extensively-tested features
 - `unstable`: which includes beta features
 - `dev`: where all changes are introduced first
 
 From a practical point of view, you should use these branches as follows:
 
-- Rely on `master` whenever you want to use this project in a stable environment.
+- Rely on `main` whenever you want to use this project in a stable environment.
 
 - Get `unstable` whenever you want to use this project in an experimental environment.
 
 - Use `dev` whenever you want to introduce changes to this project.
 
-Naming Branches
-----------------
+Continuous Integration (CI)
+---------------------------
 
-We rely on a naming convention for branches in order to:
-- make it easier to navigate across the history of the project, and
-- automatically run continuous integration workflows.
-
-In a nutshell, branches that follow this convention are named according to their purpose:
-
-- `feature-<module>-<issue>` for new features
-- `enhancement-<module>-<issue>` for improvements on an existing feature
-- `bugfix-<module>-<issue>` for permanent bug fixes on existing features
-- `workaround-<module>-<issue>` for temporary bug fixes on existing features
+CI will automatically run for new PRs. Any subsequent push to the PR will cause
+new instances of the pipelines to run. Apart from this, any push to the `Special
+Branches` listed the in above section will new trigger CI pipeline runs.
 
 Submitting Pull Requests
 -------------------------
@@ -52,9 +45,10 @@ Submitting Pull Requests
 Additional Information
 -----------------------
 
-Most contributions require you to agree to a Contributor License Agreement (CLA)
-declaring that you have the right to, and actually do, grant us the rights to
-use your contribution. For details, visit https://cla.microsoft.com.
+This project welcomes contributions and suggestions. Most contributions require you to
+agree to a Contributor License Agreement (CLA) declaring that you have the right to,
+and actually do, grant us the rights to use your contribution. For details, visit
+https://cla.microsoft.com.
 
 When you submit a pull request, a CLA-bot will automatically determine whether you need
 to provide a CLA and decorate the PR appropriately (e.g., label, comment). Simply follow the

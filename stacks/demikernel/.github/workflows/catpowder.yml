@@ -1,18 +1,20 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
-name: Main Catpowder
+name: Catpowder (Linux Raw Sockets)
+
+concurrency:
+  group: catpowder
+  cancel-in-progress: false
 
 on:
+  pull_request:
+    types: [opened, synchronize]
   push:
     branches:
-      - bugfix-*
-      - enhancement-*
-      - feature-*
-      - workaround-*
-      - dev
+      - main
       - unstable
-      - master
+      - dev
 
 env:
   LIBOS: catpowder
@@ -20,15 +22,18 @@ env:
   CLIENT: ${{ secrets.CATPOWDER_HOSTNAME_B }}
   SERVER_ADDR: 10.3.1.20
   CLIENT_ADDR: 10.3.1.21
+  SHOULD_RUN_RELEASE: ${{ github.ref_name == 'main' || github.ref_name == 'unstable' || github.ref_name == 'dev' || contains(github.head_ref, 'do-release') }}
 
 jobs:
 
-  release-pipeline:
-    name: Release Pipeline
+  debug-pipeline:
+    name: Catpowder Debug Pipeline (Linux Raw Sockets)
     runs-on: ubuntu-latest
     steps:
     - name: Checkout
-      uses: actions/checkout@v3
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        fetch-depth: 0
     - name: Setup SSH
       shell: bash
       run: |
@@ -42,22 +47,164 @@ jobs:
         echo -e "\tPasswordAuthentication no" >> $HOME/.ssh/config
         echo -e "\tUser ${{ secrets.USERNAME }}" >> $HOME/.ssh/config
         echo -e "\tPort ${{ secrets.PORTNUM }}" >> $HOME/.ssh/config
+    - name: Bootstrap VMs
+      shell: bash
+      run: |
+        echo "Running iptables rule on SERVER"
+        ssh $SERVER "sudo iptables -C OUTPUT -p tcp -o eth1 --tcp-flags RST RST -j DROP || \
+                     sudo iptables -A OUTPUT -p tcp -o eth1 --tcp-flags RST RST -j DROP"
+
+        echo "Running ip addr flush on SERVER"
+        ssh $SERVER "sudo ip -br addr show dev eth1 | grep -q ' UP ' && \
+                     sudo ip addr flush dev eth1"
+
+        echo "Running iptables rule on CLIENT"
+        ssh $CLIENT "sudo iptables -C OUTPUT -p tcp -o eth1 --tcp-flags RST RST -j DROP || \
+                     sudo iptables -A OUTPUT -p tcp -o eth1 --tcp-flags RST RST -j DROP"
+
+        echo "Running ip addr flush on CLIENT"
+        ssh $CLIENT "sudo ip -br addr show dev eth1 | grep -q ' UP ' && \
+                     sudo ip addr flush dev eth1"
     - name: Run
       run: |
-        python3 tools/demikernel_ci.py \
+        branch_name=${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}
+        python3 -u tools/demikernel_ci.py \
+          --platform linux \
           --server $SERVER \
           --client $CLIENT \
-          --repository demikernel/demikernel \
-          --branch origin/${{ github.ref_name }} \
+          --repository demikernel \
+          --branch origin/$branch_name \
+          --debug \
           --libos $LIBOS \
-          --test-unit --test-system all --delay 2 \
+          --test-unit --test-integration --test-system all \
+          --delay 2 \
           --server-addr $SERVER_ADDR \
           --client-addr $CLIENT_ADDR
     - name: Archive Logs
       if: always()
-      uses: actions/upload-artifact@v3
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
-        name: release-pipeline-logs
+        name: catpowder-debug-pipeline-logs
         path: |
           **/*.stdout.txt
           **/*.stderr.txt
+
+  release-pipeline:
+    name: Catpowder Release Pipeline (Linux Raw Sockets)
+    needs: debug-pipeline
+    runs-on: ubuntu-latest
+    steps:
+    - name: Print if release pipeline should not run
+      if: ${{ env.SHOULD_RUN_RELEASE == 'false' }}
+      run: echo "Release pipeline skipped because branch is not main, unstable, dev, or does not contain 'do-release'."
+    - name: Checkout
+      if: ${{ env.SHOULD_RUN_RELEASE == 'true' }}
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        fetch-depth: 0
+    - name: Setup SSH
+      if: ${{ env.SHOULD_RUN_RELEASE == 'true' }}
+      shell: bash
+      run: |
+        mkdir -p $HOME/.ssh/
+        echo "${{ secrets.SSHKEY }}" > "$HOME/.ssh/id_rsa"
+        chmod 400 $HOME/.ssh/id_rsa
+        echo "Host *" > $HOME/.ssh/config
+        echo -e "\tStrictHostKeyChecking no" >> $HOME/.ssh/config
+        echo -e "\tIdentityFile $HOME/.ssh/id_rsa" >> $HOME/.ssh/config
+        echo -e "\tIdentitiesOnly yes" >> $HOME/.ssh/config
+        echo -e "\tPasswordAuthentication no" >> $HOME/.ssh/config
+        echo -e "\tUser ${{ secrets.USERNAME }}" >> $HOME/.ssh/config
+        echo -e "\tPort ${{ secrets.PORTNUM }}" >> $HOME/.ssh/config
+    - name: Bootstrap VMs
+      if: ${{ env.SHOULD_RUN_RELEASE == 'true' }}
+      shell: bash
+      run: |
+        echo "Running iptables rule on SERVER"
+        ssh $SERVER "sudo iptables -C OUTPUT -p tcp -o eth1 --tcp-flags RST RST -j DROP || \
+                     sudo iptables -A OUTPUT -p tcp -o eth1 --tcp-flags RST RST -j DROP"
+
+        echo "Running ip addr flush on SERVER"
+        ssh $SERVER "sudo ip -br addr show dev eth1 | grep -q ' UP ' && \
+                     sudo ip addr flush dev eth1"
+
+        echo "Running iptables rule on CLIENT"
+        ssh $CLIENT "sudo iptables -C OUTPUT -p tcp -o eth1 --tcp-flags RST RST -j DROP || \
+                     sudo iptables -A OUTPUT -p tcp -o eth1 --tcp-flags RST RST -j DROP"
+
+        echo "Running ip addr flush on CLIENT"
+        ssh $CLIENT "sudo ip -br addr show dev eth1 | grep -q ' UP ' && \
+                     sudo ip addr flush dev eth1"
+    - name: Run
+      if: ${{ env.SHOULD_RUN_RELEASE == 'true' }}
+      run: |
+        branch_name=${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}
+        python3 -u tools/demikernel_ci.py \
+          --platform linux \
+          --server $SERVER \
+          --client $CLIENT \
+          --repository demikernel \
+          --branch origin/$branch_name \
+          --libos $LIBOS \
+          --test-unit --test-integration --test-system all \
+          --delay 2 \
+          --server-addr $SERVER_ADDR \
+          --client-addr $CLIENT_ADDR
+    - name: Archive Logs
+      if: always()
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: catpowder-release-pipeline-logs
+        path: |
+          **/*.stdout.txt
+          **/*.stderr.txt
+
+  report-performance:
+    name: Catpowder Performance Report (Linux Raw Sockets)
+    needs: release-pipeline
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      deployments: read
+      packages: none
+      pull-requests: write
+      security-events: write
+    steps:
+    - name: Print if release pipeline should not run
+      if: ${{ env.SHOULD_RUN_RELEASE == 'false' }}
+      run: echo "Release pipeline skipped because branch is not main, unstable, dev, or does not contain 'do-release'."
+    - name: Checkout
+      if: ${{ env.SHOULD_RUN_RELEASE == 'true' }}
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        fetch-depth: 0
+    - name: Download Release Pipeline Logs
+      if: ${{ env.SHOULD_RUN_RELEASE == 'true' }}
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        name: catpowder-release-pipeline-logs
+        path: ./catpowder_release_pipeline_logs
+    - name: Setup FlameGraph Repository
+      if: ${{ env.SHOULD_RUN_RELEASE == 'true' }}
+      run: |
+        git clone https://github.com/brendangregg/FlameGraph.git /tmp/FlameGraph
+    - name: Parse Statistics
+      if: ${{ env.SHOULD_RUN_RELEASE == 'true' }}
+      id: parse-stats
+      run: |
+        branch_name=${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}
+        pip install pandas tabulate
+        stats=$(python3 -u tools/perf.py \
+          --branch origin/$branch_name \
+          --libos $LIBOS \
+          --log-dir ./catpowder_release_pipeline_logs)
+    - name: Archive Performance Data
+      if: ${{ env.SHOULD_RUN_RELEASE == 'true' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: performance-data
+        path: |
+          **/perf_data.csv
+          **/flamegraph.svg

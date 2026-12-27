@@ -18,8 +18,9 @@ bin/
 *.swo
 *.swp
 
-# vscode
+# vscode and visual studio
 .vscode/
+.vs/
 
 # gdb
 .gdb.*
@@ -30,3 +31,11 @@ tags.*
 
 # rust
 Cargo.lock
+
+# python
+*.pyc
+
+# code coverage
+.coverage
+coverage.xml
+coverage.info

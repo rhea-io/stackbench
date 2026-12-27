@@ -52,8 +52,8 @@ static int pop_get_received_nbytes(int sockqd)
     assert(demi_pop(&tok, sockqd) == 0);
     assert(demi_wait(&res, tok, NULL) == 0);
     assert(res.qr_opcode == DEMI_OPC_POP);
-    assert(res.qr_value.sga.sga_segs != 0);
-    recv_bytes = res.qr_value.sga.sga_segs[0].sgaseg_len;
+    assert(res.qr_value.sga.segments != 0);
+    recv_bytes = res.qr_value.sga.segments[0].data_len_bytes;
     assert(demi_sgafree(&res.qr_value.sga) == 0);
     return recv_bytes;
 }
@@ -84,19 +84,21 @@ static int connect_get_sockqd(const struct sockaddr_in *const addr)
     return sockqd;
 }
 
-static int push_get_sent_nbytes(const struct sockaddr_in *const addr, const int sockqd, size_t data_size)
+static int push_get_sent_nbytes(const int sockqd, size_t data_size)
 {
     demi_qtoken_t tok = -1;
     demi_qresult_t res = {0};
     demi_sgarray_t sga = demi_sgaalloc(data_size);
     int sent_bytes = 0;
 
-    assert(sga.sga_segs != 0);
-    memset(sga.sga_segs[0].sgaseg_buf, 1, data_size);
-    assert(demi_pushto(&tok, sockqd, &sga, (const struct sockaddr *)addr, sizeof(struct sockaddr_in)) == 0);
+    assert(sga.segments != 0);
+    memset(sga.segments[0].data_buf_ptr, 1, data_size);
+    // ToDo: demi_pushto() also must work for TCP on all LibOSes.
+    // FIXME: https://github.com/microsoft/demikernel/issues/137
+    assert(demi_push(&tok, sockqd, &sga) == 0);
     assert(demi_wait(&res, tok, NULL) == 0);
     assert(res.qr_opcode == DEMI_OPC_PUSH);
-    sent_bytes = sga.sga_segs[0].sgaseg_len;
+    sent_bytes = sga.segments[0].data_len_bytes;
     assert(demi_sgafree(&sga) == 0);
     return sent_bytes;
 }
@@ -109,7 +111,7 @@ static void run_client(const struct sockaddr_in *const addr, size_t data_size, u
 
     while (sent_bytes < max_bytes)
     {
-        sent_bytes += push_get_sent_nbytes(addr, sockqd, data_size);
+        sent_bytes += push_get_sent_nbytes(sockqd, data_size);
         fprintf(stdout, "push: total bytes sent: (%zu)\n", sent_bytes);
     }
 }
@@ -135,7 +137,7 @@ void build_addr(const char *const ip_str, const char *const port_str, struct soc
 // Exercises a one-way direction communication through TCP. This system-level test instantiates two demikernel peers: a
 // client and a server. The client sends TCP packets to the server in a tight loop. The server process is a tight loop
 // received TCP packets from the client.
-int main(int argc, const char *argv[])
+int main(int argc, char *const argv[])
 {
     if (argc >= 4)
     {
@@ -152,11 +154,19 @@ int main(int argc, const char *argv[])
 
         build_addr(argv[2], argv[3], &addr);
 
-        assert(demi_init(argc, (char **)argv) == 0);
+        const struct demi_args args = {
+            .argc = argc,
+            .argv = argv,
+            .callback = NULL,
+        };
+        assert(demi_init(&args) == 0);
 
-        if (!strcmp(argv[1], "--server")) {
+        if (!strcmp(argv[1], "--server"))
+        {
             run_server(&addr, data_size, max_msgs);
-        } else if (!strcmp(argv[1], "--client")) {
+        }
+        else if (!strcmp(argv[1], "--client"))
+        {
             run_client(&addr, data_size, max_msgs);
         }
 

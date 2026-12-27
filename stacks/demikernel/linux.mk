@@ -8,7 +8,7 @@
 export PREFIX ?= $(HOME)
 export INSTALL_PREFIX ?= $(HOME)
 export PKG_CONFIG_PATH ?= $(shell find $(PREFIX)/lib/ -name '*pkgconfig*' -type d 2> /dev/null | xargs | sed -e 's/\s/:/g')
-export LD_LIBRARY_PATH ?= $(HOME)/lib:$(shell find $(PREFIX)/lib/ -name '*x86_64-linux-gnu*' -type d 2> /dev/null | xargs | sed -e 's/\s/:/g')
+export LD_LIBRARY_PATH ?= $(CURDIR)/lib:$(shell find $(PREFIX)/lib/ -name '*x86_64-linux-gnu*' -type d 2> /dev/null | xargs | sed -e 's/\s/:/g')
 
 #=======================================================================================================================
 # Build Configuration
@@ -25,12 +25,14 @@ endif
 #=======================================================================================================================
 
 export BINDIR ?= $(CURDIR)/bin
-export INCDIR ?= $(CURDIR)/include
+export INCDIR := $(CURDIR)/include
+export LIBDIR ?= $(CURDIR)/lib
 export SRCDIR = $(CURDIR)/src
 export BUILD_DIR := $(CURDIR)/target/release
 ifeq ($(BUILD),dev)
 export BUILD_DIR := $(CURDIR)/target/debug
 endif
+export INPUT ?= $(CURDIR)/network_simulator/input
 
 #=======================================================================================================================
 # Toolchain Configuration
@@ -39,40 +41,62 @@ endif
 # Rust
 export CARGO ?= $(shell which cargo || echo "$(HOME)/.cargo/bin/cargo" )
 export CARGO_FLAGS += --profile $(BUILD)
+export RUSTFLAGS ?= -D warnings
+
+# C
+export CFLAGS := -I $(INCDIR)
+ifeq ($(DEBUG),yes)
+export CFLAGS += -O0
+else
+export CFLAGS += -O3
+endif
 
 #=======================================================================================================================
 # Libraries
 #=======================================================================================================================
 
-export DEMIKERNEL_LIB := $(BUILD_DIR)/libdemikernel.so
-export LIBS := $(DEMIKERNEL_LIB)
+export DEMIKERNEL_LIB := libdemikernel.so
+export LIBS := $(BUILD_DIR)/$(DEMIKERNEL_LIB)
 
 #=======================================================================================================================
 # Build Parameters
 #=======================================================================================================================
 
 export LIBOS ?= catnap
-export CARGO_FEATURES := --features=$(LIBOS)-libos
+export CARGO_FEATURES := --features=$(LIBOS)-libos --no-default-features
 
 # Switch for DPDK
 ifeq ($(LIBOS),catnip)
-DRIVER ?= $(shell [ ! -z "`lspci | grep -E "ConnectX-[4,5]"`" ] && echo mlx5 || echo mlx4)
+DRIVER ?= $(shell [ ! -z "`lspci | grep -E "ConnectX-[4,5,6]"`" ] && echo mlx5 || echo mlx4)
 CARGO_FEATURES += --features=$(DRIVER)
 endif
 
-# Switch for profiler.
-export PROFILER=no
+export PROFILER ?= no
 ifeq ($(PROFILER),yes)
 CARGO_FEATURES += --features=profiler
+endif
+
+export DIRECT_MAPPING ?= not-set
+ifeq ($(DIRECT_MAPPING),yes)
+CARGO_FEATURES += --features=direct-mapping
+else ifneq ($(DIRECT_MAPPING),no)
+ifeq ($(DEBUG),no)
+CARGO_FEATURES += --features=direct-mapping
+endif
 endif
 
 CARGO_FEATURES += $(FEATURES)
 
 #=======================================================================================================================
+# Targets
+#=======================================================================================================================
 
-all: all-libs all-tests all-examples
+all: init | all-libs all-tests all-examples
 
-# Builds documentation.
+init:
+	mkdir -p $(LIBDIR)
+	git config --local core.hooksPath .githooks
+
 doc:
 	$(CARGO) doc $(FLAGS) --no-deps
 
@@ -80,25 +104,25 @@ doc:
 install:
 	mkdir -p $(INSTALL_PREFIX)/include $(INSTALL_PREFIX)/lib
 	cp -rf $(INCDIR)/* $(INSTALL_PREFIX)/include/
-	cp -f  $(DEMIKERNEL_LIB) $(INSTALL_PREFIX)/lib/
-	cp -f $(CURDIR)/scripts/config/default.yaml $(INSTALL_PREFIX)/config.yaml
+	cp -rf  $(LIBDIR)/* $(INSTALL_PREFIX)/lib/
+	cp -f $(CURDIR)/scripts/config-templates/baremetal-config-template.yaml $(INSTALL_PREFIX)/config.yaml
 
 #=======================================================================================================================
 # Libs
 #=======================================================================================================================
 
-# Builds all libraries.
 all-libs: all-libs-demikernel
 
 all-libs-demikernel:
 	@echo "LD_LIBRARY_PATH: $(LD_LIBRARY_PATH)"
 	@echo "PKG_CONFIG_PATH: $(PKG_CONFIG_PATH)"
-	@echo "$(CARGO) build --libs $(CARGO_FEATURES) $(CARGO_FLAGS)"
 	$(CARGO) build --lib $(CARGO_FEATURES) $(CARGO_FLAGS)
+	cp -f $(BUILD_DIR)/$(DEMIKERNEL_LIB) $(LIBDIR)/$(DEMIKERNEL_LIB)
 
 clean-libs: clean-libs-demikernel
 
 clean-libs-demikernel:
+	rm -f $(LIBDIR)/$(DEMIKERNEL_LIB)
 	rm -rf target ; \
 	rm -f Cargo.lock ; \
 	$(CARGO) clean
@@ -107,22 +131,16 @@ clean-libs-demikernel:
 # Tests
 #=======================================================================================================================
 
-# Builds all tests.
 all-tests: all-tests-rust all-tests-c
 
-# Builds all Rust tests.
-all-tests-rust: all-libs
-	@echo "$(CARGO) build --tests $(CARGO_FEATURES) $(CARGO_FLAGS)"
+all-tests-rust:
 	$(CARGO) build --tests $(CARGO_FEATURES) $(CARGO_FLAGS)
 
-# Builds all C tests.
 all-tests-c: all-libs
 	$(MAKE) -C tests all
 
-# Cleans up all build artifactos for tests.
 clean-tests: clean-tests-c
 
-# Cleans up all C build artifacts for tests.
 clean-tests-c:
 	$(MAKE) -C tests clean
 
@@ -130,41 +148,45 @@ clean-tests-c:
 # Examples
 #=======================================================================================================================
 
-# Builds all examples.
 all-examples: all-examples-c all-examples-rust
 
-# Builds all C examples.
-all-examples-c:
+all-examples-c: all-libs
 	$(MAKE) -C examples/c all
 
-# Builds all Rust examples.
 all-examples-rust:
 	$(MAKE) -C examples/rust all
 
-# Cleans all examples.
 clean-examples: clean-examples-c clean-examples-rust
 
-# Cleans all C examples.
 clean-examples-c:
 	$(MAKE) -C examples/c clean
 
-# Cleans all Rust examples.
 clean-examples-rust:
 	$(MAKE) -C examples/rust clean
 
 #=======================================================================================================================
-# Check
+# Benchmarks
 #=======================================================================================================================
 
-# Check code style formatting.
+bench:
+	$(CARGO) bench $(CARGO_FEATURES) $(CARGO_FLAGS) -- --nocapture
+
+all-benchmarks-c: all-libs
+	$(MAKE) -C benchmarks all
+
+clean-benchmarks-c:
+	$(MAKE) -C benchmarks clean
+
+#=======================================================================================================================
+# Code formatting
+#=======================================================================================================================
+
 check-fmt: check-fmt-c check-fmt-rust
 
-# Check code style formatting for C.
 check-fmt-c:
 	$(shell find include/ -name "*.h" -name "*.hxx" -name "*.c" -name "*.cpp" -type f -print0 | xargs -0 clang-format --fallback-style=Microsoft --dry-run -Werror )
 	@exit $(.SHELLSTATUS)
 
-# Check code style formatting for Rust.
 check-fmt-rust:
 	$(CARGO) fmt --all -- --check
 
@@ -172,45 +194,61 @@ check-fmt-rust:
 # Clean
 #=======================================================================================================================
 
-# Cleans up all build artifacts.
 clean: clean-examples clean-tests clean-libs
 
+#=======================================================================================================================
+# Tests
 #=======================================================================================================================
 
 export CONFIG_PATH ?= $(HOME)/config.yaml
 export MTU ?= 1500
-export MSS ?= 1500
 export PEER ?= server
 export TEST ?= udp-push-pop
-export TEST_INTEGRATION ?= tcp-test
-export TIMEOUT ?= 30
+export TEST_INTEGRATION ?= tcp-tests
+export TEST_UNIT ?=
+export TIMEOUT_SECONDS ?= 512
 
-# Runs system tests.
 test-system: test-system-rust
 
-# Rust system tests.
 test-system-rust:
-	timeout $(TIMEOUT) $(BINDIR)/examples/rust/$(TEST).elf $(ARGS)
+	timeout $(TIMEOUT_SECONDS) $(BINDIR)/examples/rust/$(TEST).elf $(ARGS)
 
-# Runs unit tests.
 test-unit: test-unit-rust
 
-# C unit tests.
-test-unit-c: $(BINDIR)/syscalls.elf
-	$(BINDIR)/syscalls.elf
+test-unit-c: all-tests test-unit-c-sizes test-unit-c-syscalls
 
-# Rust unit tests.
-test-unit-rust:
-	$(CARGO) test --lib $(CARGO_FLAGS) $(CARGO_FEATURES) -- --nocapture
-	$(CARGO) test --test udp $(CARGO_FLAGS) $(CARGO_FEATURES) -- --nocapture
-	$(CARGO) test --test tcp $(CARGO_FLAGS) $(CARGO_FEATURES) -- --nocapture
-	$(CARGO) test --test sga $(BUILD) $(CARGO_FEATURES) -- --nocapture --test-threads=1 test_unit_sga_alloc_free_single_small
-	$(CARGO) test --test sga $(BUILD) $(CARGO_FEATURES) -- --nocapture --test-threads=1 test_unit_sga_alloc_free_loop_tight_small
-	$(CARGO) test --test sga $(BUILD) $(CARGO_FEATURES) -- --nocapture --test-threads=1 test_unit_sga_alloc_free_loop_decoupled_small
-	$(CARGO) test --test sga $(BUILD) $(CARGO_FEATURES) -- --nocapture --test-threads=1 test_unit_sga_alloc_free_single_big
-	$(CARGO) test --test sga $(BUILD) $(CARGO_FEATURES) -- --nocapture --test-threads=1 test_unit_sga_alloc_free_loop_tight_big
-	$(CARGO) test --test sga $(BUILD) $(CARGO_FEATURES) -- --nocapture --test-threads=1 test_unit_sga_alloc_free_loop_decoupled_big
+test-unit-c-sizes: all-tests $(BINDIR)/sizes.elf
+	timeout $(TIMEOUT_SECONDS) $(BINDIR)/sizes.elf
 
-# Runs Rust integration tests.
+test-unit-c-syscalls: all-tests $(BINDIR)/syscalls.elf
+	timeout $(TIMEOUT_SECONDS) $(BINDIR)/syscalls.elf
+
+test-unit-rust: test-unit-rust-lib test-unit-rust-udp test-unit-rust-tcp
+	timeout $(TIMEOUT_SECONDS) $(CARGO) test --test sga $(BUILD) $(CARGO_FEATURES) -- --nocapture --test-threads=1 test_unit_sga_alloc_free_single_small
+	timeout $(TIMEOUT_SECONDS) $(CARGO) test --test sga $(BUILD) $(CARGO_FEATURES) -- --nocapture --test-threads=1 test_unit_sga_alloc_free_loop_tight_small
+	timeout $(TIMEOUT_SECONDS) $(CARGO) test --test sga $(BUILD) $(CARGO_FEATURES) -- --nocapture --test-threads=1 test_unit_sga_alloc_free_loop_decoupled_small
+	timeout $(TIMEOUT_SECONDS) $(CARGO) test --test sga $(BUILD) $(CARGO_FEATURES) -- --nocapture --test-threads=1 test_unit_sga_alloc_free_single_big
+	timeout $(TIMEOUT_SECONDS) $(CARGO) test --test sga $(BUILD) $(CARGO_FEATURES) -- --nocapture --test-threads=1 test_unit_sga_alloc_free_loop_tight_big
+	timeout $(TIMEOUT_SECONDS) $(CARGO) test --test sga $(BUILD) $(CARGO_FEATURES) -- --nocapture --test-threads=1 test_unit_sga_alloc_free_loop_decoupled_big
+
+test-unit-rust-lib: all-tests-rust
+	timeout $(TIMEOUT_SECONDS) $(CARGO) test --lib $(CARGO_FLAGS) $(CARGO_FEATURES) -- --nocapture $(TEST_UNIT)
+
+test-unit-rust-udp: all-tests-rust
+	timeout $(TIMEOUT_SECONDS) $(CARGO) test --test udp $(CARGO_FLAGS) $(CARGO_FEATURES) -- --nocapture $(TEST_UNIT)
+
+test-unit-rust-tcp: all-tests-rust
+	timeout $(TIMEOUT_SECONDS) $(CARGO) test --test tcp $(CARGO_FLAGS) $(CARGO_FEATURES) -- --nocapture $(TEST_UNIT)
+
 test-integration-rust:
-	$(CARGO) test --test $(TEST_INTEGRATION) $(CARGO_FLAGS) $(CARGO_FEATURES) -- $(ARGS)
+	timeout $(TIMEOUT_SECONDS) $(CARGO) test --test $(TEST_INTEGRATION) $(CARGO_FLAGS) $(CARGO_FEATURES) -- $(ARGS)
+
+test-clean:
+	rm -f /dev/shm/demikernel-*
+
+#=======================================================================================================================
+# Benchmarks
+#=======================================================================================================================
+
+run-benchmarks-c: all-benchmarks-c $(BINDIR)/syscalls.elf
+	timeout $(TIMEOUT_SECONDS) $(BINDIR)/benchmarks.elf

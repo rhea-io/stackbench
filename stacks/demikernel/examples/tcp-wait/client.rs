@@ -5,21 +5,14 @@
 // Imports
 //======================================================================================================================
 
+use crate::TIMEOUT_SECONDS;
 use ::anyhow::Result;
 use ::demikernel::{
     demi_sgarray_t,
-    runtime::types::{
-        demi_opcode_t,
-        demi_qresult_t,
-    },
-    LibOS,
-    QDesc,
-    QToken,
+    runtime::types::{demi_opcode_t, demi_qresult_t},
+    LibOS, QDesc, QToken,
 };
-use ::std::{
-    net::SocketAddrV4,
-    slice,
-};
+use ::std::{net::SocketAddr, slice};
 
 //======================================================================================================================
 // Constants
@@ -29,7 +22,7 @@ use ::std::{
 pub const AF_INET: i32 = windows::Win32::Networking::WinSock::AF_INET.0 as i32;
 
 #[cfg(target_os = "windows")]
-pub const SOCK_STREAM: i32 = windows::Win32::Networking::WinSock::SOCK_STREAM as i32;
+pub const SOCK_STREAM: i32 = windows::Win32::Networking::WinSock::SOCK_STREAM.0 as i32;
 
 #[cfg(target_os = "linux")]
 pub const AF_INET: i32 = libc::AF_INET;
@@ -45,7 +38,7 @@ pub struct TcpClient {
     /// Underlying libOS.
     libos: LibOS,
     /// Address of remote peer.
-    remote: SocketAddrV4,
+    remote: SocketAddr,
     /// Number of clients.
     nclients: usize,
     /// Socket queue descriptor.
@@ -57,7 +50,7 @@ pub struct TcpClient {
 //======================================================================================================================
 
 impl TcpClient {
-    pub fn new(libos: LibOS, remote: SocketAddrV4, nclients: usize) -> Result<Self> {
+    pub fn new(libos: LibOS, remote: SocketAddr, nclients: usize) -> Result<Self> {
         println!("Connecting to: {:?}", remote);
         Ok(Self {
             libos,
@@ -75,16 +68,17 @@ impl TcpClient {
             let async_close_qt: QToken = self.libos.async_close(self.sockqd.expect("should be a valid socket"))?;
 
             // Wait for async_close().
-            match self.libos.wait(async_close_qt, None) {
+            match self.libos.wait(async_close_qt, Some(TIMEOUT_SECONDS)) {
                 Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_CLOSE && qr.qr_ret == 0 => self.sockqd = None,
                 Ok(_) => anyhow::bail!("wait() should succeed with async_close()"),
                 Err(_) => anyhow::bail!("wait() should succeed with async_close()"),
             }
 
             // Wait for push().
-            match self.libos.wait(push_qt, None) {
+            match self.libos.wait(push_qt, Some(TIMEOUT_SECONDS)) {
                 Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_PUSH && qr.qr_ret == 0 => {},
-                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_FAILED && qr.qr_ret == libc::ECANCELED => {},
+                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_FAILED && qr.qr_ret == libc::ECANCELED as i64 => {},
+                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_FAILED && qr.qr_ret == libc::EBADF as i64 => {},
                 _ => anyhow::bail!("wait() should succeed with push() after async_close()"),
             }
         }
@@ -100,17 +94,32 @@ impl TcpClient {
             let async_close_qt: QToken = self.libos.async_close(self.sockqd.expect("should be a valid socket"))?;
 
             // Wait for async_close().
-            match self.libos.wait(async_close_qt, None) {
+            match self.libos.wait(async_close_qt, Some(TIMEOUT_SECONDS)) {
                 Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_CLOSE && qr.qr_ret == 0 => self.sockqd = None,
                 Ok(_) => anyhow::bail!("wait() should succeed with async_close()"),
                 Err(_) => anyhow::bail!("wait() should succeed with async_close()"),
             }
 
             // Wait for pop().
-            match self.libos.wait(pop_qt, None) {
-                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_POP && qr.qr_ret == 0 => {},
-                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_FAILED && qr.qr_ret == libc::ECANCELED => {},
-                _ => anyhow::bail!("wait() should not succeed with pop() after close()"),
+            match self.libos.wait(pop_qt, Some(TIMEOUT_SECONDS)) {
+                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_POP && qr.qr_ret == 0 => {
+                    let sga: demi_sgarray_t = unsafe { qr.qr_value.sga };
+                    let data_len_bytes: u32 = sga.segments[0].data_len_bytes;
+                    self.libos.sgafree(sga)?;
+                    if data_len_bytes == 0 {
+                        // In this testing program, the server does not terminate the connection before the client does.
+                        // Therefore, pop() cannot successfully receive a zero-length scatter-gather array.
+                        anyhow::bail!("pop() should not sucessfully terminate");
+                    } else {
+                        // In this testing program, the server does not send any data before the client does.
+                        // Therefore, pop() cannot successfully receive any data.
+                        anyhow::bail!("pop() should not sucessfully receive any data");
+                    }
+                },
+                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_FAILED && qr.qr_ret == libc::ECANCELED as i64 => {},
+                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_FAILED && qr.qr_ret == libc::EBADF as i64 => {},
+                Ok(_) => anyhow::bail!("wait() should not succeed with pop() after close()"),
+                Err(_) => anyhow::bail!("wait() should not fail"),
             }
         }
 
@@ -131,9 +140,10 @@ impl TcpClient {
             }
 
             // Wait for push().
-            match self.libos.wait(push_qt, None) {
+            match self.libos.wait(push_qt, Some(TIMEOUT_SECONDS)) {
                 Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_PUSH && qr.qr_ret == 0 => {},
-                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_FAILED && qr.qr_ret == libc::ECANCELED => {},
+                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_FAILED && qr.qr_ret == libc::ECANCELED as i64 => {},
+                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_FAILED && qr.qr_ret == libc::EBADF as i64 => {},
                 _ => anyhow::bail!("wait() should not succeed with push() after close()"),
             }
         }
@@ -156,10 +166,25 @@ impl TcpClient {
             }
 
             // Wait for pop().
-            match self.libos.wait(pop_qt, None) {
-                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_POP && qr.qr_ret == 0 => {},
-                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_FAILED && qr.qr_ret == libc::ECANCELED => {},
-                _ => anyhow::bail!("wait() should not succeed with pop() after close()"),
+            match self.libos.wait(pop_qt, Some(TIMEOUT_SECONDS)) {
+                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_POP && qr.qr_ret == 0 => {
+                    let sga: demi_sgarray_t = unsafe { qr.qr_value.sga };
+                    let data_len_bytes: u32 = sga.segments[0].data_len_bytes;
+                    self.libos.sgafree(sga)?;
+                    if data_len_bytes == 0 {
+                        // In this testing program, the server does not terminate the connection before the client does.
+                        // Therefore, pop() cannot successfully receive a zero-length scatter-gather array.
+                        anyhow::bail!("pop() should not sucessfully terminate");
+                    } else {
+                        // In this testing program, the server does not send any data before the client does.
+                        // Therefore, pop() cannot successfully receive any data.
+                        anyhow::bail!("pop() should not sucessfully receive any data");
+                    }
+                },
+                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_FAILED && qr.qr_ret == libc::ECANCELED as i64 => {},
+                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_FAILED && qr.qr_ret == libc::EBADF as i64 => {},
+                Ok(_) => anyhow::bail!("wait() should not succeed with pop() after close()"),
+                Err(_) => anyhow::bail!("wait() should not fail"),
             }
         }
 
@@ -174,14 +199,15 @@ impl TcpClient {
             let async_close_qt: QToken = self.libos.async_close(self.sockqd.expect("should be a valid socket"))?;
 
             // Wait for push().
-            match self.libos.wait(push_qt, None) {
+            match self.libos.wait(push_qt, Some(TIMEOUT_SECONDS)) {
                 Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_PUSH && qr.qr_ret == 0 => {},
-                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_FAILED && qr.qr_ret == libc::ECANCELED => {},
+                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_FAILED && qr.qr_ret == libc::ECANCELED as i64 => {},
+                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_FAILED && qr.qr_ret == libc::EBADF as i64 => {},
                 _ => anyhow::bail!("wait() should succeed with push() after issuing async_close()"),
             }
 
             // Wait for async_close().
-            match self.libos.wait(async_close_qt, None) {
+            match self.libos.wait(async_close_qt, Some(TIMEOUT_SECONDS)) {
                 Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_CLOSE && qr.qr_ret == 0 => {
                     self.sockqd = None;
                 },
@@ -201,14 +227,28 @@ impl TcpClient {
             let async_close_qt: QToken = self.libos.async_close(self.sockqd.expect("should be a valid socket"))?;
 
             // Wait for pop().
-            match self.libos.wait(pop_qt, None) {
-                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_POP && qr.qr_ret == 0 => {},
-                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_FAILED && qr.qr_ret == libc::ECANCELED => {},
-                _ => anyhow::bail!("wait() should not succeed with pop() after close()"),
+            match self.libos.wait(pop_qt, Some(TIMEOUT_SECONDS)) {
+                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_POP && qr.qr_ret == 0 => {
+                    let sga: demi_sgarray_t = unsafe { qr.qr_value.sga };
+                    let data_len_bytes: u32 = sga.segments[0].data_len_bytes;
+                    self.libos.sgafree(sga)?;
+                    if data_len_bytes == 0 {
+                        // In this testing program, the server does not terminate the connection before the client does.
+                        // Therefore, pop() cannot successfully receive a zero-length scatter-gather array.
+                        anyhow::bail!("pop() should not sucessfully terminate");
+                    } else {
+                        // In this testing program, the server does not send any data before the client does.
+                        // Therefore, pop() cannot successfully receive any data.
+                        anyhow::bail!("pop() should not sucessfully receive any data");
+                    }
+                },
+                Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_FAILED && is_closed(qr.qr_ret) => {},
+                Ok(_) => anyhow::bail!("wait() should not succeed with pop() after close()"),
+                Err(_) => anyhow::bail!("wait() should not fail"),
             }
 
             // Wait for async_close().
-            match self.libos.wait(async_close_qt, None) {
+            match self.libos.wait(async_close_qt, Some(TIMEOUT_SECONDS)) {
                 Ok(qr) if qr.qr_opcode == demi_opcode_t::DEMI_OPC_CLOSE && qr.qr_ret == 0 => {
                     self.sockqd = None;
                 },
@@ -227,11 +267,11 @@ impl TcpClient {
         };
 
         // Ensure that scatter-gather array has the requested size.
-        assert!(sga.sga_segs[0].sgaseg_len as usize == size);
+        assert!(sga.segments[0].data_len_bytes as usize == size);
 
         // Fill in scatter-gather array.
-        let ptr: *mut u8 = sga.sga_segs[0].sgaseg_buf as *mut u8;
-        let len: usize = sga.sga_segs[0].sgaseg_len as usize;
+        let ptr: *mut u8 = sga.segments[0].data_buf_ptr as *mut u8;
+        let len: usize = sga.segments[0].data_len_bytes as usize;
         let slice: &mut [u8] = unsafe { slice::from_raw_parts_mut(ptr, len) };
         slice.fill(value);
 
@@ -243,15 +283,19 @@ impl TcpClient {
         const BUFSIZE: usize = 64;
         let sga: demi_sgarray_t = self.make_sgarray(BUFSIZE, fill_char)?;
         let qt: QToken = self.libos.push(self.sockqd.expect("should be a valid socket"), &sga)?;
+        // Ok to immediately free sga because the push has cloned the reference and will not free it until the push
+        // completes.
+        self.libos.sgafree(sga)?;
         Ok(qt)
     }
 
     fn connect_to_server(&mut self, num_clients: usize) -> Result<()> {
         self.sockqd = Some(self.libos.socket(AF_INET, SOCK_STREAM, 0)?);
+
         let qt: QToken = self
             .libos
             .connect(self.sockqd.expect("should be a valid socket"), self.remote)?;
-        let qr: demi_qresult_t = self.libos.wait(qt, None)?;
+        let qr: demi_qresult_t = self.libos.wait(qt, Some(TIMEOUT_SECONDS))?;
         match qr.qr_opcode {
             demi_opcode_t::DEMI_OPC_CONNECT => {
                 println!("{} clients connected", num_clients + 1);
@@ -260,6 +304,17 @@ impl TcpClient {
             qr_opcode => anyhow::bail!("unexpected result (qr_opcode={:?})", qr_opcode),
         }
         Ok(())
+    }
+}
+
+//======================================================================================================================
+// Standalone functions
+//======================================================================================================================
+
+fn is_closed(ret: i64) -> bool {
+    match ret as i32 {
+        libc::ECONNRESET | libc::ENOTCONN | libc::ECANCELED | libc::EBADF => true,
+        _ => false,
     }
 }
 

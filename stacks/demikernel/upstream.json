@@ -2,10 +2,10 @@
   "sources": [
     {
       "dir": ".",
-      "url": "https://github.com/demikernel/demikernel",
-      "rev": "eff97bafddf6aaab2a58ec98894c70fd91e8c441",
+      "url": "https://github.com/microsoft/demikernel",
+      "rev": "4974d516f5a08bdd0652cd608f1f047adb17402f",
       "fetch": "git",
-      "hash": "sha256-YLYucX/R7FUfFHBHOv/LeAHAq+o/w5vN99WmTLP2NL4="
+      "hash": "sha256-MmrmqHg8SEgOKqn29hvTJ7ltyKDVoXMy11oE2/qf2xY="
     }
   ]
 }

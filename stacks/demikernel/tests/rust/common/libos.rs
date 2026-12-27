@@ -1,98 +1,84 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//==============================================================================
+//======================================================================================================================
 // Imports
-//==============================================================================
+//======================================================================================================================
 
-use super::runtime::DummyRuntime;
+use crate::common::runtime::SharedDummyRuntime;
+use ::arrayvec::ArrayVec;
+use ::crossbeam_channel::{Receiver, Sender};
 use ::demikernel::{
-    inetstack::InetStack,
+    demi_sgarray_t,
+    demikernel::{config::Config, libos::network::libos::SharedNetworkLibOS},
+    inetstack::{consts::MAX_HEADER_SIZE, SharedInetStack},
     runtime::{
         fail::Fail,
         logging,
-        memory::DemiBuffer,
-        network::{
-            config::{
-                ArpConfig,
-                TcpConfig,
-                UdpConfig,
-            },
-            types::MacAddress,
-        },
-        timer::TimerRc,
+        memory::{into_sgarray, DemiBuffer},
+        types::DEMI_SGARRAY_MAXLEN,
+        QDesc, QToken, SharedDemiRuntime,
     },
+    OperationResult,
 };
-use crossbeam_channel::{
-    Receiver,
-    Sender,
-};
-use demikernel::scheduler::scheduler::Scheduler;
-use std::{
-    collections::HashMap,
-    net::Ipv4Addr,
-    rc::Rc,
-    time::{
-        Duration,
-        Instant,
-    },
+use ::std::{
+    ops::{Deref, DerefMut},
+    time::Duration,
 };
 
-//==============================================================================
+//======================================================================================================================
 // Structures
-//==============================================================================
+//======================================================================================================================
+pub struct DummyLibOS(SharedNetworkLibOS<SharedInetStack>);
 
-pub struct DummyLibOS {}
-
-//==============================================================================
-// Associated Functons
-//==============================================================================
+//======================================================================================================================
+// Associate Functions
+//======================================================================================================================
 
 impl DummyLibOS {
     /// Initializes the libOS.
-    pub fn new(
-        link_addr: MacAddress,
-        ipv4_addr: Ipv4Addr,
-        tx: Sender<DemiBuffer>,
-        rx: Receiver<DemiBuffer>,
-        arp: HashMap<Ipv4Addr, MacAddress>,
-    ) -> Result<InetStack, Fail> {
-        let now: Instant = Instant::now();
-        let rt: Rc<DummyRuntime> = Rc::new(DummyRuntime::new(now, rx, tx));
-        let arp_options: ArpConfig = ArpConfig::new(
-            Some(Duration::from_secs(600)),
-            Some(Duration::from_secs(1)),
-            Some(2),
-            Some(arp.clone()),
-            Some(false),
-        );
-        let udp_config: UdpConfig = UdpConfig::default();
-        let tcp_config: TcpConfig = TcpConfig::default();
-        let scheduler: Scheduler = rt.scheduler.clone();
-        let clock: TimerRc = rt.clock.clone();
-        let rng_seed: [u8; 32] = [0; 32];
+    pub fn new(config_path: &str, tx: Sender<DemiBuffer>, rx: Receiver<DemiBuffer>) -> Result<Self, Fail> {
+        let config: Config = Config::new(config_path.to_string())?;
+        let runtime: SharedDemiRuntime = SharedDemiRuntime::default();
+        let network: SharedDummyRuntime = SharedDummyRuntime::new(rx, tx);
+
         logging::initialize();
-        InetStack::new(
-            rt,
-            scheduler,
-            clock,
-            link_addr,
-            ipv4_addr,
-            udp_config,
-            tcp_config,
-            rng_seed,
-            arp_options,
-        )
+        let transport = SharedInetStack::new(&config, runtime.clone(), network)?;
+        Ok(Self(SharedNetworkLibOS::<SharedInetStack>::new(runtime, transport)))
     }
 
-    /// Cooks a buffer.
-    pub fn cook_data(size: usize) -> DemiBuffer {
+    pub fn prepare_dummy_buffer(&self, size: usize) -> Result<demi_sgarray_t, Fail> {
         let fill_char: u8 = b'a';
 
-        let mut buf: DemiBuffer = DemiBuffer::new(size as u16);
+        let mut buf: DemiBuffer = DemiBuffer::new_with_headroom(size as u16, MAX_HEADER_SIZE as u16);
         for a in &mut buf[..] {
             *a = fill_char;
         }
-        buf
+        let mut bufs: ArrayVec<DemiBuffer, DEMI_SGARRAY_MAXLEN> = ArrayVec::new();
+        bufs.push(buf);
+        let data: demi_sgarray_t = into_sgarray(bufs)?;
+        Ok(data)
+    }
+
+    pub fn wait(&mut self, qt: QToken, timeout: Duration) -> Result<(QDesc, OperationResult), Fail> {
+        self.runtime().wait(qt, timeout)
+    }
+}
+
+//======================================================================================================================
+// Trait Implementations
+//======================================================================================================================
+
+impl Deref for DummyLibOS {
+    type Target = SharedNetworkLibOS<SharedInetStack>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for DummyLibOS {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
     }
 }

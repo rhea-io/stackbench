@@ -1,37 +1,26 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-#![cfg_attr(feature = "strict", deny(warnings))]
 #![deny(clippy::all)]
-#![feature(drain_filter)]
-#![feature(hash_drain_filter)]
+#![feature(extract_if)]
+#![feature(hash_extract_if)]
 
 //======================================================================================================================
 // Imports
 //======================================================================================================================
 
 use anyhow::Result;
-use clap::{
-    Arg,
-    ArgMatches,
-    Command,
-};
+use clap::{Arg, ArgMatches, Command};
 use client::TcpEchoClient;
-use demikernel::{
-    LibOS,
-    LibOSName,
-};
+use demikernel::{LibOS, LibOSName};
 use server::TcpEchoServer;
-use std::{
-    net::SocketAddrV4,
-    str::FromStr,
-};
+use std::{net::SocketAddr, str::FromStr, thread, thread::JoinHandle, time::Duration};
 
 #[cfg(target_os = "windows")]
 pub const AF_INET: i32 = windows::Win32::Networking::WinSock::AF_INET.0 as i32;
 
 #[cfg(target_os = "windows")]
-pub const SOCK_STREAM: i32 = windows::Win32::Networking::WinSock::SOCK_STREAM as i32;
+pub const SOCK_STREAM: i32 = windows::Win32::Networking::WinSock::SOCK_STREAM.0 as i32;
 
 #[cfg(target_os = "linux")]
 pub const AF_INET: i32 = libc::AF_INET;
@@ -43,6 +32,12 @@ mod client;
 mod server;
 
 //======================================================================================================================
+// Constants
+//======================================================================================================================
+
+const TIMEOUT_SECONDS: Duration = Duration::from_secs(256);
+
+//======================================================================================================================
 // Program Arguments
 //======================================================================================================================
 
@@ -52,13 +47,15 @@ pub struct ProgramArguments {
     /// Run mode.
     run_mode: Option<String>,
     /// Socket IPv4 address.
-    addr: SocketAddrV4,
+    addr: SocketAddr,
     /// Buffer size (in bytes).
     bufsize: Option<usize>,
     /// Number of requests.
     nrequests: Option<usize>,
     /// Number of clients.
     nclients: Option<usize>,
+    /// Number of threads.
+    nthreads: Option<usize>,
     /// Log interval.
     log_interval: Option<u64>,
     /// Peer type.
@@ -68,10 +65,8 @@ pub struct ProgramArguments {
 /// Associate functions for Program Arguments
 impl ProgramArguments {
     /// Parses the program arguments from the command line interface.
-    pub fn new(app_name: &'static str, app_author: &'static str, app_about: &'static str) -> Result<Self> {
+    pub fn new(app_name: &'static str) -> Result<Self> {
         let matches: ArgMatches = Command::new(app_name)
-            .author(app_author)
-            .about(app_about)
             .arg(
                 Arg::new("addr")
                     .long("address")
@@ -103,7 +98,15 @@ impl ProgramArguments {
                     .value_parser(clap::value_parser!(usize))
                     .required(false)
                     .value_name("NUMBER")
-                    .help("Sets number of clients"),
+                    .help("Sets number of clients (per thread)"),
+            )
+            .arg(
+                Arg::new("nthreads")
+                    .long("nthreads")
+                    .value_parser(clap::value_parser!(usize))
+                    .required(false)
+                    .value_name("NUMBER")
+                    .help("Sets number of threads"),
             )
             .arg(
                 Arg::new("nrequests")
@@ -132,9 +135,9 @@ impl ProgramArguments {
             .get_matches();
 
         // Socket address.
-        let addr: SocketAddrV4 = {
+        let addr: SocketAddr = {
             let addr: &String = matches.get_one::<String>("addr").expect("missing address");
-            SocketAddrV4::from_str(addr)?
+            SocketAddr::from_str(addr)?
         };
 
         // Default arguments.
@@ -144,6 +147,7 @@ impl ProgramArguments {
             bufsize: None,
             nrequests: None,
             nclients: None,
+            nthreads: None,
             log_interval: None,
             peer_type: "server".to_string(),
         };
@@ -174,6 +178,13 @@ impl ProgramArguments {
             }
         }
 
+        // Number of clients.
+        if let Some(nthreads) = matches.get_one::<usize>("nthreads") {
+            if *nthreads > 0 {
+                args.nthreads = Some(*nthreads);
+            }
+        }
+
         // Log interval.
         if let Some(log_interval) = matches.get_one::<u64>("log") {
             if *log_interval > 0 {
@@ -196,44 +207,96 @@ impl ProgramArguments {
     }
 }
 
+fn start_server_thread(
+    libos_name: LibOSName,
+    addr: SocketAddr,
+    log_interval: Option<u64>,
+) -> Result<JoinHandle<Result<()>>> {
+    Ok(thread::spawn(move || -> Result<()> {
+        let libos: LibOS = match LibOS::new(libos_name, None) {
+            Ok(libos) => libos,
+            Err(e) => anyhow::bail!("failed to initialize libos: {:?}", e.cause),
+        };
+        let mut server: TcpEchoServer = TcpEchoServer::new(libos, addr)?;
+        server.run(log_interval)
+    }))
+}
+
+fn start_client_thread(
+    libos_name: LibOSName,
+    nclients: usize,
+    nrequests: Option<usize>,
+    bufsize: usize,
+    run_mode: &String,
+    addr: SocketAddr,
+    log_interval: Option<u64>,
+) -> Result<JoinHandle<Result<()>>> {
+    match run_mode.as_str() {
+        "sequential" => Ok(thread::spawn(move || -> Result<()> {
+            let libos: LibOS = match LibOS::new(libos_name, None) {
+                Ok(libos) => libos,
+                Err(e) => anyhow::bail!("failed to initialize libos: {:?}", e.cause),
+            };
+            let mut client: TcpEchoClient = TcpEchoClient::new(libos, bufsize, addr)?;
+            client.run_sequential(log_interval, nclients, nrequests)
+        })),
+        "concurrent" => Ok(thread::spawn(move || -> Result<()> {
+            let libos: LibOS = match LibOS::new(libos_name, None) {
+                Ok(libos) => libos,
+                Err(e) => anyhow::bail!("failed to initialize libos: {:?}", e.cause),
+            };
+            let mut client: TcpEchoClient = TcpEchoClient::new(libos, bufsize, addr)?;
+            client.run_concurrent(log_interval, nclients, nrequests)
+        })),
+        _ => anyhow::bail!("invalid run mode"),
+    }
+}
 //======================================================================================================================
 
 fn main() -> Result<()> {
-    let args: ProgramArguments = ProgramArguments::new(
-        "tcp-echo",
-        "Pedro Henrique Penna <ppenna@microsoft.com>",
-        "Echoes TCP packets.",
-    )?;
+    let args: ProgramArguments = ProgramArguments::new("tcp-echo")?;
 
     let libos_name: LibOSName = match LibOSName::from_env() {
         Ok(libos_name) => libos_name.into(),
         Err(e) => anyhow::bail!("{:?}", e),
     };
-    let libos: LibOS = match LibOS::new(libos_name) {
-        Ok(libos) => libos,
-        Err(e) => anyhow::bail!("failed to initialize libos: {:?}", e.cause),
-    };
 
+    let mut threads = vec![];
     match args.peer_type.as_str() {
         "server" => {
-            let mut server: TcpEchoServer = TcpEchoServer::new(libos, args.addr)?;
-            server.run(args.log_interval)?;
+            // Multi-threaded server is only supported by Catnap.
+            // TODO: Check/add support for other libOSes.
+            let nthreads: usize = match libos_name {
+                LibOSName::Catnap => args.nthreads.unwrap_or(1),
+                _ => 1,
+            };
+            for _ in 0..nthreads {
+                if let Ok(handle) = start_server_thread(libos_name, args.addr, args.log_interval) {
+                    threads.push(handle)
+                }
+            }
         },
         "client" => {
-            let mut client: TcpEchoClient = TcpEchoClient::new(
-                libos,
-                args.bufsize.ok_or(anyhow::anyhow!("missing buffer size"))?,
-                args.addr,
-            )?;
-            let nclients: usize = args.nclients.ok_or(anyhow::anyhow!("missing number of clients"))?;
-            match args.run_mode.ok_or(anyhow::anyhow!("missing run mode"))?.as_str() {
-                "sequential" => client.run_sequential(args.log_interval, nclients, args.nrequests)?,
-                "concurrent" => client.run_concurrent(args.log_interval, nclients, args.nrequests)?,
-                _ => anyhow::bail!("invalid run mode"),
+            let run_mode: String = args.run_mode.ok_or(anyhow::anyhow!("missing run mode"))?;
+            for _ in 0..args.nthreads.unwrap_or(1) {
+                if let Ok(handle) = start_client_thread(
+                    libos_name,
+                    args.nclients.ok_or(anyhow::anyhow!("missing number of clients"))?,
+                    args.nrequests,
+                    args.bufsize.ok_or(anyhow::anyhow!("missing buffer size"))?,
+                    &run_mode,
+                    args.addr,
+                    args.log_interval,
+                ) {
+                    threads.push(handle);
+                }
             }
         },
         _ => todo!(),
     }
 
+    for handle in threads {
+        handle.join().unwrap()?;
+    }
     Ok(())
 }

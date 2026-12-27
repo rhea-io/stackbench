@@ -5,32 +5,26 @@
 // Imports
 //======================================================================================================================
 
+use crate::TIMEOUT_SECONDS;
 use anyhow::Result;
 use demikernel::{
     demi_sgarray_t,
-    runtime::types::{
-        demi_opcode_t,
-        demi_qresult_t,
-    },
-    LibOS,
-    QDesc,
-    QToken,
+    runtime::types::{demi_opcode_t, demi_qresult_t},
+    LibOS, QDesc, QToken,
 };
+use histogram::Histogram;
 use std::{
     collections::HashMap,
-    net::SocketAddrV4,
+    net::SocketAddr,
     slice,
-    time::{
-        Duration,
-        Instant,
-    },
+    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "windows")]
 pub const AF_INET: i32 = windows::Win32::Networking::WinSock::AF_INET.0 as i32;
 
 #[cfg(target_os = "windows")]
-pub const SOCK_STREAM: i32 = windows::Win32::Networking::WinSock::SOCK_STREAM as i32;
+pub const SOCK_STREAM: i32 = windows::Win32::Networking::WinSock::SOCK_STREAM.0 as i32;
 
 #[cfg(target_os = "linux")]
 pub const AF_INET: i32 = libc::AF_INET;
@@ -48,7 +42,7 @@ pub struct TcpEchoClient {
     libos: LibOS,
     /// Buffer size.
     bufsize: usize,
-    /// Number of packets echoed back.
+    /// Number of packets echoed back since last log period.
     nechoed: usize,
     /// Number of bytes transferred.
     nbytes: usize,
@@ -57,11 +51,13 @@ pub struct TcpEchoClient {
     /// Set of connected clients.
     clients: HashMap<QDesc, (Vec<u8>, usize)>,
     /// Address of remote peer.
-    remote: SocketAddrV4,
+    remote: SocketAddr,
     /// List of pending operations.
     qts: Vec<QToken>,
-    /// Reverse lookup table of pending operations.
-    qts_reverse: HashMap<QToken, QDesc>,
+    /// Start time.
+    start: Instant,
+    /// Statistics.
+    stats: Histogram,
 }
 
 //======================================================================================================================
@@ -69,8 +65,7 @@ pub struct TcpEchoClient {
 //======================================================================================================================
 
 impl TcpEchoClient {
-    /// Instantiates a new TCP echo client.
-    pub fn new(libos: LibOS, bufsize: usize, remote: SocketAddrV4) -> Result<Self> {
+    pub fn new(libos: LibOS, bufsize: usize, remote: SocketAddr) -> Result<Self> {
         return Ok(Self {
             libos,
             bufsize,
@@ -80,8 +75,90 @@ impl TcpEchoClient {
             npushed: 0,
             clients: HashMap::default(),
             qts: Vec::default(),
-            qts_reverse: HashMap::default(),
+            start: Instant::now(),
+            stats: Histogram::new(7, 64)?,
         });
+    }
+
+    pub fn run_main_loop(
+        &mut self,
+        log_interval: Option<u64>,
+        nclients: usize,
+        nrequests: Option<usize>,
+        connect_handler: fn(&mut TcpEchoClient, &demi_qresult_t) -> Result<()>,
+    ) -> Result<()> {
+        println!("HEADERS:tx,rx,rps,p50,p90,p99,p99.9,p99.99,p99.999,p99.9999,p100");
+
+        let mut last_log: Instant = Instant::now();
+
+        loop {
+            // Stop: enough packets were echoed.
+            if let Some(nrequests) = nrequests {
+                if self.nbytes >= nclients * self.bufsize * nrequests {
+                    println!("INFO: stopping, {} bytes transferred", self.nbytes);
+                    break;
+                }
+            }
+
+            // Stop: all clients were disconnected.
+            if self.clients.len() == 0 {
+                println!(
+                    "INFO: stopping, all clients disconnected {} bytes transferred",
+                    self.nbytes
+                );
+                break;
+            }
+
+            // Dump statistics.
+            if let Some(log_interval) = log_interval {
+                if last_log.elapsed() > Duration::from_secs(log_interval) {
+                    let time_elapsed: f64 = (Instant::now() - last_log).as_secs() as f64;
+                    let rps: f64 = self.nechoed as f64 / time_elapsed;
+                    println!(
+                        "METRICS:{:?},{:?},{:2?},{:?},{:?},{:?},{:?},{:?},{:?},{:?},{:?}",
+                        self.npushed,
+                        self.nechoed,
+                        rps,
+                        self.stats.percentile(50.0)?.unwrap().start(),
+                        self.stats.percentile(90.0)?.unwrap().start(),
+                        self.stats.percentile(99.0)?.unwrap().start(),
+                        self.stats.percentile(99.9)?.unwrap().start(),
+                        self.stats.percentile(99.99)?.unwrap().start(),
+                        self.stats.percentile(99.999)?.unwrap().start(),
+                        self.stats.percentile(99.9999)?.unwrap().start(),
+                        self.stats.percentile(100.0)?.unwrap().start(),
+                    );
+                    last_log = Instant::now();
+                    self.nechoed = 0;
+                    self.npushed = 0;
+                }
+            }
+
+            let qr: demi_qresult_t = {
+                let (index, qr): (usize, demi_qresult_t) = self.libos.wait_any(&self.qts, Some(TIMEOUT_SECONDS))?;
+                self.qts.remove(index);
+                qr
+            };
+
+            // Parse result.
+            match qr.qr_opcode {
+                demi_opcode_t::DEMI_OPC_PUSH => self.handle_push(&qr)?,
+                demi_opcode_t::DEMI_OPC_POP => self.handle_pop(&qr)?,
+                demi_opcode_t::DEMI_OPC_FAILED => self.handle_fail(&qr)?,
+                demi_opcode_t::DEMI_OPC_INVALID => Self::handle_unexpected("invalid", &qr)?,
+                demi_opcode_t::DEMI_OPC_CLOSE => Self::handle_unexpected("close", &qr)?,
+                demi_opcode_t::DEMI_OPC_CONNECT => connect_handler(self, &qr)?,
+                demi_opcode_t::DEMI_OPC_ACCEPT => Self::handle_unexpected("accept", &qr)?,
+            }
+        }
+
+        // Close all connections.
+        for (qd, _) in self.clients.drain().collect::<Vec<_>>() {
+            self.libos.close(qd)?;
+            println!("INFO: {} clients connected", self.clients.len());
+        }
+
+        Ok(())
     }
 
     /// Runs the target TCP echo client.
@@ -91,18 +168,14 @@ impl TcpEchoClient {
         nclients: usize,
         nrequests: Option<usize>,
     ) -> Result<()> {
-        let start: Instant = Instant::now();
-        let mut last_log: Instant = Instant::now();
-
         // Open all connections.
         for _ in 0..nclients {
             let sockqd: QDesc = self.libos.socket(AF_INET, SOCK_STREAM, 0)?;
+
             self.clients.insert(sockqd, (vec![0; self.bufsize], 0));
             let qt: QToken = self.libos.connect(sockqd, self.remote)?;
-            let qr: demi_qresult_t = self.libos.wait(qt, None)?;
+            let qr: demi_qresult_t = self.libos.wait(qt, Some(TIMEOUT_SECONDS))?;
             if qr.qr_opcode != demi_opcode_t::DEMI_OPC_CONNECT {
-                // Close any open sockets.
-                // FIXME: https://github.com/demikernel/demikernel/issues/642
                 anyhow::bail!("failed to connect to server")
             }
 
@@ -110,62 +183,14 @@ impl TcpEchoClient {
 
             // Push first request.
             self.issue_push(sockqd)?;
-            // If there are errors, close open sockets and exit.
-            // FIXME: https://github.com/demikernel/demikernel/issues/642
         }
 
-        loop {
-            // Stop: enough packets were echoed.
-            if let Some(nrequests) = nrequests {
-                if self.nechoed >= nrequests {
-                    break;
-                }
-            }
-
-            // Stop: all clients ere disconnected.
-            if self.clients.len() == 0 {
-                break;
-            }
-
-            // Dump statistics.
-            if let Some(log_interval) = log_interval {
-                if last_log.elapsed() > Duration::from_secs(log_interval) {
-                    let time_elapsed: u64 = (Instant::now() - start).as_secs() as u64;
-                    let nrequests: u64 = (self.nbytes / self.bufsize) as u64;
-                    let rps: u64 = nrequests / time_elapsed;
-                    println!("INFO: {:?} rps", rps);
-                    last_log = Instant::now();
-                }
-            }
-
-            let qr: demi_qresult_t = {
-                // If there is an error, close sockets and exit.
-                // FIXME: https://github.com/demikernel/demikernel/issues/642
-                let (index, qr): (usize, demi_qresult_t) = self.libos.wait_any(&self.qts, None)?;
-                self.unregister_operation(index)?;
-                qr
-            };
-
-            // Parse result.
-            // If there are errors, close sockets and exit.
-            // FIXME: https://github.com/demikernel/demikernel/issues/642
-            match qr.qr_opcode {
-                demi_opcode_t::DEMI_OPC_PUSH => self.handle_push(&qr)?,
-                demi_opcode_t::DEMI_OPC_POP => self.handle_pop(&qr)?,
-                demi_opcode_t::DEMI_OPC_FAILED => self.handle_fail(&qr)?,
-                demi_opcode_t::DEMI_OPC_INVALID => self.handle_unexpected("invalid", &qr)?,
-                demi_opcode_t::DEMI_OPC_CLOSE => self.handle_unexpected("close", &qr)?,
-                demi_opcode_t::DEMI_OPC_CONNECT => self.handle_unexpected("connect", &qr)?,
-                demi_opcode_t::DEMI_OPC_ACCEPT => self.handle_unexpected("accept", &qr)?,
-            }
-        }
-
-        // Close all connections.
-        for (qd, _) in self.clients.drain().collect::<Vec<_>>() {
-            self.handle_close(qd)?;
-        }
-
-        Ok(())
+        self.run_main_loop(
+            log_interval,
+            nclients,
+            nrequests,
+            |_: &mut TcpEchoClient, qr: &demi_qresult_t| -> Result<()> { Self::handle_unexpected("connect", qr) },
+        )
     }
 
     /// Runs the target TCP echo client.
@@ -175,24 +200,19 @@ impl TcpEchoClient {
         nclients: usize,
         nrequests: Option<usize>,
     ) -> Result<()> {
-        let start: Instant = Instant::now();
-        let mut last_log: Instant = Instant::now();
-
         // Open several connections.
         for i in 0..nclients {
             let qd: QDesc = self.libos.socket(AF_INET, SOCK_STREAM, 0)?;
-            // If there is an error on connect, close all open sockets and exit.
-            // FIXME: https://github.com/demikernel/demikernel/issues/642
+            // Set default linger to a short period, otherwise, this test will take a long time to complete.
+
             let qt: QToken = self.libos.connect(qd, self.remote)?;
-            self.register_operation(qd, qt);
+            self.qts.push(qt);
 
             // First client connects synchronously.
             if i == 0 {
                 let qr: demi_qresult_t = {
-                    // If there are any errors, close open sockets and exit.
-                    // FIXME: https://github.com/demikernel/demikernel/issues/642
-                    let (index, qr): (usize, demi_qresult_t) = self.libos.wait_any(&self.qts, None)?;
-                    self.unregister_operation(index)?;
+                    let (index, qr): (usize, demi_qresult_t) = self.libos.wait_any(&self.qts, Some(TIMEOUT_SECONDS))?;
+                    self.qts.remove(index);
                     qr
                 };
                 if qr.qr_opcode != demi_opcode_t::DEMI_OPC_CONNECT {
@@ -208,128 +228,94 @@ impl TcpEchoClient {
             }
         }
 
-        loop {
-            // Stop: enough packets were echoed.
-            if let Some(nrequests) = nrequests {
-                if self.nechoed >= nrequests {
-                    break;
-                }
-            }
-
-            // Stop: all clients ere disconnected.
-            if self.clients.len() == 0 {
-                break;
-            }
-
-            // Dump statistics.
-            if let Some(log_interval) = log_interval {
-                if last_log.elapsed() > Duration::from_secs(log_interval) {
-                    let time_elapsed: u64 = (Instant::now() - start).as_secs() as u64;
-                    let nrequests: u64 = (self.nbytes / self.bufsize) as u64;
-                    let rps: u64 = nrequests / time_elapsed;
-                    println!("INFO: {:?} rps", rps);
-                    last_log = Instant::now();
-                }
-            }
-
-            let qr: demi_qresult_t = {
-                let (index, qr): (usize, demi_qresult_t) = self.libos.wait_any(&self.qts, None)?;
-                self.unregister_operation(index)?;
-                qr
-            };
-
-            // Parse result.
-            match qr.qr_opcode {
-                demi_opcode_t::DEMI_OPC_CONNECT => {
-                    // Register client.
-                    let qd: QDesc = qr.qr_qd.into();
-                    self.clients.insert(qd, (vec![0; self.bufsize], 0));
-                    println!("INFO: {} clients connected", self.clients.len());
-
-                    // Push first request.
-                    // If there is an error, close all open sockets and exit.
-                    // FIXME: https://github.com/demikernel/demikernel/issues/642
-                    self.issue_push(qd)?;
-                },
-                demi_opcode_t::DEMI_OPC_PUSH => self.handle_push(&qr)?,
-                demi_opcode_t::DEMI_OPC_POP => self.handle_pop(&qr)?,
-                demi_opcode_t::DEMI_OPC_FAILED => self.handle_fail(&qr)?,
-                demi_opcode_t::DEMI_OPC_INVALID => self.handle_unexpected("invalid", &qr)?,
-                demi_opcode_t::DEMI_OPC_CLOSE => self.handle_unexpected("close", &qr)?,
-                demi_opcode_t::DEMI_OPC_ACCEPT => self.handle_unexpected("accept", &qr)?,
-            }
-        }
-
-        // Close all connections.
-        for (qd, _) in self.clients.drain().collect::<Vec<_>>() {
-            self.handle_close(qd)?;
-        }
-
-        Ok(())
+        self.run_main_loop(log_interval, nclients, nrequests, Self::handle_connect)
     }
 
-    // Makes a scatter-gather array.
-    fn mksga(&mut self, size: usize, value: u8) -> Result<demi_sgarray_t> {
-        // Allocate scatter-gather array.
-        let sga: demi_sgarray_t = match self.libos.sgaalloc(size) {
-            Ok(sga) => sga,
-            Err(e) => anyhow::bail!("failed to allocate scatter-gather array: {:?}", e),
-        };
-
-        // Ensure that scatter-gather array has the requested size.
-        assert!(sga.sga_segs[0].sgaseg_len as usize == size);
-
-        // Fill in scatter-gather array.
-        let ptr: *mut u8 = sga.sga_segs[0].sgaseg_buf as *mut u8;
-        let len: usize = sga.sga_segs[0].sgaseg_len as usize;
+    /// Creates a scatter-gather-array.
+    fn mksga(&mut self, size: usize) -> Result<demi_sgarray_t> {
+        debug_assert!(size > std::mem::size_of::<u64>());
+        let sga: demi_sgarray_t = self.libos.sgaalloc(size)?;
+        let ptr: *mut u8 = sga.segments[0].data_buf_ptr as *mut u8;
+        let len: usize = sga.segments[0].data_len_bytes as usize;
         let slice: &mut [u8] = unsafe { slice::from_raw_parts_mut(ptr, len) };
-        slice.fill(value);
-
+        let now: u64 = Instant::now().duration_since(self.start).as_nanos() as u64;
+        slice[0..8].copy_from_slice(&now.to_le_bytes());
         Ok(sga)
+    }
+
+    fn handle_connect(&mut self, qr: &demi_qresult_t) -> Result<()> {
+        // Register client.
+        let qd: QDesc = qr.qr_qd.into();
+        self.clients.insert(qd, (vec![0; self.bufsize], 0));
+        println!("INFO: {} clients connected", self.clients.len());
+
+        // Push first request.
+        self.issue_push(qd)?;
+        Ok(())
     }
 
     /// Handles the completion of a pop operation.
     fn handle_pop(&mut self, qr: &demi_qresult_t) -> Result<()> {
         let qd: QDesc = qr.qr_qd.into();
         let sga: demi_sgarray_t = unsafe { qr.qr_value.sga };
-        if sga.sga_segs[0].sgaseg_len == 0 {
-            println!("INFO: server closed connection");
-            self.handle_close(qd)?;
-        } else {
-            // Retrieve client buffer.
-            let (recvbuf, index): &mut (Vec<u8>, usize) = self
-                .clients
-                .get_mut(&qd)
-                .ok_or(anyhow::anyhow!("unregistered socket"))?;
 
-            // Copy data.
-            let ptr: *mut u8 = sga.sga_segs[0].sgaseg_buf as *mut u8;
-            let len: usize = sga.sga_segs[0].sgaseg_len as usize;
-            let slice: &mut [u8] = unsafe { slice::from_raw_parts_mut(ptr, len) };
-            recvbuf[*index..(*index + len)].copy_from_slice(slice);
+        // Retrieve current index into client buffer.
+        let mut index = self.clients.get(&qd).ok_or(anyhow::anyhow!("unregistered socket"))?.1;
 
-            // TODO: Sanity check packet.
+        for i in 0..sga.num_segments as usize {
+            let seg = sga.segments[i];
+            if seg.data_len_bytes == 0 {
+                println!("INFO: server closed connection");
+                return self.handle_close(qd);
+            } else {
+                // Copy data.
+                let ptr: *mut u8 = seg.data_buf_ptr as *mut u8;
+                let len: usize = seg.data_len_bytes as usize;
+                let slice: &mut [u8] = unsafe { slice::from_raw_parts_mut(ptr, len) };
+                let recvbuf = &mut self
+                    .clients
+                    .get_mut(&qd)
+                    .ok_or(anyhow::anyhow!("unregistered socket"))?
+                    .0;
+                recvbuf[index..(index + len)].copy_from_slice(slice);
 
-            // Free scatter-gather-array.
-            self.libos.sgafree(sga)?;
+                index += len;
+                self.nbytes += len;
 
-            *index += len;
-            self.nbytes += len;
+                // TODO: Sanity check packet.
 
-            // Check if there are more bytes to read from this packet.
-            if *index < recvbuf.capacity() {
-                // There are, thus issue a partial pop.
-                let size: usize = recvbuf.capacity() - *index;
-                self.issue_pop(qd, Some(size))?;
-            }
-            // Push another packet.
-            else {
-                // There aren't, so push another packet.
-                *index = 0;
-                self.nechoed += 1;
-                self.issue_push(qd)?;
+                // If received a whole message.
+                if index == self.bufsize {
+                    // Read timestamp from recvbuf.
+                    let timestamp: u64 = u64::from_le_bytes([
+                        recvbuf[0], recvbuf[1], recvbuf[2], recvbuf[3], recvbuf[4], recvbuf[5], recvbuf[6], recvbuf[7],
+                    ]);
+                    let now: u64 = Instant::now().duration_since(self.start).as_nanos() as u64;
+                    let elapsed: u64 = now - timestamp;
+                    self.stats.increment(elapsed)?;
+
+                    index = 0;
+                    self.nechoed += 1;
+                    self.issue_push(qd)?;
+                }
             }
         }
+
+        self.libos.sgafree(sga)?;
+
+        // Check if there are more bytes to read from this packet.
+        if index != 0 {
+            // There are, thus issue a partial pop.
+            let size: usize = self.bufsize - index;
+            let client_index = &mut self
+                .clients
+                .get_mut(&qd)
+                .ok_or(anyhow::anyhow!("unregistered socket"))?
+                .1;
+            *client_index = index;
+            self.issue_pop(qd, Some(size))?;
+        }
+
         Ok(())
     }
 
@@ -339,12 +325,12 @@ impl TcpEchoClient {
         self.npushed += 1;
 
         // Pop another packet.
-        self.issue_pop(qd, None)?;
+        self.issue_pop(qd, Some(self.bufsize))?;
         Ok(())
     }
 
     /// Handles the completion of an unexpected operation.
-    fn handle_unexpected(&mut self, op_name: &str, qr: &demi_qresult_t) -> Result<()> {
+    fn handle_unexpected(op_name: &str, qr: &demi_qresult_t) -> Result<()> {
         let qd: QDesc = qr.qr_qd.into();
         let qt: QToken = qr.qr_qt.into();
 
@@ -360,10 +346,10 @@ impl TcpEchoClient {
     fn handle_fail(&mut self, qr: &demi_qresult_t) -> Result<()> {
         let qd: QDesc = qr.qr_qd.into();
         let qt: QToken = qr.qr_qt.into();
-        let errno: i32 = qr.qr_ret;
+        let errno: i64 = qr.qr_ret;
 
         // Check if client has reset the connection.
-        if errno == libc::ECONNRESET {
+        if is_closed(errno) {
             println!("INFO: server reset connection (qd={:?})", qd);
             self.handle_close(qd)?;
         } else {
@@ -379,43 +365,53 @@ impl TcpEchoClient {
     /// Issues a pop operation.
     fn issue_pop(&mut self, qd: QDesc, size: Option<usize>) -> Result<()> {
         let qt: QToken = self.libos.pop(qd, size)?;
-        self.register_operation(qd, qt);
+        self.qts.push(qt);
         Ok(())
     }
 
     /// Issues a push operation
     fn issue_push(&mut self, qd: QDesc) -> Result<()> {
-        let fill_char: u8 = (self.npushed % (u8::MAX as usize - 1) + 1) as u8;
-        let sga: demi_sgarray_t = self.mksga(self.bufsize, fill_char)?;
-        // Free scatter-gather array on error.
-        // FIXME: https://github.com/demikernel/demikernel/issues/642
+        let sga: demi_sgarray_t = self.mksga(self.bufsize)?;
         let qt: QToken = self.libos.push(qd, &sga)?;
-        self.register_operation(qd, qt);
+        self.qts.push(qt);
+        // Ok to immediately free because the push clones the reference and keeps it until the push completes.
+        self.libos.sgafree(sga)?;
         Ok(())
     }
 
     /// Handles a close operation.
     fn handle_close(&mut self, qd: QDesc) -> Result<()> {
-        let qts_drained: HashMap<QToken, QDesc> = self.qts_reverse.drain_filter(|_k, v| v == &qd).collect();
-        let _: Vec<_> = self.qts.drain_filter(|x| qts_drained.contains_key(x)).collect();
-        self.clients.remove(&qd);
-        self.libos.close(qd)?;
-        println!("INFO: {} clients connected", self.clients.len());
+        if self.clients.remove(&qd).is_some() {
+            self.libos.close(qd)?;
+            println!("INFO: {} clients connected", self.clients.len());
+        }
         Ok(())
     }
+}
 
-    // Registers an asynchronous I/O operation.
-    fn register_operation(&mut self, qd: QDesc, qt: QToken) {
-        self.qts_reverse.insert(qt, qd);
-        self.qts.push(qt);
+//======================================================================================================================
+// Standalone functions
+//======================================================================================================================
+
+fn is_closed(ret: i64) -> bool {
+    match ret as i32 {
+        libc::ECONNRESET | libc::ENOTCONN | libc::ECANCELED | libc::EBADF => true,
+        _ => false,
     }
+}
 
-    // Unregisters an asynchronous I/O operation.
-    fn unregister_operation(&mut self, index: usize) -> Result<()> {
-        let qt: QToken = self.qts.remove(index);
-        self.qts_reverse
-            .remove(&qt)
-            .ok_or(anyhow::anyhow!("unregistered queue token qt={:?}", qt))?;
-        Ok(())
+//======================================================================================================================
+// Trait Implementations
+//======================================================================================================================
+
+impl Drop for TcpEchoClient {
+    fn drop(&mut self) {
+        // Close all connections.
+        for (qd, _) in self.clients.drain().collect::<Vec<_>>() {
+            if let Err(e) = self.handle_close(qd) {
+                println!("ERROR: close() failed (error={:?}", e);
+                println!("WARN: leaking qd={:?}", qd);
+            }
+        }
     }
 }

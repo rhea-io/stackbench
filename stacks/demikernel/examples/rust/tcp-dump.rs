@@ -1,44 +1,26 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-#![cfg_attr(feature = "strict", deny(warnings))]
 #![deny(clippy::all)]
 
-//==============================================================================
+//======================================================================================================================
 // Imports
-//==============================================================================
+//======================================================================================================================
 
 use ::anyhow::Result;
-use ::clap::{
-    Arg,
-    ArgMatches,
-    Command,
-};
-use ::demikernel::{
-    demi_sgarray_t,
-    runtime::types::{
-        demi_opcode_t,
-        demi_qresult_t,
-    },
-    LibOS,
-    LibOSName,
-    QDesc,
-    QToken,
-};
+use ::clap::{Arg, Command};
+use ::demikernel::{runtime::types::demi_opcode_t, LibOS, LibOSName, QDesc};
 use ::std::{
-    net::SocketAddrV4,
+    net::SocketAddr,
     str::FromStr,
-    time::{
-        Duration,
-        Instant,
-    },
+    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "windows")]
 pub const AF_INET: i32 = windows::Win32::Networking::WinSock::AF_INET.0 as i32;
 
 #[cfg(target_os = "windows")]
-pub const SOCK_STREAM: i32 = windows::Win32::Networking::WinSock::SOCK_STREAM as i32;
+pub const SOCK_STREAM: i32 = windows::Win32::Networking::WinSock::SOCK_STREAM.0 as i32;
 
 #[cfg(target_os = "linux")]
 pub const AF_INET: i32 = libc::AF_INET;
@@ -46,27 +28,16 @@ pub const AF_INET: i32 = libc::AF_INET;
 #[cfg(target_os = "linux")]
 pub const SOCK_STREAM: i32 = libc::SOCK_STREAM;
 
-//==============================================================================
-// Program Arguments
-//==============================================================================
-
-/// Program Arguments
 #[derive(Debug)]
 pub struct ProgramArguments {
-    /// Local socket IPv4 address.
-    local: SocketAddrV4,
+    local_addr: SocketAddr,
 }
 
-/// Associate functions for Program Arguments
 impl ProgramArguments {
-    /// Default local socket IPv4 address.
-    const DEFAULT_LOCAL: &'static str = "127.0.0.1:12345";
+    const DEFAULT_LOCAL_IPV4_ADDR: &'static str = "127.0.0.1:12345";
 
-    /// Parses the program arguments from the command line interface.
-    pub fn new(app_name: &'static str, app_author: &'static str, app_about: &'static str) -> Result<Self> {
-        let matches: ArgMatches = Command::new(app_name)
-            .author(app_author)
-            .about(app_about)
+    pub fn new() -> Result<Self> {
+        let matches = Command::new("tcp-dump")
             .arg(
                 Arg::new("local")
                     .long("local")
@@ -77,12 +48,10 @@ impl ProgramArguments {
             )
             .get_matches();
 
-        // Default arguments.
-        let mut args: ProgramArguments = ProgramArguments {
-            local: SocketAddrV4::from_str(Self::DEFAULT_LOCAL)?,
+        let mut args = ProgramArguments {
+            local_addr: SocketAddr::from_str(Self::DEFAULT_LOCAL_IPV4_ADDR)?,
         };
 
-        // Local address.
         if let Some(addr) = matches.get_one::<String>("local") {
             args.set_local_addr(addr)?;
         }
@@ -90,197 +59,161 @@ impl ProgramArguments {
         Ok(args)
     }
 
-    /// Returns the local endpoint address parameter stored in the target program arguments.
-    pub fn get_local(&self) -> SocketAddrV4 {
-        self.local
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
     }
 
-    /// Sets the local address and port number parameters in the target program arguments.
     fn set_local_addr(&mut self, addr: &str) -> Result<()> {
-        self.local = SocketAddrV4::from_str(addr)?;
+        self.local_addr = SocketAddr::from_str(addr)?;
         Ok(())
     }
 }
 
-//==============================================================================
-// Application
-//==============================================================================
-
-/// Application
 struct Application {
-    /// Underlying libOS.
     libos: LibOS,
-    // Local socket descriptor.
     sockqd: QDesc,
 }
 
-/// Associated Functions for the Application
 impl Application {
-    /// Logging interval (in seconds).
-    const LOG_INTERVAL: u64 = 5;
+    const LOG_INTERVAL_SECONDS: u64 = 5;
 
-    /// Instantiates the application.
     pub fn new(mut libos: LibOS, args: &ProgramArguments) -> Result<Self> {
-        // Extract arguments.
-        let local: SocketAddrV4 = args.get_local();
-
-        // Create TCP socket.
-        let sockqd: QDesc = match libos.socket(AF_INET, SOCK_STREAM, 0) {
-            Ok(qd) => qd,
-            Err(e) => anyhow::bail!("failed to create socket: {:?}", e.cause),
+        let addr = args.local_addr();
+        let sockqd = match libos.socket(AF_INET, SOCK_STREAM, 0) {
+            Ok(sockqd) => sockqd,
+            Err(e) => anyhow::bail!("failed to create socket: {:?}", e),
         };
 
-        // Bind to local address.
-        match libos.bind(sockqd, local) {
+        match libos.bind(sockqd, addr) {
             Ok(()) => (),
             Err(e) => {
                 // If error, close socket.
-                // FIXME: https://github.com/demikernel/demikernel/issues/649
+                if let Err(e) = libos.close(sockqd) {
+                    println!("ERROR: close() failed (error={:?}", e);
+                    println!("WARN: leaking sockqd={:?}", sockqd);
+                }
                 anyhow::bail!("failed to bind socket: {:?}", e.cause)
             },
         };
 
-        // Mark socket as a passive one.
         match libos.listen(sockqd, 16) {
             Ok(()) => (),
             Err(e) => {
                 // If error, close socket.
-                // https://github.com/demikernel/demikernel/issues/649
+                if let Err(e) = libos.close(sockqd) {
+                    println!("ERROR: close() failed (error={:?}", e);
+                    println!("WARN: leaking sockqd={:?}", sockqd);
+                }
                 anyhow::bail!("failed to listen socket: {:?}", e.cause);
             },
         }
 
-        println!("Local Address: {:?}", local);
+        println!("Local Address: {:?}", addr);
 
         Ok(Self { libos, sockqd })
     }
 
-    /// Runs the target echo server.
     pub fn run(&mut self) -> Result<()> {
-        let start: Instant = Instant::now();
-        let mut nclients: usize = 0;
-        let mut nbytes: usize = 0;
-        let mut qtokens: Vec<QToken> = Vec::new();
-        let mut last_log: Instant = Instant::now();
-        let mut clients: Vec<QDesc> = Vec::default();
+        let start_time = Instant::now();
+        let mut num_clients = 0;
+        let mut num_bytes = 0;
+        let mut qtokens = Vec::new();
+        let mut last_log_time = Instant::now();
+        let mut client_qds = Vec::default();
 
         // Accept first connection.
         match self.libos.accept(self.sockqd) {
             Ok(qt) => qtokens.push(qt),
-            Err(e) => {
-                // If error, close accepting socket.
-                // FIXME: https://github.com/demikernel/demikernel/issues/649
-                anyhow::bail!("failed to accept connection on socket: {:?}", e.cause)
-            },
+            Err(e) => anyhow::bail!("failed to accept connection on socket: {:?}", e),
         };
 
         loop {
             // Dump statistics.
-            if last_log.elapsed() > Duration::from_secs(Self::LOG_INTERVAL) {
-                let elapsed: Duration = Instant::now() - start;
+            if last_log_time.elapsed() > Duration::from_secs(Self::LOG_INTERVAL_SECONDS) {
+                let elapsed_time = Instant::now() - start_time;
                 println!(
                     "nclients={:?} / {:?} B / {:?} us",
-                    nclients,
-                    nbytes,
-                    elapsed.as_micros()
+                    num_clients,
+                    num_bytes,
+                    elapsed_time.as_micros()
                 );
-                last_log = Instant::now();
+                last_log_time = Instant::now();
             }
 
-            let qr: demi_qresult_t = match self.libos.wait_any(&qtokens, None) {
+            let qr = match self.libos.wait_any(&qtokens, None) {
                 Ok((i, qr)) => {
                     qtokens.swap_remove(i);
                     qr
                 },
-                Err(e) => {
-                    // If error, close open sockets.
-                    // FIXME: https://github.com/demikernel/demikernel/issues/649
-                    anyhow::bail!("operation failed: {:?}", e)
-                },
+                Err(e) => anyhow::bail!("operation failed: {:?}", e),
             };
 
-            // Drain packets.
             match qr.qr_opcode {
                 demi_opcode_t::DEMI_OPC_ACCEPT => {
                     println!("connection accepted!");
-                    nclients += 1;
+                    num_clients += 1;
 
                     // Pop first packet from this connection.
-                    let qd: QDesc = unsafe { qr.qr_value.ares.qd.into() };
-                    clients.push(qd);
-                    match self.libos.pop(qd, None) {
+                    let sockqd = unsafe { qr.qr_value.ares.qd.into() };
+                    client_qds.push(sockqd);
+                    match self.libos.pop(sockqd, None) {
                         Ok(qt) => qtokens.push(qt),
-                        Err(e) => {
-                            // If error, clean up sockets.
-                            // FIXME: https://github.com/demikernel/demikernel/issues/649
-                            anyhow::bail!("failed to pop data from socket: {:?}", e.cause)
-                        },
+                        Err(e) => anyhow::bail!("failed to pop data from socket: {:?}", e),
                     };
 
                     // Accept more connections.
                     match self.libos.accept(self.sockqd) {
                         Ok(qt) => qtokens.push(qt),
-                        Err(e) => {
-                            // If error, close existing sockets.
-                            // FIXME: https://github.com/demikernel/demikernel/issues/649
-                            anyhow::bail!("failed to accept connection on socket: {:?}", e.cause)
-                        },
+                        Err(e) => anyhow::bail!("failed to accept connection on socket: {:?}", e),
                     };
                 },
                 // Pop completed.
                 demi_opcode_t::DEMI_OPC_POP => {
-                    let qd: QDesc = qr.qr_qd.into();
-                    let sga: demi_sgarray_t = unsafe { qr.qr_value.sga };
-                    nbytes += sga.sga_segs[0].sgaseg_len as usize;
-                    match self.libos.sgafree(sga) {
-                        Ok(_) => {},
-                        Err(e) => {
-                            // If error, close sockets.
-                            // FIXME: https://github.com/demikernel/demikernel/issues/649
-                            anyhow::bail!("failed to release scatter-gather array: {:?}", e)
-                        },
+                    let sockqd = qr.qr_qd.into();
+                    let sga = unsafe { qr.qr_value.sga };
+
+                    num_bytes += sga.segments[0].data_len_bytes as usize;
+
+                    if let Err(e) = self.libos.sgafree(sga) {
+                        println!("ERROR: sgafree() failed (error={:?})", e);
+                        println!("WARN: leaking sga");
                     }
 
                     // Pop another packet.
-                    let qt: QToken = match self.libos.pop(qd, None) {
+                    let qt = match self.libos.pop(sockqd, None) {
                         Ok(qt) => qt,
-                        Err(e) => {
-                            // If error, close sockets.
-                            // FIXME: https://github.com/demikernel/demikernel/issues/649
-                            anyhow::bail!("failed to pop data from socket: {:?}", e.cause)
-                        },
+                        Err(e) => anyhow::bail!("failed to pop data from socket: {:?}", e),
                     };
+
                     qtokens.push(qt);
                 },
-                demi_opcode_t::DEMI_OPC_FAILED => {
-                    // If error, close sockets.
-                    // FIXME: https://github.com/demikernel/demikernel/issues/649
-                    anyhow::bail!("operation failed")
-                },
-                _ => {
-                    // If error, close sockets.
-                    // FIXME: https://github.com/demikernel/demikernel/issues/649
-                    anyhow::bail!("unexpected result")
-                },
+                demi_opcode_t::DEMI_OPC_FAILED => anyhow::bail!("operation failed"),
+                _ => anyhow::bail!("unexpected result"),
             }
         }
     }
 }
 
-//==============================================================================
+//======================================================================================================================
+// Trait Implementations
+//======================================================================================================================
+
+impl Drop for Application {
+    fn drop(&mut self) {
+        if let Err(e) = self.libos.close(self.sockqd) {
+            println!("ERROR: close() failed (error={:?}", e);
+            println!("WARN: leaking sockqd={:?}", self.sockqd);
+        }
+    }
+}
 
 fn main() -> Result<()> {
-    let args: ProgramArguments = ProgramArguments::new(
-        "tcp-dump",
-        "Pedro Henrique Penna <ppenna@microsoft.com>",
-        "Dumps incoming packets on a TCP port.",
-    )?;
-
-    let libos_name: LibOSName = match LibOSName::from_env() {
+    let args = ProgramArguments::new()?;
+    let libos_name = match LibOSName::from_env() {
         Ok(libos_name) => libos_name.into(),
         Err(e) => anyhow::bail!("{:?}", e),
     };
-    let libos: LibOS = match LibOS::new(libos_name) {
+    let libos = match LibOS::new(libos_name, None) {
         Ok(libos) => libos,
         Err(e) => anyhow::bail!("failed to initialize libos: {:?}", e.cause),
     };

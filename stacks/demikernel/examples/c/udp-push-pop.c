@@ -58,10 +58,22 @@ static void server(int argc,
                    unsigned max_iterations)
 {
     int sockqd = -1;
+
+#ifdef _WIN32
+    char expected_buf[DATA_SIZE];
+#endif
+
+#ifdef __linux__
     char expected_buf[data_size];
+#endif
 
     /* Initialize demikernel */
-    assert(demi_init(argc, argv) == 0);
+    const struct demi_args args = {
+        .argc = argc,
+        .argv = argv,
+        .callback = NULL,
+    };
+    assert(demi_init(&args) == 0);
 
     /* Setup socket. */
     assert(demi_socket(&sockqd, AF_INET, SOCK_DGRAM, 0) == 0);
@@ -83,8 +95,8 @@ static void server(int argc,
 
         /* Parse operation result. */
         assert(qr.qr_opcode == DEMI_OPC_POP);
-        assert(qr.qr_value.sga.sga_segs != 0);
-        assert(!memcmp(qr.qr_value.sga.sga_segs[0].sgaseg_buf, expected_buf, data_size));
+        assert(qr.qr_value.sga.segments != 0);
+        assert(!memcmp(qr.qr_value.sga.segments[0].data_buf_ptr, expected_buf, data_size));
 
         /* Release scatter-gather array. */
         assert(demi_sgafree(&qr.qr_value.sga) == 0);
@@ -117,7 +129,12 @@ static void client(int argc,
     int sockqd = -1;
 
     /* Initialize demikernel */
-    assert(demi_init(argc, argv) == 0);
+    const struct demi_args args = {
+        .argc = argc,
+        .argv = argv,
+        .callback = NULL,
+    };
+    assert(demi_init(&args) == 0);
 
     /* Setup socket. */
     assert(demi_socket(&sockqd, AF_INET, SOCK_DGRAM, 0) == 0);
@@ -132,10 +149,10 @@ static void client(int argc,
 
         /* Allocate scatter-gather array. */
         sga = demi_sgaalloc(data_size);
-        assert(sga.sga_segs != 0);
+        assert(sga.segments != 0);
 
-        /* Cook data. */
-        memset(sga.sga_segs[0].sgaseg_buf, 1, data_size);
+        /* Prepare data. */
+        memset(sga.segments[0].data_buf_ptr, 1, data_size);
 
         /* Push data. */
         assert(demi_pushto(&qt, sockqd, &sga, (const struct sockaddr *)remote, sizeof(struct sockaddr_in)) == 0);
