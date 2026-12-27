@@ -11,6 +11,7 @@ This is `gvisor`: the authors' release and what it needs to run here. **None of 
 | I1 | Build the TCP stack as a C library | ✓ | [e6fa03e](https://github.com/rhea-io/stackbench/commit/e6fa03effd6dd43144a29a7496112db1586e49d7) |
 | I2 | Connect the stack to the network card | ✓ | [db8612b](https://github.com/rhea-io/stackbench/commit/db8612b0d268405b821d1e6aa67e27cc1d89224f) |
 | I3 | Give C applications sockets and `epoll` | ✓ | [59f94d6](https://github.com/rhea-io/stackbench/commit/59f94d6195e3aa95854cc316e164266331fed1ac) |
+| I5 | Let the launcher set the size of both buffers | ✓ | [efc6853](https://github.com/rhea-io/stackbench/commit/efc6853315fda18ff4e64be95c42f7114b636d32), [4609dc0](https://github.com/rhea-io/stackbench/commit/4609dc02420322274414205703c8757a2c2c3801) |
 | **Improvements** | none | | |
 
 ## Integration
@@ -32,8 +33,14 @@ This is `gvisor`: the authors' release and what it needs to run here. **None of 
 
 ### I3 · Give C applications sockets and `epoll`
 - **Reason:** the stack offers Go objects; the applications expect socket numbers and `epoll`.
-- **Change:** an adapter that translates calls, errors and events. It holds no TCP logic. If the launcher sets a buffer size, as for the storage server (SPDK), it passes that on to the stack.
+- **Change:** an adapter that translates calls, errors and events. It holds no TCP logic.
 - **Commit:** [59f94d6](https://github.com/rhea-io/stackbench/commit/59f94d6195e3aa95854cc316e164266331fed1ac)
+
+### I5 · Let the launcher set the size of both buffers
+- **Reason:** where our experiments need a certain buffer size, every stack should have the same one. gVisor's own buffers start at 1 MiB and grow.
+- **Change:** two settings in bytes, `GVISOR_SEND_BUFFER` and `GVISOR_RECEIVE_BUFFER`. Each fixes the size for every connection; without them nothing changes. gVisor lets the other side send half of the receive buffer ahead, so 64 KiB under way needs a receive buffer of 128 KiB.
+- **Test:** with 64 KiB for sending and 128 KiB for receiving, a server that didn't read got exactly 64 KiB. It also held exactly 64 KiB of its own for a client that didn't read.
+- **Commits:** [efc6853](https://github.com/rhea-io/stackbench/commit/efc6853315fda18ff4e64be95c42f7114b636d32) (stack), [4609dc0](https://github.com/rhea-io/stackbench/commit/4609dc02420322274414205703c8757a2c2c3801) (adapters)
 
 ## Known faults, not repaired in this version
 
