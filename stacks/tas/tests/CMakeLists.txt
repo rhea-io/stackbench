@@ -85,3 +85,20 @@ target_compile_options(tas_fast_ooo_ack_test PRIVATE
 )
 target_link_libraries(tas_fast_ooo_ack_test PRIVATE tas_utils)
 add_test(NAME tas_fast_ooo_ack COMMAND tas_fast_ooo_ack_test)
+
+# Slow-path application struct zero-initialization under poisoned malloc.
+add_executable(tas_slow_appif_init_test
+    tas_unit/slow_appif_init.c
+)
+target_include_directories(tas_slow_appif_init_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tas/include
+    $<TARGET_PROPERTY:PkgConfig::DPDK,INTERFACE_INCLUDE_DIRECTORIES>
+)
+target_compile_options(tas_slow_appif_init_test PRIVATE
+    $<TARGET_PROPERTY:PkgConfig::DPDK,INTERFACE_COMPILE_OPTIONS>
+    -UNDEBUG
+)
+target_link_options(tas_slow_appif_init_test PRIVATE -Wl,--wrap=malloc)
+target_link_libraries(tas_slow_appif_init_test PRIVATE tas_utils Threads::Threads)
+add_test(NAME tas_slow_appif_init COMMAND tas_slow_appif_init_test)

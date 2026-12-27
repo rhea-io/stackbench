@@ -367,7 +367,11 @@ static void uxsocket_accept(void)
   }
 
   /* allocate application struct */
+#ifdef NETSTACKBENCH_FIXED
+  if ((app = calloc(1, sizeof(*app))) == NULL) {
+#else
   if ((app = malloc(sizeof(*app))) == NULL) {
+#endif
     fprintf(stderr, "uxsocket_accept: malloc of app struct failed\n");
     close(cfd);
     return;
