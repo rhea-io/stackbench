@@ -5,7 +5,7 @@ ROOTS.json: { "sets": { "gcc" | "clang": { "<label>": "<program's .drv>" } }, "n
 The walk goes from a program's .drv to its inputs. A derivation compiled through the wrapper with the
 build rule's hook (deps/libs/native) is ours: every compiler wrapper it takes must be the set's. One compiled
 through another wrapper is nixpkgs' and must be listed by name, without its version, or by its .drv if one
-of ours has that name; the walk ends there.
+of ours has that name, and compiled by GCC in either set, as nixpkgs does; the walk ends there.
 
 Not seen, as only .drv files are read: what is inside a listed nixpkgs package, such as an object of GCC's in
 one of its archives; code compiled at run time; a compiler that a build finds other than by its inputs.
@@ -90,6 +90,10 @@ def main():
                     used.add(listed)
                     if listed not in gate["nixpkgs"]:
                         errors.setdefault((compiler, path, "not by the build rule's compiler, nor listed as nixpkgs'"), []).append(label)
+                    # rust-bindgen-hook takes Clang for its headers and compiles nothing.
+                    other = sorted(name(w) for w in taken if kind(w) != "gcc")
+                    if other and package != "rust-bindgen-hook":
+                        errors.setdefault((compiler, path, f"nixpkgs' package, but compiled by {' '.join(other)}"), []).append(label)
                     continue
                 todo += read(path)[0]
         own |= {re.sub(r"-[0-9].*", "", name(p)) for p in ours}
