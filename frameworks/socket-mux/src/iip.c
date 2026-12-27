@@ -113,9 +113,9 @@ static uint64_t selftest_clock(void);
 #define SYNC_GAP_NS 200000
 /* IIP_SOCKET_BUFFERS, in bytes: up to iip's 1 MiB default, rx_capacity sizes
  * each connection's receive window via IIP_OPS_TCP_CONN_INIT while keeping
- * iip's 7-slot send queue. More (SPDK's 32 MiB) changes nothing: iip's window
- * scale of 7 covers less than 8 MiB, so SPDK is served with the authors' 1 MiB
- * window and 7-slot send queue. */
+ * iip's 7-slot send queue. More (SPDK's 32 MiB) changes nothing in the
+ * original, whose window scale of 7 covers less than 8 MiB; the repaired
+ * version takes it, too. */
 static size_t rx_capacity;
 enum slot_kind { FREE, SOCKET, LISTENER, CONNECTION, EPOLL, CLOSING };
 struct rx_packet {
@@ -612,9 +612,10 @@ int mux_init(struct mux_initializer *init)
                     buffers, SOCKET_BUFFERS_MAX);
             abort();
         }
-        if (requested <= IIP_CONF_TCP_RX_BUF_CAPACITY) {
+#ifndef NETSTACKBENCH_FIXED
+        if (requested <= IIP_CONF_TCP_RX_BUF_CAPACITY)
+#endif
             rx_capacity = requested;
-        }
     }
     iip_dpdk_init(&argc, &argv);
     size_t default_seg = 1360U - II_IPV4_HDR_LEN_MINIMAL - II_TCP_HDR_LEN_MINIMAL -

@@ -1969,12 +1969,17 @@ int main(int argc, char **argv)
 {
     /* Default: 7 * 1308 = 9156 bytes send, 1 MiB (1048576) recv.
      * With IIP_SOCKET_BUFFERS=65536 (small apps): 9156 send, 64 KiB recv.
-     * With IIP_SOCKET_BUFFERS=33554432 (SPDK): the default. */
+     * With IIP_SOCKET_BUFFERS=33554432 (SPDK): the default, or in the repaired version all of it. */
+#ifdef NETSTACKBENCH_FIXED
+    const char *spdk = "iip: a connection holds 9156 bytes to send and 33554432 received\n";
+#else
+    const char *spdk = "iip: a connection holds 9156 bytes to send and 1048576 received\n";
+#endif
     mtu_port(argc, argv, NULL, 1500, NULL, "iip: a connection holds 9156 bytes to send and 1048576 received\n");
     mtu_port(argc, argv, "1500", 1500, "65536", "iip: a connection holds 9156 bytes to send and 65536 received\n");
-    mtu_port(argc, argv, "1500", 1500, "33554432", "iip: a connection holds 9156 bytes to send and 1048576 received\n");
+    mtu_port(argc, argv, "1500", 1500, "33554432", spdk);
     mtu_port(argc, argv, "9000", 9000, NULL, "iip: a connection holds 9156 bytes to send and 1048576 received\n");
-    mtu_port(argc, argv, "9000", 9000, "33554432", "iip: a connection holds 9156 bytes to send and 1048576 received\n");
+    mtu_port(argc, argv, "9000", 9000, "33554432", spdk);
     assert(rte_eal_init(argc, argv) >= 0);
     assert(NUM_RX_DESC == 1024 && NUM_TX_DESC == 1024);
     assert(II_CONF_POOL_NUM_TCP_CONN == 512 && II_CONF_POOL_NUM_PB == 8192);
