@@ -5,8 +5,13 @@ source = "agreed among the agents 2026-12-27"
 
 [run.window_s]
 value = 30
-reason = "nobody knows"
-source = "nobody knows"
+reason = "For closed-loop figures: peak throughput, cycles and top-down."
+source = "agreed among the agents 2026-12-27"
+
+[run.latency_window_s]
+value = 60
+reason = "For p50 and p99 at a fixed rate."
+source = "agreed among the agents 2026-12-27"
 
 [run.drain_s]
 value = 5
