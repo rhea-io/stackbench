@@ -86,7 +86,7 @@ static struct client {
 	uint64_t next_rtt, beyond, wrong, again;
 	/* what happens to it */
 	uint64_t lose[2];		/* the segment with the byte before this place, once */
-	int lose_update, last;	/* last: it asks for nothing more */
+	int lose_update, overtake, last;	/* last: it asks for nothing more */
 	uint64_t away_until;
 } c;
 static struct window_edge offered;	/* by mTCP */
@@ -391,6 +391,11 @@ static double run(uint64_t goal)
 			do
 				client_poll();
 			while (to_client.head != to_client.tail || c.unread);
+		if (c.overtake && to_server.tail - to_server.head >= 2) {
+			struct frame *a = &to_server.f[(to_server.tail - 2) % FRAMES], *b = &to_server.f[(to_server.tail - 1) % FRAMES], t = *a;
+			*a = *b;
+			*b = t;
+		}
 		now_us += 100;
 		if (c.nxt != had) {
 			longest = MAX(longest, now_us - last);
@@ -447,7 +452,7 @@ static const struct {
 	double most;		/* ms without progress */
 	uint32_t cwnd;		/* mTCP's own after some hundred round trips without loss */
 	uint64_t goal, lose[2];
-	int lose_update, away, late;	/* late 2: with mtcp_write() */
+	int lose_update, overtake, away, late;	/* late 2: with mtcp_write() */
 } cases[] = {
 	{ "steady", .1, 1000000, 64 * REPLY },
 	{ "away", 5.1, 1000000, 64 * REPLY, .away = 1 },
@@ -456,6 +461,8 @@ static const struct {
 	{ "update-lost", 510, 1000000, 64 * REPLY, .lose_update = 1 },
 	{ "written-late", .1, 1000000, 64 * REPLY, .late = 1 },
 	{ "written-late-plain", .1, 1000000, 64 * REPLY, .late = 2 },
+	{ "overtaken", .1, 1000000, 64 * REPLY, .overtake = 1 },
+	{ "overtaken-and-lost", 10, 200000, 64 * REPLY, { 300000 }, .overtake = 1 },
 };
 
 int main(int argc, char **argv)
@@ -475,6 +482,7 @@ int main(int argc, char **argv)
 		s->sndvar->cwnd = cases[i].cwnd;
 	memcpy(c.lose, cases[i].lose, sizeof(c.lose));
 	c.lose_update = cases[i].lose_update;
+	c.overtake = cases[i].overtake;
 	c.away_until = cases[i].away ? now_us + 5000 : 0;
 	plain = cases[i].late == 2;
 	client_send(REQUEST, 0);

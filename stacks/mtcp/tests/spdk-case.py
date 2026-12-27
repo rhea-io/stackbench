@@ -24,6 +24,8 @@ CASES = {
     "edge-64-kib": None,
     "written-late": "stands still for good .* 131072 in the send buffer",
     "written-late-plain": "stands still for good .* 131072 in the send buffer",
+    "overtaken": "nothing arrived for 501.1 ms",
+    "overtaken-and-lost": "976 bytes sent beyond the offered window",
 }
 
 

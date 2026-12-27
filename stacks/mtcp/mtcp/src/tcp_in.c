@@ -1277,7 +1277,15 @@ ProcessTCPPacket(mtcp_manager_t mtcp,
 	/* Update receive window size */
 	if (tcph->syn) {
 		cur_stream->sndvar->peer_wnd = window;
+#ifdef NETSTACKBENCH_FIXED
+	/* an ACK that a newer one has overtaken offers an old window */
+	} else if (TCP_SEQ_GT(ack_seq, cur_stream->sndvar->snd_una) ||
+			(ack_seq == cur_stream->sndvar->snd_una &&
+			(uint32_t)window << cur_stream->sndvar->wscale_peer >
+			cur_stream->sndvar->peer_wnd)) {
+#else
 	} else {
+#endif
 		cur_stream->sndvar->peer_wnd = 
 				(uint32_t)window << cur_stream->sndvar->wscale_peer;
 	}
