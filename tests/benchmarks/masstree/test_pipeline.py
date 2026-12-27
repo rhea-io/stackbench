@@ -1,8 +1,8 @@
 """The Linux socket-mux mtd under pipelined requests, one owner on loopback: answers to requests that arrive
 together leave together, as upstream's, and none is kept while its client waits for it: a request split over
 two packets behind whole ones, the end of the client's stream, an invalid request, answers past mtd's output
-buffer, clients that close with requests open or stop reading, more ready connections than one wait returns,
-and mtd's stop under load.
+buffer, clients that close with requests open, reset an idle connection or stop reading, more ready connections
+than one wait returns, and mtd's stop under load.
 
 Runs in the plugin's sandbox test (tests.benchmarks.masstree.selftest), which sets MASSTREE_VARIANT; skipped
 elsewhere.
@@ -179,6 +179,55 @@ class PipelineTest(unittest.TestCase):
         stays.sock.sendall(burst)
         self.check(stays, range(1000))
         self.stop()
+
+    def test_a_connection_the_client_resets_while_idle_is_closed(self):
+        # Idle since the handshake, idle after an answer, and with a request of which mtd has read a part.
+        stays = self.connect()
+        for name, request in (("handshake", b""), ("answer", get(0, 0)), ("part", get(0, 0) + get(1, 1)[:-1])):
+            with self.subTest(idle_after=name):
+                before = self.sockets()
+                connections = [self.connect() for _ in range(20)]
+                for c in connections:
+                    c.sock.sendall(request)
+                    self.check(c, range(1 if request else 0))
+                self.assertEqual(self.sockets(), before + 20)
+                for c in connections:
+                    c.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    c.sock.close()
+                deadline = time.monotonic() + TIMEOUT
+                while self.sockets() > before and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                left, busy = self.sockets() - before, self.busiest_thread()
+                self.assertEqual(left, 0, f"mtd keeps {left} of 20 reset connections open and its busiest thread "
+                                          f"uses {busy:.0%} of a CPU")
+                self.assertLess(busy, 0.1, "mtd closed the reset connections, but a thread still uses its CPU")
+        stays.sock.sendall(get(0, 0))
+        self.check(stays, [0])
+        self.stop()
+
+    def sockets(self):
+        """How many sockets mtd has open."""
+        count, directory = 0, f"/proc/{self.server.pid}/fd"
+        for fd in os.listdir(directory):
+            try:
+                count += os.readlink(f"{directory}/{fd}").startswith("socket:")
+            except FileNotFoundError:
+                pass
+        return count
+
+    def busiest_thread(self, seconds=1):
+        """The share of a CPU that mtd's busiest thread, its worker, uses over `seconds`."""
+        def ticks():
+            used = {}
+            for task in Path(f"/proc/{self.server.pid}/task").iterdir():
+                fields = (task / "stat").read_text().rsplit(")", 1)[1].split()
+                used[task.name] = int(fields[11]) + int(fields[12])
+            return used
+
+        start, first = time.monotonic(), ticks()
+        time.sleep(seconds)
+        last, elapsed = ticks(), time.monotonic() - start
+        return max(last[task] - first.get(task, 0) for task in last) / os.sysconf("SC_CLK_TCK") / elapsed
 
     def test_a_client_that_stops_reading_gets_every_answer_later(self):
         c = self.connect()
