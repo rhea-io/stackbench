@@ -237,8 +237,9 @@ CALADAN_PAGES = max(sum(caladan_hugepage_bytes(kthreads).values()) // CALADAN_PA
                     for kthreads in OWNERS["caladan"]) + CALADAN_SPARE_PAGES
 
 # Guest hugepages per stack, reserved at boot by kernel parameters (every case
-# is a fresh VM): {page size in KiB: count}.
-HUGEPAGES = {stack: ({2048: 4096} | ({1048576: 8 if stack == "tas" else 2} if stack in ("ix", "mtcp", "tas") else {}))
+# is a fresh VM): {page size in KiB: count}. Of TAS's, its shared memory, state
+# and EAL take 2,576; the rest is for SPDK, which allocates from that EAL.
+HUGEPAGES = {stack: ({2048: 4096} | ({1048576: 2} if stack in ("ix", "mtcp") else {}))
              if stack in DPDK else {} for stack in STACKS} | {"caladan": {2048: CALADAN_PAGES}, "rdma": {}}
 HUGEPAGE_MOUNTS = {2048: "/dev/hugepages", 1048576: "/dev/hugepages1G"}
 # In-tree RDMA modules the mlx5 PMD needs, loaded in this order.

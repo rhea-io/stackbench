@@ -333,11 +333,13 @@ MTCP_PER_CONNECTION = 2
 # The connections that need their buffers at once for each one a server of a named size (Server.buffers) must hold: an
 # I/O queue pair of SPDK's has an admin queue pair beside it at most (launch/spdk_server.py launch_config()).
 BUFFERED_PER_CONNECTION = 2
-# TAS's shared memory (tas-dp's --shm-len) in GiB, the pages it is mapped from (tas/shm.c). Every connection's two
+# TAS's shared memory (tas-dp's --shm-len) in GiB, mapped in 2 MiB pages (tas/shm.c). Every connection's two
 # buffers lie in it, allocated whole as it opens (tas/slow/tcp.c conn_alloc()), beside the queues: 12.5 MiB a fast-path
 # core (nicif.c adminq_init_core()), 2 MiB an application thread and 16.5 MiB for each core it talks to (appif.c), which
 # TAS_QUEUES_GIB hold.
 TAS_SHARED_GIB, TAS_QUEUES_GIB = 4, 1
+# A connection's receive and send buffer: its window has no scale (tas/fast/fast_flows.c flow_tx_ack()).
+TAS_BUFFER = 64 << 10
 # VPP's rings for a server of a named buffer size, in frames each way, and its buffers, one of 2 KiB a descriptor, of
 # which a frame takes as many as its MTU needs (vpp_rings()). VPP's own 1,024 descriptors (512 without an L3 cache to
 # read, plugins/dpdk/device/init.c dpdk_lib_init()) hold 1,024 frames each way at MTU 1500, 128 and 204 at 9000.
@@ -835,8 +837,6 @@ def mtcp_tables(connections, buffers):
 def tas_shared_gib(connections, buffers):
     """TAS's shared memory in GiB for a server that must hold <connections> of <buffers> bytes in each direction
     (Server.buffers)."""
-    if buffers is None:
-        return TAS_SHARED_GIB
     needed = BUFFERED_PER_CONNECTION * connections * 2 * buffers
     return max(TAS_SHARED_GIB, TAS_QUEUES_GIB + -(-needed >> 30))
 
@@ -1144,15 +1144,11 @@ net.inet.tcp.hpts.maxsleep=51200
             if server.buffers == 64 << 10:
                 native.env["GVISOR_RECEIVE_BUFFER"] = str(2 * server.buffers)
     elif stack == "tas":
+        require(server.mtu == MTU, f"tas runs at MTU {MTU}, not {server.mtu}")
         native.daemon = daemon([f"{runtime}/bin/tas-dp", f"--ip-addr={server.address}/{server.prefix}",
-                                f"--fp-cores-max={workers}", "--fp-no-autoscale", "--fp-no-ints",
-                                f"--shm-len={tas_shared_gib(server.connections, server.buffers) << 30}",
-                                # 1 MiB each is tas-dp's own. It advertises the whole free part of the receive buffer
-                                # (fast_flows.c flow_tx_ack()), the window's scale chosen for its size (conn_alloc()).
-                                *([] if server.buffers is None else [f"--tcp-rxbuf-len={server.buffers}",
-                                                                     f"--tcp-txbuf-len={server.buffers}"]),
-                                # MTU is tas-dp's own (config_defaults())
-                                *([] if server.mtu == MTU else [f"--mtu={server.mtu}"]),
+                                f"--fp-cores-max={workers}", "--nic-rx-descriptor=1024", "--nic-tx-descriptor=1024",
+                                "--tcp-link-bw=25", f"--shm-len={tas_shared_gib(server.connections, TAS_BUFFER) << 30}",
+                                f"--tcp-rxbuf-len={TAS_BUFFER}", f"--tcp-txbuf-len={TAS_BUFFER}",
                                 "--dpdk-extra=-a", "--dpdk-extra=" + server.pci, "--dpdk-extra=--socket-mem=1024",
                                 "--dpdk-extra=-l", "--dpdk-extra=" + cpu_list(server.daemon),
                                 f"--dpdk-extra=--main-lcore={server.daemon[0]}"])
