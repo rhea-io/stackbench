@@ -342,13 +342,12 @@ class ConfigureTest(unittest.TestCase):
         self.assertIn("lcore_mask=1\n", Path(fstack.args[0].split("=", 1)[1]).read_text())
 
     def test_fstack_admits_mtds_listen_backlog(self):
-        # FreeBSD clamps listen()'s backlog to kern.ipc.somaxconn (default 128): fstack.ini raises it to
-        # the guest's somaxconn, so mtd's listen(4096) is taken whole as on Linux
+        # FreeBSD clamps listen() to somaxconn. The shipped value admits mtd's full backlog.
         ini = Path(self.configure("fstack").args[0].split("=", 1)[1]).read_text()
         sections = re.findall(r"^\[([^]]+)\]\n((?:[^[\n][^\n]*\n)*)", ini, re.M)
         sysctl = dict(line.split("=", 1) for line in dict(sections)["freebsd.sysctl"].splitlines())
-        self.assertEqual(sysctl, {"kern.ipc.somaxconn": str(native.SOMAXCONN)})
-        self.assertGreaterEqual(native.SOMAXCONN, 4096)
+        self.assertEqual(sysctl["kern.ipc.somaxconn"], "32768")
+        self.assertGreaterEqual(int(sysctl["kern.ipc.somaxconn"]), 4096)
 
     def test_daemons(self):
         tas = self.configure("tas", 2)
@@ -2126,8 +2125,8 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(stacks.CALADAN_MTU, stacks.MTU)
         self.assertNotIn("host_mtu", self.render("caladan")[1]["runtime.config"])
         ini = self.render("fstack", mtu=9000)[1]["fstack.ini"]
-        self.assertIn("allow=0000:03:00.1\nmtu_enable=1\nmax_mtu=9000\nmbuf_mode=large\n[kni]\n", ini)
-        self.assertIn("gateway=10.10.1.131\nmtu=9000\n[freebsd.sysctl]\n", ini)
+        self.assertIn("allow=0000:03:00.1\nmtu_enable=1\nmax_mtu=9000\nmbuf_mode=large\n[pcap]\n", ini)
+        self.assertIn("gateway=10.10.1.131\nmtu=9000\n[freebsd.boot]\n", ini)
         self.assertNotIn("mtu", self.render("fstack")[1]["fstack.ini"])
         for stack in stacks.DPDK:
             for mtu in (1499, 9001):

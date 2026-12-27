@@ -252,13 +252,32 @@ dpdk:
 class FStackTest(Eal):
     def test_masstree(self):
         config = self.dir / "fstack.ini"
-        self.assertEqual(self.launch("fstack"), in_dir(self.expected(
-            [f"--conf={config}", "--proc-id=0", "--proc-type=primary"], {}), self.dir))
+        self.assertEqual(self.launch("fstack"), self.expected(
+            [f"--conf={config}", "--proc-id=0", "--proc-type=primary"], {},
+            LEFTOVERS[:-1] + ["/var/run/ff_primary.conf", LEFTOVERS[-1]]))
         self.assertEqual(config.read_text(), f"""[dpdk]
 lcore_mask=2
-port_list=0
+channel=4
+promiscuous=1
+numa_on=1
+tx_csum_offoad_skip=0
+tso=0
+lro=0
+vlan_strip=1
 idle_sleep=0
+pkt_tx_delay=100
+idle_loop_interval=100
+symmetric_rss=0
+port_list=0
+nb_vdev=0
+nb_bond=0
 allow={PCI}
+[pcap]
+enable=0
+snaplen=96
+savelen=16777216
+savepath=.
+timestamp_precision=0
 [kni]
 enable=0
 [port0]
@@ -266,28 +285,66 @@ addr=10.10.1.2
 netmask=255.255.255.0
 broadcast=10.10.1.255
 gateway=10.10.1.3
+[freebsd.boot]
+hz=100
+fd_reserve=1024
+kern.ipc.maxsockets=262144
+net.inet.tcp.syncache.hashsize=4096
+net.inet.tcp.syncache.bucketlimit=100
+net.inet.tcp.tcbhashsize=65536
+kern.ncallout=262144
+kern.features.inet6=1
 [freebsd.sysctl]
-kern.ipc.somaxconn=4096
+kern.ipc.somaxconn=32768
+kern.ipc.maxsockbuf=16777216
+net.add_addr_allfibs=1
+net.link.ether.inet.maxhold=5
+net.inet.tcp.fast_finwait2_recycle=1
+net.inet.tcp.finwait2_timeout=5000
+net.inet.tcp.sendspace=16384
+net.inet.tcp.recvspace=8192
+net.inet.tcp.cc.algorithm=cubic
+net.inet.tcp.sendbuf_max=16777216
+net.inet.tcp.recvbuf_max=16777216
+net.inet.tcp.sendbuf_auto=1
+net.inet.tcp.recvbuf_auto=1
+net.inet.tcp.sendbuf_inc=16384
+net.inet.tcp.sack.enable=1
+net.inet.tcp.blackhole=1
+net.inet.tcp.msl=2000
+net.inet.tcp.delayed_ack=1
+net.inet.tcp.rfc1323=1
+net.inet.udp.blackhole=1
+net.inet.ip.redirect=0
+net.inet.ip.forwarding=0
+net.inet.ip.portrange.randomized=1
+net.inet6.ip6.auto_linklocal=1
+net.inet6.ip6.accept_rtadv=2
+net.inet6.icmp6.rediraccept=1
+net.inet6.ip6.forwarding=0
+net.inet6.ip6.dad_count=0
+net.inet.tcp.functions_default=freebsd
+net.inet.tcp.hpts.minsleep=250
+net.inet.tcp.hpts.maxsleep=51200
 """)
         self.assertEqual(list(self.dir.iterdir()), [config])
         at_1500 = config.read_text()
         self.launch("fstack", mtu=9000)
         self.assertEqual(config.read_text(), at_1500.replace(
-            "[kni]\n", "mtu_enable=1\nmax_mtu=9000\nmbuf_mode=large\n[kni]\n").replace(
-            "[freebsd.sysctl]\n", "mtu=9000\n[freebsd.sysctl]\n"))
+            "[pcap]\n", "mtu_enable=1\nmax_mtu=9000\nmbuf_mode=large\n[pcap]\n").replace(
+            "[freebsd.boot]\n", "mtu=9000\n[freebsd.boot]\n"))
 
     def test_spdks_buffers(self):
-        # the sizes SPDK asks for, 32 MiB each way, are within 8/9 of maxsockbuf; a packet buffer for each segment of
-        # 16 full windows, 23173 at MTU 1500 and 3750 at 9000, beside F-Stack's own 16384
-        for load, mbufs in ((SPDK_LOAD, 393216), (JUMBO, 81920)):
+        # Only SPDK raises the socket limits. Both MTUs use the native packet pool.
+        for load in (SPDK_LOAD, JUMBO):
             self.spdk("fstack", **load)
             spdk = (self.dir / "fstack.ini").read_text()
             self.launch("fstack", **load)
             own = (self.dir / "fstack.ini").read_text()
             self.assertNotIn("nb_mbuf", own)
-            self.assertEqual(spdk, own.replace("[kni]\n", f"nb_mbuf={mbufs}\n[kni]\n") +
-                             "kern.ipc.maxsockbuf=67108864\nnet.inet.tcp.recvbuf_max=33554432\n"
-                             "net.inet.tcp.sendbuf_max=33554432\n")
+            self.assertEqual(spdk, own.replace("maxsockbuf=16777216", "maxsockbuf=67108864")
+                             .replace("recvbuf_max=16777216", "recvbuf_max=33554432")
+                             .replace("sendbuf_max=16777216", "sendbuf_max=33554432"))
 
     def test_refusals(self):
         self.refused("fstack serves with 1 threads, not 2", "fstack", cpus=[1, 2], app=dict(threads=2))
