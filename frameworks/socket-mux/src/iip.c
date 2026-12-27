@@ -117,26 +117,6 @@ static uint64_t selftest_clock(void);
  * scale of 7 covers less than 8 MiB, so SPDK is served with the authors' 1 MiB
  * window and 7-slot send queue. */
 static size_t rx_capacity;
-/* What a connection may hold to send, beyond iip's queue in a tx_buffer on the
- * heap, and to receive. No setting reaches it: 0 but in tests/iip_send_buffer.c. */
-static size_t socket_buffers;
-/* A malloc chunk of 64 KiB. Blocks follow the data; an owner keeps up to
- * TX_SPARE_BLOCKS of them (4 MiB) for the next backlog. */
-#define TX_BLOCK_DATA (65536 - 2 * sizeof(size_t) - sizeof(void *))
-#ifndef TX_SPARE_BLOCKS
-#define TX_SPARE_BLOCKS 64
-#endif
-struct tx_block {
-    struct tx_block *next;
-    char data[TX_BLOCK_DATA];
-};
-struct tx_buffer {
-    struct tx_block *head, *tail;
-    uint32_t start, end; /* of the data: offsets in head and in tail */
-    size_t used;         /* bytes in the blocks */
-    size_t native;       /* bytes in the PBs of tx_pending */
-    size_t limit;        /* SO_SNDBUF: what both may come to */
-};
 enum slot_kind { FREE, SOCKET, LISTENER, CONNECTION, EPOLL, CLOSING };
 struct rx_packet {
     struct rx_packet *next;
@@ -160,7 +140,6 @@ struct slot {
     struct epoll_event interest;
     int blocked_prev, blocked_next;
     bool blocked;
-    bool has_tx_buffer, tx_full; /* a connection with a tx_buffer; no room there */
 };
 struct owner {
     struct iip_dpdk_engine engine;
@@ -169,9 +148,6 @@ struct owner {
     uint16_t bound_ports[UINT16_MAX + 1U];
     int free_head, reserve_head, blocked_head;
     unsigned rx_held; /* mbufs pinned by unread RX clones, <= RX_HOLD_MBUFS */
-    struct tx_buffer *tx_buffers; /* by slot; NULL without socket_buffers */
-    struct tx_block *tx_spare;
-    unsigned tx_spares;
     bool stopping;
     uint64_t sync_quiet_until; /* last TSC tick before the SYNC_GAP_NS gate is due */
 #ifdef MUX_LATENCY_TRACE
@@ -227,7 +203,6 @@ static int allocate(enum slot_kind kind)
     s->ep = s->ready_prev = s->ready_next = -1;
     s->accept_head = s->accept_tail = s->accept_next = -1;
     s->blocked_prev = s->blocked_next = -1;
-    if (current->tx_buffers) current->tx_buffers[fd].limit = socket_buffers;
     return fd;
 }
 static void unready(struct slot *s)
@@ -290,15 +265,6 @@ static size_t tx_chunk(struct ii_tcp_conn *conn)
     return ii_tcp_ipv4_ethernet_emss(conn, opt, &emss) == IIP_ERR_OK ? emss : 0;
 }
 static void use_io(struct slot *s) { current->engine.opaque[0] = s->io; }
-static struct tx_buffer *tx_buffer(const struct slot *s) { return &current->tx_buffers[s - current->slots]; }
-static bool tx_buffered(const struct slot *s) { return s->has_tx_buffer && tx_buffer(s)->used; }
-/* What a send may take now: SO_SNDBUF less what was taken and is not ACKed. */
-static size_t tx_room(const struct slot *s)
-{
-    const struct tx_buffer *b = tx_buffer(s);
-    size_t held = b->used + b->native;
-    return held < b->limit ? b->limit - held : 0;
-}
 static void iov_read(const struct iovec **iov, size_t *offset, char *to, size_t n)
 {
     while (n) {
@@ -310,126 +276,7 @@ static void iov_read(const struct iovec **iov, size_t *offset, char *to, size_t 
         n -= k;
     }
 }
-static void tx_put(struct tx_buffer *b, const struct iovec *iov, size_t offset, size_t n)
-{
-    b->used += n;
-    while (n) {
-        if (!b->tail || b->end == TX_BLOCK_DATA) {
-            struct tx_block *block = current->tx_spare;
-            if (block) {
-                current->tx_spare = block->next;
-                current->tx_spares--;
-            } else if (!(block = malloc(sizeof(*block)))) {
-                fprintf(stderr, "iip: no memory for a connection's send buffer: %zu of %zu bytes in use\n",
-                        b->used - n, b->limit);
-                abort();
-            }
-            block->next = NULL;
-            if (b->tail) b->tail->next = block;
-            else b->head = block;
-            b->tail = block;
-            b->end = 0;
-        }
-        size_t k = TX_BLOCK_DATA - b->end < n ? TX_BLOCK_DATA - b->end : n;
-        iov_read(&iov, &offset, b->tail->data + b->end, k);
-        b->end += k;
-        n -= k;
-    }
-}
-static void tx_drop_head(struct tx_buffer *b)
-{
-    struct tx_block *block = b->head;
-    b->head = block->next;
-    b->start = 0;
-    if (!b->head) b->tail = NULL;
-    if (current->tx_spares + 1 <= TX_SPARE_BLOCKS) {
-        block->next = current->tx_spare;
-        current->tx_spare = block;
-        current->tx_spares++;
-    } else free(block);
-}
-static void tx_peek(const struct tx_buffer *b, char *to, size_t n)
-{
-    const struct tx_block *block = b->head;
-    uint32_t start = b->start;
-    while (n) {
-        size_t left = (block == b->tail ? b->end : TX_BLOCK_DATA) - start;
-        size_t k = left < n ? left : n;
-        memcpy(to, block->data + start, k);
-        to += k;
-        n -= k;
-        if (k == left) { block = block->next; start = 0; }
-        else start += k;
-    }
-}
-static void tx_consume(struct tx_buffer *b, size_t n)
-{
-    b->used -= n;
-    while (n) {
-        size_t left = (b->head == b->tail ? b->end : TX_BLOCK_DATA) - b->start;
-        size_t k = left < n ? left : n;
-        b->start += k;
-        n -= k;
-        if (k == left) tx_drop_head(b);
-    }
-}
-static void ready(struct slot *s);
 static void close_native(struct slot *s);
-static void tx_discard(struct tx_buffer *b)
-{
-    while (b->head) tx_drop_head(b);
-    b->used = b->native = 0;
-}
-static bool tx_send(struct slot *s, struct rte_mbuf *m, size_t n)
-{
-    rte_pktmbuf_data_len(m) = n;
-    rte_pktmbuf_pkt_len(m) = n;
-    if (iip_tcp_send(current->engine.workspace, s->conn, &m, 1, current->engine.opaque)) {
-        rte_pktmbuf_free(m);
-        tx_discard(tx_buffer(s));
-        if (!s->error) s->error = EIO;
-        s->shut = true;
-        close_native(s);
-        ready(s);
-        return false;
-    }
-    tx_buffer(s)->native += n;
-    s->tx_pending++;
-    return true;
-}
-/* Hands iip what it can send and admission lets it take of the socket's
- * buffer, in full segments. Whether nothing is left. */
-static bool tx_drain(struct slot *s)
-{
-    struct tx_buffer *b = tx_buffer(s);
-    struct rte_mbuf *m;
-    if (!b->used) return true;
-    size_t chunk = tx_chunk(s->conn);
-    if (!chunk) {
-        tx_discard(b);
-        if (!s->error) s->error = EIO;
-        s->shut = true;
-        close_native(s);
-        ready(s);
-        return true;
-    }
-    use_io(s);
-    for (size_t n; (n = b->used < chunk ? b->used : chunk);) {
-        if (!capacity(s) || !(m = dpdk_iip_ops_pkt_alloc(current->engine.opaque))) break;
-        tx_peek(b, rte_pktmbuf_mtod(m, char *), n);
-        if (!tx_send(s, m, n)) break;
-        tx_consume(b, n);
-    }
-    return !b->used;
-}
-/* The ACK callback's part for a tx_buffer, out of the others' way. */
-static void __attribute__((noinline)) tx_acked(struct slot *s, size_t n)
-{
-    struct tx_buffer *b = tx_buffer(s);
-    assert(b->native >= n);
-    b->native -= n;
-    s->tx_full = !tx_room(s);
-}
 static uint32_t readiness(struct slot *s)
 {
     uint32_t r = s->error ? EPOLLERR : 0;
@@ -438,7 +285,7 @@ static uint32_t readiness(struct slot *s)
     if (s->rx_head || s->eof || s->shut) r |= EPOLLIN;
     if (s->eof || s->shut) r |= EPOLLRDHUP | EPOLLHUP;
     if (!s->shut && s->conn && s->conn->state == II_TCP_STATE_ESTABLISHED &&
-        (unlikely(s->has_tx_buffer) ? !s->tx_full : !s->blocked && tx_ring_used(s->conn) < TX_RING_MAX)) r |= EPOLLOUT;
+        !s->blocked && tx_ring_used(s->conn) < TX_RING_MAX) r |= EPOLLOUT;
     return r;
 }
 static void ready(struct slot *s)
@@ -459,7 +306,7 @@ static void ready(struct slot *s)
 }
 static void release(struct slot *s)
 {
-    assert(!s->conn && !s->rx_head && !s->tx_pending && !tx_buffered(s));
+    assert(!s->conn && !s->rx_head && !s->tx_pending);
     unready(s);
     unblock(s);
     s->kind = FREE;
@@ -516,7 +363,6 @@ static void close_native(struct slot *s)
         block_tx(s);
         return;
     }
-    if (tx_buffered(s)) { block_tx(s); return; } /* mux_sync() sends it, then comes back for the FIN */
     if (s->conn && (s->conn->state == II_TCP_STATE_ESTABLISHED || s->conn->state == II_TCP_STATE_CLOSE_WAIT)) {
         if (!capacity(s)) { block_tx(s); return; }
         use_io(s);
@@ -549,8 +395,7 @@ static struct slot *listener_for(uint32_t dst_ipv4_be, uint16_t dst_port_be)
 static void iip_tcp_conn_init_cb(IIP_TCP_CONN_P conn_id)
 {
     conn_id->opaque = NULL;
-    size_t cap = socket_buffers ? socket_buffers : rx_capacity;
-    if (cap) conn_id->buf.capacity = cap;
+    if (rx_capacity) conn_id->buf.capacity = rx_capacity;
 }
 static bool iip_tcp_accept_cb(uint32_t dst_ipv4_be, II_PB_P pb_id, uint8_t l4_hdr_off)
 {
@@ -577,10 +422,6 @@ static int iip_tcp_accepted_cb(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, IIP_OPAQUE_P
         s->linger = listener->linger;
         s->nodelay = listener->nodelay;
         if (s->nodelay) conn_id->flags |= II_TCP_CONN_FLAGS_NAGLE_DISABLED;
-    }
-    if (current->tx_buffers) {
-        if (listener) tx_buffer(s)->limit = tx_buffer(listener)->limit;
-        s->has_tx_buffer = true;
     }
     s->io = ((void **)opaque)[0];
     s->local = (struct sockaddr_in){ .sin_family = AF_INET,
@@ -667,12 +508,10 @@ static int iip_tcp_close_wait_cb(IIP_TCP_CONN_P conn_id)
 }
 static void iip_tcp_acked_cb(IIP_TCP_CONN_P conn_id, II_PB_P pb_id)
 {
+    (void)pb_id;
     struct slot *s = conn_id->opaque;
     if (!s) return;
-    if (s->tx_pending) {
-        s->tx_pending--;
-        if (unlikely(s->has_tx_buffer)) tx_acked(s, pb_id->tcp.payload_len);
-    }
+    if (s->tx_pending) s->tx_pending--;
     ready(s);
 }
 static int iip_tcp_closed_cb(IIP_TCP_CONN_P conn_id)
@@ -681,7 +520,6 @@ static int iip_tcp_closed_cb(IIP_TCP_CONN_P conn_id)
     if (!s) return 0;
     conn_id->opaque = NULL;
     s->conn = NULL; /* engine frees rings and returns this connection after callback */
-    if (s->has_tx_buffer) tx_discard(tx_buffer(s));
     s->tx_pending = 0;
     s->eof = true;
     if (!s->error) {
@@ -729,18 +567,16 @@ int mux_sync(void)
             if (rc >= 0) unblock(s); /* Native closed callback releases the slot. */
             else if (rc == IIP_TCP_ABORT_INVALID) s->error = EINVAL;
         } else {
-            if (s->has_tx_buffer && !tx_drain(s)) continue;
-            /* CLOSE_WAIT: the peer's FIN came while the buffer or ring held data. */
+            /* CLOSE_WAIT: the peer's FIN came while the ring held data. */
             bool terminal = s->kind == CLOSING || s->shut || s->error ||
                 s->conn->state == II_TCP_STATE_CLOSE_WAIT;
-            size_t chunk = terminal || s->has_tx_buffer ? 0 : tx_chunk(s->conn);
-            if (!terminal && !s->has_tx_buffer && !chunk) {
+            if (!terminal && !tx_chunk(s->conn)) {
                 s->error = EIO;
                 s->shut = true;
                 unblock(s);
                 close_native(s);
                 ready(s);
-            } else if ((!terminal && s->has_tx_buffer) || capacity(s)) {
+            } else if (capacity(s)) {
                 unblock(s);
                 if (terminal) close_native(s);
                 ready(s);
@@ -800,10 +636,6 @@ int mux_thread_init(BACKEND_THREAD_INITIALIZER *init)
     if (current || owners[lcore]) return fail(EBUSY);
     struct owner *o = calloc(1, sizeof(*o));
     if (!o) return fail(ENOMEM);
-    if (socket_buffers && !(o->tx_buffers = calloc(SLOT_COUNT, sizeof(*o->tx_buffers)))) {
-        free(o);
-        return fail(ENOMEM);
-    }
     o->blocked_head = -1;
     for (int i = 0; i < SLOT_COUNT; i++) o->slots[i].next_free = i + 1;
     o->slots[HANDLE_COUNT - 1].next_free = -1;
@@ -876,8 +708,6 @@ int mux_iip_worker_fini(void)
 #endif
     if (!rc) {
         owners[rte_lcore_id()] = NULL;
-        for (struct tx_block *block; (block = o->tx_spare);) { o->tx_spare = block->next; free(block); }
-        free(o->tx_buffers);
         free(o);
     }
     /* On EBUSY stable provider-owned objects remain; no worker/config pointers. */
@@ -1044,14 +874,6 @@ static bool intrinsic_option(int level, int option)
 {
     return level == SOL_SOCKET && (option == SO_REUSEPORT || option == SO_RCVLOWAT);
 }
-/* Only with socket_buffers. SO_SNDBUF sizes the socket's send buffer, and
- * those of the connections a listener accepts, within the setting; the window
- * is the setting's, so SO_RCVBUF takes what it covers and changes nothing.
- * More than either is refused, never cut. */
-static bool buffer_option(int level, int option)
-{
-    return socket_buffers && level == SOL_SOCKET && (option == SO_SNDBUF || option == SO_RCVBUF);
-}
 int mux_getsockopt(int fd, int level, int option, void *value, socklen_t *len)
 {
     struct slot *s = lookup(fd);
@@ -1081,13 +903,10 @@ int mux_getsockopt(int fd, int level, int option, void *value, socklen_t *len)
         *len = sizeof(s->linger);
         return 0;
     }
-    bool buffer = buffer_option(level, option);
-    if (level != SOL_SOCKET || (option != SO_ERROR && option != SO_TYPE && !buffer)) return fail(ENOPROTOOPT);
-    if (buffer && s->kind == EPOLL) return fail(ENOTSOCK);
+    if (level != SOL_SOCKET || (option != SO_ERROR && option != SO_TYPE)) return fail(ENOPROTOOPT);
     if (!value || !len) return fail(EFAULT);
     if (*len < sizeof(int)) return fail(EINVAL);
-    int v = option == SO_TYPE ? SOCK_STREAM : option == SO_ERROR ? s->error :
-        option == SO_SNDBUF ? (int)tx_buffer(s)->limit : (int)socket_buffers;
+    int v = option == SO_TYPE ? SOCK_STREAM : s->error;
     memcpy(value, &v, sizeof(v));
     *len = sizeof(v);
     if (option == SO_ERROR) { s->error = 0; ready(s); }
@@ -1116,17 +935,6 @@ int mux_setsockopt(int fd, int level, int option, const void *value, socklen_t l
             if (s->nodelay) s->conn->flags |= II_TCP_CONN_FLAGS_NAGLE_DISABLED;
             else s->conn->flags &= ~II_TCP_CONN_FLAGS_NAGLE_DISABLED;
         }
-        return 0;
-    }
-    if (buffer_option(level, option)) {
-        if (s->kind == EPOLL) return fail(ENOTSOCK);
-        if (!value) return fail(EFAULT);
-        int bytes;
-        if (len < sizeof(bytes)) return fail(EINVAL);
-        memcpy(&bytes, value, sizeof(bytes));
-        if (bytes <= 0) return fail(EINVAL);
-        if ((size_t)bytes > socket_buffers) return fail(ENOBUFS);
-        if (option == SO_SNDBUF) { tx_buffer(s)->limit = bytes; s->tx_full = !tx_room(s); ready(s); }
         return 0;
     }
     if (level != SOL_SOCKET || option != SO_LINGER) return fail(ENOPROTOOPT);
@@ -1247,7 +1055,6 @@ ssize_t mux_recv(int fd, void *buf, size_t len, int flags)
     return done;
 }
 ssize_t mux_read(int fd, void *buf, size_t len) { return mux_recv(fd, buf, len, 0); }
-static ssize_t send_buffered(struct slot *s, const struct iovec *iov, size_t len, int flags);
 /* Sends len bytes of iov (validated by the caller) as native PBs of one full
  * segment each, the last partial, filled across iovec boundaries. Never more
  * than one segment per PB, so each PB stays one ring slot and eligible for
@@ -1261,7 +1068,6 @@ static ssize_t send_iov(int fd, const struct iovec *iov, size_t len, int flags)
     if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL)) return fail(ENOTSUP);
     if (len && !iov) return fail(EFAULT);
     if (!len) return 0;
-    if (unlikely(s->has_tx_buffer)) return send_buffered(s, iov, len, flags);
 #ifdef MUX_LATENCY_TRACE
     uint64_t t_enter = (current->trace && !current->trace_suppress) ? mux_trace_rdtsc() : 0;
 #endif
@@ -1313,62 +1119,6 @@ static ssize_t send_iov(int fd, const struct iovec *iov, size_t len, int flags)
         mux_trace_on_send(current->trace, fd, (ssize_t)done, t_enter);
 #endif
     return done;
-}
-/* send_iov() with socket_buffers: takes what the send buffer has room for,
- * EAGAIN without any. It goes into PBs as above while nothing waits before it
- * and iip admits them; the rest, or all of it, goes behind what waits. */
-static ssize_t __attribute__((noinline))
-send_buffered(struct slot *s, const struct iovec *iov, size_t len, int flags)
-{
-#ifdef MUX_LATENCY_TRACE
-    uint64_t t_enter = (current->trace && !current->trace_suppress) ? mux_trace_rdtsc() : 0;
-#endif
-    sync_between();
-    size_t room, done = 0, offset = 0;
-    for (;;) {
-        if (s->error) return fail(s->error);
-        if (s->shut || !s->conn || s->conn->state != II_TCP_STATE_ESTABLISHED) return fail(EPIPE);
-        if ((room = tx_room(s))) break;
-        ready(s);
-        mux_sync();
-        if ((s->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT)) return fail(EAGAIN);
-    }
-    size_t chunk = tx_chunk(s->conn);
-    if (!chunk) {
-        tx_discard(tx_buffer(s));
-        s->error = EIO;
-        s->shut = true;
-        close_native(s);
-        ready(s);
-        return fail(EIO);
-    }
-    if (len > room) len = room;
-    if (!tx_buffer(s)->used) {
-        use_io(s);
-        struct rte_mbuf *m;
-        for (size_t n; (n = len - done < chunk ? len - done : chunk);) {
-            if (!capacity(s) || !(m = dpdk_iip_ops_pkt_alloc(current->engine.opaque))) break;
-            const struct iovec *cur_iov = iov;
-            size_t cur_offset = offset;
-            iov_read(&cur_iov, &cur_offset, rte_pktmbuf_mtod(m, char *), n);
-            if (!tx_send(s, m, n)) break;
-            iov = cur_iov;
-            offset = cur_offset;
-            done += n;
-        }
-    }
-    if (s->error) return done ? (ssize_t)done : fail(s->error);
-    if (done < len) {
-        tx_put(tx_buffer(s), iov, offset, len - done);
-        block_tx(s);
-    }
-    s->tx_full = !tx_room(s);
-    ready(s);
-#ifdef MUX_LATENCY_TRACE
-    if (current->trace && !current->trace_suppress)
-        mux_trace_on_send(current->trace, number(s), (ssize_t)len, t_enter);
-#endif
-    return len;
 }
 ssize_t mux_send(int fd, const void *buf, size_t len, int flags)
 {

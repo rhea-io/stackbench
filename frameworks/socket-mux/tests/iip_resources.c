@@ -1827,7 +1827,7 @@ static void mtu_case(const char *mtu, unsigned peer_mss, unsigned expected_segme
     struct rte_mempool *pool = pktmbuf_pool[0];
     pktmbuf_pool[0] = rte_pktmbuf_pool_create("iip-mtu", 255, 0, 0, 0xffff, SOCKET_ID_ANY);
     assert(pktmbuf_pool[0] && !current);
-    assert(buffers <= IIP_CONF_TCP_RX_BUF_CAPACITY && !socket_buffers);
+    assert(buffers <= IIP_CONF_TCP_RX_BUF_CAPACITY);
     rx_capacity = buffers;
     current = calloc(1, sizeof(*current));
     assert(current);

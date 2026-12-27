@@ -16,17 +16,16 @@ pkgs.stdenv.mkDerivation {
     $CC -std=gnu11 -Wall -Wextra -Werror -DUSE_IIP -Isrc/include \
       $(pkg-config --cflags iip) tests/iip_resources.c src/socket_mux.c \
       -o iip_resources $(pkg-config --libs iip)
-    # No spare blocks under the sanitizers: a freed one must be free.
-    for flags in "" "-fsanitize=address,undefined -fno-sanitize=alignment -fno-omit-frame-pointer -DTX_SPARE_BLOCKS=0"; do
+    for flags in "" "-fsanitize=address,undefined -fno-sanitize=alignment -fno-omit-frame-pointer"; do
       $CC -std=gnu11 -Wall -Wextra -Werror -DUSE_IIP -Isrc/include \
-        $(pkg-config --cflags iip) $flags tests/iip_send_buffer.c src/socket_mux.c \
-        -o iip_send_buffer''${flags:+_sanitized} $(pkg-config --libs iip)
+        $(pkg-config --cflags iip) $flags tests/iip_receive.c src/socket_mux.c \
+        -o iip_receive''${flags:+_sanitized} $(pkg-config --libs iip)
     done
   '';
   # The sanitized program needs its symbols to name a line.
   dontStrip = true;
   installPhase = ''
-    for test in iip_resources iip_send_buffer iip_send_buffer_sanitized; do
+    for test in iip_resources iip_receive iip_receive_sanitized; do
       install -Dm755 $test $out/bin/$test
     done
   '';
