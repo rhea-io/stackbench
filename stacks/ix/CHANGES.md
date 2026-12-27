@@ -4,6 +4,8 @@ Authors' version: commit [550bf28](https://github.com/ix-project/ix/tree/550bf28
 
 `ix` is the authors' code and what it needs to run here. `ix-fixed` is the same source with the repairs and the improvement.
 
+**`ix-fixed` doesn't serve our benchmark client yet.** On the measuring machine all five applications started, but the client, which connects from eight IP addresses at once, didn't get all its connections and gave up. `ix` runs with the same client. One of our repairs is the cause; which one is being looked into.
+
 | | Change | In `ix` | In `ix-fixed` | Commit |
 |---|---|:-:|:-:|---|
 | **Fixes** | | | | |
