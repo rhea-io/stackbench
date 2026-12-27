@@ -3425,7 +3425,11 @@ ff_dpdk_if_send(struct ff_dpdk_if_context *ctx, void *m,
     if (head == NULL) {
         ff_traffic.tx_dropped++;
         ff_mbuf_free(m);
+#ifdef NETSTACKBENCH_FIXED
+        return ff_ENOBUFS;
+#else
         return -1;
+#endif
     }
 
     head->pkt_len = total;
@@ -3440,7 +3444,11 @@ ff_dpdk_if_send(struct ff_dpdk_if_context *ctx, void *m,
                 ff_traffic.tx_dropped += head->nb_segs + 1;
                 rte_pktmbuf_free(head);
                 ff_mbuf_free(m);
+#ifdef NETSTACKBENCH_FIXED
+                return ff_ENOBUFS;
+#else
                 return -1;
+#endif
             }
         }
 
