@@ -15,6 +15,7 @@ class H2O(App):
     body_bytes: int
 
     name, stop, listen_backlog = h2o_server.NAME, h2o_server.STOP, h2o_server.LISTEN_BACKLOG
+    buffers = 64 << 10
 
     def command(self, variant, given, owners, native_args, cores):
         docs = h2o_server.write_documents(given["dir"], path=self.path, body_bytes=self.body_bytes)

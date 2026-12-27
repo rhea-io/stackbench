@@ -12,6 +12,7 @@ class Memcached(App):
     hashpower: int
 
     name, stop, listen_backlog = memcached_server.NAME, memcached_server.STOP, memcached_server.LISTEN_BACKLOG
+    buffers = 64 << 10
     # It has no option that binds a worker to a CPU.
     binds = False
 

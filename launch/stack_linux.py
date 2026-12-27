@@ -11,12 +11,17 @@ class Linux(Stack):
     app_pins = True
 
     def host(self, given, native):
+        size = given["buffers"]
+        if size == 64 << 10:
+            # Initially half the receive buffer is window (tcp_adv_win_scale 1), the rest bookkeeping.
+            # These are accounting limits, not exact payload caps.
+            return dict(nic="kernel", files={f"/{KERNEL_BUFFERS['tcp_wmem']}": f"4096 {size} {size}",
+                                             f"/{KERNEL_BUFFERS['tcp_rmem']}": f"4096 {2 * size} {2 * size}"})
         # An application that asks for buffers (SO_RCVBUF, SO_SNDBUF) gets no more than these limits, and no autotuning
         # then: tcp_rmem and tcp_wmem count no longer. The kernel doubles what it grants (net/core/sock.c
         # __sock_set_rcvbuf()): half of a receive buffer is window, more once the frames' overhead is measured
         # (tcp_input.c tcp_measure_rcv_mss()), and all of a send buffer but its packets' heads holds data.
-        files = {} if given["buffers"] is None else {f"/{KERNEL_BUFFERS[name]}": str(given["buffers"])
-                                                     for name in ("rmem_max", "wmem_max")}
+        files = {} if size is None else {f"/{KERNEL_BUFFERS[name]}": str(size) for name in ("rmem_max", "wmem_max")}
         return dict(nic="kernel") | (dict(files=files) if files else {})
 
 

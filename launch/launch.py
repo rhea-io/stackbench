@@ -139,7 +139,11 @@ def launch(cell, text, root=Path("/")):
     app.port, app.connections = given["port"], given["connections"]
     given["app"] = settings(given["app"], APP_SETTINGS | app.settings, "app")
     given["stack"] = settings(given["stack"], stack.settings, "stack")
-    given["buffers"], given["data"] = app.buffers, cell.get("data")
+    # The other stacks take the small applications' buffer size with their ports.
+    buffers = app.buffers
+    if buffers == 64 << 10 and name not in ("linux", "gvisor", "ntcp"):
+        buffers = None
+    given["buffers"], given["data"] = buffers, cell.get("data")
     roles = split(name, given["cpus"], given["app"]["threads"], stack.housekeeping)
     cpus, nic = roles["application"], given["nic"]
     require(not stack.app_pins or app.binds or len(cpus) == 1, f"{app.name} can't bind its threads to CPUs on {name}: it "
@@ -155,7 +159,7 @@ def launch(cell, text, root=Path("/")):
     # peers[0]: every client is on the server's link, so a stack that insists on a gateway sends nothing through it
     server = native.Server(address=given["address"], peer=given["peers"][0], prefix=given["prefix"], pci=nic["pci"],
                            interface=nic["interface"], driver=nic["driver"], mtu=given["mtu"],
-                           connections=given["connections"], buffers=app.buffers, **roles, **stack.server(given))
+                           connections=given["connections"], buffers=buffers, **roles, **stack.server(given))
     configured = native.render(name, server, given["dir"], cell["paths"], given["port"], app.requirements)
     argv = app.command(cell["variant"], given, len(cpus), configured.args, cpus if stack.app_pins else ())
     if stack.writes_here:
@@ -164,6 +168,11 @@ def launch(cell, text, root=Path("/")):
     if name in ("linux", "gvisor"):
         host["ring_losses"] = ring_losses(reported, "rx_out_of_buffer:", cell["ethtool"], "-S", nic["interface"])
     app_settings = cell["workload"] | given["app"] | dict(port=app.port, connections=app.connections)
+    if buffers == 64 << 10:
+        if name != "gvisor":
+            app_settings["buffers"] = buffers
+        elif cell["app"] != "memcached":  # Only socket-mux reads GVISOR_SEND_BUFFER, not libevent-mux.
+            app_settings["buffers"] = dict(send=buffers)
     host["settings"] = {
         group: {key: dict(value=value, source="passed") for key, value in values.items()}
         for group, values in (("app", app_settings), ("stack", given["stack"]))

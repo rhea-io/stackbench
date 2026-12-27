@@ -19,6 +19,7 @@ class Knot(App):
     names: int
 
     name, stop, listen_backlog = knot_server.NAME, knot_server.STOP, knot_server.LISTEN_BACKLOG
+    buffers = 64 << 10
     # It has no option that binds an owner to a CPU.
     binds = False
 

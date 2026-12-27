@@ -119,7 +119,7 @@ class App:
     # several between theirs.
     binds = True
     # The bytes each of its connections must hold in each direction (native.Server.buffers, given["buffers"]); None: the
-    # stacks' own sizes, which small requests don't fill.
+    # stack's own sizes.
     buffers = None
     # Its settings in the input's "app" with their defaults, beside launch.APP_SETTINGS.
     settings = {}
