@@ -62,6 +62,7 @@ struct sim_peer {
 
     unsigned char *rx; /* in-order bytes received from IX */
     size_t rx_len;
+    int rx_discard;    /* count rx_len without copying into rx[] */
 
     int established, wnd_known, got_fin, got_rst, refused;
     uint32_t fin_seq;
@@ -73,6 +74,8 @@ struct sim_peer {
     unsigned fins_dropped, beyond_window;
     unsigned dropped; /* SYN, FIN or data segments the blackhole lost */
     unsigned wnd_updates; /* pure ACKs from IX that opened its window */
+    unsigned wnd_shrinks; /* ACKs from IX that moved its right edge backward */
+    uint32_t max_wnd_shrink;
     unsigned acks;        /* IX segments with no data and only ACK set */
     /* Zero-window probes: IX segments without data one below snd_una, and
      * those the peer answered with an ACK, as every TCP does. */
@@ -123,6 +126,14 @@ void sim_peer_ack_at(struct sim_peer *p, uint32_t ack);
 const char *sim_pcb_state(const struct sim_peer *p);
 /* Its send window in bytes, or -1 without a PCB. */
 long sim_pcb_snd_wnd(const struct sim_peer *p);
+/* Its congestion window in bytes, or -1 without a PCB. */
+long sim_pcb_cwnd(const struct sim_peer *p);
+/* Its available send buffer space in bytes, or -1 without a PCB. */
+long sim_pcb_snd_buf(const struct sim_peer *p);
+/* Total payload bytes currently on pcb->unacked, or -1 without a PCB. */
+long sim_pcb_unacked_bytes(const struct sim_peer *p);
+/* 1 if pcb->unsent_tail matches the actual tail of pcb->unsent (or orig). */
+int sim_pcb_unsent_tail_ok(const struct sim_peer *p);
 /* Its ooseq queue, at most @max segments: each one's seqno relative to the
  * peer's snd_nxt, length and FIN. *@tail is the index of the PCB's
  * ooseq_tail hint, -1 if NULL, -2 if not on the queue. Returns the count,

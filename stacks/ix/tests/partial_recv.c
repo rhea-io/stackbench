@@ -17,15 +17,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <ix_socket.h>
+#include <ix/cfg.h>
+#include <lwip/lwipopts.h>
 
 #include "sim.h"
 
 extern void ix_loop(void);
 
-/* IX's receive window (inc/lwip/lwipopts.h TCP_WND). */
-#define IX_WND (2048 * SIM_MSS)
+/* IX's receive window. */
+#define IX_WND ((size_t) TCP_WND)
 
 static int make_listener(uint16_t port)
 {
@@ -244,7 +248,7 @@ static int test_full_window(int lfd, uint16_t ix_port, uint16_t peer_port)
             exit(1);
         }
         if (windows == 0 && (sent > IX_WND || sent + SIM_MSS < IX_WND)) {
-            fprintf(stderr, "FAIL [full_window]: the peer sent %zu bytes into a window of %d\n", sent, IX_WND);
+            fprintf(stderr, "FAIL [full_window]: the peer sent %zu bytes into a window of %zu\n", sent, IX_WND);
             exit(1);
         }
         windows++;
@@ -360,7 +364,7 @@ static int test_lost_segment(int lfd, uint16_t ix_port, uint16_t peer_port, size
     return 0;
 }
 
-int main(void)
+static int run_all(void)
 {
     int lfd, fails = 0;
     const size_t split_one[] = { 64, SIM_MSS - 64 };
@@ -393,6 +397,23 @@ int main(void)
         fprintf(stderr, "partial_recv: %d of 8 cases failed\n", fails);
         return 1;
     }
-    printf("PASS: partial_recv (all 8 cases)\n");
+    printf("PASS: partial_recv (all 8 cases), window %zu\n", IX_WND);
     return 0;
+}
+
+int main(void)
+{
+    int status;
+
+#ifdef NETSTACKBENCH_FIXED
+    /* First with SPDK's buffers, then with the authors'. */
+    if (fork() == 0) {
+        CFG.tcp_buffer = 32 << 20;
+        exit(run_all());
+    }
+    if (wait(&status) < 0 || status != 0)
+        return 1;
+#endif
+    (void) status;
+    return run_all();
 }

@@ -66,6 +66,9 @@ struct cfg_parameters {
 	int rx_descriptor;
 	int tx_descriptor;
 	int maximum_flow;
+#ifdef NETSTACKBENCH_FIXED
+	int tcp_buffer;
+#endif
 
 	struct cfg_arp_entry arp_config_table[16];
 	int static_arp_entries;

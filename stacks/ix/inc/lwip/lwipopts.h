@@ -61,6 +61,17 @@
 #define TCP_SND_BUF 65536
 #define TCP_MSS 1460
 #define TCP_WND (2048 * TCP_MSS)
+#ifdef NETSTACKBENCH_FIXED
+/* The configuration's tcp_buffer, if set, replaces both sizes; tcp_init()
+ * refuses one that a scale of 10 can't offer. */
+#include <ix/cfg.h>
+#undef TCP_RCV_SCALE
+#undef TCP_SND_BUF
+#undef TCP_WND
+#define TCP_RCV_SCALE (CFG.tcp_buffer ? 10 : 7)
+#define TCP_SND_BUF (CFG.tcp_buffer ? CFG.tcp_buffer : 65536)
+#define TCP_WND (CFG.tcp_buffer ? CFG.tcp_buffer : 2048 * TCP_MSS)
+#endif
 
 #define CHECKSUM_CHECK_IP               0
 #define CHECKSUM_CHECK_TCP              0

@@ -253,7 +253,11 @@ ssize_t bsys_tcp_sendv(hid_t handle, struct sg_entry __user *ents, unsigned int 
 		err_t err;
 		void *base = (void *) uaccess_peekq((uint64_t *)&ents[i].base);
 		size_t len = uaccess_peekq(&ents[i].len);
+#ifdef NETSTACKBENCH_FIXED
+		bool buf_full = len > api->pcb->snd_buf;
+#else
 		bool buf_full = len > min(api->pcb->snd_buf, 0xFFFF);
+#endif
 
 #if !defined (NO_DUNE)
 		if (unlikely(uaccess_check_fault()))
@@ -263,7 +267,11 @@ ssize_t bsys_tcp_sendv(hid_t handle, struct sg_entry __user *ents, unsigned int 
 #endif
 
 		if (unlikely(buf_full))
+#ifdef NETSTACKBENCH_FIXED
+			len = api->pcb->snd_buf;
+#else
 			len = min(api->pcb->snd_buf, 0xFFFF);
+#endif
 		if (!len)
 			break;
 

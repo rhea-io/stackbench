@@ -63,6 +63,9 @@ static int parse_mtu(void);
 static int parse_tx_descriptor(void);
 static int parse_rx_descriptor(void);
 static int parse_maximum_flow(void);
+#ifdef NETSTACKBENCH_FIXED
+static int parse_tcp_buffer(void);
+#endif
 
 struct config_vector_t {
 	const char *name;
@@ -81,6 +84,9 @@ static struct config_vector_t config_tbl[] = {
 	{ "tx_descriptor", parse_tx_descriptor },
 	{ "rx_descriptor", parse_rx_descriptor },
 	{ "maximum_flow",  parse_maximum_flow },
+#ifdef NETSTACKBENCH_FIXED
+	{ "tcp_buffer",    parse_tcp_buffer },
+#endif
 	{ NULL,            NULL }
 };
 
@@ -298,6 +304,17 @@ static int parse_maximum_flow(void)
 		CFG.maximum_flow = CFG_DEFAULT_MAXIMUM_FLOW;
 	return 0;
 }
+
+#ifdef NETSTACKBENCH_FIXED
+/* Bytes a connection sends from and receives into; 0, as without the key:
+ * the authors' sizes (inc/lwip/lwipopts.h). */
+static int parse_tcp_buffer(void)
+{
+	if (config_lookup_int(&cfg, "tcp_buffer", &CFG.tcp_buffer) == CONFIG_FALSE)
+		CFG.tcp_buffer = 0;
+	return 0;
+}
+#endif
 
 static int parse_conf_file(const char *path)
 {

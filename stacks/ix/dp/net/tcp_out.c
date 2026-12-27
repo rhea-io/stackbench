@@ -120,6 +120,23 @@ static void tcp_output_segment(struct eth_fg *cur_fg,struct tcp_seg *seg, struct
  * @param seqno_be seqno in network byte order (big-endian)
  * @return pbuf with p->payload being the tcp_hdr
  */
+#ifdef NETSTACKBENCH_FIXED
+/* The window field of a segment and the edge it offers: at most 65,535 bytes in
+ * a SYN, whose window is never scaled (RFC 7323 2.2), and to a peer without
+ * scaling. */
+static u16_t
+tcp_adv_rcv_wnd(struct tcp_pcb *pcb, int is_syn)
+{
+  u32_t wnd = pcb->rcv_ann_wnd;
+
+  if (is_syn || pcb->rcv_scale == 0) {
+    wnd = LWIP_MIN(wnd, 0xffffU);
+  }
+  pcb->rcv_ann_right_edge = pcb->rcv_nxt + wnd;
+  return is_syn ? wnd : RCV_WND_SCALE(pcb, wnd);
+}
+#endif
+
 static struct pbuf *
 tcp_output_alloc_header(struct tcp_pcb *pcb, u16_t optlen, u16_t datalen,
                       u32_t seqno_be /* already in network byte order */)
@@ -135,12 +152,18 @@ tcp_output_alloc_header(struct tcp_pcb *pcb, u16_t optlen, u16_t datalen,
     tcphdr->seqno = seqno_be;
     tcphdr->ackno = htonl(pcb->rcv_nxt);
     TCPH_HDRLEN_FLAGS_SET(tcphdr, (5 + optlen / 4), TCP_ACK);
+#ifdef NETSTACKBENCH_FIXED
+    tcphdr->wnd = htons(tcp_adv_rcv_wnd(pcb, 0));
+    tcphdr->chksum = 0;
+    tcphdr->urgp = 0;
+#else
     tcphdr->wnd = htons(RCV_WND_SCALE(pcb, pcb->rcv_ann_wnd));
     tcphdr->chksum = 0;
     tcphdr->urgp = 0;
 
     /* If we're sending a packet, update the announced right window edge */
     pcb->rcv_ann_right_edge = pcb->rcv_nxt + pcb->rcv_ann_wnd;
+#endif
   }
   return p;
 }
@@ -157,8 +180,12 @@ tcp_send_fin(struct tcp_pcb *pcb)
   /* first, try to add the fin to the last unsent segment */
   if (pcb->unsent != NULL) {
     struct tcp_seg *last_unsent;
+#ifdef NETSTACKBENCH_FIXED
+    last_unsent = pcb->unsent_tail;
+#else
     for (last_unsent = pcb->unsent; last_unsent->next != NULL;
          last_unsent = last_unsent->next);
+#endif
 
 #ifdef NETSTACKBENCH_FIXED
     if (((TCPH_FLAGS(last_unsent->tcphdr) & (TCP_SYN | TCP_FIN | TCP_RST)) == 0) &&
@@ -329,7 +356,11 @@ tcp_seg_add_chksum(u16_t chksum, u16_t len, u16_t *seg_chksum,
  * @return ERR_OK if tcp_write is allowed to proceed, another err_t otherwise
  */
 static err_t
+#ifdef NETSTACKBENCH_FIXED
+tcp_write_checks(struct tcp_pcb *pcb, u32_t len)
+#else
 tcp_write_checks(struct tcp_pcb *pcb, u16_t len)
+#endif
 {
   /* connection is in invalid state for data transmission? */
   if ((pcb->state != ESTABLISHED) &&
@@ -389,12 +420,21 @@ tcp_write_checks(struct tcp_pcb *pcb, u16_t len)
  * @return ERR_OK if enqueued, another err_t on error
  */
 err_t
+#ifdef NETSTACKBENCH_FIXED
+tcp_write(struct tcp_pcb *pcb, const void *arg, u32_t len, u8_t apiflags)
+#else
 tcp_write(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags)
+#endif
 {
   struct pbuf *concat_p = NULL;
   struct tcp_seg *last_unsent = NULL, *seg = NULL, *prev_seg = NULL, *queue = NULL;
+#ifdef NETSTACKBENCH_FIXED
+  u32_t pos = 0; /* position in 'arg' data */
+  u32_t queuelen;
+#else
   u16_t pos = 0; /* position in 'arg' data */
   u16_t queuelen;
+#endif
   u8_t optlen = 0;
   u8_t optflags = 0;
 #if TCP_OVERSIZE
@@ -464,8 +504,12 @@ tcp_write(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags)
     u16_t unsent_optlen;
 
     /* @todo: this could be sped up by keeping last_unsent in the pcb */
+#ifdef NETSTACKBENCH_FIXED
+    last_unsent = pcb->unsent_tail;
+#else
     for (last_unsent = pcb->unsent; last_unsent->next != NULL;
          last_unsent = last_unsent->next);
+#endif
 
     /* Usable space at the end of the last unsent segment */
     unsent_optlen = LWIP_TCP_OPT_LENGTH(last_unsent->flags);
@@ -566,7 +610,11 @@ tcp_write(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags)
    */
   while (pos < len) {
     struct pbuf *p;
+#ifdef NETSTACKBENCH_FIXED
+    u32_t left = len - pos;
+#else
     u16_t left = len - pos;
+#endif
     u16_t max_len = mss_local - optlen;
     u16_t seglen = left > max_len ? max_len : left;
 #if TCP_CHECKSUM_ON_COPY
@@ -714,6 +762,11 @@ tcp_write(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags)
   } else {
     last_unsent->next = queue;
   }
+#ifdef NETSTACKBENCH_FIXED
+  if (prev_seg != NULL) {
+    pcb->unsent_tail = prev_seg;
+  }
+#endif
 
   /*
    * Finally update the pcb state.
@@ -841,10 +894,17 @@ tcp_enqueue_flags(struct tcp_pcb *pcb, u8_t flags)
   if (pcb->unsent == NULL) {
     pcb->unsent = seg;
   } else {
+#ifdef NETSTACKBENCH_FIXED
+    pcb->unsent_tail->next = seg;
+#else
     struct tcp_seg *useg;
     for (useg = pcb->unsent; useg->next != NULL; useg = useg->next);
     useg->next = seg;
+#endif
   }
+#ifdef NETSTACKBENCH_FIXED
+  pcb->unsent_tail = seg;
+#endif
 #if TCP_OVERSIZE
   /* The new unsent tail has no space */
   pcb->unsent_oversize = 0;
@@ -1011,10 +1071,14 @@ tcp_output(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
   }
 
   /* useg should point to last segment on unacked queue */
+#ifdef NETSTACKBENCH_FIXED
+  useg = pcb->unacked_tail;
+#else
   useg = pcb->unacked;
   if (useg != NULL) {
     for (; useg->next != NULL; useg = useg->next);
   }
+#endif
 
 #if TCP_OUTPUT_DEBUG
   if (seg == NULL) {
@@ -1063,6 +1127,11 @@ tcp_output(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 #endif /* TCP_CWND_DEBUG */
 
     pcb->unsent = seg->next;
+#ifdef NETSTACKBENCH_FIXED
+    if (pcb->unsent == NULL) {
+      pcb->unsent_tail = NULL;
+    }
+#endif
 
     if (pcb->state != SYN_SENT) {
       TCPH_SET_FLAG(seg->tcphdr, TCP_ACK);
@@ -1086,6 +1155,9 @@ tcp_output(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
       if (pcb->unacked == NULL) {
         pcb->unacked = seg;
         useg = seg;
+#ifdef NETSTACKBENCH_FIXED
+        pcb->unacked_tail = seg;
+#endif
       /* unacked list is not empty? */
       } else {
         /* In the case of fast retransmit, the packet should not go to the tail
@@ -1104,6 +1176,9 @@ tcp_output(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
           /* add segment to tail of unacked list */
           useg->next = seg;
           useg = useg->next;
+#ifdef NETSTACKBENCH_FIXED
+          pcb->unacked_tail = useg;
+#endif
         }
       }
     /* do not queue empty segments on the unacked list */
@@ -1143,6 +1218,9 @@ tcp_output_segment(struct eth_fg *cur_fg,struct tcp_seg *seg, struct tcp_pcb *pc
   seg->tcphdr->ackno = htonl(pcb->rcv_nxt);
 
   /* advertise our receive window size in this TCP segment */
+#ifdef NETSTACKBENCH_FIXED
+  seg->tcphdr->wnd = htons(tcp_adv_rcv_wnd(pcb, (TCPH_FLAGS(seg->tcphdr) & TCP_SYN) != 0));
+#else
 #if LWIP_WND_SCALE
   if (seg->flags & TF_SEG_OPTS_WND_SCALE) {
     /* The Window field in a SYN segment itself (the only type where we send
@@ -1155,6 +1233,7 @@ tcp_output_segment(struct eth_fg *cur_fg,struct tcp_seg *seg, struct tcp_pcb *pc
   }
 
   pcb->rcv_ann_right_edge = pcb->rcv_nxt + pcb->rcv_ann_wnd;
+#endif
 
   /* Add any requested options.  NB MSS option is only set on SYN
      packets, so ignore it here */
@@ -1383,10 +1462,13 @@ tcp_rexmit_rto(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
       }
     }
     if (u != NULL) {
+      struct tcp_seg *last_u = NULL;
       *tail = u;
       for (; u != NULL; u = u->next) {
         u->flags |= TF_SEG_REXMIT;
+        last_u = u;
       }
+      pcb->unsent_tail = last_u;
 #if TCP_OVERSIZE
       /* A retransmitted segment is now the tail of unsent; it has no oversize. */
       pcb->unsent_oversize = 0;
@@ -1396,6 +1478,7 @@ tcp_rexmit_rto(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
     }
     pcb->unsent = head;
     pcb->unacked = NULL;
+    pcb->unacked_tail = NULL;
   }
 #else
   for (seg = pcb->unacked; seg->next != NULL; seg = seg->next);
@@ -1445,6 +1528,9 @@ tcp_rexmit(struct tcp_pcb *pcb)
   seg = pcb->unacked;
   pcb->unacked = seg->next;
 #ifdef NETSTACKBENCH_FIXED
+  if (pcb->unacked == NULL) {
+    pcb->unacked_tail = NULL;
+  }
   seg->flags |= TF_SEG_REXMIT;
 #endif
 
@@ -1455,6 +1541,11 @@ tcp_rexmit(struct tcp_pcb *pcb)
   }
   seg->next = *cur_seg;
   *cur_seg = seg;
+#ifdef NETSTACKBENCH_FIXED
+  if (seg->next == NULL) {
+    pcb->unsent_tail = seg;
+  }
+#endif
 #if TCP_OVERSIZE
   if (seg->next == NULL) {
     /* the retransmitted segment is last in unsent, so reset unsent_oversize */
@@ -1509,6 +1600,9 @@ tcp_rexmit_fast(struct tcp_pcb *pcb)
     }
 
     pcb->cwnd = pcb->ssthresh + 3 * pcb->mss;
+#ifdef NETSTACKBENCH_FIXED
+    pcb->bytes_acked = 0;
+#endif
     pcb->flags |= TF_INFR;
   }
 }

@@ -610,9 +610,16 @@ tcp_listen_input(struct LWIP_Context *lwip_ctxt, struct tcp_pcb_listen *pcb, int
 
     /* Parse any options in the SYN. */
     tcp_parseopt(lwip_ctxt,npcb);
+#ifdef NETSTACKBENCH_FIXED
+    /* RFC 7323 §2.2: the window field in a SYN segment is never scaled. */
+    npcb->snd_wnd = lwip_ctxt->tcphdr->wnd;
+    npcb->snd_wnd_max = npcb->snd_wnd;
+    npcb->ssthresh = TCP_SND_BUF;
+#else
     npcb->snd_wnd = SND_WND_SCALE(npcb, lwip_ctxt->tcphdr->wnd);
     npcb->snd_wnd_max = npcb->snd_wnd;
     npcb->ssthresh = npcb->snd_wnd;
+#endif
 
 #if TCP_CALCULATE_EFF_SEND_MSS
     npcb->mss = tcp_eff_send_mss(npcb->mss, &npcb->local_ip,
@@ -765,7 +772,12 @@ tcp_process(struct LWIP_Context * lwip_ctxt, struct tcp_pcb *pcb,ipX_addr_t *cur
       pcb->rcv_nxt = lwip_ctxt->seqno + 1;
       pcb->rcv_ann_right_edge = pcb->rcv_nxt;
       pcb->lastack = lwip_ctxt->ackno;
+#ifdef NETSTACKBENCH_FIXED
+      /* RFC 7323 §2.2: the window field in a SYN-ACK segment is never scaled. */
+      pcb->snd_wnd = lwip_ctxt->tcphdr->wnd;
+#else
       pcb->snd_wnd = SND_WND_SCALE(pcb, lwip_ctxt->tcphdr->wnd);
+#endif
       pcb->snd_wnd_max = pcb->snd_wnd;
       pcb->snd_wl1 = lwip_ctxt->seqno - 1; /* initialise to seqno - 1 to force window update */
       pcb->state = ESTABLISHED;
@@ -777,7 +789,11 @@ tcp_process(struct LWIP_Context * lwip_ctxt, struct tcp_pcb *pcb,ipX_addr_t *cur
 
       /* Set ssthresh again after changing pcb->mss (already set in tcp_connect
        * but for the default value of pcb->mss) */
+#ifdef NETSTACKBENCH_FIXED
+      pcb->ssthresh = TCP_SND_BUF;
+#else
       pcb->ssthresh = pcb->mss * 10;
+#endif
 
       pcb->cwnd = ((pcb->cwnd == 1) ? (pcb->mss * 2) : pcb->mss);
       LWIP_ASSERT("pcb->snd_queuelen > 0", (pcb->snd_queuelen > 0));
@@ -785,6 +801,11 @@ tcp_process(struct LWIP_Context * lwip_ctxt, struct tcp_pcb *pcb,ipX_addr_t *cur
       LWIP_DEBUGF(TCP_QLEN_DEBUG, ("tcp_process: SYN-SENT --queuelen %"TCPWNDSIZE_F"\n", (tcpwnd_size_t)pcb->snd_queuelen));
       rseg = pcb->unacked;
       pcb->unacked = rseg->next;
+#ifdef NETSTACKBENCH_FIXED
+      if (pcb->unacked == NULL) {
+        pcb->unacked_tail = NULL;
+      }
+#endif
       tcp_seg_free(rseg);
 
       /* If there's nothing left to acknowledge, stop the retransmit
@@ -1107,6 +1128,9 @@ tcp_receive(struct LWIP_Context *lwip_ctxt,struct tcp_pcb *pcb)
       if (pcb->flags & TF_INFR) {
         pcb->flags &= ~TF_INFR;
         pcb->cwnd = pcb->ssthresh;
+#ifdef NETSTACKBENCH_FIXED
+        pcb->bytes_acked = 0;
+#endif
       }
 
       /* Reset the number of retransmissions. */
@@ -1134,10 +1158,22 @@ tcp_receive(struct LWIP_Context *lwip_ctxt,struct tcp_pcb *pcb)
           }
           LWIP_DEBUGF(TCP_CWND_DEBUG, ("tcp_receive: slow start cwnd %"TCPWNDSIZE_F"\n", pcb->cwnd));
         } else {
+#ifdef NETSTACKBENCH_FIXED
+          /* RFC 3465: accumulate acknowledged bytes so cwnd grows by 1 MSS
+           * per RTT even when cwnd > mss * mss (~2.03 MiB). */
+          pcb->bytes_acked += pcb->acked;
+          if (pcb->bytes_acked >= pcb->cwnd) {
+            pcb->bytes_acked -= pcb->cwnd;
+            if ((tcpwnd_size_t)(pcb->cwnd + pcb->mss) > pcb->cwnd) {
+              pcb->cwnd += pcb->mss;
+            }
+          }
+#else
           tcpwnd_size_t new_cwnd = (pcb->cwnd + pcb->mss * pcb->mss / pcb->cwnd);
           if (new_cwnd > pcb->cwnd) {
             pcb->cwnd = new_cwnd;
           }
+#endif
           LWIP_DEBUGF(TCP_CWND_DEBUG, ("tcp_receive: congestion avoidance cwnd %"TCPWNDSIZE_F"\n", pcb->cwnd));
         }
       }
@@ -1181,6 +1217,9 @@ tcp_receive(struct LWIP_Context *lwip_ctxt,struct tcp_pcb *pcb)
       /* If there's nothing left to acknowledge, stop the retransmit
          timer, otherwise reset it to start again */
       if (pcb->unacked == NULL) {
+#ifdef NETSTACKBENCH_FIXED
+	      pcb->unacked_tail = NULL;
+#endif
 	      pcb->timer_retransmit_expires = 0;
       } else {
 	      pcb->timer_retransmit_expires = timer_now() + pcb->rto * RTO_UNITS;
@@ -1215,6 +1254,11 @@ tcp_receive(struct LWIP_Context *lwip_ctxt,struct tcp_pcb *pcb)
 
       next = pcb->unsent;
       pcb->unsent = pcb->unsent->next;
+#ifdef NETSTACKBENCH_FIXED
+      if (pcb->unsent == NULL) {
+        pcb->unsent_tail = NULL;
+      }
+#endif
 #if TCP_OVERSIZE
       if (pcb->unsent == NULL) {
         pcb->unsent_oversize = 0;

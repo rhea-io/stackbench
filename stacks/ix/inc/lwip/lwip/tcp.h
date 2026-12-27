@@ -154,7 +154,11 @@ typedef err_t (*tcp_connected_fn)(void *arg, struct tcp_pcb *tpcb, err_t err);
 
 #if LWIP_WND_SCALE
 #define RCV_WND_SCALE(pcb, wnd) (((wnd) >> (pcb)->rcv_scale))
+#ifdef NETSTACKBENCH_FIXED
+#define SND_WND_SCALE(pcb, wnd) (((u32_t)(wnd) << (pcb)->snd_scale))
+#else
 #define SND_WND_SCALE(pcb, wnd) (((wnd) << (pcb)->snd_scale))
+#endif
 typedef u32_t tcpwnd_size_t;
 typedef u16_t tcpflags_t;
 #else
@@ -271,6 +275,9 @@ struct tcp_pcb {
   /* congestion avoidance/control variables */
   tcpwnd_size_t cwnd;
   tcpwnd_size_t ssthresh;
+#ifdef NETSTACKBENCH_FIXED
+  u32_t bytes_acked;
+#endif
 
   /* sender variables */
   u32_t snd_nxt;   /* next new seqno to be sent */
@@ -283,8 +290,13 @@ struct tcp_pcb {
   tcpwnd_size_t acked;
 
   tcpwnd_size_t snd_buf;   /* Available buffer space for sending (in bytes). */
+#ifdef NETSTACKBENCH_FIXED
+#define TCP_SNDQUEUELEN_OVERFLOW (0xffffffffU-3)
+  u32_t snd_queuelen; /* Available buffer space for sending (in pbufs). */
+#else
 #define TCP_SNDQUEUELEN_OVERFLOW (0xffffU-3)
   u16_t snd_queuelen; /* Available buffer space for sending (in pbufs). */
+#endif
 
 #if TCP_OVERSIZE
   /* Extra bytes available at the end of the last pbuf in unsent. */
@@ -294,6 +306,10 @@ struct tcp_pcb {
   /* These are ordered by sequence number: */
   struct tcp_seg *unsent;   /* Unsent (queued) segments. */
   struct tcp_seg *unacked;  /* Sent but unacknowledged segments. */
+#ifdef NETSTACKBENCH_FIXED
+  struct tcp_seg *unsent_tail;
+  struct tcp_seg *unacked_tail;
+#endif
 #if TCP_QUEUE_OOSEQ  
   struct tcp_seg *ooseq;    /* Received out of sequence segments. */
 #endif /* TCP_QUEUE_OOSEQ */
@@ -417,8 +433,13 @@ void tcp_close_with_reset    (struct eth_fg *cur_fg,struct tcp_pcb *pcb);
 #define TCP_WRITE_FLAG_COPY 0x01
 #define TCP_WRITE_FLAG_MORE 0x02
 
+#ifdef NETSTACKBENCH_FIXED
+err_t            tcp_write   (struct tcp_pcb *pcb, const void *dataptr, u32_t len,
+                              u8_t apiflags);
+#else
 err_t            tcp_write   (struct tcp_pcb *pcb, const void *dataptr, u16_t len,
                               u8_t apiflags);
+#endif
 
 void             tcp_setprio (struct tcp_pcb *pcb, u8_t prio);
 

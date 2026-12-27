@@ -177,7 +177,7 @@ struct sim_frame {
 	unsigned char seg[];
 };
 
-#define SIM_QUEUE 8192
+#define SIM_QUEUE 65536
 /* A TCP segment in the largest IP datagram IX's port carries (9000). */
 #define SIM_SEG_MAX (9000 - 20)
 struct sim_queue {
@@ -605,6 +605,12 @@ static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 		if (!p->established && ack == p->snd_nxt && p->listen == SIM_PEER_ACCEPT)
 			p->established = 1;
 		edge = ack + ((uint32_t) ntohs(hdr.wnd) << (p->scaled ? p->ix_wscale : 0));
+		if (p->established && p->wnd_known && TCP_SEQ_LT(edge, p->right_edge)) {
+			uint32_t shrink = p->right_edge - edge;
+			p->wnd_shrinks++;
+			if (shrink > p->max_wnd_shrink)
+				p->max_wnd_shrink = shrink;
+		}
 		if (TCP_SEQ_GT(edge, p->right_edge)) {
 			if (p->established && p->wnd_known && plen == 0 && !(flags & TCP_FIN))
 				p->wnd_updates++;
@@ -629,8 +635,10 @@ static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 		if (TCP_SEQ_LEQ(seq, p->rcv_nxt) && TCP_SEQ_GT(end, p->rcv_nxt)) {
 			unsigned skip = p->rcv_nxt - seq;
 
-			assert(p->rx_len + plen - skip <= SIM_RX_MAX);
-			memcpy(p->rx + p->rx_len, data + skip, plen - skip);
+			if (!p->rx_discard) {
+				assert(p->rx_len + plen - skip <= SIM_RX_MAX);
+				memcpy(p->rx + p->rx_len, data + skip, plen - skip);
+			}
 			p->rx_len += plen - skip;
 			p->rcv_nxt = end;
 		}
@@ -826,8 +834,16 @@ int sim_pcb_unacked(const struct sim_peer *p, uint32_t *seq, uint16_t *len, int 
 
 	if (!pcb)
 		return -1;
+#ifdef NETSTACKBENCH_FIXED
+	*tail = pcb->unacked_tail ? -2 : -1;
+#else
 	*tail = -1;
+#endif
 	for (seg = pcb->unacked; seg; seg = seg->next, n++) {
+#ifdef NETSTACKBENCH_FIXED
+		if (seg == pcb->unacked_tail)
+			*tail = n;
+#endif
 		if (n < max) {
 			seq[n] = ntohl(seg->tcphdr->seqno);
 			len[n] = seg->len;
@@ -872,6 +888,49 @@ long sim_pcb_snd_wnd(const struct sim_peer *p)
 	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
 
 	return pcb ? (long) pcb->snd_wnd : -1;
+}
+
+long sim_pcb_cwnd(const struct sim_peer *p)
+{
+	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
+
+	return pcb ? (long) pcb->cwnd : -1;
+}
+
+long sim_pcb_snd_buf(const struct sim_peer *p)
+{
+	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
+
+	return pcb ? (long) pcb->snd_buf : -1;
+}
+
+long sim_pcb_unacked_bytes(const struct sim_peer *p)
+{
+	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
+	struct tcp_seg *seg;
+	long bytes = 0;
+
+	if (!pcb)
+		return -1;
+	for (seg = pcb->unacked; seg; seg = seg->next)
+		bytes += seg->len;
+	return bytes;
+}
+
+int sim_pcb_unsent_tail_ok(const struct sim_peer *p)
+{
+	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
+#ifdef NETSTACKBENCH_FIXED
+	struct tcp_seg *seg, *last = NULL;
+
+	if (!pcb)
+		return 0;
+	for (seg = pcb->unsent; seg; seg = seg->next)
+		last = seg;
+	return pcb->unsent_tail == last;
+#else
+	return pcb != NULL;
+#endif
 }
 
 int sim_pcb_persist(const struct sim_peer *p)

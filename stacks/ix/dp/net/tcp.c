@@ -151,6 +151,10 @@ static void tcpip_tcp_timer(struct timer *t, struct eth_fg *cur_fg);
 void
 tcp_init(struct eth_fg *cur_fg)
 {
+#ifdef NETSTACKBENCH_FIXED
+	if ((u32_t)(TCP_WND >> TCP_RCV_SCALE) > 0xffffU)
+		panic("TCP_WND >> TCP_RCV_SCALE exceeds 16-bit window\n");
+#endif
 
 	timer_init_entry(&cur_fg->tcpip_timer, tcpip_tcp_timer);
 
@@ -676,6 +680,31 @@ tcp_listen_dual_with_backlog(struct tcp_pcb *pcb, u8_t backlog)
  */
 u32_t tcp_update_rcv_ann_wnd(struct tcp_pcb *pcb)
 {
+#ifdef NETSTACKBENCH_FIXED
+  u32_t max_wnd = (pcb->flags & TF_WND_SCALE) ? (u32_t)TCP_WND : 0xffffU;
+  u32_t eff_rcv_wnd = LWIP_MIN(pcb->rcv_wnd, max_wnd);
+  u32_t new_right_edge = pcb->rcv_nxt + eff_rcv_wnd;
+
+  if (TCP_SEQ_GEQ(new_right_edge, pcb->rcv_ann_right_edge + LWIP_MIN((max_wnd / 2), pcb->mss))) {
+    /* we can advertise more window */
+    pcb->rcv_ann_wnd = eff_rcv_wnd;
+    return new_right_edge - pcb->rcv_ann_right_edge;
+  } else {
+    if (TCP_SEQ_GT(pcb->rcv_nxt, pcb->rcv_ann_right_edge)) {
+      /* Can happen due to other end sending out of advertised window,
+       * but within actual available (but not yet advertised) window */
+      pcb->rcv_ann_wnd = 0;
+    } else {
+      /* keep the right edge of window constant */
+      u32_t new_rcv_ann_wnd = pcb->rcv_ann_right_edge - pcb->rcv_nxt;
+      if (new_rcv_ann_wnd > max_wnd) {
+        new_rcv_ann_wnd = max_wnd;
+      }
+      pcb->rcv_ann_wnd = (tcpwnd_size_t)new_rcv_ann_wnd;
+    }
+    return 0;
+  }
+#else
   u32_t new_right_edge = pcb->rcv_nxt + pcb->rcv_wnd;
 
   if (TCP_SEQ_GEQ(new_right_edge, pcb->rcv_ann_right_edge + LWIP_MIN((TCP_WND / 2), pcb->mss))) {
@@ -697,6 +726,7 @@ u32_t tcp_update_rcv_ann_wnd(struct tcp_pcb *pcb)
     }
     return 0;
   }
+#endif
 }
 
 /**
@@ -731,10 +761,22 @@ tcp_recved(struct eth_fg *cur_fg,struct tcp_pcb *pcb, u32_t len)
    * watermark is TCP_WND/4), then send an explicit update now.
    * Otherwise wait for a packet to be sent in the normal course of
    * events (or more window to be available later) */
+#ifdef NETSTACKBENCH_FIXED
+  {
+    u32_t threshold = (pcb->flags & TF_WND_SCALE)
+                      ? (u32_t)TCP_WND_UPDATE_THRESHOLD
+                      : (u32_t)(0xffffU / 4);
+    if ((u32_t)wnd_inflation >= threshold) {
+      tcp_ack_now(pcb);
+      tcp_output(cur_fg,pcb);
+    }
+  }
+#else
   if (wnd_inflation >= TCP_WND_UPDATE_THRESHOLD) {
     tcp_ack_now(pcb);
     tcp_output(cur_fg,pcb);
   }
+#endif
 
   LWIP_DEBUGF(TCP_DEBUG, ("tcp_recved: received %"U16_F" bytes, wnd %"U16_F" (%"U16_F").\n",
          len, pcb->rcv_wnd, TCP_WND - pcb->rcv_wnd));
@@ -868,7 +910,11 @@ tcp_connect(struct eth_fg *cur_fg,struct tcp_pcb *pcb, ip_addr_t *ipaddr, u16_t 
   pcb->mss = tcp_eff_send_mss(pcb->mss, &pcb->local_ip, &pcb->remote_ip, PCB_ISIPV6(pcb));
 #endif /* TCP_CALCULATE_EFF_SEND_MSS */
   pcb->cwnd = 1;
+#ifdef NETSTACKBENCH_FIXED
+  pcb->ssthresh = TCP_SND_BUF;
+#else
   pcb->ssthresh = pcb->mss * 10;
+#endif
 #if LWIP_CALLBACK_API
   pcb->connected = connected;
 #else /* LWIP_CALLBACK_API */
@@ -1146,6 +1192,9 @@ void tcp_unified_timer_handler(struct timer *t, struct eth_fg *cur_fg)
 			pcb->ssthresh = (pcb->mss << 1);
 		}
 		pcb->cwnd = pcb->mss;
+#ifdef NETSTACKBENCH_FIXED
+		pcb->bytes_acked = 0;
+#endif
 
 		/* The following needs to be called AFTER cwnd is set to one
 		   mss - STJ */
@@ -1719,6 +1768,9 @@ tcp_pcb_purge(struct tcp_pcb *pcb)
     tcp_segs_free(pcb->unsent);
     tcp_segs_free(pcb->unacked);
     pcb->unacked = pcb->unsent = NULL;
+#ifdef NETSTACKBENCH_FIXED
+    pcb->unacked_tail = pcb->unsent_tail = NULL;
+#endif
 #if TCP_OVERSIZE
     pcb->unsent_oversize = 0;
 #endif /* TCP_OVERSIZE */
