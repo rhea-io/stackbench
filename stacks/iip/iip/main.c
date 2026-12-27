@@ -3351,6 +3351,9 @@ static uint32_t ii_tcp_rx_window(IIP_TCP_CONN_P conn_id)
  */
 static uint32_t ii_tcp_rx_window_b(IIP_TCP_CONN_P conn_id)
 {
+#ifdef NETSTACKBENCH_FIXED
+	return II_TCP_CONN(conn_id).buf.capacity - II_TCP_CONN(conn_id).buf.used; /* the field rounds down: an earlier one may have offered all of it */
+#endif
 	uint32_t v = ii_tcp_compute_win(II_TCP_CONN(conn_id).buf.capacity - II_TCP_CONN(conn_id).buf.used, II_TCP_CONN(conn_id).my_ws);
 	switch (II_TCP_CONN(conn_id).my_ws) {
 	case 0:
@@ -3519,7 +3522,11 @@ static enum iip_rc ii_tcp_check_input_seq(IIP_TCP_CONN_P conn_id, II_PB_P pb_id)
 	if (IE_UNLIKELY(II_TCP_CONN(conn_id).my_ws > 14)) {
 		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
 	}
+#ifdef NETSTACKBENCH_FIXED
+	if (!ii_tcp_rx_window_b(conn_id)) {
+#else
 	if (!ii_tcp_rx_window(conn_id)) {
+#endif
 		if (ii_tcp_check_input_seq__zero_window_rst_urg(conn_id, pb_id))
 			return IIP_ERR_OK;
 		return IIP_ERR_INVALID_RX;
