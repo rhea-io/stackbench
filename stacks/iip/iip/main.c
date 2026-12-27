@@ -7293,6 +7293,10 @@ static enum iip_rc ii_ipv4_tcp_input__inner3_step2(IIP_MEM_P w, IIP_TCP_CONN_P c
 			II_TCP_CONN(conn_id).ws = II_PB(pb_id).tcp.opt.ws;
 			if (II_TCP_CONN(conn_id).ws > 14)
 				II_TCP_CONN(conn_id).ws = 14;
+#ifdef NETSTACKBENCH_FIXED
+			if (II_TCP_CONN(conn_id).buf.capacity > (65535U << 7)) /* SPDK asks for 32 MiB */
+				II_TCP_CONN(conn_id).my_ws = 10;
+#endif
 		} else if (II_TCP_CONN(conn_id).state == II_TCP_STATE_SYN_SENT) {
 			II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_OPT_WS;
 			II_TCP_CONN(conn_id).my_ws = 0;
