@@ -3257,8 +3257,10 @@ static enum iip_rc ii_tcp_send(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, uint16_t fla
 			II_TCP_CONN(conn_id).ack_seq_pushed = II_PB(pb_id).tcp.ack_seq;
 			II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_ACK_PUSHED;
 		}
+#ifndef NETSTACKBENCH_FIXED
 		if (II_TCP_CONN(conn_id).seq != II_TCP_CONN(conn_id).acked_seq)
 			ii_tcp_conn_update_rto(w->now_ms, conn_id, false);
+#endif
 		{
 			enum iip_rc rc = ii_pb_ring_push(&II_TCP_CONN(conn_id).tx_ring, ii_idx_pb(&w->pbs, pb_id));
 			if (rc != IIP_ERR_OK) {
@@ -3970,7 +3972,11 @@ static enum iip_rc ii_tcp_conn_update_info(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, 
 #endif
 		}
 	}
+#ifdef NETSTACKBENCH_FIXED
+	if (valid_ack == 2 /* advance */) /* RFC 6298 5.3 */
+#else
 	if (!out_of_order && valid_ack /* advance or same */ && ii_seq_ordered(II_TCP_CONN(conn_id).acked_seq, II_TCP_CONN(conn_id).seq))
+#endif
 		ii_tcp_conn_update_rto(w->now_ms, conn_id, false);
 	II_TCP_CONN(conn_id).ack_seq = II_PB(pb_id).tcp.seq + (ii_tcp_hdr_has_syn(pb_id) ? 1 : 0) + (ii_tcp_hdr_has_fin(pb_id) ? 1 : 0) + II_PB(pb_id).tcp.payload_len - II_PB(pb_id).tcp.dec_tail;
 	return IIP_ERR_OK;
@@ -5256,6 +5262,9 @@ static enum iip_rc ii_tcp_conn_xmit_queued_data(IIP_MEM_P w, IIP_TCP_CONN_P conn
 			IIP_OPS_ERROR_FATAL_MEM(); return IIP_ERR_FATAL_MEM; /* TODO */
 		}
 		{
+#ifdef NETSTACKBENCH_FIXED
+			bool was_idle = II_TCP_CONN(conn_id).acked_seq == II_TCP_CONN(conn_id).sent_seq;
+#endif
 			uint32_t sent = 0;
 			uint16_t i;
 			/*@
@@ -5310,6 +5319,11 @@ static enum iip_rc ii_tcp_conn_xmit_queued_data(IIP_MEM_P w, IIP_TCP_CONN_P conn
 			II_TCP_CONN(conn_id).tx_ring.tail += i;
 			if (II_TCP_CONN(conn_id).tx_ring.tail >= II_CONF_TCP_RING_SLOT_LEN)
 				II_TCP_CONN(conn_id).tx_ring.tail -= II_CONF_TCP_RING_SLOT_LEN;
+#ifdef NETSTACKBENCH_FIXED
+			/* RFC 6298 5.1: start RTO when transmitting into an idle flight. */
+			if (was_idle && II_TCP_CONN(conn_id).acked_seq != II_TCP_CONN(conn_id).sent_seq)
+				ii_tcp_conn_update_rto(w->now_ms, conn_id, false);
+#endif
 		}
 	}
 	return IIP_ERR_OK;
