@@ -5,8 +5,9 @@
  * its qd, SHUT_WR queues a FIN, SO_LINGER {1, 0} aborts at close, and freed
  * qds are handed out again oldest first once 16384 distinct qds were handed
  * out). With a send buffer size a push is taken or refused (EBUSY) at once, by
- * the bytes held, and says so at the next poll, as native does. No native
- * stack, EAL or device is started. */
+ * the bytes held, and says so at the next poll, as native does; the adapter may
+ * not push beyond it. Without that size there is always room for one segment.
+ * No native stack, EAL or device is started. */
 #include "../src/demikernel.c"
 #include <assert.h>
 #include <pthread.h>
@@ -199,6 +200,7 @@ int demi_push(demi_qtoken_t *qt, int fd, const demi_sgarray_t *sga)
     size_t n = sga->sga_segs[0].sgaseg_len;
     memcpy(fake[*qt].data, data, n);
     if (!native[fd].sndbuf) return 0;
+    assert(lie_about_room || native[fd].held + n <= native[fd].sndbuf);
     if (native[fd].held + n > native[fd].sndbuf) { fake[*qt].refused = EBUSY; return 0; }
     for (size_t i = 0; i < n; ++i) assert(lie_about_room || data[i] == pattern(native[fd].taken + i));
     native[fd].held += n;
@@ -210,7 +212,8 @@ int demi_tcp_send_room(int fd, size_t *room)
 {
     ++room_calls;
     assert(native[fd].connected);
-    *room = lie_about_room ? (size_t)lie_about_room : native[fd].sndbuf - native[fd].held;
+    *room = lie_about_room ? (size_t)lie_about_room
+          : native[fd].sndbuf ? native[fd].sndbuf - native[fd].held : MSS;
     return 0;
 }
 int demi_getsockname(int fd, struct sockaddr *a, socklen_t *n)
@@ -922,33 +925,37 @@ static void long_cases(void)
     poll_completes_pushes = 1;
     assert(poll_events(fd, EPOLLOUT) == EPOLLOUT && allocs == frees);
 
-    /* The send buffer takes 12 segments of these 100 bytes. The 13th, which
-     * is refused, waits here: not writable until the peer makes room. */
+    /* There is room for 12 segments of these 100 bytes and for 2 bytes of the
+     * 13th. Without room nothing is pushed: each send polls once and says
+     * EAGAIN, until the peer makes room. */
     native[fd].sndbuf = native[fd].held + 50;
     before = pushes;
     assert(send_next(fd, 100) == 48 && pushes == before + 12);
-    assert(!mux_sync() && send_next(fd, 100) == MSS && pushes == before + 13);
+    assert(!mux_sync() && send_next(fd, 100) == 2 && pushes == before + 13);
+    assert(!mux_sync() && allocs == frees);
+    polled = polls;
     for (int i = 0; i < 5; ++i) {
-        assert(!poll_events(fd, EPOLLOUT));
         ERROR(send_next(fd, 100), EAGAIN);
+        ERROR(send_next(fd, 1), EAGAIN);
     }
-    native[fd].held -= 60;
-    assert(!mux_sync() && poll_events(fd, EPOLLOUT) == EPOLLOUT && !tx_open(&sockets[fd]));
+    assert(pushes == before + 13 && polls == polled + 10 && !tx_open(&sockets[fd]) && allocs == frees);
+    native[fd].held -= 58;
+    assert(poll_events(fd, EPOLLOUT) == EPOLLOUT);
     assert(send_next(fd, 100) == 56 && !mux_sync() && allocs == frees);
     assert(!mux_close(fd) && !strcmp(native[fd].log, "|FIN|close") && !sockets[fd].used);
 
-    /* Without a send buffer size one segment at a time, as ever. */
+    /* With room for one segment a send takes one. */
     fd = connected();
     assert(mux_write(fd, "abcdefghij", 10) == MSS && open_pushes(fd) == 1);
     assert(!mux_close(fd) && !mux_sync() && !strcmp(native[fd].log, "abcd|FIN|close"));
 
-    /* A send of one segment costs what it did: no query of the room. */
+    /* A send of one segment makes one call of each kind. */
     fd = buffered(4096);
     int calls[] = {allocs, frees, pushes, polls, mss_calls, room_calls, waits};
     for (int i = 0; i < 10; ++i) assert(send_next(fd, 1 + i % MSS) == 1 + i % MSS && !mux_sync());
     int now[] = {allocs, frees, pushes, polls, mss_calls, room_calls, waits};
     for (int i = 0; i < 7; ++i) {
-        assert(now[i] - calls[i] == (i == 5 ? 0 : 10));
+        assert(now[i] - calls[i] == 10);
         calls[i] = now[i];
     }
     assert(!mux_close(fd));
@@ -1100,25 +1107,18 @@ static void random_cases(void)
         unsigned what = (x >> 16) % 16;
         size_t room = native[fd].sndbuf - native[fd].held, len = 1 + (x >> 20) % (what & 1 ? 12 : 900);
         if (what < 8) {
-            /* A segment refused and held here is in offered, not yet in taken. */
-            if (tx_open(&sockets[fd]) && offered[i] != native[fd].taken) continue;
             ssize_t rc = send_next(fd, len);
-            if (rc < 0) assert(errno == EAGAIN);
+            if (rc < 0) assert(errno == EAGAIN && !room);
             else {
-                size_t one = len < MSS ? len : MSS;
-                assert(rc > 0 && (size_t)rc <= len && ((size_t)rc <= room || (size_t)rc <= one));
-                assert((size_t)rc == len || rc % MSS == 0);
+                assert(rc > 0 && (size_t)rc <= len && (size_t)rc <= room);
+                assert((size_t)rc == len || rc % MSS == 0 || ((size_t)rc == room && room < MSS));
                 offered[i] += (size_t)rc;
             }
         } else if (what < 12) native[fd].held -= native[fd].held ? 1 + (x >> 20) % native[fd].held : 0;
         else {
             assert(!mux_sync());
-            for (int j = 0; j < CONNECTIONS; ++j) {
-                /* Only a refused segment is left, or its second push. */
-                size_t kept = offered[j] - native[fds[j]].taken;
-                assert(kept <= MSS && open_pushes(fds[j]) <= 1);
-                assert(!kept || tx_open(&sockets[fds[j]]));
-            }
+            for (int j = 0; j < CONNECTIONS; ++j)
+                assert(offered[j] == native[fds[j]].taken && !tx_open(&sockets[fds[j]]));
         }
     }
     for (int i = 0; i < CONNECTIONS; ++i) native[fds[i]].held = 0;

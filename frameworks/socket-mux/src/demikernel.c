@@ -891,11 +891,20 @@ static ssize_t io(int fd, const struct iovec *iov, size_t count, int flags, int 
                 if (mux_sync()) return -1;
                 if (s->terminal) return io_error(s, 1);
             }
-            /* 0 without a send buffer size: then one segment at a time. */
-            size_t room;
+        }
+        /* Only what the send buffer has room for: native refuses a push beyond
+         * it. Without room the stack runs once, as above. */
+        size_t room;
+        for (int polled = 0;; polled = 1) {
             if (result(demi_tcp_send_room(fd, &room))) return -1;
-            room = room < n ? room - room % mss : n;
-            if (room > mss) rest = room - mss;
+            if (room) break;
+            if (polled) return fail(EAGAIN);
+            if (mux_sync()) return -1;
+            if (s->terminal) return io_error(s, 1);
+        }
+        if (n > room) n = room < mss ? room : room - room % mss;
+        if (n > mss) {
+            rest = n - mss;
             n = mss;
         }
         s->tx = demi_sgaalloc(n);
