@@ -195,12 +195,12 @@ class TasTest(test_launch.Host):
 
 
 class VppTest(test_launch.Host):
-    def startup(self, main, workers, count, tail, rings=""):
+    def startup(self, main, workers, count, tail, rings=" num-rx-desc 1024 num-tx-desc 1024"):
         return (f"unix {{ nodaemon runtime-dir /run/vpp log {self.dir}/vpp.log cli-listen {self.dir}/cli.sock }}\n"
                 f"cpu {{ main-core {main} corelist-workers {workers} }}\n"
-                "plugins { path /libs/lib/vpp_plugins plugin default { disable } plugin dpdk_plugin.so { enable } }\n"
+                "plugins { path /libs/lib/vpp_plugins plugin dpdk_plugin.so { enable } }\n"
                 f"dpdk {{ dev {PCI} {{ name native0 num-rx-queues {count} num-tx-queues {count}{rings} }} }}\n"
-                f"session {{ enable use-app-socket-api }}\n{tail}")
+                f"session {{ enable }}\n{tail}")
 
     def test_masstree(self):
         found = self.launch("vpp", cpus=[1, 2, 3, 4])
@@ -219,35 +219,42 @@ class VppTest(test_launch.Host):
                      env={}, cpus=[2, 3], ready=dict(exit=0), stop="SIGTERM"),
                 dict(name="mtd", argv=MTD, env=dict(VCL_CONFIG=f"{self.dir}/vcl.conf"), cpus=[1],
                      ready=dict(evalsync=True), stop="SIGINT")]))
+        # 256 connections of 64 KiB each way (buffered twice), beside VPP's own 256 MiB
         self.assertEqual({path.name: path.read_text() for path in self.dir.iterdir()}, {
             "startup.conf": self.startup(2, 3, 1, "ethernet { default-mtu 1500 }\n"),
-            "vcl.conf": "vcl {\n  app-socket-api /run/vpp/app_ns_sockets/default\n}\n"})
+            "vcl.conf": ("vcl {\n  app-socket-api /run/vpp/app_ns_sockets/default\n  rx-fifo-size 65536\n"
+                         "  tx-fifo-size 65536\n  segment-size 335544320\n}\n")})
 
     def test_two_threads_at_9000(self):
         found = self.launch("vpp", cpus=[1, 2, 5, 7, 9], app=dict(threads=2), mtu=9000)
         self.assertEqual((self.dir / "startup.conf").read_text(),
-                         self.startup(5, "7,9", 2, "ethernet { default-mtu 9000 }\ntcp { mtu 9000 }\n"))
+                         self.startup(5, "7,9", 2,
+                                      "buffers { buffers-per-numa 65536 }\nethernet { default-mtu 9000 }\ntcp { mtu 9000 }\n",
+                                      " num-rx-desc 8192 num-tx-desc 8192"))
+        self.assertEqual((self.dir / "vcl.conf").read_text(),
+                         ("vcl {\n  app-socket-api /run/vpp/app_ns_sockets/default\n  rx-fifo-size 65536\n"
+                          "  tx-fifo-size 65536\n  segment-size 335544320\n}\n"))
         self.assertEqual((found["processes"][0]["cpus"], found["processes"][-1]["cpus"]), ([5, 7, 9], [1, 2]))
 
     def test_spdks_buffers(self):
         # rings of 1,024 frames each way, of a buffer each at 1500 and of 5, for which the port sets 8 aside, at 9000;
-        # twice the buffers they take, and no fewer than VPP's own 16384
+        # buffers-per-numa is named only when twice the rings exceed VPP's own 16,384
         rings = " num-rx-desc {0} num-tx-desc {0}"
-        numa = "buffers {{ buffers-per-numa {} }}\n"
         with mock.patch.object(self, "cell", SPDK):
             for load, tail, descriptors, one, two in (
-                    (SPDK_LOAD, "ethernet { default-mtu 1500 }\n", 1024, 16384, 16384),
-                    (JUMBO, "ethernet { default-mtu 9000 }\ntcp { mtu 9000 }\n", 8192, 32768, 65536)):
+                    (SPDK_LOAD, "ethernet { default-mtu 1500 }\n", 1024, "", ""),
+                    (JUMBO, "ethernet { default-mtu 9000 }\ntcp { mtu 9000 }\n", 8192,
+                     "buffers { buffers-per-numa 32768 }\n", "buffers { buffers-per-numa 65536 }\n")):
                 self.launch("vpp", cpus=[1, 2, 3], **load)
                 self.assertEqual((self.dir / "startup.conf").read_text(),
-                                 self.startup(2, 3, 1, tail + numa.format(one), rings.format(descriptors)))
+                                 self.startup(2, 3, 1, one + tail, rings.format(descriptors)))
                 # 16 I/O and as many admin queue pairs of 64 MiB, and VPP's own 256 MiB
                 self.assertEqual((self.dir / "vcl.conf").read_text(), (
                     "vcl {\n  app-socket-api /run/vpp/app_ns_sockets/default\n  rx-fifo-size 33554432\n"
                     "  tx-fifo-size 33554432\n  segment-size 2415919104\n}\n"))
                 self.launch("vpp", cpus=[1, 2, 3, 4, 5], app=dict(threads=2), **load)
                 self.assertEqual((self.dir / "startup.conf").read_text(),
-                                 self.startup(3, "4,5", 2, tail + numa.format(two), rings.format(descriptors)))
+                                 self.startup(3, "4,5", 2, two + tail, rings.format(descriptors)))
 
     def test_its_rings_at_other_mtus(self):
         # a frame is sent from one buffer up to 1948 and received into one up to 2034; at 4000 sent from 3, received into 2
@@ -257,8 +264,26 @@ class VppTest(test_launch.Host):
     def test_what_it_refuses(self):
         self.refused(r"vpp needs 3 CPUs \(1 for the application's threads, 2 for its daemon\); cpus names 2", "vpp",
                      cpus=[1, 2])
+        self.refused(r"stack has unknown fields: unknown", "vpp", cpus=[1, 2, 3], stack=dict(unknown=1))
         self.pages(4095, 16)
         self.refused("vpp needs 4096 free hugepages of 2048 kB; the host has 4095", "vpp", cpus=[1, 2, 3])
+        server = native.Server(address="10.10.1.2", peer="10.10.1.3", prefix=24, pci=PCI, interface="eno1",
+                               driver="mlx5_core", mtu=1500, connections=16, application=[1], daemon=[2, 3])
+        paths = dict(backendLibs=self.libs, custom_dpdk=self.dpdk)
+        for bad_settings, message in (
+                ({"dpdk": {"foo": 1}}, "VPP settings sections are tcp, not dpdk"),
+                ({"tcp": {"unknown-timer": 1}}, "VPP TCP timers are closewait-time, finwait2-time"),
+                ({"tcp": {"closewait-time": 0}}, "VPP TCP timers must be whole seconds >= 1"),
+                ({"tcp": {"closewait-time": True}}, "VPP TCP timers must be whole seconds >= 1")):
+            with self.subTest(bad_settings=bad_settings), mock.patch.object(native, "required_settings",
+                                                                           return_value=bad_settings):
+                with self.assertRaisesRegex(stacks.StackError, message):
+                    native.render("vpp", server, self.dir, paths, 2117)
+        for bad_buffers in (2048, 0, True, 1 << 32):
+            with self.subTest(bad_buffers=bad_buffers):
+                with self.assertRaisesRegex(stacks.StackError, "VPP FIFO size .* is not 4096 to 4294967295"):
+                    native.render("vpp", native.Server(**(vars(server) | dict(buffers=bad_buffers))),
+                                  self.dir, paths, 2117)
 
     def answered(self, script, answer, status=0):
         """What <script> makes of a vppctl that answers <answer> with exit status <status>: (status, output)."""

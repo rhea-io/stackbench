@@ -334,7 +334,15 @@ class ConfigureTest(unittest.TestCase):
         vpp = self.configure("vpp", 2)
         startup = Path(vpp.daemon.argv[2]).read_text()
         self.assertIn("corelist-workers 5,6", startup)
+        self.assertNotIn("plugin default { disable }", startup)
+        self.assertIn("plugin dpdk_plugin.so { enable }", startup)
+        self.assertIn("num-rx-desc 1024 num-tx-desc 1024", startup)
+        self.assertIn("session { enable }\n", startup)
+        self.assertIn("ethernet { default-mtu 1500 }\n", startup)
         self.assertNotIn("tcp {", startup)
+        self.assertNotIn("fifo-size", Path(vpp.env["VCL_CONFIG"]).read_text())
+        vpp1 = self.configure("vpp", 1)
+        self.assertIn("corelist-workers 5", Path(vpp1.daemon.argv[2]).read_text())
 
     def test_half_closed_reclaimed_requirement(self):
         # VPP meets it with both half-close timers at 1 s, every other stack as it is
@@ -2061,8 +2069,12 @@ class RenderTest(unittest.TestCase):
         self.assertNotIn("-m", self.render("iip")[0].args)
         self.assertNotIn("--mtu", self.render("tas")[2])
         # an Ethernet port's own is 9000 on VPP, so that off the guest it is always named
-        self.assertTrue(self.render("vpp", mtu=9000)[1]["startup.conf"].endswith(
-            "\nethernet { default-mtu 9000 }\ntcp { mtu 9000 }\n"))
+        vpp9k = self.render("vpp", mtu=9000)[1]["startup.conf"]
+        self.assertIn("num-rx-desc 8192 num-tx-desc 8192", vpp9k)
+        self.assertIn("buffers { buffers-per-numa 32768 }\n", vpp9k)
+        self.assertTrue(vpp9k.endswith("\nethernet { default-mtu 9000 }\ntcp { mtu 9000 }\n"))
+        vpp9k2 = self.render("vpp", application=[5, 6], daemon=[7, 8, 9], mtu=9000)[1]["startup.conf"]
+        self.assertIn("buffers { buffers-per-numa 65536 }\n", vpp9k2)
         self.assertTrue(self.render("vpp")[1]["startup.conf"].endswith("\nethernet { default-mtu 1500 }\n"))
         self.assertEqual(stacks.CALADAN_MTU, stacks.MTU)
         self.assertNotIn("host_mtu", self.render("caladan")[1]["runtime.config"])
