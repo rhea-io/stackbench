@@ -1,6 +1,6 @@
 {
  "stack": "fstack",
- "note": "Stock is the v2.0 import 38f1200869a1881061815dd44a20a6ae6ff812b2. The launcher replaces config.ini. Values are configuration requests, not runtime readbacks.",
+ "note": "Stock is the v2.0 import 7bb48c14f64555eb258c2955698c56196aa4defe. The launcher replaces config.ini. Values are configuration requests, not runtime readbacks.",
  "pins": [
   {
    "upstream": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794",
