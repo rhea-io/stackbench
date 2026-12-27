@@ -234,7 +234,12 @@
             ntcpStack = if debugInfo then ntcpLineTables ntcpOf else ntcpOf;
             rdma = import ./stacks/rdma { inherit pkgs libs ntcp xylem-rdma; };
             symbols = if debugInfo then null else stacksFor machine true compiler;
-          };
+          }
+          # Not ported yet. Refused by the set, as GCC's ClickHouse, Manticore, TensorFlow Serving and HAProxy
+          # take some of them from Clang.
+          // lib.optionalAttrs (compiler == "clang") (lib.genAttrs
+            [ "ix" "mtcp" "tas" "caladan" "seastar" "iip" "vpp" "gvisor" ]
+            (stack: throw "${stack} is not ported to Clang yet"));
         native = stacksFor null false "gcc";
         inherit (native) libs evalsync ix mtcp tas caladan seastar iip vpp fstack gvisor demikernel ntcpStack rdma;
 
@@ -560,9 +565,9 @@
             stacks = {
               gvisor = stackOf gvisor.makeGvisor;
               # the C tests of both versions: nix build .#stacks.{ix,tas}.{default,fixed}.tests.simulated
-              ix = stackOf ix.makeIX // { fixed = ix.makeIX { inherit build_type; fixed = true; }; };
+              ix = stackOf ix.makeIX // { fixed = ix.makeIX { inherit build_type; inherit (libs) compiler; fixed = true; }; };
               mtcp = stackOf mtcp.makeMTCP;
-              tas = stackOf tas.makeTAS // { fixed = tas.makeTAS { inherit build_type; fixed = true; }; };
+              tas = stackOf tas.makeTAS // { fixed = tas.makeTAS { inherit build_type; inherit (libs) compiler; fixed = true; }; };
               caladan = stackOf caladan.makeCaladan;
               seastar = stackOf seastar.makeSeastar;
               iip = stackOf iip.makeIIP;

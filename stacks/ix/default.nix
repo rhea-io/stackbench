@@ -16,7 +16,8 @@ let
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
       fixedArgs = if fixed then "-DNETSTACKBENCH_FIXED=ON" else "-DNETSTACKBENCH_FIXED=OFF";
 
-      selectedStdenv = libs.selectStdenv {
+      # inc/ix/cpu.h names the per-CPU section for GCC's assembler: Clang's IX links with that section empty.
+      selectedStdenv = assert pkgs.lib.assertMsg (compiler == "gcc") "IX: only gcc is supported"; libs.selectStdenv {
         inherit compiler profiling build_type sanitizer;
       };
 
