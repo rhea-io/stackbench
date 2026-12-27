@@ -22,7 +22,8 @@ let
   # of the recipe.
   sourceOf = dir: pkgs.lib.cleanSourceWith {
     src = pkgs.lib.cleanSource dir;
-    filter = path: type: !(type == "regular" && dirOf path == toString dir && pkgs.lib.hasSuffix ".nix" path);
+    filter = path: type: !(type == "regular" && dirOf path == toString dir
+      && (pkgs.lib.hasSuffix ".nix" path || baseNameOf path == "CHANGES.md"));
   };
   # One source of a vendored component's upstream.json, fetched. upstream.json is
   # { "sources": [ { dir, url, rev, fetch, hash, include?, exclude? } ] }: the tree
