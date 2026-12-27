@@ -12,7 +12,7 @@ TAS is a separate process that handles TCP on CPUs of its own. Applications reac
 | I2 | Give the network card the same queue capacity as the other stacks | ✓ | [0020ab3](https://github.com/rhea-io/stackbench/commit/0020ab3ba) |
 | I3 | Start the control thread on its own CPU, after the packet threads | ✓ | [a4d3d9a](https://github.com/rhea-io/stackbench/commit/a4d3d9ad3) |
 | I4 | Let our socket adapters use the library | ✓ | [ade72c3](https://github.com/rhea-io/stackbench/commit/ade72c37b) |
-| I5 | Count the CPU time spent on real work | ✓ | [514c132](https://github.com/rhea-io/stackbench/commit/514c132af) |
+| I5 | Count the CPU time spent on real work | ✓ | [514c132](https://github.com/rhea-io/stackbench/commit/514c132af), [4d6b88f](https://github.com/rhea-io/stackbench/commit/4d6b88f3a) |
 | **Improvements** | none | | |
 
 ## Integration
@@ -39,8 +39,8 @@ TAS is a separate process that handles TCP on CPUs of its own. Applications reac
 
 ### I5 · Count the CPU time spent on real work
 - **Reason:** TAS polls all the time, so its CPUs always look busy.
-- **Change:** count the cycles of the rounds that handled something and print them with TAS's own load report. Only compiled with `USEFUL_CPU`, which our build sets.
-- **Commit:** [514c132](https://github.com/rhea-io/stackbench/commit/514c132af)
+- **Change:** count the cycles of the rounds that handled something and print them with TAS's own load report. A round of the control thread that only updated connections for congestion control counts just these updates: with many connections nearly every round has one due, but spends its time on looking at empty queues and at connections that aren't. Measurements before [4d6b88f](https://github.com/rhea-io/stackbench/commit/4d6b88f3a) counted such rounds whole, so their figure for the control thread is too high. Only compiled with `USEFUL_CPU`, which our build sets.
+- **Commit:** [514c132](https://github.com/rhea-io/stackbench/commit/514c132af), [4d6b88f](https://github.com/rhea-io/stackbench/commit/4d6b88f3a)
 
 ## Limits of the original
 
