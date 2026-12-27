@@ -1176,8 +1176,15 @@ tcp_output_segment(struct eth_fg *cur_fg,struct tcp_seg *seg, struct tcp_pcb *pc
 
   /* Set retransmission timer running if it is not currently enabled
      This must be set before checking the route. */
+#ifdef NETSTACKBENCH_FIXED
+  if (pcb->timer_retransmit_expires == 0) {
+    pcb->timer_retransmit_expires = timer_now() + pcb->rto * RTO_UNITS;
+    tcp_recompute_timers(cur_fg,pcb);
+  }
+#else
   pcb->timer_retransmit_expires = timer_now() + pcb->rto * RTO_UNITS;
   tcp_recompute_timers(cur_fg,pcb);
+#endif
 
   /* If we don't have a local IP address, we get one by
      calling ip_route(). */
