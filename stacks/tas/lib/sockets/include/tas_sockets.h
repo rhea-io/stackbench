@@ -26,6 +26,7 @@
 #define FLEXTCP_SOCKETS_H_
 
 #include <poll.h>
+#include <stdarg.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/epoll.h>
@@ -39,6 +40,12 @@
  * @{ */
 
 int tas_init(void);
+
+void tas_sync();
+
+int tas_import_context(void* opaque);
+
+void* tas_export_context();
 
 int tas_socket(int domain, int type, int protocol);
 
@@ -57,6 +64,7 @@ int tas_accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen,
 
 int tas_accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
 
+int tas_vfcntl(int sockfd, int cmd, va_list args);
 
 int tas_fcntl(int sockfd, int cmd, ...);
 

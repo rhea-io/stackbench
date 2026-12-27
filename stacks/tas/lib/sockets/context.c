@@ -60,6 +60,18 @@ static inline void ev_conn_closed(struct flextcp_context *ctx,
 static __thread struct sockets_context *local_context;
 static pthread_mutex_t context_init_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+struct sockets_context *flextcp_export_context()
+{
+  void* export_context = local_context;
+  local_context = NULL;
+  return export_context;
+}
+
+void flextcp_import_context(struct sockets_context *ctx)
+{
+  local_context = ctx;
+}
+
 struct sockets_context *flextcp_sockctx_getfull(void)
 {
   struct sockets_context *ctx = local_context;

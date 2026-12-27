@@ -171,6 +171,8 @@ void flextcp_fd_srelease(int fd, struct socket *s);
 void flextcp_fd_erelease(int fd, struct epoll *ep);
 void flextcp_fd_close(int fd);
 
+struct sockets_context *flextcp_export_context();
+void flextcp_import_context(struct sockets_context *ctx);
 struct sockets_context *flextcp_sockctx_getfull(void);
 struct flextcp_context *flextcp_sockctx_get(void);
 int flextcp_sockctx_poll(struct flextcp_context *ctx);

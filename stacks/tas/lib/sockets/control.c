@@ -188,6 +188,22 @@ void flextcp_sockclose_finish(struct flextcp_context *ctx, struct socket *s)
 
 }
 
+void tas_sync()
+{
+  struct flextcp_context *ctx;
+  ctx = flextcp_sockctx_get();
+  flextcp_sockctx_poll(ctx);
+}
+
+void* tas_export_context() {
+  return flextcp_export_context();
+}
+
+int tas_import_context(void* opaque) {
+  flextcp_import_context((struct sockets_context*) opaque);
+  return 0;
+}
+
 int tas_shutdown(int sockfd, int how)
 {
   struct socket *s;
@@ -588,12 +604,22 @@ int tas_accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen)
   return tas_accept4(sockfd, addr, addrlen, 0);
 }
 
-int tas_fcntl(int sockfd, int cmd, ...)
+int tas_fcntl(int sockfd, int cmd, ...) {
+  va_list arg;
+  int ret;
+
+  va_start(arg, cmd);
+  ret = tas_vfcntl(sockfd, cmd, arg);
+  va_end(arg);
+
+  return ret;
+}
+
+int tas_vfcntl(int sockfd, int cmd, va_list arg)
 {
   struct socket *s;
   int ret = 0;
   int iarg;
-  va_list arg;
 
   if (flextcp_fd_slookup(sockfd, &s) != 0) {
     errno = EBADF;
@@ -612,9 +638,7 @@ int tas_fcntl(int sockfd, int cmd, ...)
 
     case F_SETFL:
       /* update flags */
-      va_start(arg, cmd);
       iarg = va_arg(arg, int);
-      va_end(arg);
 
       /* make sure only supported flags are set */
       if ((iarg & ~(O_NONBLOCK | O_ACCMODE)) != 0) {
@@ -642,9 +666,7 @@ int tas_fcntl(int sockfd, int cmd, ...)
 
     case F_SETFD:
       /* set/clear cloexec flag */
-      va_start(arg, cmd);
       iarg = va_arg(arg, int);
-      va_end(arg);
 
       if ((iarg & ~FD_CLOEXEC) != 0) {
         fprintf(stderr, "flextcp fcntl: setfd unsupported flag (%x)\n",
