@@ -1,12 +1,12 @@
 /* SIMULATED write half-close, readiness, release, pipelined and long sends, NOT
  * real-backend evidence: the actual adapter compiled against link-local doubles of the
- * native C ABI. The doubles model the native close/shutdown semantics (close
- * frees a connection's qd and ends its pop with ECANCELED, a listener keeps
- * its qd, SHUT_WR queues a FIN, SO_LINGER {1, 0} aborts at close, and freed
- * qds are handed out again oldest first once 16384 distinct qds were handed
- * out). With a send buffer size a push is taken or refused (EBUSY) at once, by
- * the bytes held, and says so at the next poll, as native does; the adapter may
- * not push beyond it. Without that size there is always room for one segment.
+ * native C ABI. The doubles model the native semantics: only demi_wait_next_n
+ * runs the stack and brings results, each once; an asynchronous close ends the
+ * pending operations with EBADF and sends a FIN, and its end frees the qd, the
+ * last of which is handed out again first; SHUT_WR queues a FIN. With a send
+ * buffer size a push is taken or refused (EBUSY) at once, by the bytes held,
+ * and says so at the next poll, as native does; the adapter may not push beyond
+ * it. Without that size there is always room for one segment.
  * No native stack, EAL or device is started. */
 #include "../src/demikernel.c"
 #include <assert.h>
@@ -16,22 +16,23 @@
 #include <sys/wait.h>
 #define ERROR(call, e) do { errno = 0; assert((call) == -1); assert(errno == (e)); } while (0)
 #define NATIVE_QDS (QLIMIT + 512)
-#define NATIVE_FRESH_QDS (QLIMIT - QBASE) /* The native reuse threshold this run sets. */
 #define TOKENS 524288
 #define MSS 4
 int mux_backend;
-static int allocs, frees, pushes, socket_calls, mss_calls, room_calls, waits;
+static int allocs, frees, pushes, socket_calls, mss_calls, room_calls;
 /* Test hooks: the allocation and the push from now on that fail, 1 the next. */
 static int alloc_fails, push_fails, lie_about_room;
 /* forced_qd: test hook handing out one given qd next, e.g. one beyond the table. */
-static int push_submit_error, shutdown_error, forced_qd, cancel_on_close = 1;
-static int next_qd = QBASE, free_qds[NATIVE_QDS], free_head, free_tail;
+/* close_lasts: a native close takes until the test ends it with finish_close. */
+static int push_submit_error, shutdown_error, forced_qd, close_lasts;
+static int next_qd = QBASE, free_qds[NATIVE_QDS], free_count;
 /* Native per-qd state; gen tells a reused qd's connections apart, and log
  * records what reached the wire, in order. */
 static unsigned generation;
 static struct {
-    int open, listener, connected, shut, linger, close_error;
-    int closes, shutdowns, last_how, setsockopts;
+    int open, listener, connected, shut, close_error;
+    int closes, shutdowns, last_how;
+    demi_qtoken_t close;
     unsigned gen;
     char log[64];
     /* The send buffer, 0 for none, and what it holds; bytes taken so far. */
@@ -39,7 +40,7 @@ static struct {
 } native[NATIVE_QDS];
 static unsigned next_token, first_live_token = 1;
 static struct {
-    int fd, ready, consumed, wait_error;
+    int fd, ready, consumed;
     unsigned gen;
     demi_opcode_t op;
     demi_qresult_t qr;
@@ -81,14 +82,14 @@ static void complete(demi_qtoken_t qt, int error)
     fake[qt].qr = (demi_qresult_t){.qr_qd = fake[qt].fd, .qr_qt = qt,
         .qr_opcode = error ? DEMI_OPC_FAILED : fake[qt].op, .qr_ret = error};
 }
-int demi_init(int argc, char *const argv[]) { (void)argc; (void)argv; abort(); }
-/* Pipeline cases: demi_poll, the only call that runs the stack, completes
- * every outstanding push, with poll_push_error as its result. */
+int demi_init(const struct demi_args *args) { (void)args; abort(); }
+/* Pipeline cases: a poll completes every outstanding push, with
+ * poll_push_error as its result. */
 static int poll_completes_pushes, poll_push_error, polls;
 static int poll_resets; /* The connection whose pop the next poll fails. */
-int demi_poll(void)
+int demi_wait_next_n(demi_qresult_t *qr, int most, int *count, const struct timespec *timeout)
 {
-    assert(is_owner);
+    assert(is_owner && most > 0 && timeout && !timeout->tv_sec && !timeout->tv_nsec);
     ++polls;
     for (unsigned t = first_live_token; poll_completes_pushes && t <= next_token; ++t)
         if (fake[t].op == DEMI_OPC_PUSH && !fake[t].ready && !fake[t].consumed) {
@@ -97,37 +98,17 @@ int demi_poll(void)
         }
     if (poll_resets) complete(sockets[poll_resets].pop.qt, ECONNRESET);
     poll_resets = 0;
-    return 0;
-}
-int demi_try_wait(demi_qresult_t *qr, demi_qtoken_t qt)
-{
-    assert(is_owner && qr != NULL);
-    ++waits;
-    assert(qt && qt <= next_token && !fake[qt].consumed);
-    if (fake[qt].wait_error) return fake[qt].wait_error;
-    if (!fake[qt].ready) return EAGAIN;
-    *qr = fake[qt].qr; fake[qt].consumed = 1;
+    *count = 0;
+    for (unsigned t = first_live_token; t <= next_token && *count < most; ++t)
+        if (fake[t].ready && !fake[t].consumed) { qr[(*count)++] = fake[t].qr; fake[t].consumed = 1; }
     advance_live_tokens();
-    return 0;
+    return *count ? 0 : ETIMEDOUT;
 }
-int demi_ready_qtokens(demi_qtoken_t *qts_out, size_t max_qts, size_t *count_out)
-{
-    assert(is_owner);
-    if (!count_out || (max_qts && !qts_out)) return EINVAL;
-    size_t count = 0;
-    for (unsigned t = first_live_token; t <= next_token && count < max_qts; ++t)
-        if (fake[t].ready && !fake[t].consumed) qts_out[count++] = t;
-    *count_out = count;
-    return 0;
-}
-/* Native hands out NATIVE_FRESH_QDS distinct qds, then reuses freed ones
- * oldest first, and hands out fresh ones only while none is free. */
 static int native_alloc(void)
 {
     int qd = forced_qd;
     if (qd) forced_qd = 0;
-    else if (next_qd - QBASE >= NATIVE_FRESH_QDS && free_head != free_tail)
-        qd = free_qds[free_head++ % NATIVE_QDS];
+    else if (free_count) qd = free_qds[--free_count];
     else qd = next_qd++;
     assert(qd >= QBASE && qd < NATIVE_QDS && !native[qd].open);
     memset(&native[qd], 0, sizeof(native[qd]));
@@ -142,22 +123,28 @@ int demi_socket(int *fd, int domain, int type, int protocol)
     *fd = native_alloc();
     return 0;
 }
-int demi_close(int fd)
+/* The end of a close: the qd is free, and what was pending on it has failed. */
+static void finish_close(int fd)
 {
-    assert(is_owner && live(fd));
-    /* The FIN must follow every accepted push; connecting sockets have no close. */
+    assert(native[fd].open && native[fd].close);
+    complete(native[fd].close, 0);
+    native[fd].open = 0;
+    free_qds[free_count++] = fd;
+}
+int demi_async_close(demi_qtoken_t *qt, int fd)
+{
+    assert(is_owner && live(fd) && !native[fd].close);
+    /* The FIN must follow every accepted push, and a connect must have ended. */
     assert(!outstanding(fd, DEMI_OPC_PUSH) && !outstanding(fd, DEMI_OPC_CONNECT));
     ++native[fd].closes;
     if (native[fd].close_error) return native[fd].close_error;
-    if (native[fd].connected) note(fd, native[fd].linger ? "|RST" : native[fd].shut ? "" : "|FIN");
+    for (unsigned t = first_live_token; t <= next_token; ++t)
+        if (fake[t].gen == native[fd].gen && !fake[t].ready && !fake[t].consumed) complete(t, EBADF);
+    submit(qt, fd, DEMI_OPC_CLOSE);
+    native[fd].close = *qt;
+    if (native[fd].connected) note(fd, native[fd].shut ? "" : "|FIN");
     note(fd, "|close");
-    if (native[fd].listener) return 0; /* Keeps its qd and pending accepts. */
-    native[fd].open = 0;
-    free_qds[free_tail++ % NATIVE_QDS] = fd;
-    /* Pops are bound to the closed connection and end with ECANCELED. */
-    for (unsigned t = first_live_token; cancel_on_close && t <= next_token; ++t)
-        if (fake[t].gen == native[fd].gen && fake[t].op == DEMI_OPC_POP && !fake[t].ready && !fake[t].consumed)
-            complete(t, ECANCELED);
+    if (!close_lasts) finish_close(fd);
     return 0;
 }
 int demi_shutdown(int fd, int how)
@@ -173,15 +160,6 @@ int demi_shutdown(int fd, int how)
     native[fd].shut = 1;
     return 0;
 }
-int demi_setsockopt(int fd, int level, int opt, const void *value, socklen_t len)
-{
-    assert(is_owner && live(fd));
-    assert(level == SOL_SOCKET && opt == SO_LINGER && len == sizeof(struct linger));
-    struct linger v; memcpy(&v, value, sizeof(v));
-    assert(v.l_onoff == 1 && !v.l_linger); /* The adapter only requests an abort. */
-    ++native[fd].setsockopts; native[fd].linger = 1;
-    return 0;
-}
 int demi_bind(int fd, const struct sockaddr *a, socklen_t n) { (void)a; (void)n; assert(live(fd)); return 0; }
 int demi_listen(int fd, int backlog) { (void)backlog; assert(live(fd)); native[fd].listener = 1; return 0; }
 int demi_accept(demi_qtoken_t *qt, int fd) { assert(native[fd].listener); return submit(qt, fd, DEMI_OPC_ACCEPT); }
@@ -191,13 +169,13 @@ int demi_pop(demi_qtoken_t *qt, int fd) { assert(native[fd].connected); return s
 int demi_push(demi_qtoken_t *qt, int fd, const demi_sgarray_t *sga)
 {
     assert(live(fd) && native[fd].connected && !native[fd].shut); /* No data after our FIN. */
-    assert(sga->sga_buf && sga->sga_numsegs == 1 && sga->sga_segs[0].sgaseg_len <= MSS);
+    assert(sga->sga_numsegs == 1 && sga->segments[0].sgaseg_md && sga->segments[0].data_len_bytes <= MSS);
     ++pushes;
     if (push_submit_error) return push_submit_error;
     if (push_fails && !--push_fails) return EIO;
     submit(qt, fd, DEMI_OPC_PUSH);
-    const char *data = sga->sga_segs[0].sgaseg_buf;
-    size_t n = sga->sga_segs[0].sgaseg_len;
+    const char *data = sga->segments[0].data_buf_ptr;
+    size_t n = sga->segments[0].data_len_bytes;
     memcpy(fake[*qt].data, data, n);
     if (!native[fd].sndbuf) return 0;
     assert(lie_about_room || native[fd].held + n <= native[fd].sndbuf);
@@ -229,12 +207,12 @@ demi_sgarray_t demi_sgaalloc(size_t n)
     if (alloc_fails && !--alloc_fails) return (demi_sgarray_t){0};
     ++allocs;
     void *p = malloc(n ? n : 1); assert(p);
-    return (demi_sgarray_t){.sga_buf = p, .sga_numsegs = 1, .sga_segs = {{p, n}}};
+    return (demi_sgarray_t){.sga_numsegs = 1, .segments = {{p, p, (uint32_t)n}}};
 }
 int demi_sgafree(demi_sgarray_t *sga)
 {
-    assert(is_owner && sga->sga_buf);
-    ++frees; free(sga->sga_buf);
+    assert(is_owner && sga->sga_numsegs == 1);
+    ++frees; free(sga->segments[0].sgaseg_md);
     return 0;
 }
 /* The stack accepted (0) or refused a push; accepted bytes reach the wire. */
@@ -253,7 +231,7 @@ static void finish_pop(int fd, const char *data, int error)
     complete(qt, error);
     if (error) return;
     fake[qt].qr.qr_value.sga = demi_sgaalloc(strlen(data));
-    memcpy(fake[qt].qr.qr_value.sga.sga_buf, data, strlen(data));
+    memcpy(fake[qt].qr.qr_value.sga.segments[0].data_buf_ptr, data, strlen(data));
 }
 static void finish_connect(int fd, int error)
 {
@@ -282,11 +260,14 @@ static int connected(void)
     assert(!mux_sync() && sockets[fd].connected);
     return fd;
 }
+/* Closed, and released by the poll that brings the end of the close. */
+static int released(int fd) { return !mux_close(fd) && !mux_sync() && !sockets[fd].used; }
 /* One registration, one level-triggered scan. */
 static uint32_t poll_events(int fd, uint32_t interest)
 {
     int ep = mux_epoll_create1(0);
     struct epoll_event ev = {.events = interest, .data.fd = fd};
+    assert(!mux_sync()); /* The results that are there already. */
     assert(ep >= 0 && !mux_epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev));
     ev = (struct epoll_event){0};
     int n = mux_epoll_wait(ep, &ev, 1, 0);
@@ -356,13 +337,13 @@ static void shutdown_cases(void)
     /* Received data is still delivered until the peer's FIN. */
     ERROR(mux_read(fd, buf, sizeof(buf)), EAGAIN);
     finish_pop(fd, "ab", 0);
-    assert(mux_read(fd, buf, sizeof(buf)) == 2 && !memcmp(buf, "ab", 2));
+    assert(!mux_sync() && mux_read(fd, buf, sizeof(buf)) == 2 && !memcmp(buf, "ab", 2));
     ERROR(mux_read(fd, buf, sizeof(buf)), EAGAIN);
     finish_pop(fd, "", 0);
-    assert(mux_read(fd, buf, sizeof(buf)) == 0 && mux_read(fd, buf, sizeof(buf)) == 0);
+    assert(!mux_sync() && mux_read(fd, buf, sizeof(buf)) == 0 && mux_read(fd, buf, sizeof(buf)) == 0);
     /* Close after SHUT_WR sends no second FIN. */
-    assert(!mux_close(fd) && native[fd].shutdowns == 1 && native[fd].closes == 1);
-    assert(!strcmp(native[fd].log, "|FIN|close") && !sockets[fd].used);
+    assert(released(fd) && native[fd].shutdowns == 1 && native[fd].closes == 1);
+    assert(!strcmp(native[fd].log, "|FIN|close"));
 
     /* A push whose result is unknown holds the FIN back. */
     fd = connected();
@@ -373,27 +354,27 @@ static void shutdown_cases(void)
     finish_push(fd, 0);
     assert(!mux_sync() && native[fd].shutdowns == 1 && !strcmp(native[fd].log, "abcd|FIN"));
     assert(!mux_shutdown(fd, SHUT_WR) && native[fd].shutdowns == 1);
-    assert(!mux_close(fd) && !strcmp(native[fd].log, "abcd|FIN|close"));
+    assert(released(fd) && !strcmp(native[fd].log, "abcd|FIN|close"));
 
-    /* An available push result is collected first, so SHUT_WR goes at once. */
+    /* With the push completed SHUT_WR goes at once. */
     fd = connected();
     assert(mux_write(fd, "ab", 2) == 2);
     finish_push(fd, 0);
-    assert(!mux_shutdown(fd, SHUT_WR) && native[fd].shutdowns == 1 && !strcmp(native[fd].log, "ab|FIN"));
-    assert(!mux_close(fd));
+    assert(!mux_sync() && !mux_shutdown(fd, SHUT_WR) && native[fd].shutdowns == 1 && !strcmp(native[fd].log, "ab|FIN"));
+    assert(released(fd));
 
     /* EBUSY data was not accepted: the FIN waits for the accepted retry. */
     fd = connected();
     assert(mux_write(fd, "wxyz", 4) == 4);
     finish_push(fd, EBUSY);
     submissions = pushes;
-    assert(!mux_shutdown(fd, SHUT_WR) && !native[fd].shutdowns);
+    assert(!mux_shutdown(fd, SHUT_WR) && !mux_sync() && !native[fd].shutdowns);
     assert(pushes == submissions + 1 && sockets[fd].push.pending);
     finish_push(fd, EBUSY);
     assert(!mux_sync() && !native[fd].shutdowns && pushes == submissions + 2);
     finish_push(fd, 0);
     assert(!mux_sync() && native[fd].shutdowns == 1 && !strcmp(native[fd].log, "wxyz|FIN"));
-    assert(!mux_close(fd));
+    assert(released(fd));
 
     /* Closing while the native shutdown is deferred: the close sends the FIN. */
     fd = connected();
@@ -401,7 +382,7 @@ static void shutdown_cases(void)
     assert(!mux_shutdown(fd, SHUT_WR) && !mux_close(fd) && !native[fd].closes);
     finish_push(fd, 0);
     assert(!mux_sync() && !native[fd].shutdowns && native[fd].closes == 1);
-    assert(!strcmp(native[fd].log, "ab|FIN|close") && !sockets[fd].used);
+    assert(!strcmp(native[fd].log, "ab|FIN|close") && !mux_sync() && !sockets[fd].used);
 
     /* A failure only the native shutdown finds: ENOTCONN, as Linux
      * inet_shutdown, with the error latched for one report. Found by the
@@ -413,7 +394,7 @@ static void shutdown_cases(void)
         shutdown_error = 0;
         assert(native[fd].shutdowns == 1);
         reported_once(fd, first, ECONNRESET);
-        assert(native[fd].shutdowns == 1 && !mux_close(fd) && !sockets[fd].used);
+        assert(native[fd].shutdowns == 1 && released(fd));
 
         fd = connected();
         assert(mux_write(fd, "ab", 2) == 2);
@@ -423,7 +404,7 @@ static void shutdown_cases(void)
         assert(!mux_sync() && native[fd].shutdowns == 1);
         shutdown_error = 0;
         reported_once(fd, first, ETIMEDOUT);
-        assert(native[fd].shutdowns == 1 && !mux_close(fd) && !sockets[fd].used);
+        assert(native[fd].shutdowns == 1 && released(fd));
     }
 
     /* Unconnected, listening, connecting or refused: ENOTCONN, nothing native. */
@@ -437,9 +418,10 @@ static void shutdown_cases(void)
     ERROR(mux_shutdown(listening, SHUT_WR), ENOTCONN);
     ERROR(mux_shutdown(connecting, SHUT_WR), ENOTCONN);
     finish_connect(connecting, ECONNREFUSED);
+    assert(!mux_sync());
     ERROR(mux_shutdown(connecting, SHUT_WR), ENOTCONN);
     assert(!native[fresh].shutdowns && !native[listening].shutdowns && !native[connecting].shutdowns);
-    assert(!mux_close(fresh) && !mux_close(listening) && !mux_close(connecting));
+    assert(released(fresh) && released(listening) && released(connecting));
 
     /* A submission in doubt never lets the FIN or the close through. */
     fd = connected();
@@ -459,7 +441,7 @@ static void shutdown_cases(void)
     ERROR(mux_write(fd, "x", 1), EIO);
     assert(poll_events(fd, 0) == (EPOLLERR | EPOLLHUP));
     assert(!mux_close(fd) && !mux_sync());
-    assert(!native[fd].shutdowns && !native[fd].closes && sockets[fd].used && sockets[fd].tx.sga_buf);
+    assert(!native[fd].shutdowns && !native[fd].closes && sockets[fd].used && sockets[fd].tx.sgaseg_md);
     assert(allocs == frees + 1); /* The TX in doubt stays owned. */
 }
 static void readiness_cases(void)
@@ -479,7 +461,7 @@ static void readiness_cases(void)
     assert(poll_events(fd, all) == (all | EPOLLHUP));
     assert(poll_events(fd, EPOLLIN) == (EPOLLIN | EPOLLHUP));
     assert(poll_events(fd, 0) == EPOLLHUP);
-    assert(!mux_close(fd));
+    assert(released(fd));
 
     /* Our SHUT_WR only: OUT (sends fail at once), IN only with data; no HUP. */
     fd = connected();
@@ -495,7 +477,7 @@ static void readiness_cases(void)
     assert(poll_events(fd, all) == EPOLLOUT && native[fd].shutdowns == 1);
     finish_pop(fd, "", 0);
     assert(poll_events(fd, all) == (all | EPOLLHUP));
-    assert(!mux_close(fd) && !strcmp(native[fd].log, "ab|FIN|close"));
+    assert(released(fd) && !strcmp(native[fd].log, "ab|FIN|close"));
 
     /* Each native failure, reported first by each of recv, send and
      * SO_ERROR: ERR|HUP|IN|RDHUP|OUT until then, RDHUP only when requested. */
@@ -508,7 +490,7 @@ static void readiness_cases(void)
         assert(poll_events(fd, all) == reset);
         assert(poll_events(fd, EPOLLIN | EPOLLOUT) == (reset & ~EPOLLRDHUP));
         reported_once(fd, first, ECONNRESET);
-        assert(!mux_close(fd) && !sockets[fd].used);
+        assert(released(fd));
 
         /* Reset after our SHUT_WR: a send reports the error before EPIPE. */
         fd = connected();
@@ -516,7 +498,7 @@ static void readiness_cases(void)
         finish_pop(fd, NULL, ECONNRESET);
         assert(poll_events(fd, all) == reset);
         reported_once(fd, first, ECONNRESET);
-        assert(!mux_close(fd) && !sockets[fd].used);
+        assert(released(fd));
 
         /* Reset reported by a push, with only OUT requested. */
         fd = connected();
@@ -524,7 +506,7 @@ static void readiness_cases(void)
         finish_push(fd, ECONNRESET);
         assert(poll_events(fd, EPOLLOUT) == (EPOLLERR | EPOLLHUP | EPOLLOUT));
         reported_once(fd, first, ECONNRESET);
-        assert(!mux_close(fd) && !sockets[fd].used);
+        assert(released(fd));
 
         /* Refused connect. */
         fd = mux_socket(AF_INET, SOCK_STREAM, 0);
@@ -534,49 +516,63 @@ static void readiness_cases(void)
         assert(poll_events(fd, EPOLLOUT) == (EPOLLERR | EPOLLHUP | EPOLLOUT));
         assert(poll_events(fd, all) == reset);
         reported_once(fd, first, ECONNREFUSED);
-        assert(!mux_close(fd) && !sockets[fd].used);
+        assert(released(fd));
     }
     assert(allocs == frees && !admitted);
 }
 static void close_cases(void)
 {
     char buf[4];
-    /* Native close ends the pending pop (ECANCELED): collected, and the
-     * record and its admission are released at once. */
+    /* Native close ends the pending pop (EBADF), which is no socket error. The
+     * record and its admission last until the poll that brings both. */
     int fd = connected();
     ERROR(mux_read(fd, buf, 1), EAGAIN);
-    demi_qtoken_t pop = sockets[fd].pop.qt;
-    assert(admitted == 1 && !mux_close(fd));
-    assert(native[fd].closes == 1 && !native[fd].setsockopts && !native[fd].open);
-    assert(!strcmp(native[fd].log, "|FIN|close"));
-    assert(fake[pop].consumed && fake[pop].qr.qr_ret == ECANCELED);
-    assert(!sockets[fd].used && !admitted);
+    assert(admitted == 1 && !mux_close(fd) && sockets[fd].used && admitted == 1);
+    assert(native[fd].closes == 1 && !native[fd].open && !strcmp(native[fd].log, "|FIN|close"));
     ERROR(mux_read(fd, buf, 1), EBADF);
     ERROR(mux_close(fd), EBADF);
+    assert(!mux_sync() && !sockets[fd].used && !admitted);
+    ERROR(mux_read(fd, buf, 1), EBADF);
     assert(!mux_sync() && native[fd].closes == 1);
 
-    /* A pop ending after close, with ECANCELED, an error or data, raises no
-     * socket error and then releases the record. */
-    cancel_on_close = 0;
-    for (int outcome = 0; outcome < 3; ++outcome) {
+    /* Closing never waits for the peer: another connection goes on meanwhile. */
+    close_lasts = 1;
+    fd = connected();
+    int other = connected();
+    ERROR(mux_read(fd, buf, 1), EAGAIN);
+    ERROR(mux_read(other, buf, 1), EAGAIN);
+    assert(!mux_close(fd) && native[fd].open);
+    for (int i = 0; i < 5; ++i) {
+        assert(!mux_sync() && sockets[fd].used && sockets[fd].closing && !sockets[fd].terminal);
+        finish_pop(other, "ab", 0);
+        assert(!mux_sync() && mux_read(other, buf, sizeof(buf)) == 2);
+        assert(mux_write(other, "xy", 2) == 2);
+        finish_push(other, 0);
+        ERROR(mux_read(other, buf, 1), EAGAIN);
+    }
+    assert(admitted == 2 && native[fd].closes == 1);
+    finish_close(fd);
+    assert(!mux_sync() && !sockets[fd].used && admitted == 1);
+    close_lasts = 0;
+    assert(released(other) && !admitted);
+
+    /* A pop that ended before the close with an error or data raises no
+     * socket error afterwards, and its buffer is freed. */
+    for (int outcome = 0; outcome < 2; ++outcome) {
         fd = connected();
         ERROR(mux_read(fd, buf, 1), EAGAIN);
-        assert(!mux_close(fd) && native[fd].closes == 1 && sockets[fd].used && sockets[fd].closing);
-        if (outcome == 2) finish_pop(fd, "zz", 0);
-        else finish_pop(fd, NULL, outcome ? ECONNRESET : ECANCELED);
-        progress(fd);
-        assert(!sockets[fd].terminal && !sockets[fd].error && !sockets[fd].pop.pending);
-        assert(!mux_sync() && !sockets[fd].used && !admitted);
+        finish_pop(fd, outcome ? "zz" : NULL, outcome ? 0 : ECONNRESET);
+        assert(!mux_close(fd) && sockets[fd].used && !mux_sync() && !sockets[fd].used && !admitted);
+        assert(allocs == frees);
     }
-    cancel_on_close = 1;
 
     /* Unread data is freed on close. */
     fd = connected();
     ERROR(mux_read(fd, buf, 1), EAGAIN);
     finish_pop(fd, "abc", 0);
-    assert(mux_read(fd, buf, 1) == 1 && sockets[fd].rx.sga_buf);
+    assert(!mux_sync() && mux_read(fd, buf, 1) == 1 && sockets[fd].rx.sga_numsegs);
     int before = frees;
-    assert(!mux_close(fd) && frees == before + 1 && !sockets[fd].used);
+    assert(!mux_close(fd) && frees == before + 1 && !mux_sync() && !sockets[fd].used);
 
     /* Accepted TX precedes the FIN: close waits for the push and its retry. */
     fd = connected();
@@ -587,10 +583,9 @@ static void close_cases(void)
     assert(!mux_sync() && !native[fd].closes && sockets[fd].push.pending);
     finish_push(fd, 0);
     assert(!mux_sync() && native[fd].closes == 1 && !strcmp(native[fd].log, "abcd|FIN|close"));
-    assert(!sockets[fd].used && !admitted);
+    assert(!mux_sync() && !sockets[fd].used && !admitted);
 
-    /* Close during connect waits for the result, then aborts: Linux resets
-     * the SYN-ACK of a socket closed while connecting. */
+    /* Close during connect waits for the result, then sends a FIN. */
     for (int refused = 0; refused <= 1; ++refused) {
         struct sockaddr_in addr = {.sin_family = AF_INET};
         fd = mux_socket(AF_INET, SOCK_STREAM, 0);
@@ -599,50 +594,31 @@ static void close_cases(void)
         ERROR(mux_connect(fd, (void *)&addr, sizeof(addr)), EBADF);
         assert(!mux_sync() && !native[fd].closes);
         finish_connect(fd, refused ? ECONNREFUSED : 0);
-        assert(!mux_sync() && native[fd].closes == 1 && native[fd].setsockopts == 1);
-        assert(!strcmp(native[fd].log, refused ? "|close" : "|RST|close"));
-        assert(!sockets[fd].used && !admitted);
+        assert(!mux_sync() && native[fd].closes == 1);
+        assert(!strcmp(native[fd].log, refused ? "|close" : "|FIN|close"));
+        assert(!mux_sync() && !sockets[fd].used && !admitted);
     }
 
-    /* SO_LINGER {1, 0} is applied at close as an abort; a timeout is refused. */
+    /* There is no reset: an enabled linger is refused, and the close is orderly. */
     fd = connected();
-    struct linger v = {1, 5};
+    struct linger v = {1, 0};
     socklen_t n = sizeof(v);
     ERROR(mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &v, sizeof(v)), EOPNOTSUPP);
-    v = (struct linger){1, 0};
+    v = (struct linger){1, 5};
+    ERROR(mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &v, sizeof(v)), EOPNOTSUPP);
+    v = (struct linger){0, 3};
     assert(!mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &v, sizeof(v)));
     v = (struct linger){9, 9};
     assert(!mux_getsockopt(fd, SOL_SOCKET, SO_LINGER, &v, &n) && n == sizeof(v));
-    assert(v.l_onoff == 1 && !v.l_linger && !native[fd].setsockopts);
-    assert(!mux_close(fd) && native[fd].setsockopts == 1 && native[fd].closes == 1);
-    assert(!strcmp(native[fd].log, "|RST|close") && !sockets[fd].used);
-    fd = connected();
-    v = (struct linger){1, 0};
-    assert(!mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &v, sizeof(v)));
-    v = (struct linger){0, 3};
-    assert(!mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &v, sizeof(v)));
-    assert(!mux_getsockopt(fd, SOL_SOCKET, SO_LINGER, &v, &n) && !v.l_onoff && !v.l_linger);
-    assert(!mux_close(fd) && !native[fd].setsockopts && !strcmp(native[fd].log, "|FIN|close"));
+    assert(!v.l_onoff && !v.l_linger && released(fd) && !strcmp(native[fd].log, "|FIN|close"));
 
     /* A failed native close keeps the record and its admission, unretried. */
     fd = connected();
     native[fd].close_error = EIO;
     ERROR(mux_close(fd), EIO);
     assert(sockets[fd].used && sockets[fd].closing && admitted == 1);
-    assert(!mux_sync() && native[fd].closes == 1);
+    assert(!mux_sync() && native[fd].closes == 1 && allocs == frees);
     ERROR(mux_read(fd, buf, 1), EBADF);
-
-    /* An unresolved pop keeps the record after the native qd was freed; a
-     * native reuse of that qd is closed and refused, never aliased. */
-    int held = connected();
-    ERROR(mux_read(held, buf, 1), EAGAIN);
-    fake[sockets[held].pop.qt].wait_error = EINVAL;
-    assert(!mux_close(held) && native[held].closes == 1 && !native[held].open);
-    assert(sockets[held].used && sockets[held].pop.quarantined && admitted == 2);
-    forced_qd = held;
-    ERROR(mux_socket(AF_INET, SOCK_STREAM, 0), EMFILE);
-    assert(native[held].closes == 1 && !native[held].open && !native[held].setsockopts);
-    assert(admitted == 2 && allocs == frees);
 }
 static void capacity_cases(void)
 {
@@ -652,11 +628,12 @@ static void capacity_cases(void)
     ERROR(mux_socket(AF_INET, SOCK_STREAM, 0), EMFILE);
     assert(socket_calls == calls);
     for (int i = 0; i < slots; ++i) assert(!mux_close(QBASE + i));
+    for (int i = 0; i < slots; i += BATCH) assert(!mux_sync());
     assert(!admitted);
     for (int i = 0; i < slots; ++i) assert(!sockets[QBASE + i].used && native[QBASE + i].closes == 1);
-    /* After 16384 distinct qds native hands freed ones back, oldest first:
-     * released records serve them again, every slot. */
-    for (int i = 0; i < slots; ++i) assert(mux_socket(AF_INET, SOCK_STREAM, 0) == QBASE + i);
+    /* Native hands freed qds back, the last first: released records serve them
+     * again, every slot. */
+    for (int i = 0; i < slots; ++i) assert(mux_socket(AF_INET, SOCK_STREAM, 0) == QLIMIT - 1 - i);
     calls = socket_calls;
     ERROR(mux_socket(AF_INET, SOCK_STREAM, 0), EMFILE);
     assert(socket_calls == calls && next_qd == QLIMIT);
@@ -669,11 +646,12 @@ static void capacity_cases(void)
     finish_connect(fd, 0);
     assert(!mux_sync() && mux_write(fd, "ab", 2) == 2);
     finish_push(fd, 0);
-    assert(!mux_shutdown(fd, SHUT_WR) && !strcmp(native[fd].log, "ab|FIN"));
-    for (int i = 0; i < slots; ++i) assert(!mux_close(QBASE + i));
+    assert(!mux_sync() && !mux_shutdown(fd, SHUT_WR) && !strcmp(native[fd].log, "ab|FIN"));
+    for (int i = 0; i < slots; ++i) assert(!mux_close(QLIMIT - 1 - i));
+    for (int i = 0; i < slots; i += BATCH) assert(!mux_sync());
     assert(!admitted);
 
-    /* An accepted child the table cannot hold is reset natively, and accept
+    /* An accepted child the table cannot hold is closed natively, and accept
      * reports EMFILE once. */
     int listening = mux_socket(AF_INET, SOCK_STREAM, 0);
     assert(listening == QBASE && !mux_listen(listening, 4));
@@ -682,31 +660,31 @@ static void capacity_cases(void)
     forced_qd = QLIMIT + 76;
     int dropped = finish_accept(listening, 0);
     assert(dropped == QLIMIT + 76);
-    assert(!mux_sync() && admitted == 1 && sockets[listening].dropped);
-    assert(native[dropped].setsockopts == 1 && native[dropped].closes == 1 && !native[dropped].open);
-    assert(!strcmp(native[dropped].log, "|RST|close"));
+    assert(!mux_sync() && admitted == 1 && sockets[listening].dropped && refused_closes == 1);
+    assert(native[dropped].closes == 1 && !native[dropped].open);
+    assert(!strcmp(native[dropped].log, "|FIN|close") && !mux_sync() && !refused_closes);
+    --free_count; /* Native would go on with that qd; the rest is about others. */
     assert(poll_events(listening, EPOLLIN) == EPOLLIN);
     ERROR(mux_accept(listening, NULL, NULL), EMFILE);
     ERROR(mux_accept(listening, NULL, NULL), EAGAIN);
     assert(!poll_events(listening, EPOLLIN));
     int child = finish_accept(listening, 0);
-    assert(child == QBASE + 1 && mux_accept(listening, NULL, NULL) == child && admitted == 2);
-    assert(!mux_close(child) && admitted == 1 && !strcmp(native[child].log, "|FIN|close"));
+    assert(child == QBASE + 1 && !mux_sync() && mux_accept(listening, NULL, NULL) == child && admitted == 2);
+    assert(released(child) && admitted == 1 && !strcmp(native[child].log, "|FIN|close"));
 
-    /* Children delivered after the listener closed are reset and released;
-     * the listener keeps its native qd and record. */
+    /* A child that came just before the listener closed is closed with it. */
     ERROR(mux_accept(listening, NULL, NULL), EAGAIN);
-    assert(!mux_close(listening) && native[listening].closes == 1 && native[listening].open);
     child = finish_accept(listening, 0);
-    assert(!mux_sync() && native[child].closes == 1 && !strcmp(native[child].log, "|RST|close"));
-    assert(!sockets[child].used && sockets[listening].used && admitted == 1);
+    assert(!mux_close(listening) && native[listening].closes == 1 && !native[listening].open);
+    assert(!mux_sync() && native[child].closes == 1 && !strcmp(native[child].log, "|FIN|close"));
+    assert(!mux_sync() && !sockets[child].used && !sockets[listening].used && !admitted);
 
     /* A native qd beyond the table is still closed natively and refused. */
     forced_qd = QLIMIT;
     calls = socket_calls;
     ERROR(mux_socket(AF_INET, SOCK_STREAM, 0), EMFILE);
     assert(socket_calls == calls + 1 && native[QLIMIT].closes == 1 && !native[QLIMIT].open);
-    assert(!native[QLIMIT].setsockopts && admitted == 1 && allocs == frees);
+    assert(!admitted && allocs == frees && !mux_sync() && !refused_closes);
 }
 /* A free record has neither a live native qd nor an outstanding token. */
 static void check_records(void)
@@ -717,7 +695,7 @@ static void check_records(void)
     for (int fd = QBASE; fd < QLIMIT; ++fd)
         if (!sockets[fd].used) assert(!native[fd].open && !pending[fd]);
 }
-/* Opens a socket, uses it one of three ways, closes it: released at once. */
+/* Opens a socket, uses it one of three ways, closes it: released by a poll. */
 static void churn(int i)
 {
     char buf[4];
@@ -727,9 +705,9 @@ static void churn(int i)
     if (i % 3 == 2) {
         assert(mux_write(fd, "ab", 2) == 2);
         finish_push(fd, 0);
-        assert(!mux_shutdown(fd, SHUT_WR));
+        assert(!mux_sync() && !mux_shutdown(fd, SHUT_WR));
     }
-    assert(!mux_close(fd) && !sockets[fd].used && !native[fd].open);
+    assert(released(fd) && !native[fd].open);
     assert(!strcmp(native[fd].log, i % 3 == 2 ? "ab|FIN|close" : i % 3 ? "|FIN|close" : "|close"));
     check_records();
 }
@@ -739,17 +717,15 @@ static void reuse_cases(void)
     static int held[HELD];
     const int slots = QLIMIT - QBASE;
     char buf[4];
-    /* More than 16384 sockets churn one at a time through the rest of the
-     * table while 1000 stay open: every adopt succeeds, with native qds
-     * handed back inside the table. */
+    /* More sockets than the table has places come and go one at a time while
+     * 1000 stay open: every adopt succeeds, on the qd freed last. */
     for (int i = 0; i < HELD; ++i) held[i] = connected();
     for (int i = 0; i < 3 * slots; ++i) churn(i);
-    assert(next_qd == QLIMIT && admitted == HELD);
+    assert(next_qd == QBASE + HELD + 1 && admitted == HELD);
     for (int i = 0; i < HELD; ++i) assert(!mux_close(held[i]));
-    assert(!admitted);
-    /* With nothing open, every qd comes back from the native free list. */
+    while (admitted) assert(!mux_sync());
     for (int i = 0; i < slots + 7; ++i) churn(i);
-    assert(next_qd == QLIMIT && !admitted);
+    assert(next_qd == QBASE + HELD + 1 && !admitted);
 
     /* A failed native close keeps the qd natively open and the record held;
      * native never hands that qd out. */
@@ -757,44 +733,25 @@ static void reuse_cases(void)
     native[stuck].close_error = EIO;
     ERROR(mux_close(stuck), EIO);
     assert(sockets[stuck].used && native[stuck].open);
-    /* A pop still outstanding after native close holds the record: when
-     * native hands that qd back, it is closed natively and refused. */
-    cancel_on_close = 0;
+    /* A close that lasts holds the qd and the record; others come and go. */
+    close_lasts = 1;
     int fd = connected();
     ERROR(mux_read(fd, buf, sizeof(buf)), EAGAIN);
-    assert(!mux_close(fd) && !native[fd].open && sockets[fd].used && sockets[fd].pop.pending);
-    cancel_on_close = 1;
+    assert(!mux_close(fd) && !mux_sync() && native[fd].open && sockets[fd].used);
+    close_lasts = 0;
     struct socket_state kept;
     memcpy(&kept, &sockets[fd], sizeof(kept));
-    int refused = 0;
-    for (int i = 0; i < slots + 1; ++i) {
-        int calls = socket_calls;
-        errno = 0;
-        int other = mux_socket(AF_INET, SOCK_STREAM, 0);
-        assert(socket_calls == calls + 1 && other != stuck);
-        if (other < 0) {
-            assert(errno == EMFILE && native[fd].closes == 1 && !native[fd].open);
-            ++refused;
-        } else {
-            assert(other != fd && other < QLIMIT && !mux_close(other));
-        }
-        assert(!memcmp(&kept, &sockets[fd], sizeof(kept)));
-        assert(sockets[stuck].used && native[stuck].open);
-        check_records();
+    for (int i = 0; i < 100; ++i) {
+        churn(i);
+        assert(!memcmp(&kept, &sockets[fd], sizeof(kept)) && sockets[stuck].used && native[stuck].open);
     }
-    assert(refused == 1 && admitted == 2);
-    /* Once the pop is back the record is released and serves the qd again. */
-    finish_pop(fd, "zz", 0);
-    assert(!mux_sync() && !sockets[fd].used && admitted == 1);
+    finish_close(fd);
+    /* The qd is free natively before its result is in: the new socket on it
+     * polls for that first and starts with a clean record. */
+    int again = mux_socket(AF_INET, SOCK_STREAM, 0);
+    assert(again == fd && !sockets[fd].closing && !sockets[fd].connected && admitted == 2);
+    assert(released(again) && admitted == 1 && allocs == frees);
     check_records();
-    int reused = 0;
-    for (int i = 0; i < slots + 1 && !reused; ++i) {
-        int other = mux_socket(AF_INET, SOCK_STREAM, 0);
-        assert(other >= QBASE && other < QLIMIT && other != stuck);
-        reused = other == fd;
-        assert(!mux_close(other));
-    }
-    assert(reused && next_qd == QLIMIT && admitted == 1 && allocs == frees);
 }
 enum { VIA_SEND, VIA_WRITE, VIA_WRITEV, VIA_SENDTO, VIA_SENDMSG, VIAS };
 static const char *const via_names[VIAS] = {"send", "write", "writev", "sendto", "sendmsg"};
@@ -842,7 +799,7 @@ static void pipeline_cases(void)
         flush(fd, via, "resp-one", 8);
         flush(fd, via, "resp-two", 8);
         assert(polls == before + 3); /* one poll, one retry per busy push slot */
-        assert(!mux_sync() && !sockets[fd].push.pending && !sockets[fd].tx.sga_buf);
+        assert(!mux_sync() && !sockets[fd].push.pending && !sockets[fd].tx.sgaseg_md);
         assert(!strcmp(native[fd].log, "resp-oneresp-two"));
     }
     /* A poll that does not complete the push still ends the send with EAGAIN. */
@@ -852,8 +809,8 @@ static void pipeline_cases(void)
     int before = polls;
     ERROR(mux_write(fd, "efgh", 4), EAGAIN);
     assert(polls == before + 1 && sockets[fd].push.pending);
-    finish_push(fd, 0); /* A completion already there needs no poll. */
-    assert(mux_write(fd, "efgh", 4) == MSS && polls == before + 1);
+    finish_push(fd, 0); /* A completion already there comes with the send's own poll. */
+    assert(mux_write(fd, "efgh", 4) == MSS && polls == before + 2);
     finish_push(fd, 0);
     assert(!mux_sync() && !strcmp(native[fd].log, "abcdefgh"));
     /* A push the poll fails is the connection's error, reported once. */
@@ -862,7 +819,7 @@ static void pipeline_cases(void)
     ERROR(mux_write(fd, "mnop", 4), ECONNRESET);
     ERROR(mux_write(fd, "mnop", 4), EPIPE);
     poll_completes_pushes = poll_push_error = 0;
-    assert(!mux_close(fd) && !strcmp(native[fd].log, "abcdefgh|FIN|close"));
+    assert(released(fd) && !strcmp(native[fd].log, "abcdefgh|FIN|close"));
     assert(allocs == frees);
 }
 static int open_pushes(int fd)
@@ -908,7 +865,7 @@ static void long_cases(void)
     int before = pushes, polled = polls;
     assert(send_next(fd, 299) == 299 && native[fd].taken == 299);
     assert(pushes == before + 75 && open_pushes(fd) == 75 && polls == polled);
-    assert(poll_events(fd, EPOLLOUT) == EPOLLOUT && polls == polled + 1);
+    assert(!mux_sync() && polls == polled + 1 && poll_events(fd, EPOLLOUT) == EPOLLOUT);
     assert(!tx_open(&sockets[fd]) && allocs == frees);
     /* One call takes so much and no more; the next one polls once first. */
     polled = polls;
@@ -942,23 +899,23 @@ static void long_cases(void)
     native[fd].held -= 58;
     assert(poll_events(fd, EPOLLOUT) == EPOLLOUT);
     assert(send_next(fd, 100) == 56 && !mux_sync() && allocs == frees);
-    assert(!mux_close(fd) && !strcmp(native[fd].log, "|FIN|close") && !sockets[fd].used);
+    assert(released(fd) && !strcmp(native[fd].log, "|FIN|close"));
 
     /* With room for one segment a send takes one. */
     fd = connected();
     assert(mux_write(fd, "abcdefghij", 10) == MSS && open_pushes(fd) == 1);
-    assert(!mux_close(fd) && !mux_sync() && !strcmp(native[fd].log, "abcd|FIN|close"));
+    assert(!mux_close(fd) && !mux_sync() && !strcmp(native[fd].log, "abcd|FIN|close") && !mux_sync());
 
     /* A send of one segment makes one call of each kind. */
     fd = buffered(4096);
-    int calls[] = {allocs, frees, pushes, polls, mss_calls, room_calls, waits};
+    int calls[] = {allocs, frees, pushes, polls, mss_calls, room_calls};
     for (int i = 0; i < 10; ++i) assert(send_next(fd, 1 + i % MSS) == 1 + i % MSS && !mux_sync());
-    int now[] = {allocs, frees, pushes, polls, mss_calls, room_calls, waits};
-    for (int i = 0; i < 7; ++i) {
+    int now[] = {allocs, frees, pushes, polls, mss_calls, room_calls};
+    for (int i = 0; i < 6; ++i) {
         assert(now[i] - calls[i] == 10);
         calls[i] = now[i];
     }
-    assert(!mux_close(fd));
+    assert(released(fd));
 
     /* Many connections send in one round: each its whole message, after one
      * poll that completes the one before. Short sends don't poll. */
@@ -993,7 +950,7 @@ static void long_cases(void)
     assert(more_count == 126 && send_next(fds[1], 3 * MSS) == 3 * MSS && polls == polled + 1 && more_count == 2);
     assert(!mux_close(fd));
     for (int i = 0; i < 20; ++i) assert(!mux_close(fds[i]));
-    assert(!mux_sync() && !admitted && !more_count && allocs == frees);
+    assert(!mux_sync() && !mux_sync() && !admitted && !more_count && allocs == frees);
 
     /* The poll before a long send finds this connection reset: no push. */
     fd = buffered(4096);
@@ -1006,7 +963,7 @@ static void long_cases(void)
     poll_resets = fd;
     ERROR(send_next(fd, 100), ECONNRESET);
     assert(pushes == before && polls == polled + 1 && send_next(other, 100) == 100 && !mux_close(fd) && !mux_close(other));
-    assert(!mux_sync() && !admitted && allocs == frees);
+    assert(!mux_sync() && !mux_sync() && !admitted && allocs == frees);
 
     /* No buffer for the fourth segment: three are taken, nothing is lost. */
     fd = buffered(4096);
@@ -1020,6 +977,11 @@ static void long_cases(void)
     complete(sockets[fd].push.qt, 0);
     assert(!poll_events(fd, EPOLLOUT) && open_pushes(fd) == 24);
     ERROR(send_next(fd, 1), EAGAIN);
+    /* The peer acknowledges in steps, and not always the oldest first. */
+    for (int left = 24; left > 4; left -= 5) {
+        for (int i = 0; i < 5; ++i) complete(more_pushes[left % 2 ? i : left - 1 - i].push.qt, 0);
+        assert(!mux_sync() && open_pushes(fd) == left - 5 && more_count == left - 5);
+    }
     poll_completes_pushes = 1;
     assert(poll_events(fd, EPOLLOUT) == EPOLLOUT && !open_pushes(fd));
 
@@ -1032,10 +994,10 @@ static void long_cases(void)
     complete(more_pushes[0].push.qt, 0);
     assert(!mux_sync() && !native[fd].closes && open_pushes(fd) == 23);
     poll_completes_pushes = 1;
-    assert(!mux_sync() && !strcmp(native[fd].log, "|FIN|close") && !sockets[fd].used);
+    assert(!mux_sync() && !strcmp(native[fd].log, "|FIN|close") && !mux_sync() && !sockets[fd].used);
     fd = buffered(4096);
     assert(send_next(fd, 100) == 100 && !mux_shutdown(fd, SHUT_WR) && !native[fd].shutdowns);
-    assert(!mux_sync() && native[fd].shutdowns == 1 && !mux_close(fd) && !admitted);
+    assert(!mux_sync() && native[fd].shutdowns == 1 && released(fd) && !admitted);
 
     /* A reset with pushes open: reported once, every buffer back, close at once. */
     for (int first = 0; first < 3; ++first) {
@@ -1045,12 +1007,12 @@ static void long_cases(void)
         assert(!mux_sync() && !more_count && allocs == frees);
         poll_push_error = 0;
         reported_once(fd, first, ECONNRESET);
-        assert(!mux_close(fd) && !sockets[fd].used);
+        assert(released(fd));
         /* The same with the socket closed first. */
         fd = buffered(4096);
         assert(send_next(fd, 100) == 100 && !mux_close(fd) && sockets[fd].used);
         poll_push_error = first ? ECONNRESET : 0;
-        assert(!mux_sync() && !sockets[fd].used && allocs == frees);
+        assert(!mux_sync() && !mux_sync() && !sockets[fd].used && allocs == frees);
         poll_push_error = 0;
     }
     assert(!admitted);
@@ -1063,15 +1025,6 @@ static void long_cases(void)
     ERROR(send_next(fd, 100), EIO);
     assert(!mux_sync() && !mux_close(fd) && !mux_sync() && !native[fd].closes && sockets[fd].used);
     assert(allocs == frees + 1 && !more_count);
-
-    /* A token without a result keeps its buffer and the connection, not the
-     * other pushes of the send. */
-    fd = buffered(4096);
-    assert(send_next(fd, 100) == 100);
-    fake[more_pushes[1].push.qt].wait_error = EINVAL;
-    assert(!mux_sync() && !open_pushes(fd) && sockets[fd].terminal == EINVAL);
-    assert(allocs == frees + 2);
-    assert(!mux_close(fd) && !mux_sync() && !native[fd].closes);
 
     /* A push refused although native had room, the first or a later one, would
      * be a hole in the stream. */

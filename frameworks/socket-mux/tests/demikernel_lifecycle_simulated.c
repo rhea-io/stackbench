@@ -1,5 +1,5 @@
-/* Controlled native-close ABI doubles (close frees the qd and ends its pop),
- * NOT native transport/reuse proof. */
+/* Controlled native-close ABI doubles (close ends what is pending, then frees
+ * the qd), NOT native transport/reuse proof. */
 #define main completion_suite_main
 #include "demikernel_async_simulated.c"
 #undef main
@@ -36,14 +36,11 @@ static void linger_options(int fd)
     ERROR(mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &v, sizeof(v)), EINVAL);
     v = (struct linger){1, -1};
     ERROR(mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &v, sizeof(v)), EINVAL);
-    /* Native close never blocks: only the abortive {1, 0} is accepted. */
-    v = (struct linger){1, 0};
-    assert(!mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &v, sizeof(v)));
-    v = (struct linger){1, 1};
-    ERROR(mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &v, sizeof(v)), EOPNOTSUPP);
-    v = (struct linger){9, 9};
-    assert(!mux_getsockopt(fd, SOL_SOCKET, SO_LINGER, &v, &n));
-    assert(n == sizeof(v) && v.l_onoff == 1 && !v.l_linger && !native_linger[fd]);
+    /* Native has no reset: every enabled linger is refused and changes nothing. */
+    for (int seconds = 0; seconds < 2; ++seconds) {
+        v = (struct linger){1, seconds};
+        ERROR(mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &v, sizeof(v)), EOPNOTSUPP);
+    }
     v = (struct linger){0, 7};
     assert(!mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &v, sizeof(v)));
     assert(!mux_getsockopt(fd, SOL_SOCKET, SO_LINGER, &v, &n));
@@ -87,7 +84,8 @@ static void close_and_buffers(void)
         assert(!mux_sync() && admitted == held && frees == before && pushes == submissions + 1);
         assert(!close_calls[fd] && sockets[fd].push.pending);
         finish(&sockets[fd].push, 0);
-        assert(!mux_sync() && admitted == held - 1 && frees == before + 1 && close_calls[fd] == 1);
+        assert(!mux_sync() && admitted == held && frees == before + 1 && close_calls[fd] == 1);
+        assert(!mux_sync() && admitted == held - 1);
         assert(!sockets[fd].used && !native_open[fd] && !mux_sync() && close_calls[fd] == 1);
     }
     /* Terminal RX cannot discard TX already accepted before that error. */
@@ -95,8 +93,8 @@ static void close_and_buffers(void)
     fd = connected(); assert(mux_write(fd, "x", 1) == 1);
     ERROR(mux_read(fd, &byte, 1), EAGAIN);
     finish(&sockets[fd].pop, ECONNRESET); finish(&sockets[fd].push, EBUSY);
-    assert(!mux_sync() && sockets[fd].terminal && sockets[fd].tx_retry);
     int before = frees, submissions = pushes;
+    assert(!mux_sync() && sockets[fd].terminal);
     assert(!mux_close(fd) && !close_calls[fd]);
     assert(!mux_sync() && pushes == submissions + 1 && frees == before);
     finish(&sockets[fd].push, 0);
@@ -118,15 +116,16 @@ static void close_and_buffers(void)
     finish(&sockets[fd].push, ECONNRESET); finish(&sockets[fd].pop, 0);
     fake[sockets[fd].pop.qt].qr.qr_value.sga = demi_sgaalloc(2);
     assert(!mux_sync() && frees == before + 2 && pushes == submissions && close_calls[fd] == 1);
+    assert(!mux_sync() && !sockets[fd].used);
 
-    /* Failed free retains the SGA, not permission to send it a second time.
-     * Close collects the available result and frees at once. */
+    /* Failed free retains the SGA, not permission to send it a second time. */
     fd = connected(); assert(mux_write(fd, "x", 1) == 1);
     finish(&sockets[fd].push, 0);
     free_error = EIO; before = frees; submissions = pushes;
-    ERROR(mux_close(fd), EIO);
+    assert(!mux_close(fd) && !close_calls[fd]);
     ERROR(mux_sync(), EIO);
-    assert(sockets[fd].tx.sga_buf && !sockets[fd].push.pending && close_calls[fd] == 1);
+    ERROR(mux_sync(), EIO);
+    assert(sockets[fd].tx.sgaseg_md && !sockets[fd].push.pending && close_calls[fd] == 1);
     free_error = 0;
     assert(!mux_sync() && frees == before + 1 && pushes == submissions);
     assert(!sockets[fd].used);
@@ -134,21 +133,21 @@ static void close_and_buffers(void)
     /* Completed TX held only by a failed free needs no deferred FIN. */
     fd = connected(); assert(mux_write(fd, "x", 1) == 1);
     finish(&sockets[fd].push, 0); free_error = EIO;
-    assert(!mux_sync() && sockets[fd].tx.sga_buf && !sockets[fd].tx_accepted);
+    assert(!mux_sync() && sockets[fd].tx.sgaseg_md && !sockets[fd].tx_accepted);
     close_error[fd] = EIO;
     ERROR(mux_close(fd), EIO);
     ERROR(mux_fcntl(fd, F_GETFL), EBADF);
     free_error = 0;
-    assert(!mux_sync() && !sockets[fd].tx.sga_buf && close_calls[fd] == 1);
+    assert(!mux_sync() && !sockets[fd].tx.sgaseg_md && close_calls[fd] == 1);
 
     fd = connected(); ERROR(mux_read(fd, &byte, 1), EAGAIN);
     finish(&sockets[fd].pop, 0);
     fake[sockets[fd].pop.qt].qr.qr_value.sga = demi_sgaalloc(2);
-    assert(!mux_sync() && sockets[fd].rx.sga_buf);
+    assert(!mux_sync() && sockets[fd].rx.sga_numsegs);
     free_error = EIO; before = frees;
     ERROR(mux_close(fd), EIO); /* Close frees unread data at once. */
     ERROR(mux_sync(), EIO);
-    assert(sockets[fd].used && sockets[fd].rx.sga_buf && frees == before);
+    assert(sockets[fd].used && sockets[fd].rx.sga_numsegs && frees == before);
     free_error = 0;
     assert(!mux_sync() && frees == before + 1 && close_calls[fd] == 1);
     assert(!sockets[fd].used);
@@ -159,13 +158,12 @@ static void pending_connections(void)
     for (int error = 0; error <= 1; ++error) {
         int fd = mux_socket(AF_INET, SOCK_STREAM, 0);
         ERROR(mux_connect(fd, (void *)&addr, sizeof(addr)), EINPROGRESS);
-        /* Native cannot close a connecting socket: close waits for the result. */
+        /* A connect has to end before the close: close waits for the result. */
         assert(!mux_close(fd) && !close_calls[fd]);
         assert(!mux_sync() && sockets[fd].connect.pending && !close_calls[fd]);
         int submissions = connects + pops + pushes;
         finish(&sockets[fd].connect, error ? ECONNREFUSED : 0);
-        /* Then aborts, as Linux resets a SYN-ACK for a closed socket, and releases. */
-        assert(!mux_sync() && !sockets[fd].used && native_linger[fd] && close_calls[fd] == 1);
+        assert(!mux_sync() && close_calls[fd] == 1 && !mux_sync() && !sockets[fd].used);
         assert(!native_open[fd] && connects + pops + pushes == submissions);
         ERROR(mux_connect(fd, (void *)&addr, sizeof(addr)), EBADF);
     }
@@ -179,77 +177,125 @@ static void pending_connections(void)
     fake[sockets[fd].pop.qt].qr.qr_value.sga = demi_sgaalloc(1);
     finish(&sockets[fd].push, 0); native_poll_error = EIO;
     ERROR(mux_sync(), EIO);
-    assert(!sockets[fd].rx.sga_buf && close_calls[fd] == 1); native_poll_error = 0;
+    assert(!sockets[fd].rx.sga_numsegs && close_calls[fd] == 1); native_poll_error = 0;
+    assert(!mux_sync() && !sockets[fd].used);
 }
 static void listener_children(void)
 {
-    for (int when = 0; when < 3; ++when) {
+    for (int when = 0; when < 2; ++when) {
         int fd = listener();
         ERROR(mux_accept(fd, NULL, NULL), EAGAIN);
-        int child = -1;
-        if (when) child = accepted_result(fd);
-        if (when == 2) assert(!mux_sync() && sockets[fd].accepted == child);
-        assert(!mux_close(fd) && native_open[fd]); /* A listener keeps its qd. */
-        if (!when) child = accepted_result(fd);
-        close_error[child] = when ? 0 : EIO;
+        /* The child came before the close, collected or not. */
+        int child = accepted_result(fd);
+        if (when) assert(!mux_sync() && sockets[fd].accepted == child);
         unsigned held = admitted;
-        if (!when) ERROR(mux_sync(), EIO); else assert(!mux_sync());
-        /* Late children are reset; a failed native close keeps the record. */
-        assert(sockets[fd].accepted == -1 && native_linger[child]);
-        if (when) assert(!sockets[child].used && !native_open[child]);
-        else assert(sockets[child].used && sockets[child].closing);
-        assert(close_calls[fd] == 1 && close_calls[child] == 1 && admitted == held - !!when);
-        assert(!mux_sync() && close_calls[child] == 1);
+        assert(!mux_close(fd) && !native_open[fd]);
+        /* It is closed after the listener; its record and the listener's go. */
+        assert(!mux_sync() && sockets[fd].accepted == -1 + !sockets[fd].used);
+        assert(close_calls[fd] == 1 && close_calls[child] == 1);
+        assert(!mux_sync() && !sockets[child].used && !sockets[fd].used && admitted == held - 2);
         ERROR(mux_accept(fd, NULL, NULL), EBADF);
     }
-    /* A proven failed accept releases only its unused reservation. */
+    /* A child that native can't close keeps its record. */
     int fd = listener(); ERROR(mux_accept(fd, NULL, NULL), EAGAIN);
+    int child = accepted_result(fd);
+    close_error[child] = EIO;
+    assert(!mux_close(fd));
+    ERROR(mux_sync(), EIO);
+    assert(sockets[child].used && sockets[child].closing && close_calls[child] == 1);
+    assert(!mux_sync() && close_calls[child] == 1 && !sockets[fd].used);
+
+    /* A proven failed accept releases only its unused reservation. */
+    fd = listener(); ERROR(mux_accept(fd, NULL, NULL), EAGAIN);
     unsigned held = admitted;
-    assert(!mux_close(fd)); finish(&sockets[fd].accept, ECONNABORTED);
+    finish(&sockets[fd].accept, ECONNABORTED);
     assert(!mux_sync() && admitted == held - 1 && sockets[fd].used);
+    assert(!mux_close(fd) && !mux_sync() && admitted == held - 2 && !sockets[fd].used);
+
+    /* Closing a listener ends its accept, which gives back the reservation. */
+    fd = listener(); ERROR(mux_accept(fd, NULL, NULL), EAGAIN);
+    held = admitted;
+    assert(!mux_close(fd) && !mux_sync() && admitted == held - 2 && !sockets[fd].used);
 
     /* Delivered children remain independent of the listener. */
     fd = listener(); ERROR(mux_accept(fd, NULL, NULL), EAGAIN);
-    int child = accepted_result(fd);
-    assert(mux_accept(fd, NULL, NULL) == child);
+    child = accepted_result(fd);
+    assert(!mux_sync() && mux_accept(fd, NULL, NULL) == child);
     assert(!mux_close(fd));
     assert(!mux_sync() && !close_calls[child]);
     assert(!mux_close(child) && !mux_sync() && close_calls[child] == 1);
-    assert(!sockets[child].used && !native_linger[child]);
+    assert(!sockets[child].used);
 
-    /* Scheduler rejection can strand an allocated child without a token. */
+    /* A refused submission starts nothing and reserves nothing. */
     fd = listener(); held = admitted;
     accept_submit_error = EAGAIN;
     ERROR(mux_accept(fd, NULL, NULL), EAGAIN);
     accept_submit_error = 0;
     int submissions = accepts;
     ERROR(mux_accept(fd, NULL, NULL), EAGAIN);
-    assert(accepts == submissions && admitted == held + 1 && !sockets[fd].accept.pending);
+    assert(accepts == submissions && admitted == held && !sockets[fd].accept.pending);
     assert(!mux_close(fd));
-    assert(!mux_sync() && admitted == held + 1 && close_calls[fd] == 1);
+    assert(!mux_sync() && admitted == held - 1 && close_calls[fd] == 1);
+}
+/* Native frees a listener's qd before the end of its accept is reported, and
+ * hands it out again at once. */
+static void early_reuse(void)
+{
+    int fd = listener(); ERROR(mux_accept(fd, NULL, NULL), EAGAIN);
+    unsigned held = admitted;
+    assert(!mux_close(fd) && sockets[fd].used && sockets[fd].accept.pending);
+    int polls = polled, again = mux_socket(AF_INET, SOCK_STREAM, 0);
+    assert(again == fd && polled == polls + 1 && admitted == held - 1);
+    assert(!sockets[again].closing && !sockets[again].listener && !sockets[again].accept.pending);
+    /* The same for a child: the listener's results are delivered before it. */
+    int other = listener();
+    ERROR(mux_accept(other, NULL, NULL), EAGAIN);
+    assert(!mux_listen(again, 4)); ERROR(mux_accept(again, NULL, NULL), EAGAIN);
+    assert(!mux_close(again));
+    int child = accepted_result(other);
+    assert(child == again && !mux_sync());
+    assert(mux_accept(other, NULL, NULL) == child && sockets[child].connected && !sockets[child].listener);
+    /* A closed listener's own late child is closed, not lost, when another
+     * child already has the listener's qd. */
+    int first = listener(), second = listener();
+    ERROR(mux_accept(first, NULL, NULL), EAGAIN);
+    ERROR(mux_accept(second, NULL, NULL), EAGAIN);
+    int late = accepted_result(first);
+    assert(!mux_close(first));
+    assert(accepted_result(second) == first && !mux_sync());
+    assert(close_calls[late] == 1);
+    ERROR(mux_accept(second, NULL, NULL), EMFILE);
+    held = admitted;
+    assert(!mux_close(second) && !mux_sync() && !refused_closes);
+    assert(!sockets[late].used && !sockets[first].used && !sockets[second].used);
+    assert(admitted == held - 3); /* The late child, the listener and its next accept. */
+    /* Results that native still owes: the new socket is refused, not mixed up. */
+    int slow = listener(); ERROR(mux_accept(slow, NULL, NULL), EAGAIN);
+    assert(!mux_close(slow));
+    demi_qtoken_t owed = sockets[slow].accept.qt;
+    fake[owed].ready = 0;
+    held = admitted;
+    ERROR(mux_socket(AF_INET, SOCK_STREAM, 0), EMFILE);
+    assert(sockets[slow].used && admitted == held && refused_closes == 1);
+    complete(owed, EBADF);
+    assert(!mux_sync() && !refused_closes && !sockets[slow].used && admitted == held - 2);
+    /* The same with a pop: the record waits for its result, with or without data. */
+    for (int data = 0; data < 2; ++data) {
+        char byte;
+        int fd = connected();
+        ERROR(mux_read(fd, &byte, 1), EAGAIN);
+        owed = sockets[fd].pop.qt;
+        assert(!mux_close(fd));
+        fake[owed].ready = 0;
+        assert(!mux_sync() && sockets[fd].used && sockets[fd].qd_freed && sockets[fd].pop.pending);
+        complete(owed, data ? 0 : EBADF);
+        if (data) fake[owed].qr.qr_value.sga = demi_sgaalloc(3);
+        assert(!mux_sync() && !sockets[fd].used && allocs == frees);
+    }
+    assert(!mux_close(child) && !mux_close(other) && !mux_sync());
 }
 static void quarantine(void)
 {
-    int fd = connected(); char byte;
-    ERROR(mux_read(fd, &byte, 1), EAGAIN);
-    assert(mux_write(fd, "x", 1) == 1);
-    demi_qtoken_t qt = sockets[fd].push.qt;
-    fake[qt].wait_error = EINVAL;
-    int before = frees;
-    assert(!mux_close(fd));
-    finish(&sockets[fd].pop, ECONNRESET);
-    assert(!mux_sync());
-    assert(sockets[fd].push.pending && sockets[fd].push.quarantined && sockets[fd].tx.sga_buf);
-    int waits = fake[qt].waits;
-    for (int i = 0; i < 3; ++i) assert(!mux_sync());
-    assert(fake[qt].waits == waits && frees == before && !close_calls[fd]);
-    int listening = listener(); ERROR(mux_accept(listening, NULL, NULL), EAGAIN);
-    demi_qtoken_t accept_qt = sockets[listening].accept.qt;
-    fake[accept_qt].wait_error = EIO;
-    assert(!mux_close(listening)); assert(!mux_sync());
-    int accept_waits = fake[accept_qt].waits;
-    assert(sockets[listening].accept.pending && sockets[listening].accept.quarantined);
-    assert(admitted == 3 && close_calls[listening] == 1);
     /* Submission failure is not an EBUSY completion: no retry/free/FIN proof. */
     int uncertain = connected(); push_submit_error = EBUSY;
     ERROR(mux_write(uncertain, "x", 1), EBUSY);
@@ -261,20 +307,21 @@ static void quarantine(void)
     push_submit_error = EBUSY;
     assert(!mux_sync()); push_submit_error = 0;
     assert(sockets[retry].tx_accepted && sockets[retry].tx_uncertain && !close_calls[retry]);
-    int submissions = pushes;
+    int submissions = pushes, before = frees;
     int independent = connected();
     assert(!mux_close(independent) && !mux_sync() && close_calls[independent] == 1);
-    assert(!sockets[independent].used && admitted == 5 && pushes == submissions);
-    fake[qt].wait_error = 0; finish(&sockets[fd].push, 0);
-    assert(!mux_sync() && fake[qt].waits == waits && !fake[qt].consumed);
+    assert(!sockets[independent].used && admitted == 2 && pushes == submissions);
+    int waiting = connected(); char byte;
+    ERROR(mux_read(waiting, &byte, 1), EAGAIN);
+    assert(mux_write(waiting, "x", 1) == 1);
+    ++submissions;
     forbid_native_cleanup = 1;
     assert(!mux_demikernel_worker_fini());
-    assert(!worker && admitted == 5 && fake[qt].waits == waits && !fake[qt].consumed);
-    assert(fake[accept_qt].waits == accept_waits && sockets[listening].accept.pending);
-    assert(sockets[uncertain].tx_uncertain && sockets[uncertain].tx.sga_buf && pushes == submissions);
-    assert(sockets[fd].used && !close_calls[fd] && sockets[fd].tx.sga_buf);
+    assert(!worker && admitted == 3 && sockets[waiting].pop.pending && sockets[waiting].push.pending);
+    assert(sockets[uncertain].tx_uncertain && sockets[uncertain].tx.sgaseg_md && pushes == submissions);
+    assert(!close_calls[waiting] && sockets[waiting].tx.sgaseg_md);
     assert(!stack_exec_demikernel_global_fini());
-    assert(atomic_load(&phase) == 3 && admitted == 5 && frees == before);
+    assert(atomic_load(&phase) == 3 && admitted == 3 && frees == before);
 }
 static void bind_progress_checks(void)
 {
@@ -284,7 +331,7 @@ static void bind_progress_checks(void)
     ERROR(mux_accept(fd, NULL, NULL), EAGAIN);
     int candidate = mux_socket(AF_INET, SOCK_STREAM, 0);
     ERROR(mux_bind(candidate, (void *)&addr, sizeof(addr)), EADDRINUSE);
-    assert(!mux_close(fd)); /* Releases the address; the listener keeps its qd. */
+    assert(!mux_close(fd)); /* Releases the address and frees the qd. */
     assert(!bound_port[fd] && sockets[fd].accept.pending && admitted == 3);
     int polls = polled, binds = bind_calls;
     ERROR(mux_bind(fd, (void *)&addr, sizeof(addr)), EBADF);
@@ -296,13 +343,14 @@ static void bind_progress_checks(void)
     native_poll_error = EIO;
     ERROR(mux_bind(candidate, (void *)&addr, sizeof(addr)), EIO);
     assert(polled == polls + 1 && bind_calls == binds);
+    /* The failed poll brought the results all the same. */
+    assert(!sockets[fd].used && close_calls[fd] == 1 && admitted == 1);
     native_poll_error = 0;
-    /* Cold bind passes through the native result; no listener reuse promise. */
+    /* Cold bind passes through the native result. */
     bound_port[fd] = addr.sin_port;
     ERROR(mux_bind(candidate, (void *)&addr, sizeof(addr)), EADDRINUSE);
     assert(polled == polls + 2 && bind_calls == binds + 1);
-    assert(sockets[fd].used && sockets[fd].accept.pending && close_calls[fd] == 1);
-    assert(!mux_close(candidate) && !mux_sync() && admitted == 2 && !sockets[candidate].used);
+    assert(!mux_close(candidate) && !mux_sync() && !admitted && !sockets[candidate].used);
 }
 static void finalization(void)
 {
@@ -311,7 +359,7 @@ static void finalization(void)
     ERROR(mux_read(fd, &byte, 1), EAGAIN);
     finish(&sockets[fd].pop, 0);
     fake[sockets[fd].pop.qt].qr.qr_value.sga = demi_sgaalloc(2);
-    assert(!mux_sync() && sockets[fd].rx.sga_buf);
+    assert(!mux_sync() && sockets[fd].rx.sga_numsegs);
     assert(mux_write(fd, "x", 1) == 1);
     int listening = listener();
     ERROR(mux_accept(listening, NULL, NULL), EAGAIN);
@@ -367,6 +415,7 @@ int main(int argc, char **argv)
     close_and_buffers();
     pending_connections();
     listener_children();
+    early_reuse();
     assert(allocs == frees);
     return 0;
 }

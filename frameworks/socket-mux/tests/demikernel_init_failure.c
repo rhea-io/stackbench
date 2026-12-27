@@ -7,10 +7,11 @@
 #include <string.h>
 
 static int calls;
-int demi_init(int argc, char *const argv[])
+int demi_init(const struct demi_args *args)
 {
     ++calls;
-    assert(argc == 1 && !strcmp(argv[0], "init-failure") && !argv[1]);
+    assert(args->argc == 1 && !strcmp(args->argv[0], "init-failure") && !args->argv[1]);
+    assert(!args->callback && !args->logCallback);
     return -ENOMEM;
 }
 int main(int argc, char **argv)

@@ -21,7 +21,7 @@ int main(int argc, char **argv)
     ERROR(mux_read(client, &byte, 1), EAGAIN);
     finish(&sockets[client].pop, 0);
     fake[sockets[client].pop.qt].qr.qr_value.sga = demi_sgaalloc(1);
-    *(char *)fake[sockets[client].pop.qt].qr.qr_value.sga.sga_buf = 'x';
+    *bytes_of(&fake[sockets[client].pop.qt].qr.qr_value.sga) = 'x';
     for (int fd = QBASE + 2; fd < QLIMIT; ++fd)
         assert(mux_socket(AF_INET, SOCK_STREAM, 0) == fd);
     assert(admitted == QLIMIT - QBASE);
@@ -50,23 +50,23 @@ int main(int argc, char **argv)
     assert(mux_read(client, &byte, 1) == 1 && byte == 'x');
     assert(!mux_epoll_wait(ep, events, 2, 0));
     assert(accepts == 0 && allocs == frees);
-    /* Native close frees connection and inactive qds, and their records are
-     * released; a listener keeps its qd and record. */
+    /* Native close frees every qd, and their records are released. */
     assert(!mux_close(client));
     assert(!mux_close(listener));
     for (int fd = QBASE + 2; fd < QLIMIT; ++fd) assert(!mux_close(fd));
-    assert(!mux_sync() && admitted == 1);
-    for (int fd = QBASE; fd < QLIMIT; ++fd) {
-        assert(close_calls[fd] == 1 && sockets[fd].used == (fd == listener));
-        assert(native_open[fd] == (fd == listener));
+    /* A batch a poll, none lost: every close and the client's pop. */
+    for (int polls = polled; admitted; ) {
+        assert(polled - polls <= (QLIMIT - QBASE) / BATCH);
+        assert(!mux_sync());
     }
-    assert(sockets[listener].closing);
-    /* After QLIMIT - QBASE distinct qds native hands out the oldest freed one. */
+    for (int fd = QBASE; fd < QLIMIT; ++fd)
+        assert(close_calls[fd] == 1 && !sockets[fd].used && !native_open[fd]);
+    /* Native hands out the qd freed last. */
     int allocated = next_fd;
     int fd = mux_socket(AF_INET, SOCK_STREAM, 0);
-    assert(fd == client && next_fd == allocated && admitted == 2);
+    assert(fd == QLIMIT - 1 && next_fd == allocated && admitted == 1);
     assert(!sockets[fd].closing && !sockets[fd].connected && !close_calls[fd]);
-    assert(!mux_close(fd) && !sockets[fd].used && admitted == 1);
+    assert(!mux_close(fd) && !mux_sync() && !sockets[fd].used && !admitted);
     assert(!mux_close(ep));
     return 0;
 }
