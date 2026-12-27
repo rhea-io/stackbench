@@ -17,7 +17,7 @@ let
     , tracepoint ? false
     , sanitizer ? ""
     , build_type ? defaultBuildType
-    , compiler ? (if backend == "seastar" then "clang" else "gcc")
+    , compiler ? "gcc"
     , local_dev ? false
     }:
       assert lib.assertMsg (builtins.elem backend backends) "Unsupported Knot backend";
