@@ -99,8 +99,9 @@ int demi_wait_next_n(demi_qresult_t *qr, int most, int *count, const struct time
     if (poll_resets) complete(sockets[poll_resets].pop.qt, ECONNRESET);
     poll_resets = 0;
     *count = 0;
+    /* As native places them: 448 bytes apart, not the 444 of types.h. */
     for (unsigned t = first_live_token; t <= next_token && *count < most; ++t)
-        if (fake[t].ready && !fake[t].consumed) { qr[(*count)++] = fake[t].qr; fake[t].consumed = 1; }
+        if (fake[t].ready && !fake[t].consumed) { *(demi_qresult_t *)((char *)qr + 448 * (*count)++) = fake[t].qr; fake[t].consumed = 1; }
     advance_live_tokens();
     return *count ? 0 : ETIMEDOUT;
 }

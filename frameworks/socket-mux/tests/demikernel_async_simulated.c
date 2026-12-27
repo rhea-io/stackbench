@@ -59,8 +59,9 @@ int demi_wait_next_n(demi_qresult_t *qr, int most, int *count, const struct time
     assert(is_owner && most > 0 && timeout && !timeout->tv_sec && !timeout->tv_nsec);
     ++polled;
     *count = 0;
+    /* As native places them: 448 bytes apart, not the 444 of types.h. */
     for (unsigned t = 1; t <= next_token && *count < most; ++t)
-        if (fake[t].ready && !fake[t].consumed) { qr[(*count)++] = fake[t].qr; fake[t].consumed = 1; }
+        if (fake[t].ready && !fake[t].consumed) { *(demi_qresult_t *)((char *)qr + 448 * (*count)++) = fake[t].qr; fake[t].consumed = 1; }
     return native_poll_error ? native_poll_error : *count ? 0 : ETIMEDOUT;
 }
 int demi_init(const struct demi_args *args) { (void)args; abort(); }
