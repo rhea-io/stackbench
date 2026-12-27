@@ -260,6 +260,11 @@ impl Sender {
         } else {
             for mut buf in bufs.into_iter() {
                 cb.sender.unsent_next_seq_no = cb.sender.unsent_next_seq_no + (buf.len() as u32).into();
+                #[cfg(feature = "fixed")]
+                if cb.sender.send_window.get() == 0 {
+                    cb.sender.unsent_queue.push(buf);
+                    continue;
+                }
                 if cb.sender.send_window.get() > 0 {
                     Self::send_segment(cb, layer3_endpoint, runtime.now(), &mut buf);
 
@@ -351,7 +356,7 @@ impl Sender {
     async fn send_buffer(
         cb: &mut ControlBlock,
         layer3_endpoint: &mut SharedLayer3Endpoint,
-        now: Instant,
+        #[cfg_attr(feature = "fixed", allow(unused_variables))] now: Instant,
         mut buffer: DemiBuffer,
     ) -> Result<(), Fail> {
         let mut send_unacked_watched = cb.sender.send_unacked.clone();
@@ -363,11 +368,26 @@ impl Sender {
 
         // Try in a loop until we send this segment.
         loop {
+            #[cfg(feature = "fixed")]
+            let now = crate::runtime::timer::global_get_time();
+            // While sent bytes are unacknowledged, their ACK brings the window, and a probe would overtake them.
+            #[cfg(feature = "fixed")]
+            if win_sz_watched.get() == 0 && send_unacked_watched.get() != cb.sender.send_next_seq_no.get() {
+                futures::select_biased! {
+                    _ = send_unacked_watched.wait_for_change(None).fuse() => (),
+                    _ = win_sz_watched.wait_for_change(None).fuse() => (),
+                }
+                continue;
+            }
             // If we don't have any window size at all, we need to transition to PERSIST mode and
             // repeatedly send window probes until window opens up.
             if win_sz_watched.get() == 0 {
                 // Send a window probe (this is a one-byte packet designed to elicit a window update from our peer).
                 Self::send_window_probe(cb, layer3_endpoint, now, buffer.split_front(1)?).await?;
+                #[cfg(feature = "fixed")]
+                if buffer.is_empty() {
+                    return Ok(());
+                }
             } else {
                 // TODO: Nagle's algorithm - We need to coalese small buffers together to send MSS sized packets.
                 // TODO: Silly window syndrome - See RFC 1122's discussion of the SWS avoidance algorithm.
@@ -397,6 +417,8 @@ impl Sender {
         now: Instant,
         probe: DemiBuffer,
     ) -> Result<(), Fail> {
+        #[cfg(feature = "fixed")]
+        let seq = cb.sender.send_next_seq_no.get();
         // Update SND.NXT.
         cb.sender.send_next_seq_no.modify(|s| s + SeqNumber::from(1));
 
@@ -411,11 +433,47 @@ impl Sender {
         // TODO: Use the correct PERSIST mode timer here.
         let mut timeout = Duration::from_secs(1);
         let mut win_sz_watched = cb.sender.send_window.clone();
+        #[cfg(feature = "fixed")]
+        let mut send_unacked_watched = cb.sender.send_unacked.clone();
         loop {
             // Create packet.
+            #[cfg(feature = "fixed")]
+            let header = Self::tcp_header(cb, Some(seq));
+            #[cfg(not(feature = "fixed"))]
             let header = Self::tcp_header(cb, None);
             Self::emit(cb, layer3_endpoint, header, Some(probe.clone()));
 
+            // Wait until the window opens or the byte is acknowledged.
+            #[cfg(feature = "fixed")]
+            {
+                let answer = async {
+                    while win_sz_watched.get() == 0 && send_unacked_watched.get() <= seq {
+                        futures::select_biased! {
+                            _ = win_sz_watched.wait_for_change(None).fuse() => (),
+                            _ = send_unacked_watched.wait_for_change(None).fuse() => (),
+                        }
+                    }
+                };
+                if crate::runtime::conditional_yield_with_timeout(answer, timeout)
+                    .await
+                    .is_err()
+                {
+                    timeout *= 2;
+                    // Its ACK doesn't tell which sending it is for, so it is no time measurement (RFC 6298, section 3).
+                    if let Some(segment) = cb.sender.unacked_queue.front_mut() {
+                        segment.initial_tx.take();
+                    }
+                    continue;
+                }
+                // If the window opened without acknowledging the byte, it is still the first missing one.
+                if cb.sender.send_unacked.get() == seq {
+                    Self::retransmit(cb, layer3_endpoint);
+                    let deadline = crate::runtime::timer::global_get_time() + cb.sender.rto_calculator.rto();
+                    cb.sender.retransmit_deadline_time_secs.set(Some(deadline));
+                }
+                return Ok(());
+            }
+            #[cfg(not(feature = "fixed"))]
             match win_sz_watched.wait_for_change(Some(timeout)).await {
                 Ok(_) => return Ok(()),
                 Err(Fail { errno, cause: _ }) if errno == libc::ETIMEDOUT => timeout *= 2,
