@@ -299,24 +299,6 @@ static size_t tx_room(const struct slot *s)
     size_t held = b->used + b->native;
     return held < b->limit ? b->limit - held : 0;
 }
-/* Whether n more bytes, behind all iip was given, fit within the peer's
- * window. With nothing in iip one PB always goes so iip's timer probes a
- * closed window with it. */
-static bool tx_in_window(const struct slot *s, size_t n)
-{
-    const struct ii_tcp_conn *conn = s->conn;
-    return !s->tx_pending ||
-        (uint64_t)(uint32_t)(conn->seq - conn->acked_seq) + n <= conn->flow_win;
-}
-/* Whether iip would send n more bytes of the connection at once: both peer
- * flow window and congestion window. What waits for either stays in the send
- * buffer, tried again at every sync. */
-static bool tx_sendable(const struct slot *s, size_t n)
-{
-    const struct ii_tcp_conn *conn = s->conn;
-    uint64_t end = (uint64_t)(uint32_t)(conn->seq - conn->acked_seq) + n;
-    return !s->tx_pending || (end <= conn->flow_win && end <= (uint64_t)conn->cc.win * conn->mss);
-}
 static void iov_read(const struct iovec **iov, size_t *offset, char *to, size_t n)
 {
     while (n) {
@@ -433,8 +415,7 @@ static bool tx_drain(struct slot *s)
     }
     use_io(s);
     for (size_t n; (n = b->used < chunk ? b->used : chunk);) {
-        if (!s->tx_pending && s->conn->flow_win && n > s->conn->flow_win) n = s->conn->flow_win;
-        if (!tx_sendable(s, n) || !capacity(s) || !(m = dpdk_iip_ops_pkt_alloc(current->engine.opaque))) break;
+        if (!capacity(s) || !(m = dpdk_iip_ops_pkt_alloc(current->engine.opaque))) break;
         tx_peek(b, rte_pktmbuf_mtod(m, char *), n);
         if (!tx_send(s, m, n)) break;
         tx_consume(b, n);
@@ -759,8 +740,7 @@ int mux_sync(void)
                 unblock(s);
                 close_native(s);
                 ready(s);
-            } else if (terminal ? capacity(s) : s->has_tx_buffer ||
-                (capacity(s) && tx_in_window(s, chunk))) {
+            } else if ((!terminal && s->has_tx_buffer) || capacity(s)) {
                 unblock(s);
                 if (terminal) close_native(s);
                 ready(s);
@@ -1297,7 +1277,7 @@ static ssize_t send_iov(int fd, const struct iovec *iov, size_t len, int flags)
             ready(s);
             return fail(EIO);
         }
-        if (capacity(s) && tx_in_window(s, chunk)) break;
+        if (capacity(s)) break;
         block_tx(s);
         ready(s);
         mux_sync();
@@ -1305,7 +1285,7 @@ static ssize_t send_iov(int fd, const struct iovec *iov, size_t len, int flags)
     }
     use_io(s);
     size_t done = 0, offset = 0; /* offset into *iov */
-    while (done < len && capacity(s) && tx_in_window(s, chunk)) {
+    while (done < len && capacity(s)) {
         size_t n = len - done < chunk ? len - done : chunk;
         struct rte_mbuf *m = dpdk_iip_ops_pkt_alloc(current->engine.opaque);
         if (!m) { block_tx(s); break; }
@@ -1323,9 +1303,9 @@ static ssize_t send_iov(int fd, const struct iovec *iov, size_t len, int flags)
         s->tx_pending++;
         done += n;
     }
-    /* Keep the socket on the blocked list whenever ring, pool or window stops
+    /* Keep the socket on the blocked list whenever ring or pool stops
      * further writes: sent_ring.tail updates only after ACKED callbacks run. */
-    if (!(capacity(s) && tx_in_window(s, chunk))) block_tx(s);
+    if (!capacity(s)) block_tx(s);
     ready(s);
     if (!done) return fail(EAGAIN);
 #ifdef MUX_LATENCY_TRACE
@@ -1367,8 +1347,7 @@ send_buffered(struct slot *s, const struct iovec *iov, size_t len, int flags)
         use_io(s);
         struct rte_mbuf *m;
         for (size_t n; (n = len - done < chunk ? len - done : chunk);) {
-            if (!s->tx_pending && s->conn->flow_win && n > s->conn->flow_win) n = s->conn->flow_win;
-            if (!tx_sendable(s, n) || !capacity(s) || !(m = dpdk_iip_ops_pkt_alloc(current->engine.opaque))) break;
+            if (!capacity(s) || !(m = dpdk_iip_ops_pkt_alloc(current->engine.opaque))) break;
             const struct iovec *cur_iov = iov;
             size_t cur_offset = offset;
             iov_read(&cur_iov, &cur_offset, rte_pktmbuf_mtod(m, char *), n);

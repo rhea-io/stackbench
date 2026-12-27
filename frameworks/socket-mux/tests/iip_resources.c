@@ -1172,7 +1172,7 @@ static void send_budget(void)
     assert(s->kind == FREE && !s->conn && current->blocked_head == -1);
     while (n_held) assert(ii_free_pb(&w->pbs, held[--n_held]) == IIP_ERR_OK);
     assert(!w->pbs.used_cnt && !w->tcp_conns.used_cnt && rte_mempool_full(pktmbuf_pool[0]));
-    /* Zero peer window: first pending write allowed, second returns EAGAIN. */
+    /* A closed peer window: writes go to iip as long as its ring has room. */
     conn = alloc_test_conn(w, II_TCP_STATE_ESTABLISHED, 12349);
     conn->peer_win = 0;
     conn->flow_win = 0;
@@ -1183,12 +1183,10 @@ static void send_budget(void)
     conn->opaque = s;
     s->io = &io;
     assert(!mux_fcntl(fd, F_SETFL, O_NONBLOCK));
-    assert(mux_send(fd, "p", 1, MSG_DONTWAIT) == 1 && s->tx_pending == 1);
-    assert(mux_send(fd, "q", 1, MSG_DONTWAIT) == -1 && errno == EAGAIN && s->blocked);
-    conn->peer_win = 1000;
-    conn->flow_win = 1000 << conn->ws;
-    assert(!mux_sync() && !s->blocked && (readiness(s) & EPOLLOUT));
-    assert(mux_send(fd, "q", 1, MSG_DONTWAIT) == 1 && s->tx_pending == 2);
+    for (unsigned i = 1; i <= TX_RING_MAX; ++i)
+        assert(mux_send(fd, "p", 1, MSG_DONTWAIT) == 1 && s->tx_pending == i);
+    assert(mux_send(fd, "q", 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    assert(s->blocked && !(readiness(s) & EPOLLOUT));
     struct linger linger = {1, 0};
     assert(!mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)) && !mux_close(fd));
     assert(!mux_sync());

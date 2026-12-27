@@ -323,8 +323,9 @@ static void all_full(unsigned count, size_t bytes)
         fill(n, 24 + 65536);
         for (int i = 0; i < 60; ++i) { assert(!mux_sync()); fill(n, 24 + 65536); }
         /* No segment fits the peer's window, told in KiB, and the buffer is
-         * full to the byte. */
-        assert(p->unread > p->room - SEGMENT - (1 << WINDOW_SCALE) && p->written == p->taken + bytes);
+         * full to the byte; a PB that the peer has a part of still counts whole. */
+        size_t held = p->written - p->taken;
+        assert(p->unread > p->room - SEGMENT - (1 << WINDOW_SCALE) && held <= bytes && bytes - held < SEGMENT);
         assert(!writable(n) && !tx_room(p->slot) && mux_send(p->fd, "x", 1, 0) == -1 && errno == EAGAIN);
     }
     unsigned held = 0;
@@ -340,10 +341,11 @@ static void all_full(unsigned count, size_t bytes)
     uint64_t taken = p->taken;
     for (int i = 0; i < 4 && p->taken == taken; ++i) assert(!mux_sync());
     assert(!mux_sync() && !mux_sync());
-    size_t freed = p->taken - taken;
-    assert(freed > 100 && freed <= 2 << WINDOW_SCALE && writable(0) && tx_room(p->slot) == freed);
+    /* iip fills the window to the byte, and room comes back by whole PBs. */
+    size_t left = bytes - (p->written - p->taken), room = tx_room(p->slot);
+    assert(p->taken - taken <= 2 << WINDOW_SCALE && writable(0) && room > 100 && room <= left && left - room < SEGMENT);
     assert(put(0, 100) == 100 && writable(0));
-    assert(put(0, 4000) == (ssize_t)freed - 100 && !writable(0));
+    assert(put(0, 4000) == (ssize_t)room - 100 && !writable(0));
     assert(put(0, 1) == -1 && errno == EAGAIN);
     /* None of the full ones keeps another connection from its ring. */
     unsigned other = count;
