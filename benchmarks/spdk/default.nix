@@ -80,7 +80,7 @@ let
           ++ pkgs.lib.optional (sanitizer == "thread") "--enable-tsan"
           ++ pkgs.lib.optional greenExecution "--enable-worker-execution"
           ++ pkgs.lib.optional nativeExecution "--enable-native-execution"
-          ++ pkgs.lib.optional dpdkFromStack "--enable-dpdk-26-03";
+          ++ pkgs.lib.optional (dpdk.stackbenchDpdk.version == "26.03") "--enable-dpdk-26-03";
       };
     in
     stdenv.mkDerivation (finalAttrs: {
