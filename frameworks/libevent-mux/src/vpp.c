@@ -214,7 +214,25 @@ ssize_t lem_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *
     if (addr && !addrlen) return fail(EFAULT);
     unsigned char ip[16];
     vppcom_endpt_t ep = {.ip = ip};
-    int rc = lem_vpp_result(vppcom_session_recvfrom(fd, buf, len, flags, addr ? &ep : NULL));
+    /* VPP v26.10's vppcom_session_recvfrom rejects MSG_DONTWAIT with
+     * EAFNOSUPPORT and ignores it with MSG_PEEK. Emulate per-call MSG_DONTWAIT
+     * via the session's nonblocking flag. */
+    int mode = O_NONBLOCK;
+    if (flags & MSG_DONTWAIT) {
+        mode = integer(fd, VPPCOM_ATTR_GET_FLAGS);
+        if (mode < 0) return -1;
+        if (!(mode & O_NONBLOCK)) {
+            int nonblock = mode | O_NONBLOCK;
+            uint32_t size = sizeof(nonblock);
+            if (attr(fd, VPPCOM_ATTR_SET_FLAGS, &nonblock, &size) < 0) return -1;
+        }
+    }
+    int rv = vppcom_session_recvfrom(fd, buf, len, flags & ~MSG_DONTWAIT, addr ? &ep : NULL);
+    if ((flags & MSG_DONTWAIT) && !(mode & O_NONBLOCK)) {
+        uint32_t size = sizeof(mode);
+        vppcom_session_attr(fd, VPPCOM_ATTR_SET_FLAGS, &mode, &size);
+    }
+    int rc = lem_vpp_result(rv);
     if (rc > 0 && addr) address(&ep, addr, addrlen);
     return rc;
 }
