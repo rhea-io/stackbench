@@ -155,15 +155,15 @@ CFLAGS+= -Wno-error=cast-qual
 ifeq (${COMPILER_TYPE},clang)
 # nixpkgs' wrapper adds -nostdlibinc, which -nostdinc leaves without use
 CFLAGS+= -Wno-error=unused-command-line-argument
-# ff_glue.c, ff_ng_base.c
+# ff_glue.c, ff_ng_base.c: four functions without parameters are defined with () instead of (void)
 CFLAGS+= -Wno-error=strict-prototypes
-# ff_glue.c
+# ff_glue.c: tvtohz() and pgsigio() are defined in the K&R style, which C has up to C17
 CFLAGS+= -Wno-error=deprecated-non-prototype
-# ff_stub_14_extra.c
+# ff_stub_14_extra.c: repeats the typedef ksiginfo_t of sys/signalvar.h; the same type, allowed since C11
 CFLAGS+= -Wno-error=typedef-redefinition
-# include/vm/uma_int.h
+# include/vm/uma_int.h: declares vm_ndomains again with a section; both only declare, ff_glue.c defines it there
 CFLAGS+= -Wno-error=section
-# ff_dpdk_if.c
+# ff_dpdk_if.c: ret is unset only without either packet dispatcher, and the enclosing if demands one
 HOST_CFLAGS+= -Wno-error=sometimes-uninitialized
 endif
 

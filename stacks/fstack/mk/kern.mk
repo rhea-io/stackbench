@@ -29,6 +29,9 @@ NO_WSOMETIMES_UNINITIALIZED=	-Wno-error-sometimes-uninitialized
 # Several other warnings which might be useful in some cases, but not severe
 # enough to error out the whole kernel build.  Display them anyway, so there is
 # some incentive to fix them eventually.
+# The last two are off for GCC, too (below). A variable that is set and never read changes nothing. The packed
+# members whose addresses are taken are fields of packet headers; their types ask for 4-byte alignment at
+# most, and x86 loads those from any address.
 CWARNEXTRA?=	-Wno-error-tautological-compare -Wno-error-empty-body \
 		-Wno-error-parentheses-equality -Wno-incompatible-library-redeclaration \
 		-Wno-builtin-requires-header -Wno-error-shift-negative-value -Wno-unknown-warning-option \
