@@ -143,7 +143,7 @@ def launch(cell, text, root=Path("/")):
     given["stack"] = settings(given["stack"], stack.settings, "stack")
     # The other stacks take the small applications' buffer size with their ports.
     buffers = app.buffers
-    if buffers == 64 << 10 and name not in ("linux", "gvisor", "ntcp", "tas", "mtcp", "fstack"):
+    if buffers == 64 << 10 and name not in ("linux", "gvisor", "ntcp", "tas", "mtcp", "fstack", "vpp"):
         buffers = None
     given["buffers"], given["data"] = buffers, cell.get("data")
     roles = split(name, given["cpus"], given["app"]["threads"], stack.housekeeping)

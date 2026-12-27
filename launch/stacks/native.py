@@ -55,8 +55,8 @@ TAS_INFO = "/dev/shm/tas_info"
 DAEMON_READY_SECONDS = 60
 # How `show tcp config` prints VPP's timers (format_tcp_cfg, stacks/vpp/src/vnet/tcp/tcp_cli.c).
 VPP_TCP_SHOWN = {"closewait-time": "close_wait time", "finwait2-time": "fin_wait2 time"}
-# Half-close timers of VPP's native TCP (stacks/vpp/src/vnet/tcp), which in
-# stock VPP end a half-closed connection whatever data still flows on it:
+# Half-close timers of VPP's native TCP (stacks/vpp/src/vnet/tcp), which end
+# a half-closed connection whatever data still flows on it:
 # 'closewait-time' runs from the peer's FIN (tcp_rcv_fin, tcp_input.c) and
 # closes a connection in CLOSE_WAIT whose application did not close it
 # (tcp_timer_waitclose_handler, tcp.c); 'finwait2-time' runs once the
@@ -303,9 +303,9 @@ BUFFERED_PER_CONNECTION = 2
 TAS_SHARED_GIB, TAS_QUEUES_GIB = 4, 1
 # A connection's receive and send buffer: its window has no scale (tas/fast/fast_flows.c flow_tx_ack()).
 TAS_BUFFER = 64 << 10
-# VPP's rings for a server of a named buffer size, in frames each way, and its buffers, one of 2 KiB a descriptor, of
-# which a frame takes as many as its MTU needs (vpp_rings()). VPP's own 1,024 descriptors (512 without an L3 cache to
-# read, plugins/dpdk/device/init.c dpdk_lib_init()) hold 1,024 frames each way at MTU 1500, 128 and 204 at 9000.
+# VPP's rings, in frames each way, and its buffers, one of 2 KiB a descriptor, of which a frame takes as many as its
+# MTU needs (vpp_rings()). VPP's own 1,024 descriptors (512 without an L3 cache to read, plugins/dpdk/device/init.c
+# dpdk_lib_init()) hold 1,024 frames each way at MTU 1500, 128 and 204 at 9000.
 VPP_RING_FRAMES, VPP_BUFFER = 1024, 2048
 # VPP's own number of them (buffers-per-numa), the least it gets here: at MTU 1500 twice the rings of four workers.
 VPP_BUFFERS = 16384
@@ -1061,29 +1061,38 @@ net.inet.tcp.hpts.maxsleep=51200
         native.daemon = daemon([f"{runtime}/bin/iokerneld", "ias", "noht", cpu_ranges([*server.daemon, *target]), *named,
                                 "nicpci", server.pci])
     elif stack == "vpp":
+        unknown_sections = sorted(set(settings) - {"tcp"})
+        require(not unknown_sections, f"VPP settings sections are tcp, not {', '.join(unknown_sections)}")
         timers = settings.get("tcp")
         require(not timers or set(timers) <= set(VPP_TCP_SHOWN), f"VPP TCP timers are {', '.join(VPP_TCP_SHOWN)}")
+        require(all(type(seconds) is int and seconds >= 1 for seconds in (timers or {}).values()),
+                f"VPP TCP timers must be whole seconds >= 1, not {timers!r}")
         # VPP names its MTU twice: TCP's own (tcp_configuration_init()) is MTU, an Ethernet port's 9000.
         options = [] if server.mtu == MTU else [f"mtu {server.mtu}"]
         options += [f"{name} {seconds}" for name, seconds in (timers or {}).items()]
-        tcp = "" if server.guest else f"ethernet {{ default-mtu {server.mtu} }}\n"
-        tcp += "tcp { " + " ".join(options) + " }\n" if options else ""
-        rings, fifos = "", ""
-        if server.buffers is not None:
-            rings = " num-rx-desc {} num-tx-desc {}".format(*vpp_rings(server.mtu))
-            # as many again as the rings take, for the frames between them and the threads' caches
-            tcp += f"buffers {{ buffers-per-numa {max(VPP_BUFFERS, workers * 2 * sum(vpp_rings(server.mtu)))} }}\n"
+        rings = vpp_rings(server.mtu)
+        ring_options = " num-rx-desc {} num-tx-desc {}".format(*rings)
+        # as many again as the rings take, for the frames between them and the threads' caches
+        needed_buffers = workers * 2 * sum(rings)
+        tail = f"buffers {{ buffers-per-numa {needed_buffers} }}\n" if needed_buffers > VPP_BUFFERS else ""
+        tail += f"ethernet {{ default-mtu {server.mtu} }}\n"
+        tail += "tcp { " + " ".join(options) + " }\n" if options else ""
+        # VCL's own fifos are 1 MiB each way (stacks/vpp/src/vcl/vcl_cfg.c)
+        buffers, fifos = server.buffers, ""
+        if buffers is not None:
+            require(type(buffers) is int and 4096 <= buffers <= 0xffffffff,
+                    f"VPP FIFO size {buffers!r} is not 4096 to {0xffffffff}")
             # TCP advertises the receive fifo's free part, its scale chosen for max-rx-fifo, 32 MiB unless "tcp" names
             # another: up to 64 MiB (tcp_output.c tcp_window_compute_scale(), tcp_update_rcv_wnd()).
-            segment = VPP_SEGMENT + BUFFERED_PER_CONNECTION * server.connections * 2 * server.buffers
-            fifos = (f"  rx-fifo-size {server.buffers}\n  tx-fifo-size {server.buffers}\n"
+            segment = VPP_SEGMENT + BUFFERED_PER_CONNECTION * server.connections * 2 * buffers
+            fifos = (f"  rx-fifo-size {buffers}\n  tx-fifo-size {buffers}\n"
                      f"  segment-size {segment}\n")
         startup = write("startup.conf", f'''unix {{ nodaemon runtime-dir /run/vpp log {out}/vpp.log cli-listen {out}/cli.sock }}
 cpu {{ main-core {server.daemon[0]} corelist-workers {cpu_list(server.daemon[1:])} }}
-plugins {{ path {runtime}/lib/vpp_plugins plugin default {{ disable }} plugin dpdk_plugin.so {{ enable }} }}
-dpdk {{ dev {server.pci} {{ name native0 num-rx-queues {workers} num-tx-queues {workers}{rings} }} }}
-session {{ enable use-app-socket-api }}
-''' + tcp)
+plugins {{ path {runtime}/lib/vpp_plugins plugin dpdk_plugin.so {{ enable }} }}
+dpdk {{ dev {server.pci} {{ name native0 num-rx-queues {workers} num-tx-queues {workers}{ring_options} }} }}
+session {{ enable }}
+''' + tail)
         native.env["VCL_CONFIG"] = write("vcl.conf", "vcl {\n  app-socket-api " + VPP_APP_SOCKET + "\n" + fifos + "}\n")
         native.daemon = daemon([f"{runtime}/bin/vpp", "-c", startup])
     elif stack == "rdma":

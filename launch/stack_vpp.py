@@ -40,7 +40,7 @@ class Vpp(Stack):
     # Its buffers and EAL's pools alone are of hugepages, fewer than the live tests' at any size of its rings
     # (native.vpp_rings(): 40 pages a worker at MTU 9000); the connections' fifos are of the kernel's own pages.
     def host(self, given, configured):
-        # VPP configures the port with the MTU less 4 (dpdk/device/common.c: one VLAN tag in its frame overhead)
+        # VPP configures the port MTU through DPDK (dpdk/device/common.c), which mlx5 leaves on the kernel interface
         files = port_mtu(given)
         return dpdk_host(given, LEFTOVERS) | (dict(files=files) if files else {}) \
             | dict(retransmits=shell(RETRANSMITS, *vpp_cli(configured.daemon), "show", "tcp", "stats"),
