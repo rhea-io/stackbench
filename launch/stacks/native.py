@@ -365,7 +365,7 @@ IX_SOURCE_FILES = ("dp/core/cfg.c", "dp/core/dpdk.c", "dp/core/init.c", "dp/lwip
                    "inc/ix/ethqueue.h", "inc/lwip/lwip/opt.h", "inc/lwip/lwip/tcp.h", "inc/lwip/lwip/tcp_impl.h",
                    "inc/lwip/lwipopts.h",
                    "sockets/events.c", "sockets/internal.h", "sockets/kern.c", "sockets/sock.c")
-IX_SOURCE = "6d31909759d0e450984541093a307d44cc16993de45758884039b13e0f914115"
+IX_SOURCE = "37dcd6b69af884acccaa529c19f689877d0dc57f20c2025aa8ded50ecc5de284"
 # ix.cfg's values as configure() writes them: strings quoted, lists of integers bracketed, integers.
 IX_CFG_LINE = re.compile(r'^([a-z_]+)=("[^"]*"|\[[0-9, ]*\]|-?[0-9]+)$')
 
@@ -438,7 +438,7 @@ def ix_tcp():
         tso=False,
         # inc/lwip/lwip/opt.h:1133 LWIP_TCP_TIMESTAMPS 0
         timestamps=False,
-        # dp/net/tcp_api.c:538,665: Nagle off on every PCB; sockets/sock.c:545 TCP_NODELAY reads 1, sock.c:565 setting it
+        # dp/net/tcp_api.c:542,669: Nagle off on every PCB; sockets/sock.c:545 TCP_NODELAY reads 1, sock.c:565 setting it
         # does nothing
         nagle=False,
         tcp_nodelay_settable=False,
