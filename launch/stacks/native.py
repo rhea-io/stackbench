@@ -909,8 +909,8 @@ stat_print = {MTCP_PORT}
                        "--", "-a", f"0,{server.address}", "-e", "0"]
         # MTU is iip's own (RTE_ETHER_MTU); -m sets port MTU and TSO size, not the TCP path MTU (1360).
         native.args += ([] if server.mtu == MTU else ["-m", str(server.mtu)])
-        # The receive window, up to 1 MiB: 64 KiB for the four small applications. Sending keeps its 7 slots, and more
-        # than 1 MiB (SPDK's 32 MiB) leaves the window at iip's 1 MiB (frameworks/socket-mux/src/iip.c mux_init()).
+        # The receive window: 64 KiB for the four small applications. Sending keeps its 7 slots, and more than 1 MiB
+        # (SPDK's 32 MiB) takes effect in iip-fixed alone (frameworks/socket-mux/src/iip.c mux_init()).
         native.env.update({} if server.buffers is None else dict(IIP_SOCKET_BUFFERS=str(server.buffers)))
     elif stack == "seastar":
         require(server.guest or server.memory, f"seastar needs its server's memory: {SEASTAR_MEMORY} is the guest's")
