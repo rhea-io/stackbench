@@ -43,7 +43,7 @@
       inherit (nixpkgs) lib;
       apps = [ "masstree" "memcached" "h2o" "knot" "spdk" ];
       files = lib.genAttrs ([ "common" ] ++ apps)
-        (name: builtins.fromTOML (builtins.readFile (./tests/workloads + "/${name}.toml")));
+        (name: builtins.fromTOML (builtins.readFile (./workloads + "/${name}.toml")));
       workload = common: app:
         let
           values = builtins.mapAttrs (_: builtins.mapAttrs (_: entry: entry.value)) (lib.recursiveUpdate common app);

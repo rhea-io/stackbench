@@ -9,8 +9,8 @@
 let
   inherit (pkgs) lib;
 
-  common = builtins.fromTOML (builtins.readFile ../workloads/common.toml);
-  example = builtins.readFile ../workloads/memcached.toml;
+  common = builtins.fromTOML (builtins.readFile ../../workloads/common.toml);
+  example = builtins.readFile ../../workloads/memcached.toml;
   app = builtins.fromTOML example;
   original = workload common app;
   changed = edit: (workload common (lib.recursiveUpdate app edit)).hash;
