@@ -77,7 +77,7 @@ and so are our own new files, which are MIT.
 | | `sockets/` (ours, modelled on TAS; seven files from IX) | MIT, with TAS's notice in `sockets/LICENSE` |
 | `stacks/mtcp` | `mtcp/tcp_rb_frag_queue.c`, `mtcp/tcp_sb_queue.c`, `mtcp/tcp_stream_queue.c` | BSD-3-Clause AND MIT-Click |
 | | `mtcp/libccp/` | ISC, text in `mtcp/libccp/LICENSE.md` |
-| `stacks/mtcp`, `stacks/tas` | `deps/cmake/` (our CMake utilities) | MIT |
+| `stacks/mtcp` | `deps/cmake/` (our CMake utilities) | MIT |
 | | `deps/cmake/test/test-dpdk/main.c` (DPDK's `helloworld`), `deps/cmake/dpdk/patches/` (patch to DPDK) | BSD-3-Clause |
 | `stacks/seastar` | `include/seastar/http/mime_types.hh`, `src/http/mime_types.cc` | BSL-1.0, text in `LICENSES/BSL-1.0.txt` |
 | | `include/seastar/http/retry_strategy.hh`, `src/http/retry_strategy.cc` | LicenseRef-ScyllaDB-Source-Available-1.0, text in `LICENSES/ScyllaDB-Source-Available-1.0.md`; see the exception above |
