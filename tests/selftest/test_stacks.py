@@ -2136,8 +2136,8 @@ class RenderTest(unittest.TestCase):
 
     def test_tables_hold_the_connections(self):
         # never below the stack's own size, never below the connections
-        for connections, ix, ntcp, mtcp in ((0, 1024, 1024, 256), (100, 1024, 1024, 256), (256, 1024, 1024, 512),
-                                            (3000, 3000, 3000, 6000)):
+        for connections, ix, ntcp, mtcp in ((0, 1024, 1024, 10000), (256, 1024, 1024, 10000),
+                                            (3000, 3000, 3000, 10000), (6000, 6000, 6000, 12000)):
             with self.subTest(connections=connections):
                 self.assertIn(f"\nmaximum_flow={ix}\n", self.render("ix", connections=connections)[1]["ix.cfg"])
                 config = json.loads(self.render("ntcp", connections=connections)[1]["ntcp.json"])

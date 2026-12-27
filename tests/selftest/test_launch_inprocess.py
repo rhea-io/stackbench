@@ -359,14 +359,14 @@ num_cores = 1
 core_mask = 0002
 num_mem_ch = 4
 port = mtcp0
-max_concurrency = 512
-max_num_buffers = 512
-rcvbuf = 1048576
-sndbuf = 1048576
+max_concurrency = 10000
+max_num_buffers = 10000
+rcvbuf = 65536
+sndbuf = 65536
 mtu = 1500
 rx_descriptor = 1024
 tx_descriptor = 1024
-tcp_timeout = -1
+tcp_timeout = 30
 tcp_timewait = 0
 stat_print = mtcp0
 eal_allow = {PCI}
@@ -379,14 +379,14 @@ eal_allow = {PCI}
         self.assertEqual(config.read_text(), self.CONFIG)
         self.assertEqual(list(self.dir.iterdir()), [config])
         self.launch("mtcp", mtu=9000, connections=16, cpus=[4, 6], app=dict(threads=2))
-        self.assertEqual(config.read_text(), self.CONFIG.replace("mtu = 1500", "mtu = 9000").replace("512", "256")
+        self.assertEqual(config.read_text(), self.CONFIG.replace("mtu = 1500", "mtu = 9000")
                          .replace("num_cores = 1\ncore_mask = 0002", "num_cores = 2\ncore_mask = 0050"))
 
     def test_spdks_buffers(self):
         # 64 buffers each way: 16 connections, as many admin queue pairs and as many of both closing
         config = self.dir / "mtcp.conf"
-        wanted = (self.CONFIG.replace("max_concurrency = 512", "max_concurrency = 256")
-                  .replace("max_num_buffers = 512", "max_num_buffers = 64").replace("buf = 1048576", "buf = 33554432"))
+        wanted = (self.CONFIG.replace("max_num_buffers = 10000", "max_num_buffers = 64")
+                  .replace("buf = 65536", "buf = 33554432"))
         for mtu in (1500, 9000):
             self.spdk("mtcp", mtu=mtu)
             self.assertEqual(config.read_text(), wanted.replace("mtu = 1500", f"mtu = {mtu}"))
@@ -402,8 +402,8 @@ eal_allow = {PCI}
             self.spdk("mtcp", connections=100)
 
     def test_refusals(self):
-        # its buffers' pages: 2 x 2 x 1200 + 10 + 512
-        self.refused("mtcp needs 5322 free hugepages of 2048 kB; the host has 4700 ", "mtcp", connections=1200)
+        # its buffers' pages: 31 of 2 x 40,000 in each, 2 x 2,581 + 10 + 512
+        self.refused("mtcp needs 5684 free hugepages of 2048 kB; the host has 4700 ", "mtcp", connections=40000)
         self.refusals("mtcp", large=2)
 
 
