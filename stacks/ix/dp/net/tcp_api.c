@@ -120,11 +120,12 @@ static DEFINE_PERCPU(int, open_connections);
 static DEFINE_PERCPU(struct timer, print_conn_timer);
 #endif
 
-static DEFINE_PERCPU(struct tcp_pcb_listen, listen_ports[CFG_MAX_PORTS]);
-
 struct tcpapi_pcb {
 	unsigned long alive;
-	struct tcp_pcb *pcb;
+	union {
+		struct tcp_pcb *pcb;
+		struct tcp_pcb_listen *lpcb;
+	};
 	unsigned long cookie;
 	struct ip_tuple *id;
 	hid_t handle;
@@ -339,8 +340,12 @@ long bsys_tcp_close(hid_t handle)
 		return -RET_BADH;
 	}
 
-	if (api->pcb)
-		tcp_close_with_reset(cur_fg, api->pcb);
+	if (api->pcb) {
+		if (api->pcb->state == LISTEN)
+			tcp_close(cur_fg, api->pcb);
+		else
+			tcp_close_with_reset(cur_fg, api->pcb);
+	}
 
 	recvd = api->recvd;
 	while (recvd) {
@@ -359,6 +364,49 @@ long bsys_tcp_close(hid_t handle)
 	return RET_OK;
 }
 
+long bsys_tcp_listen(struct ip_tuple __user *ip, unsigned long cookie, int local)
+{
+	struct tcpapi_pcb *api;
+	struct tcp_pcb_listen *lpcb;
+	int ret;
+
+	(void) local;
+	log_debug("tcp_api: add a listener on port %d\n", ip->src_port);
+
+	lpcb = memp_malloc(MEMP_TCP_PCB_LISTEN);
+	if (unlikely(!lpcb))
+		return -RET_FAULT;
+
+	if (unlikely(rte_mempool_get(pcb_mempool, (void **) &api))) {
+		memp_free(MEMP_TCP_PCB_LISTEN, lpcb);
+		return -RET_FAULT;
+	}
+	api->allocated = 1;
+
+	percpu_get(syscall_cookie) = cookie;
+
+	ret = tcp_listen_with_backlog(lpcb, TCP_DEFAULT_LISTEN_BACKLOG,
+				      (ip_addr_t *) &ip->src_ip, ip->src_port);
+	if (ret < 0) {
+		memp_free(MEMP_TCP_PCB_LISTEN, lpcb);
+		api->allocated = 0;
+		rte_mempool_put(pcb_mempool, api);
+		return -RET_FAULT;
+	}
+
+	api->lpcb = lpcb;
+	api->alive = true;
+	api->cookie = cookie;
+	api->recvd = NULL;
+	api->recvd_tail = NULL;
+	api->accepted = true;
+	api->id = NULL;
+	api->handle = tcpapi_to_handle(outbound_fg(), api);
+	lpcb->callback_arg = api;
+
+	return api->handle;
+}
+
 #if CONFIG_PRINT_CONNECTION_COUNT
 static void __print_conn(struct timer *t, struct eth_fg *cur_fg)
 {
@@ -367,13 +415,13 @@ static void __print_conn(struct timer *t, struct eth_fg *cur_fg)
 }
 #endif
 
-static void mark_dead(struct tcpapi_pcb *api, unsigned long cookie)
+static void mark_dead(struct tcpapi_pcb *api, unsigned long cookie, int cause)
 {
 	if (!api)
 		return;
 
 	if (api->alive) {
-		usys_tcp_dead(api->handle, cookie);
+		usys_tcp_dead(api->handle, cookie, cause);
 #if CONFIG_PRINT_CONNECTION_COUNT
 		percpu_get(open_connections)--;
 #endif
@@ -390,12 +438,14 @@ static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
 	log_debug("tcpapi: on_recv - arg %p, pcb %p, pbuf %p, err %d\n", arg, pcb, p, err);
 
 	api = (struct tcpapi_pcb *) arg;
+	if (!api)
+		return ERR_OK;
 
 	/* FIXME: It's not really clear what to do with "err" */
 
 	/* Was the connection closed? */
 	if (!p) {
-		mark_dead(api, api->cookie);
+		mark_dead(api, api->cookie, TCP_DEAD_FIN);
 		return ERR_OK;
 	}
 
@@ -426,11 +476,19 @@ static void on_err(void *arg, err_t err)
 
 	log_debug("tcpapi: on_err - arg %p, err %d\n", arg, err);
 
-	if (err == ERR_ABRT || err == ERR_RST || err == ERR_CLSD) {
-		api = (struct tcpapi_pcb *) arg;
-		cookie = api->cookie;
-		mark_dead(api, cookie);
-	}
+	if (!arg)
+		return;
+
+	api = (struct tcpapi_pcb *) arg;
+	if (api->pcb && api->pcb->state == LISTEN)
+		return;
+
+	cookie = api->cookie;
+
+	if (err == ERR_ABRT || err == ERR_RST)
+		mark_dead(api, cookie, TCP_DEAD_RST);
+	else if (err == ERR_CLSD)
+		mark_dead(api, cookie, TCP_DEAD_FIN);
 }
 
 static err_t on_sent(void *arg, struct tcp_pcb *pcb, u16_t len)
@@ -447,6 +505,7 @@ static err_t on_sent(void *arg, struct tcp_pcb *pcb, u16_t len)
 
 static err_t on_accept(struct eth_fg *cur_fg, void *arg, struct tcp_pcb *pcb, err_t err)
 {
+	struct tcpapi_pcb *listen_api = arg;
 	struct tcpapi_pcb *api;
 	struct ip_tuple *id;
 	hid_t handle;
@@ -482,7 +541,7 @@ static err_t on_accept(struct eth_fg *cur_fg, void *arg, struct tcp_pcb *pcb, er
 	api->handle = handle;
 
 	id->src_ip = ntoh32(pcb->remote_ip.addr);
-	id->dst_ip = ntoh32(pcb->local_ip.addr);
+	id->dst_ip = CFG.host_addr.addr;
 	id->src_port = pcb->remote_port;
 	id->dst_port = pcb->local_port;
 	api->id = id;
@@ -491,7 +550,8 @@ static err_t on_accept(struct eth_fg *cur_fg, void *arg, struct tcp_pcb *pcb, er
 	percpu_get(open_connections)++;
 #endif
 
-	usys_tcp_knock(handle, (struct ip_tuple *) MBUF_TO_IOMAP(id_mempool, id));
+	usys_tcp_knock(listen_api->handle, handle,
+		       (struct ip_tuple *) MBUF_TO_IOMAP(id_mempool, id));
 	return ERR_OK;
 }
 
@@ -501,11 +561,12 @@ static err_t on_connected(void *arg, struct tcp_pcb *pcb, err_t err)
 
 	if (err != ERR_OK) {
 		log_err("tcpapi: connection failed, ret %d\n", err);
-		usys_tcp_connected(api->handle, api->cookie, RET_CONNREFUSED);
+		usys_tcp_connected(api->handle, api->cookie, RET_CONNREFUSED, NULL);
 		return err;
 	}
 
-	usys_tcp_connected(api->handle, api->cookie, RET_OK);
+	usys_tcp_connected(api->handle, api->cookie, RET_OK,
+			   (struct ip_tuple *) MBUF_TO_IOMAP(id_mempool, api->id));
 	return ERR_OK;
 }
 
@@ -574,7 +635,7 @@ void free_port(int port, struct tcp_pcb *pcb)
 long bsys_tcp_connect(struct ip_tuple __user *id, unsigned long cookie)
 {
 	err_t err;
-	struct ip_tuple tmp;
+	struct ip_tuple *tmp;
 	struct ip_addr addr;
 	struct tcp_pcb *pcb;
 	struct tcpapi_pcb *api;
@@ -584,17 +645,18 @@ long bsys_tcp_connect(struct ip_tuple __user *id, unsigned long cookie)
 
 	log_debug("tcpapi: bsys_tcp_connect() - id %p, cookie %lx\n", id, cookie);
 
-	percpu_get(syscall_cookie) = cookie;
-
-	if (unlikely(copy_from_user(id, &tmp, sizeof(struct ip_tuple))))
+	if (unlikely(rte_mempool_get(id_mempool, (void **) &tmp)))
 		return -RET_FAULT;
 
-	tmp.src_ip = CFG.host_addr.addr;
-
-	if (alloc_local_port(&tmp) < 0)
+	if (unlikely(copy_from_user(id, tmp, sizeof(struct ip_tuple))))
 		return -RET_FAULT;
 
-	cur_fg = return_path_fg(&tmp);
+	tmp->src_ip = CFG.host_addr.addr;
+
+	if (alloc_local_port(tmp) < 0)
+		return -RET_ADDRNOTAVAIL;
+
+	cur_fg = return_path_fg(tmp);
 	eth_fg_set_current(cur_fg);
 
 	pcb = tcp_new(cur_fg);
@@ -612,7 +674,7 @@ long bsys_tcp_connect(struct ip_tuple __user *id, unsigned long cookie)
 	api->recvd = NULL;
 	api->recvd_tail = NULL;
 	api->accepted = true;
-	api->id = NULL;
+	api->id = tmp;
 
 	tcp_arg(pcb, api);
 	api->handle = tcpapi_to_handle(cur_fg, api);
@@ -623,18 +685,19 @@ long bsys_tcp_connect(struct ip_tuple __user *id, unsigned long cookie)
 	tcp_sent(pcb, on_sent);
 #endif
 
-	addr.addr = hton32(tmp.src_ip);
+	addr.addr = hton32(tmp->src_ip);
 
-	err = tcp_bind(cur_fg, pcb, &addr, tmp.src_port);
+	err = tcp_bind(cur_fg, pcb, &addr, tmp->src_port);
 	if (unlikely(err != ERR_OK))
 		goto connect_fail;
 
-	addr.addr = hton32(tmp.dst_ip);
+	addr.addr = hton32(tmp->dst_ip);
 
-	err = tcp_connect(cur_fg, pcb, &addr, tmp.dst_port, on_connected);
+	err = tcp_connect(cur_fg, pcb, &addr, tmp->dst_port, on_connected);
 	if (unlikely(err != ERR_OK))
 		goto connect_fail;
 
+	percpu_get(syscall_cookie) = cookie;
 	return api->handle;
 
 connect_fail:
@@ -727,21 +790,6 @@ int tcp_api_init(void)
 
 int tcp_api_init_cpu(void)
 {
-	if (CFG.num_ports == 0) {
-		int ret = tcp_listen_with_backlog(&percpu_get(listen_ports[0]),
-						  TCP_DEFAULT_LISTEN_BACKLOG, IP_ADDR_ANY, DEFAULT_PORT);
-		if (ret)
-			return ret;
-	} else {
-		int i;
-		for (i = 0; i < CFG.num_ports; i++) {
-			int ret = tcp_listen_with_backlog(&percpu_get(listen_ports[i]),
-							  TCP_DEFAULT_LISTEN_BACKLOG, IP_ADDR_ANY, CFG.ports[i]);
-			if (ret)
-				return ret;
-		}
-	}
-
 #if CONFIG_PRINT_CONNECTION_COUNT
 	timer_init_entry(&percpu_get(print_conn_timer), __print_conn);
 #endif

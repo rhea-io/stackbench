@@ -53,7 +53,6 @@ static config_t cfg;
 static char config_file[256];
 
 static int parse_host_addr(void);
-static int parse_port(void);
 static int parse_gateway_addr(void);
 static int parse_arp(void);
 static int parse_devices(void);
@@ -63,6 +62,7 @@ static int parse_loader_path(void);
 static int parse_mtu(void);
 static int parse_tx_descriptor(void);
 static int parse_rx_descriptor(void);
+static int parse_maximum_flow(void);
 
 struct config_vector_t {
 	const char *name;
@@ -71,7 +71,6 @@ struct config_vector_t {
 
 static struct config_vector_t config_tbl[] = {
 	{ "host_addr",     parse_host_addr },
-	{ "port",          parse_port },
 	{ "gateway_addr",  parse_gateway_addr },
 	{ "arp",           parse_arp },
 	{ "devices",       parse_devices },
@@ -81,6 +80,7 @@ static struct config_vector_t config_tbl[] = {
 	{ "mtu",           parse_mtu },
 	{ "tx_descriptor", parse_tx_descriptor },
 	{ "rx_descriptor", parse_rx_descriptor },
+	{ "maximum_flow",  parse_maximum_flow },
 	{ NULL,            NULL }
 };
 
@@ -171,36 +171,6 @@ static int parse_host_addr(void)
 		return -EINVAL;
 	CFG.mask = ~(0xFFFFFFFF >> atoi(bitmask));
 	CFG.broadcast_addr.addr = CFG.host_addr.addr | ~CFG.mask;
-	return 0;
-}
-
-static int add_port(int port)
-{
-	if (port <= 0 || port > 65534)
-		return -EINVAL;
-	if (CFG.num_ports >= CFG_MAX_PORTS)
-		return -E2BIG;
-	CFG.ports[CFG.num_ports++] = (uint16_t) port;
-	return 0;
-}
-
-static int parse_port(void)
-{
-	const config_setting_t *ports = NULL;
-	int i, port, ret;
-
-	ports = config_lookup(&cfg, "port");
-	if (!ports)
-		return 0;
-	port = config_setting_get_int(ports);
-	if (port)
-		return add_port(port);
-	for (i = 0; i < config_setting_length(ports); ++i) {
-		port = config_setting_get_int_elem(ports, i);
-		ret = add_port(port);
-		if (ret)
-			return ret;
-	}
 	return 0;
 }
 
@@ -319,6 +289,13 @@ static int parse_tx_descriptor(void)
 {
 	if (config_lookup_int(&cfg, "tx_descriptor", &CFG.tx_descriptor) == CONFIG_FALSE)
 		CFG.tx_descriptor = CFG_DEFAULT_TX_DESCRIPTOR;
+	return 0;
+}
+
+static int parse_maximum_flow(void)
+{
+	if (config_lookup_int(&cfg, "maximum_flow", &CFG.maximum_flow) == CONFIG_FALSE)
+		CFG.maximum_flow = CFG_DEFAULT_MAXIMUM_FLOW;
 	return 0;
 }
 

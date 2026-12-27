@@ -79,6 +79,7 @@ static bsysfn_t bsys_tbl[] = {
 	(bsysfn_t) bsys_tcp_sendv,
 	(bsysfn_t) bsys_tcp_recv_done,
 	(bsysfn_t) bsys_tcp_close,
+	(bsysfn_t) bsys_tcp_listen,
 };
 
 static int bsys_dispatch_one(struct bsys_desc __user *d)

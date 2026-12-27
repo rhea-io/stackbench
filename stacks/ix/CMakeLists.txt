@@ -36,3 +36,4 @@ endif()
 
 add_subdirectory(dp)
 add_subdirectory(libix)
+add_subdirectory(sockets)
