@@ -402,8 +402,8 @@ eal_allow = {PCI}
             self.spdk("mtcp", connections=100)
 
     def test_refusals(self):
-        # its buffers' pages: 2 x 2 x 1200 + 132 + 512
-        self.refused("mtcp needs 5444 free hugepages of 2048 kB; the host has 4700 ", "mtcp", connections=1200)
+        # its buffers' pages: 2 x 2 x 1200 + 10 + 512
+        self.refused("mtcp needs 5322 free hugepages of 2048 kB; the host has 4700 ", "mtcp", connections=1200)
         self.refusals("mtcp", large=2)
 
 

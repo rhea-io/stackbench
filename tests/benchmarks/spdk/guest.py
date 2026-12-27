@@ -136,9 +136,9 @@ UTCP_RECEIVE_BUFFER = 2 << 20
 # not the run's), and every connection has the one receive buffer of `size` bytes that `by` sets.
 # test_guest.py compares the list, the errnos and the sizes with the sources.
 FIXED_RECEIVE_BUFFERS = {
-    "mtcp": dict(size=1 << 20, errno="ENOTSUP",
+    "mtcp": dict(size=64 << 10, errno="ENOTSUP",
                  by="mtcp.conf's rcvbuf (stacks.native.configure()), the ring of every stream (stacks/mtcp "
-                    "mtcp/core.c:1225)"),
+                    "mtcp/src/core.c:1134)"),
     "caladan": dict(size=32 << 20, errno="ENOPROTOOPT",
                     by="TCP_DEFAULT_WIN, every connection's window (stacks/caladan runtime/net/tcp.h:20)"),
     "seastar": dict(size=32 << 20, errno="ENOPROTOOPT",

@@ -61,7 +61,7 @@ let
       ../../../stacks/fstack/freebsd/sys/param.h
       ../../../stacks/fstack/freebsd/sys/sockbuf.h
       ../../../stacks/iip/iip/main.c
-      ../../../stacks/mtcp/mtcp/core.c
+      ../../../stacks/mtcp/mtcp/src/core.c
       ../../../stacks/seastar/include/seastar/net/tcp.hh
       ../../../stacks/tas/lib/sockets/control.c
       ../../../stacks/tas/tas/config.c

@@ -1092,7 +1092,7 @@ BUFFER_SIZES = {"caladan": ("runtime/net/tcp.h", r"^#define TCP_DEFAULT_WIN\s+(\
                 "vpp": ("src/vcl/vcl_cfg.c", r"^  vcl_cfg->rx_fifo_size = \((1 << \d+)\);$"),
                 "iip": ("iip/main.c", r"^#define IIP_CONF_TCP_RX_BUF_BYTES\s+\((\d+)U\)"),
                 "demikernel": ("src/rust/runtime/network/config/tcp.rs", r"^ +receive_window_size: (0x\w+),$"),
-                "mtcp": ("mtcp/core.c", r"RBManagerCreate\(mtcp, (CONFIG\.rcvbuf_size), "),
+                "mtcp": ("mtcp/src/core.c", r"RBManagerCreate\(mtcp, (CONFIG\.rcvbuf_size), "),
                 "tas": ("tas/config.c", r"parse_int64\(optarg, &(c->tcp_rxbuf_len)\)"),
                 "fstack": ("config.ini", r"^net\.inet\.tcp\.recvspace=(\d+)$")}
 # And each maximum of CAPPED_RECEIVE_BUFFERS (F-Stack's of its constants).
