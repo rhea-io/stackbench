@@ -1104,8 +1104,10 @@ static enum iip_rc ii_extent_queue_add(uint32_t rx_cnt, struct ii_extent_queue *
 	if (IE_UNLIKELY(eq->cnt > II_CONF_EXTENT_QUEUE_SIZE)) {
 		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
 	}
+#ifndef NETSTACKBENCH_FIXED
 	if (IE_UNLIKELY(eq->cnt == II_CONF_EXTENT_QUEUE_SIZE))
 		return IIP_ERR_BUF_FULL;
+#endif
 	{
 		uint32_t v = val;
 		uint16_t l = len;
@@ -1140,7 +1142,11 @@ static enum iip_rc ii_extent_queue_add(uint32_t rx_cnt, struct ii_extent_queue *
 					if (v + l == eq->extent[i].v + eq->extent[i].l) {
 						/* exactly same */
 						break;
+#ifdef NETSTACKBENCH_FIXED
+					} else if (ii_seq_ordered(v + l, eq->extent[i].v + eq->extent[i].l)) {
+#else
 					} else if (ii_seq_ordered(v + l, eq->extent[i].v + l)) {
+#endif
 						/*
 						 *      v
 						 *      |---- l ------|
@@ -1165,7 +1171,11 @@ static enum iip_rc ii_extent_queue_add(uint32_t rx_cnt, struct ii_extent_queue *
 							IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
 						}
 						continue_loop = 1;
+#ifdef NETSTACKBENCH_FIXED
+						break;
+#else
 						continue;
+#endif
 					}
 				} else if (ii_seq_ordered(v, eq->extent[i].v)) {
 					/*
@@ -1185,6 +1195,10 @@ static enum iip_rc ii_extent_queue_add(uint32_t rx_cnt, struct ii_extent_queue *
 						 *                     |---- eq->l --
 						 *
 						 */
+#ifdef NETSTACKBENCH_FIXED
+						if (IE_UNLIKELY(eq->cnt == II_CONF_EXTENT_QUEUE_SIZE))
+							return IIP_ERR_BUF_FULL;
+#endif
 						if (IE_UNLIKELY(ii_extent_queue_insert(eq, i, v, l, t) != IIP_ERR_OK)) {
 							IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
 						}
@@ -1241,6 +1255,11 @@ static enum iip_rc ii_extent_queue_add(uint32_t rx_cnt, struct ii_extent_queue *
 						 *
 						 */
 						continue;
+#ifdef NETSTACKBENCH_FIXED
+					} else if (ii_seq_ordered(v + l, eq->extent[i].v + eq->extent[i].l)) {
+						/* contained in eq->extent[i] */
+						break;
+#endif
 					} else {
 						/*
 						 *            v
@@ -1263,6 +1282,10 @@ static enum iip_rc ii_extent_queue_add(uint32_t rx_cnt, struct ii_extent_queue *
 				}
 			}
 			if (i == eq->cnt) {
+#ifdef NETSTACKBENCH_FIXED
+				if (IE_UNLIKELY(eq->cnt == II_CONF_EXTENT_QUEUE_SIZE))
+					return IIP_ERR_BUF_FULL;
+#endif
 				if (IE_UNLIKELY(ii_extent_queue_insert(eq, i, v, l, t) != IIP_ERR_OK)) {
 					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
 				}
@@ -1329,6 +1352,9 @@ static enum iip_rc ii_extent_queue_shrink(struct ii_extent_queue *eq, uint32_t t
 						 *  |----------|
 						 */
 						ii_extent_queue_remove(eq, i);
+#ifdef NETSTACKBENCH_FIXED
+						break;
+#endif
 					}
 				}
 			}
