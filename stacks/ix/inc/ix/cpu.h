@@ -55,11 +55,20 @@ extern void *percpu_offsets[NCPU];
 	(*((typeof(var) *) ((uintptr_t) &var +			\
 			    (uintptr_t) percpu_offsets[(cpu)])))
 
+#if defined (NO_DUNE)
+extern __thread void *offset;
+static inline void set_percpu_offset(void *key) {
+	offset = key;
+}
+#endif
+
 static inline void *__percpu_get(void *key)
 {
+#if !defined (NO_DUNE)
 	void *offset;
 
 	asm("mov %%gs:0, %0" : "=r"(offset));
+#endif
 
 	return (void *)((uintptr_t) key + (uintptr_t) offset);
 }
@@ -91,7 +100,7 @@ static inline void *__percpu_get(void *key)
 #define cpu_is_active(cpu)					\
 	(percpu_offsets[(cpu)] != NULL)
 
-static inline unsigned int __cpu_next_active(unsigned int cpu)
+static inline unsigned int __cpu_next_active(int cpu)
 {
 	while (cpu < cpu_count) {
 		cpu++;
@@ -111,14 +120,14 @@ static inline unsigned int __cpu_next_active(unsigned int cpu)
 	for ((cpu) = -1; (cpu) = __cpu_next_active(cpu); (cpu) < cpu_count)
 
 DECLARE_PERCPU(unsigned int, cpu_numa_node);
-DECLARE_PERCPU(unsigned int, cpu_id);
+DECLARE_PERCPU(int, cpu_id);
 DECLARE_PERCPU(unsigned int, cpu_nr);
 
 extern void cpu_do_bookkeeping(void);
 
 typedef void (*cpu_func_t)(void *data);
 extern int cpu_run_on_one(cpu_func_t func, void *data,
-			  unsigned int cpu);
+			  int cpu);
 
-extern int cpu_init_one(unsigned int cpu);
+extern int cpu_init_one(int cpu);
 extern int cpu_init(void);

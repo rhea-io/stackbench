@@ -29,7 +29,7 @@
 
 #include <ix/stddef.h>
 #include <ix/byteorder.h>
-#include <ix/errno.h>
+#include <errno.h>
 #include <ix/log.h>
 #include <ix/cfg.h>
 #include <ix/control_plane.h>

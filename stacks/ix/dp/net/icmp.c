@@ -28,7 +28,7 @@
  */
 
 #include <ix/stddef.h>
-#include <ix/errno.h>
+#include <errno.h>
 #include <ix/log.h>
 #include <ix/timer.h>
 #include <ix/cfg.h>

@@ -29,7 +29,7 @@
 
 #include <ix/cpu.h>
 #include <ix/mbuf.h>
-#include <ix/errno.h>
+#include <errno.h>
 #include <ix/bitmap.h>
 #include <ix/ethfg.h>
 

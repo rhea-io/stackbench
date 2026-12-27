@@ -28,7 +28,7 @@
 #include <ix/stddef.h>
 #include <ix/ethfg.h>
 #include <ix/mem.h>
-#include <ix/errno.h>
+#include <errno.h>
 #include <ix/ethdev.h>
 #include <ix/control_plane.h>
 #include <ix/cfg.h>

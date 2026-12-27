@@ -95,10 +95,18 @@ struct ip_hdr {
   PACK_STRUCT_FIELD(u16_t _id);
   /* fragment offset field */
   PACK_STRUCT_FIELD(u16_t _offset);
+#ifndef IP_RF
 #define IP_RF 0x8000U        /* reserved fragment flag */
+#endif
+#ifndef IP_DF
 #define IP_DF 0x4000U        /* dont fragment flag */
+#endif
+#ifndef IP_MF
 #define IP_MF 0x2000U        /* more fragments flag */
+#endif
+#ifndef IP_OFFMASK
 #define IP_OFFMASK 0x1fffU   /* mask for fragmenting bits */
+#endif
   /* time to live */
   PACK_STRUCT_FIELD(u8_t _ttl);
   /* protocol*/

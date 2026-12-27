@@ -29,7 +29,7 @@
 
 #include <ix/types.h>
 #include <ix/mem.h>
-#include <ix/errno.h>
+#include <errno.h>
 
 #include <asm/uaccess.h>
 

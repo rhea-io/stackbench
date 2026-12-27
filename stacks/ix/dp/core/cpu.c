@@ -27,12 +27,15 @@
 
 #define _GNU_SOURCE
 
+#include <errno.h>
 #include <unistd.h>
 #include <sched.h>
 #include <sys/syscall.h>
+#if defined (NO_DUNE)
+#include <asm/prctl.h>
+#endif
 
 #include <ix/stddef.h>
-#include <ix/errno.h>
 #include <ix/log.h>
 #include <ix/cpu.h>
 #include <ix/mem.h>
@@ -41,8 +44,12 @@
 int cpu_count;
 int cpus_active;
 
+#if defined (NO_DUNE)
+__thread void *offset;
+#endif
+
 DEFINE_PERCPU(unsigned int, cpu_numa_node);
-DEFINE_PERCPU(unsigned int, cpu_id);
+DEFINE_PERCPU(int, cpu_id);
 DEFINE_PERCPU(unsigned int, cpu_nr);
 
 void *percpu_offsets[NCPU];
@@ -50,7 +57,9 @@ void *percpu_offsets[NCPU];
 extern const char __percpu_start[];
 extern const char __percpu_end[];
 
+#if !defined (NO_DUNE)
 extern int dune_enter_ex(void *percpu);
+#endif
 #define PERCPU_DUNE_LEN	512
 
 struct cpu_runner {
@@ -80,7 +89,7 @@ static DEFINE_PERCPU(struct mempool, runners_mempool);
  *
  * Returns 0 if successful, otherwise fail.
  */
-int cpu_run_on_one(cpu_func_t func, void *data, unsigned int cpu)
+int cpu_run_on_one(cpu_func_t func, void *data, int cpu)
 {
 	struct cpu_runner *runner;
 	struct cpu_runlist *rlist;
@@ -146,6 +155,11 @@ static void *cpu_init_percpu(unsigned int cpu, unsigned int numa_node)
 	*((char **) addr) = addr_percpu;
 	percpu_offsets[cpu] = addr_percpu;
 
+#if defined (NO_DUNE)
+	syscall(SYS_arch_prctl, ARCH_SET_GS, addr_percpu);
+	offset = addr_percpu;
+#endif
+
 	return addr;
 }
 
@@ -161,11 +175,11 @@ static void *cpu_init_percpu(unsigned int cpu, unsigned int numa_node)
  *
  * Returns 0 if successful, otherwise fail.
  */
-int cpu_init_one(unsigned int cpu)
+int cpu_init_one(int cpu)
 {
 	int ret;
 	cpu_set_t mask;
-	unsigned int tmp, numa_node;
+	int tmp, numa_node;
 	void *pcpu;
 
 	if (cpu >= cpu_count)
@@ -190,11 +204,13 @@ int cpu_init_one(unsigned int cpu)
 	if (!pcpu)
 		return -ENOMEM;
 
+#if !defined (NO_DUNE)
 	ret = dune_enter_ex(pcpu);
 	if (ret) {
 		log_err("cpu: failed to initialize Dune\n");
 		return ret;
 	}
+#endif
 
 	percpu_get(cpu_id) = cpu;
 	percpu_get(cpu_numa_node) = numa_node;

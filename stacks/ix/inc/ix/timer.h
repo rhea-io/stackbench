@@ -113,7 +113,7 @@ extern void timer_reinject_fgs(struct hlist_head *list, uint64_t timer_pos);
 
 extern void timer_init_fg(void);
 extern int timer_init_cpu(void);
-extern int timer_init(void);
+extern int ix_timer_init(void);
 
 extern int cycles_per_us;
 

@@ -27,7 +27,7 @@
 
 #include <ix/stddef.h>
 #include <ix/byteorder.h>
-#include <ix/errno.h>
+#include <errno.h>
 #include <ix/log.h>
 #include <ix/syscall.h>
 #include <ix/uaccess.h>

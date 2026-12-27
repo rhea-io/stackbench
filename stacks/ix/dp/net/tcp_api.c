@@ -27,7 +27,7 @@
 
 #include <assert.h>
 #include <ix/stddef.h>
-#include <ix/errno.h>
+#include <errno.h>
 #include <ix/syscall.h>
 #include <ix/log.h>
 #include <ix/uaccess.h>

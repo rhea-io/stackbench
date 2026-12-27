@@ -192,7 +192,11 @@ int eth_process_recv(void)
 	}
 	/* NOTE: assuming that the first CPU never idles */
 	if (percpu_get(cpu_nr) == 0 && timestamp - power_acc.prv_timestamp > (long) cycles_per_us * POWER_PERIOD_US) {
+#if !defined (NO_DUNE)
 		energy = rdmsr(MSR_PKG_ENERGY_STATUS);
+#else
+		energy = 0;
+#endif
 		if (power_acc.prv_timestamp) {
 			energy_diff = energy - power_acc.prv_energy;
 			if (energy_diff < 0)

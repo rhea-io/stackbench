@@ -134,8 +134,8 @@ static inline void ix_tcp_close(hid_t handle)
 	ksys_tcp_close(__bsys_arr_next(karr), handle);
 }
 
-extern void *ix_alloc_pages(int nrpages);
-extern void ix_free_pages(void *addr, int nrpages);
+extern void *ix_alloc_pages(long nrpages);
+extern void ix_free_pages(void *addr, long nrpages);
 
 extern void ix_handle_events(void);
 extern int ix_poll(void);

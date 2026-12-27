@@ -25,13 +25,15 @@
  * init.c - initialization
  */
 
+#include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #include <ix/stddef.h>
 #include <ix/log.h>
-#include <ix/errno.h>
 #include <ix/pci.h>
 #include <ix/ethdev.h>
 #include <ix/timer.h>
@@ -49,7 +51,9 @@
 
 #include <net/ip.h>
 
+#if !defined (NO_DUNE)
 #include <dune.h>
+#endif
 
 #include <lwip/memp.h>
 
@@ -88,7 +92,7 @@ struct init_vector_t {
 static struct init_vector_t init_tbl[] = {
 	{ "Dune",    init_dune,    NULL, NULL},
 	{ "CPU",     cpu_init,     NULL, NULL},
-	{ "timer",   timer_init,   timer_init_cpu, NULL},
+	{ "timer",   ix_timer_init,   timer_init_cpu, NULL},
 	{ "net",     net_init,     NULL, NULL},
 	{ "cfg",     init_cfg,     NULL, NULL},              // after net
 	{ "cp",      cp_init,      NULL, NULL},
@@ -121,6 +125,7 @@ volatile int uaccess_fault;
 
 static struct pci_dev *pci_devices[CFG_MAX_ETHDEV];
 
+#if !defined (NO_DUNE)
 static void
 pgflt_handler(uintptr_t addr, uint64_t fec, struct dune_tf *tf)
 {
@@ -140,6 +145,7 @@ pgflt_handler(uintptr_t addr, uint64_t fec, struct dune_tf *tf)
 		*pte = PTE_P | PTE_W | PTE_ADDR(dune_va_to_pa((void *) addr));
 	}
 }
+#endif
 
 static int init_pci(void)
 {
@@ -287,7 +293,9 @@ struct spawn_req {
 };
 
 static struct spawn_req *spawn_reqs;
+#if !defined (NO_DUNE)
 extern void *pthread_entry(void *arg);
+#endif
 
 static void wait_for_spawn(void)
 {
@@ -305,7 +313,9 @@ static void wait_for_spawn(void)
 	free(req);
 
 	log_info("init: user spawned cpu %d\n", percpu_get(cpu_id));
+#if !defined (NO_DUNE)
 	pthread_entry(arg);
+#endif
 }
 
 int init_do_spawn(void *arg)
@@ -485,11 +495,15 @@ static int init_hw(void)
 
 static int init_dune(void)
 {
+#if !defined (NO_DUNE)
 	int ret = dune_init(false);
 	if (ret)
 		return ret;
 	dune_register_pgflt_handler(pgflt_handler);
 	return ret;
+#else
+	return 0;
+#endif
 }
 
 static int init_cfg(void)
@@ -520,14 +534,18 @@ static int init_firstcpu(void)
 		return ret;
 	}
 
+#if !defined (NO_DUNE)
 	msr_val = rdmsr(MSR_RAPL_POWER_UNIT);
+#else
+	msr_val = 0xa0e03;
+#endif
 	value = (msr_val & ENERGY_UNIT_MASK) >> ENERGY_UNIT_OFFSET;
 	energy_unit = 1.0 / (1 << value);
 
 	return ret;
 }
 
-int main(int argc, char *argv[])
+int init_main(int argc, char *argv[])
 {
 	int ret, i;
 
@@ -545,7 +563,15 @@ int main(int argc, char *argv[])
 				panic("could not initialize IX\n");
 		}
 
-	ret = sandbox_init(argc - args_parsed, &argv[args_parsed]);
+	return 0;
+}
+
+#if !defined (NO_DUNE)
+int main(int argc, char *argv[])
+{
+	init_main(argc, argv);
+
+	int ret = sandbox_init(argc - args_parsed, &argv[args_parsed]);
 	if (ret) {
 		log_err("init: failed to start sandbox\n");
 		return ret;
@@ -554,4 +580,5 @@ int main(int argc, char *argv[])
 	log_info("init done\n");
 	return 0;
 }
+#endif
 

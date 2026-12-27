@@ -35,7 +35,7 @@
 #define DEBUG_TIMER
 
 #include <ix/timer.h>
-#include <ix/errno.h>
+#include <errno.h>
 #include <ix/log.h>
 #include <ix/cpu.h>
 #include <ix/kstats.h>
@@ -468,11 +468,11 @@ int timer_init_cpu(void)
 	return 0;
 }
 /**
- * timer_init - global timer initialization
+ * ix_timer_init - global timer initialization
  *
  * Returns 0 if successful, otherwise fail.
  */
-int timer_init(void)
+int ix_timer_init(void)
 {
 	int ret;
 

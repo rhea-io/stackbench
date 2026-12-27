@@ -29,6 +29,7 @@
 
 #include <asm/cpu.h>
 #include <ix/compiler.h>
+#include <inttypes.h>
 
 static inline uint16_t __bswap16(uint16_t val)
 {

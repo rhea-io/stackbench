@@ -31,6 +31,7 @@
  * settings data struct.
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,7 +39,6 @@
 #include <inttypes.h>
 #include <libconfig.h>	/* provides hierarchical config file parsing */
 
-#include <ix/errno.h>
 #include <ix/log.h>
 #include <ix/types.h>
 #include <ix/cfg.h>
@@ -377,6 +377,7 @@ static int parse_arguments(int argc, char *argv[], int *args_parsed)
 		{NULL, 0, NULL, 0}
 	};
 	static const char *optstring = "c:l:";
+	optind = 0;
 
 	while (true) {
 		c = getopt_long(argc, argv, optstring, long_options, NULL);

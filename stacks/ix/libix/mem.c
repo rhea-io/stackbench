@@ -40,7 +40,7 @@ static pthread_mutex_t ixmem_mutex = PTHREAD_MUTEX_INITIALIZER;
  *
  * Returns a start address, or NULL if fail.
  */
-void *ix_alloc_pages(int nrpages)
+void *ix_alloc_pages(long nrpages)
 {
 	void *addr;
 	int ret;
@@ -62,7 +62,7 @@ void *ix_alloc_pages(int nrpages)
  * @addr: the start address
  * @nrpages: the number of pages
  */
-void ix_free_pages(void *addr, int nrpages)
+void ix_free_pages(void *addr, long nrpages)
 {
 	sys_unmap(addr, nrpages, PGSIZE_2MB);
 }
