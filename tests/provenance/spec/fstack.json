@@ -1,5 +1,14 @@
 {
  "stack": "fstack",
+ "note": "Stock is the v2.0 import 38f1200869a1881061815dd44a20a6ae6ff812b2. The launcher replaces config.ini. Values are configuration requests, not runtime readbacks.",
+ "pins": [
+  {
+   "upstream": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794",
+   "file": "stacks/fstack/upstream.json",
+   "regex": "\"rev\": \"([0-9a-f]{40})\"",
+   "value": "6a520b386d3f15265e54d87fe0e9fdc83d4da794"
+  }
+ ],
  "vendored": [
   "stacks/fstack/"
  ],
@@ -9,10 +18,10 @@
    "category": "H",
    "our": {
     "file": "stacks/fstack/lib/ff_memory.h",
-    "regex": "^#define RX_QUEUE_SIZE (\\d+)$"
+    "regex": "^#define RX_QUEUE_SIZE (\\d+)\\r?$"
    },
    "stock": {
-    "excerpt": "fstack-import-a1c1704df38b5afedb97135c0e4de8c63f009825/lib/ff_memory.h",
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/lib/ff_memory.h",
     "regex": "^#define RX_QUEUE_SIZE (\\d+)\\r?$"
    },
    "observation": {
@@ -25,10 +34,10 @@
    "category": "H",
    "our": {
     "file": "stacks/fstack/lib/ff_memory.h",
-    "regex": "^#define TX_QUEUE_SIZE (\\d+)$"
+    "regex": "^#define TX_QUEUE_SIZE (\\d+)\\r?$"
    },
    "stock": {
-    "excerpt": "fstack-import-a1c1704df38b5afedb97135c0e4de8c63f009825/lib/ff_memory.h",
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/lib/ff_memory.h",
     "regex": "^#define TX_QUEUE_SIZE (\\d+)\\r?$"
    },
    "observation": {
@@ -37,22 +46,1100 @@
    }
   },
   {
-   "setting": "patch: an ini key for the packet buffers ([dpdk] nb_mbuf)",
+   "setting": "DPDK version",
    "category": "H",
-   "category_note": "the live tests name none and get the formula's 16,384; a launched server that names its buffers (native.Server.buffers, SPDK's) gets 393,216 at MTU 1500 and 81,920 at 9000 for 16 connections",
    "our": {
-    "manual": "patched (3f86958d)"
+    "file": "stacks/fstack/default.nix",
+    "regex": "dpdk = \\(libs\\.makeDPDK \\{\\n\\s*version = \"([0-9.]+)\";"
    },
    "stock": {
-    "manual": "unpatched"
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/dpdk/VERSION",
+    "regex": "^([0-9.]+)$"
    },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "later commits against the import",
-   "observation": {
-    "key": "server log 'Port %u RX ring %u, TX ring %u, mbuf pool %u'",
-    "checked": "unchecked"
-   }
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] lcore_mask",
+   "category": "H",
+   "category_note": "One set bit on both sides; the launcher chooses its position.",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)lcore_mask=\\{(1 << target\\[0\\]):x\\}(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^lcore_mask=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] channel",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)channel=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^channel=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] promiscuous",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)promiscuous=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^promiscuous=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] numa_on",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)numa_on=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^numa_on=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] tx_csum_offoad_skip",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)tx_csum_offoad_skip=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^tx_csum_offoad_skip=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] tso",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)tso=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^tso=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] lro",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)lro=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^lro=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] vlan_strip",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)vlan_strip=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^vlan_strip=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] idle_sleep",
+   "category": "H",
+   "category_note": "Microseconds to sleep when idle. The single-owner entry point rejects a nonzero value.",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)idle_sleep=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^idle_sleep=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] pkt_tx_delay",
+   "category": "H",
+   "category_note": "Microseconds between drains of a partial transmit batch.",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)pkt_tx_delay=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^pkt_tx_delay=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] idle_loop_interval",
+   "category": "H",
+   "category_note": "Microseconds between idle callback invocations. The manual poll path passes no callback.",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)idle_loop_interval=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^idle_loop_interval=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] symmetric_rss",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)symmetric_rss=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^symmetric_rss=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] port_list",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)port_list=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^port_list=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] nb_vdev",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)nb_vdev=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^nb_vdev=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] nb_bond",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)nb_bond=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^nb_bond=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] allow",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)allow=\\{(server\\.pci)\\}(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "absent": "^allow="
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] primary_slim",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "absent": "(?:^|\\\\n)primary_slim=",
+    "default": {
+     "file": "stacks/fstack/lib/ff_config.c",
+     "regex": "cfg->dpdk\\.primary_slim = (\\d+);"
+    }
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "absent": "^primary_slim=",
+    "default": {
+     "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/lib/ff_config.c",
+     "regex": "cfg->dpdk\\.primary_slim = (\\d+);"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] graceful_reload",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "absent": "(?:^|\\\\n)graceful_reload=",
+    "default": {
+     "file": "stacks/fstack/lib/ff_config.c",
+     "regex": "cfg->dpdk\\.graceful_reload = (\\d+);"
+    }
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "absent": "^graceful_reload=",
+    "default": {
+     "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/lib/ff_config.c",
+     "regex": "cfg->dpdk\\.graceful_reload = (\\d+);"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] mbuf_low_watermark",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "absent": "(?:^|\\\\n)mbuf_low_watermark=",
+    "default": {
+     "file": "stacks/fstack/lib/ff_config.c",
+     "regex": "cfg->dpdk\\.mbuf_low_watermark = (\\d+);"
+    }
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "absent": "^mbuf_low_watermark=",
+    "default": {
+     "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/lib/ff_config.c",
+     "regex": "cfg->dpdk\\.mbuf_low_watermark = (\\d+);"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.boot] tcp_ecn",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "absent": "(?:^|\\\\n)tcp_ecn=",
+    "default": {
+     "file": "stacks/fstack/lib/ff_config.c",
+     "regex": "cfg->freebsd\\.tcp_ecn = (\\d+);"
+    }
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "absent": "^tcp_ecn=",
+    "default": {
+     "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/lib/ff_config.c",
+     "regex": "cfg->freebsd\\.tcp_ecn = (\\d+);"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] mtu_enable (jumbo frames)",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "if server\\.mtu == MTU else \\(f\"mtu_enable=(\\d+)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/lib/ff_config.c",
+    "regex": "cfg->dpdk\\.mtu_enable = (\\d+);"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] max_mtu (jumbo frames)",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)max_mtu=\\{(server\\.mtu)\\}"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/lib/ff_config.h",
+    "regex": "^#define FF_MTU_JUMBO_DEFAULT\\s+(\\d+)"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[dpdk] mbuf_mode (jumbo frames)",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)mbuf_mode=(\\w+)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/lib/ff_config.c",
+    "regex": "cfg->dpdk\\.mbuf_mode = FF_MBUF_MODE_(\\w+);",
+    "map": {
+     "LARGE": "large",
+     "SCATTER": "scatter"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[port0] mtu (jumbo frames)",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "f\"mtu=\\{(server\\.mtu)\\}"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/lib/ff_config.h",
+    "regex": "^#define FF_MTU_DEFAULT\\s+(\\d+)"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[pcap] enable",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "\\[pcap\\](?:\\\\n|\\n)enable=(\\d+)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^\\[pcap\\]\\nenable=(\\d+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[kni] enable",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "\\[kni\\](?:\\\\n|\\n)enable=(\\d+)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "absent": "^\\[kni\\]",
+    "default": {
+     "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/lib/ff_config.c",
+     "regex": "memset\\(cfg, (0), sizeof\\(struct ff_config\\)\\);"
+    }
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[pcap] snaplen",
+   "category": "H",
+   "category_note": "Inactive while packet capture is off.",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)snaplen=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^snaplen=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[pcap] savelen",
+   "category": "H",
+   "category_note": "Inactive while packet capture is off.",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)savelen=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^savelen=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[pcap] savepath",
+   "category": "H",
+   "category_note": "Inactive while packet capture is off.",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)savepath=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^savepath=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[pcap] timestamp_precision",
+   "category": "H",
+   "category_note": "Inactive while packet capture is off.",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)timestamp_precision=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^timestamp_precision=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[port0] addr",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)addr=\\{(server\\.address)\\}(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^addr=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[port0] netmask",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)netmask=\\{(server\\.network\\.netmask)\\}(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^netmask=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[port0] broadcast",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)broadcast=\\{(server\\.network\\.broadcast_address)\\}(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^broadcast=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[port0] gateway",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)gateway=\\{(server\\.peer)\\}(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^gateway=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[rss_check] enable",
+   "category": "H",
+   "category_note": "The launcher omits this section. Without a configuration F-Stack skips table initialization, as with enable=0; the sample table and recheck are inactive.",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "absent": "\\[rss_check\\]",
+    "default": {
+     "file": "stacks/fstack/lib/ff_dpdk_if.c",
+     "regex": "if \\(ff_global_cfg\\.dpdk\\.rss_check_cfgs &&\\n\\s*ff_global_cfg\\.dpdk\\.rss_check_cfgs->(enable)\\) \\{\\n\\s*ret = ff_rss_tbl_init\\(\\);",
+     "map": {
+      "enable": "0"
+     }
+    }
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^\\[rss_check\\]\\nenable=(\\d+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[rss_check] thash_adjust",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "absent": "\\[rss_check\\]",
+    "default": {
+     "file": "stacks/fstack/lib/ff_dpdk_if.c",
+     "regex": "int thash_adjust = \\(rcc != NULL\\) \\? rcc->thash_adjust : (\\d+);"
+    }
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^thash_adjust=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.boot] hz",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)hz=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^hz=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.boot] fd_reserve",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)fd_reserve=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^fd_reserve=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.boot] kern.ipc.maxsockets",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)kern\\.ipc\\.maxsockets=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^kern\\.ipc\\.maxsockets=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.boot] net.inet.tcp.syncache.hashsize",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.syncache\\.hashsize=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.syncache\\.hashsize=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.boot] net.inet.tcp.syncache.bucketlimit",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.syncache\\.bucketlimit=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.syncache\\.bucketlimit=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.boot] net.inet.tcp.tcbhashsize",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.tcbhashsize=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.tcbhashsize=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.boot] kern.ncallout",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)kern\\.ncallout=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^kern\\.ncallout=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.boot] kern.features.inet6",
+   "category": "H",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)kern\\.features\\.inet6=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^kern\\.features\\.inet6=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] kern.ipc.somaxconn",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)kern\\.ipc\\.somaxconn=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^kern\\.ipc\\.somaxconn=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.add_addr_allfibs",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.add_addr_allfibs=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.add_addr_allfibs=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.link.ether.inet.maxhold",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.link\\.ether\\.inet\\.maxhold=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.link\\.ether\\.inet\\.maxhold=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.tcp.fast_finwait2_recycle",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.fast_finwait2_recycle=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.fast_finwait2_recycle=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.tcp.finwait2_timeout",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.finwait2_timeout=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.finwait2_timeout=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.tcp.sendspace",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.sendspace=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.sendspace=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.tcp.recvspace",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.recvspace=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.recvspace=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.tcp.cc.algorithm",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.cc\\.algorithm=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.cc\\.algorithm=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.tcp.sendbuf_auto",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.sendbuf_auto=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.sendbuf_auto=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.tcp.recvbuf_auto",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.recvbuf_auto=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.recvbuf_auto=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.tcp.sendbuf_inc",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.sendbuf_inc=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.sendbuf_inc=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.tcp.sack.enable",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.sack\\.enable=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.sack\\.enable=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.tcp.blackhole",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.blackhole=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.blackhole=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.tcp.msl",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.msl=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.msl=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.tcp.delayed_ack",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.delayed_ack=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.delayed_ack=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.tcp.rfc1323",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.rfc1323=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.rfc1323=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.udp.blackhole",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.udp\\.blackhole=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.udp\\.blackhole=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.ip.redirect",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.ip\\.redirect=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.ip\\.redirect=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.ip.forwarding",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.ip\\.forwarding=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.ip\\.forwarding=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.ip.portrange.randomized",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.ip\\.portrange\\.randomized=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.ip\\.portrange\\.randomized=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet6.ip6.auto_linklocal",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet6\\.ip6\\.auto_linklocal=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet6\\.ip6\\.auto_linklocal=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet6.ip6.accept_rtadv",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet6\\.ip6\\.accept_rtadv=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet6\\.ip6\\.accept_rtadv=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet6.icmp6.rediraccept",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet6\\.icmp6\\.rediraccept=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet6\\.icmp6\\.rediraccept=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet6.ip6.forwarding",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet6\\.ip6\\.forwarding=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet6\\.ip6\\.forwarding=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet6.ip6.dad_count",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet6\\.ip6\\.dad_count=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet6\\.ip6\\.dad_count=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.tcp.functions_default",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.functions_default=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.functions_default=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.tcp.hpts.minsleep",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.hpts\\.minsleep=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.hpts\\.minsleep=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "[freebsd.sysctl] net.inet.tcp.hpts.maxsleep",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.hpts\\.maxsleep=([\\w.]+)(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.hpts\\.maxsleep=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "kern.ipc.maxsockbuf (ordinary applications)",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "^        buffers = (\\d+) if server\\.buffers is None else server\\.buffers$\\n        maxsockbuf = buffers if server\\.buffers is None else 2 \\* buffers$[\\s\\S]*?(?:^|\\\\n)kern\\.ipc\\.maxsockbuf=\\{maxsockbuf\\}(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^kern\\.ipc\\.maxsockbuf=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "kern.ipc.maxsockbuf (SPDK)",
+   "category": "S",
+   "our": {
+    "file": "launch/app_spdk.py",
+    "regex": "^    buffers = (\\d+ << \\d+)$",
+    "map": {
+     "32 << 20": "67108864"
+    }
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^kern\\.ipc\\.maxsockbuf=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.inet.tcp.sendbuf_max (ordinary applications)",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "^        buffers = (\\d+) if server\\.buffers is None else server\\.buffers$[\\s\\S]*?(?:^|\\\\n)net\\.inet\\.tcp\\.sendbuf_max=\\{buffers\\}(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.sendbuf_max=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.inet.tcp.sendbuf_max (SPDK)",
+   "category": "S",
+   "our": {
+    "file": "launch/app_spdk.py",
+    "regex": "^    buffers = (\\d+ << \\d+)$",
+    "map": {
+     "32 << 20": "33554432"
+    }
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.sendbuf_max=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.inet.tcp.recvbuf_max (ordinary applications)",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "^        buffers = (\\d+) if server\\.buffers is None else server\\.buffers$[\\s\\S]*?(?:^|\\\\n)net\\.inet\\.tcp\\.recvbuf_max=\\{buffers\\}(?=\\\\n|$)"
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.recvbuf_max=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.inet.tcp.recvbuf_max (SPDK)",
+   "category": "S",
+   "our": {
+    "file": "launch/app_spdk.py",
+    "regex": "^    buffers = (\\d+ << \\d+)$",
+    "map": {
+     "32 << 20": "33554432"
+    }
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.recvbuf_max=(\\S+)$"
+   },
+   "observation": "no runtime observation"
   }
  ]
 }

@@ -1658,11 +1658,11 @@
     "native",
     "render"
    ],
-   "text": "Set for equal resources: 1,024 frames each way on every stack. A device that takes another size ends the start-up.",
+   "text": "The ordinary queues must hold 1,024 frames each way, as on the other stacks. Startup fails if the driver changes either depth.",
    "cites": [
     {
      "file": "stacks/fstack/lib/ff_dpdk_if.c",
-     "regex": "^            if \\(nb_rxd != RX_QUEUE_SIZE \\|\\| nb_txd != TX_QUEUE_SIZE\\) \\{$"
+     "regex": "if \\(!ff_global_cfg\\.dpdk\\.graceful_reload &&\\n\\s*\\(nb_rxd != RX_QUEUE_SIZE \\|\\| nb_txd != TX_QUEUE_SIZE\\)\\) \\{\\n\\s*rte_exit\\(EXIT_FAILURE,"
     }
    ]
   },
@@ -1671,22 +1671,236 @@
     "native",
     "render"
    ],
-   "text": "Set for equal resources, as the RX ring."
+   "text": "The ordinary queues must hold 1,024 frames each way, as on the other stacks. Startup fails if the driver changes either depth.",
+   "cites": [
+    {
+     "file": "stacks/fstack/lib/ff_dpdk_if.c",
+     "regex": "if \\(!ff_global_cfg\\.dpdk\\.graceful_reload &&\\n\\s*\\(nb_rxd != RX_QUEUE_SIZE \\|\\| nb_txd != TX_QUEUE_SIZE\\)\\) \\{\\n\\s*rte_exit\\(EXIT_FAILURE,"
+    }
+   ]
   },
-  "patch: an ini key for the packet buffers ([dpdk] nb_mbuf)": {
+  "DPDK version": {
    "modes": [
     "native",
     "render"
    ],
-   "text": "Set for equal resources: 32 MiB received for each of SPDK's 16 connections, all full at once. What was received stays in its packet buffer until the application reads it, and the formula counts rings, bursts and caches only: its 16,384 held 22 MiB. A value below what those need ends the start-up.",
+   "text": "The applications and F-Stack use the same DPDK build instead of the copy bundled with F-Stack. The shared build includes the bonding driver because F-Stack calls it even with one port.",
    "cites": [
     {
-     "file": "stacks/fstack/lib/ff_dpdk_if.c",
-     "regex": "^        if \\(nb_mbuf < nb_needed\\) \\{$"
+     "file": "stacks/fstack/default.nix",
+     "regex": "propagatedBuildInputs = \\[ dpdk "
+    },
+    {
+     "file": "stacks/fstack/default.nix",
+     "regex": "# Native ff_dpdk_if\\.c unconditionally includes and calls the bonding PMD\\."
+    }
+   ]
+  },
+  "[dpdk] lcore_mask": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "The single owner polls its own queue on the assigned application CPU. A second queue owner would leave packets unpolled.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "^    target = list\\(server\\.application\\)$"
+    },
+    {
+     "file": "stacks/fstack/lib/ff_init.c",
+     "regex": "if \\(pc->nb_lcores != 1 \\|\\|\\n\\s*pc->lcore_list\\[0\\] != ff_global_cfg\\.dpdk\\.proc_lcore\\[0\\]\\)"
+    }
+   ]
+  },
+  "[dpdk] allow": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Limit EAL to the assigned port. Probing another mlx5 port could take its traffic away from the kernel.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "# runs in its discovery namespace\\. Elsewhere EAL is told the one port:"
+    },
+    {
+     "file": "launch/stack_fstack.py",
+     "regex": "if line\\.startswith\\(\"allow=\"\\)"
+    }
+   ]
+  },
+  "[dpdk] mtu_enable (jumbo frames)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "The launcher enables MTU configuration only above 1500 and uses the requested MTU for the port and buffer sizing. One large buffer per frame preserves the 1,024-frame queue capacity.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "if server\\.mtu == MTU else \\(f\"mtu_enable=1"
+    },
+    {
+     "file": "launch/stacks/__init__.py",
+     "regex": "^MTU = 1500$"
+    }
+   ]
+  },
+  "[dpdk] max_mtu (jumbo frames)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "The launcher enables MTU configuration only above 1500 and uses the requested MTU for the port and buffer sizing. One large buffer per frame preserves the 1,024-frame queue capacity.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "if server\\.mtu == MTU else \\(f\"mtu_enable=1"
+    },
+    {
+     "file": "launch/stacks/__init__.py",
+     "regex": "^MTU = 1500$"
+    }
+   ]
+  },
+  "[port0] mtu (jumbo frames)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "The launcher enables MTU configuration only above 1500 and uses the requested MTU for the port and buffer sizing. One large buffer per frame preserves the 1,024-frame queue capacity.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "if server\\.mtu == MTU else \\(f\"mtu_enable=1"
+    },
+    {
+     "file": "launch/stacks/__init__.py",
+     "regex": "^MTU = 1500$"
+    }
+   ]
+  },
+  "[port0] addr": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Use the assigned server address and prefix instead of the sample network. The launcher derives the mask and broadcast address from that prefix and uses the client as the gateway.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "return ipaddress\\.IPv4Network\\(\\(self\\.address, self\\.prefix\\), strict=False\\)"
     },
     {
      "file": "launch/stacks/native.py",
-     "regex": "^        mbufs = \"\" if server\\.buffers is None else \\($"
+     "regex": "# The client's address, the gateway of a stack that insists on one\\."
+    }
+   ]
+  },
+  "[port0] netmask": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Use the assigned server address and prefix instead of the sample network. The launcher derives the mask and broadcast address from that prefix and uses the client as the gateway.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "return ipaddress\\.IPv4Network\\(\\(self\\.address, self\\.prefix\\), strict=False\\)"
+    },
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "# The client's address, the gateway of a stack that insists on one\\."
+    }
+   ]
+  },
+  "[port0] broadcast": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Use the assigned server address and prefix instead of the sample network. The launcher derives the mask and broadcast address from that prefix and uses the client as the gateway.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "return ipaddress\\.IPv4Network\\(\\(self\\.address, self\\.prefix\\), strict=False\\)"
+    },
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "# The client's address, the gateway of a stack that insists on one\\."
+    }
+   ]
+  },
+  "[port0] gateway": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Use the assigned server address and prefix instead of the sample network. The launcher derives the mask and broadcast address from that prefix and uses the client as the gateway.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "return ipaddress\\.IPv4Network\\(\\(self\\.address, self\\.prefix\\), strict=False\\)"
+    },
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "# The client's address, the gateway of a stack that insists on one\\."
+    }
+   ]
+  },
+  "kern.ipc.maxsockbuf (SPDK)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "FreeBSD reserves part of the socket budget for mbuf overhead. The launcher doubles the limit so SPDK can request 32 MiB per direction.",
+   "cites": [
+    {
+     "file": "launch/app_spdk.py",
+     "regex": "^    # the campaign's rule for every stack\\n    buffers = 32 << 20$"
+    },
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "^        buffers = (\\d+) if server\\.buffers is None else server\\.buffers$\\n        maxsockbuf = buffers if server\\.buffers is None else 2 \\* buffers$[\\s\\S]*?(?:^|\\\\n)kern\\.ipc\\.maxsockbuf=\\{maxsockbuf\\}(?=\\\\n|$)"
+    },
+    {
+     "file": "stacks/fstack/freebsd/kern/uipc_sockbuf.c",
+     "regex": "^#define\\s+BUF_MAX_ADJ\\(_sz\\).*MCLBYTES / \\(MSIZE \\+ MCLBYTES\\)"
+    }
+   ]
+  },
+  "net.inet.tcp.sendbuf_max (SPDK)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "The campaign gives SPDK 32 MiB per connection in each direction on every stack. The launcher raises the TCP limit only when the server specifies a buffer size.",
+   "cites": [
+    {
+     "file": "launch/app_spdk.py",
+     "regex": "^    # the campaign's rule for every stack\\n    buffers = 32 << 20$"
+    },
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "^        buffers = (\\d+) if server\\.buffers is None else server\\.buffers$[\\s\\S]*?(?:^|\\\\n)net\\.inet\\.tcp\\.sendbuf_max=\\{buffers\\}(?=\\\\n|$)"
+    }
+   ]
+  },
+  "net.inet.tcp.recvbuf_max (SPDK)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "The campaign gives SPDK 32 MiB per connection in each direction on every stack. The launcher raises the TCP limit only when the server specifies a buffer size.",
+   "cites": [
+    {
+     "file": "launch/app_spdk.py",
+     "regex": "^    # the campaign's rule for every stack\\n    buffers = 32 << 20$"
+    },
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "^        buffers = (\\d+) if server\\.buffers is None else server\\.buffers$[\\s\\S]*?(?:^|\\\\n)net\\.inet\\.tcp\\.recvbuf_max=\\{buffers\\}(?=\\\\n|$)"
     }
    ]
   }
