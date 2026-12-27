@@ -49,6 +49,8 @@ let
       # ntcp's loopback link ("io": "loopback-pair"), which tests.loopback runs on.
     , ntcp_rx_poll_window ? false
     , ntcp_loopback ? true
+      # ntcp's latency recorder (stacks/ntcp makeNtcp's latency_record).
+    , ntcp_latency_record ? false
       # -fPIC archives (this one and the executor's), for consumers that link
       # a PIE with another compiler than this one.
     , pic ? false
@@ -64,6 +66,8 @@ let
         "ntcp_loopback is only for the ntcp backend";
       assert pkgs.lib.assertMsg (!ntcp_rx_poll_window || backend == "ntcp")
         "ntcp_rx_poll_window requires the ntcp backend";
+      assert pkgs.lib.assertMsg (!ntcp_latency_record || backend == "ntcp")
+        "ntcp_latency_record requires the ntcp backend";
       assert pkgs.lib.assertMsg (!latency_trace || backend != "rdma")
         "the rdma backend has no latency trace";
       let
@@ -101,6 +105,7 @@ let
             ntcp.makeNtcp ({ inherit profiling sanitizer build_type compiler; }
               // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; }
               // pkgs.lib.optionalAttrs ntcp_rx_poll_window { rx_poll_window = true; }
+              // pkgs.lib.optionalAttrs ntcp_latency_record { latency_record = true; }
               // pkgs.lib.optionalAttrs (!ntcp_loopback) { loopback = false; })
           else if backend == "rdma" then
             assert rdma != null;
@@ -258,12 +263,13 @@ let
     , seastarPrivateAllocator ? false
     , ntcp_rx_poll_window ? false
     , ntcp_loopback ? true
+    , ntcp_latency_record ? false
     , pic ? false
     , ix_tcp_fin_wait_timeout_ms ? null
     }:
     let
       socketMuxLib = makeSocketMuxLib {
-        inherit profiling tracepoint latency_trace sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window pic ix_tcp_fin_wait_timeout_ms;
+        inherit profiling tracepoint latency_trace sanitizer build_type backend compiler local_dev seastarPrivateAllocator ntcp_loopback ntcp_rx_poll_window ntcp_latency_record pic ix_tcp_fin_wait_timeout_ms;
       };
     in
     let
