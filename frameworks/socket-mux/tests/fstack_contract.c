@@ -36,7 +36,13 @@ static char so_snd[SNDBUF], wire[64];
 static size_t queued, sent;
 static int window_closed, run_error;
 
-int simulated_init_single(int argc, char *const argv[]) { (void)argc; (void)argv; return 0; }
+int simulated_init_single(int argc, char *const argv[])
+{
+    assert(argc == 4 && !argv[argc]);
+    assert(!strcmp(argv[0], "simulated") && !strcmp(argv[1], "--conf=fstack.ini"));
+    assert(!strcmp(argv[2], "--proc-id=0") && !strcmp(argv[3], "--proc-type=primary"));
+    return 0;
+}
 int simulated_run_once(void)
 {
     ++runs;
@@ -255,7 +261,8 @@ int main(int argc, char **argv)
     ERROR(mux_epoll_ctl(EP, EPOLL_CTL_ADD, FD, &ev), EOPNOTSUPP); /* refused first */
     simulated_curthread = (struct thread *)(void *)&thread_marker;
     char program[] = "simulated";
-    struct mux_initializer init = {.program = program};
+    char *args[] = {"--conf=fstack.ini", "--proc-id=0", "--proc-type=primary"};
+    struct mux_initializer init = {.program = program, .argc = 3, .argv = args};
     assert(mux_init(&init) == 0);
     struct fstack_thread_initializer worker = {.index = 0};
     assert(mux_thread_init(&worker) == 0);
