@@ -1947,6 +1947,8 @@ def relay_exchange(name, relay_factory, seconds=10):
         serving.start()
         relay = relay_factory(ports)
         try:
+            # As in the guest, wait for both upstream listeners before the client connects.
+            peer.control(upstream.control_path, dict(op="ping"), peer.CONTROL_SECONDS)
             client = peer.Client(argparse.Namespace(
                 case=name, case_id=name, control=str(upstream.control_path), address="127.0.0.1",
                 haproxy_address="127.0.0.1", ports=json.dumps(ports), owners=1, seconds=seconds,
@@ -2075,7 +2077,8 @@ class BackpressureTest(unittest.TestCase):
     def exchange(self, name, **options):
         details, error, seconds, _ = relay_exchange(name, lambda ports: HoldingRelay(ports, **options),
                                                     self.deadlines[name])
-        self.assertLess(seconds, self.deadlines[name])
+        self.assertLess(seconds, self.deadlines[name],
+                        f"exchange returned error={error!r}, details={details!r}")
         return details, error
 
     def sizes(self, details):
