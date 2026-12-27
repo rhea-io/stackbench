@@ -11,7 +11,7 @@ Authors' version: commit [550bf28](https://github.com/ix-project/ix/tree/550bf28
 | I1 | Build IX as a C library | ✓ | [6c7a131](https://github.com/rhea-io/stackbench/commit/6c7a13184) |
 | I2 | Run IX inside the application, without a kernel module | ✓ | [f7c6b11](https://github.com/rhea-io/stackbench/commit/f7c6b1142) |
 | I3 | Map large memory pages directly | ✓ | [8c73178](https://github.com/rhea-io/stackbench/commit/8c731784b) |
-| I4 | Drive the network card through DPDK | ✓ | [36d5266](https://github.com/rhea-io/stackbench/commit/36d52660b) |
+| I4 | Drive the network card through DPDK | ✓ | [36d5266](https://github.com/rhea-io/stackbench/commit/36d52660b), [ca554a1](https://github.com/rhea-io/stackbench/commit/ca554a164) |
 | I5 | Give C applications sockets and `epoll` | ✓ | [f2478ff](https://github.com/rhea-io/stackbench/commit/f2478ff82) |
 | **Improvements** | none | | |
 
@@ -59,7 +59,9 @@ None. The code of IX's TCP is the authors', line by line.
 ### I4 · Drive the network card through DPDK
 - **Reason:** the authors wrote drivers for two families of Intel cards; ours is an NVIDIA ConnectX.
 - **Change:** use DPDK's drivers and packet buffers instead, in the authors' numbers and sizes. As on all stacks, the card has 1,024 slots each way and doesn't merge packets. As the authors do, we drop packets with a bad checksum and spread TCP and UDP over the processors by address and port.
-- **Commit:** [36d5266](https://github.com/rhea-io/stackbench/commit/36d52660b)
+- **Corrected later:** the change also dropped IX's own answer to a client that closes first; the client waited for its end and IX kept the connection for good. IX sends the authors' reset again.
+- **Test:** `client_close`: 24 clients close after a request, and each gets one reset at the number it expects.
+- **Commit:** [36d5266](https://github.com/rhea-io/stackbench/commit/36d52660b), [ca554a1](https://github.com/rhea-io/stackbench/commit/ca554a164)
 
 ### I5 · Give C applications sockets and `epoll`
 - **Reason:** IX has an interface of its own, and its ports stand in a configuration file; our applications open ports while they run and expect socket calls.
