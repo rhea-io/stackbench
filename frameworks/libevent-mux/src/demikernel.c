@@ -10,6 +10,7 @@
 #include "evmap-internal.h"
 #include <demi/libos.h>
 #include <demi/sga.h>
+#include <demi/wait.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -19,33 +20,35 @@
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
-/* Native qds are unchanged. Native close frees a connection's or unbound
- * socket's qd, which native may hand out again; its record is released only
- * once every token on it completed. Quarantined (uncertain) ownership defers
- * native close, so native keeps that qd and never hands it out again; like
- * listener qds, failed closes and unproven accept reservations, its record
- * consumes admission until exit. Ownership that becomes uncertain only after
- * native close cannot keep the freed qd: native reusing it is fatal. */
+/* Native qds are unchanged. The end of a native close frees the qd, which
+ * native may hand out again at once; its record is released only once every
+ * token on it completed. A push whose submission failed defers native close,
+ * so native keeps that qd and never hands it out again; like failed closes,
+ * its record consumes admission until exit. */
 #define QD_FIRST 500
 #define QD_COUNT 4096
 #define QD_END (QD_FIRST + QD_COUNT)
 #define BASE_LIMIT 64
+/* Most results one poll takes; the rest wait natively for the next one. */
+#define BATCH 256
 struct socket_state {
     enum { UNUSED, SOCKET, LISTENER, CONNECTION } kind;
     int error, pending_error, accepted;
-    bool rx_pending, tx_pending, rx_held, rx_valid, tx_held, tx_retry, eof;
-    bool rx_quarantined, tx_quarantined;
+    bool rx_pending, tx_pending, close_pending, tx_held, eof;
     bool retiring, close_started, orphan, detached, tx_releasable, qd_freed;
     struct linger linger;
-    demi_qtoken_t rx_token, tx_token;
-    demi_sgarray_t rx, tx;
-    size_t rx_offset;
+    demi_qtoken_t rx_token, tx_token, close_token;
+    demi_sgaseg_t tx; /* One segment, held until its push completes. */
+    uint32_t rx_segment; /* The first segment of rx with unread bytes, */
+    size_t rx_offset; /* and how many of its bytes were read. */
+    demi_sgarray_t rx; /* What one pop brought, freed once all is read. */
 };
 struct native_base {
     struct native_base *next;
@@ -67,6 +70,7 @@ static uint64_t now_ns(void);
 static int drain_retired(void);
 static int retire(int fd, struct socket_state *s);
 static int begin_close(int fd, struct socket_state *s);
+static int poll_native(void);
 
 static int fail(int error) { errno = error; return -1; }
 static int result(int error) { return error ? fail(error) : 0; }
@@ -100,12 +104,16 @@ static void terminal(struct socket_state *s, int error)
 }
 static struct socket_state *adopt(int fd, int kind)
 {
-    /* Native may reuse a freed qd before its closed record was drained. Native
-     * close ended that record's POP, which completes in the next poll: collect
-     * it now. A record that stays, also after a failed poll, is fatal below. */
-    if (fd >= QD_FIRST && fd < QD_END && sockets[fd].qd_freed) {
-        if (sockets[fd].rx_pending) (void)demi_poll();
+    /* Native may hand out the qd of a closed socket before the last results of
+     * that one are in. It has ended their operations, so the next polls bring
+     * them; a child comes in the middle of a poll, which has delivered the
+     * other results. A record that stays is fatal below. */
+    if (fd >= QD_FIRST && fd < QD_END && sockets[fd].retiring) {
         retire(fd, &sockets[fd]);
+        for (int i = 0; kind == SOCKET && i < 100 && sockets[fd].kind; ++i) {
+            if (poll_native()) break;
+            retire(fd, &sockets[fd]);
+        }
     }
     if (fd < QD_FIRST || fd >= QD_END || sockets[fd].kind) {
         /* An invalid native qd cannot be indexed safely, nor can a record with
@@ -123,8 +131,28 @@ static int free_sga(demi_sgarray_t *sga)
 {
     if (worker()) return -1;
     int rc = demi_sgafree(sga);
-    if (!rc) memset(sga, 0, sizeof(*sga));
+    if (!rc) sga->sga_numsegs = 0;
     return result(rc);
+}
+/* A native array holds 20 segments: what is sent is kept as its one segment. */
+static demi_sgarray_t one_segment(demi_sgaseg_t segment)
+{
+    demi_sgarray_t sga;
+    sga.sga_numsegs = 1;
+    sga.segments[0] = segment;
+    return sga;
+}
+static int free_tx(struct socket_state *s)
+{
+    demi_sgarray_t sga = one_segment(s->tx);
+    return free_sga(&sga);
+}
+static int submit_push(int fd, struct socket_state *s)
+{
+    demi_sgarray_t sga = one_segment(s->tx);
+    int rc = demi_push(&s->tx_token, fd, &sga);
+    s->tx_pending = !rc;
+    return rc;
 }
 int stack_exec_backend_init(const char *program, int argc, char **argv)
 {
@@ -152,7 +180,9 @@ int stack_exec_backend_init(const char *program, int argc, char **argv)
     }
     init_owner = pthread_self();
     native_args = args; native_argc = argc + 1;
-    int rc = demi_init(argc + 1, args);
+    struct demi_args native = {.argc = argc + 1, .argv = args};
+    int rc = demi_init(&native);
+    if (rc < 0) rc = -rc; /* Unlike the other native APIs, most errors are negative. */
     if (!rc && (rte_lcore_count() != 1 || rte_lcore_id() != rte_get_main_lcore() ||
                 !rte_lcore_is_enabled(rte_lcore_id()))) rc = EOPNOTSUPP;
     atomic_store(&lifecycle, rc ? 3 : 2);
@@ -240,14 +270,14 @@ static int begin_close(int fd, struct socket_state *s)
         else s->detached = true;
     }
     /* Accepted bytes, including EBUSY retries, must precede FIN. An ambiguous
-     * PUSH retains its SGA/token and therefore defers close until process exit,
-     * as does any quarantine: native must keep, never reuse, that qd. */
-    if (!s->close_started && (!s->tx_held || s->tx_releasable) &&
-        !s->rx_quarantined && !s->tx_quarantined) {
+     * PUSH retains its buffer and therefore defers close until process exit:
+     * native must keep, never reuse, that qd. Native demi_close would wait for
+     * the peer's FIN and TIME_WAIT, and all other sockets with it. */
+    if (!s->close_started && (!s->tx_held || s->tx_releasable)) {
         s->close_started = true; /* One native attempt, including errors. */
-        int rc = demi_close(fd);
+        int rc = demi_async_close(&s->close_token, fd);
         if (rc) { terminal(s, rc); error = rc; }
-        else s->qd_freed = s->kind != LISTENER; /* Native keeps listener qds. */
+        else s->close_pending = true;
     }
     return result(error);
 }
@@ -279,132 +309,130 @@ static int getname(int fd, struct sockaddr *addr, socklen_t *len, bool peer)
 {
     if (!lookup(fd)) return -1;
     if (!addr || !len) return fail(EFAULT);
-    return result(peer ? demi_getpeername(fd, addr, len) : demi_getsockname(fd, addr, len));
+    /* Native demi_getpeername reads and writes beyond an address if it is
+     * given a larger buffer. */
+    struct sockaddr_in name;
+    socklen_t size = sizeof(name);
+    int rc = peer ? demi_getpeername(fd, (struct sockaddr *)&name, &size) :
+                    demi_getsockname(fd, (struct sockaddr *)&name, &size);
+    if (rc) return fail(rc);
+    memcpy(addr, &name, *len < sizeof(name) ? *len : sizeof(name));
+    *len = sizeof(name);
+    return 0;
 }
 int lem_getsockname(int fd, struct sockaddr *addr, socklen_t *len)
 { return getname(fd, addr, len, false); }
 int lem_getpeername(int fd, struct sockaddr *addr, socklen_t *len)
 { return getname(fd, addr, len, true); }
 
-/* Only demi_poll runs the stack; this looks whether it completed the token.
- * EAGAIN never consumes a token. Any other failure leaves ownership
- * quarantined and terminal. Close cannot cancel that ownership obligation. */
-static int completion(int fd, struct socket_state *s, bool tx, demi_qresult_t *qr)
+/* Whether this result answers the token. A result of another kind would mean
+ * that native and this table disagree about who owns what. */
+static bool answers(bool *pending, demi_qtoken_t token, const demi_qresult_t *qr, demi_opcode_t expected)
 {
-    if (worker()) return -1;
-    demi_qtoken_t token = tx ? s->tx_token : s->rx_token;
-    int rc = demi_try_wait(qr, token);
-    if (rc == EAGAIN) return 0;
-    if (rc) {
-        if (tx) s->tx_quarantined = true;
-        else s->rx_quarantined = true;
-        terminal(s, rc);
-        return -1;
+    if (!*pending || token != qr->qr_qt) return false;
+    if (qr->qr_opcode != expected && qr->qr_opcode != DEMI_OPC_FAILED) {
+        fprintf(stderr, "demikernel: qd %d: a result of kind %d instead of %d\n", qr->qr_qd, (int)qr->qr_opcode, (int)expected);
+        abort();
     }
-    if (tx) s->tx_pending = false;
-    else s->rx_pending = false;
-    demi_opcode_t expected = tx ? DEMI_OPC_PUSH :
-        s->kind == LISTENER ? DEMI_OPC_ACCEPT : DEMI_OPC_POP;
-    if (qr->qr_qd != fd || qr->qr_qt != token ||
-        (qr->qr_opcode != expected && qr->qr_opcode != DEMI_OPC_FAILED) ||
-        (qr->qr_opcode == expected && qr->qr_ret)) {
-        /* A corrupt ABI result cannot safely be freed or interpreted. */
-        if (tx) s->tx_quarantined = true;
-        else s->rx_quarantined = true;
-        terminal(s, EPROTO); fatal = EPROTO; return -1;
-    }
-    if (qr->qr_opcode == DEMI_OPC_FAILED && qr->qr_ret <= 0) {
-        if (tx) s->tx_quarantined = true;
-        else s->rx_quarantined = true;
-        terminal(s, EPROTO); return -1;
-    }
-    return 1;
+    *pending = false;
+    return true;
 }
-static void progress_socket(int fd, struct socket_state *s)
+static void received(struct socket_state *s, const demi_qresult_t *qr)
 {
-    if (worker()) return;
-    demi_qresult_t qr;
-    /* Terminal application status does not cancel independent native tokens. */
-    if (s->rx_pending && !s->rx_quarantined && completion(fd, s, false, &qr) == 1) {
-        /* The native accept coroutine frees its child on a FAILED completion. */
-        if (s->kind == LISTENER) --reserved;
-        if (qr.qr_opcode == DEMI_OPC_FAILED) {
-            /* After native close a POP ends with ECANCELED or its own error:
-             * the end of this closed record, never another socket's error. */
-            if (!s->qd_freed) terminal(s, qr.qr_ret);
-        } else if (s->kind == LISTENER) {
-            if (!adopt(qr.qr_value.ares.qd, CONNECTION)) terminal(s, fatal);
-            else {
-                s->accepted = qr.qr_value.ares.qd;
-                sockets[s->accepted].linger = s->linger;
-            }
-        } else {
-            s->rx = qr.qr_value.sga;
-            s->rx_held = true;
-            s->rx_valid = false;
-            s->rx_offset = 0;
-            if (s->rx.sga_numsegs != 1 ||
-                (s->rx.sga_segs[0].sgaseg_len && !s->rx.sga_segs[0].sgaseg_buf)) {
-                s->rx_quarantined = true;
-                terminal(s, EPROTO);
-            } else if (!s->rx.sga_segs[0].sgaseg_len) {
-                s->eof = true;
-                if (free_sga(&s->rx)) terminal(s, errno);
-                else s->rx_held = false;
-            } else s->rx_valid = true;
+    /* After native close a POP ends with EBADF or its own error, which nobody
+     * reads: it goes with this closed record, never to another socket. */
+    if (qr->qr_opcode == DEMI_OPC_FAILED) {
+        terminal(s, qr->qr_ret > 0 ? (int)qr->qr_ret : EIO);
+        return;
+    }
+    s->rx = qr->qr_value.sga;
+    s->rx_segment = 0;
+    s->rx_offset = 0;
+    uint32_t n = s->rx.sga_numsegs;
+    if (!n || n > DEMI_SGARRAY_MAXSIZE) {
+        s->rx.sga_numsegs = 0;
+        terminal(s, EPROTO);
+    } else if (!s->rx.segments[n - 1].data_len_bytes) {
+        /* The peer's FIN: an empty segment, alone or behind the last data. */
+        s->eof = true;
+        if (n == 1 && free_sga(&s->rx)) terminal(s, errno);
+    }
+}
+static void sent(int fd, struct socket_state *s, const demi_qresult_t *qr)
+{
+    if (qr->qr_opcode != DEMI_OPC_FAILED) s->tx_releasable = true;
+    else if (qr->qr_ret != EBUSY) {
+        terminal(s, qr->qr_ret > 0 ? (int)qr->qr_ret : EIO);
+        s->tx_releasable = true;
+    } else if (s->error && !s->retiring) {
+        /* EBUSY proved rejection; abandoning this retry releases our buffer. */
+        s->tx_releasable = true;
+    } else {
+        /* Native EBUSY completion means no admission. Retain and retry the
+         * same owned prefix, never report issuance as PUSH completion. */
+        int rc = submit_push(fd, s);
+        if (rc) terminal(s, rc); /* Submission failures are not proven no-effect. */
+    }
+}
+static void release_tx(struct socket_state *s)
+{
+    if (!s->tx_held || !s->tx_releasable) return;
+    if (free_tx(s)) terminal(s, errno);
+    else s->tx_held = s->tx_releasable = false;
+}
+static void deliver(const demi_qresult_t *qr)
+{
+    int fd = qr->qr_qd;
+    struct socket_state *s = fd >= QD_FIRST && fd < QD_END ? &sockets[fd] : NULL;
+    if (s && s->kind == CONNECTION && answers(&s->rx_pending, s->rx_token, qr, DEMI_OPC_POP)) received(s, qr);
+    else if (s && answers(&s->tx_pending, s->tx_token, qr, DEMI_OPC_PUSH)) sent(fd, s, qr);
+    else if (s && s->kind == LISTENER && answers(&s->rx_pending, s->rx_token, qr, DEMI_OPC_ACCEPT)) {
+        --reserved;
+        if (qr->qr_opcode == DEMI_OPC_FAILED) terminal(s, qr->qr_ret > 0 ? (int)qr->qr_ret : EIO);
+        else if (!adopt(qr->qr_value.ares.qd, CONNECTION)) terminal(s, fatal);
+        else {
+            s->accepted = qr->qr_value.ares.qd;
+            sockets[s->accepted].linger = s->linger;
         }
+    } else if (s && answers(&s->close_pending, s->close_token, qr, DEMI_OPC_CLOSE)) {
+        if (qr->qr_opcode == DEMI_OPC_FAILED) terminal(s, qr->qr_ret > 0 ? (int)qr->qr_ret : EIO);
+        else s->qd_freed = true;
+    } else {
+        fprintf(stderr, "demikernel: qd %d: a result nobody waits for\n", fd);
+        abort();
     }
-    if (s->tx_pending && !s->tx_quarantined && completion(fd, s, true, &qr) == 1) {
-        if (qr.qr_opcode == DEMI_OPC_FAILED && qr.qr_ret == EBUSY) {
-            /* Native EBUSY completion means no admission. Retain and retry the
-             * same owned prefix, never report issuance as PUSH completion. */
-            s->tx_retry = true;
-        } else {
-            if (qr.qr_opcode == DEMI_OPC_FAILED) terminal(s, qr.qr_ret);
-            s->tx_releasable = true;
-        }
-    }
-    if (s->tx_retry) {
-        s->tx_retry = false;
-        if (s->error && !s->retiring) {
-            /* EBUSY proved rejection; abandoning this retry releases our SGA. */
-            s->tx_releasable = true;
-        } else {
-            int rc = demi_push(&s->tx_token, fd, &s->tx);
-            if (rc) terminal(s, rc); /* Submission failures are not proven no-effect. */
-            else s->tx_pending = true;
-        }
-    }
-    if (s->tx_held && s->tx_releasable) {
-        if (free_sga(&s->tx)) terminal(s, errno);
-        else s->tx_held = s->tx_releasable = false;
-    }
+    release_tx(s);
+}
+/* The only call that runs the stack, once, and the only one that brings
+ * results. A child may have the qd of a socket closed before, whose own
+ * results are in the same batch: accepts come last. */
+static int poll_native(void)
+{
+    static const struct timespec no_wait;
+    static demi_qresult_t batch[BATCH];
+    int count = 0, accepts = 0;
+    int rc = demi_wait_next_n(batch, BATCH, &count, &no_wait);
+    for (int i = 0; i < count; ++i)
+        if (batch[i].qr_opcode == DEMI_OPC_ACCEPT) ++accepts;
+        else deliver(&batch[i]);
+    for (int i = 0; accepts; ++i)
+        if (batch[i].qr_opcode == DEMI_OPC_ACCEPT) { --accepts; deliver(&batch[i]); }
+    return rc == ETIMEDOUT ? 0 : rc; /* No result yet. */
 }
 /* Before EAGAIN for a pending token: a caller that only repeats its call, with
  * no event loop between, still gets the stack run once per call. */
-static int drive(int fd, struct socket_state *s)
-{
-    int rc = demi_poll();
-    if (rc) return fail(rc);
-    progress_socket(fd, s);
-    return 0;
-}
+static int drive(void) { return result(poll_native()); }
 /* Drain only proven completions. SGAs are adapter-owned, never exposed to
  * callbacks. A record is released once native close freed its qd and its
- * tokens and SGAs are collected; uncertain native ownership remains until exit. */
+ * tokens and SGAs are collected; a push in doubt keeps it until exit. */
 static int retire(int fd, struct socket_state *s)
 {
     int error = 0;
-    progress_socket(fd, s);
+    release_tx(s); /* Again, if it failed when the push completed. */
     /* Also transfers late ACCEPT children into independent slots. */
     if (begin_close(fd, s)) error = errno;
-    if (s->rx_held && !s->rx_quarantined) {
-        if (free_sga(&s->rx)) {
-            if (!error) error = errno;
-        } else s->rx_held = s->rx_valid = false;
-    }
-    if (s->qd_freed && s->detached && !s->rx_pending && !s->tx_pending && !s->rx_held &&
-        !s->tx_held && !s->tx_retry && !s->rx_quarantined && !s->tx_quarantined) {
+    if (s->rx.sga_numsegs && free_sga(&s->rx) && !error) error = errno;
+    if (s->qd_freed && s->detached && !s->rx_pending && !s->rx.sga_numsegs && !s->tx_held) {
         *s = (struct socket_state){0};
         --admitted;
     }
@@ -424,16 +452,14 @@ static int drain_retired(void)
 static int arm_read(int fd, struct socket_state *s)
 {
     /* Most calls end here: every round asks for every connection. */
-    if (s->retiring || s->orphan || s->error || s->eof || s->rx_pending || s->rx_held || s->accepted >= 0) return 0;
+    if (s->retiring || s->orphan || s->error || s->eof || s->rx_pending || s->rx.sga_numsegs || s->accepted >= 0) return 0;
     if (worker()) return -1;
     int rc;
     if (s->kind == LISTENER) {
         if (fatal) return fail(fatal);
         if (admitted + reserved == QD_COUNT) return fail(EMFILE);
-        /* Original accept allocates a child before scheduling. A submission
-         * error has no completion to prove that child's reclamation. */
-        ++reserved;
         rc = demi_accept(&s->rx_token, fd);
+        if (!rc) ++reserved; /* The child's place. */
     } else if (s->kind == CONNECTION) rc = demi_pop(&s->rx_token, fd);
     else return fail(ENOTCONN);
     if (rc) { terminal(s, rc); return fail(rc); }
@@ -446,8 +472,7 @@ int lem_accept(int fd, struct sockaddr *addr, socklen_t *len)
     if (!s) return -1;
     if (s->kind != LISTENER) return fail(EINVAL);
     if (addr && !len) return fail(EFAULT);
-    progress_socket(fd, s);
-    if (s->rx_pending && drive(fd, s)) return -1;
+    if (s->rx_pending && drive()) return -1;
     if (s->accepted < 0) {
         if (s->error) return fail(s->error);
         if (arm_read(fd, s)) return -1;
@@ -475,22 +500,27 @@ ssize_t lem_recvfrom(int fd, void *buf, size_t len, int flags,
     if (flags & ~(MSG_PEEK | MSG_DONTWAIT)) return fail(EOPNOTSUPP);
     if (addr && lem_getpeername(fd, addr, addrlen)) return -1;
     if (!len) return 0;
-    progress_socket(fd, s);
-    if (s->rx_pending && drive(fd, s)) return -1;
-    /* Deliver already-completed bytes before a later terminal TX error. */
-    if (s->rx_held && s->rx_valid) {
-        size_t n = s->rx.sga_segs[0].sgaseg_len - s->rx_offset;
-        if (n > len) n = len;
-        memcpy(buf, (char *)s->rx.sga_segs[0].sgaseg_buf + s->rx_offset, n);
-        if (!(flags & MSG_PEEK)) {
-            s->rx_offset += n;
-            if (s->rx_offset == s->rx.sga_segs[0].sgaseg_len) {
-                s->rx_valid = false;
-                if (free_sga(&s->rx)) terminal(s, errno);
-                else s->rx_held = false;
-            }
+    if (s->rx_pending && drive()) return -1;
+    /* Deliver already-completed bytes before a later terminal TX error. The
+     * segments end where the peer's frames did, and are read as one stream. */
+    if (s->rx.sga_numsegs) {
+        uint32_t segment = s->rx_segment;
+        size_t offset = s->rx_offset, done = 0;
+        while (segment < s->rx.sga_numsegs) {
+            size_t left = s->rx.segments[segment].data_len_bytes - offset;
+            if (!left) { ++segment; offset = 0; continue; }
+            if (done == len) break;
+            size_t n = len - done < left ? len - done : left;
+            memcpy((char *)buf + done, (char *)s->rx.segments[segment].data_buf_ptr + offset, n);
+            done += n;
+            offset += n;
         }
-        return n;
+        if (!(flags & MSG_PEEK)) {
+            s->rx_segment = segment;
+            s->rx_offset = offset;
+            if (segment == s->rx.sga_numsegs && free_sga(&s->rx)) terminal(s, errno);
+        }
+        return done;
     }
     if (s->error) return fail(s->error);
     if (s->eof) return 0;
@@ -515,8 +545,7 @@ ssize_t lem_sendmsg(int fd, const struct msghdr *msg, int flags)
         total += v->iov_len;
     }
     if (!total) return 0;
-    progress_socket(fd, s);
-    if (s->tx_pending && drive(fd, s)) return -1;
+    if (s->tx_pending && drive()) return -1;
     if (s->error) return fail(s->error);
     if (s->tx_held) return fail(EAGAIN);
     size_t mss;
@@ -531,28 +560,27 @@ ssize_t lem_sendmsg(int fd, const struct msghdr *msg, int flags)
         if ((rc = demi_tcp_send_room(fd, &room))) return fail(rc);
         if (room) break;
         if (driven) return fail(EAGAIN);
-        if (drive(fd, s)) return -1;
+        if (drive()) return -1;
         if (s->error) return fail(s->error);
     }
     if (total > room) total = room;
-    s->tx = demi_sgaalloc(total);
-    if (!s->tx.sga_buf) return fail(ENOMEM);
-    s->tx_held = true;
-    if (s->tx.sga_numsegs != 1 || s->tx.sga_segs[0].sgaseg_len < total ||
-        !s->tx.sga_segs[0].sgaseg_buf) {
-        terminal(s, EPROTO); return fail(EPROTO);
+    demi_sgarray_t sga = demi_sgaalloc(total);
+    if (!sga.sga_numsegs) return fail(ENOMEM);
+    if (sga.sga_numsegs != 1 || sga.segments[0].data_len_bytes != total) {
+        (void)free_sga(&sga);
+        return fail(EPROTO);
     }
+    s->tx = sga.segments[0];
+    s->tx_held = true;
     size_t copied = 0;
     for (size_t i = 0; i < msg->msg_iovlen && copied < total; ++i) {
         size_t n = msg->msg_iov[i].iov_len;
         if (n > total - copied) n = total - copied;
-        if (n) memcpy((char *)s->tx.sga_segs[0].sgaseg_buf + copied, msg->msg_iov[i].iov_base, n);
+        if (n) memcpy((char *)s->tx.data_buf_ptr + copied, msg->msg_iov[i].iov_base, n);
         copied += n;
     }
-    s->tx.sga_segs[0].sgaseg_len = total;
-    rc = demi_push(&s->tx_token, fd, &s->tx);
+    rc = submit_push(fd, s);
     if (rc) { terminal(s, rc); return fail(rc); }
-    s->tx_pending = true;
     /* This is bounded adapter enqueue progress, NOT native PUSH completion.
      * Subsequent writes/readiness stay blocked until the completion succeeds. */
     return total;
@@ -592,7 +620,6 @@ int lem_getsockopt(int fd, int level, int name, void *value, socklen_t *len)
     if (level == IPPROTO_TCP && name == TCP_NODELAY) v = 1;
     else {
         if (level != SOL_SOCKET) return fail(ENOPROTOOPT);
-        progress_socket(fd, s);
         switch (name) {
         case SO_TYPE: v = SOCK_STREAM; break;
         case SO_ACCEPTCONN: v = s->kind == LISTENER; break;
@@ -689,31 +716,12 @@ int lem_backend_del(struct event_base *base, evutil_socket_t fd, short old, shor
     /* Token ownership belongs to the qd, not an event. Deletion cannot cancel. */
     return 0;
 }
-/* The tokens completed at the last look, by their low bits: a clear bit proves
- * a token pending. Tokens that share a bit cost a demi_try_wait, no more. */
-#define TOKEN_BITS 8192
-static uint64_t completed[TOKEN_BITS / 64];
-static int find_completed(void)
-{
-    demi_qtoken_t tokens[512];
-    const size_t max = sizeof(tokens) / sizeof(tokens[0]);
-    size_t count = 0;
-    int rc = demi_ready_qtokens(tokens, max, &count);
-    if (rc) return fail(rc);
-    /* A full list may lack some: then look at every token. */
-    memset(completed, count == max ? 0xff : 0, sizeof(completed));
-    for (size_t i = 0; i < count; ++i)
-        completed[tokens[i] % TOKEN_BITS / 64] |= UINT64_C(1) << tokens[i] % 64;
-    return 0;
-}
-static bool maybe_completed(demi_qtoken_t token)
-{ return completed[token % TOKEN_BITS / 64] >> token % 64 & 1; }
 static short readiness(struct socket_state *s)
 {
     if (s->retiring || s->orphan || !s->kind) return 0;
     if (s->error) return EV_READ | EV_WRITE;
     short events = 0;
-    if (s->rx_held || s->eof || s->accepted >= 0) events |= EV_READ;
+    if (s->rx.sga_numsegs || s->eof || s->accepted >= 0) events |= EV_READ;
     if (s->kind == CONNECTION && !s->tx_held) events |= EV_WRITE;
     return events;
 }
@@ -736,9 +744,9 @@ int lem_backend_dispatch(struct event_base *base, struct timeval *timeout)
     }
     do {
         if (worker()) return -1;
-        int rc = demi_poll();
+        int rc = poll_native();
         if (rc) return fail(rc);
-        if (drain_retired() || find_completed()) return -1;
+        if (drain_retired()) return -1;
         bool active = false;
         /* ponytail: bounded qd scan, 1.8 us a round at 256 qds; use an active list
          * if that is too much.
@@ -747,9 +755,7 @@ int lem_backend_dispatch(struct event_base *base, struct timeval *timeout)
         for (int fd = QD_FIRST; fd < high_qd; ++fd) {
             struct socket_state *s = &sockets[fd];
             if (!s->kind || s->retiring || s->orphan) continue;
-            if ((s->rx_pending && maybe_completed(s->rx_token)) ||
-                (s->tx_pending && maybe_completed(s->tx_token)) || s->tx_releasable)
-                progress_socket(fd, s);
+            release_tx(s); /* Only if it failed when the push completed. */
             /* A full accept budget must not stall unrelated ready sockets.
              * Explicit accept still reports EMFILE; native errors are unchanged. */
             if ((b->interests[fd] & EV_READ) &&

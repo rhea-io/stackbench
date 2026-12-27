@@ -4,6 +4,7 @@
 #include <stack_exec_backend.h>
 #include <stack_exec_demikernel.h>
 #include <demi/libos.h>
+#include <demi/wait.h>
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -12,11 +13,18 @@
 #include <stdio.h>
 
 #define ERROR(call, error) do { errno = 0; assert((call) == -1); assert(errno == (error)); } while (0)
+static int native_poll(void)
+{
+    const struct timespec no_wait = {0};
+    demi_qresult_t qr;
+    int count = 0;
+    return demi_wait_next_n(&qr, 1, &count, &no_wait);
+}
 static void *preinit(void *unused)
 {
     (void)unused;
     struct stack_worker_config config = {.cpu = -1};
-    assert(demi_poll() == ENOSYS);
+    assert(native_poll() == ENOSYS);
     ERROR(lem_socket(AF_INET, SOCK_STREAM, 0), ENODEV);
     ERROR(lem_close(500), ENODEV);
     ERROR(lem_bind(500, NULL, 0), ENODEV);
@@ -41,7 +49,7 @@ static void *preinit(void *unused)
     assert(stack_exec_backend_thread_fini() == -ENODEV);
     assert(stack_exec_demikernel_global_fini() == -ENODEV);
     ERROR(stack_exec_backend_listen(500, -1, &config), ENODEV);
-    assert(demi_poll() == ENOSYS);
+    assert(native_poll() == ENOSYS);
     return NULL;
 }
 static void *foreign(void *unused)
