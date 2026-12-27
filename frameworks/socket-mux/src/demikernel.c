@@ -54,6 +54,9 @@ static struct socket_state sockets[QLIMIT];
  * fill the RX ring. */
 static struct { int fd; struct token push; demi_sgarray_t tx; } more_pushes[SEND_SEGMENTS - 1];
 static int more_count;
+/* Native scheduler keys are slab indices. Zero is a valid key but never a
+ * qd. Keep the full-key hash for opaque tokens outside the direct table. */
+static uint16_t qt_fds[QT_MAP_CAP];
 static struct {
     demi_qtoken_t qt;
     uint16_t fd;
@@ -101,6 +104,10 @@ static uint32_t qt_hash(demi_qtoken_t qt)
 }
 static void qt_map_add(demi_qtoken_t qt, int fd)
 {
+    if (qt < QT_MAP_CAP) {
+        qt_fds[qt] = (uint16_t)fd;
+        return;
+    }
     uint32_t i = qt_hash(qt);
     while (qt_map[i].used) {
         if (qt_map[i].qt == qt) {
@@ -115,6 +122,7 @@ static void qt_map_add(demi_qtoken_t qt, int fd)
 }
 static int qt_map_find(demi_qtoken_t qt)
 {
+    if (qt < QT_MAP_CAP) return qt_fds[qt] ? qt_fds[qt] : -1;
     uint32_t i = qt_hash(qt);
     while (qt_map[i].used) {
         if (qt_map[i].qt == qt) return (int)qt_map[i].fd;
@@ -124,6 +132,10 @@ static int qt_map_find(demi_qtoken_t qt)
 }
 static void qt_map_del(demi_qtoken_t qt)
 {
+    if (qt < QT_MAP_CAP) {
+        qt_fds[qt] = 0;
+        return;
+    }
     uint32_t i = qt_hash(qt);
     while (qt_map[i].used && qt_map[i].qt != qt) i = (i + 1u) & QT_MAP_MASK;
     if (!qt_map[i].used) return;

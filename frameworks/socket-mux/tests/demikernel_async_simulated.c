@@ -209,8 +209,40 @@ static void *foreign(void *arg)
     assert(stack_exec_demikernel_global_fini() == -EPERM);
     return NULL;
 }
+static void token_lookup(void)
+{
+    const demi_qtoken_t last = QT_MAP_CAP - 1;
+    qt_map_add(0, QBASE);
+    qt_map_add(last, QLIMIT - 1);
+    assert(qt_map_find(0) == QBASE && qt_map_find(last) == QLIMIT - 1);
+    /* Ordinary slab keys must not occupy any hash slots. */
+    for (size_t i = 0; i < QT_MAP_CAP; ++i) assert(!qt_map[i].used);
+
+    /* The high bit alone and UINT64_MAX collide in the overflow hash. */
+    const demi_qtoken_t high = UINT64_C(1) << 63;
+    qt_map_add(high, QBASE + 1);
+    qt_map_add(QT_MAP_CAP, QBASE + 2);
+    qt_map_add(UINT64_MAX, QBASE + 3);
+    assert(qt_map_find(high) == QBASE + 1 && qt_map_find(QT_MAP_CAP) == QBASE + 2);
+    assert(qt_map_find(UINT64_MAX) == QBASE + 3 && qt_map_find(last) == QLIMIT - 1);
+    qt_map_del(high);
+    qt_map_del(high);
+    assert(qt_map_find(high) == -1 && qt_map_find(UINT64_MAX) == QBASE + 3);
+    assert(qt_map_find(0) == QBASE);
+    qt_map_add(UINT64_MAX, QBASE + 4);
+    assert(qt_map_find(UINT64_MAX) == QBASE + 4);
+    qt_map_del(UINT64_MAX);
+    qt_map_del(QT_MAP_CAP);
+    qt_map_del(last);
+    qt_map_del(0);
+    assert(qt_map_find(0) == -1 && qt_map_find(last) == -1);
+    qt_map_add(0, QBASE + 5);
+    assert(qt_map_find(0) == QBASE + 5);
+    qt_map_del(0);
+}
 int main(void)
 {
+    token_lookup();
     /* Test-only owner setup, not a substitute for native init. */
     atomic_store(&phase, 2); is_owner = worker = worker_used = 1;
     int listener = mux_socket(AF_INET, SOCK_STREAM, 0);
@@ -389,6 +421,18 @@ int main(void)
     assert(sockets[bad].terminal == EPROTO && !sockets[bad].connected);
     assert(!mux_getsockopt(bad, SOL_SOCKET, SO_ERROR, &error, &len) && error == EPROTO);
     assert(!mux_getsockopt(bad, SOL_SOCKET, SO_ERROR, &error, &len) && !error);
+    /* A malformed result quarantines only the submitted key, even when its
+     * reported token shares the low bits and belongs to another owner. */
+    int other = mux_socket(AF_INET, SOCK_STREAM, 0);
+    ERROR(mux_connect(other, (void *)&addr, sizeof(addr)), EINPROGRESS);
+    struct token *t = &sockets[other].connect;
+    demi_qtoken_t opaque = t->qt | (UINT64_C(1) << 63);
+    qt_map_add(opaque, bad);
+    finish(t, 0);
+    fake[t->qt].qr.qr_qt = opaque;
+    assert(!mux_sync() && t->quarantined && sockets[other].terminal == EPROTO);
+    assert(qt_map_find(t->qt) == -1 && qt_map_find(opaque) == bad);
+    qt_map_del(opaque);
     /* Deliberately retained terminal TX is owned, not a retry/free candidate. */
     assert(allocs == frees + 1);
     assert(!free_sga(&sockets[client].tx)); /* Test cleanup, never production fini. */
