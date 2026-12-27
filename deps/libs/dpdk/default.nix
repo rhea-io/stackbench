@@ -42,6 +42,7 @@ let
   machineOption = builtins.match ".*-D(cpu_instruction_set|machine)=([^ ]+).*" dpdk_option;
   machine = if machineOption == null then "native" else builtins.elemAt machineOption 1;
 in
+assert pkgs.lib.assertMsg (!latency_trace || legacy) "DPDK latency tracing requires version 25.07";
 selectedStdenv.mkDerivation ({
   name = "dpdk";
   src = {
