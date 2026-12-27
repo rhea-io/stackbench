@@ -35,16 +35,14 @@
 #define DEBUG_TIMER
 
 #include <ix/timer.h>
+#include <ix/errno.h>
 #include <ix/log.h>
 #include <ix/cpu.h>
 #include <ix/kstats.h>
 #include <ix/ethfg.h>
-#include <ix/log.h>
-
 #include <assert.h>
-#include <signal.h>
 #include <time.h>
-#include <errno.h>
+#include <ix/log.h>
 #include <stdio.h>
 
 #define WHEEL_SHIFT_LOG2	3
@@ -114,19 +112,13 @@ static void timer_insert(struct eth_fg *cur_fg, struct timerwheel *tw, struct ti
 {
 	uint64_t expire_us, delay_us;
 	int index, offset;
-	if (timer_pending(t)) {
-		raise(SIGSEGV);
-	}
 
 	/*
 	 * Round up to the next bucket because part of the time
 	 * between buckets has likely already passed.
 	 */
-	expire_us = max(tw->timer_pos, t->expires) + MIN_DELAY_US;
-	delay_us = expire_us - tw->timer_pos;
-
-	if (WHEEL_OFFSET(tw->timer_pos, 0) == WHEEL_OFFSET(expire_us, 0))
-		expire_us += MIN_DELAY_US;
+	expire_us = t->expires + MIN_DELAY_US;
+	delay_us = expire_us - tw->now_us;
 
 	/*
 	 * This code looks a little strange because it was optimized to
@@ -141,9 +133,6 @@ static void timer_insert(struct eth_fg *cur_fg, struct timerwheel *tw, struct ti
 		 >> WHEEL_SHIFT_LOG2);
 	offset = WHEEL_OFFSET(expire_us, index);
 
-	if (index >= WHEEL_COUNT || offset >= WHEEL_SIZE) {
-		log_err("invalid wheels, expires: %ld, now: %ld, delay_us: %ld, index: %d, offset: %d\n", expire_us, tw->now_us, delay_us, index, offset);
-	}
 	hlist_add_head(&tw->wheels[index][offset], &t->link);
 
 	if (cur_fg)
@@ -233,13 +222,9 @@ static void timer_run_bucket(struct timerwheel *tw, struct hlist_head *h)
 		t = hlist_entry(n, struct timer, link);
 		__timer_del(t);
 		KSTATS_PUSH(timer_handler, &save);
-
-		if (t->fg_id == -1) {
-			t->handler(t, NULL);
-		} else {
-			t->handler(t, fgs[t->fg_id]);
-		}
-
+		if (t->fg_id >= 0)
+			eth_fg_set_current(fgs[t->fg_id]);
+		t->handler(t, fgs[t->fg_id]);
 		KSTATS_POP(&save);
 	}
 	h->head = NULL;
@@ -260,18 +245,13 @@ static int timer_reinsert_bucket(struct timerwheel *tw, struct hlist_head *h, ui
 		count++;
 		if (timer_expired(tw, t)) {
 			KSTATS_PUSH(timer_handler, &save);
-
-			if (t->fg_id == -1) {
-				t->handler(t, NULL);
-			} else {
-				t->handler(t, fgs[t->fg_id]);
-			}
-
+			if (t->fg_id >= 0)
+				eth_fg_set_current(fgs[t->fg_id]);
+			t->handler(t, fgs[t->fg_id]);
 			KSTATS_POP(&save);
 			continue;
-		} else {
-			timer_insert(get_ethfg_from_id(t->fg_id), tw, t);
 		}
+		timer_insert(get_ethfg_from_id(t->fg_id), tw, t) ;
 	}
 	return count;
 }
@@ -285,7 +265,7 @@ static int timer_collapse(uint64_t pos)
 {
 	struct timerwheel *tw;
 	int wheel;
-	int count = 0;
+	int count;
 	KSTATS_VECTOR(timer_collapse);
 
 
@@ -317,7 +297,6 @@ void timer_run(void)
 	tw->now_us = rdtsc() / cycles_per_us;
 
 	for (; pos <= tw->now_us; pos += MIN_DELAY_US) {
-		tw->timer_pos = pos;
 		int high_off = WHEEL_OFFSET(pos, 0);
 
 		if (!high_off)
@@ -326,6 +305,7 @@ void timer_run(void)
 		timer_run_bucket(tw, &tw->wheels[0][high_off]);
 	}
 	tw->timer_pos = pos;
+	unset_current_fg();
 }
 
 
@@ -488,11 +468,11 @@ int timer_init_cpu(void)
 	return 0;
 }
 /**
- * ix_timer_init - global timer initialization
+ * timer_init - global timer initialization
  *
  * Returns 0 if successful, otherwise fail.
  */
-int ix_timer_init(void)
+int timer_init(void)
 {
 	int ret;
 
@@ -502,3 +482,4 @@ int ix_timer_init(void)
 
 	return 0;
 }
+

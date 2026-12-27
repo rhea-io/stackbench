@@ -60,7 +60,7 @@ void stats_check_reset(void);
 #else
 
 #define HISTOGRAM(name, min, max, buckets) static inline void stats_histogram_ ## name(int value) { }
-#define COUNTER(name) static inline void stats_counter_ ## name(__attribute__((unused)) int delta) { }
+#define COUNTER(name) static inline void stats_counter_ ## name(int delta) { }
 STATS
 #undef HISTOGRAM
 #undef COUNTER

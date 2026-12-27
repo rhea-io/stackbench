@@ -268,7 +268,7 @@ static inline void list_del(struct list_node *n)
  *	list_del_from(&parent->children, &child->list);
  *	parent->num_children--;
  */
-static inline void list_del_from(__attribute__ ((unused)) struct list_head *h, struct list_node *n)
+static inline void list_del_from(struct list_head *h, struct list_node *n)
 {
 #ifdef CCAN_LIST_DEBUG
 	{
@@ -734,3 +734,4 @@ static inline bool hlist_empty(struct hlist_head *h)
 #define hlist_for_each_safe(h, pos, tmp) 				\
 	for ((pos) = (h)->head; (pos) && ((tmp) = (pos)->next, 1);	\
 	     (pos) = (tmp))
+

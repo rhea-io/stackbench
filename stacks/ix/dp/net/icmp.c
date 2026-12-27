@@ -27,9 +27,8 @@
  * See RFC 792 for more details.
  */
 
-#include <ix/dpdk.h>
 #include <ix/stddef.h>
-#include <ix/ethqueue.h>
+#include <ix/errno.h>
 #include <ix/log.h>
 #include <ix/timer.h>
 #include <ix/cfg.h>
@@ -42,10 +41,10 @@
 
 #include "net.h"
 
-static int icmp_reflect(struct eth_fg *cur_fg, struct rte_mbuf *pkt, struct icmp_hdr *hdr, int len)
+static int icmp_reflect(struct eth_fg *cur_fg, struct mbuf *pkt, struct icmp_hdr *hdr, int len)
 {
-	struct eth_hdr *ethhdr = rte_pktmbuf_mtod(pkt, struct eth_hdr *);
-	struct ip_hdr *iphdr = rte_pktmbuf_mtod_offset(pkt, struct ip_hdr *, sizeof(struct eth_hdr));
+	struct eth_hdr *ethhdr = mbuf_mtod(pkt, struct eth_hdr *);
+	struct ip_hdr *iphdr = mbuf_nextd(ethhdr, struct ip_hdr *);
 	int ret;
 
 	ethhdr->dhost = ethhdr->shost;
@@ -61,10 +60,10 @@ static int icmp_reflect(struct eth_fg *cur_fg, struct rte_mbuf *pkt, struct icmp
 	pkt->ol_flags = 0;
 
 
-	ret = eth_send_one(percpu_get(eth_txqs)[cur_fg->dev_idx], pkt, pkt->data_len);
+	ret = eth_send_one(percpu_get(eth_txqs)[cur_fg->dev_idx], pkt, pkt->len);
 
 	if (unlikely(ret)) {
-		rte_pktmbuf_free(pkt);
+		mbuf_free(pkt);
 		return -EIO;
 	}
 
@@ -76,14 +75,8 @@ static int icmp_reflect(struct eth_fg *cur_fg, struct rte_mbuf *pkt, struct icmp
  * @pkt: the packet
  * @hdr: the ICMP header
  */
-void icmp_input(struct eth_fg *cur_fg, struct rte_mbuf *pkt)
+void icmp_input(struct eth_fg *cur_fg, struct mbuf *pkt, struct icmp_hdr *hdr, int len)
 {
-	int len;
-	struct icmp_hdr* hdr;
-	hdr = rte_pktmbuf_mtod_offset(pkt, struct icmp_hdr*, pkt->l2_len + pkt->l3_len);
-
-	len = pkt->data_len - (pkt->l2_len + pkt->l3_len);
-
 	if (len < ICMP_MINLEN)
 		goto out;
 	if (chksum_internet((void *) hdr, len))
@@ -102,8 +95,8 @@ void icmp_input(struct eth_fg *cur_fg, struct rte_mbuf *pkt)
 		uint64_t *icmptimestamp;
 		uint64_t time;
 
-		seq = (uint16_t *)((void*) hdr + sizeof(struct icmp_hdr) + 2);
-		icmptimestamp = (uint64_t *)((void*) hdr + sizeof(struct icmp_hdr) + 4);
+		seq = mbuf_nextd_off(hdr, uint16_t *, sizeof(struct icmp_hdr) + 2);
+		icmptimestamp = mbuf_nextd_off(hdr, uint64_t *, sizeof(struct icmp_hdr) + 4);
 
 		time = (rdtsc() - *icmptimestamp) / cycles_per_us;
 
@@ -118,27 +111,27 @@ void icmp_input(struct eth_fg *cur_fg, struct rte_mbuf *pkt)
 	return;
 
 out:
-	rte_pktmbuf_free(pkt);
+	mbuf_free(pkt);
 }
 
 int icmp_echo(struct eth_fg *cur_fg, struct ip_addr *dest, uint16_t id, uint16_t seq, uint64_t timestamp)
 {
 	int ret;
-	struct rte_mbuf *pkt;
+	struct mbuf *pkt;
 	struct eth_hdr *ethhdr;
 	struct ip_hdr *iphdr;
 	struct icmp_pkt *icmppkt;
 	uint64_t *icmptimestamp;
 	uint16_t len;
 
-	pkt = rte_pktmbuf_alloc(dpdk_pool);
+	pkt = mbuf_alloc_local();
 	if (unlikely(!pkt))
 		return -ENOMEM;
 
-	ethhdr = rte_pktmbuf_mtod(pkt, struct eth_hdr*);
-	iphdr = rte_pktmbuf_mtod_offset(pkt, struct ip_hdr*, sizeof(struct eth_hdr));
-	icmppkt = rte_pktmbuf_mtod_offset(pkt, struct icmp_pkt*, sizeof(struct eth_hdr) + sizeof(struct ip_hdr));
-	icmptimestamp = (uint64_t *)(icmppkt + sizeof(struct icmp_hdr) + 4);
+	ethhdr = mbuf_mtod(pkt, struct eth_hdr *);
+	iphdr = mbuf_nextd(ethhdr, struct ip_hdr *);
+	icmppkt = mbuf_nextd(iphdr, struct icmp_pkt *);
+	icmptimestamp = mbuf_nextd_off(icmppkt, uint64_t *, sizeof(struct icmp_hdr) + 4);
 
 	len = sizeof(struct icmp_hdr) + 4 + sizeof(uint64_t);
 
@@ -169,7 +162,7 @@ int icmp_echo(struct eth_fg *cur_fg, struct ip_addr *dest, uint16_t id, uint16_t
 	ret = ip_send_one(cur_fg, dest, pkt, sizeof(struct eth_hdr) + sizeof(struct ip_hdr) + len);
 
 	if (unlikely(ret)) {
-		rte_pktmbuf_free(pkt);
+		mbuf_free(pkt);
 		return -EIO;
 	}
 

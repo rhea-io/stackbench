@@ -29,6 +29,7 @@
 
 #include <ix/types.h>
 #include <ix/mem.h>
+#include <ix/errno.h>
 
 #include <asm/uaccess.h>
 
@@ -109,3 +110,4 @@ static inline int copy_to_user(void *kern_src, void *user_dst, size_t len)
 
 	return uaccess_copy_user(kern_src, user_dst, len);
 }
+

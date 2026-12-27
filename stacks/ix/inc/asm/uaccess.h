@@ -27,6 +27,7 @@
 
 #pragma once
 
+#include <ix/errno.h>
 
 #define ASM_REGISTER_FIXUP(fault_addr, fix_addr) \
 	".pushsection \"__fixup_tbl\",\"a\"\n"	 \
@@ -113,12 +114,13 @@ static inline int uaccess_copy_user(const char *src, char *dst, int len)
 		     "xorl %0, %0\n"
 		     "2:\n"
 		     ASM_START_FIXUP
-		     "3:movl %c[err], %0\n"
+		     "3:movl %c[errno], %0\n"
 		     "jmp 2b\n"
 		     ASM_END_FIXUP
 		     ASM_REGISTER_FIXUP(1b, 3b) :
 		     "=r"(ret), "+S"(src), "+D"(dst), "+c"(len) :
-		     [err]"i"(-EFAULT) : "memory");
+		     [errno]"i"(-EFAULT) : "memory");
 
 	return ret;
 }
+

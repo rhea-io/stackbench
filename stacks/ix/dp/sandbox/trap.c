@@ -55,13 +55,10 @@
 #include <linux/futex.h>
 #include <linux/unistd.h>
 
-#include "dune.h"
 #include "sandbox.h"
 #include <cpu-x86.h>
 
 #include "ix/kstats.h"
-
-extern int dune_enter_ex(void *percpu);
 
 struct thread_arg {
 	pthread_cond_t	ta_cnd;
@@ -69,7 +66,6 @@ struct thread_arg {
 	pid_t		ta_tid;
 	struct dune_tf	*ta_tf;
 	bool		dune_started;
-	void* 		pcpu;
 };
 
 int exec_execev(const char *filename, char *const argv[], char *const envp[]);
@@ -129,19 +125,9 @@ void *pthread_entry(void *arg)
 	int *tidp = NULL;
 	pid_t tid;
 	int flags = ARG0(tf);
-	uint64_t* gs;
 
-	if (!a->dune_started) {
+	if (!a->dune_started)
 		dune_enter();
-	}
-
-	// XXX: magic here, we use the same GS.
-	gs = (uint64_t *) rdmsr(MSR_GS_BASE);
-	*gs = *(uint64_t*) a->pcpu;
-	log_info("magic! update gs: %p tp %lx\n", gs, *gs);
-
-	log_is_early_boot = false;
-	rte_thread_register();
 
 	tid = syscall(SYS_gettid);
 
@@ -185,7 +171,6 @@ static long dune_pthread_create(struct dune_tf *tf)
 	pthread_t pt;
 	struct thread_arg arg;
 
-
 	arg.ta_tf  = tf;
 	arg.ta_tid = 0;
 
@@ -196,15 +181,10 @@ static long dune_pthread_create(struct dune_tf *tf)
 		return -1;
 
 	if (sys_spawn_cores) {
-		log_debug("trap: create a pthread, spawn to a new core. \n");
 		arg.dune_started = true;
 		if (init_do_spawn(&arg))
 			return -1;
 	} else {
-		log_debug("trap: create a normal pthread. \n");
-		void* gs_base = (void*) rdmsr(MSR_GS_BASE);
-		log_debug("trap: let us hack here, gs_base is: %p\n", gs_base);
-		arg.pcpu = gs_base;
 		arg.dune_started = false;
 		if (pthread_create(&pt, NULL, pthread_entry, &arg))
 			return -1;

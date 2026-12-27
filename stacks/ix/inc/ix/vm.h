@@ -34,7 +34,6 @@
 #define VM_PERM_W	0x2
 #define VM_PERM_X	0x4
 #define VM_PERM_U	0x8
-#if !defined (NO_DUNE)
 
 #ifdef __KERNEL__
 
@@ -103,4 +102,3 @@ extern void vm_unmap(void *addr, int nr, int size);
 
 #endif /* __KERNEL__ */
 
-#endif

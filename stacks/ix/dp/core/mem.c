@@ -24,25 +24,20 @@
 /*
  * mem.c - memory management
  */
-#define _GNU_SOURCE
 
-#include <errno.h>
-#include <signal.h>
 #include <ix/stddef.h>
 #include <ix/mem.h>
+#include <ix/errno.h>
 #include <ix/atomic.h>
 #include <ix/lock.h>
 #include <ix/vm.h>
 #include <ix/log.h>
-#include <string.h>
 
-#if !defined (NO_DUNE)
 #include <dune.h>
-#endif
 
 #include <stdlib.h>
 #include <sys/mman.h>
-#include <linux/mman.h>
+#include <asm/mman.h>
 #include <unistd.h>
 #include <fcntl.h>
 
@@ -62,7 +57,7 @@ static DEFINE_SPINLOCK(mem_lock);
 static uintptr_t mem_pos = MEM_PHYS_BASE_ADDR;
 
 
-void sigbus_error(__attribute__((unused)) int sig)
+void sigbus_error(int sig)
 {
 	log_err("FATAL - mbind is tricking you ... no numa pages ... aborting\n");
 	abort();
@@ -95,12 +90,7 @@ void *__mem_alloc_pages(void *base, int nr, int size,
 		return MAP_FAILED;
 	}
 
-#if !defined (NO_DUNE)
 	vaddr = mmap(base, len, PROT_READ | PROT_WRITE, flags, -1, 0);
-#else
-	vaddr = mmap(base, len, PROT_READ | PROT_WRITE, flags | MAP_FIXED, -1, 0);
-#endif
-
 	if (vaddr == MAP_FAILED)
 		return MAP_FAILED;
 
@@ -108,7 +98,6 @@ void *__mem_alloc_pages(void *base, int nr, int size,
 		  mask ? mask->size : 0, MPOL_MF_STRICT))
 		goto fail;
 
-#if !defined (NO_DUNE)
 	if (vm_map_phys((physaddr_t) vaddr, (virtaddr_t) vaddr, nr, size,
 			VM_PERM_R | VM_PERM_W))
 		goto fail;
@@ -116,7 +105,6 @@ void *__mem_alloc_pages(void *base, int nr, int size,
 	sighandler_t s = signal(SIGBUS, sigbus_error);
 	*(uint64_t *)vaddr = 0;
 	signal(SIGBUS, s);
-#endif
 
 	return vaddr;
 
@@ -153,7 +141,6 @@ void *mem_alloc_pages(int nr, int size, struct bitmask *mask, int numa_policy)
 	switch (size) {
 	case PGSIZE_4KB:
 		base = NULL;
-		__attribute__((fallthrough));
 	case PGSIZE_2MB:
 		spin_lock(&mem_lock);
 		mem_pos -= PGSIZE_2MB * nr;
@@ -202,9 +189,7 @@ void *mem_alloc_pages_onnode(int nr, int size, int node, int numa_policy)
  */
 void mem_free_pages(void *addr, int nr, int size)
 {
-#if !defined (NO_DUNE)
 	vm_unmap(addr, nr, size);
-#endif
 	munmap(addr, nr * size);
 }
 
@@ -268,3 +253,4 @@ out:
 	close(fd);
 	return ret;
 }
+

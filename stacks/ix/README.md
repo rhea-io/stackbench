@@ -9,12 +9,12 @@ IX is licensed under an MIT-style license.  See LICENSE.
 
 ## Requirements
 
-IX requires Intel DPDK and a supported Intel NIC:
+IX requires Intel DPDK and a supported Intel NIC: 
 - Intel 82599
 - Intel X520
 - Intel X540
 
-For more details, check the [requirements page](https://github.com/ix-project/ix/wiki/Requirements)
+For more details, check the [requirements page](https://github.com/ix-project/ix/wiki/Requirements) 
 
 ## Setup Instructions
 
@@ -40,7 +40,7 @@ There is currently no binary distribution of IX. You will therefore have to comp
    sudo apt-get install libconfig-dev libnuma-dev
    make -sj64
    ```
-The resulting executable files are `cp/ixcp.py` for the IX control plane and `dp/ix` for the IX dataplane kernel.
+The resulting executable files are `cp/ixcp.py` for the IX control plane and `dp/ix` for the IX dataplane kernel. 
 
 4. Set up the environment:
    ```
@@ -54,7 +54,7 @@ The resulting executable files are `cp/ixcp.py` for the IX control plane and `dp
    sudo ifdown INTERFACE
    sudo deps/dpdk/tools/dpdk_nic_bind.py -b igb_uio PCI_ADDRESS
    ```
-
+   
 5.  run the IX TCP echo server and check that it works. Make sure that at least the "Device" field in ix.conf matches your network card PCI bus address (try `lspci | grep -i eth` and look for the virtual adapter):
 
    ```
@@ -65,7 +65,7 @@ The resulting executable files are `cp/ixcp.py` for the IX control plane and `dp
    ```
    echo 123 | nc -vv <IP> <PORT>
    ```
-   You should see the following output:
+   You should see the following output: 
    ```
    Connection to <IP> <PORT> port [tcp/*] succeeded!
    123

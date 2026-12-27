@@ -27,8 +27,9 @@
  * Similar to ix/core/mempool.c
  */
 
-#include <errno.h>
 #include <stdio.h>
+
+#include <ix/errno.h>
 
 #include "ix.h"
 #include "mempool.h"
@@ -163,7 +164,7 @@ int mempool_init_buf_with_pages(struct mempool_datastore *mds, int elems_per_pag
 
 int mempool_create_datastore(struct mempool_datastore *mds, int nr_elems, size_t elem_len, int nostraddle, int chunk_size, const char *name)
 {
-	long nr_pages;
+	int nr_pages;
 
 	assert(mds->magic == 0);
 	assert((chunk_size & (chunk_size - 1)) == 0);

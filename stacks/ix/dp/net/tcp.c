@@ -63,10 +63,6 @@
  *
  */
 
-#include <arpa/inet.h>
-#include <signal.h>
-
-#include "ix/tcp_stats.h"
 #include "lwip/opt.h"
 
 #if LWIP_TCP /* don't build if not configured for use in lwipopts.h */
@@ -84,7 +80,6 @@
 #include "lwip/nd6.h"
 
 #include <ix/kstats.h> // IX
-#include "ix/timer.h"
 #include <assert.h>
 
 #include <string.h>
@@ -143,6 +138,7 @@ const u8_t tcp_persist_backoff[7] = { 3, 6, 12, 24, 48, 96, 120 };
 /** Timer counter to handle calling slow-timer from tcp_tmr() */
 static u16_t tcp_new_port(void);
 
+
 /* The TCP PCB lists. */
 
 DEFINE_PERCPU(struct tcp_global_percpu_lists,tcp_cpu_lists);
@@ -155,17 +151,14 @@ static void tcpip_tcp_timer(struct timer *t, struct eth_fg *cur_fg);
 void
 tcp_init(struct eth_fg *cur_fg)
 {
-  /* Past the handshake the window field is TCP_WND >> TCP_RCV_SCALE: a
-     larger window would wrap its 16 bits. */
-  if ((TCP_WND >> TCP_RCV_SCALE) > 0xFFFF)
-    panic("tcp: recv_buffer %d gives a window of %d bytes (mss %d), above the %d a window scale of %d advertises\n",
-          CFG.recv_buffer, TCP_WND, TCP_MSS, 0xFFFF << TCP_RCV_SCALE, TCP_RCV_SCALE);
 
 	timer_init_entry(&cur_fg->tcpip_timer, tcpip_tcp_timer);
 
 #if LWIP_RANDOMIZE_INITIAL_LOCAL_PORTS && defined(LWIP_RAND)
   tcp_port = TCP_ENSURE_LOCAL_PORT_RANGE(LWIP_RAND());
 #endif /* LWIP_RANDOMIZE_INITIAL_LOCAL_PORTS && defined(LWIP_RAND) */
+
+
 
   cur_fg->iss = rand();
 }
@@ -189,21 +182,12 @@ tcp_tmr(struct eth_fg *cur_fg)
   }
 }
 
-void tcp_close_with_reset(struct eth_fg *cur_fg, struct tcp_pcb *pcb)
+void tcp_close_with_reset(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 {
+	MEMPOOL_SANITY_ACCESS(pcb);
 	tcp_rst(pcb->snd_nxt, pcb->rcv_nxt, &pcb->local_ip, &pcb->remote_ip, pcb->local_port, pcb->remote_port, PCB_ISIPV6(pcb));
 	tcp_pcb_purge(pcb);
 	TCP_RMV_ACTIVE(pcb);
-  assert(pcb->local_port);
-  if (!pcb->reuse_port)
-    free_port(pcb->local_port, pcb);
-
-  log_debug("[pcb: %p] free due to close_with_reset\n", pcb);
-  if (pcb->allocated == 0) {
-    log_err("detect double free of tcp_pcb %p!\n", pcb);
-    raise(SIGABRT);
-  }
-  pcb->allocated = 0;
 	memp_free(MEMP_TCP_PCB, pcb);
 }
 
@@ -224,10 +208,11 @@ void tcp_close_with_reset(struct eth_fg *cur_fg, struct tcp_pcb *pcb)
  *         another err_t if closing failed and pcb is not freed
  */
 static err_t
-tcp_close_shutdown(struct eth_fg *cur_fg, struct tcp_pcb *pcb, u8_t rst_on_unacked_data)
+tcp_close_shutdown(struct eth_fg *cur_fg,struct tcp_pcb *pcb, u8_t rst_on_unacked_data)
 {
   err_t err;
 
+	MEMPOOL_SANITY_ACCESS(pcb);
   if (rst_on_unacked_data && ((pcb->state == ESTABLISHED) || (pcb->state == CLOSE_WAIT))) {
     if ((pcb->refused_data != NULL) || (pcb->rcv_wnd != TCP_WND)) {
       /* Not all data received by application, send RST to tell the remote
@@ -247,16 +232,6 @@ tcp_close_shutdown(struct eth_fg *cur_fg, struct tcp_pcb *pcb, u8_t rst_on_unack
         TCP_REG(&cur_fg->tw_pcbs, pcb, cur_fg);
       } else {
         /* CLOSE_WAIT: deallocate the pcb since we already sent a RST for it */
-        assert(pcb->local_port);
-        if (!pcb->reuse_port)
-          free_port(pcb->local_port, pcb);
-
-        log_debug("[pcb: %p] free due to close_shutdown\n", pcb);
-        if (pcb->allocated == 0) {
-          log_err("detect double free of tcp_pcb %p!\n", pcb);
-          raise(SIGABRT);
-        }
-        pcb->allocated = 0;
         memp_free(MEMP_TCP_PCB, pcb);
       }
       return ERR_OK;
@@ -275,38 +250,19 @@ tcp_close_shutdown(struct eth_fg *cur_fg, struct tcp_pcb *pcb, u8_t rst_on_unack
     err = ERR_OK;
     if (pcb->local_port != 0) {
 	    TCP_RMV(&cur_fg->bound_pcbs, pcb);
-      assert(pcb->local_port);
-      if (!pcb->reuse_port)
-        free_port(pcb->local_port, pcb);
     }
-    log_debug("[pcb: %p] free due to close_shutdown\n", pcb);
-    if (pcb->allocated == 0) {
-      log_err("detect double free of tcp_pcb %p!\n", pcb);
-      raise(SIGABRT);
-    }
-    pcb->allocated = 0;
     memp_free(MEMP_TCP_PCB, pcb);
     pcb = NULL;
     break;
   case LISTEN:
     err = ERR_OK;
-    tcp_pcb_remove(cur_fg, pcb);
+    tcp_pcb_remove(cur_fg,pcb);
     memp_free(MEMP_TCP_PCB_LISTEN, pcb);
     pcb = NULL;
     break;
   case SYN_SENT:
     err = ERR_OK;
     TCP_PCB_REMOVE_ACTIVE(pcb);
-    assert(pcb->local_port);
-    if (!pcb->reuse_port)
-      free_port(pcb->local_port, pcb);
-
-    log_debug("[pcb: %p] free due to close_shutdown\n", pcb);
-    if (pcb->allocated == 0) {
-      log_err("detect double free of tcp_pcb %p!\n", pcb);
-      raise(SIGABRT);
-    }
-    pcb->allocated = 0;
     memp_free(MEMP_TCP_PCB, pcb);
     pcb = NULL;
     snmp_inc_tcpattemptfails();
@@ -368,8 +324,9 @@ tcp_close_shutdown(struct eth_fg *cur_fg, struct tcp_pcb *pcb, u8_t rst_on_unack
  *         another err_t if closing failed and pcb is not freed
  */
 err_t
-tcp_close(struct eth_fg *cur_fg, struct tcp_pcb *pcb)
+tcp_close(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 {
+	MEMPOOL_SANITY_ACCESS(pcb);
 #if TCP_DEBUG
   LWIP_DEBUGF(TCP_DEBUG, ("tcp_close: closing in "));
   tcp_debug_print_state(pcb->state);
@@ -380,7 +337,7 @@ tcp_close(struct eth_fg *cur_fg, struct tcp_pcb *pcb)
     pcb->flags |= TF_RXCLOSED;
   }
   /* ... and close */
-  return tcp_close_shutdown(cur_fg, pcb, 1);
+  return tcp_close_shutdown(cur_fg,pcb, 1);
 }
 
 /**
@@ -396,9 +353,10 @@ tcp_close(struct eth_fg *cur_fg, struct tcp_pcb *pcb)
  *         another err_t on error.
  */
 err_t
-tcp_shutdown(struct eth_fg *cur_fg, struct tcp_pcb *pcb, int shut_rx, int shut_tx)
+tcp_shutdown(struct eth_fg *cur_fg,struct tcp_pcb *pcb, int shut_rx, int shut_tx)
 {
 
+	MEMPOOL_SANITY_ACCESS(pcb);
   if (pcb->state == LISTEN) {
     return ERR_CONN;
   }
@@ -407,7 +365,7 @@ tcp_shutdown(struct eth_fg *cur_fg, struct tcp_pcb *pcb, int shut_rx, int shut_t
     pcb->flags |= TF_RXCLOSED;
     if (shut_tx) {
       /* shutting down the tx AND rx side is the same as closing for the raw API */
-	    return tcp_close_shutdown(cur_fg, pcb, 1);
+	    return tcp_close_shutdown(cur_fg,pcb, 1);
     }
     /* ... and free buffered data */
     if (pcb->refused_data != NULL) {
@@ -422,7 +380,7 @@ tcp_shutdown(struct eth_fg *cur_fg, struct tcp_pcb *pcb, int shut_rx, int shut_t
     case SYN_RCVD:
     case ESTABLISHED:
     case CLOSE_WAIT:
-	    return tcp_close_shutdown(cur_fg, pcb, shut_rx);
+	    return tcp_close_shutdown(cur_fg,pcb, shut_rx);
     default:
       /* Not (yet?) connected, cannot shutdown the TX side as that would bring us
         into CLOSED state, where the PCB is deallocated. */
@@ -449,6 +407,8 @@ tcp_abandon(struct eth_fg *cur_fg,struct tcp_pcb *pcb, int reset)
 #endif /* LWIP_CALLBACK_API */
   void *errf_arg;
 
+	MEMPOOL_SANITY_ACCESS(pcb);
+
   /* pcb->state LISTEN not allowed here */
   LWIP_ASSERT("don't call tcp_abort/tcp_abandon for listen-pcbs",
     pcb->state != LISTEN);
@@ -456,17 +416,7 @@ tcp_abandon(struct eth_fg *cur_fg,struct tcp_pcb *pcb, int reset)
      are in an active state, call the receive function associated with
      the PCB with a NULL argument, and send an RST to the remote end. */
   if (pcb->state == TIME_WAIT) {
-	  tcp_pcb_remove(cur_fg, pcb);
-
-    if (!pcb->reuse_port)
-      free_port(pcb->local_port, pcb);
-
-    log_debug("[pcb: %p] free due to abandon\n", pcb);
-    if (pcb->allocated == 0) {
-      log_err("detect double free of tcp_pcb %p!\n", pcb);
-      raise(SIGABRT);
-    }
-    pcb->allocated = 0;
+	  tcp_pcb_remove(cur_fg,pcb);
     memp_free(MEMP_TCP_PCB, pcb);
   } else {
     int send_rst = reset && (pcb->state != CLOSED);
@@ -492,18 +442,8 @@ tcp_abandon(struct eth_fg *cur_fg,struct tcp_pcb *pcb, int reset)
       LWIP_DEBUGF(TCP_RST_DEBUG, ("tcp_abandon: sending RST\n"));
       tcp_rst(seqno, ackno, &pcb->local_ip, &pcb->remote_ip, pcb->local_port, pcb->remote_port, PCB_ISIPV6(pcb));
     }
-    TCP_EVENT_ERR(errf, errf_arg, ERR_ABRT);
-    assert(pcb->local_port);
-    if (!pcb->reuse_port && pcb->local_port > 0)
-      free_port(pcb->local_port, pcb);
-
-    log_debug("[pcb: %p] free due to abandon\n", pcb);
-    if (pcb->allocated == 0) {
-      log_err("detect double free of tcp_pcb %p!\n", pcb);
-      raise(SIGABRT);
-    }
-    pcb->allocated = 0;
     memp_free(MEMP_TCP_PCB, pcb);
+    TCP_EVENT_ERR(errf, errf_arg, ERR_ABRT);
   }
 }
 
@@ -520,6 +460,7 @@ tcp_abandon(struct eth_fg *cur_fg,struct tcp_pcb *pcb, int reset)
 void
 tcp_abort(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 {
+	MEMPOOL_SANITY_ACCESS(pcb);
 	tcp_abandon(cur_fg,pcb, 1);
 }
 
@@ -575,6 +516,7 @@ tcp_bind(struct eth_fg *cur_fg, struct tcp_pcb *pcb, ip_addr_t *ipaddr, u16_t po
   /* called only to initiate connection, on a per-fg basis; listening scoket bypass this */
   assert(cur_fg);
 
+  MEMPOOL_SANITY_ACCESS(pcb);
   LWIP_ERROR("tcp_bind: can only bind in state CLOSED", pcb->state == CLOSED, return ERR_VAL);
 
 #if SO_REUSE
@@ -595,14 +537,15 @@ tcp_bind(struct eth_fg *cur_fg, struct tcp_pcb *pcb, ip_addr_t *ipaddr, u16_t po
     }
   }
 
-  /* Check if the address already is in use (on all lists) */
-  // err_t err = 0;
 
-  // hlist_for_each(&cur_fg->active_buckets,cur) {
-	//   struct tcp_hash_entry *hash_head = hlist_entry(cur,struct tcp_hash_entry,hash_link);
-	//   err = tcp_bind_checklist(&hash_head->pcbs,pcb,ipaddr,port);
-	//   if (err) return err;
-  // }
+  /* Check if the address already is in use (on all lists) */
+  err_t err = 0;
+
+  hlist_for_each(&cur_fg->active_buckets,cur) {
+	  struct tcp_hash_entry *hash_head = hlist_entry(cur,struct tcp_hash_entry,hash_link);
+	  err = tcp_bind_checklist(&hash_head->pcbs,pcb,ipaddr,port);
+	  if (err) return err;
+  }
 
 #ifdef LATER_EDB_LAZY
   /* assume that the local ephemeral range does not overlap with listenign ports */
@@ -610,19 +553,18 @@ tcp_bind(struct eth_fg *cur_fg, struct tcp_pcb *pcb, ip_addr_t *ipaddr, u16_t po
   if (err) return err;
 #endif
 
-  // err = tcp_bind_checklist(&cur_fg->bound_pcbs,pcb,ipaddr,port);
-  // if (err) return err;
+  err = tcp_bind_checklist(&cur_fg->bound_pcbs,pcb,ipaddr,port);
+  if (err) return err;
 
-  // err = tcp_bind_checklist(&cur_fg->tw_pcbs,pcb,ipaddr,port);
-  // if (err) return err;
+  err = tcp_bind_checklist(&cur_fg->tw_pcbs,pcb,ipaddr,port);
+  if (err) return err;
 
 
   if (!ipX_addr_isany(PCB_ISIPV6(pcb), ip_2_ipX(ipaddr))) {
     ipX_addr_set(PCB_ISIPV6(pcb), &pcb->local_ip, ip_2_ipX(ipaddr));
   }
   pcb->local_port = port;
-  pcb->reuse_port = false;
-  TCP_REG(&cur_fg->bound_pcbs, pcb, cur_fg);
+  TCP_REG(&cur_fg->bound_pcbs, pcb,cur_fg);
   LWIP_DEBUGF(TCP_DEBUG, ("tcp_bind: bind to port %"U16_F"\n", port));
   return ERR_OK;
 }
@@ -662,7 +604,10 @@ tcp_accept_null(void *arg, struct tcp_pcb *pcb, err_t err)
 int
 tcp_listen_with_backlog(struct tcp_pcb_listen *lpcb, u8_t backlog, ip_addr_t *addr, u16_t port)
 {
+
+
   LWIP_UNUSED_ARG(backlog);
+
 
   if (lpcb == NULL) {
 	  return -1;
@@ -670,14 +615,15 @@ tcp_listen_with_backlog(struct tcp_pcb_listen *lpcb, u8_t backlog, ip_addr_t *ad
 
   bzero(lpcb,sizeof(struct tcp_pcb_listen));
 
-  // lpcb->callback_arg = pcb->callback_arg;
+
+//  lpcb->callback_arg = pcb->callback_arg;
   lpcb->local_port = port;
   lpcb->state = LISTEN;
-  // lpcb->prio = pcb->prio;
+//  lpcb->prio = pcb->prio;
   // lpcb->so_options = pcb->so_options;
   ip_set_option(lpcb, SOF_ACCEPTCONN);
   // lpcb->ttl = pcb->ttl;
-  // lpcb->tos = pcb->tos;
+  //lpcb->tos = pcb->tos;
 #if LWIP_IPV6
   PCB_ISIPV6(lpcb) = PCB_ISIPV6(pcb);
   lpcb->accept_any_ip_version = 0;
@@ -695,6 +641,7 @@ tcp_listen_with_backlog(struct tcp_pcb_listen *lpcb, u8_t backlog, ip_addr_t *ad
 
   /* register the lpcb - nothing else */
   hlist_add_head(&percpu_get(tcp_cpu_lists).listen_pcbs,&lpcb->link);
+  //lpcb->perqueue = percpu_get(current_perqueue);
 
   return 0;
 }
@@ -765,6 +712,8 @@ tcp_recved(struct eth_fg *cur_fg,struct tcp_pcb *pcb, u32_t len)
 {
   int wnd_inflation;
 
+
+	MEMPOOL_SANITY_ACCESS(pcb);
   /* pcb->state LISTEN not allowed here */
   LWIP_ASSERT("don't call tcp_recved for listen-pcbs",
     pcb->state != LISTEN);
@@ -840,13 +789,15 @@ again:
  *         other err_t values if connect request couldn't be sent
  */
 err_t
-tcp_connect(struct eth_fg *cur_fg, struct tcp_pcb *pcb, ip_addr_t *ipaddr, u16_t port,
+tcp_connect(struct eth_fg *cur_fg,struct tcp_pcb *pcb, ip_addr_t *ipaddr, u16_t port,
       tcp_connected_fn connected)
 {
 
   err_t ret;
   u32_t iss;
   u16_t old_local_port;
+
+	MEMPOOL_SANITY_ACCESS(pcb);
 
   LWIP_ERROR("tcp_connect: can only connect from state CLOSED", pcb->state == CLOSED, return ERR_ISCONN);
 
@@ -876,7 +827,6 @@ tcp_connect(struct eth_fg *cur_fg, struct tcp_pcb *pcb, ip_addr_t *ipaddr, u16_t
   old_local_port = pcb->local_port;
   if (pcb->local_port == 0) {
     pcb->local_port = tcp_new_port();
-    pcb->reuse_port = false;
     if (pcb->local_port == 0) {
       return ERR_BUF;
     }
@@ -925,9 +875,6 @@ tcp_connect(struct eth_fg *cur_fg, struct tcp_pcb *pcb, ip_addr_t *ipaddr, u16_t
   LWIP_UNUSED_ARG(connected);
 #endif /* LWIP_CALLBACK_API */
 
-  if (CFG.timestamp)
-    pcb->flags |= TF_TIMESTAMP;
-
   /* Send a SYN together with the MSS option. */
   ret = tcp_enqueue_flags(pcb, TCP_SYN);
   if (ret == ERR_OK) {
@@ -936,18 +883,8 @@ tcp_connect(struct eth_fg *cur_fg, struct tcp_pcb *pcb, ip_addr_t *ipaddr, u16_t
     if (old_local_port != 0) {
       TCP_RMV(&cur_fg->tcp_bound_pcbs, pcb);
     }
-
     int idx = tcp_to_idx(&pcb->local_ip, &pcb->remote_ip, pcb->local_port, pcb->remote_port);
-
-/*
-    char ip_src_str[128];
-    char ip_dst_str[128];
-    inet_ntop(AF_INET, &pcb->local_ip, ip_src_str, 128);
-    inet_ntop(AF_INET, &pcb->remote_ip, ip_dst_str, 128);
-    log_info("tcp_connect: src: %s:%d, dst: %s:%d, idx: %d, fgid: %d\n", ip_src_str, pcb->local_port, ip_dst_str, pcb->remote_port, idx, cur_fg->idx);
-*/
-
-    TCP_REG_ACTIVE(pcb, idx, cur_fg);
+    TCP_REG_ACTIVE(pcb,idx,cur_fg);
     snmp_inc_tcpactiveopens();
 
     tcp_output(cur_fg,pcb);
@@ -956,28 +893,21 @@ tcp_connect(struct eth_fg *cur_fg, struct tcp_pcb *pcb, ip_addr_t *ipaddr, u16_t
 }
 
 static void
-pcb_remove_called_from_timer(struct eth_fg *cur_fg, struct tcp_pcb *pcb, int pcb_reset)
+pcb_remove_called_from_timer(struct eth_fg *cur_fg,struct tcp_pcb *pcb, int pcb_reset)
 {
-	TCP_RMV(cur_fg, pcb);
 
-  tcp_pcb_purge(pcb);
+	MEMPOOL_SANITY_ACCESS(pcb);
+      tcp_pcb_purge(pcb);
+      /* Remove PCB from tcp_fg_lists.active_pcbs list. */
+      hlist_del(&pcb->link);
 
-  if (pcb_reset) {
-    log_info("(%d -> %d) send RST due to pcb is removed from timer\n", pcb->remote_port, pcb->local_port);
-    tcp_rst(pcb->snd_nxt, pcb->rcv_nxt, &pcb->local_ip, &pcb->remote_ip,
-              pcb->local_port, pcb->remote_port, PCB_ISIPV6(pcb));
-  }
-  assert(pcb->local_port);
-  if (!pcb->reuse_port)
-    free_port(pcb->local_port, pcb);
 
-  log_debug("[pcb: %p] free due to removed from timer\n", pcb);
-  if (pcb->allocated == 0) {
-      log_err("detect double free of tcp_pcb %p!\n", pcb);
-    raise(SIGABRT);
-  }
-  pcb->allocated = 0;
-  memp_free(MEMP_TCP_PCB, pcb);
+      if (pcb_reset) {
+        tcp_rst(pcb->snd_nxt, pcb->rcv_nxt, &pcb->local_ip, &pcb->remote_ip,
+                 pcb->local_port, pcb->remote_port, PCB_ISIPV6(pcb));
+      }
+
+      memp_free(MEMP_TCP_PCB, pcb);
 }
 
 /**
@@ -1015,6 +945,7 @@ tcp_slowtmr_start:
 		hash_head = hlist_entry(cur,struct tcp_hash_entry,hash_link);
 		hlist_for_each_safe(&hash_head->pcbs,n,tmp) {
 			pcb = hlist_entry(n,struct tcp_pcb,link);
+			MEMPOOL_SANITY_ACCESS(pcb);
 
 			LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: processing active pcb\n"));
 			LWIP_ASSERT("tcp_slowtmr: active pcb->state != CLOSED\n", pcb->state != CLOSED);
@@ -1074,7 +1005,6 @@ tcp_slowtmr_start:
 			    (u32_t)cur_fg->tcp_ticks - pcb->tmr >= pcb->rto * TCP_OOSEQ_TIMEOUT) {
 				tcp_segs_free(pcb->ooseq);
 				pcb->ooseq = NULL;
-				pcb->ooseq_tail = NULL;
 				LWIP_DEBUGF(TCP_CWND_DEBUG, ("tcp_slowtmr: dropping OOSEQ queued data\n"));
 			}
 #endif /* TCP_QUEUE_OOSEQ */
@@ -1102,11 +1032,14 @@ tcp_slowtmr_start:
 				tcp_err_fn err_fn;
 				err_fn = pcb->errf;
 #endif
-				/* Every removal here is a timeout, unlike tcp_abort(). */
-				TCP_EVENT_ERR(err_fn, pcb->callback_arg, ERR_TIMEOUT);
-				pcb_remove_called_from_timer(cur_fg, pcb, pcb_reset);
+				void *err_arg;
+				err_arg = pcb->callback_arg;
+
+				hlist_del(&pcb->link);
+				pcb_remove_called_from_timer(cur_fg,pcb, pcb_reset);
 
 				cur_fg->tcp_active_pcb_changed = 0;
+				TCP_EVENT_ERR(err_fn, err_arg, ERR_ABRT);
 				if (cur_fg->tcp_active_pcb_changed) {
 					goto tcp_slowtmr_start;
 				}
@@ -1128,41 +1061,29 @@ tcp_slowtmr_start:
 				}
 			}
 		}
-	}
 
-	/* Steps through all of the TIME-WAIT PCBs, also on a flow group
-	   without active PCBs. */
-	hlist_for_each_safe(&cur_fg->tw_pcbs,n,tmp) {
-		pcb = hlist_entry(n,struct tcp_pcb,link);
 
-		LWIP_ASSERT("tcp_slowtmr: TIME-WAIT pcb->state == TIME-WAIT", pcb->state == TIME_WAIT);
-		pcb_remove = 0;
+		/* Steps through all of the TIME-WAIT PCBs. */
+		hlist_for_each_safe(&cur_fg->tw_pcbs,n,tmp) {
+			pcb = hlist_entry(n,struct tcp_pcb,link);
 
-		/* Check if this PCB has stayed long enough in TIME-WAIT */
-		if ((u32_t)(cur_fg->tcp_ticks - pcb->tmr) > 2 * TCP_MSL / TCP_SLOW_INTERVAL) {
-			++pcb_remove;
-		}
+			LWIP_ASSERT("tcp_slowtmr: TIME-WAIT pcb->state == TIME-WAIT", pcb->state == TIME_WAIT);
+			pcb_remove = 0;
 
-		/* If the PCB should be removed, do it. */
-		if (pcb_remove) {
-        // log_warn("[Thread %d][fg %d] remove connection by tcp_slowtmr %p, prev: %p, next: %p\n", percpu_get(cpu_nr), cur_fg->idx, pcb, pcb->link.prev, pcb->link.next);
-			tcp_pcb_purge(pcb);
-        if (pcb->link.prev != NULL) {
-          hlist_del(&pcb->link);
-          pcb->link.prev = NULL;
-          pcb->link.next = NULL;
-        }
-        assert(pcb->local_port);
-        if (!pcb->reuse_port)
-          free_port(pcb->local_port, pcb);
+			/* Check if this PCB has stayed long enough in TIME-WAIT */
+			if ((u32_t)(cur_fg->tcp_ticks - pcb->tmr) > 2 * TCP_MSL / TCP_SLOW_INTERVAL) {
+				++pcb_remove;
+			}
 
-        log_debug("[pcb: %p] free due to tcp_slowtmr\n", pcb);
-        if (pcb->allocated == 0) {
-          log_err("detect double free of tcp_pcb %p!\n", pcb);
-          raise(SIGABRT);
-        }
-        pcb->allocated = 0;
-			memp_free(MEMP_TCP_PCB, pcb);
+
+
+			/* If the PCB should be removed, do it. */
+			if (pcb_remove) {
+				tcp_pcb_purge(pcb);
+				hlist_del(&pcb->link);
+				memp_free(MEMP_TCP_PCB, pcb);
+			}
+
 		}
 	}
 }
@@ -1174,24 +1095,18 @@ void tcp_unified_timer_handler(struct timer *t, struct eth_fg *cur_fg)
 
 	KSTATS_VECTOR(tcp_unified_handler);
 
-	if (pcb->timer_delayedack_expires && pcb->timer_delayedack_expires <= now_us) {
+	//percpu_get(current_perqueue) = pcb->perqueue;
+
+	if (pcb->timer_delayedack_expires && pcb->timer_delayedack_expires <=now_us) {
 		KSTATS_VECTOR(timer_tcp_send_delayed_ack);
-    NET_STATS_INC(timeout_ack);
-		pcb->timer_delayedack_expires = 0;
 		tcp_ack_now(pcb);
-		/* Without an mbuf for the ACK it stays pending (tcp_send_empty_ack()). */
-		if (tcp_output(cur_fg, pcb) != ERR_MEM)
-			pcb->flags &= ~TF_ACK_NOW;
+		tcp_output(cur_fg,pcb);
+		pcb->flags &= ~TF_ACK_NOW;
+		pcb->timer_delayedack_expires = 0;
 	}
 	if (pcb->timer_retransmit_expires && pcb->timer_retransmit_expires <= now_us) {
 		int pcb_remove;
 		tcpwnd_size_t eff_wnd;
-
-#ifdef TRACEPOINT_ENABLED
-			if (lttng_ust_tracepoint_enabled(ix, retransmit)) {
-				lttng_ust_do_tracepoint(ix, retransmit, (uint64_t) pcb, 3, pcb->timer_retransmit_expires, now_us, pcb->lastack, pcb->snd_nxt, 0, 0);
-			}
-#endif
 
 		KSTATS_VECTOR(timer_tcp_retransmit);
 		pcb->timer_retransmit_expires = 0;
@@ -1212,10 +1127,7 @@ void tcp_unified_timer_handler(struct timer *t, struct eth_fg *cur_fg)
 			pcb_remove = 1;
 
 		if (pcb_remove) {
-      log_warn("(%d -> %d) retransmission reach maximum %d, rto: %d (original: %d), abort\n", pcb->local_port, pcb->remote_port, pcb->nrtx, pcb->rto, (pcb->sa >> 3) + pcb->sv);
-      // notify the application that connection is aborted
-      TCP_EVENT_ERR(pcb->errf, pcb->callback_arg, ERR_TIMEOUT);
-			pcb_remove_called_from_timer(cur_fg, pcb, 0);
+			pcb_remove_called_from_timer(cur_fg,pcb, 0);
 			return;
 		}
 
@@ -1235,48 +1147,26 @@ void tcp_unified_timer_handler(struct timer *t, struct eth_fg *cur_fg)
 		}
 		pcb->cwnd = pcb->mss;
 
-#if defined (TRACEPOINT_ENABLED)
-    if (lttng_ust_tracepoint_enabled(ix, tcp_cc)) {
-      lttng_ust_do_tracepoint(ix, tcp_cc, (uint64_t) pcb, pcb->cwnd, pcb->ssthresh, pcb->dupacks);
-    }
-#endif
 		/* The following needs to be called AFTER cwnd is set to one
 		   mss - STJ */
-		tcp_rexmit_rto(cur_fg, pcb);
+		tcp_rexmit_rto(cur_fg,pcb);
 	}
 
 next:
 	if (pcb->timer_persist_expires > 0 && pcb->timer_persist_expires <= now_us) {
 		KSTATS_VECTOR(timer_tcp_persist);
 		pcb->timer_persist_expires = 0;
-		/* It runs while the window is smaller than a segment (tcp_receive()).
-		 * If snd_wnd is zero, use persist timer to send probes instead of
-		 * using the standard retransmission mechanism, while there is data
-		 * or a FIN to send. A nonzero window holds data back only with
-		 * nothing in flight: otherwise the retransmission timer runs, and
-		 * the ACK of what is in flight brings the window. */
-		if (pcb->unacked != NULL ? pcb->snd_wnd == 0 : pcb->unsent != NULL) {
-			/* Every segment from the peer clears keep_cnt_sent
-			 * (tcp_process()): a peer answering the probes keeps the
-			 * connection, as on Linux. Unanswered, they end it like
-			 * retransmissions do. Keepalives, which also count in
-			 * keep_cnt_sent, are never enabled in IX. */
-			if (pcb->keep_cnt_sent >= TCP_MAXRTX) {
-				log_warn("(%d -> %d) zero-window probes unanswered %d times, abort\n", pcb->local_port, pcb->remote_port, pcb->keep_cnt_sent);
-				TCP_EVENT_ERR(pcb->errf, pcb->callback_arg, ERR_TIMEOUT);
-				pcb_remove_called_from_timer(cur_fg, pcb, 0);
-				return;
-			}
-			pcb->keep_cnt_sent++;
-			tcp_zero_window_probe(cur_fg, pcb);
-		}
+		/* If snd_wnd is zero, use persist timer to send 1 byte probes
+		 * instead of using the standard retransmission mechanism. */
 		if (pcb->persist_backoff < sizeof(tcp_persist_backoff)) {
 			pcb->persist_backoff++;
 		}
+		tcp_zero_window_probe(cur_fg,pcb);
 		pcb->timer_persist_expires = now_us + tcp_persist_backoff[pcb->persist_backoff - 1] * RTO_UNITS;
 	}
 
-	tcp_recompute_timers(cur_fg, pcb);
+	tcp_recompute_timers(cur_fg,pcb);
+
 }
 
 /**
@@ -1326,6 +1216,7 @@ tcp_process_refused_data(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 #if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE
 	struct pbuf *rest;
 
+	MEMPOOL_SANITY_ACCESS(pcb);
 	while (pcb->refused_data != NULL)
 #endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
 	{
@@ -1579,6 +1470,7 @@ tcp_alloc(struct eth_fg *cur_fg,u8_t prio)
     }
   }
   if (pcb != NULL) {
+    MEMPOOL_SANITY_ACCESS(pcb);
     memset(pcb, 0, sizeof(struct tcp_pcb));
     pcb->prio = prio;
     pcb->snd_buf = TCP_SND_BUF;
@@ -1608,7 +1500,6 @@ tcp_alloc(struct eth_fg *cur_fg,u8_t prio)
     pcb->last_timer = cur_fg->tcp_timer_ctr;
 
     pcb->polltmr = 0;
-    pcb->allocated = 1;
 
 #if LWIP_CALLBACK_API
     pcb->recv = tcp_recv_null;
@@ -1675,6 +1566,7 @@ tcp_arg(struct tcp_pcb *pcb, void *arg)
 {
   /* This function is allowed to be called for both listen pcbs and
      connection pcbs. */
+  MEMPOOL_SANITY_ACCESS(pcb);
   pcb->callback_arg = arg;
 }
 #if LWIP_CALLBACK_API
@@ -1691,6 +1583,7 @@ tcp_recv(struct tcp_pcb *pcb, tcp_recv_fn recv)
 {
   LWIP_ASSERT("invalid socket state for recv callback", pcb->state != LISTEN);
   pcb->recv = recv;
+  MEMPOOL_SANITY_ACCESS(pcb);
 }
 
 /**
@@ -1704,6 +1597,7 @@ void
 tcp_sent(struct tcp_pcb *pcb, tcp_sent_fn sent)
 {
   LWIP_ASSERT("invalid socket state for sent callback", pcb->state != LISTEN);
+  MEMPOOL_SANITY_ACCESS(pcb);
   pcb->sent = sent;
 }
 
@@ -1719,6 +1613,7 @@ void
 tcp_err(struct tcp_pcb *pcb, tcp_err_fn err)
 {
   LWIP_ASSERT("invalid socket state for err callback", pcb->state != LISTEN);
+  MEMPOOL_SANITY_ACCESS(pcb);
   pcb->errf = err;
 }
 
@@ -1749,6 +1644,7 @@ tcp_accept(struct tcp_pcb *pcb, tcp_accept_fn accept)
 void
 tcp_poll(struct tcp_pcb *pcb, tcp_poll_fn poll, u8_t interval)
 {
+  MEMPOOL_SANITY_ACCESS(pcb);
   LWIP_ASSERT("invalid socket state for poll", pcb->state != LISTEN);
 #if LWIP_CALLBACK_API
   pcb->poll = poll;
@@ -1767,6 +1663,8 @@ tcp_poll(struct tcp_pcb *pcb, tcp_poll_fn poll, u8_t interval)
 void
 tcp_pcb_purge(struct tcp_pcb *pcb)
 {
+  MEMPOOL_SANITY_ACCESS(pcb);
+
   if (pcb->state != CLOSED &&
      pcb->state != TIME_WAIT &&
      pcb->state != LISTEN) {
@@ -1812,22 +1710,15 @@ tcp_pcb_purge(struct tcp_pcb *pcb)
     }
     tcp_segs_free(pcb->ooseq);
     pcb->ooseq = NULL;
-    pcb->ooseq_tail = NULL;
 #endif /* TCP_QUEUE_OOSEQ */
 
     /* Stop the retransmission timer as it will expect data on unacked
        queue if it fires */
     timer_del(&pcb->unified_timer);
-    /* Nothing is left to probe for. A TIME_WAIT PCB, which this one may
-       become, is freed without stopping its timer: a persist expiry left
-       here would rearm it on the next tcp_recompute_timers(). */
-    pcb->timer_persist_expires = 0;
-    pcb->persist_backoff = 0;
 
     tcp_segs_free(pcb->unsent);
     tcp_segs_free(pcb->unacked);
     pcb->unacked = pcb->unsent = NULL;
-    pcb->unacked_tail = NULL;
 #if TCP_OVERSIZE
     pcb->unsent_oversize = 0;
 #endif /* TCP_OVERSIZE */
@@ -1841,18 +1732,19 @@ tcp_pcb_purge(struct tcp_pcb *pcb)
  * @param pcb tcp_pcb to purge. The pcb itself is NOT deallocated!
  */
 void
-tcp_pcb_remove(struct eth_fg *cur_fg, struct tcp_pcb *pcb)
+tcp_pcb_remove(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 {
-	TCP_RMV(cur_fg, pcb);
+	TCP_RMV(FOOBAR, pcb);
 
+  MEMPOOL_SANITY_ACCESS(pcb);
   tcp_pcb_purge(pcb);
 
   /* if there is an outstanding delayed ACKs, send it */
   if (pcb->state != TIME_WAIT &&
      pcb->state != LISTEN &&
-      pcb->timer_delayedack_expires > 0) {
+      pcb->timer_delayedack_expires>0) {
     pcb->flags |= TF_ACK_NOW;
-    tcp_output(cur_fg, pcb);
+    tcp_output(cur_fg,pcb);
   }
 
   if (pcb->state != LISTEN) {
@@ -1915,8 +1807,7 @@ tcp_eff_send_mss_impl(u16_t sendmss, ipX_addr_t *dest
   struct netif *outif;
   s16_t mtu;
 
-  // outif = ipX_route(isipv6, src, dest);
-  outif = NULL;
+  outif = ipX_route(isipv6, src, dest);
 #if LWIP_IPV6
   if (isipv6) {
     /* First look in destination cache, to see if there is a Path MTU. */

@@ -50,3 +50,4 @@
 #if GCC_VERSION >= 40800
 #define HAS_BUILTIN_BSWAP 1
 #endif
+

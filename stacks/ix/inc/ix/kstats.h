@@ -55,10 +55,6 @@ typedef struct kstats {
 #include "kstatvectors.h"
 } kstats;
 
-
-#define KSTATS_BATCH_HISTOGRAM_SIZE 512
-#define KSTATS_BACKLOG_HISTOGRAM_SIZE 512
-
 #ifdef ENABLE_KSTATS
 
 DECLARE_PERCPU(kstats, _kstats);
@@ -67,6 +63,8 @@ DECLARE_PERCPU(int, _kstats_packets);
 DECLARE_PERCPU(int, _kstats_batch_histogram[]);
 DECLARE_PERCPU(int, _kstats_backlog_histogram[]);
 
+#define KSTATS_BATCH_HISTOGRAM_SIZE 512
+#define KSTATS_BACKLOG_HISTOGRAM_SIZE 512
 
 extern void kstats_enter(kstats_distr *n, kstats_accumulate *saved_accu);
 extern void kstats_leave(kstats_accumulate *saved_accu);
@@ -125,3 +123,4 @@ extern int kstats_init_cpu(void);
 
 
 #endif /* ENABLE_KSTATS */
+

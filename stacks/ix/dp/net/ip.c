@@ -25,12 +25,11 @@
  * ip.c - Ethernet + IP Version 4 Support
  */
 
-#include <arpa/inet.h>
 #include <stdio.h>
 
 #include <ix/stddef.h>
 #include <ix/byteorder.h>
-#include <ix/ethqueue.h>
+#include <ix/errno.h>
 #include <ix/log.h>
 #include <ix/cfg.h>
 #include <ix/control_plane.h>
@@ -38,40 +37,10 @@
 #include <asm/chksum.h>
 
 #include <net/ethernet.h>
-#undef IPPROTO_IP
-#undef IPPROTO_ICMP
-#undef IPPROTO_TCP
-#undef IPPROTO_UDP
-#undef IPPROTO_HOPOPTS
-#undef IPPROTO_IGMP
-#undef IPPROTO_IPIP
-#undef IPPROTO_EGP
-#undef IPPROTO_PUP
-#undef IPPROTO_IDP
-#undef IPPROTO_TP
-#undef IPPROTO_IPV6
-#undef IPPROTO_ROUTING
-#undef IPPROTO_FRAGMENT
-#undef IPPROTO_RSVP
-#undef IPPROTO_GRE
-#undef IPPROTO_ESP
-#undef IPPROTO_AH
-#undef IPPROTO_ICMPV6
-#undef IPPROTO_NONE
-#undef IPPROTO_DSTOPTS
-#undef IPPROTO_MTP
-#undef IPPROTO_ENCAP
-#undef IPPROTO_SCTP
-#undef IPPROTO_MH
-#undef IPPROTO_PIM
-#undef IPPROTO_MPLS
-#undef IPPROTO_RAW
 #include <net/ip.h>
 
 /* FIXME: remove when we integrate better with LWIP */
 #include <lwip/pbuf.h>
-#include "ix/dpdk.h"
-#include "ix/ethfg.h"
 #include "net.h"
 
 
@@ -91,17 +60,13 @@ void ip_addr_to_str(struct ip_addr *addr, char *str)
 		 (addr->addr & 0xff));
 }
 
-static void ip_input(struct eth_fg *cur_fg, struct rte_mbuf *pkt)
+static void ip_input(struct eth_fg *cur_fg, struct mbuf *pkt, struct ip_hdr *hdr)
 {
 	int hdrlen, pktlen;
-	struct ip_hdr* hdr;
 
 	/* check that the packet is long enough */
-	if (pkt->data_len < (pkt->l2_len + sizeof(struct ip_hdr)))
+	if (!mbuf_enough_space(pkt, hdr, sizeof(struct ip_hdr)))
 		goto out;
-
-	hdr = rte_pktmbuf_mtod_offset(pkt, struct ip_hdr*, pkt->l2_len);
-
 	/* check for IP version 4 */
 	if (hdr->version != 4)
 		goto out;
@@ -114,14 +79,12 @@ static void ip_input(struct eth_fg *cur_fg, struct rte_mbuf *pkt)
 		goto out;
 
 	hdrlen = hdr->header_len * sizeof(uint32_t);
-	pkt->l3_len = hdrlen;
-
 	pktlen = ntoh16(hdr->len);
 
 	/* the ip total length must be large enough to hold the header */
 	if (pktlen < hdrlen)
 		goto out;
-	if (pkt->data_len < (pkt->l2_len + pktlen))
+	if (!mbuf_enough_space(pkt, hdr, pktlen))
 		goto out;
 
 	pktlen -= hdrlen;
@@ -129,13 +92,16 @@ static void ip_input(struct eth_fg *cur_fg, struct rte_mbuf *pkt)
 	switch (hdr->proto) {
 	case IPPROTO_TCP:
 		/* FIXME: change when we integrate better with LWIP */
-		tcp_input_tmp(cur_fg, pkt);
+		tcp_input_tmp(cur_fg, pkt, hdr, mbuf_nextd_off(hdr, void *, hdrlen));
 		break;
 	case IPPROTO_UDP:
-		udp_input(pkt);
+		udp_input(pkt, hdr,
+			  mbuf_nextd_off(hdr, struct udp_hdr *, hdrlen));
 		break;
 	case IPPROTO_ICMP:
-		icmp_input(cur_fg, pkt);
+		icmp_input(cur_fg, pkt,
+			   mbuf_nextd_off(hdr, struct icmp_hdr *, hdrlen),
+			   pktlen);
 		break;
 	default:
 		goto out;
@@ -144,66 +110,61 @@ static void ip_input(struct eth_fg *cur_fg, struct rte_mbuf *pkt)
 	return;
 
 out:
-	rte_pktmbuf_free(pkt);
+	mbuf_free(pkt);
 }
 
 /**
  * eth_input - process an ethernet packet
  * @pkt: the mbuf containing the packet
  */
-void eth_input(struct eth_rx_queue *rx_queue, struct rte_mbuf *pkt)
+void eth_input(struct eth_rx_queue *rx_queue, struct mbuf *pkt)
 {
-	struct eth_hdr *ethhdr = rte_pktmbuf_mtod(pkt, struct eth_hdr *);
+	struct eth_hdr *ethhdr = mbuf_mtod(pkt, struct eth_hdr *);
 	struct eth_fg *fg;
 
-	pkt->l2_len = sizeof(struct eth_hdr);
-
 	//set_current_queue(rx_queue);
-	fg = fgs[*MBUF_FG_ID(pkt)];
+	fg = fgs[pkt->fg_id];
+	eth_fg_set_current(fg);
 
 	log_debug("ip: got ethernet packet of len %ld, type %x\n",
-		  pkt->data_len, ntoh16(ethhdr->type));
+		  pkt->len, ntoh16(ethhdr->type));
 
 	if (ethhdr->type == hton16(ETHTYPE_IP))
-		ip_input(fg, pkt);
+		ip_input(fg, pkt, mbuf_nextd(ethhdr, struct ip_hdr *));
 	else if (ethhdr->type == hton16(ETHTYPE_ARP))
-		arp_input(pkt);
+		arp_input(pkt, mbuf_nextd(ethhdr, struct arp_hdr *));
 	else
-		rte_pktmbuf_free(pkt);
+		mbuf_free(pkt);
 
+//	unset_current_queue();
+	unset_current_fg();
 }
 
 /* FIXME: change when we integrate better with LWIP */
 /* NOTE: This function is only called for TCP */
-extern int calculate_pesudo_chksum(void *ipv4_hdr, uint64_t ol_flags);
-
 int ip_output_hinted(struct eth_fg *cur_fg, struct pbuf *p, struct ip_addr *src, struct ip_addr *dest,
 		     uint8_t ttl, uint8_t tos, uint8_t proto, uint8_t *dst_eth_addr)
 {
 	int ret;
-	struct rte_mbuf *pkt;
+	struct mbuf *pkt;
 	struct eth_hdr *ethhdr;
 	struct ip_hdr *iphdr;
 	unsigned char *payload;
 	struct pbuf *curp;
 	struct ip_addr dst_addr;
-	struct rte_tcp_hdr *tcphdr;
 
-	pkt = rte_pktmbuf_alloc(dpdk_pool);
+	pkt = mbuf_alloc_local();
 	if (unlikely(!pkt))
 		return -ENOMEM;
 
-	ethhdr = rte_pktmbuf_mtod(pkt, struct eth_hdr*);
-	pkt->l2_len = sizeof(struct eth_hdr);
-	iphdr = rte_pktmbuf_mtod_offset(pkt, struct ip_hdr*, pkt->l2_len);
-	pkt->l3_len = sizeof(struct ip_hdr);
-	payload = rte_pktmbuf_mtod_offset(pkt, unsigned char*, pkt->l2_len + pkt->l3_len);
-	tcphdr = (struct rte_tcp_hdr *) payload;
+	ethhdr = mbuf_mtod(pkt, struct eth_hdr *);
+	iphdr = mbuf_nextd(ethhdr, struct ip_hdr *);
+	payload = mbuf_nextd(iphdr, unsigned char *);
 
-	dst_addr.addr = dest->addr;
+	dst_addr.addr = ntoh32(dest->addr);
 
-	ip_setup_header(iphdr, proto, hton32(src->addr),
-			hton32(dest->addr), p->tot_len);
+	ip_setup_header(iphdr, proto, ntoh32(src->addr),
+			ntoh32(dest->addr), p->tot_len);
 	iphdr->tos = tos;
 	iphdr->ttl = ttl;
 
@@ -212,38 +173,35 @@ int ip_output_hinted(struct eth_fg *cur_fg, struct pbuf *p, struct ip_addr *src,
 		payload += curp->len;
 	}
 
-	pkt->l4_len = (tcphdr->data_off & 0x0F) << 2;
 	/* Offload IP and TCP tx checksums */
-	pkt->ol_flags = RTE_MBUF_F_TX_IP_CKSUM | RTE_MBUF_F_TX_IPV4 | RTE_MBUF_F_TX_TCP_CKSUM;
-	tcphdr->cksum = 0;
-	tcphdr->cksum = calculate_pesudo_chksum((struct rte_ipv4_hdr*) iphdr, pkt->ol_flags);
+	pkt->ol_flags = PKT_TX_IP_CKSUM;
+	pkt->ol_flags |= PKT_TX_TCP_CKSUM;
 
-	ret = ip_send_one(cur_fg, &dst_addr, pkt, pkt->l2_len + pkt->l3_len + p->tot_len);
+	ret = ip_send_one(cur_fg, &dst_addr, pkt, sizeof(struct eth_hdr) +
+			  sizeof(struct ip_hdr) + p->tot_len);
 	if (unlikely(ret)) {
-		rte_pktmbuf_free(pkt);
+		mbuf_free(pkt);
 		return -EIO;
 	}
 
 	return 0;
 }
 
-
-int ip_send_one(struct eth_fg *cur_fg, struct ip_addr *dst_addr, struct rte_mbuf *pkt, size_t len)
+int ip_send_one(struct eth_fg *cur_fg, struct ip_addr *dst_addr, struct mbuf *pkt, size_t len)
 {
 	int ret;
 	struct eth_hdr *ethhdr;
 	struct eth_tx_queue *txq;
 	struct ip_addr dst_addr_;
 
-	ethhdr = rte_pktmbuf_mtod(pkt, struct eth_hdr *);
+	ethhdr = mbuf_mtod(pkt, struct eth_hdr *);
 	ethhdr->shost = CFG.mac;
 	ethhdr->type = hton16(ETHTYPE_IP);
 
-	if ((htonl(dst_addr->addr) & CFG.mask) == (CFG.host_addr.addr & CFG.mask))
-		dst_addr_.addr = htonl(dst_addr->addr);
-	else {
+	if ((dst_addr->addr & CFG.mask) == (CFG.host_addr.addr & CFG.mask))
+		dst_addr_ = *dst_addr;
+	else
 		dst_addr_.addr = CFG.gateway_addr.addr;
-	}
 
 	ret = arp_lookup_mac(&dst_addr_, &ethhdr->dhost);
 	if (unlikely(ret)) {
@@ -251,9 +209,9 @@ int ip_send_one(struct eth_fg *cur_fg, struct ip_addr *dst_addr, struct rte_mbuf
 		return 0;
 	}
 
-	txq = percpu_get(eth_txqs[cur_fg->dev_idx]);
-	ret = eth_send_one(txq, pkt, len);
+	txq = percpu_get(eth_txqs)[cur_fg->dev_idx];
 
+	ret = eth_send_one(txq, pkt, len);
 	if (unlikely(ret))
 		return -EIO;
 

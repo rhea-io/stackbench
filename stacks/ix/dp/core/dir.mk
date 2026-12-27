@@ -28,3 +28,4 @@ SRC += kstats.c tailqueue.c
 endif
 
 $(eval $(call register_dir, core, $(SRC)))
+

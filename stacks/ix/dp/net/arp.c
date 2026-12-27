@@ -30,17 +30,13 @@
  * priority since the protocol is obsolete, but it wouldn't be
  * hard to add at all.
  */
-#include <errno.h>
-#include <rte_mempool.h>
-#include <rte_errno.h>
 
-#include <ix/dpdk.h>
 #include <ix/stddef.h>
-#include <ix/ethqueue.h>
-#undef LIST_HEAD
+#include <ix/errno.h>
 #include <ix/list.h>
 #include <ix/timer.h>
 #include <ix/hash.h>
+#include <ix/mempool.h>
 #include <ix/log.h>
 #include <ix/lock.h>
 #include <ix/cfg.h>
@@ -59,7 +55,7 @@ struct pending_pkt {
 	struct hlist_node	link;
 	struct ip_addr		dst_addr;
 	struct eth_fg		*fg;
-	struct rte_mbuf		*mbuf;
+	struct mbuf		*mbuf;
 	int			len;
 	int			cpu;
 	char			dispatched;
@@ -90,15 +86,17 @@ static DEFINE_SPINLOCK(arp_send_pkt_lock);
 #define ARP_RETRY_TIMEOUT	(1 * ONE_SECOND)
 #define ARP_MAX_ATTEMPTS	3
 
-#define ARP_MAX_ENTRIES		128
+#define ARP_MAX_ENTRIES		65536
 #define ARP_HASH_SEED		0xa36bdcbe
 
 #define MAX_PENDING_PKTS	1024
 
-static struct rte_mempool*		arp_mempool;
+static struct mempool_datastore arp_datastore;
+static struct mempool		arp_mempool;
 static struct hlist_head	arp_tbl[ARP_MAX_ENTRIES];
 
-static struct rte_mempool*		pending_pkt_mempool;
+static struct mempool_datastore pending_pkt_datastore;
+static struct mempool		pending_pkt_mempool;
 
 static void arp_timer_handler(struct timer *t, struct eth_fg *cur_fg);
 
@@ -141,11 +139,9 @@ static struct arp_entry *arp_lookup(struct ip_addr *addr, bool create_okay)
 			return e;
 		}
 
-		/* DPDK leaves e untouched when the pool is empty. */
-		if (unlikely(rte_mempool_get(arp_mempool, (void**) &e))) {
-			spin_unlock(&arp_lock);
+		e = (struct arp_entry *)mempool_alloc(&arp_mempool);
+		if (unlikely(!e))
 			return NULL;
-		}
 
 		e->addr.addr = addr->addr;
 		e->flags = 0;
@@ -167,11 +163,11 @@ static void send_pending_pkt(void *data)
 
 	ret = ip_send_one(pkt->fg, &pkt->dst_addr, pkt->mbuf, pkt->len);
 	if (unlikely(ret))
-		rte_pktmbuf_free(pkt->mbuf);
-
+		mbuf_free(pkt->mbuf);
+	
 	spin_lock(&pending_pkt_lock);
 	hlist_del(&pkt->link);
-	rte_mempool_put(pending_pkt_mempool, pkt);
+	mempool_free(&pending_pkt_mempool, pkt);
 	spin_unlock(&pending_pkt_lock);
 }
 
@@ -187,7 +183,7 @@ static int arp_update_mac(struct ip_addr *addr,
 	if (e->flags & ARP_FLAG_STATIC)
 		return 0;
 
-
+#ifdef DEBUG
 	if (!(e->flags & ARP_FLAG_VALID)) {
 		log_debug("arp: inserting table entry:\n");
 		log_debug("\tIP:\t%d.%d.%d.%d\n",
@@ -212,6 +208,7 @@ static int arp_update_mac(struct ip_addr *addr,
 			  mac->addr[0], mac->addr[1], mac->addr[2],
 			  mac->addr[3], mac->addr[4], mac->addr[5]);
 	}
+#endif /* DEBUG */
 
 	e->mac = *mac;
 	e->flags = ARP_FLAG_VALID;
@@ -236,19 +233,18 @@ static int arp_send_pkt(uint16_t op,
 			struct eth_addr *target_mac)
 {
 	int ret;
-	struct rte_mbuf *pkt;
+	struct mbuf *pkt;
 	struct eth_hdr *ethhdr;
 	struct arp_hdr *arphdr;
 	struct arp_hdr_ethip *ethip;
 
-	pkt = rte_pktmbuf_alloc(dpdk_pool);
-
+	pkt = mbuf_alloc_local();
 	if (unlikely(!pkt))
 		return -ENOMEM;
 
-	ethhdr = rte_pktmbuf_mtod(pkt, struct eth_hdr *);
-	arphdr = rte_pktmbuf_mtod_offset(pkt, struct arp_hdr *, sizeof(struct eth_hdr));
-	ethip = rte_pktmbuf_mtod_offset(pkt, struct arp_hdr_ethip *, sizeof(struct eth_hdr) + sizeof(struct arp_hdr));
+	ethhdr = mbuf_mtod(pkt, struct eth_hdr *);
+	arphdr = mbuf_nextd(ethhdr, struct arp_hdr *);
+	ethip = mbuf_nextd(arphdr, struct arp_hdr_ethip *);
 
 	ethhdr->dhost = *target_mac;
 	ethhdr->shost = CFG.mac;
@@ -272,19 +268,19 @@ static int arp_send_pkt(uint16_t op,
 	ret = eth_send_one(percpu_get(eth_txqs)[0], pkt, ARP_PKT_SIZE);
 
 	if (unlikely(ret)) {
-		rte_pktmbuf_free(pkt);
+		mbuf_free(pkt);
 		return -EIO;
 	}
 
 	return 0;
 }
 
-static int arp_send_response_reuse(struct rte_mbuf *pkt,
+static int arp_send_response_reuse(struct mbuf *pkt,
 				   struct arp_hdr *arphdr,
 				   struct arp_hdr_ethip *ethip)
 {
 	int ret;
-	struct eth_hdr *ethhdr =  rte_pktmbuf_mtod(pkt, struct eth_hdr *);
+	struct eth_hdr *ethhdr = mbuf_mtod(pkt, struct eth_hdr *);
 	ethhdr->dhost = ethhdr->shost;
 	arphdr->op = hton16(ARP_OP_REPLY);
 	ethip->target_mac = ethip->sender_mac;
@@ -297,9 +293,9 @@ static int arp_send_response_reuse(struct rte_mbuf *pkt,
 	pkt->ol_flags = 0;
 	/* FIXME - is this always queue 0? (EdB) */
 	ret = eth_send_one(percpu_get(eth_txqs)[0], pkt, ARP_PKT_SIZE);
-	log_debug("send arp reply\n");
+
 	if (unlikely(ret)) {
-		rte_pktmbuf_free(pkt);
+		mbuf_free(pkt);
 		return -EIO;
 	}
 
@@ -311,18 +307,15 @@ static int arp_send_response_reuse(struct rte_mbuf *pkt,
  * @pkt: the packet
  * @hdr: the ARP header (inside the packet)
  */
-void arp_input(struct rte_mbuf *pkt)
+void arp_input(struct mbuf *pkt, struct arp_hdr *hdr)
 {
 	int op;
-	struct arp_hdr *hdr;
 	struct arp_hdr_ethip *ethip;
 	struct ip_addr sender_ip, target_ip;
 	bool am_target;
 
-	if (pkt->data_len < (pkt->l2_len + sizeof(struct arp_hdr)))
+	if (!mbuf_enough_space(pkt, hdr, sizeof(struct arp_hdr)))
 		goto out;
-
-	hdr = rte_pktmbuf_mtod_offset(pkt, struct arp_hdr*, pkt->l2_len);
 
 	/* make sure the arp header is valid */
 	if (ntoh16(hdr->htype) != ARP_HTYPE_ETHER ||
@@ -332,8 +325,8 @@ void arp_input(struct rte_mbuf *pkt)
 		goto out;
 
 	/* now validate the variable length portion */
-	ethip = rte_pktmbuf_mtod_offset(pkt, struct arp_hdr_ethip *, pkt->l2_len + sizeof(struct arp_hdr));
-	if (pkt->data_len < (pkt->l2_len + sizeof(struct arp_hdr) + sizeof(struct arp_hdr_ethip)))
+	ethip = mbuf_nextd(hdr, struct arp_hdr_ethip *);
+	if (!mbuf_enough_space(pkt, ethip, sizeof(struct arp_hdr_ethip)))
 		goto out;
 
 	op = ntoh16(hdr->op);
@@ -360,7 +353,7 @@ void arp_input(struct rte_mbuf *pkt)
 	}
 
 out:
-	rte_pktmbuf_free(pkt);
+	mbuf_free(pkt);
 }
 
 /**
@@ -408,8 +401,8 @@ int arp_insert(struct ip_addr *addr, struct eth_addr *mac)
 	e = arp_lookup(addr, false);
 	if (!e) {
 		h = &arp_tbl[arp_ip_to_idx(addr)];
-		/* DPDK leaves e untouched when the pool is empty. */
-		if (unlikely(rte_mempool_get(arp_mempool, (void**) &e)))
+		e = (struct arp_entry *)mempool_alloc(&arp_mempool);
+		if (unlikely(!e))
 			return -ENOMEM;
 		e->addr.addr = addr->addr;
 		e->flags = ARP_FLAG_VALID | ARP_FLAG_STATIC;
@@ -444,13 +437,14 @@ static void arp_timer_handler(struct timer *t, struct eth_fg *cur_fg)
 		spin_lock(&pending_pkt_lock);
 		hlist_for_each_safe(&e->pending_pkts, n, tmp) {
 			pkt = hlist_entry(n, struct pending_pkt, link);
-			rte_pktmbuf_free(pkt->mbuf);
+			mbuf_free(pkt->mbuf);
 			hlist_del(&pkt->link);
-			rte_mempool_put(pending_pkt_mempool, pkt);
+			mempool_free(&pending_pkt_mempool, pkt);
 		}
 		spin_unlock(&pending_pkt_lock);
+
 		hlist_del(&e->link);
-		rte_mempool_put(arp_mempool, e);
+		mempool_free(&arp_mempool, e);
 		return;
 	}
 
@@ -466,20 +460,17 @@ static void arp_timer_handler(struct timer *t, struct eth_fg *cur_fg)
 	timer_add(t, NULL, ARP_RETRY_TIMEOUT);
 }
 
-int arp_add_pending_pkt(struct ip_addr *dst_addr, struct eth_fg *fg, struct rte_mbuf *mbuf, size_t len)
+int arp_add_pending_pkt(struct ip_addr *dst_addr, struct eth_fg *fg, struct mbuf *mbuf, size_t len)
 {
-	struct pending_pkt *pkt = NULL;
+	struct pending_pkt *pkt;
 	struct arp_entry *e = arp_lookup(dst_addr, false);
 	if (!e)
 		return -ENOENT;
 
-	log_debug("apr: add pending packet: %lx\n", *dst_addr);
-
 	spin_lock(&pending_pkt_lock);
-	/* DPDK leaves pkt untouched when the pool is empty. */
-	if (unlikely(rte_mempool_get(pending_pkt_mempool, (void*) &pkt))) {
+	pkt = (struct pending_pkt *)mempool_alloc(&pending_pkt_mempool);
+	if (unlikely(!pkt)) {
 		spin_unlock(&pending_pkt_lock);
-		log_warn("unable to allocate packet from pending_pkt_mempool\n");
 		return -ENOMEM;
 	}
 
@@ -501,22 +492,19 @@ int arp_add_pending_pkt(struct ip_addr *dst_addr, struct eth_fg *fg, struct rte_
  */
 int arp_init(void)
 {
-	if ((pending_pkt_mempool = rte_mempool_create("pending_pkt", MAX_PENDING_PKTS, sizeof(struct pending_pkt), 512, 0, NULL, NULL, NULL, NULL, 0, 0)) == NULL) {
-		panic("fail to create pending_pkt mempool due to %s", rte_strerror(rte_errno));
-	}
+	int ret;
 
-	if ((arp_mempool = rte_mempool_create("arp", ARP_MAX_ENTRIES, sizeof(struct arp_entry), 0, 0, NULL, NULL, NULL, NULL, rte_socket_id(), 0)) == NULL) {
-		panic("fail to create arp mempool due to %s", rte_strerror(rte_errno));
-	}
+	ret = mempool_create_datastore(&pending_pkt_datastore, MAX_PENDING_PKTS, sizeof(struct pending_pkt), 0, MEMPOOL_DEFAULT_CHUNKSIZE, "pending_pkt");
+	if (ret)
+		return ret;
 
-	for (int i = 0; i < CFG.static_arp_entries; i++) {
-		log_info("insert ip (%lX) -> MAC (%d:%d:%d:%d:%d:%d)\n", CFG.arp_config_table[i].addr.addr, CFG.arp_config_table[i].mac.addr[0], CFG.arp_config_table[i].mac.addr[1], CFG.arp_config_table[i].mac.addr[2], CFG.arp_config_table[i].mac.addr[3], CFG.arp_config_table[i].mac.addr[4], CFG.arp_config_table[i].mac.addr[5]);
-		int ret = arp_insert((struct ip_addr *)&CFG.arp_config_table[i].addr, &CFG.arp_config_table[i].mac);
-		if (ret) {
-			log_err("cfg: failed to insert static ARP entry.\n");
-			return ret;
-		}
-	}
+	ret = mempool_create(&pending_pkt_mempool, &pending_pkt_datastore, MEMPOOL_SANITY_GLOBAL, 0);
+	if (ret)
+		return ret;
 
-	return 0;
+	ret = mempool_create_datastore(&arp_datastore, ARP_MAX_ENTRIES, sizeof(struct arp_entry), 0, MEMPOOL_DEFAULT_CHUNKSIZE, "arp");
+	if (ret)
+		return ret;
+	return mempool_create(&arp_mempool, &arp_datastore, MEMPOOL_SANITY_GLOBAL, 0);
 }
+

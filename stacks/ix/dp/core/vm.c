@@ -25,12 +25,10 @@
  * vm.h - virtual memory management support
  */
 
-#if !defined (NO_DUNE)
-#include <errno.h>
-
 #include <ix/stddef.h>
 #include <ix/mem.h>
 #include <ix/vm.h>
+#include <ix/errno.h>
 
 #include <dune.h>
 
@@ -199,4 +197,3 @@ bool __vm_is_mapped(void *addr, size_t len)
 				    (void *) NULL, 3, CREATE_NONE) > 0;
 }
 
-#endif

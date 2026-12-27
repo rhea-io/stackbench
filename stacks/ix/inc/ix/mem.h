@@ -142,8 +142,7 @@ static inline void *mem_alloc_page_local(int size)
  */
 static inline void mem_free_page(void *addr, int size)
 {
-	mem_free_pages(addr, 1, size);
-	return;
+	return mem_free_pages(addr, 1, size);
 }
 
 /**
@@ -169,3 +168,4 @@ static inline void mem_prefetch(void *addr)
 }
 
 #endif /* __KERNEL__ */
+

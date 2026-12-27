@@ -146,3 +146,4 @@ static inline bool atomic64_cmpxchg(atomic64_t *a, long old, long new)
 {
 	return __sync_bool_compare_and_swap(&a->cnt, old, new);
 }
+

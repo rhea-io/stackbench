@@ -27,7 +27,6 @@
 
 #pragma once
 
-#include "stdio.h"
 #define CONFIG_DEBUG_SPIN_LOCK 0
 
 #include <asm/cpu.h>
@@ -56,12 +55,13 @@ static inline void spin_lock_init(spinlock_t *l)
  * spin_lock - takes a spin lock
  * @l: the spin lock
  */
-__attribute__((noinline)) static void spin_lock(spinlock_t *l)
+static inline void spin_lock(spinlock_t *l)
 {
 #if __KERNEL__ && CONFIG_DEBUG_SPIN_LOCK
 	long start = rdtsc();
 	long deadline = start + ONE_MS * cycles_per_us;
 #endif
+
 	while (__sync_lock_test_and_set(&l->locked, 1)) {
 		while (l->locked) {
 #if __KERNEL__ && CONFIG_DEBUG_SPIN_LOCK
@@ -90,7 +90,8 @@ static inline bool spin_try_lock(spinlock_t *l)
  * spin_unlock - releases a spin lock
  * @l: the spin lock
  */
-__attribute__((noinline)) static void spin_unlock(spinlock_t *l)
+static inline void spin_unlock(spinlock_t *l)
 {
 	__sync_lock_release(&l->locked);
 }
+

@@ -23,9 +23,9 @@
 
 /*
  * Copyright (c) 2001-2004 Swedish Institute of Computer Science.
-c * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without modification,
+c * All rights reserved. 
+ * 
+ * Redistribution and use in source and binary forms, with or without modification, 
  * are permitted provided that the following conditions are met:
  *
  * 1. Redistributions of source code must retain the above copyright notice,
@@ -34,21 +34,21 @@ c * All rights reserved.
  *    this list of conditions and the following disclaimer in the documentation
  *    and/or other materials provided with the distribution.
  * 3. The name of the author may not be used to endorse or promote products
- *    derived from this software without specific prior written permission.
+ *    derived from this software without specific prior written permission. 
  *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR IMPLIED
- * WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
- * MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT
- * SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
- * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT
- * OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
- * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
- * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING
- * IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR IMPLIED 
+ * WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF 
+ * MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT 
+ * SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, 
+ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT 
+ * OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS 
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN 
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING 
+ * IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY 
  * OF SUCH DAMAGE.
  *
  * This file is part of the lwIP TCP/IP stack.
- *
+ * 
  * Author: Adam Dunkels <adam@sics.se>
  *
  */
@@ -60,7 +60,6 @@ c * All rights reserved.
 #if LWIP_TCP /* don't build if not configured for use in lwipopts.h */
 
 #include <ix/timer.h>
-#undef LIST_HEAD
 #include <ix/list.h>
 #include <net/ethernet.h>
 
@@ -134,8 +133,7 @@ typedef err_t (*tcp_poll_fn)(void *arg, struct tcp_pcb *tpcb);
  *
  * @param arg Additional argument to pass to the callback function (@see tcp_arg())
  * @param err Error code to indicate why the pcb has been closed
- *            ERR_ABRT: aborted through tcp_abort
- *            ERR_TIMEOUT: removed by a TCP timer
+ *            ERR_ABRT: aborted through tcp_abort or by a TCP timer
  *            ERR_RST: the connection was reset by the remote host
  */
 typedef void  (*tcp_err_fn)(void *arg, err_t err);
@@ -198,7 +196,7 @@ enum tcp_state {
   struct timer delayed_ack_timer; \
   struct timer retransmit_timer; \
   struct timer persist_timer; \
- *
+ * 
  */
 #define TCP_PCB_COMMON(type) \
 	/*type *next;*/ /* for the linked list */	\
@@ -220,13 +218,10 @@ enum tcp_state {
   u16_t local_port
 
 
-struct rte_flow;
 /* the TCP protocol control block */
 struct tcp_pcb {
 /** common PCB members */
   IP_PCB;
-
-  bool reuse_port;
 /** protocol specific PCB members */
   TCP_PCB_COMMON(struct tcp_pcb);
 
@@ -299,12 +294,8 @@ struct tcp_pcb {
   /* These are ordered by sequence number: */
   struct tcp_seg *unsent;   /* Unsent (queued) segments. */
   struct tcp_seg *unacked;  /* Sent but unacknowledged segments. */
-  struct tcp_seg *unacked_tail; /* Last segment on unacked, or NULL (not known:
-                                   tcp_output() walks from the head). */
-#if TCP_QUEUE_OOSEQ
+#if TCP_QUEUE_OOSEQ  
   struct tcp_seg *ooseq;    /* Received out of sequence segments. */
-  struct tcp_seg *ooseq_tail; /* Last segment on ooseq, or NULL (not known:
-                                 tcp_receive() walks from the head). */
 #endif /* TCP_QUEUE_OOSEQ */
 
   struct pbuf *refused_data; /* Data previously received but not yet taken by upper layer */
@@ -333,7 +324,7 @@ struct tcp_pcb {
   u32_t keep_intvl;
   u32_t keep_cnt;
 #endif /* LWIP_TCP_KEEPALIVE */
-
+  
   /* Persist timer counter */
   u8_t persist_cnt;
   /* Persist timer back-off */
@@ -346,8 +337,6 @@ struct tcp_pcb {
   u8_t snd_scale;
   u8_t rcv_scale;
 #endif
-
-  u8_t allocated;
 };
 
 struct tcp_pcb_listen {
@@ -410,7 +399,7 @@ void             tcp_err     (struct tcp_pcb *pcb, tcp_err_fn err);
                                                (pcb)->state == LISTEN)
 #endif /* TCP_LISTEN_BACKLOG */
 
-void             tcp_recved  (struct eth_fg *cur_fg,struct tcp_pcb *pcb, u32_t len);
+	void             tcp_recved  (struct eth_fg *cur_fg,struct tcp_pcb *pcb, u32_t len);
 err_t            tcp_bind    (struct eth_fg *cur_fg,struct tcp_pcb *pcb, ip_addr_t *ipaddr,
                               u16_t port);
 err_t            tcp_connect (struct eth_fg *cur_fg,struct tcp_pcb *pcb, ip_addr_t *ipaddr,

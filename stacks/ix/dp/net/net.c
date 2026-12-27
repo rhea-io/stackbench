@@ -28,7 +28,6 @@
 #include <ix/stddef.h>
 #include <ix/log.h>
 #include <ix/cfg.h>
-#include <stdint.h>
 
 #include "net.h"
 
@@ -56,9 +55,7 @@ static void net_dump_cfg(void)
  */
 int net_init(void)
 {
-	uint16_t port_id;
 	int ret;
-
 
 	ret = arp_init();
 	if (ret) {
@@ -80,3 +77,4 @@ int net_cfg(void)
 
 	return 0;
 }
+

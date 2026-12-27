@@ -28,7 +28,6 @@
 #pragma once
 
 #include <ix/types.h>
-#include <signal.h>
 
 extern __thread bool log_is_early_boot;
 
@@ -60,4 +59,5 @@ enum {
 #endif
 
 #define panic(fmt, ...) \
-do {logk(LOG_EMERG, fmt, ##__VA_ARGS__); raise(SIGSEGV); } while (0)
+do {logk(LOG_EMERG, fmt, ##__VA_ARGS__); exit(-1); } while (0)
+

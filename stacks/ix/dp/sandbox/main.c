@@ -27,7 +27,6 @@
 #include <errno.h>
 #include <string.h>
 #include <stdint.h>
-#include <sys/auxv.h>
 
 #include "sandbox.h"
 
@@ -143,19 +142,18 @@ out:
 static void count_args(char *argv[], int *argc, size_t *arglen)
 {
 	int i = 0;
-	size_t sum = 0;
 
-	while (argv[i]) {
-		sum += (strlen(argv[i]) + 1);
+	while (argv[i])
 		i++;
-	}
 
 	*argc = i;
-
-	if (i) {
-		*arglen = sum;
+	if (!i) {
+		*arglen = 0;
+		return;
 	}
-	return;
+
+	*arglen = (size_t) rawmemchr(argv[i - 1], 0) -
+		  (size_t) argv[0] + 1;
 }
 
 static Elf64_auxv_t *find_aux_entry(Elf64_auxv_t *aux, uint64_t type)
@@ -183,6 +181,7 @@ static inline void copy_aux(Elf64_auxv_t *ref, Elf64_auxv_t *cur, uint64_t type)
 static void
 setup_aux(Elf64_auxv_t *ref, Elf64_auxv_t *cur, struct elf_data data)
 {
+
 	copy_aux(ref, cur, AT_HWCAP);
 	cur++;
 	copy_aux(ref, cur, AT_PAGESZ);
@@ -227,40 +226,27 @@ setup_aux(Elf64_auxv_t *ref, Elf64_auxv_t *cur, struct elf_data data)
 	cur->a_type = 0; // aux end
 }
 
-
 static uintptr_t
 setup_arguments(uintptr_t sp, const char *path,
-		char *argv[],
+		char *argv[], char *envv[],
 		struct elf_data data)
 {
 	char *data_ptr;
 	uintptr_t *arg_ptr;
 	Elf64_auxv_t *aux_ptr;
-	char** envv;
 	size_t tmp, len = 0;
 	int argc, envc, i;
 
 	// determine data pointer
 	count_args(argv, &argc, &tmp);
-	log_info("sandbox: get %d arguments (length %ld)\n", argc, tmp);
-	for (int i = 0; i < argc; i++) {
-		log_info("sandbox: argument %d - %s\n", i, argv[i]);
-	}
 	len += tmp;
-
-	envv = argv + argc + 1;
 	count_args(envv, &envc, &tmp);
-	log_info("sandbox: get %d arguments from environment variables (total length: %ld)\n", envc, tmp);
-	for (int i = 0; i < envc; i++) {
-		log_info("sandbox: argument %d - %s\n", i, envv[i]);
-	}
 	len += tmp;
 	len += strlen(path) + 1;
 	data_ptr = (char *) sp - len;
 
 	// determine aux pointer
 	aux_ptr = (Elf64_auxv_t *) &envv[envc + 1];
-
 	len += sizeof(Elf64_auxv_t) * NUM_AUX;
 
 	// determine argument pointer
@@ -271,16 +257,13 @@ setup_arguments(uintptr_t sp, const char *path,
 	len = (len + 0x1f) & ~0x1f;
 
 	arg_ptr = (uintptr_t *)(sp - len);
-
 	*arg_ptr = argc + 1;
 	arg_ptr++;
 
 	// setup application name argument
 	*arg_ptr = (uintptr_t) data_ptr;
-
 	arg_ptr++;
 	data_ptr = stpcpy(data_ptr, path) + 1;
-
 
 	// setup remaining arguments
 	for (i = 0; i < argc; i++) {
@@ -318,6 +301,8 @@ static int run_app(uintptr_t sp, uintptr_t e_entry)
 	return dune_jump_to_user(&tf);
 }
 
+extern char **environ;
+
 int sandbox_init(int argc, char *argv[])
 {
 	int ret;
@@ -327,11 +312,14 @@ int sandbox_init(int argc, char *argv[])
 	if (argc < 1)
 		return -EINVAL;
 
+	log_debug("sandbox: env = '%s'\n", environ[0]);
+
+
 	ret = load_elf(CFG.loader_path, &data);
 	if (ret)
 		return ret;
 
-	log_info("sandbox: entry addr is %lx\n", data.entry);
+	log_debug("sandbox: entry addr is %lx\n", data.entry);
 
 	dune_set_user_fs(0); // default starting fs
 
@@ -347,14 +335,12 @@ int sandbox_init(int argc, char *argv[])
 		return ret;
 	}
 
-	sp = setup_arguments(sp, CFG.loader_path, &argv[0], data);
+	sp = setup_arguments(sp, CFG.loader_path, &argv[0], environ, data);
 	if (!sp) {
 		log_err("sandbox: failed to setup arguments\n");
 		return -EINVAL;
 	}
 
-	dune_procmap_dump();
-	log_info("start sandbox app to %016lx...\n", data.entry);
 	ret = run_app(sp, data.entry);
 
 	return ret;

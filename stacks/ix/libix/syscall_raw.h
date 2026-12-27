@@ -163,3 +163,4 @@ static inline long __syscall_6(long sysnr, long arg0, long arg1, long arg2,
  */
 #define SYSCALL(...) \
 	CONCAT(SYSCALL_, NUM_ARGS(__VA_ARGS__))(__VA_ARGS__)
+

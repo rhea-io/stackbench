@@ -27,7 +27,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "ix/log.h"
 #include "syscall.h"
 #include "ix.h"
 
@@ -44,6 +43,7 @@ __thread struct bsys_arr *karr;
 int ix_poll(void)
 {
 	int ret;
+
 	ret = sys_bpoll(karr->descs, karr->len);
 	if (ret) {
 		printf("libix: encountered a fatal memory fault\n");
@@ -133,3 +133,4 @@ int ix_init(struct ix_ops *ops, int batch_depth)
 
 	return 0;
 }
+

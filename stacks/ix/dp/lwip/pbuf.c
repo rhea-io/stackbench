@@ -35,13 +35,13 @@
  *
  * Multiple packets may be queued, also using this singly linked list.
  * This is called a "packet queue".
- *
+ * 
  * So, a packet queue consists of one or more pbuf chains, each of
  * which consist of one or more pbufs. CURRENTLY, PACKET QUEUES ARE
  * NOT SUPPORTED!!! Use helper structs to queue multiple packets.
- *
+ * 
  * The differences between a pbuf chain and a packet queue are very
- * precise but subtle.
+ * precise but subtle. 
  *
  * The last pbuf of a packet has a ->tot_len field that equals the
  * ->len field. It can be found by traversing the list. If the last
@@ -101,7 +101,6 @@
 #endif
 
 #include <string.h>
-#include <rte_mbuf.h>
 
 #define SIZEOF_STRUCT_PBUF        LWIP_MEM_ALIGN_SIZE(sizeof(struct pbuf))
 /* Since the pool is created in memp, PBUF_POOL_BUFSIZE will be automatically
@@ -109,26 +108,6 @@
 #define PBUF_POOL_BUFSIZE_ALIGNED LWIP_MEM_ALIGN_SIZE(PBUF_POOL_BUFSIZE)
 
 #define PBUF_POOL_IS_EMPTY()
-
-/* The largest MTU: tcp_output_packet() copies a frame into one DPDK mbuf,
- * and the port is set up for 9000-byte datagrams at most (dp/core/dpdk.c). */
-#define PBUF_MAX_MTU 9000
-
-/**
- * Refuses an IP MTU above PBUF_MAX_MTU. The PBUF_WITH_PAYLOAD_SIZE elements
- * PBUF_RAM pbufs come from need no resizing for the MTU: IX's TCP data is
- * never in one. tcp_write() references the application's buffer in a
- * PBUF_ROM pbuf (bsys_tcp_sendv() passes no TCP_WRITE_FLAG_COPY and
- * LWIP_NETIF_TX_SINGLE_PBUF is 0), and a received segment stays in its
- * mbuf, which a PBUF_ROM pbuf references (tcp_input_tmp()). PBUF_RAM pbufs
- * only hold headers.
- */
-void
-pbuf_check_mtu(int mtu)
-{
-  if (mtu > PBUF_MAX_MTU)
-    panic("pbuf: mtu %d is above the %d bytes IX's DPDK port and mbufs carry\n", mtu, PBUF_MAX_MTU);
-}
 
 /**
  * Allocates a pbuf of the given type (possibly a chain for PBUF_POOL type).
@@ -264,13 +243,8 @@ pbuf_alloc(pbuf_layer layer, u16_t length, pbuf_type type)
   case PBUF_RAM:
     /* If pbuf is to be allocated in RAM, allocate memory for it. */
     //p = (struct pbuf*)mem_malloc(LWIP_MEM_ALIGN_SIZE(SIZEOF_STRUCT_PBUF + offset) + LWIP_MEM_ALIGN_SIZE(length));
-    /* The struct, header room and payload share one pool element: refuse a
-     * pbuf that would run past it. */
-    if (unlikely(LWIP_MEM_ALIGN_SIZE(SIZEOF_STRUCT_PBUF + offset) + length > PBUF_WITH_PAYLOAD_SIZE))
-      panic("pbuf_alloc: PBUF_RAM pbuf of %u bytes at offset %u exceeds the %d-byte pbuf_payload element (mtu %d)\n",
-            length, offset, PBUF_WITH_PAYLOAD_SIZE, CFG.mtu);
-    /* DPDK leaves p untouched when the pool is empty: test the return. */
-    if (unlikely(rte_mempool_get(pbuf_with_payload_mempool, (void **)&p))) {
+    p = mempool_alloc(&percpu_get(pbuf_with_payload_mempool));
+    if (p == NULL) {
       return NULL;
     }
     /* Set up internal structure of the pbuf. */
@@ -483,7 +457,7 @@ pbuf_header(struct pbuf *p, s16_t header_size_increment)
   if ((header_size_increment == 0) || (p == NULL)) {
     return 0;
   }
-
+ 
   if (header_size_increment < 0){
     increment_magnitude = -header_size_increment;
     /* Check that we aren't going to move off the end of the pbuf */
@@ -494,7 +468,7 @@ pbuf_header(struct pbuf *p, s16_t header_size_increment)
     /* Can't assert these as some callers speculatively call
          pbuf_header() to see if it's OK.  Will return 1 below instead. */
     /* Check that we've got the correct type of pbuf to work with */
-    LWIP_ASSERT("p->type == PBUF_RAM || p->type == PBUF_POOL",
+    LWIP_ASSERT("p->type == PBUF_RAM || p->type == PBUF_POOL", 
                 p->type == PBUF_RAM || p->type == PBUF_POOL);
     /* Check that we aren't going to move off the beginning of the pbuf */
     LWIP_ASSERT("p->payload - increment_magnitude >= p + SIZEOF_STRUCT_PBUF",
@@ -572,7 +546,7 @@ pbuf_header(struct pbuf *p, s16_t header_size_increment)
  *
  * Assuming existing chains a->b->c with the following reference
  * counts, calling pbuf_free(a) results in:
- *
+ * 
  * 1->2->3 becomes ...1->3
  * 3->3->3 becomes 2->3->3
  * 1->1->2 becomes ......1
@@ -620,7 +594,7 @@ pbuf_free(struct pbuf *p)
     /* this pbuf is no longer referenced to? */
     if (ref == 0) {
       if (p->mbuf) {
-        rte_pktmbuf_free(p->mbuf);
+        mbuf_free(p->mbuf);
         p->mbuf = NULL;
       }
       /* remember next pbuf in chain for next iteration */
@@ -704,10 +678,10 @@ pbuf_ref(struct pbuf *p)
 /**
  * Concatenate two pbufs (each may be a pbuf chain) and take over
  * the caller's reference of the tail pbuf.
- *
+ * 
  * @note The caller MAY NOT reference the tail pbuf afterwards.
  * Use pbuf_chain() for that purpose.
- *
+ * 
  * @see pbuf_chain()
  */
 
@@ -738,10 +712,10 @@ pbuf_cat(struct pbuf *h, struct pbuf *t)
 
 /**
  * Chain two pbufs (or pbuf chains) together.
- *
+ * 
  * The caller MUST call pbuf_free(t) once it has stopped
  * using it. Use pbuf_cat() instead if you no longer use t.
- *
+ * 
  * @param h head pbuf (chain)
  * @param t tail pbuf (chain)
  * @note The pbufs MUST belong to the same packet.
@@ -879,7 +853,7 @@ pbuf_copy(struct pbuf *p_to, struct pbuf *p_from)
  *
  * @param buf the pbuf from which to copy data
  * @param dataptr the application supplied buffer
- * @param len length of data to copy (dataptr must be big enough). No more
+ * @param len length of data to copy (dataptr must be big enough). No more 
  * than buf->tot_len will be copied, irrespective of len
  * @param offset offset into the packet buffer from where to begin copying len bytes
  * @return the number of bytes copied, or 0 on failure

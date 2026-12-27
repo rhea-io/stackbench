@@ -29,7 +29,6 @@
 
 #include <asm/cpu.h>
 #include <ix/compiler.h>
-#include <inttypes.h>
 
 static inline uint16_t __bswap16(uint16_t val)
 {
@@ -114,3 +113,4 @@ static inline uint64_t __bswap64(uint64_t val)
 #define hton16(x)	(cpu_to_be16(x))
 #define hton32(x)	(cpu_to_be32(x))
 #define hton64(x)	(cpu_to_be64(x))
+

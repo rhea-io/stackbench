@@ -70,3 +70,4 @@ typedef struct {
 typedef struct {
 	long cnt;
 } atomic64_t;
+

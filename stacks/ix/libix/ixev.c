@@ -88,7 +88,7 @@ __ixev_close(struct ixev_ctx *ctx)
 {
 	struct bsys_desc *d = __bsys_arr_next(karr);
 	ixev_check_hacks(ctx);
-	ksys_tcp_close(d, ctx->handle, 0);
+	ksys_tcp_close(d, ctx->handle);
 }
 
 static void ixev_tcp_connected(hid_t handle, unsigned long cookie, long ret)
@@ -647,3 +647,4 @@ int ixev_init(struct ixev_conn_ops *ops)
 	ixev_global_ops = *ops;
 	return 0;
 }
+

@@ -61,12 +61,7 @@
  *
  */
 
-#include "ix/log.h"
-#include "ix/kstats.h"
-#include "ix/tcp_stats.h"
-#include "ix/test_hooks.h"
 #include "lwip/opt.h"
-#include <arpa/inet.h>
 
 #if LWIP_TCP /* don't build if not configured for use in lwipopts.h */
 
@@ -88,16 +83,6 @@
 
 #include <string.h>
 #include <assert.h>
-#include <math.h>
-#include <rte_prefetch.h>
-#include <ix/ix_tp.h>
-
-
-u32_t sys_now(void) {
-  struct timespec spec;
-	clock_gettime(CLOCK_MONOTONIC, &spec);
-  return spec.tv_sec * 1000 + (u32_t)round(spec.tv_nsec / 1e6);
-}
 
 // direct into IX (tcp_api)
 extern int tcp_output_packet(struct eth_fg *,struct tcp_pcb *pcb, struct pbuf *p);
@@ -211,6 +196,8 @@ tcp_create_segment(struct tcp_pcb *pcb, struct pbuf *p, u8_t flags, u32_t seqno,
     pbuf_free(p);
     return NULL;
   }
+  MEMPOOL_SANITY_LINK(pcb,p);
+  MEMPOOL_SANITY_LINK(pcb,seg);
 
   seg->flags = optflags;
   seg->next = NULL;
@@ -512,7 +499,7 @@ tcp_write(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags)
      * (len==0). The new pbuf is kept in concat_p and pbuf_cat'ed at
      * the end.
      */
-    if ((pos < len) && (space > 0) && (last_unsent->len > 0) && ((last_unsent->flags & TF_SEG_REXMIT) == 0)) {
+    if ((pos < len) && (space > 0) && (last_unsent->len > 0)) {
       u16_t seglen = space < len - pos ? space : len - pos;
       seg = last_unsent;
 
@@ -916,9 +903,6 @@ tcp_send_empty_ack(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
   struct tcp_hdr *tcphdr;
 #endif /* LWIP_TCP_TIMESTAMPS || CHECKSUM_GEN_TCP */
 
-  KSTATS_VECTOR(tcp_empty_ack);
-  NET_STATS_INC(empty_ack);
-
 #if LWIP_TCP_TIMESTAMPS
   if (pcb->flags & TF_TIMESTAMP) {
     optlen = LWIP_TCP_OPT_LENGTH(TF_SEG_OPTS_TS);
@@ -935,6 +919,10 @@ tcp_send_empty_ack(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 #endif /* LWIP_TCP_TIMESTAMPS || CHECKSUM_GEN_TCP */
   LWIP_DEBUGF(TCP_OUTPUT_DEBUG,
               ("tcp_output: sending ACK for %"U32_F"\n", pcb->rcv_nxt));
+  /* remove ACK flags from the PCB, as we send an empty ACK now */
+  pcb->flags &= ~TF_ACK_NOW;
+  pcb->timer_delayedack_expires = 0;
+  tcp_recompute_timers(cur_fg,pcb);
 
 
   /* NB. MSS and window scale options are only sent on SYNs, so ignore them here */
@@ -950,25 +938,8 @@ tcp_send_empty_ack(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
   tcphdr->chksum = ipX_chksum_pseudo(PCB_ISIPV6(pcb), p, IP_PROTO_TCP, p->tot_len,
     &pcb->local_ip, &pcb->remote_ip);
 #endif
-
 #if LWIP_NETIF_HWADDRHINT
-#if defined (TRACEPOINT_ENABLED)
-	if (lttng_ust_tracepoint_enabled(ix, empty_ack)) {
-		lttng_ust_do_tracepoint(ix, empty_ack, 1);
-	}
-#endif
-  if (tcp_output_packet(cur_fg, pcb, p) == -ENOMEM) {
-    /* No mbuf: the ACK stays pending, and the next tcp_output() of this
-       PCB (its next segment in, a write, the delayed-ACK timer if armed)
-       sends it. */
-    pcb->flags |= TF_ACK_NOW;
-    pbuf_free(p);
-    return ERR_MEM;
-  }
-  /* remove ACK flags from the PCB, as we sent an empty ACK now */
-  pcb->flags &= ~TF_ACK_NOW;
-  pcb->timer_delayedack_expires = 0;
-  tcp_recompute_timers(cur_fg, pcb);
+  tcp_output_packet(cur_fg,pcb,p);
 //  ipX_output_hinted(PCB_ISIPV6(pcb), p, &pcb->local_ip, &pcb->remote_ip, pcb->ttl, pcb->tos,
 //      IP_PROTO_TCP, &pcb->dst_eth_addr[0]);
 #else /* LWIP_NETIF_HWADDRHINT*/
@@ -997,7 +968,9 @@ tcp_output(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
   s16_t i = 0;
 #endif /* TCP_CWND_DEBUG */
 
-  rte_prefetch0(&pcb->rttest);
+  mem_prefetch(&pcb->rttest);
+
+  MEMPOOL_SANITY_ACCESS(pcb);
 
   /* pcb->state LISTEN not allowed here */
   LWIP_ASSERT("don't call tcp_output for listen-pcbs",
@@ -1024,23 +997,13 @@ tcp_output(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
   if (pcb->flags & TF_ACK_NOW &&
      (seg == NULL ||
       ntohl(seg->tcphdr->seqno) - pcb->lastack + seg->len > wnd)) {
-    KSTATS_VECTOR(tcp_output_empty_ack);
 	  return tcp_send_empty_ack(cur_fg,pcb);
   }
 
-  /* useg should point to last segment on unacked queue: the tail hint,
-     else the walk from the head, which sets it. */
+  /* useg should point to last segment on unacked queue */
   useg = pcb->unacked;
   if (useg != NULL) {
-    if (pcb->unacked_tail != NULL) {
-      useg = pcb->unacked_tail;
-      LWIP_ASSERT("tcp_output: unacked_tail is the last segment", useg->next == NULL);
-    } else {
-      for (IX_TEST_COUNT(unacked_walk); useg->next != NULL; useg = useg->next) {
-        IX_TEST_COUNT(unacked_walk);
-      }
-      pcb->unacked_tail = useg;
-    }
+    for (; useg->next != NULL; useg = useg->next);
   }
 
 #if TCP_OUTPUT_DEBUG
@@ -1095,13 +1058,13 @@ tcp_output(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
       TCPH_SET_FLAG(seg->tcphdr, TCP_ACK);
       pcb->flags &= ~TF_ACK_NOW;
       pcb->timer_delayedack_expires = 0;
-      tcp_recompute_timers(cur_fg, pcb);
+      tcp_recompute_timers(cur_fg,pcb);
     }
 
 #if TCP_OVERSIZE_DBGCHECK
     seg->oversize_left = 0;
 #endif /* TCP_OVERSIZE_DBGCHECK */
-    tcp_output_segment(cur_fg, seg, pcb);
+    tcp_output_segment(cur_fg,seg, pcb);
     snd_nxt = ntohl(seg->tcphdr->seqno) + TCP_TCPLEN(seg);
     if (TCP_SEQ_LT(pcb->snd_nxt, snd_nxt)) {
       pcb->snd_nxt = snd_nxt;
@@ -1112,7 +1075,6 @@ tcp_output(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
       /* unacked list is empty? */
       if (pcb->unacked == NULL) {
         pcb->unacked = seg;
-        pcb->unacked_tail = seg;
         useg = seg;
       /* unacked list is not empty? */
       } else {
@@ -1128,13 +1090,10 @@ tcp_output(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
           }
           seg->next = (*cur_seg);
           (*cur_seg) = seg;
-          /* The walk stops at useg at the latest: the tail stays. */
-          LWIP_ASSERT("tcp_output: inserted before the unacked tail", seg->next != NULL);
         } else {
           /* add segment to tail of unacked list */
           useg->next = seg;
           useg = useg->next;
-          pcb->unacked_tail = useg;
         }
       }
     /* do not queue empty segments on the unacked list */
@@ -1168,8 +1127,6 @@ tcp_output_segment(struct eth_fg *cur_fg,struct tcp_seg *seg, struct tcp_pcb *pc
 
   /** @bug Exclude retransmitted segments from this count. */
   snmp_inc_tcpoutsegs();
-  KSTATS_VECTOR(tcp_output_segment);
-  NET_STATS_INC(out_segs);
 
   /* The TCP header has already been constructed, but the ackno and
    wnd fields remain. */
@@ -1179,9 +1136,8 @@ tcp_output_segment(struct eth_fg *cur_fg,struct tcp_seg *seg, struct tcp_pcb *pc
 #if LWIP_WND_SCALE
   if (seg->flags & TF_SEG_OPTS_WND_SCALE) {
     /* The Window field in a SYN segment itself (the only type where we send
-       the window scale option) is never scaled: it carries at most 65535
-       (RFC 7323 section 2.2), not the window's low 16 bits. */
-    seg->tcphdr->wnd = htons(LWIP_MIN(pcb->rcv_ann_wnd, 0xFFFF));
+       the window scale option) is never scaled. */
+    seg->tcphdr->wnd = htons(pcb->rcv_ann_wnd);
   } else
 #endif /* LWIP_WND_SCALE */
   {
@@ -1220,16 +1176,8 @@ tcp_output_segment(struct eth_fg *cur_fg,struct tcp_seg *seg, struct tcp_pcb *pc
 
   /* Set retransmission timer running if it is not currently enabled
      This must be set before checking the route. */
-  if (pcb->timer_retransmit_expires == 0) {
-    pcb->timer_retransmit_expires = timer_now() + pcb->rto * RTO_UNITS;
-    tcp_recompute_timers(cur_fg, pcb);
-  }
-
-#ifdef TRACEPOINT_ENABLED
-    if (lttng_ust_tracepoint_enabled(ix, retransmit)) {
-      lttng_ust_do_tracepoint(ix, retransmit, (uint64_t) pcb, 2, pcb->timer_retransmit_expires, timer_now(), pcb->lastack, pcb->snd_nxt, ntohl(seg->tcphdr->seqno), ntohl(seg->tcphdr->ackno));
-    }
-#endif
+  pcb->timer_retransmit_expires = timer_now() + pcb->rto * RTO_UNITS;
+  tcp_recompute_timers(cur_fg,pcb);
 
   /* If we don't have a local IP address, we get one by
      calling ip_route(). */
@@ -1301,7 +1249,7 @@ tcp_output_segment(struct eth_fg *cur_fg,struct tcp_seg *seg, struct tcp_pcb *pc
   TCP_STATS_INC(tcp.xmit);
 
 #if LWIP_NETIF_HWADDRHINT
-  tcp_output_packet(cur_fg, pcb, seg->p);
+  tcp_output_packet(cur_fg,pcb,seg->p);
 //  ipX_output_hinted(PCB_ISIPV6(pcb), seg->p, &pcb->local_ip, &pcb->remote_ip,
 //    pcb->ttl, pcb->tos, IP_PROTO_TCP, &pcb->dst_eth_addr[0]);
 #else /* LWIP_NETIF_HWADDRHINT*/
@@ -1384,7 +1332,7 @@ tcp_rst_impl(struct eth_fg *cur_fg,u32_t seqno, u32_t ackno,
  * @param pcb the tcp_pcb for which to re-enqueue all unacked segments
  */
 void
-tcp_rexmit_rto(struct eth_fg *cur_fg, struct tcp_pcb *pcb)
+tcp_rexmit_rto(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 {
   struct tcp_seg *seg;
 
@@ -1393,11 +1341,7 @@ tcp_rexmit_rto(struct eth_fg *cur_fg, struct tcp_pcb *pcb)
   }
 
   /* Move all unacked segments to the head of the unsent queue */
-  for (seg = pcb->unacked; seg->next != NULL; seg = seg->next) {
-   seg->flags |= TF_SEG_REXMIT;
-   NET_STATS_INC(timeout_retrans_segs);
-  }
-  seg->flags |= TF_SEG_REXMIT;
+  for (seg = pcb->unacked; seg->next != NULL; seg = seg->next);
   /* concatenate unsent queue after unacked queue */
   seg->next = pcb->unsent;
 #if TCP_OVERSIZE && TCP_OVERSIZE_DBGCHECK
@@ -1410,7 +1354,6 @@ tcp_rexmit_rto(struct eth_fg *cur_fg, struct tcp_pcb *pcb)
   pcb->unsent = pcb->unacked;
   /* unacked queue is now empty */
   pcb->unacked = NULL;
-  pcb->unacked_tail = NULL;
 
   /* increment number of retransmissions */
   ++pcb->nrtx;
@@ -1419,7 +1362,7 @@ tcp_rexmit_rto(struct eth_fg *cur_fg, struct tcp_pcb *pcb)
   pcb->rttest = 0;
 
   /* Do the actual retransmission */
-  tcp_output(cur_fg, pcb);
+  tcp_output(cur_fg,pcb);
 }
 
 /**
@@ -1443,11 +1386,6 @@ tcp_rexmit(struct tcp_pcb *pcb)
   /* Keep the unsent queue sorted. */
   seg = pcb->unacked;
   pcb->unacked = seg->next;
-  /* Only the head went: the tail stays unless it was the head. */
-  if (pcb->unacked == NULL) {
-    pcb->unacked_tail = NULL;
-  }
-  seg->flags |= TF_SEG_REXMIT;
 
   cur_seg = &(pcb->unsent);
   while (*cur_seg &&
@@ -1478,18 +1416,12 @@ tcp_rexmit(struct tcp_pcb *pcb)
 /**
  * Handle retransmission after three dupacks received
  *
- * At a zero window the duplicate ACKs answer zero-window probes: the peer
- * can take no retransmission, and the retransmission timer resends the
- * first unacked segment once the window opens.
- *
  * @param pcb the tcp_pcb for which to retransmit the first unacked segment
  */
 void
 tcp_rexmit_fast(struct tcp_pcb *pcb)
 {
-  if (pcb->unacked != NULL && !(pcb->flags & TF_INFR) && pcb->snd_wnd != 0) {
-    KSTATS_VECTOR(tcp_output_fastretransmit);
-    NET_STATS_INC(fast_retrans_segs);
+  if (pcb->unacked != NULL && !(pcb->flags & TF_INFR)) {
     /* This is fast retransmit. Retransmit the first unacked segment. */
     LWIP_DEBUGF(TCP_FR_DEBUG,
                 ("tcp_receive: dupacks %"U16_F" (%"U32_F
@@ -1517,12 +1449,6 @@ tcp_rexmit_fast(struct tcp_pcb *pcb)
 
     pcb->cwnd = pcb->ssthresh + 3 * pcb->mss;
     pcb->flags |= TF_INFR;
-
-#if defined (TRACEPOINT_ENABLED)
-    if (lttng_ust_tracepoint_enabled(ix, tcp_cc)) {
-      lttng_ust_do_tracepoint(ix, tcp_cc, (uint64_t) pcb, pcb->cwnd, pcb->ssthresh, pcb->dupacks);
-    }
-#endif
   }
 }
 
@@ -1565,10 +1491,9 @@ tcp_keepalive(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 #endif /* CHECKSUM_GEN_TCP */
   TCP_STATS_INC(tcp.xmit);
 
-  log_info("lwip: send a keep alive message\n");
   /* Send output to IP */
 #if LWIP_NETIF_HWADDRHINT
-  tcp_output_packet(cur_fg, pcb, p);
+  tcp_output_packet(cur_fg,pcb,p);
 //ipX_output_hinted(PCB_ISIPV6(pcb), p, &pcb->local_ip, &pcb->remote_ip,
 //    pcb->ttl, 0, IP_PROTO_TCP, &pcb->dst_eth_addr[0]);
 #else /* LWIP_NETIF_HWADDRHINT*/
@@ -1585,22 +1510,9 @@ tcp_keepalive(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 
 /**
  * Send persist timer zero-window probes to keep a connection active
- * when a window update is lost, also at a window too small for the next
- * segment.
+ * when a window update is lost.
  *
- * As Linux does at a zero window (tcp_xmit_probe_skb()), the probe is an
- * ACK without data one below the oldest unacknowledged sequence number.
- * It is outside the peer's window, so the peer answers it with an ACK
- * carrying its window. Unlike a probe byte, it holds nothing the peer
- * could acknowledge: an acknowledged probe byte would be credited to the
- * application while a queued segment still references its zero-copy
- * buffer. A FIN, too, only goes out as its own segment, by tcp_output()
- * or a retransmission. Into a small window, Linux sends part of the next
- * segment instead; this probe splits no segment. On a connection that
- * negotiated timestamps it carries the option, as every segment must
- * (RFC 7323): a peer may drop a segment without it.
- *
- * Called by tcp_unified_timer_handler()
+ * Called by tcp_slowtmr()
  *
  * @param pcb the tcp_pcb for which to send a zero-window probe packet
  */
@@ -1610,9 +1522,9 @@ tcp_zero_window_probe(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 
   struct pbuf *p;
   struct tcp_hdr *tcphdr;
-  u8_t optlen = 0;
-
-  NET_STATS_INC(zero_probe);
+  struct tcp_seg *seg;
+  u16_t len;
+  u8_t is_fin;
 
   LWIP_DEBUGF(TCP_DEBUG, ("tcp_zero_window_probe: sending ZERO WINDOW probe to "));
   ipX_addr_debug_print(PCB_ISIPV6(pcb), TCP_DEBUG, &pcb->remote_ip);
@@ -1623,28 +1535,37 @@ tcp_zero_window_probe(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
                "   pcb->tmr %"U32_F" pcb->keep_cnt_sent %"U16_F"\n",
                cur_fg->tcp_ticks, pcb->tmr, pcb->keep_cnt_sent));
 
-#if LWIP_TCP_TIMESTAMPS
-  if (pcb->flags & TF_TIMESTAMP) {
-    optlen = LWIP_TCP_OPT_LENGTH(TF_SEG_OPTS_TS);
-  }
-#endif
+  seg = pcb->unacked;
 
-  p = tcp_output_alloc_header(pcb, optlen, 0, htonl(pcb->lastack - 1));
+  if(seg == NULL) {
+    seg = pcb->unsent;
+  }
+  if(seg == NULL) {
+    return;
+  }
+
+  is_fin = ((TCPH_FLAGS(seg->tcphdr) & TCP_FIN) != 0) && (seg->len == 0);
+  /* we want to send one seqno: either FIN or data (no options) */
+  len = is_fin ? 0 : 1;
+
+  p = tcp_output_alloc_header(pcb, 0, len, seg->tcphdr->seqno);
   if(p == NULL) {
-    /* The next expiry of the persist timer probes again. */
     LWIP_DEBUGF(TCP_DEBUG, ("tcp_zero_window_probe: no memory for pbuf\n"));
     return;
   }
   tcphdr = (struct tcp_hdr *)p->payload;
 
-  /* As tcp_send_empty_ack() builds the options of its ACK. */
-#if LWIP_TCP_TIMESTAMPS
-  pcb->ts_lastacksent = pcb->rcv_nxt;
-
-  if (pcb->flags & TF_TIMESTAMP) {
-    tcp_build_timestamp_option(pcb, (u32_t *)(tcphdr + 1));
+  if (is_fin) {
+    /* FIN segment, no data */
+    TCPH_FLAGS_SET(tcphdr, TCP_ACK | TCP_FIN);
+  } else {
+    /* Data segment, copy in one byte from the head of the unacked queue */
+    char *d = ((char *)p->payload + TCP_HLEN);
+    /* Depending on whether the segment has already been sent (unacked) or not
+       (unsent), seg->p->payload points to the IP header or TCP header.
+       Ensure we copy the first TCP data byte: */
+    pbuf_copy_partial(seg->p, d, 1, seg->p->tot_len - seg->len);
   }
-#endif
 
 #if CHECKSUM_GEN_TCP
   tcphdr->chksum = ipX_chksum_pseudo(PCB_ISIPV6(pcb), p, IP_PROTO_TCP, p->tot_len,
@@ -1652,11 +1573,9 @@ tcp_zero_window_probe(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 #endif
   TCP_STATS_INC(tcp.xmit);
 
-  /* Only DEBUG builds log each probe: this runs on the dataplane thread. */
-  log_debug("lwip: send a zero window probe\n");
   /* Send output to IP */
 #if LWIP_NETIF_HWADDRHINT
-  tcp_output_packet(cur_fg, pcb, p);
+  tcp_output_packet(cur_fg,pcb,p);
 //ipX_output_hinted(PCB_ISIPV6(pcb), p, &pcb->local_ip, &pcb->remote_ip, pcb->ttl,
 //    0, IP_PROTO_TCP, &pcb->dst_eth_addr[0]);
 #else /* LWIP_NETIF_HWADDRHINT*/
@@ -1667,6 +1586,6 @@ tcp_zero_window_probe(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 
   LWIP_DEBUGF(TCP_DEBUG, ("tcp_zero_window_probe: seqno %"U32_F
                           " ackno %"U32_F".\n",
-                          pcb->lastack - 1, pcb->rcv_nxt));
+                          pcb->snd_nxt - 1, pcb->rcv_nxt));
 }
 #endif /* LWIP_TCP */

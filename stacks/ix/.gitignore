@@ -9,9 +9,3 @@
 /apps/echoclient
 /apps/echoserver
 /tools/ix-stats-show
-
-# CMake Build Directory
-build
-
-# Clangd Working Directory
-.cache

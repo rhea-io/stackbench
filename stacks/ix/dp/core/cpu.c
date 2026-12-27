@@ -27,33 +27,22 @@
 
 #define _GNU_SOURCE
 
-#include <errno.h>
 #include <unistd.h>
 #include <sched.h>
 #include <sys/syscall.h>
 
-#if defined (NO_DUNE)
-#include <asm/prctl.h>        /* Definition of ARCH_* constants */
-#endif
-
-#include <rte_ethdev.h>
-#include <rte_mempool.h>
-
 #include <ix/stddef.h>
+#include <ix/errno.h>
 #include <ix/log.h>
 #include <ix/cpu.h>
 #include <ix/mem.h>
+#include <ix/mempool.h>
 
 int cpu_count;
 int cpus_active;
-int eth_dev_count;
-
-#if defined (NO_DUNE)
-__thread void* offset;
-#endif
 
 DEFINE_PERCPU(unsigned int, cpu_numa_node);
-DEFINE_PERCPU(int, cpu_id);
+DEFINE_PERCPU(unsigned int, cpu_id);
 DEFINE_PERCPU(unsigned int, cpu_nr);
 
 void *percpu_offsets[NCPU];
@@ -61,11 +50,14 @@ void *percpu_offsets[NCPU];
 extern const char __percpu_start[];
 extern const char __percpu_end[];
 
-#if !defined (NO_DUNE)
 extern int dune_enter_ex(void *percpu);
-#endif
-
 #define PERCPU_DUNE_LEN	512
+
+struct cpu_runner {
+	struct cpu_runner *next;
+	cpu_func_t func;
+	void *data;
+};
 
 struct cpu_runlist {
 	spinlock_t lock;
@@ -74,7 +66,11 @@ struct cpu_runlist {
 
 static DEFINE_PERCPU(struct cpu_runlist, runlist);
 
-struct rte_mempool* runners_mempool;
+static struct mempool_datastore runners_datastore;
+
+#define MAX_RUNNERS 1024
+
+static DEFINE_PERCPU(struct mempool, runners_mempool);
 
 /**
  * cpu_run_on_one - calls a function on the specified CPU
@@ -84,7 +80,7 @@ struct rte_mempool* runners_mempool;
  *
  * Returns 0 if successful, otherwise fail.
  */
-int cpu_run_on_one(cpu_func_t func, void *data, int cpu)
+int cpu_run_on_one(cpu_func_t func, void *data, unsigned int cpu)
 {
 	struct cpu_runner *runner;
 	struct cpu_runlist *rlist;
@@ -92,8 +88,8 @@ int cpu_run_on_one(cpu_func_t func, void *data, int cpu)
 	if (cpu >= cpu_count)
 		return -EINVAL;
 
-	/* DPDK leaves runner untouched when the pool is empty. */
-	if (unlikely(rte_mempool_get(runners_mempool, (void**) &runner)))
+	runner = mempool_alloc(&percpu_get(runners_mempool));
+	if (!runner)
 		return -ENOMEM;
 
 	runner->func = func;
@@ -124,13 +120,12 @@ void cpu_do_bookkeeping(void)
 		rlist->next_runner = NULL;
 		spin_unlock(&rlist->lock);
 
-		struct cpu_runner *last;
 		do {
-			last = runner;
+			struct cpu_runner *last = runner;
 			runner->func(runner->data);
 			runner = runner->next;
-			rte_mempool_put(runners_mempool, last);
-		} while (runner && (last != runner));
+			mempool_free(&percpu_get(runners_mempool), last);
+		} while (runner);
 	}
 }
 
@@ -139,23 +134,17 @@ static void *cpu_init_percpu(unsigned int cpu, unsigned int numa_node)
 	size_t len = __percpu_end - __percpu_start;
 	char *addr, *addr_percpu;
 
-	addr = mem_alloc_pages_onnode(div_up(len + PERCPU_DUNE_LEN, PGSIZE_2MB), PGSIZE_2MB, numa_node, MPOL_BIND);
-
+	addr = mem_alloc_pages_onnode(div_up(len + PERCPU_DUNE_LEN, PGSIZE_2MB),
+				      PGSIZE_2MB, numa_node, MPOL_BIND);
 	if (addr == MAP_FAILED)
 		return NULL;
 
 	addr_percpu = addr + PERCPU_DUNE_LEN;
 
 	memset(addr_percpu, 0, len);
-	log_info("percpu: assign per cpu (%d) data between %lx and %lx (length: %d)\n", cpu, addr_percpu, addr_percpu + len, len);
 
 	*((char **) addr) = addr_percpu;
 	percpu_offsets[cpu] = addr_percpu;
-
-#if defined (NO_DUNE)
-	syscall(SYS_arch_prctl, ARCH_SET_GS, addr_percpu);
-	offset = addr_percpu;
-#endif
 
 	return addr;
 }
@@ -172,11 +161,11 @@ static void *cpu_init_percpu(unsigned int cpu, unsigned int numa_node)
  *
  * Returns 0 if successful, otherwise fail.
  */
-int cpu_init_one(int cpu)
+int cpu_init_one(unsigned int cpu)
 {
 	int ret;
 	cpu_set_t mask;
-	int tmp, numa_node;
+	unsigned int tmp, numa_node;
 	void *pcpu;
 
 	if (cpu >= cpu_count)
@@ -201,17 +190,20 @@ int cpu_init_one(int cpu)
 	if (!pcpu)
 		return -ENOMEM;
 
-#if !defined (NO_DUNE)
 	ret = dune_enter_ex(pcpu);
 	if (ret) {
 		log_err("cpu: failed to initialize Dune\n");
 		return ret;
 	}
-#endif
 
 	percpu_get(cpu_id) = cpu;
 	percpu_get(cpu_numa_node) = numa_node;
 	log_is_early_boot = false;
+
+	ret = mempool_create(&percpu_get(runners_mempool), &runners_datastore,
+			     MEMPOOL_SANITY_PERCPU, percpu_get(cpu_id));
+	if (ret)
+		return ret;
 
 	log_info("cpu: started core %d, numa node %d\n", cpu, numa_node);
 
@@ -225,11 +217,21 @@ int cpu_init_one(int cpu)
  */
 int cpu_init(void)
 {
+	int ret;
+
 	cpu_count = sysconf(_SC_NPROCESSORS_CONF);
-	log_info("cpu: detected %d cores\n", cpu_count);
 
 	if (cpu_count <= 0 || cpu_count > NCPU)
 		return -EINVAL;
 
+	log_info("cpu: detected %d cores\n", cpu_count);
+
+	ret = mempool_create_datastore(&runners_datastore, MAX_RUNNERS,
+		sizeof(struct cpu_runner), 0, MEMPOOL_DEFAULT_CHUNKSIZE,
+		"runners");
+	if (ret)
+		return ret;
+
 	return 0;
 }
+

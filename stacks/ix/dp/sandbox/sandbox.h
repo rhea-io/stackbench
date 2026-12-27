@@ -28,12 +28,12 @@
 #ifndef __DUNESB_SANDBOX_H__
 #define __DUNESB_SANDBOX_H__
 
-
 #include <errno.h>
 #include <sys/types.h>
 #include <stdint.h>
 
 #include <ix/mem.h>
+
 #include <dune.h>
 
 #define LOADER_VADDR_OFF	0x6F000000
@@ -92,3 +92,4 @@ extern void *umm_mremap(void *old_address, size_t old_size,
 extern int trap_init(void);
 
 #endif /* __DUNESB_SANDBOX_H__ */
+

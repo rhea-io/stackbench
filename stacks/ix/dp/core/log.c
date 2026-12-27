@@ -26,17 +26,15 @@
  *
  * FIXME: Should we direct logs to a file?
  */
-#define _GNU_SOURCE
-
-#include <stdarg.h>
-#include <stdio.h>
-#include <string.h>
-#include <time.h>
-#include <unistd.h>
 
 #include <ix/stddef.h>
 #include <ix/log.h>
 #include <ix/cpu.h>
+
+#include <stdio.h>
+#include <stdarg.h>
+#include <time.h>
+#include <string.h>
 
 #define MAX_LOG_LEN	1024
 
@@ -48,8 +46,7 @@ void logk(int level, const char *fmt, ...)
 {
 	va_list ptr;
 	char buf[MAX_LOG_LEN];
-	struct tm *timeinfo;
-	struct timespec ts;
+	time_t ts;
 	off_t off = 0;
 
 	if (level == LOG_CONT) {
@@ -64,14 +61,13 @@ void logk(int level, const char *fmt, ...)
 		return;
 
 	if (!log_is_early_boot) {
-		snprintf(buf, 30, "CPU %02d | Thread %d | ", percpu_get(cpu_id), gettid());
+		snprintf(buf, 9, "CPU %02d| ", percpu_get(cpu_id));
 		off = strlen(buf);
 	}
 
-	clock_gettime(CLOCK_REALTIME, &ts);
-	timeinfo = gmtime(&ts.tv_sec);
-	off += strftime(buf + off, 32, "%FT%T.", timeinfo);
-	off += snprintf(buf + off, 16, "%09ld ", ts.tv_nsec);
+	time(&ts);
+	off += strftime(buf + off, 32, "%H:%M:%S ", localtime(&ts));
+
 	snprintf(buf + off, 6, "<%d>: ", level);
 	off = strlen(buf);
 
@@ -81,3 +77,4 @@ void logk(int level, const char *fmt, ...)
 
 	printf("%s", buf);
 }
+

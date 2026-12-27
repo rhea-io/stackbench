@@ -66,7 +66,6 @@ enum {
 	RET_BADH	= 8, /* An invalid handle was used */
 	RET_CLOSED	= 9, /* The connection is closed   */
 	RET_CONNREFUSED = 10, /* Connection refused        */
-	RET_ADDRNOTAVAIL = 11, /* No local port available   */
 };
 
 
@@ -83,8 +82,6 @@ enum {
 	SYS_NRCPUS,
 	SYS_TIMER_INIT,
 	SYS_TIMER_CTL,
-	SYS_SIGNAL,
-	SYS_COREID,
 	SYS_NR,
 };
 
@@ -175,8 +172,6 @@ enum {
 	KSYS_TCP_SENDV,
 	KSYS_TCP_RECV_DONE,
 	KSYS_TCP_CLOSE,
-	KSYS_TCP_LISTEN,
-	KSYS_TCP_SHUTDOWN,
 	KSYS_NR,
 };
 
@@ -310,35 +305,11 @@ ksys_tcp_recv_done(struct bsys_desc *d, hid_t handle, size_t len)
  * @handle: the TCP flow handle
  */
 static inline void
-ksys_tcp_close(struct bsys_desc *d, hid_t handle, int force)
+ksys_tcp_close(struct bsys_desc *d, hid_t handle)
 {
-	BSYS_DESC_2ARG(d, KSYS_TCP_CLOSE, handle, force);
+	BSYS_DESC_1ARG(d, KSYS_TCP_CLOSE, handle);
 }
 
-/**
- * ksys_tcp_listen - listen on a local address
- * @d: the syscall description program
- * @id: the local address listen to.
- */
-static inline void
-ksys_tcp_listen(struct bsys_desc *d, struct ip_tuple *id, unsigned long cookie, int local)
-{
-	BSYS_DESC_3ARG(d, KSYS_TCP_LISTEN, id, cookie, local);
-}
-
-/**
- * ksys_tcp_shutdown - closes the sending direction of a TCP connection
- * @d: the syscall descriptor to program
- * @handle: the TCP flow handle
- *
- * The FIN is sent as its own segment: everything sent before it must be
- * acknowledged, otherwise the call returns -RET_AGAIN.
- */
-static inline void
-ksys_tcp_shutdown(struct bsys_desc *d, hid_t handle)
-{
-	BSYS_DESC_1ARG(d, KSYS_TCP_SHUTDOWN, handle);
-}
 
 /*
  * Commands that can be sent from the kernel to the user-level application.
@@ -354,16 +325,6 @@ enum {
 	USYS_TCP_DEAD,
 	USYS_TIMER,
 	USYS_NR,
-};
-
-/*
- * Why a flow ended, the last argument of USYS_TCP_DEAD.
- */
-
-enum {
-	TCP_DEAD_FIN = 0,	/* the remote host closed its sending direction */
-	TCP_DEAD_RST = 1,	/* reset, refused or aborted */
-	TCP_DEAD_TIMEOUT = 2,	/* a retransmission or connection timer ran out */
 };
 
 #ifdef __KERNEL__
@@ -425,10 +386,10 @@ static inline void usys_udp_sent(unsigned long cookie)
  * @ret: the result (return code)
  */
 static inline void
-usys_tcp_connected(hid_t handle, unsigned long cookie, long ret, struct ip_tuple *id)
+usys_tcp_connected(hid_t handle, unsigned long cookie, long ret)
 {
 	struct bsys_desc *d = usys_next();
-	BSYS_DESC_4ARG(d, USYS_TCP_CONNECTED, handle, cookie, ret, id);
+	BSYS_DESC_3ARG(d, USYS_TCP_CONNECTED, handle, cookie, ret);
 }
 
 /**
@@ -438,10 +399,10 @@ usys_tcp_connected(hid_t handle, unsigned long cookie, long ret, struct ip_tuple
  * @id: the TCP 4-tuple
  */
 static inline void
-usys_tcp_knock(hid_t listener_handle, hid_t handle, struct ip_tuple *id)
+usys_tcp_knock(hid_t handle, struct ip_tuple *id)
 {
 	struct bsys_desc *d = usys_next();
-	BSYS_DESC_3ARG(d, USYS_TCP_KNOCK, listener_handle, handle, id);
+	BSYS_DESC_2ARG(d, USYS_TCP_KNOCK, handle, id);
 }
 
 /**
@@ -478,16 +439,15 @@ usys_tcp_sent(hid_t handle, unsigned long cookie, size_t len)
  * usys_tcp_dead - indicates that the remote host has closed the connection
  * @handle: the TCP flow handle
  * @cookie: a user-level tag for the flow
- * @cause: a TCP_DEAD_* value
  *
  * NOTE: the user must still close the connection on the local end
  * using ksys_tcp_close().
  */
 static inline void
-usys_tcp_dead(hid_t handle, unsigned long cookie, int cause)
+usys_tcp_dead(hid_t handle, unsigned long cookie)
 {
 	struct bsys_desc *d = usys_next();
-	BSYS_DESC_3ARG(d, USYS_TCP_DEAD, handle, cookie, cause);
+	BSYS_DESC_2ARG(d, USYS_TCP_DEAD, handle, cookie);
 }
 
 /**
@@ -514,20 +474,17 @@ extern long bsys_udp_sendv(struct sg_entry __user *ents,
 			   unsigned int nrents,
 			   struct ip_tuple __user *id,
 			   unsigned long cookie);
-extern long bsys_udp_recv_done(void *iomap, uint64_t pkt_handle);
+extern long bsys_udp_recv_done(void *iomap);
 
 extern long bsys_tcp_connect(struct ip_tuple __user *id,
-					unsigned long cookie);
+			     unsigned long cookie);
 extern long bsys_tcp_accept(hid_t handle, unsigned long cookie);
 extern long bsys_tcp_reject(hid_t handle);
 extern ssize_t bsys_tcp_send(hid_t handle, void *addr, size_t len);
 extern ssize_t bsys_tcp_sendv(hid_t handle, struct sg_entry __user *ents,
-					unsigned int nrents);
+			      unsigned int nrents);
 extern long bsys_tcp_recv_done(hid_t handle, size_t len);
-extern long bsys_tcp_close(hid_t handle, int force);
-extern long bsys_tcp_listen(struct ip_tuple __user *id,
-					unsigned long cookie, int local);
-extern long bsys_tcp_shutdown(hid_t handle);
+extern long bsys_tcp_close(hid_t handle);
 
 struct dune_tf;
 extern void do_syscall(struct dune_tf *tf, uint64_t sysnr);
@@ -536,3 +493,4 @@ extern int syscall_init_cpu(void);
 extern void syscall_exit_cpu(void);
 
 #endif /* __KERNEL__ */
+

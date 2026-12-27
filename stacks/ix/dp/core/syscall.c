@@ -28,20 +28,13 @@
  * entry assembly to improve performance, but that requires changes to
  * libdune.
  */
-#include <errno.h>
-#include <signal.h>
-#include <stdint.h>
-#define _GNU_SOURCE
-#include <unistd.h>
 
-#include <rte_lcore.h>
-
-#include <ix/cfg.h>
 #include <ix/stddef.h>
 #include <ix/syscall.h>
-#include <ix/ethqueue.h>
+#include <ix/errno.h>
 #include <ix/uaccess.h>
 #include <ix/timer.h>
+#include <ix/ethdev.h>
 #include <ix/cpu.h>
 #include <ix/page.h>
 #include <ix/vm.h>
@@ -52,9 +45,7 @@
 #include <ix/utimer.h>
 #include <ix/stats.h>
 
-#if !defined (NO_DUNE)
 #include <dune.h>
-#endif
 
 #define UARR_MIN_CAPACITY	8192
 
@@ -63,10 +54,9 @@ DEFINE_PERCPU(void *, usys_iomap);
 DEFINE_PERCPU(unsigned long, syscall_cookie);
 DEFINE_PERCPU(unsigned long, idle_cycles);
 
-/* Pages of the batched events, set by syscall_init_cpu() alike on every CPU.
- * usys_next() checks no bound, and one segment that fills a hole, or an accept,
- * reports every packet buffer waiting behind it at once (tcp_api.c recv_a_pbuf()). */
-static int usys_nr;
+static const int usys_nr = div_up(sizeof(struct bsys_arr) +
+				  UARR_MIN_CAPACITY * sizeof(struct bsys_desc),
+				  PGSIZE_2MB);
 
 static bsysfn_t bsys_tbl[] = {
 	(bsysfn_t) bsys_udp_send,
@@ -79,15 +69,12 @@ static bsysfn_t bsys_tbl[] = {
 	(bsysfn_t) bsys_tcp_sendv,
 	(bsysfn_t) bsys_tcp_recv_done,
 	(bsysfn_t) bsys_tcp_close,
-	(bsysfn_t) bsys_tcp_listen,
-	(bsysfn_t) bsys_tcp_shutdown
 };
 
 static int bsys_dispatch_one(struct bsys_desc __user *d)
 {
 	uint64_t sysnr, arga, argb, argc, argd, ret;
 
-#if !defined (NO_DUNE)
 	sysnr = uaccess_peekq(&d->sysnr);
 	arga = uaccess_peekq(&d->arga);
 	argb = uaccess_peekq(&d->argb);
@@ -96,14 +83,6 @@ static int bsys_dispatch_one(struct bsys_desc __user *d)
 
 	if (unlikely(uaccess_check_fault()))
 		return -EFAULT;
-#else
-	sysnr = d->sysnr;
-	arga = d->arga;
-	argb = d->argb;
-	argc = d->argc;
-	argd = d->argd;
-#endif
-
 	if (unlikely(sysnr >= KSYS_NR)) {
 		ret = (uint64_t) - ENOSYS;
 		goto out;
@@ -113,15 +92,11 @@ static int bsys_dispatch_one(struct bsys_desc __user *d)
 
 out:
 	arga = percpu_get(syscall_cookie);
-#if !defined (NO_DUNE)
 	uaccess_pokeq(&d->arga, arga);
 	uaccess_pokeq(&d->argb, ret);
 	if (unlikely(uaccess_check_fault()))
 		return -EFAULT;
-#else
-	d->arga = arga;
-	d->argb = ret;
-#endif
+
 	return 0;
 }
 
@@ -135,10 +110,9 @@ static int bsys_dispatch(struct bsys_desc __user *d, unsigned int nr)
 
 	if (!nr)
 		return 0;
-#if !defined (NO_DUNE)
 	if (unlikely(!uaccess_okay(d, sizeof(struct bsys_desc) * nr)))
 		return -EFAULT;
-#endif
+
 	for (i = 0; i < nr; i++) {
 		KSTATS_PUSH(bsys_dispatch_one, &save);
 		ret = bsys_dispatch_one(&d[i]);
@@ -157,18 +131,15 @@ static int bsys_dispatch(struct bsys_desc __user *d, unsigned int nr)
  *
  * Returns 0 if successful, otherwise failure.
  */
-#if !defined (NO_DUNE)
 static int sys_bpoll(struct bsys_desc __user *d, unsigned int nr)
-#else
-int kern_sys_bpoll(struct bsys_desc __user *d, unsigned int nr)
-#endif
 {
 	int ret, empty;
-	uint64_t rbp;
-
-	log_debug("bpoll, bpoll, let's execute %d syscalls \n", nr);
 
 	usys_reset();
+
+	KSTATS_PUSH(tx_reclaim, NULL);
+	eth_process_reclaim();
+	KSTATS_POP(NULL);
 
 	KSTATS_PUSH(bsys, NULL);
 	ret = bsys_dispatch(d, nr);
@@ -210,6 +181,7 @@ again:
 
 	KSTATS_PUSH(timer, NULL);
 	timer_run();
+	unset_current_fg();
 	KSTATS_POP(NULL);
 
 	KSTATS_PUSH(rx_poll, NULL);
@@ -224,25 +196,28 @@ again:
 	eth_process_send();
 	KSTATS_POP(NULL);
 
-	/*
 	if (!nr && !percpu_get(usys_arr)->len) {
-		// Do not idle if control plane sets the no_idle flag.
+		/* Do not idle if control plane sets the no_idle flag. */
 		if (empty && !percpu_get(cp_cmd)->no_idle) {
 			uint64_t deadline = timer_deadline(10 * ONE_MS);
 			if (deadline > 0) {
 				unsigned long start;
 				KSTATS_PUSH(idle, NULL);
+
 				start = rdtsc();
 				eth_rx_idle_wait(deadline);
 				percpu_get(idle_cycles) += rdtsc() - start;
 				KSTATS_POP(NULL);
 			}
 		}
+
+		KSTATS_PUSH(tx_reclaim, NULL);
+		eth_process_reclaim();
+		KSTATS_POP(NULL);
+
 		goto again;
 	}
-	*/
 
-	log_debug("back to user space, ksys array length: %d, usys array length: %d\n", nr, percpu_get(usys_arr)->len);
 	return 0;
 }
 
@@ -253,13 +228,13 @@ again:
  *
  * Returns 0 if successful, otherwise failure.
  */
-#if !defined (NO_DUNE)
 static int sys_bcall(struct bsys_desc __user *d, unsigned int nr)
-#else
-int kern_sys_bcall(struct bsys_desc __user *d, unsigned int nr)
-#endif
 {
 	int ret;
+
+	KSTATS_PUSH(tx_reclaim, NULL);
+	eth_process_reclaim();
+	KSTATS_POP(NULL);
 
 	KSTATS_PUSH(bsys, NULL);
 	ret = bsys_dispatch(d, nr);
@@ -277,11 +252,7 @@ int kern_sys_bcall(struct bsys_desc __user *d, unsigned int nr)
  *
  * Returns an IOMAP pointer.
  */
-#if !defined (NO_DUNE)
 static void *sys_baddr(void)
-#else
-void* kern_sys_baddr(void)
-#endif
 {
 	return percpu_get(usys_iomap);
 }
@@ -295,11 +266,7 @@ void* kern_sys_baddr(void)
  *
  * Returns 0 if successful, otherwise fail.
  */
-#if !defined (NO_DUNE)
 static int sys_mmap(void *addr, int nr, int size, int perm)
-#else
-int kern_sys_mmap(void *addr, int nr, int size, int perm)
-#endif
 {
 	void *pages;
 	int ret;
@@ -320,7 +287,6 @@ int kern_sys_mmap(void *addr, int nr, int size, int perm)
 	if (!pages)
 		return -ENOMEM;
 
-#if !defined (NO_DUNE)
 	perm |= VM_PERM_U;
 
 	spin_lock(&vm_lock);
@@ -335,7 +301,6 @@ int kern_sys_mmap(void *addr, int nr, int size, int perm)
 		goto fail;
 	}
 	spin_unlock(&vm_lock);
-#endif
 
 	return 0;
 
@@ -350,11 +315,7 @@ fail:
  * @nr: the number of pages
  * @size: the size of each page
  */
-#if !defined (NO_DUNE)
 static int sys_unmap(void *addr, int nr, int size)
-#else
-int kern_sys_unmap(void *addr, int nr, int size)
-#endif
 {
 	if (size != PGSIZE_2MB)
 		return -ENOTSUP;
@@ -364,10 +325,7 @@ int kern_sys_unmap(void *addr, int nr, int size)
 	    (uintptr_t) addr + nr * size >= MEM_USER_IOMAPM_END_ADDR)
 		return -EINVAL;
 
-#if !defined (NO_DUNE)
 	vm_unmap(addr, nr, size);
-#endif
-
 	return 0;
 }
 
@@ -381,11 +339,7 @@ bool sys_spawn_cores;
  *
  * Returns 0.
  */
-#if !defined (NO_DUNE)
 static int sys_spawnmode(bool spawn_cores)
-#else
-int kern_sys_spawnmode(bool spawn_cores)
-#endif
 {
 	sys_spawn_cores = spawn_cores;
 	return 0;
@@ -394,11 +348,7 @@ int kern_sys_spawnmode(bool spawn_cores)
 /**
  * sys_nrcpus - returns the number of active CPUs
  */
-#if !defined (NO_DUNE)
 static int sys_nrcpus(void)
-#else
-int kern_sys_nrcpus(void)
-#endif
 {
 	return cpus_active;
 }
@@ -408,11 +358,7 @@ int kern_sys_nrcpus(void)
  *
  * Returns the timer id
  */
-#if !defined (NO_DUNE)
 static int sys_timer_init(void *addr)
-#else
-int sys_timer_init(void *addr)
-#endif
 {
 	return utimer_init(percpu_get_addr(utimers), addr);
 }
@@ -422,72 +368,11 @@ int sys_timer_init(void *addr)
  *
  * Returns 0 or failure
  */
-#if !defined (NO_DUNE)
 static int sys_timer_ctl(int timer_id, uint64_t delay)
-#else
-int kern_sys_timer_ctl(int timer_id, uint64_t delay)
-#endif
 {
 	return utimer_arm(percpu_get_addr(utimers), timer_id, delay);
 }
 
-#if defined (NO_DUNE)
-uint64_t kern_sys_query_gsbase(int core) {
-	if (core < 0 || core >= CFG.num_cpus)
-		return 0;
-	return (uint64_t) percpu_offsets[CFG.cpu[core]];
-}
-#endif
-
-/**
- * sys_signal - set signal handler
- *
- * Returns 0 or failure
- */
- #if !defined (NO_DUNE)
-static sighandler_t sys_signal(int signal, sighandler_t handler) {
-	log_debug("register sig %d, signal handler: %p\n", signal, handler);
-	return dune_signal(signal, handler);
-}
-#else
-__sighandler_t kern_sys_signal(int sig, __sighandler_t handler) {
-	log_debug("register sig: %d, signal handler: %p\n", sig, handler);
-	return signal(sig, handler);
-}
-#endif
-
-#if !defined (NO_DUNE)
-static int sys_coreid() {
-	return percpu_get(cpu_id);
-}
-#else
-int kern_sys_coreid() {
-	return percpu_get(cpu_id);
-}
-#endif
-
-/* NO_DUNE only "system calls" */
-#if defined (NO_DUNE)
-void kern_sys_register_thread()
-{
-	int ret;
-	if (rte_lcore_id() == LCORE_ID_ANY) {
-		ret = rte_thread_register();
-		if (ret < 0) {
-			panic("abort due to DPDK thread registration error\n");
-		}
-		log_info("register non-EAL thread as %d\n", rte_lcore_id());
-	}
-}
-
-extern int init_main(int argc, char* argv[]);
-
-void kern_sys_init_ix(int argc, char* argv[]) {
-	init_main(argc, argv);
-}
-#endif
-
-#if !defined (NO_DUNE)
 typedef uint64_t (*sysfn_t)(uint64_t, uint64_t, uint64_t,
 			    uint64_t, uint64_t, uint64_t);
 
@@ -501,8 +386,6 @@ static sysfn_t sys_tbl[] = {
 	(sysfn_t) sys_nrcpus,
 	(sysfn_t) sys_timer_init,
 	(sysfn_t) sys_timer_ctl,
-	(sysfn_t) sys_signal,
-	(sysfn_t) sys_coreid,
 };
 
 /**
@@ -518,12 +401,10 @@ void do_syscall(struct dune_tf *tf, uint64_t sysnr)
 	}
 
 	KSTATS_POP(NULL);
-
 	tf->rax = (uint64_t) sys_tbl[sysnr](tf->rdi, tf->rsi, tf->rdx,
 					    tf->rcx, tf->r8, tf->r9);
 	KSTATS_PUSH(user, NULL);
 }
-#endif
 
 /**
  * syscall_init_cpu - creates a user-mapped page for batched system calls
@@ -533,33 +414,20 @@ void do_syscall(struct dune_tf *tf, uint64_t sysnr)
 int syscall_init_cpu(void)
 {
 	struct bsys_arr *arr;
-
-#if !defined (NO_DUNE)
 	void *iomap;
-#endif
 
-	usys_nr = div_up(sizeof(struct bsys_arr) +
-			 (UARR_MIN_CAPACITY + (CFG.packet_buffers_given ? (size_t) CFG.packet_buffers : 0)) *
-			 sizeof(struct bsys_desc), PGSIZE_2MB);
 	arr = (struct bsys_arr *) page_alloc_contig(usys_nr);
 	if (!arr)
 		return -ENOMEM;
 
-#if !defined (NO_DUNE)
 	iomap = vm_map_to_user((void *) arr, usys_nr, PGSIZE_2MB, VM_PERM_R);
 	if (!iomap) {
 		page_free_contig((void *) arr, usys_nr);
 		return -ENOMEM;
 	}
-#endif
 
 	percpu_get(usys_arr) = arr;
-
-#if !defined (NO_DUNE)
 	percpu_get(usys_iomap) = iomap;
-#else
-	percpu_get(usys_iomap) = arr;
-#endif
 	return 0;
 }
 
@@ -568,10 +436,9 @@ int syscall_init_cpu(void)
  */
 void syscall_exit_cpu(void)
 {
-#if !defined (NO_DUNE)
 	vm_unmap(percpu_get(usys_iomap), usys_nr, PGSIZE_2MB);
-#endif
 	page_free_contig((void *) percpu_get(usys_arr), usys_nr);
 	percpu_get(usys_arr) = NULL;
 	percpu_get(usys_iomap) = NULL;
 }
+

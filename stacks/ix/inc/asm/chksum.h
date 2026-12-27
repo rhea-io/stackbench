@@ -65,7 +65,7 @@ static inline uint16_t chksum_internet(const char *buf, int len)
 		     /* process 2 byte (if left) */
 		     "3: test $2, %2\n"
 		     "je 4f\n"
-		     "movzwq (%1), %%rdx\n"
+		     "movzxw (%1), %%rdx\n"
 		     "addq %%rdx, %0\n"
 		     "adcq $0, %0\n"
 		     "leaq 2(%1), %1\n"
@@ -73,7 +73,7 @@ static inline uint16_t chksum_internet(const char *buf, int len)
 		     /* process 1 byte (if left) */
 		     "4: test $1, %2\n"
 		     "je 5f\n"
-		     "movzbq (%1), %%rdx\n"
+		     "movzxb (%1), %%rdx\n"
 		     "addq %%rdx, %0\n"
 		     "adcq $0, %0\n"
 
@@ -93,3 +93,4 @@ static inline uint16_t chksum_internet(const char *buf, int len)
 
 	return (uint16_t) sum;
 }
+

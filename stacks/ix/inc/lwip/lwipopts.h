@@ -23,7 +23,6 @@
 
 #define	LWIP_STATS	0
 #define	LWIP_TCP	1
-#define LWIP_TCP_TIMESTAMPS 1
 #define	NO_SYS		1
 #define LWIP_RAW	0
 #define LWIP_UDP	0
@@ -37,7 +36,7 @@
 //#define	LWIP_DEBUG		LWIP_DBG_OFF
 #undef LWIP_DEBUG
 #define	TCP_CWND_DEBUG		LWIP_DBG_OFF
-#define	TCP_DEBUG		    LWIP_DBG_OFF
+#define	TCP_DEBUG		LWIP_DBG_OFF
 #define	TCP_FR_DEBUG		LWIP_DBG_OFF
 #define	TCP_INPUT_DEBUG		LWIP_DBG_OFF
 #define	TCP_OUTPUT_DEBUG	LWIP_DBG_OFF
@@ -48,7 +47,6 @@
 
 #include <ix/stddef.h>
 #include <ix/byteorder.h>
-#include <ix/cfg.h>
 
 #define LWIP_IX
 
@@ -59,19 +57,10 @@
 #define LWIP_PLATFORM_NTOHL(x) ntoh32(x)
 
 #define LWIP_WND_SCALE 1
-#define TCP_RCV_SCALE 10
-#define TCP_SND_BUF (CFG.send_buffer)
-#define TCP_MSS (CFG.mtu - 40)
-#define TCP_WND ((CFG.recv_buffer / TCP_MSS) * TCP_MSS)
-/* Per connection, in pbufs (u16_t snd_queuelen, at most 65532): tcp_write()
- * without copy takes two per segment, a header and a data pbuf, and one
- * more per call that tops up the last unsent segment. 32 MiB at MSS 8960 is
- * 3745 segments, 7490 pbufs plus one per tcp_write(): 8002 for the 65535-byte
- * writes of bsys_tcp_sendv(), within 16384 for writes of 3.9 KB on average.
- * The pbuf and tcp_seg pools (dp/lwip/misc.c) are sized apart from this. */
-#define TCP_SND_QUEUELEN 16384
-#define TCP_OVERSIZE 1
-#define PBUF_POOL_BUFSIZE (9018)
+#define TCP_RCV_SCALE 7
+#define TCP_SND_BUF 65536
+#define TCP_MSS 1460
+#define TCP_WND (2048 * TCP_MSS)
 
 #define CHECKSUM_CHECK_IP               0
 #define CHECKSUM_CHECK_TCP              0
@@ -82,3 +71,4 @@
 #define LWIP_NOASSERT
 #define LWIP_EVENT_API 1
 #define LWIP_NETIF_HWADDRHINT 1
+

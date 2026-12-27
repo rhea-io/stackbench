@@ -163,3 +163,4 @@ static inline void *page_alloc(void)
 {
 	return page_alloc_contig_on_node(1, percpu_get(cpu_numa_node));
 }
+

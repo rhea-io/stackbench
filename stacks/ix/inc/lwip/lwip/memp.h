@@ -24,12 +24,9 @@
 #ifndef __LWIP_MEMP_H__
 #define __LWIP_MEMP_H__
 
-#include <rte_mempool.h>
-
-#include <ix/bitmap.h>
-#include <ix/cpu.h>
-#include <ix/log.h>
 #include <ix/types.h>
+#include <ix/cpu.h>
+#include <ix/mempool.h>
 
 #include "lwip/opt.h"
 
@@ -45,52 +42,46 @@ extern const u16_t memp_sizes[MEMP_MAX];
 int  memp_init(void);
 int  memp_init_cpu(void);
 
-extern struct rte_mempool* pbuf_mempool;
-extern struct rte_mempool* pbuf_with_payload_mempool;
-extern struct rte_mempool* tcp_pcb_mempool;
-extern struct rte_mempool* tcp_pcb_listen_mempool;
-extern struct rte_mempool* tcp_seg_mempool;
+DECLARE_PERCPU(struct mempool, pbuf_mempool);
+DECLARE_PERCPU(struct mempool, pbuf_with_payload_mempool);
+DECLARE_PERCPU(struct mempool, tcp_pcb_mempool);
+DECLARE_PERCPU(struct mempool, tcp_pcb_listen_mempool);
+DECLARE_PERCPU(struct mempool, tcp_seg_mempool);
 
 static inline void *memp_malloc(memp_t type)
 {
-	void* object = NULL;
-
 	switch (type) {
 	case MEMP_PBUF:
-		rte_mempool_get(pbuf_mempool, &object);
-		break;
+		return mempool_alloc(&percpu_get(pbuf_mempool));
 	case MEMP_TCP_PCB:
-		rte_mempool_get(tcp_pcb_mempool, &object);
-		break;
+		return mempool_alloc(&percpu_get(tcp_pcb_mempool));
 	case MEMP_TCP_PCB_LISTEN:
-		rte_mempool_get(tcp_pcb_listen_mempool, &object);
-		break;
+		return mempool_alloc(&percpu_get(tcp_pcb_listen_mempool));
 	case MEMP_TCP_SEG:
-		rte_mempool_get(tcp_seg_mempool, &object);
-		break;
+		return mempool_alloc(&percpu_get(tcp_seg_mempool));
 	case MEMP_SYS_TIMEOUT:
 	case MEMP_PBUF_POOL:
 	case MEMP_MAX:
 		break;
 	}
 
-	return object;
+	return NULL;
 }
 
 static inline void memp_free(memp_t type, void *mem)
 {
 	switch (type) {
 	case MEMP_PBUF:
-		rte_mempool_put(pbuf_mempool, mem);
+		mempool_free(&percpu_get(pbuf_mempool), mem);
 		return;
 	case MEMP_TCP_PCB:
-		rte_mempool_put(tcp_pcb_mempool, mem);
+		mempool_free(&percpu_get(tcp_pcb_mempool), mem);
 		return;
 	case MEMP_TCP_PCB_LISTEN:
-		rte_mempool_put(tcp_pcb_listen_mempool, mem);
+		mempool_free(&percpu_get(tcp_pcb_listen_mempool), mem);
 		return;
 	case MEMP_TCP_SEG:
-		rte_mempool_put(tcp_seg_mempool, mem);
+		mempool_free(&percpu_get(tcp_seg_mempool), mem);
 		return;
 	case MEMP_SYS_TIMEOUT:
 	case MEMP_PBUF_POOL:

@@ -26,10 +26,8 @@
  */
 
 #pragma once
-#undef LIST_HEAD
+
 #include <ix/list.h>
-#include <ix/log.h>
-#include <ix/ix_tp.h>
 
 struct eth_fg;
 
@@ -52,7 +50,6 @@ static inline void
 timer_init_entry(struct timer *t, void (*handler)(struct timer *t, struct eth_fg *))
 {
 	t->link.prev = NULL;
-	t->link.next = NULL;
 	t->handler = handler;
 }
 
@@ -74,14 +71,8 @@ extern uint64_t timer_now(void);
 
 static inline void __timer_del(struct timer *t)
 {
-#if defined (TRACEPOINT_ENABLED)
-	if (lttng_ust_tracepoint_enabled(ix, list_remove)) {
-		lttng_ust_do_tracepoint(ix, list_remove, (uint64_t)(&t->link));
-	}
-#endif
 	hlist_del(&t->link);
 	t->link.prev = NULL;
-	t->link.next = NULL;
 }
 
 /**
@@ -122,6 +113,9 @@ extern void timer_reinject_fgs(struct hlist_head *list, uint64_t timer_pos);
 
 extern void timer_init_fg(void);
 extern int timer_init_cpu(void);
-extern int ix_timer_init(void);
+extern int timer_init(void);
 
 extern int cycles_per_us;
+
+
+

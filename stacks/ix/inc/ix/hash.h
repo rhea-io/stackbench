@@ -154,3 +154,4 @@ static inline uint64_t hash_city_two(uint64_t val_a, uint64_t val_b)
 	uint64_t d = (__hash_city_rotate(a, 25) + b) * mul;
 	return __hash_city_len16(c, d, mul);
 }
+
