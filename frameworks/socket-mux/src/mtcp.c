@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <string.h>
 #include <limits.h>
+#include <signal.h>
 #include <netinet/tcp.h>
 
 #include <mtcp_api.h>
@@ -66,11 +67,19 @@ static void mtcp_trace_fini_tls(void) {
 #endif
 
 int mux_init(struct mux_initializer* initializer) {
+    struct sigaction saved_sigint;
+    int has_sigint;
+    int rc;
+
     printf("use mTCP backend\n");
     mux_backend = MUX_BACKEND_MTCP;
     pin_control_thread();
     construct_argv(initializer);
-    return mtcp_init_main(backend_argc, backend_argv);
+    has_sigint = sigaction(SIGINT, NULL, &saved_sigint) == 0;
+    rc = mtcp_init_main(backend_argc, backend_argv);
+    if (rc == 0 && has_sigint)
+        sigaction(SIGINT, &saved_sigint, NULL);
+    return rc;
 }
 
 int mux_fini() {
@@ -208,7 +217,10 @@ int mux_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
 }
 
 int mux_listen(int sockfd, int backlog) {
+    struct mtcp_conf conf;
     LIKWID_SWITCH_TO_STACK_REGION;
+    if (backlog > 0 && mtcp_getconf(&conf) == 0 && backlog > conf.max_concurrency)
+        backlog = conf.max_concurrency;
     int rc = mtcp_listen(mtcp_context, sockfd, backlog);
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;

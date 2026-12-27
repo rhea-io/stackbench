@@ -71,7 +71,15 @@ int lem_close(int fd)
 int lem_bind(int fd, const struct sockaddr *addr, socklen_t len)
 { return owner() ? -1 : RAW(bind, fd, addr, len); }
 int lem_listen(int fd, int backlog)
-{ return owner() ? -1 : RAW(listen, fd, backlog); }
+{
+    if (owner()) return -1;
+#if defined(USE_MTCP)
+    struct mtcp_conf conf;
+    if (backlog > 0 && mtcp_getconf(&conf) == 0 && backlog > conf.max_concurrency)
+        backlog = conf.max_concurrency;
+#endif
+    return RAW(listen, fd, backlog);
+}
 int lem_accept(int fd, struct sockaddr *addr, socklen_t *len)
 { return owner() ? -1 : RAW(accept, fd, addr, len); }
 int lem_getsockname(int fd, struct sockaddr *addr, socklen_t *len)

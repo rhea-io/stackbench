@@ -120,10 +120,14 @@ static uint32_t readiness(const struct sim *s)
     return ready;
 }
 
+static void fake_mtcp_sigint(int sig) { (void)sig; }
+static void app_sigint(int sig) { (void)sig; }
+
 int mtcp_init_main(int argc, char *argv[])
 {
     CALL(init);
     assert(argc == 1 && argv && argv[0]);
+    signal(SIGINT, fake_mtcp_sigint);
     return 0;
 }
 int mtcp_getconf(struct mtcp_conf *conf)
@@ -176,12 +180,15 @@ int mtcp_bind(mctx_t mctx, int fd, const struct sockaddr *addr, socklen_t len)
     assert(addr && len == sizeof(struct sockaddr_in));
     return slot(mctx, fd) ? 0 : -1;
 }
+static int last_backlog;
 int mtcp_listen(mctx_t mctx, int fd, int backlog)
 {
     CALL(listen);
     struct sim *s = slot(mctx, fd);
     if (!s) return -1;
-    assert(backlog > 0 && s->type == MTCP_SOCK_STREAM && !s->stream);
+    if (backlog <= 0 || backlog > MAXC) return fail(EINVAL);
+    assert(s->type == MTCP_SOCK_STREAM && !s->stream);
+    last_backlog = backlog;
     s->type = MTCP_SOCK_LISTENER;
     return 0;
 }
@@ -552,8 +559,13 @@ static int setup(void)
     ERROR(mux_socket(AF_INET, SOCK_STREAM, 0), EPERM); /* no owner context yet */
     ERROR(mux_epoll_create1(0), EPERM);
     assert(!calls.total);
+    struct sigaction prev_int, cur_int;
+    assert(sigaction(SIGINT, NULL, &prev_int) == 0);
+    assert(signal(SIGINT, app_sigint) != SIG_ERR);
     struct mux_initializer init = {.program = program};
     assert(!mux_init(&init) && calls.init == 1 && mux_backend == MUX_BACKEND_MTCP);
+    assert(sigaction(SIGINT, NULL, &cur_int) == 0 && cur_int.sa_handler == app_sigint);
+    assert(sigaction(SIGINT, &prev_int, NULL) == 0);
     struct mtcp_thread_initializer worker = {.index = 0};
     assert(!mux_thread_init(&worker) && mtcp_context == CTX && mux_context_index() == 0);
     assert(calls.create == 1 && calls.affinitize == 1);
@@ -639,7 +651,8 @@ static void check_rejections(int ep)
     int pending = connecting();
     ERROR(mux_shutdown(pending, SHUT_WR), ENOTCONN);
     int listener = mux_socket(AF_INET, SOCK_STREAM, 0);
-    assert(!mux_bind(listener, (struct sockaddr *)&addr, sizeof(addr)) && !mux_listen(listener, 8));
+    assert(!mux_bind(listener, (struct sockaddr *)&addr, sizeof(addr)) && !mux_listen(listener, MAXC * 4));
+    assert(last_backlog == MAXC);
     ERROR(mux_shutdown(listener, SHUT_WR), ENOTCONN);
     /* An accepted connection half-closes like a connected one. */
     sim[listener].pending_accept = 1;

@@ -43,6 +43,7 @@ int stack_exec_backend_listen(int fd, int eventfd, const struct stack_worker_con
 #include <limits.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -135,10 +136,17 @@ int stack_exec_backend_init(const char *program, int argc, char **argv)
     return ix_init_global(argc + 1, native_argv);
 #else
     cpu_set_t cpus;
+    struct sigaction saved_sigint;
+    int has_sigint;
+    int rc;
     CPU_ZERO(&cpus);
     CPU_SET(0, &cpus);
     if (sched_setaffinity(0, sizeof(cpus), &cpus)) return -1;
-    return mtcp_init_main(argc + 1, native_argv);
+    has_sigint = sigaction(SIGINT, NULL, &saved_sigint) == 0;
+    rc = mtcp_init_main(argc + 1, native_argv);
+    if (rc == 0 && has_sigint)
+        sigaction(SIGINT, &saved_sigint, NULL);
+    return rc;
 #endif
 #elif defined(USE_VPP)
     (void)argv;
