@@ -102,15 +102,25 @@ pkgs.runCommand "stackbench-tests-selftest"
   cp -r ${src} work
   chmod -R u+w work
   cd work/tests
-  # By store path: both packages put a python3 on PATH.
-  for python in ${pkgs.python310}/bin/python3.10 ${pkgs.python3}/bin/python3; do
-    echo "selftest: $($python --version)"
-    PYTHONPATH=$PWD/../launch:$PWD:$PWD/stacks $python -B -m unittest discover -s selftest -t . -v
-    for plugin in smoke benchmarks/*/; do
-      ls "$plugin"/test_*.py > /dev/null 2>&1 || continue
-      echo "selftest: plugin $plugin"
-      PYTHONPATH=$PWD/../launch:$PWD:$PWD/stacks $python -B -m unittest discover -s "$plugin" -t "$plugin" -v
-    done
-  done
+  # Longest plugins first; selftest's timing checks run alone after them.
+  export PYTHONPATH=$PWD/../launch:$PWD:$PWD/stacks
+  run_groups() {
+    xargs -0 -n2 -P "$1" bash -ec '
+      dir=$(mktemp -d "$TMPDIR/group.XXXXXX"); export TMPDIR=$dir HOME=$dir
+      version=$("$1" --version); label=$version; top=$2
+      [[ $2 == selftest ]] && top=. || label="plugin $2 ($version)"
+      echo "selftest: $label" > "$dir/log"; result=OK
+      "$1" -B -m unittest discover -s "$2" -t "$top" -v >> "$dir/log" 2>&1 || result=FAIL
+      echo "$label $result ''${SECONDS}s" > "$dir/result"; echo "$dir/log"
+      test "$result" = OK
+    ' _ | while read -r log; do cat "$log"; done
+  }
+  failed=0; printf '%s\n' benchmarks/{spdk,manticore,haproxy,ntcp-lab,memcached,masstree,h2o,tensorflow-serving,clickhouse,knot}/ benchmarks/*/ smoke |
+    awk '!seen[$0]++' | while read -r plugin; do
+      files=("$plugin"/test_*.py); [[ -f ''${files[0]-} ]] || continue
+      printf '%s\0' ${pkgs.python310}/bin/python3.10 "$plugin" ${pkgs.python3}/bin/python3 "$plugin"
+    done | run_groups "$NIX_BUILD_CORES" || failed=1
+  printf '%s\0' ${pkgs.python310}/bin/python3.10 selftest ${pkgs.python3}/bin/python3 selftest | run_groups 1 || failed=1
+  sort "$TMPDIR"/group.*/result; test "$failed" = 0
   touch $out
 ''
