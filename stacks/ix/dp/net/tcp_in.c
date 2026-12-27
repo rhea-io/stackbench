@@ -1000,9 +1000,16 @@ tcp_receive(struct LWIP_Context *lwip_ctxt,struct tcp_pcb *pcb)
     right_wnd_edge = pcb->snd_wnd + pcb->snd_wl2;
 
     /* Update window. */
+#ifdef NETSTACKBENCH_FIXED
+    if (TCP_SEQ_LT(pcb->snd_wl1, lwip_ctxt->seqno) ||
+       (pcb->snd_wl1 == lwip_ctxt->seqno && TCP_SEQ_LT(pcb->snd_wl2, lwip_ctxt->ackno)) ||
+       (pcb->snd_wl1 == lwip_ctxt->seqno && pcb->snd_wl2 == lwip_ctxt->ackno &&
+        SND_WND_SCALE(pcb, (u32_t)lwip_ctxt->tcphdr->wnd) > pcb->snd_wnd)) {
+#else
     if (TCP_SEQ_LT(pcb->snd_wl1, lwip_ctxt->seqno) ||
        (pcb->snd_wl1 == lwip_ctxt->seqno && TCP_SEQ_LT(pcb->snd_wl2, lwip_ctxt->ackno)) ||
        (pcb->snd_wl2 == lwip_ctxt->ackno && lwip_ctxt->tcphdr->wnd > pcb->snd_wnd)) {
+#endif
       pcb->snd_wnd = SND_WND_SCALE(pcb, lwip_ctxt->tcphdr->wnd);
       /* keep track of the biggest window announced by the remote host to calculate
          the maximum segment size */
