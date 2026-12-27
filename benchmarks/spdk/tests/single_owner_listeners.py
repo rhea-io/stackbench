@@ -159,11 +159,11 @@ static int mux_backend;
 #define EPOLL_EVENT_TYPE struct epoll_event
 struct spdk_sock { int fd; };
 struct utcp_poller { int fd; };
-struct spdk_utcp_sock { struct spdk_sock base; bool listener; struct utcp_poller *poller; };
+struct utcp_thread_state { int initializer; unsigned sockets; };
+struct spdk_utcp_sock { struct spdk_sock base; bool listener; struct utcp_poller *poller; struct utcp_thread_state *owner; };
 struct spdk_sock_opts { int priority, ack_timeout; };
 struct spdk_sock_impl_opts { int recv_buf_size, send_buf_size; };
 enum utcp_sock_create_type { SPDK_SOCK_CREATE_LISTEN, SPDK_SOCK_CREATE_CONNECT };
-struct utcp_thread_state { int initializer; };
 static unsigned spdk_env_get_core_count(void) { return count; }
 static struct utcp_thread_state *ensure_thread_init_barrier(void) {
     static struct utcp_thread_state state; return &state;
