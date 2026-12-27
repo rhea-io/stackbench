@@ -3,9 +3,9 @@
     {
       "dir": ".",
       "url": "https://github.com/F-Stack/f-stack",
-      "rev": "761639943bdda33103aa98241ca6a3079f1c1b7e",
+      "rev": "6a520b386d3f15265e54d87fe0e9fdc83d4da794",
       "fetch": "git",
-      "hash": "sha256-k7GEg3oAr/1qQcXBa6ABIGv4cQ9/i8IRqoGR7AGVLbM="
+      "hash": "sha256-0ye/W7caDYUBEZ55PISbg5JToqgvIbI33SX6fTc9q24="
     }
   ]
 }
