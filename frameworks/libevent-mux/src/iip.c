@@ -54,13 +54,14 @@ static void __app_exit(void *);
 #include <iip-dpdk/main.c>
 #undef SKIP_IOSUB_DEFINITION
 
+static void on_tcp_conn_init(struct ii_tcp_conn *conn);
 static bool on_tcp_accept(uint32_t dst_ipv4_be, struct ii_pb *pb, uint8_t l4_hdr_off);
 static int on_tcp_accepted(struct ii_tcp_conn *conn, void *opaque);
 static int on_tcp_payload(struct ii_tcp_conn *conn, struct ii_pb *pb, void *opaque);
 static void on_tcp_acked(struct ii_tcp_conn *conn);
 static int on_tcp_close_wait(struct ii_tcp_conn *conn);
 static int on_tcp_closed(struct ii_tcp_conn *conn);
-#define IIP_OPS_TCP_CONN_INIT() do { II_TCP_CONN(conn_id).opaque = NULL; } while (0)
+#define IIP_OPS_TCP_CONN_INIT() do { on_tcp_conn_init(conn_id); } while (0)
 #define IIP_OPS_TCP_ACCEPT() do { iip_ret_bool = on_tcp_accept(dst_ipv4_be, pb_id, l4_hdr_off); } while (0)
 #define IIP_OPS_TCP_ACCEPTED() do { iip_ret_int = on_tcp_accepted(conn_id, opaque); } while (0)
 #define IIP_OPS_TCP_PAYLOAD() do { iip_ret_int = on_tcp_payload(conn_id, pb_id, opaque); } while (0)
@@ -88,6 +89,7 @@ static int selftest_flush(void *opaque);
 #define LEM_SLOTS 1024
 /* Combined tx_ring and sent_ring capacity demanded by ii_tcp_conn_xmit_queued_data. */
 #define LEM_TX_LIMIT (II_CONF_TCP_RING_SLOT_LEN - 1)
+#define LEM_SOCKET_BUFFERS_MAX (32U << 20)
 /* A dispatch takes one burst of ETH_RX_BATCH frames, with a request each a
  * short pass. But the application serves every ready connection before it comes
  * back, and many requests of each once they have piled up: milliseconds, which
@@ -160,6 +162,7 @@ struct owner {
 static struct owner *owners[RTE_MAX_LCORE];
 static _Thread_local struct owner *current;
 static bool initialized;
+static size_t rx_capacity;
 static char **native_argv, **native_strings;
 static int native_argc;
 
@@ -323,6 +326,11 @@ static struct handle *listener(uint32_t dst_ip_be, uint16_t dst_port_be)
     struct handle *h = &current->handles[slot - 1];
     return h->kind == LISTENER && (!h->local.sin_addr.s_addr ||
         h->local.sin_addr.s_addr == dst_ip_be) ? h : NULL;
+}
+static void on_tcp_conn_init(struct ii_tcp_conn *conn)
+{
+    conn->opaque = NULL;
+    if (rx_capacity) conn->buf.capacity = rx_capacity;
 }
 static bool on_tcp_accept(uint32_t dst_ipv4_be, struct ii_pb *pb, uint8_t l4_hdr_off)
 {
@@ -489,8 +497,19 @@ static void __app_loop(void *mem, uint8_t mac[], uint32_t ip, uint32_t *next, vo
         } else if (h->conn && (h->conn->state == II_TCP_STATE_ESTABLISHED ||
                                h->conn->state == II_TCP_STATE_CLOSE_WAIT)) {
             if (h->io != ((void **)opaque)[0] || tx_used(h->conn) >= LEM_TX_LIMIT ||
-                !capacity(h) || iip_tcp_close(current->engine.workspace, h->conn, opaque)) {
+                !capacity(h)) {
                 p = &h->close_next; continue;
+            }
+            if (iip_tcp_close(current->engine.workspace, h->conn, opaque)) {
+                if (!h->error) h->error = h->pending_error = EIO;
+                if (h->kind == CLOSING) {
+                    /* State moved past ESTABLISHED/CLOSE_WAIT without a FIN;
+                     * fall back to abort on next pass so it cannot wedge. */
+                    h->linger = (struct linger){ 1, 0 };
+                    p = &h->close_next;
+                    continue;
+                }
+                ready(h);
             }
         }
         *p = h->close_next;
@@ -518,6 +537,19 @@ int stack_exec_backend_init(const char *program, int argc, char **argv)
             free(native_argv); native_argv = NULL;
             return fail(ENOMEM);
         }
+    }
+    const char *buffers = getenv("IIP_SOCKET_BUFFERS");
+    if (buffers) {
+        char *end;
+        errno = 0;
+        size_t requested = strtoul(buffers, &end, 10);
+        if (errno || *buffers < '0' || *buffers > '9' || *end || !requested ||
+            requested > LEM_SOCKET_BUFFERS_MAX) {
+            fprintf(stderr, "iip: IIP_SOCKET_BUFFERS=%s: a connection holds 1 to %u bytes in each direction\n",
+                    buffers, LEM_SOCKET_BUFFERS_MAX);
+            abort();
+        }
+        if (requested <= IIP_CONF_TCP_RX_BUF_CAPACITY) rx_capacity = requested;
     }
     int count = native_argc;
     char *const *args = native_argv;
@@ -751,7 +783,7 @@ int lem_getsockopt(int fd, int level, int name, void *value, socklen_t *len)
     if (level == IPPROTO_TCP && name == TCP_NODELAY) {
         if (!value || !len) return fail(EFAULT);
         if (*len < sizeof(int)) return fail(EINVAL);
-        int enabled = h->nodelay ? 1 : 0;
+        int enabled = h->conn ? !!(h->conn->flags & II_TCP_CONN_FLAGS_NAGLE_DISABLED) : h->nodelay;
         memcpy(value, &enabled, sizeof(enabled));
         *len = sizeof(enabled);
         return 0;
@@ -868,7 +900,10 @@ ssize_t lem_read(int fd, void *buf, size_t len)
     }
     if (done && h->conn) {
         use_io(h);
-        iip_tcp_rxbuf_consumed(current->engine.workspace, h->conn, (uint32_t)done, current->engine.opaque);
+        if (iip_tcp_rxbuf_consumed(current->engine.workspace, h->conn, (uint32_t)done, current->engine.opaque)) {
+            if (!h->error) h->error = h->pending_error = EIO;
+            queue_close(h);
+        }
     }
     current->work += done;
     ready(h);
@@ -905,7 +940,10 @@ static inline ssize_t write_packet(struct handle *h, const struct iovec *iov, si
     }
     if (iip_tcp_send(current->engine.workspace, h->conn, &m, 1, current->engine.opaque)) {
         rte_pktmbuf_free(m);
-        return fail(EAGAIN);
+        h->error = h->pending_error = EIO;
+        queue_close(h);
+        ready(h);
+        return fail(EIO);
     }
     h->tx_pending++;
     current->work += n;
@@ -1264,7 +1302,7 @@ static struct ii_tcp_conn *shutdown_syn(unsigned port, unsigned peer)
         if (cand->dst_port == peer) { c = cand; break; }
     }
     assert(c && c->state == II_TCP_STATE_SYN_RECVD && !c->opaque);
-    assert(c->buf.capacity == IIP_CONF_TCP_RX_BUF_CAPACITY);
+    assert(c->buf.capacity == (rx_capacity ? rx_capacity : IIP_CONF_TCP_RX_BUF_CAPACITY));
     return c;
 }
 static void shutdown_case(bool graceful, bool reserve)
@@ -1835,6 +1873,9 @@ int main(void)
     assert(rte_mempool_full(pktmbuf_pool[0]));
     mbuf_reserve();
     shutdown_case(true, false);
+    rx_capacity = 65536;
+    shutdown_case(true, false);
+    rx_capacity = 0;
     shutdown_case(false, false);
     shutdown_case(false, true);
     puts("shutdown: native FIN_WAIT2 reset, graceful close, port ownership, reserve/orphan, allocation retry, callbacks, pools and bounded failure retention passed");
