@@ -35,6 +35,8 @@
 #define VM_PERM_X	0x4
 #define VM_PERM_U	0x8
 
+#if !defined (NO_DUNE)
+
 #ifdef __KERNEL__
 
 #include <ix/mem.h>
@@ -101,4 +103,5 @@ extern void *vm_map_to_user(void *kern_addr, int nr, int size, int perm);
 extern void vm_unmap(void *addr, int nr, int size);
 
 #endif /* __KERNEL__ */
+#endif /* !NO_DUNE */
 

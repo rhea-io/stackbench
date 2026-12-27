@@ -142,7 +142,7 @@ static inline void *mem_alloc_page_local(int size)
  */
 static inline void mem_free_page(void *addr, int size)
 {
-	return mem_free_pages(addr, 1, size);
+	mem_free_pages(addr, 1, size);
 }
 
 /**

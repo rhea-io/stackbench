@@ -79,7 +79,8 @@ void __page_put_slow(void *addr)
  */
 void *page_alloc_contig_on_node(unsigned int nr, int numa_node)
 {
-	int ret, i;
+	int ret;
+	unsigned int i;
 
 	void *base = (void *) atomic64_fetch_and_add(&page_pos, nr * PGSIZE_2MB);
 
@@ -127,7 +128,7 @@ void page_free(void *addr)
  */
 void page_free_contig(void *addr, unsigned int nr)
 {
-	int i;
+	unsigned int i;
 
 	for (i = 0; i < nr; i++) {
 		page_free((void *)((uintptr_t) addr + PGSIZE_2MB * i));
