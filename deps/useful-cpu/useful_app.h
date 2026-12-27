@@ -105,6 +105,7 @@ static inline int useful_app_changed(int rc)
 #define vppcom_session_read(...) useful_app_moved(vppcom_session_read(__VA_ARGS__))
 #define vppcom_session_recvfrom(...) useful_app_moved(vppcom_session_recvfrom(__VA_ARGS__))
 #define vppcom_session_write(...) useful_app_moved(vppcom_session_write(__VA_ARGS__))
+#define vppcom_session_write_segments(...) useful_app_moved(vppcom_session_write_segments(__VA_ARGS__))
 #endif
 
 #endif
