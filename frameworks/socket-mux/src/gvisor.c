@@ -374,7 +374,12 @@ int mux_setport_affinity(int cpu, int port)
 { (void)cpu; (void)port; return fail(ENOTSUP); }
 int mux_remote_getsockname(int core, int fd, struct sockaddr *addr, socklen_t *len)
 { (void)core; return mux_getsockname(fd, addr, len); }
-int mux_socket_process_error(int fd) { (void)fd; return owner(); }
+int mux_socket_process_error(int fd)
+{
+    int e; socklen_t n = sizeof(e);
+    if (mux_getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &n)) return -1;
+    return e ? fail(e) : 0;
+}
 int mux_epoll_create(int size)
 { return size <= 0 ? fail(EINVAL) : CALL(gvisor_epoll_create(0)); }
 int mux_epoll_create1(int flags) { return CALL(gvisor_epoll_create(flags)); }

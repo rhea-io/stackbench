@@ -11,7 +11,8 @@
  * Go's one P gives it up only to sysmon, which takes it from a thread that keeps
  * calling after 10 ms (runtime/proc.go retake(), forcePreemptNS), so the median
  * round trip is over 10 ms then; LIMIT_US is half of that.
- * It also prints what a poll costs, empty and with an event. */
+ * It also prints what a poll costs, empty and with an event. At the end the peer
+ * resets the connection, which the adapter must report as its error. */
 #include <socket_mux.h>
 
 #include <arpa/inet.h>
@@ -110,7 +111,8 @@ static void peer(struct shared *shared, int cpu)
     /* A request that the owner leaves unread, so that every poll reports it. */
     CHECK(send(fd, "x", 1, MSG_NOSIGNAL) == 1);
     while (atomic_load(&shared->stage) < POLLED) usleep(1000);
-    CHECK(close(fd) == 0);
+    struct linger reset = {.l_onoff = 1};
+    CHECK(setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset) == 0 && close(fd) == 0);
     exit(EXIT_SUCCESS);
 }
 
@@ -187,7 +189,11 @@ int main(int argc, char **argv)
     }
     while (mux_epoll_wait(ep, &event, 1, 0) == 0) {}
     double ready = poll_cost(ep, 1);
+    CHECK(mux_socket_process_error(fd) == 0);
     atomic_store(&shared->stage, POLLED);
+    do CHECK(mux_epoll_wait(ep, &event, 1, 0) >= 0);
+    while (!(event.events & EPOLLERR));
+    CHECK(mux_socket_process_error(fd) == -1 && mux_errno() == ECONNRESET);
 
     int status;
     CHECK(waitpid(child, &status, 0) == child);
