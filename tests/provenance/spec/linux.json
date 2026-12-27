@@ -510,6 +510,26 @@
    "observation": "no runtime observation"
   },
   {
+   "setting": "mtd's pools in transparent huge pages (HAVE_SUPERPAGE)",
+   "category": "S",
+   "category_note": "the authors' default, on for all stacks (owner's decision 2026-12-27)",
+   "our": {
+    "file": "benchmarks/masstree/cmake-config.h.in",
+    "regex": "^#define HAVE_SUPERPAGE (\\d+)$"
+   },
+   "stock": {
+    "file": "benchmarks/masstree/configure.ac",
+    "regex": "\\[enable_superpage=(maybe)\\]",
+    "map": {
+     "maybe": "1"
+    }
+   },
+   "observation": {
+    "key": "the launcher's settings.app.transparent_hugepage_enabled and _defrag; its anon_huge_pages, once after the drain",
+    "checked": "unchecked"
+   }
+  },
+  {
    "setting": "SPDK utcp SO_LINGER",
    "category": "arguable",
    "category_note": "abortive close (RST) at teardown",
