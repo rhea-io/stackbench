@@ -29,10 +29,10 @@
   {
    "setting": "gVisor software GSO",
    "category": "arguable",
-   "category_note": "Netstack segments in software when the device does not provide GSO; the bridge requires device GSO off",
+   "category_note": "Netstack segments in software when the device does not provide GSO",
    "our": {
     "file": "stacks/gvisor/bridge/lifecycle.go",
-    "regex": "fdbased\\.Options\\{.*GSOMaxSize: tcpip\\.GVisorGSOMaxSize, GVisorGSOEnabled: (\\w+),"
+    "regex": "^\\tif opts\\.GSOMaxSize == 0 \\{\\n\\t\\topts\\.GSOMaxSize = tcpip\\.GVisorGSOMaxSize\\n\\t\\topts\\.GVisorGSOEnabled = (\\w+)$"
    },
    "stock": {
     "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/config/flags.go",
@@ -127,12 +127,12 @@
   {
    "setting": "Host NIC TSO/GSO (segmentation before AF_PACKET)",
    "category": "arguable",
-   "category_note": "runsc uses device GSO when available; the bridge requires both TSO and GSO off",
+   "category_note": "who cuts large segments; both ask the device for its GSO",
    "our": {
-    "file": "launch/stacks/platform.py",
-    "regex": "^GVISOR_OFFLOADS = \\((\"tso\", \"gso\"), \"gro\", \"lro\"\\)$",
+    "file": "stacks/gvisor/bridge/lifecycle.go",
+    "regex": "^\\ton, n := ethtoolValue\\(iface\\.Name, unix\\.(ETHTOOL_GGSO)\\)$[\\s\\S]*unix\\.PACKET_VNET_HDR, 1\\)",
     "map": {
-     "\"tso\", \"gso\"": "off"
+     "ETHTOOL_GGSO": "use GSO if available"
     }
    },
    "stock": {
@@ -144,19 +144,19 @@
     }
    },
    "observation": {
-    "key": "guest ethtool -k of the server VF (ethtool-offloads phase)",
+    "key": "server log 'gvisor gso: by=%s max_size=%d'",
     "checked": "unchecked"
    }
   },
   {
-   "setting": "Host NIC GRO/LRO (aggregation before AF_PACKET)",
+   "setting": "Host NIC LRO (joining before AF_PACKET)",
    "category": "arguable",
    "category_note": "NIC state outside netstack; decides what netstack receives",
    "our": {
     "file": "launch/stacks/platform.py",
-    "regex": "^GVISOR_OFFLOADS = \\(\"tso\", \"gso\", (\"gro\", \"lro\")\\)$",
+    "regex": "^GVISOR_OFFLOADS = \\((\"lro\"),\\)$",
     "map": {
-     "\"gro\", \"lro\"": "off"
+     "\"lro\"": "off"
     }
    },
    "stock": {

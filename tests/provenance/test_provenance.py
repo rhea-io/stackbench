@@ -16,7 +16,7 @@ PROVENANCE = Path(generate.PROVENANCE)
 # The campaign render's format on a few rows, its values from Rhea's data-path intents (r650-campaign2).
 RENDER_FIXTURE = ROOT / PROVENANCE / "fixture" / "render_values.csv"
 # A justified gvisor deviation.
-TSO = "Host NIC TSO/GSO (segmentation before AF_PACKET)"
+LRO = "Host NIC LRO (joining before AF_PACKET)"
 # ix's T04: the persist timer re-armed in RTO_UNITS, as upstream 550bf28 (2899d266), unlike the import's 10 ms.
 PERSIST = "persist backoff units"
 # Caladan's iokerneld CPUs, named by iokcores (02d6bf07) where the import takes the lowest two allowed CPUs.
@@ -103,17 +103,17 @@ class GateTest(unittest.TestCase):
         self.assertFails(self.copy.failures(), "gvisor/no such setting", "justified, but no such setting")
 
     def test_a_justification_citing_a_line_number_fails(self):
-        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["gvisor"][TSO].update(
+        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["gvisor"][LRO].update(
             text="see stacks/gvisor/bridge/lifecycle.go:101"))
-        self.assertFails(self.copy.failures(), f"gvisor/{TSO}", "never by file:line")
+        self.assertFails(self.copy.failures(), f"gvisor/{LRO}", "never by file:line")
 
     def test_a_cite_that_drifts_fails(self):
-        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["gvisor"][TSO]["cites"][0].update(
+        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["gvisor"][LRO]["cites"][0].update(
             regex="^// no such comment$"))
-        self.assertFails(self.copy.failures(), f"gvisor/{TSO}", "cite", "matches 0 times")
+        self.assertFails(self.copy.failures(), f"gvisor/{LRO}", "cite", "matches 0 times")
 
     def test_a_differing_setting_without_justification_fails(self):
-        setting = TSO
+        setting = LRO
         self.assertTrue(any(r["setting"] == setting and r["differs"] is True for r in self.rows))
         self.copy.json(PROVENANCE / "justifications.json", lambda j: j["gvisor"].pop(setting))
         self.assertFails(self.copy.failures(), f"gvisor/{setting}", "differs from stock with no justification")
@@ -227,12 +227,12 @@ class GateTest(unittest.TestCase):
                                                 f"not a deviation: our vendored tree's checksum branch)"])
 
     def test_a_justification_without_its_modes_fails(self):
-        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["gvisor"][TSO].pop("modes"))
-        self.assertEqual(self.copy.failures(), [f"gvisor/{TSO}: a justification's modes null is not a list of distinct "
+        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["gvisor"][LRO].pop("modes"))
+        self.assertEqual(self.copy.failures(), [f"gvisor/{LRO}: a justification's modes null is not a list of distinct "
                                                 f"modes of ('native', 'render')"])
         for modes in ([], ["both"], ["native", "native"], "native"):
-            self.copy.json(PROVENANCE / "justifications.json", lambda j: j["gvisor"][TSO].update(modes=modes))
-            self.assertFails(self.copy.failures(), f"gvisor/{TSO}", f"modes {json.dumps(modes)} is not a list")
+            self.copy.json(PROVENANCE / "justifications.json", lambda j: j["gvisor"][LRO].update(modes=modes))
+            self.assertFails(self.copy.failures(), f"gvisor/{LRO}", f"modes {json.dumps(modes)} is not a list")
 
     def test_an_expected_failure_without_a_card_fails(self):
         self.copy.json(PROVENANCE / "expected_failures.json", lambda e: e[0].pop("card"))

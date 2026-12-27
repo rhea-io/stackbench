@@ -42,7 +42,7 @@ def in_dir(output, directory):
 
 class GvisorTest(test_launch.Host):
     def test_masstree(self):
-        expected = dict(nic="shared", offloads=["tso", "gso", "gro", "lro"], processes=[mtd([], dict(
+        expected = dict(nic="shared", offloads=["lro"], processes=[mtd([], dict(
             GOMAXPROCS="1", GVISOR_INTERFACE="eno1", GVISOR_ADDRESS="10.10.1.2/24", GVISOR_GATEWAY="10.10.1.3",
             GVISOR_SEND_BUFFER="65536", GVISOR_RECEIVE_BUFFER="131072"))])
         self.assertEqual(self.launch("gvisor"), expected)

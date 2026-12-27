@@ -17,23 +17,6 @@
     {"file": "stacks/gvisor/bridge/core.go", "regex": "^// The peer is offered half of it "}
    ]
   },
-  "Host NIC TSO/GSO (segmentation before AF_PACKET)": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "The stack under test must process wire-sized segments; host aggregation would move per-packet work into the host kernel, outside the measured stack. The harness turns the offloads off and the bridge refuses to start otherwise.",
-   "cites": [
-    {
-     "file": "stacks/gvisor/bridge/lifecycle.go",
-     "regex": "^// NIC configuration belongs to the operator; checkOffloads refuses a NIC with$"
-    },
-    {
-     "file": "launch/stacks/platform.py",
-     "regex": "# The stack under test must process wire-sized segments; host aggregation would move$"
-    }
-   ]
-  },
   "TCP send buffer (SPDK's launcher)": {
    "modes": [
     "native",
@@ -59,20 +42,20 @@
     }
    ]
   },
-  "Host NIC GRO/LRO (aggregation before AF_PACKET)": {
+  "Host NIC LRO (joining before AF_PACKET)": {
    "modes": [
     "native",
     "render"
    ],
-   "text": "The stack under test must process wire-sized segments; host aggregation would move per-packet work into the host kernel, outside the measured stack. The harness turns GRO and LRO off with TSO and GSO and reads each back off.",
+   "text": "Netstack times its ACKs by the size of the packets that were joined. With LRO, mlx5 names that size only as an average, rounded up. runsc leaves the NIC as it finds it; the harness turns LRO off, reads it back, and the bridge refuses to start with it on.",
    "cites": [
     {
-     "file": "launch/stacks/platform.py",
-     "regex": "# The stack under test must process wire-sized segments; host aggregation would move$"
+     "file": "stacks/gvisor/bridge/lifecycle.go",
+     "regex": "^// NIC configuration belongs to the operator; checkOffloads refuses a NIC with$"
     },
     {
-     "file": "stacks/gvisor/bridge/lifecycle.go",
-     "regex": "^// host TSO, GSO, GRO or LRO on\\. The stack under test must process wire-sized$"
+     "file": "launch/stacks/platform.py",
+     "regex": "LRO names the size of the$"
     }
    ]
   },

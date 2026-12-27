@@ -1190,16 +1190,15 @@ class IdentityTest(CaseTestBase):
 
 
 class PlatformTest(CaseTestBase):
-    def test_gvisor_offloads_disabled_and_verified(self):
+    def test_gvisor_lro_disabled_and_verified(self):
         record = self.run_case(case_spec("gvisor", 1), FakePlugin(NO_SOCKET))
         self.assertTrue(record["passed"], record)
-        self.assertIn(["ethtool", "-K", "enp0s3", "tso", "off", "gso", "off", "gro", "off", "lro", "off"],
-                      self.system.calls)
+        self.assertIn(["ethtool", "-K", "enp0s3", "lro", "off"], self.system.calls)
         self.assertFalse(self.system.commands_named("mlx5_ib"), "gvisor needs no RDMA")
 
-    def test_gvisor_refuses_an_offload_left_on(self):
-        record = self.run_case(case_spec("gvisor", 1), FakePlugin(NO_SOCKET), self.guest(offloads_on=("gro",)))
-        self.assertIn("enp0s3: generic-receive-offload is not off", record["error"])
+    def test_gvisor_refuses_lro_left_on(self):
+        record = self.run_case(case_spec("gvisor", 1), FakePlugin(NO_SOCKET), self.guest(offloads_on=("lro",)))
+        self.assertIn("enp0s3: large-receive-offload is not off", record["error"])
         self.assertFalse(self.system.commands_named("server"))
 
     def test_mtcp_discovery_namespace(self):
