@@ -42,8 +42,8 @@ None. The code of VPP's TCP and of VCL is the authors', apart from the counting 
 
 ### I1 · Build with GCC and Nix against shared DPDK
 - **Reason:** all stacks here share DPDK 26.03; VPP brings 26.07. VPP reads its version from Git and the system's name from `/etc/os-release`, and a build in Nix has neither. The authors prefer Clang; we build every C and C++ stack with GCC. What that costs or gains VPP isn't measured.
-- **Change:** supply both names, leave out VPP's flags for hardening (`-fstack-protector`, `_FORTIFY_SOURCE`), which our build rule has off for every stack, and give VPP's plugin the driver headers it needs from DPDK.
-- **Commit:** [054bc13](https://github.com/rhea-io/stackbench/commit/054bc1353)
+- **Change:** supply both names, leave out VPP's flags for hardening (`-fstack-protector`, `_FORTIFY_SOURCE`), which our build rule has off for every stack, leave out its Python bindings, which nothing here uses and which are installed with pip, and give VPP's plugin the driver headers it needs from DPDK.
+- **Commits:** [054bc13](https://github.com/rhea-io/stackbench/commit/054bc1353), [4af2f7a](https://github.com/rhea-io/stackbench/commit/4af2f7a90)
 
 ### I2 · Find the network card with DPDK 26.03's own macro
 - **Reason:** VPP uses a macro (`RTE_BUS_DEVICE`) that DPDK 26.03 doesn't have.
