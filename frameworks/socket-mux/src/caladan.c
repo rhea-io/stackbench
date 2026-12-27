@@ -359,6 +359,11 @@ int mux_init(struct mux_initializer *init)
     if (config) return fail(EALREADY);
     config = strdup(init->argv[1]);
     if (!config) return fail(errno);
+#ifdef NETSTACKBENCH_FIXED
+    /* each connection's receive window in bytes; without it Caladan's own */
+    const char *window = getenv("CALADAN_RECEIVE_WINDOW");
+    if (window) tcp_set_default_window(strtoul(window, NULL, 10));
+#endif
     mux_backend = MUX_BACKEND_CALADAN;
     return 0;
 }
