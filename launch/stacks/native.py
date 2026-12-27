@@ -283,8 +283,11 @@ NTCP_SNAPSHOT_SECONDS = 5
 # Each ntcp owner's connection limit (the address admits owners times this).
 NTCP_MAX_CONNECTIONS = 1024
 # IX's send rings (its configuration's maximum_flow, stacks/ix/sockets/kern.c ix_enable()), one per connection. Their size
-# and the receive window are the authors' constants, which no setting changes (ix_tcp()).
+# and the receive window are the authors' constants, which no setting changes (ix_tcp()) but the tcp_buffer of the version
+# with our repairs (ix_tables()): with SPDK's 32 MiB, 64 rings are the 1,025 pages of 2 MiB there is room for beside the
+# authors' pools, which hold every packet of its 512 KiB each way per connection many times over (stack_ix.py).
 IX_MAXIMUM_FLOW = 1024
+IX_BUFFERED_FLOWS = 64
 # mTCP's streams per core (its configuration's max_concurrency) and their send and receive buffers (max_num_buffers),
 # both its authors' default (mtcp/src/config.c).
 MTCP_MAX_CONCURRENCY = 10000
@@ -359,7 +362,7 @@ IX_SOURCE_FILES = ("dp/core/cfg.c", "dp/core/dpdk.c", "dp/core/init.c", "dp/lwip
                    "inc/ix/ethqueue.h", "inc/lwip/lwip/opt.h", "inc/lwip/lwip/tcp.h", "inc/lwip/lwip/tcp_impl.h",
                    "inc/lwip/lwipopts.h",
                    "sockets/events.c", "sockets/internal.h", "sockets/kern.c", "sockets/sock.c")
-IX_SOURCE = "37dcd6b69af884acccaa529c19f689877d0dc57f20c2025aa8ded50ecc5de284"
+IX_SOURCE = "0c731959af5e47780c4f715d83f1edcbeb0d181aa5b5c96a53ac88b98fa1ab19"
 # ix.cfg's values as configure() writes them: strings quoted, lists of integers bracketed, integers.
 IX_CFG_LINE = re.compile(r'^([a-z_]+)=("[^"]*"|\[[0-9, ]*\]|-?[0-9]+)$')
 
@@ -394,34 +397,42 @@ def parse_ix_cfg(text):
     return values
 
 
-def ix_tcp():
+def ix_tables(connections, buffers, fixed):
+    """IX's maximum_flow for a server that must hold <connections>, and its tcp_buffer, the bytes of each one's send ring
+    and receive window: <buffers>, on the version with our repairs, <fixed>, alone; None: the authors' sizes."""
+    if fixed and buffers:
+        return max(IX_BUFFERED_FLOWS, BUFFERED_PER_CONNECTION * connections), buffers
+    return max(IX_MAXIMUM_FLOW, connections), None
+
+
+def ix_tcp(buffer=None):
     """IX's effective TCP, as read from the sources IX_SOURCE pins (stacks/ix, file:line at IX_SOURCE): the authors'
-    constants, whatever the configuration."""
+    constants, whatever the configuration, but for the <buffer> it names as tcp_buffer (ix_tables())."""
     mss = 1460
     return dict(
         source=IX_SOURCE,
         # inc/lwip/lwipopts.h:62 TCP_MSS, at any MTU
         mss=mss,
-        # lwipopts.h:63 TCP_WND, 2.85 MiB, fixed (no autotuning); :59-60 window scaling, shift 7
-        receive_window=2048 * mss,
-        receive_window_scale=7,
+        # lwipopts.h:63 TCP_WND, 2.85 MiB, fixed (no autotuning); :59-60 window scaling, shift 7; :64-74 with a tcp_buffer
+        receive_window=buffer or 2048 * mss,
+        receive_window_scale=10 if buffer else 7,
         # lwipopts.h:61 TCP_SND_BUF: lwIP's own send window per connection
-        lwip_send_buffer=65536,
+        lwip_send_buffer=buffer or 65536,
         # sockets/internal.h SND_BUF_SIZE: the socket's send ring, one per connection of maximum_flow (sockets/kern.c
         # ix_enable()); a connect or accept beyond them fails with ENOBUFS (sockets/sock.c)
-        socket_send_buffer=65536,
-        # dp/net/tcp_in.c:782,846: cwnd 1 at creation (dp/net/tcp.c:1493) becomes 2 MSS at the handshake
+        socket_send_buffer=buffer or 65536,
+        # dp/net/tcp_in.c:798,867: cwnd 1 at creation (dp/net/tcp.c:1542) becomes 2 MSS at the handshake
         initial_window=2 * mss,
-        # tcp_in.c:1075-1081: fast retransmit at 3 duplicate ACKs, inflation beyond, recovery left at the first new ACK
+        # tcp_in.c:1103-1112: fast retransmit at 3 duplicate ACKs, inflation beyond, recovery left at the first new ACK
         # (Reno: no NewReno partial-ACK retransmit, no limited transmit)
         congestion_control="reno",
-        # inc/lwip/lwip/tcp_impl.h:588: a delayed ACK after TCP_ACK_DELAY, 1 ms (lwipopts.h:67), at once on the 2nd
-        # in-order segment of any length (tcp_impl.h:574,579 MAX_PACKETS_DELAYED_ACK)
+        # inc/lwip/lwip/tcp_impl.h:591: a delayed ACK after TCP_ACK_DELAY, 1 ms (lwipopts.h:78), at once on the 2nd
+        # in-order segment of any length (tcp_impl.h:577,582 MAX_PACKETS_DELAYED_ACK)
         delayed_ack_us=1000,
         delayed_ack_segments=2,
-        # The RTO counts tcp_slowtmr ticks of 500 ms (tcp_impl.h:146 TCP_SLOW_INTERVAL, lwipopts.h:68 RTO_UNITS): rto =
-        # srtt + 4 rttvar (tcp_in.c:1109,1254, tcp.c:1118) from 6 ticks, 3 s, at creation (tcp.c:1490), shifted per
-        # retransmit by tcp_backoff, at most 7 (tcp.c:129,1139). No explicit floor: the variance term decays by a
+        # The RTO counts tcp_slowtmr ticks of 500 ms (tcp_impl.h:146 TCP_SLOW_INTERVAL, lwipopts.h:79 RTO_UNITS): rto =
+        # srtt + 4 rttvar (tcp_in.c:1140,1305, tcp.c:1164) from 6 ticks, 3 s, at creation (tcp.c:1539), shifted per
+        # retransmit by tcp_backoff, at most 7 (tcp.c:129,1185). No explicit floor: the variance term decays by a
         # quarter, which is 0 from 3 ticks down, so the RTO stays at least 1.5 s
         rto_tick_us=500000,
         initial_rto_us=3000000,
@@ -432,12 +443,12 @@ def ix_tcp():
         tso=False,
         # inc/lwip/lwip/opt.h:1133 LWIP_TCP_TIMESTAMPS 0
         timestamps=False,
-        # dp/net/tcp_api.c:542,669: Nagle off on every PCB; sockets/sock.c:545 TCP_NODELAY reads 1, sock.c:565 setting it
+        # dp/net/tcp_api.c:550,677: Nagle off on every PCB; sockets/sock.c:538 TCP_NODELAY reads 1, sock.c:558 setting it
         # does nothing
         nagle=False,
         tcp_nodelay_settable=False,
-        # sockets/sock.c:547-548: SO_RCVBUF and SO_SNDBUF read the constants; setting them does nothing (sock.c:578-580)
-        reported_socket_buffers=dict(so_rcvbuf=2048 * mss, so_sndbuf=65536),
+        # sockets/sock.c:540-541: SO_RCVBUF and SO_SNDBUF read both sizes; setting them does nothing (sock.c:571-574)
+        reported_socket_buffers=dict(so_rcvbuf=buffer or 2048 * mss, so_sndbuf=buffer or 65536),
         # inc/ix/ethqueue.h:76-77: a frame whose IP or TCP checksum the NIC found bad is dropped
         rx_checksums_verified=True,
         # without timestamps there is no PAWS (RFC 7323 section 5)
@@ -490,7 +501,7 @@ class Server:
     buffers: int = None
     # The memory of a stack that takes a fixed amount (Seastar's --memory).
     memory: str = None
-    # Whether the variant is TAS's with our repairs (tas_buffer()).
+    # Whether the variant is TAS's or IX's with our repairs (tas_buffer(), ix_tables()).
     fixed: bool = False
     # rdma's receive slots per connection, the messages a client may have on their way to it, and its places beyond the
     # load's connections: one that ended keeps its place until the server has closed it. Every place takes slots + 3
@@ -856,6 +867,7 @@ def render(stack, server, out, paths, port, requirements=(), diagnostic=None):
         # add_dev(), dpdk.c dpdk_init()).
         devargs = NICS[server.driver]["devargs"] if server.driver is not None else ""
         device = f"{server.pci},{devargs}" if devargs else server.pci
+        flows, buffer = ix_tables(server.connections, server.buffers, server.fixed)
         config = write("ix.cfg", f'''host_addr="{server.address}/{server.prefix}"
 gateway_addr="{server.peer}"
 devices="{device}"
@@ -865,11 +877,11 @@ loader_path="/lib64/ld-linux-x86-64.so.2"
 mtu={server.mtu}
 rx_descriptor=1024
 tx_descriptor=1024
-maximum_flow={max(IX_MAXIMUM_FLOW, server.connections)}
-''')
+maximum_flow={flows}
+''' + (f"tcp_buffer={buffer}\n" if buffer else ""))
         values = parse_ix_cfg(Path(config).read_text())
         ix_owner_cpus(values["cpu"], target)
-        native.ix = dict(config=values, tcp=ix_tcp())
+        native.ix = dict(config=values, tcp=ix_tcp(buffer))
         native.args = ["--config", config]
     elif stack == "mtcp":
         max_concurrency, max_num_buffers, buffer = mtcp_tables(server.connections, server.buffers)
