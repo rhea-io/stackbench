@@ -1,11 +1,11 @@
 """iip in a cell: EAL and the engines live in the application, one lcore and one engine per owner. It counts no
 retransmitted segments.
 
-Its sizes are compile-time ones but for SPDK's. A window is 32 MiB, the rings 1,024 frames each way. A connection has at
-most 256 packets unacknowledged, an engine's all together 3,312 (frameworks/socket-mux/src/iip.c TX_LIMIT,
-tx_capacity_after()), each a full segment (tx_chunk()): 362 KiB and 4.6 MiB at MTU 1500, 2.2 and 28 MiB at 9000. That is
-all a connection takes to send, but for SPDK's, which take 32 MiB: the rest waits in the adapter's heap, 512 MiB for 16
-full ones (native.py IIP_SOCKET_BUFFERS)."""
+The rings hold 1,024 frames each way, and each engine holds 512 connections and 8,192 packet buffers. By default a
+connection advertises a 1 MiB receive window (IIP_CONF_TCP_RX_BUF_CAPACITY, scale 7) and holds at most 7 queued or
+unacknowledged segments (II_CONF_TCP_RING_SLOT_LEN - 1: 9,156 B at path MTU 1,360 with timestamps). IIP_SOCKET_BUFFERS
+up to 1 MiB sizes the receive window (64 KiB for the four small applications; send stays at 7 slots). More, SPDK's
+32 MiB, changes nothing: it is served with the 1 MiB window and the 7 slots (native.py IIP_SOCKET_BUFFERS)."""
 from parts import EalStack
 
 

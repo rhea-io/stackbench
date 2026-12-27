@@ -145,7 +145,7 @@ def launch(cell, text, root=Path("/")):
     # The other stacks take the small applications' buffer size with their ports.
     # Caladan stays out: no setting reaches its buffers, its window is the authors' constant TCP_DEFAULT_WIN, 0x1FFFF.
     buffers = app.buffers
-    if buffers == 64 << 10 and name not in ("linux", "gvisor", "ntcp", "tas", "mtcp", "fstack", "vpp", "demikernel"):
+    if buffers == 64 << 10 and name not in ("linux", "gvisor", "ntcp", "tas", "mtcp", "fstack", "vpp", "demikernel", "iip"):
         buffers = None
     given["buffers"], given["data"], given["root"] = buffers, cell.get("data"), root
     roles = split(name, given["cpus"], given["app"]["threads"], stack.housekeeping)
@@ -174,7 +174,8 @@ def launch(cell, text, root=Path("/")):
         host["ring_losses"] = ring_losses(reported, "rx_out_of_buffer:", cell["ethtool"], "-S", nic["interface"])
     app_settings = cell["workload"] | given["app"] | dict(port=app.port, connections=app.connections)
     if buffers == 64 << 10:
-        app_settings["buffers"] = buffers
+        # iip's send queue has a fixed 7 slots; IIP_SOCKET_BUFFERS sets its receive window alone.
+        app_settings["buffers"] = dict(receive=buffers) if name == "iip" else buffers
     host["settings"] = {
         group: {key: dict(value=value, source="passed") for key, value in values.items()}
         for group, values in (("app", app_settings), ("stack", given["stack"]))

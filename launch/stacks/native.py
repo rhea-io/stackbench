@@ -886,10 +886,10 @@ stat_print = {MTCP_PORT}
     elif stack == "iip":
         native.args = ["-l", cpus, "--main-lcore", str(target[0]), "-a", server.pci, "--iova-mode", "pa",
                        "--", "-a", f"0,{server.address}", "-e", "0"]
-        # MTU is iip's own (RTE_ETHER_MTU); its MSS follows it (stacks/iip/main.c iip_dpdk_parse_args())
+        # MTU is iip's own (RTE_ETHER_MTU); -m sets port MTU and TSO size, not the TCP path MTU (1360).
         native.args += ([] if server.mtu == MTU else ["-m", str(server.mtu)])
-        # What a connection takes to send beyond iip's own packet buffers, and the window it holds
-        # (frameworks/socket-mux/src/iip.c mux_init()).
+        # The receive window, up to 1 MiB: 64 KiB for the four small applications. Sending keeps its 7 slots, and more
+        # than 1 MiB (SPDK's 32 MiB) leaves the window at iip's 1 MiB (frameworks/socket-mux/src/iip.c mux_init()).
         native.env.update({} if server.buffers is None else dict(IIP_SOCKET_BUFFERS=str(server.buffers)))
     elif stack == "seastar":
         require(server.guest or server.memory, f"seastar needs its server's memory: {SEASTAR_MEMORY} is the guest's")
