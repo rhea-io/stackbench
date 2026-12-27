@@ -6,8 +6,9 @@ processes to start, in order ("processes": name, argv, the variables to add to t
 on, how to see that it is ready, the signal that stops it), the last one the application. It starts nothing and
 changes nothing else on the host; it reads how many hugepages are free. An error is exit status 1 with the reason
 on stderr. An argument names another root than "/" to read the host under (tests).
-Optional "ring_losses" prints a nondecreasing receive-ring loss total (since driver load on Linux and gVisor) or fails
-with a reason on stderr. The runner subtracts the reading before load from the one after drain and refuses a decrease.
+Optional "ring_losses" prints a nondecreasing receive-ring loss total (since driver load where the kernel counts) or
+fails with a reason on stderr. The runner subtracts the reading before load from the one after drain and refuses a
+decrease.
 Optional "anon_huge_pages" prints the kB the application has in transparent huge pages, or fails likewise. The runner
 appends the PID of the application's own process and runs it once, after the drain and before the stop.
 

@@ -55,7 +55,37 @@ def reported(counter, *argv):
     return int(found[0])
 
 
-def telemetry(path, pci, counter):
+def verbs_counter(given):
+    """The kernel's count of the frames lost at the port's receive queues that are on mlx5_ib's queue counter: all made
+    through Verbs (Linux 6.8 drivers/infiniband/hw/mlx5/qp.c mlx5_ib_modify_wq()) and, where DevX gives DPDK's driver no
+    counter of its own, DPDK's (26.03 drivers/net/mlx5/linux/mlx5_os.c mlx5_queue_counter_id_prepare()). `ethtool -S`
+    has another counter, of the kernel's own queues alone (en_main.c mlx5e_create_q_counters())."""
+    return f"/sys/bus/pci/devices/{given['nic']['pci']}/infiniband/*/ports/1/hw_counters/out_of_buffer"
+
+
+def verbs_losses(pattern, found="the kernel has"):
+    files = glob.glob(pattern)
+    require(len(files) == 1, f"{found} {len(files)} files {pattern}")
+    return int(Path(files[0]).read_text())
+
+
+def port_losses(counters, name, pattern):
+    """<name> of <counters>, all that DPDK's driver counts, and only where it isn't among them the kernel's: beside a
+    counter of the driver's own, the kernel's stays 0 whatever is lost."""
+    if name in counters:
+        return counters[name]
+    return verbs_losses(pattern, f"DPDK's driver does not measure {name}, and the kernel has")
+
+
+def vpp_losses(counter, pattern, *argv):
+    # "detail" includes zero xstats but retains old values on a failed device read (dpdk_priv.h).
+    text = subprocess.check_output(argv, text=True)
+    listed = re.findall(r"^[ \t]+(\S+)[ \t]+(\S+)[ \t]*$", text.partition("extended stats:")[2], re.M)
+    require(listed, f"{argv[0]}: no extended stats in {text[:200]!r}")
+    return port_losses({name: int(count) for name, count in listed}, counter, pattern)
+
+
+def telemetry(path, pci, counter, pattern):
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
         client.connect(path)
         size = json.loads(client.recv(1024))["max_output_len"]
@@ -70,17 +100,16 @@ def telemetry(path, pci, counter):
         info = read("/ethdev/info")
         require(info["name"] == pci and info["port_id"] == 0 and info["dev_started"] == 1,
                 f"{path}: expected port 0 started on {pci}, got {info!r}")
-        stats = read("/ethdev/xstats")
-        require(counter in stats, f"{path}: {counter} is not measured")
-        return stats[counter]
+        return port_losses(read("/ethdev/xstats"), counter, pattern)
 
 
 def dpdk_losses(given, prefix="rte", cli=()):
     # mlx5-stats-fail-loud.patch omits this xstat without DevX. Its baseline survives iip's rte_eth_stats_reset().
     counter = "rx_out_of_buffer" if given["nic"]["driver"] == "mlx5_core" else "rx_missed_errors"
-    if cli:  # VPP detail includes zero xstats but retains old values on a failed device read (dpdk_priv.h).
-        return ring_losses(reported, counter, *cli, "show", "hardware-interfaces", "native0", "detail")
-    return ring_losses(telemetry, f"/var/run/dpdk/{prefix}/dpdk_telemetry.v2", given["nic"]["pci"], counter)
+    pattern = verbs_counter(given)
+    if cli:
+        return ring_losses(vpp_losses, counter, pattern, *cli, "show", "hardware-interfaces", "native0", "detail")
+    return ring_losses(telemetry, f"/var/run/dpdk/{prefix}/dpdk_telemetry.v2", given["nic"]["pci"], counter, pattern)
 
 
 def process(name, argv, env, cpus, ready, stop):

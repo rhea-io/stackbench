@@ -22,7 +22,7 @@ import uuid
 from stacks import NICS, StackError, cpu_list, require
 from stacks.native import answered, check_eal_devices, eal_argv, port_snapshot, server_status, snapshot, unserved
 
-from parts import EAL_RUNTIME, MODULES, Stack, dpdk_host, ring_losses, written
+from parts import EAL_RUNTIME, MODULES, Stack, dpdk_host, port_losses, ring_losses, verbs_counter, written
 
 # Its arguments: the status file, the CPUs it runs on, which it goes to before it loads anything, and where its modules
 # are, this one and launch/stacks (one directory in the package).
@@ -50,11 +50,10 @@ def requested(path):
     return status, token
 
 
-def rx_missed(path, cpu):
+def rx_missed(path, cpu, pattern):
     os.sched_setaffinity(0, {int(cpu)})
     port = port_snapshot(*requested(path), path)
-    require(port["rx_missed"] is not None, port.get("rx_missed_unmeasured"))
-    return port["rx_missed"]
+    return port_losses({name: count for name, count in port.items() if count is not None}, "rx_missed", pattern)
 
 
 def retransmitted(path):
@@ -85,7 +84,7 @@ class Ntcp(Stack):
         housekeeping = json.loads(written(native, "ntcp.json"))["housekeeping_cpus"]
         return dpdk_host(given, [EAL_RUNTIME]) | dict(retransmits=[
             sys.executable, "-IBc", COUNT, native.status, cpu_list(housekeeping), *MODULES],
-            ring_losses=ring_losses(rx_missed, native.status, str(housekeeping[0])))
+            ring_losses=ring_losses(rx_missed, native.status, str(housekeeping[0]), verbs_counter(given)))
 
 
 STACK = Ntcp()

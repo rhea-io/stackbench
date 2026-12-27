@@ -17,7 +17,7 @@ import subprocess
 
 from stacks import NICS, native, platform, require
 
-from parts import EVALSYNC, Stack, dpdk_host, dpdk_losses, port_mtu, process
+from parts import EVALSYNC, Stack, dpdk_host, dpdk_losses, port_mtu, process, ring_losses, verbs_counter, verbs_losses
 
 # As the guest loads it (tests/guest/agent/guest.py KSCHED_PARAMS, KSCHED_MAJOR).
 KSCHED_PARAMS = ("enable_pmu=0", "nouintr=1")
@@ -29,7 +29,6 @@ BUILD_ENVIRONMENT = dict(PATH="/usr/sbin:/usr/bin:/sbin:/bin")
 IN_FORCE = {"directpath": "directpath: qs ready rxq={threads} txq={threads}", "iokernel": "WARNING: DIRECTPATH DISABLED"}
 # iokerneld's (iokernel/main.c), once every one of its parts has started.
 RUNNING = "running dataplane"
-NO_COUNTER = ["/bin/sh", "-c", "echo 'DirectPath exposes no loss counter for its own receive queues' >&2; exit 1"]
 # Its socket, its hugepages' files, in either mount (EAL takes pages from both), and EAL's runtime directory
 # (iokernel/dpdk.c).
 LEFTOVERS = (KSCHED_DEVICE, "/run/iokernel.sock", "/dev/hugepages/rtemap_*", "/dev/hugepages1G/rtemap_*",
@@ -61,7 +60,9 @@ class Caladan(Stack):
 
     def host(self, given, configured):
         host = dpdk_host(given, LEFTOVERS)
-        host["ring_losses"] = dpdk_losses(given) if given["stack"]["datapath"] == "iokernel" else NO_COUNTER
+        # DirectPath makes its queues through Verbs on any card (runtime/net/directpath/mlx5/mlx5_init_verbs.c).
+        host["ring_losses"] = dpdk_losses(given) if given["stack"]["datapath"] == "iokernel" \
+            else ring_losses(verbs_losses, verbs_counter(given))
         host["modules"] += self.modules(given, configured)
         sysctls = (setting.partition("=") for setting in platform.CALADAN_SYSCTLS)
         # iokerneld configures the port with IOKERNEL_MAX_MTU, whatever host_mtu is
