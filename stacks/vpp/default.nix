@@ -7,7 +7,6 @@ let
     , compiler ? "gcc"
     , profiling ? false
     , sanitizer ? ""
-    , latency_trace ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem compiler [ "gcc" "clang" ])
         "VPP: compiler must be gcc or clang";
@@ -17,7 +16,7 @@ let
         stdenv = libs.selectStdenv { inherit build_type compiler profiling sanitizer; };
         dpdk = (libs.makeDPDK {
           version = "26.03";
-          inherit build_type compiler profiling sanitizer latency_trace;
+          inherit build_type compiler profiling sanitizer;
           dpdk_option = "-Denable_driver_sdk=true";
         }).overrideAttrs (old: {
           configurePhase = ''
