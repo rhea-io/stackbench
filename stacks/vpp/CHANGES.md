@@ -1,0 +1,81 @@
+# Our changes to VPP
+
+Authors' release: [v26.10](https://github.com/FDio/vpp/tree/4acb320269bc4f3533e35c80afedac38853b2f60). Settings aren't listed here; they are in the launcher's settings file.
+
+VPP is a separate process that handles TCP on CPUs of its own. Applications reach it through its library VCL and shared memory.
+
+| | Change | In `vpp` | Commit |
+|---|---|:-:|---|
+| **Fixes** | none | | |
+| **Faults our side avoids** | | | |
+| A1 | Receive without waiting when a single call asks for it | ✓ | [dccec1c](https://github.com/rhea-io/stackbench/commit/dccec1cfa) |
+| **Integration** | | | |
+| I1 | Build with GCC and Nix against shared DPDK | ✓ | [054bc13](https://github.com/rhea-io/stackbench/commit/054bc1353) |
+| I2 | Find the network card with DPDK 26.03's own macro | ✓ | [fd63194](https://github.com/rhea-io/stackbench/commit/fd63194bf) |
+| I3 | Count the CPU time spent on real work | ✓ | [939ac63](https://github.com/rhea-io/stackbench/commit/939ac63cd) |
+| I4 | Look for ready events before waiting | ✓ | [9c72e5b](https://github.com/rhea-io/stackbench/commit/9c72e5bd6) |
+| **Improvements** | none | | |
+
+## Fixes
+
+None. The code of VPP's TCP and of VCL is the authors', apart from the counting in I3.
+
+## Faults our side avoids
+
+### A1 · Receive without waiting when a single call asks for it
+- **Problem:** an application can ask for one receive that doesn't wait (`MSG_DONTWAIT`). VCL answers with an error (`EAFNOSUPPORT`) even when data is there. If the application only wants to look at the data (`MSG_PEEK` as well), VCL waits when there is none.
+- **Reason:** VCL knows only two kinds of receive, plain and `MSG_PEEK`. Whether it waits depends on the socket alone.
+- **Change:** none in VPP. Our two adapters keep the flag from VCL. If the socket is one that waits, they switch that off for this call and then on again.
+- **Test:** VCL's answers were simulated, on a socket that waits. We read two bytes into two buffers, then received and looked at an empty socket.
+
+  | | Handed on to VCL | With our change |
+  |---|---|---|
+  | Bytes read into two buffers | 1 of 2 | 2 of 2 |
+  | Receive, nothing there | error 97 (`EAFNOSUPPORT`) | error 11 (`EWOULDBLOCK`) |
+  | Look, nothing there | waits | error 11 (`EWOULDBLOCK`) |
+
+- **Side effect:** such a receive makes one more call into VCL, and two more on a socket that waits.
+- **Upstream:** not fixed in v26.10.
+- **Commit:** [dccec1c](https://github.com/rhea-io/stackbench/commit/dccec1cfa)
+
+## Integration
+
+### I1 · Build with GCC and Nix against shared DPDK
+- **Reason:** all stacks here share DPDK 26.03; VPP brings 26.07. VPP reads its version from Git and the system's name from `/etc/os-release`, and a build in Nix has neither. The authors prefer Clang; we build every C and C++ stack with GCC. What that costs or gains VPP isn't measured.
+- **Change:** supply both names, leave out VPP's flags for hardening (`-fstack-protector`, `_FORTIFY_SOURCE`), which our build rule has off for every stack, and give VPP's plugin the driver headers it needs from DPDK.
+- **Commit:** [054bc13](https://github.com/rhea-io/stackbench/commit/054bc1353)
+
+### I2 · Find the network card with DPDK 26.03's own macro
+- **Reason:** VPP uses a macro (`RTE_BUS_DEVICE`) that DPDK 26.03 doesn't have.
+- **Change:** use `RTE_DEV_TO_PCI`, which gives the same device.
+- **Commit:** [fd63194](https://github.com/rhea-io/stackbench/commit/fd63194bf)
+
+### I3 · Count the CPU time spent on real work
+- **Reason:** VPP's workers poll all the time, so their CPUs always look busy.
+- **Change:** count the cycles of the rounds that handled packets, events or timers and print them for each worker at exit. Only compiled with `STACKBENCH_USEFUL_CPU`, which our build sets.
+- **Commit:** [939ac63](https://github.com/rhea-io/stackbench/commit/939ac63cd)
+
+### I4 · Look for ready events before waiting
+- **Reason:** VCL's `epoll_wait` waits even when it already has events. It hands them over only when its limit is reached; without a limit it can wait for ever. The authors [fixed it](https://github.com/FDio/vpp/commit/efa254c10) after v26.10.
+- **Change:** none in VPP. The adapter of masstree, h2o, Knot and SPDK first asks without waiting and waits only if nothing is ready. The counter of useful CPU time did that before and leaves it to the adapter now. memcached's adapter never waits.
+- **Test:** an event was there and the limit was 50 ms, with VCL's own code and no network card. Asked to wait at once, VCL took 50.1 ms; asked without waiting first, 0.04 ms or less.
+- **Commit:** [9c72e5b](https://github.com/rhea-io/stackbench/commit/9c72e5bd6), [af5bd9b](https://github.com/rhea-io/stackbench/commit/af5bd9b8e)
+
+## Improvements
+
+None.
+
+## Known faults
+
+Faults of the authors' version that stay in `vpp`. Each line says what an application must do to meet it, so check them when you add one. We showed the first eight with VPP's own TCP and VCL code and a simulated client and clock, and read the last two in the code. None of our five applications meets one that our adapters don't avoid. SPDK's case, 32 MiB each way with lost packets, late acknowledgements and closed windows, passed in all 14 variants. Then we let the client's window close inside a packet and lost the message that it was open again, once: in all 6,191 runs every byte was right, and VPP went on after 0.2 s if the window had closed only briefly, and after 12.8 s at most if it had been closed for up to 20 s. All this was simulated, not run over a network card.
+
+- **Receives with `MSG_DONTWAIT`:** VCL rejects the flag, and ignores it together with `MSG_PEEK`. Our adapters avoid it (A1). An application meets this only if it calls VCL directly with `MSG_DONTWAIT`.
+- **`epoll_wait` waits although events are ready:** our adapters avoid it (I4). An application meets this only if it calls VCL directly with a timeout other than 0 without asking with 0 first.
+- **`epoll` goes silent after the client's end:** when the client closes its sending side, VCL reports that once and clears the socket's events, so later room to send and the end of the data aren't reported. An application meets this only if it keeps writing to the socket, or registers it for other events, after the client has closed its sending side.
+- **Half-closed connections end on fixed timers:** VPP ends a connection 2 s after the client closed its sending side, and 30 s after the client acknowledged the server's end, while the application still holds the socket. An application meets this only if it closes its sending side and goes on reading, or keeps sending for more than 2 s after the client closed its sending side.
+- **Progress doesn't extend the time for closing:** after a close, VPP gives unsent data until 2 s after the client's end or, without one, 60 s, even while the client acknowledges more all the time. An application meets this only if it closes a connection with so much unsent data that a slow client needs longer. In the test, 16,384 of 131,072 bytes arrived.
+- **Few retries and a false end while closing:** at the same 2 s and 60 s VPP gives up on lost packets and closed windows, before its 8 retries are used. After the client's end it then sends a normal end instead of a reset, so the client takes the cut-off data for all of it. An application meets this only if it closes a connection with unacknowledged data while packets are lost or the client leaves its window closed for that long, and relies on all data or a reset arriving.
+- **No error when the server's end isn't acknowledged:** 60 s after the application closed its sending side, VPP ends the connection without a reset, and 100 ms later it drops received data that wasn't read. An application meets this only if it closes its sending side and then expects an error or still reads, while the client doesn't acknowledge the end.
+- **No packet buffer for the end:** if VPP has no free buffer for the first end of a connection that closed with unsent data, it doesn't notice later that the client acknowledged it. An application meets this only if it closes first, with unsent data, and VPP's 16,384 or more buffers are all in use as the last of it leaves.
+- **`epoll` hides the client's end behind room to send:** an application meets this only if it asks for data and for room to send at once, and either does so without `EPOLLET` or adds the socket after the client closed its sending side.
+- **`shutdown()` after the client's end does nothing:** VCL reports success but doesn't tell VPP, so the client gets no end. An application meets this only if it closes just its sending side after the client did, and doesn't close the socket.
