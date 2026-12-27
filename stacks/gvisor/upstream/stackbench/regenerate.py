@@ -63,6 +63,8 @@ def main():
         for command in manifest["generation"]["commands"]:
             subprocess.run([str(work / command["tool"]), *command["argv"]], cwd=work, env=env, check=True)
         for name, record in manifest["upstream_files"].items():
+            if record["origin"] == "local":
+                shutil.copyfile(Path(__file__).resolve().parents[1] / name, work / name)
             if digest(work / name) != record.get("upstream_sha256", record["sha256"]):
                 raise ValueError("regenerated source differs: " + name)
         for record in manifest["patches"]:

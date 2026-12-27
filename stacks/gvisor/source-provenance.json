@@ -2186,6 +2186,14 @@
       "sha256": "54bb02ea2bc8ded9735f548332b1315c7176f80a459eda991e083da2086ab8d2",
       "origin": "generated"
     },
+    "pkg/tcpip/transport/tcp/netstackbench_fixed.go": {
+      "sha256": "3e4c52ff351488ddd0c490243a8f6cfcb11061c1ada25288de5e242d82fbcd48",
+      "origin": "local"
+    },
+    "pkg/tcpip/transport/tcp/netstackbench_original.go": {
+      "sha256": "8b2c33d60c5c3a9ce9ffb374eac9342a6cdee4cca1a639cf0caaf250cda7c966",
+      "origin": "local"
+    },
     "pkg/tcpip/transport/tcp/pending_processing_mutex.go": {
       "sha256": "21234dcb2b822a6af0528eefe5e97e5048b9a500df2ae71d1d12caaf4d50dfea",
       "origin": "generated"
@@ -2239,8 +2247,9 @@
       "origin": "upstream"
     },
     "pkg/tcpip/transport/tcp/segment.go": {
-      "sha256": "7c0b093c78263c12a4bcd915aeb5a6c783f5015a03902bcddd61efdc2ef8ba6d",
-      "origin": "upstream"
+      "sha256": "b1992c025028da8f2f87c45e23996312d6e3120247e29953b1dd038b9f1d059d",
+      "origin": "patched",
+      "upstream_sha256": "7c0b093c78263c12a4bcd915aeb5a6c783f5015a03902bcddd61efdc2ef8ba6d"
     },
     "pkg/tcpip/transport/tcp/segment_heap.go": {
       "sha256": "660ded65b5e290981fac0077c56d668273fac5c71d31e34cd119ce0e3165cb96",
@@ -2263,8 +2272,9 @@
       "origin": "upstream"
     },
     "pkg/tcpip/transport/tcp/snd.go": {
-      "sha256": "f7916a30fa8dafaa9d2be4079ec8905a681078a015c23ff824eb722a8798b51b",
-      "origin": "upstream"
+      "sha256": "3aebcd9887be617e986c24ec9e467936a230ddbf4b9a52d10b5812e45abdd55b",
+      "origin": "patched",
+      "upstream_sha256": "f7916a30fa8dafaa9d2be4079ec8905a681078a015c23ff824eb722a8798b51b"
     },
     "pkg/tcpip/transport/tcp/snd_queue_mutex.go": {
       "sha256": "605d2a3fb0cde62c1c9c4d1fe4586bf13bc5f969d287e886418c4e42d2835179",
@@ -2307,7 +2317,16 @@
       "origin": "generated"
     }
   },
-  "patches": [],
+  "patches": [
+    {
+      "file": "patches/tcp-rack-lost-not-in-flight.patch",
+      "files": [
+        "pkg/tcpip/transport/tcp/segment.go",
+        "pkg/tcpip/transport/tcp/snd.go"
+      ],
+      "description": "Leave segments that RACK marked lost out of the flight size until they are sent again, and run a timer while data is unacknowledged, in fixed builds."
+    }
+  ],
   "vendor": {
     "go_version": "go1.27.4",
     "external_modules": [
@@ -3029,6 +3048,8 @@
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/forwarder_request_mutex.go": "7431253bc31c6faac3b8f162cfde96269154846a12b772a085d9d49a055fbf0f",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/keepalive_mutex.go": "076f29346daa944b5464b54ebc9e68346c9d8fb24618c06ad9ff223c9069ff26",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/last_error_mutex.go": "54bb02ea2bc8ded9735f548332b1315c7176f80a459eda991e083da2086ab8d2",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/netstackbench_fixed.go": "3e4c52ff351488ddd0c490243a8f6cfcb11061c1ada25288de5e242d82fbcd48",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/netstackbench_original.go": "8b2c33d60c5c3a9ce9ffb374eac9342a6cdee4cca1a639cf0caaf250cda7c966",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/pending_processing_mutex.go": "21234dcb2b822a6af0528eefe5e97e5048b9a500df2ae71d1d12caaf4d50dfea",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/protocol.go": "96dbd3e3f4b48bea183995893ac53ddf7f05102e14a694e07abcc63f4cd12371",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/protocol_mutex.go": "43aa04b927b3c5dc87393820690b6b08dafa087efe0e09f43a39c681d871dacf",
@@ -3042,13 +3063,13 @@
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/sack.go": "6657232d172fe184164f982c88d6870bb1152d7c1e9c4a36998a9c4fde36b3a0",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/sack_recovery.go": "07bea5b3795bd7518a19fb57838179bf9c49e9483bbf30efd66395ef89865e24",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/sack_scoreboard.go": "8def95b475fd9fe644720d7b75e4c65d21f14250a04cd27117c319c5f0ec7366",
-      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment.go": "7c0b093c78263c12a4bcd915aeb5a6c783f5015a03902bcddd61efdc2ef8ba6d",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment.go": "b1992c025028da8f2f87c45e23996312d6e3120247e29953b1dd038b9f1d059d",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_heap.go": "660ded65b5e290981fac0077c56d668273fac5c71d31e34cd119ce0e3165cb96",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_queue.go": "93a24bfea3696de5b42b317fa18ec31e5c6d7983912159f8d270c1e92b83caf5",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_queue_mutex.go": "5cad558de1193c535a48bb9b8e1c10b01cda8f1f73660ece17b6849471958bdf",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_state.go": "0f1b03f01489b4faa56e2a0fc5e417134f2fb010eb8ff290fbaff48007e32ca9",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_unsafe.go": "f5809fc5357ae5d55da4de2a764191250fe980ade84787bf160bbd066c3f270a",
-      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/snd.go": "f7916a30fa8dafaa9d2be4079ec8905a681078a015c23ff824eb722a8798b51b",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/snd.go": "3aebcd9887be617e986c24ec9e467936a230ddbf4b9a52d10b5812e45abdd55b",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/snd_queue_mutex.go": "605d2a3fb0cde62c1c9c4d1fe4586bf13bc5f969d287e886418c4e42d2835179",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/state.go": "1559a692f04747f7881822083d0c590416a29a07eaea78a38bc95b848dfbd1cb",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/tcp_endpoint_list.go": "adb91f2ec12e1c497e07db4fce7f981ca0ae7683673a68c706158167bbd7f26a",

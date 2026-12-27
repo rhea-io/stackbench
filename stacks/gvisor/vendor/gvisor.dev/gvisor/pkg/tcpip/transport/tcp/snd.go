@@ -1,4 +1,5 @@
 // Copyright 2018 The gVisor Authors.
+// Modified for StackBench.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1122,7 +1123,9 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
 			s.schedulePTO()
 		} else if !s.resendTimer.enabled() {
 			s.probeTimer.disable()
-			if s.Outstanding > 0 {
+			// Outstanding leaves out lost data and can be 0 here. The timer runs
+			// while any data is unacknowledged (RFC 6298 §5).
+			if netstackbenchFixed || s.Outstanding > 0 {
 				// Enable the resend timer if it's not enabled yet and there is
 				// outstanding data.
 				s.resendTimer.enable(s.RTO)
@@ -1266,6 +1269,10 @@ func (s *sender) SetPipe() {
 			if s.ep.scoreboard.IsSACKED(sb) {
 				continue
 			}
+			// RACK can mark a segment lost before the scoreboard does (RFC 8985 §5.2).
+			if netstackbenchFixed && s1.lost {
+				continue
+			}
 
 			// SetPipe():
 			//
@@ -1274,7 +1281,11 @@ func (s *sender) SetPipe() {
 			// NOTE: here we mark the whole segment as lost. We do not try
 			// and test every byte in our write buffer as we maintain our
 			// pipe in terms of outstanding packets and not bytes.
-			if !s.ep.scoreboard.IsRangeLost(sb) {
+			//
+			// RACK sends segments again without moving HighRxt, so (b) misses
+			// them: they are in flight whatever the scoreboard says.
+			resent := netstackbenchFixed && s1.xmitCount > 1 && s.FastRecovery.HighRxt.LessThan(s1.sequenceNumber)
+			if resent || !s.ep.scoreboard.IsRangeLost(sb) {
 				pipe++
 			}
 			// SetPipe():

@@ -5,6 +5,7 @@ let
     , sanitizer ? ""
     , build_type ? "RelWithDebInfo"
     , compiler ? "gcc"
+    , fixed ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem compiler [ "gcc" "clang" ])
         "gVisor: compiler must be gcc or clang";
@@ -40,7 +41,7 @@ let
           + pkgs.lib.optionalString profiling " -fno-omit-frame-pointer -fno-optimize-sibling-calls";
         buildPhase = ''
           runHook preBuild
-          go build -mod=vendor -buildmode=c-shared -ldflags="-buildid=" \
+          go build -mod=vendor ${pkgs.lib.optionalString fixed "-tags fixed"} -buildmode=c-shared -ldflags="-buildid=" \
             ${pkgs.lib.optionalString (build_type == "Debug") "-gcflags='all=-N -l'"} \
             -o libgvisor_netstack.so ./bridge
           runHook postBuild
@@ -48,7 +49,37 @@ let
         doCheck = true;
         checkPhase = ''
           runHook preCheck
-          go test -mod=vendor -tags bridge_test -count=1 ./bridge
+          go test -c -mod=vendor -tags bridge_test${pkgs.lib.optionalString fixed ",fixed"} -o bridge.test ./bridge
+          pushd bridge
+          ${if fixed then ''
+            ../bridge.test -test.timeout=180s
+          '' else ''
+            # The authors' code must still show each fault we repair. The burst test can't tell:
+            # its real clock shows the fault only in some runs.
+            burst=TestBurstLossIsRepairedWithoutATimeoutPerSegment
+            timer=TestATimerRunsUntilEverythingIsAcknowledged
+            twice=TestABurstLostTwiceTakesFewTimeouts
+            ../bridge.test -test.timeout=180s -test.skip="^($burst|$timer|$twice)$"
+            for fault in "$timer" "$twice"; do
+              status=0
+              ../bridge.test -test.timeout=90s -test.run="^$fault$" > fault.log 2>&1 || status=$?
+              cat fault.log
+              if [ "$status" = 0 ]; then
+                echo "The authors' code no longer shows $fault. Check whether the repair is still needed." >&2
+                exit 1
+              fi
+              test "$status" = 1
+              grep -q "^--- FAIL: $fault " fault.log
+              case "$fault" in
+                "$timer")
+                  grep -Eq 'timeouts to repair [0-9]+ lost segments, want at most 2$' fault.log
+                  grep -q 'no timer runs after' fault.log
+                  ;;
+                "$twice") grep -q 'not everything acknowledged within a minute$' fault.log ;;
+              esac
+            done
+          ''}
+          popd
           runHook postCheck
         '';
         installPhase = ''
