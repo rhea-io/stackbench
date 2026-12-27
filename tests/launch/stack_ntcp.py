@@ -15,15 +15,14 @@ counts once, in its next drive, with no lock to wait for and no I/O (status.rs "
 rest on its own CPU, and the program runs there too.
 """
 import json
-from pathlib import Path
+import os
 import sys
 import uuid
 
-import stacks
 from stacks import NICS, StackError, cpu_list, require
-from stacks.native import answered, check_eal_devices, eal_argv, server_status, snapshot, unserved
+from stacks.native import answered, check_eal_devices, eal_argv, port_snapshot, server_status, snapshot, unserved
 
-from parts import EAL_RUNTIME, Stack, dpdk_host, written
+from parts import EAL_RUNTIME, MODULES, Stack, dpdk_host, ring_losses, written
 
 # Its arguments: the status file, the CPUs it runs on, which it goes to before it loads anything, and where its modules
 # are, this one and tests/stacks (one directory in the package).
@@ -32,8 +31,6 @@ os.sched_setaffinity(0, map(int, sys.argv[2].split(",")))
 sys.path[:0] = sys.argv[3:]
 import stack_ntcp
 sys.exit(stack_ntcp.main(sys.argv[1]))"""
-MODULES = tuple(dict.fromkeys(str(path) for path in (Path(__file__).resolve().parent,
-                                                     Path(stacks.__file__).resolve().parents[1])))
 # ntcp's count of the segments an owner sent again, for whatever reason (Linux's RetransSegs).
 RETRANSMITTED = "retransmitted_segments"
 
@@ -42,8 +39,7 @@ def owners(numbers):
     return "owner " + ", ".join(map(str, numbers))
 
 
-def retransmitted(path):
-    """The segments the owners of the server with the status file <path> have retransmitted since they started."""
+def requested(path):
     server, token = dict(status=path), uuid.uuid4().hex
     status = server_status(server)
     require(status is not None, f"{path}: no such file: ntcp has not started")
@@ -51,7 +47,19 @@ def retransmitted(path):
     require(not silent, f"{path}: {', '.join(silent)}, not running")
     status, waiting, seconds = snapshot(server, token)
     require(not waiting, f"{path}: {owners(waiting)} did not answer the counter snapshot in {seconds} s")
-    counters = answered(status, token)
+    return status, token
+
+
+def rx_missed(path, cpu):
+    os.sched_setaffinity(0, {int(cpu)})
+    port = port_snapshot(*requested(path), path)
+    require(port["rx_missed"] is not None, port.get("rx_missed_unmeasured"))
+    return port["rx_missed"]
+
+
+def retransmitted(path):
+    """The segments the owners of the server with the status file <path> have retransmitted since they started."""
+    counters = answered(*requested(path))
     require(counters, f"{path}: names no owner")
     lacking = [owner for owner, found in counters.items() if type(found.get(RETRANSMITTED)) is not int]
     require(not lacking, f"{path}: {owners(lacking)} has no count {RETRANSMITTED}")
@@ -76,7 +84,8 @@ class Ntcp(Stack):
         check_eal_devices(eal_argv(native.to_json()), nic["pci"], "ntcp's EAL arguments", NICS[nic["driver"]]["devargs"])
         housekeeping = json.loads(written(native, "ntcp.json"))["housekeeping_cpus"]
         return dpdk_host(given, [EAL_RUNTIME]) | dict(retransmits=[
-            sys.executable, "-IBc", COUNT, native.status, cpu_list(housekeeping), *MODULES])
+            sys.executable, "-IBc", COUNT, native.status, cpu_list(housekeeping), *MODULES],
+            ring_losses=ring_losses(rx_missed, native.status, str(housekeeping[0])))
 
 
 STACK = Ntcp()

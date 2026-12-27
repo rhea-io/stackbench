@@ -40,7 +40,7 @@ MANAGER_SECONDS, KILL_SECONDS, COUNT_SECONDS = 20, 10, 10
 POLL = 0.2
 # The output's fields and a process's, with their types; the output needs REQUIRED, a process every one.
 OUTPUT = dict(nic=str, processes=list, modules=list, files=dict, offloads=list, dummy=str, leftovers=list,
-              retransmits=list)
+              retransmits=list, ring_losses=list)
 REQUIRED = ("nic", "processes")
 PROCESS = dict(name=str, argv=list, env=dict, cpus=list, ready=dict, stop=str)
 READY = dict(evalsync=bool, log=str, exec=list, exit=int)
@@ -78,11 +78,12 @@ def check(output, cpus):
         require(type(entry) is list and entry, f"the launcher's module {json.dumps(entry)} is not a list of a name "
                 "and its parameters")
         strings(entry, "a module and its parameters")
-    for key in ("offloads", "leftovers", "retransmits"):
+    for key in ("offloads", "leftovers", "retransmits", "ring_losses"):
         strings(output.get(key, []), key)
     require(all(pattern.startswith("/") for pattern in output.get("leftovers", [])),
             f"the leftovers {output.get('leftovers')} are not all absolute")
     require(output.get("retransmits", True), "the launcher's retransmits is an empty command")
+    require(output.get("ring_losses", True), "the launcher's ring_losses is an empty command")
     for process in output["processes"]:
         name = process.get("name") if type(process) is dict else None
         what = f"process {name!r}"

@@ -1,10 +1,17 @@
 """The parts of a cell: App, a benchmark's in app_<app>.py (its APP), and Stack, in stack_<stack>.py (its STACK), whose
 defaults here suit a stack that lives in the application; and what several of them share."""
 from dataclasses import dataclass
+import glob
+import json
 from pathlib import Path
+import re
 from signal import Signals
+import socket
+import subprocess
+import sys
 
-from stacks import HUGEPAGE_MOUNTS, NICS, RDMA_MODULES
+import stacks
+from stacks import HUGEPAGE_MOUNTS, NICS, RDMA_MODULES, require
 from stacks.native import check_eal_devices
 
 EVALSYNC = dict(evalsync=True)
@@ -14,6 +21,58 @@ EAL_RUNTIME = "/var/run/dpdk/rte"
 # The socket each process of DPDK's mlx5 driver binds, by its pid (drivers/net/mlx5/linux/mlx5_socket.c), and leaves
 # behind where it ends without closing the port.
 MLX5_SOCKET = "/var/tmp/dpdk_net_mlx5_*"
+MODULES = tuple(dict.fromkeys(str(path) for path in (Path(__file__).resolve().parent,
+                                                     Path(stacks.__file__).resolve().parents[1])))
+
+
+def ring_losses(reader, *args):
+    return [sys.executable, "-IBc", f"""import signal, subprocess, sys
+signal.signal(signal.SIGALRM, lambda *_: sys.exit("ring_losses: no answer within 8 seconds"))
+signal.alarm(8)
+sys.path[:0] = {MODULES!r}
+from stacks import require
+from {reader.__module__} import {reader.__name__}
+try:
+    count = {reader.__name__}(*sys.argv[1:])
+    require(type(count) is int and count >= 0, f"invalid count {{count!r}}")
+    print(count)
+except (OSError, ValueError, LookupError, TypeError, subprocess.CalledProcessError) as error:
+    sys.exit(f"ring_losses: {{error}}")""", *args]
+
+
+def reported(counter, *argv):
+    text = subprocess.check_output(argv, text=True)
+    found = re.findall(rf"^[ \t]*{counter}[ \t]+([0-9]+)[ \t]*$", text, re.M)
+    require(len(found) == 1, f"{argv[0]}: expected one {counter} count in {text[:200]!r}")
+    return int(found[0])
+
+
+def telemetry(path, pci, counter):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+        client.connect(path)
+        size = json.loads(client.recv(1024))["max_output_len"]
+        require(type(size) is int and 0 < size <= 16384, f"{path}: invalid DPDK response limit {size!r}")
+
+        def read(command):
+            client.sendall(f"{command},0".encode())
+            reply = json.loads(client.recv(size))[command]
+            require(type(reply) is dict, f"{path}: {command} failed ({reply!r})")
+            return reply
+
+        info = read("/ethdev/info")
+        require(info["name"] == pci and info["port_id"] == 0 and info["dev_started"] == 1,
+                f"{path}: expected port 0 started on {pci}, got {info!r}")
+        stats = read("/ethdev/xstats")
+        require(counter in stats, f"{path}: {counter} is not measured")
+        return stats[counter]
+
+
+def dpdk_losses(given, prefix="rte", cli=()):
+    # mlx5-stats-fail-loud.patch omits this xstat without DevX. Its baseline survives iip's rte_eth_stats_reset().
+    counter = "rx_out_of_buffer" if given["nic"]["driver"] == "mlx5_core" else "rx_missed_errors"
+    if cli:  # VPP detail includes zero xstats but retains old values on a failed device read (dpdk_priv.h).
+        return ring_losses(reported, counter, *cli, "show", "hardware-interfaces", "native0", "detail")
+    return ring_losses(telemetry, f"/var/run/dpdk/{prefix}/dpdk_telemetry.v2", given["nic"]["pci"], counter)
 
 
 def process(name, argv, env, cpus, ready, stop):
@@ -136,7 +195,7 @@ class EalStack(Stack):
         return "rte"
 
     def host(self, given, native):
-        nic, prefix = given["nic"], self.file_prefix(given)
+        nic, prefix = given["nic"], glob.escape(self.file_prefix(given))
         # the live tests' guard: EAL may probe this one port, never the control NIC
         check_eal_devices(self.eal_argv(native), nic["pci"], f"{native.stack}'s EAL arguments",
                           NICS[nic["driver"]]["devargs"] if self.devargs else "")
@@ -144,7 +203,7 @@ class EalStack(Stack):
         host = dpdk_host(given, [*(f"{mount}/{prefix}map_*" for mount in HUGEPAGE_MOUNTS.values()),
                                  f"/var/run/dpdk/{prefix}", *self.leftovers])
         files = port_mtu(given) if self.sets_mtu else {}
-        return host | (dict(files=files) if files else {})
+        return host | (dict(files=files) if files else {}) | dict(ring_losses=dpdk_losses(given, self.file_prefix(given)))
 
 
 def written(native, name):

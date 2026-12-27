@@ -10,7 +10,7 @@ from signal import SIGTERM
 
 from stacks.native import TAS_INFO, TAS_SHARED_GIB, tas_shared_gib
 
-from parts import Stack, dpdk_host, port_mtu, process
+from parts import Stack, dpdk_host, dpdk_losses, port_mtu, process
 
 # tas-dp's last word before it serves applications (slow/kernel.c signal_tas_ready): by then every fast-path thread
 # runs (main waits for them) and tas_info says ready (tas.c), which native.daemon_ready() looks at in the live tests.
@@ -27,7 +27,7 @@ class Tas(Stack):
     def host(self, given, configured):
         # tas-dp configures the port with 9018, whatever --mtu is (fast/network.c port_conf)
         files = port_mtu(given)
-        return dpdk_host(given, LEFTOVERS) | (dict(files=files) if files else {})
+        return dpdk_host(given, LEFTOVERS) | (dict(files=files) if files else {}) | dict(ring_losses=dpdk_losses(given))
 
     def before(self, given, configured):
         daemon = configured.daemon

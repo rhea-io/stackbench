@@ -10,7 +10,7 @@ from signal import SIGTERM
 
 from stacks.native import VPP_APP_SOCKET, ready_commands, vpp_cli
 
-from parts import Stack, dpdk_host, port_mtu, process
+from parts import Stack, dpdk_host, dpdk_losses, port_mtu, process
 
 # VPP listens for its CLI and, its session layer enabled, for applications (native.daemon_ready()).
 LISTENS = '[ -S "$1" ] && [ -S "$2" ]'
@@ -43,7 +43,8 @@ class Vpp(Stack):
         # VPP configures the port with the MTU less 4 (dpdk/device/common.c: one VLAN tag in its frame overhead)
         files = port_mtu(given)
         return dpdk_host(given, LEFTOVERS) | (dict(files=files) if files else {}) \
-            | dict(retransmits=shell(RETRANSMITS, *vpp_cli(configured.daemon), "show", "tcp", "stats"))
+            | dict(retransmits=shell(RETRANSMITS, *vpp_cli(configured.daemon), "show", "tcp", "stats"),
+                   ring_losses=dpdk_losses(given, cli=vpp_cli(configured.daemon)))
 
     def before(self, given, configured):
         daemon = configured.daemon

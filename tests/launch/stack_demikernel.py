@@ -1,7 +1,6 @@
 """Demikernel's catnip in a cell: EAL and the one owner live in the application, which finds the stack's configuration
 through its environment. EAL's --file-prefix is the name of the cell's directory, so its files carry that. It counts no
 retransmitted segments."""
-import glob
 import json
 from pathlib import Path
 
@@ -15,7 +14,7 @@ class Demikernel(EalStack):
         return json.loads(line.partition("eal_init:")[2])
 
     def file_prefix(self, given):
-        return glob.escape(Path(given["dir"]).name)
+        return Path(given["dir"]).name
 
 
 STACK = Demikernel()

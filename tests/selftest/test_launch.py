@@ -22,7 +22,7 @@ import stacks  # noqa: E402
 from stacks import StackError  # noqa: E402
 
 VARIANT = support.store("masstree")
-CELL = dict(app="masstree", stack="linux", variant=VARIANT, paths={},
+CELL = dict(app="masstree", stack="linux", ethtool="/ethtool", variant=VARIANT, paths={},
             workload=dict(port=2117, connections=256, logging=False))
 PCI = "0000:03:00.1"
 RDMA = [["mlx5_ib"], ["ib_uverbs"], ["rdma_ucm"]]
@@ -60,7 +60,15 @@ class Host(unittest.TestCase):
                     stack={}) | changes
 
     def launch(self, on="linux", **changes):
-        cell = dict(self.cell, stack=on, paths={} if on == "linux" else dict(backendLibs=self.libs, custom_dpdk=self.dpdk))
+        output = self.output(on, **changes)
+        if on != "rdma":
+            argv = output.pop("ring_losses")
+            self.assertTrue(type(argv) is list and argv and all(type(word) is str for word in argv))
+        return output
+
+    def output(self, on="linux", **changes):
+        paths = {} if on == "linux" else dict(backendLibs=self.libs, custom_dpdk=self.dpdk)
+        cell = dict(self.cell, stack=on, paths=paths, ethtool="/ethtool")
         return launch.launch(cell, json.dumps(self.given(**changes)), self.root)
 
     def ntcp_retransmits(self, cpus):
@@ -201,7 +209,7 @@ class LaunchTest(Host):
                     "", "stackbench-launch masstree.linux: linux needs 1 CPUs (1 for the application's threads); cpus "
                         "names 0\n"))
             else:
-                self.assertEqual((json.loads(out.getvalue()), err.getvalue()), (self.launch(), ""))
+                self.assertEqual((json.loads(out.getvalue()), err.getvalue()), (self.output(), ""))
 
 
 if __name__ == "__main__":

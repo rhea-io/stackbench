@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import threading
@@ -412,6 +413,8 @@ class Shim(threading.Thread):
                 self.members[owner]["snapshot"] = dict(token=self.tokens[-1], counters=self.counters(owner))
                 waiting.remove(owner)
             if due:
+                if "port" in self.header:
+                    self.header["port"]["since_start"]["snapshot"]["token"] = token
                 self.write()
 
 
@@ -434,6 +437,51 @@ class NtcpRetransmitsTest(test_launch.Host):
         with mock.patch.object(native, "NTCP_SNAPSHOT_SECONDS", seconds), \
                 self.assertRaisesRegex(StackError, message):
             self.count()
+
+    def losses(self, argv, want):
+        run = subprocess.run(argv, cwd="/", env={}, capture_output=True, text=True, timeout=10)
+        if want is None:
+            self.assertTrue(run.returncode and run.stderr and not run.stdout, run)
+        else:
+            self.assertEqual((run.returncode, run.stdout, run.stderr), (0, f"{want}\n", ""))
+
+    def test_ring_losses(self):
+        for stack, tool, key in (("linux", "ethtool", "rx_out_of_buffer:"), ("vpp", "vppctl", "rx_out_of_buffer")):
+            argv = self.output(stack, cpus=[1, 2, 3])["ring_losses"]
+            fake = self.tmp / tool
+            argv[argv.index("/ethtool" if stack == "linux" else "/libs/bin/vppctl")] = str(fake)
+            for line, want in ((f"{key} 0", 0), (f"{key} 7", 7), ("unknown interface", None), (f"{key} ?", None)):
+                fake.write_text(f"#!/bin/sh\necho '{line}'\n")
+                fake.chmod(0o755)
+                self.losses(argv, want)
+        argv = self.output("ntcp", cpus=[1000, min(os.sched_getaffinity(0))])["ring_losses"]
+        self.losses(argv, None)
+        read = dict(rx_nombuf=9)
+        self.shim([1], port=dict(since_start=dict(snapshot=read)))
+        for count in (0, 7, None):
+            read.update(rx_missed=count, rx_missed_unmeasured="no DevX" if count is None else None)
+            self.losses(argv, count)
+
+    def test_telemetry(self):
+        argv = self.output("iip")["ring_losses"]
+        argv[argv.index("/var/run/dpdk/rte/dpdk_telemetry.v2")] = str(self.tmp / "socket")
+        self.losses(argv, None)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server, ThreadPoolExecutor(1) as pool:
+            server.bind(argv[-3])
+            server.listen()
+            server.settimeout(10)
+            for value, want in ((0, 0), (7, 7), (None, None), (False, None), ("absent", None), ("wrong", None), ("bad", None)):
+                run = pool.submit(self.losses, argv, want)
+                with server.accept()[0] as client:
+                    client.sendall(b'{"max_output_len":16384}')
+                    self.assertEqual(client.recv(100), b"/ethdev/info,0")
+                    info = dict(name=PCI, port_id=int(value == "wrong"), dev_started=1)
+                    client.sendall(json.dumps({"/ethdev/info": info}).encode())
+                    if value != "wrong":
+                        self.assertEqual(client.recv(100), b"/ethdev/xstats,0")
+                        stats = dict(rx_missed_errors=0) if value == "absent" else dict(rx_out_of_buffer=value)
+                        client.sendall(b"?" if value == "bad" else json.dumps({"/ethdev/xstats": stats}).encode())
+                run.result()
 
     def test_the_command_from_outside(self):
         # as a runner starts it: nothing but the output's own words, on a CPU this test may run on

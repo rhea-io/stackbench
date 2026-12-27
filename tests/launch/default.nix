@@ -76,7 +76,7 @@ let
           backendLibs = "${variant.backendLibs}";
           custom_dpdk = "${variant.custom_dpdk}";
         };
-      };
+      } // lib.optionalAttrs (builtins.elem stack [ "linux" "gvisor" ]) { ethtool = "${pkgs.ethtool}/bin/ethtool"; };
       package = pkgs.writeTextFile {
         name = "stackbench-launch-${app}-${stack}" + lib.optionalString (order != null) "-${order}";
         destination = "/bin/stackbench-launch";

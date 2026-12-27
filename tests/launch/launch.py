@@ -6,6 +6,8 @@ processes to start, in order ("processes": name, argv, the variables to add to t
 on, how to see that it is ready, the signal that stops it), the last one the application. It starts nothing and
 changes nothing else on the host; it reads how many hugepages are free. An error is exit status 1 with the reason
 on stderr.
+Optional "ring_losses" prints a nondecreasing receive-ring loss total (since driver load on Linux and gVisor) or fails
+with a reason on stderr. The runner subtracts the reading before load from the one after drain and refuses a decrease.
 
 The cell is fixed at build time (default.nix: the application, the stack, their store paths). How a stack is
 configured is tests/stacks' (native.render()) and how an application starts is its plugin's (<app>_server.py),
@@ -22,7 +24,7 @@ import sys
 import stacks
 from stacks import native, require
 
-from parts import in_directory, process
+from parts import in_directory, process, reported, ring_losses
 
 # The input's fields and their types; each is required, any other is an error.
 INPUT = dict(dir=str, address=str, prefix=int, peers=list, port=int, connections=int, mtu=int, cpus=list, nic=dict,
@@ -159,6 +161,8 @@ def launch(cell, text, root=Path("/")):
     if stack.writes_here:
         argv = in_directory(given["dir"], argv)
     host = stack.host(given, configured)
+    if name in ("linux", "gvisor"):
+        host["ring_losses"] = ring_losses(reported, "rx_out_of_buffer:", cell["ethtool"], "-S", nic["interface"])
     leftovers = [*host.get("leftovers", ()), *app.leftovers]
     return host | (dict(leftovers=leftovers) if leftovers else {}) | dict(processes=[
         *stack.before(given, configured),
