@@ -196,10 +196,10 @@
         # The libs (shared utilities: DPDK, stdenv selection, etc.) and network stacks of
         # one CPU (`machine`, deps/libs; null: the build host's). `debugInfo` (deps/libs):
         # every compile adds debug info and nothing is stripped; `symbols` is the set's
-        # debugInfo twin (null in the twin itself).
-        stacksFor = machine: debugInfo:
+        # debugInfo twin (null in the twin itself). `compiler` (deps/libs): the set's.
+        stacksFor = machine: debugInfo: compiler:
           let
-            libsOf = import ./deps/libs { inherit machine debugInfo; pkgs = if debugInfo then clangLineTables else pkgs; };
+            libsOf = import ./deps/libs { inherit machine debugInfo compiler; pkgs = if debugInfo then clangLineTables else pkgs; };
             libs = if debugInfo then ipsecMbLineTables libsOf else libsOf;
             ntcpOf = import ./stacks/ntcp { inherit pkgs libs ntcp; };
           in
@@ -208,7 +208,7 @@
             # Every benchmark links its C++ library, built for the same CPU.
             evalsync = import ./frameworks/evalsync {
               inherit pkgs pyproject-nix uv2nix pyproject-build-systems;
-              stdenv = libs.native.stdenv pkgs.stdenv;
+              stdenv = libs.selectStdenv { };
             };
             ix = import ./stacks/ix { inherit pkgs libs; };
             mtcp = import ./stacks/mtcp { inherit pkgs libs; };
@@ -224,7 +224,7 @@
             };
             demikernel =
               if debugInfo then
-                demikernelWithDebugInfo (stacksFor machine false).demikernel
+                demikernelWithDebugInfo (stacksFor machine false compiler).demikernel
                   (demikernelOf (libs // {
                     native = libs.native // {
                       rustflags = builtins.replaceStrings [ "debuginfo=line-tables-only" ] [ "debuginfo=1" ] libs.native.rustflags;
@@ -233,9 +233,9 @@
               else demikernelOf libs;
             ntcpStack = if debugInfo then ntcpLineTables ntcpOf else ntcpOf;
             rdma = import ./stacks/rdma { inherit pkgs libs ntcp xylem-rdma; };
-            symbols = if debugInfo then null else stacksFor machine true;
+            symbols = if debugInfo then null else stacksFor machine true compiler;
           };
-        native = stacksFor null false;
+        native = stacksFor null false "gcc";
         inherit (native) libs evalsync ix mtcp tas caladan seastar iip vpp fstack gvisor demikernel ntcpStack rdma;
 
         fixedStacks = [ "caladan" "fstack" "gvisor" "iip" "ix" "mtcp" "tas" ];
@@ -548,8 +548,9 @@
               benchmarks = { inherit knot haproxy tensorflow-serving manticore h2o masstree memcached clickhouse spdk; };
             };
 
-            stackOf = make: { default = make { inherit build_type; }; inherit make; };
-            ntcpBuild = ntcpStack.makeBuild { inherit build_type; };
+            # (a stack's own default compiler is gcc)
+            stackOf = make: { default = make { inherit build_type; inherit (libs) compiler; }; make = args: make ({ inherit (libs) compiler; } // args); };
+            ntcpBuild = ntcpStack.makeBuild { inherit build_type; inherit (libs) compiler; };
           in
           {
             inherit tests benchmarks-trace benchmarks-symbols benchmarks-symbols-of;
@@ -632,8 +633,19 @@
         # Machines other than the build host (a bare-metal site's, tests/harness/bare.py):
         # machines.<cpu>.<build type>, every DPDK built for that CPU.
         machines = builtins.listToAttrs (map
-          (cpu: { name = cpu; value = builtins.mapAttrs (_: tree (stacksFor cpu false)) libs.buildType.switch; })
+          (cpu: { name = cpu; value = builtins.mapAttrs (_: tree (stacksFor cpu false "gcc")) libs.buildType.switch; })
           [ "skylake-avx512" "broadwell" ]);
+        # The programs beside GCC's that Clang compiles: clang.<build type>. Not the four applications
+        # whose Nix files pin compilers of their own, nor the live tests, which take them.
+        clangStacks = stacksFor null false "clang";
+        clangTrees = builtins.mapAttrs (_: tree clangStacks) libs.buildType.switch;
+        clang = builtins.mapAttrs
+          (_: set: {
+            inherit (set) stacks frameworks benchmarks-trace benchmarks-symbols benchmarks-symbols-of launch;
+            benchmarks = lib.genAttrs apps (app: set.benchmarks.${app});
+            deps = { inherit (clangStacks.libs) dpdk dpdk2603; };
+          })
+          clangTrees;
         release = trees.release;
 
       in
@@ -650,7 +662,7 @@
 
           # nix build .#buildTypes.relwithdebinfo.benchmarks.h2o.ntcp
           buildTypes = trees;
-          inherit machines;
+          inherit machines clang;
 
           deps = {
             dpdk = libs.dpdk;
