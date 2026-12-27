@@ -9,6 +9,7 @@ message(STATUS "C Compiler ID: ${CMAKE_C_COMPILER_ID}")
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
 
+option(NETSTACKBENCH_FIXED "enable StackBench IX repairs and 32 MiB buffers" OFF)
 set(SANITIZER "" CACHE STRING "enable sanitizer (address, thread, or empty for none)")
 set_property(CACHE SANITIZER PROPERTY STRINGS "" "address" "thread")
 

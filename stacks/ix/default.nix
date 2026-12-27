@@ -10,9 +10,11 @@ let
     , build_type ? "Release"
     , compiler ? "gcc"
     , local_dev ? false
+    , fixed ? false
     }:
     let
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
+      fixedArgs = if fixed then "-DNETSTACKBENCH_FIXED=ON" else "-DNETSTACKBENCH_FIXED=OFF";
 
       selectedStdenv = libs.selectStdenv {
         inherit compiler profiling build_type sanitizer;
@@ -24,7 +26,7 @@ let
       };
     in
     selectedStdenv.mkDerivation rec {
-      pname = "ix";
+      pname = if fixed then "ix-fixed" else "ix";
       version = "0.0.1";
 
       # StackBench's own tests (./tests) and change list are not part of the IX build.
@@ -58,7 +60,7 @@ let
       ];
 
       configurePhase = ''
-        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${fixedArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out
       '';
 
       buildPhase = ''

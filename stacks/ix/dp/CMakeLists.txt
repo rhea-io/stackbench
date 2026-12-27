@@ -72,6 +72,12 @@ target_compile_definitions(ix_kernel PRIVATE
     NO_DUNE
 )
 
+if (NETSTACKBENCH_FIXED)
+    target_compile_definitions(ix_kernel PUBLIC
+        NETSTACKBENCH_FIXED
+    )
+endif()
+
 target_include_directories(ix_kernel PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../inc
     ${CMAKE_CURRENT_SOURCE_DIR}/../inc/lwip
