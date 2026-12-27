@@ -160,7 +160,12 @@ tcp_send_fin(struct tcp_pcb *pcb)
     for (last_unsent = pcb->unsent; last_unsent->next != NULL;
          last_unsent = last_unsent->next);
 
+#ifdef NETSTACKBENCH_FIXED
+    if (((TCPH_FLAGS(last_unsent->tcphdr) & (TCP_SYN | TCP_FIN | TCP_RST)) == 0) &&
+        ((last_unsent->flags & TF_SEG_REXMIT) == 0)) {
+#else
     if ((TCPH_FLAGS(last_unsent->tcphdr) & (TCP_SYN | TCP_FIN | TCP_RST)) == 0) {
+#endif
       /* no SYN/FIN/RST flag in the header, we can add the FIN flag */
       TCPH_SET_FLAG(last_unsent->tcphdr, TCP_FIN);
       pcb->flags |= TF_FIN;
@@ -499,7 +504,12 @@ tcp_write(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags)
      * (len==0). The new pbuf is kept in concat_p and pbuf_cat'ed at
      * the end.
      */
+#ifdef NETSTACKBENCH_FIXED
+    if ((pos < len) && (space > 0) && (last_unsent->len > 0) &&
+        ((last_unsent->flags & TF_SEG_REXMIT) == 0)) {
+#else
     if ((pos < len) && (space > 0) && (last_unsent->len > 0)) {
+#endif
       u16_t seglen = space < len - pos ? space : len - pos;
       seg = last_unsent;
 
@@ -1341,13 +1351,53 @@ tcp_rst_impl(struct eth_fg *cur_fg,u32_t seqno, u32_t ackno,
 void
 tcp_rexmit_rto(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 {
+#ifndef NETSTACKBENCH_FIXED
   struct tcp_seg *seg;
+#endif
 
   if (pcb->unacked == NULL) {
     return;
   }
 
-  /* Move all unacked segments to the head of the unsent queue */
+  /* Move all unacked segments onto the unsent queue */
+#ifdef NETSTACKBENCH_FIXED
+  {
+    struct tcp_seg *u = pcb->unacked;
+    struct tcp_seg *s = pcb->unsent;
+    struct tcp_seg *head = NULL;
+    struct tcp_seg **tail = &head;
+
+    /* Merge unacked and unsent in ascending sequence order so a segment
+     * already moved to unsent by fast retransmit stays ahead of higher
+     * unacked segments. */
+    while (u != NULL && s != NULL) {
+      if (TCP_SEQ_LT(ntohl(u->tcphdr->seqno), ntohl(s->tcphdr->seqno))) {
+        u->flags |= TF_SEG_REXMIT;
+        *tail = u;
+        tail = &u->next;
+        u = u->next;
+      } else {
+        *tail = s;
+        tail = &s->next;
+        s = s->next;
+      }
+    }
+    if (u != NULL) {
+      *tail = u;
+      for (; u != NULL; u = u->next) {
+        u->flags |= TF_SEG_REXMIT;
+      }
+#if TCP_OVERSIZE
+      /* A retransmitted segment is now the tail of unsent; it has no oversize. */
+      pcb->unsent_oversize = 0;
+#endif /* TCP_OVERSIZE */
+    } else {
+      *tail = s;
+    }
+    pcb->unsent = head;
+    pcb->unacked = NULL;
+  }
+#else
   for (seg = pcb->unacked; seg->next != NULL; seg = seg->next);
   /* concatenate unsent queue after unacked queue */
   seg->next = pcb->unsent;
@@ -1361,6 +1411,7 @@ tcp_rexmit_rto(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
   pcb->unsent = pcb->unacked;
   /* unacked queue is now empty */
   pcb->unacked = NULL;
+#endif
 
   /* increment number of retransmissions */
   ++pcb->nrtx;
@@ -1393,6 +1444,9 @@ tcp_rexmit(struct tcp_pcb *pcb)
   /* Keep the unsent queue sorted. */
   seg = pcb->unacked;
   pcb->unacked = seg->next;
+#ifdef NETSTACKBENCH_FIXED
+  seg->flags |= TF_SEG_REXMIT;
+#endif
 
   cur_seg = &(pcb->unsent);
   while (*cur_seg &&

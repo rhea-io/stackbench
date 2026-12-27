@@ -143,6 +143,8 @@ int sim_pcb_nrtx(const struct sim_peer *p);
 int sim_pcb_rto(const struct sim_peer *p);
 /* Whether its persist timer is armed. */
 int sim_pcb_persist(const struct sim_peer *p);
+/* Call lwIP's tcp_send_fin() on the peer's PCB, or -1 without a PCB. */
+int sim_pcb_send_fin(const struct sim_peer *p);
 /* Microseconds from the start of a persist timer to its @n-th expiry. */
 uint64_t sim_persist_us(int n);
 /* PCBs on every flow group, or on @fg. */

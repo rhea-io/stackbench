@@ -881,6 +881,15 @@ int sim_pcb_persist(const struct sim_peer *p)
 	return pcb && pcb->timer_persist_expires != 0;
 }
 
+int sim_pcb_send_fin(const struct sim_peer *p)
+{
+	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
+
+	if (!pcb)
+		return -1;
+	return tcp_send_fin(pcb);
+}
+
 uint64_t sim_persist_us(int n)
 {
 	int i, last = sizeof(tcp_persist_backoff) - 1;

@@ -315,6 +315,9 @@ struct tcp_seg {
 #define TF_SEG_DATA_CHECKSUMMED (u8_t)0x04U /* ALL data (not the header) is
                                                checksummed into 'chksum' */
 #define TF_SEG_OPTS_WND_SCALE   (u8_t)0x08U /* Include WND SCALE option */
+#ifdef NETSTACKBENCH_FIXED
+#define TF_SEG_REXMIT           (u8_t)0x10U /* Segment has been retransmitted */
+#endif
   struct tcp_hdr *tcphdr;  /* the TCP header */
 };
 
