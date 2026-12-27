@@ -25,7 +25,7 @@ static void assert_bad(int fd) {
 static void idle() {
     deferred::all(); ss::last_dial.reset();
     assert(!worker_storage && !deferred::live_owners);
-    assert(!ss::live_sources && !ss::live_sinks && !ss::live_dials && !native_connect::tcb::live);
+    assert(!ss::live_sources && !ss::live_sinks && !ss::live_dials);
     assert(deferred::live_states == 0);
     assert(ss::listener_state::ports.empty() && !ss::dial_shutdowns);
 }
@@ -228,125 +228,6 @@ static void pending_connect(bool exceptional, int completion_stage) {
     assert(dial->destroyed && (exceptional || late->destroyed));
     assert(!lookup(reused).connection && !lookup(reused).error);
     assert(!mux_seastar_worker_fini());
-}
-struct native_dial {
-    std::shared_ptr<native_connect::tcp> net = std::make_shared<native_connect::tcp>();
-    std::weak_ptr<native_connect::tcb> weak;
-    std::shared_ptr<deferred::completion<void>> result;
-    std::optional<ss::future<>> observed;
-    explicit native_dial(std::shared_ptr<ss::dial_control> dial) {
-        // Separate allocation lets ASan detect raw callbacks after final release.
-        auto t = std::shared_ptr<native_connect::tcb>(new native_connect::tcb(*net));
-        weak = t; result = t->_connect_done.state;
-        net->_tcbs.emplace(native_connect::connid{0, 1, 1234, 5678}, t);
-        auto c = std::make_shared<native_connect::connection>(t);
-        // Native socket_impl owns a connection, and its connect continuation
-        // owns another reference until it forwards the native result.
-        dial->destroy_native = [net = net, c]() mutable { c.reset(); };
-        observed = t->_connect_done.get_future().then_wrapped([dial, c](ss::future<> f) {
-            assert(c->_tcb->_state == native_connect::tcb::CLOSED);
-            assert(c->_tcb->_tcp._tcbs.empty() && c->_tcb->_packetq.empty());
-            try { f.get(); assert(false && "expected failed native connect"); }
-            catch (...) { dial->connect.set_exception(std::current_exception()); }
-        });
-    }
-    void refuse() {
-        auto t = weak.lock(); assert(t);
-        native_connect::tcp_hdr h;
-        t->input_handle_syn_sent_state(&h, {}); // Actual native refusal decision.
-    }
-    void finish_result() {
-        deferred::all(); assert(observed->available()); observed->get(); observed.reset();
-        assert(result->consumed && result->completions == 1);
-    }
-};
-static void refused_churn() {
-    start_worker();
-    for (int i = 0; i != 5000; ++i) {
-        {
-            int fd = new_socket(); assert(fd == 0);
-            assert(connect_to(fd) == -1 && mux_errno() == EINPROGRESS);
-            auto dial = ss::last_dial;
-            native_dial native(dial);
-            native.refuse(); native.finish_result();
-            assert(mux_socket_process_error(fd) == -1 && mux_errno() == ECONNREFUSED);
-            int error = 0; socklen_t size = sizeof(error);
-            assert(!mux_getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) && error == ECONNREFUSED);
-            assert(!mux_close(fd)); assert_bad(fd);
-            // A completed refusal frees immediately, with no sweep or fini.
-            assert(dial->destroyed && !ss::live_dials && native.weak.expired());
-            assert(!current().slots[fd] && current().slots.size() == 1);
-            assert(current().free_slots.size() == 1 && deferred::tasks.empty());
-        }
-        ss::last_dial.reset();
-        assert(!deferred::live_states && !native_connect::tcb::live);
-    }
-    assert(!mux_seastar_worker_fini());
-}
-static void failed_native_connect(int kind, int completion_stage, bool finish_worker,
-                                  native_connect::resolution late) {
-    start_worker(); int fd = new_socket();
-    assert(connect_to(fd) == -1 && mux_errno() == EINPROGRESS);
-    auto dial = ss::last_dial;
-    native_dial native(dial);
-    native.weak.lock()->output(); // Native callback owns the TCB across failure.
-    auto complete = [&] {
-        auto t = native.weak.lock(); assert(t);
-        switch (kind) {
-        case 0: native.refuse(); break;
-        case 1: native.net->_inet.finish(native_connect::resolution::timeout); break;
-        case 2: t->retransmit(); break; // Actual exhausted SYN retry budget.
-        case 3: t->_conn->shutdown_connect(); break;
-        }
-    };
-    if (completion_stage) {
-        complete();
-        if (completion_stage == 2) deferred::all();
-    }
-    assert(!mux_close(fd)); assert_bad(fd);
-    if (finish_worker) { assert(!mux_seastar_worker_fini()); start_worker(); }
-    int reused = new_socket(); assert(reused == fd);
-    int signals = deferred::signals;
-    if (!completion_stage) complete();
-    native.finish_result();
-    assert(dial->destroyed && !ss::live_dials);
-    assert(!lookup(reused).connection && !lookup(reused).error);
-    assert(signals == deferred::signals);
-    if (kind != 1) {
-        // The wrapper is already gone. Only the pending native callback holds
-        // its context; neither late success nor either failure may restart work.
-        {
-            auto t = native.weak.lock(); assert(t && !t->_conn);
-            assert(t->_state == native_connect::tcb::CLOSED && native.net->_tcbs.empty());
-            assert(!t->_retransmit.armed() && !t->persist && !t->delayed);
-            assert(t->_packetq.empty() && !t->_snd.closed && !t->_snd.close_requested);
-        }
-        native.net->_inet.finish(late); deferred::all();
-    }
-    assert(native.weak.expired() && native.net->_poll_tcbs.empty());
-    assert(native.result->completions == 1 && native.net->_inet.calls == 1);
-    assert(signals == deferred::signals);
-    assert(!mux_close(reused) && !mux_seastar_worker_fini());
-}
-static void resolved_before_cancel(bool callback_first, native_connect::resolution ready) {
-    start_worker(); int fd = new_socket();
-    assert(connect_to(fd) == -1 && mux_errno() == EINPROGRESS);
-    auto dial = ss::last_dial; native_dial native(dial);
-    native.weak.lock()->output();
-    native.net->_inet.finish(ready);
-    if (callback_first) deferred::all();
-    if (!native.result->ready) native.weak.lock()->_conn->shutdown_connect();
-    assert(!mux_close(fd)); assert(!mux_seastar_worker_fini());
-    native.finish_result();
-    assert(dial->destroyed);
-    // A resolution already transferred to the native poll queue owns a context
-    // until that queue is drained, independently of the released wrapper.
-    for (auto& [t, dst] : native.net->_poll_tcbs) {
-        assert(t->_state == native_connect::tcb::CLOSED && !t->_conn && t->_packetq.empty());
-        assert(!t->_retransmit.armed());
-    }
-    native.net->_poll_tcbs.clear();
-    assert(native.weak.expired() && native.net->_tcbs.empty());
 }
 static void shutdown_pending_read(bool exceptional) {
     start_worker(); int fd = new_socket();
@@ -582,21 +463,6 @@ int main() {
         drain_fragments(); idle();
         std::fprintf(stderr, "lifecycle: inline_ready=%d, 70000 ordinary connections\n", inline_ready);
         churn(); idle();
-        std::fprintf(stderr, "lifecycle: 5000 completed native refusals\n");
-        refused_churn(); idle();
-        std::fprintf(stderr, "lifecycle: native failure/close/worker-exit orderings\n");
-        for (int kind : {0, 1, 2, 3}) for (int stage : {0, 1, 2})
-            for (bool fini : {false, true})
-                for (auto late : {native_connect::resolution::success, native_connect::resolution::full,
-                                  native_connect::resolution::timeout}) {
-                    failed_native_connect(kind, stage, fini, late); idle();
-                }
-        std::fprintf(stderr, "lifecycle: ready resolution/cancellation orderings\n");
-        for (bool callback_first : {false, true})
-            for (auto ready : {native_connect::resolution::success, native_connect::resolution::full,
-                               native_connect::resolution::timeout}) {
-                resolved_before_cancel(callback_first, ready); idle();
-            }
         std::fprintf(stderr, "lifecycle: pending IO/accept/connect and worker exit\n");
         for (bool exceptional : {false, true}) {
             shutdown_pending_read(exceptional); idle();

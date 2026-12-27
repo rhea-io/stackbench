@@ -246,7 +246,6 @@ struct server_socket {
 struct dial_control {
     promise<connected_socket> connect;
     bool borrowed = false, destroyed = false;
-    std::function<void()> destroy_native;
 };
 inline std::shared_ptr<dial_control> last_dial;
 inline int dial_shutdowns = 0;
@@ -256,7 +255,6 @@ struct dial_impl {
     dial_impl() { last_dial = c; ++live_dials; }
     ~dial_impl() {
         assert(!c->borrowed);
-        if (c->destroy_native) c->destroy_native();
         c->destroyed = true;
         --live_dials;
     }

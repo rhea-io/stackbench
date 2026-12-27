@@ -1,6 +1,6 @@
 /*
- * One NVMe/TCP PDU through the seastar adapter onto Seastar's native TCP on
- * stacks/seastar's in-process port (fake_port.c: no NIC, no hugepages, no TSO),
+ * One NVMe/TCP PDU through the seastar adapter onto Seastar's native TCP on an
+ * in-process port (seastar_fake_port.c: no NIC, no hugepages, no TSO),
  * as SPDK's target writes them: a 24-byte header and 128 KiB of data in one
  * writev, read back by the peer connection on the same shard, 8 times. One
  * writev must hand Seastar each whole PDU, and the wire must carry the first
@@ -23,7 +23,7 @@
 #include <string>
 #include <vector>
 
-#include "fake_port.h"
+#include "seastar_fake_port.h"
 
 // Seastar calls EAL with its own arguments; add those of a run without NIC and
 // hugepages, then allocate the fake port, which becomes port 0.
@@ -39,7 +39,7 @@ extern "C" int rte_eal_init(int argc, char** argv) {
         args.push_back(a.data());
     }
     int ret = real(int(args.size()), args.data());
-    if (ret >= 0 && fake_port_create("net_fake_mtu") != 0) {
+    if (ret >= 0 && fake_port_create() != 0) {
         std::fprintf(stderr, "the fake port is not port 0\n");
         return -1;
     }
@@ -188,6 +188,10 @@ int one_pdu(unsigned mss) {
     std::printf("MSS %u: %u PDUs of %zu bytes, first writevs %zd..%zd; wire: %zu segments: %s\n",
                 mss, pdus, pdu_size, *std::min_element(firsts.begin(), firsts.end()),
                 *std::max_element(firsts.begin(), firsts.end()), segments.size(), wire.c_str());
+    if (rec.dropped) {
+        std::fprintf(stderr, "FAIL: MSS %u: the port dropped %llu frames\n", mss, (unsigned long long)rec.dropped);
+        status = 1;
+    }
     if (offset != pdus * pdu_size) {
         std::fprintf(stderr, "FAIL: MSS %u: the wire carried %zu payload bytes, want %zu\n", mss, offset, pdus * pdu_size);
         status = 1;

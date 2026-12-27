@@ -306,9 +306,9 @@ let
     in
     joined;
 
-  # One NVMe/TCP PDU through the seastar adapter onto stacks/seastar's
-  # in-process port (no NIC, no hugepages). Run its
-  # bin/run-seastar-pdu-wire-tests on a host: EAL needs /sys.
+  # One NVMe/TCP PDU through the seastar adapter onto an in-process port (no
+  # NIC, no hugepages). Run its bin/run-seastar-pdu-wire-tests on a host: EAL
+  # needs /sys.
   seastarPduWire = { mux, stdenv, build_type }:
     stdenv.mkDerivation {
       pname = "socket-mux-seastar-pdu-wire";
@@ -320,10 +320,7 @@ let
       hardeningDisable = [ "all" ];
       cmakeDir = "../tests";
       cmakeBuildType = build_type;
-      cmakeFlags = [
-        "-DFAKE_PORT_DIR=${mux.backendLibs.fakePort}"
-        "-DDPDK_SOURCE=${mux.backendLibs.dpdk.src}"
-      ];
+      cmakeFlags = [ "-DDPDK_SOURCE=${mux.backendLibs.dpdk.src}" ];
       postInstall = ''
         install -m 755 ../tests/seastar-pdu-wire.sh $out/bin/run-seastar-pdu-wire-tests
       '';

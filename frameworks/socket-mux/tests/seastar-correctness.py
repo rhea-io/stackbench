@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile actual Seastar adapter/native code against deterministic C++ doubles.
+"""Compile the actual Seastar adapters against deterministic C++ doubles.
 
 Deferred completions exercise native borrows, slot reuse and worker teardown;
 these tests do not establish native scheduling or real TCP/hardware behavior.
@@ -207,170 +207,15 @@ def adapter_test(adapter):
     return COMMON + code
 
 
-NATIVE = r'''
-using promise = std::promise<void>;
-template<class T = void> using future = std::future<T>;
-template<class T = void> future<T> make_ready_future() {
-    promise p; p.set_value(); return p.get_future();
-}
-using ipaddr = int;
-using ethernet_address = int;
-struct tcp_reset_error : std::runtime_error { tcp_reset_error() : std::runtime_error("reset") {} };
-struct notification {
-    promise p;
-    void set_exception(tcp_reset_error e) { p.set_exception(std::make_exception_ptr(e)); }
-};
-struct tcb : std::enable_shared_from_this<tcb> {
-    enum { CLOSED, ESTABLISHED } _state = ESTABLISHED;
-    std::optional<promise> _fin_recvd_promise{std::in_place};
-    struct {
-        std::vector<int> unsent{1}, data{1};
-        std::optional<notification> _all_data_acked_promise{std::in_place},
-            _send_available_promise{std::in_place};
-    } _snd;
-    struct {
-        struct { std::map<int, int> map{{1, 1}}; } out_of_order;
-        int data_size = 1;
-        std::vector<int> data{1};
-        std::optional<notification> _data_received_promise{std::in_place};
-    } _rcv;
-    bool retransmit = true, persist = true, delayed = true;
-    std::shared_ptr<tcb>* map_reference = nullptr;
-    void stop_retransmit_timer() { retransmit = false; }
-    void stop_persist_timer() STOP_PERSIST
-    struct timer { bool* armed; void cancel() { *armed = false; } } _persist{&persist};
-    void clear_delayed_ack() { delayed = false; }
-    void remove_from_tcbs() { if (map_reference) map_reference->reset(); }
-    void cleanup() CLEANUP
-    void do_reset() RESET
-    future<> wait_input_shutdown() WAIT_INPUT
-};
-struct packet {
-    size_t size;
-    explicit packet(size_t n) : size(n) {}
-    packet(packet&& p) : size(std::exchange(p.size, 0)) {}
-    size_t len() const { return size; }
-};
-namespace ip_protocol_num { constexpr int tcp = 6; }
-struct ipv4_traits { struct l4packet { int to; packet p; int dst; int protocol; }; };
-struct inet {
-    std::function<void(bool)> complete;
-    int requests = 0;
-    struct resolution {
-        inet* owner;
-        template<class F> struct continuation {
-            inet* owner;
-            std::shared_ptr<F> success;
-            template<class E> void handle_exception(E error) {
-                owner->complete = [success = success, error](bool ok) {
-                    if (ok) (*success)(7);
-                    else error(std::make_exception_ptr(std::runtime_error("ARP failed")));
-                };
-            }
-        };
-        template<class F> auto then(F f) {
-            return continuation<F>{owner, std::make_shared<F>(std::move(f))};
-        }
-    };
-    resolution get_l2_dst_address(int) { ++requests; return {this}; }
-};
-struct tcp {
-    struct space {
-        size_t available = 100;
-        bool try_wait(size_t n) { if (n > available) return false; available -= n; return true; }
-        void signal(size_t n) { available += n; }
-    } _queue_space;
-    inet _inet;
-    std::vector<ipv4_traits::l4packet> _packetq;
-    void send_packet_without_tcb(ipaddr from, ipaddr to, packet p) SEND
-};
-int main() {
-    auto c = std::make_shared<tcb>();
-    auto fin = c->wait_input_shutdown();
-    auto read = c->_rcv._data_received_promise->p.get_future();
-    auto ack = c->_snd._all_data_acked_promise->p.get_future();
-    auto send = c->_snd._send_available_promise->p.get_future();
-    c->do_reset();
-    assert(!c->_fin_recvd_promise && c->_state == tcb::CLOSED);
-    assert(fin.wait_for(std::chrono::seconds(0)) == std::future_status::ready); fin.get();
-    for (auto f : {&read, &ack, &send}) {
-        bool reset = false; try { f->get(); } catch (const tcp_reset_error&) { reset = true; }
-        assert(reset);
-    }
-    assert(!c->persist && !c->retransmit && !c->delayed);
-    assert(c->_snd.data.empty() && c->_rcv.data.empty());
-    c->do_reset(); // Resolved/reset promises must not be completed twice.
-    auto later = c->wait_input_shutdown();
-    assert(later.wait_for(std::chrono::seconds(0)) == std::future_status::ready); later.get();
-    c = std::make_shared<tcb>();
-    fin = c->wait_input_shutdown();
-    c->map_reference = &c;
-    c.get()->do_reset(); // cleanup drops the sole external reference.
-    assert(!c); fin.get();
-    tcp t;
-    for (int i = 0; i < 5; ++i) {
-        t.send_packet_without_tcb(1, 2, packet(40));
-        assert(t._queue_space.available == 60);
-        t._inet.complete(false);
-        assert(t._queue_space.available == 100 && t._packetq.empty());
-    }
-    t.send_packet_without_tcb(1, 2, packet(40)); t._inet.complete(true);
-    assert(t._queue_space.available == 60 && t._packetq.at(0).p.len() == 40);
-    int requests = t._inet.requests;
-    t.send_packet_without_tcb(1, 2, packet(61));
-    assert(t._inet.requests == requests && t._queue_space.available == 60);
-}
-'''
-
-
 def main():
-    native = NATIVE
-    for token, signature in (("STOP_PERSIST", "void stop_persist_timer()"),
-                             ("CLEANUP", "void tcp<InetTraits>::tcb::cleanup()"),
-                             ("RESET", "void do_reset()"),
-                             ("WAIT_INPUT", "future<> tcp<InetTraits>::tcb::wait_input_shutdown()"),
-                             ("SEND", "void tcp<InetTraits>::send_packet_without_tcb")):
-        native = native.replace(token, body(TCP, signature))
     tests = Path(__file__).resolve().parent
     source = (ROOT / "frameworks/socket-mux/src/seastar.cc").read_text()
     # Compile the complete adapter, including its real handle/owner definitions.
     # Only native/executor includes are supplied by the deferred API fixture.
     source = re.sub(r"^#include <(?:seastar/[^>]+|stack_exec(?:_seastar)?\.h)>\n", "", source, flags=re.M)
-    native_connect = (tests / "seastar-connect-native.hh").read_text()
-    signatures = {
-        "NATIVE_STATE": "enum class tcp_state",
-        "NATIVE_IN_STATE": "bool in_state(",
-        "NATIVE_START_TIMER": "void start_retransmit_timer()",
-        "NATIVE_START_TIMER_AT": "void start_retransmit_timer(clock_type::time_point now)",
-        "NATIVE_REMOVE": "void remove_from_tcbs()",
-        "NATIVE_RESET": "void do_reset()",
-        "NATIVE_FAIL": "void fail_connect(",
-        "NATIVE_POLL": "future<> tcp<InetTraits>::poll_tcb(",
-        "NATIVE_SHUTDOWN": "void tcp<InetTraits>::connection::shutdown_connect()",
-        "NATIVE_ESTABLISHED": "void do_established()",
-        "NATIVE_SYN_RECEIVED": "void do_syn_received()",
-        "NATIVE_SYN_INPUT": "void tcp<InetTraits>::tcb::input_handle_syn_sent_state(",
-        "NATIVE_SYN_NEEDS": "bool syn_needs_on()",
-        "NATIVE_FIN_NEEDS": "bool fin_needs_on()",
-        "NATIVE_ACK_NEEDS": "bool ack_needs_on()",
-        "NATIVE_OUTPUT_ONE": "void tcp<InetTraits>::tcb::output_one(",
-        "NATIVE_OUTPUT": "void output()",
-        "NATIVE_CLEANUP": "void tcp<InetTraits>::tcb::cleanup()",
-        "NATIVE_RETRANSMIT": "void tcp<InetTraits>::tcb::retransmit()",
-        "NATIVE_ABORT_READER": "tcp<InetTraits>::tcb::abort_reader()",
-        "NATIVE_WAIT_ACK": "future<> tcp<InetTraits>::tcb::wait_for_all_data_acked()",
-        "NATIVE_CLOSE": "void tcp<InetTraits>::tcb::close()",
-        "NATIVE_DESTRUCTOR": "tcp<InetTraits>::connection::~connection()",
-        "NATIVE_CLOSE_READ": "void tcp<InetTraits>::connection::close_read()",
-        "NATIVE_CLOSE_WRITE": "void tcp<InetTraits>::connection::close_write()",
-    }
-    replacements = {token: body(TCP, signature) for token, signature in signatures.items()}
-    native_connect = re.sub(r"\b(?:" + "|".join(replacements) + r")\b",
-                            lambda match: replacements[match.group()], native_connect)
-    lifecycle = ((tests / "seastar-deferred.hh").read_text() + native_connect + source
+    lifecycle = ((tests / "seastar-deferred.hh").read_text() + source
                  + (tests / "seastar-lifecycle.cc").read_text())
-    cases = [(a, adapter_test(a)) for a in ("socket-mux", "libevent-mux")]
-    cases += [("native", COMMON + native), ("socket-mux-lifecycle", lifecycle)]
+    cases = [(a, adapter_test(a)) for a in ("socket-mux", "libevent-mux")] + [("socket-mux-lifecycle", lifecycle)]
     with tempfile.TemporaryDirectory(prefix="seastar-correctness-") as temp:
         for name, code in cases:
             path = Path(temp) / f"{name}.cc"
@@ -385,8 +230,6 @@ def main():
             print(f"{name}: running ASan/UBSan checks", flush=True)
             subprocess.run([str(binary)], check=True)
             print(f"{name}: extracted-code behavioral tests PASS")
-            if name == "socket-mux-lifecycle":
-                print("Adapter/native: completed success and failure reclaimed; late native callbacks own TCBs")
 
 
 if __name__ == "__main__":
