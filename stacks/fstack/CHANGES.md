@@ -143,8 +143,8 @@ We ran the same tests on both versions on one machine. They called F-Stack direc
 
 ### I1 · Build a library with shared DPDK
 - **Reason:** our applications use a shared build of DPDK 26.03. It lacks a private timer reset that F-Stack's bundled copy provides.
-- **Change:** package the library, headers and licence notices, include the network bonding driver and use DPDK's public timer setup for a fresh primary process. Use `-O3` instead of `-O2` outside Debug and `MK_SSP=no` to disable stack protection. Keep two compiler warnings nonfatal only in the affected files and run the tests in both modes.
-- **Commit:** [b110e0a](https://github.com/rhea-io/stackbench/commit/b110e0ad0)
+- **Change:** package the library, headers and licence notices, include the network bonding driver and use DPDK's public timer setup for a fresh primary process. Use `-O3` instead of `-O2` outside Debug and `MK_SSP=no` to disable stack protection. Keep three false compiler warnings nonfatal, each only in its own file, and run the tests in both modes.
+- **Commit:** [b110e0a](https://github.com/rhea-io/stackbench/commit/b110e0ad0), [23cabf4](https://github.com/rhea-io/stackbench/commit/23cabf4dd)
 
 ### I2 · Give the network card the same queue capacity as the other stacks
 - **Reason:** F-Stack normally requests space for 512 packets each way and lets the driver change that number. The other stacks have room for 1,024.
