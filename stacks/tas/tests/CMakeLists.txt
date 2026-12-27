@@ -39,3 +39,14 @@ target_include_directories(slow_useful_test PRIVATE
 target_compile_definitions(slow_useful_test PRIVATE STACKBENCH_USEFUL_CPU)
 target_compile_options(slow_useful_test PRIVATE -UNDEBUG ${DPDK_STATIC_CFLAGS})
 add_test(NAME slow_useful COMMAND slow_useful_test)
+
+# Fast-path flow control credit clamp when peer window shrinks below tx_sent.
+add_executable(tas_fast_fc_avail_test
+    tas_unit/fast_fc_avail.c
+)
+target_include_directories(tas_fast_fc_avail_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tas/include
+)
+target_compile_options(tas_fast_fc_avail_test PRIVATE -UNDEBUG)
+add_test(NAME tas_fast_fc_avail COMMAND tas_fast_fc_avail_test)
