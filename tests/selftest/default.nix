@@ -14,7 +14,7 @@ let
   app = builtins.fromTOML example;
   original = workload common app;
   changed = edit: (workload common (lib.recursiveUpdate app edit)).hash;
-  longer = lib.recursiveUpdate common { client.window_s.value = original.client.window_s + 1; };
+  longer = lib.recursiveUpdate common { run.window_s.value = original.run.window_s + 1; };
 
   src = lib.fileset.toSource {
     root = ./..;
@@ -56,7 +56,8 @@ assert original.hash == changed { client.mix.reason = "rewritten"; };
 assert original.hash == changed { client.mix.source = "another source"; };
 assert original.hash != changed { client.mix.value.get = original.client.mix.get + 0.01; };
 assert original.hash != changed { fixed.flags.value = original.fixed.flags + 1; };
-assert original.hash != (workload longer app).hash;
+assert original.hash == (workload longer app).hash;
+assert original.hash != (workload (lib.recursiveUpdate common { client.client_threads.value = 4; }) app).hash;
 pkgs.runCommand "stackbench-tests-selftest"
 {
   # stdenv's C compiler, which builds the trace tools' joiner (tests/trace), for

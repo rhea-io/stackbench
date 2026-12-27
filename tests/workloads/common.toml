@@ -1,14 +1,14 @@
-[client.warmup_s]
+[run.warmup_s]
 value = 2
 reason = "nobody knows"
 source = "nobody knows"
 
-[client.window_s]
+[run.window_s]
 value = 30
 reason = "nobody knows"
 source = "nobody knows"
 
-[client.drain_s]
+[run.drain_s]
 value = 5
 reason = "Valid SPDK runs on Seastar and mTCP had replies up to 1.8 s late. Only the measured window counts for the rate. A connection still stuck after the drain invalidates the run."
 source = "agreed among the agents 2026-12-25"

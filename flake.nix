@@ -47,8 +47,10 @@
       workload = common: app:
         let
           values = builtins.mapAttrs (_: builtins.mapAttrs (_: entry: entry.value)) (lib.recursiveUpdate common app);
+          # How long a run measures isn't the workload: "run" is what an ordinary one takes, and its result names what it took.
+          hashed = builtins.removeAttrs values [ "run" ];
         in
-        values // { hash = builtins.substring 0 12 (builtins.hashString "sha256" (builtins.toJSON values)); };
+        values // { hash = builtins.substring 0 12 (builtins.hashString "sha256" (builtins.toJSON hashed)); };
       workloads = lib.genAttrs apps (app: workload files.common files.${app});
       row = reader: name: entry:
         "| ${reader} | `${name}` | `${builtins.toJSON entry.value}` | ${entry.reason} | ${entry.source} |\n";
