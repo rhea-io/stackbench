@@ -17,7 +17,7 @@ let
         "rdma: stacks/rdma/Cargo.toml pins xylem-rdma at ${pinned}, the flake input at ${xylem-rdma.rev}";
       assert lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
         "rdma: unsupported build_type";
-      assert lib.assertMsg (compiler == "gcc") "rdma: only gcc is supported";
+      assert lib.assertMsg (builtins.elem compiler [ "gcc" "clang" ]) "rdma: compiler must be gcc or clang";
       assert lib.assertMsg (!profiling) "rdma: profiling is not supported";
       assert lib.assertMsg (sanitizer == "") "rdma: sanitizers are not supported";
       let
