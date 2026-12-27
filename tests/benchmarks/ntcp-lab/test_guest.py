@@ -1285,7 +1285,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_a_tcpdump_that_never_captures_is_recorded(self):
         """Recorded for every TSO run; it fails the segment runs."""
-        record, out = self.run_case("ntcp", tcpdump="silent", seconds=dict(command=1))
+        record, out = self.run_case("ntcp", tcpdump="silent", seconds=dict(capture=1))
         self.assertFalse(record["passed"])
         self.assertEqual([p.split(":")[0] for p in record["problems"]], SEGMENT_NAMES)
         self.assertTrue(all("tcpdump did not capture in 1 s" in p for p in record["problems"]), record["problems"])

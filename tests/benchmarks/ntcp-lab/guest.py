@@ -183,10 +183,10 @@ class NtcpLab(GuestPlugin):
             record["errors"].append(f"tcpdump did not start: {error}")
             return record
         record.update(log=str(log), proc=proc, end=time.monotonic() + seconds["run"] + seconds["kill"])
-        end = time.monotonic() + seconds["command"]
+        end = time.monotonic() + seconds["capture"]
         while capture.LISTENING not in verdicts.read(log):
             if proc.poll() is not None or time.monotonic() > end:
-                record["errors"].append(f"tcpdump did not capture in {seconds['command']} s"
+                record["errors"].append(f"tcpdump did not capture in {seconds['capture']} s"
                                         f" (exit status {proc.poll()}): {verdicts.read(log)[-1000:]}")
                 self.stop_capture(ctx, run["name"])
                 break

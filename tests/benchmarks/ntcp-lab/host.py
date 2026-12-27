@@ -101,7 +101,7 @@ class NtcpLabPlugin(HostPlugin):
     def guest_config(self, case, built):
         return dict(duration=DURATION, connections=CONNECTIONS,
                     seconds=dict(run=RUN_SECONDS, kill=KILL_SECONDS, command=COMMAND_SECONDS, peer=PEER_SECONDS,
-                                 snapshot=SNAPSHOT_SECONDS, matrix=matrix_seconds()),
+                                 capture=COMMAND_SECONDS, snapshot=SNAPSHOT_SECONDS, matrix=matrix_seconds()),
                     build=self.verified.get(built.get("variant")) if built else None)
 
 
