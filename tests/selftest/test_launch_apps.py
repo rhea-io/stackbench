@@ -80,6 +80,22 @@ class AppHost(Host):
 NO_BACKGROUND = "hashpower=20,no_hashexpand,no_lru_crawler,no_lru_maintainer,no_slab_reassign"
 
 
+class BufferTest(AppHost):
+    def test_only_the_sizes_the_adapter_uses_are_reported(self):
+        for self.cell in (CELL, MemcachedTest.cell, H2OTest.cell, KnotTest.cell):
+            for stack in STACKS:
+                with self.subTest(app=self.cell["app"], stack=stack):
+                    options = dict(modules=str(self.tmp / "modules")) if stack == "caladan" else {}
+                    output = self.output(stack, cpus=[1, 2, 3], stack=options)
+                    app = output["settings"]["app"]
+                    if stack in ("linux", "ntcp"):
+                        self.assertEqual(app["buffers"], dict(value=65536, source="passed"))
+                    elif stack == "gvisor" and self.cell["app"] != "memcached":
+                        self.assertEqual(app["buffers"], dict(value=dict(send=65536), source="passed"))
+                    else:
+                        self.assertNotIn("buffers", app)
+
+
 class MemcachedTest(AppHost):
     cell = dict(app="memcached", stack="linux", variant=support.store("memcached"), paths={},
                 workload=dict(port=11211, connections=256, memory_mb=1024, hashpower=20))
@@ -87,7 +103,7 @@ class MemcachedTest(AppHost):
     def test_on_linux(self):
         for euid, root in ROOT:
             with self.subTest(euid=euid), mock.patch.object(os, "geteuid", return_value=euid):
-                self.assertEqual(self.launch(port=11211), dict(nic="kernel", processes=[
+                self.assertEqual(self.launch(port=11211), dict(nic="kernel", files=self.TCP_LIMITS, processes=[
                     dict(name="memcached", argv=[f"{self.cell['variant']}/bin/memcached", "-U", "0", "-l", "10.10.1.2",
                                                  "-p", "11211", "-t", "1", "-m", "1024", "-c", "1280", "-o", NO_BACKGROUND,
                                                  *(["-u", "root"] if root else [])],
@@ -128,7 +144,7 @@ class H2OTest(AppHost):
         for euid, root in ROOT:
             # twice into one directory: the same files
             with self.subTest(euid=euid), mock.patch.object(os, "geteuid", return_value=euid):
-                self.assertEqual(self.launch(port=8080), dict(nic="kernel", processes=[
+                self.assertEqual(self.launch(port=8080), dict(nic="kernel", files=self.TCP_LIMITS, processes=[
                     dict(name="h2o", argv=[f"{self.cell['variant']}/bin/h2o", "-c", str(self.dir / "h2o.conf")], env={},
                          cpus=[1], ready=dict(evalsync=True), stop="SIGTERM")]))
                 self.assertEqual((self.dir / "h2o.conf").read_text().splitlines(), self.conf("[1]", root))
@@ -183,7 +199,7 @@ class KnotTest(AppHost):
                 "--port", str(port), "--workers", str(threads), "--idle-ms", "600000", "--max-clients", str(clients)]
 
     def test_on_linux(self):
-        self.assertEqual(self.launch(port=53), dict(nic="kernel", processes=[
+        self.assertEqual(self.launch(port=53), dict(nic="kernel", files=self.TCP_LIMITS, processes=[
             dict(name="knot-bench", argv=self.argv(53), env={}, cpus=[1], ready=dict(evalsync=True), stop="SIGTERM")]))
         # the zone is the store's, not a copy of it
         self.assertEqual({path.name: path.read_text() for path in self.dir.iterdir()}, {"knot.conf": (

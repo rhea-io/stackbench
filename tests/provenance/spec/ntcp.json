@@ -657,7 +657,7 @@
   {
    "setting": "SO_RCVBUF/SO_SNDBUF semantics",
    "category": "arguable",
-   "category_note": "what setsockopt does; the app sets none on masstree",
+   "category_note": "Launcher rmem_max=65536 and wmem_max=32768 clamp explicit requests only. The small applications set none; ntcp keeps its autotuning maxima.",
    "our": {
     "runtime": "rmem_max/wmem_max read from /proc/sys/net/core at init, or named by the shim's configuration for a launched server that names its buffers (native.Server.buffers)"
    },

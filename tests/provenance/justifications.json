@@ -1,5 +1,10 @@
 {
  "gvisor": {
+  "TCP send buffer default and maximum (small socket-mux applications)": {
+   "modes": ["native", "render"],
+   "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27)",
+   "cites": [{"file": "frameworks/socket-mux/src/gvisor.c", "regex": "gvisor_set_send_buffer"}]
+  },
   "Host NIC TSO/GSO (segmentation before AF_PACKET)": {
    "modes": [
     "native",
@@ -1411,6 +1416,16 @@
   }
  },
  "linux": {
+  "net.ipv4.tcp_rmem": {
+   "modes": ["native", "render"],
+   "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27)",
+   "cites": [{"file": "launch/stack_linux.py", "regex": "KERNEL_BUFFERS\\['tcp_rmem'\\]\\}\": f\"4096 \\{2 \\* size\\} \\{2 \\* size\\}\""}]
+  },
+  "net.ipv4.tcp_wmem": {
+   "modes": ["native", "render"],
+   "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27)",
+   "cites": [{"file": "launch/stack_linux.py", "regex": "KERNEL_BUFFERS\\['tcp_wmem'\\]\\}\": f\"4096 \\{size\\} \\{size\\}\""}]
+  },
   "server RX hardware timestamps": {
    "modes": [
     "native",

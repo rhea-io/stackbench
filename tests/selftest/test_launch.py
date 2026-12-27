@@ -31,6 +31,8 @@ RDMA = [["mlx5_ib"], ["ib_uverbs"], ["rdma_ucm"]]
 class Host(unittest.TestCase):
     """A runner's input on an xl170 node, and the launcher run on it."""
     cell = CELL
+    TCP_LIMITS = {"/proc/sys/net/ipv4/tcp_wmem": "4096 65536 65536",
+                  "/proc/sys/net/ipv4/tcp_rmem": "4096 131072 131072"}
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -85,10 +87,10 @@ class Host(unittest.TestCase):
 
 class LaunchTest(Host):
     def test_masstree_on_linux(self):
-        self.assertEqual(self.launch(), dict(nic="kernel", processes=[
+        self.assertEqual(self.launch(), dict(nic="kernel", files=self.TCP_LIMITS, processes=[
             dict(name="mtd", argv=[f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117", "--pin", "--cores=1"],
                  env={}, cpus=[1], ready=dict(evalsync=True), stop="SIGINT")]))
-        # nothing to configure, and nothing written beside the cell's directory either
+        # The runner applies the sysctls; the launcher writes no files.
         self.assertEqual({p.name for p in self.tmp.iterdir()}, {"cell", "root"})
         self.assertEqual(list(self.dir.iterdir()), [])
 
@@ -103,6 +105,7 @@ class LaunchTest(Host):
         self.assertEqual(json.loads(Path(config).read_text()), dict(
             io="dpdk", pci=PCI, address="10.10.1.2", owners=1, prefix_len=24, gateway="10.10.1.3", mtu=1500, cpus=[1],
             housekeeping_cpus=[2], max_connections=1024, status=str(self.dir / "ntcp-status.json"),
+            rmem_max=65536, wmem_max=32768,
             devargs="dv_flow_en=1", eal_args=[]))
 
     def test_ntcp_follows_its_input(self):
@@ -196,7 +199,8 @@ class LaunchTest(Host):
     def test_settings(self):
         found = self.output(cpus=[1, 2], app=dict(threads=2), port=7000, connections=32)
         self.assertEqual(found["settings"], dict(stack={}, app=dict(
-            threads=dict(value=2, source="passed"), logging=dict(value=False, source="passed"),
+            threads=dict(value=2, source="passed"), buffers=dict(value=65536, source="passed"),
+            logging=dict(value=False, source="passed"),
             port=dict(value=7000, source="passed"), connections=dict(value=32, source="passed"))))
 
     def test_workload_keywords(self):

@@ -346,6 +346,17 @@
    "category_note": "For a positive memory limit, runsc clamps memory/128 between 4 and 32 MiB. The bridge does not apply this cap."
   },
   {
+   "setting": "TCP send buffer default and maximum (small socket-mux applications)",
+   "category": "S",
+   "category_note": "Masstree, h2o and Knot use socket-mux. Memcached's libevent-mux ignores GVISOR_SEND_BUFFER.",
+   "our": {"file": "launch/app_masstree.py", "regex": "^    buffers = (.+)$", "map": {"64 << 10": "64 << 10, 64 << 10"}},
+   "stock": {
+    "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/pkg/tcpip/transport/tcp/protocol.go",
+    "regex": "^\\s*DefaultSendBufferSize = (.+?) //[\\s\\S]*?^\\s*MaxBufferSize = (.+?) //"
+   },
+   "observation": "no runtime observation"
+  },
+  {
    "setting": "TCP send buffer (SPDK's launcher)",
    "category": "S",
    "our": {
