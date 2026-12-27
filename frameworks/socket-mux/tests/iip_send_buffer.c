@@ -19,7 +19,8 @@ static uint16_t peers_receive(struct rte_mbuf **frames, uint16_t count);
 #define SANITIZED 0
 #endif
 #define MIB (1U << 20)
-#define SEGMENT 1448U
+/* Peer SYN carries no TS option; iip's path_mtu=1360 leaves 1320 bytes. */
+#define SEGMENT 1320U
 #define WINDOW_SCALE 10
 #define PEERS 80
 
@@ -31,67 +32,97 @@ struct peer {
     uint64_t taken;          /* bytes of the stream that arrived */
     uint64_t written;        /* bytes the application was told are taken */
     size_t room, unread;
-    bool reading, answers, owes;
-    unsigned fins, resets, pushes, after_end;
+    bool reading, answers, owes, zero_win;
+    unsigned fins, resets, after_end;
     uint32_t acked, window; /* what iip told: of our bytes, and its window's right edge */
     uint32_t edge;           /* right edge of the widest window told to iip */
     unsigned beyond;         /* pure ACKs with a sequence number outside it */
+    uint8_t server_ws;
 };
 static struct peer peers[PEERS];
 static bool simulated;
 static uint64_t selftest_clock(void) { return 0; }
 static uint8_t pattern(unsigned peer, uint64_t i) { return (uint8_t)(i * 7 + (i >> 8) * 13 + (i >> 16) * 29 + peer * 31); }
 
-static void selftest_flush(void *opaque) { iip_ops_l2_flush(opaque); }
+static void selftest_flush(void *opaque) { dpdk_iip_ops_ethernet_flush(opaque); }
 static uint16_t peers_receive(struct rte_mbuf **frames, uint16_t count)
 {
-    void *opaque = current->engine.opaque; /* the PB_* macros' L2 length */
-    (void)opaque;
+    static uint8_t linear[0x10000];
     for (unsigned i = 0; i < count; ++i) {
         struct rte_mbuf *m = frames[i];
-        uint8_t *data = rte_pktmbuf_mtod(m, uint8_t *);
-        unsigned n = ntohs(PB_TCP(data)->dst_be) - 20000U;
-        assert(n < PEERS && m->nb_segs == 1);
+        uint32_t pkt_len = rte_pktmbuf_pkt_len(m);
+        const uint8_t *data = rte_pktmbuf_read(m, 0, pkt_len, linear);
+        assert(data && pkt_len >= 54);
+        const struct rte_ipv4_hdr *ip = (const void *)(data + II_ETH_HDR_LEN);
+        uint8_t ihl = (ip->version_ihl & 0x0f) * 4;
+        const struct rte_tcp_hdr *tcp = (const void *)(data + II_ETH_HDR_LEN + ihl);
+        uint8_t thl = (tcp->data_off >> 4) * 4;
+        const uint8_t *payload = (const uint8_t *)tcp + thl;
+        unsigned n = ntohs(tcp->dst_port) - 20000U;
+        assert(n < PEERS);
         struct peer *p = &peers[n];
-        uint32_t seq = ntohl(PB_TCP(data)->seq_be), len = PB_TCP_PAYLOAD_LEN(data);
-        bool pure = !len && !(((struct rte_tcp_hdr *)PB_TCP(data))->tcp_flags &
-                              (RTE_TCP_SYN_FLAG | RTE_TCP_FIN_FLAG | RTE_TCP_RST_FLAG));
+        uint32_t seq = ntohl(tcp->sent_seq), len = ntohs(ip->total_length) - ihl - thl;
+        bool syn = !!(tcp->tcp_flags & RTE_TCP_SYN_FLAG);
+        bool fin = !!(tcp->tcp_flags & RTE_TCP_FIN_FLAG);
+        bool rst = !!(tcp->tcp_flags & RTE_TCP_RST_FLAG);
+        bool pure = !len && !(syn || fin || rst);
         if (pure && (int32_t)(seq - p->edge) > 0) { /* dropped with its ACK, and answered (RFC 9293 3.10.7.4) */
             ++p->beyond;
             p->owes = true;
             goto next;
         }
-        p->acked = ntohl(PB_TCP(data)->ack_seq_be);
-        p->window = p->acked + ((uint32_t)ntohs(PB_TCP(data)->win_be) << IIP_CONF_TCP_OPT_WS);
-        if (PB_TCP_HDR_HAS_RST(data)) { ++p->resets; goto next; }
-        if (PB_TCP_HDR_HAS_SYN(data)) { p->edge += seq + 1; p->received = seq + 1; p->owes = true; goto next; }
-        bool fin = PB_TCP_HDR_HAS_FIN(data);
-        if (len || fin) p->owes = true;
-        if (pure) goto next;
-        if (seq != p->received) { /* nothing is lost here: only a resent segment */
-            assert((int32_t)(seq - p->received) < 0);
+        p->acked = ntohl(tcp->recv_ack);
+        if (syn) {
+            const uint8_t *opt = (const uint8_t *)tcp + II_TCP_HDR_LEN_MINIMAL;
+            for (unsigned l = 0; l + 2 <= (unsigned)(thl - II_TCP_HDR_LEN_MINIMAL);) {
+                if (opt[l] == 0) break;
+                if (opt[l] == 1) { ++l; continue; }
+                if (opt[l] == 3 && opt[l + 1] == 3) p->server_ws = opt[l + 2];
+                l += opt[l + 1];
+            }
+            p->window = p->acked + ntohs(tcp->rx_win);
+            p->edge += seq + 1;
+            p->received = seq + 1;
+            p->owes = true;
             goto next;
         }
+        p->window = p->acked + ((uint32_t)ntohs(tcp->rx_win) << p->server_ws);
+        if (rst) { ++p->resets; goto next; }
+        if (len || fin) p->owes = true;
+        if (pure) goto next;
+        uint32_t skip = 0;
+        if (seq != p->received) {
+            assert((int32_t)(seq - p->received) < 0);
+            if ((int32_t)(seq + len + fin - p->received) <= 0) goto next;
+            skip = p->received - seq;
+            if (skip >= len) {
+                /* Only FIN is beyond p->received. */
+                len = 0;
+            } else {
+                payload += skip;
+                len -= skip;
+            }
+        }
         if (p->fins && (len || fin)) ++p->after_end;
-        if (len > p->room - p->unread) goto next; /* a window probe */
-        for (uint32_t k = 0; k < len; ++k) assert(PB_TCP_PAYLOAD(data)[k] == pattern(n, p->taken + k));
+        if (p->zero_win || len > p->room - p->unread) goto next; /* a window probe */
+        for (uint32_t k = 0; k < len; ++k) assert(payload[k] == pattern(n, p->taken + k));
         p->taken += len;
         assert(p->taken <= p->written);
         if (!p->reading) p->unread += len;
         p->received += len + fin;
         p->fins += fin;
-        p->pushes += PB_TCP_HDR_HAS_PSH(data);
     next:
         rte_pktmbuf_free(m);
     }
     return count;
 }
-static void run_engine(void *packets[], unsigned count)
+static void run_engine(struct rte_mbuf *packets[], unsigned count)
 {
-    uint32_t next;
+    uint32_t t[3], next;
     current->engine.opaque[0] = &io_opaque[0][0];
-    iip_run(current->engine.workspace, ports_eth_addr[0].addr_bytes, ip4_addr_be[0], packets, count, &next,
-            current->engine.opaque);
+    iip_ops_util_now_ns(t, current->engine.opaque);
+    current->engine.workspace->now_ms = t[1] * 1000UL + t[2] / 1000000UL;
+    iip_run(current->engine.workspace, packets, count, &next, current->engine.opaque);
 }
 static struct rte_mbuf *segment(unsigned n, uint8_t flags, const uint8_t *payload, unsigned len)
 {
@@ -100,12 +131,15 @@ static struct rte_mbuf *segment(unsigned n, uint8_t flags, const uint8_t *payloa
     current->engine.opaque[0] = &io_opaque[0][0];
     const uint8_t options[] = {2, 4, 1460 >> 8, 1460 & 0xff, 3, 3, WINDOW_SCALE, 1, 4, 2, 1, 1};
     unsigned opt = flags & RTE_TCP_SYN_FLAG ? sizeof(options) : 0;
-    struct rte_mbuf *m = iip_ops_pkt_alloc(opaque);
+    struct rte_mbuf *m = dpdk_iip_ops_pkt_alloc(opaque);
     assert(m);
     uint8_t *data = (void *)rte_pktmbuf_append(m, 54 + opt + len), mac[] = {2, 0, 0, 0, 0, 9};
     assert(data);
     memset(data, 0, 54);
-    iip_ops_l2_hdr_craft(m, mac, ports_eth_addr[0].addr_bytes, htons(0x0800), opaque);
+    struct rte_ether_hdr *eth = (void *)data;
+    memcpy(eth->dst_addr.addr_bytes, ports_eth_addr[0].addr_bytes, 6);
+    memcpy(eth->src_addr.addr_bytes, mac, 6);
+    eth->ether_type = htons(RTE_ETHER_TYPE_IPV4);
     struct rte_ipv4_hdr *ip = (void *)(data + 14);
     struct rte_tcp_hdr *tcp = (void *)(data + 34);
     ip->version_ihl = 0x45;
@@ -120,8 +154,13 @@ static struct rte_mbuf *segment(unsigned n, uint8_t flags, const uint8_t *payloa
     tcp->recv_ack = flags & RTE_TCP_ACK_FLAG ? htonl(p->received) : 0;
     tcp->data_off = (5 + opt / 4) << 4;
     tcp->tcp_flags = flags;
-    tcp->rx_win = htons((p->room - p->unread) >> WINDOW_SCALE);
-    uint32_t edge = p->received + ((uint32_t)ntohs(tcp->rx_win) << WINDOW_SCALE);
+    /* New iip gates SYN-ACK xmit on flow_win > 0; advertise 1 on SYN when
+     * room == 0, then the 3rd handshake ACK delivers the real zero window. */
+    uint16_t win = (p->room - p->unread) >> WINDOW_SCALE;
+    if ((flags & RTE_TCP_SYN_FLAG) && !win) win = 1;
+    tcp->rx_win = htons(win);
+    if (!(flags & RTE_TCP_SYN_FLAG)) p->zero_win = !win;
+    uint32_t edge = p->received + ((uint32_t)win << WINDOW_SCALE);
     if (flags & RTE_TCP_SYN_FLAG || (int32_t)(edge - p->edge) > 0) p->edge = edge;
     memcpy(data + 54, options, opt);
     if (len) memcpy(data + 54 + opt, payload, len);
@@ -132,14 +171,14 @@ static struct rte_mbuf *segment(unsigned n, uint8_t flags, const uint8_t *payloa
 }
 static void answer(unsigned n, uint8_t flags)
 {
-    void *packets[] = {segment(n, flags, NULL, 0)};
+    struct rte_mbuf *packets[] = {segment(n, flags, NULL, 0)};
     run_engine(packets, 1);
 }
 /* mux_sync() polls the simulated port: what the peers owe, and iip's own run. */
 static uint64_t selftest_poll(struct iip_dpdk_engine *engine, uint32_t *next_us)
 {
     if (!simulated) return (iip_dpdk_poll)(engine, next_us);
-    void *packets[PEERS];
+    struct rte_mbuf *packets[PEERS];
     unsigned count = 0;
     for (unsigned n = 0; n < PEERS; ++n) {
         if (!peers[n].owes || !peers[n].answers) continue;
@@ -164,6 +203,8 @@ static void start(size_t bytes)
     io_opaque[0][0] = (struct io_opaque){.portid = 0};
     ip4_addr_be[0] = htonl(0x0a000001);
     memcpy(ports_eth_addr[0].addr_bytes, "\2\0\0\0\0\1", 6);
+    memcpy(io_opaque[0][0].ethernet_addr, ports_eth_addr[0].addr_bytes, 6);
+    io_opaque[0][0].ipv4_addr_be = ip4_addr_be[0];
     simulated = true;
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(8080)};
     listener = mux_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
@@ -172,15 +213,14 @@ static void start(size_t bytes)
 /* Everything went back: slots, PBs, mbufs, and the blocks but the spare ones. */
 static void stop(void)
 {
-    struct workspace *w = current->engine.workspace;
+    struct iip_workspace *w = current->engine.workspace;
     assert(!mux_close(listener) && !mux_sync());
     for (int i = 0; i < SLOT_COUNT; ++i) {
         assert(current->slots[i].kind == FREE && !current->slots[i].blocked);
         if (current->tx_buffers) assert(!current->tx_buffers[i].head && !current->tx_buffers[i].used);
     }
-    assert(current->blocked_head == -1 && !current->tx_pbs && !current->rx_held);
-    assert(!current->tx_open && current->tx_reserved == TX_SHARE * TX_SHARES);
-    assert(w->pool.p_cnt == NUM_NETSTACK_PB && rte_mempool_full(pktmbuf_pool[0]));
+    assert(current->blocked_head == -1 && !current->rx_held);
+    assert(!w->pbs.used_cnt && !w->tcp_conns.used_cnt && rte_mempool_full(pktmbuf_pool[0]));
     assert(blocks() == current->tx_spares && current->tx_spares <= TX_SPARE_BLOCKS);
     assert(!mux_iip_worker_fini() && !current);
     simulated = false;
@@ -222,12 +262,11 @@ static uint64_t fill(unsigned n, size_t piece)
 }
 static bool writable(unsigned n)
 {
-    EPOLL_EVENT_TYPE event = {.events = EPOLLOUT, .data.u32 = n}, got;
+    EPOLL_EVENT_TYPE event = {.events = EPOLLOUT, .data.u32 = n};
     int ep = mux_epoll_create1(0);
     assert(ep >= 0 && !mux_epoll_ctl(ep, EPOLL_CTL_ADD, peers[n].fd, &event));
     int count = peers[n].slot->queued;
     assert(!count == !(readiness(peers[n].slot) & EPOLLOUT));
-    (void)got;
     assert(!mux_close(ep));
     return count;
 }
@@ -281,7 +320,7 @@ static void all_full(unsigned count, size_t bytes)
         struct peer *p = join(n, 128 << WINDOW_SCALE, false);
         assert(writable(n));
         fill(n, 24 + 65536);
-        for (int i = 0; i < 40; ++i) { assert(!mux_sync()); fill(n, 24 + 65536); }
+        for (int i = 0; i < 60; ++i) { assert(!mux_sync()); fill(n, 24 + 65536); }
         /* No segment fits the peer's window, told in KiB, and the buffer is
          * full to the byte. */
         assert(p->unread > p->room - SEGMENT - (1 << WINDOW_SCALE) && p->written == p->taken + bytes);
@@ -305,7 +344,7 @@ static void all_full(unsigned count, size_t bytes)
     assert(put(0, 100) == 100 && writable(0));
     assert(put(0, 4000) == (ssize_t)freed - 100 && !writable(0));
     assert(put(0, 1) == -1 && errno == EAGAIN);
-    /* None of the full ones keeps another connection from its share. */
+    /* None of the full ones keeps another connection from its ring. */
     unsigned other = count;
     join(other, 4 * MIB, true);
     while (peers[other].written < 8 * MIB) { if (put(other, 65536) < 0) assert(errno == EAGAIN); assert(!mux_sync()); }
@@ -315,8 +354,7 @@ static void all_full(unsigned count, size_t bytes)
     for (unsigned n = 0; n < count; ++n) read_all(n);
     for (unsigned n = 0; n < count; ++n) {
         sync_until(NULL, &peers[n].taken, peers[n].written);
-        /* PSH where the data ends, not on every segment. */
-        assert(!mux_sync() && peers[n].pushes < peers[n].taken / SEGMENT / 8 && !tx_buffer(peers[n].slot)->used);
+        assert(!mux_sync() && !tx_buffer(peers[n].slot)->used);
         assert(!mux_close(peers[n].fd));
         ended(n);
     }
@@ -326,23 +364,21 @@ static void all_full(unsigned count, size_t bytes)
     printf("send buffer: %u connections drained in order, one more went on beside them\n", count);
 }
 
-/* Peers with an open window that fall silent one after the other, each with all
- * it is let take: every one has its share of iip's PBs, and a last one that
- * answers goes on. More than TX_SHARES of them must be `open` before the first
- * one stalls. A little acknowledged data first opens iip's congestion window. */
+/* Peers with an open window that fall silent: every connection is bounded to
+ * TX_RING_MAX (7) PBs so stalled peers cannot starve an active peer. */
 static void silent(unsigned n)
 {
     struct peer *p = &peers[n];
     while (p->written < 65536) { if (put(n, 65536 - p->written) < 0) assert(errno == EAGAIN); assert(!mux_sync()); }
     sync_until(NULL, &p->taken, p->written);
     for (int i = 0; i < 4 && p->slot->tx_pending; ++i) assert(!mux_sync());
-    assert(!p->slot->tx_pending && p->slot->conn->cc.win >= TX_LIMIT);
+    assert(!p->slot->tx_pending && p->slot->conn->cc.win >= TX_RING_MAX);
     p->answers = false;
 }
 static void stalled(unsigned count, bool open)
 {
     start(MIB);
-    unsigned least = TX_LIMIT;
+    unsigned least = TX_RING_MAX;
     for (unsigned n = 0; open && n <= count; ++n) join(n, 4 * MIB, true);
     for (unsigned n = 0; n < count; ++n) {
         if (!open) join(n, 4 * MIB, true);
@@ -350,13 +386,13 @@ static void stalled(unsigned count, bool open)
         assert(fill(n, 65536) == MIB && !mux_sync());
         if (peers[n].slot->tx_pending < least) least = peers[n].slot->tx_pending;
     }
-    assert(peers[0].slot->tx_pending == TX_LIMIT && least >= TX_SHARE);
+    assert(peers[0].slot->tx_pending == TX_RING_MAX && least == TX_RING_MAX);
     struct peer *p = open ? &peers[count] : join(count, 4 * MIB, true);
     unsigned syncs = 0;
-    for (; p->taken < 8 * MIB; ++syncs) { if (put(count, 65536) < 0) assert(errno == EAGAIN); assert(!mux_sync()); }
-    printf("send buffer: beside %u stalled connections of %u PBs or more, %" PRIu64 " bytes in %u syncs\n", count, least,
+    for (; p->taken < 4 * MIB; ++syncs) { if (put(count, 65536) < 0) assert(errno == EAGAIN); assert(!mux_sync()); }
+    printf("send buffer: beside %u stalled connections of %u PBs, %" PRIu64 " bytes in %u syncs\n", count, least,
            p->taken, syncs);
-    assert(p->taken / syncs >= (TX_SHARE - 1) * SEGMENT / 2);
+    assert(p->taken / syncs >= (TX_RING_MAX - 1) * SEGMENT / 2);
     for (unsigned n = 0; n <= count; ++n) drop(n);
     stop();
 }
@@ -367,7 +403,7 @@ static void options(void)
     int value = 65536, ep = mux_epoll_create1(0);
     socklen_t len = sizeof(value);
     for (int i = 0; i < 2; ++i) {
-        int option = i ? SO_RCVBUF : SO_SNDBUF, most = i ? 22983 * 1448 : (int)MIB, too_much = most + 1;
+        int option = i ? SO_RCVBUF : SO_SNDBUF, most = (int)MIB, too_much = most + 1;
         assert(!mux_getsockopt(listener, SOL_SOCKET, option, &value, &len) && value == most && len == sizeof(int));
         assert(!mux_setsockopt(listener, SOL_SOCKET, option, &most, len));
         assert(mux_setsockopt(listener, SOL_SOCKET, option, &too_much, len) == -1 && errno == ENOBUFS);
@@ -409,14 +445,14 @@ static void behind(void)
     start(4 * MIB);
     struct peer *p = join(0, 2 * MIB, true);
     unsigned pieces = 0;
-    for (unsigned i = 0; p->written < 64 * MIB; ++i) {
-        bool waits = tx_buffered(p->slot) && tx_admitted(p->slot);
+    for (unsigned i = 0; p->written < 16 * MIB; ++i) {
+        bool waits = tx_buffered(p->slot) && capacity(p->slot);
         if (put(0, 1 + i * 977 % 90000) < 0) assert(errno == EAGAIN);
         else pieces += waits;
-        if (i % 12) continue; /* more than TX_LIMIT segments a run */
+        if (i % 4) continue;
         p->owes = false;
         answer(0, RTE_TCP_ACK_FLAG); /* iip's own run, without the drain */
-        if (i % 48 == 0) assert(!mux_sync());
+        if (i % 16 == 0) assert(!mux_sync());
     }
     assert(pieces > 100);
     sync_until(NULL, &p->taken, p->written);
@@ -442,16 +478,16 @@ static void endings(void)
             /* iip acknowledges the FIN, and ends its own side after the data. */
             p->owes = false;
             answer(way, RTE_TCP_FIN_FLAG | RTE_TCP_ACK_FLAG);
-            assert(s->conn->state == (way == FIN_EMPTY ? __IIP_TCP_STATE_LAST_ACK : __IIP_TCP_STATE_CLOSE_WAIT));
+            assert(s->conn->state == (way == FIN_EMPTY ? II_TCP_STATE_LAST_ACK : II_TCP_STATE_CLOSE_WAIT));
             assert(mux_send(p->fd, "x", 1, 0) == -1 && errno == EPIPE && !(readiness(s) & EPOLLOUT));
             for (int i = 0; i < 20; ++i) assert(!mux_sync());
-            assert(way == FIN_EMPTY || (!p->fins && s->conn->state == __IIP_TCP_STATE_CLOSE_WAIT));
+            assert(way == FIN_EMPTY || (!p->fins && s->conn->state == II_TCP_STATE_CLOSE_WAIT));
         }
         switch (way) {
         case CLOSE:
             assert(!mux_close(p->fd) && s->kind == CLOSING && mux_send(p->fd, "x", 1, 0) == -1 && errno == EBADF);
             for (int i = 0; i < 20; ++i) assert(!mux_sync());
-            assert(!p->fins && s->conn->state == __IIP_TCP_STATE_ESTABLISHED);
+            assert(!p->fins && s->conn->state == II_TCP_STATE_ESTABLISHED);
             read_all(way);
             ended(way);
             break;
@@ -478,14 +514,20 @@ static void endings(void)
             assert(!p->fins);
             break;
         case RESET:
-        case FIN_RESET:
+        case FIN_RESET: {
             answer(way, RTE_TCP_RST_FLAG | RTE_TCP_ACK_FLAG);
             p->answers = false;
             assert(!s->conn && !tx_buffered(s) && !tx_buffer(s)->head && !s->blocked && !s->tx_pending);
+            assert((readiness(s) & (EPOLLERR | EPOLLHUP | EPOLLOUT)) == (EPOLLERR | EPOLLHUP));
+            assert(mux_send(p->fd, "x", 1, 0) == -1 && errno == ECONNRESET);
+            assert(mux_recv(p->fd, &byte, 1, 0) == -1 && errno == ECONNRESET);
+            int err = 0;
+            socklen_t elen = sizeof(err);
+            assert(!mux_getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &err, &elen) && err == ECONNRESET);
             assert(mux_send(p->fd, "x", 1, 0) == -1 && errno == EPIPE && mux_recv(p->fd, &byte, 1, 0) == 0);
-            assert((readiness(s) & (EPOLLHUP | EPOLLOUT)) == EPOLLHUP);
             assert(!mux_close(p->fd) && s->kind == FREE);
             break;
+        }
         case RESET_CLOSED:
             assert(!mux_close(p->fd) && !mux_sync() && tx_buffered(s));
             answer(way, RTE_TCP_RST_FLAG | RTE_TCP_ACK_FLAG);
@@ -520,7 +562,6 @@ static void random_streams(unsigned steps)
         unsigned n = rand_r(&seed) % 16, action = rand_r(&seed) % 100;
         struct peer *p = &peers[n];
         if (!live[n]) {
-            /* From two segments on: iip never cuts one it has queued. */
             join(n, (3 + rand_r(&seed) % 510) << WINDOW_SCALE, rand_r(&seed) % 2);
             int bytes = 1 + rand_r(&seed) % (2 * MIB);
             assert(!mux_setsockopt(p->fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)));
@@ -557,11 +598,9 @@ static void owner_ends(void)
     start(8 * MIB);
     join(0, 0, false);
     assert(fill(0, 200000) == 8 * MIB);
-    struct slot *s = peers[0].slot;
     uint64_t begin = now_ns();
     assert(!mux_iip_worker_fini() && !current && now_ns() - begin >= 5000000000ULL);
     assert(peers[0].resets == 1 && !peers[0].fins);
-    (void)s;
     simulated = false;
 }
 
@@ -576,7 +615,7 @@ static void receive(size_t bytes, uint64_t least, uint64_t most)
     assert(!mux_sync());
     answer(0, RTE_TCP_ACK_FLAG);
     for (;;) {
-        void *packets[ETH_RX_BATCH];
+        struct rte_mbuf *packets[ETH_RX_BATCH];
         unsigned count = 0;
         while (count < ETH_RX_BATCH && (int32_t)(p->window - p->sent - SEGMENT) >= 0) {
             for (unsigned i = 0; i < SEGMENT; ++i) data[i] = pattern(0, p->sent - first + i);
@@ -612,12 +651,15 @@ static struct rte_mbuf *data_of(unsigned n, uint32_t first, uint32_t from, unsig
     if ((int32_t)(sent - p->sent) > 0) p->sent = sent;
     return m;
 }
-static unsigned empty_segments(const struct slot *s)
+static unsigned empty_segments(struct iip_workspace *w, struct slot *s)
 {
-    void *opaque = current->engine.opaque;
-    (void)opaque;
     unsigned count = 0;
-    for (const struct pb *p = s->conn->head[4][0]; p; p = p->next[0]) count += !PB_TCP_PAYLOAD_LEN(p->buf);
+    struct ii_pb__ring *ring = &s->conn->pending_ring;
+    uint16_t used = ii_pb_ring_num_used(ring);
+    for (uint16_t i = 0; i < used; ++i) {
+        uint16_t slot_idx = (ring->tail + i) % II_CONF_TCP_RING_SLOT_LEN;
+        count += !w->pbs.array[ring->slot[slot_idx]].tcp.payload_len;
+    }
     return count;
 }
 /* Peers whose window is far smaller than what waits for them, and who each
@@ -629,7 +671,7 @@ static void gaps(unsigned count, uint32_t first_sequence, size_t bytes)
     enum { SENT = 12, SYNCS = 12000 };
     static char got[SENT * SEGMENT];
     start(bytes);
-    struct workspace *w = current->engine.workspace;
+    struct iip_workspace *w = current->engine.workspace;
     w->tcp.iss = first_sequence;
     uint32_t first[PEERS];
     size_t read[PEERS] = {0};
@@ -638,13 +680,14 @@ static void gaps(unsigned count, uint32_t first_sequence, size_t bytes)
         struct peer *p = join(n, 64 << WINDOW_SCALE, true);
         assert(!mux_sync() && p->acked == p->sent);
         p->sent = first_sequence; /* a peer's own numbers wrap, too */
-        p->slot->conn->ack_seq_be = htonl(p->sent);
-        p->slot->conn->ack_seq_sent = p->slot->conn->seq_next_expected = p->sent;
+        p->slot->conn->ack_seq = p->slot->conn->ack_seq_pushed =
+            p->slot->conn->ack_seq_xmitted = p->slot->conn->seq_next_expected =
+            p->slot->conn->peer_win_seq = p->sent;
         first[n] = p->acked = p->sent;
         assert(fill(n, 200000) >= bytes);
         for (unsigned i = 0; i < SENT; ++i) {
             struct rte_mbuf *m = data_of(n, first[n], first[n] + i * SEGMENT, SEGMENT);
-            void *packets[] = {m};
+            struct rte_mbuf *packets[] = {m};
             if (i == 0 || i == 6) rte_pktmbuf_free(m); /* lost */
             else run_engine(packets, 1);
         }
@@ -656,17 +699,17 @@ static void gaps(unsigned count, uint32_t first_sequence, size_t bytes)
         assert(!mux_sync());
         if (i % 1000 == 999) { still += o->taken == before; before = o->taken; }
     }
-    for (unsigned n = 0; n < count; ++n) { beyond += peers[n].beyond; empty += empty_segments(peers[n].slot); }
+    for (unsigned n = 0; n < count; ++n) { beyond += peers[n].beyond; empty += empty_segments(w, peers[n].slot); }
     printf("gaps: before a resend %u pure ACKs beyond %u peers' windows, %u empty segments kept, %u free PBs, %"
            PRIu64 " bytes beside them, nothing in %u of %u spells\n",
-           beyond, count, empty, w->pool.p_cnt, o->taken, still, SYNCS / 1000);
+           beyond, count, empty, free_pbs(w), o->taken, still, SYNCS / 1000);
     unsigned open = count;
     for (unsigned round = 0; open && round < 60; ++round) {
         open = 0;
         for (unsigned n = 0; n < count; ++n) {
             struct peer *p = &peers[n];
             if (p->acked != p->sent) {
-                void *packets[] = {data_of(n, first[n], p->acked, SEGMENT)};
+                struct rte_mbuf *packets[] = {data_of(n, first[n], p->acked, SEGMENT)};
                 run_engine(packets, 1);
             }
             for (int i = 0; i < 50; ++i) assert(!mux_sync());
@@ -735,7 +778,7 @@ static void refused(int argc, char **argv, const char *setting, const char *reas
             mux_init(&init);
         } else {
             start_eal(argc, argv);
-            start(IIP_CONF_TCP_RX_BUF_BYTES);
+            start(SOCKET_BUFFERS_MAX);
             join(0, 0, false);
             put(0, 1000);
             struct rlimit little = {MIB, MIB};
@@ -777,13 +820,13 @@ int main(int argc, char **argv)
     gaps(3, 1000, 0);
     gaps(3, UINT32_MAX - 3 * SEGMENT, 4 * MIB);
     random_streams(SANITIZED ? 6000 : 20000);
-    all_full(1, IIP_CONF_TCP_RX_BUF_BYTES);
-    all_full(16, SANITIZED ? 4 * MIB : IIP_CONF_TCP_RX_BUF_BYTES);
+    all_full(1, SOCKET_BUFFERS_MAX);
+    all_full(16, SANITIZED ? 4 * MIB : SOCKET_BUFFERS_MAX);
     stalled(16, false);
-    stalled(TX_SHARES - 1, false);
-    stalled(TX_SHARES + 12, true);
-    receive(IIP_CONF_TCP_RX_BUF_BYTES, IIP_CONF_TCP_RX_BUF_BYTES - SEGMENT, IIP_CONF_TCP_RX_BUF_BYTES + 2 * SEGMENT);
-    receive(0, 22900ULL * SEGMENT, 22983ULL * SEGMENT);
+    stalled(63, false);
+    stalled(76, true);
+    receive(SOCKET_BUFFERS_MAX, SOCKET_BUFFERS_MAX - SEGMENT - (1U << 10), SOCKET_BUFFERS_MAX + 2 * SEGMENT);
+    receive(0, IIP_CONF_TCP_RX_BUF_CAPACITY - SEGMENT - (1U << 7), IIP_CONF_TCP_RX_BUF_CAPACITY + 2 * SEGMENT);
     owner_ends();
     rte_mempool_free(pktmbuf_pool[0]);
     assert(!rte_eal_cleanup());

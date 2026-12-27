@@ -9,18 +9,18 @@ pkgs.stdenv.mkDerivation {
   name = "socket-iip-resources-regression";
   src = ../.;
   nativeBuildInputs = [ pkgs.pkg-config ];
-  buildInputs = [ iip pkgs.numactl ];
+  buildInputs = [ iip ];
   dontConfigure = true;
   NIX_ENFORCE_NO_NATIVE = 0;
   buildPhase = ''
     $CC -std=gnu11 -Wall -Wextra -Werror -DUSE_IIP -Isrc/include \
       $(pkg-config --cflags iip) tests/iip_resources.c src/socket_mux.c \
-      -o iip_resources $(pkg-config --libs iip) -lnuma
+      -o iip_resources $(pkg-config --libs iip)
     # No spare blocks under the sanitizers: a freed one must be free.
     for flags in "" "-fsanitize=address,undefined -fno-sanitize=alignment -fno-omit-frame-pointer -DTX_SPARE_BLOCKS=0"; do
       $CC -std=gnu11 -Wall -Wextra -Werror -DUSE_IIP -Isrc/include \
         $(pkg-config --cflags iip) $flags tests/iip_send_buffer.c src/socket_mux.c \
-        -o iip_send_buffer''${flags:+_sanitized} $(pkg-config --libs iip) -lnuma
+        -o iip_send_buffer''${flags:+_sanitized} $(pkg-config --libs iip)
     done
   '';
   # The sanitized program needs its symbols to name a line.
