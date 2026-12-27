@@ -131,6 +131,15 @@ class CaladanTest(CaladanHost):
         self.assertEqual(self.launch("caladan", **given)["modules"], [*RDMA, [str(extra / "fake_idle.ko")], ksched])
         self.assertFalse((self.dir / "ksched").exists())
 
+    def test_the_receive_window(self):
+        # SPDK's 32 MiB, only in the version with our repairs; the others keep the authors' constant in both
+        for cell, load, fixed, window in ((SPDK, SPDK_LOAD, True, dict(CALADAN_RECEIVE_WINDOW="33554432")),
+                                          (SPDK, SPDK_LOAD, False, {}), (self.cell, {}, True, {})):
+            with self.subTest(app=cell["app"], fixed=fixed), mock.patch.object(self, "cell", cell | dict(fixed=fixed)):
+                directory = Path(tempfile.mkdtemp(dir=self.tmp))
+                found = self.launch("caladan", cpus=[1, 2, 3], dir=str(directory), **load)
+                self.assertEqual(found["processes"][-1]["env"], EAL | window)
+
     def test_what_it_refuses(self):
         self.refused(r"caladan needs 3 CPUs \(1 for the application's threads, 2 for its daemon\); cpus names 2", "caladan",
                      cpus=[1, 2])
