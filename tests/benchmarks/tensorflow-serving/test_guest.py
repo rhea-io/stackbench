@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from selftest.support import FakeGuest, case_spec, guest_root, perf_script
+from selftest.support import FakeGuest, case_spec, guest_root, perf_script, reason
 
 import case
 from harness import plan as planning, plugins
@@ -587,7 +587,7 @@ class CaseTest(unittest.TestCase):
 
     def test_linux_case_serves_validates_loads_and_counts(self):
         record, out = self.run_case("linux-2")
-        self.assertTrue(record["passed"], json.dumps(record, indent=2)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         self.assertEqual(record["fields"]["loads"], HOST.guest_config(CASES["linux-2"], {})["loads"])
         argv, env = self.argv["argv"], self.argv["env"]
         self.assertEqual(argv, ["--port=8500", "--rest_api_port=0", "--model_name=ranking",
@@ -625,7 +625,7 @@ class CaseTest(unittest.TestCase):
 
     def test_a_measured_case_sweeps_both_loads_as_grpc_workloads(self):
         record, out = self.run_case("linux-2", measure=True)
-        self.assertTrue(record["passed"], json.dumps(record, indent=2)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         # the client phase as without measuring, the gRPC server's quota for 128 calls in flight
         self.assertEqual(json.loads((out / "case/load/one.json").read_text())["count"], 20000)
         self.assertIn("--grpc_max_threads=256", self.argv["argv"])
@@ -684,7 +684,7 @@ class CaseTest(unittest.TestCase):
     def test_an_idle_owner_gets_further_connections(self):
         self.idle_until = 3
         record, out = self.run_case("linux-2")
-        self.assertTrue(record["passed"], json.dumps(record, indent=2)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         tfs = json.loads((out / "case/tfs.json").read_text())
         # owner 1 idle before each of 3 readiness Predicts, then every owner had accepted one
         self.assertEqual(tfs["spread"], dict(connections=3, limit=32, idle=[]))
@@ -709,7 +709,7 @@ class CaseTest(unittest.TestCase):
 
     def test_a_socket_mux_variant_exits_0_on_sigterm(self):
         record, out = self.run_case("linux-2")
-        self.assertTrue(record["passed"], json.dumps(record, indent=2)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         self.assertEqual(self.stop_record(out), dict(signal="SIGTERM", exit_status=0))
 
     def test_a_failed_end_of_the_owners_fails_the_case(self):
@@ -737,7 +737,7 @@ class CaseTest(unittest.TestCase):
 
     def test_stock_has_no_engine(self):
         record, out = self.run_case("stock")
-        self.assertTrue(record["passed"], json.dumps(record, indent=2)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         # TF Serving dies of SIGTERM: recorded, not judged
         self.assertEqual(self.stop_record(out), dict(signal="SIGTERM", exit_status=-15))
         self.assertNotIn("spread", json.loads((out / "case/tfs.json").read_text()))
@@ -748,7 +748,7 @@ class CaseTest(unittest.TestCase):
 
     def test_a_userspace_stack_s_native_arguments_and_statistics(self):
         record, out = self.run_case("iip-1")
-        self.assertTrue(record["passed"], json.dumps(record, indent=2)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         self.assertEqual(record["server_kernel_inet_sockets"], 0)
         argv = self.argv["argv"]
         self.assertEqual(argv[argv.index("--") + 1:argv.index("--") + 3], ["-l", "0"])
@@ -764,7 +764,7 @@ class CaseTest(unittest.TestCase):
 
     def test_refusal(self):
         record, out = self.run_case("fstack-2")
-        self.assertTrue(record["passed"], json.dumps(record, indent=2)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         self.assertEqual((record["refused"], record["served"], record["exit_status"]), (True, False, 1))
         self.assertIn("cannot start 2 owners on fstack", record["diagnostic"])
         self.assertEqual(self.argv["env"]["TFS_ENGINE_OWNERS"], "2")
@@ -800,7 +800,7 @@ class CaseTest(unittest.TestCase):
 
         with mock.patch.object(profiling, "PERF", str(perf)), mock.patch.object(profiling, "executable", executable):
             record, out = self.run_case("linux-1", flamegraph=True, config=dict(flame=flame))
-        self.assertTrue(record["passed"], json.dumps(record, indent=2)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         top = out / "top/flamegraphs"
         self.assertEqual(sorted(p.name for p in top.iterdir()), ["linux.folded", "linux.meta.json", "linux.svg"])
         meta = json.loads((top / "linux.meta.json").read_text())
