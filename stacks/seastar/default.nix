@@ -5,8 +5,13 @@ let
     , compiler ? "gcc"
     , profiling ? false
     , sanitizer ? ""
+    , privateAllocator ? false
     , latency_trace ? false
     }:
+      assert pkgs.lib.assertMsg
+        (!privateAllocator ||
+          (sanitizer == "" && builtins.elem build_type [ "Release" "RelWithDebInfo" ]))
+        "Seastar: private allocator requires a native release build";
       assert pkgs.lib.assertMsg (builtins.elem compiler [ "gcc" "clang" ])
         "Seastar: compiler must be gcc or clang";
       assert pkgs.lib.assertMsg (builtins.elem sanitizer [ "" "address" ])
@@ -50,6 +55,7 @@ let
           "-DSeastar_LTTNG=OFF"
           "-DSeastar_TESTING=OFF"
           "-DSeastar_INSTALL=ON"
+          "-DSeastar_PRIVATE_ALLOCATOR=${if privateAllocator then "ON" else "OFF"}"
           "-DSeastar_SANITIZE=${if sanitizer == "" then "OFF" else "ON"}"
         ] ++ pkgs.lib.optional profiling
           "-DSeastar_CXX_FLAGS=-fno-omit-frame-pointer;-fno-optimize-sibling-calls";
@@ -62,6 +68,7 @@ let
         passthru = {
           inherit dpdk;
           cxxStandard = 23;
+          nativeAllocatorSymbols = ./native-allocator-symbols.map;
           stackbenchBuild = libs.buildType.follows {
             inherit build_type profiling;
             source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (Seastar's own flags are for its Dev, Sanitize and Fuzz types)";
