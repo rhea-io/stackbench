@@ -63,9 +63,9 @@ extern "C" {
  * ff_rx_queue_size() — the effective value is a runtime decision, and
  * rte_eth_dev_adjust_nb_rx_tx_desc() may clamp it further.
  */
-#define RX_QUEUE_SIZE 512
+#define RX_QUEUE_SIZE 1024
 #define RX_QUEUE_SIZE_GRACEFUL 4096
-#define TX_QUEUE_SIZE 512
+#define TX_QUEUE_SIZE 1024
 
 static inline unsigned
 ff_rx_queue_size(int graceful_reload)

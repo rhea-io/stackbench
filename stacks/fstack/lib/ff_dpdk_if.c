@@ -1400,6 +1400,12 @@ init_port_start(void)
                         "descriptors clamped to %u (requested %u)\n",
                         (unsigned)port_id, (unsigned)nb_rxd,
                         (unsigned)RX_QUEUE_SIZE_GRACEFUL);
+            if (!ff_global_cfg.dpdk.graceful_reload &&
+                (nb_rxd != RX_QUEUE_SIZE || nb_txd != TX_QUEUE_SIZE)) {
+                rte_exit(EXIT_FAILURE, "port %u: the device takes rings of %u RX and %u TX "
+                    "descriptors, not of %u and %u\n", port_id, nb_rxd, nb_txd,
+                    RX_QUEUE_SIZE, TX_QUEUE_SIZE);
+            }
 
             uint16_t q;
             for (q = 0; q < nb_queues; q++) {
@@ -1476,6 +1482,9 @@ init_port_start(void)
             if (ret < 0) {
                 return ret;
             }
+
+            ff_log(FF_LOG_INFO, FF_LOGTYPE_FSTACK_LIB, "Port %u RX ring %u, TX ring %u, mbuf pool %u\n",
+                port_id, nb_rxd, nb_txd, pktmbuf_pool[socketid]->size);
 
             if ((port_conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_TIMESTAMP) &&
                 timestamp_dynfield_offset < 0) {
