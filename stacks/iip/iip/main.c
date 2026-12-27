@@ -1,4 +1,4 @@
-/* Modified for StackBench; see upstream.json.
+/*
  *
  * Copyright 2023 Kenichi Yasukata
  *
@@ -16,3700 +16,8817 @@
  *
  */
 
-/* configuration */
+#ifndef SKIP_IIP_DEFINITION
 
-#ifndef IIP_CONF_ENDIAN
-#define IIP_CONF_ENDIAN (1) /* little 1, big 2 */
-#endif
-
-/* TODO: properly configure them */
-#ifndef IIP_CONF_IP4_TTL
-#define IIP_CONF_IP4_TTL		(64)
-#endif
-#ifndef IIP_CONF_TCP_OPT_WS
-#define IIP_CONF_TCP_OPT_WS		(10U) /* RFC 7323 : between 0 ~ 14 */ /* stackbench: the least whose 65535 << ws holds IIP_CONF_TCP_RX_BUF_BYTES */
-#endif
-#ifndef IIP_CONF_TCP_OPT_MSS
-#define IIP_CONF_TCP_OPT_MSS		(1460U)
-#endif
-#ifndef IIP_CONF_TCP_OPT_SACK_OK
-#define IIP_CONF_TCP_OPT_SACK_OK	(1U)
-#endif
-#ifndef IIP_CONF_TCP_RX_BUF_BYTES
-#define IIP_CONF_TCP_RX_BUF_BYTES	(33554432U) /* stackbench: 32 MiB receive window */
-#endif
-#ifndef IIP_CONF_TCP_RX_BUF_CNT
-/* stackbench: the window is this many segments of IIP_CONF_TCP_OPT_MSS, which an
- * embedder may make a variable (socket-mux: MTU - 40), so cover the bytes at
- * whatever MSS a connection starts with */
-#define IIP_CONF_TCP_RX_BUF_CNT		((IIP_CONF_TCP_RX_BUF_BYTES + IIP_CONF_TCP_OPT_MSS - 1) / IIP_CONF_TCP_OPT_MSS) /* should be smaller than 735439 (1GB with 1460 mss) : limit by RFC 7323 */
-#endif
-#ifndef IIP_CONF_TCP_WIN_INIT
-#define IIP_CONF_TCP_WIN_INIT		(1)
+#ifndef IIP_CONF_TCP_RX_BUF_CAPACITY
+#define IIP_CONF_TCP_RX_BUF_CAPACITY (0x100000)
 #endif
 #ifndef IIP_CONF_TCP_MSL_SEC
-#define IIP_CONF_TCP_MSL_SEC		(1) /* maximum segment lifetime, in second : RFC 793 recommends 2 min, but we can choose as we wish */
+#define IIP_CONF_TCP_MSL_SEC (1) /* RFC specifies more than 2 min, but we keep this short so that we can stop a process after 1 second wait */
 #endif
-#ifndef IIP_CONF_TCP_RETRANS_CNT
-#define IIP_CONF_TCP_RETRANS_CNT	(4) /* maximum retransmission count */
+#ifndef IIP_CONF_TCP_INIT_MSS
+#define IIP_CONF_TCP_INIT_MSS (1460)
 #endif
-#ifndef IIP_CONF_TCP_SSTHRESH_INIT
-#define IIP_CONF_TCP_SSTHRESH_INIT	(256)
+#ifndef II_CONF_IPV4_FRAG_CNT_MAX
+#define II_CONF_IPV4_FRAG_CNT_MAX (4)
+#endif
+#if II_CONF_IPV4_FRAG_CNT_MAX <= 1
+#error "II_CONF_IPV4_FRAG_CNT_MAX must be larger than 1"
+#endif
+#ifndef II_CONF_EXTENT_QUEUE_SIZE
+#define II_CONF_EXTENT_QUEUE_SIZE (4)
+#endif
+#ifndef II_CONF_TCP_RING_SLOT_LEN
+#define II_CONF_TCP_RING_SLOT_LEN (8)
+#endif
+#ifndef II_CONF_IPV4_FRAG_ARRAY_LEN
+#define II_CONF_IPV4_FRAG_ARRAY_LEN (2)
+#endif
+#ifndef II_CONF_POOL_NUM_PB
+#define II_CONF_POOL_NUM_PB (512)
+#endif
+#ifndef II_CONF_POOL_NUM_TCP_CONN
+#define II_CONF_POOL_NUM_TCP_CONN (64)
+#endif
+#ifndef II_CONF_TCP_OPT_TS_OK
+#define II_CONF_TCP_OPT_TS_OK (1)
+#endif
+#ifndef II_CONF_TCP_OPT_SACK_OK
+#define II_CONF_TCP_OPT_SACK_OK (1)
 #endif
 #ifndef IIP_CONF_TCP_CONN_HT_SIZE
-#define IIP_CONF_TCP_CONN_HT_SIZE	(32771) /* generally bigger is faster at the cost of memory consumption */
-#endif
-#ifndef IIP_CONF_TCP_TIMESTAMP_ENABLE
-#define IIP_CONF_TCP_TIMESTAMP_ENABLE	(1)
-#endif
-#ifndef IIP_CONF_L2ADDR_LEN_MAX
-#define IIP_CONF_L2ADDR_LEN_MAX		(6)
-#endif
-/* stackbench: no default. An embedder may define IIP_CONF_TCP_OOO_PB_RESERVE as
- * an expression giving the free PBs a newly arriving out-of-order segment may
- * not take: at or below it the segment is dropped, as if lost, and counted in
- * pool.ooo_reserve_drops, so a large window's out-of-order queue cannot take
- * the PBs TX recovery and control packets need */
-/* stackbench: no default. An embedder that takes data it hands to iip only
- * later may define IIP_CONF_TCP_HOLD_FIN(conn) as an expression saying whether
- * it still has some for conn, whose peer sent a FIN. iip then acknowledges the
- * FIN and stays in CLOSE_WAIT instead of ending its own side at once, so that
- * the data can follow: iip_tcp_send() and iip_tcp_close() work there, and the
- * embedder owes the close */
-
-/* functions implemented by app and io subsystems */
-
-static void *iip_ops_pkt_alloc(void *);
-static void iip_ops_pkt_free(void *, void *);
-static void *iip_ops_pkt_get_data(void *, void *);
-static uint16_t iip_ops_pkt_get_len(void *, void *);
-static void iip_ops_pkt_set_len(void *, uint16_t, void *);
-static void iip_ops_pkt_increment_head(void *, uint16_t, void *);
-static void iip_ops_pkt_decrement_tail(void *, uint16_t, void *);
-static void *iip_ops_pkt_clone(void *, void *); /* assuming the entire packet chain is cloned while reference counts to the payload buffers are also incremented */
-static void iip_ops_pkt_scatter_gather_chain_append(void *, void *, void *);
-static void *iip_ops_pkt_scatter_gather_chain_get_next(void *, void *);
-static uint16_t iip_ops_l2_hdr_len(void *, void *);
-static uint8_t *iip_ops_l2_hdr_src_ptr(void *, void *);
-static uint8_t *iip_ops_l2_hdr_dst_ptr(void *, void *);
-static uint16_t iip_ops_l2_ethertype_be(void *, void *);
-static uint16_t iip_ops_l2_addr_len(void *);
-static void iip_ops_l2_broadcast_addr(uint8_t [], void *);
-static void iip_ops_l2_hdr_craft(void *, uint8_t [], uint8_t [], uint16_t, void *);
-static uint8_t iip_ops_l2_skip(void *, void *);
-static void iip_ops_l2_flush(void *);
-static void iip_ops_l2_push(void *, void *); /* assuming packet object is released by app */
-static uint8_t iip_ops_arp_lhw(void *);
-static uint8_t iip_ops_arp_lproto(void *);
-static void iip_ops_arp_reply(void *, void *, void *);
-static void iip_ops_icmp_reply(void *, void *, void *);
-static uint8_t iip_ops_tcp_accept(void *, void *, void *);
-static void *iip_ops_tcp_accepted(void *, void *, void *, void *);
-static void *iip_ops_tcp_connected(void *, void *, void *, void *);
-static void iip_ops_tcp_closed(void *, uint8_t [], uint32_t, uint16_t, uint8_t [], uint32_t, uint16_t, void *, void *);
-static void iip_ops_tcp_payload(void *, void *, void *, void *, uint16_t, uint16_t, void *);
-static void iip_ops_tcp_acked(void *, void *, void *, void *, void *);
-static void iip_ops_udp_payload(void *, void *, void *);
-static uint8_t iip_ops_nic_feature_offload_tx_scatter_gather(void *);
-static uint8_t iip_ops_nic_feature_offload_ip4_rx_checksum(void *);
-static uint8_t iip_ops_nic_feature_offload_ip4_tx_checksum(void *);
-static uint8_t iip_ops_nic_feature_offload_tcp_rx_checksum(void *);
-static uint8_t iip_ops_nic_feature_offload_tcp_tx_checksum(void *);
-static uint8_t iip_ops_nic_feature_offload_tcp_tx_tso(void *);
-static uint8_t iip_ops_nic_feature_offload_udp_rx_checksum(void *);
-static uint8_t iip_ops_nic_feature_offload_udp_tx_checksum(void *);
-static uint8_t iip_ops_nic_feature_offload_udp_tx_tso(void *);
-static uint8_t iip_ops_nic_offload_ip4_rx_checksum(void *, void *);
-static uint8_t iip_ops_nic_offload_udp_rx_checksum(void *, void *);
-static uint8_t iip_ops_nic_offload_tcp_rx_checksum(void *, void *);
-static void iip_ops_nic_offload_ip4_tx_checksum_mark(void *, void *);
-static void iip_ops_nic_offload_tcp_tx_checksum_mark(void *, void *);
-static void iip_ops_nic_offload_tcp_tx_tso_mark(void *, void *);
-static void iip_ops_nic_offload_udp_tx_checksum_mark(void *, void *);
-static void iip_ops_nic_offload_udp_tx_tso_mark(void *, void *);
-static void iip_ops_util_now_ns(uint32_t [3], void *);
-
-/* utilities */
-
-#define __iip_bsw16(_n) ((((_n) >> 8) | ((_n) << 8)) & 0xffff)
-#define __iip_bsw32(_n) (((((_n) >> 24) & 0xff) | (((_n) >> 8) & 0xff00) | (((_n) << 8) & 0xff0000) | (((_n) << 24) & 0xff000000)) & 0xffffffff)
-
-#if IIP_CONF_ENDIAN == 1
-#define __iip_htons(_n) __iip_bsw16(_n)
-#define __iip_htonl(_n) __iip_bsw32(_n)
-#define __iip_ntohs(_n) __iip_bsw16(_n)
-#define __iip_ntohl(_n) __iip_bsw32(_n)
-#elif IIP_CONF_ENDIAN == 2
-#define __iip_htons(_n) (_n)
-#define __iip_htonl(_n) (_n)
-#define __iip_ntohs(_n) (_n)
-#define __iip_ntohl(_n) (_n)
-#else
-#error "invalid IIP_CONF_ENDIAN: it should be either 1 (little) or 2 (big)"
+#define IIP_CONF_TCP_CONN_HT_SIZE	(829) /* generally bigger is faster at the cost of memory consumption */
 #endif
 
-#ifndef __iip_memcpy
-#define __iip_memcpy(__dest, __src, __n) \
-	do { \
-		uint32_t __i; \
-		for (__i = 0; __i < (uint32_t)(__n); __i++) \
-			((uint8_t *) __dest)[__i] = ((uint8_t *) __src)[__i]; \
-	} while (0)
+#ifndef IE_UNLIKELY
+#define IE_UNLIKELY(_cond) (_cond)
 #endif
 
-#ifndef __iip_memset
-#define __iip_memset(__s, __c, __n) \
-	do { \
-		uint32_t __i; \
-		for (__i = 0; __i < (uint32_t)(__n); __i++) \
-			((uint8_t *) __s)[__i] = __c; \
-	} while (0)
-#endif
+#define II_ETH_HDR_LEN 14
+#define II_ETH_ADDR_LEN 6
+#define II_ARP_HDR_LEN 8
+#define II_IPV4_HDR_LEN_MINIMAL 20
+#define II_ICMP_HDR_LEN 8
+#define II_TCP_HDR_LEN_MINIMAL 20
+#define II_UDP_HDR_LEN 8
 
-#ifndef __iip_memcmp
-static uint32_t __iip_memcmp_impl(void *__s1, void *__s2, uint32_t __n)
-{
-	uint32_t __i = 0, ret = 0;
-	for (__i = 0; __i < (uint32_t)(__n); __i++) {
-		if (((uint8_t *) __s1)[__i] != ((uint8_t *) __s2)[__i]) {
-			ret = __i + 1;
-			break;
-		}
-	}
-	return ret;
-}
-#define __iip_memcmp(__s1, __s2, __n) __iip_memcmp_impl(__s1, __s2, __n)
-#endif
+#define IIP_PKT_LEN_T uint16_t
+#define IIP_PKT_CNT_T uint16_t
 
-#ifndef __iip_memmove
-#define __iip_memmove(__dst, __src, __n) \
-	do { \
-		if ((uintptr_t) (__dst) > (uintptr_t) (__src)) { \
-			uint32_t __i = 0; \
-			for (__i = (uint32_t)(__n) - 1; __i != (uint32_t) -1; __i--) { \
-				((uint8_t *) (__dst))[__i] = ((uint8_t *) (__src))[__i]; \
-			} \
-		} else if ((uintptr_t) (__dst) < (uintptr_t) (__src)) { \
-			uint32_t __i = 0; \
-			for (__i = 0; __i < (uint32_t)(__n); __i++) { \
-				((uint8_t *) (__dst))[__i] = ((uint8_t *) (__src))[__i]; \
-			} \
-		} \
-	} while (0)
-#endif
-
-#ifndef __iip_assert
-#define __iip_assert(_cond) \
-	do { \
-		if (!(_cond))  { \
-			IIP_OPS_DEBUG_PRINTF("[%s:%u]: assertion fail\n", __FILE__, __LINE__); \
-			while (1) ; \
-		} \
-	} while (0)
-#endif
-
-static uint16_t __iip_netcsum16(uint8_t *__b[], uint16_t __l[], uint16_t __c, uint16_t __m)
-{
-	uint32_t __r = 0; uint16_t __n; uint8_t __k;
-	for (__n = 0, __k = 0; __n < (__c); __n++) {
-		uint32_t __i, __o = __k;
-		for (__i = __k; __i < (__l)[__n]; ) {
-			if ((__k == 1) || ((__l)[__n] - __i == 1)) {
-				uint16_t __v = ((uint8_t *)((__b)[__n]))[__i] & 0x00ff;
-				if (__k == 0) {
-					__v <<= 8;
-					__k = 1;
-				} else {
-					__k = 0;
-				}
-				__r += __v;
-				__i += 1;
-			} else {
-				uint16_t __v = ((uint16_t *)((__b)[__n]))[__i / 2 + __o];
-				__r += __iip_htons(__v);
-				__i += 2;
-			}
-		}
-	}
-	__r -= (__m);
-	__r = (__r >> 16) + (__r & 0x0000ffff);
-	__r = (__r >> 16) + __r;
-	return (uint16_t)~((uint16_t) __r);
-}
-
-#define __iip_round_up(_v, _r) ((((_v) / (_r)) + ((_v) % (_r) ? 1 : 0)) * (_r))
-
-#define __iip_dequeue_obj(__queue, __obj, __x) \
-	do { \
-		if ((__queue)[0] == (__obj)) \
-			(__queue)[0] = (__obj)->next[__x]; \
-		if ((__queue)[1] == (__obj)) \
-			(__queue)[1] = (__obj)->prev[__x]; \
-		if ((__obj)->prev[__x]) \
-			(__obj)->prev[__x]->next[__x] = (__obj)->next[__x]; \
-		if ((__obj)->next[__x]) \
-			(__obj)->next[__x]->prev[__x] = (__obj)->prev[__x]; \
-		(__obj)->prev[__x] = (__obj)->next[__x] = NULL; \
-	} while (0)
-
-#define __iip_enqueue_obj(__queue, __obj, __x) \
-	do { \
-		(__obj)->prev[__x] = (__obj)->next[__x] = NULL; \
-		if (!((__queue)[0])) { \
-			(__queue)[0] = (__queue)[1] = (__obj); \
-		} else { \
-			(__obj)->next[__x] = NULL; \
-			(__obj)->prev[__x] = (__queue)[1]; \
-			(__queue)[1]->next[__x] = (__obj); \
-			(__queue)[1] = (__obj); \
-		} \
-	} while (0)
-
-#define __iip_q_for_each_safe(__queue, _i, _n, __x) \
-	for ((_i) = (__queue)[0], _n = ((_i) ? _i->next[__x] : (NULL)); (_i); (_i) = _n, _n = ((_i) ? (_i)->next[__x] : (NULL)))
-
-#define __iip_q_for_each_safe_reverse(__queue, _i, _n, __x) \
-	for ((_i) = (__queue)[1], _n = ((_i) ? _i->prev[__x] : (NULL)); (_i); (_i) = _n, _n = ((_i) ? (_i)->prev[__x] : (NULL)))
-
-/* protocol headers */
-
-struct iip_ip4_hdr {
-	uint8_t vl;
-	uint8_t tos;
-	uint16_t len_be;
-	uint16_t id_be;
-	uint16_t off_be;
-	uint8_t ttl;
-	uint8_t proto;
-	uint16_t csum_be;
-	uint32_t src_be;
-	uint32_t dst_be;
+enum iip_rc { /* return code */
+	IIP_ERR_OK,
+	IIP_ERR_INVALID_RX,
+	IIP_ERR_AGAIN,
+	IIP_ERR_BUF_FULL,
+	IIP_ERR_FATAL_EXT,
+	IIP_ERR_FATAL_SYS,
+	IIP_ERR_FATAL_MEM
 };
 
-struct iip_arp_hdr {
-	uint16_t hw_be;
-	uint16_t proto_be;
-	uint8_t lhw;
-	uint8_t lproto;
-	uint16_t op_be;
+#define II_TCP_FLAG_FIN 0x01U
+#define II_TCP_FLAG_SYN 0x02U
+#define II_TCP_FLAG_RST 0x04U
+#define II_TCP_FLAG_PSH 0x08U
+#define II_TCP_FLAG_ACK 0x10U
+#define II_TCP_FLAG_URG 0x20U
+#define II_TCP_FLAG_ECE 0x40U
+#define II_TCP_FLAG_CWR 0x80U
+
+enum ii_tcp_state {
+	II_TCP_STATE_CLOSED = 0,
+	II_TCP_STATE_SYN_SENT,
+	II_TCP_STATE_SYN_RECVD,
+	II_TCP_STATE_ESTABLISHED,
+	II_TCP_STATE_CLOSING,
+	II_TCP_STATE_FIN_WAIT1,
+	II_TCP_STATE_FIN_WAIT2,
+	II_TCP_STATE_TIME_WAIT,
+	II_TCP_STATE_CLOSE_WAIT,
+	II_TCP_STATE_LAST_ACK
 };
 
-struct iip_icmp_hdr {
-	uint8_t type;
-	uint8_t code;
-	uint16_t csum_be;
+#define II_PB_FLAGS_TCP_OPT_HAS_TS (1U << 0)
+#define II_PB_FLAGS_TCP_URGENT (1U << 1)
+#define II_PB_FLAGS_TCP_FASTOPEN_REQUEST (1U << 2)
+#define II_PB_FLAGS_TCP_FASTOPEN_VALID (1U << 3)
+#define II_PB_FLAGS_TCP_FASTOPEN_INVALID (1U << 4)
+#define II_PB_FLAGS_TCP_SACKED (1U << 5)
+#define II_PB_FLAGS_TCP_TX_SACKBUF (1U << 6)
+#define II_PB_FLAGS_TCP_RX_SACKBUF (1U << 8)
+#define II_PB_FLAGS_TCP_OPT_HAS_WS (1U << 9)
+#define II_PB_FLAGS_USED (1U << 10)
+
+#define II_PB_DATA_HEAD_LEN (II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL + 40 + II_TCP_HDR_LEN_MINIMAL + 40)
+
+struct ii_pb {
+	IIP_PKT_CNT_T cnt;
 	struct {
-		uint16_t id_be;
-		uint16_t seq_be;
-	} echo;
-};
-
-struct iip_l4_ip4_pseudo_hdr {
-	uint32_t ip4_src_be;
-	uint32_t ip4_dst_be;
-	uint8_t pad;
-	uint8_t proto;
-	uint16_t len_be;
-};
-
-struct iip_tcp_hdr {
-	uint16_t src_be;
-	uint16_t dst_be;
-	uint32_t seq_be;
-	uint32_t ack_seq_be;
-	uint16_t flags;
-	uint16_t win_be;
-	uint16_t csum_be;
-	uint16_t urg_p_be;
-};
-
-struct iip_udp_hdr {
-	uint16_t src_be;
-	uint16_t dst_be;
-	uint16_t len_be;
-	uint16_t csum_be;
-};
-
-#define PB_IP4(__b) ((struct iip_ip4_hdr *)((uintptr_t) (__b) + iip_ops_l2_hdr_len(__b, opaque)))
-#define PB_ARP(__b) ((struct iip_arp_hdr *)(PB_IP4(__b)))
-#define PB_ARP_HW_SENDER(__b) ((uint8_t *)((uintptr_t) PB_ARP(__b) + sizeof(struct iip_arp_hdr)))
-#define PB_ARP_IP_SENDER(__b) ((uint8_t *)((uintptr_t) PB_ARP_HW_SENDER(__b) + PB_ARP(__b)->lhw))
-#define PB_ARP_HW_TARGET(__b) ((uint8_t *)((uintptr_t) PB_ARP_IP_SENDER(__b) + PB_ARP(__b)->lproto))
-#define PB_ARP_IP_TARGET(__b) ((uint8_t *)((uintptr_t) PB_ARP_HW_TARGET(__b) + PB_ARP(__b)->lhw))
-#define PB_ICMP(__b) ((struct iip_icmp_hdr *)((uintptr_t) PB_IP4(__b) + (PB_IP4(__b)->vl & 0x0f) * 4))
-#define PB_ICMP_PAYLOAD(__b) ((uint8_t *)((uintptr_t) PB_ICMP(__b) + sizeof(struct iip_icmp_hdr)))
-#define PB_ICMP_PAYLOAD_LEN(__b) ((uint16_t)(__iip_htons(PB_IP4(__b)->len_be) - (PB_IP4(__b)->vl & 0x0f) * 4 - sizeof(struct iip_icmp_hdr)))
-#define PB_TCP(__b) ((struct iip_tcp_hdr *)((uintptr_t) PB_IP4(__b) + (PB_IP4(__b)->vl & 0x0f) * 4))
-#define PB_TCP_HDR_LEN(__b) ((uint16_t) __iip_ntohs(PB_TCP(__b)->flags) >> 12)
-#define PB_TCP_HDR_HAS_FIN(__b) ((((uint8_t)(__iip_ntohs(PB_TCP(__b)->flags) & 0x3fU)) & 0x01U) ? 1 : 0)
-#define PB_TCP_HDR_HAS_SYN(__b) ((((uint8_t)(__iip_ntohs(PB_TCP(__b)->flags) & 0x3fU)) & 0x02U) ? 1 : 0)
-#define PB_TCP_HDR_HAS_RST(__b) ((((uint8_t)(__iip_ntohs(PB_TCP(__b)->flags) & 0x3fU)) & 0x04U) ? 1 : 0)
-#define PB_TCP_HDR_HAS_PSH(__b) ((((uint8_t)(__iip_ntohs(PB_TCP(__b)->flags) & 0x3fU)) & 0x08U) ? 1 : 0)
-#define PB_TCP_HDR_HAS_ACK(__b) ((((uint8_t)(__iip_ntohs(PB_TCP(__b)->flags) & 0x3fU)) & 0x10U) ? 1 : 0)
-#define PB_TCP_HDR_HAS_URG(__b) ((((uint8_t)(__iip_ntohs(PB_TCP(__b)->flags) & 0x3fU)) & 0x20U) ? 1 : 0)
-#define PB_TCP_HDR_HAS_ECE(__b) ((((uint8_t)(__iip_ntohs(PB_TCP(__b)->flags) & 0x3fU)) & 0x40U) ? 1 : 0)
-#define PB_TCP_HDR_HAS_CWR(__b) ((((uint8_t)(__iip_ntohs(PB_TCP(__b)->flags) & 0x3fU)) & 0x80U) ? 1 : 0)
-#define PB_TCP_HDR_SET_LEN(__b, __l) do { PB_TCP(__b)->flags = (__iip_htons(((__l) << 12) | ((uint8_t)(__iip_ntohs(PB_TCP(__b)->flags) & 0x3fU)))); } while (0)
-#define PB_TCP_HDR_SET_FLAGS(__b, __f) do { PB_TCP(__b)->flags = (PB_TCP(__b)->flags & __iip_htons(~0x3fU)) | __iip_htons(__f); } while (0)
-#define PB_TCP_PAYLOAD(__b) ((uint8_t *)((uintptr_t) PB_TCP(__b) + PB_TCP_HDR_LEN(__b) * 4))
-#define PB_TCP_PAYLOAD_LEN(__b) ((uint16_t)(__iip_htons(PB_IP4(__b)->len_be) - (PB_IP4(__b)->vl & 0x0f) * 4 - PB_TCP_HDR_LEN(__b) * 4))
-#define PB_TCP_OPT(__b) ((uint8_t *)((uintptr_t) PB_TCP(__b) + sizeof(struct iip_tcp_hdr)))
-#define PB_TCP_OPTLEN(__b) (PB_TCP_HDR_LEN(__b) * 4 - sizeof(struct iip_tcp_hdr))
-#define PB_UDP(__b) ((struct iip_udp_hdr *)((uintptr_t) PB_IP4(__b) + (PB_IP4(__b)->vl & 0x0f) * 4))
-#define PB_UDP_PAYLOAD(__b) ((uint8_t *)((uintptr_t) PB_UDP(__b) + sizeof(struct iip_udp_hdr)))
-#define PB_UDP_PAYLOAD_LEN(__b) ((uint16_t)(__iip_ntohs(PB_UDP(__b)->len_be)))
-
-/* data structures */
-
-struct pb {
-	void *pkt;
-	void *buf;
-	void *ack_cb_pkt;
-	uint8_t flags;
-#define __IIP_PB_FLAGS_NEED_ACK_CB_PKT_FREE	(1U << 2)
-#define __IIP_PB_FLAGS_OPT_HAS_TS		(1U << 3)
-#define __IIP_PB_FLAGS_SACKED			(1U << 4)
-#define __IIP_PB_FLAGS_SACK_REPLY_SEND_ALL	(1U << 5)
-	void *orig_pkt; /* for no scatter gather mode */
-
-	uint32_t ts;
-	uint32_t a_cnt; /* arrival count */
-
+		uint8_t head[II_PB_DATA_HEAD_LEN];
+		uint8_t head_len;
+		IIP_PKT_P p;
+	} part_pkt[II_CONF_IPV4_FRAG_CNT_MAX];
 	struct {
-		uint32_t rto_ms;
-		uint16_t inc_head;
-		uint16_t dec_tail;
+		uint16_t info_flags;
+		uint32_t seq;
+		uint32_t ack_seq;
+		uint16_t flags;
+		uint16_t win;
+		uint16_t payload_len;
+		uint16_t sent_bytes;
+		uint32_t inc_head;
+		uint32_t dec_tail;
+		uint32_t urg_p;
+		uint32_t rx_cnt;
+		uint8_t sackbuf[28];
 		struct {
-			uint16_t sack_opt_off;
 			uint32_t ts[2];
+			uint8_t ws;
 		} opt;
 	} tcp;
-
-	struct {
-		uint16_t to_be_updated;
-		struct {
-			uint16_t increment_head;
-			uint16_t decrement_tail;
-		} range[0xffff /* max frame size*/ / 512 /* minimum mtu */];
-	} clone;
-
-	struct pb *prev[1];
-	struct pb *next[1];
 };
 
-#define __IIP_TCP_STATE_CLOSED	    (1)
-#define __IIP_TCP_STATE_SYN_SENT    (2)
-#define __IIP_TCP_STATE_SYN_RECVD   (3)
-#define __IIP_TCP_STATE_ESTABLISHED (4)
-#define __IIP_TCP_STATE_CLOSING	    (5)
-#define __IIP_TCP_STATE_FIN_WAIT1   (6)
-#define __IIP_TCP_STATE_FIN_WAIT2   (7)
-#define __IIP_TCP_STATE_TIME_WAIT   (8)
-#define __IIP_TCP_STATE_CLOSE_WAIT  (9)
-#define __IIP_TCP_STATE_LAST_ACK    (10)
+typedef struct ii_pb * ii_pb_ptr_t;
+#define II_PB_P ii_pb_ptr_t
 
-struct iip_tcp_conn {
-	uint8_t state;
-
-	uint16_t local_port_be;
-	uint16_t peer_port_be;
-	uint32_t local_ip4_be;
-	uint32_t peer_ip4_be;
-	uint8_t local_mac[IIP_CONF_L2ADDR_LEN_MAX];
-	uint8_t peer_mac[IIP_CONF_L2ADDR_LEN_MAX];
-
-	uint32_t seq_be;
-	uint32_t ack_seq_be;
-	uint16_t win_be;
-
-	/* management */
-	uint32_t acked_seq;
-	uint32_t ts; /* latest timestamp of peer host */
-	uint16_t peer_win;
-	uint32_t ack_seq_sent;
-	uint32_t seq_next_expected;
-	uint8_t dup_ack_received;
-	uint32_t time_wait_ts_ms;
-	uint32_t retrans_cnt;
-
-	uint8_t flags;
-#define __IIP_TCP_CONN_FLAGS_PEER_RX_FAILED	(1U << 5)
-#define __IIP_TCP_CONN_FLAGS_TIMED_OUT		(1U << 6) /* stackbench: closed for want of an answer, for the closed callback */
-
-	uint32_t do_ack_cnt;
-	uint32_t sent_seq_when_loss_detected;
-
-	uint32_t fin_ack_seq_be;
-
-	uint8_t ws;
-	uint8_t sack_ok;
-	uint16_t mss;
-
-	uint32_t a_cnt; /* arrival count */
-
-	struct { /* number of packet buffer (not in byte) for rx */
-		uint32_t limit; /* we should have 1GB (735439) as the max : 1GB / 1460 (mss) = 735439.6.. */
-		uint32_t used;
-	} rx_buf_cnt;
-
+struct ii_extent_queue {
+	uint8_t cnt;
 	struct {
-		uint16_t ssthresh;
-		uint16_t win;
-	} cc; /* congestion control */
+		uint32_t v;
+		uint16_t l;
+		uint32_t t;
+	} extent[II_CONF_EXTENT_QUEUE_SIZE];
+};
 
+#define II_TCP_CONN_FLAGS_ACK_PENDING (1U << 0)
+#define II_TCP_CONN_FLAGS_PEER_RX_FAILED (1U << 1)
+#define II_TCP_CONN_FLAGS_SET_PROBE (1U << 2)
+#define II_TCP_CONN_FLAGS_SIMULTANEOUS_OPEN (1U << 3)
+#define II_TCP_CONN_FLAGS_CLOSING (1U << 5)
+#define II_TCP_CONN_FLAGS_SENDER_SWS (1U << 6)
+#define II_TCP_CONN_FLAGS_FASTOPEN (1U << 7)
+#define II_TCP_CONN_FLAGS_ACK_PUSHED (1U << 8)
+#define II_TCP_CONN_FLAGS_SACK_OK (1U << 9)
+#define II_TCP_CONN_FLAGS_KEEPALIVE_ENABLED (1U << 10)
+#define II_TCP_CONN_FLAGS_OPT_SET_TS (1U << 11)
+#define II_TCP_CONN_FLAGS_RETRANSMIT (1U << 12)
+#define II_TCP_CONN_FLAGS_OPT_WS (1U << 13)
+#define II_TCP_CONN_FLAGS_NAGLE_DISABLED (1U << 14)
+#define II_TCP_CONN_FLAGS_CLOSE_RST (1U << 15)
+#define II_TCP_CONN_FLAGS_WIN_UPDATED (1U << 16)
+#define II_TCP_CONN_FLAGS_APP_ACCEPTED (1U << 17)
+
+#define II_DEFINE_RING(_obj_name, _type, _cnt) \
+struct ii_##_obj_name##__ring { \
+	uint16_t head; \
+	uint16_t tail; \
+	_type slot[_cnt]; \
+}; \
+/*@ \
+	requires \valid_read(ring); \
+	assigns \nothing; \
+	ensures \result == IIP_ERR_OK ==> \
+		(ring->head < sizeof(ring->slot) / sizeof(ring->slot[0])) \
+		&& (ring->tail < sizeof(ring->slot) / sizeof(ring->slot[0])); \
+ */ \
+static enum iip_rc ii_##_obj_name##_ring_validation(struct ii_##_obj_name##__ring *ring) \
+{ \
+	if (IE_UNLIKELY(ring->head >= sizeof(ring->slot) / sizeof(ring->slot[0]))) { \
+		return IIP_ERR_FATAL_SYS; \
+	} \
+	if (IE_UNLIKELY(ring->tail >= sizeof(ring->slot) / sizeof(ring->slot[0]))) { \
+		return IIP_ERR_FATAL_SYS; \
+	} \
+	return IIP_ERR_OK; \
+} \
+/*@ \
+	requires \valid_read(ring); \
+	requires ring->head < sizeof(ring->slot) / sizeof(ring->slot[0]); \
+	requires ring->tail < sizeof(ring->slot) / sizeof(ring->slot[0]); \
+	assigns \nothing; \
+	ensures \result < sizeof(ring->slot) / sizeof(ring->slot[0]); \
+ */ \
+static uint16_t ii_##_obj_name##_ring_num_used(struct ii_##_obj_name##__ring *ring) \
+{ \
+	if (ring->tail <= ring->head) \
+		return ring->head - ring->tail; \
+	else \
+		return sizeof(ring->slot) / sizeof(ring->slot[0]) + ring->head - ring->tail; \
+} \
+/*@ \
+	requires \valid_read(ring); \
+	requires ring->head < sizeof(ring->slot) / sizeof(ring->slot[0]); \
+	requires ring->tail < sizeof(ring->slot) / sizeof(ring->slot[0]); \
+	assigns \nothing; \
+	ensures \result < sizeof(ring->slot) / sizeof(ring->slot[0]); \
+ */ \
+static uint16_t ii_##_obj_name##_ring_num_usable(struct ii_##_obj_name##__ring *ring) \
+{ \
+	return sizeof(ring->slot) / sizeof(ring->slot[0]) - 1 - ii_##_obj_name##_ring_num_used(ring); \
+} \
+/*@ \
+	requires \valid(ring); \
+	assigns *ring; \
+	ensures \result == IIP_ERR_OK ==> ring->head < sizeof(ring->slot) / sizeof(ring->slot[0]) && ring->tail < sizeof(ring->slot) / sizeof(ring->slot[0]); \
+ */ \
+static enum iip_rc ii_##_obj_name##_ring_push(struct ii_##_obj_name##__ring *ring, _type _obj_id) \
+{ \
+	if (IE_UNLIKELY(ring->tail >= sizeof(ring->slot) / sizeof(ring->slot[0]))) { \
+		return IIP_ERR_FATAL_SYS; \
+	} \
+	if (IE_UNLIKELY(ring->head >= sizeof(ring->slot) / sizeof(ring->slot[0]))) { \
+		return IIP_ERR_FATAL_SYS; \
+	} \
+	if (IE_UNLIKELY(!ii_##_obj_name##_ring_num_usable(ring))) { \
+		return IIP_ERR_FATAL_MEM; \
+	} \
+	{ \
+		uint16_t next = ring->head + 1; \
+		if (next == sizeof(ring->slot) / sizeof(ring->slot[0])) \
+			next = 0; \
+		ring->slot[ring->head] = _obj_id; \
+		ring->head = next; \
+		return IIP_ERR_OK; \
+	} \
+} \
+/*@ \
+	requires \valid(ring); \
+	assigns *ring; \
+ */ \
+static enum iip_rc ii_##_obj_name##_ring_insert(struct ii_##_obj_name##__ring *ring, _type _obj_id, uint16_t idx) \
+{ \
+	if (IE_UNLIKELY(idx >= sizeof(ring->slot) / sizeof(ring->slot[0]))) { \
+		return IIP_ERR_FATAL_SYS; \
+	} \
+	if (IE_UNLIKELY(ring->tail >= sizeof(ring->slot) / sizeof(ring->slot[0]))) { \
+		return IIP_ERR_FATAL_SYS; \
+	} \
+	if (IE_UNLIKELY(ring->head >= sizeof(ring->slot) / sizeof(ring->slot[0]))) { \
+		return IIP_ERR_FATAL_SYS; \
+	} \
+	if (IE_UNLIKELY(!ii_##_obj_name##_ring_num_usable(ring))) { \
+		return IIP_ERR_FATAL_MEM; \
+	} \
+	{ \
+		IIP_PKT_CNT_T cnt = (idx <= ring->head ? (uint16_t) (ring->head - idx) : sizeof(ring->slot) / sizeof(ring->slot[0]) + ring->head - idx); \
+		{ \
+			uint16_t i; \
+			/*@ \
+				 loop invariant 0 <= i <= cnt; \
+				 loop assigns i, ring->slot[0 .. II_CONF_TCP_RING_SLOT_LEN - 1]; \
+				 loop variant i; \
+			 */ \
+			for (i = cnt; i > 0; i--) { \
+				uint16_t from = idx + i - 1; \
+				uint16_t to = idx + i; \
+				if (from >= sizeof(ring->slot) / sizeof(ring->slot[0])) \
+					from %= sizeof(ring->slot) / sizeof(ring->slot[0]); \
+				if (to >= sizeof(ring->slot) / sizeof(ring->slot[0])) \
+					to %= sizeof(ring->slot) / sizeof(ring->slot[0]); \
+				ring->slot[to] = ring->slot[from]; \
+			} \
+		} \
+		ring->slot[idx] = _obj_id; \
+		ring->head = ring->head + 1 == sizeof(ring->slot) / sizeof(ring->slot[0]) ? 0 : ring->head + 1; \
+		return IIP_ERR_OK; \
+	} \
+} \
+/*@ \
+	requires \valid(ring); \
+	requires \valid(_obj_id); \
+	requires \separated(ring, _obj_id); \
+	assigns *ring, *_obj_id; \
+	ensures \result == IIP_ERR_OK ==> ring->tail == \old(ring->tail); \
+	ensures \result == IIP_ERR_OK ==> ring->head == (\old(ring->head) != 0 ? \old(ring->head) - 1 : sizeof(ring->slot) / sizeof(ring->slot[0]) - 1); \
+	ensures \result == IIP_ERR_OK ==> (ring->tail <= ring->head ? ring->head - ring->tail : sizeof(ring->slot) / sizeof(ring->slot[0]) + ring->head - ring->tail) + 1 == \
+		(\old(ring->tail) <= \old(ring->head) ? \old(ring->head) - \old(ring->tail) : sizeof(ring->slot) / sizeof(ring->slot[0]) + \old(ring->head) - \old(ring->tail)); \
+ */ \
+static enum iip_rc ii_##_obj_name##_ring_pop(struct ii_##_obj_name##__ring *ring, _type *_obj_id) \
+{ \
+	if (IE_UNLIKELY(ring->tail >= sizeof(ring->slot) / sizeof(ring->slot[0]))) { \
+		return IIP_ERR_FATAL_SYS; \
+	} \
+	if (IE_UNLIKELY(ring->head >= sizeof(ring->slot) / sizeof(ring->slot[0]))) { \
+		return IIP_ERR_FATAL_SYS; \
+	} \
+	if (IE_UNLIKELY(ring->head == ring->tail)) { \
+		return IIP_ERR_FATAL_SYS; \
+	} \
+	{ \
+		uint16_t prev = (ring->head ? (uint16_t) (ring->head - 1) : sizeof(ring->slot) / sizeof(ring->slot[0]) - 1); \
+		*_obj_id = ring->slot[prev]; \
+		ring->head = prev; \
+		return IIP_ERR_OK; \
+	} \
+} \
+/*@ \
+	requires \valid(ring); \
+	requires \valid(_obj_id); \
+	requires \separated(ring, _obj_id); \
+	assigns *ring, *_obj_id; \
+	ensures \result == IIP_ERR_OK ==> ring->head == \old(ring->head); \
+	ensures \result == IIP_ERR_OK ==> ring->tail == (\old(ring->tail) != sizeof(ring->slot) / sizeof(ring->slot[0]) - 1 ? \old(ring->tail) + 1 : 0); \
+	ensures \result == IIP_ERR_OK ==> (ring->tail <= ring->head ? ring->head - ring->tail : sizeof(ring->slot) / sizeof(ring->slot[0]) + ring->head - ring->tail) + 1 == \
+		(\old(ring->tail) <= \old(ring->head) ? \old(ring->head) - \old(ring->tail) : sizeof(ring->slot) / sizeof(ring->slot[0]) + \old(ring->head) - \old(ring->tail)); \
+ */ \
+static enum iip_rc ii_##_obj_name##_ring_pull(struct ii_##_obj_name##__ring *ring, _type *_obj_id) \
+{ \
+	if (IE_UNLIKELY(ring->tail >= sizeof(ring->slot) / sizeof(ring->slot[0]))) { \
+		return IIP_ERR_FATAL_SYS; \
+	} \
+	if (IE_UNLIKELY(ring->head >= sizeof(ring->slot) / sizeof(ring->slot[0]))) { \
+		return IIP_ERR_FATAL_SYS; \
+	} \
+	if (IE_UNLIKELY(ring->head == ring->tail)) { \
+		return IIP_ERR_FATAL_SYS; \
+	} \
+	{ \
+		uint16_t next = (ring->tail == sizeof(ring->slot) / sizeof(ring->slot[0]) - 1 ? 0 : ring->tail + 1); \
+		*_obj_id = ring->slot[ring->tail]; \
+		ring->tail = next; \
+		return IIP_ERR_OK; \
+	} \
+}
+
+#define II_DEFINE_POOL(_obj_name, _type, _cnt) \
+struct ii_##_obj_name##__pool { \
+	uint32_t used_cnt; \
+	uint32_t queue[_cnt]; \
+	_type array[_cnt]; \
+}; \
+/*@ \
+	requires \valid_read(pool); \
+	requires \valid_read(_obj); \
+	requires \exists integer i; 0 <= i < (sizeof(pool->queue) / sizeof(pool->queue[0])) && &pool->array[i] == _obj; \
+	assigns \nothing; \
+	ensures \result < (sizeof(pool->queue) / sizeof(pool->queue[0])); \
+ */ \
+static uint32_t ii_idx_##_obj_name(struct ii_##_obj_name##__pool *pool, _type *_obj) \
+{ \
+	return (uint32_t)(_obj - pool->array); \
+} \
+/*@ \
+	requires \valid(pool); \
+	requires \exists integer i; 0 <= i < (sizeof(pool->queue) / sizeof(pool->queue[0])) && &pool->array[i] == _obj; \
+	assigns *pool \from _obj; \
+	ensures \result == IIP_ERR_OK ==> 0 <= pool->used_cnt < (sizeof(pool->queue) / sizeof(pool->queue[0])); \
+ */ \
+static enum iip_rc ii_free_##_obj_name(struct ii_##_obj_name##__pool *pool, _type *_obj) \
+{ \
+	if (IE_UNLIKELY(pool->used_cnt > sizeof(pool->queue) / sizeof(pool->queue[0]))) { \
+		return IIP_ERR_FATAL_SYS; \
+	} \
+	if (IE_UNLIKELY(pool->used_cnt == 0)) { \
+		return IIP_ERR_FATAL_SYS; \
+	} \
+	{ \
+		uint32_t _obj_id = ii_idx_##_obj_name(pool, _obj); \
+		pool->used_cnt = pool->used_cnt - 1; \
+		pool->queue[pool->used_cnt] = _obj_id; \
+	} \
+	return IIP_ERR_OK; \
+} \
+/*@ \
+	requires \valid(pool); \
+	requires \valid(_obj); \
+	requires \separated(pool, _obj); \
+	assigns pool->used_cnt, *_obj \from pool->queue[pool->used_cnt]; \
+	ensures \result == IIP_ERR_OK ==> \exists integer i; 0 <= i < (sizeof(pool->queue) / sizeof(pool->queue[0])) && &pool->array[i] == *_obj; \
+	ensures \result == IIP_ERR_OK ==> pool->used_cnt <= (sizeof(pool->queue) / sizeof(pool->queue[0])); \
+*/ \
+static enum iip_rc ii_alloc_##_obj_name(struct ii_##_obj_name##__pool *pool, _type **_obj) \
+{ \
+	if (IE_UNLIKELY(pool->used_cnt > sizeof(pool->queue) / sizeof(pool->queue[0]))) { \
+		return IIP_ERR_FATAL_SYS; \
+	} \
+	if (IE_UNLIKELY(pool->used_cnt == sizeof(pool->queue) / sizeof(pool->queue[0]))) { \
+		return IIP_ERR_FATAL_MEM; \
+	} \
+	{ \
+		uint32_t _obj_id = pool->queue[pool->used_cnt]; \
+		if (_obj_id >= _cnt) { \
+			return IIP_ERR_FATAL_SYS; \
+		} \
+		*_obj = &pool->array[_obj_id]; \
+	} \
+	pool->used_cnt++; \
+	return IIP_ERR_OK; \
+}
+
+II_DEFINE_RING(pb, uint16_t, II_CONF_TCP_RING_SLOT_LEN)
+/*@ logic integer f_pb_ring_num_used(struct ii_pb__ring *ring) =
+	(ring->tail <= ring->head ? ring->head - ring->tail : sizeof(ring->slot) / sizeof(ring->slot[0]) + ring->head - ring->tail); */
+
+#ifndef IIP_TCP_CONN_STRUCT_EXTRA
+#define IIP_TCP_CONN_STRUCT_EXTRA
+#endif
+
+struct ii_tcp_conn {
+	uint8_t src_mac[II_ETH_ADDR_LEN];
+	uint8_t dst_mac[II_ETH_ADDR_LEN];
+	uint32_t src_ip[4];
+	uint32_t dst_ip[4];
+	uint16_t src_port;
+	uint16_t dst_port;
+	uint32_t flags;
+	uint8_t state;
+	uint8_t dup_ack_received;
+	uint8_t retrans_cnt;
+	uint8_t retrans_r1;
+	uint8_t retrans_r2;
+	uint32_t rx_cnt;
+	uint8_t my_ws;
+	uint8_t ws;
+	uint8_t diffserv;
+	uint16_t mss;
+	uint16_t path_mtu;
+	uint32_t seq_next_expected;
+	uint32_t ack_seq_pushed;
+	uint32_t ack_seq_xmitted;
+	uint32_t iss;
+	uint32_t ts;
+	uint32_t retx_bytes;
+	uint32_t seq;
+	uint32_t ack_seq;
+	uint32_t acked_seq;
+	uint32_t flow_win;
+	uint16_t peer_win;
+	uint32_t peer_win_seq;
+	uint32_t peer_win_ack;
+	uint16_t max_peer_win;
+	uint32_t sent_seq;
+	uint32_t sent_seq_when_loss_detected;
+	uint32_t fin_ack_seq;
+	uint32_t time_wait_ts_ms;
+	uint32_t keepalive_ts;
+	uint32_t keepalive_interval_ms;
+	uint32_t rto_ms;
+	uint32_t rto_expire;
+	uint32_t snd_sws_ts;
+	IIP_TCP_CONN_STRUCT_EXTRA;
+	uint32_t probe_ts;
+	uint32_t probe_rto_ms;
+	struct ii_pb__ring tx_ring;
+	struct ii_pb__ring sent_ring;
+	struct ii_pb__ring pending_ring;
+	struct ii_extent_queue sack;
+	struct {
+		uint32_t capacity;
+		uint32_t used;
+		uint32_t adv_cnt;
+	} buf;
 	struct {
 		uint32_t srtt; /* smoothed RTT estimator */
 		uint32_t rttvar; /* smoothed mean RTT estimator */
 	} rtt;
-
-	void *opaque;
-
-	struct pb *tcp_sack_rx[2];
-
-	struct pb *head[5][2]; /* 0: rx, 1: tx, 2: tx sent, 3: tx retrans, 4: rx out-of-order */
-
-	struct iip_tcp_conn *prev[2];
-	struct iip_tcp_conn *next[2];
+	struct {
+		uint32_t win;
+		uint32_t ssthresh;
+		uint32_t acked_bytes;
+	} cc;
+	struct {
+		uint8_t len;
+		uint8_t buf[16];
+	} fastopen_cookie;
 };
 
-/* head[2] is sent sequence space, unlike seq_be which includes queued TX.
- * ACKed entries remain linked until the end of the current RX batch. */
-static uint8_t __iip_tcp_has_sent_unacked(struct iip_tcp_conn *conn, void *opaque)
-{
-	uint32_t end, unacked;
-	__iip_assert(!!conn->head[2][0] == !!conn->head[2][1]);
-	if (!conn->head[2][0])
-		return 0;
-	end = __iip_ntohl(PB_TCP(conn->head[2][1]->buf)->seq_be)
-		+ PB_TCP_PAYLOAD_LEN(conn->head[2][1]->buf)
-		+ PB_TCP_HDR_HAS_SYN(conn->head[2][1]->buf)
-		+ PB_TCP_HDR_HAS_FIN(conn->head[2][1]->buf);
-	unacked = end - conn->acked_seq;
-	return unacked != 0 && unacked < 2147483648U;
-}
+typedef struct ii_tcp_conn * ii_tcp_conn_ptr_t;
+#define IIP_TCP_CONN_P ii_tcp_conn_ptr_t
+#define IIP_TCP_SEQ_INT_T uint32_t
 
-struct workspace {
+II_DEFINE_POOL(pb, struct ii_pb, II_CONF_POOL_NUM_PB)
+II_DEFINE_POOL(tcp_conn, struct ii_tcp_conn, II_CONF_POOL_NUM_TCP_CONN)
+
+struct iip_workspace {
+	struct ii_pb__pool pbs;
+	struct ii_tcp_conn__pool tcp_conns;
+	struct ii_pb ipv4_frag[II_CONF_IPV4_FRAG_ARRAY_LEN];
+	uint32_t now_ms;
 	struct {
-		struct pb *ip4_rx_fragment[2];
-	} queue;
-	struct {
-		uint32_t p_cnt;
-		struct pb *p[2];
-		struct iip_tcp_conn *conn[2];
-#ifdef IIP_CONF_TCP_OOO_PB_RESERVE
-		uint64_t ooo_reserve_drops; /* stackbench: see IIP_CONF_TCP_OOO_PB_RESERVE */
-#endif
-	} pool;
+		uint32_t pkt_ts;
+		uint32_t iss;
+		uint32_t conns_ht[IIP_CONF_TCP_CONN_HT_SIZE];
+		struct {
+			uint16_t cnt;
+			uint16_t conn_id[II_CONF_POOL_NUM_TCP_CONN];
+		} used_conns;
+	} tcp;
 	struct {
 		uint32_t prev_fast;
 		uint32_t prev_slow;
 		uint32_t prev_very_slow;
 	} timer;
-	struct {
-		uint32_t iss; /* initial send sequence number */
-		uint32_t pkt_ts;
-		struct iip_tcp_conn *conns[2];
-		struct iip_tcp_conn *conns_ht[IIP_CONF_TCP_CONN_HT_SIZE][2];
-		struct iip_tcp_conn *closed_conns[2];
-	} tcp;
-
-	struct {
-		uint32_t prev_print_ts;
-		struct {
-			uint32_t rx_pkt;
-			uint32_t rx_pkt_dupack;
-			uint32_t rx_pkt_keepalive;
-			uint32_t rx_pkt_winupdate;
-			uint32_t tx_pkt;
-			uint32_t tx_pkt_re;
-			uint32_t fc_stop;
-			uint32_t cc_stop;
-			uint32_t th_stop;
-		} tcp;
-	} monitor;
 };
 
-/* pb allocator */
+typedef struct iip_workspace * iip_mem_ptr_t;
+#define IIP_MEM_P iip_mem_ptr_t
 
-static void __iip_free_pb(struct workspace *s, struct pb *p, void *opaque)
-{
-	if (p->flags & __IIP_PB_FLAGS_NEED_ACK_CB_PKT_FREE)
-		iip_ops_pkt_free(p->ack_cb_pkt, opaque);
-	iip_ops_pkt_free(p->pkt, opaque);
-	if (p->orig_pkt)
-		iip_ops_pkt_free(p->orig_pkt, opaque);
-	__iip_memset(p, 0, sizeof(struct pb));
-#define __iip_enqueue_obj_top(__queue, __obj, __x) \
-	do { \
-		(__obj)->prev[__x] = (__obj)->next[__x] = NULL; \
-		if (!((__queue)[0])) { \
-			(__queue)[0] = (__queue)[1] = (__obj); \
-		} else { \
-			(__queue)[0]->prev[__x] = (__obj); \
-			(__obj)->next[__x] = (__queue)[0]; \
-			(__queue)[0] = (__obj); \
-		} \
-	} while (0)
-	__iip_enqueue_obj_top(s->pool.p, p, 0);
-#undef __iip_enqueue_obj_top
-	s->pool.p_cnt++;
-}
+#define II_PB(_pb_id) (*(_pb_id))
+#define II_TCP_CONN(_conn_id) (*(_conn_id))
 
-static struct pb *__iip_alloc_pb(struct workspace *s, void *pkt, void *opaque)
-{
-	struct pb *p = s->pool.p[0];
-	__iip_assert(p);
-	__iip_assert(pkt);
-	__iip_dequeue_obj(s->pool.p, p, 0);
-	p->pkt = pkt;
-	p->buf = iip_ops_pkt_get_data(p->pkt, opaque);
-	s->pool.p_cnt--;
-	return p;
-}
+static int iip_run(IIP_MEM_P w, IIP_PKT_P pkt[], IIP_PKT_CNT_T cnt, uint32_t *next_us, IIP_OPAQUE_P opaque);
+static int iip_tcp_ipv4_ethernet_connect(IIP_MEM_P w,
+		uint8_t src_mac[II_ETH_ADDR_LEN], uint32_t src_ipv4_be, uint16_t src_port_be,
+		uint8_t dst_mac[II_ETH_ADDR_LEN], uint32_t dst_ipv4_be, uint16_t dst_port_be,
+		IIP_PKT_P *pkt, IIP_PKT_CNT_T cnt, uint8_t *fastopen_cookie_buf, uint8_t fastopen_cookie_len,
+		IIP_OPAQUE_P opaque);
+static int iip_tcp_close(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, IIP_OPAQUE_P opaque);
+static int iip_tcp_send(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, IIP_PKT_P pkts[], IIP_PKT_CNT_T cnt, IIP_OPAQUE_P opaque);
+static int iip_tcp_rxbuf_consumed(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, IIP_TCP_SEQ_INT_T consumed, IIP_OPAQUE_P opaque);
+static int iip_arp_ethernet_request(IIP_MEM_P w, uint8_t local_mac[II_ETH_ADDR_LEN], uint32_t local_ip4_be, uint32_t target_ip4_be, IIP_OPAQUE_P opaque);
 
-static struct pb *__iip_clone_pb(struct workspace *s, struct pb *orig, void *opaque)
-{
-	struct pb *p = s->pool.p[0];
-	__iip_assert(p);
-	__iip_dequeue_obj(s->pool.p, p, 0);
-	p->pkt = iip_ops_pkt_clone(orig->pkt, opaque);
-	__iip_assert(p->pkt);
-	if (orig->ack_cb_pkt) {
-		p->ack_cb_pkt = iip_ops_pkt_clone(orig->ack_cb_pkt, opaque);
-		__iip_assert(p->ack_cb_pkt);
-	}
-	if (orig->orig_pkt) {
-		p->orig_pkt = iip_ops_pkt_clone(orig->orig_pkt, opaque);
-		__iip_assert(p->orig_pkt);
-	}
-	p->buf = orig->buf;
-	p->flags = orig->flags;
-	p->ts = orig->ts;
-	p->a_cnt = orig->a_cnt;
-	__iip_memcpy(&p->tcp, &orig->tcp, sizeof(p->tcp));
-	__iip_memcpy(&p->clone, &orig->clone, sizeof(p->clone));
-	/* we do not touch queue entity */
-	s->pool.p_cnt--;
-	return p;
-}
-
-/* exported utilitiy functions */
-
-static uint32_t iip_workspace_size(void)
-{
-	return sizeof(struct workspace);
-}
-
-static uint32_t iip_pb_size(void)
-{
-	return sizeof(struct pb);
-}
-
-static uint32_t iip_tcp_conn_size(void)
-{
-	return sizeof(struct iip_tcp_conn);
-}
-
-static void iip_add_pb(void *_mem, void *_p)
-{
-	__iip_enqueue_obj(((struct workspace *) _mem)->pool.p, (struct pb *) _p, 0);
-	((struct workspace *) _mem)->pool.p_cnt++;
-}
-
-static void iip_add_tcp_conn(void *_mem, void *_conn)
-{
-	__iip_enqueue_obj(((struct workspace *) _mem)->pool.conn, (struct iip_tcp_conn *) _conn, 0);
-}
-
-/* protocol stack implementation */
-
-static void iip_arp_request(void *_mem,
-			    uint8_t local_mac[],
-			    uint32_t local_ip4_be,
-			    uint32_t target_ip4_be,
-			    void *opaque)
-{
-	void *out_pkt = iip_ops_pkt_alloc(opaque);
-	__iip_assert(out_pkt);
-	{
-		uint8_t bc_mac[IIP_CONF_L2ADDR_LEN_MAX];
-		iip_ops_l2_broadcast_addr(bc_mac, opaque);
-		iip_ops_l2_hdr_craft(out_pkt, local_mac, bc_mac, __iip_htons(0x0806), opaque);
-	}
-	{
-		struct iip_arp_hdr *arph = PB_ARP(iip_ops_pkt_get_data(out_pkt, opaque));
-		arph->hw_be = __iip_htons(0x0001);
-		arph->proto_be = __iip_htons(0x0800);
-		arph->lhw = iip_ops_arp_lhw(opaque);
-		arph->lproto = iip_ops_arp_lproto(opaque);
-		arph->op_be = __iip_htons(0x0001);
-		__iip_memcpy(PB_ARP_HW_SENDER(iip_ops_pkt_get_data(out_pkt, opaque)), local_mac, 6);
-		__iip_memset(PB_ARP_HW_TARGET(iip_ops_pkt_get_data(out_pkt, opaque)), 0, 6);
-		__iip_memcpy(PB_ARP_IP_SENDER(iip_ops_pkt_get_data(out_pkt, opaque)), (uint8_t *) &local_ip4_be, 4);
-		__iip_memcpy(PB_ARP_IP_TARGET(iip_ops_pkt_get_data(out_pkt, opaque)), (uint8_t *) &target_ip4_be, 4);
-		iip_ops_pkt_set_len(out_pkt, iip_ops_l2_hdr_len(out_pkt, opaque) + sizeof(struct iip_arp_hdr) + arph->lhw * 2 + arph->lproto * 2, opaque);
-	}
-	iip_ops_l2_push(out_pkt, opaque);
-	{ /* unused */
-		(void) _mem;
-	}
-}
-
-/* stackbench: whether p, at the head of head[2], ends beyond a peer window of win (unscaled) */
-static uint8_t __iip_tcp_beyond_window(const struct iip_tcp_conn *conn, const struct pb *p, uint16_t win, void *opaque)
-{
-	return ((uint32_t) win << conn->ws) < __iip_ntohl(PB_TCP(p->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(p->buf) - conn->acked_seq;
-}
-
-/* stackbench: the retransmission timeout a segment sent now gets */
-static uint32_t __iip_tcp_rto_ms(const struct iip_tcp_conn *conn)
-{
-	uint32_t rto_ms = (conn->rtt.srtt + 4 * conn->rtt.rttvar) * 200 /* tick is incremented every 200 ms by fast timer */;
-	if (!rto_ms)
-		return 200U;
-	return 60000U /* 60 sec */ < rto_ms ? 60000U : rto_ms;
-}
-
-/* stackbench: the receive window's free segments, 0 once the application holds
- * more than the limit: the window counts segments of the MSS, so smaller ones
- * the peer may send within the advertised bytes can pass the count */
-static uint32_t __iip_tcp_rx_buf_free(const struct iip_tcp_conn *conn)
-{
-	return conn->rx_buf_cnt.used < conn->rx_buf_cnt.limit ? conn->rx_buf_cnt.limit - conn->rx_buf_cnt.used : 0;
-}
-
-/* Allocation-free construction shared by normal TX and close-only control packets. */
-static inline __attribute__((always_inline)) void __iip_tcp_craft(struct workspace *s,
-		struct iip_tcp_conn *conn, struct pb *out_p, void *pkt,
-		uint16_t payload_len, uint8_t syn, uint8_t ack, uint8_t fin, uint8_t rst,
-		uint16_t tcp_flags, uint8_t *sackbuf, void *opaque)
-{
-	iip_ops_l2_hdr_craft(out_p->pkt, conn->local_mac, conn->peer_mac, __iip_htons(0x0800), opaque);
-	{
-		struct iip_ip4_hdr *ip4h = PB_IP4(out_p->buf);
-		ip4h->vl = (4 /* ver ipv4 */ << 4) | (sizeof(struct iip_ip4_hdr) / 4 /* len in octet */);
-		ip4h->len_be = __iip_htons(sizeof(struct iip_ip4_hdr) + __iip_round_up(sizeof(struct iip_tcp_hdr) + (syn ? 4 + 3 + (IIP_CONF_TCP_OPT_SACK_OK ? 2 : 0) : 0) + (sackbuf ? sackbuf[1] : 0) + (IIP_CONF_TCP_TIMESTAMP_ENABLE ? 10 : 0), 4) + payload_len);
-		ip4h->tos = 0;
-		ip4h->id_be = 0; /* no ip4 fragment */
-		ip4h->off_be = 0; /* no ip4 fragment */
-		ip4h->ttl = IIP_CONF_IP4_TTL;
-		ip4h->proto = 6; /* tcp */
-		ip4h->src_be = conn->local_ip4_be;
-		ip4h->dst_be = conn->peer_ip4_be;
-		ip4h->csum_be = 0;
-		if (!iip_ops_nic_feature_offload_ip4_tx_checksum(opaque)) { /* ip4 csum */
-			uint8_t *_b[1]; _b[0] = (uint8_t *) ip4h;
-			{
-				uint16_t _l[1]; _l[0] = (uint16_t) ((ip4h->vl & 0x0f) * 4);
-				ip4h->csum_be = __iip_htons(__iip_netcsum16(_b, _l, 1, 0));
-			}
-		} else
-			iip_ops_nic_offload_ip4_tx_checksum_mark(out_p->pkt, opaque);
-	}
-	__iip_assert(conn->rx_buf_cnt.limit < (1U << 30) /* 1GB limit : RFC 7323 */ / IIP_CONF_TCP_OPT_MSS);
-	{
-		struct iip_tcp_hdr *tcph = PB_TCP(out_p->buf);
-		tcph->src_be = conn->local_port_be;
-		tcph->dst_be = conn->peer_port_be;
-		tcph->seq_be = conn->seq_be;
-		tcph->ack_seq_be = conn->ack_seq_be;
-		tcph->flags = 0;
-		PB_TCP_HDR_SET_LEN(out_p->buf, __iip_round_up(sizeof(struct iip_tcp_hdr) + (syn ? 4 + 3 + (IIP_CONF_TCP_OPT_SACK_OK ? 2 : 0) : 0) + (sackbuf ? sackbuf[1] : 0) + (IIP_CONF_TCP_TIMESTAMP_ENABLE ? 10 : 0), 4) / 4);
-		PB_TCP_HDR_SET_FLAGS(out_p->buf, (syn ? 0x02U : 0) | (ack ? 0x10U : 0) | (rst ? 0x04U : 0) | (fin ? 0x01U : 0) | tcp_flags);
-		tcph->win_be = __iip_htons((uint16_t) ((__iip_tcp_rx_buf_free(conn) * IIP_CONF_TCP_OPT_MSS) >> IIP_CONF_TCP_OPT_WS));
-		tcph->urg_p_be = 0;
-		tcph->csum_be = 0;
-		{
-			uint8_t *optbuf = PB_TCP_OPT(out_p->buf), optlen = 0;
-			{
-				if (syn) { /* mss */
-					optbuf[optlen + 0] = 2;
-					optbuf[optlen + 1] = 4;
-					*((uint16_t *) &(optbuf[optlen + 2])) = __iip_htons(IIP_CONF_TCP_OPT_MSS);
-					optlen += optbuf[optlen + 1];
-				}
-				if (syn) { /* window scale */
-					optbuf[optlen + 0] = 3;
-					optbuf[optlen + 1] = 3;
-					__iip_assert(IIP_CONF_TCP_OPT_WS < 15); /* RFC 7323 */
-					optbuf[optlen + 2] = IIP_CONF_TCP_OPT_WS;
-					optlen += optbuf[optlen + 1];
-				}
-				if (syn && IIP_CONF_TCP_OPT_SACK_OK) { /* sack ok */
-					optbuf[optlen + 0] = 4;
-					optbuf[optlen + 1] = 2;
-					optlen += optbuf[optlen + 1];
-				}
-				if (sackbuf) { /* sack */
-					__iip_memcpy(&optbuf[optlen], sackbuf, sackbuf[1]);
-					optlen += sackbuf[1];
-				}
-				if (IIP_CONF_TCP_TIMESTAMP_ENABLE) { /* time stamp */
-					optbuf[optlen + 0] = 8;
-					optbuf[optlen + 1] = 10;
-					((uint32_t *) &optbuf[optlen + 2])[0] = __iip_htonl(s->tcp.pkt_ts);
-					((uint32_t *) &optbuf[optlen + 2])[1] = __iip_htonl(conn->ts);
-					optlen += optbuf[optlen + 1];
-				}
-				__iip_assert(PB_TCP_HDR_LEN(out_p->buf) == __iip_round_up(sizeof(struct iip_tcp_hdr) + optlen, 4) / 4); /* we already have configured */
-			}
-			__iip_memset(&optbuf[optlen], 0, PB_TCP_HDR_LEN(out_p->buf) * 4 - optlen);
-		}
-		if (!iip_ops_nic_feature_offload_tcp_tx_checksum(opaque)) {
-			struct iip_l4_ip4_pseudo_hdr _pseudo;
-			_pseudo.ip4_src_be = conn->local_ip4_be;
-			_pseudo.ip4_dst_be = conn->peer_ip4_be;
-			_pseudo.pad = 0;
-			_pseudo.proto = 6;
-			_pseudo.len_be = __iip_htons(PB_TCP_HDR_LEN(out_p->buf) * 4 + payload_len);
-			{
-				uint8_t *_b[3]; _b[0] = (uint8_t *) &_pseudo; _b[1] = (uint8_t *) tcph; _b[2] = (pkt ? (uint8_t *) iip_ops_pkt_get_data(pkt, opaque) : NULL);
-				{
-					uint16_t _l[3]; _l[0] = sizeof(_pseudo); _l[1] = (uint16_t) (PB_TCP_HDR_LEN(out_p->buf) * 4); _l[2] = payload_len;
-					tcph->csum_be = __iip_htons(__iip_netcsum16(_b, _l, 3, 0));
-				}
-			}
-		} else
-			iip_ops_nic_offload_tcp_tx_checksum_mark(out_p->pkt, opaque); /* relies on the value of tcp hdr len on packet buf */
-	}
-
-	if (iip_ops_nic_feature_offload_tx_scatter_gather(opaque)) {
-		if (pkt) iip_ops_pkt_scatter_gather_chain_append(out_p->pkt, pkt, opaque);
-		iip_ops_pkt_set_len(out_p->pkt, iip_ops_l2_hdr_len(out_p->pkt, opaque) + (PB_IP4(out_p->buf)->vl & 0x0f) * 4 + PB_TCP_HDR_LEN(out_p->buf) * 4, opaque);
-	} else {
-		if (pkt) __iip_memcpy(PB_TCP_PAYLOAD(out_p->buf), iip_ops_pkt_get_data(pkt, opaque), payload_len);
-		iip_ops_pkt_set_len(out_p->pkt, iip_ops_l2_hdr_len(out_p->pkt, opaque) + (PB_IP4(out_p->buf)->vl & 0x0f) * 4 + PB_TCP_HDR_LEN(out_p->buf) * 4 + payload_len, opaque);
-		if (pkt) out_p->orig_pkt = pkt;
-	}
-
-}
-
-static uint16_t __iip_tcp_push(struct workspace *s,
-			       struct iip_tcp_conn *conn, void *_pkt,
-			       uint8_t syn, uint8_t ack, uint8_t fin, uint8_t rst,
-			       uint16_t tcp_flags,
-			       uint8_t *sackbuf, void *opaque)
-{
-	void *pkt;
-	struct pb *out_p;
-	uint16_t total_payload_len = (_pkt ? iip_ops_pkt_get_len(_pkt, opaque) : 0), payload_len = total_payload_len, pushed_payload_len = 0, frag_cnt = 0;
-again:
-	frag_cnt++;
-	pkt = _pkt;
-	out_p = __iip_alloc_pb(s, iip_ops_pkt_alloc(opaque), opaque);
-	if (!iip_ops_nic_feature_offload_tcp_tx_tso(opaque)) {
-		uint16_t l = (conn->mss < 536 ? 536 : conn->mss) - (0 /* size of ip option */ + __iip_round_up((syn ? 4 + 3 + (IIP_CONF_TCP_OPT_SACK_OK ? 2 : 0) : 0) + (sackbuf ? sackbuf[1] : 0) + (IIP_CONF_TCP_TIMESTAMP_ENABLE ? 10 : 0), 4)) /* size of tcp option */;
-		payload_len = (l < (uint16_t) (total_payload_len - pushed_payload_len) ? l : total_payload_len - pushed_payload_len);
-		if (payload_len != total_payload_len) {
-			__iip_assert((pkt = iip_ops_pkt_clone(_pkt, opaque)) != NULL);
-			iip_ops_pkt_increment_head(pkt, pushed_payload_len, opaque);
-			iip_ops_pkt_set_len(pkt, payload_len, opaque);
-		}
-	}
-	__iip_tcp_craft(s, conn, out_p, pkt, payload_len, syn, ack, fin, rst, tcp_flags, sackbuf, opaque);
-
-	conn->seq_be = __iip_htonl(__iip_ntohl(conn->seq_be) + payload_len + syn + fin);
-	if (ack)
-		conn->ack_seq_sent = __iip_ntohl(PB_TCP(out_p->buf)->ack_seq_be);
-
-	if (iip_ops_nic_feature_offload_tcp_tx_tso(opaque))
-		iip_ops_nic_offload_tcp_tx_tso_mark(out_p->pkt, opaque);
-
-	__iip_enqueue_obj(conn->head[1], out_p, 0);
-
-	pushed_payload_len += payload_len;
-	if (pushed_payload_len != total_payload_len)
-		goto again;
-	else {
-		out_p->ack_cb_pkt = _pkt;
-		if (1 < frag_cnt)
-			out_p->flags |= __IIP_PB_FLAGS_NEED_ACK_CB_PKT_FREE;
-	}
-
-	return 0;
-}
-
-static uint16_t iip_tcp_send(void *_mem, void *_handle, void *pkt, uint16_t tcp_flags, void *opaque)
-{
-	struct iip_tcp_conn *conn = (struct iip_tcp_conn *) _handle;
-	if (conn->state != __IIP_TCP_STATE_ESTABLISHED
-#ifdef IIP_CONF_TCP_HOLD_FIN
-			&& conn->state != __IIP_TCP_STATE_CLOSE_WAIT
 #endif
-			)
-		return 0;
-	return __iip_tcp_push((struct workspace *) _mem, conn, pkt, 0, 1, 0, 0, tcp_flags, NULL, opaque);
-}
 
-static uint16_t iip_tcp_close(void *_mem, void *_handle, void *opaque)
-{
-	struct iip_tcp_conn *conn = (struct iip_tcp_conn *) _handle;
-	if (conn->state == __IIP_TCP_STATE_ESTABLISHED
-#ifdef IIP_CONF_TCP_HOLD_FIN
-			|| conn->state == __IIP_TCP_STATE_CLOSE_WAIT
-#endif
-			) {
-		conn->state = (conn->state == __IIP_TCP_STATE_ESTABLISHED ? __IIP_TCP_STATE_FIN_WAIT1 : __IIP_TCP_STATE_LAST_ACK);
-		IIP_OPS_DEBUG_PRINTF("%p: TCP_STATE_FIN_WAIT1 or TCP_STATE_LAST_ACK\n", (void *) conn);
-		{
-			uint16_t ret = __iip_tcp_push((struct workspace *) _mem, conn, NULL, 0, 1, 1, 0, 0, NULL, opaque);
-			conn->fin_ack_seq_be = conn->seq_be;
-			return ret;
-		}
-	} else
-		return 0;
-}
+#ifndef SKIP_IIP_IMPLEMENTATION
 
-/* Live native handle, matching workspace/port opaque, owning thread only.
- * Call between iip_run calls, never from a native callback.
- * Success leaves the handle/opaque alive until the next native closed callback.
- * Closed may release application opaque, not the native handle/queued packets.
- * No ack callbacks are invented: native closed cleanup owns all queued PBs.
- * ALREADY_CLOSED is idempotent only until reclamation; never reuse a stale handle.
- * RESET_QUEUED means L2 took ownership, not that the peer received the reset.
+#ifndef IIP_OPS_DEBUG_PRINTF
+/*@
+	assigns \nothing;
  */
-enum {
-	IIP_TCP_ABORT_RESET_QUEUED = 0,
-	IIP_TCP_ABORT_ALREADY_CLOSED = 1,
-	IIP_TCP_ABORT_LOCAL_ONLY = 2,
-	IIP_TCP_ABORT_NO_MEMORY = -1,
-	IIP_TCP_ABORT_INVALID = -2
-};
+int printf_nothing(const char *format, ...) { (void) format; return 0; }
+#define IIP_OPS_DEBUG_PRINTF printf_nothing
+#endif
+#ifndef IIP_OPS_ERROR_FATAL_EXT
+#define IIP_OPS_ERROR_FATAL_EXT() do { } while (0)
+#endif
+#ifndef IIP_OPS_ERROR_FATAL_SYS
+#define IIP_OPS_ERROR_FATAL_SYS() do { } while (0)
+#endif
+#ifndef IIP_OPS_ERROR_FATAL_MEM
+#define IIP_OPS_ERROR_FATAL_MEM() do { } while (0)
+#endif
 
-static inline int iip_tcp_abort(void *_mem, void *_handle, void *opaque)
+#ifndef IIP_OPS_PKT_VALID
+#define IIP_OPS_PKT_VALID() do { iip_ret_bool = true; } while (0)
+#endif
+#ifndef IIP_OPS_PKT_ALLOC
+#define IIP_OPS_PKT_ALLOC() do { iip_ret_int = 0; } while (0)
+#endif
+#ifndef IIP_OPS_PKT_FREE
+#define IIP_OPS_PKT_FREE() do { iip_ret_int = 0; } while (0)
+#endif
+#ifndef IIP_OPS_PKT_DATA_READ
+#define IIP_OPS_PKT_DATA_READ() do { iip_ret_long = 0; } while (0)
+#endif
+#ifndef IIP_OPS_PKT_DATA_WRITE
+#define IIP_OPS_PKT_DATA_WRITE() do { iip_ret_long = 0; } while (0)
+#endif
+#ifndef IIP_OPS_PKT_GET_LEN
+#define IIP_OPS_PKT_GET_LEN() do { iip_ret_len = 0; } while (0)
+#endif
+#ifndef IIP_OPS_PKT_SET_LEN
+#define IIP_OPS_PKT_SET_LEN() do { iip_ret_int = 0; (void) len; } while (0)
+#endif
+#ifndef IIP_OPS_PKT_SCATTER_GATHER_APPEND
+#define IIP_OPS_PKT_SCATTER_GATHER_APPEND() do { iip_ret_int = 0; } while (0)
+#endif
+#ifndef IIP_OPS_NIC_FEATURE_OFFLOAD_TX_SCATTER_GATHER
+#define IIP_OPS_NIC_FEATURE_OFFLOAD_TX_SCATTER_GATHER() do { iip_ret_bool = false; } while (0)
+#endif
+#ifndef IIP_OPS_PKT_GET_CAPACITY
+#define IIP_OPS_PKT_GET_CAPACITY() do { iip_ret_len = 0; } while (0)
+#endif
+#ifndef IIP_OPS_PKT_CLONE
+#define IIP_OPS_PKT_CLONE() do { iip_ret_int = 0; } while (0)
+#endif
+#ifndef IIP_OPS_ETHERNET_ADDR_MATCH
+#define IIP_OPS_ETHERNET_ADDR_MATCH() do { iip_ret_bool = true; } while (0)
+#endif
+#ifndef IIP_OPS_ETHERNET_HDR_CRAFT
+#define IIP_OPS_ETHERNET_HDR_CRAFT() do { iip_ret_int = 0; } while (0)
+#endif
+#ifndef IIP_OPS_ETHERNET_PUSH
+#define IIP_OPS_ETHERNET_PUSH() do { iip_ret_int = 0; } while (0)
+#endif
+#ifndef IIP_OPS_ETHERNET_FLUSH
+#define IIP_OPS_ETHERNET_FLUSH() do { iip_ret_int = 0; } while (0)
+#endif
+#ifndef IIP_OPS_IPV4_ADDR_MATCH
+#define IIP_OPS_IPV4_ADDR_MATCH() do { iip_ret_bool = true; } while (0)
+#endif
+#ifndef IIP_OPS_IPV4_TCP_INPUT_FILTER
+#define IIP_OPS_IPV4_TCP_INPUT_FILTER() do { iip_ret_bool = false; } while (0)
+#endif
+#ifndef IIP_OPS_TCP_ICMP_RECEIVED_ERROR
+#define IIP_OPS_TCP_ICMP_RECEIVED_ERROR() do { iip_ret_int = (conn_id->flags % 2) ? 1 : 0; } while (0)
+#endif
+
+#ifndef IIP_OPS_ARP_ETHERNET_REPLY
+#define IIP_OPS_ARP_ETHERNET_REPLY() do { iip_ret_int = 0; } while (0)
+#endif
+#ifndef IIP_OPS_TCP_ACCEPT
+#define IIP_OPS_TCP_ACCEPT() do { iip_ret_bool = true; } while (0)
+#endif
+#ifndef IIP_OPS_TCP_CLOSED
+#define IIP_OPS_TCP_CLOSED() do { iip_ret_int = 0; } while (0)
+#endif
+#ifndef IIP_OPS_TCP_CONNECTED
+#define IIP_OPS_TCP_CONNECTED() do { iip_ret_int = 0; (void) opaque; } while (0)
+#endif
+#ifndef IIP_OPS_TCP_ACCEPTED
+#define IIP_OPS_TCP_ACCEPTED() do { iip_ret_int = 0; } while (0)
+#endif
+#ifndef IIP_OPS_TCP_URGENT
+#define IIP_OPS_TCP_URGENT() do { iip_ret_int = 0; } while (0)
+#endif
+#ifndef IIP_OPS_TCP_FASTOPEN_REQUEST
+#define IIP_OPS_TCP_FASTOPEN_REQUEST() do { iip_ret_int = 0; } while (0)
+#endif
+#ifndef IIP_OPS_TCP_PAYLOAD
+#define IIP_OPS_TCP_PAYLOAD() do { iip_ret_int = 0; (void) opaque; } while (0)
+#endif
+#ifndef IIP_OPS_TCP_STATE_CLOSE_WAIT
+#define IIP_OPS_TCP_STATE_CLOSE_WAIT() do { iip_ret_int = 0; } while (0)
+#endif
+#ifndef IIP_OPS_TCP_IPV4_FASTOPEN_CHECK
+#define IIP_OPS_TCP_IPV4_FASTOPEN_CHECK() do { iip_ret_bool = false; } while (0)
+#endif
+#ifndef IIP_OPS_TCP_FASTOPEN_REQUEST
+#define IIP_OPS_TCP_FASTOPEN_REQUEST() do { iip_ret_int = 0; } while (0)
+#endif
+#ifndef IIP_OPS_UDP_PAYLOAD
+#define IIP_OPS_UDP_PAYLOAD() do { iip_ret_int = 0; } while (0)
+#endif
+#ifndef IIP_OPS_TCP_IP_NEGATIVE_ADVICE
+#define IIP_OPS_TCP_IP_NEGATIVE_ADVICE() do { iip_ret_int = 0; } while (0)
+#endif
+#ifndef IIP_OPS_IPV4_RX_CHECKSUM
+#define IIP_OPS_IPV4_RX_CHECKSUM() do { (void) opaque; } while (0)
+#endif
+#ifndef IIP_OPS_IPV4_TX_CHECKSUM
+#define IIP_OPS_IPV4_TX_CHECKSUM() do { (void) opaque; } while (0)
+#endif
+#ifndef IIP_OPS_TCP_RX_CHECKSUM
+#define IIP_OPS_TCP_RX_CHECKSUM() do { (void) opaque; } while (0)
+#endif
+#ifndef IIP_OPS_UDP_RX_CHECKSUM
+#define IIP_OPS_UDP_RX_CHECKSUM() do { (void) opaque; } while (0)
+#endif
+#ifndef IIP_OPS_TCP_TX_SKIP_SW_CHECKSUM
+#define IIP_OPS_TCP_TX_SKIP_SW_CHECKSUM() do { iip_ret_bool = false; } while (0)
+#endif
+#ifndef IIP_OPS_UDP_ACCEPT
+#define IIP_OPS_UDP_ACCEPT() do { iip_ret_bool = true; } while (0)
+#endif
+#ifndef IIP_OPS_UDP_TX_SKIP_SW_CHECKSUM
+#define IIP_OPS_UDP_TX_SKIP_SW_CHECKSUM() do { iip_ret_bool = false; } while (0)
+#endif
+#ifndef IIP_OPS_TCP_CONN_INIT
+/* can be used for iss setting */
+#define IIP_OPS_TCP_CONN_INIT() do { } while (0)
+#endif
+#ifndef IIP_OPS_IPV4_OPT_SEND
+#define IIP_OPS_IPV4_OPT_SEND() do { iip_ret_int = 0; } while (0)
+#endif
+#ifndef II_HOOK_TX_IPV4_ETHERNET
+#define II_HOOK_TX_IPV4_ETHERNET() do { (void) opaque; } while (0)
+#endif
+#ifndef II_HOOK_TX_IPV4_ETHERNET_ZERO_COPY
+#define II_HOOK_TX_IPV4_ETHERNET_ZERO_COPY() do { (void) opaque; } while (0)
+#endif
+#ifndef II_HOOK_TCP_IPV4_ETHERNET_CONNECT
+#define II_HOOK_TCP_IPV4_ETHERNET_CONNECT() do { (void) opaque; } while (0)
+#endif
+
+/*@ logic integer f_ntohs{L}(integer x) = (uint16_t)(((uint32_t) x & 0xff) << 8) | (((uint32_t) x >> 8) & 0xff); */
+/*@ logic integer f_htons{L}(integer x) = f_ntohs{L}(x); */
+/*@ logic integer f_ntohl{L}(integer x) = (uint32_t)((x & 0xff000000) >> 24) | (uint32_t)((x & 0xff0000) >> 8) | (uint32_t)((x & 0xff00) << 8) | (uint32_t)((x & 0xff) << 24); */
+/*@ logic integer f_htonl{L}(integer x) = f_ntohl{L}(x); */
+
+/*@ logic integer f_read_uint16{L}(uint8_t * buf) = (uint16_t)(((uint32_t) buf[1] << 8) | (uint32_t) buf[0]); */
+/*@ logic integer f_read_uint32{L}(uint8_t * buf) = (uint32_t)(((uint64_t) buf[3] << 24) | ((uint64_t) buf[2] << 16) | ((uint64_t) buf[1] << 8) | (uint64_t) buf[0]); */
+
+/*@ logic integer f_extract_ipv4_version{L}(uint8_t * buf) = buf[0] >> 4; */
+/*@ logic integer f_extract_ipv4_hdr_len{L}(uint8_t * buf) = (buf[0] % 16) * 4; */
+/*@ logic integer f_extract_ipv4_more_flag{L}(uint8_t * buf) = (buf[6] & 0x20); */
+/*@ logic integer f_extract_ipv4_reserved_flag{L}(uint8_t * buf) = (buf[6] & 0x80); */
+/*@ logic integer f_extract_ipv4_proto{L}(uint8_t * buf) = buf[9]; */
+/*@ logic integer f_extract_ipv4_tot_len{L}(uint8_t * buf) = f_ntohs((uint16_t)(((uint32_t) buf[3] << 8) | (uint32_t) buf[2])); */
+/*@ logic integer f_extract_ipv4_payload_len{L}(uint8_t * buf) = f_extract_ipv4_tot_len{L}(buf) - f_extract_ipv4_hdr_len{L}(buf); */
+/*@ logic integer f_extract_ipv4_off{L}(uint8_t * buf) = ((uint32_t)(((uint32_t) f_ntohs(f_read_uint16(&buf[6])) & 0x1fff) << 3) & 0xffff); */
+/*@ logic integer f_extract_ipv4_id{L}(uint8_t *buf) = f_ntohs(f_read_uint16(&buf[4])); */
+/*@ logic integer f_extract_ipv4_src_be{L}(uint8_t *buf) = f_read_uint32(&buf[12]); */
+/*@ logic integer f_extract_ipv4_dst_be{L}(uint8_t *buf) = f_read_uint32(&buf[16]); */
+
+/*@
+	requires \valid_read(opaque);
+	assigns \nothing;
+	ensures \result ==> f_iip_ops_pkt_valid(pkt, opaque);
+ */
+static bool ii_call_pkt_valid(IIP_PKT_P pkt, IIP_OPAQUE_P opaque)
 {
-	struct workspace *s = (struct workspace *) _mem;
-	struct iip_tcp_conn *conn = (struct iip_tcp_conn *) _handle;
-	struct pb *out_p = NULL;
-	void *clone_pkt = NULL;
-	int ret = IIP_TCP_ABORT_LOCAL_ONLY;
-	if (!s || !conn || conn->state < __IIP_TCP_STATE_CLOSED || conn->state > __IIP_TCP_STATE_LAST_ACK)
-		return IIP_TCP_ABORT_INVALID;
-	if (conn->state == __IIP_TCP_STATE_CLOSED)
-		return IIP_TCP_ABORT_ALREADY_CLOSED;
-	/* SYN_SENT has no peer sequence to acknowledge; TIME_WAIT is already shut. */
-	if (conn->state != __IIP_TCP_STATE_SYN_SENT && conn->state != __IIP_TCP_STATE_TIME_WAIT) {
-		struct iip_tcp_conn wire_conn;
-		struct pb *p;
-		void *pkt;
-		if (!s->pool.p[0])
-			return IIP_TCP_ABORT_NO_MEMORY;
-		pkt = iip_ops_pkt_alloc(opaque);
-		if (!pkt)
-			return IIP_TCP_ABORT_NO_MEMORY;
-		/* This owner exclusively owns the PB pool; reserve its actual head. */
-		out_p = __iip_alloc_pb(s, pkt, opaque);
-		__iip_memcpy(&wire_conn, conn, sizeof(wire_conn));
-		/* Native seq_be includes unsent data/FIN/SYN. SND.NXT on the wire
-		 * stops at the first unsent sequence-consuming segment, not the tail
-		 * of the application's queued writes. Retransmits consume no new seq.
-		 * Sent-but-unacked data may still be lost: like any TCP reset this
-		 * cannot promise peer acceptance (including RFC 5961 challenge ACK).
+	bool iip_ret_bool;
+	IIP_OPS_PKT_VALID();
+	return iip_ret_bool;
+	{ /* unsused */
+		(void) pkt;
+		(void) opaque;
+	}
+}
+
+/*@
+	requires \valid_read(opaque);
+	requires f_iip_ops_pkt_valid(pkt, opaque);
+	requires 0 < len;
+	requires \valid(buf + (0 .. len - 1));
+	assigns buf[0 .. len - 1] \from *opaque;
+ */
+static long ii_call_pkt_data_read(IIP_PKT_P pkt, uint8_t *buf, IIP_PKT_LEN_T len, IIP_PKT_LEN_T off, IIP_OPAQUE_P opaque)
+{
+	long iip_ret_long;
+	IIP_OPS_PKT_DATA_READ();
+	return iip_ret_long;
+	{ /* unsused */
+		(void) pkt;
+		(void) buf;
+		(void) len;
+		(void) off;
+		(void) opaque;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires f_iip_ops_pkt_valid(pkt, opaque);
+	requires 0 < len;
+	requires \valid_read(buf + (0 .. len - 1));
+	assigns *opaque;
+ */
+static long ii_call_pkt_data_write(IIP_PKT_P pkt, const uint8_t *buf, IIP_PKT_LEN_T len, IIP_PKT_LEN_T off, IIP_OPAQUE_P opaque)
+{
+	long iip_ret_long;
+	IIP_OPS_PKT_DATA_WRITE();
+	return iip_ret_long;
+	{ /* unsused */
+		(void) pkt;
+		(void) buf;
+		(void) len;
+		(void) off;
+		(void) opaque;
+	}
+}
+
+/*@
+	requires \valid_read(opaque);
+	requires f_iip_ops_pkt_valid(pkt, opaque);
+	assigns \nothing;
+	ensures \result == f_iip_ops_pkt_get_len(pkt, opaque);
+ */
+static IIP_PKT_LEN_T ii_call_pkt_get_len(IIP_PKT_P pkt, IIP_OPAQUE_P opaque)
+{
+	IIP_PKT_LEN_T iip_ret_len;
+	IIP_OPS_PKT_GET_LEN();
+	return iip_ret_len;
+	{ /* unsused */
+		(void) pkt;
+		(void) opaque;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires f_iip_ops_pkt_valid(pkt, opaque);
+	assigns *opaque;
+ */
+static int ii_call_pkt_set_len(IIP_PKT_P pkt, IIP_PKT_LEN_T len, IIP_OPAQUE_P opaque)
+{
+	int iip_ret_int;
+	IIP_OPS_PKT_SET_LEN();
+	return iip_ret_int;
+	{ /* unsused */
+		(void) pkt;
+		(void) opaque;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires f_iip_ops_pkt_valid(head_pkt, opaque);
+	requires f_iip_ops_pkt_valid(tail_pkt, opaque);
+	assigns *opaque;
+ */
+static int ii_call_pkt_scatter_gather_chain_append(IIP_PKT_P head_pkt, IIP_PKT_P tail_pkt, IIP_OPAQUE_P opaque)
+{
+	int iip_ret_int;
+	IIP_OPS_PKT_SCATTER_GATHER_APPEND();
+	return iip_ret_int;
+	{ /* unsused */
+		(void) head_pkt;
+		(void) tail_pkt;
+		(void) opaque;
+	}
+}
+
+/*@
+	requires \valid_read(opaque);
+	requires f_iip_ops_pkt_valid(pkt, opaque);
+	assigns \nothing;
+	ensures \result == f_iip_ops_pkt_get_capacity(pkt, opaque);
+ */
+static IIP_PKT_LEN_T ii_call_pkt_get_capacity(IIP_PKT_P pkt, IIP_OPAQUE_P opaque)
+{
+	IIP_PKT_LEN_T iip_ret_len;
+	IIP_OPS_PKT_GET_CAPACITY();
+	return iip_ret_len;
+	{ /* unsused */
+		(void) pkt;
+		(void) opaque;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(pkt);
+	requires \separated(pkt, opaque);
+	assigns *pkt, *opaque;
+	ensures \result == 0 ==> f_iip_ops_pkt_valid(*pkt, opaque);
+ */
+static int ii_call_pkt_alloc(IIP_PKT_P *pkt, IIP_OPAQUE_P opaque)
+{
+	int iip_ret_int;
+	IIP_OPS_PKT_ALLOC();
+	return iip_ret_int;
+	{ /* unsused */
+		(void) pkt;
+		(void) opaque;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires f_iip_ops_pkt_valid(pkt, opaque);
+	assigns *opaque;
+ */
+static int ii_call_pkt_free(IIP_PKT_P pkt, IIP_OPAQUE_P opaque)
+{
+	int iip_ret_int;
+	IIP_OPS_PKT_FREE();
+	return iip_ret_int;
+	{ /* unsused */
+		(void) pkt;
+		(void) opaque;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(cloned_pkt);
+	requires \separated(opaque, cloned_pkt);
+	requires f_iip_ops_pkt_valid(pkt, opaque);
+	assigns *cloned_pkt, *opaque;
+	ensures \result == 0 ==> f_iip_ops_pkt_valid(*cloned_pkt, opaque);
+ */
+static int ii_call_pkt_clone(IIP_PKT_P pkt, IIP_PKT_P *cloned_pkt, IIP_OPAQUE_P opaque)
+{
+	int iip_ret_int;
+	IIP_OPS_PKT_CLONE();
+	return iip_ret_int;
+	{ /* unsused */
+		(void) pkt;
+		(void) cloned_pkt;
+		(void) opaque;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires f_iip_ops_pkt_valid(pkt, opaque);
+	assigns *opaque;
+ */
+static int ii_call_ethernet_push(IIP_PKT_P pkt, IIP_OPAQUE_P opaque)
+{
+	int iip_ret_int;
+	IIP_OPS_ETHERNET_PUSH();
+	return iip_ret_int;
+	{ /* unsused */
+		(void) pkt;
+		(void) opaque;
+	}
+}
+
+/*@
+	requires \valid_read(opaque);
+	requires \valid(buf + (0 .. 13));
+	requires \valid_read(dst_addr + (0 .. 5));
+	assigns buf[0 .. 13];
+ */
+static int ii_call_ethernet_hdr_craft(uint8_t *buf, const uint8_t dst_addr[], uint16_t proto_be, IIP_OPAQUE_P opaque)
+{
+	int iip_ret_int;
+	IIP_OPS_ETHERNET_HDR_CRAFT();
+	return iip_ret_int;
+	{ /* unsused */
+		(void) buf;
+		(void) dst_addr;
+		(void) proto_be;
+		(void) opaque;
+	}
+}
+
+/*@
+  requires \valid_read(buf + (0 .. 1));
+  assigns \nothing;
+  ensures \result == f_read_uint16(buf);
+ */
+static uint16_t ii_read_uint16(const uint8_t *buf)
+{
+	return (uint16_t)(((uint32_t) buf[1] << 8) | (uint32_t) buf[0]);
+}
+
+/*@
+	requires \valid(buf + (0 .. 1));
+	assigns buf[0 .. 1] \from val;
+ */
+static void ii_write_uint16(uint8_t *buf, uint16_t val)
+{
+	buf[1] = val >> 8;
+	buf[0] = val & 0xff;
+}
+
+/*@
+	requires \valid_read(buf + (0 .. 3));
+	assigns \nothing;
+	ensures \result == f_read_uint32(buf);
+ */
+static uint32_t ii_read_uint32(const uint8_t *buf)
+{
+	return (uint32_t)(((uint64_t) buf[3] << 24) | ((uint64_t) buf[2] << 16) | ((uint64_t) buf[1] << 8) | (uint64_t) buf[0]);
+}
+
+/*@
+	requires \valid(buf + (0 .. 3));
+	assigns buf[0 .. 3] \from val;
+ */
+static void ii_write_uint32(uint8_t *buf, uint32_t val)
+{
+	buf[3] = val >> 24;
+	buf[2] = (val & 0xffffff) >> 16;
+	buf[1] = (val & 0xffff) >> 8;
+	buf[0] = val & 0xff;
+}
+
+/*@
+	assigns \nothing;
+	ensures \result == f_ntohs(x);
+ */
+static uint16_t ii_ntohs(uint16_t x)
+{
+	return (uint16_t)(((uint32_t) x & 0xff) << 8) | (((uint32_t) x >> 8) & 0xff);
+}
+
+/*@
+	assigns \nothing;
+	ensures \result == f_htons(x);
+ */
+static uint16_t ii_htons(uint16_t x)
+{
+	return ii_ntohs(x);
+}
+
+/*@
+	assigns \nothing;
+	ensures \result == f_ntohl(x);
+ */
+static uint32_t ii_ntohl(uint32_t x)
+{
+	return ((x & 0xff000000) >> 24) | ((x & 0xff0000) >> 8) | ((x & 0xff00) << 8) | ((x & 0xff) << 24);
+}
+
+/*@
+	assigns \nothing;
+	ensures \result == f_htonl(x);
+ */
+static uint32_t ii_htonl(uint32_t x)
+{
+	return ii_ntohl(x);
+}
+
+/*@ logic integer f_seq_ordered{L}(uint32_t a, uint32_t b) = (b != a && (uint32_t)(b - a) < 0x80000000) ? true : false; */
+/*@
+	assigns \nothing;
+	ensures \result == f_seq_ordered(a, b);
+ */
+static bool ii_seq_ordered(uint32_t a, uint32_t b)
+{
+	if (a == b)
+		return false;
+	if (b - a >= 0x80000000)
+		return false;
+	else
+		return true;
+}
+
+/*@
+	requires \valid(eq);
+	assigns *eq;
+ */
+static enum iip_rc ii_extent_queue_remove(struct ii_extent_queue *eq, uint8_t idx)
+{
+	if (IE_UNLIKELY(!eq->cnt)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (IE_UNLIKELY(eq->cnt > II_CONF_EXTENT_QUEUE_SIZE)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (IE_UNLIKELY(idx >= eq->cnt)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		if (eq->cnt > 1) {
+			uint8_t i;
+			/*@
+				loop invariant idx <= i <= eq->cnt - 1;
+				loop assigns i, eq->extent[idx .. eq->cnt - 2] \from eq->extent[idx + 1 .. eq->cnt - 1];
+				loop variant eq->cnt - 1 - i;
+				*/
+			for (i = idx; i < eq->cnt - 1; i++)
+				eq->extent[i] = eq->extent[i + 1];
+		}
+		eq->cnt--;
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid(eq);
+	assigns *eq;
+ */
+static enum iip_rc ii_extent_queue_insert(struct ii_extent_queue *eq, uint8_t idx, uint32_t v, uint16_t l, uint32_t t)
+{
+	if (IE_UNLIKELY(eq->cnt > II_CONF_EXTENT_QUEUE_SIZE)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (IE_UNLIKELY(eq->cnt == II_CONF_EXTENT_QUEUE_SIZE)) {
+		IIP_OPS_ERROR_FATAL_MEM(); return IIP_ERR_FATAL_MEM;
+	}
+	if (IE_UNLIKELY(idx > eq->cnt)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		if (eq->cnt > 0 && idx != eq->cnt) {
+			uint8_t i = eq->cnt - 1;
+			/*@
+				loop invariant idx <= i <= eq->cnt - 1;
+				loop assigns i, eq->extent[idx + 1 .. eq->cnt] \from eq->extent[idx .. eq->cnt - 1];
+				loop variant i - idx;
+				*/
+			while (1) {
+				eq->extent[i + 1] = eq->extent[i];
+				if (i == idx)
+					break;
+				i--;
+			}
+		}
+		eq->extent[idx].v = v;
+		eq->extent[idx].l = l;
+		eq->extent[idx].t = t;
+		eq->cnt++;
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid(eq);
+	assigns *eq;
+ */
+static enum iip_rc ii_extent_queue_add(uint32_t rx_cnt, struct ii_extent_queue *eq, uint32_t val, uint32_t len, uint32_t ts)
+{
+	if (IE_UNLIKELY(eq->cnt > II_CONF_EXTENT_QUEUE_SIZE)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (IE_UNLIKELY(eq->cnt == II_CONF_EXTENT_QUEUE_SIZE))
+		return IIP_ERR_BUF_FULL;
+	{
+		uint32_t v = val;
+		uint16_t l = len;
+		uint32_t t = ts;
+		uint8_t max_loop = eq->cnt + 1, loop_cnt = 0;
+		/*@
+			loop invariant 0 <= loop_cnt <= max_loop;
+			loop assigns v, l, t, loop_cnt, *eq;
+			loop variant max_loop - loop_cnt;
 		 */
-		for (p = conn->head[1][0]; p; p = p->next[0]) {
-			if (PB_TCP_PAYLOAD_LEN(p->buf) || PB_TCP_HDR_HAS_SYN(p->buf) || PB_TCP_HDR_HAS_FIN(p->buf)) {
-				wire_conn.seq_be = PB_TCP(p->buf)->seq_be;
+		do {
+			uint8_t i, continue_loop = 0, cnt = eq->cnt;
+			if (cnt > II_CONF_EXTENT_QUEUE_SIZE) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			/*@
+				loop invariant 0 <= loop_cnt <= max_loop;
+				loop invariant 0 <= i <= cnt <= II_CONF_EXTENT_QUEUE_SIZE;
+				loop assigns i, continue_loop, v, l, t, *eq;
+				loop variant cnt - i;
+			 */
+			for (i = 0; i < cnt; i++) {
+				if (v == eq->extent[i].v) {
+					/*
+					 *      v
+					 *      |---- l ------
+					 *
+					 *   eq->v
+					 *      |---- eq->l --
+					 *
+					 */
+					if (v + l == eq->extent[i].v + eq->extent[i].l) {
+						/* exactly same */
+						break;
+					} else if (ii_seq_ordered(v + l, eq->extent[i].v + l)) {
+						/*
+						 *      v
+						 *      |---- l ------|
+						 *
+						 *   eq->v
+						 *      |---- eq->l -----|
+						 *
+						 */
+						break;
+					} else {
+						/*
+						 *      v
+						 *      |---- l ---------|
+						 *
+						 *   eq->v
+						 *      |---- eq->l ---|
+						 *
+						 */
+						if (rx_cnt - eq->extent[i].t < rx_cnt - t)
+							t = eq->extent[i].t;
+						if (IE_UNLIKELY(ii_extent_queue_remove(eq, i) != IIP_ERR_OK)) {
+							IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+						}
+						continue_loop = 1;
+						continue;
+					}
+				} else if (ii_seq_ordered(v, eq->extent[i].v)) {
+					/*
+					 *      v
+					 *      |---- l ------
+					 *
+					 *       eq->v
+					 *          |---- eq->l --
+					 *
+					 */
+					if (ii_seq_ordered(v + l, eq->extent[i].v)) {
+						/*
+						 *      v
+						 *      |---- l --|
+						 *
+						 *                  eq->v
+						 *                     |---- eq->l --
+						 *
+						 */
+						if (IE_UNLIKELY(ii_extent_queue_insert(eq, i, v, l, t) != IIP_ERR_OK)) {
+							IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+						}
+						break;
+					} else {
+						if (ii_seq_ordered(v + l, eq->extent[i].v + eq->extent[i].l)) {
+							/*
+							 *      v
+							 *      |---- l -----|
+							 *
+							 *         eq->v
+							 *            |---- eq->l --|
+							 *
+							 */
+							eq->extent[i].l = eq->extent[i].v + eq->extent[i].l - v;
+							eq->extent[i].v = v;
+							if (rx_cnt - eq->extent[i].t > rx_cnt - t)
+								eq->extent[i].t = t;
+							break;
+						} else {
+							/*
+							 *      v
+							 *      |---- l ------------|
+							 *
+							 *         eq->v
+							 *            |-- eq->l --|
+							 *
+							 */
+							if (rx_cnt - eq->extent[i].t < rx_cnt - t)
+								t = eq->extent[i].t;
+							if (IE_UNLIKELY(ii_extent_queue_remove(eq, i) != IIP_ERR_OK)) {
+								IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+							}
+							continue_loop = 1;
+							break;
+						}
+					}
+				} else {
+					/*
+					 *         v
+					 *         |---- l ------
+					 *
+					 *   eq->v
+					 *      |---- eq->l --
+					 *
+					 */
+					if (ii_seq_ordered(eq->extent[i].v + eq->extent[i].l, v)) {
+						/*
+						 *                   v
+						 *                   |--- l --
+						 *
+						 *   eq->v
+						 *      |- eq->l --|
+						 *
+						 */
+						continue;
+					} else {
+						/*
+						 *            v
+						 *            |--- l --|
+						 *
+						 *   eq->v
+						 *      |- eq->l --|
+						 *
+						 */
+						l = v + l - eq->extent[i].v;
+						v = eq->extent[i].v;
+						if (rx_cnt - eq->extent[i].t < rx_cnt - t)
+							t = eq->extent[i].t;
+						if (IE_UNLIKELY(ii_extent_queue_remove(eq, i) != IIP_ERR_OK)) {
+							IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+						}
+						continue_loop = 1;
+						break;
+					}
+				}
+			}
+			if (i == eq->cnt) {
+				if (IE_UNLIKELY(ii_extent_queue_insert(eq, i, v, l, t) != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				break;
+			}
+			if (!continue_loop)
+				break;
+			loop_cnt++;
+		} while (loop_cnt < max_loop);
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(eq);
+	assigns *eq;
+ */
+static enum iip_rc ii_extent_queue_shrink(struct ii_extent_queue *eq, uint32_t to)
+{
+	if (IE_UNLIKELY(eq->cnt > II_CONF_EXTENT_QUEUE_SIZE)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		uint8_t max_loop = eq->cnt, loop_cnt = 0;
+		/*@
+			loop invariant 0 <= loop_cnt <= max_loop;
+			loop assigns loop_cnt, *eq;
+			loop variant max_loop - loop_cnt;
+		 */
+		do {
+			uint8_t i, cnt = eq->cnt;
+			if (IE_UNLIKELY(cnt > II_CONF_EXTENT_QUEUE_SIZE)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}	
+			/*@
+				loop invariant 0 <= loop_cnt <= max_loop;
+				loop invariant 0 <= i <= cnt <= II_CONF_EXTENT_QUEUE_SIZE;
+				loop assigns i, *eq;
+				loop variant cnt - i;
+			*/
+			for (i = 0; i < cnt; i++) {
+				if (ii_seq_ordered(to, eq->extent[i].v)) {
+					/*
+					 * to
+					 *    |--------------|
+					 */
+					break;
+				} else {
+					/*
+					 *     to
+					 *  |----------
+					 */
+					if (ii_seq_ordered(to, eq->extent[i].v + eq->extent[i].l)) {
+						/*
+						 *     to
+						 *  |----------|
+						 */
+						eq->extent[i].l = eq->extent[i].v + eq->extent[i].l - to;
+						eq->extent[i].v = to;
+						break;
+					} else {
+						/*
+						 *                to
+						 *  |----------|
+						 */
+						ii_extent_queue_remove(eq, i);
+					}
+				}
+			}
+			loop_cnt++;
+		} while (loop_cnt < max_loop);
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(pb);
+	requires \separated(pb, opaque);
+	assigns pb->cnt, *opaque;
+ */
+static enum iip_rc ii_free_pkts(struct ii_pb *pb, IIP_OPAQUE_P opaque)
+{
+	if (pb->cnt > II_CONF_IPV4_FRAG_CNT_MAX) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (!pb->cnt)
+		return IIP_ERR_OK;
+	/*@
+		loop invariant 0 <= pb->cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+		loop assigns pb->cnt, *opaque;
+		loop variant pb->cnt;
+	 */
+	while (pb->cnt) {
+		if (IE_UNLIKELY(!ii_call_pkt_valid(pb->part_pkt[pb->cnt - 1].p, opaque))) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		if (IE_UNLIKELY(ii_call_pkt_free(pb->part_pkt[pb->cnt - 1].p, opaque))) {
+			IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+		}
+		pb->cnt--;
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \separated(w, opaque);
+	assigns w->pbs, *opaque;
+ */
+static enum iip_rc ii_free_pb_and_pkt(IIP_MEM_P w, II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	if (II_PB(pb_id).cnt && II_PB(pb_id).cnt <= II_CONF_IPV4_FRAG_CNT_MAX) {
+		enum iip_rc rc = ii_free_pkts(&II_PB(pb_id), opaque);
+		if (rc != IIP_ERR_OK)
+			return rc;
+	}
+	if (IE_UNLIKELY(ii_free_pb(&w->pbs, pb_id) != IIP_ERR_OK)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires 0 < cnt ==> \valid_read(buf + (0 .. cnt - 1));
+	requires 0 < cnt ==> \valid_read(len + (0 .. cnt - 1));
+	requires \forall integer i; 0 <= i < cnt ==> 0 < len[i] ==> \valid_read(buf[i] + (0 .. len[i] - 1));
+	assigns \nothing;
+ */
+static uint16_t ii_csum16(const uint8_t *buf[], const uint16_t len[], IIP_PKT_CNT_T cnt, uint16_t base)
+{
+	uint64_t r = 0; uint16_t n; uint8_t k;
+	/*@
+		loop invariant 0 <= n <= cnt;
+		loop invariant 0 <= k <= 1;
+		loop assigns r, n, k;
+		loop variant cnt - n;
+	 */
+	for (n = 0, k = 0; n < cnt; n++) {
+		uint16_t i;
+		/*@
+			loop invariant 0 <= n <= cnt;
+			loop invariant 0 <= k <= 1;
+			loop invariant 0 <= i <= len[n] + 1;
+			loop assigns r, i, k;
+			loop variant len[n] - i;
+		 */
+		for (i = 0; i < len[n]; ) {
+			if ((k == 1) || (len[n] - i == 1)) {
+				uint16_t v = buf[n][i] & 0x00ff;
+				if (k == 0) {
+					v = ((uint32_t) v << 8) & 0xffff;
+					k = 1;
+				} else {
+					k = 0;
+				}
+				r += v;
+				i += 1;
+			} else {
+				uint16_t v = ii_read_uint16(&buf[n][i]);
+				r += ii_htons(v);
+				i += 2;
+			}
+		}
+	}
+	r -= base;
+	r = (r >> 16) + (r & 0x0000ffff);
+	r = (r >> 16) + r;
+	return (uint16_t)~((uint16_t) r);
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_TCP_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+ */
+static uint16_t ii_extract_tcp_src_be(const uint8_t *buf)
+{
+	return ii_read_uint16(buf);
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_TCP_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+ */
+static uint16_t ii_extract_tcp_dst_be(const uint8_t *buf)
+{
+	return ii_read_uint16(buf + 2);
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_TCP_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+ */
+static uint32_t ii_extract_tcp_seq_be(const uint8_t *buf)
+{
+	return ii_read_uint32(buf + 4);
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_TCP_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+ */
+static uint32_t ii_extract_tcp_ack_seq_be(const uint8_t *buf)
+{
+	return ii_read_uint32(buf + 8);
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_TCP_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+ */
+static uint32_t ii_extract_tcp_flags(const uint8_t *buf)
+{
+	return ii_read_uint16(buf + 12);
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_TCP_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+ */
+static uint32_t ii_extract_tcp_win_be(const uint8_t *buf)
+{
+	return ii_read_uint16(buf + 14);
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_TCP_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+ */
+static uint32_t ii_extract_tcp_csum_be(const uint8_t *buf)
+{
+	return ii_read_uint16(buf + 16);
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_TCP_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+ */
+static uint32_t ii_extract_tcp_urg_p_be(const uint8_t *buf)
+{
+	return ii_read_uint16(buf + 18);
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+	ensures \result == f_extract_ipv4_version(buf);
+ */
+static uint8_t ii_extract_ipv4_version(const uint8_t *buf)
+{
+	return buf[0] >> 4;
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+	ensures \result == f_extract_ipv4_hdr_len(buf);
+	ensures \result <= 60;
+ */
+static uint8_t ii_extract_ipv4_hdr_len(const uint8_t *buf)
+{
+	return (buf[0] % 16) * 4;
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+	ensures \result == f_extract_ipv4_tot_len(buf);
+ */
+static uint16_t ii_extract_ipv4_tot_len(const uint8_t *buf)
+{
+	return ii_ntohs(ii_read_uint16(&buf[2]));
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+	ensures \result == buf[1];
+ */
+static uint8_t ii_extract_ipv4_tos(const uint8_t *buf)
+{
+	return buf[1];
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+	ensures \result == f_extract_ipv4_id(buf);
+ */
+static uint16_t ii_extract_ipv4_id(const uint8_t *buf)
+{
+	return ii_ntohs(ii_read_uint16(&buf[4]));
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+	ensures \result == f_extract_ipv4_off(buf);
+ */
+static uint16_t ii_extract_ipv4_off(const uint8_t *buf)
+{
+	return ((((uint32_t) ii_ntohs(ii_read_uint16(&buf[6])) & 0x1fff) << 3) & 0xffff);
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+	ensures \result == (f_extract_ipv4_more_flag(buf) > 0 ? 1 : 0);
+ */
+static uint8_t ii_extract_ipv4_more_flag(const uint8_t *buf)
+{
+	return (buf[6] & 0x20) > 0 ? 1 : 0;
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+	ensures \result == (f_extract_ipv4_reserved_flag(buf) > 0 ? 1 : 0);
+ */
+static uint8_t ii_extract_ipv4_reserved_flag(const uint8_t *buf)
+{
+	return (buf[6] & 0x80) > 0 ? 1 : 0;
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1));
+	requires f_extract_ipv4_tot_len(buf) >= f_extract_ipv4_hdr_len(buf);
+	assigns \nothing;
+	ensures \result == f_extract_ipv4_payload_len(buf);
+ */
+static uint16_t ii_extract_ipv4_payload_len(const uint8_t *buf)
+{
+	return ii_extract_ipv4_tot_len(buf) - ii_extract_ipv4_hdr_len(buf);
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+	ensures \result == buf[8];
+ */
+static uint8_t ii_extract_ipv4_ttl(const uint8_t *buf)
+{
+	return buf[8];
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+	ensures \result == f_extract_ipv4_proto(buf);
+ */
+static uint8_t ii_extract_ipv4_proto(const uint8_t *buf)
+{
+	return buf[9];
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+	ensures \result == f_read_uint16(&buf[10]);
+ */
+static uint16_t ii_extract_ipv4_csum_be(const uint8_t *buf)
+{
+	return ii_read_uint16(&buf[10]);
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+	ensures \result == f_extract_ipv4_src_be(buf);
+ */
+static uint32_t ii_extract_ipv4_src_be(const uint8_t *buf)
+{
+	return ii_read_uint32(&buf[12]);
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+	ensures \result == f_extract_ipv4_dst_be(buf);
+ */
+static uint32_t ii_extract_ipv4_dst_be(const uint8_t *buf)
+{
+	return ii_read_uint32(&buf[16]);
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1));
+	requires f_extract_ipv4_hdr_len(buf) >= II_IPV4_HDR_LEN_MINIMAL;
+	assigns \nothing;
+	ensures \result == f_extract_ipv4_hdr_len(buf) - II_IPV4_HDR_LEN_MINIMAL;
+ */
+static uint8_t ii_extract_ipv4_opt_len(const uint8_t *buf)
+{
+	return ii_extract_ipv4_hdr_len(buf) - II_IPV4_HDR_LEN_MINIMAL;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid_read(dst_addr + (0 .. II_ETH_ADDR_LEN - 1));
+	requires f_iip_ops_pkt_valid(pkt, opaque);
+	assigns *opaque;
+ */
+static enum iip_rc ii_ethernet_hdr_craft(IIP_PKT_P pkt, const uint8_t dst_addr[], uint16_t proto_be, IIP_OPAQUE_P opaque)
+{
+	uint8_t buf[II_ETH_HDR_LEN];
+	if (ii_call_ethernet_hdr_craft(buf, dst_addr, proto_be, opaque)) {
+		IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+	}
+	if (ii_call_pkt_data_write(pkt, buf, II_ETH_HDR_LEN, 0, opaque) < 0) {
+		IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid_read(pb_id);
+	requires \valid(payload_len);
+	requires \separated(pb_id, payload_len);
+	assigns *payload_len;
+ */
+static enum iip_rc ii_pb_ipv4_payload_len(II_PB_P pb_id, IIP_PKT_LEN_T *payload_len)
+{
+	if (II_PB(pb_id).cnt > II_CONF_IPV4_FRAG_CNT_MAX) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		uint16_t len = 0;
+		{
+			uint16_t i, cnt = II_PB(pb_id).cnt;
+			/*@
+				loop invariant 0 <= i <= cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+				loop assigns i, len;
+				loop variant cnt - i;
+			 */
+			for (i = 0; i < cnt; i++) {
+				if (ii_extract_ipv4_tot_len(&II_PB(pb_id).part_pkt[i].head[II_ETH_HDR_LEN]) < ii_extract_ipv4_hdr_len(&II_PB(pb_id).part_pkt[i].head[II_ETH_HDR_LEN])) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				len += ii_extract_ipv4_payload_len(&II_PB(pb_id).part_pkt[i].head[II_ETH_HDR_LEN]);
+			}
+			*payload_len = len;
+			return IIP_ERR_OK;
+		}
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(pb_id);
+	requires \valid(copied_len);
+	requires \valid(buf + (0 .. buf_len - 1));
+	requires 0 < buf_len ==> \separated(pb_id, buf + (0 .. buf_len - 1));
+	requires 0 < buf_len ==> \separated(buf + (0 .. buf_len - 1), opaque);
+	assigns buf[0 .. buf_len - 1], *copied_len;
+ */
+static enum iip_rc ii_pb_ipv4_payload_copy(II_PB_P pb_id, IIP_PKT_LEN_T skip, uint8_t *buf, IIP_PKT_LEN_T buf_len, IIP_PKT_LEN_T *copied_len, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(II_PB(pb_id).cnt > II_CONF_IPV4_FRAG_CNT_MAX)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		IIP_PKT_LEN_T len = 0;
+		{
+			IIP_PKT_CNT_T i, s, cnt = II_PB(pb_id).cnt;
+			/*@
+				loop invariant 0 <= i <= cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+				loop invariant 0 <= s <= skip;
+				loop invariant 0 <= len <= buf_len;
+				loop assigns i, s, len, buf[0 .. buf_len - 1];
+				loop variant cnt - i;
+			 */
+			for (i = 0, s = 0; i < cnt; i++) {
+				if (IE_UNLIKELY(!ii_call_pkt_valid(II_PB(pb_id).part_pkt[i].p, opaque))) {
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				} else {
+					IIP_PKT_LEN_T off = skip - s, payload_len = ii_call_pkt_get_len(II_PB(pb_id).part_pkt[i].p, opaque), ipv4_hdr_len = ii_extract_ipv4_hdr_len(&II_PB(pb_id).part_pkt[i].head[II_ETH_HDR_LEN]);
+					if (payload_len < II_ETH_HDR_LEN + ipv4_hdr_len) {
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+					payload_len -= II_ETH_HDR_LEN + ipv4_hdr_len;
+					if (!payload_len)
+						continue;
+					if (payload_len < off) {
+						s += payload_len;
+						continue;
+					}
+					{
+						IIP_PKT_LEN_T cp_len = payload_len - off;
+						if (cp_len > buf_len - len)
+							cp_len = buf_len - len;
+						if (cp_len) {
+							if (ii_call_pkt_data_read(II_PB(pb_id).part_pkt[i].p, &buf[len], cp_len,
+										II_ETH_HDR_LEN + ipv4_hdr_len + off, opaque) < 0) {
+								IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+							}
+							len += cp_len;
+						}
+					}
+					s += off;
+				}
+			}
+		}
+		*copied_len = len;
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid_read(opaque);
+	requires \valid_read(pb_id);
+	requires \valid(copied_len);
+	requires \valid(buf + (0 .. buf_len - 1));
+	requires 0 < buf_len ==> \separated(pb_id, buf + (0 .. buf_len - 1), opaque);
+	assigns buf[0 .. buf_len - 1], *copied_len;
+ */
+static enum iip_rc ii_pb_data_copy(II_PB_P pb_id, IIP_PKT_LEN_T skip, uint8_t *buf, IIP_PKT_LEN_T buf_len, IIP_PKT_LEN_T *copied_len, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(II_PB(pb_id).cnt > II_CONF_IPV4_FRAG_CNT_MAX)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		IIP_PKT_LEN_T len = 0;
+		{
+			IIP_PKT_CNT_T i, s, cnt = II_PB(pb_id).cnt;
+			/*@
+				loop invariant 0 <= i <= cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+				loop invariant 0 <= s <= skip;
+				loop invariant 0 <= len <= buf_len;
+				loop assigns i, s, len, buf[0 .. buf_len - 1];
+				loop variant cnt - i;
+			 */
+			for (i = 0, s = 0; i < cnt; i++) {
+				if (IE_UNLIKELY(!ii_call_pkt_valid(II_PB(pb_id).part_pkt[i].p, opaque))) {
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				} else {
+					IIP_PKT_LEN_T off = skip - s, payload_len = ii_call_pkt_get_len(II_PB(pb_id).part_pkt[i].p, opaque);
+					if (payload_len < off) {
+						s += payload_len;
+						continue;
+					}
+					{
+						IIP_PKT_LEN_T cp_len = payload_len - off;
+						if (cp_len > buf_len - len)
+							cp_len = buf_len - len;
+						if (cp_len) {
+							if (ii_call_pkt_data_read(II_PB(pb_id).part_pkt[i].p, &buf[len], cp_len, off, opaque) < 0) {
+								IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+							}
+							len += cp_len;
+						}
+					}
+					s += off;
+				}
+			}
+		}
+		*copied_len = len;
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires 0 < cnt;
+	requires \valid_read(buf + (0 .. cnt - 1));
+	requires \valid_read(buf_len + (0 .. cnt - 1));
+	requires \forall integer i; 0 <= i < cnt ==> 0 < buf_len[i] ==> \valid_read(buf[i] + (0 .. buf_len[i] - 1));
+	assigns *opaque;
+	ensures \result <= len;
+ */
+static uint16_t ii_iov_copy(const uint8_t **buf, uint16_t *buf_len, IIP_PKT_CNT_T cnt, uint16_t off, IIP_PKT_P pkt, IIP_PKT_LEN_T pkt_off, uint16_t len, IIP_OPAQUE_P opaque)
+{
+	uint16_t copied = 0, skip = 0;
+	{
+		uint16_t i;
+		/*@
+			loop invariant 0 <= i <= cnt;
+			loop invariant copied <= len;
+			loop assigns i, copied, skip, *opaque;
+			loop variant cnt - i;
+		 */
+		for (i = 0; i < cnt && copied < len; i++) {
+			uint16_t l = buf_len[i], buf_off = 0;
+			if (skip < off) {
+				uint16_t skippable = off - skip;
+				if (skippable > l) {
+					skip += l;
+					l = 0;
+				} else {
+					skip += skippable;
+					l -= skippable;
+					buf_off = skippable;
+				}
+			}
+			if (l > len - copied)
+				l = len - copied;
+			if (l) {
+				if (!ii_call_pkt_valid(pkt, opaque)) {
+					IIP_OPS_ERROR_FATAL_EXT(); return copied; /* TODO: fix */
+				}
+				if (ii_call_pkt_data_write(pkt, &buf[i][buf_off], l, pkt_off + copied, opaque) < 0) {
+					IIP_OPS_ERROR_FATAL_EXT(); return copied; /* TODO: fix */
+				}
+				copied += l;
+			}
+		}
+	}
+	return copied;
+}
+
+/*@
+	requires 0 < cnt;
+	requires \valid_read(buf_len + (0 .. cnt - 1));
+	requires \valid(total_len);
+	assigns *total_len \from buf_len[0 .. cnt - 1];
+ */
+static enum iip_rc ii_iov_total_len(uint16_t *buf_len, IIP_PKT_CNT_T cnt, IIP_PKT_LEN_T *total_len)
+{
+	uint16_t len = 0;
+	{
+		uint16_t i;
+		/*@
+			loop invariant 0 <= i <= cnt;
+			loop assigns i, len;
+			loop variant cnt - i;
+		 */
+		for (i = 0; i < cnt; i++) {
+			if (IE_UNLIKELY((uint32_t) len + buf_len[i] > 0xffff)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			len += buf_len[i];
+		}
+	}
+	*total_len = len;
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid_read(opaque);
+	requires \valid_read(pb_id);
+	requires \separated(pb_id, opaque);
+	assigns \nothing;
+ */
+static enum iip_rc ii_ipv4_l4_input__csum_with_pseudo(II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(!ii_call_pkt_valid(II_PB(pb_id).part_pkt[0].p, opaque))) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		uint16_t buf_len;
+		if (IE_UNLIKELY(ii_pb_ipv4_payload_len(pb_id, &buf_len) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		{
+			uint8_t pseudo_hdr_ipv4[12];
+			ii_write_uint32(pseudo_hdr_ipv4 + 0, ii_extract_ipv4_src_be(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]));
+			ii_write_uint32(pseudo_hdr_ipv4 + 4, ii_extract_ipv4_dst_be(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]));
+			pseudo_hdr_ipv4[ 8] = 0;
+			pseudo_hdr_ipv4[ 9] = ii_extract_ipv4_proto(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]);
+			ii_write_uint16(pseudo_hdr_ipv4 + 10, ii_htons(buf_len));
+			{
+				uint8_t tmp_buf[II_CONF_IPV4_FRAG_CNT_MAX * 0xffff]; /* XXX: assuming sufficiently large stack */
+				/*@ assert II_CONF_IPV4_FRAG_CNT_MAX * 0xffff <= 4194304; */
+				const uint8_t *buf_ptr[1 + II_CONF_IPV4_FRAG_CNT_MAX];
+				uint16_t len[1 + II_CONF_IPV4_FRAG_CNT_MAX];
+				buf_ptr[0] = pseudo_hdr_ipv4;
+				len[0] = sizeof(pseudo_hdr_ipv4);
+				if (IE_UNLIKELY(II_PB(pb_id).cnt > II_CONF_IPV4_FRAG_CNT_MAX)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				{
+					IIP_PKT_CNT_T i, cnt = II_PB(pb_id).cnt;
+					/*@
+						loop invariant 0 <= i <= cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+						loop invariant buf_ptr[0] == pseudo_hdr_ipv4;
+						loop invariant len[0] == sizeof(pseudo_hdr_ipv4);
+						loop invariant \valid_read(buf_ptr[0] + (0 .. len[0] - 1));
+						loop invariant \forall integer j; 0 <= j < i ==> buf_ptr[1 + j] == &tmp_buf[j * 0xffff];
+						loop invariant \forall integer j; 0 <= j < i ==> \valid_read(buf_ptr[1 + j] + (0 .. len[1 + j] - 1));
+						loop invariant \forall integer j; 0 <= j < 1 + i ==> \valid_read(buf_ptr[j] + (0 .. len[j] - 1));
+						loop assigns i, buf_ptr[1 .. cnt], len[1 .. cnt];
+						loop variant cnt - i;
+					 */
+					for (i = 0; i < cnt; i++) {
+						buf_ptr[1 + i] = &tmp_buf[i * 0xffff];
+						/*@ assert buf_ptr[1 + i] == &tmp_buf[i * 0xffff]; */
+						/*@ assert \forall integer j; 0 <= j <= i ==> buf_ptr[1 + j] == &tmp_buf[j * 0xffff]; */
+						/*@ assert \forall integer j; 0 <= j <= i ==> \valid_read(buf_ptr[1 + j] + (0 .. len[1 + j] - 1)); */
+						/*@ assert \forall integer j; 0 <= j < 1 + i ==> \valid_read(buf_ptr[j] + (0 .. len[j] - 1)); */
+						if (ii_extract_ipv4_tot_len(&II_PB(pb_id).part_pkt[i].head[II_ETH_HDR_LEN]) < ii_extract_ipv4_hdr_len(&II_PB(pb_id).part_pkt[i].head[II_ETH_HDR_LEN])) {
+							IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+						}
+						len[1 + i] = ii_extract_ipv4_payload_len(&II_PB(pb_id).part_pkt[i].head[II_ETH_HDR_LEN]);
+					}
+				}
+				{
+					IIP_PKT_CNT_T i, cnt = II_PB(pb_id).cnt;
+					/*@
+						loop invariant 0 <= i <= cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+						loop assigns i, tmp_buf[0 .. II_CONF_IPV4_FRAG_CNT_MAX * 0xffff - 1];
+						loop variant cnt - i;
+					 */
+					for (i = 0; i < cnt; i++) {
+						if (len[1 + i]) {
+							if (!ii_call_pkt_valid(II_PB(pb_id).part_pkt[i].p, opaque)) {
+								IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+							}
+							if (ii_call_pkt_data_read(II_PB(pb_id).part_pkt[i].p, &tmp_buf[i * 0xffff], len[1 + i],
+										II_ETH_HDR_LEN + ii_extract_ipv4_hdr_len(&II_PB(pb_id).part_pkt[i].head[II_ETH_HDR_LEN]), opaque) < 0) {
+								IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+							}
+						}
+					}
+				}
+				if (ii_csum16(buf_ptr, len, 1 + II_PB(pb_id).cnt, 0))
+					return IIP_ERR_INVALID_RX;
+				else
+					return IIP_ERR_OK;
+			}
+		}
+	}
+}
+
+/*
+ * ---------------------------------------
+ *  icmp
+ * ---------------------------------------
+ */
+
+/*@
+	requires \valid(opaque);
+	requires 0 < len;
+	assigns *opaque;
+ */
+static enum iip_rc ii_ipv4_tx_csum(IIP_PKT_P tx_pkt, IIP_PKT_LEN_T off, IIP_PKT_LEN_T len, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(!ii_call_pkt_valid(tx_pkt, opaque))) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (len > 60) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		IIP_OPS_IPV4_TX_CHECKSUM();
+	}
+	{
+		uint8_t tmp_buf[60];
+		if (ii_call_pkt_data_read(tx_pkt, tmp_buf, len, off, opaque) < 0) {
+			IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+		}
+		{
+			const uint8_t *buf_ptr[1];
+			buf_ptr[0] = tmp_buf;
+			{
+				uint16_t l[1];
+				l[0] = len;
+				{
+					uint8_t csum[2];
+					ii_write_uint16(csum, ii_htons(ii_csum16(buf_ptr, l, 1, 0)));
+					if (ii_call_pkt_data_write(tx_pkt, csum, 2, off + 10, opaque) < 0) {
+						IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+					}
+				}
+			}
+		}
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1));
+	assigns buf[ 0 .. 1];
+	assigns buf[ 2 .. 3] \from payload_len;
+	assigns buf[ 4 .. 5] \from id;
+	assigns buf[ 6 .. 7] \from off;
+	assigns buf[ 8] \from ttl;
+	assigns buf[ 9] \from proto;
+	assigns buf[10 .. 11];
+	assigns buf[12 .. 15] \from ipv4_src_be;
+	assigns buf[16 .. 19] \from ipv4_dst_be;
+ */
+static void ii_ipv4_hdr_craft_minimal(uint8_t buf[II_IPV4_HDR_LEN_MINIMAL],
+		uint8_t hdr_len,
+		uint8_t tos, uint16_t payload_len, uint16_t id, uint16_t off, uint8_t flags,
+		uint8_t ttl, uint8_t proto, uint32_t ipv4_src_be, uint32_t ipv4_dst_be)
+{
+	buf[0] = (4 /* ivp4 */ << 4) | (hdr_len / 4);
+	buf[1] = tos;
+	ii_write_uint16(&buf[2], ii_htons(hdr_len + payload_len));
+	ii_write_uint16(&buf[4], ii_htons(id));
+	ii_write_uint16(&buf[6], ii_htons(off / 8));
+	buf[ 6] |= flags;
+	buf[ 8] = ttl;
+	buf[ 9] = proto;
+	buf[10] = 0; /* csum_be */
+	buf[11] = 0; /* csum_be */
+	ii_write_uint32(&buf[12], ipv4_src_be);
+	ii_write_uint32(&buf[16], ipv4_dst_be);
+
+}
+
+/*@
+	requires \valid(icmp_hdr + (0 .. II_ICMP_HDR_LEN - 1));
+	requires \valid_read(rest + (0 .. 4 - 1));
+	assigns icmp_hdr[0 .. 7];
+ */
+static void ii_icmp_echo_xmit_reply__icmp_hdr_craft_base(uint8_t icmp_hdr[II_ICMP_HDR_LEN], const uint8_t rest[4])
+{
+	icmp_hdr[0] = 0 /* reply */; /* icmp type */
+	icmp_hdr[1] = 0; /* code */
+	icmp_hdr[2] = 0; /* csum_be */
+	icmp_hdr[3] = 0; /* csum_be */
+	icmp_hdr[4] = rest[0]; /* rest */
+	icmp_hdr[5] = rest[1]; /* rest */
+	icmp_hdr[6] = rest[2]; /* rest */
+	icmp_hdr[7] = rest[3]; /* rest */
+}
+
+/*@
+	requires \valid(icmp_hdr + (0 .. II_ICMP_HDR_LEN - 1));
+	requires II_ICMP_HDR_LEN <= buf_len;
+	requires \valid_read(buf + (0 .. buf_len - 1));
+	assigns icmp_hdr[2 .. 3];
+ */
+static void ii_icmp_echo_xmit_reply__icmp_hdr_craft_csum(uint8_t icmp_hdr[II_ICMP_HDR_LEN], const uint8_t *buf, uint16_t buf_len)
+{
+	const uint8_t *buf_ptr[2];
+	buf_ptr[0] = icmp_hdr;
+	buf_ptr[1] = &buf[II_ICMP_HDR_LEN];
+	{
+		uint16_t len[2];
+		len[0] = II_ICMP_HDR_LEN;
+		len[1] = buf_len - II_ICMP_HDR_LEN;
+		ii_write_uint16(&icmp_hdr[2], ii_htons(ii_csum16(buf_ptr, len, 2, 0)));
+	}
+}
+
+/*@
+	requires 0 < cnt;
+	requires 0 < total_len;
+	requires \valid_read(buf + (0 .. cnt - 1));
+	requires \valid_read(buf_len + (0 .. cnt - 1));
+	requires \valid_read(dst_mac + (0 .. II_ETH_ADDR_LEN - 1));
+	requires \forall integer i; 0 <= i < cnt ==> 0 < buf_len[i] ==> \valid_read(buf[i] + (0 .. buf_len[i] - 1));
+	requires \valid(tx_pkts + (0 .. II_CONF_IPV4_FRAG_CNT_MAX - 1));
+	requires \valid(tx_len + (0 .. II_CONF_IPV4_FRAG_CNT_MAX - 1));
+	requires \valid(tx_pkt_cnt);
+	requires \valid(opaque);
+	requires \separated(
+		buf     + (0 .. cnt - 1),
+		buf_len + (0 .. cnt - 1),
+		tx_pkts + (0 .. II_CONF_IPV4_FRAG_CNT_MAX - 1),
+		tx_len  + (0 .. II_CONF_IPV4_FRAG_CNT_MAX),
+		tx_pkt_cnt,
+		dst_mac + (0 .. II_ETH_ADDR_LEN - 1),
+		opaque);
+	assigns tx_pkts[0 .. II_CONF_IPV4_FRAG_CNT_MAX - 1];
+	assigns tx_len[0 .. II_CONF_IPV4_FRAG_CNT_MAX - 1];
+	assigns *tx_pkt_cnt;
+	assigns *opaque;
+	ensures 0 <= *tx_pkt_cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+	ensures 0 < *tx_pkt_cnt ==> \valid_read(tx_pkts + (0 .. *tx_pkt_cnt - 1));
+	ensures 0 < *tx_pkt_cnt ==> \valid_read(tx_len + (0 .. *tx_pkt_cnt - 1));
+ */
+static enum iip_rc ipv4_send_ethernet__prepare_tx_pkts(
+		const uint8_t **buf, uint16_t *buf_len, IIP_PKT_CNT_T cnt, uint16_t total_len,
+		IIP_PKT_P tx_pkts[II_CONF_IPV4_FRAG_CNT_MAX], uint16_t tx_len[II_CONF_IPV4_FRAG_CNT_MAX], uint16_t *tx_pkt_cnt,
+		uint8_t dst_mac[II_ETH_ADDR_LEN],
+		uint32_t default_dst_ipv4_be, uint32_t src_ipv4_be,
+		uint8_t proto, uint8_t diffserv, IIP_OPAQUE_P opaque)
+{
+	*tx_pkt_cnt = 0;
+	{
+		IIP_PKT_CNT_T pkt_cnt = 0;
+		IIP_PKT_LEN_T xmit_len = 0;
+		uint8_t is_err = 0;
+		/*@
+			loop invariant 0 <= pkt_cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+			loop invariant 0 <= xmit_len <= total_len;
+			loop assigns pkt_cnt;
+			loop assigns xmit_len;
+			loop assigns is_err;
+			loop assigns tx_pkts[0 .. II_CONF_IPV4_FRAG_CNT_MAX - 1];
+			loop assigns tx_len[0 .. II_CONF_IPV4_FRAG_CNT_MAX - 1];
+			loop assigns *opaque;
+			loop variant II_CONF_IPV4_FRAG_CNT_MAX - pkt_cnt;
+		 */
+		while (pkt_cnt < II_CONF_IPV4_FRAG_CNT_MAX && xmit_len < total_len) {
+			IIP_PKT_P tx_pkt;
+			if (ii_call_pkt_alloc(&tx_pkt, opaque)) {
+				is_err = 1;
+				break;
+			}
+			tx_pkts[pkt_cnt] = tx_pkt;
+			pkt_cnt++;
+			II_HOOK_TX_IPV4_ETHERNET();
+			{
+				uint32_t dst_ipv4_be = default_dst_ipv4_be;
+				uint8_t ipv4_opt_len = 0;
+				uint8_t ipv4_opt[40];
+				{
+					int iip_ret_int;
+					IIP_OPS_IPV4_OPT_SEND();
+					if (iip_ret_int) {
+						is_err = 1;
+						break;
+					}
+				}
+				{
+					IIP_PKT_LEN_T tx_bytes, capacity = ii_call_pkt_get_capacity(tx_pkt, opaque);
+					if (capacity < (II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL + ipv4_opt_len) + 8 /* minimum tx bytes to be aligned */) {
+						is_err = 1;
+						break;
+					}
+					tx_bytes = capacity - (II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL + ipv4_opt_len);
+					if (tx_bytes >= total_len - xmit_len)
+						tx_bytes = total_len - xmit_len;
+					else
+						tx_bytes -= tx_bytes % 8; /* aligned by 8 for fragmentation */
+					if (ii_iov_copy(buf, buf_len, cnt, xmit_len, tx_pkt, II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL + ipv4_opt_len, tx_bytes, opaque) != tx_bytes) {
+						is_err = 1;
+						break;
+					}
+					if (ii_ethernet_hdr_craft(tx_pkt, dst_mac, ii_htons(0x0800) /* ipv4 */, opaque) != IIP_ERR_OK) {
+						is_err = 1;
+						break;
+					}
+					{
+						uint8_t ipv4_hdr[II_IPV4_HDR_LEN_MINIMAL];
+						ii_ipv4_hdr_craft_minimal(ipv4_hdr,
+								II_IPV4_HDR_LEN_MINIMAL + ipv4_opt_len, diffserv,
+								tx_bytes, 0 /* TODO: id randomization  */, xmit_len,
+								(xmit_len + tx_bytes == total_len ? 0 : 0x20 /* more flag */)
+								| ((xmit_len == 0 && tx_bytes == total_len) ? 0x40 /* DF */ : 0),
+								64, proto,
+								src_ipv4_be, dst_ipv4_be);
+						if (ii_call_pkt_data_write(tx_pkt, ipv4_hdr, II_IPV4_HDR_LEN_MINIMAL, II_ETH_HDR_LEN, opaque) < 0) {
+							is_err = 1;
+							break;
+						}
+					}
+					if (ipv4_opt_len) {
+						if (ii_call_pkt_data_write(tx_pkt, ipv4_opt, ipv4_opt_len, II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL, opaque) < 0) {
+							is_err = 1;
+							break;
+						}
+					}
+					if (IE_UNLIKELY(ii_call_pkt_set_len(tx_pkt, II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL + ipv4_opt_len + tx_bytes, opaque))) {
+						is_err = 1;
+						break;
+					}
+					if (IE_UNLIKELY(ii_ipv4_tx_csum(tx_pkt, II_ETH_HDR_LEN, II_IPV4_HDR_LEN_MINIMAL + ipv4_opt_len, opaque) != IIP_ERR_OK)) {
+						is_err = 1;
+						break;
+					}
+					tx_len[pkt_cnt - 1] = tx_bytes; /* TODO: remove */
+					xmit_len += tx_bytes;
+				}
+			}
+		}
+		*tx_pkt_cnt = pkt_cnt;
+		if (IE_UNLIKELY(xmit_len < total_len || is_err)) {
+			IIP_PKT_CNT_T i;
+			/*@
+				loop invariant 0 <= pkt_cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+				loop invariant 0 <= i <= pkt_cnt;
+				loop assigns i, *opaque;
+				loop variant pkt_cnt - i;
+			 */
+			for (i = 0; i < pkt_cnt; i++) {
+				if (IE_UNLIKELY(!ii_call_pkt_valid(tx_pkts[i], opaque))) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				if (IE_UNLIKELY(ii_call_pkt_free(tx_pkts[i], opaque))) {
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				}
+			}
+			IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+		} else
+			return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid_read(tx_pkts + (0 .. tx_pkt_cnt - 1));
+	requires \separated(tx_pkts + (0 .. tx_pkt_cnt - 1), opaque);
+	assigns *opaque;
+ */
+static enum iip_rc ipv4_send_ethernet__xmit_tx_pkts(IIP_PKT_P tx_pkts[II_CONF_IPV4_FRAG_CNT_MAX],
+		uint16_t tx_pkt_cnt, IIP_OPAQUE_P opaque)
+{
+	uint16_t i;
+	/*@
+		loop invariant 0 <= i <= tx_pkt_cnt;
+		loop assigns i, *opaque;
+		loop variant tx_pkt_cnt - i;
+	 */
+	for (i = 0; i < tx_pkt_cnt; i++) {
+		if (IE_UNLIKELY(!ii_call_pkt_valid(tx_pkts[i], opaque))) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		if (IE_UNLIKELY(ii_call_ethernet_push(tx_pkts[i], opaque))) {
+			IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+		}
+	}
+	return IIP_ERR_OK;
+}
+
+/* simple copy-based ipv4 send, supporting fragmentation */
+/*@
+	requires \valid(opaque);
+	requires \valid_read(src_mac + (0 .. II_ETH_ADDR_LEN - 1));
+	requires \valid_read(dst_mac + (0 .. II_ETH_ADDR_LEN - 1));
+	requires 0 < cnt;
+	requires \valid_read(buf + (0 .. cnt - 1));
+	requires \valid_read(buf_len + (0 .. cnt - 1));
+	requires \forall integer i; 0 <= i < cnt ==> 0 < buf_len[i] ==> \valid_read(buf[i] + (0 .. buf_len[i] - 1));
+	requires \separated(
+		src_mac + (0 .. II_ETH_ADDR_LEN - 1),
+		dst_mac + (0 .. II_ETH_ADDR_LEN - 1),
+		buf + (0 .. cnt - 1),
+		buf_len + (0 .. cnt - 1),
+		opaque);
+	assigns *opaque;
+ */
+static enum iip_rc ii_ipv4_send_ethernet(
+		uint8_t src_mac[II_ETH_ADDR_LEN], uint32_t src_ipv4_be,
+		uint8_t dst_mac[II_ETH_ADDR_LEN], uint32_t dst_ipv4_be, uint8_t proto, uint8_t diffserv,
+		const uint8_t **buf, IIP_PKT_LEN_T *buf_len, IIP_PKT_CNT_T cnt, IIP_OPAQUE_P opaque)
+{
+	uint16_t total_len;
+	if (IE_UNLIKELY(ii_iov_total_len(buf_len, cnt, &total_len) != IIP_ERR_OK))
+		return IIP_ERR_INVALID_RX;
+	if (IE_UNLIKELY(!total_len))
+		return IIP_ERR_INVALID_RX;
+	{
+		IIP_PKT_P tx_pkts[II_CONF_IPV4_FRAG_CNT_MAX];
+		uint16_t tx_len[II_CONF_IPV4_FRAG_CNT_MAX];
+		uint16_t tx_pkt_cnt = 0;
+		if (IE_UNLIKELY(ipv4_send_ethernet__prepare_tx_pkts(
+					buf, buf_len, cnt, total_len,
+					tx_pkts, tx_len, &tx_pkt_cnt,
+					dst_mac, dst_ipv4_be, src_ipv4_be,
+					proto, diffserv, opaque) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		if (IE_UNLIKELY(ipv4_send_ethernet__xmit_tx_pkts(tx_pkts, tx_pkt_cnt, opaque) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		return IIP_ERR_OK;
+	}
+	{ /* unused */
+		(void) src_mac;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid_read(src_mac + (0 .. II_ETH_ADDR_LEN - 1));
+	requires \valid_read(dst_mac + (0 .. II_ETH_ADDR_LEN - 1));
+	requires 0 < cnt;
+	requires \valid_read(hdr_buf + (0 .. cnt - 1));
+	requires \valid_read(hdr_buf_len + (0 .. cnt - 1));
+	requires \forall integer i; 0 <= i < cnt ==> 0 < hdr_buf_len[i] ==> \valid_read(hdr_buf[i] + (0 .. hdr_buf_len[i] - 1));
+	requires \separated(
+		src_mac + (0 .. II_ETH_ADDR_LEN - 1),
+		dst_mac + (0 .. II_ETH_ADDR_LEN - 1),
+		hdr_buf + (0 .. cnt - 1),
+		hdr_buf_len + (0 .. cnt - 1),
+		opaque);
+	assigns *opaque;
+ */
+static enum iip_rc ii_ipv4_send_ethernet_zero_copy(
+		uint8_t src_mac[II_ETH_ADDR_LEN], uint32_t src_ipv4_be,
+		uint8_t dst_mac[II_ETH_ADDR_LEN], uint32_t default_dst_ipv4_be, uint8_t proto, uint8_t diffserv,
+		const uint8_t **hdr_buf, IIP_PKT_LEN_T *hdr_buf_len, IIP_PKT_CNT_T cnt,
+		IIP_PKT_P tx_pkt, IIP_PKT_LEN_T payload_len, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(!ii_call_pkt_valid(tx_pkt, opaque))) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		IIP_PKT_P cloned_tx_pkt;
+		if (IE_UNLIKELY(ii_call_pkt_clone(tx_pkt, &cloned_tx_pkt, opaque) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+		}
+		{
+			IIP_PKT_P head_pkt;
+			if (IE_UNLIKELY(ii_call_pkt_alloc(&head_pkt, opaque))) {
+				if (IE_UNLIKELY(ii_call_pkt_free(cloned_tx_pkt, opaque))) {
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				}
+				IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+			}
+			if (IE_UNLIKELY(ii_ethernet_hdr_craft(head_pkt, dst_mac, ii_htons(0x0800) /* ipv4 */, opaque) != IIP_ERR_OK)) {
+				if (IE_UNLIKELY(ii_call_pkt_free(cloned_tx_pkt, opaque))) {
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				}
+				if (IE_UNLIKELY(ii_call_pkt_free(head_pkt, opaque))) {
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				}
+				IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+			}
+			{
+				IIP_PKT_LEN_T hdr_len;
+				if (IE_UNLIKELY(ii_iov_total_len(hdr_buf_len, cnt, &hdr_len) != IIP_ERR_OK)) {
+					if (IE_UNLIKELY(ii_call_pkt_free(cloned_tx_pkt, opaque))) {
+						IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+					}
+					if (IE_UNLIKELY(ii_call_pkt_free(head_pkt, opaque))) {
+						IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+					}
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				{
+					uint32_t dst_ipv4_be = default_dst_ipv4_be;
+					uint8_t ipv4_opt_len = 0;
+					uint8_t ipv4_opt[40];
+					{
+						int iip_ret_int;
+						IIP_OPS_IPV4_OPT_SEND();
+						if (IE_UNLIKELY(iip_ret_int)) {
+							if (IE_UNLIKELY(ii_call_pkt_free(cloned_tx_pkt, opaque))) {
+								IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+							}
+							if (IE_UNLIKELY(ii_call_pkt_free(head_pkt, opaque))) {
+								IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+							}
+							IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+						}
+					}
+					if (IE_UNLIKELY(II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL + ipv4_opt_len + hdr_len > ii_call_pkt_get_capacity(head_pkt, opaque))) {
+						if (IE_UNLIKELY(ii_call_pkt_free(cloned_tx_pkt, opaque))) {
+							IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+						}
+						if (IE_UNLIKELY(ii_call_pkt_free(head_pkt, opaque))) {
+							IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+						}
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+					if (IE_UNLIKELY(ii_iov_copy(hdr_buf, hdr_buf_len, cnt, 0, head_pkt, II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL + ipv4_opt_len, hdr_len, opaque) != hdr_len)) {
+						if (IE_UNLIKELY(ii_call_pkt_free(cloned_tx_pkt, opaque))) {
+							IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+						}
+						if (IE_UNLIKELY(ii_call_pkt_free(head_pkt, opaque))) {
+							IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+						}
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+					{
+						uint8_t ipv4_hdr[II_IPV4_HDR_LEN_MINIMAL];
+						ii_ipv4_hdr_craft_minimal(ipv4_hdr,
+								II_IPV4_HDR_LEN_MINIMAL + ipv4_opt_len, diffserv,
+								hdr_len + payload_len, 0 /* TODO: id randomization  */, 0,
+								0x40 /* DF */, 64, proto,
+								src_ipv4_be, dst_ipv4_be);
+						if (ii_call_pkt_data_write(head_pkt, ipv4_hdr, II_IPV4_HDR_LEN_MINIMAL, II_ETH_HDR_LEN, opaque) < 0) {
+							if (IE_UNLIKELY(ii_call_pkt_free(cloned_tx_pkt, opaque))) {
+								IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+							}
+							if (IE_UNLIKELY(ii_call_pkt_free(head_pkt, opaque))) {
+								IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+							}
+							IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+						}
+					}
+					if (ipv4_opt_len) {
+						if (ii_call_pkt_data_write(head_pkt, ipv4_opt, ipv4_opt_len, II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL, opaque) < 0) {
+							if (IE_UNLIKELY(ii_call_pkt_free(cloned_tx_pkt, opaque))) {
+								IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+							}
+							if (IE_UNLIKELY(ii_call_pkt_free(head_pkt, opaque))) {
+								IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+							}
+							IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+						}
+					}
+					if (IE_UNLIKELY(ii_ipv4_tx_csum(head_pkt, II_ETH_HDR_LEN, II_IPV4_HDR_LEN_MINIMAL + ipv4_opt_len, opaque) != IIP_ERR_OK)) {
+						if (IE_UNLIKELY(ii_call_pkt_free(cloned_tx_pkt, opaque))) {
+							IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+						}
+						if (IE_UNLIKELY(ii_call_pkt_free(head_pkt, opaque))) {
+							IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+						}
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+					if (IE_UNLIKELY(ii_call_pkt_set_len(head_pkt, II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL + ipv4_opt_len + hdr_len, opaque))) {
+						if (IE_UNLIKELY(ii_call_pkt_free(cloned_tx_pkt, opaque))) {
+							IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+						}
+						if (IE_UNLIKELY(ii_call_pkt_free(head_pkt, opaque))) {
+							IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+						}
+						IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+					}
+					II_HOOK_TX_IPV4_ETHERNET_ZERO_COPY();
+				}
+			}
+			if (IE_UNLIKELY(ii_call_pkt_scatter_gather_chain_append(head_pkt, cloned_tx_pkt, opaque))) {
+				if (IE_UNLIKELY(ii_call_pkt_free(cloned_tx_pkt, opaque))) {
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				}
+				if (IE_UNLIKELY(ii_call_pkt_free(head_pkt, opaque))) {
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				}
+				IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+			}
+			if (IE_UNLIKELY(ii_call_ethernet_push(head_pkt, opaque))) {
+				if (IE_UNLIKELY(ii_call_pkt_free(cloned_tx_pkt, opaque))) {
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				}
+				if (IE_UNLIKELY(ii_call_pkt_free(head_pkt, opaque))) {
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				}
+				IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+			}
+		}
+	}
+	return IIP_ERR_OK;
+	{ /* unused */
+		(void) src_mac;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid_read(pb_id);
+	requires \valid_read(buf + (0 .. buf_len - 1));
+	requires II_ICMP_HDR_LEN <= buf_len;
+	requires \separated(pb_id, buf + (0 .. buf_len - 1), opaque);
+	assigns *opaque;
+ */
+static enum iip_rc ii_icmp_echo_xmit_reply(II_PB_P pb_id, const uint8_t *buf, uint16_t buf_len, IIP_OPAQUE_P opaque)
+{
+	uint8_t icmp_hdr[II_ICMP_HDR_LEN];
+	if (IE_UNLIKELY(!ii_call_pkt_valid(II_PB(pb_id).part_pkt[0].p, opaque))) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	ii_icmp_echo_xmit_reply__icmp_hdr_craft_base(icmp_hdr, &buf[4]);
+	ii_icmp_echo_xmit_reply__icmp_hdr_craft_csum(icmp_hdr, buf, buf_len);
+	{
+		const uint8_t *bufs[2];
+		IIP_PKT_LEN_T lens[2];
+		bufs[0] = icmp_hdr;
+		lens[0] = II_ICMP_HDR_LEN;
+		if (buf_len > II_ICMP_HDR_LEN) {
+			bufs[1] = &buf[II_ICMP_HDR_LEN];
+			lens[1] = buf_len - II_ICMP_HDR_LEN;
+		}
+		{
+			/* TODO: support other than ethernet */
+			return ii_ipv4_send_ethernet(
+					&II_PB(pb_id).part_pkt[0].head[0],
+					ii_extract_ipv4_dst_be(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]),
+					&II_PB(pb_id).part_pkt[0].head[II_ETH_ADDR_LEN],
+					ii_extract_ipv4_src_be(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]),
+					1 /* icmp */, 0,
+					bufs, lens, buf_len > II_ICMP_HDR_LEN ? 2 : 1, opaque);
+		}
+	}
+}
+
+/*@
+	requires \valid(w);
+	requires \valid(conn_id_p);
+	requires \separated(w, conn_id_p);
+	assigns w->tcp.conns_ht[0 .. IIP_CONF_TCP_CONN_HT_SIZE - 1];
+	assigns *conn_id_p \from w;
+	ensures \result == true || \result == false;
+	ensures \result == true ==> \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == *conn_id_p);
+	ensures \result == false ==> *conn_id_p == NULL;
+ */
+static bool ii_ipv4_tcp_conn_lookup(IIP_MEM_P w,
+		uint32_t src_ipv4_be, uint16_t src_port_be,
+		uint32_t dst_ipv4_be, uint16_t dst_port_be,
+		IIP_TCP_CONN_P *conn_id_p)
+{
+	{
+		uint32_t idx = w->tcp.conns_ht[(dst_ipv4_be + src_port_be + dst_port_be) % IIP_CONF_TCP_CONN_HT_SIZE];
+		if (idx < II_CONF_POOL_NUM_TCP_CONN) {
+			IIP_TCP_CONN_P r = &w->tcp_conns.array[idx];
+			if (src_ipv4_be == ii_htonl(r->src_ip[0])
+					&& src_port_be == ii_htons(r->src_port)
+					&& dst_ipv4_be == ii_htonl(r->dst_ip[0])
+					&& dst_port_be == ii_htons(r->dst_port)
+					&& II_TCP_CONN(r).state != II_TCP_STATE_CLOSED) {
+				*conn_id_p = r;
+				return true;
+			}
+		}
+	}
+	{
+		uint32_t i;
+		/*@
+			loop invariant 0 <= i <= II_CONF_POOL_NUM_TCP_CONN;
+			loop assigns i, w->tcp.conns_ht[0 .. IIP_CONF_TCP_CONN_HT_SIZE - 1], *conn_id_p;
+			loop variant II_CONF_POOL_NUM_TCP_CONN - i;
+		 */
+		for (i = 0; i < II_CONF_POOL_NUM_TCP_CONN; i++) {
+			IIP_TCP_CONN_P c = &w->tcp_conns.array[i];
+			if (src_ipv4_be == ii_htonl(c->src_ip[0])
+					&& src_port_be == ii_htons(c->src_port)
+					&& dst_ipv4_be == ii_htonl(c->dst_ip[0])
+					&& dst_port_be == ii_htons(c->dst_port)
+					&& c->state != II_TCP_STATE_CLOSED) {
+				w->tcp.conns_ht[(dst_ipv4_be + src_port_be + dst_port_be) % IIP_CONF_TCP_CONN_HT_SIZE] = i;
+				*conn_id_p = c;
+				return true;
+			}
+		}
+		*conn_id_p = NULL;
+		return false;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \valid_read(buf + (0 .. buf_len - 1));
+	requires II_ICMP_HDR_LEN <= buf_len;
+	requires \separated(w, buf + (0 .. buf_len - 1), opaque);
+	assigns *w;
+ */
+static enum iip_rc ii_icmp_echo_received_error(IIP_MEM_P w, const uint8_t *buf, uint16_t buf_len, IIP_OPAQUE_P opaque)
+{
+	if (buf_len < II_ICMP_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL)
+		return IIP_ERR_INVALID_RX;
+	{
+		const uint8_t *ipv4_hdr = &buf[II_ICMP_HDR_LEN];
+		{
+			uint8_t ipv4_hdr_len = ii_extract_ipv4_hdr_len(ipv4_hdr);
+			if (ii_extract_ipv4_hdr_len(ipv4_hdr) < II_IPV4_HDR_LEN_MINIMAL)
+				return IIP_ERR_INVALID_RX;
+			if (buf_len < II_ICMP_HDR_LEN + ipv4_hdr_len + 8)
+				return IIP_ERR_INVALID_RX;
+			{
+				uint8_t l4_hdr[II_TCP_HDR_LEN_MINIMAL];
+				l4_hdr[0] = buf[II_ICMP_HDR_LEN + ipv4_hdr_len + 0];
+				l4_hdr[1] = buf[II_ICMP_HDR_LEN + ipv4_hdr_len + 1];
+				l4_hdr[2] = buf[II_ICMP_HDR_LEN + ipv4_hdr_len + 2];
+				l4_hdr[3] = buf[II_ICMP_HDR_LEN + ipv4_hdr_len + 3];
+				l4_hdr[4] = buf[II_ICMP_HDR_LEN + ipv4_hdr_len + 4];
+				l4_hdr[5] = buf[II_ICMP_HDR_LEN + ipv4_hdr_len + 5];
+				l4_hdr[6] = buf[II_ICMP_HDR_LEN + ipv4_hdr_len + 6];
+				l4_hdr[7] = buf[II_ICMP_HDR_LEN + ipv4_hdr_len + 7];
+				if (ii_extract_ipv4_proto(ipv4_hdr) == 6 /* tcp */
+						&& !ii_extract_ipv4_off(ipv4_hdr)) {
+					IIP_TCP_CONN_P conn_id;
+					{
+						bool found = ii_ipv4_tcp_conn_lookup(w,
+								ii_extract_ipv4_src_be(ipv4_hdr),
+								ii_extract_tcp_src_be(l4_hdr),
+								ii_extract_ipv4_dst_be(ipv4_hdr),
+								ii_extract_tcp_dst_be(l4_hdr),
+								&conn_id);
+						if (found) {
+							int iip_ret_int;
+							IIP_OPS_TCP_ICMP_RECEIVED_ERROR();
+							if (IE_UNLIKELY(iip_ret_int)) {
+								IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+							}
+						} else
+							return IIP_ERR_INVALID_RX;
+						{ /* unused */
+							(void) conn_id;
+						}
+					}
+				}
+			}
+		}
+	}
+	return IIP_ERR_OK;
+	{ /* unused */
+		(void) opaque;
+	}
+}
+
+/*@
+	requires 0 < buf_len;
+	requires \valid_read(buf + (0 .. buf_len - 1));
+	assigns \nothing;
+ */
+static enum iip_rc ii_icmp_validation(const uint8_t *buf, uint16_t buf_len)
+{
+	if (buf_len < II_ICMP_HDR_LEN)
+		return IIP_ERR_INVALID_RX;
+	{
+		const uint8_t *buf_ptr[1];
+		buf_ptr[0] = buf;
+		{
+			uint16_t len[1];
+			len[0] = buf_len;
+			if (ii_csum16(buf_ptr, len, 1, 0))
+				return IIP_ERR_INVALID_RX;
+		}
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_icmp_input(IIP_MEM_P w, II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	uint16_t buf_len;
+	if (IE_UNLIKELY(ii_pb_ipv4_payload_len(pb_id, &buf_len) != IIP_ERR_OK)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (buf_len < II_ICMP_HDR_LEN)
+		return IIP_ERR_INVALID_RX;
+	{
+		uint8_t tmp[0xffff]; /* XXX: assuming sufficiently large stack */
+		{
+			IIP_PKT_LEN_T copied_len;
+			if (IE_UNLIKELY(!ii_call_pkt_valid(II_PB(pb_id).part_pkt[0].p, opaque))) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			if (ii_pb_ipv4_payload_copy(pb_id, 0, tmp, buf_len, &copied_len, opaque) != IIP_ERR_OK)
+				return IIP_ERR_INVALID_RX;
+			if (copied_len != buf_len)
+				return IIP_ERR_INVALID_RX;
+		}
+		if (ii_icmp_validation(tmp, buf_len) != IIP_ERR_OK)
+			return IIP_ERR_INVALID_RX;
+		{
+			enum iip_rc rc;
+			switch (tmp[0]) {
+			case 0: /* reply */
+				rc = IIP_ERR_OK;
+				break;
+			case 3: /* error */
+			case 11: /* time exceeded */
+			case 12: /* parameter issue */
+				rc = ii_icmp_echo_received_error(w, tmp, buf_len, opaque);
+				break;
+			case 8: /* echo */
+				rc = ii_icmp_echo_xmit_reply(pb_id, tmp, buf_len, opaque);
+				break;
+			default:
+				rc = IIP_ERR_FATAL_SYS;
+				break;
+			}
+			return rc;
+		}
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid_read(pb_id);
+	requires \separated(pb_id, opaque);
+	assigns *opaque;
+ */
+static enum iip_rc ii_icmp_error_send(II_PB_P pb_id, uint8_t error_type, uint8_t error_code, uint8_t rest0, IIP_OPAQUE_P opaque)
+{
+	{
+		uint8_t *ipv4_hdr = &II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN];
+		uint8_t ipv4_hdr_len = ii_extract_ipv4_hdr_len(ipv4_hdr);
+		uint8_t *l4_hdr = &II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN + ipv4_hdr_len];
+		{
+			uint8_t icmp_hdr[II_ICMP_HDR_LEN];
+			icmp_hdr[0] = error_type;
+			icmp_hdr[1] = error_code;
+			icmp_hdr[2] = 0; /* csum_be */
+			icmp_hdr[3] = 0; /* csum_be */
+			icmp_hdr[4] = rest0; /* rest */
+			icmp_hdr[5] = 0; /* rest */
+			icmp_hdr[6] = 0; /* rest */
+			icmp_hdr[7] = 0; /* rest */
+			{
+				const uint8_t *buf_ptr[3];
+				buf_ptr[0] = icmp_hdr;
+				buf_ptr[1] = ipv4_hdr;
+				buf_ptr[2] = l4_hdr;
+				{
+					uint16_t len[3];
+					len[0] = II_ICMP_HDR_LEN;
+					len[1] = ipv4_hdr_len;
+					len[2] = 8;
+					ii_write_uint16(&icmp_hdr[2], ii_htons(ii_csum16(buf_ptr, len, 3, 0)));
+					{
+						return ii_ipv4_send_ethernet(
+								&II_PB(pb_id).part_pkt[0].head[0],
+								ii_extract_ipv4_dst_be(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]),
+								&II_PB(pb_id).part_pkt[0].head[II_ETH_ADDR_LEN],
+								ii_extract_ipv4_src_be(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]),
+								1 /* icmp */, 0,
+								buf_ptr, len, 3, opaque);
+					}
+				}
+			}
+		}
+	}
+}
+
+/*
+ * ---------------------------------------
+ *  tcp
+ * ---------------------------------------
+ */
+
+#define ROUND_UP(_v, _r) ((((_v) / (_r)) + ((_v) % (_r) ? 1 : 0)) * (_r))
+
+/*@
+	logic integer f_div_loop{L}(integer w, integer cnt) = cnt <= 0 ? w : f_div_loop(w, cnt - 1) / 2;
+	logic integer f_tcp_compute_win{L}(integer w, integer ws) = UINT16_MAX <= f_div_loop(w, ws) ? UINT16_MAX : f_div_loop(w, ws);
+*/
+/*@
+	requires ws <= 14;
+	assigns \nothing;
+	ensures \result == f_tcp_compute_win(w, ws);
+	ensures \result <= UINT16_MAX;
+ */
+static uint16_t ii_tcp_compute_win(uint32_t w, uint8_t ws)
+{
+	w >>= ws;
+	if (UINT16_MAX <= w)
+		w = UINT16_MAX;
+	return w;
+}
+
+/*@ logic integer f_tcp_hdr_has_fin{L}(II_PB_P pb_id) = (II_PB(pb_id).tcp.flags & 0x01U) ? true : false; */
+/*@
+	requires \valid_read(pb_id);
+	assigns \nothing;
+	ensures \result == f_tcp_hdr_has_fin(pb_id);
+ */
+static bool ii_tcp_hdr_has_fin(II_PB_P pb_id)
+{
+	return (II_PB(pb_id).tcp.flags & 0x01U) ? true : false;
+}
+
+/*@ logic integer f_tcp_hdr_has_syn{L}(II_PB_P pb_id) = (II_PB(pb_id).tcp.flags & 0x02U) ? true : false;  */
+/*@
+	requires \valid_read(pb_id);
+	assigns \nothing;
+	ensures \result == f_tcp_hdr_has_syn(pb_id);
+ */
+static bool ii_tcp_hdr_has_syn(II_PB_P pb_id)
+{
+	return (II_PB(pb_id).tcp.flags & 0x02U) ? true : false;
+}
+
+/*@ logic integer f_tcp_hdr_has_rst{L}(II_PB_P pb_id) = (II_PB(pb_id).tcp.flags & 0x04U) ? true : false;  */
+/*@
+	requires \valid_read(pb_id);
+	assigns \nothing;
+	ensures \result == f_tcp_hdr_has_rst(pb_id);
+ */
+static bool ii_tcp_hdr_has_rst(II_PB_P pb_id)
+{
+	return (II_PB(pb_id).tcp.flags & 0x04U) ? true : false;
+}
+
+/*@ logic integer f_tcp_hdr_has_psh{L}(II_PB_P pb_id) = (II_PB(pb_id).tcp.flags & 0x08U) ? true : false;  */
+/*@
+	requires \valid_read(pb_id);
+	assigns \nothing;
+	ensures \result == f_tcp_hdr_has_psh(pb_id);
+ */
+static bool ii_tcp_hdr_has_psh(II_PB_P pb_id)
+{
+	return (II_PB(pb_id).tcp.flags & 0x08U) ? true : false;
+}
+
+/*@ logic boolean f_tcp_hdr_has_ack{L}(II_PB_P pb_id) = (II_PB(pb_id).tcp.flags & 0x10U) ? \true : \false;  */
+/*@
+	requires \valid_read(pb_id);
+	assigns \nothing;
+	ensures \result == f_tcp_hdr_has_ack(pb_id);
+ */
+static bool ii_tcp_hdr_has_ack(II_PB_P pb_id)
+{
+	return (II_PB(pb_id).tcp.flags & 0x10U) ? true : false;
+}
+
+/*@ logic integer f_tcp_hdr_has_urg{L}(II_PB_P pb_id) = (II_PB(pb_id).tcp.flags & 0x20U) ? true : false;  */
+/*@
+	requires \valid_read(pb_id);
+	assigns \nothing;
+	ensures \result == f_tcp_hdr_has_urg(pb_id);
+ */
+static bool ii_tcp_hdr_has_urg(II_PB_P pb_id)
+{
+	return (II_PB(pb_id).tcp.flags & 0x20U) ? true : false;
+}
+
+/*@ logic integer f_tcp_hdr_has_ece{L}(II_PB_P pb_id) = (II_PB(pb_id).tcp.flags & 0x40U) ? true : false;  */
+/*@
+	requires \valid_read(pb_id);
+	assigns \nothing;
+	ensures \result == f_tcp_hdr_has_ece(pb_id);
+ */
+static bool ii_tcp_hdr_has_ece(II_PB_P pb_id)
+{
+	return (II_PB(pb_id).tcp.flags & 0x40U) ? true : false;
+}
+
+/*@ logic integer f_tcp_hdr_has_cwr{L}(II_PB_P pb_id) = (II_PB(pb_id).tcp.flags & 0x80U) ? true : false;  */
+/*@
+	requires \valid_read(pb_id);
+	assigns \nothing;
+	ensures \result == f_tcp_hdr_has_cwr(pb_id);
+ */
+static bool ii_tcp_hdr_has_cwr(II_PB_P pb_id)
+{
+	return (II_PB(pb_id).tcp.flags & 0x80U) ? true : false;
+}
+
+/*@ logic integer f_tcp_seq_re_raw{L}(II_PB_P pb_id) = (uint32_t) ((uint32_t) ((uint32_t) ((uint32_t) (((uint32_t) ((uint32_t) II_PB(pb_id).tcp.seq + (f_tcp_hdr_has_syn(pb_id) ? 1 : 0))) + (f_tcp_hdr_has_fin(pb_id) ? 1 : 0))) + II_PB(pb_id).tcp.payload_len) - II_PB(pb_id).tcp.dec_tail);  */
+/*@
+	requires \valid_read(pb_id);
+	assigns \nothing;
+	ensures \result == f_tcp_seq_re_raw(pb_id);
+ */
+static uint32_t ii_tcp_seq_re_raw(II_PB_P pb_id)
+{
+	return II_PB(pb_id).tcp.seq
+		+ (ii_tcp_hdr_has_syn(pb_id) ? 1 : 0)
+		+ (ii_tcp_hdr_has_fin(pb_id) ? 1 : 0)
+		+ II_PB(pb_id).tcp.payload_len
+		- II_PB(pb_id).tcp.dec_tail;
+}
+
+/*@ logic integer f_tcp_seq_le_raw{L}(II_PB_P pb_id) = (uint32_t) (II_PB(pb_id).tcp.seq + II_PB(pb_id).tcp.inc_head);  */
+/*@
+	requires \valid_read(pb_id);
+	assigns \nothing;
+	ensures \result == f_tcp_seq_le_raw(pb_id);
+ */
+static uint32_t ii_tcp_seq_le_raw(II_PB_P pb_id)
+{
+	return II_PB(pb_id).tcp.seq
+		+ II_PB(pb_id).tcp.inc_head; 
+}
+
+/*@ logic integer f_tcp_seq_re{L}(IIP_TCP_CONN_P conn_id, II_PB_P pb_id) = (uint32_t)(f_tcp_seq_re_raw(pb_id) - II_TCP_CONN(conn_id).seq_next_expected); */
+/*@
+	requires \valid_read(pb_id);
+	requires \valid_read(conn_id);
+	assigns \nothing;
+	ensures \result == f_tcp_seq_re(conn_id, pb_id);
+ */
+static uint32_t ii_tcp_seq_re(IIP_TCP_CONN_P conn_id, II_PB_P pb_id)
+{
+	return ii_tcp_seq_re_raw(pb_id) - II_TCP_CONN(conn_id).seq_next_expected;
+}
+
+/*@ logic integer f_tcp_seq_le{L}(IIP_TCP_CONN_P conn_id, II_PB_P pb_id) = (uint32_t)(f_tcp_seq_le_raw(pb_id) - II_TCP_CONN(conn_id).seq_next_expected); */
+/*@
+	requires \valid_read(conn_id);
+	requires \valid_read(pb_id);
+	assigns \nothing;
+	ensures \result == f_tcp_seq_le(conn_id, pb_id);
+ */
+static uint32_t ii_tcp_seq_le(IIP_TCP_CONN_P conn_id, II_PB_P pb_id)
+{
+	return ii_tcp_seq_le_raw(pb_id) - II_TCP_CONN(conn_id).seq_next_expected;
+}
+
+/*@ logic integer f_seq_in_between{L}(uint32_t a, uint32_t b, uint32_t c) = (f_seq_ordered(a, b) && f_seq_ordered(b, c)) ? true : false; */
+/*@
+	assigns \nothing;
+	ensures \result == f_seq_in_between(a, b, c);
+ */
+static bool ii_tcp_seq_in_between(uint32_t a, uint32_t b, uint32_t c)
+{
+	if (ii_seq_ordered(a, b) && ii_seq_ordered(b, c))
+		return true;
+	else
+		return false;
+}
+
+/*@ logic integer f_tcp_seq_expected{L}(IIP_TCP_CONN_P conn_id, II_PB_P pb_id) = (f_tcp_seq_le_raw(pb_id) == II_TCP_CONN(conn_id).seq_next_expected) ? true : false; */
+/*@
+	requires \valid_read(conn_id);
+	requires \valid_read(pb_id);
+	assigns \nothing;
+	ensures \result == f_tcp_seq_expected(conn_id, pb_id);
+ */
+static bool ii_tcp_seq_expected(IIP_TCP_CONN_P conn_id, II_PB_P pb_id)
+{
+	return ii_tcp_seq_le(conn_id, pb_id) == 0 ? true : false;
+}
+
+/* XXX: overflow complexity, bug of ordered */
+/*@
+	requires \valid_read(conn_id);
+	requires \valid_read(pb_id);
+	assigns \nothing;
+	ensures \result == true ==> (f_tcp_seq_re_raw(pb_id) == II_TCP_CONN(conn_id).seq_next_expected) || (f_seq_ordered((uint32_t) f_tcp_seq_re_raw(pb_id), II_TCP_CONN(conn_id).seq_next_expected));
+ */
+static bool ii_tcp_seq_entirely_acked(IIP_TCP_CONN_P conn_id, II_PB_P pb_id)
+{
+	if (!II_PB(pb_id).tcp.payload_len
+			&& !ii_tcp_hdr_has_syn(pb_id)
+			&& !ii_tcp_hdr_has_fin(pb_id)
+			&& (ii_tcp_seq_re_raw(pb_id) == II_TCP_CONN(conn_id).seq_next_expected))
+		return false;
+	if (ii_tcp_seq_re_raw(pb_id) == II_TCP_CONN(conn_id).seq_next_expected
+			|| ii_seq_ordered(ii_tcp_seq_re_raw(pb_id), II_TCP_CONN(conn_id).seq_next_expected)) {
+		/*
+		 *  le          re
+		 *   |-----------|
+		 *                  |
+		 *                 next expected
+		 */
+		return true;
+	} else
+		return false;
+}
+
+/*@ logic integer f_tcp_seq_partially_acked{L}(IIP_TCP_CONN_P conn_id, II_PB_P pb_id) = f_seq_in_between((uint32_t) f_tcp_seq_le_raw(pb_id), II_TCP_CONN(conn_id).seq_next_expected, (uint32_t) f_tcp_seq_re_raw(pb_id)) ? true : false; */
+/*@
+	requires \valid_read(conn_id);
+	requires \valid_read(pb_id);
+	assigns \nothing;
+	ensures \result == f_tcp_seq_partially_acked(conn_id, pb_id);
+ */
+static bool ii_tcp_seq_partially_acked(IIP_TCP_CONN_P conn_id, II_PB_P pb_id)
+{
+	if (ii_tcp_seq_in_between(ii_tcp_seq_le_raw(pb_id),
+				II_TCP_CONN(conn_id).seq_next_expected,
+				ii_tcp_seq_re_raw(pb_id))) {
+		/*
+		 *  le          re
+		 *   |-----------|
+		 *      |
+		 *     next expected
+		 */
+		return true;
+	} else
+		return false;
+}
+
+/*@
+	requires \valid(conn_id);
+	assigns II_TCP_CONN(conn_id).rto_ms;
+	assigns II_TCP_CONN(conn_id).rto_expire;
+ */
+static void ii_tcp_conn_update_rto(uint32_t now_ms, IIP_TCP_CONN_P conn_id, bool loss)
+{
+	if (!loss)
+		II_TCP_CONN(conn_id).rto_ms = (II_TCP_CONN(conn_id).rtt.srtt + 4 * II_TCP_CONN(conn_id).rtt.rttvar) * 200; /* tick is incremented every 200 ms by fast timer */
+	else
+		II_TCP_CONN(conn_id).rto_ms *= 2;
+	if (!II_TCP_CONN(conn_id).rto_ms)
+		II_TCP_CONN(conn_id).rto_ms = 200U;
+	if (60000U /* 60 sec */ < II_TCP_CONN(conn_id).rto_ms)
+		II_TCP_CONN(conn_id).rto_ms = 60000U;
+	II_TCP_CONN(conn_id).rto_expire = now_ms + II_TCP_CONN(conn_id).rto_ms;
+}
+
+/*@
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	assigns II_PB(pb_id).tcp.info_flags, II_PB(pb_id).tcp.sackbuf[0 .. 27];
+ */
+static enum iip_rc ii_tcp_craft_sackbuf(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_PB_P pb_id)
+{
+	if (IE_UNLIKELY(ii_pb_ring_validation(&II_TCP_CONN(conn_id).pending_ring) != IIP_ERR_OK)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (IE_UNLIKELY(!(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_SACK_OK)))
+		return IIP_ERR_OK;
+	if (II_TCP_CONN(conn_id).pending_ring.head != II_TCP_CONN(conn_id).pending_ring.tail) {
+		struct ii_extent_queue eq;
+		eq.cnt = 0;
+		if (IE_UNLIKELY(ii_pb_ring_validation(&II_TCP_CONN(conn_id).pending_ring) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		{
+			IIP_PKT_CNT_T cnt = ii_pb_ring_num_used(&II_TCP_CONN(conn_id).pending_ring);
+			{
+				uint16_t i;
+				/*@
+				  loop invariant 0 <= i <= cnt;
+				  loop assigns i, eq;
+				  loop variant cnt - i;
+				 */
+				for (i = 0; i < cnt; i++) {
+					uint16_t slot_idx = II_TCP_CONN(conn_id).pending_ring.tail + i;
+					if (slot_idx >= II_CONF_TCP_RING_SLOT_LEN)
+						slot_idx %= II_CONF_TCP_RING_SLOT_LEN;
+					{
+						uint16_t idx = II_TCP_CONN(conn_id).pending_ring.slot[slot_idx];
+						if (idx >= II_CONF_POOL_NUM_PB) {
+							IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+						}
+						{
+							II_PB_P pending_pb_id = &w->pbs.array[idx];
+							/*@ assert \valid_read(pending_pb_id); */
+							if (IE_UNLIKELY(ii_extent_queue_add(II_TCP_CONN(conn_id).rx_cnt, &eq, ii_tcp_seq_le_raw(pending_pb_id), ii_tcp_seq_re_raw(pending_pb_id) - ii_tcp_seq_le_raw(pending_pb_id), II_PB(pending_pb_id).tcp.rx_cnt) != IIP_ERR_OK)) {
+								IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+							}
+						}
+					}
+				}
+			}
+		}
+		if (eq.cnt) {
+			uint8_t i, eq_cnt = eq.cnt;
+			if (IE_UNLIKELY(eq_cnt > II_CONF_EXTENT_QUEUE_SIZE)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			/*@
+			  loop invariant 0 <= i <= eq_cnt <= II_CONF_EXTENT_QUEUE_SIZE;
+			  loop assigns i, eq, II_PB(pb_id).tcp.sackbuf[0 .. 27];
+			  loop variant eq_cnt - i;
+			 */
+			for (i = 0; i < eq_cnt && 2 + i * 8 + 8 <= 28 /* we do not try to send all acked range */; i++) {
+				uint8_t j, newest_id = 0;
+				uint32_t diff = UINT32_MAX;
+				if (IE_UNLIKELY(eq.cnt > II_CONF_EXTENT_QUEUE_SIZE)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				/*@
+				  loop invariant 0 <= j <= eq.cnt <= II_CONF_EXTENT_QUEUE_SIZE;
+				  loop invariant newest_id < II_CONF_EXTENT_QUEUE_SIZE;
+				  loop assigns j, diff, newest_id;
+				  loop variant eq.cnt - j;
+				  */
+				for (j = 0; j < eq.cnt; j++) {
+					uint32_t d = II_TCP_CONN(conn_id).rx_cnt - eq.extent[j].t;
+					if (diff > d) {
+						diff = d;
+						newest_id = j;
+					}
+				}
+				ii_write_uint32(II_PB(pb_id).tcp.sackbuf + 2 + i * 8 + 0, ii_htonl(eq.extent[newest_id].v));
+				ii_write_uint32(II_PB(pb_id).tcp.sackbuf + 2 + i * 8 + 4, ii_htonl(eq.extent[newest_id].v + eq.extent[newest_id].l));
+				ii_extent_queue_remove(&eq, newest_id);
+			}
+			II_PB(pb_id).tcp.sackbuf[0] = 5;
+			II_PB(pb_id).tcp.sackbuf[1] = 2 + i * 8;
+			II_PB(pb_id).tcp.info_flags |= II_PB_FLAGS_TCP_TX_SACKBUF;
+		}
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	assigns w->pbs, II_TCP_CONN(conn_id).tx_ring, II_TCP_CONN(conn_id).seq, II_TCP_CONN(conn_id).ack_seq_pushed, II_TCP_CONN(conn_id).flags;
+	assigns II_TCP_CONN(conn_id).rto_ms;
+	assigns II_TCP_CONN(conn_id).rto_expire;
+ */
+static enum iip_rc ii_tcp_tx_push_control(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, uint16_t flags)
+{
+	{
+		II_PB_P pb_id;
+		{
+			enum iip_rc rc = ii_alloc_pb(&w->pbs, &pb_id);
+			if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+		{
+			II_PB(pb_id).tcp.info_flags = 0;
+			II_PB(pb_id).tcp.seq = II_TCP_CONN(conn_id).seq;
+			II_PB(pb_id).tcp.ack_seq = II_TCP_CONN(conn_id).ack_seq;
+			II_PB(pb_id).tcp.flags = flags;
+			II_PB(pb_id).tcp.payload_len = 0;
+			II_PB(pb_id).tcp.sent_bytes = 0;
+			II_PB(pb_id).tcp.urg_p = 0;
+			II_PB(pb_id).tcp.opt.ts[0] = w->tcp.pkt_ts;
+			II_PB(pb_id).tcp.opt.ts[1] = II_TCP_CONN(conn_id).ts;
+			II_PB(pb_id).tcp.inc_head = 0;
+			II_PB(pb_id).tcp.dec_tail = 0;
+			II_PB(pb_id).cnt = 0;
+			if (IE_UNLIKELY(ii_tcp_craft_sackbuf(w, conn_id, pb_id) != IIP_ERR_OK)) {
+				if (IE_UNLIKELY(ii_free_pb(&w->pbs, pb_id) != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+		{
+			II_TCP_CONN(conn_id).seq += ((flags & 0x3fU) & 0x01U /* fin */ ? 1 : 0) + ((flags & 0x3fU) & 0x02U /* syn */ ? 1 : 0);
+			if ((flags & 0x3fU) & 0x10U /* ack */) {
+				II_TCP_CONN(conn_id).ack_seq_pushed = II_PB(pb_id).tcp.ack_seq;
+				II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_ACK_PUSHED;
+			}
+		}
+		if (II_TCP_CONN(conn_id).seq != II_TCP_CONN(conn_id).acked_seq)
+			ii_tcp_conn_update_rto(w->now_ms, conn_id, false);
+		{
+			enum iip_rc rc = ii_pb_ring_push(&II_TCP_CONN(conn_id).tx_ring, ii_idx_pb(&w->pbs, pb_id));
+			if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+				if (IE_UNLIKELY(ii_free_pb(&w->pbs, pb_id) != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				} else if (IE_UNLIKELY(rc == IIP_ERR_FATAL_MEM)) {
+					IIP_OPS_ERROR_FATAL_MEM(); return IIP_ERR_FATAL_MEM;
+				}
+				return rc;
+			}
+		}
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires 0 < cnt ==> \valid_read(pkts + (0 .. cnt - 1));
+	requires 0 < cnt ==> \separated(w, pkts + (0 .. cnt - 1), opaque);
+	requires cnt == 0 ==> \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_tcp_send(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, uint16_t flags, IIP_PKT_P pkts[], IIP_PKT_CNT_T cnt, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(cnt > II_CONF_IPV4_FRAG_CNT_MAX)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		II_PB_P pb_id;
+		{
+			enum iip_rc rc = ii_alloc_pb(&w->pbs, &pb_id);
+			if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+		{
+			II_PB(pb_id).tcp.info_flags = 0;
+			II_PB(pb_id).tcp.seq = II_TCP_CONN(conn_id).seq;
+			II_PB(pb_id).tcp.ack_seq = II_TCP_CONN(conn_id).ack_seq;
+			II_PB(pb_id).tcp.flags = flags;
+			II_PB(pb_id).tcp.payload_len = 0;
+			II_PB(pb_id).tcp.sent_bytes = 0;
+			II_PB(pb_id).tcp.urg_p = 0;
+			II_PB(pb_id).tcp.opt.ts[0] = w->tcp.pkt_ts;
+			II_PB(pb_id).tcp.opt.ts[1] = II_TCP_CONN(conn_id).ts;
+			II_PB(pb_id).tcp.inc_head = 0;
+			II_PB(pb_id).tcp.dec_tail = 0;
+			{
+				uint16_t i;
+				/*@
+					loop invariant 0 <= i <= cnt;
+					loop assigns i, II_PB(pb_id).tcp.payload_len, II_PB(pb_id).part_pkt[0 .. cnt - 1].p;
+					loop variant cnt - i;
+				 */
+				for (i = 0; i < cnt; i++) {
+					if (IE_UNLIKELY(!ii_call_pkt_valid(pkts[i], opaque))) {
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+					II_PB(pb_id).tcp.payload_len += ii_call_pkt_get_len(pkts[i], opaque);
+					II_PB(pb_id).part_pkt[i].p = pkts[i];
+				}
+			}
+			II_PB(pb_id).cnt = cnt;
+			if (IE_UNLIKELY(ii_tcp_craft_sackbuf(w, conn_id, pb_id) != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+		{
+			II_TCP_CONN(conn_id).seq += II_PB(pb_id).tcp.payload_len;
+			II_TCP_CONN(conn_id).ack_seq_pushed = II_PB(pb_id).tcp.ack_seq;
+			II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_ACK_PUSHED;
+		}
+		if (II_TCP_CONN(conn_id).seq != II_TCP_CONN(conn_id).acked_seq)
+			ii_tcp_conn_update_rto(w->now_ms, conn_id, false);
+		{
+			enum iip_rc rc = ii_pb_ring_push(&II_TCP_CONN(conn_id).tx_ring, ii_idx_pb(&w->pbs, pb_id));
+			if (rc != IIP_ERR_OK) {
+				if (IE_UNLIKELY(ii_free_pb(&w->pbs, pb_id) != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				return rc;
+			}
+		}
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires 0 < cnt ==> \valid_read(pkts + (0 .. cnt - 1));
+	requires 0 < cnt ==> \separated(w, pkts + (0 .. cnt - 1), opaque);
+	requires cnt == 0 ==> \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static int iip_tcp_send(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, IIP_PKT_P pkts[], IIP_PKT_CNT_T cnt, IIP_OPAQUE_P opaque)
+{
+	if (ii_tcp_send(w, conn_id, 0x3fU & 0x10U /* ack */, pkts, cnt, opaque) == IIP_ERR_OK)
+		return 0;
+	else
+		return -1;
+}
+
+/*@ logic integer f_pb_tcp_hdr_len(II_PB_P pb_id) = (uint16_t)((uint16_t) (II_PB(pb_id).tcp.flags >> 12) << 2); */
+/*@
+	requires \valid_read(pb_id);
+	assigns \nothing;
+	ensures \result == f_pb_tcp_hdr_len(pb_id);
+ */
+static uint16_t ii_pb_tcp_hdr_len(II_PB_P pb_id)
+{
+	return (uint16_t)(((uint32_t) II_PB(pb_id).tcp.flags >> 12) << 2);
+}
+
+/*@
+	requires \valid_read(pb_id);
+	requires \valid(payload_len);
+	requires \separated(pb_id, payload_len);
+	assigns *payload_len;
+ */
+static enum iip_rc ii_pb_tcp_payload_len(II_PB_P pb_id, IIP_PKT_LEN_T *payload_len)
+{
+	IIP_PKT_LEN_T ipv4_payload_len;
+	if (IE_UNLIKELY(ii_pb_ipv4_payload_len(pb_id, &ipv4_payload_len) != IIP_ERR_OK)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (IE_UNLIKELY(ipv4_payload_len < ii_pb_tcp_hdr_len(pb_id))) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	*payload_len = ipv4_payload_len - ii_pb_tcp_hdr_len(pb_id);
+	return IIP_ERR_OK;
+}
+
+/*@ logic integer f_tcp_rx_window{L}(IIP_TCP_CONN_P conn_id) = f_tcp_compute_win(II_TCP_CONN(conn_id).buf.capacity - II_TCP_CONN(conn_id).buf.used, II_TCP_CONN(conn_id).my_ws); */
+/*@
+	requires \valid_read(conn_id);
+	requires II_TCP_CONN(conn_id).my_ws <= 14;
+	requires II_TCP_CONN(conn_id).buf.used <= II_TCP_CONN(conn_id).buf.capacity;
+	assigns \nothing;
+	ensures \result == f_tcp_rx_window(conn_id);
+	ensures \result <= UINT16_MAX;
+ */
+static uint32_t ii_tcp_rx_window(IIP_TCP_CONN_P conn_id)
+{
+	return ii_tcp_compute_win(II_TCP_CONN(conn_id).buf.capacity - II_TCP_CONN(conn_id).buf.used, II_TCP_CONN(conn_id).my_ws);
+}
+
+/*@ logic integer f_mul_loop{L}(integer w, integer cnt) = cnt <= 0 ? w : f_mul_loop(w, cnt - 1) * 2; */
+/*@ logic integer f_tcp_rx_window_b{L}(IIP_TCP_CONN_P conn_id) = f_mul_loop(f_tcp_rx_window(conn_id), II_TCP_CONN(conn_id).my_ws); */
+/*@
+	requires \valid_read(conn_id);
+	requires II_TCP_CONN(conn_id).my_ws <= 14;
+	requires II_TCP_CONN(conn_id).buf.used <= II_TCP_CONN(conn_id).buf.capacity;
+	assigns \nothing;
+	ensures \result == f_tcp_rx_window_b(conn_id);
+ */
+static uint32_t ii_tcp_rx_window_b(IIP_TCP_CONN_P conn_id)
+{
+	uint32_t v = ii_tcp_compute_win(II_TCP_CONN(conn_id).buf.capacity - II_TCP_CONN(conn_id).buf.used, II_TCP_CONN(conn_id).my_ws);
+	switch (II_TCP_CONN(conn_id).my_ws) {
+	case 0:
+		return v;
+	case 1:
+		return v * 2;
+	case 2:
+		return v * 4;
+	case 3:
+		return v * 8;
+	case 4:
+		return v * 16;
+	case 5:
+		return v * 32;
+	case 6:
+		return v * 64;
+	case 7:
+		return v * 128;
+	case 8:
+		return v * 256;
+	case 9:
+		return v * 512;
+	case 10:
+		return v * 1024;
+	case 11:
+		return v * 2048;
+	case 12:
+		return v * 4096;
+	case 13:
+		return v * 8192;
+	case 14:
+		return v * 16384;
+	default:
+		/*@ assert \false; */
+		return 0;
+	}
+}
+
+/*@ logic integer f_tcp_seq_entirely_exceed_win{L}(IIP_TCP_CONN_P conn_id, II_PB_P pb_id) = ((f_tcp_rx_window_b(conn_id) == 0) || (f_seq_ordered((uint32_t) f_tcp_rx_window_b(conn_id), (uint32_t) f_tcp_seq_le(conn_id, pb_id))) || f_tcp_rx_window_b(conn_id) == f_tcp_seq_le(conn_id, pb_id)) ? true : false; */
+/*@
+	requires \valid_read(conn_id);
+	requires \valid_read(pb_id);
+	requires II_TCP_CONN(conn_id).my_ws <= 14;
+	requires II_TCP_CONN(conn_id).buf.used <= II_TCP_CONN(conn_id).buf.capacity;
+	assigns \nothing;
+	ensures \result == f_tcp_seq_entirely_exceed_win(conn_id, pb_id);
+ */
+static bool ii_tcp_seq_entirely_exceed_win(IIP_TCP_CONN_P conn_id, II_PB_P pb_id)
+{
+	if (ii_tcp_rx_window_b(conn_id) == 0
+			|| ii_seq_ordered(ii_tcp_rx_window_b(conn_id), ii_tcp_seq_le(conn_id, pb_id))
+			|| ii_tcp_rx_window_b(conn_id) == ii_tcp_seq_le(conn_id, pb_id)) {
+		/*
+		 *      le          re
+		 *       |-----------|
+		 *   |
+		 *  adv win
+		 */
+		return true;
+	} else
+		return false;
+}
+
+/*@ logic integer f_tcp_seq_partially_exceed_win{L}(IIP_TCP_CONN_P conn_id, II_PB_P pb_id) = f_seq_in_between((uint32_t) f_tcp_seq_le(conn_id, pb_id), (uint32_t) f_tcp_rx_window_b(conn_id), (uint32_t) f_tcp_seq_re(conn_id, pb_id)) ? true : false; */
+/*@
+	requires \valid_read(conn_id);
+	requires \valid_read(pb_id);
+	requires II_TCP_CONN(conn_id).my_ws <= 14;
+	requires II_TCP_CONN(conn_id).buf.used <= II_TCP_CONN(conn_id).buf.capacity;
+	assigns \nothing;
+	ensures \result == f_tcp_seq_partially_exceed_win(conn_id, pb_id);
+ */
+static bool ii_tcp_seq_partially_exceed_win(IIP_TCP_CONN_P conn_id, II_PB_P pb_id)
+{
+	if (ii_tcp_seq_in_between(ii_tcp_seq_le(conn_id, pb_id),
+				ii_tcp_rx_window_b(conn_id),
+				ii_tcp_seq_re(conn_id, pb_id))) {
+		/*
+		 *  le          re
+		 *   |-----------|
+		 *        |
+		 *       adv win
+		 */
+		return true;
+	} else
+		return false;
+}
+
+/*@ logic integer f_tcp_retransmitted_syn_ack{L}(IIP_TCP_CONN_P conn_id, II_PB_P pb_id) =
+			(f_tcp_hdr_has_syn(pb_id)
+			&& f_tcp_hdr_has_ack(pb_id)
+			&& II_TCP_CONN(conn_id).state == II_TCP_STATE_ESTABLISHED
+			&& II_PB(pb_id).tcp.ack_seq == (uint32_t)((uint32_t) II_TCP_CONN(conn_id).iss + 1)) ? true : false; */
+/*@
+	requires \valid_read(conn_id);
+	requires \valid_read(pb_id);
+	requires II_TCP_CONN(conn_id).buf.used <= II_TCP_CONN(conn_id).buf.capacity;
+	assigns \nothing;
+	ensures \result == f_tcp_retransmitted_syn_ack(conn_id, pb_id);
+ */
+static bool ii_tcp_retransmitted_syn_ack(IIP_TCP_CONN_P conn_id, II_PB_P pb_id)
+{
+	if (ii_tcp_hdr_has_syn(pb_id)
+			&& ii_tcp_hdr_has_ack(pb_id)
+			&& II_TCP_CONN(conn_id).state == II_TCP_STATE_ESTABLISHED
+			&& II_PB(pb_id).tcp.ack_seq == II_TCP_CONN(conn_id).iss + 1)
+		return true;
+	else
+		return false;
+}
+
+/*@
+	requires \valid_read(conn_id);
+	requires \valid_read(pb_id);
+	requires II_TCP_CONN(conn_id).buf.used <= II_TCP_CONN(conn_id).buf.capacity;
+	assigns \nothing;
+ */
+static bool ii_tcp_paws(IIP_TCP_CONN_P conn_id, II_PB_P pb_id)
+{
+	if (II_CONF_TCP_OPT_TS_OK
+			&& II_TCP_CONN(conn_id).state == II_TCP_STATE_ESTABLISHED
+			&& !(II_PB(pb_id).tcp.flags & II_TCP_FLAG_SYN)
+			&& !(II_PB(pb_id).tcp.flags & II_TCP_FLAG_RST)
+			&& II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_OPT_SET_TS
+			&& II_PB(pb_id).tcp.info_flags & II_PB_FLAGS_TCP_OPT_HAS_TS) { /* PAWS */
+		uint32_t t = II_TCP_CONN(conn_id).ts - II_PB(pb_id).tcp.opt.ts[0];
+		if (t && t < 2147483648U)
+			return true;
+	}
+	return false;
+}
+
+/*@
+	requires \valid_read(conn_id);
+	requires \valid_read(pb_id);
+	requires II_TCP_CONN(conn_id).buf.used <= II_TCP_CONN(conn_id).buf.capacity;
+	assigns \nothing;
+ */
+static bool ii_tcp_check_input_seq__zero_window_rst_urg(IIP_TCP_CONN_P conn_id, II_PB_P pb_id)
+{
+	if (!II_PB(pb_id).tcp.payload_len) {
+		if ((II_PB(pb_id).tcp.flags & II_TCP_FLAG_RST) || (II_PB(pb_id).tcp.info_flags & II_PB_FLAGS_TCP_URGENT)) {
+			if (!(II_PB(pb_id).tcp.flags & (II_TCP_FLAG_SYN | II_TCP_FLAG_FIN))) {
+				if (II_PB(pb_id).tcp.seq == II_TCP_CONN(conn_id).seq_next_expected) {
+					if ((II_PB(pb_id).tcp.flags & II_TCP_FLAG_RST) || (!(II_PB(pb_id).tcp.flags & II_TCP_FLAG_RST) && !ii_tcp_paws(conn_id, pb_id))) {
+						return true;
+					}
+				}
+			}
+		}
+	}
+	return false;
+}
+
+/*@
+	requires \valid(conn_id);
+	requires \valid(pb_id);
+	requires \separated(conn_id, pb_id);
+	assigns II_PB(pb_id).tcp.inc_head, II_PB(pb_id).tcp.dec_tail, II_TCP_CONN(conn_id).flags;
+ */
+static enum iip_rc ii_tcp_check_input_seq(IIP_TCP_CONN_P conn_id, II_PB_P pb_id)
+{
+	if (IE_UNLIKELY(II_TCP_CONN(conn_id).buf.used > II_TCP_CONN(conn_id).buf.capacity)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (IE_UNLIKELY(II_TCP_CONN(conn_id).my_ws > 14)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (!ii_tcp_rx_window(conn_id)) {
+		if (ii_tcp_check_input_seq__zero_window_rst_urg(conn_id, pb_id))
+			return IIP_ERR_OK;
+		return IIP_ERR_INVALID_RX;
+	}
+	if (ii_tcp_seq_entirely_acked(conn_id, pb_id))
+		return IIP_ERR_INVALID_RX;
+	if (ii_tcp_seq_entirely_exceed_win(conn_id, pb_id))
+		return IIP_ERR_INVALID_RX;
+	if (ii_tcp_paws(conn_id, pb_id))
+		return IIP_ERR_INVALID_RX;
+	if (ii_tcp_seq_partially_acked(conn_id, pb_id)) {
+		/*
+		 *  le          re
+		 *   |-----------|
+		 *        |
+		 *       next
+		 */
+		II_PB(pb_id).tcp.inc_head += II_TCP_CONN(conn_id).seq_next_expected - ii_tcp_seq_le_raw(pb_id);
+		/*
+		 *       le     re
+		 *        |------|
+		 *        |
+		 *       next
+		 */
+		/*@ assert II_TCP_CONN(conn_id).seq_next_expected == f_tcp_seq_le_raw(pb_id); */
+	}
+	if (ii_tcp_seq_partially_exceed_win(conn_id, pb_id)) {
+		/*
+		 *  le          re
+		 *   |-----------|
+		 *       |
+		 *      win
+		 */
+		II_PB(pb_id).tcp.dec_tail += ii_tcp_seq_re(conn_id, pb_id) - ii_tcp_rx_window_b(conn_id);
+		/*
+		 *  le  re
+		 *   |---|
+		 *       |
+		 *      win
+		 */
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_tcp_rx_push__pending(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	uint32_t le = ii_tcp_seq_le_raw(pb_id);
+	{
+		if (IE_UNLIKELY(ii_pb_ring_validation(&II_TCP_CONN(conn_id).pending_ring) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		{
+			bool queue_full = false;
+			{
+				IIP_PKT_CNT_T cnt = ii_pb_ring_num_used(&II_TCP_CONN(conn_id).pending_ring);
+				{
+					uint16_t i;
+					/*@
+						loop invariant 0 <= i <= cnt;
+						loop assigns i, *w;
+						loop variant cnt - i;
+					 */
+					for (i = 0; i < cnt; i++) {
+						uint16_t slot_idx = II_TCP_CONN(conn_id).pending_ring.tail + i;
+						if (slot_idx >= II_CONF_TCP_RING_SLOT_LEN)
+							slot_idx %= II_CONF_TCP_RING_SLOT_LEN;
+						{
+							uint16_t idx = II_TCP_CONN(conn_id).pending_ring.slot[slot_idx];
+							if (idx >= II_CONF_POOL_NUM_PB) {
+								IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+							}
+							{
+								II_PB_P pending_pb_id = &w->pbs.array[idx];
+								{
+									uint32_t _le = ii_tcp_seq_le_raw(pending_pb_id);
+									if (le == _le || ii_seq_ordered(le, _le)) {
+										enum iip_rc rc = ii_pb_ring_insert(&II_TCP_CONN(conn_id).pending_ring, ii_idx_pb(&w->pbs, pb_id), slot_idx);
+										if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+											if (rc == IIP_ERR_FATAL_SYS) {
+												IIP_OPS_DEBUG_PRINTF("IPv4 pending queue fatal error\n");
+												IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+											} else if (rc == IIP_ERR_FATAL_MEM)
+												queue_full = true;
+										} else
+											II_PB(pb_id).tcp.info_flags |= II_PB_FLAGS_USED;
+										break;
+									}
+								}
+							}
+						}
+					}
+					if (!queue_full && i == cnt) {
+						enum iip_rc rc = ii_pb_ring_insert(&II_TCP_CONN(conn_id).pending_ring, ii_idx_pb(&w->pbs, pb_id), II_TCP_CONN(conn_id).pending_ring.head);
+						if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+							if (rc == IIP_ERR_FATAL_SYS) {
+								IIP_OPS_DEBUG_PRINTF("IPv4 pending queue fatal error\n");
+								IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+							} else if (rc == IIP_ERR_FATAL_MEM)
+								queue_full = true;
+						} else
+							II_PB(pb_id).tcp.info_flags |= II_PB_FLAGS_USED;
+					}
+				}
+			}
+			if (IE_UNLIKELY(queue_full)) {
+				IIP_OPS_DEBUG_PRINTF("IPv4 pending queue is full (%u), so discard all entries\n", II_CONF_TCP_RING_SLOT_LEN);
+				if (IE_UNLIKELY(ii_pb_ring_validation(&II_TCP_CONN(conn_id).pending_ring) != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				{
+					IIP_PKT_CNT_T cnt = ii_pb_ring_num_used(&II_TCP_CONN(conn_id).pending_ring);
+					{
+						IIP_PKT_CNT_T i;
+						/*@
+							loop invariant 0 <= i <= cnt;
+							loop assigns i, *w, *opaque;
+							loop variant cnt - i;
+						 */
+						for (i = 0; i < cnt; i++) {
+							uint16_t slot_idx = II_TCP_CONN(conn_id).pending_ring.tail + i;
+							if (slot_idx >= II_CONF_TCP_RING_SLOT_LEN)
+								slot_idx %= II_CONF_TCP_RING_SLOT_LEN;
+							{
+								uint16_t idx = II_TCP_CONN(conn_id).pending_ring.slot[slot_idx];
+								if (idx >= II_CONF_POOL_NUM_PB) {
+									IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+								}
+								{
+									II_PB_P pb_id = &w->pbs.array[idx];
+									if (IE_UNLIKELY(ii_free_pb_and_pkt(w, pb_id, opaque)) != IIP_ERR_OK) {
+										IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+									}
+								}
+							}
+						}
+					}
+					II_TCP_CONN(conn_id).pending_ring.head = II_TCP_CONN(conn_id).pending_ring.tail = 0;
+					return IIP_ERR_INVALID_RX; /* XXX: better error code? */
+				}
+			}
+		}
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(conn_id);
+	requires \valid_read(pb_id);
+	requires \valid(out_of_order_p);
+	requires \valid(valid_ack_p);
+	requires \separated(conn_id, pb_id, out_of_order_p, valid_ack_p);
+	assigns *out_of_order_p, *valid_ack_p, II_TCP_CONN(conn_id).dup_ack_received;
+ */
+static void ii_tcp_check_input_ack(IIP_TCP_CONN_P conn_id, II_PB_P pb_id, uint8_t *out_of_order_p, uint8_t *valid_ack_p)
+{
+	uint8_t out_of_order = 0, valid_ack = 0;
+	if (!ii_tcp_hdr_has_syn(pb_id) && !ii_tcp_hdr_has_fin(pb_id) && !ii_tcp_hdr_has_rst(pb_id)) {
+		/*
+		 * ACK number check:
+		 *
+		 * check whether the packet is dup ack (patten B +alpha) or not
+		 *
+		 *        conn->acked_seq              conn->seq_be
+		 *                  |                        |
+		 *  ----- acked ----|------- unacked --------|
+		 *              |   |   |
+		 *              |   |   |
+		 *              A   B   C
+		 */
+		/* 1. doesn't ack for new data */
+		if (II_TCP_CONN(conn_id).sent_seq - II_TCP_CONN(conn_id).acked_seq <= II_TCP_CONN(conn_id).sent_seq - II_PB(pb_id).tcp.ack_seq) { /* pattern A or B */
+			/*
+			 *        conn->acked_seq              conn->seq_be
+			 *                  |                        |
+			 *  ----- acked ----|------- unacked --------|
+			 *              |   |
+			 *              |   |
+			 *              A   B
+			 */
+			/* 2. no payload */
+			if (!II_PB(pb_id).tcp.payload_len) {
+				/* 3. window size isn't updated */
+				if (II_TCP_CONN(conn_id).peer_win == II_PB(pb_id).tcp.win) {
+					/* 4. some data is not acked yet */
+					if (II_TCP_CONN(conn_id).sent_seq != II_TCP_CONN(conn_id).acked_seq) {
+						/*
+						 *        conn->acked_seq              conn->seq_be
+						 *                  |                        |
+						 *  ----- acked ----|------- unacked --------|
+						 */
+						/* 5. packet ack number is the biggest ack number seen ever */
+						if (II_PB(pb_id).tcp.ack_seq == II_TCP_CONN(conn_id).acked_seq) { /* pattern B */
+							/*
+							 *        conn->acked_seq              conn->seq_be
+							 *                  |                        |
+							 *  ----- acked ----|------- unacked --------|
+							 *                  |
+							 *                  |
+							 *                  B
+							 */
+							/* this is dup ack */
+							if (!(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_SET_PROBE))
+								II_TCP_CONN(conn_id).dup_ack_received++;
+							if (ii_tcp_hdr_has_ack(pb_id))
+								valid_ack = 1; /* valid but same */
+						} else { /* pattern A */
+							/*
+							 *        conn->acked_seq              conn->seq_be
+							 *                  |                        |
+							 *  ----- acked ----|------- unacked --------|
+							 *              |
+							 *              |
+							 *              A
+							 */
+						}
+						out_of_order = 1;
+					} else { /* all data is acked */
+						/*
+						 *        conn->acked_seq
+						 *            conn->seq_be
+						 *                  |
+						 *  ----- acked ----|
+						 *                  |
+						 *                  |
+						 *                  B
+						 */
+						if (II_PB(pb_id).tcp.ack_seq == II_TCP_CONN(conn_id).acked_seq) { /* pattern B */
+							/*
+							 *        conn->acked_seq
+							 *            conn->seq_be
+							 *                  |
+							 *  ----- acked ----|
+							 *                  |
+							 *                  |
+							 *                  B
+							 */
+							/* we will send a keep-alive ack */
+							if (ii_tcp_hdr_has_ack(pb_id))
+								valid_ack = 1; /* valid but same */
+						} else {
+							/*
+							 *        conn->acked_seq
+							 *            conn->seq_be
+							 *                  |
+							 *  ----- acked ----|
+							 *              |
+							 *              |
+							 *              A
+							 */
+							out_of_order = 1;
+						}
+					}
+				} else {
+					if (II_PB(pb_id).tcp.ack_seq == II_TCP_CONN(conn_id).acked_seq) { /* pattern B */
+						if (ii_tcp_hdr_has_ack(pb_id))
+							valid_ack = 1; /* valid but same */
+					} else { /* pattern A */
+						/* invalid */
+					}
+				}
+			} else { /* packet has the payload */
+				if (II_PB(pb_id).tcp.ack_seq == II_TCP_CONN(conn_id).acked_seq) { /* pattern B */
+					/* this is valid */
+					if (ii_tcp_hdr_has_ack(pb_id))
+						valid_ack = 1; /* valid but same */
+				} else
+					out_of_order = 2;
+			}
+		} else { /* pattern C */
+			/*
+			 *        conn->acked_seq              conn->seq_be
+			 *                  |                        |
+			 *  ----- acked ----|------- unacked --------|
+			 *                      |
+			 *                      |
+			 *                      C
+			 */
+			/* this is valid */
+			if (ii_tcp_hdr_has_ack(pb_id))
+				valid_ack = 2; /* advance */
+		}
+	} else {
+		if (ii_tcp_hdr_has_ack(pb_id)) {
+			if (II_PB(pb_id).tcp.ack_seq == II_TCP_CONN(conn_id).acked_seq)
+				valid_ack = 1; /* valid but same */
+			else if (II_PB(pb_id).tcp.ack_seq - II_TCP_CONN(conn_id).acked_seq <= II_TCP_CONN(conn_id).sent_seq - II_TCP_CONN(conn_id).acked_seq)
+				valid_ack = 2; /* advance */
+		}
+	}
+	*out_of_order_p = out_of_order;
+	*valid_ack_p = valid_ack;
+}
+
+/*@
+	requires \valid_read(conn_id);
+	requires \valid(on_wire_bytes);
+	requires \separated(conn_id, on_wire_bytes);
+	assigns *on_wire_bytes;
+ */
+static enum iip_rc ii_tcp_conn_on_wire_bytes(IIP_TCP_CONN_P conn_id, uint32_t *on_wire_bytes)
+{
+	if (IE_UNLIKELY(II_TCP_CONN(conn_id).sack.cnt > II_CONF_EXTENT_QUEUE_SIZE)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		uint32_t b;
+		if (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_PEER_RX_FAILED)
+			b = 0;
+		else {
+			b = II_TCP_CONN(conn_id).sent_seq - II_TCP_CONN(conn_id).acked_seq;
+			if (II_TCP_CONN(conn_id).sack.cnt) {
+				uint32_t le = II_TCP_CONN(conn_id).sack.extent[0].v;
+				uint32_t re = II_TCP_CONN(conn_id).sack.extent[II_TCP_CONN(conn_id).sack.cnt - 1].v + II_TCP_CONN(conn_id).sack.extent[II_TCP_CONN(conn_id).sack.cnt - 1].l;
+				if (IE_UNLIKELY(ii_seq_ordered(re, le))) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				{
+					uint32_t sacked_range = re - le;
+					if (IE_UNLIKELY(b < sacked_range)) {
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+					b -= sacked_range;
+				}
+			}
+		}
+		b += II_TCP_CONN(conn_id).retx_bytes;
+		*on_wire_bytes = b;
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid(conn_id);
+	assigns II_TCP_CONN(conn_id);
+ */
+static enum iip_rc ii_tcp_loss_detected(IIP_TCP_CONN_P conn_id)
+{
+	uint32_t on_wire;
+	if (IE_UNLIKELY(ii_tcp_conn_on_wire_bytes(conn_id, &on_wire) != IIP_ERR_OK)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (II_TCP_CONN(conn_id).mss)
+		II_TCP_CONN(conn_id).cc.ssthresh = (on_wire / II_TCP_CONN(conn_id).mss) /  2;
+	else
+		II_TCP_CONN(conn_id).cc.ssthresh = 0;
+	if (II_TCP_CONN(conn_id).cc.ssthresh < 2)
+		II_TCP_CONN(conn_id).cc.ssthresh = 2;
+	II_TCP_CONN(conn_id).cc.win = 1;
+	II_TCP_CONN(conn_id).cc.acked_bytes = 0;
+	II_TCP_CONN(conn_id).sent_seq_when_loss_detected = II_TCP_CONN(conn_id).seq;
+	II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_PEER_RX_FAILED;
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_tcp_conn_update_info(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_PB_P pb_id, uint8_t out_of_order, uint8_t valid_ack, IIP_OPAQUE_P opaque)
+{
+	if (!out_of_order) {
+		if (!(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_WIN_UPDATED)
+				|| ((II_TCP_CONN(conn_id).acked_seq == II_PB(pb_id).tcp.ack_seq ||
+						ii_seq_ordered(II_TCP_CONN(conn_id).acked_seq, II_PB(pb_id).tcp.ack_seq))
+					&& (II_PB(pb_id).tcp.ack_seq == II_TCP_CONN(conn_id).sent_seq
+						|| ii_seq_ordered(II_PB(pb_id).tcp.ack_seq, II_TCP_CONN(conn_id).sent_seq)))) {
+			if (!(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_WIN_UPDATED)
+					|| ii_seq_ordered(II_TCP_CONN(conn_id).peer_win_seq, II_PB(pb_id).tcp.seq)
+					|| (II_TCP_CONN(conn_id).peer_win_seq == II_PB(pb_id).tcp.seq
+						&& (II_TCP_CONN(conn_id).peer_win_ack == II_PB(pb_id).tcp.ack_seq
+							|| ii_seq_ordered(II_TCP_CONN(conn_id).peer_win_ack, II_PB(pb_id).tcp.ack_seq)))) {
+				II_TCP_CONN(conn_id).peer_win = II_PB(pb_id).tcp.win;
+				if (ii_tcp_hdr_has_syn(pb_id))
+					II_TCP_CONN(conn_id).flow_win = II_PB(pb_id).tcp.win;
+				else {
+					if (II_TCP_CONN(conn_id).ws > 14) {
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+					II_TCP_CONN(conn_id).flow_win = (uint32_t) II_PB(pb_id).tcp.win << II_TCP_CONN(conn_id).ws;
+				}
+				if (II_TCP_CONN(conn_id).max_peer_win < II_TCP_CONN(conn_id).peer_win)
+					II_TCP_CONN(conn_id).max_peer_win = II_TCP_CONN(conn_id).peer_win;
+				II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_WIN_UPDATED;
+				II_TCP_CONN(conn_id).peer_win_seq = II_PB(pb_id).tcp.seq;
+				II_TCP_CONN(conn_id).peer_win_ack = II_PB(pb_id).tcp.ack_seq;
+			}
+		}
+		if (!(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_PEER_RX_FAILED) && ii_tcp_hdr_has_ack(pb_id)) {
+			uint32_t nticks;
+			if (II_CONF_TCP_OPT_TS_OK && (II_PB(pb_id).tcp.info_flags & II_PB_FLAGS_TCP_OPT_HAS_TS))
+				nticks = w->tcp.pkt_ts - II_PB(pb_id).tcp.opt.ts[1];
+			else
+				nticks = w->tcp.pkt_ts - II_TCP_CONN(conn_id).ts;
+			if (II_TCP_CONN(conn_id).state == II_TCP_STATE_SYN_SENT || II_TCP_CONN(conn_id).state == II_TCP_STATE_SYN_RECVD) {
+				II_TCP_CONN(conn_id).rtt.srtt = nticks;
+				II_TCP_CONN(conn_id).rtt.rttvar = nticks / 2;
+			} else {
+				uint32_t delta = (nticks < II_TCP_CONN(conn_id).rtt.srtt ? II_TCP_CONN(conn_id).rtt.srtt - nticks : nticks - II_TCP_CONN(conn_id).rtt.srtt);
+				if (nticks < II_TCP_CONN(conn_id).rtt.srtt)
+					II_TCP_CONN(conn_id).rtt.srtt -= delta / 8;
+				else
+					II_TCP_CONN(conn_id).rtt.srtt += delta / 8;
+				{
+					uint32_t d2 = (delta < II_TCP_CONN(conn_id).rtt.rttvar ? II_TCP_CONN(conn_id).rtt.rttvar - delta : delta - II_TCP_CONN(conn_id).rtt.rttvar);
+					if (delta < II_TCP_CONN(conn_id).rtt.rttvar)
+						II_TCP_CONN(conn_id).rtt.rttvar -= d2 / 4;
+					else
+						II_TCP_CONN(conn_id).rtt.rttvar += d2 / 4;
+				}
+			}
+		}
+		if (II_CONF_TCP_OPT_TS_OK && (II_PB(pb_id).tcp.info_flags & II_PB_FLAGS_TCP_OPT_HAS_TS))
+			II_TCP_CONN(conn_id).ts = II_PB(pb_id).tcp.opt.ts[0];
+		else
+			II_TCP_CONN(conn_id).ts = w->tcp.pkt_ts;
+	}
+	if (valid_ack == 2 /* advance */) {
+		II_TCP_CONN(conn_id).retrans_cnt = 0;
+		II_TCP_CONN(conn_id).acked_seq = II_PB(pb_id).tcp.ack_seq;
+		II_TCP_CONN(conn_id).dup_ack_received = 0;
+		if (II_TCP_CONN(conn_id).cc.ssthresh > II_TCP_CONN(conn_id).cc.win)
+			II_TCP_CONN(conn_id).cc.win = (II_TCP_CONN(conn_id).cc.win < 65535U ? II_TCP_CONN(conn_id).cc.win + 1 : II_TCP_CONN(conn_id).cc.win);
+		if (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_PEER_RX_FAILED) {
+			if (II_PB(pb_id).tcp.ack_seq == II_TCP_CONN(conn_id).sent_seq_when_loss_detected || ii_seq_ordered(II_PB(pb_id).tcp.ack_seq, II_TCP_CONN(conn_id).sent_seq_when_loss_detected)) {
+				II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_PEER_RX_FAILED;
+				II_TCP_CONN(conn_id).cc.ssthresh = II_TCP_CONN(conn_id).cc.win;
+				II_TCP_CONN(conn_id).retx_bytes = 0;
+			}
+		}
+	}
+	if (!out_of_order && valid_ack /* advance or same */ && ii_seq_ordered(II_TCP_CONN(conn_id).acked_seq, II_TCP_CONN(conn_id).seq))
+		ii_tcp_conn_update_rto(w->now_ms, conn_id, false);
+	II_TCP_CONN(conn_id).ack_seq = II_PB(pb_id).tcp.seq + (ii_tcp_hdr_has_syn(pb_id) ? 1 : 0) + (ii_tcp_hdr_has_fin(pb_id) ? 1 : 0) + II_PB(pb_id).tcp.payload_len - II_PB(pb_id).tcp.dec_tail;
+	return IIP_ERR_OK;
+	{ /* unused */
+		(void) opaque;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \valid(closed);
+	requires \separated(w, closed, opaque);
+	assigns w->pbs, w->tcp_conns, w->tcp.conns_ht[0 .. IIP_CONF_TCP_CONN_HT_SIZE - 1], *closed, *opaque;
+ */
+static enum iip_rc ii_tcp_conn_close_check(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, bool *closed, IIP_OPAQUE_P opaque)
+{
+	if (!w->tcp.used_conns.cnt) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (w->tcp.used_conns.cnt > II_CONF_POOL_NUM_TCP_CONN) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (IE_UNLIKELY(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_CLOSING)) {
+		if (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_APP_ACCEPTED) {
+			int iip_ret_int;
+			IIP_OPS_TCP_CLOSED();
+			if (IE_UNLIKELY(iip_ret_int)) {
+				IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+			}
+		}
+		II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_CLOSING;
+		{
+			uint8_t j;
+			/*@
+				loop invariant 0 <= j <= 3;
+				loop assigns j;
+				loop assigns II_TCP_CONN(conn_id).tx_ring.head;
+				loop assigns II_TCP_CONN(conn_id).tx_ring.tail;
+				loop assigns II_TCP_CONN(conn_id).sent_ring.head;
+				loop assigns II_TCP_CONN(conn_id).sent_ring.tail;
+				loop assigns II_TCP_CONN(conn_id).pending_ring.head;
+				loop assigns II_TCP_CONN(conn_id).pending_ring.tail;
+				loop assigns w->pbs;
+				loop assigns *opaque;
+				loop variant 3 - j;
+			 */
+			for (j = 0; j < 3; j++) {
+				struct ii_pb__ring *ring;
+				switch (j) {
+				case 0:
+					ring = &II_TCP_CONN(conn_id).tx_ring;
+					break;
+				case 1:
+					ring = &II_TCP_CONN(conn_id).sent_ring;
+					break;
+				case 2:
+					ring = &II_TCP_CONN(conn_id).pending_ring;
+					break;
+				}
+				if (IE_UNLIKELY(ii_pb_ring_validation(ring) != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				{
+					IIP_PKT_CNT_T cnt = ii_pb_ring_num_used(ring);
+					{
+						IIP_PKT_CNT_T i;
+						/*@
+						  loop invariant 0 <= i <= cnt;
+						  loop assigns i, w->pbs, *opaque;
+						  loop variant cnt - i;
+						 */
+						for (i = 0; i < cnt; i++) {
+							uint16_t slot_idx = ring->tail + i;
+							if (slot_idx >= II_CONF_TCP_RING_SLOT_LEN)
+								slot_idx %= II_CONF_TCP_RING_SLOT_LEN;
+							{
+								uint16_t idx = ring->slot[slot_idx];
+								if (idx >= II_CONF_POOL_NUM_PB) {
+									IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+								}
+								{
+									II_PB_P pb_id = &w->pbs.array[idx];
+									if (IE_UNLIKELY(ii_free_pb_and_pkt(w, pb_id, opaque) != IIP_ERR_OK)) {
+										IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+									}
+								}
+							}
+						}
+					}
+					ring->head = ring->tail = 0;
+				}
+			}
+		}
+		{
+			uint32_t idx = ii_idx_tcp_conn(&w->tcp_conns, conn_id);
+			{
+				uint32_t i;
+				/*@
+					loop invariant 0 <= i <= IIP_CONF_TCP_CONN_HT_SIZE;
+					loop assigns i, w->tcp.conns_ht[0 .. IIP_CONF_TCP_CONN_HT_SIZE - 1];
+					loop variant IIP_CONF_TCP_CONN_HT_SIZE - i;
+				 */
+				for (i = 0; i < IIP_CONF_TCP_CONN_HT_SIZE; i++) {
+					if (w->tcp.conns_ht[i] == idx)
+						w->tcp.conns_ht[i] = 0xffff;
+				}
+			}
+		}
+		if (IE_UNLIKELY(ii_free_tcp_conn(&w->tcp_conns, conn_id) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		*closed = true;
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(conn_id);
+	assigns II_TCP_CONN(conn_id).state \from state;
+ */
+static void ii_tcp_conn_set_state(IIP_TCP_CONN_P conn_id, uint8_t state)
+{
+	II_TCP_CONN(conn_id).state = state;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static int iip_tcp_close(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, IIP_OPAQUE_P opaque)
+{
+	if (II_TCP_CONN(conn_id).state == II_TCP_STATE_ESTABLISHED
+			|| II_TCP_CONN(conn_id).state == II_TCP_STATE_CLOSE_WAIT) {
+		if (II_TCP_CONN(conn_id).state == II_TCP_STATE_ESTABLISHED)
+			ii_tcp_conn_set_state(conn_id, II_TCP_STATE_FIN_WAIT1);
+		else
+			ii_tcp_conn_set_state(conn_id, II_TCP_STATE_LAST_ACK);
+		{
+			enum iip_rc rc = ii_tcp_tx_push_control(w, conn_id, II_TCP_FLAG_FIN | II_TCP_FLAG_ACK);
+			if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return -1;
+			}
+			II_TCP_CONN(conn_id).fin_ack_seq = II_TCP_CONN(conn_id).seq;
+		}
+	}
+	return 0;
+	{ /* unused */
+		(void) opaque;
+	}
+}
+
+/*@
+	requires \valid(conn_id);
+	assigns II_TCP_CONN(conn_id).flags;
+ */
+static void ii_tcp_conn_enter_close_phase(IIP_TCP_CONN_P conn_id)
+{
+	II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_CLOSING;
+}
+
+/*@
+	requires \valid(conn_id);
+	assigns II_TCP_CONN(conn_id).state;
+	assigns II_TCP_CONN(conn_id).flags;
+ */
+static void ii_tcp_conn_handle_rst(IIP_TCP_CONN_P conn_id)
+{
+	if (II_TCP_CONN(conn_id).state != II_TCP_STATE_CLOSED) {
+		II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_CLOSE_RST;
+		ii_tcp_conn_set_state(conn_id, II_TCP_STATE_CLOSED);
+		ii_tcp_conn_enter_close_phase(conn_id);
+	}
+}
+
+/*@
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \valid(ack);
+	requires \separated(w, ack);
+	assigns *w;
+	assigns *ack;
+ */
+static void ii_tcp_conn_handle_in_order__fin_wait1(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_PB_P pb_id, uint8_t *ack)
+{
+	if (ii_tcp_hdr_has_ack(pb_id)) {
+		if (II_PB(pb_id).tcp.ack_seq == II_TCP_CONN(conn_id).fin_ack_seq) {
+			if (ii_tcp_hdr_has_fin(pb_id)) {
+				*ack = 1;
+				ii_tcp_conn_set_state(conn_id, II_TCP_STATE_TIME_WAIT);
+				II_TCP_CONN(conn_id).time_wait_ts_ms = w->now_ms;
+			} else
+				ii_tcp_conn_set_state(conn_id, II_TCP_STATE_FIN_WAIT2);
+		} else if (ii_tcp_hdr_has_fin(pb_id)) {
+			*ack = 1;
+			ii_tcp_conn_set_state(conn_id, II_TCP_STATE_CLOSING);
+		}
+	} else {
+		if (ii_tcp_hdr_has_fin(pb_id)) {
+			*ack = 1;
+			ii_tcp_conn_set_state(conn_id, II_TCP_STATE_CLOSING);
+		}
+	}
+}
+
+/*@
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \valid(ack);
+	requires \separated(w, ack);
+	assigns *w, *ack;
+ */
+static void ii_tcp_conn_handle_in_order__fin_wait2(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_PB_P pb_id, uint8_t *ack)
+{
+	if (ii_tcp_hdr_has_fin(pb_id)) {
+		*ack = 1;
+		ii_tcp_conn_set_state(conn_id, II_TCP_STATE_TIME_WAIT);
+		II_TCP_CONN(conn_id).time_wait_ts_ms = w->now_ms;
+	}
+}
+
+/*@
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	assigns *w;
+ */
+static void ii_tcp_conn_handle_in_order__closing(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_PB_P pb_id)
+{
+	if (ii_tcp_hdr_has_ack(pb_id)
+			&& II_TCP_CONN(conn_id).fin_ack_seq == II_PB(pb_id).tcp.ack_seq) {
+		ii_tcp_conn_set_state(conn_id, II_TCP_STATE_TIME_WAIT);
+		II_TCP_CONN(conn_id).time_wait_ts_ms = w->now_ms;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \valid(syn);
+	requires \valid(ack);
+	requires \separated(w, syn, ack, opaque);
+	assigns *w, *syn, *ack;
+ */
+static enum iip_rc ii_tcp_conn_handle_in_order__syn_sent(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_PB_P pb_id, uint8_t *syn, uint8_t *ack, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(ii_pb_ring_validation(&II_TCP_CONN(conn_id).tx_ring) != IIP_ERR_OK)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (IE_UNLIKELY(ii_pb_ring_validation(&II_TCP_CONN(conn_id).sent_ring) != IIP_ERR_OK)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (ii_tcp_hdr_has_syn(pb_id)) {
+		if (ii_tcp_hdr_has_ack(pb_id)) {
+			if (II_TCP_CONN(conn_id).fastopen_cookie.len /* active fast open */
+					&& II_TCP_CONN(conn_id).acked_seq != II_TCP_CONN(conn_id).seq /* some data is not acked */
+					&& II_PB(pb_id).tcp.ack_seq == II_TCP_CONN(conn_id).iss + 1 /* peer did not accept fast open */) { /* resend payload */
+				/*
+				 * remove syn and reconstruct the first packet
+				 * since syn will not be sent anymore, we directly overwrite the original packet for further retransmissions
+				 */
+				{ /* assuming only the first packet has syn */
+					uint16_t idx = II_TCP_CONN(conn_id).sent_ring.slot[II_TCP_CONN(conn_id).sent_ring.tail];
+					if (idx >= II_CONF_POOL_NUM_PB) {
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+					{
+						II_PB_P syn_pb_id = &w->pbs.array[idx];
+						II_PB(syn_pb_id).tcp.flags &= ~II_TCP_FLAG_SYN;
+						II_PB(syn_pb_id).tcp.flags |= II_TCP_FLAG_ACK;
+						II_PB(syn_pb_id).tcp.ack_seq = II_TCP_CONN(conn_id).ack_seq;
+						II_PB(syn_pb_id).tcp.seq += 1; /* forward for the accepted syn */
+					}
+				}
+				{ /* retransmit all */
+					/* move all packets to sent_ring first to preserve the order of the packet  */
+					uint16_t i, cnt = ii_pb_ring_num_used(&II_TCP_CONN(conn_id).tx_ring);
+					/*@
+						loop invariant 0 <= i <= cnt;
+						loop assigns i, *w;
+						loop variant cnt - i;
+					 */
+					for (i = 0; i < cnt; i++) {
+						uint16_t p;
+						if (IE_UNLIKELY(ii_pb_ring_pull(&II_TCP_CONN(conn_id).tx_ring, &p) != IIP_ERR_OK)) {
+							IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+						}
+						if (IE_UNLIKELY(ii_pb_ring_push(&II_TCP_CONN(conn_id).sent_ring, p) != IIP_ERR_OK)) {
+							IIP_OPS_ERROR_FATAL_MEM(); return IIP_ERR_FATAL_MEM; /* XXX: can we improve this? */
+						}
+					}
+					/* copy all from sent_ring to tx_ring */
+					II_TCP_CONN(conn_id).tx_ring = II_TCP_CONN(conn_id).sent_ring;
+					/* clear sent_ring */
+					II_TCP_CONN(conn_id).sent_ring.head = II_TCP_CONN(conn_id).sent_ring.tail = 0;
+				}
+			}
+			*ack = 1;
+			ii_tcp_conn_set_state(conn_id, II_TCP_STATE_ESTABLISHED);
+			{
+				II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_ACK_PUSHED;
+				{
+					int iip_ret_int;
+					IIP_OPS_TCP_CONNECTED();
+					if (IE_UNLIKELY(iip_ret_int)) {
+						IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+					}
+				}
+				if (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_ACK_PUSHED)
+					*ack = 0;
+			}
+		} else { /* simultaneous open */
+			*syn = *ack = 1;
+			II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_SIMULTANEOUS_OPEN; /* to trigger connect callback when accepted */
+			II_TCP_CONN(conn_id).sent_seq = II_TCP_CONN(conn_id).seq = II_TCP_CONN(conn_id).acked_seq = II_TCP_CONN(conn_id).iss;
+			ii_tcp_conn_set_state(conn_id, II_TCP_STATE_SYN_RECVD);
+		}
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \valid(fallthrough);
+	requires \valid(syn);
+	requires \valid(ack);
+	requires \valid(fastopen_cookie);
+	requires \separated(w, fallthrough, syn, ack, fastopen_cookie, opaque);
+	assigns *w, *opaque;
+	assigns *fallthrough, *syn, *ack, *fastopen_cookie;
+ */
+static enum iip_rc ii_tcp_conn_handle_in_order__syn_recvd(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_PB_P pb_id, bool *fallthrough, uint8_t *syn, uint8_t *ack, uint8_t *fastopen_cookie, IIP_OPAQUE_P opaque)
+{
+	*fallthrough = false;
+	if (ii_tcp_hdr_has_ack(pb_id)) {
+		*ack = 1;
+		ii_tcp_conn_set_state(conn_id, II_TCP_STATE_ESTABLISHED);
+		if (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_SIMULTANEOUS_OPEN) {
+			II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_SIMULTANEOUS_OPEN;
+			{
+				II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_ACK_PUSHED;
+				{
+					int iip_ret_int;
+					IIP_OPS_TCP_CONNECTED();
+					if (IE_UNLIKELY(iip_ret_int)) {
+						IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+					}
+				}
+				if (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_ACK_PUSHED)
+					*ack = 0;
+			}
+		} else {
+			if (!(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_FASTOPEN)) {
+				II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_ACK_PUSHED;
+				{
+					int iip_ret_int;
+					IIP_OPS_TCP_ACCEPTED();
+					if (IE_UNLIKELY(iip_ret_int)) {
+						IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+					}
+				}
+				if (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_ACK_PUSHED)
+					*ack = 0;
+				II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_APP_ACCEPTED;
+			}
+		}
+		if (II_TCP_CONN(conn_id).state == II_TCP_STATE_FIN_WAIT1 /* updated by close called in callback */
+				&& ii_tcp_hdr_has_fin(pb_id)) {
+			ii_tcp_conn_set_state(conn_id, II_TCP_STATE_CLOSING);
+			return IIP_ERR_OK;
+		}
+		*fallthrough = true;
+		return IIP_ERR_OK;
+	} else if (ii_tcp_hdr_has_syn(pb_id)) {
+		*syn = *ack = 1;
+		II_TCP_CONN(conn_id).sent_seq = II_TCP_CONN(conn_id).seq = II_TCP_CONN(conn_id).acked_seq = II_TCP_CONN(conn_id).iss;
+		if (II_PB(pb_id).tcp.info_flags & II_PB_FLAGS_TCP_FASTOPEN_REQUEST) {
+			{
+				int iip_ret_int;
+				IIP_OPS_TCP_FASTOPEN_REQUEST();
+				if (IE_UNLIKELY(iip_ret_int)) {
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				}
+			}
+			if (II_TCP_CONN(conn_id).fastopen_cookie.len >= 4 && II_TCP_CONN(conn_id).fastopen_cookie.len <= 16)
+				*fastopen_cookie = 1;
+		} else if (II_PB(pb_id).tcp.info_flags & II_PB_FLAGS_TCP_FASTOPEN_VALID
+				&& !(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_FASTOPEN)
+				&& II_PB(pb_id).tcp.payload_len - II_PB(pb_id).tcp.inc_head - II_PB(pb_id).tcp.dec_tail) {
+			if (IE_UNLIKELY(ii_tcp_tx_push_control(w, conn_id, II_TCP_FLAG_SYN | II_TCP_FLAG_ACK) != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_FASTOPEN;
+			{
+				int iip_ret_int;
+				IIP_OPS_TCP_ACCEPTED();
+				if (IE_UNLIKELY(iip_ret_int)) {
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				}
+			}
+			II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_APP_ACCEPTED;
+			II_TCP_CONN(conn_id).buf.used += II_PB(pb_id).tcp.payload_len - II_PB(pb_id).tcp.inc_head - II_PB(pb_id).tcp.dec_tail;
+			{
+				int iip_ret_int;
+				IIP_OPS_TCP_PAYLOAD();
+				if (IE_UNLIKELY(iip_ret_int)) {
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				}
+			}
+		}
+		return IIP_ERR_OK;
+	} else
+		return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \valid(ack);
+	requires \separated(w, ack, opaque);
+	assigns *w, *opaque, *ack;
+ */
+static enum iip_rc ii_tcp_conn_handle_in_order__established(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_PB_P pb_id, uint8_t *ack, IIP_OPAQUE_P opaque)
+{
+	II_TCP_CONN(conn_id).keepalive_ts = w->now_ms;
+	if ((II_TCP_CONN(conn_id).state == II_TCP_STATE_ESTABLISHED /* state can be updated in callback before fall through */
+			|| II_TCP_CONN(conn_id).state == II_TCP_STATE_FIN_WAIT1
+			|| II_TCP_CONN(conn_id).state == II_TCP_STATE_FIN_WAIT2)
+			&& ii_tcp_hdr_has_ack(pb_id) && II_PB(pb_id).tcp.payload_len) {
+		II_TCP_CONN(conn_id).buf.used += II_PB(pb_id).tcp.payload_len - II_PB(pb_id).tcp.inc_head - II_PB(pb_id).tcp.dec_tail;
+		II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_ACK_PUSHED;
+		{
+			int iip_ret_int;
+			IIP_OPS_TCP_PAYLOAD();
+			if (IE_UNLIKELY(iip_ret_int)) {
+				IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+			}
+		}
+		if (!(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_ACK_PUSHED))
+			*ack = 1;
+	}
+	if (II_TCP_CONN(conn_id).state == II_TCP_STATE_ESTABLISHED) {
+		if (ii_tcp_hdr_has_fin(pb_id)) {
+			*ack = 1;
+			ii_tcp_conn_set_state(conn_id, II_TCP_STATE_CLOSE_WAIT);
+			II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_ACK_PUSHED;
+			{
+				int iip_ret_int;
+				IIP_OPS_TCP_STATE_CLOSE_WAIT();
+				if (IE_UNLIKELY(iip_ret_int)) {
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				}
+			}
+			if (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_ACK_PUSHED)
+				*ack = 0;
+		}
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(conn_id);
+	requires \valid_read(pb_id);
+	assigns *conn_id;
+ */
+static void ii_tcp_conn_handle_in_order__last_ack(IIP_TCP_CONN_P conn_id, II_PB_P pb_id)
+{
+	if (ii_tcp_hdr_has_ack(pb_id) && II_PB(pb_id).tcp.ack_seq == II_TCP_CONN(conn_id).fin_ack_seq) {
+		ii_tcp_conn_set_state(conn_id, II_TCP_STATE_CLOSED);
+		ii_tcp_conn_enter_close_phase(conn_id);
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_tcp_conn_handle_in_order(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	uint8_t syn = 0, ack = 0, fastopen_cookie = 0;
+	switch (II_TCP_CONN(conn_id).state) {
+	case II_TCP_STATE_FIN_WAIT1:
+		{
+			enum iip_rc rc = ii_tcp_conn_handle_in_order__established(w, conn_id, pb_id, &ack, opaque);
+			if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+		ii_tcp_conn_handle_in_order__fin_wait1(w, conn_id, pb_id, &ack);
+		break;
+	case II_TCP_STATE_FIN_WAIT2:
+		{
+			enum iip_rc rc = ii_tcp_conn_handle_in_order__established(w, conn_id, pb_id, &ack, opaque);
+			if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+		ii_tcp_conn_handle_in_order__fin_wait2(w, conn_id, pb_id, &ack);
+		break;
+	case II_TCP_STATE_CLOSING:
+		ii_tcp_conn_handle_in_order__closing(w, conn_id, pb_id);
+		break;
+	case II_TCP_STATE_TIME_WAIT:
+		/* wait 2 MSL timeout */
+		break;
+	case II_TCP_STATE_SYN_SENT:
+		{
+			enum iip_rc rc = ii_tcp_conn_handle_in_order__syn_sent(w, conn_id, pb_id, &syn, &ack, opaque);
+			if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+		break;
+	case II_TCP_STATE_SYN_RECVD:
+		{
+			bool fallthrough = false;
+			{
+				enum iip_rc rc = ii_tcp_conn_handle_in_order__syn_recvd(w, conn_id, pb_id, &fallthrough, &syn, &ack, &fastopen_cookie, opaque);
+				if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+			}
+			if (!fallthrough)
+				break;
+		}
+	/* fall through */
+	case II_TCP_STATE_ESTABLISHED:
+		{
+			enum iip_rc rc = ii_tcp_conn_handle_in_order__established(w, conn_id, pb_id, &ack, opaque);
+			if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+		break;
+	case II_TCP_STATE_CLOSE_WAIT:
+		break;
+	case II_TCP_STATE_LAST_ACK:
+		ii_tcp_conn_handle_in_order__last_ack(conn_id, pb_id);
+		break;
+	case II_TCP_STATE_CLOSED:
+		/* do nothing */
+		break;
+	default:
+		break;
+	}
+	if (syn) {
+		if (IE_UNLIKELY(ii_tcp_tx_push_control(w, conn_id, II_TCP_FLAG_SYN | (ack ? II_TCP_FLAG_ACK : 0)) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		if (ack)
+			II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_ACK_PENDING;
+	} else if (ack)
+		II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_ACK_PENDING;
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_tcp_release_acked(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(ii_pb_ring_validation(&II_TCP_CONN(conn_id).sent_ring) != IIP_ERR_OK)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		IIP_PKT_CNT_T cnt = ii_pb_ring_num_used(&II_TCP_CONN(conn_id).sent_ring);
+		{
+			uint16_t i;
+			/*@
+				loop invariant 0 <= i <= cnt < II_CONF_TCP_RING_SLOT_LEN;
+				loop assigns i, *w, *opaque;
+				loop variant cnt - i;
+			 */
+			for (i = 0; i < cnt; i++) {
+				uint16_t slot_idx = II_TCP_CONN(conn_id).sent_ring.tail + i;
+				if (slot_idx >= II_CONF_TCP_RING_SLOT_LEN)
+					slot_idx %= II_CONF_TCP_RING_SLOT_LEN;
+				{
+					/*
+					 *        conn->acked_seq             conn->seq_be
+					 *                  |                        |
+					 *  ----- acked ----|------- unacked --------|
+					 *              |   |   |
+					 *              |   |   |
+					 *              A   B   C
+					 */
+					uint16_t idx = II_TCP_CONN(conn_id).sent_ring.slot[slot_idx];
+					if (idx >= II_CONF_POOL_NUM_PB) {
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+					{
+						II_PB_P pb_id = &w->pbs.array[idx];
+						if (II_TCP_CONN(conn_id).sent_seq - II_TCP_CONN(conn_id).acked_seq
+								<= II_TCP_CONN(conn_id).sent_seq - (II_PB(pb_id).tcp.seq + (ii_tcp_hdr_has_syn(pb_id) ? 1 : 0) + (ii_tcp_hdr_has_fin(pb_id) ? 1 : 0) + II_PB(pb_id).tcp.payload_len)) { /* A or B */
+							if (!(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_PEER_RX_FAILED)) {
+								if (II_TCP_CONN(conn_id).cc.ssthresh <= II_TCP_CONN(conn_id).cc.win) {
+									if (II_PB(pb_id).tcp.payload_len) {
+										if (IE_UNLIKELY(II_PB(pb_id).tcp.payload_len < II_PB(pb_id).tcp.inc_head + II_PB(pb_id).tcp.dec_tail)) {
+											IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+										}
+										if (IE_UNLIKELY(!II_TCP_CONN(conn_id).mss)) {
+											IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+										}
+										if (IE_UNLIKELY(!II_TCP_CONN(conn_id).cc.win)) {
+											IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+										}
+										{
+											uint64_t acked = II_TCP_CONN(conn_id).cc.acked_bytes + II_PB(pb_id).tcp.payload_len - (II_PB(pb_id).tcp.inc_head + II_PB(pb_id).tcp.dec_tail);
+											/*@
+											  loop invariant 0 <= acked;
+											  loop invariant II_TCP_CONN(conn_id).mss * II_TCP_CONN(conn_id).cc.win != 0;
+											  loop assigns acked, II_TCP_CONN(conn_id).cc.win;
+											  loop variant acked;
+											 */
+											while (acked >= (uint64_t) II_TCP_CONN(conn_id).mss * II_TCP_CONN(conn_id).cc.win) {
+												acked -= (uint64_t) II_TCP_CONN(conn_id).mss * II_TCP_CONN(conn_id).cc.win;
+												II_TCP_CONN(conn_id).cc.win = (II_TCP_CONN(conn_id).cc.win < 65535U ? II_TCP_CONN(conn_id).cc.win + 1 : 65535U);
+											}
+											II_TCP_CONN(conn_id).cc.acked_bytes = acked;
+										}
+									}
+								}
+							}
+							ii_free_pb_and_pkt(w, pb_id, opaque);
+						} else
+							break;
+					}
+				}
+			}
+			II_TCP_CONN(conn_id).sent_ring.tail += i;
+			if (II_TCP_CONN(conn_id).sent_ring.tail >= II_CONF_TCP_RING_SLOT_LEN)
+				II_TCP_CONN(conn_id).sent_ring.tail -= II_CONF_TCP_RING_SLOT_LEN;
+		}
+#if 0
+		/*@ assert II_TCP_CONN(conn_id).sent_ring.tail < II_CONF_TCP_RING_SLOT_LEN; */
+#endif
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid_read(conn_id);
+	requires \valid(emss);
+	requires \separated(conn_id, emss);
+	assigns *emss;
+ */
+static enum iip_rc ii_tcp_ipv4_ethernet_emss(IIP_TCP_CONN_P conn_id, uint16_t tcp_opt_len, uint16_t *emss)
+{
+	if (IE_UNLIKELY(II_TCP_CONN(conn_id).mss < tcp_opt_len)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	} else {
+		uint16_t m = II_TCP_CONN(conn_id).mss - tcp_opt_len;
+		{
+			uint16_t hdr_len = II_IPV4_HDR_LEN_MINIMAL + 0 /* XXX: assuming no ipv4 option */ + II_TCP_HDR_LEN_MINIMAL + tcp_opt_len;
+			if (IE_UNLIKELY(hdr_len >= II_TCP_CONN(conn_id).path_mtu)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			{
+				uint16_t path_len = II_TCP_CONN(conn_id).path_mtu - hdr_len;
+				if (m > path_len)
+					m = path_len;
+			}
+		}
+		*emss = m;
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid(tcp_opt + (0 .. 39));
+	requires \valid(tcp_opt_len_p);
+	requires \valid(tcp_opt_len_cur_p);
+	requires *tcp_opt_len_cur_p <= 40;
+	requires \separated(tcp_opt + (0 .. 39), tcp_opt_len_p, tcp_opt_len_cur_p);
+	assigns tcp_opt[0 .. 39], *tcp_opt_len_p, *tcp_opt_len_cur_p;
+	ensures \result == IIP_ERR_OK ==> *tcp_opt_len_p <= 40;
+ */
+static enum iip_rc ii_tcp_xmit_queued_data_one__craft_opt_inner7(uint8_t tcp_opt[40], uint8_t *tcp_opt_len_p, uint8_t *tcp_opt_len_cur_p)
+{
+	if (*tcp_opt_len_cur_p % 4) {
+		/*@ assert *tcp_opt_len_cur_p < 40; */
+		uint8_t p = *tcp_opt_len_cur_p, l = ((p / 4) + 1) * 4 - p, i;
+		/*@ assert p + l <= 40; */
+		/*@
+		  loop invariant 0 <= i <= l;
+		  loop assigns i, tcp_opt[p .. p + l - 1];
+		  loop variant l - i;
+		 */
+		for (i = 0; i < l; i++)
+			tcp_opt[p + i] = 1; /* nop */
+		*tcp_opt_len_cur_p += l;
+		/*@ assert *tcp_opt_len_cur_p <= 40; */
+	}
+	*tcp_opt_len_p = *tcp_opt_len_cur_p;
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid_read(conn_id);
+	requires \valid(tcp_opt + (0 .. 39));
+	requires \valid(tcp_opt_len_p);
+	requires \valid(tcp_opt_len_cur_p);
+	requires \separated(conn_id, tcp_opt + (0 .. 39), tcp_opt_len_p, tcp_opt_len_cur_p);
+	requires *tcp_opt_len_cur_p <= 40;
+	assigns tcp_opt[0 .. 39], *tcp_opt_len_p, *tcp_opt_len_cur_p;
+	ensures \result == IIP_ERR_OK ==> *tcp_opt_len_p <= 40;
+ */
+static enum iip_rc ii_tcp_xmit_queued_data_one__craft_opt_inner6(IIP_TCP_CONN_P conn_id,
+		uint8_t tcp_opt[40], uint8_t *tcp_opt_len_p, uint8_t *tcp_opt_len_cur_p)
+{
+	if (II_TCP_CONN(conn_id).fastopen_cookie.len) { /* fast open cookie */
+		if (IE_UNLIKELY(II_TCP_CONN(conn_id).fastopen_cookie.len > sizeof(II_TCP_CONN(conn_id).fastopen_cookie.buf))) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		{
+			uint8_t p = *tcp_opt_len_cur_p, opt_len = 2 + II_TCP_CONN(conn_id).fastopen_cookie.len, clen = II_TCP_CONN(conn_id).fastopen_cookie.len;
+			/*@ assert clen <= 16; */
+			/*@ assert opt_len <= 18; */
+			if (IE_UNLIKELY(p + opt_len > 40)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			tcp_opt[p + 0] = 34; /* fast open */
+			tcp_opt[p + 1] = opt_len;
+			{
+				uint8_t i;
+				/*@
+				  loop invariant 0 <= i <= clen <= 16;
+				  loop assigns i, tcp_opt[p + 2 .. p + 2 + clen - 1];
+				  loop variant clen - i;
+				  */
+				for (i = 0; i < clen; i++)
+					tcp_opt[p + 2 + i] = II_TCP_CONN(conn_id).fastopen_cookie.buf[i];
+			}
+			/*@ assert p == *tcp_opt_len_cur_p; */
+			/*@ assert p + opt_len <= 40; */
+			*tcp_opt_len_cur_p += opt_len;
+			/*@ assert *tcp_opt_len_cur_p <= 40; */
+		}
+	}
+	return ii_tcp_xmit_queued_data_one__craft_opt_inner7(tcp_opt, tcp_opt_len_p, tcp_opt_len_cur_p);
+}
+
+/*@
+	requires \valid_read(conn_id);
+	requires \valid_read(pb_id);
+	requires \valid(tcp_opt + (0 .. 39));
+	requires \valid(tcp_opt_len_p);
+	requires \valid(tcp_opt_len_cur_p);
+	requires \separated(conn_id, pb_id, tcp_opt + (0 .. 39), tcp_opt_len_p, tcp_opt_len_cur_p);
+	requires *tcp_opt_len_cur_p <= 40;
+	assigns tcp_opt[0 .. 39], *tcp_opt_len_p, *tcp_opt_len_cur_p;
+	ensures \result == IIP_ERR_OK ==> *tcp_opt_len_p <= 40;
+ */
+static enum iip_rc ii_tcp_xmit_queued_data_one__craft_opt_inner5(IIP_TCP_CONN_P conn_id, II_PB_P pb_id,
+		uint8_t tcp_opt[40], uint8_t *tcp_opt_len_p, uint8_t *tcp_opt_len_cur_p)
+{
+	if (II_CONF_TCP_OPT_TS_OK
+			&& (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_OPT_SET_TS)) { /* time stamp */
+		uint8_t opt_len = 10;
+		if (IE_UNLIKELY(*tcp_opt_len_cur_p + opt_len + 2 > 40)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		tcp_opt[*tcp_opt_len_cur_p + 0] = 1; /* nop */
+		tcp_opt[*tcp_opt_len_cur_p + 1] = 1; /* nop */
+		tcp_opt[*tcp_opt_len_cur_p + 2] = 8;
+		tcp_opt[*tcp_opt_len_cur_p + 3] = opt_len;
+		ii_write_uint32(tcp_opt + *tcp_opt_len_cur_p + 4, ii_htonl(II_PB(pb_id).tcp.opt.ts[0]));
+		ii_write_uint32(tcp_opt + *tcp_opt_len_cur_p + 8, ii_htonl(II_PB(pb_id).tcp.opt.ts[1]));
+		*tcp_opt_len_cur_p += opt_len + 2;
+		/*@ assert *tcp_opt_len_cur_p <= 40; */
+	}
+	return ii_tcp_xmit_queued_data_one__craft_opt_inner6(conn_id, tcp_opt, tcp_opt_len_p, tcp_opt_len_cur_p);
+}
+
+/*@
+	requires \valid_read(conn_id);
+	requires \valid_read(pb_id);
+	requires \valid(tcp_opt + (0 .. 39));
+	requires \valid(tcp_opt_len_p);
+	requires \valid(tcp_opt_len_cur_p);
+	requires \separated(conn_id, pb_id, tcp_opt + (0 .. 39), tcp_opt_len_p, tcp_opt_len_cur_p);
+	requires *tcp_opt_len_cur_p <= 40;
+	assigns tcp_opt[0 .. 39], *tcp_opt_len_p, *tcp_opt_len_cur_p;
+	ensures \result == IIP_ERR_OK ==> *tcp_opt_len_p <= 40;
+ */
+static enum iip_rc ii_tcp_xmit_queued_data_one__craft_opt_inner4(IIP_TCP_CONN_P conn_id, II_PB_P pb_id,
+		 uint16_t info_flags, uint8_t tcp_opt[40], uint8_t *tcp_opt_len_p, uint8_t *tcp_opt_len_cur_p)
+{
+	if (info_flags & II_PB_FLAGS_TCP_TX_SACKBUF) { /* sack */
+		uint8_t opt_len = II_PB(pb_id).tcp.sackbuf[1];
+		if (IE_UNLIKELY(*tcp_opt_len_cur_p + opt_len > 40)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		if (IE_UNLIKELY(opt_len > sizeof(II_PB(pb_id).tcp.sackbuf))) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		{
+			uint8_t i, p = *tcp_opt_len_cur_p;;
+			/*@
+			  loop invariant 0 <= i <= opt_len;
+			  loop assigns i, tcp_opt[p .. p + opt_len - 1] \from II_PB(pb_id).tcp.sackbuf[0 .. opt_len - 1];
+			  loop variant opt_len - i;
+			 */
+			for (i = 0; i < opt_len; i++)
+				tcp_opt[p + i] = II_PB(pb_id).tcp.sackbuf[i];
+		}
+		*tcp_opt_len_cur_p += opt_len;
+		/*@ assert *tcp_opt_len_cur_p <= 40; */
+	}
+	return ii_tcp_xmit_queued_data_one__craft_opt_inner5(conn_id, pb_id, tcp_opt, tcp_opt_len_p, tcp_opt_len_cur_p);
+}
+
+/*@
+	requires \valid_read(conn_id);
+	requires \valid_read(pb_id);
+	requires \valid(tcp_opt + (0 .. 39));
+	requires \valid(tcp_opt_len_p);
+	requires \valid(tcp_opt_len_cur_p);
+	requires \separated(conn_id, pb_id, tcp_opt + (0 .. 39), tcp_opt_len_p, tcp_opt_len_cur_p);
+	requires *tcp_opt_len_cur_p <= 7;
+	assigns tcp_opt[0 .. 39], *tcp_opt_len_p, *tcp_opt_len_cur_p;
+	ensures \result == IIP_ERR_OK ==> *tcp_opt_len_p <= 40;
+ */
+static enum iip_rc ii_tcp_xmit_queued_data_one__craft_opt_inner3(IIP_TCP_CONN_P conn_id, II_PB_P pb_id,
+		uint16_t tcp_flags, uint16_t info_flags, uint8_t tcp_opt[40], uint8_t *tcp_opt_len_p, uint8_t *tcp_opt_len_cur_p)
+{
+	if (II_CONF_TCP_OPT_SACK_OK
+			&& (tcp_flags & II_TCP_FLAG_SYN)) { /* sack ok */
+		uint8_t opt_len = 2;
+		tcp_opt[*tcp_opt_len_cur_p + 0] = 4;
+		tcp_opt[*tcp_opt_len_cur_p + 1] = 2;
+		*tcp_opt_len_cur_p += opt_len;
+	}
+	return ii_tcp_xmit_queued_data_one__craft_opt_inner4(conn_id, pb_id, info_flags, tcp_opt, tcp_opt_len_p, tcp_opt_len_cur_p);
+}
+
+/*@
+	requires \valid_read(conn_id);
+	requires \valid_read(pb_id);
+	requires \valid(tcp_opt + (0 .. 39));
+	requires \valid(tcp_opt_len_p);
+	requires \valid(tcp_opt_len_cur_p);
+	requires *tcp_opt_len_cur_p <= 4;
+	requires \separated(conn_id, pb_id, tcp_opt + (0 .. 39), tcp_opt_len_p, tcp_opt_len_cur_p);
+	assigns tcp_opt[0 .. 39], *tcp_opt_len_p, *tcp_opt_len_cur_p;
+	ensures \result == IIP_ERR_OK ==> *tcp_opt_len_p <= 40;
+ */
+static enum iip_rc ii_tcp_xmit_queued_data_one__craft_opt_inner2(IIP_TCP_CONN_P conn_id, II_PB_P pb_id,
+		uint16_t tcp_flags, uint16_t info_flags, uint8_t tcp_opt[40], uint8_t *tcp_opt_len_p, uint8_t *tcp_opt_len_cur_p)
+{
+	if (tcp_flags & II_TCP_FLAG_SYN
+			&& (!(tcp_flags & II_TCP_FLAG_ACK) ||
+				((tcp_flags & II_TCP_FLAG_ACK) && (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_OPT_WS)))) { /* window scale */
+		uint8_t opt_len = 3;
+		tcp_opt[*tcp_opt_len_cur_p + 0] = 3;
+		tcp_opt[*tcp_opt_len_cur_p + 1] = 3;
+		tcp_opt[*tcp_opt_len_cur_p + 2] = II_TCP_CONN(conn_id).my_ws;
+		*tcp_opt_len_cur_p += opt_len;
+	}
+	return ii_tcp_xmit_queued_data_one__craft_opt_inner3(conn_id, pb_id, tcp_flags, info_flags, tcp_opt, tcp_opt_len_p, tcp_opt_len_cur_p);
+}
+
+/*@
+	requires \valid_read(conn_id);
+	requires \valid_read(pb_id);
+	requires \valid(tcp_opt + (0 .. 39));
+	requires \valid(tcp_opt_len_p);
+	requires \valid(tcp_opt_len_cur_p);
+	requires *tcp_opt_len_cur_p == 0;
+	requires \separated(conn_id, pb_id, tcp_opt + (0 .. 39), tcp_opt_len_p, tcp_opt_len_cur_p);
+	assigns tcp_opt[0 .. 39], *tcp_opt_len_p, *tcp_opt_len_cur_p;
+	ensures \result == IIP_ERR_OK ==> *tcp_opt_len_p <= 40;
+ */
+static enum iip_rc ii_tcp_xmit_queued_data_one__craft_opt_inner1(IIP_TCP_CONN_P conn_id, II_PB_P pb_id,
+		uint16_t tcp_flags, uint16_t info_flags, uint8_t tcp_opt[40], uint8_t *tcp_opt_len_p, uint8_t *tcp_opt_len_cur_p)
+{
+	if (tcp_flags & II_TCP_FLAG_SYN) { /* mss */
+		uint8_t opt_len = 4;
+		tcp_opt[*tcp_opt_len_cur_p + 0] = 2;
+		tcp_opt[*tcp_opt_len_cur_p + 1] = opt_len;
+		ii_write_uint16(tcp_opt + *tcp_opt_len_cur_p + 2, ii_htons(II_TCP_CONN(conn_id).mss));
+		*tcp_opt_len_cur_p += opt_len;
+	}
+	return ii_tcp_xmit_queued_data_one__craft_opt_inner2(conn_id, pb_id, tcp_flags, info_flags, tcp_opt, tcp_opt_len_p, tcp_opt_len_cur_p);
+}
+
+/*@
+	requires \valid_read(conn_id);
+	requires \valid_read(pb_id);
+	requires \valid(tcp_opt + (0 .. 39));
+	requires \valid(tcp_opt_len_p);
+	requires \separated(conn_id, pb_id, tcp_opt + (0 .. 39), tcp_opt_len_p);
+	assigns tcp_opt[0 .. 39], *tcp_opt_len_p;
+	ensures \result == IIP_ERR_OK ==> *tcp_opt_len_p <= 40;
+ */
+static enum iip_rc ii_tcp_xmit_queued_data_one__craft_opt(IIP_TCP_CONN_P conn_id, II_PB_P pb_id,
+		uint16_t tcp_flags, uint16_t info_flags, uint8_t tcp_opt[40], uint8_t *tcp_opt_len_p)
+{
+	uint8_t tcp_opt_len_cur = 0;
+	return ii_tcp_xmit_queued_data_one__craft_opt_inner1(conn_id, pb_id, tcp_flags, info_flags, tcp_opt, tcp_opt_len_p, &tcp_opt_len_cur);
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(conn_id);
+	requires \valid(pb_id);
+	requires \valid(tcp_hdr + (0 .. II_TCP_HDR_LEN_MINIMAL - 1));
+	requires \valid_read(_buf_ptr + (0 .. 3 - 1));
+	requires \valid_read(_len + (0 .. 3 - 1));
+	requires \valid(head_forwarded);
+	requires \forall integer i; 0 <= i < 3 ==> (_len[i] ==> \valid_read(_buf_ptr[i] + (0 .. _len[i] - 1)));
+	requires \separated(conn_id, pb_id, head_forwarded, tcp_hdr + (0 .. II_TCP_HDR_LEN_MINIMAL - 1), _buf_ptr + (0 .. 3 - 1), _len + (0 .. 3 - 1), opaque);
+	assigns *conn_id, *pb_id, tcp_hdr[0 .. II_TCP_HDR_LEN_MINIMAL - 1], *head_forwarded, *opaque;
+	ensures \result == IIP_ERR_OK ==> *head_forwarded <= head_off;
+ */
+static enum iip_rc ii_tcp_xmit_queued_data_one__trigger_inner2(IIP_TCP_CONN_P conn_id, II_PB_P pb_id,
+		uint16_t head_off, uint16_t *head_forwarded, uint16_t xmit_len,
+		uint8_t *tcp_hdr, const uint8_t *_buf_ptr[], IIP_PKT_LEN_T _len[], IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(II_PB(pb_id).cnt > II_CONF_IPV4_FRAG_CNT_MAX)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		const uint8_t *buf_ptr[3 + II_CONF_IPV4_FRAG_CNT_MAX];
+		IIP_PKT_LEN_T len[3 + II_CONF_IPV4_FRAG_CNT_MAX];
+		buf_ptr[0] = _buf_ptr[0];
+		buf_ptr[1] = _buf_ptr[1];
+		buf_ptr[2] = _buf_ptr[2];
+		len[0] = _len[0];
+		len[1] = _len[1];
+		len[2] = _len[2];
+		{
+			uint8_t tmp_buf[II_CONF_IPV4_FRAG_CNT_MAX * 0xffff]; /* XXX: assuming sufficiently large stack */
+			/*@ assert II_CONF_IPV4_FRAG_CNT_MAX * 0xffff <= 4194304; */
+			{
+				IIP_PKT_CNT_T i;
+				/*@
+				  loop invariant 0 <= i <= II_PB(pb_id).cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+				  loop assigns i, tmp_buf[0 .. II_CONF_IPV4_FRAG_CNT_MAX * 0xffff - 1];
+				  loop variant II_PB(pb_id).cnt - i;
+				 */
+				for (i = 0; i < II_PB(pb_id).cnt; i++) {
+					IIP_PKT_P pkt_p = II_PB(pb_id).part_pkt[i].p;
+					if (IE_UNLIKELY(!ii_call_pkt_valid(pkt_p, opaque))) {
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+					{
+						IIP_PKT_LEN_T l = ii_call_pkt_get_len(pkt_p, opaque);
+						if (l) {
+							if (ii_call_pkt_data_read(pkt_p, &tmp_buf[i * 0xffff], l, 0, opaque) < 0) {
+								IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+							}
+						}
+					}
+				}
+			}
+			{
+				IIP_PKT_LEN_T i, l = 0, head_fwd = head_off;
+				/*@
+				  loop invariant 0 <= i <= II_PB(pb_id).cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+				  loop invariant 0 <= head_fwd <= head_off;
+				  loop invariant 0 <= l <= xmit_len;
+				  loop invariant \forall integer j; 0 <= j < i ==> len[3 + j] <= f_iip_ops_pkt_get_capacity(II_PB(pb_id).part_pkt[j].p, opaque);
+				  loop invariant \forall integer j; 0 <= j < 3 + i ==> 0 < len[j] ==> \valid_read(buf_ptr[j] + (0 .. len[j] - 1));
+				  loop assigns i, head_fwd, l, buf_ptr[3 .. 3 + II_CONF_IPV4_FRAG_CNT_MAX - 1], len[3 .. 3 + II_CONF_IPV4_FRAG_CNT_MAX - 1];
+				  loop variant II_PB(pb_id).cnt - i;
+				 */
+				for (i = 0; i < II_PB(pb_id).cnt && l < xmit_len; i++) {
+					IIP_PKT_P pkt_p = II_PB(pb_id).part_pkt[i].p;
+					if (IE_UNLIKELY(!ii_call_pkt_valid(pkt_p, opaque))) {
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+					if (IE_UNLIKELY(ii_call_pkt_get_len(pkt_p, opaque) > ii_call_pkt_get_capacity(pkt_p, opaque))) {
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+					buf_ptr[3 + i] = &tmp_buf[i * 0xffff];
+					len[3 + i] = ii_call_pkt_get_len(pkt_p, opaque);
+					{
+						uint16_t fwd = head_fwd;
+						if (fwd) {
+							if (fwd > len[3 + i])
+								fwd = len[3 + i];
+							buf_ptr[3 + i] += fwd;
+							len[3 + i] -= fwd;
+							head_fwd -= fwd;
+						}
+					}
+					if (xmit_len < l + len[3 + i])
+						len[3 + i] = xmit_len - l;
+					l += len[3 + i];
+				}
+				if (IE_UNLIKELY(l != xmit_len)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				ii_write_uint16(tcp_hdr + 16, ii_htons(ii_csum16(buf_ptr, len, 3 + i, 0)));
+				if (IE_UNLIKELY(ii_ipv4_send_ethernet(II_TCP_CONN(conn_id).src_mac, ii_htonl(II_TCP_CONN(conn_id).src_ip[0]),
+								II_TCP_CONN(conn_id).dst_mac, ii_htonl(II_TCP_CONN(conn_id).dst_ip[0]), 6 /* tcp */, II_TCP_CONN(conn_id).diffserv,
+								&buf_ptr[1], &len[1], 2 + i, opaque) != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				*head_forwarded = head_fwd;
+			}
+		}
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(conn_id);
+	requires \valid(pb_id);
+	requires \valid(head_forwarded);
+	requires \valid(tcp_hdr + (0 .. II_TCP_HDR_LEN_MINIMAL - 1));
+	requires \valid(_buf_ptr + (0 .. 3 - 1));
+	requires \valid(_len + (0 .. 3 - 1));
+	requires \forall integer i; 0 <= i < 3 ==> (_len[i] ==> \valid_read(_buf_ptr[i] + (0 .. _len[i] - 1)));
+	requires \separated(conn_id, pb_id, head_forwarded, tcp_hdr + (0 .. II_TCP_HDR_LEN_MINIMAL - 1), _buf_ptr + (0 .. 3 - 1), _len + (0 .. 3 - 1), opaque);
+	assigns *conn_id, *pb_id, *head_forwarded, tcp_hdr[0 .. II_TCP_HDR_LEN_MINIMAL - 1], *opaque;
+	ensures \result == IIP_ERR_OK ==> *head_forwarded <= head_off;
+ */
+static enum iip_rc ii_tcp_xmit_queued_data_one__trigger_inner1(IIP_TCP_CONN_P conn_id, II_PB_P pb_id,
+		uint16_t tcp_flags, uint16_t head_off, uint16_t *head_forwarded, uint16_t xmit_len, uint8_t *tcp_hdr,
+		const uint8_t *_buf_ptr[3], IIP_PKT_LEN_T _len[3], IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(II_PB(pb_id).cnt > II_CONF_IPV4_FRAG_CNT_MAX)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		bool csum_offload, zerocopy;
+		{
+			bool iip_ret_bool;
+			IIP_OPS_TCP_TX_SKIP_SW_CHECKSUM();
+			if (iip_ret_bool)
+				csum_offload = true;
+			else
+				csum_offload = false;
+		}
+		{
+			bool iip_ret_bool;
+			IIP_OPS_NIC_FEATURE_OFFLOAD_TX_SCATTER_GATHER();
+			if (iip_ret_bool)
+				zerocopy = true;
+			else
+				zerocopy = false;
+		}
+		if (csum_offload
+				&& zerocopy
+				&& II_PB(pb_id).cnt == 1
+				&& ii_call_pkt_valid(II_PB(pb_id).part_pkt[0].p, opaque)
+				&& !head_off
+				&& xmit_len == ii_call_pkt_get_len(II_PB(pb_id).part_pkt[0].p, opaque)) { /* fast path */
+			*head_forwarded = 0;
+			if (ii_ipv4_send_ethernet_zero_copy(II_TCP_CONN(conn_id).src_mac, ii_htonl(II_TCP_CONN(conn_id).src_ip[0]),
+							II_TCP_CONN(conn_id).dst_mac, ii_htonl(II_TCP_CONN(conn_id).dst_ip[0]), 6 /* tcp */, II_TCP_CONN(conn_id).diffserv,
+							&_buf_ptr[1], &_len[1], 2, II_PB(pb_id).part_pkt[0].p, II_PB(pb_id).tcp.payload_len, opaque) != IIP_ERR_OK) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		} else { /* slow path */
+			if (ii_tcp_xmit_queued_data_one__trigger_inner2(conn_id, pb_id,
+						head_off, head_forwarded, xmit_len,
+						tcp_hdr, _buf_ptr, _len, opaque) != IIP_ERR_OK) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+		if (tcp_flags & II_TCP_FLAG_ACK) {
+			II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_ACK_PENDING;
+			II_TCP_CONN(conn_id).ack_seq_xmitted = ii_ntohl(ii_extract_tcp_ack_seq_be(tcp_hdr));
+		}
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(conn_id);
+	requires \valid(pb_id);
+	requires \valid(head_forwarded);
+	requires \valid(pseudo_hdr_ipv4 + (0 .. 12 - 1));
+	requires \valid(tcp_hdr + (0 .. II_TCP_HDR_LEN_MINIMAL - 1));
+	requires \valid(tcp_opt + (0 .. 40 - 1));
+	requires tcp_opt_len <= 40;
+	requires \separated(conn_id,
+		pb_id,
+		head_forwarded,
+		pseudo_hdr_ipv4 + (0 .. 12 - 1),
+		tcp_hdr + (0 .. II_TCP_HDR_LEN_MINIMAL - 1),
+		tcp_opt + (0 .. 40 - 1),
+		opaque);
+	assigns *conn_id, *pb_id, *head_forwarded, tcp_hdr[0 .. II_TCP_HDR_LEN_MINIMAL - 1], *opaque;
+	ensures \result == IIP_ERR_OK ==> *head_forwarded <= head_off;
+ */
+static enum iip_rc ii_tcp_xmit_queued_data_one__trigger_inner(IIP_TCP_CONN_P conn_id, II_PB_P pb_id,
+		uint16_t tcp_flags,
+		uint16_t head_off, uint16_t *head_forwarded, uint16_t xmit_len,
+		uint8_t *pseudo_hdr_ipv4, uint8_t *tcp_hdr, uint8_t *tcp_opt, uint8_t tcp_opt_len, IIP_OPAQUE_P opaque)
+{
+	const uint8_t *buf_ptr[3];
+	IIP_PKT_LEN_T len[3];
+	buf_ptr[0] = pseudo_hdr_ipv4;
+	len[0] = 12;
+	buf_ptr[1] = tcp_hdr;
+	len[1] = II_TCP_HDR_LEN_MINIMAL;
+	buf_ptr[2] = tcp_opt;
+	len[2] = tcp_opt_len;
+	if (ii_tcp_xmit_queued_data_one__trigger_inner1(conn_id, pb_id, tcp_flags,
+				head_off, head_forwarded, xmit_len,
+				tcp_hdr, buf_ptr, len, opaque) != IIP_ERR_OK) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(conn_id);
+	requires \valid(pb_id);
+	requires \valid(head_forwarded);
+	requires \valid(xmitted_len);
+	requires \separated(conn_id, pb_id, head_forwarded, xmitted_len, opaque);
+	assigns *conn_id, *pb_id, *head_forwarded, *xmitted_len, *opaque;
+	ensures \result == IIP_ERR_OK ==> *head_forwarded <= head_off;
+	ensures \result == IIP_ERR_OK ==> *xmitted_len <= tx_len;
+	ensures \result == IIP_ERR_OK ==> (0 < tx_len ==> 0 < *xmitted_len);
+ */
+static enum iip_rc ii_tcp_xmit_queued_data_one__trigger(IIP_TCP_CONN_P conn_id, II_PB_P pb_id,
+		uint16_t tcp_flags, uint16_t info_flags,
+		uint16_t head_off, uint16_t tx_len, uint16_t seq_off, uint16_t *head_forwarded, uint16_t *xmitted_len, IIP_OPAQUE_P opaque)
+{
+	if (II_TCP_CONN(conn_id).buf.used > II_TCP_CONN(conn_id).buf.capacity) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (II_TCP_CONN(conn_id).my_ws > 14) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		uint8_t tcp_opt_len = 0;
+		uint8_t tcp_opt[40];
+		if (IE_UNLIKELY(ii_tcp_xmit_queued_data_one__craft_opt(conn_id, pb_id, tcp_flags, info_flags, tcp_opt, &tcp_opt_len) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		{
+			uint16_t xmit_len = tx_len;
+			{
+				uint16_t emss;
+				if (IE_UNLIKELY(ii_tcp_ipv4_ethernet_emss(conn_id, tcp_opt_len, &emss) != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				if (IE_UNLIKELY(!emss)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				if (xmit_len > emss)
+					xmit_len = emss;
+				{
+					uint8_t tcp_hdr[II_TCP_HDR_LEN_MINIMAL];
+					ii_write_uint16(tcp_hdr +  0, ii_htons(II_TCP_CONN(conn_id).src_port));
+					ii_write_uint16(tcp_hdr +  2, ii_htons(II_TCP_CONN(conn_id).dst_port));
+					ii_write_uint32(tcp_hdr +  4, ii_htonl(II_PB(pb_id).tcp.seq + seq_off));
+					ii_write_uint32(tcp_hdr +  8, ii_htonl(II_PB(pb_id).tcp.ack_seq));
+					ii_write_uint16(tcp_hdr + 12, ii_htons((tcp_flags & (xmit_len != tx_len ? ~II_TCP_FLAG_PSH : 0xffff)) | (((II_TCP_HDR_LEN_MINIMAL + tcp_opt_len) / 4) * 4096)));
+					if (tcp_flags & II_TCP_FLAG_SYN) {
+						uint32_t l = II_TCP_CONN(conn_id).buf.capacity - II_TCP_CONN(conn_id).buf.used;
+						if (l > 0xffff)
+							l = 0xffff;
+						ii_write_uint16(tcp_hdr + 14, ii_htons(l));
+					} else
+						ii_write_uint16(tcp_hdr + 14, ii_htons(ii_tcp_rx_window(conn_id)));
+					ii_write_uint16(tcp_hdr + 16, 0); /* csum */
+					ii_write_uint16(tcp_hdr + 18, ii_htons(II_PB(pb_id).tcp.urg_p));
+					{
+						uint8_t pseudo_hdr_ipv4[12];
+						ii_write_uint32(pseudo_hdr_ipv4 + 0, ii_htonl(II_TCP_CONN(conn_id).src_ip[0]));
+						ii_write_uint32(pseudo_hdr_ipv4 + 4, ii_htonl(II_TCP_CONN(conn_id).dst_ip[0]));
+						pseudo_hdr_ipv4[8] = 0;
+						pseudo_hdr_ipv4[9] = 6;
+						ii_write_uint16(pseudo_hdr_ipv4 + 10, ii_htons(II_TCP_HDR_LEN_MINIMAL + tcp_opt_len + xmit_len));
+						if (ii_tcp_xmit_queued_data_one__trigger_inner(conn_id, pb_id, tcp_flags,
+									head_off, head_forwarded, xmit_len,
+									pseudo_hdr_ipv4, tcp_hdr, tcp_opt, tcp_opt_len, opaque) != IIP_ERR_OK) {
+							IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+						}
+					}
+				}
+			}
+			*xmitted_len = xmit_len;
+		}
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(conn_id);
+	requires \valid(pb_id);
+	requires \separated(conn_id, pb_id, opaque);
+	assigns *conn_id, *pb_id, *opaque;
+ */
+static enum iip_rc ii_tcp_xmit_queued_data_one(IIP_TCP_CONN_P conn_id, II_PB_P pb_id, uint16_t head_off, uint16_t req_len, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(II_PB(pb_id).tcp.payload_len < head_off || II_PB(pb_id).tcp.payload_len < head_off + req_len)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (!req_len && !II_PB(pb_id).tcp.payload_len) {
+		/* control packet */
+		uint16_t head_forwarded, xmitted_len;
+		if (IE_UNLIKELY(ii_tcp_xmit_queued_data_one__trigger(conn_id, pb_id,
+					II_PB(pb_id).tcp.flags | II_TCP_FLAG_PSH, II_PB(pb_id).tcp.info_flags, head_off, 0, 0,
+					&head_forwarded, &xmitted_len, opaque) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+	} else {
+		uint16_t sent_len = 0;
+		uint16_t head_fwd = head_off;
+		uint16_t tcp_flags = II_PB(pb_id).tcp.flags | II_TCP_FLAG_PSH;
+		uint16_t info_flags = II_PB(pb_id).tcp.info_flags;
+		/*@
+		  loop invariant 0 <= sent_len <= req_len;
+		  loop assigns sent_len, head_fwd, tcp_flags, info_flags, *conn_id, *pb_id, *opaque;
+		  loop variant req_len - sent_len;
+		  */
+		while (sent_len < req_len) {
+			uint16_t head_forwarded, xmitted_len;
+			if (IE_UNLIKELY(ii_tcp_xmit_queued_data_one__trigger(conn_id, pb_id,
+						tcp_flags, info_flags,
+						head_off + sent_len, req_len - sent_len, head_off + sent_len,
+						&head_forwarded, &xmitted_len, opaque) != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			head_fwd -= head_forwarded;
+			sent_len += xmitted_len;
+			tcp_flags &= ~(II_TCP_FLAG_SYN);
+			info_flags = 0;
+		}
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_tcp_conn_xmit_queued_data(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, uint32_t tx_space, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(!tx_space))
+		return IIP_ERR_OK;
+	if (IE_UNLIKELY(ii_pb_ring_validation(&II_TCP_CONN(conn_id).tx_ring) != IIP_ERR_OK)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (IE_UNLIKELY(ii_pb_ring_validation(&II_TCP_CONN(conn_id).sent_ring) != IIP_ERR_OK)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		IIP_PKT_CNT_T cnt = ii_pb_ring_num_used(&II_TCP_CONN(conn_id).tx_ring), sent_ring_space = ii_pb_ring_num_usable(&II_TCP_CONN(conn_id).sent_ring);
+		if (!cnt)
+			return IIP_ERR_OK;
+		if (IE_UNLIKELY(sent_ring_space < cnt)) {
+			IIP_OPS_ERROR_FATAL_MEM(); return IIP_ERR_FATAL_MEM; /* TODO */
+		}
+		{
+			uint32_t sent = 0;
+			uint16_t i;
+			/*@
+				loop invariant 0 <= i <= cnt <= II_CONF_TCP_RING_SLOT_LEN;
+				loop assigns i, sent, *w, *opaque;
+				loop variant cnt - i;
+			 */
+			for (i = 0; i < cnt && sent < tx_space; i++) {
+				uint16_t slot_idx = II_TCP_CONN(conn_id).tx_ring.tail + i;
+				if (slot_idx >= II_CONF_TCP_RING_SLOT_LEN)
+					slot_idx %= II_CONF_TCP_RING_SLOT_LEN;
+				{
+					uint16_t idx = II_TCP_CONN(conn_id).tx_ring.slot[slot_idx];
+					if (idx >= II_CONF_POOL_NUM_PB) {
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+					{
+						II_PB_P pb_id = &w->pbs.array[idx];
+						if (IE_UNLIKELY(II_PB(pb_id).cnt > II_CONF_IPV4_FRAG_CNT_MAX)) {
+							IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+						}
+						if (IE_UNLIKELY(II_PB(pb_id).tcp.payload_len < II_PB(pb_id).tcp.sent_bytes)) {
+							IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+						}
+						{
+							uint16_t l = II_PB(pb_id).tcp.payload_len - II_PB(pb_id).tcp.sent_bytes;
+							if (tx_space - sent < l)
+								l = tx_space - sent;
+							if (IE_UNLIKELY(ii_tcp_xmit_queued_data_one(conn_id, pb_id,
+											II_PB(pb_id).tcp.sent_bytes, l, opaque) != IIP_ERR_OK)) {
+								IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+							}
+							II_PB(pb_id).tcp.sent_bytes += l;
+							sent += l;
+						}
+						II_TCP_CONN(conn_id).sent_seq = II_PB(pb_id).tcp.seq
+							+ (II_PB(pb_id).tcp.flags & II_TCP_FLAG_FIN ? 1 : 0)
+							+ (II_PB(pb_id).tcp.flags & II_TCP_FLAG_SYN ? 1 : 0)
+							+ II_PB(pb_id).tcp.sent_bytes;
+						if (II_PB(pb_id).tcp.payload_len == II_PB(pb_id).tcp.sent_bytes) {
+							II_PB(pb_id).tcp.sent_bytes = 0; /* reuse for retransmission */
+							if (IE_UNLIKELY(ii_pb_ring_push(&II_TCP_CONN(conn_id).sent_ring, idx) != IIP_ERR_OK)) {
+								IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS; /* TODO */
+							}
+						} else {
+							if (sent == tx_space)
+								break; /* do not forward i */
+						}
+					}
+				}
+			}
+			II_TCP_CONN(conn_id).tx_ring.tail += i;
+			if (II_TCP_CONN(conn_id).tx_ring.tail >= II_CONF_TCP_RING_SLOT_LEN)
+				II_TCP_CONN(conn_id).tx_ring.tail -= II_CONF_TCP_RING_SLOT_LEN;
+		}
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(conn_id);
+	assigns II_TCP_CONN(conn_id);
+ */
+static void ii_tcp_conn_input_one__check_dup_ack(IIP_TCP_CONN_P conn_id)
+{
+	if (!(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_PEER_RX_FAILED)) {
+		if (II_TCP_CONN(conn_id).dup_ack_received == 3) {
+			II_TCP_CONN(conn_id).dup_ack_received = 0;
+			ii_tcp_loss_detected(conn_id);
+			II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_RETRANSMIT;
+			IIP_OPS_DEBUG_PRINTF("loss detected because of dup ack\n");
+		}
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_tcp_conn_input_one(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	{
+		uint8_t out_of_order, valid_ack;
+		ii_tcp_check_input_ack(conn_id, pb_id, &out_of_order, &valid_ack);
+		ii_tcp_conn_input_one__check_dup_ack(conn_id);
+		if (out_of_order == 1)
+			return IIP_ERR_INVALID_RX;
+		{
+			enum iip_rc rc = ii_tcp_conn_update_info(w, conn_id, pb_id, out_of_order, valid_ack, opaque);
+			if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+	}
+	if (ii_tcp_hdr_has_rst(pb_id)) {
+		ii_tcp_conn_handle_rst(conn_id);
+		return IIP_ERR_OK;
+	} else
+		return ii_tcp_conn_handle_in_order(w, conn_id, pb_id, opaque);
+}
+
+/* XXX: this takes time */
+/*@
+	requires \valid_read(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \valid(payload + (0 .. len - 1));
+	requires \valid(payload_len);
+	requires \valid(fin);
+	requires \valid(syn);
+	requires \valid(ack);
+	requires \separated(w, payload + (0 .. len - 1), payload_len, syn, fin, opaque);
+	requires 0 < len;
+	assigns payload[0 .. len - 1], *payload_len, *fin, *syn, *ack;
+ */
+static enum iip_rc ii_tcp_conn_copy_sent_payload(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, uint32_t le, uint16_t len,
+		uint8_t *payload, uint16_t *payload_len, uint8_t *fin, uint8_t *syn, uint8_t *ack, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(ii_pb_ring_validation(&II_TCP_CONN(conn_id).sent_ring) != IIP_ERR_OK)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		IIP_PKT_CNT_T cnt = ii_pb_ring_num_used(&II_TCP_CONN(conn_id).sent_ring);
+		{
+			uint8_t found_fin = 0, found_syn = 0, found_ack = 0;
+			uint16_t i, buf_off = 0;
+			/*@
+				loop invariant 0 <= i <= cnt < II_CONF_TCP_RING_SLOT_LEN;
+				loop assigns i, buf_off, payload[0 .. len - 1], found_fin, found_syn, found_ack;
+				loop variant cnt - i;
+			 */
+			for (i = 0; i < cnt; i++) {
+				uint16_t slot_idx = II_TCP_CONN(conn_id).sent_ring.tail + i;
+				if (slot_idx >= II_CONF_TCP_RING_SLOT_LEN)
+					slot_idx %= II_CONF_TCP_RING_SLOT_LEN;
+				{
+					uint16_t idx = II_TCP_CONN(conn_id).sent_ring.slot[slot_idx];
+					if (idx >= II_CONF_POOL_NUM_PB) {
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+					{
+						II_PB_P pb_id = &w->pbs.array[idx];
+						if (le == ii_tcp_seq_le_raw(pb_id) || ii_seq_ordered(le, ii_tcp_seq_le_raw(pb_id))) {
+							/*
+							 *  le
+							 *   |
+							 *     seq
+							 *      |
+							 */
+							if (IE_UNLIKELY(ii_seq_ordered(le + len, ii_tcp_seq_le_raw(pb_id)))) {
+								/*
+								 *  le
+								 *   |----|
+								 *          seq
+								 *           |--------|
+								 */
+								IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+							} else {
+								/*
+								 *  le
+								 *   |----------
+								 *          seq
+								 *           |--
+								 */
+								if (ii_seq_ordered(le + len, ii_tcp_seq_re_raw(pb_id))) {
+									/*
+									 *  le
+									 *   |-----------|
+									 *          seq
+									 *           |-----|
+									 */
+									uint16_t l = le + len - ii_tcp_seq_le_raw(pb_id);
+									if (l) {
+										if (IE_UNLIKELY(len < buf_off + l)) {
+											IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+										}
+										{
+											IIP_PKT_LEN_T copied_len;
+											if (IE_UNLIKELY(ii_pb_data_copy(pb_id, 0, &payload[buf_off], l, &copied_len, opaque) != IIP_ERR_OK)) {
+												IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+											}
+											if (IE_UNLIKELY(copied_len != l)) {
+												IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+											}
+										}
+										buf_off += l;
+									}
+									if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_FIN)
+										found_fin = 1;
+									if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_SYN)
+										found_syn = 1;
+									if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_ACK)
+										found_ack = 1;
+									break;
+								} else {
+									/*
+									 *  le
+									 *   |---------------|
+									 *          seq
+									 *           |-----|
+									 */
+									uint16_t l = II_PB(pb_id).tcp.payload_len;
+									if (l) {
+										if (IE_UNLIKELY(len < buf_off + l)) {
+											IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+										}
+										{
+											IIP_PKT_LEN_T copied_len;
+											if (IE_UNLIKELY(ii_pb_data_copy(pb_id, 0, &payload[buf_off], l, &copied_len, opaque) != IIP_ERR_OK)) {
+												IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+											}
+											if (IE_UNLIKELY(copied_len != l)) {
+												IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+											}
+										}
+										buf_off += l;
+									}
+									if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_FIN)
+										found_fin = 1;
+									if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_SYN)
+										found_syn = 1;
+									if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_ACK)
+										found_ack = 1;
+								}
+							}
+						} else {
+							/*
+							 *      le
+							 *       |
+							 *  seq
+							 *   |
+							 */
+							if (ii_seq_ordered(ii_tcp_seq_re_raw(pb_id), le)) {
+							/*
+							 *          le
+							 *           |
+							 *  seq
+							 *   |----|
+							 */
+							} else {
+								/*
+								 *       le
+								 *        |
+								 *  seq
+								 *   |--------|
+								 */
+								if (ii_seq_ordered(le + len, ii_tcp_seq_re_raw(pb_id))) {
+									/*
+									 *       le
+									 *        |--|
+									 *  seq
+									 *   |--------|
+									 */
+									uint16_t l = len, s = le - ii_tcp_seq_le_raw(pb_id);
+									if (l) {
+										if (IE_UNLIKELY(len < buf_off + l)) {
+											IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+										}
+										{
+											IIP_PKT_LEN_T copied_len;
+											if (IE_UNLIKELY(ii_pb_data_copy(pb_id, s, &payload[buf_off], l, &copied_len, opaque) != IIP_ERR_OK)) {
+												IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+											}
+											if (IE_UNLIKELY(copied_len != l)) {
+												IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+											}
+										}
+										buf_off += l;
+									}
+									if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_FIN)
+										found_fin = 1;
+									if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_SYN)
+										found_syn = 1;
+									if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_ACK)
+										found_ack = 1;
+									break;
+								} else  {
+									/*
+									 *       le
+									 *        |------|
+									 *  seq
+									 *   |--------|
+									 */
+									uint16_t l = ii_tcp_seq_re_raw(pb_id) - le, s = le - ii_tcp_seq_le_raw(pb_id);
+									if (l) {
+										if (IE_UNLIKELY(len < buf_off + l)) {
+											IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+										}
+										{
+											IIP_PKT_LEN_T copied_len;
+											if (IE_UNLIKELY(ii_pb_data_copy(pb_id, s, &payload[buf_off], l, &copied_len, opaque) != IIP_ERR_OK)) {
+												IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+											}
+											if (IE_UNLIKELY(copied_len != l)) {
+												IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+											}
+										}
+										buf_off += l;
+									}
+									if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_FIN)
+										found_fin = 1;
+									if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_SYN)
+										found_syn = 1;
+									if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_ACK)
+										found_ack = 1;
+								}
+							}
+						}
+					}
+				}
+			}
+			*fin = found_fin;
+			*syn = found_syn;
+			*ack = found_ack;
+			*payload_len = buf_off;
+		}
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \valid_read(eq);
+	requires \valid(retx_bytes);
+	requires \separated(w, eq, retx_bytes, opaque);
+	assigns *w, *retx_bytes, *opaque;
+	ensures \result == IIP_ERR_OK ==> *retx_bytes <= tx_space;
+ */
+static enum iip_rc ii_tcp_conn_queue_retx_data__trigger(IIP_MEM_P w, struct ii_extent_queue *eq, uint8_t eq_cnt, IIP_TCP_CONN_P conn_id, uint32_t tx_space, uint32_t *retx_bytes, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(eq_cnt > II_CONF_EXTENT_QUEUE_SIZE)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		uint32_t le = II_TCP_CONN(conn_id).acked_seq, retx_b = 0;
+		uint8_t i;
+		/*@
+			loop invariant 0 <= i <= eq_cnt <= II_CONF_EXTENT_QUEUE_SIZE;
+			loop invariant 0 <= retx_b <= tx_space;
+			loop assigns i, le, retx_b, *w, *opaque;
+			loop variant eq_cnt - i;
+		 */
+		for (i = 0; i < eq_cnt && retx_b < tx_space; i++) {
+			if (IE_UNLIKELY(le != eq->extent[i].v && !ii_seq_ordered(le, eq->extent[i].v))) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			IIP_OPS_DEBUG_PRINTF("TCP (conn %u) retransmission seq %u (len %u)\n", conn_id, eq->extent[i].v, eq->extent[i].v - le);
+			{
+				uint32_t len = eq->extent[i].v - le;
+				if (len > tx_space - retx_b)
+					len = tx_space - retx_b;
+				/*@ assert len + retx_b <= tx_space; */
+				{
+					uint32_t l = 0;
+					/*@
+					  loop invariant 0 <= l <= len;
+					  loop assigns l, *w, *opaque;
+					  loop variant len - l;
+					 */
+					while (l < len) {
+						IIP_PKT_P new_pkt;
+						if (IE_UNLIKELY(ii_call_pkt_alloc(&new_pkt, opaque))) {
+							IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+						}
+						{
+							uint16_t tx_len;
+							{
+								uint16_t hdr_len = II_ETH_HDR_LEN + 60 + 60; /* XXX: assuming full ipv4 and tcp hdr sizes */
+								if (IE_UNLIKELY(ii_call_pkt_get_capacity(new_pkt, opaque) <= hdr_len)) {
+									IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+								}
+								tx_len = ii_call_pkt_get_capacity(new_pkt, opaque) - hdr_len;
+								if (tx_len > len - l)
+									tx_len = len - l;
+							}
+							{
+								uint16_t payload_len = 0;
+								uint8_t fin = 0, syn = 0, ack = 0;
+								if (tx_len) {
+									uint8_t payload[0xffff]; /* XXX: for separation, assuming sufficiently large stack */
+									if (IE_UNLIKELY(ii_tcp_conn_copy_sent_payload(w, conn_id, le + l, tx_len,
+												payload, &payload_len, &fin, &syn, &ack, opaque) != IIP_ERR_OK)) {
+										if (IE_UNLIKELY(ii_call_pkt_free(new_pkt, opaque))) {
+											IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+										}
+										IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+									}
+									if (ii_call_pkt_data_write(new_pkt, payload, tx_len, 0, opaque) < 0) {
+										if (IE_UNLIKELY(ii_call_pkt_free(new_pkt, opaque))) {
+											IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+										}
+										IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+									}
+								}
+								{
+									II_PB_P pb_id;
+									{
+										enum iip_rc rc = ii_alloc_pb(&w->pbs, &pb_id);
+										if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+											if (IE_UNLIKELY(ii_call_pkt_free(new_pkt, opaque))) {
+												IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+											}
+											return rc;
+										}
+									}
+									II_PB(pb_id).part_pkt[0].p = new_pkt;
+									II_PB(pb_id).cnt = 1;
+									II_PB(pb_id).tcp.info_flags = 0;
+									II_PB(pb_id).tcp.seq = le + l;
+									II_PB(pb_id).tcp.ack_seq = II_TCP_CONN(conn_id).ack_seq;
+									II_PB(pb_id).tcp.flags = (ack ? II_TCP_FLAG_ACK : 0) | (fin ? II_TCP_FLAG_FIN : 0) | (syn ? II_TCP_FLAG_SYN : 0);
+									II_PB(pb_id).tcp.payload_len = payload_len;
+									II_PB(pb_id).tcp.urg_p = 0;
+									II_PB(pb_id).tcp.opt.ts[0] = w->tcp.pkt_ts;
+									II_PB(pb_id).tcp.opt.ts[1] = II_TCP_CONN(conn_id).ts;
+									if (IE_UNLIKELY(ii_call_pkt_set_len(new_pkt, payload_len, opaque))) {
+										if (IE_UNLIKELY(ii_free_pb_and_pkt(w, pb_id, opaque) != IIP_ERR_OK)) {
+											IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+										}
+										IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+									}
+									if (IE_UNLIKELY(ii_tcp_xmit_queued_data_one(conn_id, pb_id, 0, II_PB(pb_id).tcp.payload_len, opaque) != IIP_ERR_OK)) {
+										if (IE_UNLIKELY(ii_free_pb_and_pkt(w, pb_id, opaque) != IIP_ERR_OK)) {
+											IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+										}
+										IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+									}
+									if (IE_UNLIKELY(ii_free_pb_and_pkt(w, pb_id, opaque) != IIP_ERR_OK)) {
+										IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+									}
+								}
+							}
+							l += tx_len;
+						}
+					}
+				}
+				/*@ assert len + retx_b <= tx_space; */
+				retx_b += len;
+				/*@ assert retx_b <= tx_space; */
+			}
+			le = eq->extent[i].v + eq->extent[i].l;
+		}
+		*retx_bytes = retx_b;
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \valid(retx_bytes);
+	requires \separated(w, retx_bytes, opaque);
+	assigns *w, *retx_bytes, *opaque;
+ */
+static enum iip_rc ii_tcp_conn_retx(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, uint32_t tx_space, uint32_t *retx_bytes, IIP_OPAQUE_P opaque)
+{
+	if (II_TCP_CONN(conn_id).sent_ring.head != II_TCP_CONN(conn_id).sent_ring.tail) {
+		struct ii_extent_queue eq;
+		if (II_TCP_CONN(conn_id).sack.cnt)
+			eq = II_TCP_CONN(conn_id).sack;
+		else {
+			eq.cnt = 1;
+			eq.extent[0].v = II_TCP_CONN(conn_id).acked_seq + (II_TCP_CONN(conn_id).seq - II_TCP_CONN(conn_id).acked_seq > tx_space ? tx_space : II_TCP_CONN(conn_id).seq - II_TCP_CONN(conn_id).acked_seq);
+			eq.extent[0].l = 0;
+		}
+		return ii_tcp_conn_queue_retx_data__trigger(w, &eq, eq.cnt, conn_id, tx_space, retx_bytes, opaque);
+	} else {
+		*retx_bytes = 0;
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid_read(conn_id);
+	requires \valid(space);
+	requires \separated(conn_id, space);
+	assigns *space;
+ */
+static enum iip_rc ii_tcp_conn_tx_space(IIP_TCP_CONN_P conn_id, uint32_t *space)
+{
+	if (IE_UNLIKELY(II_TCP_CONN(conn_id).ws >= 15)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		uint32_t flow_win = II_TCP_CONN(conn_id).flow_win;
+		uint32_t cc_win = (uint32_t) II_TCP_CONN(conn_id).cc.win * II_TCP_CONN(conn_id).mss;
+		{
+			uint32_t win;
+			if (flow_win < cc_win)
+				win = flow_win;
+			else
+				win = cc_win;
+			{
+				uint32_t on_wire;
+				if (IE_UNLIKELY(ii_tcp_conn_on_wire_bytes(conn_id, &on_wire) != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				if (win < on_wire)
+					*space = 0;
+				else
+					*space = win - on_wire;
+			}
+		}
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid(conn_id);
+	assigns *conn_id;
+ */
+static enum iip_rc ii_tcp_conn_retx_timeout_check(uint32_t now_ms, IIP_TCP_CONN_P conn_id)
+{
+	if (IE_UNLIKELY(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_SET_PROBE))
+		return IIP_ERR_OK;
+	if (ii_seq_ordered(II_TCP_CONN(conn_id).acked_seq, II_TCP_CONN(conn_id).sent_seq)) {
+		if (now_ms - II_TCP_CONN(conn_id).rto_expire /* XXX: properly set? */ < UINT32_MAX / 2) {
+			if (II_TCP_CONN(conn_id).retrans_cnt < II_TCP_CONN(conn_id).retrans_r2) {
+				ii_tcp_conn_update_rto(now_ms, conn_id, true);
+				II_TCP_CONN(conn_id).sack.cnt = 0; /* clear sack info */
+				II_TCP_CONN(conn_id).retx_bytes = 0; /* no data is on wire */
+				II_TCP_CONN(conn_id).retrans_cnt++;
+				II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_RETRANSMIT;
+				if (II_TCP_CONN(conn_id).retrans_cnt == II_TCP_CONN(conn_id).retrans_r1) {
+					int iip_ret_int;
+					IIP_OPS_TCP_IP_NEGATIVE_ADVICE();
+					if (IE_UNLIKELY(iip_ret_int)) {
+						IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+					}
+				}
+				if (!(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_PEER_RX_FAILED)) {
+					if (IE_UNLIKELY(ii_tcp_loss_detected(conn_id) != IIP_ERR_OK)) {
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+					IIP_OPS_DEBUG_PRINTF("loss detected because of timeout\n");
+				}
+			} else {
+				ii_tcp_conn_set_state(conn_id, II_TCP_STATE_CLOSED);
+				ii_tcp_conn_enter_close_phase(conn_id);
+			}
+		}
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \separated(w, sent, opaque);
+	requires \valid(sent);
+	assigns *w, *opaque, *sent;
+ */
+static enum iip_rc ii_tcp_conn__zero_window_probe_send(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, bool is_tx_ring, bool *sent, IIP_OPAQUE_P opaque)
+{
+	{
+		struct ii_pb__ring *ring;
+		if (is_tx_ring)
+			ring = &II_TCP_CONN(conn_id).tx_ring;
+		else
+			ring = &II_TCP_CONN(conn_id).sent_ring;
+		if (IE_UNLIKELY(ii_pb_ring_validation(ring) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		{
+			uint32_t new_sent_seq = 0;
+			bool probe_sent = false, new_seq_set = false;
+			{
+				IIP_PKT_CNT_T cnt = ii_pb_ring_num_used(ring);
+				{
+					uint16_t i;
+					/*@
+						loop invariant 0 <= i <= cnt < II_CONF_TCP_RING_SLOT_LEN;
+						loop assigns i, probe_sent, new_sent_seq, new_seq_set, *w, *opaque;
+						loop variant cnt - i;
+					 */
+					for (i = 0; i < cnt; i++) {
+						uint16_t slot_idx = ring->tail + i;
+						if (slot_idx >= II_CONF_TCP_RING_SLOT_LEN)
+							slot_idx %= II_CONF_TCP_RING_SLOT_LEN;
+						{
+							uint16_t idx = ring->slot[slot_idx];
+							if (idx >= II_CONF_POOL_NUM_PB) {
+								IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+							}
+							{
+								II_PB_P probe_pb_id = &w->pbs.array[idx];
+								if (!II_PB(probe_pb_id).tcp.payload_len) {
+									if (II_PB(probe_pb_id).tcp.flags & II_TCP_FLAG_FIN) {
+										uint16_t head_forwarded, xmitted_len;
+										if (IE_UNLIKELY(ii_tcp_xmit_queued_data_one__trigger(conn_id, probe_pb_id, II_TCP_FLAG_FIN | II_TCP_FLAG_ACK | II_TCP_FLAG_PSH,
+													0, 0, 0, 0, &head_forwarded, &xmitted_len, opaque) != IIP_ERR_OK)) {
+											IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+										}
+										if (is_tx_ring) {
+											if (ii_seq_ordered(II_TCP_CONN(conn_id).sent_seq, II_PB(probe_pb_id).tcp.seq + 1)) {
+												new_sent_seq = II_PB(probe_pb_id).tcp.seq + 1;
+												new_seq_set = true;
+											}
+										}
+										probe_sent = true;
+										break;
+									}
+								} else if (II_PB(probe_pb_id).tcp.payload_len == II_TCP_CONN(conn_id).acked_seq - II_PB(probe_pb_id).tcp.seq) {
+									if (II_PB(probe_pb_id).tcp.flags & II_TCP_FLAG_FIN) {
+										uint16_t head_forwarded, xmitted_len;
+										if (IE_UNLIKELY(ii_tcp_xmit_queued_data_one__trigger(conn_id, probe_pb_id, II_TCP_FLAG_FIN | II_TCP_FLAG_ACK | II_TCP_FLAG_PSH,
+													II_PB(probe_pb_id).tcp.payload_len, 0, 0, II_PB(probe_pb_id).tcp.payload_len, &head_forwarded, &xmitted_len, opaque) != IIP_ERR_OK)) {
+											IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+										}
+										if (is_tx_ring) {
+											if (ii_seq_ordered(II_TCP_CONN(conn_id).sent_seq, II_PB(probe_pb_id).tcp.seq + II_PB(probe_pb_id).tcp.payload_len + 1)) {
+												new_sent_seq = II_PB(probe_pb_id).tcp.seq + II_PB(probe_pb_id).tcp.payload_len + 1;
+												new_seq_set = true;
+											}
+										}
+										probe_sent = true;
+										break;
+									}
+								} else if (II_PB(probe_pb_id).tcp.payload_len > II_TCP_CONN(conn_id).acked_seq - II_PB(probe_pb_id).tcp.seq) {
+									uint16_t head_forwarded, xmitted_len;
+									if (IE_UNLIKELY(ii_tcp_xmit_queued_data_one__trigger(conn_id, probe_pb_id, II_TCP_FLAG_ACK | (i == cnt - 1 ? II_TCP_FLAG_PSH : 0),
+												II_TCP_CONN(conn_id).acked_seq - II_PB(probe_pb_id).tcp.seq, 0,
+												1, II_TCP_CONN(conn_id).acked_seq - II_PB(probe_pb_id).tcp.seq, &head_forwarded, &xmitted_len, opaque) != IIP_ERR_OK)) {
+										IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+									}
+									if (is_tx_ring) {
+										if (ii_seq_ordered(II_TCP_CONN(conn_id).sent_seq, II_PB(probe_pb_id).tcp.seq + II_TCP_CONN(conn_id).acked_seq - II_PB(probe_pb_id).tcp.seq + 1)) {
+											new_sent_seq = II_PB(probe_pb_id).tcp.seq + II_TCP_CONN(conn_id).acked_seq - II_PB(probe_pb_id).tcp.seq + 1;
+											new_seq_set = true;
+										}
+									}
+									probe_sent = true;
+									break;
+								}
+							}
+						}
+					}
+				}
+			}
+			if (probe_sent && new_seq_set)
+				II_TCP_CONN(conn_id).sent_seq = new_sent_seq;
+			*sent = probe_sent;
+		}
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_tcp_conn__zero_window_probe_check(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, IIP_OPAQUE_P opaque)
+{
+	{
+		bool clear = false;
+		if ((II_TCP_CONN(conn_id).tx_ring.head != II_TCP_CONN(conn_id).tx_ring.tail)
+				|| (II_TCP_CONN(conn_id).sent_ring.head != II_TCP_CONN(conn_id).sent_ring.tail)) {
+			if (II_TCP_CONN(conn_id).peer_win && (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_SET_PROBE))
+				clear = true;
+			else {
+				if (!II_TCP_CONN(conn_id).peer_win && !(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_SET_PROBE)) {
+					II_TCP_CONN(conn_id).probe_rto_ms = (II_TCP_CONN(conn_id).rtt.srtt + 4 * II_TCP_CONN(conn_id).rtt.rttvar) * 200;
+					if (!II_TCP_CONN(conn_id).probe_rto_ms)
+						II_TCP_CONN(conn_id).probe_rto_ms = 200U;
+					if (60000U /* 60 sec */ < II_TCP_CONN(conn_id).probe_rto_ms)
+						II_TCP_CONN(conn_id).probe_rto_ms = 60000U;
+					II_TCP_CONN(conn_id).probe_ts = w->now_ms;
+					II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_SET_PROBE;
+				}
+				if (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_SET_PROBE) {
+					if (II_TCP_CONN(conn_id).probe_rto_ms < w->now_ms - II_TCP_CONN(conn_id).probe_ts) {
+						bool sent;
+						if (II_TCP_CONN(conn_id).sent_ring.head != II_TCP_CONN(conn_id).sent_ring.tail) {
+							if (IE_UNLIKELY(ii_tcp_conn__zero_window_probe_send(w, conn_id, 0, &sent, opaque) != IIP_ERR_OK)) {
+								IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+							}
+							if (!sent) {
+								if (IE_UNLIKELY(ii_tcp_conn__zero_window_probe_send(w, conn_id, 1, &sent, opaque) != IIP_ERR_OK)) {
+									IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+								}
+							}
+						} else {
+							if (IE_UNLIKELY(ii_tcp_conn__zero_window_probe_send(w, conn_id, 1, &sent, opaque) != IIP_ERR_OK)) {
+								IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+							}
+						}
+						if (sent) {
+							II_TCP_CONN(conn_id).probe_rto_ms *= 2;
+							if (60000U /* 60 sec */ < II_TCP_CONN(conn_id).probe_rto_ms)
+								II_TCP_CONN(conn_id).probe_rto_ms = 60000U;
+							II_TCP_CONN(conn_id).probe_ts = w->now_ms;
+						} else
+							clear = true;
+					}
+				}
+			}
+		} else
+			clear = true;
+		if (clear) {
+			II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_SET_PROBE;
+			ii_tcp_conn_update_rto(w->now_ms, conn_id, false);
+		}
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid_read(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \valid(queued_payload_len);
+	requires \valid(has_psh);
+	requires \separated(conn_id, queued_payload_len, has_psh);
+	assigns *queued_payload_len, *has_psh;
+ */
+static enum iip_rc ii_tcp_conn_tx_queue_payload_len(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, uint16_t tx_space, uint32_t *queued_payload_len, bool *has_psh)
+{
+	if (IE_UNLIKELY(ii_pb_ring_validation(&II_TCP_CONN(conn_id).tx_ring) != IIP_ERR_OK)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		uint32_t l = 0;
+		bool psh = false;
+		{
+			IIP_PKT_CNT_T cnt = ii_pb_ring_num_used(&II_TCP_CONN(conn_id).tx_ring);
+			{
+				uint16_t i;
+				/*@
+				  loop invariant 0 <= i <= cnt < II_CONF_TCP_RING_SLOT_LEN;
+				  loop assigns i, l, psh;
+				  loop variant cnt - i;
+				 */
+				for (i = 0; i < cnt; i++) {
+					uint16_t slot_idx = II_TCP_CONN(conn_id).tx_ring.tail + i;
+					if (slot_idx >= II_CONF_TCP_RING_SLOT_LEN)
+						slot_idx %= II_CONF_TCP_RING_SLOT_LEN;
+					{
+						uint16_t idx = II_TCP_CONN(conn_id).tx_ring.slot[slot_idx];
+						if (idx >= II_CONF_POOL_NUM_PB) {
+							IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+						}
+						{
+							II_PB_P pb_id = &w->pbs.array[idx];
+							l += II_PB(pb_id).tcp.payload_len;
+							if (l <= tx_space) {
+								if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_PSH)
+									psh = true;
+							}
+						}
+					}
+				}
+			}
+		}
+		*queued_payload_len = l;
+		*has_psh = psh;
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_tcp_send_ack_immediate(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, bool keep_alive, IIP_OPAQUE_P opaque)
+{
+	if (II_TCP_CONN(conn_id).buf.used > II_TCP_CONN(conn_id).buf.capacity) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (IE_UNLIKELY(II_TCP_CONN(conn_id).my_ws > 14)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		uint8_t tcp_opt_len = 0;
+		uint8_t tcp_hdr[II_TCP_HDR_LEN_MINIMAL + 40];
+		if (II_CONF_TCP_OPT_TS_OK
+				&& (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_OPT_SET_TS)) { /* time stamp */
+			tcp_hdr[II_TCP_HDR_LEN_MINIMAL + 0] = 1; /* nop */
+			tcp_hdr[II_TCP_HDR_LEN_MINIMAL + 1] = 1; /* nop */
+			tcp_hdr[II_TCP_HDR_LEN_MINIMAL + 2] = 8;
+			tcp_hdr[II_TCP_HDR_LEN_MINIMAL + 3] = 10;
+			ii_write_uint32(tcp_hdr + II_TCP_HDR_LEN_MINIMAL + 4, ii_htonl(w->tcp.pkt_ts));
+			ii_write_uint32(tcp_hdr + II_TCP_HDR_LEN_MINIMAL + 8, ii_htonl(II_TCP_CONN(conn_id).ts));
+			tcp_opt_len = 12;
+		}
+		{
+			II_PB_P pb_id;
+			{
+				enum iip_rc rc = ii_alloc_pb(&w->pbs, &pb_id);
+				if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+			}
+			II_PB(pb_id).tcp.info_flags = 0;
+			if (IE_UNLIKELY(ii_tcp_craft_sackbuf(w, conn_id, pb_id) != IIP_ERR_OK)) {
+				if (IE_UNLIKELY(ii_free_pb(&w->pbs, pb_id) != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			if (II_PB(pb_id).tcp.info_flags & II_PB_FLAGS_TCP_TX_SACKBUF) {
+				uint8_t opt_len = II_PB(pb_id).tcp.sackbuf[1];
+				if (IE_UNLIKELY(tcp_opt_len + opt_len > 40)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				if (IE_UNLIKELY(opt_len > sizeof(II_PB(pb_id).tcp.sackbuf))) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				{
+					uint8_t i;
+					/*@
+					  loop invariant 0 <= i <= opt_len;
+					  loop assigns i, tcp_hdr[II_TCP_HDR_LEN_MINIMAL + tcp_opt_len .. II_TCP_HDR_LEN_MINIMAL + tcp_opt_len + opt_len - 1] \from II_PB(pb_id).tcp.sackbuf[0 .. opt_len - 1];
+					  loop variant opt_len - i;
+					 */
+					for (i = 0; i < opt_len; i++)
+						tcp_hdr[II_TCP_HDR_LEN_MINIMAL + tcp_opt_len + i] = II_PB(pb_id).tcp.sackbuf[i];
+				}
+				tcp_opt_len += opt_len;
+			}
+			if (IE_UNLIKELY(ii_free_pb(&w->pbs, pb_id) != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+		/*@ assert tcp_opt_len <= 40; */
+		if (tcp_opt_len % 4) {
+			/*@ assert tcp_opt_len < 40; */
+			uint8_t l = ((tcp_opt_len / 4) + 1) * 4 - tcp_opt_len, i;
+			/*@
+			  loop invariant 0 <= i <= l;
+			  loop assigns i, tcp_hdr[II_TCP_HDR_LEN_MINIMAL + tcp_opt_len .. II_TCP_HDR_LEN_MINIMAL + tcp_opt_len + l - 1];
+			  loop variant l - i;
+			 */
+			for (i = 0; i < l; i++)
+				tcp_hdr[II_TCP_HDR_LEN_MINIMAL + tcp_opt_len + i] = 1; /* nop */
+			tcp_opt_len += l;
+			/*@ assert tcp_opt_len <= 40; */
+		}
+		ii_write_uint16(tcp_hdr +  0, ii_htons(II_TCP_CONN(conn_id).src_port));
+		ii_write_uint16(tcp_hdr +  2, ii_htons(II_TCP_CONN(conn_id).dst_port));
+		ii_write_uint32(tcp_hdr +  4, ii_htonl(II_TCP_CONN(conn_id).sent_seq - (keep_alive ? 1 : 0)));
+		ii_write_uint32(tcp_hdr +  8, ii_htonl(II_TCP_CONN(conn_id).ack_seq));
+		ii_write_uint16(tcp_hdr + 12, ii_htons(II_TCP_FLAG_ACK | (((II_TCP_HDR_LEN_MINIMAL + tcp_opt_len) / 4) * 4096)));
+		if (IE_UNLIKELY(II_TCP_CONN(conn_id).my_ws > 14)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		ii_write_uint16(tcp_hdr + 14, ii_htons(ii_tcp_rx_window(conn_id)));
+		ii_write_uint16(tcp_hdr + 16, 0); /* csum */
+		ii_write_uint16(tcp_hdr + 18, 0); /* urg_p */
+		{
+			uint8_t pseudo_hdr_ipv4[12];
+			ii_write_uint32(pseudo_hdr_ipv4 + 0, ii_htonl(II_TCP_CONN(conn_id).src_ip[0]));
+			ii_write_uint32(pseudo_hdr_ipv4 + 4, ii_htonl(II_TCP_CONN(conn_id).dst_ip[0]));
+			pseudo_hdr_ipv4[8] = 0;
+			pseudo_hdr_ipv4[9] = 6;
+			ii_write_uint16(pseudo_hdr_ipv4 + 10, ii_htons(II_TCP_HDR_LEN_MINIMAL + tcp_opt_len));
+			{
+				const uint8_t *buf_ptr[2];
+				IIP_PKT_LEN_T len[2];
+				buf_ptr[0] = pseudo_hdr_ipv4;
+				len[0] = sizeof(pseudo_hdr_ipv4);
+				buf_ptr[1] = tcp_hdr;
+				len[1] = II_TCP_HDR_LEN_MINIMAL + tcp_opt_len;
+				ii_write_uint16(tcp_hdr + 16, ii_htons(ii_csum16(buf_ptr, len, 2, 0)));
+				if (IE_UNLIKELY(ii_ipv4_send_ethernet(II_TCP_CONN(conn_id).src_mac, ii_htonl(II_TCP_CONN(conn_id).src_ip[0]),
+							II_TCP_CONN(conn_id).dst_mac, ii_htonl(II_TCP_CONN(conn_id).dst_ip[0]), 6 /* tcp */, II_TCP_CONN(conn_id).diffserv,
+							&buf_ptr[1], &len[1], 1, opaque) != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+			}
+		}
+		II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_ACK_PENDING;
+		II_TCP_CONN(conn_id).ack_seq_xmitted = ii_ntohl(ii_extract_tcp_ack_seq_be(tcp_hdr));
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid_read(src_mac + (0 .. II_ETH_ADDR_LEN - 1));
+	requires \valid_read(dst_mac + (0 .. II_ETH_ADDR_LEN - 1));
+	requires \separated(src_mac + (0 .. II_ETH_ADDR_LEN - 1), dst_mac + (0 .. II_ETH_ADDR_LEN - 1), opaque);
+	assigns *opaque;
+ */
+static enum iip_rc ii_tcp_send_rst_immediate(
+		uint8_t src_mac[II_ETH_ADDR_LEN], uint32_t ipv4_src_be, uint16_t src_port_be,
+		uint8_t dst_mac[II_ETH_ADDR_LEN], uint32_t ipv4_dst_be, uint16_t dst_port_be,
+		uint32_t seq_be, uint32_t ack_seq_be, uint8_t ack, IIP_OPAQUE_P opaque)
+{
+	uint8_t tcp_hdr[II_TCP_HDR_LEN_MINIMAL];
+	ii_write_uint16(tcp_hdr +  0, src_port_be);
+	ii_write_uint16(tcp_hdr +  2, dst_port_be);
+	ii_write_uint32(tcp_hdr +  4, seq_be);
+	ii_write_uint32(tcp_hdr +  8, ack_seq_be);
+	ii_write_uint16(tcp_hdr + 12, ii_htons((ack ? II_TCP_FLAG_ACK : 0) | II_TCP_FLAG_RST | ((II_TCP_HDR_LEN_MINIMAL / 4) * 4096)));
+	ii_write_uint16(tcp_hdr + 14, 0);
+	ii_write_uint16(tcp_hdr + 16, 0); /* csum */
+	ii_write_uint16(tcp_hdr + 18, 0); /* urg_p */
+	{
+		uint8_t pseudo_hdr_ipv4[12];
+		ii_write_uint32(pseudo_hdr_ipv4 + 0, ipv4_src_be);
+		ii_write_uint32(pseudo_hdr_ipv4 + 4, ipv4_dst_be);
+		pseudo_hdr_ipv4[8] = 0;
+		pseudo_hdr_ipv4[9] = 6;
+		ii_write_uint16(pseudo_hdr_ipv4 + 10, ii_htons(II_TCP_HDR_LEN_MINIMAL));
+		{
+			const uint8_t *buf_ptr[3 + II_CONF_IPV4_FRAG_CNT_MAX];
+			IIP_PKT_LEN_T len[3 + II_CONF_IPV4_FRAG_CNT_MAX];
+			buf_ptr[0] = pseudo_hdr_ipv4;
+			len[0] = sizeof(pseudo_hdr_ipv4);
+			buf_ptr[1] = tcp_hdr;
+			len[1] = II_TCP_HDR_LEN_MINIMAL;
+			ii_write_uint16(tcp_hdr + 16, ii_htons(ii_csum16(buf_ptr, len, 2, 0)));
+			if (IE_UNLIKELY(ii_ipv4_send_ethernet(src_mac, ipv4_src_be,
+						dst_mac, ipv4_dst_be, 6 /* tcp */, 0,
+						&buf_ptr[1], &len[1], 1, opaque) != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_tcp_conn_work(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, IIP_OPAQUE_P opaque)
+{
+	if (!(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_CLOSE_RST)) {
+		if (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_ACK_PENDING) {
+			if (IE_UNLIKELY(ii_tcp_send_ack_immediate(w, conn_id, false, opaque) != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+		if (IE_UNLIKELY(ii_tcp_release_acked(w, conn_id, opaque) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		ii_extent_queue_shrink(&II_TCP_CONN(conn_id).sack, II_TCP_CONN(conn_id).acked_seq);
+		if (IE_UNLIKELY(ii_tcp_conn__zero_window_probe_check(w, conn_id, opaque) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		if (IE_UNLIKELY(ii_tcp_conn_retx_timeout_check(w->now_ms, conn_id) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		if ((II_TCP_CONN(conn_id).tx_ring.head != II_TCP_CONN(conn_id).tx_ring.tail)
+				|| (II_TCP_CONN(conn_id).sent_ring.head != II_TCP_CONN(conn_id).sent_ring.tail)) {
+			uint32_t tx_space;
+			if (IE_UNLIKELY(ii_tcp_conn_tx_space(conn_id, &tx_space) != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			if (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_PEER_RX_FAILED
+					&& II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_RETRANSMIT) {
+				uint32_t retx_bytes;
+				if (IE_UNLIKELY(ii_tcp_conn_retx(w, conn_id, tx_space, &retx_bytes, opaque) != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				if (IE_UNLIKELY(tx_space < retx_bytes)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				II_TCP_CONN(conn_id).retx_bytes = retx_bytes;
+				II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_RETRANSMIT;
+			} else {
+				uint32_t queued_payload_len;
+				{
+					bool has_psh;
+					if (IE_UNLIKELY(ii_tcp_conn_tx_queue_payload_len(w, conn_id, tx_space, &queued_payload_len, &has_psh))) {
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+					if (tx_space < II_TCP_CONN(conn_id).mss / 2) { /* sender sws avoidance */
+						if (queued_payload_len > tx_space) {
+							if (!(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_SENDER_SWS)) {
+								II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_SENDER_SWS;
+								II_TCP_CONN(conn_id).snd_sws_ts = w->now_ms;
+							} else {
+								if (w->now_ms - II_TCP_CONN(conn_id).snd_sws_ts > 1000 /* 1 sec */)
+									II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_SENDER_SWS;
+							}
+						} else if (has_psh)
+							II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_SENDER_SWS;
+					} else
+						II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_SENDER_SWS;
+				}
+				if (!(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_SENDER_SWS)) {
+					bool pending_by_nagle = false;
+					if (!(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_NAGLE_DISABLED)) { /* nagle check */
+						switch (II_TCP_CONN(conn_id).state) {
+						case II_TCP_STATE_ESTABLISHED:
+						case II_TCP_STATE_CLOSE_WAIT:
+							if (II_TCP_CONN(conn_id).sent_ring.head != II_TCP_CONN(conn_id).sent_ring.tail) { /* having unacked data */
+								uint16_t emss;
+								if (IE_UNLIKELY(ii_tcp_ipv4_ethernet_emss(conn_id, 12, &emss) != IIP_ERR_OK)) {
+									IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+								}
+								if (queued_payload_len < emss)
+									pending_by_nagle = true;
+							}
+							break;
+						}
+					}
+					if (!pending_by_nagle) {
+						if (IE_UNLIKELY(ii_tcp_conn_xmit_queued_data(w, conn_id, tx_space, opaque) != IIP_ERR_OK)) {
+							IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+						}
+					}
+				}
+			}
+		}
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(w);
+	requires \valid(push_pb_id);
+	requires \valid(break_loop);
+	requires \separated(w, push_pb_id, break_loop);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == *push_pb_id);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	assigns *w, *break_loop;
+	assigns *push_pb_id \from w;
+	ensures \result == IIP_ERR_OK ==> \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == *push_pb_id);
+ */
+static enum iip_rc ii_tcp_rx_push_inner_loop_inner3(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_PB_P *push_pb_id, bool *break_loop)
+{
+	if (II_TCP_CONN(conn_id).pending_ring.head != II_TCP_CONN(conn_id).pending_ring.tail) {
+		uint16_t idx;
+		if (IE_UNLIKELY(ii_pb_ring_pull(&II_TCP_CONN(conn_id).pending_ring, &idx) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		if (idx >= II_CONF_POOL_NUM_PB) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		*push_pb_id = &w->pbs.array[idx];
+	} else
+		*break_loop = true;
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \valid(push_pb_id);
+	requires \valid(break_loop);
+	requires \separated(w, opaque, push_pb_id, break_loop);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == *push_pb_id);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	assigns *w, *opaque, *break_loop;
+	assigns *push_pb_id \from w;
+	ensures \result == IIP_ERR_OK ==> \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == *push_pb_id);
+ */
+static enum iip_rc ii_tcp_rx_push_inner_loop_inner2(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_PB_P *push_pb_id, bool *break_loop, IIP_OPAQUE_P opaque)
+{
+	II_PB_P pb_id = *push_pb_id;
+	if (II_TCP_CONN(conn_id).seq_next_expected == ii_tcp_seq_le_raw(pb_id)) {
+		if ((II_PB(pb_id).tcp.info_flags & II_PB_FLAGS_TCP_URGENT) && !(II_PB(pb_id).tcp.flags & II_TCP_FLAG_RST)) {
+			switch (II_TCP_CONN(conn_id).state) {
+			case II_TCP_STATE_FIN_WAIT1:
+			case II_TCP_STATE_FIN_WAIT2:
+			case II_TCP_STATE_ESTABLISHED:
+			case II_TCP_STATE_CLOSE_WAIT:
+			case II_TCP_STATE_SYN_RECVD:
+				{
+					uint32_t up = II_PB(pb_id).tcp.seq + II_PB(pb_id).tcp.urg_p;
+					if (ii_seq_ordered(II_TCP_CONN(conn_id).seq_next_expected, up)) {
+						int iip_ret_int;
+						IIP_OPS_TCP_URGENT();
+						if (IE_UNLIKELY(iip_ret_int)) {
+							IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+						}
+					}
+				}
+				break;
+			default:
 				break;
 			}
 		}
-		__iip_tcp_craft(s, &wire_conn, out_p, NULL, 0, 0, 1, 0, 1, 0, NULL, opaque);
-		if (iip_ops_nic_feature_offload_tcp_tx_tso(opaque))
-			iip_ops_nic_offload_tcp_tx_tso_mark(out_p->pkt, opaque);
-		clone_pkt = iip_ops_pkt_clone(out_p->pkt, opaque);
-		if (!clone_pkt) {
-			__iip_free_pb(s, out_p, opaque);
-			return IIP_TCP_ABORT_NO_MEMORY;
+		if (II_TCP_CONN(conn_id).state != II_TCP_STATE_CLOSING
+				&& II_TCP_CONN(conn_id).state != II_TCP_STATE_LAST_ACK
+				&& II_TCP_CONN(conn_id).state != II_TCP_STATE_TIME_WAIT
+				&& II_TCP_CONN(conn_id).state != II_TCP_STATE_CLOSE_WAIT)
+			II_TCP_CONN(conn_id).seq_next_expected = ii_tcp_seq_re_raw(pb_id);
+		{
+			enum iip_rc rc = ii_tcp_conn_input_one(w, conn_id, pb_id, opaque);
+			if (IE_UNLIKELY(rc == IIP_ERR_FATAL_EXT || rc == IIP_ERR_FATAL_SYS || rc == IIP_ERR_FATAL_MEM)) {
+				switch (rc) {
+				case IIP_ERR_FATAL_EXT:
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				case IIP_ERR_FATAL_SYS:
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				case IIP_ERR_FATAL_MEM:
+					IIP_OPS_ERROR_FATAL_MEM(); return IIP_ERR_FATAL_MEM;
+				default:
+					break;
+				}
+			}
 		}
-		ret = IIP_TCP_ABORT_RESET_QUEUED;
+		if (II_PB(pb_id).tcp.info_flags & II_PB_FLAGS_USED) {
+			if (IE_UNLIKELY(ii_free_pb_and_pkt(w, pb_id, opaque) != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+	} else {
+		IIP_OPS_DEBUG_PRINTF("TCP unexpected seq %u (expected %u)\n", II_TCP_CONN(conn_id).seq_next_expected, ii_tcp_seq_le_raw(pb_id));
+		II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_ACK_PENDING; /* send ack for packet loss detection */
+		*break_loop = true;
+		return ii_tcp_rx_push__pending(w, conn_id, pb_id, opaque);
 	}
-	/* Commit only after all fallible operations. Do not enqueue the reset on
-	 * head[1]: closed connections skip TX and their queued packets are freed.
-	 */
-	conn->state = __IIP_TCP_STATE_CLOSED;
-	__iip_dequeue_obj(s->tcp.conns_ht[(conn->peer_ip4_be + conn->local_port_be + conn->peer_port_be) % IIP_CONF_TCP_CONN_HT_SIZE], conn, 1);
-	__iip_dequeue_obj(s->tcp.conns, conn, 0);
-	__iip_enqueue_obj(s->tcp.closed_conns, conn, 0);
-	if (clone_pkt) {
-		iip_ops_l2_push(clone_pkt, opaque);
-		s->monitor.tcp.tx_pkt++;
-		__iip_free_pb(s, out_p, opaque);
-	}
-	return ret;
+	return ii_tcp_rx_push_inner_loop_inner3(w, conn_id, push_pb_id, break_loop);
 }
 
-static void iip_tcp_rxbuf_consumed(void *_mem, void *_handle, uint16_t cnt, void *opaque)
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \valid(push_pb_id);
+	requires \valid(break_loop);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == *push_pb_id);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \separated(w, opaque, push_pb_id, break_loop);
+	assigns *w, *opaque, *break_loop;
+	assigns *push_pb_id \from w;
+	ensures \result == IIP_ERR_OK ==> \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == *push_pb_id);
+ */
+static enum iip_rc ii_tcp_rx_push_inner_loop_inner1(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_PB_P *push_pb_id, bool *break_loop, IIP_OPAQUE_P opaque)
 {
-	struct iip_tcp_conn *conn = (struct iip_tcp_conn *) _handle;
-	__iip_assert(cnt <= conn->rx_buf_cnt.used);
-	conn->rx_buf_cnt.used -= cnt;
-	{ /* unused */
-		(void) _mem;
-		(void) opaque;
-	}
-}
-
-static void __iip_tcp_conn_init(struct workspace *s, struct iip_tcp_conn *conn,
-				uint8_t local_mac[], uint32_t local_ip4_be, uint16_t local_port_be,
-				uint8_t peer_mac[], uint32_t peer_ip4_be, uint16_t peer_port_be,
-				uint8_t state, void *opaque)
-{
-	__iip_memset(conn, 0, sizeof(*conn));
-	__iip_memcpy(conn->local_mac, local_mac, sizeof(conn->local_mac));
-	conn->local_ip4_be = local_ip4_be;
-	conn->local_port_be = local_port_be;
-	__iip_memcpy(conn->peer_mac, peer_mac, sizeof(conn->peer_mac));
-	conn->peer_ip4_be = peer_ip4_be;
-	conn->peer_port_be = peer_port_be;
-	conn->seq_be = __iip_htonl(s->tcp.iss);
-	conn->ack_seq_be = 0;
-	conn->acked_seq = 0xffff; /* to differentiate from ack number for Dup ACK detection */
-	conn->state = state;
-	conn->rx_buf_cnt.limit = IIP_CONF_TCP_RX_BUF_CNT;
-	conn->cc.win = IIP_CONF_TCP_WIN_INIT;
-	conn->cc.ssthresh = IIP_CONF_TCP_SSTHRESH_INIT;
-	conn->rtt.srtt = 0;
-	conn->rtt.rttvar = 24;
-	__iip_assert(conn->rx_buf_cnt.limit * IIP_CONF_TCP_OPT_MSS < (1U << 30));
-	conn->win_be = __iip_htons((conn->rx_buf_cnt.limit * IIP_CONF_TCP_OPT_MSS) >> IIP_CONF_TCP_OPT_WS);
-	__iip_enqueue_obj(s->tcp.conns, conn, 0);
-	__iip_enqueue_obj(s->tcp.conns_ht[(conn->peer_ip4_be + conn->local_port_be + conn->peer_port_be) % IIP_CONF_TCP_CONN_HT_SIZE], conn, 1);
-	__iip_assert(conn->rx_buf_cnt.used < conn->rx_buf_cnt.limit);
-	{ /* unused */
-		(void) opaque;
-	}
-}
-
-static uint16_t iip_tcp_connect(void *_mem,
-				uint8_t local_mac[], uint32_t local_ip4_be, uint16_t local_port_be,
-				uint8_t peer_mac[], uint32_t peer_ip4_be, uint16_t peer_port_be,
-				void *opaque)
-{
-	struct workspace *s = (struct workspace *) _mem;
-	struct iip_tcp_conn *conn = s->pool.conn[0];
-	__iip_assert(conn);
-	__iip_dequeue_obj(s->pool.conn, conn, 0);
-	__iip_tcp_conn_init(s, conn, local_mac, local_ip4_be, local_port_be, peer_mac, peer_ip4_be, peer_port_be, __IIP_TCP_STATE_SYN_SENT, opaque);
-	return __iip_tcp_push(s, conn, NULL, 1, 0, 0, 0, 0, NULL, opaque);
-}
-
-static uint16_t iip_udp_send(void *_mem,
-			     uint8_t local_mac[], uint32_t local_ip4_be, uint16_t local_port_be,
-			     uint8_t peer_mac[], uint32_t peer_ip4_be, uint16_t peer_port_be,
-			     void *pkt, void *opaque)
-{
-	void *out_pkt = iip_ops_pkt_alloc(opaque);
-	uint16_t payload_len = (pkt ? iip_ops_pkt_get_len(pkt, opaque) : 0);
-	__iip_assert(out_pkt);
-	iip_ops_l2_hdr_craft(out_pkt, local_mac, peer_mac, __iip_htons(0x0800), opaque);
-	{
-		struct iip_ip4_hdr *ip4h = PB_IP4(iip_ops_pkt_get_data(out_pkt, opaque));
-		ip4h->vl = (4 /* ver ipv4 */ << 4) | (sizeof(struct iip_ip4_hdr) / 4 /* len in octet */);
-		ip4h->len_be = __iip_htons((ip4h->vl & 0x0f) * 4 + sizeof(struct iip_udp_hdr) + payload_len);
-		ip4h->tos = 0;
-		ip4h->id_be = 0; /* no ip4 fragment */
-		ip4h->off_be = 0; /* no ip4 fragment */
-		ip4h->ttl = IIP_CONF_IP4_TTL;
-		ip4h->proto = 17; /* udp */
-		ip4h->src_be = local_ip4_be;
-		ip4h->dst_be = peer_ip4_be;
-		ip4h->csum_be = 0;
-		if (!iip_ops_nic_feature_offload_ip4_tx_checksum(opaque)) { /* ip4 csum */
-			uint8_t *_b[1]; _b[0] = (uint8_t *) ip4h;
+	II_PB_P pb_id = *push_pb_id;
+	if (ii_tcp_check_input_seq(conn_id, pb_id) != IIP_ERR_OK) {
+		if (!ii_tcp_hdr_has_rst(pb_id)) {
+			II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_ACK_PENDING; /* send ack */
+			if (II_TCP_CONN(conn_id).state == II_TCP_STATE_TIME_WAIT
+					&& ii_tcp_hdr_has_fin(pb_id)
+					&& ii_tcp_seq_re_raw(pb_id) == II_TCP_CONN(conn_id).seq_next_expected)
+				II_TCP_CONN(conn_id).time_wait_ts_ms = w->now_ms;
+		}
+		if (II_PB(pb_id).tcp.info_flags & II_PB_FLAGS_USED) {
+			if (IE_UNLIKELY(ii_free_pb_and_pkt(w, pb_id, opaque) != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+		if (II_TCP_CONN(conn_id).pending_ring.head != II_TCP_CONN(conn_id).pending_ring.tail) {
 			{
-				uint16_t _l[1]; _l[0] = (uint16_t) ((ip4h->vl & 0x0f) * 4);
-				ip4h->csum_be = __iip_htons(__iip_netcsum16(_b, _l, 1, 0));
+				uint16_t idx;
+				if (IE_UNLIKELY(ii_pb_ring_pull(&II_TCP_CONN(conn_id).pending_ring, &idx) != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				if (idx >= II_CONF_POOL_NUM_PB) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				*push_pb_id = &w->pbs.array[idx];
 			}
 		} else
-			iip_ops_nic_offload_ip4_tx_checksum_mark(out_pkt, opaque);
-		{
-			struct iip_udp_hdr *udph = PB_UDP(iip_ops_pkt_get_data(out_pkt, opaque));
-			udph->src_be = local_port_be;
-			udph->dst_be = peer_port_be;
-			udph->len_be = __iip_htons(sizeof(struct iip_udp_hdr) + payload_len);
-			udph->csum_be = 0;
-			if (!iip_ops_nic_feature_offload_udp_tx_checksum(opaque)) { /* udp csum */
-				struct iip_l4_ip4_pseudo_hdr _pseudo;
-				_pseudo.ip4_src_be = local_ip4_be;
-				_pseudo.ip4_dst_be = peer_ip4_be;
-				_pseudo.pad = 0;
-				_pseudo.proto = 17;
-				_pseudo.len_be = __iip_htons(sizeof(struct iip_udp_hdr) + payload_len);
-				{
-					uint8_t *_b[3]; _b[0] = (uint8_t *) &_pseudo; _b[1] = (uint8_t *) udph; _b[2] = (pkt ? (uint8_t *) iip_ops_pkt_get_data(pkt, opaque) : NULL);
-					{
-						uint16_t _l[3]; _l[0] = sizeof(_pseudo); _l[1] = sizeof(struct iip_udp_hdr); _l[2] = payload_len;
-						udph->csum_be = __iip_htons(__iip_netcsum16(_b, _l, 3, 0));
-					}
-				}
-			} else
-				iip_ops_nic_offload_udp_tx_checksum_mark(out_pkt, opaque);
+			*break_loop = true;
+		return IIP_ERR_OK;
+	}
+	return ii_tcp_rx_push_inner_loop_inner2(w, conn_id, push_pb_id, break_loop, opaque);
+}
 
-			if (iip_ops_nic_feature_offload_tx_scatter_gather(opaque)) {
-				if (pkt) iip_ops_pkt_scatter_gather_chain_append(out_pkt, pkt, opaque);
-				iip_ops_pkt_set_len(out_pkt, iip_ops_l2_hdr_len(out_pkt, opaque) + (ip4h->vl & 0x0f) * 4 + sizeof(struct iip_udp_hdr), opaque);
-			} else {
-				if (pkt) __iip_memcpy(&((uint8_t *) iip_ops_pkt_get_data(out_pkt, opaque))[iip_ops_l2_hdr_len(out_pkt, opaque) + (ip4h->vl & 0x0f) * 4 + sizeof(struct iip_udp_hdr)], iip_ops_pkt_get_data(pkt, opaque), payload_len);
-				iip_ops_pkt_set_len(out_pkt, iip_ops_l2_hdr_len(out_pkt, opaque) + (ip4h->vl & 0x0f) * 4 + __iip_ntohs(udph->len_be), opaque);
-				if (pkt) iip_ops_pkt_free(pkt, opaque);
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \valid(push_pb_id);
+	requires \valid(break_loop);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == *push_pb_id);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \separated(w, opaque, push_pb_id, break_loop);
+	requires II_TCP_CONN(conn_id).buf.used <= II_TCP_CONN(conn_id).buf.capacity;
+	assigns *w, *opaque, *break_loop;
+	assigns *push_pb_id \from w;
+	ensures \result == IIP_ERR_OK ==> \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == *push_pb_id);
+ */
+static enum iip_rc ii_tcp_rx_push_inner_loop(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_PB_P *push_pb_id, bool *break_loop, IIP_OPAQUE_P opaque)
+{
+	II_PB_P pb_id = *push_pb_id;
+	if (ii_tcp_retransmitted_syn_ack(conn_id, pb_id))
+		II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_ACK_PENDING; /* send ack */
+	if (IE_UNLIKELY(ii_seq_ordered(II_TCP_CONN(conn_id).sent_seq, II_PB(pb_id).tcp.ack_seq)
+				&& II_TCP_CONN(conn_id).state != II_TCP_STATE_SYN_SENT
+				&& II_TCP_CONN(conn_id).state != II_TCP_STATE_SYN_RECVD
+				&& !ii_tcp_hdr_has_syn(pb_id)
+				&& !ii_tcp_hdr_has_rst(pb_id))) {
+		II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_ACK_PENDING;
+		if (II_PB(pb_id).tcp.info_flags & II_PB_FLAGS_USED) {
+			if (IE_UNLIKELY(ii_free_pb_and_pkt(w, pb_id, opaque) != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
 			}
 		}
+		if (II_TCP_CONN(conn_id).pending_ring.head != II_TCP_CONN(conn_id).pending_ring.tail) {
+			{
+				uint16_t idx;
+				if (IE_UNLIKELY(ii_pb_ring_pull(&II_TCP_CONN(conn_id).pending_ring, &idx) != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				if (idx >= II_CONF_POOL_NUM_PB) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				*push_pb_id = &w->pbs.array[idx];
+			}
+		} else
+			*break_loop = true;
+		return IIP_ERR_OK;
 	}
+	return ii_tcp_rx_push_inner_loop_inner1(w, conn_id, push_pb_id, break_loop, opaque);
+}
 
-	if (iip_ops_nic_feature_offload_udp_tx_tso(opaque))
-		iip_ops_nic_offload_udp_tx_tso_mark(out_pkt, opaque);
-
-	iip_ops_l2_push(out_pkt, opaque);
-
-	return 0;
-
-	{ /* unused */
-		(void) _mem;
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_tcp_rx_push_inner(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(II_TCP_CONN(conn_id).buf.used > II_TCP_CONN(conn_id).buf.capacity)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (IE_UNLIKELY(ii_pb_ring_validation(&II_TCP_CONN(conn_id).pending_ring) != IIP_ERR_OK)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		II_PB_P push_pb_id = pb_id;
+		bool break_loop = false;
+		uint16_t i, loop_max = ii_pb_ring_num_used(&II_TCP_CONN(conn_id).pending_ring) + 1;
+		/*@
+		  loop invariant 0 <= i <= loop_max;
+		  loop invariant \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == push_pb_id);
+		  loop assigns i, push_pb_id, break_loop, *w, *opaque;
+		  loop variant loop_max - i;
+		 */
+		for (i = 0; i < loop_max && !break_loop; i++) {
+			if (II_TCP_CONN(conn_id).buf.used > II_TCP_CONN(conn_id).buf.capacity) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			if (ii_tcp_rx_push_inner_loop(w, conn_id, &push_pb_id, &break_loop, opaque) != IIP_ERR_OK)
+				break;
+		}
+		return IIP_ERR_OK;
 	}
 }
 
-static uint16_t iip_run(void *_mem, uint8_t mac[], uint32_t ip4_be, void *pkt[], uint16_t cnt, uint32_t *next_us, void *opaque)
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_tcp_rx_push(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_PB_P pb_id, IIP_OPAQUE_P opaque)
 {
-	struct workspace *s = (struct workspace *) _mem;
-	uint16_t ret = 0;
-	uint32_t _next_us = 1000000UL; /* 1 sec */
-	uint32_t now_ms;
+	if (IE_UNLIKELY(II_TCP_CONN(conn_id).pending_ring.head >= II_CONF_TCP_RING_SLOT_LEN || II_TCP_CONN(conn_id).pending_ring.tail >= II_CONF_TCP_RING_SLOT_LEN)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	} else
+		return ii_tcp_rx_push_inner(w, conn_id, pb_id, opaque);
+}
+
+/*@
+	requires \valid(pb_id);
+	requires l4_hdr_off <= II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL + 40;
+	assigns II_PB(pb_id).tcp;
+ */
+static void ii_tcp_pb_init__base(II_PB_P pb_id, uint8_t l4_hdr_off)
+{
+	uint8_t *tcp_hdr = &II_PB(pb_id).part_pkt[0].head[l4_hdr_off];
+	II_PB(pb_id).tcp.info_flags = 0;
+	II_PB(pb_id).tcp.seq = ii_ntohl(ii_read_uint32(&tcp_hdr[4]));
+	II_PB(pb_id).tcp.ack_seq = ii_ntohl(ii_read_uint32(&tcp_hdr[8]));
+	II_PB(pb_id).tcp.flags = ii_ntohs(ii_read_uint16(&tcp_hdr[12]));
+	II_PB(pb_id).tcp.win = ii_ntohs(ii_read_uint16(&tcp_hdr[14]));
+	II_PB(pb_id).tcp.payload_len = 0;
+	II_PB(pb_id).tcp.sent_bytes = 0;
+	II_PB(pb_id).tcp.inc_head = 0;
+	II_PB(pb_id).tcp.dec_tail = 0;
+	II_PB(pb_id).tcp.urg_p = ii_ntohs(ii_read_uint16(&tcp_hdr[18]));
+	II_PB(pb_id).tcp.rx_cnt = 0;
+	II_PB(pb_id).tcp.opt.ts[0] = II_PB(pb_id).tcp.opt.ts[1] = 0;
+	if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_URG)
+		II_PB(pb_id).tcp.info_flags |= II_PB_FLAGS_TCP_URGENT;
+}
+
+/*@
+	requires \valid(pb_id);
+	assigns II_PB(pb_id).tcp.payload_len;
+ */
+static enum iip_rc ii_tcp_pb_init__payload_len(II_PB_P pb_id)
+{
+	IIP_PKT_LEN_T ipv4_payload_len;
+	if (IE_UNLIKELY(ii_pb_ipv4_payload_len(pb_id, &ipv4_payload_len) != IIP_ERR_OK)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (IE_UNLIKELY(ii_pb_tcp_hdr_len(pb_id) < II_TCP_HDR_LEN_MINIMAL))
+		return IIP_ERR_INVALID_RX;
+	if (ipv4_payload_len < ii_pb_tcp_hdr_len(pb_id))
+		return IIP_ERR_INVALID_RX;
 	{
-		uint32_t t[3];
-		iip_ops_util_now_ns(t, opaque);
-		now_ms = (t[1] * 1000UL + t[2] / 1000000UL);
+		IIP_PKT_LEN_T len;
+		if (IE_UNLIKELY(ii_pb_tcp_payload_len(pb_id, &len) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		II_PB(pb_id).tcp.payload_len = len;
 	}
-	{ /* periodic timer */
-		if (200 <= now_ms - s->timer.prev_fast){ /* fast timer every 200 ms */
-			/* send delayed ack */
-			{
-				struct iip_tcp_conn *conn, *_conn_n;
-				__iip_q_for_each_safe(s->tcp.conns, conn, _conn_n, 0) {
-					if (conn->state == __IIP_TCP_STATE_ESTABLISHED && !conn->head[3][0]) {
-						if ((__iip_ntohl(conn->ack_seq_be) != conn->ack_seq_sent)) /* we got payload, but ack is not pushed by the app */
-							__iip_tcp_push(s, conn, NULL, 0, 1, 0, 0, 0, NULL, opaque);
-					}
-				}
-			}
-			{ /* incrment tcp packet timestamp counter */
-				s->tcp.pkt_ts++;
-			}
-			s->timer.prev_fast = now_ms;
-		}
-		if (500 <= now_ms - s->timer.prev_slow){ /* slow timer every 500 ms */
-			{ /* incrment initial send sequence number */
-				s->tcp.iss++; /* while RFC 793 specifies to increment every 4 us */
-			}
-			s->timer.prev_slow = now_ms;
-		}
-		if (1000 <= now_ms - s->timer.prev_very_slow) { /* slow timer every 1000 ms */
-			{ /* close connections */
-				struct iip_tcp_conn *conn, *_conn_n;
-				__iip_q_for_each_safe(s->tcp.conns, conn, _conn_n, 0) {
-					switch (conn->state) {
-					case __IIP_TCP_STATE_TIME_WAIT:
-						if (IIP_CONF_TCP_MSL_SEC * 1000U * 2 < now_ms - conn->time_wait_ts_ms) {
-							conn->state = __IIP_TCP_STATE_CLOSED;
-							__iip_dequeue_obj(s->tcp.conns_ht[(conn->peer_ip4_be + conn->local_port_be + conn->peer_port_be) % IIP_CONF_TCP_CONN_HT_SIZE], conn, 1);
-							__iip_dequeue_obj(s->tcp.conns, conn, 0);
-							__iip_enqueue_obj(s->tcp.closed_conns, conn, 0);
-							IIP_OPS_DEBUG_PRINTF("%p: TCP_STATE_TIME_WAIT - TCP_STATE_CLOSED (%u %u (%u %u))\n", (void *) conn, IIP_CONF_TCP_MSL_SEC * 1000U * 2, (now_ms - conn->time_wait_ts_ms) * 1000U, now_ms, conn->time_wait_ts_ms);
-						}
-						break;
-					default:
-						break;
-					}
-				}
-			}
-			s->timer.prev_very_slow = now_ms;
-		}
-		{
-			_next_us = (s->timer.prev_fast + 200U - now_ms < _next_us * 1000U ? (s->timer.prev_fast + 200U - now_ms) * 1000U : _next_us);
-			_next_us = (s->timer.prev_slow + 500U - now_ms < _next_us * 1000U ? (s->timer.prev_slow + 500U - now_ms) * 1000U : _next_us);
-			_next_us = (s->timer.prev_very_slow + 1000U - now_ms < _next_us * 1000U ? (s->timer.prev_very_slow + 1000U - now_ms) * 1000U : _next_us);
-		}
-	}
-	{ /* steer packet to an ip4_rx queue or discard after executing callback  */
-		struct pb *ip4_rx[2] = { 0 };
-		{
-			uint16_t i;
-			for (i = 0; i < cnt; i++) {
-				if (iip_ops_l2_skip(pkt[i], opaque))
-					iip_ops_pkt_free(pkt[i], opaque);
-				else {
-					uint8_t pkt_used = 0;
-					struct pb *p = __iip_alloc_pb(s, pkt[i], opaque);
-					switch (__iip_ntohs(iip_ops_l2_ethertype_be(p->pkt, opaque))) {
-					case 0x0800: /* ip */
-						if (!__iip_memcmp(mac, iip_ops_l2_hdr_dst_ptr(p->pkt, opaque), iip_ops_l2_addr_len(opaque))) {
-							/*IIP_OPS_DEBUG_PRINTF("ip4-in : src-ip %u.%u.%u.%u dst-ip %u.%u.%u.%u v %u, l %u, proto %u\n",
-									(PB_IP4(p->buf)->src_be >>  0) & 0x0ff,
-									(PB_IP4(p->buf)->src_be >>  8) & 0x0ff,
-									(PB_IP4(p->buf)->src_be >> 16) & 0x0ff,
-									(PB_IP4(p->buf)->src_be >> 24) & 0x0ff,
-									(PB_IP4(p->buf)->dst_be >>  0) & 0x0ff,
-									(PB_IP4(p->buf)->dst_be >>  8) & 0x0ff,
-									(PB_IP4(p->buf)->dst_be >> 16) & 0x0ff,
-									(PB_IP4(p->buf)->dst_be >> 24) & 0x0ff,
-									PB_IP4(p->buf)->vl >> 4, PB_IP4(p->buf)->l,
-									PB_IP4(p->buf)->proto);*/
-							if ((PB_IP4(p->buf)->vl >> 4) != 4) { /* ip version*/
-								IIP_OPS_DEBUG_PRINTF("this is not ipv4 (%u)\n", PB_IP4(p->buf)->vl >> 4);
-								break;
-							}
-							if ((PB_IP4(p->buf)->vl & 0x0f) * 4 > iip_ops_pkt_get_len(pkt[i], opaque)) {
-								IIP_OPS_DEBUG_PRINTF("ip4 hdr invalid length (%u)\n", (PB_IP4(p->buf)->vl & 0x0f) * 4);
-								break;
-							}
-							if (iip_ops_nic_feature_offload_ip4_rx_checksum(opaque)) {
-								if (!iip_ops_nic_offload_ip4_rx_checksum(p->pkt, opaque)) {
-									IIP_OPS_DEBUG_PRINTF("pkt %p: invalid ip4 csum computed by NIC\n", p->pkt);
-									break;
-								}
-							} else {
-								uint8_t *_b[1]; _b[0] = (uint8_t *) PB_IP4(p->buf);
-								{
-									uint16_t _l[1]; _l[0] = (uint16_t) ((PB_IP4(p->buf)->vl & 0x0f) * 4);
-									if (__iip_ntohs(PB_IP4(p->buf)->csum_be) != __iip_netcsum16(_b, _l, 1, __iip_ntohs(PB_IP4(p->buf)->csum_be))) {
-										IIP_OPS_DEBUG_PRINTF("invalid ip4 csum (hdr val %x, computed %x)\n",
-												__iip_ntohs(PB_IP4(p->buf)->csum_be),
-												__iip_netcsum16(_b, _l, 1, __iip_ntohs(PB_IP4(p->buf)->csum_be)));
-										break;
-									}
-								}
-							}
-							if (PB_IP4(p->buf)->dst_be != ip4_be) {
-								IIP_OPS_DEBUG_PRINTF("ip4 but not for me (dst %u.%u.%u.%u)\n",
-										(PB_IP4(p->buf)->dst_be >>  0) & 0x0ff,
-										(PB_IP4(p->buf)->dst_be >>  8) & 0x0ff,
-										(PB_IP4(p->buf)->dst_be >> 16) & 0x0ff,
-										(PB_IP4(p->buf)->dst_be >> 24) & 0x0ff);
-								break;
-							}
-							/* TODO: handling ip options */
-							if (__iip_ntohs(PB_IP4(p->buf)->off_be) & (0x2000 /* more packet flag */ | 0x1fff /* offset */)) {
-								IIP_OPS_DEBUG_PRINTF("fragmented ip4 (%u)\n", __iip_ntohs(PB_IP4(p->buf)->off_be) & (0x2000 /* more packet flag */ | 0x1fff /* offset */));
-								__iip_enqueue_obj(s->queue.ip4_rx_fragment, p, 0);
-							} else
-								__iip_enqueue_obj(ip4_rx, p, 0);
-							pkt_used = 1;
-						}
-						break;
-					case 0x0806: /* arp */
-						{
-							uint8_t bc_mac[IIP_CONF_L2ADDR_LEN_MAX];
-							iip_ops_l2_broadcast_addr(bc_mac, opaque);
-							if (!__iip_memcmp(mac, iip_ops_l2_hdr_dst_ptr(p->pkt, opaque), iip_ops_l2_addr_len(opaque))
-									|| !__iip_memcmp(bc_mac, iip_ops_l2_hdr_dst_ptr(p->pkt, opaque), iip_ops_l2_addr_len(opaque))) {
-								switch (__iip_ntohs(PB_ARP(p->buf)->hw_be)) {
-								case 0x0001: /* ethernet */
-									switch (__iip_ntohs(PB_ARP(p->buf)->proto_be)) {
-									case 0x0800: /* ipv4 */
-										if (PB_ARP(p->buf)->lhw != 6) {
-											IIP_OPS_DEBUG_PRINTF("unknown hardawre addr size %u\n", PB_ARP(p->buf)->lhw);
-											break;
-										}
-										if (PB_ARP(p->buf)->lproto != 4) {
-											IIP_OPS_DEBUG_PRINTF("unknown ip addr size %u\n", PB_ARP(p->buf)->lproto);
-											break;
-										}
-										switch (__iip_ntohs(PB_ARP(p->buf)->op_be)) {
-										case 0x0001: /* request */
-											if (ip4_be == *((uint32_t *) PB_ARP_IP_TARGET(p->buf))) { /* arp response */
-												void *out_pkt = iip_ops_pkt_alloc(opaque);
-												__iip_assert(out_pkt);
-												iip_ops_l2_hdr_craft(out_pkt, mac, PB_ARP_HW_SENDER(p->buf), __iip_htons(0x0806), opaque);
-												{
-													struct iip_arp_hdr *arph = PB_ARP(iip_ops_pkt_get_data(out_pkt, opaque));
-													arph->hw_be = __iip_htons(0x0001);
-													arph->proto_be = __iip_htons(0x0800);
-													arph->lhw = iip_ops_arp_lhw(opaque);
-													arph->lproto = iip_ops_arp_lproto(opaque);
-													arph->op_be = __iip_htons(0x0002);
-													__iip_memcpy(PB_ARP_HW_SENDER(iip_ops_pkt_get_data(out_pkt, opaque)), mac, 6);
-													__iip_memcpy(PB_ARP_HW_TARGET(iip_ops_pkt_get_data(out_pkt, opaque)), PB_ARP_HW_SENDER(p->buf), 6);
-													__iip_memcpy(PB_ARP_IP_SENDER(iip_ops_pkt_get_data(out_pkt, opaque)), PB_ARP_IP_TARGET(p->buf), 4);
-													__iip_memcpy(PB_ARP_IP_TARGET(iip_ops_pkt_get_data(out_pkt, opaque)), PB_ARP_IP_SENDER(p->buf), 4);
-													iip_ops_pkt_set_len(out_pkt, iip_ops_l2_hdr_len(out_pkt, opaque) + sizeof(struct iip_arp_hdr) + arph->lhw * 2 + arph->lproto * 2, opaque);
-												}
-												iip_ops_l2_push(out_pkt, opaque);
-											}
-											break;
-										case 0x0002: /* reply */
-											if (ip4_be == *((uint32_t *) PB_ARP_IP_TARGET(p->buf)))
-												iip_ops_arp_reply(s, pkt[i], opaque);
-											break;
-										default:
-											IIP_OPS_DEBUG_PRINTF("unknown arp op 0x%x\n", __iip_ntohs(PB_ARP(p->buf)->op_be));
-											break;
-										}
-										break;
-									default:
-										IIP_OPS_DEBUG_PRINTF("unknown protocol type 0x%x\n", __iip_ntohs(PB_ARP(p->buf)->proto_be));
-										break;
-									}
-									break;
-								default:
-									IIP_OPS_DEBUG_PRINTF("unknown hardware type 0x%x\n", __iip_ntohs(PB_ARP(p->buf)->hw_be));
-									break;
-								}
-							} else {
-								IIP_OPS_DEBUG_PRINTF("arp but not for me (dst %02x:%02x:%02x:%02x:%02x:%02x)\n",
-										iip_ops_l2_hdr_dst_ptr(p->pkt, opaque)[0],
-										iip_ops_l2_hdr_dst_ptr(p->pkt, opaque)[1],
-										iip_ops_l2_hdr_dst_ptr(p->pkt, opaque)[2],
-										iip_ops_l2_hdr_dst_ptr(p->pkt, opaque)[3],
-										iip_ops_l2_hdr_dst_ptr(p->pkt, opaque)[4],
-										iip_ops_l2_hdr_dst_ptr(p->pkt, opaque)[5]);
-							}
-							break;
-						}
-					default:
-						IIP_OPS_DEBUG_PRINTF("unknown ether type 0x%x\n", __iip_ntohs(iip_ops_l2_ethertype_be(p->pkt, opaque)));
-						break;
-					}
-					if (!pkt_used)
-						__iip_free_pb(s, p, opaque);
-				}
-			}
-			ret = i;
-		}
-		{ /* steer ip4 packets to a queue of tcp connection or discard after executing callback for icmp and udp */
-			{
-				struct pb *p, *_n;
-				__iip_q_for_each_safe(ip4_rx, p, _n, 0) {
-					__iip_dequeue_obj(ip4_rx, p, 0);
-					{
-						uint8_t pkt_used = 0;
-						switch (PB_IP4(p->buf)->proto) {
-						case 1: /* icmp */
-							{
-								switch (PB_ICMP(p->buf)->type) {
-								case 0: /* reply */
-									iip_ops_icmp_reply(s, p->pkt, opaque);
-									break;
-								case 8: /* echo */
-									IIP_OPS_DEBUG_PRINTF("icmp echo (id %u, seq %u)\n",
-											__iip_ntohs(PB_ICMP(p->buf)->echo.id_be),
-											__iip_ntohs(PB_ICMP(p->buf)->echo.seq_be));
-									{
-										void *out_pkt = iip_ops_pkt_alloc(opaque);
-										__iip_assert(out_pkt);
-										iip_ops_l2_hdr_craft(out_pkt, iip_ops_l2_hdr_dst_ptr(p->pkt, opaque), iip_ops_l2_hdr_src_ptr(p->pkt, opaque), __iip_htons(0x0800), opaque);
-										{
-											struct iip_ip4_hdr *ip4h = PB_IP4(iip_ops_pkt_get_data(out_pkt, opaque));
-											ip4h->vl = (4 /* ver ipv4 */ << 4) | (sizeof(struct iip_ip4_hdr) / 4 /* len in octet */);
-											ip4h->len_be = __iip_htons((ip4h->vl & 0x0f) * 4 + sizeof(struct iip_icmp_hdr) + (PB_ICMP_PAYLOAD_LEN(p->buf)));
-											ip4h->tos = 0;
-											ip4h->id_be = 0; /* no ip4 fragment */
-											ip4h->off_be = 0; /* no ip4 fragment */
-											ip4h->ttl = IIP_CONF_IP4_TTL;
-											ip4h->proto = 1; /* icmp */
-											ip4h->src_be = PB_IP4(p->buf)->dst_be;
-											ip4h->dst_be = PB_IP4(p->buf)->src_be;
-											ip4h->csum_be = 0;
-											if (!iip_ops_nic_feature_offload_ip4_tx_checksum(opaque)) { /* ip4 csum */
-												uint8_t *_b[1]; _b[0] = (uint8_t *) ip4h;
-												{
-													uint16_t _l[1]; _l[0] = (uint16_t) ((ip4h->vl & 0x0f) * 4);
-													ip4h->csum_be = __iip_htons(__iip_netcsum16(_b, _l, 1, 0));
-												}
-											} else
-												iip_ops_nic_offload_ip4_tx_checksum_mark(out_pkt, opaque);
-										}
-										{
-											struct iip_icmp_hdr *icmph = PB_ICMP(iip_ops_pkt_get_data(out_pkt, opaque));
-											icmph->type = 0; /* icmp reply */
-											icmph->code = 0;
-											icmph->csum_be = 0;
-											icmph->echo.id_be = PB_ICMP(p->buf)->echo.id_be;
-											icmph->echo.seq_be = PB_ICMP(p->buf)->echo.seq_be;
-											__iip_memcpy(PB_ICMP_PAYLOAD(iip_ops_pkt_get_data(out_pkt, opaque)), PB_ICMP_PAYLOAD(p->buf), PB_ICMP_PAYLOAD_LEN(p->buf));
-											/* TODO: large icmp packet */
-											{ /* icmp csum */
-												uint8_t *_b[2]; _b[0] = (uint8_t *) icmph; _b[1] = (uint8_t *) PB_ICMP_PAYLOAD(p->buf);
-												{
-													uint16_t _l[2]; _l[0] = sizeof(struct iip_icmp_hdr); _l[1] = PB_ICMP_PAYLOAD_LEN(p->buf);
-													icmph->csum_be = __iip_htons(__iip_netcsum16(_b, _l, 2, 0));
-												}
-											}
-										}
-										iip_ops_pkt_set_len(out_pkt, iip_ops_l2_hdr_len(out_pkt, opaque) + __iip_htons(PB_IP4(p->buf)->len_be), opaque);
-										iip_ops_l2_push(out_pkt, opaque);
-									}
-									break;
-								default: /* TODO */
-									IIP_OPS_DEBUG_PRINTF("unsupported icmp type %u\n", PB_ICMP(p->buf)->type);
-									break;
-								}
-							}
-							break;
-						case 6: /* tcp */
-							if (iip_ops_nic_feature_offload_tcp_rx_checksum(opaque)) {
-								if (!iip_ops_nic_offload_tcp_rx_checksum(p->pkt, opaque)) {
-									IIP_OPS_DEBUG_PRINTF("pkt %p: invalid tcp checksum hdr commputed by NIC\n", p->pkt);
-									break;
-								}
-							} else {
-								struct iip_l4_ip4_pseudo_hdr _pseudo;
-								_pseudo.ip4_src_be = PB_IP4(p->buf)->src_be;
-								_pseudo.ip4_dst_be = PB_IP4(p->buf)->dst_be;
-								_pseudo.pad = 0;
-								_pseudo.proto = PB_IP4(p->buf)->proto;
-								_pseudo.len_be = __iip_htons(__iip_ntohs(PB_IP4(p->buf)->len_be) - (PB_IP4(p->buf)->vl & 0x0f) * 4);
-								{
-									uint8_t *_b[3]; _b[0] = (uint8_t *) &_pseudo; _b[1] = (uint8_t *) PB_TCP(p->buf); _b[2] = PB_TCP_PAYLOAD(p->buf);
-									{
-										uint16_t _l[3]; _l[0] = sizeof(_pseudo); _l[1] = (uint16_t) (PB_TCP_HDR_LEN(p->buf) * 4); _l[2] = PB_TCP_PAYLOAD_LEN(p->buf);
-										{
-											uint16_t p_csum = __iip_ntohs(PB_TCP(p->buf)->csum_be), c_csum = __iip_netcsum16(_b, _l, 3, __iip_ntohs(PB_TCP(p->buf)->csum_be));
-											if ((p_csum == 0xffff ? 0 : p_csum) != (c_csum == 0xffff ? 0 : c_csum)) { /* 0xffff is 0 */
-												IIP_OPS_DEBUG_PRINTF("invalid tcp checksum hdr: %u %u : payload len %u\n", p_csum, c_csum, PB_TCP_PAYLOAD_LEN(p->buf));
-												break;
-											}
-										}
-									}
-								}
-							}
-							__iip_assert(PB_TCP_HDR_LEN(p->buf));
-							{ /* find tcp conneciton and push the packet to its queue */
-								struct iip_tcp_conn *conn = (NULL);
-								{ /* connection lookup */
-									struct iip_tcp_conn *c, *_n;
-									__iip_q_for_each_safe(s->tcp.conns_ht[(PB_IP4(p->buf)->src_be + PB_TCP(p->buf)->src_be + PB_TCP(p->buf)->dst_be) % IIP_CONF_TCP_CONN_HT_SIZE], c, _n, 0) {
-										if (c->local_port_be == PB_TCP(p->buf)->dst_be
-												&& c->peer_port_be == PB_TCP(p->buf)->src_be
-												&& c->peer_ip4_be == PB_IP4(p->buf)->src_be) {
-											conn = c;
-											break;
-										}
-									}
-								}
-								if (PB_TCP_HDR_HAS_SYN(p->buf)) {
-									if (conn && conn->state == __IIP_TCP_STATE_TIME_WAIT && !PB_TCP_HDR_HAS_ACK(p->buf)) {
-										/* RFC 1122 §4.2.2.13 / RFC 6191: reopen a TIME_WAIT 4-tuple on a new SYN. */
-										uint32_t old_seq = __iip_ntohl(conn->seq_be);
-										iip_ops_tcp_closed(conn, conn->local_mac, conn->local_ip4_be, conn->local_port_be,
-												conn->peer_mac, conn->peer_ip4_be, conn->peer_port_be,
-												conn->opaque, opaque);
-										{
-											uint8_t q;
-											for (q = 0; q < 5; q++) {
-												struct pb *qpb, *_qn;
-												__iip_q_for_each_safe(conn->head[q], qpb, _qn, 0) {
-													__iip_assert(qpb->pkt);
-													__iip_dequeue_obj(conn->head[q], qpb, 0);
-													__iip_free_pb(s, qpb, opaque);
-												}
-											}
-										}
-										__iip_dequeue_obj(s->tcp.conns_ht[(conn->peer_ip4_be + conn->local_port_be + conn->peer_port_be) % IIP_CONF_TCP_CONN_HT_SIZE], conn, 1);
-										__iip_dequeue_obj(s->tcp.conns, conn, 0);
-										__iip_memset(conn, 0, sizeof(struct iip_tcp_conn));
-										__iip_enqueue_obj(s->pool.conn, conn, 0);
-										if ((int32_t)(s->tcp.iss - old_seq) <= 0)
-											s->tcp.iss = old_seq + 65536U;
-										conn = NULL;
-									}
-									if (conn) { /* connect */
-										if (!PB_TCP_HDR_HAS_ACK(p->buf)) /* invalid, just ignore */
-											conn = NULL;
-									} else { /* accept */
-										if (iip_ops_tcp_accept(s, p->pkt, opaque)) {
-											if (PB_TCP_HDR_HAS_ACK(p->buf)) {
-												IIP_OPS_DEBUG_PRINTF("WARNING: got syn-ack for non-existing connection, maybe RSS sterring would be wrong\n");
-											} else { /* got a new connection request, so allocate conn obj */
-												conn = s->pool.conn[0];
-												__iip_assert(conn);
-												__iip_dequeue_obj(s->pool.conn, conn, 0);
-												__iip_tcp_conn_init(s, conn,
-														iip_ops_l2_hdr_dst_ptr(p->pkt, opaque), PB_IP4(p->buf)->dst_be, PB_TCP(p->buf)->dst_be,
-														iip_ops_l2_hdr_src_ptr(p->pkt, opaque), PB_IP4(p->buf)->src_be, PB_TCP(p->buf)->src_be,
-														__IIP_TCP_STATE_SYN_RECVD, opaque);
-											}
-										}
-									}
-									if (conn)
-										conn->seq_next_expected = __iip_ntohl(PB_TCP(p->buf)->seq_be);
-								}
-								if (conn) {
-									/* Reject ACKs for unsent data before accepting RX sequence
-									 * space. Late rejection leaves seq_next_expected ahead
-									 * of the payload delivered to the application. */
-									if (PB_TCP_HDR_HAS_ACK(p->buf) && !PB_TCP_HDR_HAS_SYN(p->buf)
-											&& !PB_TCP_HDR_HAS_FIN(p->buf) && !PB_TCP_HDR_HAS_RST(p->buf)) {
-										uint32_t beyond = __iip_ntohl(PB_TCP(p->buf)->ack_seq_be) - __iip_ntohl(conn->seq_be);
-										if (beyond && beyond <= 2147483648U) {
-											conn->do_ack_cnt++;
-											break;
-										}
-									}
-									pkt_used = 1; /* we release p by ourselves */
-									if (!conn->a_cnt)
-										conn->a_cnt = 1;
-									p->a_cnt = conn->a_cnt++;
-									if (PB_TCP_OPTLEN(p->buf)) { /* parse tcp option */
-										uint32_t l = 0;
-										while (l < PB_TCP_OPTLEN(p->buf)) {
-											switch (PB_TCP_OPT(p->buf)[l]) {
-											case 0: /* eol */
-												l = PB_TCP_OPTLEN(p->buf); /* stop loop */
-												break;
-											case 1: /* nop */
-												l++;
-												break;
-											default:
-												if (PB_TCP_OPTLEN(p->buf) - l <= 2) {
-													l = PB_TCP_OPTLEN(p->buf); /* stop loop */
-													break;
-												}
-												switch (PB_TCP_OPT(p->buf)[l]) {
-												case 2: /* mss */
-													if (PB_TCP_OPT(p->buf)[l + 1] == 4) {
-														if (PB_TCP_HDR_HAS_SYN(p->buf)) { /* accept only with syn */
-															conn->mss = (uint16_t) __iip_ntohs(*((uint16_t *) &PB_TCP_OPT(p->buf)[l + 2]));
-															if (IIP_CONF_TCP_OPT_MSS < conn->mss)
-																conn->mss = IIP_CONF_TCP_OPT_MSS;
-														}
-													}
-													break;
-												case 3: /* window scale */
-													if (PB_TCP_OPT(p->buf)[l + 1] == 3) {
-														if (PB_TCP_HDR_HAS_SYN(p->buf)) /* accept only with syn */
-															conn->ws = PB_TCP_OPT(p->buf)[l + 2];
-													}
-													break;
-												case 4: /* sack permitted */
-													if (PB_TCP_OPT(p->buf)[l + 1] == 2) {
-														if (PB_TCP_HDR_HAS_SYN(p->buf)) { /* accept only with syn */
-															if (IIP_CONF_TCP_OPT_SACK_OK)
-																conn->sack_ok = 1;
-														}
-													}
-													break;
-												case 5: /* sack */
-													if (PB_TCP_OPT(p->buf)[l + 1] < (2 + 8)
-															|| PB_TCP_OPT(p->buf)[l + 1] > PB_TCP_OPTLEN(p->buf) - l
-															|| (PB_TCP_OPT(p->buf)[l + 1] - 2) % 8) {
-														/* A malformed SACK cannot supply complete blocks. */
-														l = PB_TCP_OPTLEN(p->buf);
-														continue;
-													}
-													p->tcp.opt.sack_opt_off = l + 1; /* pointing to the length, to diffrenciate sack starting at opt[0] */
-													if (p->tcp.opt.sack_opt_off) { /* debug */
-														uint16_t c = 2;
-														while (c < PB_TCP_OPT(p->buf)[p->tcp.opt.sack_opt_off]) {
-															IIP_OPS_DEBUG_PRINTF("rx sack: %2u/%2u: sle %u sre %u (len %u ack %u)\n",
-																	c, PB_TCP_OPT(p->buf)[p->tcp.opt.sack_opt_off],
-																	__iip_ntohl(*((uint32_t *)(&PB_TCP_OPT(p->buf)[p->tcp.opt.sack_opt_off - 1 + c + 0]))),
-																	__iip_ntohl(*((uint32_t *)(&PB_TCP_OPT(p->buf)[p->tcp.opt.sack_opt_off - 1 + c + 4]))),
-																	__iip_ntohl(*((uint32_t *)(&PB_TCP_OPT(p->buf)[p->tcp.opt.sack_opt_off - 1 + c + 4]))) - __iip_ntohl(*((uint32_t *)(&PB_TCP_OPT(p->buf)[p->tcp.opt.sack_opt_off - 1 + c + 0]))),
-																	__iip_ntohl(PB_TCP(p->buf)->ack_seq_be));
-															c += 8;
-														}
-													}
-													break;
-												case 8: /* timestamp */
-													if (PB_TCP_OPT(p->buf)[l + 1] == 10) {
-														p->flags |= __IIP_PB_FLAGS_OPT_HAS_TS;
-														p->tcp.opt.ts[0] = __iip_ntohl(*(uint32_t *) &PB_TCP_OPT(p->buf)[l + 2]);
-														p->tcp.opt.ts[1] = __iip_ntohl(*(uint32_t *) &PB_TCP_OPT(p->buf)[l + 6]);
-													}
-													break;
-												default:
-													IIP_OPS_DEBUG_PRINTF("unknown tcp option %u\n", PB_TCP_OPT(p->buf)[l]);
-													break;
-												}
-												l += PB_TCP_OPT(p->buf)[l + 1];
-												break;
-											}
-										}
-									}
-									{ /* check seq num of the packet, and push it to in-order receive queue head[0], pending receive queue head[4], or discard the packet */
-#define SEQ_LE_RAW(__pb) (__iip_ntohl(PB_TCP((__pb)->buf)->seq_be) + (__pb)->tcp.inc_head) /* left edge */
-#define SEQ_RE_RAW(__pb) (__iip_ntohl(PB_TCP((__pb)->buf)->seq_be) + PB_TCP_HDR_HAS_SYN((__pb)->buf) + PB_TCP_HDR_HAS_FIN((__pb)->buf) + PB_TCP_PAYLOAD_LEN((__pb)->buf) - (__pb)->tcp.dec_tail) /* right edge */
-#define SEQ_LE(__pb) (SEQ_LE_RAW(__pb) - conn->seq_next_expected) /* left edge, relative */
-#define SEQ_RE(__pb) (SEQ_RE_RAW(__pb) - conn->seq_next_expected) /* right edge, relative */
-										struct pb *_p = p;
-										while (1) {
-											__iip_assert(_p);
-											__iip_assert(_p->buf);
-											__iip_assert(!_p->prev[0]);
-											__iip_assert(!_p->next[0]);
-											if (conn->seq_next_expected != SEQ_LE_RAW(_p)) { /* increment head if the packet is partially acked */
-												if (conn->seq_next_expected - SEQ_LE_RAW(_p) < 2147483648U
-														&& SEQ_RE_RAW(_p) - conn->seq_next_expected < 2147483648U
-														&& SEQ_RE_RAW(_p) != conn->seq_next_expected) {
-													_p->tcp.inc_head += conn->seq_next_expected - SEQ_LE_RAW(_p);
-													__iip_assert(conn->seq_next_expected == SEQ_LE_RAW(_p));
-												}
-											}
-											if (conn->seq_next_expected != SEQ_LE_RAW(_p)) { /* sequence number is different from expected one, but keep in head[4] */
-												conn->do_ack_cnt++;
-												if (((__iip_tcp_rx_buf_free(conn) * (conn->mss < 536 ? 536 : conn->mss) < SEQ_LE(_p)) /* exceeding advertised window size, so, discard _p */ )
-														|| (conn->seq_next_expected - SEQ_LE_RAW(_p) < 2147483648U) /* already accepted data */) {
-													IIP_OPS_DEBUG_PRINTF("tcp-in D src-ip %u.%u.%u.%u dst-ip %u.%u.%u.%u src-port %u dst-port %u syn %u ack %u fin %u rst %u seq %u ack %u len %u (window %u diff %u)\n",
-															(PB_IP4(_p->buf)->src_be >>  0) & 0x0ff,
-															(PB_IP4(_p->buf)->src_be >>  8) & 0x0ff,
-															(PB_IP4(_p->buf)->src_be >> 16) & 0x0ff,
-															(PB_IP4(_p->buf)->src_be >> 24) & 0x0ff,
-															(PB_IP4(_p->buf)->dst_be >>  0) & 0x0ff,
-															(PB_IP4(_p->buf)->dst_be >>  8) & 0x0ff,
-															(PB_IP4(_p->buf)->dst_be >> 16) & 0x0ff,
-															(PB_IP4(_p->buf)->dst_be >> 24) & 0x0ff,
-															__iip_ntohs(PB_TCP(_p->buf)->src_be),
-															__iip_ntohs(PB_TCP(_p->buf)->dst_be),
-															PB_TCP_HDR_HAS_SYN(_p->buf), PB_TCP_HDR_HAS_ACK(_p->buf), PB_TCP_HDR_HAS_FIN(_p->buf), PB_TCP_HDR_HAS_RST(_p->buf),
-															__iip_ntohl(PB_TCP(_p->buf)->seq_be), __iip_ntohl(PB_TCP(_p->buf)->ack_seq_be),
-															PB_TCP_PAYLOAD_LEN(_p->buf),
-															__iip_tcp_rx_buf_free(conn) * IIP_CONF_TCP_OPT_MSS,
-															__iip_ntohl(PB_TCP(_p->buf)->seq_be) - conn->seq_next_expected);
-													__iip_free_pb(s, _p, opaque);
-													if (conn->head[4][0]) {
-														/*
-														 * we continue the loop to cope with the following case
-														 *
-														 * head[4] has ( ) ( ) ( ) 4 5 6 7 8
-														 * seq_next_expected is 1 and currently missing 1 2 3
-														 *
-														 * afterward, we received 1 2 3 4 5 in order
-														 *
-														 * in this case, seq_next_expected will be updated to 6
-														 * and, 4 and 5 in head[4] has to be removed
-														 *
-														 * to do this remove in head[4], we continue the loop
-														 */
-														__iip_assert(conn->head[4][1]);
-														_p = conn->head[4][0];
-														__iip_assert(_p->buf);
-														__iip_dequeue_obj(conn->head[4], _p, 0);
-														continue;
-													}
-												}
-#ifdef IIP_CONF_TCP_OOO_PB_RESERVE
-												else if (conn->sack_ok && p == _p && s->pool.p_cnt <= (IIP_CONF_TCP_OOO_PB_RESERVE)) { /* stackbench: _p arrived now and would take a reserved PB */
-													__iip_free_pb(s, _p, opaque);
-													_p = NULL; /* for easier assertion */
-													s->pool.ooo_reserve_drops++;
-												}
-#endif
-												else if (conn->sack_ok) { /* range of seq is fine, does not exceed advertised window size */
-													if (p == _p) {
-														IIP_OPS_DEBUG_PRINTF("tcp-in O src-ip %u.%u.%u.%u dst-ip %u.%u.%u.%u src-port %u dst-port %u syn %u ack %u fin %u rst %u seq %u ack %u len %u\n",
-																(PB_IP4(_p->buf)->src_be >>  0) & 0x0ff,
-																(PB_IP4(_p->buf)->src_be >>  8) & 0x0ff,
-																(PB_IP4(_p->buf)->src_be >> 16) & 0x0ff,
-																(PB_IP4(_p->buf)->src_be >> 24) & 0x0ff,
-																(PB_IP4(_p->buf)->dst_be >>  0) & 0x0ff,
-																(PB_IP4(_p->buf)->dst_be >>  8) & 0x0ff,
-																(PB_IP4(_p->buf)->dst_be >> 16) & 0x0ff,
-																(PB_IP4(_p->buf)->dst_be >> 24) & 0x0ff,
-																__iip_ntohs(PB_TCP(_p->buf)->src_be),
-																__iip_ntohs(PB_TCP(_p->buf)->dst_be),
-																PB_TCP_HDR_HAS_SYN(_p->buf), PB_TCP_HDR_HAS_ACK(_p->buf), PB_TCP_HDR_HAS_FIN(_p->buf), PB_TCP_HDR_HAS_RST(_p->buf),
-																__iip_ntohl(PB_TCP(_p->buf)->seq_be), __iip_ntohl(PB_TCP(_p->buf)->ack_seq_be),
-																PB_TCP_PAYLOAD_LEN(_p->buf));
-													}
-													/* push packet to out-of-order queue, sorted by sequence number */
-													if (!conn->head[4][0]) { /* head[4] is empty, just add _p to it */
-														__iip_assert(!conn->head[4][1]);
-														__iip_enqueue_obj(conn->head[4], _p, 0);
-													} else { /* insert _p in a sorted manner, and keep newer data if overlap exists */
-														uint8_t p_discard = 0, p_replaced = 0;
-														{ /* insert _p to head[4] and check overlap with the previous packet */
-															struct pb *__p = conn->head[4][1];
-															__iip_assert(_p);
-															__iip_assert(__p);
-															__iip_assert(_p->buf);
-															__iip_assert(__p->buf);
-															__iip_assert(conn);
-															while (__p && SEQ_LE(_p) <= SEQ_LE(__p))
-																__p = __p->prev[0];
-															if (__p) { /* add _p next to __p */
-																__iip_assert(_p->a_cnt);
-																__iip_assert(__p->a_cnt);
-																if (SEQ_RE(__p) <= SEQ_LE(_p)) {
-																	/*
-																	 * no overlap
-																	 * |--- __p ---|
-																	 *               |--- _p ----|
-																	 * or
-																	 * |--- __p ---|
-																	 *             |--- _p ----|
-																	 * do nothing
-																	 */
-																	IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: no overlap: __p %u %u _p %u %u\n",
-																			__LINE__,
-																			SEQ_LE_RAW(__p),
-																			SEQ_RE_RAW(__p),
-																			SEQ_LE_RAW(_p),
-																			SEQ_RE_RAW(_p));
-																} else if ((SEQ_LE(_p) == SEQ_LE(__p)) && (SEQ_RE(_p) == SEQ_RE(__p))) {
-																	/*
-																	 * _p has the exact same range as __p
-																	 */
-																	if (_p->a_cnt - __p->a_cnt < 2147483648U) {
-																		/*
-																		 * _p is newer than __p
-																		 * replace __p with _p
-																		 */
-																		IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: replace __p with _p: __p %u %u _p %u %u\n",
-																				__LINE__,
-																				SEQ_LE_RAW(__p),
-																				SEQ_RE_RAW(__p),
-																				SEQ_LE_RAW(_p),
-																				SEQ_RE_RAW(_p));
-																		_p->prev[0] = __p->prev[0];
-																		_p->next[0] = __p->next[0];
-																		if (conn->head[4][0] == __p)
-																			conn->head[4][0] = _p;
-																		if (conn->head[4][1] == __p)
-																			conn->head[4][1] = _p;
-																		if (_p->prev[0])
-																			_p->prev[0]->next[0] = _p;
-																		if (_p->next[0])
-																			_p->next[0]->prev[0] = _p;
-																		__iip_free_pb(s, __p, opaque);
-																		__p = NULL; /* for easier assertion */
-																		p_replaced = 1;
-																	} else {
-																		/*
-																		 * __p is newer than _p
-																		 * discard _p
-																		 */
-																		IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: discard _p: __p %u %u _p %u %u\n",
-																				__LINE__,
-																				SEQ_LE_RAW(__p),
-																				SEQ_RE_RAW(__p),
-																				SEQ_LE_RAW(_p),
-																				SEQ_RE_RAW(_p));
-																		__iip_free_pb(s, _p, opaque);
-																		_p = NULL; /* for easier assertion */
-																		p_discard = 1;
-																	}
-																} else {
-																	/*
-																	 * _p and __p have overlapping part
-																	 *
-																	 * pattern A
-																	 * |--- __p ---|
-																	 * |-------- _p -------|
-																	 * or
-																	 * |------- __p -------|
-																	 * |---- _p ---|
-																	 * or
-																	 * pattern B
-																	 * |--- __p ---|
-																	 *         |--- _p ----|
-																	 * or
-																	 * |--- __p -----------|
-																	 *         |--- _p ----|
-																	 * or
-																	 * pattern C
-																	 * |---------- __p --------------|
-																	 *         |--- _p ----|
-																	 */
-																	if (SEQ_LE(_p) == SEQ_LE(__p)) {
-																		/* pattern A
-																		 * |--- __p ---|
-																		 * |-------- _p -------|
-																		 * or
-																		 * |------- __p -------|
-																		 * |---- _p ---|
-																		 */
-																		if (SEQ_RE(_p) <= SEQ_RE(__p)) {
-																			/*
-																			 * |------- __p -------|
-																			 * |---- _p ---|
-																			 */
-																			if (_p->a_cnt - __p->a_cnt < 2147483648U) {
-																				/*
-																				 * _p is newer than __p
-																				 *             |- __p --|
-																				 * |---- _p ---|
-																				 * shrink __p head
-																				 */
-																				IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: increment __p head BEFORE: _p %u %u __p %u %u\n",
-																						__LINE__,
-																						SEQ_LE_RAW(_p),
-																						SEQ_RE_RAW(_p),
-																						SEQ_LE_RAW(__p),
-																						SEQ_RE_RAW(__p));
+	return IIP_ERR_OK;
+}
 
-																				__p->tcp.inc_head += PB_TCP_HDR_HAS_SYN(_p->buf) + PB_TCP_HDR_HAS_FIN(_p->buf) + PB_TCP_PAYLOAD_LEN(_p->buf) - _p->tcp.dec_tail;
-																				IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: increment __p head AFTER : _p %u %u __p %u %u\n",
-																						__LINE__,
-																						SEQ_LE_RAW(_p),
-																						SEQ_RE_RAW(_p),
-																						SEQ_LE_RAW(__p),
-																						SEQ_RE_RAW(__p));
-																				__iip_assert(SEQ_RE(_p) == SEQ_LE(__p));
-																			} else {
-																				/*
-																				 * __p is newer than _p
-																				 * discard _p
-																				 */
-																				IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: discard _p: __p %u %u _p %u %u\n",
-																						__LINE__,
-																						SEQ_LE_RAW(__p),
-																						SEQ_RE_RAW(__p),
-																						SEQ_LE_RAW(_p),
-																						SEQ_RE_RAW(_p));
-																				__iip_free_pb(s, _p, opaque);
-																				_p = NULL; /* for easier assertion */
-																				p_discard = 1;
-																			}
-																		}
-																	} else if (SEQ_RE(__p) <= SEQ_RE(_p)) {
-																		/*
-																		 * pattern B
-																		 * |--- __p ---|
-																		 *         |--- _p ----|
-																		 * or
-																		 * |--- __p -----------|
-																		 *         |--- _p ----|
-																		 */
-																		if (_p->a_cnt - __p->a_cnt < 2147483648U) {
-																			/*
-																			 * _p is newer than __p
-																			 * |- __p -|
-																			 *         |--- _p ----|
-																			 * shrink __p tail
-																			 */
-																			IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: decrement __p tail BEFORE: __p %u %u _p %u %u\n",
-																					__LINE__,
-																					SEQ_LE_RAW(__p),
-																					SEQ_RE_RAW(__p),
-																					SEQ_LE_RAW(_p),
-																					SEQ_RE_RAW(_p));
-
-																			__p->tcp.dec_tail += (SEQ_RE_RAW(__p)) - SEQ_LE_RAW(_p);
-																			IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: decrement __p tail AFTER : __p %u %u _p %u %u\n",
-																					__LINE__,
-																					SEQ_LE_RAW(__p),
-																					SEQ_RE_RAW(__p),
-																					SEQ_LE_RAW(_p),
-																					SEQ_RE_RAW(_p));
-																			__iip_assert(SEQ_RE(__p) == SEQ_LE(_p));
-																		} else {
-																			/*
-																			 * __p is newer than _p
-																			 */
-																			if (SEQ_RE(_p) == SEQ_RE(__p)) {
-																				/*
-																				 *                same edge
-																				 * |--- __p -----------|
-																				 *         |--- _p ----|
-																				 * to
-																				 * |--- __p -----------|
-																				 * discard _p
-																				 */
-																				IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: discard _p: __p %u %u _p %u %u\n",
-																						__LINE__,
-																						SEQ_LE_RAW(__p),
-																						SEQ_RE_RAW(__p),
-																						SEQ_LE_RAW(_p),
-																						SEQ_RE_RAW(_p));
-																				__iip_free_pb(s, _p, opaque);
-																				_p = NULL; /* for easier assertion */
-																				p_discard = 1;
-																			} else {
-																				/*
-																				 * |--- __p ---|
-																				 *         |--- _p ----|
-																				 * to
-																				 * |--- __p ---|
-																				 *             |- _p --|
-																				 * shrink _p head
-																				 */
-																				IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: increment _p head BEFORE: __p %u %u _p %u %u\n",
-																						__LINE__,
-																						SEQ_LE_RAW(__p),
-																						SEQ_RE_RAW(__p),
-																						SEQ_LE_RAW(_p),
-																						SEQ_RE_RAW(_p));
-																				_p->tcp.inc_head += (SEQ_RE_RAW(__p)) - SEQ_LE_RAW(_p);
-																				IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: increment _p head AFTER : __p %u %u _p %u %u\n",
-																						__LINE__,
-																						SEQ_LE_RAW(__p),
-																						SEQ_RE_RAW(__p),
-																						SEQ_LE_RAW(_p),
-																						SEQ_RE_RAW(_p));
-																			__iip_assert(SEQ_RE(__p) == SEQ_LE(_p));
-																			}
-																		}
-																	} else {
-																		/*
-																		 * pattern C
-																		 * |---------- __p --------------|
-																		 *         |--- _p ----|
-																		 */
-																		if (_p->a_cnt - __p->a_cnt < 2147483648U) {
-																			/*
-																			 * _p is newer than __p
-																			 * |--__p1--|           |-__p2--|
-																			 *          |--- _p ----|
-																			 * divide __p into two
-																			 * and put _p in between the two
-																			 */
-																			struct pb *__p2 = __iip_clone_pb(s, __p, opaque);
-																			__iip_assert(__p2);
-																			__p2->tcp.inc_head += (SEQ_RE_RAW(_p)) - SEQ_LE_RAW(__p);
-																			__p->tcp.dec_tail += (SEQ_RE_RAW(__p)) - SEQ_LE_RAW(_p);
-																			__p2->prev[0] = __p;
-																			__p2->next[0] = __p->next[0];
-																			__p->next[0] = __p2;
-																			if (__p2->next[0])
-																				__p2->next[0]->prev[0] = __p2;
-																			else
-																				conn->head[4][1] = __p2;
-																			IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: split __p and put _p in between: __p1 %u %u _p %u %u __p2 %u %u\n",
-																					__LINE__,
-																					SEQ_LE_RAW(__p),
-																					SEQ_RE_RAW(__p),
-																					SEQ_LE_RAW(_p),
-																					SEQ_RE_RAW(_p),
-																					SEQ_LE_RAW(__p2),
-																					SEQ_RE_RAW(__p2));
-																			__iip_assert(SEQ_RE(__p) == SEQ_LE(_p));
-																			__iip_assert(SEQ_RE(_p) == SEQ_LE(__p2));
-																		} else {
-																			/*
-																			 * __p is newer than _p
-																			 *
-																			 * discard _p
-																			 */
-																			IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: discard _p: __p %u %u _p %u %u\n",
-																					__LINE__,
-																					SEQ_LE_RAW(__p),
-																					SEQ_RE_RAW(__p),
-																					SEQ_LE_RAW(_p),
-																					SEQ_RE_RAW(_p));
-																			__iip_free_pb(s, _p, opaque);
-																			_p = NULL; /* for easier assertion */
-																			p_discard = 1;
-																		}
-																	}
-																}
-																if (!p_discard && !p_replaced) { /* do insert to head[4] */
-																	_p->prev[0] = __p;
-																	_p->next[0] = __p->next[0];
-																	__p->next[0] = _p;
-																	if (_p->next[0])
-																		_p->next[0]->prev[0] = _p;
-																	else
-																		conn->head[4][1] = _p;
-																}
-															} else { /* this is the head of head[4] */
-																_p->next[0] = conn->head[4][0];
-																__iip_assert(!conn->head[4][0]->prev[0]);
-																conn->head[4][0]->prev[0] = _p;
-																conn->head[4][0] = _p;
-															}
-														}
-														/* now _p is in head[4] or discarded */
-														if (!p_discard && !p_replaced && _p->next[0]) { /* overlap check with the next packets */
-															struct pb *__next = _p->next[0];
-															while (__next) {
-																/*
-																 * this should never happen
-																 * |--- __next ---...
-																 *    |--- _p ----...
-																 */
-																__iip_assert(SEQ_LE(_p) <= SEQ_LE(__next));
-																if (SEQ_RE(_p) <= SEQ_LE(__next)) {
-																	/*
-																	 * no overlap
-																	 *               |--- __next ---|
-																	 * |--- _p ------|
-																	 * or
-																	 *               |--- __next ---|
-																	 * |--- _p ----|
-																	 * nothing to do for this case
-																	 */
-																	/*IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: no overlap: _p %u %u __next %u %u\n",
-																			__LINE__,
-																			SEQ_LE_RAW(_p),
-																			SEQ_RE_RAW(_p),
-																			SEQ_LE_RAW(__next),
-																			SEQ_RE_RAW(__next));*/
-																	break;
-																} else if (SEQ_LE(_p) == SEQ_LE(__next))  {
-																	/*
-																	 * |--- __next ---...
-																	 * |--- _p ----...
-																	 */
-																	if (_p->a_cnt - __next->a_cnt < 2147483648U) {
-																		/*
-																		 * _p is newer than __next
-																		 */
-																		if (SEQ_RE(_p) == SEQ_RE(__next)) {
-																			/*
-																			 * |- __next -|
-																			 * |--- _p ---|
-																			 * replace __next with _p
-																			 */
-																			IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: replace __next with _p: __next %u %u _p %u %u\n",
-																					__LINE__,
-																					SEQ_LE_RAW(__next),
-																					SEQ_RE_RAW(__next),
-																					SEQ_LE_RAW(_p),
-																					SEQ_RE_RAW(_p));
-																			__iip_dequeue_obj(conn->head[4], _p, 0); /* dequeue _p first */
-																			_p->prev[0] = __next->prev[0];
-																			_p->next[0] = __next->next[0];
-																			if (conn->head[4][0] == __next)
-																				conn->head[4][0] = _p;
-																			if (conn->head[4][1] == __next)
-																				conn->head[4][1] = _p;
-																			if (_p->prev[0])
-																				_p->prev[0]->next[0] = _p;
-																			if (_p->next[0])
-																				_p->next[0]->prev[0] = _p;
-																			__iip_free_pb(s, __next, opaque);
-																			__next = NULL; /* for easier assertion */
-																			__iip_assert(conn->head[4][0] && conn->head[4][1]);
-																			__iip_assert(conn->head[4][0]->buf);
-																			break;
-																		} else if (SEQ_RE(_p) < SEQ_RE(__next)) {
-																			/*
-																			 * |------ __next ------|
-																			 * |--- _p ---|
-																			 * to
-																			 *            |-__next--|
-																			 * |--- _p ---|
-																			 * shrink __next head
-																			 */
-																			IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: increment __next head BEFORE: _p %u %u __next %u %u\n",
-																					__LINE__,
-																					SEQ_LE_RAW(_p),
-																					SEQ_RE_RAW(_p),
-																					SEQ_LE_RAW(__next),
-																					SEQ_RE_RAW(__next));
-																			__next->tcp.inc_head += (SEQ_RE_RAW(_p)) - SEQ_LE_RAW(__next);
-																			IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: increment __next head AFTER : _p %u %u __next %u %u\n",
-																					__LINE__,
-																					SEQ_LE_RAW(_p),
-																					SEQ_RE_RAW(_p),
-																					SEQ_LE_RAW(__next),
-																					SEQ_RE_RAW(__next));
-																			__iip_assert(SEQ_RE(_p) == SEQ_LE(__next));
-																			break;
-																		} else {
-																			/*
-																			 * |-- __next ----|
-																			 * |-------- _p -------|
-																			 * discard __next,
-																			 * and continue to check __next->next
-																			 */
-																			IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: discard __next: _p %u %u __next %u %u\n",
-																					__LINE__,
-																					SEQ_LE_RAW(_p),
-																					SEQ_RE_RAW(_p),
-																					SEQ_LE_RAW(__next),
-																					SEQ_RE_RAW(__next));
-																			{
-																				struct pb *__next_tmp = __next;
-																				__next = __next->next[0];
-																				__iip_dequeue_obj(conn->head[4], __next_tmp, 0);
-																				__iip_free_pb(s, __next_tmp, opaque);
-																				__next_tmp = NULL; /* for easier assertion */
-																			}
-																		}
-																	} else {
-																		/*
-																		 * __next is newer than __p
-																		 */
-																		if (SEQ_RE(_p) <= SEQ_RE(__next)) {
-																			/*
-																			 * |- __next -|
-																			 * |--- _p ---|
-																			 * or
-																			 * |------ __next ------|
-																			 * |--- _p ---|
-																			 * discard _p
-																			 */
-																			IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: discard _p: _p %u %u __next %u %u\n",
-																					__LINE__,
-																					SEQ_LE_RAW(_p),
-																					SEQ_RE_RAW(_p),
-																					SEQ_LE_RAW(__next),
-																					SEQ_RE_RAW(__next));
-																			__iip_dequeue_obj(conn->head[4], _p, 0);
-																			__iip_free_pb(s, _p, opaque);
-																			p_discard = 1;
-																			_p = NULL; /* for easier assertion */
-																			break;
-																		} else {
-																			/*
-																			 * |-- __next ----|
-																			 * |-------- _p --------|
-																			 * to
-																			 * |-- __next ----|
-																			 *                |-_p -|
-																			 * shrink _p head,
-																			 * swap position of __next and _p
-																			 * and continue to check __next->next
-																			 */
-																			IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: increment _p head BEFORE: __next %u %u _p %u %u\n",
-																					__LINE__,
-																					SEQ_LE_RAW(__next),
-																					SEQ_RE_RAW(__next),
-																					SEQ_LE_RAW(_p),
-																					SEQ_RE_RAW(_p));
-																			_p->tcp.inc_head += PB_TCP_HDR_HAS_SYN(__next->buf) + PB_TCP_HDR_HAS_FIN(__next->buf) + PB_TCP_PAYLOAD_LEN(__next->buf) - __next->tcp.dec_tail;
-																			IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: incrment _p head AFTER : __next %u %u _p %u %u\n",
-																					__LINE__,
-																					SEQ_LE_RAW(__next),
-																					SEQ_RE_RAW(__next),
-																					SEQ_LE_RAW(_p),
-																					SEQ_RE_RAW(_p));
-																			__iip_assert(SEQ_RE(__next) == SEQ_LE(_p));
-																			/* swap _p and __next */
-																			__iip_dequeue_obj(conn->head[4], _p, 0); /* dequeue _p first */
-																			/* add _p next to __next */
-																			_p->prev[0] = __next;
-																			_p->next[0] = __next->next[0];
-																			__next->next[0] = _p;
-																			if (_p->next[0])
-																				_p->next[0]->prev[0] = _p;
-																			/* swap complete */
-																			__next = _p->next[0]; /* continue the loop */
-																		}
-																	}
-																} else {
-																	/*
-																	 *           |--- __next ---|
-																	 * |----- _p ----|
-																	 * or
-																	 *           |--- __next ---|--- __next->next --|
-																	 * |----------- _p ---------|
-																	 * or
-																	 *           |--- __next ---|--- __next->next --|
-																	 * |----------- _p ----------------|
-																	 */
-																	if (_p->a_cnt - __next->a_cnt < 2147483648U) {
-																		/*
-																		 * _p is newer than __next
-																		 */
-																		if (SEQ_RE(__next) <= SEQ_RE(_p)) {
-																			/*
-																			 *           |--- __next ---|--- __next->next --|
-																			 * |----------- _p ---------|
-																			 * or
-																			 *           |--- __next ---|--- __next->next --|
-																			 * |----------- _p ----------------|
-																			 * discard __next
-																			 * and continue the loop to check __next->next
-																			 */
-																			IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: discard __next: _p %u %u __next %u %u\n",
-																					__LINE__,
-																					SEQ_LE_RAW(_p),
-																					SEQ_RE_RAW(_p),
-																					SEQ_LE_RAW(__next),
-																					SEQ_RE_RAW(__next));
-																			{
-																				struct pb *__next_tmp = __next;
-																				__next = __next->next[0];
-																				__iip_dequeue_obj(conn->head[4], __next_tmp, 0);
-																				__iip_free_pb(s, __next_tmp, opaque);
-																				__next_tmp = NULL; /* for easier assertion */
-																			}
-																		} else {
-																			/*
-																			 *           |--- __next ---|
-																			 * |----- _p ----|
-																			 * to
-																			 *               |- __next -|
-																			 * |----- _p ----|
-																			 * shrink __next head
-																			 */
-																			IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: increment __next head BEFORE: _p %u %u __next %u %u\n",
-																					__LINE__,
-																					SEQ_LE_RAW(_p),
-																					SEQ_RE_RAW(_p),
-																					SEQ_LE_RAW(__next),
-																					SEQ_RE_RAW(__next));
-																			__next->tcp.inc_head += (SEQ_RE_RAW(_p)) - SEQ_LE_RAW(__next);
-																			IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: increment __next head AFTER : _p %u %u __next %u %u\n",
-																					__LINE__,
-																					SEQ_LE_RAW(_p),
-																					SEQ_RE_RAW(_p),
-																					SEQ_LE_RAW(__next),
-																					SEQ_RE_RAW(__next));
-																			__iip_assert(SEQ_RE(_p) == SEQ_LE(__next));
-																			break;
-																		}
-																	} else {
-																		/*
-																		 * __next is newer than _p
-																		 */
-																		if (SEQ_RE(__next) < SEQ_RE(_p)) {
-																			/*
-																			 *           |--- __next ---|--- __next->next --|
-																			 * |----------- _p ----------------|
-																			 * to
-																			 *           |--- __next ---|--- __next->next --|
-																			 * |-- _p1 --|              |-_p2--|
-																			 * divide _p into _p1 and _p2 and
-																			 * continue check for _p2 as _p
-																			 */
-																			struct pb *_p2 = __iip_clone_pb(s, _p, opaque);
-																			__iip_assert(_p2);
-																			_p2->tcp.inc_head += (SEQ_RE_RAW(__next)) - SEQ_LE_RAW(_p);
-																			_p->tcp.dec_tail += (SEQ_RE_RAW(_p)) - SEQ_LE_RAW(__next);
-																			IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: split _p and put __next in between: _p1 %u %u __next %u %u _p2 %u %u\n",
-																					__LINE__,
-																					SEQ_LE_RAW(_p),
-																					SEQ_RE_RAW(_p),
-																					SEQ_LE_RAW(__next),
-																					SEQ_RE_RAW(__next),
-																					SEQ_LE_RAW(_p2),
-																					SEQ_RE_RAW(_p2));
-																			__iip_assert(SEQ_RE(_p) == SEQ_LE(__next));
-																			__iip_assert(SEQ_RE(__next) == SEQ_LE(_p2));
-																			_p = _p2;
-																		} else {
-																			/*
-																			 *           |--- __next ---|--- __next->next --|
-																			 * |----------- _p ---------|
-																			 * or
-																			 *           |--- __next ---|
-																			 * |----- _p ----|
-																			 * to
-																			 *           |--- __next ---|
-																			 * |-- _p ---|
-																			 * shrink _p tail
-																			 */
-																			IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: decrement _p tail BEFORE: _p %u %u __next %u %u\n",
-																					__LINE__,
-																					SEQ_LE_RAW(_p),
-																					SEQ_RE_RAW(_p),
-																					SEQ_LE_RAW(__next),
-																					SEQ_RE_RAW(__next));
-																			_p->tcp.dec_tail += (SEQ_RE_RAW(_p)) - SEQ_LE_RAW(__next);
-																			IIP_OPS_DEBUG_PRINTF("%4u pending tcp rx queue insert: decrement _p tail AFTER : _p %u %u __next %u %u\n",
-																					__LINE__,
-																					SEQ_LE_RAW(_p),
-																					SEQ_RE_RAW(_p),
-																					SEQ_LE_RAW(__next),
-																					SEQ_RE_RAW(__next));
-																			__iip_assert(SEQ_RE(_p) == SEQ_LE(__next));
-																			break;
-																		}
-																	}
-																}
-															}
-														}
-													}
-													/* IIP_OPS_DEBUG_PRINTF("out-of-order: %u %u\n", __iip_ntohl(PB_TCP(_p->buf)->seq_be), conn->seq_next_expected); */
-												} else {
-													__iip_assert(p == _p);
-													__iip_free_pb(s, _p, opaque);
-													_p = NULL; /* for easier assertion */
-												}
-												/*
-												 * _p is not pushed to head[0], therefore,
-												 * there will be no need to move packets in head[4] to head[0],
-												 * so stop this loop
-												 */
-												break;
-											} else { /* seq is expected one */
-												if (/* PAWS */ ((p->flags & __IIP_PB_FLAGS_OPT_HAS_TS) && !PB_TCP_HDR_HAS_SYN(p->buf) && !PB_TCP_HDR_HAS_RST(p->buf)) && (2147483648U <= (p->tcp.opt.ts[0] < conn->ts ? conn->ts - p->tcp.opt.ts[0] : p->tcp.opt.ts[0] - conn->ts))) {
-													IIP_OPS_DEBUG_PRINTF("tcp-in P src-ip %u.%u.%u.%u dst-ip %u.%u.%u.%u src-port %u dst-port %u syn %u ack %u fin %u rst %u seq %u ack %u len %u\n",
-													  (PB_IP4(_p->buf)->src_be >>  0) & 0x0ff,
-													  (PB_IP4(_p->buf)->src_be >>  8) & 0x0ff,
-													  (PB_IP4(_p->buf)->src_be >> 16) & 0x0ff,
-													  (PB_IP4(_p->buf)->src_be >> 24) & 0x0ff,
-													  (PB_IP4(_p->buf)->dst_be >>  0) & 0x0ff,
-													  (PB_IP4(_p->buf)->dst_be >>  8) & 0x0ff,
-													  (PB_IP4(_p->buf)->dst_be >> 16) & 0x0ff,
-													  (PB_IP4(_p->buf)->dst_be >> 24) & 0x0ff,
-													  __iip_ntohs(PB_TCP(_p->buf)->src_be),
-													  __iip_ntohs(PB_TCP(_p->buf)->dst_be),
-													  PB_TCP_HDR_HAS_SYN(_p->buf), PB_TCP_HDR_HAS_ACK(_p->buf), PB_TCP_HDR_HAS_FIN(_p->buf), PB_TCP_HDR_HAS_RST(_p->buf),
-													  __iip_ntohl(PB_TCP(_p->buf)->seq_be), __iip_ntohl(PB_TCP(_p->buf)->ack_seq_be),
-													  PB_TCP_PAYLOAD_LEN(_p->buf));
-													__iip_free_pb(s, _p, opaque);
-													_p = NULL; /* for easier assertion */
-												} else { /* seq is fine, push _p to sorted receive queue head[0] */
-													if (p != _p) {
-														IIP_OPS_DEBUG_PRINTF("tcp-in R src-ip %u.%u.%u.%u dst-ip %u.%u.%u.%u src-port %u dst-port %u syn %u ack %u fin %u rst %u seq %u ack %u len %u\n",
-																(PB_IP4(_p->buf)->src_be >>  0) & 0x0ff,
-																(PB_IP4(_p->buf)->src_be >>  8) & 0x0ff,
-																(PB_IP4(_p->buf)->src_be >> 16) & 0x0ff,
-																(PB_IP4(_p->buf)->src_be >> 24) & 0x0ff,
-																(PB_IP4(_p->buf)->dst_be >>  0) & 0x0ff,
-																(PB_IP4(_p->buf)->dst_be >>  8) & 0x0ff,
-																(PB_IP4(_p->buf)->dst_be >> 16) & 0x0ff,
-																(PB_IP4(_p->buf)->dst_be >> 24) & 0x0ff,
-																__iip_ntohs(PB_TCP(_p->buf)->src_be),
-																__iip_ntohs(PB_TCP(_p->buf)->dst_be),
-																PB_TCP_HDR_HAS_SYN(_p->buf), PB_TCP_HDR_HAS_ACK(_p->buf), PB_TCP_HDR_HAS_FIN(_p->buf), PB_TCP_HDR_HAS_RST(_p->buf),
-																__iip_ntohl(PB_TCP(_p->buf)->seq_be), __iip_ntohl(PB_TCP(_p->buf)->ack_seq_be),
-																PB_TCP_PAYLOAD_LEN(_p->buf));
-													}
-													__iip_enqueue_obj(conn->head[0], _p, 0);
-													s->monitor.tcp.rx_pkt++;
-													conn->seq_next_expected += PB_TCP_HDR_HAS_SYN(_p->buf) + PB_TCP_HDR_HAS_FIN(_p->buf) + PB_TCP_PAYLOAD_LEN(_p->buf) - _p->tcp.dec_tail - _p->tcp.inc_head;
-													__iip_assert(conn->seq_next_expected == __iip_ntohl(PB_TCP(_p->buf)->seq_be) + PB_TCP_HDR_HAS_SYN(_p->buf) + PB_TCP_HDR_HAS_FIN(_p->buf) + PB_TCP_PAYLOAD_LEN(_p->buf) - _p->tcp.dec_tail);
-													if (conn->head[4][0]) {
-														__iip_assert(conn->head[4][1]);
-														if (p == _p) {
-															IIP_OPS_DEBUG_PRINTF("tcp-in F src-ip %u.%u.%u.%u dst-ip %u.%u.%u.%u src-port %u dst-port %u syn %u ack %u fin %u rst %u seq %u ack %u len %u\n",
-																	(PB_IP4(_p->buf)->src_be >>  0) & 0x0ff,
-																	(PB_IP4(_p->buf)->src_be >>  8) & 0x0ff,
-																	(PB_IP4(_p->buf)->src_be >> 16) & 0x0ff,
-																	(PB_IP4(_p->buf)->src_be >> 24) & 0x0ff,
-																	(PB_IP4(_p->buf)->dst_be >>  0) & 0x0ff,
-																	(PB_IP4(_p->buf)->dst_be >>  8) & 0x0ff,
-																	(PB_IP4(_p->buf)->dst_be >> 16) & 0x0ff,
-																	(PB_IP4(_p->buf)->dst_be >> 24) & 0x0ff,
-																	__iip_ntohs(PB_TCP(_p->buf)->src_be),
-																	__iip_ntohs(PB_TCP(_p->buf)->dst_be),
-																	PB_TCP_HDR_HAS_SYN(_p->buf), PB_TCP_HDR_HAS_ACK(_p->buf), PB_TCP_HDR_HAS_FIN(_p->buf), PB_TCP_HDR_HAS_RST(_p->buf),
-																	__iip_ntohl(PB_TCP(_p->buf)->seq_be), __iip_ntohl(PB_TCP(_p->buf)->ack_seq_be),
-																	PB_TCP_PAYLOAD_LEN(_p->buf));
-														}
-														/*
-														 * here, _p is pushed to head[0], and
-														 * there would be the possibility that
-														 * the missing segment was filled by _p and
-														 * head[4][0] may also can be pushed to head[0],
-														 * so, we continue the check in the same loop
-														 */
-														_p = conn->head[4][0];
-														__iip_assert(_p->buf);
-														/*IIP_OPS_DEBUG_PRINTF("recheck expected %u", conn->seq_next_expected);*/
-														__iip_dequeue_obj(conn->head[4], _p, 0);
-														continue;
-													}
-												}
-												break;
-											}
-										}
-#undef SEQ_LE
-#undef SEQ_RE
-									}
-								} else {
-									IIP_OPS_DEBUG_PRINTF("NO CONNECTION FOUND: src-ip %u.%u.%u.%u dst-ip %u.%u.%u.%u src-port %u dst-port %u syn %u ack %u fin %u rst %u seq %u ack %u len %u\n",
-											(PB_IP4(p->buf)->src_be >>  0) & 0x0ff,
-											(PB_IP4(p->buf)->src_be >>  8) & 0x0ff,
-											(PB_IP4(p->buf)->src_be >> 16) & 0x0ff,
-											(PB_IP4(p->buf)->src_be >> 24) & 0x0ff,
-											(PB_IP4(p->buf)->dst_be >>  0) & 0x0ff,
-											(PB_IP4(p->buf)->dst_be >>  8) & 0x0ff,
-											(PB_IP4(p->buf)->dst_be >> 16) & 0x0ff,
-											(PB_IP4(p->buf)->dst_be >> 24) & 0x0ff,
-											__iip_ntohs(PB_TCP(p->buf)->src_be),
-											__iip_ntohs(PB_TCP(p->buf)->dst_be),
-											PB_TCP_HDR_HAS_SYN(p->buf), PB_TCP_HDR_HAS_ACK(p->buf), PB_TCP_HDR_HAS_FIN(p->buf), PB_TCP_HDR_HAS_RST(p->buf),
-											__iip_ntohl(PB_TCP(p->buf)->seq_be), __iip_ntohl(PB_TCP(p->buf)->ack_seq_be),
-											PB_TCP_PAYLOAD_LEN(p->buf));
-									/* we send rst as a reply */
-									if (!PB_TCP_HDR_HAS_RST(p->buf)) { /* stackbench: RFC 9293 3.10.7.1, a reset is discarded */
-										struct iip_tcp_conn _conn;
-										__iip_tcp_conn_init(s, &_conn,
-												iip_ops_l2_hdr_dst_ptr(p->pkt, opaque), PB_IP4(p->buf)->dst_be, PB_TCP(p->buf)->dst_be,
-												iip_ops_l2_hdr_src_ptr(p->pkt, opaque), PB_IP4(p->buf)->src_be, PB_TCP(p->buf)->src_be,
-												__IIP_TCP_STATE_SYN_RECVD, opaque);
-										if (PB_TCP_HDR_HAS_ACK(p->buf))
-											_conn.seq_be = PB_TCP(p->buf)->ack_seq_be; /* stackbench: RFC 9293 3.10.7.1, a peer ignores a reset at any other sequence */
-										else
-											_conn.seq_be = 0; /* stackbench: the same, with the ack bit: in SYN-SENT a peer ignores a reset that doesn't acknowledge its SYN */
-										_conn.ack_seq_be = __iip_htonl(__iip_ntohl(PB_TCP(p->buf)->seq_be) + PB_TCP_HDR_HAS_SYN(p->buf) + PB_TCP_HDR_HAS_FIN(p->buf) + PB_TCP_PAYLOAD_LEN(p->buf) - p->tcp.dec_tail);
-										__iip_tcp_push(s, &_conn, NULL, 0, !PB_TCP_HDR_HAS_ACK(p->buf), 0, 1, 0, NULL, opaque);
-										{
-											struct pb *out_p = _conn.head[1][1];
-											__iip_dequeue_obj(_conn.head[1], out_p, 0);
-											{
-												void *clone_pkt = iip_ops_pkt_clone(out_p->pkt, opaque);
-												__iip_assert(clone_pkt);
-												iip_ops_l2_push(clone_pkt, opaque);
-											}
-											__iip_free_pb(s, out_p, opaque);
-										}
-										__iip_dequeue_obj(s->tcp.conns_ht[(_conn.peer_ip4_be + _conn.local_port_be + _conn.peer_port_be) % IIP_CONF_TCP_CONN_HT_SIZE], &_conn, 1);
-										__iip_dequeue_obj(s->tcp.conns, &_conn, 0);
-									}
-								}
-							}
+/*@
+	requires \valid(opaque);
+	requires \valid(conn_id);
+	requires \valid(pb_id);
+	requires \separated(conn_id, pb_id, opaque);
+	assigns *conn_id, *pb_id, *opaque;
+ */
+static enum iip_rc ii_ipv4_tcp_input__parse_opt(IIP_TCP_CONN_P conn_id, II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(ii_pb_tcp_hdr_len(pb_id) < II_TCP_HDR_LEN_MINIMAL))
+		return IIP_ERR_INVALID_RX;
+	{
+		bool mss_set = false;
+		{
+			uint8_t tcp_opt_len = ii_pb_tcp_hdr_len(pb_id) - II_TCP_HDR_LEN_MINIMAL;
+			if (tcp_opt_len > 40) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			if (tcp_opt_len) {
+				uint8_t tcp_opt[40];
+				{
+					IIP_PKT_LEN_T copied_len;
+					if (IE_UNLIKELY(!ii_call_pkt_valid(II_PB(pb_id).part_pkt[0].p, opaque))) {
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+					if (ii_pb_ipv4_payload_copy(pb_id, II_TCP_HDR_LEN_MINIMAL, tcp_opt, tcp_opt_len, &copied_len, opaque) != IIP_ERR_OK)
+						return IIP_ERR_INVALID_RX;
+					if (copied_len != tcp_opt_len)
+						return IIP_ERR_INVALID_RX;
+				}
+				{ /* parse tcp option */
+					uint8_t l = 0;
+					/*@
+						loop invariant 0 <= l <= tcp_opt_len;
+						loop assigns l, mss_set, *conn_id, *pb_id, *opaque;
+						loop variant tcp_opt_len - l;
+					 */
+					while (l < tcp_opt_len) {
+						switch (tcp_opt[l]) {
+						case 0: /* eol */
+							l = tcp_opt_len; /* stop loop */
 							break;
-						case 17: /* udp */
-							if (iip_ops_nic_feature_offload_udp_rx_checksum(opaque)) {
-								if (!iip_ops_nic_offload_udp_rx_checksum(p->pkt, opaque)) {
-									IIP_OPS_DEBUG_PRINTF("pkt %p: invalid udp checksum hdr computed by NIC\n", p->pkt);
-									break;
-								}
-							} else {
-								struct iip_l4_ip4_pseudo_hdr _pseudo;
-								_pseudo.ip4_src_be = PB_IP4(p->buf)->src_be;
-								_pseudo.ip4_dst_be = PB_IP4(p->buf)->dst_be;
-								_pseudo.pad = 0;
-								_pseudo.proto = 17;
-								_pseudo.len_be = PB_UDP(p->buf)->len_be;
-								{
-									uint8_t *_b[2]; _b[0] = (uint8_t *) &_pseudo; _b[1] = (uint8_t *) PB_UDP(p->buf);
-									{
-										uint16_t _l[2]; _l[0] = sizeof(_pseudo); _l[1] = (uint16_t) __iip_ntohs(PB_UDP(p->buf)->len_be);
-										{
-											uint16_t p_csum = __iip_ntohs(PB_UDP(p->buf)->csum_be), c_csum = __iip_netcsum16(_b, _l, 2, __iip_ntohs(PB_UDP(p->buf)->csum_be));
-											if ((p_csum == 0xffff ? 0 : p_csum) != (c_csum == 0xffff ? 0 : c_csum)) { /* 0xffff is 0 */
-												IIP_OPS_DEBUG_PRINTF("invalid udp checksum hdr: %u %u : payload len %u\n", p_csum, c_csum, __iip_ntohs(PB_UDP(p->buf)->len_be));
-												break;
-											}
-										}
-									}
-								}
-							}
-							iip_ops_udp_payload(s, p->pkt, opaque);
+						case 1: /* nop */
+							l++;
 							break;
 						default:
-							IIP_OPS_DEBUG_PRINTF("unsupported l4 protocol %u\n", PB_IP4(p->buf)->proto);
+							if (tcp_opt_len - l < 2)
+								return IIP_ERR_INVALID_RX;
+							if (tcp_opt[l + 1] < 2)
+								return IIP_ERR_INVALID_RX;
+							if (tcp_opt[l + 1] > tcp_opt_len - l)
+								return IIP_ERR_INVALID_RX;
+							/*@ assert l < tcp_opt_len - 1; */
+							switch (tcp_opt[l]) {
+							case 2: /* mss */
+								if (tcp_opt[l + 1] == 4) {
+									if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_SYN) { /* accept only with syn */
+										uint16_t mss = ii_ntohs(ii_read_uint16(tcp_opt + l + 2));
+										if (!mss) {
+											/* ignore mss 0 */
+										} else {
+											mss_set = true;
+											II_TCP_CONN(conn_id).mss = mss;
+										}
+									}
+								} else
+									return IIP_ERR_INVALID_RX;
+								break;
+							case 3: /* window scale */
+								if (tcp_opt[l + 1] == 3) {
+									if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_SYN) { /* accept only with syn */
+										II_PB(pb_id).tcp.opt.ws = tcp_opt[l + 2];
+										II_PB(pb_id).tcp.info_flags |= II_PB_FLAGS_TCP_OPT_HAS_WS;
+									}
+								} else
+									return IIP_ERR_INVALID_RX;
+								break;
+							case 4: /* sack permitted */
+								if (tcp_opt[l + 1] == 2) {
+									if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_SYN) /* accept only with syn */
+										II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_SACK_OK;
+								} else
+									return IIP_ERR_INVALID_RX;
+								break;
+							case 5: /* sack */
+								if (tcp_opt[l + 1] >= (2 + 8)
+										&& (tcp_opt[l + 1] - 2) % 8 == 0) {
+									uint8_t sackbuf_len = tcp_opt[l + 1] - 2;
+									/*@ assert sackbuf_len % 8 == 0; */
+									if (sackbuf_len) {
+										bool range_valid = true;
+										{ /* range validation */
+											uint8_t i;
+											/*@
+												loop invariant 0 <= i <= sackbuf_len;
+												loop invariant i % 8 == 0;
+												loop invariant sackbuf_len % 8 == 0;
+												loop assigns i, range_valid;
+												loop variant sackbuf_len - i;
+											 */
+											for (i = 0; i < sackbuf_len; i += 8) {
+												uint32_t sle = ii_ntohl(ii_read_uint32(tcp_opt + l + 2 + i + 0));
+												uint32_t sre = ii_ntohl(ii_read_uint32(tcp_opt + l + 2 + i + 4));
+												if (ii_seq_ordered(sle, sre)) {
+													if (!(((II_TCP_CONN(conn_id).acked_seq == sle || ii_seq_ordered(II_TCP_CONN(conn_id).acked_seq, sle)) && ii_seq_ordered(sle, II_TCP_CONN(conn_id).sent_seq))
+															&& (ii_seq_ordered(II_TCP_CONN(conn_id).acked_seq, sre)) && (II_TCP_CONN(conn_id).sent_seq == sre || ii_seq_ordered(sre, II_TCP_CONN(conn_id).sent_seq)))) {
+														range_valid = false;
+														break;
+													}
+												} else {
+													range_valid = false;
+													break;
+												}
+											}
+										}
+										if (range_valid) {
+											uint8_t i;
+											/*@
+												loop invariant 0 <= i <= sackbuf_len;
+												loop invariant i % 8 == 0;
+												loop invariant sackbuf_len % 8 == 0;
+												loop assigns i, II_TCP_CONN(conn_id).sack;
+												loop variant sackbuf_len - i;
+											 */
+											for (i = 0; i < sackbuf_len; i += 8) {
+												uint32_t sle = ii_ntohl(ii_read_uint32(tcp_opt + l + 2 + i + 0));
+												uint32_t sre = ii_ntohl(ii_read_uint32(tcp_opt + l + 2 + i + 4));
+												if (ii_seq_ordered(sle, sre)) {
+													struct ii_extent_queue eq = II_TCP_CONN(conn_id).sack;
+													{
+														enum iip_rc rc = ii_extent_queue_add(II_TCP_CONN(conn_id).rx_cnt, &eq, sle, sre - sle, II_PB(pb_id).tcp.rx_cnt);
+														if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+															if (rc == IIP_ERR_BUF_FULL) {
+																II_TCP_CONN(conn_id).sack.cnt = 0; /* XXX: clear sack extent because it's full */
+																break;
+															} else {
+																IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+															}
+														}
+													}
+													II_TCP_CONN(conn_id).sack = eq;
+												} else
+													break;
+											}
+											if (i == sackbuf_len) {
+												II_PB(pb_id).tcp.info_flags |= II_PB_FLAGS_TCP_RX_SACKBUF;
+												if (ii_seq_ordered(II_TCP_CONN(conn_id).acked_seq, II_TCP_CONN(conn_id).seq)) {
+													if (!(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_PEER_RX_FAILED)) {
+														if (IE_UNLIKELY(ii_tcp_loss_detected(conn_id) != IIP_ERR_OK)) {
+															IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+														}
+														IIP_OPS_DEBUG_PRINTF("loss detected because of sack\n");
+													}
+												}
+											}
+										}
+									}
+								} else
+									return IIP_ERR_INVALID_RX;
+								break;
+							case 8: /* timestamp */
+								if (tcp_opt[l + 1] == 10) {
+									if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_SYN)
+										II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_OPT_SET_TS;
+									if (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_OPT_SET_TS) {
+										II_PB(pb_id).tcp.info_flags |= II_PB_FLAGS_TCP_OPT_HAS_TS;
+										II_PB(pb_id).tcp.opt.ts[0] = ii_ntohl(ii_read_uint32(tcp_opt + l + 2));
+										II_PB(pb_id).tcp.opt.ts[1] = ii_ntohl(ii_read_uint32(tcp_opt + l + 6));
+									}
+								} else
+									return IIP_ERR_INVALID_RX;
+								break;
+							case 34: /* fast open */
+								if (II_PB(pb_id).tcp.info_flags & (II_PB_FLAGS_TCP_FASTOPEN_REQUEST | II_PB_FLAGS_TCP_FASTOPEN_VALID | II_PB_FLAGS_TCP_FASTOPEN_INVALID)) {
+									II_PB(pb_id).tcp.info_flags |= II_PB_FLAGS_TCP_FASTOPEN_INVALID;
+									II_PB(pb_id).tcp.info_flags &= ~(II_PB_FLAGS_TCP_FASTOPEN_REQUEST | II_PB_FLAGS_TCP_FASTOPEN_VALID);
+								} else if (II_PB(pb_id).tcp.flags & II_TCP_FLAG_SYN) {
+									if (tcp_opt_len - l >= tcp_opt[l + 1]) {
+										if (tcp_opt[l + 1] == 2) /* request */
+											II_PB(pb_id).tcp.info_flags |= II_PB_FLAGS_TCP_FASTOPEN_REQUEST;
+										else if (tcp_opt[l + 1] >= 2 + 4 && tcp_opt[l + 1] <= 2 + 16) { /* has cookie */
+											bool iip_ret_bool;
+											IIP_OPS_TCP_IPV4_FASTOPEN_CHECK();
+											if (iip_ret_bool)
+												II_PB(pb_id).tcp.info_flags |= II_PB_FLAGS_TCP_FASTOPEN_VALID;
+										}
+									}
+									if (!(II_PB(pb_id).tcp.info_flags & (II_PB_FLAGS_TCP_FASTOPEN_REQUEST | II_PB_FLAGS_TCP_FASTOPEN_VALID)))
+										II_PB(pb_id).tcp.info_flags |= II_PB_FLAGS_TCP_FASTOPEN_INVALID;
+								}
+								break;
+							default:
+								break;
+							}
+							l += tcp_opt[l + 1];
 							break;
 						}
-						if (!pkt_used)
-							__iip_free_pb(s, p, opaque);
 					}
-				}
-			}
-
-			{ /* iterate all tcp connections */
-				struct iip_tcp_conn *conn, *_conn_n;
-				__iip_q_for_each_safe(s->tcp.conns, conn, _conn_n, 0) {
-					do {
-						struct pb *p, *_n;
-						__iip_q_for_each_safe(conn->head[0], p, _n, 0) {
-							__iip_dequeue_obj(conn->head[0], p, 0);
-							{ /* validate ack number */
-								uint8_t out_of_order = 0;
-								if (!PB_TCP_HDR_HAS_SYN(p->buf) && !PB_TCP_HDR_HAS_FIN(p->buf) && !PB_TCP_HDR_HAS_RST(p->buf)) {
-									/*
-									 * ACK number check:
-									 *
-									 * check whether the packet is dup ack (patten B +alpha) or not
-									 *
-									 *        conn->acked_seq              conn->seq_be
-									 *                  |                        |
-									 *  ----- acked ----|------- unacked --------|
-									 *              |   |   |
-									 *              |   |   |
-									 *              A   B   C
-									 */
-									/* 1. doesn't ack for new data */
-									if (__iip_ntohl(conn->seq_be) - conn->acked_seq <= __iip_ntohl(conn->seq_be) - __iip_ntohl(PB_TCP(p->buf)->ack_seq_be)) { /* pattern A or B */
-										/*
-										 *        conn->acked_seq              conn->seq_be
-										 *                  |                        |
-										 *  ----- acked ----|------- unacked --------|
-										 *              |   |
-										 *              |   |
-										 *              A   B
-										 */
-										/* 2. no payload */
-										if (!PB_TCP_PAYLOAD_LEN(p->buf)) {
-											/* 3. window size isn't updated */
-											if (conn->peer_win == __iip_ntohs(PB_TCP(p->buf)->win_be)
-													|| conn->acked_seq != __iip_ntohl(PB_TCP(p->buf)->ack_seq_be)) {
-												/* 4. sent sequence space is not acked yet */
-												if (__iip_tcp_has_sent_unacked(conn, opaque)) {
-													/*
-													 *        conn->acked_seq              conn->seq_be
-													 *                  |                        |
-													 *  ----- acked ----|------- unacked --------|
-													 */
-													/* 5. packet ack number is the biggest ack number seen ever */
-													if (__iip_ntohl(PB_TCP(p->buf)->ack_seq_be) == conn->acked_seq) { /* pattern B */
-														/*
-														 *        conn->acked_seq              conn->seq_be
-														 *                  |                        |
-														 *  ----- acked ----|------- unacked --------|
-														 *                  |
-														 *                  |
-														 *                  B
-														 */
-														/* this is dup ack */
-														s->monitor.tcp.rx_pkt_dupack++;
-														if (__iip_tcp_beyond_window(conn, conn->head[2][0], conn->peer_win, opaque))
-															conn->retrans_cnt = 0; /* stackbench: the peer refuses the segment but answers, so it is alive (RFC 9293 3.8.6.1) */
-														conn->dup_ack_received++;
-														IIP_OPS_DEBUG_PRINTF("%p Received Dup ACK (cnt %u) %u (has sack %u) (win %u sent %u)\n",
-																(void *) conn, conn->dup_ack_received, conn->acked_seq, p->tcp.opt.sack_opt_off,
-																((uint32_t) conn->peer_win << conn->ws),
-																__iip_ntohl(conn->seq_be) + PB_TCP_PAYLOAD_LEN(p->buf) - conn->acked_seq /* len to be filled on the rx side */);
-														if (!(conn->flags & __IIP_TCP_CONN_FLAGS_PEER_RX_FAILED)) {
-															IIP_OPS_DEBUG_PRINTF("loss detected (dup ack) : %p seq %u ack %u\n", (void *) conn, __iip_ntohl(conn->seq_be), __iip_ntohl(conn->ack_seq_be));
-															conn->cc.ssthresh = (conn->cc.win / 2 < 1 ? 2 : conn->cc.win / 2);
-															conn->cc.win = conn->cc.ssthresh;
-															__iip_assert(conn->head[2][0] && conn->head[2][1]);
-															conn->sent_seq_when_loss_detected = __iip_ntohl(PB_TCP(conn->head[2][1]->buf)->seq_be) + PB_TCP_HDR_HAS_SYN(conn->head[2][1]->buf) + PB_TCP_HDR_HAS_FIN(conn->head[2][1]->buf) + PB_TCP_PAYLOAD_LEN(conn->head[2][1]->buf);
-															conn->flags |= __IIP_TCP_CONN_FLAGS_PEER_RX_FAILED;
-														}
-													} else { /* pattern A */
-														/*
-														 *        conn->acked_seq              conn->seq_be
-														 *                  |                        |
-														 *  ----- acked ----|------- unacked --------|
-														 *              |
-														 *              |
-														 *              A
-														 */
-														IIP_OPS_DEBUG_PRINTF("%p Weird, ack to already acked packet (acked %u pkt-ack %u)\n",
-																(void *) conn, conn->acked_seq, __iip_ntohl(PB_TCP(p->buf)->ack_seq_be));
-													}
-													out_of_order = 1;
-												} else { /* all data is acked */
-													/*
-													 *        conn->acked_seq
-													 *            conn->seq_be
-													 *                  |
-													 *  ----- acked ----|
-													 *                  |
-													 *                  |
-													 *                  B
-													 */
-													if (__iip_ntohl(PB_TCP(p->buf)->ack_seq_be) == conn->acked_seq) { /* pattern B */
-														/*
-														 *        conn->acked_seq
-														 *            conn->seq_be
-														 *                  |
-														 *  ----- acked ----|
-														 *                  |
-														 *                  |
-														 *                  B
-														 */
-														s->monitor.tcp.rx_pkt_keepalive++;
-														IIP_OPS_DEBUG_PRINTF("%p Received Keep-alive %u\n", (void *) conn, __iip_ntohl(PB_TCP(p->buf)->ack_seq_be));
-														/* we will send a keep-alive ack */
-													} else {
-														/*
-														 *        conn->acked_seq
-														 *            conn->seq_be
-														 *                  |
-														 *  ----- acked ----|
-														 *              |
-														 *              |
-														 *              A
-														 */
-														IIP_OPS_DEBUG_PRINTF("%p Weird, ack to already acked packet (acked %u pkt-ack %u)\n",
-																(void *) conn, conn->acked_seq, __iip_ntohl(PB_TCP(p->buf)->ack_seq_be));
-														out_of_order = 1;
-													}
-												}
-											} else {
-												s->monitor.tcp.rx_pkt_winupdate++;
-												if (conn->head[2][0] && __iip_tcp_beyond_window(conn, conn->head[2][0], conn->peer_win, opaque)
-														&& !__iip_tcp_beyond_window(conn, conn->head[2][0], __iip_ntohs(PB_TCP(p->buf)->win_be), opaque)) {
-													/* stackbench: the window opened over a probe the peer refused: resend it now, not after its backed-off timeout */
-													conn->head[2][0]->tcp.rto_ms = __iip_tcp_rto_ms(conn);
-													conn->head[2][0]->ts = now_ms - conn->head[2][0]->tcp.rto_ms - 1;
-												}
-												IIP_OPS_DEBUG_PRINTF("%p Received Window Update\n", (void *) conn);
-											}
-										} else { /* packet has the payload */
-											if (__iip_ntohl(PB_TCP(p->buf)->ack_seq_be) == conn->acked_seq) { /* pattern B */
-												/* this is valid */
-											} else if (conn->acked_seq - __iip_ntohl(PB_TCP(p->buf)->ack_seq_be) < 2147483648U) {
-												IIP_OPS_DEBUG_PRINTF("%p Weird, ack to already acked packet (acked %u pkt-ack %u)\n",
-														(void *) conn, conn->acked_seq, __iip_ntohl(PB_TCP(p->buf)->ack_seq_be));
-												/* The reverse-direction ACK can be stale while this
-												 * in-order payload is new. RX sequence space was
-												 * already accepted; deliver it without updating TX. */
-												goto received_payload;
-											} else {
-												/* A future ACK must not validate this payload. */
-												out_of_order = 1;
-											}
-										}
-									} else { /* pattern C */
-										/*
-										 *        conn->acked_seq              conn->seq_be
-										 *                  |                        |
-										 *  ----- acked ----|------- unacked --------|
-										 *                      |
-										 *                      |
-										 *                      C
-										 */
-										/* this is valid */
-									}
-								}
-								if (!out_of_order) {
-									if (conn->flags & __IIP_TCP_CONN_FLAGS_PEER_RX_FAILED) {
-										if (__iip_ntohl(PB_TCP(p->buf)->ack_seq_be) - conn->sent_seq_when_loss_detected < 2147483648U) {
-											conn->flags &= ~__IIP_TCP_CONN_FLAGS_PEER_RX_FAILED;
-											IIP_OPS_DEBUG_PRINTF("%p Peer succeed to recover: ACKed by peer %u\n", (void *) conn, conn->acked_seq);
-											{ /* extend timeout */
-												struct pb *_p, *__n;
-												__iip_q_for_each_safe(conn->head[2], _p, __n, 0) {
-													_p->tcp.rto_ms = (conn->rtt.srtt + 4 * conn->rtt.rttvar) * 200 /* tick is incremented every 200 ms by fast timer */;
-													if (!_p->tcp.rto_ms)
-														_p->tcp.rto_ms = 200U;
-													if (60000U /* 60 sec */ < _p->tcp.rto_ms)
-														_p->tcp.rto_ms = 60000U;
-													_p->ts = now_ms;
-												}
-											}
-										}
-									}
-									conn->dup_ack_received = 0;
-									conn->peer_win = __iip_ntohs(PB_TCP(p->buf)->win_be);
-									if (p->flags & __IIP_PB_FLAGS_OPT_HAS_TS) {
-										conn->ts = p->tcp.opt.ts[0];
-										if (!(conn->flags & __IIP_TCP_CONN_FLAGS_PEER_RX_FAILED) && PB_TCP_HDR_HAS_ACK(p->buf)) {
-											uint32_t nticks = s->tcp.pkt_ts - p->tcp.opt.ts[1];
-											if (conn->state == __IIP_TCP_STATE_SYN_SENT || conn->state == __IIP_TCP_STATE_SYN_RECVD) {
-												conn->rtt.srtt = nticks;
-												conn->rtt.rttvar = nticks / 2;
-											} else {
-												uint32_t delta = (nticks < conn->rtt.srtt ? conn->rtt.srtt - nticks : nticks - conn->rtt.srtt);
-												if (nticks < conn->rtt.srtt)
-													conn->rtt.srtt -= delta / 8;
-												else
-													conn->rtt.srtt += delta / 8;
-												{
-													uint32_t d2 = (delta < conn->rtt.rttvar ? conn->rtt.rttvar - delta : delta - conn->rtt.rttvar);
-													if (delta < conn->rtt.rttvar)
-														conn->rtt.rttvar -= d2 / 4;
-													else
-														conn->rtt.rttvar += d2 / 4;
-												}
-											}
-										}
-									}
-									if (PB_TCP_HDR_HAS_ACK(p->buf))
-										conn->retrans_cnt = 0;
-									conn->acked_seq = __iip_ntohl(PB_TCP(p->buf)->ack_seq_be);
-received_payload:
-									conn->ack_seq_be = __iip_htonl(__iip_ntohl(PB_TCP(p->buf)->seq_be) + PB_TCP_HDR_HAS_SYN(p->buf) + PB_TCP_HDR_HAS_FIN(p->buf) + PB_TCP_PAYLOAD_LEN(p->buf) - p->tcp.dec_tail);
-									/*IIP_OPS_DEBUG_PRINTF("tcp-in I src-ip %u.%u.%u.%u dst-ip %u.%u.%u.%u src-port %u dst-port %u syn %u ack %u fin %u rst %u seq %u ack %u len %u\n",
-									  (PB_IP4(p->buf)->src_be >>  0) & 0x0ff,
-									  (PB_IP4(p->buf)->src_be >>  8) & 0x0ff,
-									  (PB_IP4(p->buf)->src_be >> 16) & 0x0ff,
-									  (PB_IP4(p->buf)->src_be >> 24) & 0x0ff,
-									  (PB_IP4(p->buf)->dst_be >>  0) & 0x0ff,
-									  (PB_IP4(p->buf)->dst_be >>  8) & 0x0ff,
-									  (PB_IP4(p->buf)->dst_be >> 16) & 0x0ff,
-									  (PB_IP4(p->buf)->dst_be >> 24) & 0x0ff,
-									  __iip_ntohs(PB_TCP(p->buf)->src_be),
-									  __iip_ntohs(PB_TCP(p->buf)->dst_be),
-									  PB_TCP_HDR_HAS_SYN(p->buf), PB_TCP_HDR_HAS_ACK(p->buf), PB_TCP_HDR_HAS_FIN(p->buf), PB_TCP_HDR_HAS_RST(p->buf),
-									  __iip_ntohl(PB_TCP(p->buf)->seq_be), __iip_ntohl(PB_TCP(p->buf)->ack_seq_be),
-									  PB_TCP_PAYLOAD_LEN(p->buf));*/
-									if (PB_TCP_HDR_HAS_RST(p->buf)) {
-										if (conn->state != __IIP_TCP_STATE_CLOSED) {
-											conn->state = __IIP_TCP_STATE_CLOSED;
-											__iip_dequeue_obj(s->tcp.conns_ht[(conn->peer_ip4_be + conn->local_port_be + conn->peer_port_be) % IIP_CONF_TCP_CONN_HT_SIZE], conn, 1);
-											__iip_dequeue_obj(s->tcp.conns, conn, 0);
-											__iip_enqueue_obj(s->tcp.closed_conns, conn, 0);
-											IIP_OPS_DEBUG_PRINTF("%p: RST - TCP_STATE_CLOSED\n", (void *) conn);
-										}
-									} else {
-										uint8_t is_connected = 0, is_accepted = 0, has_payload = 0;
-										uint8_t syn = 0, ack = 0, fin = 0, rst = 0;
-										switch (conn->state) {
-											/* client */
-											case __IIP_TCP_STATE_FIN_WAIT1:
-												if (PB_TCP_HDR_HAS_ACK(p->buf)) {
-													if (PB_TCP(p->buf)->ack_seq_be == conn->fin_ack_seq_be) {
-														if (PB_TCP_HDR_HAS_FIN(p->buf)) {
-															ack = 1;
-															conn->state = __IIP_TCP_STATE_TIME_WAIT;
-															conn->time_wait_ts_ms = now_ms;
-															IIP_OPS_DEBUG_PRINTF("%p: TCP_STATE_FIN_WAIT1 - TCP_STATE_TIME_WAIT\n", (void *) conn);
-														} else {
-															conn->state = __IIP_TCP_STATE_FIN_WAIT2;
-															IIP_OPS_DEBUG_PRINTF("%p: TCP_STATE_FIN_WAIT1 - TCP_STATE_FIN_WAIT2\n", (void *) conn);
-														}
-													} else if (PB_TCP_HDR_HAS_FIN(p->buf)) {
-														/*
-														 * this is the case where the peer also sent fin mostly at the same time,
-														 * and especially here is for close initiators sending fin-ack
-														 * rather than than only fin
-														 */
-														ack = 1;
-														rst = 1;
-														conn->state = __IIP_TCP_STATE_TIME_WAIT;
-														conn->time_wait_ts_ms = now_ms;
-														IIP_OPS_DEBUG_PRINTF("%p: TCP_STATE_FIN_WAIT1 - TCP_STATE_TIME_WAIT\n", (void *) conn);
-													}
-												} else {
-													if (PB_TCP_HDR_HAS_FIN(p->buf)) {
-														ack = 1;
-														conn->state = __IIP_TCP_STATE_CLOSING;
-														IIP_OPS_DEBUG_PRINTF("%p: TCP_STATE_FIN_WAIT1 - TCP_STATE_CLOSING\n", (void *) conn);
-													}
-												}
-												break;
-											case __IIP_TCP_STATE_FIN_WAIT2:
-												if (PB_TCP_HDR_HAS_FIN(p->buf)) {
-													ack = 1;
-													conn->state = __IIP_TCP_STATE_TIME_WAIT;
-													conn->time_wait_ts_ms = now_ms;
-													IIP_OPS_DEBUG_PRINTF("%p: TCP_STATE_FIN_WAIT2 - TCP_STATE_TIME_WAIT\n", (void *) conn);
-												}
-												break;
-											case __IIP_TCP_STATE_CLOSING:
-												if (PB_TCP_HDR_HAS_ACK(p->buf)) {
-													conn->state = __IIP_TCP_STATE_TIME_WAIT;
-													conn->time_wait_ts_ms = now_ms;
-													IIP_OPS_DEBUG_PRINTF("%p: TCP_STATE_CLOSING - TCP_STATE_TIME_WAIT\n", (void *) conn);
-												}
-												break;
-											case __IIP_TCP_STATE_TIME_WAIT:
-												/* wait 2 MSL timeout */
-												break;
-											case __IIP_TCP_STATE_SYN_SENT:
-												if (PB_TCP_HDR_HAS_SYN(p->buf) && PB_TCP_HDR_HAS_ACK(p->buf)) {
-													ack = 1;
-													conn->state = __IIP_TCP_STATE_ESTABLISHED;
-													is_connected = 1;
-													IIP_OPS_DEBUG_PRINTF("%p: TCP_STATE_SYN_SENT - TCP_STATE_ESTABLISHED\n", (void *) conn);
-												}
-												break;
-												/* server */
-											case __IIP_TCP_STATE_SYN_RECVD:
-												syn = (PB_TCP_HDR_HAS_ACK(p->buf) ? 0 : 1);
-												ack = 1;
-												conn->state = __IIP_TCP_STATE_ESTABLISHED;
-												is_accepted = 1;
-												IIP_OPS_DEBUG_PRINTF("%p: TCP_STATE_SYN_RECVD - TCP_STATE_ESTABLISHED\n", (void *) conn);
-												/* fall through */
-											case __IIP_TCP_STATE_ESTABLISHED:
-												has_payload = PB_TCP_HDR_HAS_ACK(p->buf) && PB_TCP_PAYLOAD_LEN(p->buf);
-												if (PB_TCP_HDR_HAS_FIN(p->buf)) {
-													ack = 1;
-													conn->state = __IIP_TCP_STATE_CLOSE_WAIT;
-													IIP_OPS_DEBUG_PRINTF("%p: TCP_STATE_ESTABLISHED - TCP_STATE_CLOSE_WAIT\n", (void *) conn);
-												}
-												/* fall through */
-											case __IIP_TCP_STATE_CLOSE_WAIT:
-												if (PB_TCP_HDR_HAS_FIN(p->buf)
-#ifdef IIP_CONF_TCP_HOLD_FIN
-														&& !(IIP_CONF_TCP_HOLD_FIN(conn))
-#endif
-														) {
-													fin = 1;
-													conn->state = __IIP_TCP_STATE_LAST_ACK;
-													IIP_OPS_DEBUG_PRINTF("%p: TCP_STATE_CLOSE_WAIT - TCP_STATE_LAST_ACK\n", (void *) conn);
-												}
-												break;
-											case __IIP_TCP_STATE_LAST_ACK:
-												if (PB_TCP_HDR_HAS_ACK(p->buf) && PB_TCP(p->buf)->ack_seq_be == conn->fin_ack_seq_be) {
-													conn->state = __IIP_TCP_STATE_CLOSED;
-													__iip_dequeue_obj(s->tcp.conns_ht[(conn->peer_ip4_be + conn->local_port_be + conn->peer_port_be) % IIP_CONF_TCP_CONN_HT_SIZE], conn, 1);
-													__iip_dequeue_obj(s->tcp.conns, conn, 0);
-													__iip_enqueue_obj(s->tcp.closed_conns, conn, 0);
-													IIP_OPS_DEBUG_PRINTF("%p: TCP_STATE_LAST_ACK - TCP_STATE_CLOSED\n", (void *) conn);
-												}
-												break;
-											case __IIP_TCP_STATE_CLOSED:
-												IIP_OPS_DEBUG_PRINTF("%p: got packet although the connection is closed\n", (void *) conn);
-												/* do nothing */
-												break;
-											default:
-												__iip_assert(0);
-												break;
-										}
-										if (syn || ack || fin || rst) {
-											__iip_tcp_push(s, conn, NULL, syn, ack, fin, rst, 0, NULL, opaque);
-											if (fin)
-												conn->fin_ack_seq_be = conn->seq_be;
-										}
-										/* execute callback after establishing the connection */
-										if (is_connected) {
-											IIP_OPS_DEBUG_PRINTF("connected peer port %u\n", __iip_ntohs(PB_TCP(p->buf)->src_be));
-											conn->opaque = iip_ops_tcp_connected(s, conn, p->pkt, opaque);
-										}
-										if (is_accepted) {
-											IIP_OPS_DEBUG_PRINTF("accept peer port %u\n", __iip_ntohs(PB_TCP(p->buf)->src_be));
-											conn->opaque = iip_ops_tcp_accepted(s, conn, p->pkt, opaque);
-										}
-										/* Preserve native control state before reentrant application callbacks. */
-										if (has_payload) {
-											conn->rx_buf_cnt.used++;
-											iip_ops_tcp_payload(s, conn, p->pkt, conn->opaque, p->tcp.inc_head, p->tcp.dec_tail, opaque);
-										}
-									}
-								}
-							}
-							if (p->tcp.opt.sack_opt_off) {
-								__iip_enqueue_obj(conn->tcp_sack_rx, p, 0);
-								if (__iip_tcp_has_sent_unacked(conn, opaque) && !(conn->flags & __IIP_TCP_CONN_FLAGS_PEER_RX_FAILED)) {
-									IIP_OPS_DEBUG_PRINTF("loss detected (sack) : %p seq %u ack %u\n", (void *) conn, __iip_ntohl(conn->seq_be), __iip_ntohl(conn->ack_seq_be));
-									conn->cc.ssthresh = (conn->cc.win / 2 < 1 ? 2 : conn->cc.win / 2);
-									conn->cc.win = conn->cc.ssthresh;
-									__iip_assert(conn->head[2][0] && conn->head[2][1]);
-									conn->sent_seq_when_loss_detected = __iip_ntohl(PB_TCP(conn->head[2][1]->buf)->seq_be) + PB_TCP_HDR_HAS_SYN(conn->head[2][1]->buf) + PB_TCP_HDR_HAS_FIN(conn->head[2][1]->buf) + PB_TCP_PAYLOAD_LEN(conn->head[2][1]->buf);
-									conn->flags |= __IIP_TCP_CONN_FLAGS_PEER_RX_FAILED;
-								}
-							} else
-								__iip_free_pb(s, p, opaque);
-							if ((4294967295U / 2) < (__iip_ntohl(conn->seq_be) - conn->acked_seq))
-								break; /* release acked packets before overflowing, we will come back if head[0] still has a packet */
-						}
-						{ /* release acked packets */
-							struct pb *p, *_n;
-							__iip_q_for_each_safe(conn->head[2], p, _n, 0) {
-								/*
-								 *        conn->acked_seq             conn->seq_be
-								 *                  |                        |
-								 *  ----- acked ----|------- unacked --------|
-								 *              |   |   |
-								 *              |   |   |
-								 *              A   B   C
-								 */
-								if ((__iip_ntohl(conn->seq_be) - conn->acked_seq) <= (__iip_ntohl(conn->seq_be) - (__iip_ntohl(PB_TCP(p->buf)->seq_be) + ((PB_TCP_HDR_HAS_SYN(p->buf) || PB_TCP_HDR_HAS_FIN(p->buf)) ? 1 : PB_TCP_PAYLOAD_LEN(p->buf))))) { /* A or B */
-									if (PB_TCP_PAYLOAD_LEN(p->buf)) {
-										if (!(p->flags & __IIP_PB_FLAGS_SACKED)) { /* increase window size for congestion control */
-											if (conn->cc.ssthresh <= conn->cc.win) {
-												conn->cc.win = (conn->cc.win < 65535U ? conn->cc.win + 1 : conn->cc.win);
-												/*IIP_OPS_DEBUG_PRINTF("slow increase win %u ssthresh %u\n", conn->cc.win, conn->cc.ssthresh);*/
-											} else {
-												conn->cc.win = (conn->cc.win < 65535U / 2 ? conn->cc.win * 2 : 65535U);
-												/*IIP_OPS_DEBUG_PRINTF("fast increase win %u ssthresh %u"\n, conn->cc.win, conn->cc.ssthresh);*/
-											}
-										}
-										if (p->ack_cb_pkt)
-											iip_ops_tcp_acked(s, conn, p->ack_cb_pkt, conn->opaque, opaque);
-									}
-									__iip_dequeue_obj(conn->head[2], p, 0);
-									__iip_free_pb(s, p, opaque);
-								} else
-									break;
-							}
-						}
-					} while (conn->head[0][0]);
-					if (conn->sack_ok) {
-						if (conn->head[2][0]) {
-							if (conn->tcp_sack_rx[0]) { /* send packets requested through sack */
-								__iip_assert(conn->tcp_sack_rx[1]);
-								IIP_OPS_DEBUG_PRINTF("coping with sack: entire unacked range %u %u\n",
-										conn->acked_seq,
-										__iip_ntohl(PB_TCP(conn->head[2][1]->buf)->seq_be) + ((PB_TCP_HDR_HAS_SYN(conn->head[2][1]->buf) || PB_TCP_HDR_HAS_FIN(conn->head[2][1]->buf)) ? 1 : PB_TCP_PAYLOAD_LEN(conn->head[2][1]->buf)));
-								{ /* we reconstruct retransmission queue from scratch, so release existing ones first */
-									struct pb *p, *_n;
-									__iip_q_for_each_safe(conn->head[3], p, _n, 0) {
-										__iip_dequeue_obj(conn->head[3], p, 0);
-										__iip_free_pb(s, p, opaque);
-									}
-								}
-								{
-									/*
-									 * associate sack entries with each packet
-									 * NOTE: here, tcp_sack_rx is not ordered
-									 */
-									struct pb *p, *_n;
-									__iip_q_for_each_safe(conn->tcp_sack_rx, p, _n, 0) {
-										__iip_dequeue_obj(conn->tcp_sack_rx, p, 0);
-										{
-											struct pb *_p, *__n;
-											__iip_q_for_each_safe(conn->head[2], _p, __n, 0) {
-												uint8_t rx_sackbuf[(15 * 4 /* max tcp header size */) - sizeof(struct iip_tcp_hdr) /* common header size */];
-												uint16_t c = 2;
-												uint32_t __ex = __iip_ntohl(PB_TCP(conn->head[2][1]->buf)->seq_be) + PB_TCP_HDR_HAS_SYN(conn->head[2][1]->buf) + PB_TCP_HDR_HAS_FIN(conn->head[2][1]->buf) + PB_TCP_PAYLOAD_LEN(conn->head[2][1]->buf);
-												__iip_assert(PB_TCP_OPT(p->buf)[p->tcp.opt.sack_opt_off] <= sizeof(rx_sackbuf));
-												__iip_memcpy(rx_sackbuf, &(PB_TCP_OPT(p->buf)[p->tcp.opt.sack_opt_off - 1]), PB_TCP_OPT(p->buf)[p->tcp.opt.sack_opt_off]);
-												while (c <= rx_sackbuf[1]) {
-													uint8_t do_skip = 0;
-													if (c == rx_sackbuf[1]) {
-														/* Sentinel: process only the final missing interval. */
-														do_skip = 1;
-													} else if ((__iip_ntohl(*((uint32_t *)(&rx_sackbuf[c + 4]))) - __iip_ntohl(*((uint32_t *)(&rx_sackbuf[c + 0]))) >= 2147483648U)
-															|| (__iip_ntohl(*((uint32_t *)(&rx_sackbuf[c + 4]))) == __iip_ntohl(*((uint32_t *)(&rx_sackbuf[c + 0]))))) {
-														/* invalid entry  */
-														do_skip = 1;
-													} else if (c == 2) {
-														if (__iip_ntohl(PB_TCP(p->buf)->ack_seq_be) - __iip_ntohl(*((uint32_t *)(&PB_TCP_OPT(p->buf)[p->tcp.opt.sack_opt_off - 1 + 2 + 4]))) < 2147483648U) {
-															/*
-															 * compare with the ack field
-															 * d-sack pattern 1
-															 */
-															do_skip = 1;
-														} else if ((18 <= rx_sackbuf[1])
-																/*
-																 *  2: ...--|
-																 * 10:  ...---|
-																 */
-																&& ((__iip_ntohl(*((uint32_t *)(&PB_TCP_OPT(p->buf)[p->tcp.opt.sack_opt_off - 1 + 10 + 4]))) - __iip_ntohl(*((uint32_t *)(&PB_TCP_OPT(p->buf)[p->tcp.opt.sack_opt_off - 1 + 2 + 4])))) < 2147483648U)
-																/*
-																 *  2:  |--...
-																 * 10: |---...
-																 */
-																&& ((__iip_ntohl(*((uint32_t *)(&PB_TCP_OPT(p->buf)[p->tcp.opt.sack_opt_off - 1 + 2 + 0]))) - __iip_ntohl(*((uint32_t *)(&PB_TCP_OPT(p->buf)[p->tcp.opt.sack_opt_off - 1 + 10 + 0])))) < 2147483648U)) {
-															/*
-															 * compare with the second field
-															 * d-sack pattern 2
-															 */
-															do_skip = 1;
-														}
-													} else if (conn->acked_seq - __iip_ntohl(*((uint32_t *)(&rx_sackbuf[c + 4]))) < 2147483648U) {
-														/*
-														 * sack entry for acked packets,
-														 * data is properly received by peer,
-														 * so, just ignore
-														 */
-														do_skip = 1;
-													}
-													if (do_skip) {
-														if (c != rx_sackbuf[1]) {
-															c += 8;
-															continue;
-														}
-													} else {
-														if (c <= 10) { /* sort from big to small */
-															uint16_t cnt;
-															do { /* bubble sort : TODO: faster sort */
-																cnt = 0;
-																{
-																	uint16_t i;
-																	for (i = c; i < rx_sackbuf[1] - 8; i += 8) {
-																		if (__iip_ntohl(*((uint32_t *)(&rx_sackbuf[i + 4 + 8]))) - __iip_ntohl(*((uint32_t *)(&rx_sackbuf[i + 0]))) < 2147483648U) {
-																			uint32_t h, t;
-																			h = *((uint32_t *)(&rx_sackbuf[i + 0]));
-																			t = *((uint32_t *)(&rx_sackbuf[i + 4]));
-																			*((uint32_t *)(&rx_sackbuf[i + 0])) = *((uint32_t *)(&rx_sackbuf[i + 0 + 8]));
-																			*((uint32_t *)(&rx_sackbuf[i + 4])) = *((uint32_t *)(&rx_sackbuf[i + 4 + 8]));
-																			*((uint32_t *)(&rx_sackbuf[i + 0 + 8])) = h;
-																			*((uint32_t *)(&rx_sackbuf[i + 4 + 8])) = t;
-																			cnt++;
-																		}
-																	}
-																}
-															} while (cnt);
-															{ /* debug */
-																uint16_t i;
-																for (i = 2; i < rx_sackbuf[1]; i += 8) {
-																	/*IIP_OPS_DEBUG_PRINTF("%2u/%2u: sle %u sre %u\n",
-																			i, rx_sackbuf[1],
-																			__iip_ntohl(*((uint32_t *)(&rx_sackbuf[i + 0]))),
-																			__iip_ntohl(*((uint32_t *)(&rx_sackbuf[i + 4]))));*/
-																}
-															}
-														}
-														/* set flag and increase congestion window if _p is sacked */
-														if (!(_p->flags & __IIP_PB_FLAGS_SACKED)) {
-															uint32_t sle = __iip_ntohl(*((uint32_t *)(&rx_sackbuf[c + 0])));
-															uint32_t sre = __iip_ntohl(*((uint32_t *)(&rx_sackbuf[c + 4])));
-#define SEQ_LE_RAW(__pb) (__iip_ntohl(PB_TCP((__pb)->buf)->seq_be) + (__pb)->tcp.inc_head)
-#define SEQ_RE_RAW(__pb) (__iip_ntohl(PB_TCP((__pb)->buf)->seq_be) + PB_TCP_HDR_HAS_SYN((__pb)->buf) + PB_TCP_HDR_HAS_FIN((__pb)->buf) + PB_TCP_PAYLOAD_LEN((__pb)->buf) - (__pb)->tcp.dec_tail)
-															/*IIP_OPS_DEBUG_PRINTF("cmp %u %u with sle %u sre %u\n",
-															  SEQ_LE_RAW(_p), SEQ_RE_RAW(_p), sle, sre);*/
-															if (SEQ_LE_RAW(_p) - sre < 2147483648U) {
-																/*
-																 * _p        |-----------|
-																 * sack |---|
-																 */
-															} else if (sle - SEQ_RE_RAW(_p) < 2147483648U) {
-																/*
-																 * _p        |-----------|
-																 * sack                    |---|
-																 */
-															} else if (sle - SEQ_LE_RAW(_p) < 2147483648U) {
-																if (sre - SEQ_RE_RAW(_p) < 2147483648U) {
-																	/*
-																	 * _p        |----=======|
-																	 * sack          |---------|
-																	 */
-																	_p->tcp.dec_tail += SEQ_RE_RAW(_p) - sle;
-																} else {
-																	/*
-																	 * _p        |---===-----|
-																	 * sack         |---|
-																	 *
-																	 * TODO: this case needs to split a packet,
-																	 * a bit complicated, so, do not implement for the moment
-																	 */
-																}
-															} else {
-																if (SEQ_RE_RAW(_p) - sre < 2147483648U) {
-																	/*
-																	 * _p        |=====------|
-																	 * sack  |---------|
-																	 */
-																	_p->tcp.inc_head += sre - SEQ_LE_RAW(_p);
-																} else {
-																	/*
-																	 * _p        |===========|
-																	 * sack  |-----------------|
-																	 */
-																	_p->tcp.inc_head += SEQ_RE_RAW(_p) - SEQ_LE_RAW(_p);
-																}
-															}
-															__iip_assert(SEQ_RE_RAW(_p) - SEQ_LE_RAW(_p) < 2147483648U);
-															if (SEQ_LE_RAW(_p) == SEQ_RE_RAW(_p)) {
-																IIP_OPS_DEBUG_PRINTF("%u %u is sacked\n",
-																		__iip_ntohl(PB_TCP(_p->buf)->seq_be),
-																		__iip_ntohl(PB_TCP(_p->buf)->seq_be) + PB_TCP_HDR_HAS_SYN(_p->buf) + PB_TCP_HDR_HAS_FIN(_p->buf) + PB_TCP_PAYLOAD_LEN(_p->buf));
-																if (conn->cc.ssthresh <= conn->cc.win) {
-																	conn->cc.win = (conn->cc.win < 65535U ? conn->cc.win + 1 : conn->cc.win);
-																} else {
-																	conn->cc.win = (conn->cc.win < 65535U / 2 ? conn->cc.win * 2 : 65535U);
-																}
-																_p->flags |= __IIP_PB_FLAGS_SACKED;
-															}
-#undef _ROFF
-#undef _LOFF
-														}
-													}
-													if (((c == rx_sackbuf[1]
-															|| __ex != __iip_ntohl(*((uint32_t *)(&rx_sackbuf[c + 4])))))
-															&& (__ex - conn->acked_seq < 2147483648U)) {
-														uint32_t mle = (c == rx_sackbuf[1] ? conn->acked_seq :__iip_ntohl(*((uint32_t *)(&rx_sackbuf[c + 4])))); /* missing left edge */
-														uint32_t mre = __ex; /* missing right edge */
-														uint16_t to_be_updated = _p->clone.to_be_updated;
-														__iip_assert(mre - mle < 2147483648U);
-														if ((__iip_ntohl(conn->seq_be) - __iip_ntohl(PB_TCP(_p->buf)->seq_be)) <= (__iip_ntohl(conn->seq_be) - mre)) {
-															/*
-															 * pattern 1: do nothing
-															 *                         unacked
-															 *           |-- pkt --|      |
-															 *   |   |
-															 *  mle mre
-															 */
-															/*IIP_OPS_DEBUG_PRINTF("SACK: pattern 1: mle %u mre %u seq %u seq-to %u head %u tail %u\n",
-															  mle, mre,
-															  __iip_ntohl(PB_TCP(_p->buf)->seq_be),
-															  __iip_ntohl(PB_TCP(_p->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(_p->buf),
-															  _p->clone.range[_p->clone.to_be_updated].increment_head,
-															  _p->clone.range[_p->clone.to_be_updated].decrement_tail);*/
-														} else if ((__iip_ntohl(conn->seq_be) - (__iip_ntohl(PB_TCP(_p->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(_p->buf))) >= (__iip_ntohl(conn->seq_be) - mle)) {
-															/*
-															 * pattern 2: do nothing
-															 *                         unacked
-															 *           |-- pkt --|      |
-															 *                      |   |
-															 *                     mle mre
-															 */
-															/*IIP_OPS_DEBUG_PRINTF("SACK: pattern 2: mle %u mre %u seq %u seq-to %u head %u tail %u\n",
-															  mle, mre,
-															  __iip_ntohl(PB_TCP(_p->buf)->seq_be),
-															  __iip_ntohl(PB_TCP(_p->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(_p->buf),
-															  _p->clone.range[_p->clone.to_be_updated].increment_head,
-															  _p->clone.range[_p->clone.to_be_updated].decrement_tail);*/
-														} else if ((__iip_ntohl(conn->seq_be) - __iip_ntohl(PB_TCP(_p->buf)->seq_be) <= __iip_ntohl(conn->seq_be) - mle)
-																&& (__iip_ntohl(conn->seq_be) - (__iip_ntohl(PB_TCP(_p->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(_p->buf)) >= __iip_ntohl(conn->seq_be) - mre)) {
-															/*
-															 * pattern 3: all has to be retransmitted
-															 *                         unacked
-															 *           |-- pkt --|      |
-															 *        |              |
-															 *       mle            mre
-															 * or
-															 *           |-- pkt --|      |
-															 *           |         |
-															 *          mle       mre
-															 *
-															 */
-															_p->flags |= __IIP_PB_FLAGS_SACK_REPLY_SEND_ALL;
-															/*IIP_OPS_DEBUG_PRINTF("SACK: pattern 3: mle %u mre %u seq %u seq-to %u head %u tail %u\n",
-															  mle, mre,
-															  __iip_ntohl(PB_TCP(_p->buf)->seq_be),
-															  __iip_ntohl(PB_TCP(_p->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(_p->buf),
-															  _p->clone.range[_p->clone.to_be_updated].increment_head,
-															  _p->clone.range[_p->clone.to_be_updated].decrement_tail);*/
-														} else if ((__iip_ntohl(conn->seq_be) - __iip_ntohl(PB_TCP(_p->buf)->seq_be) > __iip_ntohl(conn->seq_be) - mle)
-																&& (__iip_ntohl(conn->seq_be) - (__iip_ntohl(PB_TCP(_p->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(_p->buf)) < __iip_ntohl(conn->seq_be) - mre)) {
-															/*
-															 * pattern 4: forward head and back tail
-															 *                         unacked
-															 *           |-- pkt --|      |
-															 *              |   |
-															 *             mle mre
-															 */
-															_p->clone.range[_p->clone.to_be_updated].increment_head = mle - __iip_ntohl(PB_TCP(_p->buf)->seq_be);
-															_p->clone.range[_p->clone.to_be_updated].decrement_tail = (__iip_ntohl(PB_TCP(_p->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(_p->buf)) - mre;
-															IIP_OPS_DEBUG_PRINTF("SACK: resize 4: mle %u mre %u seq %u seq-to %u head %u tail %u\n",
-																	mle, mre,
-																	__iip_ntohl(PB_TCP(_p->buf)->seq_be),
-																	__iip_ntohl(PB_TCP(_p->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(_p->buf),
-																	_p->clone.range[_p->clone.to_be_updated].increment_head,
-																	_p->clone.range[_p->clone.to_be_updated].decrement_tail);
-															__iip_assert(_p->clone.range[_p->clone.to_be_updated].increment_head + _p->clone.range[_p->clone.to_be_updated].decrement_tail);
-															_p->clone.to_be_updated++;
-														} else if ((__iip_ntohl(conn->seq_be) - __iip_ntohl(PB_TCP(_p->buf)->seq_be) <= __iip_ntohl(conn->seq_be) - mle)
-																&& (__iip_ntohl(conn->seq_be) - (__iip_ntohl(PB_TCP(_p->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(_p->buf)) < __iip_ntohl(conn->seq_be) - mre)
-																&& (__iip_ntohl(conn->seq_be) - __iip_ntohl(PB_TCP(_p->buf)->seq_be) > __iip_ntohl(conn->seq_be) - mre) /* to be sure for debug */) {
-															/*
-															 * pattern 5: back tail
-															 *                         unacked
-															 *           |-- pkt --|      |
-															 *         |   |
-															 *        mle mre
-															 * or
-															 *           |-- pkt --|      |
-															 *           |   |
-															 *          mle mre
-															 *
-															 */
-															_p->clone.range[_p->clone.to_be_updated].increment_head = 0;
-															_p->clone.range[_p->clone.to_be_updated].decrement_tail = (__iip_ntohl(PB_TCP(_p->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(_p->buf)) - mre;
-															IIP_OPS_DEBUG_PRINTF("SACK: resize 5: mle %u mre %u seq %u seq-to %u head %u tail %u\n",
-																	mle, mre,
-																	__iip_ntohl(PB_TCP(_p->buf)->seq_be),
-																	__iip_ntohl(PB_TCP(_p->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(_p->buf),
-																	_p->clone.range[_p->clone.to_be_updated].increment_head,
-																	_p->clone.range[_p->clone.to_be_updated].decrement_tail);
-															__iip_assert(_p->clone.range[_p->clone.to_be_updated].increment_head + _p->clone.range[_p->clone.to_be_updated].decrement_tail);
-															_p->clone.to_be_updated++;
-														} else if ((__iip_ntohl(conn->seq_be) - __iip_ntohl(PB_TCP(_p->buf)->seq_be) > __iip_ntohl(conn->seq_be) - mle)
-																&& (__iip_ntohl(conn->seq_be) - (__iip_ntohl(PB_TCP(_p->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(_p->buf)) >= __iip_ntohl(conn->seq_be) - mre)
-																&& (__iip_ntohl(conn->seq_be) - (__iip_ntohl(PB_TCP(_p->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(_p->buf)) < __iip_ntohl(conn->seq_be) - mle) /* to be sure for debug */) {
-															/*
-															 * pattern 6: forward head
-															 *                         unacked
-															 *           |-- pkt --|      |
-															 *                   |   |
-															 *                  mle mre
-															 * or
-															 *           |-- pkt --|      |
-															 *                 |   |
-															 *                mle mre
-															 */
-															_p->clone.range[_p->clone.to_be_updated].increment_head = mle - __iip_ntohl(PB_TCP(_p->buf)->seq_be);
-															_p->clone.range[_p->clone.to_be_updated].decrement_tail = 0;
-															IIP_OPS_DEBUG_PRINTF("SACK: resize 6: mle %u mre %u seq %u seq-to %u head %u tail %u\n",
-																	mle, mre,
-																	__iip_ntohl(PB_TCP(_p->buf)->seq_be),
-																	__iip_ntohl(PB_TCP(_p->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(_p->buf),
-																	_p->clone.range[_p->clone.to_be_updated].increment_head,
-																	_p->clone.range[_p->clone.to_be_updated].decrement_tail);
-															__iip_assert(_p->clone.range[_p->clone.to_be_updated].increment_head + _p->clone.range[_p->clone.to_be_updated].decrement_tail);
-															_p->clone.to_be_updated++;
-														} else {
-															/* we should not come here */
-															IIP_OPS_DEBUG_PRINTF("mle %u mre %u seq %u seq-to %u\n",
-																	mle, mre,
-																	__iip_ntohl(PB_TCP(_p->buf)->seq_be),
-																	__iip_ntohl(PB_TCP(_p->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(_p->buf));
-															__iip_assert(0);
-														}
-
-														if (to_be_updated != _p->clone.to_be_updated) { /* added new entry */
-															/*
-															 * check overlap entries:
-															 * we do this for each new entry so that we can ensure that
-															 * there is no overlap in the entries
-															 */
-															uint16_t i;
-															for (i = 0; i < _p->clone.to_be_updated - 1; i++) {
-																void *_p_pkt;
-																if (iip_ops_nic_feature_offload_tx_scatter_gather(opaque))
-																	_p_pkt = iip_ops_pkt_scatter_gather_chain_get_next(_p->pkt, opaque);
-																else
-																	_p_pkt = _p->orig_pkt;
-																__iip_assert(_p_pkt);
-																if (_p->clone.range[_p->clone.to_be_updated - 1].increment_head > iip_ops_pkt_get_len(_p_pkt, opaque) /* TODO: no multi segment */ - _p->clone.range[i].decrement_tail) {
-																	/*
-																	 * pattern 1
-																	 * new:      |  |
-																	 * i  : |  |
-																	 */
-																	IIP_OPS_DEBUG_PRINTF("1: sack[%u/%u]: head %u tail %u : %u %u\n", i, _p->clone.to_be_updated, _p->clone.range[_p->clone.to_be_updated - 1].increment_head, _p->clone.range[_p->clone.to_be_updated - 1].decrement_tail, _p->clone.range[i].increment_head, _p->clone.range[i].decrement_tail);
-																} else if (iip_ops_pkt_get_len(_p_pkt, opaque) /* TODO: no multi segment */ - _p->clone.range[_p->clone.to_be_updated - 1].decrement_tail < _p->clone.range[i].increment_head) {
-																	IIP_OPS_DEBUG_PRINTF("2: sack[%u/%u]: (%u) head %u tail %u : %u %u\n", i, _p->clone.to_be_updated, iip_ops_pkt_get_len(_p_pkt, opaque), _p->clone.range[_p->clone.to_be_updated - 1].increment_head, _p->clone.range[_p->clone.to_be_updated - 1].decrement_tail, _p->clone.range[i].increment_head, _p->clone.range[i].decrement_tail);
-																	/*
-																	 * pattern 2
-																	 * new:      |  |
-																	 * i  :           |  |
-																	 */
-																} else if (_p->clone.range[_p->clone.to_be_updated - 1].increment_head >= _p->clone.range[i].increment_head
-																		&& _p->clone.range[_p->clone.to_be_updated - 1].decrement_tail >= _p->clone.range[i].decrement_tail) {
-																	IIP_OPS_DEBUG_PRINTF("3: sack[%u/%u]: head %u tail %u : %u %u\n", i, _p->clone.to_be_updated, _p->clone.range[_p->clone.to_be_updated - 1].increment_head, _p->clone.range[_p->clone.to_be_updated - 1].decrement_tail, _p->clone.range[i].increment_head, _p->clone.range[i].decrement_tail);
-																	/*
-																	 * pattern 3
-																	 * new:      |  |
-																	 * i  :    |      |
-																	 *  or
-																	 * new:      |  |
-																	 * i  :      |  |
-																	 */
-																	__iip_assert(_p->clone.range[i].increment_head + _p->clone.range[i].decrement_tail);
-																	_p->clone.to_be_updated--;
-																} else if (_p->clone.range[_p->clone.to_be_updated - 1].increment_head <= _p->clone.range[i].increment_head
-																		&& _p->clone.range[_p->clone.to_be_updated - 1].decrement_tail <= _p->clone.range[i].decrement_tail) {
-																	IIP_OPS_DEBUG_PRINTF("4: sack[%u/%u]: head %u tail %u : %u %u\n", i, _p->clone.to_be_updated, _p->clone.range[_p->clone.to_be_updated - 1].increment_head, _p->clone.range[_p->clone.to_be_updated - 1].decrement_tail, _p->clone.range[i].increment_head, _p->clone.range[i].decrement_tail);
-																	/*
-																	 * pattern 4: full overlap, remove
-																	 * new:    |      |
-																	 * i  :      |  |
-																	 * or
-																	 * new:    |      |
-																	 * i  :    |  |
-																	 * or
-																	 * new:    |      |
-																	 * i  :        |  |
-																	 *
-																	 */
-																	__iip_memmove(&_p->clone.range[i], &_p->clone.range[i + 1], sizeof(_p->clone.range[i]) * (_p->clone.to_be_updated - i));
-																	_p->clone.to_be_updated--;
-																	i = (uint16_t) -1; /* check the coverage of other parts */
-																} else if (_p->clone.range[_p->clone.to_be_updated - 1].increment_head > _p->clone.range[i].increment_head
-																		&& _p->clone.range[_p->clone.to_be_updated - 1].decrement_tail < _p->clone.range[i].decrement_tail
-																		&& _p->clone.range[_p->clone.to_be_updated - 1].increment_head <= iip_ops_pkt_get_len(_p_pkt, opaque) /* TODO: no multi segment */ - _p->clone.range[i].decrement_tail /* to be sure for debug */) {
-																	IIP_OPS_DEBUG_PRINTF("5: sack[%u/%u]: head %u tail %u : %u %u\n", i, _p->clone.to_be_updated, _p->clone.range[_p->clone.to_be_updated - 1].increment_head, _p->clone.range[_p->clone.to_be_updated - 1].decrement_tail, _p->clone.range[i].increment_head, _p->clone.range[i].decrement_tail);
-																	/*
-																	 * pattern 5: merge
-																	 * new:      |  |
-																	 * i  :    |  |
-																	 *  or
-																	 * new:      |  |
-																	 * i  :   |  |
-																	 */
-																	_p->clone.range[_p->clone.to_be_updated - 1].increment_head = _p->clone.range[i].increment_head;
-																	if (!_p->clone.range[_p->clone.to_be_updated - 1].increment_head && !_p->clone.range[_p->clone.to_be_updated - 1].decrement_tail) {
-																		/* all data, remove clone info */
-																		__iip_memset(&_p->clone, 0, sizeof(_p->clone));
-																	} else {
-																		__iip_memmove(&_p->clone.range[i], &_p->clone.range[i + 1], sizeof(_p->clone.range[i]) * (_p->clone.to_be_updated - i));
-																		_p->clone.to_be_updated--;
-																		i = (uint16_t) -1; /* check if we have bridged two separate parts */
-																	}
-																} else if (_p->clone.range[_p->clone.to_be_updated - 1].increment_head < _p->clone.range[i].increment_head
-																		&& _p->clone.range[_p->clone.to_be_updated - 1].decrement_tail > _p->clone.range[i].decrement_tail
-																		&& iip_ops_pkt_get_len(_p_pkt, opaque) /* TODO: no multi segment */ -  _p->clone.range[_p->clone.to_be_updated - 1].decrement_tail >= _p->clone.range[i].increment_head /* to be sure for debug */) {
-																	IIP_OPS_DEBUG_PRINTF("6: sack[%u/%u]: head %u tail %u : %u %u\n", i, _p->clone.to_be_updated, _p->clone.range[_p->clone.to_be_updated - 1].increment_head, _p->clone.range[_p->clone.to_be_updated - 1].decrement_tail, _p->clone.range[i].increment_head, _p->clone.range[i].decrement_tail);
-																	/*
-																	 * pattern 6
-																	 * new:      |  |
-																	 * i  :        |  |
-																	 *  or
-																	 * new:      |  |
-																	 * i  :         |  |
-																	 */
-																	_p->clone.range[_p->clone.to_be_updated - 1].decrement_tail = _p->clone.range[i].decrement_tail;
-																	if (!_p->clone.range[_p->clone.to_be_updated - 1].increment_head && !_p->clone.range[_p->clone.to_be_updated - 1].decrement_tail) {
-																		/* all data, remove clone info */
-																		__iip_memset(&_p->clone, 0, sizeof(_p->clone));
-																	} else {
-																		__iip_memmove(&_p->clone.range[i], &_p->clone.range[i + 1], sizeof(_p->clone.range[i]) * (_p->clone.to_be_updated - i));
-																		_p->clone.to_be_updated--;
-																		i = (uint16_t) -1; /* check if we have bridged two separate parts */
-																	}
-																} else {
-																	/* we should not come here */
-																	__iip_assert(0);
-																}
-															}
-														}
-													}
-													if (c < rx_sackbuf[1])
-														__ex = __iip_ntohl(*((uint32_t *)(&rx_sackbuf[c + 0])));
-													c += 8;
-												}
-											}
-										}
-										__iip_free_pb(s, p, opaque);
-									}
-									{
-										struct pb *p, *_n;
-										__iip_q_for_each_safe(conn->head[2], p, _n, 0) {
-											/* sort sack entries, here, we are sure that there is no overlapping */
-											uint16_t cnt;
-											do { /* bubble sort : TODO: faster sort */
-												cnt = 0;
-												{
-													uint16_t i;
-													for (i = 0; i < p->clone.to_be_updated - 1; i++) {
-														if (p->clone.range[i].increment_head > p->clone.range[i + 1].increment_head) {
-															uint32_t h, t;
-															h = p->clone.range[i].increment_head;
-															t = p->clone.range[i].decrement_tail;
-															p->clone.range[i].increment_head = p->clone.range[i + 1].increment_head;
-															p->clone.range[i].decrement_tail = p->clone.range[i + 1].decrement_tail;
-															p->clone.range[i + 1].increment_head = h;
-															p->clone.range[i + 1].decrement_tail = t;
-															cnt++;
-														}
-													}
-												}
-											} while (cnt);
-											{ /* debug */
-												uint16_t i; uint8_t got_error = 0;
-												for (i = 0; i < p->clone.to_be_updated - 1; i++) {
-													if (p->clone.range[i].increment_head >= p->clone.range[i + 1].increment_head) {
-														got_error = 1;
-														IIP_OPS_DEBUG_PRINTF("sack[%u/%u]: head %u tail %u : %u %u\n", i, p->clone.to_be_updated, p->clone.range[i].increment_head, p->clone.range[i].decrement_tail, p->clone.range[i + 1].increment_head, p->clone.range[i + 1].decrement_tail);
-													} else {
-														IIP_OPS_DEBUG_PRINTF("sack[%u/%u]: head %u tail %u : %u %u\n", i, p->clone.to_be_updated, p->clone.range[i].increment_head, p->clone.range[i].decrement_tail, p->clone.range[i + 1].increment_head, p->clone.range[i + 1].decrement_tail);
-													}
-												}
-												__iip_assert(!got_error);
-											}
-										}
-									}
-								}
-								{
-									struct pb *p, *_n;
-									__iip_q_for_each_safe(conn->head[2], p, _n, 0) {
-										uint16_t i;
-										for (i = 0; (i < p->clone.to_be_updated) || (p->flags & __IIP_PB_FLAGS_SACK_REPLY_SEND_ALL); i++) {
-											void *cp;
-											if (iip_ops_nic_feature_offload_tx_scatter_gather(opaque)) {
-												if (iip_ops_pkt_scatter_gather_chain_get_next(p->pkt, opaque)) {
-													cp = iip_ops_pkt_clone(iip_ops_pkt_scatter_gather_chain_get_next(p->pkt, opaque), opaque);
-													__iip_assert(cp);
-													if (p->clone.to_be_updated) {
-														if (p->clone.range[i].increment_head) iip_ops_pkt_increment_head(cp, p->clone.range[i].increment_head, opaque);
-														if (p->clone.range[i].decrement_tail) iip_ops_pkt_decrement_tail(cp, p->clone.range[i].decrement_tail, opaque);
-													}
-												} else {
-													cp = NULL;
-													__iip_assert(PB_TCP_HDR_HAS_SYN(p->buf) || PB_TCP_HDR_HAS_FIN(p->buf));
-												}
-											} else {
-												if (p->orig_pkt) {
-													cp = iip_ops_pkt_clone(p->orig_pkt, opaque);
-													__iip_assert(cp);
-													if (p->clone.to_be_updated) {
-														if (p->clone.range[i].increment_head) iip_ops_pkt_increment_head(cp, p->clone.range[i].increment_head, opaque);
-														if (p->clone.range[i].decrement_tail) iip_ops_pkt_decrement_tail(cp, p->clone.range[i].decrement_tail, opaque);
-													}
-												} else {
-													cp = NULL;
-													__iip_assert(PB_TCP_HDR_HAS_SYN(p->buf) || PB_TCP_HDR_HAS_FIN(p->buf));
-												}
-											}
-											{ /* CLONE */
-												struct iip_tcp_conn _conn;
-												__iip_memcpy(&_conn, conn, sizeof(_conn));
-												_conn.seq_be = __iip_htonl(__iip_ntohl(PB_TCP(p->buf)->seq_be) + (p->clone.to_be_updated ? p->clone.range[i].increment_head : 0));
-												__iip_tcp_push(s, &_conn, cp,
-														PB_TCP_HDR_HAS_SYN(p->buf), PB_TCP_HDR_HAS_ACK(p->buf), PB_TCP_HDR_HAS_FIN(p->buf), PB_TCP_HDR_HAS_RST(p->buf), PB_TCP_HDR_HAS_PSH(conn->head[2][0]->buf) ? 0x08U : 0,
-														NULL,
-														opaque);
-												{
-													struct pb *out_p = _conn.head[1][1];
-													__iip_dequeue_obj(_conn.head[1], out_p, 0);
-													__iip_enqueue_obj(conn->head[3], out_p, 0); /* workaround to bypass the ordered queue */
-												}
-											}
-											if (p->flags & __IIP_PB_FLAGS_SACK_REPLY_SEND_ALL)
-												break;
-										}
-										p->flags &= ~(__IIP_PB_FLAGS_SACK_REPLY_SEND_ALL);
-										__iip_memset(&p->clone, 0, sizeof(p->clone));
-									}
-								}
-								if (conn->head[3][0]) { /* debug */
-									uint32_t __ex = __iip_ntohl(PB_TCP(conn->head[3][0]->buf)->seq_be);
-									{
-										struct pb *p, *_n;
-										__iip_q_for_each_safe(conn->head[3], p, _n, 0) {
-											if (__ex != __iip_ntohl(PB_TCP(p->buf)->seq_be))
-												IIP_OPS_DEBUG_PRINTF("sack skip : %u %u (len %u)\n", __ex, __iip_ntohl(PB_TCP(p->buf)->seq_be), __iip_ntohl(PB_TCP(p->buf)->seq_be) - __ex);
-											/*IIP_OPS_DEBUG_PRINTF("sack reply: %u %u (len %u)\n", __iip_ntohl(PB_TCP(p->buf)->seq_be), __iip_ntohl(PB_TCP(p->buf)->seq_be) + ((PB_TCP_HDR_HAS_SYN(p->buf) || PB_TCP_HDR_HAS_FIN(p->buf)) ? 1 : PB_TCP_PAYLOAD_LEN(p->buf)), __iip_ntohl(PB_TCP(p->buf)->seq_be) + ((PB_TCP_HDR_HAS_SYN(p->buf) || PB_TCP_HDR_HAS_FIN(p->buf)) ? 1 : PB_TCP_PAYLOAD_LEN(p->buf)) - __iip_ntohl(PB_TCP(p->buf)->seq_be));*/
-											__ex = __iip_ntohl(PB_TCP(p->buf)->seq_be) + ((PB_TCP_HDR_HAS_SYN(p->buf) || PB_TCP_HDR_HAS_FIN(p->buf)) ? 1 : PB_TCP_PAYLOAD_LEN(p->buf));
-										}
-									}
-								}
-								/* A single RX batch can cross the duplicate-ACK threshold. */
-								if (conn->dup_ack_received < 3) { /* TODO: this is inefficient, and to be removed by reorganization of this loop */
-									struct pb *p, *_n;
-									__iip_q_for_each_safe(conn->head[3], p, _n, 0) {
-										__iip_dequeue_obj(conn->head[3], p, 0);
-										__iip_free_pb(s, p, opaque);
-									}
-								}
-							}
-						}
-					} else if (conn->dup_ack_received >= 3) { /* 3+ dup acks are received, we do retransmission for fast recovery, or sack */
-						__iip_assert(!(!conn->head[2][0] && conn->head[2][1]));
-						__iip_assert(!(conn->head[2][0] && !conn->head[2][1]));
-						if (conn->head[2][0]) {
-							{ /* send one packet requested by peer */
-								void *cp;
-								if (iip_ops_nic_feature_offload_tx_scatter_gather(opaque)) {
-									if (iip_ops_pkt_scatter_gather_chain_get_next(conn->head[2][0]->pkt, opaque)) {
-										cp = iip_ops_pkt_clone(iip_ops_pkt_scatter_gather_chain_get_next(conn->head[2][0]->pkt, opaque), opaque);
-										__iip_assert(cp);
-									} else {
-										cp = NULL;
-										__iip_assert(PB_TCP_HDR_HAS_SYN(conn->head[2][0]->buf) || PB_TCP_HDR_HAS_FIN(conn->head[2][0]->buf));
-									}
-								} else {
-									if (conn->head[2][0]->orig_pkt) {
-										cp = iip_ops_pkt_clone(conn->head[2][0]->orig_pkt, opaque);
-										__iip_assert(cp);
-									} else {
-										cp = NULL;
-										__iip_assert(PB_TCP_HDR_HAS_SYN(conn->head[2][0]->buf) || PB_TCP_HDR_HAS_FIN(conn->head[2][0]->buf));
-									}
-								}
-								if (conn->acked_seq != __iip_ntohl(PB_TCP(conn->head[2][0]->buf)->seq_be)) {
-									__iip_assert(cp);
-									/*
-									 * we have packet 1, 2, 3, 4
-									 * - packet 1 is partially acked
-									 * - packet 2, 3, 4 are not acked
-									 *
-									 *         acked_seq        seq_be
-									 * ------------|   unacked    |
-									 *         | 1   | 2   | 3 |4 |
-									 *         * -----------------* : A
-									 *             *--------------* : B
-									 *               *------------* : C
-									 *             |
-									 *            dup
-									 *
-									 * this could happen for example because of the NIC-based segmentation
-									 */
-									__iip_assert(__iip_ntohl(conn->seq_be) - __iip_ntohl(PB_TCP(conn->head[2][0]->buf)->seq_be) /* A */ > __iip_ntohl(conn->seq_be) - conn->acked_seq /* B */);
-									__iip_assert((__iip_ntohl(conn->seq_be) - (__iip_ntohl(PB_TCP(conn->head[2][0]->buf)->seq_be) + PB_TCP_PAYLOAD_LEN(conn->head[2][0]->buf))) /* C */ < __iip_ntohl(conn->seq_be) - __iip_ntohl(PB_TCP(conn->head[2][0]->buf)->seq_be) /* B */);
-									iip_ops_pkt_increment_head(cp, conn->acked_seq /* dup ack */ - __iip_ntohl(PB_TCP(conn->head[2][0]->buf)->seq_be), opaque);
-								}
-								{ /* CLONE */
-									struct iip_tcp_conn _conn;
-									__iip_memcpy(&_conn, conn, sizeof(_conn));
-									_conn.seq_be = __iip_htonl(__iip_ntohl(PB_TCP(conn->head[2][0]->buf)->seq_be) + conn->acked_seq /* dup ack */ - __iip_ntohl(PB_TCP(conn->head[2][0]->buf)->seq_be));
-									__iip_tcp_push(s, &_conn, cp,
-											PB_TCP_HDR_HAS_SYN(conn->head[2][0]->buf), PB_TCP_HDR_HAS_ACK(conn->head[2][0]->buf), PB_TCP_HDR_HAS_FIN(conn->head[2][0]->buf), PB_TCP_HDR_HAS_RST(conn->head[2][0]->buf), PB_TCP_HDR_HAS_PSH(conn->head[2][0]->buf) ? 0x08U : 0,
-											NULL, opaque);
-									{
-										struct pb *out_p = _conn.head[1][1];
-										__iip_dequeue_obj(_conn.head[1], out_p, 0);
-										__iip_enqueue_obj(conn->head[3], out_p, 0); /* workaround to bypass the ordered queue */
-									}
-								}
-								IIP_OPS_DEBUG_PRINTF("dup ack reply: %u\n", __iip_ntohl(PB_TCP(conn->head[3][1]->buf)->seq_be));
-							}
-						} else {
-							/* we have received an ack telling the receiver successfully got the data  */
-						}
-					}
-					if (conn->dup_ack_received >= 3)
-						conn->dup_ack_received = 0;
-					{ /* release unchecked received sack packets */
-						struct pb *p, *_n;
-						__iip_q_for_each_safe(conn->tcp_sack_rx, p, _n, 0) {
-							__iip_dequeue_obj(conn->tcp_sack_rx, p, 0);
-							__iip_free_pb(s, p, opaque);
-						}
-					}
-					{ /* cancel retransmission if ack is received  */
-						struct pb *p, *_n;
-						__iip_q_for_each_safe(conn->head[3], p, _n, 0) {
-							if ((__iip_ntohl(conn->seq_be) - conn->acked_seq) <= (__iip_ntohl(conn->seq_be) - (__iip_ntohl(PB_TCP(p->buf)->seq_be) + ((PB_TCP_HDR_HAS_SYN(p->buf) || PB_TCP_HDR_HAS_FIN(p->buf)) ? 1 : PB_TCP_PAYLOAD_LEN(p->buf))))) {
-								__iip_dequeue_obj(conn->head[3], p, 0);
-								__iip_free_pb(s, p, opaque);
-							}
-						}
-					}
-					{ /* cancel retransmission exceeding flow and congestion windows */
-						struct pb *p, *_n;
-						__iip_q_for_each_safe(conn->head[3], p, _n, 0) {
-							if ((uint32_t) conn->cc.win * PB_TCP_PAYLOAD_LEN(p->buf) < (uint32_t)((__iip_ntohl(PB_TCP(p->buf)->seq_be) - conn->acked_seq) + PB_TCP_PAYLOAD_LEN(p->buf)) ||
-									((uint32_t) conn->peer_win << conn->ws) < (__iip_ntohl(PB_TCP(p->buf)->seq_be) + (uint32_t) PB_TCP_PAYLOAD_LEN(p->buf)) + PB_TCP_HDR_HAS_FIN(p->buf) - conn->acked_seq /* len to be filled on the rx side */) {
-								__iip_dequeue_obj(conn->head[3], p, 0);
-								__iip_free_pb(s, p, opaque);
-							}
-						}
-					}
-					/* timeout check */
-					if (!conn->head[3][0]) { /* not in recovery mode */
-						if (conn->head[2][0]) {
-							if (conn->head[2][0]->tcp.rto_ms < now_ms - conn->head[2][0]->ts) { /* timeout and do retransmission */
-								if (conn->retrans_cnt < IIP_CONF_TCP_RETRANS_CNT) {
-									void *cp;
-									if (iip_ops_nic_feature_offload_tx_scatter_gather(opaque)) {
-										if (iip_ops_pkt_scatter_gather_chain_get_next(conn->head[2][0]->pkt, opaque)) {
-											cp = iip_ops_pkt_clone(iip_ops_pkt_scatter_gather_chain_get_next(conn->head[2][0]->pkt, opaque), opaque);
-											__iip_assert(cp);
-										} else {
-											cp = NULL;
-											__iip_assert(PB_TCP_HDR_HAS_SYN(conn->head[2][0]->buf) || PB_TCP_HDR_HAS_FIN(conn->head[2][0]->buf));
-										}
-									} else {
-										if (conn->head[2][0]->orig_pkt) {
-											cp = iip_ops_pkt_clone(conn->head[2][0]->orig_pkt, opaque);
-											__iip_assert(cp);
-										} else {
-											cp = NULL;
-											__iip_assert(PB_TCP_HDR_HAS_SYN(conn->head[2][0]->buf) || PB_TCP_HDR_HAS_FIN(conn->head[2][0]->buf));
-										}
-									}
-									{ /* CLONE */
-										struct iip_tcp_conn _conn;
-										__iip_memcpy(&_conn, conn, sizeof(_conn));
-										_conn.seq_be = PB_TCP(conn->head[2][0]->buf)->seq_be;
-										__iip_tcp_push(s, &_conn, cp,
-												PB_TCP_HDR_HAS_SYN(conn->head[2][0]->buf),
-												PB_TCP_HDR_HAS_ACK(conn->head[2][0]->buf),
-												PB_TCP_HDR_HAS_FIN(conn->head[2][0]->buf),
-												PB_TCP_HDR_HAS_RST(conn->head[2][0]->buf),
-												PB_TCP_HDR_HAS_PSH(conn->head[2][0]->buf) ? 0x08U : 0,
-												NULL,
-												opaque);
-										{
-											struct pb *out_p = _conn.head[1][1];
-											__iip_dequeue_obj(_conn.head[1], out_p, 0);
-											__iip_enqueue_obj(conn->head[3], out_p, 0); /* workaround to bypass the ordered queue */
-										}
-									}
-									conn->head[2][0]->ts = now_ms;
-									conn->head[2][0]->tcp.rto_ms *= 2;
-									if (60000U /* 60 sec */ < conn->head[2][0]->tcp.rto_ms)
-										conn->head[2][0]->tcp.rto_ms = 60000U;
-									conn->retrans_cnt++;
-									s->monitor.tcp.tx_pkt_re++;
-									if (!(conn->flags & __IIP_TCP_CONN_FLAGS_PEER_RX_FAILED)) {
-										IIP_OPS_DEBUG_PRINTF("loss detected (timeout retransmit cnt %u rto %u) : %p seq %u ack %u\n",
-												conn->retrans_cnt, conn->head[2][0]->tcp.rto_ms, (void *) conn, __iip_ntohl(conn->seq_be), __iip_ntohl(conn->ack_seq_be));
-										conn->cc.ssthresh = (conn->cc.win / 2 < 1 ? 2 : conn->cc.win / 2);
-										conn->cc.win = 1;
-										__iip_assert(conn->head[2][0] && conn->head[2][1]);
-										conn->sent_seq_when_loss_detected = __iip_ntohl(PB_TCP(conn->head[2][1]->buf)->seq_be) + PB_TCP_HDR_HAS_SYN(conn->head[2][1]->buf) + PB_TCP_HDR_HAS_FIN(conn->head[2][1]->buf) + PB_TCP_PAYLOAD_LEN(conn->head[2][1]->buf);
-										conn->flags |= __IIP_TCP_CONN_FLAGS_PEER_RX_FAILED;
-									}
-								} else {
-									conn->flags |= __IIP_TCP_CONN_FLAGS_TIMED_OUT;
-									conn->state = __IIP_TCP_STATE_CLOSED;
-									__iip_dequeue_obj(s->tcp.conns_ht[(conn->peer_ip4_be + conn->local_port_be + conn->peer_port_be) % IIP_CONF_TCP_CONN_HT_SIZE], conn, 1);
-									__iip_dequeue_obj(s->tcp.conns, conn, 0);
-									__iip_enqueue_obj(s->tcp.closed_conns, conn, 0);
-									IIP_OPS_DEBUG_PRINTF("%p: TCP_STATE_CLOSED because of timeout after %u retransmission\n", (void *) conn, IIP_CONF_TCP_RETRANS_CNT);
-									continue;
-								}
-							}
-						}
-					}
-					if (conn->head[2][0]) {
-						if (conn->head[2][0]->tcp.rto_ms < now_ms - conn->head[2][0]->ts)
-							_next_us = 0;
-						else {
-							uint32_t _next_us_tmp = (conn->head[2][0]->tcp.rto_ms - (now_ms - conn->head[2][0]->ts)) * 1000U;
-							if (_next_us_tmp < _next_us)
-								_next_us = _next_us_tmp;
-						}
-					}
-					if (!conn->head[3][0]) {
-						if ((__iip_ntohl(conn->ack_seq_be) != conn->ack_seq_sent)) /* we got payload, but ack is not pushed by the app */
-							__iip_tcp_push(s, conn, NULL, 0, 1, 0, 0, 0, NULL, opaque);
-					}
-					if (conn->do_ack_cnt) { /* push ack telling rx misses */
-						struct pb *queue[2] = { 0 };
-						if (conn->sack_ok && conn->head[4][1]) {
-							uint8_t sackbuf[(15 * 4) - sizeof(struct iip_tcp_hdr) - 19] = { 5, 2, };
-							struct pb *__p = conn->head[4][1];
-							__iip_assert(__p);
-							*((uint32_t *) &sackbuf[sackbuf[1] +                0]) = __iip_htonl(SEQ_LE_RAW(__p));
-							*((uint32_t *) &sackbuf[sackbuf[1] + sizeof(uint32_t)]) = __iip_htonl(SEQ_RE_RAW(__p));
-							__p = __p->prev[0];
-							while (__p) { /* send multiple sack packets if entries do not fit in one packet */
-								if (__iip_htonl(SEQ_RE_RAW(__p)) != *((uint32_t *) &sackbuf[sackbuf[1] + 0])) {
-									sackbuf[1] += 8;
-									if (sizeof(sackbuf) < (uint32_t) sackbuf[1] + 8) {
-										__iip_tcp_push(s, conn, NULL, 0, 1, 0, 0, 0, sackbuf, opaque);
-										{ /* workaround to bypass the ordered queue */
-											struct pb *dup_ack_p = conn->head[1][1];
-											__iip_dequeue_obj(conn->head[1], dup_ack_p, 0);
-											__iip_enqueue_obj(queue, dup_ack_p, 0);
-										}
-										{ /* debug */
-											uint8_t __i;
-											for (__i = 2; __i < sackbuf[1]; __i += 8) {
-												IIP_OPS_DEBUG_PRINTF("%u tx sack %2u-%2u/%2u: sle %u sre %u (len %u) expected seq %u\n",
-														now_ms,
-														__i, __i + 8, sackbuf[1],
-														__iip_ntohl(*((uint32_t *) &sackbuf[__i +                0])),
-														__iip_ntohl(*((uint32_t *) &sackbuf[__i + sizeof(uint32_t)])),
-														__iip_ntohl(*((uint32_t *) &sackbuf[__i + sizeof(uint32_t)])) - __iip_ntohl(*((uint32_t *) &sackbuf[__i + 0])),
-														conn->seq_next_expected);
-											}
-										}
-										sackbuf[1] = 2;
-									}
-									*((uint32_t *) &sackbuf[sackbuf[1] + sizeof(uint32_t)]) = __iip_htonl(SEQ_RE_RAW(__p));
-								}
-								*((uint32_t *) &sackbuf[sackbuf[1] + 0]) = __iip_htonl(SEQ_LE_RAW(__p));
-								__p = __p->prev[0];
-							}
-							sackbuf[1] += 8;
-							__iip_tcp_push(s, conn, NULL, 0, 1, 0, 0, 0, sackbuf, opaque);
-							{ /* workaround to bypass the ordered queue */
-								struct pb *dup_ack_p = conn->head[1][1];
-								__iip_dequeue_obj(conn->head[1], dup_ack_p, 0);
-								__iip_enqueue_obj(queue, dup_ack_p, 0);
-							}
-							{ /* debug */
-								uint8_t __i;
-								for (__i = 2; __i < sackbuf[1]; __i += 8) {
-									IIP_OPS_DEBUG_PRINTF("%u tx sack %2u-%2u/%2u: sle %u sre %u (len %u) expected seq %u\n",
-											now_ms,
-											__i, __i + 8, sackbuf[1],
-											__iip_ntohl(*((uint32_t *) &sackbuf[__i +                0])),
-											__iip_ntohl(*((uint32_t *) &sackbuf[__i + sizeof(uint32_t)])),
-											__iip_ntohl(*((uint32_t *) &sackbuf[__i + sizeof(uint32_t)])) - __iip_ntohl(*((uint32_t *) &sackbuf[__i + 0])),
-											conn->seq_next_expected);
-								}
-							}
-						} else { /* send dup ack */
-							uint16_t i;
-							for (i = 0; i < conn->do_ack_cnt && i < 3 /* this number is heuristic */; i++) {
-								__iip_tcp_push(s, conn, NULL, 0, 1, 0, 0, 0, NULL, opaque);
-								{ /* workaround to bypass the ordered queue */
-									struct pb *dup_ack_p = conn->head[1][1];
-									__iip_dequeue_obj(conn->head[1], dup_ack_p, 0);
-									__iip_enqueue_obj(queue, dup_ack_p, 0);
-								}
-							}
-						}
-						{ /* transmit urgent packets */
-							struct pb *p, *_n;
-							__iip_q_for_each_safe(queue, p, _n, 0) {
-								__iip_dequeue_obj(queue, p, 0);
-								{
-									__iip_assert(p->pkt);
-									{
-										void *clone_pkt = iip_ops_pkt_clone(p->pkt, opaque);
-										__iip_assert(clone_pkt);
-										iip_ops_l2_push(clone_pkt, opaque);
-										s->monitor.tcp.tx_pkt++;
-									}
-								}
-								__iip_free_pb(s, p, opaque);
-							}
-						}
-						conn->do_ack_cnt = 0;
-					}
-					{ /* if retransmission queue is empty, packets from normal queue are sent */
-						struct pb **queue = (conn->head[3][0] ? conn->head[3] : conn->head[1]);
-						{ /* either retransmission or normal queue */
-							struct pb *p, *_n;
-							__iip_q_for_each_safe(queue, p, _n, 0) {
-								/* check if flow/congestion control stops tx */
-								if (PB_TCP_PAYLOAD_LEN(p->buf)) {
-									/* congestion control */
-									if ((uint32_t) conn->cc.win * PB_TCP_PAYLOAD_LEN(p->buf) < (uint32_t)((__iip_ntohl(PB_TCP(p->buf)->seq_be) - conn->acked_seq) + PB_TCP_PAYLOAD_LEN(p->buf))) {
-										s->monitor.tcp.cc_stop++;
-										break;
-									}
-									/* flow control */
-									/*IIP_OPS_DEBUG_PRINTF("flow control %u %u (%u %u %u)\n",
-											((uint32_t) conn->peer_win << conn->ws),
-											(__iip_ntohl(PB_TCP(p->buf)->seq_be) + (uint32_t) PB_TCP_PAYLOAD_LEN(p->buf)) - conn->acked_seq,
-											__iip_ntohl(PB_TCP(p->buf)->seq_be), (uint32_t) PB_TCP_PAYLOAD_LEN(p->buf), conn->acked_seq);*/
-									if (((uint32_t) conn->peer_win << conn->ws) < (__iip_ntohl(PB_TCP(p->buf)->seq_be) + (uint32_t) PB_TCP_PAYLOAD_LEN(p->buf)) + PB_TCP_HDR_HAS_FIN(p->buf) - conn->acked_seq /* len to be filled on the rx side */) {
-										/* no space to be sent on the rx side, postpone tx */
-										/* stackbench: but a timed-out segment (head[3]) goes anyway (RFC 9293 3.8.6): it was counted as resent;
-										 * and new data with nothing in flight goes after an RTO, as the window probe (3.8.6.1) that head[2]'s
-										 * timer repeats: no ACK is due that would show a window update the peer sent and the network lost */
-										if (queue != conn->head[3]) {
-											if (conn->head[2][0]) {
-												s->monitor.tcp.fc_stop++;
-												break;
-											}
-											if (!p->tcp.rto_ms) {
-												p->tcp.rto_ms = __iip_tcp_rto_ms(conn);
-												p->ts = now_ms;
-											}
-											if (now_ms - p->ts <= p->tcp.rto_ms) {
-												uint32_t _next_us_tmp = (p->tcp.rto_ms - (now_ms - p->ts)) * 1000U;
-												if (_next_us_tmp < _next_us)
-													_next_us = _next_us_tmp;
-												s->monitor.tcp.fc_stop++;
-												break;
-											}
-										}
-									}
-								}
-								__iip_dequeue_obj(queue, p, 0);
-								{
-									__iip_assert(p->pkt);
-									{
-										void *clone_pkt = iip_ops_pkt_clone(p->pkt, opaque);
-										__iip_assert(clone_pkt);
-										/*IIP_OPS_DEBUG_PRINTF("seq %u len %u\n", __iip_ntohl(PB_TCP(p->buf)->seq_be), PB_TCP_PAYLOAD_LEN(p->buf));*/
-										iip_ops_l2_push(clone_pkt, opaque);
-										s->monitor.tcp.tx_pkt++;
-									}
-								}
-								p->tcp.rto_ms = (conn->rtt.srtt + 4 * conn->rtt.rttvar) * 200 /* tick is incremented every 200 ms by fast timer */;
-								if (!p->tcp.rto_ms)
-									p->tcp.rto_ms = 200U;
-								if (60000U /* 60 sec */ < p->tcp.rto_ms)
-									p->tcp.rto_ms = 60000U;
-								p->ts = now_ms;
-								/*IIP_OPS_DEBUG_PRINTF("tcp-out: src-ip %u.%u.%u.%u dst-ip %u.%u.%u.%u src-port %u dst-port %u syn %u ack %u fin %u rst %u seq %u ack %u len %u\n",
-								   (PB_IP4(p->buf)->src_be >>  0) & 0x0ff,
-								   (PB_IP4(p->buf)->src_be >>  8) & 0x0ff,
-								   (PB_IP4(p->buf)->src_be >> 16) & 0x0ff,
-								   (PB_IP4(p->buf)->src_be >> 24) & 0x0ff,
-								   (PB_IP4(p->buf)->dst_be >>  0) & 0x0ff,
-								   (PB_IP4(p->buf)->dst_be >>  8) & 0x0ff,
-								   (PB_IP4(p->buf)->dst_be >> 16) & 0x0ff,
-								   (PB_IP4(p->buf)->dst_be >> 24) & 0x0ff,
-								   __iip_ntohs(PB_TCP(p->buf)->src_be),
-								   __iip_ntohs(PB_TCP(p->buf)->dst_be),
-								   PB_TCP_HDR_HAS_SYN(p->buf), PB_TCP_HDR_HAS_ACK(p->buf), PB_TCP_HDR_HAS_FIN(p->buf), PB_TCP_HDR_HAS_RST(p->buf),
-								   __iip_ntohl(PB_TCP(p->buf)->seq_be), __iip_ntohl(PB_TCP(p->buf)->ack_seq_be),
-								   PB_TCP_PAYLOAD_LEN(p->buf)); */
-								if (queue != conn->head[3] && (PB_TCP_HDR_HAS_SYN(p->buf) || PB_TCP_HDR_HAS_FIN(p->buf) || PB_TCP_PAYLOAD_LEN(p->buf)))
-									__iip_enqueue_obj(conn->head[2], p, 0);
-								else
-									__iip_free_pb(s, p, opaque);
-							}
-						}
-					}
-					__iip_assert(conn->seq_next_expected == __iip_ntohl(conn->ack_seq_be));
 				}
 			}
 		}
-		{ /* close tcp connections */
-			struct iip_tcp_conn *conn, *_conn_n;
-			__iip_q_for_each_safe(s->tcp.closed_conns, conn, _conn_n, 0) {
-				iip_ops_tcp_closed(conn, conn->local_mac, conn->local_ip4_be, conn->local_port_be,
-						conn->peer_mac, conn->peer_ip4_be, conn->peer_port_be,
-						conn->opaque, opaque);
+		if ((II_PB(pb_id).tcp.flags & II_TCP_FLAG_SYN) && !mss_set)
+			II_TCP_CONN(conn_id).mss = 536;
+		if (ii_tcp_hdr_has_syn(pb_id) && II_PB(pb_id).tcp.payload_len && !(II_PB(pb_id).tcp.info_flags & II_PB_FLAGS_TCP_FASTOPEN_VALID))
+			II_PB(pb_id).tcp.dec_tail = II_PB(pb_id).tcp.payload_len;
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid_read(src_mac + (0 .. II_ETH_ADDR_LEN - 1));
+	requires \valid_read(dst_mac + (0 .. II_ETH_ADDR_LEN - 1));
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	assigns II_TCP_CONN(conn_id);
+ */
+static void ii_ipv4_tcp_conn_init(IIP_MEM_P w, IIP_TCP_CONN_P conn_id,
+		uint8_t src_mac[II_ETH_ADDR_LEN], uint32_t src_ipv4_be, uint16_t src_port_be,
+		uint8_t dst_mac[II_ETH_ADDR_LEN], uint32_t dst_ipv4_be, uint16_t dst_port_be,
+		uint32_t seq_next_expected_be)
+{
+	II_TCP_CONN(conn_id).src_mac[0] = src_mac[0];
+	II_TCP_CONN(conn_id).src_mac[1] = src_mac[1];
+	II_TCP_CONN(conn_id).src_mac[2] = src_mac[2];
+	II_TCP_CONN(conn_id).src_mac[3] = src_mac[3];
+	II_TCP_CONN(conn_id).src_mac[4] = src_mac[4];
+	II_TCP_CONN(conn_id).src_mac[5] = src_mac[5];
+	II_TCP_CONN(conn_id).dst_mac[0] = dst_mac[0];
+	II_TCP_CONN(conn_id).dst_mac[1] = dst_mac[1];
+	II_TCP_CONN(conn_id).dst_mac[2] = dst_mac[2];
+	II_TCP_CONN(conn_id).dst_mac[3] = dst_mac[3];
+	II_TCP_CONN(conn_id).dst_mac[4] = dst_mac[4];
+	II_TCP_CONN(conn_id).dst_mac[5] = dst_mac[5];
+	II_TCP_CONN(conn_id).src_ip[0] = ii_ntohl(src_ipv4_be);
+	II_TCP_CONN(conn_id).dst_ip[0] = ii_ntohl(dst_ipv4_be);
+	II_TCP_CONN(conn_id).src_port = ii_ntohs(src_port_be);
+	II_TCP_CONN(conn_id).dst_port = ii_ntohs(dst_port_be);
+	II_TCP_CONN(conn_id).flags = 0;
+	II_TCP_CONN(conn_id).state = II_TCP_STATE_SYN_RECVD;
+	II_TCP_CONN(conn_id).dup_ack_received = 0;
+	II_TCP_CONN(conn_id).retrans_cnt = 0;
+	II_TCP_CONN(conn_id).retrans_r1 = 3;
+	II_TCP_CONN(conn_id).retrans_r2 = 12; /* retransmission must continue longer than 180 seconds */
+	II_TCP_CONN(conn_id).rx_cnt = 0;
+	II_TCP_CONN(conn_id).my_ws = 0;
+	II_TCP_CONN(conn_id).ws = 0;
+	II_TCP_CONN(conn_id).diffserv = 0;
+	II_TCP_CONN(conn_id).mss = IIP_CONF_TCP_INIT_MSS;
+	II_TCP_CONN(conn_id).path_mtu = 1360; /* TODO */
+	II_TCP_CONN(conn_id).seq_next_expected = ii_ntohl(seq_next_expected_be);
+	II_TCP_CONN(conn_id).ack_seq_pushed = 0;
+	II_TCP_CONN(conn_id).ack_seq_xmitted = 0;
+	II_TCP_CONN(conn_id).iss = w->tcp.iss;
+	II_TCP_CONN(conn_id).ts = 0;
+	II_TCP_CONN(conn_id).retx_bytes = 0;
+	II_TCP_CONN(conn_id).seq = II_TCP_CONN(conn_id).iss;
+	II_TCP_CONN(conn_id).ack_seq = 0;
+	II_TCP_CONN(conn_id).acked_seq = II_TCP_CONN(conn_id).iss;
+	II_TCP_CONN(conn_id).flow_win = 0;
+	II_TCP_CONN(conn_id).peer_win = 0;
+	II_TCP_CONN(conn_id).peer_win_seq = 0;
+	II_TCP_CONN(conn_id).peer_win_ack = 0;
+	II_TCP_CONN(conn_id).max_peer_win = 0;
+	II_TCP_CONN(conn_id).sent_seq = II_TCP_CONN(conn_id).iss;
+	II_TCP_CONN(conn_id).sent_seq_when_loss_detected = 0;
+	II_TCP_CONN(conn_id).fin_ack_seq = 0;
+	II_TCP_CONN(conn_id).time_wait_ts_ms = 0;
+	II_TCP_CONN(conn_id).keepalive_ts = 0;
+	II_TCP_CONN(conn_id).keepalive_interval_ms = 7200000;
+	II_TCP_CONN(conn_id).rto_ms = 0;
+	II_TCP_CONN(conn_id).rto_expire = UINT16_MAX;
+	II_TCP_CONN(conn_id).snd_sws_ts = 0;
+	II_TCP_CONN(conn_id).probe_ts = 0;
+	II_TCP_CONN(conn_id).probe_rto_ms = 0;
+	II_TCP_CONN(conn_id).tx_ring.head = II_TCP_CONN(conn_id).tx_ring.tail = 0;
+	II_TCP_CONN(conn_id).sent_ring.head = II_TCP_CONN(conn_id).sent_ring.tail = 0;
+	II_TCP_CONN(conn_id).pending_ring.head = II_TCP_CONN(conn_id).pending_ring.tail = 0;
+	II_TCP_CONN(conn_id).sack.cnt = 0;
+	II_TCP_CONN(conn_id).buf.capacity = IIP_CONF_TCP_RX_BUF_CAPACITY;
+	II_TCP_CONN(conn_id).buf.used = 0;
+	II_TCP_CONN(conn_id).buf.adv_cnt = 0;
+	II_TCP_CONN(conn_id).rtt.srtt = 0;
+	II_TCP_CONN(conn_id).rtt.rttvar = 0;
+	II_TCP_CONN(conn_id).cc.win = 10;
+	II_TCP_CONN(conn_id).cc.ssthresh = 65535;
+	II_TCP_CONN(conn_id).cc.acked_bytes = 0;
+	II_TCP_CONN(conn_id).fastopen_cookie.len = 0;
+	IIP_OPS_TCP_CONN_INIT();
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \valid_read(src_mac + (0 .. II_ETH_ADDR_LEN - 1));
+	requires \valid_read(dst_mac + (0 .. II_ETH_ADDR_LEN - 1));
+	requires 0 < cnt ==> \valid(pkt + (0 .. cnt - 1));
+	requires 0 < fastopen_cookie_len ==> \valid_read(fastopen_cookie_buf + (0 .. fastopen_cookie_len - 1));
+	requires 0 < cnt && 0 < fastopen_cookie_len ==>
+		\separated(w, src_mac, dst_mac, pkt + (0 .. cnt - 1), fastopen_cookie_buf + (0 .. fastopen_cookie_len - 1), opaque);
+	requires 0 < cnt && 0 == fastopen_cookie_len ==>
+		\separated(w, src_mac, dst_mac, pkt + (0 .. cnt - 1), opaque);
+	requires 0 == cnt && 0 < fastopen_cookie_len ==>
+		\separated(w, src_mac, dst_mac, fastopen_cookie_buf + (0 .. fastopen_cookie_len - 1), opaque);
+	requires 0 == cnt && 0 == fastopen_cookie_len ==>
+		\separated(w, src_mac, dst_mac, opaque);
+	assigns *w, *opaque;
+	*/
+static int iip_tcp_ipv4_ethernet_connect(IIP_MEM_P w,
+		uint8_t src_mac[II_ETH_ADDR_LEN], uint32_t src_ipv4_be, uint16_t src_port_be,
+		uint8_t dst_mac[II_ETH_ADDR_LEN], uint32_t dst_ipv4_be, uint16_t dst_port_be,
+		IIP_PKT_P *pkt, IIP_PKT_CNT_T cnt, uint8_t *fastopen_cookie_buf, uint8_t fastopen_cookie_len,
+		IIP_OPAQUE_P opaque)
+{
+	{
+		uint32_t dst = ii_ntohl(dst_ipv4_be);
+		if (dst == 0xffffffff) /* limited broadcast */
+			return -1;
+		if (dst >> 24 == 0) /* 0.0.0.0/8 */
+			return -1;
+		if (dst >> 28 == 0xe) /* multicast Class D */
+			return -1;
+		if (dst >> 28 == 0xf) /* Class E */
+			return -1;
+	}
+	{
+		IIP_TCP_CONN_P conn_id;
+		{
+			enum iip_rc rc = ii_alloc_tcp_conn(&w->tcp_conns, &conn_id);
+			if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return -1;
+			}
+			if (w->tcp.used_conns.cnt >= II_CONF_POOL_NUM_TCP_CONN) {
+				if (ii_free_tcp_conn(&w->tcp_conns, conn_id) != IIP_ERR_OK) {
+					IIP_OPS_ERROR_FATAL_SYS(); return -1;
+				}
+				IIP_OPS_ERROR_FATAL_SYS(); return -1;
+			}
+			w->tcp.used_conns.conn_id[w->tcp.used_conns.cnt++] = ii_idx_tcp_conn(&w->tcp_conns, conn_id);
+			ii_ipv4_tcp_conn_init(w, conn_id,
+					src_mac,
+					src_ipv4_be,
+					src_port_be,
+					dst_mac,
+					dst_ipv4_be,
+					dst_port_be,
+					0);
+			II_HOOK_TCP_IPV4_ETHERNET_CONNECT();
+			II_TCP_CONN(conn_id).flow_win = 0xffffffff;
+			II_TCP_CONN(conn_id).peer_win = 0xffff;
+			II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_OPT_WS;
+			II_TCP_CONN(conn_id).my_ws = 7;
+			II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_OPT_SET_TS;
+			if (fastopen_cookie_len) {
+				if (fastopen_cookie_len > sizeof(II_TCP_CONN(conn_id).fastopen_cookie.buf)) {
+					II_TCP_CONN(conn_id).state = II_TCP_STATE_CLOSED;
+					II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_CLOSING;
+					return -1;
+				}
 				{
 					uint8_t i;
-					for (i = 0; i < 5; i++) {
-						struct pb *p, *_n;
-						__iip_q_for_each_safe(conn->head[i], p, _n, 0) {
-							__iip_assert(p->pkt);
-							__iip_dequeue_obj(conn->head[i], p, 0);
-							__iip_free_pb(s, p, opaque);
+					/*@
+					  loop invariant 0 <= i <= fastopen_cookie_len <= sizeof(II_TCP_CONN(conn_id).fastopen_cookie.buf);
+					  loop assigns i, II_TCP_CONN(conn_id).fastopen_cookie.buf[0 .. sizeof(II_TCP_CONN(conn_id).fastopen_cookie.buf) - 1];
+					  loop variant fastopen_cookie_len - i;
+					 */
+					for (i = 0; i < fastopen_cookie_len; i++)
+						II_TCP_CONN(conn_id).fastopen_cookie.buf[i] = fastopen_cookie_buf[i];
+					II_TCP_CONN(conn_id).fastopen_cookie.len = fastopen_cookie_len;
+					if (cnt > II_CONF_IPV4_FRAG_CNT_MAX) {
+						II_TCP_CONN(conn_id).state = II_TCP_STATE_CLOSED;
+						II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_CLOSING;
+						return -1;
+					}
+					if (ii_tcp_send(w, conn_id, II_TCP_FLAG_SYN, pkt, cnt, opaque) != IIP_ERR_OK) {
+						II_TCP_CONN(conn_id).state = II_TCP_STATE_CLOSED;
+						II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_CLOSING;
+						return -1;
+					}
+				}
+			} else {
+				if (ii_tcp_tx_push_control(w, conn_id, II_TCP_FLAG_SYN) != IIP_ERR_OK) {
+					II_TCP_CONN(conn_id).state = II_TCP_STATE_CLOSED;
+					II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_CLOSING;
+					return -1;
+				}
+			}
+			II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_APP_ACCEPTED;
+			ii_tcp_conn_set_state(conn_id, II_TCP_STATE_SYN_SENT);
+			return 0;
+		}
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid_read(pb_id);
+	requires \separated(pb_id, opaque);
+	assigns \nothing;
+ */
+static enum iip_rc ii_tcp_rx_csum_check(II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	{
+		IIP_OPS_TCP_RX_CHECKSUM();
+	}
+	return ii_ipv4_l4_input__csum_with_pseudo(pb_id, opaque);
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid_read(conn_id);
+	requires \valid_read(pb_id);
+	requires \separated(conn_id, pb_id, opaque);
+	assigns *opaque;
+ */
+static enum iip_rc ii_ipv4_tcp_input__inner3_found(IIP_TCP_CONN_P conn_id, II_PB_P pb_id,
+		uint32_t dst_ipv4_be, uint32_t src_ipv4_be, uint8_t l4_hdr_off, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(!ii_call_pkt_valid(II_PB(pb_id).part_pkt[0].p, opaque))) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (II_TCP_CONN(conn_id).state == II_TCP_STATE_SYN_SENT
+			|| (II_TCP_CONN(conn_id).state == II_TCP_STATE_SYN_RECVD && !ii_tcp_hdr_has_syn(pb_id))) {
+		if (ii_tcp_hdr_has_ack(pb_id)) { /* check invalid ack */
+			if (!(ii_seq_ordered(II_TCP_CONN(conn_id).acked_seq, II_PB(pb_id).tcp.ack_seq)
+						&& (II_PB(pb_id).tcp.ack_seq == II_TCP_CONN(conn_id).sent_seq
+							|| ii_seq_ordered(II_PB(pb_id).tcp.ack_seq, II_TCP_CONN(conn_id).sent_seq)))) { /* this has to be checked before the subsequent procedure for syn handling */
+				if (IE_UNLIKELY(!ii_tcp_hdr_has_rst(pb_id))) {
+					if (IE_UNLIKELY(ii_tcp_send_rst_immediate(
+									&II_PB(pb_id).part_pkt[0].head[0], dst_ipv4_be, ii_extract_tcp_dst_be(&II_PB(pb_id).part_pkt[0].head[l4_hdr_off]),
+									&II_PB(pb_id).part_pkt[0].head[II_ETH_ADDR_LEN], src_ipv4_be, ii_extract_tcp_src_be(&II_PB(pb_id).part_pkt[0].head[l4_hdr_off]),
+									ii_extract_tcp_ack_seq_be(&II_PB(pb_id).part_pkt[0].head[l4_hdr_off]),
+									0, 0,
+									opaque) != IIP_ERR_OK)) {
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+				}
+				return IIP_ERR_INVALID_RX;
+			}
+		}
+	}
+	if (II_TCP_CONN(conn_id).state == II_TCP_STATE_SYN_SENT) {
+		if (!ii_tcp_hdr_has_syn(pb_id) && !ii_tcp_hdr_has_rst(pb_id))
+			return IIP_ERR_INVALID_RX;
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \valid(conn_id_ret);
+	requires \separated(w, conn_id_ret, opaque);
+	requires l4_hdr_off <= II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL + 40;
+	assigns *w;
+	assigns *conn_id_ret \from w;
+	ensures \result == IIP_ERR_OK ==> (*conn_id_ret == NULL) || (\exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == *conn_id_ret));
+ */
+static enum iip_rc ii_ipv4_tcp_input__inner3_has_syn(IIP_MEM_P w, IIP_TCP_CONN_P *conn_id_ret, II_PB_P pb_id,
+		uint32_t dst_ipv4_be, uint32_t src_ipv4_be, uint8_t l4_hdr_off, IIP_OPAQUE_P opaque)
+{
+	bool iip_ret_bool;
+	IIP_OPS_TCP_ACCEPT();
+	if (iip_ret_bool) {
+		IIP_TCP_CONN_P conn_id;
+		enum iip_rc rc = ii_alloc_tcp_conn(&w->tcp_conns, &conn_id);
+		if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+			if (rc == IIP_ERR_FATAL_MEM) {
+				*conn_id_ret = NULL;
+				return IIP_ERR_OK;
+			} else {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+		if (w->tcp.used_conns.cnt >= II_CONF_POOL_NUM_TCP_CONN) {
+			if (ii_free_tcp_conn(&w->tcp_conns, conn_id) != IIP_ERR_OK) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		w->tcp.used_conns.conn_id[w->tcp.used_conns.cnt++] = ii_idx_tcp_conn(&w->tcp_conns, conn_id);
+		ii_ipv4_tcp_conn_init(w, conn_id,
+				&II_PB(pb_id).part_pkt[0].head[0],
+				dst_ipv4_be,
+				ii_read_uint16(&II_PB(pb_id).part_pkt[0].head[l4_hdr_off + 2]),
+				&II_PB(pb_id).part_pkt[0].head[6],
+				src_ipv4_be,
+				ii_read_uint16(&II_PB(pb_id).part_pkt[0].head[l4_hdr_off]),
+				ii_read_uint32(&II_PB(pb_id).part_pkt[0].head[l4_hdr_off + 4]));
+		if (II_PB(pb_id).tcp.info_flags & II_PB_FLAGS_TCP_OPT_HAS_TS)
+			II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_OPT_SET_TS;
+		else
+			II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_OPT_SET_TS;
+		*conn_id_ret = conn_id;
+	} else
+		*conn_id_ret = NULL;
+	return IIP_ERR_OK;
+	{ /* unused */
+		(void) opaque;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid_read(pb_id);
+	requires \separated(pb_id, opaque);
+	requires l4_hdr_off <= II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL + 40;
+	assigns *opaque;
+ */
+static enum iip_rc ii_ipv4_tcp_input__inner3_full(II_PB_P pb_id,
+		uint32_t dst_ipv4_be, uint32_t src_ipv4_be, uint8_t l4_hdr_off, IIP_OPAQUE_P opaque)
+{
+	/* we do not send rst if packets are sent to non-listening ports */
+	if (IE_UNLIKELY(!ii_tcp_hdr_has_ack(pb_id) && !ii_tcp_hdr_has_syn(pb_id) && !ii_tcp_hdr_has_rst(pb_id))) {
+		bool iip_ret_bool;
+		IIP_OPS_TCP_ACCEPT();
+		if (iip_ret_bool) {
+			return IIP_ERR_INVALID_RX;
+		}
+	}
+	if (IE_UNLIKELY(!ii_tcp_hdr_has_rst(pb_id))) {
+		if (IE_UNLIKELY(ii_tcp_send_rst_immediate(
+						&II_PB(pb_id).part_pkt[0].head[0], dst_ipv4_be, ii_extract_tcp_dst_be(&II_PB(pb_id).part_pkt[0].head[l4_hdr_off]),
+						&II_PB(pb_id).part_pkt[0].head[II_ETH_ADDR_LEN], src_ipv4_be, ii_extract_tcp_src_be(&II_PB(pb_id).part_pkt[0].head[l4_hdr_off]),
+						ii_tcp_hdr_has_ack(pb_id) ? ii_extract_tcp_ack_seq_be(&II_PB(pb_id).part_pkt[0].head[l4_hdr_off]) : 0,
+						ii_tcp_hdr_has_ack(pb_id) ? 0 : ii_htonl(ii_tcp_seq_re_raw(pb_id)),
+						!ii_tcp_hdr_has_ack(pb_id),
+						opaque) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+	}
+	return IIP_ERR_INVALID_RX;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \valid(conn_id_p);
+	requires \separated(w, conn_id_p, opaque);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires found ==> \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == *conn_id_p);
+	requires !found ==> *conn_id_p == NULL;
+	requires l4_hdr_off <= II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL + 40;
+	assigns *w;
+	assigns *conn_id_p \from w;
+	ensures \result == IIP_ERR_OK ==> (*conn_id_p == NULL) || (\exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == *conn_id_p));
+ */
+static enum iip_rc ii_ipv4_tcp_input__inner3_step1(IIP_MEM_P w, IIP_TCP_CONN_P *conn_id_p, II_PB_P pb_id,
+		uint32_t src_ipv4_be, uint32_t dst_ipv4_be, uint8_t l4_hdr_off, bool found, IIP_OPAQUE_P opaque)
+{
+	IIP_TCP_CONN_P conn_id = *conn_id_p;
+	/*@ assert (conn_id == NULL) || (\exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id)); */
+	if (ii_tcp_hdr_has_syn(pb_id)) {
+		if (IE_UNLIKELY(ii_tcp_hdr_has_fin(pb_id) && !ii_tcp_hdr_has_rst(pb_id)))
+			return IIP_ERR_INVALID_RX;
+		if (found) {
+			/*@ assert \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id); */
+			if (II_TCP_CONN(conn_id).state == II_TCP_STATE_SYN_SENT
+					&& ii_tcp_hdr_has_rst(pb_id)
+					&& !ii_tcp_hdr_has_ack(pb_id))
+				return IIP_ERR_INVALID_RX;
+			if (II_TCP_CONN(conn_id).state != II_TCP_STATE_SYN_SENT
+					&& II_TCP_CONN(conn_id).state != II_TCP_STATE_SYN_RECVD
+					&& !ii_tcp_hdr_has_rst(pb_id)) {
+				II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_ACK_PENDING;
+				return IIP_ERR_INVALID_RX;
+			}
+		} else { /* not found */
+			if (IE_UNLIKELY(ii_tcp_hdr_has_rst(pb_id)))
+				return IIP_ERR_INVALID_RX;
+			else if (IE_UNLIKELY(ii_tcp_hdr_has_ack(pb_id))) {
+				IIP_OPS_DEBUG_PRINTF("WARNING: got syn-ack for non-existing connection, maybe RSS sterring would be wrong\n");
+				return IIP_ERR_OK;
+			} else {
+				IIP_TCP_CONN_P conn_id_ret;
+				{
+					enum iip_rc rc = ii_ipv4_tcp_input__inner3_has_syn(w, &conn_id_ret, pb_id,
+							dst_ipv4_be, src_ipv4_be, l4_hdr_off, opaque);
+					if (IE_UNLIKELY(rc != IIP_ERR_OK))
+						return rc;
+				}
+				conn_id = conn_id_ret;
+				/*@ assert (conn_id == NULL) || (\exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id)); */
+			}
+		}
+		/*@ assert conn_id == NULL ==> !found; */
+		if (found &&
+				(II_TCP_CONN(conn_id).state == II_TCP_STATE_SYN_SENT || II_TCP_CONN(conn_id).state == II_TCP_STATE_SYN_RECVD))
+			II_TCP_CONN(conn_id).seq_next_expected = ii_tcp_seq_le_raw(pb_id);
+	}
+	/*@ assert (conn_id == NULL) || (\exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id)); */
+	*conn_id_p = conn_id;
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires (conn_id == NULL) || (\exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id));
+	requires \separated(w, opaque);
+	requires l4_hdr_off <= II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL + 40;
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_ipv4_tcp_input__inner3_step2(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, II_PB_P pb_id,
+		uint32_t src_ipv4_be, uint32_t dst_ipv4_be, uint8_t l4_hdr_off, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(conn_id == NULL))
+		return ii_ipv4_tcp_input__inner3_full(pb_id, dst_ipv4_be, src_ipv4_be, l4_hdr_off, opaque);
+	if (IE_UNLIKELY(!ii_tcp_hdr_has_ack(pb_id) && !ii_tcp_hdr_has_syn(pb_id) && !ii_tcp_hdr_has_rst(pb_id)))
+		return IIP_ERR_INVALID_RX;
+	II_PB(pb_id).tcp.rx_cnt = II_TCP_CONN(conn_id).rx_cnt++;
+	if (ii_ipv4_tcp_input__parse_opt(conn_id, pb_id, opaque) != IIP_ERR_OK)
+		return IIP_ERR_INVALID_RX;
+	if (ii_tcp_hdr_has_syn(pb_id)
+			&& (II_TCP_CONN(conn_id).state == II_TCP_STATE_SYN_SENT
+				|| II_TCP_CONN(conn_id).state == II_TCP_STATE_SYN_RECVD)) {
+		if (II_PB(pb_id).tcp.info_flags & II_PB_FLAGS_TCP_OPT_HAS_WS) {
+			II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_OPT_WS;
+			II_TCP_CONN(conn_id).my_ws = 7;
+			II_TCP_CONN(conn_id).ws = II_PB(pb_id).tcp.opt.ws;
+			if (II_TCP_CONN(conn_id).ws > 14)
+				II_TCP_CONN(conn_id).ws = 14;
+		} else if (II_TCP_CONN(conn_id).state == II_TCP_STATE_SYN_SENT) {
+			II_TCP_CONN(conn_id).flags &= ~II_TCP_CONN_FLAGS_OPT_WS;
+			II_TCP_CONN(conn_id).my_ws = 0;
+			II_TCP_CONN(conn_id).ws = 0;
+		}
+	}
+	return ii_tcp_rx_push(w, conn_id, pb_id, opaque);
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \separated(w, opaque);
+	requires l4_hdr_off <= II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL + 40;
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_ipv4_tcp_input__inner3(IIP_MEM_P w, II_PB_P pb_id,
+		uint32_t src_ipv4_be, uint32_t dst_ipv4_be, uint8_t l4_hdr_off, IIP_OPAQUE_P opaque)
+{
+	IIP_TCP_CONN_P conn_id;
+	{
+		bool found = ii_ipv4_tcp_conn_lookup(w,
+				ii_extract_ipv4_dst_be(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]),
+				ii_extract_tcp_dst_be(&II_PB(pb_id).part_pkt[0].head[l4_hdr_off]),
+				ii_extract_ipv4_src_be(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]),
+				ii_extract_tcp_src_be(&II_PB(pb_id).part_pkt[0].head[l4_hdr_off]),
+				&conn_id);
+		/*@ assert found == true ==> \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id); */
+		if (found) {
+			/*@ assert found == true; */
+			/*@ assert \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id); */
+			if (II_TCP_CONN(conn_id).state == II_TCP_STATE_CLOSED)
+				return IIP_ERR_OK; /* do nothing */
+			else {
+				enum iip_rc rc = ii_ipv4_tcp_input__inner3_found(conn_id, pb_id,
+						dst_ipv4_be, src_ipv4_be, l4_hdr_off, opaque);
+				if (IE_UNLIKELY(rc != IIP_ERR_OK))
+					return rc;
+			}
+		}
+		{
+			enum iip_rc rc = ii_ipv4_tcp_input__inner3_step1(w, &conn_id, pb_id, src_ipv4_be, dst_ipv4_be, l4_hdr_off, found, opaque);
+			if (rc != IIP_ERR_OK)
+				return rc;
+		}
+	}
+	return ii_ipv4_tcp_input__inner3_step2(w, conn_id, pb_id, src_ipv4_be, dst_ipv4_be, l4_hdr_off, opaque);
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_ipv4_tcp_input__inner2(IIP_MEM_P w, II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	uint8_t l4_hdr_off = II_ETH_HDR_LEN + ii_extract_ipv4_hdr_len(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]);
+	ii_tcp_pb_init__base(pb_id, l4_hdr_off);
+	if (ii_tcp_pb_init__payload_len(pb_id) != IIP_ERR_OK)
+		return IIP_ERR_INVALID_RX;
+	{
+		uint32_t src_ipv4_be = ii_extract_ipv4_src_be(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]);
+		uint32_t dst_ipv4_be = ii_extract_ipv4_dst_be(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]);
+		return ii_ipv4_tcp_input__inner3(w, pb_id, src_ipv4_be, dst_ipv4_be, l4_hdr_off, opaque);
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_ipv4_tcp_input__inner1(IIP_MEM_P w, II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	{
+		enum iip_rc rc = ii_tcp_rx_csum_check(pb_id, opaque);
+		if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+			if (rc == IIP_ERR_INVALID_RX)
+				return IIP_ERR_INVALID_RX;
+			else {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+	}
+	return ii_ipv4_tcp_input__inner2(w, pb_id, opaque);	
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_ipv4_tcp_input(IIP_MEM_P w, II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	uint32_t ipv4_be = ii_ntohl(ii_extract_ipv4_src_be(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]));
+	if (ipv4_be >> 28 == 0xe) /* 224.0.0.0/4 */
+		return IIP_ERR_INVALID_RX;
+	{
+		bool iip_ret_bool;
+		IIP_OPS_IPV4_TCP_INPUT_FILTER();
+		if (iip_ret_bool)
+			return IIP_ERR_INVALID_RX;
+	}
+	return ii_ipv4_tcp_input__inner1(w, pb_id, opaque);
+}
+
+/*
+ * ---------------------------------------
+ *  udp
+ * ---------------------------------------
+ */
+
+/*@
+	requires \valid_read(opaque);
+	requires \valid_read(pb_id);
+	requires \separated(pb_id, opaque);
+	assigns \nothing;
+ */
+static enum iip_rc ii_udp_rx_csum_check(II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	{
+		IIP_OPS_UDP_RX_CHECKSUM();
+	}
+	return ii_ipv4_l4_input__csum_with_pseudo(pb_id, opaque);
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_ipv4_udp_input(IIP_MEM_P w, II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(!ii_call_pkt_valid(II_PB(pb_id).part_pkt[0].p, opaque))) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		bool iip_ret_bool;
+		IIP_OPS_UDP_ACCEPT();
+		if (iip_ret_bool) {
+			IIP_PKT_LEN_T ipv4_payload_len;
+			if (IE_UNLIKELY(ii_pb_ipv4_payload_len(pb_id, &ipv4_payload_len) != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			} else {
+				if (IE_UNLIKELY(ipv4_payload_len < II_UDP_HDR_LEN))
+					return IIP_ERR_INVALID_RX;
+				{
+					uint8_t udp_hdr[II_UDP_HDR_LEN];
+					{
+						IIP_PKT_LEN_T copied_len;
+						if (IE_UNLIKELY(ii_pb_ipv4_payload_copy(pb_id,
+										0, udp_hdr, II_UDP_HDR_LEN, &copied_len, opaque) != IIP_ERR_OK)) {
+							IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+						}
+						if (IE_UNLIKELY(copied_len != II_UDP_HDR_LEN)) {
+							IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+						}
+						{
+							uint16_t csum = ii_read_uint16(&udp_hdr[6]);
+							if (csum) {
+								if (IE_UNLIKELY(ii_udp_rx_csum_check(pb_id, opaque) != IIP_ERR_OK))
+									return IIP_ERR_INVALID_RX;
+							}
+						}
+						{
+							uint16_t data_len = ii_ntohs(ii_read_uint16(&udp_hdr[4]));
+							if (data_len != ipv4_payload_len)
+								return IIP_ERR_INVALID_RX;
+							{
+								int iip_ret_int;
+								IIP_OPS_UDP_PAYLOAD();
+								if (IE_UNLIKELY(iip_ret_int)) {
+									IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+								}
+							}
 						}
 					}
 				}
-				__iip_dequeue_obj(s->tcp.closed_conns, conn, 0);
-				__iip_memset(conn, 0, sizeof(struct iip_tcp_conn));
-				__iip_enqueue_obj(s->pool.conn, conn, 0);
 			}
+		} else {
+			if (IE_UNLIKELY(ii_icmp_error_send(pb_id, 3 /* unreachable */, 3 /* closed udp port */, 0, opaque) != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			return IIP_ERR_INVALID_RX;
 		}
 	}
-	iip_ops_l2_flush(opaque);
-	*next_us = _next_us;
-#if 0
+	return IIP_ERR_OK;
+	{ /* unused */
+		(void) w;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \valid_read(src_mac + (0 .. II_ETH_ADDR_LEN - 1));
+	requires \valid_read(dst_mac + (0 .. II_ETH_ADDR_LEN - 1));
+	requires 0 < buf_len ==> \valid_read(buf + (0 .. buf_len - 1));
+	requires 0 < buf_len ==> \separated(w,
+		src_mac + (0 .. II_ETH_ADDR_LEN - 1),
+		dst_mac + (0 .. II_ETH_ADDR_LEN - 1),
+		buf + (0 .. buf_len - 1),
+		opaque);
+	requires buf_len == 0 ==> \separated(w,
+		src_mac + (0 .. II_ETH_ADDR_LEN - 1),
+		dst_mac + (0 .. II_ETH_ADDR_LEN - 1),
+		opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc iip_udp_ipv4_ethernet_send_copy(IIP_MEM_P w,
+		uint8_t src_mac[II_ETH_ADDR_LEN], uint32_t src_ipv4_be, uint16_t src_port_be,
+		uint8_t dst_mac[II_ETH_ADDR_LEN], uint32_t dst_ipv4_be, uint16_t dst_port_be,
+		uint8_t diffserv,
+		uint8_t *buf, uint16_t buf_len, IIP_OPAQUE_P opaque)
+{
+	uint8_t udp_hdr[II_UDP_HDR_LEN];
+	ii_write_uint16(udp_hdr + 0, src_port_be);
+	ii_write_uint16(udp_hdr + 2, dst_port_be);
+	ii_write_uint16(udp_hdr + 4, ii_htons(II_UDP_HDR_LEN + buf_len));
+	udp_hdr[6] = 0;
+	udp_hdr[7] = 0;
 	{
-		uint32_t now = __iip_now_in_ms(opaque);
-		if (1000U < now - s->monitor.prev_print_ts) {
-			IIP_OPS_DEBUG_PRINTF("tcp rx %u keep-alive %u, dup-ack %u, win-update %u, tx %u re-tx %u (stop fc %u cc %u th %u)\n",
-				s->monitor.tcp.rx_pkt,
-				s->monitor.tcp.rx_pkt_keepalive,
-				s->monitor.tcp.rx_pkt_dupack,
-				s->monitor.tcp.rx_pkt_winupdate,
-				s->monitor.tcp.tx_pkt,
-				s->monitor.tcp.tx_pkt_re,
-				s->monitor.tcp.fc_stop,
-				s->monitor.tcp.cc_stop,
-				s->monitor.tcp.th_stop);
-			__iip_memset(&s->monitor, 0, sizeof(s->monitor));
+		uint8_t pseudo_hdr_ipv4[12];
+		ii_write_uint32(pseudo_hdr_ipv4 + 0, src_ipv4_be);
+		ii_write_uint32(pseudo_hdr_ipv4 + 4, dst_ipv4_be);
+		pseudo_hdr_ipv4[8] = 0;
+		pseudo_hdr_ipv4[9] = 17;
+		ii_write_uint16(pseudo_hdr_ipv4 + 10, ii_htons(II_UDP_HDR_LEN + buf_len));
+		{
+			const uint8_t *buf_ptr[3];
+			IIP_PKT_LEN_T len[3];
+			buf_ptr[0] = pseudo_hdr_ipv4;
+			len[0] = sizeof(pseudo_hdr_ipv4);
+			buf_ptr[1] = udp_hdr;
+			len[1] = II_UDP_HDR_LEN;
+			buf_ptr[2] = buf;
+			len[2] = buf_len;
 			{
-				struct iip_tcp_conn *conn, *_conn_n;
-				__iip_q_for_each_safe(s->tcp.conns, conn, _conn_n, 0) {
-					IIP_OPS_DEBUG_PRINTF("tcp %p fc-win %u (win %u ws %u) cc-win %u (win %u) acked %u (unacked %u)\n",
-							conn,
-							(uint32_t) conn->peer_win << conn->ws,
-							(uint32_t) conn->peer_win,
-							conn->ws,
-							(uint32_t) conn->cc.win * 0x0000ffffU,
-							conn->cc.win,
-							conn->acked_seq,
-							__iip_ntohl(conn->seq_be) - conn->acked_seq);
+				bool iip_ret_bool;
+				IIP_OPS_UDP_TX_SKIP_SW_CHECKSUM();
+				if (!iip_ret_bool) {
+					ii_write_uint16(&udp_hdr[6], ii_htons(ii_csum16(buf_ptr, len, 3, 0)));
+					{
+						uint16_t csum = ii_read_uint16(&udp_hdr[6]);
+						if (!csum)
+							ii_write_uint16(&udp_hdr[6], 0xffff);
+					}
 				}
 			}
-			s->monitor.prev_print_ts = now;
+			{
+				return ii_ipv4_send_ethernet(src_mac, src_ipv4_be, dst_mac, dst_ipv4_be, 17 /* udp */, diffserv, &buf_ptr[1], &len[1], 2, opaque);
+			}
 		}
 	}
-#endif
-	return ret;
+	{ /* unused */
+		(void) w;
+	}
 }
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->tcp_conns.array) / sizeof(w->tcp_conns.array[0]))) && (&w->tcp_conns.array[i] == conn_id);
+	requires \separated(w, opaque);
+	assigns II_TCP_CONN(conn_id);
+ */
+static int iip_tcp_rxbuf_consumed(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, IIP_TCP_SEQ_INT_T consumed, IIP_OPAQUE_P opaque)
+{
+	II_TCP_CONN(conn_id).buf.adv_cnt += consumed;
+	{
+		uint32_t l;
+		{
+			uint16_t emss;
+			if (ii_tcp_ipv4_ethernet_emss(conn_id, 12, &emss) != IIP_ERR_OK)
+				return -1;
+			l = emss;
+		}
+		if (l > II_TCP_CONN(conn_id).buf.capacity / 2)
+			l = II_TCP_CONN(conn_id).buf.capacity / 2;
+		if (l <= II_TCP_CONN(conn_id).buf.adv_cnt) {
+			II_TCP_CONN(conn_id).buf.used -= II_TCP_CONN(conn_id).buf.adv_cnt;
+			II_TCP_CONN(conn_id).buf.adv_cnt = 0;
+			II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_ACK_PENDING;
+		}
+	}
+	return 0;
+	{ /* unused */
+		(void) w;
+		(void) opaque;
+	}
+}
+
+/*
+ * ---------------------------------------
+ *  ipv4
+ * ---------------------------------------
+ */
+
+/*@
+	requires \valid(opaque);
+	requires \valid(frag);
+	assigns \nothing;
+	ensures \result == IIP_ERR_OK ==> 0 <= frag->cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+	ensures \result == IIP_ERR_OK ==> (\forall integer i; 0 < frag->cnt && 0 <= i < frag->cnt ==> f_iip_ops_pkt_valid(frag->part_pkt[i].p, opaque));
+ */
+static enum iip_rc ii_ipv4_frag_validation(struct ii_pb *frag, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(frag->cnt > II_CONF_IPV4_FRAG_CNT_MAX)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		uint16_t i;
+		/*@
+			loop invariant 0 <= i <= frag->cnt;
+			loop invariant \forall integer j; 0 <= j < i ==> f_iip_ops_pkt_valid(frag->part_pkt[j].p, opaque);
+			loop assigns i;
+			loop variant frag->cnt - i;
+		 */
+		for (i = 0; i < frag->cnt; i++) {
+			if (!ii_call_pkt_valid(frag->part_pkt[i].p, opaque))
+				return IIP_ERR_INVALID_RX;
+		}
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(frag);
+	requires \separated(frag, opaque);
+	assigns frag->cnt, *opaque;
+	ensures \result == IIP_ERR_OK ==> frag->cnt == 0;
+ */
+static enum iip_rc ii_ipv4_frag_push__discard_slot(struct ii_pb *frag, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(frag->cnt > II_CONF_IPV4_FRAG_CNT_MAX)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (!frag->cnt)
+		return IIP_ERR_OK;
+	{
+		/*@
+		  loop invariant 0 <= frag->cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+		  loop assigns frag->cnt, *opaque;
+		  loop variant frag->cnt;
+		  */
+		while (frag->cnt) {
+			if (IE_UNLIKELY(!ii_call_pkt_valid(frag->part_pkt[frag->cnt - 1].p, opaque))) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			if (IE_UNLIKELY(ii_call_pkt_free(frag->part_pkt[frag->cnt - 1].p, opaque))) {
+				IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+			}
+			frag->cnt--;
+		}
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid_read(buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1));
+	requires \valid_read(ipv4_frag + (0 .. II_CONF_IPV4_FRAG_ARRAY_LEN - 1));
+	requires \valid(slot);
+	requires \separated(slot, buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1), ipv4_frag + (0 .. II_CONF_IPV4_FRAG_ARRAY_LEN - 1));
+	assigns *slot \from buf, ipv4_frag[0 .. II_CONF_IPV4_FRAG_ARRAY_LEN - 1];
+	ensures \result == IIP_ERR_OK ==> *slot < II_CONF_IPV4_FRAG_ARRAY_LEN;
+ */
+static enum iip_rc ii_ipv4_frag_push__slot(const uint8_t *buf, struct ii_pb ipv4_frag[II_CONF_IPV4_FRAG_ARRAY_LEN], uint16_t *slot)
+{
+	int32_t i, unused = -1;
+	/*@
+		loop invariant 0 <= i <= II_CONF_IPV4_FRAG_ARRAY_LEN;
+		loop invariant -1 <= unused < II_CONF_IPV4_FRAG_ARRAY_LEN;
+		loop invariant (\forall integer j; 0 <= j < i ==> ipv4_frag[j].cnt) ==> unused == -1;
+		loop invariant unused == -1 ==> (\forall integer j; 0 <= j < i ==> ipv4_frag[j].cnt);
+		loop invariant !(\forall integer j; 0 <= j < i ==> ipv4_frag[j].cnt) ==> unused != -1;
+		loop invariant unused != -1 ==> !(\forall integer j; 0 <= j < i ==> ipv4_frag[j].cnt);
+		loop invariant unused != -1 ==> ipv4_frag[unused].cnt == 0;
+		loop assigns i, unused;
+		loop variant II_CONF_IPV4_FRAG_ARRAY_LEN - i;
+	 */
+	for (i = 0; i < II_CONF_IPV4_FRAG_ARRAY_LEN; i++) {
+		if (!ipv4_frag[i].cnt)
+			unused = i;
+		else {
+			if (ii_extract_ipv4_src_be(buf) == ii_extract_ipv4_src_be(&ipv4_frag[i].part_pkt[0].head[II_ETH_HDR_LEN])
+					&& ii_extract_ipv4_dst_be(buf) == ii_extract_ipv4_dst_be(&ipv4_frag[i].part_pkt[0].head[II_ETH_HDR_LEN])
+					&& ii_extract_ipv4_id(buf) == ii_extract_ipv4_id(&ipv4_frag[i].part_pkt[0].head[II_ETH_HDR_LEN])
+					&& ii_extract_ipv4_proto(buf) == ii_extract_ipv4_proto(&ipv4_frag[i].part_pkt[0].head[II_ETH_HDR_LEN]))
+				break;
+		}
+	}
+	if (i == II_CONF_IPV4_FRAG_ARRAY_LEN) {
+		if (IE_UNLIKELY(unused == -1)) {
+			IIP_OPS_ERROR_FATAL_MEM(); return IIP_ERR_FATAL_MEM;
+		} else {
+			*slot = unused;
+			return IIP_ERR_OK;
+		}
+	} else {
+		*slot = i;
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires 0 < cnt;
+	requires \valid(buf1 + (0 .. cnt - 1));
+	requires \valid(buf2 + (0 .. cnt - 1));
+	requires \separated(buf1 + (0 .. cnt - 1), buf2 + (0 .. cnt - 1));
+	assigns buf1[0 .. cnt - 1] \from buf2[0 .. cnt - 1];
+	assigns buf2[0 .. cnt - 1] \from buf1[0 .. cnt - 1];
+	ensures \forall integer i; 0 <= i < cnt ==>
+		buf1[i] == \old(buf2[i]) && buf2[i] == \old(buf1[i]);
+ */
+static void buf_swap(uint8_t *buf1, uint8_t *buf2, uint16_t cnt)
+{
+	uint16_t i;
+	/*@
+		loop invariant 0 <= i <= cnt;
+		loop invariant \forall integer j; 0 <= j < i ==>
+			buf1[j] == \at(buf2[j], Pre) && buf2[j] == \at(buf1[j], Pre);
+		loop invariant \forall integer j; i <= j < cnt ==>
+			buf1[j] == \at(buf1[j], Pre) && buf2[j] == \at(buf2[j], Pre);
+		loop assigns i;
+		loop assigns buf1[0 .. cnt - 1] \from buf2[0 .. cnt - 1];
+		loop assigns buf2[0 .. cnt - 1] \from buf1[0 .. cnt - 1];
+		loop variant cnt - i;
+	 */
+	for (i = 0; i < cnt; i++) {
+		uint8_t tmp = buf1[i];
+		buf1[i] = buf2[i];
+		buf2[i] = tmp;
+	}
+}
+
+/*@
+	requires n != m;
+	requires n < II_CONF_IPV4_FRAG_CNT_MAX;
+	requires m < II_CONF_IPV4_FRAG_CNT_MAX;
+	requires 1 < pb->cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+	requires \valid(pb);
+	assigns pb->part_pkt[n];
+	assigns pb->part_pkt[m];
+ */
+static void swap_pb_entry(struct ii_pb *pb, uint16_t n, uint16_t m)
+{
+	buf_swap(&pb->part_pkt[n].head[0], &pb->part_pkt[m].head[0], II_PB_DATA_HEAD_LEN);
+	{
+		uint8_t tmp = pb->part_pkt[n].head_len;
+		pb->part_pkt[n].head_len = pb->part_pkt[m].head_len;
+		pb->part_pkt[m].head_len = tmp;
+	}
+	{
+		IIP_PKT_P tmp = pb->part_pkt[n].p;
+		pb->part_pkt[n].p = pb->part_pkt[m].p;
+		pb->part_pkt[m].p = tmp;
+	}
+}
+
+/*@
+	requires \valid(pb);
+	requires 0 < pb->cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+	assigns pb->part_pkt[0 .. pb->cnt - 1];
+ */
+static enum iip_rc ii_ipv4_frag_push__ordering(struct ii_pb *pb)
+{
+	/* XXX: long timeout setting is necessary to verify this function */
+	if (pb->cnt < 2)
+		return IIP_ERR_OK;
+	{
+		uint16_t edge = pb->cnt - 1;
+		/*@
+			loop invariant 0 <= edge < pb->cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+			loop assigns edge;
+			loop assigns pb->part_pkt[0 .. pb->cnt - 1];
+			loop variant edge;
+		 */
+		while (edge > 0) {
+			uint16_t j = 0;
+			/*@
+				loop invariant 0 <= j <= edge < pb->cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+				loop assigns j;
+				loop assigns pb->part_pkt[0 .. edge];
+				loop variant edge - j;
+			 */
+			while (j < edge) {
+				if (ii_extract_ipv4_off(&pb->part_pkt[j].head[II_ETH_HDR_LEN]) > ii_extract_ipv4_off(&pb->part_pkt[j + 1].head[II_ETH_HDR_LEN])) {
+					swap_pb_entry(pb, j, j + 1);
+				}
+				j++;
+			}
+			edge--;
+		}
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid_read(pb);
+	requires 1 < pb->cnt;
+	assigns \nothing;
+ */
+static enum iip_rc ii_ipv4_frag_push__check_complete(struct ii_pb *pb)
+{
+	if (pb->cnt > II_CONF_IPV4_FRAG_CNT_MAX) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		uint16_t i, off, cnt = pb->cnt;
+		/*@
+			loop invariant 0 <= i <= cnt;
+			loop invariant 0 == i ==> off == 0;
+			loop assigns i, off;
+			loop variant cnt - i;
+		 */
+		for (i = 0, off = 0; i < cnt; i++) {
+			if (IE_UNLIKELY(ii_extract_ipv4_tot_len(&pb->part_pkt[i].head[II_ETH_HDR_LEN]) < ii_extract_ipv4_hdr_len(&pb->part_pkt[i].head[II_ETH_HDR_LEN]))) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			if (off != ii_extract_ipv4_off(&pb->part_pkt[i].head[II_ETH_HDR_LEN])) { /* not contiguous */
+				if (off > ii_extract_ipv4_off(&pb->part_pkt[i].head[II_ETH_HDR_LEN]))
+					return IIP_ERR_INVALID_RX; /* overlap */
+				if (cnt == II_CONF_IPV4_FRAG_CNT_MAX)
+					return IIP_ERR_INVALID_RX; /* incomplete and no extra space, so discard all */
+				else
+					return IIP_ERR_AGAIN; /* wait more */
+			} else { /* contiguous */
+				if ((uint32_t) off + ii_extract_ipv4_payload_len(&pb->part_pkt[i].head[II_ETH_HDR_LEN]) > 0xffff)
+					return IIP_ERR_INVALID_RX; /* invalid length, discard all */
+				else {
+					off += ii_extract_ipv4_payload_len(&pb->part_pkt[i].head[II_ETH_HDR_LEN]);
+					if (!ii_extract_ipv4_more_flag(&pb->part_pkt[i].head[II_ETH_HDR_LEN])) {
+						if (i != cnt - 1)
+							return IIP_ERR_INVALID_RX;
+						else {
+							return IIP_ERR_OK;
+						}
+					} else
+						continue;
+				}
+			}
+		}
+		/* all has more flags */
+		if (cnt == II_CONF_IPV4_FRAG_CNT_MAX)
+			return IIP_ERR_INVALID_RX; /* no extra space, so discard all */
+		else
+			return IIP_ERR_AGAIN; /* wait more */
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_ipv4_rx_push(IIP_MEM_P w, II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	enum iip_rc rc;
+	switch (ii_extract_ipv4_proto(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN])) {
+	case 1: /* icmp */
+		{
+			rc = ii_icmp_input(w, pb_id, opaque);
+		}
+		break;
+	case 6: /* tcp */ 
+		{
+			rc = ii_ipv4_tcp_input(w, pb_id, opaque);
+		}
+		break;
+	case 17: /* udp */ 
+		{
+			rc = ii_ipv4_udp_input(w, pb_id, opaque);
+		}
+		break;
+	default:
+		{
+			rc = IIP_ERR_INVALID_RX;
+		}
+		break;
+	}
+	return rc;
+}
+
+/*@
+	requires 0 < len;
+	requires \valid(dst + (0 .. len - 1));
+	requires \valid_read(src + (0 .. len - 1));
+	requires \separated(dst + (0 .. len - 1), src + (0 .. len - 1));
+	assigns dst[0 .. len - 1] \from src[0 .. len - 1];
+ */
+static void ii_byte_copy(uint8_t *dst, uint8_t *src, uint16_t len)
+{
+	uint16_t i;
+	/*@
+		loop invariant 0 <= i <= len;
+		loop assigns i, dst[0 .. len - 1];
+		loop variant len - i;
+	 */
+	for (i = 0; i < len; i++)
+		dst[i] = src[i];
+}
+
+/*@
+	requires \valid(dst);
+	requires \valid_read(src);
+	requires \separated(dst, src);
+	requires src->cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+	assigns *dst \from *src;
+ */
+static void ii_pb_base_copy(struct ii_pb *dst, struct ii_pb *src)
+{
+	dst->cnt = src->cnt;
+	{
+		uint8_t i;
+		/*@
+			loop invariant 0 <= i <= src->cnt;
+			loop assigns i;
+			loop assigns dst->part_pkt[0 .. II_CONF_IPV4_FRAG_CNT_MAX - 1].head[0 .. II_PB_DATA_HEAD_LEN - 1];
+			loop assigns dst->part_pkt[0 .. II_CONF_IPV4_FRAG_CNT_MAX - 1].head_len;
+			loop assigns dst->part_pkt[0 .. II_CONF_IPV4_FRAG_CNT_MAX - 1].p;
+			loop variant src->cnt - i;
+		 */
+		for (i = 0; i < src->cnt; i++) {
+			ii_byte_copy(dst->part_pkt[i].head, src->part_pkt[i].head, sizeof(dst->part_pkt[i].head));
+			dst->part_pkt[i].head_len = src->part_pkt[i].head_len;
+			dst->part_pkt[i].p = src->part_pkt[i].p;
+		}
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \separated(w, opaque);
+	requires slot < II_CONF_IPV4_FRAG_ARRAY_LEN;
+	requires 0 < w->ipv4_frag[slot].cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+	requires \forall integer i; 0 <= i < w->ipv4_frag[slot].cnt ==> f_iip_ops_pkt_valid(w->ipv4_frag[slot].part_pkt[i].p, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_ipv4_frag_push__to_slot_inner3_complete(IIP_MEM_P w, uint16_t slot, IIP_OPAQUE_P opaque)
+{
+	II_PB_P new_pb_id;
+	{
+		enum iip_rc rc = ii_alloc_pb(&w->pbs, &new_pb_id);
+		if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+			enum iip_rc _rc = ii_ipv4_frag_push__discard_slot(&w->ipv4_frag[slot], opaque);
+			if (_rc != IIP_ERR_OK) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+	}
+	ii_pb_base_copy(&II_PB(new_pb_id), &w->ipv4_frag[slot]);
+	w->ipv4_frag[slot].cnt = 0;
+	II_PB(new_pb_id).tcp.info_flags = 0;;
+	{
+		enum iip_rc rc = ii_ipv4_rx_push(w, new_pb_id, opaque);
+		if (!(II_PB(new_pb_id).tcp.info_flags & II_PB_FLAGS_USED)) {
+			if (IE_UNLIKELY(ii_free_pb_and_pkt(w, new_pb_id, opaque) != IIP_ERR_OK)) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+		return rc;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \separated(w, opaque);
+	requires slot < II_CONF_IPV4_FRAG_ARRAY_LEN;
+	requires 1 < w->ipv4_frag[slot].cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+	requires \forall integer i; 0 <= i < w->ipv4_frag[slot].cnt ==> f_iip_ops_pkt_valid(w->ipv4_frag[slot].part_pkt[i].p, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_ipv4_frag_push__to_slot_inner3(IIP_MEM_P w, uint16_t slot, IIP_OPAQUE_P opaque)
+{
+	switch (ii_ipv4_frag_push__check_complete(&w->ipv4_frag[slot])) {
+	case IIP_ERR_OK: /* complete */
+		return ii_ipv4_frag_push__to_slot_inner3_complete(w, slot, opaque);
+	case IIP_ERR_AGAIN: /* wait */
+		if (w->ipv4_frag[slot].cnt == II_CONF_IPV4_FRAG_CNT_MAX) {
+			enum iip_rc rc = ii_ipv4_frag_push__discard_slot(&w->ipv4_frag[slot], opaque);
+			if (rc != IIP_ERR_OK) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+		return IIP_ERR_OK;
+	case IIP_ERR_INVALID_RX: /* discard */
+		{
+			enum iip_rc rc = ii_ipv4_frag_push__discard_slot(&w->ipv4_frag[slot], opaque);
+			if (rc != IIP_ERR_OK) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+		return IIP_ERR_INVALID_RX;
+	default:
+		{
+			enum iip_rc rc = ii_ipv4_frag_push__discard_slot(&w->ipv4_frag[slot], opaque);
+			if (rc != IIP_ERR_OK) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+		}
+		{
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+	}
+
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \separated(w, opaque);
+	requires slot < II_CONF_IPV4_FRAG_ARRAY_LEN;
+	requires 0 < w->ipv4_frag[slot].cnt <= II_CONF_IPV4_FRAG_CNT_MAX;
+	requires \forall integer i; 0 <= i < w->ipv4_frag[slot].cnt ==> f_iip_ops_pkt_valid(w->ipv4_frag[slot].part_pkt[i].p, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_ipv4_frag_push__to_slot_inner2(IIP_MEM_P w, uint16_t slot, IIP_OPAQUE_P opaque)
+{
+	if (w->ipv4_frag[slot].cnt < 2)
+		return IIP_ERR_OK;
+	if (IE_UNLIKELY(ii_ipv4_frag_push__ordering(&w->ipv4_frag[slot]) != IIP_ERR_OK)) {
+		if (ii_ipv4_frag_push__discard_slot(&w->ipv4_frag[slot], opaque) != IIP_ERR_OK) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (IE_UNLIKELY(ii_ipv4_frag_validation(&w->ipv4_frag[slot], opaque) != IIP_ERR_OK)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	return ii_ipv4_frag_push__to_slot_inner3(w, slot, opaque);
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \separated(w, opaque);
+	requires slot < II_CONF_IPV4_FRAG_ARRAY_LEN;
+	requires w->ipv4_frag[slot].cnt < II_CONF_IPV4_FRAG_CNT_MAX;
+	requires \forall integer i; 0 <= i < w->ipv4_frag[slot].cnt ==> f_iip_ops_pkt_valid(w->ipv4_frag[slot].part_pkt[i].p, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_ipv4_frag_push__to_slot_inner1(IIP_MEM_P w, II_PB_P pb_id, uint16_t slot, IIP_OPAQUE_P opaque)
+{
+	if (!w->ipv4_frag[slot].cnt)
+		w->ipv4_frag[slot].tcp.opt.ts[0] = w->now_ms; /* XXX: reusing the field for tcp */
+	{
+		uint8_t i;
+		/*@
+		  loop invariant 0 <= i <= II_PB_DATA_HEAD_LEN;
+		  loop assigns i, w->ipv4_frag[slot].part_pkt[w->ipv4_frag[slot].cnt].head[0 .. II_PB_DATA_HEAD_LEN - 1] \from w->ipv4_frag[slot].part_pkt[w->ipv4_frag[slot].cnt].head[0 .. II_PB_DATA_HEAD_LEN - 1];
+		  loop variant II_PB_DATA_HEAD_LEN - i;
+		  */
+		for (i = 0; i < II_PB_DATA_HEAD_LEN; i++)
+			w->ipv4_frag[slot].part_pkt[w->ipv4_frag[slot].cnt].head[i] = II_PB(pb_id).part_pkt[0].head[i];
+	}
+	w->ipv4_frag[slot].part_pkt[w->ipv4_frag[slot].cnt].head_len = II_PB(pb_id).part_pkt[0].head_len;
+	if (IE_UNLIKELY(!ii_call_pkt_valid(II_PB(pb_id).part_pkt[0].p, opaque))) {
+		IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+	}
+	{
+		IIP_PKT_P cloned_rx_pkt;
+		if (IE_UNLIKELY(ii_call_pkt_clone(II_PB(pb_id).part_pkt[0].p, &cloned_rx_pkt, opaque) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+		}
+		w->ipv4_frag[slot].part_pkt[w->ipv4_frag[slot].cnt].p = cloned_rx_pkt;
+	}
+	w->ipv4_frag[slot].cnt++;
+	return ii_ipv4_frag_push__to_slot_inner2(w, slot, opaque);
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \separated(w, opaque);
+	requires slot < II_CONF_IPV4_FRAG_ARRAY_LEN;
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_ipv4_frag_push__to_slot(IIP_MEM_P w, II_PB_P pb_id, uint16_t slot, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(ii_ipv4_frag_validation(&w->ipv4_frag[slot], opaque) != IIP_ERR_OK)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	/* ensured by ii_ipv4_frag_validation */
+	/*@ assert \forall integer i; 0 <= i < w->ipv4_frag[slot].cnt ==> f_iip_ops_pkt_valid(w->ipv4_frag[slot].part_pkt[i].p, opaque); */
+	/*@ assert w->ipv4_frag[slot].cnt <= II_CONF_IPV4_FRAG_CNT_MAX; */
+	if (w->ipv4_frag[slot].cnt == II_CONF_IPV4_FRAG_CNT_MAX) { /* no space to add */
+		/*
+		 * this is unlikely to occur but may happen when new packets are pushed in ii_ipv4_rx_push
+		 * mainly by user-provided callback functions
+		 */
+		if (ii_ipv4_frag_push__discard_slot(&w->ipv4_frag[slot], opaque) != IIP_ERR_OK) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		return IIP_ERR_INVALID_RX;
+	}
+	/*@ assert w->ipv4_frag[slot].cnt < II_CONF_IPV4_FRAG_CNT_MAX; */
+	return ii_ipv4_frag_push__to_slot_inner1(w, pb_id, slot, opaque);
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_ipv4_frag_push(IIP_MEM_P w, II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	uint16_t slot;
+	{
+		enum iip_rc rc = ii_ipv4_frag_push__slot(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN], w->ipv4_frag, &slot);
+		if (rc == IIP_ERR_FATAL_MEM)
+			return IIP_ERR_INVALID_RX; /* TODO: better error code */
+		else if (rc != IIP_ERR_OK) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+	}
+	return ii_ipv4_frag_push__to_slot(w, pb_id, slot, opaque);
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid_read(pb_id);
+	requires \valid_read(buf + (0 .. II_IPV4_HDR_LEN_MINIMAL - 1));
+	assigns \nothing;
+	ensures \result == IIP_ERR_OK ==> f_iip_ops_pkt_get_len(II_PB(pb_id).part_pkt[0].p, opaque) >= II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL;
+	ensures \result == IIP_ERR_OK ==> f_extract_ipv4_version(buf) == 4;
+	ensures \result == IIP_ERR_OK ==> f_extract_ipv4_hdr_len(buf) <= f_iip_ops_pkt_get_len(II_PB(pb_id).part_pkt[0].p, opaque) - II_ETH_HDR_LEN;
+	ensures \result == IIP_ERR_OK ==> f_extract_ipv4_hdr_len(buf) <= f_extract_ipv4_tot_len(buf);
+	ensures \result == IIP_ERR_OK ==> f_extract_ipv4_tot_len(buf) <= f_iip_ops_pkt_get_len(II_PB(pb_id).part_pkt[0].p, opaque) - II_ETH_HDR_LEN;
+	ensures \result == IIP_ERR_OK ==> f_extract_ipv4_reserved_flag(buf) == 0;
+	ensures \result == IIP_ERR_OK ==> f_extract_ipv4_more_flag(buf) ==> f_extract_ipv4_payload_len(buf) % 8 == 0;
+	ensures \result == IIP_ERR_OK ==> (f_extract_ipv4_proto(buf) == 1 || f_extract_ipv4_proto(buf) == 6 || f_extract_ipv4_proto(buf) == 17);
+ */
+static enum iip_rc ii_ipv4_validation(II_PB_P pb_id, uint8_t buf[II_IPV4_HDR_LEN_MINIMAL], IIP_OPAQUE_P opaque)
+{
+	if (!ii_call_pkt_valid(II_PB(pb_id).part_pkt[0].p, opaque))
+		return IIP_ERR_INVALID_RX;
+	{
+		IIP_PKT_LEN_T buf_len = ii_call_pkt_get_len(II_PB(pb_id).part_pkt[0].p, opaque);
+		if (buf_len < II_ETH_HDR_LEN)
+			return IIP_ERR_INVALID_RX;
+		buf_len -= II_ETH_HDR_LEN;
+		if (buf_len < II_IPV4_HDR_LEN_MINIMAL)
+			return IIP_ERR_INVALID_RX;
+		if (ii_extract_ipv4_version(buf) != 4) /* ipv4 version */
+			return IIP_ERR_INVALID_RX;
+		if (ii_extract_ipv4_hdr_len(buf) < II_IPV4_HDR_LEN_MINIMAL) /* header is smaller than 20 */
+			return IIP_ERR_INVALID_RX;
+		if (ii_extract_ipv4_hdr_len(buf) > buf_len) /* given buffer is smaller than header size */
+			return IIP_ERR_INVALID_RX;
+		if (ii_extract_ipv4_hdr_len(buf) > ii_extract_ipv4_tot_len(buf)) /* total length is smaller than header */
+			return IIP_ERR_INVALID_RX;
+		if (ii_extract_ipv4_tot_len(buf) > buf_len) /* total length is smaller than received buf */
+			return IIP_ERR_INVALID_RX;
+		if (ii_extract_ipv4_reserved_flag(buf))
+			return IIP_ERR_INVALID_RX;
+		if (ii_extract_ipv4_more_flag(buf) && (ii_extract_ipv4_payload_len(buf) % 8)) /* not aligned by 8 */
+			return IIP_ERR_INVALID_RX;
+		if ((uint32_t) ii_extract_ipv4_off(buf) + ii_extract_ipv4_payload_len(buf) > (uint32_t) 0xffff - II_IPV4_HDR_LEN_MINIMAL /* XXX: need recheck */) /* entire data exceeds 64 KiB */
+			return IIP_ERR_INVALID_RX;
+		switch (ii_extract_ipv4_proto(buf)) {
+		case 1: /* icmp */
+		case 6: /* tcp */ 
+		case 17: /* udp */ 
+			break;
+		default:
+			return IIP_ERR_INVALID_RX;
+		}
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid_read(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \valid_read(buf + (0 .. 60 - 1));
+	assigns \nothing;
+ */
+static enum iip_rc ii_ipv4_rx_csum_check(IIP_MEM_P w, II_PB_P pb_id, const uint8_t *buf, IIP_OPAQUE_P opaque)
+{
+	{
+		IIP_OPS_IPV4_RX_CHECKSUM();
+	}
+	{
+		const uint8_t *buf_ptr[1];
+		buf_ptr[0] = buf;
+		{
+			uint16_t len[1];
+			len[0] = ii_extract_ipv4_hdr_len(buf);
+			if (ii_csum16(buf_ptr, len, 1, 0))
+				return IIP_ERR_INVALID_RX;
+		}
+	}
+	return IIP_ERR_OK;
+	{ /* unused */
+		(void) w;
+		(void) pb_id;
+	}
+}
+
+/*@
+	requires \valid_read(buf + (0 .. 40 - 1));
+	requires \valid(send_icmp_error);
+	requires \valid(err_p);
+	requires \separated(send_icmp_error, err_p);
+	assigns *send_icmp_error, *err_p;
+ */
+static enum iip_rc ii_ipv4_opt_validation(uint8_t *buf, uint16_t ipv4_opt_len, bool *send_icmp_error, uint8_t *err_p)
+{
+	*send_icmp_error = false;
+	if (ipv4_opt_len > 40)
+		return IIP_ERR_INVALID_RX;
+	{
+		uint8_t err_ptr;
+		uint16_t i, is_err;
+		/*@
+			loop invariant 0 <= i <= ipv4_opt_len;
+			loop invariant 0 <= is_err <= 1;
+			loop assigns i, is_err, err_ptr;
+			loop variant ipv4_opt_len - i;
+		 */
+		for (i = 0, is_err = 0; i < ipv4_opt_len && !is_err; i++) {
+			switch (buf[i]) {
+			case 0x00: /* eol */
+				i = ipv4_opt_len - 1;
+				break;
+			case 0x01: /* nop */
+				break;
+			default:
+				if ((uint32_t) i + 1 < ipv4_opt_len) {
+					uint8_t opt_len = buf[i + 1];
+					if (opt_len < 2 || i + opt_len > ipv4_opt_len) {
+						is_err = 1;
+						err_ptr = II_IPV4_HDR_LEN_MINIMAL + i + 1;
+					} else
+						i = i + opt_len - 1;
+				} else {
+					is_err = 1;
+					err_ptr = II_IPV4_HDR_LEN_MINIMAL + i;
+				}
+			}
+		}
+		if (is_err) {
+			*send_icmp_error = true;
+			*err_p = err_ptr;
+			return IIP_ERR_INVALID_RX;
+		}
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_ipv4_input(IIP_MEM_P w, II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(II_PB(pb_id).part_pkt[0].head_len < II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL))
+		return IIP_ERR_INVALID_RX;
+	if (ii_ipv4_validation(pb_id, &II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN], opaque) != IIP_ERR_OK)
+		return IIP_ERR_INVALID_RX;
+	{
+		uint32_t src = ii_ntohl(ii_extract_ipv4_src_be(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]));
+		if ((src == 0xffffffff /* limited broadcast */)
+				|| (src >> 24 == 0 /* 0.0.0.0/8 */)
+				|| (src >> 28 == 0xf /* Class E */))
+			return IIP_ERR_INVALID_RX;
+	}
+	if (ii_extract_ipv4_hdr_len(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]) < II_IPV4_HDR_LEN_MINIMAL) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	if (ii_ipv4_rx_csum_check(w, pb_id, &II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN], opaque) != IIP_ERR_OK)
+		return IIP_ERR_INVALID_RX;
+	{
+		uint8_t ipv4_opt_len = ii_extract_ipv4_opt_len(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]);
+		if (ipv4_opt_len) {
+			bool send_icmp_error;
+			uint8_t err_ptr;
+			if (ii_ipv4_opt_validation(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN + II_IPV4_HDR_LEN_MINIMAL], ipv4_opt_len, &send_icmp_error, &err_ptr) != IIP_ERR_OK) {
+				if (send_icmp_error && !ii_extract_ipv4_off(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN])) {
+					if (IE_UNLIKELY(ii_icmp_error_send(pb_id, 12 /* parameter problem */, 0, err_ptr, opaque) != IIP_ERR_OK)) {
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+				}
+				return IIP_ERR_INVALID_RX;
+			}
+		}
+	}
+	if (ii_extract_ipv4_off(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]) || ii_extract_ipv4_more_flag(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]))
+		return ii_ipv4_frag_push(w, pb_id, opaque);
+	else
+		return ii_ipv4_rx_push(w, pb_id, opaque);
+}
+
+/*
+ * ---------------------------------------
+ *  arp
+ * ---------------------------------------
+ */
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \valid_read(local_mac + (0 .. II_ETH_ADDR_LEN - 1));
+	requires \separated(w, local_mac, opaque);
+	assigns *opaque;
+ */
+static int iip_arp_ethernet_request(IIP_MEM_P w, uint8_t local_mac[II_ETH_ADDR_LEN], uint32_t local_ip4_be, uint32_t target_ip4_be, IIP_OPAQUE_P opaque)
+{
+	{
+		IIP_PKT_P out_pkt;
+		if (ii_call_pkt_alloc(&out_pkt, opaque))
+			return -1;
+		if (ii_call_pkt_get_capacity(out_pkt, opaque) < II_ETH_HDR_LEN + II_ARP_HDR_LEN + 20) {
+			if (ii_call_pkt_free(out_pkt, opaque))
+				return -1;
+			return -1;
+		}
+		{
+			uint8_t txbuf[II_ETH_HDR_LEN + II_ARP_HDR_LEN + 20];
+			ii_write_uint16(txbuf + II_ETH_HDR_LEN + 0, ii_htons(0x0001)); /* hw */
+			ii_write_uint16(txbuf + II_ETH_HDR_LEN + 2, ii_htons(0x0800)); /* protocol ipv4 */
+			txbuf[II_ETH_HDR_LEN + 4] = 6; /* hw addr len */
+			txbuf[II_ETH_HDR_LEN + 5] = 4; /* ipv4 protocol addr len */
+			ii_write_uint16(txbuf + II_ETH_HDR_LEN + 6, ii_htons(0x0001)); /* op */
+			txbuf[II_ETH_HDR_LEN + II_ARP_HDR_LEN + 0] = local_mac[0];
+			txbuf[II_ETH_HDR_LEN + II_ARP_HDR_LEN + 1] = local_mac[1];
+			txbuf[II_ETH_HDR_LEN + II_ARP_HDR_LEN + 2] = local_mac[2];
+			txbuf[II_ETH_HDR_LEN + II_ARP_HDR_LEN + 3] = local_mac[3];
+			txbuf[II_ETH_HDR_LEN + II_ARP_HDR_LEN + 4] = local_mac[4];
+			txbuf[II_ETH_HDR_LEN + II_ARP_HDR_LEN + 5] = local_mac[5];
+			ii_write_uint32(txbuf + II_ETH_HDR_LEN + II_ARP_HDR_LEN + 6, local_ip4_be);
+			txbuf[II_ETH_HDR_LEN + II_ARP_HDR_LEN + 10] = 0;
+			txbuf[II_ETH_HDR_LEN + II_ARP_HDR_LEN + 11] = 0;
+			txbuf[II_ETH_HDR_LEN + II_ARP_HDR_LEN + 12] = 0;
+			txbuf[II_ETH_HDR_LEN + II_ARP_HDR_LEN + 13] = 0;
+			txbuf[II_ETH_HDR_LEN + II_ARP_HDR_LEN + 14] = 0;
+			txbuf[II_ETH_HDR_LEN + II_ARP_HDR_LEN + 15] = 0;
+			ii_write_uint32(txbuf + II_ETH_HDR_LEN + II_ARP_HDR_LEN + 16, target_ip4_be);
+			if (ii_call_pkt_data_write(out_pkt, txbuf, II_ETH_HDR_LEN + II_ARP_HDR_LEN + 20, 0, opaque) < 0) {
+				ii_call_pkt_free(out_pkt, opaque);
+				return -1;
+			}
+			{
+				uint8_t bc_mac[II_ETH_ADDR_LEN];
+				bc_mac[0] = 0xff;
+				bc_mac[1] = 0xff;
+				bc_mac[2] = 0xff;
+				bc_mac[3] = 0xff;
+				bc_mac[4] = 0xff;
+				bc_mac[5] = 0xff;
+				if (ii_ethernet_hdr_craft(out_pkt, bc_mac, ii_htons(0x0806 /* arp */), opaque) != IIP_ERR_OK) {
+					ii_call_pkt_free(out_pkt, opaque);
+					return -1;
+				}
+			}
+		}
+		ii_call_pkt_set_len(out_pkt, II_ETH_HDR_LEN + II_ARP_HDR_LEN + 20, opaque);
+		if (ii_call_ethernet_push(out_pkt, opaque)) {
+			ii_call_pkt_free(out_pkt, opaque);
+			return -1;
+		}
+	}
+	{
+		int iip_ret_int;
+		IIP_OPS_ETHERNET_FLUSH();
+		if (iip_ret_int)
+			return -1;
+	}
+	return 0;
+	{ /* unused */
+		(void) w;
+		(void) local_mac;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid_read(pb_id);
+	requires \separated(pb_id, opaque);
+	assigns *opaque;
+ */
+static enum iip_rc ii_arp_input__ipv4_request(II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	uint32_t ipv4_addr_be = ii_read_uint32(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN + 8 + 16]);
+	{ /* unused */
+		(void) ipv4_addr_be;
+	}
+	{
+		bool iip_ret_bool;
+		IIP_OPS_IPV4_ADDR_MATCH();
+		if (iip_ret_bool) {
+			IIP_PKT_P tx_pkt;
+			if (IE_UNLIKELY(ii_call_pkt_alloc(&tx_pkt, opaque))) {
+				IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+			}
+			if (IE_UNLIKELY(ii_call_pkt_get_capacity(tx_pkt, opaque) < II_ETH_HDR_LEN + II_ARP_HDR_LEN + 20)) {
+				if (IE_UNLIKELY(ii_call_pkt_free(tx_pkt, opaque))) {
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				}
+				IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+			}
+			if (IE_UNLIKELY(ii_ethernet_hdr_craft(tx_pkt, &II_PB(pb_id).part_pkt[0].head[II_ETH_ADDR_LEN], ii_htons(0x0806) /* arp */, opaque) != IIP_ERR_OK)) {
+				if (IE_UNLIKELY(ii_call_pkt_free(tx_pkt, opaque))) {
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				}
+				IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+			}
+			{
+				uint8_t txbuf[II_ARP_HDR_LEN + 20];
+				/* arp hdr common */
+				ii_write_uint16(txbuf + 0, ii_htons(0x0001)); /* ethernet */
+				ii_write_uint16(txbuf + 2, ii_htons(0x0800)); /* protocol */
+				txbuf[4] = 6; /* ethernet addr len */
+				txbuf[5] = 4; /* ipv4 addr len */
+				ii_write_uint16(txbuf + 6, ii_htons(0x0002)); /* operation reply */
+				/* hw sender */
+				if (ii_call_pkt_data_read(tx_pkt, &txbuf[II_ARP_HDR_LEN], II_ETH_ADDR_LEN, II_ETH_ADDR_LEN, opaque) < 0) {
+					if (IE_UNLIKELY(ii_call_pkt_free(tx_pkt, opaque))) {
+						IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+					}
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				}
+				/* hw target */
+				txbuf[II_ARP_HDR_LEN + 10 + 0] = II_PB(pb_id).part_pkt[0].head[6];
+				txbuf[II_ARP_HDR_LEN + 10 + 1] = II_PB(pb_id).part_pkt[0].head[7];
+				txbuf[II_ARP_HDR_LEN + 10 + 2] = II_PB(pb_id).part_pkt[0].head[8];
+				txbuf[II_ARP_HDR_LEN + 10 + 3] = II_PB(pb_id).part_pkt[0].head[9];
+				txbuf[II_ARP_HDR_LEN + 10 + 4] = II_PB(pb_id).part_pkt[0].head[10];
+				txbuf[II_ARP_HDR_LEN + 10 + 5] = II_PB(pb_id).part_pkt[0].head[11];
+				/* l3 addr sender */
+				txbuf[II_ARP_HDR_LEN +  6 + 0] = II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN + 8 + 16 + 0];
+				txbuf[II_ARP_HDR_LEN +  6 + 1] = II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN + 8 + 16 + 1];
+				txbuf[II_ARP_HDR_LEN +  6 + 2] = II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN + 8 + 16 + 2];
+				txbuf[II_ARP_HDR_LEN +  6 + 3] = II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN + 8 + 16 + 3];
+				/* l3 addr target */
+				txbuf[II_ARP_HDR_LEN + 16 + 0] = II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN + 8 +  6 + 0];
+				txbuf[II_ARP_HDR_LEN + 16 + 1] = II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN + 8 +  6 + 1];
+				txbuf[II_ARP_HDR_LEN + 16 + 2] = II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN + 8 +  6 + 2];
+				txbuf[II_ARP_HDR_LEN + 16 + 3] = II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN + 8 +  6 + 3];
+				if (ii_call_pkt_data_write(tx_pkt, txbuf, II_ARP_HDR_LEN + 20, II_ETH_HDR_LEN, opaque) < 0) {
+					if (IE_UNLIKELY(ii_call_pkt_free(tx_pkt, opaque))) {
+						IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+					}
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				}
+			}
+			if (IE_UNLIKELY(ii_call_pkt_set_len(tx_pkt, II_ETH_HDR_LEN + II_ARP_HDR_LEN + 20, opaque))) {
+				if (IE_UNLIKELY(ii_call_pkt_free(tx_pkt, opaque))) {
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				}
+				IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+			}
+			if (IE_UNLIKELY(ii_call_ethernet_push(tx_pkt, opaque))) {
+				if (IE_UNLIKELY(ii_call_pkt_free(tx_pkt, opaque))) {
+					IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+				}
+				IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+			}
+			return IIP_ERR_OK;
+		} else
+			return IIP_ERR_INVALID_RX;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_arp_input__ipv4_reply(IIP_MEM_P w, II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	{
+		int iip_ret_int;
+		IIP_OPS_ARP_ETHERNET_REPLY();
+		if (IE_UNLIKELY(iip_ret_int)) {
+			IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+		}
+		return IIP_ERR_OK;
+	}
+	{ /* unused */
+		(void) w;
+		(void) pb_id;
+		(void) opaque;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_arp_input__ipv4(IIP_MEM_P w, II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN + 4] != 6)) /* ethenet addr len */
+		return IIP_ERR_INVALID_RX;
+	if (IE_UNLIKELY(II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN + 5] != 4)) /* ipv4 addr len */
+		return IIP_ERR_INVALID_RX;
+	switch (ii_ntohs(ii_read_uint16(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN + 6]))) { /* operation */
+	case 0x0001: /* request */
+		return ii_arp_input__ipv4_request(pb_id, opaque);
+	case 0x0002: /* reply */
+		return ii_arp_input__ipv4_reply(w, pb_id, opaque);
+	default:
+		return IIP_ERR_INVALID_RX;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_arp_input(IIP_MEM_P w, II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	if (II_PB(pb_id).part_pkt[0].head_len < II_ETH_HDR_LEN + II_ARP_HDR_LEN + 20)
+		return IIP_ERR_INVALID_RX;
+	switch (ii_ntohs(ii_read_uint16(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN]))) {
+	case 0x0001: /* ethernet */
+		switch (ii_ntohs(ii_read_uint16(&II_PB(pb_id).part_pkt[0].head[II_ETH_HDR_LEN + 2]))) {
+		case 0x0800: /* ipv4 */
+			return ii_arp_input__ipv4(w, pb_id, opaque);
+		default:
+			return IIP_ERR_INVALID_RX;
+		}
+	default:
+		return IIP_ERR_INVALID_RX;
+	}
+}
+
+/*
+ * ---------------------------------------
+ *  ethernet
+ * ---------------------------------------
+ */
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \exists integer i; (0 <= i < (sizeof(w->pbs.array) / sizeof(w->pbs.array[0]))) && (&w->pbs.array[i] == pb_id);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_ethernet_input(IIP_MEM_P w, II_PB_P pb_id, IIP_OPAQUE_P opaque)
+{
+	if (II_PB(pb_id).part_pkt[0].head_len < II_ETH_HDR_LEN)
+		return IIP_ERR_INVALID_RX;
+	{
+		uint8_t *buf = &II_PB(pb_id).part_pkt[0].head[0];
+		{ /* unused */
+			(void) buf;
+		}
+		switch (ii_ntohs(ii_read_uint16(&II_PB(pb_id).part_pkt[0].head[12]))) {
+		case 0x0800: /* ipv4 */
+			{
+				bool iip_ret_bool;
+				IIP_OPS_ETHERNET_ADDR_MATCH();
+				if (iip_ret_bool)
+					return ii_ipv4_input(w, pb_id, opaque);
+				else
+					return IIP_ERR_INVALID_RX;
+			}
+		case 0x0806: /* arp */
+			{
+				bool iip_ret_bool;
+				IIP_OPS_ETHERNET_ADDR_MATCH();
+				if (iip_ret_bool
+						|| ( /* broadcast */
+							II_PB(pb_id).part_pkt[0].head[0] == 0xff
+							&& II_PB(pb_id).part_pkt[0].head[1] == 0xff
+							&& II_PB(pb_id).part_pkt[0].head[2] == 0xff
+							&& II_PB(pb_id).part_pkt[0].head[3] == 0xff
+							&& II_PB(pb_id).part_pkt[0].head[4] == 0xff
+							&& II_PB(pb_id).part_pkt[0].head[5] == 0xff))
+					return ii_arp_input(w, pb_id, opaque);
+				else
+					return IIP_ERR_INVALID_RX;
+			}
+		default:
+			return IIP_ERR_INVALID_RX;
+		}
+	}
+}
+
+/*
+ * ---------------------------------------
+ *  periodic timer
+ * ---------------------------------------
+ */
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_periodic_timer__delayed_ack(IIP_MEM_P w, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(w->tcp.used_conns.cnt > II_CONF_POOL_NUM_TCP_CONN)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		uint16_t i, cnt = w->tcp.used_conns.cnt;
+		/*@
+			loop invariant 0 <= i <= cnt <= II_CONF_POOL_NUM_TCP_CONN;
+			loop assigns i, *w, *opaque;
+			loop variant cnt - i;
+		 */
+		for (i = 0; i < cnt; i++) {
+			uint16_t idx = w->tcp.used_conns.conn_id[i];
+			if (idx >= II_CONF_POOL_NUM_TCP_CONN) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			{
+				IIP_TCP_CONN_P conn_id = &w->tcp_conns.array[idx];
+				if (II_TCP_CONN(conn_id).state == II_TCP_STATE_ESTABLISHED
+						&& !(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_PEER_RX_FAILED)) {
+					if ((II_TCP_CONN(conn_id).ack_seq) != II_TCP_CONN(conn_id).ack_seq_xmitted) { /* we got payload, but ack is not pushed by the app */
+						if (IE_UNLIKELY(ii_tcp_send_ack_immediate(w, conn_id, false, opaque) != IIP_ERR_OK)) {
+							IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+						}
+					}
+				}
+			}
+		}
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_periodic_timer__keep_alive(IIP_MEM_P w, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(w->tcp.used_conns.cnt > II_CONF_POOL_NUM_TCP_CONN)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		uint16_t i, cnt = w->tcp.used_conns.cnt;
+		/*@
+			loop invariant 0 <= i <= cnt <= II_CONF_POOL_NUM_TCP_CONN;
+			loop assigns i, *w, *opaque;
+			loop variant cnt - i;
+		 */
+		for (i = 0; i < cnt; i++) {
+			uint16_t idx = w->tcp.used_conns.conn_id[i];
+			if (idx >= II_CONF_POOL_NUM_TCP_CONN) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			{
+				IIP_TCP_CONN_P conn_id = &w->tcp_conns.array[idx];
+				if (II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_KEEPALIVE_ENABLED
+						&& II_TCP_CONN(conn_id).keepalive_interval_ms
+						&& II_TCP_CONN(conn_id).keepalive_interval_ms < w->now_ms - II_TCP_CONN(conn_id).keepalive_ts
+						&& !(II_TCP_CONN(conn_id).flags & II_TCP_CONN_FLAGS_SET_PROBE)
+						&& II_TCP_CONN(conn_id).state == II_TCP_STATE_ESTABLISHED) {
+					if (ii_tcp_send_ack_immediate(w, conn_id, true, opaque) != IIP_ERR_OK)
+						return IIP_ERR_OK;
+					II_TCP_CONN(conn_id).keepalive_ts = w->now_ms;
+				}
+			}
+		}
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid(w);
+	assigns *w;
+ */
+static enum iip_rc ii_periodic_timer__tcp_close_check(IIP_MEM_P w)
+{
+	if (IE_UNLIKELY(w->tcp.used_conns.cnt > II_CONF_POOL_NUM_TCP_CONN)) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		uint16_t i, cnt = w->tcp.used_conns.cnt;
+		/*@
+			loop invariant 0 <= i <= cnt <= II_CONF_POOL_NUM_TCP_CONN;
+			loop assigns i, *w;
+			loop variant cnt - i;
+		 */
+		for (i = 0; i < cnt; i++) {
+			uint16_t idx = w->tcp.used_conns.conn_id[i];
+			if (idx >= II_CONF_POOL_NUM_TCP_CONN) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			{
+				IIP_TCP_CONN_P conn_id = &w->tcp_conns.array[idx];
+				if (II_TCP_CONN(conn_id).state == II_TCP_STATE_TIME_WAIT) {
+					if (IIP_CONF_TCP_MSL_SEC * 1000U * 2 < w->now_ms - II_TCP_CONN(conn_id).time_wait_ts_ms) {
+						ii_tcp_conn_set_state(conn_id, II_TCP_STATE_CLOSED);
+						ii_tcp_conn_enter_close_phase(conn_id);
+					}
+				}
+			}
+		}
+		return IIP_ERR_OK;
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_periodic_timer__ipv4_fragment_expiration(IIP_MEM_P w, IIP_OPAQUE_P opaque)
+{
+	uint8_t i;
+	/*@
+		loop invariant 0 <= i <= II_CONF_IPV4_FRAG_ARRAY_LEN;
+		loop assigns i, *w, *opaque;
+		loop variant II_CONF_IPV4_FRAG_ARRAY_LEN - i;
+	 */
+	for (i = 0; i < II_CONF_IPV4_FRAG_ARRAY_LEN; i++) {
+		if (w->ipv4_frag[i].cnt) {
+			if (60000 /* 60 sec */ <= w->now_ms - w->ipv4_frag[i].tcp.opt.ts[0] /* XXX: reusing the field for tcp */) {
+				if (IE_UNLIKELY(ii_ipv4_frag_validation(&w->ipv4_frag[i], opaque) != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				{
+					II_PB_P pb_id;
+					{
+						enum iip_rc rc = ii_alloc_pb(&w->pbs, &pb_id);
+						if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+							IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+						}
+					}
+					II_PB(pb_id) = w->ipv4_frag[i];
+					if (IE_UNLIKELY(ii_icmp_error_send(pb_id, 11 /* time exceeded */, 1 /* fragmentation */, 0, opaque) != IIP_ERR_OK)) {
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+					if (IE_UNLIKELY(ii_free_pb(&w->pbs, pb_id) != IIP_ERR_OK)) {
+						IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+					}
+				}
+				if (IE_UNLIKELY(ii_ipv4_frag_push__discard_slot(&w->ipv4_frag[i], opaque) != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+			}
+		}
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_preiodic_timer(IIP_MEM_P w, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(200 <= w->now_ms - w->timer.prev_fast)) { /* fast timer every 200 ms */
+		if (IE_UNLIKELY(ii_periodic_timer__delayed_ack(w, opaque) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		w->tcp.pkt_ts++; /* incrment tcp packet timestamp counter */
+		w->timer.prev_fast = w->now_ms;
+	}
+	if (IE_UNLIKELY(500 <= w->now_ms - w->timer.prev_slow)) { /* slow timer every 500 ms */
+		if (IE_UNLIKELY(ii_periodic_timer__keep_alive(w, opaque) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		if (IE_UNLIKELY(ii_periodic_timer__tcp_close_check(w) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		w->tcp.iss++; /* incrment initial send sequence number */
+		w->timer.prev_slow = w->now_ms;
+	}
+	if (IE_UNLIKELY(1000 <= w->now_ms - w->timer.prev_very_slow)) { /* slow timer every 1000 ms */
+		if (IE_UNLIKELY(ii_periodic_timer__ipv4_fragment_expiration(w, opaque) != IIP_ERR_OK)) {
+			IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+		}
+		w->timer.prev_very_slow = w->now_ms;
+	}
+	return IIP_ERR_OK;
+}
+
+/*
+ * ---------------------------------------
+ *  packet input
+ * ---------------------------------------
+ */
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static enum iip_rc ii_work(IIP_MEM_P w, IIP_OPAQUE_P opaque)
+{
+	if (w->tcp.used_conns.cnt > II_CONF_POOL_NUM_TCP_CONN) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		uint16_t i, cnt = w->tcp.used_conns.cnt;
+		/*@
+			loop invariant 0 <= i <= cnt <= II_CONF_POOL_NUM_TCP_CONN;
+			loop assigns i, *w, *opaque;
+			loop variant cnt - i;
+		 */
+		for (i = 0; i < cnt; i++) {
+			uint16_t idx = w->tcp.used_conns.conn_id[i];
+			if (idx >= II_CONF_POOL_NUM_TCP_CONN) {
+				IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+			}
+			{
+				IIP_TCP_CONN_P conn_id = &w->tcp_conns.array[idx];
+				{
+					enum iip_rc rc = ii_tcp_conn_work(w, conn_id, opaque);
+					if (rc != IIP_ERR_OK)
+						return rc;
+				}
+			}
+		}
+	}
+	if (w->tcp.used_conns.cnt > II_CONF_POOL_NUM_TCP_CONN) {
+		IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+	}
+	{
+		uint16_t i = 0;
+		/*@
+			loop invariant 0 <= i <= w->tcp.used_conns.cnt <= II_CONF_POOL_NUM_TCP_CONN;
+			loop assigns i, *w, *opaque;
+			loop variant w->tcp.used_conns.cnt - i;
+		 */
+		while (i < w->tcp.used_conns.cnt) {
+			bool closed = false;
+			{
+				uint16_t idx = w->tcp.used_conns.conn_id[i];
+				if (idx >= II_CONF_POOL_NUM_TCP_CONN) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+				{
+					IIP_TCP_CONN_P conn_id = &w->tcp_conns.array[idx];
+					{
+						enum iip_rc rc = ii_tcp_conn_close_check(w, conn_id, &closed, opaque);
+						if (rc != IIP_ERR_OK)
+							return rc;
+					}
+					if (closed) {
+						w->tcp.used_conns.conn_id[i] = w->tcp.used_conns.conn_id[w->tcp.used_conns.cnt - 1];
+						w->tcp.used_conns.cnt--;
+					} else
+						i++;
+				}
+			}
+		}
+	}
+	return IIP_ERR_OK;
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \separated(w, opaque);
+	assigns *w, *opaque;
+ */
+static int iip_input(IIP_MEM_P w, IIP_PKT_P rx_pkt, IIP_OPAQUE_P opaque)
+{
+	if (IE_UNLIKELY(!ii_call_pkt_valid(rx_pkt, opaque))) {
+		IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+	}
+	{
+		IIP_PKT_LEN_T data_len = ii_call_pkt_get_len(rx_pkt, opaque);
+		if (IE_UNLIKELY(data_len > ii_call_pkt_get_capacity(rx_pkt, opaque))) {
+			IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+		}
+		if (IE_UNLIKELY(!data_len))
+			return IIP_ERR_INVALID_RX;
+		{
+			II_PB_P pb_id;
+			{
+				enum iip_rc rc = ii_alloc_pb(&w->pbs, &pb_id);
+				if (IE_UNLIKELY(rc != IIP_ERR_OK)) {
+					IIP_OPS_ERROR_FATAL_SYS(); return IIP_ERR_FATAL_SYS;
+				}
+			}
+			II_PB(pb_id).part_pkt[0].p = rx_pkt;
+			II_PB(pb_id).cnt = 1;
+			II_PB(pb_id).tcp.info_flags = 0;
+			II_PB(pb_id).part_pkt[0].head_len = sizeof(II_PB(pb_id).part_pkt[0].head);
+			if (II_PB(pb_id).part_pkt[0].head_len > data_len)
+				II_PB(pb_id).part_pkt[0].head_len = data_len;
+			if (IE_UNLIKELY(ii_call_pkt_data_read(II_PB(pb_id).part_pkt[0].p, II_PB(pb_id).part_pkt[0].head, II_PB(pb_id).part_pkt[0].head_len, 0, opaque) != II_PB(pb_id).part_pkt[0].head_len)) {
+				IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+			}
+			{
+				enum iip_rc rc = ii_ethernet_input(w, pb_id, opaque);
+				if (!(II_PB(pb_id).tcp.info_flags & II_PB_FLAGS_USED)) {
+					if (IE_UNLIKELY(ii_free_pb_and_pkt(w, pb_id, opaque) != IIP_ERR_OK)) {
+						IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+					}
+				}
+				return rc;
+			}
+		}
+	}
+}
+
+/*@
+	requires \valid(opaque);
+	requires \valid(w);
+	requires \valid(next_us);
+	requires 0 < cnt ==> \valid_read(pkt + (0 .. cnt - 1));
+	requires cnt == 0 ==> \separated(w, opaque);
+	requires 0 < cnt ==> \separated(w, pkt + (0 .. cnt - 1), opaque);
+	assigns *w, *opaque, *next_us;
+ */
+static int iip_run(IIP_MEM_P w, IIP_PKT_P pkt[], IIP_PKT_CNT_T cnt, uint32_t *next_us, IIP_OPAQUE_P opaque)
+{
+	ii_preiodic_timer(w, opaque);
+	{
+		IIP_PKT_CNT_T i;
+		/*@
+			loop invariant 0 <= i <= cnt;
+			loop assigns i, *w, *opaque;
+			loop variant cnt - i;
+		 */
+		for (i = 0; i < cnt; i++)
+			iip_input(w, pkt[i], opaque);
+	}
+	ii_work(w, opaque);
+	{
+		int iip_ret_int;
+		IIP_OPS_ETHERNET_FLUSH();
+		if (IE_UNLIKELY(iip_ret_int)) {
+			IIP_OPS_ERROR_FATAL_EXT(); return IIP_ERR_FATAL_EXT;
+		}
+	}
+	*next_us = 0;
+	return 0;
+	{ /* unused */
+		(void) ii_tcp_seq_expected;
+		(void) ii_tcp_hdr_has_cwr;
+		(void) ii_tcp_hdr_has_ece;
+		(void) ii_tcp_hdr_has_urg;
+		(void) ii_tcp_hdr_has_psh;
+		(void) ii_extract_ipv4_csum_be;
+		(void) ii_extract_ipv4_ttl;
+		(void) ii_extract_ipv4_tos;
+		(void) ii_extract_tcp_urg_p_be;
+		(void) ii_extract_tcp_csum_be;
+		(void) ii_extract_tcp_win_be;
+		(void) ii_extract_tcp_flags;
+		(void) ii_extract_tcp_ack_seq_be;
+		(void) ii_extract_tcp_seq_be;
+		(void) ii_pb_ring_pop;
+		(void) iip_udp_ipv4_ethernet_send_copy;
+	}
+}
+
+#endif
