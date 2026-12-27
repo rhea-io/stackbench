@@ -248,6 +248,13 @@ int nicif_connection_add(uint32_t db, uint64_t mac_remote, uint32_t ip_local,
   fs->tx_next_ts = 0;
   fs->tx_rate = rate;
   fs->rtt_est = 0;
+#ifdef NETSTACKBENCH_FIXED
+  /* struct connection counts from 0, too */
+  fs->cnt_tx_drops = 0;
+  fs->cnt_rx_acks = 0;
+  fs->cnt_rx_ack_bytes = 0;
+  fs->cnt_rx_ecn_bytes = 0;
+#endif
 
   /* write to empty entry first */
   MEM_BARRIER();

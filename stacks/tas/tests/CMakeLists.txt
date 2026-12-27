@@ -191,6 +191,7 @@ target_compile_options(tas_small_answers_test PRIVATE
     $<TARGET_PROPERTY:PkgConfig::DPDK,INTERFACE_COMPILE_OPTIONS>
     -UNDEBUG
 )
+target_link_options(tas_small_answers_test PRIVATE -Wl,--wrap=malloc)
 target_link_libraries(tas_small_answers_test PRIVATE
     tas_utils
     Threads::Threads

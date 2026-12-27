@@ -31,6 +31,7 @@
  *
  * TAS's real slow path (tcp.c, nicif.c, cc.c), kernel queue (fast_kernel.c) and
  * fast path (fast_flows.c) run; the queue manager lets everything leave at once. */
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,6 +83,16 @@ uint16_t rss_reta_size = 1;
 unsigned slow_handled;
 #endif
 uint8_t rte_hash_crc32_alg = CRC32_SSE42;
+
+/* Memory that somebody has used before, as malloc() returns it. */
+static int used_memory;
+void *__real_malloc(size_t size);
+void *__wrap_malloc(size_t size)
+{
+  void *p = __real_malloc(size);
+  if (p != NULL && used_memory) memset(p, 0x5a, size);
+  return p;
+}
 
 static struct connection *accepted;
 static unsigned to_send[CONNS];
@@ -404,6 +415,12 @@ int main(void)
   if (packetmem_init() != 0 || nicif_init() != 0 || tcp_init() != 0 ||
       cc_init() != 0 || tcp_listen(&actx, 1, 11211, 8, 0, &l) != 0) abort();
 
+  /* The connections before these have left their counts as well. */
+  for (i = 0; i < CONNS; i++) {
+    fp_state->flowst[i].cnt_tx_drops = 3;
+    fp_state->flowst[i].cnt_rx_ecn_bytes = 1000000;
+  }
+  used_memory = 1;
   for (i = 0; i < CONNS; i++) {
     accepted = NULL;
     if (tcp_accept(&actx, 2 + i, l, 0) != 0) abort();
@@ -420,6 +437,7 @@ int main(void)
     fast_kernel_poll(&dctx, (struct network_buf_handle *) mb_tx, cur_ts);
     dctx.tx_num = 0;
   }
+  used_memory = 0;
 
   /* The load. TAS's round-trip time has followed the pauses in the second half. */
   for (end = cur_ts + LOAD; cur_ts != end;) {
@@ -439,6 +457,11 @@ int main(void)
       100.0 * (resent - sum) / (answers - early), low / 1000.0);
   CHECK(answers > 500 * CONNS && wrong == 0, "%u answers, %u wrong bytes",
       answers, wrong);
+  printf("losses counted: %" PRIu64 ", bytes marked as congested: %" PRIu64 "\n",
+      kstats.drops, kstats.ecn_marked);
+  CHECK(kstats.drops <= resent && kstats.ecn_marked == 0, "%" PRIu64 " losses "
+      "and %" PRIu64 " bytes marked as congested were counted, although the "
+      "network lost and marked nothing", kstats.drops, kstats.ecn_marked);
   CHECK(resent == 0, "%u of %u answers were sent again although nothing was "
       "lost", resent, answers);
 

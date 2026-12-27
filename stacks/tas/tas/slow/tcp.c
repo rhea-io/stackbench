@@ -694,7 +694,11 @@ static inline struct connection *conn_alloc(void)
   struct connection *conn;
   uintptr_t off_rx, off_tx;
 
+#ifdef NETSTACKBENCH_FIXED
+  if ((conn = calloc(1, sizeof(*conn))) == NULL) {
+#else
   if ((conn = malloc(sizeof(*conn))) == NULL) {
+#endif
     fprintf(stderr, "conn_alloc: malloc failed\n");
     return NULL;
   }
