@@ -12,6 +12,7 @@
 #include <limits.h>
 
 #include "mtcp.h"
+#include "cpu.h"
 #include "config.h"
 #include "tcp_in.h"
 #include "arp.h"
@@ -584,7 +585,7 @@ ParseConfiguration(char *line)
 			TRACE_CONFIG("Number of cores should be larger than 0.\n");
 			return -1;
 		}
-		if (CONFIG.num_cores > num_cpus) {
+		if (CONFIG.num_cores > GetNumCPUs()) {
 			TRACE_CONFIG("Number of cores should be smaller than "
 					"# physical CPU cores.\n");
 			return -1;

@@ -1167,6 +1167,9 @@ MTCPRunThread(void *arg)
 #endif
 	{
 		mtcp_core_affinitize(cpu);
+#ifndef DISABLE_DPDK
+		rte_thread_register();
+#endif
 	}
 
 	/* memory alloc after core affinitization would use local memory
@@ -1215,7 +1218,9 @@ MTCPRunThread(void *arg)
 
 	/* remember this context pointer for signal processing */
 	g_pctx[cpu] = ctx;
-	mlockall(MCL_CURRENT);
+	/* Do not fault in DPDK's unused virtual-address reservations. */
+	if (mlockall(MCL_CURRENT | MCL_ONFAULT) != 0)
+		perror("mlockall");
 
 #if USE_CCP
 	setup_ccp_connection(mtcp);
@@ -1325,19 +1330,37 @@ mtcp_create_context(int cpu)
 	}
 #endif
 #ifndef DISABLE_DPDK
-	/* Wake up mTCP threads (wake up I/O threads) */
+	/* Wake up mTCP threads (wake up I/O threads).
+	 * Always launch as pthreads rather than via rte_eal_remote_launch:
+	 * SPDK launches its worker reactors onto EAL worker lcores, so claiming
+	 * those lcores here would collide (-EBUSY) and deadlock context init. */
 	if (current_iomodule_func == &dpdk_module_func) {
-		int master;
-		master = rte_get_main_lcore();
-		
-		if (master == whichCoreID(cpu)) {
-			if (pthread_create(&g_thread[cpu], 
+		int master = rte_get_main_lcore();
+		int core_id = whichCoreID(cpu);
+
+		if (master == core_id) {
+			if (pthread_create(&g_thread[cpu],
 					   NULL, MTCPRunThread, (void *)mctx) != 0) {
 				TRACE_ERROR("pthread_create of mtcp thread failed!\n");
 				return NULL;
 			}
-		} else
-			rte_eal_remote_launch(MTCPDPDKRunThread, mctx, whichCoreID(cpu));
+		} else {
+			pthread_attr_t attr;
+			cpu_set_t cpuset;
+
+			pthread_attr_init(&attr);
+			CPU_ZERO(&cpuset);
+			if (core_id >= 0 && core_id < CPU_SETSIZE) {
+				CPU_SET(core_id, &cpuset);
+				pthread_attr_setaffinity_np(&attr, sizeof(cpu_set_t), &cpuset);
+			}
+			ret = pthread_create(&g_thread[cpu], &attr, MTCPRunThread, (void *)mctx);
+			pthread_attr_destroy(&attr);
+			if (ret != 0) {
+				TRACE_ERROR("pthread_create of mtcp thread failed!\n");
+				return NULL;
+			}
+		}
 	} else
 #endif
 		{
@@ -1567,6 +1590,13 @@ mtcp_init(const char *config_file)
 	int i;
 	int ret;
 
+	ret = LoadConfiguration(config_file);
+	if (ret) {
+		TRACE_CONFIG("Error occured while loading configuration.\n");
+		return -1;
+	}
+	PrintConfiguration();
+
 	/* getting cpu and NIC */
 	/* set to max cpus only if user has not arbitrarily set it to lower # */
 	num_cpus = (CONFIG.num_cores == 0) ? GetNumCPUs() : CONFIG.num_cores;
@@ -1595,13 +1625,6 @@ mtcp_init(const char *config_file)
 		running[i] = FALSE;
 		sigint_cnt[i] = 0;
 	}
-
-	ret = LoadConfiguration(config_file);
-	if (ret) {
-		TRACE_CONFIG("Error occured while loading configuration.\n");
-		return -1;
-	}
-	PrintConfiguration();
 
 	for (i = 0; i < CONFIG.eths_num; i++) {
 		ap[i] = CreateAddressPool(CONFIG.eths[i].ip_addr, 1);
@@ -1644,20 +1667,10 @@ void
 mtcp_destroy()
 {
 	int i;
-#ifndef DISABLE_DPDK
-	int master = rte_get_main_lcore();
-#endif
 	/* wait until all threads are closed */
 	for (i = 0; i < num_cpus; i++) {
 		if (running[i]) {
-#ifndef DISABLE_DPDK
-			if (master != i)
-				rte_eal_wait_lcore(i);
-			else
-#endif
-			{
-				pthread_join(g_thread[i], NULL);
-			}
+			pthread_join(g_thread[i], NULL);
 		}
 	}
 
