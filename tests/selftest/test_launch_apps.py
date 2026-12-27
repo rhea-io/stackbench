@@ -83,6 +83,9 @@ class BufferTest(AppHost):
                     options = dict(modules=str(self.tmp / "modules")) if stack == "caladan" else {}
                     output = self.output(stack, cpus=[1, 2, 3], stack=options)
                     app = output["settings"]["app"]
+                    for group in output["settings"].values():
+                        for key, setting in group.items():
+                            self.assertIsInstance(setting["value"], (int, float, str), f"the runner refuses {key}")
                     if stack in ("linux", "gvisor", "ntcp", "tas", "mtcp", "fstack", "vpp", "demikernel"):
                         self.assertEqual(app["buffers"], dict(value=65536, source="passed"))
                         if stack == "ntcp":
@@ -109,7 +112,7 @@ class BufferTest(AppHost):
                             self.assertIn("\n  rx-fifo-size 65536\n  tx-fifo-size 65536\n",
                                           (self.dir / "vcl.conf").read_text())
                     elif stack == "iip":
-                        self.assertEqual(app["buffers"], dict(value=dict(receive=65536), source="passed"))
+                        self.assertEqual(app["buffers"], dict(value="65536 to receive only", source="passed"))
                         self.assertEqual(output["processes"][0]["env"], EAL | dict(IIP_SOCKET_BUFFERS="65536"))
                     else:
                         self.assertNotIn("buffers", app)
