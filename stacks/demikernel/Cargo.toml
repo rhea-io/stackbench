@@ -135,6 +135,7 @@ mlx4 = ["demikernel-dpdk-bindings/mlx4"]
 mlx5 = ["demikernel-dpdk-bindings/mlx5"]
 profiler = []
 direct-mapping = []
+fixed = []
 
 
 [profile.release]

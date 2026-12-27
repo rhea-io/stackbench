@@ -6,6 +6,7 @@ let
     , profiling ? false
     , sanitizer ? ""
     , latency_trace ? false
+    , fixed ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
         "Demikernel: unsupported build_type";
@@ -20,7 +21,7 @@ let
         };
         toolchain = import ./toolchain.nix { inherit pkgs; };
         profile = if build_type == "Debug" then "debug" else "release";
-        features = "catnip-libos,mlx5,direct-mapping";
+        features = "catnip-libos,mlx5,direct-mapping" + pkgs.lib.optionalString fixed ",fixed";
       in
       stdenv.mkDerivation {
         pname = "demikernel";
