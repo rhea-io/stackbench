@@ -249,6 +249,10 @@ void tcp_rx_conn(struct trans_entry *e, struct mbuf *m)
 		if (c->pcb.snd_una != ack) {
 			c->rep_acks = 0;
 			c->pcb.snd_una = ack;
+#ifdef NETSTACKBENCH_FIXED
+			/* its window counts too, also on a packet sent again */
+			c->pcb.snd_wl1 = seq;
+#endif
 			tcp_conn_ack(c, &q);
 		}
 
@@ -478,6 +482,10 @@ __tcp_rx_conn(tcpconn_t *c, struct mbuf *m, uint32_t ack, uint32_t snd_nxt,
 		/* did sent segments get acked? */
 		if (c->pcb.snd_una != ack) {
 			c->pcb.snd_una = ack;
+#ifdef NETSTACKBENCH_FIXED
+			/* its window counts too, also on a packet sent again */
+			c->pcb.snd_wl1 = seq;
+#endif
 			tcp_conn_ack(c, &q);
 		} else {
 			ack_same = true;
