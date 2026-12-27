@@ -15,6 +15,8 @@ mod dpdk;
 mod engine;
 mod errno;
 mod owner;
+#[cfg(feature = "latency-record")]
+mod record;
 #[cfg(feature = "dpdk")]
 mod residence;
 mod status;
@@ -1143,6 +1145,32 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
     if let Some(probe) = probe {
         owner.set_probe(probe);
     }
+    #[cfg(feature = "latency-record")]
+    if let Some(settings) = &config.latency_record {
+        let shared = config.housekeeping_cpus.as_ref();
+        let started = match (&config.cpus, &global.port) {
+            (Some(cpus), Some(started))
+                if config.owners == 1 && !shared.is_some_and(|s| s.contains(&settings.cpu)) =>
+            {
+                // Keep the configured port open throughout the recorder thread's clock reads.
+                let port = Arc::clone(&started.port);
+                let clock = Box::new(move || port.read_clock());
+                let state = &record::ntcp_mux_record;
+                record::start(
+                    settings,
+                    state,
+                    clock,
+                    cpus[index],
+                    owner::tsc_hz(),
+                    config.mtu,
+                )
+            }
+            _ => Err("it needs \"cpus\", one owner on a DPDK port and a CPU to itself".into()),
+        };
+        let recorder =
+            started.map_err(|why| built((libc::EINVAL, format!("the latency recorder: {why}"))))?;
+        owner.set_recorder(recorder);
+    }
     Ok(Started {
         owner,
         floor,
@@ -1272,6 +1300,11 @@ pub extern "C" fn ntcp_mux_thread_fini() -> c_int {
     }
     // SAFETY: ntcp_mux_thread_init's Box, no longer reachable.
     let mut current = unsafe { Box::from_raw(current) };
+    #[cfg(feature = "latency-record")]
+    if let Err(why) = current.owner.finish_recorder() {
+        diagnose("the latency recorder", format!("INVALID, no file: {why}"));
+        RECORD_FAILED.store(true, Ordering::Relaxed);
+    }
     current.owner.flush();
     if let Some(tx) = current.owner.tx_external() {
         eprintln!(
@@ -1301,6 +1334,62 @@ pub extern "C" fn ntcp_mux_thread_fini() -> c_int {
             -e.raw_os_error().unwrap_or(libc::EIO)
         }
     }
+}
+
+/// The latency recorder's calls, include/ntcp_mux_record.h.
+#[cfg(feature = "latency-record")]
+static RECORD_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "latency-record")]
+fn recorded(
+    fd: c_int,
+    f: impl FnOnce(&mut record::Server, &mut dyn Engine, Option<ntcp_native::ConnId>),
+) {
+    let called = on_owner(false, |owner| {
+        if let Some((recorder, net, id)) = owner.recorded(fd) {
+            f(recorder, net, id);
+        }
+        Ok(())
+    });
+    called.expect("the recorder is called by the owner's thread");
+}
+
+#[cfg(feature = "latency-record")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ntcp_mux_record_rare(what: u64, tsc: u64, a: u64) {
+    recorded(-1, |recorder, net, _| {
+        recorder.rare(net, what, tsc, [a, 0, 0]);
+    });
+}
+
+#[cfg(feature = "latency-record")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ntcp_mux_record_opened(fd: c_int) {
+    recorded(fd, |recorder, net, id| recorder.opened(net, fd, id));
+}
+
+#[cfg(feature = "latency-record")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ntcp_mux_record_closed(fd: c_int, served: u64) {
+    recorded(fd, |recorder, net, id| recorder.closed(net, fd, id, served));
+}
+
+#[cfg(feature = "latency-record")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ntcp_mux_record_switch(requests: u64) {
+    recorded(-1, |recorder, net, _| recorder.switch(net, requests));
+}
+
+#[cfg(feature = "latency-record")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ntcp_mux_record_row(fd: c_int, served: u64) {
+    recorded(fd, |recorder, net, id| recorder.row(net, fd, id, served));
+}
+
+#[cfg(feature = "latency-record")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ntcp_mux_record_finish() -> c_int {
+    -c_int::from(RECORD_FAILED.load(Ordering::Relaxed))
 }
 
 /// Tear down the process's stack once every owner thread finished.
@@ -3810,6 +3899,87 @@ mod tests {
         uncounted!(ref stack_counters() -> ntcp_native::Counters);
         uncounted!(ref icmp_counters() -> ntcp_native::IcmpOutputCounters);
         uncounted!(mut set_wake_fd(fd: std::os::fd::OwnedFd) -> ntcp_native::Result<()>);
+        #[cfg(feature = "latency-record")]
+        uncounted!(ref arrival_position() -> u64);
+        /// As if every call that may flush did.
+        #[cfg(feature = "latency-record")]
+        fn tx_flushes(&self) -> u64 {
+            flushing(&self.1)
+        }
+    }
+
+    #[cfg(feature = "latency-record")]
+    fn flushing(calls: &Calls) -> u64 {
+        let may = ["drive", "push", "write_turn", "write_turn_vectored"];
+        calls.borrow().iter().filter(|c| may.contains(c)).count() as u64
+    }
+
+    #[cfg(feature = "latency-record")]
+    #[test]
+    fn the_recorder_knows_of_a_flush_right_after_the_call_that_may_have_made_it() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let calls = Calls::default();
+        let named = |net| Box::new(Uncounted(net, calls.clone())) as Box<dyn Engine>;
+        let (server_near, server_far) = datagram_pair();
+        let (client_near, client_far) = datagram_pair();
+        let server = owner_over(SERVER, server_near, 1, ROOM, LIMITS, named);
+        let client = owner_over(CLIENT, client_near, CONNECTIONS, ROOM, LIMITS, |net| net);
+        let mut relay = Relay::of(server, client, server_far, client_far);
+        let listener = nodelay_listener(&mut relay, 7000, true);
+        let (_, accepted) = relay.connect(listener, 7000);
+        // SAFETY: a plain system call.
+        let cpu = unsafe { libc::sched_getcpu() } as usize;
+        let dir = std::env::temp_dir().join(format!("record-sent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = record::Settings {
+            file: dir.join("latency.rec"),
+            cpu,
+            after_requests: 99,
+            delay_ms: 0,
+            window_ms: 1,
+            max_requests: 1,
+            interruptions: None,
+        };
+        // SAFETY: as ntcp_mux_record's.
+        let shared: &'static record::Shared = Box::leak(Box::new(unsafe { std::mem::zeroed() }));
+        let clock = Box::new(|| Ok(owner::tsc()));
+        let other = usize::from(cpu == 0);
+        let recorder =
+            record::start(&settings, shared, clock, other, owner::tsc_hz(), 1500).unwrap();
+        relay.server.set_recorder(recorder);
+        shared.on.store(1, Relaxed);
+        let epoll = relay.server_epoll;
+        let mut known = |what: &str, call: &dyn Fn(&mut Owner)| {
+            let before = flushing(&calls);
+            call(&mut relay.server);
+            assert!(
+                flushing(&calls) > before,
+                "{what} called nothing that sends"
+            );
+            assert_eq!(shared.flushes.load(Relaxed), flushing(&calls), "{what}");
+        };
+        known("a wait's drive", &|s| {
+            drop(s.epoll_wait(epoll, 8, 0).unwrap())
+        });
+        known("a write", &|s| {
+            assert_eq!(s.write_one(accepted, b"ab"), Ok(2))
+        });
+        known("a writev", &|s| {
+            assert_eq!(s.write(accepted, &[b"a", b"b"]), Ok(2))
+        });
+        known("a push", &|s| {
+            let set = s.setsockopt(accepted, libc::IPPROTO_TCP, libc::TCP_NODELAY, Some(1));
+            assert_eq!(set, Ok(0));
+        });
+        known("a write that fills the buffer", &|s| {
+            assert!(s.write_one(accepted, &vec![3; 1 << 20]).unwrap() < 1 << 20)
+        });
+        shared.on.store(0, Relaxed);
+        let last = shared.flushes.load(Relaxed);
+        relay.server.epoll_wait(epoll, 8, 0).unwrap();
+        assert_eq!(shared.flushes.load(Relaxed), last, "the window is closed");
+        assert!(relay.server.finish_recorder().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The iovecs of `buffer` cut in `slice`-byte pieces.

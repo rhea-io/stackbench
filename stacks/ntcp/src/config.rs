@@ -57,6 +57,13 @@
 //! completes frames later holds a small write while an earlier data frame
 //! of its connection is still in the device. false is a diagnostic; the
 //! status file names the setting.
+//! With "latency-record", DPDK requires the boolean "arrival_stamps". It must
+//! be true for "latency_record" (default null, off). The recorder writes "file",
+//! an absolute path, from a thread alone on CPU "cpu". After "after_requests"
+//! (handshakes excluded) and "delay_ms", it starts the interruptions loader if
+//! requested and opens the window once ready. Requests count from 1 s
+//! later on, for "window_ms", and then it closes; "max_requests", the most that
+//! can come in "window_ms", sizes the memory. All six are required.
 
 use serde_json::{Map, Value};
 use std::net::Ipv4Addr;
@@ -124,6 +131,11 @@ pub struct Config {
     pub residence: bool,
     /// ntcp's tcp.autocorking.
     pub autocorking: bool,
+    /// The latency recorder (record.rs); None: off.
+    #[cfg(feature = "latency-record")]
+    pub latency_record: Option<crate::record::Settings>,
+    #[cfg(feature = "latency-record")]
+    pub arrival_stamps: bool,
 }
 
 const KEYS: [&str; 20] = [
@@ -198,7 +210,11 @@ impl Config {
         let object = value
             .as_object()
             .ok_or("the configuration is not a JSON object")?;
-        if let Some(key) = object.keys().find(|k| !KEYS.contains(&k.as_str())) {
+        if let Some(key) = object.keys().find(|k| {
+            !(KEYS.contains(&k.as_str())
+                || cfg!(feature = "latency-record")
+                    && matches!(k.as_str(), "latency_record" | "arrival_stamps"))
+        }) {
             return Err(format!("unknown key \"{key}\""));
         }
         let io = match object.get("io").and_then(Value::as_str) {
@@ -404,6 +420,11 @@ impl Config {
             Some(Value::Bool(on)) => *on,
             Some(v) => return Err(format!("\"autocorking\" is not true or false: {v}")),
         };
+        #[cfg(feature = "latency-record")]
+        let arrival_stamps = io == Io::Dpdk
+            && value["arrival_stamps"]
+                .as_bool()
+                .ok_or("\"arrival_stamps\" must be true or false")?;
         Ok(Self {
             io,
             pci,
@@ -424,6 +445,16 @@ impl Config {
             mbufs_per_queue,
             residence,
             autocorking,
+            #[cfg(feature = "latency-record")]
+            arrival_stamps,
+            #[cfg(feature = "latency-record")]
+            latency_record: match object.get("latency_record") {
+                None | Some(Value::Null) => None,
+                Some(_) if !arrival_stamps => {
+                    return Err("recording requires arrival_stamps".into());
+                }
+                Some(value) => Some(crate::record::Settings::parse(value)?),
+            },
         })
     }
 }
@@ -462,9 +493,36 @@ fn selects_devices(arg: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "latency-record")]
+    const DPDK: &str = r#"{"arrival_stamps": false, "io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1",
+        "owners": 2, "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500, "cpus": [3, 4],
+        "max_connections": 1024, "eal_args": ["--log-level=8"], "status": "/run/s.json"}"#;
+    #[cfg(not(feature = "latency-record"))]
     const DPDK: &str = r#"{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1",
         "owners": 2, "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500, "cpus": [3, 4],
         "max_connections": 1024, "eal_args": ["--log-level=8"], "status": "/run/s.json"}"#;
+
+    #[test]
+    fn arrival_stamps_belong_only_to_the_recorders_build() {
+        let mut v: Value = serde_json::from_str(DPDK).unwrap();
+        v["arrival_stamps"] = true.into();
+        let parsed = Config::parse(&v.to_string());
+        #[cfg(not(feature = "latency-record"))]
+        assert!(parsed.is_err());
+        #[cfg(feature = "latency-record")]
+        {
+            let c = parsed.unwrap();
+            assert!(c.arrival_stamps && c.latency_record.is_none());
+            v.as_object_mut().unwrap().remove("arrival_stamps");
+            assert!(Config::parse(&v.to_string()).is_err());
+            v["arrival_stamps"] = false.into();
+            v["latency_record"] = serde_json::json!({"file":"/r", "cpu":5, "after_requests":1,
+                "delay_ms":0, "window_ms":1, "max_requests":10});
+            assert!(Config::parse(&v.to_string()).is_err());
+            v["arrival_stamps"] = true.into();
+            assert!(Config::parse(&v.to_string()).is_ok());
+        }
+    }
 
     #[test]
     fn parses_the_documented_dpdk_form() {

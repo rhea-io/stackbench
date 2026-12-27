@@ -908,7 +908,7 @@ pub const POLL_GAP_SCHEME: &str = "TSC cycles: one bucket per value below 16, th
 /// call on a socket (`Owner::serve_between`), never else on a drive's path:
 /// no clock_gettime, no syscall.
 #[inline(always)]
-fn tsc() -> u64 {
+pub fn tsc() -> u64 {
     // SAFETY: RDTSC is on every x86_64 CPU, the shim's only target.
     unsafe { core::arch::x86_64::_rdtsc() }
 }
@@ -934,7 +934,7 @@ pub fn tsc_hz() -> u64 {
 }
 
 /// `ns` nanoseconds in cycles of a TSC of `hz`.
-fn cycles_of(ns: u64, hz: u64) -> u64 {
+pub fn cycles_of(ns: u64, hz: u64) -> u64 {
     u64::try_from(u128::from(ns) * u128::from(hz) / 1_000_000_000).expect("cycles within u64")
 }
 
@@ -1347,6 +1347,9 @@ pub struct Owner {
     answerer: Option<crate::status::Answerer>,
     /// The residence diagnostic's (set_probe).
     probe: Option<Box<dyn Probe>>,
+    /// The latency recorder's (set_recorder).
+    #[cfg(feature = "latency-record")]
+    recorder: Option<Box<crate::record::Server>>,
     /// A unit test's clock in place of CLOCK_MONOTONIC.
     #[cfg(test)]
     clock: fn() -> u64,
@@ -1412,6 +1415,8 @@ impl Owner {
             listeners_changed: false,
             answerer,
             probe: None,
+            #[cfg(feature = "latency-record")]
+            recorder: None,
             #[cfg(test)]
             clock: monotonic_ns,
             #[cfg(test)]
@@ -1439,6 +1444,38 @@ impl Owner {
         let result = f(self, &mut scratch);
         self.call_slices = scratch;
         result
+    }
+
+    /// Record this owner's rounds, and what the application tells of its
+    /// connections and requests (record.rs), when the recorder asks.
+    #[cfg(feature = "latency-record")]
+    pub fn set_recorder(&mut self, recorder: crate::record::Server) {
+        self.recorder = Some(Box::new(recorder));
+    }
+
+    /// Ends the recording, before the network goes: why there is no file.
+    #[cfg(feature = "latency-record")]
+    pub fn finish_recorder(&mut self) -> std::result::Result<(), String> {
+        self.recorder.take().map_or(Ok(()), |r| r.finish())
+    }
+
+    /// The recorder, the network and the connection of descriptor `fd`.
+    #[cfg(feature = "latency-record")]
+    pub fn recorded(
+        &mut self,
+        fd: i32,
+    ) -> Option<(&mut crate::record::Server, &mut dyn Engine, Option<ConnId>)> {
+        let id = usize::try_from(fd)
+            .ok()
+            .and_then(|fd| self.descriptors.get(fd)?.as_ref())
+            .and_then(|descriptor| match descriptor {
+                Descriptor::Socket(socket) => match socket.state {
+                    State::Connected(id) => Some(id),
+                    _ => None,
+                },
+                Descriptor::Epoll(_) => None,
+            });
+        Some((self.recorder.as_deref_mut()?, &mut *self.net, id))
     }
 
     /// Tell `probe` of every read, write, close and drive from now on.
@@ -1571,6 +1608,10 @@ impl Owner {
             // shim read wrong; nothing was done.
             Err(e) => panic!("the {kind} drive failed and left the network running: {e}"),
         };
+        #[cfg(feature = "latency-record")]
+        if let Some(recorder) = &self.recorder {
+            recorder.sent(&*self.net);
+        }
         if let Some(probe) = &mut self.probe {
             probe.drove(&mut *self.net, now, flush, report.as_ref());
         }
@@ -1683,6 +1724,10 @@ impl Owner {
         loop {
             let now = self.now();
             let pushed = self.net.push(id, now);
+            #[cfg(feature = "latency-record")]
+            if let Some(recorder) = &self.recorder {
+                recorder.sent(&*self.net);
+            }
             if !self.pushed(now, pushed) {
                 return;
             }
@@ -1758,11 +1803,38 @@ impl Owner {
     /// CALL_RECEIVE_GAP_NS passed since the last service's start
     /// (`serve_now`). One RDTSC; neither call reads a clock before its work
     /// otherwise.
+    #[cfg(not(feature = "latency-record"))]
     #[inline(always)]
     fn serve_between(&mut self) {
         let now = self.cycles();
         if self.poll_gap.due(now, self.receive_gap) {
             self.serve_now(now);
+        }
+    }
+
+    /// `serve_between` of a read or a write (`call`), whose clock the
+    /// recorder keeps: the turn's first read begins the work on its request.
+    #[cfg(feature = "latency-record")]
+    #[inline(always)]
+    fn serve_between_recorded(&mut self, call: u64) {
+        let now = self.cycles();
+        if call == crate::record::CALL_READ
+            && let Some(recorder) = &self.recorder
+        {
+            recorder.read(now);
+        }
+        if self.poll_gap.due(now, self.receive_gap) {
+            self.inside(call);
+            self.serve_now(now);
+        }
+    }
+
+    /// The service that follows runs inside a read or a write (`call`).
+    #[cfg(feature = "latency-record")]
+    #[cold]
+    fn inside(&mut self, call: u64) {
+        if let Some(recorder) = &mut self.recorder {
+            recorder.inside = call;
         }
     }
 
@@ -1779,6 +1851,11 @@ impl Owner {
     /// `service`, started at TSC `now`.
     fn serve(&mut self, now: u64) -> (Option<DriveReport>, bool) {
         self.poll_gap.record(now);
+        #[cfg(feature = "latency-record")]
+        let place = self
+            .recorder
+            .as_ref()
+            .map_or(0, |recorder| recorder.round_begins(&*self.net));
         // The Readables of reads that left something to read, before an
         // arrival the drive receives joins them.
         if self.read_left {
@@ -1813,6 +1890,10 @@ impl Owner {
         let skip = self.probe.is_none() && report.is_some_and(|r| !r.events_pending);
         self.full_undrained = !skip;
         let more = if skip { false } else { self.drain() };
+        #[cfg(feature = "latency-record")]
+        if let Some(recorder) = &mut self.recorder {
+            recorder.round(&mut *self.net, now, place, received);
+        }
         (report, more)
     }
 
@@ -2522,7 +2603,10 @@ impl Owner {
             self.socket_mut(fd)?;
             return Ok(0);
         }
+        #[cfg(not(feature = "latency-record"))]
         self.serve_between();
+        #[cfg(feature = "latency-record")]
+        self.serve_between_recorded(crate::record::CALL_READ);
         loop {
             // The socket, borrowed apart from the network and the probe.
             let socket = Self::socket_in(&mut self.descriptors, fd)?;
@@ -2662,7 +2746,10 @@ impl Owner {
         }
         // Before the write's own drive count is taken: a full drive here
         // takes ACKs in as a wait's would.
+        #[cfg(not(feature = "latency-record"))]
         self.serve_between();
+        #[cfg(feature = "latency-record")]
+        self.serve_between_recorded(crate::record::CALL_WRITE);
         let mut total = 0usize;
         loop {
             let service = self.shim.drives_service;
@@ -2697,6 +2784,8 @@ impl Owner {
                 let stale = socket.blocked_write == service + 1;
                 socket.blocked_write = 0;
                 if stale {
+                    #[cfg(feature = "latency-record")]
+                    self.inside(crate::record::CALL_WRITE);
                     self.service();
                     continue;
                 }
@@ -2733,6 +2822,10 @@ impl Owner {
                     self.vectored = vectored;
                     status
                 };
+                #[cfg(feature = "latency-record")]
+                if let Some(recorder) = &self.recorder {
+                    recorder.sent(&*self.net);
+                }
                 match status {
                     TurnStatus::Written => total += turn.accepted,
                     TurnStatus::Pushed | TurnStatus::PushFailed => {

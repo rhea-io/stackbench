@@ -27,6 +27,8 @@ dpdk = ["dep:ntcp-io-dpdk"]
 # archives on request.
 loopback = []
 rx-poll-window = ["dpdk", "ntcp-io-dpdk/rx-poll-window"]
+# The latency recorder (src/record.rs), with ntcp's arrival log enabled only here.
+latency-record = ["dpdk", "ntcp-native/arrival-log", "ntcp-io-dpdk/arrival-log"]
 
 # The flake input "ntcp" pins the same rev.
 [dependencies]
