@@ -55,6 +55,8 @@ volatile unsigned fp_cores_cur = 1;
 volatile unsigned fp_scale_to = 0;
 
 static unsigned threads_launched = 0;
+static volatile int threads_done = 0;
+volatile int fast_done = 0;
 int exited;
 
 struct dataplane_context **ctxs = NULL;
@@ -148,6 +150,9 @@ static int common_thread(void *arg)
     char name[17];
     snprintf(name, sizeof(name), "stcp-fp-%u", id);
     pthread_setname_np(pthread_self(), name);
+
+    printf("fast_thread=%d\n", gettid());
+    fflush(stdout);
   }
 
   /* Allocate fastpath core context */
@@ -171,6 +176,10 @@ static int common_thread(void *arg)
   if (dataplane_context_init(ctx) != 0) {
     fprintf(stderr, "initializing data plane context\n");
     goto error_dpctx;
+  }
+
+  if (__sync_add_and_fetch(&threads_done, 1) == fp_cores_max) {
+    fast_done = 1;
   }
 
   /* poll doorbells and network */
@@ -214,11 +223,21 @@ static int start_threads(void)
   RTE_LCORE_FOREACH_WORKER(core) {
     if (threads_launched < fp_cores_max) {
       arg = (void *) (uintptr_t) threads_launched;
+      fprintf(stderr, "launch fast path %d on %d\n", threads_launched, core);
       if (rte_eal_remote_launch(common_thread, arg, core) != 0) {
-	fprintf(stderr, "ERROR\n");
+        fprintf(stderr, "ERROR\n");
         return -1;
       }
       threads_launched++;
+    } else if (threads_launched == fp_cores_max) {
+      cpu_set_t mask;
+      CPU_ZERO(&mask);
+      CPU_SET(core, &mask);
+      fprintf(stderr, "launch slow core on %d\n", core);
+      if (sched_setaffinity(0, sizeof(mask), &mask) != 0) {
+        fprintf(stderr, "ERROR\n");
+        return -1;
+      }
     }
   }
 

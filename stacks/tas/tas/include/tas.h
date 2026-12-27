@@ -44,6 +44,7 @@ extern struct flexnic_info *tas_info;
   extern struct rte_ether_addr eth_addr;
 #endif
 extern unsigned fp_cores_max;
+extern volatile int fast_done;
 
 
 int slowpath_main(void);

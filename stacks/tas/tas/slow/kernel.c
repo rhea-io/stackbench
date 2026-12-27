@@ -21,7 +21,7 @@
  * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
-
+#define _GNU_SOURCE
 #include <inttypes.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -51,6 +51,11 @@ int slowpath_main(void)
   struct notify_blockstate nbs;
   uint32_t last_print = 0;
   uint32_t loadmon_ts = 0;
+
+  while (!fast_done) {}
+
+  printf("slow_thread=%d\n", gettid());
+  fflush(stdout);
 
   kernel_notifyfd = eventfd(0, EFD_NONBLOCK);
   assert(kernel_notifyfd != -1);
