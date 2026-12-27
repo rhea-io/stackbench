@@ -88,6 +88,17 @@ class CaladanTest(CaladanHost):
                          f"-C {self.root}/lib/modules/{os.uname().release}/build M={ksched} modules\n")
         self.assertEqual((ksched / "Kbuild").read_text(), "obj-m += ksched.o fake_idle.o\n")
 
+    def test_directpaths_ring_losses(self):
+        # its queues are Verbs' on any card: the kernel's count, without a look at DPDK's
+        argv, count = self.output("caladan", cpus=[1, 2, 3])["ring_losses"], self.tmp / "out_of_buffer"
+        self.assertEqual(argv[-1], f"/sys/bus/pci/devices/{PCI}/infiniband/*/ports/1/hw_counters/out_of_buffer")
+        argv[-1] = str(count)
+        for text, want in ((None, ""), ("0", "0\n"), ("7", "7\n")):
+            if text:
+                count.write_text(f"{text}\n")
+            run = subprocess.run(argv, cwd="/", env={}, capture_output=True, text=True, timeout=10)
+            self.assertEqual((run.returncode, run.stdout, bool(run.stderr)), (int(text is None), want, text is None))
+
     def test_iokernel(self):
         # one line of the configuration and the log line expected of the application, nothing else
         direct = self.launch("caladan", cpus=[1, 2, 3])

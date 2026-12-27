@@ -483,32 +483,66 @@ class NtcpRetransmitsTest(test_launch.Host):
         else:
             self.assertEqual((run.returncode, run.stdout, run.stderr), (0, f"{want}\n", ""))
 
+    def kernel(self, argv):
+        """<argv>, its kernel counter the file returned, not yet there."""
+        pattern = f"/sys/bus/pci/devices/{PCI}/infiniband/*/ports/1/hw_counters/out_of_buffer"
+        path = self.tmp / "mlx5_0/out_of_buffer"
+        path.parent.mkdir(exist_ok=True)
+        path.unlink(missing_ok=True)
+        argv[argv.index(pattern)] = str(self.tmp / "*/out_of_buffer")
+        return path
+
     def test_ring_losses(self):
-        for stack, tool, key in (("linux", "ethtool", "rx_out_of_buffer:"), ("vpp", "vppctl", "rx_out_of_buffer")):
-            argv = self.output(stack, cpus=[1, 2, 3])["ring_losses"]
-            fake = self.tmp / tool
-            argv[argv.index("/ethtool" if stack == "linux" else "/libs/bin/vppctl")] = str(fake)
-            for line, want in ((f"{key} 0", 0), (f"{key} 7", 7), ("unknown interface", None), (f"{key} ?", None)):
-                fake.write_text(f"#!/bin/sh\necho '{line}'\n")
-                fake.chmod(0o755)
+        def answers(text):
+            fake.write_text(f"#!/bin/sh\necho '{text}'\n")
+            fake.chmod(0o755)
+
+        argv, fake = self.output()["ring_losses"], self.tmp / "ethtool"
+        argv[argv.index("/ethtool")] = str(fake)
+        for line, want in (("rx_out_of_buffer: 0", 0), ("rx_out_of_buffer: 7", 7), ("unknown interface", None),
+                           ("rx_out_of_buffer: ?", None)):
+            answers(line)
+            self.losses(argv, want)
+        argv, fake = self.output("vpp", cpus=[1, 2, 3])["ring_losses"], self.tmp / "vppctl"
+        argv[argv.index("/libs/bin/vppctl")] = str(fake)
+        kernel, stats = self.kernel(argv), "native0 1 up native0\n  extended stats:\n    rx_good_packets  5"
+        answers(stats)
+        self.losses(argv, None)
+        # the kernel's count is taken for a list without the driver's, never for another answer
+        for count in (0, 9):
+            kernel.write_text(f"{count}\n")
+            for text, want in ((stats, count), (f"{stats}\n    rx_out_of_buffer  0", 0),
+                               (f"{stats}\n    rx_out_of_buffer  7", 7), (f"{stats}\n    rx_out_of_buffer  ?", None),
+                               ("unknown interface", None)):
+                answers(text)
                 self.losses(argv, want)
         argv = self.output("ntcp", cpus=[1000, min(os.sched_getaffinity(0))])["ring_losses"]
+        kernel = self.kernel(argv)
         self.losses(argv, None)
         read = dict(rx_nombuf=9)
         self.shim([1], port=dict(since_start=dict(snapshot=read)))
-        for count in (0, 7, None):
-            read.update(rx_missed=count, rx_missed_unmeasured="no DevX" if count is None else None)
-            self.losses(argv, count)
+        for count, own, want in ((None, None, None), (0, None, 0), (7, None, 7), (9, 0, 0), (0, 7, 7), (9, 7, 7)):
+            if count is not None:
+                kernel.write_text(f"{count}\n")
+            read.update(rx_missed=own, rx_missed_unmeasured="no DevX" if own is None else None)
+            self.losses(argv, want)
 
     def test_telemetry(self):
-        argv = self.output("iip")["ring_losses"]
-        argv[argv.index("/var/run/dpdk/rte/dpdk_telemetry.v2")] = str(self.tmp / "socket")
+        argv, path = self.output("iip")["ring_losses"], str(self.tmp / "socket")
+        argv[argv.index("/var/run/dpdk/rte/dpdk_telemetry.v2")] = path
+        kernel = self.kernel(argv)
         self.losses(argv, None)
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server, ThreadPoolExecutor(1) as pool:
-            server.bind(argv[-3])
+            server.bind(path)
             server.listen()
             server.settimeout(10)
-            for value, want in ((0, 0), (7, 7), (None, None), (False, None), ("absent", None), ("wrong", None), ("bad", None)):
+            # the driver's count, the kernel's (None: no such file) and what is printed
+            for value, count, want in (
+                    (0, None, 0), (7, None, 7), (0, 9, 0), (7, 0, 7), (7, 9, 7), ("absent", 0, 0), ("absent", 7, 7),
+                    ("absent", None, None), (None, 9, None), (False, 9, None), ("wrong", 9, None), ("bad", 9, None)):
+                kernel.unlink(missing_ok=True)
+                if count is not None:
+                    kernel.write_text(f"{count}\n")
                 run = pool.submit(self.losses, argv, want)
                 with server.accept()[0] as client:
                     client.sendall(b'{"max_output_len":16384}')
