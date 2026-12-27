@@ -43,7 +43,7 @@
 #include <rte_thash.h>
 
 #ifndef NUM_RX_DESC
-#define NUM_RX_DESC (128)
+#define NUM_RX_DESC (1024)
 #endif
 #ifndef NUM_TX_DESC
 #define NUM_TX_DESC NUM_RX_DESC
@@ -106,6 +106,8 @@ static struct rte_eth_conf nic_conf[RTE_MAX_ETHPORTS];
 static struct rte_mempool *pktmbuf_pool[RTE_MAX_LCORE];
 static struct io_opaque io_opaque[RTE_MAX_LCORE][RTE_MAX_ETHPORTS];
 static int32_t __iosub_max_epoll_wait_ms = 0;
+#define IIP_DPDK_MTU_MAX (9000)
+static uint16_t iip_dpdk_mtu = RTE_ETHER_MTU;
 
 static uint16_t helper_ip4_get_connection_affinity(uint16_t protocol, uint32_t local_ip4_be, uint16_t local_port_be, uint32_t peer_ip4_be, uint16_t peer_port_be, void *opaque)
 {
@@ -488,7 +490,8 @@ static void iip_dpdk_parse_args(int argc, char *const *argv)
 		int ch;
 		/* The application may have left getopt inside an option cluster. */
 		optind = 0;
-		while ((ch = getopt(argc, argv, "a:e:")) != -1) {
+		iip_dpdk_mtu = RTE_ETHER_MTU;
+		while ((ch = getopt(argc, argv, "a:e:m:")) != -1) {
 			switch (ch) {
 				case 'a':
 					{ /* format: portid,address (e.g., 1,192.168.0.1 */
@@ -522,6 +525,18 @@ static void iip_dpdk_parse_args(int argc, char *const *argv)
 					break;
 				case 'e':
 					assert(sscanf(optarg, "%d", &__iosub_max_epoll_wait_ms) == 1);
+					break;
+				case 'm': /* stackbench: port MTU */
+					{
+						char *end;
+						errno = 0;
+						unsigned long mtu = strtoul(optarg, &end, 10);
+						if (errno || *optarg < '0' || *optarg > '9' || *end || mtu < RTE_ETHER_MTU || mtu > IIP_DPDK_MTU_MAX) {
+							fprintf(stderr, "iip: -m %s: the MTU must be %u to %u\n", optarg, RTE_ETHER_MTU, IIP_DPDK_MTU_MAX);
+							abort();
+						}
+						iip_dpdk_mtu = (uint16_t) mtu;
+					}
 					break;
 				default:
 					assert(0);
@@ -604,6 +619,8 @@ static void iip_dpdk_init(int *argcp, char *const **argvp)
 				printf("MTU: min %u max %u\n", dev_info.min_mtu, dev_info.max_mtu);
 				assert(nic_conf[portid].rxmode.max_lro_pkt_size < dev_info.max_mtu);
 
+				if (iip_dpdk_mtu > RTE_ETHER_MTU)
+					nic_conf[portid].rxmode.mtu = iip_dpdk_mtu;
 				if (__iosub_max_epoll_wait_ms)
 					nic_conf[portid].intr_conf.rxq = 1;
 				nic_conf[portid].rxmode.mq_mode = RTE_ETH_MQ_RX_RSS;
@@ -663,18 +680,12 @@ static void iip_dpdk_init(int *argcp, char *const **argvp)
 				{
 					printf("RX checksum: ");
 					if (dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_CHECKSUM) {
-						nic_conf[portid].rxmode.offloads |= RTE_ETH_RX_OFFLOAD_CHECKSUM;
+						nic_conf[portid].rxmode.offloads |= RTE_ETH_RX_OFFLOAD_CHECKSUM & dev_info.rx_offload_capa;
 						printf("ok\n");
 					} else printf("no\n");
 				}
-				{
-					printf("RX LRO: ");
-					if (dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_LRO) {
-						nic_conf[portid].rxmode.offloads |= RTE_ETH_RX_OFFLOAD_TCP_LRO;
-						nic_conf[portid].rxmode.max_lro_pkt_size = dev_info.max_lro_pkt_size;
-						printf("ok (max lro pkt size %u)\n", nic_conf[portid].rxmode.max_lro_pkt_size);
-					} else printf("no\n");
-				}
+				/* One received frame per descriptor, including at jumbo MTUs. */
+				printf("RX LRO: off\n");
 				{
 					printf("TX multi-seg: ");
 					if (dev_info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_MULTI_SEGS) {
@@ -740,6 +751,23 @@ static void iip_dpdk_init(int *argcp, char *const **argvp)
 				if (rte_eth_promiscuous_enable(portid) < 0)
 					printf("[WARNING] promiscuous mode is not activated, but we continue to run\n");
 
+				{ /* Drivers without queue queries report the configured values. */
+					struct rte_eth_rxq_info rxq = { .nb_desc = nb_rxd, .conf.offloads = nic_conf[portid].rxmode.offloads, };
+					struct rte_eth_txq_info txq = { .nb_desc = nb_txd, };
+					struct rte_mempool *pool = pktmbuf_pool[rte_lcore_to_socket_id(rte_get_next_lcore(-1, 0, 0))];
+					int ret = rte_eth_rx_queue_info_get(portid, 0, &rxq);
+					assert(!ret || ret == -ENOTSUP);
+					ret = rte_eth_tx_queue_info_get(portid, 0, &txq);
+					assert(!ret || ret == -ENOTSUP);
+					fprintf(stderr, "iip: port %u: RX ring %u, TX ring %u, %u mbufs of %u bytes, LRO %s\n",
+							portid, rxq.nb_desc, txq.nb_desc, pool->size, rte_pktmbuf_data_room_size(pool),
+							rxq.conf.offloads & RTE_ETH_RX_OFFLOAD_TCP_LRO ? "on" : "off");
+					if (rxq.nb_desc != NUM_RX_DESC || txq.nb_desc != NUM_TX_DESC) {
+						fprintf(stderr, "iip: port %u: the rings must hold %u and %u descriptors\n", portid, NUM_RX_DESC, NUM_TX_DESC);
+						abort();
+					}
+				}
+
 				/* obtain mac addr */
 				assert(rte_eth_macaddr_get(portid, &ports_eth_addr[portid]) >= 0);
 			}
@@ -786,16 +814,16 @@ static bool dpdk_iip_ops_nic_feature_offload_tx_scatter_gather(void *opaque)
 	return (nic_conf[iop->portid].txmode.offloads & RTE_ETH_TX_OFFLOAD_MULTI_SEGS ? true : false);
 }
 
-static bool dpdk_iip_ops_nic_feature_offload_rx_checksum(void *opaque)
+static bool dpdk_iip_ops_nic_feature_offload_rx_checksum(void *opaque, uint64_t feature)
 {
 	void **opaque_array = (void **) opaque;
 	struct io_opaque *iop = (struct io_opaque *) opaque_array[0];
-	return (nic_conf[iop->portid].rxmode.offloads & RTE_ETH_RX_OFFLOAD_CHECKSUM ? true : false);
+	return (nic_conf[iop->portid].rxmode.offloads & feature ? true : false);
 }
 
 static uint8_t dpdk_iip_ops_nic_feature_offload_ipv4_rx_checksum(void *opaque)
 {
-	return dpdk_iip_ops_nic_feature_offload_rx_checksum(opaque);
+	return dpdk_iip_ops_nic_feature_offload_rx_checksum(opaque, RTE_ETH_RX_OFFLOAD_IPV4_CKSUM);
 }
 
 static bool dpdk_iip_ops_nic_feature_offload_ipv4_tx_checksum(void *opaque)
@@ -829,7 +857,7 @@ static void dpdk_iip_ops_nic_offload_ipv4_tx_checksum_mark(uint8_t l2_len, uint8
 
 static uint8_t dpdk_iip_ops_nic_feature_offload_tcp_rx_checksum(void *opaque)
 {
-	return dpdk_iip_ops_nic_feature_offload_rx_checksum(opaque);
+	return dpdk_iip_ops_nic_feature_offload_rx_checksum(opaque, RTE_ETH_RX_OFFLOAD_TCP_CKSUM);
 }
 
 static bool dpdk_iip_ops_nic_feature_offload_tcp_tx_checksum(void *opaque)
@@ -846,26 +874,30 @@ static bool dpdk_iip_ops_nic_feature_offload_tcp_tx_tso(void *opaque)
 	return (nic_conf[iop->portid].txmode.offloads & RTE_ETH_TX_OFFLOAD_TCP_TSO ? true : false);
 }
 
+/* L4 offload also needs the IPv4 layout when the IP checksum is in software.
+ * The copy hook runs before header construction. Neither mux adds IP options. */
 static void dpdk_iip_ops_nic_offload_tcp_tx_checksum_mark(struct rte_mbuf *m)
 {
-	m->ol_flags |= RTE_MBUF_F_TX_TCP_CKSUM;
+	m->ol_flags |= RTE_MBUF_F_TX_TCP_CKSUM | RTE_MBUF_F_TX_IPV4;
+	m->l2_len = II_ETH_HDR_LEN;
+	m->l3_len = II_IPV4_HDR_LEN_MINIMAL;
 }
 
 static void dpdk_iip_ops_nic_offload_tcp_tx_tso_mark(uint8_t l3_hdr_len, uint8_t l4_hdr_len, uint16_t payload_len, struct rte_mbuf *m)
 {
-	if (1500 - l3_hdr_len - l4_hdr_len < payload_len) {
+	if (iip_dpdk_mtu - l3_hdr_len - l4_hdr_len < payload_len) {
 		m->ol_flags |= RTE_MBUF_F_TX_TCP_SEG;
 		m->l4_len = l4_hdr_len;
 		assert(m->ol_flags == (RTE_MBUF_F_TX_TCP_SEG | RTE_MBUF_F_TX_TCP_CKSUM | RTE_MBUF_F_TX_IP_CKSUM | RTE_MBUF_F_TX_IPV4));
 		assert(m->l2_len == sizeof(struct rte_ether_hdr));
 		assert(m->l3_len == l3_hdr_len);
-		((struct rte_mbuf *) m)->tso_segsz = 1500 - l3_hdr_len - l4_hdr_len;
+		((struct rte_mbuf *) m)->tso_segsz = iip_dpdk_mtu - l3_hdr_len - l4_hdr_len;
 	}
 }
 
 static uint8_t dpdk_iip_ops_nic_feature_offload_udp_rx_checksum(void *opaque)
 {
-	return dpdk_iip_ops_nic_feature_offload_rx_checksum(opaque);
+	return dpdk_iip_ops_nic_feature_offload_rx_checksum(opaque, RTE_ETH_RX_OFFLOAD_UDP_CKSUM);
 }
 
 static bool dpdk_iip_ops_nic_feature_offload_udp_tx_checksum(void *opaque)
@@ -884,15 +916,17 @@ static bool dpdk_iip_ops_nic_feature_offload_udp_tx_tso(void *opaque)
 
 static void dpdk_iip_ops_nic_offload_udp_tx_checksum_mark(struct rte_mbuf *m)
 {
-	m->ol_flags |= RTE_MBUF_F_TX_UDP_CKSUM;
+	m->ol_flags |= RTE_MBUF_F_TX_UDP_CKSUM | RTE_MBUF_F_TX_IPV4;
+	m->l2_len = II_ETH_HDR_LEN;
+	m->l3_len = II_IPV4_HDR_LEN_MINIMAL;
 }
 
 static void dpdk_iip_ops_nic_offload_udp_tx_tso_mark(uint8_t l3_hdr_len, uint8_t l4_hdr_len, uint16_t payload_len, struct rte_mbuf *m)
 {
-	if (1500 - l3_hdr_len - l4_hdr_len < payload_len) {
+	if (iip_dpdk_mtu - l3_hdr_len - l4_hdr_len < payload_len) {
 		((struct rte_mbuf *) m)->ol_flags |= RTE_MBUF_F_TX_UDP_SEG;
 		((struct rte_mbuf *) m)->l4_len = l4_hdr_len;
-		((struct rte_mbuf *) m)->tso_segsz = 1500 - l3_hdr_len - l4_hdr_len;
+		((struct rte_mbuf *) m)->tso_segsz = iip_dpdk_mtu - l3_hdr_len - l4_hdr_len;
 	}
 }
 
@@ -914,7 +948,8 @@ static long dpdk_iip_ops_pkt_data_write(IIP_PKT_P pkt_ref, const uint8_t *buf, I
 	}
 }
 
-#define IIP_OPS_PKT_GET_CAPACITY() do { iip_ret_len = 1500; } while (0)
+/* iip counts the Ethernet header in packet lengths, the port MTU excludes it. */
+#define IIP_OPS_PKT_GET_CAPACITY() do { iip_ret_len = iip_dpdk_mtu + RTE_ETHER_HDR_LEN; } while (0)
 #define IIP_OPS_PKT_ALLOC() do { *pkt = dpdk_iip_ops_pkt_alloc(opaque); iip_ret_int = (*pkt ? 0 : -1); } while (0)
 #define IIP_OPS_PKT_FREE() do { rte_pktmbuf_free((struct rte_mbuf *) pkt); iip_ret_int = 0; } while (0)
 #define IIP_OPS_PKT_DATA_READ() do { iip_ret_long = dpdk_iip_ops_pkt_data_read(pkt, buf, len, off, opaque); } while (0)
