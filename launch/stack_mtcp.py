@@ -14,6 +14,8 @@ from parts import EalStack, written
 # 2 MiB pages. Of an owner beside its buffers: 8,192 packet buffers of 2,048 B (dpdk_module.c NB_MBUF, BUF_SIZE),
 # ~885 a page. Of the process for all else: EAL's heap, the port's rings, the tables of streams.
 PACKET_PAGES, SPARE_PAGES = 10, 512
+# of a pool's object: rte_mempool_objhdr in a cache line (lib/mempool/rte_mempool.c rte_mempool_calc_obj_size())
+OBJECT_HEADER = 64
 SMALL_PAGE, LARGE_PAGE = 2 << 20, 1 << 30
 
 
@@ -25,9 +27,10 @@ class Mtcp(EalStack):
     def hugepages(self, given):
         owners, (_, count, size) = given["app"]["threads"], mtcp_tables(given["connections"], given["buffers"])
         if size < SMALL_PAGE:
-            # A send and a receive buffer of 1 MiB for each of max_num_buffers, a page each: with its header a buffer is
-            # larger than half a page, and DPDK puts no object across two. 256 connections: 2 x 512 pages, 2 GiB an owner.
-            pages = owners * (2 * count + PACKET_PAGES) + SPARE_PAGES
+            # A pool of max_num_buffers buffers for each direction. DPDK puts a header before each and no object across
+            # two pages: 31 of 64 KiB in one, 323 pages a pool, 1.3 GiB an owner.
+            pool = -(-count // (SMALL_PAGE // (size + OBJECT_HEADER)))
+            pages = owners * (2 * pool + PACKET_PAGES) + SPARE_PAGES
             return {2048: max(0, pages - HUGEPAGES["mtcp"][2048])}
         # A larger buffer must be contiguous in physical memory, which 2 MiB pages are by chance alone: DPDK then finds
         # no room and mTCP exits. It takes a pool of 1 GiB pages where they are enough for all of it, new ones for each

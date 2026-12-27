@@ -321,11 +321,10 @@ IX_PACKET_BUFFERS = 92 * 1024
 IX_OWNER_PACKET_BUFFERS = 1024 + 1024 + 64 + 768
 IX_POOL_STEP = 8192
 IX_SEND_PBUFS = 16384
-# mTCP's streams per core (its configuration's max_concurrency), their send and receive buffers (max_num_buffers) and
-# the size of either (sndbuf, rcvbuf).
-MTCP_MAX_CONCURRENCY = 256
-MTCP_MAX_NUM_BUFFERS = 256
-MTCP_BUFFER = 1048576
+# mTCP's streams per core (its configuration's max_concurrency) and their send and receive buffers (max_num_buffers),
+# both its authors' default (mtcp/src/config.c).
+MTCP_MAX_CONCURRENCY = 10000
+MTCP_MAX_NUM_BUFFERS = 10000
 # Both for each connection a server must hold at once: the listener and the epoll instance take streams' socket slots
 # (stacks/mtcp/mtcp/src/api.c), and a closing connection keeps its stream and buffers until it is destroyed
 # (tcp_stream.c DestroyTCPStream()), so that as many may close as are opened in their place.
@@ -826,10 +825,12 @@ def ix_build(backend_libs, wanted):
 def mtcp_tables(connections, buffers):
     """mTCP's max_concurrency and max_num_buffers, each per core, and the size of a buffer, for a server that must hold
     <connections> of <buffers> bytes in each direction (Server.buffers) at once: all of them may reach one core. It
-    takes the buffers at the start (mtcp/src/core.c InitializeMTCPManager())."""
+    takes the buffers at the start (mtcp/src/core.c InitializeMTCPManager()): the authors' 10,000 each way are 1.3 GiB
+    an owner at the small applications' 64 KiB, but would be 625 GiB at SPDK's 32 MiB, which gets as many as its
+    connections need. A guest's server names no size and gets the small applications'."""
     needed = MTCP_PER_CONNECTION * connections
-    if buffers is None:
-        return max(MTCP_MAX_CONCURRENCY, needed), max(MTCP_MAX_NUM_BUFFERS, needed), MTCP_BUFFER
+    if buffers in (None, 64 << 10):
+        return max(MTCP_MAX_CONCURRENCY, needed), max(MTCP_MAX_NUM_BUFFERS, needed), 64 << 10
     needed *= BUFFERED_PER_CONNECTION
     return max(MTCP_MAX_CONCURRENCY, needed), needed, buffers
 
@@ -987,7 +988,7 @@ sndbuf = {buffer}
 mtu = {server.mtu}
 rx_descriptor = 1024
 tx_descriptor = 1024
-tcp_timeout = -1
+tcp_timeout = 30
 tcp_timewait = 0
 stat_print = {MTCP_PORT}
 ''' + ("" if server.guest else f"eal_allow = {server.pci}\n"))
