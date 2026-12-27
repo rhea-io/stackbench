@@ -202,6 +202,23 @@ class TasTest(test_launch.Host):
             for load in (SPDK_LOAD, SPDK_LOAD | dict(connections=64)):
                 self.assertEqual(self.launch("tas", cpus=[1, 2, 3], **load)["processes"][0], self.DAEMON)
 
+    def test_the_fixed_version_gives_spdk_its_32_mib(self):
+        with mock.patch.object(self, "cell", SPDK | dict(fixed=True)):
+            daemon = self.launch("tas", cpus=[1, 2, 3], **SPDK_LOAD)["processes"][0]
+            self.assertEqual(daemon["argv"], [
+                {"--tcp-rxbuf-len=65536": "--tcp-rxbuf-len=33554432",
+                 "--tcp-txbuf-len=65536": "--tcp-txbuf-len=33554432"}.get(arg, arg) for arg in self.DAEMON["argv"]])
+            # 64 I/O and as many admin queue pairs of 64 MiB, and 1 GiB for the queues: 5 GiB beyond the live tests' 4
+            self.pages(6656, 0)
+            found = self.launch("tas", cpus=[1, 2, 3], **SPDK_LOAD | dict(connections=64))
+            self.assertIn(f"--shm-len={9 << 30}", found["processes"][0]["argv"])
+            self.pages(6655, 16)
+            with self.assertRaisesRegex(stacks.StackError, "tas needs 6656 free hugepages of 2048 kB; the host has 6655"):
+                self.launch("tas", cpus=[1, 2, 3], **SPDK_LOAD | dict(connections=64))
+        # the small applications have 64 KiB in both versions
+        with mock.patch.object(self, "cell", self.cell | dict(fixed=True)):
+            self.assertEqual(self.launch("tas", cpus=[1, 2, 3])["processes"][0], self.DAEMON)
+
     def test_its_shared_memory_grows_with_the_connections(self):
         # 16,384 of 128 KiB, twice, and 1 GiB for the queues: 512 pages more than the live tests' for a GiB more
         found = self.launch("tas", cpus=[1, 2, 3], connections=16384)

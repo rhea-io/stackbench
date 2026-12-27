@@ -137,6 +137,8 @@ class GateTest(unittest.TestCase):
         self.assertEqual(values("tas", "NIC RX ring descriptors (--nic-rx-descriptor)"), ("1024", "256", True, True))
         for setting in ("flow receive buffer (--tcp-rxbuf-len)", "flow transmit buffer (--tcp-txbuf-len)"):
             self.assertEqual(values("tas", setting), ("65536", "8192", True, True), setting)
+        self.assertEqual(values("tas", "TCP window scaling (NETSTACKBENCH_FIXED)"),
+                         ("RFC 7323 (NETSTACKBENCH_FIXED only)", "unset", True, True))
         iok = by[("caladan", IOKCORES)]
         self.assertTrue(iok["our_value"].startswith("named by iokcores CTRL:DP"))
         self.assertEqual((iok["differs"], iok["chosen_or_inherited"], iok["stock_value"]),

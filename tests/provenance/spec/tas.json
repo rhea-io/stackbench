@@ -49,7 +49,7 @@
   {
    "setting": "flow receive buffer (--tcp-rxbuf-len)",
    "category": "S",
-   "category_note": "the live tests' and every application's; SPDK's 32 MiB don't reach this version, whose window has no scale",
+   "category_note": "the live tests' and every application's but SPDK's on the repaired version, whose window has a scale: 32 MiB there (native.tas_buffer())",
    "our": {
     "file": "launch/stacks/native.py",
     "regex": "^TAS_BUFFER = (.+)$",
@@ -66,7 +66,7 @@
   {
    "setting": "flow transmit buffer (--tcp-txbuf-len)",
    "category": "S",
-   "category_note": "the live tests' and every application's; SPDK's 32 MiB don't reach this version, whose window has no scale",
+   "category_note": "the live tests' and every application's but SPDK's on the repaired version, whose window has a scale: 32 MiB there (native.tas_buffer())",
    "our": {
     "file": "launch/stacks/native.py",
     "regex": "^TAS_BUFFER = (.+)$",
@@ -241,6 +241,23 @@
    "stock": {
     "excerpt": "tas-d3926baf6ad65211dc724206a8420715eb5ab645/include/tas_memif.h",
     "regex": "^  (uint32_t) rx_len;$[\\s\\S]*^  uint32_t tx_len;$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "TCP window scaling (NETSTACKBENCH_FIXED)",
+   "category": "S",
+   "category_note": "off by default in tas (64 KiB cap); enabled only when built with NETSTACKBENCH_FIXED (tas-fixed)",
+   "our": {
+    "file": "stacks/tas/include/packet_defs.h",
+    "regex": "^#define (TCP_OPT_WINDOW_SCALE) 3$",
+    "map": {
+     "TCP_OPT_WINDOW_SCALE": "RFC 7323 (NETSTACKBENCH_FIXED only)"
+    }
+   },
+   "stock": {
+    "excerpt": "tas-d3926baf6ad65211dc724206a8420715eb5ab645/include/packet_defs.h",
+    "absent": "TCP_OPT_WINDOW_SCALE"
    },
    "observation": "no runtime observation"
   }

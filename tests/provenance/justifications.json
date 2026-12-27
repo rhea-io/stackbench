@@ -1302,15 +1302,15 @@
     "native",
     "render"
    ],
-   "text": "64 KiB each way, one value for all stacks, set by the launcher (owner's decision 2026-12-27). SPDK gets the same here: the window has no scale, so a connection can't use more, and the authors' 8 KiB are less than the 33,344 bytes SPDK's transport asks for.",
+   "text": "64 KiB each way, one value for all stacks, set by the launcher (owner's decision 2026-12-27). SPDK gets the same in the original, whose window has no scale, so that a connection can't use more; the authors' 8 KiB are less than the 33,344 bytes SPDK's transport asks for.",
    "cites": [
     {
      "file": "launch/stacks/native.py",
-     "regex": "--tcp-rxbuf-len=\\{TAS_BUFFER\\}"
+     "regex": "--tcp-rxbuf-len=\\{buffer\\}"
     },
     {
-     "file": "stacks/tas/tas/fast/fast_flows.c",
-     "regex": "p->tcp\\.wnd = t_beui16\\(MIN\\(0xFFFF, rxwnd\\)\\);\\n  p->tcp\\.urgp"
+     "file": "launch/stacks/native.py",
+     "regex": "return buffers if fixed and buffers else TAS_BUFFER"
     }
    ]
   },
@@ -1319,15 +1319,36 @@
     "native",
     "render"
    ],
-   "text": "64 KiB each way, one value for all stacks, set by the launcher (owner's decision 2026-12-27). SPDK gets the same here: the window has no scale, so a connection can't use more, and the authors' 8 KiB are less than the 33,344 bytes SPDK's transport asks for.",
+   "text": "64 KiB each way, one value for all stacks, set by the launcher (owner's decision 2026-12-27). SPDK gets the same in the original, whose window has no scale, so that a connection can't use more; the authors' 8 KiB are less than the 33,344 bytes SPDK's transport asks for.",
    "cites": [
     {
      "file": "launch/stacks/native.py",
-     "regex": "--tcp-txbuf-len=\\{TAS_BUFFER\\}"
+     "regex": "--tcp-txbuf-len=\\{buffer\\}"
     },
     {
-     "file": "stacks/tas/tas/fast/fast_flows.c",
-     "regex": "p->tcp\\.wnd = t_beui16\\(MIN\\(0xFFFF, rxwnd\\)\\);\\n  p->tcp\\.urgp"
+     "file": "launch/stacks/native.py",
+     "regex": "return buffers if fixed and buffers else TAS_BUFFER"
+    }
+   ]
+  },
+  "TCP window scaling (NETSTACKBENCH_FIXED)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Owner decision (buf32): with NETSTACKBENCH_FIXED enabled (tas-fixed), RFC 7323 TCP window scaling allows one connection to hold 32 MiB in flight in each direction while keeping the authors' 32-bit rx_len/tx_len and 128-byte flow state. The macro is off by default so tas keeps the authors' 64 KiB window.",
+   "cites": [
+    {
+     "file": "stacks/tas/CMakeLists.txt",
+     "regex": "^option\\(NETSTACKBENCH_FIXED \"enable StackBench repairs and 32 MiB window scaling\" OFF\\)$"
+    },
+    {
+     "file": "stacks/tas/include/packet_defs.h",
+     "regex": "^#define TCP_OPT_WINDOW_SCALE 3$"
+    },
+    {
+     "file": "stacks/tas/include/tas_memif.h",
+     "regex": "^STATIC_ASSERT\\(sizeof\\(struct flextcp_pl_flowst\\) == 128, flowst_size\\);$"
     }
    ]
   }

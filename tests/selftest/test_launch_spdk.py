@@ -274,7 +274,7 @@ class SpdkOnEveryStackTest(AppHost):
             if stack not in STACK_EAL:
                 return
             more = importlib.import_module(f"stack_{stack}").STACK.hugepages(
-                self.given(app=dict(threads=1)) | dict(buffers=app_spdk.APP.buffers))
+                self.given(app=dict(threads=1)) | dict(buffers=app_spdk.APP.buffers, fixed=True))
             self.assertEqual({size: count for size, count in more.items() if count},
                              {1048576: 5} if stack == "mtcp" else {})
         self.on_each(check)
