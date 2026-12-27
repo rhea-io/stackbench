@@ -446,8 +446,12 @@ impl<T: NetworkTransport> SharedNetworkLibOS<T> {
         mut acceptor: Acceptor,
         timeout: Duration,
     ) -> Result<(), Fail> {
+        // A zero-time event loop never takes the blocking wait's clock-advance branch.
+        if timeout.is_zero() {
+            self.runtime.advance_clock_to_now();
+        }
         self.runtime.clone().wait_next_n(
-            |qt, qd, result| acceptor(self.create_result(result.clone(), qd, qt)),
+            |qt, qd, result| acceptor(self.create_result(result, qd, qt)),
             timeout,
         )
     }

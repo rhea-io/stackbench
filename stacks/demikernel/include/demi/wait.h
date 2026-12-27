@@ -43,6 +43,8 @@ extern "C"
 
     /**
      * @brief Waits for the next n asynchronous I/O operations to complete.
+     * With a zero timeout, poll once and return up to num_qrs completions, including their ready tokens.
+     * A partial batch succeeds. ETIMEDOUT means no result was available.
      *
      * @param qr_out       Store location for the results of the completed I/O operation.
      * @param num_qrs      The size of the array poitned to by qr_out; i.e., the number of demi_qresult_t entries

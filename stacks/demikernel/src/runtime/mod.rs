@@ -182,12 +182,9 @@ impl SharedDemiRuntime {
                 boxed_task.set_id(qt.into());
 
                 // OperationTasks return a value to the application, so we must stash these for later.
-                let mut task =
+                let task =
                     OperationTask::try_from(boxed_task.as_any()).expect("should be able to unbox what we just boxed");
-                self.completed_results.insert(
-                    qt,
-                    expect_some!(task.get_result(), "Task completed so there must be a result"),
-                );
+                self.completed_tasks.push_back(task);
                 Ok(qt)
             },
             None => {
@@ -274,8 +271,17 @@ impl SharedDemiRuntime {
         timeout: Duration,
     ) -> Result<(), Fail> {
         let deadline_time = self.now() + timeout;
+        if timeout.is_zero() {
+            self.run_scheduler();
+        }
+        // Return any operations set aside by a previous selective wait.
+        for (qt, (qd, result)) in self.completed_results.extract_if(|_, _| true) {
+            if !acceptor(qt, qd, result) {
+                return Ok(());
+            }
+        }
         loop {
-            if self.completed_tasks.is_empty() {
+            if !timeout.is_zero() && self.completed_tasks.is_empty() {
                 self.run_scheduler();
             }
             while let Some(mut task) = self.completed_tasks.pop_front() {
@@ -303,7 +309,8 @@ impl SharedDemiRuntime {
     pub fn run_scheduler(&mut self) {
         self.run_background_tasks();
         let completed_tasks = self.run_foreground_tasks();
-        self.completed_tasks = VecDeque::from(completed_tasks);
+        // Inline completions and leftovers from a full batch still belong to the caller.
+        self.completed_tasks.extend(completed_tasks);
     }
 
     /// Allocates a queue of type `T` and returns the associated queue descriptor.
@@ -347,7 +354,7 @@ impl SharedDemiRuntime {
     }
 
     /// Moves time forward to the current real time.
-    fn advance_clock_to_now(&mut self) {
+    pub(crate) fn advance_clock_to_now(&mut self) {
         if self.ts_iters == 0 {
             self.advance_clock(Instant::now());
         }

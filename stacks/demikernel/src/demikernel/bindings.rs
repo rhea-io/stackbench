@@ -584,6 +584,7 @@ pub unsafe extern "C" fn demi_wait_next_n(
     unsafe { *qr_written = result_idx };
 
     match ret {
+        Ok(libc::ETIMEDOUT) if result_idx > 0 && duration == Some(Duration::ZERO) => 0,
         Ok(ret) => ret,
         Err(e) => e.errno,
     }
