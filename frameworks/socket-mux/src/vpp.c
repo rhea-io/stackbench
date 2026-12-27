@@ -599,7 +599,10 @@ int mux_epoll_wait(int ep, struct epoll_event *events, int maxevents, int timeou
         errno = saved_errno;
     }
 #endif
-    int n = result(vppcom_epoll_wait(ep, events, maxevents, timeout < 0 ? -1 : timeout));
+    /* VCL waits for its message queue even when it already holds ready events
+     * (vppcom.c vppcom_epoll_wait): look for those first, wait only without any. */
+    int n = result(vppcom_epoll_wait(ep, events, maxevents, 0));
+    if (n == 0 && timeout != 0) n = result(vppcom_epoll_wait(ep, events, maxevents, timeout < 0 ? -1 : timeout));
 #ifdef MUX_LATENCY_TRACE
     if (mux_trace_tls) {
         int saved_errno = errno;
