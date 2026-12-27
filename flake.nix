@@ -238,7 +238,7 @@
         native = stacksFor null false;
         inherit (native) libs evalsync ix mtcp tas caladan seastar iip vpp fstack gvisor demikernel ntcpStack rdma;
 
-        fixedStacks = [ "fstack" ];
+        fixedStacks = [ "fstack" "gvisor" ];
         fixedNames = map (stack: "${stack}-fixed") fixedStacks;
         # Everything a run builds, of one build type (libs.buildType: the run's
         # one switch, tests/run.py --build-type): the stacks, frameworks,
