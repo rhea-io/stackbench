@@ -968,20 +968,24 @@ class WindowsTest(unittest.TestCase):
                 self.assertIn("catnip.yaml naming neither", record["effective"]["by"])
                 self.assertEqual(len(guest_module.receive_buffer_problems(record, "demikernel")), problems)
 
-    def test_iip_takes_the_request_under_its_launchers_setting_alone(self):
-        took = "utcp buffers: source port 1 owner 0 requested 33554432 SO_RCVBUF 33554504 (errno 0) SO_SNDBUF 33554432 (errno 0)\n"
+    def test_iip_keeps_its_own_window_whatever_its_launcher_asks_for(self):
         with tempfile.TemporaryDirectory() as scratch:
             path = Path(scratch) / "config.json"
             path.write_text('{"subsystems": []}')
-            launched = {bool(env): guest_module.launched_buffers("iip", ["nvmf_tgt_userspace", "--config", str(path)], env)
-                        for env in ({}, dict(IIP_SOCKET_BUFFERS="33554432"))}
-        record, problems = self.judge_buffers(took, "iip", launched=launched[True])
-        self.assertEqual((record["qpairs"], record["sizes_are"], problems), (1, guest_module.SIZES_UNCHECKED, []))
-        self.assertNotIn("effective", record)
-        # there a refusal is a problem, and without the setting it is taking the request
-        self.assertEqual(len(self.judge_buffers(REFUSED, "iip", launched=launched[True])[1]), 1)
-        self.assertEqual(self.judge_buffers(REFUSED, "iip", launched=launched[False])[1], [])
-        self.assertEqual(len(self.judge_buffers(took, "iip", launched=launched[False])[1]), 1)
+            argv = ["nvmf_tgt_userspace", "--config", str(path)]
+            launched = guest_module.launched_buffers("iip", argv, dict(IIP_SOCKET_BUFFERS="33554432"))
+            self.assertEqual(launched, guest_module.launched_buffers("iip", argv, {}))
+        # what SPDK's transport asks for with 4 KiB in a command, as launched, and with 128 KiB: iip's 1 MiB covers both
+        for asked in (33344, 1 << 20):
+            record, problems = self.judge_buffers(REFUSED.replace("33344", str(asked)), "iip", launched=launched)
+            effective = record["effective"]
+            self.assertEqual((effective["receive_buffer"], effective["refused_with"], effective["transport_requested"],
+                              effective["covers_request"], problems), (1 << 20, "ENOPROTOOPT", [asked], True, []))
+        # more than that isn't covered, and an iip that took the request would no longer be the one listed here
+        self.assertEqual(len(self.judge_buffers(REFUSED.replace("33344", str(2 << 20)), "iip", launched=launched)[1]), 1)
+        took = "utcp buffers: source port 1 owner 0 requested 33554432 SO_RCVBUF 33554504 (errno 0) SO_SNDBUF 33554432 (errno 0)\n"
+        [problem] = self.judge_buffers(took, "iip", launched=launched)[1]
+        self.assertIn("iip took SO_RCVBUF of 1 queue pairs", problem)
 
     def test_a_refusal_is_judged_against_a_fixed_receive_buffer(self):
         judge = self.judge_buffers
@@ -1103,9 +1107,9 @@ def c_bytes(text):
 def refuses_receive_buffer(source):
     """The errno with which the socket-mux adapter `source` (its text) refuses SO_RCVBUF, None where it has the
     option: it names SO_RCVBUF, or its mux_setsockopt has no refusal of its own for every option it does not
-    name (a guard of the options it takes, or its last statement), as where it hands them to the stack. An option an
-    adapter has only under a launcher's setting (iip's buffer_option()) is none here."""
-    source = re.sub(r"/\* Only with IIP_SOCKET_BUFFERS\..*?^}\n", "", source, flags=re.M | re.S)
+    name (a guard of the options it takes, or its last statement), as where it hands them to the stack. An option
+    that no launcher's setting reaches (iip's buffer_option()) is none here."""
+    source = re.sub(r"/\* Only with socket_buffers\..*?^}\n", "", source, flags=re.M | re.S)
     body = re.search(r"^int mux_setsockopt\([^)]*\)(?: try)?\s*(\{[^\n]*\}$|\{\n.*?^\})", source, re.M | re.S)
     assert body, "no mux_setsockopt"
     guard = re.search(r"if \((?:!\(level == |level != )[^;{}]*\)\s*(?:return fail|reject)\((E\w+)\);", body[1])

@@ -519,10 +519,11 @@ def size_counts(lines):
 
 
 def launched_buffers(stack, argv, env):
-    """What a launcher's target runs with where the live tests' has the sizes above, from the files its `argv` names and
-    its `env`: the size utcp asks for at least (`requested`), and mTCP's receive buffer (`receive_buffer`), the largest
-    size F-Stack takes (`maximum`), with what sets the receive buffer (`by`), or that iip takes the request, which it does
-    with IIP_SOCKET_BUFFERS alone (`takes_request`). Demikernel's catnip.yaml names no size for SPDK (native.catnip_sizes())."""
+    """What a launcher's target runs with where the live tests' has the sizes above, from the files its `argv` names:
+    the size utcp asks for at least (`requested`), and mTCP's receive buffer (`receive_buffer`), the largest size F-Stack
+    takes (`maximum`), with what sets the receive buffer (`by`). No stack's `env` tells a size now: Demikernel's
+    catnip.yaml names none for SPDK (native.catnip_sizes()), and the 32 MiB of iip's IIP_SOCKET_BUFFERS are more than it
+    takes, so that it keeps its own 1 MiB."""
     def native(option):
         return Path(re.search(rf"{option}[ =](\S+)", argv[argv.index("--socket-mux-extras") + 1])[1]).read_text()
     target = json.loads(Path(argv[argv.index("--config") + 1]).read_text())
@@ -542,8 +543,6 @@ def launched_buffers(stack, argv, env):
             found["receive_buffer"] = int(space[1])
         else:
             found.update(receive_buffer=64 << 10, by="FreeBSD's initial tcp_recvspace")
-    elif stack == "iip" and "IIP_SOCKET_BUFFERS" in env:
-        found["takes_request"] = True
     return found
 
 
@@ -564,18 +563,15 @@ def socket_buffers(text, stack, ix=None, stock=False, launched=None):
     from Linux's window under a locked SO_RCVBUF is a deviation of every such case:
     stacks.native.status_deviations().)"""
     lines, launched = buffer_lines(text), launched or {}
-    takes = launched.get("takes_request", False)
     record = dict(qpair=lines[0] if lines else None, qpairs=len(lines), sizes=size_counts(lines),
                   receive_buffer_warnings=text.count(RECEIVE_BUFFER_WARNING),
-                  sizes_are=SIZES_NOT_LOGGED if stock else SIZES_FIXED if stack in FIXED_RECEIVE_BUFFERS and not takes
+                  sizes_are=SIZES_NOT_LOGGED if stock else SIZES_FIXED if stack in FIXED_RECEIVE_BUFFERS
                   else SIZES_CAPPED if stack in CAPPED_RECEIVE_BUFFERS else SIZES_ARE.get(stack, SIZES_UNCHECKED))
     if (stack == "ix") != (ix is not None):
         raise ValueError(f"socket buffers on {stack} with{'out' if ix is None else ''} IX's configuration")
     warnings, capped = record["receive_buffer_warnings"], CAPPED_RECEIVE_BUFFERS.get(stack)
     kept = capped if warnings else None
-    if takes:
-        record["takes_request"] = True
-    elif stack in FIXED_RECEIVE_BUFFERS:
+    if stack in FIXED_RECEIVE_BUFFERS:
         kept = FIXED_RECEIVE_BUFFERS[stack]
     if kept:
         size = launched.get("receive_buffer", kept["size"])
@@ -609,7 +605,7 @@ def receive_buffer_problems(record, stack):
     its maximum; and on the former an SO_RCVBUF the stack took (its adapter gained the option: the buffer is no
     longer the fixed one)."""
     warnings = record["receive_buffer_warnings"]
-    fixed = stack in FIXED_RECEIVE_BUFFERS and not record.get("takes_request")
+    fixed = stack in FIXED_RECEIVE_BUFFERS
     refused = f"SPDK warned {warnings} times that the sock refused SO_RCVBUF ({RECEIVE_BUFFER_WARNING!r})"
     if not fixed and stack not in CAPPED_RECEIVE_BUFFERS:
         return [refused] if warnings else []
