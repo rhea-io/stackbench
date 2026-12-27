@@ -33,7 +33,7 @@
 , failLoudPatchSha256 ? "61acf7722d0abcff896640b2d1cdc49ad03fd5d264fe4ce030360ecf4794a2ba"
 , nonDpdkNames ? [
     "dpdk-configure-script-.*" # stackbench's copy of configure_dpdk.sh
-    "dpdk-rs-.*" # demikernel's Rust bindings crate source
+    "demikernel-dpdk-bindings-.*" # demikernel's Rust bindings crate source
     "ntcp-io-dpdk-.*" # ntcp's Rust I/O crate source
   ]
 , name ? "dpdk-gate"
