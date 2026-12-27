@@ -26,8 +26,8 @@ SPDK_EAL = "/var/run/dpdk/spdk_pid*"
 # logs on each ("nvmf: EAL initialized by the stack"). SPDK then starts none and its memory is of that EAL's hugepages;
 # on the others it starts the target's only one, which probes no port and takes its --mem-size of 2 MiB pages.
 STACK_EAL = ("demikernel", "fstack", "iip", "ix", "mtcp", "ntcp", "seastar", "tas")
-# The 2 MiB pages SPDK on Caladan needs, more than test_launch.Host has: Caladan's and SPDK's own.
-CALADAN_PAGES = 4642 + 445
+# The 2 MiB pages SPDK on Caladan needs: Caladan's and SPDK's own.
+CALADAN_PAGES = stacks.CALADAN_PAGES + 445
 READY = "[2026-12-22 00:34:19.463214] nvmf_main.c: 290:nvmf_tgt_started: *WARNING*: bench ready.\n"
 
 
@@ -189,10 +189,6 @@ class SpdkOnEveryStackTest(AppHost):
     cell = CELL
     mtu = LOAD["mtu"]
 
-    def setUp(self):
-        super().setUp()
-        self.pages(CALADAN_PAGES, 16)
-
     def given(self, **changes):
         return super().given(**LOAD | dict(mtu=self.mtu) | changes)
 
@@ -248,17 +244,17 @@ class SpdkOnEveryStackTest(AppHost):
             self.assertIn("--no-pci", found["processes"][-1]["argv"])
         self.on_each(check)
 
-    def test_the_hosts_pages_are_enough_but_on_caladan(self):
+    def test_the_hosts_pages_are_enough_for_every_stack(self):
         self.pages(4700, 16)
 
         def check(stack):
-            if stack != "caladan":
-                self.on(stack, CELL, 1)
-                return
-            with self.assertRaisesRegex(stacks.StackError, rf"caladan needs {CALADAN_PAGES} free hugepages of 2048 kB "
-                                        r"\(445 of them for the application\); the host has 4700 "):
-                self.on(stack, CELL, 1)
+            self.on(stack, CELL, 1)
         self.on_each(check)
+        short = CALADAN_PAGES - 1
+        self.pages(short, 16)
+        with self.assertRaisesRegex(stacks.StackError, rf"caladan needs {CALADAN_PAGES} free hugepages of 2048 kB "
+                                    rf"\(445 of them for the application\); the host has {short} "):
+            self.on("caladan", CELL, 1)
 
     def test_the_hugepages_hold_the_stack_and_spdk(self):
         # The pages asked for are the live tests', in which the live target takes more: its malloc device and its pools

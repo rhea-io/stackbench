@@ -48,6 +48,7 @@ class Host(unittest.TestCase):
         self.pages(4700, 16)
         self.mounts("hugetlbfs /dev/hugepages hugetlbfs rw,relatime,pagesize=2M 0 0")
         self.transparent()
+        self.meminfo(2048)
         self.libs, self.dpdk = "/libs", "/dpdk"
 
     def pages(self, small, large):
@@ -66,6 +67,14 @@ class Host(unittest.TestCase):
         path = self.root / "proc/mounts"
         path.parent.mkdir(exist_ok=True)
         path.write_text("".join(f"{line}\n" for line in ("proc /proc proc rw 0 0", *lines)))
+
+    def meminfo(self, hugepagesize_kib):
+        path = self.root / "proc/meminfo"
+        path.parent.mkdir(exist_ok=True)
+        text = "MemTotal:       65536000 kB\n"
+        if hugepagesize_kib is not None:
+            text += f"Hugepagesize:       {hugepagesize_kib} kB\n"
+        path.write_text(text)
 
     def given(self, **changes):
         return dict(dir=str(self.dir), address="10.10.1.2", prefix=24, peers=["10.10.1.3"], port=2117, connections=256,

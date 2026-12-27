@@ -35,7 +35,7 @@ class CaladanHost(test_launch.Host):
     LEFTOVERS = ["/dev/ksched", "/run/iokernel.sock", "/dev/hugepages/rtemap_*", "/dev/hugepages1G/rtemap_*",
                  "/var/run/dpdk/rte", "/var/tmp/dpdk_net_mlx5_*"]
     CONFIG = ("host_addr 10.10.1.2\nhost_netmask 255.255.255.0\nhost_gateway 10.10.1.3\nruntime_kthreads 1\n"
-              "runtime_guaranteed_kthreads 1\nruntime_spinning_kthreads 1\nruntime_priority lc\nlog_level 5\n")
+              "runtime_guaranteed_kthreads 1\nruntime_priority lc\nlog_level 5\n")
 
     def setUp(self):
         super().setUp()
@@ -127,9 +127,22 @@ class CaladanTest(CaladanHost):
                      stack=dict(datapath="qs"))
         self.refused("DirectPath drives mlx5 queues, not a NIC of i40e", "caladan", cpus=[1, 2, 3],
                      nic=dict(interface="eno1", pci=PCI, driver="i40e"))
-        self.pages(4000, 16)
-        self.refused(f"caladan needs {stacks.CALADAN_PAGES} free hugepages of 2048 kB; the host has 4000", "caladan",
+        short = stacks.CALADAN_PAGES - 1
+        self.pages(short, 16)
+        self.refused(f"caladan needs {stacks.CALADAN_PAGES} free hugepages of 2048 kB; the host has {short}", "caladan",
                      cpus=[1, 2, 3])
+
+    def test_default_hugepage_size(self):
+        # The runtime's memfd_create() takes the host's default size: refused before anything is written or built.
+        self.meminfo(1048576)
+        self.refused("caladan needs a default hugepage size of 2048 kB; .*/proc/meminfo reports 1048576 kB", "caladan",
+                     cpus=[1, 2, 3])
+        self.meminfo(None)
+        self.refused("caladan needs a default hugepage size of 2048 kB; .*/proc/meminfo reports no Hugepagesize",
+                     "caladan", cpus=[1, 2, 3])
+        (self.root / "proc/meminfo").unlink()
+        self.refused("caladan needs a default hugepage size of 2048 kB; .*/proc/meminfo reports no Hugepagesize",
+                     "caladan", cpus=[1, 2, 3])
 
     def test_a_host_ksched_does_not_run_on(self):
         for driver, governor, message in (("none", "menu", "the host has no cpuidle driver"),

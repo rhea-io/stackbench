@@ -1850,12 +1850,10 @@ class ShimTxSourceTest(unittest.TestCase):
 CALADAN_CONSTANTS = {
     "inc/asm/cpu.h": {r"#define\s+CACHE_LINE_SIZE\s+(\S+)": stacks.CALADAN_CACHE_LINE},
     "inc/net/ethernet.h": {r"#define\s+ETH_DEFAULT_MTU\s+(\S+)": stacks.CALADAN_MTU},
-    "runtime/net/directpath/defs.h": {r"#define\s+DIRECTPATH_CONNS\s+(\S+)": stacks.CALADAN_CONNS,
-                                      r"#define\s+RQ_NUM_DESC\s+(\S+)": stacks.CALADAN_RING,
-                                      r"#define\s+SQ_NUM_DESC\s+(\S+)": stacks.CALADAN_RING,
-                                      r"#define\s+RX_BUF_TAIL\s+(\S+)": stacks.CALADAN_RX_TAIL},
+    "inc/net/mbuf.h": {r"#define\s+MBUF_DEFAULT_LEN\s+(\S+)": stacks.CALADAN_MBUF},
+    "runtime/net/directpath/defs.h": {r"#define\s+RQ_NUM_DESC\s+(\S+)": stacks.CALADAN_RING,
+                                      r"#define\s+SQ_NUM_DESC\s+(\S+)": stacks.CALADAN_RING},
     "runtime/net/tcp.h": {r"#define\s+TCP_DEFAULT_WIN\s+(\S+)": stacks.CALADAN_WINDOW},
-    "inc/base/tcache.h": {r"#define\s+TCACHE_DEFAULT_MAG_SIZE\s+(\S+)": stacks.CALADAN_MAGAZINE},
     "runtime/ioqueues.c": {r"#define\s+PACKET_QUEUE_MCOUNT\s+(\S+)": stacks.CALADAN_QUEUE,
                            r"ret \+= PGSIZE_2MB \* (\d+);\n\t\tif \(is_directpath_strided\(\)\)":
                                stacks.CALADAN_DIRECTPATH_PAGES},
@@ -1864,20 +1862,10 @@ CALADAN_CONSTANTS = {
     "inc/base/page.h": {r"#define\s+LGPAGE_META_NR_LGPAGES\s+(\S+)": stacks.CALADAN_PAGE_META // stacks.CALADAN_PAGE},
 }
 CALADAN_SIZING = {
-    "runtime/ioqueues.c": {"static size_t calculate_egress_pool_size(void)": "ca3ab61619483dec",
+    "runtime/ioqueues.c": {"static size_t calculate_egress_pool_size(void)": "5f1a2eaa00ec65fd",
                            "static size_t estimate_shm_space(void)": "902457aaca3f2ab8",
-                           "int ioqueues_init(void)": "8c4c2cc276205be2"},
-    "runtime/net/directpath/common.c": {"static size_t directpath_rx_buf_nr(unsigned int nrqs)": "5ec36f4f1cfc49cd",
-                                        "size_t directpath_rx_buf_pool_sz(unsigned int nrqs)": "f7471b187258b979",
-                                        "static size_t directpath_tx_buf_nr(unsigned int ntqs)": "a35fd73a012f8b86",
-                                        "size_t directpath_tx_buf_pool_sz(unsigned int ntqs)": "52f062fe3ef597f9"},
-    "runtime/net/defs.h": {"#define MBUF_HEAD_LEN": "d5c34167822906e4",
-                           "static inline size_t eth_headroom(void)": "718841409fe55ee4",
-                           "static inline size_t calculate_egress_buf_size(void)": "3b19987641af0876"},
-    "runtime/net/directpath/defs.h": {"#define RX_BUF_HEAD": "b36b9d4cf0f215d2",
-                                      "static inline size_t directpath_get_buf_size(void)": "3a067fa598b7b938"},
-    "runtime/net/tcp.h": {"static inline unsigned int tcp_calculate_mss(unsigned int mtu)": "2a6e37510ef24e16"},
-    "inc/net/mbuf.h": {"struct mbuf {": "622fffa4c50a28e1"},
+                           "int ioqueues_init(void)": "c62db3baad16a1c1"},
+    "runtime/net/directpath/common.c": {"size_t directpath_rx_buf_pool_sz(unsigned int nrqs)": "a16888b2c5cc1568"},
     "inc/base/lrpc.h": {"struct lrpc_msg {": "7f10723e7325b7e8"},
     "inc/iokernel/shm.h": {"struct queue_spec {": "612ba1e1497ed4d9"},
     "inc/iokernel/control.h": {"struct q_ptrs {": "155d28ceecd7cbb9", "struct runtime_info {": "a996dd76553cf660",
@@ -1935,9 +1923,11 @@ class CaladanHugepagesTest(unittest.TestCase):
 
     def test_a_changed_constant_or_sizing_line_is_drift(self):
         for name, old, new, error in (
-                ("runtime/net/directpath/defs.h", "#define DIRECTPATH_CONNS\t\t80\n", "#define DIRECTPATH_CONNS\t\t96\n",
-                 "DIRECTPATH_CONNS.* is \\['96'\\], not 80"),
-                ("inc/net/mbuf.h", "\tuint32_t\tseg_end;", "\tuint64_t\tseg_end;", "inc/net/mbuf.h: struct mbuf"),
+                ("inc/net/mbuf.h", "#define MBUF_DEFAULT_LEN\t2048\n", "#define MBUF_DEFAULT_LEN\t4096\n",
+                 "MBUF_DEFAULT_LEN.* is \\['4096'\\], not 2048"),
+                ("runtime/ioqueues.c", "\t\t\tbuflen * MAX(1, guaranteedks) * 8UL,\n",
+                 "\t\t\tbuflen * MAX(1, guaranteedks) * 16UL,\n",
+                 "runtime/ioqueues.c: static size_t calculate_egress_pool_size"),
                 ("runtime/ioqueues.c", "\t\tret += PGSIZE_2MB * 4;\n", "\t\tret += PGSIZE_2MB * 5;\n",
                  r"PGSIZE_2MB.* is \['5'\], not 4")):
             with self.subTest(name=name, new=new), tempfile.TemporaryDirectory() as scratch:
@@ -1952,20 +1942,19 @@ class CaladanHugepagesTest(unittest.TestCase):
 
     def test_the_reservation_is_the_sum_and_the_spare(self):
         # the MiB of launch/stacks/__init__.py's comment; the runtime's shm as estimate_shm_space returns it, built
-        # with this tree's headers (1500: 6078 and 6080 MiB at 1 and 2 kthreads; b27a07b7's 8-kthread 6102
-        # at 1500 and 5446 at 9000)
+        # with this tree's headers (586 and 650 MiB at 1 and 2 kthreads; 1034 MiB at 8, independent of MTU)
         shm = ("control", "egress", "directpath", "rx")
-        for kthreads, mtu, runtime, total in ((1, 1500, 6078, 8258), (2, 1500, 6080, 8260), (8, 1500, 6102, 8282),
-                                              (8, 9000, 5446, 7626)):
+        for kthreads, mtu, runtime, total in ((1, 1500, 586, 2766), (2, 1500, 650, 2830), (8, 1500, 1034, 3214),
+                                              (8, 9000, 1034, 3214)):
             with self.subTest(kthreads=kthreads, mtu=mtu):
                 parts = stacks.caladan_hugepage_bytes(kthreads, mtu)
                 self.assertEqual(sum(parts[p] for p in shm) >> 20, runtime)
                 self.assertEqual(sum(parts.values()) >> 20, total)
         two = stacks.caladan_hugepage_bytes(2)
         self.assertEqual({p: v >> 20 for p, v in two.items()},
-                         dict(control=2, egress=2922, directpath=8, rx=3148, ingress=2048, socket_mem=128, page_meta=4))
-        self.assertEqual(stacks.HUGEPAGES["caladan"], {2048: 4130 + stacks.CALADAN_SPARE_PAGES})
-        self.assertEqual(stacks.kernel_params("caladan"), ("hugepagesz=2M", f"hugepages={4130 + 512}"))
+                         dict(control=2, egress=128, directpath=8, rx=512, ingress=2048, socket_mem=128, page_meta=4))
+        self.assertEqual(stacks.HUGEPAGES["caladan"], {2048: 1415 + stacks.CALADAN_SPARE_PAGES})
+        self.assertEqual(stacks.kernel_params("caladan"), ("hugepagesz=2M", f"hugepages={1415 + 512}"))
         # the most kthreads a case renders: the largest owner count
         self.assertEqual(max(stacks.supported_owners("caladan")), 2)
 
