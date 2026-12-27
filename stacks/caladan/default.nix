@@ -13,6 +13,7 @@ let
     , hw_timestamp ? false
     , uintr ? false
     , build_tests ? true
+    , fixed ? false
     }:
       assert pkgs.lib.assertMsg (ias && !spdk && !hw_timestamp)
         "Caladan: native IAS is required; SPDK and hardware timestamps are excluded";
@@ -161,7 +162,8 @@ let
         ] ++ pkgs.lib.optional pmu "-DPCM_LIBRARY=${pcm}/lib/libpcm.a"
         ++ pkgs.lib.optional directpath "-DRDMA_CORE_PRIVATE_INCLUDE=${rdmaCorePrivate}/include";
         # The useful CPU time of the dataplane loop and of the kthreads.
-        env.NIX_CFLAGS_COMPILE = "-DSTACKBENCH_USEFUL_CPU -I${../../deps/useful-cpu}";
+        env.NIX_CFLAGS_COMPILE = "-DSTACKBENCH_USEFUL_CPU -I${../../deps/useful-cpu}"
+          + pkgs.lib.optionalString fixed " -DNETSTACKBENCH_FIXED";
         # Upstream uses custom stacks, GS state and assembly; match its unhardened build.
         hardeningDisable = [ "all" ];
         # Debug info of the debug-info types stays in the archives.
