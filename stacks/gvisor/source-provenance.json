@@ -2211,8 +2211,9 @@
       "origin": "upstream"
     },
     "pkg/tcpip/transport/tcp/rack.go": {
-      "sha256": "9662c3c3da0cbbd0d22cf1a998d9e1ca9d9d2e1cc439b7239fc5d31e0facee29",
-      "origin": "upstream"
+      "sha256": "92dfbb1b5f7475992a265f3dd35e98d14e2771dc10763ca662be6a5f7ca68265",
+      "origin": "patched",
+      "upstream_sha256": "9662c3c3da0cbbd0d22cf1a998d9e1ca9d9d2e1cc439b7239fc5d31e0facee29"
     },
     "pkg/tcpip/transport/tcp/rcv.go": {
       "sha256": "9bec9649113557835ea606707dd4e32e5ba78c49c85916012e94ddbf4090c94a",
@@ -2332,6 +2333,13 @@
         "pkg/tcpip/transport/tcp/snd.go"
       ],
       "description": "Keep the deadlines of the loss probe and the resend timer on writes that send nothing, set the probe again after an acknowledgement, and stop it while window probes run, in fixed builds."
+    },
+    {
+      "file": "patches/tcp-repair-packet-by-packet.patch",
+      "files": [
+        "pkg/tcpip/transport/tcp/rack.go"
+      ],
+      "description": "Send a lost large segment again packet by packet, without the packets the peer has, in fixed builds."
     }
   ],
   "vendor": {
@@ -3061,7 +3069,7 @@
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/protocol.go": "96dbd3e3f4b48bea183995893ac53ddf7f05102e14a694e07abcc63f4cd12371",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/protocol_mutex.go": "43aa04b927b3c5dc87393820690b6b08dafa087efe0e09f43a39c681d871dacf",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/protocol_state.go": "3e8a930855f77fab1131e30ba813a617f2c289c92d3b6cdaeaddeed2c1da7390",
-      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/rack.go": "9662c3c3da0cbbd0d22cf1a998d9e1ca9d9d2e1cc439b7239fc5d31e0facee29",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/rack.go": "92dfbb1b5f7475992a265f3dd35e98d14e2771dc10763ca662be6a5f7ca68265",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/rcv.go": "9bec9649113557835ea606707dd4e32e5ba78c49c85916012e94ddbf4090c94a",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/rcv_queue_mutex.go": "c2b5b3b9fc8c20a6d7fa98834c0008c8b0b22d6975ca69d36f5f6141ce361f34",
       "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/reno.go": "119026c804ca0e4f94ac2e37b3ecab65d39d8a89baf6f3e6575f72da36a439c0",

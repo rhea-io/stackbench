@@ -289,7 +289,13 @@ func (c *clockedSender) transfer(data []byte, last bool, lose func(n, flight int
 			c.checkTimers("a timer")
 		}
 		for i, frame := range frames {
+			was, window := int(sent.Value()), c.state.SndCwnd
 			c.arrive(frame)
+			// Under way are the rest of this round and all sent since. When a repair begins,
+			// which cuts the window, one segment may exceed it (RFC 6675 section 5, step 4.3).
+			if now := int(sent.Value()); now > was+1 || now > was && c.state.SndCwnd >= window {
+				c.excess = max(c.excess, len(frames)-i-1+now-before-n-c.state.SndCwnd)
+			}
 			// SetPipe doesn't count a FIN.
 			for _, frame := range frames[i+1:] {
 				seg := header.TCP(header.IPv4(frame[header.EthernetMinimumSize:]).Payload())

@@ -159,6 +159,7 @@ type clockedSender struct {
 	full   atomic.Bool        // the send queue refuses data segments
 	ownFD  int                // a frame written here reaches the sender
 	state  tcp.TCPSenderState // after the last acknowledgement
+	excess int                // the most segments transfer saw under way beyond the congestion window
 }
 
 func newClockedSender(t *testing.T, mtu int) *clockedSender {

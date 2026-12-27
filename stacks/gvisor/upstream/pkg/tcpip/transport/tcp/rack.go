@@ -1,4 +1,5 @@
 // Copyright 2020 The gVisor Authors.
+// Modified for StackBench.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -516,6 +517,13 @@ func (rc *rackControl) recover(retransmitHead bool) {
 
 		if !seg.lost {
 			continue
+		}
+
+		// With GSO a segment holds several packets, and the peer may have some of
+		// them. Take one packet at a time: those the peer has must not be sent
+		// again, as SetPipe leaves them out of the congestion window.
+		if netstackbenchFixed {
+			snd.splitSeg(seg, int(snd.ep.scoreboard.SMSS()))
 		}
 
 		// Reset seg.lost as it is already SACKed.
