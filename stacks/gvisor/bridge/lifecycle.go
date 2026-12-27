@@ -82,7 +82,7 @@ func (w *txWriter) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 // and gives the NIC its address and routes. A nil qdisc makes the NIC write on
 // the sending goroutine.
 func configure(s *stack.Stack, link stack.LinkEndpoint, qdisc stack.QueueingDiscipline, prefix netip.Prefix, gateway netip.Addr) int {
-	if e := s.CreateNICWithOptions(1, link, stack.NICOptions{QDisc: qdisc}); e != nil {
+	if e := s.CreateNICWithOptions(1, link, stack.NICOptions{QDisc: qdisc, DeliverLinkPackets: true}); e != nil {
 		if qdisc != nil {
 			qdisc.Close()
 		}
