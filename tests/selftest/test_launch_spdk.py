@@ -61,7 +61,7 @@ class SpdkTest(test_launch.Host):
         self.assertEqual(self.launch("ntcp", cpus=[1, 2], **LOAD), dict(
             nic="shared", modules=test_launch.RDMA, leftovers=["/var/run/dpdk/rte", "/var/tmp/dpdk_net_mlx5_*", SPDK_EAL],
             retransmits=self.ntcp_retransmits("2"), processes=[
-                dict(name="nvmf_tgt_userspace", argv=target(self.dir), env=dict(NTCP_MUX_CONFIG=f"{self.dir}/ntcp.json"),
+                dict(name="nvmf_tgt_userspace", argv=target(self.dir), env=test_launch.EAL | dict(NTCP_MUX_CONFIG=f"{self.dir}/ntcp.json"),
                      cpus=[1], ready=dict(log=r"bench ready\."), stop="SIGINT")]))
         config = json.loads((self.dir / "ntcp.json").read_text())
         self.assertEqual((config["mtu"], config["lcores"], config["cpus"]), (1500, "owners", [1]))
@@ -304,7 +304,7 @@ class SpdkOnCaladanTest(CaladanHost):
         process = found["processes"][-1]
         self.assertEqual(process["argv"],
                          target(self.dir, "--socket-mux-extras", f"--config {self.dir}/runtime.config"))
-        self.assertEqual((process["env"], process["cpus"], process["stop"]), ({}, [1], "SIGINT"))
+        self.assertEqual((process["env"], process["cpus"], process["stop"]), (test_launch.EAL, [1], "SIGINT"))
         # no MTU named at the runtime's own
         self.assertEqual((self.dir / "runtime.config").read_text(), self.CONFIG + "enable_directpath qs\n")
         # ksched is built once in a directory

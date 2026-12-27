@@ -28,6 +28,8 @@ CELL = dict(app="masstree", stack="linux", ethtool="/ethtool", variant=VARIANT, 
             workload=dict(port=2117, connections=256, logging=False))
 PCI = "0000:03:00.1"
 RDMA = [["mlx5_ib"], ["ib_uverbs"], ["rdma_ucm"]]
+# What every process of a DPDK stack gets, so that EAL's telemetry and leftovers are where the output says.
+EAL = dict(RUNTIME_DIRECTORY="/var/run")
 
 
 class Host(unittest.TestCase):
@@ -110,7 +112,7 @@ class LaunchTest(Host):
             nic="shared", modules=RDMA, leftovers=["/var/run/dpdk/rte", "/var/tmp/dpdk_net_mlx5_*"],
             retransmits=self.ntcp_retransmits("2"), processes=[
             dict(name="mtd", argv=[f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117"],
-                 env=dict(NTCP_MUX_CONFIG=config), cpus=[1], ready=dict(evalsync=True), stop="SIGINT")]))
+                 env=EAL | dict(NTCP_MUX_CONFIG=config), cpus=[1], ready=dict(evalsync=True), stop="SIGINT")]))
         self.assertEqual([path.name for path in self.dir.iterdir()], ["ntcp.json"])
         self.assertEqual(json.loads(Path(config).read_text()), dict(
             io="dpdk", pci=PCI, address="10.10.1.2", owners=1, prefix_len=24, gateway="10.10.1.3", mtu=1500, cpus=[1],

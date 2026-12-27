@@ -18,7 +18,7 @@ import stack_vpp  # noqa: E402
 import stacks  # noqa: E402
 from stacks import native  # noqa: E402
 
-VARIANT, PCI, RDMA = test_launch.VARIANT, test_launch.PCI, test_launch.RDMA
+VARIANT, PCI, RDMA, EAL = test_launch.VARIANT, test_launch.PCI, test_launch.RDMA, test_launch.EAL
 MTD = [f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117"]
 # The port's MTU, which the daemon changes and the runner restores.
 MTU = {"/sys/class/net/eno1/mtu": "1500"}
@@ -76,12 +76,12 @@ class CaladanTest(CaladanHost):
             files={"/sys/class/net/eno1/mtu": "1500", "/proc/sys/vm/max_map_count": "16777216",
                    "/proc/sys/kernel/shm_rmid_forced": "1"},
             leftovers=self.LEFTOVERS, processes=[
-                dict(name="ksched-device", argv=["/bin/sh", "-c", device], env={}, cpus=[2, 3], ready=dict(exit=0),
+                dict(name="ksched-device", argv=["/bin/sh", "-c", device], env=EAL, cpus=[2, 3], ready=dict(exit=0),
                      stop="SIGINT"),
                 dict(name="iokerneld", argv=[f"{self.libs}/bin/iokerneld", "ias", "noht", "1-3", "iokcores", "2:3",
                                              "nicpci", PCI],
-                     env={}, cpus=[2, 3], ready=dict(log="running dataplane"), stop="SIGINT"),
-                dict(name="mtd", argv=[*MTD, "--", "--config", str(config)], env={}, cpus=[1],
+                     env=EAL, cpus=[2, 3], ready=dict(log="running dataplane"), stop="SIGINT"),
+                dict(name="mtd", argv=[*MTD, "--", "--config", str(config)], env=EAL, cpus=[1],
                      ready=dict(evalsync=True, log="directpath: qs ready rxq=1 txq=1"), stop="SIGINT")]))
         self.assertEqual(config.read_text(), self.CONFIG + "enable_directpath qs\n")
         self.assertEqual((ksched / "arguments").read_text(),
@@ -157,13 +157,13 @@ class TasTest(test_launch.Host):
         "--nic-tx-descriptor=1024", "--tcp-link-bw=25", "--shm-len=4294967296", "--tcp-rxbuf-len=65536",
         "--tcp-txbuf-len=65536", "--dpdk-extra=-a", f"--dpdk-extra={PCI}", "--dpdk-extra=--socket-mem=1024",
         "--dpdk-extra=-l", "--dpdk-extra=2,3", "--dpdk-extra=--main-lcore=2"],
-        env={}, cpus=[2, 3], ready=dict(log="TAS ready"), stop="SIGTERM")
+        env=EAL, cpus=[2, 3], ready=dict(log="TAS ready"), stop="SIGTERM")
 
     def test_masstree(self):
         self.assertEqual(self.launch("tas", cpus=[1, 2, 3, 4]), dict(
             nic="shared", modules=RDMA, leftovers=self.LEFTOVERS, processes=[
                 self.DAEMON,
-                dict(name="mtd", argv=MTD, env={}, cpus=[1], ready=dict(evalsync=True), stop="SIGINT")]))
+                dict(name="mtd", argv=MTD, env=EAL, cpus=[1], ready=dict(evalsync=True), stop="SIGINT")]))
         self.assertEqual(list(self.dir.iterdir()), [])
 
     def test_two_threads(self):
@@ -209,15 +209,15 @@ class VppTest(test_launch.Host):
         self.assertEqual(found, dict(
             nic="shared", modules=RDMA, leftovers=["/run/vpp", "/var/run/dpdk/vpp", "/var/tmp/dpdk_net_mlx5_*"], files=MTU,
             retransmits=[*shell, stack_vpp.RETRANSMITS, "sh", *cli, "show", "tcp", "stats"], processes=[
-                dict(name="vpp", argv=["/libs/bin/vpp", "-c", f"{self.dir}/startup.conf"], env={}, cpus=[2, 3],
+                dict(name="vpp", argv=["/libs/bin/vpp", "-c", f"{self.dir}/startup.conf"], env=EAL, cpus=[2, 3],
                      ready=dict(exec=[*shell, '[ -S "$1" ] && [ -S "$2" ]', "sh", cli[-1],
                                       "/run/vpp/app_ns_sockets/default"]), stop="SIGTERM"),
                 dict(name="vpp-cli-1", argv=[*shell, stack_vpp.OBEYED, "sh", *cli, "set", "interface", "state", "native0",
-                                             "up"], env={}, cpus=[2, 3], ready=dict(exit=0), stop="SIGTERM"),
+                                             "up"], env=EAL, cpus=[2, 3], ready=dict(exit=0), stop="SIGTERM"),
                 dict(name="vpp-cli-2", argv=[*shell, stack_vpp.OBEYED, "sh", *cli, "set", "interface", "ip", "address",
                                              "native0", "10.10.1.2/24"],
-                     env={}, cpus=[2, 3], ready=dict(exit=0), stop="SIGTERM"),
-                dict(name="mtd", argv=MTD, env=dict(VCL_CONFIG=f"{self.dir}/vcl.conf"), cpus=[1],
+                     env=EAL, cpus=[2, 3], ready=dict(exit=0), stop="SIGTERM"),
+                dict(name="mtd", argv=MTD, env=EAL | dict(VCL_CONFIG=f"{self.dir}/vcl.conf"), cpus=[1],
                      ready=dict(evalsync=True), stop="SIGINT")]))
         # 256 connections of 64 KiB each way (buffered twice), beside VPP's own 256 MiB
         self.assertEqual({path.name: path.read_text() for path in self.dir.iterdir()}, {

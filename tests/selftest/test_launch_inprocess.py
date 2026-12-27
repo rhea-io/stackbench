@@ -121,7 +121,7 @@ class Eal(test_launch.Host):
             return self.launch(on, **SPDK_LOAD | changes)
 
     def expected(self, args, env, leftovers=LEFTOVERS):
-        return dict(nic="shared", modules=RDMA, leftovers=leftovers, processes=[mtd(args, env)])
+        return dict(nic="shared", modules=RDMA, leftovers=leftovers, processes=[mtd(args, test_launch.EAL | env)])
 
     def refusals(self, stack, small=4096, large=0):
         self.refused(rf"{stack} needs 1 CPUs \(1 for the application's threads\); cpus names 0", stack, cpus=[])
@@ -149,7 +149,8 @@ class IipTest(Eal):
     def test_spdks_buffers(self):
         # each way, for every connection; no other application's launcher names them
         for mtu in (1500, 9000):
-            self.assertEqual(self.spdk("iip", mtu=mtu)["processes"][0]["env"], dict(IIP_SOCKET_BUFFERS="33554432"))
+            self.assertEqual(self.spdk("iip", mtu=mtu)["processes"][0]["env"],
+                             test_launch.EAL | dict(IIP_SOCKET_BUFFERS="33554432"))
 
     def test_refusals(self):
         self.refusals("iip")
