@@ -1,3 +1,4 @@
+# Copyright (c) 2025-2026 Minhu Wang. SPDX-License-Identifier: MIT
 { pkgs, libs }:
 let
   makeIIP =
