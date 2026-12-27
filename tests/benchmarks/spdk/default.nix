@@ -56,6 +56,7 @@ let
       ../../../stacks/caladan/runtime/net/tcp.h
       ../../../stacks/demikernel/src/rust/runtime/network/config/tcp.rs
       ../../../stacks/fstack/freebsd/kern/uipc_sockbuf.c
+      ../../../stacks/fstack/config.ini
       ../../../stacks/fstack/freebsd/netinet/tcp_input.c
       ../../../stacks/fstack/freebsd/sys/param.h
       ../../../stacks/fstack/freebsd/sys/sockbuf.h

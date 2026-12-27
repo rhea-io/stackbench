@@ -160,12 +160,12 @@ CAPPED_RECEIVE_BUFFERS = {
                 size=1 << 20,
                 by="tcp_rxbuf_len's default, the ring of every connection, tas-dp's arguments naming none (stacks/tas "
                    "tas/config.c:626)"),
-    "fstack": dict(maximum=1864135, errno="ENOBUFS",
-                   maximum_by="sb_max_adj, SB_MAX's 2 MiB less the mbufs' overhead, fstack.ini naming no "
-                              "kern.ipc.maxsockbuf (stacks/fstack freebsd/kern/uipc_sockbuf.c:69)",
-                   size=64 << 10,
-                   by="tcp_recvspace's default, fstack.ini naming none (stacks/fstack freebsd/netinet/tcp_input.c:225): "
-                      "the size at the start, which autotuning grows, up to the same maximum")}
+    "fstack": dict(maximum=14913080, errno="ENOBUFS",
+                   maximum_by="fstack.ini's kern.ipc.maxsockbuf less the mbufs' overhead "
+                              "(stacks/fstack freebsd/kern/uipc_sockbuf.c:66)",
+                   size=8192,
+                   by="fstack.ini's initial net.inet.tcp.recvspace (stacks/fstack config.ini:417), before autotuning "
+                      "or a listener override")}
 # What the sizes utcp logs are, per stack (socket_buffers()'s `sizes_are`). IX's are its configuration's: its
 # setsockopt of SO_RCVBUF and SO_SNDBUF returns 0 and changes nothing (stacks/ix sockets/sock.c:603-606) and its
 # getsockopt reads ix.cfg's recv_buffer and send_buffer (sock.c:572-573), the same for every connection
@@ -532,9 +532,16 @@ def launched_buffers(stack, argv, env):
         found["receive_buffer"] = int(re.search(r"^rcvbuf = (\d+)$", native("--mtcp-config"), re.M)[1])
     elif stack == "fstack":
         # sb_max_adj: less the mbufs' overhead, MCLBYTES / (MSIZE + MCLBYTES)
-        limit = re.search(r"^kern\.ipc\.maxsockbuf=(\d+)$", native("--conf"), re.M)
-        if limit:
-            found["maximum"] = int(limit[1]) * 2048 // (256 + 2048)
+        config = native("--conf")
+        limit = re.search(r"^kern\.ipc\.maxsockbuf=(\d+)$", config, re.M)
+        space = re.search(r"^net\.inet\.tcp\.recvspace=(\d+)$", config, re.M)
+        found["maximum"] = (int(limit[1]) if limit else 8 << 20) * 2048 // (256 + 2048)
+        if not limit:
+            found["maximum_by"] = "FreeBSD's SB_MAX (8 MiB) less the mbufs' overhead"
+        if space:
+            found["receive_buffer"] = int(space[1])
+        else:
+            found.update(receive_buffer=64 << 10, by="FreeBSD's initial tcp_recvspace")
     elif stack == "demikernel":
         config = Path(env["CONFIG_PATH"]).read_text()
         sizes = {name: int(size) for name, size in re.findall(r"^  (\w+): (\d+)$", config, re.M)}
@@ -590,7 +597,7 @@ def socket_buffers(text, stack, ix=None, stock=False, launched=None):
                                    covers_request=size >= max(asked) if asked else None)
         if kept is capped:
             record["effective"].update(maximum=launched.get("maximum", capped["maximum"]),
-                                       maximum_by=capped["maximum_by"])
+                                       maximum_by=launched.get("maximum_by", capped["maximum_by"]))
     if ix is None:
         return record
     tcp, config = ix["tcp"], ix["config"]

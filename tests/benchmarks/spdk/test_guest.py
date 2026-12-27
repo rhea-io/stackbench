@@ -926,7 +926,7 @@ class WindowsTest(unittest.TestCase):
             config = HOST.guest_config(CASES["linux-2"], {}) | dict(socket_buffers=32 << 20)
             (path / "config.json").write_text(json.dumps(spdk_server.target_config(config, "198.18.0.1")))
             (path / "mtcp.conf").write_text("rcvbuf = 33554432\nsndbuf = 33554432\n")
-            (path / "fstack.ini").write_text("[freebsd.sysctl]\nkern.ipc.maxsockbuf=67108864\n")
+            (path / "fstack.ini").write_text("[freebsd.sysctl]\nkern.ipc.maxsockbuf=67108864\nnet.inet.tcp.recvspace=8192\n")
             def judge(stack, *extras):
                 launched = guest_module.launched_buffers(stack, ["nvmf_tgt_userspace", "--config", f"{path}/config.json",
                                                                  *extras], {})
@@ -939,13 +939,18 @@ class WindowsTest(unittest.TestCase):
             self.assertEqual((effective["receive_buffer"], effective["requested"], problems), (32 << 20, [32 << 20], []))
             # F-Stack takes 32 MiB under its launcher's maxsockbuf: refusing it is a problem there
             extras = "--socket-mux-extras", f"--conf={path}/fstack.ini --proc-id=0 --proc-type=primary"
-            effective, [problem] = judge("fstack", *extras)
-            self.assertEqual((effective["maximum"], effective["requested"]), (59652323, [32 << 20]))
-            self.assertIn("though fstack was asked for 33554432 bytes and takes up to 59652323", problem)
-            # and under none, as in the live tests, it takes less
-            (path / "fstack.ini").write_text("[freebsd.sysctl]\nkern.ipc.somaxconn=4096\n")
             effective, problems = judge("fstack", *extras)
-            self.assertEqual((effective["maximum"], problems), (1864135, []))
+            self.assertEqual((effective["maximum"], effective["requested"]), (59652323, [32 << 20]))
+            self.assertEqual(len(problems), 2)
+            self.assertIn("though fstack was asked for 33554432 bytes and takes up to 59652323", problems[1])
+            # The shipped and bare settings both refuse 32 MiB but differ in initial receive space.
+            (path / "fstack.ini").write_text("[freebsd.sysctl]\nkern.ipc.maxsockbuf=16777216\nnet.inet.tcp.recvspace=8192\n")
+            effective, [problem] = judge("fstack", *extras)
+            self.assertEqual((effective["maximum"], effective["receive_buffer"]), (14913080, 8192))
+            self.assertIn("below the 33344", problem)
+            (path / "fstack.ini").write_text("[freebsd.sysctl]\n")
+            effective, problems = judge("fstack", *extras)
+            self.assertEqual((effective["maximum"], effective["receive_buffer"], problems), (7456540, 65536, []))
 
     def test_a_refusal_is_judged_against_catnips_configuration_where_the_launcher_starts_it(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -1023,18 +1028,19 @@ class WindowsTest(unittest.TestCase):
         judge, capped = self.judge_buffers, guest_module.CAPPED_RECEIVE_BUFFERS
         took = "utcp buffers: source port 1 owner 0 requested 2097152 SO_RCVBUF 1048576 (errno 0) SO_SNDBUF 1048576 (errno 0)\n"
         self.assertEqual({stack: (kind["maximum"], kind["size"], kind["errno"]) for stack, kind in capped.items()},
-                         dict(tas=(1 << 20, 1 << 20, "ENOMEM"), fstack=(1864135, 65536, "ENOBUFS")))
+                         dict(tas=(1 << 20, 1 << 20, "ENOMEM"), fstack=(14913080, 8192, "ENOBUFS")))
         for stack, kind in capped.items():
             with self.subTest(stack=stack):
-                # utcp's 2 MiB is above the maximum and the buffer kept covers the transport's size: recorded
-                record, problems = judge(REFUSED * 2, stack)
+                # A refusal of a size above the maximum is allowed only if the kept buffer suffices.
+                request = max(kind["maximum"] + 1, 2 << 20)
+                warning = REFUSED.replace("33344", str(kind["size"]))
+                record, problems = judge(warning * 2, stack, launched=dict(requested=request))
                 self.assertEqual(problems, [])
                 self.assertEqual((record["receive_buffer_warnings"], record["sizes_are"]), (2, guest_module.SIZES_CAPPED))
                 self.assertEqual(record["effective"], dict(
-                    by=kind["by"], receive_buffer=kind["size"], refused_with=kind["errno"], transport_requested=[33344],
-                    requested=[2 << 20], covers_request=True, maximum=kind["maximum"], maximum_by=kind["maximum_by"]))
-                # a kept buffer below the transport's size
-                [problem] = judge(REFUSED.replace("33344", str(kind["size"] + 1)), stack)[1]
+                    by=kind["by"], receive_buffer=kind["size"], refused_with=kind["errno"], transport_requested=[kind["size"]],
+                    requested=[request], covers_request=True, maximum=kind["maximum"], maximum_by=kind["maximum_by"]))
+                [problem] = judge(REFUSED.replace("33344", str(kind["size"] + 1)), stack, launched=dict(requested=request))[1]
                 self.assertIn(f"{stack}'s receive buffer of {kind['size']} bytes is below the {kind['size'] + 1} SPDK's "
                               f"transport asked for", problem)
                 # an SO_RCVBUF it took is its own, and logged
@@ -1044,7 +1050,7 @@ class WindowsTest(unittest.TestCase):
                 # a refusal of no more than the maximum: once that is 2 MiB, utcp's request is within it
                 for maximum, refused in (((2 << 20) - 1, 0), (2 << 20, 1), (4 << 20, 1)):
                     with patch.dict(capped, {stack: dict(kind, maximum=maximum)}):
-                        problems = judge(REFUSED, stack)[1]
+                        problems = judge(warning, stack)[1]
                     self.assertEqual(len(problems), refused, problems)
                     if refused:
                         self.assertIn(f"{stack} was asked for 2097152 bytes and takes up to {maximum}", problems[0])
@@ -1088,11 +1094,11 @@ BUFFER_SIZES = {"caladan": ("runtime/net/tcp.h", r"^#define TCP_DEFAULT_WIN\s+(\
                 "demikernel": ("src/rust/runtime/network/config/tcp.rs", r"^ +receive_window_size: (0x\w+),$"),
                 "mtcp": ("mtcp/core.c", r"RBManagerCreate\(mtcp, (CONFIG\.rcvbuf_size), "),
                 "tas": ("tas/config.c", r"^  c->tcp_rxbuf_len = ([\d *]+);$"),
-                "fstack": ("freebsd/netinet/tcp_input.c", r"^VNET_DEFINE\(int, tcp_recvspace\) = ([\d*]+);$")}
+                "fstack": ("config.ini", r"^net\.inet\.tcp\.recvspace=(\d+)$")}
 # And each maximum of CAPPED_RECEIVE_BUFFERS (F-Stack's of its constants).
 BUFFER_MAXIMA = {"tas": ("lib/sockets/control.c", r"^    if \(res <= ([\d *]+)\) \{$"),
                  "fstack": ("freebsd/kern/uipc_sockbuf.c",
-                            r"^ +\(quad_t\)(SB_MAX \* MCLBYTES / \(MSIZE \+ MCLBYTES\)); /\* adjusted sb_max \*/$")}
+                            r"^#define\s+BUF_MAX_ADJ\(_sz\)\s+\(\(\(u_quad_t\)\(_sz\)\) \* (MCLBYTES / \(MSIZE \+ MCLBYTES\))\)$")}
 
 
 def c_bytes(text):
@@ -1189,7 +1195,8 @@ class ReceiveBuffersSourceTest(unittest.TestCase):
                                     re.M), ["0"])
         self.assertIn("--ip-addr=", configured["tas"])
         self.assertNotIn("--tcp-rxbuf-len", configured["tas"])
-        self.assertEqual(re.findall(r"^((?:kern|net)\.[\w.]+)=", configured["fstack"], re.M), ["kern.ipc.somaxconn"])
+        self.assertEqual(re.findall(r"^net\.inet\.tcp\.recvspace=(\d+)$", configured["fstack"], re.M), ["8192"])
+        self.assertEqual(re.findall(r"^kern\.ipc\.maxsockbuf=(\d+)$", configured["fstack"], re.M), ["16777216"])
 
     def test_the_maxima_and_their_errnos_are_the_sources(self):
         capped = guest_module.CAPPED_RECEIVE_BUFFERS
@@ -1215,11 +1222,13 @@ class ReceiveBuffersSourceTest(unittest.TestCase):
         self.assertRegex(param, r"(?m)^#define MCLBYTES\s+\(1 << MCLSHIFT\)\s")
         cluster = 1 << int(re.search(r"^#define MCLSHIFT\s+(\d+)\s", param, re.M)[1])
         sb_max = c_bytes(re.search(r"^#define\s+SB_MAX\s+\(([\d*]+)\)", self.source("fstack", "freebsd/sys/sockbuf.h"), re.M)[1])
-        self.assertEqual(sb_max * cluster // (msize + cluster), capped["fstack"]["maximum"])
-        self.assertRegex(sockbuf, r"\nsbreserve_locked\([^{]*\{[^}]*?if \(cc > sb_max_adj\)\s*return \(0\);")
-        self.assertEqual(re.search(r"if \(!sbreserve_locked\(sb, cc, so, curthread\)\)\s*error = (E\w+);", sockbuf)[1],
+        self.assertEqual(sb_max * cluster // (msize + cluster), 7456540)
+        self.assertEqual(16777216 * cluster // (msize + cluster), capped["fstack"]["maximum"])
+        self.assertRegex(sockbuf, r"if \(cc > BUF_MAX_ADJ\(buf_max\)\)\s*return \(false\);")
+        self.assertRegex(sockbuf, r"return \(sbreserve_locked_limit\(so, which, cc, sb_max, td\)\);")
+        self.assertEqual(re.search(r"if \(!sbreserve_locked\(so, wh, cc, curthread\)\)\s*error = (E\w+);", sockbuf)[1],
                          capped["fstack"]["errno"])
-        self.assertRegex(tcp_input, r"if \(!sbreserve_locked\(&so->so_rcv,\s*newsize, so, NULL\)\)\s*"
+        self.assertRegex(tcp_input, r"if \(!sbreserve_locked\(so, SO_RCV,\s*newsize, NULL\)\)\s*"
                                     r"so->so_rcv\.sb_flags &= ~SB_AUTOSIZE;")
         self.assertRegex(tcp_input, r"(?m)^VNET_DEFINE\(int, tcp_do_autorcvbuf\) = 1;$")
 
@@ -1816,13 +1825,13 @@ class WholeCaseTest(unittest.TestCase):
         self.assertIsNone(record["fields"]["socket_buffers"]["qpair"])
 
     def test_a_refusal_passes_only_if_the_buffer_kept_covers_the_transports_size(self):
-        fixed, capped = guest_module.FIXED_RECEIVE_BUFFERS["demikernel"], guest_module.CAPPED_RECEIVE_BUFFERS["fstack"]
+        fixed, capped = guest_module.FIXED_RECEIVE_BUFFERS["demikernel"], guest_module.CAPPED_RECEIVE_BUFFERS["tas"]
         for run, tables, buffer, problem in (
                 ("-fixed", dict(fixed=dict(linux=fixed)), 65535, None),
                 ("-fixed-below", dict(fixed=dict(linux=dict(fixed, size=33343))), 33343,
                  "receive buffer of 33343 bytes is below the 33344 SPDK's transport asked for"),
-                ("-capped", dict(capped=dict(linux=capped)), 65536, None),
-                ("-capped-within", dict(capped=dict(linux=dict(capped, maximum=2 << 20))), 65536,
+                ("-capped", dict(capped=dict(linux=capped)), 1 << 20, None),
+                ("-capped-within", dict(capped=dict(linux=dict(capped, maximum=2 << 20))), 1 << 20,
                  "linux was asked for 2097152 bytes and takes up to 2097152")):
             with self.subTest(run=run):
                 record, _ = self.run_case("linux-1", dict(FAKE_RCVBUF_REFUSED="1"), run=run, **tables)
