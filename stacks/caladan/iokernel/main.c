@@ -11,7 +11,9 @@
 
 #include <sys/utsname.h>
 
+#include <ctype.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #include "defs.h"
@@ -182,9 +184,30 @@ void dataplane_loop(void)
 	}
 }
 
+/* parses CTRL:DP, the CPUs of the control and dataplane threads */
+static int parse_iok_cores(const char *str)
+{
+	unsigned long ctrl, dp;
+	char *end;
+
+	if (!isdigit((unsigned char)str[0]))
+		return -EINVAL;
+	ctrl = strtoul(str, &end, 10);
+	if (*end != ':' || !isdigit((unsigned char)end[1]))
+		return -EINVAL;
+	dp = strtoul(end + 1, &end, 10);
+	if (*end != '\0' || ctrl >= NCPU || dp >= NCPU)
+		return -EINVAL;
+
+	cfg.iok_cores_named = true;
+	cfg.ctrl_core = ctrl;
+	cfg.dp_core = dp;
+	return 0;
+}
+
 static void print_usage(void)
 {
-	printf("usage: POLICY [noht/core_list/nobw/mutualpair]\n");
+	printf("usage: POLICY [noht/core_list/nobw/mutualpair/iokcores CTRL:DP]\n");
 	printf("\tsimple: a simplified scheduler policy intended for testing\n");
 	printf("\tias: the Caladan scheduler policy (manages CPU interference)\n");
 	printf("\tnuma: an incomplete and experimental policy for NUMA architectures\n");
@@ -290,6 +313,16 @@ int main(int argc, char *argv[])
 			cfg.noidlefastwake = true;
 		} else if (!strcmp(argv[i], "dpactiverss")) {
 			cfg.directpath_active_rss = true;
+		} else if (!strcmp(argv[i], "iokcores")) {
+			if (i == argc - 1) {
+				fprintf(stderr, "missing iokcores argument\n");
+				return -EINVAL;
+			}
+			if (parse_iok_cores(argv[++i])) {
+				fprintf(stderr, "invalid iokcores argument: %s (expected CTRL:DP, CPUs below %d)\n",
+					argv[i], NCPU);
+				return -EINVAL;
+			}
 		} else if (!strcmp(argv[i], "nohugepages")) {
 			cfg.no_hugepages = true;
 			cfg_transparent_hugepages_enabled = true;
@@ -303,6 +336,29 @@ int main(int argc, char *argv[])
 			return -EINVAL;
 		} else {
 			allowed_cores_supplied = true;
+		}
+	}
+
+	/* named IOKernel CPUs are checked before any device is touched */
+	if (cfg.iok_cores_named) {
+		if (!allowed_cores_supplied) {
+			fprintf(stderr, "iokcores needs an explicit core list\n");
+			return -EINVAL;
+		}
+		if (cfg.ctrl_core == cfg.dp_core) {
+			fprintf(stderr, "iokcores: control and dataplane are both CPU %u\n",
+				cfg.ctrl_core);
+			return -EINVAL;
+		}
+		if (!bitmap_test(input_allowed_cores, cfg.ctrl_core)) {
+			fprintf(stderr, "iokcores: control CPU %u is not in the core list\n",
+				cfg.ctrl_core);
+			return -EINVAL;
+		}
+		if (!bitmap_test(input_allowed_cores, cfg.dp_core)) {
+			fprintf(stderr, "iokcores: dataplane CPU %u is not in the core list\n",
+				cfg.dp_core);
+			return -EINVAL;
 		}
 	}
 
