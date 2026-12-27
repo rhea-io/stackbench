@@ -43,20 +43,13 @@ int stack_exec_backend_init(const char *program, int argc, char **argv)
     int expected = UNINITIALIZED;
     if (!atomic_compare_exchange_strong(&lifecycle, &expected, INITIALIZING))
         return fail(EALREADY);
-    /* The parser can reorder argv and retain strings in native config. Keep
-     * independent allocations for its terminal, non-destructible lifecycle. */
+    /* getopt can reorder the vector. v2.0 copies the option strings it keeps. */
     char **args = calloc((size_t)argc + 2, sizeof(*args));
     if (!args) { atomic_store(&lifecycle, UNINITIALIZED); return -1; }
-    for (int i = 0; i <= argc; ++i) {
-        args[i] = strdup(i ? argv[i - 1] : program);
-        if (!args[i]) {
-            while (i) free(args[--i]);
-            free(args);
-            atomic_store(&lifecycle, UNINITIALIZED);
-            return fail(ENOMEM);
-        }
-    }
+    args[0] = (char *)program;
+    for (int i = 0; i < argc; ++i) args[i + 1] = argv[i];
     int rc = ff_init_single(argc + 1, args);
+    free(args);
     if (rc) { atomic_store(&lifecycle, TERMINAL); return fail(rc < 0 ? -rc : EIO); }
     init_owner = pthread_self();
     native_thread = pcurthread;
@@ -82,7 +75,7 @@ int stack_exec_fstack_global_fini(void)
 {
     if (owner()) return -errno;
     if (registered) return -EBUSY;
-    /* Terminal EAL/log cleanup only: no socket destructor or TX drain. */
+    /* Submit staged packets once before terminal cleanup, not a TCP drain. */
     ff_stop_run();
     int rc = ff_run_fini();
     if (!rc || rc == -EIO) atomic_store(&lifecycle, TERMINAL);
