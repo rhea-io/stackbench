@@ -84,6 +84,30 @@ class Host(unittest.TestCase):
 
 
 class LaunchTest(Host):
+    def test_recorder_starts_after_the_fill(self):
+        with mock.patch.object(sys, "path", [str(support.TESTS.parent / "launch" / "record"), *sys.path]):
+            import linux
+            import record
+        config = self.dir / "ntcp.json"
+        config.write_text("{}")
+        cell = dict(processes=[dict(argv=["mtd"], env={})])
+        for module in (linux, record):
+            options = dict(dir=str(self.tmp / module.__name__), delay_ms=0, window_ms=500, max_requests=100,
+                           interruptions=True)
+            app = dict(record=options) if module is linux else dict(record=options, arrival_stamps=True)
+            given = self.given(cpus=[1, 2, 3, 4], app=app)
+            args = ("launcher", "loader", "split", "12345")
+            with self.subTest(module=module), mock.patch.object(module, "core", side_effect=lambda cpu: {cpu}), \
+                    mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=json.dumps(cell))):
+                with self.assertRaisesRegex(record.RecordError, "after_requests"):
+                    bad = dict(given, app=dict(given["app"], record=dict(options, after_requests=12345)))
+                    module.launch(*args, bad if module is linux else json.dumps(bad))
+                if module is linux:
+                    self.assertEqual(linux.launch(*args, given)["processes"][0]["env"]["SB_AFTER"], "12345")
+                else:
+                    record.launch(*args, json.dumps(given))
+                    self.assertEqual(json.loads(config.read_text())["latency_record"]["after_requests"], 12345)
+
     def test_masstree_on_linux(self):
         self.assertEqual(self.launch(), dict(nic="kernel", processes=[
             dict(name="mtd", argv=[f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117", "--pin", "--cores=1"],
