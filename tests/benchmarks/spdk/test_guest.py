@@ -118,12 +118,7 @@ FAKE_TARGET = textwrap.dedent(f'''\
                 return dict(tick_rate=1, poll_groups=[dict(g) for g in groups])
         raise KeyError(method)
 
-    def rpc_server(path):
-        server = socket.socket(socket.AF_UNIX)
-        if os.path.exists(path):
-            os.unlink(path)
-        server.bind(path)
-        server.listen(8)
+    def rpc_server(server):
         while True:
             conn, _ = server.accept()
             with conn:
@@ -260,7 +255,13 @@ FAKE_TARGET = textwrap.dedent(f'''\
 
     if os.environ.get("SPDK_MUX_STATS"):
         threading.Thread(target=write_stats, args=(os.environ["SPDK_MUX_STATS"],), daemon=True).start()
-    threading.Thread(target=rpc_server, args=(value("--rpc-socket"),), daemon=True).start()
+    # before the TCP port opens, which is all that FakeTarget waits for
+    rpc = socket.socket(socket.AF_UNIX)
+    if os.path.exists(value("--rpc-socket")):
+        os.unlink(value("--rpc-socket"))
+    rpc.bind(value("--rpc-socket"))
+    rpc.listen(8)
+    threading.Thread(target=rpc_server, args=(rpc,), daemon=True).start()
     def interrupted(*_):
         if os.environ.get("FAKE_OWNER_ENDS"):
             missing = json.loads(os.environ.get("FAKE_OWNER_ENDS_MISSING", "[]"))
