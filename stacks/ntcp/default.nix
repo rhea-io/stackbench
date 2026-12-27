@@ -68,10 +68,7 @@ let
               # What the DPDK gate (tests/provenance/dpdk-gate.nix) checks beside the patches.
               stackbenchDpdk = { inherit (old) version; machine = libs.native.march; buildtype = dpdkBuildType; };
             };
-            # As deps/libs/dpdk: NIC RX timestamps on every port that offers
-            # them, so that traced and untraced builds configure one RX path.
             patches = (old.patches or [ ]) ++ [
-              ../../deps/libs/dpdk/patches/rx-timestamp-offload.patch
               # As deps/libs/dpdk: mlx5 stats reads fail instead of returning a cached imissed, and a
               # port without its DevX q-counter starts with out_of_buffer (imissed) unmeasured
               # (rte_pmd_mlx5_out_of_buffer_measured, which ntcp-io-dpdk's shim asks).
