@@ -178,36 +178,34 @@ PASSTHRU_ROOTS = {stack: () if stack == "linux" else ("backendLibs", "custom_dpd
 FRAMEWORK_ROOTS = {stack: ("caladanModules",) if stack == "caladan" else () for stack in STACKS}
 
 # Caladan's 2 MiB pages, for the configuration native.configure() renders: DirectPath qs with unstrided RX,
-# no host_mtu (so ETH_DEFAULT_MTU 1500, inc/net/ethernet.h), runtime_kthreads = owners (at most 2), iokerneld
-# without vfio. From stacks/caladan (selftest's test_stacks CaladanHugepagesTest re-derives these from it):
+# no host_mtu (so ETH_DEFAULT_MTU 1500, inc/net/ethernet.h), runtime_kthreads = runtime_guaranteed_kthreads =
+# owners (at most 2), iokerneld without vfio. From stacks/caladan (selftest's test_stacks CaladanHugepagesTest
+# re-derives these from it):
 #   the runtime's shm, one hugetlb memfd iokerneld maps too (runtime/ioqueues.c estimate_shm_space): its
 #   control queues (3 lrpc rings of PACKET_QUEUE_MCOUNT messages per kthread) in whole pages, the egress
-#   pool (directpath_tx_buf_pool_sz), 4 DirectPath pages and the RX pool (directpath_rx_buf_pool_sz). Each
-#   pool holds DIRECTPATH_CONNS windows of TCP_DEFAULT_WIN / MSS buffers plus each kthread's ring of 1024
-#   and two tcache magazines of 32, in whole pages of buffers (mempool_create places none across one);
-#   iokerneld's ingress region INGRESS_MBUF_SHM_SIZE (iokernel/control.c control_init) and DPDK's
-#   --socket-mem=128 (iokernel/dpdk.c); and each process's page of large-page metadata (base/page.c page_init).
-# At 2 kthreads: 2 + 2922 (1840816 bufs of 1664 B, 1260 a page) + 8 + 3148 (1840816 bufs of 1792 B, 1170 a
-# page) = 6080 MiB of shm, + 2048 + 128 + 2 * 2 = 8260 MiB, 4130 pages (1 kthread: 8258 MiB). Beyond these,
-# both processes take pages on demand that the code bounds nowhere (base/page.c lgpage_create under the
-# runtime's slab and smalloc, DPDK's heap past --socket-mem): CALADAN_SPARE_PAGES of them.
+#   pool (calculate_egress_pool_size: PACKET_QUEUE_MCOUNT * MBUF_DEFAULT_LEN * max(1, guaranteedks) * 8),
+#   4 DirectPath pages and the RX pool (directpath_rx_buf_pool_sz: MBUF_DEFAULT_LEN * max(8, guaranteedks) *
+#   16 * RQ_NUM_DESC * 2); iokerneld's ingress region INGRESS_MBUF_SHM_SIZE (iokernel/control.c control_init)
+#   and DPDK's --socket-mem=128 (iokernel/dpdk.c); and each process's page of large-page metadata
+#   (base/page.c page_init).
+# At 2 kthreads: 2 + 128 + 8 + 512 = 650 MiB of shm, + 2048 + 128 + 2 * 2 = 2830 MiB, 1415 pages (1 kthread:
+# 586 MiB of shm, 2766 MiB total, 1383 pages). Beyond these, both processes take pages on demand that the code
+# bounds nowhere (base/page.c lgpage_create under the runtime's slab and smalloc, DPDK's heap past
+# --socket-mem): CALADAN_SPARE_PAGES of them.
 CALADAN_MTU = 1500
 CALADAN_PAGE = 2 << 20
 CALADAN_CACHE_LINE = 64                 # CACHE_LINE_SIZE, inc/asm/cpu.h
-CALADAN_CONNS = 80                      # DIRECTPATH_CONNS, runtime/net/directpath/defs.h
-CALADAN_WINDOW = 0x2000000              # TCP_DEFAULT_WIN, runtime/net/tcp.h
+CALADAN_MBUF = 2048                     # MBUF_DEFAULT_LEN, inc/net/mbuf.h
+CALADAN_WINDOW = 0x1FFFF                # TCP_DEFAULT_WIN, runtime/net/tcp.h
 CALADAN_RING = 1024                     # RQ_NUM_DESC and SQ_NUM_DESC, runtime/net/directpath/defs.h
-CALADAN_MAGAZINE = 32                   # TCACHE_DEFAULT_MAG_SIZE, inc/base/tcache.h
-CALADAN_RX_TAIL = 64                    # RX_BUF_TAIL, runtime/net/directpath/defs.h
 CALADAN_DIRECTPATH_PAGES = 4            # estimate_shm_space's PGSIZE_2MB * 4 (unstrided)
 CALADAN_QUEUE = 4096                    # PACKET_QUEUE_MCOUNT, runtime/ioqueues.c
 CALADAN_INGRESS = 0x80000000            # INGRESS_MBUF_SHM_SIZE, inc/iokernel/shm.h
 CALADAN_SOCKET_MEM = 128 << 20          # iokernel/dpdk.c --socket-mem=128
 CALADAN_PAGE_META = 2 << 20             # LGPAGE_META_LEN, inc/base/page.h, per process (one NUMA node)
-# sizeof on x86-64: struct mbuf (inc/net/mbuf.h), control_hdr, thread_spec, runtime_info, q_ptrs
-# (inc/iokernel/control.h), lrpc_msg (inc/base/lrpc.h), eth_hdr, ip_hdr + tcp_hdr (tcp_calculate_mss)
-CALADAN_SIZEOF = dict(mbuf=96, control_hdr=96, thread_spec=168, runtime_info=32, q_ptrs=128, lrpc_msg=16,
-                      eth_hdr=14, ip_tcp_hdr=40)
+# sizeof on x86-64: control_hdr, thread_spec, runtime_info, q_ptrs (inc/iokernel/control.h), lrpc_msg
+# (inc/base/lrpc.h)
+CALADAN_SIZEOF = dict(control_hdr=96, thread_spec=168, runtime_info=32, q_ptrs=128, lrpc_msg=16)
 CALADAN_SPARE_PAGES = 512
 
 
@@ -216,21 +214,20 @@ def _align(n, to):
 
 
 def caladan_hugepage_bytes(kthreads, mtu=CALADAN_MTU):
-    """{part: bytes} of the 2 MiB pages a DirectPath qs runtime of <kthreads> and its iokerneld map at
-    <mtu> (see CALADAN_MTU above), as stacks/caladan sizes them."""
+    """{part: bytes} of the 2 MiB pages a DirectPath qs runtime of <kthreads> and its iokerneld map
+    (see CALADAN_MTU above), as stacks/caladan sizes them."""
+    del mtu  # authors' egress and DirectPath RX pools use MBUF_DEFAULT_LEN, independent of MTU
     size = CALADAN_SIZEOF
     line, page = CALADAN_CACHE_LINE, CALADAN_PAGE
     queue = _align(size["lrpc_msg"] * CALADAN_QUEUE, line)
     control = (_align(size["control_hdr"] + size["thread_spec"] * kthreads, line) + _align(size["runtime_info"], line)
                + kthreads * (_align(size["q_ptrs"], line) + queue + 2 * (queue + _align(4, line))))
-    buffers = (CALADAN_CONNS * -(-CALADAN_WINDOW // (mtu - size["ip_tcp_hdr"]))
-               + kthreads * (CALADAN_RING + 2 * CALADAN_MAGAZINE))
-    egress_buffer = _align(mtu + size["eth_hdr"] + _align(size["mbuf"], line), 2 * line)
-    rx_buffer = _align(mtu + _align(size["mbuf"], 2 * line) + CALADAN_RX_TAIL, 2 * line)
+    egress = _align(CALADAN_QUEUE * CALADAN_MBUF * max(1, kthreads) * 8, page)
+    rx = _align(CALADAN_MBUF * max(8, kthreads) * (16 * CALADAN_RING) * 2, page)
     return dict(control=_align(control, page),
-                egress=-(-buffers // (page // egress_buffer)) * page,
+                egress=egress,
                 directpath=CALADAN_DIRECTPATH_PAGES * page,
-                rx=-(-buffers // (page // rx_buffer)) * page,
+                rx=rx,
                 ingress=CALADAN_INGRESS, socket_mem=CALADAN_SOCKET_MEM, page_meta=2 * CALADAN_PAGE_META)
 
 
