@@ -336,6 +336,12 @@ ProcessACK(mtcp_manager_t mtcp, tcp_stream *cur_stream, uint32_t cur_ts,
 		}
 	}
 	
+#ifdef NETSTACKBENCH_FIXED
+	/* a newer ACK has overtaken this one: its window is old, and it is no duplicate */
+	if (TCP_SEQ_LT(ack_seq, sndvar->snd_una))
+		return;
+#endif
+
 	if (TCP_SEQ_GT(ack_seq, sndvar->sndbuf->head_seq + sndvar->sndbuf->len)) {
 		TRACE_DBG("Stream %d (%s): invalid acknologement. "
 				"ack_seq: %u, possible max_ack_seq: %u\n", cur_stream->id, 
