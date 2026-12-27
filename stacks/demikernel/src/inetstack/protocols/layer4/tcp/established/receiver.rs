@@ -212,6 +212,9 @@ impl Receiver {
         // Store whether the packet has data here because processing it will consume the DemiBuffer.
         let has_data = !data.is_empty();
         if has_data {
+            // Only data are stored, so a FIN doesn't count here.
+            #[cfg(feature = "fixed")]
+            let (seg_len, seg_end) = (data.len() as u32, seg_start + SeqNumber::from(data.len() as u32 - 1));
             Self::process_data(control_block, layer3_endpoint, data, seg_start, seg_end, seg_len)?;
         }
         // Deal with FIN flag, saving the FIN for later if it is out of order.
@@ -330,6 +333,25 @@ impl Receiver {
         self.receive_next_seq_no = self.receive_next_seq_no + SeqNumber::from(buf.len() as u32);
         // This inserts the segment and wakes a waiting pop coroutine.
         self.pop_queue.push(buf);
+
+        // The new segment can end behind the start of stored ones, or behind their end: a client without SACK joins what
+        // it sends again. What they still have to add stays.
+        #[cfg(feature = "fixed")]
+        while let Some((start, stored)) = self.out_of_order_frames.front_mut() {
+            if *start >= self.receive_next_seq_no {
+                break;
+            }
+            let duplicate = u32::from(self.receive_next_seq_no - *start) as usize;
+            if duplicate < stored.len() {
+                expect_ok!(
+                    stored.adjust(duplicate),
+                    "'stored' should contain more than 'duplicate' bytes"
+                );
+                *start = self.receive_next_seq_no;
+            } else {
+                self.out_of_order_frames.pop_front();
+            }
+        }
 
         // Okay, we've successfully received some new data.  Check if any of the formerly out-of-order data waiting in
         // the out-of-order queue is now in-order.  The out-of-order queue is ordered, so we can stop once the next
@@ -647,6 +669,10 @@ impl Receiver {
                         buf.trim(excess as usize),
                         "'buf' should contain at least 'excess' bytes"
                     );
+                    #[cfg(feature = "fixed")]
+                    {
+                        action_index = index;
+                    }
                     break;
                 } else {
                     // The new segment starts at or after the start of this out-of-order segment.
@@ -665,6 +691,8 @@ impl Receiver {
                     // We have some data overlap between the new segment and the end of the out-of-order segment.
                     // Adjust the beginning of the new segment and continue on to check the next out-of-order segment.
                     let duplicate = u32::from(stored_end - new_start);
+                    #[cfg(feature = "fixed")]
+                    let duplicate = duplicate + 1; // stored_end is the last byte itself.
                     new_start = new_start + SeqNumber::from(duplicate);
                     expect_ok!(
                         buf.adjust(duplicate as usize),
@@ -728,7 +756,75 @@ mod tests {
     use super::*;
     use anyhow::{ensure, Context, Result};
     use futures::FutureExt;
+    use rand::{rngs::SmallRng, Rng, SeedableRng};
     use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    fn byte(at: usize) -> u8 {
+        (at * 31 + at / 251 * 7 + 5) as u8
+    }
+
+    /// Bytes from..to arrive as one segment.
+    fn arrive(rx: &mut Receiver, from: usize, to: usize) -> Result<()> {
+        let from = from.max(u32::from(rx.receive_next_seq_no) as usize); // As check_segment_in_window() does.
+        if from < to {
+            let buf = DemiBuffer::from_slice(&(from..to).map(byte).collect::<Vec<_>>())?;
+            if from == u32::from(rx.receive_next_seq_no) as usize {
+                rx.receive_data((from as u32).into(), buf);
+            } else {
+                rx.store_out_of_order_segment((from as u32).into(), (to as u32 - 1).into(), buf);
+            }
+        }
+        Ok(())
+    }
+
+    /// All bytes up to <to> are there, each once and right, and no buffer is left behind.
+    fn all_there(rx: &mut Receiver, to: usize) -> Result<()> {
+        let next = u32::from(rx.receive_next_seq_no);
+        let stored = rx.out_of_order_frames.len();
+        ensure!(
+            next as usize == to && stored == 0,
+            "all {to} bytes arrived, but the next one expected is {next}, and {stored} segments stay behind"
+        );
+        let mut at = 0;
+        while let Some(buf) = rx.pop_queue.try_pop() {
+            ensure!(
+                buf.iter().enumerate().all(|(i, b)| *b == byte(at + i)),
+                "wrong bytes from {at} on"
+            );
+            at += buf.len();
+        }
+        ensure!(at == to, "{at} bytes instead of {to}");
+        Ok(())
+    }
+
+    /// Our client (ntcp) resends up to one MSS of all that is under way, whatever the size of the segment it lost.
+    #[test]
+    fn tcp_fault_small_segments_resent_as_one() -> Result<()> {
+        let mut rx = Receiver::new(0.into(), 0.into(), Duration::ZERO, 65535, 0);
+        for i in 1..30 {
+            arrive(&mut rx, i * 72, (i + 1) * 72)?;
+        }
+        arrive(&mut rx, 0, 1460)?;
+        all_there(&mut rx, 30 * 72)
+    }
+
+    #[test]
+    fn tcp_fault_segments_cut_anew() -> Result<()> {
+        const TOTAL: usize = 400;
+        for seed in 0..2_000 {
+            let mut dice = SmallRng::seed_from_u64(seed);
+            let mut rx = Receiver::new(0.into(), 0.into(), Duration::ZERO, 65535, 0);
+            let mut missing = [true; TOTAL];
+            while missing.contains(&true) {
+                let from = dice.gen_range(0..TOTAL);
+                let to = TOTAL.min(from + dice.gen_range(1..80));
+                missing[from..to].fill(false);
+                arrive(&mut rx, from, to)?;
+            }
+            all_there(&mut rx, TOTAL).context(format!("seed {seed}"))?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn tcp_fault_jumbo_read() -> Result<()> {

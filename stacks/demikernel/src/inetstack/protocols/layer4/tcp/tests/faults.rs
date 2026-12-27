@@ -344,6 +344,33 @@ enum End {
     WrongBytes,
 }
 
+/// The last segment comes behind a gap, and its data are stored already. The original has no fault here.
+#[test]
+fn a_fin_behind_a_gap_ends_the_connection_once() -> Result<()> {
+    for tail in [(5, true), (5, false), (3, false)] {
+        let (mut engine, _, child) = connection(Instant::now())?;
+        let mut arrive = |from: usize, fin: bool| -> Result<()> {
+            let mut header = ack(u16::MAX, FIRST);
+            (header.seq_num, header.fin) = ((101 + from as u32).into(), fin);
+            engine.push_frame(packet(header, &b"0123456789"[from..if from == 0 { 3 } else { 10 }])?);
+            Ok(())
+        };
+        arrive(3, tail.1)?;
+        arrive(tail.0, true)?;
+        arrive(0, false)?;
+        let (mut bytes, mut ends) = (vec![], 0);
+        for _ in 0..3 {
+            let pop = engine.tcp_pop(child)?;
+            if let Ok((_, OperationResult::Pop(_, buffers))) = engine.wait(pop) {
+                ends += buffers.iter().filter(|b| b.is_empty()).count();
+                bytes.extend(buffers.iter().flat_map(|b| b.to_vec()));
+            }
+        }
+        ensure!(bytes == b"0123456789" && ends == 1, "{tail:?}: {} bytes and {ends} ends of the connection", bytes.len());
+    }
+    Ok(())
+}
+
 /// What the link loses in "the SPDK case".
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Loss {
