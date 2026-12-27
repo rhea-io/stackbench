@@ -81,7 +81,7 @@ let
           sys.path.insert(0, "${library}")
           import launch
 
-          sys.exit(launch.main(json.loads(${builtins.toJSON (builtins.toJSON cell)})))
+          sys.exit(launch.main(json.loads(${builtins.toJSON (builtins.toJSON cell)}), *sys.argv[1:]))
         '';
       };
     in

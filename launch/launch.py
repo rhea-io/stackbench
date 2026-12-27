@@ -5,9 +5,11 @@ one JSON object: what the server's NIC must be ("nic"), what a stack needs of th
 processes to start, in order ("processes": name, argv, the variables to add to the environment, the CPUs it starts
 on, how to see that it is ready, the signal that stops it), the last one the application. It starts nothing and
 changes nothing else on the host; it reads how many hugepages are free. An error is exit status 1 with the reason
-on stderr.
+on stderr. An argument names another root than "/" to read the host under (tests).
 Optional "ring_losses" prints a nondecreasing receive-ring loss total (since driver load on Linux and gVisor) or fails
 with a reason on stderr. The runner subtracts the reading before load from the one after drain and refuses a decrease.
+Optional "anon_huge_pages" prints the kB the application has in transparent huge pages, or fails likewise. The runner
+appends the PID of the application's own process and runs it once, after the drain and before the stop.
 
 The cell is fixed at build time (default.nix: the application, the stack, their store paths). How a stack is
 configured is launch/stacks' (native.render()) and how an application starts is its plugin's (<app>_server.py),
@@ -156,6 +158,7 @@ def launch(cell, text, root=Path("/")):
     check_hugepages(name, stack.hugepages(given), own, root)
     for size in own:
         check_mount(app.name, size, root)
+    seen, more = app.host(root)
     # peers[0]: every client is on the server's link, so a stack that insists on a gateway sends nothing through it
     server = native.Server(address=given["address"], peer=given["peers"][0], prefix=given["prefix"], pci=nic["pci"],
                            interface=nic["interface"], driver=nic["driver"], mtu=given["mtu"],
@@ -164,7 +167,7 @@ def launch(cell, text, root=Path("/")):
     argv = app.command(cell["variant"], given, len(cpus), configured.args, cpus if stack.app_pins else ())
     if stack.writes_here:
         argv = in_directory(given["dir"], argv)
-    host = stack.host(given, configured)
+    host = stack.host(given, configured) | more
     if name in ("linux", "gvisor"):
         host["ring_losses"] = ring_losses(reported, "rx_out_of_buffer:", cell["ethtool"], "-S", nic["interface"])
     app_settings = cell["workload"] | given["app"] | dict(port=app.port, connections=app.connections)
@@ -174,15 +177,16 @@ def launch(cell, text, root=Path("/")):
         group: {key: dict(value=value, source="passed") for key, value in values.items()}
         for group, values in (("app", app_settings), ("stack", given["stack"]))
     }
+    host["settings"]["app"] |= {key: dict(value=value, source="read") for key, value in seen.items()}
     leftovers = [*host.get("leftovers", ()), *app.leftovers]
     return host | (dict(leftovers=leftovers) if leftovers else {}) | dict(processes=[
         *stack.before(given, configured),
         process(app.name, argv, configured.env, cpus, app.ready(stack.ready(given, configured)), app.stop)])
 
 
-def main(cell):
+def main(cell, root="/"):
     try:
-        print(json.dumps(launch(cell, sys.stdin.read()), indent=1))
+        print(json.dumps(launch(cell, sys.stdin.read(), Path(root)), indent=1))
     except (stacks.StackError, OSError) as error:
         print(f"stackbench-launch {cell['app']}.{cell['stack']}: {error}", file=sys.stderr)
         return 1

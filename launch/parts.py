@@ -26,8 +26,12 @@ MODULES = tuple(dict.fromkeys(str(path) for path in (Path(__file__).resolve().pa
 
 
 def ring_losses(reader, *args):
+    return counter("ring_losses", reader, *args)
+
+
+def counter(name, reader, *args):
     return [sys.executable, "-IBc", f"""import signal, subprocess, sys
-signal.signal(signal.SIGALRM, lambda *_: sys.exit("ring_losses: no answer within 8 seconds"))
+signal.signal(signal.SIGALRM, lambda *_: sys.exit("{name}: no answer within 8 seconds"))
 signal.alarm(8)
 sys.path[:0] = {MODULES!r}
 from stacks import require
@@ -37,7 +41,7 @@ try:
     require(type(count) is int and count >= 0, f"invalid count {{count!r}}")
     print(count)
 except (OSError, ValueError, LookupError, TypeError, subprocess.CalledProcessError) as error:
-    sys.exit(f"ring_losses: {{error}}")""", *args]
+    sys.exit(f"{name}: {{error}}")""", *args]
 
 
 def reported(counter, *argv):
@@ -125,6 +129,10 @@ class App:
     settings = {}
     # Globs of what it leaves outside "dir" itself, on any stack.
     leftovers = ()
+
+    def host(self, root):
+        """The settings it reads of the host under <root>, {name: value}, and the output's fields it adds."""
+        return {}, {}
 
     def hugepages(self, stack, given, owners):
         """The free hugepages it takes itself on the stack <stack> with <owners> owners, beside the stack's:
