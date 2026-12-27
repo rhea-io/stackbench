@@ -74,17 +74,18 @@ None.
 
 ## Known faults
 
-Faults of the authors' version that stay in `ix`. We showed each one with the simulated client.
+Faults of the authors' version that stay in `ix`. We showed them with the simulated client, unless we say otherwise. Each entry says what an application or its client has to do to meet the fault. Our five applications are the key-value stores masstree and memcached, the web server h2o, the DNS server Knot and the storage server SPDK. An ACK is the client's message that data has arrived; it also carries the window, the amount of data the client can still take.
 
-- **F1:** after a loss, IX frees data that hasn't been read, and it loses buffers that are read in parts. Our side avoids both (A1).
-- **F2:** when a client's receive window is closed, or smaller than one packet, IX stops sending and never asks whether it has opened again. If the client's message about that is lost, the connection stands still for good.
-- **F3:** connections that are never fully opened stay for ever, and so does an attempt to connect to a machine that doesn't answer.
-- **F4:** each newly sent packet restarts the timer that resends a lost one. While a server keeps sending on a connection, that timer never fires.
-- **F5:** the first packet of a connection offers a receive window of 40,960 bytes instead of 65,535.
-- **F6:** a client that connects to a port nobody listens on gets no refusal while the server listens on another one; it waits until it gives up.
-- **F7:** a new reply can be attached to an older one that is being sent again. The client then gets wrong bytes, or some are missing. It takes a loss and a window too small for sending the old packet at once.
-- **F8:** a timer that is set while IX works through its timers can be lost, and timers of no connection group read memory outside a table.
-- **F9:** a failed attempt to connect loses a port and memory, and can end the program. Servers don't connect.
-- **F10:** when no buffer is free, IX loses a pending acknowledgement, and an arriving packet ends the program. The pool of 786,432 buffers has to be empty for that.
-- **F11:** IX closes every connection with a reset instead of a normal end, and can't close only its sending side.
-- A client that doesn't offer window scaling reads a wrong receive window, which can be 0 though there is room. Linux always offers it.
+- **F1:** after a loss, IX frees data that hasn't been read, and it loses buffers that are read in parts. *Met when* an application reports each read to IX, while more data waits or a packet is only partly read. Our side avoids both (A1).
+- **F2:** when a client's window is closed, or smaller than one packet, IX stops sending and never asks whether it has opened again. The connection can then stand still for good. *Met when* the one ACK that opens the window is lost: masstree, memcached, h2o and Knot with hundreds of open requests on a connection; SPDK only after about 40 small answers before the first read, in a simulation.
+- **F2a:** IX can overlook an ACK that only opens the client's window, and then sends nothing more until the client has sent two more packets. It compares the window in units of 1,024 bytes with a number of bytes. *Met when* exactly 1,024 bytes are left of the window, all data is acknowledged, and the client opens the window to at most 1 MiB and has no more to send: masstree, memcached, h2o and Knot with hundreds of open requests on a connection; SPDK only after about 40 small answers before the first read, in a simulation. In the one Run we made, SPDK's 24 connections all went on, and the slowest answer took 11.6 ms.
+- **F3:** connections that are never fully opened stay for ever. *Met when* a client sends the first packet of a connection and never answers IX's reply. An attempt to connect to a machine that doesn't answer never ends either; our applications don't connect.
+- **F4:** each newly sent packet restarts the timer that resends a lost one, so it never fires while a server keeps sending on a connection. *Met when* a packet is lost, three repeated ACKs don't report it, and further answers follow on the same connection. All five applications can meet it.
+- **F5:** the first packet of a connection offers a window of 40,960 bytes instead of 65,535. *Met by* every client, but it only matters to one that sends more than that before IX's first ACK.
+- **F6:** a client that connects to a port nobody listens on gets no refusal while the server listens on another one; it waits until it gives up. *Met when* a client uses a wrong port.
+- **F7:** new data can be attached to a packet that is being sent again. The client then gets wrong bytes, or some are missing, or the connection stands still. *Met when* a packet is lost while the client's window is too small for sending it again at once: masstree, memcached, h2o and Knot with hundreds of open requests on a connection; SPDK only after about 40 small answers before the first read, in a simulation. Our own Runs wouldn't show it: our client doesn't compare what it gets, and SPDK's storage throws writes away.
+- **F8:** a timer that is set while IX works through its timers can be lost, one of more than 268 s is written outside its table, and timers of no connection group read outside another. *Met by* every application, as each connection's timers are there: after an ordinary lost packet the connection can stand still for good (6 of 150 in a simulation of SPDK). The long timer takes a client that answers nothing until the seventh retry.
+- **F9:** a failed attempt to connect loses a port and memory, and can end the program. *Met when* an application opens connections itself; ours don't.
+- **F10:** when no packet buffer is free, IX loses an ACK it owes, and an arriving packet ends the program. *Met when* all 786,432 buffers are taken at once.
+- **F11:** an application can't close only its sending side. *Met when* it calls `shutdown()` and goes on reading; none of ours does.
+- A client that doesn't offer window scaling reads a wrong window, which can be 0 though there is room. *Met by* a client without this option; Linux and our client always offer it.
