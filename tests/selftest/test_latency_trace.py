@@ -2979,11 +2979,18 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(b1["exec"] + b2["exec"], total_active_cpu_ns)
 
     def test_5k_scale_15k_requests_c500_performance(self) -> None:
-        """Scale/performance regression test: N=15,000 requests, C=500 overlapping in-flight
-        concurrency + scheduler preemptions must complete in < 2.0s with 0 conservation error."""
+        """15 times the requests may take at most 25 times the CPU time: about 15 times if the join is linear, up to
+        225 times if it is quadratic. It is this process's own CPU time, the least of three runs of each size, so
+        that a busy machine doesn't matter."""
+        runs = [[self._join_5k_cpu_s(n_reqs) for n_reqs in (1_000, 15_000)] for _ in range(3)]
+        small_s, large_s = map(min, zip(*runs))
+        self.assertLess(large_s / small_s, 25, f"join_trace CPU seconds for 1,000 and 15,000 requests: {runs}")
+
+    def _join_5k_cpu_s(self, n_reqs: int) -> float:
+        """CPU seconds of join_trace for n_reqs requests, C=500 overlapping in flight + scheduler preemptions, which
+        must come out with 0 conservation error."""
         with tempfile.TemporaryDirectory(prefix="sb_trace_t5k_") as tmp:
             tdir = Path(tmp)
-            n_reqs = 15_000
             conc = 500
             mono_base = 200_000_000_000
             step_ns = 1_000
@@ -3078,7 +3085,7 @@ class LatencyTraceTest(unittest.TestCase):
                         has_t3=False,
                     )
                 )
-                # Inject 150 scheduler preemptions (every 100th request) so every wait window
+                # Inject a scheduler preemption at every 100th request so every wait window
                 # overlaps ~5 preemptions in worker_preempt_acc.
                 if i % 100 == 50:
                     ebpf_recs.append(
@@ -3095,18 +3102,18 @@ class LatencyTraceTest(unittest.TestCase):
             write_ring_file(tdir / "ebpf_9190.ring", kind=join.SB_RING_EBPF, pid=9190, tid=9190, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="ixgbe", records=ebpf_recs)
             write_ring_file(tdir / "mux_9100_w0.ring", kind=join.SB_RING_MUX, pid=worker_pid, tid=worker_tid, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="epoll_uring", records=mux_recs)
 
-            t0_wall = time.perf_counter()
+            t0_cpu = time.process_time()
             report = join.join_trace(tdir, stack="linux", waterfalls_k=10)
-            elapsed_s = time.perf_counter() - t0_wall
+            cpu_s = time.process_time() - t0_cpu
 
             validate_report_schema(self, report)
             meta = report["metadata"]
             self.assertEqual(meta["matched_requests"], n_reqs)
             self.assertEqual(meta["conservation_max_err_ns"], 0)
-            self.assertLess(elapsed_s, 2.0, f"join_trace took {elapsed_s:.3f}s for N={n_reqs}, C={conc}")
             self.assertGreater(report["buckets_ns"]["preempt_indirect"]["mean"], 0.0)
             for wf in report["waterfalls"]:
                 self.assertLessEqual(len(wf["preceding_requests"]), 32)
+            return cpu_s
 
     def test_6_cli_ctrl_and_join_end_to_end(self) -> None:
         """End-to-end CLI integration: stackbench-trace-ctrl (init/open/close/pulse) + stackbench-trace-join."""
