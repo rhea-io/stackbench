@@ -19,14 +19,22 @@ CASES = {
     "away": None,
     "one-lost": None,
     "two-lost": None,
+    "resent-at-once": None,
     "update-lost": None,
     "edge": None,
     "edge-64-kib": None,
+    "written-early": None,
+    "written-early-plain": None,
+    "written-before-ack": None,
+    "written-before-ack-plain": None,
     "written-late": "stands still for good .* 131072 in the send buffer",
     "written-late-plain": "stands still for good .* 131072 in the send buffer",
     "overtaken": "nothing arrived for 501.1 ms",
     "overtaken-and-lost": "976 bytes sent beyond the offered window",
+    "old-acks": "stands still for good after 65160 bytes",
+    "request-lost": "28584 bytes sent beyond the offered window",
     "4-gib-after-loss": "stands still for good after 4295169264 bytes",
+    "4-gib-after-7-losses": "stands still for good after 4297327984 bytes",
     "window": "the client can have 8388480 bytes under way, not 32 MiB",
 }
 
@@ -45,13 +53,14 @@ def main():
                             *(f"-I{path}" for path in (SOURCE / "include", SOURCE, TESTS.parent / "util/include",
                                                        args.dpdk / "include")),
                             TESTS / "spdk-case.c", *(SOURCE / f"{name}.c" for name in FILES),
-                            "-ffunction-sections", "-Wl,--gc-sections,--wrap=pthread_spin_unlock,--wrap=rand_r",
+                            "-ffunction-sections", "-Wl,--gc-sections,--wrap=pthread_spin_lock,"
+                            "--wrap=pthread_spin_unlock,--wrap=rand_r",
                             "-lgmp", "-lm", "-lpthread", "-o", f"{directory}/{version}"], check=True)
             for case, fault in CASES.items():
                 run = subprocess.run([f"{directory}/{version}", case], cwd=directory, text=True, timeout=100,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 said = run.stdout.strip()
-                print(f"{version:8} {case:18} {said}", flush=True)
+                print(f"{version:8} {case:24} {said}", flush=True)
                 if version == "original" and fault:
                     if run.returncode != 1 or not re.match(fault, said):
                         print(f"  the authors' code no longer shows this fault: expected {fault!r}")
