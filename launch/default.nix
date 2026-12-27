@@ -3,7 +3,7 @@
 # launcher's edit builds no application, and the package holds the program alone, which names the variant and what
 # the stack needs beside it by their store paths. The program is the live tests' own code: launch/stacks and each
 # plugin's <app>_server.py.
-{ pkgs, evalsync, benchmarks, orders, workloads }:
+{ pkgs, evalsync, benchmarks, orders, workloads, fixedNames ? [ ] }:
 let
   inherit (pkgs) lib;
 
@@ -13,7 +13,7 @@ let
     (name: lib.optional (lib.hasPrefix prefix name) (lib.removeSuffix ".py" (lib.removePrefix prefix name)))
     (lib.attrNames (builtins.readDir ./.));
   applications = named "app_";
-  stacks = named "stack_";
+  stacks = named "stack_" ++ fixedNames;
   # The applications of a stack that doesn't serve every one yet.
   only = { rdma = [ "masstree" ]; };
 
@@ -54,10 +54,12 @@ let
 
   makeLaunch = app: stack: order:
     let
+      backend = lib.removeSuffix "-fixed" stack;
       variant = benchmarks.${app}.${stack};
       batch = orders.${app};
       cell = lib.optionalAttrs (data ? ${app}) { data = data.${app}; } // {
-        inherit app stack;
+        inherit app;
+        stack = backend;
         workload = (workloads.${app}.server or { }) // workloads.${app}.shared;
         variant = if order == null then "${variant}" else "${batch}/${order}";
         # What native.render() needs of the variant beside it (stacks.PASSTHRU_ROOTS): nothing on Linux and rdma.
@@ -65,7 +67,7 @@ let
           backendLibs = "${variant.backendLibs}";
           custom_dpdk = "${variant.custom_dpdk}";
         };
-      } // lib.optionalAttrs (builtins.elem stack [ "linux" "gvisor" ]) { ethtool = "${pkgs.ethtool}/bin/ethtool"; };
+      } // lib.optionalAttrs (builtins.elem backend [ "linux" "gvisor" ]) { ethtool = "${pkgs.ethtool}/bin/ethtool"; };
       package = pkgs.writeTextFile {
         name = "stackbench-launch-${app}-${stack}" + lib.optionalString (order != null) "-${order}";
         destination = "/bin/stackbench-launch";
