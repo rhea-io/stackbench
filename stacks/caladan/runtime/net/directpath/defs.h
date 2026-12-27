@@ -11,7 +11,8 @@
 
 
 #define RQ_NUM_DESC			1024
-#define SQ_NUM_DESC			128
+/* 1024-entry verbs TX queue, matching the NIC's 1024-frame rings */
+#define SQ_NUM_DESC			1024
 #define SQ_CLEAN_THRESH			RUNTIME_RX_BATCH_SIZE
 #define SQ_CLEAN_MAX			SQ_CLEAN_THRESH
 

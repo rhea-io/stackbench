@@ -6,7 +6,7 @@ let
     , compiler ? "gcc"
     , profiling ? false
     , sanitizer ? ""
-    , directpath ? false
+    , directpath ? true
     , ias ? true
     , pmu ? false
     , spdk ? false
@@ -14,8 +14,8 @@ let
     , uintr ? false
     , build_tests ? true
     }:
-      assert pkgs.lib.assertMsg (!directpath && ias && !spdk && !hw_timestamp)
-        "Caladan: native IAS is required; DirectPath, SPDK and hardware timestamps are excluded";
+      assert pkgs.lib.assertMsg (ias && !spdk && !hw_timestamp)
+        "Caladan: native IAS is required; SPDK and hardware timestamps are excluded";
       let
         stdenv = libs.selectStdenv { inherit compiler profiling sanitizer build_type; };
         dpdk = libs.makeDPDK { inherit compiler profiling sanitizer build_type; };
@@ -45,27 +45,78 @@ let
             runHook postInstall
           '';
         };
+        # rdma-core's private util/mmio.h and util/udma_barrier.h, with the
+        # util/compiler.h and config.h they include, for the runtime's
+        # DirectPath: the configure step of nixpkgs' own rdma-core, so the same
+        # source, flags and compiler as the libibverbs and libmlx5 it links.
+        rdmaCorePrivate = pkgs.rdma-core.overrideAttrs {
+          pname = "rdma-core-private-headers";
+          outputs = [ "out" ];
+          dontBuild = true;
+          installPhase = ''
+            install -Dm644 -t $out/include include/config.h
+            install -Dm644 -t $out/include/util include/util/{compiler,mmio,udma_barrier}.h
+          '';
+          postInstall = "";
+          postFixup = "";
+        };
+        # The DirectPath build, read from this build's outputs: libruntime.a
+        # defines the mlx5 queue steering init and data path and calls verbs,
+        # flow steering is left out, the upstream test programs need
+        # libibverbs and libmlx5, and iokerneld calls no vfio function.
+        directpathBuildTest = caladan: pkgs.runCommand "caladan-directpath-build-test"
+          {
+            nativeBuildInputs = [ pkgs.binutils ];
+          } ''
+          fail() { echo "FAIL: $*"; exit 1; }
+          nm -A ${caladan}/lib/libruntime.a > runtime.nm 2> /dev/null
+          for sym in mlx5_init mlx5_init_thread mlx5_verbs_init_context mlx5_verbs_init \
+                     mlx5_init_queue_steering mlx5_gather_rx mlx5_transmit_one directpath_init; do
+            grep -qE " T $sym$" runtime.nm || fail "libruntime.a defines no $sym"
+          done
+          for sym in mlx5dv_open_device ibv_get_device_list ibv_alloc_pd; do
+            grep -qE " U $sym$" runtime.nm || fail "libruntime.a calls no $sym"
+          done
+          ! grep -E " T mlx5_(init_flow_steering|sw_flow_steering_early_init)$" runtime.nm \
+            || fail "libruntime.a has flow steering"
+          needed=$(readelf -d ${caladan}/libexec/caladan/tests/test_ping | grep NEEDED)
+          for lib in libibverbs.so.1 libmlx5.so.1; do
+            grep -qF "[$lib]" <<< "$needed" || fail "test_ping does not need $lib"
+          done
+          nm -D ${caladan}/bin/iokerneld > iokerneld.nm
+          [ -s iokerneld.nm ] || fail "iokerneld has no dynamic symbols"
+          ! grep -i vfio iokerneld.nm || fail "iokerneld calls vfio functions"
+          echo "libruntime.a: $(grep -cE ' T mlx5_' runtime.nm) mlx5 functions defined" | tee $out
+          echo "iokerneld: $(wc -l < iokerneld.nm) dynamic symbols, none vfio" | tee -a $out
+        '';
       in
-      stdenv.mkDerivation {
+      stdenv.mkDerivation (finalAttrs: {
         pname = "caladan";
         version = "0-unstable-bdb4dde";
         src = pkgs.lib.cleanSource ./.;
         nativeBuildInputs = with pkgs; [ cmake ninja pkg-config ];
         buildInputs = [ dpdk ] ++ pkgs.lib.optional pmu pcm;
-        propagatedBuildInputs = [ pkgs.numactl ];
+        propagatedBuildInputs = [ pkgs.numactl ] ++ pkgs.lib.optional directpath pkgs.rdma-core;
         cmakeBuildType = build_type;
         cmakeFlags = [
           "-DCONFIG_IAS=ON"
+          "-DCONFIG_DIRECTPATH=${if directpath then "ON" else "OFF"}"
           "-DCONFIG_PMU=${if pmu then "ON" else "OFF"}"
           "-DCONFIG_NO_UINTR=${if uintr then "OFF" else "ON"}"
           "-DCALADAN_BUILD_TESTS=${if build_tests then "ON" else "OFF"}"
-        ] ++ pkgs.lib.optional pmu "-DPCM_LIBRARY=${pcm}/lib/libpcm.a";
+        ] ++ pkgs.lib.optional pmu "-DPCM_LIBRARY=${pcm}/lib/libpcm.a"
+        ++ pkgs.lib.optional directpath "-DRDMA_CORE_PRIVATE_INCLUDE=${rdmaCorePrivate}/include";
         # Upstream uses custom stacks, GS state and assembly; match its unhardened build.
         hardeningDisable = [ "all" ];
         # Debug info of the debug-info types stays in the archives.
         dontStrip = profiling || libs.buildType.debug build_type;
         # Tests need a configured host (hugepages, ksched and/or an IOKernel).
         doCheck = false;
+        # Kept out of doCheck so every Caladan configuration builds as before:
+        # nix build .#stacks.caladan.default.tests.directpath-build
+        passthru.tests = pkgs.lib.optionalAttrs directpath {
+          directpath-build = directpathBuildTest finalAttrs.finalPackage;
+        };
         passthru.stackbenchBuild = libs.buildType.follows {
           inherit build_type profiling;
           source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (stacks/caladan CMakeLists.txt)";
@@ -76,7 +127,7 @@ let
           license = pkgs.lib.licenses.asl20;
           platforms = [ "x86_64-linux" ];
         };
-      };
+      });
 in
 {
   inherit makeCaladan;

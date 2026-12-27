@@ -321,9 +321,14 @@ static struct proc *control_create_proc(int mem_fd, size_t len,
 	}
 
 #ifndef DIRECTPATH
-	if (p->has_directpath) {
-		log_err("control: DirectPath queues are not supported by this build");
-		goto fail;
+	/* a queue steering runtime drives its own queues: only the generic
+	 * hardware queue checks of sched.c run on them here */
+	for (i = 0; i < hdr.thread_count; i++) {
+		if (p->threads[i].directpath_hwq.enabled &&
+		    p->threads[i].directpath_hwq.hwq_type != HWQ_MLX5_QSTEER) {
+			log_err("control: DirectPath queues other than queue steering are not supported by this build");
+			goto fail;
+		}
 	}
 #endif
 

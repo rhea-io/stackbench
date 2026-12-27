@@ -50,8 +50,10 @@
 #define RX_RING_SIZE 256
 #define TX_RING_SIZE 256
 
-#define MLX5_RX_RING_SIZE 2048
-#define MLX5_TX_RING_SIZE 2048
+/* stackbench gives every stack's NIC rings 1024 frames */
+#define MLX5_RX_RING_SIZE 1024
+#define MLX5_TX_RING_SIZE 1024
+BUILD_ASSERT(MLX5_RX_RING_SIZE == 1024 && MLX5_TX_RING_SIZE == 1024);
 
 char *nic_pci_addr_str;
 struct pci_addr nic_pci_addr;
@@ -127,10 +129,17 @@ static inline int dpdk_port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 		dp.dataplane_mode = IOK_NET_MODE_DPDK_BNXT;
 	}
 
+	/*
+	 * No NIC loopback (lpbk_mode) on mlx5: the PMD maps it to a self-
+	 * loopback TIR under DevX (mlx5_devx.c) but to a dummy loopback QP
+	 * under Verbs (linux/mlx5_verbs.c), and nothing here needs it. Every
+	 * runtime shares the port MAC, packets between runtimes are looped in
+	 * software (tx.c, dp.loopback_en), and DirectPath runtimes, the only
+	 * other senders on this port, are not built.
+	 */
 	if (dp.dataplane_mode == IOK_NET_MODE_DPDK_MLX5) {
 		nb_rxd = MLX5_RX_RING_SIZE;
 		nb_txd = MLX5_TX_RING_SIZE;
-		port_conf.lpbk_mode = 1;
 	}
 
 	if (dp.dataplane_mode == IOK_NET_MODE_DPDK_MANA) {
@@ -167,6 +176,8 @@ static inline int dpdk_port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 	retval = rte_eth_dev_adjust_nb_rx_tx_desc(port, &nb_rxd, &nb_txd);
 	if (retval != 0)
 		return retval;
+	log_info("dpdk: port %u rx_desc=%u tx_desc=%u", (unsigned)port,
+		 (unsigned)nb_rxd, (unsigned)nb_txd);
 
 	/* Allocate and set up 1 RX queue per Ethernet port. */
 	for (q = 0; q < rx_rings; q++) {

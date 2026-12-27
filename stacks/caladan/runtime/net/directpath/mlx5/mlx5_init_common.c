@@ -172,6 +172,13 @@ int mlx5_init(void)
 		return 0;
 	}
 
+#ifdef CALADAN_NO_FLOW_STEERING
+	/* flow steering needs the patched rdma-core of build/patches/rdma-core */
+	if (netcfg.directpath_mode == DIRECTPATH_MODE_FLOW_STEERING) {
+		log_err("directpath_init: flow steering is not built, use qs");
+		return -EINVAL;
+	}
+#else
 	if (netcfg.directpath_mode == DIRECTPATH_MODE_FLOW_STEERING ||
 	    netcfg.directpath_mode == DIRECTPATH_MODE_ALLOW_ANY) {
 
@@ -188,6 +195,7 @@ int mlx5_init(void)
 			return mlx5_init_flow_steering();
 		}
 	}
+#endif
 
 	assert(netcfg.directpath_mode == DIRECTPATH_MODE_QUEUE_STEERING ||
 	       netcfg.directpath_mode == DIRECTPATH_MODE_ALLOW_ANY);
@@ -203,7 +211,12 @@ int mlx5_init(void)
 	if (ret)
 		return ret;
 
-	return mlx5_init_queue_steering();
+	ret = mlx5_init_queue_steering();
+	if (ret)
+		return ret;
+
+	log_info("directpath: qs ready rxq=%u txq=%u", maxks, maxks);
+	return 0;
 }
 
 #endif
