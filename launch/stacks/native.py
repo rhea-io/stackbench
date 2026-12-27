@@ -320,8 +320,11 @@ VPP_SEGMENT = 256 << 20
 # An empty pool ends the server (demibuffer.rs clone()).
 CATNIP_POOL, CATNIP_PER_SEGMENT = 32767, 4
 # Seastar's memory in the guest (--memory); any other Server names its own.
-# Native profile: 1-2 owners at MTU 1500 in the 8 GiB HUGEPAGES; BUF32 ran Rhea's render (9G).
+# Native profile: 1-2 owners at MTU 1500, in ordinary memory; BUF32 ran Rhea's render (9G).
 SEASTAR_MEMORY = "1G"
+# The largest MTU whose frames, with 14 bytes of Ethernet header, 4 of a VLAN tag and 4 of CRC, fit one of its receive
+# buffers of 2,048 (stacks/seastar/src/net/dpdk.cc inline_mbuf_data_size, init_port_start()).
+SEASTAR_MTU_MAX = 2048 - 14 - 4 - 4
 # The largest MTU any DPDK stack runs at here (linux and gvisor take their interface's), jumbo frames': the most iip (stacks/iip/main.c IIP_DPDK_MTU_MAX) and IX
 # (inc/lwip/lwip/pbuf.h PBUF_MAX_MTU) take; mTCP takes up to its mbuf room (dpdk_module.c dpdk_load_module). MTU is the
 # least: iip takes no smaller one, and no link here has one.
@@ -893,23 +896,16 @@ stat_print = {MTCP_PORT}
         # (frameworks/socket-mux/src/iip.c mux_init()).
         native.env.update({} if server.buffers is None else dict(IIP_SOCKET_BUFFERS=str(server.buffers)))
     elif stack == "seastar":
-        dpdk = paths.get("custom_dpdk")
-        require(dpdk, "seastar needs the variant's custom_dpdk in the guest")
         require(server.guest or server.memory, f"seastar needs its server's memory: {SEASTAR_MEMORY} is the guest's")
-        pmd = Path(dpdk) / "lib/librte_net_mlx5.so"
-        require(pmd.is_file(), f"Seastar's mlx5 PMD {pmd} is missing")
-        # Seastar looks up rte_pmd_mlx5_rx_mempool_register_range() with dlsym(RTLD_DEFAULT) (stacks/seastar
-        # src/net/dpdk.cc init_local_queue()), but EAL opens its PMDs RTLD_NOW alone, which keeps their symbols from
-        # that search: without the preload Seastar exits on mlx5.
-        native.env["LD_PRELOAD"] = str(pmd)
-        # The reactor backend is always named: without it Seastar takes the first one the host allows and says nothing
-        # (reactor_backend.cc reactor_backend_selector::available()). LRO is on by default: the card would merge
-        # segments before its ring of 1,024 packets.
-        native.args = ["--reactor-backend", "epoll", "--network-stack", "native", "--dpdk-pmd", "--lro", "off",
-                       "--dhcp", "0",
+        require(server.mtu <= SEASTAR_MTU_MAX, f"seastar runs at an MTU of up to {SEASTAR_MTU_MAX}, whose frames fit "
+                f"one receive buffer, not {server.mtu}")
+        # The authors' default reactor backend: the first of io_uring, linux-aio and epoll the host allows
+        # (reactor_backend.cc reactor_backend_selector::available()). Without --hugepages it copies each frame. LRO is
+        # on by default: the card would merge segments before its ring of 1,024 packets.
+        native.args = ["--network-stack", "native", "--dpdk-pmd", "--lro", "off", "--dhcp", "0",
                        "--host-ipv4-addr", server.address, "--gw-ipv4-addr", server.peer,
                        "--netmask-ipv4-addr", str(server.network.netmask), "--smp", str(workers), "--cpuset", cpus,
-                       "--memory", server.memory or SEASTAR_MEMORY, "--hugepages", "/dev/hugepages",
+                       "--memory", server.memory or SEASTAR_MEMORY,
                        "--mtu", str(server.mtu), *([] if server.guest else ["--dpdk-allow", server.pci])]
     elif stack == "fstack":
         # One buffer per frame: scatter would leave only 128 jumbo frames in the 1,024-descriptor ring.
