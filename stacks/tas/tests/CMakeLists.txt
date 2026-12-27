@@ -102,3 +102,31 @@ target_compile_options(tas_slow_appif_init_test PRIVATE
 target_link_options(tas_slow_appif_init_test PRIVATE -Wl,--wrap=malloc)
 target_link_libraries(tas_slow_appif_init_test PRIVATE tas_utils Threads::Threads)
 add_test(NAME tas_slow_appif_init COMMAND tas_slow_appif_init_test)
+
+# Socket EPOLLOUT/POLLOUT clear when send buffer is full and restore on TX bump.
+add_executable(tas_epollout_full_test
+    libtas/epollout_full.c
+    libtas/harness.c
+    testutils.c
+    ../lib/sockets/context.c
+    ../lib/sockets/control.c
+    ../lib/sockets/transfer.c
+    ../lib/sockets/manage_fd.c
+    ../lib/sockets/epoll.c
+    ../lib/sockets/poll.c
+    ../lib/sockets/libc.c
+    ../lib/tas/conn.c
+    ../lib/tas/init.c
+)
+target_include_directories(tas_epollout_full_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../lib/tas/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../lib/sockets/include
+)
+target_compile_options(tas_epollout_full_test PRIVATE -UNDEBUG)
+target_link_libraries(tas_epollout_full_test PRIVATE
+    tas_utils
+    dl
+    Threads::Threads
+)
+add_test(NAME tas_epollout_full COMMAND tas_epollout_full_test)

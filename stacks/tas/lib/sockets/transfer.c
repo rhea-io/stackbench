@@ -333,6 +333,11 @@ ssize_t tas_sendmsg(int sockfd, const struct msghdr *msg, int flags)
     flextcp_sockctx_poll(ctx);
     socket_lock(s);
   }
+#ifdef NETSTACKBENCH_FIXED
+  if (flextcp_conn_txbuf_available(&s->data.connection.c) == 0) {
+    flextcp_epoll_clear(s, EPOLLOUT);
+  }
+#endif
 
 out:
   flextcp_fd_srelease(sockfd, s);
@@ -432,6 +437,11 @@ static inline ssize_t send_simple(int sockfd, const void *buf, size_t len,
     flextcp_sockctx_poll(ctx);
     socket_lock(s);
   }
+#ifdef NETSTACKBENCH_FIXED
+  if (flextcp_conn_txbuf_available(&s->data.connection.c) == 0) {
+    flextcp_epoll_clear(s, EPOLLOUT);
+  }
+#endif
 
 out:
   flextcp_fd_srelease(sockfd, s);

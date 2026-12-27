@@ -188,6 +188,9 @@ void flextcp_epoll_destroy(struct epoll *ep);
 
 int tas_sock_close(struct socket *sock);
 int tas_sock_move(struct socket *s);
+#ifdef NETSTACKBENCH_FIXED
+uint32_t flextcp_conn_txbuf_available(struct flextcp_connection *conn);
+#endif
 
 int tas_libc_epoll_create1(int flags);
 int tas_libc_epoll_ctl(int epfd, int op, int fd,
