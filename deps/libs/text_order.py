@@ -46,7 +46,7 @@ program = Path(command[output]).name
 stay = [s for s in before if STAYS.fullmatch(s[0])]
 move = [s for s in before if not STAYS.fullmatch(s[0])]
 named = list(zip(names(move), move))
-for number in range(1, 31):
+for number in range(1, 41):
     order = [s for _, s in sorted(named, key=lambda pair: hashlib.sha256(f"{pair[0]}\0{number}".encode()).digest())]
     # libx.a(y.o) in the map is libx.a:y.o in a script.
     lines = [f"    {re.sub(r'[(](.*)[)]$', r':\1', file)}({section})\n" for section, file, _ in order]
