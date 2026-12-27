@@ -63,6 +63,8 @@ let
           "-DVPP_PLATFORM=default"
           "-DVPP_LIBRARY_DIR=lib"
           "-DVPP_USE_SYSTEM_DPDK=ON"
+          # Installed with pip, which a Nix build doesn't have; nothing here uses it.
+          "-DVPP_BUILD_PYTHON_API=OFF"
           "-DVPP_ENABLE_SANITIZE_ADDR=${if sanitizer == "address" then "ON" else "OFF"}"
         ] ++ pkgs.lib.optional profiling
           "-DCMAKE_C_FLAGS=-fno-omit-frame-pointer -fno-optimize-sibling-calls";
