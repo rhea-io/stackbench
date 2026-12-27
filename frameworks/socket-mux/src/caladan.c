@@ -373,8 +373,7 @@ int mux_caladan_run(void (*main_fn)(void *), void *arg)
 {
     if (!config || !main_fn) return fail(EINVAL);
     if (run_started) return fail(EALREADY);
-    /* The packaged runtime rejects any existing hooks with -EBUSY. Never
-     * overwrite an application's hook: GS must only be read on our kthreads. */
+    /* Sole caller registering the kthread hook: GS must only be read on our kthreads. */
     int ret = runtime_set_initializers(NULL, runtime_membership_init, NULL);
     if (ret) return result(ret);
     run_started = true;

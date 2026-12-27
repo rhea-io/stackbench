@@ -124,9 +124,7 @@ let
               (stackArgs // { privateAllocator = seastarPrivateAllocator; }
                 // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "caladan" then
-            caladan.makeCaladan
-              (stackArgs
-                // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
+            caladan.makeCaladan stackArgs
           else if backend == "ix" then
             ix.makeIX stackArgs
           else if backend == "mtcp" then

@@ -42,8 +42,7 @@ let
           inherit build_type profiling;
           source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (frameworks/stack-executor)";
         };
-        caladanLib = caladan.makeCaladan (fixes // { inherit profiling sanitizer build_type compiler; }
-          // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; });
+        caladanLib = caladan.makeCaladan (fixes // { inherit profiling sanitizer build_type compiler; });
         backendLibs = pkgs.lib.optional (backend == "caladan") caladanLib
           ++ pkgs.lib.optional (backend == "seastar") seastarLib
           ++ pkgs.lib.optional (backend == "iip")
