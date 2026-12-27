@@ -16,7 +16,7 @@ import re
 import sys
 
 HOOK = "-no-hardening-cc-hook.sh"
-INPUT = re.compile(r'\("(/nix/store/[^"]+\.drv)",\[')
+INPUT = re.compile(r'\("(/nix/store/[^"]+\.drv)",\[([^\]]*)\]')
 OUTPUT = re.compile(r'\("out","([^"]*)"')
 FIXED = re.compile(r'Derive\(\[\("out","[^"]*","[^"]+"')
 
@@ -25,7 +25,9 @@ FIXED = re.compile(r'Derive\(\[\("out","[^"]*","[^"]+"')
 def read(path):
     with open(path) as file:
         text = file.read()
-    return INPUT.findall(text), HOOK in text, bool(FIXED.match(text))
+    # GCC's "lib" output is its runtime libraries (libgcc_s, libstdc++), which Clang's programs take as well.
+    inputs = [i for i, outputs in INPUT.findall(text) if not (outputs == '"lib"' and re.match(r"gcc-[0-9.]+$", name(i)))]
+    return inputs, HOOK in text, bool(FIXED.match(text))
 
 
 def name(path):
