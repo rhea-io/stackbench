@@ -140,6 +140,52 @@ let
           echo "libruntime.a: $(grep -cE ' T mlx5_' runtime.nm) mlx5 functions defined" | tee $out
           echo "iokerneld: $(wc -l < iokerneld.nm) dynamic symbols, none vfio" | tee -a $out
         '';
+        # The useful CPU time of the dataplane loop and of the kthreads.
+        cflags = "-DSTACKBENCH_USEFUL_CPU -I${../../deps/useful-cpu}"
+          + pkgs.lib.optionalString fixed " -DNETSTACKBENCH_FIXED";
+        # The tests of the faults we repair, simulated: with our repairs each passes, and the
+        # authors' code must still fail each with the test's own message. The others pass on both.
+        faultsTest = caladan: stdenv.mkDerivation {
+          pname = "caladan-faults-test";
+          version = caladan.version;
+          src = libs.sourceOf ./.;
+          buildInputs = [ caladan ];
+          env.NIX_CFLAGS_COMPILE = cflags;
+          hardeningDisable = [ "all" ];
+          buildPhase = ''
+            runHook preBuild
+            flags="-std=gnu11 -O1 -g -D_GNU_SOURCE -m64 -mxsavec -mxsave -mfsgsbase -mssse3 -Iinc -Iruntime -Iruntime/net"
+            tcp="runtime/net/tcp_in.c runtime/net/tcp_out.c runtime/net/tcp_debug.c net/netdump.c base/list.c tests/sim/runtime.c"
+            $CC $flags -DDEBUG runtime/poll.c base/list.c tests/sim/poll_rearm.c -o poll_rearm
+            $CC $flags -DDEBUG $tcp tests/sim/ask_for_room.c -o ask_for_room
+            $CC $flags $tcp tests/sim/window_32mib.c -o window_32mib
+            # The machine code of this build's archives, as it is before link-time optimization.
+            $CC $flags -DDIRECTPATH -DCALADAN_NO_FLOW_STEERING -I${rdmaCorePrivate}/include -fno-lto -fno-use-linker-plugin \
+              tests/sim/mbuf_caches.c ${caladan}/lib/lib{runtime,net,base}.a -Wl,-T,base/base.ld \
+              -Wl,--wrap=tcache_init_perthread -libverbs -lmlx5 -lnuma -lpthread -lm -o mbuf_caches
+            runHook postBuild
+          '';
+          doCheck = true;
+          checkPhase = ''
+            runHook preCheck
+            ./poll_rearm
+            ./window_32mib
+            fault() {
+              status=0
+              ./$1 > $1.log 2>&1 || status=$?
+              cat $1.log
+              ${if fixed then ''[ "$status" = 0 ]'' else ''
+              [ "$status" = 1 ] && grep -qF "$2" $1.log \
+                || { echo "The authors' code no longer shows the fault of $1. Check whether the repair is still needed." >&2; exit 1; }''}
+            }
+            fault ask_for_room "FAIL window 2000: Caladan did not ask for room in 60 s"
+            fault mbuf_caches "FAIL receive 4 small frames, preemption"
+            runHook postCheck
+          '';
+          installPhase = ''
+            install -Dm644 -t "$out/share" *.log
+          '';
+        };
       in
       stdenv.mkDerivation (finalAttrs: {
         pname = "caladan";
@@ -161,9 +207,7 @@ let
           "-DCALADAN_BUILD_TESTS=${if build_tests then "ON" else "OFF"}"
         ] ++ pkgs.lib.optional pmu "-DPCM_LIBRARY=${pcm}/lib/libpcm.a"
         ++ pkgs.lib.optional directpath "-DRDMA_CORE_PRIVATE_INCLUDE=${rdmaCorePrivate}/include";
-        # The useful CPU time of the dataplane loop and of the kthreads.
-        env.NIX_CFLAGS_COMPILE = "-DSTACKBENCH_USEFUL_CPU -I${../../deps/useful-cpu}"
-          + pkgs.lib.optionalString fixed " -DNETSTACKBENCH_FIXED";
+        env.NIX_CFLAGS_COMPILE = cflags;
         # Upstream uses custom stacks, GS state and assembly; match its unhardened build.
         hardeningDisable = [ "all" ];
         # Debug info of the debug-info types stays in the archives.
@@ -174,10 +218,12 @@ let
         # Kept out of doCheck so every Caladan configuration builds as before:
         # nix build .#stacks.caladan.default.tests.iokcores
         # nix build .#stacks.caladan.default.tests.directpath-build
+        # nix build .#stacks.caladan.default.tests.faults
         passthru.tests = {
           iokcores = iokcoresTest finalAttrs.finalPackage;
         } // pkgs.lib.optionalAttrs directpath {
           directpath-build = directpathBuildTest finalAttrs.finalPackage;
+          faults = faultsTest finalAttrs.finalPackage;
         };
         passthru.stackbenchBuild = libs.buildType.follows {
           inherit build_type profiling;
