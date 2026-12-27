@@ -995,6 +995,9 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 			case available >= s.MaxPayloadSize:
 				// OK to send, at least 1 MSS sized segment fits
 				// in the receiver's advertised window.
+			case netstackbenchFixed && seg.xmitCount > 0:
+				// Send again what fits, as Linux does. The receiver may wait for it
+				// before it says that it has room again.
 			default:
 				return false
 			}

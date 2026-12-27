@@ -61,8 +61,9 @@ let
             twice=TestABurstLostTwiceTakesFewTimeouts
             probe=TestWritesDoNotPutOffTheLossProbe
             window=TestRepairStaysWithinTheCongestionWindow
-            ../bridge.test -test.timeout=180s -test.skip="^($burst|$timer|$twice|$probe|$window)$"
-            for fault in "$timer" "$twice" "$probe" "$window"; do
+            small=TestALostSegmentIsSentAgainIntoASmallWindow
+            ../bridge.test -test.timeout=180s -test.skip="^($burst|$timer|$twice|$probe|$window|$small)$"
+            for fault in "$timer" "$twice" "$probe" "$window" "$small"; do
               status=0
               ../bridge.test -test.timeout=90s -test.run="^$fault$" > fault.log 2>&1 || status=$?
               cat fault.log
@@ -83,6 +84,7 @@ let
                   grep -Eq '[0-9]+ segments sent again for [0-9]+ lost$' fault.log
                   grep -Eq '[0-9]+ segments under way beyond the congestion window$' fault.log
                   ;;
+                "$small") grep -Eq "wasn't sent again within a minute into a window of [0-9]+ bytes$" fault.log ;;
               esac
             done
           ''}
