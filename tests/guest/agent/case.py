@@ -775,7 +775,11 @@ class CaseRunner:
             return True
         status = stack_native.server_status(self.ctx.native)
         self.unserved = stack_native.unserved(status, self.ctx.ports) if status is not None else []
-        return not self.unserved and self.plugin.ready(self.ctx)
+        if self.unserved or not self.plugin.ready(self.ctx):
+            return False
+        if status is None and (status := stack_native.server_status(self.ctx.native)) is not None:
+            self.unserved = stack_native.unserved(status, self.ctx.ports)
+        return not self.unserved
 
     def server_status(self):
         """Record the stopped server's status file, if its stack keeps one, its
