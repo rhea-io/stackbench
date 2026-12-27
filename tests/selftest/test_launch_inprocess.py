@@ -192,6 +192,39 @@ maximum_flow=1024
         with self.assertRaisesRegex(StackError, "ix needs 4096 free hugepages of 2048 kB; the host has 4095 "):
             self.spdk("ix", connections=32)
 
+    def test_the_fixed_version_gives_spdk_its_32_mib(self):
+        fixed, config = SPDK | dict(fixed=True), self.dir / "ix.cfg"
+        with mock.patch(f"{__name__}.SPDK", fixed), mock.patch.object(native, "ix_tcp", wraps=native.ix_tcp) as record:
+            # 64 rings of 32 MiB fit where the original has 1,024 of 64 KiB, enough for 32 I/O and as many admin queue pairs
+            for connections in (16, 32):
+                self.pages(4096, 2)
+                self.spdk("ix", connections=connections)
+                self.assertEqual(config.read_text(), self.CONFIG.replace("maximum_flow=1024", "maximum_flow=64")
+                                 + "tcp_buffer=33554432\n")
+                self.assertEqual(record.call_args, mock.call(32 << 20))
+            self.pages(5120, 2)
+            self.spdk("ix", connections=64)
+            self.assertIn("maximum_flow=128\n", config.read_text())
+            self.pages(5119, 2)
+            with self.assertRaisesRegex(StackError, "ix needs 5120 free hugepages of 2048 kB; the host has 5119 "):
+                self.spdk("ix", connections=64)
+        # every other application has the authors' sizes in both versions
+        self.pages(4096, 2)
+        with mock.patch.object(self, "cell", self.cell | dict(fixed=True)):
+            self.launch("ix")
+        self.assertEqual(config.read_text(), self.CONFIG)
+
+    def test_the_record_of_its_tcp(self):
+        # (receive window, its scale, lwIP's and the socket's send buffer) as stacks/ix has them (tests/tcp_buffer_key.c)
+        def sizes(*args):
+            tcp = native.ix_tcp(*args)
+            self.assertEqual(tcp["reported_socket_buffers"],
+                             dict(so_rcvbuf=tcp["receive_window"], so_sndbuf=tcp["socket_send_buffer"]))
+            return [tcp[name] for name in ("receive_window", "receive_window_scale", "lwip_send_buffer",
+                                           "socket_send_buffer")]
+        self.assertEqual(sizes(), [2990080, 7, 65536, 65536])
+        self.assertEqual(sizes(32 << 20), [32 << 20, 10, 32 << 20, 32 << 20])
+
     def test_refusals(self):
         # its listener resets beyond listen()'s backlog
         self.refused(r"5000 connections, more than 4096 \(IX: ", "ix", connections=5000)

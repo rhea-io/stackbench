@@ -516,6 +516,23 @@
     }
    ]
   },
+  "tcp_buffer (NETSTACKBENCH_FIXED)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Owner decision (2026-12-27): SPDK has 32 MiB each way on every stack with our repairs, set by the launcher; without the key, and so in every other application, both sizes are the authors'. The original doesn't know the key.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "^    if fixed and buffers:$"
+    },
+    {
+     "file": "stacks/ix/inc/lwip/lwipopts.h",
+     "regex": "^#define TCP_SND_BUF \\(CFG\\.tcp_buffer \\? CFG\\.tcp_buffer : 65536\\)$"
+    }
+   ]
+  },
   "maximum_flow (pool sizing)": {
    "modes": [
     "native"

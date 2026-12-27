@@ -15,7 +15,7 @@
   {
    "setting": "send_buffer -> TCP_SND_BUF",
    "category": "arguable",
-   "category_note": "lwIP send window (S) and socket ring (H): the authors' constant, no key of ix.cfg",
+   "category_note": "lwIP send window (S) and socket ring (H): the authors' constant, but for tcp_buffer in ix-fixed",
    "our": {
     "file": "stacks/ix/inc/lwip/lwipopts.h",
     "regex": "^#define TCP_SND_BUF (\\d+)$"
@@ -147,6 +147,23 @@
     "role": "server",
     "key": "maximum_flow"
    }
+  },
+  {
+   "setting": "tcp_buffer (NETSTACKBENCH_FIXED)",
+   "category": "S",
+   "category_note": "a key of ix-fixed alone, for SPDK alone: 32 MiB each way (native.ix_tables()); without it both sizes are the authors'",
+   "our": {
+    "file": "stacks/ix/dp/core/cfg.c",
+    "regex": "^\\t\\{ \"(tcp_buffer)\", +parse_tcp_buffer \\},$",
+    "map": {
+     "tcp_buffer": "a key of ix.cfg (NETSTACKBENCH_FIXED only)"
+    }
+   },
+   "stock": {
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/ix.conf.sample",
+    "absent": "tcp_buffer"
+   },
+   "observation": "no runtime observation"
   },
   {
    "setting": "batch (RX frames per pass)",
