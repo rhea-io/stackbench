@@ -21,8 +21,8 @@ only under GPL-3.0), a GPL program with F-Stack's BSD-4-Clause files, any progra
 StackBench has modified the embedded trees below, except where the last column says "none", from the date it gives until
 now. Each `upstream.json` records the original revision, `nix build .#tests.upstream.<component>` lists every file we
 changed or added against it, and the Git history holds the date of each change. Under Apache-2.0, GPL-2.0 and LGPL-2.1
-each changed file says so itself, except two that have no comment to say it in: `stacks/seastar/.gitignore` (one line
-dropped) and `benchmarks/haproxy/upstream/.gitattributes` (two lines dropped). Our changes to HAProxy, Knot DNS and
+each changed file says so itself, except one that has no comment to say it in:
+`benchmarks/haproxy/upstream/.gitattributes` (two lines dropped). Our changes to HAProxy, Knot DNS and
 Manticore Search were patches until 2026-12-21, when they went into the trees.
 
 ## Embedded codebases
