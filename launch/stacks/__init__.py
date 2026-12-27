@@ -23,7 +23,7 @@ LAUNCHED = ("rdma",)
 # native EAL owner: they serve with one. ntcp's owners share the one server
 # address, its flows divided among them by hash (stacks/ntcp), and Linux's
 # kernel sockets have no owner limit: both also serve with four. IX gives
-# each owner a CPU of its configuration's cpu list (up to CFG_MAX_CPU 256,
+# each owner a CPU of its configuration's cpu list (up to CFG_MAX_CPU 128,
 # stacks/ix/inc/ix/cfg.h) with a queue pair of its own (dp/core/dpdk.c
 # rte_eth_dev_configure, dp/core/init.c init_network_cpu) and the RSS flow
 # groups j % owners of 512 (init.c init_fgs): it also serves with four. Every
@@ -57,6 +57,7 @@ KNOWN_LIMITATIONS = {stack: () for stack in STACKS} | {
            "the length of that computation.",
            "IX's release build counts nothing of its TCP (CONFIG_STATS 0, NET_STATS_INC a no-op): a case records "
            "no TCP counters of it.",
+           "IX closes every connection with a reset and has no write half-close: shutdown() fails with EOPNOTSUPP.",
            "An IX owner index cannot be used again in the same process once its owner ended.",
            "socket-mux's IX mux_fini reports no failure: it returns 0 whatever IX's ending did."),
 }

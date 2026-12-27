@@ -75,45 +75,22 @@ VPP_TCP_SHOWN = {"closewait-time": "close_wait time", "finwait2-time": "fin_wait
 VPP_TCP_DEFAULTS = {"closewait-time": 2, "finwait2-time": 30}
 # The TCP state each of VPP's half-close timers ends.
 VPP_TCP_STATES = {"closewait-time": "CLOSE_WAIT", "finwait2-time": "FIN_WAIT_2"}
-# IX's timers (stacks/ix: lwIP's tcp_slowtmr, dp/net/tcp.c, every TCP_SLOW_INTERVAL, 500 ms, per flow group,
-# tcp.c:177-189). One ends a half-closed connection whatever data still flows on it: TCP_FIN_WAIT_TIMEOUT,
-# 20 s (inc/lwip/lwip/tcp_impl.h), removes a connection in FIN_WAIT_2 that its application closed
-# (TF_RXCLOSED, which tcp_close sets, tcp.c:378-381) once the ticks since pcb->tmr exceed
-# TCP_FIN_WAIT_TIMEOUT / TCP_SLOW_INTERVAL (tcp.c:1033-1043); pcb->tmr is not renewed after the close
-# (tcp_in.c:870-873), and data the peer still sends is answered with a reset (tcp_in.c:527-537). IX keeps
-# CLOSE_WAIT and a write-half-closed FIN_WAIT_2 (tcp.c:1034) without a timer: keepalives are never enabled
-# (only SOF_ACCEPTCONN is ever set, tcp.c:678; tcp.c:1047-1049) and the poll event does nothing
-# (dp/net/tcp_api.c:1057-1058). Nor does it bound the drain of what its application left queued at its
-# close: the socket layer closes the connection in lwIP only once its send ring is acknowledged
-# (sockets/sock.c:205-220, sockets/events.c:353-358), so FIN_WAIT_1 and LAST_ACK hold the FIN alone, and
-# LAST_ACK's 2 * TCP_MSL (tcp.c:1091-1096) ends a connection closed both ways whose FIN goes unacknowledged.
-# The retransmission and zero-window probe limits (tcp.c:1209-1212, 1264) end only a peer that stopped
-# answering: its segments reset them (tcp_in.c:874, 922, 1313). TCP_FIN_WAIT_TIMEOUT is a compile-time
-# constant: under HALF_CLOSED_RECLAIMED the variant's IX must be built with it at HALF_CLOSED_SECONDS
-# (stacks/ix default.nix tcp_fin_wait_timeout_ms, as benchmarks/haproxy builds its ix variant), which
-# configure() finds in that library's record of it (IX_BUILD_RECORD, ix_build()) or refuses the case. At
-# 1000 ms lwIP removes the connection at the third slow tick after pcb->tmr's, 1 to 1.5 s after the last
-# segment it received before the close; every other IX build keeps 20 s.
-IX_BUILD_RECORD = "share/ix/build.json"
-# The TCP state each of IX's build settings ends.
-IX_BUILD_STATES = {"TCP_FIN_WAIT_TIMEOUT": "FIN_WAIT_2"}
 # The native settings with which a stack meets a workload requirement
 # (stacks.REQUIREMENTS) it does not meet as it is: {stack: {requirement:
 # {section: {name: value}}}}; VPP's "tcp" section goes into startup.conf as
 # `tcp { <name> <seconds> }`; ntcp's "shim" section goes into its NTCP_MUX_CONFIG
-# (stacks/ntcp/src/config.rs); IX's "build" section names settings the variant's
-# IX library must have been built with, which configure() checks against that
-# library's record of them (ix_build()) instead of applying them.
+# (stacks/ntcp/src/config.rs).
 REQUIRED_SETTINGS = {
     "vpp": {HALF_CLOSED_RECLAIMED: {"tcp": {"closewait-time": HALF_CLOSED_SECONDS,
                                             "finwait2-time": HALF_CLOSED_SECONDS}}},
-    "ix": {HALF_CLOSED_RECLAIMED: {"build": {"TCP_FIN_WAIT_TIMEOUT": HALF_CLOSED_SECONDS * 1000}}},
     # The shim's EAL gets an lcore per owner (config.rs Lcores), the default only its main one.
     "ntcp": {OWNERS_ON_EAL_LCORES: {"shim": {"lcores": "owners"}}},
 }
-# The stacks that meet a requirement as they are, without settings of launch/stacks.
+# The stacks that meet a requirement as they are, without settings of launch/stacks. IX runs no timer on a half-closed
+# connection: its close is a reset (stacks/ix/dp/net/tcp_api.c bsys_tcp_close), so that FIN_WAIT_2 and its 20 s are never
+# reached, and CLOSE_WAIT has none (dp/net/tcp.c tcp_slowtmr).
 MEETS_AS_IS = {
-    HALF_CLOSED_RECLAIMED: ("linux", "gvisor", "mtcp", "tas", "caladan", "seastar", "iip", "fstack", "demikernel",
+    HALF_CLOSED_RECLAIMED: ("linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "iip", "fstack", "demikernel",
                             "ntcp"),
     OWNERS_ON_EAL_LCORES: ("linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "iip", "fstack",
                            "demikernel"),
@@ -305,22 +282,9 @@ NTCP_DEVARGS = "dv_flow_en=1"
 NTCP_SNAPSHOT_SECONDS = 5
 # Each ntcp owner's connection limit (the address admits owners times this).
 NTCP_MAX_CONNECTIONS = 1024
-# IX's flow table (its configuration's maximum_flow), and a connection's receive and send buffers (recv_buffer,
-# send_buffer).
+# IX's send rings (its configuration's maximum_flow, stacks/ix/sockets/kern.c ix_enable()), one per connection. Their size
+# and the receive window are the authors' constants, which no setting changes (ix_tcp()).
 IX_MAXIMUM_FLOW = 1024
-IX_BUFFER = 524288
-# The send rings, one for each of maximum_flow, that a connection with buffers of a named size (Server.buffers) needs:
-# a closing one keeps its ring until its data is acknowledged (stacks/ix/sockets/sock.c), so that as many may close as
-# are opened in their place. A listener has none.
-IX_PER_CONNECTION = 2
-# IX's own packet pool (inc/ix/cfg.h CFG_DEFAULT_PACKET_BUFFERS), and what an owner takes of one beside the windows: its
-# rings, the burst it sends (dp/core/init.c) and its lcore's cache of 512, filled to half as many again. ix_pools() gives
-# whole steps. A connection's send queue is at most IX_SEND_PBUFS pbufs (inc/lwip/lwipopts.h TCP_SND_QUEUELEN), two or
-# more a segment.
-IX_PACKET_BUFFERS = 92 * 1024
-IX_OWNER_PACKET_BUFFERS = 1024 + 1024 + 64 + 768
-IX_POOL_STEP = 8192
-IX_SEND_PBUFS = 16384
 # mTCP's streams per core (its configuration's max_concurrency) and their send and receive buffers (max_num_buffers),
 # both its authors' default (mtcp/src/config.c).
 MTCP_MAX_CONCURRENCY = 10000
@@ -389,8 +353,7 @@ SCALING_RATIO_DEVIATION = "receive_window_scaling_ratio"
 KERNEL_TRIPLES = dict(send="tcp_wmem", receive="tcp_rmem")
 
 
-# IX's TCP as stacks/ix builds it (NO_DUNE, release: no counters to read it from at run time), for its
-# configuration's values (ix_tcp()): what every ix case records beside its parsed ix.cfg (Native.ix,
+# IX's TCP as stacks/ix builds it (NO_DUNE, release: no counters to read it from at run time; ix_tcp()): what every ix case records beside its parsed ix.cfg (Native.ix,
 # case.json's native.ix), read from these files of stacks/ix, whose contents IX_SOURCE pins
 # (ix_source()). A plan with an ix case is refused once they differ (check_ix_source()): the record is
 # read again, never assumed of another IX.
@@ -399,7 +362,7 @@ IX_SOURCE_FILES = ("dp/core/cfg.c", "dp/core/dpdk.c", "dp/core/init.c", "dp/lwip
                    "inc/ix/ethqueue.h", "inc/lwip/lwip/opt.h", "inc/lwip/lwip/tcp.h", "inc/lwip/lwip/tcp_impl.h",
                    "inc/lwip/lwipopts.h",
                    "sockets/events.c", "sockets/internal.h", "sockets/kern.c", "sockets/sock.c")
-IX_SOURCE = "75843da3072b73d03859270174470bf20dfab451f27eff07ce5d5084ad26cd82"
+IX_SOURCE = "6d31909759d0e450984541093a307d44cc16993de45758884039b13e0f914115"
 # ix.cfg's values as configure() writes them: strings quoted, lists of integers bracketed, integers.
 IX_CFG_LINE = re.compile(r'^([a-z_]+)=("[^"]*"|\[[0-9, ]*\]|-?[0-9]+)$')
 
@@ -434,82 +397,67 @@ def parse_ix_cfg(text):
     return values
 
 
-def ix_tcp(config):
-    """IX's effective TCP for its parsed configuration <config> (parse_ix_cfg()), as read from the
-    sources IX_SOURCE pins (stacks/ix, file:line at IX_SOURCE)."""
-    mss = config["mtu"] - 40
+def ix_tcp():
+    """IX's effective TCP, as read from the sources IX_SOURCE pins (stacks/ix, file:line at IX_SOURCE): the authors'
+    constants, whatever the configuration."""
+    mss = 1460
     return dict(
         source=IX_SOURCE,
-        # inc/lwip/lwipopts.h:64 TCP_MSS = mtu - 40 (1448 bytes of payload once timestamps are on)
+        # inc/lwip/lwipopts.h:62 TCP_MSS, at any MTU
         mss=mss,
-        # lwipopts.h:65 TCP_WND = recv_buffer / TCP_MSS * TCP_MSS, fixed (no autotuning), at most 65535 << 10
-        # (dp/net/tcp.c:160-162 panics beyond); :61-62 window scaling, shift 10, offered on a SYN-ACK only if
-        # the peer's SYN offered it (dp/net/tcp_out.c:793-799)
-        receive_window=config["recv_buffer"] // mss * mss,
-        receive_window_scale=10,
-        # lwipopts.h:63 TCP_SND_BUF = send_buffer: lwIP's own send window per connection
-        lwip_send_buffer=config["send_buffer"],
-        # sockets/internal.h:77 SND_BUF_SIZE: the socket's send ring, send_buffer bytes, one per connection of
-        # maximum_flow (sockets/kern.c:344); a connect or accept beyond them fails with ENOBUFS
-        # (sockets/sock.c:336-340,454-460)
-        socket_send_buffer=config["send_buffer"],
-        # dp/net/tcp_in.c:905,972: cwnd 1 at creation (dp/net/tcp.c:1601) becomes 2 MSS at the handshake
+        # lwipopts.h:63 TCP_WND, 2.85 MiB, fixed (no autotuning); :59-60 window scaling, shift 7
+        receive_window=2048 * mss,
+        receive_window_scale=7,
+        # lwipopts.h:61 TCP_SND_BUF: lwIP's own send window per connection
+        lwip_send_buffer=65536,
+        # sockets/internal.h SND_BUF_SIZE: the socket's send ring, one per connection of maximum_flow (sockets/kern.c
+        # ix_enable()); a connect or accept beyond them fails with ENOBUFS (sockets/sock.c)
+        socket_send_buffer=65536,
+        # dp/net/tcp_in.c:782,846: cwnd 1 at creation (dp/net/tcp.c:1493) becomes 2 MSS at the handshake
         initial_window=2 * mss,
-        # tcp_in.c:1271-1303: fast retransmit at 3 duplicate ACKs, inflation beyond, recovery left at the first
-        # new ACK with cwnd = ssthresh (Reno: no NewReno partial-ACK retransmit, no limited transmit)
+        # tcp_in.c:1075-1081: fast retransmit at 3 duplicate ACKs, inflation beyond, recovery left at the first new ACK
+        # (Reno: no NewReno partial-ACK retransmit, no limited transmit)
         congestion_control="reno",
-        # inc/lwip/lwip/tcp_impl.h:641-642: a delayed ACK after TCP_ACK_DELAY, 1 ms (inc/lwip/lwipopts.h:78),
-        # at once on the 2nd in-order segment of any length (tcp_impl.h:626,631-632 MAX_PACKETS_DELAYED_ACK)
+        # inc/lwip/lwip/tcp_impl.h:588: a delayed ACK after TCP_ACK_DELAY, 1 ms (lwipopts.h:67), at once on the 2nd
+        # in-order segment of any length (tcp_impl.h:574,579 MAX_PACKETS_DELAYED_ACK)
         delayed_ack_us=1000,
         delayed_ack_segments=2,
-        # The RTO counts tcp_slowtmr ticks of RTO_UNITS, 500 ms (lwipopts.h:79; tcp_out.c:1224): the RTT
-        # is sampled in ticks (tcp_out.c:1247, tcp_in.c:1458), rto = srtt + 4 rttvar (tcp_in.c:1316,1471,
-        # tcp.c:1203), from 6 ticks, 3 s, at creation (tcp.c:1598-1600), shifted per retransmit by
-        # tcp_backoff, at most 7 (tcp.c:134-135,1227). No explicit floor: the variance term decays by
-        # sv >> 2 (tcp_in.c:1469-1470), which is 0 from 3 ticks down, so the RTO stays at least 1.5 s
+        # The RTO counts tcp_slowtmr ticks of 500 ms (tcp_impl.h:146 TCP_SLOW_INTERVAL, lwipopts.h:68 RTO_UNITS): rto =
+        # srtt + 4 rttvar (tcp_in.c:1109,1254, tcp.c:1118) from 6 ticks, 3 s, at creation (tcp.c:1490), shifted per
+        # retransmit by tcp_backoff, at most 7 (tcp.c:129,1139). No explicit floor: the variance term decays by a
+        # quarter, which is 0 from 3 ticks down, so the RTO stays at least 1.5 s
         rto_tick_us=500000,
         initial_rto_us=3000000,
         min_rto_us=1500000,
-        # tcp_in.c:1932-2000 tcp_parseopt reads EOL, NOP, MSS, window scale and timestamps only: no SACK
+        # tcp_in.c tcp_parseopt reads EOL, NOP, MSS and window scale only: no SACK
         sack=False,
-        # dp/core/dpdk.c:111-115: TX offloads are the IPv4, UDP and TCP checksums: no TSO
+        # dp/core/dpdk.c port_conf: TX offloads are the IPv4, UDP and TCP checksums: no TSO
         tso=False,
-        # lwipopts.h:26 LWIP_TCP_TIMESTAMPS; tcp_in.c:1979-1994 on once the peer's SYN carries one; its own
-        # SYNs carry one only with the configuration's timestamp (tcp.c:928-929; dp/core/cfg.c:473-480
-        # default 0)
-        timestamps="always" if config.get("timestamp") else "if the peer's SYN carries them",
-        # dp/net/tcp_api.c:980,1155: Nagle off on every PCB; sockets/sock.c:570-571 TCP_NODELAY reads 1,
-        # sock.c:590-591 setting it does nothing
+        # inc/lwip/lwip/opt.h:1133 LWIP_TCP_TIMESTAMPS 0
+        timestamps=False,
+        # dp/net/tcp_api.c:538,665: Nagle off on every PCB; sockets/sock.c:545 TCP_NODELAY reads 1, sock.c:565 setting it
+        # does nothing
         nagle=False,
         tcp_nodelay_settable=False,
-        # sockets/sock.c:572-573: SO_RCVBUF and SO_SNDBUF read the configured sizes; setting them does
-        # nothing (sock.c:603-606)
-        reported_socket_buffers=dict(so_rcvbuf=config["recv_buffer"], so_sndbuf=config["send_buffer"]),
-        # inc/lwip/lwipopts.h:76-77 CHECKSUM_CHECK_IP/TCP 0: tcp_in.c:214-225's check is compiled out and
-        # dp/net/ip.c:94-146 ip_input checks none; the RX checksum offload is requested (dp/core/dpdk.c:101)
-        # but of an RX mbuf's ol_flags only RTE_MBUF_F_RX_RSS_HASH is read (inc/ix/ethqueue.h:82): a
-        # segment with a bad IP or TCP checksum is taken in
-        rx_checksums_verified=False,
-        # tcp_in.c:1991,1996: ts_recent is only written (and echoed, tcp_out.c:889), never compared with a
-        # segment's TSval: no PAWS (RFC 7323 section 5)
+        # sockets/sock.c:547-548: SO_RCVBUF and SO_SNDBUF read the constants; setting them does nothing (sock.c:578-580)
+        reported_socket_buffers=dict(so_rcvbuf=2048 * mss, so_sndbuf=65536),
+        # inc/ix/ethqueue.h:76-77: a frame whose IP or TCP checksum the NIC found bad is dropped
+        rx_checksums_verified=True,
+        # without timestamps there is no PAWS (RFC 7323 section 5)
         paws=False,
-        # TX: the application's bytes into the socket's send ring (sockets/sock.c:748-749, 818-819), which
-        # tcp_write references without copying (sockets/kern.c:195,201; dp/net/tcp_api.c:525 apiflags 0:
-        # PBUF_ROM, tcp_out.c:539,600; inc/lwip/lwip/opt.h:1295 LWIP_NETIF_TX_SINGLE_PBUF 0 forces no copy),
-        # then into a fresh mbuf per segment (tcp_api.c:1302-1304).
-        # RX: the TCP payload stays in its mbuf (dp/lwip/misc.c:99-111 PBUF_ROM; tcp_api.c:378,
-        # sockets/events.c:302) until the application's recv copies it out (sockets/sock.c:116)
+        # TX: the application's bytes into the socket's send ring (sockets/sock.c send_simple()), which tcp_write
+        # references without copying (dp/net/tcp_api.c bsys_tcp_sendv, apiflags 0), then into a fresh mbuf per segment
+        # (tcp_api.c tcp_output_packet).
+        # RX: the TCP payload stays in its mbuf (dp/lwip/misc.c tcp_input_tmp, PBUF_ROM) until the application's recv
+        # copies it out (sockets/sock.c copy_to_buf())
         tx_copies=2,
         rx_copies=1,
-        # The listen backlog is listen()'s own: beyond it sockets/events.c:253-257 resets a connection
-        # (events.c:239 ix_tcp_close(handle, 1), dp/net/tcp_api.c:648 tcp_close_with_reset). lwIP's own
-        # TCP_DEFAULT_LISTEN_BACKLOG 255 (inc/lwip/lwip/opt.h:1105, tcp_api.c:751) is never enforced:
-        # TCP_LISTEN_BACKLOG is 0 (opt.h:1096), compiling out tcp_in.c:689-694's check, and
-        # dp/net/tcp.c:665 discards it
+        # The listen backlog is listen()'s own: beyond it sockets/events.c:227 resets a connection. lwIP's own is never
+        # enforced: TCP_LISTEN_BACKLOG is 0 (inc/lwip/lwip/opt.h:1096)
         listen_backlog="listen()'s, then reset",
         native_listen_backlog=None,
-        # dp/core/init.c:446-451: min(the port's RETA size, ETH_MAX_NUM_FG 512, inc/ix/ethfg.h:41) RSS flow
-        # groups (512 where it reports 1); the mlx5 VF reports 512. init.c:472: group j on owner j % owners
+        # dp/core/init.c:353-355: min(the port's RETA size, ETH_MAX_NUM_FG 512, inc/ix/ethfg.h:39) RSS flow groups (512
+        # where it reports 1); the mlx5 VF reports 512. init.c:377: group j on owner j % owners
         rss_flow_groups=512,
         rss_group_owner="j % owners",
     )
@@ -765,8 +713,7 @@ class Native:
     residence: bool = None
     # ntcp's EAL lcores (NTCP_LCORES, NTCP_OWNER_LCORES); None on every other stack.
     lcores: str = None
-    # IX's parsed ix.cfg and effective TCP (dict(config=parse_ix_cfg(), tcp=ix_tcp())) and, where launch/stacks
-    # requires settings of its build, its library's record of them (build=ix_build()); None on every other stack.
+    # IX's parsed ix.cfg and effective TCP (dict(config=parse_ix_cfg(), tcp=ix_tcp())); None on every other stack.
     ix: dict = None
     # How it meets the declared requirements it meets as it is by its configuration (met()).
     met: dict = field(default_factory=dict)
@@ -799,27 +746,7 @@ def half_close_timers(stack, requirements):
     settings = required_settings(stack, requirements)
     if stack == "vpp":
         return {VPP_TCP_STATES[name]: seconds for name, seconds in settings.get("tcp", {}).items()}
-    if stack == "ix":
-        build = settings.get("build", {})
-        require(all(ms % 1000 == 0 for ms in build.values()), f"IX's build timers {build} are not whole seconds")
-        return {IX_BUILD_STATES[name]: ms // 1000 for name, ms in build.items()}
     return {}
-
-
-def ix_build(backend_libs, wanted):
-    """The record of what the IX library <backend_libs> (the variant's backendLibs) was compiled with
-    (IX_BUILD_RECORD, stacks/ix default.nix), which must hold the build settings <wanted> ({name: value}, an
-    IX "build" section of REQUIRED_SETTINGS); a library without that record, or with other values, is
-    refused."""
-    require(backend_libs, f"IX's build settings {wanted} need the variant's backendLibs in the guest")
-    record = Path(backend_libs) / IX_BUILD_RECORD
-    require(record.is_file(), f"IX's library {backend_libs} has no {IX_BUILD_RECORD}: it was built with IX's own "
-            f"settings, not {wanted}")
-    found = json.loads(record.read_text())
-    require(isinstance(found, dict), f"{record}: {found!r} is not an object")
-    got = {name: found.get(name) for name in wanted}
-    require(got == wanted, f"IX's library {backend_libs} was built with {got}, not {wanted} ({record})")
-    return found
 
 
 def mtcp_tables(connections, buffers):
@@ -863,34 +790,6 @@ def catnip_sizes(connections, buffers, mtu):
     scale = window_scale(buffers)
     return dict(receive_window_size=-(-buffers >> scale), window_scale=scale, send_buffer_size=buffers,
                 body_pool_size=CATNIP_POOL + connections * CATNIP_PER_SEGMENT * -(-buffers // (mtu - 40)))
-
-
-def ix_tables(connections, buffers, mtu):
-    """IX's maximum_flow, recv_buffer and send_buffer for a server that must hold <connections> of <buffers> bytes in
-    each direction (Server.buffers) at an MTU of <mtu>. It takes the send rings, send_buffer for each of maximum_flow,
-    at the start (sockets/kern.c ix_enable())."""
-    if buffers is None:
-        return max(IX_MAXIMUM_FLOW, connections), IX_BUFFER, IX_BUFFER
-    # the window is the whole segments of recv_buffer alone (ix_tcp())
-    mss = mtu - 40
-    return IX_PER_CONNECTION * BUFFERED_PER_CONNECTION * connections, -(-buffers // mss) * mss, buffers
-
-
-def ix_pools(connections, buffers, mtu, owners):
-    """The sizes of IX's packet pool and of the pools behind it, by their names in ix.cfg, for ix_tables()'s server of
-    <owners> owners; none where IX's own packet pool holds every connection's window. A received segment holds a packet
-    buffer and a pbuf until the application reads it, a tcp_seg while it is out of order and a sock_buf from then on;
-    a sent one a tcp_seg and its pbufs until it is acknowledged."""
-    if buffers is None:
-        return {}
-    window = ix_tables(connections, buffers, mtu)[1]
-    # segments of mtu - 52 bytes, as timestamps leave them
-    packets = connections * -(-window // (mtu - 52)) + owners * IX_OWNER_PACKET_BUFFERS
-    if packets <= IX_PACKET_BUFFERS:
-        return {}
-    packets = -(-packets // IX_POOL_STEP) * IX_POOL_STEP
-    return dict(packet_buffers=packets, pbufs=packets + connections * IX_SEND_PBUFS,
-                tcp_segs=packets + connections * IX_SEND_PBUFS // 2, sock_bufs=packets)
 
 
 def configure(stack, owners, out, paths, server_interface, port, requirements=(), diagnostic=None,
@@ -950,29 +849,20 @@ def render(stack, server, out, paths, port, requirements=(), diagnostic=None):
         # add_dev(), dpdk.c dpdk_init()).
         devargs = NICS[server.driver]["devargs"] if server.driver is not None else ""
         device = f"{server.pci},{devargs}" if devargs else server.pci
-        maximum_flow, recv_buffer, send_buffer = ix_tables(server.connections, server.buffers, server.mtu)
-        pools = "".join(f"{name}={size}\n" for name, size in
-                        ix_pools(server.connections, server.buffers, server.mtu, workers).items())
-        # IX reads no port from its configuration; the line names the plugin's.
         config = write("ix.cfg", f'''host_addr="{server.address}/{server.prefix}"
 gateway_addr="{server.peer}"
-port={port}
 devices="{device}"
 cpu=[{cpus}]
 batch=64
 loader_path="/lib64/ld-linux-x86-64.so.2"
-send_buffer={send_buffer}
-recv_buffer={recv_buffer}
 mtu={server.mtu}
 rx_descriptor=1024
 tx_descriptor=1024
-maximum_flow={maximum_flow}
-{pools}''')
+maximum_flow={max(IX_MAXIMUM_FLOW, server.connections)}
+''')
         values = parse_ix_cfg(Path(config).read_text())
         ix_owner_cpus(values["cpu"], target)
-        native.ix = dict(config=values, tcp=ix_tcp(values))
-        if settings.get("build"):
-            native.ix["build"] = ix_build(runtime, settings["build"])
+        native.ix = dict(config=values, tcp=ix_tcp())
         native.args = ["--config", config]
     elif stack == "mtcp":
         max_concurrency, max_num_buffers, buffer = mtcp_tables(server.connections, server.buffers)
