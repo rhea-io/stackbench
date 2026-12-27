@@ -1,4 +1,4 @@
-"""memcached's host side: its stock binary and variants and the plan from tests/stacks, its budgets
+"""memcached's host side: its stock binary and variants and the plan from launch/stacks, its budgets
 and guest configuration, the guest root's modules (every helper guest.py imports is installed next
 to it) and the build-identity checks over fake builds."""
 import ast

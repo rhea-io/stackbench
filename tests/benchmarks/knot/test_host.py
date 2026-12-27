@@ -76,7 +76,7 @@ class PlanTest(unittest.TestCase):
         refusals = sorted(c.name for c in cases if c.kind == "refuse")
         self.assertEqual(refusals, ["demikernel-2", "fstack-2"])
         self.assertTrue(all(c.native_owners == 1 for c in cases if c.kind == "refuse"))
-        # four owners: Linux's (stock's too), IX's and ntcp's (tests/stacks), each serving with its owners
+        # four owners: Linux's (stock's too), IX's and ntcp's (launch/stacks), each serving with its owners
         four = [c for c in planning.make_cases(self.knot, self.knot.variants, [4], everything=True)]
         self.assertEqual([(c.name, c.kind, c.native_owners) for c in four], [("stock-4", "serve", 4),
                                                                               ("linux-4", "serve", 4),
@@ -122,7 +122,7 @@ class PlanTest(unittest.TestCase):
         self.assertEqual({name: self.knot.guest_config(cases[name], {})["churn_seconds"]
                           for name in ("seastar-2", "ntcp-1", "ntcp-2", "ntcp-4")},
                          {"seastar-2": 600, "ntcp-1": 600, "ntcp-2": 600, "ntcp-4": 700})
-        # no workload requirement: every stack keeps its own defaults (tests/stacks)
+        # no workload requirement: every stack keeps its own defaults (launch/stacks)
         self.assertEqual(self.knot.requirements, ())
         self.assertNotIn("server.json", RESERVED_CASE)
         self.assertNotIn("client.json", RESERVED_CASE)

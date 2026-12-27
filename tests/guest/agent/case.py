@@ -18,7 +18,7 @@ this phase. It
      native configuration has it);
   3. sets up the stack's platform, writes its native configuration, runs the
      plugin's before_daemon and starts the stack's daemon, ready, before the
-     server (tests/stacks/);
+     server (launch/stacks/);
   4. drives the plugin (tests/harness/plugin.py): serving cases sample the
      client VF's counters around the client phase, with its `ethtool -S` and
      the client namespace's TCP counters (nstat) as evidence of drops, never
@@ -647,7 +647,7 @@ class CaseRunner:
         return native
 
     def run_daemon(self, daemon, name):
-        """A daemon of tests/stacks on its CPUs, polled until ready; returns (proc, log)."""
+        """A daemon of launch/stacks on its CPUs, polled until ready; returns (proc, log)."""
         env = interface.base_environment()
         if self.latency_trace is not None:
             env.update(self.latency_trace.env_vars())

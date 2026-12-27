@@ -213,7 +213,7 @@ def refusal_problems(record, stack, owners):
 
 def required_frames(stack, stock):
     """The frames a variant's flamegraph must show: TF Serving's, socket-mux's (every
-    socket-mux variant), gRPC's POSIX engine (stock) and the stack's own (tests/stacks)."""
+    socket-mux variant), gRPC's POSIX engine (stock) and the stack's own (launch/stacks)."""
     frames = [TENSORFLOW, GRPC]
     if not stock:
         frames.append(SOCKET_MUX)

@@ -1,7 +1,7 @@
 """The matrix plan: cases, their roots (derivations), budgets and timeouts.
 
 Cases are the plugin's variants (all, or --backend's) times the requested
-owner counts; tests/stacks/ decides each case's kind (serve or refuse, or no
+owner counts; launch/stacks/ decides each case's kind (serve or refuse, or no
 case for that count). A
 case's roots are exactly the derivations its guest gets: the guest system and
 agent of the kernel, the plugin's guest roots, the variant and the passthru
@@ -65,7 +65,7 @@ TRACE_TOOLS = "traceTools"
 LAUNCH_TOOLS = "launchTools"
 # What a launcher's case tells it, by benchmark: the connections to serve, as an outside runner's cells have, and
 # its application's settings beside the threads. These are the benchmarks whose cells may have a launcher
-# (tests/launch). SPDK's gate reads back what it wrote, so its device must hold data.
+# (launch). SPDK's gate reads back what it wrote, so its device must hold data.
 LAUNCHERS = dict(masstree=dict(connections=256, app={}), memcached=dict(connections=256, app={}),
                  h2o=dict(connections=256, app={}), spdk=dict(connections=16, app=dict(bdev="malloc")))
 GUEST_MEMORY_GIB = 32
@@ -84,7 +84,7 @@ REVISION = re.compile(r"[0-9a-f]{40}")
 LEASE_SECONDS = 90          # admission, VF creation and binding
 RELEASE_SECONDS = 90        # VF deletion and host verification
 GUEST_SETUP_SECONDS = 180   # VF identity, network, stack platform
-DAEMON_SECONDS = 60         # the stack's daemon until ready (tests/stacks/native.py)
+DAEMON_SECONDS = 60         # the stack's daemon until ready (launch/stacks/native.py)
 GUEST_CLEANUP_SECONDS = 60  # the guest's cleanup
 AGENT_MARGIN_SECONDS = 30
 FETCH_SECONDS = 120
@@ -232,7 +232,7 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
     (measure.profile_points(): [{workload, point}]) every measured case runs them (Case.profile_point: them
     as "WORKLOAD:POINT[,...]"), a plugin that does not budget them (HostPlugin.profile_points), a measured
     case whose stack does not pin its owners (stacks.PINNED_OWNERS) and `flamegraphs` beside them are
-    refused. With `launcher` every case's server is started by its launcher (tests/launch): a functional check
+    refused. With `launcher` every case's server is started by its launcher (launch): a functional check
     alone, refused beside `measure`, `flamegraphs` and a diagnostic, and for a variant or an owner count no
     launcher starts (stock's, a refusal case's)."""
     rates, at = dict(open_loop_rps or {}), dict(repeats_at or {})
@@ -312,7 +312,7 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
                 "--launcher checks that a cell starts, serves and stops: not with --measure, --flamegraphs or "
                 "--diagnostic")
         require(plugin.name in LAUNCHERS, f"--launcher: {plugin.name}'s cells have no launcher "
-                f"(tests/launch: {', '.join(LAUNCHERS)})")
+                f"(launch: {', '.join(LAUNCHERS)})")
         others = [case.name for case in cases if case.kind != "serve" or case.variant.name != case.stack]
         require(not others, f"--launcher: no launcher starts {', '.join(others)}")
         cases = [replace(case, launcher=True) for case in cases]

@@ -24,7 +24,7 @@ The measurement's load (guest.py measure(), Xylem's HTTP/1.1 keep-alive GETs
 through HAProxy's load frontend) is answered by h2o, not by this upstream:
 load-check fetches each load document once through HAProxy before the sweep
 and checks its status, framing and bytes against h2o's document manifest
-(tests/benchmarks/h2o/h2o_documents.py).
+(launch/h2o_documents.py).
 
 Standard library only: run by the plugin's interpreter in the guest.
 """
@@ -55,7 +55,7 @@ PORTS = dict(frontend={"tcp": 8001, "tcp-refused": 8002, "http": 8080, "http-ref
              upstream={"tcp": 9001, "tcp-refused": 9002, "http": 9080, "http-refused": 9003})
 
 # The half-close cases must see a stack end a half-closed connection that is
-# still in use, on any build of it: HAProxy declares tests/stacks' workload
+# still in use, on any build of it: HAProxy declares launch/stacks' workload
 # requirement that half-closed connections are reclaimed promptly
 # (stacks.HALF_CLOSED_RECLAIMED; host.py requirements), under which a stack's
 # own half-close timers fire within stacks.HALF_CLOSED_SECONDS (on VPP: CLOSE_WAIT
@@ -85,7 +85,7 @@ SLOW_CASES = ("tcp-client-half-close-slow-response", "http-client-half-close-slo
 # closes a half-closed client once its response is written, about
 # READER_EXTRA / reader_rate() after the half-close, while everything the
 # client has not read yet is still queued in HAProxy's stack: on VPP a full
-# VCL transmit FIFO, READER_QUEUED (1 MiB, vcl_cfg.c; tests/stacks' vcl.conf
+# VCL transmit FIFO, READER_QUEUED (1 MiB, vcl_cfg.c; launch/stacks' vcl.conf
 # keeps it), on a stack with a larger buffer the whole response. Draining it
 # takes READER_DRAINS times the half-closed bound (reader_drain()): a
 # stack that bounds the drain after the application's close and then

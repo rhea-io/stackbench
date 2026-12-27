@@ -55,7 +55,7 @@ LOAD_THREADS = 4
 # The measurement's upstream: h2o (the guest root's upstream.json, h2o-linux of
 # the run's build type) in the client namespace on the peer address, with
 # UPSTREAM_THREADS event-loop threads on the peer CPUs after Xylem's load
-# threads (tests/stacks roles: peer CPUs 9-15, load threads 9-12, h2o 13-15).
+# threads (launch/stacks roles: peer CPUs 9-15, load threads 9-12, h2o 13-15).
 UPSTREAM_PORT = 9090
 UPSTREAM_THREADS = 3
 UPSTREAM_VERSION_SECONDS = 5  # h2o --version
@@ -139,7 +139,7 @@ CAPTURE_SECONDS = STEP_SECONDS + GDB_SECONDS + 2 * DEBUGGER_SIGNAL_WAIT + REAP_S
 STALL_SECONDS = 4           # the TAS slow path's once-a-second 'stats:' line missing this long: stalled
 # Caladan's worker-TLS probe (bin/worker-tls-probe of
 # frameworks.stack-executor.caladan.tests.worker-tls) on Caladan's runtime of
-# two kthreads (tests/stacks probe_runtime) with an iokerneld of its own,
+# two kthreads (launch/stacks probe_runtime) with an iokerneld of its own,
 # stopped before the case's daemon starts: a worker migrates only between two
 # kthreads on two cores.
 TLS_KTHREADS = 2            # the probe's kthreads and cores
@@ -149,9 +149,9 @@ TLS_WAKERS = 4              # its plain workers, which wake a borrower only from
 TLS_DEADLINE = 20           # its own deadline for the migrations
 TLS_START_SECONDS = 5       # its runtime's start and registration with the iokernel
 TLS_RELEASE_SECONDS = 5     # its wait for one donor's exit after the join
-TLS_DAEMON_SECONDS = stack_native.DAEMON_READY_SECONDS  # its iokerneld until ready (tests/stacks)
+TLS_DAEMON_SECONDS = stack_native.DAEMON_READY_SECONDS  # its iokerneld until ready (launch/stacks)
 # Stacks whose server keeps a status file of its owners' counters
-# (tests/stacks native: ntcp's shim). HAProxy's restart starts a second
+# (launch/stacks native: ntcp's shim). HAProxy's restart starts a second
 # server on it: the first launch's status is judged before the restart, and
 # the restarted owners are asked for the case's counter snapshot again.
 STATUS_STACKS = ("ntcp",)

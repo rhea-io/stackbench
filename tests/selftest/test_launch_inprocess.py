@@ -1,4 +1,4 @@
-"""bin/stackbench-launch (tests/launch) on the stacks that live in the application, with no daemon: what each cell
+"""bin/stackbench-launch (launch) on the stacks that live in the application, with no daemon: what each cell
 prints and writes."""
 from concurrent.futures import ThreadPoolExecutor
 import json

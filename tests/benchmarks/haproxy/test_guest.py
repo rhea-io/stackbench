@@ -49,7 +49,7 @@ import haproxy_peer as peer  # noqa: E402
 HOST = plugins.load("haproxy")
 H = SimpleNamespace(**type(HOST).budget.__globals__)
 CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2])}
-# The half-close timers {TCP state: seconds} tests/stacks runs for HAProxy's workload
+# The half-close timers {TCP state: seconds} launch/stacks runs for HAProxy's workload
 # requirements on each stack that has any (the simulations below run each), their bound
 # and the slow readers' drain and rate under it.
 TIMERS = {stack: timers for stack in stacks.STACKS
@@ -282,14 +282,14 @@ class ContextTest(Quiet):
 
 class HooksTest(ContextTest):
     def test_the_server_command_of_every_stack(self):
-        """HAProxy's argv and environment on each stack's native configuration (tests/stacks):
+        """HAProxy's argv and environment on each stack's native configuration (launch/stacks):
         nbthread is the requested owner count, the stack's arguments follow '--'."""
         for variant in HOST.variants:
             if variant.name == H.STOCK:
                 continue
             for owners in (1, 2):
                 stack = variant.stack
-                # every stack meets HAProxy's requirements (tests/stacks: configure() refuses one that does not)
+                # every stack meets HAProxy's requirements (launch/stacks: configure() refuses one that does not)
                 self.assertEqual(stack_native.unmet(stack, HOST.requirements), {})
                 with self.subTest(stack=stack, owners=owners):
                     directory = self.tmp / f"native-{stack}-{owners}"
@@ -676,7 +676,7 @@ class HooksTest(ContextTest):
 
 
 class StatusFileTest(ContextTest):
-    """A stack's status file around HAProxy's restart (ntcp's shim, tests/stacks native): the
+    """A stack's status file around HAProxy's restart (ntcp's shim, launch/stacks native): the
     first launch judged on the case phase's snapshot before the restart, the request withdrawn,
     then asked of the restarted owners again."""
 
@@ -1967,7 +1967,7 @@ def relay_exchange(name, relay_factory, seconds=10):
 class HalfCloseTimerTest(unittest.TestCase):
     """The slow-response half-close cases (haproxy_peer.SLOW_CASES), with the real upstream
     and client logic, through a SIMULATION of each stack's half-close timers at the values
-    tests/stacks sets for HAProxy's requirements (TIMERS): they fail when a timer ends a
+    launch/stacks sets for HAProxy's requirements (TIMERS): they fail when a timer ends a
     connection still in use, and pass without timers."""
 
     def test_the_timers_are_within_the_bound(self):

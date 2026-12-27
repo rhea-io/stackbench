@@ -15,7 +15,7 @@ derivation, by the guest's case phase.
 
 STACKS = ("linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "iip", "fstack", "demikernel",
           "ntcp")
-# Stacks only the launcher (tests/launch) starts: no case of the live tests and no row of the table is of them, so no
+# Stacks only the launcher (launch) starts: no case of the live tests and no row of the table is of them, so no
 # list over STACKS names them. rdma needs an RDMA device on both sides and a client that speaks its wire format.
 LAUNCHED = ("rdma",)
 
@@ -123,7 +123,7 @@ DIAGNOSTICS = {
 TIMESTAMP_DIAGNOSTICS = {d["timestamps"]: name for name, d in DIAGNOSTICS.items() if "timestamps" in d}
 
 # Stacks whose owner k runs on target CPU k (roles()) alone, and what pins it: a profile point
-# (harness/measure.py) samples one owner's CPU, so it needs to know which one that is.
+# (tests/harness/measure.py) samples one owner's CPU, so it needs to know which one that is.
 PINNED_OWNERS = {
     "ix": "socket-mux pins owner k to its IX configuration's cpu k (frameworks/socket-mux/src/ix.c "
           "mux_thread_init)",

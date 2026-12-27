@@ -33,7 +33,7 @@ SIGINT ending it by that signal (it handles neither: doc/management.txt,
 leaves out the owners-served case, and the ready check counts no controller
 thread and no listener per owner.
 
-A stack's status file (ntcp's shim, tests/stacks native) holds the owners'
+A stack's status file (ntcp's shim, launch/stacks native) holds the owners'
 counters of the server running last. The case phase asks the measured
 launch's owners for a counter snapshot before stop() and judges the status
 file once stop() returned, by then the restarted server's: first-launch-status
@@ -313,7 +313,7 @@ class Haproxy(GuestPlugin):
         return dict(frontend=ctx.config["frontends"], upstream=ctx.config["upstreams"])
 
     def peer_cpus(self, ctx):
-        """(client CPUs, upstream CPUs) of the peer CPUs (tests/stacks roles)."""
+        """(client CPUs, upstream CPUs) of the peer CPUs (launch/stacks roles)."""
         peer = ctx.cpus["peer"]
         return peer[:CLIENT_CPUS], peer[CLIENT_CPUS:]
 
@@ -473,7 +473,7 @@ class Haproxy(GuestPlugin):
         to migrate between kthreads and checking %fs:0, its TLS values, errno and
         getcpu after every wake, and its donors released after the join. It runs on
         Caladan's runtime of two kthreads with an iokerneld of its own (both from
-        tests/stacks probe_runtime), stopped before this returns. <state> gets
+        launch/stacks probe_runtime), stopped before this returns. <state> gets
         'daemon_stopped': false only if that iokerneld may still run."""
         w, t = ctx.config["worker_tls"], ctx.config["timings"]
         state["daemon_stopped"] = True

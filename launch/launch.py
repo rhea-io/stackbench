@@ -10,7 +10,7 @@ Optional "ring_losses" prints a nondecreasing receive-ring loss total (since dri
 with a reason on stderr. The runner subtracts the reading before load from the one after drain and refuses a decrease.
 
 The cell is fixed at build time (default.nix: the application, the stack, their store paths). How a stack is
-configured is tests/stacks' (native.render()) and how an application starts is its plugin's (<app>_server.py),
+configured is launch/stacks' (native.render()) and how an application starts is its plugin's (<app>_server.py),
 the live tests' own code. What only a runner outside them needs is here: in this module the input, the split of
 the CPUs and the checks of every cell, in app_<app>.py and stack_<stack>.py each one's own part (parts.py App and
 Stack).

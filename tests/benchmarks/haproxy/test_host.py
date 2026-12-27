@@ -101,7 +101,7 @@ class PlanTest(unittest.TestCase):
         cases = {c.name: c for c in planning.make_cases(self.plugin, self.plugin.variants, [1, 2])}
         self.assertEqual(self.plugin.case_roots(cases["caladan-1"]), ("guest", "workerTls"))
         self.assertEqual(self.plugin.case_roots(cases["linux-2"]), ("guest",))
-        # the plugin declares what its workload needs; tests/stacks decides what that is on each stack
+        # the plugin declares what its workload needs; launch/stacks decides what that is on each stack
         self.assertEqual(self.plugin.requirements, (stacks.HALF_CLOSED_RECLAIMED,))
         for case in cases.values():
             timeouts = planning.timeouts(case, self.plugin.budget(case), 300)
@@ -129,7 +129,7 @@ class PlanTest(unittest.TestCase):
             self.assertEqual("worker-tls" in checks and "kthread-signals" in checks, stack == "caladan")
         self.assertEqual(h.checks("caladan")["worker-tls"], h.STEP_SECONDS + h.TLS_DAEMON_SECONDS
                          + h.tls_probe_wait() + 2 * h.KILL_SECONDS)
-        # the probe's iokerneld is ready within tests/stacks' bound, not one of the plugin's
+        # the probe's iokerneld is ready within launch/stacks' bound, not one of the plugin's
         self.assertEqual(h.TLS_DAEMON_SECONDS, stack_native.DAEMON_READY_SECONDS)
         self.assertEqual(h.capture_allowance("tas"), dict(haproxy=1, daemon=2))
         self.assertEqual(h.capture_allowance("vpp"), dict(haproxy=1))
@@ -172,7 +172,7 @@ class PlanTest(unittest.TestCase):
         self.assertNotIn(h.LOAD_FRONTEND, list(h.FRONTENDS.values()) + list(h.UPSTREAMS.values()))
         self.assertNotIn(h.UPSTREAM_PORT, list(h.FRONTENDS.values()) + list(h.UPSTREAMS.values())
                          + [h.LOAD_FRONTEND])
-        # h2o on the peer CPUs after Xylem's load threads (tests/stacks roles: peer 9-15, load 9-12)
+        # h2o on the peer CPUs after Xylem's load threads (launch/stacks roles: peer 9-15, load 9-12)
         self.assertEqual(stacks.roles("linux", 4)["peer"][h.LOAD_THREADS:][:h.UPSTREAM_THREADS], [13, 14, 15])
         self.assertEqual((h.UPSTREAM_THREADS, h.CALIBRATION_CONCURRENCY, h.UPSTREAM_BOUND), (3, 128, 0.7))
         self.assertEqual(h.calibration_seconds(), 2 * (load.WARMUP_SECONDS + load.WINDOW_SECONDS
@@ -330,7 +330,7 @@ class PlanTest(unittest.TestCase):
     def test_the_half_close_cases_end_before_any_haproxy_timeout_in_their_order(self):
         """runtime_selftest.py StagingTests.test_slow_responses_outlast_the_vpp_timers_before_any_haproxy_timeout
         and test_slow_readers_leave_the_transmit_buffer_queued_beyond_closewait_time at fd8ed93c,
-        against the half-closed bound of tests/stacks."""
+        against the half-closed bound of launch/stacks."""
         p = peer()
         bound = stacks.HALF_CLOSED_SECONDS
         rate = p.reader_rate(bound)
@@ -351,7 +351,7 @@ class PlanTest(unittest.TestCase):
             self.assertGreaterEqual(deadlines[name], 2 * p.SLOW_SECONDS)
             self.assertLess(deadlines[name] + self.host.CLIENT_GRACE, inactivity)
         self.assertLess(p.SLOW_PAUSE * 10, inactivity)
-        # VPP's default VCL transmit FIFO (vcl_cfg.c), which tests/stacks' vcl.conf keeps
+        # VPP's default VCL transmit FIFO (vcl_cfg.c), which launch/stacks' vcl.conf keeps
         self.assertEqual(p.READER_QUEUED, 1 << 20)
         self.assertAlmostEqual(p.READER_QUEUED / rate, p.reader_drain(bound), places=3)
         self.assertLessEqual(p.reader_drain(bound), 4 * bound)

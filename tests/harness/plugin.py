@@ -13,8 +13,8 @@ tests/smoke/):
                  variants' runtime tools and the plugin's client tools as
                  derivations (and optionally `selftest`, built by tests.selftest)
     test_*.py    the plugin's self-tests, run by .#tests.selftest from the
-                 plugin's directory with tests/ on PYTHONPATH
-The framework owns hardware, VMs, guest images, stacks (tests/stacks/) and
+                 plugin's directory with launch/, tests/ and tests/stacks/ on PYTHONPATH
+The framework owns hardware, VMs, guest images, stacks (launch/stacks/) and
 owner rules; a plugin supplies only its variants, server command and
 configuration, readiness probe, client phase and verdict.
 
@@ -74,7 +74,7 @@ PROFILE_COUNTERS = ("misses",)
 @dataclass(frozen=True)
 class Variant:
     """A server build of the benchmark. `attribute` is its flake attribute path,
-    e.g. ("benchmarks", "knot", "linux"); `stack` names its tests/stacks/ entry.
+    e.g. ("benchmarks", "knot", "linux"); `stack` names its launch/stacks/ entry.
     A variant without owner counts (per_owner False, e.g. TF Serving's stock
     binary) has one case, named after it, with owners null. The stack decides
     which of the variant's passthru derivations its guest needs
@@ -126,7 +126,7 @@ class Case:
     (load.TIMESTAMPS, whose diagnostic the case is of). `profile_point` is the run's --profile-point
     ("WORKLOAD:POINT", None without one; harness/measure.py profile_point()). `diagnostic` is the run's diagnostic
     (stacks.DIAGNOSTICS), None in a run without one. `launcher`: its server is started by its launcher
-    (tests/launch), not by the plugin's server() (run.py --launcher)."""
+    (launch), not by the plugin's server() (run.py --launcher)."""
     benchmark: str
     name: str
     variant: Variant
@@ -157,7 +157,7 @@ class HostPlugin:
     names those delivered to every case's guest, the first of them holding
     GUEST_MODULE. `ports` are the server's listen ports (the first one goes
     into native configurations that name a port). `requirements` are the
-    workload requirements of tests/stacks (stacks.REQUIREMENTS names) its
+    workload requirements of launch/stacks (stacks.REQUIREMENTS names) its
     workload has of every stack; each stack meets them with native settings
     of its own (stacks.native.REQUIRED_SETTINGS), never the plugin's.
     `load_workloads` names the load.Workloads its measure() sweeps, those
@@ -357,7 +357,7 @@ class Context:
         return self._runner.client_argv(list(argv), cpus or self.cpus["peer"])
 
     def pinned(self, cpus, argv):
-        """argv on `cpus` (CPU roles from tests/stacks), in no namespace."""
+        """argv on `cpus` (CPU roles from launch/stacks), in no namespace."""
         return self._runner.pinned(cpus, list(argv))
 
     def framework_script(self, name):
@@ -369,7 +369,7 @@ class Context:
         return self._runner.counters()
 
     def start_daemon(self, daemon, name):
-        """A stack daemon of tests/stacks (a stacks.native.Daemon, e.g. of probe_runtime())
+        """A stack daemon of launch/stacks (a stacks.native.Daemon, e.g. of probe_runtime())
         started on its CPUs and polled until ready; returns (proc, log path). The caller
         stops it (signal, wait); whatever still runs is killed at cleanup."""
         return self._runner.run_daemon(daemon, name)

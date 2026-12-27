@@ -1,5 +1,5 @@
 """How knot-bench (benchmarks/knot) starts and stops on every stack: the one statement of it, for the guest module
-(guest.py) and for bin/stackbench-launch (tests/launch), each of which has this file beside it; and the configuration of
+(guest.py) and for bin/stackbench-launch (launch), each of which has this file beside it; and the configuration of
 the launcher's, one zone in a file (the live tests' zones are knot_zones.py's)."""
 from pathlib import Path
 from signal import SIGTERM

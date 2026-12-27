@@ -1,5 +1,5 @@
 """How h2o (benchmarks/h2o) starts and stops on every stack, its configuration file included: the one statement
-of it, for the guest module (guest.py) and for bin/stackbench-launch (tests/launch), each of which has this file
+of it, for the guest module (guest.py) and for bin/stackbench-launch (launch), each of which has this file
 and h2o_documents.py beside it."""
 import hashlib
 import json

@@ -543,7 +543,7 @@
           in
           {
             inherit tests benchmarks-trace benchmarks-symbols benchmarks-symbols-of;
-            # nix build .#launch.masstree.linux: how a cell starts on a server (tests/launch)
+            # nix build .#launch.masstree.linux: how a cell starts on a server (launch)
             inherit launch;
 
             stacks = {

@@ -1,4 +1,4 @@
-"""bin/stackbench-launch (tests/launch) on the stacks with a daemon of their own: what each cell prints and writes."""
+"""bin/stackbench-launch (launch) on the stacks with a daemon of their own: what each cell prints and writes."""
 import json
 import os
 from pathlib import Path

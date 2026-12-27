@@ -1,4 +1,4 @@
-"""Manticore's host side: its variants and the 25-case plan from tests/stacks, its budgets and
+"""Manticore's host side: its variants and the 25-case plan from launch/stacks, its budgets and
 guest configuration, the guest root's modules (every helper guest.py imports is installed next
 to it) and the build-identity checks over fake builds."""
 import ast

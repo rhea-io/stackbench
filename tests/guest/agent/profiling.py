@@ -4,7 +4,7 @@ perf script, inferno's collapse and flamegraph, and the analysis of folded stack
 The case phase runs the pipeline for a plugin (plugin.Context.profile) on the
 server's processes and the stack's daemon; the plugin's verdict analyses the
 folded stacks with parse_folded() and count() against frame patterns, its own
-and its stack's (stacks.frames). perf is the guest system's own (it matches
+and its stack's (frames). perf is the guest system's own (it matches
 the guest kernel); inferno comes from the framework's profileTools root, which
 a case gets when it records a flamegraph (plugin.HostPlugin.flamegraph).
 Moved from benchmarks/tensorflow-serving/tests/runtime_guest.py (flamegraph,
@@ -98,7 +98,7 @@ def user_part(frames):
 
 
 def count(stacks, frames):
-    """Samples per Frame label (stacks.frames.Frame: label, pattern, kernel) of the parsed
+    """Samples per Frame label (frames.Frame: label, pattern, kernel) of the parsed
     folded stacks: a stack counts once for a pattern found in its frames, joined by ';'
     (all of them for kernel frames, else its user-space part only)."""
     whole = [(";".join(f[1:]), n) for f, n in stacks]

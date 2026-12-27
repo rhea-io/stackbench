@@ -4,7 +4,7 @@ The unprivileged phase evaluates, builds and plans, writes a manifest into its
 run directory and re-executes run.py under `sudo -n` with --execute-manifest.
 The privileged phase accepts only a manifest of a known kind, written by the
 invoking user into its own run directory and not yet expired, whose recorded
-sha256 of the harness sources under tests/ still match the files, and executes
+sha256 of the harness sources under tests/ and launch/ still match the files, and executes
 nothing else. Files it creates are handed back to the invoking user.
 """
 import hashlib
@@ -33,7 +33,7 @@ def sha256(path):
 
 
 def source_digests(root=TESTS):
-    """sha256 of every Python file under tests/ (the self-tests excepted): what
+    """sha256 of every Python file under tests/ and launch/ (the self-tests excepted): what
     the privileged phase imports, and the plugins' and guest code it delivers."""
     root = Path(root)
     files = [p for tree in (root, root.parent / "launch") for p in tree.rglob("*.py")

@@ -111,7 +111,7 @@ REQUIRED_SETTINGS = {
     # The shim's EAL gets an lcore per owner (config.rs Lcores), the default only its main one.
     "ntcp": {OWNERS_ON_EAL_LCORES: {"shim": {"lcores": "owners"}}},
 }
-# The stacks that meet a requirement as they are, without settings of tests/stacks.
+# The stacks that meet a requirement as they are, without settings of launch/stacks.
 MEETS_AS_IS = {
     HALF_CLOSED_RECLAIMED: ("linux", "gvisor", "mtcp", "tas", "caladan", "seastar", "iip", "fstack", "demikernel",
                             "ntcp"),
@@ -331,7 +331,7 @@ MTCP_BUFFER = 1048576
 # (tcp_stream.c DestroyTCPStream()), so that as many may close as are opened in their place.
 MTCP_PER_CONNECTION = 2
 # The connections that need their buffers at once for each one a server of a named size (Server.buffers) must hold: an
-# I/O queue pair of SPDK's has an admin queue pair beside it at most (benchmarks/spdk/spdk_server.py launch_config()).
+# I/O queue pair of SPDK's has an admin queue pair beside it at most (launch/spdk_server.py launch_config()).
 BUFFERED_PER_CONNECTION = 2
 # TAS's shared memory (tas-dp's --shm-len) in GiB, the pages it is mapped from (tas/shm.c). Every connection's two
 # buffers lie in it, allocated whole as it opens (tas/slow/tcp.c conn_alloc()), beside the queues: 12.5 MiB a fast-path
@@ -420,7 +420,7 @@ def check_ix_source(root):
     """Refuses an IX source <root> other than the one ix_tcp() was read from (IX_SOURCE)."""
     found = ix_source(root)
     require(found == IX_SOURCE, f"{root}: IX's TCP sources ({', '.join(IX_SOURCE_FILES)}) are {found}, not "
-            f"{IX_SOURCE} from which tests/stacks/native.py ix_tcp() was read: read it again")
+            f"{IX_SOURCE} from which launch/stacks/native.py ix_tcp() was read: read it again")
     return found
 
 
@@ -769,7 +769,7 @@ class Native:
     residence: bool = None
     # ntcp's EAL lcores (NTCP_LCORES, NTCP_OWNER_LCORES); None on every other stack.
     lcores: str = None
-    # IX's parsed ix.cfg and effective TCP (dict(config=parse_ix_cfg(), tcp=ix_tcp())) and, where tests/stacks
+    # IX's parsed ix.cfg and effective TCP (dict(config=parse_ix_cfg(), tcp=ix_tcp())) and, where launch/stacks
     # requires settings of its build, its library's record of them (build=ix_build()); None on every other stack.
     ix: dict = None
     # How it meets the declared requirements it meets as it is by its configuration (met()).
@@ -797,8 +797,8 @@ def required_settings(stack, requirements):
 
 def half_close_timers(stack, requirements):
     """The timers {TCP state: seconds} after which <stack> ends a half-closed
-    connection as tests/stacks configures it, or requires of its build, for the
-    workload requirements <requirements>; empty where tests/stacks sets none
+    connection as launch/stacks configures it, or requires of its build, for the
+    workload requirements <requirements>; empty where launch/stacks sets none
     (the stack's own)."""
     settings = required_settings(stack, requirements)
     if stack == "vpp":
@@ -2145,14 +2145,14 @@ LOSS_COUNTERS = ("retransmitted_segments", "timeout_retransmitted_segments", "ti
 # ntcp's checksum counters (ntcp 7a7316f, after Linux's MIBs), cumulative per owner and each also in
 # discarded: segments discarded for a wrong TCP checksum (Tcp InCsumErrors) and arriving IPv4 packets and
 # fragments discarded for an error in their header (Ip InHdrErrors). Only recorded: in the case
-# (checksum_offload()) and per measured window as each owner's growth (guest/agent/observe.py
+# (checksum_offload()) and per measured window as each owner's growth (tests/guest/agent/observe.py
 # NtcpCounters); never a problem or a deviation.
 CHECKSUM_COUNTERS = ("tcp_checksum_errors", "ip_header_errors")
 # ntcp's autocorking counts (ntcp aa41627, after Linux's MIB), cumulative per owner: the pushes that began holding a
 # connection's small write while its last data frame was still in the device (autocorked, Linux's TCPAutoCorking) and
 # the TCP segments the backend took less retransmissions (out_segments, Linux's Tcp OutSegs). Only recorded: per
 # measured window as each owner's growth and their sum, autocorked per out segment beside a linux case's
-# TcpExtTCPAutoCorking / TcpOutSegs (guest/agent/observe.py NtcpCounters, autocorking()); never a problem or a
+# TcpExtTCPAutoCorking / TcpOutSegs (tests/guest/agent/observe.py NtcpCounters, autocorking()); never a problem or a
 # deviation.
 AUTOCORK_COUNTERS = ("autocorked", "out_segments")
 # ntcp's receive memory counts (ntcp 239fc292, n0bw stage 1, after Linux's TcpExt MIB), cumulative per owner and each
@@ -2162,7 +2162,7 @@ AUTOCORK_COUNTERS = ("autocorked", "out_segments")
 # frames are drops' TCP_OFO_QUEUE_PRUNE), received frames freed by copying them into 4 KiB frames (rcv_collapsed,
 # TCPRcvCollapsed), and in-order and out-of-order segments refused for memory (rcv_queue_drops, TCPRcvQDrop;
 # ofo_drops, TCPOFODrop; both drops' PROTO_MEM). Only recorded: per measured window as each owner's growth and their
-# sum (guest/agent/observe.py NtcpCounters, receive_memory()); never a problem or a deviation.
+# sum (tests/guest/agent/observe.py NtcpCounters, receive_memory()); never a problem or a deviation.
 RECEIVE_MEMORY_COUNTERS = ("prune_called", "rcv_pruned", "ofo_pruned", "rcv_collapsed", "rcv_queue_drops",
                            "ofo_drops")
 # ntcp's received-frame counts (ntcp 26a5e79a, n0bw stage 1b), each the owner's own: rx_frames_held, a level, the
@@ -2171,7 +2171,7 @@ RECEIVE_MEMORY_COUNTERS = ("prune_called", "rcv_pruned", "ofo_pruned", "rcv_coll
 # owner's frame budget F, rx_frame_budgets(), or a scatter chain); and rx_frames_collapsed, held frames copied into
 # heap frames and given back past 3/4 F, to bring the frames out down to 1/2 F; those two cumulative. Only recorded:
 # per measured window as each owner's held at both ends and growth of the other two, and their sum
-# (guest/agent/observe.py NtcpCounters, rx_frames()); a copy or collapse there is flagged, never a problem, a
+# (tests/guest/agent/observe.py NtcpCounters, rx_frames()); a copy or collapse there is flagged, never a problem, a
 # deviation or a mark.
 RX_FRAME_COUNTERS = ("rx_frames_held", "rx_frames_copied", "rx_frames_collapsed")
 RX_FRAME_COPIES = ("rx_frames_copied", "rx_frames_collapsed")
@@ -2181,7 +2181,7 @@ RX_FRAME_COPIES = ("rx_frames_copied", "rx_frames_collapsed")
 # Requests not answered for an unauthorized reversed source route (icmp_unauthorized_routes), queued messages
 # discarded at the drain (icmp_unsent) and messages the rate limits refused (icmp_rate_limited_global and
 # icmp_rate_limited_host, Linux's Icmp RateLimitGlobal and RateLimitHost). Recorded per measured window as each
-# owner's growth and their sum (guest/agent/observe.py NtcpCounters, icmp()). Each of ICMP_DEVIATION_COUNTERS, a
+# owner's growth and their sum (tests/guest/agent/observe.py NtcpCounters, icmp()). Each of ICMP_DEVIATION_COUNTERS, a
 # message the owner did not send, above zero is a deviation of the case (status_deviations()) and, grown in a
 # measured window, of the window; none is a problem.
 ICMP_COUNTERS = ("icmp_echo_replies", "icmp_errors", "icmp_dropped", "icmp_unauthorized_routes", "icmp_unsent",
@@ -2193,7 +2193,7 @@ ICMP_DEVIATION_COUNTERS = ("icmp_dropped", "icmp_unauthorized_routes", "icmp_uns
 # Linux SKB_DROP_REASON_* name without the prefix (NTCP_DROP_REASONS, ntcp's DropReason::ALL order), each only
 # growing, and "drop_events_lost", the discards ntcp's opt-in per-discard feed had no room to report (the shim
 # never enables the feed). Only recorded: in the case (drop_counts()) and per measured window as each owner's
-# growth and their sum (guest/agent/observe.py NtcpCounters); never a problem or a deviation. Knot's churn
+# growth and their sum (tests/guest/agent/observe.py NtcpCounters); never a problem or a deviation. Knot's churn
 # judges two reasons of its own (tests/benchmarks/knot/guest.py CHURN_FLAT_DROPS). Since ntcp 6579535, IPV6DISABLED
 # (Linux's ip6_rcv_core with disable_ipv6: an IPv6 packet at a port that receives only IPv4) follows IP_NOPROTO.
 # Since ntcp 239fc292: IPV6_NDISC_IGNORED (bf37551, an ND or MLD message ntcp does not process, Linux's
@@ -2220,7 +2220,7 @@ NTCP_DROP_REASONS = (
     "BACKEND_REFUSED", "NEIGH_FAILED", "NEIGH_QUEUEFULL", "STALE_EGRESS", "SOCKET_CLOSE")
 # Since ntcp 5d36da54 the shim's counters, a snapshot's and the final ones, hold "fast_path", the owner's fast
 # path state and counts (stacks/ntcp/src/status.rs: booleans, levels and per-reason objects, not counts). Only in
-# the status file: left out of each measured window's counter growth (guest/agent/observe.py NtcpCounters).
+# the status file: left out of each measured window's counter growth (tests/guest/agent/observe.py NtcpCounters).
 FAST_PATH_COUNTERS = ("fast_path",)
 # The packet buffers an ntcp server's port ran short of (ntcp 814c331, ntcp_io::DeviceCounters), none of them a
 # discard (not in drops or discarded). rx_nombuf (receive buffer allocation failures, DPDK rx_nombuf) and rx_missed
@@ -2229,7 +2229,7 @@ FAST_PATH_COUNTERS = ("fast_path",)
 # status writer with the snapshot answers of its "token" (port_snapshot()), never summed. tx_nombuf counts each
 # owner's own transmit attempts that found its queue's pool empty (also in backend_backpressure), in its counters,
 # summed over the owners. Only recorded: in the case (snapshot_shortages() of the counter snapshot) and per
-# measured window (guest/agent/observe.py NtcpCounters, port_growth()); never a problem or a deviation.
+# measured window (tests/guest/agent/observe.py NtcpCounters, port_growth()); never a problem or a deviation.
 PORT_BUFFER_COUNTERS = ("rx_nombuf", "rx_missed")
 # Since ntcp 6ca0f79a (ntcp-mux-status-v5) a port may not measure rx_missed (ntcp_io::Measurement::Unmeasured: an
 # mlx5 port started without its DevX q-counter, which CloudLab xl170's ConnectX-4 Lx firmware refuses): its read
@@ -2265,7 +2265,7 @@ MEMBER_MEMORY_COUNTERS = ("buffer_bytes", "memory_throttled_writes", "memory_ref
 # The counters that, above zero, show the owners were constrained by their memory without a write or open
 # refused for it: an owner's refused growths and refused ledger splits, and the group's entries into
 # pressure. A deviation of the case (status_deviations()) and of a measured window, whose point they mark
-# memory_constrained (guest/agent/observe.py); none invalidates it.
+# memory_constrained (tests/guest/agent/observe.py); none invalidates it.
 MEMORY_CONSTRAINED = ("memory_refused_growths", "ledger_split_refusals", "memory_pressures")
 
 

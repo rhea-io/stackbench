@@ -25,7 +25,7 @@ from stacks.native import answered, check_eal_devices, eal_argv, port_snapshot, 
 from parts import EAL_RUNTIME, MODULES, Stack, dpdk_host, ring_losses, written
 
 # Its arguments: the status file, the CPUs it runs on, which it goes to before it loads anything, and where its modules
-# are, this one and tests/stacks (one directory in the package).
+# are, this one and launch/stacks (one directory in the package).
 COUNT = """import os, sys
 os.sched_setaffinity(0, map(int, sys.argv[2].split(",")))
 sys.path[:0] = sys.argv[3:]

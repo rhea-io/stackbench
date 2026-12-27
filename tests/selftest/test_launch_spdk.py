@@ -1,4 +1,4 @@
-"""bin/stackbench-launch (tests/launch) for SPDK's target: the configuration it writes, the buffers and memory it sizes
+"""bin/stackbench-launch (launch) for SPDK's target: the configuration it writes, the buffers and memory it sizes
 by the load, and how the target says that it is ready on each stack."""
 import importlib
 import json

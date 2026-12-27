@@ -1,5 +1,5 @@
 """How memcached (benchmarks/memcached) starts and stops on every stack: the one statement of it, for the
-guest module (guest.py) and for bin/stackbench-launch (tests/launch), each of which has this file beside it."""
+guest module (guest.py) and for bin/stackbench-launch (launch), each of which has this file beside it."""
 import os
 from signal import SIGTERM
 

@@ -1,4 +1,4 @@
-"""tests/stacks/: owner rules, CPU roles, roots, kernel parameters, native configuration and daemon readiness."""
+"""launch/stacks/: owner rules, CPU roles, roots, kernel parameters, native configuration and daemon readiness."""
 import hashlib
 import json
 import math
@@ -276,7 +276,7 @@ class ConfigureTest(unittest.TestCase):
                                           for name in native.IX_SOURCE_FILES).encode()).hexdigest()
         self.assertEqual(native.ix_source(root), expected)
         with self.assertRaisesRegex(stacks.StackError, f"IX's TCP sources .+ are {expected}, not {native.IX_SOURCE} "
-                                    "from which tests/stacks/native.py ix_tcp\\(\\) was read: read it again"):
+                                    "from which launch/stacks/native.py ix_tcp\\(\\) was read: read it again"):
             native.check_ix_source(root)
         with mock.patch.object(native, "IX_SOURCE", expected):
             self.assertEqual(native.check_ix_source(root), expected)
@@ -456,7 +456,7 @@ class ConfigureTest(unittest.TestCase):
         self.assertEqual(self.configure("linux", 4, required).met, {})
 
     def test_every_stack_stands_explicitly_to_every_requirement(self):
-        # (stack, requirement): settings of tests/stacks, as it is, or not shown to meet it (refused)
+        # (stack, requirement): settings of launch/stacks, as it is, or not shown to meet it (refused)
         def standing(stack, requirement):
             if requirement in native.REQUIRED_SETTINGS.get(stack, {}):
                 return "settings"
@@ -491,7 +491,7 @@ class ConfigureTest(unittest.TestCase):
             native._standings()
         with self.assertRaisesRegex(stacks.StackError, "unknown stack 'lwip'"):
             native.unmet("lwip", ())
-        # a stack named twice, or nowhere, is refused when tests/stacks is read
+        # a stack named twice, or nowhere, is refused when launch/stacks is read
         for as_is in (native.MEETS_AS_IS[stacks.HALF_CLOSED_RECLAIMED] + ("vpp",),
                       tuple(s for s in native.MEETS_AS_IS[stacks.HALF_CLOSED_RECLAIMED] if s != "linux")):
             with self.subTest(as_is=as_is), \
@@ -2003,7 +2003,7 @@ class CaladanHugepagesTest(unittest.TestCase):
                 self.assertRegex("\n".join(caladan_drift(scratch)), error)
 
     def test_the_reservation_is_the_sum_and_the_spare(self):
-        # the MiB of stacks/__init__.py's comment; the runtime's shm as estimate_shm_space returns it, built
+        # the MiB of launch/stacks/__init__.py's comment; the runtime's shm as estimate_shm_space returns it, built
         # with this tree's headers (1500: 6078 and 6080 MiB at 1 and 2 kthreads; b27a07b7's 8-kthread 6102
         # at 1500 and 5446 at 9000)
         shm = ("control", "egress", "directpath", "rx")

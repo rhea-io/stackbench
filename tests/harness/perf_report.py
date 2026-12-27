@@ -392,7 +392,7 @@ def owner_requests(stack, point):
                         estimate=True) for owner, n in accepted.items()}
 
 
-# An ntcp owner's shim counts (stacks/native.py NTCP_SHIM_COUNTS) a report gives beside its counters.
+# An ntcp owner's shim counts (launch/stacks/native.py NTCP_SHIM_COUNTS) a report gives beside its counters.
 SHIM_TIMES = ("run_ns", "spin_ns", "wait_ns")
 
 

@@ -1,7 +1,7 @@
 """A case whose server its launcher starts (run.py --launcher; case.py's `launched`): a quick functional check of
-bin/stackbench-launch (tests/launch), whose output an outside runner starts the same cell from.
+bin/stackbench-launch (launch), whose output an outside runner starts the same cell from.
 
-In place of the plugin's server() and tests/stacks' configuration, daemon and status file, the case
+In place of the plugin's server() and launch/stacks' configuration, daemon and status file, the case
   1. builds the launcher's input from the case (given()) and runs the program, which must exit 0 having written
      under its "dir" alone;
   2. makes the host changes its output asks for (apply()), refusing what the guest cannot be: the NIC's state and
@@ -50,7 +50,7 @@ SETTINGS = ("/proc/sys/", "/sys/")
 # Not searched for files left behind: the kernel's own trees, the store, and what the guest's services write.
 UNWATCHED = ("/proc", "/sys", "/nix", "/run/log", "/run/systemd", "/run/udev", "/var/log", "/var/lib/systemd")
 SKIPPED = ("the plugin's before_daemon(), server(), ready() and stop(), with the owner statistics its server's "
-           "environment asks for", "tests/stacks' native configuration, daemon and status file, with the counters and "
+           "environment asks for", "launch/stacks' native configuration, daemon and status file, with the counters and "
            "problems read from it")
 
 

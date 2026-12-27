@@ -217,7 +217,7 @@ class LaunchedCaseTest(CaseTestBase):
                      ["ip", "link", "set", "mtcp0", "address", SERVER_MAC],
                      ["ip", "addr", "add", "127.0.0.1/24", "dev", "mtcp0"], ["ethtool", "-K", "enp0s3", "lro", "off"]):
             self.assertIn(argv, calls)
-        # its modules are the launcher's alone, not tests/stacks'
+        # its modules are the launcher's alone, not launch/stacks'
         self.assertNotIn(["modprobe", "rdma_ucm"], calls)
         self.assertEqual(record["launcher"]["host"]["files"],
                          {"/proc/sys/vm/max_map_count": dict(before="65530\n", now="16777216\n")})

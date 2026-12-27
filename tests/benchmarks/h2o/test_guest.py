@@ -124,7 +124,7 @@ class ConfigurationTest(unittest.TestCase):
                                              "  port: 8080", "hosts:", "  default:", "    paths:", '      "/":',
                                              "        file.dir: /w/docs"])
         self.assertEqual(h2o_server.h2o_conf("a", 1, "/d", 1, user="root").splitlines()[0], "user: root")
-        # an outside runner's (tests/launch): its CPUs, its connections and no idle connection closed
+        # an outside runner's (launch): its CPUs, its connections and no idle connection closed
         self.assertEqual(h2o_server.h2o_conf("198.18.0.1", 8080, "/w/docs", 2, cores=[4, 2], connections=256,
                                              idle_seconds=3600).splitlines(),
                          ["num-threads: [4, 2]", *conf.splitlines()[1:4], "max-connections: 1280",

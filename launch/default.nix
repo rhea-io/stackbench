@@ -1,7 +1,7 @@
 # bin/stackbench-launch of each cell (launch.py): how the application of `benchmarks` on the stack starts on a
 # server, for a runner outside the live tests (Rhea). A package per cell beside its variant, never a part of it: a
 # launcher's edit builds no application, and the package holds the program alone, which names the variant and what
-# the stack needs beside it by their store paths. The program is the live tests' own code: tests/stacks and each
+# the stack needs beside it by their store paths. The program is the live tests' own code: launch/stacks and each
 # plugin's <app>_server.py.
 { pkgs, evalsync, benchmarks, orders, workloads }:
 let

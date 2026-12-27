@@ -1380,7 +1380,7 @@ class DaemonTest(CaseTestBase):
         self.assertIn("no NIC", record["error"])
 
     def test_a_plugin_check_runs_its_own_runtime_before_the_daemon(self):
-        """before_daemon: a runtime of tests/stacks (probe_runtime) started with ctx.start_daemon
+        """before_daemon: a runtime of launch/stacks (probe_runtime) started with ctx.start_daemon
         and stopped, then the case's own daemon; ctx.daemon only from then on."""
         self.hugepages("caladan")
         log = self.tmp / "daemons.log"

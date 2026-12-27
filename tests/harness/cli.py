@@ -83,7 +83,7 @@ def parser(root=ROOT):
                             "the time, or an event the guest cannot count, fails the case")
     group.add_argument("--launcher", action="store_true",
                        help="start each case's server as its launcher's output says (launch.<benchmark>.<stack>, "
-                            "tests/launch) instead of from the plugin's server(): a quick check that the cell "
+                            "launch) instead of from the plugin's server(): a quick check that the cell "
                             "starts, answers the plugin's client phase and stops, nothing else")
     group.add_argument("--plan", action="store_true", help="print the plan and the time plan, run nothing")
     group.add_argument("--json", action="store_true", help="with --plan: the plan as JSON")

@@ -1,5 +1,5 @@
 """How the SPDK target (benchmarks/spdk) starts and stops on every stack: the one statement of its command line
-and its JSON configuration, for the guest module (guest.py) and for bin/stackbench-launch (tests/launch), each of
+and its JSON configuration, for the guest module (guest.py) and for bin/stackbench-launch (launch), each of
 which has this file beside it. The guest module's settings are host.py's; launch_config() makes the launcher's."""
 from signal import SIGINT
 

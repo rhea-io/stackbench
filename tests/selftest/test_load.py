@@ -1058,7 +1058,7 @@ class SweepTest(unittest.TestCase):
                                  [("a-poisson-32", arrival_checks)])
 
     def test_one_load_thread_per_peer_cpu(self):
-        # 7 peer CPUs (tests/stacks roles: 9-15): every one a load thread from 7 connections on, the
+        # 7 peer CPUs (launch/stacks roles: 9-15): every one a load thread from 7 connections on, the
         # connections spread as evenly as they go, one traffic group per count, c the total
         self.ctx.cpus["peer"] = list(range(9, 16))
         self.assertEqual(self.sweep(WORKLOADS[:1]), [])

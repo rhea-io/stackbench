@@ -1701,7 +1701,7 @@ class PluginDiscoveryTest(unittest.TestCase):
             "PLUGIN = Demo()\n")
         with self.assertRaisesRegex(Exception, "unknown stack 'lwip'"):
             plugins.load("demo", tmp)
-        # a plugin declares only workload requirements of tests/stacks, never a stack's settings
+        # a plugin declares only workload requirements of launch/stacks, never a stack's settings
         for requirements, message in (
                 ("('fast-tcp',)", "unknown requirements \\['fast-tcp'\\]"),
                 ("({'closewait-time': 1},)", "unknown requirements"),

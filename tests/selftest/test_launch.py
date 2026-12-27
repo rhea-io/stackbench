@@ -1,4 +1,4 @@
-"""bin/stackbench-launch (tests/launch): the input's schema, the CPU split, what each cell prints and writes."""
+"""bin/stackbench-launch (launch): the input's schema, the CPU split, what each cell prints and writes."""
 import contextlib
 import io
 import json

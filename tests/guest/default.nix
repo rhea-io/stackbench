@@ -38,7 +38,7 @@ let
   # bin/stackbench-agent serves the host over virtio-serial; bin/stackbench-guest
   # holds the guest-side phases. The frames (protocol.py), owned commands
   # (process.py), the plugin interface (plugin.py), the Xylem load (load.py),
-  # perf's report (perf_report.py) and the stacks (stacks/) are shared with
+  # perf's report (perf_report.py) and the stacks (launch/stacks/) are shared with
   # the host harness.
   agent = pkgs.runCommand "stackbench-agent"
     {

@@ -79,7 +79,7 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(refuse.seconds("refuse"), 10 + 120 + 60)
         for case in cases.values():
             planning.timeouts(case, PLUGIN.budget(case), 300)
-        # no workload requirement: every stack keeps its own defaults (tests/stacks)
+        # no workload requirement: every stack keeps its own defaults (launch/stacks)
         self.assertEqual(PLUGIN.requirements, ())
         config = PLUGIN.guest_config(cases["stock"], {})
         self.assertEqual(config["loads"], dict(one=dict(requests=20000, candidates=1, connections=8, concurrency=32),

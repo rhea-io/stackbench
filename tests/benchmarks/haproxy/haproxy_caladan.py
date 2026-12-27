@@ -38,7 +38,7 @@ def caladan_kthreads(pid, owners, proc=Path("/proc")):
     executor's donor of each owner's TLS block (stack-executor worker_tls.c)
     and the threads of the controller's evalsync client (libzmq); and the
     kthreads, all other threads, as many as runtime_kthreads of the case's
-    runtime.config (tests/stacks), the owner count. Returns (evidence, problems)."""
+    runtime.config (launch/stacks), the owner count. Returns (evidence, problems)."""
     threads = []
     for task in sorted((Path(proc) / str(pid) / "task").iterdir(), key=lambda path: int(path.name)):
         try:

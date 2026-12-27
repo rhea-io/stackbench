@@ -47,7 +47,7 @@ WORKLOADS = {"get95": 0.95, "get50": 0.5}
 STATS_FILE = "owner-stats.json"
 # Stacks whose owner k runs on target CPU k alone, and what pins it: on IX socket-mux pins each owner
 # to the CPU its index binds (frameworks/socket-mux/src/ix.c mux_thread_init), the configuration's
-# cpu k = target CPU k (tests/stacks/native.py).
+# cpu k = target CPU k (launch/stacks/native.py).
 OWNER_PINNED = {"ix": "socket-mux"}
 # The least share of a window a pinned owner runs: IX's owners busy-poll (stacks.KNOWN_LIMITATIONS).
 OWNER_BUSY = 0.5

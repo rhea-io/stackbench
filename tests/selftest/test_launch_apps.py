@@ -1,4 +1,4 @@
-"""bin/stackbench-launch (tests/launch) for memcached, h2o and knot-bench: the command lines on every stack that has a
+"""bin/stackbench-launch (launch) for memcached, h2o and knot-bench: the command lines on every stack that has a
 launcher, the files h2o serves, knot-bench's configuration, their limits and how their threads get onto their CPUs."""
 import hashlib
 import json

@@ -1,4 +1,4 @@
-"""Masstree's host side: its variants (stock and one per stack) and the plan from tests/stacks, its
+"""Masstree's host side: its variants (stock and one per stack) and the plan from launch/stacks, its
 budgets and guest configuration, the guest root's modules (every helper guest.py imports is installed
 next to it) and the build-identity checks over fake builds."""
 import ast
