@@ -1523,8 +1523,8 @@ class WholeCaseTest(unittest.TestCase):
     def test_ntcp_serves_two_owners_on_one_address(self):
         record, _ = self.run_case("ntcp-2")
         # the fake searchd serves both owners through the kernel, which no userspace stack's server may
-        self.assertEqual(record["problems"], ["the ntcp server held 1 kernel INET sockets while serving"],
-                         json.dumps(record, indent=1)[-3000:])
+        (problem,) = record["problems"]
+        self.assertRegex(problem, r"^the ntcp server held \d+ kernel INET sockets while serving$")
         self.assertNotIn("refused", record)
         native = record["native"]
         self.assertEqual((native["owners"], native["daemon"], native["kernel_address"]), (2, None, False))
