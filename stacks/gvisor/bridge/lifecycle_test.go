@@ -20,18 +20,17 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-func TestAggregationOffloadGuard(t *testing.T) {
+func TestLROGuard(t *testing.T) {
 	for _, tc := range []struct {
-		value, mask uint32
-		want        int
+		flags uint32
+		want  int
 	}{
-		{0, ^uint32(0), 0},
-		{1, ^uint32(0), -int(syscall.EOPNOTSUPP)},
-		{1 << 15, 1 << 15, -int(syscall.EOPNOTSUPP)},
-		{1 << 14, 1 << 15, 0},
+		{0, 0},
+		{1 << 15, -int(syscall.EOPNOTSUPP)},
+		{^uint32(1 << 15), 0},
 	} {
-		if got := aggregationOffloadError(tc.value, tc.mask); got != tc.want {
-			t.Fatalf("value=%#x mask=%#x: %d want %d", tc.value, tc.mask, got, tc.want)
+		if got := lroError("test0", tc.flags); got != tc.want {
+			t.Fatalf("flags=%#x: %d want %d", tc.flags, got, tc.want)
 		}
 	}
 }
@@ -101,7 +100,7 @@ func TestSizeBuffersAsStockRunsc(t *testing.T) {
 // Exercise the production receive path over a socket pair.
 func newPairLink(t *testing.T, fd, mtu int, mac net.HardwareAddr) stack.LinkEndpoint {
 	t.Helper()
-	opts := linkOptions(fd, mtu, mac)
+	opts := linkOptions(fd, mtu, mac, 0)
 	link, err := fdbased.New(opts)
 	if err != nil {
 		t.Fatal(err)
@@ -146,14 +145,14 @@ func TestPacketSocketWithoutRing(t *testing.T) {
 }
 
 func TestDispatchModeAsStockRunsc(t *testing.T) {
-	opts := linkOptions(-1, 1500, net.HardwareAddr{2, 0, 0, 0, 0, 1})
+	opts := linkOptions(-1, 1500, net.HardwareAddr{2, 0, 0, 0, 0, 1}, 0)
 	if opts.PacketDispatchMode != fdbased.RecvMMsg {
 		t.Fatal(opts.PacketDispatchMode)
 	}
 }
 
-// The link trusts RX checksums and computes TX checksums in netstack, as stock
-// runsc does by default.
+// The link trusts RX checksums and, without the host's GSO, computes TX checksums
+// in netstack, as stock runsc does by default.
 func TestChecksumOffloadAsStockRunsc(t *testing.T) {
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {

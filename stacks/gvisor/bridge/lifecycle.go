@@ -23,6 +23,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"net"
 	"net/netip"
@@ -99,55 +100,93 @@ func configure(s *stack.Stack, link stack.LinkEndpoint, qdisc stack.QueueingDisc
 	return 0
 }
 
-func aggregationOffloadError(value, mask uint32) int {
-	if value&mask != 0 {
-		return -int(syscall.EOPNOTSUPP)
-	}
-	return 0
-}
-
-// NIC configuration belongs to the operator; checkOffloads refuses a NIC with
-// host TSO, GSO, GRO or LRO on. The stack under test must process wire-sized
-// segments; host aggregation would move per-packet work into the host kernel,
-// outside the measured stack.
-func checkOffloads(name string) int {
+// ethtoolValue asks the driver of an interface for one value.
+func ethtoolValue(name string, command uint32) (uint32, int) {
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
-		return -int(err.(syscall.Errno))
+		return 0, -int(err.(syscall.Errno))
 	}
 	defer unix.Close(fd)
 	// ethtool_value and ifreq have stable Linux UAPI layouts on our 64-bit ABI.
-	for _, command := range []uint32{0x1e, 0x23, 0x2b} { // GTSO, GGSO, GGRO
-		value := struct{ Cmd, Data uint32 }{Cmd: command}
-		req := struct {
-			Name [16]byte
-			Data unsafe.Pointer
-			Pad  [16]byte
-		}{Data: unsafe.Pointer(&value)}
-		copy(req.Name[:], name)
-		_, _, e := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.SIOCETHTOOL, uintptr(unsafe.Pointer(&req)))
-		if e != 0 {
-			fmt.Fprintf(os.Stderr, "gvisor: ethtool query %#x on %s: %v\n", command, name, e)
-			return -int(e)
-		}
-		if n := aggregationOffloadError(value.Data, ^uint32(0)); n != 0 {
-			fmt.Fprintf(os.Stderr, "gvisor: aggregation feature %#x is enabled on %s\n", command, name)
-			return n
-		}
-	}
-	// LRO is a bit in ETHTOOL_GFLAGS/SFLAGS rather than an ethtool_value toggle.
-	value := struct{ Cmd, Data uint32 }{Cmd: 0x25}
+	value := struct{ Cmd, Data uint32 }{Cmd: command}
 	req := struct {
 		Name [16]byte
 		Data unsafe.Pointer
 		Pad  [16]byte
 	}{Data: unsafe.Pointer(&value)}
 	copy(req.Name[:], name)
-	_, _, e := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.SIOCETHTOOL, uintptr(unsafe.Pointer(&req)))
-	if e != 0 {
-		return -int(e)
+	if _, _, e := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.SIOCETHTOOL, uintptr(unsafe.Pointer(&req))); e != 0 {
+		fmt.Fprintf(os.Stderr, "gvisor: ethtool query %#x on %s: %v\n", command, name, e)
+		return 0, -int(e)
 	}
-	return aggregationOffloadError(value.Data, 1<<15)
+	return value.Data, 0
+}
+
+// lroError refuses the ETHTOOL_GFLAGS of a NIC with LRO on.
+func lroError(name string, flags uint32) int {
+	if flags&(1<<15) != 0 { // ETH_FLAG_LRO
+		fmt.Fprintf(os.Stderr, "gvisor: %s has LRO on\n", name)
+		return -int(syscall.EOPNOTSUPP)
+	}
+	return 0
+}
+
+// NIC configuration belongs to the operator; checkOffloads refuses a NIC with
+// LRO on. TSO, GSO and GRO are the operator's choice, as with stock runsc.
+func checkOffloads(name string) int {
+	flags, n := ethtoolValue(name, unix.ETHTOOL_GFLAGS)
+	if n != 0 {
+		return n
+	}
+	return lroError(name, flags)
+}
+
+// hostGSO sets up the packet socket fd as runsc/sandbox/network.go createSocket
+// does: if the host's GSO is on, each frame carries a virtio-net header, which
+// names the size of the segments in it both ways, and hostGSO returns the
+// largest frame the interface takes. If it is off, it returns 0.
+func hostGSO(fd int, iface *net.Interface) (uint32, int) {
+	on, n := ethtoolValue(iface.Name, unix.ETHTOOL_GGSO)
+	if n != 0 || on == 0 {
+		return 0, n
+	}
+	if err := unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_VNET_HDR, 1); err != nil {
+		fmt.Fprintf(os.Stderr, "gvisor: setsockopt(PACKET_VNET_HDR): %v\n", err)
+		return 0, -int(err.(syscall.Errno))
+	}
+	size, err := gsoMaxSize(iface.Index)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gvisor: reading the largest GSO frame of %s: %v\n", iface.Name, err)
+		return 0, -int(syscall.EIO)
+	}
+	return size, 0
+}
+
+// gsoMaxSize reads an interface's IFLA_GSO_MAX_SIZE.
+func gsoMaxSize(index int) (uint32, error) {
+	table, err := syscall.NetlinkRIB(unix.RTM_GETLINK, unix.AF_UNSPEC)
+	if err != nil {
+		return 0, err
+	}
+	links, err := syscall.ParseNetlinkMessage(table)
+	if err != nil {
+		return 0, err
+	}
+	for _, link := range links {
+		if link.Header.Type != unix.RTM_NEWLINK || int(binary.NativeEndian.Uint32(link.Data[4:])) != index { // ifi_index
+			continue
+		}
+		attributes, err := syscall.ParseNetlinkRouteAttr(&link)
+		if err != nil {
+			return 0, err
+		}
+		for _, a := range attributes {
+			if a.Attr.Type == unix.IFLA_GSO_MAX_SIZE {
+				return binary.NativeEndian.Uint32(a.Value), nil
+			}
+		}
+	}
+	return 0, fmt.Errorf("the kernel names none for interface %d", index)
 }
 
 // maxMTU is the largest MTU whose frames fdbased's readv and recvmmsg
@@ -213,9 +252,24 @@ func reportSizes(s *stack.Stack) int {
 	return 0
 }
 
-// Match runsc's RecvMMsg dispatch and software GSO when host GSO is off.
-func linkOptions(fd, mtu int, address net.HardwareAddr) *fdbased.Options {
-	return &fdbased.Options{FDs: []int{fd}, MTU: uint32(mtu), EthernetHeader: true, Address: tcpip.LinkAddress(address), PacketDispatchMode: fdbased.RecvMMsg, GSOMaxSize: tcpip.GVisorGSOMaxSize, GVisorGSOEnabled: true, RXChecksumOffload: true}
+// linkOptions matches runsc's RecvMMsg dispatch and its GSO: the host's, with
+// frames of up to gsoMaxSize, or netstack's own if that is 0.
+func linkOptions(fd, mtu int, address net.HardwareAddr, gsoMaxSize uint32) *fdbased.Options {
+	opts := &fdbased.Options{FDs: []int{fd}, MTU: uint32(mtu), EthernetHeader: true, Address: tcpip.LinkAddress(address), PacketDispatchMode: fdbased.RecvMMsg, GSOMaxSize: gsoMaxSize, RXChecksumOffload: true}
+	if opts.GSOMaxSize == 0 {
+		opts.GSOMaxSize = tcpip.GVisorGSOMaxSize
+		opts.GVisorGSOEnabled = true
+	}
+	return opts
+}
+
+// reportGSO prints who cuts large segments and the largest one.
+func reportGSO(opts *fdbased.Options) {
+	by := "host"
+	if opts.GVisorGSOEnabled {
+		by = "software"
+	}
+	fmt.Fprintf(os.Stderr, "gvisor gso: by=%s max_size=%d\n", by, opts.GSOMaxSize)
 }
 
 func initDevice(device, address, gateway string) int {
@@ -260,10 +314,15 @@ func initDevice(device, address, gateway string) int {
 	if err = unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: uint16(protocol), Ifindex: iface.Index}); err != nil {
 		return fail(-int(err.(syscall.Errno)))
 	}
+	gsoMaxSize, n := hostGSO(fd, iface)
+	if n != 0 {
+		return fail(n)
+	}
 	if n := sizeBuffers(fd, device); n != 0 {
 		return fail(n)
 	}
-	opts := linkOptions(fd, iface.MTU, iface.HardwareAddr)
+	opts := linkOptions(fd, iface.MTU, iface.HardwareAddr, gsoMaxSize)
+	reportGSO(opts)
 	link, err := fdbased.New(opts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gvisor: fdbased link: %v\n", err)

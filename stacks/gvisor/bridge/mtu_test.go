@@ -371,8 +371,8 @@ func TestSACKAsStockRunsc(t *testing.T) {
 	}
 }
 
-// The bridge enables gVisor GSO as stock runsc does: the client endpoint takes
-// it, and netstack still cuts every segment to the MSS, so no frame on the link
+// Without the host's GSO the bridge enables gVisor's, as stock runsc does: the client
+// endpoint takes it, and netstack still cuts every segment to the MSS, so no frame on the link
 // exceeds the MTU plus the Ethernet header.
 func TestGvisorGSOAsStockRunsc(t *testing.T) {
 	for _, mtu := range []int{1500, 9000} {
