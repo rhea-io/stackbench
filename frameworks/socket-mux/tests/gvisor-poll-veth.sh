@@ -11,7 +11,7 @@ export GOMAXPROCS=1 GVISOR_INTERFACE=mux0 GVISOR_ADDRESS=10.0.0.1/24
 unset GVISOR_GATEWAY GVISOR_SEND_BUFFER GVISOR_RECEIVE_BUFFER
 exec unshare --user --map-root-user --net bash -euc '
     ip link add mux0 type veth peer name peer0
-    # The netstack refuses an interface that aggregates, and the peer must send it single segments.
+    # Single segments, both ways: the tests time and count them.
     for interface in mux0 peer0; do
         ethtool -K "$interface" tso off gso off gro off
         ip link set "$interface" up
