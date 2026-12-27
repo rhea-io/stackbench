@@ -527,6 +527,17 @@ ff_host_dup2(int oldfd, int newfd)
 }
 #endif /* FF_KERNEL_COEXIST */
 
+#ifdef NETSTACKBENCH_FIXED
+int ff_os_errno_value(int error)
+{
+    int saved = errno;
+    ff_os_errno(error);
+    int value = errno;
+    errno = saved;
+    return value;
+}
+#endif
+
 void ff_os_errno(int error)
 {
     switch (error) {

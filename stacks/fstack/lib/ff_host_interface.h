@@ -72,6 +72,9 @@ int ff_setenv(const char *name, const char *value);
 char *ff_getenv(const char *name);
 
 void ff_os_errno(int error);
+#ifdef NETSTACKBENCH_FIXED
+int ff_os_errno_value(int error);
+#endif
 
 int ff_in_pcbladdr(uint16_t family, void *faddr, uint16_t fport, void *laddr);
 

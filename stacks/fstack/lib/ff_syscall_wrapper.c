@@ -997,6 +997,31 @@ ff_getsockopt(int s, int level, int optname, void *optval,
         goto kern_fail;
     }
 
+#ifdef NETSTACKBENCH_FIXED
+    /* The Linux-facing option carries a host errno, not a FreeBSD errno. */
+    if (level == SOL_SOCKET && optname == SO_ERROR) {
+        int error;
+        socklen_t size = sizeof(error);
+        if (optlen == NULL || (optval == NULL && *optlen != 0)) {
+            rc = EFAULT;
+            goto kern_fail;
+        }
+        if ((int)*optlen < 0) {
+            rc = EINVAL;
+            goto kern_fail;
+        }
+        if ((rc = kern_getsockopt(curthread, s, level, optname,
+                &error, UIO_SYSSPACE, &size)))
+            goto kern_fail;
+        error = ff_os_errno_value(error);
+        size = MIN(*optlen, sizeof(error));
+        if (size)
+            memcpy(optval, &error, size);
+        *optlen = size;
+        return 0;
+    }
+#endif
+
     if ((rc = kern_getsockopt(curthread, s, level, optname,
             optval, UIO_USERSPACE, optlen)))
         goto kern_fail;
