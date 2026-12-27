@@ -52,6 +52,7 @@ static int global_init(int argc)
     char *address = getenv("GVISOR_ADDRESS");
     if (!device || !*device || !address || !*address) return fail(EINVAL);
     if (result(gvisor_set_send_buffer(getenv("GVISOR_SEND_BUFFER"))) < 0) return -1;
+    if (result(gvisor_set_receive_buffer(getenv("GVISOR_RECEIVE_BUFFER"))) < 0) return -1;
     if (result(gvisor_init(device, address, getenv("GVISOR_GATEWAY"))) < 0) return -1;
     controller = pthread_self();
     initialized = 1;

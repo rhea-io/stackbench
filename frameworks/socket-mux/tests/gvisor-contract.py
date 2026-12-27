@@ -18,7 +18,7 @@ def run(*args):
 with tempfile.TemporaryDirectory(prefix="gvisor-contract-") as temp:
     tmp = Path(temp)
     # Unexercised ABI calls fail explicitly instead of falling back to Linux.
-    special = {"set_send_buffer", "init", "fini", "socket", "fcntl", "epoll_create", "epoll_ctl", "epoll_wait", "close", "recv", "sendmsg"}
+    special = {"set_send_buffer", "set_receive_buffer", "init", "fini", "socket", "fcntl", "epoll_create", "epoll_ctl", "epoll_wait", "close", "recv", "sendmsg"}
     mocks = '#include <gvisor_netstack.h>\n#include <errno.h>\n'
     for result, name, args in re.findall(r"(int|ssize_t) gvisor_(\w+)\((.*?)\);", (SDK / "gvisor_netstack.h").read_text(), re.S):
         if name not in special:
@@ -37,10 +37,12 @@ with tempfile.TemporaryDirectory(prefix="gvisor-contract-") as temp:
 #include "stack_exec_backend.h"
 #define FD 100000003
 #define EP 100000005
-static int calls, fini, fini_error, wait_timeout, error, empty, yields, sized;
+static int calls, fini, fini_error, wait_timeout, error, empty, yields, sized, limited;
 static struct epoll_event saved;
 int gvisor_set_send_buffer(char *bytes)
 { assert(!calls); if(!bytes) { sized=0; return 0; } if(strcmp(bytes,"33554432")) return -EINVAL; sized=1; return 0; }
+int gvisor_set_receive_buffer(char *bytes)
+{ assert(!calls); if(!bytes) { limited=0; return 0; } if(strcmp(bytes,"131072")) return -EINVAL; limited=1; return 0; }
 int gvisor_init(char *dev, char *addr, char *gw)
 { assert(!strcmp(dev,"mock0") && !strcmp(addr,"192.0.2.2/24") && !gw); ++calls; return 0; }
 static int reporting;
@@ -74,17 +76,20 @@ static void worker(struct stack_worker *w,void *arg)
 int main(int argc,char **argv)
 {
     alarm(10);
-    char *send_buffer=argc>1 ? argv[1] : NULL;
+    char *send_buffer=argc>1 ? argv[1] : NULL, *receive_buffer=argc>2 ? argv[2] : NULL;
     struct mux_initializer init={.program="test"};
     ERROR(mux_init(&init),EINVAL);
     setenv("GVISOR_INTERFACE","mock0",1); setenv("GVISOR_ADDRESS","192.0.2.2/24",1);
     unsetenv("GVISOR_GATEWAY");
     init.argc=1; ERROR(mux_init(&init),EINVAL); init.argc=0;
-    /* The bridge's refusal of a send buffer ends the start-up before the stack is made. */
+    /* The bridge's refusal of a buffer ends the start-up before the stack is made. */
     setenv("GVISOR_SEND_BUFFER","32M",1); ERROR(mux_init(&init),EINVAL); assert(!calls);
+    unsetenv("GVISOR_SEND_BUFFER");
+    setenv("GVISOR_RECEIVE_BUFFER","128K",1); ERROR(mux_init(&init),EINVAL); assert(!calls);
     if(send_buffer) setenv("GVISOR_SEND_BUFFER",send_buffer,1); else unsetenv("GVISOR_SEND_BUFFER");
-    sized=!send_buffer;
-    assert(mux_init(&init)==0 && mux_backend==MUX_BACKEND_GVISOR && sized==!!send_buffer);
+    if(receive_buffer) setenv("GVISOR_RECEIVE_BUFFER",receive_buffer,1); else unsetenv("GVISOR_RECEIVE_BUFFER");
+    sized=!send_buffer; limited=!receive_buffer;
+    assert(mux_init(&init)==0 && mux_backend==MUX_BACKEND_GVISOR && sized==!!send_buffer && limited==!!receive_buffer);
     int before=calls;
     ERROR(mux_socket(AF_INET,SOCK_STREAM,0),EPERM); assert(calls==before);
     /* SPDK's native EAL threads initialize directly, without executor membership. */
@@ -134,14 +139,21 @@ int stack_worker_listen_epoll(struct stack_worker *w,int fd,int ep)
 { (void)w; assert(fd==FD && ep==EP); return 0; }
 void evmap_io_active_(struct event_base *base,int fd,short mask)
 { (void)base; assert(fd==FD && mask==EV_READ); ++activated; }
-int main(void)
+int main(int argc,char **argv)
 {
     alarm(10);
+    char *send_buffer=argc>1 ? argv[1] : NULL, *receive_buffer=argc>2 ? argv[2] : NULL;
     assert(stack_exec_backend_init("test",0,NULL)==-EINVAL);
     setenv("GVISOR_INTERFACE","mock0",1); setenv("GVISOR_ADDRESS","192.0.2.2/24",1);
     unsetenv("GVISOR_GATEWAY");
     assert(stack_exec_backend_init("test",1,NULL)==-EINVAL);
-    assert(!stack_exec_backend_init("test",0,NULL));
+    setenv("GVISOR_SEND_BUFFER","32M",1); assert(stack_exec_backend_init("test",0,NULL)==-EINVAL && !calls);
+    unsetenv("GVISOR_SEND_BUFFER");
+    setenv("GVISOR_RECEIVE_BUFFER","128K",1); assert(stack_exec_backend_init("test",0,NULL)==-EINVAL && !calls);
+    if(send_buffer) setenv("GVISOR_SEND_BUFFER",send_buffer,1);
+    if(receive_buffer) setenv("GVISOR_RECEIVE_BUFFER",receive_buffer,1); else unsetenv("GVISOR_RECEIVE_BUFFER");
+    sized=!send_buffer; limited=!receive_buffer;
+    assert(!stack_exec_backend_init("test",0,NULL) && sized==!!send_buffer && limited==!!receive_buffer);
     ERROR(lem_socket(AF_INET,SOCK_STREAM,0),EPERM);
     struct stack_worker_config config={.index=8,.cpu=-1};
     assert(!stack_exec_backend_thread_init(&config));
@@ -187,7 +199,7 @@ static void begin(char **argv)
 {
     alarm(10);
     scenario=argv[1]; reporting=1;
-    setenv("GVISOR_ADDRESS","192.0.2.2/24",1); unsetenv("GVISOR_GATEWAY"); unsetenv("GVISOR_SEND_BUFFER");
+    setenv("GVISOR_ADDRESS","192.0.2.2/24",1); unsetenv("GVISOR_GATEWAY"); unsetenv("GVISOR_SEND_BUFFER"); unsetenv("GVISOR_RECEIVE_BUFFER");
     if(is("no-init")) unsetenv("GVISOR_INTERFACE"); else setenv("GVISOR_INTERFACE","mock0",1);
 }
 '''
@@ -283,7 +295,6 @@ int main(int argc,char **argv) { assert(argc==3); begin(argv); return leave(stac
             assert (ended.stdout.split(), ended.returncode, ended.stderr) == (events.split(), status, message), \
                 (name, scenario, leave, ended)
         if not endings:
-            run(str(tmp / name))
-        if name == "socket":
-            run(str(tmp / name), "33554432")
+            for buffers in ([], ["33554432"], ["33554432", "131072"]):
+                run(str(tmp / name), *buffers)
         print(f"{name}: PASS")
