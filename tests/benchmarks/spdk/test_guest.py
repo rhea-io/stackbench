@@ -1108,9 +1108,7 @@ def c_bytes(text):
 def refuses_receive_buffer(source):
     """The errno with which the socket-mux adapter `source` (its text) refuses SO_RCVBUF, None where it has the
     option: it names SO_RCVBUF, or its mux_setsockopt has no refusal of its own for every option it does not
-    name (a guard of the options it takes, or its last statement), as where it hands them to the stack. An option
-    that no launcher's setting reaches (iip's buffer_option()) is none here."""
-    source = re.sub(r"/\* Only with socket_buffers\..*?^}\n", "", source, flags=re.M | re.S)
+    name (a guard of the options it takes, or its last statement), as where it hands them to the stack."""
     body = re.search(r"^int mux_setsockopt\([^)]*\)(?: try)?\s*(\{[^\n]*\}$|\{\n.*?^\})", source, re.M | re.S)
     assert body, "no mux_setsockopt"
     guard = re.search(r"if \((?:!\(level == |level != )[^;{}]*\)\s*(?:return fail|reject)\((E\w+)\);", body[1])
