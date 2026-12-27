@@ -1,13 +1,14 @@
 #ifndef MTCP_H
 #define MTCP_H
 
-#include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <sys/time.h>
 #include <sys/queue.h>
 #include <pthread.h>
-#include <linux/types.h>
-
+#ifndef DISABLE_DPDK
 #include <gmp.h>
+#endif
 
 #include "memory_mgt.h"
 #include "tcp_ring_buffer.h"
@@ -17,10 +18,14 @@
 #include "mtcp_api.h"
 #include "eventpoll.h"
 #include "addr_pool.h"
+#include "ps.h"
 #include "logger.h"
 #include "stat.h"
 #include "io_module.h"
 
+#ifdef ENABLE_ONVM
+#include "onvm_nflib.h"
+#endif
 
 #ifndef TRUE
 #define TRUE (1)
@@ -34,14 +39,13 @@
 #define ERROR (-1)
 #endif
 
-#define ETH_ALEN                        6
 #define ETHERNET_HEADER_LEN             14  // sizeof(struct ethhdr)
 #define IP_HEADER_LEN                   20  // sizeof(struct iphdr)
 #define TCP_HEADER_LEN                  20  // sizeof(struct tcphdr)
 #define TOTAL_TCP_HEADER_LEN            54  // total header length
 
 /* configurations */
-#define BACKLOG_SIZE                    (100*1024)
+#define BACKLOG_SIZE                    (10*1024)
 #define MAX_PKT_SIZE                    (2*1024)
 #define ETH_NUM                         MAX_DEVICES
 
@@ -69,7 +73,7 @@
 #define BLOCKING_SUPPORT                FALSE
 
 #ifndef MAX_CPUS
-#define MAX_CPUS                        32
+#define MAX_CPUS                        16
 #endif
 /*----------------------------------------------------------------------------*/
 /* Statistics */
@@ -107,48 +111,6 @@
 	     (var) && ((tvar) = TAILQ_NEXT((var), field), 1);		\
 	     (var) = (tvar))
 #endif
-
-static inline __sum16 ip_fast_csum(const void *iph, unsigned int ihl)
-{
-	unsigned int sum;
-
-	asm("  movl (%1), %0\n"
-	    "  subl $4, %2\n"
-	    "  jbe 2f\n"
-	    "  addl 4(%1), %0\n"
-	    "  adcl 8(%1), %0\n"
-	    "  adcl 12(%1), %0\n"
-	    "1: adcl 16(%1), %0\n"
-	    "  lea 4(%1), %1\n"
-	    "  decl %2\n"
-	    "  jne      1b\n"
-	    "  adcl $0, %0\n"
-	    "  movl %0, %2\n"
-	    "  shrl $16, %0\n"
-	    "  addw %w2, %w0\n"
-	    "  adcl $0, %0\n"
-	    "  notl %0\n"
-	    "2:"
-	    /* Since the input registers which are loaded with iph and ih
-	       are modified, we must also specify them as outputs, or gcc
-	       will assume they contain their original values. */
-	    : "=r" (sum), "=r" (iph), "=r" (ihl)
-	    : "1" (iph), "2" (ihl)
-	       : "memory");
-	return (__sum16)sum;
-}
-/*----------------------------------------------------------------------------*/
-struct mtcp_arg {
-	const char *config_file;
-	const char *arp_file;
-	const char *route_file;
-
-	int send_buffer;
-	int recv_buffer;
-	int mss;
-	int rx_descriptor;
-	int tx_descriptor;
-};
 /*----------------------------------------------------------------------------*/
 struct eth_table
 {
@@ -195,7 +157,7 @@ struct mtcp_config
 
 	/* route config */
 	struct route_table *rtable;		// routing table
-	struct route_table *gateway;
+	struct route_table *gateway;	
 	int routes;						// # of entries
 
 	/* arp config */
@@ -204,17 +166,14 @@ struct mtcp_config
 	int num_cores;
 	int num_mem_ch;
 	int max_concurrency;
+#ifndef DISABLE_DPDK
 	mpz_t _cpumask;
-
-	int rx_descriptor;
-	int tx_descriptor;
-
-	int mtu;
+#endif
 
 	int max_num_buffers;
 	int rcvbuf_size;
 	int sndbuf_size;
-
+	
 	int tcp_timewait;
 	int tcp_timeout;
 
@@ -222,9 +181,13 @@ struct mtcp_config
 	uint8_t multi_process;
 	uint8_t multi_process_is_master;
 
-	char target_hint_ip[32];
-	char target_hint_port[16];
-
+#ifdef ENABLE_ONVM
+	struct onvm_nf_local_ctx *nf_local_ctx;
+	/* onvm specific args */
+	uint16_t onvm_serv;
+  	uint16_t onvm_inst;
+  	uint16_t onvm_dest;
+#endif
 #if USE_CCP
     char     cc[CC_NAME];
 #endif
@@ -274,7 +237,7 @@ struct mtcp_manager
 	uint32_t flow_cnt;		/* number of concurrent flows */
 
 	struct mtcp_thread_context* ctx;
-
+	
 	/* variables related to logger */
 	int sp_fd;
 	log_thread_context* logger;
@@ -283,8 +246,6 @@ struct mtcp_manager
 
 	/* variables related to event */
 	struct mtcp_epoll *ep;
-	pthread_mutex_t epoll_lock;
-
 	uint32_t ts_last_event;
 
 	struct hashtable *listeners;
@@ -297,7 +258,7 @@ struct mtcp_manager
 	stream_queue_int *closeq_int;		/* internally maintained closeq */
 	stream_queue_t resetq;				/* streams need to reset */
 	stream_queue_int *resetq_int;		/* internally maintained resetq */
-
+	
 	stream_queue_t destroyq;				/* streams need to be destroyed */
 
 	struct mtcp_sender *g_sender;
@@ -347,15 +308,15 @@ struct mtcp_manager
 /*----------------------------------------------------------------------------*/
 typedef struct mtcp_manager* mtcp_manager_t;
 /*----------------------------------------------------------------------------*/
-mtcp_manager_t
+mtcp_manager_t 
 GetMTCPManager(mctx_t mctx);
 /*----------------------------------------------------------------------------*/
 struct mtcp_thread_context
 {
 	int cpu;
 	pthread_t thread;
-	uint8_t done:1,
-			exit:1,
+	uint8_t done:1, 
+			exit:1, 
 			interrupt:1;
 
 	struct mtcp_manager* mtcp_manager;

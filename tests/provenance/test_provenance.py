@@ -493,18 +493,18 @@ class RenderTest(RheaCase):
         self.assertEqual(self.joined(), ["ix/send_buffer -> TCP_SND_BUF: stale expected failure (c363): no longer an "
                                          "unjustified deviation"])
         self.set_value("ix", "send_buffer", "262144")
-        # A native-only deviation: the harness's mtcp.conf at 2048 RX descriptors, where the render passes 1024.
+        # A native-only deviation: the harness's mtcp.conf at 2 memory channels, where the render passes 4.
         native = self.copy.root / "launch/stacks/native.py"
         text = native.read_text()
-        self.assertEqual(text.count("\nrx_descriptor = 1024\n"), 1)
-        native.write_text(text.replace("\nrx_descriptor = 1024\n", "\nrx_descriptor = 2048\n"))
+        self.assertEqual(text.count("\nnum_mem_ch = 4\n"), 1)
+        native.write_text(text.replace("\nnum_mem_ch = 4\n", "\nnum_mem_ch = 2\n"))
         self.copy.json(PROVENANCE / "expected_failures.json", lambda e: e.append(
-            dict(stack="mtcp", setting="NIC RX ring descriptors", card="c348", mode="native")))
+            dict(stack="mtcp", setting="num_mem_ch", card="c348", mode="native")))
         self.assertEqual(self.joined(), [])
         self.assertEqual(self.copy.failures(), [])
         self.copy.json(PROVENANCE / "expected_failures.json", lambda e: [
-            x.pop("mode") for x in e if (x.get("stack"), x.get("setting")) == ("mtcp", "NIC RX ring descriptors")])
-        self.assertEqual(self.joined(), ["mtcp/NIC RX ring descriptors: stale expected failure (c348): no longer an "
+            x.pop("mode") for x in e if (x.get("stack"), x.get("setting")) == ("mtcp", "num_mem_ch")])
+        self.assertEqual(self.joined(), ["mtcp/num_mem_ch: stale expected failure (c348): no longer an "
                                          "unjustified deviation"])
         self.assertEqual(self.copy.failures(), [])
         self.copy.json(PROVENANCE / "expected_failures.json", lambda e: e[0].update(mode="both"))

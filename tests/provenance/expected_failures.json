@@ -62,6 +62,12 @@
  },
  {
   "stack": "mtcp",
+  "setting": "tcp_timeout",
+  "card": "c365",
+  "mode": "render"
+ },
+ {
+  "stack": "mtcp",
   "setting": "mtu -> MSS",
   "card": "c365",
   "mode": "render"

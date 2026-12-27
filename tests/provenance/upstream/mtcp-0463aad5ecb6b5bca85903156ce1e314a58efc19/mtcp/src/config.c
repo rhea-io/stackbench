@@ -11,7 +11,6 @@
 #include <ctype.h>
 #include <limits.h>
 
-#include "cpu.h"
 #include "mtcp.h"
 #include "config.h"
 #include "tcp_in.h"
@@ -26,8 +25,8 @@
 #define MAX_OPTLINE_LEN 			1024
 #define ALL_STRING 				"all"
 
-static const char *default_route_file = 		"config/route.conf";
-static const char *default_arp_file = 			"config/arp.conf";
+static const char *route_file = 		"config/route.conf";
+static const char *arp_file = 			"config/arp.conf";
 struct mtcp_manager *g_mtcp[MAX_CPUS] = 	{NULL};
 struct mtcp_config CONFIG = {
 	/* set default configuration */
@@ -37,15 +36,15 @@ struct mtcp_config CONFIG = {
 	.sndbuf_size	  =			-1,
 	.tcp_timeout	  =			TCP_TIMEOUT,
 	.tcp_timewait	  =			TCP_TIMEWAIT,
-	.num_mem_ch	  	=			0,
+	.num_mem_ch	  =			0,
 #if USE_CCP
 	.cc           	  =         		"reno\n",
 #endif
-	.rx_descriptor =			1024,
-	.tx_descriptor =			1024,
-	.mtu 			=			1500,
-	.target_hint_ip	=			"",
-	.target_hint_port =			"",
+#ifdef ENABLE_ONVM
+	.onvm_inst	  =			(uint16_t) -1,
+	.onvm_dest	  =			(uint16_t) -1,
+	.onvm_serv	  =			(uint16_t) -1
+#endif
 };
 addr_pool_t ap[ETH_NUM] = 			{NULL};
 static char port_list[MAX_OPTLINE_LEN] = 	"";
@@ -62,7 +61,7 @@ int devices_attached[MAX_DEVICES];
 static inline int
 mystrtol(const char *nptr, int base)
 {
-	long rval;
+	int rval;
 	char *endptr;
 
 	errno = 0;
@@ -82,7 +81,7 @@ mystrtol(const char *nptr, int base)
 	return rval;
 }
 /*----------------------------------------------------------------------------*/
-static int
+static int 
 GetIntValue(char* value)
 {
 	int ret = 0;
@@ -92,7 +91,7 @@ GetIntValue(char* value)
 	return ret;
 }
 /*----------------------------------------------------------------------------*/
-inline uint32_t
+inline uint32_t 
 MaskFromPrefix(int prefix)
 {
 	uint32_t mask = 0;
@@ -113,28 +112,51 @@ EnrollRouteTableEntry(char *optstr)
 {
 	char *daddr_s;
 	char *prefix;
+#ifdef DISABLE_NETMAP 
 	char *dev;
 	int i;
+#endif
 	int ifidx;
 	int ridx;
 	char *saveptr;
-
+ 
 	saveptr = NULL;
 	daddr_s = strtok_r(optstr, "/", &saveptr);
 	prefix = strtok_r(NULL, " ", &saveptr);
+#ifdef DISABLE_NETMAP
 	dev = strtok_r(NULL, "\n", &saveptr);
-
+#endif
 	assert(daddr_s != NULL);
 	assert(prefix != NULL);
+#ifdef DISABLE_NETMAP	
 	assert(dev != NULL);
+#endif
 
 	ifidx = -1;
-
-	for (i = 0; i < num_devices; i++) {
-		if (strcmp(CONFIG.eths[i].dev_name, dev))
-			continue;
-		ifidx = CONFIG.eths[i].ifindex;
-		break;
+	if (current_iomodule_func == &ps_module_func) {
+#ifndef DISABLE_PSIO		
+		for (i = 0; i < num_devices; i++) {
+			if (strcmp(dev, devices[i].name) != 0)
+				continue;
+			
+			ifidx = devices[i].ifindex;
+			break;
+		}
+		if (ifidx == -1) {
+			TRACE_CONFIG("Interface %s does not exist!\n", dev);
+			exit(4);
+		}
+#endif
+	} else if (current_iomodule_func == &dpdk_module_func ||
+		   current_iomodule_func == &onvm_module_func) {
+#ifndef DISABLE_DPDK
+		for (i = 0; i < num_devices; i++) {
+			if (strcmp(CONFIG.eths[i].dev_name, dev))
+				continue;
+			ifidx = CONFIG.eths[i].ifindex;
+			break;
+		}
+#endif
 	}
 
 	ridx = CONFIG.routes++;
@@ -150,30 +172,26 @@ EnrollRouteTableEntry(char *optstr)
 		TRACE_CONFIG("Prefix length should be between 0 - 32.\n");
 		exit(4);
 	}
-
+	
 	CONFIG.rtable[ridx].mask = MaskFromPrefix(CONFIG.rtable[ridx].prefix);
-	CONFIG.rtable[ridx].masked =
+	CONFIG.rtable[ridx].masked = 
 			CONFIG.rtable[ridx].daddr & CONFIG.rtable[ridx].mask;
 	CONFIG.rtable[ridx].nif = ifidx;
 
 	if (CONFIG.rtable[ridx].mask == 0) {
 		TRACE_CONFIG("Default Route GW set!\n");
 		CONFIG.gateway = &CONFIG.rtable[ridx];
-	}
+	}	
 }
 /*----------------------------------------------------------------------------*/
-int
-SetRoutingTableFromFile(const char* route_file)
+int 
+SetRoutingTableFromFile() 
 {
 #define ROUTES "ROUTES"
 
 	FILE *fc;
 	char optstr[MAX_OPTLINE_LEN];
 	int i;
-
-	if (route_file == NULL) {
-		route_file = default_route_file;
-	}
 
 	TRACE_CONFIG("Loading routing configurations from : %s\n", route_file);
 
@@ -187,7 +205,7 @@ SetRoutingTableFromFile(const char* route_file)
 	while (1) {
 		char *iscomment;
 		int num;
-
+  
 		if (fgets(optstr, MAX_OPTLINE_LEN, fc) == NULL)
 			break;
 
@@ -218,7 +236,7 @@ SetRoutingTableFromFile(const char* route_file)
 						    "always come as last entry!\n",
 						    route_file);
 					exit(EXIT_FAILURE);
-				}
+				}	
 			}
 		}
 	}
@@ -242,9 +260,9 @@ PrintRoutingTable()
 		m = (uint8_t *)&CONFIG.rtable[i].mask;
 		md = (uint8_t *)&CONFIG.rtable[i].masked;
 		TRACE_CONFIG("Destination: %u.%u.%u.%u/%d, Mask: %u.%u.%u.%u, "
-				"Masked: %u.%u.%u.%u, Route: ifdx-%d\n",
-				da[0], da[1], da[2], da[3], CONFIG.rtable[i].prefix,
-				m[0], m[1], m[2], m[3], md[0], md[1], md[2], md[3],
+				"Masked: %u.%u.%u.%u, Route: ifdx-%d\n", 
+				da[0], da[1], da[2], da[3], CONFIG.rtable[i].prefix, 
+				m[0], m[1], m[2], m[3], md[0], md[1], md[2], md[3], 
 				CONFIG.rtable[i].nif);
 	}
 	if (CONFIG.routes == 0)
@@ -283,7 +301,7 @@ ParseMACAddress(unsigned char *haddr, char *haddr_str)
 	}
 }
 /*----------------------------------------------------------------------------*/
-int
+int 
 ParseIPAddress(uint32_t *ip_addr, char *ip_str)
 {
 	if (ip_str == NULL) {
@@ -297,12 +315,12 @@ ParseIPAddress(uint32_t *ip_addr, char *ip_str)
 		*ip_addr = 0;
 		return -1;
 	}
-
+	
 	return 0;
 }
 /*----------------------------------------------------------------------------*/
 int
-SetRoutingTable(const char *route_file)
+SetRoutingTable() 
 {
 	int i, ridx;
 	unsigned int c;
@@ -310,42 +328,42 @@ SetRoutingTable(const char *route_file)
 	CONFIG.routes = 0;
 	CONFIG.rtable = (struct route_table *)
 			calloc(MAX_ROUTE_ENTRY, sizeof(struct route_table));
-	if (!CONFIG.rtable)
+	if (!CONFIG.rtable) 
 		exit(EXIT_FAILURE);
 
 	/* set default routing table */
 	for (i = 0; i < CONFIG.eths_num; i ++) {
-
+		
 		ridx = CONFIG.routes++;
 		CONFIG.rtable[ridx].daddr = CONFIG.eths[i].ip_addr & CONFIG.eths[i].netmask;
-
+		
 		CONFIG.rtable[ridx].prefix = 0;
 		c = CONFIG.eths[i].netmask;
 		while ((c = (c >> 1))){
 			CONFIG.rtable[ridx].prefix++;
 		}
 		CONFIG.rtable[ridx].prefix++;
-
+		
 		CONFIG.rtable[ridx].mask = CONFIG.eths[i].netmask;
 		CONFIG.rtable[ridx].masked = CONFIG.rtable[ridx].daddr;
 		CONFIG.rtable[ridx].nif = CONFIG.eths[ridx].ifindex;
 	}
 
 	/* set additional routing table */
-	SetRoutingTableFromFile(route_file);
+	SetRoutingTableFromFile();
 
 	return 0;
 }
 /*----------------------------------------------------------------------------*/
 void
-PrintInterfaceInfo()
+PrintInterfaceInfo() 
 {
 	int i;
-
+		
 	/* print out process start information */
 	TRACE_CONFIG("Interfaces:\n");
 	for (i = 0; i < CONFIG.eths_num; i++) {
-
+			
 		uint8_t *da = (uint8_t *)&CONFIG.eths[i].ip_addr;
 		uint8_t *nm = (uint8_t *)&CONFIG.eths[i].netmask;
 
@@ -353,8 +371,8 @@ PrintInterfaceInfo()
 				"hwaddr: %02X:%02X:%02X:%02X:%02X:%02X, "
 				"ipaddr: %u.%u.%u.%u, "
 				"netmask: %u.%u.%u.%u\n",
-				CONFIG.eths[i].dev_name,
-				CONFIG.eths[i].ifindex,
+				CONFIG.eths[i].dev_name, 
+				CONFIG.eths[i].ifindex, 
 				CONFIG.eths[i].haddr[0],
 				CONFIG.eths[i].haddr[1],
 				CONFIG.eths[i].haddr[2],
@@ -381,7 +399,7 @@ EnrollARPTableEntry(char *optstr)
 	int idx;
 
 	char *saveptr;
-
+	
 	saveptr = NULL;
 	dip_s = strtok_r(optstr, "/", &saveptr);
 	prefix_s = strtok_r(NULL, " ", &saveptr);
@@ -406,7 +424,7 @@ EnrollARPTableEntry(char *optstr)
 	CONFIG.arp.entry[idx].prefix = prefix;
 	ParseIPAddress(&CONFIG.arp.entry[idx].ip, dip_s);
 	ParseMACAddress(CONFIG.arp.entry[idx].haddr, daddr_s);
-
+	
 	dip_mask = MaskFromPrefix(prefix);
 	CONFIG.arp.entry[idx].ip_mask = dip_mask;
 	CONFIG.arp.entry[idx].ip_masked = CONFIG.arp.entry[idx].ip & dip_mask;
@@ -430,8 +448,8 @@ EnrollARPTableEntry(char *optstr)
 */
 }
 /*----------------------------------------------------------------------------*/
-int
-LoadARPTable(const char *arp_file)
+int 
+LoadARPTable()
 {
 #define ARP_ENTRY "ARP_ENTRY"
 
@@ -439,10 +457,6 @@ LoadARPTable(const char *arp_file)
 	char optstr[MAX_OPTLINE_LEN];
 	int numEntry = 0;
 	int hasNumEntry = 0;
-
-	if (arp_file == NULL) {
-		arp_file = default_arp_file;
-	}
 
 	TRACE_CONFIG("Loading ARP table from : %s\n", arp_file);
 
@@ -493,7 +507,7 @@ LoadARPTable(const char *arp_file)
 			hasNumEntry = 1;
 		} else {
 			if (numEntry <= 0) {
-				fprintf(stderr,
+				fprintf(stderr, 
 						"Error in arp.conf: more entries than "
 						"are specifed, entry=%s\n", p);
 				exit(EXIT_FAILURE);
@@ -506,7 +520,7 @@ LoadARPTable(const char *arp_file)
 	fclose(fc);
 	return 0;
 }
-/*----------------------------------------------------------------------------*/
+/*----------------------------------------------------------------------------*/	
 static int
 SetMultiProcessSupport(char *multiprocess_details)
 {
@@ -522,7 +536,7 @@ SetMultiProcessSupport(char *multiprocess_details)
 	}
 	CONFIG.multi_process = mystrtol(sample, 10);
 	TRACE_CONFIG("Loading multi-process configuration: %d\n",
-		     CONFIG.multi_process);
+		     CONFIG.multi_process);	
 	return 0;
 }
 /*----------------------------------------------------------------------------*/
@@ -538,7 +552,7 @@ SaveInterfaceStatList(char *dev_name_list)
 	strcpy(port_stat_list, dev_name_list);
 }
 /*----------------------------------------------------------------------------*/
-static int
+static int 
 ParseConfiguration(char *line)
 {
 	char optstr[MAX_OPTLINE_LEN];
@@ -567,15 +581,16 @@ ParseConfiguration(char *line)
 			TRACE_CONFIG("Number of cores should be larger than 0.\n");
 			return -1;
 		}
-		if (CONFIG.num_cores > GetNumCPUs()) {
-			TRACE_CONFIG("Number of cores (%d) should be smaller than "
-					"# physical CPU cores (%d).\n", CONFIG.num_cores, GetNumCPUs());
+		if (CONFIG.num_cores > num_cpus) {
+			TRACE_CONFIG("Number of cores should be smaller than "
+					"# physical CPU cores.\n");
 			return -1;
 		}
 		num_cpus = CONFIG.num_cores;
 	} else if (strcmp(p, "core_mask") == 0) {
-		printf("read config mask settings p: %s, q: %s\n", p, q);
+#ifndef DISABLE_DPDK
 		mpz_set_str(CONFIG._cpumask, q, 16);
+#endif
 	} else if (strcmp(p, "max_concurrency") == 0) {
 		CONFIG.max_concurrency = mystrtol(q, 10);
 		if (CONFIG.max_concurrency < 0) {
@@ -618,12 +633,21 @@ ParseConfiguration(char *line)
 		else
 			SaveInterfaceInfo(line + strlen(p) + 1);
 	} else if (strcmp(p, "io") == 0) {
+		AssignIOModule(q);
 		if (CheckIOModuleAccessPermissions() == -1) {
 			TRACE_CONFIG("[CAUTION] Run the app as root!\n");
 			exit(EXIT_FAILURE);
 		}
 	} else if (strcmp(p, "num_mem_ch") == 0) {
 		CONFIG.num_mem_ch = mystrtol(q, 10);
+#ifdef ENABLE_ONVM
+	} else if (strcmp(p, "onvm_inst") == 0) {
+		CONFIG.onvm_inst = mystrtol(q, 10);
+	} else if (strcmp(p, "onvm_serv") == 0) {
+		CONFIG.onvm_serv = mystrtol(q, 10);
+	} else if (strcmp(p, "onvm_dest") == 0) {
+		CONFIG.onvm_dest = mystrtol(q, 10);
+#endif
 	} else if (strcmp(p, "multiprocess") == 0) {
 		SetMultiProcessSupport(line + strlen(p) + 1);
     } else if (strcmp(p, "cc") == 0) {
@@ -635,17 +659,8 @@ ParseConfiguration(char *line)
         TRACE_CONFIG("[WARNING] 'cc' option provided, but CCP not enabled. define USE_CCP!\n");
         exit(EXIT_FAILURE);
 #endif
-    } else if (strcmp(p, "rx_descriptor") == 0) {
-			CONFIG.rx_descriptor = mystrtol(q, 10);
-	} else if (strcmp(p, "tx_descriptor") == 0) {
-			CONFIG.tx_descriptor = mystrtol(q, 10);
-	} else if (strcmp(p, "mtu") == 0) {
-			CONFIG.mtu = mystrtol(q, 10);
-	} else if (strcmp(p, "target_hint_ip") == 0) {
-			strcpy(CONFIG.target_hint_ip, q);
-	} else if (strcmp(p, "target_hint_port") == 0) {
-			strcpy(CONFIG.target_hint_port, q);
-	} else {
+
+    } else {
 		TRACE_CONFIG("Unknown option type: %s\n", line);
 		return -1;
 	}
@@ -653,7 +668,7 @@ ParseConfiguration(char *line)
 	return 0;
 }
 /*----------------------------------------------------------------------------*/
-int
+int 
 LoadConfiguration(const char *fname)
 {
 	FILE *fp;
@@ -670,8 +685,9 @@ LoadConfiguration(const char *fname)
 		return -1;
 	}
 
+#ifndef DISABLE_DPDK
 	mpz_init(CONFIG._cpumask);
-
+#endif
 	while (1) {
 		char *p;
 		char *temp;
@@ -710,24 +726,21 @@ LoadConfiguration(const char *fname)
 	/* if sndbuf & rcvbuf are not set, rcvbuf = sndbuf = 8192 */
 	if (CONFIG.rcvbuf_size == -1 && CONFIG.sndbuf_size == -1)
 		CONFIG.sndbuf_size = CONFIG.rcvbuf_size = 8192;
-
+	
 	return SetNetEnv(port_list, port_stat_list);
-
+	
 	return 0;
 }
 /*----------------------------------------------------------------------------*/
-void
+void 
 PrintConfiguration()
 {
 	int i;
-	char cpumaskbuf[32] = "";
 
 	TRACE_CONFIG("Configurations:\n");
 	TRACE_CONFIG("Number of CPU cores available: %d\n", num_cpus);
 	TRACE_CONFIG("Number of CPU cores to use: %d\n", CONFIG.num_cores);
-	gmp_sprintf(cpumaskbuf, "%ZX", CONFIG._cpumask);
-	TRACE_CONFIG("CPU masks to use: %s\n", cpumaskbuf);
-	TRACE_CONFIG("Maximum number of concurrency per core: %d\n",
+	TRACE_CONFIG("Maximum number of concurrency per core: %d\n", 
 			CONFIG.max_concurrency);
 	if (CONFIG.multi_process == 1) {
 		TRACE_CONFIG("Multi-process support is enabled\n");
@@ -736,18 +749,18 @@ PrintConfiguration()
 		else
 			TRACE_CONFIG("Current core is not master (for multi-process)\n");
 	}
-	TRACE_CONFIG("Maximum number of preallocated buffers per core: %d\n",
+	TRACE_CONFIG("Maximum number of preallocated buffers per core: %d\n", 
 			CONFIG.max_num_buffers);
 	TRACE_CONFIG("Receive buffer size: %d\n", CONFIG.rcvbuf_size);
 	TRACE_CONFIG("Send buffer size: %d\n", CONFIG.sndbuf_size);
 
 	if (CONFIG.tcp_timeout > 0) {
-		TRACE_CONFIG("TCP timeout seconds: %d\n",
+		TRACE_CONFIG("TCP timeout seconds: %d\n", 
 				USEC_TO_SEC(CONFIG.tcp_timeout * TIME_TICK));
 	} else {
 		TRACE_CONFIG("TCP timeout check disabled.\n");
 	}
-	TRACE_CONFIG("TCP timewait seconds: %d\n",
+	TRACE_CONFIG("TCP timewait seconds: %d\n", 
 			USEC_TO_SEC(CONFIG.tcp_timewait * TIME_TICK));
 	TRACE_CONFIG("NICs to print statistics:");
 	for (i = 0; i < CONFIG.eths_num; i++) {

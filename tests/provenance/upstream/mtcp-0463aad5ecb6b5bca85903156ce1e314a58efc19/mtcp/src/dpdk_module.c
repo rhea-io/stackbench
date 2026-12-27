@@ -1,13 +1,6 @@
 /* for io_module_func def'ns */
-#include "cpu.h"
-#include "rte_build_config.h"
-#include "rte_byteorder.h"
-#include "rte_ether.h"
-#include "rte_lcore.h"
-#include "rte_tcp.h"
-#include <stdint.h>
-#include <stdio.h>
-
+#include "io_module.h"
+#ifndef DISABLE_DPDK
 /* for mtcp related def'ns */
 #include "mtcp.h"
 /* for errno */
@@ -23,7 +16,7 @@
 /* for delay funcs */
 #include <rte_cycles.h>
 #include <rte_errno.h>
-#include <rte_gro.h>
+#define ENABLE_STATS_IOCTL		1
 #ifdef ENABLE_STATS_IOCTL
 /* for close */
 #include <unistd.h>
@@ -39,25 +32,23 @@
 /* for ip defragging */
 #include <rte_ip_frag.h>
 #endif
-
+/* for ioctl funcs */
+#include <dpdk_iface_common.h>
 /* for retrieving rte version(s) */
 #include <rte_version.h>
-#include <rte_flow.h>
 /*----------------------------------------------------------------------------*/
 /* Essential macros */
 #define MAX_RX_QUEUE_PER_LCORE		MAX_CPUS
 #define MAX_TX_QUEUE_PER_PORT		MAX_CPUS
 
 #ifdef ENABLELRO
-#define BUF_SIZE				16384
+#define BUF_SIZE			16384
 #else
-// #define BUF_SIZE				2048
-#define BUF_SIZE				16384
+#define BUF_SIZE			2048
 #endif /* !ENABLELRO */
-#define MBUF_SIZE 				(BUF_SIZE + sizeof(struct rte_mbuf) + RTE_PKTMBUF_HEADROOM)
-#define NB_MBUF					16384
+#define MBUF_SIZE 			(BUF_SIZE + sizeof(struct rte_mbuf) + RTE_PKTMBUF_HEADROOM)
+#define NB_MBUF				8192
 #define MEMPOOL_CACHE_SIZE		256
-
 #ifdef ENFORCE_RX_IDLE
 #define RX_IDLE_ENABLE			1
 #define RX_IDLE_TIMEOUT			1	/* in micro-seconds */
@@ -85,6 +76,12 @@
 #define MAX_PKT_BURST			64/*128*/
 
 /*
+ * Configurable number of RX/TX ring descriptors
+ */
+#define RTE_TEST_RX_DESC_DEFAULT	128
+#define RTE_TEST_TX_DESC_DEFAULT	128
+
+/*
  * Ethernet frame overhead
  */
 
@@ -96,6 +93,8 @@
 #define ETHER_OVR			(RTE_ETHER_CRC_LEN + ETHER_PREAMBLE + ETHER_IFG)
 #endif
 
+static const uint16_t nb_rxd = 		RTE_TEST_RX_DESC_DEFAULT;
+static const uint16_t nb_txd = 		RTE_TEST_TX_DESC_DEFAULT;
 /*----------------------------------------------------------------------------*/
 /* packet memory pools for storing packet bufs */
 static struct rte_mempool *pktmbuf_pool[MAX_CPUS] = {NULL};
@@ -110,34 +109,24 @@ static struct rte_eth_dev_info dev_info[RTE_MAX_ETHPORTS];
 
 static struct rte_eth_conf port_conf = {
 	.rxmode = {
-#if RTE_VERSION < RTE_VERSION_NUM(21, 11, 0, 0)
 		.mq_mode	= 	ETH_MQ_RX_RSS,
-#else
-		.mq_mode	=	RTE_ETH_MQ_RX_RSS,
-#endif
 #if RTE_VERSION < RTE_VERSION_NUM(19, 8, 0, 0)
 		.max_rx_pkt_len = 	ETHER_MAX_LEN,
-#elseif RTE_VERSION < RTE_VERSION_NUM(21, 11, 0, 0)
-		.max_rx_pkt_len = 	RTE_ETHER_MAX_LEN,
 #else
-		// .mtu = RTE_ETHER_MAX_LEN,
-		.mtu = RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN + 9000,
+		.max_rx_pkt_len = 	RTE_ETHER_MAX_LEN,
 #endif
 #if RTE_VERSION > RTE_VERSION_NUM(17, 8, 0, 0)
 		.offloads	=	(
 #if RTE_VERSION < RTE_VERSION_NUM(18, 5, 0, 0)
 					 DEV_RX_OFFLOAD_CRC_STRIP |
 #endif /* !18.05 */
-#if RTE_VERSION < RTE_VERSION_NUM(21, 11, 0, 0)
 					 DEV_RX_OFFLOAD_CHECKSUM
-#else
-					 RTE_ETH_RX_OFFLOAD_CHECKSUM
-#endif
 #ifdef ENABLELRO
 					 | DEV_RX_OFFLOAD_TCP_LRO
 #endif
 					 ),
 #endif /* !17.08 */
+		.split_hdr_size = 	0,
 #if RTE_VERSION < RTE_VERSION_NUM(18, 5, 0, 0)
 		.header_split   = 	0, /**< Header Split disabled */
 		.hw_ip_checksum = 	1, /**< IP checksum offload enabled */
@@ -151,26 +140,14 @@ static struct rte_eth_conf port_conf = {
 	},
 	.rx_adv_conf = {
 		.rss_conf = {
-#if RTE_VERSION < RTE_VERSION_NUM(21, 11, 0, 0)
+			.rss_key = 	NULL,
 			.rss_hf = 	ETH_RSS_TCP | ETH_RSS_UDP |
 					ETH_RSS_IP | ETH_RSS_L2_PAYLOAD
-#else
-			.rss_hf = 	RTE_ETH_RSS_TCP | RTE_ETH_RSS_UDP |
-					RTE_ETH_RSS_IP
-#endif
 		},
 	},
 	.txmode = {
-#if RTE_VERSION < RTE_VERSION_NUM(21, 11, 0, 0)
 		.mq_mode = 		ETH_MQ_TX_NONE,
-#else
-		.mq_mode = 		RTE_ETH_MQ_TX_NONE,
-#endif
-#if RTE_VERSION >= RTE_VERSION_NUM(21, 11, 0, 0)
-		.offloads	=	(RTE_ETH_TX_OFFLOAD_IPV4_CKSUM |
-					 RTE_ETH_TX_OFFLOAD_UDP_CKSUM |
-					 RTE_ETH_TX_OFFLOAD_TCP_CKSUM)
-#elif RTE_VERSION >= RTE_VERSION_NUM(18, 5, 0, 0)
+#if RTE_VERSION >= RTE_VERSION_NUM(18, 5, 0, 0)
 		.offloads	=	(DEV_TX_OFFLOAD_IPV4_CKSUM |
 					 DEV_TX_OFFLOAD_UDP_CKSUM |
 					 DEV_TX_OFFLOAD_TCP_CKSUM)
@@ -375,9 +352,9 @@ dpdk_send_pkts(struct mtcp_thread_context *ctxt, int ifidx)
 				ss.rmiss = stats.imissed;
 				ss.rerr = stats.ierrors;
 				ss.terr = stats.oerrors;
-			} else
+			} else 
 				ss.rmiss = ss.rerr = ss.terr = 0;
-
+			
 			ss.tx_pkts = mtcp->nstat.tx_packets[ifidx];
 			ss.tx_bytes = mtcp->nstat.tx_bytes[ifidx];
 			ss.rx_pkts = mtcp->nstat.rx_packets[ifidx];
@@ -486,76 +463,12 @@ dpdk_recv_pkts(struct mtcp_thread_context *ctxt, int ifidx)
 	int portid = CONFIG.eths[ifidx].ifindex;
 	ret = rte_eth_rx_burst((uint8_t)portid, ctxt->cpu,
 			       dpc->pkts_burst, MAX_PKT_BURST);
-
-	/*
-	for (int i = 0; i < ret; i++) {
-		int guess_target = ((dpc->pkts_burst[i]->hash.rss % 512) % 9);
-		printf("netdev: core (%d) gets packet with rss %u (guess target: %u, %s)\n", ctxt->cpu, dpc->pkts_burst[i]->hash.rss, guess_target, ctxt->cpu == guess_target ? "right" : "wrong");
-	}
-	*/
-
-#ifdef NETDEV_GRO
-	int gro_ret = 0;
-
-	if (ret > 0) {
-		const struct rte_gro_param param = {
-			.gro_types = RTE_GRO_TCP_IPV4,
-			.max_flow_num = 4,
-			.max_item_per_flow = 32
-		};
-
-		for (int i = 0; i < ret; i++) {
-			dpc->pkts_burst[i]->l2_len = RTE_ETHER_HDR_LEN;
-			struct rte_ipv4_hdr* ip_hdr = rte_pktmbuf_mtod_offset(dpc->pkts_burst[i], struct rte_ipv4_hdr *, RTE_ETHER_HDR_LEN);
-			dpc->pkts_burst[i]->l3_len = rte_ipv4_hdr_len(ip_hdr);
-			struct rte_tcp_hdr* tcp = rte_pktmbuf_mtod_offset(dpc->pkts_burst[i], struct rte_tcp_hdr*, RTE_ETHER_HDR_LEN + rte_ipv4_hdr_len(ip_hdr));
-			dpc->pkts_burst[i]->l4_len = (tcp->data_off >> 2);
-
-			// printf("sent seq: %u, ack: %u, data off: %u, len: %u, l3 len: %u, l4 len: %u \n", rte_be_to_cpu_32(tcp->sent_seq), rte_be_to_cpu_32(tcp->recv_ack), tcp->data_off >> 4, dpc->pkts_burst[i]->pkt_len, dpc->pkts_burst[i]->l3_len, dpc->pkts_burst[i]->l4_len);
-		}
-
-		gro_ret = rte_gro_reassemble_burst(dpc->pkts_burst, ret, &param);
-
-		// printf("\t compact %d packets to %d packets \n", ret, gro_ret);
-	}
-
-	uint32_t sequences[MAX_PKT_BURST] = {};
-
-	for (int i = 0; i < gro_ret; i++) {
-		struct rte_ipv4_hdr* ip_hdr = rte_pktmbuf_mtod_offset(dpc->pkts_burst[i], struct rte_ipv4_hdr *, RTE_ETHER_HDR_LEN);
-		struct rte_tcp_hdr* tcp = rte_pktmbuf_mtod_offset(dpc->pkts_burst[i], struct rte_tcp_hdr*, RTE_ETHER_HDR_LEN + rte_ipv4_hdr_len(ip_hdr));
-		sequences[i] = rte_be_to_cpu_32(tcp->sent_seq);
-		// printf("\t after merge, sent seq: %u, ack: %u, len: %u \n", rte_be_to_cpu_32(tcp->sent_seq), rte_be_to_cpu_32(tcp->recv_ack), dpc->pkts_burst[i]->pkt_len);
-	}
-
-	for (int i = 1; i < gro_ret; i++) {
-		uint32_t sequence = sequences[i];
-		struct rte_mbuf* buf = dpc->pkts_burst[i];
-
-		int j = i - 1;
-
-		while((j >= 0 && sequences[j] > sequence)) {
-			sequences[j + 1] = sequences[j];
-			dpc->pkts_burst[j + 1] = dpc->pkts_burst[j];
-			j = j - 1;
-		}
-
-		sequences[j + 1] = sequence;
-		dpc->pkts_burst[j + 1]  = buf;
-	}
-#endif
-
 #ifdef RX_IDLE_ENABLE
 	dpc->rx_idle = (likely(ret != 0)) ? 0 : dpc->rx_idle + 1;
 #endif
-
-#ifdef NETDEV_GRO
-	dpc->rmbufs[ifidx].len = gro_ret;
-	return gro_ret;
-#else
 	dpc->rmbufs[ifidx].len = ret;
+
 	return ret;
-#endif
 }
 /*----------------------------------------------------------------------------*/
 #ifdef IP_DEFRAG
@@ -621,7 +534,7 @@ dpdk_get_rptr(struct mtcp_thread_context *ctxt, int ifidx, int index, uint16_t *
 	dpc->rmbufs[ifidx].m_table[index] = m;
 
 	/* verify checksum values from ol_flags */
-	if ((m->ol_flags & (RTE_MBUF_F_RX_L4_CKSUM_BAD | RTE_MBUF_F_RX_IP_CKSUM_BAD)) != 0) {
+	if ((m->ol_flags & (PKT_RX_L4_CKSUM_BAD | PKT_RX_IP_CKSUM_BAD)) != 0) {
 		TRACE_ERROR("%s(%p, %d, %d): mbuf with invalid checksum: "
 			    "%p(%lu);\n",
 			    __func__, ctxt, ifidx, index, m, m->ol_flags);
@@ -695,7 +608,7 @@ check_all_ports_link_status(uint8_t port_num, uint32_t port_mask)
 					printf("Port %d Link Up - speed %u "
 						"Mbps - %s\n", (uint8_t)portid,
 						(unsigned)link.link_speed,
-				(link.link_duplex == RTE_ETH_LINK_FULL_DUPLEX) ?
+				(link.link_duplex == ETH_LINK_FULL_DUPLEX) ?
 					("full-duplex") : ("half-duplex\n"));
 				else
 					printf("Port %d Link Down\n",
@@ -726,61 +639,6 @@ check_all_ports_link_status(uint8_t port_num, uint32_t port_mask)
 	}
 }
 /*----------------------------------------------------------------------------*/
-int
-dpdk_dev_port_affinity(int core, int16_t port) {
-	struct rte_flow_attr attr = {};
-	struct rte_flow_item pattern_chain[3] = {};
-	struct rte_flow_action action_chain[3] = {};
-	struct rte_flow* flow;
-	struct rte_flow_action_queue queue_action;
-	struct rte_flow_action_mark mark_action;
-	struct rte_flow_error error;
-
-	fprintf(stderr, "direct traffic to port %d to core %d only\n", RTE_LE16(port), core);
-
-	attr.group = 0;
-	attr.ingress = 1;
-	attr.egress = 0;
-	attr.transfer = 0;
-	attr.priority = 1;
-
-	pattern_chain[0].type = RTE_FLOW_ITEM_TYPE_IPV4;
-	pattern_chain[0].spec = NULL;
-	pattern_chain[0].mask = NULL;
-
-	struct rte_flow_item_tcp tcp_spec = {};
-	struct rte_flow_item_tcp tcp_mask = {};
-	tcp_spec.hdr.dst_port = port;
-	tcp_mask.hdr.dst_port = RTE_BE16(0xFFFF);
-	pattern_chain[1].type = RTE_FLOW_ITEM_TYPE_TCP;
-	pattern_chain[1].spec = &tcp_spec;
-	pattern_chain[1].mask = &tcp_mask;
-
-	pattern_chain[2].type = RTE_FLOW_ITEM_TYPE_END;
-	pattern_chain[2].spec = NULL;
-	pattern_chain[2].mask = NULL;
-
-	// XXX: assume that each core is assigned a queue id identical to its core id.
-	queue_action.index = core;
-	action_chain[0].type = RTE_FLOW_ACTION_TYPE_QUEUE;
-	action_chain[0].conf = &queue_action;
-
-	action_chain[1].type = RTE_FLOW_ACTION_TYPE_END;
-	action_chain[1].conf = NULL;
-
-	if (rte_flow_validate(0, &attr, pattern_chain, action_chain, &error)) {
-		fprintf(stderr, "flow rule validation error due to %s. rte_flow reports: %d and complains: %s\n", rte_strerror(rte_errno), error.type, error.message);
-		perror("");
-	}
-
-	flow = rte_flow_create(0, &attr, pattern_chain, action_chain, &error);
-
-	if (!flow) {
-		fprintf(stderr, "unable to create flow due to %s. rte_flow reports: %d and complains: %s\n", rte_strerror(rte_errno), error.type, error.message);
-		return -1;
-	}
-	return 0;
-}
 void
 dpdk_load_module(void)
 {
@@ -788,32 +646,20 @@ dpdk_load_module(void)
 	/* for Ethernet flow control settings */
 	struct rte_eth_fc_conf fc_conf;
 	/* setting the rss key */
+	static uint8_t key[] = {
+		0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, /* 10 */
+		0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, /* 20 */
+		0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, /* 30 */
+		0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, /* 40 */
+		0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, /* 50 */
+		0x05, 0x05  /* 60 - 8 */
+	};
 
-
-	// static uint8_t key[] = {
-	// 		0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, /* 10 */
-	// 		0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, /* 20 */
-	// 		0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, /* 30 */
-	// 		0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, /* 40 */
-	// 		0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, /* 50 */
-	// 		0x05, 0x05  /* 60 - 8 */
-	// };
-
-
-	// port_conf.rx_adv_conf.rss_conf.rss_key = (uint8_t *)key;
-	// port_conf.rx_adv_conf.rss_conf.rss_key_len = sizeof(key);
+	port_conf.rx_adv_conf.rss_conf.rss_key = (uint8_t *)key;
+	port_conf.rx_adv_conf.rss_conf.rss_key_len = sizeof(key);
 
 	if (!CONFIG.multi_process || (CONFIG.multi_process && CONFIG.multi_process_is_master)) {
-		rxlcore_id = 0;
-		while (rxlcore_id != RTE_MAX_LCORE) {
-			if (!rte_lcore_is_enabled(rxlcore_id) || rxlcore_id == 0) {
-				printf("lcore %d is not enabled, skip...\n", rxlcore_id);
-				rxlcore_id = rte_get_next_lcore(rxlcore_id, 0, 0);
-				continue;
-			}
-
-			printf("lcore %d is enabled, initialize...\n", rxlcore_id);
-
+		for (rxlcore_id = 0; rxlcore_id < CONFIG.num_cores; rxlcore_id++) {
 			char name[RTE_MEMPOOL_NAMESIZE];
 			uint32_t nb_mbuf;
 			sprintf(name, "mbuf_pool-%d", rxlcore_id);
@@ -834,9 +680,8 @@ dpdk_load_module(void)
 
 			nb_mbuf = RTE_MAX(nb_mbuf, (uint32_t)NB_MBUF);
 #endif
-
 			/* create the mbuf pools */
-			pktmbuf_pool[rte_lcore_index(rxlcore_id)] =
+			pktmbuf_pool[rxlcore_id] =
 				rte_mempool_create(name, nb_mbuf,
 				MBUF_SIZE, MEMPOOL_CACHE_SIZE,
 				sizeof(struct rte_pktmbuf_pool_private),
@@ -845,18 +690,16 @@ dpdk_load_module(void)
 				rte_socket_id(), MEMPOOL_F_SP_PUT |
 				MEMPOOL_F_SC_GET);
 
-			if (pktmbuf_pool[rte_lcore_index(rxlcore_id)] == NULL)
+			if (pktmbuf_pool[rxlcore_id] == NULL)
 				rte_exit(EXIT_FAILURE, "Cannot init mbuf pool, errno: %d\n",
 					 rte_errno);
-
-			rxlcore_id = rte_get_next_lcore(rxlcore_id, 0, 0);
 		}
 
 		/* Initialise each port */
 		int i;
 		for (i = 0; i < num_devices_attached; ++i) {
-			/* get portid form the index of attached devices */
-			portid = devices_attached[i];
+		        /* get portid form the index of attached devices */
+		        portid = devices_attached[i];
 
 			/* check port capabilities */
 			rte_eth_dev_info_get(portid, &dev_info[portid]);
@@ -865,45 +708,41 @@ dpdk_load_module(void)
 			port_conf.rx_adv_conf.rss_conf.rss_hf &= dev_info[portid].flow_type_rss_offloads;
 #endif
 			/* init port */
-			printf("Initializing port %u, with driver %s...", (unsigned) portid, dev_info[portid].driver_name);
+			printf("Initializing port %u... ", (unsigned) portid);
 			fflush(stdout);
-			// if (!strncmp(dev_info[portid].driver_name, "mlx", 3))
-			// 		port_conf.rx_adv_conf.rss_conf.rss_key_len = 40;
-
+			if (!strncmp(dev_info[portid].driver_name, "net_mlx", 7))
+				port_conf.rx_adv_conf.rss_conf.rss_key_len = 40;
+			
 			ret = rte_eth_dev_configure(portid, CONFIG.num_cores, CONFIG.num_cores, &port_conf);
 			if (ret < 0)
 				rte_exit(EXIT_FAILURE, "Cannot configure device: err=%d, port=%u, cores: %d\n",
 					 ret, (unsigned) portid, CONFIG.num_cores);
 
+			/* init one RX queue per CPU */
+			fflush(stdout);
 #ifdef DEBUG
 			rte_eth_macaddr_get(portid, &ports_eth_addr[portid]);
 #endif
 
-			/* init one RX queue per CPU */
-			RTE_LCORE_FOREACH(rxlcore_id) {
-				if (rte_lcore_is_enabled(rxlcore_id) && rxlcore_id != 0) {
-					ret = rte_eth_rx_queue_setup(portid, rte_lcore_index(rxlcore_id), CONFIG.rx_descriptor,
-									rte_eth_dev_socket_id(portid), &rx_conf,
-									pktmbuf_pool[rte_lcore_index(rxlcore_id)]);
-					if (ret < 0)
-						rte_exit(EXIT_FAILURE,
-							"rte_eth_rx_queue_setup:err=%d, port=%u, queueid: %d\n",
-							ret, (unsigned) portid, rte_lcore_index(rxlcore_id));
-				}
+			for (rxlcore_id = 0; rxlcore_id < CONFIG.num_cores; rxlcore_id++) {
+				ret = rte_eth_rx_queue_setup(portid, rxlcore_id, nb_rxd,
+							     rte_eth_dev_socket_id(portid), &rx_conf,
+							     pktmbuf_pool[rxlcore_id]);
+				if (ret < 0)
+					rte_exit(EXIT_FAILURE,
+						 "rte_eth_rx_queue_setup:err=%d, port=%u, queueid: %d\n",
+						 ret, (unsigned) portid, rxlcore_id);
 			}
 
 			/* init one TX queue on each port per CPU (this is redundant for this app) */
 			fflush(stdout);
-
-			RTE_LCORE_FOREACH(rxlcore_id) {
-				if (rte_lcore_is_enabled(rxlcore_id) && rxlcore_id != 0) {
-					ret = rte_eth_tx_queue_setup(portid, rte_lcore_index(rxlcore_id), CONFIG.tx_descriptor,
-									rte_eth_dev_socket_id(portid), &tx_conf);
-					if (ret < 0)
-						rte_exit(EXIT_FAILURE,
-							"rte_eth_tx_queue_setup:err=%d, port=%u, queueid: %d\n",
-							ret, (unsigned) portid, rte_lcore_index(rxlcore_id));
-				}
+			for (rxlcore_id = 0; rxlcore_id < CONFIG.num_cores; rxlcore_id++) {
+				ret = rte_eth_tx_queue_setup(portid, rxlcore_id, nb_txd,
+							     rte_eth_dev_socket_id(portid), &tx_conf);
+				if (ret < 0)
+					rte_exit(EXIT_FAILURE,
+						 "rte_eth_tx_queue_setup:err=%d, port=%u, queueid: %d\n",
+						 ret, (unsigned) portid, rxlcore_id);
 			}
 
 			/* Start device */
@@ -922,7 +761,7 @@ dpdk_load_module(void)
                                 TRACE_INFO("Failed to get flow control info!\n");
 
 			/* and just disable the rx/tx flow control */
-			fc_conf.mode = RTE_ETH_FC_NONE;
+			fc_conf.mode = RTE_FC_NONE;
 			ret = rte_eth_dev_flow_ctrl_set(portid, &fc_conf);
                         if (ret != 0)
                                 TRACE_INFO("Failed to set flow control info!: errno: %d\n",
@@ -943,20 +782,20 @@ dpdk_load_module(void)
 		check_all_ports_link_status(num_devices_attached, 0xFFFFFFFF);
 	} else { /* CONFIG.multi_process && !CONFIG.multi_process_is_master */
 		for (rxlcore_id = 0; rxlcore_id < CONFIG.num_cores; rxlcore_id++) {
-			char name[RTE_MEMPOOL_NAMESIZE];
-			sprintf(name, "mbuf_pool-%d", rxlcore_id);
-			/* initialize the mbuf pools */
-			pktmbuf_pool[rxlcore_id] =
-					rte_mempool_lookup(name);
-			if (pktmbuf_pool[rxlcore_id] == NULL)
-					rte_exit(EXIT_FAILURE, "Cannot init mbuf pool\n");
-		}
+                        char name[RTE_MEMPOOL_NAMESIZE];
+                        sprintf(name, "mbuf_pool-%d", rxlcore_id);
+                        /* initialize the mbuf pools */
+                        pktmbuf_pool[rxlcore_id] =
+                                rte_mempool_lookup(name);
+                        if (pktmbuf_pool[rxlcore_id] == NULL)
+                                rte_exit(EXIT_FAILURE, "Cannot init mbuf pool\n");
+                }
 
 		int i;
 		/* initializing dev_info struct */
 		for (i = 0; i < num_devices_attached; i++) {
-			/* get portid form the index of attached devices */
-			portid = devices_attached[i];
+		        /* get portid form the index of attached devices */
+		        portid = devices_attached[i];			
 			/* check port capabilities */
 			rte_eth_dev_info_get(i, &dev_info[portid]);
 		}
@@ -990,10 +829,10 @@ dpdk_dev_ioctl(struct mtcp_thread_context *ctx, int nif, int cmd, void *argp)
 
 	switch (cmd) {
 	case PKT_TX_IP_CSUM:
-		if ((dev_info[nif].tx_offload_capa & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM) == 0)
+		if ((dev_info[nif].tx_offload_capa & DEV_TX_OFFLOAD_IPV4_CKSUM) == 0)
 			goto dev_ioctl_err;
 		m = dpc->wmbufs[eidx].m_table[len_of_mbuf - 1];
-		m->ol_flags = RTE_MBUF_F_TX_IP_CKSUM | RTE_MBUF_F_TX_IPV4;
+		m->ol_flags = PKT_TX_IP_CKSUM | PKT_TX_IPV4;
 #if RTE_VERSION < RTE_VERSION_NUM(19, 8, 0, 0)
 		m->l2_len = sizeof(struct ether_hdr);
 #else
@@ -1002,11 +841,11 @@ dpdk_dev_ioctl(struct mtcp_thread_context *ctx, int nif, int cmd, void *argp)
 		m->l3_len = (iph->ihl<<2);
 		break;
 	case PKT_TX_TCP_CSUM:
-		if ((dev_info[nif].tx_offload_capa & RTE_ETH_TX_OFFLOAD_TCP_CKSUM) == 0)
+		if ((dev_info[nif].tx_offload_capa & DEV_TX_OFFLOAD_TCP_CKSUM) == 0)
 			goto dev_ioctl_err;
 		m = dpc->wmbufs[eidx].m_table[len_of_mbuf - 1];
 		tcph = (struct tcphdr *)((unsigned char *)iph + (iph->ihl<<2));
-		m->ol_flags |= RTE_MBUF_F_TX_TCP_CKSUM;
+		m->ol_flags |= PKT_TX_TCP_CKSUM;
 #if RTE_VERSION < RTE_VERSION_NUM(19, 8, 0, 0)
 		tcph->check = rte_ipv4_phdr_cksum((struct ipv4_hdr *)iph, m->ol_flags);
 #else
@@ -1041,9 +880,9 @@ dpdk_dev_ioctl(struct mtcp_thread_context *ctx, int nif, int cmd, void *argp)
 		break;
 #endif
 	case PKT_TX_TCPIP_CSUM:
-		if ((dev_info[nif].tx_offload_capa & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM) == 0)
+		if ((dev_info[nif].tx_offload_capa & DEV_TX_OFFLOAD_IPV4_CKSUM) == 0)
 			goto dev_ioctl_err;
-		if ((dev_info[nif].tx_offload_capa & RTE_ETH_TX_OFFLOAD_TCP_CKSUM) == 0)
+		if ((dev_info[nif].tx_offload_capa & DEV_TX_OFFLOAD_TCP_CKSUM) == 0)
 			goto dev_ioctl_err;
 		m = dpc->wmbufs[eidx].m_table[len_of_mbuf - 1];
 #if RTE_VERSION < RTE_VERSION_NUM(19, 8, 0, 0)
@@ -1059,7 +898,7 @@ dpdk_dev_ioctl(struct mtcp_thread_context *ctx, int nif, int cmd, void *argp)
 #endif
 		m->l3_len = (iph->ihl<<2);
 		m->l4_len = (tcph->doff<<2);
-		m->ol_flags = RTE_MBUF_F_TX_TCP_CKSUM | RTE_MBUF_F_TX_IP_CKSUM | RTE_MBUF_F_TX_IPV4;
+		m->ol_flags = PKT_TX_TCP_CKSUM | PKT_TX_IP_CKSUM | PKT_TX_IPV4;
 #if RTE_VERSION < RTE_VERSION_NUM(19, 8, 0, 0)
 		tcph->check = rte_ipv4_phdr_cksum((struct ipv4_hdr *)iph, m->ol_flags);
 #else
@@ -1067,17 +906,17 @@ dpdk_dev_ioctl(struct mtcp_thread_context *ctx, int nif, int cmd, void *argp)
 #endif
 		break;
 	case PKT_RX_IP_CSUM:
-		if ((dev_info[nif].rx_offload_capa & RTE_ETH_RX_OFFLOAD_IPV4_CKSUM) == 0)
+		if ((dev_info[nif].rx_offload_capa & DEV_RX_OFFLOAD_IPV4_CKSUM) == 0)
 			goto dev_ioctl_err;
 		break;
 	case PKT_RX_TCP_CSUM:
-		if ((dev_info[nif].rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_CKSUM) == 0)
+		if ((dev_info[nif].rx_offload_capa & DEV_RX_OFFLOAD_TCP_CKSUM) == 0)
 			goto dev_ioctl_err;
 		break;
 	case PKT_TX_TCPIP_CSUM_PEEK:
-		if ((dev_info[nif].tx_offload_capa & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM) == 0)
+		if ((dev_info[nif].tx_offload_capa & DEV_TX_OFFLOAD_IPV4_CKSUM) == 0)
 			goto dev_ioctl_err;
-		if ((dev_info[nif].tx_offload_capa & RTE_ETH_TX_OFFLOAD_TCP_CKSUM) == 0)
+		if ((dev_info[nif].tx_offload_capa & DEV_TX_OFFLOAD_TCP_CKSUM) == 0)
 			goto dev_ioctl_err;
 		break;
 	default:
@@ -1087,3 +926,34 @@ dpdk_dev_ioctl(struct mtcp_thread_context *ctx, int nif, int cmd, void *argp)
  dev_ioctl_err:
 	return -1;
 }
+/*----------------------------------------------------------------------------*/
+io_module_func dpdk_module_func = {
+	.load_module		   = dpdk_load_module,
+	.init_handle		   = dpdk_init_handle,
+	.link_devices		   = dpdk_link_devices,
+	.release_pkt		   = dpdk_release_pkt,
+	.send_pkts		   = dpdk_send_pkts,
+	.get_wptr   		   = dpdk_get_wptr,
+	.recv_pkts		   = dpdk_recv_pkts,
+	.get_rptr	   	   = dpdk_get_rptr,
+	.select			   = dpdk_select,
+	.destroy_handle		   = dpdk_destroy_handle,
+	.dev_ioctl		   = dpdk_dev_ioctl
+};
+/*----------------------------------------------------------------------------*/
+#else
+io_module_func dpdk_module_func = {
+	.load_module		   = NULL,
+	.init_handle		   = NULL,
+	.link_devices		   = NULL,
+	.release_pkt		   = NULL,
+	.send_pkts		   = NULL,
+	.get_wptr   		   = NULL,
+	.recv_pkts		   = NULL,
+	.get_rptr	   	   = NULL,
+	.select			   = NULL,
+	.destroy_handle		   = NULL,
+	.dev_ioctl		   = NULL
+};
+/*----------------------------------------------------------------------------*/
+#endif /* !DISABLE_DPDK */
