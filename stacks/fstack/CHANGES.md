@@ -162,12 +162,20 @@ None.
 
 ## Known faults of the original
 
-- F4 returns FreeBSD socket errors. H2O distinguishes connection failures by number. Both [adapters](https://github.com/rhea-io/stackbench/commit/5f2977955) read the FreeBSD option directly and translate it once in either version.
-- F5 can return old flags after a successful change. Both adapters [return zero](https://github.com/rhea-io/stackbench/commit/f62d977fb) on success, as Masstree expects.
-- F7 can free an argument twice. Both adapters [skip freeing the argument list](https://github.com/rhea-io/stackbench/commit/7f53c7f79) at process exit, retaining final packet submission, clock shutdown, other configuration cleanup, EAL cleanup and log closure.
-- F8 can drop a connection on allocation failure. Both versions keep the authors’ 16,384 buffers: the estimated 8,000 buffers for 16 SPDK connections at MTU 1500 do not demonstrate exhaustion.
+`fstack` still has these faults; `fstack-fixed` repairs them. What we showed of them is simulated, as in the tests above.
+
+- F1 can refuse valid startup options. It happens when an application stops reading its own options inside a group such as `-xy` and then starts F-Stack.
+- F2 can give an event a wrong tag. It happens when an application registers a socket event with the tag 0. Neither adapter meets it: one registers the socket number as the tag, the other keeps a zero itself.
+- F3 can read uninitialized memory. It happens when an application asks for the sender's address with `recvmsg`. F-Stack goes on in the same way whatever it finds there (read in the code).
+- F4 returns FreeBSD socket errors. It happens when a client resets its connection, or the other side refuses one that the application opens, and the application then asks for the pending error (`SO_ERROR`). H2O distinguishes connection failures by number. Both [adapters](https://github.com/rhea-io/stackbench/commit/5f2977955) read the FreeBSD option directly and translate it once in either version.
+- F5 can return old flags after a successful change. It happens when an application reads a socket's flags, then sets them, and takes only zero for success. Both adapters [return zero](https://github.com/rhea-io/stackbench/commit/f62d977fb) on success, as Masstree expects.
+- F6 can release a receive buffer twice and leak others. It happens when a client's packet spans several receive buffers and memory runs out while F-Stack takes it in; which load uses up that memory isn't known. Two packets could then share a buffer, and an application could get wrong bytes. We conclude that from the double release and haven't shown it. Our own measurements wouldn't show a wrong byte, because the client doesn't compare the data. They don't meet the fault: our launcher gives every packet a single buffer.
+- F7 can free an argument twice. It happens when an application stops F-Stack and lets it clean up, whatever its clients do. Both adapters [skip freeing the argument list](https://github.com/rhea-io/stackbench/commit/7f53c7f79) at process exit, retaining final packet submission, clock shutdown, other configuration cleanup, EAL cleanup and log closure.
+- F8 can drop a connection on allocation failure. It happens when an application sends while every buffer is taken, by replies that the card hasn't sent or by requests that the application hasn't read (read in the code). Which load takes them all isn't known. Both versions keep the authors’ 16,384 buffers: the estimated 8,000 buffers for 16 SPDK connections at MTU 1500 do not demonstrate exhaustion.
 
 ## Known faults we don't repair
 
-- In large-buffer mode, TCP segmentation offload (TSO) can send a chain of buffers without requesting support for it from the card. Neither version enables TSO here.
-- The callback loop can dereference a null pointer if it runs out of memory at startup. Our applications drive the loop one pass at a time and never enter the callback loop.
+Both versions have these faults. We know them from the code and have no test for them.
+
+- In large-buffer mode, TCP segmentation offload (TSO) can send a chain of buffers without requesting support for it from the card. It happens when F-Stack is started with `tso=1` on a card that offers TSO and the application sends more at once than one buffer holds. What the card then sends isn't known; if bytes were wrong, our measurements wouldn't show it. Neither version enables TSO here.
+- The callback loop can dereference a null pointer if it runs out of memory at startup. It takes an application that hands its loop to F-Stack (`ff_run`). Our applications drive the loop one pass at a time and never enter the callback loop.
