@@ -110,6 +110,40 @@ static inline bool timer_expired(struct timerwheel *tw, struct timer *t)
 
 static void timer_insert(struct eth_fg *cur_fg, struct timerwheel *tw, struct timer *t)
 {
+#ifdef NETSTACKBENCH_FIXED
+	uint64_t base_tick = tw->timer_pos >> MIN_DELAY_SHIFT;
+	uint64_t target_tick = (t->expires + MIN_DELAY_US - 1) >> MIN_DELAY_SHIFT;
+	uint64_t b1, t1, b2, t2;
+	int index, offset;
+
+	if (target_tick < base_tick)
+		target_tick = base_tick;
+
+	b1 = base_tick >> WHEEL_SHIFT;
+	t1 = target_tick >> WHEEL_SHIFT;
+	if (b1 == t1) {
+		index = 0;
+		offset = target_tick & WHEEL_MASK;
+	} else {
+		b2 = b1 >> WHEEL_SHIFT;
+		t2 = t1 >> WHEEL_SHIFT;
+		if (b2 == t2) {
+			index = 1;
+			offset = t1 & WHEEL_MASK;
+		} else {
+			uint64_t w2 = (t2 - b2 > WHEEL_MASK) ? (b2 + WHEEL_MASK) : t2;
+			index = 2;
+			offset = w2 & WHEEL_MASK;
+		}
+	}
+
+	hlist_add_head(&tw->wheels[index][offset], &t->link);
+
+	if (cur_fg)
+		t->fg_id = cur_fg->fg_id;
+	else
+		t->fg_id = -1;
+#else
 	uint64_t expire_us, delay_us;
 	int index, offset;
 
@@ -139,6 +173,7 @@ static void timer_insert(struct eth_fg *cur_fg, struct timerwheel *tw, struct ti
 		t->fg_id = cur_fg->fg_id;
 	else
 		t->fg_id = -1;
+#endif
 
 }
 
@@ -153,10 +188,12 @@ static int __timer_add(struct eth_fg *cur_fg, struct timerwheel *tw, struct time
 {
 	uint64_t expires;
 	assert(delay_us > 0);
+#ifndef NETSTACKBENCH_FIXED
 	if (unlikely(delay_us >= MAX_DELAY_US)) {
 		panic("__timer_add out of range\n");
 		return -EINVAL;
 	}
+#endif
 	assert(tw);
 	/*
 	 * Make sure the expiration time is rounded
@@ -183,7 +220,9 @@ int timer_add(struct timer *t, struct eth_fg *cur_fg, uint64_t usecs)
 void timer_add_abs(struct timer *t, struct eth_fg *cur_fg, uint64_t abs_usecs)
 {
 	struct timerwheel *tw = &percpu_get(timer_wheel_cpu);
+#ifndef NETSTACKBENCH_FIXED
 	assert(abs_usecs > tw->timer_pos);
+#endif
 	assert(!timer_pending(t));
 	t->expires = abs_usecs;
 	timer_insert(cur_fg, tw, t);
@@ -212,6 +251,28 @@ void timer_add_for_next_tick(struct timer *t, struct eth_fg *cur_fg)
 
 static void timer_run_bucket(struct timerwheel *tw, struct hlist_head *h)
 {
+#ifdef NETSTACKBENCH_FIXED
+	struct hlist_head list;
+	struct timer *t;
+#ifdef ENABLE_KSTATS
+	kstats_accumulate save;
+#endif
+
+	list.head = h->head;
+	if (list.head)
+		list.head->prev = (struct hlist_node *)&list;
+	h->head = NULL;
+
+	while (!hlist_empty(&list)) {
+		t = hlist_entry(list.head, struct timer, link);
+		__timer_del(t);
+		KSTATS_PUSH(timer_handler, &save);
+		if (t->fg_id >= 0)
+			eth_fg_set_current(fgs[t->fg_id]);
+		t->handler(t, get_ethfg_from_id(t->fg_id));
+		KSTATS_POP(&save);
+	}
+#else
 	struct hlist_node *n, *tmp;
 	struct timer *t;
 #ifdef ENABLE_KSTATS
@@ -228,10 +289,40 @@ static void timer_run_bucket(struct timerwheel *tw, struct hlist_head *h)
 		KSTATS_POP(&save);
 	}
 	h->head = NULL;
+#endif
 }
 
 static int timer_reinsert_bucket(struct timerwheel *tw, struct hlist_head *h, uint64_t now_us)
 {
+#ifdef NETSTACKBENCH_FIXED
+	struct hlist_head list;
+	struct timer *t;
+#ifdef ENABLE_KSTATS
+	kstats_accumulate save;
+#endif
+	int count = 0;
+
+	list.head = h->head;
+	if (list.head)
+		list.head->prev = (struct hlist_node *)&list;
+	h->head = NULL;
+
+	while (!hlist_empty(&list)) {
+		t = hlist_entry(list.head, struct timer, link);
+		__timer_del(t);
+		count++;
+		if (timer_expired(tw, t)) {
+			KSTATS_PUSH(timer_handler, &save);
+			if (t->fg_id >= 0)
+				eth_fg_set_current(fgs[t->fg_id]);
+			t->handler(t, get_ethfg_from_id(t->fg_id));
+			KSTATS_POP(&save);
+			continue;
+		}
+		timer_insert(get_ethfg_from_id(t->fg_id), tw, t);
+	}
+	return count;
+#else
 	struct hlist_node *x, *tmp;
 	struct timer *t;
 #ifdef ENABLE_KSTATS
@@ -254,6 +345,7 @@ static int timer_reinsert_bucket(struct timerwheel *tw, struct hlist_head *h, ui
 		timer_insert(get_ethfg_from_id(t->fg_id), tw, t) ;
 	}
 	return count;
+#endif
 }
 
 /**
@@ -265,7 +357,11 @@ static int timer_collapse(uint64_t pos)
 {
 	struct timerwheel *tw;
 	int wheel;
+#ifdef NETSTACKBENCH_FIXED
+	int count = 0;
+#else
 	int count;
+#endif
 	KSTATS_VECTOR(timer_collapse);
 
 
@@ -298,6 +394,9 @@ void timer_run(void)
 
 	for (; pos <= tw->now_us; pos += MIN_DELAY_US) {
 		int high_off = WHEEL_OFFSET(pos, 0);
+#ifdef NETSTACKBENCH_FIXED
+		tw->timer_pos = pos + MIN_DELAY_US;
+#endif
 
 		if (!high_off)
 			timer_collapse(pos);
@@ -464,7 +563,11 @@ int timer_init_cpu(void)
 {
 	struct timerwheel *tw = &percpu_get(timer_wheel_cpu);
 	tw->now_us = rdtsc() / cycles_per_us;
+#ifdef NETSTACKBENCH_FIXED
+	tw->timer_pos = tw->now_us & ~(uint64_t)MIN_DELAY_MASK;
+#else
 	tw->timer_pos = tw->now_us;
+#endif
 	return 0;
 }
 /**

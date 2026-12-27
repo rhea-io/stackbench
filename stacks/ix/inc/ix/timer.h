@@ -50,6 +50,9 @@ static inline void
 timer_init_entry(struct timer *t, void (*handler)(struct timer *t, struct eth_fg *))
 {
 	t->link.prev = NULL;
+#ifdef NETSTACKBENCH_FIXED
+	t->link.next = NULL;
+#endif
 	t->handler = handler;
 }
 
@@ -73,6 +76,9 @@ static inline void __timer_del(struct timer *t)
 {
 	hlist_del(&t->link);
 	t->link.prev = NULL;
+#ifdef NETSTACKBENCH_FIXED
+	t->link.next = NULL;
+#endif
 }
 
 /**
