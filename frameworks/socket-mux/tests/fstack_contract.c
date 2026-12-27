@@ -6,6 +6,9 @@
  * event's own direction and fflags carries so_error (FreeBSD errno values). */
 #define ff_init_single simulated_init_single
 #define ff_run_once simulated_run_once
+#define ff_stop_run simulated_stop_run
+#define ff_run_fini simulated_run_fini
+#define dpdk_argc simulated_argc
 #define ff_epoll_ctl simulated_epoll_ctl
 #define ff_kevent_do_each simulated_kevent_do_each
 #define ff_send simulated_send
@@ -26,6 +29,14 @@ enum { BSD_EBADF = 9, BSD_ECONNRESET = 54, BSD_ETIMEDOUT = 60, BSD_ECONNREFUSED 
 int mux_backend;
 __thread struct thread *simulated_curthread;
 static char thread_marker;
+int simulated_argc = 4;
+static int stopped, finalized;
+void simulated_stop_run(void) { assert(!stopped++); }
+int simulated_run_fini(void)
+{
+    assert(stopped && !simulated_argc && !finalized++);
+    return 0;
+}
 static int runs, waits, ctls, native_op, native_null, crafted_count;
 static struct epoll_event native_event;
 static struct kevent *crafted;
@@ -273,6 +284,9 @@ int main(int argc, char **argv)
     }
     check_ctl();
     check_wait();
+    assert(!mux_fstack_worker_fini());
+    assert(!mux_fini() && finalized == 1);
+    ERROR(mux_fini(), ESHUTDOWN);
     puts("SIMULATED: EPOLLRDHUP ctl (EPOLLRDHUP without EPOLLIN refused with EOPNOTSUPP)"
          " and kevent conversion checks passed");
     return 0;

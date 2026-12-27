@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "native.h"
+#include <ff_config.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <netinet/tcp.h>
@@ -77,6 +78,8 @@ int stack_exec_fstack_global_fini(void)
     if (registered) return -EBUSY;
     /* Submit staged packets once before terminal cleanup, not a TCP drain. */
     ff_stop_run();
+    /* Leave EAL's possibly aliased arguments to process exit, not free(). */
+    dpdk_argc = 0;
     int rc = ff_run_fini();
     if (!rc || rc == -EIO) atomic_store(&lifecycle, TERMINAL);
     return rc;

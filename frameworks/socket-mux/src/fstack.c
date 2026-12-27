@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <ff_api.h>
 #include <ff_epoll.h>
+#include <ff_config.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
@@ -96,6 +97,8 @@ int stack_exec_fstack_global_fini(void)
     if (owner()) return -errno;
     if (worker || handles) return -EBUSY;
     ff_stop_run();
+    /* Leave EAL's possibly aliased arguments to process exit, not free(). */
+    dpdk_argc = 0;
     int rc = ff_run_fini();
     /* EIO means native EAL cleanup failed after terminal transition. Other
      * errors reject cleanup without changing native lifecycle state. */
