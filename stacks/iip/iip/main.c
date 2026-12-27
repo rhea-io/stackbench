@@ -5288,6 +5288,10 @@ static void ii_tcp_conn_input_one__check_dup_ack(IIP_TCP_CONN_P conn_id)
 			IIP_OPS_DEBUG_PRINTF("loss detected because of dup ack\n");
 		}
 	}
+#ifdef NETSTACKBENCH_FIXED
+	else if (II_TCP_CONN(conn_id).dup_ack_received == 3 && !II_TCP_CONN(conn_id).retx_bytes) /* SACK set the flag, nothing is resent yet */
+		II_TCP_CONN(conn_id).flags |= II_TCP_CONN_FLAGS_RETRANSMIT;
+#endif
 }
 
 /*@
