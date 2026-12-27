@@ -154,3 +154,10 @@ target_link_libraries(tas_window_scale_32m_test PRIVATE
     Threads::Threads
 )
 add_test(NAME tas_window_scale_32m COMMAND tas_window_scale_32m_test)
+
+# Without the repairs each test of one must still find its fault and say so.
+if (NOT NETSTACKBENCH_FIXED)
+    get_property(FAULT_TESTS DIRECTORY PROPERTY TESTS)
+    list(REMOVE_ITEM FAULT_TESTS tas_ll slow_useful)
+    set_tests_properties(${FAULT_TESTS} PROPERTIES PASS_REGULAR_EXPRESSION "FAIL: ")
+endif()
