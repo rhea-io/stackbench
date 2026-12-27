@@ -279,18 +279,18 @@ kern.ncallout=262144
 kern.features.inet6=1
 [freebsd.sysctl]
 kern.ipc.somaxconn=32768
-kern.ipc.maxsockbuf=16777216
+kern.ipc.maxsockbuf=73728
 net.add_addr_allfibs=1
 net.link.ether.inet.maxhold=5
 net.inet.tcp.fast_finwait2_recycle=1
 net.inet.tcp.finwait2_timeout=5000
-net.inet.tcp.sendspace=16384
-net.inet.tcp.recvspace=8192
+net.inet.tcp.sendspace=65536
+net.inet.tcp.recvspace=65536
 net.inet.tcp.cc.algorithm=cubic
-net.inet.tcp.sendbuf_max=16777216
-net.inet.tcp.recvbuf_max=16777216
-net.inet.tcp.sendbuf_auto=1
-net.inet.tcp.recvbuf_auto=1
+net.inet.tcp.sendbuf_max=65536
+net.inet.tcp.recvbuf_max=65536
+net.inet.tcp.sendbuf_auto=0
+net.inet.tcp.recvbuf_auto=0
 net.inet.tcp.sendbuf_inc=16384
 net.inet.tcp.sack.enable=1
 net.inet.tcp.blackhole=1
@@ -318,16 +318,20 @@ net.inet.tcp.hpts.maxsleep=51200
             "[freebsd.boot]\n", "mtu=9000\n[freebsd.boot]\n"))
 
     def test_spdks_buffers(self):
-        # Only SPDK raises the socket limits. Both MTUs use the native packet pool.
+        # SPDK's connections start at the authors' sizes and grow to 32 MiB. Both MTUs use the native packet pool.
         for load in (SPDK_LOAD, JUMBO):
             self.spdk("fstack", **load)
             spdk = (self.dir / "fstack.ini").read_text()
             self.launch("fstack", **load)
             own = (self.dir / "fstack.ini").read_text()
             self.assertNotIn("nb_mbuf", own)
-            self.assertEqual(spdk, own.replace("maxsockbuf=16777216", "maxsockbuf=67108864")
-                             .replace("recvbuf_max=16777216", "recvbuf_max=33554432")
-                             .replace("sendbuf_max=16777216", "sendbuf_max=33554432"))
+            for small, its in (("ipc.maxsockbuf=73728", "ipc.maxsockbuf=67108864"),
+                               ("sendspace=65536", "sendspace=16384"), ("recvspace=65536", "recvspace=8192"),
+                               ("sendbuf_max=65536", "sendbuf_max=33554432"), ("recvbuf_max=65536", "recvbuf_max=33554432"),
+                               ("sendbuf_auto=0", "sendbuf_auto=1"), ("recvbuf_auto=0", "recvbuf_auto=1")):
+                self.assertEqual(own.count(small), 1)
+                own = own.replace(small, its)
+            self.assertEqual(spdk, own)
 
     def test_refusals(self):
         self.refused("fstack serves with 1 threads, not 2", "fstack", cpus=[1, 2], app=dict(threads=2))

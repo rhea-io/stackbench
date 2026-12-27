@@ -1794,6 +1794,55 @@
     }
    ]
   },
+  "net.inet.tcp.sendspace (small applications)": {
+   "modes": ["native", "render"],
+   "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27).",
+   "cites": [{"file": "launch/app_masstree.py", "regex": "^    buffers = 64 << 10$"},
+             {"file": "launch/stacks/native.py", "regex": "^            sendspace, recvspace, auto, maxsockbuf = buffers, buffers, 0, buffers \\* 9 // 8$"},
+             {"file": "stacks/fstack/freebsd/netinet/tcp_usrreq.c", "regex": "^\\terror = soreserve\\(so, V_tcp_sendspace, V_tcp_recvspace\\);$"},
+             {"file": "stacks/fstack/freebsd/kern/uipc_socket.c", "regex": "^\\tif \\(soreserve\\(so, head->sol_sbsnd_hiwat, head->sol_sbrcv_hiwat\\)\\) \\{$"}]
+  },
+  "net.inet.tcp.recvspace (small applications)": {
+   "modes": ["native", "render"],
+   "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27).",
+   "cites": [{"file": "launch/app_masstree.py", "regex": "^    buffers = 64 << 10$"},
+             {"file": "launch/stacks/native.py", "regex": "^            sendspace, recvspace, auto, maxsockbuf = buffers, buffers, 0, buffers \\* 9 // 8$"},
+             {"file": "stacks/fstack/freebsd/netinet/tcp_usrreq.c", "regex": "^\\terror = soreserve\\(so, V_tcp_sendspace, V_tcp_recvspace\\);$"},
+             {"file": "stacks/fstack/freebsd/kern/uipc_socket.c", "regex": "^\\tif \\(soreserve\\(so, head->sol_sbsnd_hiwat, head->sol_sbrcv_hiwat\\)\\) \\{$"}]
+  },
+  "net.inet.tcp.sendbuf_auto (small applications)": {
+   "modes": ["native", "render"],
+   "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27). The size is fixed, so the buffer doesn't grow.",
+   "cites": [{"file": "launch/stacks/native.py", "regex": "^            sendspace, recvspace, auto, maxsockbuf = buffers, buffers, 0, buffers \\* 9 // 8$"},
+             {"file": "stacks/fstack/freebsd/netinet/tcp_output.c", "regex": "^\\tif \\(V_tcp_do_autosndbuf && so->so_snd\\.sb_flags & SB_AUTOSIZE\\) \\{$"}]
+  },
+  "net.inet.tcp.recvbuf_auto (small applications)": {
+   "modes": ["native", "render"],
+   "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27). The size is fixed, so the buffer doesn't grow.",
+   "cites": [{"file": "launch/stacks/native.py", "regex": "^            sendspace, recvspace, auto, maxsockbuf = buffers, buffers, 0, buffers \\* 9 // 8$"},
+             {"file": "stacks/fstack/freebsd/netinet/tcp_input.c", "regex": "^\\tif \\(V_tcp_do_autorcvbuf && \\(so->so_rcv\\.sb_flags & SB_AUTOSIZE\\) &&$"}]
+  },
+  "net.inet.tcp.sendbuf_max (small applications)": {
+   "modes": ["native", "render"],
+   "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27). Growth is off, so this limit isn't reached.",
+   "cites": [{"file": "launch/app_masstree.py", "regex": "^    buffers = 64 << 10$"},
+             {"file": "launch/stacks/native.py", "regex": "^            sendspace, recvspace, auto, maxsockbuf = buffers, buffers, 0, buffers \\* 9 // 8$"}]
+  },
+  "net.inet.tcp.recvbuf_max (small applications)": {
+   "modes": ["native", "render"],
+   "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27). Growth is off, so this limit isn't reached.",
+   "cites": [{"file": "launch/app_masstree.py", "regex": "^    buffers = 64 << 10$"},
+             {"file": "launch/stacks/native.py", "regex": "^            sendspace, recvspace, auto, maxsockbuf = buffers, buffers, 0, buffers \\* 9 // 8$"}]
+  },
+  "kern.ipc.maxsockbuf (small applications)": {
+   "modes": ["native", "render"],
+   "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27). The least that allows 64 KiB of payload. With more, tcp_mss() rounds the buffers up to whole segments, and with 16 MiB's window scale of 9 every ACK rounds the window up to 512 bytes, so that small segments never fill it.",
+   "cites": [{"file": "launch/stacks/native.py", "regex": "^            sendspace, recvspace, auto, maxsockbuf = buffers, buffers, 0, buffers \\* 9 // 8$"},
+             {"file": "stacks/fstack/freebsd/kern/uipc_sockbuf.c", "regex": "^#define\\s+BUF_MAX_ADJ\\(_sz\\).*MCLBYTES / \\(MSIZE \\+ MCLBYTES\\)"},
+             {"file": "stacks/fstack/freebsd/netinet/tcp_input.c", "regex": "^\\tif \\(bufsize > mss\\) \\{\\n\\t\\tbufsize = roundup\\(bufsize, mss\\);$"},
+             {"file": "stacks/fstack/freebsd/netinet/tcp_output.c", "regex": "^\\t\\trecwin = roundup2\\(recwin, 1 << tp->rcv_scale\\);$"},
+             {"file": "stacks/fstack/freebsd/netinet/tcp_syncache.c", "regex": "^\\t\\t\\t    \\(TCP_MAXWIN << wscale\\) < sb_max\\)$"}]
+  },
   "kern.ipc.maxsockbuf (SPDK)": {
    "modes": [
     "native",

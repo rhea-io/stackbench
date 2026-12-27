@@ -756,11 +756,11 @@
    "observation": "no runtime observation"
   },
   {
-   "setting": "[freebsd.sysctl] net.inet.tcp.sendspace",
+   "setting": "net.inet.tcp.sendspace (ordinary applications)",
    "category": "S",
    "our": {
     "file": "launch/stacks/native.py",
-    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.sendspace=([\\w.]+)(?=\\\\n|$)"
+    "regex": "^        sendspace, recvspace, auto = (\\d+), \\d+, \\d+$[\\s\\S]*?(?:^|\\\\n)net\\.inet\\.tcp\\.sendspace=\\{sendspace\\}(?=\\\\n|$)"
    },
    "stock": {
     "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
@@ -769,11 +769,11 @@
    "observation": "no runtime observation"
   },
   {
-   "setting": "[freebsd.sysctl] net.inet.tcp.recvspace",
+   "setting": "net.inet.tcp.recvspace (ordinary applications)",
    "category": "S",
    "our": {
     "file": "launch/stacks/native.py",
-    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.recvspace=([\\w.]+)(?=\\\\n|$)"
+    "regex": "^        sendspace, recvspace, auto = \\d+, (\\d+), \\d+$[\\s\\S]*?(?:^|\\\\n)net\\.inet\\.tcp\\.recvspace=\\{recvspace\\}(?=\\\\n|$)"
    },
    "stock": {
     "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
@@ -795,11 +795,11 @@
    "observation": "no runtime observation"
   },
   {
-   "setting": "[freebsd.sysctl] net.inet.tcp.sendbuf_auto",
+   "setting": "net.inet.tcp.sendbuf_auto (ordinary applications)",
    "category": "S",
    "our": {
     "file": "launch/stacks/native.py",
-    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.sendbuf_auto=([\\w.]+)(?=\\\\n|$)"
+    "regex": "^        sendspace, recvspace, auto = \\d+, \\d+, (\\d+)$[\\s\\S]*?(?:^|\\\\n)net\\.inet\\.tcp\\.sendbuf_auto=\\{auto\\}(?=\\\\n|$)"
    },
    "stock": {
     "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
@@ -808,11 +808,11 @@
    "observation": "no runtime observation"
   },
   {
-   "setting": "[freebsd.sysctl] net.inet.tcp.recvbuf_auto",
+   "setting": "net.inet.tcp.recvbuf_auto (ordinary applications)",
    "category": "S",
    "our": {
     "file": "launch/stacks/native.py",
-    "regex": "(?:^|\\\\n)net\\.inet\\.tcp\\.recvbuf_auto=([\\w.]+)(?=\\\\n|$)"
+    "regex": "^        sendspace, recvspace, auto = \\d+, \\d+, (\\d+)$[\\s\\S]*?(?:^|\\\\n)net\\.inet\\.tcp\\.recvbuf_auto=\\{auto\\}(?=\\\\n|$)"
    },
    "stock": {
     "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
@@ -1138,6 +1138,104 @@
    "stock": {
     "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
     "regex": "^net\\.inet\\.tcp\\.recvbuf_max=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.inet.tcp.sendspace (small applications)",
+   "category": "S",
+   "category_note": "The listener's size, which an accepted connection takes over.",
+   "our": {
+    "file": "launch/app_masstree.py", "regex": "^    buffers = (.+)$",
+    "map": {"64 << 10": "65536"}
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.sendspace=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.inet.tcp.recvspace (small applications)",
+   "category": "S",
+   "category_note": "The listener's size, which an accepted connection takes over.",
+   "our": {
+    "file": "launch/app_masstree.py", "regex": "^    buffers = (.+)$",
+    "map": {"64 << 10": "65536"}
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.recvspace=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.inet.tcp.sendbuf_auto (small applications)",
+   "category": "S",
+   "category_note": "Off: the buffers keep their first size.",
+   "our": {
+    "file": "launch/app_masstree.py", "regex": "^    buffers = (.+)$",
+    "map": {"64 << 10": "0"}
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.sendbuf_auto=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.inet.tcp.recvbuf_auto (small applications)",
+   "category": "S",
+   "category_note": "Off: the buffers keep their first size.",
+   "our": {
+    "file": "launch/app_masstree.py", "regex": "^    buffers = (.+)$",
+    "map": {"64 << 10": "0"}
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.recvbuf_auto=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.inet.tcp.sendbuf_max (small applications)",
+   "category": "S",
+   "category_note": "Not in force while the buffers don't grow.",
+   "our": {
+    "file": "launch/app_masstree.py", "regex": "^    buffers = (.+)$",
+    "map": {"64 << 10": "65536"}
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.sendbuf_max=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "net.inet.tcp.recvbuf_max (small applications)",
+   "category": "S",
+   "category_note": "Not in force while the buffers don't grow.",
+   "our": {
+    "file": "launch/app_masstree.py", "regex": "^    buffers = (.+)$",
+    "map": {"64 << 10": "65536"}
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^net\\.inet\\.tcp\\.recvbuf_max=(\\S+)$"
+   },
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "kern.ipc.maxsockbuf (small applications)",
+   "category": "S",
+   "category_note": "9/8 of 64 KiB, the least that allows it, so that nothing rounds it up; it bounds the mbufs' memory, too.",
+   "our": {
+    "file": "launch/app_masstree.py", "regex": "^    buffers = (.+)$",
+    "map": {"64 << 10": "73728"}
+   },
+   "stock": {
+    "excerpt": "fstack-6a520b386d3f15265e54d87fe0e9fdc83d4da794/config.ini",
+    "regex": "^kern\\.ipc\\.maxsockbuf=(\\S+)$"
    },
    "observation": "no runtime observation"
   }

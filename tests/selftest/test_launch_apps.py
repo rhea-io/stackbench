@@ -88,7 +88,7 @@ class BufferTest(AppHost):
                     options = dict(modules=str(self.tmp / "modules")) if stack == "caladan" else {}
                     output = self.output(stack, cpus=[1, 2, 3], stack=options)
                     app = output["settings"]["app"]
-                    if stack in ("linux", "gvisor", "ntcp", "tas", "mtcp"):
+                    if stack in ("linux", "gvisor", "ntcp", "tas", "mtcp", "fstack"):
                         self.assertEqual(app["buffers"], dict(value=65536, source="passed"))
                         if stack == "ntcp":
                             config = json.loads((self.dir / "ntcp.json").read_text())
@@ -97,6 +97,15 @@ class BufferTest(AppHost):
                         if stack == "mtcp":
                             self.assertIn("\nmax_num_buffers = 10000\nrcvbuf = 65536\nsndbuf = 65536\n",
                                           (self.dir / "mtcp.conf").read_text())
+                        if stack == "fstack":
+                            config = dict(line.split("=", 1) for line in (self.dir / "fstack.ini").read_text().splitlines()
+                                          if "=" in line)
+                            tcp = {key: int(config[f"net.inet.tcp.{key}"]) for key in (
+                                "sendspace", "recvspace", "sendbuf_auto", "recvbuf_auto")}
+                            self.assertEqual(tcp, dict(sendspace=65536, recvspace=65536, sendbuf_auto=0, recvbuf_auto=0))
+                            # A buffer may be 8/9 of maxsockbuf (uipc_sockbuf.c BUF_MAX_ADJ()): exactly this size, so that
+                            # tcp_mss() can't round it up to whole segments.
+                            self.assertEqual(int(config["kern.ipc.maxsockbuf"]) * 2048 // (256 + 2048), 65536)
                     else:
                         self.assertNotIn("buffers", app)
 
