@@ -18,7 +18,7 @@
 #define REPLY (128u << 10)
 #define REQUEST 128u
 #define PERIOD 1000003u /* a prime: a byte at a wrong place differs */
-#define FRAMES 4096u
+#define FRAMES 32768u
 /* assertions are off in mTCP here, as in the package */
 #define must(x) ((x) ? (void)0 : (fprintf(stderr, "spdk-case.c:%d: %s\n", __LINE__, #x), exit(2)))
 
@@ -425,6 +425,10 @@ static int edge(uint32_t buffer)
 	uint32_t room, len = SEG, n;
 	int round;
 
+	if (buffer <= 65535 << 7 && shift != 7) {
+		printf("%u bytes are offered with a window scale of %u, not the authors' 7\n", buffer, shift);
+		return 1;
+	}
 	for (round = 0; round < 2; round++) {
 		while ((room = offered.edge - (c.isn + 1 + c.sent))) {
 			len = len == SEG ? 101 : SEG;
@@ -444,6 +448,52 @@ static int edge(uint32_t buffer)
 		}
 	}
 	printf("ok: %u of %u bytes accepted, twice\n", n, buffer);
+	return 0;
+}
+
+/* 32 MiB under way at once, each way */
+static int window(tcp_stream *s)
+{
+	const uint32_t all = 32 << 20;
+	uint32_t room, i, grown;
+
+	client_write(REQUEST);
+	app_read();
+	room = offered.edge - acked;
+	for (i = room; i; i -= MIN(i, SEG)) {	/* the client doesn't wait for ACKs */
+		client_send(MIN(i, SEG), 0);
+		if (to_server.tail - to_server.head == 1024)
+			network_turn();
+	}
+	network_turn();
+	app_read();
+	if (room < all - 1024 || asked != c.sent || c.wrong) {
+		printf("the client can have %u bytes under way, not 32 MiB; %u of %u read, %u wrong\n",
+			room, asked, c.sent, (int)c.wrong);
+		return 1;
+	}
+
+	to_client.head = to_client.tail;
+	c.room = c.growth = all;
+	client_send(REQUEST, 0);
+	s->sndvar->cwnd = all;
+	owed = all;
+	network_turn();
+	app_write();
+	network_turn();
+	room = s->snd_nxt - s->sndvar->snd_una;
+	while (to_client.head != to_client.tail || c.unread)
+		client_poll();
+	to_server.head = to_server.tail - 1;	/* one ACK for all of it */
+	network_turn();
+	grown = s->sndvar->cwnd - all;
+	/* the last bytes are less than a segment and wait for an ACK */
+	if (room != all / SEG * SEG || c.nxt != room || c.wrong || grown != (uint64_t)(all / SEG) * 1460 * 1460 / all) {
+		printf("mTCP had %u bytes under way, %u arrived, %u wrong; the ACK for them raised cwnd by %u\n",
+			room, (uint32_t)c.nxt, (int)c.wrong, grown);
+		return 1;
+	}
+	printf("ok: 32 MiB under way each way\n");
 	return 0;
 }
 
@@ -476,6 +526,8 @@ int main(int argc, char **argv)
 
 	if (!strncmp(name, "edge", 4))
 		return edge(buffer);
+	if (!strcmp(name, "window"))
+		return window(s);
 	for (i = 0; strcmp(name, cases[i].name); )
 		must(++i < sizeof(cases) / sizeof(cases[0]));
 

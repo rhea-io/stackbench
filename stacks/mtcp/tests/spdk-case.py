@@ -27,6 +27,7 @@ CASES = {
     "overtaken": "nothing arrived for 501.1 ms",
     "overtaken-and-lost": "976 bytes sent beyond the offered window",
     "4-gib-after-loss": "stands still for good after 4295169264 bytes",
+    "window": "the client can have 8388480 bytes under way, not 32 MiB",
 }
 
 

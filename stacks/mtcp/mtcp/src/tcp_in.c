@@ -566,7 +566,11 @@ ProcessACK(mtcp_manager_t mtcp, tcp_stream *cur_stream, uint32_t cur_ts,
 						sndvar->cwnd, sndvar->ssthresh);
 			} else {
 				uint32_t new_cwnd = sndvar->cwnd + 
+#ifdef NETSTACKBENCH_FIXED
+						(uint64_t)packets * sndvar->mss * sndvar->mss / 
+#else
 						packets * sndvar->mss * sndvar->mss / 
+#endif
 						sndvar->cwnd;
 				if (new_cwnd > sndvar->cwnd) {
 					sndvar->cwnd = new_cwnd;

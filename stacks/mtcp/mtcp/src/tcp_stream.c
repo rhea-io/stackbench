@@ -303,7 +303,13 @@ CreateTCPStream(mtcp_manager_t mtcp, socket_map_t socket, int type,
 	
 	stream->sndvar->ip_id = 0;
 	stream->sndvar->mss = TCP_DEFAULT_MSS;
+#ifdef NETSTACKBENCH_FIXED
+	/* 7 can't offer more than 8 MiB, 10 offers all of 32 MiB */
+	stream->sndvar->wscale_mine = CONFIG.rcvbuf_size > 65535 << TCP_DEFAULT_WSCALE ?
+			10 : TCP_DEFAULT_WSCALE;
+#else
 	stream->sndvar->wscale_mine = TCP_DEFAULT_WSCALE;
+#endif
 	stream->sndvar->wscale_peer = 0;
 	stream->sndvar->nif_out = GetOutputInterface(stream->daddr, &is_external);
 	stream->is_external = is_external;
