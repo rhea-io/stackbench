@@ -36,6 +36,12 @@ target_link_options(tas-dp PUBLIC
 
 set_target_properties(PkgConfig::DPDK PROPERTIES INTERFACE_LINK_OPTIONS "-Wl,--no-as-needed")
 
+if (USEFUL_CPU)
+target_compile_definitions(tas-dp PRIVATE
+    STACKBENCH_USEFUL_CPU
+)
+endif()
+
 target_include_directories(tas-dp PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/include

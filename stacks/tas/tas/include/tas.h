@@ -45,6 +45,10 @@ extern struct flexnic_info *tas_info;
 #endif
 extern unsigned fp_cores_max;
 extern volatile int fast_done;
+#ifdef STACKBENCH_USEFUL_CPU
+/** Cycles of the slow path's rounds that handled something. */
+extern uint64_t useful_slow;
+#endif
 
 
 int slowpath_main(void);

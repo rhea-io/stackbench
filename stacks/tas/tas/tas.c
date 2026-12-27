@@ -300,10 +300,21 @@ void flexnic_loadmon(uint32_t ts)
 
   /* periodically print out staticstics */
   if (count++ % 100 == 0) {
-    if (!config.quiet)
+    if (!config.quiet) {
+#ifdef STACKBENCH_USEFUL_CPU
+      /* cumulative, of all fast-path cores, at tsc */
+      uint64_t useful_fast = 0;
+      for (i = 0; i < fp_cores_max; i++)
+        useful_fast += core_loads[i].cyc_busy;
+      fprintf(stderr, "flexnic_loadmon: status cores = %u   busy = %lu  "
+          "cycles =%lu  kdrops=%lu  useful_fast=%lu useful_slow=%lu tsc=%lu\n",
+          num_cores, ewma_busy, ewma_cycles, kdrops, useful_fast, useful_slow, tsc);
+#else
       fprintf(stderr, "flexnic_loadmon: status cores = %u   busy = %lu  "
           "cycles =%lu  kdrops=%lu\n", num_cores, ewma_busy, ewma_cycles,
           kdrops);
+#endif
+    }
     kdrops = 0;
   }
 
