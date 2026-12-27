@@ -1617,7 +1617,12 @@ mtcp_write(mctx_t mctx, int sockid, const char *buf, size_t len)
 
 	SBUF_UNLOCK(&sndvar->write_lock);
 
+#ifdef NETSTACKBENCH_FIXED
+	/* on_send_list may still be set although the last flush is over */
+	if (ret > 0 && !sndvar->on_sendq) {
+#else
 	if (ret > 0 && !(sndvar->on_sendq || sndvar->on_send_list)) {
+#endif
 		SQ_LOCK(&mtcp->ctx->sendq_lock);
 		sndvar->on_sendq = TRUE;
 		StreamEnqueue(mtcp->sendq, cur_stream);		/* this always success */
@@ -1732,7 +1737,12 @@ mtcp_writev(mctx_t mctx, int sockid, const struct iovec *iov, int numIOV)
 	}
 	SBUF_UNLOCK(&sndvar->write_lock);
 
+#ifdef NETSTACKBENCH_FIXED
+	/* on_send_list may still be set although the last flush is over */
+	if (to_write > 0 && !sndvar->on_sendq) {
+#else
 	if (to_write > 0 && !(sndvar->on_sendq || sndvar->on_send_list)) {
+#endif
 		SQ_LOCK(&mtcp->ctx->sendq_lock);
 		sndvar->on_sendq = TRUE;
 		StreamEnqueue(mtcp->sendq, cur_stream);		/* this always success */

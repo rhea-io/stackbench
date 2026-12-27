@@ -86,7 +86,7 @@ static struct client {
 	uint64_t next_rtt, beyond, wrong, again;
 	/* what happens to it */
 	uint64_t lose[2];		/* the segment with the byte before this place, once */
-	int lose_update;
+	int lose_update, last;	/* last: it asks for nothing more */
 	uint64_t away_until;
 } c;
 static struct window_edge offered;	/* by mTCP */
@@ -234,7 +234,7 @@ static void client_poll(void)
 		uint64_t before = c.nxt - c.unread;
 		c.unread -= take;
 		c.read_rtt += take;
-		for (n = (before + take) / REPLY - before / REPLY; n; n--)
+		for (n = c.last ? 0 : (before + take) / REPLY - before / REPLY; n; n--)
 			client_send(REQUEST, 0);
 		old = c.edge - c.nxt;
 		q = client_room() >> 10 << 10;
@@ -257,13 +257,14 @@ static struct mtcp_context app;
 static struct eth_table eth;
 static int nif_to_eidx[1], listener, conn = -1;
 static uint32_t asked, timeouts;	/* request bytes read */
-static uint64_t owed, written;		/* reply bytes */
+static uint64_t owed, written, late;	/* reply bytes; late: not ready yet */
+static int plain, sending;		/* mtcp_write(), not mtcp_writev() */
 
 static void app_write(void)
 {
-	while (written < owed) {
-		struct iovec iov = { &bytes[written % PERIOD], MIN(owed - written, REPLY) };
-		int n = mtcp_writev(&app, conn, &iov, 1);
+	while (written < owed - late) {
+		struct iovec iov = { &bytes[written % PERIOD], MIN(owed - late - written, REPLY) };
+		int n = plain ? mtcp_write(&app, conn, iov.iov_base, iov.iov_len) : mtcp_writev(&app, conn, &iov, 1);
 		if (n <= 0)
 			break;
 		written += n;
@@ -279,6 +280,23 @@ static void app_read(void)
 		c.wrong += !!memcmp(buf, &bytes[asked % PERIOD], n);
 		asked += n;
 	}
+}
+
+/* The application's thread shares the CPU with the network's and can take it at
+ * any place: here, once everything is sent, before the stream leaves the list. */
+int __real_pthread_spin_unlock(pthread_spinlock_t *lock);
+int __wrap_pthread_spin_unlock(pthread_spinlock_t *lock)
+{
+	int ret = __real_pthread_spin_unlock(lock);
+
+	if (late && sending) {
+		tcp_stream *s = ctx.mtcp_manager->smap[conn].stream;
+		if (s->snd_nxt == s->sndvar->sndbuf->head_seq + s->sndvar->sndbuf->len) {
+			late = 0;
+			app_write();
+		}
+	}
+	return ret;
 }
 
 /* RunMainLoop()'s round without the card */
@@ -301,7 +319,9 @@ static void network_turn(void)
 	CheckRtmTimeout(m, ts, CONFIG.max_concurrency);
 	timeouts += conn >= 0 && m->smap[conn].stream->sndvar->nrtx > before;
 	HandleApplicationCalls(m, ts);
+	sending = 1;
 	WritePacketsToChunks(m, ts);
+	sending = 0;
 }
 
 /* mTCP takes its first sequence number from the clock: the same in every run here */
@@ -427,13 +447,15 @@ static const struct {
 	double most;		/* ms without progress */
 	uint32_t cwnd;		/* mTCP's own after some hundred round trips without loss */
 	uint64_t goal, lose[2];
-	int lose_update, away;
+	int lose_update, away, late;	/* late 2: with mtcp_write() */
 } cases[] = {
 	{ "steady", .1, 1000000, 64 * REPLY },
 	{ "away", 5.1, 1000000, 64 * REPLY, .away = 1 },
 	{ "one-lost", 10, 0, 64 * REPLY, { 200000 } },
 	{ "two-lost", 10, 0, 64 * REPLY, { 200000, 260000 } },
 	{ "update-lost", 510, 1000000, 64 * REPLY, .lose_update = 1 },
+	{ "written-late", .1, 1000000, 64 * REPLY, .late = 1 },
+	{ "written-late-plain", .1, 1000000, 64 * REPLY, .late = 2 },
 };
 
 int main(int argc, char **argv)
@@ -454,11 +476,18 @@ int main(int argc, char **argv)
 	memcpy(c.lose, cases[i].lose, sizeof(c.lose));
 	c.lose_update = cases[i].lose_update;
 	c.away_until = cases[i].away ? now_us + 5000 : 0;
+	plain = cases[i].late == 2;
 	client_send(REQUEST, 0);
 	client_send(REQUEST, 0);
 	client_send(REQUEST, 0);
 	client_send(REQUEST, 0);
 	pause = run(cases[i].goal);
+	if (cases[i].late) {	/* the last of all replies */
+		late = REPLY;
+		c.last = 1;
+		pause = run((uint64_t)(c.sent / REQUEST) * REPLY);
+	}
+
 	if (c.wrong || offered.back)
 		printf("%u segments with wrong bytes\n", (int)c.wrong);
 	else if (c.beyond)

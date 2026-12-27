@@ -22,6 +22,8 @@ CASES = {
     "update-lost": None,
     "edge": None,
     "edge-64-kib": None,
+    "written-late": "stands still for good .* 131072 in the send buffer",
+    "written-late-plain": "stands still for good .* 131072 in the send buffer",
 }
 
 
@@ -39,7 +41,7 @@ def main():
                             *(f"-I{path}" for path in (SOURCE / "include", SOURCE, TESTS.parent / "util/include",
                                                        args.dpdk / "include")),
                             TESTS / "spdk-case.c", *(SOURCE / f"{name}.c" for name in FILES),
-                            "-ffunction-sections", "-Wl,--gc-sections,--wrap=rand_r",
+                            "-ffunction-sections", "-Wl,--gc-sections,--wrap=pthread_spin_unlock,--wrap=rand_r",
                             "-lgmp", "-lm", "-lpthread", "-o", f"{directory}/{version}"], check=True)
             for case, fault in CASES.items():
                 run = subprocess.run([f"{directory}/{version}", case], cwd=directory, text=True, timeout=100,
