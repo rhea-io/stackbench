@@ -560,7 +560,7 @@
             stacks = {
               gvisor = stackOf gvisor.makeGvisor;
               ix = stackOf ix.makeIX;
-              mtcp = stackOf mtcp.makeMTCP // { inherit (mtcp) tests; };
+              mtcp = stackOf mtcp.makeMTCP;
               tas = stackOf tas.makeTAS;
               caladan = stackOf caladan.makeCaladan;
               seastar = stackOf seastar.makeSeastar;
