@@ -50,7 +50,7 @@ NQN = "nqn.2016-06.io.spdk:stackbench"
 # ICResp (MAXH2CDATA 64 KiB), Fabrics Connect, Property Get/Set (CSTS.RDY once CC.EN), Identify,
 # writes in capsule or by R2T and reads by C2HData (a read over 8 KiB in two PDUs; the last with
 # SUCCESS unless FAKE_NO_SUCCESS, then a CapsuleResp); JSON-RPC nvmf_get_subsystems,
-# framework_get_reactors and nvmf_get_stats; SPDK_MUX_STATS rewritten (by a rename) every 0.1 s.
+# framework_get_reactors and nvmf_get_stats; SPDK_MUX_STATS rewritten (by a rename) every 0.1 s and on SIGINT.
 # FAKE_STACK_LCORES: the stack's EAL lcores (refused if not N, as nvmf_main.c); FAKE_CORRUPT: every
 # read returns a changed byte; FAKE_BLOCKS: the namespace's blocks; FAKE_ONE_OWNER: owner 0 accepts
 # every connection; FAKE_REACTORS: the reactors framework_get_reactors names (reactor i runs poll group i);
@@ -87,7 +87,7 @@ FAKE_TARGET = textwrap.dedent(f'''\
     blocks = int(os.environ.get("FAKE_BLOCKS", malloc["num_blocks"]))
     block_size = malloc["block_size"]
     in_capsule = calls["nvmf_create_transport"]["in_capsule_data_size"]
-    lock = threading.Lock()
+    lock, stopping = threading.Lock(), threading.Event()
     groups = [dict(name=f"nvmf_tgt_poll_group_{{i:03}}", admin_qpairs=0, io_qpairs=0, completed_nvme_io=0)
               for i in range(owners)]
     accepted = [0] * owners
@@ -95,12 +95,15 @@ FAKE_TARGET = textwrap.dedent(f'''\
 
     def write_stats(path):
         while True:
+            last = stopping.is_set()
             with lock:
                 text = json.dumps({{"owners": [{{"accepted": n}} for n in accepted]}})
             with open(path + ".tmp", "w") as f:
                 f.write(text)
             os.rename(path + ".tmp", path)
-            time.sleep(0.1)
+            if last:
+                os._exit(0)
+            stopping.wait(0.1)
 
     def answer(request):
         method = request["method"]
@@ -268,7 +271,9 @@ FAKE_TARGET = textwrap.dedent(f'''\
         if os.environ.get("FAKE_HOLD") and live:
             frozen.set()
             time.sleep(float(os.environ["FAKE_HOLD"]))
-        os._exit(0)
+        stopping.set()  # write_stats() exits, if it runs
+        if not os.environ.get("SPDK_MUX_STATS"):
+            os._exit(0)
 
     signal.signal(signal.SIGINT, interrupted)
     listener = socket.create_server((listen["traddr"], int(listen["trsvcid"])))
