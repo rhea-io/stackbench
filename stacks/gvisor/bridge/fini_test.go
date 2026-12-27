@@ -46,7 +46,7 @@ func setupFDLink(t *testing.T, mac net.HardwareAddr) int {
 		t.Fatal(err)
 	}
 	link := newPairLink(t, fds[0], 1500, mac)
-	s, n := newStack()
+	s, n := newStack(nil)
 	if n != 0 {
 		t.Fatal(n)
 	}
@@ -54,17 +54,16 @@ func setupFDLink(t *testing.T, mac net.HardwareAddr) int {
 	if n := configure(s, link, qdisc, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{}); n != 0 {
 		t.Fatal(n)
 	}
-	register(s, link, tx, fds[0])
+	register(s, tx, fds[0])
 	return fds[1]
 }
 
-// register makes s on link the bridge's stack, as initDevice does.
-func register(s *stack.Stack, link stack.LinkEndpoint, tx *txWriter, fd int) {
+// register makes s the bridge's stack, as initDevice does.
+func register(s *stack.Stack, tx *txWriter, fd int) {
 	registry.Lock()
 	registry.s = s
 	registry.sockets = nil
 	registry.pollers = make(map[int]*poller)
-	registry.link = link
 	registry.tx = tx
 	registry.rawFD = fd
 	registry.Unlock()
@@ -91,11 +90,11 @@ func TestFiniWhileFramesArrive(t *testing.T) {
 		sent := make(chan struct{})
 		go func() {
 			defer wg.Done()
-			for port := uint16(1024); ; port++ {
-				if _, err := unix.Write(peer, synFrame(mac, port)); err != nil {
+			for n := 0; ; n++ { // the port wraps on a slow host
+				if _, err := unix.Write(peer, synFrame(mac, uint16(1024+n))); err != nil {
 					return
 				}
-				if port == 1024+16 {
+				if n == 16 {
 					close(sent)
 				}
 				select {
@@ -252,7 +251,7 @@ func finiTXFields(t *testing.T) string {
 // takes 1000 packets and refuses the next 3.
 func TestFiniReportsFullQDiscDrops(t *testing.T) {
 	link := &blockingLink{Endpoint: channel.New(0, 1500, ""), entered: make(chan int, 1), release: make(chan struct{})}
-	s, n := newStack()
+	s, n := newStack(nil)
 	if n != 0 {
 		t.Fatal(n)
 	}
@@ -260,7 +259,7 @@ func TestFiniReportsFullQDiscDrops(t *testing.T) {
 	if n := configure(s, link, qdisc, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{}); n != 0 {
 		t.Fatal(n)
 	}
-	register(s, link, tx, -1)
+	register(s, tx, -1)
 	link.armed.Store(true)
 	if err := sendIPv4(s); err != nil {
 		t.Fatal(err)
@@ -314,7 +313,7 @@ func (l *partialLink) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Erro
 // one batch, of which it writes 2.
 func TestFiniReportsPartlyFailedWrite(t *testing.T) {
 	link := &partialLink{Endpoint: channel.New(0, 1500, ""), entered: make(chan int, 1), release: make(chan struct{}), batches: make(chan int, 8)}
-	s, n := newStack()
+	s, n := newStack(nil)
 	if n != 0 {
 		t.Fatal(n)
 	}
@@ -322,7 +321,7 @@ func TestFiniReportsPartlyFailedWrite(t *testing.T) {
 	if n := configure(s, link, qdisc, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{}); n != 0 {
 		t.Fatal(n)
 	}
-	register(s, link, tx, -1)
+	register(s, tx, -1)
 	if err := sendIPv4(s); err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +367,7 @@ func (noBufferSpaceLink) WritePackets(stack.PacketBufferList) (int, tcpip.Error)
 // TxPacketsDroppedNoBufferSpace, which qdisc_full_dropped prints.
 func TestFiniReportsLinkNoBufferSpace(t *testing.T) {
 	link := noBufferSpaceLink{channel.New(0, 1500, "")}
-	s, n := newStack()
+	s, n := newStack(nil)
 	if n != 0 {
 		t.Fatal(n)
 	}
@@ -376,7 +375,7 @@ func TestFiniReportsLinkNoBufferSpace(t *testing.T) {
 	if n := configure(s, link, qdisc, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{}); n != 0 {
 		t.Fatal(n)
 	}
-	register(s, link, tx, -1)
+	register(s, tx, -1)
 	sendFailing(t, s, tx, 3)
 	if got, want := finiTXFields(t), "qdisc_full_dropped=0 tx_write_eagain=0 tx_write_errors=3 tx_write_dropped=3"; got != want {
 		t.Fatalf("TX fields %q, want %q", got, want)

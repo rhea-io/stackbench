@@ -1,7 +1,6 @@
 package main
 
 import (
-	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -46,14 +45,14 @@ func newPoller(flags int) int {
 	if registry.s == nil || registry.stopping {
 		return -int(syscall.ENETDOWN)
 	}
-	id := registry.s.UniqueID()
-	if id > math.MaxInt32 {
-		return -int(syscall.EMFILE)
+	id := nextIDLocked()
+	if id < 0 {
+		return id
 	}
 	p := &poller{regs: make(map[int]*registration), wake: make(chan struct{}, 1), done: make(chan struct{})}
 	p.cloexec.Store(flags&syscall.EPOLL_CLOEXEC != 0)
-	registry.pollers[int(id)] = p
-	return int(id)
+	registry.pollers[id] = p
+	return id
 }
 func getPoller(fd int) (*poller, int) {
 	registry.Lock()

@@ -9,11 +9,11 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* Native TCP endpoint UniqueID values are used unchanged. Negative results are
+/* Sockets and pollers share a per-stack descriptor sequence. Negative results are
  * -errno; no libc errno or Go pointers cross the native ABI. */
 /* Before gvisor_init: the bytes, in decimal, that every connection's send buffer
  * holds from its start on, all of them payload. NULL is the default, 1 MiB that
- * grows with the congestion window to 64 MiB. */
+ * grows with the congestion window to 4 MiB. */
 int gvisor_set_send_buffer(char *bytes);
 int gvisor_init(char *device, char *address, char *gateway);
 int gvisor_fini(void);

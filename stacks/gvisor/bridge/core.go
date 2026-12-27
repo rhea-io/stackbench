@@ -75,24 +75,20 @@ func (t socketTable) remove(fd int) {
 var registry = struct {
 	sync.Mutex
 	s        *stack.Stack
+	lastID   int
 	sockets  socketTable
 	pollers  map[int]*poller
 	stopping bool
-	link     stack.LinkEndpoint
 	tx       *txWriter
 	rawFD    int
 }{rawFD: -1}
 
-// maxBufferSize bounds every TCP send and receive buffer, set by SO_SNDBUF and
-// SO_RCVBUF or auto-tuned (endpoint.go:1319-1321, 3300-3302). setIntOption
-// doubles the request as Linux does, so a 32 MiB request takes a 64 MiB
-// buffer, and netstack advertises half the receive buffer as its window
-// (rcvAdvWndScale, endpoint.go:68-71, 1241-1243): 32 MiB in flight.
+// An explicit 32 MiB receive window needs twice that in buffer space.
 const maxBufferSize = 64 << 20
 
 // tunedSendBuffer is the range of every TCP send buffer unless setSendBuffer sets
 // another: it starts at netstack's 1 MiB, and auto-tuning grows it.
-var tunedSendBuffer = tcpip.TCPSendBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: tcp.DefaultSendBufferSize, Max: maxBufferSize}
+var tunedSendBuffer = tcpip.TCPSendBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: tcp.DefaultSendBufferSize, Max: tcp.MaxBufferSize}
 
 // sendBuffer is the range newStack gives every TCP send buffer.
 var sendBuffer = tunedSendBuffer
@@ -123,18 +119,17 @@ func setSendBuffer(send tcpip.TCPSendBufferSizeRangeOption) int {
 	return 0
 }
 
-// newStack enables SACK as stock runsc does; RACK and TLP need it. It raises
-// only the TCP buffer maximum from netstack's 4 MiB (protocol.go:53), unless
-// setSendBuffer fixed the send buffer.
-func newStack() (*stack.Stack, int) {
-	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol}, HandleLocal: true})
-	sack := tcpip.TCPSACKEnabled(true)
+func newStack(probe tcp.TCPProbeFunc) (*stack.Stack, int) {
+	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocolProbe(probe)}, HandleLocal: true})
+	if sendBuffer == tunedSendBuffer {
+		return s, 0
+	}
 	send := sendBuffer
 	receive := tcpip.TCPReceiveBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: tcp.DefaultReceiveBufferSize, Max: maxBufferSize}
 	for _, option := range []struct {
 		what  string
 		value tcpip.SettableTransportProtocolOption
-	}{{"enabling TCP SACK", &sack}, {"setting the TCP send buffer range", &send}, {"setting the TCP receive buffer range", &receive}} {
+	}{{"setting the TCP send buffer range", &send}, {"setting the TCP receive buffer range", &receive}} {
 		if e := s.SetTransportProtocolOption(tcp.ProtocolNumber, option.value); e != nil {
 			fmt.Fprintf(os.Stderr, "gvisor: %s: %v\n", option.what, e)
 			s.Destroy()
@@ -144,14 +139,22 @@ func newStack() (*stack.Stack, int) {
 	return s, 0
 }
 
-// publishLocked keeps exactly the native TCP endpoint's identifier, never a surrogate.
-func publishLocked(ep tcpip.Endpoint, q *waiter.Queue, flags int) int {
-	id := ep.(interface{ UniqueID() uint64 }).UniqueID()
-	if id > math.MaxInt32 {
-		ep.Close()
+// Netstack returns endpoint objects. Sockets and pollers share one sequence
+// under the registry lock until this stack is destroyed.
+func nextIDLocked() int {
+	if registry.lastID == math.MaxInt32 {
 		return -int(syscall.EMFILE)
 	}
-	fd := int(id)
+	registry.lastID++
+	return registry.lastID
+}
+
+func publishLocked(ep tcpip.Endpoint, q *waiter.Queue, flags int) int {
+	fd := nextIDLocked()
+	if fd < 0 {
+		ep.Close()
+		return fd
+	}
 	s := &socket{ep: ep, q: q, done: make(chan struct{})}
 	s.nonblock.Store(flags&syscall.SOCK_NONBLOCK != 0)
 	s.cloexec.Store(flags&syscall.SOCK_CLOEXEC != 0)

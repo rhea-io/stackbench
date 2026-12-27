@@ -14,20 +14,20 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
-func setup(t *testing.T) {
+func setup(t *testing.T) { setupProbe(t, nil) }
+
+func setupProbe(t *testing.T, probe tcp.TCPProbeFunc) {
 	t.Helper()
-	s, n := newStack()
+	s, n := newStack(probe)
 	if n != 0 {
 		t.Fatal(n)
 	}
 	link := loopback.New()
-	// No qdisc, as runsc gives its loopback NICs none (runsc/boot/network.go:
-	// 247-259). On loopback a qdisc goroutine would deliver the frames it
-	// writes, and RemoveNIC waits for it while holding the stack lock that
-	// delivery can take.
+	// runsc uses no qdisc on loopback.
 	if n := configure(s, link, nil, netip.MustParsePrefix("10.0.0.1/24"), netip.Addr{}); n != 0 {
 		t.Fatal(n)
 	}
@@ -40,7 +40,6 @@ func setup(t *testing.T) {
 	registry.s = s
 	registry.sockets = nil
 	registry.pollers = make(map[int]*poller)
-	registry.link = link
 	// No qdisc writes through it, so fini prints its zero counts.
 	registry.tx = &txWriter{link: link}
 	registry.rawFD = -1
@@ -67,8 +66,8 @@ func mustSocket(t *testing.T, nonblock bool) (int, *socket) {
 		t.Fatal(fd)
 	}
 	s, _ := getSocket(fd)
-	if id := s.ep.(interface{ UniqueID() uint64 }).UniqueID(); uint64(fd) != id {
-		t.Fatalf("remapped native ID %d to %d", id, fd)
+	if s == nil || fd == 0 {
+		t.Fatalf("missing socket %d", fd)
 	}
 	return fd, s
 }
@@ -94,8 +93,8 @@ func pair(t *testing.T) (int, *socket, int, *socket) {
 		t.Fatal(serverFD)
 	}
 	server, _ := getSocket(serverFD)
-	if id := server.ep.(interface{ UniqueID() uint64 }).UniqueID(); uint64(serverFD) != id {
-		t.Fatalf("accept remapped ID %d to %d", id, serverFD)
+	if server == nil || serverFD <= clientFD {
+		t.Fatalf("accept returned %d after %d", serverFD, clientFD)
 	}
 	return clientFD, client, serverFD, server
 }
@@ -238,7 +237,7 @@ func TestPollLevelMasksUserdataAndCtl(t *testing.T) {
 		t.Fatal(epfd)
 	}
 	p, _ := getPoller(epfd)
-	if uint64(epfd) == cs.ep.(interface{ UniqueID() uint64 }).UniqueID() {
+	if epfd == c || epfd == s {
 		t.Fatal("poll ID collision")
 	}
 	data := uint64(math.MaxUint64 - 123)
@@ -594,7 +593,7 @@ func TestPollFullShutdownAndHalfCloseMasks(t *testing.T) {
 	closeSocket(c)
 }
 
-func TestNativeAllocatorNoRemapOrReuse(t *testing.T) {
+func TestStackDescriptorSequence(t *testing.T) {
 	setup(t)
 	fd, _ := mustSocket(t, false)
 	closeSocket(fd)
@@ -602,16 +601,27 @@ func TestNativeAllocatorNoRemapOrReuse(t *testing.T) {
 	if next <= fd {
 		t.Fatalf("native ID reused %d -> %d", fd, next)
 	}
-	registry.Lock()
-	previous := registry.s.UniqueID()
-	registry.Unlock()
 	epfd := newPoller(0)
-	if uint64(epfd) != previous+1 {
-		t.Fatalf("poller did not use stack allocator: %d after %d", epfd, previous)
+	if epfd != next+1 {
+		t.Fatalf("poller did not use stack allocator: %d after %d", epfd, next)
 	}
 	last, _ := mustSocket(t, false)
 	if last <= epfd {
 		t.Fatalf("endpoint and poller namespaces diverged %d -> %d", epfd, last)
+	}
+	registry.Lock()
+	registry.lastID = math.MaxInt32 - 1
+	registry.Unlock()
+	if newPoller(0) != math.MaxInt32 || newPoller(0) != -int(syscall.EMFILE) ||
+		socketNew(syscall.AF_INET, syscall.SOCK_STREAM, 0) != -int(syscall.EMFILE) {
+		t.Fatal("descriptor exhaustion")
+	}
+	if n := fini(); n != 0 {
+		t.Fatal(n)
+	}
+	setup(t)
+	if newPoller(0) != 1 {
+		t.Fatal("new stack inherited descriptor sequence")
 	}
 }
 
