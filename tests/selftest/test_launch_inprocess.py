@@ -158,13 +158,10 @@ class IipTest(Eal):
 class IxTest(Eal):
     CONFIG = """host_addr="10.10.1.2/24"
 gateway_addr="10.10.1.3"
-port=2117
 devices="0000:03:00.1,dv_flow_en=1"
 cpu=[1]
 batch=64
 loader_path="/lib64/ld-linux-x86-64.so.2"
-send_buffer=524288
-recv_buffer=524288
 mtu=1500
 rx_descriptor=1024
 tx_descriptor=1024
@@ -174,7 +171,7 @@ maximum_flow=1024
     def test_masstree(self):
         config = self.dir / "ix.cfg"
         self.assertEqual(self.launch("ix"), self.expected(["--config", str(config)], {}, LEFTOVERS[:-1] + [
-            "/dev/shm/ix", LEFTOVERS[-1]]) | dict(files=MTU))
+            "/dev/shm/ix", LEFTOVERS[-1]]))
         self.assertEqual(config.read_text(), self.CONFIG)
         self.assertEqual(list(self.dir.iterdir()), [config])
         self.launch("ix", mtu=9000, connections=3000, cpus=[4, 6], app=dict(threads=2))
@@ -182,31 +179,15 @@ maximum_flow=1024
                          .replace("maximum_flow=1024", "maximum_flow=3000"))
 
     def test_spdks_buffers(self):
-        # the window is whole segments, the first count that holds 32 MiB: 22983 of 1460 bytes, 3745 of 8960
-        # IX's own packet pool holds 16 of them at 9000; at 1500 a frame fits 2 KiB and the pools hold 23174 of each window
-        config = self.dir / "ix.cfg"
-        pools = "packet_buffers=376832\npbufs=638976\ntcp_segs=507904\nsock_bufs=376832\n"
-        for mtu, window, sized in ((9000, 33555200, ""), (1500, 33555180, pools)):
-            wanted = (self.CONFIG.replace("port=2117", "port=4420").replace("mtu=1500", f"mtu={mtu}")
-                      .replace("send_buffer=524288", "send_buffer=33554432")
-                      .replace("recv_buffer=524288", f"recv_buffer={window}")) + sized
-            self.spdk("ix", mtu=mtu)
-            self.assertEqual(config.read_text(), wanted.replace("maximum_flow=1024", "maximum_flow=64"))
-            tcp = native.ix_tcp(native.parse_ix_cfg(config.read_text()))
-            self.assertEqual((tcp["receive_window"], tcp["socket_send_buffer"], tcp["lwip_send_buffer"]),
-                             (window, 32 << 20, 32 << 20))
-        # a send ring for each of 4 x 32 connections: 128 of 32 MiB, 2049 pages, 1750 and 371 for the larger pools
-        self.pages(4170, 2)
+        # no setting of IX reaches 32 MiB: SPDK runs with the authors' 64 KiB to send and 2.85 MiB to receive, in the same
+        # pages as every application
+        self.spdk("ix")
+        self.assertEqual((self.dir / "ix.cfg").read_text(), self.CONFIG)
+        self.pages(4096, 2)
         self.spdk("ix", connections=32)
-        self.assertEqual(config.read_text(), wanted.replace("maximum_flow=1024", "maximum_flow=128").replace(
-            pools, "packet_buffers=745472\npbufs=1269760\ntcp_segs=1007616\nsock_bufs=745472\n"))
-        self.pages(4169, 2)
-        with self.assertRaisesRegex(StackError, "ix needs 4170 free hugepages of 2048 kB; the host has 4169 "):
+        self.pages(4095, 2)
+        with self.assertRaisesRegex(StackError, "ix needs 4096 free hugepages of 2048 kB; the host has 4095 "):
             self.spdk("ix", connections=32)
-        # 1490944 packet buffers of 2 KiB are 2.8 GiB
-        self.pages(8192, 2)
-        with self.assertRaisesRegex(StackError, "ix needs 3 free hugepages of 1048576 kB; the host has 2 "):
-            self.spdk("ix", connections=64)
 
     def test_refusals(self):
         # its listener resets beyond listen()'s backlog

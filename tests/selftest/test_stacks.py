@@ -58,10 +58,10 @@ class OwnerRuleTest(unittest.TestCase):
         self.assertEqual(stacks.roles("ix", 4)["target"], [0, 1, 2, 3])
         self.assertEqual(stacks.REFUSES["ix"], ())
         # every ix case records how IX works beside its results
-        self.assertEqual(len(stacks.KNOWN_LIMITATIONS["ix"]), 5)
+        self.assertEqual(len(stacks.KNOWN_LIMITATIONS["ix"]), 6)
         for limitation, words in zip(stacks.KNOWN_LIMITATIONS["ix"], (
                 "busy-poll and never idle", "only inside calls into the stack", "counts nothing of its TCP",
-                "cannot be used again in the same process", "mux_fini reports no failure")):
+                "has no write half-close", "cannot be used again in the same process", "mux_fini reports no failure")):
             self.assertIn(words, limitation)
         self.assertEqual(stacks.known_limitations("ix"), list(stacks.KNOWN_LIMITATIONS["ix"]))
 
@@ -207,49 +207,25 @@ class ConfigureTest(unittest.TestCase):
         for owners in (1, 2, 4):
             with self.subTest(owners=owners):
                 ix = self.configure("ix", owners)
-                config = dict(host_addr="198.18.0.1/24", gateway_addr="198.18.0.2", port=5353,
+                config = dict(host_addr="198.18.0.1/24", gateway_addr="198.18.0.2",
                               devices="0000:00:03.0", cpu=list(range(owners)), batch=64,
-                              loader_path="/lib64/ld-linux-x86-64.so.2", send_buffer=524288, recv_buffer=524288,
-                              mtu=1500, rx_descriptor=1024, tx_descriptor=1024, maximum_flow=1024)
+                              loader_path="/lib64/ld-linux-x86-64.so.2", mtu=1500, rx_descriptor=1024, tx_descriptor=1024, maximum_flow=1024)
                 self.assertEqual(ix.to_json()["ix"]["config"], config)
                 self.assertEqual(native.parse_ix_cfg(Path(ix.args[1]).read_text()), config)
                 self.assertEqual(ix.to_json()["ix"]["tcp"], dict(
-                    source=native.IX_SOURCE, mss=1460, receive_window=524140, receive_window_scale=10,
-                    lwip_send_buffer=524288, socket_send_buffer=524288, initial_window=2920,
+                    source=native.IX_SOURCE, mss=1460, receive_window=2990080, receive_window_scale=7,
+                    lwip_send_buffer=65536, socket_send_buffer=65536, initial_window=2920,
                     congestion_control="reno", delayed_ack_us=1000, delayed_ack_segments=2,
                     rto_tick_us=500000, initial_rto_us=3000000, min_rto_us=1500000,
-                    sack=False, tso=False, timestamps="if the peer's SYN carries them", nagle=False,
-                    tcp_nodelay_settable=False, reported_socket_buffers=dict(so_rcvbuf=524288, so_sndbuf=524288),
-                    rx_checksums_verified=False,
+                    sack=False, tso=False, timestamps=False, nagle=False,
+                    tcp_nodelay_settable=False, reported_socket_buffers=dict(so_rcvbuf=2990080, so_sndbuf=65536),
+                    rx_checksums_verified=True,
                     paws=False, tx_copies=2, rx_copies=1, listen_backlog="listen()'s, then reset",
                     native_listen_backlog=None, rss_flow_groups=512,
                     rss_group_owner="j % owners"))
-        tcp = native.ix_tcp(dict(mtu=9000, recv_buffer=100000, send_buffer=65536, timestamp=1))
-        self.assertEqual((tcp["mss"], tcp["receive_window"], tcp["socket_send_buffer"], tcp["timestamps"]),
-                         (8960, 98560, 65536, "always"))
         for bad in ("cpu=[0,1]\ncpu=[2]\n", "devices=0000:00:03.0\n", "mtu = 1500\n"):
             with self.subTest(bad=bad), self.assertRaisesRegex(stacks.StackError, "is not one new name=value"):
                 native.parse_ix_cfg(bad)
-
-    def test_ix_pools_hold_every_window(self):
-        # none for a server that names no buffers, and none where IX's own 94208 packet buffers hold the windows
-        size = 32 << 20
-        for load in ((1000, None, 1500, 4), (16, size, 9000, 1), (3, size, 1500, 1)):
-            with self.subTest(load=load):
-                self.assertEqual(native.ix_pools(*load), {})
-        # 16 windows of 33555180 bytes in 23174 segments of 1448, and 2880 packet buffers an owner, in steps of 8192
-        self.assertEqual(native.ix_pools(16, size, 1500, 1), dict(packet_buffers=376832, pbufs=638976, tcp_segs=507904,
-                                                                  sock_bufs=376832))
-        for connections, mtu, owners in ((4, 1500, 1), (16, 1500, 4), (64, 1500, 2), (40, 9000, 1)):
-            with self.subTest(connections=connections, mtu=mtu, owners=owners):
-                pools = native.ix_pools(connections, size, mtu, owners)
-                packets = pools["packet_buffers"]
-                _, window, _ = native.ix_tables(connections, size, mtu)
-                self.assertGreaterEqual((packets - 2880 * owners) // connections * (mtu - 52), window)
-                # what IX starts with (dp/core/cfg.c check_pools()), for every connection's send queue
-                self.assertGreaterEqual(pools["pbufs"] - packets, 16384 * connections)
-                self.assertGreaterEqual(pools["tcp_segs"] - packets, 8192 * connections)
-                self.assertGreaterEqual(pools["sock_bufs"], packets)
 
     def test_ix_cpu_list_is_the_owners_cpus_ascending(self):
         # owner i binds cpu[i] and, on SPDK, is the i-th lowest lcore of IX's EAL: the two agree only so
@@ -363,8 +339,7 @@ class ConfigureTest(unittest.TestCase):
         self.assertNotIn("tcp {", startup)
 
     def test_half_closed_reclaimed_requirement(self):
-        # VPP meets it with both half-close timers at 1 s, IX with a build whose FIN_WAIT_2 timeout is 1 s;
-        # every other stack as it is
+        # VPP meets it with both half-close timers at 1 s, every other stack as it is
         required = (stacks.HALF_CLOSED_RECLAIMED,)
         vpp = self.configure("vpp", 1, required)
         self.assertTrue(Path(vpp.daemon.argv[2]).read_text().endswith("tcp { closewait-time 1 finwait2-time 1 }\n"))
@@ -379,42 +354,12 @@ class ConfigureTest(unittest.TestCase):
         self.assertEqual(plain.to_json()["settings"], {})
         self.assertEqual(native.half_close_timers("vpp", ()), {})
         for stack in TWELVE:
-            if stack in ("vpp", "ix"):
+            if stack == "vpp":
                 continue
             with self.subTest(stack=stack):
                 self.assertEqual(native.required_settings(stack, required), {})
                 self.assertEqual(native.half_close_timers(stack, required), {})
                 self.assertEqual(self.configure(stack, 1, required).settings, {})
-        # IX: only a library that records the 1 s build (stacks/ix default.nix) is configured; IX's own
-        # library, which records nothing, or a record of another value is refused, never run under-compliant
-        self.assertEqual(native.required_settings("ix", required), {"build": {"TCP_FIN_WAIT_TIMEOUT": 1000}})
-        self.assertEqual(native.half_close_timers("ix", required), {"FIN_WAIT_2": 1})
-        self.assertEqual(native.half_close_timers("ix", ()), {})
-        with self.assertRaisesRegex(stacks.StackError, f"^IX's library {self.libs} has no share/ix/build.json: it "
-                                    "was built with IX's own settings, not {'TCP_FIN_WAIT_TIMEOUT': 1000}$"):
-            self.configure("ix", 1, required)
-        record = self.libs / native.IX_BUILD_RECORD
-        record.parent.mkdir(parents=True)
-        for found in (dict(TCP_FIN_WAIT_TIMEOUT=20000), dict()):
-            with self.subTest(found=found):
-                record.write_text(json.dumps(found))
-                with self.assertRaisesRegex(stacks.StackError, "^IX's library .+ was built with "
-                                            f"{{'TCP_FIN_WAIT_TIMEOUT': {found.get('TCP_FIN_WAIT_TIMEOUT')}}}, "
-                                            "not {'TCP_FIN_WAIT_TIMEOUT': 1000}"):
-                    self.configure("ix", 1, required)
-        record.write_text(json.dumps(dict(TCP_FIN_WAIT_TIMEOUT=1000)))
-        for owners in (1, 2, 4):
-            with self.subTest(ix=owners):
-                ix = self.configure("ix", owners, required).to_json()
-                self.assertEqual((ix["requirements"], ix["settings"], ix["met"]),
-                                 ([stacks.HALF_CLOSED_RECLAIMED], {"build": {"TCP_FIN_WAIT_TIMEOUT": 1000}}, {}))
-                self.assertEqual(ix["ix"]["build"], {"TCP_FIN_WAIT_TIMEOUT": 1000})
-        # without it the library is not read: IX's own build, nothing recorded of it
-        record.unlink()
-        plain = self.configure("ix", 2).to_json()
-        self.assertEqual((plain["settings"], sorted(plain["ix"])), ({}, ["config", "tcp"]))
-        with self.assertRaisesRegex(stacks.StackError, "^IX's build settings .+ need the variant's backendLibs"):
-            native.configure("ix", 1, tempfile.mkdtemp(dir=self.tmp), {}, "enp0s3", 5353, required)
         with self.assertRaisesRegex(stacks.StackError, "unknown requirements"):
             native.configure("vpp", 1, self.tmp, self.paths, "enp0s3", 5353, ("short-timers",))
 
@@ -465,8 +410,7 @@ class ConfigureTest(unittest.TestCase):
 
         expected = {(stack, requirement): "as-is" for stack in TWELVE for requirement in stacks.REQUIREMENTS}
         expected.update({("vpp", stacks.HALF_CLOSED_RECLAIMED): "settings",
-                         ("ntcp", stacks.OWNERS_ON_EAL_LCORES): "settings",
-                         ("ix", stacks.HALF_CLOSED_RECLAIMED): "settings"})
+                         ("ntcp", stacks.OWNERS_ON_EAL_LCORES): "settings"})
         self.assertEqual({key: standing(*key) for key in expected}, expected)
         self.assertEqual(native.UNMET, {})
         for stack in TWELVE:
@@ -480,7 +424,7 @@ class ConfigureTest(unittest.TestCase):
                                         "half-closed-reclaimed-promptly: why$"):
                 self.configure("ix", 1, (stacks.HALF_CLOSED_RECLAIMED,))
             with self.assertRaisesRegex(stacks.StackError, "ix stands to requirement .+ in "
-                                        r"\['REQUIRED_SETTINGS', 'UNMET'\]"):
+                                        r"\['MEETS_AS_IS', 'UNMET'\]"):
                 native._standings()
         self.assertEqual(native.met("ix", tuple(stacks.REQUIREMENTS)),
                          {stacks.OWNERS_ON_EAL_LCORES: native.MEETS_HOW[("ix", stacks.OWNERS_ON_EAL_LCORES)]})

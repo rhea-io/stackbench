@@ -166,15 +166,15 @@ CAPPED_RECEIVE_BUFFERS = {
                    size=8192,
                    by="fstack.ini's initial net.inet.tcp.recvspace (stacks/fstack config.ini:417), before autotuning "
                       "or a listener override")}
-# What the sizes utcp logs are, per stack (socket_buffers()'s `sizes_are`). IX's are its configuration's: its
-# setsockopt of SO_RCVBUF and SO_SNDBUF returns 0 and changes nothing (stacks/ix sockets/sock.c:603-606) and its
-# getsockopt reads ix.cfg's recv_buffer and send_buffer (sock.c:572-573), the same for every connection
-# (native.ix, stacks.native.ix_tcp()), which an ix case records as `effective`.
+# What the sizes utcp logs are, per stack (socket_buffers()'s `sizes_are`). IX's are its own constants: its
+# setsockopt of SO_RCVBUF and SO_SNDBUF returns 0 and changes nothing (stacks/ix sockets/sock.c:578-581) and its
+# getsockopt reads the constants (sock.c:547-548), the same for every connection (native.ix, stacks.native.ix_tcp()),
+# which an ix case records as `effective`.
 SIZES_ARE = {"linux": "the kernel socket's sk_rcvbuf and sk_sndbuf (getsockopt after the request)",
              "ntcp": "the ntcp-mux shim's SO_RCVBUF and SO_SNDBUF, ntcp's buffers with Linux's semantics (getsockopt "
                      "after the request)",
-             "ix": "ix.cfg's recv_buffer and send_buffer, whatever was asked for: IX ignores SO_RCVBUF and SO_SNDBUF "
-                   "(stacks/ix sockets/sock.c:603-606) and reads its configuration's (sock.c:572-573)"}
+             "ix": "IX's own TCP_WND and TCP_SND_BUF, whatever was asked for: IX ignores SO_RCVBUF and SO_SNDBUF "
+                   "(stacks/ix sockets/sock.c:578-581) and reads its constants (sock.c:547-548)"}
 SIZES_UNCHECKED = "the stack's getsockopt after the request, not checked against its buffers"
 SIZES_FIXED = ("none logged: utcp logs sizes only once the stack took SO_RCVBUF, which this stack's adapter refuses (with "
                "effective's refused_with by its source: utcp logs no errno); its receive buffer is effective's, whatever "
@@ -560,9 +560,8 @@ def socket_buffers(text, stack, ix=None, stock=False, launched=None):
     first accepted queue pair's request and the sizes the stack took (`qpair`, None without one), every
     distinct (SO_RCVBUF, SO_SNDBUF) with its queue pairs, SPDK's warnings of a refused SO_RCVBUF and what
     those sizes are (`sizes_are`, SIZES_ARE). On IX (`ix`: native.ix, its parsed ix.cfg and effective TCP)
-    they are ix.cfg's, and `effective` has the buffers it runs every connection with: ix.cfg's recv_buffer
-    and send_buffer, the fixed receive window and its scale, the socket's send ring and lwIP's send window,
-    beside the sizes its getsockopt reports and whether every logged size is that report. On a stack of
+    they are IX's own, and `effective` has the buffers it runs every connection with: the fixed receive window
+    and its scale, the socket's send ring and lwIP's send window, beside the sizes its getsockopt reports and whether every logged size is that report. On a stack of
     FIXED_RECEIVE_BUFFERS `effective` has the receive buffer of every connection, what sets it, the errno its
     adapter refuses SO_RCVBUF with, the sizes SPDK's transport asked for (`transport_requested`), what utcp
     made of them (`requested`) and whether the buffer covers the transport's largest (None without a refusal);
@@ -600,11 +599,10 @@ def socket_buffers(text, stack, ix=None, stock=False, launched=None):
                                        maximum_by=launched.get("maximum_by", capped["maximum_by"]))
     if ix is None:
         return record
-    tcp, config = ix["tcp"], ix["config"]
+    tcp = ix["tcp"]
     reported = tcp["reported_socket_buffers"]
     record["effective"] = dict(
-        by="ix.cfg", recv_buffer=config["recv_buffer"], send_buffer=config["send_buffer"],
-        receive_window=tcp["receive_window"], receive_window_scale=tcp["receive_window_scale"],
+        by="stacks/ix inc/lwip/lwipopts.h", receive_window=tcp["receive_window"], receive_window_scale=tcp["receive_window_scale"],
         socket_send_buffer=tcp["socket_send_buffer"], lwip_send_buffer=tcp["lwip_send_buffer"], reported=reported,
         logged_as_reported=all(line[name] == size for line in lines for name, size in reported.items())
         if lines else None)
@@ -924,7 +922,7 @@ class Spdk(GuestPlugin):
         if ctx.case["stack"] == "ix":
             extras = process["argv"][process["argv"].index("--socket-mux-extras") + 1].split()
             config = stack_native.parse_ix_cfg(Path(extras[extras.index("--config") + 1]).read_text())
-            ctx.native["ix"] = dict(config=config, tcp=stack_native.ix_tcp(config))
+            ctx.native["ix"] = dict(config=config, tcp=stack_native.ix_tcp())
 
     # -- client namespace ----------------------------------------------------
 

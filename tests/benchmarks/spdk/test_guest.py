@@ -885,18 +885,17 @@ class WindowsTest(unittest.TestCase):
         self.assertEqual((record["qpairs"], record["receive_buffer_warnings"], record["sizes_are"]),
                          (0, 1, guest_module.SIZES_NOT_LOGGED))
 
-    def test_ix_socket_buffers_are_its_configurations(self):
-        values = stack_native.parse_ix_cfg('recv_buffer=524288\nsend_buffer=262144\nmtu=1500\n')
-        ix = dict(config=values, tcp=stack_native.ix_tcp(values))
-        line = "utcp buffers: source port {} owner 0 requested 2097152 SO_RCVBUF {} (errno 0) SO_SNDBUF 262144 (errno 0)\n"
-        record = guest_module.socket_buffers(line.format(40000, 524288) + line.format(40001, 524288), "ix", ix)
-        self.assertEqual(record["sizes"], {"524288/262144": 2})
+    def test_ix_socket_buffers_are_its_constants(self):
+        ix = dict(config=dict(mtu=1500), tcp=stack_native.ix_tcp())
+        line = "utcp buffers: source port {} owner 0 requested 2097152 SO_RCVBUF {} (errno 0) SO_SNDBUF 65536 (errno 0)\n"
+        record = guest_module.socket_buffers(line.format(40000, 2990080) + line.format(40001, 2990080), "ix", ix)
+        self.assertEqual(record["sizes"], {"2990080/65536": 2})
         self.assertIn("whatever was asked for", record["sizes_are"])
-        # 524288 // 1460 * 1460 (MSS mtu - 40); the send ring is send_buffer
-        self.assertEqual(record["effective"], dict(by="ix.cfg", recv_buffer=524288, send_buffer=262144,
-                                                   receive_window=524140, receive_window_scale=10,
-                                                   socket_send_buffer=262144, lwip_send_buffer=262144,
-                                                   reported=dict(so_rcvbuf=524288, so_sndbuf=262144),
+        # 2048 segments of 1460 bytes to receive, 64 KiB to send
+        self.assertEqual(record["effective"], dict(by="stacks/ix inc/lwip/lwipopts.h",
+                                                   receive_window=2990080, receive_window_scale=7,
+                                                   socket_send_buffer=65536, lwip_send_buffer=65536,
+                                                   reported=dict(so_rcvbuf=2990080, so_sndbuf=65536),
                                                    logged_as_reported=True))
         record = guest_module.socket_buffers(line.format(40000, 1048576), "ix", ix)
         self.assertFalse(record["effective"]["logged_as_reported"])
@@ -909,7 +908,7 @@ class WindowsTest(unittest.TestCase):
 
     def test_ix_buffers_are_its_launchers_configurations_where_that_starts_it(self):
         with tempfile.TemporaryDirectory() as scratch:
-            (Path(scratch) / "ix.cfg").write_text("recv_buffer=33555200\nsend_buffer=33554432\nmtu=9000\n")
+            (Path(scratch) / "ix.cfg").write_text("mtu=9000\n")
             (Path(scratch) / "config.json").write_text('{"subsystems": []}')
             for stack, extras in (("ix", ["--socket-mux-extras", f"--config {scratch}/ix.cfg"]), ("linux", [])):
                 with self.subTest(stack=stack):
@@ -918,7 +917,7 @@ class WindowsTest(unittest.TestCase):
                     GUEST.launched(ctx, dict(argv=["nvmf_tgt_userspace", "--rpc-socket", f"{scratch}/rpc.sock", "--config",
                                                    f"{scratch}/config.json", *extras], env={}, cpus=[0]))
                     record = guest_module.socket_buffers("", stack, ctx.native["ix"])
-                    self.assertEqual(record.get("effective", {}).get("receive_window"), 33555200 if extras else None)
+                    self.assertEqual(record.get("effective", {}).get("receive_window"), 2990080 if extras else None)
 
     def test_a_refusal_is_judged_against_its_launchers_configurations_where_that_starts_it(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -1059,8 +1058,7 @@ class WindowsTest(unittest.TestCase):
 
     def test_a_refusal_everywhere_else_is_a_problem(self):
         judge = self.judge_buffers
-        ix = dict(config=dict(recv_buffer=524288, send_buffer=524288, mtu=1500))
-        ix["tcp"] = stack_native.ix_tcp(ix["config"])
+        ix = dict(config=dict(mtu=1500), tcp=stack_native.ix_tcp())
         self.assertFalse(set(guest_module.FIXED_RECEIVE_BUFFERS) & set(guest_module.CAPPED_RECEIVE_BUFFERS))
         others = set(stacks.STACKS) - set(guest_module.FIXED_RECEIVE_BUFFERS) - set(guest_module.CAPPED_RECEIVE_BUFFERS)
         self.assertEqual(sorted(others), ["gvisor", "ix", "linux", "ntcp"])

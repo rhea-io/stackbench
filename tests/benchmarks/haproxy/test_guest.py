@@ -297,10 +297,6 @@ class HooksTest(ContextTest):
                     passthru = dict(backendLibs=str(directory), custom_dpdk=str(directory))
                     (directory / "lib").mkdir()
                     (directory / "lib/librte_net_mlx5.so").write_text("")
-                    if stack == "ix":
-                        # the ix variant's IX, built with the FIN_WAIT_2 timeout of 1 s (stacks/ix default.nix)
-                        (directory / stack_native.IX_BUILD_RECORD).parent.mkdir(parents=True)
-                        (directory / stack_native.IX_BUILD_RECORD).write_text('{"TCP_FIN_WAIT_TIMEOUT": 1000}')
                     native = stack_native.configure(stack, owners, directory, passthru, "enp0s3", HOST.ports[0],
                                                     HOST.requirements)
                     ctx = self.context(stack=stack, owners=owners, native=native.to_json(),
@@ -316,8 +312,6 @@ class HooksTest(ContextTest):
                     if stack == "vpp":
                         startup = Path(native.daemon.argv[-1]).read_text()
                         self.assertIn("tcp { closewait-time 1 finwait2-time 1 }", startup)
-                    if stack == "ix":
-                        self.assertEqual(native.ix["build"], {"TCP_FIN_WAIT_TIMEOUT": 1000})
                     if stack == "mtcp":
                         # the framework runs it in the discovery namespace (ctx.server_argv)
                         self.assertEqual(native.namespace, stack_native.MTCP_NAMESPACE)

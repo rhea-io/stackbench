@@ -53,11 +53,11 @@ class PlanTest(unittest.TestCase):
         self.assertEqual([v.stack for v in self.plugin.variants], ["linux"] + STACKS)
         self.assertTrue(all(v.per_owner for v in self.plugin.variants))
         cases = planning.make_cases(self.plugin, self.plugin.variants, [1, 2])
-        # every stack meets HALF_CLOSED_RECLAIMED (IX by the ix variant's build, stack_native.REQUIRED_SETTINGS)
+        # every stack meets HALF_CLOSED_RECLAIMED
         self.assertEqual(len(cases), 24)
         self.assertEqual([c.name for c in cases if c.stack == "ix"], ["ix-1", "ix-2"])
         self.assertEqual(planning.refused(self.plugin, self.plugin.variants, [1, 2]), [])
-        self.assertEqual(stack_native.half_close_timers("ix", self.plugin.requirements), {"FIN_WAIT_2": 1})
+        self.assertEqual(stack_native.half_close_timers("ix", self.plugin.requirements), {})
         refused = sorted(c.name for c in cases if c.kind == "refuse")
         self.assertEqual(refused, sorted(f"{s}-2" for s in STACKS if 2 not in stacks.supported_owners(s)))
         self.assertEqual(refused, ["demikernel-2", "fstack-2"])
