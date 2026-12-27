@@ -212,7 +212,7 @@ int main(void)
 		{"8, 0 and 100 bytes", {8, 0, 100, -1}},
 		{"8 bytes", {8, -1}},
 		{"8 and 4096 bytes", {8, 4096, -1}},
-		{"24 and 4096 bytes", {24, 4096, -1}},
+		{"24, 4096 and 24 bytes", {24, 4096, 24, -1}},
 		{"a full segment, then 8 and 100 bytes",
 		 {PEER_MSS, 8, 100, -1}},
 		{"a full segment in two vectors", {8, PEER_MSS - 8, -1}},

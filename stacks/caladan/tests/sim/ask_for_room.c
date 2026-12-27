@@ -72,10 +72,11 @@ static int asked(tcpconn_t *c, int ms)
 	return sim_tx_count - first;
 }
 
-static void run(uint16_t win)
+/* the server writes the first @size bytes of its answer at once */
+static void run(uint16_t win, int size)
 {
 	struct netaddr laddr = { 0 }, raddr = { .ip = SIM_PEER_IP, .port = 1234 };
-	struct iovec iov[] = { { answer, 24 }, { answer + 24, TOTAL - 24 } };
+	struct iovec iov[] = { { answer, 24 }, { answer + 24, size - 24 } };
 	unsigned int i, len = 0;
 	uint32_t first;
 	tcpconn_t *c;
@@ -88,11 +89,14 @@ static void run(uint16_t win)
 	tcp_poll_install_cb(c, on_set, on_clear, 0);
 	sim_tx_count = 0;
 
-	/* the client's window cuts the answer, and the client reads what came */
+	/* the write uses up the client's window, and the client gets what was sent */
 	BUG_ON(tcp_writev2(c, iov, 2, true) != win);
 	CHECK(!(events & POLLOUT), "window %u: POLLOUT with the window used up\n", win);
-	if (sim_tx_count)
-		client(c, TCP_ACK, 1000, first + sim_tx[0].len, win - sim_tx[0].len);
+	for (i = 0; i < sim_tx_count; i++)
+		len += sim_tx[i].len;
+	if (len)
+		client(c, TCP_ACK, 1000, first + len, win - len);
+	len = 0;
 	n = asked(c, 280);
 	CHECK(!n, "window %u: Caladan asked for room %d times in the first 280 ms\n", win, n);
 	n = asked(c, 60000);
@@ -126,8 +130,9 @@ int main(void)
 	sim_init();
 	for (int i = 0; i < TOTAL; i++)
 		answer[i] = i * 2654435761u >> 13;
-	run(2000);	/* a segment, and the rest held back */
-	run(1000);	/* all of it held back: nothing is under way */
+	run(2000, TOTAL);	/* a segment, and the rest held back */
+	run(1000, TOTAL);	/* all of it held back: nothing is under way */
+	run(1500, 1500);	/* the write just fits: nothing is held back */
 	CHECK(!sim_live_mbufs && !sim_live_allocs && !sim_warnings, "%ld mbufs left\n", sim_live_mbufs);
 	printf("SIMULATED: %d checks of asking for room failed\n", failures);
 	return failures != 0;

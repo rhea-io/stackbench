@@ -154,15 +154,19 @@ let
           hardeningDisable = [ "all" ];
           buildPhase = ''
             runHook preBuild
-            flags="-std=gnu11 -O1 -g -D_GNU_SOURCE -m64 -mxsavec -mxsave -mfsgsbase -mssse3 -Iinc -Iruntime -Iruntime/net"
+            # The flags of the installed package (Release, CMakeLists.txt), so without assertions.
+            flags="-O3 -DNDEBUG -std=gnu11 -fPIC -m64 -mxsavec -mxsave -mfsgsbase -mssse3 -flto=auto -ffat-lto-objects -ffast-math"
+            flags="$flags -DBUILD_OPTIMIZED=1 -D_GNU_SOURCE -DDIRECTPATH -DCALADAN_NO_FLOW_STEERING"
+            flags="$flags -Iinc -Iruntime -Iruntime/net -I${rdmaCorePrivate}/include"
+            # Only inline assembly names this variable; in the package switch.S keeps it.
+            flags="$flags -Wl,-u,__perthread_preempt_cnt"
             tcp="runtime/net/tcp_in.c runtime/net/tcp_out.c runtime/net/tcp_debug.c net/netdump.c base/list.c tests/sim/runtime.c"
-            $CC $flags -DDEBUG runtime/poll.c base/list.c tests/sim/poll_rearm.c -o poll_rearm
-            $CC $flags -DDEBUG $tcp tests/sim/ask_for_room.c -o ask_for_room
-            $CC $flags -DDEBUG $tcp tests/sim/window_on_resend.c -o window_on_resend
-            $CC $flags -DDEBUG $tcp tests/sim/writev_segments.c -o writev_segments
-            $CC $flags $tcp tests/sim/window_32mib.c -o window_32mib
+            $CC $flags runtime/poll.c base/list.c tests/sim/poll_rearm.c -o poll_rearm
+            for test in ask_for_room window_on_resend writev_segments window_32mib; do
+              $CC $flags $tcp tests/sim/$test.c -o $test
+            done
             # The machine code of this build's archives, as it is before link-time optimization.
-            $CC $flags -DDIRECTPATH -DCALADAN_NO_FLOW_STEERING -I${rdmaCorePrivate}/include -fno-lto -fno-use-linker-plugin \
+            $CC $flags -fno-lto -fno-use-linker-plugin \
               tests/sim/mbuf_caches.c ${caladan}/lib/lib{runtime,net,base}.a -Wl,-T,base/base.ld \
               -Wl,--wrap=tcache_init_perthread -libverbs -lmlx5 -lnuma -lpthread -lm -o mbuf_caches
             runHook postBuild

@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <ucontext.h>
@@ -299,6 +300,24 @@ static struct {
 
 static bool ignore_guards;
 static bool yielded;	/* this is a child */
+static bool moving;	/* to another CPU, instead of a yield */
+static struct tcache_perthread left[NR_CACHES];	/* the first CPU's caches then */
+static enum { NO, ASK, ASKED, ENABLED, CAME, MISSED } yield;
+
+/* the thread goes on on a second CPU, a copy of the first: from then on it must
+ * use the caches there */
+static void other_cpu(void)
+{
+	extern const char __perthread_end[];
+	static char data[1 << 16] __aligned(CACHE_LINE_SIZE);
+
+	for (int c = 0; c < NR_CACHES; c++)
+		left[c] = *caches[c];
+	BUG_ON(__perthread_end - __perthread_start > sizeof(data));
+	memcpy(data, __perthread_start, __perthread_end - __perthread_start);
+	_writegsbase_u64(data - __perthread_start);
+	perthread_store(perthread_ptr, (void *)(data - __perthread_start));
+}
 
 static void count_yield(unsigned long rip, int status)
 {
@@ -336,6 +355,17 @@ static void on_trap(int sig, siginfo_t *info, void *context)
 	pid_t pid;
 
 	count.steps++;
+	if (yield) {	/* asked for while disabled, it must come once enabled */
+		bool on = preempt_enabled();
+
+		if (yield == ASK && !on)
+			perthread_andi(preempt_cnt, ~PREEMPT_NOT_PENDING);
+		if ((yield == ASK && !on) || (yield == ASKED && on))
+			yield++;
+		else if (yield == ENABLED && (!on || regs[REG_RIP] == (greg_t)preempt))
+			yield = on ? CAME : MISSED;
+		return;
+	}
 	/* the runtime puts the yield off until preempt_enable() */
 	if (!preempt_enabled() && !ignore_guards)
 		return;
@@ -357,9 +387,11 @@ static void on_trap(int sig, siginfo_t *info, void *context)
 		sim_unexpected("fork() failure");
 	if (pid == 0) {
 		alarm(CHILD_TIMEOUT);
+		/* hundreds of the control cases crash: no core dumps for the host */
+		prctl(PR_SET_DUMPABLE, 0);
 		yielded = true;
 		regs[REG_EFL] &= ~TRAP_FLAG;
-		other_thread();
+		moving ? other_cpu() : other_thread();
 		return;
 	}
 	if (waitpid(pid, &status, 0) != pid)
@@ -507,6 +539,10 @@ static void run(int call, int used)
 
 	if (receiving && nr != ARRAY_SIZE(ms))
 		sim_unexpected("number of frames received");
+	for (c = 0; yielded && moving && c < NR_CACHES; c++)
+		found->broken |= !!memcmp(&left[c], caches[c], sizeof(left[c])) << c;
+	if (yielded && moving)
+		_exit(0);
 	found->broken = check_buffers(ms, nr);
 	if (call == ALLOC_TX)
 		fill(mbuf_put(ms[0], SMALL_FRAME), SMALL_FRAME, --sent);
@@ -546,12 +582,12 @@ static bool report(int call, bool ok, const char *what)
 }
 
 /* yields wherever preemption is enabled: no cache may break */
-static bool guarded_case(int call)
+static bool guarded_case(int call, const char *what)
 {
 	run_all(call, false);
 	return report(call, count.yields && !count.failed && !count.wrong &&
 			    !count.broken[SMALL] && !count.broken[RX] &&
-			    !count.broken[TX], "preemption");
+			    !count.broken[TX], what);
 }
 
 /* yields everywhere: just the caches that the call uses must break, and small
@@ -609,14 +645,21 @@ int main(void)
 	caches_init();
 
 	for (call = 0; call < ARRAY_SIZE(calls); call++)
-		failures += !guarded_case(call);
+		failures += !guarded_case(call, "preemption");
+	moving = true;
+	failures += !guarded_case(GATHER_SMALL, "another CPU");
+	moving = false;
 	for (call = 0; call < ARRAY_SIZE(calls); call++)
 		failures += !control_case(call);
+	yield = ASK;
+	run(GATHER_SMALL, 0);
+	printf("SIMULATED: %s a yield asked for while preemption is disabled\n", yield == CAME ? "PASS" : "FAIL");
+	failures += yield != CAME;
 	failures += !empty_case();
 
 	if (failures) {
 		printf("SIMULATED: %d of %zu Caladan mbuf cache cases failed\n",
-		       failures, 2 * ARRAY_SIZE(calls) + 1);
+		       failures, 2 * ARRAY_SIZE(calls) + 3);
 		return 1;
 	}
 	printf("SIMULATED: all Caladan mbuf cache cases passed\n");
