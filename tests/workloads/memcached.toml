@@ -53,13 +53,8 @@ value = "key:"
 reason = "nobody knows"
 source = "nobody knows"
 
-[client.preload_strategy]
-value = "round-robin"
-reason = "Random inserts can leave keys missing."
-source = "technical limit"
-
 [client.key_strategy]
-value = { get = "random", set = "random" }
+value = "random"
 reason = "nobody knows"
 source = "nobody knows"
 
@@ -76,24 +71,29 @@ source = "technical limit"
 [fixed.flags]
 value = 0
 reason = "nobody knows"
-source = "default Xylem d1a61a19"
+source = "default Xylem 52831205"
 
 [fixed.expiration]
 value = 0
 reason = "nobody knows"
-source = "default Xylem d1a61a19"
+source = "default Xylem 52831205"
 
 [fixed.preload]
 value = { writes_per_key = 1, order = "thread t of client_threads writes keys t, t + client_threads, t + 2 * client_threads, ..." }
 reason = "Writing a key again leaves a freed value in the server, and random keys can leave some out."
-source = "the user's representative 2026-12-27"
+source = "the user's representative 2026-12-27, confirmed in Xylem 52831205"
 
 [fixed.preload_depth]
 value = 1
 reason = "One insert at a time per connection prevents bursts during preload."
-source = "default Xylem d1a61a19"
+source = "default Xylem 52831205"
 
 [fixed.fill]
 value = "x"
 reason = "nobody knows"
-source = "default Xylem d1a61a19"
+source = "default Xylem 52831205"
+
+[fixed.get_miss_outcome]
+value = "invalid"
+reason = "A run whose keys were never stored looked fine and was too fast."
+source = "default Xylem 52831205"

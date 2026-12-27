@@ -26,7 +26,7 @@ source = "user 2026-12-26 for the reason, the user's representative for the 10% 
 [client.on_error]
 value = "count"
 reason = "Count error replies separately so fast rejections do not skew successful response times."
-source = "default Xylem d1a61a19"
+source = "default Xylem 52831205"
 
 [client.client_threads]
 value = 8
@@ -40,20 +40,20 @@ source = "user 2026-12-26"
 
 [fixed.late_us]
 value = 100
-reason = "nobody knows"
-source = "default Xylem d1a61a19"
+reason = "100 µs is well above send jitter, yet below the service latency of most servers."
+source = "default Xylem 52831205"
 
 [fixed.max_late_ratio]
 value = 0.01
-reason = "nobody knows"
-source = "default Xylem d1a61a19"
+reason = "1% tolerates an occasional preemption of the sender."
+source = "default Xylem 52831205"
 
 [fixed.max_unsent_ratio]
 value = 0.001
-reason = "nobody knows"
-source = "default Xylem d1a61a19"
+reason = "The end of the window can cut off an intended send due in its last moments."
+source = "default Xylem 52831205"
 
 [fixed.persistent]
 value = true
 reason = "nobody knows"
-source = "default Xylem d1a61a19"
+source = "default Xylem 52831205"
