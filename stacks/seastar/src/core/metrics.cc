@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * This file is open source software, licensed to you under the terms
  * of the Apache License, Version 2.0 (the "License").  See the NOTICE file
  * distributed with this work for additional information regarding copyright
@@ -522,7 +522,7 @@ void impl::update_metrics_if_needed() {
         }
         // Maybe we didn't use all the original size
         _current_metrics.resize(i);
-        _current_collectors.assign_range(distinct_collectors);
+        _current_collectors.assign(distinct_collectors.begin(), distinct_collectors.end());
         _metadata = mt_ref;
         _dirty = false;
 
