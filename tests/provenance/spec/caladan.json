@@ -16,6 +16,7 @@
   {
    "setting": "TCP receive window (TCP_DEFAULT_WIN)",
    "category": "S",
+   "category_note": "every application's in both versions, but SPDK's on the version with our repairs: 32 MiB there (CALADAN_RECEIVE_WINDOW, launch/stacks/native.py)",
    "our": {
     "file": "stacks/caladan/runtime/net/tcp.h",
     "regex": "^#define TCP_DEFAULT_WIN\\s+(0x[0-9A-Fa-f]+)"
