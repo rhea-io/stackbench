@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench.
  *
  * Copyright 2023 Kenichi Yasukata
  *
@@ -529,6 +529,14 @@ static int iip_tcp_ipv4_ethernet_connect(IIP_MEM_P w,
 		uint8_t dst_mac[II_ETH_ADDR_LEN], uint32_t dst_ipv4_be, uint16_t dst_port_be,
 		IIP_PKT_P *pkt, IIP_PKT_CNT_T cnt, uint8_t *fastopen_cookie_buf, uint8_t fastopen_cookie_len,
 		IIP_OPAQUE_P opaque);
+enum {
+	IIP_TCP_ABORT_RESET_QUEUED = 0,
+	IIP_TCP_ABORT_ALREADY_CLOSED = 1,
+	IIP_TCP_ABORT_LOCAL_ONLY = 2,
+	IIP_TCP_ABORT_NO_MEMORY = -1,
+	IIP_TCP_ABORT_INVALID = -2
+};
+static int iip_tcp_abort(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, IIP_OPAQUE_P opaque);
 static int iip_tcp_close(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, IIP_OPAQUE_P opaque);
 static int iip_tcp_send(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, IIP_PKT_P pkts[], IIP_PKT_CNT_T cnt, IIP_OPAQUE_P opaque);
 static int iip_tcp_rxbuf_consumed(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, IIP_TCP_SEQ_INT_T consumed, IIP_OPAQUE_P opaque);
@@ -633,6 +641,9 @@ int printf_nothing(const char *format, ...) { (void) format; return 0; }
 #endif
 #ifndef IIP_OPS_TCP_PAYLOAD
 #define IIP_OPS_TCP_PAYLOAD() do { iip_ret_int = 0; (void) opaque; } while (0)
+#endif
+#ifndef IIP_OPS_TCP_ACKED
+#define IIP_OPS_TCP_ACKED() do { } while (0)
 #endif
 #ifndef IIP_OPS_TCP_STATE_CLOSE_WAIT
 #define IIP_OPS_TCP_STATE_CLOSE_WAIT() do { iip_ret_int = 0; } while (0)
@@ -4563,6 +4574,9 @@ static enum iip_rc ii_tcp_release_acked(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, IIP
 									}
 								}
 							}
+							/* Return one write's credit while its packet is still valid. */
+							if (II_PB(pb_id).tcp.payload_len)
+								IIP_OPS_TCP_ACKED();
 							ii_free_pb_and_pkt(w, pb_id, opaque);
 						} else
 							break;
@@ -6134,6 +6148,28 @@ static enum iip_rc ii_tcp_send_rst_immediate(
 		}
 	}
 	return IIP_ERR_OK;
+}
+
+/* Owner only, between polls, for zero linger or forced shutdown. The next
+ * poll runs the closed callback and releases the three rings as for a reset. */
+static int iip_tcp_abort(IIP_MEM_P w, IIP_TCP_CONN_P conn_id, IIP_OPAQUE_P opaque)
+{
+	if (!w || !conn_id || conn_id->state > II_TCP_STATE_LAST_ACK)
+		return IIP_TCP_ABORT_INVALID;
+	if (conn_id->state == II_TCP_STATE_CLOSED)
+		return IIP_TCP_ABORT_ALREADY_CLOSED;
+	if (conn_id->state == II_TCP_STATE_SYN_SENT || conn_id->state == II_TCP_STATE_TIME_WAIT) {
+		ii_tcp_conn_handle_rst(conn_id);
+		return IIP_TCP_ABORT_LOCAL_ONLY;
+	}
+	/* sent_seq excludes queued bytes the peer has never seen. Keep the
+	 * connection live if the backend cannot allocate the reset packet. */
+	if (ii_tcp_send_rst_immediate(conn_id->src_mac, ii_htonl(conn_id->src_ip[0]), ii_htons(conn_id->src_port),
+			conn_id->dst_mac, ii_htonl(conn_id->dst_ip[0]), ii_htons(conn_id->dst_port),
+			ii_htonl(conn_id->sent_seq), ii_htonl(conn_id->ack_seq), 1, opaque) != IIP_ERR_OK)
+		return IIP_TCP_ABORT_NO_MEMORY;
+	ii_tcp_conn_handle_rst(conn_id);
+	return IIP_TCP_ABORT_RESET_QUEUED;
 }
 
 /*@
