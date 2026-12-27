@@ -18,8 +18,6 @@ LISTEN_BACKLOG = 65535
 CONF = "h2o.conf"
 # What max-connections allows beyond the load's connections: h2o stops accepting at its limit.
 SPARE_CONNECTIONS = 1024
-# The document a runner outside the live tests loads, GET /small: the bytes of the live tests' small one.
-RUNNER_SMALL = "small"
 
 
 def h2o_conf(address, port, docs, threads, user=None, cores=(), connections=None, idle_seconds=None):
@@ -62,15 +60,16 @@ def argv(variant, directory, address, port, docs, threads, native_args=(), **set
     return command + ["--", *native_args] if native_args else command
 
 
-def write_documents(directory):
-    """The live tests' documents under <directory>/docs, RUNNER_SMALL beside them, and the manifest of all in
+def write_documents(directory, *, path, body_bytes):
+    """The live tests' documents under <directory>/docs, the runner's file beside them, and the manifest of all in
     <directory>/documents.json (h2o_documents.py): their directory."""
     docs = Path(directory) / documents.DOCS
     docs.mkdir(exist_ok=True)
-    small = next(body for path, _, body in documents.documents() if path == documents.SMALL)
-    for _, name, body in [*documents.documents(), (None, RUNNER_SMALL, small)]:
+    filename = path.removeprefix("/")
+    small = documents.content(f"b{body_bytes}.bin", body_bytes)
+    for _, name, body in [*documents.documents(), (None, filename, small)]:
         (docs / name).write_bytes(body)
-    manifest = documents.manifest() + [dict(path=f"/{RUNNER_SMALL}", file=RUNNER_SMALL, size=len(small),
+    manifest = documents.manifest() + [dict(path=path, file=filename, size=len(small),
                                             sha256=hashlib.sha256(small).hexdigest())]
     (Path(directory) / documents.MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n")
     return docs

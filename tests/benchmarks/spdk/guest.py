@@ -380,7 +380,7 @@ def workloads(config):
     for name, spec in WORKLOADS.items():
         if chosen is not None and name not in chosen:
             continue
-        protocol = dict(subnqn=config["nqn"], nsid=1, block_size=spec["block_size"],
+        protocol = dict(subnqn=config["nqn"], nsid=config["nsid"], block_size=spec["block_size"],
                         read_percent=spec["read_percent"], access=spec["access"], lba_start=0,
                         lba_count=config["blocks"], verify=False)
         found.append(load.Workload(name, "nvme-tcp", protocol,
@@ -391,7 +391,8 @@ def workloads(config):
 
 
 def verify_workload(config):
-    return load.Workload("verify", "nvme-tcp", dict(subnqn=config["nqn"], nsid=1, block_size=config["block_size"],
+    return load.Workload("verify", "nvme-tcp", dict(subnqn=config["nqn"], nsid=config["nsid"],
+                                                    block_size=config["block_size"],
                                                     read_percent=VERIFY["read_percent"], access="random",
                                                     lba_start=0, lba_count=config["verify_blocks"], verify=True),
                          pending=VERIFY["pending"])

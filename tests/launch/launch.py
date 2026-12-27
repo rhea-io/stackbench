@@ -131,9 +131,10 @@ def launch(cell, text, root=Path("/")):
     the variant and of what the stack needs beside it, and data= where the application reads files of the store) on the
     host under <root>, its files written."""
     name = cell["stack"]
-    app = importlib.import_module(f"app_{cell['app']}").APP
+    app = importlib.import_module(f"app_{cell['app']}").APP(**cell["workload"])
     stack = importlib.import_module(f"stack_{name}").STACK
     given = read(text)
+    app.port, app.connections = given["port"], given["connections"]
     given["app"] = settings(given["app"], APP_SETTINGS | app.settings, "app")
     given["stack"] = settings(given["stack"], stack.settings, "stack")
     given["buffers"], given["data"] = app.buffers, cell.get("data")

@@ -1417,7 +1417,7 @@ class SegmentCaptureTest(unittest.TestCase):
             hook.begin(self.ctx, "w3")
 
     def test_workloads_are_all_or_those_chosen(self):
-        config = dict(nqn="n", blocks=8, transport=dict(in_capsule_data_size=4096))
+        config = dict(nqn="n", nsid=1, blocks=8, transport=dict(in_capsule_data_size=4096))
         self.assertEqual([w.name for w in guest_module.workloads(config)], list(guest_module.WORKLOADS))
         self.assertEqual([w.name for w in guest_module.workloads(dict(config, workloads=["4k-randread"]))],
                          ["4k-randread"])

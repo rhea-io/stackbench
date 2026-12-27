@@ -1,0 +1,79 @@
+[shared.port]
+value = 4420
+reason = "nobody knows"
+source = "nobody knows"
+
+[shared.connections]
+value = 16
+reason = "nobody knows"
+source = "user, date not recorded"
+
+[shared.subnqn]
+value = "nqn.2016-06.io.spdk:stackbench"
+reason = "The initiator must connect to the target subsystem."
+source = "technical limit"
+
+[shared.nsid]
+value = 1
+reason = "The initiator must address the exported namespace."
+source = "technical limit"
+
+[shared.blocks]
+value = 262144
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.protocol]
+value = "nvme-tcp"
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.in_flight]
+value = 4
+reason = "nobody knows"
+source = "user 2026-12-12, for an earlier profile (Rhea bf6570da)"
+
+[client.io_bytes]
+value = 131072
+reason = "nobody knows"
+source = "user 2026-12-12, for an earlier profile (Rhea bf6570da)"
+
+[client.read_percent]
+value = 50
+reason = "nobody knows"
+source = "user 2026-12-12, for an earlier profile (Rhea bf6570da)"
+
+[client.access]
+value = "sequential"
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.lba_start]
+value = 0
+reason = "nobody knows"
+source = "nobody knows"
+
+[server.bdev]
+value = "null"
+reason = "nobody knows"
+source = "user 2026-12-12, for an earlier profile (Rhea bf6570da)"
+
+[server.block_size]
+value = 4096
+reason = "nobody knows"
+source = "nobody knows"
+
+[server.in_capsule_data_size]
+value = 4096
+reason = "nobody knows"
+source = "default SPDK 23.05"
+
+[server.c2h_success]
+value = true
+reason = "nobody knows"
+source = "default SPDK 23.05"
+
+[fixed.verify]
+value = false
+reason = "The null device discards writes, so reads cannot verify them."
+source = "default Rhea worker 4c9879d7"

@@ -39,7 +39,29 @@
   };
 
   outputs = { self, nixpkgs, flake-utils, ntcp, pyproject-nix, uv2nix, pyproject-build-systems, xylem, xylem-rdma }:
-    flake-utils.lib.eachDefaultSystem (system:
+    let
+      inherit (nixpkgs) lib;
+      apps = [ "masstree" "memcached" "h2o" "knot" "spdk" ];
+      files = lib.genAttrs ([ "common" ] ++ apps)
+        (name: builtins.fromTOML (builtins.readFile (./tests/workloads + "/${name}.toml")));
+      workload = common: app:
+        let
+          values = builtins.mapAttrs (_: builtins.mapAttrs (_: entry: entry.value)) (lib.recursiveUpdate common app);
+        in
+        values // { hash = builtins.substring 0 12 (builtins.hashString "sha256" (builtins.toJSON values)); };
+      workloads = lib.genAttrs apps (app: workload files.common files.${app});
+      row = reader: name: entry:
+        "| ${reader} | `${name}` | `${builtins.toJSON entry.value}` | ${entry.reason} | ${entry.source} |\n";
+      rows = reader: entries: lib.concatStrings (lib.mapAttrsToList (row reader) entries);
+      table = file: ''
+        ## ${file}.toml
+
+        | Reader | Parameter | Value | Reason | Source |
+        |---|---|---|---|---|
+        ${lib.concatStrings (lib.mapAttrsToList rows files.${file})}
+      '';
+    in
+    { inherit workloads; } // flake-utils.lib.eachDefaultSystem (system:
       let
         # (a symlinkJoin's result names what it joins, for benchmarks-symbols' sources)
         pkgs = nixpkgs.legacyPackages.${system} // {
@@ -506,7 +528,7 @@
             # Live test framework (NixOS guest, host tools, self-tests); xylem built
             # for the tree's CPU (libs.native.march: "native" is its packages.default)
             tests = import ./tests {
-              inherit pkgs libs evalsync stack-executor benchmarks-trace orders;
+              inherit pkgs libs evalsync stack-executor benchmarks-trace orders workloads workload;
               inherit (nixpkgs.lib) nixosSystem;
               xylem = (xylem.lib.${system}.packagesFor libs.native.march).default;
               benchmarks = { inherit knot haproxy tensorflow-serving manticore h2o masstree memcached clickhouse spdk; };
@@ -622,6 +644,7 @@
 
         # packages must contain only derivations (for nix flake check)
         packages = {
+          workloads-table = pkgs.writeText "workloads.md" (lib.concatMapStrings table ([ "common" ] ++ apps));
           default = evalsync.combined;
           evalsync-java = evalsync.java;
         };

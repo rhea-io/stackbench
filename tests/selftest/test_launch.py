@@ -22,7 +22,8 @@ import stacks  # noqa: E402
 from stacks import StackError  # noqa: E402
 
 VARIANT = support.store("masstree")
-CELL = dict(app="masstree", stack="linux", variant=VARIANT, paths={})
+CELL = dict(app="masstree", stack="linux", variant=VARIANT, paths={},
+            workload=dict(port=2117, connections=256, logging=False))
 PCI = "0000:03:00.1"
 RDMA = [["mlx5_ib"], ["ib_uverbs"], ["rdma_ucm"]]
 
@@ -182,6 +183,12 @@ class LaunchTest(Host):
                                      "app, stack")):
             with self.subTest(text=text), self.assertRaisesRegex(StackError, message):
                 launch.launch(CELL, text)
+
+    def test_workload_keywords(self):
+        for workload, error in ((dict(port=2117, connections=256), "missing.*logging"),
+                                (dict(CELL["workload"], log=False), "unexpected keyword argument 'log'")):
+            with self.subTest(workload=workload), self.assertRaisesRegex(TypeError, error):
+                launch.launch(dict(CELL, workload=workload), json.dumps(self.given()), self.root)
 
     def test_main(self):
         for changes, status in ((dict(), 0), (dict(cpus=[]), 1)):

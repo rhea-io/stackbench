@@ -96,7 +96,8 @@ class PlanTest(unittest.TestCase):
         config = PLUGIN.guest_config(cases["linux-2"], {})
         self.assertEqual((config["port"], config["memory_mb"], config["gate_keys"], config["load_keys"],
                           config["value_size"]), (11211, 1024, 2048, 100000, 64))
-        self.assertEqual(memcached_server.MEMORY_MB, config["memory_mb"])
+        argv = memcached_server.argv("/server", 2, "127.0.0.1", config["port"], config["memory_mb"])
+        self.assertEqual(argv[argv.index("-m") + 1], "1024")
         # stock: the same bounds and workload
         stock = PLUGIN.guest_config(cases["stock-2"], {})
         self.assertEqual((config["stock"], stock), (False, dict(config, stock=True)))

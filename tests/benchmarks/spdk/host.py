@@ -259,8 +259,8 @@ class SpdkPlugin(HostPlugin):
         return own_pages(case.stack)
 
     def guest_config(self, case, built):
-        config = dict(stock=case.variant.name == STOCK, port=PORT, nqn=NQN, serial=SERIAL, block_size=BLOCK_SIZE,
-                      blocks=BLOCKS, mem_mib=MEM_MIB,
+        config = dict(stock=case.variant.name == STOCK, port=PORT, nqn=NQN, serial=SERIAL, nsid=1, bdev="malloc",
+                      block_size=BLOCK_SIZE, blocks=BLOCKS, mem_mib=MEM_MIB,
                       perf_mem_mib=PERF_MEM_MIB, iobuf=IOBUF, transport=TRANSPORT,
                       gate=dict(region_blocks=REGION_BLOCKS, attempts=GATE_ATTEMPTS_PER_OWNER * case.owners),
                       memory=memory(case.stack),

@@ -21,15 +21,7 @@ RPC_SOCKET = "rpc.sock"
 BDEVS = {"malloc": ("bdev_malloc_create", "Malloc0"), "null": ("bdev_null_create", "Null0")}
 
 # The launcher's subsystem, host.py's: what a client connects to, namespace 1 of it.
-NQN = "nqn.2016-06.io.spdk:stackbench"
 SERIAL = "STACKBENCH0001"
-# The launcher's settings with their defaults, for sequential 128 KiB I/O on a null device: the bdev (BDEVS; null
-# keeps no data, malloc is what a client that reads back needs) and its size, the transport's queue depth (an I/O
-# queue pair has at most one command less in flight, CAP.MQES and SQSIZE being 0's based, lib/nvmf/ctrlr.c:456,791:
-# a client that asks for more is refused), its largest I/O (MDTS) and the largest write in a capsule, beyond which
-# the target asks for the data by R2T.
-SETTINGS = dict(bdev="null", blocks=262144, block_size=4096, max_queue_depth=128, max_io_size=131072,
-                in_capsule_data_size=4096)
 # SPDK v23.05's buffers (lib/thread/iobuf.c, its default sizes): small ones for up to 8 KiB, large ones for more,
 # of up to IO_UNIT bytes of an I/O each.
 IO_UNIT = 131072
@@ -55,11 +47,11 @@ PAGE_KIB = 2048
 def target_config(config, address):
     """The target's JSON configuration: iobuf's pools, utcp (stock: SPDK's posix sock) and the receive and send
     buffer it asks the stack for on every connection ("socket_buffers", in bytes; utcp's own 2 MiB unless named), the
-    namespace's bdev (BDEVS; Malloc unless named), the TCP transport, the subsystem with the namespace and its listener
+    namespace's bdev (BDEVS), the TCP transport, the subsystem with the namespace and its listener
     on `address`."""
     def call(method, **params):
         return dict(method=method, params=params)
-    create, name = BDEVS[config.get("bdev", "malloc")]
+    create, name = BDEVS[config["bdev"]]
     sock, size = "posix" if config["stock"] else "utcp", config.get("socket_buffers")
     asked = [call("sock_impl_set_options", impl_name=sock, recv_buf_size=size, send_buf_size=size)] if size else []
     return dict(subsystems=[
@@ -70,7 +62,7 @@ def target_config(config, address):
         dict(subsystem="nvmf", config=[
             call("nvmf_create_transport", **config["transport"]),
             call("nvmf_create_subsystem", nqn=config["nqn"], serial_number=config["serial"], allow_any_host=True),
-            call("nvmf_subsystem_add_ns", nqn=config["nqn"], namespace=dict(bdev_name=name, nsid=1)),
+            call("nvmf_subsystem_add_ns", nqn=config["nqn"], namespace=dict(bdev_name=name, nsid=config["nsid"])),
             call("nvmf_subsystem_add_listener", nqn=config["nqn"], listen_address=dict(
                 trtype="TCP", adrfam="IPv4", traddr=address, trsvcid=str(config["port"])))])])
 
@@ -110,8 +102,8 @@ def own_pages(stack, mem_mib):
     return {PAGE_KIB: -(-mem_mib * 1024 // PAGE_KIB)} if stack in SPDK_EAL else {}
 
 
-def launch_config(settings, connections, owners, port):
-    """target_config()'s input for the launcher's <settings> (SETTINGS' names) and the memory SPDK needs with it
+def launch_config(settings, connections, owners, port, *, subnqn, nsid, c2h_success):
+    """target_config()'s input for the launcher's <settings> and the memory SPDK needs with it
     (MiB; from the stack's EAL where that starts first), for <connections> I/O queue pairs, each with an admin queue
     pair of its own at most. A command holds its buffers from its arrival (a write: from before its R2T) until its
     last byte is sent, and a queue pair has max_queue_depth requests: with buffers for each, none waits for one,
@@ -122,12 +114,13 @@ def launch_config(settings, connections, owners, port):
     buffers = connections * depth * -(-largest // unit)
     large = buffers + (owners + 1) * CACHED_LARGE
     small = max(SMALL_POOL, large, connections * depth + (owners + 1) * CACHED_SMALL)
-    config = dict(stock=False, port=port, nqn=NQN, serial=SERIAL, bdev=settings["bdev"], blocks=settings["blocks"],
-                  block_size=settings["block_size"], iobuf=dict(small_pool_count=small, large_pool_count=large),
+    config = dict(stock=False, port=port, nqn=subnqn, nsid=nsid, serial=SERIAL, bdev=settings["bdev"],
+                  blocks=settings["blocks"], block_size=settings["block_size"],
+                  iobuf=dict(small_pool_count=small, large_pool_count=large),
                   transport=dict(trtype="TCP", max_queue_depth=depth, max_io_qpairs_per_ctrlr=max(64, connections),
                                  in_capsule_data_size=settings["in_capsule_data_size"], max_io_size=largest,
                                  io_unit_size=unit, num_shared_buffers=max(buffers, owners * BUF_CACHE),
-                                 buf_cache_size=BUF_CACHE, c2h_success=True))
+                                 buf_cache_size=BUF_CACHE, c2h_success=c2h_success))
     qpair = depth * settings["in_capsule_data_size"] + (2 * depth + 1) * PDU_BYTES
     device = settings["blocks"] * settings["block_size"] if settings["bdev"] == "malloc" else 0
     pools = (small * SMALL_KIB + large * LARGE_KIB) << 10

@@ -81,7 +81,8 @@ NO_BACKGROUND = "hashpower=17,no_hashexpand,no_lru_crawler,no_lru_maintainer,no_
 
 
 class MemcachedTest(AppHost):
-    cell = dict(app="memcached", stack="linux", variant=support.store("memcached"), paths={})
+    cell = dict(app="memcached", stack="linux", variant=support.store("memcached"), paths={},
+                workload=dict(port=11211, connections=256, memory_mb=1024, hashpower=17))
 
     def test_on_linux(self):
         for euid, root in ROOT:
@@ -114,7 +115,8 @@ class MemcachedTest(AppHost):
 
 
 class H2OTest(AppHost):
-    cell = dict(app="h2o", stack="linux", variant=support.store("h2o"), paths={})
+    cell = dict(app="h2o", stack="linux", variant=support.store("h2o"), paths={},
+                workload=dict(port=18080, connections=256, path="/small", body_bytes=64))
 
     def conf(self, threads, root=False):
         return [*(["user: root"] if root else []), f"num-threads: {threads}", "tcp-reuseport: ON", "tcp-fastopen: 0",
@@ -171,7 +173,9 @@ class H2OTest(AppHost):
 
 class KnotTest(AppHost):
     FILE = "/nix/store/zone/bench.test.zone"
-    cell = dict(app="knot", stack="linux", variant=support.store("knot"), paths={}, data=dict(zone="bench.test.", file=FILE))
+    cell = dict(app="knot", stack="linux", variant=support.store("knot"), paths={}, data=dict(file=FILE),
+                workload=dict(port=53, connections=256, zone="bench.test.",
+                              pattern="h{key}.bench.test.", names=1000000))
 
     def argv(self, port=2117, threads=1, clients=576):
         """256 connections, as many again while those close and 64 to spare; none is closed for idling in any run."""

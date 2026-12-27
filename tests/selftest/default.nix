@@ -5,9 +5,16 @@
 # perf matches the kernel and that Caladan's modules carry the kernel's vermagic.
 # Every plugin's test_*.py (tests/smoke, tests/benchmarks/<name>) runs here too,
 # and a plugin's own `selftest` derivation is built as a dependency, as is the provenance gate (tests/provenance).
-{ pkgs, kernelPackages, guests, plugins, profileTools, traceTools, provenance }:
+{ pkgs, kernelPackages, guests, plugins, profileTools, traceTools, provenance, workload }:
 let
   inherit (pkgs) lib;
+
+  common = builtins.fromTOML (builtins.readFile ../workloads/common.toml);
+  example = builtins.readFile ../workloads/memcached.toml;
+  app = builtins.fromTOML example;
+  original = workload common app;
+  changed = edit: (workload common (lib.recursiveUpdate app edit)).hash;
+  longer = lib.recursiveUpdate common { client.window_s.value = original.client.window_s + 1; };
 
   src = lib.fileset.toSource {
     root = ./..;
@@ -44,6 +51,12 @@ let
       done
     '';
 in
+assert original.hash == (workload common (builtins.fromTOML (example + "\n# comment"))).hash;
+assert original.hash == changed { client.mix.reason = "rewritten"; };
+assert original.hash == changed { client.mix.source = "another source"; };
+assert original.hash != changed { client.mix.value.get = original.client.mix.get + 0.01; };
+assert original.hash != changed { fixed.flags.value = original.fixed.flags + 1; };
+assert original.hash != (workload longer app).hash;
 pkgs.runCommand "stackbench-tests-selftest"
 {
   # stdenv's C compiler, which builds the trace tools' joiner (tests/trace), for

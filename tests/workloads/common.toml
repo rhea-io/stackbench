@@ -1,0 +1,59 @@
+[client.warmup_s]
+value = 2
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.window_s]
+value = 30
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.drain_s]
+value = 5
+reason = "Valid SPDK runs on Seastar and mTCP had replies up to 1.8 s late. Only the measured window counts for the rate. A connection still stuck after the drain invalidates the run."
+source = "agreed among the agents 2026-12-25"
+
+[client.max_backlog_growth]
+value = 0.01
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.min_idle_ratio]
+value = 0.10
+reason = "The same client must be faster than every server so it never limits a result."
+source = "user 2026-12-26 for the reason, the user's representative for the 10% limit"
+
+[client.on_error]
+value = "count"
+reason = "Count error replies separately so fast rejections do not skew successful response times."
+source = "default Xylem d1a61a19"
+
+[client.client_threads]
+value = 8
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.peak]
+value = "closed-loop"
+reason = "Use peak throughput as the reference for the load curve."
+source = "user 2026-12-26"
+
+[fixed.late_us]
+value = 100
+reason = "nobody knows"
+source = "default Xylem d1a61a19"
+
+[fixed.max_late_ratio]
+value = 0.01
+reason = "nobody knows"
+source = "default Xylem d1a61a19"
+
+[fixed.max_unsent_ratio]
+value = 0.001
+reason = "nobody knows"
+source = "default Xylem d1a61a19"
+
+[fixed.persistent]
+value = true
+reason = "nobody knows"
+source = "default Xylem d1a61a19"

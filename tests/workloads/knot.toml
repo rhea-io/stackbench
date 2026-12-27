@@ -1,0 +1,69 @@
+[shared.port]
+value = 53
+reason = "nobody knows"
+source = "nobody knows"
+
+[shared.connections]
+value = 256
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.protocol]
+value = "dns"
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.in_flight]
+value = 1
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.cap]
+value = 1024
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.curve]
+value = { policy = "poisson", dispatch = "connection" }
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.poisson_start]
+value = "full"
+reason = "nobody knows"
+source = "nobody knows"
+
+[shared.zone]
+value = "bench.test."
+reason = "nobody knows"
+source = "nobody knows"
+
+[shared.pattern]
+value = "h{key}.bench.test."
+reason = "Each query must name a record in the generated zone."
+source = "technical limit"
+
+[shared.names]
+value = 1000000
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.key_strategy]
+value = "random"
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.recursion_desired]
+value = false
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.nxdomain]
+value = "error"
+reason = "Every generated name must exist in the zone."
+source = "technical limit"
+
+[fixed.qtype]
+value = "A"
+reason = "nobody knows"
+source = "default Xylem d1a61a19"

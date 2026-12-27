@@ -8,8 +8,6 @@ EXECUTABLE = "bin/memcached"
 STOP = SIGTERM
 # Its listen() on the load port (-b's default: benchmarks/memcached/memcached.c settings_init()).
 LISTEN_BACKLOG = 1024
-# The most memory it caches in (-m, MiB): no eviction of the load's keys (host.py LOAD_KEYS, VALUE_SIZE).
-MEMORY_MB = 1024
 # What -c allows beyond the load's connections. On kernel sockets it bounds every descriptor of the process
 # (memcached.c account_startup_fds(), RLIMIT_NOFILE), and a connection over it is answered with an error.
 SPARE_CONNECTIONS = 1024
@@ -20,7 +18,7 @@ SPARE_CONNECTIONS = 1024
 # has no option and sleeps for as long as nobody watches (logger.c logger_thread()). Without the maintainer the LRU
 # lists are not segmented, and a worker moves an item to its list's head itself, at most once in 60 s (items.c
 # do_item_update()).
-NO_BACKGROUND = "hashpower=17,no_hashexpand,no_lru_crawler,no_lru_maintainer,no_slab_reassign"
+NO_BACKGROUND = "no_hashexpand,no_lru_crawler,no_lru_maintainer,no_slab_reassign"
 
 
 def argv(variant, owners, address, port, memory_mb, native_args=(), connections=None, options=None):

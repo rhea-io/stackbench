@@ -1,5 +1,6 @@
 """The parts of a cell: App, a benchmark's in app_<app>.py (its APP), and Stack, in stack_<stack>.py (its STACK), whose
 defaults here suit a stack that lives in the application; and what several of them share."""
+from dataclasses import dataclass
 from pathlib import Path
 from signal import Signals
 
@@ -45,7 +46,11 @@ def port_mtu(given):
         if NICS[nic["driver"]]["dpdk"] == "bifurcated" else {}
 
 
+@dataclass(kw_only=True)
 class App:
+    # Rhea also sends these two on stdin, where a live test can supply its own load.
+    port: int
+    connections: int
     # The process's name, the signal of its clean exit and listen()'s backlog on the load port.
     name = stop = listen_backlog = None
     # The workload's requirements (stacks.REQUIREMENTS names).

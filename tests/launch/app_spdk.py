@@ -1,5 +1,6 @@
 """SPDK's NVMe/TCP target in a cell: its configuration, <dir>/config.json, for the input's load, and its JSON-RPC
 socket, <dir>/rpc.sock. The input's "connections" are I/O queue pairs, the clients' admin queue pairs beside them."""
+from dataclasses import dataclass
 import json
 from pathlib import Path
 
@@ -13,14 +14,27 @@ from parts import App
 UNIX_PATH = 107
 
 
+@dataclass(kw_only=True)
 class Spdk(App):
+    subnqn: str
+    nsid: int
+    blocks: int
+    bdev: str
+    block_size: int
+    in_capsule_data_size: int
+    c2h_success: bool
+
     name, stop, listen_backlog = spdk_server.NAME, spdk_server.STOP, spdk_server.LISTEN_BACKLOG
     requirements = (stacks.OWNERS_ON_EAL_LCORES,)
-    settings = spdk_server.SETTINGS
     # the campaign's rule for every stack
     buffers = 32 << 20
     # The runtime directory of the EAL that SPDK starts where the stack has started none (SPDK's --file-prefix).
     leftovers = ("/var/run/dpdk/spdk_pid*",)
+
+    @property
+    def settings(self):
+        return dict(bdev=self.bdev, blocks=self.blocks, block_size=self.block_size, max_queue_depth=128,
+                    max_io_size=131072, in_capsule_data_size=self.in_capsule_data_size)
 
     def sized(self, given, owners):
         """The target's configuration and memory in MiB (spdk_server.launch_config()) for the input's checked
@@ -32,7 +46,8 @@ class Spdk(App):
         require(2 <= depth <= 65535, f"app: max_queue_depth {depth} is not 2 to 65535")
         require(0 <= capsule <= chosen["max_io_size"], f"app: in_capsule_data_size {capsule} is not 0 to max_io_size, "
                 f"{chosen['max_io_size']}")
-        return spdk_server.launch_config(chosen, given["connections"], owners, given["port"])
+        return spdk_server.launch_config(chosen, self.connections, owners, self.port, subnqn=self.subnqn,
+                                         nsid=self.nsid, c2h_success=self.c2h_success)
 
     def hugepages(self, stack, given, owners):
         return spdk_server.own_pages(stack, self.sized(given, owners)[1])
@@ -60,4 +75,4 @@ class Spdk(App):
         return {key: value for key, value in stack.items() if key != "evalsync"} | dict(log=either)
 
 
-APP = Spdk()
+APP = Spdk

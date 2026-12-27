@@ -170,7 +170,7 @@ class Masstree(GuestPlugin):
 
     def server(self, ctx):
         argv = masstree_server.argv(ctx.paths["variant"], ctx.case["owners"], ctx.config["port"],
-                                    ctx.native.get("args"))
+                                    ctx.native.get("args"), logging=False)
         env = {} if ctx.config["stock"] else dict(MASSTREE_MUX_STATS=str(ctx.work / STATS_FILE))
         ctx.masstree.update(argv=argv, env=env, cpus=ctx.cpus["target"])
         return Server(argv, env=env)

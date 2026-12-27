@@ -3,7 +3,7 @@
 # launcher's edit builds no application, and the package holds the program alone, which names the variant and what
 # the stack needs beside it by their store paths. The program is the live tests' own code: tests/stacks and each
 # plugin's <app>_server.py.
-{ pkgs, evalsync, benchmarks, orders }:
+{ pkgs, evalsync, benchmarks, orders, workloads }:
 let
   inherit (pkgs) lib;
 
@@ -39,14 +39,14 @@ let
 
   # The zone knot-bench serves in every cell, which its clients' pattern and number of keys must match: another one is
   # these three.
-  knotZone = { names = 1000000; zone = "bench.test."; pattern = "h{key}.bench.test."; };
+  knotZone = workloads.knot.shared;
   knotZoneFile = pkgs.runCommand "stackbench-knot-zone" { } ''
     mkdir $out
     ${pkgs.python3}/bin/python3 -IB ${../benchmarks/knot/knot_names.py} write $out --names ${toString knotZone.names} \
       --zone ${lib.escapeShellArg knotZone.zone} --pattern ${lib.escapeShellArg knotZone.pattern}
   '';
   # What an application reads of the store, the same for every stack and start (the cell's "data").
-  data = { knot = { inherit (knotZone) zone; file = "${knotZoneFile}/${knotZone.zone}zone"; }; };
+  data = { knot = { file = "${knotZoneFile}/${knotZone.zone}zone"; }; };
 
   # loopback.py with the clients of its gates beside it.
   loopback = pkgs.runCommand "stackbench-launch-loopback" { } ''
@@ -69,6 +69,7 @@ let
       batch = orders.${app};
       cell = lib.optionalAttrs (data ? ${app}) { data = data.${app}; } // {
         inherit app stack;
+        workload = (workloads.${app}.server or { }) // workloads.${app}.shared;
         variant = if order == null then "${variant}" else "${batch}/${order}";
         # What native.render() needs of the variant beside it (stacks.PASSTHRU_ROOTS): nothing on Linux and rdma.
         paths = lib.optionalAttrs (!(builtins.elem stack [ "linux" "rdma" ])) {

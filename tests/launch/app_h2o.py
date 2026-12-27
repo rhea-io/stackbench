@@ -1,4 +1,6 @@
 """h2o in a cell: its h2o.conf and documents, /small among them, are under "dir"."""
+from dataclasses import dataclass
+
 import h2o_server
 from parts import App
 
@@ -7,13 +9,17 @@ from parts import App
 IDLE_SECONDS = 3600
 
 
+@dataclass(kw_only=True)
 class H2O(App):
+    path: str
+    body_bytes: int
+
     name, stop, listen_backlog = h2o_server.NAME, h2o_server.STOP, h2o_server.LISTEN_BACKLOG
 
     def command(self, variant, given, owners, native_args, cores):
-        docs = h2o_server.write_documents(given["dir"])
-        return h2o_server.argv(variant, given["dir"], given["address"], given["port"], docs, owners, native_args,
-                               cores=cores, connections=given["connections"], idle_seconds=IDLE_SECONDS)
+        docs = h2o_server.write_documents(given["dir"], path=self.path, body_bytes=self.body_bytes)
+        return h2o_server.argv(variant, given["dir"], given["address"], self.port, docs, owners, native_args,
+                               cores=cores, connections=self.connections, idle_seconds=IDLE_SECONDS)
 
 
-APP = H2O()
+APP = H2O

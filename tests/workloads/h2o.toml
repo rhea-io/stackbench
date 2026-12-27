@@ -1,0 +1,54 @@
+[shared.port]
+value = 18080
+reason = "nobody knows"
+source = "nobody knows"
+
+[shared.connections]
+value = 256
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.protocol]
+value = "http"
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.in_flight]
+value = 1
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.cap]
+value = 1024
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.curve]
+value = { policy = "poisson", dispatch = "connection" }
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.poisson_start]
+value = "full"
+reason = "nobody knows"
+source = "nobody knows"
+
+[shared.path]
+value = "/small"
+reason = "nobody knows"
+source = "nobody knows"
+
+[client.method]
+value = "GET"
+reason = "nobody knows"
+source = "nobody knows"
+
+[server.body_bytes]
+value = 64
+reason = "nobody knows"
+source = "nobody knows"
+
+[fixed.keep_alive]
+value = true
+reason = "nobody knows"
+source = "default Xylem d1a61a19"

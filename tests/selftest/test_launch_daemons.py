@@ -23,7 +23,9 @@ MTD = [f"{VARIANT}/bin/mtd", "--no-log", "--threads=1", "--port=2117"]
 # The port's MTU, which the daemon changes and the runner restores.
 MTU = {"/sys/class/net/eno1/mtu": "1500"}
 # SPDK's cell, whose 16 connections must hold 32 MiB each way.
-SPDK = dict(app="spdk", stack="linux", variant=support.store("spdk"), paths={})
+SPDK = dict(app="spdk", stack="linux", variant=support.store("spdk"), paths={},
+            workload=dict(port=4420, connections=16, subnqn="nqn.2016-06.io.spdk:stackbench", nsid=1, blocks=262144,
+                          bdev="null", block_size=4096, in_capsule_data_size=4096, c2h_success=True))
 SPDK_LOAD = dict(port=4420, connections=16, mtu=1500)
 JUMBO = SPDK_LOAD | dict(mtu=9000)
 

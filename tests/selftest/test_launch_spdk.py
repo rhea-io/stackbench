@@ -10,7 +10,7 @@ from unittest import mock
 import selftest.support as support
 from selftest import test_launch
 from selftest.test_launch_apps import STACKS, AppHost
-from selftest.test_launch_daemons import CaladanHost
+from selftest.test_launch_daemons import CaladanHost, SPDK as CELL
 
 sys.path.append(str(support.TESTS / "benchmarks/spdk"))
 
@@ -21,7 +21,6 @@ import stack_seastar  # noqa: E402
 import stacks  # noqa: E402
 from harness import plugins  # noqa: E402
 
-CELL = dict(app="spdk", stack="linux", variant=support.store("spdk"), paths={})
 LOAD = dict(port=4420, connections=16, mtu=1500)
 SPDK_EAL = "/var/run/dpdk/spdk_pid*"
 # The stacks whose library starts EAL in the target (on TAS as a secondary process of tas-dp's), as the live target
@@ -172,16 +171,18 @@ class SpdkTest(test_launch.Host):
         live = host.guest_config.__globals__
         for stack in stacks.STACKS:
             self.assertEqual(live["own_pages"](stack), spdk_server.own_pages(stack, live["MEM_MIB"]))
-        self.assertEqual((spdk_server.NQN, spdk_server.SERIAL, spdk_server.EXECUTABLE, spdk_server.STOCK_EXECUTABLE),
+        self.assertEqual((CELL["workload"]["subnqn"], spdk_server.SERIAL, spdk_server.EXECUTABLE,
+                          spdk_server.STOCK_EXECUTABLE),
                          tuple(live[name] for name in ("NQN", "SERIAL", "EXECUTABLE", "STOCK_EXECUTABLE")))
         self.assertEqual((app_spdk.APP.listen_backlog, app_spdk.APP.requirements),
                          (host.listen_backlog, host.requirements))
         self.assertRegex(READY, re.escape(spdk_server.READY_LINE))
 
     def test_ready(self):
+        app = app_spdk.APP(**CELL["workload"])
         # evalsync's MEASURING never comes; every other condition of the stack's stays
-        self.assertEqual(app_spdk.APP.ready(dict(evalsync=True)), dict(log=r"bench ready\."))
-        self.assertEqual(app_spdk.APP.ready(dict(exec=["/bin/true"])), dict(exec=["/bin/true"], log=r"bench ready\."))
+        self.assertEqual(app.ready(dict(evalsync=True)), dict(log=r"bench ready\."))
+        self.assertEqual(app.ready(dict(exec=["/bin/true"])), dict(exec=["/bin/true"], log=r"bench ready\."))
 
 
 class SpdkOnEveryStackTest(AppHost):
