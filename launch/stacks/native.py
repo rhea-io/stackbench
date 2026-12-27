@@ -327,7 +327,7 @@ MTCP_MAX_CONCURRENCY = 256
 MTCP_MAX_NUM_BUFFERS = 256
 MTCP_BUFFER = 1048576
 # Both for each connection a server must hold at once: the listener and the epoll instance take streams' socket slots
-# (stacks/mtcp/mtcp/api.c), and a closing connection keeps its stream and buffers until it is destroyed
+# (stacks/mtcp/mtcp/src/api.c), and a closing connection keeps its stream and buffers until it is destroyed
 # (tcp_stream.c DestroyTCPStream()), so that as many may close as are opened in their place.
 MTCP_PER_CONNECTION = 2
 # The connections that need their buffers at once for each one a server of a named size (Server.buffers) must hold: an
@@ -360,7 +360,7 @@ CATNIP_POOL, CATNIP_PER_SEGMENT = 32767, 4
 # Native profile: 1-2 owners at MTU 1500 in the 8 GiB HUGEPAGES; BUF32 ran Rhea's render (9G).
 SEASTAR_MEMORY = "1G"
 # The largest MTU any DPDK stack runs at here (linux and gvisor take their interface's), jumbo frames': the most iip (stacks/iip/main.c IIP_DPDK_MTU_MAX) and IX
-# (inc/lwip/lwip/pbuf.h PBUF_MAX_MTU) take, and what mTCP's port is set to hold (dpdk_module.c port_conf). MTU is the
+# (inc/lwip/lwip/pbuf.h PBUF_MAX_MTU) take; mTCP takes up to its mbuf room (dpdk_module.c dpdk_load_module). MTU is the
 # least: iip takes no smaller one, and no link here has one.
 MTU_MAX = 9000
 # The guest kernel's net.core.somaxconn: Linux clamps listen()'s backlog to it, and the ntcp shim compares
@@ -826,7 +826,7 @@ def ix_build(backend_libs, wanted):
 def mtcp_tables(connections, buffers):
     """mTCP's max_concurrency and max_num_buffers, each per core, and the size of a buffer, for a server that must hold
     <connections> of <buffers> bytes in each direction (Server.buffers) at once: all of them may reach one core. It
-    takes the buffers at the start (mtcp/core.c InitializeMTCPManager())."""
+    takes the buffers at the start (mtcp/src/core.c InitializeMTCPManager())."""
     needed = MTCP_PER_CONNECTION * connections
     if buffers is None:
         return max(MTCP_MAX_CONCURRENCY, needed), max(MTCP_MAX_NUM_BUFFERS, needed), MTCP_BUFFER

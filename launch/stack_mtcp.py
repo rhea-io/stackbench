@@ -1,7 +1,7 @@
 """mTCP in a cell: EAL lives in the application, with one network thread per owner on the owner's CPU.
 
 It finds its address by the name of a kernel interface (mtcp.conf's `port`) and its DPDK port by that interface's MAC
-address (stacks/mtcp/mtcp/io_module.c SetNetEnv()), so a dummy interface carries both while the NIC's own has no
+address (stacks/mtcp/mtcp/src/io_module.c SetNetEnv()), so a dummy interface carries both while the NIC's own has no
 address: "dummy", its name. No namespace is needed: only an interface of that name counts, and EAL probes only
 `eal_allow`, so there is one DPDK port to find. Each network thread writes a log, log_<owner>, into the working
 directory (core.c). Our builds of it count no retransmitted segments.
@@ -11,15 +11,15 @@ from stacks.native import MTCP_PORT, mtcp_tables
 
 from parts import EalStack, written
 
-# 2 MiB pages. Of an owner beside its buffers: 16,384 packet buffers of 16 KiB (dpdk_module.c NB_MBUF, MBUF_SIZE), 125
-# a page. Of the process for all else: EAL's heap, the port's rings, the tables of streams.
-PACKET_PAGES, SPARE_PAGES = 132, 512
+# 2 MiB pages. Of an owner beside its buffers: 8,192 packet buffers of 2,048 B (dpdk_module.c NB_MBUF, BUF_SIZE),
+# ~885 a page. Of the process for all else: EAL's heap, the port's rings, the tables of streams.
+PACKET_PAGES, SPARE_PAGES = 10, 512
 SMALL_PAGE, LARGE_PAGE = 2 << 20, 1 << 30
 
 
 class Mtcp(EalStack):
     writes_here = True
-    # 9018 (dpdk_module.c port_conf)
+    # CONFIG.mtu (dpdk_module.c dpdk_load_module)
     sets_mtu = True
 
     def hugepages(self, given):
