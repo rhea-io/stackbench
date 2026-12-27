@@ -467,6 +467,30 @@ static ssize_t vector_io(int fd, const struct iovec *iov, int count, int flags, 
     if (mux_trace_tls) mux_trace_suppress = 1;
 #endif
     ssize_t total = 0;
+    if (writing && count > 1 && length) {
+        /* Blocking VCL waits for the entire vector, which may never fit.
+         * MSG_DONTWAIT already verified nonblocking mode in io_check. */
+        int mode = O_NONBLOCK;
+        if (!(flags & MSG_DONTWAIT) && attr(fd, VPPCOM_ATTR_GET_FLAGS, &mode, sizeof(mode))) {
+            total = -1;
+            goto done;
+        }
+        if (mode & O_NONBLOCK) {
+            vppcom_data_segment_t segments[count];
+            int n = 0;
+            for (int i = 0; i < count; ++i)
+                if (iov[i].iov_len)
+                    segments[n++] = (vppcom_data_segment_t){iov[i].iov_base, iov[i].iov_len};
+            if (n > 1) {
+                int rc = vppcom_session_write_segments(fd, segments, n);
+                /* Refusal enqueued nothing. Scalar writes can still fill the FIFO. */
+                if (rc != VPPCOM_EAGAIN && rc != VPPCOM_EWOULDBLOCK) {
+                    total = result(rc);
+                    goto done;
+                }
+            }
+        }
+    }
     for (int i = 0; i < count; ++i) {
         if (!iov[i].iov_len) continue;
         ssize_t n = writing ? mux_send(fd, iov[i].iov_base, iov[i].iov_len, flags) :
@@ -487,6 +511,7 @@ static ssize_t vector_io(int fd, const struct iovec *iov, int count, int flags, 
         total += n;
         if ((size_t)n < iov[i].iov_len) break;
     }
+done:
 #ifdef MUX_LATENCY_TRACE
     mux_trace_suppress = prev_suppress;
     if (do_trace && total > 0) {
