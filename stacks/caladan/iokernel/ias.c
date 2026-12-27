@@ -587,10 +587,12 @@ static void ias_print_debug_info(void)
 			 sd->threads_max);
 	}
 
+#ifndef CALADAN_NO_PMU
 	log_info("tsc %lu bw_cur %f bw_punish %ld bw_relax %ld bw_sample_failures %ld "
 		 "bw_sample_aborts %ld",
 		 now, ias_bw_estimate * ias_bw_estimate_multiplier, ias_bw_punish_count,
 		 ias_bw_relax_count, ias_bw_sample_failures, ias_bw_sample_aborts);
+#endif
 	log_info("tsc %lu ht_punish %ld ht_relax %ld", now, ias_ht_punish_count,
 		 ias_ht_relax_count);
 	log_info("tsc %lu ts_count %ld", now, ias_ts_yield_count);
@@ -650,8 +652,10 @@ static void ias_sched_poll(uint64_t now, int idle_cnt, bitmap_ptr_t idle)
 	/* try to run the subcontroller polling stages */
 	if (now - last_us >= IAS_POLL_INTERVAL_US) {
 		last_us = now;
+#ifndef CALADAN_NO_PMU
 		if (!cfg.nobw)
 			ias_bw_poll();
+#endif
 		if (!cfg.noht)
 			ias_ht_poll();
 		ias_ts_poll();
@@ -694,5 +698,9 @@ int ias_init(void)
 	for (i = 0; i < sched_cores_nr + 1; i++)
 		list_head_init(&congested_procs[i]);
 
+#ifndef CALADAN_NO_PMU
 	return ias_bw_init();
+#else
+	return 0;
+#endif
 }

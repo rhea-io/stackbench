@@ -35,6 +35,8 @@ enum {
 	// High performance.
 	IOK_NET_MODE_DPDK_MLX5,
 	IOK_NET_MODE_VFIO_MLX5,
+
+	IOK_NET_MODE_DPDK_GENERIC,
 };
 
 /*
@@ -500,8 +502,8 @@ extern pthread_barrier_t init_barrier;
 extern int pin_thread(pid_t tid, int core);
 
 /* Constants are validated in rx.c */
-// align_up(64 obj hdr + 128 mbuf + 24 priv + 128 headroom + 9018 len, 64)
-#define RX_ELT_SIZE	9408
+// 64 obj hdr + 128 mbuf + 24 priv + 9216 data room + 104 DPDK padding
+#define RX_ELT_SIZE	9536
 #define RX_ELT_PER_PAGE	(PGSIZE_2MB / RX_ELT_SIZE)
 #define RX_OBJ_HDR_SZ	64
 
