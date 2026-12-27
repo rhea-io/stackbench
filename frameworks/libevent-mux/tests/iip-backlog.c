@@ -4,8 +4,13 @@
  * this file: a queue of frames to iip and a sink that keeps what a peer needs.
  * The tests use the adapter's interface alone, so that they run on an older
  * adapter too. iip-backlog.py builds and runs them. */
+#define _GNU_SOURCE 1
 #define clock_gettime adapter_clock
+#include <rte_mbuf.h>
+static int fail_alloc;
+#define rte_pktmbuf_alloc(pool) (fail_alloc ? NULL : rte_pktmbuf_alloc(pool))
 #include ADAPTER
+#undef rte_pktmbuf_alloc
 #undef clock_gettime
 #undef NDEBUG
 #include <assert.h>
@@ -29,6 +34,8 @@ static struct rte_mbuf *arriving[FRAMES];
 static unsigned first, last;
 static struct peer peers[PEERS];
 static unsigned reported, least_free;
+static unsigned advertised = 1460, expected;
+static unsigned char answer_bytes[1500];
 size_t __sanitizer_get_current_allocated_bytes(void); /* AddressSanitizer's */
 
 /* The port. Only what rte_eth_rx_burst() and rte_eth_tx_burst() look at. */
@@ -54,6 +61,13 @@ static uint16_t send_frames(void *queue, struct rte_mbuf **m, uint16_t n)
         uint32_t end = ntohl(tcp->sent_seq) + rte_pktmbuf_pkt_len(m[i]) - 34 - (tcp->data_off >> 4) * 4 +
             !!(tcp->tcp_flags & RTE_TCP_SYN_FLAG);
         assert(p < peers + PEERS);
+        if (expected) {
+            unsigned offset = 34 + (tcp->data_off >> 4) * 4;
+            assert(rte_pktmbuf_pkt_len(m[i]) == offset + expected);
+            assert(rte_pktmbuf_data_len(m[i]) <= m[i]->buf_len - m[i]->data_off);
+            assert(!memcmp((const char *)tcp + offset - 34, answer_bytes, expected));
+            expected = 0;
+        }
         p->resets += !!(tcp->tcp_flags & RTE_TCP_RST_FLAG);
         p->segments++;
         if (tcp->tcp_flags & RTE_TCP_SYN_FLAG || (int32_t)(end - p->ack) > 0) p->ack = end;
@@ -107,7 +121,11 @@ static void frame(unsigned peer, uint8_t flags, uint32_t at, unsigned len, uint3
     tcp->data_off = (uint8_t)((20 + options) << 2);
     tcp->tcp_flags = flags;
     tcp->rx_win = htons(65535);
-    if (flags & RTE_TCP_SYN_FLAG) memcpy(data + 54, syn_options, 8);
+    if (flags & RTE_TCP_SYN_FLAG) {
+        memcpy(data + 54, syn_options, 8);
+        data[56] = advertised >> 8;
+        data[57] = advertised;
+    }
     else if (sack) {
         uint32_t block[] = {htonl(sack), htonl(sack + 1)};
         memcpy(data + 54, (const uint8_t[]){1, 1, 5, 10}, 4);
@@ -403,6 +421,38 @@ static void long_pass(void)
     printf("long_pass: pass, %u frames arrived, at most %u waited\n", sent, most);
 }
 
+static void gathered(void)
+{
+    for (unsigned i = 0; i < sizeof(answer_bytes); ++i) answer_bytes[i] = pattern(1, i);
+    const unsigned sizes[] = {511, 512, 513, 1448, 1449, 1500};
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        advertised = sizes[i] == 1500 ? 536 : 1460;
+        start(1);
+        int fd = peers[0].fd;
+        struct iovec parts[] = {{answer_bytes, 17}, {0}, {answer_bytes + 17, sizes[i] - 17}};
+        struct msghdr msg = {.msg_iov = parts, .msg_iovlen = 3};
+        unsigned available = workspace()->pool.p_cnt;
+        fail_alloc = 1;
+        assert(lem_sendmsg(fd, &msg, 0) == -1 && errno == EAGAIN);
+        fail_alloc = 0;
+        assert(workspace()->pool.p_cnt == available);
+        unsigned limit = advertised - (IIP_CONF_TCP_TIMESTAMP_ENABLE ? 12 : 0);
+        expected = sizes[i] < limit ? sizes[i] : limit;
+        assert(lem_sendmsg(fd, &msg, 0) == expected);
+        assert(workspace()->pool.p_cnt == available - 1);
+        unsigned before = peers[0].segments;
+        dispatch_all();
+        assert(!expected && peers[0].segments == before + 1);
+        if (sizes[i] == 513) {
+            asked = 0;
+            dispatch();
+            assert(asked == 2); /* One dispatch deadline and one iip timer sample. */
+        }
+        stop(1);
+    }
+    advertised = 1460;
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -415,7 +465,7 @@ int main(int argc, char **argv)
     char *eal[] = {argv[0], "--lcores", mapping, "--no-pci", "--no-huge", "-m", "512",
                    "--no-shconf", "--no-telemetry", "--log-level=error", NULL};
     assert(rte_eal_init(10, eal) >= 0);
-    pktmbuf_pool[0] = rte_pktmbuf_pool_create("iip-backlog", 65535, 256, 0, RTE_PKTMBUF_HEADROOM + 512,
+    pktmbuf_pool[0] = rte_pktmbuf_pool_create("iip-backlog", 65535, 256, 0, RTE_MBUF_DEFAULT_BUF_SIZE,
                                               SOCKET_ID_ANY);
     assert(pktmbuf_pool[0]);
     static void *queues[RTE_MAX_QUEUES_PER_PORT];
@@ -430,7 +480,7 @@ int main(int argc, char **argv)
     memcpy(ports_eth_addr[0].addr_bytes, "\2\0\0\0\0\1", 6);
     static const struct { const char *name; void (*run)(void); } tests[] = {
         {"beyond_a_gap", beyond_a_gap}, {"lost_sends", lost_sends}, {"unread", unread},
-        {"long_pass", long_pass},
+        {"long_pass", long_pass}, {"gathered", gathered},
     };
     unsigned ran = 0;
     for (unsigned i = 0; i < sizeof(tests) / sizeof(*tests); ++i)

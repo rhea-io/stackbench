@@ -65,7 +65,6 @@ static void __app_exit(void *);
 
 #define LEM_SLOTS 1024
 #define LEM_TX_LIMIT 64
-#define LEM_TX_CHUNK 512 /* Fits even the minimum native MSS with timestamps. */
 /* Unread segments that stay in their mbufs, two each; past it their payload is
  * copied. TCP's window alone bounds what a connection may leave unread. */
 #define LEM_RX_LIMIT 8192
@@ -830,13 +829,9 @@ ssize_t lem_read(int fd, void *buf, size_t len)
     ready(h);
     return done;
 }
-ssize_t lem_write(int fd, const void *buf, size_t len)
+static inline ssize_t write_packet(struct handle *h, const struct iovec *iov, size_t len)
 {
-    struct handle *h = connection(fd);
-    if (!h) return -1;
-    if (len && !buf) return fail(EFAULT);
     if (!len) return 0;
-    if (len > SSIZE_MAX) return fail(EINVAL);
     receive_between();
     if (h->error) return fail(h->error);
     if (!h->conn || h->conn->state != __IIP_TCP_STATE_ESTABLISHED) return fail(EPIPE);
@@ -844,10 +839,19 @@ ssize_t lem_write(int fd, const void *buf, size_t len)
     use_io(h);
     struct rte_mbuf *m = iip_ops_pkt_alloc(current->engine.opaque);
     if (!m) return fail(EAGAIN);
-    size_t n = len < LEM_TX_CHUNK ? len : LEM_TX_CHUNK;
-    void *dst = rte_pktmbuf_append(m, n);
+    /* Match iip_tcp_send's data segment so one write consumes one PB. */
+    size_t payload = (h->conn->mss < 536 ? 536 : h->conn->mss) -
+        __iip_round_up(IIP_CONF_TCP_TIMESTAMP_ENABLE ? 10 : 0, 4);
+    size_t n = len < payload ? len : payload;
+    char *dst = rte_pktmbuf_append(m, n);
     if (!dst) { rte_pktmbuf_free(m); return fail(ENOBUFS); }
-    memcpy(dst, buf, n);
+    for (size_t left = n; left; ++iov) {
+        size_t part = iov->iov_len < left ? iov->iov_len : left;
+        if (!part) continue;
+        memcpy(dst, iov->iov_base, part);
+        dst += part;
+        left -= part;
+    }
     /* State and pool preflight matter: native send returns zero even when it
      * silently ignores a non-ESTABLISHED connection, and asserts on shortage. */
     iip_tcp_send(current->engine.workspace, h->conn, m, 0, current->engine.opaque);
@@ -856,6 +860,14 @@ ssize_t lem_write(int fd, const void *buf, size_t len)
     current->work += n;
     ready(h);
     return n;
+}
+ssize_t lem_write(int fd, const void *buf, size_t len)
+{
+    struct handle *h = connection(fd);
+    if (!h) return -1;
+    if (len && !buf) return fail(EFAULT);
+    if (len > SSIZE_MAX) return fail(EINVAL);
+    return write_packet(h, &(struct iovec){(void *)buf, len}, len);
 }
 ssize_t lem_recvfrom(int fd, void *buf, size_t len, int flags,
                      struct sockaddr *addr, socklen_t *addrlen)
@@ -870,7 +882,8 @@ ssize_t lem_recvfrom(int fd, void *buf, size_t len, int flags,
 }
 ssize_t lem_sendmsg(int fd, const struct msghdr *msg, int flags)
 {
-    if (!connection(fd)) return -1;
+    struct handle *h = connection(fd);
+    if (!h) return -1;
     if (!msg || (msg->msg_iovlen && !msg->msg_iov)) return fail(EFAULT);
     if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL) || msg->msg_name ||
         msg->msg_namelen || msg->msg_controllen) return fail(EOPNOTSUPP);
@@ -881,15 +894,7 @@ ssize_t lem_sendmsg(int fd, const struct msghdr *msg, int flags)
         if (msg->msg_iov[i].iov_len > (size_t)SSIZE_MAX - total) return fail(EINVAL);
         total += msg->msg_iov[i].iov_len;
     }
-    char buffer[LEM_TX_CHUNK];
-    size_t n = 0;
-    for (size_t i = 0; i < msg->msg_iovlen && n < sizeof(buffer); ++i) {
-        size_t l = msg->msg_iov[i].iov_len;
-        if (l > sizeof(buffer) - n) l = sizeof(buffer) - n;
-        if (l) memcpy(buffer + n, msg->msg_iov[i].iov_base, l);
-        n += l;
-    }
-    return lem_write(fd, buffer, n);
+    return write_packet(h, msg->msg_iov, total);
 }
 int lem_socket_release(int fd, struct lem_socket_transfer **out)
 {
@@ -987,7 +992,7 @@ int lem_backend_dispatch(struct event_base *base, struct timeval *timeout)
             else unready(i);
             i = following;
         }
-        if (active) return 0;
+        if (active || deadline == now) return 0;
         now = now_ns();
     } while (now < deadline);
     return 0;
