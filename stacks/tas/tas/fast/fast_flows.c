@@ -1044,7 +1044,9 @@ static void flow_reset_retransmit(struct flextcp_pl_flowst *fs)
     fs->tx_next_pos = fs->tx_len - x;
   }
   fs->tx_avail += fs->tx_sent;
+#ifndef NETSTACKBENCH_FIXED
   fs->rx_remote_avail += fs->tx_sent;
+#endif
   fs->tx_sent = 0;
 
   /* cut rate by half if first drop in control interval */
