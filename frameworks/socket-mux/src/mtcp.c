@@ -517,8 +517,8 @@ int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeou
     }
     if (!events) { errno = EFAULT; return -1; }
     /* Bounded stack conversion: mTCP's event layout differs from Linux's. */
-    struct mtcp_epoll_event batch[64];
-    if (maxevents > 64) maxevents = 64;
+    struct mtcp_epoll_event batch[512];
+    if (maxevents > 512) maxevents = 512;
     LIKWID_SWITCH_TO_STACK_REGION;
 #ifdef MUX_LATENCY_TRACE
     if (mux_trace_tls && timeout != 0) {
