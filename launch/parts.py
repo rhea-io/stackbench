@@ -15,7 +15,11 @@ from stacks import HUGEPAGE_MOUNTS, NICS, RDMA_MODULES, require
 from stacks.native import check_eal_devices
 
 EVALSYNC = dict(evalsync=True)
-# EAL's runtime directory as root, without a --file-prefix: every EAL makes it, also one run --in-memory
+# Where every EAL of a cell makes its runtime directory. Without it EAL takes the one that systemd names a runner which
+# is a service with RuntimeDirectory= (lib/eal/unix/eal_filesystem.c), where nobody looks for its telemetry and its
+# leftovers.
+EAL_ENVIRONMENT = dict(RUNTIME_DIRECTORY="/var/run")
+# EAL's runtime directory in it, without a --file-prefix: every EAL makes it, also one run --in-memory
 # (lib/eal/common/eal_common_options.c eal_create_runtime_dir(), DPDK 26.03), and none removes it.
 EAL_RUNTIME = "/var/run/dpdk/rte"
 # The socket each process of DPDK's mlx5 driver binds, by its pid (drivers/net/mlx5/linux/mlx5_socket.c), and leaves

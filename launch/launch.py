@@ -26,7 +26,7 @@ import sys
 import stacks
 from stacks import native, require
 
-from parts import in_directory, process, reported, ring_losses
+from parts import EAL_ENVIRONMENT, in_directory, process, reported, ring_losses
 
 # The input's fields and their types; each is required, any other is an error.
 INPUT = dict(dir=str, address=str, prefix=int, peers=list, port=int, connections=int, mtu=int, cpus=list, nic=dict,
@@ -179,9 +179,11 @@ def launch(cell, text, root=Path("/")):
     }
     host["settings"]["app"] |= {key: dict(value=value, source="read") for key, value in seen.items()}
     leftovers = [*host.get("leftovers", ()), *app.leftovers]
-    return host | (dict(leftovers=leftovers) if leftovers else {}) | dict(processes=[
-        *stack.before(given, configured),
-        process(app.name, argv, configured.env, cpus, app.ready(stack.ready(given, configured)), app.stop)])
+    processes = [*stack.before(given, configured),
+                 process(app.name, argv, configured.env, cpus, app.ready(stack.ready(given, configured)), app.stop)]
+    if name in stacks.DPDK:
+        processes = [started | dict(env=EAL_ENVIRONMENT | started["env"]) for started in processes]
+    return host | (dict(leftovers=leftovers) if leftovers else {}) | dict(processes=processes)
 
 
 def main(cell, root="/"):
