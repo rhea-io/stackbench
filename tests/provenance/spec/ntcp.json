@@ -348,13 +348,10 @@
   {
    "setting": "receive buffer autotuning max",
    "category": "S",
+   "category_note": "The launcher supplies one payload size to both directions; the shim applies it to the initial size and autotuning ceiling.",
    "our": {
     "file": "stacks/ntcp/src/lib.rs",
-    "absent": "\\.receive_capacity_max\\s*=",
-    "default": {
-     "excerpt": "ntcp-dcc4747fc9cbfc847659c04657f6d2d4fc00358b/crates/adapters/ntcp-native/src/config.rs",
-     "regex": "^\\s*c\\.receive_capacity_max = (.+);$"
-    }
+    "regex": "^\\s*c\\.receive_capacity_max = (.+);$"
    },
    "stock": {
     "excerpt": "ntcp-dcc4747fc9cbfc847659c04657f6d2d4fc00358b/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
@@ -369,13 +366,10 @@
   {
    "setting": "send buffer autotuning max",
    "category": "S",
+   "category_note": "The launcher supplies one payload size to both directions; the shim applies it to the initial size and autotuning ceiling.",
    "our": {
     "file": "stacks/ntcp/src/lib.rs",
-    "absent": "\\.send_capacity_max\\s*=",
-    "default": {
-     "excerpt": "ntcp-dcc4747fc9cbfc847659c04657f6d2d4fc00358b/crates/adapters/ntcp-native/src/config.rs",
-     "regex": "^\\s*c\\.send_capacity_max = (.+);$"
-    }
+    "regex": "^\\s*c\\.send_capacity_max = (.+);$"
    },
    "stock": {
     "excerpt": "ntcp-dcc4747fc9cbfc847659c04657f6d2d4fc00358b/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
@@ -411,13 +405,10 @@
   {
    "setting": "send/receive buffer initial size",
    "category": "S",
+   "category_note": "The launcher supplies one payload size to both directions; the shim applies it to the initial size and autotuning ceiling.",
    "our": {
     "file": "stacks/ntcp/src/lib.rs",
-    "absent": "\\.send_capacity\\s*=",
-    "default": {
-     "excerpt": "ntcp-dcc4747fc9cbfc847659c04657f6d2d4fc00358b/crates/stacks/ntcp/src/connection.rs",
-     "regex": "^\\s*send_capacity: (\\d+),\\n\\s*receive_capacity: (\\d+),"
-    }
+    "regex": "^\\s*c\\.send_capacity = (.+);\\n\\s*c\\.receive_capacity = (.+);$"
    },
    "stock": {
     "excerpt": "ntcp-dcc4747fc9cbfc847659c04657f6d2d4fc00358b/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
@@ -427,6 +418,8 @@
      "regex": "^\\s*send_capacity: (\\d+),\\n\\s*receive_capacity: (\\d+),"
     }
    },
+   "differs": true,
+   "differs_note": "The initial sizes are explicitly fixed by the launcher rather than inherited, although stock opens at the same sizes.",
    "observation": "no runtime observation"
   },
   {
@@ -657,9 +650,9 @@
   {
    "setting": "SO_RCVBUF/SO_SNDBUF semantics",
    "category": "arguable",
-   "category_note": "Launcher rmem_max=65536 and wmem_max=32768 clamp explicit requests only. The small applications set none; ntcp keeps its autotuning maxima.",
+   "category_note": "Only SPDK requests socket buffers. The small applications use ntcp connection capacities instead.",
    "our": {
-    "runtime": "rmem_max/wmem_max read from /proc/sys/net/core at init, or named by the shim's configuration for a launched server that names its buffers (native.Server.buffers)"
+    "runtime": "rmem_max/wmem_max read from /proc/sys/net/core at init, or named by the shim's configuration for SPDK"
    },
    "stock": {
     "none": "no socket layer: per-connection set_send_buffer/set_receive_buffer"

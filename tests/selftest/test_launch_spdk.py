@@ -66,6 +66,7 @@ class SpdkTest(test_launch.Host):
                      cpus=[1], ready=dict(log=r"bench ready\."), stop="SIGINT")]))
         config = json.loads((self.dir / "ntcp.json").read_text())
         self.assertEqual((config["mtu"], config["lcores"], config["cpus"]), (1500, "owners", [1]))
+        self.assertFalse({"send_capacity", "receive_capacity"} & config.keys())
         # doubled, 64 MiB to receive, half of it window, and 32 MiB to send
         self.assertEqual((config["rmem_max"], config["wmem_max"]), (33554432, 16777216))
 

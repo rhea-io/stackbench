@@ -105,7 +105,7 @@ class LaunchTest(Host):
         self.assertEqual(json.loads(Path(config).read_text()), dict(
             io="dpdk", pci=PCI, address="10.10.1.2", owners=1, prefix_len=24, gateway="10.10.1.3", mtu=1500, cpus=[1],
             housekeeping_cpus=[2], max_connections=1024, status=str(self.dir / "ntcp-status.json"),
-            rmem_max=65536, wmem_max=32768,
+            send_capacity=65536, receive_capacity=65536,
             devargs="dv_flow_en=1", eal_args=[]))
 
     def test_ntcp_follows_its_input(self):
