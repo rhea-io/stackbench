@@ -12,7 +12,7 @@
      "regex": "^// NIC configuration belongs to the operator; checkOffloads refuses a NIC with$"
     },
     {
-     "file": "tests/stacks/platform.py",
+     "file": "launch/stacks/platform.py",
      "regex": "# The stack under test must process wire-sized segments; host aggregation would move$"
     }
    ]
@@ -63,7 +63,7 @@
    "text": "Set for equal resources: 32 MiB per SPDK connection each way. An accepted connection takes the protocol's Default, not its listener's SO_SNDBUF, so GVISOR_SEND_BUFFER sets Default and Max: the buffer starts at 32 MiB, and SO_SNDBUF, which the bridge doubles, and auto-tuning stay at it. Netstack counts only payload against it. Without the variable, for every other application, it starts at upstream's 1 MiB and is tuned up to the maximum.",
    "cites": [
     {
-     "file": "tests/stacks/native.py",
+     "file": "launch/stacks/native.py",
      "regex": "^\\s*native\\.env\\[\"GVISOR_SEND_BUFFER\"\\] = str\\(server\\.buffers\\)$"
     },
     {
@@ -84,7 +84,7 @@
    "text": "The stack under test must process wire-sized segments; host aggregation would move per-packet work into the host kernel, outside the measured stack. The harness turns GRO and LRO off with TSO and GSO and reads each back off.",
    "cites": [
     {
-     "file": "tests/stacks/platform.py",
+     "file": "launch/stacks/platform.py",
      "regex": "# The stack under test must process wire-sized segments; host aggregation would move$"
     },
     {
@@ -104,7 +104,7 @@
      "regex": "^    cpus: str = \"target\"$"
     },
     {
-     "file": "tests/stacks/__init__.py",
+     "file": "launch/stacks/__init__.py",
      "regex": "^    \"\"\"CPU roles in the 17-vCPU guest: target \\(the server's owners\\), helper \\(the$"
     },
     {
@@ -598,7 +598,7 @@
      "regex": "^    cpus: str = \"target\"$"
     },
     {
-     "file": "tests/stacks/__init__.py",
+     "file": "launch/stacks/__init__.py",
      "regex": "^    \"\"\"CPU roles in the 17-vCPU guest: target \\(the server's owners\\), helper \\(the$"
     },
     {
@@ -618,7 +618,7 @@
      "regex": "^    cpus: str = \"target\"$"
     },
     {
-     "file": "tests/stacks/__init__.py",
+     "file": "launch/stacks/__init__.py",
      "regex": "^    \"\"\"CPU roles in the 17-vCPU guest: target \\(the server's owners\\), helper \\(the$"
     },
     {
@@ -647,11 +647,11 @@
    "text": "native.py's 1G is the native profile's value: 1-2 owners at MTU 1500, held within the 8 GiB of 2 MiB hugepages the guest reserves for seastar (HUGEPAGES, 4,096 x 2 MiB). The BUF32 table rows ran Rhea's render, which passes 9G; that is the render's value, not native.py's.",
    "cites": [
     {
-     "file": "tests/stacks/native.py",
+     "file": "launch/stacks/native.py",
      "regex": "^\\s*# Native profile: 1-2 owners at MTU 1500 in the 8 GiB HUGEPAGES; BUF32 ran Rhea's render \\(9G\\)\\.$"
     },
     {
-     "file": "tests/stacks/__init__.py",
+     "file": "launch/stacks/__init__.py",
      "regex": "^HUGEPAGES = \\{stack: \\(\\{2048: 4096\\}"
     }
    ]
@@ -725,11 +725,11 @@
    "text": "Harness topology: one mTCP core per owner, owner k on CPU k (the owners' CPUs are 0 to n-1, so core_mask sets bits 0 to n-1). The sample configuration's single core on CPU 2 is an example, not a default.",
    "cites": [
     {
-     "file": "tests/stacks/__init__.py",
+     "file": "launch/stacks/__init__.py",
      "regex": "^        target, helper = list\\(range\\(owners\\)\\), \\[\\]$"
     },
     {
-     "file": "tests/stacks/__init__.py",
+     "file": "launch/stacks/__init__.py",
      "regex": "^    \"\"\"CPU roles in the 17-vCPU guest: target \\(the server's owners\\), helper \\(the$"
     }
    ]
@@ -741,11 +741,11 @@
    "text": "Harness topology: one mTCP core per owner, owner k on CPU k (the owners' CPUs are 0 to n-1, so core_mask sets bits 0 to n-1). The sample configuration's single core on CPU 2 is an example, not a default.",
    "cites": [
     {
-     "file": "tests/stacks/__init__.py",
+     "file": "launch/stacks/__init__.py",
      "regex": "^        target, helper = list\\(range\\(owners\\)\\), \\[\\]$"
     },
     {
-     "file": "tests/stacks/__init__.py",
+     "file": "launch/stacks/__init__.py",
      "regex": "^    \"\"\"CPU roles in the 17-vCPU guest: target \\(the server's owners\\), helper \\(the$"
     }
    ]
@@ -846,7 +846,7 @@
      "regex": "^\\s*if \\(pools\\[i\\]\\.size < CFG\\.packet_buffers \\+ pools\\[i\\]\\.sending\\) \\{$"
     },
     {
-     "file": "tests/stacks/native.py",
+     "file": "launch/stacks/native.py",
      "regex": "^\\s*ix_pools\\(server\\.connections, server\\.buffers, server\\.mtu, workers\\)\\.items\\(\\)\\)$"
     }
    ]
@@ -1367,7 +1367,7 @@
    "text": "Set for equal resources: 32 MiB per SPDK connection each way. iip needs two packet buffers a segment, so a connection took 362 KiB and all together 4.6 MiB. IIP_SOCKET_BUFFERS lets it take 32 MiB: what iip admits goes the same way as before, the rest waits in heap memory and is copied once more. TX_LIMIT and the pools stay. iip's window counts a segment as 1,460 bytes, of which timestamps leave 1,448, so it ended 0.8% short of 32 MiB; under the setting it counts 23,173 segments, not 22,983. Without it, for every other application, both are as before.",
    "cites": [
     {
-     "file": "tests/stacks/native.py",
+     "file": "launch/stacks/native.py",
      "regex": "dict\\(IIP_SOCKET_BUFFERS=str\\(server\\.buffers\\)\\)"
     },
     {
@@ -1480,7 +1480,7 @@
    "text": "Harness topology: one combined channel per owner, its completions on its owner's CPU.",
    "cites": [
     {
-     "file": "tests/stacks/platform.py",
+     "file": "launch/stacks/platform.py",
      "regex": "guest\\.call\\(\\[\"ethtool\", \"-L\", interface, \"combined\", str\\(native_owners\\(stack, owners\\)\\)\\], \"ethtool-queues\"\\)"
     },
     {
@@ -1501,7 +1501,7 @@
      "regex": "^            # The kernel stack's owners take their queues' completions on their own CPUs\\.$"
     },
     {
-     "file": "tests/stacks/platform.py",
+     "file": "launch/stacks/platform.py",
      "regex": "^    <driver>\\) to <cpus>, one per queue: mlx5e's channel i completes on vector$"
     }
    ]
@@ -1625,7 +1625,7 @@
    "text": "Set for equal resources: each of SPDK's 16 connections may hold 32 MiB in each direction. The launcher names it in catnip.yaml, so that the other applications keep the window they had.",
    "cites": [
     {
-     "file": "tests/stacks/native.py",
+     "file": "launch/stacks/native.py",
      "regex": "^def catnip_sizes\\(connections, buffers, mtu\\):$"
     }
    ]
@@ -1720,7 +1720,7 @@
      "regex": "^        if \\(nb_mbuf < nb_needed\\) \\{$"
     },
     {
-     "file": "tests/stacks/native.py",
+     "file": "launch/stacks/native.py",
      "regex": "^        mbufs = \"\" if server\\.buffers is None else \\($"
     }
    ]

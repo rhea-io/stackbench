@@ -148,7 +148,7 @@
    "setting": "RX mode: interrupt wait off (-e 0, busy poll)",
    "category": "H",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "f\"0,\\{server\\.address\\}\", \"-e\", \"(\\d+)\"\\]"
    },
    "stock": {
@@ -166,7 +166,7 @@
    "setting": "port MTU (rxmode.mtu)",
    "category": "S",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "absent": "^(?!.*\\(\\[\\] if server\\.mtu == MTU else \\[\"-m\", str\\(server\\.mtu\\)\\]\\)).*\"-m\""
    },
    "stock": {
@@ -361,7 +361,7 @@
    "category": "arguable",
    "category_note": "DMA addressing; no wire effect",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "\"--main-lcore\", str\\(target\\[0\\]\\), \"-a\", server\\.pci, \"--iova-mode\", \"(\\w+)\""
    },
    "stock": {
@@ -796,7 +796,7 @@
    "setting": "send buffer and window per connection (SPDK's launcher)",
    "category": "S",
    "our": {
-    "file": "tests/launch/app_spdk.py",
+    "file": "launch/app_spdk.py",
     "regex": "^    buffers = (.+)$"
    },
    "stock": {

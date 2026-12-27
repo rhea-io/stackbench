@@ -40,7 +40,7 @@ from stacks import native as stack_native
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 # guest.py's h2o_documents, installed beside it in the guest root (default.nix)
-sys.path.append(str(HERE.parent / "h2o"))
+sys.path.append(str(HERE.parents[2] / "launch"))
 import h2o_documents  # noqa: E402
 import haproxy_caladan  # noqa: E402
 import haproxy_diagnostics  # noqa: E402

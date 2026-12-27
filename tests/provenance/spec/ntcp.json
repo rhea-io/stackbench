@@ -563,7 +563,7 @@
    "setting": "MTU (and so send MSS = MTU - 40)",
    "category": "S",
    "our": {
-    "file": "tests/stacks/__init__.py",
+    "file": "launch/stacks/__init__.py",
     "regex": "^MTU = (\\d+)$"
    },
    "stock": {
@@ -581,7 +581,7 @@
    "category": "arguable",
    "category_note": "a table limit; no wire effect below it",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^NTCP_MAX_CONNECTIONS = (\\d+)$"
    },
    "stock": {
@@ -638,7 +638,7 @@
    "category": "S",
    "category_note": "charged by bytes held, not by SO_*BUF size: the SPDK cell's 32 MiB request bounds nothing here; held bytes stay within data in flight (4 x 131,096 B per connection)",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "absent": "memory_bytes=(?!,|status\\[\"memory_bytes\"\\])",
     "default": {
      "excerpt": "ntcp-6c675931c9c63ca568692e5fb0aa786a412a81b4/crates/stacks/ntcp/src/endpoint.rs",
@@ -776,7 +776,7 @@
    "setting": "mbufs per queue",
    "category": "H",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "absent": "mbufs_per_queue=",
     "default": {
      "excerpt": "ntcp-6c675931c9c63ca568692e5fb0aa786a412a81b4/crates/io/ntcp-io-dpdk/src/host.rs",

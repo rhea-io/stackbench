@@ -9,7 +9,7 @@
    "category": "arguable",
    "category_note": "lwIP send window (S) and socket ring (H) from one key",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^IX_BUFFER = (\\d+)$"
    },
    "stock": {
@@ -34,7 +34,7 @@
    "setting": "recv_buffer -> TCP_WND",
    "category": "S",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^IX_BUFFER = (\\d+)$"
    },
    "stock": {
@@ -59,7 +59,7 @@
    "setting": "mtu -> TCP_MSS",
    "category": "S",
    "our": {
-    "file": "tests/stacks/__init__.py",
+    "file": "launch/stacks/__init__.py",
     "regex": "^MTU = (\\d+)$"
    },
    "stock": {
@@ -81,7 +81,7 @@
    "setting": "NIC RX ring descriptors",
    "category": "H",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^rx_descriptor=(\\d+)$"
    },
    "stock": {
@@ -106,7 +106,7 @@
    "setting": "NIC TX ring descriptors",
    "category": "H",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^tx_descriptor=(\\d+)$"
    },
    "stock": {
@@ -131,7 +131,7 @@
    "setting": "maximum_flow (pool sizing)",
    "category": "H",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^IX_MAXIMUM_FLOW = (\\d+)$"
    },
    "stock": {
@@ -154,7 +154,7 @@
    "category": "arguable",
    "category_note": "frames per pass: CPU per packet, no wire effect",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^batch=(\\d+)$"
    },
    "stock": {
@@ -176,7 +176,7 @@
    "setting": "cpu list",
    "category": "H",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^cpu=\\[\\{(cpus)\\}\\]$"
    },
    "stock": {
@@ -244,7 +244,7 @@
    "setting": "target_hint_*",
    "category": "H",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "absent": "target_hint"
    },
    "stock": {

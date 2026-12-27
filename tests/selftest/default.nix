@@ -17,7 +17,7 @@ let
   longer = lib.recursiveUpdate common { run.window_s.value = original.run.window_s + 1; };
 
   src = lib.fileset.toSource {
-    root = ./..;
+    root = ../..;
     fileset = lib.fileset.unions [
       ../run.py
       ../harness
@@ -26,6 +26,7 @@ let
       ../smoke
       ../trace
       ../launch
+      ../../launch
       (lib.fileset.maybeMissing ../benchmarks)
       ./.
     ];
@@ -100,15 +101,15 @@ pkgs.runCommand "stackbench-tests-selftest"
   ${lib.concatStrings (lib.mapAttrsToList kernelCheck kernelPackages)}
   cp -r ${src} work
   chmod -R u+w work
-  cd work
+  cd work/tests
   # By store path: both packages put a python3 on PATH.
   for python in ${pkgs.python310}/bin/python3.10 ${pkgs.python3}/bin/python3; do
     echo "selftest: $($python --version)"
-    $python -B -m unittest discover -s selftest -t . -v
+    PYTHONPATH=$PWD/../launch:$PWD:$PWD/stacks $python -B -m unittest discover -s selftest -t . -v
     for plugin in smoke benchmarks/*/; do
       ls "$plugin"/test_*.py > /dev/null 2>&1 || continue
       echo "selftest: plugin $plugin"
-      PYTHONPATH=$PWD $python -B -m unittest discover -s "$plugin" -t "$plugin" -v
+      PYTHONPATH=$PWD/../launch:$PWD:$PWD/stacks $python -B -m unittest discover -s "$plugin" -t "$plugin" -v
     done
   done
   touch $out

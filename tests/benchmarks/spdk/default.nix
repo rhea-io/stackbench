@@ -32,7 +32,7 @@ let
     d=$out/share/stackbench-plugin
     install -Dm444 ${./guest.py} $d/guest.py
     install -Dm444 ${./spdk_client.py} $d/spdk_client.py
-    install -Dm444 ${./spdk_server.py} $d/spdk_server.py
+    install -Dm444 ${../../../launch/spdk_server.py} $d/spdk_server.py
     install -Dm444 ${./spdk_windows.py} $d/spdk_windows.py
     install -Dm444 ${builds} $d/builds.json
     mkdir -p $out/bin
@@ -47,6 +47,8 @@ let
       ../../harness
       ../../guest/agent
       ../../stacks
+      ../../../launch/stacks
+      ../../../launch/spdk_server.py
       ../../selftest
       ./.
       ../../../frameworks/socket-mux/src
@@ -70,7 +72,7 @@ let
     cp -r ${src} work
     chmod -R u+w work
     cd work/tests/benchmarks/spdk
-    PYTHONPATH=$PWD/../.. ${guest}/bin/spdk-test-python -B -m unittest -v test_guest.ReceiveBuffersSourceTest
+    PYTHONPATH=$PWD/../../../launch:$PWD/../..:$PWD/../../stacks ${guest}/bin/spdk-test-python -B -m unittest -v test_guest.ReceiveBuffersSourceTest
     touch $out
   '';
 in

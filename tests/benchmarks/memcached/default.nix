@@ -27,7 +27,7 @@ let
     d=$out/share/stackbench-plugin
     install -Dm444 ${./guest.py} $d/guest.py
     install -Dm444 ${./memcached_client.py} $d/memcached_client.py
-    install -Dm444 ${./memcached_server.py} $d/memcached_server.py
+    install -Dm444 ${../../../launch/memcached_server.py} $d/memcached_server.py
     install -Dm444 ${builds} $d/builds.json
     mkdir -p $out/bin
     printf '#!%s\nexec %s "$@"\n' ${pkgs.runtimeShell} ${pkgs.python3}/bin/python3 > $out/bin/memcached-test-python
@@ -35,8 +35,8 @@ let
   '';
 
   src = lib.fileset.toSource {
-    root = ../..;
-    fileset = lib.fileset.unions [ ../../harness ../../guest/agent ../../stacks ../../selftest ./. ];
+    root = ../../..;
+    fileset = lib.fileset.unions [ ../../harness ../../guest/agent ../../stacks ../../../launch/stacks ../../selftest ./. ];
   };
 
   selftest = pkgs.runCommand "stackbench-memcached-selftest"
@@ -47,8 +47,8 @@ let
     } ''
     cp -r ${src} work
     chmod -R u+w work
-    cd work/benchmarks/memcached
-    PYTHONPATH=$PWD/../.. ${pkgs.python3}/bin/python3 -B -m unittest -v test_loopback
+    cd work/tests/benchmarks/memcached
+    PYTHONPATH=$PWD/../../../launch:$PWD/../..:$PWD/../../stacks ${pkgs.python3}/bin/python3 -B -m unittest -v test_loopback
     touch $out
   '';
 in

@@ -91,7 +91,7 @@ class ManifestTest(unittest.TestCase):
 
     def test_the_real_tree_is_covered(self):
         sources = privilege.source_digests()
-        for name in ("run.py", "harness/matrix.py", "harness/lease.py", "stacks/__init__.py", "guest/agent/case.py",
+        for name in ("run.py", "harness/matrix.py", "harness/lease.py", "../launch/stacks/__init__.py", "guest/agent/case.py",
                      "smoke/host.py"):
             self.assertIn(name, sources)
         self.assertFalse([name for name in sources if name.startswith("selftest/")])

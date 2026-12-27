@@ -14,7 +14,7 @@ from selftest.support import FakeGuest, guest_root, perf_script
 
 import plugin
 import profiling
-from stacks import frames as stack_frames
+import frames as stack_frames
 import stacks
 
 TOOLS = os.environ.get("STACKBENCH_PROFILE_TOOLS")

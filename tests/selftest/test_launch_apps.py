@@ -17,7 +17,7 @@ import stacks
 ROOT = ((1000, False), (0, True))
 # The stacks with a launcher, which default.nix finds the same way, but those that don't serve every application (its
 # "only").
-STACKS = sorted({path.stem.removeprefix("stack_") for path in (support.TESTS / "launch").glob("stack_*.py")}
+STACKS = sorted({path.stem.removeprefix("stack_") for path in (support.TESTS.parent / "launch").glob("stack_*.py")}
                 - set(stacks.LAUNCHED))
 
 

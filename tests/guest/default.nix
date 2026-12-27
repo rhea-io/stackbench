@@ -43,7 +43,7 @@ let
   agent = pkgs.runCommand "stackbench-agent"
     {
       src = lib.fileset.toSource {
-        root = ./..;
+        root = ../..;
         fileset = lib.fileset.unions [
           ./agent
           ../harness/protocol.py
@@ -51,13 +51,14 @@ let
           ../harness/plugin.py
           ../harness/load.py
           ../harness/perf_report.py
-          (lib.fileset.fileFilter (file: file.hasExt "py") ../stacks)
+          ../../launch/stacks
+          ../stacks/frames.py
         ];
       };
     } ''
     lib=$out/lib/stackbench-agent
-    install -Dm444 -t $lib $src/guest/agent/*.py $src/harness/{protocol,process,plugin,load,perf_report}.py
-    install -Dm444 -t $lib/stacks $src/stacks/*.py
+    install -Dm444 -t $lib $src/tests/guest/agent/*.py $src/tests/stacks/frames.py $src/tests/harness/{protocol,process,plugin,load,perf_report}.py
+    install -Dm444 -t $lib/stacks $src/launch/stacks/*.py
     mkdir -p $out/bin
     for tool in agent guest; do
       printf '#!%s\nexec %s -B -E -s %s "$@"\n' ${pkgs.runtimeShell} ${pkgs.python3}/bin/python3 \

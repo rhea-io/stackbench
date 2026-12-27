@@ -8,7 +8,7 @@
    "setting": "TCP MTU (startup.conf tcp { mtu })",
    "category": "S",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "absent": "^VPP_TCP_SHOWN = .*\"mtu\"|^(?!.*\\[\\] if server\\.mtu == MTU else \\[f\"mtu \\{server\\.mtu\\}\"\\]).*(\"mtu |tcp \\{+[^\"]*\\bmtu )",
     "default": {
      "file": "stacks/vpp/src/vnet/tcp/tcp.c",
@@ -34,7 +34,7 @@
    "category": "H",
    "category_note": "the live tests' value; a launched server that names its buffers (native.Server.buffers, SPDK's) gets twice what rings of 1,024 frames take, never fewer than VPP's own: 32,768 a worker at MTU 9000, 16,384 at 1500",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "absent": "^(?! *#)(?! {12}tcp \\+= f\"buffers \\{\\{ buffers-per-numa \\{max\\(VPP_BUFFERS, workers \\* 2 \\* sum\\(vpp_rings\\(server\\.mtu\\)\\)\\)\\} \\}\\}\\\\n\"$).*buffers-per-numa|^(?! {8}if server\\.buffers is not None:$) {0,8}\\S.*\\n(?: {12}.*\\n)* {12}tcp \\+= f\"buffers",
     "default": {
      "file": "stacks/vpp/src/vlib/buffer.c",
@@ -60,7 +60,7 @@
    "category": "S",
    "category_note": "the live tests' value; a launched server that names its buffers (native.Server.buffers, SPDK's) gets 32 MiB",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "absent": "^(?! *#)(?! {12}fifos = \\(f\"  rx-fifo-size \\{server\\.buffers\\}\\\\n  tx-fifo-size \\{server\\.buffers\\}\\\\n\"$).*rx-fifo-size|^(?! {8}if server\\.buffers is not None:$) {0,8}\\S.*\\n(?: {12}.*\\n)* {12}fifos = \\(f\"  rx-fifo-size",
     "default": {
      "file": "stacks/vpp/src/vcl/vcl_cfg.c",
@@ -84,7 +84,7 @@
    "category": "S",
    "category_note": "the live tests' value; a launched server that names its buffers (native.Server.buffers, SPDK's) gets 32 MiB",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "absent": "^(?! *#)(?! {12}fifos = \\(f\"  rx-fifo-size \\{server\\.buffers\\}\\\\n  tx-fifo-size \\{server\\.buffers\\}\\\\n\"$).*tx-fifo-size|^(?! {8}if server\\.buffers is not None:$) {0,8}\\S.*\\n(?: {12}.*\\n)* {12}fifos = \\(f\"  rx-fifo-size",
     "default": {
      "file": "stacks/vpp/src/vcl/vcl_cfg.c",

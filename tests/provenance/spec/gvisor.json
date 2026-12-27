@@ -130,7 +130,7 @@
    "category": "arguable",
    "category_note": "NIC state outside netstack; decides who segments",
    "our": {
-    "file": "tests/stacks/platform.py",
+    "file": "launch/stacks/platform.py",
     "regex": "^GVISOR_OFFLOADS = \\((\"tso\", \"gso\"), \"gro\", \"lro\"\\)$"
    },
    "stock": {
@@ -147,7 +147,7 @@
    "category": "arguable",
    "category_note": "NIC state outside netstack; decides what netstack receives",
    "our": {
-    "file": "tests/stacks/platform.py",
+    "file": "launch/stacks/platform.py",
     "regex": "^GVISOR_OFFLOADS = \\(\"tso\", \"gso\", (\"gro\", \"lro\")\\)$"
    },
    "stock": {
@@ -322,7 +322,7 @@
    "setting": "TCP send buffer (SPDK's launcher)",
    "category": "S",
    "our": {
-    "file": "tests/launch/app_spdk.py",
+    "file": "launch/app_spdk.py",
     "regex": "^    buffers = (.+)$"
    },
    "stock": {
@@ -482,7 +482,7 @@
    "category": "arguable",
    "category_note": "thread count on the owner axis; also netstack's TCP processor goroutines",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "GOMAXPROCS=(str\\(workers\\))"
    },
    "stock": {

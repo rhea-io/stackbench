@@ -11,7 +11,7 @@ from unittest import mock
 import selftest.support as support
 from selftest import test_launch
 
-sys.path.append(str(support.TESTS / "benchmarks/spdk"))
+sys.path.append(str(support.TESTS.parent / "launch"))
 
 import stack_caladan  # noqa: E402
 import stack_vpp  # noqa: E402

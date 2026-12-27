@@ -12,7 +12,7 @@ import tempfile
 import threading
 import unittest
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parents[3] / "launch"
 if str(HERE) not in sys.path:
     sys.path.append(str(HERE))
 

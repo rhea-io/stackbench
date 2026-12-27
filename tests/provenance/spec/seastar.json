@@ -9,7 +9,7 @@
    "category": "arguable",
    "category_note": "reactor scheduling, not TCP or NIC, but it changes CPU per request",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "\"--reactor-backend\", \"([^\"]+)\""
    },
    "stock": {
@@ -39,7 +39,7 @@
    "setting": "Hardware flow control (--hw-fc)",
    "category": "H",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "absent": "\"--hw-fc\"",
     "default": {
      "file": "stacks/seastar/src/net/dpdk.cc",
@@ -69,7 +69,7 @@
    "setting": "Network stack (--network-stack)",
    "category": "S",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "\"--network-stack\", \"([^\"]+)\""
    },
    "stock": {
@@ -91,7 +91,7 @@
    "setting": "DPDK PMD device (--dpdk-pmd)",
    "category": "H",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "\"(--dpdk-pmd)\"",
     "map": {
      "--dpdk-pmd": "on"
@@ -119,7 +119,7 @@
    "setting": "RX LRO (--lro)",
    "category": "H",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "\"--lro\", \"([^\"]+)\""
    },
    "stock": {
@@ -137,7 +137,7 @@
    "category": "arguable",
    "category_note": "thread and queue count on the owner axis",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "\"--smp\", (str\\(workers\\))"
    },
    "stock": {
@@ -161,7 +161,7 @@
    "setting": "CPU set (--cpuset)",
    "category": "H",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "\"--cpuset\", (cpus)"
    },
    "stock": {
@@ -181,7 +181,7 @@
    "setting": "Memory budget (--memory)",
    "category": "H",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^SEASTAR_MEMORY = \"([^\"]+)\"$"
    },
    "stock": {
@@ -204,7 +204,7 @@
    "category": "arguable",
    "category_note": "zero-copy RX changes CPU per packet and ring sizing",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "\"--hugepages\", \"([^\"]+)\""
    },
    "stock": {
@@ -218,7 +218,7 @@
    "setting": "LD_PRELOAD of the mlx5 PMD",
    "category": "H",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "pmd = Path\\(dpdk\\) / \"(lib/librte_net_mlx5\\.so)\""
    },
    "stock": {
@@ -422,7 +422,7 @@
    "category": "arguable",
    "category_note": "stock never sets the port MTU; hw_features default",
    "our": {
-    "file": "tests/stacks/__init__.py",
+    "file": "launch/stacks/__init__.py",
     "regex": "^MTU = (\\d+)$"
    },
    "stock": {
@@ -842,7 +842,7 @@
    "setting": "EAL device allow-list (--dpdk-allow)",
    "category": "H",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "\\*\\((\\[\\]) if server\\.guest else \\[\"--dpdk-allow\", server\\.pci\\]\\)",
     "map": {
      "[]": "unset"
@@ -887,7 +887,7 @@
    "setting": "Guest hugepage reservation",
    "category": "H",
    "our": {
-    "file": "tests/stacks/__init__.py",
+    "file": "launch/stacks/__init__.py",
     "regex": "HUGEPAGES = \\{stack: \\(\\{(2048: 4096)\\}"
    },
    "stock": {

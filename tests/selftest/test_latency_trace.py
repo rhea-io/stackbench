@@ -25,7 +25,7 @@ from collections import Counter
 from fractions import Fraction
 
 TESTS_ROOT = Path(__file__).resolve().parents[1]
-for _p in (TESTS_ROOT, TESTS_ROOT / "guest" / "agent", TESTS_ROOT / "harness"):
+for _p in (TESTS_ROOT.parent / "launch", TESTS_ROOT, TESTS_ROOT / "guest" / "agent", TESTS_ROOT / "harness"):
     if str(_p) not in sys.path:
         sys.path.append(str(_p))
 

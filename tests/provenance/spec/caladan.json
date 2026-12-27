@@ -21,7 +21,7 @@
    "setting": "MTU (runtime.config host_mtu)",
    "category": "S",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "absent": "^(?!.*\\(\"\" if server\\.mtu == MTU else f\"host_mtu \\{server\\.mtu\\}).*host_mtu",
     "default": {
      "file": "stacks/caladan/inc/net/ethernet.h",

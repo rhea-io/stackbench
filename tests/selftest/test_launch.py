@@ -11,7 +11,7 @@ from unittest import mock
 
 import selftest.support as support
 
-for path in (support.TESTS / "launch", *(support.TESTS / "benchmarks" / app for app in ("masstree", "memcached", "h2o", "knot"))):
+for path in (support.TESTS.parent / "launch",):
     if str(path) not in sys.path:
         sys.path.append(str(path))
 
@@ -75,7 +75,7 @@ class Host(unittest.TestCase):
     def ntcp_retransmits(self, cpus):
         """ntcp's "retransmits", read on the CPUs <cpus>."""
         return [sys.executable, "-IBc", stack_ntcp.COUNT, str(self.dir / "ntcp-status.json"), cpus,
-                str(support.TESTS / "launch"), str(support.TESTS)]
+                str(support.TESTS.parent / "launch")]
 
     def refused(self, message, on="linux", **changes):
         with self.assertRaisesRegex(StackError, message):

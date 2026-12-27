@@ -11,7 +11,7 @@ import math
 from pathlib import Path
 import time
 
-from stacks.frames import Frame, native
+from frames import Frame, native
 
 # TF Serving's own frames, matched in the user-space part of a stack.
 TENSORFLOW = Frame("tensorflow", r"tensorflow::")

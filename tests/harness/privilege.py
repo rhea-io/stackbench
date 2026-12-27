@@ -36,9 +36,9 @@ def source_digests(root=TESTS):
     """sha256 of every Python file under tests/ (the self-tests excepted): what
     the privileged phase imports, and the plugins' and guest code it delivers."""
     root = Path(root)
-    files = [p for p in root.rglob("*.py")
-             if not {"selftest", "__pycache__"} & set(p.relative_to(root).parts)]
-    return {str(p.relative_to(root)): sha256(p) for p in sorted(files)}
+    files = [p for tree in (root, root.parent / "launch") for p in tree.rglob("*.py")
+             if not {"selftest", "__pycache__"} & set(p.relative_to(tree).parts)]
+    return {os.path.relpath(p, root): sha256(p) for p in sorted(files)}
 
 
 def verify_sources(recorded, root=TESTS):

@@ -14,7 +14,7 @@ DATAPLANE_FRAMES) at fd8ed93c, as matched by the run's live oracle.
 """
 from dataclasses import dataclass
 
-from . import STACKS, known
+from stacks import STACKS, known
 
 
 @dataclass(frozen=True)

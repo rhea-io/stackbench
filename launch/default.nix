@@ -19,22 +19,11 @@ let
 
   source = lib.fileset.toSource {
     root = ./..;
-    fileset = lib.fileset.unions [
-      (lib.fileset.fileFilter (file: file.hasExt "py" && file.name != "loopback.py") ./.)
-      ../stacks/__init__.py
-      ../stacks/native.py
-      ../stacks/platform.py
-      ../benchmarks/masstree/masstree_server.py
-      ../benchmarks/memcached/memcached_server.py
-      ../benchmarks/h2o/h2o_server.py
-      ../benchmarks/h2o/h2o_documents.py
-      ../benchmarks/spdk/spdk_server.py
-      ../benchmarks/knot/knot_server.py
-    ];
+    fileset = lib.fileset.fileFilter (file: file.hasExt "py" && file.name != "knot_names.py") ./.;
   };
   library = pkgs.runCommand "stackbench-launch-library" { } ''
-    install -Dm444 -t $out ${source}/launch/*.py ${source}/benchmarks/*/*.py
-    install -Dm444 -t $out/stacks ${source}/stacks/*.py
+    install -Dm444 -t $out ${source}/launch/*.py
+    install -Dm444 -t $out/stacks ${source}/launch/stacks/*.py
   '';
 
   # The zone knot-bench serves in every cell, which its clients' pattern and number of keys must match: another one is
@@ -42,7 +31,7 @@ let
   knotZone = workloads.knot.shared;
   knotZoneFile = pkgs.runCommand "stackbench-knot-zone" { } ''
     mkdir $out
-    ${pkgs.python3}/bin/python3 -IB ${../benchmarks/knot/knot_names.py} write $out --names ${toString knotZone.names} \
+    ${pkgs.python3}/bin/python3 -IB ${./knot_names.py} write $out --names ${toString knotZone.names} \
       --zone ${lib.escapeShellArg knotZone.zone} --pattern ${lib.escapeShellArg knotZone.pattern}
   '';
   # What an application reads of the store, the same for every stack and start (the cell's "data").
@@ -53,14 +42,14 @@ let
     install -Dm444 -t $out ${lib.fileset.toSource {
       root = ./..;
       fileset = lib.fileset.unions [
-        ./loopback.py
-        ../benchmarks/masstree/masstree_client.py
-        ../benchmarks/memcached/memcached_client.py
-        ../benchmarks/h2o/h2o_client.py
-        ../benchmarks/h2o/h2o_documents.py
-        ../benchmarks/knot/knot_names.py
+        ../tests/launch/loopback.py
+        ../tests/benchmarks/masstree/masstree_client.py
+        ../tests/benchmarks/memcached/memcached_client.py
+        ../tests/benchmarks/h2o/h2o_client.py
+        ./h2o_documents.py
+        ./knot_names.py
       ];
-    }}/{launch,benchmarks/*}/*.py
+    }}/{tests/launch,tests/benchmarks/*,launch}/*.py
   '';
 
   makeLaunch = app: stack: order:

@@ -73,8 +73,8 @@ let
   '';
 
   src = lib.fileset.toSource {
-    root = ../..;
-    fileset = lib.fileset.unions [ ../../harness ../../guest/agent ../../stacks ../../selftest ./. ];
+    root = ../../..;
+    fileset = lib.fileset.unions [ ../../harness ../../guest/agent ../../stacks ../../../launch/stacks ../../selftest ./. ];
   };
 
   selftest = pkgs.runCommand "stackbench-tensorflow-serving-selftest"
@@ -89,8 +89,8 @@ let
     } ''
     cp -r ${src} work
     chmod -R u+w work
-    cd work/benchmarks/tensorflow-serving
-    PYTHONPATH=$PWD/../.. ${pkgs.python3}/bin/python3 -B -m unittest -v test_loopback
+    cd work/tests/benchmarks/tensorflow-serving
+    PYTHONPATH=$PWD/../../../launch:$PWD/../..:$PWD/../../stacks ${pkgs.python3}/bin/python3 -B -m unittest -v test_loopback
     touch $out
   '';
 in

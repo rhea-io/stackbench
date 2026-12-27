@@ -10,7 +10,8 @@ import sys
 if sys.version_info < (3, 10):
     sys.exit("tests/run.py needs Python >= 3.10")
 # Also under `python3 -I`, which the privileged re-execution uses.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+tests = Path(__file__).resolve().parent
+sys.path[:0] = [str(tests.parent / "launch"), str(tests)]
 
 from harness.cli import main  # noqa: E402
 

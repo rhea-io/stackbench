@@ -191,13 +191,14 @@ class GuestRootTest(unittest.TestCase):
 
     def test_helpers_are_installed_next_to_the_guest_module(self):
         nix = (HERE / "default.nix").read_text()
-        installed = set(re.findall(r"install -Dm444 \$\{\./([a-z_]+)\.py\} \$d/\1\.py", nix))
-        local = {p.stem for p in HERE.glob("*.py") if not p.stem.startswith("test_")}
+        installed = set(re.findall(r"install -Dm444 \$\{(?:\./|\.\./\.\./\.\./launch/)([a-z_]+)\.py\} \$d/\1\.py", nix))
+        local = {p.stem: p for root in (HERE, HERE.parents[2] / "launch")
+                 for p in root.glob("*.py") if not p.stem.startswith("test_")}
         seen, todo = set(), ["guest"]
         while todo:
             module = todo.pop()
             seen.add(module)
-            for node in ast.walk(ast.parse((HERE / f"{module}.py").read_text())):
+            for node in ast.walk(ast.parse(local[module].read_text())):
                 names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
                     [node.module] if isinstance(node, ast.ImportFrom) and node.module else []
                 todo += [n for n in names if n in local and n not in seen]

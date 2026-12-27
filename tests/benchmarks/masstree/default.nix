@@ -32,7 +32,7 @@ let
     d=$out/share/stackbench-plugin
     install -Dm444 ${./guest.py} $d/guest.py
     install -Dm444 ${./masstree_client.py} $d/masstree_client.py
-    install -Dm444 ${./masstree_server.py} $d/masstree_server.py
+    install -Dm444 ${../../../launch/masstree_server.py} $d/masstree_server.py
     install -Dm444 ${builds} $d/builds.json
     install -Dm444 ${buildsTrace} $d/builds-trace.json
     mkdir -p $out/bin
@@ -41,8 +41,8 @@ let
   '';
 
   src = lib.fileset.toSource {
-    root = ../..;
-    fileset = lib.fileset.unions [ ../../harness ../../guest/agent ../../stacks ../../selftest ./. ];
+    root = ../../..;
+    fileset = lib.fileset.unions [ ../../harness ../../guest/agent ../../stacks ../../../launch/stacks ../../selftest ./. ];
   };
 
   selftest = pkgs.runCommand "stackbench-masstree-selftest"
@@ -53,8 +53,8 @@ let
     } ''
     cp -r ${src} work
     chmod -R u+w work
-    cd work/benchmarks/masstree
-    PYTHONPATH=$PWD/../.. ${pkgs.python3}/bin/python3 -B -m unittest -v test_loopback test_pipeline
+    cd work/tests/benchmarks/masstree
+    PYTHONPATH=$PWD/../../../launch:$PWD/../..:$PWD/../../stacks ${pkgs.python3}/bin/python3 -B -m unittest -v test_loopback test_pipeline
     touch $out
   '';
 

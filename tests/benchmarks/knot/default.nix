@@ -14,7 +14,8 @@ let
   guest = pkgs.runCommand "stackbench-knot-guest" { } ''
     d=$out/share/stackbench-plugin
     install -Dm444 ${./guest.py} $d/guest.py
-    for helper in knot_server knot_zones knot_client knot_peer knot_load; do
+    install -Dm444 ${../../../launch/knot_server.py} $d/knot_server.py
+    for helper in knot_zones knot_client knot_peer knot_load; do
       install -Dm444 ${./.}/$helper.py $d/$helper.py
     done
     install -Dm444 ${fixtures}/example.test.zone $d/fixtures/example.test.zone
@@ -28,8 +29,8 @@ let
   '';
 
   src = lib.fileset.toSource {
-    root = ../..;
-    fileset = lib.fileset.unions [ ../../harness ../../guest/agent ../../stacks ../../selftest ./. ];
+    root = ../../..;
+    fileset = lib.fileset.unions [ ../../harness ../../guest/agent ../../stacks ../../../launch/stacks ../../selftest ./. ];
   };
 
   selftest = pkgs.runCommand "stackbench-knot-selftest"
@@ -41,8 +42,8 @@ let
     } ''
     cp -r ${src} work
     chmod -R u+w work
-    cd work/benchmarks/knot
-    PYTHONPATH=$PWD/../.. ${guest}/bin/knot-test-python -B -m unittest -v test_loopback
+    cd work/tests/benchmarks/knot
+    PYTHONPATH=$PWD/../../../launch:$PWD/../..:$PWD/../../stacks ${guest}/bin/knot-test-python -B -m unittest -v test_loopback
     touch $out
   '';
 in

@@ -9,7 +9,7 @@
    "category": "arguable",
    "category_note": "thread/queue count on the owner axis; no wire effect",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^num_cores = \\{(workers)\\}$"
    },
    "stock": {
@@ -36,7 +36,7 @@
    "category": "arguable",
    "category_note": "which lcores host the owners; no wire effect",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^core_mask = \\{(sum\\(1 << cpu for cpu in target\\)):04x\\}$"
    },
    "stock": {
@@ -61,7 +61,7 @@
    "category": "arguable",
    "category_note": "DPDK memory channels; no wire effect",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^num_mem_ch = (\\d+)$"
    },
    "stock": {
@@ -84,7 +84,7 @@
    "category": "arguable",
    "category_note": "per-core stream table size",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^MTCP_MAX_CONCURRENCY = (\\d+)$"
    },
    "stock": {
@@ -106,7 +106,7 @@
    "setting": "max_num_buffers",
    "category": "H",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^MTCP_MAX_NUM_BUFFERS = (\\d+)$"
    },
    "stock": {
@@ -128,7 +128,7 @@
    "setting": "rcvbuf (advertised window)",
    "category": "S",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^MTCP_BUFFER = (\\d+)$"
    },
    "stock": {
@@ -153,7 +153,7 @@
    "setting": "sndbuf",
    "category": "S",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^MTCP_BUFFER = (\\d+)$"
    },
    "stock": {
@@ -178,7 +178,7 @@
    "setting": "mtu -> MSS",
    "category": "S",
    "our": {
-    "file": "tests/stacks/__init__.py",
+    "file": "launch/stacks/__init__.py",
     "regex": "^MTU = (\\d+)$"
    },
    "stock": {
@@ -205,7 +205,7 @@
    "category": "H",
    "category_note": "the harness writes 1024 (user decision D1; 2048 since 338922891 before); the import's default is 1024; the campaign's Rhea renders 1024",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^rx_descriptor = (\\d+)$"
    },
    "stock": {
@@ -232,7 +232,7 @@
    "category": "H",
    "category_note": "the harness writes 1024 (user decision D1; 2048 since 338922891 before); the import's default is 1024",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^tx_descriptor = (\\d+)$"
    },
    "stock": {
@@ -259,7 +259,7 @@
    "category": "arguable",
    "category_note": "idle-connection reaper; -1 disables it",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^tcp_timeout = (\\S+)$"
    },
    "stock": {
@@ -281,7 +281,7 @@
    "setting": "tcp_timewait",
    "category": "S",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^tcp_timewait = (\\d+)$"
    },
    "stock": {
@@ -649,7 +649,7 @@
    "setting": "eal_allow",
    "category": "H",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "\\+ \\((\"\") if server\\.guest else f\"eal_allow = \\{server\\.pci\\}",
     "map": {
      "\"\"": "unset"

@@ -93,7 +93,7 @@
    "setting": "packet buffers for named sizes (body_pool_size)",
    "category": "H",
    "our": {
-    "file": "tests/stacks/native.py",
+    "file": "launch/stacks/native.py",
     "regex": "^CATNIP_POOL, CATNIP_PER_SEGMENT = (\\d+), (\\d+)$"
    },
    "stock": {

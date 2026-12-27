@@ -8,7 +8,7 @@ import uuid
 TESTS = Path(__file__).resolve().parents[1]
 AGENT = TESTS / "guest/agent"
 # The guest agent imports `protocol` as a top-level module, as in its derivation.
-for path in (TESTS, AGENT, TESTS / "harness"):
+for path in (TESTS.parent / "launch", TESTS, TESTS / "stacks", AGENT, TESTS / "harness"):
     if str(path) not in sys.path:
         sys.path.append(str(path))
 

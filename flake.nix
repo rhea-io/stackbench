@@ -527,10 +527,12 @@
             manticore = import ./benchmarks/manticore { inherit pkgs libs evalsync socket-mux build_type; };
             clickhouse = import ./benchmarks/clickhouse { inherit pkgs libs evalsync socket-mux build_type; };
 
+            launch = import ./launch { inherit pkgs evalsync orders workloads; benchmarks = measuredPrograms; };
+
             # Live test framework (NixOS guest, host tools, self-tests); xylem built
             # for the tree's CPU (libs.native.march: "native" is its packages.default)
             tests = import ./tests {
-              inherit pkgs libs evalsync stack-executor benchmarks-trace orders workloads workload;
+              inherit pkgs libs evalsync stack-executor benchmarks-trace launch workload;
               inherit (nixpkgs.lib) nixosSystem;
               xylem = (xylem.lib.${system}.packagesFor libs.native.march).default;
               benchmarks = { inherit knot haproxy tensorflow-serving manticore h2o masstree memcached clickhouse spdk; };
@@ -542,7 +544,7 @@
           {
             inherit tests benchmarks-trace benchmarks-symbols benchmarks-symbols-of;
             # nix build .#launch.masstree.linux: how a cell starts on a server (tests/launch)
-            inherit (tests) launch;
+            inherit launch;
 
             stacks = {
               gvisor = stackOf gvisor.makeGvisor;

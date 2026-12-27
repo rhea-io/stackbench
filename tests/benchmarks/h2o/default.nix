@@ -12,7 +12,7 @@ let
 
   # The documents and their manifest, the same bytes on every build.
   workload = pkgs.runCommand "stackbench-h2o-workload" { } ''
-    ${pkgs.python3}/bin/python3 -I -B ${./h2o_documents.py} $out
+    ${pkgs.python3}/bin/python3 -I -B ${../../../launch/h2o_documents.py} $out
   '';
 
   # The stock binary and the socket-mux variants, with what the build checks
@@ -35,8 +35,8 @@ let
     d=$out/share/stackbench-plugin
     install -Dm444 ${./guest.py} $d/guest.py
     install -Dm444 ${./h2o_client.py} $d/h2o_client.py
-    install -Dm444 ${./h2o_documents.py} $d/h2o_documents.py
-    install -Dm444 ${./h2o_server.py} $d/h2o_server.py
+    install -Dm444 ${../../../launch/h2o_documents.py} $d/h2o_documents.py
+    install -Dm444 ${../../../launch/h2o_server.py} $d/h2o_server.py
     install -Dm444 ${builds} $d/builds.json
     mkdir -p $out/bin
     printf '#!%s\nexec %s "$@"\n' ${pkgs.runtimeShell} ${pkgs.python3}/bin/python3 > $out/bin/h2o-test-python
@@ -44,8 +44,8 @@ let
   '';
 
   src = lib.fileset.toSource {
-    root = ../..;
-    fileset = lib.fileset.unions [ ../../harness ../../guest/agent ../../stacks ../../selftest ./. ];
+    root = ../../..;
+    fileset = lib.fileset.unions [ ../../harness ../../guest/agent ../../stacks ../../../launch/stacks ../../selftest ./. ];
   };
 
   selftest = pkgs.runCommand "stackbench-h2o-selftest"
@@ -57,8 +57,8 @@ let
     } ''
     cp -r ${src} work
     chmod -R u+w work
-    cd work/benchmarks/h2o
-    PYTHONPATH=$PWD/../.. ${pkgs.python3}/bin/python3 -B -m unittest -v test_loopback
+    cd work/tests/benchmarks/h2o
+    PYTHONPATH=$PWD/../../../launch:$PWD/../..:$PWD/../../stacks ${pkgs.python3}/bin/python3 -B -m unittest -v test_loopback
     touch $out
   '';
 in

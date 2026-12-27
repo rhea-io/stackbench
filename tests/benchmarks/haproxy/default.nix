@@ -28,7 +28,7 @@ let
   # h2o plugin's documents (the same derivation as its workload).
   h2o = benchmarks.h2o.linux;
   documents = pkgs.runCommand "stackbench-h2o-workload" { } ''
-    ${pkgs.python3}/bin/python3 -I -B ${../h2o/h2o_documents.py} $out
+    ${pkgs.python3}/bin/python3 -I -B ${../../../launch/h2o_documents.py} $out
   '';
   upstream = pkgs.writeText "stackbench-haproxy-upstream.json" (builtins.toJSON {
     executable = "${h2o}/bin/h2o";
@@ -45,7 +45,7 @@ let
     for helper in haproxy_peer haproxy_diagnostics haproxy_caladan; do
       install -Dm444 ${./.}/$helper.py $d/$helper.py
     done
-    install -Dm444 ${../h2o/h2o_documents.py} $d/h2o_documents.py
+    install -Dm444 ${../../../launch/h2o_documents.py} $d/h2o_documents.py
     install -Dm444 ${upstream} $d/upstream.json
     python3 -I ${./haproxy_release.py} ${haproxy.source} ${haproxy.linux.version} $d/release.json
     install -Dm444 ${builds} $d/builds.json
@@ -64,6 +64,7 @@ let
       ../../harness
       ../../guest/agent
       ../../stacks
+      ../../../launch/stacks
       ../../selftest
       ./.
       ../../../frameworks/socket-mux/src
@@ -85,7 +86,7 @@ let
     cp -r ${src} work
     chmod -R u+w work
     cd work/tests/benchmarks/haproxy
-    PYTHONPATH=$PWD/../.. ${guest}/bin/haproxy-test-python -B -m unittest -v test_loopback \
+    PYTHONPATH=$PWD/../../../launch:$PWD/../..:$PWD/../../stacks ${guest}/bin/haproxy-test-python -B -m unittest -v test_loopback \
       test_host.PlanTest.test_the_backpressure_cases_need_more_than_any_stack_holds
     touch $out
   '';

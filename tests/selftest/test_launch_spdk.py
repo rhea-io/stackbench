@@ -12,7 +12,7 @@ from selftest import test_launch
 from selftest.test_launch_apps import STACKS, AppHost
 from selftest.test_launch_daemons import CaladanHost, SPDK as CELL
 
-sys.path.append(str(support.TESTS / "benchmarks/spdk"))
+sys.path.append(str(support.TESTS.parent / "launch"))
 
 import app_masstree  # noqa: E402
 import app_spdk  # noqa: E402

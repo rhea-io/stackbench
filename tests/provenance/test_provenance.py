@@ -178,7 +178,7 @@ class GateTest(unittest.TestCase):
     def test_buffers_set_without_their_condition_fail_their_absent_readers(self):
         # native.py sets these for a server that names its buffers alone; the lines, their condition gone or
         # another line that sets the same must fail.
-        path = self.copy.root / "tests/stacks/native.py"
+        path = self.copy.root / "launch/stacks/native.py"
         text = path.read_text()
         rx, tx = "tas/flow receive buffer (--tcp-rxbuf-len)", "tas/flow transmit buffer (--tcp-txbuf-len)"
         numa = "vpp/buffers per NUMA node (buffers { buffers-per-numa })"
@@ -207,7 +207,7 @@ class GateTest(unittest.TestCase):
         self.assertFails(self.copy.failures(), f"caladan/{IOKCORES}", "matches 0 times")
 
     def test_the_harness_passing_a_caladan_mtu_fails_its_absent_reader(self):
-        path = self.copy.root / "tests/stacks/native.py"
+        path = self.copy.root / "launch/stacks/native.py"
         text = path.read_text()
         self.assertEqual(text.count('"runtime_priority lc\\nlog_level 5\\n'), 1)
         path.write_text(text.replace('"runtime_priority lc\\nlog_level 5\\n', '"runtime_priority lc\\nhost_mtu 9000\\n'))
@@ -497,7 +497,7 @@ class RenderTest(RheaCase):
                                          "unjustified deviation"])
         self.set_value("ix", "send_buffer", "262144")
         # A native-only deviation: the harness's mtcp.conf at 2048 RX descriptors, where the render passes 1024.
-        native = self.copy.root / "tests/stacks/native.py"
+        native = self.copy.root / "launch/stacks/native.py"
         text = native.read_text()
         self.assertEqual(text.count("\nrx_descriptor = 1024\n"), 1)
         native.write_text(text.replace("\nrx_descriptor = 1024\n", "\nrx_descriptor = 2048\n"))
