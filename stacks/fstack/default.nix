@@ -10,7 +10,7 @@ let
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
         "F-Stack: unsupported build_type";
-      assert pkgs.lib.assertMsg (compiler == "gcc") "F-Stack: only gcc is supported";
+      assert pkgs.lib.assertMsg (builtins.elem compiler [ "gcc" "clang" ]) "F-Stack: compiler must be gcc or clang";
       assert pkgs.lib.assertMsg (!profiling) "F-Stack: profiling is not supported";
       assert pkgs.lib.assertMsg (sanitizer == "") "F-Stack: sanitizers are not supported";
       let
@@ -38,7 +38,7 @@ let
       stdenv.mkDerivation {
         pname = "fstack";
         version = "2.0";
-        src = pkgs.lib.cleanSource ./.;
+        src = libs.sourceOf ./.;
         nativeBuildInputs = [ pkgs.pkg-config ];
         propagatedBuildInputs = [ dpdk pkgs.openssl pkgs.numactl pkgs.zstd pkgs.bzip2 pkgs.zlib ];
         dontConfigure = true;
@@ -61,11 +61,12 @@ let
           # broadwell, gcc warns uninitialized all the same. That file's stays a warning, too.
           # MK_SSP=no: no mk/kern.mk -fstack-protector, as the build rule has hardening off
           # (deps/libs/native's wrapper hook fails a compile with it).
-          make -C lib -j "$NIX_BUILD_CORES" libfstack.a CC=gcc MK_SSP=no \
-            --eval='ff_ini_parser.o: HOST_CFLAGS += -Wno-error=stringop-truncation' \
-            --eval='tcp_output.o: CFLAGS += -Wno-error=uninitialized' \
-            --eval='rack.o: CFLAGS += -Wno-error=uninitialized' \
-            '${if build_type == "Debug" then "DEBUG" else "CONF_CFLAGS"}=${flags}${pkgs.lib.optionalString fixed fixedFlag}'
+          make -C lib -j "$NIX_BUILD_CORES" libfstack.a CC=${compiler} MK_SSP=no \
+            ${pkgs.lib.optionalString (compiler == "gcc") ''
+              --eval='ff_ini_parser.o: HOST_CFLAGS += -Wno-error=stringop-truncation' \
+              --eval='tcp_output.o: CFLAGS += -Wno-error=uninitialized' \
+              --eval='rack.o: CFLAGS += -Wno-error=uninitialized' \
+            ''}'${if build_type == "Debug" then "DEBUG" else "CONF_CFLAGS"}=${flags}${pkgs.lib.optionalString fixed fixedFlag}'
           runHook postBuild
         '';
         nativeCheckInputs = [ pkgs.valgrind ];
@@ -74,7 +75,7 @@ let
           runHook preCheck
           for mode in '${flags}' '${flags}${fixedFlag}'; do
             make -B -C lib -j "$NIX_BUILD_CORES" -f Makefile -f ../tests/faults/Makefile \
-              check-faults CC=gcc MK_SSP=no "CONF_CFLAGS=$mode" \
+              check-faults CC=${compiler} MK_SSP=no "CONF_CFLAGS=$mode" \
               VALGRIND_INCLUDE=${pkgs.lib.getDev pkgs.valgrind}/include
           done
           runHook postCheck

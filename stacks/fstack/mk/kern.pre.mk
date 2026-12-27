@@ -103,6 +103,9 @@ IMACROS_FILTER+= __FreeBSD__
 IMACROS_FILTER+= __linux __linux__ __gnu__linux__ linux
 IMACROS_FILTER+= _WIN32 _WIN64
 IMACROS_FILTER+= __STDC_EMBED_EMPTY__ __STDC_EMBED_FOUND__ __STDC_EMBED_NOT_FOUND__
+ifeq (${COMPILER_TYPE},clang)
+IMACROS_FILTER+= __STDC_UTF_16__ __STDC_UTF_32__
+endif
 
 SPACE= $(eval) $(eval)
 IMACROS_FILTER_EXPR:= $(subst ${SPACE},|,$(strip ${IMACROS_FILTER}))

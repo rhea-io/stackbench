@@ -82,7 +82,11 @@ HOST_INCLUDES+= -I/usr/local/include/libepoll-shim
 endif
 
 ifndef DEBUG
+ifneq (${COMPILER_TYPE},clang)
 HOST_CFLAGS = -O2 -frename-registers  -funswitch-loops -fweb -Wno-format-truncation
+else
+HOST_CFLAGS = -O2 -Wno-format-truncation
+endif
 else
 HOST_CFLAGS = ${DEBUG}
 endif
@@ -146,6 +150,22 @@ CFLAGS+= -Wno-error=format-extra-args
 # cast-qual is triggered by FreeBSD's atomic_store_ptr macro on every supported
 # GCC version (including GCC 8), so disable -Werror=cast-qual unconditionally.
 CFLAGS+= -Wno-error=cast-qual
+
+# Clang's own warnings about the authors' sources stay warnings.
+ifeq (${COMPILER_TYPE},clang)
+# nixpkgs' wrapper adds -nostdlibinc, which -nostdinc leaves without use
+CFLAGS+= -Wno-error=unused-command-line-argument
+# ff_glue.c, ff_ng_base.c
+CFLAGS+= -Wno-error=strict-prototypes
+# ff_glue.c
+CFLAGS+= -Wno-error=deprecated-non-prototype
+# ff_stub_14_extra.c
+CFLAGS+= -Wno-error=typedef-redefinition
+# include/vm/uma_int.h
+CFLAGS+= -Wno-error=section
+# ff_dpdk_if.c
+HOST_CFLAGS+= -Wno-error=sometimes-uninitialized
+endif
 
 GCCVERGE13 = $(shell expr `gcc -dumpversion | cut -f1 -d.` \>= 13)
 ifeq "$(GCCVERGE13)" "1"

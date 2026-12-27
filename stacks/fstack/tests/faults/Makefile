@@ -4,6 +4,10 @@
 fault_sources := $(wildcard ../tests/faults/*.c)
 fault_tests := $(patsubst ../tests/faults/%.c,fault-%,$(fault_sources))
 fault_flags := -ffunction-sections -fdata-sections
+ifeq ($(COMPILER_TYPE),clang)
+# argv.c, scatter.c, tx_pool.c: parameters without a name
+fault_flags += -Wno-error=c23-extensions
+endif
 
 fault-host.o: ff_host_interface.c
 	$(CC) $(HOST_CFLAGS) $(WERROR) $(fault_flags) -c $< -o $@
