@@ -21,7 +21,7 @@ let
     , local_dev ? false
     }:
       assert lib.assertMsg (builtins.elem backend backends) "Unsupported Knot backend";
-      assert lib.assertMsg (compiler == "gcc" || !(builtins.elem backend [ "ix" "caladan" "fstack" "demikernel" ]))
+      assert lib.assertMsg (compiler == "gcc" || !(builtins.elem backend [ "ix" "caladan" "demikernel" ]))
         "This Knot backend requires GCC";
       let
         stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
