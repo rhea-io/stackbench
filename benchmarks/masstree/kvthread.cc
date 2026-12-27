@@ -23,7 +23,7 @@
 #include <sys/types.h>
 #include <dirent.h>
 #endif
-
+#include "record_freeing.hh"
 threadinfo *threadinfo::allthreads;
 #if ENABLE_ASSERTIONS
 int threadinfo::no_pool_value;
@@ -107,7 +107,7 @@ inline unsigned limbo_group::clean_until(threadinfo& ti, mrcu_epoch_type epoch_b
 void threadinfo::hard_rcu_quiesce() {
     limbo_group* empty_head = nullptr;
     limbo_group* empty_tail = nullptr;
-    unsigned count = rcu_free_count;
+    unsigned count = rcu_free_count; RECORD_FREEING
 
     mrcu_epoch_type epoch_bound = active_epoch - 1;
     if (limbo_head_->head_ == limbo_head_->tail_
@@ -115,7 +115,7 @@ void threadinfo::hard_rcu_quiesce() {
         goto done;
 
     // clean [limbo_head_, limbo_tail_]
-    while (count) {
+    RECORD_FREEING_BEGINS(); while (count) {
         count = limbo_head_->clean_until(*this, epoch_bound, count);
         if (limbo_head_->head_ != limbo_head_->tail_)
             break;
