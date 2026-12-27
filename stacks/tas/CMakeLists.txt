@@ -5,6 +5,7 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
 
 option(PROFILING "enable global profiling mode" OFF)
 option(TAS_TESTS "build hardware-free simulation tests (run with ctest)" OFF)
+option(NETSTACKBENCH_FIXED "enable StackBench repairs and 32 MiB window scaling" OFF)
 option(USEFUL_CPU "print the cycles of tas-dp's loop rounds that handled something" OFF)
 set(SANITIZER "" CACHE STRING "enable sanitizer (address, thread, or empty for none)")
 set_property(CACHE SANITIZER PROPERTY STRINGS "" "address" "thread")
@@ -41,6 +42,10 @@ if (NOT CMAKE_BUILD_TYPE)
     list(APPEND TAS_COMMON_CFLAGS -g)
 endif()
 add_compile_options(${TAS_COMMON_CFLAGS})
+
+if (NETSTACKBENCH_FIXED)
+    add_compile_definitions(NETSTACKBENCH_FIXED=1)
+endif()
 
 if (PROFILING)
     set(PROFILING_FLAGS

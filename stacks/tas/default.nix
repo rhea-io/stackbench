@@ -9,10 +9,12 @@ let
     , compiler ? "gcc"
     , local_dev ? false
     , latency_trace ? false
+    , fixed ? false
     }:
     let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
+      fixedArgs = if fixed then "-DNETSTACKBENCH_FIXED=ON" else "";
 
       selectedStdenv = libs.selectStdenv {
         inherit compiler profiling build_type sanitizer;
@@ -24,7 +26,7 @@ let
       };
 
       configureTAS = extraArgs: ''
-        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} -DUSEFUL_CPU=ON ${profilingArgs} ${sanitizerArgs} ${extraArgs}
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} -DUSEFUL_CPU=ON ${profilingArgs} ${sanitizerArgs} ${fixedArgs} ${extraArgs}
       '';
 
       # SIMULATED regression tests (tests/CMakeLists.txt, run with ctest):
@@ -38,7 +40,7 @@ let
       # hugepages, NIC or running TAS is needed. Fails if any registered test
       # fails or none is registered.
       simulatedTests = tas: tas.overrideAttrs (_old: {
-        pname = "tas-simulated-tests";
+        pname = if fixed then "tas-fixed-simulated-tests" else "tas-simulated-tests";
         configurePhase = configureTAS "-DTAS_TESTS=ON";
         doCheck = true;
         checkPhase = ''
@@ -67,7 +69,7 @@ let
       });
     in
     selectedStdenv.mkDerivation (finalAttrs: {
-      pname = "tas";
+      pname = if fixed then "tas-fixed" else "tas";
       version = "0.0.1";
 
       src = pkgs.lib.cleanSource ./.;
@@ -121,4 +123,5 @@ in
 {
   inherit makeTAS;
   default = makeTAS { };
+  fixed = makeTAS { fixed = true; };
 }
