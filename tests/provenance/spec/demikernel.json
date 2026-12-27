@@ -177,7 +177,7 @@
     }
    },
    "observation": "no runtime observation",
-   "upstream_note": "no setting for the window or its scale, which is 0; SPDK keeps the authors' 65,535"
+   "upstream_note": "no setting for the window or its scale, which is 0; SPDK keeps the authors' 65,535 on the original and has 32 MiB on the repaired version (native.catnip_sizes())"
   },
   {
    "setting": "send limit (send_buffer_size; small applications)",
@@ -197,7 +197,27 @@
     }
    },
    "observation": "no runtime observation",
-   "upstream_note": "no limit in bytes; SPDK keeps the authors' limit"
+   "upstream_note": "no limit in bytes; SPDK keeps the authors' limit on the original and has 32 MiB on the repaired version (native.catnip_sizes())"
+  },
+  {
+   "setting": "packet buffers (body_pool_size; SPDK on the repaired version)",
+   "category": "S",
+   "our": {
+    "file": "launch/stacks/native.py",
+    "regex": "^CATNIP_BUFFERS, CATNIP_CONNECTION_BUFFERS = (8191, 512)$",
+    "map": {
+     "8191, 512": "8191 and 512 for each connection"
+    }
+   },
+   "stock": {
+    "excerpt": "demikernel-4974d516f5a08bdd0652cd608f1f047adb17402f/src/catnip/runtime/consts.rs",
+    "regex": "^pub const DEFAULT_BODY_POOL_SIZE: usize = (8192 - 1);$",
+    "map": {
+     "8192 - 1": "8191"
+    }
+   },
+   "observation": "no runtime observation",
+   "upstream_note": "no setting for it"
   },
   {
    "setting": "delayed ACK (TCP_ACK_DELAY_TIMEOUT)",

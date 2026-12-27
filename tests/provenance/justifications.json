@@ -1561,6 +1561,23 @@
     }
    ]
   },
+  "packet buffers (body_pool_size; SPDK on the repaired version)": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "SPDK gets 32 MiB each way on demikernel-fixed, as on every stack that can hold them (owner's decision 2026-12-27). An empty pool ends the server, and the authors' pool has one size for any number of connections. 4 open requests of 128 KiB are 360 segments at MTU 1500, so each connection adds 512 buffers. The original and the small applications keep the authors' 8,191.",
+   "cites": [
+    {
+     "file": "launch/stacks/native.py",
+     "regex": "^        pool = dict\\(body_pool_size=CATNIP_BUFFERS \\+ CATNIP_CONNECTION_BUFFERS \\* connections\\)$"
+    },
+    {
+     "file": "stacks/demikernel/src/catnip/runtime/mod.rs",
+     "regex": "^        let size = config\\.tcp_buffer_size\\(\"body_pool_size\"\\)\\?;$"
+    }
+   ]
+  },
   "send limit (send_buffer_size; small applications)": {
    "modes": [
     "native",

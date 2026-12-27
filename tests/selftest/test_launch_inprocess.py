@@ -262,19 +262,33 @@ inetstack_config:
             "jumbo_frames: false", "jumbo_frames: true") + self.SIZES)
 
     def test_spdks_buffers(self):
-        # 32 MiB don't fit its fixed 8,191 packet buffers: SPDK runs with the authors' own window and send limit
+        # 32 MiB don't fit the original's fixed 8,191 packet buffers: SPDK runs with the authors' own window and send limit
         for mtu in (1500, 9000):
             with self.subTest(mtu=mtu):
                 self.spdk("demikernel", mtu=mtu)
-                self.assertNotRegex((self.dir / "catnip.yaml").read_text(), "receive_window_size|window_scale|send_buffer_size")
+                self.assertNotRegex((self.dir / "catnip.yaml").read_text(),
+                                    "receive_window_size|window_scale|send_buffer_size|body_pool_size")
+
+    def test_the_fixed_version_gives_spdk_its_32_mib(self):
+        for connections, pool in (16, 16383), (64, 40959):
+            with self.subTest(connections=connections), mock.patch.object(self, "cell", SPDK | dict(fixed=True)):
+                self.launch("demikernel", **SPDK_LOAD | dict(connections=connections))
+                self.assertEqual((self.dir / "catnip.yaml").read_text(), self.CONFIG + "  receive_window_size: 32768\n"
+                                 f"  window_scale: 10\n  send_buffer_size: 33554432\n  body_pool_size: {pool}\n")
+        # the small applications have 64 KiB in both versions, and the original's packet buffers
+        with mock.patch.object(self, "cell", self.cell | dict(fixed=True)):
+            self.launch("demikernel")
+            self.assertEqual((self.dir / "catnip.yaml").read_text(), self.CONFIG + self.SIZES)
 
     def test_every_key_is_one_the_library_reads(self):
         # its YAML parser passes over a key nobody asks for
-        self.launch("demikernel")
+        with mock.patch.object(self, "cell", SPDK | dict(fixed=True)):
+            self.launch("demikernel", **SPDK_LOAD)
         root = Path(__file__).resolve().parents[2] / "stacks/demikernel/src"
         if not root.is_dir():
             self.skipTest("needs the checkout's stacks/")
-        source = "".join((root / name).read_text() for name in ("demikernel/config.rs", "inetstack/config/tcp.rs"))
+        source = "".join((root / name).read_text() for name in ("demikernel/config.rs", "inetstack/config/tcp.rs",
+                                                                   "catnip/runtime/mod.rs"))
         keys = re.findall(r"^ *(\w+):", (self.dir / "catnip.yaml").read_text(), re.M)
         self.assertEqual([key for key in keys if f'"{key}"' not in source], [])
 
