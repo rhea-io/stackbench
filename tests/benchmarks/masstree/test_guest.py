@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import patch
 
 from selftest import profile_toml
-from selftest.support import FakeGuest, case_spec, guest_root
+from selftest.support import FakeGuest, case_spec, guest_root, reason
 
 import case
 import load
@@ -465,7 +465,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_a_gate_passes_on_every_owner(self):
         record, out = self.run_case("linux-4")
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         masstree = json.loads((out / "masstree.json").read_text())
         self.assertEqual(masstree["stop"], dict(signal="SIGINT", exit_status=0))
         self.assertEqual(masstree["argv"][1:3], ["--no-log", "--threads=4"])
@@ -482,7 +482,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_stock_runs_the_linux_case_without_owner_statistics(self):
         record, out = self.run_case("stock-2", measure=True)
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         self.assertEqual(record["server"]["cpus"], stacks.roles("linux", 2)["target"])
         masstree = json.loads((out / "masstree.json").read_text())
         self.assertEqual((masstree["argv"][1:3], masstree["env"]), (["--no-log", "--threads=2"], {}))
@@ -504,7 +504,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_a_refusal(self):
         record, out = self.run_case("fstack-2", dict(FAKE_ONE_OWNER="1"))
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         self.assertEqual((record["refused"], record["served"], record["exit_status"]), (True, False, 1))
         self.assertEqual(json.loads((out / "masstree.json").read_text())["refusal"]["problems"], [])
         # a server that serves two owners fails the refusal case
@@ -513,7 +513,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_whole_measure_case(self):
         record, out = self.run_case("linux-2", measure=True)
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         result = json.loads((out.parent / "measure.json").read_text())
         self.assertEqual((len(result["windows"]), len(result["results"]["points"])), (10, 10))
         self.assertEqual(json.loads((out / "preload.json").read_text())["inserted"], 2000)

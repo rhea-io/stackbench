@@ -22,7 +22,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from selftest import profile_toml
-from selftest.support import FakeGuest, case_spec, guest_root
+from selftest.support import FakeGuest, case_spec, guest_root, reason
 
 import case
 import load
@@ -1283,7 +1283,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_a_socket_mux_case_passes_with_its_artifacts(self):
         record, out = self.run_case("linux-2")
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         self.assertEqual(json.loads((out / "workload.json").read_text())["path"], str(self.workload))
         client_json = json.loads((out / "client.json").read_text())
         self.assertEqual((client_json["keepalive"]["max_open"], client_json["churn"]["server_closed"]), (8, 12))
@@ -1299,7 +1299,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_whole_measure_case(self):
         record, out = self.run_case("linux-1", measure=True)
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         result = json.loads((out.parent / "measure.json").read_text())
         self.assertEqual((len(result["windows"]), len(result["results"]["points"])), (10, 10))
         self.assertEqual(result["windows"], [dict(name=point["window"], start=1700000000.123456,
@@ -1436,7 +1436,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_whole_measure_late_sends_are_deviations_of_a_passing_case(self):
         record, out = self.run_case("linux-1", dict(FAKE_XYLEM_LATE_SENDS="1"), measure=True)
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         result = json.loads((out.parent / "measure.json").read_text())
         points = result["results"]["points"]
         self.assertEqual((len(points), len(result["windows"]), result["results"]["problems"]), (10, 10, []))
@@ -1494,7 +1494,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_stock_passes_without_statistics(self):
         record, out = self.run_case("stock")
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         self.assertFalse((out / "stats.json").exists())
 
     def test_failures_are_reported(self):
@@ -1510,7 +1510,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_a_refusal(self):
         record, out = self.run_case("fstack-2", dict(FAKE_ONE_OWNER="1"))
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         self.assertEqual((record["refused"], record["served"], record["exit_status"]), (True, False, 1))
         self.assertIn("net_workers must be 1, not 2", record["diagnostic"])
         self.assertTrue((out / "refusal.log").is_file())

@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import patch
 
 from selftest import profile_toml
-from selftest.support import FakeGuest, case_spec, guest_root
+from selftest.support import FakeGuest, case_spec, guest_root, reason
 
 import case
 import load
@@ -602,7 +602,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_a_gate_passes_on_every_owner(self):
         record, out = self.run_case("linux-4")
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         self.assertEqual(record["fields"]["tcp_nodelay"], "yes")
         memcached = json.loads((out / "memcached.json").read_text())
         self.assertEqual(memcached["stop"], dict(signal="SIGTERM", exit_status=0))
@@ -619,7 +619,7 @@ class WholeCaseTest(unittest.TestCase):
         for owners in (1, 2, 4):
             with self.subTest(owners=owners):
                 record, out = self.run_case(f"stock-{owners}", dict(FAKE_STOCK="1"))
-                self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+                self.assertTrue(record["passed"], reason(record))
                 self.assertIsNone(record["fields"]["tcp_nodelay"])
                 memcached = json.loads((out / "memcached.json").read_text())
                 self.assertEqual(memcached["stop"], dict(signal="SIGTERM", exit_status=0))
@@ -634,7 +634,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_whole_stock_measure_case(self):
         record, out = self.run_case("stock-2", dict(FAKE_STOCK="1"), measure=True)
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         result = json.loads((out.parent / "measure.json").read_text())
         self.assertEqual((len(result["windows"]), len(result["results"]["points"])), (10, 10))
         self.assertFalse(any("owner_stats" in point for point in result["results"]["points"]))
@@ -652,7 +652,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_a_refusal(self):
         record, out = self.run_case("fstack-2", dict(FAKE_ONE_OWNER="1"))
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         self.assertEqual((record["refused"], record["served"], record["exit_status"]), (True, False, 1))
         self.assertEqual(json.loads((out / "memcached.json").read_text())["refusal"]["problems"], [])
         # a server that serves two owners fails the refusal case
@@ -661,7 +661,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_whole_measure_case(self):
         record, out = self.run_case("linux-2", measure=True)
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         result = json.loads((out.parent / "measure.json").read_text())
         self.assertEqual((len(result["windows"]), len(result["results"]["points"])), (10, 10))
         self.assertEqual(json.loads((out / "preload.json").read_text())["inserted"], 2000)

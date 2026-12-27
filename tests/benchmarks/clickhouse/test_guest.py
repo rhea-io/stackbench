@@ -20,7 +20,7 @@ import unittest
 from unittest.mock import patch
 
 from selftest import profile_toml
-from selftest.support import FakeGuest, case_spec, guest_root
+from selftest.support import FakeGuest, case_spec, guest_root, reason
 
 import case
 import load
@@ -634,7 +634,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_a_gate_passes_on_every_owner(self):
         record, out = self.run_case("linux-4")
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         clickhouse = json.loads((out / "clickhouse.json").read_text())
         self.assertEqual(clickhouse["stop"], dict(signal="SIGTERM", exit_status=0))
         self.assertEqual(clickhouse["argv"][0], f"{self.variant}/bin/clickhouse-server")
@@ -651,7 +651,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_stock_runs_without_owners(self):
         record, out = self.run_case("stock")
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         clickhouse = json.loads((out / "clickhouse.json").read_text())
         self.assertEqual((clickhouse["env"], clickhouse["gate"]["per_owner"]), ({}, {}))
         self.assertNotIn("owners", clickhouse)
@@ -670,7 +670,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_a_refusal(self):
         record, out = self.run_case("fstack-2", dict(FAKE_ONE_OWNER="1"))
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         self.assertEqual((record["refused"], record["served"], record["exit_status"]), (True, False, 210))
         self.assertEqual(json.loads((out / "clickhouse.json").read_text())["refusal"]["problems"], [])
         # a server that serves two owners fails the refusal case
@@ -679,7 +679,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_whole_measure_case(self):
         record, out = self.run_case("linux-2", measure=True)
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         result = json.loads((out.parent / "measure.json").read_text())
         self.assertEqual((len(result["windows"]), len(result["results"]["points"])), (10, 10))
 

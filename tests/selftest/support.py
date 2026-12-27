@@ -224,6 +224,13 @@ def case_spec(stack="linux", owners=1, kind="serve", variant="v", ports=(7007,),
                 timeouts=dict(guest=120, cleanup=30))
 
 
+def reason(record):
+    """The message of a whole case that should have passed: what its record calls the problem, whole, then the
+    record's end."""
+    said = dict(error=record.get("error"), problems=record["problems"], cleanup=record["cleanup"]["errors"])
+    return json.dumps(said, indent=1) + "\nThe record's end:\n" + json.dumps(record, indent=1)[-3000:]
+
+
 class FakeGuest(guest_case.System):
     """The guest's configuration commands answered by a fake kernel; owned processes are real and local
     (namespaces and CPU pinning are left out), so their sockets and threads are sampled from the real

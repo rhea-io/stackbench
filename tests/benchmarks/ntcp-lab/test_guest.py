@@ -23,7 +23,7 @@ import time
 import unittest
 from unittest import mock
 
-from selftest.support import CLIENT_MAC, SERVER_MAC, FakeGuest, case_spec, guest_root
+from selftest.support import CLIENT_MAC, SERVER_MAC, FakeGuest, case_spec, guest_root, reason
 
 import case
 from harness import plan as planning, plugins
@@ -1079,7 +1079,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_a_served_case_passes_with_its_artifacts(self):
         record, out = self.run_case("ntcp")
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         self.assertEqual(record["server_kernel_inet_sockets"], 0)
         self.assertEqual(record["server"]["cpus"], stacks.roles("ntcp", 1)["server"])
         self.assertEqual(len(self.logged("FAKE_LOG")), len(NAMES))

@@ -20,7 +20,7 @@ import unittest
 from unittest.mock import patch
 
 from selftest import profile_toml
-from selftest.support import FakeGuest, case_spec, guest_root
+from selftest.support import FakeGuest, case_spec, guest_root, reason
 
 import case
 import load
@@ -517,7 +517,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_a_case_passes_with_its_artifacts(self):
         record, out = self.run_case("linux-2")
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         summary = json.loads((out / "client.json").read_text())
         self.assertEqual((summary["keepalive"]["max_open"], summary["churn"]["server_closed"]), (4, 12))
         h2o = json.loads((out / "h2o.json").read_text())
@@ -529,7 +529,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_a_measured_case(self):
         record, out = self.run_case("linux-1", measure=True)
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         result = json.loads((out.parent / "measure.json").read_text())
         points = result["results"]["points"]
         self.assertEqual((len(result["windows"]), len(points)), (10, 10))
@@ -542,14 +542,14 @@ class WholeCaseTest(unittest.TestCase):
         for owners in (1, 4):
             with self.subTest(owners=owners):
                 record, out = self.run_case(f"stock-{owners}")
-                self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+                self.assertTrue(record["passed"], reason(record))
                 h2o = json.loads((out / "h2o.json").read_text())
                 self.assertEqual((h2o["threads"], h2o["env"], h2o["stop"]),
                                  (owners, {}, dict(signal="SIGTERM", exit_status=0)))
                 self.assertTrue((out / "h2o.conf").read_text().startswith((f"num-threads: {owners}\n", "user: root\n")))
                 self.assertFalse((out / "owner-stats.json").exists())
         record, out = self.run_case("stock-2", measure=True)
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         points = json.loads((out.parent / "measure.json").read_text())["results"]["points"]
         self.assertEqual(len(points), 10)
         self.assertTrue(all(p["valid"] and "owner_stats" not in p for p in points), points[0])
@@ -574,7 +574,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_a_refusal(self):
         record, out = self.run_case("fstack-2", dict(FAKE_ONE_OWNER="1"))
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         self.assertEqual((record["refused"], record["served"], record["exit_status"]), (True, False, 71))
         self.assertTrue((out / "refusal.log").is_file())
         self.assertEqual(json.loads((out / "h2o.json").read_text())["refusal"]["problems"], [])

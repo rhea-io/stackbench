@@ -25,7 +25,7 @@ import unittest
 from unittest.mock import patch
 
 from selftest import profile_toml
-from selftest.support import FakeGuest, case_spec, guest_root
+from selftest.support import FakeGuest, case_spec, guest_root, reason
 
 import case
 import load
@@ -1731,7 +1731,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_a_gate_passes_on_every_owner(self):
         record, out = self.run_case("linux-4")
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         spdk = json.loads((out / "spdk.json").read_text())
         # stopped idle after the gate, started again, stopped under the active client's I/O
         self.assertEqual(spdk["idle_stop"], dict(signal="SIGINT", exit_status=0))
@@ -1781,7 +1781,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_stock_serves_with_its_reactors_on_the_linux_cases_cpus(self):
         record, out = self.run_case("stock-4")
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         spdk = json.loads((out / "spdk.json").read_text())
         # upstream's nvmf_tgt with SPDK's options only, its reactors as the Linux case's owners
         self.assertTrue(spdk["argv"][0].endswith("/bin/nvmf_tgt"), spdk["argv"])
@@ -1847,7 +1847,7 @@ class WholeCaseTest(unittest.TestCase):
         # as on ntcp and IX: every owner logs its end at both stops; one that does not fails the case
         ends = ("linux",)
         record, out = self.run_case("linux-2", dict(FAKE_OWNER_ENDS="1"), owner_ends=ends)
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         spdk = json.loads((out / "spdk.json").read_text())
         self.assertEqual((spdk["idle_stop"]["owners_ended"], spdk["stop"]["owners_ended"]), ([0, 1], [0, 1]))
         record, out = self.run_case("linux-2", dict(FAKE_OWNER_ENDS="1", FAKE_OWNER_ENDS_MISSING="[1]"),
@@ -1885,7 +1885,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_a_refusal(self):
         record, out = self.run_case("fstack-2", dict(FAKE_STACK_LCORES="1"))
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         self.assertEqual((record["refused"], record["served"], record["exit_status"]), (True, False, 1))
         self.assertEqual(json.loads((out / "spdk.json").read_text())["refusal"]["problems"], [])
         # a target that serves two owners fails the refusal case
@@ -1894,7 +1894,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_whole_measure_case(self):
         record, out = self.run_case("linux-2", dict(FAKE_PERF_ARGV=str(self.tmp / "perf-argv")), measure=True)
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         result = json.loads((out.parent / "measure.json").read_text())
         self.assertEqual((len(result["windows"]), len(result["results"]["points"])), (15, 15))
         results = result["results"]
@@ -1922,7 +1922,7 @@ class WholeCaseTest(unittest.TestCase):
 
     def test_whole_stock_measure_case(self):
         record, out = self.run_case("stock-2", measure=True)
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertTrue(record["passed"], reason(record))
         results = json.loads((out.parent / "measure.json").read_text())["results"]
         self.assertEqual(len(results["points"]), 15)
         for point in results["points"]:
