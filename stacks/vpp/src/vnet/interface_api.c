@@ -1,20 +1,9 @@
-/*
- *------------------------------------------------------------------
- * interface_api.c - vnet interface api
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
+ */
+
+/*
+ * interface_api.c - vnet interface api
  */
 
 #define _GNU_SOURCE
@@ -50,39 +39,42 @@ static u16 msg_id_base;
 
 vpe_api_main_t vpe_api_main;
 
-#define foreach_vpe_api_msg                                                   \
-  _ (SW_INTERFACE_SET_FLAGS, sw_interface_set_flags)                          \
-  _ (SW_INTERFACE_SET_PROMISC, sw_interface_set_promisc)                      \
-  _ (HW_INTERFACE_SET_MTU, hw_interface_set_mtu)                              \
-  _ (SW_INTERFACE_SET_MTU, sw_interface_set_mtu)                              \
-  _ (WANT_INTERFACE_EVENTS, want_interface_events)                            \
-  _ (SW_INTERFACE_DUMP, sw_interface_dump)                                    \
-  _ (SW_INTERFACE_ADD_DEL_ADDRESS, sw_interface_add_del_address)              \
-  _ (SW_INTERFACE_SET_RX_MODE, sw_interface_set_rx_mode)                      \
-  _ (SW_INTERFACE_RX_PLACEMENT_DUMP, sw_interface_rx_placement_dump)          \
-  _ (SW_INTERFACE_TX_PLACEMENT_GET, sw_interface_tx_placement_get)            \
-  _ (SW_INTERFACE_SET_RX_PLACEMENT, sw_interface_set_rx_placement)            \
-  _ (SW_INTERFACE_SET_TX_PLACEMENT, sw_interface_set_tx_placement)            \
-  _ (SW_INTERFACE_SET_TABLE, sw_interface_set_table)                          \
-  _ (SW_INTERFACE_GET_TABLE, sw_interface_get_table)                          \
-  _ (SW_INTERFACE_SET_UNNUMBERED, sw_interface_set_unnumbered)                \
-  _ (SW_INTERFACE_CLEAR_STATS, sw_interface_clear_stats)                      \
-  _ (SW_INTERFACE_TAG_ADD_DEL, sw_interface_tag_add_del)                      \
-  _ (SW_INTERFACE_ADD_DEL_MAC_ADDRESS, sw_interface_add_del_mac_address)      \
-  _ (SW_INTERFACE_SET_MAC_ADDRESS, sw_interface_set_mac_address)              \
-  _ (SW_INTERFACE_GET_MAC_ADDRESS, sw_interface_get_mac_address)              \
-  _ (CREATE_VLAN_SUBIF, create_vlan_subif)                                    \
-  _ (CREATE_SUBIF, create_subif)                                              \
-  _ (DELETE_SUBIF, delete_subif)                                              \
-  _ (CREATE_LOOPBACK, create_loopback)                                        \
-  _ (CREATE_LOOPBACK_INSTANCE, create_loopback_instance)                      \
-  _ (DELETE_LOOPBACK, delete_loopback)                                        \
-  _ (INTERFACE_NAME_RENUMBER, interface_name_renumber)                        \
-  _ (COLLECT_DETAILED_INTERFACE_STATS, collect_detailed_interface_stats)      \
-  _ (SW_INTERFACE_SET_IP_DIRECTED_BROADCAST,                                  \
-     sw_interface_set_ip_directed_broadcast)                                  \
-  _ (SW_INTERFACE_ADDRESS_REPLACE_BEGIN, sw_interface_address_replace_begin)  \
-  _ (SW_INTERFACE_ADDRESS_REPLACE_END, sw_interface_address_replace_end)
+#define foreach_vpe_api_msg                                                                        \
+  _ (SW_INTERFACE_SET_FLAGS, sw_interface_set_flags)                                               \
+  _ (SW_INTERFACE_SET_PROMISC, sw_interface_set_promisc)                                           \
+  _ (HW_INTERFACE_SET_MTU, hw_interface_set_mtu)                                                   \
+  _ (SW_INTERFACE_SET_MTU, sw_interface_set_mtu)                                                   \
+  _ (WANT_INTERFACE_EVENTS, want_interface_events)                                                 \
+  _ (SW_INTERFACE_DUMP, sw_interface_dump)                                                         \
+  _ (SW_INTERFACE_ADD_DEL_ADDRESS, sw_interface_add_del_address)                                   \
+  _ (SW_INTERFACE_SET_RX_MODE, sw_interface_set_rx_mode)                                           \
+  _ (SW_INTERFACE_SET_DEFAULT_RX_MODE, sw_interface_set_default_rx_mode)                           \
+  _ (SW_INTERFACE_GET_DEFAULT_RX_MODE, sw_interface_get_default_rx_mode)                           \
+  _ (SW_INTERFACE_RX_PLACEMENT_DUMP, sw_interface_rx_placement_dump)                               \
+  _ (SW_INTERFACE_TX_PLACEMENT_GET, sw_interface_tx_placement_get)                                 \
+  _ (SW_INTERFACE_SET_RX_PLACEMENT, sw_interface_set_rx_placement)                                 \
+  _ (SW_INTERFACE_SET_TX_PLACEMENT, sw_interface_set_tx_placement)                                 \
+  _ (SW_INTERFACE_SET_TABLE, sw_interface_set_table)                                               \
+  _ (SW_INTERFACE_GET_TABLE, sw_interface_get_table)                                               \
+  _ (SW_INTERFACE_SET_UNNUMBERED, sw_interface_set_unnumbered)                                     \
+  _ (SW_INTERFACE_CLEAR_STATS, sw_interface_clear_stats)                                           \
+  _ (SW_INTERFACE_TAG_ADD_DEL, sw_interface_tag_add_del)                                           \
+  _ (SW_INTERFACE_ADD_DEL_MAC_ADDRESS, sw_interface_add_del_mac_address)                           \
+  _ (SW_INTERFACE_SET_MAC_ADDRESS, sw_interface_set_mac_address)                                   \
+  _ (SW_INTERFACE_GET_MAC_ADDRESS, sw_interface_get_mac_address)                                   \
+  _ (CREATE_VLAN_SUBIF, create_vlan_subif)                                                         \
+  _ (CREATE_SUBIF, create_subif)                                                                   \
+  _ (DELETE_SUBIF, delete_subif)                                                                   \
+  _ (CREATE_LOOPBACK, create_loopback)                                                             \
+  _ (CREATE_LOOPBACK_INSTANCE, create_loopback_instance)                                           \
+  _ (DELETE_LOOPBACK, delete_loopback)                                                             \
+  _ (INTERFACE_NAME_RENUMBER, interface_name_renumber)                                             \
+  _ (COLLECT_DETAILED_INTERFACE_STATS, collect_detailed_interface_stats)                           \
+  _ (SW_INTERFACE_SET_IP_DIRECTED_BROADCAST, sw_interface_set_ip_directed_broadcast)               \
+  _ (SW_INTERFACE_ADDRESS_REPLACE_BEGIN, sw_interface_address_replace_begin)                       \
+  _ (SW_INTERFACE_ADDRESS_REPLACE_END, sw_interface_address_replace_end)                           \
+  _ (SW_INTERFACE_SET_LINK_SPEED, sw_interface_set_link_speed)                                     \
+  _ (SW_INTERFACE_GET_SPEED_CAPA, sw_interface_get_speed_capa)
 
 static void
 vl_api_sw_interface_set_flags_t_handler (vl_api_sw_interface_set_flags_t * mp)
@@ -532,6 +524,30 @@ mfib_table_bind (fib_protocol_t fproto, u32 sw_if_index, u32 mfib_index)
 {
   u32 table_id;
 
+  if (mfib_index == ~0)
+    {
+      /*
+       * Target table has no MFIB: still drop the interface's prior MFIB
+       * lock and clear the slot to avoid leaking MFIB_SOURCE_INTERFACE and
+       * leaving multicast forwarding on the old table).
+       */
+      if (FIB_PROTOCOL_IP6 == fproto)
+	{
+	  if (0 != ip6_main.mfib_index_by_sw_if_index[sw_if_index])
+	    mfib_table_unlock (ip6_main.mfib_index_by_sw_if_index[sw_if_index], FIB_PROTOCOL_IP6,
+			       MFIB_SOURCE_INTERFACE);
+	  ip6_main.mfib_index_by_sw_if_index[sw_if_index] = 0;
+	}
+      else
+	{
+	  if (0 != ip4_main.mfib_index_by_sw_if_index[sw_if_index])
+	    mfib_table_unlock (ip4_main.mfib_index_by_sw_if_index[sw_if_index], FIB_PROTOCOL_IP4,
+			       MFIB_SOURCE_INTERFACE);
+	  ip4_main.mfib_index_by_sw_if_index[sw_if_index] = 0;
+	}
+      return;
+    }
+
   table_id = mfib_table_get_table_id (mfib_index, fproto);
   ASSERT (table_id != ~0);
 
@@ -601,8 +617,7 @@ ip_table_bind (fib_protocol_t fproto, u32 sw_if_index, u32 table_id)
   /* clang-format on */
 
   fib_table_bind (fproto, sw_if_index, fib_index);
-  if (mfib_index != ~0)
-    mfib_table_bind (fproto, sw_if_index, mfib_index);
+  mfib_table_bind (fproto, sw_if_index, mfib_index);
 
   return (0);
 }
@@ -1045,6 +1060,42 @@ vl_api_sw_interface_set_interface_name_t_handler (
 out:
   BAD_SW_IF_INDEX_LABEL;
   REPLY_MACRO (VL_API_SW_INTERFACE_SET_INTERFACE_NAME_REPLY);
+}
+
+static void
+vl_api_sw_interface_set_default_rx_mode_t_handler (vl_api_sw_interface_set_default_rx_mode_t *mp)
+{
+  vl_api_sw_interface_set_default_rx_mode_reply_t *rmp;
+  vnet_main_t *vnm = vnet_get_main ();
+  vnet_interface_main_t *im = &vnm->interface_main;
+  vnet_hw_if_rx_mode mode;
+  int rv = 0;
+
+  mode = (vnet_hw_if_rx_mode) ntohl (mp->mode);
+
+  if (mode != VNET_HW_IF_RX_MODE_POLLING && mode != VNET_HW_IF_RX_MODE_INTERRUPT &&
+      mode != VNET_HW_IF_RX_MODE_ADAPTIVE)
+    {
+      rv = VNET_API_ERROR_INVALID_VALUE;
+      goto out;
+    }
+
+  im->default_rx_mode = mode;
+
+out:
+  REPLY_MACRO (VL_API_SW_INTERFACE_SET_DEFAULT_RX_MODE_REPLY);
+}
+
+static void
+vl_api_sw_interface_get_default_rx_mode_t_handler (vl_api_sw_interface_get_default_rx_mode_t *mp)
+{
+  vl_api_sw_interface_get_default_rx_mode_reply_t *rmp;
+  vnet_main_t *vnm = vnet_get_main ();
+  vnet_interface_main_t *im = &vnm->interface_main;
+  int rv = 0;
+
+  REPLY_MACRO2 (VL_API_SW_INTERFACE_GET_DEFAULT_RX_MODE_REPLY,
+		({ rmp->mode = htonl (im->default_rx_mode); }));
 }
 
 static void vl_api_sw_interface_set_rx_mode_t_handler
@@ -1628,8 +1679,6 @@ vl_api_pcap_trace_on_t_handler (vl_api_pcap_trace_on_t *mp)
   vnet_pcap_dispatch_trace_args_t capture_args;
   int rv = 0;
 
-  VALIDATE_SW_IF_INDEX (mp);
-
   unformat_init_cstring (&filename, (char *) mp->filename);
   if (!unformat_user (&filename, unformat_vlib_tmpfile,
 		      &capture_args.filename))
@@ -1637,6 +1686,8 @@ vl_api_pcap_trace_on_t_handler (vl_api_pcap_trace_on_t *mp)
       rv = VNET_API_ERROR_ILLEGAL_NAME;
       goto out;
     }
+
+  VALIDATE_SW_IF_INDEX (mp);
 
   capture_args.rx_enable = mp->capture_rx;
   capture_args.tx_enable = mp->capture_tx;
@@ -1677,6 +1728,65 @@ vl_api_pcap_trace_off_t_handler (vl_api_pcap_trace_off_t *mp)
   rv = vnet_pcap_dispatch_trace_configure (&capture_args);
 
   REPLY_MACRO (VL_API_PCAP_TRACE_OFF_REPLY);
+}
+
+static void
+vl_api_sw_interface_set_link_speed_t_handler (vl_api_sw_interface_set_link_speed_t *mp)
+{
+  vl_api_sw_interface_set_link_speed_reply_t *rmp;
+  vnet_main_t *vnm = vnet_get_main ();
+  int rv = 0;
+  u32 sw_if_index, link_speed;
+
+  VALIDATE_SW_IF_INDEX (mp);
+
+  sw_if_index = ntohl (mp->sw_if_index);
+  link_speed = ntohl (mp->link_speed);
+
+  vnet_sw_interface_t *swif = vnet_get_sw_interface (vnm, sw_if_index);
+  clib_error_t *err = vnet_hw_interface_change_link_speed (vnm, swif->hw_if_index, link_speed);
+  if (err)
+    {
+      rv = -1;
+      clib_error_report (err);
+    }
+
+  BAD_SW_IF_INDEX_LABEL;
+  REPLY_MACRO (VL_API_SW_INTERFACE_SET_LINK_SPEED_REPLY);
+}
+
+static void
+vl_api_sw_interface_get_speed_capa_t_handler (vl_api_sw_interface_get_speed_capa_t *mp)
+{
+  vl_api_sw_interface_get_speed_capa_reply_t *rmp;
+  vnet_main_t *vnm = vnet_get_main ();
+  int rv = 0;
+  u32 sw_if_index;
+  u32 speeds[15];
+  u32 count = 0;
+
+  VALIDATE_SW_IF_INDEX (mp);
+
+  sw_if_index = ntohl (mp->sw_if_index);
+
+  vnet_sw_interface_t *swif = vnet_get_sw_interface (vnm, sw_if_index);
+  vnet_hw_interface_t *hw = vnet_get_hw_interface (vnm, swif->hw_if_index);
+
+#define _(name, bit, mbps)                                                                         \
+  if (hw->supported_link_speeds & bit)                                                             \
+    speeds[count++] = htonl ((u32) mbps * 1000);
+  foreach_vnet_hw_if_speed
+#undef _
+
+    BAD_SW_IF_INDEX_LABEL;
+  /* clang-format off */
+  REPLY_MACRO3 (VL_API_SW_INTERFACE_GET_SPEED_CAPA_REPLY,
+		count * sizeof (u32),
+  ({
+    rmp->count = htonl (count);
+    clib_memcpy_fast (rmp->speeds, speeds, count * sizeof (u32));
+  }));
+  /* clang-format on */
 }
 
 /*
@@ -1724,11 +1834,3 @@ interface_api_hookup (vlib_main_t * vm)
 }
 
 VLIB_API_INIT_FUNCTION (interface_api_hookup);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

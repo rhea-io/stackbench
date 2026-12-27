@@ -1,41 +1,10 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * main.c: Unix main routine
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* main.c: Unix main routine */
+
 #include <vlib/vlib.h>
 #include <vlib/unix/unix.h>
 #include <vlib/unix/plugin.h>
@@ -505,7 +474,7 @@ unix_config (vlib_main_t * vm, unformat_input_t * input)
     {
       char cwd[PATH_MAX];
       if (getcwd (cwd, PATH_MAX))
-	um->runtime_dir = format (um->runtime_dir, "%s", cwd);
+	um->runtime_dir = format (um->runtime_dir, "%s%c", cwd, 0);
     }
 
   if (um->runtime_dir == 0)
@@ -677,7 +646,7 @@ thread0 (uword arg)
 
   vlib_process_finish_switch_stack (vm);
 
-  unformat_init_command_line (&input, (char **) vgm->argv);
+  unformat_init_vector (&input, vec_dup (vgm->startup_config));
   i = vlib_main (vm, &input);
   unformat_free (&input);
 
@@ -705,7 +674,7 @@ vlib_thread_stack_init (uword thread_index)
 #endif
 
 int
-vlib_unix_main (int argc, char *argv[])
+vlib_unix_main (int argc, char *argv[], u8 *startup_config)
 {
   vlib_global_main_t *vgm = vlib_get_global_main ();
   vlib_main_t *vm = vlib_get_first_main (); /* one and only time for this! */
@@ -733,15 +702,18 @@ vlib_unix_main (int argc, char *argv[])
     vgm->exec_path = vgm->name = argv[0];
 
   vgm->argv = (u8 **) argv;
+  vgm->startup_config = startup_config;
 
   clib_time_init (&vm->clib_time);
 
   /* Turn on the event logger at the first possible moment */
   vgm->configured_elog_ring_size = 128 << 10;
-  elog_init (vlib_get_elog_main (), vgm->configured_elog_ring_size);
-  elog_enable_disable (vlib_get_elog_main (), 1);
+  vgm->elog_main =
+    clib_mem_alloc_aligned (sizeof (elog_main_t), CLIB_CACHE_LINE_BYTES);
+  elog_init (vgm->elog_main, vgm->configured_elog_ring_size);
+  elog_enable_disable (vgm->elog_main, 1);
 
-  unformat_init_command_line (&input, (char **) vgm->argv);
+  unformat_init_vector (&input, vec_dup (startup_config));
   if ((e = vlib_plugin_config (vm, &input)))
     {
       clib_error_report (e);
@@ -753,7 +725,7 @@ vlib_unix_main (int argc, char *argv[])
   if (i)
     return i;
 
-  unformat_init_command_line (&input, (char **) vgm->argv);
+  unformat_init_vector (&input, vec_dup (startup_config));
   if (vgm->init_functions_called == 0)
     vgm->init_functions_called = hash_create (0, /* value bytes */ 0);
   e = vlib_call_all_config_functions (vm, &input, 1 /* early */ );
@@ -779,11 +751,3 @@ vlib_unix_main (int argc, char *argv[])
 			      VLIB_THREAD_STACK_SIZE));
   return i;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

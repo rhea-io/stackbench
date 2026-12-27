@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 /**
@@ -133,6 +123,14 @@ typedef struct {
   u8 flags;
 
 #define LB_AS_FLAGS_USED 0x1
+
+  /**
+   * Weight for new-flow bucket allocation (0–100).
+   * 0 means the AS receives no new flows (drain); existing sessions
+   * continue via the per-CPU sticky hash table.
+   * Defaults to 100 on add. Proportional to sum of all weights in the VIP.
+   */
+  u8 weight;
 
   /**
    * Rotating timestamp of when LB_AS_FLAGS_USED flag was last set.
@@ -614,8 +612,9 @@ int lb_vip_find_index(ip46_address_t *prefix, u8 plen, u8 protocol,
 
 #define lb_vip_get_by_index(index) (pool_is_free_index(lb_main.vips, index)?NULL:pool_elt_at_index(lb_main.vips, index))
 
-int lb_vip_add_ass(u32 vip_index, ip46_address_t *addresses, u32 n);
+int lb_vip_add_ass (u32 vip_index, ip46_address_t *addresses, u32 n, u8 weight, u8 flush);
 int lb_vip_del_ass(u32 vip_index, ip46_address_t *addresses, u32 n, u8 flush);
+int lb_vip_set_as_weight (u32 vip_index, ip46_address_t *addr, u8 weight, u8 flush);
 int lb_flush_vip_as (u32 vip_index, u32 as_index);
 
 u32 lb_hash_time_now(vlib_main_t * vm);

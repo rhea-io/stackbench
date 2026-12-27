@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <svm/fifo_segment.h>
@@ -490,17 +480,18 @@ fs_chunk_size_is_valid (fifo_segment_header_t * fsh, u32 size)
 }
 
 svm_fifo_chunk_t *
-fs_try_alloc_multi_chunk (fifo_segment_header_t * fsh,
-			  fifo_segment_slice_t * fss, u32 data_bytes)
+fss_fl_try_alloc_multi_chunk (fifo_segment_header_t *fsh, fifo_segment_slice_t *fss, u32 data_bytes)
 {
   u32 fl_index, fl_size, n_alloc = 0, req_bytes = data_bytes;
   svm_fifo_chunk_t *c, *first = 0, *next;
 
   fl_index = fs_freelist_for_size (req_bytes);
-  if (fl_index > 0)
-    fl_index -= 1;
-
   fl_size = fs_freelist_index_to_size (fl_index);
+  if (fl_index > 0 && req_bytes <= fl_size)
+    {
+      fl_index -= 1;
+      fl_size >>= 1;
+    }
 
   while (req_bytes)
     {
@@ -656,63 +647,97 @@ fsh_try_alloc_fifo_hdr (fifo_segment_header_t *fsh, fifo_segment_slice_t *fss)
 }
 
 static svm_fifo_chunk_t *
-fsh_try_alloc_chunk (fifo_segment_header_t * fsh,
-		     fifo_segment_slice_t * fss, u32 data_bytes)
+fs_try_alloc_chunk_slow (fifo_segment_header_t *fsh, fifo_segment_slice_t *fss, u32 fl_index,
+			 u32 data_bytes)
 {
-  svm_fifo_chunk_t *c;
-  u32 fl_index;
+  u32 batch = FIFO_SEGMENT_ALLOC_BATCH_SIZE, chunk_sz;
+  svm_fifo_chunk_t *c = 0;
+  uword n_free;
 
-  fl_index = fs_freelist_for_size (data_bytes);
+  n_free = fsh_n_free_bytes (fsh);
+  chunk_sz = fs_freelist_index_to_size (fl_index);
 
-free_list:
-  c = fss_chunk_free_list_pop (fsh, fss, fl_index);
-  if (c)
+  if (data_bytes > chunk_sz && data_bytes <= fss_fl_chunk_bytes (fss))
     {
+      c = fss_fl_try_alloc_multi_chunk (fsh, fss, data_bytes);
+      if (c)
+	return c;
+    }
+
+  /* If segment still has enough space, try to allocate batch of max
+   * usable chunks. They're not necessarily large enough */
+  if (chunk_sz <= n_free)
+    {
+      batch = chunk_sz * batch <= n_free ? batch : 1;
+      if (fsh_try_alloc_chunk_batch (fsh, fss, fl_index, batch))
+	goto multi_chunk;
+
+      if (data_bytes > chunk_sz)
+	goto multi_chunk;
+
+      /* Request fits in one chunk, use newly allocated chunk */
+      c = fss_chunk_free_list_pop (fsh, fss, fl_index);
+      if (!c)
+	goto multi_chunk;
+
       c->next = 0;
-      fss_fl_chunk_bytes_sub (fss, fs_freelist_index_to_size (fl_index));
-      fsh_cached_bytes_sub (fsh, fs_freelist_index_to_size (fl_index));
+      fss_fl_chunk_bytes_sub (fss, chunk_sz);
+      fsh_cached_bytes_sub (fsh, chunk_sz);
+      return c;
     }
-  else
+
+multi_chunk:
+
+  /* Failed to allocate larger chunk, try to allocate multi-chunk
+   * that is close to what was actually requested */
+  if (data_bytes <= fss_fl_chunk_bytes (fss))
     {
-      u32 chunk_size, batch = FIFO_SEGMENT_ALLOC_BATCH_SIZE;
-      uword n_free;
-
-      chunk_size = fs_freelist_index_to_size (fl_index);
-      n_free = fsh_n_free_bytes (fsh);
-
-      if (chunk_size <= n_free)
-	{
-	  batch = chunk_size * batch <= n_free ? batch : 1;
-	  if (!fsh_try_alloc_chunk_batch (fsh, fss, fl_index, batch))
-	    goto free_list;
-	}
-      /* Failed to allocate larger chunk, try to allocate multi-chunk
-       * that is close to what was actually requested */
-      if (data_bytes <= fss_fl_chunk_bytes (fss))
-	{
-	  c = fs_try_alloc_multi_chunk (fsh, fss, data_bytes);
-	  if (c)
-	    goto done;
-	  batch = n_free / FIFO_SEGMENT_MIN_FIFO_SIZE;
-	  if (!batch || fsh_try_alloc_chunk_batch (fsh, fss, 0, batch))
-	    goto done;
-	}
-      if (data_bytes <= fss_fl_chunk_bytes (fss) + n_free)
-	{
-	  u32 min_size = FIFO_SEGMENT_MIN_FIFO_SIZE;
-	  if (n_free < min_size)
-	    goto done;
-	  batch = (data_bytes - fss_fl_chunk_bytes (fss)) / min_size;
-	  batch = clib_min (batch + 1, n_free / min_size);
-	  if (fsh_try_alloc_chunk_batch (fsh, fss, 0, batch))
-	    goto done;
-	  c = fs_try_alloc_multi_chunk (fsh, fss, data_bytes);
-	}
+      c = fss_fl_try_alloc_multi_chunk (fsh, fss, data_bytes);
+      if (c)
+	return c;
+      batch = n_free / FIFO_SEGMENT_MIN_FIFO_SIZE;
+      if (!batch || fsh_try_alloc_chunk_batch (fsh, fss, 0, batch))
+	return 0;
     }
 
-done:
+  if (data_bytes <= fss_fl_chunk_bytes (fss) + n_free)
+    {
+      u32 min_size = FIFO_SEGMENT_MIN_FIFO_SIZE;
+      if (n_free < min_size)
+	return 0;
+      batch = (data_bytes - fss_fl_chunk_bytes (fss)) / min_size;
+      batch = clib_min (batch + 1, n_free / min_size);
+      if (fsh_try_alloc_chunk_batch (fsh, fss, 0, batch))
+	return 0;
+      c = fss_fl_try_alloc_multi_chunk (fsh, fss, data_bytes);
+    }
 
   return c;
+}
+
+always_inline svm_fifo_chunk_t *
+fsh_try_alloc_chunk (fifo_segment_header_t *fsh, fifo_segment_slice_t *fss, u32 data_bytes)
+{
+  u32 fl_index, chunk_sz;
+  svm_fifo_chunk_t *c;
+
+  fl_index = fs_freelist_for_size (data_bytes);
+  chunk_sz = fs_freelist_index_to_size (fl_index);
+
+  /* If requested length less than max chunk size try free list */
+  if (PREDICT_TRUE (data_bytes <= chunk_sz))
+    {
+      c = fss_chunk_free_list_pop (fsh, fss, fl_index);
+      if (c)
+	{
+	  c->next = 0;
+	  fss_fl_chunk_bytes_sub (fss, chunk_sz);
+	  fsh_cached_bytes_sub (fsh, chunk_sz);
+	  return c;
+	}
+    }
+
+  return fs_try_alloc_chunk_slow (fsh, fss, fl_index, data_bytes);
 }
 
 /**
@@ -968,7 +993,6 @@ fifo_segment_free_fifo (fifo_segment_t * fs, svm_fifo_t * f)
 
   if (CLIB_DEBUG)
     {
-      sf->master_session_index = ~0;
       f->vpp_session_index = ~0;
       f->master_thread_index = ~0;
     }
@@ -1624,11 +1648,3 @@ format_fifo_segment (u8 * s, va_list * args)
 
   return s;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

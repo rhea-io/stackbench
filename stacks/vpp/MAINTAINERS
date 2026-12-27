@@ -54,6 +54,11 @@ I:	pmalloc
 M:	Damjan Marion <damarion@cisco.com>
 F:	src/vppinfra/pmalloc.[ch]
 
+VPPINFRA crypto
+I:	crypto-infra
+M:	Damjan Marion <damarion@cisco.com>
+F:	src/vppinfra/crypto/
+
 Vector Library
 I:	vlib
 M:	Dave Barach <vpp@barachs.net>
@@ -98,6 +103,12 @@ I:	policer
 M:	Neale Ranns <neale@graphiant.com>
 F:	src/vnet/policer/
 
+VNET Traffic Management
+I:	tm
+M:	Venkata Ravichandra Mynidi <vmynidi@marvell.com>
+M:	Alok Mishra <almishra@marvell.com>
+F:	src/vnet/tm/
+
 VNET New Device Drivers Infra
 I:	dev
 M:	Damjan Marion <damarion@cisco.com>
@@ -117,11 +128,11 @@ F:	src/plugins/af_packet
 
 VNET TAP Drivers
 I:	tap
-Y:	src/vnet/devices/tap/FEATURE.yaml
+Y:	src/plugins/tap/FEATURE.yaml
 M:	Damjan Marion <damarion@cisco.com>
 M:	Steven Luong <sluong@cisco.com>
 M:	Mohsin Kazmi <mohsin.kazmi14@gmail.com>
-F:	src/vnet/devices/tap/
+F:	src/plugins/tap/
 
 VNET Vhost User Driver
 I:	vhost
@@ -217,6 +228,36 @@ I:	span
 M:	N/A
 F:	src/vnet/span
 
+VNET StateFul Data Plane
+I:      sfdp
+M:      Mohammed Hawari <mohammed@hawari.fr>
+M:      Hadi Rayan Al-Sandid <halsandi@cisco.com>
+M:      Guillaume Solignac <gsoligna@cisco.com>
+M:      Ole Troan <otroan@employees.org>
+F:      src/vnet/sfdp/
+
+Plugin StateFul Data Plane Services
+I:      sfdp_services
+M:      Mohammed Hawari <mohammed@hawari.fr>
+M:      Hadi Rayan Al-Sandid <halsandi@cisco.com>
+M:      Guillaume Solignac <gsoligna@cisco.com>
+M:      Mohsin Kazmi <mohsin.kazmi14@gmail.com>
+F:      src/plugins/sfdp_services
+F:      src/plugins/sfdp_services/snort
+
+Plugin StateFul Data Plane Services Samples
+I:      sfdp_services_sample
+M:      Mohammed Hawari <mohammed@hawari.fr>
+M:      Hadi Rayan Al-Sandid <halsandi@cisco.com>
+M:      Guillaume Solignac <gsoligna@cisco.com>
+F:      src/plugins/sfdp_services_sample
+
+Plugin - Policer
+I:	policer
+M:	Neale Ranns <neale@graphiant.com>
+M:	Maxime Peim <maxime.peim@gmail.com>
+F:	src/plugins/policer/
+
 Plugin - Crypto - native
 I:	crypto-native
 M:	Damjan Marion <damarion@cisco.com>
@@ -258,7 +299,7 @@ F:	src/vnet/gso/
 Plugin - MAP
 I:	map
 Y:	src/plugins/map/FEATURE.yaml
-M:	Ole Troan <ot@cisco.com>
+M:	Ole Troan <otroan@employees.org>
 M:	Jon Loeliger <jdl@netgate.com>
 F:	src/plugins/map
 
@@ -302,11 +343,11 @@ I:	vxlan-gpe
 M:	Hongjun Ni <hongjun.ni@intel.com>
 F:	src/vnet/vxlan-gpe/
 
-VNET IPIP
+Plugin - IPIP
 I:	ipip
-Y:	src/vnet/ipip/FEATURE.yaml
+Y:	src/plugins/ipip/FEATURE.yaml
 M:	Ole Troan <otroan@employees.org>
-F:	src/vnet/ipip/
+F:	src/plugins/ipip/
 
 VNET tunnel
 I:	tunnel
@@ -394,36 +435,46 @@ F:	src/plugins/acl/
 
 Plugin - NAT
 I:	nat
-M:	Ole Troan <ot@cisco.com>
+M:	Ole Troan <otroan@employees.org>
 M:	Filip Varga <fivarga@cisco.com>
 M:	Klement Sekera <klement.sekera@gmail.com>
 F:	src/plugins/nat/
 
 Plugin - PNAT Static match and rewrite engine
 I:	pnat
-M:	Ole Troan <ot@cisco.com>
+M:	Ole Troan <otroan@employees.org>
 F:	src/plugins/nat/pnat/
 
-Plugin - AVF Device driver
-I:	avf
+Device drivers (new infra)
+I:	drivers
 M:	Damjan Marion <damarion@cisco.com>
-F:	src/plugins/avf/
+F:	src/drivers
 
-Plugin - IAVF Device driver
+Marvel Scalable mGig NICs Device driver
+I:	atlantic
+M:	Damjan Marion <dmarion@me.com>
+F:	src/drivers/atlantic/
+
+IAVF Device driver
 I:	iavf
 M:	Damjan Marion <damarion@cisco.com>
-F:	src/plugins/dev_iavf/
+F:	src/drivers/iavf/
 
-Plugin - Amazon Elastic Network Adapter (ENA) device driver
-I:	ena
+IGE Device driver
+I:	ige
 M:	Damjan Marion <damarion@cisco.com>
-F:	src/plugins/dev_ena/
+F:	src/drivers/ige/
 
-Plugin - Marvell Octeon device driver
+Marvell Armada device driver
+I:	armada
+M:	Damjan Marion <damarion@cisco.com>
+F:	src/drivers/armada/
+
+Marvell Octeon device driver
 I:	octeon
 M:	Monendra Singh Kushwaha <kmonendra@marvell.com>
 M:	Damjan Marion <damarion@cisco.com>
-F:	src/plugins/dev_octeon/
+F:	src/drivers/octeon/
 
 Plugin - Dispatch Trace PCAP
 I:	dispatch-trace
@@ -498,11 +549,6 @@ Plugin - memif device driver
 I:	memif
 M:	Damjan Marion <damarion@cisco.com>
 F:	src/plugins/memif/
-
-Plugin - Marvell Armada device driver
-I:	armada
-M:	Damjan Marion <damarion@cisco.com>
-F:	src/plugins/dev_armada/
 
 Plugin - performance counter
 I:	perfmon
@@ -655,7 +701,7 @@ F:	src/tools/vppapitrace/
 
 Binary API Compiler for C and C++
 I:	vapi
-M:	Ole Troan <ot@cisco.com>
+M:	Ole Troan <otroan@employees.org>
 F:	src/vpp-api/vapi
 
 Plugin - RDMA (ibverb) driver
@@ -672,6 +718,7 @@ M:	Dave Wallace <dwallacelf@gmail.com>
 M:	Florin Coras <fcoras@cisco.com>
 Y:	src/plugins/quic/FEATURE.yaml
 F:	src/plugins/quic/
+F:	src/plugins/quic_quicly/
 
 Plugin - snort plugin
 I:	snort
@@ -696,7 +743,7 @@ F:	src/vcl
 
 Statistics Segment
 I:	stats
-M:	Ole Troan <ot@cisco.com>
+M:	Ole Troan <otroan@employees.org>
 F:	src/vpp/stats/
 F:	src/vpp-api/client/stat_client.[ch]
 
@@ -708,9 +755,16 @@ M:	Aloys Augustin <aloaugus@cisco.com>
 M:	Nathan Skrzypczak <nathan.skrzypczak@gmail.com>
 F:	src/plugins/hs_apps/
 
+Plugin - VPP Perf
+I:	vperf
+M:	Florin Coras <fcoras@cisco.com>
+M:	Matus Fabian <matfabia@cisco.com>
+M:	Dave Wallace <dwallacelf@gmail.com>
+F:	src/plugins/vperf/
+
 Python binding for the VPP API
 I:	papi
-M:	Ole Troan <ot@cisco.com>
+M:	Ole Troan <otroan@employees.org>
 M:	Paul Vinciguerra <pvinci@vinciconsulting.com>
 F:	src/vpp-api/python
 
@@ -762,6 +816,13 @@ I:	cnat
 M:	Nathan Skrzypczak <nathan.skrzypczak@gmail.com>
 M:	Neale Ranns <neale@graphiant.com>
 F:	src/plugins/cnat
+
+Plugin - NPol
+I:	npol
+M:	Aloys Augustin <aloaugus@cisco.com>
+M:	Nathan Skrzypczak <nathan.skrzypczak@gmail.com>
+M:	Hedi Bouattour <hedibouattour2010@gmail.com>
+F:	src/plugins/npol/
 
 Plugin - Wireguard
 I:	wireguard
@@ -824,7 +885,13 @@ F:	src/plugins/hsi/
 Plugin - HTTP
 I:	http
 M:	Florin Coras <fcoras@cisco.com>
+M:	Matus Fabian <matfabia@cisco.com>
 F:	src/plugins/http
+
+Plugin - UDP Echo
+I:	udp-echo
+M:	Damjan Marion <damarion@cisco.com>
+F:	src/plugins/udp-echo/
 
 Plugin - Prom
 I:	prom
@@ -846,6 +913,11 @@ I:	tracenode
 M:	Maxime Peim <mpeim@cisco.com>
 F:	src/plugins/tracenode
 
+Plugin - Trace path
+I:	tracepath
+M:	Hadi Rayan Al-Sandid <halsandi@cisco.com>
+F:	src/plugins/tracepath
+
 Plugin - Packet Vector Tunnel Interface
 I:	pvti
 M:	Andrew Yourtchenko <ayourtch@gmail.com>
@@ -853,7 +925,7 @@ F:	src/plugins/pvti
 
 cJSON
 I:	cjson
-M:	Ole Troan <ot@cisco.com>
+M:	Ole Troan <otroan@employees.org>
 F:	src/vppinfra/cJSON.[ch]
 
 Auto SDL
@@ -864,12 +936,12 @@ F:	src/plugins/auto_sdl
 
 VAT2
 I:	vat2
-M:	Ole Troan <ot@cisco.com>
+M:	Ole Troan <otroan@employees.org>
 F:	src/vat2/
 
 VNET Ipfix Export
 I:	ipfix-export
-M:	Ole Troan <ot@cisco.com>
+M:	Ole Troan <otroan@employees.org>
 M:	Paul Atkins <patkins@graphiant.com>
 F:	src/vnet/ipfix-export/
 
@@ -888,15 +960,12 @@ Host stack test framework
 I:	hs-test
 M:	Florin Coras <fcoras@cisco.com>
 M:	Matus Fabian <matfabia@cisco.com>
-M:	Adrian Villin <avillin@cisco.com>
-F:	extras/hs-test
+F:	test/hs-test
 
-THE REST
-I:	misc
-M:	vpp-dev Mailing List <vpp-dev@fd.io>
-C:	Missing Maintainer
-F:	*
-F:	*/
+Kube test framework
+I:	kube-test
+M:	Florin Coras <fcoras@cisco.com>
+F:	extras/kube-test
 
 Netmap
 I:	netmap
@@ -908,3 +977,31 @@ I:	sflow
 M:	Pim van Pelt <pim@ipng.nl>
 M:	Neil McKee <neil.mckee@inmon.com>
 F:	src/plugins/sflow/
+
+Plugin - Shared Elog
+I:	selog
+M:	Mohammed Hawari <mohammed@hawari.fr>
+F:	src/plugins/selog
+
+Plugin - Soft RSS
+I:	soft-rss
+M:	Damjan Marion <damarion@cisco.com>
+F:	src/plugins/soft-rss/
+
+SASC
+I:	sasc
+M:	Ole Troan <otroan@employees.org>
+M:	Mohammed Hawari <mohammed@hawari.fr>
+F:	src/plugins/sasc/
+
+GitHub Actions
+I: gha
+M: Dave Wallace <dwallacelf@gmail.com>
+F: .github/
+
+THE REST
+I:	misc
+M:	vpp-dev Mailing List <vpp-dev@fd.io>
+C:	Missing Maintainer
+F:	*
+F:	*/

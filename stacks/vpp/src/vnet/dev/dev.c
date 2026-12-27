@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2023 Cisco Systems, Inc.
+ * Copyright (c) 2023-2026 Cisco Systems, Inc.
  */
 
 #include "vppinfra/pool.h"
@@ -8,12 +8,75 @@
 #include <vnet/dev/dev.h>
 #include <vnet/dev/log.h>
 #include <vnet/dev/counters.h>
+#include <vppinfra/unix.h>
+#include <dlfcn.h>
+#include <dirent.h>
 
 VLIB_REGISTER_LOG_CLASS (dev_log, static) = {
   .class_name = "dev",
 };
 
 vnet_dev_main_t vnet_dev_main = { .next_rx_queue_thread = 1 };
+
+static void
+vnet_dev_load_drivers (vlib_main_t *vm __clib_unused)
+{
+  u8 *path = 0;
+  char *p = 0;
+  u32 path_len = 0;
+  struct dirent *entry = 0;
+  DIR *dp = 0;
+
+  path = os_get_exec_path ();
+  vec_add1 (path, 0);
+  log_debug (0, "exec path is %s", path);
+  if ((p = strrchr ((char *) path, '/')) == 0)
+    goto done;
+  *p = 0;
+  if ((p = strrchr ((char *) path, '/')) == 0)
+    goto done;
+
+  vec_set_len (path, (u8 *) p - path);
+
+  path = format (path, "/" CLIB_LIB_DIR "/vpp_drivers");
+  path_len = vec_len (path);
+  vec_add1 (path, 0);
+
+  log_debug (0, "libpath is %s", path);
+
+  dp = opendir ((char *) path);
+  if (dp)
+    {
+      while ((entry = readdir (dp)))
+	{
+	  void *handle;
+	  char *ext;
+
+	  if (entry->d_type != DT_REG)
+	    continue;
+
+	  ext = strrchr (entry->d_name, '.');
+	  if (!ext || strncmp (ext, ".so", 3) != 0)
+	    {
+	      log_debug (0, "skipping %s, not .so", entry->d_name);
+	      continue;
+	    }
+	  vec_set_len (path, path_len);
+	  path = format (path, "/%s%c", entry->d_name, 0);
+
+	  handle = dlopen ((char *) path, RTLD_LAZY);
+	  if (!handle)
+	    {
+	      log_err (0, "failed to dlopen %s", path);
+	      continue;
+	    }
+	}
+      closedir (dp);
+    }
+
+done:
+  vec_free (path);
+}
 
 vnet_dev_bus_t *
 vnet_dev_find_device_bus (vlib_main_t *vm, vnet_dev_device_id_t id)
@@ -61,14 +124,13 @@ vnet_dev_alloc (vlib_main_t *vm, vnet_dev_device_id_t id,
   vnet_dev_main_t *dm = &vnet_dev_main;
   vnet_dev_t *dev = 0, **devp = 0;
 
-  dev = vnet_dev_alloc_with_data (sizeof (vnet_dev_t),
-				  driver->registration->device_data_sz);
+  dev = vnet_dev_alloc_with_data (sizeof (vnet_dev_t), driver->registration->device.data_sz);
 
   pool_get (dm->devices, devp);
   devp[0] = dev;
   dev->index = devp - dm->devices;
   dev->driver_index = driver->index;
-  dev->ops = driver->registration->ops;
+  dev->ops = driver->registration->device.ops;
   dev->bus_index = driver->bus_index;
   clib_memcpy (dev->device_id, id, sizeof (dev->device_id));
   hash_set (dm->device_index_by_id, dev->device_id, dev->index);
@@ -126,6 +188,7 @@ vnet_dev_deinit (vlib_main_t *vm, vnet_dev_t *dev)
 {
   ASSERT (dev->initialized == 1);
   vnet_dev_bus_t *bus;
+  vnet_dev_dma_mem_alloc_t *a;
 
   vnet_dev_validate (vm, dev);
 
@@ -140,6 +203,14 @@ vnet_dev_deinit (vlib_main_t *vm, vnet_dev_t *dev)
     bus->ops.device_close (vm, dev);
 
   vnet_dev_process_quit (vm, dev);
+
+  vec_foreach (a, dev->dma_allocs)
+    {
+      if (a->va)
+	bus->ops.dma_mem_free_fn (vm, dev, a->va);
+      vec_free (a->description);
+    }
+  vec_reset_length (dev->dma_allocs);
 
   dev->initialized = 0;
 }
@@ -156,11 +227,15 @@ vnet_dev_free (vlib_main_t *vm, vnet_dev_t *dev)
   foreach_vnet_dev_port (p, dev)
     vnet_dev_port_free (vm, p);
 
+  if (dev->ops.free)
+    dev->ops.free (vm, dev);
+
   vec_free (dev->description);
   pool_free (dev->ports);
   pool_free (dev->periodic_ops);
   hash_unset (dm->device_index_by_id, dev->device_id);
-  vnet_dev_arg_free (&dev->args);
+  clib_args_free (dev->args);
+  vec_free (dev->dma_allocs);
   pool_put_index (dm->devices, dev->index);
 }
 
@@ -195,24 +270,51 @@ vnet_dev_detach (vlib_main_t *vm, vnet_dev_t *dev)
 }
 
 vnet_dev_rv_t
-vnet_dev_dma_mem_alloc (vlib_main_t *vm, vnet_dev_t *dev, u32 size, u32 align,
-			void **pp)
+vnet_dev_dma_mem_alloc (vlib_main_t *vm, vnet_dev_t *dev, u32 size, u32 align, void **pp, char *fmt,
+			...)
 {
   vnet_dev_main_t *dm = &vnet_dev_main;
   vnet_dev_bus_t *bus = pool_elt_at_index (dm->buses, dev->bus_index);
   vnet_dev_rv_t rv;
+  void *p = 0;
+  vnet_dev_dma_mem_alloc_t *a = 0, *candidate;
+  va_list va;
 
   vnet_dev_validate (vm, dev);
 
   if (!bus->ops.dma_mem_alloc_fn)
     return VNET_DEV_ERR_NOT_SUPPORTED;
 
-  rv = bus->ops.dma_mem_alloc_fn (vm, dev, size, align, pp);
-  if (rv == VNET_DEV_OK)
-    log_debug (dev, "%u bytes va %p dma-addr 0x%lx numa %u align %u", size,
-	       *pp, vnet_dev_get_dma_addr (vm, dev, *pp), dev->numa_node,
-	       align);
-  return rv;
+  rv = bus->ops.dma_mem_alloc_fn (vm, dev, size, align, &p);
+  if (rv != VNET_DEV_OK)
+    {
+      log_err (dev, "DMA alloc failed (size %u align %u rv %d)", size, align,
+	       rv);
+      return rv;
+    }
+
+  *pp = p;
+  vec_foreach (candidate, dev->dma_allocs)
+    if (candidate->va == 0)
+      {
+	a = candidate;
+	break;
+      }
+  if (a == 0)
+    vec_add2 (dev->dma_allocs, a, 1);
+
+  va_start (va, fmt);
+  a->description = va_format (0, fmt, &va);
+  va_end (va);
+  a->va = p;
+  a->pa = vnet_dev_get_dma_addr (vm, dev, p);
+  a->size = size;
+  a->align = align ? align : CLIB_CACHE_LINE_BYTES;
+
+  log_debug (dev, "%v: %u bytes va %p dma-addr 0x%lx numa %u align %u", a->description, size, p,
+	     a->pa, dev->numa_node, align);
+
+  return VNET_DEV_OK;
 }
 
 void
@@ -220,13 +322,20 @@ vnet_dev_dma_mem_free (vlib_main_t *vm, vnet_dev_t *dev, void *p)
 {
   vnet_dev_main_t *dm = &vnet_dev_main;
   vnet_dev_bus_t *bus = pool_elt_at_index (dm->buses, dev->bus_index);
+  vnet_dev_dma_mem_alloc_t *a;
 
   vnet_dev_validate (vm, dev);
 
   if (p == 0 || !bus->ops.dma_mem_free_fn)
     return;
 
-  return bus->ops.dma_mem_free_fn (vm, dev, p);
+  vec_foreach (a, dev->dma_allocs)
+    if (a->va == p)
+      {
+	vec_free (a->description);
+	clib_memset (a, 0, sizeof (*a));
+	return bus->ops.dma_mem_free_fn (vm, dev, p);
+      }
 }
 
 clib_error_t *
@@ -324,7 +433,7 @@ vnet_dev_feature_update_cb (u32 sw_if_index, u8 arc_index, u8 is_enable,
 	  vm, rxq,
 	  (vnet_dev_rx_queue_rt_req_t){ .update_next_index = 1,
 					.update_feature_arc = 1 });
-      log_debug (port->dev, "runtime update requested due to chgange in "
+      log_debug (port->dev, "runtime update requested due to change in "
 			    "feature arc configuration");
     }
 }
@@ -341,6 +450,26 @@ sort_driver_registrations (void *a0, void *a1)
     return 1;
 
   return 0;
+}
+
+static void
+vnet_dev_call_driver_deinit (vlib_main_t *vm, vnet_dev_driver_t *driver)
+{
+  if (driver->initialized && driver->registration->driver.ops.deinit)
+    {
+      driver->registration->driver.ops.deinit (vm, driver);
+      driver->initialized = 0;
+    }
+}
+
+static void
+vnet_dev_deinit_initialized_drivers (vlib_main_t *vm)
+{
+  vnet_dev_main_t *dm = &vnet_dev_main;
+  vnet_dev_driver_t *driver;
+
+  vec_foreach (driver, dm->drivers)
+    vnet_dev_call_driver_deinit (vm, driver);
 }
 
 static clib_error_t *
@@ -368,6 +497,8 @@ vnet_dev_main_init (vlib_main_t *vm)
       log_debug (0, "bus '%s' registered", r->name);
     }
 
+  vnet_dev_load_drivers (vm);
+
   for (vnet_dev_driver_registration_t *r = dm->driver_registrations; r;
        r = r->next_registration)
     vec_add1 (drv, r);
@@ -379,6 +510,7 @@ vnet_dev_main_init (vlib_main_t *vm)
       vnet_dev_driver_t *driver;
       vnet_dev_bus_t *bus;
       vnet_device_class_t *dev_class;
+      vnet_dev_rv_t rv;
       int bus_index = -1;
 
       pool_foreach (bus, dm->buses)
@@ -395,9 +527,10 @@ vnet_dev_main_init (vlib_main_t *vm)
 
       pool_get_zero (dm->drivers, driver);
       driver->registration = r;
+      driver->description = r->description ? r->description : r->name;
       driver->index = driver - dm->drivers;
       driver->bus_index = bus_index;
-      driver->ops = r->ops;
+      driver->ops = r->device.ops;
       dev_class = clib_mem_alloc (sizeof (vnet_device_class_t));
       *dev_class = (vnet_device_class_t){
 	.name = r->name,
@@ -411,8 +544,22 @@ vnet_dev_main_init (vlib_main_t *vm)
 	.flow_ops_function = vnet_dev_flow_ops_fn,
 	.format_flow = format_vnet_dev_flow,
 	.set_rss_queues_function = vnet_dev_interface_set_rss_queues,
+	.set_link_speed_function = vnet_dev_port_set_link_speed,
       };
       driver->dev_class_index = vnet_register_device_class (vm, dev_class);
+
+      if (r->driver.ops.init)
+	{
+	  rv = r->driver.ops.init (vm, driver);
+	  if (rv != VNET_DEV_OK)
+	    {
+	      vnet_dev_deinit_initialized_drivers (vm);
+	      return clib_error_return (0, "driver '%s' init failed: %U", r->name,
+					format_vnet_dev_rv, rv);
+	    }
+	  driver->initialized = 1;
+	}
+
       log_debug (0, "driver '%s' registered on bus '%s'", r->name,
 		 bus->registration->name);
 
@@ -447,6 +594,15 @@ vnet_dev_main_init (vlib_main_t *vm)
 }
 
 VLIB_INIT_FUNCTION (vnet_dev_main_init);
+
+static clib_error_t *
+vnet_dev_main_exit (vlib_main_t *vm)
+{
+  vnet_dev_deinit_initialized_drivers (vm);
+  return 0;
+}
+
+VLIB_MAIN_LOOP_EXIT_FUNCTION (vnet_dev_main_exit);
 
 clib_error_t *
 vnet_dev_num_workers_change (vlib_main_t *vm)

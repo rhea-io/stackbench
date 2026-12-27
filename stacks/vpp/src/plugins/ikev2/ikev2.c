@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vlib/vlib.h>
@@ -23,10 +13,10 @@
 #include <vnet/udp/udp.h>
 #include <vnet/ipsec/ipsec.h>
 #include <vnet/ipsec/ipsec_tun.h>
-#include <vnet/ipip/ipip.h>
 #include <plugins/ikev2/ikev2.h>
 #include <plugins/ikev2/ikev2_priv.h>
 #include <plugins/dns/dns.h>
+#include <plugins/ipip/ipip_types.h>
 #include <openssl/sha.h>
 #include <vnet/ipsec/ipsec_punt.h>
 #include <plugins/ikev2/ikev2.api_enum.h>
@@ -40,11 +30,7 @@ ikev2_main_t ikev2_main;
 static int ikev2_delete_tunnel_interface (vnet_main_t * vnm,
 					  ikev2_sa_t * sa,
 					  ikev2_child_sa_t * child);
-
-#define ikev2_set_state(sa, v, ...) do { \
-    (sa)->state = v; \
-    ikev2_elog_sa_state("ispi %lx SA state changed to " #v __VA_ARGS__, sa->ispi); \
-  } while(0);
+static_always_inline int ikev2_encr_is_aead (ikev2_transform_encr_type_t encr_type);
 
 typedef struct
 {
@@ -98,7 +84,6 @@ format_ikev2_gen_sa_error (u8 * s, va_list * args)
 typedef enum
 {
   IKEV2_NEXT_IP4_LOOKUP,
-  IKEV2_NEXT_IP4_HANDOFF,
   IKEV2_NEXT_IP4_ERROR_DROP,
   IKEV2_IP4_N_NEXT,
 } ikev2_ip4_next_t;
@@ -106,10 +91,93 @@ typedef enum
 typedef enum
 {
   IKEV2_NEXT_IP6_LOOKUP,
-  IKEV2_NEXT_IP6_HANDOFF,
   IKEV2_NEXT_IP6_ERROR_DROP,
   IKEV2_IP6_N_NEXT,
 } ikev2_ip6_next_t;
+
+typedef enum
+{
+  IKEV2_ERROR_HANDOFF_CONGESTION_DROP = IKEV2_N_ERROR,
+  IKEV2_NODE_N_ERROR,
+} ikev2_node_error_t;
+
+static vlib_error_desc_t ikev2_node_error_counters[] = {
+  [IKEV2_ERROR_PROCESSED] = {
+    .name = "processed",
+    .desc = "packets processed",
+    .severity = VL_COUNTER_SEVERITY_INFO,
+  },
+  [IKEV2_ERROR_IKE_SA_INIT_RETRANSMIT] = {
+    .name = "ike_sa_init_retransmit",
+    .desc = "IKE SA INIT retransmit",
+    .severity = VL_COUNTER_SEVERITY_INFO,
+  },
+  [IKEV2_ERROR_IKE_SA_INIT_IGNORE] = {
+    .name = "ike_sa_init_ignore",
+    .desc = "IKE_SA_INIT ignore (IKE SA already auth)",
+    .severity = VL_COUNTER_SEVERITY_ERROR,
+  },
+  [IKEV2_ERROR_IKE_REQ_RETRANSMIT] = {
+    .name = "ike_req_retransmit",
+    .desc = "IKE request retransmit",
+    .severity = VL_COUNTER_SEVERITY_ERROR,
+  },
+  [IKEV2_ERROR_IKE_REQ_IGNORE] = {
+    .name = "ike_req_ignore",
+    .desc = "IKE request ignore (old msgid)",
+    .severity = VL_COUNTER_SEVERITY_ERROR,
+  },
+  [IKEV2_ERROR_NOT_IKEV2] = {
+    .name = "not_ikev2",
+    .desc = "Non IKEv2 packets received",
+    .severity = VL_COUNTER_SEVERITY_ERROR,
+  },
+  [IKEV2_ERROR_BAD_LENGTH] = {
+    .name = "bad_length",
+    .desc = "Bad packet length",
+    .severity = VL_COUNTER_SEVERITY_ERROR,
+  },
+  [IKEV2_ERROR_MALFORMED_PACKET] = {
+    .name = "malformed_packet",
+    .desc = "Malformed packet",
+    .severity = VL_COUNTER_SEVERITY_ERROR,
+  },
+  [IKEV2_ERROR_NO_BUFF_SPACE] = {
+    .name = "no_buff_space",
+    .desc = "No buffer space",
+    .severity = VL_COUNTER_SEVERITY_ERROR,
+  },
+  [IKEV2_ERROR_KEEPALIVE] = {
+    .name = "keepalive",
+    .desc = "IKE keepalive messages received",
+    .severity = VL_COUNTER_SEVERITY_INFO,
+  },
+  [IKEV2_ERROR_REKEY_REQ] = {
+    .name = "rekey_req",
+    .desc = "IKE rekey requests received",
+    .severity = VL_COUNTER_SEVERITY_INFO,
+  },
+  [IKEV2_ERROR_INIT_SA_REQ] = {
+    .name = "init_sa_req",
+    .desc = "IKE EXCHANGE SA requests received",
+    .severity = VL_COUNTER_SEVERITY_INFO,
+  },
+  [IKEV2_ERROR_IKE_AUTH_REQ] = {
+    .name = "ike_auth_req",
+    .desc = "IKE AUTH SA requests received",
+    .severity = VL_COUNTER_SEVERITY_INFO,
+  },
+  [IKEV2_ERROR_HANDOFF] = {
+    .name = "handoff",
+    .desc = "IKE packets handoff",
+    .severity = VL_COUNTER_SEVERITY_INFO,
+  },
+  [IKEV2_ERROR_HANDOFF_CONGESTION_DROP] = {
+    .name = "handoff_congestion_drop",
+    .desc = "IKE packets dropped due to handoff congestion",
+    .severity = VL_COUNTER_SEVERITY_ERROR,
+  },
+};
 
 typedef u32 ikev2_non_esp_marker;
 
@@ -143,12 +211,19 @@ ikev2_find_transform_data (ikev2_sa_transform_t * t)
 
     if (td->type == IKEV2_TRANSFORM_TYPE_ENCR)
       {
-	if (vec_len (t->attrs) != 4 || t->attrs[0] != 0x80
-	    || t->attrs[1] != 14)
-	  continue;
+	if (td->key_len == 0)
+	  {
+	    if (vec_len (t->attrs) != 0)
+	      continue;
+	  }
+	else
+	  {
+	    if (vec_len (t->attrs) != 4 || t->attrs[0] != 0x80 || t->attrs[1] != 14)
+	      continue;
 
-	if (((t->attrs[2] << 8 | t->attrs[3]) / 8) != td->key_len)
-	  continue;
+	    if (((t->attrs[2] << 8 | t->attrs[3]) / 8) != td->key_len)
+	      continue;
+	  }
       }
     return td;
   }
@@ -345,7 +420,41 @@ ikev2_sa_free_all_vec (ikev2_sa_t * sa)
 
   vec_free (sa->del);
 
+  /* free rekey internal fields */
+  ikev2_rekey_t *r;
+  vec_foreach (r, sa->rekey)
+    {
+    ikev2_sa_free_proposal_vector (&r->i_proposal);
+    ikev2_sa_free_proposal_vector (&r->r_proposal);
+    vec_free (r->tsi);
+    vec_free (r->tsr);
+    }
   vec_free (sa->rekey);
+
+  /* free new_child internal fields */
+  vec_foreach (r, sa->new_child)
+    {
+    ikev2_sa_free_proposal_vector (&r->i_proposal);
+    ikev2_sa_free_proposal_vector (&r->r_proposal);
+    vec_free (r->tsi);
+    vec_free (r->tsr);
+    }
+  vec_free (sa->new_child);
+
+  /* free sa_rekey internal fields */
+  ikev2_sa_rekey_t *sr;
+  vec_foreach (sr, sa->sa_rekey)
+    {
+    vec_free (sr->i_nonce);
+    vec_free (sr->r_nonce);
+    vec_free (sr->dh_shared_key);
+    vec_free (sr->dh_private_key);
+    vec_free (sr->i_dh_data);
+    vec_free (sr->r_dh_data);
+    ikev2_sa_free_proposal_vector (&sr->i_proposals);
+    ikev2_sa_free_proposal_vector (&sr->r_proposals);
+    }
+  vec_free (sa->sa_rekey);
 
   vec_free (sa->last_sa_init_req_packet_data);
   vec_free (sa->last_sa_init_res_packet_data);
@@ -356,17 +465,18 @@ ikev2_sa_free_all_vec (ikev2_sa_t * sa)
 }
 
 static void
-ikev2_delete_sa (ikev2_main_per_thread_data_t * ptd, ikev2_sa_t * sa)
+ikev2_delete_sa (ikev2_sa_t *sa)
 {
+  ikev2_main_t *km = &ikev2_main;
   uword *p;
 
   ikev2_sa_free_all_vec (sa);
 
-  p = hash_get (ptd->sa_by_rspi, sa->rspi);
+  p = hash_get (km->sa_by_rspi, sa->rspi);
   if (p)
     {
-      hash_unset (ptd->sa_by_rspi, sa->rspi);
-      pool_put (ptd->sas, sa);
+    hash_unset (km->sa_by_rspi, sa->rspi);
+    pool_put (km->sas, sa);
     }
 }
 
@@ -501,7 +611,8 @@ ikev2_calc_keys_internal (ikev2_sa_t *sa, u8 *skeyseed)
 
   if (tr_integ)
     integ_key_len = tr_integ->key_len;
-  else
+
+  if (!tr_integ || tr_encr->encr_type == IKEV2_TRANSFORM_ENCR_TYPE_AES_CTR)
     salt_len = sizeof (u32);
 
   vec_append (s, sa->i_nonce);
@@ -610,6 +721,7 @@ ikev2_calc_child_keys (ikev2_sa_t *sa, ikev2_child_sa_t *child, u8 kex)
   u8 *s = 0;
   u16 integ_key_len = 0;
   u8 salt_len = 0;
+  int is_gmac = 0;
 
   ikev2_sa_transform_t *tr_prf, *ctr_encr, *ctr_integ;
   tr_prf =
@@ -620,8 +732,14 @@ ikev2_calc_child_keys (ikev2_sa_t *sa, ikev2_child_sa_t *child, u8 kex)
     ikev2_sa_get_td_for_type (child->r_proposals, IKEV2_TRANSFORM_TYPE_INTEG);
 
   if (ctr_integ)
-    integ_key_len = ctr_integ->key_len;
-  else
+    {
+      integ_key_len = ctr_integ->key_len;
+      is_gmac = ctr_integ->integ_type == IKEV2_TRANSFORM_INTEG_TYPE_AUTH_AES_128_GMAC ||
+		ctr_integ->integ_type == IKEV2_TRANSFORM_INTEG_TYPE_AUTH_AES_192_GMAC ||
+		ctr_integ->integ_type == IKEV2_TRANSFORM_INTEG_TYPE_AUTH_AES_256_GMAC;
+    }
+
+  if (!ctr_integ || ctr_encr->encr_type == IKEV2_TRANSFORM_ENCR_TYPE_AES_CTR || is_gmac)
     salt_len = sizeof (u32);
 
   if (kex)
@@ -630,7 +748,7 @@ ikev2_calc_child_keys (ikev2_sa_t *sa, ikev2_child_sa_t *child, u8 kex)
   vec_append (s, sa->r_nonce);
   /* calculate PRFplus */
   u8 *keymat;
-  int len = ctr_encr->key_len * 2 + integ_key_len * 2 + salt_len * 2;
+  int len = (ctr_encr->key_len + salt_len) * 2 + integ_key_len * 2;
 
   keymat = ikev2_calc_prfplus (tr_prf, sa->sk_d, s, len);
 
@@ -641,6 +759,12 @@ ikev2_calc_child_keys (ikev2_sa_t *sa, ikev2_child_sa_t *child, u8 kex)
   clib_memcpy_fast (child->sk_ei, keymat + pos, ctr_encr->key_len);
   pos += ctr_encr->key_len;
 
+  if (salt_len)
+    {
+      clib_memcpy (&child->salt_ei, keymat + pos, salt_len);
+      pos += salt_len;
+    }
+
   if (ctr_integ)
     {
       /* SK_ai */
@@ -648,16 +772,17 @@ ikev2_calc_child_keys (ikev2_sa_t *sa, ikev2_child_sa_t *child, u8 kex)
       clib_memcpy_fast (child->sk_ai, keymat + pos, ctr_integ->key_len);
       pos += ctr_integ->key_len;
     }
-  else
-    {
-      clib_memcpy (&child->salt_ei, keymat + pos, salt_len);
-      pos += salt_len;
-    }
 
   /* SK_er */
   child->sk_er = vec_new (u8, ctr_encr->key_len);
   clib_memcpy_fast (child->sk_er, keymat + pos, ctr_encr->key_len);
   pos += ctr_encr->key_len;
+
+  if (salt_len)
+    {
+      clib_memcpy (&child->salt_er, keymat + pos, salt_len);
+      pos += salt_len;
+    }
 
   if (ctr_integ)
     {
@@ -665,11 +790,6 @@ ikev2_calc_child_keys (ikev2_sa_t *sa, ikev2_child_sa_t *child, u8 kex)
       child->sk_ar = vec_new (u8, integ_key_len);
       clib_memcpy_fast (child->sk_ar, keymat + pos, integ_key_len);
       pos += integ_key_len;
-    }
-  else
-    {
-      clib_memcpy (&child->salt_er, keymat + pos, salt_len);
-      pos += salt_len;
     }
 
   ASSERT (pos == len);
@@ -702,7 +822,7 @@ ikev2_parse_ke_payload (const void *p, u32 rlen, ikev2_sa_t * sa,
   ASSERT (plen >= sizeof (*ke) && plen <= rlen);
   if (sizeof (*ke) > rlen)
     {
-      ikev2_elog_error ("KE: packet too small");
+      log_err ("KE: packet too small");
       return 0;
     }
 
@@ -722,7 +842,7 @@ ikev2_parse_nonce_payload (const void *p, u32 rlen, const u8 **nonce)
   ASSERT (len >= 16 && len <= 256);
   if (PREDICT_FALSE (len < 16 || len > 256))
     {
-      ikev2_elog_error ("NONCE: bad size");
+      log_err ("NONCE: bad size");
       return 0;
     }
   *nonce = ikep->payload;
@@ -735,13 +855,13 @@ ikev2_check_payload_length (const ike_payload_header_t * ikep, int rlen,
 {
   if (sizeof (*ikep) > rlen)
     {
-      ikev2_elog_error ("payload: packet too small");
+      log_err ("payload: packet too small");
       return 0;
     }
   *plen = clib_net_to_host_u16 (ikep->length);
   if (*plen < sizeof (*ikep) || *plen > rlen)
     {
-      ikev2_elog_error ("payload: bad size");
+      log_err ("payload: bad size");
       return 0;
     }
   return 1;
@@ -756,11 +876,14 @@ ikev2_process_sa_init_req (vlib_main_t *vm, ikev2_sa_t *sa, ike_header_t *ike,
   ike_payload_header_t *ikep;
   u16 plen;
 
-  ikev2_elog_exchange ("ispi %lx rspi %lx IKE_INIT request received "
-		       "from ", clib_net_to_host_u64 (ike->ispi),
-		       clib_net_to_host_u64 (ike->rspi),
-		       ip_addr_v4 (&sa->iaddr).as_u32,
-		       ip_addr_version (&sa->iaddr) == AF_IP4);
+  if (ip_addr_version (&sa->iaddr) == AF_IP4)
+    log_debug ("ispi %lx rspi %lx IKE_INIT request received from %U",
+	       clib_net_to_host_u64 (ike->ispi), clib_net_to_host_u64 (ike->rspi),
+	       format_ip4_address, &ip_addr_v4 (&sa->iaddr));
+  else
+    log_debug ("ispi %lx rspi %lx IKE_INIT request received from %U",
+	       clib_net_to_host_u64 (ike->ispi), clib_net_to_host_u64 (ike->rspi),
+	       format_ip6_address, &ip_addr_v6 (&sa->iaddr));
 
   sa->ispi = clib_net_to_host_u64 (ike->ispi);
   sa->sw_if_index = sw_if_index;
@@ -771,7 +894,7 @@ ikev2_process_sa_init_req (vlib_main_t *vm, ikev2_sa_t *sa, ike_header_t *ike,
 
   if (len < sizeof (*ike))
     {
-      ikev2_elog_error ("IKE_INIT request too small");
+      log_err ("IKE_INIT request too small");
       return 0;
     }
 
@@ -808,6 +931,8 @@ ikev2_process_sa_init_req (vlib_main_t *vm, ikev2_sa_t *sa, ike_header_t *ike,
 	{
 	  ikev2_notify_t *n =
 	    ikev2_parse_notify_payload (ikep, current_length);
+	  if (!n)
+	    return 0;
 	  if (n->msg_type == IKEV2_NOTIFY_MSG_NAT_DETECTION_SOURCE_IP)
 	    {
 	      u8 *src_sha = ikev2_compute_nat_sha1 (ike->ispi, 0, &sa->iaddr,
@@ -816,8 +941,7 @@ ikev2_process_sa_init_req (vlib_main_t *vm, ikev2_sa_t *sa, ike_header_t *ike,
 		{
 		  if (sa->natt_state == IKEV2_NATT_ENABLED)
 		    sa->natt_state = IKEV2_NATT_ACTIVE;
-		  ikev2_elog_uint (IKEV2_LOG_DEBUG, "ispi %lx initiator"
-				   " behind NAT", sa->ispi);
+		  log_debug ("ispi %lx initiator behind NAT", sa->ispi);
 		}
 	      vec_free (src_sha);
 	    }
@@ -830,8 +954,7 @@ ikev2_process_sa_init_req (vlib_main_t *vm, ikev2_sa_t *sa, ike_header_t *ike,
 		{
 		  if (sa->natt_state == IKEV2_NATT_ENABLED)
 		    sa->natt_state = IKEV2_NATT_ACTIVE;
-		  ikev2_elog_uint (IKEV2_LOG_DEBUG, "ispi %lx responder"
-				   " (self) behind NAT", sa->ispi);
+		  log_debug ("ispi %lx responder (self) behind NAT", sa->ispi);
 		}
 	      vec_free (dst_sha);
 	    }
@@ -843,11 +966,11 @@ ikev2_process_sa_init_req (vlib_main_t *vm, ikev2_sa_t *sa, ike_header_t *ike,
 	}
       else
 	{
-	  ikev2_elog_uint (IKEV2_LOG_ERROR, "Unknown payload! type=%d",
-			   payload);
+	  log_err ("Unknown payload! type=%d", payload);
 	  if (ikep->flags & IKEV2_PAYLOAD_FLAG_CRITICAL)
 	    {
-	      ikev2_set_state (sa, IKEV2_STATE_NOTIFY_AND_DELETE);
+	      sa->state = IKEV2_STATE_NOTIFY_AND_DELETE;
+	      log_debug ("ispi %lx SA state changed to NOTIFY_AND_DELETE", sa->ispi);
 	      sa->unsupported_cp = payload;
 	      return 0;
 	    }
@@ -857,7 +980,8 @@ ikev2_process_sa_init_req (vlib_main_t *vm, ikev2_sa_t *sa, ike_header_t *ike,
       p += plen;
     }
 
-  ikev2_set_state (sa, IKEV2_STATE_SA_INIT);
+  sa->state = IKEV2_STATE_SA_INIT;
+  log_debug ("ispi %lx SA state changed to SA_INIT", sa->ispi);
   return 1;
 }
 
@@ -874,10 +998,12 @@ ikev2_process_sa_init_resp (vlib_main_t * vm,
   sa->ispi = clib_net_to_host_u64 (ike->ispi);
   sa->rspi = clib_net_to_host_u64 (ike->rspi);
 
-  ikev2_elog_exchange ("ispi %lx rspi %lx IKE_INIT response received "
-		       "from ", sa->ispi, sa->rspi,
-		       ip_addr_v4 (&sa->raddr).as_u32,
-		       ip_addr_version (&sa->raddr) == AF_IP4);
+  if (ip_addr_version (&sa->raddr) == AF_IP4)
+    log_debug ("ispi %lx rspi %lx IKE_INIT response received from %U", sa->ispi, sa->rspi,
+	       format_ip4_address, &ip_addr_v4 (&sa->raddr));
+  else
+    log_debug ("ispi %lx rspi %lx IKE_INIT response received from %U", sa->ispi, sa->rspi,
+	       format_ip6_address, &ip_addr_v6 (&sa->raddr));
 
   /* store whole IKE payload - needed for PSK auth */
   vec_reset_length (sa->last_sa_init_res_packet_data);
@@ -885,7 +1011,7 @@ ikev2_process_sa_init_resp (vlib_main_t * vm,
 
   if (sizeof (*ike) > len)
     {
-      ikev2_elog_error ("IKE_INIT response too small");
+      log_err ("IKE_INIT response too small");
       return;
     }
 
@@ -903,7 +1029,8 @@ ikev2_process_sa_init_resp (vlib_main_t * vm,
 	  sa->r_proposals = ikev2_parse_sa_payload (ikep, current_length);
 	  if (sa->r_proposals)
 	    {
-	      ikev2_set_state (sa, IKEV2_STATE_SA_INIT);
+	      sa->state = IKEV2_STATE_SA_INIT;
+	      log_debug ("ispi %lx SA state changed to SA_INIT", sa->ispi);
 	      ike->msgid =
 		clib_host_to_net_u32 (clib_net_to_host_u32 (ike->msgid) + 1);
 	    }
@@ -928,6 +1055,8 @@ ikev2_process_sa_init_resp (vlib_main_t * vm,
 	{
 	  ikev2_notify_t *n =
 	    ikev2_parse_notify_payload (ikep, current_length);
+	  if (!n)
+	    return;
 	  if (n->msg_type == IKEV2_NOTIFY_MSG_NAT_DETECTION_SOURCE_IP)
 	    {
 	      u8 *src_sha = ikev2_compute_nat_sha1 (ike->ispi, ike->rspi,
@@ -935,8 +1064,7 @@ ikev2_process_sa_init_resp (vlib_main_t * vm,
 						    udp->src_port);
 	      if (clib_memcmp (src_sha, n->data, vec_len (src_sha)))
 		{
-		  ikev2_elog_uint (IKEV2_LOG_DEBUG, "ispi %lx responder"
-				   " behind NAT, unsupported", sa->ispi);
+		  log_debug ("ispi %lx responder behind NAT, unsupported", sa->ispi);
 		}
 	      vec_free (src_sha);
 	    }
@@ -950,8 +1078,7 @@ ikev2_process_sa_init_resp (vlib_main_t * vm,
 		{
 		  if (sa->natt_state == IKEV2_NATT_ENABLED)
 		    sa->natt_state = IKEV2_NATT_ACTIVE;
-		  ikev2_elog_uint (IKEV2_LOG_DEBUG, "ispi %lx initiator"
-				   " (self) behind NAT", sa->ispi);
+		  log_debug ("ispi %lx initiator (self) behind NAT", sa->ispi);
 		}
 	      vec_free (dst_sha);
 	    }
@@ -963,11 +1090,11 @@ ikev2_process_sa_init_resp (vlib_main_t * vm,
 	}
       else
 	{
-	  ikev2_elog_uint (IKEV2_LOG_ERROR, "Unknown payload! type=%d",
-			   payload);
+	  log_err ("Unknown payload! type=%d", payload);
 	  if (ikep->flags & IKEV2_PAYLOAD_FLAG_CRITICAL)
 	    {
-	      ikev2_set_state (sa, IKEV2_STATE_NOTIFY_AND_DELETE);
+	      sa->state = IKEV2_STATE_NOTIFY_AND_DELETE;
+	      log_debug ("ispi %lx SA state changed to NOTIFY_AND_DELETE", sa->ispi);
 	      sa->unsupported_cp = payload;
 	      return;
 	    }
@@ -982,7 +1109,6 @@ static u8 *
 ikev2_decrypt_sk_payload (ikev2_sa_t * sa, ike_header_t * ike,
 			  u8 * payload, u32 rlen, u32 * out_len)
 {
-  ikev2_main_per_thread_data_t *ptd = ikev2_get_per_thread_data ();
   int p = 0;
   u8 last_payload = 0, *hmac = 0, *plaintext = 0;
   ike_payload_header_t *ikep = 0;
@@ -994,7 +1120,7 @@ ikev2_decrypt_sk_payload (ikev2_sa_t * sa, ike_header_t * ike,
     ikev2_sa_get_td_for_type (sa->r_proposals, IKEV2_TRANSFORM_TYPE_INTEG);
   tr_encr =
     ikev2_sa_get_td_for_type (sa->r_proposals, IKEV2_TRANSFORM_TYPE_ENCR);
-  int is_aead = tr_encr->encr_type == IKEV2_TRANSFORM_ENCR_TYPE_AES_GCM_16;
+  int is_aead = ikev2_encr_is_aead (tr_encr->encr_type);
 
   if (((!sa->sk_ar || !sa->sk_ai) && !is_aead) || (!sa->sk_ei || !sa->sk_er))
     return 0;
@@ -1017,8 +1143,7 @@ ikev2_decrypt_sk_payload (ikev2_sa_t * sa, ike_header_t * ike,
 	}
       else
 	{
-	  ikev2_elog_uint (IKEV2_LOG_ERROR, "Unknown payload! type=%d",
-			   *payload);
+	  log_err ("Unknown payload! type=%d", *payload);
 	  if (ikep->flags & IKEV2_PAYLOAD_FLAG_CRITICAL)
 	    {
 	      sa->unsupported_cp = *payload;
@@ -1032,7 +1157,7 @@ ikev2_decrypt_sk_payload (ikev2_sa_t * sa, ike_header_t * ike,
 
   if (last_payload != IKEV2_PAYLOAD_SK)
     {
-      ikev2_elog_error ("Last payload must be SK");
+      log_err ("Last payload must be SK");
       return 0;
     }
 
@@ -1046,8 +1171,7 @@ ikev2_decrypt_sk_payload (ikev2_sa_t * sa, ike_header_t * ike,
       u32 aad_len = ikep->payload - aad;
       u8 *tag = ikep->payload + plen;
 
-      int rc = ikev2_decrypt_aead_data (ptd, sa, tr_encr, ikep->payload,
-					plen, aad, aad_len, tag, &dlen);
+      int rc = ikev2_decrypt_aead_data (sa, tr_encr, ikep->payload, plen, aad, aad_len, tag, &dlen);
       if (rc)
 	{
 	  *out_len = dlen;
@@ -1070,14 +1194,13 @@ ikev2_decrypt_sk_payload (ikev2_sa_t * sa, ike_header_t * ike,
 
       if (clib_memcmp (hmac, &ikep->payload[plen], tr_integ->key_trunc))
 	{
-	  ikev2_elog_error ("message integrity check failed");
+	  log_err ("message integrity check failed");
 	  vec_free (hmac);
 	  return 0;
 	}
       vec_free (hmac);
 
-      int rc = ikev2_decrypt_data (ptd, sa, tr_encr, ikep->payload, plen,
-				   &dlen);
+      int rc = ikev2_decrypt_data (sa, tr_encr, ikep->payload, plen, &dlen);
       if (rc)
 	{
 	  *out_len = dlen;
@@ -1104,8 +1227,7 @@ ikev2_is_id_equal (const ikev2_id_t *i1, const ikev2_id_t *i2)
 }
 
 static void
-ikev2_initial_contact_cleanup_internal (ikev2_main_per_thread_data_t * ptd,
-					ikev2_sa_t * sa)
+ikev2_initial_contact_cleanup_internal (ikev2_sa_t *sa)
 {
   ikev2_main_t *km = &ikev2_main;
   ikev2_sa_t *tmp;
@@ -1113,23 +1235,23 @@ ikev2_initial_contact_cleanup_internal (ikev2_main_per_thread_data_t * ptd,
   ikev2_child_sa_t *c;
 
   /* find old IKE SAs with the same authenticated identity */
-  pool_foreach (tmp, ptd->sas)  {
-    if (!ikev2_is_id_equal (&tmp->i_id, &sa->i_id)
-        || !ikev2_is_id_equal(&tmp->r_id, &sa->r_id))
-      continue;
+  pool_foreach (tmp, km->sas)
+    {
+      if (!ikev2_is_id_equal (&tmp->i_id, &sa->i_id) || !ikev2_is_id_equal (&tmp->r_id, &sa->r_id))
+	continue;
 
-    if (sa->rspi != tmp->rspi)
-      vec_add1(delete, tmp - ptd->sas);
-  }
+      if (sa->rspi != tmp->rspi)
+	vec_add1 (delete, tmp - km->sas);
+    }
 
   for (i = 0; i < vec_len (delete); i++)
     {
-      tmp = pool_elt_at_index (ptd->sas, delete[i]);
+      tmp = pool_elt_at_index (km->sas, delete[i]);
       vec_foreach (c, tmp->childs)
       {
-	ikev2_delete_tunnel_interface (km->vnet_main, tmp, c);
+	  ikev2_delete_tunnel_interface (vnet_get_main (), tmp, c);
       }
-      ikev2_delete_sa (ptd, tmp);
+      ikev2_delete_sa (tmp);
     }
 
   vec_free (delete);
@@ -1137,23 +1259,12 @@ ikev2_initial_contact_cleanup_internal (ikev2_main_per_thread_data_t * ptd,
 }
 
 static void
-ikev2_initial_contact_cleanup (ikev2_main_per_thread_data_t * ptd,
-			       ikev2_sa_t * sa)
+ikev2_initial_contact_cleanup (ikev2_sa_t *sa)
 {
-  ikev2_main_t *km = &ikev2_main;
-
   if (!sa->initial_contact)
     return;
 
-  if (ptd)
-    {
-      ikev2_initial_contact_cleanup_internal (ptd, sa);
-    }
-  else
-    {
-      vec_foreach (ptd, km->per_thread_data)
-	ikev2_initial_contact_cleanup_internal (ptd, sa);
-    }
+  ikev2_initial_contact_cleanup_internal (sa);
   sa->initial_contact = 0;
 }
 
@@ -1196,13 +1307,16 @@ ikev2_process_auth_req (vlib_main_t * vm, ikev2_sa_t * sa,
   u16 plen;
   u32 dlen = 0;
 
-  ikev2_elog_exchange ("ispi %lx rspi %lx EXCHANGE_IKE_AUTH received "
-		       "from ", clib_host_to_net_u64 (ike->ispi),
-		       clib_host_to_net_u64 (ike->rspi),
-		       sa->is_initiator ?
-		       ip_addr_v4 (&sa->raddr).as_u32 :
-		       ip_addr_v4 (&sa->iaddr).as_u32,
-		       ip_addr_version (&sa->raddr) == AF_IP4);
+  if (ip_addr_version (&sa->raddr) == AF_IP4)
+    log_debug ("ispi %lx rspi %lx EXCHANGE_IKE_AUTH received from %U",
+	       clib_host_to_net_u64 (ike->ispi), clib_host_to_net_u64 (ike->rspi),
+	       format_ip4_address,
+	       sa->is_initiator ? &ip_addr_v4 (&sa->raddr) : &ip_addr_v4 (&sa->iaddr));
+  else
+    log_debug ("ispi %lx rspi %lx EXCHANGE_IKE_AUTH received from %U",
+	       clib_host_to_net_u64 (ike->ispi), clib_host_to_net_u64 (ike->rspi),
+	       format_ip6_address,
+	       sa->is_initiator ? &ip_addr_v6 (&sa->raddr) : &ip_addr_v6 (&sa->iaddr));
 
   ikev2_calc_keys (sa);
 
@@ -1212,8 +1326,9 @@ ikev2_process_auth_req (vlib_main_t * vm, ikev2_sa_t * sa,
     {
       if (sa->unsupported_cp)
 	{
-	  ikev2_set_state (sa, IKEV2_STATE_NOTIFY_AND_DELETE);
-	  return 0;
+	sa->state = IKEV2_STATE_NOTIFY_AND_DELETE;
+	log_debug ("ispi %lx SA state changed to NOTIFY_AND_DELETE", sa->ispi);
+	return 0;
 	}
       goto malformed;
     }
@@ -1282,6 +1397,8 @@ ikev2_process_auth_req (vlib_main_t * vm, ikev2_sa_t * sa,
 	{
 	  ikev2_notify_t *n =
 	    ikev2_parse_notify_payload (ikep, current_length);
+	  if (!n)
+	    goto malformed;
 	  if (n->msg_type == IKEV2_NOTIFY_MSG_INITIAL_CONTACT)
 	    {
 	      sa->initial_contact = 1;
@@ -1304,12 +1421,12 @@ ikev2_process_auth_req (vlib_main_t * vm, ikev2_sa_t * sa,
 	}
       else
 	{
-	  ikev2_elog_uint (IKEV2_LOG_ERROR, "Unknown payload! type=%d",
-			   payload);
+	  log_err ("Unknown payload! type=%d", payload);
 
 	  if (ikep->flags & IKEV2_PAYLOAD_FLAG_CRITICAL)
 	    {
-	      ikev2_set_state (sa, IKEV2_STATE_NOTIFY_AND_DELETE);
+	      sa->state = IKEV2_STATE_NOTIFY_AND_DELETE;
+	      log_debug ("ispi %lx SA state changed to NOTIFY_AND_DELETE", sa->ispi);
 	      sa->unsupported_cp = payload;
 	      return 0;
 	    }
@@ -1322,7 +1439,8 @@ ikev2_process_auth_req (vlib_main_t * vm, ikev2_sa_t * sa,
   return 1;
 
 malformed:
-  ikev2_set_state (sa, IKEV2_STATE_DELETED, ": malformed IKE_AUTH");
+  sa->state = IKEV2_STATE_DELETED;
+  log_debug ("ispi %lx SA state changed to DELETED: malformed IKE_AUTH", sa->ispi);
   return 0;
 }
 
@@ -1338,11 +1456,12 @@ ikev2_process_informational_req (vlib_main_t * vm,
   ikev2_notify_t *n = 0;
 
   sa->liveness_retries = 0;
-  ikev2_elog_exchange ("ispi %lx rspi %lx INFORMATIONAL received "
-		       "from ", clib_host_to_net_u64 (ike->ispi),
-		       clib_host_to_net_u64 (ike->rspi),
-		       ip_addr_v4 (&sa->iaddr).as_u32,
-		       ip_addr_version (&sa->iaddr) == AF_IP4);
+  if (ip_addr_version (&sa->iaddr) == AF_IP4)
+    log_debug ("ispi %lx rspi %lx INFORMATIONAL received from %U", clib_host_to_net_u64 (ike->ispi),
+	       clib_host_to_net_u64 (ike->rspi), format_ip4_address, &ip_addr_v4 (&sa->iaddr));
+  else
+    log_debug ("ispi %lx rspi %lx INFORMATIONAL received from %U", clib_host_to_net_u64 (ike->ispi),
+	       clib_host_to_net_u64 (ike->rspi), format_ip6_address, &ip_addr_v6 (&sa->iaddr));
 
   plaintext = ikev2_decrypt_sk_payload (sa, ike, &payload, len, &dlen);
 
@@ -1369,7 +1488,8 @@ ikev2_process_informational_req (vlib_main_t * vm,
 	  if (!n)
 	    return 0;
 	  if (n->msg_type == IKEV2_NOTIFY_MSG_AUTHENTICATION_FAILED)
-	    ikev2_set_state (sa, IKEV2_STATE_AUTH_FAILED);
+	    sa->state = IKEV2_STATE_AUTH_FAILED;
+	  log_debug ("ispi %lx SA state changed to AUTH_FAILED", sa->ispi);
 	  vec_free (n);
 	}
       else if (payload == IKEV2_PAYLOAD_DELETE)	/* 42 */
@@ -1382,8 +1502,7 @@ ikev2_process_informational_req (vlib_main_t * vm,
 	}
       else
 	{
-	  ikev2_elog_uint (IKEV2_LOG_ERROR, "Unknown payload! type=%d",
-			   payload);
+	  log_err ("Unknown payload! type=%d", payload);
 	  if (ikep->flags & IKEV2_PAYLOAD_FLAG_CRITICAL)
 	    {
 	      sa->unsupported_cp = payload;
@@ -1564,7 +1683,7 @@ ikev2_process_create_child_sa_req (vlib_main_t * vm,
   ikev2_ts_t *tsr = 0;
   ikev2_sa_proposal_t *proposal = 0;
   ikev2_child_sa_t *child_sa;
-  u32 dlen = 0, src;
+  u32 dlen = 0;
   u16 plen;
   const u8 *nonce = 0;
   int nonce_len = 0;
@@ -1573,14 +1692,24 @@ ikev2_process_create_child_sa_req (vlib_main_t * vm,
   clib_memset (&sar, 0, sizeof (sar));
 
   if (sa->is_initiator)
-    src = ip_addr_v4 (&sa->raddr).as_u32;
+    {
+      if (ip_addr_version (&sa->raddr) == AF_IP4)
+	log_debug ("ispi %lx rspi %lx CREATE_CHILD_SA received from %U",
+		   clib_host_to_net_u64 (ike->ispi), clib_host_to_net_u64 (ike->rspi),
+		   format_ip4_address, &ip_addr_v4 (&sa->raddr));
+      else
+	log_debug ("ispi %lx rspi %lx CREATE_CHILD_SA received from %U",
+		   clib_host_to_net_u64 (ike->ispi), clib_host_to_net_u64 (ike->rspi),
+		   format_ip6_address, &ip_addr_v6 (&sa->raddr));
+    }
+  else if (ip_addr_version (&sa->iaddr) == AF_IP4)
+    log_debug ("ispi %lx rspi %lx CREATE_CHILD_SA received from %U",
+	       clib_host_to_net_u64 (ike->ispi), clib_host_to_net_u64 (ike->rspi),
+	       format_ip4_address, &ip_addr_v4 (&sa->iaddr));
   else
-    src = ip_addr_v4 (&sa->iaddr).as_u32;
-
-  ikev2_elog_exchange ("ispi %lx rspi %lx CREATE_CHILD_SA received from",
-		       clib_host_to_net_u64 (ike->ispi),
-		       clib_host_to_net_u64 (ike->rspi), src,
-		       ip_addr_version (&sa->raddr) == AF_IP4);
+    log_debug ("ispi %lx rspi %lx CREATE_CHILD_SA received from %U",
+	       clib_host_to_net_u64 (ike->ispi), clib_host_to_net_u64 (ike->rspi),
+	       format_ip6_address, &ip_addr_v6 (&sa->iaddr));
 
   plaintext = ikev2_decrypt_sk_payload (sa, ike, &payload, len, &dlen);
 
@@ -1610,6 +1739,8 @@ ikev2_process_create_child_sa_req (vlib_main_t * vm,
 	{
 	  ikev2_notify_t *n0;
 	  n0 = ikev2_parse_notify_payload (ikep, current_length);
+	  if (!n0)
+	    goto cleanup_and_exit;
 	  if (n0->msg_type == IKEV2_NOTIFY_MSG_REKEY_SA)
 	    {
 	      vec_free (n);
@@ -1642,8 +1773,7 @@ ikev2_process_create_child_sa_req (vlib_main_t * vm,
 	}
       else
 	{
-	  ikev2_elog_uint (IKEV2_LOG_ERROR, "Unknown payload! type=%d",
-			   payload);
+	  log_err ("Unknown payload! type=%d", payload);
 	  if (ikep->flags & IKEV2_PAYLOAD_FLAG_CRITICAL)
 	    {
 	      sa->unsupported_cp = payload;
@@ -1688,8 +1818,7 @@ ikev2_process_create_child_sa_req (vlib_main_t * vm,
 	  child_sa = ikev2_sa_get_child (sa, n->spi, n->protocol_id, 1);
 	  if (!child_sa)
 	    {
-	      ikev2_elog_uint (IKEV2_LOG_ERROR, "child SA spi %lx not found",
-			       n->spi);
+	      log_err ("child SA spi %lx not found", n->spi);
 	      goto cleanup_and_exit;
 	    }
 	  vec_add2 (sa->rekey, rekey, 1);
@@ -1886,7 +2015,8 @@ ikev2_sa_match_ts (ikev2_sa_t * sa)
     {
       vec_free (tsi);
       vec_free (tsr);
-      ikev2_set_state (sa, IKEV2_STATE_TS_UNACCEPTABLE);
+      sa->state = IKEV2_STATE_TS_UNACCEPTABLE;
+      log_debug ("ispi %lx SA state changed to TS_UNACCEPTABLE", sa->ispi);
     }
 }
 
@@ -1930,16 +2060,16 @@ ikev2_select_profile (vlib_main_t *vm, ikev2_main_t *km, ikev2_sa_t *sa,
 
 	  if (!clib_memcmp (auth, sa_auth->data, vec_len (sa_auth->data)))
 	    {
-	      ikev2_set_state (sa, IKEV2_STATE_AUTHENTICATED);
-	      sa->auth_timestamp = vlib_time_now (vm);
-	      vec_free (auth);
-	      ret = p;
-	      break;
+	    sa->state = IKEV2_STATE_AUTHENTICATED;
+	    log_debug ("ispi %lx SA state changed to AUTHENTICATED", sa->ispi);
+	    sa->auth_timestamp = vlib_time_now (vm);
+	    vec_free (auth);
+	    ret = p;
+	    break;
 	    }
 	  else
 	    {
-	      ikev2_elog_uint (IKEV2_LOG_ERROR,
-			       "shared key mismatch! ispi %lx", sa->ispi);
+	    log_err ("shared key mismatch! ispi %lx", sa->ispi);
 	    }
 	}
       else if (sa_auth->method == IKEV2_AUTH_METHOD_RSA_SIG)
@@ -1949,15 +2079,15 @@ ikev2_select_profile (vlib_main_t *vm, ikev2_main_t *km, ikev2_sa_t *sa,
 
 	  if (ikev2_verify_sign (p->auth.key, sa_auth->data, authmsg) == 1)
 	    {
-	      ikev2_set_state (sa, IKEV2_STATE_AUTHENTICATED);
-	      sa->auth_timestamp = vlib_time_now (vm);
-	      ret = p;
-	      break;
+	    sa->state = IKEV2_STATE_AUTHENTICATED;
+	    log_debug ("ispi %lx SA state changed to AUTHENTICATED", sa->ispi);
+	    sa->auth_timestamp = vlib_time_now (vm);
+	    ret = p;
+	    break;
 	    }
 	  else
 	    {
-	      ikev2_elog_uint (IKEV2_LOG_ERROR,
-			       "cert verification failed! ispi %lx", sa->ispi);
+	    log_err ("cert verification failed! ispi %lx", sa->ispi);
 	    }
 	}
     }
@@ -1980,9 +2110,9 @@ ikev2_sa_auth (ikev2_sa_t *sa, vlib_main_t *vm)
   if (!(sa->i_auth.method == IKEV2_AUTH_METHOD_SHARED_KEY_MIC ||
 	sa->i_auth.method == IKEV2_AUTH_METHOD_RSA_SIG))
     {
-      ikev2_elog_uint (IKEV2_LOG_ERROR, "unsupported authentication method %u",
-		       sa->i_auth.method);
-      ikev2_set_state (sa, IKEV2_STATE_AUTH_FAILED);
+      log_err ("unsupported authentication method %u", sa->i_auth.method);
+      sa->state = IKEV2_STATE_AUTH_FAILED;
+      log_debug ("ispi %lx SA state changed to AUTH_FAILED", sa->ispi);
       return;
     }
 
@@ -2036,9 +2166,9 @@ ikev2_sa_auth (ikev2_sa_t *sa, vlib_main_t *vm)
     }
   else
     {
-      ikev2_elog_uint (IKEV2_LOG_ERROR, "authentication failed, no matching "
-		       "profile found! ispi %lx", sa->ispi);
-      ikev2_set_state (sa, IKEV2_STATE_AUTH_FAILED);
+      log_err ("authentication failed, no matching profile found! ispi %lx", sa->ispi);
+      sa->state = IKEV2_STATE_AUTH_FAILED;
+      log_debug ("ispi %lx SA state changed to AUTH_FAILED", sa->ispi);
     }
   vec_free (key_pad);
 }
@@ -2057,10 +2187,9 @@ ikev2_sa_auth_init (ikev2_sa_t * sa)
   if (!(sa->i_auth.method == IKEV2_AUTH_METHOD_SHARED_KEY_MIC ||
 	sa->i_auth.method == IKEV2_AUTH_METHOD_RSA_SIG))
     {
-      ikev2_elog_uint (IKEV2_LOG_ERROR,
-		       "unsupported authentication method %u",
-		       sa->i_auth.method);
-      ikev2_set_state (sa, IKEV2_STATE_AUTH_FAILED);
+      log_err ("unsupported authentication method %u", sa->i_auth.method);
+      sa->state = IKEV2_STATE_AUTH_FAILED;
+      log_debug ("ispi %lx SA state changed to AUTH_FAILED", sa->ispi);
       return;
     }
 
@@ -2149,10 +2278,9 @@ ikev2_add_tunnel_from_main (ikev2_add_ipsec_tunnel_args_t * a)
   if (~0 == a->sw_if_index)
     {
       /* no tunnel associated with the SA/profile - create a new one */
-      rv = ipip_add_tunnel (IPIP_TRANSPORT_IP4, ~0, &ip_addr_46 (&a->local_ip),
-			    &ip_addr_46 (&a->remote_ip), 0,
-			    TUNNEL_ENCAP_DECAP_FLAG_NONE, IP_DSCP_CS0,
-			    TUNNEL_MODE_P2P, &sw_if_index);
+      rv = km->ipip_add_tunnel_fn_ptr (IPIP_TRANSPORT_IP4, ~0, &ip_addr_46 (&a->local_ip),
+				       &ip_addr_46 (&a->remote_ip), 0, TUNNEL_ENCAP_DECAP_FLAG_NONE,
+				       IP_DSCP_CS0, TUNNEL_MODE_P2P, &sw_if_index);
 
       if (rv == VNET_API_ERROR_IF_ALREADY_EXISTS)
 	{
@@ -2170,9 +2298,7 @@ ikev2_add_tunnel_from_main (ikev2_add_ipsec_tunnel_args_t * a)
 
   if (rv)
     {
-      ikev2_elog_uint (IKEV2_LOG_ERROR,
-		       "installing ipip tunnel failed! local spi: %x",
-		       a->local_spi);
+      log_err ("installing ipip tunnel failed! local spi: %x", a->local_spi);
       return;
     }
 
@@ -2239,7 +2365,8 @@ ikev2_create_tunnel_interface (vlib_main_t *vm, ikev2_sa_t *sa,
 
   if (!child->r_proposals)
     {
-      ikev2_set_state (sa, IKEV2_STATE_NO_PROPOSAL_CHOSEN);
+      sa->state = IKEV2_STATE_NO_PROPOSAL_CHOSEN;
+      log_debug ("ispi %lx SA state changed to NO_PROPOSAL_CHOSEN", sa->ispi);
       return 1;
     }
 
@@ -2277,7 +2404,9 @@ ikev2_create_tunnel_interface (vlib_main_t *vm, ikev2_sa_t *sa,
   tr = ikev2_sa_get_td_for_type (proposals, IKEV2_TRANSFORM_TYPE_ENCR);
   if (tr)
     {
-      if (tr->encr_type == IKEV2_TRANSFORM_ENCR_TYPE_AES_CBC && tr->key_len)
+      if (tr->encr_type == IKEV2_TRANSFORM_ENCR_TYPE_NULL)
+	encr_type = IPSEC_CRYPTO_ALG_NONE;
+      else if (tr->encr_type == IKEV2_TRANSFORM_ENCR_TYPE_AES_CBC && tr->key_len)
 	{
 	  switch (tr->key_len)
 	    {
@@ -2291,7 +2420,28 @@ ikev2_create_tunnel_interface (vlib_main_t *vm, ikev2_sa_t *sa,
 	      encr_type = IPSEC_CRYPTO_ALG_AES_CBC_256;
 	      break;
 	    default:
-	      ikev2_set_state (sa, IKEV2_STATE_NO_PROPOSAL_CHOSEN);
+	      sa->state = IKEV2_STATE_NO_PROPOSAL_CHOSEN;
+	      log_debug ("ispi %lx SA state changed to NO_PROPOSAL_CHOSEN", sa->ispi);
+	      return 1;
+	      break;
+	    }
+	}
+      else if (tr->encr_type == IKEV2_TRANSFORM_ENCR_TYPE_AES_CTR && tr->key_len)
+	{
+	  switch (tr->key_len)
+	    {
+	    case 16:
+	      encr_type = IPSEC_CRYPTO_ALG_AES_CTR_128;
+	      break;
+	    case 24:
+	      encr_type = IPSEC_CRYPTO_ALG_AES_CTR_192;
+	      break;
+	    case 32:
+	      encr_type = IPSEC_CRYPTO_ALG_AES_CTR_256;
+	      break;
+	    default:
+	      sa->state = IKEV2_STATE_NO_PROPOSAL_CHOSEN;
+	      log_debug ("ispi %lx SA state changed to NO_PROPOSAL_CHOSEN", sa->ispi);
 	      return 1;
 	      break;
 	    }
@@ -2311,25 +2461,31 @@ ikev2_create_tunnel_interface (vlib_main_t *vm, ikev2_sa_t *sa,
 	      encr_type = IPSEC_CRYPTO_ALG_AES_GCM_256;
 	      break;
 	    default:
-	      ikev2_set_state (sa, IKEV2_STATE_NO_PROPOSAL_CHOSEN);
+	      sa->state = IKEV2_STATE_NO_PROPOSAL_CHOSEN;
+	      log_debug ("ispi %lx SA state changed to NO_PROPOSAL_CHOSEN", sa->ispi);
 	      return 1;
 	      break;
 	    }
 	  is_aead = 1;
 	}
+      else if (tr->encr_type == IKEV2_TRANSFORM_ENCR_TYPE_CHACHA20_POLY1305 && tr->key_len == 32)
+	{
+	  encr_type = IPSEC_CRYPTO_ALG_CHACHA20_POLY1305;
+	  is_aead = 1;
+	}
       else
 	{
-	  ikev2_set_state (sa, IKEV2_STATE_NO_PROPOSAL_CHOSEN);
+	  sa->state = IKEV2_STATE_NO_PROPOSAL_CHOSEN;
+	  log_debug ("ispi %lx SA state changed to NO_PROPOSAL_CHOSEN", sa->ispi);
 	  return 1;
 	}
     }
   else
     {
-      ikev2_set_state (sa, IKEV2_STATE_NO_PROPOSAL_CHOSEN);
+      sa->state = IKEV2_STATE_NO_PROPOSAL_CHOSEN;
+      log_debug ("ispi %lx SA state changed to NO_PROPOSAL_CHOSEN", sa->ispi);
       return 1;
     }
-  a.encr_type = encr_type;
-
   if (!is_aead)
     {
       tr = ikev2_sa_get_td_for_type (proposals, IKEV2_TRANSFORM_TYPE_INTEG);
@@ -2337,6 +2493,39 @@ ikev2_create_tunnel_interface (vlib_main_t *vm, ikev2_sa_t *sa,
 	{
 	  switch (tr->integ_type)
 	    {
+	    case IKEV2_TRANSFORM_INTEG_TYPE_AUTH_AES_128_GMAC:
+	      if (encr_type != IPSEC_CRYPTO_ALG_NONE)
+		{
+		  sa->state = IKEV2_STATE_NO_PROPOSAL_CHOSEN;
+		  log_debug ("ispi %lx SA state changed to NO_PROPOSAL_CHOSEN", sa->ispi);
+		  return 1;
+		}
+	      encr_type = IPSEC_CRYPTO_ALG_AES_NULL_GMAC_128;
+	      integ_type = IPSEC_INTEG_ALG_NONE;
+	      is_aead = 1;
+	      break;
+	    case IKEV2_TRANSFORM_INTEG_TYPE_AUTH_AES_192_GMAC:
+	      if (encr_type != IPSEC_CRYPTO_ALG_NONE)
+		{
+		  sa->state = IKEV2_STATE_NO_PROPOSAL_CHOSEN;
+		  log_debug ("ispi %lx SA state changed to NO_PROPOSAL_CHOSEN", sa->ispi);
+		  return 1;
+		}
+	      encr_type = IPSEC_CRYPTO_ALG_AES_NULL_GMAC_192;
+	      integ_type = IPSEC_INTEG_ALG_NONE;
+	      is_aead = 1;
+	      break;
+	    case IKEV2_TRANSFORM_INTEG_TYPE_AUTH_AES_256_GMAC:
+	      if (encr_type != IPSEC_CRYPTO_ALG_NONE)
+		{
+		  sa->state = IKEV2_STATE_NO_PROPOSAL_CHOSEN;
+		  log_debug ("ispi %lx SA state changed to NO_PROPOSAL_CHOSEN", sa->ispi);
+		  return 1;
+		}
+	      encr_type = IPSEC_CRYPTO_ALG_AES_NULL_GMAC_256;
+	      integ_type = IPSEC_INTEG_ALG_NONE;
+	      is_aead = 1;
+	      break;
 	    case IKEV2_TRANSFORM_INTEG_TYPE_AUTH_HMAC_SHA2_256_128:
 	      integ_type = IPSEC_INTEG_ALG_SHA_256_128;
 	      break;
@@ -2350,13 +2539,15 @@ ikev2_create_tunnel_interface (vlib_main_t *vm, ikev2_sa_t *sa,
 	      integ_type = IPSEC_INTEG_ALG_SHA1_96;
 	      break;
 	    default:
-	      ikev2_set_state (sa, IKEV2_STATE_NO_PROPOSAL_CHOSEN);
+	      sa->state = IKEV2_STATE_NO_PROPOSAL_CHOSEN;
+	      log_debug ("ispi %lx SA state changed to NO_PROPOSAL_CHOSEN", sa->ispi);
 	      return 1;
 	    }
 	}
       else
 	{
-	  ikev2_set_state (sa, IKEV2_STATE_NO_PROPOSAL_CHOSEN);
+	  sa->state = IKEV2_STATE_NO_PROPOSAL_CHOSEN;
+	  log_debug ("ispi %lx SA state changed to NO_PROPOSAL_CHOSEN", sa->ispi);
 	  return 1;
 	}
     }
@@ -2365,15 +2556,26 @@ ikev2_create_tunnel_interface (vlib_main_t *vm, ikev2_sa_t *sa,
       integ_type = IPSEC_INTEG_ALG_NONE;
     }
 
+  a.encr_type = encr_type;
   a.integ_type = integ_type;
   ikev2_calc_child_keys (sa, child, kex);
 
   if (sa->is_initiator)
     {
-      ipsec_mk_key (&a.loc_ikey, child->sk_ai, vec_len (child->sk_ai));
-      ipsec_mk_key (&a.rem_ikey, child->sk_ar, vec_len (child->sk_ar));
-      ipsec_mk_key (&a.loc_ckey, child->sk_ei, vec_len (child->sk_ei));
-      ipsec_mk_key (&a.rem_ckey, child->sk_er, vec_len (child->sk_er));
+      if (encr_type == IPSEC_CRYPTO_ALG_AES_NULL_GMAC_128 ||
+	  encr_type == IPSEC_CRYPTO_ALG_AES_NULL_GMAC_192 ||
+	  encr_type == IPSEC_CRYPTO_ALG_AES_NULL_GMAC_256)
+	{
+	  ipsec_mk_key (&a.loc_ckey, child->sk_ai, vec_len (child->sk_ai));
+	  ipsec_mk_key (&a.rem_ckey, child->sk_ar, vec_len (child->sk_ar));
+	}
+      else
+	{
+	  ipsec_mk_key (&a.loc_ikey, child->sk_ai, vec_len (child->sk_ai));
+	  ipsec_mk_key (&a.rem_ikey, child->sk_ar, vec_len (child->sk_ar));
+	  ipsec_mk_key (&a.loc_ckey, child->sk_ei, vec_len (child->sk_ei));
+	  ipsec_mk_key (&a.rem_ckey, child->sk_er, vec_len (child->sk_er));
+	}
       if (is_aead)
 	{
 	  a.salt_remote = child->salt_er;
@@ -2383,10 +2585,20 @@ ikev2_create_tunnel_interface (vlib_main_t *vm, ikev2_sa_t *sa,
     }
   else
     {
-      ipsec_mk_key (&a.loc_ikey, child->sk_ar, vec_len (child->sk_ar));
-      ipsec_mk_key (&a.rem_ikey, child->sk_ai, vec_len (child->sk_ai));
-      ipsec_mk_key (&a.loc_ckey, child->sk_er, vec_len (child->sk_er));
-      ipsec_mk_key (&a.rem_ckey, child->sk_ei, vec_len (child->sk_ei));
+      if (encr_type == IPSEC_CRYPTO_ALG_AES_NULL_GMAC_128 ||
+	  encr_type == IPSEC_CRYPTO_ALG_AES_NULL_GMAC_192 ||
+	  encr_type == IPSEC_CRYPTO_ALG_AES_NULL_GMAC_256)
+	{
+	  ipsec_mk_key (&a.loc_ckey, child->sk_ar, vec_len (child->sk_ar));
+	  ipsec_mk_key (&a.rem_ckey, child->sk_ai, vec_len (child->sk_ai));
+	}
+      else
+	{
+	  ipsec_mk_key (&a.loc_ikey, child->sk_ar, vec_len (child->sk_ar));
+	  ipsec_mk_key (&a.rem_ikey, child->sk_ai, vec_len (child->sk_ai));
+	  ipsec_mk_key (&a.loc_ckey, child->sk_er, vec_len (child->sk_er));
+	  ipsec_mk_key (&a.rem_ckey, child->sk_ei, vec_len (child->sk_ei));
+	}
       if (is_aead)
 	{
 	  a.salt_remote = child->salt_ei;
@@ -2418,10 +2630,10 @@ ikev2_create_tunnel_interface (vlib_main_t *vm, ikev2_sa_t *sa,
     }
 
   if (thread_index & 0xffffffc0)
-    ikev2_elog_error ("error: thread index exceeds max range 0x3f!");
+    log_err ("error: thread index exceeds max range 0x3f!");
 
   if (child_index & 0xfffff000 || sa_index & 0xfffff000)
-    ikev2_elog_error ("error: sa/child index exceeds max range 0xfff!");
+    log_err ("error: sa/child index exceeds max range 0xfff!");
 
   child->local_sa_id =
     a.local_sa_id =
@@ -2457,8 +2669,7 @@ ikev2_create_tunnel_interface (vlib_main_t *vm, ikev2_sa_t *sa,
   a.sw_if_index = (sa->is_tun_itf_set ? sa->tun_itf : ~0);
   a.ipsec_over_udp_port = sa->ipsec_over_udp_port;
 
-  vl_api_rpc_call_main_thread (ikev2_add_tunnel_from_main,
-			       (u8 *) & a, sizeof (a));
+  vlib_rpc_call_main_thread (ikev2_add_tunnel_from_main, (u8 *) &a, sizeof (a));
   return 0;
 }
 
@@ -2484,10 +2695,10 @@ static void
 ikev2_del_tunnel_from_main (ikev2_del_ipsec_tunnel_args_t * a)
 {
   ikev2_main_t *km = &ikev2_main;
-  ipip_tunnel_t *ipip = NULL;
+  u32 ipip_sw_if_index = INDEX_INVALID;
   u32 sw_if_index;
 
-  if (~0 == a->sw_if_index)
+  if (INDEX_INVALID == a->sw_if_index)
     {
     ipip_tunnel_key_t key = {
       .src = a->local_ip,
@@ -2496,15 +2707,15 @@ ikev2_del_tunnel_from_main (ikev2_del_ipsec_tunnel_args_t * a)
       .fib_index = 0,
     };
 
-      ipip = ipip_tunnel_db_find (&key);
+    ipip_sw_if_index = km->ipip_tunnel_db_find_sw_if_index_fn_ptr (&key);
 
-      if (ipip)
-	{
-	  sw_if_index = ipip->sw_if_index;
-	  hash_unset (km->sw_if_indices, ipip->sw_if_index);
-	}
+    if (INDEX_INVALID != ipip_sw_if_index)
+      {
+	sw_if_index = ipip_sw_if_index;
+	hash_unset (km->sw_if_indices, ipip_sw_if_index);
+      }
       else
-	sw_if_index = ~0;
+	sw_if_index = INDEX_INVALID;
     }
   else
     {
@@ -2512,15 +2723,15 @@ ikev2_del_tunnel_from_main (ikev2_del_ipsec_tunnel_args_t * a)
       vnet_sw_interface_admin_down (vnet_get_main (), sw_if_index);
     }
 
-  if (~0 != sw_if_index)
+  if (INDEX_INVALID != sw_if_index)
     ipsec_tun_protect_del (sw_if_index, NULL);
 
   ipsec_sa_unlock_id (a->remote_sa_id);
   ipsec_sa_unlock_id (a->local_sa_id);
   ipsec_sa_unlock_id (ikev2_flip_alternate_sa_bit (a->remote_sa_id));
 
-  if (ipip)
-    ipip_del_tunnel (ipip->sw_if_index);
+  if (INDEX_INVALID != ipip_sw_if_index)
+    km->ipip_del_tunnel_fn_ptr (ipip_sw_if_index);
 }
 
 static int
@@ -2546,8 +2757,7 @@ ikev2_delete_tunnel_interface (vnet_main_t * vnm, ikev2_sa_t * sa,
   a.local_sa_id = child->local_sa_id;
   a.sw_if_index = (sa->is_tun_itf_set ? sa->tun_itf : ~0);
 
-  vl_api_rpc_call_main_thread (ikev2_del_tunnel_from_main, (u8 *) & a,
-			       sizeof (a));
+  vlib_rpc_call_main_thread (ikev2_del_tunnel_from_main, (u8 *) &a, sizeof (a));
   return 0;
 }
 
@@ -2593,11 +2803,10 @@ ikev2_add_create_child_resp (ikev2_sa_t *sa, ikev2_rekey_t *rekey,
 }
 
 static u32
-ikev2_generate_message (vlib_buffer_t *b, ikev2_sa_t *sa, ike_header_t *ike,
+ikev2_generate_message (vlib_main_t *vm, vlib_buffer_t *b, ikev2_sa_t *sa, ike_header_t *ike,
 			void *user, udp_header_t *udp, ikev2_stats_t *stats)
 {
-  ikev2_main_t *km = &ikev2_main;
-  u16 buffer_data_size = vlib_buffer_get_default_data_size (km->vlib_main);
+  u16 buffer_data_size = vlib_buffer_get_default_data_size (vm);
   v8 *integ = 0;
   ike_payload_header_t *ph;
   u16 plen;
@@ -2618,12 +2827,14 @@ ikev2_generate_message (vlib_buffer_t *b, ikev2_sa_t *sa, ike_header_t *ike,
 	{
 	  ikev2_payload_add_notify (chain,
 				    IKEV2_NOTIFY_MSG_NO_PROPOSAL_CHOSEN, 0);
-	  ikev2_set_state (sa, IKEV2_STATE_NOTIFY_AND_DELETE);
+	  sa->state = IKEV2_STATE_NOTIFY_AND_DELETE;
+	  log_debug ("ispi %lx SA state changed to NOTIFY_AND_DELETE", sa->ispi);
 	}
       else if (sa->dh_group == IKEV2_TRANSFORM_DH_TYPE_NONE)
 	{
 	  ikev2_add_invalid_ke_payload (sa, chain);
-	  ikev2_set_state (sa, IKEV2_STATE_NOTIFY_AND_DELETE);
+	  sa->state = IKEV2_STATE_NOTIFY_AND_DELETE;
+	  log_debug ("ispi %lx SA state changed to NOTIFY_AND_DELETE", sa->ispi);
 	}
       else if (sa->state == IKEV2_STATE_NOTIFY_AND_DELETE)
 	{
@@ -2677,7 +2888,8 @@ ikev2_generate_message (vlib_buffer_t *b, ikev2_sa_t *sa, ike_header_t *ike,
 	  ikev2_payload_add_notify (chain,
 				    IKEV2_NOTIFY_MSG_AUTHENTICATION_FAILED,
 				    0);
-	  ikev2_set_state (sa, IKEV2_STATE_NOTIFY_AND_DELETE);
+	  sa->state = IKEV2_STATE_NOTIFY_AND_DELETE;
+	  log_debug ("ispi %lx SA state changed to NOTIFY_AND_DELETE", sa->ispi);
 	}
       else if (sa->state == IKEV2_STATE_TS_UNACCEPTABLE)
 	{
@@ -2721,7 +2933,8 @@ ikev2_generate_message (vlib_buffer_t *b, ikev2_sa_t *sa, ike_header_t *ike,
 	}
       else
 	{
-	  ikev2_set_state (sa, IKEV2_STATE_DELETED, ": unexpected IKE_AUTH");
+	  sa->state = IKEV2_STATE_DELETED;
+	  log_debug ("ispi %lx SA state changed to DELETED: unexpected IKE_AUTH", sa->ispi);
 	  goto done;
 	}
     }
@@ -2737,7 +2950,8 @@ ikev2_generate_message (vlib_buffer_t *b, ikev2_sa_t *sa, ike_header_t *ike,
 
 	      /* The response to a request that deletes the IKE SA is an empty
 	         INFORMATIONAL response. */
-	      ikev2_set_state (sa, IKEV2_STATE_NOTIFY_AND_DELETE);
+	      sa->state = IKEV2_STATE_NOTIFY_AND_DELETE;
+	      log_debug ("ispi %lx SA state changed to NOTIFY_AND_DELETE", sa->ispi);
 	    }
 	  /* The response to a request that deletes ESP or AH SAs will contain
 	     delete payloads for the paired SAs going in the other direction. */
@@ -2751,7 +2965,8 @@ ikev2_generate_message (vlib_buffer_t *b, ikev2_sa_t *sa, ike_header_t *ike,
       /* received N(AUTHENTICATION_FAILED) */
       else if (sa->state == IKEV2_STATE_AUTH_FAILED)
 	{
-	  ikev2_set_state (sa, IKEV2_STATE_DELETED, ": auth failed");
+	  sa->state = IKEV2_STATE_DELETED;
+	  log_debug ("ispi %lx SA state changed to DELETED: auth failed", sa->ispi);
 	  goto done;
 	}
       /* received unsupported critical payload */
@@ -2867,7 +3082,6 @@ ikev2_generate_message (vlib_buffer_t *b, ikev2_sa_t *sa, ike_header_t *ike,
     }
   else
     {
-      ikev2_main_per_thread_data_t *ptd = ikev2_get_per_thread_data ();
       ikev2_payload_chain_add_padding (chain, tr_encr->block_size);
 
       /* SK payload */
@@ -2875,8 +3089,7 @@ ikev2_generate_message (vlib_buffer_t *b, ikev2_sa_t *sa, ike_header_t *ike,
       ph = (ike_payload_header_t *) & ike->payload[0];
       ph->nextpayload = chain->first_payload_type;
       ph->flags = 0;
-      int is_aead =
-	tr_encr->encr_type == IKEV2_TRANSFORM_ENCR_TYPE_AES_GCM_16;
+      int is_aead = ikev2_encr_is_aead (tr_encr->encr_type);
       int iv_len = is_aead ? IKEV2_GCM_IV_SIZE : tr_encr->block_size;
       plen += vec_len (chain->data) + iv_len;
 
@@ -2899,11 +3112,9 @@ ikev2_generate_message (vlib_buffer_t *b, ikev2_sa_t *sa, ike_header_t *ike,
 
       if (is_aead)
 	{
-	  if (!ikev2_encrypt_aead_data (ptd, sa, tr_encr, chain->data,
-					ph->payload, (u8 *) ike,
+	  if (!ikev2_encrypt_aead_data (sa, tr_encr, chain->data, ph->payload, (u8 *) ike,
 					sizeof (*ike) + sizeof (*ph),
-					ph->payload + plen - sizeof (*ph) -
-					IKEV2_GCM_ICV_SIZE))
+					ph->payload + plen - sizeof (*ph) - IKEV2_GCM_ICV_SIZE))
 	    {
 	      tlen = ~0;
 	      goto done;
@@ -2911,8 +3122,7 @@ ikev2_generate_message (vlib_buffer_t *b, ikev2_sa_t *sa, ike_header_t *ike,
 	}
       else
 	{
-	  if (!ikev2_encrypt_data
-	      (ptd, sa, tr_encr, chain->data, ph->payload))
+	  if (!ikev2_encrypt_data (sa, tr_encr, chain->data, ph->payload))
 	    {
 	      tlen = ~0;
 	      goto done;
@@ -2979,23 +3189,27 @@ ikev2_retransmit_sa_init_one (ikev2_sa_t * sa, ike_header_t * ike,
 	      ike->length = tmp->length;
 	      clib_memcpy_fast (ike->payload, tmp->payload,
 				slen - sizeof (*ike));
-	      ikev2_elog_uint_peers (IKEV2_LOG_DEBUG,
-				     "ispi %lx IKE_SA_INIT retransmit "
-				     "from %d.%d.%d.%d to %d.%d.%d.%d",
-				     ike->ispi,
-				     ip_addr_v4 (&raddr).as_u32,
-				     ip_addr_v4 (&iaddr).as_u32);
+	      if (ip_addr_version (&raddr) == AF_IP4)
+		log_debug ("ispi %lx IKE_SA_INIT retransmit from %U to %U", ike->ispi,
+			   format_ip4_address, &ip_addr_v4 (&raddr), format_ip4_address,
+			   &ip_addr_v4 (&iaddr));
+	      else
+		log_debug ("ispi %lx IKE_SA_INIT retransmit from %U to %U", ike->ispi,
+			   format_ip6_address, &ip_addr_v6 (&raddr), format_ip6_address,
+			   &ip_addr_v6 (&iaddr));
 	      return slen;
 	    }
 	  /* else ignore req */
 	  else
 	    {
-	      ikev2_elog_uint_peers (IKEV2_LOG_DEBUG,
-				     "ispi %lx IKE_SA_INIT ignore "
-				     "from %d.%d.%d.%d to %d.%d.%d.%d",
-				     ike->ispi,
-				     ip_addr_v4 (&raddr).as_u32,
-				     ip_addr_v4 (&iaddr).as_u32);
+	      if (ip_addr_version (&raddr) == AF_IP4)
+		log_debug ("ispi %lx IKE_SA_INIT ignore from %U to %U", ike->ispi,
+			   format_ip4_address, &ip_addr_v4 (&raddr), format_ip4_address,
+			   &ip_addr_v4 (&iaddr));
+	      else
+		log_debug ("ispi %lx IKE_SA_INIT ignore from %U to %U", ike->ispi,
+			   format_ip6_address, &ip_addr_v6 (&raddr), format_ip6_address,
+			   &ip_addr_v6 (&iaddr));
 	      return ~0;
 	    }
 	}
@@ -3010,15 +3224,16 @@ static u32
 ikev2_retransmit_sa_init (ike_header_t * ike, ip_address_t iaddr,
 			  ip_address_t raddr, u32 rlen)
 {
+  ikev2_main_t *km = &ikev2_main;
   ikev2_sa_t *sa;
   u32 res;
-  ikev2_main_per_thread_data_t *ptd = ikev2_get_per_thread_data ();
 
-  pool_foreach (sa, ptd->sas)  {
-    res = ikev2_retransmit_sa_init_one (sa, ike, iaddr, raddr, rlen);
-    if (res)
-      return res;
-  }
+  pool_foreach (sa, km->sas)
+    {
+      res = ikev2_retransmit_sa_init_one (sa, ike, iaddr, raddr, rlen);
+      if (res)
+	return res;
+    }
 
   /* req is not retransmit */
   return 0;
@@ -3054,16 +3269,22 @@ ikev2_retransmit_resp (ikev2_sa_t * sa, ike_header_t * ike)
       ike->msgid = tmp->msgid;
       ike->length = tmp->length;
       clib_memcpy_fast (ike->payload, tmp->payload, slen - sizeof (*ike));
-      ikev2_elog_uint_peers (IKEV2_LOG_DEBUG, "IKE retransmit msgid %d",
-			     msg_id, ip_addr_v4 (&sa->raddr).as_u32,
-			     ip_addr_v4 (&sa->iaddr).as_u32);
+      if (ip_addr_version (&sa->raddr) == AF_IP4)
+      log_debug ("IKE retransmit msgid %d from %U to %U", msg_id, format_ip4_address,
+		 &ip_addr_v4 (&sa->raddr), format_ip4_address, &ip_addr_v4 (&sa->iaddr));
+      else
+      log_debug ("IKE retransmit msgid %d from %U to %U", msg_id, format_ip6_address,
+		 &ip_addr_v6 (&sa->raddr), format_ip6_address, &ip_addr_v6 (&sa->iaddr));
       return slen;
     }
 
   /* old req ignore */
-  ikev2_elog_uint_peers (IKEV2_LOG_DEBUG, "IKE req ignore msgid %d",
-			 msg_id, ip_addr_v4 (&sa->raddr).as_u32,
-			 ip_addr_v4 (&sa->iaddr).as_u32);
+  if (ip_addr_version (&sa->raddr) == AF_IP4)
+    log_debug ("IKE req ignore msgid %d from %U to %U", msg_id, format_ip4_address,
+	       &ip_addr_v4 (&sa->raddr), format_ip4_address, &ip_addr_v4 (&sa->iaddr));
+  else
+    log_debug ("IKE req ignore msgid %d from %U to %U", msg_id, format_ip6_address,
+	       &ip_addr_v6 (&sa->raddr), format_ip6_address, &ip_addr_v6 (&sa->iaddr));
   return ~0;
 }
 
@@ -3092,8 +3313,7 @@ ikev2_del_sa_init_from_main (u64 * ispi)
 static void
 ikev2_del_sa_init (u64 ispi)
 {
-  vl_api_rpc_call_main_thread (ikev2_del_sa_init_from_main, (u8 *) & ispi,
-			       sizeof (ispi));
+  vlib_rpc_call_main_thread (ikev2_del_sa_init_from_main, (u8 *) &ispi, sizeof (ispi));
 }
 
 static void
@@ -3135,26 +3355,6 @@ ikev2_set_ip_address (ikev2_sa_t *sa, const void *iaddr, const void *raddr,
 }
 
 static void
-ikev2_elog_uint_peers_addr (u32 exchange, ip4_header_t * ip4,
-			    ip6_header_t * ip6, u8 is_ip4)
-{
-  u32 src, dst;
-  if (is_ip4)
-    {
-      src = ip4->src_address.as_u32;
-      dst = ip4->dst_address.as_u32;
-    }
-  else
-    {
-      src = ip6->src_address.as_u32[3];
-      dst = ip6->dst_address.as_u32[3];
-    }
-  ikev2_elog_uint_peers (IKEV2_LOG_WARNING, "IKEv2 exchange %d "
-			 "received from %d.%d.%d.%d to %d.%d.%d.%d",
-			 exchange, src, dst);
-}
-
-static void
 ikev2_generate_sa_init_data_and_log (ikev2_sa_t * sa)
 {
   ikev2_generate_sa_error_t rc = ikev2_generate_sa_init_data (sa);
@@ -3163,9 +3363,9 @@ ikev2_generate_sa_init_data_and_log (ikev2_sa_t * sa)
     return;
 
   if (rc == IKEV2_GENERATE_SA_INIT_ERR_NO_DH)
-    ikev2_elog_error (IKEV2_GENERATE_SA_INIT_OK_ERR_NO_DH_STR);
+    log_err (IKEV2_GENERATE_SA_INIT_OK_ERR_NO_DH_STR);
   else if (rc == IKEV2_GENERATE_SA_INIT_ERR_UNSUPPORTED_DH)
-    ikev2_elog_error (IKEV2_GENERATE_SA_INIT_OK_ERR_UNSUPP_STR);
+    log_err (IKEV2_GENERATE_SA_INIT_OK_ERR_UNSUPP_STR);
 }
 
 static void
@@ -3181,21 +3381,38 @@ ikev2_update_stats (vlib_main_t *vm, u32 node_index, ikev2_stats_t *s)
 			       s->n_sa_auth_req);
 }
 
+static_always_inline int
+ikev2_encr_is_aead (ikev2_transform_encr_type_t encr_type)
+{
+  return encr_type == IKEV2_TRANSFORM_ENCR_TYPE_AES_GCM_16 ||
+	 encr_type == IKEV2_TRANSFORM_ENCR_TYPE_CHACHA20_POLY1305;
+}
+
 static uword
-ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
-		     vlib_frame_t *frame, u8 is_ip4, u8 natt)
+ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame, u32 fq_index,
+		     u8 is_ip4, u8 natt)
 {
   u32 n_left = frame->n_vectors, *from;
+  u32 n_enq;
   ikev2_main_t *km = &ikev2_main;
   vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b;
   u16 nexts[VLIB_FRAME_SIZE], *next = nexts;
-  ikev2_main_per_thread_data_t *ptd = ikev2_get_per_thread_data ();
-  clib_thread_index_t thread_index = vm->thread_index;
   ikev2_stats_t _stats, *stats = &_stats;
   int res;
 
   /* no NAT traversal for ip6 */
   ASSERT (!natt || is_ip4);
+
+  if (PREDICT_FALSE (vm->thread_index != 0))
+    {
+      n_enq = vlib_buffer_enqueue_to_single_thread (
+	vm, node, fq_index, vlib_frame_vector_args (frame), 0, frame->n_vectors);
+      vlib_node_increment_counter (vm, node->node_index, IKEV2_ERROR_HANDOFF, n_enq);
+      if (PREDICT_FALSE (n_enq < frame->n_vectors))
+      vlib_node_increment_counter (vm, node->node_index, IKEV2_ERROR_HANDOFF_CONGESTION_DROP,
+				   frame->n_vectors - n_enq);
+      return n_enq;
+    }
 
   clib_memset_u16 (stats, 0, sizeof (stats[0]) / sizeof (u16));
   from = vlib_frame_vector_args (frame);
@@ -3216,15 +3433,6 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
       u32 rlen, slen = 0;
       int ip_hdr_sz = 0;
       int is_req = 0;
-
-      if (PREDICT_TRUE (thread_index != km->handoff_thread))
-      {
-	  vlib_node_increment_counter (vm, node->node_index,
-				       IKEV2_ERROR_HANDOFF, 1);
-
-	  next[0] = is_ip4 ? IKEV2_NEXT_IP4_HANDOFF : IKEV2_NEXT_IP6_HANDOFF;
-	  goto out;
-      }
       if (natt)
 	{
 	  u8 *ptr = vlib_buffer_get_current (b0);
@@ -3336,8 +3544,7 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
 		      || sa0->state == IKEV2_STATE_NOTIFY_AND_DELETE)
 		    {
 		      ike0->flags = IKEV2_HDR_FLAG_RESPONSE;
-		      slen =
-			ikev2_generate_message (b0, sa0, ike0, 0, udp0, stats);
+		      slen = ikev2_generate_message (vm, b0, sa0, ike0, 0, udp0, stats);
 		      if (~0 == slen)
 			vlib_node_increment_counter (vm, node->node_index,
 						     IKEV2_ERROR_NO_BUFF_SPACE,
@@ -3347,10 +3554,10 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
 		  if (sa0->state == IKEV2_STATE_SA_INIT)
 		    {
 		      /* add SA to the pool */
-		      pool_get (ptd->sas, sa0);
+		      pool_get (km->sas, sa0);
 		      clib_memcpy_fast (sa0, &sa, sizeof (*sa0));
 		      ikev2_init_sa (vm, sa0);
-		      hash_set (ptd->sa_by_rspi, sa0->rspi, sa0 - ptd->sas);
+		      hash_set (km->sa_by_rspi, sa0->rspi, sa0 - km->sas);
 		    }
 		  else
 		    {
@@ -3388,8 +3595,7 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
 			  ike0->msgid =
 			    clib_net_to_host_u32 (sai->last_init_msg_id);
 			  sa0->last_init_msg_id = sai->last_init_msg_id + 1;
-			  slen = ikev2_generate_message (b0, sa0, ike0, 0,
-							 udp0, stats);
+			  slen = ikev2_generate_message (vm, b0, sa0, ike0, 0, udp0, stats);
 			  if (~0 == slen)
 			    vlib_node_increment_counter (vm,
 							 node->node_index,
@@ -3407,9 +3613,9 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      if (sa0->state == IKEV2_STATE_SA_INIT)
 		{
 		  /* add SA to the pool */
-		  pool_get (ptd->sas, sa0);
+		  pool_get (km->sas, sa0);
 		  clib_memcpy_fast (sa0, &sa, sizeof (*sa0));
-		  hash_set (ptd->sa_by_rspi, sa0->rspi, sa0 - ptd->sas);
+		  hash_set (km->sa_by_rspi, sa0->rspi, sa0 - km->sas);
 		}
 	      else
 		{
@@ -3420,10 +3626,10 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
       else if (ike0->exchange == IKEV2_EXCHANGE_IKE_AUTH)
 	{
 	  uword *p;
-	  p = hash_get (ptd->sa_by_rspi, clib_net_to_host_u64 (ike0->rspi));
+	  p = hash_get (km->sa_by_rspi, clib_net_to_host_u64 (ike0->rspi));
 	  if (p)
 	    {
-	      sa0 = pool_elt_at_index (ptd->sas, p[0]);
+	      sa0 = pool_elt_at_index (km->sas, p[0]);
 	      slen = ikev2_retransmit_resp (sa0, ike0);
 	      if (slen)
 		{
@@ -3446,9 +3652,8 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
 					     IKEV2_ERROR_MALFORMED_PACKET, 1);
 	      if (sa0->state == IKEV2_STATE_AUTHENTICATED)
 		{
-		  ikev2_initial_contact_cleanup (ptd, sa0);
-		  p = hash_get (ptd->sa_by_rspi,
-				clib_net_to_host_u64 (ike0->rspi));
+		  ikev2_initial_contact_cleanup (sa0);
+		  p = hash_get (km->sa_by_rspi, clib_net_to_host_u64 (ike0->rspi));
 		  ikev2_sa_match_ts (sa0);
 		  if (sa0->state != IKEV2_STATE_TS_UNACCEPTABLE)
 		    ikev2_create_tunnel_interface (vm, sa0, &sa0->childs[0],
@@ -3465,8 +3670,7 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
 		  sa0->stats.n_sa_auth_req++;
 		  stats->n_sa_auth_req++;
 		  ike0->flags = IKEV2_HDR_FLAG_RESPONSE;
-		  slen =
-		    ikev2_generate_message (b0, sa0, ike0, 0, udp0, stats);
+		  slen = ikev2_generate_message (vm, b0, sa0, ike0, 0, udp0, stats);
 		  if (~0 == slen)
 		    vlib_node_increment_counter (vm, node->node_index,
 						 IKEV2_ERROR_NO_BUFF_SPACE,
@@ -3477,10 +3681,10 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
       else if (ike0->exchange == IKEV2_EXCHANGE_INFORMATIONAL)
 	{
 	  uword *p;
-	  p = hash_get (ptd->sa_by_rspi, clib_net_to_host_u64 (ike0->rspi));
+	  p = hash_get (km->sa_by_rspi, clib_net_to_host_u64 (ike0->rspi));
 	  if (p)
 	    {
-	      sa0 = pool_elt_at_index (ptd->sas, p[0]);
+	      sa0 = pool_elt_at_index (km->sas, p[0]);
 	      slen = ikev2_retransmit_resp (sa0, ike0);
 	      if (slen)
 		{
@@ -3517,8 +3721,7 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
 						    !sa0->is_initiator);
 			if (ch_sa)
 			  {
-			    ikev2_delete_tunnel_interface (km->vnet_main,
-							   sa0, ch_sa);
+			    ikev2_delete_tunnel_interface (vnet_get_main (), sa0, ch_sa);
 			    if (!sa0->is_initiator)
 			      {
 				vec_add2 (resp, tmp, 1);
@@ -3538,8 +3741,7 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      if (ike_hdr_is_request (ike0))
 		{
 		  ike0->flags = IKEV2_HDR_FLAG_RESPONSE;
-		  slen =
-		    ikev2_generate_message (b0, sa0, ike0, 0, udp0, stats);
+		  slen = ikev2_generate_message (vm, b0, sa0, ike0, 0, udp0, stats);
 		  if (~0 == slen)
 		    vlib_node_increment_counter (vm, node->node_index,
 						 IKEV2_ERROR_NO_BUFF_SPACE,
@@ -3550,10 +3752,10 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
       else if (ike0->exchange == IKEV2_EXCHANGE_CREATE_CHILD_SA)
 	{
 	  uword *p;
-	  p = hash_get (ptd->sa_by_rspi, clib_net_to_host_u64 (ike0->rspi));
+	  p = hash_get (km->sa_by_rspi, clib_net_to_host_u64 (ike0->rspi));
 	  if (p)
 	    {
-	      sa0 = pool_elt_at_index (ptd->sas, p[0]);
+	      sa0 = pool_elt_at_index (km->sas, p[0]);
 	      slen = ikev2_retransmit_resp (sa0, ike0);
 	      if (slen)
 		{
@@ -3604,8 +3806,7 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
 		      stats->n_rekey_req++;
 		      sa0->stats.n_rekey_req++;
 		      ike0->flags = IKEV2_HDR_FLAG_RESPONSE;
-		      slen =
-			ikev2_generate_message (b0, sa0, ike0, 0, udp0, stats);
+		      slen = ikev2_generate_message (vm, b0, sa0, ike0, 0, udp0, stats);
 		      if (~0 == slen)
 			vlib_node_increment_counter (vm, node->node_index,
 						     IKEV2_ERROR_NO_BUFF_SPACE,
@@ -3627,8 +3828,7 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
 		  if (ike_hdr_is_request (ike0))
 		    {
 		      ike0->flags = IKEV2_HDR_FLAG_RESPONSE;
-		      slen =
-			ikev2_generate_message (b0, sa0, ike0, 0, udp0, 0);
+		      slen = ikev2_generate_message (vm, b0, sa0, ike0, 0, udp0, 0);
 		      if (~0 == slen)
 			vlib_node_increment_counter (
 			  vm, node->node_index, IKEV2_ERROR_NO_BUFF_SPACE, 1);
@@ -3639,16 +3839,16 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
 		  if (!sa0->sa_rekey[0].notify_type)
 		    {
 		      ikev2_sa_t *sar, *tmp = 0;
-		      pool_get (ptd->sas, tmp);
-		      sa0 = pool_elt_at_index (ptd->sas, p[0]);
+		      pool_get (km->sas, tmp);
+		      sa0 = pool_elt_at_index (km->sas, p[0]);
 		      /* swap old/new SAs to keep index and inherit IPsec SA */
 		      clib_memcpy_fast (tmp, sa0, sizeof (*tmp));
 		      sar = sa0;
 		      sa0 = tmp;
-		      hash_set (ptd->sa_by_rspi, sa0->rspi, sa0 - ptd->sas);
-		      p = hash_get (ptd->sa_by_rspi, sa0->rspi);
+		      hash_set (km->sa_by_rspi, sa0->rspi, sa0 - km->sas);
+		      p = hash_get (km->sa_by_rspi, sa0->rspi);
 		      ikev2_complete_sa_rekey (sar, sa0, &sa0->sa_rekey[0]);
-		      hash_set (ptd->sa_by_rspi, sar->rspi, sar - ptd->sas);
+		      hash_set (km->sa_by_rspi, sar->rspi, sar - km->sas);
 		    }
 		  if (ike_hdr_is_response (ike0))
 		    {
@@ -3659,8 +3859,7 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
 		      stats->n_rekey_req++;
 		      sa0->stats.n_rekey_req++;
 		      ike0->flags = IKEV2_HDR_FLAG_RESPONSE;
-		      slen =
-			ikev2_generate_message (b0, sa0, ike0, 0, udp0, stats);
+		      slen = ikev2_generate_message (vm, b0, sa0, ike0, 0, udp0, stats);
 		      if (~0 == slen)
 			vlib_node_increment_counter (
 			  vm, node->node_index, IKEV2_ERROR_NO_BUFF_SPACE, 1);
@@ -3670,7 +3869,14 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
 	}
       else
 	{
-	  ikev2_elog_uint_peers_addr (ike0->exchange, ip40, ip60, is_ip4);
+	  if (is_ip4)
+	    log_warn ("IKEv2 exchange %d received from %U to %U", ike0->exchange,
+		      format_ip4_address, &ip40->src_address, format_ip4_address,
+		      &ip40->dst_address);
+	  else
+	    log_warn ("IKEv2 exchange %d received from %U to %U", ike0->exchange,
+		      format_ip6_address, &ip60->src_address, format_ip6_address,
+		      &ip60->dst_address);
 	}
 
     dispatch0:
@@ -3731,12 +3937,11 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  ikev2_child_sa_t *c;
 
 	  vec_foreach (c, sa0->childs)
-	    ikev2_delete_tunnel_interface (km->vnet_main, sa0, c);
+	    ikev2_delete_tunnel_interface (vnet_get_main (), sa0, c);
 
-	  ikev2_delete_sa (ptd, sa0);
+	  ikev2_delete_sa (sa0);
 	}
 
-    out:
       if (PREDICT_FALSE ((node->flags & VLIB_NODE_FLAG_TRACE)
 			 && (b0->flags & VLIB_BUFFER_IS_TRACED)))
 	{
@@ -3760,20 +3965,24 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node,
 static uword
 ikev2_ip4 (vlib_main_t * vm, vlib_node_runtime_t * node, vlib_frame_t * frame)
 {
-  return ikev2_node_internal (vm, node, frame, 1 /* is_ip4 */, 0);
+  ikev2_main_t *km = &ikev2_main;
+  return ikev2_node_internal (vm, node, frame, km->handoff_ip4_fq_index, 1 /* is_ip4 */, 0);
 }
 
 static uword
 ikev2_ip4_natt (vlib_main_t *vm, vlib_node_runtime_t *node,
 		vlib_frame_t *frame)
 {
-  return ikev2_node_internal (vm, node, frame, 1 /* is_ip4 */, 1 /* natt */);
+  ikev2_main_t *km = &ikev2_main;
+  return ikev2_node_internal (vm, node, frame, km->handoff_ip4_natt_fq_index, 1 /* is_ip4 */,
+			      1 /* natt */);
 }
 
 static uword
 ikev2_ip6 (vlib_main_t * vm, vlib_node_runtime_t * node, vlib_frame_t * frame)
 {
-  return ikev2_node_internal (vm, node, frame, 0 /* is_ip4 */, 0);
+  ikev2_main_t *km = &ikev2_main;
+  return ikev2_node_internal (vm, node, frame, km->handoff_ip6_fq_index, 0 /* is_ip4 */, 0);
 }
 
 VLIB_REGISTER_NODE (ikev2_node_ip4,static) = {
@@ -3783,13 +3992,12 @@ VLIB_REGISTER_NODE (ikev2_node_ip4,static) = {
   .format_trace = format_ikev2_trace,
   .type = VLIB_NODE_TYPE_INTERNAL,
 
-  .n_errors = IKEV2_N_ERROR,
-  .error_counters = ikev2_error_counters,
+  .n_errors = IKEV2_NODE_N_ERROR,
+  .error_counters = ikev2_node_error_counters,
 
   .n_next_nodes = IKEV2_IP4_N_NEXT,
   .next_nodes = {
     [IKEV2_NEXT_IP4_LOOKUP] = "ip4-lookup",
-    [IKEV2_NEXT_IP4_HANDOFF] = "ikev2-ip4-handoff",
     [IKEV2_NEXT_IP4_ERROR_DROP] = "error-drop",
   },
 };
@@ -3801,13 +4009,12 @@ VLIB_REGISTER_NODE (ikev2_node_ip4_natt,static) = {
   .format_trace = format_ikev2_trace,
   .type = VLIB_NODE_TYPE_INTERNAL,
 
-  .n_errors = IKEV2_N_ERROR,
-  .error_counters = ikev2_error_counters,
+  .n_errors = IKEV2_NODE_N_ERROR,
+  .error_counters = ikev2_node_error_counters,
 
   .n_next_nodes = IKEV2_IP4_N_NEXT,
   .next_nodes = {
     [IKEV2_NEXT_IP4_LOOKUP] = "ip4-lookup",
-    [IKEV2_NEXT_IP4_HANDOFF] = "ikev2-ip4-natt-handoff",
     [IKEV2_NEXT_IP4_ERROR_DROP] = "error-drop",
   },
 };
@@ -3819,13 +4026,12 @@ VLIB_REGISTER_NODE (ikev2_node_ip6,static) = {
   .format_trace = format_ikev2_trace,
   .type = VLIB_NODE_TYPE_INTERNAL,
 
-  .n_errors = IKEV2_N_ERROR,
-  .error_counters = ikev2_error_counters,
+  .n_errors = IKEV2_NODE_N_ERROR,
+  .error_counters = ikev2_node_error_counters,
 
   .n_next_nodes = IKEV2_IP6_N_NEXT,
   .next_nodes = {
     [IKEV2_NEXT_IP6_LOOKUP] = "ip6-lookup",
-    [IKEV2_NEXT_IP4_HANDOFF] = "ikev2-ip6-handoff",
     [IKEV2_NEXT_IP6_ERROR_DROP] = "error-drop",
   },
 };
@@ -3841,6 +4047,7 @@ ikev2_set_initiator_proposals (vlib_main_t * vm, ikev2_sa_t * sa,
   ikev2_sa_proposal_t *proposal;
   vec_add2 (*proposals, proposal, 1);
   ikev2_sa_transform_t *td;
+  ikev2_sa_transform_t t;
   int error;
 
   /* Encryption */
@@ -3851,15 +4058,19 @@ ikev2_set_initiator_proposals (vlib_main_t * vm, ikev2_sa_t * sa,
 	&& td->encr_type == ts->crypto_alg
 	&& td->key_len == ts->crypto_key_size / 8)
       {
-	u16 attr[2];
-	attr[0] = clib_host_to_net_u16 (14 | (1 << 15));
-	attr[1] = clib_host_to_net_u16 (td->key_len << 3);
-	vec_add (td->attrs, (u8 *) attr, 4);
-	vec_add1 (proposal->transforms, *td);
-	td->attrs = 0;
+	  t = *td;
+	  t.attrs = 0;
+	  if (t.key_len)
+	    {
+	      u16 attr[2];
+	      attr[0] = clib_host_to_net_u16 (14 | (1 << 15));
+	      attr[1] = clib_host_to_net_u16 (t.key_len << 3);
+	      vec_add (t.attrs, (u8 *) attr, 4);
+	    }
+	  vec_add1 (proposal->transforms, t);
 
-	error = 0;
-	break;
+	  error = 0;
+	  break;
       }
   }
   if (error)
@@ -3884,10 +4095,9 @@ ikev2_set_initiator_proposals (vlib_main_t * vm, ikev2_sa_t * sa,
       }
       if (error)
 	{
-	  ikev2_elog_error
-	    ("Didn't find any supported algorithm for IKEV2_TRANSFORM_TYPE_INTEG");
-	  r = clib_error_return (0, "Unsupported algorithm");
-	  return r;
+	log_err ("Didn't find any supported algorithm for IKEV2_TRANSFORM_TYPE_INTEG");
+	r = clib_error_return (0, "Unsupported algorithm");
+	return r;
 	}
     }
 
@@ -3897,8 +4107,9 @@ ikev2_set_initiator_proposals (vlib_main_t * vm, ikev2_sa_t * sa,
       error = 1;
       vec_foreach (td, km->supported_transforms)
       {
-	if (td->type == IKEV2_TRANSFORM_TYPE_PRF
-	    && td->prf_type == IKEV2_TRANSFORM_PRF_TYPE_PRF_HMAC_SHA2_256)
+	  if (td->type == IKEV2_TRANSFORM_TYPE_PRF &&
+	      td->prf_type ==
+		(ts->prf_alg ? ts->prf_alg : IKEV2_TRANSFORM_PRF_TYPE_PRF_HMAC_SHA2_256))
 	  {
 	    vec_add1 (proposal->transforms, *td);
 	    error = 0;
@@ -4090,9 +4301,7 @@ ikev2_unregister_udp_port (ikev2_profile_t *p)
 }
 
 static void
-ikev2_initiate_delete_ike_sa_internal (vlib_main_t * vm,
-				       ikev2_main_per_thread_data_t * tkm,
-				       ikev2_sa_t * sa, u8 send_notification)
+ikev2_initiate_delete_ike_sa_internal (vlib_main_t *vm, ikev2_sa_t *sa, u8 send_notification)
 {
   ikev2_main_t *km = &ikev2_main;
   ip_address_t *src, *dst;
@@ -4113,7 +4322,7 @@ ikev2_initiate_delete_ike_sa_internal (vlib_main_t * vm,
       bi0 = ikev2_get_new_ike_header_buff (vm, &b0);
       if (!bi0)
 	{
-	  ikev2_log_error ("buffer alloc failure");
+	  log_err ("buffer alloc failure");
 	  goto delete_sa;
 	}
 
@@ -4124,7 +4333,7 @@ ikev2_initiate_delete_ike_sa_internal (vlib_main_t * vm,
       ike0->flags = 0;
       ike0->msgid = clib_host_to_net_u32 (sa->last_init_msg_id);
       sa->last_init_msg_id += 1;
-      len = ikev2_generate_message (b0, sa, ike0, 0, 0, 0);
+      len = ikev2_generate_message (vm, b0, sa, ike0, 0, 0, 0);
       if (~0 == len)
 	return;
 
@@ -4149,22 +4358,21 @@ ikev2_initiate_delete_ike_sa_internal (vlib_main_t * vm,
 delete_sa:
   /* delete local SA */
   vec_foreach (c, sa->childs)
-    ikev2_delete_tunnel_interface (km->vnet_main, sa, c);
+    ikev2_delete_tunnel_interface (vnet_get_main (), sa, c);
 
   u64 rspi = sa->rspi;
   ikev2_sa_free_all_vec (sa);
-  uword *p = hash_get (tkm->sa_by_rspi, rspi);
+  uword *p = hash_get (km->sa_by_rspi, rspi);
   if (p)
     {
-      hash_unset (tkm->sa_by_rspi, rspi);
-      pool_put (tkm->sas, sa);
+      hash_unset (km->sa_by_rspi, rspi);
+      pool_put (km->sas, sa);
     }
 }
 
 static void
 ikev2_cleanup_profile_sessions (ikev2_main_t * km, ikev2_profile_t * p)
 {
-  ikev2_main_per_thread_data_t *tkm;
   ikev2_sa_t *sa;
   u32 pi = p - km->profiles;
   u32 *sai;
@@ -4184,20 +4392,16 @@ ikev2_cleanup_profile_sessions (ikev2_main_t * km, ikev2_profile_t * p)
   }
   vec_reset_length (del_sai);
 
-  vec_foreach (tkm, km->per_thread_data)
+  pool_foreach (sa, km->sas)
   {
-    pool_foreach (sa, tkm->sas)  {
-      if (sa->profile_index != ~0 && pi == sa->profile_index)
-        vec_add1 (del_sai, sa - tkm->sas);
-    }
+    if (sa->profile_index != ~0 && pi == sa->profile_index)
+      vec_add1 (del_sai, sa - km->sas);
+  }
 
-    vec_foreach (sai, del_sai)
-    {
-      sa = pool_elt_at_index (tkm->sas, sai[0]);
-      ikev2_initiate_delete_ike_sa_internal (km->vlib_main, tkm, sa, 1);
-    }
-
-    vec_reset_length (del_sai);
+  vec_foreach (sai, del_sai)
+  {
+    sa = pool_elt_at_index (km->sas, sai[0]);
+    ikev2_initiate_delete_ike_sa_internal (vlib_get_main (), sa, 1);
   }
 
   vec_free (del_sai);
@@ -4485,11 +4689,10 @@ ikev2_set_profile_responder (vlib_main_t * vm, u8 * name,
 }
 
 clib_error_t *
-ikev2_set_profile_ike_transforms (vlib_main_t * vm, u8 * name,
-				  ikev2_transform_encr_type_t crypto_alg,
+ikev2_set_profile_ike_transforms (vlib_main_t *vm, u8 *name, ikev2_transform_encr_type_t crypto_alg,
 				  ikev2_transform_integ_type_t integ_alg,
-				  ikev2_transform_dh_type_t dh_type,
-				  u32 crypto_key_size)
+				  ikev2_transform_prf_type_t prf_alg,
+				  ikev2_transform_dh_type_t dh_type, u32 crypto_key_size)
 {
   ikev2_profile_t *p;
 
@@ -4497,13 +4700,20 @@ ikev2_set_profile_ike_transforms (vlib_main_t * vm, u8 * name,
   if (!p)
     return clib_error_return (0, "unknown profile %v", name);
 
-  if ((IKEV2_TRANSFORM_INTEG_TYPE_NONE != integ_alg) +
-	(IKEV2_TRANSFORM_ENCR_TYPE_AES_GCM_16 == crypto_alg) !=
-      1)
+  if ((IKEV2_TRANSFORM_INTEG_TYPE_NONE != integ_alg) + ikev2_encr_is_aead (crypto_alg) != 1)
     return clib_error_return (0, "invalid cipher + integrity algorithm");
+
+  if (crypto_alg == IKEV2_TRANSFORM_ENCR_TYPE_AES_CTR)
+    return clib_error_return (0, "AES-CTR is not supported for IKE SAs");
+
+  if (integ_alg == IKEV2_TRANSFORM_INTEG_TYPE_AUTH_AES_128_GMAC ||
+      integ_alg == IKEV2_TRANSFORM_INTEG_TYPE_AUTH_AES_192_GMAC ||
+      integ_alg == IKEV2_TRANSFORM_INTEG_TYPE_AUTH_AES_256_GMAC)
+    return clib_error_return (0, "AES-GMAC is not supported for IKE SAs");
 
   p->ike_ts.crypto_alg = crypto_alg;
   p->ike_ts.integ_alg = integ_alg;
+  p->ike_ts.prf_alg = prf_alg;
   p->ike_ts.dh_type = dh_type;
   p->ike_ts.crypto_key_size = crypto_key_size;
   return 0;
@@ -4525,6 +4735,15 @@ ikev2_set_profile_esp_transforms (vlib_main_t * vm, u8 * name,
       r = clib_error_return (0, "unknown profile %v", name);
       return r;
     }
+
+  if ((integ_alg == IKEV2_TRANSFORM_INTEG_TYPE_AUTH_AES_128_GMAC ||
+       integ_alg == IKEV2_TRANSFORM_INTEG_TYPE_AUTH_AES_192_GMAC ||
+       integ_alg == IKEV2_TRANSFORM_INTEG_TYPE_AUTH_AES_256_GMAC) &&
+      crypto_alg != IKEV2_TRANSFORM_ENCR_TYPE_NULL)
+    return clib_error_return (0, "AES-GMAC requires null encryption");
+
+  if (integ_alg == IKEV2_TRANSFORM_INTEG_TYPE_AUTH_AES_CMAC_96)
+    return clib_error_return (0, "AES-CMAC-96 is not supported for ESP SAs");
 
   p->esp_ts.crypto_alg = crypto_alg;
   p->esp_ts.integ_alg = integ_alg;
@@ -4803,7 +5022,7 @@ ikev2_initiate_sa_init (vlib_main_t * vm, u8 * name)
       ikev2_sa_free_all_vec (&sa);
       ikev2_payload_destroy_chain (chain);
       char *errmsg = "buffer alloc failure";
-      ikev2_log_error (errmsg);
+      log_err (errmsg);
       return clib_error_return (0, errmsg);
     }
   ike0 = vlib_buffer_get_current (b0);
@@ -4841,7 +5060,7 @@ ikev2_initiate_sa_init (vlib_main_t * vm, u8 * name)
   vec_add (sa.childs[0].tsi, &p->loc_ts, 1);
   vec_add (sa.childs[0].tsr, &p->rem_ts, 1);
 
-  ikev2_initial_contact_cleanup (0, &sa);
+  ikev2_initial_contact_cleanup (&sa);
 
   /* add SA to the pool */
   ikev2_sa_t *sa0 = 0;
@@ -4854,11 +5073,14 @@ ikev2_initiate_sa_init (vlib_main_t * vm, u8 * name)
       ikev2_send_ike (vm, &src_if_ip, &p->responder.addr, bi0, len, IKEV2_PORT,
 		      sa.dst_port, sa.sw_if_index);
 
-      ikev2_elog_exchange
-	("ispi %lx rspi %lx IKEV2_EXCHANGE_SA_INIT sent to ",
-	 clib_host_to_net_u64 (sa0->ispi), 0,
-	 ip_addr_v4 (&p->responder.addr).as_u32,
-	 ip_addr_version (&p->responder.addr) == AF_IP4);
+      if (ip_addr_version (&p->responder.addr) == AF_IP4)
+	log_debug ("ispi %lx rspi %lx IKEV2_EXCHANGE_SA_INIT sent to %U",
+		   clib_host_to_net_u64 (sa0->ispi), 0, format_ip4_address,
+		   &ip_addr_v4 (&p->responder.addr));
+      else
+	log_debug ("ispi %lx rspi %lx IKEV2_EXCHANGE_SA_INIT sent to %U",
+		   clib_host_to_net_u64 (sa0->ispi), 0, format_ip6_address,
+		   &ip_addr_v6 (&p->responder.addr));
     }
 
   return 0;
@@ -4869,7 +5091,6 @@ ikev2_delete_child_sa_internal (vlib_main_t * vm, ikev2_sa_t * sa,
 				ikev2_child_sa_t * csa)
 {
   /* Create the Initiator notification for child SA removal */
-  ikev2_main_t *km = &ikev2_main;
   ike_header_t *ike0;
   u32 bi0 = 0;
   vlib_buffer_t *b0;
@@ -4878,7 +5099,7 @@ ikev2_delete_child_sa_internal (vlib_main_t * vm, ikev2_sa_t * sa,
   bi0 = ikev2_get_new_ike_header_buff (vm, &b0);
   if (!bi0)
     {
-      ikev2_log_error ("buffer alloc failure");
+      log_err ("buffer alloc failure");
       return;
     }
 
@@ -4892,7 +5113,7 @@ ikev2_delete_child_sa_internal (vlib_main_t * vm, ikev2_sa_t * sa,
   sa->del->spi = csa->i_proposals->spi;
   ike0->msgid = clib_host_to_net_u32 (sa->last_init_msg_id);
   sa->last_init_msg_id += 1;
-  len = ikev2_generate_message (b0, sa, ike0, 0, 0, 0);
+  len = ikev2_generate_message (vm, b0, sa, ike0, 0, 0, 0);
   if (~0 == len)
     return;
 
@@ -4902,7 +5123,7 @@ ikev2_delete_child_sa_internal (vlib_main_t * vm, ikev2_sa_t * sa,
 		  ikev2_get_port (sa), sa->dst_port, sa->sw_if_index);
 
   /* delete local child SA */
-  ikev2_delete_tunnel_interface (km->vnet_main, sa, csa);
+  ikev2_delete_tunnel_interface (vnet_get_main (), sa, csa);
   ikev2_sa_del_child_sa (sa, csa);
 }
 
@@ -4911,25 +5132,20 @@ ikev2_initiate_delete_child_sa (vlib_main_t * vm, u32 ispi)
 {
   clib_error_t *r;
   ikev2_main_t *km = &ikev2_main;
-  ikev2_main_per_thread_data_t *tkm;
   ikev2_sa_t *fsa = 0;
   ikev2_child_sa_t *fchild = 0;
+  ikev2_sa_t *sa;
 
   /* Search for the child SA */
-  vec_foreach (tkm, km->per_thread_data)
-  {
-    ikev2_sa_t *sa;
-    if (fchild)
-      break;
-    pool_foreach (sa, tkm->sas)  {
-      fchild = ikev2_sa_get_child(sa, ispi, IKEV2_PROTOCOL_ESP, 1);
+  pool_foreach (sa, km->sas)
+    {
+      fchild = ikev2_sa_get_child (sa, ispi, IKEV2_PROTOCOL_ESP, 1);
       if (fchild)
-        {
-          fsa = sa;
-          break;
-        }
+	{
+	  fsa = sa;
+	  break;
+	}
     }
-  }
 
   if (!fchild || !fsa)
     {
@@ -4949,25 +5165,18 @@ ikev2_initiate_delete_ike_sa (vlib_main_t * vm, u64 ispi)
 {
   clib_error_t *r;
   ikev2_main_t *km = &ikev2_main;
-  ikev2_main_per_thread_data_t *tkm;
   ikev2_sa_t *fsa = 0;
-  ikev2_main_per_thread_data_t *ftkm = 0;
+  ikev2_sa_t *sa;
 
   /* Search for the IKE SA */
-  vec_foreach (tkm, km->per_thread_data)
-  {
-    ikev2_sa_t *sa;
-    if (fsa)
-      break;
-    pool_foreach (sa, tkm->sas)  {
+  pool_foreach (sa, km->sas)
+    {
       if (sa->ispi == ispi)
-        {
-          fsa = sa;
-          ftkm = tkm;
-          break;
-        }
+	{
+	  fsa = sa;
+	  break;
+	}
     }
-  }
 
   if (!fsa)
     {
@@ -4975,7 +5184,7 @@ ikev2_initiate_delete_ike_sa (vlib_main_t * vm, u64 ispi)
       return r;
     }
 
-  ikev2_initiate_delete_ike_sa_internal (vm, ftkm, fsa, 1);
+  ikev2_initiate_delete_ike_sa_internal (vm, fsa, 1);
   return 0;
 }
 
@@ -4992,7 +5201,7 @@ ikev2_rekey_child_sa_internal (vlib_main_t * vm, ikev2_sa_t * sa,
   bi0 = ikev2_get_new_ike_header_buff (vm, &b0);
   if (!bi0)
     {
-      ikev2_log_error ("buffer alloc failure");
+      log_err ("buffer alloc failure");
       return;
     }
 
@@ -5016,7 +5225,7 @@ ikev2_rekey_child_sa_internal (vlib_main_t * vm, ikev2_sa_t * sa,
   proposals[0].spi &= 0xffffffff;
   rekey->spi = proposals[0].spi;
   rekey->ispi = csa->i_proposals->spi;
-  len = ikev2_generate_message (b0, sa, ike0, proposals, 0, 0);
+  len = ikev2_generate_message (vm, b0, sa, ike0, proposals, 0, 0);
   if (~0 == len)
     return;
 
@@ -5032,25 +5241,20 @@ ikev2_initiate_rekey_child_sa (vlib_main_t * vm, u32 ispi)
 {
   clib_error_t *r;
   ikev2_main_t *km = &ikev2_main;
-  ikev2_main_per_thread_data_t *tkm;
   ikev2_sa_t *fsa = 0;
   ikev2_child_sa_t *fchild = 0;
+  ikev2_sa_t *sa;
 
   /* Search for the child SA */
-  vec_foreach (tkm, km->per_thread_data)
-  {
-    ikev2_sa_t *sa;
-    if (fchild)
-      break;
-    pool_foreach (sa, tkm->sas)  {
-      fchild = ikev2_sa_get_child(sa, ispi, IKEV2_PROTOCOL_ESP, 1);
+  pool_foreach (sa, km->sas)
+    {
+      fchild = ikev2_sa_get_child (sa, ispi, IKEV2_PROTOCOL_ESP, 1);
       if (fchild)
-        {
-          fsa = sa;
-          break;
-        }
+	{
+	  fsa = sa;
+	  break;
+	}
     }
-  }
 
   if (!fchild || !fsa)
     {
@@ -5077,22 +5281,18 @@ ikev2_sa_del (ikev2_profile_t * p, u32 sw_if_index)
   u64 *ispi, *ispi_vec = 0;
   ikev2_sa_t *sa, **sap, **sa_vec = 0;
   ikev2_main_t *km = &ikev2_main;
-  ikev2_main_per_thread_data_t *tkm;
   p->responder.sw_if_index = ~0;
 
-  vec_foreach (tkm, km->per_thread_data)
-  {
-    pool_foreach (sa, tkm->sas)  {
+  pool_foreach (sa, km->sas)
+    {
       if (ikev2_sa_sw_if_match (sa, sw_if_index))
-        vec_add1 (sa_vec, sa);
+	vec_add1 (sa_vec, sa);
     }
 
-    vec_foreach (sap, sa_vec)
+  vec_foreach (sap, sa_vec)
     {
-      ikev2_initiate_delete_ike_sa_internal (km->vlib_main, tkm, *sap, 0);
+      ikev2_initiate_delete_ike_sa_internal (vlib_get_main (), *sap, 0);
     }
-    vec_reset_length (sa_vec);
-  }
   vec_free (sa_vec);
 
   pool_foreach (sa, km->sais)  {
@@ -5134,58 +5334,36 @@ ikev2_init (vlib_main_t * vm)
 
   clib_memset (km, 0, sizeof (ikev2_main_t));
 
-  km->log_level = IKEV2_LOG_ERROR;
   km->log_class = vlib_log_register_class ("ikev2", 0);
-
-  km->vnet_main = vnet_get_main ();
-  km->vlib_main = vm;
 
   km->sleep_interval = IKEV2_SLEEP_INTERVAL;
 
   km->liveness_period = IKEV2_LIVENESS_PERIOD_CHECK;
   km->liveness_max_retries = IKEV2_LIVENESS_RETRIES;
 
-  km->handoff_thread = vlib_num_workers () ? 1 : 0;
+  km->ipip_add_tunnel_fn_ptr = vlib_get_plugin_symbol ("ipip_plugin.so", "ipip_add_tunnel");
+  km->ipip_del_tunnel_fn_ptr = vlib_get_plugin_symbol ("ipip_plugin.so", "ipip_del_tunnel");
+  km->ipip_tunnel_db_find_sw_if_index_fn_ptr =
+    vlib_get_plugin_symbol ("ipip_plugin.so", "ipip_tunnel_db_find_sw_if_index");
+  if (!km->ipip_add_tunnel_fn_ptr || !km->ipip_del_tunnel_fn_ptr ||
+      !km->ipip_tunnel_db_find_sw_if_index_fn_ptr)
+    {
+      log_err ("cannot load symbols from ipip plugin");
+      return clib_error_return (0, "cannot load symbols from ipip plugin");
+    }
 
   return 0;
 }
 
 VLIB_INIT_FUNCTION (ikev2_init) = {
-  .runs_after = VLIB_INITS ("ipsec_init", "ipsec_punt_init"),
+  .runs_after = VLIB_INITS ("ipsec_init", "ipsec_punt_init", "ipip_init"),
 };
 
-static clib_error_t *
-ikev2_config (vlib_main_t *vm, unformat_input_t *input)
-{
-  ikev2_main_t *km = &ikev2_main;
-
-  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
-  {
-    if (unformat (input, "handoff-thread %d", &km->handoff_thread))
-      {
-      if (km->handoff_thread > vlib_num_workers ())
-	{
-	  return clib_error_return (0, "wrong handoff-thread %d",
-				    km->handoff_thread);
-	}
-      }
-    else
-      return clib_error_return (0, "unknown input `%U'", format_unformat_error,
-				input);
-  }
-
-  return 0;
-}
-
-VLIB_CONFIG_FUNCTION (ikev2_config, "ikev2");
-
 static u8
-ikev2_mngr_process_child_sa (ikev2_sa_t * sa, ikev2_child_sa_t * csa,
-			     u8 del_old_ids)
+ikev2_mngr_process_child_sa (vlib_main_t *vm, ikev2_sa_t *sa, ikev2_child_sa_t *csa, u8 del_old_ids)
 {
   ikev2_main_t *km = &ikev2_main;
   ikev2_profile_t *p = 0;
-  vlib_main_t *vm = km->vlib_main;
   f64 now = vlib_time_now (vm);
   u8 res = 0;
 
@@ -5207,8 +5385,8 @@ ikev2_mngr_process_child_sa (ikev2_sa_t * sa, ikev2_child_sa_t * csa,
 	  else if (csa->rekey_retries > 0)
 	    {
 	      csa->rekey_retries--;
-	      ikev2_log_debug ("Rekeying Child SA 0x%x, retries left %d",
-			       csa->i_proposals->spi, csa->rekey_retries);
+	      log_debug ("Rekeying Child SA 0x%x, retries left %d", csa->i_proposals->spi,
+			 csa->rekey_retries);
 	      if (csa->rekey_retries == 0)
 		{
 		  csa->rekey_retries = -1;
@@ -5227,9 +5405,8 @@ ikev2_mngr_process_child_sa (ikev2_sa_t * sa, ikev2_child_sa_t * csa,
 
   if (del_old_ids)
     {
-      ipip_tunnel_t *ipip = NULL;
-      u32 sw_if_index = sa->is_tun_itf_set ? sa->tun_itf : ~0;
-      if (~0 == sw_if_index)
+      u32 sw_if_index = sa->is_tun_itf_set ? sa->tun_itf : INDEX_INVALID;
+      if (INDEX_INVALID == sw_if_index)
 	{
 	  ip46_address_t local_ip;
 	  ip46_address_t remote_ip;
@@ -5255,12 +5432,10 @@ ikev2_mngr_process_child_sa (ikev2_sa_t * sa, ikev2_child_sa_t * csa,
          .fib_index = 0,
        };
 
-	  ipip = ipip_tunnel_db_find (&key);
+       sw_if_index = km->ipip_tunnel_db_find_sw_if_index_fn_ptr (&key);
 
-	  if (ipip)
-	    sw_if_index = ipip->sw_if_index;
-	  else
-	    return res;
+       if (INDEX_INVALID == sw_if_index)
+	 return res;
 	}
 
       u32 *sas_in = NULL;
@@ -5275,21 +5450,6 @@ ikev2_mngr_process_child_sa (ikev2_sa_t * sa, ikev2_child_sa_t * csa,
     }
 
   return res;
-}
-
-int
-ikev2_set_log_level (ikev2_log_level_t log_level)
-{
-  ikev2_main_t *km = &ikev2_main;
-
-  if (log_level >= IKEV2_LOG_MAX)
-    {
-      ikev2_log_error ("unknown logging level %d", log_level);
-      return -1;
-    }
-
-  km->log_level = log_level;
-  return 0;
 }
 
 clib_error_t *
@@ -5336,32 +5496,26 @@ ikev2_profile_natt_disable (u8 * name)
 }
 
 static void
-ikev2_mngr_process_ipsec_sa (ipsec_sa_t * ipsec_sa)
+ikev2_mngr_process_ipsec_sa (vlib_main_t *vm, ipsec_sa_t *ipsec_sa)
 {
   ikev2_main_t *km = &ikev2_main;
-  vlib_main_t *vm = km->vlib_main;
-  ikev2_main_per_thread_data_t *tkm;
   ikev2_sa_t *fsa = 0;
   ikev2_profile_t *p = 0;
   ikev2_child_sa_t *fchild = 0;
   f64 now = vlib_time_now (vm);
   vlib_counter_t counts;
+  ikev2_sa_t *sa;
 
   /* Search for the SA and child SA */
-  vec_foreach (tkm, km->per_thread_data)
-  {
-    ikev2_sa_t *sa;
-    if (fchild)
-      break;
-    pool_foreach (sa, tkm->sas)  {
-      fchild = ikev2_sa_get_child(sa, ipsec_sa->spi, IKEV2_PROTOCOL_ESP, 1);
+  pool_foreach (sa, km->sas)
+    {
+      fchild = ikev2_sa_get_child (sa, ipsec_sa->spi, IKEV2_PROTOCOL_ESP, 1);
       if (fchild)
-        {
-          fsa = sa;
-          break;
-        }
+	{
+	  fsa = sa;
+	  break;
+	}
     }
-  }
   vlib_get_combined_counter (&ipsec_sa_counters,
 			     ipsec_sa->stat_index, &counts);
 
@@ -5438,16 +5592,15 @@ ikev2_process_pending_sa_init_one (vlib_main_t *vm, ikev2_main_t *km,
 	}
     }
 
-  if (vlib_buffer_alloc (km->vlib_main, &bi0, 1) != 1)
+  if (vlib_buffer_alloc (vm, &bi0, 1) != 1)
     return;
 
-  vlib_buffer_t *b = vlib_get_buffer (km->vlib_main, bi0);
+  vlib_buffer_t *b = vlib_get_buffer (vm, bi0);
   clib_memcpy_fast (vlib_buffer_get_current (b),
 		    sa->last_sa_init_req_packet_data,
 		    vec_len (sa->last_sa_init_req_packet_data));
 
-  ikev2_send_ike (km->vlib_main, &sa->iaddr, &sa->raddr, bi0,
-		  vec_len (sa->last_sa_init_req_packet_data),
+  ikev2_send_ike (vm, &sa->iaddr, &sa->raddr, bi0, vec_len (sa->last_sa_init_req_packet_data),
 		  ikev2_get_port (sa), IKEV2_PORT, sa->sw_if_index);
 }
 
@@ -5469,9 +5622,8 @@ ikev2_process_pending_sa_init (vlib_main_t *vm, ikev2_main_t *km)
 }
 
 static void
-ikev2_send_informational_request (ikev2_sa_t * sa)
+ikev2_send_informational_request (vlib_main_t *vm, ikev2_sa_t *sa)
 {
-  ikev2_main_t *km = &ikev2_main;
   ip_address_t *src, *dst;
   ike_header_t *ike0;
   vlib_buffer_t *b0;
@@ -5479,10 +5631,10 @@ ikev2_send_informational_request (ikev2_sa_t * sa)
   u16 dp;
   int len;
 
-  bi0 = ikev2_get_new_ike_header_buff (km->vlib_main, &b0);
+  bi0 = ikev2_get_new_ike_header_buff (vm, &b0);
   if (!bi0)
     {
-      ikev2_log_error ("buffer alloc failure");
+      log_err ("buffer alloc failure");
       return;
     }
 
@@ -5493,7 +5645,7 @@ ikev2_send_informational_request (ikev2_sa_t * sa)
   ike0->msgid = clib_host_to_net_u32 (sa->last_init_msg_id);
   ike0->flags = 0;
   sa->last_init_msg_id += 1;
-  len = ikev2_generate_message (b0, sa, ike0, 0, 0, 0);
+  len = ikev2_generate_message (vm, b0, sa, ike0, 0, 0, 0);
   if (~0 == len)
     return;
 
@@ -5513,8 +5665,7 @@ ikev2_send_informational_request (ikev2_sa_t * sa)
 
   dp = sa->dst_port ? sa->dst_port : ikev2_get_port (sa);
 
-  ikev2_send_ike (km->vlib_main, src, dst, bi0, len, ikev2_get_port (sa), dp,
-		  sa->sw_if_index);
+  ikev2_send_ike (vm, src, dst, bi0, len, ikev2_get_port (sa), dp, sa->sw_if_index);
 }
 
 void
@@ -5525,10 +5676,9 @@ ikev2_disable_dpd (void)
 }
 
 static int
-ikev2_mngr_process_responder_sas (ikev2_sa_t *sa)
+ikev2_mngr_process_responder_sas (vlib_main_t *vm, ikev2_sa_t *sa)
 {
   ikev2_main_t *km = &ikev2_main;
-  vlib_main_t *vm = km->vlib_main;
 
   if (!sa->keys_generated)
     return 0;
@@ -5542,7 +5692,7 @@ ikev2_mngr_process_responder_sas (ikev2_sa_t *sa)
     {
       sa->liveness_retries++;
       sa->liveness_period_check = now + km->liveness_period;
-      ikev2_send_informational_request (sa);
+      ikev2_send_informational_request (vm, sa);
     }
   return 0;
 }
@@ -5566,20 +5716,18 @@ ikev2_mngr_process_fn (vlib_main_t * vm, vlib_node_runtime_t * rt,
       vlib_process_get_events (vm, NULL);
 
       /* process ike child sas */
-      ikev2_main_per_thread_data_t *tkm;
-      vec_foreach (tkm, km->per_thread_data)
-      {
-	ikev2_sa_t *sa;
-	u32 *to_be_deleted = 0;
+      ikev2_sa_t *sa;
+      u32 *to_be_deleted = 0;
 
-        pool_foreach (sa, tkm->sas)  {
-          ikev2_child_sa_t *c;
-          u8 del_old_ids = 0;
+      pool_foreach (sa, km->sas)
+	{
+	  ikev2_child_sa_t *c;
+	  u8 del_old_ids = 0;
 
 	  if (sa->state == IKEV2_STATE_SA_INIT)
 	    {
 	      if (vec_len (sa->childs) > 0)
-		vec_add1 (to_be_deleted, sa - tkm->sas);
+		vec_add1 (to_be_deleted, sa - km->sas);
 	    }
 	  else if (sa->state != IKEV2_STATE_AUTHENTICATED)
 	    continue;
@@ -5593,25 +5741,25 @@ ikev2_mngr_process_fn (vlib_main_t * vm, vlib_node_runtime_t * rt,
 	    sa->old_id_expiration -= 1;
 
 	  vec_foreach (c, sa->childs)
-	    ikev2_mngr_process_child_sa (sa, c, del_old_ids);
+	    ikev2_mngr_process_child_sa (vm, sa, c, del_old_ids);
 
-	  if (!km->dpd_disabled && ikev2_mngr_process_responder_sas (sa))
-	    vec_add1 (to_be_deleted, sa - tkm->sas);
-	  }
+	  if (!km->dpd_disabled && ikev2_mngr_process_responder_sas (vm, sa))
+	    vec_add1 (to_be_deleted, sa - km->sas);
+	}
 
-	vec_foreach (sai, to_be_deleted)
+      vec_foreach (sai, to_be_deleted)
 	{
-	  sa = pool_elt_at_index (tkm->sas, sai[0]);
+	  sa = pool_elt_at_index (km->sas, sai[0]);
 	  const u32 profile_index = sa->profile_index;
 	  const int reinitiate = (sa->is_initiator && profile_index != ~0);
 	  vec_foreach (c, sa->childs)
-	  {
-	    ikev2_delete_tunnel_interface (km->vnet_main, sa, c);
-	    ikev2_sa_del_child_sa (sa, c);
-	  }
+	    {
+	      ikev2_delete_tunnel_interface (vnet_get_main (), sa, c);
+	      ikev2_sa_del_child_sa (sa, c);
+	    }
 	  ikev2_sa_free_all_vec (sa);
-	  hash_unset (tkm->sa_by_rspi, sa->rspi);
-	  pool_put (tkm->sas, sa);
+	  hash_unset (km->sa_by_rspi, sa->rspi);
+	  pool_put (km->sas, sa);
 
 	  if (reinitiate)
 	    {
@@ -5621,21 +5769,20 @@ ikev2_mngr_process_fn (vlib_main_t * vm, vlib_node_runtime_t * rt,
 		  clib_error_t *e = ikev2_initiate_sa_init (vm, p->name);
 		  if (e)
 		    {
-		      ikev2_log_error ("%U", format_clib_error, e);
-		      clib_error_free (e);
+			  log_err ("%U", format_clib_error, e);
+			  clib_error_free (e);
 		    }
 		}
 	    }
 	}
-	vec_free (to_be_deleted);
-      }
+      vec_free (to_be_deleted);
 
       /* process ipsec sas */
-      ipsec_sa_t *sa;
-      pool_foreach (sa, im->sa_pool)
-      {
-	ikev2_mngr_process_ipsec_sa (sa);
-      }
+      ipsec_sa_t *ipsec_sa;
+      pool_foreach (ipsec_sa, im->sa_pool)
+	{
+	  ikev2_mngr_process_ipsec_sa (vm, ipsec_sa);
+	}
 
       ikev2_process_pending_sa_init (vm, km);
     }
@@ -5652,9 +5799,6 @@ VLIB_REGISTER_NODE (ikev2_mngr_process_node, static) = {
 static void
 ikev2_lazy_init (ikev2_main_t *km)
 {
-  vlib_thread_main_t *tm = vlib_get_thread_main ();
-  int thread_id;
-
   if (km->lazy_init_done)
     return;
 
@@ -5662,27 +5806,18 @@ ikev2_lazy_init (ikev2_main_t *km)
 
   mhash_init_vec_string (&km->profile_index_by_name, sizeof (uword));
 
-  vec_validate_aligned (km->per_thread_data, tm->n_vlib_mains - 1,
-			CLIB_CACHE_LINE_BYTES);
-  for (thread_id = 0; thread_id < tm->n_vlib_mains; thread_id++)
-    {
-      ikev2_main_per_thread_data_t *ptd =
-	vec_elt_at_index (km->per_thread_data, thread_id);
-
-      ptd->sa_by_rspi = hash_create (0, sizeof (uword));
-
 #if OPENSSL_VERSION_NUMBER >= 0x10100000L
-      ptd->evp_ctx = EVP_CIPHER_CTX_new ();
-      ptd->hmac_ctx = HMAC_CTX_new ();
+  km->evp_ctx = EVP_CIPHER_CTX_new ();
+  km->hmac_ctx = HMAC_CTX_new ();
 #else
-      EVP_CIPHER_CTX_init (&ptd->_evp_ctx);
-      ptd->evp_ctx = &ptd->_evp_ctx;
-      HMAC_CTX_init (&(ptd->_hmac_ctx));
-      ptd->hmac_ctx = &ptd->_hmac_ctx;
+  EVP_CIPHER_CTX_init (&km->_evp_ctx);
+  km->evp_ctx = &km->_evp_ctx;
+  HMAC_CTX_init (&(km->_hmac_ctx));
+  km->hmac_ctx = &km->_hmac_ctx;
 #endif
-    }
 
   km->sa_by_ispi = hash_create (0, sizeof (uword));
+  km->sa_by_rspi = hash_create (0, sizeof (uword));
   km->sw_if_indices = hash_create (0, 0);
 
   km->punt_hdl = vlib_punt_client_register ("ikev2");
@@ -5690,16 +5825,19 @@ ikev2_lazy_init (ikev2_main_t *km)
   km->dns_resolve_name_ptr =
     vlib_get_plugin_symbol ("dns_plugin.so", "dns_resolve_name");
   if (!km->dns_resolve_name_ptr)
-    ikev2_log_error ("cannot load symbols from dns plugin");
+    log_err ("cannot load symbols from dns plugin");
 
-  km->handoff_ip4_fq_index =
-    vlib_frame_queue_main_init (ikev2_node_ip4.index, 0);
+  km->handoff_ip4_fq_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ikev2_node_ip4.index,
+  });
 
-  km->handoff_ip4_natt_fq_index =
-    vlib_frame_queue_main_init (ikev2_node_ip4_natt.index, 0);
+  km->handoff_ip4_natt_fq_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ikev2_node_ip4_natt.index,
+  });
 
-  km->handoff_ip6_fq_index =
-    vlib_frame_queue_main_init (ikev2_node_ip6.index, 0);
+  km->handoff_ip6_fq_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ikev2_node_ip6.index,
+  });
 
   /* wake up ikev2 process */
   vlib_process_signal_event (vlib_get_first_main (),
@@ -5709,14 +5847,6 @@ ikev2_lazy_init (ikev2_main_t *km)
 }
 
 VLIB_PLUGIN_REGISTER () = {
-    .version = VPP_BUILD_VER,
-    .description = "Internet Key Exchange (IKEv2) Protocol",
+  .version = VPP_BUILD_VER,
+  .description = "Internet Key Exchange (IKEv2) Protocol",
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

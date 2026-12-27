@@ -1,17 +1,8 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #ifndef __included_dpdk_h__
 #define __included_dpdk_h__
 
@@ -30,17 +21,14 @@
 #include <rte_ethdev.h>
 #include <rte_version.h>
 #include <rte_net.h>
-#if RTE_VERSION >= RTE_VERSION_NUM(22, 11, 0, 0)
 #include <rte_bus.h>
 #include <rte_pci.h>
 #include <ctype.h>
 
-#include <bus_driver.h>
 #include <bus_pci_driver.h>
 #ifdef __linux__
 #include <bus_vmbus_driver.h>
 #endif /* __linux__ */
-#endif
 
 #include <vnet/devices/devices.h>
 
@@ -54,25 +42,30 @@
 #include <vlib/vmbus/vmbus.h>
 #include <vnet/flow/flow.h>
 
+#define DPDK_DEFAULT_ASYNC_FLOW_N_QUEUES   1
+#define DPDK_DEFAULT_ASYNC_FLOW_QUEUE_SIZE 64
+
 extern vnet_device_class_t dpdk_device_class;
 extern vlib_node_registration_t dpdk_input_node;
 extern vlib_node_registration_t admin_up_down_process_node;
 
 typedef uint16_t dpdk_portid_t;
 
-#define foreach_dpdk_device_flags                                             \
-  _ (0, ADMIN_UP, "admin-up")                                                 \
-  _ (1, PROMISC, "promisc")                                                   \
-  _ (3, PMD_INIT_FAIL, "pmd-init-fail")                                       \
-  _ (4, MAYBE_MULTISEG, "maybe-multiseg")                                     \
-  _ (5, HAVE_SUBIF, "subif")                                                  \
-  _ (9, TX_OFFLOAD, "tx-offload")                                             \
-  _ (10, INTEL_PHDR_CKSUM, "intel-phdr-cksum")                                \
-  _ (11, RX_FLOW_OFFLOAD, "rx-flow-offload")                                  \
-  _ (12, RX_IP4_CKSUM, "rx-ip4-cksum")                                        \
-  _ (13, INT_SUPPORTED, "int-supported")                                      \
-  _ (14, INT_UNMASKABLE, "int-unmaskable")                                    \
-  _ (15, TX_PREPARE, "tx-prepare")
+#define foreach_dpdk_device_flags                                                                  \
+  _ (0, ADMIN_UP, "admin-up")                                                                      \
+  _ (1, PROMISC, "promisc")                                                                        \
+  _ (3, PMD_INIT_FAIL, "pmd-init-fail")                                                            \
+  _ (4, MAYBE_MULTISEG, "maybe-multiseg")                                                          \
+  _ (5, HAVE_SUBIF, "subif")                                                                       \
+  _ (9, TX_OFFLOAD, "tx-offload")                                                                  \
+  _ (10, INTEL_PHDR_CKSUM, "intel-phdr-cksum")                                                     \
+  _ (11, RX_FLOW_OFFLOAD, "rx-flow-offload")                                                       \
+  _ (12, RX_IP4_CKSUM, "rx-ip4-cksum")                                                             \
+  _ (13, INT_SUPPORTED, "int-supported")                                                           \
+  _ (14, INT_UNMASKABLE, "int-unmaskable")                                                         \
+  _ (15, TX_PREPARE, "tx-prepare")                                                                 \
+  _ (16, REPRESENTOR, "representor")                                                               \
+  _ (17, ASYNC_FLOW_OFFLOAD, "async-flow-offload")
 
 typedef enum
 {
@@ -148,6 +141,7 @@ typedef union
     u16 enable_outer_checksum_offload : 1;
     u16 enable_lsc_int : 1;
     u16 enable_rxq_int : 1;
+    u16 enable_mbuf_fast_free : 1;
     u16 disable_tx_checksum_offload : 1;
     u16 disable_rss : 1;
     u16 disable_rx_scatter : 1;
@@ -180,7 +174,7 @@ typedef struct
   /* next node index if we decide to steal the rx graph arc */
   u32 per_interface_next_index;
 
-  u16 flags;
+  u32 flags;
 
   /* DPDK device port number */
   dpdk_portid_t port_id;
@@ -352,7 +346,6 @@ typedef struct
 
   /* logging */
   vlib_log_class_t log_default;
-  vlib_log_class_t log_cryptodev;
 } dpdk_main_t;
 
 extern dpdk_main_t dpdk_main;
@@ -455,11 +448,17 @@ format_function_t format_dpdk_flow;
 format_function_t format_dpdk_rss_hf_name;
 format_function_t format_dpdk_rx_offload_caps;
 format_function_t format_dpdk_tx_offload_caps;
+format_function_t format_dpdk_flow_port_info;
+format_function_t format_dpdk_flow_queue_info;
 format_function_t format_dpdk_burst_fn;
 format_function_t format_dpdk_rte_device;
+format_function_t format_dpdk_rte_err;
 vnet_flow_dev_ops_function_t dpdk_flow_ops_fn;
 
 clib_error_t *unformat_rss_fn (unformat_input_t * input, uword * rss_fn);
+
+clib_error_t *dpdk_read_eeprom (vnet_main_t *vnm, vnet_hw_interface_t *hi,
+				vnet_interface_eeprom_t **eeprom);
 
 struct rte_pci_device *dpdk_get_pci_device (const struct rte_eth_dev_info
 					    *info);
@@ -473,11 +472,3 @@ void dpdk_buffer_poison_trajectory_all (void);
 #endif
 
 #endif /* __included_dpdk_h__ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

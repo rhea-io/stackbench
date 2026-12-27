@@ -1,20 +1,9 @@
-/*
- *------------------------------------------------------------------
- * ip_api.c - vnet ip api
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
+ */
+
+/*
+ * ip_api.c - vnet ip api
  */
 
 #include <vnet/vnet.h>
@@ -441,21 +430,6 @@ vl_api_ip_mroute_dump_t_handler (vl_api_ip_mroute_dump_t * mp)
   }
 
   vec_free (ctx.entries);
-}
-
-static void
-vl_api_ip_punt_police_t_handler (vl_api_ip_punt_police_t * mp,
-				 vlib_main_t * vm)
-{
-  vl_api_ip_punt_police_reply_t *rmp;
-  int rv = 0;
-
-  if (mp->is_ip6)
-    ip6_punt_policer_add_del (mp->is_add, ntohl (mp->policer_index));
-  else
-    ip4_punt_policer_add_del (mp->is_add, ntohl (mp->policer_index));
-
-  REPLY_MACRO (VL_API_IP_PUNT_POLICE_REPLY);
 }
 
 static void
@@ -962,7 +936,7 @@ void
 ip_table_create (fib_protocol_t fproto, u32 table_id, u8 is_api,
 		 u8 create_mfib, const u8 *name)
 {
-  u32 fib_index, mfib_index;
+  u32 fib_index;
   vnet_main_t *vnm = vnet_get_main ();
 
   /*
@@ -990,15 +964,13 @@ ip_table_create (fib_protocol_t fproto, u32 table_id, u8 is_api,
       if (create_mfib)
 	{
 	  /* same for mfib, if needs be */
-	  mfib_index = mfib_table_find (fproto, table_id);
 	  mfib_table_find_or_create_and_lock_w_name (
 	    fproto, table_id, (is_api ? MFIB_SOURCE_API : MFIB_SOURCE_CLI),
 	    name);
 	}
-      else
-	mfib_index = 0;
 
-      if ((~0 == fib_index) || (~0 == mfib_index))
+      /* Only fire add callbacks for a newly created table */
+      if (~0 == fib_index)
 	call_elf_section_ip_table_callbacks (vnm, table_id, 1 /* is_add */ ,
 					     vnm->ip_table_add_del_functions);
     }
@@ -2190,11 +2162,3 @@ ip_api_hookup (vlib_main_t * vm)
 }
 
 VLIB_API_INIT_FUNCTION (ip_api_hookup);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

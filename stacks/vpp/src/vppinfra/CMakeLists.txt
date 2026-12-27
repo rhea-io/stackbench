@@ -37,8 +37,10 @@ endif()
 # Generate vppinfra/config.h
 ##############################################################################
 set(LOG2_CACHE_LINE_BYTES ${VPP_LOG2_CACHE_LINE_SIZE})
+set(N_PREFETCHES ${VPP_N_PREFETCHES})
 
 option(VPP_VECTOR_GROW_BY_ONE "Vectors grow by one, instead of 3/2" OFF)
+option(VPP_ALLOC_FREE_INTERCEPT "intercept libc alloc/free calls" ON)
 if(VPP_VECTOR_GROW_BY_ONE)
   set(VECTOR_GROW_BY_ONE 1)
 else(VPP_VECTOR_GROW_BY_ONE)
@@ -59,7 +61,7 @@ install(
 add_definitions(-fvisibility=hidden)
 
 # Ensure symbols from cJSON are exported
-set_source_files_properties( cJSON.c jsonformat.c PROPERTIES
+set_source_files_properties( cJSON.c PROPERTIES
   COMPILE_DEFINITIONS " CJSON_API_VISIBILITY " )
 
 ##############################################################################
@@ -77,16 +79,17 @@ set(VPPINFRA_SRCS
   fifo.c
   format.c
   format_table.c
+  args.c
   hash.c
   heap.c
   interrupt.c
-  jsonformat.c
   longjmp.S
   macros.c
   maplog.c
   mem.c
   mem_bulk.c
   mem_dlmalloc.c
+  mem_trace.c
   mhash.c
   mpcap.c
   pcap.c
@@ -111,6 +114,7 @@ set(VPPINFRA_SRCS
   tw_timer_1t_3w_1024sl_ov.c
   tw_timer_2t_1w_2048sl.c
   tw_timer_4t_3w_256sl.c
+  unicode.c
   unformat.c
   unix-formats.c
   unix-misc.c
@@ -121,6 +125,10 @@ set(VPPINFRA_SRCS
   cJSON.c
 )
 
+if (VPP_ALLOC_FREE_INTERCEPT)
+  list(APPEND VPPINFRA_SRCS mem_intercept.c)
+endif()
+
 set(VPPINFRA_HEADERS
   bihash_12_4.h
   bihash_16_8.h
@@ -128,11 +136,13 @@ set(VPPINFRA_HEADERS
   bihash_32_8.h
   bihash_40_8.h
   bihash_48_8.h
+  bihash_56_8.h
   bihash_8_8.h
   bihash_8_16.h
   bihash_24_16.h
   bihash_template.c
   bihash_template.h
+  bihash_template_inlines.h
   bihash_vec8_8.h
   bitmap.h
   bitops.h
@@ -165,10 +175,10 @@ set(VPPINFRA_HEADERS
   format.h
   format_ansi.h
   format_table.h
+  args.h
   hash.h
   heap.h
   interrupt.h
-  jsonformat.h
   lb_hash_hash.h
   llist.h
   lock.h
@@ -193,6 +203,7 @@ set(VPPINFRA_HEADERS
   random.h
   random_isaac.h
   rbtree.h
+  ring.h
   serialize.h
   socket.h
   sparse_vec.h
@@ -210,6 +221,7 @@ set(VPPINFRA_HEADERS
   tw_timer_template.c
   tw_timer_template.h
   types.h
+  unicode.h
   atomics.h
   unix.h
   valloc.h
@@ -295,14 +307,14 @@ if(VPP_BUILD_VPPINFRA_TESTS)
     valloc
     vec
   )
-    add_vpp_executable(test_${test}
+    add_vpp_test(test_${test}
       SOURCES test_${test}.c
       LINK_LIBRARIES vppinfra pthread
       )
   endforeach()
 
   foreach(test bihash_template)
-    add_vpp_executable(test_${test}
+    add_vpp_test(test_${test}
       SOURCES test_${test}.c
       LINK_LIBRARIES vppinfra Threads::Threads
       )
@@ -318,6 +330,7 @@ set(test_files
   test/compress.c
   test/count_equal.c
   test/crc32c.c
+  test/dynamic_shuffle.c
   test/index_to_ptr.c
   test/ip_csum.c
   test/mask_compare.c
@@ -326,7 +339,7 @@ set(test_files
   test/toeplitz.c
 )
 
-add_vpp_executable(test_infra
+add_vpp_test(test_infra
   SOURCES
   test/test.c
   ${test_files}
@@ -334,8 +347,9 @@ add_vpp_executable(test_infra
   NO_INSTALL
 )
 
-vpp_library_set_multiarch_sources(test_infra
-  SOURCES
-  ${test_files}
-)
-
+if(TARGET test_infra)
+  vpp_library_set_multiarch_sources(test_infra
+    SOURCES
+    ${test_files}
+  )
+endif()

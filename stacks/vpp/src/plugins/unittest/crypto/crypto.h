@@ -1,23 +1,10 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
-
 
 #ifndef included_unittest_crypto_crypto_h
 #define included_unittest_crypto_crypto_h
-
-#define CRYPTO_TEST_MAX_OP_CHUNKS 8
 
 typedef struct
 {
@@ -29,14 +16,8 @@ typedef struct unittest_crypto_test_registration
 {
   char *name;
   vnet_crypto_alg_t alg;
-  unittest_crypto_test_data_t iv, key, digest, plaintext, ciphertext, aad,
-    tag;
+  unittest_crypto_test_data_t iv, key, hash, digest, plaintext, ciphertext, aad, tag;
   u32 plaintext_incremental;
-  u8 is_chained;
-
-  /* plaintext and cipher text data used for testing chained buffers */
-  unittest_crypto_test_data_t pt_chunks[CRYPTO_TEST_MAX_OP_CHUNKS + 1];
-  unittest_crypto_test_data_t ct_chunks[CRYPTO_TEST_MAX_OP_CHUNKS + 1];
 
   /* next */
   struct unittest_crypto_test_registration *next;
@@ -46,7 +27,11 @@ typedef struct unittest_crypto_test_registration
 typedef struct
 {
   int verbose;
+  int quiet;
+  u8 *engine;
   u8 *inc_data;
+  u8 async;
+  u8 has_alg_filter;
 
   /* perf */
   vnet_crypto_alg_t alg;
@@ -54,6 +39,7 @@ typedef struct
   u32 rounds;
   u32 buffer_size;
   u32 n_buffers;
+  u32 elts_per_frame;
 
   unittest_crypto_test_registration_t *test_registrations;
 } crypto_test_main_t;
@@ -79,11 +65,3 @@ __unittest_crypto_test_registration_##x (void)                               \
 unittest_crypto_test_registration_t __unittest_crypto_test_##x
 
 #endif
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

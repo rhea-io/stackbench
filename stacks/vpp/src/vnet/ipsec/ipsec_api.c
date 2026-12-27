@@ -1,20 +1,9 @@
-/*
- *------------------------------------------------------------------
- * ipsec_api.c - ipsec api
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
+ */
+
+/*
+ * ipsec_api.c - ipsec api
  */
 
 #include <vnet/vnet.h>
@@ -27,7 +16,6 @@
 #include <vnet/ipsec/ipsec_types_api.h>
 #include <vnet/tunnel/tunnel_types_api.h>
 #include <vnet/fib/fib.h>
-#include <vnet/ipip/ipip.h>
 #include <vnet/tunnel/tunnel_types_api.h>
 #include <vnet/ipsec/ipsec.h>
 #include <vnet/ipsec/ipsec_tun.h>
@@ -842,7 +830,7 @@ vl_api_ipsec_spd_interface_dump_t_handler (vl_api_ipsec_spd_interface_dump_t *
 {
   ipsec_main_t *im = &ipsec_main;
   vl_api_registration_t *reg;
-  u32 k, v, spd_index;
+  u32 spd_index;
 
   reg = vl_api_client_index_to_registration (mp->client_index);
   if (!reg)
@@ -851,16 +839,21 @@ vl_api_ipsec_spd_interface_dump_t_handler (vl_api_ipsec_spd_interface_dump_t *
   if (mp->spd_index_valid)
     {
       spd_index = ntohl (mp->spd_index);
-      hash_foreach(k, v, im->spd_index_by_sw_if_index, ({
-        if (v == spd_index)
-          send_ipsec_spd_interface_details(reg, v, k, mp->context);
-      }));
+      for (u32 k = 0; k < vec_len (im->spd_index_by_sw_if_index); k++)
+	{
+	  if (im->spd_index_by_sw_if_index[k] == spd_index)
+	    send_ipsec_spd_interface_details (reg, spd_index, k, mp->context);
+	}
     }
   else
     {
-      hash_foreach(k, v, im->spd_index_by_sw_if_index, ({
-        send_ipsec_spd_interface_details(reg, v, k, mp->context);
-      }));
+      for (u32 k = 0; k < vec_len (im->spd_index_by_sw_if_index); k++)
+	{
+	  u32 v = im->spd_index_by_sw_if_index[k];
+
+	  if (v != INDEX_INVALID)
+	    send_ipsec_spd_interface_details (reg, v, k, mp->context);
+	}
     }
 }
 
@@ -982,13 +975,13 @@ send_ipsec_sa_details (ipsec_sa_t * sa, void *arg)
 
   mp->entry.sad_id = htonl (sa->id);
   mp->entry.spi = htonl (sa->spi);
-  mp->entry.protocol = ipsec_proto_encode (sa->protocol);
+  ipsec_proto_encode (sa->protocol, &mp->entry.protocol);
   mp->entry.tx_table_id = htonl (sa->tunnel.t_table_id);
 
-  mp->entry.crypto_algorithm = ipsec_crypto_algo_encode (sa->crypto_alg);
+  ipsec_crypto_algo_encode (sa->crypto_alg, &mp->entry.crypto_algorithm);
   ipsec_key_encode (&sa->crypto_key, &mp->entry.crypto_key);
 
-  mp->entry.integrity_algorithm = ipsec_integ_algo_encode (sa->integ_alg);
+  ipsec_integ_algo_encode (sa->integ_alg, &mp->entry.integrity_algorithm);
   ipsec_key_encode (&sa->integ_key, &mp->entry.integrity_key);
 
   mp->entry.flags = ipsec_sad_flags_encode (sa);
@@ -1064,13 +1057,13 @@ send_ipsec_sa_v2_details (ipsec_sa_t * sa, void *arg)
 
   mp->entry.sad_id = htonl (sa->id);
   mp->entry.spi = htonl (sa->spi);
-  mp->entry.protocol = ipsec_proto_encode (sa->protocol);
+  ipsec_proto_encode (sa->protocol, &mp->entry.protocol);
   mp->entry.tx_table_id = htonl (sa->tunnel.t_table_id);
 
-  mp->entry.crypto_algorithm = ipsec_crypto_algo_encode (sa->crypto_alg);
+  ipsec_crypto_algo_encode (sa->crypto_alg, &mp->entry.crypto_algorithm);
   ipsec_key_encode (&sa->crypto_key, &mp->entry.crypto_key);
 
-  mp->entry.integrity_algorithm = ipsec_integ_algo_encode (sa->integ_alg);
+  ipsec_integ_algo_encode (sa->integ_alg, &mp->entry.integrity_algorithm);
   ipsec_key_encode (&sa->integ_key, &mp->entry.integrity_key);
 
   mp->entry.flags = ipsec_sad_flags_encode (sa);
@@ -1150,12 +1143,12 @@ send_ipsec_sa_v3_details (ipsec_sa_t *sa, void *arg)
 
   mp->entry.sad_id = htonl (sa->id);
   mp->entry.spi = htonl (sa->spi);
-  mp->entry.protocol = ipsec_proto_encode (sa->protocol);
+  ipsec_proto_encode (sa->protocol, &mp->entry.protocol);
 
-  mp->entry.crypto_algorithm = ipsec_crypto_algo_encode (sa->crypto_alg);
+  ipsec_crypto_algo_encode (sa->crypto_alg, &mp->entry.crypto_algorithm);
   ipsec_key_encode (&sa->crypto_key, &mp->entry.crypto_key);
 
-  mp->entry.integrity_algorithm = ipsec_integ_algo_encode (sa->integ_alg);
+  ipsec_integ_algo_encode (sa->integ_alg, &mp->entry.integrity_algorithm);
   ipsec_key_encode (&sa->integ_key, &mp->entry.integrity_key);
 
   mp->entry.flags = ipsec_sad_flags_encode (sa);
@@ -1231,12 +1224,12 @@ send_ipsec_sa_v4_details (ipsec_sa_t *sa, void *arg)
 
   mp->entry.sad_id = htonl (sa->id);
   mp->entry.spi = htonl (sa->spi);
-  mp->entry.protocol = ipsec_proto_encode (sa->protocol);
+  ipsec_proto_encode (sa->protocol, &mp->entry.protocol);
 
-  mp->entry.crypto_algorithm = ipsec_crypto_algo_encode (sa->crypto_alg);
+  ipsec_crypto_algo_encode (sa->crypto_alg, &mp->entry.crypto_algorithm);
   ipsec_key_encode (&sa->crypto_key, &mp->entry.crypto_key);
 
-  mp->entry.integrity_algorithm = ipsec_integ_algo_encode (sa->integ_alg);
+  ipsec_integ_algo_encode (sa->integ_alg, &mp->entry.integrity_algorithm);
   ipsec_key_encode (&sa->integ_key, &mp->entry.integrity_key);
 
   mp->entry.flags = ipsec_sad_flags_encode (sa);
@@ -1318,12 +1311,12 @@ send_ipsec_sa_v5_details (ipsec_sa_t *sa, void *arg)
 
   mp->entry.sad_id = htonl (sa->id);
   mp->entry.spi = htonl (sa->spi);
-  mp->entry.protocol = ipsec_proto_encode (sa->protocol);
+  ipsec_proto_encode (sa->protocol, &mp->entry.protocol);
 
-  mp->entry.crypto_algorithm = ipsec_crypto_algo_encode (sa->crypto_alg);
+  ipsec_crypto_algo_encode (sa->crypto_alg, &mp->entry.crypto_algorithm);
   ipsec_key_encode (&sa->crypto_key, &mp->entry.crypto_key);
 
-  mp->entry.integrity_algorithm = ipsec_integ_algo_encode (sa->integ_alg);
+  ipsec_integ_algo_encode (sa->integ_alg, &mp->entry.integrity_algorithm);
   ipsec_key_encode (&sa->integ_key, &mp->entry.integrity_key);
 
   mp->entry.flags = ipsec_sad_flags_encode (sa);
@@ -1393,79 +1386,16 @@ vl_api_ipsec_sa_v5_dump_t_handler (vl_api_ipsec_sa_v5_dump_t *mp)
 }
 
 static void
-vl_api_ipsec_backend_dump_t_handler (vl_api_ipsec_backend_dump_t *mp)
+vl_api_ipsec_backend_dump_t_handler (vl_api_ipsec_backend_dump_t *mp __clib_unused)
 {
-  vl_api_registration_t *rp;
-  ipsec_main_t *im = &ipsec_main;
-  u32 context = mp->context;
-
-  rp = vl_api_client_index_to_registration (mp->client_index);
-
-  if (rp == 0)
-    {
-      clib_warning ("Client %d AWOL", mp->client_index);
-      return;
-    }
-
-  ipsec_ah_backend_t *ab;
-  ipsec_esp_backend_t *eb;
-  pool_foreach (ab, im->ah_backends) {
-    vl_api_ipsec_backend_details_t *mp = vl_msg_api_alloc (sizeof (*mp));
-    clib_memset (mp, 0, sizeof (*mp));
-    mp->_vl_msg_id = ntohs (REPLY_MSG_ID_BASE + VL_API_IPSEC_BACKEND_DETAILS);
-    mp->context = context;
-    snprintf ((char *)mp->name, sizeof (mp->name), "%.*s", vec_len (ab->name),
-              ab->name);
-    mp->protocol = ntohl (IPSEC_API_PROTO_AH);
-    mp->index = ab - im->ah_backends;
-    mp->active = mp->index == im->ah_current_backend ? 1 : 0;
-    vl_api_send_msg (rp, (u8 *)mp);
-  }
-  pool_foreach (eb, im->esp_backends) {
-    vl_api_ipsec_backend_details_t *mp = vl_msg_api_alloc (sizeof (*mp));
-    clib_memset (mp, 0, sizeof (*mp));
-    mp->_vl_msg_id = ntohs (REPLY_MSG_ID_BASE + VL_API_IPSEC_BACKEND_DETAILS);
-    mp->context = context;
-    snprintf ((char *)mp->name, sizeof (mp->name), "%.*s", vec_len (eb->name),
-              eb->name);
-    mp->protocol = ntohl (IPSEC_API_PROTO_ESP);
-    mp->index = eb - im->esp_backends;
-    mp->active = mp->index == im->esp_current_backend ? 1 : 0;
-    vl_api_send_msg (rp, (u8 *)mp);
-  }
+  return;
 }
 
 static void
-vl_api_ipsec_select_backend_t_handler (vl_api_ipsec_select_backend_t * mp)
+vl_api_ipsec_select_backend_t_handler (vl_api_ipsec_select_backend_t *mp __clib_unused)
 {
-  ipsec_main_t *im = &ipsec_main;
   vl_api_ipsec_select_backend_reply_t *rmp;
-  ipsec_protocol_t protocol;
-  int rv = 0;
-  if (pool_elts (im->sa_pool) > 0)
-  {
-    rv = VNET_API_ERROR_INSTANCE_IN_USE;
-    goto done;
-  }
-
-  rv = ipsec_proto_decode (mp->protocol, &protocol);
-
-  if (rv)
-    goto done;
-
-  switch (protocol)
-    {
-    case IPSEC_PROTOCOL_ESP:
-      rv = ipsec_select_esp_backend (im, mp->index);
-      break;
-    case IPSEC_PROTOCOL_AH:
-      rv = ipsec_select_ah_backend (im, mp->index);
-      break;
-    default:
-      rv = VNET_API_ERROR_INVALID_PROTOCOL;
-      break;
-    }
-done:
+  int rv = VNET_API_ERROR_UNIMPLEMENTED;
   REPLY_MACRO (VL_API_IPSEC_SELECT_BACKEND_REPLY);
 }
 
@@ -1493,11 +1423,3 @@ ipsec_api_hookup (vlib_main_t * vm)
 }
 
 VLIB_API_INIT_FUNCTION (ipsec_api_hookup);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

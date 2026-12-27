@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2023 Cisco Systems, Inc.
+ * Copyright (c) 2023-2026 Cisco Systems, Inc.
  */
 
 #ifndef _VNET_DEV_H_
@@ -10,7 +10,7 @@
 #include <vppinfra/format.h>
 #include <vnet/vnet.h>
 #include <vnet/dev/types.h>
-#include <vnet/dev/args.h>
+#include <vppinfra/args.h>
 
 #define VNET_DEV_DEVICE_ID_PREFIX_DELIMITER "/"
 
@@ -32,11 +32,13 @@ typedef enum
   _ (mac_filter)                                                              \
   _ (secondary_interfaces)
 
-#define foreach_vnet_dev_port_rx_offloads _ (ip4_cksum)
+#define foreach_vnet_dev_port_rx_offloads _ (ip4_cksum) _ (l4_cksum)
 
-#define foreach_vnet_dev_port_tx_offloads                                     \
-  _ (ip4_cksum)                                                               \
-  _ (tcp_gso)                                                                 \
+#define foreach_vnet_dev_port_tx_offloads                                                          \
+  _ (ip4_cksum)                                                                                    \
+  _ (tcp_cksum)                                                                                    \
+  _ (udp_cksum)                                                                                    \
+  _ (tcp_gso)                                                                                      \
   _ (udp_gso)
 
 typedef union
@@ -93,6 +95,7 @@ typedef struct vnet_dev_counter_main vnet_dev_counter_main_t;
 typedef struct vnet_dev_port_cfg_change_req vnet_dev_port_cfg_change_req_t;
 
 typedef vnet_dev_rv_t (vnet_dev_drv_op_t) (vlib_main_t *, vnet_dev_driver_t *);
+typedef void (vnet_dev_drv_op_no_rv_t) (vlib_main_t *, vnet_dev_driver_t *);
 typedef vnet_dev_rv_t (vnet_dev_op_t) (vlib_main_t *, vnet_dev_t *);
 typedef vnet_dev_rv_t (vnet_dev_port_op_t) (vlib_main_t *, vnet_dev_port_t *);
 typedef vnet_dev_rv_t (vnet_dev_port_cfg_change_op_t) (
@@ -147,18 +150,20 @@ typedef struct
   u8 size_is_power_of_two : 1;
 } vnet_dev_queue_config_t;
 
-#define foreach_vnet_dev_port_cfg_type                                        \
-  _ (PROMISC_MODE)                                                            \
-  _ (MAX_RX_FRAME_SIZE)                                                       \
-  _ (CHANGE_PRIMARY_HW_ADDR)                                                  \
-  _ (ADD_SECONDARY_HW_ADDR)                                                   \
-  _ (REMOVE_SECONDARY_HW_ADDR)                                                \
-  _ (RXQ_INTR_MODE_ENABLE)                                                    \
-  _ (RXQ_INTR_MODE_DISABLE)                                                   \
-  _ (ADD_RX_FLOW)                                                             \
-  _ (DEL_RX_FLOW)                                                             \
-  _ (GET_RX_FLOW_COUNTER)                                                     \
-  _ (RESET_RX_FLOW_COUNTER)
+#define foreach_vnet_dev_port_cfg_type                                                             \
+  _ (PROMISC_MODE)                                                                                 \
+  _ (MAX_RX_FRAME_SIZE)                                                                            \
+  _ (CHANGE_PRIMARY_HW_ADDR)                                                                       \
+  _ (ADD_SECONDARY_HW_ADDR)                                                                        \
+  _ (REMOVE_SECONDARY_HW_ADDR)                                                                     \
+  _ (RXQ_INTR_MODE_ENABLE)                                                                         \
+  _ (RXQ_INTR_MODE_DISABLE)                                                                        \
+  _ (ADD_RX_FLOW)                                                                                  \
+  _ (DEL_RX_FLOW)                                                                                  \
+  _ (GET_RX_FLOW_COUNTER)                                                                          \
+  _ (RESET_RX_FLOW_COUNTER)                                                                        \
+  _ (SET_RSS_CONFIG)                                                                               \
+  _ (SET_LINK_SPEED)
 
 typedef enum
 {
@@ -180,11 +185,9 @@ typedef struct vnet_dev_port_cfg_change_req
     vnet_dev_hw_addr_t addr;
     u16 max_rx_frame_size;
     vnet_dev_queue_id_t queue_id;
-    struct
-    {
-      u32 flow_index;
-      uword *private_data;
-    };
+    vnet_dev_rss_config_t rss_config;
+    u32 link_speed;
+    u32 flow_index;
   };
 
 } vnet_dev_port_cfg_change_req_t;
@@ -199,6 +202,7 @@ typedef struct
   vnet_dev_port_caps_t caps;
   vnet_dev_port_rx_offloads_t rx_offloads;
   vnet_dev_port_tx_offloads_t tx_offloads;
+  u32 speed_caps;
 } vnet_dev_port_attr_t;
 
 typedef enum
@@ -236,13 +240,20 @@ typedef struct
 
 typedef struct
 {
+  vnet_dev_bus_index_t bus_index;
+  void *device_info;
+  u64 probe_handle;
+} vnet_dev_probe_args_t;
+
+typedef struct
+{
   vnet_dev_drv_op_t *config_args;
   vnet_dev_op_t *alloc;
   vnet_dev_op_t *init;
   vnet_dev_op_no_rv_t *deinit;
   vnet_dev_op_t *reset;
   vnet_dev_op_no_rv_t *free;
-  u8 *(*probe) (vlib_main_t *, vnet_dev_bus_index_t, void *);
+  u8 *(*probe) (vlib_main_t *, vnet_dev_probe_args_t *);
   format_function_t *format_info;
 } vnet_dev_ops_t;
 
@@ -348,7 +359,7 @@ typedef struct
   u32 current_config_index;
   u16 redirect_to_node_next_index;
   u32 user_data;
-  vnet_dev_arg_t *args;
+  clib_args_handle_t args;
 } vnet_dev_port_interface_t;
 
 typedef struct
@@ -386,17 +397,27 @@ typedef struct vnet_dev_port
   vnet_dev_rx_queue_t **rx_queues;
   vnet_dev_tx_queue_t **tx_queues;
   vnet_dev_port_ops_t port_ops;
-  vnet_dev_arg_t *args;
-  vnet_dev_arg_t *sec_if_args;
+  clib_args_handle_t args;
+  clib_args_handle_t sec_if_args;
   vnet_dev_rx_queue_ops_t rx_queue_ops;
   vnet_dev_tx_queue_ops_t tx_queue_ops;
   vnet_dev_node_t rx_node;
   vnet_dev_node_t tx_node;
   vnet_dev_port_interfaces_t *interfaces;
+  vnet_dev_rss_config_t rss_config;
 
   CLIB_CACHE_LINE_ALIGN_MARK (data0);
   u8 data[];
 } vnet_dev_port_t;
+
+typedef struct
+{
+  void *va;
+  u64 pa;
+  u32 size;
+  u32 align;
+  u8 *description;
+} vnet_dev_dma_mem_alloc_t;
 
 typedef struct vnet_dev
 {
@@ -413,13 +434,15 @@ typedef struct vnet_dev
   u16 max_tx_queues;
   vnet_dev_driver_index_t driver_index;
   u32 index;
+  u64 probe_handle;
   u32 process_node_index;
   u8 bus_data[32] __clib_aligned (16);
   vnet_dev_ops_t ops;
   vnet_dev_port_t **ports;
   vnet_dev_periodic_op_t *periodic_ops;
   u8 *description;
-  vnet_dev_arg_t *args;
+  clib_args_handle_t args;
+  vnet_dev_dma_mem_alloc_t *dma_allocs;
   u8 __clib_aligned (16)
   data[];
 } vnet_dev_t;
@@ -461,15 +484,28 @@ struct vnet_dev_driver_registration
 {
   vnet_dev_driver_registration_t *next_registration;
   u8 bus_master_enable : 1;
+  u8 passive : 1;
   vnet_dev_driver_name_t name;
+  char *description;
   vnet_dev_bus_name_t bus;
-  u16 device_data_sz;
   u16 runtime_temp_space_sz;
   vnet_dev_match_t *match;
   int priority;
-  vnet_dev_ops_t ops;
-  vnet_dev_arg_t *args;
-  vnet_dev_arg_t *drv_args;
+  struct
+  {
+    vnet_dev_ops_t ops;
+    clib_arg_t *args;
+    u16 data_sz;
+  } device;
+  struct
+  {
+    struct
+    {
+      vnet_dev_drv_op_t *init;
+      vnet_dev_drv_op_no_rv_t *deinit;
+    } ops;
+    clib_arg_t *args;
+  } driver;
 };
 
 typedef struct
@@ -484,10 +520,12 @@ typedef struct vnet_dev_driver
   u32 index;
   void *dev_data;
   vnet_dev_driver_registration_t *registration;
+  char *description;
   u32 dev_class_index;
   vnet_dev_bus_index_t bus_index;
   vnet_dev_ops_t ops;
-  vnet_dev_arg_t *args;
+  clib_args_handle_t args;
+  u8 initialized;
 } vnet_dev_driver_t;
 
 typedef struct
@@ -511,7 +549,11 @@ typedef struct
   u32 *free_rx_node_indices;
   uword *device_index_by_id;
 
+  /* startup config */
   u8 *startup_config;
+  u32 *process_nodes_waiting_for_startup_conf;
+  u8 startup_config_completed;
+
   u16 next_rx_queue_thread;
   u8 eth_port_rx_feature_arc_index;
 } vnet_dev_main_t;
@@ -524,10 +566,11 @@ typedef struct
   {
     vnet_dev_port_attr_t attr;
     vnet_dev_port_ops_t ops;
-    vnet_dev_arg_t *args;
-    vnet_dev_arg_t *sec_if_args;
+    clib_arg_t *args;
+    clib_arg_t *sec_if_args;
     u16 data_size;
     void *initial_data;
+    vnet_dev_rss_config_t default_rss_config;
   } port;
 
   vnet_dev_node_t *rx_node;
@@ -563,14 +606,8 @@ typedef struct
   u32 link_speed;
 } vnet_dev_port_state_changes_t;
 
-/* args.c */
-vnet_dev_rv_t vnet_dev_arg_parse (vlib_main_t *, vnet_dev_t *,
-				  vnet_dev_arg_t *, u8 *);
-void vnet_dev_arg_free (vnet_dev_arg_t **);
-void vnet_dev_arg_clear_value (vnet_dev_arg_t *);
-format_function_t format_vnet_dev_arg_type;
-format_function_t format_vnet_dev_arg_value;
-format_function_t format_vnet_dev_args;
+/* config.c */
+void vnet_dev_wait_for_startup_config_complete (vlib_main_t *);
 
 /* dev.c */
 vnet_dev_t *vnet_dev_alloc (vlib_main_t *, vnet_dev_device_id_t,
@@ -583,8 +620,7 @@ vnet_dev_op_no_rv_t vnet_dev_detach;
 vnet_dev_rv_t vnet_dev_port_add (vlib_main_t *, vnet_dev_t *,
 				 vnet_dev_port_id_t,
 				 vnet_dev_port_add_args_t *);
-vnet_dev_rv_t vnet_dev_dma_mem_alloc (vlib_main_t *, vnet_dev_t *, u32, u32,
-				      void **);
+vnet_dev_rv_t vnet_dev_dma_mem_alloc (vlib_main_t *, vnet_dev_t *, u32, u32, void **, char *, ...);
 void vnet_dev_dma_mem_free (vlib_main_t *, vnet_dev_t *, void *);
 vnet_dev_bus_t *vnet_dev_find_device_bus (vlib_main_t *, vnet_dev_device_id_t);
 void *vnet_dev_get_device_info (vlib_main_t *, vnet_dev_device_id_t);
@@ -597,13 +633,13 @@ int vnet_dev_flow_err (vlib_main_t *, vnet_dev_rv_t);
 /* handlers.c */
 clib_error_t *vnet_dev_port_set_max_frame_size (vnet_main_t *,
 						vnet_hw_interface_t *, u32);
+clib_error_t *vnet_dev_port_set_link_speed (struct vnet_main_t *, u32, vnet_hw_if_speed_t);
 u32 vnet_dev_port_eth_flag_change (vnet_main_t *, vnet_hw_interface_t *, u32);
 clib_error_t *vnet_dev_port_mac_change (vnet_hw_interface_t *, const u8 *,
 					const u8 *);
 clib_error_t *vnet_dev_add_del_mac_address (vnet_hw_interface_t *, const u8 *,
 					    u8);
-int vnet_dev_flow_ops_fn (vnet_main_t *, vnet_flow_dev_op_t, u32, u32,
-			  uword *);
+int vnet_dev_flow_ops_fn (vnet_main_t *, vnet_flow_dev_op_t, u32, u32);
 clib_error_t *vnet_dev_interface_set_rss_queues (vnet_main_t *,
 						 vnet_hw_interface_t *,
 						 clib_bitmap_t *);
@@ -621,6 +657,7 @@ typedef struct
   u16 txq_sz;
   u8 default_is_intr_mode : 1;
   u8 consistent_qp : 1;
+  vnet_dev_rx_queue_assignment_t rx_queue_assignment;
 
   /* return */
   u32 sw_if_index;
@@ -665,8 +702,11 @@ vnet_dev_port_op_with_ptr_t vnet_dev_port_if_create;
 vnet_dev_port_op_t vnet_dev_port_if_remove;
 
 /* queue.c */
-vnet_dev_rv_t vnet_dev_rx_queue_alloc (vlib_main_t *, vnet_dev_port_t *, u16);
-vnet_dev_rv_t vnet_dev_tx_queue_alloc (vlib_main_t *, vnet_dev_port_t *, u16);
+vnet_dev_rv_t vnet_dev_rx_queue_alloc (vlib_main_t *, vnet_dev_port_t *, u16,
+				       vnet_dev_queue_id_t,
+				       clib_thread_index_t);
+vnet_dev_rv_t vnet_dev_tx_queue_alloc (vlib_main_t *, vnet_dev_port_t *, u16,
+				       vnet_dev_queue_id_t);
 vnet_dev_rx_queue_op_no_rv_t vnet_dev_rx_queue_free;
 vnet_dev_tx_queue_op_no_rv_t vnet_dev_tx_queue_free;
 void vnet_dev_rx_queue_add_counters (vlib_main_t *, vnet_dev_rx_queue_t *,
@@ -730,7 +770,8 @@ typedef struct
 {
   u8 counters : 1;
   u8 show_zero_counters : 1;
-  u8 debug : 1;
+  u8 clear : 1;
+  u8 debug : 3;
 } vnet_dev_format_args_t;
 
 format_function_t format_vnet_dev_addr;
@@ -745,12 +786,17 @@ format_function_t format_vnet_dev_port_flags;
 format_function_t format_vnet_dev_port_info;
 format_function_t format_vnet_dev_port_rx_offloads;
 format_function_t format_vnet_dev_port_tx_offloads;
+format_function_t format_vnet_dev_port_primary_intf_name;
 format_function_t format_vnet_dev_rv;
 format_function_t format_vnet_dev_rx_queue_info;
 format_function_t format_vnet_dev_tx_queue_info;
 format_function_t format_vnet_dev_flow;
+unformat_function_t unformat_vnet_dev_vector;
 unformat_function_t unformat_vnet_dev_flags;
 unformat_function_t unformat_vnet_dev_port_flags;
+unformat_function_t unformat_vnet_dev_rx_queue_assignment;
+unformat_function_t unformat_vnet_dev_rss_key;
+unformat_function_t unformat_vnet_dev_rss_lut;
 
 typedef struct
 {

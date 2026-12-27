@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2018 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <openssl/ssl.h>
@@ -72,16 +62,18 @@ openssl_ctx_free (tls_ctx_t * ctx)
   /* Cleanup ssl ctx unless migrated */
   if (!(ctx->flags & TLS_CONN_F_MIGRATED))
     {
-      if (SSL_is_init_finished (oc->ssl) &&
-	  !(ctx->flags & TLS_CONN_F_PASSIVE_CLOSE))
-	SSL_shutdown (oc->ssl);
+      if (oc->ssl && SSL_is_init_finished (oc->ssl) && !(ctx->flags & TLS_CONN_F_PASSIVE_CLOSE))
+	{
+	  int rv = SSL_shutdown (oc->ssl);
+	  if (rv < 0)
+	    (void) SSL_get_error (oc->ssl, rv);
+	}
 
       if (openssl_main.async)
 	tls_async_evts_free_list (ctx);
 
       SSL_free (oc->ssl);
       vec_free (ctx->srv_hostname);
-      SSL_CTX_free (oc->client_ssl_ctx);
     }
 
   pool_put_index (openssl_main.ctx_pool[ctx->c_thread_index],
@@ -187,6 +179,8 @@ openssl_read_from_ssl_into_fifo (svm_fifo_t *f, tls_ctx_t *ctx, u32 max_len)
   read = SSL_read (ssl, fs[0].data, fs[0].len);
   if (read <= 0)
     {
+      ossl_check_err_is_fatal (ssl, read);
+
       if (openssl_main.async && SSL_want_async (oc->ssl))
 	{
 	  session_t *tls_session =
@@ -195,7 +189,6 @@ openssl_read_from_ssl_into_fifo (svm_fifo_t *f, tls_ctx_t *ctx, u32 max_len)
 				    tls_session, SSL_ASYNC_EVT_RD, NULL, 0);
 	  return 0;
 	}
-      ossl_check_err_is_fatal (ssl, read);
       return 0;
     }
 
@@ -421,7 +414,9 @@ void
 openssl_confirm_app_close (tls_ctx_t *ctx)
 {
   openssl_ctx_t *oc = (openssl_ctx_t *) ctx;
-  SSL_shutdown (oc->ssl);
+  int rv = SSL_shutdown (oc->ssl);
+  if (rv < 0)
+    (void) SSL_get_error (oc->ssl, rv);
   if (ctx->flags & TLS_CONN_F_SHUTDOWN_TRANSPORT)
     tls_shutdown_transport (ctx);
   else
@@ -478,6 +473,7 @@ openssl_ctx_write_tls (tls_ctx_t *ctx, session_t *app_session,
 check_tls_fifo:
 
   if (PREDICT_FALSE ((ctx->flags & TLS_CONN_F_APP_CLOSED) &&
+		     !svm_fifo_max_dequeue_cons (app_session->tx_fifo) &&
 		     BIO_ctrl_pending (oc->rbio) <= 0))
     openssl_confirm_app_close (ctx);
 
@@ -519,10 +515,18 @@ openssl_ctx_write_dtls (tls_ctx_t *ctx, session_t *app_session,
     {
       /* Peeking only pre-header dgram because the session is connected */
       rv = svm_fifo_peek (app_session->tx_fifo, 0, sizeof (hdr), (u8 *) &hdr);
-      ASSERT (rv == sizeof (hdr) && hdr.data_length < vec_len (buf));
-      ASSERT (to_deq >= hdr.data_length + SESSION_CONN_HDR_LEN);
+      ASSERT (rv == sizeof (hdr));
+      if (PREDICT_FALSE (to_deq < hdr.data_length + SESSION_CONN_HDR_LEN))
+	goto done;
 
       dgram_sz = hdr.data_length + SESSION_CONN_HDR_LEN;
+      if (hdr.data_length > DTLSO_MAX_BUFSIZE)
+	{
+	  svm_fifo_dequeue_drop (app_session->tx_fifo, dgram_sz);
+	  to_deq -= dgram_sz;
+	  continue;
+	}
+      ASSERT (hdr.data_length < vec_len (buf));
       enq_max = dgram_sz + TLSO_CTRL_BYTES;
       if (svm_fifo_max_enqueue_prod (us->tx_fifo) < enq_max ||
 	  svm_fifo_provision_chunks (us->tx_fifo, 0, 0, enq_max))
@@ -574,7 +578,7 @@ int
 openssl_ctx_read_tls (tls_ctx_t *ctx, session_t *tls_session)
 {
   openssl_ctx_t *oc = (openssl_ctx_t *) ctx;
-  const u32 max_len = 128 << 10;
+  const u32 max_len = 32 << 10;
   session_t *app_session;
   svm_fifo_t *f;
   int read;
@@ -586,6 +590,8 @@ openssl_ctx_read_tls (tls_ctx_t *ctx, session_t *tls_session)
 
       /* Application might force a session pool realloc on accept */
       tls_session = session_get_from_handle (ctx->tls_session_handle);
+      if (!((SSL_pending (oc->ssl) > 0) || svm_fifo_max_dequeue_cons (tls_session->rx_fifo)))
+	return 0;
     }
 
   app_session = session_get_from_handle (ctx->app_session_handle);
@@ -653,6 +659,7 @@ openssl_ctx_read_dtls (tls_ctx_t *ctx, session_t *us)
 
       hdr.data_length = read;
       hdr.data_offset = 0;
+      hdr.gso_size = 0;
 
       svm_fifo_seg_t segs[2] = { { (u8 *) &hdr, sizeof (hdr) },
 				 { buf, read } };
@@ -680,17 +687,59 @@ openssl_ctx_read (tls_ctx_t *ctx, session_t *ts)
     return openssl_ctx_read_dtls (ctx, ts);
 }
 
+static void
+openssl_cleanup_certkey_int_ctx (app_certkey_int_ctx_t *cki)
+{
+  X509_free (cki->cert);
+  EVP_PKEY_free (cki->key);
+}
+
+static app_certkey_int_ctx_t *
+openssl_init_certkey_init_ctx (app_cert_key_pair_t *ckpair,
+			       clib_thread_index_t thread_index)
+{
+  app_certkey_int_ctx_t *cki = 0;
+  EVP_PKEY *pkey;
+  X509 *cert;
+  BIO *bio;
+
+  cki =
+    app_certkey_alloc_int_ctx (ckpair, thread_index, CRYPTO_ENGINE_OPENSSL);
+  bio = BIO_new (BIO_s_mem ());
+  BIO_write (bio, ckpair->cert, vec_len (ckpair->cert));
+  cert = PEM_read_bio_X509 (bio, NULL, NULL, NULL);
+  if (!cert)
+    {
+      clib_warning ("unable to parse certificate");
+      BIO_free (bio);
+      return 0;
+    }
+  cki->cert = cert;
+  BIO_free (bio);
+
+  bio = BIO_new (BIO_s_mem ());
+  BIO_write (bio, ckpair->key, vec_len (ckpair->key));
+  pkey = PEM_read_bio_PrivateKey (bio, NULL, NULL, NULL);
+  if (!pkey)
+    {
+      clib_warning ("unable to parse pkey");
+      BIO_free (bio);
+      return 0;
+    }
+  cki->key = pkey;
+  BIO_free (bio);
+
+  cki->cleanup_cb = openssl_cleanup_certkey_int_ctx;
+
+  return cki;
+}
+
 static int
-openssl_set_ckpair (SSL *ssl, u32 ckpair_index)
+openssl_set_ckpair (SSL *ssl, u32 ckpair_index,
+		    clib_thread_index_t thread_index)
 {
   app_cert_key_pair_t *ckpair;
-  BIO *cert_bio;
-  EVP_PKEY *pkey;
-  X509 *srvcert;
-
-  /* Configure a ckpair index only if non-default/test provided */
-  if (ckpair_index == 0)
-    return 0;
+  app_certkey_int_ctx_t *cki;
 
   ckpair = app_cert_key_pair_get_if_valid (ckpair_index);
   if (!ckpair)
@@ -701,112 +750,451 @@ openssl_set_ckpair (SSL *ssl, u32 ckpair_index)
       TLS_DBG (1, "tls cert and/or key not configured");
       return -1;
     }
-  /*
-   * Set the key and cert
-   */
-  cert_bio = BIO_new (BIO_s_mem ());
-  BIO_write (cert_bio, ckpair->cert, vec_len (ckpair->cert));
-  srvcert = PEM_read_bio_X509 (cert_bio, NULL, NULL, NULL);
-  if (!srvcert)
-    {
-      clib_warning ("unable to parse certificate");
-      return -1;
-    }
-  SSL_use_certificate (ssl, srvcert);
-  BIO_free (cert_bio);
 
-  cert_bio = BIO_new (BIO_s_mem ());
-  BIO_write (cert_bio, ckpair->key, vec_len (ckpair->key));
-  pkey = PEM_read_bio_PrivateKey (cert_bio, NULL, NULL, NULL);
-  if (!pkey)
+  cki = app_certkey_get_int_ctx (ckpair, thread_index, CRYPTO_ENGINE_OPENSSL);
+  if (!cki || !cki->cert)
     {
-      clib_warning ("unable to parse pkey");
-      return -1;
+      cki = openssl_init_certkey_init_ctx (ckpair, thread_index);
+      if (!cki)
+	{
+	  clib_warning ("unable to initialize certificate/key pair");
+	  return -1;
+	}
     }
-  SSL_use_PrivateKey (ssl, pkey);
-  BIO_free (cert_bio);
+
+  SSL_use_certificate (ssl, cki->cert);
+  SSL_use_PrivateKey (ssl, cki->key);
+
   TLS_DBG (1, "TLS client using ckpair index: %d", ckpair_index);
   return 0;
 }
 
-static int
-openssl_client_init_verify (SSL *ssl, const char *srv_hostname,
-			    int set_hostname_verification,
-			    int set_hostname_strict_check)
+static app_crypto_ca_trust_int_ctx_t *
+openssl_init_int_ca_trust_ctx (app_crypto_ca_trust_t *ca_trust, clib_thread_index_t thread_index);
+
+static void
+openssl_ca_trust_int_ctx_update (app_crypto_ca_trust_int_ctx_t *cti, app_crypto_ca_trust_t *ct,
+				 app_crypto_ca_trust_update_type_t type)
 {
-  if (set_hostname_verification)
+  openssl_main_t *om = &openssl_main;
+  openssl_listen_ctx_t *olc;
+
+  /* Always free the existing store */
+  X509_STORE_free (cti->ca_store);
+  cti->ca_store = 0;
+
+  if (type == APP_CA_TRUST_UPDATE_TYPE_DEL)
     {
-      X509_VERIFY_PARAM *param = SSL_get0_param (ssl);
-      if (!param)
+      /* Fall back all matching listeners to the global default cert store */
+      pool_foreach (olc, om->lctx_pool)
 	{
-	  TLS_DBG (1, "Couldn't fetch SSL param");
-	  return -1;
+	  if (olc->app_index == ct->app_index && olc->ca_trust_index == ct->ca_trust_index)
+	    SSL_CTX_set1_cert_store (olc->ssl_ctx, om->cert_store);
+	}
+      return;
+    }
+
+  /* Only rebuild and push to listeners on the current thread; other threads
+   * will rebuild lazily on next use */
+  if (cti->thread_index != vlib_get_thread_index ())
+    return;
+
+  /* Rebuild the per-thread store with the new CRL */
+  if (!openssl_init_int_ca_trust_ctx (ct, cti->thread_index))
+    {
+      clib_warning ("failed to rebuild ca trust ctx after CRL update");
+      return;
+    }
+
+  /* Push the new store to all listeners that rely on this ca trust */
+  pool_foreach (olc, om->lctx_pool)
+    {
+      if (olc->app_index == ct->app_index && olc->ca_trust_index == ct->ca_trust_index)
+	SSL_CTX_set1_verify_cert_store (olc->ssl_ctx, cti->ca_store);
+    }
+}
+
+static app_crypto_ca_trust_int_ctx_t *
+openssl_init_int_ca_trust_ctx (app_crypto_ca_trust_t *ca_trust,
+			       clib_thread_index_t thread_index)
+{
+  app_crypto_ca_trust_int_ctx_t *cti = 0;
+  X509_STORE *store;
+  X509 *cert;
+  BIO *bio;
+
+  cti = app_crypto_alloc_int_ca_trust (ca_trust, thread_index);
+  store = X509_STORE_new ();
+  if (!store)
+    {
+      clib_warning ("unable to create x509 store");
+      return 0;
+    }
+
+  /* Create BIO from the single PEM string containing multiple certificates */
+  bio = BIO_new (BIO_s_mem ());
+  BIO_write (bio, ca_trust->ca_chain, vec_len (ca_trust->ca_chain));
+
+  /* Read all certificates from the PEM string */
+  while ((cert = PEM_read_bio_X509 (bio, NULL, NULL, NULL)) != NULL)
+    {
+      if (X509_STORE_add_cert (store, cert) != 1)
+	{
+	  char buf[512];
+	  ERR_error_string (ERR_get_error (), buf);
+	  clib_warning ("unable to add certificate to store: %s", buf);
+	  X509_free (cert);
+	  BIO_free (bio);
+	  X509_STORE_free (store);
+	  return 0;
+	}
+      X509_free (cert);
+    }
+
+  BIO_free (bio);
+
+  /* Parse and add CRL if present */
+  if (ca_trust->crl && vec_len (ca_trust->crl) > 0)
+    {
+      X509_CRL *crl;
+      bio = BIO_new (BIO_s_mem ());
+      BIO_write (bio, ca_trust->crl, vec_len (ca_trust->crl));
+
+      /* Read all CRLs from the PEM string */
+      while ((crl = PEM_read_bio_X509_CRL (bio, NULL, NULL, NULL)) != NULL)
+	{
+	  if (X509_STORE_add_crl (store, crl) != 1)
+	    {
+	      char buf[512];
+	      ERR_error_string (ERR_get_error (), buf);
+	      clib_warning ("unable to add CRL to store: %s", buf);
+	      X509_CRL_free (crl);
+	      BIO_free (bio);
+	      X509_STORE_free (store);
+	      return 0;
+	    }
+	  X509_CRL_free (crl);
 	}
 
-      if (set_hostname_strict_check)
-	X509_VERIFY_PARAM_set_hostflags (param,
-					 X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+      BIO_free (bio);
 
-      if (!X509_VERIFY_PARAM_set1_host (param, srv_hostname, 0))
-	{
-	  TLS_DBG (1, "Couldn't set hostname for verification");
-	  return -1;
-	}
-      SSL_set_verify (ssl, SSL_VERIFY_PEER, 0);
+      /* Enable CRL checking */
+      X509_STORE_set_flags (store,
+			    X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
     }
-  if (!SSL_set_tlsext_host_name (ssl, srv_hostname))
+
+  cti->ca_store = store;
+  cti->update_cb = openssl_ca_trust_int_ctx_update;
+
+  return cti;
+}
+
+static app_crypto_ca_trust_int_ctx_t *
+openssl_get_int_ca_trust (tls_ctx_t *ctx)
+{
+  app_crypto_ca_trust_int_ctx_t *cti;
+  app_crypto_ca_trust_t *ca_trust;
+
+  ASSERT (ctx->crypto_owner_app_wrk_index != SESSION_INVALID_INDEX);
+
+  ca_trust = app_crypto_get_wrk_ca_trust (ctx->crypto_owner_app_wrk_index, ctx->ca_trust_index);
+  if (!ca_trust)
+    return 0;
+
+  cti = app_crypto_get_int_ca_trust (ca_trust, ctx->c_thread_index);
+  if (!cti || !cti->ca_store)
     {
-      TLS_DBG (1, "Couldn't set hostname");
-      return -1;
+      cti = openssl_init_int_ca_trust_ctx (ca_trust, ctx->c_thread_index);
+      if (!cti)
+	{
+	  clib_warning ("unable to initialize certificate/key pair");
+	  return 0;
+	}
     }
-  return 0;
+
+  return cti;
 }
 
 static int
-openssl_ctx_init_client (tls_ctx_t * ctx)
+openssl_init_client_ctx (clib_thread_index_t thread_index,
+			 transport_proto_t proto)
 {
   long flags = SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_COMPRESSION;
-  openssl_ctx_t *oc = (openssl_ctx_t *) ctx;
   openssl_main_t *om = &openssl_main;
   const SSL_METHOD *method;
-  int rv, err;
+  SSL_CTX *client_ssl_ctx;
+  int rv;
 
-  method = ctx->tls_type == TRANSPORT_PROTO_TLS ? SSLv23_client_method () :
-						  DTLS_client_method ();
-  if (method == NULL)
-    {
-      TLS_DBG (1, "(D)TLS_method returned null");
-      return -1;
-    }
+  method = proto == TRANSPORT_PROTO_TLS ? TLS_client_method () :
+					  DTLS_client_method ();
 
-  oc->client_ssl_ctx = SSL_CTX_new (method);
-  if (oc->client_ssl_ctx == NULL)
+  client_ssl_ctx = SSL_CTX_new (method);
+  if (client_ssl_ctx == NULL)
     {
       TLS_DBG (1, "SSL_CTX_new returned null");
       return -1;
     }
 
-  SSL_CTX_set_ecdh_auto (oc->client_ssl_ctx, 1);
-  SSL_CTX_set_mode (oc->client_ssl_ctx, SSL_MODE_ENABLE_PARTIAL_WRITE);
+  SSL_CTX_set_ecdh_auto (client_ssl_ctx, 1);
+  SSL_CTX_set_mode (client_ssl_ctx, SSL_MODE_ENABLE_PARTIAL_WRITE);
+#ifdef HAVE_OPENSSL_ASYNC
   if (om->async)
-    SSL_CTX_set_mode (oc->client_ssl_ctx, SSL_MODE_ASYNC);
+    {
+      SSL_CTX_set_mode (client_ssl_ctx, SSL_MODE_ASYNC);
+      SSL_CTX_set_async_callback (client_ssl_ctx, tls_async_openssl_callback);
+    }
+#endif
 
-  rv =
-    SSL_CTX_set_cipher_list (oc->client_ssl_ctx, (const char *) om->ciphers);
+  rv = SSL_CTX_set_cipher_list (client_ssl_ctx, (const char *) om->ciphers);
   if (rv != 1)
     {
       TLS_DBG (1, "Couldn't set cipher");
       return -1;
     }
 
-  SSL_CTX_set_options (oc->client_ssl_ctx, flags);
-  SSL_CTX_set1_cert_store (oc->client_ssl_ctx, om->cert_store);
+  SSL_CTX_set_options (client_ssl_ctx, flags);
+  SSL_CTX_set1_cert_store (client_ssl_ctx, om->cert_store);
+
+  /* Set TLS Record size */
+  if (om->record_size)
+    {
+      rv = SSL_CTX_set_max_send_fragment (client_ssl_ctx, om->record_size);
+      if (rv != 1)
+	{
+	  TLS_DBG (1, "Couldn't set TLS record-size");
+	  return -1;
+	}
+      TLS_DBG (1, "Using TLS record-size of %d", om->record_size);
+    }
+
+  if (proto == TRANSPORT_PROTO_TLS)
+    om->default_client_ssl_ctx[thread_index] = client_ssl_ctx;
+  else
+    om->default_dtls_client_ssl_ctx[thread_index] = client_ssl_ctx;
+
+  return 0;
+}
+
+static int
+openssl_apply_tls_profile_to_ctx (SSL_CTX *ssl_ctx, u32 app_wrk_index, u32 profile_index)
+{
+  openssl_main_t *om = &openssl_main;
+  app_tls_profile_t *prof;
+  int rv;
+
+  prof = app_crypto_get_tls_profile_if_valid (app_wrk_index, profile_index);
+  if (!prof)
+    {
+      /* Use global defaults */
+      rv = SSL_CTX_set_cipher_list (ssl_ctx, (char *) om->ciphers);
+      if (rv != 1)
+	{
+	  TLS_DBG (1, "Couldn't set cipher");
+	  return -1;
+	}
+      return 0;
+    }
+
+  if (prof->cipher_list)
+    rv = SSL_CTX_set_cipher_list (ssl_ctx, (char *) prof->cipher_list);
+  else
+    rv = SSL_CTX_set_cipher_list (ssl_ctx, (char *) om->ciphers);
+
+  if (rv != 1)
+    {
+      TLS_DBG (1, "Couldn't set cipher list from profile");
+      return -1;
+    }
+
+  if (prof->min_version)
+    SSL_CTX_set_min_proto_version (ssl_ctx, prof->min_version);
+  if (prof->max_version)
+    SSL_CTX_set_max_proto_version (ssl_ctx, prof->max_version);
+
+  if (prof->ciphersuites)
+    {
+      rv = SSL_CTX_set_ciphersuites (ssl_ctx, (char *) prof->ciphersuites);
+      if (rv != 1)
+	{
+	  TLS_DBG (1, "Couldn't set ciphersuites from profile");
+	  return -1;
+	}
+    }
+
+  if (prof->groups)
+    {
+      rv = SSL_CTX_set1_groups_list (ssl_ctx, (char *) prof->groups);
+      if (rv != 1)
+	{
+	  TLS_DBG (1, "Couldn't set groups from profile");
+	  return -1;
+	}
+    }
+
+  return 0;
+}
+
+static int
+openssl_apply_tls_profile_to_ssl (SSL *ssl, u32 app_wrk_index, u32 profile_index)
+{
+  openssl_main_t *om = &openssl_main;
+  app_tls_profile_t *prof;
+  int rv;
+
+  if (profile_index == ~0)
+    return 0;
+
+  prof = app_crypto_get_tls_profile_if_valid (app_wrk_index, profile_index);
+  if (!prof)
+    return 0;
+
+  if (prof->cipher_list)
+    rv = SSL_set_cipher_list (ssl, (char *) prof->cipher_list);
+  else
+    rv = SSL_set_cipher_list (ssl, (char *) om->ciphers);
+
+  if (rv != 1)
+    {
+      TLS_DBG (1, "Couldn't set cipher list from profile");
+      return -1;
+    }
+
+  if (prof->min_version)
+    SSL_set_min_proto_version (ssl, prof->min_version);
+  if (prof->max_version)
+    SSL_set_max_proto_version (ssl, prof->max_version);
+
+  if (prof->ciphersuites)
+    {
+      rv = SSL_set_ciphersuites (ssl, (char *) prof->ciphersuites);
+      if (rv != 1)
+	{
+	  TLS_DBG (1, "Couldn't set ciphersuites from profile");
+	  return -1;
+	}
+    }
+
+  if (prof->groups)
+    {
+      rv = SSL_set1_groups_list (ssl, (char *) prof->groups);
+      if (rv != 1)
+	{
+	  TLS_DBG (1, "Couldn't set groups from profile");
+	  return -1;
+	}
+    }
+
+  return 0;
+}
+
+static inline SSL_CTX *
+openssl_get_client_ssl_ctx (clib_thread_index_t thread_index,
+			    transport_proto_t proto)
+{
+  openssl_main_t *om = &openssl_main;
+
+  /* One time init of the default client ssl ctxs */
+  if (PREDICT_FALSE (!om->default_client_ssl_ctx[thread_index]))
+    {
+      openssl_init_client_ctx (thread_index, TRANSPORT_PROTO_TLS);
+      openssl_init_client_ctx (thread_index, TRANSPORT_PROTO_DTLS);
+    }
+
+  return proto == TRANSPORT_PROTO_TLS ?
+	   om->default_client_ssl_ctx[thread_index] :
+	   om->default_dtls_client_ssl_ctx[thread_index];
+}
+
+static int
+openssl_make_verify_flags (tls_verify_cfg_t verify_cfg)
+{
+  int flags = SSL_VERIFY_PEER;
+
+  if (verify_cfg & TLS_VERIFY_F_PEER)
+    flags |= SSL_VERIFY_PEER;
+  if (verify_cfg & TLS_VERIFY_F_PEER_CERT)
+    flags |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+
+  return flags;
+}
+
+static int
+openssl_app_verify_cb (int preverify_ok __clib_unused, X509_STORE_CTX *x509_ctx __clib_unused)
+{
+  return 1;
+}
+
+static int
+openssl_client_set_verify (tls_ctx_t *ctx)
+{
+  openssl_ctx_t *oc = (openssl_ctx_t *) ctx;
+  int (*verify_cb) (int, X509_STORE_CTX *) = 0;
+
+  if (ctx->verify_cfg & (TLS_VERIFY_F_HOSTNAME | TLS_VERIFY_F_HOSTNAME_STRICT))
+    {
+      X509_VERIFY_PARAM *param = SSL_get0_param (oc->ssl);
+      if (!param)
+	{
+	  TLS_DBG (1, "Couldn't fetch SSL param");
+	  return -1;
+	}
+
+      if (ctx->verify_cfg & TLS_VERIFY_F_HOSTNAME_STRICT)
+	X509_VERIFY_PARAM_set_hostflags (param,
+					 X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+
+      if (ctx->verify_cfg & TLS_VERIFY_F_HOSTNAME)
+	{
+	  if (!X509_VERIFY_PARAM_set1_host (
+		param, (const char *) ctx->srv_hostname, 0))
+	    {
+	      TLS_DBG (1, "Couldn't set hostname for verification");
+	      return -1;
+	    }
+	}
+    }
+  if (ctx->verify_cfg & TLS_VERIFY_F_PEER_CERT_APP_VERIFY)
+    verify_cb = openssl_app_verify_cb;
+
+  SSL_set_verify (oc->ssl, openssl_make_verify_flags (ctx->verify_cfg), verify_cb);
+
+  return 0;
+}
+
+static int
+openssl_ctx_init_client (tls_ctx_t *ctx)
+{
+  openssl_ctx_t *oc = (openssl_ctx_t *) ctx;
+  SSL_CTX *client_ssl_ctx;
+  int rv, err;
+
+  client_ssl_ctx =
+    openssl_get_client_ssl_ctx (ctx->c_thread_index, ctx->tls_type);
+  if (PREDICT_FALSE (!client_ssl_ctx))
+    return -1;
+
+  oc->ssl = SSL_new (client_ssl_ctx);
+  if (oc->ssl == NULL)
+    {
+      TLS_DBG (1, "Couldn't initialize ssl struct");
+      return -1;
+    }
+
+  ASSERT (ctx->crypto_owner_app_wrk_index != SESSION_INVALID_INDEX);
+
+  /* Apply TLS profile configuration if specified */
+  if (openssl_apply_tls_profile_to_ssl (oc->ssl, ctx->crypto_owner_app_wrk_index,
+					ctx->tls_profile_index))
+    {
+      TLS_DBG (1, "Failed to apply TLS profile");
+      return -1;
+    }
 
   if (ctx->alpn_list)
     {
-      rv = SSL_CTX_set_alpn_protos (oc->client_ssl_ctx,
-				    (const unsigned char *) ctx->alpn_list,
-				    (unsigned int) vec_len (ctx->alpn_list));
+      rv =
+	SSL_set_alpn_protos (oc->ssl, (const unsigned char *) ctx->alpn_list,
+			     (unsigned int) vec_len (ctx->alpn_list));
       if (rv != 0)
 	{
 	  TLS_DBG (1, "Couldn't set alpn protos");
@@ -814,11 +1202,46 @@ openssl_ctx_init_client (tls_ctx_t * ctx)
 	}
     }
 
-  oc->ssl = SSL_new (oc->client_ssl_ctx);
-  if (oc->ssl == NULL)
+  if (!SSL_set_tlsext_host_name (oc->ssl, (const char *) ctx->srv_hostname))
     {
-      TLS_DBG (1, "Couldn't initialize ssl struct");
+      TLS_DBG (1, "Couldn't set hostname");
       return -1;
+    }
+
+  if (ctx->verify_cfg)
+    {
+      if (openssl_client_set_verify (ctx))
+	{
+	  TLS_DBG (1, "ERROR: setting verify flags failed");
+	  return -1;
+	}
+    }
+
+  /* Configure a ckpair index only if non-default/test provided */
+  if (ctx->ckpair_index)
+    {
+      if (openssl_set_ckpair (oc->ssl, ctx->ckpair_index, ctx->c_thread_index))
+	{
+	  TLS_DBG (1, "Couldn't set client certificate-key pair");
+	}
+    }
+
+  /* Configure trusted ca only if non-default */
+  if (ctx->ca_trust_index)
+    {
+      app_crypto_ca_trust_int_ctx_t *cti = openssl_get_int_ca_trust (ctx);
+      if (!cti)
+	{
+	  TLS_DBG (1, "Couldn't get trusted CA");
+	  return -1;
+	}
+      if (SSL_set1_verify_cert_store (oc->ssl, cti->ca_store) != 1)
+	{
+	  char buf[512];
+	  ERR_error_string (ERR_get_error (), buf);
+	  clib_warning ("Failed to set CA trust store: %s", buf);
+	  return -1;
+	}
     }
 
   if (ctx->tls_type == TRANSPORT_PROTO_TLS)
@@ -835,29 +1258,6 @@ openssl_ctx_init_client (tls_ctx_t * ctx)
   SSL_set_bio (oc->ssl, oc->wbio, oc->rbio);
   SSL_set_connect_state (oc->ssl);
 
-  /* Hostname validation and strict check by name are disabled by default */
-  rv = openssl_client_init_verify (oc->ssl, (const char *) ctx->srv_hostname,
-				   0, 0);
-  if (rv)
-    {
-      TLS_DBG (1, "ERROR:verify init failed:%d", rv);
-      return -1;
-    }
-  if (openssl_set_ckpair (oc->ssl, ctx->ckpair_index))
-    {
-      TLS_DBG (1, "Couldn't set client certificate-key pair");
-    }
-  /* Set TLS Record size */
-  if (om->record_size)
-    {
-      rv = SSL_CTX_set_max_send_fragment (oc->client_ssl_ctx, om->record_size);
-      if (rv != 1)
-	{
-	  TLS_DBG (1, "Couldn't set TLS record-size");
-	  return -1;
-	}
-      TLS_DBG (1, "Using TLS record-size of %d", om->record_size);
-    }
   /*
    * 2. Do the first steps in the handshake.
    */
@@ -904,37 +1304,50 @@ openssl_alpn_select_cb (SSL *ssl, const unsigned char **out,
 static int
 openssl_start_listen (tls_ctx_t * lctx)
 {
+  u64 flags = SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_COMPRESSION;
+  openssl_main_t *om = &openssl_main;
   const SSL_METHOD *method;
-  SSL_CTX *ssl_ctx;
+  SSL_CTX *ssl_ctx = 0;
   int rv;
-  BIO *cert_bio;
-  X509 *srvcert;
-  EVP_PKEY *pkey;
   u32 olc_index;
   openssl_listen_ctx_t *olc;
   app_cert_key_pair_t *ckpair;
+  app_certkey_int_ctx_t *cki = 0;
+  u32 app_wrk_index;
 
-  long flags = SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_COMPRESSION;
-  openssl_main_t *om = &openssl_main;
-
-  ckpair = app_cert_key_pair_get_if_valid (lctx->ckpair_index);
-  if (!ckpair)
-    return -1;
-
-  if (!ckpair->cert || !ckpair->key)
+  if (lctx->ckpair_index)
     {
-      TLS_DBG (1, "tls cert and/or key not configured %d",
-	       lctx->parent_app_wrk_index);
-      return -1;
+      ckpair = app_cert_key_pair_get_if_valid (lctx->ckpair_index);
+      if (!ckpair)
+	goto err;
+
+      if (!ckpair->cert || !ckpair->key)
+	{
+	  TLS_DBG (1, "tls cert and/or key not configured %d",
+		   lctx->parent_app_wrk_index);
+	  goto err;
+	}
+
+      cki = app_certkey_get_int_ctx (ckpair, lctx->c_thread_index,
+				     CRYPTO_ENGINE_OPENSSL);
+      if (!cki || !cki->cert)
+	{
+	  cki = openssl_init_certkey_init_ctx (ckpair, lctx->c_thread_index);
+	  if (!cki)
+	    {
+	      clib_warning ("unable to initialize certificate/key pair");
+	      goto err;
+	    }
+	}
     }
 
-  method = lctx->tls_type == TRANSPORT_PROTO_TLS ? SSLv23_server_method () :
+  method = lctx->tls_type == TRANSPORT_PROTO_TLS ? TLS_server_method () :
 						   DTLS_server_method ();
   ssl_ctx = SSL_CTX_new (method);
   if (!ssl_ctx)
     {
       clib_warning ("Unable to create SSL context");
-      return -1;
+      goto err;
     }
 
   SSL_CTX_set_mode (ssl_ctx, SSL_MODE_ENABLE_PARTIAL_WRITE);
@@ -948,11 +1361,15 @@ openssl_start_listen (tls_ctx_t * lctx)
   SSL_CTX_set_options (ssl_ctx, flags);
   SSL_CTX_set_ecdh_auto (ssl_ctx, 1);
 
-  rv = SSL_CTX_set_cipher_list (ssl_ctx, (const char *) om->ciphers);
-  if (rv != 1)
+  app_wrk_index = lctx->crypto_owner_app_wrk_index != SESSION_INVALID_INDEX ?
+		    lctx->crypto_owner_app_wrk_index :
+		    lctx->parent_app_wrk_index;
+
+  /* Apply TLS profile configuration if specified */
+  if (openssl_apply_tls_profile_to_ctx (ssl_ctx, app_wrk_index, lctx->tls_profile_index))
     {
-      TLS_DBG (1, "Couldn't set cipher");
-      return -1;
+      TLS_DBG (1, "Failed to apply TLS profile");
+      goto err;
     }
 
   /* use the default OpenSSL built-in DH parameters */
@@ -960,7 +1377,32 @@ openssl_start_listen (tls_ctx_t * lctx)
   if (rv != 1)
     {
       TLS_DBG (1, "Couldn't set temp DH parameters");
-      return -1;
+      goto err;
+    }
+
+  if (lctx->verify_cfg)
+    {
+      int (*verify_cb) (int, X509_STORE_CTX *) = 0;
+
+      if (lctx->verify_cfg & TLS_VERIFY_F_PEER_CERT_APP_VERIFY)
+	verify_cb = openssl_app_verify_cb;
+
+      SSL_CTX_set_verify (ssl_ctx, openssl_make_verify_flags (lctx->verify_cfg), verify_cb);
+      /* Set the cert store for client verification */
+      if (lctx->ca_trust_index)
+	{
+	  app_crypto_ca_trust_int_ctx_t *cti = openssl_get_int_ca_trust (lctx);
+	  if (!cti)
+	    {
+	      TLS_DBG (1, "Couldn't get trusted CA");
+	      goto err;
+	    }
+	  SSL_CTX_set1_verify_cert_store (ssl_ctx, cti->ca_store);
+	}
+      else
+	{
+	  SSL_CTX_set1_cert_store (ssl_ctx, om->cert_store);
+	}
     }
 
   /* Set TLS Record size */
@@ -970,7 +1412,7 @@ openssl_start_listen (tls_ctx_t * lctx)
       if (rv != 1)
 	{
 	  TLS_DBG (1, "Couldn't set TLS record-size");
-	  return -1;
+	  goto err;
 	}
     }
 
@@ -981,7 +1423,7 @@ openssl_start_listen (tls_ctx_t * lctx)
       if (rv != 1)
 	{
 	  TLS_DBG (1, "Couldn't set TLS record-split-size");
-	  return -1;
+	  goto err;
 	}
     }
 
@@ -992,56 +1434,32 @@ openssl_start_listen (tls_ctx_t * lctx)
       if (rv != 1)
 	{
 	  TLS_DBG (1, "Couldn't set TLS max-pipelines");
-	  return -1;
+	  goto err;
 	}
     }
 
   /*
    * Set the key and cert
    */
-  cert_bio = BIO_new (BIO_s_mem ());
-  if (!cert_bio)
+  if (cki)
     {
-      clib_warning ("unable to allocate memory");
-      return -1;
+      rv = SSL_CTX_use_certificate (ssl_ctx, cki->cert);
+      if (rv != 1)
+	{
+	  clib_warning ("unable to use SSL certificate");
+	  goto err;
+	}
+      rv = SSL_CTX_use_PrivateKey (ssl_ctx, cki->key);
+      if (rv != 1)
+	{
+	  clib_warning ("unable to use SSL PrivateKey");
+	  goto err;
+	}
     }
-  BIO_write (cert_bio, ckpair->cert, vec_len (ckpair->cert));
-  srvcert = PEM_read_bio_X509 (cert_bio, NULL, NULL, NULL);
-  if (!srvcert)
+  else
     {
-      clib_warning ("unable to parse certificate");
-      goto err;
+      lctx->flags |= TLS_CONN_F_ASYNC_CERT;
     }
-  rv = SSL_CTX_use_certificate (ssl_ctx, srvcert);
-  if (rv != 1)
-    {
-      clib_warning ("unable to use SSL certificate");
-      goto err;
-    }
-
-  BIO_free (cert_bio);
-
-  cert_bio = BIO_new (BIO_s_mem ());
-  if (!cert_bio)
-    {
-      clib_warning ("unable to allocate memory");
-      return -1;
-    }
-  BIO_write (cert_bio, ckpair->key, vec_len (ckpair->key));
-  pkey = PEM_read_bio_PrivateKey (cert_bio, NULL, NULL, NULL);
-  if (!pkey)
-    {
-      clib_warning ("unable to parse pkey");
-      goto err;
-    }
-  rv = SSL_CTX_use_PrivateKey (ssl_ctx, pkey);
-  if (rv != 1)
-    {
-      clib_warning ("unable to use SSL PrivateKey");
-      goto err;
-    }
-
-  BIO_free (cert_bio);
 
   if (lctx->alpn_list)
     SSL_CTX_set_alpn_select_cb (ssl_ctx, openssl_alpn_select_cb,
@@ -1050,8 +1468,8 @@ openssl_start_listen (tls_ctx_t * lctx)
   olc_index = openssl_listen_ctx_alloc ();
   olc = openssl_lctx_get (olc_index);
   olc->ssl_ctx = ssl_ctx;
-  olc->srvcert = srvcert;
-  olc->pkey = pkey;
+  olc->app_index = app_worker_get (app_wrk_index)->app_index;
+  olc->ca_trust_index = lctx->ca_trust_index;
 
   /* store SSL_CTX into TLS level structure */
   lctx->tls_ssl_ctx = olc_index;
@@ -1059,8 +1477,9 @@ openssl_start_listen (tls_ctx_t * lctx)
   return 0;
 
 err:
-  if (cert_bio)
-    BIO_free (cert_bio);
+  if (ssl_ctx)
+    SSL_CTX_free (ssl_ctx);
+  lctx->flags |= TLS_CONN_F_MIGRATED;
   return -1;
 }
 
@@ -1073,13 +1492,131 @@ openssl_stop_listen (tls_ctx_t * lctx)
   olc_index = lctx->tls_ssl_ctx;
   olc = openssl_lctx_get (olc_index);
 
-  X509_free (olc->srvcert);
-  EVP_PKEY_free (olc->pkey);
-
   SSL_CTX_free (olc->ssl_ctx);
   openssl_listen_ctx_free (olc);
+  lctx->flags |= TLS_CONN_F_MIGRATED;
 
   return 0;
+}
+
+static void
+openssl_server_async_cert_cb (app_crypto_async_reply_t *reply)
+{
+  app_crypto_async_req_handle_t handle = reply->handle;
+  clib_thread_index_t thread_index;
+  app_cert_key_pair_t *ckpair;
+  app_certkey_int_ctx_t *cki;
+  openssl_ctx_t *oc;
+  tls_ctx_t *ctx;
+
+  thread_index = handle.thread_index;
+  ASSERT (thread_index == vlib_get_thread_index ());
+  ctx = openssl_ctx_get_w_thread (handle.opaque & TLS_IDX_MASK,
+				  handle.thread_index);
+  oc = (openssl_ctx_t *) ctx;
+
+  ckpair = app_cert_key_pair_get_if_valid (reply->async_cert.ckpair_index);
+  if (!ckpair || !ckpair->cert || !ckpair->key)
+    {
+      TLS_DBG (1, "Invalid certificate/key pair %u", reply->async_cert.ckpair_index);
+      goto error;
+    }
+
+  /* Get or initialize certificate context */
+  cki = app_certkey_get_int_ctx (ckpair, thread_index, CRYPTO_ENGINE_OPENSSL);
+  if (!cki || !cki->cert)
+    {
+      cki = openssl_init_certkey_init_ctx (ckpair, thread_index);
+      if (!cki)
+	{
+	  TLS_DBG (1, "Failed to initialize certificate context");
+	  goto error;
+	}
+    }
+
+  /* Set the certificate and private key */
+  if (SSL_use_certificate (oc->ssl, cki->cert) != 1)
+    {
+      TLS_DBG (1, "Failed to set certificate");
+      goto error;
+    }
+
+  if (SSL_use_PrivateKey (oc->ssl, cki->key) != 1)
+    {
+      TLS_DBG (1, "Failed to set private key");
+      goto error;
+    }
+
+  /* Verify that the private key matches the certificate */
+  if (SSL_check_private_key (oc->ssl) != 1)
+    {
+      TLS_DBG (1, "Private key does not match certificate");
+      goto error;
+    }
+
+  TLS_DBG (2, "Successfully set certificate for server %s",
+	   SSL_get_servername (oc->ssl, TLSEXT_NAMETYPE_host_name));
+
+  /* Continue handshake */
+  while (1)
+    {
+      int rv, err;
+      rv = SSL_do_handshake (oc->ssl);
+      err = SSL_get_error (oc->ssl, rv);
+      if (openssl_main.async && err == SSL_ERROR_WANT_ASYNC)
+	break;
+
+      if (err != SSL_ERROR_WANT_WRITE)
+	break;
+    }
+
+  return;
+
+error:
+  /* Do not free ctx yet, in case we have pending rx events */
+  ctx->flags |= TLS_CONN_F_NO_APP_SESSION;
+  tls_disconnect_transport (ctx);
+}
+
+static int
+openssl_server_cert_callback (SSL *ssl, void *arg)
+{
+  u32 ctx_index = (u32) pointer_to_uword (arg);
+  tls_ctx_t *ctx = openssl_ctx_get (ctx_index);
+  openssl_ctx_t *oc = (openssl_ctx_t *) ctx;
+  const char *servername;
+
+  TLS_DBG (2, "Server certificate callback invoked for ctx %u",
+	   oc->openssl_ctx_index);
+
+  /* Get the requested server name from SNI extension */
+  servername = SSL_get_servername (ssl, TLSEXT_NAMETYPE_host_name);
+  if (!servername)
+    {
+      /* TODO maybe handle using default cert, if provided */
+      TLS_DBG (1, "No SNI provided");
+      return 0;
+    }
+
+  TLS_DBG (2, "SNI requested server name: %s", servername);
+
+  app_crypto_async_req_t req = { .req_type = APP_CRYPTO_ASYNC_REQ_TYPE_CERT,
+				 .handle = {
+                                        .thread_index = ctx->c_thread_index,
+                                        .opaque = ctx->tls_ctx_handle,
+                                        },
+				 .cb = openssl_server_async_cert_cb,
+				 .app_wrk_index = ctx->parent_app_wrk_index,
+				 .async_cert = {
+				   .servername = (const u8 *) servername,
+				 } };
+
+  oc->req_ticket = app_crypto_async_req (&req);
+  if (oc->req_ticket.as_u64 == APP_CRYPTO_ASYNC_INVALID_TICKET.as_u64)
+    return 0;
+
+  /* Certificate selection in progress */
+  return -1;
 }
 
 static int
@@ -1122,6 +1659,16 @@ openssl_ctx_init_server (tls_ctx_t * ctx)
       session_t *tls_session =
 	session_get_from_handle (ctx->tls_session_handle);
       openssl_ctx_handshake_rx (ctx, tls_session);
+    }
+
+  /* Set up certificate callback for async certificate retrieval */
+  if (ctx->flags & TLS_CONN_F_ASYNC_CERT)
+    {
+      uword oc_index = oc->openssl_ctx_index;
+      TLS_DBG (2, "Set async cert callback for ctx %u", oc_index);
+      SSL_set_cert_cb (oc->ssl, openssl_server_cert_callback,
+		       uword_to_pointer (oc_index, void *));
+      return 0;
     }
 
   while (1)
@@ -1225,15 +1772,142 @@ tls_init_ca_chain (void)
       cert_bio = BIO_new (BIO_s_mem ());
       BIO_write (cert_bio, test_srv_crt_rsa, test_srv_crt_rsa_len);
       testcert = PEM_read_bio_X509 (cert_bio, NULL, NULL, NULL);
+      BIO_free (cert_bio);
       if (!testcert)
 	{
 	  clib_warning ("unable to parse certificate");
 	  return -1;
 	}
       X509_STORE_add_cert (om->cert_store, testcert);
+      X509_free (testcert);
       rv = 0;
     }
   return (rv < 0 ? -1 : 0);
+}
+
+int
+openssl_tls_ctx_attribute (tls_ctx_t *ctx, u8 is_get,
+			   transport_endpt_attr_t *attr)
+{
+  openssl_ctx_t *oc = (openssl_ctx_t *) ctx;
+  int rv = 0;
+
+  if (!is_get)
+    return -1;
+
+  switch (attr->type)
+    {
+    case TRANSPORT_ENDPT_ATTR_TLS_PEER_CERT:
+      {
+	u32 requested = attr->tls_peer_cert.flags;
+
+	attr->tls_peer_cert.cert = 0;
+	attr->tls_peer_cert.chain = 0;
+	attr->tls_peer_cert.flags = 0;
+
+	if (!oc->ssl)
+	  {
+	    rv = -1;
+	    break;
+	  }
+
+	if (!requested)
+	  requested = TLS_CERT_F_LEAF;
+
+	if (requested & TLS_CERT_F_LEAF)
+	  {
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+	    X509 *peer_cert = SSL_get1_peer_certificate (oc->ssl);
+#else
+	    X509 *peer_cert = SSL_get_peer_certificate (oc->ssl);
+#endif
+	    if (peer_cert)
+	      {
+		attr->tls_peer_cert.cert = peer_cert;
+		attr->tls_peer_cert.flags |= TLS_CERT_F_LEAF;
+	      }
+	  }
+
+	if (requested & TLS_CERT_F_CHAIN)
+	  {
+	    STACK_OF (X509) *chain = SSL_get_peer_cert_chain (oc->ssl);
+	    if (chain && sk_X509_num (chain) > 0)
+	      {
+		attr->tls_peer_cert.chain = chain;
+		attr->tls_peer_cert.flags |= TLS_CERT_F_CHAIN;
+	      }
+	  }
+
+	if (!attr->tls_peer_cert.flags)
+	  rv = -1;
+      }
+      break;
+    case TRANSPORT_ENDPT_ATTR_TLS_PROFILE_INFO:
+      {
+	const char *cipher_name;
+	int version, sigalg_nid;
+	const char *sigalg_name;
+
+	if (!oc->ssl)
+	  {
+	    rv = -1;
+	    break;
+	  }
+
+	cipher_name = SSL_get_cipher (oc->ssl);
+	if (cipher_name)
+	  attr->tls_profile_info.cipher = format (0, "%s", cipher_name);
+	else
+	  attr->tls_profile_info.cipher = 0;
+
+	version = SSL_version (oc->ssl);
+	attr->tls_profile_info.tls_version = (u16) version;
+
+	/* Get negotiated group (key agreement algorithm) */
+#if OPENSSL_VERSION_NUMBER >= 0x30200000L
+	const char *group_name = SSL_get0_group_name (oc->ssl);
+	if (group_name)
+	  attr->tls_profile_info.key_agreement = format (0, "%s", group_name);
+	else
+#elif OPENSSL_VERSION_NUMBER >= 0x30000000L
+	const char *group_name;
+	int group_id = SSL_get_negotiated_group (oc->ssl);
+	if (group_id != NID_undef)
+	  {
+	    group_name = OBJ_nid2sn (group_id);
+	    if (group_name)
+	      attr->tls_profile_info.key_agreement = format (0, "%s", group_name);
+	    else
+	      attr->tls_profile_info.key_agreement = 0;
+	  }
+	else
+#endif
+	  attr->tls_profile_info.key_agreement = 0;
+
+	/* Get peer signature algorithm. SSL_get_peer_signature_nid returns the
+	 * hash digest NID (e.g. NID_sha256), which works for RSA/ECDSA but
+	 * not for Ed25519/Ed448 (pure EdDSA, no separate hash). Fall back to
+	 * SSL_get_peer_signature_type_nid which returns the full scheme NID. */
+	sigalg_nid = NID_undef;
+	if (SSL_get_peer_signature_nid (oc->ssl, &sigalg_nid) != 1 || sigalg_nid == NID_undef)
+	  SSL_get_peer_signature_type_nid (oc->ssl, &sigalg_nid);
+	if (sigalg_nid != NID_undef)
+	  {
+	    sigalg_name = OBJ_nid2sn (sigalg_nid);
+	    if (sigalg_name)
+	      attr->tls_profile_info.signature_algo = format (0, "%s", sigalg_name);
+	    else
+	      attr->tls_profile_info.signature_algo = 0;
+	  }
+	else
+	  attr->tls_profile_info.signature_algo = 0;
+      }
+      break;
+    default:
+      rv = -1;
+      break;
+    }
+  return rv;
 }
 
 int
@@ -1247,6 +1921,26 @@ openssl_reinit_ca_chain (void)
       X509_STORE_free (om->cert_store);
     }
   return tls_init_ca_chain ();
+}
+
+static clib_error_t *
+openssl_unformat_cfg (unformat_input_t *input)
+{
+  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    {
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+      char *provider_name = NULL;
+      if (unformat (input, "provider %s", &provider_name))
+	{
+	  if (openssl_provider_register (provider_name) < 0)
+	    return clib_error_return (0, "failed to load OpenSSL provider '%s'", provider_name);
+	  vec_free (provider_name);
+	}
+      else
+#endif
+	return clib_error_return (0, "unknown tls engine input `%U'", format_unformat_error, input);
+    }
+  return 0;
 }
 
 const static tls_engine_vft_t openssl_engine = {
@@ -1266,7 +1960,10 @@ const static tls_engine_vft_t openssl_engine = {
   .ctx_transport_close = openssl_transport_close,
   .ctx_transport_reset = openssl_transport_reset,
   .ctx_app_close = openssl_app_close,
+  .ctx_attribute = openssl_tls_ctx_attribute,
   .ctx_reinit_cachain = openssl_reinit_ca_chain,
+  .unformat_cfg = openssl_unformat_cfg,
+  .name = "openssl",
 };
 
 int
@@ -1285,6 +1982,35 @@ tls_openssl_set_ciphers (char *ciphers)
 
 }
 
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+int
+openssl_provider_register (char *name)
+{
+  openssl_main_t *om = &openssl_main;
+  OSSL_PROVIDER *prov;
+
+  prov = OSSL_PROVIDER_load (NULL, name);
+  if (!prov)
+    {
+      char buf[256];
+      ERR_error_string (ERR_get_error (), buf);
+      clib_warning ("Failed to load OpenSSL provider '%s': %s", name, buf);
+      return -1;
+    }
+
+  vec_add1 (om->providers, prov);
+  clib_warning ("Loaded OpenSSL provider '%s'", name);
+  return 0;
+}
+#else
+int
+openssl_provider_register (char *name)
+{
+  clib_warning ("OpenSSL providers require OpenSSL 3.0 or later");
+  return -1;
+}
+#endif
+
 static clib_error_t *
 tls_openssl_init (vlib_main_t * vm)
 {
@@ -1302,10 +2028,13 @@ tls_openssl_init (vlib_main_t * vm)
   vec_validate (om->ctx_pool, num_threads - 1);
   vec_validate (om->rx_bufs, num_threads - 1);
   vec_validate (om->tx_bufs, num_threads - 1);
+  vec_validate (om->default_client_ssl_ctx, num_threads - 1);
+  vec_validate (om->default_dtls_client_ssl_ctx, num_threads - 1);
+
   for (i = 0; i < num_threads; i++)
     {
-      vec_validate (om->rx_bufs[i], DTLSO_MAX_DGRAM);
-      vec_validate (om->tx_bufs[i], DTLSO_MAX_DGRAM);
+      vec_validate (om->rx_bufs[i], DTLSO_MAX_BUFSIZE);
+      vec_validate (om->tx_bufs[i], DTLSO_MAX_BUFSIZE);
     }
   tls_register_engine (&openssl_engine, CRYPTO_ENGINE_OPENSSL);
 
@@ -1445,15 +2174,40 @@ VLIB_CLI_COMMAND (tls_openssl_set_tls, static) = {
   .function = tls_openssl_set_tls_fn,
 };
 
-VLIB_PLUGIN_REGISTER () = {
-    .version = VPP_BUILD_VER,
-    .description = "Transport Layer Security (TLS) Engine, OpenSSL Based",
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+static clib_error_t *
+tls_openssl_load_provider_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  char *provider_name = NULL;
+
+  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    {
+      if (unformat (input, "%s", &provider_name))
+	;
+      else
+	return clib_error_return (0, "failed: unknown input `%U'", format_unformat_error, input);
+    }
+
+  if (!provider_name)
+    return clib_error_return (0, "provider name required");
+
+  if (openssl_provider_register (provider_name) < 0)
+    return clib_error_return (0, "failed to load provider '%s'", provider_name);
+
+  vlib_cli_output (vm, "Loaded OpenSSL provider '%s'", provider_name);
+  vec_free (provider_name);
+  return 0;
+}
+
+VLIB_CLI_COMMAND (tls_openssl_load_provider, static) = {
+  .path = "tls openssl load-provider",
+  .short_help = "tls openssl load-provider <name>",
+  .function = tls_openssl_load_provider_fn,
 };
 
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */
+#endif
+
+VLIB_PLUGIN_REGISTER () = {
+  .version = VPP_BUILD_VER,
+  .description = "Transport Layer Security (TLS) Engine, OpenSSL Based",
+};

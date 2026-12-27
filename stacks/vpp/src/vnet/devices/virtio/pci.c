@@ -1,16 +1,6 @@
 /*
- * Copyright (c) 2018 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2018-2025 Cisco and/or its affiliates.
  */
 
 #include <fcntl.h>
@@ -62,14 +52,14 @@ virtio_pci_flag_change (vnet_main_t * vnm, vnet_hw_interface_t * hw,
 }
 
 static clib_error_t *
-virtio_pci_get_max_virtqueue_pairs (vlib_main_t * vm, virtio_if_t * vif)
+virtio_pci_init_max_queue_pairs (vlib_main_t *vm, virtio_if_t *vif)
 {
   clib_error_t *error = 0;
   u16 max_queue_pairs = 1;
 
   if (vif->features & VIRTIO_FEATURE (VIRTIO_NET_F_MQ))
     {
-      max_queue_pairs = vif->virtio_pci_func->get_max_queue_pairs (vm, vif);
+      max_queue_pairs = virtio_pci_get_max_virtqueue_pairs (vm, vif);
     }
 
   virtio_log_debug (vif, "max queue pair is %x", max_queue_pairs);
@@ -82,24 +72,6 @@ virtio_pci_get_max_virtqueue_pairs (vlib_main_t * vm, virtio_if_t * vif)
   return error;
 }
 
-static void
-virtio_pci_set_mac (vlib_main_t * vm, virtio_if_t * vif)
-{
-  if (vif->features & VIRTIO_FEATURE (VIRTIO_NET_F_MAC))
-    vif->virtio_pci_func->set_mac (vm, vif);
-}
-
-static u32
-virtio_pci_get_mac (vlib_main_t * vm, virtio_if_t * vif)
-{
-  if (vif->features & VIRTIO_FEATURE (VIRTIO_NET_F_MAC))
-    {
-      vif->virtio_pci_func->get_mac (vm, vif);
-      return 0;
-    }
-  return 1;
-}
-
 static u16
 virtio_pci_is_link_up (vlib_main_t * vm, virtio_if_t * vif)
 {
@@ -108,7 +80,7 @@ virtio_pci_is_link_up (vlib_main_t * vm, virtio_if_t * vif)
    */
   u16 status = 1;
   if (vif->features & VIRTIO_FEATURE (VIRTIO_NET_F_STATUS))
-    status = vif->virtio_pci_func->get_device_status (vm, vif);
+    status = virtio_pci_get_device_status (vm, vif);
   return status;
 }
 
@@ -156,7 +128,7 @@ virtio_pci_irq_handler (vlib_main_t * vm, vlib_pci_dev_handle_t h)
   u8 isr = 0;
   u16 line = 0;
 
-  isr = vif->virtio_pci_func->get_isr (vm, vif);
+  isr = virtio_pci_get_isr (vm, vif);
 
   /*
    * If the lower bit is set: look through the used rings of
@@ -437,8 +409,7 @@ virtio_pci_send_ctrl_msg_split (vlib_main_t * vm, virtio_if_t * vif,
 }
 
 static int
-virtio_pci_send_ctrl_msg (vlib_main_t * vm, virtio_if_t * vif,
-			  virtio_ctrl_msg_t * data, u32 len)
+virtio_pci_send_ctrl_msg (vlib_main_t *vm, virtio_if_t *vif, virtio_ctrl_msg_t *data, u32 len)
 {
   if (vif->is_packed)
     return virtio_pci_send_ctrl_msg_packed (vm, vif, data, len);
@@ -461,8 +432,8 @@ virtio_pci_disable_offload (vlib_main_t * vm, virtio_if_t * vif)
   status =
     virtio_pci_send_ctrl_msg (vm, vif, &offload_hdr, sizeof (offloads));
   virtio_log_debug (vif, "disable offloads");
-  vif->remote_features = vif->virtio_pci_func->get_device_features (vm, vif);
-  vif->virtio_pci_func->get_driver_features (vm, vif);
+  vif->remote_features = virtio_pci_get_device_features (vm, vif);
+  virtio_pci_get_driver_features (vm, vif);
   return status;
 }
 
@@ -482,8 +453,8 @@ virtio_pci_enable_checksum_offload (vlib_main_t * vm, virtio_if_t * vif)
   status =
     virtio_pci_send_ctrl_msg (vm, vif, &csum_offload_hdr, sizeof (offloads));
   virtio_log_debug (vif, "enable checksum offload");
-  vif->remote_features = vif->virtio_pci_func->get_device_features (vm, vif);
-  vif->features = vif->virtio_pci_func->get_driver_features (vm, vif);
+  vif->remote_features = virtio_pci_get_device_features (vm, vif);
+  vif->features = virtio_pci_get_driver_features (vm, vif);
   return status;
 }
 
@@ -503,8 +474,8 @@ virtio_pci_enable_gso (vlib_main_t * vm, virtio_if_t * vif)
 
   status = virtio_pci_send_ctrl_msg (vm, vif, &gso_hdr, sizeof (offloads));
   virtio_log_debug (vif, "enable gso");
-  vif->remote_features = vif->virtio_pci_func->get_device_features (vm, vif);
-  vif->virtio_pci_func->get_driver_features (vm, vif);
+  vif->remote_features = virtio_pci_get_device_features (vm, vif);
+  virtio_pci_get_driver_features (vm, vif);
   return status;
 }
 
@@ -530,9 +501,9 @@ virtio_pci_offloads (vlib_main_t * vm, virtio_if_t * vif, int gso_enabled,
 	    {
 	      vif->gso_enabled = 1;
 	      vif->csum_offload_enabled = 1;
-	      cc.val = cc.mask = VNET_HW_IF_CAP_TCP_GSO |
-				 VNET_HW_IF_CAP_TX_TCP_CKSUM |
-				 VNET_HW_IF_CAP_TX_UDP_CKSUM;
+	      cc.val = cc.mask =
+		VNET_HW_IF_CAP_TCP_GSO | VNET_HW_IF_CAP_TX_TCP_CKSUM |
+		VNET_HW_IF_CAP_TX_UDP_CKSUM | VNET_HW_IF_CAP_TX_FIXED_OFFSET;
 	    }
 	}
       else if (csum_offload_enabled
@@ -546,10 +517,12 @@ virtio_pci_offloads (vlib_main_t * vm, virtio_if_t * vif, int gso_enabled,
 	    {
 	      vif->csum_offload_enabled = 1;
 	      vif->gso_enabled = 0;
-	      cc.val =
-		VNET_HW_IF_CAP_TX_TCP_CKSUM | VNET_HW_IF_CAP_TX_UDP_CKSUM;
+	      cc.val = VNET_HW_IF_CAP_TX_TCP_CKSUM |
+		       VNET_HW_IF_CAP_TX_UDP_CKSUM |
+		       VNET_HW_IF_CAP_TX_FIXED_OFFSET;
 	      cc.mask = VNET_HW_IF_CAP_TCP_GSO | VNET_HW_IF_CAP_TX_TCP_CKSUM |
-			VNET_HW_IF_CAP_TX_UDP_CKSUM;
+			VNET_HW_IF_CAP_TX_UDP_CKSUM |
+			VNET_HW_IF_CAP_TX_FIXED_OFFSET;
 	    }
 	}
       else
@@ -563,7 +536,8 @@ virtio_pci_offloads (vlib_main_t * vm, virtio_if_t * vif, int gso_enabled,
 	      vif->csum_offload_enabled = 0;
 	      vif->gso_enabled = 0;
 	      cc.val = 0;
-	      cc.mask = VNET_HW_IF_CAP_L4_TX_CKSUM | VNET_HW_IF_CAP_TCP_GSO;
+	      cc.mask = VNET_HW_IF_CAP_TX_CKSUM | VNET_HW_IF_CAP_TCP_GSO |
+			VNET_HW_IF_CAP_TX_FIXED_OFFSET;
 	    }
 	}
     }
@@ -620,6 +594,223 @@ virtio_pci_enable_multiqueue_rss (vlib_main_t *vm, virtio_if_t *vif,
   return status;
 }
 
+/* MAC filter management */
+static clib_error_t *
+virtio_pci_check_mac_filter_features (virtio_if_t *vif)
+{
+  if ((vif->features & VIRTIO_FEATURE (VIRTIO_NET_F_CTRL_VQ)) == 0)
+    return clib_error_return (0, "VIRTIO_NET_F_CTRL_VQ not supported");
+
+  if ((vif->features & VIRTIO_FEATURE (VIRTIO_NET_F_CTRL_RX)) == 0)
+    return clib_error_return (0, "VIRTIO_NET_F_CTRL_RX not supported");
+
+  return 0;
+}
+
+static u32
+virtio_pci_build_mac_table_payload (virtio_if_t *vif, u8 *payload, u32 skip_index,
+				    const u8 *new_mac)
+{
+  /* Build payload as <u32 n_unicast><unicast><u32 n_multicast><multicast> */
+  u32 i, unicast_entries = 0, multicast_entries = 0;
+  u32 entries_le32;
+  u8 *data = payload;
+
+  /* Count unicast and multicast entries (excluding skip_index if set) */
+  for (i = 0; i < vif->mac_table_entries; i++)
+    {
+      if (i == skip_index)
+	continue;
+      if (ethernet_address_cast (vif->mac_filter[i]))
+	multicast_entries++;
+      else
+	unicast_entries++;
+    }
+
+  /* Include new_mac in count if provided */
+  if (new_mac)
+    {
+      if (ethernet_address_cast (new_mac))
+	multicast_entries++;
+      else
+	unicast_entries++;
+    }
+
+  /* Build unicast section: <u32 count><mac1><mac2>... */
+  entries_le32 = clib_host_to_little_u32 (unicast_entries);
+  clib_memcpy (data, &entries_le32, sizeof (entries_le32));
+  data += sizeof (entries_le32);
+
+  for (i = 0; i < vif->mac_table_entries; i++)
+    {
+      if (i != skip_index && !ethernet_address_cast (vif->mac_filter[i]))
+	{
+	  clib_memcpy (data, vif->mac_filter[i], 6);
+	  data += 6;
+	}
+    }
+
+  if (new_mac && !ethernet_address_cast (new_mac))
+    {
+      clib_memcpy (data, new_mac, 6);
+      data += 6;
+    }
+
+  /* Build multicast section: <u32 count><mac1><mac2>... */
+  entries_le32 = clib_host_to_little_u32 (multicast_entries);
+  clib_memcpy (data, &entries_le32, sizeof (entries_le32));
+  data += sizeof (entries_le32);
+
+  for (i = 0; i < vif->mac_table_entries; i++)
+    {
+      if (i != skip_index && ethernet_address_cast (vif->mac_filter[i]))
+	{
+	  clib_memcpy (data, vif->mac_filter[i], 6);
+	  data += 6;
+	}
+    }
+
+  if (new_mac && ethernet_address_cast (new_mac))
+    {
+      clib_memcpy (data, new_mac, 6);
+      data += 6;
+    }
+
+  return data - payload;
+}
+
+clib_error_t *
+virtio_pci_add_mac_filter (vlib_main_t *vm, virtio_if_t *vif, const u8 *mac)
+{
+  virtio_ctrl_msg_t msg;
+  clib_error_t *error;
+  virtio_net_ctrl_ack_t status = VIRTIO_NET_ERR;
+  u32 i, len;
+
+  STATIC_ASSERT (sizeof (virtio_net_ctrl_mac_t) <= sizeof (msg.data),
+		 "virtio_net_ctrl_mac_t size too big");
+  STATIC_ASSERT ((sizeof (virtio_net_ctrl_mac_t) + sizeof (u32)) <= sizeof (msg.data),
+		 "virtio MAC table payload size too big");
+
+  error = virtio_pci_check_mac_filter_features (vif);
+  if (error)
+    return error;
+
+  if (vif->mac_table_entries >= VIRTIO_PCI_MAC_TABLE_MAX_ENTRIES)
+    return clib_error_return (0, "MAC filter table full (%u entries)",
+			      VIRTIO_PCI_MAC_TABLE_MAX_ENTRIES);
+
+  /* Check if MAC already exists */
+  for (i = 0; i < vif->mac_table_entries; i++)
+    if (ethernet_mac_address_equal (vif->mac_filter[i], mac))
+      return clib_error_return (0, "MAC address already in filter table");
+
+  /* Build MAC table payload with new MAC included */
+  clib_memset (&msg, 0, sizeof (msg));
+  len = virtio_pci_build_mac_table_payload (vif, msg.data, ~0U, mac);
+
+  /* Send control message */
+  msg.ctrl.class = VIRTIO_NET_CTRL_MAC;
+  msg.ctrl.cmd = VIRTIO_NET_CTRL_MAC_TABLE_SET;
+  msg.status = VIRTIO_NET_ERR;
+  status = virtio_pci_send_ctrl_msg (vm, vif, &msg, len);
+
+  if (status != VIRTIO_NET_OK)
+    return clib_error_return (0, "Device rejected MAC filter update (status=%d)", status);
+
+  /* Update local filter list on success */
+  clib_memcpy_fast (vif->mac_filter[vif->mac_table_entries], mac, 6);
+  vif->mac_table_entries++;
+  return 0;
+}
+
+clib_error_t *
+virtio_pci_remove_mac_filter (vlib_main_t *vm, virtio_if_t *vif, const u8 *mac)
+{
+  virtio_ctrl_msg_t msg;
+  clib_error_t *error;
+  virtio_net_ctrl_ack_t status = VIRTIO_NET_ERR;
+  u32 i, len, remove_index = ~0U;
+
+  STATIC_ASSERT (sizeof (virtio_net_ctrl_mac_t) <= sizeof (msg.data),
+		 "virtio_net_ctrl_mac_t size too big");
+  STATIC_ASSERT ((sizeof (virtio_net_ctrl_mac_t) + sizeof (u32)) <= sizeof (msg.data),
+		 "virtio MAC table payload size too big");
+
+  error = virtio_pci_check_mac_filter_features (vif);
+  if (error)
+    return error;
+
+  /* Find MAC in filter table */
+  for (i = 0; i < vif->mac_table_entries; i++)
+    if (ethernet_mac_address_equal (vif->mac_filter[i], mac))
+      {
+	remove_index = i;
+	break;
+      }
+
+  if (remove_index == ~0U)
+    return clib_error_return (0, "MAC address not found in filter table");
+
+  /* Build MAC table payload excluding the MAC to remove */
+  clib_memset (&msg, 0, sizeof (msg));
+  len = virtio_pci_build_mac_table_payload (vif, msg.data, remove_index, NULL);
+
+  /* Send control message */
+  msg.ctrl.class = VIRTIO_NET_CTRL_MAC;
+  msg.ctrl.cmd = VIRTIO_NET_CTRL_MAC_TABLE_SET;
+  msg.status = VIRTIO_NET_ERR;
+  status = virtio_pci_send_ctrl_msg (vm, vif, &msg, len);
+
+  if (status != VIRTIO_NET_OK)
+    return clib_error_return (0, "Device rejected MAC filter update (status=%d)", status);
+
+  /* Update local filter table on success: shift remaining entries down */
+  for (i = remove_index; i + 1 < vif->mac_table_entries; i++)
+    clib_memcpy_fast (vif->mac_filter[i], vif->mac_filter[i + 1], 6);
+
+  clib_memset (vif->mac_filter[vif->mac_table_entries - 1], 0, 6);
+  vif->mac_table_entries--;
+  return 0;
+}
+
+static int
+virtio_pci_ctrl_mac_addr_set (vlib_main_t *vm, virtio_if_t *vif, const u8 *address)
+{
+  virtio_ctrl_msg_t msg;
+  virtio_net_ctrl_ack_t status = VIRTIO_NET_ERR;
+  u64 mac_ctrl_features =
+    VIRTIO_FEATURE (VIRTIO_NET_F_CTRL_RX) | VIRTIO_FEATURE (VIRTIO_NET_F_CTRL_MAC_ADDR);
+
+  /* VIRTIO_NET_CTRL_MAC class commands require both VIRTIO_NET_F_CTRL_RX and
+     VIRTIO_NET_F_CTRL_MAC_ADDR (Section 5.1.6.5.2.2 - Driver Requirements) */
+  if ((vif->features & mac_ctrl_features) == mac_ctrl_features)
+    {
+      clib_memset (&msg, 0, sizeof (msg));
+      msg.ctrl.class = VIRTIO_NET_CTRL_MAC;
+      msg.ctrl.cmd = VIRTIO_NET_CTRL_MAC_ADDR_SET;
+      msg.status = VIRTIO_NET_ERR;
+      clib_memcpy (msg.data, address, 6);
+
+      /* Send control message to change MAC via control queue */
+      status = virtio_pci_send_ctrl_msg (vm, vif, &msg, 6);
+
+      if (status == VIRTIO_NET_OK)
+	{
+	  clib_memcpy (vif->mac_addr, address, sizeof (vif->mac_addr));
+	  virtio_log_debug (vif, "set the mac address %U through control channel",
+			    format_mac_address, address);
+	}
+      else
+	{
+	  virtio_log_debug (vif, "failed to set the mac address %U through control channel",
+			    format_mac_address, address);
+	}
+    }
+
+  return status;
+}
+
 static u8
 virtio_pci_queue_size_valid (u16 qsz)
 {
@@ -628,6 +819,23 @@ virtio_pci_queue_size_valid (u16 qsz)
   if ((qsz % 64) != 0)
     return 0;
   return 1;
+}
+
+clib_error_t *
+virtio_pci_set_mac_addr (vlib_main_t *vm, virtio_if_t *vif, const u8 *address)
+{
+  if (virtio_pci_ctrl_mac_addr_set (vm, vif, address) != 0)
+    {
+      virtio_log_warning (vif, "falling back to config space to set MAC address");
+      /* Fallback: Write to device configuration space if control queue not supported */
+      /* Note: Backend must support direct config write for this to work */
+      clib_memcpy (vif->mac_addr, address, sizeof (vif->mac_addr));
+      virtio_pci_set_mac (vm, vif);
+    }
+  virtio_pci_get_mac (vm, vif);
+  if (clib_memcmp (vif->mac_addr, address, sizeof (vif->mac_addr)) != 0)
+    return clib_error_return (0, "Failed to set MAC address for virtio device");
+  return 0;
 }
 
 clib_error_t *
@@ -640,7 +848,7 @@ virtio_pci_control_vring_packed_init (vlib_main_t * vm, virtio_if_t * vif,
   u32 i = 0;
   void *ptr = NULL;
 
-  queue_size = vif->virtio_pci_func->get_queue_size (vm, vif, queue_num);
+  queue_size = virtio_pci_get_queue_size (vm, vif, queue_num);
 
   if (queue_size > 32768)
     return clib_error_return (0, "ring size must be 32768 or lower");
@@ -688,10 +896,10 @@ virtio_pci_control_vring_packed_init (vlib_main_t * vm, virtio_if_t * vif,
 
   virtio_log_debug (vif, "control-queue: number %u, size %u", queue_num,
 		    queue_size);
-  vif->virtio_pci_func->setup_queue (vm, vif, queue_num, vring);
+  virtio_pci_setup_queue (vm, vif, queue_num, vring);
   vring->queue_notify_offset =
     vif->notify_off_multiplier *
-    vif->virtio_pci_func->get_queue_notify_off (vm, vif, queue_num);
+    virtio_pci_get_queue_notify_off (vm, vif, queue_num);
   virtio_log_debug (vif, "queue-notify-offset: number %u, offset %u",
 		    queue_num, vring->queue_notify_offset);
   return error;
@@ -707,7 +915,7 @@ virtio_pci_control_vring_split_init (vlib_main_t * vm, virtio_if_t * vif,
   u32 i = 0;
   void *ptr = NULL;
 
-  queue_size = vif->virtio_pci_func->get_queue_size (vm, vif, queue_num);
+  queue_size = virtio_pci_get_queue_size (vm, vif, queue_num);
   if (!virtio_pci_queue_size_valid (queue_size))
     clib_warning ("queue size is not valid");
 
@@ -736,10 +944,10 @@ virtio_pci_control_vring_split_init (vlib_main_t * vm, virtio_if_t * vif,
   ASSERT (vring->buffers == 0);
   virtio_log_debug (vif, "control-queue: number %u, size %u", queue_num,
 		    queue_size);
-  vif->virtio_pci_func->setup_queue (vm, vif, queue_num, vring);
+  virtio_pci_setup_queue (vm, vif, queue_num, vring);
   vring->queue_notify_offset =
     vif->notify_off_multiplier *
-    vif->virtio_pci_func->get_queue_notify_off (vm, vif, queue_num);
+    virtio_pci_get_queue_notify_off (vm, vif, queue_num);
   virtio_log_debug (vif, "queue-notify-offset: number %u, offset %u",
 		    queue_num, vring->queue_notify_offset);
 
@@ -766,7 +974,7 @@ virtio_pci_vring_split_init (vlib_main_t *vm, virtio_if_t *vif, u16 queue_num,
   u32 i = 0;
   void *ptr = NULL;
 
-  queue_size = vif->virtio_pci_func->get_queue_size (vm, vif, queue_num);
+  queue_size = virtio_pci_get_queue_size (vm, vif, queue_num);
   if (!virtio_pci_queue_size_valid (queue_size))
     clib_warning ("queue size is not valid");
 
@@ -785,9 +993,8 @@ virtio_pci_vring_split_init (vlib_main_t *vm, virtio_if_t *vif, u16 queue_num,
 	{
 	  virtio_log_debug (vif, "tx-queue: number %u, default-size %u",
 			    queue_num, queue_size);
-	  vif->virtio_pci_func->set_queue_size (vm, vif, queue_num, txq_size);
-	  queue_size =
-	    vif->virtio_pci_func->get_queue_size (vm, vif, queue_num);
+	  virtio_pci_set_queue_size (vm, vif, queue_num, txq_size);
+	  queue_size = virtio_pci_get_queue_size (vm, vif, queue_num);
 	  virtio_log_debug (vif, "tx-queue: number %u, new size %u", queue_num,
 			    queue_size);
 	}
@@ -829,12 +1036,12 @@ virtio_pci_vring_split_init (vlib_main_t *vm, virtio_if_t *vif, u16 queue_num,
 			queue_size);
     }
   vring->queue_size = queue_size;
-  if (vif->virtio_pci_func->setup_queue (vm, vif, queue_num, vring))
+  if (virtio_pci_setup_queue (vm, vif, queue_num, vring))
     return clib_error_return (0, "error in queue address setup");
 
   vring->queue_notify_offset =
     vif->notify_off_multiplier *
-    vif->virtio_pci_func->get_queue_notify_off (vm, vif, queue_num);
+    virtio_pci_get_queue_notify_off (vm, vif, queue_num);
   virtio_log_debug (vif, "queue-notify-offset: number %u, offset %u",
 		    queue_num, vring->queue_notify_offset);
   return error;
@@ -850,7 +1057,7 @@ virtio_pci_vring_packed_init (vlib_main_t * vm, virtio_if_t * vif,
   u32 i = 0;
   void *ptr = NULL;
 
-  queue_size = vif->virtio_pci_func->get_queue_size (vm, vif, queue_num);
+  queue_size = virtio_pci_get_queue_size (vm, vif, queue_num);
 
   if (queue_size > 32768)
     return clib_error_return (0, "ring size must be 32768 or lower");
@@ -919,12 +1126,12 @@ virtio_pci_vring_packed_init (vlib_main_t * vm, virtio_if_t * vif,
 			queue_size);
     }
   vring->queue_size = queue_size;
-  if (vif->virtio_pci_func->setup_queue (vm, vif, queue_num, vring))
+  if (virtio_pci_setup_queue (vm, vif, queue_num, vring))
     return clib_error_return (0, "error in queue address setup");
 
   vring->queue_notify_offset =
     vif->notify_off_multiplier *
-    vif->virtio_pci_func->get_queue_notify_off (vm, vif, queue_num);
+    virtio_pci_get_queue_notify_off (vm, vif, queue_num);
   virtio_log_debug (vif, "queue-notify-offset: number %u, offset %u",
 		    queue_num, vring->queue_notify_offset);
 
@@ -949,31 +1156,21 @@ virtio_negotiate_features (vlib_main_t * vm, virtio_if_t * vif,
    * if features are not requested
    * default: all supported features
    */
-  u64 supported_features = VIRTIO_FEATURE (VIRTIO_NET_F_CSUM)
-    | VIRTIO_FEATURE (VIRTIO_NET_F_GUEST_CSUM)
-    | VIRTIO_FEATURE (VIRTIO_NET_F_CTRL_GUEST_OFFLOADS)
-    | VIRTIO_FEATURE (VIRTIO_NET_F_MTU)
-    | VIRTIO_FEATURE (VIRTIO_NET_F_MAC)
-    | VIRTIO_FEATURE (VIRTIO_NET_F_GSO)
-    | VIRTIO_FEATURE (VIRTIO_NET_F_GUEST_TSO4)
-    | VIRTIO_FEATURE (VIRTIO_NET_F_GUEST_TSO6)
-    | VIRTIO_FEATURE (VIRTIO_NET_F_GUEST_UFO)
-    | VIRTIO_FEATURE (VIRTIO_NET_F_HOST_TSO4)
-    | VIRTIO_FEATURE (VIRTIO_NET_F_HOST_TSO6)
-    | VIRTIO_FEATURE (VIRTIO_NET_F_HOST_UFO)
-    | VIRTIO_FEATURE (VIRTIO_NET_F_MRG_RXBUF)
-    | VIRTIO_FEATURE (VIRTIO_NET_F_STATUS)
-    | VIRTIO_FEATURE (VIRTIO_NET_F_CTRL_VQ)
-    | VIRTIO_FEATURE (VIRTIO_NET_F_MQ)
-    | VIRTIO_FEATURE (VIRTIO_F_NOTIFY_ON_EMPTY)
-    | VIRTIO_FEATURE (VIRTIO_F_ANY_LAYOUT)
-    | VIRTIO_FEATURE (VIRTIO_RING_F_INDIRECT_DESC);
+  u64 supported_features =
+    VIRTIO_FEATURE (VIRTIO_NET_F_CSUM) | VIRTIO_FEATURE (VIRTIO_NET_F_GUEST_CSUM) |
+    VIRTIO_FEATURE (VIRTIO_NET_F_CTRL_GUEST_OFFLOADS) | VIRTIO_FEATURE (VIRTIO_NET_F_MTU) |
+    VIRTIO_FEATURE (VIRTIO_NET_F_MAC) | VIRTIO_FEATURE (VIRTIO_NET_F_GSO) |
+    VIRTIO_FEATURE (VIRTIO_NET_F_GUEST_TSO4) | VIRTIO_FEATURE (VIRTIO_NET_F_GUEST_TSO6) |
+    VIRTIO_FEATURE (VIRTIO_NET_F_GUEST_UFO) | VIRTIO_FEATURE (VIRTIO_NET_F_HOST_TSO4) |
+    VIRTIO_FEATURE (VIRTIO_NET_F_HOST_TSO6) | VIRTIO_FEATURE (VIRTIO_NET_F_HOST_UFO) |
+    VIRTIO_FEATURE (VIRTIO_NET_F_MRG_RXBUF) | VIRTIO_FEATURE (VIRTIO_NET_F_STATUS) |
+    VIRTIO_FEATURE (VIRTIO_NET_F_CTRL_VQ) | VIRTIO_FEATURE (VIRTIO_NET_F_CTRL_RX) |
+    VIRTIO_FEATURE (VIRTIO_NET_F_MQ) | VIRTIO_FEATURE (VIRTIO_NET_F_CTRL_MAC_ADDR) |
+    VIRTIO_FEATURE (VIRTIO_F_NOTIFY_ON_EMPTY) | VIRTIO_FEATURE (VIRTIO_F_ANY_LAYOUT) |
+    VIRTIO_FEATURE (VIRTIO_RING_F_INDIRECT_DESC) | VIRTIO_FEATURE (VIRTIO_F_VERSION_1);
 
   if (vif->rss_enabled)
     supported_features |= VIRTIO_FEATURE (VIRTIO_NET_F_RSS);
-
-  if (vif->is_modern)
-    supported_features |= VIRTIO_FEATURE (VIRTIO_F_VERSION_1);
 
   if (vif->is_packed)
     {
@@ -992,7 +1189,7 @@ virtio_negotiate_features (vlib_main_t * vm, virtio_if_t * vif,
   if (vif->features & VIRTIO_FEATURE (VIRTIO_NET_F_MTU))
     {
       u16 mtu = 0;
-      mtu = vif->virtio_pci_func->get_mtu (vm, vif);
+      mtu = virtio_pci_get_mtu (vm, vif);
 
       if (mtu < 64)
 	vif->features &= ~VIRTIO_FEATURE (VIRTIO_NET_F_MTU);
@@ -1001,14 +1198,14 @@ virtio_negotiate_features (vlib_main_t * vm, virtio_if_t * vif,
   if ((vif->features & (VIRTIO_FEATURE (VIRTIO_F_RING_PACKED))) == 0)
     vif->is_packed = 0;
 
-  vif->virtio_pci_func->set_driver_features (vm, vif, vif->features);
-  vif->features = vif->virtio_pci_func->get_driver_features (vm, vif);
+  virtio_pci_set_driver_features (vm, vif, vif->features);
+  vif->features = virtio_pci_get_driver_features (vm, vif);
 }
 
 void
 virtio_pci_read_device_feature (vlib_main_t * vm, virtio_if_t * vif)
 {
-  vif->remote_features = vif->virtio_pci_func->get_device_features (vm, vif);
+  vif->remote_features = virtio_pci_get_device_features (vm, vif);
 }
 
 int
@@ -1019,22 +1216,22 @@ virtio_pci_reset_device (vlib_main_t * vm, virtio_if_t * vif)
   /*
    * Reset the device
    */
-  status = vif->virtio_pci_func->device_reset (vm, vif);
+  status = virtio_pci_device_reset (vm, vif);
 
   /*
    * Set the Acknowledge status bit
    */
-  vif->virtio_pci_func->set_status (vm, vif, VIRTIO_CONFIG_STATUS_ACK);
+  virtio_pci_set_status (vm, vif, VIRTIO_CONFIG_STATUS_ACK);
 
   /*
    * Set the Driver status bit
    */
-  vif->virtio_pci_func->set_status (vm, vif, VIRTIO_CONFIG_STATUS_DRIVER);
+  virtio_pci_set_status (vm, vif, VIRTIO_CONFIG_STATUS_DRIVER);
 
   /*
    * Read the status and verify it
    */
-  status = vif->virtio_pci_func->get_status (vm, vif);
+  status = virtio_pci_get_status (vm, vif);
   if ((status & VIRTIO_CONFIG_STATUS_ACK)
       && (status & VIRTIO_CONFIG_STATUS_DRIVER))
     vif->status = status;
@@ -1162,14 +1359,8 @@ virtio_pci_read_caps (vlib_main_t * vm, virtio_if_t * vif, void **bar)
 
   if (common_cfg == 0 || notify == 0 || dev_cfg == 0 || isr == 0)
     {
-      vif->virtio_pci_func = &virtio_pci_legacy_func;
-      vif->notify_off_multiplier = 0;
-      virtio_log_debug (vif, "legacy virtio pci device found");
-      return error;
+      return clib_error_return (0, "modern virtio pci capabilities missing");
     }
-
-  vif->is_modern = 1;
-  vif->virtio_pci_func = &virtio_pci_modern_func;
 
   if (!pci_cfg)
     {
@@ -1223,9 +1414,8 @@ virtio_pci_device_init (vlib_main_t * vm, virtio_if_t * vif,
   /*
    * After FEATURE_OK, driver should not accept new feature bits
    */
-  vif->virtio_pci_func->set_status (vm, vif,
-				    VIRTIO_CONFIG_STATUS_FEATURES_OK);
-  status = vif->virtio_pci_func->get_status (vm, vif);
+  virtio_pci_set_status (vm, vif, VIRTIO_CONFIG_STATUS_FEATURES_OK);
+  status = virtio_pci_get_status (vm, vif);
   if (!(status & VIRTIO_CONFIG_STATUS_FEATURES_OK))
     {
       args->rv = VNET_API_ERROR_UNSUPPORTED;
@@ -1236,28 +1426,12 @@ virtio_pci_device_init (vlib_main_t * vm, virtio_if_t * vif,
     }
   vif->status = status;
 
-  /*
-   * get or set the mac address
-   */
-  if (virtio_pci_get_mac (vm, vif))
-    {
-      f64 now = vlib_time_now (vm);
-      u32 rnd;
-      rnd = (u32) (now * 1e6);
-      rnd = random_u32 (&rnd);
-
-      memcpy (vif->mac_addr + 2, &rnd, sizeof (rnd));
-      vif->mac_addr[0] = 2;
-      vif->mac_addr[1] = 0xfe;
-      virtio_pci_set_mac (vm, vif);
-    }
-
   virtio_set_net_hdr_size (vif);
 
   /*
    * Initialize the virtqueues
    */
-  if ((error = virtio_pci_get_max_virtqueue_pairs (vm, vif)))
+  if ((error = virtio_pci_init_max_queue_pairs (vm, vif)))
     {
       args->rv = VNET_API_ERROR_EXCEEDED_NUMBER_OF_RANGES_CAPACITY;
       goto err;
@@ -1334,8 +1508,7 @@ virtio_pci_device_init (vlib_main_t * vm, virtio_if_t * vif,
   if (vif->msix_enabled == VIRTIO_MSIX_ENABLED)
     {
       int i, j;
-      if (vif->virtio_pci_func->set_config_irq (vm, vif, 0) ==
-	  VIRTIO_MSI_NO_VECTOR)
+      if (virtio_pci_set_config_irq (vm, vif, 0) == VIRTIO_MSI_NO_VECTOR)
 	{
 	  virtio_log_warning (vif, "config vector 0 is not set");
 	}
@@ -1345,8 +1518,7 @@ virtio_pci_device_init (vlib_main_t * vm, virtio_if_t * vif,
 	}
       for (i = 0, j = 1; i < vif->max_queue_pairs; i++, j++)
 	{
-	  if (vif->virtio_pci_func->set_queue_irq (vm, vif, j,
-						   RX_QUEUE (i)) ==
+	  if (virtio_pci_set_queue_irq (vm, vif, j, RX_QUEUE (i)) ==
 	      VIRTIO_MSI_NO_VECTOR)
 	    {
 	      virtio_log_warning (vif, "queue (%u) vector is not set at %u",
@@ -1363,8 +1535,8 @@ virtio_pci_device_init (vlib_main_t * vm, virtio_if_t * vif,
   /*
    * set the driver status OK
    */
-  vif->virtio_pci_func->set_status (vm, vif, VIRTIO_CONFIG_STATUS_DRIVER_OK);
-  vif->status = vif->virtio_pci_func->get_status (vm, vif);
+  virtio_pci_set_status (vm, vif, VIRTIO_CONFIG_STATUS_DRIVER_OK);
+  vif->status = virtio_pci_get_status (vm, vif);
 err:
   return error;
 }
@@ -1410,11 +1582,14 @@ virtio_pci_create_if (vlib_main_t * vm, virtio_pci_create_if_args_t * args)
 	}
     }
 
-  pool_get (vim->interfaces, vif);
+  pool_get_zero (vim->interfaces, vif);
   vif->dev_instance = vif - vim->interfaces;
   vif->per_interface_next_index = ~0;
   vif->pci_addr.as_u32 = args->addr;
   vif->rss_enabled = args->rss_enabled;
+  vif->mac_filter_enabled = args->mac_filter_enabled;
+  vif->mac_table_entries = 0;
+
   if (args->virtio_flags & VIRTIO_FLAG_PACKED)
     vif->is_packed = 1;
 
@@ -1436,7 +1611,9 @@ virtio_pci_create_if (vlib_main_t * vm, virtio_pci_create_if_args_t * args)
   vif->pci_dev_handle = h;
   vlib_pci_set_private_data (vm, h, vif->dev_instance);
   vif->numa_node = vlib_pci_get_numa_node (vm, h);
-  vif->type = VIRTIO_IF_TYPE_PCI;
+
+  if (args->if_name)
+    CLIB_SWAP (args->if_name, vif->initial_if_name);
 
   if ((error = vlib_pci_bus_master_enable (vm, h)))
     {
@@ -1525,6 +1702,24 @@ virtio_pci_create_if (vlib_main_t * vm, virtio_pci_create_if_args_t * args)
       goto error;
     }
 
+  if (virtio_pci_get_mac (vm, vif))
+    {
+      f64 now = vlib_time_now (vm);
+      u32 rnd;
+      u8 mac_addr[6];
+      rnd = (u32) (now * 1e6);
+      rnd = random_u32 (&rnd);
+
+      memcpy (mac_addr + 2, &rnd, sizeof (rnd));
+      mac_addr[0] = 2;
+      mac_addr[1] = 0xfe;
+      if ((error = virtio_pci_set_mac_addr (vm, vif, mac_addr)))
+	{
+	  virtio_log_error (vif, "error encountered while setting the mac address");
+	  goto error;
+	}
+    }
+
   /* create interface */
   vnet_eth_interface_registration_t eir = {};
   eir.dev_class_index = virtio_device_class.index;
@@ -1604,24 +1799,18 @@ virtio_pci_delete_if (vlib_main_t * vm, virtio_if_t * vif)
   virtio_main_t *vim = &virtio_main;
   u32 i = 0;
 
-  if (vif->type != VIRTIO_IF_TYPE_PCI)
-    return VNET_API_ERROR_INVALID_INTERFACE;
-
   vlib_pci_intr_disable (vm, vif->pci_dev_handle);
 
-  if (vif->virtio_pci_func)
+  for (i = 0; i < vif->max_queue_pairs; i++)
     {
-      for (i = 0; i < vif->max_queue_pairs; i++)
-	{
-	  vif->virtio_pci_func->del_queue (vm, vif, RX_QUEUE (i));
-	  vif->virtio_pci_func->del_queue (vm, vif, TX_QUEUE (i));
-	}
-
-      if (vif->features & VIRTIO_FEATURE (VIRTIO_NET_F_CTRL_VQ))
-	vif->virtio_pci_func->del_queue (vm, vif, vif->max_queue_pairs * 2);
-
-      vif->virtio_pci_func->device_reset (vm, vif);
+      virtio_pci_del_queue (vm, vif, RX_QUEUE (i));
+      virtio_pci_del_queue (vm, vif, TX_QUEUE (i));
     }
+
+  if (vif->features & VIRTIO_FEATURE (VIRTIO_NET_F_CTRL_VQ))
+    virtio_pci_del_queue (vm, vif, vif->max_queue_pairs * 2);
+
+  virtio_pci_device_reset (vm, vif);
 
   if (vif->hw_if_index)
     {
@@ -1678,7 +1867,7 @@ virtio_pci_delete_if (vlib_main_t * vm, virtio_if_t * vif)
   vec_free (vif->cxq_vring);
 
   clib_error_free (vif->error);
-  memset (vif, 0, sizeof (*vif));
+  vec_free (vif->initial_if_name);
   pool_put (vim->interfaces, vif);
 
   return 0;
@@ -1690,9 +1879,6 @@ virtio_pci_enable_disable_offloads (vlib_main_t * vm, virtio_if_t * vif,
 				    int checksum_offload_enabled,
 				    int offloads_disabled)
 {
-  if (vif->type != VIRTIO_IF_TYPE_PCI)
-    return VNET_API_ERROR_INVALID_INTERFACE;
-
   if (gso_enabled)
     virtio_pci_offloads (vm, vif, 1, 0);
   else if (checksum_offload_enabled)
@@ -1702,11 +1888,3 @@ virtio_pci_enable_disable_offloads (vlib_main_t * vm, virtio_if_t * vif,
 
   return 0;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

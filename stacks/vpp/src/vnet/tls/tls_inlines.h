@@ -15,6 +15,12 @@ tls_ctx_parse_handle (u32 ctx_handle, u32 *ctx_index, u32 *engine_type)
 }
 
 static inline u32
+tls_ctx_engine_from_handle (u32 ctx_handle)
+{
+  return ctx_handle >> TLS_ENGINE_TYPE_SHIFT;
+}
+
+static inline u32
 tls_ctx_alloc (crypto_engine_type_t engine_type)
 {
   u32 ctx_index;
@@ -114,6 +120,14 @@ static inline int
 tls_ctx_app_close (tls_ctx_t *ctx)
 {
   return tls_vfts[ctx->tls_ctx_engine].ctx_app_close (ctx);
+}
+
+static inline int
+tls_ctx_attribute (tls_ctx_t *ctx, u8 is_get, transport_endpt_attr_t *attr)
+{
+  if (!tls_vfts[ctx->tls_ctx_engine].ctx_attribute)
+    return -1;
+  return tls_vfts[ctx->tls_ctx_engine].ctx_attribute (ctx, is_get, attr);
 }
 
 static inline int

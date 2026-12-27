@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2018 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vlib/vlib.h>
@@ -28,8 +18,10 @@
 dhcp6_pd_client_main_t dhcp6_pd_client_main;
 dhcp6_pd_client_public_main_t dhcp6_pd_client_public_main;
 
+#define DHCP6_PD_INITIAL_BUFFER_RETRY_DELAY 1.0
+
 static void
-signal_report (prefix_report_t * r)
+signal_report (prefix_report_t *r)
 {
   vlib_main_t *vm = vlib_get_main ();
   dhcp6_pd_client_main_t *cm = &dhcp6_pd_client_main;
@@ -47,8 +39,7 @@ signal_report (prefix_report_t * r)
 int
 dhcp6_pd_publish_report (prefix_report_t * r)
 {
-  void vl_api_rpc_call_main_thread (void *fp, u8 * data, u32 data_length);
-  vl_api_rpc_call_main_thread (signal_report, (u8 *) r, sizeof *r);
+  vlib_rpc_call_main_thread (signal_report, (u8 *) r, sizeof *r);
   return 0;
 }
 
@@ -67,6 +58,7 @@ stop_sending_client_message (vlib_main_t * vm,
   u32 bi0;
 
   client_state->keep_sending_client_message = 0;
+  client_state->missing_lladdr_warned = 0;
   vec_free (client_state->params.prefixes);
   if (client_state->buffer)
     {
@@ -106,9 +98,15 @@ create_buffer_for_client_message (vlib_main_t * vm,
 
   if (src_addr->as_u8[0] != 0xfe)
     {
-      clib_warning ("Could not find source address to send DHCPv6 packet");
+      if (!client_state->missing_lladdr_warned)
+	{
+	  clib_warning ("Could not find source address to send DHCPv6 packet");
+	  client_state->missing_lladdr_warned = 1;
+	}
       return NULL;
     }
+
+  client_state->missing_lladdr_warned = 0;
 
   if (vlib_buffer_alloc (vm, &bi, 1) != 1)
     {
@@ -259,6 +257,25 @@ check_pd_send_client_message (vlib_main_t * vm,
       return true;
     }
 
+  if (client_state->buffer == NULL)
+    {
+      client_state->buffer =
+	create_buffer_for_client_message (vm, params->sw_if_index, client_state, params->msg_type);
+      if (client_state->buffer == NULL)
+	{
+	  /* See the IA_NA equivalent: honour mrd so PD retries also stop
+	   * when the interface never gets a link-local. */
+	  if (params->mrd != 0 && current_time > client_state->start_time + params->mrd)
+	    {
+	      stop_sending_client_message (vm, client_state);
+	      return client_state->keep_sending_client_message;
+	    }
+	  client_state->due_time = current_time + DHCP6_PD_INITIAL_BUFFER_RETRY_DELAY;
+	  *due_time = client_state->due_time;
+	  return true;
+	}
+    }
+
   p0 = client_state->buffer;
 
   next_index = ip6_rewrite_mcast_node.index;
@@ -389,16 +406,14 @@ dhcp6_pd_send_client_message (vlib_main_t * vm, u32 sw_if_index, u8 stop,
       client_state->params.prefixes = vec_dup (params->prefixes);
       client_state->n_left = params->mrc;
       client_state->start_time = vlib_time_now (vm);
-      client_state->sleep_interval =
-	(1 + random_f64_from_to (-0.1, 0.1)) * params->irt;
-      client_state->due_time = 0;	/* send first packet ASAP */
+      client_state->sleep_interval = (1 + random_f64_from_to (-0.1, 0.1)) * params->irt;
+      client_state->due_time = 0; /* send first packet ASAP */
       client_state->transaction_id = random_u32 (&cm->seed) & 0x00ffffff;
       client_state->buffer =
-	create_buffer_for_client_message (vm, sw_if_index, client_state,
-					  params->msg_type);
-      if (client_state->buffer)
-	vlib_process_signal_event
-	  (vm, send_dhcp6_pd_client_message_process_node.index, 1, 0);
+	create_buffer_for_client_message (vm, sw_if_index, client_state, params->msg_type);
+      if (!client_state->buffer)
+	client_state->due_time = vlib_time_now (vm) + DHCP6_PD_INITIAL_BUFFER_RETRY_DELAY;
+      vlib_process_signal_event (vm, send_dhcp6_pd_client_message_process_node.index, 1, 0);
     }
 }
 
@@ -416,11 +431,3 @@ dhcp6_pd_client_init (vlib_main_t * vm)
 }
 
 VLIB_INIT_FUNCTION (dhcp6_pd_client_init);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

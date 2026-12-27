@@ -1,17 +1,8 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2011-2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 /**
  * @file
  * @brief BFD UDP transport layer implementation
@@ -268,8 +259,12 @@ bfd_add_udp4_transport (vlib_main_t * vm, u32 bi, const bfd_session_t * bs,
     {
       vnet_buffer (b)->ip.adj_index[VLIB_RX] = bus->adj_index;
       vnet_buffer (b)->ip.adj_index[VLIB_TX] = bus->adj_index;
+      vnet_buffer (b)->sw_if_index[VLIB_RX] = key->sw_if_index;
     }
-  vnet_buffer (b)->sw_if_index[VLIB_RX] = 0;
+  else
+    {
+      vnet_buffer (b)->sw_if_index[VLIB_RX] = 0;
+    }
   vnet_buffer (b)->sw_if_index[VLIB_TX] = ~0;
   typedef struct
   {
@@ -283,6 +278,7 @@ bfd_add_udp4_transport (vlib_main_t * vm, u32 bi, const bfd_session_t * bs,
   headers->ip4.ip_version_and_header_length = 0x45;
   headers->ip4.ttl = 255;
   headers->ip4.protocol = IP_PROTOCOL_UDP;
+  headers->ip4.tos = bfd_main.tos;
   headers->udp.src_port =
     clib_host_to_net_u16 (bfd_udp_bs_idx_to_sport (bs->bs_idx));
   if (is_echo)
@@ -333,9 +329,13 @@ bfd_add_udp6_transport (vlib_main_t * vm, u32 bi, const bfd_session_t * bs,
     {
       vnet_buffer (b)->ip.adj_index[VLIB_RX] = bus->adj_index;
       vnet_buffer (b)->ip.adj_index[VLIB_TX] = bus->adj_index;
+      vnet_buffer (b)->sw_if_index[VLIB_RX] = key->sw_if_index;
     }
-  vnet_buffer (b)->sw_if_index[VLIB_RX] = 0;
-  vnet_buffer (b)->sw_if_index[VLIB_TX] = 0;
+  else
+    {
+      vnet_buffer (b)->sw_if_index[VLIB_RX] = 0;
+    }
+  vnet_buffer (b)->sw_if_index[VLIB_TX] = ~0;
   typedef struct
   {
     ip6_header_t ip6;
@@ -346,7 +346,8 @@ bfd_add_udp6_transport (vlib_main_t * vm, u32 bi, const bfd_session_t * bs,
   headers = vlib_buffer_get_current (b);
   clib_memset (headers, 0, sizeof (*headers));
   headers->ip6.ip_version_traffic_class_and_flow_label =
-    clib_host_to_net_u32 (0x6 << 28);
+    clib_host_to_net_u32 ((0x6 << 28) + (bfd_main.tos << 20));
+
   headers->ip6.hop_limit = 255;
   headers->ip6.protocol = IP_PROTOCOL_UDP;
   headers->udp.src_port =
@@ -1820,11 +1821,3 @@ bfd_udp_init (vlib_main_t * vm)
 }
 
 VLIB_INIT_FUNCTION (bfd_udp_init);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,18 +1,5 @@
-/*
- *------------------------------------------------------------------
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
  */
 
 #define _GNU_SOURCE
@@ -209,7 +196,7 @@ memif_validate_desc_data (memif_per_thread_data_t *ptd, memif_if_t *mif,
       if (region >= n_regions)
 	memif_desc_status_set_err (desc_status + i,
 				   MEMIF_DESC_STATUS_ERR_BAD_REGION);
-      else if (offset + len > r->region_size)
+      else if ((u64) offset + len > r->region_size)
 	memif_desc_status_set_err (desc_status + i,
 				   MEMIF_DESC_STATUS_ERR_REGION_OVERRUN);
       else if (is_ethernet && len > ETHERNET_MAX_PACKET_BYTES)
@@ -326,7 +313,7 @@ memif_fill_buffer_mdata_simple (vlib_node_runtime_t *node,
   u32 n_left = ptd->n_packets;
 
   /* copy template into local variable - will save per packet load */
-  vlib_buffer_copy_template (&bt, &ptd->buffer_template);
+  vlib_buffer_copy_template (&bt, &ptd->buffer_template.template);
 
   while (n_left >= 8)
     {
@@ -335,10 +322,10 @@ memif_fill_buffer_mdata_simple (vlib_node_runtime_t *node,
       vlib_prefetch_buffer_header (b[6], STORE);
       vlib_prefetch_buffer_header (b[7], STORE);
 
-      vlib_buffer_copy_template (b[0], &bt);
-      vlib_buffer_copy_template (b[1], &bt);
-      vlib_buffer_copy_template (b[2], &bt);
-      vlib_buffer_copy_template (b[3], &bt);
+      vlib_buffer_copy_template (b[0], &bt.template);
+      vlib_buffer_copy_template (b[1], &bt.template);
+      vlib_buffer_copy_template (b[2], &bt.template);
+      vlib_buffer_copy_template (b[3], &bt.template);
 
       b[0]->current_length = dl[0];
       b[1]->current_length = dl[1];
@@ -363,7 +350,7 @@ memif_fill_buffer_mdata_simple (vlib_node_runtime_t *node,
   while (n_left)
     {
       /* enqueue buffer */
-      vlib_buffer_copy_template (b[0], &bt);
+      vlib_buffer_copy_template (b[0], &bt.template);
       b[0]->current_length = dl[0];
       if (is_ip)
 	next[0] = memif_next_from_ip_hdr (node, b[0]);
@@ -390,7 +377,7 @@ memif_fill_buffer_mdata (vlib_main_t *vm, vlib_node_runtime_t *node,
   po = ptd->packet_ops;
 
   /* copy template into local variable - will save per packet load */
-  vlib_buffer_copy_template (&bt, &ptd->buffer_template);
+  vlib_buffer_copy_template (&bt, &ptd->buffer_template.template);
 
   while (n_from >= 8)
     {
@@ -421,10 +408,10 @@ memif_fill_buffer_mdata (vlib_main_t *vm, vlib_node_runtime_t *node,
       b2 = vlib_get_buffer (vm, bi[2]);
       b3 = vlib_get_buffer (vm, bi[3]);
 
-      vlib_buffer_copy_template (b0, &bt);
-      vlib_buffer_copy_template (b1, &bt);
-      vlib_buffer_copy_template (b2, &bt);
-      vlib_buffer_copy_template (b3, &bt);
+      vlib_buffer_copy_template (b0, &bt.template);
+      vlib_buffer_copy_template (b1, &bt.template);
+      vlib_buffer_copy_template (b2, &bt.template);
+      vlib_buffer_copy_template (b3, &bt.template);
 
       b0->current_length = po[0].packet_len;
       b1->current_length = po[1].packet_len;
@@ -457,7 +444,7 @@ memif_fill_buffer_mdata (vlib_main_t *vm, vlib_node_runtime_t *node,
       fbvi[0] = po[0].first_buffer_vec_index;
       bi[0] = ptd->buffers[fbvi[0]];
       b0 = vlib_get_buffer (vm, bi[0]);
-      vlib_buffer_copy_template (b0, &bt);
+      vlib_buffer_copy_template (b0, &bt.template);
       b0->current_length = po->packet_len;
 
       memif_add_to_chain (vm, b0, ptd->buffers + fbvi[0] + 1, buffer_size);
@@ -538,6 +525,13 @@ memif_device_input_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
       ptd->n_packets = 0;
       goto refill;
     }
+
+  /* Defend against a misbehaving peer advertising more produced
+     descriptors than the ring can hold. Without this clamp, parse_desc
+     would index past the ptd->desc_{data,len,status} scratch vectors
+     (which are sized to ring_size) and corrupt heap memory. */
+  if (PREDICT_FALSE (n_slots > ring_size))
+    n_slots = ring_size;
 
   n_desc = memif_parse_desc (ptd, mif, mq, cur_slot, n_slots);
 
@@ -628,7 +622,6 @@ memif_device_input_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 
   /* prepare buffer template and next indices */
   vnet_buffer (&ptd->buffer_template)->sw_if_index[VLIB_RX] = mif->sw_if_index;
-  vnet_buffer (&ptd->buffer_template)->feature_arc_index = 0;
   ptd->buffer_template.current_data = start_offset;
   ptd->buffer_template.current_config_index = 0;
   ptd->buffer_template.buffer_pool_index = mq->buffer_pool_index;
@@ -1081,7 +1074,6 @@ CLIB_MARCH_FN (memif_dma_completion_cb, void, vlib_main_t *vm,
   i16 start_offset =
     (dma_info->mode == MEMIF_INTERFACE_MODE_IP) ? MEMIF_IP_OFFSET : 0;
   vnet_buffer (&ptd->buffer_template)->sw_if_index[VLIB_RX] = mif->sw_if_index;
-  vnet_buffer (&ptd->buffer_template)->feature_arc_index = 0;
   ptd->buffer_template.current_data = start_offset;
   ptd->buffer_template.current_config_index = 0;
   ptd->buffer_template.buffer_pool_index = mq->buffer_pool_index;
@@ -1198,6 +1190,7 @@ memif_device_input_inline_dma (vlib_main_t *vm, vlib_node_runtime_t *node,
   u16 n_buffers, n_alloc, n_desc;
   memif_copy_op_t *co;
   memif_dma_info_t *dma_info;
+  u16 ring_size;
 
   u16 mif_id = mif - mm->interfaces;
   u32 i;
@@ -1220,6 +1213,11 @@ memif_device_input_inline_dma (vlib_main_t *vm, vlib_node_runtime_t *node,
   db = vlib_dma_batch_new (vm, mif->dma_input_config);
   if (!db)
     return 0;
+
+  /* clamp to ring_size: see memif_device_input_inline */
+  ring_size = 1 << mq->log2_ring_size;
+  if (PREDICT_FALSE (n_slots > ring_size))
+    n_slots = ring_size;
 
   dma_info = mq->dma_info + mq->dma_info_tail;
   dma_info->node = node;
@@ -1372,13 +1370,3 @@ VLIB_REGISTER_NODE (memif_input_node) = {
   .n_errors = MEMIF_INPUT_N_ERROR,
   .error_counters = memif_input_error_counters,
 };
-
-
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

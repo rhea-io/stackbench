@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <unistd.h>
@@ -30,6 +20,8 @@
 #include <vnet/mpls/packet.h>
 
 #include <dpdk/device/dpdk_priv.h>
+#include <rte_trace.h>
+#include <rte_malloc.h>
 
 /**
  * @file
@@ -316,7 +308,14 @@ set_dpdk_if_desc (vlib_main_t * vm, unformat_input_t * input,
   if (nb_tx_desc != (u32) ~ 0)
     xd->conf.n_tx_desc = nb_tx_desc;
 
+  /* Save promiscuous mode flag before reconfiguration */
+  u32 saved_promisc_flag = xd->flags & DPDK_DEVICE_FLAG_PROMISC;
+
   dpdk_device_setup (xd);
+
+  /* Restore promiscuous mode using ethernet_set_flags */
+  if (saved_promisc_flag)
+    ethernet_set_flags (vnm, xd->hw_if_index, ETHERNET_INTERFACE_FLAG_ACCEPT_ALL);
 
   if (vec_len (xd->errors))
     return clib_error_return (0, "%U", format_dpdk_device_errors, xd);
@@ -373,6 +372,27 @@ VLIB_CLI_COMMAND (show_vpe_version_command, static) = {
   .function = show_dpdk_version_command_fn,
 };
 
+static clib_error_t *
+dpdk_trace_save_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+#ifdef RTE_ENABLE_TRACE_FP
+  int rv = rte_trace_save ();
+  if (rv)
+    return clib_error_return (0, "rte_trace_save failed: %d", rv);
+  vlib_cli_output (vm, "DPDK trace saved.");
+#else
+  vlib_cli_output (vm, "DPDK trace support not compiled in "
+		       "(rebuild with DPDK_ENABLE_TRACE_FP=y).");
+#endif
+  return 0;
+}
+
+VLIB_CLI_COMMAND (dpdk_trace_save_command, static) = {
+  .path = "dpdk trace save",
+  .short_help = "dpdk trace save",
+  .function = dpdk_trace_save_command_fn,
+};
+
 /* Dummy function to get us linked in. */
 void
 dpdk_cli_reference (void)
@@ -386,11 +406,3 @@ dpdk_cli_init (vlib_main_t * vm)
 }
 
 VLIB_INIT_FUNCTION (dpdk_cli_init);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/session/application.h>
@@ -154,13 +144,17 @@ app_worker_get_app (u32 wrk_index)
 }
 
 static segment_manager_t *
-app_worker_alloc_segment_manager (app_worker_t * app_wrk)
+app_worker_alloc_listener_segment_manager (app_worker_t *app_wrk)
 {
   segment_manager_t *sm;
 
   sm = segment_manager_alloc ();
   sm->app_wrk_index = app_wrk->wrk_index;
   segment_manager_init (sm);
+
+  /* Once the first segment is mapped, don't remove it until unlisten */
+  sm->first_is_protected = 1;
+  sm->flags |= SEG_MANAGER_F_LISTENER;
   return sm;
 }
 
@@ -174,10 +168,7 @@ app_worker_alloc_session_fifos (segment_manager_t * sm, session_t * s)
 						 &rx_fifo, &tx_fifo)))
     return rv;
 
-  rx_fifo->shr->master_session_index = s->session_index;
   rx_fifo->vpp_sh = s->handle;
-
-  tx_fifo->shr->master_session_index = s->session_index;
   tx_fifo->vpp_sh = s->handle;
 
   s->rx_fifo = rx_fifo;
@@ -200,7 +191,7 @@ app_worker_alloc_wrk_cl_session (app_worker_t *app_wrk, session_t *ls)
 
   s = session_alloc (0 /* listener on main worker */);
   session_set_state (s, SESSION_STATE_LISTENING);
-  s->flags |= SESSION_F_IS_CLESS;
+  s->flags |= SESSION_F_IS_CLESS | SESSION_F_RX_READY;
   s->app_wrk_index = app_wrk->wrk_index;
   ls = session_get_from_handle (lsh);
   s->session_type = ls->session_type;
@@ -209,10 +200,7 @@ app_worker_alloc_wrk_cl_session (app_worker_t *app_wrk, session_t *ls)
   segment_manager_alloc_session_fifos (sm, s->thread_index, &rx_fifo,
 				       &tx_fifo);
 
-  rx_fifo->shr->master_session_index = s->session_index;
   rx_fifo->vpp_sh = s->handle;
-
-  tx_fifo->shr->master_session_index = s->session_index;
   tx_fifo->vpp_sh = s->handle;
 
   s->rx_fifo = rx_fifo;
@@ -239,21 +227,104 @@ app_worker_free_wrk_cl_session (app_worker_t *app_wrk, session_t *ls)
   al->cl_listeners[app_wrk->wrk_map_index] = SESSION_INVALID_INDEX;
 }
 
-int
-app_worker_init_listener (app_worker_t * app_wrk, session_t * ls)
+static session_error_t
+app_worker_listen_sep (app_listener_t **app_listener, session_endpoint_cfg_t *sep)
 {
-  segment_manager_t *sm;
+  app_listener_t *al = *app_listener;
+  application_t *app = application_get (al->app_index);
+  transport_connection_t *tc;
+  u32 al_index, table_index;
+  session_handle_t lh;
+  session_type_t st;
+  session_t *ls = 0;
+  int rv;
 
-  /* Allocate segment manager. All sessions derived out of a listen session
-   * have fifos allocated by the same segment manager.
-   * TODO(fcoras): limit memory consumption by cless listeners */
-  if (!(sm = app_worker_alloc_segment_manager (app_wrk)))
+  al_index = al->al_index;
+  st = session_type_from_proto_and_ip (sep->transport_proto, sep->is_ip4);
+
+  /*
+   * Add session endpoint to local session table. Only binds to "inaddr_any"
+   * (i.e., zero address) are added to local scope table.
+   */
+  if (application_has_local_scope (app) && session_endpoint_is_local ((session_endpoint_t *) sep))
+    {
+      session_type_t local_st;
+
+      local_st = session_type_from_proto_and_ip (TRANSPORT_PROTO_CT, sep->is_ip4);
+      ls = listen_session_alloc (0, local_st);
+      ls->app_wrk_index = sep->app_wrk_index;
+      lh = session_handle (ls);
+
+      if ((rv = session_listen (ls, sep)))
+	{
+	  ls = session_get_from_handle (lh);
+	  session_free (ls);
+	  return rv;
+	}
+
+      ls = session_get_from_handle (lh);
+      *app_listener = al = app_listener_get (al_index);
+      al->local_index = ls->session_index;
+      al->ls_handle = lh;
+      ls->al_index = al_index;
+
+      table_index = application_local_session_table (app);
+      session_lookup_add_session_endpoint (table_index, (session_endpoint_t *) sep, lh);
+    }
+
+  if (application_has_global_scope (app))
+    {
+      /*
+       * Start listening on local endpoint for requested transport and scope.
+       * Creates a stream session with state LISTENING to be used in session
+       * lookups, prior to establishing connection. Requests transport to
+       * build it's own specific listening connection.
+       */
+      ls = listen_session_alloc (0, st);
+      ls->app_wrk_index = sep->app_wrk_index;
+
+      /* Listen pool can be reallocated if the transport is
+       * recursive (tls) */
+      lh = listen_session_get_handle (ls);
+
+      if ((rv = session_listen (ls, sep)))
+	{
+	  ls = listen_session_get_from_handle (lh);
+	  *app_listener = app_listener_get (al_index);
+	  session_free (ls);
+	  return rv;
+	}
+      ls = listen_session_get_from_handle (lh);
+      *app_listener = al = app_listener_get (al_index);
+      al->session_index = ls->session_index;
+      al->ls_handle = lh;
+      ls->al_index = al_index;
+
+      /* Add to the global lookup table after transport was initialized.
+       * Lookup table needs to be populated only now because sessions
+       * with cut-through transport are are added to app local tables that
+       * are not related to network fibs, i.e., cannot be added as
+       * connections */
+      tc = session_get_transport (ls);
+      if (!(tc->flags & TRANSPORT_CONNECTION_F_NO_LOOKUP))
+	{
+	  fib_protocol_t fib_proto;
+	  fib_proto = session_endpoint_fib_proto ((session_endpoint_t *) sep);
+	  /* Assume namespace vetted previously so make sure table exists */
+	  table_index = session_lookup_get_or_alloc_index_for_fib (fib_proto, sep->fib_index);
+	  session_lookup_add_session_endpoint (table_index, (session_endpoint_t *) sep, lh);
+	}
+    }
+
+  if (!ls)
     return SESSION_E_ALLOC;
 
-  /* Once the first segment is mapped, don't remove it until unlisten */
-  sm->first_is_protected = 1;
-  sm->flags |= SEG_MANAGER_F_LISTENER;
+  return 0;
+}
 
+int
+app_worker_init_listener (app_worker_t *app_wrk, session_t *ls, segment_manager_t *sm)
+{
   /* Keep track of the segment manager for the listener or this worker */
   hash_set (app_wrk->listeners_table, listen_session_get_handle (ls),
 	    segment_manager_index (sm));
@@ -265,30 +336,49 @@ app_worker_init_listener (app_worker_t * app_wrk, session_t * ls)
 }
 
 session_error_t
-app_worker_start_listen (app_worker_t *app_wrk, app_listener_t *app_listener)
+app_worker_start_listen (app_worker_t *app_wrk, app_listener_t **app_listener,
+			 session_endpoint_cfg_t *sep_ext)
 {
+  app_listener_t *al = *app_listener;
   session_t *ls;
   int rv;
+  segment_manager_t *sm;
 
-  if (clib_bitmap_get (app_listener->workers, app_wrk->wrk_map_index))
+  if (clib_bitmap_get (al->workers, app_wrk->wrk_map_index))
     return SESSION_E_ALREADY_LISTENING;
 
-  app_listener->workers = clib_bitmap_set (app_listener->workers,
-					   app_wrk->wrk_map_index, 1);
-
-  if (app_listener->session_index != SESSION_INVALID_INDEX)
+  /* First app worker to use app listener, initialize sessions */
+  if (clib_bitmap_is_zero (al->workers))
     {
-      ls = session_get (app_listener->session_index, 0);
-      if ((rv = app_worker_init_listener (app_wrk, ls)))
+      if (!sep_ext)
+	return SESSION_E_INVALID;
+      if ((rv = app_worker_listen_sep (app_listener, sep_ext)))
+	return rv;
+      al = *app_listener;
+    }
+
+  /* Allocate segment manager. All sessions derived out of a listen session,
+   * local and global scopes, have fifos allocated by the same segment manager.
+   * TODO(fcoras): limit memory consumption by cless listeners */
+  sm = app_worker_alloc_listener_segment_manager (app_wrk);
+  if (sm == 0)
+    return SESSION_E_SEG_CREATE;
+
+  if (al->session_index != SESSION_INVALID_INDEX)
+    {
+      ls = session_get (al->session_index, 0);
+      if ((rv = app_worker_init_listener (app_wrk, ls, sm)))
 	return rv;
     }
 
-  if (app_listener->local_index != SESSION_INVALID_INDEX)
+  if (al->local_index != SESSION_INVALID_INDEX)
     {
-      ls = session_get (app_listener->local_index, 0);
-      if ((rv = app_worker_init_listener (app_wrk, ls)))
+      ls = session_get (al->local_index, 0);
+      if ((rv = app_worker_init_listener (app_wrk, ls, sm)))
 	return rv;
     }
+
+  al->workers = clib_bitmap_set (al->workers, app_wrk->wrk_map_index, 1);
 
   return 0;
 }
@@ -296,6 +386,16 @@ app_worker_start_listen (app_worker_t *app_wrk, app_listener_t *app_listener)
 static void
 app_worker_add_detached_sm (app_worker_t * app_wrk, u32 sm_index)
 {
+  u32 i;
+
+  for (i = 0; i < vec_len (app_wrk->detached_seg_managers); i++)
+    {
+      /* The same sm may be added to the queue multiple times. One from global
+       * scope, and one from local scope. Check the queue to not add duplicate
+       * sm in the queue. */
+      if (app_wrk->detached_seg_managers[i] == sm_index)
+	return;
+    }
   vec_add1 (app_wrk->detached_seg_managers, sm_index);
 }
 
@@ -332,8 +432,11 @@ app_worker_stop_listen_session (app_worker_t * app_wrk, session_t * ls)
   if (ls->flags & SESSION_F_IS_CLESS)
     app_worker_free_wrk_cl_session (app_wrk, ls);
 
-  /* Try to cleanup segment manager */
-  sm = segment_manager_get (*sm_indexp);
+  /* Try to cleanup segment manager.
+   * sm may not be valid because the same sm is used for both local and global
+   * scope listeners. When this routine is called by the second scope, the first
+   * scope might have already freed it. */
+  sm = segment_manager_get_if_valid (*sm_indexp);
   if (sm)
     {
       sm->first_is_protected = 0;
@@ -408,6 +511,55 @@ app_worker_init_accepted (session_t * s)
   sm = app_worker_get_listen_segment_manager (app_wrk, listener);
   if (app_worker_alloc_session_fifos (sm, s))
     return -1;
+
+  if (application_is_builtin_proxy (app))
+    return app->cb_fns.proxy_write_early_data (s);
+
+  return 0;
+}
+
+static int
+app_worker_alloc_session_fifos_ct (segment_manager_t *sm, session_t *s)
+{
+  svm_fifo_t *rx_fifo = 0, *tx_fifo = 0;
+  int rv;
+
+  if ((rv = segment_manager_alloc_session_fifos_ct (s, sm, s->thread_index,
+						    &rx_fifo, &tx_fifo)))
+    return rv;
+
+  rx_fifo->vpp_sh = s->handle;
+  tx_fifo->vpp_sh = s->handle;
+
+  s->rx_fifo = rx_fifo;
+  s->tx_fifo = tx_fifo;
+  return 0;
+}
+
+int
+app_worker_init_accepted_ct (session_t *s)
+{
+  app_worker_t *app_wrk;
+  segment_manager_t *sm;
+  session_t *listener;
+  application_t *app;
+
+  listener = listen_session_get_from_handle (s->listener_handle);
+  app_wrk = application_listener_select_worker (listener);
+  if (PREDICT_FALSE (app_worker_mq_is_congested (app_wrk)))
+    return -1;
+
+  s->app_wrk_index = app_wrk->wrk_index;
+  app = application_get (app_wrk->app_index);
+  if (app->cb_fns.fifo_tuning_callback)
+    s->flags |= SESSION_F_CUSTOM_FIFO_TUNING;
+
+  sm = app_worker_get_listen_segment_manager (app_wrk, listener);
+  if (app_worker_alloc_session_fifos_ct (sm, s))
+    return -1;
+
+  if (application_is_builtin_proxy (app))
+    return app->cb_fns.proxy_write_early_data (s);
 
   return 0;
 }
@@ -491,9 +643,15 @@ app_worker_add_half_open (app_worker_t *app_wrk, session_handle_t sh)
 }
 
 int
-app_worker_del_half_open (app_worker_t *app_wrk, session_t *s)
+app_worker_cleanup_ho_notify (app_worker_t *app_wrk, session_t *s,
+			      transport_cleanup_cb_fn cleanup_cb)
 {
-  app_worker_add_event (app_wrk, s, SESSION_CTRL_EVT_HALF_CLEANUP);
+  session_event_t evt = { .event_type = SESSION_CTRL_EVT_HALF_CLEANUP,
+			  .as_u64[0] = s->session_index,
+			  .as_u64[1] = pointer_to_uword (cleanup_cb) };
+
+  app_worker_add_event_custom (app_wrk, s->thread_index, &evt);
+
   return 0;
 }
 
@@ -615,6 +773,18 @@ app_worker_connect_session (app_worker_t *app_wrk, session_endpoint_cfg_t *sep,
 }
 
 int
+app_worker_connect_stream (app_worker_t *app_wrk, session_endpoint_cfg_t *sep,
+			   session_handle_t *rsh)
+{
+  if (PREDICT_FALSE (app_worker_mq_is_congested (app_wrk)))
+    return SESSION_E_REFUSED;
+
+  sep->app_wrk_index = app_wrk->wrk_index;
+
+  return session_open_stream (sep, rsh);
+}
+
+int
 app_worker_session_fifo_tuning (app_worker_t * app_wrk, session_t * s,
 				svm_fifo_t * f,
 				session_ft_action_t act, u32 len)
@@ -683,29 +853,26 @@ app_worker_proxy_listener (app_worker_t * app_wrk, u8 fib_proto,
   return 0;
 }
 
-/**
- * Send an API message to the external app, to map new segment
+/*
+ * Queue the segment notification. Delivery happens later from session_input,
+ * where callback failures can be retried without dropping event ordering.
  */
-int
-app_worker_add_segment_notify (app_worker_t * app_wrk, u64 segment_handle)
+void
+app_worker_add_segment_notify (app_worker_t *app_wrk, u64 segment_handle)
 {
   session_event_t evt = { .event_type = SESSION_CTRL_EVT_APP_ADD_SEGMENT,
 			  .as_u64[1] = segment_handle };
 
   app_worker_add_event_custom (app_wrk, vlib_get_thread_index (), &evt);
-
-  return 0;
 }
 
-int
-app_worker_del_segment_notify (app_worker_t * app_wrk, u64 segment_handle)
+void
+app_worker_del_segment_notify (app_worker_t *app_wrk, u64 segment_handle)
 {
   session_event_t evt = { .event_type = SESSION_CTRL_EVT_APP_DEL_SEGMENT,
 			  .as_u64[1] = segment_handle };
 
   app_worker_add_event_custom (app_wrk, vlib_get_thread_index (), &evt);
-
-  return 0;
 }
 
 static int
@@ -799,13 +966,15 @@ app_worker_add_event_custom (app_worker_t *app_wrk,
     }
 }
 
-always_inline void
-app_wrk_send_ctrl_evt_inline (app_worker_t *app_wrk, u8 evt_type, void *msg,
-			      u32 msg_len, int fd)
+always_inline int
+app_wrk_send_ctrl_evt_inline (app_worker_t *app_wrk, u8 evt_type, void *msg, u32 msg_len, int fd)
 {
   svm_msg_q_msg_t _mq_msg, *mq_msg = &_mq_msg;
   svm_msg_q_t *mq = app_wrk->event_queue;
   session_event_t *evt;
+
+  if (fd != -1 && app_wrk_send_fd (app_wrk, fd))
+    return -1;
 
   ASSERT (!svm_msg_q_or_ring_is_full (mq, SESSION_MQ_CTRL_EVT_RING));
   *mq_msg = svm_msg_q_alloc_msg_w_ring (mq, SESSION_MQ_CTRL_EVT_RING);
@@ -815,24 +984,20 @@ app_wrk_send_ctrl_evt_inline (app_worker_t *app_wrk, u8 evt_type, void *msg,
   evt->event_type = evt_type;
   clib_memcpy_fast (evt->data, msg, msg_len);
 
-  if (fd != -1)
-    app_wrk_send_fd (app_wrk, fd);
-
   svm_msg_q_add_raw (mq, mq_msg);
+  return 0;
 }
 
-void
-app_wrk_send_ctrl_evt_fd (app_worker_t *app_wrk, u8 evt_type, void *msg,
-			  u32 msg_len, int fd)
+int
+app_wrk_send_ctrl_evt_fd (app_worker_t *app_wrk, u8 evt_type, void *msg, u32 msg_len, int fd)
 {
-  app_wrk_send_ctrl_evt_inline (app_wrk, evt_type, msg, msg_len, fd);
+  return app_wrk_send_ctrl_evt_inline (app_wrk, evt_type, msg, msg_len, fd);
 }
 
-void
-app_wrk_send_ctrl_evt (app_worker_t *app_wrk, u8 evt_type, void *msg,
-		       u32 msg_len)
+int
+app_wrk_send_ctrl_evt (app_worker_t *app_wrk, u8 evt_type, void *msg, u32 msg_len)
 {
-  app_wrk_send_ctrl_evt_inline (app_wrk, evt_type, msg, msg_len, -1);
+  return app_wrk_send_ctrl_evt_inline (app_wrk, evt_type, msg, msg_len, -1);
 }
 
 u8
@@ -877,9 +1042,8 @@ format_app_worker_listener (u8 * s, va_list * args)
   if (!app_wrk)
     {
       if (verbose)
-	s = format (s, "%-" SESSION_CLI_ID_LEN "s%-25s%-10s%-15s%-15s%-10s",
-		    "Connection", "App", "Wrk", "API Client", "ListenerID",
-		    "SegManager");
+	s = format (s, "%-" SESSION_CLI_ID_LEN "s%-25s%-10s%-10s",
+		    "Connection", "App", "Wrk", "SegMngr");
       else
 	s = format (s, "%-" SESSION_CLI_ID_LEN "s%-25s%-10s", "Connection",
 		    "App", "Wrk");
@@ -895,12 +1059,12 @@ format_app_worker_listener (u8 * s, va_list * args)
     {
       u8 *buf;
       buf = format (0, "%u(%u)", app_wrk->wrk_map_index, app_wrk->wrk_index);
-      s = format (s, "%-" SESSION_CLI_ID_LEN "v%-25v%-10v%-15u%-15u%-10u", str,
-		  app_name, buf, app_wrk->api_client_index, handle, sm_index);
+      s = format (s, "%-" SESSION_CLI_ID_LEN "v%-25v%-10v%-10u", str, app_name,
+		  buf, sm_index);
       vec_free (buf);
     }
   else
-    s = format (s, "%-" SESSION_CLI_ID_LEN "v%-25v%=10u", str, app_name,
+    s = format (s, "%-" SESSION_CLI_ID_LEN "v%-25v%-10u", str, app_name,
 		app_wrk->wrk_map_index);
 
   vec_free (str);
@@ -912,14 +1076,29 @@ u8 *
 format_app_worker (u8 * s, va_list * args)
 {
   app_worker_t *app_wrk = va_arg (*args, app_worker_t *);
-  u32 indent = 1;
+  u32 verbose = va_arg (*args, u32);
+  u32 sm_index, indent = format_get_indent (s);
+  segment_manager_t *sm;
+  u64 handle;
 
   s = format (s,
-	      "%U wrk-index %u app-index %u map-index %u "
+	      "wrk-index %u app-index %u map-index %u "
 	      "api-client-index %d mq-cong %u\n",
-	      format_white_space, indent, app_wrk->wrk_index,
-	      app_wrk->app_index, app_wrk->wrk_map_index,
+	      app_wrk->wrk_index, app_wrk->app_index, app_wrk->wrk_map_index,
 	      app_wrk->api_client_index, app_wrk->mq_congested);
+
+  if (verbose > 1)
+    {
+      sm = segment_manager_get (app_wrk->connects_seg_manager);
+      s = format (s, "%Usegment managers:\n%U%U", format_white_space, indent,
+		  format_white_space, indent, format_segment_manager, sm,
+		  1 /* verbose */);
+      hash_foreach (handle, sm_index, app_wrk->listeners_table, ({
+		      sm = segment_manager_get (sm_index);
+		      s = format (s, "%U%U\n", format_white_space, indent,
+				  format_segment_manager, sm, 1 /* verbose */);
+		    }));
+    }
   return s;
 }
 
@@ -941,11 +1120,3 @@ app_worker_format_connects (app_worker_t * app_wrk, int verbose)
   sm = segment_manager_get (app_wrk->connects_seg_manager);
   segment_manager_format_sessions (sm, verbose);
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

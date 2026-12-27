@@ -1,18 +1,5 @@
-/*
- *------------------------------------------------------------------
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2018 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
  */
 
 #ifndef _RDMA_H_
@@ -25,13 +12,14 @@
 #include <vnet/ethernet/mac_address.h>
 #include <rdma/rdma_mlx5dv.h>
 
-#define foreach_rdma_device_flags \
-  _(0, ERROR, "error") \
-  _(1, ADMIN_UP, "admin-up") \
-  _(2, LINK_UP, "link-up") \
-  _(3, PROMISC, "promiscuous") \
-  _(4, MLX5DV, "mlx5dv") \
-  _(5, STRIDING_RQ, "striding-rq")
+#define foreach_rdma_device_flags                                                                  \
+  _ (0, ERROR, "error")                                                                            \
+  _ (1, ADMIN_UP, "admin-up")                                                                      \
+  _ (2, LINK_UP, "link-up")                                                                        \
+  _ (3, PROMISC, "promiscuous")                                                                    \
+  _ (4, MLX5DV, "mlx5dv")                                                                          \
+  _ (5, STRIDING_RQ, "striding-rq")                                                                \
+  _ (6, RX_L4_CKSUM, "rx-l4-cksum")
 
 enum
 {
@@ -91,6 +79,8 @@ typedef struct
   u32 wq_stride;
   u32 buf_sz;
   u32 queue_index;
+  u8 n_ds_per_wqe; /* Legacy RQ: number of nonnull data segs per WQE */
+  u8 log_wqe_sz;   /* log-size of a single WQE (in data segments) */
   union
   {
     struct
@@ -107,11 +97,9 @@ typedef struct
       u32 incomplete_tail;	/* Legacy RQ: tail index in bufs,
 				   corresponds to buffer chains with recycled valid head buffer,
 				   but whose other buffers are not yet recycled (due to pool exhaustion). */
-      u16 n_total_additional_segs;
-      u8 n_ds_per_wqe;		/* Legacy RQ: number of nonnull data segs per WQE */
+      u32 n_total_additional_segs;
     };
   };
-  u8 log_wqe_sz;		/* log-size of a single WQE (in data segments) */
 } rdma_rxq_t;
 
 typedef struct
@@ -144,10 +132,11 @@ typedef struct
   u16 head;
   u16 tail;
   u16 dv_cq_idx;		/* monotonic CQE index (valid only for direct verbs) */
-  u8 bufs_log2sz;		/* log2 vlib_buffer entries */
+  u8 bufs_log2sz : 7;		/* log2 vlib_buffer entries */
+  u8 error : 1;			/* stop submissions after a TX completion error */
   u8 dv_sq_log2sz:4;		/* log2 SQ WQE entries (valid only for direct verbs) */
   u8 dv_cq_log2sz:4;		/* log2 CQ CQE entries (valid only for direct verbs) */
-    STRUCT_MARK (cacheline1);
+  STRUCT_MARK (cacheline1);
 
   /* WQE template (valid only for direct verbs) */
   u8 dv_wqe_tmpl[64];
@@ -162,8 +151,6 @@ typedef struct
 } rdma_txq_t;
 STATIC_ASSERT_OFFSET_OF (rdma_txq_t, cacheline1, 64);
 STATIC_ASSERT_OFFSET_OF (rdma_txq_t, cacheline2, 128);
-
-#define RDMA_TXQ_DV_INVALID_ID  0xffffffff
 
 #define RDMA_TXQ_BUF_SZ(txq)    (1U << (txq)->bufs_log2sz)
 #define RDMA_TXQ_DV_SQ_SZ(txq)  (1U << (txq)->dv_sq_log2sz)
@@ -212,8 +199,10 @@ typedef struct
   mac_address_t hwaddr;
   u32 async_event_clib_file_index;
   u32 dev_instance;
+  u32 cqe_comp_supported_formats;
   rdma_rss4_t rss4;
   rdma_rss6_t rss6;
+  u8 port_num;
 
   struct ibv_context *ctx;
   struct ibv_pd *pd;
@@ -282,6 +271,8 @@ typedef struct
   rdma_mode_t mode;
   u8 no_multi_seg;
   u8 disable_striding_rq;
+  u8 no_rx_cksum;
+  u8 port_num;
   u16 max_pktlen;
   rdma_rss4_t rss4;
   rdma_rss6_t rss6;
@@ -311,11 +302,12 @@ typedef struct
   u16 cqe_flags;
 } rdma_input_trace_t;
 
-#define foreach_rdma_tx_func_error \
-_(SEGMENT_SIZE_EXCEEDED, "segment size exceeded") \
-_(NO_FREE_SLOTS, "no free tx slots") \
-_(SUBMISSION, "tx submission errors") \
-_(COMPLETION, "tx completion errors")
+#define foreach_rdma_tx_func_error                                                                 \
+  _ (SEGMENT_SIZE_EXCEEDED, "segment size exceeded")                                               \
+  _ (NO_FREE_SLOTS, "no free tx slots")                                                            \
+  _ (SUBMISSION, "tx submission errors")                                                           \
+  _ (COMPLETION, "tx completion errors")                                                           \
+  _ (DEVICE, "device error")
 
 typedef enum
 {
@@ -326,11 +318,3 @@ typedef enum
 } rdma_tx_func_error_t;
 
 #endif /* _RDMA_H_ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

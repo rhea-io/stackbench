@@ -1,19 +1,9 @@
-/*
- * http_static.c - skeleton vpp-api-test plug-in
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) <current-year> <your-organization>
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
+/* http_static.c - skeleton vpp-api-test plug-in */
+
 #include <vat/vat.h>
 #include <vlibapi/api.h>
 #include <vlibmemory/api.h>
@@ -37,6 +27,43 @@ http_static_test_main_t http_static_test_main;
 
 #define __plugin_msg_base http_static_test_main.msg_id_base
 #include <vlibapi/vat_helper_macros.h>
+
+static void
+vl_api_http_static_get_reply_t_handler (vl_api_http_static_get_reply_t *mp)
+{
+}
+
+static int
+api_http_static_get (vat_main_t *vam)
+{
+  vl_api_http_static_get_t *mp;
+  int ret;
+
+  M (HTTP_STATIC_GET, mp);
+  /* send it... */
+  S (mp);
+
+  /* Wait for a reply... */
+  W (ret);
+
+  return ret;
+}
+
+static int
+api_http_static_disable (vat_main_t *vam)
+{
+  vl_api_http_static_disable_t *mp;
+  int ret;
+
+  M (HTTP_STATIC_DISABLE, mp);
+  /* send it... */
+  S (mp);
+
+  /* Wait for a reply... */
+  W (ret);
+
+  return ret;
+}
 
 static int
 api_http_static_enable_v4 (vat_main_t *vam)
@@ -242,11 +269,3 @@ api_http_static_enable_v5 (vat_main_t *vam)
 }
 
 #include <http_static/http_static.api_test.c>
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

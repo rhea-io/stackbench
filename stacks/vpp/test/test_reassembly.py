@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 
+import struct
 import unittest
 from random import shuffle, randrange
 
-from framework import VppTestCase
+from framework import VppTestCase, Send, Expect
 from asfframework import VppTestRunner
 
 from scapy.packet import Raw
@@ -20,7 +21,9 @@ from scapy.layers.inet6 import (
     PadN,
     ICMPv6EchoRequest,
     ICMPv6EchoReply,
+    ICMPv6ND_RS,
 )
+from scapy.layers.sctp import SCTP
 from util import ppp, fragment_rfc791, fragment_rfc8200
 from vpp_gre_interface import VppGreInterface
 from vpp_ip_route import VppIpRoute, VppRoutePath
@@ -176,22 +179,18 @@ class TestIPv4Reassembly(VppTestCase):
     def test_reassembly(self):
         """basic reassembly"""
 
-        self.pg_enable_capture()
-        self.src_if.add_stream(self.fragments_200)
-        self.pg_start()
-
-        packets = self.dst_if.get_capture(len(self.pkt_infos))
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, self.fragments_200)],
+            expect=[Expect(self.dst_if, len(self.pkt_infos))],
+        )[0].packets
         self.verify_capture(packets)
-        self.src_if.assert_nothing_captured()
 
         # run it all again to verify correctness
-        self.pg_enable_capture()
-        self.src_if.add_stream(self.fragments_200)
-        self.pg_start()
-
-        packets = self.dst_if.get_capture(len(self.pkt_infos))
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, self.fragments_200)],
+            expect=[Expect(self.dst_if, len(self.pkt_infos))],
+        )[0].packets
         self.verify_capture(packets)
-        self.src_if.assert_nothing_captured()
 
     def test_verify_clear_trace_mid_reassembly(self):
         """verify clear trace works mid-reassembly"""
@@ -214,22 +213,18 @@ class TestIPv4Reassembly(VppTestCase):
         fragments = list(self.fragments_200)
         fragments.reverse()
 
-        self.pg_enable_capture()
-        self.src_if.add_stream(fragments)
-        self.pg_start()
-
-        packets = self.dst_if.get_capture(len(self.packet_infos))
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, fragments)],
+            expect=[Expect(self.dst_if, len(self.packet_infos))],
+        )[0].packets
         self.verify_capture(packets)
-        self.src_if.assert_nothing_captured()
 
         # run it all again to verify correctness
-        self.pg_enable_capture()
-        self.src_if.add_stream(fragments)
-        self.pg_start()
-
-        packets = self.dst_if.get_capture(len(self.packet_infos))
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, fragments)],
+            expect=[Expect(self.dst_if, len(self.packet_infos))],
+        )[0].packets
         self.verify_capture(packets)
-        self.src_if.assert_nothing_captured()
 
     def test_long_fragment_chain(self):
         """long fragment chain"""
@@ -399,22 +394,20 @@ Ethernet-Payload.IPv4-Packet.IPv4-Header.Fragment-Offset; Test-case: 5737"""
         fragments = list(self.fragments_200)
         shuffle(fragments)
 
-        self.pg_enable_capture()
-        self.src_if.add_stream(fragments)
-        self.pg_start()
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, fragments)],
+            expect=[Expect(self.dst_if, len(self.packet_infos))],
+        )[0].packets
 
-        packets = self.dst_if.get_capture(len(self.packet_infos))
         self.verify_capture(packets)
-        self.src_if.assert_nothing_captured()
 
         # run it all again to verify correctness
-        self.pg_enable_capture()
-        self.src_if.add_stream(fragments)
-        self.pg_start()
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, fragments)],
+            expect=[Expect(self.dst_if, len(self.packet_infos))],
+        )[0].packets
 
-        packets = self.dst_if.get_capture(len(self.packet_infos))
         self.verify_capture(packets)
-        self.src_if.assert_nothing_captured()
 
     def test_duplicates(self):
         """duplicate fragments"""
@@ -426,13 +419,11 @@ Ethernet-Payload.IPv4-Packet.IPv4-Header.Fragment-Offset; Test-case: 5737"""
             for _ in range(0, min(2, len(frags)))
         ]
 
-        self.pg_enable_capture()
-        self.src_if.add_stream(fragments)
-        self.pg_start()
-
-        packets = self.dst_if.get_capture(len(self.pkt_infos))
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, fragments)],
+            expect=[Expect(self.dst_if, len(self.pkt_infos))],
+        )[0].packets
         self.verify_capture(packets)
-        self.src_if.assert_nothing_captured()
 
     def test_overlap1(self):
         """overlapping fragments case #1"""
@@ -446,22 +437,18 @@ Ethernet-Payload.IPv4-Packet.IPv4-Header.Fragment-Offset; Test-case: 5737"""
                     fragments.extend(i)
                     fragments.extend(j)
 
-        self.pg_enable_capture()
-        self.src_if.add_stream(fragments)
-        self.pg_start()
-
-        packets = self.dst_if.get_capture(len(self.pkt_infos))
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, fragments)],
+            expect=[Expect(self.dst_if, len(self.pkt_infos))],
+        )[0].packets
         self.verify_capture(packets)
-        self.src_if.assert_nothing_captured()
 
         # run it all to verify correctness
-        self.pg_enable_capture()
-        self.src_if.add_stream(fragments)
-        self.pg_start()
-
-        packets = self.dst_if.get_capture(len(self.pkt_infos))
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, fragments)],
+            expect=[Expect(self.dst_if, len(self.pkt_infos))],
+        )[0].packets
         self.verify_capture(packets)
-        self.src_if.assert_nothing_captured()
 
     def test_overlap2(self):
         """overlapping fragments case #2"""
@@ -481,22 +468,18 @@ Ethernet-Payload.IPv4-Packet.IPv4-Header.Fragment-Offset; Test-case: 5737"""
                     fragments.extend(j)
                 fragments.pop()
 
-        self.pg_enable_capture()
-        self.src_if.add_stream(fragments)
-        self.pg_start()
-
-        packets = self.dst_if.get_capture(len(self.pkt_infos))
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, fragments)],
+            expect=[Expect(self.dst_if, len(self.pkt_infos))],
+        )[0].packets
         self.verify_capture(packets)
-        self.src_if.assert_nothing_captured()
 
         # run it all to verify correctness
-        self.pg_enable_capture()
-        self.src_if.add_stream(fragments)
-        self.pg_start()
-
-        packets = self.dst_if.get_capture(len(self.pkt_infos))
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, fragments)],
+            expect=[Expect(self.dst_if, len(self.pkt_infos))],
+        )[0].packets
         self.verify_capture(packets)
-        self.src_if.assert_nothing_captured()
 
     def test_timeout_inline(self):
         """timeout (inline)"""
@@ -512,15 +495,13 @@ Ethernet-Payload.IPv4-Packet.IPv4-Header.Fragment-Offset; Test-case: 5737"""
             expire_walk_interval_ms=10000,
         )
 
-        self.pg_enable_capture()
-        self.src_if.add_stream(self.fragments_400)
-        self.pg_start()
-
-        packets = self.dst_if.get_capture(
-            len(self.pkt_infos) - len(dropped_packet_indexes)
-        )
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, self.fragments_400)],
+            expect=[
+                Expect(self.dst_if, len(self.pkt_infos) - len(dropped_packet_indexes))
+            ],
+        )[0].packets
         self.verify_capture(packets, dropped_packet_indexes)
-        self.src_if.assert_nothing_captured()
 
     def test_timeout_cleanup(self):
         """timeout (cleanup)"""
@@ -579,15 +560,80 @@ Ethernet-Payload.IPv4-Packet.IPv4-Header.Fragment-Offset; Test-case: 5737"""
             expire_walk_interval_ms=10000,
         )
 
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, self.fragments_400)],
+            expect=[
+                Expect(self.dst_if, len(self.pkt_infos) - len(dropped_packet_indexes))
+            ],
+        )[0].packets
+        self.verify_capture(packets, dropped_packet_indexes)
+
+    def test_duplicate_fragment_dos(self):
+        """duplicate fragments should not inflate fragment count"""
+
+        error_cnt_str = "/err/ip4-full-reassembly-feature/reass_fragment_chain_too_long"
+        error_cnt = self.statistics.get_err_counter(error_cnt_str)
+
+        self.vapi.ip_reassembly_set(
+            timeout_ms=1000000,
+            max_reassemblies=1000,
+            max_reassembly_length=3,
+            expire_walk_interval_ms=10000,
+        )
+
+        # create a packet that fragments into exactly 3 pieces
+        p = (
+            Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+            / IP(id=2000, src=self.src_if.remote_ip4, dst=self.dst_if.remote_ip4)
+            / UDP(sport=1234, dport=5678)
+            / Raw(b"X" * 1000)
+        )
+        frags = fragment_rfc791(p, 400)
+        self.assertEqual(len(frags), 3)
+
+        # send first fragment, then 10 duplicates, then remaining fragments
+        # with correct behavior: duplicates don't inflate fragments_n,
+        # reassembly completes successfully
+        duplicates = frags[0:1] * 10
+        packets = [frags[0]] + duplicates + frags[1:]
+
         self.pg_enable_capture()
-        self.src_if.add_stream(self.fragments_400)
+        self.src_if.add_stream(packets)
         self.pg_start()
 
-        packets = self.dst_if.get_capture(
-            len(self.pkt_infos) - len(dropped_packet_indexes)
+        self.dst_if.get_capture(1)
+        self.assert_error_counter_equal(error_cnt_str, error_cnt)
+
+    def test_one_byte_last_fragment(self):
+        """reassembly with 1-byte last fragment"""
+
+        error_cnt_str = "/err/ip4-full-reassembly-feature/reass_internal_error"
+        error_cnt = self.statistics.get_err_counter(error_cnt_str)
+
+        # craft a packet whose last fragment has exactly 1 byte of data
+        # use 169 bytes of raw payload so fragment_rfc791 at fragsize=200
+        # produces: frag1=[0,175] (176 bytes), frag2=[176,176] (1 byte)
+        # frag2 offset = 176/8 = 22, avoiding ip4-input offset==1 check
+        p = (
+            Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+            / IP(
+                id=3000,
+                src=self.src_if.remote_ip4,
+                dst=self.dst_if.remote_ip4,
+            )
+            / UDP(sport=1234, dport=5678)
+            / Raw(b"X" * 169)
         )
-        self.verify_capture(packets, dropped_packet_indexes)
-        self.src_if.assert_nothing_captured()
+        frags = fragment_rfc791(p, 200)
+        # verify last fragment has 1 byte of data
+        self.assertEqual(len(frags), 2)
+
+        self.pg_enable_capture()
+        self.src_if.add_stream(frags)
+        self.pg_start()
+
+        self.dst_if.get_capture(1)
+        self.assert_error_counter_equal(error_cnt_str, error_cnt)
 
     @unittest.skipIf(
         "ping" in config.excluded_plugins, "Exclude tests requiring Ping plugin"
@@ -935,6 +981,238 @@ class TestIPv4SVReassembly(VppTestCase):
             ]
         )
 
+    def _get_buffers_used(self):
+        r = self.vapi.cli_return_response("show buffers")
+        self.assertTrue(r.retval == 0)
+        return int(r.reply.strip().split("\n")[-1].split()[-1])
+
+    def test_extended_clone_buffer_leak(self):
+        """extended SV reassembly: duplicate first fragment must not leak clone buffer"""
+
+        self.vapi.cli("set ip reassembly extended ip4 on")
+
+        self.vapi.ip_reassembly_set(
+            timeout_ms=100,
+            max_reassemblies=1000,
+            max_reassembly_length=1000,
+            type=VppEnum.vl_api_ip_reass_type_t.IP_REASS_TYPE_SHALLOW_VIRTUAL,
+            expire_walk_interval_ms=50,
+        )
+
+        bufs_before = self._get_buffers_used()
+
+        # send many reassemblies where the first fragment arrives twice,
+        # triggering a second clone - the old clone must be freed
+        num_flows = 50
+        fragments = []
+        for i in range(num_flows):
+            # first fragment (offset=0, MF=1) - triggers clone
+            frag1 = (
+                Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+                / IP(
+                    id=5000 + i,
+                    flags="MF",
+                    frag=0,
+                    src=self.src_if.remote_ip4,
+                    dst=self.dst_if.remote_ip4,
+                )
+                / UDP(sport=1234, dport=5678)
+                / Raw(b"X" * 200)
+            )
+            # duplicate first fragment - should free old clone before new one
+            frag1_dup = frag1.copy()
+            fragments.extend([frag1, frag1_dup])
+
+        self.pg_enable_capture()
+        self.src_if.add_stream(fragments)
+        self.pg_start()
+        # in extended mode, need both first and last to forward, so these
+        # stay cached; don't expect captures
+        self.logger.debug(self.vapi.ppcli("show ip4-sv-reassembly details"))
+
+        # wait for timeout to expire all reassemblies (frees clone buffers)
+        self.virtual_sleep(0.25)
+
+        bufs_after = self._get_buffers_used()
+        self.assertGreaterEqual(
+            bufs_before,
+            bufs_after,
+            "Buffer leak detected: %d used before, %d after"
+            % (bufs_before, bufs_after),
+        )
+
+        self.vapi.cli("set ip reassembly extended ip4 off")
+
+    def _get_buffer_count(self):
+        """Get the number of allocated buffers from 'show buffers'"""
+        output = self.vapi.ppcli("show buffers")
+        # Parse the total buffer count from output like "Total buffers: 1234"
+        for line in output.split("\n"):
+            if "Total buffers:" in line:
+                return int(line.split(":")[1].strip())
+        return 0
+
+    def test_l4_protocol_sctp(self):
+        """SCTP packets pass through SVR"""
+        payload = "x " * 500
+
+        p = (
+            Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+            / IP(
+                id=100,
+                src=self.src_if.remote_ip4,
+                dst=self.dst_if.remote_ip4,
+            )
+            / SCTP(sport=21, dport=22)
+            / Raw(payload.encode())
+        )
+        fragments = fragment_rfc791(p, 300)
+
+        buffers_before = self._get_buffer_count()
+        self.pg_enable_capture()
+        self.src_if.add_stream(fragments)
+        self.pg_start()
+        c = self.dst_if.get_capture(len(fragments))
+        self.assertEqual(len(c), len(fragments))
+        for sent, recvd in zip(fragments, c):
+            self.assertEqual(sent[IP].src, recvd[IP].src)
+            self.assertEqual(sent[IP].dst, recvd[IP].dst)
+            self.assertEqual(sent[IP].proto, recvd[IP].proto)
+        buffers_after = self._get_buffer_count()
+        self.assertLessEqual(
+            buffers_after,
+            buffers_before + len(fragments),
+            "Buffer leak detected: before=%d, after=%d"
+            % (buffers_before, buffers_after),
+        )
+
+    def test_l4_protocol_dccp(self):
+        """DCCP packets pass through SVR"""
+        # DCCP protocol number is 33
+        # DCCP header: src_port(2), dst_port(2), seq(4), ...
+        dccp_header = b"\x04\xd2\x12\x34" + b"\x00" * 4 + b"\x00" * 100
+        payload = "y " * 500
+
+        p = (
+            Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+            / IP(
+                id=200,
+                proto=33,  # DCCP
+                src=self.src_if.remote_ip4,
+                dst=self.dst_if.remote_ip4,
+            )
+            / Raw(dccp_header + payload.encode())
+        )
+        fragments = fragment_rfc791(p, 300)
+        self.assertGreater(len(fragments), 1, "Expected fragments, got single packet")
+
+        buffers_before = self._get_buffer_count()
+        self.pg_enable_capture()
+        self.src_if.add_stream(fragments)
+        self.pg_start()
+        c = self.dst_if.get_capture(len(fragments))
+        self.assertEqual(len(c), len(fragments))
+        for sent, recvd in zip(fragments, c):
+            self.assertEqual(sent[IP].src, recvd[IP].src)
+            self.assertEqual(sent[IP].dst, recvd[IP].dst)
+            self.assertEqual(sent[IP].proto, recvd[IP].proto)
+            self.assertEqual(bytes(sent[Raw].load), bytes(recvd[Raw].load))
+        buffers_after = self._get_buffer_count()
+        self.assertLessEqual(
+            buffers_after,
+            buffers_before + len(fragments),
+            "Buffer leak detected: before=%d, after=%d"
+            % (buffers_before, buffers_after),
+        )
+
+    def test_l4_protocol_udplite(self):
+        """UDP-Lite packets pass through SVR"""
+        # UDP-Lite protocol number is 136
+        # UDP-Lite header: src_port(2), dst_port(2), length(2), cksum_len(2)
+        udplite_header = b"\x05\xdd\x06\xde" + b"\x00\x80" + b"\x00\x08"
+        payload = "z " * 500
+
+        p = (
+            Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+            / IP(
+                id=300,
+                proto=136,  # UDP-Lite
+                src=self.src_if.remote_ip4,
+                dst=self.dst_if.remote_ip4,
+            )
+            / Raw(udplite_header + payload.encode())
+        )
+        fragments = fragment_rfc791(p, 300)
+        self.assertGreater(len(fragments), 1, "Expected fragments, got single packet")
+
+        buffers_before = self._get_buffer_count()
+        self.pg_enable_capture()
+        self.src_if.add_stream(fragments)
+        self.pg_start()
+        c = self.dst_if.get_capture(len(fragments))
+        self.assertEqual(len(c), len(fragments))
+        for sent, recvd in zip(fragments, c):
+            self.assertEqual(sent[IP].src, recvd[IP].src)
+            self.assertEqual(sent[IP].dst, recvd[IP].dst)
+            self.assertEqual(sent[IP].proto, recvd[IP].proto)
+            self.assertEqual(bytes(sent[Raw].load), bytes(recvd[Raw].load))
+        buffers_after = self._get_buffer_count()
+        self.assertLessEqual(
+            buffers_after,
+            buffers_before + len(fragments),
+            "Buffer leak detected: before=%d, after=%d"
+            % (buffers_before, buffers_after),
+        )
+
+    def test_unsupported_proto_passthrough(self):
+        """GRE packets (unfragmented and fragmented) pass through SVR"""
+        payload = "z " * 500
+
+        # unfragmented GRE - unsupported L4 protocol must pass through
+        p = (
+            Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+            / IP(src=self.src_if.remote_ip4, dst=self.dst_if.remote_ip4)
+            / GRE()
+            / Raw(payload.encode())
+        )
+        buffers_before = self._get_buffer_count()
+        self.pg_enable_capture()
+        self.src_if.add_stream([p])
+        self.pg_start()
+        c = self.dst_if.get_capture(1)
+        self.assertEqual(len(c), 1)
+        self.assertEqual(c[0][IP].proto, p[IP].proto)
+        self.assertEqual(bytes(c[0][GRE]), bytes(p[GRE]))
+        self.assertEqual(bytes(c[0][Raw].load), payload.encode())
+
+        # fragmented GRE - reassembly must complete despite unsupported L4
+        p = (
+            Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+            / IP(
+                id=300,
+                src=self.src_if.remote_ip4,
+                dst=self.dst_if.remote_ip4,
+            )
+            / GRE()
+            / Raw(payload.encode())
+        )
+        fragments = fragment_rfc791(p, 300)
+        self.assertGreater(len(fragments), 1, "Expected fragments, got single packet")
+        self.pg_enable_capture()
+        self.src_if.add_stream(fragments)
+        self.pg_start()
+        c = self.dst_if.get_capture(len(fragments))
+        self.assertEqual(len(c), len(fragments))
+        for sent, recvd in zip(fragments, c):
+            self.assertEqual(sent[IP].proto, recvd[IP].proto)
+        buffers_after = self._get_buffer_count()
+        self.assertLessEqual(
+            buffers_after,
+            buffers_before + len(fragments),
+            "Buffer leak detected: before=%d, after=%d"
+            % (buffers_before, buffers_after),
+        )
+
 
 class TestIPv4MWReassembly(VppTestCase):
     """IPv4 Reassembly (multiple workers)"""
@@ -945,7 +1223,7 @@ class TestIPv4MWReassembly(VppTestCase):
     def setUpClass(cls):
         super().setUpClass()
 
-        cls.create_pg_interfaces(range(cls.vpp_worker_count + 1))
+        cls.create_pg_interfaces(range(cls.get_vpp_worker_count() + 1))
         cls.src_if = cls.pg0
         cls.send_ifs = cls.pg_interfaces[:-1]
         cls.dst_if = cls.pg_interfaces[-1]
@@ -1078,7 +1356,7 @@ class TestIPv4MWReassembly(VppTestCase):
             )
 
     def send_packets(self, packets):
-        for counter in range(self.vpp_worker_count):
+        for counter in range(self.get_vpp_worker_count()):
             if 0 == len(packets[counter]):
                 continue
             send_if = self.send_ifs[counter]
@@ -1097,19 +1375,19 @@ class TestIPv4MWReassembly(VppTestCase):
         # in first wave we send fragments which don't start at offset 0
         # then we send fragments with offset 0 on a different thread
         # then the rest of packets on a random thread
-        first_packets = [[] for n in range(self.vpp_worker_count)]
-        second_packets = [[] for n in range(self.vpp_worker_count)]
-        rest_of_packets = [[] for n in range(self.vpp_worker_count)]
+        first_packets = [[] for n in range(self.get_vpp_worker_count())]
+        second_packets = [[] for n in range(self.get_vpp_worker_count())]
+        rest_of_packets = [[] for n in range(self.get_vpp_worker_count())]
         for _, p in self.pkt_infos:
-            wi = randrange(self.vpp_worker_count)
+            wi = randrange(self.get_vpp_worker_count())
             second_packets[wi].append(p[0])
             if len(p) <= 1:
                 continue
             wi2 = wi
             while wi2 == wi:
-                wi2 = randrange(self.vpp_worker_count)
+                wi2 = randrange(self.get_vpp_worker_count())
             first_packets[wi2].append(p[1])
-            wi3 = randrange(self.vpp_worker_count)
+            wi3 = randrange(self.get_vpp_worker_count())
             rest_of_packets[wi3].extend(p[2:])
 
         self.pg_enable_capture()
@@ -1278,22 +1556,18 @@ class TestIPv6Reassembly(VppTestCase):
     def test_reassembly(self):
         """basic reassembly"""
 
-        self.pg_enable_capture()
-        self.src_if.add_stream(self.fragments_400)
-        self.pg_start()
-
-        packets = self.dst_if.get_capture(len(self.pkt_infos))
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, self.fragments_400)],
+            expect=[Expect(self.dst_if, len(self.pkt_infos))],
+        )[0].packets
         self.verify_capture(packets)
-        self.src_if.assert_nothing_captured()
 
         # run it all again to verify correctness
-        self.pg_enable_capture()
-        self.src_if.add_stream(self.fragments_400)
-        self.pg_start()
-
-        packets = self.dst_if.get_capture(len(self.pkt_infos))
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, self.fragments_400)],
+            expect=[Expect(self.dst_if, len(self.pkt_infos))],
+        )[0].packets
         self.verify_capture(packets)
-        self.src_if.assert_nothing_captured()
 
     def test_buffer_boundary(self):
         """fragment header crossing buffer boundary"""
@@ -1333,22 +1607,18 @@ class TestIPv6Reassembly(VppTestCase):
         fragments = list(self.fragments_400)
         fragments.reverse()
 
-        self.pg_enable_capture()
-        self.src_if.add_stream(fragments)
-        self.pg_start()
-
-        packets = self.dst_if.get_capture(len(self.pkt_infos))
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, fragments)],
+            expect=[Expect(self.dst_if, len(self.pkt_infos))],
+        )[0].packets
         self.verify_capture(packets)
-        self.src_if.assert_nothing_captured()
 
         # run it all again to verify correctness
-        self.pg_enable_capture()
-        self.src_if.add_stream(fragments)
-        self.pg_start()
-
-        packets = self.dst_if.get_capture(len(self.pkt_infos))
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, fragments)],
+            expect=[Expect(self.dst_if, len(self.pkt_infos))],
+        )[0].packets
         self.verify_capture(packets)
-        self.src_if.assert_nothing_captured()
 
     def test_random(self):
         """random order reassembly"""
@@ -1356,22 +1626,21 @@ class TestIPv6Reassembly(VppTestCase):
         fragments = list(self.fragments_400)
         shuffle(fragments)
 
-        self.pg_enable_capture()
-        self.src_if.add_stream(fragments)
-        self.pg_start()
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, fragments)],
+            expect=[Expect(self.dst_if, len(self.pkt_infos))],
+        )[0].packets
 
-        packets = self.dst_if.get_capture(len(self.pkt_infos))
         self.verify_capture(packets)
-        self.src_if.assert_nothing_captured()
 
         # run it all again to verify correctness
-        self.pg_enable_capture()
-        self.src_if.add_stream(fragments)
-        self.pg_start()
 
-        packets = self.dst_if.get_capture(len(self.pkt_infos))
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, fragments)],
+            expect=[Expect(self.dst_if, len(self.pkt_infos))],
+        )[0].packets
+
         self.verify_capture(packets)
-        self.src_if.assert_nothing_captured()
 
     def test_duplicates(self):
         """duplicate fragments"""
@@ -1383,13 +1652,11 @@ class TestIPv6Reassembly(VppTestCase):
             for _ in range(0, min(2, len(frags)))
         ]
 
-        self.pg_enable_capture()
-        self.src_if.add_stream(fragments)
-        self.pg_start()
-
-        packets = self.dst_if.get_capture(len(self.pkt_infos))
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, fragments)],
+            expect=[Expect(self.dst_if, len(self.pkt_infos))],
+        )[0].packets
         self.verify_capture(packets)
-        self.src_if.assert_nothing_captured()
 
     def test_long_fragment_chain(self):
         """long fragment chain"""
@@ -1437,15 +1704,13 @@ class TestIPv6Reassembly(VppTestCase):
             index for (index, _, frags) in self.pkt_infos if len(frags) > 1
         )
 
-        self.pg_enable_capture()
-        self.src_if.add_stream(fragments)
-        self.pg_start()
-
-        packets = self.dst_if.get_capture(
-            len(self.pkt_infos) - len(dropped_packet_indexes)
-        )
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, fragments)],
+            expect=[
+                Expect(self.dst_if, len(self.pkt_infos) - len(dropped_packet_indexes))
+            ],
+        )[0].packets
         self.verify_capture(packets, dropped_packet_indexes)
-        self.src_if.assert_nothing_captured()
 
     def test_overlap2(self):
         """overlapping fragments case #2"""
@@ -1469,15 +1734,13 @@ class TestIPv6Reassembly(VppTestCase):
             index for (index, _, frags) in self.pkt_infos if len(frags) > 1
         )
 
-        self.pg_enable_capture()
-        self.src_if.add_stream(fragments)
-        self.pg_start()
-
-        packets = self.dst_if.get_capture(
-            len(self.pkt_infos) - len(dropped_packet_indexes)
-        )
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, fragments)],
+            expect=[
+                Expect(self.dst_if, len(self.pkt_infos) - len(dropped_packet_indexes))
+            ],
+        )[0].packets
         self.verify_capture(packets, dropped_packet_indexes)
-        self.src_if.assert_nothing_captured()
 
     def test_timeout_inline(self):
         """timeout (inline)"""
@@ -1502,7 +1765,7 @@ class TestIPv6Reassembly(VppTestCase):
             len(self.pkt_infos) - len(dropped_packet_indexes)
         )
         self.verify_capture(packets, dropped_packet_indexes)
-        pkts = self.src_if._get_capture(1)
+        pkts = self.src_if._get_capture()
         for icmp in pkts:
             self.assertIn(ICMPv6TimeExceeded, icmp)
             self.assertIn(IPv6ExtHdrFragment, icmp)
@@ -1556,7 +1819,7 @@ class TestIPv6Reassembly(VppTestCase):
             len(self.pkt_infos) - len(dropped_packet_indexes)
         )
         self.verify_capture(packets, dropped_packet_indexes)
-        pkts = self.src_if._get_capture(1)
+        pkts = self.src_if._get_capture()
         for icmp in pkts:
             self.assertIn(ICMPv6TimeExceeded, icmp)
             self.assertIn(IPv6ExtHdrFragment, icmp)
@@ -1578,19 +1841,81 @@ class TestIPv6Reassembly(VppTestCase):
             is_ip6=1,
         )
 
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, self.fragments_400)],
+            expect=[
+                Expect(self.dst_if, len(self.pkt_infos) - len(dropped_packet_indexes))
+            ],
+        )[0].packets
+        self.verify_capture(packets, dropped_packet_indexes)
+
+    def test_duplicate_fragment_dos(self):
+        """duplicate fragments should not inflate fragment count"""
+
+        error_cnt_str = "/err/ip6-full-reassembly-feature/reass_fragment_chain_too_long"
+        error_cnt = self.statistics.get_err_counter(error_cnt_str)
+
+        self.vapi.ip_reassembly_set(
+            timeout_ms=1000000,
+            max_reassemblies=1000,
+            max_reassembly_length=3,
+            expire_walk_interval_ms=10000,
+            is_ip6=1,
+        )
+
+        # create a packet that fragments into exactly 3 pieces
+        p = (
+            Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+            / IPv6(src=self.src_if.remote_ip6, dst=self.dst_if.remote_ip6)
+            / UDP(sport=1234, dport=5678)
+            / Raw(b"X" * 1000)
+        )
+        frags = fragment_rfc8200(p, 1, 400)
+        self.assertEqual(len(frags), 3)
+
+        # send first fragment, then 10 duplicates, then remaining fragments
+        # with correct behavior: duplicates don't inflate fragments_n,
+        # reassembly completes successfully
+        duplicates = frags[0:1] * 10
+        packets = [frags[0]] + duplicates + frags[1:]
+
         self.pg_enable_capture()
-        self.src_if.add_stream(self.fragments_400)
+        self.src_if.add_stream(packets)
         self.pg_start()
 
-        packets = self.dst_if.get_capture(
-            len(self.pkt_infos) - len(dropped_packet_indexes)
+        self.dst_if.get_capture(1)
+        self.assert_error_counter_equal(error_cnt_str, error_cnt)
+
+    def test_one_byte_last_fragment(self):
+        """reassembly with 1-byte last fragment"""
+
+        error_cnt_str = "/err/ip6-full-reassembly-feature/reass_internal_error"
+        error_cnt = self.statistics.get_err_counter(error_cnt_str)
+
+        # fragment 1: offset=0, m=1, 8 bytes of UDP data
+        # fragment 2: offset=1 (=8 bytes), m=0, 1 byte of data
+        frag1 = (
+            Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+            / IPv6(src=self.src_if.remote_ip6, dst=self.dst_if.remote_ip6)
+            / IPv6ExtHdrFragment(id=3000, nh=17, offset=0, m=1)
+            / Raw(b"\x04\xd2\x16\x2e\x00\x09\x00\x00")
         )
-        self.verify_capture(packets, dropped_packet_indexes)
-        self.src_if.assert_nothing_captured()
+        frag2 = (
+            Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+            / IPv6(src=self.src_if.remote_ip6, dst=self.dst_if.remote_ip6)
+            / IPv6ExtHdrFragment(id=3000, nh=17, offset=1, m=0)
+            / Raw(b"X")
+        )
+
+        self.pg_enable_capture()
+        self.src_if.add_stream([frag1, frag2])
+        self.pg_start()
+
+        self.dst_if.get_capture(1)
+        self.assert_error_counter_equal(error_cnt_str, error_cnt)
 
     def test_missing_upper(self):
         """missing upper layer"""
-        optdata = "\x00" * 100
         p = (
             Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
             / IPv6(src=self.src_if.remote_ip6, dst=self.src_if.local_ip6)
@@ -1764,6 +2089,77 @@ class TestIPv6Reassembly(VppTestCase):
         self.send_and_assert_no_replies(self.src_if, frags)
         self.vapi.ip_local_reass_enable_disable(enable_ip6=True)
 
+    def _get_buffers_used(self):
+        r = self.vapi.cli_return_response("show buffers")
+        self.assertTrue(r.retval == 0)
+        return int(r.reply.strip().split("\n")[-1].split()[-1])
+
+    def test_invalid_overlap(self):
+        """invalid overlapping fragments"""
+        error_cnt_str = "/err/ip6-full-reassembly-feature/reass_overlapping_fragment"
+        error_cnt = self.statistics.get_err_counter(error_cnt_str)
+        bufs_before = self._get_buffers_used()
+
+        # For each pair: frag1 starts a reassembly (range [0,199]), frag2
+        # has the same id and offset but shorter payload (range [0,191]),
+        # reliably triggering REASS_OVERLAPPING_FRAGMENT.
+        num_pairs = 50
+        fragments = []
+        for i in range(num_pairs):
+            frag1 = (
+                Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+                / IPv6(src=self.src_if.remote_ip6, dst=self.dst_if.remote_ip6)
+                / IPv6ExtHdrFragment(id=i, nh=17, offset=0, m=1)
+                / Raw(b"X" * 200)
+            )
+            frag2 = (
+                Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+                / IPv6(src=self.src_if.remote_ip6, dst=self.dst_if.remote_ip6)
+                / IPv6ExtHdrFragment(id=i, nh=17, offset=0, m=1)
+                / Raw(b"Y" * 192)
+            )
+            fragments.extend([frag1, frag2])
+
+        self.send_and_assert_no_replies(self.src_if, fragments)
+        self.assert_error_counter_equal(error_cnt_str, error_cnt + num_pairs)
+
+        bufs_after = self._get_buffers_used()
+        self.assertGreaterEqual(
+            bufs_before,
+            bufs_after,
+            "Buffer leak detected: %d used before, %d after"
+            % (bufs_before, bufs_after),
+        )
+
+    def test_invalid_frag_len(self):
+        """invalid fragment length"""
+        error_cnt_str = "/err/ip6-full-reassembly-feature/reass_invalid_frag_len"
+        error_cnt = self.statistics.get_err_counter(error_cnt_str)
+        bufs_before = self._get_buffers_used()
+
+        # Each fragment has a fragment header but no payload after it, so
+        # fragment_length == 0, triggering REASS_INVALID_FRAG_LEN.
+        num_frags = 50
+        fragments = []
+        for i in range(num_frags):
+            frag = (
+                Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+                / IPv6(src=self.src_if.remote_ip6, dst=self.dst_if.remote_ip6)
+                / IPv6ExtHdrFragment(id=i, nh=17, offset=0, m=1)
+            )
+            fragments.append(frag)
+
+        self.send_and_assert_no_replies(self.src_if, fragments)
+        self.assert_error_counter_equal(error_cnt_str, error_cnt + num_frags)
+
+        bufs_after = self._get_buffers_used()
+        self.assertGreaterEqual(
+            bufs_before,
+            bufs_after,
+            "Buffer leak detected: %d used before, %d after"
+            % (bufs_before, bufs_after),
+        )
+
 
 class TestIPv6MWReassembly(VppTestCase):
     """IPv6 Reassembly (multiple workers)"""
@@ -1774,7 +2170,7 @@ class TestIPv6MWReassembly(VppTestCase):
     def setUpClass(cls):
         super().setUpClass()
 
-        cls.create_pg_interfaces(range(cls.vpp_worker_count + 1))
+        cls.create_pg_interfaces(range(cls.get_vpp_worker_count() + 1))
         cls.src_if = cls.pg0
         cls.send_ifs = cls.pg_interfaces[:-1]
         cls.dst_if = cls.pg_interfaces[-1]
@@ -1909,7 +2305,7 @@ class TestIPv6MWReassembly(VppTestCase):
             )
 
     def send_packets(self, packets):
-        for counter in range(self.vpp_worker_count):
+        for counter in range(self.get_vpp_worker_count()):
             if 0 == len(packets[counter]):
                 continue
             send_if = self.send_ifs[counter]
@@ -1928,19 +2324,19 @@ class TestIPv6MWReassembly(VppTestCase):
         # in first wave we send fragments which don't start at offset 0
         # then we send fragments with offset 0 on a different thread
         # then the rest of packets on a random thread
-        first_packets = [[] for n in range(self.vpp_worker_count)]
-        second_packets = [[] for n in range(self.vpp_worker_count)]
-        rest_of_packets = [[] for n in range(self.vpp_worker_count)]
+        first_packets = [[] for n in range(self.get_vpp_worker_count())]
+        second_packets = [[] for n in range(self.get_vpp_worker_count())]
+        rest_of_packets = [[] for n in range(self.get_vpp_worker_count())]
         for _, p in self.pkt_infos:
-            wi = randrange(self.vpp_worker_count)
+            wi = randrange(self.get_vpp_worker_count())
             second_packets[wi].append(p[0])
             if len(p) <= 1:
                 continue
             wi2 = wi
             while wi2 == wi:
-                wi2 = randrange(self.vpp_worker_count)
+                wi2 = randrange(self.get_vpp_worker_count())
             first_packets[wi2].append(p[1])
-            wi3 = randrange(self.vpp_worker_count)
+            wi3 = randrange(self.get_vpp_worker_count())
             rest_of_packets[wi3].extend(p[2:])
 
         self.pg_enable_capture()
@@ -2134,7 +2530,7 @@ class TestIPv6SVReassembly(VppTestCase):
         self.pg_enable_capture()
         self.src_if.add_stream(fragments[0:2])
         self.pg_start()
-        self.logger.debug(self.vapi.ppcli("show ip4-sv-reassembly details"))
+        self.logger.debug(self.vapi.ppcli("show ip6-sv-reassembly details"))
         self.logger.debug(self.vapi.ppcli("show buffers"))
         self.logger.debug(self.vapi.ppcli("show trace"))
         c = self.dst_if.get_capture(2)
@@ -2256,6 +2652,263 @@ class TestIPv6SVReassembly(VppTestCase):
         )
 
         self.send_and_assert_no_replies(self.pg0, [pkt], self.pg0)
+
+    def _get_buffers_used(self):
+        r = self.vapi.cli_return_response("show buffers")
+        self.assertTrue(r.retval == 0)
+        return int(r.reply.strip().split("\n")[-1].split()[-1])
+
+    def test_extended_clone_buffer_leak(self):
+        """extended SV reassembly: duplicate first fragment must not leak clone buffer"""
+
+        self.vapi.cli("set ip reassembly extended ip6 on")
+
+        self.vapi.ip_reassembly_set(
+            timeout_ms=100,
+            max_reassemblies=1000,
+            max_reassembly_length=1000,
+            type=VppEnum.vl_api_ip_reass_type_t.IP_REASS_TYPE_SHALLOW_VIRTUAL,
+            is_ip6=1,
+            expire_walk_interval_ms=50,
+        )
+
+        bufs_before = self._get_buffers_used()
+
+        # send many reassemblies where the first fragment arrives twice,
+        # triggering a second clone - the old clone must be freed
+        num_flows = 50
+        fragments = []
+        for i in range(num_flows):
+            # first fragment (offset=0, m=1) - triggers clone
+            frag1 = (
+                Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+                / IPv6(src=self.src_if.remote_ip6, dst=self.dst_if.remote_ip6)
+                / IPv6ExtHdrFragment(id=5000 + i, nh=17, offset=0, m=1)
+                / Raw(b"\x04\xd2\x16\x2e\x00\xd0\x00\x00" + b"X" * 200)
+            )
+            # duplicate first fragment - should free old clone before new one
+            frag1_dup = frag1.copy()
+            fragments.extend([frag1, frag1_dup])
+
+        self.pg_enable_capture()
+        self.src_if.add_stream(fragments)
+        self.pg_start()
+        # in extended mode, need both first and last to forward, so these
+        # stay cached; don't expect captures
+        self.logger.debug(self.vapi.ppcli("show ip6-sv-reassembly details"))
+
+        # wait for timeout to expire all reassemblies (frees clone buffers)
+        self.virtual_sleep(0.25)
+
+        bufs_after = self._get_buffers_used()
+        self.assertGreaterEqual(
+            bufs_before,
+            bufs_after,
+            "Buffer leak detected: %d used before, %d after"
+            % (bufs_before, bufs_after),
+        )
+
+        self.vapi.cli("set ip reassembly extended ip6 off")
+
+    def test_truncated_ext_header_chain(self):
+        """hop-by-hop options followed by truncated fragment header"""
+
+        IP_PROTOCOL_IP6_FRAGMENT_HEADER = 44
+
+        # 8-byte Hop-by-Hop header: next = Fragment Header, Hdr Ext Len = 0
+        # Followed by 1-byte (truncated) Fragment Header
+        hbh = struct.pack("BB", IP_PROTOCOL_IP6_FRAGMENT_HEADER, 0) + b"\x00" * 7
+
+        pkt = (
+            Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+            / IPv6(
+                src=self.src_if.remote_ip6,
+                dst=self.dst_if.remote_ip6,
+                nh="Hop-by-Hop Option Header",
+            )
+            / Raw(load=hbh)
+        )
+
+        rx = self.send_and_expect(
+            self.src_if,
+            [pkt],
+            self.src_if,
+        )
+        self.assertIn(ICMPv6ParamProblem, rx[0])
+        self.assertEqual(rx[0][ICMPv6ParamProblem].code, 0)
+
+    def _get_buffer_count(self):
+        """Get the number of allocated buffers from 'show buffers'"""
+        output = self.vapi.ppcli("show buffers")
+        # Parse the total buffer count from output like "Total buffers: 1234"
+        for line in output.split("\n"):
+            if "Total buffers:" in line:
+                return int(line.split(":")[1].strip())
+        return 0
+
+    def test_l4_protocol_sctp(self):
+        """SCTP packets pass through IPv6 SVR"""
+        payload = "a " * 800
+
+        p = (
+            Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+            / IPv6(src=self.src_if.remote_ip6, dst=self.dst_if.remote_ip6)
+            / SCTP(sport=21, dport=22)
+            / Raw(payload.encode())
+        )
+        fragments = fragment_rfc8200(p, 100, 1400)
+        self.assertGreater(len(fragments), 1, "Expected fragments, got single packet")
+
+        buffers_before = self._get_buffer_count()
+        self.pg_enable_capture()
+        self.src_if.add_stream(fragments)
+        self.pg_start()
+        c = self.dst_if.get_capture(len(fragments))
+        self.assertEqual(len(c), len(fragments))
+        for sent, recvd in zip(fragments, c):
+            self.assertEqual(sent[IPv6].src, recvd[IPv6].src)
+            self.assertEqual(sent[IPv6].dst, recvd[IPv6].dst)
+        buffers_after = self._get_buffer_count()
+        self.assertLessEqual(
+            buffers_after,
+            buffers_before + len(fragments),
+            "Buffer leak detected: before=%d, after=%d"
+            % (buffers_before, buffers_after),
+        )
+
+    def test_l4_protocol_dccp(self):
+        """DCCP packets pass through IPv6 SVR"""
+        # DCCP protocol number is 33
+        # Scapy has no DCCP layer, so we use Raw.
+        dccp_header = b"\x04\xd2\x12\x34" + b"\x00" * 4
+        payload = "b " * 800
+
+        p = (
+            Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+            / IPv6(
+                src=self.src_if.remote_ip6,
+                dst=self.dst_if.remote_ip6,
+                nh=33,  # DCCP
+            )
+            / Raw(dccp_header + payload.encode())
+        )
+        fragments = fragment_rfc8200(p, identification=200, fragsize=1400)
+        self.assertGreater(len(fragments), 1, "Expected fragments, got single packet")
+
+        buffers_before = self._get_buffer_count()
+        self.pg_enable_capture()
+        self.src_if.add_stream(fragments)
+        self.pg_start()
+        c = self.dst_if.get_capture(len(fragments))
+        self.assertEqual(len(c), len(fragments))
+        for sent, recvd in zip(fragments, c):
+            self.assertEqual(sent[IPv6].src, recvd[IPv6].src)
+            self.assertEqual(sent[IPv6].dst, recvd[IPv6].dst)
+        buffers_after = self._get_buffer_count()
+        self.assertLessEqual(
+            buffers_after,
+            buffers_before + len(fragments),
+            "Buffer leak detected: before=%d, after=%d"
+            % (buffers_before, buffers_after),
+        )
+
+    def test_l4_protocol_udplite(self):
+        """UDP-Lite packets pass through IPv6 SVR"""
+        # UDP-Lite protocol number is 136
+        # Scapy has no UDPLite layer, so we use Raw.
+        udplite_header = b"\x05\xdd\x06\xde" + b"\x00\x80" + b"\x00\x08"
+        payload = "c " * 800
+
+        p = (
+            Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+            / IPv6(
+                src=self.src_if.remote_ip6,
+                dst=self.dst_if.remote_ip6,
+                nh=136,  # UDP-Lite
+            )
+            / Raw(udplite_header + payload.encode())
+        )
+        fragments = fragment_rfc8200(p, identification=300, fragsize=1400)
+        self.assertGreater(len(fragments), 1, "Expected fragments, got single packet")
+
+        buffers_before = self._get_buffer_count()
+        self.pg_enable_capture()
+        self.src_if.add_stream(fragments)
+        self.pg_start()
+        c = self.dst_if.get_capture(len(fragments))
+        self.assertEqual(len(c), len(fragments))
+        for sent, recvd in zip(fragments, c):
+            self.assertEqual(sent[IPv6].src, recvd[IPv6].src)
+            self.assertEqual(sent[IPv6].dst, recvd[IPv6].dst)
+        buffers_after = self._get_buffer_count()
+        self.assertLessEqual(
+            buffers_after,
+            buffers_before + len(fragments),
+            "Buffer leak detected: before=%d, after=%d"
+            % (buffers_before, buffers_after),
+        )
+
+    def test_unsupported_proto_passthrough(self):
+        """GRE and ICMPv6 ND packets pass through IPv6 SVR"""
+        payload = "w " * 800
+
+        # unfragmented GRE - unsupported L4 protocol must pass through
+        p = (
+            Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+            / IPv6(src=self.src_if.remote_ip6, dst=self.dst_if.remote_ip6)
+            / GRE()
+            / Raw(payload.encode())
+        )
+        buffers_before = self._get_buffer_count()
+        self.pg_enable_capture()
+        self.src_if.add_stream([p])
+        self.pg_start()
+        c = self.dst_if.get_capture(1)
+        self.assertEqual(len(c), 1)
+        self.assertEqual(c[0][IPv6].nh, p[IPv6].nh)
+        self.assertEqual(bytes(c[0][Raw].load), payload.encode())
+
+        # unfragmented ICMPv6 router solicitation - unsupported ICMP6 type
+        # (non-echo, non-error) must pass through
+        p = (
+            Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+            / IPv6(src=self.src_if.remote_ip6, dst=self.dst_if.remote_ip6)
+            / ICMPv6ND_RS()
+        )
+        self.pg_enable_capture()
+        self.src_if.add_stream([p])
+        self.pg_start()
+        c = self.dst_if.get_capture(1)
+        self.assertEqual(len(c), 1)
+        self.assertEqual(c[0][IPv6].nh, p[IPv6].nh)
+
+        # fragmented GRE - reassembly must complete despite unsupported L4
+        p = (
+            Ether(dst=self.src_if.local_mac, src=self.src_if.remote_mac)
+            / IPv6(
+                src=self.src_if.remote_ip6,
+                dst=self.dst_if.remote_ip6,
+                nh=47,  # GRE
+            )
+            / GRE()
+            / Raw(payload.encode())
+        )
+        fragments = fragment_rfc8200(p, identification=300, fragsize=1400)
+        self.assertGreater(len(fragments), 1, "Expected fragments, got single packet")
+        self.pg_enable_capture()
+        self.src_if.add_stream(fragments)
+        self.pg_start()
+        c = self.dst_if.get_capture(len(fragments))
+        self.assertEqual(len(c), len(fragments))
+        for sent, recvd in zip(fragments, c):
+            self.assertEqual(recvd[IPv6].nh, 44)  # fragment header
+        buffers_after = self._get_buffer_count()
+        self.assertLessEqual(
+            buffers_after,
+            buffers_before + len(fragments),
+            "Buffer leak detected: before=%d, after=%d"
+            % (buffers_before, buffers_after),
+        )
 
 
 class TestIPv4ReassemblyLocalNode(VppTestCase):
@@ -2545,7 +3198,7 @@ class TestFIFReassembly(VppTestCase):
             # doesn't matter how it's initialized. This is to ensure that
             # reassembled packet is not > 9000 bytes, so that it's not dropped
             p = (
-                Ether()
+                Ether(src="00:00:00:00:00:01", dst="00:00:00:00:00:02")
                 / IP(id=i, src=self.src_if.remote_ip4, dst=self.dst_if.remote_ip4)
                 / UDP(sport=1234, dport=5678)
                 / Raw(payload)
@@ -2572,13 +3225,10 @@ class TestFIFReassembly(VppTestCase):
             x for p in encapped_fragments for x in fragment_rfc791(p, 200)
         ]
 
-        self.src_if.add_stream(fragmented_encapped_fragments)
-
-        self.pg_enable_capture(self.pg_interfaces)
-        self.pg_start()
-
-        self.src_if.assert_nothing_captured()
-        packets = self.dst_if.get_capture(len(self._packet_infos))
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, fragmented_encapped_fragments)],
+            expect=[Expect(self.dst_if, len(self._packet_infos))],
+        )[0].packets
         self.verify_capture(packets, IP)
 
         # TODO remove gre vpp config by hand until VppIpRoute gets fixed
@@ -2622,7 +3272,7 @@ class TestFIFReassembly(VppTestCase):
             # doesn't matter how it's initialized. This is to ensure that
             # reassembled packet is not > 9000 bytes, so that it's not dropped
             p = (
-                Ether()
+                Ether(src="00:00:00:00:00:01", dst="00:00:00:00:00:02")
                 / IPv6(src=self.src_if.remote_ip6, dst=self.dst_if.remote_ip6)
                 / UDP(sport=1234, dport=5678)
                 / Raw(payload)
@@ -2657,13 +3307,10 @@ class TestFIFReassembly(VppTestCase):
             )
         ]
 
-        self.src_if.add_stream(fragmented_encapped_fragments)
-
-        self.pg_enable_capture(self.pg_interfaces)
-        self.pg_start()
-
-        self.src_if.assert_nothing_captured()
-        packets = self.dst_if.get_capture(len(self._packet_infos))
+        packets = self.send_and_expect_multi(
+            send=[Send(self.src_if, fragmented_encapped_fragments)],
+            expect=[Expect(self.dst_if, len(self._packet_infos))],
+        )[0].packets
         self.verify_capture(packets, IPv6)
 
         # TODO remove gre vpp config by hand until VppIpRoute gets fixed

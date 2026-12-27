@@ -1,39 +1,7 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Copyright (c) 2001, 2002, 2003 Eliot Dresselhaus
  */
-/*
-  Copyright (c) 2001, 2002, 2003 Eliot Dresselhaus
-
-  Permission is hereby granted, free of charge, to any person obtaining
-  a copy of this software and associated documentation files (the
-  "Software"), to deal in the Software without restriction, including
-  without limitation the rights to use, copy, modify, merge, publish,
-  distribute, sublicense, and/or sell copies of the Software, and to
-  permit persons to whom the Software is furnished to do so, subject to
-  the following conditions:
-
-  The above copyright notice and this permission notice shall be
-  included in all copies or substantial portions of the Software.
-
-  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-*/
 
 #ifndef included_clib_h
 #define included_clib_h
@@ -193,6 +161,41 @@
 #define CLIB_MEMORY_STORE_BARRIER() __builtin_ia32_sfence ()
 #else
 #define CLIB_MEMORY_STORE_BARRIER() __sync_synchronize ()
+#endif
+
+/*
+ * DMA barriers order accesses to coherent, cacheable memory shared with a
+ * DMA device.  They do not perform cache maintenance, change cacheability or
+ * make non-coherent DMA memory visible to either the CPU or the device.
+ */
+
+/* Order DMA device writes before subsequent CPU reads. */
+#if defined(__aarch64__)
+#define CLIB_DMA_RMB() asm volatile ("dmb oshld" ::: "memory")
+#elif defined(__x86_64__)
+#define CLIB_DMA_RMB() CLIB_COMPILER_BARRIER ()
+#else
+#define CLIB_DMA_RMB() CLIB_MEMORY_BARRIER ()
+#endif
+
+/* Order CPU writes published to a DMA device before a following store. */
+#if defined(__aarch64__)
+#define CLIB_DMA_WMB() asm volatile ("dmb oshst" ::: "memory")
+#elif defined(__x86_64__)
+#define CLIB_DMA_WMB() CLIB_COMPILER_BARRIER ()
+#else
+#define CLIB_DMA_WMB() CLIB_MEMORY_STORE_BARRIER ()
+#endif
+
+/*
+ * Order preceding normal-memory stores before a following MMIO write.  MMIO
+ * is device/uncached memory and its accesses may have side effects; this
+ * barrier does not make it interchangeable with DMA memory.
+ */
+#if defined(__aarch64__)
+#define CLIB_MMIO_WMB() asm volatile ("dmb oshst" ::: "memory")
+#else
+#define CLIB_MMIO_WMB() CLIB_MEMORY_STORE_BARRIER ()
 #endif
 
 /* Arranges for function to be called before main. */
@@ -395,11 +398,3 @@ void qsort (void *base, uword n, uword size,
 
 #include <vppinfra/byte_order.h>
 #endif /* included_clib_h */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

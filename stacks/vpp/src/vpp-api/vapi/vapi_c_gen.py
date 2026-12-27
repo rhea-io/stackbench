@@ -475,8 +475,7 @@ class CMessage(Message):
         )
 
     def get_verify_msg_size_func_def(self):
-        return inspect.cleandoc(
-            f"""
+        return inspect.cleandoc(f"""
             {self.get_verify_msg_size_func_decl()}
             {{
               if (sizeof({self.get_c_name()}) > buf_size)
@@ -495,8 +494,7 @@ class CMessage(Message):
                 }}
               return 0;
             }}
-        """
-        )
+        """)
 
     def get_c_def(self):
         if self.has_payload():
@@ -671,23 +669,25 @@ class CMessage(Message):
     def get_op_func_def(self):
         param_check_lines = ["  if (!msg || !reply_callback) {"]
         store_request_lines = [
-            "    vapi_store_request(ctx, req_context, %s, %s, "
+            "    vapi_store_request(ctx, req_context, %s, %s,"
             % (
                 self.reply.get_msg_id_name(),
                 "VAPI_REQUEST_DUMP" if self.reply_is_stream else "VAPI_REQUEST_REG",
             ),
             "                       (vapi_cb_t)reply_callback, reply_callback_ctx);",
         ]
+        need_store_requests = 1
         if self.has_stream_msg:
             param_check_lines = [
                 "  if (!msg || !reply_callback || !details_callback) {"
             ]
             store_request_lines = [
-                f"    vapi_store_request(ctx, req_context, {self.stream_msg.get_msg_id_name()}, VAPI_REQUEST_STREAM, ",
+                f"    vapi_store_request(ctx, req_context, {self.stream_msg.get_msg_id_name()}, VAPI_REQUEST_STREAM,",
                 "                       (vapi_cb_t)details_callback, details_callback_ctx);",
-                f"    vapi_store_request(ctx, req_context, {self.reply.get_msg_id_name()}, VAPI_REQUEST_REG, ",
+                f"    vapi_store_request(ctx, req_context, {self.reply.get_msg_id_name()}, VAPI_REQUEST_REG,",
                 "                       (vapi_cb_t)reply_callback, reply_callback_ctx);",
             ]
+            need_store_requests = 2
 
         return "\n".join(
             [
@@ -698,7 +698,8 @@ class CMessage(Message):
             + [
                 "    return VAPI_EINVAL;",
                 "  }",
-                "  if (vapi_is_nonblocking(ctx) && vapi_requests_full(ctx)) {",
+                "  if (vapi_is_nonblocking(ctx) && vapi_get_request_count(ctx) + %s > vapi_get_max_request_count(ctx)) {"
+                % need_store_requests,
                 "    return VAPI_EAGAIN;",
                 "  }",
                 "  vapi_error_e rv;",
@@ -847,11 +848,15 @@ def emit_definition(parser, json_file, emitted, o):
             and o not in parser.aliases_by_json[json_file]
         ):
             return
-        guard = "defined_%s" % o.get_c_name()
-        print("#ifndef %s" % guard)
-        print("#define %s" % guard)
+        type_guard = "__vapi_def_defined_%s" % o.get_c_name()
+        print("#ifndef %s" % type_guard)
+        print("#define %s" % type_guard)
         print("%s" % o.get_c_def())
         print("")
+        print("#ifndef VAPI_EMIT_TYPES_ONLY")
+        code_guard = "__vapi_code_defined_%s" % o.get_c_name()
+        print("#ifndef %s" % code_guard)
+        print("#define %s" % code_guard)
         function_attrs = "static inline "
         if o.name in parser.messages_by_json[json_file]:
             if o.has_payload():
@@ -880,6 +885,8 @@ def emit_definition(parser, json_file, emitted, o):
             print("%s%s" % (function_attrs, o.get_swap_to_be_func_def()))
             print("")
             print("%s%s" % (function_attrs, o.get_swap_to_host_func_def()))
+        print("#endif")  # code_guard
+        print("#endif")  # VAPI_EMIT_TYPES_ONLY
         print("#endif")
         print("")
     emitted.append(o)
@@ -926,10 +933,12 @@ def gen_json_unified_header(parser, logger, j, io, name):
 
     if name == "memclnt.api.vapi.h":
         print("")
+        print("#ifndef VAPI_EMIT_TYPES_ONLY")
         print(
             "static inline vapi_error_e vapi_send_with_control_ping "
             "(vapi_ctx_t ctx, void * msg, u32 context);"
         )
+        print("#endif")
     elif name == "vlib.api.vapi.h":
         print("#include <vapi/memclnt.api.vapi.h>")
     else:
@@ -940,7 +949,11 @@ def gen_json_unified_header(parser, logger, j, io, name):
     print("")
     print(
         "#define DEFINE_VAPI_MSG_IDS_%s\\"
-        % f.replace(".", "_").replace("/", "_").replace("-", "_").upper()
+        % f.replace(".", "_")
+        .replace("/", "_")
+        .replace("-", "_")
+        .replace("+", "_")
+        .upper()
     )
     print(
         "\\\n".join(
@@ -981,7 +994,9 @@ vapi_send_with_control_ping (vapi_ctx_t ctx, void *msg, u32 context)
   return vapi_send2 (ctx, msg, ping);
 }
 """
+        print("#ifndef VAPI_EMIT_TYPES_ONLY")
         print("%s" % vapi_send_with_control_ping_function)
+        print("#endif")
         print("")
 
     print("#ifdef __cplusplus")

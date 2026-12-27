@@ -1,19 +1,8 @@
-/*
- * esp_encrypt.c : IPSec ESP encrypt node
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
+/* esp_encrypt.c : IPSec ESP encrypt node */
 
 #include <vnet/ipsec/ipsec.h>
 #include <vnet/ipsec/ipsec_sa.h>
@@ -34,23 +23,6 @@ static char *ipsec_handoff_error_strings[] = {
   foreach_ipsec_handoff_error
 #undef _
 };
-
-typedef struct ipsec_handoff_trace_t_
-{
-  u32 next_worker_index;
-} ipsec_handoff_trace_t;
-
-static u8 *
-format_ipsec_handoff_trace (u8 * s, va_list * args)
-{
-  CLIB_UNUSED (vlib_main_t * vm) = va_arg (*args, vlib_main_t *);
-  CLIB_UNUSED (vlib_node_t * node) = va_arg (*args, vlib_node_t *);
-  ipsec_handoff_trace_t *t = va_arg (*args, ipsec_handoff_trace_t *);
-
-  s = format (s, "next-worker %d", t->next_worker_index);
-
-  return s;
-}
 
 /* do worker handoff based on thread_index in NAT HA protcol header */
 static_always_inline uword
@@ -132,8 +104,8 @@ ipsec_handoff (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
       b += 1;
     }
 
-  n_enq = vlib_buffer_enqueue_to_thread (vm, node, fq_index, from,
-					 thread_indices, frame->n_vectors, 1);
+  n_enq =
+    vlib_buffer_enqueue_to_thread (vm, node, fq_index, from, thread_indices, frame->n_vectors);
 
   if (n_enq < frame->n_vectors)
     vlib_node_increment_counter (vm, node->node_index,
@@ -415,11 +387,3 @@ VLIB_REGISTER_NODE (ah6_decrypt_handoff) = {
     [0] = "error-drop",
   },
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef SRC_VNET_TCP_TCP_DEBUG_H_
@@ -154,13 +144,12 @@ typedef enum tcp_evt_to_grp_
 void tcp_evt_track_register (elog_track_t * et);
 void tcp_debug_init (void);
 
-#define TCP_DECLARE_ETD(_tc, _e, _size)					\
-struct									\
-{									\
-  u32 data[_size];							\
-} * ed;									\
-ed = ELOG_TRACK_DATA (&vlib_global_main.elog_main, _e, 			\
-                      _tc->c_elog_track)				\
+#define TCP_DECLARE_ETD(_tc, _e, _size)                                       \
+  struct                                                                      \
+  {                                                                           \
+    u32 data[_size];                                                          \
+  } *ed;                                                                      \
+  ed = ELOG_TRACK_DATA (vlib_get_elog_main (), _e, _tc->c_elog_track)
 
 /*
  * Event handlers definitions
@@ -289,17 +278,17 @@ ed = ELOG_TRACK_DATA (&vlib_global_main.elog_main, _e, 			\
   TCP_EVT_STATE_CHANGE_HANDLER(_tc);					\
 }
 
-#define TCP_EVT_UNBIND_HANDLER(_tc, ...)				\
-{									\
-  TCP_EVT_DEALLOC_HANDLER(_tc);						\
-  ELOG_TYPE_DECLARE (_e) =						\
-  {									\
-    .format = "unbind: listener %d",					\
-  };									\
-  TCP_DECLARE_ETD(_tc, _e, 1);						\
-  ed->data[0] = _tc->c_c_index;						\
-  TCP_EVT_DEALLOC_HANDLER(_tc);						\
-}
+#define TCP_EVT_UNBIND_HANDLER(_tc, ...)                                      \
+  {                                                                           \
+    if (_tc->c_elog_track.name == 0)                                          \
+      TCP_EVT_INIT_HANDLER (_tc, 1);                                          \
+    ELOG_TYPE_DECLARE (_e) = {                                                \
+      .format = "unbind: listener %d",                                        \
+    };                                                                        \
+    TCP_DECLARE_ETD (_tc, _e, 1);                                             \
+    ed->data[0] = _tc->c_c_index;                                             \
+    TCP_EVT_DEALLOC_HANDLER (_tc);                                            \
+  }
 
 #define TCP_EVT_DELETE_HANDLER(_tc, ...)				\
 {									\
@@ -463,19 +452,19 @@ if (_tc)								\
   ed->data[4] = _tc->rcv_nxt - _tc->irs;				\
 }
 
-#define TCP_EVT_TIMER_POP_HANDLER(_tc_index, _timer_id, ...)            \
-{                                                               	\
-  tcp_connection_t *_tc;                                        	\
-  if (_timer_id == TCP_TIMER_RETRANSMIT_SYN)                        	\
-    {                                                           	\
-      _tc = tcp_half_open_connection_get (_tc_index);           	\
-    }                                                           	\
-  else                                                          	\
-    {                                                           	\
-      u32 _thread_index = vlib_get_thread_index ();                 	\
-      _tc = tcp_connection_get (_tc_index, _thread_index);      	\
-    }                                                           	\
-  ELOG_TYPE_DECLARE (_e) =                                      	\
+#define TCP_EVT_TIMER_POP_HANDLER(_tc_index, _timer_id, ...)                                       \
+  {                                                                                                \
+    tcp_connection_t *_tc;                                                                         \
+    if (_timer_id == TCP_TIMER_RETRANSMIT_SYN)                                                     \
+      {                                                                                            \
+	_tc = tcp_ho_connection_get_if_valid (_tc_index);                                          \
+      }                                                                                            \
+    else                                                                                           \
+      {                                                                                            \
+	u32 _thread_index = vlib_get_thread_index ();                                              \
+	_tc = tcp_connection_get_if_valid (_tc_index, _thread_index);                              \
+      }                                                                                            \
+    ELOG_TYPE_DECLARE (_e) =                                      	\
   {                                                             	\
     .format = "timer-pop: %s cidx %u sidx %u",                  	\
     .format_args = "t4i4i4",                                      	\
@@ -490,20 +479,19 @@ if (_tc)								\
       "establish",                                              	\
       "establish-ao",                                              	\
     },                                                          	\
-  };                                                            	\
-  if (_tc)								\
-    {									\
-      TCP_DECLARE_ETD(_tc, _e, 3);                                      \
-      ed->data[0] = _timer_id;                                      	\
-      ed->data[1] = _tc->c_c_index;                                    	\
-      ed->data[2] = _tc->c_s_index;                                    	\
-    }									\
-  else									\
-    {									\
-      clib_warning ("pop %d for unexisting connection %d", _timer_id,	\
-		    _tc_index);						\
-    }									\
-}
+  };                               \
+    if (_tc)                                                                                       \
+      {                                                                                            \
+	TCP_DECLARE_ETD (_tc, _e, 3);                                                              \
+	ed->data[0] = _timer_id;                                                                   \
+	ed->data[1] = _tc->c_c_index;                                                              \
+	ed->data[2] = _tc->c_s_index;                                                              \
+      }                                                                                            \
+    else                                                                                           \
+      {                                                                                            \
+	clib_warning ("pop %d for unexisting connection %d", _timer_id, _tc_index);                \
+      }                                                                                            \
+  }
 
 #else
 #define TCP_EVT_SYN_SENT_HANDLER(_tc, ...)
@@ -609,20 +597,19 @@ if (_av > 0) 								\
   ed->data[4] = _tc->snd_wnd;						\
 }
 
-#define TCP_EVT_ACK_RCVD_HANDLER(_tc, ...)				\
-{									\
-  ELOG_TYPE_DECLARE (_e) =						\
-  {									\
-    .format = "ack-rx: %u snd_una %u snd_wnd %u cwnd %u inflight %u",	\
-    .format_args = "i4i4i4i4i4",					\
-  };									\
-  TCP_DECLARE_ETD(_tc, _e, 5);						\
-  ed->data[0] = _tc->bytes_acked;					\
-  ed->data[1] = _tc->snd_una - _tc->iss;				\
-  ed->data[2] = _tc->snd_wnd;						\
-  ed->data[3] = _tc->cwnd;						\
-  ed->data[4] = tcp_flight_size(_tc);					\
-}
+#define TCP_EVT_ACK_RCVD_HANDLER(_tc, _ac, ...)                                                    \
+  {                                                                                                \
+    ELOG_TYPE_DECLARE (_e) = {                                                                     \
+      .format = "ack-rx: %u snd_una %u snd_wnd %u cwnd %u inflight %u",                            \
+      .format_args = "i4i4i4i4i4",                                                                 \
+    };                                                                                             \
+    TCP_DECLARE_ETD (_tc, _e, 5);                                                                  \
+    ed->data[0] = _ac->bytes_acked;                                                                \
+    ed->data[1] = _tc->snd_una - _tc->iss;                                                         \
+    ed->data[2] = _tc->snd_wnd;                                                                    \
+    ed->data[3] = _tc->cwnd;                                                                       \
+    ed->data[4] = tcp_flight_size (_tc);                                                           \
+  }
 
 #define TCP_EVT_PKTIZE_HANDLER(_tc, ...)				\
 {									\
@@ -797,39 +784,37 @@ if (_av > 0) 								\
   ed->data[0] = _tc->snd_una - _tc->iss;				\
   ed->data[1] = _tc->snd_nxt - _tc->iss;				\
 }
-#define TCP_EVT_CC_SCOREBOARD_HANDLER(_tc, ...)				\
-{									\
-if (TCP_DEBUG_CC > 1 && _tc->sack_sb.last_sacked_bytes)			\
-  {									\
-    ELOG_TYPE_DECLARE (_e) =						\
-    {									\
-      .format = "sb1: holes %u lost %u sacked %u high %u highrxt %u",	\
-      .format_args = "i4i4i4i4i4",					\
-    };									\
-    TCP_DECLARE_ETD(_tc, _e, 5);					\
-    ed->data[0] = pool_elts(_tc->sack_sb.holes);			\
-    ed->data[1] = _tc->sack_sb.lost_bytes;				\
-    ed->data[2] = _tc->sack_sb.sacked_bytes;				\
-    ed->data[3] = _tc->sack_sb.high_sacked - _tc->iss;			\
-    ed->data[4] = _tc->sack_sb.high_rxt - _tc->iss;			\
-  }									\
-if (TCP_DEBUG_CC > 1 && _tc->sack_sb.last_sacked_bytes)			\
-  {									\
-    sack_scoreboard_hole_t *hole;					\
-    hole = scoreboard_first_hole (&_tc->sack_sb);			\
-    ELOG_TYPE_DECLARE (_e) =						\
-    {									\
-      .format = "sb2: first start: %u end %u last start %u end %u",	\
-      .format_args = "i4i4i4i4",					\
-    };									\
-    TCP_DECLARE_ETD(_tc, _e, 4);					\
-    ed->data[0] = hole ? hole->start - _tc->iss : 0;			\
-    ed->data[1] = hole ? hole->end - _tc->iss : 0;			\
-    hole = scoreboard_last_hole (&_tc->sack_sb);			\
-    ed->data[2] = hole ? hole->start - _tc->iss : 0;			\
-    ed->data[3] = hole ? hole->end - _tc->iss : 0;			\
-  }									\
-}
+#define TCP_EVT_CC_SCOREBOARD_HANDLER(_tc, _ac, ...)                                               \
+  {                                                                                                \
+    if (TCP_DEBUG_CC > 1 && _ac->last_sacked_bytes)                                                \
+      {                                                                                            \
+	ELOG_TYPE_DECLARE (_e) = {                                                                 \
+	  .format = "sb1: holes %u lost %u sacked %u high %u highrxt %u",                          \
+	  .format_args = "i4i4i4i4i4",                                                             \
+	};                                                                                         \
+	TCP_DECLARE_ETD (_tc, _e, 5);                                                              \
+	ed->data[0] = pool_elts (_tc->sack_sb.holes);                                              \
+	ed->data[1] = _tc->sack_sb.lost_bytes;                                                     \
+	ed->data[2] = _tc->sack_sb.sacked_bytes;                                                   \
+	ed->data[3] = _tc->sack_sb.high_sacked - _tc->iss;                                         \
+	ed->data[4] = _tc->sack_sb.high_rxt - _tc->iss;                                            \
+      }                                                                                            \
+    if (TCP_DEBUG_CC > 1 && _ac->last_sacked_bytes)                                                \
+      {                                                                                            \
+	sack_scoreboard_hole_t *hole;                                                              \
+	hole = scoreboard_first_hole (&_tc->sack_sb);                                              \
+	ELOG_TYPE_DECLARE (_e) = {                                                                 \
+	  .format = "sb2: first start: %u end %u last start %u end %u",                            \
+	  .format_args = "i4i4i4i4",                                                               \
+	};                                                                                         \
+	TCP_DECLARE_ETD (_tc, _e, 4);                                                              \
+	ed->data[0] = hole ? hole->start - _tc->iss : 0;                                           \
+	ed->data[1] = hole ? hole->end - _tc->iss : 0;                                             \
+	hole = scoreboard_last_hole (&_tc->sack_sb);                                               \
+	ed->data[2] = hole ? hole->start - _tc->iss : 0;                                           \
+	ed->data[3] = hole ? hole->end - _tc->iss : 0;                                             \
+      }                                                                                            \
+  }
 #define TCP_EVT_CC_SACKS_HANDLER(_tc, ...)				\
 {									\
 if (TCP_DEBUG_CC > 1)							\
@@ -990,10 +975,3 @@ if (TCP_DEBUG_CC > 1)							\
 #endif
 
 #endif /* SRC_VNET_TCP_TCP_DEBUG_H_ */
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

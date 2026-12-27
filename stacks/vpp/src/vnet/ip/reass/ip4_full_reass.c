@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 /**
@@ -628,16 +618,19 @@ ip4_full_reass_finalize (vlib_main_t * vm, vlib_node_runtime_t * node,
   vlib_buffer_t *last_b = NULL;
   u32 sub_chain_bi = reass->first_bi;
   u32 total_length = 0;
+  u32 *vec_drop_compress = NULL;
+  ip4_full_reass_rc_t rv = IP4_REASS_RC_OK;
   do
     {
       u32 tmp_bi = sub_chain_bi;
       vlib_buffer_t *tmp = vlib_get_buffer (vm, tmp_bi);
       ip4_header_t *ip = vlib_buffer_get_current (tmp);
       vnet_buffer_opaque_t *vnb = vnet_buffer (tmp);
-      if (!(vnb->ip.reass.range_first >= vnb->ip.reass.fragment_first) &&
-	  !(vnb->ip.reass.range_last > vnb->ip.reass.fragment_first))
+      if (vnb->ip.reass.range_first < vnb->ip.reass.fragment_first ||
+	  vnb->ip.reass.range_last < vnb->ip.reass.fragment_first)
 	{
-	  return IP4_REASS_RC_INTERNAL_ERROR;
+	  rv = IP4_REASS_RC_INTERNAL_ERROR;
+	  goto free_buffers_and_return;
 	}
 
       u32 data_len = ip4_full_reass_buffer_get_data_len (tmp);
@@ -650,14 +643,16 @@ ip4_full_reass_finalize (vlib_main_t * vm, vlib_node_runtime_t * node,
 	  /* first buffer - keep ip4 header */
 	  if (0 != ip4_full_reass_buffer_get_data_offset (tmp))
 	    {
-	      return IP4_REASS_RC_INTERNAL_ERROR;
+	      rv = IP4_REASS_RC_INTERNAL_ERROR;
+	      goto free_buffers_and_return;
 	    }
 	  trim_front = 0;
 	  trim_end = vlib_buffer_length_in_chain (vm, tmp) - data_len -
 	    ip4_header_bytes (ip);
 	  if (!(vlib_buffer_length_in_chain (vm, tmp) - trim_end > 0))
 	    {
-	      return IP4_REASS_RC_INTERNAL_ERROR;
+	      rv = IP4_REASS_RC_INTERNAL_ERROR;
+	      goto free_buffers_and_return;
 	    }
 	}
       u32 keep_data =
@@ -673,13 +668,14 @@ ip4_full_reass_finalize (vlib_main_t * vm, vlib_node_runtime_t * node,
 		  trim_front -= tmp->current_length;
 		  if (!(tmp->flags & VLIB_BUFFER_NEXT_PRESENT))
 		    {
-		      return IP4_REASS_RC_INTERNAL_ERROR;
+		      rv = IP4_REASS_RC_INTERNAL_ERROR;
+		      goto free_buffers_and_return;
 		    }
 		  tmp->flags &= ~VLIB_BUFFER_NEXT_PRESENT;
 		  tmp_bi = tmp->next_buffer;
 		  tmp->next_buffer = 0;
 		  tmp = vlib_get_buffer (vm, tmp_bi);
-		  vlib_buffer_free_one (vm, to_be_freed_bi);
+		  vec_add1 (vec_drop_compress, to_be_freed_bi);
 		  continue;
 		}
 	      else
@@ -706,7 +702,8 @@ ip4_full_reass_finalize (vlib_main_t * vm, vlib_node_runtime_t * node,
 		  keep_data -= tmp->current_length;
 		  if (!(tmp->flags & VLIB_BUFFER_NEXT_PRESENT))
 		    {
-		      return IP4_REASS_RC_INTERNAL_ERROR;
+		      rv = IP4_REASS_RC_INTERNAL_ERROR;
+		      goto free_buffers_and_return;
 		    }
 		}
 	      total_length += tmp->current_length;
@@ -725,7 +722,8 @@ ip4_full_reass_finalize (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      u32 to_be_freed_bi = tmp_bi;
 	      if (reass->first_bi == tmp_bi)
 		{
-		  return IP4_REASS_RC_INTERNAL_ERROR;
+		  rv = IP4_REASS_RC_INTERNAL_ERROR;
+		  goto free_buffers_and_return;
 		}
 	      if (tmp->flags & VLIB_BUFFER_NEXT_PRESENT)
 		{
@@ -733,12 +731,12 @@ ip4_full_reass_finalize (vlib_main_t * vm, vlib_node_runtime_t * node,
 		  tmp_bi = tmp->next_buffer;
 		  tmp->next_buffer = 0;
 		  tmp = vlib_get_buffer (vm, tmp_bi);
-		  vlib_buffer_free_one (vm, to_be_freed_bi);
+		  vec_add1 (vec_drop_compress, to_be_freed_bi);
 		}
 	      else
 		{
 		  tmp->next_buffer = 0;
-		  vlib_buffer_free_one (vm, to_be_freed_bi);
+		  vec_add1 (vec_drop_compress, to_be_freed_bi);
 		  break;
 		}
 	    }
@@ -751,13 +749,15 @@ ip4_full_reass_finalize (vlib_main_t * vm, vlib_node_runtime_t * node,
 
   if (!last_b)
     {
-      return IP4_REASS_RC_INTERNAL_ERROR;
+      rv = IP4_REASS_RC_INTERNAL_ERROR;
+      goto free_buffers_and_return;
     }
   last_b->flags &= ~VLIB_BUFFER_NEXT_PRESENT;
 
   if (total_length < first_b->current_length)
     {
-      return IP4_REASS_RC_INTERNAL_ERROR;
+      rv = IP4_REASS_RC_INTERNAL_ERROR;
+      goto free_buffers_and_return;
     }
   total_length -= first_b->current_length;
   first_b->flags |= VLIB_BUFFER_TOTAL_LENGTH_VALID;
@@ -768,7 +768,8 @@ ip4_full_reass_finalize (vlib_main_t * vm, vlib_node_runtime_t * node,
   ip->checksum = ip4_header_checksum (ip);
   if (!vlib_buffer_chain_linearize (vm, first_b))
     {
-      return IP4_REASS_RC_NO_BUF;
+      rv = IP4_REASS_RC_NO_BUF;
+      goto free_buffers_and_return;
     }
   // reset to reconstruct the mbuf linking
   first_b->flags &= ~VLIB_BUFFER_EXT_HDR_VALID;
@@ -826,7 +827,11 @@ ip4_full_reass_finalize (vlib_main_t * vm, vlib_node_runtime_t * node,
   *error0 = IP4_ERROR_NONE;
   ip4_full_reass_free (rm, rt, reass);
   reass = NULL;
-  return IP4_REASS_RC_OK;
+
+free_buffers_and_return:
+  vlib_buffer_free (vm, vec_drop_compress, vec_len (vec_drop_compress));
+  vec_free (vec_drop_compress);
+  return rv;
 }
 
 always_inline ip4_full_reass_rc_t
@@ -852,8 +857,8 @@ ip4_full_reass_insert_range_in_chain (vlib_main_t * vm,
       reass->first_bi = new_next_bi;
     }
   vnet_buffer_opaque_t *vnb = vnet_buffer (new_next_b);
-  if (!(vnb->ip.reass.range_first >= vnb->ip.reass.fragment_first) &&
-      !(vnb->ip.reass.range_last > vnb->ip.reass.fragment_first))
+  if (vnb->ip.reass.range_first < vnb->ip.reass.fragment_first ||
+      vnb->ip.reass.range_last < vnb->ip.reass.fragment_first)
     {
       return IP4_REASS_RC_INTERNAL_ERROR;
     }
@@ -884,8 +889,8 @@ ip4_full_reass_remove_range_from_chain (vlib_main_t * vm,
       reass->first_bi = discard_vnb->ip.reass.next_range_bi;
     }
   vnet_buffer_opaque_t *vnb = vnet_buffer (discard_b);
-  if (!(vnb->ip.reass.range_first >= vnb->ip.reass.fragment_first) &&
-      !(vnb->ip.reass.range_last > vnb->ip.reass.fragment_first))
+  if (vnb->ip.reass.range_first < vnb->ip.reass.fragment_first ||
+      vnb->ip.reass.range_last < vnb->ip.reass.fragment_first)
     {
       return IP4_REASS_RC_INTERNAL_ERROR;
     }
@@ -970,8 +975,7 @@ ip4_full_reass_update (vlib_main_t *vm, vlib_node_runtime_t *node,
       return IP4_REASS_RC_OK;
     }
   reass->min_fragment_length =
-    clib_min (clib_net_to_host_u16 (fip->length),
-	      fvnb->ip.reass.estimated_mtu);
+    clib_min (clib_net_to_host_u16 (fip->length), reass->min_fragment_length);
   while (~0 != candidate_range_bi)
     {
       vlib_buffer_t *candidate_b = vlib_get_buffer (vm, candidate_range_bi);
@@ -1117,9 +1121,9 @@ ip4_full_reass_update (vlib_main_t *vm, vlib_node_runtime_t *node,
 	}
       break;
     }
-  ++reass->fragments_n;
   if (consumed)
     {
+      ++reass->fragments_n;
       if (PREDICT_FALSE (fb->flags & VLIB_BUFFER_IS_TRACED))
 	{
 	  ip4_full_reass_add_trace (vm, node, reass, *bi0, RANGE_NEW, 0, ~0);
@@ -1176,7 +1180,7 @@ ip4_full_reass_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
     {
       u32 bi0;
       vlib_buffer_t *b0;
-      u32 next0;
+      u32 next0 = IP4_FULL_REASS_NEXT_INPUT;
       u32 error0 = IP4_ERROR_NONE;
 
       bi0 = from[0];
@@ -1597,13 +1601,18 @@ ip4_full_reass_init_function (vlib_main_t * vm)
   nbuckets = ip4_full_reass_get_nbuckets ();
   clib_bihash_init_16_8 (&rm->hash, "ip4-dr", nbuckets, nbuckets * 1024);
 
-  rm->fq_index = vlib_frame_queue_main_init (ip4_full_reass_node.index, 0);
-  rm->fq_local_index =
-    vlib_frame_queue_main_init (ip4_local_full_reass_node.index, 0);
-  rm->fq_feature_index =
-    vlib_frame_queue_main_init (ip4_full_reass_node_feature.index, 0);
-  rm->fq_custom_index =
-    vlib_frame_queue_main_init (ip4_full_reass_node_custom.index, 0);
+  rm->fq_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ip4_full_reass_node.index,
+  });
+  rm->fq_local_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ip4_local_full_reass_node.index,
+  });
+  rm->fq_feature_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ip4_full_reass_node_feature.index,
+  });
+  rm->fq_custom_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ip4_full_reass_node_custom.index,
+  });
 
   rm->feature_use_refcount_per_intf = NULL;
   rm->is_local_reass_enabled = 1;
@@ -1663,10 +1672,7 @@ ip4_full_reass_walk_expired (vlib_main_t *vm, vlib_node_runtime_t *node,
 
 	  u32 beg = rt->last_id;
 	  /* to ensure we walk at least once per sec per context */
-	  u32 end =
-	    beg + (IP4_REASS_MAX_REASSEMBLIES_DEFAULT *
-		     IP4_REASS_EXPIRE_WALK_INTERVAL_DEFAULT_MS / MSEC_PER_SEC +
-		   1);
+	  u32 end = beg + (rm->max_reass_n * rm->expire_walk_interval_ms / MSEC_PER_SEC + 1);
 	  if (end > vec_len (rt->pool))
 	    {
 	      end = vec_len (rt->pool);
@@ -1935,8 +1941,8 @@ ip4_full_reass_handoff_node_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
       ti += 1;
       b += 1;
     }
-  n_enq = vlib_buffer_enqueue_to_thread (vm, node, fq_index, from,
-					 thread_indices, frame->n_vectors, 1);
+  n_enq =
+    vlib_buffer_enqueue_to_thread (vm, node, fq_index, from, thread_indices, frame->n_vectors);
 
   if (n_enq < frame->n_vectors)
     vlib_node_increment_counter (vm, node->node_index,
@@ -2083,11 +2089,3 @@ ip4_local_full_reass_enabled ()
 }
 
 #endif
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

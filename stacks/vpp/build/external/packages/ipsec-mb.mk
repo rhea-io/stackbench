@@ -12,16 +12,14 @@
 # limitations under the License.
 
 ipsec-mb_version             := 2.0
-ipsec-mb_patch_version       := 0
+ipsec-mb_patch_version       := 2
 ipsec-mb_version_str         := $(ipsec-mb_version).$(ipsec-mb_patch_version)
-ipsec-mb_tarball             := v$(ipsec-mb_version).tar.gz
-ipsec-mb_tarball_sha256sum_2.0  := 0c60e56f63b14212c7b388668acc219cbc6b79e5e79732aff7542fefbb498413
+ipsec-mb_tarball             := v$(ipsec-mb_version_str).tar.gz
+ipsec-mb_tarball_sha256sum_2.0  := b0e22e113ebbaa4aa8fd2332897540bff87bfabf397daeb05301b603947dda83
 
 ipsec-mb_tarball_sha256sum   := $(ipsec-mb_tarball_sha256sum_$(ipsec-mb_version))
 ipsec-mb_tarball_strip_dirs  := 1
 ipsec-mb_url                 := http://github.com/intel/intel-ipsec-mb/archive/$(ipsec-mb_tarball)
-ipsec-mb_system_header       := $(wildcard /usr/include/intel-ipsec-mb.h)
-
 define  ipsec-mb_config_cmds
 	@true
 endef
@@ -36,22 +34,7 @@ define  ipsec-mb_build_cmds
 	  EXTRA_CFLAGS="-g -msse4.2" > $(ipsec-mb_build_log)
 endef
 
-ifneq   ($(ipsec-mb_system_header), )
-	ipsec-mb_system_ver_str := $(shell awk '/^#define\s+IMB_VERSION_STR/ { print $$3 }' \
-	$(ipsec-mb_system_header))
-endif
-
 define  ipsec-mb_install_cmds
-	if [[ -n "$(ipsec-mb_system_header)" ]]; then \
-		if [[ "$(ipsec-mb_system_ver_str)" != "$(ipsec-mb_version_str)" ]]; then \
-		echo "Intel-ipsec-mb build Error: System installed Intel IPsec-mb lib \
-		version mismatch with target version, \
-		expecting $(ipsec-mb_version_str), \
-		but system has $(ipsec-mb_system_ver_str) \
-		please align/remove system installed $(ipsec-mb_system_header) before building."; \
-		exit 1; \
-		fi \
-	fi
 	@mkdir -p $(ipsec-mb_install_dir)/include
 	@mkdir -p $(ipsec-mb_install_dir)/lib
 	@cp $(ipsec-mb_src_dir)/lib/intel-ipsec-mb.h $(ipsec-mb_install_dir)/include
@@ -59,5 +42,3 @@ define  ipsec-mb_install_cmds
 endef
 
 $(eval $(call package,ipsec-mb))
-
-

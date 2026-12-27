@@ -1,41 +1,9 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * ip/ip4_forward.c: IP v4 forwarding
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* ip/ip4_forward.c: IP v4 forwarding */
 
 #include <vnet/vnet.h>
 #include <vnet/ip/ip.h>
@@ -94,6 +62,7 @@
       ip_adjacency_t @c adj->lookup_next_index
       (where @c adj is the lookup result adjacency).
 */
+
 VLIB_NODE_FN (ip4_lookup_node) (vlib_main_t * vm, vlib_node_runtime_t * node,
 				vlib_frame_t * frame)
 {
@@ -452,9 +421,6 @@ ip4_add_interface_routes (u32 sw_if_index,
     .fp_addr.ip4 = *address,
   };
 
-  /* set special routes for the prefix if needed */
-  ip4_add_interface_prefix_routes (im, sw_if_index, fib_index, a);
-
   if (sw_if_index < vec_len (lm->classify_table_index_by_sw_if_index))
     {
       u32 classify_table_index =
@@ -487,6 +453,10 @@ ip4_add_interface_routes (u32 sw_if_index,
                                    ~0,
 				   1, NULL,
 				   FIB_ROUTE_PATH_FLAG_NONE);
+
+  /* set special routes for the prefix if needed */
+  if (a->address_length < 32)
+    ip4_add_interface_prefix_routes (im, sw_if_index, fib_index, a);
 }
 
 static void
@@ -588,8 +558,8 @@ ip4_del_interface_routes (u32 sw_if_index,
 
   fib_table_entry_delete (fib_index, &pfx, FIB_SOURCE_INTERFACE);
 
-  ip4_del_interface_prefix_routes (im, sw_if_index, fib_index,
-				   address, address_length);
+  if (address_length < 32)
+    ip4_del_interface_prefix_routes (im, sw_if_index, fib_index, address, address_length);
 }
 
 #ifndef CLIB_MARCH_VARIANT
@@ -1425,9 +1395,8 @@ ip4_local_l4_csum_validate (vlib_main_t * vm, vlib_buffer_t * p,
     (_b->flags & VNET_BUFFER_F_L4_CHECKSUM_CORRECT			\
 	|| (ip4_local_csum_is_offloaded (_b))) != 0
 
-static inline void
-ip4_local_check_l4_csum (vlib_main_t * vm, vlib_buffer_t * b,
-			 ip4_header_t * ih, u8 * error)
+always_inline void
+ip4_local_check_l4_csum (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ih, u8 *error)
 {
   u8 is_udp, is_tcp_udp, good_tcp_udp;
 
@@ -1444,9 +1413,8 @@ ip4_local_check_l4_csum (vlib_main_t * vm, vlib_buffer_t * b,
 	    ? IP4_ERROR_TCP_CHECKSUM + is_udp : *error);
 }
 
-static inline void
-ip4_local_check_l4_csum_x2 (vlib_main_t * vm, vlib_buffer_t ** b,
-			    ip4_header_t ** ih, u8 * error)
+always_inline void
+ip4_local_check_l4_csum_x2 (vlib_main_t *vm, vlib_buffer_t **b, ip4_header_t **ih, u8 *error)
 {
   u8 is_udp[2], is_tcp_udp[2], good_tcp_udp[2];
 
@@ -1476,10 +1444,9 @@ ip4_local_check_l4_csum_x2 (vlib_main_t * vm, vlib_buffer_t ** b,
 	      IP4_ERROR_TCP_CHECKSUM + is_udp[1] : error[1]);
 }
 
-static inline void
-ip4_local_set_next_and_error (vlib_node_runtime_t * error_node,
-			      vlib_buffer_t * b, u16 * next, u8 error,
-			      u8 head_of_feature_arc)
+always_inline void
+ip4_local_set_next_and_error (vlib_node_runtime_t *error_node, vlib_buffer_t *b, u16 *next,
+			      u8 error, u8 head_of_feature_arc)
 {
   u8 arc_index = vnet_feat_arc_ip4_local.feature_arc_index;
   u32 next_index;
@@ -1508,10 +1475,9 @@ typedef struct
   u8 first;
 } ip4_local_last_check_t;
 
-static inline void
-ip4_local_check_src (vlib_buffer_t *b, ip4_header_t *ip0,
-		     ip4_local_last_check_t *last_check, u8 *error0,
-		     int is_receive_dpo)
+always_inline void
+ip4_local_check_src (vlib_buffer_t *b, ip4_header_t *ip0, ip4_local_last_check_t *last_check,
+		     u8 *error0, int is_receive_dpo)
 {
   const dpo_id_t *dpo0;
   load_balance_t *lb0;
@@ -1587,10 +1553,9 @@ ip4_local_check_src (vlib_buffer_t *b, ip4_header_t *ip0,
     }
 }
 
-static inline void
-ip4_local_check_src_x2 (vlib_buffer_t **b, ip4_header_t **ip,
-			ip4_local_last_check_t *last_check, u8 *error,
-			int is_receive_dpo)
+always_inline void
+ip4_local_check_src_x2 (vlib_buffer_t **b, ip4_header_t **ip, ip4_local_last_check_t *last_check,
+			u8 *error, int is_receive_dpo)
 {
   const dpo_id_t *dpo[2];
   load_balance_t *lb[2];
@@ -1729,10 +1694,9 @@ ip4_local_classify (vlib_buffer_t * b, ip4_header_t * ip, u16 * next)
   return IP_LOCAL_PACKET_TYPE_L4;
 }
 
-static inline uword
-ip4_local_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
-		  vlib_frame_t *frame, int head_of_feature_arc,
-		  int is_receive_dpo)
+static_always_inline uword
+ip4_local_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
+		  int head_of_feature_arc, int is_receive_dpo)
 {
   u32 *from, n_left_from;
   vlib_node_runtime_t *error_node =
@@ -1786,6 +1750,8 @@ ip4_local_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 
       vnet_buffer (b[0])->l3_hdr_offset = b[0]->current_data;
       vnet_buffer (b[1])->l3_hdr_offset = b[1]->current_data;
+      b[0]->flags |= VNET_BUFFER_F_IS_IP4 | VNET_BUFFER_F_L3_HDR_OFFSET_VALID;
+      b[1]->flags |= VNET_BUFFER_F_IS_IP4 | VNET_BUFFER_F_L3_HDR_OFFSET_VALID;
 
       pt[0] = ip4_local_classify (b[0], ip[0], &next[0]);
       pt[1] = ip4_local_classify (b[1], ip[1], &next[1]);
@@ -1834,6 +1800,7 @@ ip4_local_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 
       ip[0] = vlib_buffer_get_current (b[0]);
       vnet_buffer (b[0])->l3_hdr_offset = b[0]->current_data;
+      b[0]->flags |= VNET_BUFFER_F_IS_IP4 | VNET_BUFFER_F_L3_HDR_OFFSET_VALID;
       pt[0] = ip4_local_classify (b[0], ip[0], &next[0]);
 
       if (head_of_feature_arc == 0 || pt[0])
@@ -1876,7 +1843,6 @@ VLIB_REGISTER_NODE (ip4_local_node) =
   {
     [IP_LOCAL_NEXT_DROP] = "ip4-drop",
     [IP_LOCAL_NEXT_PUNT] = "ip4-punt",
-    [IP_LOCAL_NEXT_UDP_LOOKUP] = "ip4-udp-lookup",
     [IP_LOCAL_NEXT_ICMP] = "ip4-icmp-input",
     [IP_LOCAL_NEXT_REASSEMBLY] = "ip4-local-full-reassembly",
   },
@@ -2928,18 +2894,8 @@ set_ip_classify_command_fn (vlib_main_t * vm,
  * Example of how to assign a classification table to an interface:
  * @cliexcmd{set ip classify intfc GigabitEthernet2/0/0 table-index 1}
 ?*/
-VLIB_CLI_COMMAND (set_ip_classify_command, static) =
-{
-    .path = "set ip classify",
-    .short_help =
-    "set ip classify intfc <interface> table-index <classify-idx>",
-    .function = set_ip_classify_command_fn,
+VLIB_CLI_COMMAND (set_ip_classify_command, static) = {
+  .path = "set ip classify",
+  .short_help = "set ip classify intfc <interface> table-index <classify-idx>",
+  .function = set_ip_classify_command_fn,
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

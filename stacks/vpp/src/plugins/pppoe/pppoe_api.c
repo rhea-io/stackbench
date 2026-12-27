@@ -1,20 +1,9 @@
-/*
- *------------------------------------------------------------------
- * pppoe_api.c - pppoe api
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017 Intel and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
+ */
+
+/*
+ * pppoe_api.c - pppoe api
  */
 
 #include <vnet/interface.h>
@@ -41,6 +30,7 @@ static void vl_api_pppoe_add_del_session_t_handler
   vl_api_pppoe_add_del_session_reply_t *rmp;
   int rv = 0;
   u32 decap_fib_index;
+  u32 sw_if_index = ~0;
   ip4_main_t *im = &ip4_main;
   pppoe_main_t *pem = &pppoe_main;
 
@@ -60,7 +50,6 @@ static void vl_api_pppoe_add_del_session_t_handler
   ip_address_decode (&mp->client_ip, &a.client_ip);
   clib_memcpy (a.client_mac, mp->client_mac, 6);
 
-  u32 sw_if_index = ~0;
   rv = vnet_pppoe_add_del_session (&a, &sw_if_index);
 
 out:
@@ -158,11 +147,3 @@ pppoe_api_hookup (vlib_main_t * vm)
 }
 
 VLIB_API_INIT_FUNCTION (pppoe_api_hookup);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

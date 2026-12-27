@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/vnet.h>
@@ -84,6 +74,10 @@
    (f->type == VNET_FLOW_TYPE_IP4_IP6_N_TUPLE) ||                             \
    (f->type == VNET_FLOW_TYPE_IP6_IP4_N_TUPLE) ||                             \
    (f->type == VNET_FLOW_TYPE_IP6_IP6_N_TUPLE))
+
+#define FLOW_NEEDS_MARK(f)                                                                         \
+  (f->actions &                                                                                    \
+   (VNET_FLOW_ACTION_MARK | VNET_FLOW_ACTION_REDIRECT_TO_NODE | VNET_FLOW_ACTION_BUFFER_ADVANCE))
 
 /* get source addr from ipv6 header */
 #if (RTE_VERSION >= RTE_VERSION_NUM(24, 11, 0, 0))
@@ -217,8 +211,8 @@ dpdk_flow_add (dpdk_device_t * xd, vnet_flow_t * f, dpdk_flow_entry_t * fe)
   /* Handle generic flow first */
   if (f->type == VNET_FLOW_TYPE_GENERIC)
     {
-      generic[0].pattern = f->generic.pattern.spec;
-      generic[1].pattern = f->generic.pattern.mask;
+      generic[0].pattern = f->generic_pattern->spec;
+      generic[1].pattern = f->generic_pattern->mask;
 
       vec_add2 (items, item, 1);
       item->type = RTE_FLOW_ITEM_TYPE_RAW;
@@ -255,7 +249,7 @@ dpdk_flow_add (dpdk_device_t * xd, vnet_flow_t * f, dpdk_flow_entry_t * fe)
 
   if (flow_class == FLOW_ETHERNET_CLASS)
     {
-      vnet_flow_ethernet_t *te = &f->ethernet;
+      vnet_flow_ethernet_t *te = &f->pattern.ethernet;
 
       clib_memset (&eth[0], 0, sizeof (eth[0]));
       clib_memset (&eth[1], 0, sizeof (eth[1]));
@@ -306,7 +300,7 @@ dpdk_flow_add (dpdk_device_t * xd, vnet_flow_t * f, dpdk_flow_entry_t * fe)
   vec_add2 (items, item, 1);
   if (flow_class == FLOW_IPV4_CLASS)
     {
-      vnet_flow_ip4_t *ip4_ptr = &f->ip4;
+      vnet_flow_ip4_t *ip4_ptr = &f->pattern.ip4;
 
       item->type = RTE_FLOW_ITEM_TYPE_IPV4;
       if ((!ip4_ptr->src_addr.mask.as_u32) &&
@@ -330,7 +324,7 @@ dpdk_flow_add (dpdk_device_t * xd, vnet_flow_t * f, dpdk_flow_entry_t * fe)
 
       if (FLOW_IS_L4_TYPE (f) || FLOW_IS_L4_TUNNEL_TYPE (f))
 	{
-	  vnet_flow_ip4_n_tuple_t *ip4_n_ptr = &f->ip4_n_tuple;
+	  vnet_flow_ip4_n_tuple_t *ip4_n_ptr = &f->pattern.ip4_n_tuple;
 
 	  src_port = ip4_n_ptr->src_port.port;
 	  dst_port = ip4_n_ptr->dst_port.port;
@@ -342,7 +336,7 @@ dpdk_flow_add (dpdk_device_t * xd, vnet_flow_t * f, dpdk_flow_entry_t * fe)
     }
   else if (flow_class == FLOW_IPV6_CLASS)
     {
-      vnet_flow_ip6_t *ip6_ptr = &f->ip6;
+      vnet_flow_ip6_t *ip6_ptr = &f->pattern.ip6;
 
       item->type = RTE_FLOW_ITEM_TYPE_IPV6;
 
@@ -373,7 +367,7 @@ dpdk_flow_add (dpdk_device_t * xd, vnet_flow_t * f, dpdk_flow_entry_t * fe)
 
       if (FLOW_IS_L4_TYPE (f) || FLOW_IS_L4_TUNNEL_TYPE (f))
 	{
-	  vnet_flow_ip6_n_tuple_t *ip6_n_ptr = &f->ip6_n_tuple;
+	  vnet_flow_ip6_n_tuple_t *ip6_n_ptr = &f->pattern.ip6_n_tuple;
 
 	  src_port = ip6_n_ptr->src_port.port;
 	  dst_port = ip6_n_ptr->dst_port.port;
@@ -393,7 +387,7 @@ dpdk_flow_add (dpdk_device_t * xd, vnet_flow_t * f, dpdk_flow_entry_t * fe)
     {
     case IP_PROTOCOL_L2TP:
       item->type = RTE_FLOW_ITEM_TYPE_L2TPV3OIP;
-      l2tp[0].session_id = clib_host_to_net_u32 (f->ip4_l2tpv3oip.session_id);
+      l2tp[0].session_id = clib_host_to_net_u32 (f->pattern.ip4_l2tpv3oip.session_id);
       l2tp[1].session_id = ~0;
 
       item->spec = l2tp;
@@ -402,7 +396,7 @@ dpdk_flow_add (dpdk_device_t * xd, vnet_flow_t * f, dpdk_flow_entry_t * fe)
 
     case IP_PROTOCOL_IPSEC_ESP:
       item->type = RTE_FLOW_ITEM_TYPE_ESP;
-      esp[0].hdr.spi = clib_host_to_net_u32 (f->ip4_ipsec_esp.spi);
+      esp[0].hdr.spi = clib_host_to_net_u32 (f->pattern.ip4_ipsec_esp.spi);
       esp[1].hdr.spi = ~0;
 
       item->spec = esp;
@@ -411,7 +405,7 @@ dpdk_flow_add (dpdk_device_t * xd, vnet_flow_t * f, dpdk_flow_entry_t * fe)
 
     case IP_PROTOCOL_IPSEC_AH:
       item->type = RTE_FLOW_ITEM_TYPE_AH;
-      ah[0].spi = clib_host_to_net_u32 (f->ip4_ipsec_ah.spi);
+      ah[0].spi = clib_host_to_net_u32 (f->pattern.ip4_ipsec_ah.spi);
       ah[1].spi = ~0;
 
       item->spec = ah;
@@ -455,7 +449,7 @@ dpdk_flow_add (dpdk_device_t * xd, vnet_flow_t * f, dpdk_flow_entry_t * fe)
       /* handle the UDP tunnels */
       if (f->type == VNET_FLOW_TYPE_IP4_GTPC)
 	{
-	  gtp[0].teid = clib_host_to_net_u32 (f->ip4_gtpc.teid);
+	  gtp[0].teid = clib_host_to_net_u32 (f->pattern.ip4_gtpc.teid);
 	  gtp[1].teid = ~0;
 
 	  vec_add2 (items, item, 1);
@@ -465,7 +459,7 @@ dpdk_flow_add (dpdk_device_t * xd, vnet_flow_t * f, dpdk_flow_entry_t * fe)
 	}
       else if (f->type == VNET_FLOW_TYPE_IP4_GTPU)
 	{
-	  gtp[0].teid = clib_host_to_net_u32 (f->ip4_gtpu.teid);
+	  gtp[0].teid = clib_host_to_net_u32 (f->pattern.ip4_gtpu.teid);
 	  gtp[1].teid = ~0;
 
 	  vec_add2 (items, item, 1);
@@ -475,7 +469,7 @@ dpdk_flow_add (dpdk_device_t * xd, vnet_flow_t * f, dpdk_flow_entry_t * fe)
 	}
       else if (f->type == VNET_FLOW_TYPE_IP4_VXLAN)
 	{
-	  u32 vni = f->ip4_vxlan.vni;
+	  u32 vni = f->pattern.ip4_vxlan.vni;
 
 	  vxlan_header_t spec_hdr = {
 	    .flags = VXLAN_FLAGS_I,
@@ -504,32 +498,31 @@ dpdk_flow_add (dpdk_device_t * xd, vnet_flow_t * f, dpdk_flow_entry_t * fe)
     case IP_PROTOCOL_IPV6:
       item->type = RTE_FLOW_ITEM_TYPE_IPV6;
 
-#define fill_inner_ip6_with_outer_ipv(OUTER_IP_VER)                           \
-  if (f->type == VNET_FLOW_TYPE_IP##OUTER_IP_VER##_IP6 ||                     \
-      f->type == VNET_FLOW_TYPE_IP##OUTER_IP_VER##_IP6_N_TUPLE)               \
-    {                                                                         \
-      vnet_flow_ip##OUTER_IP_VER##_ip6_t *ptr = &f->ip##OUTER_IP_VER##_ip6;   \
-      if ((ptr->in_src_addr.mask.as_u64[0] == 0) &&                           \
-	  (ptr->in_src_addr.mask.as_u64[1] == 0) &&                           \
-	  (ptr->in_dst_addr.mask.as_u64[0] == 0) &&                           \
-	  (ptr->in_dst_addr.mask.as_u64[1] == 0) && (!ptr->in_protocol.mask)) \
-	{                                                                     \
-	  item->spec = NULL;                                                  \
-	  item->mask = NULL;                                                  \
-	}                                                                     \
-      else                                                                    \
-	{                                                                     \
-	  clib_memcpy (IP6_SRC_ADDR (in_ip6[0]), &ptr->in_src_addr.addr,      \
-		       ARRAY_LEN (ptr->in_src_addr.addr.as_u8));              \
-	  clib_memcpy (IP6_SRC_ADDR (in_ip6[1]), &ptr->in_src_addr.mask,      \
-		       ARRAY_LEN (ptr->in_src_addr.mask.as_u8));              \
-	  clib_memcpy (IP6_DST_ADDR (in_ip6[0]), &ptr->in_dst_addr.addr,      \
-		       ARRAY_LEN (ptr->in_dst_addr.addr.as_u8));              \
-	  clib_memcpy (IP6_DST_ADDR (in_ip6[1]), &ptr->in_dst_addr.mask,      \
-		       ARRAY_LEN (ptr->in_dst_addr.mask.as_u8));              \
-	  item->spec = in_ip6;                                                \
-	  item->mask = in_ip6 + 1;                                            \
-	}                                                                     \
+#define fill_inner_ip6_with_outer_ipv(OUTER_IP_VER)                                                \
+  if (f->type == VNET_FLOW_TYPE_IP##OUTER_IP_VER##_IP6 ||                                          \
+      f->type == VNET_FLOW_TYPE_IP##OUTER_IP_VER##_IP6_N_TUPLE)                                    \
+    {                                                                                              \
+      vnet_flow_ip##OUTER_IP_VER##_ip6_t *ptr = &f->pattern.ip##OUTER_IP_VER##_ip6;                \
+      if ((ptr->in_src_addr.mask.as_u64[0] == 0) && (ptr->in_src_addr.mask.as_u64[1] == 0) &&      \
+	  (ptr->in_dst_addr.mask.as_u64[0] == 0) && (ptr->in_dst_addr.mask.as_u64[1] == 0) &&      \
+	  (!ptr->in_protocol.mask))                                                                \
+	{                                                                                          \
+	  item->spec = NULL;                                                                       \
+	  item->mask = NULL;                                                                       \
+	}                                                                                          \
+      else                                                                                         \
+	{                                                                                          \
+	  clib_memcpy (IP6_SRC_ADDR (in_ip6[0]), &ptr->in_src_addr.addr,                           \
+		       ARRAY_LEN (ptr->in_src_addr.addr.as_u8));                                   \
+	  clib_memcpy (IP6_SRC_ADDR (in_ip6[1]), &ptr->in_src_addr.mask,                           \
+		       ARRAY_LEN (ptr->in_src_addr.mask.as_u8));                                   \
+	  clib_memcpy (IP6_DST_ADDR (in_ip6[0]), &ptr->in_dst_addr.addr,                           \
+		       ARRAY_LEN (ptr->in_dst_addr.addr.as_u8));                                   \
+	  clib_memcpy (IP6_DST_ADDR (in_ip6[1]), &ptr->in_dst_addr.mask,                           \
+		       ARRAY_LEN (ptr->in_dst_addr.mask.as_u8));                                   \
+	  item->spec = in_ip6;                                                                     \
+	  item->mask = in_ip6 + 1;                                                                 \
+	}                                                                                          \
     }
       fill_inner_ip6_with_outer_ipv (6) fill_inner_ip6_with_outer_ipv (4)
 #undef fill_inner_ip6_with_outer_ipv
@@ -537,26 +530,26 @@ dpdk_flow_add (dpdk_device_t * xd, vnet_flow_t * f, dpdk_flow_entry_t * fe)
     case IP_PROTOCOL_IP_IN_IP:
       item->type = RTE_FLOW_ITEM_TYPE_IPV4;
 
-#define fill_inner_ip4_with_outer_ipv(OUTER_IP_VER)                           \
-  if (f->type == VNET_FLOW_TYPE_IP##OUTER_IP_VER##_IP4 ||                     \
-      f->type == VNET_FLOW_TYPE_IP##OUTER_IP_VER##_IP4_N_TUPLE)               \
-    {                                                                         \
-      vnet_flow_ip##OUTER_IP_VER##_ip4_t *ptr = &f->ip##OUTER_IP_VER##_ip4;   \
-      if ((!ptr->in_src_addr.mask.as_u32) &&                                  \
-	  (!ptr->in_dst_addr.mask.as_u32) && (!ptr->in_protocol.mask))        \
-	{                                                                     \
-	  item->spec = NULL;                                                  \
-	  item->mask = NULL;                                                  \
-	}                                                                     \
-      else                                                                    \
-	{                                                                     \
-	  in_ip4[0].hdr.src_addr = ptr->in_src_addr.addr.as_u32;              \
-	  in_ip4[1].hdr.src_addr = ptr->in_src_addr.mask.as_u32;              \
-	  in_ip4[0].hdr.dst_addr = ptr->in_dst_addr.addr.as_u32;              \
-	  in_ip4[1].hdr.dst_addr = ptr->in_dst_addr.mask.as_u32;              \
-	  item->spec = in_ip4;                                                \
-	  item->mask = in_ip4 + 1;                                            \
-	}                                                                     \
+#define fill_inner_ip4_with_outer_ipv(OUTER_IP_VER)                                                \
+  if (f->type == VNET_FLOW_TYPE_IP##OUTER_IP_VER##_IP4 ||                                          \
+      f->type == VNET_FLOW_TYPE_IP##OUTER_IP_VER##_IP4_N_TUPLE)                                    \
+    {                                                                                              \
+      vnet_flow_ip##OUTER_IP_VER##_ip4_t *ptr = &f->pattern.ip##OUTER_IP_VER##_ip4;                \
+      if ((!ptr->in_src_addr.mask.as_u32) && (!ptr->in_dst_addr.mask.as_u32) &&                    \
+	  (!ptr->in_protocol.mask))                                                                \
+	{                                                                                          \
+	  item->spec = NULL;                                                                       \
+	  item->mask = NULL;                                                                       \
+	}                                                                                          \
+      else                                                                                         \
+	{                                                                                          \
+	  in_ip4[0].hdr.src_addr = ptr->in_src_addr.addr.as_u32;                                   \
+	  in_ip4[1].hdr.src_addr = ptr->in_src_addr.mask.as_u32;                                   \
+	  in_ip4[0].hdr.dst_addr = ptr->in_dst_addr.addr.as_u32;                                   \
+	  in_ip4[1].hdr.dst_addr = ptr->in_dst_addr.mask.as_u32;                                   \
+	  item->spec = in_ip4;                                                                     \
+	  item->mask = in_ip4 + 1;                                                                 \
+	}                                                                                          \
     }
       fill_inner_ip4_with_outer_ipv (6) fill_inner_ip4_with_outer_ipv (4)
 #undef fill_inner_ip4_with_outer_ipv
@@ -591,21 +584,20 @@ dpdk_flow_add (dpdk_device_t * xd, vnet_flow_t * f, dpdk_flow_entry_t * fe)
       item->mask = in_##proto + 1;                                            \
     }
 
-#define fill_inner_n_tuple(OUTER_IP_VER, INNER_IP_VER)                        \
-  if (f->type ==                                                              \
-      VNET_FLOW_TYPE_IP##OUTER_IP_VER##_IP##INNER_IP_VER##_N_TUPLE)           \
-    {                                                                         \
-      vnet_flow_ip##OUTER_IP_VER##_ip##INNER_IP_VER##_n_tuple_t *ptr =        \
-	&f->ip##OUTER_IP_VER##_ip##INNER_IP_VER##_n_tuple;                    \
-      switch (ptr->in_protocol.prot)                                          \
-	{                                                                     \
-	case IP_PROTOCOL_UDP:                                                 \
-	  fill_inner_n_tuple_of (UDP) break;                                  \
-	case IP_PROTOCOL_TCP:                                                 \
-	  fill_inner_n_tuple_of (TCP) break;                                  \
-	default:                                                              \
-	  break;                                                              \
-	}                                                                     \
+#define fill_inner_n_tuple(OUTER_IP_VER, INNER_IP_VER)                                             \
+  if (f->type == VNET_FLOW_TYPE_IP##OUTER_IP_VER##_IP##INNER_IP_VER##_N_TUPLE)                     \
+    {                                                                                              \
+      vnet_flow_ip##OUTER_IP_VER##_ip##INNER_IP_VER##_n_tuple_t *ptr =                             \
+	&f->pattern.ip##OUTER_IP_VER##_ip##INNER_IP_VER##_n_tuple;                                 \
+      switch (ptr->in_protocol.prot)                                                               \
+	{                                                                                          \
+	case IP_PROTOCOL_UDP:                                                                      \
+	  fill_inner_n_tuple_of (UDP) break;                                                       \
+	case IP_PROTOCOL_TCP:                                                                      \
+	  fill_inner_n_tuple_of (TCP) break;                                                       \
+	default:                                                                                   \
+	  break;                                                                                   \
+	}                                                                                          \
     }
       fill_inner_n_tuple (6, 4) fill_inner_n_tuple (4, 4)
 	fill_inner_n_tuple (6, 6) fill_inner_n_tuple (4, 6)
@@ -687,7 +679,7 @@ pattern_end:
       action->type = RTE_FLOW_ACTION_TYPE_PASSTHRU;
     }
 
-  if (f->actions & VNET_FLOW_ACTION_MARK)
+  if (FLOW_NEEDS_MARK (f))
     {
       vec_add2 (actions, action, 1);
       mark.id = fe->mark;
@@ -698,8 +690,7 @@ pattern_end:
   vec_add2 (actions, action, 1);
   action->type = RTE_FLOW_ACTION_TYPE_END;
 
-  rv = rte_flow_validate (xd->device_index, &ingress, items, actions,
-			  &xd->last_flow_error);
+  rv = rte_flow_validate (xd->port_id, &ingress, items, actions, &xd->last_flow_error);
 
   if (rv)
     {
@@ -713,8 +704,7 @@ pattern_end:
       goto done;
     }
 
-  fe->handle = rte_flow_create (xd->device_index, &ingress, items, actions,
-				&xd->last_flow_error);
+  fe->handle = rte_flow_create (xd->port_id, &ingress, items, actions, &xd->last_flow_error);
 
   if (!fe->handle)
     rv = VNET_FLOW_ERROR_NOT_SUPPORTED;
@@ -726,8 +716,7 @@ done:
 }
 
 int
-dpdk_flow_ops_fn (vnet_main_t * vnm, vnet_flow_dev_op_t op, u32 dev_instance,
-		  u32 flow_index, uword * private_data)
+dpdk_flow_ops_fn (vnet_main_t *vnm, vnet_flow_dev_op_t op, u32 dev_instance, u32 flow_index)
 {
   vlib_main_t *vm = vlib_get_main ();
   dpdk_main_t *dm = &dpdk_main;
@@ -751,10 +740,9 @@ dpdk_flow_ops_fn (vnet_main_t * vnm, vnet_flow_dev_op_t op, u32 dev_instance,
 
   if (op == VNET_FLOW_DEV_OP_DEL_FLOW)
     {
-      fe = vec_elt_at_index (xd->flow_entries, *private_data);
+      fe = vec_elt_at_index (xd->flow_entries, flow->driver_data.opaque);
 
-      if ((rv = rte_flow_destroy (xd->device_index, fe->handle,
-				  &xd->last_flow_error)))
+      if ((rv = rte_flow_destroy (xd->port_id, fe->handle, &xd->last_flow_error)))
 	return VNET_FLOW_ERROR_INTERNAL;
 
       if (fe->mark)
@@ -768,6 +756,8 @@ dpdk_flow_ops_fn (vnet_main_t * vnm, vnet_flow_dev_op_t op, u32 dev_instance,
 
       clib_memset (fe, 0, sizeof (*fe));
       pool_put (xd->flow_entries, fe);
+      flow->driver_data.hw_if_index = ~0;
+      flow->driver_data.opaque = ~0;
 
       goto disable_rx_offload;
     }
@@ -785,9 +775,7 @@ dpdk_flow_ops_fn (vnet_main_t * vnm, vnet_flow_dev_op_t op, u32 dev_instance,
     }
 
   /* if we need to mark packets, assign one mark */
-  if (flow->actions & (VNET_FLOW_ACTION_MARK |
-		       VNET_FLOW_ACTION_REDIRECT_TO_NODE |
-		       VNET_FLOW_ACTION_BUFFER_ADVANCE))
+  if (FLOW_NEEDS_MARK (flow))
     {
       /* reserve slot 0 */
       if (xd->flow_lookup_entries == 0)
@@ -808,11 +796,7 @@ dpdk_flow_ops_fn (vnet_main_t * vnm, vnet_flow_dev_op_t op, u32 dev_instance,
   else
     fe->mark = 0;
 
-  if ((xd->flags & DPDK_DEVICE_FLAG_RX_FLOW_OFFLOAD) == 0)
-    {
-      xd->flags |= DPDK_DEVICE_FLAG_RX_FLOW_OFFLOAD;
-      dpdk_device_setup (xd);
-    }
+  xd->flags |= DPDK_DEVICE_FLAG_RX_FLOW_OFFLOAD;
 
   switch (flow->type)
     {
@@ -844,7 +828,8 @@ dpdk_flow_ops_fn (vnet_main_t * vnm, vnet_flow_dev_op_t op, u32 dev_instance,
       goto done;
     }
 
-  *private_data = fe - xd->flow_entries;
+  flow->driver_data.opaque = fe - xd->flow_entries;
+  flow->driver_data.hw_if_index = xd->hw_if_index;
 
 done:
   if (rv)
@@ -860,10 +845,7 @@ done:
 disable_rx_offload:
   if ((xd->flags & DPDK_DEVICE_FLAG_RX_FLOW_OFFLOAD) != 0
       && pool_elts (xd->flow_entries) == 0)
-    {
-      xd->flags &= ~DPDK_DEVICE_FLAG_RX_FLOW_OFFLOAD;
-      dpdk_device_setup (xd);
-    }
+    xd->flags &= ~DPDK_DEVICE_FLAG_RX_FLOW_OFFLOAD;
 
   return rv;
 }
@@ -873,7 +855,7 @@ format_dpdk_flow (u8 * s, va_list * args)
 {
   u32 dev_instance = va_arg (*args, u32);
   u32 flow_index = va_arg (*args, u32);
-  uword private_data = va_arg (*args, uword);
+  uword flow_entry_index = va_arg (*args, uword);
   dpdk_main_t *dm = &dpdk_main;
   dpdk_device_t *xd = vec_elt_at_index (dm->devices, dev_instance);
   dpdk_flow_entry_t *fe;
@@ -890,18 +872,10 @@ format_dpdk_flow (u8 * s, va_list * args)
       return s;
     }
 
-  if (private_data >= vec_len (xd->flow_entries))
+  if (flow_entry_index >= vec_len (xd->flow_entries))
     return format (s, "unknown flow");
 
-  fe = vec_elt_at_index (xd->flow_entries, private_data);
+  fe = vec_elt_at_index (xd->flow_entries, flow_entry_index);
   s = format (s, "mark %u", fe->mark);
   return s;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,17 +1,8 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #include <vlib/vlib.h>
 #include <vnet/vnet.h>
 #include <vppinfra/error.h>
@@ -234,7 +225,6 @@ show_ikev2_sa_command_fn (vlib_main_t * vm,
 {
   unformat_input_t _line_input, *line_input = &_line_input;
   ikev2_main_t *km = &ikev2_main;
-  ikev2_main_per_thread_data_t *tkm;
   ikev2_sa_t *sa;
   u64 rspi;
   u8 *s = 0;
@@ -256,9 +246,8 @@ show_ikev2_sa_command_fn (vlib_main_t * vm,
       unformat_free (line_input);
     }
 
-  vec_foreach (tkm, km->per_thread_data)
-  {
-    pool_foreach (sa, tkm->sas)  {
+  pool_foreach (sa, km->sas)
+    {
       if (show_one)
         {
           if (sa->rspi == rspi)
@@ -270,7 +259,6 @@ show_ikev2_sa_command_fn (vlib_main_t * vm,
       else
         s = format (s, "%U\n", format_ikev2_sa, sa, details);
     }
-  }
 
   vlib_cli_output (vm, "%v", s);
   vec_free (s);
@@ -489,9 +477,9 @@ ikev2_profile_add_del_command_fn (vlib_main_t * vm,
 	     unformat_ikev2_transform_integ_type, &integ_alg,
 	     unformat_ikev2_transform_dh_type, &dh_type))
 	{
-	  r =
-	    ikev2_set_profile_ike_transforms (vm, name, crypto_alg, integ_alg,
-					      dh_type, tmp1);
+	  r = ikev2_set_profile_ike_transforms (vm, name, crypto_alg, integ_alg,
+						IKEV2_TRANSFORM_PRF_TYPE_PRF_HMAC_SHA2_256, dh_type,
+						tmp1);
 	  goto done;
 	}
       else
@@ -502,10 +490,9 @@ ikev2_profile_add_del_command_fn (vlib_main_t * vm,
 	     unformat_ikev2_transform_encr_type, &crypto_alg, &tmp1,
 	     unformat_ikev2_transform_dh_type, &dh_type))
 	{
-	  r =
-	    ikev2_set_profile_ike_transforms (vm, name, crypto_alg,
-					      IKEV2_TRANSFORM_INTEG_TYPE_NONE,
-					      dh_type, tmp1);
+	  r = ikev2_set_profile_ike_transforms (
+	    vm, name, crypto_alg, IKEV2_TRANSFORM_INTEG_TYPE_NONE,
+	    IKEV2_TRANSFORM_PRF_TYPE_PRF_HMAC_SHA2_256, dh_type, tmp1);
 	  goto done;
 	}
       else
@@ -858,53 +845,10 @@ done:
 }
 
 VLIB_CLI_COMMAND (ikev2_initiate_command, static) = {
-    .path = "ikev2 initiate",
-    .short_help =
-        "ikev2 initiate sa-init <profile id>\n"
-        "ikev2 initiate del-child-sa <child sa ispi>\n"
-        "ikev2 initiate del-sa <sa ispi>\n"
-        "ikev2 initiate rekey-child-sa <child sa ispi>\n",
-    .function = ikev2_initiate_command_fn,
+  .path = "ikev2 initiate",
+  .short_help = "ikev2 initiate sa-init <profile id>\n"
+		"ikev2 initiate del-child-sa <child sa ispi>\n"
+		"ikev2 initiate del-sa <sa ispi>\n"
+		"ikev2 initiate rekey-child-sa <child sa ispi>\n",
+  .function = ikev2_initiate_command_fn,
 };
-
-static clib_error_t *
-ikev2_set_log_level_command_fn (vlib_main_t * vm,
-				unformat_input_t * input,
-				vlib_cli_command_t * cmd)
-{
-  unformat_input_t _line_input, *line_input = &_line_input;
-  u32 log_level = IKEV2_LOG_NONE;
-  clib_error_t *error = 0;
-
-  /* Get a line of input. */
-  if (!unformat_user (input, unformat_line_input, line_input))
-    return 0;
-
-  if (!unformat (line_input, "%d", &log_level))
-    {
-      error = clib_error_return (0, "unknown input '%U'",
-				 format_unformat_error, line_input);
-      goto done;
-    }
-  int rc = ikev2_set_log_level (log_level);
-  if (rc < 0)
-    error = clib_error_return (0, "setting log level failed!");
-
-done:
-  unformat_free (line_input);
-  return error;
-}
-
-VLIB_CLI_COMMAND (ikev2_set_log_level_command, static) = {
-  .path = "ikev2 set logging level",
-  .function = ikev2_set_log_level_command_fn,
-  .short_help = "ikev2 set logging level <0-5>",
-};
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

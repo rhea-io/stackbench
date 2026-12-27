@@ -1,8 +1,12 @@
+import ctypes
+import ctypes.util
 import os
+from select import select
 import shutil
 import socket
 from socket import inet_pton, inet_ntop
 import struct
+import sys
 import time
 from traceback import format_exc, format_stack
 from sh import tshark
@@ -29,8 +33,14 @@ from util import ppp, ppc, UnexpectedPacketError
 from scapy.utils6 import in6_getnsma, in6_getnsmac, in6_ismaddr
 
 
-class CaptureTimeoutError(Exception):
+class CaptureTimeoutError(TimeoutError):
     """Exception raised if capture or packet doesn't appear within timeout"""
+
+    pass
+
+
+class CaptureMismatchError(ValueError):
+    """Exception raised if number of captured packets doesn't match expectation"""
 
     pass
 
@@ -56,6 +66,13 @@ class VppPGInterface(VppInterface):
     def pg_index(self):
         """packet-generator interface index assigned by VPP"""
         return self._pg_index
+
+    @property
+    def csum_offload_enabled(self):
+        """csum offload enabled on packet-generator interface"""
+        if self._csum_offload_enabled == 0:
+            return "csum-offload-disabled"
+        return "csum-offload-enabled"
 
     @property
     def gso_enabled(self):
@@ -90,7 +107,7 @@ class VppPGInterface(VppInterface):
     @property
     def capture_cli(self):
         """CLI string to start capture on this interface"""
-        return self._capture_cli
+        return f"packet-generator capture {self.name} pcap {self.out_path}"
 
     def get_cap_name(self, worker=None):
         """return capture name for this interface and given worker"""
@@ -105,6 +122,8 @@ class VppPGInterface(VppInterface):
             self.pg_index,
             self.get_cap_name(worker),
         )
+        if self.maxframe is not None:
+            input_cli += " maxframe %u" % (self.maxframe)
         if nb_replays is not None:
             return "%s limit %d" % (input_cli, nb_replays)
         if worker is not None:
@@ -125,26 +144,30 @@ class VppPGInterface(VppInterface):
         self._out_history_counter += 1
         return v
 
-    def __init__(self, test, pg_index, gso, gso_size, mode):
+    def __init__(self, test, pg_index, csum_offload, gso, gso_size, mode):
         """Create VPP packet-generator interface"""
         super().__init__(test)
 
-        r = test.vapi.pg_create_interface_v2(pg_index, gso, gso_size, mode)
+        pg_flags = VppEnum.vl_api_pg_interface_flags_t.PG_API_FLAG_NONE
+        pgflags = VppEnum.vl_api_pg_interface_flags_t
+        if csum_offload:
+            pg_flags = pgflags.PG_API_FLAG_CSUM_OFFLOAD
+        if gso:
+            pg_flags = pgflags.PG_API_FLAG_GSO
+        r = test.vapi.pg_create_interface_v3(pg_index, pg_flags, gso_size, mode)
         self.set_sw_if_index(r.sw_if_index)
 
         self._in_history_counter = 0
         self._out_history_counter = 0
         self._out_assert_counter = 0
         self._pg_index = pg_index
+        self._csum_offload_enabled = csum_offload
         self._gso_enabled = gso
         self._gso_size = gso_size
         self._coalesce_enabled = 0
+        self._maxframe: int | None = None
         self._out_file = "pg%u_out.pcap" % self.pg_index
         self._out_path = self.test.tempdir + "/" + self._out_file
-        self._capture_cli = "packet-generator capture pg%u pcap %s" % (
-            self.pg_index,
-            self.out_path,
-        )
         self._cap_name = "pcap%u-sw_if_index-%s" % (self.pg_index, self.sw_if_index)
 
     def remove_vpp_config(self):
@@ -225,6 +248,19 @@ class VppPGInterface(VppInterface):
         self._coalesce_enabled = 0
         self.test.vapi.pg_interface_enable_disable_coalesce(self.sw_if_index, 0)
 
+    @property
+    def maxframe(self):
+        return self._maxframe
+
+    @maxframe.setter
+    def maxframe(self, value: int | None) -> None:
+        if value is not None:
+            if not isinstance(value, int):
+                raise TypeError("expected int or None")
+            if value < 0:
+                raise ValueError(f"invalid maxframe value '{value}', must be >= 0")
+        self._maxframe = value
+
     def add_stream(self, pkts, nb_replays=None, worker=None):
         """
         Add a stream of packets to this packet-generator
@@ -256,11 +292,28 @@ class VppPGInterface(VppInterface):
             f.writelines(format_stack())
         self._out_assert_counter += 1
 
-    def _get_capture(self, timeout, filter_out_fn=is_ipv6_misc):
+    def _get_capture(self, filter_out_fn=is_ipv6_misc):
         """Helper method to get capture and filter it"""
         try:
-            if not self.wait_for_capture_file(timeout):
+            self.wait_for_pg_stop()
+            # "show packet-generator" CLI is not mp_safe, so VPP parks all
+            # worker threads at a barrier before executing it. By the time
+            # the CLI returns "stopped", every packet that was injected by
+            # the packet-generator has fully traversed the graph (run to
+            # completion). If any of those packets reached a pg output
+            # interface, VPP's pg_output node has already called
+            # pcap_write() which issues a write() syscall — making the
+            # capture file visible in the kernel VFS immediately (no fsync
+            # needed; stat() checks the dentry cache, not the block
+            # device). Therefore a single os.path.isfile() after pg stop
+            # is sufficient: the file is either here now or no packets
+            # were captured.
+            if not os.path.isfile(self.out_path):
+                self.test.logger.debug(
+                    "Capture file %s not found after pg stop" % self.out_path
+                )
                 return None
+            self.link_pcap_file(self.out_path, "out", self.out_history_counter)
             output = rdpcap(self.out_path)
             self.test.logger.debug(f"Capture has {len(output.res)} packets")
         except:
@@ -280,7 +333,7 @@ class VppPGInterface(VppInterface):
         return output
 
     def get_capture(
-        self, expected_count=None, remark=None, timeout=1, filter_out_fn=is_ipv6_misc
+        self, expected_count=None, remark=None, timeout=None, filter_out_fn=is_ipv6_misc
     ):
         """Get captured packets
 
@@ -288,7 +341,9 @@ class VppPGInterface(VppInterface):
                                then self.test.packet_count_for_dst_pg_idx is
                                used to lookup the expected count
         :param remark: remark printed into debug logs
-        :param timeout: how long to wait for packets
+        :param timeout: how long to wait for packets, needed if packet capture
+                        is independent of packet generator (e.g. packets
+                        generated by timers)
         :param filter_out_fn: filter applied to each packet, packets for which
                               the filter returns True are removed from capture
         :returns: iterable packets
@@ -301,23 +356,21 @@ class VppPGInterface(VppInterface):
             expected_count = self.test.get_packet_count_for_if_idx(self.sw_if_index)
             based_on = "based on stored packet_infos"
             if expected_count == 0:
-                raise Exception(
-                    "Internal error, expected packet count for %s is 0!" % name
-                )
+                raise RuntimeError(f"Expected packet count for {name} is 0!")
         self.test.logger.debug(
             "Expecting to capture %s (%s) packets on %s"
             % (expected_count, based_on, name)
         )
-        while remaining_time > 0:
+        while remaining_time is None or remaining_time > 0:
             before = time.time()
-            capture = self._get_capture(remaining_time, filter_out_fn)
+            capture = self._get_capture(filter_out_fn)
             elapsed_time = time.time() - before
             if capture:
                 if len(capture.res) == expected_count:
                     # bingo, got the packets we expected
                     return capture
                 elif len(capture.res) > expected_count:
-                    self.test.logger.error(
+                    self.test.logger.info(
                         ppc(
                             f"Unexpected packets captured, got {len(capture.res)}, expected {expected_count}:",
                             capture,
@@ -333,6 +386,8 @@ class VppPGInterface(VppInterface):
             elif expected_count == 0:
                 # bingo, got None as we expected - return empty capture
                 return PacketList()
+            if remaining_time is None:
+                break
             remaining_time -= elapsed_time
         if capture:
             self.generate_debug_aid("count-mismatch")
@@ -343,14 +398,17 @@ class VppPGInterface(VppInterface):
                     f"\n({len(capture)} packets captured in total){rem} on {name}",
                 )
             msg = f"Captured packets mismatch, captured {len(capture.res)} packets, expected {expected_count} packets on {name}:"
-            raise Exception(f"{ppc(msg, capture)}")
+            raise CaptureMismatchError(f"{ppc(msg, capture)}")
         else:
             if 0 == expected_count:
                 return
-            raise Exception(f"No packets captured on {name} (timeout = {timeout}s)")
+            timeout_str = "None" if timeout is None else f"{timeout}s"
+            raise CaptureTimeoutError(
+                f"No packets captured on {name} (timeout is {timeout_str})"
+            )
 
     def assert_nothing_captured(
-        self, timeout=1, remark=None, filter_out_fn=is_ipv6_misc
+        self, timeout=None, remark=None, filter_out_fn=is_ipv6_misc
     ):
         """Assert that nothing unfiltered was captured on interface
 
@@ -365,6 +423,57 @@ class VppPGInterface(VppInterface):
             # junk filtered out, we're good
             return
 
+    def _wait_for_file_inotify(self, path, timeout):
+        """Wait for file to appear using Linux inotify. Returns True if file
+        appeared, False on timeout. Falls back to polling on non-Linux."""
+        if os.path.isfile(path):
+            return True
+        if sys.platform != "linux":
+            return self._wait_for_file_poll(path, timeout)
+
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        IN_CREATE = 0x00000100
+        IN_MOVED_TO = 0x00000080
+        IN_NONBLOCK = 0x00000800
+
+        fd = libc.inotify_init1(IN_NONBLOCK)
+        if fd < 0:
+            return self._wait_for_file_poll(path, timeout)
+        try:
+            dirpath = os.path.dirname(path)
+            wd = libc.inotify_add_watch(
+                fd, dirpath.encode("utf-8"), IN_CREATE | IN_MOVED_TO
+            )
+            if wd < 0:
+                return self._wait_for_file_poll(path, timeout)
+            # re-check after watch is established to close the race window
+            if os.path.isfile(path):
+                return True
+            deadline = time.time() + timeout
+            while True:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return os.path.isfile(path)
+                ready, _, _ = select([fd], [], [], remaining)
+                if ready:
+                    os.read(fd, 4096)  # drain events
+                    if os.path.isfile(path):
+                        return True
+                    # event was for a different file in the directory
+                else:
+                    return os.path.isfile(path)
+        finally:
+            os.close(fd)
+
+    def _wait_for_file_poll(self, path, timeout):
+        """Fallback file-wait using polling (for non-Linux platforms)."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if os.path.isfile(path):
+                return True
+            time.sleep(0.01)
+        return os.path.isfile(path)
+
     def wait_for_pg_stop(self):
         # wait till packet-generator is stopped
         # "show packet-generator" while it is still running gives this:
@@ -378,39 +487,6 @@ class VppPGInterface(VppInterface):
             if time.time() > deadline:
                 self.test.logger.debug("Timeout waiting for pg to stop")
                 break
-
-    def wait_for_capture_file(self, timeout=1):
-        """
-        Wait until pcap capture file appears
-
-        :param timeout: How long to wait for the packet (default 1s)
-
-        :returns: True/False if the file is present or appears within timeout
-        """
-        self.wait_for_pg_stop()
-        deadline = time.time() + timeout
-        if not os.path.isfile(self.out_path):
-            self.test.logger.debug(
-                f"Waiting for capture file {self.out_path} to appear, timeout is {timeout}s\n"
-                f"{' '.join(format_stack(limit=10))}"
-            )
-        else:
-            self.test.logger.debug("Capture file %s already exists" % self.out_path)
-            self.link_pcap_file(self.out_path, "out", self.out_history_counter)
-            return True
-        while time.time() < deadline:
-            if os.path.isfile(self.out_path):
-                break
-            self._test.sleep(0)  # yield
-        if os.path.isfile(self.out_path):
-            self.test.logger.debug(
-                "Capture file appeared after %fs" % (time.time() - (deadline - timeout))
-            )
-        else:
-            self.test.logger.debug("Timeout - capture file still nowhere")
-            return False
-        self.link_pcap_file(self.out_path, "out", self.out_history_counter)
-        return True
 
     def verify_enough_packet_data_in_pcap(self):
         """
@@ -444,15 +520,19 @@ class VppPGInterface(VppInterface):
 
         :param timeout: How long to wait for the packet
 
-        :returns: Captured packet if no packet arrived within timeout
-        :raises Exception: if no packet arrives within timeout
+        :returns: Captured packet if packet arrived within timeout
+        :raises CaptureTimeoutError: if no packet arrives within timeout
         """
         deadline = time.time() + timeout
         if self._pcap_reader is None:
-            if not self.wait_for_capture_file(timeout):
-                raise CaptureTimeoutError(
-                    "Capture file %s did not appear within timeout" % self.out_path
-                )
+            if not os.path.isfile(self.out_path):
+                remaining = deadline - time.time()
+                if remaining <= 0 or not self._wait_for_file_inotify(
+                    self.out_path, remaining
+                ):
+                    raise CaptureTimeoutError(
+                        "Capture file %s did not appear within timeout" % self.out_path
+                    )
             while time.time() < deadline:
                 try:
                     self._pcap_reader = PcapReader(self.out_path)
@@ -499,7 +579,7 @@ class VppPGInterface(VppInterface):
     def create_arp_req(self):
         """Create ARP request applicable for this interface"""
         return Ether(dst="ff:ff:ff:ff:ff:ff", src=self.remote_mac) / ARP(
-            op=ARP.who_has,
+            op=getattr(ARP, "who_has", 1),
             pdst=self.local_ip4,
             psrc=self.remote_ip4,
             hwsrc=self.remote_mac,
@@ -539,25 +619,23 @@ class VppPGInterface(VppInterface):
         self.test.logger.info(self.test.vapi.cli("show trace"))
         try:
             captured_packet = pg_interface.wait_for_packet(1)
-        except:
+        except CaptureTimeoutError:
             self.test.logger.info("No ARP received on port %s" % pg_interface.name)
             return
         arp_reply = captured_packet.copy()  # keep original for exception
-        try:
-            if arp_reply[ARP].op == ARP.is_at:
-                self.test.logger.info(
-                    "VPP %s MAC address is %s " % (self.name, arp_reply[ARP].hwsrc)
-                )
-                self._local_mac = arp_reply[ARP].hwsrc
-            else:
-                self.test.logger.info("No ARP received on port %s" % pg_interface.name)
-        except:
-            self.test.logger.error(
+        if ARP not in arp_reply:
+            raise UnexpectedPacketError(
                 ppp("Unexpected response to ARP request:", captured_packet)
             )
-            raise
+        if arp_reply[ARP].op == getattr(ARP, "is_at", 2):
+            self.test.logger.info(
+                "VPP %s MAC address is %s " % (self.name, arp_reply[ARP].hwsrc)
+            )
+            self._local_mac = arp_reply[ARP].hwsrc
+        else:
+            self.test.logger.info("No ARP received on port %s" % pg_interface.name)
 
-    def resolve_ndp(self, pg_interface=None, timeout=1, link_layer=False):
+    def resolve_ndp(self, pg_interface=None, timeout=1.0, link_layer=False):
         """Resolve NDP using provided packet-generator interface
 
         :param pg_interface: interface used to resolve, if None then this
@@ -587,8 +665,8 @@ class VppPGInterface(VppInterface):
                 captured_packet = pg_interface.wait_for_packet(
                     deadline - now, filter_out_fn=None
                 )
-            except:
-                self.test.logger.error("Timeout while waiting for NDP response")
+            except CaptureTimeoutError:
+                self.test.logger.info("Timeout while waiting for NDP response")
                 raise
             ndp_reply = captured_packet.copy()  # keep original for exception
             try:
@@ -608,4 +686,4 @@ class VppPGInterface(VppInterface):
             now = time.time()
 
         self.test.logger.debug(self.test.vapi.cli("show trace"))
-        raise Exception("Timeout while waiting for NDP response")
+        raise CaptureTimeoutError("Timeout while waiting for NDP response")

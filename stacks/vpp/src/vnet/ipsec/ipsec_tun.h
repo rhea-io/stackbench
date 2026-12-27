@@ -1,19 +1,8 @@
-/*
- * ipsec_tun.h : IPSEC tunnel protection
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
+/* ipsec_tun.h : IPSEC tunnel protection */
 
 #include <vnet/ipsec/ipsec.h>
 
@@ -89,12 +78,24 @@ typedef struct ipsec6_tunnel_kv_t_
   ipsec_tun_lkup_result_t value;
 } __clib_packed ipsec6_tunnel_kv_t;
 
+typedef struct
+{
+  union
+  {
+    ipsec4_tunnel_kv_t kv4;
+    ipsec6_tunnel_kv_t kv6;
+  };
+  u8 is_ip6;
+  u32 seq;
+} ipsec_tun_protect_input_trace_t;
+
 STATIC_ASSERT_SIZEOF (ipsec6_tunnel_kv_t, sizeof (clib_bihash_kv_24_16_t));
 STATIC_ASSERT_OFFSET_OF (ipsec6_tunnel_kv_t, value,
 			 STRUCT_OFFSET_OF (clib_bihash_kv_24_16_t, value));
 
 extern u8 *format_ipsec4_tunnel_kv (u8 * s, va_list * args);
 extern u8 *format_ipsec6_tunnel_kv (u8 * s, va_list * args);
+format_function_t format_ipsec_tun_protect_input_trace;
 
 typedef struct ipsec_ep_t_
 {
@@ -185,11 +186,3 @@ ipsec_tun_protect_get_sa_out (adj_index_t ai)
 
   return (ipsec_tun_protect_sa_by_adj_index[ai]);
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

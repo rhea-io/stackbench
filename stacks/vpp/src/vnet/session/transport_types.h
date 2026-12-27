@@ -1,23 +1,13 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef VNET_VNET_URI_TRANSPORT_TYPES_H_
 #define VNET_VNET_URI_TRANSPORT_TYPES_H_
 
 #include <vnet/vnet.h>
-#include <vnet/ip/ip.h>
+#include <vnet/ip/ip_types.h>
 #include <vnet/tcp/tcp_debug.h>
 #include <vppinfra/bihash_24_8.h>
 
@@ -34,9 +24,8 @@ typedef enum transport_dequeue_type_
 
 typedef enum transport_service_type_
 {
-  TRANSPORT_SERVICE_VC,		/**< virtual circuit service */
-  TRANSPORT_SERVICE_CL,		/**< connectionless service */
-  TRANSPORT_SERVICE_APP,	/**< app transport service */
+  TRANSPORT_SERVICE_VC, /**< virtual circuit service */
+  TRANSPORT_SERVICE_CL, /**< connectionless service */
   TRANSPORT_N_SERVICES
 } transport_service_type_t;
 
@@ -49,11 +38,12 @@ typedef enum transport_service_type_
  *        are that connections are not pinned to workers and listeners will
  *        have fifos associated to them
  */
-#define foreach_transport_connection_flag                                     \
-  _ (IS_TX_PACED, "tx_paced")                                                 \
-  _ (NO_LOOKUP, "no_lookup")                                                  \
-  _ (DESCHED, "descheduled")                                                  \
-  _ (CLESS, "connectionless")
+#define foreach_transport_connection_flag                                                          \
+  _ (IS_TX_PACED, "tx_paced")                                                                      \
+  _ (NO_LOOKUP, "no_lookup")                                                                       \
+  _ (DESCHED, "descheduled")                                                                       \
+  _ (CLESS, "connectionless")                                                                      \
+  _ (ERROR, "error")
 
 typedef enum transport_connection_flags_bits_
 {
@@ -69,18 +59,25 @@ typedef enum transport_connection_flags_
   TRANSPORT_CONNECTION_F_##sym = 1 << TRANSPORT_CONNECTION_F_BIT_##sym,
   foreach_transport_connection_flag
 #undef _
-} transport_connection_flags_t;
+} __clib_packed transport_connection_flags_t;
 
 typedef struct _spacer
 {
   u64 bytes_per_sec;
-  i64 bucket;
+  f64 bucket;
+  f64 catchup_credit;
   clib_us_time_t last_update;
-  f32 tokens_per_period;
-  u32 max_burst;
+  f64 tokens_per_period;
+  u16 min_burst;
+  u16 max_burst;
+  u16 burst_cap;
 } spacer_t;
 
+STATIC_ASSERT (sizeof (spacer_t) == 48, "pacer state size");
+
 #define TRANSPORT_CONN_ID_LEN	44
+/* This includes proto and ip4 flag which should not be overwritten */
+#define TRANSPORT_CONN_ID_AND_TYPE_LEN 48
 
 /*
  * Protocol independent transport properties associated to a session
@@ -100,22 +97,21 @@ typedef struct _transport_connection
       u32 fib_index;		/**< Network namespace */
       u16 rmt_port;		/**< Remote port */
       u16 lcl_port;		/**< Local port */
+      u8 dscp;			/**< Differentiated Services Code Point */
+      u8 unused[3];		/**< Last unused bytes in conn id */
       u8 is_ip4;		/**< Flag if IP4 connection */
       u8 proto;			/**< Protocol id */
-      u8 unused[2];		/**< First field after id wants to be
-				     4-byte aligned) */
     };
     /*
-     * Opaque connection ID
+     * Opaque connection ID, does not include is_ip4 and proto
      */
     u8 opaque_conn_id[TRANSPORT_CONN_ID_LEN];
   };
 
-  u32 s_index;			/**< Parent session index */
-  u32 c_index;			/**< Connection index in transport pool */
+  u32 s_index;			    /**< Parent session index */
+  u32 c_index;			    /**< Connection index in transport pool */
   clib_thread_index_t thread_index; /**< Worker-thread index */
-  u8 flags;			/**< Transport specific flags */
-  u8 dscp;			/**< Differentiated Services Code Point */
+  transport_connection_flags_t flags; /**< Transport specific flags */
 
   /*fib_node_index_t rmt_fei;
      dpo_id_t rmt_dpo; */
@@ -160,8 +156,10 @@ typedef struct _transport_connection
 #define s_ho_handle pacer.bytes_per_sec
 } transport_connection_t;
 
-STATIC_ASSERT (STRUCT_OFFSET_OF (transport_connection_t, s_index)
-	       == TRANSPORT_CONN_ID_LEN, "update conn id len");
+STATIC_ASSERT (STRUCT_OFFSET_OF (transport_connection_t, is_ip4) == TRANSPORT_CONN_ID_LEN,
+	       "update conn id len");
+STATIC_ASSERT (STRUCT_OFFSET_OF (transport_connection_t, s_index) == TRANSPORT_CONN_ID_AND_TYPE_LEN,
+	       "update conn id type len");
 
 /* Warn if size changes. Two cache lines is already generous, hopefully we
  * won't have to outgrow that. */
@@ -186,6 +184,34 @@ typedef enum _transport_proto
 } transport_proto_t;
 
 #define TRANSPORT_PROTO_NONE TRANSPORT_PROTO_CT
+
+typedef enum transport_fmt_req_flag_
+{
+  TRANSPORT_FMT_REQ_LEVEL_MASK = (1 << 2) - 1,
+  TRANSPORT_FMT_REQ_F_CONN_ID = 1 << 8,
+  TRANSPORT_FMT_REQ_F_STATE = 1 << 9,
+  TRANSPORT_FMT_REQ_F_DETAIL = 1 << 10,
+} transport_fmt_req_flag_t;
+
+typedef union transport_fmt_req_
+{
+    u32 as_u32;
+    struct
+    {
+    u32 level : 2;
+    u32 : 6;
+    u32 conn_id : 1;
+    u32 transport_state : 1;
+    u32 transport_detail : 1;
+    u32 : 21;
+    };
+} transport_fmt_req_t;
+
+static_always_inline uword
+transport_fmt_req_is_explicit (transport_fmt_req_t fmt)
+{
+    return !!(fmt.as_u32 & ~TRANSPORT_FMT_REQ_LEVEL_MASK);
+}
 
 u8 *format_transport_proto (u8 * s, va_list * args);
 u8 *format_transport_proto_short (u8 * s, va_list * args);
@@ -256,45 +282,136 @@ typedef enum transport_endpt_attr_flag_
 #undef _
 } __clib_packed transport_endpt_attr_flag_t;
 
-#define foreach_transport_attr_fields                                         \
-  _ (u64, next_output_node, NEXT_OUTPUT_NODE)                                 \
-  _ (u16, mss, MSS)                                                           \
-  _ (u8, flags, FLAGS)                                                        \
-  _ (u8, cc_algo, CC_ALGO)                                                    \
-  _ (transport_endpoint_t, ext_endpt, EXT_ENDPT)
-
-typedef enum transport_endpt_attr_type_
-{
-#define _(type, name, str) TRANSPORT_ENDPT_ATTR_##str,
-  foreach_transport_attr_fields
-#undef _
-} __clib_packed transport_endpt_attr_type_t;
-
-typedef struct transport_endpt_attr_
-{
-  transport_endpt_attr_type_t type;
-  union
-  {
-#define _(type, name, str) type name;
-    foreach_transport_attr_fields
-#undef _
-  };
-} transport_endpt_attr_t;
-
 typedef enum transport_endpt_ext_cfg_type_
 {
   TRANSPORT_ENDPT_EXT_CFG_NONE,
   TRANSPORT_ENDPT_EXT_CFG_CRYPTO,
   TRANSPORT_ENDPT_EXT_CFG_HTTP,
+  TRANSPORT_ENDPT_EXT_CFG_QUIC,
 } transport_endpt_ext_cfg_type_t;
+
+#define foreach_tls_verify_cfg                                                                     \
+  _ (NONE, "none")                                                                                 \
+  _ (PEER, "peer")                                                                                 \
+  _ (PEER_CERT, "peer-cert")                                                                       \
+  _ (HOSTNAME, "hostname")                                                                         \
+  _ (HOSTNAME_STRICT, "hostname-strict")                                                           \
+  _ (PEER_CERT_APP_VERIFY, "peer-cert-app-verify")
+
+enum tls_verify_cfg_bit_
+{
+#define _(sym, name) TLS_VERIFY_CFG_BIT_##sym,
+  foreach_tls_verify_cfg
+#undef _
+    TLS_VERIFY_CFG_N_BITS
+};
+
+typedef enum tls_verify_cfg_
+{
+#define _(sym, name) TLS_VERIFY_F_##sym = 1 << TLS_VERIFY_CFG_BIT_##sym,
+  foreach_tls_verify_cfg
+#undef _
+} tls_verify_cfg_t;
+
+format_function_t format_tls_verify_cfg;
+
+#define foreach_tls_alpn_protos                                               \
+  _ (NONE, "none")                                                            \
+  _ (HTTP_1_1, "http/1.1")                                                    \
+  _ (HTTP_2, "h2")                                                            \
+  _ (HTTP_3, "h3")                                                            \
+  _ (IMAP, "imap")                                                            \
+  _ (POP3, "pop3")                                                            \
+  _ (SMB2, "smb")                                                             \
+  _ (TURN, "stun.turn")                                                       \
+  _ (STUN, "stun.nat-discovery")                                              \
+  _ (WEBRTC, "webrtc")                                                        \
+  _ (CWEBRTC, "c-webrtc")                                                     \
+  _ (FTP, "ftp")                                                              \
+  _ (MANAGE_SIEVE, "managesieve")                                             \
+  _ (COAP_TLS, "coap")                                                        \
+  _ (COAP_DSTL, "co")                                                         \
+  _ (XMPP_CLIENT, "xmpp-client")                                              \
+  _ (XMPP_SERVER, "xmpp-server")                                              \
+  _ (ACME_TLS_1, "acme-tls/1")                                                \
+  _ (MQTT, "mqtt")                                                            \
+  _ (DNS_OVER_TLS, "dot")                                                     \
+  _ (NTSKE_1, "ntske/1")                                                      \
+  _ (SUN_RPC, "sunrpc")                                                       \
+  _ (IRC, "irc")                                                              \
+  _ (NNTP, "nntp")                                                            \
+  _ (NNSP, "nnsp")                                                            \
+  _ (DOQ, "doq")                                                              \
+  _ (SIP_2, "sip/2")                                                          \
+  _ (TDS_8_0, "tds/8.0")                                                      \
+  _ (DICOM, "dicom")                                                          \
+  _ (POSTGRESQL, "postgresql")                                                \
+  _ (RADIUS_1_0, "radius/1.0")                                                \
+  _ (RADIUS_1_1, "radius/1.1")
+
+typedef enum tls_alpn_proto_
+{
+#define _(sym, str) TLS_ALPN_PROTO_##sym,
+  foreach_tls_alpn_protos
+#undef _
+} __clib_packed tls_alpn_proto_t;
+
+typedef struct tls_alpn_proto_id_
+{
+  u8 len;
+  u8 *base;
+} tls_alpn_proto_id_t;
+
+static const tls_alpn_proto_id_t tls_alpn_proto_ids[] = {
+#define _(sym, str) { (u8) (sizeof (str) - 1), (u8 *) str },
+  foreach_tls_alpn_protos
+#undef _
+};
+
+static_always_inline u8
+tls_alpn_proto_id_eq (tls_alpn_proto_id_t *actual,
+		      tls_alpn_proto_id_t *expected)
+{
+  if (actual->len != expected->len)
+    return 0;
+  return memcmp (actual->base, expected->base, expected->len) == 0 ? 1 : 0;
+}
+
+tls_alpn_proto_t tls_alpn_proto_by_str (tls_alpn_proto_id_t *alpn_id);
+format_function_t format_tls_alpn_proto;
 
 typedef struct transport_endpt_crypto_cfg_
 {
-  u32 ckpair_index;
-  u8 alpn_protos[4]; /**< ordered by preference for server */
-  u8 crypto_engine;
-  u8 hostname[256]; /**< full domain len is 255 as per rfc 3986 */
+  u32 ckpair_index;	       /**< index of ck pair in application crypto layer */
+  u32 ca_trust_index;	       /**< index of ca trust in application crypto layer */
+  u32 tls_profile_index;       /**< index of tls profile, ~0 = use defaults */
+  u32 owner_app_wrk_index;     /**< app worker owning app-scoped crypto objects */
+  u8 alpn_protos[4];	       /**< ordered by preference for server */
+  u8 crypto_engine;	       /**< crypto engine requested */
+  tls_verify_cfg_t verify_cfg; /**< cert verification mode */
+  u8 hostname[256];	       /**< full domain len is 255 as per rfc 3986 */
 } transport_endpt_crypto_cfg_t;
+
+typedef enum tls_cert_flags_
+{
+  TLS_CERT_F_LEAF = 1 << 0,
+  TLS_CERT_F_CHAIN = 1 << 1,
+} tls_cert_flags_t;
+
+typedef struct tls_cert_
+{
+  void *cert;  /**< leaf cert, engine native; OpenSSL: caller-owned X509* */
+  void *chain; /**< cert chain, engine native; OpenSSL: borrowed STACK_OF(X509)* */
+  u32 flags;   /**< requested on input and valid TLS_CERT_F_* values on output */
+} tls_cert_t;
+
+typedef struct tls_profile_info_
+{
+  u8 *cipher;	      /**< negotiated cipher name */
+  u16 tls_version;    /**< negotiated TLS version */
+  u8 *key_agreement;  /**< negotiated key agreement algorithm */
+  u8 *signature_algo; /**< negotiated signature algorithm */
+} tls_profile_info_t;
 
 typedef struct transport_endpt_ext_cfg_
 {
@@ -324,6 +441,43 @@ typedef struct transport_endpt_ext_cfgs_
     .len = 0, .tail_offset = 0, .data = 0,                                    \
   }
 
+#define foreach_transport_attr_fields                                                              \
+  _ (u64, next_output_node, NEXT_OUTPUT_NODE)                                                      \
+  _ (u16, mss, MSS)                                                                                \
+  _ (u8, flags, FLAGS)                                                                             \
+  _ (u8, cc_algo, CC_ALGO)                                                                         \
+  _ (transport_endpoint_t, ext_endpt, EXT_ENDPT)                                                   \
+  _ (tls_cert_t, tls_peer_cert, TLS_PEER_CERT)                                                     \
+  _ (tls_alpn_proto_t, tls_alpn, TLS_ALPN)                                                         \
+  _ (tls_profile_info_t, tls_profile_info, TLS_PROFILE_INFO)                                       \
+  _ (u64, next_transport, NEXT_TRANSPORT)                                                          \
+  _ (u64, app_proto_err_code, APP_PROTO_ERR_CODE)
+
+typedef enum transport_endpt_attr_type_
+{
+#define _(type, name, str) TRANSPORT_ENDPT_ATTR_##str,
+  foreach_transport_attr_fields
+#undef _
+} __clib_packed transport_endpt_attr_type_t;
+
+typedef struct transport_endpt_attr_
+{
+  transport_endpt_attr_type_t type;
+  union
+  {
+#define _(type, name, str) type name;
+    foreach_transport_attr_fields
+#undef _
+  };
+} transport_endpt_attr_t;
+
+typedef void *transport_cleanup_cb_fn;
+
+/* Reuse tc connection pacer bytes_per_sec field to store cleanup callback function pointer */
+#define transport_set_cleanup_cb_fn(tc, fn) ((tc)->pacer.bytes_per_sec = pointer_to_uword (cb_fn))
+#define transport_get_cleanup_cb_fn(tc)                                                            \
+  ((transport_cleanup_cb_fn) uword_to_pointer ((tc)->pacer.bytes_per_sec, void *))
+
 typedef clib_bihash_24_8_t transport_endpoint_table_t;
 
 #define ENDPOINT_INVALID_INDEX ((u32)~0)
@@ -345,11 +499,3 @@ transport_service_type_t transport_protocol_service_type (transport_proto_t);
 transport_tx_fn_type_t transport_protocol_tx_fn_type (transport_proto_t tp);
 
 #endif /* VNET_VNET_URI_TRANSPORT_TYPES_H_ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

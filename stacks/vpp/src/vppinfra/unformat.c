@@ -1,39 +1,7 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Copyright (c) 2001, 2002, 2003 Eliot Dresselhaus
  */
-/*
-  Copyright (c) 2001, 2002, 2003 Eliot Dresselhaus
-
-  Permission is hereby granted, free of charge, to any person obtaining
-  a copy of this software and associated documentation files (the
-  "Software"), to deal in the Software without restriction, including
-  without limitation the rights to use, copy, modify, merge, publish,
-  distribute, sublicense, and/or sell copies of the Software, and to
-  permit persons to whom the Software is furnished to do so, subject to
-  the following conditions:
-
-  The above copyright notice and this permission notice shall be
-  included in all copies or substantial portions of the Software.
-
-  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-*/
 
 #include <vppinfra/format.h>
 #include <fcntl.h>
@@ -411,6 +379,51 @@ unformat_line_input (unformat_input_t * i, va_list * va)
 #define UNFORMAT_INTEGER_SIGNED		1
 #define UNFORMAT_INTEGER_UNSIGNED	0
 
+/* True if the parsed value fits the destination without truncation.
+   For signed formats @value is the value before unary minus. */
+static int
+unformat_integer_value_ok (uword value, uword sign, uword is_signed, uword data_bytes)
+{
+  if (is_signed == UNFORMAT_INTEGER_UNSIGNED)
+    {
+      switch (data_bytes)
+	{
+	case 1:
+	  return value <= CLIB_U8_MAX;
+	case 2:
+	  return value <= CLIB_U16_MAX;
+	case 4:
+	  return value <= CLIB_U32_MAX;
+	case 8:
+	  return value <= CLIB_U64_MAX;
+	default:
+	  return 0;
+	}
+    }
+
+  switch (data_bytes)
+    {
+    case 1:
+      if (!sign)
+	return value <= CLIB_I8_MAX;
+      return value <= (uword) CLIB_I8_MAX + 1;
+    case 2:
+      if (!sign)
+	return value <= CLIB_I16_MAX;
+      return value <= (uword) CLIB_I16_MAX + 1;
+    case 4:
+      if (!sign)
+	return value <= CLIB_I32_MAX;
+      return value <= (uword) CLIB_I32_MAX + 1;
+    case 8:
+      if (!sign)
+	return value <= CLIB_I64_MAX;
+      return value <= (uword) CLIB_I64_MAX + 1;
+    default:
+      return 0;
+    }
+}
+
 static uword
 unformat_integer (unformat_input_t * input,
 		  va_list * va, uword base, uword is_signed, uword data_bytes)
@@ -496,35 +509,40 @@ unformat_integer (unformat_input_t * input,
     }
 
 done:
-  if (sign)
-    value = -value;
-
   if (n_digits > 0)
     {
-      void *v = va_arg (*va, void *);
-
       if (data_bytes == ~0)
 	data_bytes = sizeof (int);
 
-      switch (data_bytes)
-	{
-	case 1:
-	  *(u8 *) v = value;
-	  break;
-	case 2:
-	  *(u16 *) v = value;
-	  break;
-	case 4:
-	  *(u32 *) v = value;
-	  break;
-	case 8:
-	  *(u64 *) v = value;
-	  break;
-	default:
-	  goto error;
-	}
+      if (!unformat_integer_value_ok (value, sign, is_signed, data_bytes))
+	goto error;
 
-      return 1;
+      if (sign)
+	value = -value;
+
+      {
+	void *v = va_arg (*va, void *);
+
+	switch (data_bytes)
+	  {
+	  case 1:
+	    *(u8 *) v = value;
+	    break;
+	  case 2:
+	    *(u16 *) v = value;
+	    break;
+	  case 4:
+	    *(u32 *) v = value;
+	    break;
+	  case 8:
+	    *(u64 *) v = value;
+	    break;
+	  default:
+	    goto error;
+	  }
+
+	return 1;
+      }
     }
 
 error:
@@ -790,9 +808,24 @@ do_percent (unformat_input_t * input, va_list * va, const char *f)
       {
 	int *var = va_arg (*va, int *);
 	uword val = va_arg (*va, int);
-
+	/*
+	 * '|' or's the argument (1-n bits) into a variable.
+	 */
 	if (cf == '|')
 	  val |= *var;
+	else
+	  {
+	    uword non_default_value;
+	    /*
+	     * "=" sets a variable.
+	     * a call of the form unformat(input, "verbose %=" &verbose, XXX)
+	     * with input "verbose NNN" sets the variable to NNN
+	     * with input "verbose" set the variable to XXX
+	     */
+	    if (unformat (input, "%u", &non_default_value))
+	      val = non_default_value;
+	  }
+
 	*var = val;
 	n = 1;
       }
@@ -1210,11 +1243,3 @@ unformat_u16 (unformat_input_t *input, va_list *args)
   *d = tmp;
   return 1;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

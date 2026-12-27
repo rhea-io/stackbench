@@ -1,24 +1,18 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <arpa/inet.h>
 #include <vnet/session/application.h>
+#include <vnet/session/application_crypto.h>
 #include <vnet/session/session.h>
+#include <vnet/session/session_sdl.h>
 #include <vnet/session/transport.h>
+#include <vnet/tcp/tcp_inlines.h>
 #include <sys/epoll.h>
 #include <vnet/session/session_rules_table.h>
+#include <unittest/session/test_session_helpers.h>
 
 #define SESSION_TEST_I(_cond, _comment, _args...)		\
 ({								\
@@ -43,165 +37,168 @@
     }                                                                         \
   while (0)
 
-#define ST_DBG(_comment, _args...)				\
-    fformat(stderr,  _comment "\n",  ##_args);			\
+#define ST_DBG(_comment, _args...) fformat (stderr, _comment "\n", ##_args);
 
-void
-placeholder_session_reset_callback (session_t * s)
+static void
+session_test_cli_input (vlib_main_t *vm, char *cmd)
 {
-  clib_warning ("called...");
+  unformat_input_t input;
+
+  unformat_init_string (&input, cmd, strlen (cmd));
+  vlib_cli_input (vm, &input, 0, 0);
+  unformat_free (&input);
 }
 
-volatile u32 connected_session_index = ~0;
-volatile u32 connected_session_thread = ~0;
-static u32 placeholder_accept;
-volatile u32 accepted_session_index;
-volatile u32 accepted_session_thread;
-volatile int app_session_error = 0;
+static u32 session_test_ca_update_count;
+static app_crypto_ca_trust_update_type_t session_test_ca_update_type;
 
-int
-placeholder_session_connected_callback (u32 app_index, u32 api_context,
-					session_t * s, session_error_t err)
+static void
+session_test_ca_update_cb (app_crypto_ca_trust_int_ctx_t *cti, app_crypto_ca_trust_t *ct,
+			   app_crypto_ca_trust_update_type_t type)
 {
-  if (s)
-    {
-      connected_session_index = s->session_index;
-      connected_session_thread = s->thread_index;
-    }
-  return 0;
+  session_test_ca_update_count++;
+  session_test_ca_update_type = type;
 }
 
-static u32 placeholder_segment_count;
-
-int
-placeholder_add_segment_callback (u32 client_index, u64 segment_handle)
-{
-  placeholder_segment_count = 1;
-  return 0;
-}
-
-int
-placeholder_del_segment_callback (u32 client_index, u64 segment_handle)
-{
-  placeholder_segment_count = 0;
-  return 0;
-}
-
-void
-placeholder_session_disconnect_callback (session_t * s)
-{
-  if (!(s->session_index == connected_session_index &&
-	s->thread_index == connected_session_thread) &&
-      !(s->session_index == accepted_session_index &&
-	s->thread_index == accepted_session_thread))
-    {
-      clib_warning (0, "unexpected disconnect s %u thread %u",
-		    s->session_index, s->thread_index);
-      app_session_error = 1;
-    }
-  vnet_disconnect_args_t da = {
-    .handle = session_handle (s),
-    .app_index = app_worker_get (s->app_wrk_index)->app_index
-  };
-  vnet_disconnect_session (&da);
-}
-
-int
-placeholder_session_accept_callback (session_t * s)
-{
-  placeholder_accept = 1;
-  accepted_session_index = s->session_index;
-  accepted_session_thread = s->thread_index;
-  s->session_state = SESSION_STATE_READY;
-  return 0;
-}
-
-int
-placeholder_server_rx_callback (session_t * s)
-{
-  clib_warning ("called...");
-  return -1;
-}
-
-void
-placeholder_cleanup_callback (session_t *s, session_cleanup_ntf_t ntf)
-{
-  if (ntf == SESSION_CLEANUP_TRANSPORT)
-    return;
-
-  if (s->session_index == connected_session_index &&
-      s->thread_index == connected_session_thread)
-    {
-      connected_session_index = ~0;
-      connected_session_thread = ~0;
-    }
-  else if (s->session_index == accepted_session_index &&
-	   s->thread_index == accepted_session_thread)
-    {
-      accepted_session_index = ~0;
-      accepted_session_thread = ~0;
-    }
-  else
-    {
-      clib_warning (0, "unexpected cleanup s %u thread %u", s->session_index,
-		    s->thread_index);
-      app_session_error = 1;
-    }
-}
-
-static session_cb_vft_t placeholder_session_cbs = {
-  .session_reset_callback = placeholder_session_reset_callback,
-  .session_connected_callback = placeholder_session_connected_callback,
-  .session_accept_callback = placeholder_session_accept_callback,
-  .session_disconnect_callback = placeholder_session_disconnect_callback,
-  .builtin_app_rx_callback = placeholder_server_rx_callback,
-  .session_cleanup_callback = placeholder_cleanup_callback,
-  .add_segment_callback = placeholder_add_segment_callback,
-  .del_segment_callback = placeholder_del_segment_callback,
-};
+static u32 session_test_crypto_async_count;
+static u32 session_test_crypto_async_reply_count;
+static app_crypto_async_req_t *session_test_crypto_async_last_req;
+static app_crypto_async_req_handle_t session_test_crypto_async_reply_handle;
 
 static int
-session_create_lookpback (u32 table_id, u32 * sw_if_index,
-			  ip4_address_t * intf_addr)
+session_test_pacer (vlib_main_t *vm, unformat_input_t *input)
 {
-  u8 intf_mac[6];
+  clib_thread_index_t thread_index = vlib_get_thread_index ();
+  clib_time_type_t saved_seconds_per_loop = vm->seconds_per_loop;
+  clib_us_time_t saved_time = transport_us_time_now (thread_index);
+  transport_connection_t tc = { .thread_index = thread_index };
+  u64 rate = 2e9;
+  u64 old_rate = 7500000000, new_rate = 7514600000;
+  u32 catchup_burst, early_catchup_burst, hard_cap_burst, i;
+  u32 immediate_burst, loop_max_burst, next_catchup_burst, overflow_burst;
+  u32 rtt_max_burst;
+  f64 aged_debt, fractional_credit, rate_change_credit, rate_decrease_credit;
+  f64 restart_credit, restart_debt;
 
-  clib_memset (intf_mac, 0, sizeof (intf_mac));
+  vm->seconds_per_loop = 1.25e-6;
+  transport_connection_tx_pacer_init (&tc, rate, 0, TRANSPORT_PACER_MIN_BURST);
+  transport_connection_tx_pacer_update (&tc, rate, 1 /* 1us rtt */);
+  loop_max_burst = tc.pacer.max_burst;
 
-  if (vnet_create_loopback_interface (sw_if_index, intf_mac, 0, 0))
+  vm->seconds_per_loop = 1e-6;
+  transport_connection_tx_pacer_update (&tc, rate, 25 /* 25us rtt */);
+  rtt_max_burst = tc.pacer.max_burst;
+
+  /* Model one MSS of cwnd growth at 100us RTT. */
+  session_main.wrk[thread_index].last_vlib_us_time = saved_time;
+  transport_connection_tx_pacer_reset (&tc, old_rate, 0, 100 /* 100us rtt */);
+  session_main.wrk[thread_index].last_vlib_us_time = saved_time + 1;
+  transport_connection_tx_pacer_update (&tc, new_rate, 100 /* 100us rtt */);
+  transport_connection_tx_pacer_burst (&tc);
+  rate_change_credit = tc.pacer.catchup_credit;
+
+  transport_connection_tx_pacer_reset (&tc, 2e9, 0, 100 /* 100us rtt */);
+  session_main.wrk[thread_index].last_vlib_us_time = saved_time + 6;
+  transport_connection_tx_pacer_update (&tc, 1e9, 100 /* 100us rtt */);
+  rate_decrease_credit = tc.pacer.catchup_credit;
+
+  transport_connection_tx_pacer_reset (&tc, 6250000, 0, 100 /* 100us rtt */);
+  for (i = 1; i <= 100; i++)
     {
-      clib_warning ("couldn't create loopback. stopping the test!");
-      return -1;
+      session_main.wrk[thread_index].last_vlib_us_time = saved_time + 6 + 2 * i;
+      transport_connection_tx_pacer_burst (&tc);
     }
+  fractional_credit = tc.pacer.catchup_credit;
 
-  if (table_id != 0)
-    {
-      ip_table_create (FIB_PROTOCOL_IP4, table_id, 0 /* is_api */,
-		       1 /* create_mfib */, 0);
-      ip_table_bind (FIB_PROTOCOL_IP4, *sw_if_index, table_id);
-    }
+  transport_connection_tx_pacer_reset (&tc, 1e9, 0, 1 /* 1us rtt */);
+  transport_connection_tx_pacer_update_bytes (&tc, transport_connection_tx_pacer_burst (&tc));
+  session_main.wrk[thread_index].last_vlib_us_time = tc.pacer.last_update + 20;
+  catchup_burst = transport_connection_tx_pacer_burst (&tc);
+  transport_connection_tx_pacer_update_bytes (&tc, catchup_burst);
 
-  vnet_sw_interface_set_flags (vnet_get_main (), *sw_if_index,
-			       VNET_SW_INTERFACE_FLAG_ADMIN_UP);
+  transport_connection_tx_pacer_set_burst_limits (&tc, 4 * TRANSPORT_PACER_MIN_BURST,
+						  4 * TRANSPORT_PACER_MIN_BURST);
+  transport_connection_tx_pacer_reset (&tc, 1e9, 0, 1 /* 1us rtt */);
+  transport_connection_tx_pacer_update_bytes (&tc, transport_connection_tx_pacer_burst (&tc));
+  session_main.wrk[thread_index].last_vlib_us_time = tc.pacer.last_update + 20;
+  hard_cap_burst = transport_connection_tx_pacer_burst (&tc);
+  transport_connection_tx_pacer_update_bytes (&tc, hard_cap_burst);
+  immediate_burst = transport_connection_tx_pacer_burst (&tc);
+  session_main.wrk[thread_index].last_vlib_us_time = tc.pacer.last_update + 4;
+  early_catchup_burst = transport_connection_tx_pacer_burst (&tc);
+  session_main.wrk[thread_index].last_vlib_us_time = tc.pacer.last_update + 1;
+  next_catchup_burst = transport_connection_tx_pacer_burst (&tc);
+  transport_connection_tx_pacer_reset (&tc, 1e9, (u32) ~0, 1 /* 1us rtt */);
+  overflow_burst = transport_connection_tx_pacer_burst (&tc);
 
-  if (ip4_add_del_interface_address (vlib_get_main (), *sw_if_index,
-				     intf_addr, 24, 0))
-    {
-      clib_warning ("couldn't assign loopback ip %U", format_ip4_address,
-		    intf_addr);
-      return -1;
-    }
+  tc.flags |= TRANSPORT_CONNECTION_F_DESCHED;
+  tc.pacer.bucket = -TRANSPORT_PACER_MIN_BURST;
+  transport_connection_tx_reactivate (&tc);
+  restart_debt = tc.pacer.bucket;
 
+  tc.flags |= TRANSPORT_CONNECTION_F_DESCHED;
+  tc.pacer.catchup_credit = TRANSPORT_PACER_MIN_BURST;
+  transport_connection_tx_reactivate (&tc);
+  restart_credit = tc.pacer.catchup_credit;
+
+  tc.flags |= TRANSPORT_CONNECTION_F_DESCHED;
+  tc.pacer.bucket = -TRANSPORT_PACER_MIN_BURST;
+  session_main.wrk[thread_index].last_vlib_us_time = tc.pacer.last_update + 1000;
+  transport_connection_tx_reactivate (&tc);
+  aged_debt = tc.pacer.bucket;
+
+  session_main.wrk[thread_index].last_vlib_us_time = saved_time;
+  vm->seconds_per_loop = saved_seconds_per_loop;
+
+  SESSION_TEST (loop_max_burst == 2500, "fractional loop interval sets max burst (%u)",
+		loop_max_burst);
+  SESSION_TEST (rtt_max_burst == 2500, "fractional rtt interval sets max burst (%u)",
+		rtt_max_burst);
+  SESSION_TEST (rate_change_credit == 7500, "rate change preserves old-rate credit (%.1f)",
+		rate_change_credit);
+  SESSION_TEST (rate_decrease_credit == 10000, "rate decrease preserves credit (%.1f)",
+		rate_decrease_credit);
+  SESSION_TEST (fractional_credit == 1250, "fractional credit is retained (%.1f)",
+		fractional_credit);
+  SESSION_TEST (catchup_burst == 20000, "late dispatch catches up (%u)", catchup_burst);
+  SESSION_TEST (hard_cap_burst == 4 * TRANSPORT_PACER_MIN_BURST,
+		"configured burst cap is enforced (%u)", hard_cap_burst);
+  SESSION_TEST (immediate_burst == 0, "catch-up burst incurs pacing debt (%u)", immediate_burst);
+  SESSION_TEST (early_catchup_burst == 0, "catch-up rate is bounded (%u)", early_catchup_burst);
+  SESSION_TEST (next_catchup_burst == 4 * TRANSPORT_PACER_MIN_BURST,
+		"catch-up resumes at 1.25x rate (%u)", next_catchup_burst);
+  SESSION_TEST (overflow_burst == 4 * TRANSPORT_PACER_MIN_BURST,
+		"large initial credit is capped (%u)", overflow_burst);
+  SESSION_TEST (!transport_connection_is_descheduled (&tc), "descheduled flag is cleared");
+  SESSION_TEST (restart_debt == -TRANSPORT_PACER_MIN_BURST,
+		"reactivation preserves pacer debt (%.1f)", restart_debt);
+  SESSION_TEST (restart_credit == 0, "reactivation discards pacer credit (%.1f)", restart_credit);
+  SESSION_TEST (aged_debt == 0, "elapsed credit does not survive descheduled state (%.1f)",
+		aged_debt);
+  return 0;
+}
+
+static int
+session_test_crypto_async_cb (app_crypto_async_req_t *req)
+{
+  session_test_crypto_async_count++;
+  session_test_crypto_async_last_req = req;
   return 0;
 }
 
 static void
-session_delete_loopback (u32 sw_if_index)
+session_test_crypto_async_reply_cb (app_crypto_async_reply_t *reply)
 {
-  /* fails spectacularly  */
-  /* vnet_delete_loopback_interface (sw_if_index); */
+  session_test_crypto_async_reply_count++;
+  session_test_crypto_async_reply_handle = reply->handle;
+}
 
-  vnet_sw_interface_set_flags (vnet_get_main (), sw_if_index, 0);
+static void
+session_test_sdl_walk_cb (u32 fei, ip46_address_t *rmt_ip, u16 fp_len, u32 action_index,
+			  u32 fp_proto, u8 *tag, void *args)
+{
+  u32 *n_rules = args;
+  *n_rules += 1;
 }
 
 static int
@@ -269,50 +266,6 @@ session_test_basic (vlib_main_t * vm, unformat_input_t * input)
   };
   vnet_application_detach (&detach_args);
   return 0;
-}
-
-static void
-session_add_del_route_via_lookup_in_table (u32 in_table_id, u32 via_table_id,
-					   ip4_address_t * ip, u8 mask,
-					   u8 is_add)
-{
-  fib_route_path_t *rpaths = 0, *rpath;
-  u32 in_fib_index, via_fib_index;
-
-  fib_prefix_t prefix = {
-    .fp_addr.ip4.as_u32 = ip->as_u32,
-    .fp_len = mask,
-    .fp_proto = FIB_PROTOCOL_IP4,
-  };
-
-  via_fib_index = fib_table_find (FIB_PROTOCOL_IP4, via_table_id);
-  if (via_fib_index == ~0)
-    {
-      clib_warning ("couldn't resolve via table id to index");
-      return;
-    }
-  in_fib_index = fib_table_find (FIB_PROTOCOL_IP4, in_table_id);
-  if (in_fib_index == ~0)
-    {
-      clib_warning ("couldn't resolve in table id to index");
-      return;
-    }
-
-  vec_add2 (rpaths, rpath, 1);
-  clib_memset (rpath, 0, sizeof (*rpath));
-  rpath->frp_weight = 1;
-  rpath->frp_fib_index = via_fib_index;
-  rpath->frp_proto = DPO_PROTO_IP4;
-  rpath->frp_sw_if_index = ~0;
-  rpath->frp_flags |= FIB_ROUTE_PATH_DEAG;
-
-  if (is_add)
-    fib_table_entry_path_add2 (in_fib_index, &prefix, FIB_SOURCE_CLI,
-			       FIB_ENTRY_FLAG_NONE, rpath);
-  else
-    fib_table_entry_path_remove2 (in_fib_index, &prefix, FIB_SOURCE_CLI,
-				  rpath);
-  vec_free (rpaths);
 }
 
 static int
@@ -471,9 +424,17 @@ session_test_endpoint_cfg (vlib_main_t * vm, unformat_input_t * input)
   clib_warning ("waited %.1f seconds for disconnect", tries / 10.0);
   SESSION_TEST ((connected_session_index == ~0), "session should not exist");
   SESSION_TEST ((connected_session_thread == ~0), "thread should not exist");
-  SESSION_TEST (transport_port_local_in_use () == 0,
-		"port should be cleaned up");
   SESSION_TEST ((app_session_error == 0), "no app session errors");
+
+  vnet_unlisten_args_t unbind_args = {
+    .handle = bind_args.handle,
+    .app_index = server_index,
+  };
+  error = vnet_unlisten (&unbind_args);
+
+  /* Listen session consumes local port, so unbind before checking port usage */
+  SESSION_TEST ((error == 0), "server unbind should work: %U", format_session_error, error);
+  SESSION_TEST (transport_port_local_in_use () == 0, "port should be cleaned up");
 
   /* Start cleanup by detaching apps */
   vnet_app_detach_args_t detach_args = {
@@ -2362,7 +2323,7 @@ session_test_mq_basic (vlib_main_t * vm, unformat_input_t * input)
 static f32
 session_get_memory_usage (void)
 {
-  clib_mem_heap_t *heap = clib_mem_get_per_cpu_heap ();
+  clib_mem_heap_t *heap = clib_mem_get_heap ();
   u8 *s = 0;
   char *ss;
   f32 used = 0.0;
@@ -2473,6 +2434,7 @@ session_test_sdl (vlib_main_t *vm, unformat_input_t *input)
   const char ip_str_1111[] = "1.1.1.1";
   const char ip6_str[] = "2501:0db8:85a3:0000:0000:8a2e:0371:1";
   const char ip6_str2[] = "2501:0db8:85a3:0000:0000:8a2e:0372:1";
+  u32 walk_count;
 
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     {
@@ -2561,6 +2523,38 @@ session_test_sdl (vlib_main_t *vm, unformat_input_t *input)
     session_rules_table_add_del (st->srtg_handle, TRANSPORT_PROTO_TCP, &args);
   SESSION_TEST ((error == SESSION_E_NOROUTE), "Del 0.0.0.0/%d action %d",
 		args.rmt.fp_len, error);
+
+  /*
+   * Add an exact tagged rule and exercise SDL dump, show-one, walk and
+   * duplicate-tag rejection paths.
+   */
+  args.is_add = 1;
+  args.rmt.fp_len = 32;
+  args.rmt.fp_proto = FIB_PROTOCOL_IP4;
+  inet_pton (AF_INET, ip_str_1234, &args.rmt.fp_addr.ip4.as_u32);
+  args.action_index = action_index++;
+  args.tag = format (0, "sdl-exact-ip4");
+  error = session_rules_table_add_del (st->srtg_handle, TRANSPORT_PROTO_TCP, &args);
+  SESSION_TEST ((error == 0), "Add %s/%d tag %v", ip_str_1234, args.rmt.fp_len, args.tag);
+
+  walk_count = 0;
+  session_sdl_table_walk4 (st->srtg_handle, session_test_sdl_walk_cb, &walk_count);
+  SESSION_TEST ((walk_count >= 3), "SDL ip4 walk should find rules: %u", walk_count);
+
+  ip46_address_t show_ip = { .ip4 = args.rmt.fp_addr.ip4 };
+  session_rules_table_show_rule (vm, st->srtg_handle, TRANSPORT_PROTO_TCP, 0, 0, &show_ip, 0, 1);
+  session_rules_table_cli_dump (vm, st->srtg_handle, TRANSPORT_PROTO_TCP, FIB_PROTOCOL_IP4);
+
+  error = session_rules_table_add_del (st->srtg_handle, TRANSPORT_PROTO_TCP, &args);
+  SESSION_TEST ((error == SESSION_E_INVALID), "Add duplicate SDL tag should fail");
+
+  args.is_add = 0;
+  args.rmt.fp_len = 0;
+  args.rmt.fp_addr.ip4.as_u32 = 0;
+  error = session_rules_table_add_del (st->srtg_handle, TRANSPORT_PROTO_TCP, &args);
+  SESSION_TEST ((error == 0), "Del SDL rule by tag %v", args.tag);
+  vec_free (args.tag);
+  args.tag = 0;
   if (verbose)
     session_rules_table_cli_dump (vm, st->srtg_handle, TRANSPORT_PROTO_TCP,
 				  FIB_PROTOCOL_IP4);
@@ -2615,6 +2609,14 @@ session_test_sdl (vlib_main_t *vm, unformat_input_t *input)
 		"Lookup %s action should "
 		"be 3: %d",
 		ip6_str, action_index - 1);
+
+  walk_count = 0;
+  session_sdl_table_walk6 (st->srtg_handle, session_test_sdl_walk_cb, &walk_count);
+  SESSION_TEST ((walk_count >= 1), "SDL ip6 walk should find rules: %u", walk_count);
+
+  show_ip.ip6 = args.rmt.fp_addr.ip6;
+  session_rules_table_show_rule (vm, st->srtg_handle, TRANSPORT_PROTO_TCP, 0, 0, &show_ip, 0, 0);
+  session_rules_table_cli_dump (vm, st->srtg_handle, TRANSPORT_PROTO_TCP, FIB_PROTOCOL_IP6);
 
   /* Lookup 2001:0db8:85a3:0000:0000:8a2e:0372:1 */
   inet_pton (AF_INET6, ip6_str2, &lcl_lkup);
@@ -2687,6 +2689,413 @@ session_test_ext_cfg (vlib_main_t *vm, unformat_input_t *input)
   return 0;
 }
 
+static int
+session_test_app_crypto (vlib_main_t *vm, unformat_input_t *input)
+{
+  app_crypto_async_req_ticket_t ticket;
+  app_crypto_ca_trust_int_ctx_t *cti;
+  app_crypto_ca_trust_t *ca_trust;
+  app_tls_profile_t *tls_profile;
+  u64 options[APP_OPTIONS_N_OPTIONS];
+  app_worker_t *app_wrk;
+  application_t *app;
+  u32 app_index, ck0, ck1;
+  u8 cert0[] = "cert0";
+  u8 cert1[] = "cert1";
+  u8 key0[] = "key0";
+  u8 key1[] = "key1";
+  u8 *cmd;
+  int error;
+
+  clib_memset (options, 0, sizeof (options));
+  options[APP_OPTIONS_FLAGS] = APP_OPTIONS_FLAGS_IS_BUILTIN;
+  options[APP_OPTIONS_FLAGS] |= APP_OPTIONS_FLAGS_USE_GLOBAL_SCOPE;
+  options[APP_OPTIONS_FLAGS] |= APP_OPTIONS_FLAGS_USE_LOCAL_SCOPE;
+
+  vnet_app_attach_args_t attach_args = {
+    .api_client_index = ~0,
+    .options = options,
+    .namespace_id = 0,
+    .session_cb_vft = &placeholder_session_cbs,
+    .name = format (0, "session_test_app_crypto"),
+  };
+
+  error = vnet_application_attach (&attach_args);
+  SESSION_TEST ((error == 0), "app crypto test app attached: %U", format_session_error, error);
+  app_index = attach_args.app_index;
+  vec_free (attach_args.name);
+
+  app = application_get (app_index);
+  app_wrk = application_get_worker (app, 0);
+  SESSION_TEST ((app_wrk != 0), "app crypto test worker exists");
+
+  session_test_cli_input (vm, "show session states");
+  session_test_cli_input (vm, "show session protos");
+  session_test_cli_input (vm, "show session transport");
+  session_test_cli_input (vm, "show session rt-backend");
+  session_test_cli_input (vm, "show session lookup");
+  session_test_cli_input (vm, "show session lookup table 0");
+
+  vnet_app_add_cert_key_pair_args_t ck_args = {
+    .cert = cert0,
+    .key = key0,
+    .cert_len = sizeof (cert0),
+    .key_len = sizeof (key0),
+  };
+  error = vnet_app_add_cert_key_pair (&ck_args);
+  SESSION_TEST ((error == 0), "add cert/key pair 0");
+  ck0 = ck_args.index;
+  SESSION_TEST ((app_cert_key_pair_get_default () != 0), "default cert/key pair exists");
+
+  ck_args.cert = cert1;
+  ck_args.key = key1;
+  ck_args.cert_len = sizeof (cert1);
+  ck_args.key_len = sizeof (key1);
+  error = vnet_app_add_cert_key_pair (&ck_args);
+  SESSION_TEST ((error == 0), "add cert/key pair 1");
+  ck1 = ck_args.index;
+
+  session_test_cli_input (vm, "show app certificate");
+
+  error = vnet_app_del_cert_key_pair (ck1);
+  SESSION_TEST ((error == 0), "delete cert/key pair 1");
+  SESSION_TEST ((app_cert_key_pair_get_if_valid (ck1) == 0), "deleted cert/key pair is invalid");
+  error = vnet_app_del_cert_key_pair (ck1);
+  SESSION_TEST ((error == SESSION_E_INVALID), "delete invalid cert/key pair should fail");
+  if (ck0 != 0)
+    {
+      error = vnet_app_del_cert_key_pair (ck0);
+      SESSION_TEST ((error == 0), "delete non-default cert/key pair 0");
+    }
+
+  app_ca_trust_add_args_t ca_args = {
+    .ca_chain = format (0, "test-ca-chain"),
+    .crl = format (0, "old-crl"),
+  };
+  error = app_crypto_add_ca_trust (app_index, &ca_args);
+  SESSION_TEST ((error == 0), "add ca trust store");
+  ca_trust = app_crypto_get_wrk_ca_trust (app_wrk->wrk_index, ca_args.index);
+  SESSION_TEST ((ca_trust != 0), "get worker ca trust store");
+  SESSION_TEST ((app_crypto_get_int_ca_trust (ca_trust, vlib_num_workers () + 1) == 0),
+		"out-of-range ca trust internal context should be invalid");
+
+  session_test_ca_update_count = 0;
+  cti = app_crypto_alloc_int_ca_trust (ca_trust, vlib_get_thread_index ());
+  cti->update_cb = session_test_ca_update_cb;
+
+  app_ca_trust_update_crl_args_t crl_args = {
+    .ca_trust_index = ca_args.index,
+    .crl = format (0, "new-crl"),
+  };
+  error = app_crypto_update_ca_trust_crl (app_index, &crl_args);
+  SESSION_TEST ((error == 0), "update ca trust crl");
+  SESSION_TEST ((session_test_ca_update_count == 1 &&
+		 session_test_ca_update_type == APP_CA_TRUST_UPDATE_TYPE_CRL),
+		"ca trust crl update callback should run");
+
+  crl_args.crl = format (0, "invalid-app-crl");
+  error = app_crypto_update_ca_trust_crl (APP_INVALID_INDEX, &crl_args);
+  SESSION_TEST ((error == SESSION_E_INVALID), "ca trust crl update with invalid app should fail");
+  vec_free (crl_args.crl);
+
+  crl_args.ca_trust_index = ~0;
+  crl_args.crl = format (0, "invalid-index-crl");
+  error = app_crypto_update_ca_trust_crl (app_index, &crl_args);
+  SESSION_TEST ((error == SESSION_E_INVALID),
+		"ca trust crl update with invalid trust index should fail");
+  vec_free (crl_args.crl);
+
+  app_tls_profile_add_args_t profile_args = {
+    .cipher_list = format (0, "AES128-SHA"),
+    .ciphersuites = format (0, "TLS_AES_128_GCM_SHA256"),
+    .groups = format (0, "X25519"),
+    .min_version = APP_TLS_VERSION_SSL3,
+    .max_version = APP_TLS_VERSION_1_3,
+  };
+  error = app_crypto_add_tls_profile (app_index, &profile_args);
+  SESSION_TEST ((error == 0), "add tls profile");
+  tls_profile = app_crypto_get_tls_profile (app_wrk->wrk_index, profile_args.index);
+  SESSION_TEST ((tls_profile != 0 && tls_profile->profile_index == profile_args.index),
+		"get tls profile");
+  app_crypto_del_tls_profile (app_index, profile_args.index + 1);
+
+  cmd = format (0, "show app tls-profile app %u%c", app_index, 0);
+  session_test_cli_input (vm, (char *) cmd);
+  vec_free (cmd);
+
+  cmd = format (0,
+		"app crypto add tls-profile app %u min-version ssl3 "
+		"max-version 1.1%c",
+		app_index, 0);
+  session_test_cli_input (vm, (char *) cmd);
+  vec_free (cmd);
+
+  cmd = format (0, "show app tls-profile app %u%c", app_index, 0);
+  session_test_cli_input (vm, (char *) cmd);
+  vec_free (cmd);
+
+  session_test_crypto_async_count = 0;
+  session_test_crypto_async_reply_count = 0;
+  session_test_crypto_async_last_req = 0;
+  app_crypto_async_req_t async_req = {
+    .req_type = APP_CRYPTO_ASYNC_REQ_TYPE_CERT,
+    .handle = { .opaque = 0xfeedface, .thread_index = vlib_get_thread_index () },
+    .cb = session_test_crypto_async_reply_cb,
+    .app_wrk_index = app_wrk->wrk_index,
+  };
+
+  ticket = app_crypto_async_req (&async_req);
+  SESSION_TEST ((ticket.as_u64 == APP_CRYPTO_ASYNC_INVALID_TICKET.as_u64),
+		"async crypto request without callback should fail");
+
+  app->cb_fns.app_crypto_async = session_test_crypto_async_cb;
+  ticket = app_crypto_async_req (&async_req);
+  SESSION_TEST ((ticket.as_u64 != APP_CRYPTO_ASYNC_INVALID_TICKET.as_u64),
+		"async crypto request should allocate ticket");
+  SESSION_TEST ((session_test_crypto_async_count == 1 && session_test_crypto_async_last_req != 0),
+		"async crypto callback should receive request");
+
+  app_crypto_async_reply_t reply = {
+    .app_index = app_index,
+    .req_index = ticket.req_index,
+    .handle = { .thread_index = vlib_get_thread_index () },
+    .req_type = APP_CRYPTO_ASYNC_REQ_TYPE_CERT,
+  };
+  app_crypto_async_reply (&reply);
+  SESSION_TEST ((session_test_crypto_async_reply_count == 1 &&
+		 session_test_crypto_async_reply_handle.opaque == 0xfeedface),
+		"async crypto reply callback should run");
+
+  async_req.handle.opaque = 0xbaadf00d;
+  ticket = app_crypto_async_req (&async_req);
+  SESSION_TEST ((ticket.as_u64 != APP_CRYPTO_ASYNC_INVALID_TICKET.as_u64),
+		"async crypto request to cancel should allocate ticket");
+  app_crypto_async_cancel_req (ticket);
+  reply.req_index = ticket.req_index;
+  app_crypto_async_reply (&reply);
+  SESSION_TEST ((session_test_crypto_async_reply_count == 1),
+		"cancelled async crypto request should not call reply callback");
+  app_crypto_async_cancel_req (ticket);
+
+  vnet_app_detach_args_t detach_args = {
+    .app_index = app_index,
+    .api_client_index = ~0,
+  };
+  vnet_application_detach (&detach_args);
+  SESSION_TEST ((session_test_ca_update_count == 2 &&
+		 session_test_ca_update_type == APP_CA_TRUST_UPDATE_TYPE_DEL),
+		"ca trust delete callback should run on detach");
+
+  return 0;
+}
+
+static int
+session_test_reconn_while_closed (vlib_main_t *vm, unformat_input_t *input)
+{
+  u64 options[APP_OPTIONS_N_OPTIONS], placeholder_secret = 1234;
+  u32 server_index, client_index, sw_if_index[2], tries = 0;
+  u16 placeholder_server_port = 1234, placeholder_client_port = 5678;
+  session_endpoint_cfg_t server_sep = SESSION_ENDPOINT_CFG_NULL;
+  session_endpoint_cfg_t client_sep = SESSION_ENDPOINT_CFG_NULL;
+  u32 client_vrf = 0, server_vrf = 1;
+  ip4_address_t intf_addr[2];
+  u8 *appns_id;
+  int error;
+
+  ST_DBG ("session_test_reconn_while_closed");
+
+  /* Reset global state */
+  connected_session_index = connected_session_thread = ~0;
+  accepted_session_index = accepted_session_thread = ~0;
+  placeholder_accept = 0;
+  app_session_error = 0;
+
+  /* Create the loopbacks */
+  intf_addr[0].as_u32 = clib_host_to_net_u32 (0x03030303);
+  session_create_lookpback (client_vrf, &sw_if_index[0], &intf_addr[0]);
+  intf_addr[1].as_u32 = clib_host_to_net_u32 (0x04040404);
+  session_create_lookpback (server_vrf, &sw_if_index[1], &intf_addr[1]);
+  session_add_del_route_via_lookup_in_table (
+    client_vrf, server_vrf, &intf_addr[1], 32, 1 /* is_add */);
+  session_add_del_route_via_lookup_in_table (
+    server_vrf, client_vrf, &intf_addr[0], 32, 1 /* is_add */);
+
+  /* Insert namespace */
+  appns_id = format (0, "appns_server");
+  vnet_app_namespace_add_del_args_t ns_args = { .ns_id = appns_id,
+						.secret = placeholder_secret,
+						.sw_if_index = sw_if_index[1],
+						.ip4_fib_id = 0,
+						.is_add = 1 };
+  error = vnet_app_namespace_add_del (&ns_args);
+  SESSION_TEST ((error == 0), "app ns insertion should succeed: %d", error);
+
+  /* Attach client/server */
+  clib_memset (options, 0, sizeof (options));
+  options[APP_OPTIONS_FLAGS] = APP_OPTIONS_FLAGS_IS_BUILTIN;
+  options[APP_OPTIONS_FLAGS] |= APP_OPTIONS_FLAGS_USE_GLOBAL_SCOPE;
+
+  vnet_app_attach_args_t attach_args = {
+    .api_client_index = ~0,
+    .options = options,
+    .namespace_id = 0,
+    .session_cb_vft = &placeholder_session_cbs,
+    .name = format (0, "session_test_client"),
+  };
+
+  error = vnet_application_attach (&attach_args);
+  SESSION_TEST ((error == 0), "client app attached: %U", format_session_error,
+		error);
+  client_index = attach_args.app_index;
+  vec_free (attach_args.name);
+
+  attach_args.name = format (0, "session_test_server");
+  attach_args.namespace_id = appns_id;
+  attach_args.options[APP_OPTIONS_ADD_SEGMENT_SIZE] = 32 << 20;
+  attach_args.options[APP_OPTIONS_NAMESPACE_SECRET] = placeholder_secret;
+  error = vnet_application_attach (&attach_args);
+  SESSION_TEST ((error == 0), "server app attached: %U", format_session_error,
+		error);
+  vec_free (attach_args.name);
+  server_index = attach_args.app_index;
+
+  /* Listen on server */
+  server_sep.is_ip4 = 1;
+  server_sep.port = placeholder_server_port;
+  vnet_listen_args_t bind_args = {
+    .sep_ext = server_sep,
+    .app_index = server_index,
+  };
+  error = vnet_listen (&bind_args);
+  SESSION_TEST ((error == 0), "server is listening");
+
+  /* First connection: Connect with fixed 5-tuple */
+  client_sep.is_ip4 = 1;
+  client_sep.ip.ip4.as_u32 = intf_addr[1].as_u32;
+  client_sep.port = placeholder_server_port;
+  client_sep.peer.is_ip4 = 1;
+  client_sep.peer.ip.ip4.as_u32 = intf_addr[0].as_u32;
+  client_sep.peer.port = placeholder_client_port;
+  client_sep.transport_proto = TRANSPORT_PROTO_TCP;
+
+  vnet_connect_args_t connect_args = {
+    .sep_ext = client_sep,
+    .app_index = client_index,
+  };
+
+  connected_session_index = connected_session_thread = ~0;
+  accepted_session_index = accepted_session_thread = ~0;
+  error = vnet_connect (&connect_args);
+  SESSION_TEST ((error == 0), "connecting first session");
+
+  /* Wait for connection establishment */
+  tries = 0;
+  while (placeholder_accept == 0 && ++tries < 100)
+    {
+      vlib_worker_thread_barrier_release (vm);
+      vlib_process_suspend (vm, 100e-3);
+      vlib_worker_thread_barrier_sync (vm);
+    }
+  SESSION_TEST ((accepted_session_index != ~0),
+		"first session is accepted: %u", accepted_session_index);
+  while (connected_session_index == ~0 && ++tries < 100)
+    {
+      vlib_worker_thread_barrier_release (vm);
+      vlib_process_suspend (vm, 100e-3);
+      vlib_worker_thread_barrier_sync (vm);
+    }
+  SESSION_TEST ((connected_session_index != ~0),
+		"first session is connected: %u", connected_session_index);
+
+  /* Acquire server side connections prior to disconnect for later use */
+  transport_connection_t *tc = session_get_transport (
+    session_get (accepted_session_index, accepted_session_thread));
+
+  /* Close the first connection from server side */
+  vnet_disconnect_args_t disconnect_args = {
+    .handle =
+      session_make_handle (accepted_session_index, accepted_session_thread),
+    .app_index = server_index,
+  };
+  error = vnet_disconnect_session (&disconnect_args);
+  SESSION_TEST ((error == 0), "first session is being disconnected by server");
+
+  /* Wait for disconnection of client */
+  tries = 0;
+  while (connected_session_index != ~0 && ++tries < 100)
+    {
+      vlib_worker_thread_barrier_release (vm);
+      vlib_process_suspend (vm, 100e-3);
+      vlib_worker_thread_barrier_sync (vm);
+    }
+  SESSION_TEST ((connected_session_index == ~0),
+		"the client connection is disconnected");
+
+  /* force server side to get CLOSED state */
+  transport_reset (tc->proto, tc->c_index, tc->thread_index);
+  tcp_connection_t *tcp = tcp_connection_get_if_valid (tc->c_index, tc->thread_index);
+  SESSION_TEST ((tcp && tcp->state == TCP_STATE_CLOSED),
+		"the server connection is in CLOSED");
+
+  /* Second connection: attempt to reconnect with same 5-tuple */
+  ST_DBG ("Trying to reconnect to CLOSED Server session");
+  placeholder_accept = 0;
+
+  /* Use identical 5-tuple */
+  error = vnet_connect (&connect_args);
+  SESSION_TEST (error == 0, "immediate second connect should not fail: %U",
+		format_session_error, error);
+  /* If connect succeeds, wait a bit to see if connection actually establishes
+   */
+  tries = 0;
+  while (connected_session_index == ~0 && ++tries < 100)
+    {
+      vlib_worker_thread_barrier_release (vm);
+      vlib_process_suspend (vm, 10e-3);
+      vlib_worker_thread_barrier_sync (vm);
+    }
+  SESSION_TEST (connected_session_index != ~0,
+		"immediate second connection should establish");
+
+  /* Clean up the second connection */
+  if (connected_session_index != ~0)
+    {
+      disconnect_args.handle = session_make_handle (connected_session_index,
+						    connected_session_thread);
+      disconnect_args.app_index = client_index;
+      error = vnet_disconnect_session (&disconnect_args);
+      SESSION_TEST ((error == 0), "second disconnect should work");
+    }
+
+  /* Cleanup */
+  vnet_app_detach_args_t detach_args = {
+    .app_index = server_index,
+    .api_client_index = ~0,
+  };
+  vnet_application_detach (&detach_args);
+  detach_args.app_index = client_index;
+  vnet_application_detach (&detach_args);
+
+  ns_args.is_add = 0;
+  error = vnet_app_namespace_add_del (&ns_args);
+  SESSION_TEST ((error == 0), "app ns delete should succeed: %d", error);
+
+  /* Allow cleanup to finish */
+  vlib_process_suspend (vm, 100e-3);
+
+  session_add_del_route_via_lookup_in_table (
+    client_vrf, server_vrf, &intf_addr[1], 32, 0 /* is_add */);
+  session_add_del_route_via_lookup_in_table (
+    server_vrf, client_vrf, &intf_addr[0], 32, 0 /* is_add */);
+
+  session_delete_loopback (sw_if_index[0]);
+  session_delete_loopback (sw_if_index[1]);
+
+  vec_free (appns_id);
+
+  return 0;
+}
+
 static clib_error_t *
 session_test (vlib_main_t * vm,
 	      unformat_input_t * input, vlib_cli_command_t * cmd_arg)
@@ -2719,6 +3128,12 @@ session_test (vlib_main_t * vm,
 	res = session_test_sdl (vm, input);
       else if (unformat (input, "ext-cfg"))
 	res = session_test_ext_cfg (vm, input);
+      else if (unformat (input, "app-crypto"))
+	res = session_test_app_crypto (vm, input);
+      else if (unformat (input, "pacer"))
+	res = session_test_pacer (vm, input);
+      else if (unformat (input, "reconn-while-closed"))
+	res = session_test_reconn_while_closed (vm, input);
       else if (unformat (input, "all"))
 	{
 	  if ((res = session_test_basic (vm, input)))
@@ -2741,6 +3156,10 @@ session_test (vlib_main_t * vm,
 	    goto done;
 	  if ((res = session_test_ext_cfg (vm, input)))
 	    goto done;
+	  if ((res = session_test_app_crypto (vm, input)))
+	    goto done;
+	  if ((res = session_test_pacer (vm, input)))
+	    goto done;
 	  if ((res = session_test_enable_disable (vm, input)))
 	    goto done;
 	}
@@ -2761,11 +3180,3 @@ VLIB_CLI_COMMAND (session_test_command, static) = {
   .short_help = "internal session unit tests",
   .function = session_test,
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

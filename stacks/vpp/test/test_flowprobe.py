@@ -16,9 +16,7 @@ from config import config
 from framework import VppTestCase
 from asfframework import (
     tag_fixme_vpp_workers,
-    tag_fixme_debian11,
     tag_run_solo,
-    is_distro_debian11,
     VppTestRunner,
 )
 from vpp_object import VppObject
@@ -30,7 +28,6 @@ from socket import inet_ntop
 from vpp_papi import VppEnum
 from vpp_sub_interface import VppDot1ADSubint
 from config import config
-
 
 TMPL_COMMON_FIELD_COUNT = 6
 TMPL_L2_FIELD_COUNT = 3
@@ -182,8 +179,6 @@ class MethodHolder(VppTestCase):
         variables and configure VPP.
         """
         super(MethodHolder, cls).setUpClass()
-        if (is_distro_debian11 == True) and not hasattr(cls, "vpp"):
-            return
         try:
             # Create pg interfaces
             cls.create_pg_interfaces(range(9))
@@ -381,7 +376,6 @@ class MethodHolder(VppTestCase):
 
 @tag_run_solo
 @tag_fixme_vpp_workers
-@tag_fixme_debian11
 @unittest.skipIf(
     "flowprobe" in config.excluded_plugins, "Exclude Flowprobe plugin tests"
 )

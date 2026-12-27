@@ -27,7 +27,6 @@ from scapy.layers.inet6 import IPv6
 from scapy.contrib.mpls import MPLS
 from scapy.layers.inet6 import IPv6
 
-
 NUM_PKTS = 67
 
 # not exported by scapy, so redefined here
@@ -1939,7 +1938,7 @@ class ARPTestCase(VppTestCase):
         self.pg1.add_stream(p1 * 257)
         self.pg_enable_capture(self.pg_interfaces)
         self.pg_start()
-        rx = self.pg0._get_capture(1)
+        rx = self.pg0._get_capture()
 
         #
         # how many we get is going to be dependent on the time for packet
@@ -1974,7 +1973,7 @@ class ARPTestCase(VppTestCase):
         self.pg1.add_stream(p1 * 257)
         self.pg_enable_capture(self.pg_interfaces)
         self.pg_start()
-        rx = self.pg0._get_capture(1)
+        rx = self.pg0._get_capture()
 
         #
         # how many we get is going to be dependent on the time for packet
@@ -2209,7 +2208,6 @@ class ARPTestCase(VppTestCase):
         conn2.remove_vpp_config()
 
 
-@tag_fixme_vpp_workers
 class NeighborStatsTestCase(VppTestCase):
     """ARP/ND Counters"""
 

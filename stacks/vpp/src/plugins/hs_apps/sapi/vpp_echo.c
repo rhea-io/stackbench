@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <stdio.h>
@@ -66,15 +56,9 @@ echo_assert_test_suceeded (echo_main_t * em)
 always_inline void
 echo_session_dequeue_notify (echo_session_t * s)
 {
-  int rv;
-  if (!svm_fifo_set_event (s->rx_fifo))
-    return;
-  if ((rv =
-	 app_send_io_evt_to_vpp (s->vpp_evt_q, s->rx_fifo->vpp_session_index,
-				 SESSION_IO_EVT_RX, SVM_Q_WAIT)))
-    ECHO_FAIL (ECHO_FAIL_SEND_IO_EVT, "app_send_io_evt_to_vpp errored %d",
-	       rv);
   svm_fifo_clear_deq_ntf (s->rx_fifo);
+  app_send_io_evt_to_vpp (s->vpp_evt_q, s->rx_fifo->vpp_session_index, SESSION_IO_EVT_RX,
+			  SVM_Q_WAIT);
 }
 
 static void
@@ -92,30 +76,18 @@ connect_to_vpp (echo_main_t *em)
   if (em->use_app_socket_api)
     return echo_api_connect_app_socket (em);
 
-  if (em->use_sock_api)
+  if (vl_socket_client_connect ((char *) em->socket_name,
+				(char *) em->app_name,
+				0 /* default rx, tx buffer */))
     {
-      if (vl_socket_client_connect ((char *) em->socket_name,
-				    (char *) em->app_name,
-				    0 /* default rx, tx buffer */))
-	{
-	  ECHO_FAIL (ECHO_FAIL_SOCKET_CONNECT, "socket connect failed");
-	  return -1;
-	}
-
-      if (vl_socket_client_init_shm (0, 1 /* want_pthread */ ))
-	{
-	  ECHO_FAIL (ECHO_FAIL_INIT_SHM_API, "init shm api failed");
-	  return -1;
-	}
+      ECHO_FAIL (ECHO_FAIL_SOCKET_CONNECT, "socket connect failed");
+      return -1;
     }
-  else
+
+  if (vl_socket_client_init_shm (0, 1 /* want_pthread */))
     {
-      if (vl_client_connect_to_vlib ("/vpe-api", (char *) em->app_name, 32) <
-	  0)
-	{
-	  ECHO_FAIL (ECHO_FAIL_SHMEM_CONNECT, "shmem connect failed");
-	  return -1;
-	}
+      ECHO_FAIL (ECHO_FAIL_INIT_SHM_API, "init shm api failed");
+      return -1;
     }
   em->vl_input_queue = am->shmem_hdr->vl_input_queue;
   em->my_client_index = am->my_client_index;
@@ -451,10 +423,8 @@ echo_handle_data (echo_main_t * em, echo_session_t * s, u8 * rx_buf)
       else if (s->idle_cycles++ == LOG_EVERY_N_IDLE_CYCLES)
 	{
 	  s->idle_cycles = 0;
-	  ECHO_LOG (2, "Idle client TX:%dB RX:%dB", s->bytes_to_send,
-		    s->bytes_to_receive);
-	  ECHO_LOG (2, "Idle FIFOs TX:%dB RX:%dB",
-		    svm_fifo_max_dequeue (s->tx_fifo),
+	  ECHO_LOG (2, "Idle client TX:%luB RX:%luB", s->bytes_to_send, s->bytes_to_receive);
+	  ECHO_LOG (2, "Idle FIFOs TX:%uB RX:%uB", svm_fifo_max_dequeue (s->tx_fifo),
 		    svm_fifo_max_dequeue (s->rx_fifo));
 	  ECHO_LOG (2, "Session 0x%lx state %U", s->vpp_session_handle,
 		    echo_format_session_state, s->session_state);
@@ -465,7 +435,6 @@ echo_handle_data (echo_main_t * em, echo_session_t * s, u8 * rx_buf)
 static void *
 echo_data_thread_fn (void *arg)
 {
-  clib_mem_set_thread_index ();	/* First thing to do in client thread */
   echo_main_t *em = &echo_main;
   u32 N = em->n_clients;
   u32 n = (N + em->n_rx_threads - 1) / em->n_rx_threads;
@@ -581,6 +550,7 @@ session_accepted_handler (session_accepted_msg_t * mp)
 
   /* Allocate local session and set it up */
   session = echo_session_new (em);
+  session->vpp_session_handle = mp->handle;
 
   if (echo_attach_session (mp->segment_handle, mp->server_rx_fifo,
 			   mp->server_tx_fifo, mp->vpp_event_queue_address,
@@ -590,8 +560,6 @@ session_accepted_handler (session_accepted_msg_t * mp)
 		 "accepted wait_for_segment_allocation errored");
       return;
     }
-
-  session->vpp_session_handle = mp->handle;
 
   /* session->transport needed by app_send_dgram */
   clib_memcpy_fast (&session->transport.rmt_ip, &mp->rmt.ip,
@@ -617,6 +585,7 @@ session_accepted_handler (session_accepted_msg_t * mp)
   rmp = (session_accepted_reply_msg_t *) app_evt->evt->data;
   rmp->handle = mp->handle;
   rmp->context = mp->context;
+  rmp->app_session_index = session->session_index;
   app_send_ctrl_evt_to_vpp (session->vpp_evt_q, app_evt);
   em->proto_cb_vft->accepted_cb (mp, session);
 }
@@ -640,6 +609,7 @@ session_connected_handler (session_connected_msg_t * mp)
     }
 
   session = echo_session_new (em);
+  session->vpp_session_handle = mp->handle;
 
   if (echo_attach_session (mp->segment_handle, mp->server_rx_fifo,
 			   mp->server_tx_fifo, mp->vpp_event_queue_address,
@@ -650,7 +620,6 @@ session_connected_handler (session_connected_msg_t * mp)
       return;
     }
 
-  session->vpp_session_handle = mp->handle;
   session->start = clib_time_now (&em->clib_time);
   session->listener_index = listener_index;
   /* session->transport needed by app_send_dgram */
@@ -886,7 +855,6 @@ echo_print_periodic_stats (echo_main_t * em)
 static void *
 echo_mq_thread_fn (void *arg)
 {
-  clib_mem_set_thread_index ();	/* First thing to do in client thread */
   svm_msg_q_msg_t *msg_vec = 0;
   echo_main_t *em = &echo_main;
   session_event_t *e;
@@ -1010,47 +978,58 @@ print_usage_and_exit (void)
 {
   echo_main_t *em = &echo_main;
   int i;
-  fprintf (stderr,
-	   "Usage: vpp_echo [socket-name SOCKET] [client|server] [uri URI] [OPTIONS]\n"
-	   "Generates traffic and assert correct teardown of the hoststack\n"
-	   "\n"
-	   "  socket-name PATH    Specify the binary socket path to connect to VPP\n"
-	   "  use-svm-api         Use SVM API to connect to VPP\n"
-	   "  test-bytes[:assert] Check data correctness when receiving (assert fails on first error)\n"
-	   "  fifo-size N[K|M|G]  Use N[K|M|G] fifos\n"
-	   "  mq-size N           Use mq with N slots for [vpp_echo->vpp] communication\n"
-	   "  max-sim-connects N  Do not allow more than N mq events inflight\n"
-	   "  rx-buf N[K|M|G]     Use N[Kb|Mb|GB] RX buffer\n"
-	   "  tx-buf N[K|M|G]     Use N[Kb|Mb|GB] TX test buffer\n"
-	   "  appns NAMESPACE     Use the namespace NAMESPACE\n"
-	   "  all-scope           all-scope option\n"
-	   "  local-scope         local-scope option\n"
-	   "  global-scope        global-scope option\n"
-	   "  secret SECRET       set namespace secret\n"
-	   "  chroot prefix PATH  Use PATH as memory root path\n"
-	   "  sclose=[Y|N|W]      When stream is done, send[Y]|nop[N]|wait[W] for close\n"
-	   "  nuris N             Cycle through N consecutive (src&dst) ips when creating connections\n"
-	   "  lcl IP              Set the local ip to use as a client (use with nuris to set first src ip)\n"
-	   "\n"
-	   "  time START:END      Time between evts START & END, events being :\n"
-	   "                       start - Start of the app\n"
-	   "                       qconnect    - first Connection connect sent\n"
-	   "                       qconnected  - last Connection connected\n"
-	   "                       sconnect    - first Stream connect sent\n"
-	   "                       sconnected  - last Stream got connected\n"
-	   "                       lastbyte    - Last expected byte received\n"
-	   "                       exit        - Exiting of the app\n"
-	   "  rx-results-diff     Rx results different to pass test\n"
-	   "  tx-results-diff     Tx results different to pass test\n"
-	   "  json                Output global stats in json\n"
-	   "  stats N             Output stats evry N secs\n"
-	   "  log=N               Set the log level to [0: no output, 1:errors, 2:log]\n"
-	   "  crypto [engine]     Set the crypto engine [openssl, vpp, picotls, mbedtls]\n"
-	   "\n"
-	   "  nclients N          Open N clients sending data\n"
-	   "  nthreads N          Use N busy loop threads for data [in addition to main & msg queue]\n"
-	   "  TX=1337[K|M|G]|RX   Send 1337 [K|M|G]bytes, use TX=RX to reflect the data\n"
-	   "  RX=1337[K|M|G]      Expect 1337 [K|M|G]bytes\n" "\n");
+  fprintf (
+    stderr,
+    "Usage: vpp_echo [socket-name SOCKET] [client|server] [uri URI] "
+    "[OPTIONS]\n"
+    "Generates traffic and assert correct teardown of the hoststack\n"
+    "\n"
+    "  socket-name PATH    Specify the binary socket path to connect to VPP\n"
+    "  test-bytes[:assert] Check data correctness when receiving (assert "
+    "fails on first error)\n"
+    "  fifo-size N[K|M|G]  Use N[K|M|G] fifos\n"
+    "  mq-size N           Use mq with N slots for [vpp_echo->vpp] "
+    "communication\n"
+    "  max-sim-connects N  Do not allow more than N mq events inflight\n"
+    "  rx-buf N[K|M|G]     Use N[Kb|Mb|GB] RX buffer\n"
+    "  tx-buf N[K|M|G]     Use N[Kb|Mb|GB] TX test buffer\n"
+    "  appns NAMESPACE     Use the namespace NAMESPACE\n"
+    "  all-scope           all-scope option\n"
+    "  local-scope         local-scope option\n"
+    "  global-scope        global-scope option\n"
+    "  secret SECRET       set namespace secret\n"
+    "  chroot prefix PATH  Use PATH as memory root path\n"
+    "  sclose=[Y|N|W]      When stream is done, send[Y]|nop[N]|wait[W] for "
+    "close\n"
+    "  nuris N             Cycle through N consecutive (src&dst) ips when "
+    "creating connections\n"
+    "  lcl IP              Set the local ip to use as a client (use with "
+    "nuris to set first src ip)\n"
+    "\n"
+    "  time START:END      Time between evts START & END, events being :\n"
+    "                       start - Start of the app\n"
+    "                       qconnect    - first Connection connect sent\n"
+    "                       qconnected  - last Connection connected\n"
+    "                       sconnect    - first Stream connect sent\n"
+    "                       sconnected  - last Stream got connected\n"
+    "                       lastbyte    - Last expected byte received\n"
+    "                       exit        - Exiting of the app\n"
+    "  rx-results-diff     Rx results different to pass test\n"
+    "  tx-results-diff     Tx results different to pass test\n"
+    "  json                Output global stats in json\n"
+    "  stats N             Output stats evry N secs\n"
+    "  log=N               Set the log level to [0: no output, 1:errors, "
+    "2:log]\n"
+    "  crypto [engine]     Set the crypto engine [openssl, vpp, picotls, "
+    "mbedtls]\n"
+    "\n"
+    "  nclients N          Open N clients sending data\n"
+    "  nthreads N          Use N busy loop threads for data [in addition to "
+    "main & msg queue]\n"
+    "  TX=1337[K|M|G]|RX   Send 1337 [K|M|G]bytes, use TX=RX to reflect the "
+    "data\n"
+    "  RX=1337[K|M|G]      Expect 1337 [K|M|G]bytes\n"
+    "\n");
   for (i = 0; i < vec_len (em->available_proto_cb_vft); i++)
     {
       echo_proto_cb_vft_t *vft = em->available_proto_cb_vft[i];
@@ -1125,8 +1104,6 @@ echo_process_opts (int argc, char **argv)
 	;
       else if (unformat (a, "use-app-socket-api"))
 	em->use_app_socket_api = 1;
-      else if (unformat (a, "use-svm-api"))
-	em->use_sock_api = 0;
       else if (unformat (a, "fifo-size %U", unformat_memory_size, &tmp))
 	{
 	  if (tmp >= 0x100000000ULL)
@@ -1278,7 +1255,7 @@ vpp_echo_init ()
 {
   /* init memory before proto register themselves */
   echo_main_t *em = &echo_main;
-  clib_mem_init_thread_safe (0, 256 << 20);
+  clib_mem_init (0, 256 << 20);
   clib_memset (em, 0, sizeof (*em));
 }
 
@@ -1335,10 +1312,7 @@ echo_disconnect (echo_main_t *em)
   if (em->use_app_socket_api)
     return;
 
-  if (em->use_sock_api)
-    vl_socket_client_disconnect ();
-  else
-    vl_client_disconnect_from_vlib ();
+  vl_socket_client_disconnect ();
 }
 
 static int
@@ -1375,7 +1349,6 @@ main (int argc, char **argv)
   em->shared_segment_handles = hash_create (0, sizeof (uword));
   clib_spinlock_init (&em->segment_handles_lock);
   em->socket_name = format (0, "%s%c", API_SOCKET_FILE, 0);
-  em->use_sock_api = 1;
   em->fifo_size = 64 << 10;
   em->prealloc_fifo_pairs = 16;
   em->n_clients = 1;
@@ -1517,11 +1490,3 @@ exit_on_error:
   vec_free (em->available_proto_cb_vft);
   exit (em->has_failed);
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2023 Cisco Systems, Inc.
+ * Copyright (c) 2023-2026 Cisco Systems, Inc.
  */
 
 #include "vppinfra/error.h"
@@ -15,34 +15,50 @@ VLIB_REGISTER_LOG_CLASS (dev_log, static) = {
   .subclass_name = "config",
 };
 
+typedef struct
+{
+  vnet_dev_api_create_port_if_args_t intf;
+  vnet_dev_api_port_set_rss_config_args_t rss_config_args;
+} port_config_t;
+
 static clib_error_t *
 vnet_dev_config_one_interface (vlib_main_t *vm, unformat_input_t *input,
-			       vnet_dev_api_create_port_if_args_t *args)
+			       port_config_t *args)
 {
   clib_error_t *err = 0;
 
-  log_debug (0, "port %u %U", args->port_id, format_unformat_input, input);
+  log_debug (0, "port %u %U", args->intf.port_id, format_unformat_input,
+	     input);
 
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     {
       u32 n;
 
-      if (unformat (input, "name %U", unformat_c_string_array, args->intf_name,
-		    sizeof (args->intf_name)))
+      if (unformat (input, "name %U", unformat_c_string_array,
+		    args->intf.intf_name, sizeof (args->intf.intf_name)))
 	;
       else if (unformat (input, "num-rx-queues %u", &n))
-	args->num_rx_queues = n;
+	args->intf.num_rx_queues = n;
       else if (unformat (input, "num-tx-queues %u", &n))
-	args->num_tx_queues = n;
+	args->intf.num_tx_queues = n;
       else if (unformat (input, "rx-queue-size %u", &n))
-	args->rx_queue_size = n;
+	args->intf.rx_queue_size = n;
       else if (unformat (input, "tx-queue-size %u", &n))
-	args->tx_queue_size = n;
+	args->intf.tx_queue_size = n;
+      else if (unformat (input, "rss-key %U", unformat_vnet_dev_rss_key,
+			 &args->rss_config_args.rss_config))
+	;
+      else if (unformat (input, "rss-lut %U", unformat_vnet_dev_rss_lut,
+			 &args->rss_config_args.rss_config))
+	;
+      else if (unformat (input, "rx-queue-assignment %U", unformat_vnet_dev_rx_queue_assignment,
+			 &args->intf.rx_queue_assignment))
+	;
       else if (unformat (input, "flags %U", unformat_vnet_dev_port_flags,
-			 &args->flags))
+			 &args->intf.flags))
 	;
       else if (unformat (input, "args %U", unformat_single_quoted_string,
-			 &args->args))
+			 &args->intf.args))
 	;
       else
 	{
@@ -84,17 +100,23 @@ vnet_dev_config_driver_args (vlib_main_t *vm, unformat_input_t *input,
 	  if (driver_name[0] &&
 	      strcmp (driver_name, driver->registration->name))
 	    continue;
-	  if (driver->registration->drv_args)
+	  if (driver->registration->driver.args)
 	    {
-	      for (vnet_dev_arg_t *a = driver->registration->drv_args;
-		   a->type != VNET_DEV_ARG_END; a++)
-		vec_add1 (driver->args, *a);
+	      clib_args_free (driver->args);
+	      driver->args = clib_args_init (driver->registration->driver.args);
 
 	      if (args)
 		{
-		  rv = vnet_dev_arg_parse (vm, NULL, driver->args, args);
-		  if (rv != VNET_DEV_OK)
-		    goto done;
+		  clib_error_t *parse_err =
+		    clib_args_parse (driver->args, args);
+		  if (parse_err)
+		    {
+		      err = clib_error_return (
+			0, "error parsing args for driver '%s': %U",
+			driver_name, format_clib_error, parse_err);
+		      clib_error_free (parse_err);
+		      goto done;
+		    }
 
 		  if (driver->ops.config_args)
 		    rv = driver->ops.config_args (vm, driver);
@@ -105,14 +127,13 @@ vnet_dev_config_driver_args (vlib_main_t *vm, unformat_input_t *input,
     done:
       vec_free (args);
 
-      if (rv != VNET_DEV_OK)
+      if (err == 0 && rv != VNET_DEV_OK)
 	err = clib_error_return (0, "error: %U for driver '%s'",
 				 format_vnet_dev_rv, rv, driver_name);
     }
 
   return err;
 }
-
 static clib_error_t *
 vnet_dev_config_one_device (vlib_main_t *vm, unformat_input_t *input,
 			    char *device_id)
@@ -120,7 +141,7 @@ vnet_dev_config_one_device (vlib_main_t *vm, unformat_input_t *input,
   log_debug (0, "device %s %U", device_id, format_unformat_input, input);
   clib_error_t *err = 0;
   vnet_dev_api_attach_args_t args = {};
-  vnet_dev_api_create_port_if_args_t *if_args_vec = 0, *if_args;
+  port_config_t *ports = 0, *p;
 
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     {
@@ -139,10 +160,9 @@ vnet_dev_config_one_device (vlib_main_t *vm, unformat_input_t *input,
       else if (unformat (input, "port %u %U", &n, unformat_vlib_cli_sub_input,
 			 &sub_input))
 	{
-	  vnet_dev_api_create_port_if_args_t *if_args;
-	  vec_add2 (if_args_vec, if_args, 1);
-	  if_args->port_id = n;
-	  err = vnet_dev_config_one_interface (vm, &sub_input, if_args);
+	  vec_add2 (ports, p, 1);
+	  p->intf.port_id = n;
+	  err = vnet_dev_config_one_interface (vm, &sub_input, p);
 	  unformat_free (&sub_input);
 	  if (err)
 	    break;
@@ -165,12 +185,21 @@ vnet_dev_config_one_device (vlib_main_t *vm, unformat_input_t *input,
 
       if (rv == VNET_DEV_OK)
 	{
-	  vec_foreach (if_args, if_args_vec)
+	  vec_foreach (p, ports)
 	    {
-	      if_args->dev_index = args.dev_index;
-	      rv = vnet_dev_api_create_port_if (vm, if_args);
+	      p->intf.dev_index = args.dev_index;
+	      rv = vnet_dev_api_create_port_if (vm, &p->intf);
 	      if (rv != VNET_DEV_OK)
 		break;
+	      if (p->rss_config_args.rss_config.set_key || p->rss_config_args.rss_config.set_lut)
+		{
+		  vnet_dev_api_port_set_rss_config_args_t *rca = &p->rss_config_args;
+		  rca->port_id = p->intf.port_id;
+		  rca->dev_index = p->intf.dev_index;
+		  rv = vnet_dev_api_port_set_rss_config (vm, rca);
+		  if (rv != VNET_DEV_OK)
+		    break;
+		}
 	    }
 	}
 
@@ -179,7 +208,7 @@ vnet_dev_config_one_device (vlib_main_t *vm, unformat_input_t *input,
 				 format_vnet_dev_rv, rv, device_id);
     }
 
-  vec_free (if_args_vec);
+  vec_free (ports);
   return err;
 }
 
@@ -191,9 +220,10 @@ dev_config_process_node_fn (vlib_main_t *vm, vlib_node_runtime_t *rt,
   vnet_dev_driver_name_t driver_name;
   unformat_input_t input;
   clib_error_t *err = 0;
+  u32 *i;
 
   if (dm->startup_config == 0)
-    return 0;
+    goto done;
 
   unformat_init_vector (&input, dm->startup_config);
   dm->startup_config = 0;
@@ -237,6 +267,12 @@ dev_config_process_node_fn (vlib_main_t *vm, vlib_node_runtime_t *rt,
       clib_error_free (err);
     }
 
+done:
+  dm->startup_config_completed = 1;
+  vec_foreach (i, dm->process_nodes_waiting_for_startup_conf)
+    vlib_process_signal_event (vm, *i, 0, 0);
+  vec_free (dm->process_nodes_waiting_for_startup_conf);
+
   vlib_node_set_state (vm, rt->node_index, VLIB_NODE_STATE_DISABLED);
   vlib_node_rename (vm, rt->node_index, "deleted-%u", rt->node_index);
   vec_add1 (dm->free_process_node_indices, rt->node_index);
@@ -262,3 +298,19 @@ devices_config (vlib_main_t *vm, unformat_input_t *input)
 }
 
 VLIB_CONFIG_FUNCTION (devices_config, "devices");
+
+void
+vnet_dev_wait_for_startup_config_complete (vlib_main_t *vm)
+{
+  vnet_dev_main_t *dm = &vnet_dev_main;
+  uword *event_data = 0;
+
+  if (dm->startup_config_completed)
+    return;
+
+  vec_add1 (dm->process_nodes_waiting_for_startup_conf,
+	    vlib_get_current_process_node_index (vm));
+  vlib_process_wait_for_event (vm);
+  vlib_process_get_events (vm, &event_data);
+  vec_free (event_data);
+}

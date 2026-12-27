@@ -1,19 +1,8 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
-#include <vlibmemory/api.h>
 #include <vlib/vlib.h>
 
 #include <vppinfra/hash.h>
@@ -106,7 +95,14 @@ udp_connection_accept (udp_connection_t *listener, session_dgram_hdr_t *hdr,
 {
   udp_connection_t *uc;
 
-  uc = udp_connection_alloc (thread_index);
+  if (PREDICT_FALSE (thread_index == listener->c_thread_index))
+    {
+      u32 listener_index = listener->c_c_index;
+      uc = udp_connection_alloc (thread_index);
+      listener = udp_listener_get (listener_index);
+    }
+  else
+    uc = udp_connection_alloc (thread_index);
   ip_copy (&uc->c_lcl_ip, &hdr->lcl_ip, hdr->is_ip4);
   ip_copy (&uc->c_rmt_ip, &hdr->rmt_ip, hdr->is_ip4);
   uc->c_lcl_port = hdr->lcl_port;
@@ -197,8 +193,8 @@ udp_connection_enqueue (udp_connection_t *uc0, session_t *s0,
 }
 
 always_inline session_t *
-udp_parse_and_lookup_buffer (vlib_buffer_t * b, session_dgram_hdr_t * hdr,
-			     u8 is_ip4)
+udp_parse_and_lookup_buffer (vlib_buffer_t *b, session_dgram_hdr_t *hdr,
+			     u8 is_ip4, u8 is_nolookup)
 {
   udp_header_t *udp;
   u32 fib_index;
@@ -224,9 +220,10 @@ udp_parse_and_lookup_buffer (vlib_buffer_t * b, session_dgram_hdr_t * hdr,
       ip_set (&hdr->rmt_ip, &ip4->src_address, 1);
       hdr->data_length = clib_net_to_host_u16 (ip4->length);
       hdr->data_length -= sizeof (ip4_header_t) + sizeof (udp_header_t);
-      s = session_lookup_safe4 (fib_index, &ip4->dst_address,
-				&ip4->src_address, udp->dst_port,
-				udp->src_port, TRANSPORT_PROTO_UDP);
+      if (!is_nolookup)
+	s = session_lookup_safe4 (fib_index, &ip4->dst_address,
+				  &ip4->src_address, udp->dst_port,
+				  udp->src_port, TRANSPORT_PROTO_UDP);
     }
   else
     {
@@ -237,10 +234,14 @@ udp_parse_and_lookup_buffer (vlib_buffer_t * b, session_dgram_hdr_t * hdr,
       ip_set (&hdr->rmt_ip, &ip60->src_address, 0);
       hdr->data_length = clib_net_to_host_u16 (ip60->payload_length);
       hdr->data_length -= sizeof (udp_header_t);
-      s = session_lookup_safe6 (fib_index, &ip60->dst_address,
-				&ip60->src_address, udp->dst_port,
-				udp->src_port, TRANSPORT_PROTO_UDP);
+      if (!is_nolookup)
+	s = session_lookup_safe6 (fib_index, &ip60->dst_address,
+				  &ip60->src_address, udp->dst_port,
+				  udp->src_port, TRANSPORT_PROTO_UDP);
     }
+
+  if (is_nolookup)
+    s = session_get_from_handle (vnet_buffer (b)->udp.session_handle);
 
   /* Set the sw_if_index[VLIB_RX] to the interface we received
    * the connection on (the local interface) */
@@ -255,9 +256,26 @@ udp_parse_and_lookup_buffer (vlib_buffer_t * b, session_dgram_hdr_t * hdr,
   return s;
 }
 
+static u8
+udp_connection_is_accepted (u32 fib_index, session_dgram_hdr_t *hdr, u8 is_ip4)
+{
+  session_t *s;
+
+  if (is_ip4)
+    s =
+      session_lookup_safe4 (fib_index, &hdr->lcl_ip.ip4, &hdr->rmt_ip.ip4,
+			    hdr->lcl_port, hdr->rmt_port, TRANSPORT_PROTO_UDP);
+  else
+    s =
+      session_lookup_safe6 (fib_index, &hdr->lcl_ip.ip6, &hdr->rmt_ip.ip6,
+			    hdr->lcl_port, hdr->rmt_port, TRANSPORT_PROTO_UDP);
+
+  return (s && s->session_state != SESSION_STATE_LISTENING);
+}
+
 always_inline uword
-udp46_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
-		    vlib_frame_t * frame, u8 is_ip4)
+udp46_input_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
+		    vlib_frame_t *frame, u8 is_ip4, u8 is_nolookup)
 {
   clib_thread_index_t thread_index = vm->thread_index;
   u32 n_left_from, *from, *first_buffer;
@@ -277,7 +295,7 @@ udp46_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
       udp_connection_t *uc0;
       session_t *s0;
 
-      s0 = udp_parse_and_lookup_buffer (b[0], &hdr0, is_ip4);
+      s0 = udp_parse_and_lookup_buffer (b[0], &hdr0, is_ip4, is_nolookup);
       if (PREDICT_FALSE (!s0))
 	{
 	  error0 = UDP_ERROR_NO_LISTENER;
@@ -294,19 +312,19 @@ udp46_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      error0 = UDP_ERROR_CONNECTED;
 	      if (s0->thread_index != thread_index)
 		{
+		  /* uc0 clone may allow owner of s0 to grow its pool */
+		  session_handle_t osh = session_handle (s0);
 		  /*
 		   * Clone the transport. It will be cleaned up with the
 		   * session once we notify the session layer.
 		   */
 		  uc0 = udp_connection_clone_safe (s0->connection_index,
 						   s0->thread_index);
-		  ASSERT (s0->session_index == uc0->c_s_index);
-
+		  ASSERT (session_index_from_handle (osh) == uc0->c_s_index);
 		  /*
 		   * Ask session layer for a new session.
 		   */
-		  session_dgram_connect_notify (&uc0->connection,
-						s0->thread_index, &s0);
+		  session_dgram_connect_notify (&uc0->connection, osh, &s0);
 		  queue_event = 0;
 		}
 	      else
@@ -318,6 +336,12 @@ udp46_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
       else if (s0->session_state == SESSION_STATE_READY ||
 	       s0->session_state == SESSION_STATE_ACCEPTING)
 	{
+	  /* We only migrate a udp session once */
+	  if (PREDICT_FALSE (s0->thread_index != thread_index))
+	    {
+	      error0 = UDP_ERROR_WRONG_THREAD;
+	      goto done;
+	    }
 	  uc0 = udp_connection_from_transport (session_get_transport (s0));
 	  udp_connection_enqueue (uc0, s0, &hdr0, thread_index, b[0], 1,
 				  &error0);
@@ -327,6 +351,16 @@ udp46_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
 	  uc0 = udp_connection_from_transport (session_get_transport (s0));
 	  if (uc0->flags & UDP_CONN_F_CONNECTED)
 	    {
+	      if (is_nolookup)
+		{
+		  /* Make sure connection was not already accepted */
+		  if (udp_connection_is_accepted (
+			vnet_buffer (b[0])->ip.fib_index, &hdr0, is_ip4))
+		    {
+		      error0 = UDP_ERROR_CREATE_EXISTS;
+		      goto done;
+		    }
+		}
 	      uc0 = udp_connection_accept (uc0, &hdr0, thread_index);
 	      if (!uc0)
 		{
@@ -361,16 +395,15 @@ udp46_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
   return frame->n_vectors;
 }
 
-static uword
-udp4_input (vlib_main_t * vm, vlib_node_runtime_t * node,
-	    vlib_frame_t * frame)
+VLIB_NODE_FN (udp4_input_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  return udp46_input_inline (vm, node, frame, 1);
+  return udp46_input_inline (vm, node, frame, 1 /* is_ip4 */,
+			     0 /* is_nolookup */);
 }
 
 VLIB_REGISTER_NODE (udp4_input_node) =
 {
-  .function = udp4_input,
   .name = "udp4-input",
   .vector_size = sizeof (u32),
   .format_trace = format_udp_input_trace,
@@ -385,16 +418,38 @@ VLIB_REGISTER_NODE (udp4_input_node) =
   },
 };
 
-static uword
-udp6_input (vlib_main_t * vm, vlib_node_runtime_t * node,
-	    vlib_frame_t * frame)
+VLIB_NODE_FN (udp4_input_nolookup_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  return udp46_input_inline (vm, node, frame, 0);
+  return udp46_input_inline (vm, node, frame, 1 /* is_ip4 */,
+			     1 /* is_nolookup */);
+}
+
+VLIB_REGISTER_NODE (udp4_input_nolookup_node) =
+{
+  .name = "udp4-input-nolookup",
+  .vector_size = sizeof (u32),
+  .format_trace = format_udp_input_trace,
+  .type = VLIB_NODE_TYPE_INTERNAL,
+  .n_errors = UDP_N_ERROR,
+  .error_counters = udp_error_counters,
+  .n_next_nodes = UDP_INPUT_N_NEXT,
+  .next_nodes = {
+#define _(s, n) [UDP_INPUT_NEXT_##s] = n,
+      foreach_udp_input_next
+#undef _
+  },
+};
+
+VLIB_NODE_FN (udp6_input_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  return udp46_input_inline (vm, node, frame, 0 /* is_ip4 */,
+			     0 /* is_nolookup */);
 }
 
 VLIB_REGISTER_NODE (udp6_input_node) =
 {
-  .function = udp6_input,
   .name = "udp6-input",
   .vector_size = sizeof (u32),
   .format_trace = format_udp_input_trace,
@@ -409,10 +464,25 @@ VLIB_REGISTER_NODE (udp6_input_node) =
   },
 };
 
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */
+VLIB_NODE_FN (udp6_input_nolookup_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  return udp46_input_inline (vm, node, frame, 0 /* is_ip4 */,
+			     1 /* is_nolookup */);
+}
+
+VLIB_REGISTER_NODE (udp6_input_nolookup_node) =
+{
+  .name = "udp6-input-nolookup",
+  .vector_size = sizeof (u32),
+  .format_trace = format_udp_input_trace,
+  .type = VLIB_NODE_TYPE_INTERNAL,
+  .n_errors = UDP_N_ERROR,
+  .error_counters = udp_error_counters,
+  .n_next_nodes = UDP_INPUT_N_NEXT,
+  .next_nodes = {
+#define _(s, n) [UDP_INPUT_NEXT_##s] = n,
+      foreach_udp_input_next
+#undef _
+  },
+};

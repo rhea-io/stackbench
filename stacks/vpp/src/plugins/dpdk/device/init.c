@@ -1,17 +1,8 @@
-/* Modified for StackBench; see upstream.json.
+/*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #include <vnet/vnet.h>
 #include <vppinfra/vec.h>
 #include <vppinfra/error.h>
@@ -85,8 +76,8 @@ dpdk_set_max_frame_size (vnet_main_t *vnm, vnet_hw_interface_t *hi,
 
   if (rv < 0)
     {
-      dpdk_log_err ("[%u] rte_eth_dev_set_mtu failed (mtu %u, rv %d)",
-		    xd->port_id, mtu, rv);
+      dpdk_log_err ("[%u] rte_eth_dev_set_mtu failed (mtu %u, %U)", xd->port_id, mtu,
+		    format_dpdk_rte_err, rv);
       switch (rv)
 	{
 	case -ENOTSUP:
@@ -208,11 +199,7 @@ dpdk_find_startup_config (struct rte_eth_dev_info *di)
   if ((vmbus_dev = dpdk_get_vmbus_device (di)))
     {
       unformat_input_t input_vmbus;
-#if RTE_VERSION >= RTE_VERSION_NUM(22, 11, 0, 0)
       const char *dev_name = rte_dev_name (di->device);
-#else
-      const char *dev_name = di->device->name;
-#endif
       unformat_init_string (&input_vmbus, dev_name, strlen (dev_name));
       if (unformat (&input_vmbus, "%U", unformat_vlib_vmbus_addr, &vmbus_addr))
 	p = mhash_get (&dm->conf->device_config_index_by_vmbus_addr,
@@ -253,9 +240,9 @@ dpdk_counters_xstats_init (dpdk_device_t *xd)
   len = rte_eth_xstats_get_names (xd->port_id, 0, 0);
   if (len < 0)
     {
-      dpdk_log_err ("[%u] rte_eth_xstats_get_names failed: %d. DPDK xstats "
+      dpdk_log_err ("[%u] rte_eth_xstats_get_names failed: %U. DPDK xstats "
 		    "not configured.",
-		    xd->port_id, len);
+		    xd->port_id, format_dpdk_rte_err, len);
       return;
     }
 
@@ -271,26 +258,28 @@ dpdk_counters_xstats_init (dpdk_device_t *xd)
     {
       vec_foreach_index (i, xstats_names)
 	{
+	  /* Keep xstats separate from interface counters whose packet and byte
+	   * components are exported as suffixed metric names. */
 	  /* There is a bug in the ENA driver where the xstats names are not
 	   * unique. */
-	  xd->xstats_symlinks[i] = vlib_stats_add_symlink (
-	    xd->xstats_counters.stats_entry_index, i, "/interfaces/%U/%s%c",
-	    format_vnet_sw_if_index_name, vnet_get_main (), xd->sw_if_index,
-	    xstats_names[i].name, 0);
+	  xd->xstats_symlinks[i] =
+	    vlib_stats_add_symlink (xd->xstats_counters.stats_entry_index, i,
+				    "/interfaces/%U/xstats-%s%c", format_vnet_sw_if_index_name,
+				    vnet_get_main (), xd->sw_if_index, xstats_names[i].name, 0);
 	  if (xd->xstats_symlinks[i] == STAT_SEGMENT_INDEX_INVALID)
 	    {
 	      xd->xstats_symlinks[i] = vlib_stats_add_symlink (
-		xd->xstats_counters.stats_entry_index, i,
-		"/interfaces/%U/%s_%d%c", format_vnet_sw_if_index_name,
-		vnet_get_main (), xd->sw_if_index, xstats_names[i].name, i, 0);
+		xd->xstats_counters.stats_entry_index, i, "/interfaces/%U/xstats-%s_%d%c",
+		format_vnet_sw_if_index_name, vnet_get_main (), xd->sw_if_index,
+		xstats_names[i].name, i, 0);
 	    }
 	}
     }
   else
     {
-      dpdk_log_err ("[%u] rte_eth_xstats_get_names failed: %d. DPDK xstats "
+      dpdk_log_err ("[%u] rte_eth_xstats_get_names failed: %U. DPDK xstats "
 		    "not configured.",
-		    xd->port_id, ret);
+		    xd->port_id, format_dpdk_rte_err, ret);
     }
   vec_free (xstats_names);
 }
@@ -338,6 +327,7 @@ dpdk_lib_init (dpdk_main_t * dm)
       u8 addr[6];
       int rv, q;
       struct rte_eth_dev_info di;
+      struct rte_pci_device *pci_dev = 0;
       dpdk_device_config_t *devconf = 0;
       vnet_eth_interface_registration_t eir = {};
       dpdk_driver_t *dr;
@@ -383,9 +373,7 @@ dpdk_lib_init (dpdk_main_t * dm)
 	{
 	  xd->driver = dr;
 	  xd->supported_flow_actions = dr->supported_flow_actions;
-	  /* Keep the legacy virtio fallback only when the PMD lacks RSS. */
-	  xd->conf.disable_rss =
-	    dr->mq_mode_none && di.flow_type_rss_offloads == 0;
+	  xd->conf.disable_rss = dr->mq_mode_none;
 	  xd->conf.disable_rx_scatter = dr->disable_rx_scatter;
 	  xd->conf.enable_rxq_int = dr->enable_rxq_int;
 	  if (dr->use_intel_phdr_cksum)
@@ -404,7 +392,6 @@ dpdk_lib_init (dpdk_main_t * dm)
 	}
       else
 	{
-	  struct rte_pci_device *pci_dev;
 	  if (dr && dr->interface_name_prefix)
 	    {
 	      /* prefix override by driver */
@@ -433,17 +420,59 @@ dpdk_lib_init (dpdk_main_t * dm)
 	  if (dr && dr->interface_number_from_port_id)
 	    xd->name = format (xd->name, "%u", port_id);
 	  else if ((pci_dev = dpdk_get_pci_device (&di)))
-	    xd->name = format (xd->name, if_num_fmt, pci_dev->addr.bus,
-			       pci_dev->addr.devid, pci_dev->addr.function);
+	    {
+	      /* Include domain in name if non-zero (prevents collisions) */
+	      if (pci_dev->addr.domain != 0)
+		{
+		  char *domain_fmt =
+		    dm->conf->interface_name_format_decimal ? "-%d/%d/%d/%d" : "-%x/%x/%x/%x";
+		  xd->name = format (xd->name, domain_fmt, pci_dev->addr.domain, pci_dev->addr.bus,
+				     pci_dev->addr.devid, pci_dev->addr.function);
+		}
+	      else
+		xd->name = format (xd->name, if_num_fmt, pci_dev->addr.bus, pci_dev->addr.devid,
+				   pci_dev->addr.function);
+	    }
 	  else
 	    xd->name = format (xd->name, "%u", port_id);
 
 	  /* Handle representor devices that share the same PCI ID */
-	  if ((di.switch_info.domain_id !=
-	       RTE_ETH_DEV_SWITCH_DOMAIN_ID_INVALID) &&
+	  if ((di.switch_info.domain_id != RTE_ETH_DEV_SWITCH_DOMAIN_ID_INVALID) &&
 	      (di.switch_info.port_id != (uint16_t) -1))
-	    xd->name = format (xd->name, "/%d", di.switch_info.port_id);
+	    {
+	      xd->name = format (xd->name, "/%d", di.switch_info.port_id);
+	      dpdk_device_flag_set (xd, DPDK_DEVICE_FLAG_REPRESENTOR, 1);
+	    }
 	}
+
+      /* Check for interface name collision */
+      {
+	vnet_interface_main_t *im = &vnm->interface_main;
+
+	if (im->hw_interface_by_name)
+	  {
+	    uword *existing = hash_get_mem (im->hw_interface_by_name, xd->name);
+	    if (existing)
+	      {
+		clib_error_t *error;
+
+		error = clib_error_return (
+		  0,
+		  "DPDK interface name collision: '%v' (PCI "
+		  "%04x:%02x:%02x.%x) "
+		  "already exists. "
+		  "manually name devices.",
+		  xd->name, pci_dev ? pci_dev->addr.domain : 0, pci_dev ? pci_dev->addr.bus : 0,
+		  pci_dev ? pci_dev->addr.devid : 0, pci_dev ? pci_dev->addr.function : 0);
+
+		/* Free allocated resources before returning error */
+		vec_free (xd->name);
+		vec_set_len (dm->devices, vec_len (dm->devices) - 1);
+
+		return error;
+	      }
+	  }
+      }
 
       /* number of RX and TX queues */
       if (devconf->num_tx_queues > 0)
@@ -479,22 +508,17 @@ dpdk_lib_init (dpdk_main_t * dm)
 #ifndef RTE_VLAN_HLEN
 #define RTE_VLAN_HLEN 4
 #endif
-      xd->driver_frame_overhead =
-	RTE_ETHER_HDR_LEN + 2 * RTE_VLAN_HLEN + RTE_ETHER_CRC_LEN;
-#if RTE_VERSION >= RTE_VERSION_NUM(21, 11, 0, 0)
+      xd->driver_frame_overhead = RTE_ETHER_HDR_LEN + 2 * RTE_VLAN_HLEN + RTE_ETHER_CRC_LEN;
       q = di.max_rx_pktlen - di.max_mtu;
 
       /* attempt to protect from bogus value provided by pmd */
-      if (q < (2 * xd->driver_frame_overhead) && q > 0 &&
-	  di.max_mtu != UINT16_MAX)
+      if (q < (2 * xd->driver_frame_overhead) && q > 0 && di.max_mtu != UINT16_MAX)
 	xd->driver_frame_overhead = q;
       dpdk_log_debug ("[%u] min_mtu: %u, max_mtu: %u, min_rx_bufsize: %u, "
 		      "max_rx_pktlen: %u, max_lro_pkt_size: %u",
-		      xd->port_id, di.min_mtu, di.max_mtu, di.min_rx_bufsize,
-		      di.max_rx_pktlen, di.max_lro_pkt_size);
-#endif
-      dpdk_log_debug ("[%u] driver frame overhead is %u", port_id,
-		      xd->driver_frame_overhead);
+		      xd->port_id, di.min_mtu, di.max_mtu, di.min_rx_bufsize, di.max_rx_pktlen,
+		      di.max_lro_pkt_size);
+      dpdk_log_debug ("[%u] driver frame overhead is %u", port_id, xd->driver_frame_overhead);
 
       /* number of RX and TX tescriptors */
       if (devconf->num_rx_desc)
@@ -734,13 +758,11 @@ dpdk_bind_devices_to_uio (dpdk_config_main_t * conf)
     else if (d->vendor_id == 0x8086 && d->device_class == PCI_CLASS_NETWORK_ETHERNET)
       ;
     /* all Intel QAT devices VFs */
-    else if (d->vendor_id == 0x8086 &&
-	     d->device_class == PCI_CLASS_PROCESSOR_CO &&
-	     (d->device_id == 0x0443 || d->device_id == 0x18a1 ||
-	      d->device_id == 0x19e3 || d->device_id == 0x37c9 ||
-	      d->device_id == 0x6f55 || d->device_id == 0x18ef ||
-	      d->device_id == 0x4941 || d->device_id == 0x4943 ||
-	      d->device_id == 0x4945))
+    else if (d->vendor_id == 0x8086 && d->device_class == PCI_CLASS_PROCESSOR_CO &&
+	     (d->device_id == 0x0443 || d->device_id == 0x18a1 || d->device_id == 0x19e3 ||
+	      d->device_id == 0x37c9 || d->device_id == 0x6f55 || d->device_id == 0x18ef ||
+	      d->device_id == 0x4941 || d->device_id == 0x4943 || d->device_id == 0x4945 ||
+	      d->device_id == 0x4947))
       ;
     /* Cisco VIC */
     else if (d->vendor_id == 0x1137 &&
@@ -1155,6 +1177,8 @@ dpdk_config (vlib_main_t * vm, unformat_input_t * input)
   void *fmt_func;
   void *fmt_addr;
   f64 poll_interval;
+  u8 *tracepat = 0;
+  u8 *tracedir = 0;
 
   conf->device_config_index_by_pci_addr = hash_create (0, sizeof (uword));
   mhash_init (&conf->device_config_index_by_vmbus_addr, sizeof (uword),
@@ -1185,6 +1209,8 @@ dpdk_config (vlib_main_t * vm, unformat_input_t * input)
 
       else if (unformat (input, "no-multi-seg"))
 	dm->default_port_conf.disable_multi_seg = 1;
+      else if (unformat (input, "enable-mbuf-fast-free"))
+	dm->default_port_conf.enable_mbuf_fast_free = 1;
       else if (unformat (input, "enable-lro"))
 	dm->default_port_conf.enable_lro = 1;
       else if (unformat (input, "max-simd-bitwidth %U",
@@ -1298,6 +1324,29 @@ dpdk_config (vlib_main_t * vm, unformat_input_t * input)
 	{
 	  no_vmbus = 1;
 	  tmp = format (0, "--no-vmbus%c", 0);
+	  vec_add1 (conf->eal_init_args, tmp);
+	}
+
+      /*
+       * this format "trace-dir %s" must come before "trace %s"
+       */
+      else if (unformat (input, "trace-dir %s", &tracedir))
+	{
+	  tmp = format (0, "--trace-dir=%s%c", (char *) tracedir, 0);
+	  vec_add1 (conf->eal_init_args, tmp);
+	}
+
+      else if (unformat (input, "trace-bufsz %s", &tmp))
+	{
+	  u8 *bufsz_arg = format (0, "--trace-bufsz=%s%c", (char *) tmp, 0);
+	  vec_free (tmp);
+	  tmp = bufsz_arg;
+	  vec_add1 (conf->eal_init_args, tmp);
+	}
+
+      else if (unformat (input, "trace %s", &tracepat))
+	{
+	  tmp = format (0, "--trace=%s%c", (char *) tracepat, 0);
 	  vec_add1 (conf->eal_init_args, tmp);
 	}
 
@@ -1505,7 +1554,7 @@ dpdk_config (vlib_main_t * vm, unformat_input_t * input)
   ret = rte_eal_init (vec_len (conf->eal_init_args),
 		      (char **) conf->eal_init_args);
   if (ret < 0)
-    return clib_error_return (0, "rte_eal_init returned %d", ret);
+    return clib_error_return (0, "rte_eal_init failed: %U", format_dpdk_rte_err, rte_errno);
 
   /* enable the AVX-512 vPMDs in DPDK */
   if (clib_cpu_supports_avx512_bitalg () &&
@@ -1555,7 +1604,7 @@ dpdk_update_link_state (dpdk_device_t * xd, f64 now)
 	u8 old_link_state;
 	u8 new_link_state;
       } *ed;
-      ed = ELOG_DATA (&vlib_global_main.elog_main, e);
+      ed = ELOG_DATA (vlib_get_elog_main (), e);
       ed->sw_if_index = xd->sw_if_index;
       ed->admin_up = (xd->flags & DPDK_DEVICE_FLAG_ADMIN_UP) != 0;
       ed->old_link_state = (u8)
@@ -1602,7 +1651,7 @@ dpdk_update_link_state (dpdk_device_t * xd, f64 now)
 	    u32 sw_if_index;
 	    u32 flags;
 	  } *ed;
-	  ed = ELOG_DATA (&vlib_global_main.elog_main, e);
+	  ed = ELOG_DATA (vlib_get_elog_main (), e);
 	  ed->sw_if_index = xd->sw_if_index;
 	  ed->flags = hw_flags;
 	}
@@ -1613,27 +1662,15 @@ dpdk_update_link_state (dpdk_device_t * xd, f64 now)
 static uword
 dpdk_process (vlib_main_t * vm, vlib_node_runtime_t * rt, vlib_frame_t * f)
 {
-  clib_error_t *error;
   dpdk_main_t *dm = &dpdk_main;
   dpdk_device_t *xd;
   vlib_thread_main_t *tm = vlib_get_thread_main ();
 
   vlib_worker_thread_barrier_sync (vm);
-  error = dpdk_lib_init (dm);
+  clib_error_t *error = dpdk_lib_init (dm);
 
   if (error)
     clib_error_report (error);
-
-  if (dpdk_cryptodev_init)
-    {
-      error = dpdk_cryptodev_init (vm);
-      if (error)
-	{
-	  vlib_log_warn (dpdk_main.log_cryptodev, "%U", format_clib_error,
-			 error);
-	  clib_error_free (error);
-	}
-    }
 
   vlib_worker_thread_barrier_release (vm);
   tm->worker_thread_release = 1;
@@ -1697,11 +1734,8 @@ dpdk_init (vlib_main_t * vm)
   /* verify that structs are cacheline aligned */
   STATIC_ASSERT (offsetof (dpdk_device_t, cacheline0) == 0,
 		 "Cache line marker must be 1st element in dpdk_device_t");
-  STATIC_ASSERT (offsetof (dpdk_device_t, cacheline1) ==
-		 CLIB_CACHE_LINE_BYTES,
+  STATIC_ASSERT (offsetof (dpdk_device_t, cacheline1) == CLIB_CACHE_LINE_BYTES,
 		 "Data in cache line 0 is bigger than cache line size");
-  STATIC_ASSERT (offsetof (frame_queue_trace_t, cacheline0) == 0,
-		 "Cache line marker must be 1st element in frame_queue_trace_t");
 
   dpdk_cli_reference ();
 
@@ -1713,7 +1747,6 @@ dpdk_init (vlib_main_t * vm)
   dm->link_state_poll_interval = DPDK_LINK_POLL_INTERVAL;
 
   dm->log_default = vlib_log_register_class ("dpdk", 0);
-  dm->log_cryptodev = vlib_log_register_class ("dpdk", "cryptodev");
 
   return error;
 }

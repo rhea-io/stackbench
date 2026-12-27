@@ -1,26 +1,14 @@
-/*
- * decap.c : IPSec tunnel support
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
+/* decap.c : IPSec tunnel support */
 
 #include <vnet/vnet.h>
 #include <vnet/api_errno.h>
 #include <vnet/ip/ip.h>
 #include <vnet/interface.h>
 #include <vnet/fib/fib.h>
-#include <vnet/ipip/ipip.h>
 
 #include <vnet/ipsec/ipsec.h>
 #include <vnet/ipsec/ipsec_tun.h>
@@ -45,14 +33,15 @@ set_interface_spd_command_fn (vlib_main_t * vm,
       (line_input, "%U %u", unformat_vnet_sw_interface, im->vnet_main,
        &sw_if_index, &spd_id))
     ;
-  else if (unformat (line_input, "del"))
-    is_add = 0;
   else
     {
       error = clib_error_return (0, "parse error: '%U'",
 				 format_unformat_error, line_input);
       goto done;
     }
+
+  if (unformat (line_input, "del"))
+    is_add = 0;
 
   err = ipsec_set_interface_spd (vm, sw_if_index, spd_id, is_add);
   switch (err)
@@ -502,17 +491,21 @@ ipsec_spd_show_all (vlib_main_t * vm, ipsec_main_t * im)
 static void
 ipsec_spd_bindings_show_all (vlib_main_t * vm, ipsec_main_t * im)
 {
-  u32 spd_id, sw_if_index;
+  u32 sw_if_index;
   ipsec_spd_t *spd;
 
   vlib_cli_output (vm, "SPD Bindings:");
 
-  hash_foreach(sw_if_index, spd_id, im->spd_index_by_sw_if_index, ({
-    spd = pool_elt_at_index (im->spds, spd_id);
-    vlib_cli_output (vm, "  %d -> %U", spd->id,
-                     format_vnet_sw_if_index_name, im->vnet_main,
-                     sw_if_index);
-  }));
+  vec_foreach_index (sw_if_index, im->spd_index_by_sw_if_index)
+    {
+      u32 spd_index = im->spd_index_by_sw_if_index[sw_if_index];
+
+      if (spd_index == INDEX_INVALID)
+	continue;
+      spd = pool_elt_at_index (im->spds, spd_index);
+      vlib_cli_output (vm, "  %d -> %U", spd->id, format_vnet_sw_if_index_name, im->vnet_main,
+		       sw_if_index);
+    }
 }
 
 static walk_rc_t
@@ -673,134 +666,6 @@ VLIB_CLI_COMMAND (show_ipsec_tunnel_command, static) = {
     .short_help = "show ipsec tunnel",
     .function = show_ipsec_tunnel_command_fn,
 };
-
-static clib_error_t *
-ipsec_show_backends_command_fn (vlib_main_t * vm,
-				unformat_input_t * input,
-				vlib_cli_command_t * cmd)
-{
-  ipsec_main_t *im = &ipsec_main;
-  u32 verbose = 0;
-
-  (void) unformat (input, "verbose %u", &verbose);
-
-  vlib_cli_output (vm, "IPsec AH backends available:");
-  u8 *s = format (NULL, "%=25s %=25s %=10s\n", "Name", "Index", "Active");
-  ipsec_ah_backend_t *ab;
-  pool_foreach (ab, im->ah_backends) {
-    s = format (s, "%=25s %=25u %=10s\n", ab->name, ab - im->ah_backends,
-                ab - im->ah_backends == im->ah_current_backend ? "yes" : "no");
-    if (verbose) {
-        vlib_node_t *n;
-        n = vlib_get_node (vm, ab->ah4_encrypt_node_index);
-        s = format (s, "     enc4 %s (next %d)\n", n->name, ab->ah4_encrypt_next_index);
-        n = vlib_get_node (vm, ab->ah4_decrypt_node_index);
-        s = format (s, "     dec4 %s (next %d)\n", n->name, ab->ah4_decrypt_next_index);
-        n = vlib_get_node (vm, ab->ah6_encrypt_node_index);
-        s = format (s, "     enc6 %s (next %d)\n", n->name, ab->ah6_encrypt_next_index);
-        n = vlib_get_node (vm, ab->ah6_decrypt_node_index);
-        s = format (s, "     dec6 %s (next %d)\n", n->name, ab->ah6_decrypt_next_index);
-    }
-  }
-  vlib_cli_output (vm, "%v", s);
-  vec_set_len (s, 0);
-  vlib_cli_output (vm, "IPsec ESP backends available:");
-  s = format (s, "%=25s %=25s %=10s\n", "Name", "Index", "Active");
-  ipsec_esp_backend_t *eb;
-  pool_foreach (eb, im->esp_backends) {
-    s = format (s, "%=25s %=25u %=10s\n", eb->name, eb - im->esp_backends,
-                eb - im->esp_backends == im->esp_current_backend ? "yes"
-                                                                 : "no");
-    if (verbose) {
-        vlib_node_t *n;
-        n = vlib_get_node (vm, eb->esp4_encrypt_node_index);
-        s = format (s, "     enc4 %s (next %d)\n", n->name, eb->esp4_encrypt_next_index);
-        n = vlib_get_node (vm, eb->esp4_decrypt_node_index);
-        s = format (s, "     dec4 %s (next %d)\n", n->name, eb->esp4_decrypt_next_index);
-        n = vlib_get_node (vm, eb->esp6_encrypt_node_index);
-        s = format (s, "     enc6 %s (next %d)\n", n->name, eb->esp6_encrypt_next_index);
-        n = vlib_get_node (vm, eb->esp6_decrypt_node_index);
-        s = format (s, "     dec6 %s (next %d)\n", n->name, eb->esp6_decrypt_next_index);
-    }
-  }
-  vlib_cli_output (vm, "%v", s);
-
-  vec_free (s);
-  return 0;
-}
-
-VLIB_CLI_COMMAND (ipsec_show_backends_command, static) = {
-    .path = "show ipsec backends",
-    .short_help = "show ipsec backends",
-    .function = ipsec_show_backends_command_fn,
-};
-
-static clib_error_t *
-ipsec_select_backend_command_fn (vlib_main_t * vm,
-				 unformat_input_t * input,
-				 vlib_cli_command_t * cmd)
-{
-  unformat_input_t _line_input, *line_input = &_line_input;
-  ipsec_main_t *im = &ipsec_main;
-  clib_error_t *error;
-  u32 backend_index;
-
-  error = ipsec_rsc_in_use (im);
-
-  if (error)
-    return error;
-
-  /* Get a line of input. */
-  if (!unformat_user (input, unformat_line_input, line_input))
-    return 0;
-
-  if (unformat (line_input, "ah"))
-    {
-      if (unformat (line_input, "%u", &backend_index))
-	{
-	  if (ipsec_select_ah_backend (im, backend_index) < 0)
-	    {
-	      return clib_error_return (0, "Invalid AH backend index `%u'",
-					backend_index);
-	    }
-	}
-      else
-	{
-	  return clib_error_return (0, "Invalid backend index `%U'",
-				    format_unformat_error, line_input);
-	}
-    }
-  else if (unformat (line_input, "esp"))
-    {
-      if (unformat (line_input, "%u", &backend_index))
-	{
-	  if (ipsec_select_esp_backend (im, backend_index) < 0)
-	    {
-	      return clib_error_return (0, "Invalid ESP backend index `%u'",
-					backend_index);
-	    }
-	}
-      else
-	{
-	  return clib_error_return (0, "Invalid backend index `%U'",
-				    format_unformat_error, line_input);
-	}
-    }
-  else
-    {
-      return clib_error_return (0, "Unknown input `%U'",
-				format_unformat_error, line_input);
-    }
-
-  return 0;
-}
-
-VLIB_CLI_COMMAND (ipsec_select_backend_command, static) = {
-    .path = "ipsec select backend",
-    .short_help = "ipsec select backend <ah|esp> <backend index>",
-    .function = ipsec_select_backend_command_fn,
-};
-
 
 static clib_error_t *
 clear_ipsec_counters_command_fn (vlib_main_t * vm,
@@ -987,15 +852,7 @@ set_async_mode_command_fn (vlib_main_t * vm, unformat_input_t * input,
 }
 
 VLIB_CLI_COMMAND (set_async_mode_command, static) = {
-    .path = "set ipsec async mode",
-    .short_help = "set ipsec async mode on|off",
-    .function = set_async_mode_command_fn,
+  .path = "set ipsec async mode",
+  .short_help = "set ipsec async mode on|off",
+  .function = set_async_mode_command_fn,
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

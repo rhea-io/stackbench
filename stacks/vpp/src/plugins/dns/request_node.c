@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <dns/dns.h>
@@ -208,7 +198,7 @@ dns46_request_inline (vlib_main_t * vm,
 
 	  label0 = (u8 *) (d0 + 1);
 
-	  name0 = vnet_dns_labels_to_name (label0, (u8 *) d0, (u8 **) & q0);
+	  name0 = vnet_dns_labels_to_name (label0, (u8 *) d0, b0->current_length, (u8 **) &q0);
 
 	  t0->request_type = DNS_PEER_PENDING_NAME_TO_IP;
 
@@ -223,6 +213,7 @@ dns46_request_inline (vlib_main_t * vm,
 	      if (!memcmp (aptr0, ".arpa", 5))
 		t0->request_type = DNS_PEER_PENDING_IP_TO_NAME;
 	    }
+	  vec_add1 (name0, 0);
 
 	  t0->client_index = ~0;
 	  t0->is_ip6 = is_ip6;
@@ -240,7 +231,6 @@ dns46_request_inline (vlib_main_t * vm,
 	   * vnet_dns_labels_to_name produces a non NULL terminated vector
 	   * vnet_dns_resolve_name expects a C-string.
 	   */
-	  vec_add1 (name0, 0);
 	  vnet_dns_resolve_name (vm, dm, name0, t0, &ep0);
 
 	  if (ep0)
@@ -329,11 +319,3 @@ VLIB_REGISTER_NODE (dns6_request_node) =
     [DNS46_REQUEST_NEXT_IP_LOOKUP] = "ip6-lookup",
   },
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2018-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/tcp/tcp.h>
@@ -38,11 +28,15 @@ typedef struct cubic_data_
    *  size to W_max if there are no further congestion events */
   f64 K;
 
-  /** time (in sec) since the start of current congestion avoidance */
+  /** Start of the current congestion-avoidance epoch. While application
+   *  limited, a negative value encodes the frozen elapsed epoch time. */
   f64 t_start;
 
   /** Inflection point of the cubic function (in snd_mss segments) */
   u32 w_max;
+
+  /** w_max snapshot taken at congestion entry, restored on spurious undo */
+  u32 prev_w_max;
 
 } __clib_packed cubic_data_t;
 
@@ -52,6 +46,36 @@ static inline f64
 cubic_time (clib_thread_index_t thread_index)
 {
   return tcp_time_now_us (thread_index);
+}
+
+/* t_start normally contains an absolute time. Negating the elapsed epoch
+ * time, with a one-second bias, lets us retain both the paused state and the
+ * curve position without growing the per-connection CC state. */
+#define CUBIC_PAUSED_EPOCH_BIAS 1.0
+
+static inline u8
+cubic_epoch_is_paused (const cubic_data_t *cd)
+{
+  return cd->t_start < 0;
+}
+
+static inline void
+cubic_pause_epoch (cubic_data_t *cd, f64 now)
+{
+  f64 elapsed;
+
+  if (cubic_epoch_is_paused (cd))
+    return;
+
+  elapsed = clib_max (now - cd->t_start, 0.0);
+  cd->t_start = -(elapsed + CUBIC_PAUSED_EPOCH_BIAS);
+}
+
+static inline void
+cubic_resume_epoch (cubic_data_t *cd, f64 now)
+{
+  ASSERT (cubic_epoch_is_paused (cd));
+  cd->t_start = clib_min (now + cd->t_start + CUBIC_PAUSED_EPOCH_BIAS, now);
 }
 
 /**
@@ -100,6 +124,12 @@ cubic_congestion (tcp_connection_t * tc)
   cubic_data_t *cd = (cubic_data_t *) tcp_cc_data (tc);
   u32 w_max;
 
+  /* Snapshot the pre-congestion inflection point so a spurious retransmit can
+   * be undone (RFC 9438 Sec. 4.9.2). cubic_congestion runs once per congestion
+   * event, at entry, before any window reduction, on both fast recovery and
+   * rto, so this is the right place to save it. */
+  cd->prev_w_max = cd->w_max;
+
   w_max = tc->cwnd / tc->snd_mss;
   if (cubic_cfg.fast_convergence && w_max < cd->w_max)
     w_max = w_max * ((1.0 + beta_cubic) / 2.0);
@@ -117,16 +147,39 @@ cubic_loss (tcp_connection_t * tc)
   tc->cwnd = tcp_loss_wnd (tc);
   cd->t_start = cubic_time (tc->c_thread_index);
   cd->K = 0;
-  cd->w_max = tc->cwnd / tc->snd_mss;
+  /* Use the once-per-event slow-start threshold as the post-timeout w_max so
+   * consecutive RTOs do not collapse it further with the loss window. */
+  cd->w_max = tc->ssthresh / tc->snd_mss;
 }
 
 static void
 cubic_recovered (tcp_connection_t * tc)
 {
   cubic_data_t *cd = (cubic_data_t *) tcp_cc_data (tc);
+
+  if (tcp_in_recovery (tc))
+    return;
+
   cd->t_start = cubic_time (tc->c_thread_index);
   tc->cwnd = tc->ssthresh;
   cd->K = K_cubic (cd, tc->cwnd / tc->snd_mss);
+}
+
+/* Spurious retransmit detected: the cc layer has already restored
+ * cwnd/ssthresh to their pre-congestion values, so also undo the cubic
+ * state changed on congestion entry (RFC 9438 Sec. 4.9.2). */
+static void
+cubic_undo_recovery (tcp_connection_t *tc)
+{
+  cubic_data_t *cd = (cubic_data_t *) tcp_cc_data (tc);
+  u32 wnd = tc->cwnd / tc->snd_mss;
+
+  cd->w_max = cd->prev_w_max;
+  cd->t_start = cubic_time (tc->c_thread_index);
+  /* K_cubic assumes w_max >= wnd; if the restored window is already at/above
+   * the old inflection point there is nothing to ramp back up to, so start a
+   * fresh convex epoch from now (K = 0). */
+  cd->K = (wnd < cd->w_max) ? K_cubic (cd, wnd) : 0;
 }
 
 static void
@@ -145,31 +198,41 @@ cubic_cwnd_accumulate (tcp_connection_t * tc, u32 thresh, u32 bytes_acked)
 }
 
 static void
-cubic_rcv_ack (tcp_connection_t * tc, tcp_rate_sample_t * rs)
+cubic_rcv_ack (tcp_connection_t *tc, tcp_ack_ctx_t *ac)
 {
   cubic_data_t *cd = (cubic_data_t *) tcp_cc_data (tc);
   u64 w_cubic, w_aimd;
-  f64 t, rtt_sec;
+  f64 now, t, rtt_sec;
   u32 thresh;
 
-  /* Constrained by tx fifo, can't grow further */
-  if (tc->cwnd >= tc->tx_fifo_size)
-    return;
+  now = cubic_time (tc->c_thread_index);
 
-  if (tcp_in_slowstart (tc))
+  /* RFC 9438 Sec. 4.2 excludes periods in which cwnd is not updated because
+   * the flow is application-limited. A local tx-fifo ceiling has the same
+   * effect and must not allow the cubic clock to run ahead either. */
+  if (!tcp_cc_is_cwnd_limited (tc, ac) || tc->cwnd >= tc->tx_fifo_size)
     {
-      tc->cwnd += rs->delivered;
+      cubic_pause_epoch (cd, now);
       return;
     }
 
-  t = cubic_time (tc->c_thread_index) - cd->t_start;
+  if (cubic_epoch_is_paused (cd))
+    cubic_resume_epoch (cd, now);
+
+  if (tcp_in_slowstart (tc))
+    {
+      tc->cwnd += ac->acked_and_sacked;
+      return;
+    }
+
+  t = now - cd->t_start;
   rtt_sec = clib_min (tc->mrtt_us, (f64) tc->srtt * TCP_TICK);
 
   w_cubic = W_cubic (cd, t + rtt_sec) * tc->snd_mss;
   w_aimd = (u64) W_est (cd, t, rtt_sec) * tc->snd_mss;
   if (w_cubic < w_aimd)
     {
-      cubic_cwnd_accumulate (tc, tc->cwnd, rs->delivered);
+      cubic_cwnd_accumulate (tc, tc->cwnd, ac->acked_and_sacked);
     }
   else
     {
@@ -195,19 +258,21 @@ cubic_rcv_ack (tcp_connection_t * tc, tcp_rate_sample_t * rs)
 	  /* Practically we can't increment so just inflate threshold */
 	  thresh = 50 * tc->cwnd;
 	}
-      cubic_cwnd_accumulate (tc, thresh, rs->delivered);
+      cubic_cwnd_accumulate (tc, thresh, ac->acked_and_sacked);
     }
 }
 
-static void
-cubic_conn_init (tcp_connection_t * tc)
+static int
+cubic_conn_init (tcp_connection_t *tc)
 {
   cubic_data_t *cd = (cubic_data_t *) tcp_cc_data (tc);
   tc->ssthresh = cubic_cfg.ssthresh;
   tc->cwnd = tcp_initial_cwnd (tc);
   cd->w_max = 0;
+  cd->prev_w_max = 0;
   cd->K = 0;
   cd->t_start = cubic_time (tc->c_thread_index);
+  return 0;
 }
 
 static uword
@@ -236,17 +301,34 @@ void
 cubic_event (tcp_connection_t *tc, tcp_cc_event_t evt)
 {
   cubic_data_t *cd;
-  f64 now;
+  f64 idle, now;
 
   if (evt != TCP_CC_EVT_START_TX)
     return;
 
-  /* App was idle so update t_start to avoid artificially
-   * inflating cwnd if nothing recently sent and acked */
+  /* App was idle so update t_start to avoid artificially inflating cwnd. Shift
+   * the cubic epoch forward by that idle time (RFC 9438 Sec. 4.2: t MUST NOT
+   * include application-limited periods). delivered_time is recorded when the
+   * local flight drains and is not affected by reverse traffic. A zero value
+   * means no delivery baseline is available, so start a fresh epoch. */
   cd = (cubic_data_t *) tcp_cc_data (tc);
   now = cubic_time (tc->c_thread_index);
-  if (now > tc->mrtt_us + 1)
-    cd->t_start = now;
+
+  /* Keep a paused epoch frozen until an ACK proves that the new flight was
+   * cwnd-limited. Resuming here would charge one RTT for every restarted
+   * flight that remains application-limited. */
+  if (cubic_epoch_is_paused (cd))
+    return;
+
+  if (tc->delivered_time == 0)
+    {
+      cd->t_start = now;
+      return;
+    }
+
+  idle = now - tc->delivered_time;
+  if (idle > 0)
+    cd->t_start = clib_min (cd->t_start + idle, now);
 }
 
 const static tcp_cc_algorithm_t tcp_cubic = {
@@ -255,6 +337,7 @@ const static tcp_cc_algorithm_t tcp_cubic = {
   .congestion = cubic_congestion,
   .loss = cubic_loss,
   .recovered = cubic_recovered,
+  .undo_recovery = cubic_undo_recovery,
   .rcv_ack = cubic_rcv_ack,
   .rcv_cong_ack = newreno_rcv_cong_ack,
   .event = cubic_event,
@@ -272,11 +355,3 @@ cubic_init (vlib_main_t * vm)
 }
 
 VLIB_INIT_FUNCTION (cubic_init);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

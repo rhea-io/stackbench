@@ -1,22 +1,10 @@
-/* Modified for StackBench; see upstream.json.
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <vcl/vppcom.h>
-#include <vcl/vcl_debug.h>
 #include <vcl/vcl_private.h>
 #include <svm/fifo_segment.h>
 
@@ -70,6 +58,7 @@ vcl_send_session_listen (vcl_worker_t *wrk, vcl_session_t *s)
   mp->port = s->transport.lcl_port;
   mp->proto = s->session_type;
   mp->vrf = s->vrf;
+  mp->dscp = s->dscp;
   if (s->flags & VCL_SESSION_F_CONNECTED)
     mp->flags = TRANSPORT_CFG_F_CONNECTED;
   if (s->ext_config)
@@ -108,6 +97,37 @@ vcl_send_session_connect (vcl_worker_t * wrk, vcl_session_t * s)
   mp->vrf = s->vrf;
   if (s->flags & VCL_SESSION_F_CONNECTED)
     mp->flags |= TRANSPORT_CFG_F_CONNECTED;
+  if (s->ext_config)
+    vcl_msg_add_ext_config (s, &mp->ext_config);
+  app_send_ctrl_evt_to_vpp (mq, app_evt);
+
+  if (s->ext_config)
+    {
+      clib_mem_free (s->ext_config);
+      s->ext_config = 0;
+    }
+}
+
+static void
+vcl_send_session_connect_stream (vcl_worker_t *wrk, vcl_session_t *s)
+{
+  app_session_evt_t _app_evt, *app_evt = &_app_evt;
+  session_connect_msg_t *mp;
+  svm_msg_q_t *mq;
+
+  /* streams are connected on parent's vpp worker */
+  mq = s->vpp_evt_q;
+
+  app_alloc_ctrl_evt_to_vpp (mq, app_evt, SESSION_CTRL_EVT_CONNECT_STREAM);
+  mp = (session_connect_msg_t *) app_evt->evt->data;
+  memset (mp, 0, sizeof (*mp));
+  mp->client_index = wrk->api_client_handle;
+  mp->context = s->session_index;
+  mp->wrk_index = wrk->vpp_wrk_index;
+  mp->parent_handle = s->parent_handle;
+  mp->proto = s->session_type;
+  if (vcl_session_has_vpp_flag (s, VCL_SESSION_VPP_F_UNIDIRECTIONAL))
+    mp->flags = TRANSPORT_CFG_F_UNIDIRECTIONAL;
   if (s->ext_config)
     vcl_msg_add_ext_config (s, &mp->ext_config);
   app_send_ctrl_evt_to_vpp (mq, app_evt);
@@ -172,6 +192,23 @@ vcl_send_session_disconnect (vcl_worker_t * wrk, vcl_session_t * s)
 }
 
 static void
+vcl_send_session_terminate (vcl_worker_t *wrk, vcl_session_t *s)
+{
+  app_session_evt_t _app_evt, *app_evt = &_app_evt;
+  session_terminate_msg_t *mp;
+  svm_msg_q_t *mq;
+
+  /* Send to thread that owns the session */
+  mq = s->vpp_evt_q;
+  app_alloc_ctrl_evt_to_vpp (mq, app_evt, SESSION_CTRL_EVT_TERMINATE);
+  mp = (session_terminate_msg_t *) app_evt->evt->data;
+  memset (mp, 0, sizeof (*mp));
+  mp->client_index = wrk->api_client_handle;
+  mp->handle = s->vpp_handle;
+  app_send_ctrl_evt_to_vpp (mq, app_evt);
+}
+
+static void
 vcl_send_app_detach (vcl_worker_t * wrk)
 {
   app_session_evt_t _app_evt, *app_evt = &_app_evt;
@@ -187,15 +224,16 @@ vcl_send_app_detach (vcl_worker_t * wrk)
 }
 
 static void
-vcl_send_session_accepted_reply (svm_msg_q_t * mq, u32 context,
-				 session_handle_t handle, int retval)
+vcl_send_session_accepted_reply (svm_msg_q_t *mq, session_accepted_msg_t *mp,
+				 vcl_session_t *s, int retval)
 {
   app_session_evt_t _app_evt, *app_evt = &_app_evt;
   session_accepted_reply_msg_t *rmp;
   app_alloc_ctrl_evt_to_vpp (mq, app_evt, SESSION_CTRL_EVT_ACCEPTED_REPLY);
   rmp = (session_accepted_reply_msg_t *) app_evt->evt->data;
-  rmp->handle = handle;
-  rmp->context = context;
+  rmp->handle = mp->handle;
+  rmp->context = mp->context;
+  rmp->app_session_index = retval ? SESSION_INVALID_INDEX : s->session_index;
   rmp->retval = retval;
   app_send_ctrl_evt_to_vpp (mq, app_evt);
 }
@@ -323,6 +361,25 @@ vcl_session_transport_attr (vcl_worker_t *wrk, vcl_session_t *s, u8 is_get,
   return wrk->session_attr_op_rv;
 }
 
+static vcl_session_t *
+vcl_session_accepted_get_stream_listener (vcl_worker_t *wrk, session_accepted_msg_t *mp,
+					  session_handle_t parent_handle)
+{
+  vcl_session_t *accept_ls;
+
+  accept_ls = vcl_session_table_lookup_listener (wrk, mp->listener_handle);
+
+  if (!accept_ls || accept_ls->parent_handle != parent_handle)
+    {
+      VDBG (
+	0,
+	"ERROR: stream [0x%llx] listener session invalid or does not match parent handle [0x%llx]",
+	mp->handle, mp->listener_handle);
+    }
+
+  return accept_ls;
+}
+
 static u32
 vcl_session_accepted_handler (vcl_worker_t * wrk, session_accepted_msg_t * mp,
 			      u32 ls_index)
@@ -335,11 +392,19 @@ vcl_session_accepted_handler (vcl_worker_t * wrk, session_accepted_msg_t * mp,
   listen_session = vcl_session_get (wrk, ls_index);
   if (listen_session->vpp_handle != mp->listener_handle)
     {
-      VDBG (0, "ERROR: listener handle %lu does not match session %u",
-	    mp->listener_handle, ls_index);
-      goto error;
+      listen_session =
+	mp->flags & SESSION_F_STREAM ?
+	  vcl_session_accepted_get_stream_listener (wrk, mp, listen_session->vpp_handle) :
+	  0;
+      if (!listen_session)
+	{
+	  VDBG (0, "ERROR: listener handle %lu does not match session %u", mp->listener_handle,
+		ls_index);
+	  goto error;
+	}
     }
 
+  session->vpp_handle = mp->handle;
   if (vcl_segment_attach_session (
 	mp->segment_handle, mp->server_rx_fifo, mp->server_tx_fifo,
 	mp->vpp_event_queue_address, mp->mq_index, 0, session))
@@ -349,7 +414,6 @@ vcl_session_accepted_handler (vcl_worker_t * wrk, session_accepted_msg_t * mp,
       goto error;
     }
 
-  session->vpp_handle = mp->handle;
   session->session_state = VCL_STATE_READY;
   if (mp->rmt.is_ip4 && mp->original_dst_port)
     {
@@ -375,20 +439,25 @@ vcl_session_accepted_handler (vcl_worker_t * wrk, session_accepted_msg_t * mp,
   if (session->is_dgram)
     session->flags |= (listen_session->flags & VCL_SESSION_F_CONNECTED);
   session->listener_index = listen_session->session_index;
+
+  session->vpp_flags |=
+    mp->flags & SESSION_F_STREAM ? VCL_SESSION_VPP_F_STREAM : 0;
+  session->vpp_flags |= mp->flags & SESSION_F_UNIDIRECTIONAL ?
+			  VCL_SESSION_VPP_F_UNIDIRECTIONAL :
+			  0;
+
   listen_session->n_accepted_sessions++;
 
   vcl_evt (VCL_EVT_ACCEPT, session, listen_session, session_index);
 
-  vcl_send_session_accepted_reply (session->vpp_evt_q, mp->context,
-				   session->vpp_handle, 0);
+  vcl_send_session_accepted_reply (session->vpp_evt_q, mp, session, 0);
 
   return session->session_index;
 
 error:
   vcl_segment_attach_mq (vcl_vpp_worker_segment_handle (0),
 			 mp->vpp_event_queue_address, mp->mq_index, &evt_q);
-  vcl_send_session_accepted_reply (evt_q, mp->context, mp->handle,
-				   VNET_API_ERROR_INVALID_ARGUMENT);
+  vcl_send_session_accepted_reply (evt_q, mp, 0, SESSION_E_INVALID);
   vcl_session_free (wrk, session);
   return VCL_INVALID_SESSION_INDEX;
 }
@@ -465,22 +534,13 @@ vcl_session_connected_handler (vcl_worker_t * wrk,
   clib_memcpy_fast (&session->transport.lcl_ip, &mp->lcl.ip,
 		    sizeof (session->transport.lcl_ip));
   session->transport.lcl_port = mp->lcl.port;
-
+  VDBG (0, "%U connected", vcl_format_connected_session, session);
   /* Application closed session before connect reply */
   if (vcl_session_has_attr (session, VCL_SESS_ATTR_NONBLOCK)
       && session->session_state == VCL_STATE_CLOSED)
     vcl_send_session_disconnect (wrk, session);
   else
     session->session_state = VCL_STATE_READY;
-
-  VDBG (0, "session %u [0x%llx] connected local: %U:%u remote %U:%u",
-	session->session_index, session->vpp_handle, vcl_format_ip46_address,
-	&session->transport.lcl_ip,
-	session->transport.is_ip4 ? IP46_TYPE_IP4 : IP46_TYPE_IP6,
-	clib_net_to_host_u16 (session->transport.lcl_port),
-	vcl_format_ip46_address, &session->transport.rmt_ip,
-	session->transport.is_ip4 ? IP46_TYPE_IP4 : IP46_TYPE_IP6,
-	clib_net_to_host_u16 (session->transport.rmt_port));
 
   return session_index;
 }
@@ -581,6 +641,9 @@ vcl_session_bound_handler (vcl_worker_t * wrk, session_bound_msg_t * mp)
 	  session->session_state = VCL_STATE_DETACHED;
 	  return VCL_INVALID_SESSION_INDEX;
 	}
+      /* Fix vpp sh to point to the cl sh as opposed to the app listener */
+      session->rx_fifo->vpp_sh = mp->cl_sh_handle;
+      session->tx_fifo->vpp_sh = mp->cl_sh_handle;
     }
 
   VDBG (0, "session %u [0x%llx]: listen succeeded!", sid, mp->handle);
@@ -617,6 +680,7 @@ vcl_session_unlisten_reply_handler (vcl_worker_t * wrk, void *data)
   if (mp->context != wrk->wrk_index)
     VDBG (0, "wrong context");
 
+  VDBG (0, "unlisten reply freeing %d[0x%llx]", s->session_index, mp->handle);
   vcl_session_table_del_vpp_handle (wrk, mp->handle);
   vcl_session_free (wrk, s);
 }
@@ -649,6 +713,8 @@ vcl_session_migrated_handler (vcl_worker_t * wrk, void *data)
     }
 
   s->vpp_handle = mp->new_handle;
+  s->rx_fifo->vpp_sh = mp->new_handle;
+  s->tx_fifo->vpp_sh = mp->new_handle;
 
   vcl_segment_attach_mq (vcl_vpp_worker_segment_handle (0), mp->vpp_evt_q,
 			 mp->vpp_thread_index, &s->vpp_evt_q);
@@ -821,6 +887,53 @@ vppcom_session_disconnect (u32 session_handle)
   return VPPCOM_OK;
 }
 
+int
+vppcom_session_terminate (u32 session_handle)
+{
+  vcl_worker_t *wrk = vcl_worker_get_current ();
+  vcl_session_t *session;
+  vcl_session_state_t state;
+  u64 vpp_handle;
+
+  session = vcl_session_get_w_handle (wrk, session_handle);
+  if (!session)
+    return VPPCOM_EBADFD;
+
+  vpp_handle = session->vpp_handle;
+  state = session->session_state;
+
+  VDBG (1, "session %u [0x%llx]: terminate state (%s)", session->session_index,
+	vpp_handle, vcl_session_state_str (state));
+
+  if (PREDICT_FALSE (state == VCL_STATE_LISTEN))
+    {
+      VDBG (0, "ERROR: Cannot terminate a listen socket!");
+      return VPPCOM_EBADFD;
+    }
+
+  if (state == VCL_STATE_DISCONNECT)
+    {
+      vcl_send_session_reset_reply (wrk, session, 0);
+      VDBG (1, "session %u [0x%llx]: sending reset REPLY...",
+	    session->session_index, vpp_handle);
+    }
+  else
+    {
+      /* Session doesn't have an event queue yet. Probably a non-blocking
+       * connect. Wait for the reply */
+      if (PREDICT_FALSE (!session->vpp_evt_q))
+	return VPPCOM_OK;
+
+      VDBG (1, "session %u [0x%llx]: sending terminate...",
+	    session->session_index, vpp_handle);
+      vcl_send_session_terminate (wrk, session);
+    }
+
+  session->session_state = VCL_STATE_CLOSED;
+
+  return VPPCOM_OK;
+}
+
 static void
 vcl_session_cleanup_handler (vcl_worker_t * wrk, void *data)
 {
@@ -928,16 +1041,6 @@ vcl_session_worker_update_reply_handler (vcl_worker_t * wrk, void *data)
 
   VDBG (0, "session %u[0x%llx] moved to worker %u", s->session_index,
 	s->vpp_handle, wrk->wrk_index);
-}
-
-static int
-vcl_api_recv_fd (vcl_worker_t * wrk, int *fds, int n_fds)
-{
-
-  if (vcm->cfg.vpp_app_socket_api)
-    return vcl_sapi_recv_fds (wrk, fds, n_fds);
-
-  return vcl_bapi_recv_fds (wrk, fds, n_fds);
 }
 
 static void
@@ -1258,7 +1361,7 @@ vcl_flush_mq_events (void)
   vcl_worker_flush_mq_events (vcl_worker_get_current ());
 }
 
-static inline void
+static inline vcl_session_t *
 vcl_worker_wait_mq (vcl_worker_t *wrk, u32 session_handle,
 		    vcl_worker_wait_type_t wait)
 {
@@ -1274,7 +1377,7 @@ vcl_worker_wait_mq (vcl_worker_t *wrk, u32 session_handle,
       /* Session might've been closed by another thread if multi-threaded
        * as opposed to multi-worker app */
       if (s->flags & VCL_SESSION_F_APP_CLOSING)
-	return;
+	goto done;
     }
 
   /* Short sleeps waiting on mq notifications. Note that we drop mq lock for
@@ -1301,6 +1404,11 @@ vcl_worker_wait_mq (vcl_worker_t *wrk, u32 session_handle,
 
   if (wrk->post_wait_fn)
     wrk->post_wait_fn (session_handle);
+
+done:
+  return session_handle != VCL_INVALID_SESSION_INDEX ?
+	   vcl_session_get_w_handle (wrk, session_handle) :
+	   0;
 }
 
 static int
@@ -1321,9 +1429,8 @@ vppcom_session_unbind (u32 session_handle)
       clib_fifo_sub2 (session->accept_evts_fifo, evt);
       accepted_msg = &evt->accepted_msg;
       vcl_session_table_del_vpp_handle (wrk, accepted_msg->handle);
-      vcl_send_session_accepted_reply (session->vpp_evt_q,
-				       accepted_msg->context,
-				       accepted_msg->handle, -1);
+      vcl_send_session_accepted_reply (session->vpp_evt_q, accepted_msg, 0,
+				       SESSION_E_REFUSED);
     }
   clib_fifo_free (session->accept_evts_fifo);
 
@@ -1362,15 +1469,6 @@ vppcom_app_exit (void)
   vcl_elog_stop (vcm);
 }
 
-static int
-vcl_api_attach (void)
-{
-  if (vcm->cfg.vpp_app_socket_api)
-    return vcl_sapi_attach ();
-
-  return vcl_bapi_attach ();
-}
-
 int
 vcl_is_first_reattach_to_execute ()
 {
@@ -1406,23 +1504,23 @@ vcl_api_retry_attach (vcl_worker_t *wrk)
 
   vcl_worker_detached_signal_mq (wrk);
 
-  clib_spinlock_lock (&vcm->workers_lock);
+  clib_spinlock_lock (&vcm->reattach_lock);
   if (vcl_is_first_reattach_to_execute ())
     {
       if (vcl_api_attach ())
 	{
-	  clib_spinlock_unlock (&vcm->workers_lock);
+	  clib_spinlock_unlock (&vcm->reattach_lock);
 	  return;
 	}
       vcl_worker_detached_stop_signal_mq (wrk);
       vcl_set_reattach_counter ();
-      clib_spinlock_unlock (&vcm->workers_lock);
+      clib_spinlock_unlock (&vcm->reattach_lock);
     }
   else
     {
       vcl_set_reattach_counter ();
       vcl_worker_detached_stop_signal_mq (wrk);
-      clib_spinlock_unlock (&vcm->workers_lock);
+      clib_spinlock_unlock (&vcm->reattach_lock);
       vcl_worker_register_with_vpp ();
     }
 
@@ -1446,27 +1544,11 @@ vcl_api_handle_disconnect (vcl_worker_t *wrk)
   vcl_worker_detach_sessions (wrk);
 }
 
-static void
-vcl_api_detach (vcl_worker_t * wrk)
+/* Internal helper function for common VCL app initialization */
+static int
+vppcom_app_init_common (const char *app_name)
 {
-  if (wrk->api_client_handle == ~0)
-    return;
-
-  vcl_send_app_detach (wrk);
-
-  if (vcm->cfg.vpp_app_socket_api)
-    return vcl_sapi_detach (wrk);
-
-  return vcl_bapi_disconnect_from_vpp ();
-}
-
-/*
- * VPPCOM Public API functions
- */
-int
-vppcom_app_create (const char *app_name)
-{
-  vppcom_cfg_t *vcl_cfg = &vcm->cfg;
+  vcl_cfg_t *vcl_cfg = &vcm->cfg;
   int rv;
 
   if (vcm->is_init)
@@ -1476,19 +1558,28 @@ vppcom_app_create (const char *app_name)
     }
 
   vcm->is_init = 1;
-  vppcom_cfg (&vcm->cfg);
   vcl_cfg = &vcm->cfg;
 
   vcm->main_cpu = pthread_self ();
   vcm->main_pid = getpid ();
-  vcm->app_name = format (0, "%s", app_name);
+
+  /* Set app name: use provided name if available, otherwise use PID-based name
+   */
+  if (app_name)
+    vcm->app_name = format (0, "%s", app_name);
+  else
+    vcm->app_name = format (0, "vcl_app_%d", vcm->main_pid);
+
+  vcl_init_epoll_fns ();
   fifo_segment_main_init (&vcm->segment_main, (uword) ~0,
 			  20 /* timeout in secs */);
   pool_alloc (vcm->workers, vcl_cfg->max_workers);
   clib_spinlock_init (&vcm->workers_lock);
+  clib_spinlock_init (&vcm->reattach_lock);
   clib_rwlock_init (&vcm->segment_table_lock);
   atexit (vppcom_app_exit);
   vcl_elog_init (vcm);
+  vcl_evt (VCL_EVT_INIT, vcm);
 
   /* Allocate default worker */
   vcl_worker_alloc_and_init ();
@@ -1499,10 +1590,96 @@ vppcom_app_create (const char *app_name)
       return rv;
     }
 
-  VDBG (0, "app_name '%s', my_client_index %d (0x%x)", app_name,
+  /* Debug message shows the actual app name that was set */
+  VDBG (0, "app_name '%v', my_client_index %d (0x%x)", vcm->app_name,
 	vcm->workers[0].api_client_handle, vcm->workers[0].api_client_handle);
 
   return VPPCOM_OK;
+}
+
+/*
+ * VPPCOM Public API functions
+ */
+int
+vppcom_app_create (const char *app_name)
+{
+  /* Initialize VCL config with defaults from environment/config files */
+  vppcom_cfg (&vcm->cfg);
+
+  /* Use common initialization logic */
+  return vppcom_app_init_common (app_name);
+}
+
+/* Helper function to copy user configuration to VCL configuration */
+static void
+vppcom_cfg_apply_user_config (vcl_cfg_t *vcl_cfg, const vppcom_cfg_t *user_cfg)
+{
+  /* Copy basic configuration fields individually to avoid vector corruption */
+  vcl_cfg->heapsize = user_cfg->heapsize;
+  vcl_cfg->max_workers = user_cfg->max_workers;
+  vcl_cfg->segment_baseva = user_cfg->segment_baseva;
+  vcl_cfg->segment_size = user_cfg->segment_size;
+  vcl_cfg->add_segment_size = user_cfg->add_segment_size;
+  vcl_cfg->preallocated_fifo_pairs = user_cfg->preallocated_fifo_pairs;
+  vcl_cfg->rx_fifo_size = user_cfg->rx_fifo_size;
+  vcl_cfg->tx_fifo_size = user_cfg->tx_fifo_size;
+  vcl_cfg->event_queue_size = user_cfg->event_queue_size;
+  vcl_cfg->app_proxy_transport_tcp = user_cfg->app_proxy_transport_tcp;
+  vcl_cfg->app_proxy_transport_udp = user_cfg->app_proxy_transport_udp;
+  vcl_cfg->app_scope_local = user_cfg->app_scope_local;
+  vcl_cfg->app_scope_global = user_cfg->app_scope_global;
+  vcl_cfg->namespace_secret = user_cfg->namespace_secret;
+  vcl_cfg->use_mq_eventfd = user_cfg->use_mq_eventfd;
+  vcl_cfg->app_timeout = user_cfg->app_timeout;
+  vcl_cfg->session_timeout = user_cfg->session_timeout;
+  vcl_cfg->tls_engine = user_cfg->tls_engine;
+  vcl_cfg->mt_wrk_supported = user_cfg->mt_wrk_supported;
+  vcl_cfg->huge_page = user_cfg->huge_page;
+  vcl_cfg->app_original_dst = user_cfg->app_original_dst;
+
+  /* Handle event_log_path */
+  if (user_cfg->event_log_path)
+    vcl_cfg->event_log_path = user_cfg->event_log_path;
+
+  if (user_cfg->namespace_id)
+    vcl_cfg->namespace_id = format (0, "%s%c", user_cfg->namespace_id, 0);
+
+  if (user_cfg->vpp_bapi_socket_name)
+    vcl_cfg->vpp_bapi_socket_name = format (0, "%s%c", user_cfg->vpp_bapi_socket_name, 0);
+
+  if (user_cfg->vpp_app_socket_api)
+    vcl_cfg->vpp_app_socket_api = format (0, "%s%c", user_cfg->vpp_app_socket_api, 0);
+
+  vcm->debug = user_cfg->debug_level;
+}
+
+int
+vppcom_app_create_with_config (vppcom_cfg_t *user_cfg)
+{
+  /* Initialize VCL config with defaults first */
+  vppcom_cfg_init (&vcm->cfg);
+
+  /* Set heapsize from user config before heap initialization */
+  if (user_cfg && user_cfg->heapsize > 0)
+    vcm->cfg.heapsize = user_cfg->heapsize;
+
+  /* Initialize heap before any memory allocation operations */
+  vcl_heap_alloc ();
+
+  /* Apply remaining user-provided configuration */
+  if (user_cfg)
+    {
+      VCFG_DBG (0, "VCL config was provided. Applying user config");
+      vppcom_cfg_apply_user_config (&vcm->cfg, user_cfg);
+    }
+  else
+    VCFG_DBG (0, "VCL config was not provided, using default config");
+
+  /* Determine app name: use provided name if available, otherwise NULL for
+   * PID-based name */
+  const char *app_name =
+    (user_cfg && user_cfg->app_name) ? user_cfg->app_name : NULL;
+  return vppcom_app_init_common (app_name);
 }
 
 void
@@ -1523,7 +1700,12 @@ vppcom_app_destroy (void)
       vcl_worker_cleanup (wrk, 0 /* notify vpp */ );
   }
 
-  vcl_api_detach (current_wrk);
+  if (current_wrk->api_client_handle != ~0)
+  {
+    vcl_send_app_detach (current_wrk);
+    vcl_api_detach (current_wrk);
+  }
+
   vcl_worker_cleanup (current_wrk, 0 /* notify vpp */ );
   vcl_set_worker_index (~0);
 
@@ -1556,7 +1738,7 @@ vppcom_session_create (u8 proto, u8 is_nonblocking)
   if (is_nonblocking)
     vcl_session_set_attr (session, VCL_SESS_ATTR_NONBLOCK);
 
-  vcl_evt (VCL_EVT_CREATE, session, session_type, session->session_state,
+  vcl_evt (VCL_EVT_CREATE, session, session_type, session_state,
 	   is_nonblocking, session_index);
 
   VDBG (0, "created session %u", session->session_index);
@@ -1926,18 +2108,8 @@ handle:
 			  sizeof (ip6_address_t));
     }
 
-  VDBG (0,
-	"listener %u [0x%llx] accepted %u [0x%llx] peer: %U:%u "
-	"local: %U:%u",
-	ls_handle, ls->vpp_handle, client_session_index,
-	client_session->vpp_handle, vcl_format_ip46_address,
-	&client_session->transport.rmt_ip,
-	client_session->transport.is_ip4 ? IP46_TYPE_IP4 : IP46_TYPE_IP6,
-	clib_net_to_host_u16 (client_session->transport.rmt_port),
-	vcl_format_ip46_address, &client_session->transport.lcl_ip,
-	client_session->transport.is_ip4 ? IP46_TYPE_IP4 : IP46_TYPE_IP6,
-	clib_net_to_host_u16 (client_session->transport.lcl_port));
-  vcl_evt (VCL_EVT_ACCEPT, client_session, ls, client_session_index);
+  VDBG (0, "accepted %U", vcl_format_accepted_session, client_session, ls);
+  vcl_evt (VCL_EVT_ACCEPT, client_session, ls, session_index);
 
   /*
    * Session might have been closed already
@@ -1970,6 +2142,12 @@ vppcom_session_connect (uint32_t session_handle, vppcom_endpt_t * server_ep)
       VWRN ("cannot connect epoll session %u!", session->session_index);
       return VPPCOM_EBADFD;
     }
+
+  /* If NONBLOCK connect already in flight report EALREADY instead.
+   * posix alllows polling connect() to fetch the socket status
+   * would otherwise spawn a fresh VPP session_connect per poll. */
+  if (PREDICT_FALSE (session->session_state == VCL_STATE_UPDATED))
+    return VPPCOM_EALREADY;
 
   if (PREDICT_FALSE (vcl_session_is_ready (session)))
     {
@@ -2047,6 +2225,8 @@ vppcom_session_stream_connect (uint32_t session_handle,
   if (!parent_session)
     return VPPCOM_EBADFD;
 
+  vcl_session_set_vpp_flag (session, VCL_SESSION_VPP_F_STREAM);
+
   session_index = session->session_index;
   parent_session_index = parent_session->session_index;
   if (PREDICT_FALSE (session->flags & VCL_SESSION_F_IS_VEP))
@@ -2068,44 +2248,50 @@ vppcom_session_stream_connect (uint32_t session_handle,
       return VPPCOM_OK;
     }
 
-  /* Connect to quic session specifics */
-  session->transport.is_ip4 = parent_session->transport.is_ip4;
-  session->transport.rmt_ip.ip4.as_u32 = (uint32_t) 1;
-  session->transport.rmt_port = 0;
   session->parent_handle = parent_session->vpp_handle;
+  session->vpp_evt_q = parent_session->vpp_evt_q;
+  session->listener_index = parent_session_index;
 
   VDBG (0, "session handle %u: connecting to session %u [0x%llx]",
 	session_handle, parent_session_handle, parent_session->vpp_handle);
 
   /*
-   * Send connect request and wait for reply from vpp
+   * Send connect stream request and wait for reply from vpp
    */
-  vcl_send_session_connect (wrk, session);
+  vcl_send_session_connect_stream (wrk, session);
+
+  if (vcl_session_has_attr (session, VCL_SESS_ATTR_NONBLOCK))
+    {
+      /* State set to STATE_UPDATED to ensure the session is not assumed
+       * to be ready and to also allow the app to close it prior to vpp's
+       * connected reply. */
+      session->session_state = VCL_STATE_UPDATED;
+      return VPPCOM_EINPROGRESS;
+    }
+
   rv = vppcom_wait_for_session_state_change (session_index, VCL_STATE_READY,
 					     vcm->cfg.session_timeout);
+  VDBG (0, "session %u [0x%llx]: connect %s!", session_index, session_handle,
+	rv ? "failed" : "succeeded");
+  if (rv != VPPCOM_OK)
+    return rv;
 
-  session->listener_index = parent_session_index;
   parent_session = vcl_session_get_w_handle (wrk, parent_session_handle);
   if (parent_session)
     parent_session->n_accepted_sessions++;
-
-  session = vcl_session_get (wrk, session_index);
-  VDBG (0, "session %u [0x%llx]: connect %s!", session->session_index,
-	session->vpp_handle, rv ? "failed" : "succeeded");
 
   return rv;
 }
 
 static inline int
 vppcom_session_read_internal (uint32_t session_handle, void *buf, int n,
-			      u8 peek, u8 nonblocking)
+			      u8 peek)
 {
   vcl_worker_t *wrk = vcl_worker_get_current ();
   int rv, n_read = 0, is_nonblocking;
   vcl_session_t *s = 0;
   svm_fifo_t *rx_fifo;
   session_event_t *e;
-  u8 is_ct;
 
   if (PREDICT_FALSE (!buf))
     return VPPCOM_EFAULT;
@@ -2119,6 +2305,8 @@ vppcom_session_read_internal (uint32_t session_handle, void *buf, int n,
       VDBG (0, "session %u[0x%llx] is not open! state 0x%x (%s)",
 	    s->session_index, s->vpp_handle, s->session_state,
 	    vcl_session_state_str (s->session_state));
+      /* We can't be sure vpp did not unmap the segment, so if the
+       * session is detached just return an error */
       return vcl_session_closed_error (s);
     }
 
@@ -2134,16 +2322,12 @@ vppcom_session_read_internal (uint32_t session_handle, void *buf, int n,
 	}
     }
 
-  is_nonblocking = nonblocking ||
-    vcl_session_has_attr (s, VCL_SESS_ATTR_NONBLOCK);
-  is_ct = vcl_session_is_ct (s);
-  rx_fifo = is_ct ? s->ct_rx_fifo : s->rx_fifo;
+  is_nonblocking = vcl_session_has_attr (s, VCL_SESS_ATTR_NONBLOCK);
+  rx_fifo = s->rx_fifo;
   s->flags &= ~VCL_SESSION_F_HAS_RX_EVT;
 
   if (svm_fifo_is_empty_cons (rx_fifo))
     {
-      if (is_ct)
-	svm_fifo_unset_event (s->rx_fifo);
       svm_fifo_unset_event (rx_fifo);
       if (is_nonblocking)
 	{
@@ -2158,11 +2342,9 @@ vppcom_session_read_internal (uint32_t session_handle, void *buf, int n,
 	  if (s->flags & VCL_SESSION_F_APP_CLOSING)
 	    return vcl_session_closed_error (s);
 
-	  if (is_ct)
-	    svm_fifo_unset_event (s->rx_fifo);
 	  svm_fifo_unset_event (rx_fifo);
 
-	  vcl_worker_wait_mq (wrk, session_handle, VCL_WRK_WAIT_IO_RX);
+	  s = vcl_worker_wait_mq (wrk, session_handle, VCL_WRK_WAIT_IO_RX);
 	  vcl_worker_flush_mq_events (wrk);
 	}
     }
@@ -2170,7 +2352,16 @@ vppcom_session_read_internal (uint32_t session_handle, void *buf, int n,
 read_again:
 
   if (s->is_dgram)
-    rv = app_recv_dgram_raw (rx_fifo, buf, n, &s->transport, 0, peek);
+    {
+      rv = app_recv_dgram_raw (rx_fifo, buf, n, &s->transport, 0, peek);
+      /* Incomplete dgram. Probably due to how transport handled the enq */
+      if (PREDICT_FALSE (!rv))
+	{
+	  if (is_nonblocking)
+	    return VPPCOM_EWOULDBLOCK;
+	  goto read_again;
+	}
+    }
   else
     rv = app_recv_stream_raw (rx_fifo, buf, n, 0, peek);
 
@@ -2181,8 +2372,6 @@ read_again:
       /* Request new notifications if more data enqueued */
       if (rv < n || rv == svm_fifo_max_dequeue_cons (rx_fifo))
 	{
-	  if (is_ct)
-	    svm_fifo_unset_event (s->rx_fifo);
 	  svm_fifo_unset_event (rx_fifo);
 	}
       return rv;
@@ -2192,8 +2381,6 @@ read_again:
 
   if (svm_fifo_is_empty_cons (rx_fifo))
     {
-      if (is_ct)
-	svm_fifo_unset_event (s->rx_fifo);
       svm_fifo_unset_event (rx_fifo);
       if (!svm_fifo_is_empty_cons (rx_fifo)
 	  && svm_fifo_set_event (rx_fifo) && is_nonblocking)
@@ -2228,7 +2415,13 @@ read_again:
 int
 vppcom_session_read (uint32_t session_handle, void *buf, size_t n)
 {
-  return (vppcom_session_read_internal (session_handle, buf, n, 0, 0));
+  return (vppcom_session_read_internal (session_handle, buf, n, 0));
+}
+
+static int
+vppcom_session_peek (uint32_t session_handle, void *buf, int n)
+{
+  return (vppcom_session_read_internal (session_handle, buf, n, 1));
 }
 
 int
@@ -2240,7 +2433,6 @@ vppcom_session_read_segments (uint32_t session_handle,
   int n_read = 0, is_nonblocking;
   vcl_session_t *s = 0;
   svm_fifo_t *rx_fifo;
-  u8 is_ct;
 
   s = vcl_session_get_w_handle (wrk, session_handle);
   if (PREDICT_FALSE (!s || (s->flags & VCL_SESSION_F_IS_VEP)))
@@ -2250,14 +2442,11 @@ vppcom_session_read_segments (uint32_t session_handle,
     return vcl_session_closed_error (s);
 
   is_nonblocking = vcl_session_has_attr (s, VCL_SESS_ATTR_NONBLOCK);
-  is_ct = vcl_session_is_ct (s);
-  rx_fifo = is_ct ? s->ct_rx_fifo : s->rx_fifo;
+  rx_fifo = s->rx_fifo;
   s->flags &= ~VCL_SESSION_F_HAS_RX_EVT;
 
   if (svm_fifo_is_empty_cons (rx_fifo))
     {
-      if (is_ct)
-	svm_fifo_unset_event (s->rx_fifo);
       svm_fifo_unset_event (rx_fifo);
       if (is_nonblocking)
 	{
@@ -2272,11 +2461,9 @@ vppcom_session_read_segments (uint32_t session_handle,
 	  if (s->flags & VCL_SESSION_F_APP_CLOSING)
 	    return vcl_session_closed_error (s);
 
-	  if (is_ct)
-	    svm_fifo_unset_event (s->rx_fifo);
 	  svm_fifo_unset_event (rx_fifo);
 
-	  vcl_worker_wait_mq (wrk, session_handle, VCL_WRK_WAIT_IO_RX);
+	  s = vcl_worker_wait_mq (wrk, session_handle, VCL_WRK_WAIT_IO_RX);
 	  vcl_worker_flush_mq_events (wrk);
 	}
     }
@@ -2288,8 +2475,6 @@ vppcom_session_read_segments (uint32_t session_handle,
 
   if (svm_fifo_max_dequeue_cons (rx_fifo) == n_read)
     {
-      if (is_ct)
-	svm_fifo_unset_event (s->rx_fifo);
       svm_fifo_unset_event (rx_fifo);
       if (svm_fifo_max_dequeue_cons (rx_fifo) != n_read
 	  && svm_fifo_set_event (rx_fifo)
@@ -2311,14 +2496,12 @@ vppcom_session_free_segments (uint32_t session_handle, uint32_t n_bytes)
 {
   vcl_worker_t *wrk = vcl_worker_get_current ();
   vcl_session_t *s;
-  u8 is_ct;
 
   s = vcl_session_get_w_handle (wrk, session_handle);
   if (PREDICT_FALSE (!s || (s->flags & VCL_SESSION_F_IS_VEP)))
     return;
 
-  is_ct = vcl_session_is_ct (s);
-  svm_fifo_dequeue_drop (is_ct ? s->ct_rx_fifo : s->rx_fifo, n_bytes);
+  svm_fifo_dequeue_drop (s->rx_fifo, n_bytes);
 
   ASSERT (s->rx_bytes_pending >= n_bytes);
   s->rx_bytes_pending -= n_bytes;
@@ -2341,7 +2524,6 @@ vppcom_session_write_inline (vcl_worker_t *wrk, vcl_session_t *s, void *buf,
   int n_write, is_nonblocking;
   session_evt_type_t et;
   svm_fifo_t *tx_fifo;
-  u8 is_ct;
 
   /* Accept zero length writes but just return */
   if (PREDICT_FALSE (!n))
@@ -2373,8 +2555,7 @@ vppcom_session_write_inline (vcl_worker_t *wrk, vcl_session_t *s, void *buf,
       return VPPCOM_EPIPE;
     }
 
-  is_ct = vcl_session_is_ct (s);
-  tx_fifo = is_ct ? s->ct_tx_fifo : s->tx_fifo;
+  tx_fifo = s->tx_fifo;
   is_nonblocking = vcl_session_has_attr (s, VCL_SESS_ATTR_NONBLOCK);
 
   if (!vcl_fifo_is_writeable (tx_fifo, n, is_dgram))
@@ -2391,13 +2572,14 @@ vppcom_session_write_inline (vcl_worker_t *wrk, vcl_session_t *s, void *buf,
 	  if (s->flags & VCL_SESSION_F_APP_CLOSING)
 	    return vcl_session_closed_error (s);
 
-	  vcl_worker_wait_mq (wrk, vcl_session_handle (s), VCL_WRK_WAIT_IO_TX);
+	  s = vcl_worker_wait_mq (wrk, vcl_session_handle (s),
+				  VCL_WRK_WAIT_IO_TX);
 	  vcl_worker_flush_mq_events (wrk);
 	}
     }
 
   et = SESSION_IO_EVT_TX;
-  if (is_flush && !is_ct)
+  if (is_flush)
     et = SESSION_IO_EVT_TX_FLUSH;
 
   if (is_dgram)
@@ -2435,7 +2617,6 @@ vppcom_session_write_segments (uint32_t session_handle,
   int n_write = 0, n_bytes = 0, is_nonblocking;
   vcl_session_t *s = 0;
   svm_fifo_t *tx_fifo;
-  u8 is_ct;
   u32 i;
 
   if (PREDICT_FALSE (!ds))
@@ -2456,8 +2637,7 @@ vppcom_session_write_segments (uint32_t session_handle,
     return VPPCOM_EPIPE;
 
   is_nonblocking = vcl_session_has_attr (s, VCL_SESS_ATTR_NONBLOCK);
-  is_ct = vcl_session_is_ct (s);
-  tx_fifo = is_ct ? s->ct_tx_fifo : s->tx_fifo;
+  tx_fifo = s->tx_fifo;
 
   for (i = 0; i < n_segments; i++)
     n_bytes += ds[i].len;
@@ -2476,7 +2656,7 @@ vppcom_session_write_segments (uint32_t session_handle,
 	  if (s->flags & VCL_SESSION_F_APP_CLOSING)
 	    return vcl_session_closed_error (s);
 
-	  vcl_worker_wait_mq (wrk, session_handle, VCL_WRK_WAIT_IO_TX);
+	  s = vcl_worker_wait_mq (wrk, session_handle, VCL_WRK_WAIT_IO_TX);
 	  vcl_worker_flush_mq_events (wrk);
 	}
     }
@@ -2489,8 +2669,7 @@ vppcom_session_write_segments (uint32_t session_handle,
     return VPPCOM_EAGAIN;
 
   if (svm_fifo_set_event (s->tx_fifo))
-    app_send_io_evt_to_vpp (s->vpp_evt_q,
-			    s->tx_fifo->shr->master_session_index,
+    app_send_io_evt_to_vpp (s->vpp_evt_q, s->tx_fifo->vpp_session_index,
 			    SESSION_IO_EVT_TX, SVM_Q_WAIT);
 
   return n_write;
@@ -2524,24 +2703,15 @@ vppcom_session_write_msg (uint32_t session_handle, void *buf, size_t n)
 				      s->is_dgram ? 1 : 0);
 }
 
-#define vcl_fifo_rx_evt_valid_or_break(_s)				\
-if (PREDICT_FALSE (!_s->rx_fifo))					\
-  break;								\
-if (PREDICT_FALSE (svm_fifo_is_empty (_s->rx_fifo)))			\
-  {									\
-    if (!vcl_session_is_ct (_s))					\
-      {									\
-	svm_fifo_unset_event (_s->rx_fifo);				\
-	if (svm_fifo_is_empty (_s->rx_fifo))				\
-	  break;							\
-      }									\
-    else if (svm_fifo_is_empty (_s->ct_rx_fifo))			\
-      {									\
-	svm_fifo_unset_event (_s->rx_fifo); /* rx evts on actual fifo*/	\
-	if (svm_fifo_is_empty (_s->ct_rx_fifo))				\
-	  break;							\
-      }									\
-  }									\
+#define vcl_fifo_rx_evt_valid_or_break(_s)                                    \
+  if (PREDICT_FALSE (!_s->rx_fifo))                                           \
+    break;                                                                    \
+  if (PREDICT_FALSE (svm_fifo_is_empty (_s->rx_fifo)))                        \
+    {                                                                         \
+      svm_fifo_unset_event (_s->rx_fifo);                                     \
+      if (svm_fifo_is_empty (_s->rx_fifo))                                    \
+	break;                                                                \
+    }
 
 static void
 vcl_select_handle_mq_event (vcl_worker_t * wrk, session_event_t * e,
@@ -2792,8 +2962,8 @@ vppcom_select_eventfd (vcl_worker_t * wrk, int n_bits,
 
   do
     {
-      n_mq_evts = epoll_wait (wrk->mqs_epfd, wrk->mq_events,
-			      vec_len (wrk->mq_events), time_to_wait);
+      n_mq_evts = vcm->vcl_epoll_wait (wrk->mqs_epfd, wrk->mq_events,
+				       vec_len (wrk->mq_events), time_to_wait);
       if (n_mq_evts < 0)
 	{
 	  if (errno == EINTR)
@@ -2808,8 +2978,13 @@ vppcom_select_eventfd (vcl_worker_t * wrk, int n_bits,
 
       for (i = 0; i < n_mq_evts; i++)
 	{
-	  if (PREDICT_FALSE (wrk->mq_events[i].data.u32 == ~0))
+	  if (PREDICT_FALSE (wrk->mq_events[i].data.u32 >= VCL_EP_PIPEFD_EVT))
 	    {
+	      if (wrk->mq_events[i].data.u32 == VCL_EP_PIPEFD_EVT)
+		{
+		  vcl_api_retry_attach (wrk);
+		  continue;
+		}
 	      vcl_api_handle_disconnect (wrk);
 	      continue;
 	    }
@@ -3010,21 +3185,10 @@ vppcom_epoll_create (void)
   vep_session->vep.prev_sh = ~0;
   vep_session->vpp_handle = SESSION_INVALID_HANDLE;
 
-  vcl_evt (VCL_EVT_EPOLL_CREATE, vep_session, vep_session->session_index);
+  vcl_evt (VCL_EVT_EPOLL_CREATE, vep_session, session_index);
   VDBG (0, "Created vep_idx %u", vep_session->session_index);
 
   return vcl_session_handle (vep_session);
-}
-
-/* Peer FIN received while the local side can still send. Like a Linux
- * socket in CLOSE_WAIT, the session stays readable (EOF) and writable:
- * epoll reports it EPOLLIN|EPOLLRDHUP per interest, never EPOLLHUP, and
- * keeps its registration armed until both directions are closed. */
-always_inline u8
-vcl_session_is_half_closed (vcl_session_t *s)
-{
-  return (s->session_state == VCL_STATE_VPP_CLOSING &&
-	  !(s->flags & VCL_SESSION_F_WR_SHUTDOWN));
 }
 
 static void
@@ -3206,28 +3370,11 @@ vppcom_epoll_ctl (uint32_t vep_handle, int op, uint32_t session_handle,
 	vcl_session_del_want_deq_ntf (s, SVM_FIFO_WANT_DEQ_NOTIF_IF_FULL);
 
       /* Generate EPOLLIN if session read ready and event was not on */
-      if ((event->events & EPOLLIN) && !(s->vep.ev.events & EPOLLIN))
+      if ((event->events & EPOLLIN) && !(s->vep.ev.events & EPOLLIN) &&
+	  (vcl_session_read_ready (s) > 0))
 	{
-	  if (vcl_session_read_ready (s) > 0)
-	    vcl_epoll_ctl_add_unhandled_event (wrk, s, event->events & EPOLLET,
-					       SESSION_IO_EVT_RX);
-	  else if (vcl_session_is_half_closed (s))
-	    {
-	      /* The peer's FIN was already notified: EOF is readable */
-	      if (!(event->events & EPOLLET))
-		{
-		  if (s->vep.lt_next == VCL_INVALID_SESSION_INDEX)
-		    vcl_epoll_lt_add (wrk, s);
-		}
-	      else
-		{
-		  session_event_t e = { 0 };
-		  e.event_type = SESSION_CTRL_EVT_DISCONNECTED;
-		  e.session_index = s->session_index;
-		  e.postponed = 1;
-		  vec_add1 (wrk->unhandled_evts_vector, e);
-		}
-	    }
+	  vcl_epoll_ctl_add_unhandled_event (wrk, s, event->events & EPOLLET,
+					     SESSION_IO_EVT_RX);
 	}
       s->vep.et_mask = VEP_DEFAULT_ET_MASK;
       s->vep.ev = *event;
@@ -3296,7 +3443,7 @@ vppcom_epoll_ctl (uint32_t vep_handle, int op, uint32_t session_handle,
 
       VDBG (1, "EPOLL_CTL_DEL: vep_idx %u, sh %u!", vep_handle,
 	    session_handle);
-      vcl_evt (VCL_EVT_EPOLL_CTLDEL, s, vep_sh);
+      vcl_evt (VCL_EVT_EPOLL_CTLDEL, s, vep_handle);
       break;
 
     default:
@@ -3351,8 +3498,7 @@ vcl_epoll_wait_handle_mq_event (vcl_worker_t * wrk, session_event_t * e,
       s = vcl_session_get (wrk, sid);
       if (!s || !vcl_session_is_open (s))
 	break;
-      svm_fifo_reset_has_deq_ntf (vcl_session_is_ct (s) ? s->ct_tx_fifo :
-								s->tx_fifo);
+      svm_fifo_reset_has_deq_ntf (s->tx_fifo);
       if (!vcl_ep_session_needs_evt (s, EPOLLOUT))
 	break;
       session_events = s->vep.ev.events;
@@ -3416,25 +3562,6 @@ vcl_epoll_wait_handle_mq_event (vcl_worker_t * wrk, session_event_t * e,
 	}
       sid = s->session_index;
       session_events = s->vep.ev.events;
-      if (vcl_session_is_half_closed (s))
-	{
-	  /* Only the peer's sending side closed: report EOF per interest and
-	   * stay armed, so TX dequeue events keep delivering EPOLLOUT. With
-	   * OUT-only interest there is nothing to report. A postponed event
-	   * is drained right before the LT rescan of the same epoll_wait, so
-	   * LT sessions are only listed and reported once, by the rescan. */
-	  if (!(session_events & (EPOLLIN | EPOLLRDHUP)))
-	    break;
-	  if (e->postponed && !(session_events & (EPOLLET | EPOLLONESHOT)))
-	    {
-	      vcl_epoll_lt_add (wrk, s);
-	      break;
-	    }
-	  add_event = 1;
-	  events[*num_ev].events = session_events & (EPOLLIN | EPOLLRDHUP);
-	  session_evt_data = s->vep.ev.data.u64;
-	  break;
-	}
       add_event = 1;
       if (EPOLLRDHUP & session_events)
 	{
@@ -3634,8 +3761,8 @@ vppcom_epoll_wait_eventfd (vcl_worker_t *wrk, struct epoll_event *events,
 
   do
     {
-      n_mq_evts = epoll_wait (wrk->mqs_epfd, wrk->mq_events,
-			      vec_len (wrk->mq_events), timeout_ms);
+      n_mq_evts = vcm->vcl_epoll_wait (wrk->mqs_epfd, wrk->mq_events,
+				       vec_len (wrk->mq_events), timeout_ms);
       if (n_mq_evts < 0)
 	{
 	  if (errno == EINTR)
@@ -3711,24 +3838,9 @@ vcl_epoll_wait_handle_lt (vcl_worker_t *wrk, struct epoll_event *events,
 	}
       if (!add_event && s->session_state > VCL_STATE_READY)
 	{
-	  if (vcl_session_is_half_closed (s))
-	    {
-	      /* Nothing to read or write yet: the FIN keeps it readable per
-	       * interest. Without such interest it leaves the list armed, as
-	       * a READY session under backpressure, until a TX dequeue. */
-	      evt_flags = s->vep.ev.events & (EPOLLIN | EPOLLRDHUP);
-	      if (evt_flags)
-		{
-		  add_event = 1;
-		  evt_data = s->vep.ev.data.u64;
-		}
-	    }
-	  else
-	    {
-	      add_event = 1;
-	      evt_flags |= EPOLLHUP | EPOLLRDHUP;
-	      evt_data = s->vep.ev.data.u64;
-	    }
+	  add_event = 1;
+	  evt_flags |= EPOLLHUP | EPOLLRDHUP;
+	  evt_data = s->vep.ev.data.u64;
 	}
       if (add_event)
 	{
@@ -3749,6 +3861,10 @@ vcl_epoll_wait_handle_lt (vcl_worker_t *wrk, struct epoll_event *events,
 	}
       else
 	{
+	  /* Incomplete dgram, don't remove for list yet */
+	  if (s->is_dgram && s->rx_fifo && (s->vep.ev.events & EPOLLIN) &&
+	      svm_fifo_max_dequeue (s->rx_fifo))
+	    continue;
 	  vec_add1 (to_remove, s->session_index);
 	}
     }
@@ -3809,9 +3925,6 @@ vppcom_epoll_wait (uint32_t vep_handle, struct epoll_event *events,
   if ((int) wait_for_time == -2)
     return n_evts;
 
-  /* Readiness already collected must not wait for another MQ notification. */
-  if (n_evts)
-    wait_for_time = 0;
 
   if (vcm->cfg.use_mq_eventfd)
     n_evts = vppcom_epoll_wait_eventfd (wrk, events, maxevents, n_evts,
@@ -4230,6 +4343,29 @@ vppcom_session_attr (uint32_t session_handle, uint32_t op,
 	rv = VPPCOM_EINVAL;
       break;
 
+    case VPPCOM_ATTR_GET_COOKIE:
+      if (buffer && buflen && (*buflen == sizeof (u64)))
+	{
+	  /* VPP-TBD */
+	  *(u64 *) buffer = 0;
+
+	  VDBG (2, "VPPCOM_ATTR_GET_COOKIE: %d, buflen %d, #VPP-TBD#",
+		*(int *) buffer, *buflen);
+	}
+      else
+	rv = VPPCOM_EINVAL;
+      break;
+
+    case VPPCOM_ATTR_SET_COOKIE:
+      if (buffer && buflen && (*buflen == sizeof (u64)))
+	{
+	  VDBG (2, "VPPCOM_ATTR_SET_COOKIE: %d, buflen %d, #VPP-TBD#",
+		*(u64 *) buffer, *buflen);
+	}
+      else
+	rv = VPPCOM_EINVAL;
+      break;
+
     case VPPCOM_ATTR_GET_V6ONLY:
       if (buffer && buflen && (*buflen >= sizeof (int)))
 	{
@@ -4536,6 +4672,75 @@ vppcom_session_attr (uint32_t session_handle, uint32_t op,
 	rv = VPPCOM_EINVAL;
       break;
 
+    case VPPCOM_ATTR_GET_STREAM_FLAGS:
+      if (PREDICT_TRUE (buffer && buflen && (*buflen >= sizeof (*flags))))
+	{
+	  *flags = (vcl_session_has_vpp_flag (
+		      session, VCL_SESSION_VPP_F_UNIDIRECTIONAL) ?
+		      VPPCOM_STREAM_F_UNIDIRECTIONAL :
+		      0);
+	  *buflen = sizeof (*flags);
+	  VDBG (2,
+		"VPPCOM_ATTR_GET_STREAM_FLAGS: sh %u, flags = 0x%08x, "
+		"is_unidirectional = %u",
+		session_handle, *flags,
+		vcl_session_has_vpp_flag (session,
+					  VCL_SESSION_VPP_F_UNIDIRECTIONAL));
+	}
+      else
+	rv = VPPCOM_EINVAL;
+      break;
+    case VPPCOM_ATTR_SET_STREAM_FLAGS:
+      if (PREDICT_TRUE (buffer && buflen && (*buflen == sizeof (*flags))))
+	{
+	  if (*flags & VPPCOM_STREAM_F_UNIDIRECTIONAL)
+	    vcl_session_set_vpp_flag (session,
+				      VCL_SESSION_VPP_F_UNIDIRECTIONAL);
+	  else
+	    vcl_session_clear_vpp_flag (session,
+					VCL_SESSION_VPP_F_UNIDIRECTIONAL);
+
+	  VDBG (2,
+		"VPPCOM_ATTR_SET_STREAM_FLAGS: sh %u, flags = 0x%08x,"
+		" is_unidirectional = %u",
+		session_handle, *flags,
+		vcl_session_has_vpp_flag (session,
+					  VCL_SESSION_VPP_F_UNIDIRECTIONAL));
+	}
+      else
+	rv = VPPCOM_EINVAL;
+      break;
+    case VPPCOM_ATTR_GET_APP_PROTO_ERR_CODE:
+      if (!(buffer && buflen && (*buflen >= sizeof (u64))))
+	{
+	  rv = VPPCOM_EINVAL;
+	  break;
+	}
+      tea.type = TRANSPORT_ENDPT_ATTR_APP_PROTO_ERR_CODE;
+      tea.app_proto_err_code = *(u64 *) buffer;
+      if (vcl_session_transport_attr (wrk, session, 1 /* is_get */, &tea))
+	rv = VPPCOM_ENOPROTOOPT;
+      if (!rv)
+	{
+	  *(u64 *) buffer = tea.app_proto_err_code;
+	  *buflen = sizeof (int);
+	}
+      VDBG (2, "VPPCOM_ATTR_GET_APP_PROTO_ERR_CODE: 0x%lx, buflen %d",
+	    *(int *) buffer, *buflen);
+      break;
+    case VPPCOM_ATTR_SET_APP_PROTO_ERR_CODE:
+      if (!(buffer && buflen && (*buflen == sizeof (u64))))
+	{
+	  rv = VPPCOM_EINVAL;
+	  break;
+	}
+      tea.type = TRANSPORT_ENDPT_ATTR_APP_PROTO_ERR_CODE;
+      tea.app_proto_err_code = *(u64 *) buffer;
+      if (vcl_session_transport_attr (wrk, session, 0 /* is_get */, &tea))
+	rv = VPPCOM_ENOPROTOOPT;
+      VDBG (2, "VPPCOM_ATTR_SET_APP_PROTO_ERR_CODE: 0x%lx, buflen %d",
+	    tea.app_proto_err_code, *buflen);
+      break;
     default:
       rv = VPPCOM_EINVAL;
       break;
@@ -4552,12 +4757,15 @@ vppcom_session_recvfrom (uint32_t session_handle, void *buffer,
   vcl_session_t *session;
   int rv = VPPCOM_OK;
 
-  if (flags & ~(MSG_PEEK | MSG_DONTWAIT))
-    return VPPCOM_ENOTSUP;
-
-  rv = vppcom_session_read_internal (session_handle, buffer, buflen,
-                                    !!(flags & MSG_PEEK),
-                                    !!(flags & MSG_DONTWAIT));
+  if (flags == 0)
+    rv = vppcom_session_read (session_handle, buffer, buflen);
+  else if (flags & MSG_PEEK)
+    rv = vppcom_session_peek (session_handle, buffer, buflen);
+  else
+    {
+      VDBG (0, "Unsupport flags for recvfrom %d", flags);
+      return VPPCOM_EAFNOSUPPORT;
+    }
 
   if (ep && rv > 0)
     {
@@ -4826,13 +5034,24 @@ vppcom_worker_mqs_epfd (void)
 }
 
 int
+vppcom_session_is_stream (uint32_t session_handle)
+{
+  vcl_session_t *session;
+  vcl_worker_t *wrk = vcl_worker_get_current ();
+  session = vcl_session_get_w_handle (wrk, session_handle);
+  if (!session)
+    return 0;
+  return vcl_session_has_vpp_flag (session, VCL_SESSION_VPP_F_STREAM);
+}
+
+int
 vppcom_session_is_connectable_listener (uint32_t session_handle)
 {
   vcl_session_t *session;
   vcl_worker_t *wrk = vcl_worker_get_current ();
   session = vcl_session_get_w_handle (wrk, session_handle);
   if (!session)
-    return VPPCOM_EBADFD;
+    return 0;
   return vcl_session_is_connectable_listener (wrk, session);
 }
 
@@ -4967,19 +5186,13 @@ vppcom_retval_str (int retval)
 int
 vppcom_add_cert_key_pair (vppcom_cert_key_pair_t *ckpair)
 {
-  if (vcm->cfg.vpp_app_socket_api)
-    return vcl_sapi_add_cert_key_pair (ckpair);
-  else
-    return vcl_bapi_add_cert_key_pair (ckpair);
+  return vcl_api_add_cert_key_pair (ckpair);
 }
 
 int
 vppcom_del_cert_key_pair (uint32_t ckpair_index)
 {
-  if (vcm->cfg.vpp_app_socket_api)
-    return vcl_sapi_del_cert_key_pair (ckpair_index);
-  else
-    return vcl_bapi_del_cert_key_pair (ckpair_index);
+  return vcl_api_del_cert_key_pair (ckpair_index);
 }
 
 int
@@ -5018,11 +5231,3 @@ vppcom_worker_is_detached (void)
 
   return wrk->api_client_handle == ~0;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

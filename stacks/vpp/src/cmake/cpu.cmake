@@ -32,9 +32,18 @@ if(DEFINED VPP_PLATFORM AND VPP_PLATFORM STREQUAL "default")
 elseif(DEFINED VPP_PLATFORM)
 	set(platform_file ${CMAKE_CURRENT_LIST_DIR}/platform/${VPP_PLATFORM}.cmake)
   if(NOT EXISTS ${platform_file})
-     message(FATAL_ERROR "unknown platform ${VPP_PLATFORM}")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64.*|AARCH64.*)")
+      set(VPP_PLATFORM_CACHE_LINE_SIZE 64)
+      set(VPP_PLATFORM_CFLAGS -mcpu=${VPP_PLATFORM}+crc+crypto)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "amd64.*|x86_64.*|AMD64.*")
+      set(VPP_PLATFORM_CACHE_LINE_SIZE 64)
+      set(VPP_PLATFORM_CFLAGS -march=${VPP_PLATFORM})
+    else()
+      message(FATAL_ERROR "unknown platform ${VPP_PLATFORM}")
+    endif()
+  else()
+    include(${platform_file})
   endif()
-  include(${platform_file})
   set(VPP_PLATFORM_NAME ${VPP_PLATFORM})
 else()
   set(VPP_PLATFORM_NAME "default")
@@ -66,6 +75,17 @@ else()
 endif()
 
 set_log2_cacheline_size(VPP_LOG2_CACHE_LINE_SIZE ${VPP_CACHE_LINE_SIZE})
+
+##############################################################################
+# Quad/Dual loop unrolling selection --- CLIB_N_PREFETCHES
+# CLIB_N_PREFETCHES is set to 16 by default on x86
+# CLIB_N_PREFETCHES is tuned to achieve optimal performance on AArch64
+##############################################################################
+if(DEFINED VPP_PLATFORM_N_PREFETCHES)
+  set(VPP_N_PREFETCHES ${VPP_PLATFORM_N_PREFETCHES})
+else()
+  set(VPP_N_PREFETCHES 16)
+endif()
 
 ##############################################################################
 # Gnu Assembler AVX-512 bug detection
@@ -137,11 +157,14 @@ macro(add_vpp_march_variant v)
 endmacro()
 
 if(DEFINED VPP_PLATFORM)
-  if(DEFINED VPP_PLATFORM_MARCH_FLAGS)
-     set(VPP_DEFAULT_MARCH_FLAGS ${VPP_PLATFORM_MARCH_FLAGS})
-     check_c_compiler_flag(${VPP_DEFAULT_MARCH_FLAGS} compiler_flag_march)
-     if(NOT compiler_flag_march)
-       message(FATAL_ERROR "platform build with ${VPP_DEFAULT_MARCH_FLAGS} is not supported by compiler")
+  if(DEFINED VPP_PLATFORM_CFLAGS)
+     set(VPP_DEFAULT_MARCH_FLAGS ${VPP_PLATFORM_CFLAGS})
+     separate_arguments(VPP_DEFAULT_MARCH_FLAGS)
+     string(REPLACE ";" " " march_flags_str "${VPP_DEFAULT_MARCH_FLAGS}")
+     string(REGEX REPLACE "[^A-Za-z0-9]" "_" march_flags_var "${march_flags_str}")
+     check_c_compiler_flag("${march_flags_str}" compiler_flag_platform_${march_flags_var})
+     if(NOT compiler_flag_platform_${march_flags_var})
+       message(FATAL_ERROR "platform build with ${march_flags_str} is not supported by compiler")
      endif()
   else()
      set(VPP_DEFAULT_MARCH_FLAGS "")
@@ -150,59 +173,32 @@ if(DEFINED VPP_PLATFORM)
 elseif(VPP_BUILD_NATIVE_ONLY)
   set(VPP_BUILD_NATIVE_ARCH "native" CACHE STRING "native CPU -march= value.")
   set(VPP_DEFAULT_MARCH_FLAGS -march=${VPP_BUILD_NATIVE_ARCH})
-  check_c_compiler_flag(${VPP_DEFAULT_MARCH_FLAGS} compiler_flag_march)
+  separate_arguments(VPP_DEFAULT_MARCH_FLAGS)
+  string(REPLACE ";" " " march_flags_str "${VPP_DEFAULT_MARCH_FLAGS}")
+  check_c_compiler_flag("${march_flags_str}" compiler_flag_march)
   if(NOT compiler_flag_march)
-    message(FATAL_ERROR "Native-only build with ${VPP_DEFAULT_MARCH_FLAGS} is not supported by compiler")
+    message(FATAL_ERROR "Native-only build with ${march_flags_str} is not supported by compiler")
   endif()
   set(MARCH_VARIANTS_NAMES "native-only")
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "amd64.*|x86_64.*|AMD64.*")
-  set(VPP_DEFAULT_MARCH_FLAGS -march=corei7 -mtune=corei7-avx)
+  set(VPP_DEFAULT_MARCH_FLAGS -march=x86-64-v2 -mtune=generic)
 
-  add_vpp_march_variant(hsw
-    FLAGS -march=haswell -mtune=haswell
+  add_vpp_march_variant(x86_64_v3
+    FLAGS -march=x86-64-v3 -mtune=generic
   )
 
-  add_vpp_march_variant(trm
-    FLAGS -march=tremont -mtune=tremont
-    OFF
-  )
-
-  add_vpp_march_variant(adl
-    FLAGS -march=alderlake -mtune=alderlake -mprefer-vector-width=256
-    OFF
-  )
+  if (GNU_ASSEMBLER_AVX512_BUG)
+     message(WARNING "x86-64-v4 multiarch variant disabled due to GNU Assembler bug")
+  else()
+    add_vpp_march_variant(x86_64_v4
+      FLAGS -march=x86-64-v4 -mtune=generic -mprefer-vector-width=512
+    )
+  endif()
 
   add_vpp_march_variant(scalar
     FLAGS -march=core2 -mno-mmx -mno-sse
     OFF
   )
-
-  add_vpp_march_variant(znver3
-    FLAGS -march=znver3 -mtune=znver3 -mprefer-vector-width=256
-    OFF
-  )
-
-  if (GNU_ASSEMBLER_AVX512_BUG)
-     message(WARNING "AVX-512 multiarch variant(s) disabled due to GNU Assembler bug")
-  else()
-    add_vpp_march_variant(skx
-      FLAGS -march=skylake-avx512 -mtune=skylake-avx512 -mprefer-vector-width=256
-    )
-
-    add_vpp_march_variant(icl
-      FLAGS -march=icelake-client -mtune=icelake-client -mprefer-vector-width=512
-    )
-
-    add_vpp_march_variant(spr
-      FLAGS -march=sapphirerapids -mtune=sapphirerapids -mprefer-vector-width=512
-      OFF
-    )
-
-    add_vpp_march_variant(znver4
-      FLAGS -march=znver4 -mtune=znver4 -mprefer-vector-width=512
-      OFF
-    )
-  endif()
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64.*|AARCH64.*)")
   set(VPP_DEFAULT_MARCH_FLAGS -march=armv8-a+crc)
 
@@ -241,13 +237,20 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64.*|AARCH64.*)")
     CACHE_PREFETCH_BYTES 64
     OFF
   )
+
+  add_vpp_march_variant(neoversev2
+    FLAGS -mcpu=neoverse-v2+crypto
+    N_PREFETCHES 6
+    CACHE_PREFETCH_BYTES 64
+  )
+
 endif()
 
 macro(vpp_library_set_multiarch_sources lib)
   cmake_parse_arguments(ARG
     ""
     ""
-    "SOURCES;DEPENDS;FORCE_ON"
+    "SOURCES;DEPENDS;FORCE_ON;INCLUDE_DIRECTORIES;COMPILE_OPTIONS;COMPILE_DEFINITIONS"
     ${ARGN}
   )
 
@@ -274,10 +277,18 @@ macro(vpp_library_set_multiarch_sources lib)
       add_dependencies(${l} ${ARG_DEPENDS})
     endif()
     set_target_properties(${l} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(ARG_INCLUDE_DIRECTORIES)
+      target_include_directories(${l} PRIVATE ${ARG_INCLUDE_DIRECTORIES})
+    endif()
     target_compile_definitions(${l} PUBLIC CLIB_MARCH_VARIANT=${VARIANT})
+    if(ARG_COMPILE_DEFINITIONS)
+      target_compile_definitions(${l} PRIVATE ${ARG_COMPILE_DEFINITIONS})
+    endif()
     separate_arguments(VARIANT_FLAGS)
     target_compile_options(${l} PUBLIC ${VARIANT_FLAGS})
+    if(ARG_COMPILE_OPTIONS)
+      target_compile_options(${l} PRIVATE ${ARG_COMPILE_OPTIONS})
+    endif()
     target_sources(${lib} PRIVATE $<TARGET_OBJECTS:${l}>)
   endforeach()
 endmacro()
-

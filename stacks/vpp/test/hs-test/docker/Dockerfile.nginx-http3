@@ -1,0 +1,28 @@
+ARG UBUNTU_VERSION=22.04
+
+# set per run by script/build-images.sh; the default keeps 'docker build' working
+ARG BASE_TAG=localhost:5001/vpp-test-base:latest
+FROM ${BASE_TAG}
+
+COPY resources/nginx/vcl.conf /vcl.conf
+COPY resources/nginx/nginx_http3.conf /nginx.conf
+COPY script/nginx_ldp.sh /usr/bin/nginx_ldp.sh
+COPY resources/nginx/html/index.html /usr/share/nginx/index.html
+
+ENV VCL_CONFIG=/vcl.conf
+ENV LDP=/usr/lib/libvcl_ldpreload.so
+ENV LDP_DEBUG=0
+ENV VCL_DEBUG=0
+ENV LDP_SID_BIT=8
+
+# copy ldpreload and its dependencies last to take advantage of caching (do not change)
+COPY \
+    vpp-data/lib/libvcl_ldpreload.so* \
+    vpp-data/lib/libvppcom.so* \
+    vpp-data/lib/libvlibmemoryclient.so* \
+    vpp-data/lib/libvlibapi.so* \
+    vpp-data/lib/libsvm.so* \
+    vpp-data/lib/libvppinfra.so* \
+    /usr/lib/
+
+ENTRYPOINT ["nginx_ldp.sh", "nginx", "-c", "/nginx.conf"]

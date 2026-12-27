@@ -1,19 +1,8 @@
-/*
- * vlib_api.c VLIB API implementation
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2021 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
+/* vlib_api.c VLIB API implementation */
 
 #include <vlibapi/api.h>
 #include <vlibmemory/api.h>
@@ -341,6 +330,7 @@ vlib_apis_hookup (vlib_main_t *vm)
   msg_id_base = setup_message_id_table ();
 
   /* Mark messages as mp safe */
+  vl_api_set_msg_thread_safe (am, msg_id_base + VL_API_CLI_INBAND, 1);
   vl_api_set_msg_thread_safe (am, msg_id_base + VL_API_GET_NODE_GRAPH, 1);
   vl_api_set_msg_thread_safe (am, msg_id_base + VL_API_SHOW_THREADS, 1);
 
@@ -348,11 +338,3 @@ vlib_apis_hookup (vlib_main_t *vm)
 }
 
 VLIB_API_INIT_FUNCTION (vlib_apis_hookup);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

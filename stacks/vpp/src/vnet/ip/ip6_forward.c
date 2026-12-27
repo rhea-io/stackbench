@@ -1,41 +1,9 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * ip/ip6_forward.c: IP v6 forwarding
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* ip/ip6_forward.c: IP v6 forwarding */
 
 #include <vnet/vnet.h>
 #include <vnet/ip/ip.h>
@@ -132,10 +100,6 @@ ip6_add_interface_routes (vnet_main_t * vnm, u32 sw_if_index,
     .fp_addr.ip6 = *address,
   };
 
-  /* set special routes for the prefix if needed */
-  ip6_add_interface_prefix_routes (im, sw_if_index, fib_index,
-				   address, a->address_length);
-
   pfx.fp_len = 128;
   if (sw_if_index < vec_len (lm->classify_table_index_by_sw_if_index))
     {
@@ -166,6 +130,11 @@ ip6_add_interface_routes (vnet_main_t * vnm, u32 sw_if_index,
 				   &pfx.fp_addr,
 				   sw_if_index, ~0,
 				   1, NULL, FIB_ROUTE_PATH_FLAG_NONE);
+
+  /* set special routes for the prefix if needed */
+  if (a->address_length < 128)
+    ip6_add_interface_prefix_routes (im, sw_if_index, fib_index, address,
+				     a->address_length);
 }
 
 static void
@@ -227,8 +196,8 @@ ip6_del_interface_routes (u32 sw_if_index, ip6_main_t * im,
   };
 
   /* delete special routes for the prefix if needed */
-  ip6_del_interface_prefix_routes (im, sw_if_index, fib_index,
-				   address, address_length);
+  if (address_length < 128)
+    ip6_del_interface_prefix_routes (im, sw_if_index, fib_index, address, address_length);
 
   fib_table_entry_delete (fib_index, &pfx, FIB_SOURCE_INTERFACE);
 }
@@ -1311,6 +1280,10 @@ ip6_local_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	{
 	  vnet_buffer (b[0])->l3_hdr_offset = b[0]->current_data;
 	  vnet_buffer (b[1])->l3_hdr_offset = b[1]->current_data;
+	  b[0]->flags |=
+	    VNET_BUFFER_F_IS_IP6 | VNET_BUFFER_F_L3_HDR_OFFSET_VALID;
+	  b[1]->flags |=
+	    VNET_BUFFER_F_IS_IP6 | VNET_BUFFER_F_L3_HDR_OFFSET_VALID;
 
 	  u8 type[2];
 	  type[0] = lm->builtin_protocol_by_ip_protocol[ip[0]->protocol];
@@ -1524,6 +1497,9 @@ ip6_local_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
       if (head_of_feature_arc)
 	{
 	  vnet_buffer (b[0])->l3_hdr_offset = b[0]->current_data;
+	  b[0]->flags |=
+	    VNET_BUFFER_F_IS_IP6 | VNET_BUFFER_F_L3_HDR_OFFSET_VALID;
+
 	  u8 type = lm->builtin_protocol_by_ip_protocol[ip->protocol];
 
 	  u32 flags = b[0]->flags;
@@ -1658,7 +1634,6 @@ VLIB_REGISTER_NODE (ip6_local_node) =
   {
     [IP_LOCAL_NEXT_DROP] = "ip6-drop",
     [IP_LOCAL_NEXT_PUNT] = "ip6-punt",
-    [IP_LOCAL_NEXT_UDP_LOOKUP] = "ip6-udp-lookup",
     [IP_LOCAL_NEXT_ICMP] = "ip6-icmp-input",
     [IP_LOCAL_NEXT_REASSEMBLY] = "ip6-local-full-reassembly",
   },
@@ -3108,18 +3083,9 @@ set_ip6_classify_command_fn (vlib_main_t * vm,
  * Example of how to assign a classification table to an interface:
  * @cliexcmd{set ip6 classify intfc GigabitEthernet2/0/0 table-index 1}
 ?*/
-VLIB_CLI_COMMAND (set_ip6_classify_command, static) =
-{
+VLIB_CLI_COMMAND (set_ip6_classify_command, static) = {
   .path = "set ip6 classify",
   .short_help =
-  "set ip6 classify intfc <interface> table-index <classify-idx>",
+    "set ip6 classify intfc <interface> table-index <classify-idx>",
   .function = set_ip6_classify_command_fn,
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

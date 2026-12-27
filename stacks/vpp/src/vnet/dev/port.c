@@ -7,11 +7,30 @@
 #include <vnet/dev/dev.h>
 #include <vnet/dev/counters.h>
 #include <vnet/dev/log.h>
+#include <vppinfra/error.h>
 
 VLIB_REGISTER_LOG_CLASS (dev_log, static) = {
   .class_name = "dev",
   .subclass_name = "port",
 };
+
+static inline u32
+vnet_dev_port_primary_sw_if_index (vnet_dev_port_t *port)
+{
+  if (!port->interfaces)
+    return ~0;
+
+  return port->interfaces->primary_interface.sw_if_index;
+}
+
+static inline u32
+vnet_dev_port_primary_hw_if_index (vnet_dev_port_t *port)
+{
+  if (!port->interfaces)
+    return ~0;
+
+  return port->interfaces->primary_interface.hw_if_index;
+}
 
 static uword
 dummy_input_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
@@ -85,7 +104,12 @@ vnet_dev_port_free (vlib_main_t *vm, vnet_dev_port_t *port)
 
   ASSERT (port->started == 0);
 
-  log_debug (dev, "port %u", port->port_id);
+  log_debug (
+    dev, "freeing port %u (%U) hw_if_index %u sw_if_index %u rxq %u txq %u",
+    port->port_id, format_vnet_dev_port_primary_intf_name, port,
+    vnet_dev_port_primary_hw_if_index (port),
+    vnet_dev_port_primary_sw_if_index (port), pool_elts (port->rx_queues),
+    pool_elts (port->tx_queues));
 
   if (port->port_ops.free)
     port->port_ops.free (vm, port);
@@ -93,8 +117,8 @@ vnet_dev_port_free (vlib_main_t *vm, vnet_dev_port_t *port)
   pool_free (port->secondary_hw_addr);
   pool_free (port->rx_queues);
   pool_free (port->tx_queues);
-  vnet_dev_arg_free (&port->args);
-  vnet_dev_arg_free (&port->sec_if_args);
+  clib_args_free (port->args);
+  clib_args_free (port->sec_if_args);
   pool_put_index (dev->ports, port->index);
   clib_mem_free (port);
 }
@@ -138,7 +162,9 @@ vnet_dev_port_stop (vlib_main_t *vm, vnet_dev_port_t *port)
   vnet_dev_rt_op_t *ops = 0;
   u16 n_threads = vlib_get_n_threads ();
 
-  log_debug (dev, "stopping port %u", port->port_id);
+  log_debug (dev, "stopping port %u (hw_if_index %u sw_if_index %u)",
+	     port->port_id, vnet_dev_port_primary_hw_if_index (port),
+	     vnet_dev_port_primary_sw_if_index (port));
 
   for (u16 i = 0; i < n_threads; i++)
     {
@@ -146,10 +172,17 @@ vnet_dev_port_stop (vlib_main_t *vm, vnet_dev_port_t *port)
       vec_add1 (ops, op);
     }
 
+  /* hold the worker thread barrier across both the runtime update
+   * and the driver stop so that worker threads cannot run the TX node
+   * concurrently while the driver frees TX queue buffers (double-free).
+   * vnet_dev_rt_exec_ops() detects the held barrier and executes all ops
+   * locally on thread 0 instead of dispatching to remote threads. */
+  vlib_worker_thread_barrier_sync (vm);
   vnet_dev_rt_exec_ops (vm, dev, ops, vec_len (ops));
   vec_free (ops);
 
   port->port_ops.stop (vm, port);
+  vlib_worker_thread_barrier_release (vm);
 
   foreach_vnet_dev_port_rx_queue (q, port)
     {
@@ -165,7 +198,9 @@ vnet_dev_port_stop (vlib_main_t *vm, vnet_dev_port_t *port)
 		 q->queue_id);
     }
 
-  log_debug (dev, "port %u stopped", port->port_id);
+  log_debug (dev, "port %u stopped (hw_if_index %u sw_if_index %u)",
+	     port->port_id, vnet_dev_port_primary_hw_if_index (port),
+	     vnet_dev_port_primary_sw_if_index (port));
   port->started = 0;
 }
 
@@ -211,7 +246,9 @@ vnet_dev_port_start (vlib_main_t *vm, vnet_dev_port_t *port)
 
   vnet_dev_port_validate (vm, port);
 
-  log_debug (dev, "starting port %u", port->port_id);
+  log_debug (dev, "starting port %u (hw_if_index %u sw_if_index %u)",
+	     port->port_id, vnet_dev_port_primary_hw_if_index (port),
+	     vnet_dev_port_primary_sw_if_index (port));
 
   vnet_dev_port_update_tx_node_runtime (vm, port);
 
@@ -247,7 +284,9 @@ vnet_dev_port_start (vlib_main_t *vm, vnet_dev_port_t *port)
       }
 
   port->started = 1;
-  log_debug (dev, "port %u started", port->port_id);
+  log_debug (dev, "port %u started (hw_if_index %u sw_if_index %u)",
+	     port->port_id, vnet_dev_port_primary_hw_if_index (port),
+	     vnet_dev_port_primary_sw_if_index (port));
 
   return VNET_DEV_OK;
 }
@@ -266,8 +305,9 @@ vnet_dev_port_add (vlib_main_t *vm, vnet_dev_t *dev, vnet_dev_port_id_t id,
     vnet_dev_alloc_with_data (sizeof (vnet_dev_port_t), args->port.data_size);
   pool_get (dev->ports, pp);
   pp[0] = port;
-  clib_memcpy (vnet_dev_get_port_data (port), args->port.initial_data,
-	       args->port.data_size);
+  if (args->port.data_size && args->port.initial_data)
+    clib_memcpy (vnet_dev_get_port_data (port), args->port.initial_data,
+		 args->port.data_size);
   port->port_id = id;
   port->index = pp - dev->ports;
   port->dev = dev;
@@ -280,14 +320,14 @@ vnet_dev_port_add (vlib_main_t *vm, vnet_dev_t *dev, vnet_dev_port_id_t id,
   port->rx_node = *args->rx_node;
   port->tx_node = *args->tx_node;
 
+  if (port->attr.caps.rss)
+    port->rss_config = args->port.default_rss_config;
+
   if (args->port.args)
-    for (vnet_dev_arg_t *a = args->port.args; a->type != VNET_DEV_ARG_END; a++)
-      vec_add1 (port->args, *a);
+    port->args = clib_args_init (args->port.args);
 
   if (args->port.sec_if_args)
-    for (vnet_dev_arg_t *a = args->port.sec_if_args;
-	 a->type != VNET_DEV_ARG_END; a++)
-      vec_add1 (port->sec_if_args, *a);
+    port->sec_if_args = clib_args_init (args->port.sec_if_args);
 
   /* defaults out of port attributes */
   port->max_rx_frame_size = args->port.attr.max_supported_rx_frame_size;
@@ -354,6 +394,27 @@ vnet_dev_port_cfg_change_req_validate (vlib_main_t *vm, vnet_dev_port_t *port,
 	  found = 1;
       if (!found)
 	return VNET_DEV_ERR_NO_SUCH_ENTRY;
+      break;
+
+    case VNET_DEV_PORT_CFG_SET_RSS_CONFIG:
+      if (!port->attr.caps.rss)
+	return VNET_DEV_ERR_NOT_SUPPORTED;
+      if (req->rss_config.set_key == 0 && req->rss_config.set_lut == 0)
+	return VNET_DEV_ERR_INVALID_DATA;
+      if ((req->rss_config.set_key &&
+	   (req->rss_config.key_len == 0 ||
+	    req->rss_config.key_len > ARRAY_LEN (req->rss_config.key))) ||
+	  (req->rss_config.set_lut && (req->rss_config.lut_len == 0 ||
+				       req->rss_config.lut_len > ARRAY_LEN (req->rss_config.lut))))
+	return VNET_DEV_ERR_INVALID_DATA;
+      if (req->rss_config.set_lut)
+	for (u32 i = 0; i < req->rss_config.lut_len; i++)
+	  {
+	    vnet_dev_rx_queue_t *rxq;
+	    rxq = vnet_dev_get_port_rx_queue_by_id (port, req->rss_config.lut[i]);
+	    if (rxq == 0 || rxq->enabled == 0)
+	      return VNET_DEV_ERR_INVALID_VALUE;
+	  }
       break;
 
     default:
@@ -472,6 +533,21 @@ vnet_dev_port_cfg_change (vlib_main_t *vm, vnet_dev_port_t *port,
 	  }
       break;
 
+    case VNET_DEV_PORT_CFG_SET_RSS_CONFIG:
+      if (req->rss_config.set_key)
+	{
+	  clib_memcpy (port->rss_config.key, req->rss_config.key, sizeof (port->rss_config.key));
+	  port->rss_config.key_len = req->rss_config.key_len;
+	  port->rss_config.set_key = 1;
+	}
+      if (req->rss_config.set_lut)
+	{
+	  clib_memcpy (port->rss_config.lut, req->rss_config.lut, sizeof (port->rss_config.lut));
+	  port->rss_config.lut_len = req->rss_config.lut_len;
+	  port->rss_config.set_lut = 1;
+	}
+      break;
+
     default:
       break;
     }
@@ -580,6 +656,7 @@ vnet_dev_port_if_create (vlib_main_t *vm, vnet_dev_port_t *port, void *ptr)
     .rxq_sz = a->rxq_sz,
     .txq_sz = a->txq_sz,
     .default_is_intr_mode = a->default_is_intr_mode,
+    .primary_interface.dev_instance = ~0,
   };
 
   if (a->name[0] == 0)
@@ -604,15 +681,38 @@ vnet_dev_port_if_create (vlib_main_t *vm, vnet_dev_port_t *port, void *ptr)
 		 sizeof (ifs->primary_interface.name));
 
   log_debug (
-    dev, "allocating %u rx queues with size %u and %u tx queues with size %u",
-    a->num_rx_queues, a->rxq_sz, a->num_tx_queues, a->txq_sz);
+    dev,
+    "port %u allocating %u rx queues (size %u) and %u tx queues (size %u)",
+    port->port_id, a->num_rx_queues, a->rxq_sz, a->num_tx_queues, a->txq_sz);
 
   for (int i = 0; i < ifs->num_rx_queues; i++)
-    if ((rv = vnet_dev_rx_queue_alloc (vm, port, ifs->rxq_sz)) != VNET_DEV_OK)
-      goto error;
+    {
+      clib_thread_index_t ti = 0;
+      if (n_threads > 1)
+	{
+	  switch (a->rx_queue_assignment)
+	    {
+	    case VNET_DEV_RX_QUEUE_ASSIGNMENT_ROUND_ROBIN:
+	      ti = dm->next_rx_queue_thread++;
+	      if (dm->next_rx_queue_thread >= n_threads)
+		dm->next_rx_queue_thread = 1;
+	      break;
+	    case VNET_DEV_RX_QUEUE_ASSIGNMENT_QUEUE_PER_THREAD:
+	      ti = i;
+	      break;
+	    case VNET_DEV_RX_QUEUE_ASSIGNMENT_MAIN_THREAD_ONLY:
+	      ti = 0;
+	      break;
+	    }
+	}
+      if ((rv = vnet_dev_rx_queue_alloc (vm, port, ifs->rxq_sz, i, ti)) !=
+	  VNET_DEV_OK)
+	goto error;
+    }
 
   for (u32 i = 0; i < ifs->num_tx_queues; i++)
-    if ((rv = vnet_dev_tx_queue_alloc (vm, port, ifs->txq_sz)) != VNET_DEV_OK)
+    if ((rv = vnet_dev_tx_queue_alloc (vm, port, ifs->txq_sz, i)) !=
+	VNET_DEV_OK)
       goto error;
 
   for (ti = 0; ti < n_threads; ti++)
@@ -624,10 +724,10 @@ vnet_dev_port_if_create (vlib_main_t *vm, vnet_dev_port_t *port, void *ptr)
       txq = qp[0];
       txq->assigned_threads =
 	clib_bitmap_set (txq->assigned_threads, real_ti, 1);
-      log_debug (dev, "port %u tx queue %u assigned to thread %u",
-		 port->port_id, txq->queue_id, real_ti);
-      if (clib_bitmap_count_set_bits (txq->assigned_threads) > 1)
-	txq->lock_needed = 1;
+      txq->lock_needed =
+	clib_bitmap_count_set_bits (txq->assigned_threads) > 1;
+      log_debug (dev, "port %u tx queue %u assigned to thread %u (lock %u)",
+		 port->port_id, txq->queue_id, real_ti, txq->lock_needed);
     }
 
   pool_get (dm->dev_instances, di);
@@ -680,10 +780,15 @@ vnet_dev_port_if_create (vlib_main_t *vm, vnet_dev_port_t *port, void *ptr)
       caps |= port->attr.caps.interrupt_mode ? VNET_HW_IF_CAP_INT_MODE : 0;
       caps |= port->attr.caps.mac_filter ? VNET_HW_IF_CAP_MAC_FILTER : 0;
       caps |= port->attr.tx_offloads.tcp_gso ? VNET_HW_IF_CAP_TCP_GSO : 0;
-      caps |= port->attr.tx_offloads.ip4_cksum ? VNET_HW_IF_CAP_TX_CKSUM : 0;
+      caps |= port->attr.tx_offloads.ip4_cksum ? VNET_HW_IF_CAP_TX_IP4_CKSUM : 0;
+      caps |= port->attr.tx_offloads.tcp_cksum ? VNET_HW_IF_CAP_TX_TCP_CKSUM : 0;
+      caps |= port->attr.tx_offloads.udp_cksum ? VNET_HW_IF_CAP_TX_UDP_CKSUM : 0;
 
       if (caps)
 	vnet_hw_if_set_caps (vnm, hw_if_index, caps);
+
+      if (port->attr.speed_caps)
+	hw->supported_link_speeds = port->attr.speed_caps;
 
       /* create / reuse rx node */
       if (vec_len (dm->free_rx_node_indices))
@@ -724,11 +829,12 @@ vnet_dev_port_if_create (vlib_main_t *vm, vnet_dev_port_t *port, void *ptr)
 	vnet_dev_default_next_index_by_port_type[port->attr.type];
 
       vlib_worker_thread_node_runtime_update ();
-      log_debug (dev,
-		 "ethernet interface created, hw_if_index %u sw_if_index %u "
-		 "rx_node_index %u tx_node_index %u",
-		 hw_if_index, sw_if_index, rx_node_index,
-		 ifs->primary_interface.tx_node_index);
+      log_debug (
+	dev,
+	"port %u primary interface %s created hw_if_index %u sw_if_index %u "
+	"rx_node %u tx_node %u",
+	port->port_id, ifs->primary_interface.name, hw_if_index, sw_if_index,
+	rx_node_index, ifs->primary_interface.tx_node_index);
     }
 
   foreach_vnet_dev_port_rx_queue (q, port)
@@ -763,14 +869,21 @@ vnet_dev_port_if_remove (vlib_main_t *vm, vnet_dev_port_t *port)
 
   vnet_dev_port_validate (vm, port);
 
+  log_debug (
+    port->dev,
+    "removing port %u primary interface %U (hw_if_index %u sw_if_index %u)",
+    port->port_id, format_vnet_dev_port_primary_intf_name, port,
+    vnet_dev_port_primary_hw_if_index (port),
+    vnet_dev_port_primary_sw_if_index (port));
+
   if (port->started)
     vnet_dev_port_stop (vm, port);
 
-  if (port->rx_node_assigned)
+  if (port->rx_node_assigned && ifs)
     {
-      vlib_node_rename (vm, ifs->rx_node_index, "deleted-%u",
-			ifs->rx_node_index);
-      vec_add1 (dm->free_rx_node_indices, ifs->rx_node_index);
+      u32 rx_node_index = vnet_dev_get_port_rx_node_index (port);
+      vlib_node_rename (vm, rx_node_index, "deleted-%u", rx_node_index);
+      vec_add1 (dm->free_rx_node_indices, rx_node_index);
       port->rx_node_assigned = 0;
     }
 
@@ -779,7 +892,11 @@ vnet_dev_port_if_remove (vlib_main_t *vm, vnet_dev_port_t *port)
       vlib_worker_thread_barrier_sync (vm);
       vnet_delete_hw_interface (vnm, ifs->primary_interface.hw_if_index);
       vlib_worker_thread_barrier_release (vm);
-      pool_put_index (dm->dev_instances, ifs->primary_interface.dev_instance);
+      if (dm->dev_instances && ifs->primary_interface.dev_instance != ~0 &&
+	  !pool_is_free_index (dm->dev_instances,
+			       ifs->primary_interface.dev_instance))
+	pool_put_index (dm->dev_instances,
+			ifs->primary_interface.dev_instance);
       clib_mem_free (port->interfaces);
       port->interfaces = 0;
     }
@@ -794,9 +911,6 @@ vnet_dev_port_if_remove (vlib_main_t *vm, vnet_dev_port_t *port)
     vnet_dev_rx_queue_free (vm, q);
 
   vnet_dev_port_free_counters (vm, port);
-
-  foreach_vnet_dev_port_args (v, port)
-    vnet_dev_arg_clear_value (v);
 
   return VNET_DEV_OK;
 }
@@ -825,7 +939,7 @@ vnet_dev_port_del_sec_if_internal (vlib_main_t *vm, vnet_dev_port_t *port,
     ethernet_delete_interface (vnet_get_main (), sif->hw_if_index);
 
   pool_put_index (port->interfaces->secondary_interfaces, sif->index);
-  vnet_dev_arg_free (&sif->args);
+  clib_args_free (sif->args);
   clib_mem_free (sif);
   return rv;
 }
@@ -847,16 +961,20 @@ vnet_dev_port_add_sec_if (vlib_main_t *vm, vnet_dev_port_t *port, void *ptr)
 
   *sif = (vnet_dev_port_interface_t){
     .index = sip - port->interfaces->secondary_interfaces,
-    .args = vec_dup (port->sec_if_args),
+    .args = port->sec_if_args ? clib_args_clone (port->sec_if_args) : 0,
   };
 
   clib_memcpy (sif->name, a->name, sizeof (sif->name));
 
   if (sif->args)
     {
-      rv = vnet_dev_arg_parse (vm, dev, sif->args, a->args);
-      if (rv != VNET_DEV_OK)
-	return rv;
+      clib_error_t *err = clib_args_parse (sif->args, a->args);
+      if (err)
+	{
+	  log_err (dev, "%U", format_clib_error, err);
+	  clib_error_free (err);
+	  return VNET_DEV_ERR_INVALID_ARG;
+	}
     }
 
   if (port->attr.type == VNET_DEV_PORT_TYPE_ETHERNET)
@@ -911,7 +1029,9 @@ vnet_dev_port_add_sec_if (vlib_main_t *vm, vnet_dev_port_t *port, void *ptr)
       caps |= port->attr.caps.interrupt_mode ? VNET_HW_IF_CAP_INT_MODE : 0;
       caps |= port->attr.caps.mac_filter ? VNET_HW_IF_CAP_MAC_FILTER : 0;
       caps |= port->attr.tx_offloads.tcp_gso ? VNET_HW_IF_CAP_TCP_GSO : 0;
-      caps |= port->attr.tx_offloads.ip4_cksum ? VNET_HW_IF_CAP_TX_CKSUM : 0;
+      caps |= port->attr.tx_offloads.ip4_cksum ? VNET_HW_IF_CAP_TX_IP4_CKSUM : 0;
+      caps |= port->attr.tx_offloads.tcp_cksum ? VNET_HW_IF_CAP_TX_TCP_CKSUM : 0;
+      caps |= port->attr.tx_offloads.udp_cksum ? VNET_HW_IF_CAP_TX_UDP_CKSUM : 0;
 
       if (caps)
 	vnet_hw_if_set_caps (vnm, sif->hw_if_index, caps);
@@ -952,7 +1072,8 @@ vnet_dev_port_del_sec_if (vlib_main_t *vm, vnet_dev_port_t *port, void *ptr)
   vnet_dev_instance_t *di;
   vnet_main_t *vnm = vnet_get_main ();
 
-  log_debug (port->dev, "%u", a->sw_if_index);
+  log_debug (port->dev, "removing secondary interface sw_if_index %u",
+	     a->sw_if_index);
 
   si = vnet_get_sw_interface_or_null (vnm, a->sw_if_index);
   if (!si)

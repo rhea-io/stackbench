@@ -13,7 +13,6 @@ src_dir="$(dirname "$(readlink -f "$0")")"
 host_arch=$(uname -m)
 arch=${host_arch}
 native_only=false
-prefix_path="/opt/vpp/external/${arch}"
 wipe=false
 verbose=false
 args=()
@@ -29,13 +28,19 @@ OPTIONS:
   --arch, -a              Cross-compile for specified target architecture (aarch64, riscv64, i386, ...)
   --build-dir, -b         Build directory
   --build-type, -t        Build type (release, debug, ...)
+  --crypto-engines, -E    Specify list of crypto engines to be built
+  --drivers, -D           Specify list of drivers to be built
   --help, -h              This help
   --install-dir, -i       Install directory
+  --minimal, -m           Minimal build (no drivers, plugins, tools, tests, crypto_engines)
   --native-only, -n       Only compile for Native CPU (no multiarch)
   --option, -o            Enable specific VPP options (fib8, fib16)
   --platform, -p          Specify target platform
-  --prefix, -r            Specify prefix path (default: $prefix_path)
+  --plugins, -P           Specify list of plugins to be built
+  --prefix, -r            Specify prefix path (default: /opt/vpp/external/<target-arch>)
   --sanitize, -s          Enable sanitizer (mem)
+  --tests, -S             Specify list of tests to be built
+  --tools, -T             Specify list of tools to be built
   --verbose, -v           Verbose output of this script
   --wipe, -w              Wipe whole repo (except startup.* files)
 __EOF__
@@ -92,6 +97,51 @@ while (( "$#" )); do
         exit 1
       fi
       ;;
+    -P|--plugins)
+      if [ -n "$2" ] && [ ${2:0:1} != "-" ]; then
+        plugins=$2
+        shift 2
+      else
+        echo "Error: Argument for $1 is missing" >&2
+        exit 1
+      fi
+      ;;
+    -D|--drivers)
+      if [ -n "$2" ] && [ ${2:0:1} != "-" ]; then
+        drivers=$2
+        shift 2
+      else
+        echo "Error: Argument for $1 is missing" >&2
+        exit 1
+      fi
+      ;;
+    -T|--tools)
+      if [ -n "$2" ] && [ ${2:0:1} != "-" ]; then
+        tools=$2
+        shift 2
+      else
+        echo "Error: Argument for $1 is missing" >&2
+        exit 1
+      fi
+      ;;
+    -S|--tests)
+      if [ -n "$2" ] && [ ${2:0:1} != "-" ]; then
+        tests=$2
+        shift 2
+      else
+        echo "Error: Argument for $1 is missing" >&2
+        exit 1
+      fi
+      ;;
+    -E|--crypto-engines)
+      if [ -n "$2" ] && [ ${2:0:1} != "-" ]; then
+        crypto_engines=$2
+        shift 2
+      else
+        echo "Error: Argument for $1 is missing" >&2
+        exit 1
+      fi
+      ;;
     -r|--prefix)
       if [ -n "$2" ] && [ ${2:0:1} != "-" ]; then
         prefix_path=$2
@@ -100,6 +150,17 @@ while (( "$#" )); do
         echo "Error: Argument for $1 is missing" >&2
         exit 1
       fi
+      ;;
+    -m|--minimal)
+      drivers=${drivers:-none}
+      plugins=${plugins:-none}
+      tools=${tools:-none}
+      tests=${tests:-none}
+      crypto_engines=${crypto_engines:-none}
+      args+=("-DVPP_BUILD_PYTHON_API=OFF")
+      args+=("-DVPP_API_TEST_BUILTIN=OFF")
+      args+=("-DVPP_BUILD_VCL=OFF")
+      shift 1
       ;;
     -n|--native-only)
       native_only=true
@@ -159,7 +220,7 @@ if [ "${arch}" != "${host_arch}" ] ; then
   args+=("-DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY")
 fi
 
-args+=("-DCMAKE_PREFIX_PATH=${prefix_path}")
+[[ -v prefix_path ]] && args+=("-DCMAKE_PREFIX_PATH=${prefix_path}")
 args+=("-DCMAKE_EXPORT_COMPILE_COMMANDS:BOOL=ON")
 args+=("-DCMAKE_INSTALL_PREFIX=${install_dir}")
 args+=("-DCMAKE_BUILD_TYPE:STRING=${build_type}")
@@ -168,6 +229,12 @@ args+=("-DVPP_PLATFORM=${platform}")
 $native_only && args+=("-DVPP_BUILD_NATIVE_ONLY:BOOL=ON")
 
 $wipe && git clean -fdx --exclude=startup.\*
+
+[[ -v plugins ]] && args+=("-DVPP_PLUGINS=${plugins}")
+[[ -v drivers ]] && args+=("-DVPP_DRIVERS=${drivers}")
+[[ -v tools ]] && args+=("-DVPP_TOOLS=${tools}")
+[[ -v tests ]] && args+=("-DVPP_TESTS=${tests}")
+[[ -v crypto_engines ]] && args+=("-DVPP_CRYPTO_ENGINES=${crypto_engines}")
 
 (
   $verbose && set -o xtrace

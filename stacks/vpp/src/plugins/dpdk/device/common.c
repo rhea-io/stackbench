@@ -1,16 +1,6 @@
-/* Modified for StackBench; see upstream.json.
+/*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/vnet.h>
@@ -41,7 +31,8 @@ static struct
   { RTE_ETH_TX_OFFLOAD_OUTER_IPV4_CKSUM, VNET_HW_IF_CAP_TX_IP4_OUTER_CKSUM },
   { RTE_ETH_TX_OFFLOAD_OUTER_UDP_CKSUM, VNET_HW_IF_CAP_TX_UDP_OUTER_CKSUM },
   { RTE_ETH_TX_OFFLOAD_TCP_TSO, VNET_HW_IF_CAP_TCP_GSO },
-  { RTE_ETH_TX_OFFLOAD_VXLAN_TNL_TSO, VNET_HW_IF_CAP_VXLAN_TNL_GSO }
+  { RTE_ETH_TX_OFFLOAD_VXLAN_TNL_TSO, VNET_HW_IF_CAP_VXLAN_TNL_GSO },
+  { RTE_ETH_TX_OFFLOAD_IPIP_TNL_TSO, VNET_HW_IF_CAP_IPIP_TNL_GSO }
 };
 
 void
@@ -53,8 +44,81 @@ dpdk_device_error (dpdk_device_t * xd, char *str, int rv)
 				  str, xd->port_id, rv, rte_strerror (rv));
 }
 
+static void
+dpdk_device_flow_warning (dpdk_device_t *xd, char *str, int rv)
+{
+  dpdk_log_warn ("Interface %U error %d: %s", format_dpdk_device_name, xd->device_index, rv,
+		 rte_strerror (rv));
+  dpdk_log_warn ("[%u] %s - type: %d, message: %s", xd->port_id, str, xd->last_flow_error.type,
+		 xd->last_flow_error.message);
+}
+
+/*
+ * Check for async flow offload support.
+ * The only way to tell, is to check if rte_flow_info_get and rte_flow_configure does not return
+ * -ENOTSUP.
+ */
+static void
+dpdk_device_configure_async_flow_offload (dpdk_device_t *xd)
+{
+  struct rte_flow_port_info flow_port_info = {};
+  struct rte_flow_queue_info flow_queue_info = {};
+  struct rte_flow_port_attr port_attr = {};
+  struct rte_flow_queue_attr queue_attr = {
+    .size = DPDK_DEFAULT_ASYNC_FLOW_QUEUE_SIZE,
+  };
+  const struct rte_flow_queue_attr *queue_attr_list[] = { &queue_attr };
+  int rv;
+
+  if (xd->flags & DPDK_DEVICE_FLAG_ASYNC_FLOW_OFFLOAD)
+    return;
+
+  rv = rte_flow_info_get (xd->port_id, &flow_port_info, &flow_queue_info, &xd->last_flow_error);
+  if (rv == -ENOTSUP)
+    {
+      return;
+    }
+  else if (rv)
+    {
+      dpdk_device_flow_warning (xd, "rte_flow_info_get", rv);
+      dpdk_log_warn ("[%u] disabling flow offload due to flow informations error", xd->port_id);
+      xd->supported_flow_actions = 0;
+      return;
+    }
+
+  if (DPDK_DEFAULT_ASYNC_FLOW_N_QUEUES > flow_port_info.max_nb_queues ||
+      DPDK_DEFAULT_ASYNC_FLOW_QUEUE_SIZE > flow_queue_info.max_size)
+    {
+      dpdk_log_warn ("[%u] async flow offload supported with max %u queues of size %u", xd->port_id,
+		     flow_port_info.max_nb_queues, flow_queue_info.max_size);
+      return;
+    }
+
+  /* at least one queue is needed, of size DPDK_DEFAULT_ASYNC_FLOW_QUEUE_SIZE for now */
+  rv = rte_flow_configure (xd->port_id, &port_attr, DPDK_DEFAULT_ASYNC_FLOW_N_QUEUES,
+			   queue_attr_list, &xd->last_flow_error);
+  if (rv == -ENOTSUP)
+    {
+      return;
+    }
+  else if (rv)
+    {
+      dpdk_device_flow_warning (xd, "rte_flow_configure", rv);
+      dpdk_log_warn ("[%u] disabling flow offload due to flow configure error", xd->port_id);
+      xd->supported_flow_actions = 0;
+      return;
+    }
+
+  dpdk_device_flag_set (xd, DPDK_DEVICE_FLAG_ASYNC_FLOW_OFFLOAD, 1);
+
+  dpdk_log_debug ("[%u] Async flow port info: %U", xd->port_id, format_dpdk_flow_port_info,
+		  &flow_port_info);
+  dpdk_log_debug ("[%u] Async flow queue info: %U", xd->port_id, format_dpdk_flow_queue_info,
+		  &flow_queue_info);
+}
+
 void
-dpdk_device_setup (dpdk_device_t * xd)
+dpdk_device_setup (dpdk_device_t *xd)
 {
   vlib_main_t *vm = vlib_get_main ();
   vnet_main_t *vnm = vnet_get_main ();
@@ -100,16 +164,14 @@ dpdk_device_setup (dpdk_device_t * xd)
       RTE_ETH_TX_OFFLOAD_OUTER_IPV4_CKSUM | RTE_ETH_TX_OFFLOAD_OUTER_UDP_CKSUM;
 
   if (xd->conf.disable_tx_checksum_offload == 0)
-    txo |= RTE_ETH_TX_OFFLOAD_IPV4_CKSUM | RTE_ETH_TX_OFFLOAD_TCP_CKSUM |
-	   RTE_ETH_TX_OFFLOAD_UDP_CKSUM;
+    txo |= RTE_ETH_TX_OFFLOAD_OUTER_IPV4_CKSUM |
+	   RTE_ETH_TX_OFFLOAD_OUTER_UDP_CKSUM | RTE_ETH_TX_OFFLOAD_IPV4_CKSUM |
+	   RTE_ETH_TX_OFFLOAD_TCP_CKSUM | RTE_ETH_TX_OFFLOAD_UDP_CKSUM;
 
   if (xd->conf.disable_multi_seg == 0)
     {
       txo |= RTE_ETH_TX_OFFLOAD_MULTI_SEGS;
       rxo |= RTE_ETH_RX_OFFLOAD_SCATTER;
-#if RTE_VERSION < RTE_VERSION_NUM(21, 11, 0, 0)
-      rxo |= DEV_RX_OFFLOAD_JUMBO_FRAME;
-#endif
     }
 
   if (xd->conf.enable_lro)
@@ -118,14 +180,13 @@ dpdk_device_setup (dpdk_device_t * xd)
   /* per-device offload config */
   if (xd->conf.enable_tso)
     txo |= RTE_ETH_TX_OFFLOAD_TCP_CKSUM | RTE_ETH_TX_OFFLOAD_TCP_TSO |
-	   RTE_ETH_TX_OFFLOAD_VXLAN_TNL_TSO;
+	   RTE_ETH_TX_OFFLOAD_VXLAN_TNL_TSO | RTE_ETH_TX_OFFLOAD_IPIP_TNL_TSO;
 
   if (xd->conf.disable_rx_scatter)
     rxo &= ~RTE_ETH_RX_OFFLOAD_SCATTER;
 
-  if (xd->conf.n_rx_queues > 1 && !xd->conf.disable_rss &&
-      xd->conf.rss_hf)
-    rxo |= RTE_ETH_RX_OFFLOAD_RSS_HASH;
+  if (xd->conf.disable_multi_seg && xd->conf.enable_mbuf_fast_free)
+    txo |= RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE;
 
   /* mask unsupported offloads */
   rxo &= dev_info.rx_offload_capa;
@@ -161,30 +222,15 @@ dpdk_device_setup (dpdk_device_t * xd)
 	}
     }
 
-#if RTE_VERSION < RTE_VERSION_NUM(21, 11, 0, 0)
-  if (rxo & DEV_RX_OFFLOAD_JUMBO_FRAME)
-    {
-      conf.rxmode.max_rx_pkt_len = dev_info.max_rx_pktlen;
-      xd->max_supported_frame_size = dev_info.max_rx_pktlen;
-    }
-  else
-    {
-      xd->max_supported_frame_size =
-	clib_min (1500 + xd->driver_frame_overhead, buf_sz);
-    }
-#else
   if (xd->conf.disable_multi_seg)
     xd->max_supported_frame_size = clib_min (dev_info.max_rx_pktlen, buf_sz);
   else
     xd->max_supported_frame_size = dev_info.max_rx_pktlen;
-#endif
 
   max_frame_size = clib_min (xd->max_supported_frame_size,
 			     ethernet_main.default_mtu + hi->frame_overhead);
 
-#if RTE_VERSION >= RTE_VERSION_NUM(21, 11, 0, 0)
   conf.rxmode.mtu = max_frame_size - xd->driver_frame_overhead;
-#endif
 
 retry:
   rv = rte_eth_dev_configure (xd->port_id, xd->conf.n_rx_queues,
@@ -194,11 +240,6 @@ retry:
       conf.intr_conf.rxq = 0;
       goto retry;
     }
-
-#if RTE_VERSION < RTE_VERSION_NUM(21, 11, 0, 0)
-  rte_eth_dev_set_mtu (xd->port_id,
-		       max_frame_size - xd->driver_frame_overhead);
-#endif
 
   hi->max_frame_size = 0;
   vnet_hw_interface_set_max_frame_size (vnm, xd->hw_if_index, max_frame_size);
@@ -251,6 +292,9 @@ retry:
 
   if (vec_len (xd->errors))
     goto error;
+
+  if (xd->supported_flow_actions != 0)
+    dpdk_device_configure_async_flow_offload (xd);
 
   xd->buffer_flags =
     (VLIB_BUFFER_TOTAL_LENGTH_VALID | VLIB_BUFFER_EXT_HDR_VALID);
@@ -441,8 +485,6 @@ dpdk_device_stop (dpdk_device_t * xd)
 		 xd->device_index);
 }
 
-void vl_api_force_rpc_call_main_thread (void *fp, u8 * data, u32 data_length);
-
 always_inline int
 dpdk_port_state_callback_inline (dpdk_portid_t port_id,
 				 enum rte_eth_event_type type, void *param)
@@ -488,12 +530,8 @@ dpdk_get_pci_device (const struct rte_eth_dev_info *info)
   const struct rte_bus *bus;
 
   bus = rte_bus_find_by_device (info->device);
-#if RTE_VERSION >= RTE_VERSION_NUM(22, 11, 0, 0)
   if (bus && !strcmp (rte_bus_name (bus), "pci"))
-#else
-  if (bus && !strcmp (bus->name, "pci"))
-#endif
-    return RTE_DEV_TO_PCI (info->device);
+    return RTE_BUS_DEVICE (info->device, struct rte_pci_device);
   else
     return NULL;
 }
@@ -506,21 +544,73 @@ dpdk_get_vmbus_device (const struct rte_eth_dev_info *info)
   const struct rte_bus *bus;
 
   bus = rte_bus_find_by_device (info->device);
-#if RTE_VERSION >= RTE_VERSION_NUM(22, 11, 0, 0)
   if (bus && !strcmp (rte_bus_name (bus), "vmbus"))
-#else
-  if (bus && !strcmp (bus->name, "vmbus"))
-#endif
     return container_of (info->device, struct rte_vmbus_device, device);
   else
     return NULL;
 }
 #endif /* __linux__ */
 
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */
+clib_error_t *
+dpdk_read_eeprom (vnet_main_t *vnm, vnet_hw_interface_t *hi,
+		  vnet_interface_eeprom_t **eeprom)
+{
+  dpdk_main_t *dm = &dpdk_main;
+  vnet_interface_main_t *im = &vnm->interface_main;
+  dpdk_device_t *xd;
+  vnet_device_class_t *dc;
+  struct rte_eth_dev_module_info mi = { 0 };
+  struct rte_dev_eeprom_info ei = { 0 };
+
+  dc = vec_elt_at_index (im->device_classes, hi->dev_class_index);
+  *eeprom = NULL;
+
+  if (dc->index != dpdk_device_class.index)
+    {
+      return clib_error_return (0, "Interface %v is not a DPDK interface",
+				hi->name);
+    }
+
+  if (hi->dev_instance >= vec_len (dm->devices))
+    {
+      return clib_error_return (0, "Invalid device instance %u",
+				hi->dev_instance);
+    }
+
+  xd = vec_elt_at_index (dm->devices, hi->dev_instance);
+
+  /* Get module info */
+  if (rte_eth_dev_get_module_info (xd->port_id, &mi) != 0)
+    {
+      return clib_error_return (
+	0, "Module info not available for interface %v", hi->name);
+    }
+  if (mi.eeprom_len > 1024)
+    {
+      return clib_error_return (0, "EEPROM invalid length: %u bytes",
+				mi.eeprom_len);
+    }
+
+  /* Allocate EEPROM structure */
+  *eeprom = clib_mem_alloc (sizeof (vnet_interface_eeprom_t));
+  if (!*eeprom)
+    {
+      return clib_error_return (0, "Memory allocation failed");
+    }
+
+  /* Get EEPROM data */
+  ei.length = mi.eeprom_len;
+  ei.data = (*eeprom)->eeprom_raw;
+
+  if (rte_eth_dev_get_module_eeprom (xd->port_id, &ei) != 0)
+    {
+      clib_mem_free (*eeprom);
+      *eeprom = NULL;
+      return clib_error_return (0, "EEPROM read error for interface %v",
+				hi->name);
+    }
+
+  (*eeprom)->eeprom_len = mi.eeprom_len;
+  (*eeprom)->eeprom_type = mi.type;
+  return 0;
+}

@@ -1,41 +1,9 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * cli.c: command line interface
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* cli.c: command line interface */
 
 #include <vlib/vlib.h>
 #include <vlib/stats/stats.h>
@@ -806,11 +774,9 @@ show_memory_usage (vlib_main_t * vm,
 {
   clib_mem_main_t *mm = &clib_mem_main;
   int verbose __attribute__ ((unused)) = 0;
-  int api_segment = 0, stats_segment = 0, main_heap = 0, numa_heaps = 0;
+  int api_segment = 0, stats_segment = 0, main_heap = 0;
   int map = 0;
   clib_error_t *error;
-  u32 index = 0;
-  int i;
   uword clib_mem_trace_enable_disable (uword enable);
   uword was_enabled;
 
@@ -825,8 +791,6 @@ show_memory_usage (vlib_main_t * vm,
 	stats_segment = 1;
       else if (unformat (input, "main-heap"))
 	main_heap = 1;
-      else if (unformat (input, "numa-heaps"))
-	numa_heaps = 1;
       else if (unformat (input, "map"))
 	map = 1;
       else
@@ -837,10 +801,15 @@ show_memory_usage (vlib_main_t * vm,
 	}
     }
 
-  if ((api_segment + stats_segment + main_heap + numa_heaps + map) == 0)
-    return clib_error_return
-      (0, "Need one of api-segment, stats-segment, main-heap, numa-heaps "
-       "or map");
+  if ((api_segment + stats_segment + main_heap + map) == 0)
+    {
+      was_enabled = clib_mem_trace_enable_disable (0);
+      vec_foreach_pointer (h, clib_mem_main.heaps)
+	vlib_cli_output (vm, "%U\n\n", format_clib_mem_heap, h, 1);
+
+      clib_mem_trace_enable_disable (was_enabled);
+      return 0;
+    }
 
   if (api_segment)
     {
@@ -883,41 +852,13 @@ show_memory_usage (vlib_main_t * vm,
   {
     if (main_heap)
       {
-	/*
-	 * Note: the foreach_vlib_main causes allocator traffic,
-	 * so shut off tracing before we go there...
-	 */
 	was_enabled = clib_mem_trace_enable_disable (0);
 
-	foreach_vlib_main ()
-	  {
-	    vlib_cli_output (vm, "%sThread %d %s\n", index ? "\n" : "", index,
-			     vlib_worker_threads[index].name);
-	    vlib_cli_output (vm, "  %U\n", format_clib_mem_heap,
-			     mm->per_cpu_mheaps[index], verbose);
-	    index++;
-	  }
+	vlib_cli_output (vm, "  %U\n", format_clib_mem_heap, mm->main_heap,
+			 verbose);
 
 	/* Restore the trace flag */
 	clib_mem_trace_enable_disable (was_enabled);
-      }
-    if (numa_heaps)
-      {
-	for (i = 0; i < ARRAY_LEN (mm->per_numa_mheaps); i++)
-	  {
-	    if (mm->per_numa_mheaps[i] == 0)
-	      continue;
-	    if (mm->per_numa_mheaps[i] == mm->per_cpu_mheaps[i])
-	      {
-		vlib_cli_output (vm, "Numa %d uses the main heap...", i);
-		continue;
-	      }
-	    was_enabled = clib_mem_trace_enable_disable (0);
-
-	    vlib_cli_output (vm, "Numa %d:", i);
-	    vlib_cli_output (vm, "  %U\n", format_clib_mem_heap,
-			     mm->per_numa_mheaps[index], verbose);
-	  }
       }
     if (map)
       {
@@ -930,7 +871,7 @@ show_memory_usage (vlib_main_t * vm,
 		    "StartAddr", "size", "FD", "PageSz", "Pages");
 	while ((numa = vlib_mem_get_next_numa_node (numa)) != -1)
 	  s = format (s, " Numa%u", numa);
-	s = format (s, " NotMap");
+	s = format (s, " NotPop");
 	s = format (s, " Name");
 	vlib_cli_output (vm, "%v", s);
 	vec_reset_length (s);
@@ -954,7 +895,7 @@ show_memory_usage (vlib_main_t * vm,
 			hdr->num_pages);
 	    while ((numa = vlib_mem_get_next_numa_node (numa)) != -1)
 	      s = format (s, "%6lu", stats.per_numa[numa]);
-	    s = format (s, "%7lu", stats.not_mapped);
+	    s = format (s, "%7lu", stats.not_populated);
 	    s = format (s, " %s", hdr->name);
 	    vlib_cli_output (vm, "%v", s);
 	    vec_reset_length (s);
@@ -968,7 +909,7 @@ show_memory_usage (vlib_main_t * vm,
 VLIB_CLI_COMMAND (show_memory_usage_command, static) = {
   .path = "show memory",
   .short_help = "show memory [api-segment][stats-segment][verbose]\n"
-		"            [numa-heaps][map][main-heap]",
+		"            [map][main-heap]",
   .function = show_memory_usage,
 };
 
@@ -980,8 +921,8 @@ show_cpu (vlib_main_t * vm, unformat_input_t * input,
   _("Model name", "%U", format_cpu_model_name);
   _("Microarch model (family)", "%U", format_cpu_uarch);
   _("Flags", "%U", format_cpu_flags);
-  _("Base frequency", "%.2f GHz",
-    ((f64) vm->clib_time.clocks_per_second) * 1e-9);
+  _ ("Base frequency", "%.4f GHz",
+     ((f64) vm->clib_time.clocks_per_second) * 1e-9);
 #undef _
   return 0;
 }
@@ -1008,13 +949,11 @@ enable_disable_memory_trace (vlib_main_t * vm,
 			     unformat_input_t * input,
 			     vlib_cli_command_t * cmd)
 {
-  clib_mem_main_t *mm = &clib_mem_main;
   unformat_input_t _line_input, *line_input = &_line_input;
   int enable = 1;
   int api_segment = 0;
   int stats_segment = 0;
   int main_heap = 0;
-  u32 numa_id = ~0;
   void *oldheap;
 
   if (!unformat_user (input, unformat_line_input, line_input))
@@ -1030,8 +969,6 @@ enable_disable_memory_trace (vlib_main_t * vm,
 	stats_segment = 1;
       else if (unformat (line_input, "main-heap"))
 	main_heap = 1;
-      else if (unformat (line_input, "numa-heap %d", &numa_id))
-	;
       else
 	{
 	  unformat_free (line_input);
@@ -1040,12 +977,11 @@ enable_disable_memory_trace (vlib_main_t * vm,
     }
   unformat_free (line_input);
 
-  if ((api_segment + stats_segment + main_heap + (enable == 0)
-       + (numa_id != ~0)) == 0)
+  if ((api_segment + stats_segment + main_heap + (enable == 0)) == 0)
     {
-      return clib_error_return
-	(0, "Need one of main-heap, stats-segment, api-segment,\n"
-	 "numa-heap <nn> or disable");
+      return clib_error_return (
+	0, "Need one of main-heap, stats-segment, api-segment,\n"
+	   "or disable");
     }
 
   /* Turn off current trace, if any */
@@ -1089,23 +1025,6 @@ enable_disable_memory_trace (vlib_main_t * vm,
       clib_mem_trace (main_heap);
     }
 
-  if (numa_id != ~0)
-    {
-      if (numa_id >= ARRAY_LEN (mm->per_numa_mheaps))
-	return clib_error_return (0, "Numa %d out of range", numa_id);
-      if (mm->per_numa_mheaps[numa_id] == 0)
-	return clib_error_return (0, "Numa %d heap not active", numa_id);
-
-      if (mm->per_numa_mheaps[numa_id] == clib_mem_get_heap ())
-	return clib_error_return (0, "Numa %d uses the main heap...",
-				  numa_id);
-      current_traced_heap = mm->per_numa_mheaps[numa_id];
-      oldheap = clib_mem_set_heap (current_traced_heap);
-      clib_mem_trace (1);
-      clib_mem_set_heap (oldheap);
-    }
-
-
   return 0;
 }
 
@@ -1122,7 +1041,7 @@ save_memory_trace (vlib_main_t *vm, unformat_input_t *input,
 {
   char *file, *chroot_file;
   uword was_enabled;
-  mheap_trace_t *t, *mem_traces = 0;
+  clib_mem_trace_t *t, *mem_traces = 0;
   u8 *tmp;
   cJSON *traces, *trace, *traceback, *symbol;
   int i;
@@ -1486,6 +1405,17 @@ vlib_cli_command_is_empty (vlib_cli_command_t * c)
   return (c->long_help == 0 && c->short_help == 0 && c->function == 0);
 }
 
+void
+vlib_cli_command_registration_helper (vlib_cli_command_t *x)
+{
+  vlib_global_main_t *vgm = vlib_get_global_main ();
+  vlib_cli_main_t *cm = &vgm->cli_main;
+  x->next_cli_command = cm->cli_command_registrations;
+  cm->cli_command_registrations = x;
+  if (cm->command_index_by_path)
+    vlib_cli_register (vgm->vlib_mains[0], x);
+}
+
 clib_error_t *
 vlib_cli_register (vlib_main_t * vm, vlib_cli_command_t * c)
 {
@@ -1638,7 +1568,7 @@ event_logger_trace_command_fn (vlib_main_t * vm,
 {
   unformat_input_t _line_input, *line_input = &_line_input;
   int enable = 1;
-  int api = 0, cli = 0, barrier = 0, dispatch = 0, circuit = 0;
+  int api = 0, cli = 0, barrier = 0, dispatch = 0, circuit = 0, tw_expiration = 0;
   u32 circuit_node_index;
 
   if (!unformat_user (input, unformat_line_input, line_input))
@@ -1650,6 +1580,8 @@ event_logger_trace_command_fn (vlib_main_t * vm,
 	api = 1;
       else if (unformat (line_input, "dispatch"))
 	dispatch = 1;
+      else if (unformat (line_input, "timers"))
+	tw_expiration = 1;
       else if (unformat (line_input, "circuit-node %U",
 			 unformat_vlib_node, vm, &circuit_node_index))
 	circuit = 1;
@@ -1659,7 +1591,11 @@ event_logger_trace_command_fn (vlib_main_t * vm,
 	barrier = 1;
       else if (unformat (line_input, "disable"))
 	enable = 0;
+      else if (unformat (line_input, "off"))
+	enable = 0;
       else if (unformat (line_input, "enable"))
+	enable = 1;
+      else if (unformat (line_input, "on"))
 	enable = 1;
       else
 	break;
@@ -1671,6 +1607,7 @@ event_logger_trace_command_fn (vlib_main_t * vm,
   vm->elog_trace_cli_commands = cli ? enable : vm->elog_trace_cli_commands;
   vm->elog_trace_graph_dispatch = dispatch ?
     enable : vm->elog_trace_graph_dispatch;
+  vm->elog_trace_tw_expiration = tw_expiration ? enable : vm->elog_trace_tw_expiration;
   vm->elog_trace_graph_circuit = circuit ?
     enable : vm->elog_trace_graph_circuit;
   vlib_worker_threads->barrier_elog_enabled =
@@ -1685,7 +1622,7 @@ event_logger_trace_command_fn (vlib_main_t * vm,
    */
   if (dispatch || circuit)
     {
-      elog_main_t *em = &vlib_global_main.elog_main;
+      elog_main_t *em = vlib_get_elog_main ();
 
       em->n_total_events_disable_limit =
 	em->n_total_events + vec_len (em->event_ring);
@@ -1705,6 +1642,7 @@ print_status:
   vlib_cli_output
     (vm, "    Graph Dispatch: %s",
      vm->elog_trace_graph_dispatch ? "on" : "off");
+  vlib_cli_output (vm, "    Timing Wheel: %s", vm->elog_trace_tw_expiration ? "on" : "off");
   vlib_cli_output
     (vm, "    Graph Circuit: %s",
      vm->elog_trace_graph_circuit ? "on" : "off");
@@ -1728,13 +1666,12 @@ print_status:
  * event-logger trace dispatch
  * event-logger trace circuit-node ethernet-input
  * @cliend
- * @cliexcmd{event-logger trace [api][cli][barrier][disable]}
+ * @cliexcmd{event-logger trace [api][cli][dispatch][timers][barrier][disable]}
 ?*/
-VLIB_CLI_COMMAND (event_logger_trace_command, static) =
-{
+VLIB_CLI_COMMAND (event_logger_trace_command, static) = {
   .path = "event-logger trace",
-  .short_help = "event-logger trace [api][cli][barrier][dispatch]\n"
-  "[circuit-node <name> e.g. ethernet-input][disable]",
+  .short_help = "event-logger trace [api][cli][dispatch][tw_timer][barrier][dispatch]\n"
+		"[circuit-node <name> e.g. ethernet-input][disable]",
   .function = event_logger_trace_command_fn,
 };
 
@@ -1975,11 +1912,3 @@ vlib_cli_init (vlib_main_t * vm)
 }
 
 VLIB_INIT_FUNCTION (vlib_cli_init);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

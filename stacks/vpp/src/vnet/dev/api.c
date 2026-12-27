@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2023 Cisco Systems, Inc.
+ * Copyright (c) 2023-2026 Cisco Systems, Inc.
  */
 
 #include "vppinfra/pool.h"
@@ -9,6 +9,7 @@
 #include <vnet/dev/counters.h>
 #include <vnet/dev/log.h>
 #include <vnet/dev/api.h>
+#include <vppinfra/error.h>
 
 VLIB_REGISTER_LOG_CLASS (dev_log, static) = {
   .class_name = "dev",
@@ -39,6 +40,7 @@ vnet_dev_api_attach (vlib_main_t *vm, vnet_dev_api_attach_args_t *args)
   vnet_dev_bus_t *bus;
   vnet_dev_driver_t *driver;
   void *bus_dev_info = 0;
+  u64 probe_handle = 0;
   u8 *dev_desc = 0;
 
   log_debug (0, "%s driver %s flags '%U' args '%v'", args->device_id,
@@ -69,9 +71,18 @@ vnet_dev_api_attach (vlib_main_t *vm, vnet_dev_api_attach_args_t *args)
       if (args->driver_name[0] &&
 	  strcmp (args->driver_name, driver->registration->name))
 	continue;
-      if (driver->ops.probe &&
-	  (dev_desc = driver->ops.probe (vm, bus->index, bus_dev_info)))
-	break;
+      if (driver->ops.probe)
+	{
+	  vnet_dev_probe_args_t pa = {
+	    .bus_index = bus->index,
+	    .device_info = bus_dev_info,
+	  };
+	  if ((dev_desc = driver->ops.probe (vm, &pa)))
+	    {
+	      probe_handle = pa.probe_handle;
+	      break;
+	    }
+	}
     }
 
   if (!dev_desc)
@@ -89,17 +100,21 @@ vnet_dev_api_attach (vlib_main_t *vm, vnet_dev_api_attach_args_t *args)
       goto done;
     }
   dev->description = dev_desc;
+  dev->probe_handle = probe_handle;
 
-  if (driver->registration->args)
-    for (vnet_dev_arg_t *a = driver->registration->args;
-	 a->type != VNET_DEV_ARG_END; a++)
-      vec_add1 (dev->args, *a);
+  if (driver->registration->device.args)
+    dev->args = clib_args_init (driver->registration->device.args);
 
   if (args->args)
     {
-      if ((rv = vnet_dev_arg_parse (vm, dev, dev->args, args->args)) !=
-	  VNET_DEV_OK)
-	goto done;
+      clib_error_t *err = clib_args_parse (dev->args, args->args);
+      if (err)
+	{
+	  log_err (dev, "%U", format_clib_error, err);
+	  clib_error_free (err);
+	  rv = VNET_DEV_ERR_INVALID_ARG;
+	  goto done;
+	}
     }
 
   if ((args->flags.e & VNET_DEV_F_NO_STATS) == 0)
@@ -139,12 +154,12 @@ vnet_dev_api_reset (vlib_main_t *vm, vnet_dev_api_reset_args_t *args)
 {
   vnet_dev_t *dev = vnet_dev_by_id (args->device_id);
 
-  log_debug (dev, "detach");
+  log_debug (dev, "reset");
 
   if (!dev)
     return VNET_DEV_ERR_NOT_FOUND;
 
-  if (dev->ops.reset)
+  if (dev->ops.reset == 0)
     return VNET_DEV_ERR_NOT_SUPPORTED;
 
   return vnet_dev_process_call_op (vm, dev, vnet_dev_reset);
@@ -187,9 +202,13 @@ vnet_dev_api_create_port_if (vlib_main_t *vm,
 
   if (args->args)
     {
-      rv = vnet_dev_arg_parse (vm, dev, port->args, args->args);
-      if (rv != VNET_DEV_OK)
-	return rv;
+      clib_error_t *err = clib_args_parse (port->args, args->args);
+      if (err)
+	{
+	  log_err (dev, "%U", format_clib_error, err);
+	  clib_error_free (err);
+	  return VNET_DEV_ERR_INVALID_ARG;
+	}
     }
 
   default_is_intr_mode = (args->flags.e & VNET_DEV_PORT_F_INTERRUPT_MODE) != 0;
@@ -197,6 +216,31 @@ vnet_dev_api_create_port_if (vlib_main_t *vm,
     {
       log_err (dev, "interrupt mode requested and port doesn't support it");
       return VNET_DEV_ERR_NOT_SUPPORTED;
+    }
+
+  if (args->flags.e & VNET_DEV_PORT_F_QUEUE_PER_THREAD)
+    args->rx_queue_assignment = VNET_DEV_RX_QUEUE_ASSIGNMENT_QUEUE_PER_THREAD;
+
+  switch (args->rx_queue_assignment)
+    {
+    case VNET_DEV_RX_QUEUE_ASSIGNMENT_ROUND_ROBIN:
+      break;
+    case VNET_DEV_RX_QUEUE_ASSIGNMENT_QUEUE_PER_THREAD:
+      if (args->num_rx_queues > n_threads)
+	return VNET_DEV_ERR_INVALID_NUM_RX_QUEUES;
+      if (args->num_tx_queues > n_threads)
+	return VNET_DEV_ERR_INVALID_NUM_TX_QUEUES;
+      if (args->num_rx_queues == 0)
+	args->num_rx_queues = n_threads;
+      if (args->num_tx_queues == 0)
+	args->num_tx_queues = n_threads;
+      break;
+    case VNET_DEV_RX_QUEUE_ASSIGNMENT_MAIN_THREAD_ONLY:
+      if (args->num_rx_queues && args->num_rx_queues != 1)
+	return VNET_DEV_ERR_INVALID_NUM_RX_QUEUES;
+      break;
+    default:
+      return VNET_DEV_ERR_INVALID_ARG;
     }
 
   if (args->num_rx_queues)
@@ -240,6 +284,7 @@ vnet_dev_api_create_port_if (vlib_main_t *vm,
   clib_memcpy (a.name, args->intf_name, sizeof (a.name));
   a.default_is_intr_mode = default_is_intr_mode;
   a.consistent_qp = (args->flags.n & VNET_DEV_PORT_F_CONSISTENT_QP) != 0;
+  a.rx_queue_assignment = args->rx_queue_assignment;
 
   rv = vnet_dev_process_call_port_op_with_ptr (vm, port,
 					       vnet_dev_port_if_create, &a);
@@ -333,4 +378,45 @@ vnet_dev_api_port_del_sec_if (vlib_main_t *vm,
   return vnet_dev_process_call_port_op_with_ptr (
     vm, port, vnet_dev_port_del_sec_if,
     &(vnet_dev_port_del_sec_if_args_t){ .sw_if_index = args->sw_if_index });
+}
+
+vnet_dev_rv_t
+vnet_dev_api_port_set_rss_config (vlib_main_t *vm, vnet_dev_api_port_set_rss_config_args_t *args)
+{
+  vnet_dev_port_t *port = 0;
+  vnet_dev_t *dev = vnet_dev_by_index (args->dev_index);
+  vnet_dev_rv_t rv = VNET_DEV_OK;
+  vnet_dev_port_cfg_change_req_t req = {
+    .type = VNET_DEV_PORT_CFG_SET_RSS_CONFIG,
+    .rss_config = args->rss_config,
+  };
+
+  if (!dev)
+    return VNET_DEV_ERR_UNKNOWN_DEVICE;
+
+  if (args->rss_config.set_key)
+    log_debug (dev, "port %u RSS key %U", args->port_id, format_hex_bytes_no_wrap,
+	       args->rss_config.key, args->rss_config.key_len);
+  if (args->rss_config.set_lut)
+    log_debug (dev, "port %u RSS LUT with %u entries", args->port_id, args->rss_config.lut_len);
+
+  port = vnet_dev_get_port_by_id (dev, args->port_id);
+  if (!port)
+    return VNET_DEV_ERR_UNKNOWN_DEVICE;
+
+  rv = vnet_dev_port_cfg_change_req_validate (vm, port, &req);
+  if (rv != VNET_DEV_OK)
+    {
+      log_err (dev, "RSS configuration is invalid");
+      return rv;
+    }
+
+  rv = vnet_dev_process_port_cfg_change_req (vm, port, &req);
+  if (rv != VNET_DEV_OK)
+    {
+      log_err (dev, "device failed to set RSS configuration");
+      return rv;
+    }
+
+  return rv;
 }

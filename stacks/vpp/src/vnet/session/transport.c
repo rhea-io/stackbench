@@ -1,21 +1,13 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/session/transport.h>
 #include <vnet/session/session.h>
+#include <vnet/ip/icmp4.h>
 #include <vnet/fib/fib.h>
+#include <vnet/udp/udp.h>
 
 /**
  * Per-type vector of transport protocol virtual function tables
@@ -40,6 +32,7 @@ typedef struct transport_main_
   u16 port_allocator_max_src_port;
   u8 lcl_endpts_cleanup_pending;
   clib_spinlock_t local_endpoints_lock;
+  uword *alpn_proto_by_str;
 } transport_main_t;
 
 static transport_main_t tp_main;
@@ -84,7 +77,7 @@ format_transport_flags (u8 *s, va_list *args)
   transport_connection_flags_t flags;
   int i, last = -1;
 
-  flags = va_arg (*args, transport_connection_flags_t);
+  flags = va_arg (*args, u32);
 
   for (i = 0; i < TRANSPORT_CONNECTION_N_FLAGS; i++)
     if (flags & (1 << i))
@@ -107,8 +100,8 @@ format_transport_connection (u8 * s, va_list * args)
   u32 transport_proto = va_arg (*args, u32);
   u32 conn_index = va_arg (*args, u32);
   clib_thread_index_t thread_index = va_arg (*args, u32);
-  u32 verbose = va_arg (*args, u32);
-  transport_proto_vft_t *tp_vft;
+  transport_fmt_req_t fmt = { .as_u32 = va_arg (*args, u32) };
+  const transport_proto_vft_t *tp_vft;
   transport_connection_t *tc;
   u32 indent;
 
@@ -116,17 +109,16 @@ format_transport_connection (u8 * s, va_list * args)
   if (!tp_vft)
     return s;
 
-  s = format (s, "%U", tp_vft->format_connection, conn_index, thread_index,
-	      verbose);
+  s = format (s, "%U", tp_vft->format_connection, conn_index, thread_index, fmt.as_u32);
   tc = tp_vft->get_connection (conn_index, thread_index);
-  if (tc && verbose > 1)
+  if (tc && fmt.transport_detail)
     {
       indent = format_get_indent (s) + 1;
       if (transport_connection_is_tx_paced (tc))
 	s = format (s, "%Upacer: %U\n", format_white_space, indent,
 		    format_transport_pacer, &tc->pacer, tc->thread_index);
       s = format (s, "%Utransport: flags: %U\n", format_white_space, indent,
-		  format_transport_flags, tc->flags);
+		  format_transport_flags, (u32) tc->flags);
     }
   return s;
 }
@@ -135,13 +127,28 @@ u8 *
 format_transport_listen_connection (u8 * s, va_list * args)
 {
   u32 transport_proto = va_arg (*args, u32);
-  transport_proto_vft_t *tp_vft;
+  u32 conn_index = va_arg (*args, u32);
+  clib_thread_index_t thread_index = va_arg (*args, u32);
+  transport_fmt_req_t fmt = { .as_u32 = va_arg (*args, u32) };
+  const transport_proto_vft_t *tp_vft;
+  transport_connection_t *tc;
+  u32 indent;
 
   tp_vft = transport_protocol_get_vft (transport_proto);
   if (!tp_vft)
     return s;
 
-  s = (tp_vft->format_listener) (s, args);
+  s = format (s, "%U", tp_vft->format_listener, conn_index, thread_index, fmt.as_u32);
+  tc = tp_vft->get_listener ? tp_vft->get_listener (conn_index) : 0;
+  if (tc && fmt.transport_detail)
+    {
+      indent = format_get_indent (s) + 1;
+      if (transport_connection_is_tx_paced (tc))
+	s = format (s, "%Upacer: %U\n", format_white_space, indent, format_transport_pacer,
+		    &tc->pacer, tc->thread_index);
+      s = format (s, "%Utransport: flags: %U\n", format_white_space, indent, format_transport_flags,
+		  (u32) tc->flags);
+    }
   return s;
 }
 
@@ -149,13 +156,28 @@ u8 *
 format_transport_half_open_connection (u8 * s, va_list * args)
 {
   u32 transport_proto = va_arg (*args, u32);
-  transport_proto_vft_t *tp_vft;
+  u32 conn_index = va_arg (*args, u32);
+  clib_thread_index_t thread_index = va_arg (*args, u32);
+  transport_fmt_req_t fmt = { .as_u32 = va_arg (*args, u32) };
+  const transport_proto_vft_t *tp_vft;
+  transport_connection_t *tc;
+  u32 indent;
 
   tp_vft = transport_protocol_get_vft (transport_proto);
   if (!tp_vft)
     return s;
 
-  s = (tp_vft->format_half_open) (s, args);
+  s = format (s, "%U", tp_vft->format_half_open, conn_index, thread_index, fmt.as_u32);
+  tc = tp_vft->get_half_open ? tp_vft->get_half_open (conn_index) : 0;
+  if (tc && fmt.transport_detail)
+    {
+      indent = format_get_indent (s) + 1;
+      if (transport_connection_is_tx_paced (tc))
+	s = format (s, "%Upacer: %U\n", format_white_space, indent, format_transport_pacer,
+		    &tc->pacer, tc->thread_index);
+      s = format (s, "%Utransport: flags: %U\n", format_white_space, indent, format_transport_flags,
+		  (u32) tc->flags);
+    }
   return s;
 }
 
@@ -322,12 +344,118 @@ transport_register_new_protocol (const transport_proto_vft_t * vft,
   return transport_proto;
 }
 
+static transport_proto_t
+transport_proto_from_ip_proto (u8 ip_proto)
+{
+  switch (ip_proto)
+    {
+    case IP_PROTOCOL_TCP:
+      return TRANSPORT_PROTO_TCP;
+    case IP_PROTOCOL_UDP:
+      return TRANSPORT_PROTO_UDP;
+    default:
+      return TRANSPORT_PROTO_NONE;
+    }
+}
+
+#define foreach_transport_icmp_dest_unreachable_error                         \
+  _ (RECEIVED, received, WARN, "received ICMPs")
+
+static vlib_error_desc_t transport_icmp_unreach_error[] = {
+#define _(f, n, s, d) { #n, d, VL_COUNTER_SEVERITY_##s },
+  foreach_transport_icmp_dest_unreachable_error
+#undef _
+};
+
+enum _transport_icmp_unreach_error
+{
+#define _(f, n, s, d) TRANSPORT_ICMP_UNREACH_ERROR_##f,
+  foreach_transport_icmp_dest_unreachable_error
+#undef _
+};
+
+/* 4 bytes of ICMP header & 4 reserved */
+#define ICMP_HEADER_SIZE 8
+
+static uword
+transport_icmp_dest_unreachable (vlib_main_t *vm, vlib_node_runtime_t *node,
+				 vlib_frame_t *frame)
+{
+  u32 n_left_from, *from;
+  vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b;
+
+  from = vlib_frame_vector_args (frame);
+  n_left_from = frame->n_vectors;
+  vlib_get_buffers (vm, from, bufs, n_left_from);
+
+  b = bufs;
+
+  vlib_node_increment_counter (
+    vm, node->node_index, TRANSPORT_ICMP_UNREACH_ERROR_RECEIVED, n_left_from);
+
+  while (n_left_from > 0)
+    {
+      u16 *src_port, *dst_port;
+      icmp46_header_t *icmp0;
+      ip4_header_t *ip0, *ip1;
+      session_t *s0;
+
+      if (n_left_from > 1)
+	{
+	  vlib_prefetch_buffer_header (b[1], LOAD);
+	  CLIB_PREFETCH (b[1]->data, CLIB_CACHE_LINE_BYTES, LOAD);
+	}
+
+      ip0 = vlib_buffer_get_current (b[0]);
+      icmp0 = ip4_next_header (ip0);
+
+      vlib_buffer_advance (b[0], ip4_header_bytes (ip0) + ICMP_HEADER_SIZE);
+      ip1 = vlib_buffer_get_current (b[0]);
+      src_port = (u16 *) ip4_next_header (ip1);
+      dst_port = src_port + 1;
+      s0 = session_lookup_safe4 (
+	vnet_buffer (b[0])->ip.fib_index, &ip0->dst_address, &ip0->src_address,
+	*src_port, *dst_port, transport_proto_from_ip_proto (ip1->protocol));
+      if (s0)
+	{
+	  /* direct calls here since vft used only for N to S notifications
+	   */
+	  switch (session_get_transport_proto (s0))
+	    {
+	    case TRANSPORT_PROTO_UDP:
+	      udp_connection_handle_icmp (session_get_transport (s0),
+					  icmp0->type, icmp0->code);
+	      break;
+	    default:
+	      if (CLIB_DEBUG > 0)
+		clib_warning ("transport handler unimplemented!");
+	      break;
+	    }
+	}
+
+      b += 1;
+      n_left_from -= 1;
+    }
+
+  vlib_buffer_free (vm, from, frame->n_vectors);
+
+  return frame->n_vectors;
+}
+
+VLIB_REGISTER_NODE (transport_icmp_dest_unreachable_node) = {
+  .function = transport_icmp_dest_unreachable,
+  .name = "transport-icmp-dest-unreachable",
+  .vector_size = sizeof (u32),
+  .error_counters = transport_icmp_unreach_error,
+  .n_errors = ARRAY_LEN (transport_icmp_unreach_error),
+};
+
 /**
  * Get transport virtual function table
  *
  * @param type - session type (not protocol type)
  */
-transport_proto_vft_t *
+const transport_proto_vft_t *
 transport_protocol_get_vft (transport_proto_t transport_proto)
 {
   if (transport_proto >= vec_len (tp_vfts))
@@ -366,6 +494,15 @@ transport_connect (transport_proto_t tp, transport_endpoint_cfg_t * tep)
   if (PREDICT_FALSE (!tp_vfts[tp].connect))
     return SESSION_E_TRANSPORT_NO_REG;
   return tp_vfts[tp].connect (tep);
+}
+
+int
+transport_connect_stream (transport_proto_t tp, transport_endpoint_cfg_t *tep,
+			  session_t *stream_session, u32 *conn_index)
+{
+  if (PREDICT_FALSE (!tp_vfts[tp].connect_stream))
+    return SESSION_E_TRANSPORT_NO_REG;
+  return tp_vfts[tp].connect_stream (tep, stream_session, conn_index);
 }
 
 void
@@ -412,50 +549,53 @@ transport_protocol_is_cl (transport_proto_t tp)
 }
 
 always_inline void
-default_get_transport_endpoint (transport_connection_t * tc,
-				transport_endpoint_t * tep, u8 is_lcl)
+default_get_transport_endpoint (transport_connection_t *tc,
+				transport_endpoint_t *tep_rmt,
+				transport_endpoint_t *tep_lcl)
 {
-  if (is_lcl)
+  if (tep_lcl)
     {
-      tep->port = tc->lcl_port;
-      tep->is_ip4 = tc->is_ip4;
-      clib_memcpy_fast (&tep->ip, &tc->lcl_ip, sizeof (tc->lcl_ip));
+      tep_lcl->port = tc->lcl_port;
+      tep_lcl->is_ip4 = tc->is_ip4;
+      clib_memcpy_fast (&tep_lcl->ip, &tc->lcl_ip, sizeof (tc->lcl_ip));
     }
-  else
+  if (tep_rmt)
     {
-      tep->port = tc->rmt_port;
-      tep->is_ip4 = tc->is_ip4;
-      clib_memcpy_fast (&tep->ip, &tc->rmt_ip, sizeof (tc->rmt_ip));
+      tep_rmt->port = tc->rmt_port;
+      tep_rmt->is_ip4 = tc->is_ip4;
+      clib_memcpy_fast (&tep_rmt->ip, &tc->rmt_ip, sizeof (tc->rmt_ip));
     }
 }
 
 void
 transport_get_endpoint (transport_proto_t tp, u32 conn_index,
 			clib_thread_index_t thread_index,
-			transport_endpoint_t *tep, u8 is_lcl)
+			transport_endpoint_t *tep_rmt,
+			transport_endpoint_t *tep_lcl)
 {
   if (tp_vfts[tp].get_transport_endpoint)
-    tp_vfts[tp].get_transport_endpoint (conn_index, thread_index, tep,
-					is_lcl);
+    tp_vfts[tp].get_transport_endpoint (conn_index, thread_index, tep_rmt,
+					tep_lcl);
   else
     {
       transport_connection_t *tc;
       tc = transport_get_connection (tp, conn_index, thread_index);
-      default_get_transport_endpoint (tc, tep, is_lcl);
+      default_get_transport_endpoint (tc, tep_rmt, tep_lcl);
     }
 }
 
 void
 transport_get_listener_endpoint (transport_proto_t tp, u32 conn_index,
-				 transport_endpoint_t * tep, u8 is_lcl)
+				 transport_endpoint_t *tep_rmt,
+				 transport_endpoint_t *tep_lcl)
 {
   if (tp_vfts[tp].get_transport_listener_endpoint)
-    tp_vfts[tp].get_transport_listener_endpoint (conn_index, tep, is_lcl);
+    tp_vfts[tp].get_transport_listener_endpoint (conn_index, tep_rmt, tep_lcl);
   else
     {
       transport_connection_t *tc;
       tc = transport_get_listener (tp, conn_index);
-      default_get_transport_endpoint (tc, tep, is_lcl);
+      default_get_transport_endpoint (tc, tep_rmt, tep_lcl);
     }
 }
 
@@ -508,8 +648,6 @@ transport_cleanup_freelist (void)
       if (lep->refcnt > 0)
 	continue;
 
-      transport_endpoint_table_del (&tm->local_endpoints_table, lep->proto,
-				    &lep->ep);
       transport_endpoint_free (*lep_indexp);
     }
 
@@ -566,6 +704,8 @@ transport_release_local_endpoint (u8 proto, u32 fib_index,
   /* Local endpoint no longer in use, program cleanup */
   if (!clib_atomic_sub_fetch (&lep->refcnt, 1))
     {
+      /* avoid reuse while on freelist */
+      transport_endpoint_table_del (&tm->local_endpoints_table, lep->proto, &lep->ep);
       transport_program_endpoint_cleanup (lepi);
       return 0;
     }
@@ -574,9 +714,8 @@ transport_release_local_endpoint (u8 proto, u32 fib_index,
   return -1;
 }
 
-static int
-transport_endpoint_mark_used (u8 proto, u32 fib_index, ip46_address_t *ip,
-			      u16 port)
+int
+transport_mark_used_local_endpoint (u8 proto, u32 fib_index, ip46_address_t *ip, u16 port)
 {
   transport_main_t *tm = &tp_main;
   local_endpoint_t *lep;
@@ -657,8 +796,7 @@ transport_alloc_local_port (u8 proto, ip46_address_t *lcl_addr,
 	    }
 	}
 
-      if (!transport_endpoint_mark_used (proto, rmt->fib_index, lcl_addr,
-					 port))
+      if (!transport_mark_used_local_endpoint (proto, rmt->fib_index, lcl_addr, port))
 	break;
 
       /* IP:port pair already in use, check if 6-tuple available */
@@ -795,8 +933,7 @@ transport_alloc_local_endpoint (u8 proto, transport_endpoint_cfg_t * rmt_cfg,
     {
       *lcl_port = rmt_cfg->peer.port;
 
-      if (!transport_endpoint_mark_used (proto, rmt->fib_index, lcl_addr,
-					 rmt_cfg->peer.port))
+      if (!transport_mark_used_local_endpoint (proto, rmt->fib_index, lcl_addr, rmt_cfg->peer.port))
 	return 0;
 
       /* IP:port pair already in use, check if 6-tuple available */
@@ -820,7 +957,7 @@ format_clib_us_time (u8 * s, va_list * args)
 {
   clib_us_time_t t = va_arg (*args, clib_us_time_t);
   if (t < 1e3)
-    s = format (s, "%u us", t);
+    s = format (s, "%u us", (u32) t);
   else
     s = format (s, "%.3f s", (f64) t * CLIB_US_TIME_PERIOD);
   return s;
@@ -835,38 +972,73 @@ format_transport_pacer (u8 * s, va_list * args)
 
   now = transport_us_time_now (thread_index);
   diff = now - pacer->last_update;
-  s = format (s, "rate %lu bucket %ld t/p %.3f last_update %U burst %u",
-	      pacer->bytes_per_sec, pacer->bucket, pacer->tokens_per_period,
-	      format_clib_us_time, diff, pacer->max_burst);
+  s = format (
+    s, "rate %lu bucket %.3f credit %.3f t/p %.3f last_update %U min-burst %u burst %u cap %u",
+    pacer->bytes_per_sec, pacer->bucket, pacer->catchup_credit, pacer->tokens_per_period,
+    format_clib_us_time, diff, (u32) pacer->min_burst, (u32) pacer->max_burst,
+    (u32) pacer->burst_cap);
   return s;
 }
 
-static inline u32
-spacer_max_burst (spacer_t * pacer, clib_us_time_t time_now)
-{
-  u64 n_periods = (time_now - pacer->last_update);
-  i64 inc;
+#define SPACER_CATCHUP_RATE_GAIN    1.25
+#define SPACER_CATCHUP_CREDIT_SHARE ((SPACER_CATCHUP_RATE_GAIN - 1.0) / SPACER_CATCHUP_RATE_GAIN)
 
-  if ((inc = (f32) n_periods * pacer->tokens_per_period) > 10)
+static inline void
+spacer_update_time (spacer_t *pacer, clib_us_time_t time_now, u8 force)
+{
+  i64 n_periods = time_now - pacer->last_update;
+  f64 inc;
+
+  inc = n_periods * pacer->tokens_per_period;
+  if (force || inc > 10)
     {
       pacer->last_update = time_now;
-      pacer->bucket = clib_min (pacer->bucket + inc, (i64) pacer->max_burst);
+      pacer->bucket += inc;
+      if (pacer->bucket > 0)
+	{
+	  pacer->catchup_credit =
+	    clib_min (pacer->catchup_credit + pacer->bucket, (f64) pacer->burst_cap);
+	  pacer->bucket = 0;
+	}
     }
+}
 
-  return pacer->bucket >= 0 ? pacer->max_burst : 0;
+static inline u32
+spacer_max_burst (spacer_t *pacer, clib_us_time_t time_now)
+{
+  u32 burst;
+
+  spacer_update_time (pacer, time_now, 0 /* force */);
+
+  if (pacer->bucket < 0)
+    return 0;
+
+  /* Recover service missed while runnable without exceeding the hard cap. */
+  burst = pacer->max_burst + (u32) pacer->catchup_credit;
+  return clib_min (burst, (u32) pacer->burst_cap);
 }
 
 static inline void
 spacer_update_bucket (spacer_t * pacer, u32 bytes)
 {
+  f64 credit_used;
+
   pacer->bucket -= bytes;
+  if (PREDICT_FALSE (pacer->catchup_credit > 0))
+    {
+      /* Spending this share bounds catch-up to SPACER_CATCHUP_RATE_GAIN. */
+      credit_used = clib_min (pacer->catchup_credit, (f64) bytes * SPACER_CATCHUP_CREDIT_SHARE);
+      pacer->catchup_credit -= credit_used;
+      pacer->bucket += credit_used;
+    }
 }
 
 static inline void
-spacer_set_pace_rate (spacer_t * pacer, u64 rate_bytes_per_sec,
-		      clib_us_time_t rtt, clib_time_type_t sec_per_loop)
+spacer_set_pace_rate (spacer_t *pacer, u64 rate_bytes_per_sec, clib_us_time_t rtt,
+		      clib_time_type_t sec_per_loop)
 {
-  clib_us_time_t max_time;
+  clib_time_type_t max_time;
+  u64 max_burst;
 
   ASSERT (rate_bytes_per_sec != 0);
   pacer->bytes_per_sec = rate_bytes_per_sec;
@@ -881,12 +1053,10 @@ spacer_set_pace_rate (spacer_t * pacer, u64 rate_bytes_per_sec,
    *
    * Max "time-length" of a burst cannot be less than 1us or more than 1ms.
    */
-  max_time = clib_max (rtt / TRANSPORT_PACER_BURSTS_PER_RTT,
-		       (clib_us_time_t) (sec_per_loop * CLIB_US_TIME_FREQ));
-  max_time = clib_clamp (max_time, 1 /* 1us */ , 1000 /* 1ms */ );
-  pacer->max_burst = (rate_bytes_per_sec * max_time) * CLIB_US_TIME_PERIOD;
-  pacer->max_burst = clib_clamp (pacer->max_burst, TRANSPORT_PACER_MIN_BURST,
-				 TRANSPORT_PACER_MAX_BURST);
+  max_time = clib_max (rtt * (CLIB_US_TIME_PERIOD / TRANSPORT_PACER_BURSTS_PER_RTT), sec_per_loop);
+  max_time = clib_clamp (max_time, CLIB_US_TIME_PERIOD, 1e-3 /* 1ms */);
+  max_burst = rate_bytes_per_sec * max_time;
+  pacer->max_burst = clib_clamp (max_burst, (u64) pacer->min_burst, (u64) pacer->burst_cap);
 }
 
 static inline u64
@@ -899,7 +1069,8 @@ static inline void
 spacer_reset (spacer_t * pacer, clib_us_time_t time_now, u64 bucket)
 {
   pacer->last_update = time_now;
-  pacer->bucket = bucket;
+  pacer->bucket = 0;
+  pacer->catchup_credit = clib_min ((f64) bucket, (f64) pacer->burst_cap);
 }
 
 void
@@ -921,11 +1092,36 @@ transport_connection_tx_pacer_reset_bucket (transport_connection_t * tc,
 }
 
 void
-transport_connection_tx_pacer_init (transport_connection_t * tc,
-				    u64 rate_bytes_per_sec,
-				    u32 initial_bucket)
+transport_connection_tx_pacer_clear_credit (transport_connection_t *tc)
+{
+  spacer_t *pacer = &tc->pacer;
+  clib_us_time_t now = transport_us_time_now (tc->thread_index);
+
+  spacer_update_time (pacer, now, 1 /* force */);
+  pacer->catchup_credit = 0;
+}
+
+void
+transport_connection_tx_pacer_set_burst_limits (transport_connection_t *tc, u32 min_burst,
+						u32 burst_cap)
+{
+  spacer_t *pacer = &tc->pacer;
+
+  min_burst =
+    clib_clamp (min_burst, (u32) TRANSPORT_PACER_MIN_BURST, (u32) TRANSPORT_PACER_MAX_BURST);
+  burst_cap = clib_clamp (burst_cap, min_burst, (u32) TRANSPORT_PACER_MAX_BURST);
+  pacer->min_burst = (u16) min_burst;
+  pacer->burst_cap = (u16) burst_cap;
+  pacer->max_burst = clib_clamp ((u32) pacer->max_burst, min_burst, burst_cap);
+  pacer->catchup_credit = clib_min (pacer->catchup_credit, (f64) pacer->burst_cap);
+}
+
+void
+transport_connection_tx_pacer_init (transport_connection_t *tc, u64 rate_bytes_per_sec,
+				    u32 initial_bucket, u32 min_burst)
 {
   tc->flags |= TRANSPORT_CONNECTION_F_IS_TX_PACED;
+  transport_connection_tx_pacer_set_burst_limits (tc, min_burst, TRANSPORT_PACER_MAX_BURST);
   transport_connection_tx_pacer_reset (tc, rate_bytes_per_sec,
 				       initial_bucket, 1e6);
 }
@@ -934,6 +1130,8 @@ void
 transport_connection_tx_pacer_update (transport_connection_t * tc,
 				      u64 bytes_per_sec, clib_us_time_t rtt)
 {
+  if (tc->pacer.bytes_per_sec != bytes_per_sec)
+    spacer_update_time (&tc->pacer, transport_us_time_now (tc->thread_index), 1 /* force */);
   spacer_set_pace_rate (&tc->pacer, bytes_per_sec, rtt,
 			transport_seconds_per_loop (tc->thread_index));
 }
@@ -975,8 +1173,8 @@ transport_update_pacer_time (clib_thread_index_t thread_index,
 void
 transport_connection_reschedule (transport_connection_t * tc)
 {
-  tc->flags &= ~TRANSPORT_CONNECTION_F_DESCHED;
-  transport_connection_tx_pacer_reset_bucket (tc, 0 /* bucket */);
+  transport_connection_tx_reactivate (tc);
+
   if (transport_max_tx_dequeue (tc))
     sesssion_reschedule_tx (tc);
   else
@@ -987,6 +1185,82 @@ transport_connection_reschedule (transport_connection_t * tc)
 	if (svm_fifo_set_event (s->tx_fifo))
 	  sesssion_reschedule_tx (tc);
     }
+}
+
+const char *tls_verify_cfg_str[] = {
+#define _(sym, str) str,
+  foreach_tls_verify_cfg
+#undef _
+};
+
+u8 *
+format_tls_verify_cfg (u8 *s, va_list *args)
+{
+  tls_verify_cfg_t verify_cfg = va_arg (*args, int);
+  int i, last = -1;
+
+  for (i = 0; i < TLS_VERIFY_CFG_N_BITS; i++)
+    {
+      if (verify_cfg & (1 << i))
+	last = i;
+    }
+
+  for (i = 0; i < last; i++)
+    {
+      if (verify_cfg & (1 << i))
+	s = format (s, "%s | ", tls_verify_cfg_str[i]);
+    }
+  if (last >= 0)
+    s = format (s, "%s", tls_verify_cfg_str[i]);
+
+  return s;
+}
+
+tls_alpn_proto_t
+tls_alpn_proto_by_str (tls_alpn_proto_id_t *alpn_id)
+{
+  transport_main_t *tm = &tp_main;
+  uword *p;
+
+  p = hash_get_mem (tm->alpn_proto_by_str, alpn_id);
+  if (p)
+    return p[0];
+
+  return TLS_ALPN_PROTO_NONE;
+}
+
+u8 *
+format_tls_alpn_proto (u8 *s, va_list *args)
+{
+  tls_alpn_proto_t alpn_proto = va_arg (*args, int);
+  u8 *t = 0;
+
+  switch (alpn_proto)
+    {
+#define _(sym, str)                                                           \
+  case TLS_ALPN_PROTO_##sym:                                                  \
+    t = (u8 *) str;                                                           \
+    break;
+      foreach_tls_alpn_protos
+#undef _
+	default : return format (s, "BUG: unknown");
+    }
+  return format (s, "%s", t);
+}
+
+static uword
+tls_alpn_proto_hash_key_sum (hash_t *h, uword key)
+{
+  tls_alpn_proto_id_t *id = uword_to_pointer (key, tls_alpn_proto_id_t *);
+  return hash_memory (id->base, id->len, 0);
+}
+
+static uword
+tls_alpn_proto_hash_key_equal (hash_t *h, uword key1, uword key2)
+{
+  tls_alpn_proto_id_t *id1 = uword_to_pointer (key1, tls_alpn_proto_id_t *);
+  tls_alpn_proto_id_t *id2 = uword_to_pointer (key2, tls_alpn_proto_id_t *);
+  return id1 && id2 && tls_alpn_proto_id_eq (id1, id2);
 }
 
 void
@@ -1012,13 +1286,26 @@ void
 transport_enable_disable (vlib_main_t * vm, u8 is_en)
 {
   transport_proto_vft_t *vft;
+
   vec_foreach (vft, tp_vfts)
   {
     if (vft->enable)
-      (vft->enable) (vm, is_en);
+      if ((vft->enable) (vm, is_en) != 0)
+	  {
+	    /* Remove transports that failed to initialize */
+	    if (is_en)
+	      *vft = (transport_proto_vft_t){};
+	    continue;
+	  }
 
     if (vft->update_time)
       session_register_update_time_fn (vft->update_time, is_en);
+  }
+
+  if (is_en)
+  {
+    ip4_icmp_register_type (vlib_get_main (), ICMP4_destination_unreachable,
+			    transport_icmp_dest_unreachable_node.index);
   }
 }
 
@@ -1028,6 +1315,7 @@ transport_init (void)
   vlib_thread_main_t *vtm = vlib_get_thread_main ();
   session_main_t *smm = vnet_get_session_main ();
   transport_main_t *tm = &tp_main;
+  const tls_alpn_proto_id_t *alpn_proto;
   u32 num_threads;
 
   if (smm->local_endpoints_table_buckets == 0)
@@ -1051,12 +1339,14 @@ transport_init (void)
       /* Main not polled if there are workers */
       smm->transport_cl_thread = 1;
     }
-}
 
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */
+  tm->alpn_proto_by_str = hash_create2 (
+    0, sizeof (tls_alpn_proto_id_t), sizeof (uword),
+    tls_alpn_proto_hash_key_sum, tls_alpn_proto_hash_key_equal, 0, 0);
+
+#define _(sym, str)                                                           \
+  alpn_proto = &tls_alpn_proto_ids[TLS_ALPN_PROTO_##sym];                     \
+  hash_set_mem (tm->alpn_proto_by_str, alpn_proto, TLS_ALPN_PROTO_##sym);
+  foreach_tls_alpn_protos
+#undef _
+}

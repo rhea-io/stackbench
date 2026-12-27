@@ -1,41 +1,9 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * vnet/buffer.h: vnet buffer flags
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* vnet/buffer.h: vnet buffer flags */
 
 #ifndef included_vnet_buffer_h
 #define included_vnet_buffer_h
@@ -156,7 +124,7 @@ typedef struct
   i16 l2_hdr_offset;
   i16 l3_hdr_offset;
   i16 l4_hdr_offset;
-  u8 feature_arc_index;
+  u8 _unused;
   /* offload flags */
   vnet_buffer_oflags_t oflags : 8;
 
@@ -240,9 +208,10 @@ typedef struct
 		u8 save_rewrite_length;
 		u8 ip_proto;	/* protocol in ip header */
 		u8 icmp_type_or_tcp_flags;
+		u8 is_fragment : 1;
 		u8 is_non_first_fragment : 1;
 		u8 l4_hdr_truncated : 1;
-		u8 unused : 6;
+		u8 unused : 5;
 		u32 tcp_seq_number;
 	      };
 	      /* full reassembly output variables */
@@ -404,6 +373,19 @@ typedef struct
       u8 flags;
     } tcp;
 
+    struct
+    {
+      union
+      {
+	struct
+	{
+	  u32 session_index;
+	  clib_thread_index_t thread_index;
+	};
+	u64 session_handle;
+      };
+    } udp;
+
     /* SNAT */
     struct
     {
@@ -450,48 +432,39 @@ STATIC_ASSERT (sizeof (vnet_buffer_opaque_t) <=
 
 #define vnet_buffer(b) ((vnet_buffer_opaque_t *) (b)->opaque)
 
-/* Full cache line (64 bytes) of additional space */
+static_always_inline void *
+vnet_buffer_get_opaque (vlib_buffer_t *b)
+{
+  return vnet_buffer (b)->unused;
+}
+
+#define VNET_BUFFER_OPAQUE_SIZE                                               \
+  (sizeof (vnet_buffer ((vlib_buffer_t *) 0)->unused))
+
+/* 56 bytes of additional space */
 typedef struct
 {
-  /**
-   * QoS marking data that needs to persist from the recording nodes
-   * (nominally in the ingress path) to the marking node (in the
-   * egress path)
-   */
-  struct
+  union
   {
-    u8 bits;
-    u8 source;
-  } qos;
-
-  u8 loop_counter;
-  u8 pad[5]; /* unused */
-
-  /**
-   * The L4 payload size set on input on GSO enabled interfaces
-   * when we receive a GSO packet (a chain of buffers with the first one
-   * having GSO bit set), and needs to persist all the way to the interface-output,
-   * in case the egress interface is not GSO-enabled - then we need to perform
-   * the segmentation, and use this value to cut the payload appropriately.
-   */
-  struct
-  {
-    u16 gso_size;
-    /* size of L4 prototol header */
-    u16 gso_l4_hdr_sz;
-    i16 outer_l3_hdr_offset;
-    i16 outer_l4_hdr_offset;
-  };
-
-  struct
-  {
-    u32 arc_next;
-    union
+    struct
     {
-      u32 cached_session_index;
-      u32 cached_dst_nat_session_index;
-    };
-  } nat;
+      u32 arc_next;
+      union
+      {
+	u32 cached_session_index;
+	u32 cached_dst_nat_session_index;
+      };
+    } nat;
+
+    /* cnat session */
+    struct
+    {
+      u64 rrw_next_index : 24;	/* next adj-index to be used for reverse flow */
+      u64 rrw_next_node : 8;	/* next-node to be used for reverse flow */
+      u64 state : 4;		/* new flow / return / etc... */
+      u64 flags : 4;		/* session flags to set */
+    } session;
+  };
 
   struct
   {
@@ -508,7 +481,35 @@ typedef struct
     } reass;
   } ip;
 
-  u32 unused[5];
+  /**
+   * The L4 payload size set on input on GSO enabled interfaces
+   * when we receive a GSO packet (a chain of buffers with the first one
+   * having GSO bit set), and needs to persist all the way to the
+   * interface-output, in case the egress interface is not GSO-enabled - then
+   * we need to perform the segmentation, and use this value to cut the payload
+   * appropriately.
+   */
+  u16 gso_size;
+  /* size of L4 prototol header */
+  u16 gso_l4_hdr_sz;
+  i16 outer_l3_hdr_offset;
+  i16 outer_l4_hdr_offset;
+
+  /**
+   * QoS marking data that needs to persist from the recording nodes
+   * (nominally in the ingress path) to the marking node (in the
+   * egress path)
+   */
+  struct
+  {
+    u8 bits;
+    u8 source;
+  } qos;
+
+  u8 loop_counter;
+
+  u8 unused8;
+  u32 unused[6];
 } vnet_buffer_opaque2_t;
 
 #define vnet_buffer2(b) ((vnet_buffer_opaque2_t *) (b)->opaque2)
@@ -521,10 +522,15 @@ STATIC_ASSERT (sizeof (vnet_buffer_opaque2_t) ==
 		 STRUCT_SIZE_OF (vlib_buffer_t, opaque2),
 	       "VNET buffer opaque2 meta-data too large for vlib_buffer");
 
-#define gso_mtu_sz(b) (vnet_buffer2(b)->gso_size + \
-                       vnet_buffer2(b)->gso_l4_hdr_sz + \
-                       vnet_buffer(b)->l4_hdr_offset - \
-                       vnet_buffer (b)->l3_hdr_offset)
+#define gso_mtu_tunnel_size(b)                                                \
+  ((vnet_buffer (b)->oflags & VNET_BUFFER_OFFLOAD_F_TNL_MASK) ?               \
+     vnet_buffer (b)->l3_hdr_offset - vnet_buffer2 (b)->outer_l3_hdr_offset : \
+     0)
+
+#define gso_mtu_sz(b)                                                         \
+  (vnet_buffer2 (b)->gso_size + vnet_buffer2 (b)->gso_l4_hdr_sz +             \
+   vnet_buffer (b)->l4_hdr_offset - vnet_buffer (b)->l3_hdr_offset +          \
+   gso_mtu_tunnel_size (b))
 
 format_function_t format_vnet_buffer_no_chain;
 format_function_t format_vnet_buffer;
@@ -547,6 +553,23 @@ vnet_buffer_offload_flags_set (vlib_buffer_t *b, vnet_buffer_oflags_t oflags)
       vnet_buffer (b)->oflags = oflags;
       b->flags |= VNET_BUFFER_F_OFFLOAD;
     }
+#if CLIB_DEBUG > 0
+  if (VNET_BUFFER_OFFLOAD_F_IP_CKSUM & oflags)
+    {
+      ASSERT (b->flags & VNET_BUFFER_F_L3_HDR_OFFSET_VALID);
+      ASSERT (b->flags & VNET_BUFFER_F_IS_IP4);
+    }
+
+  if ((VNET_BUFFER_OFFLOAD_F_TCP_CKSUM | VNET_BUFFER_OFFLOAD_F_UDP_CKSUM) &
+      oflags)
+    ASSERT (b->flags & VNET_BUFFER_F_L4_HDR_OFFSET_VALID);
+
+  if (VNET_BUFFER_OFFLOAD_F_OUTER_UDP_CKSUM & oflags)
+    ASSERT (VNET_BUFFER_OFFLOAD_F_TNL_VXLAN & oflags);
+  if (VNET_BUFFER_OFFLOAD_F_OUTER_IP_CKSUM & oflags)
+    ASSERT ((VNET_BUFFER_OFFLOAD_F_TNL_IPIP & oflags) ||
+	    (VNET_BUFFER_OFFLOAD_F_TNL_VXLAN & oflags));
+#endif
 }
 
 static_always_inline void
@@ -558,11 +581,3 @@ vnet_buffer_offload_flags_clear (vlib_buffer_t *b, vnet_buffer_oflags_t oflags)
 }
 
 #endif /* included_vnet_buffer_h */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

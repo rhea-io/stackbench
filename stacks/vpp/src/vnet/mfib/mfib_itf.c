@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/vnet.h>
@@ -164,9 +154,12 @@ mfib_itf_mac_add_del (mfib_itf_t *itf,
     mfib_itf_prefix_to_mac(pfx, &mac);
 
     si = vnet_get_sw_interface(vnm, itf->mfi_sw_if_index);
-    vnet_hw_interface_add_del_mac_address (vnet_get_main(),
-                                           si->hw_if_index,
-                                           mac.bytes, add);
+    clib_error_t *error =
+        vnet_hw_interface_add_del_mac_address (vnet_get_main(),
+                                               si->hw_if_index,
+                                               mac.bytes, add);
+    if (error)
+        clib_error_free(error);
 }
 
 void

@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <sys/socket.h>
@@ -31,6 +21,8 @@
 #include <netlink/route/addr.h>
 #include <netlink/route/link/vlan.h>
 
+#include <vnet/fib/fib_entry_src.h>
+#include <vnet/fib/fib_path_list.h>
 #include <vnet/fib/fib_table.h>
 #include <vnet/mfib/mfib_table.h>
 #include <vnet/ip/ip6_ll_table.h>
@@ -165,18 +157,19 @@ lcp_router_link_del (struct rtnl_link *rl, void *ctx)
       if (lcp_router_lip_ts_check ((nl_msg_info_t *) ctx, lip))
 	return;
 
+      u32 phy_sw_if_index = lip->lip_phy_sw_if_index;
+      u32 host_sw_if_index = lip->lip_host_sw_if_index;
+
       LCP_ROUTER_INFO ("delete link: %s - %U", rtnl_link_get_type (rl),
-		       format_vnet_sw_if_index_name, vnet_get_main (),
-		       lip->lip_phy_sw_if_index);
-      lcp_itf_pair_delete (lip->lip_phy_sw_if_index);
+		       format_vnet_sw_if_index_name, vnet_get_main (), phy_sw_if_index);
+      lcp_itf_pair_delete (phy_sw_if_index);
 
       if (rtnl_link_is_vlan (rl))
 	{
 	  LCP_ROUTER_INFO ("delete vlan: %s -> %U", rtnl_link_get_name (rl),
-			   format_vnet_sw_if_index_name, vnet_get_main (),
-			   lip->lip_phy_sw_if_index);
-	  vnet_delete_sub_interface (lip->lip_phy_sw_if_index);
-	  vnet_delete_sub_interface (lip->lip_host_sw_if_index);
+			   format_vnet_sw_if_index_name, vnet_get_main (), phy_sw_if_index);
+	  vnet_delete_sub_interface (phy_sw_if_index);
+	  vnet_delete_sub_interface (host_sw_if_index);
 	}
     }
   else
@@ -641,6 +634,29 @@ lcp_router_mk_addr46 (const struct nl_addr *rna, ip46_address_t *ia)
   return (fproto);
 }
 
+static u32
+lcp_router_count_interface_addresses (u32 sw_if_index, u8 address_family)
+{
+  ip_lookup_main_t *lm = NULL;
+  ip_interface_address_t *ia = NULL;
+  u32 count = 0;
+
+  if (address_family == AF_IP4)
+    lm = &ip4_main.lookup_main;
+  else if (address_family == AF_IP6)
+    lm = &ip6_main.lookup_main;
+  else
+    return 0;
+
+  foreach_ip_interface_address (lm, ia, sw_if_index, 1 /* honor unnumbered */,
+				({
+				  (void) ia;
+				  count++;
+				}));
+
+  return count;
+}
+
 static void
 lcp_router_link_addr_add_del (struct rtnl_addr *rla, int is_del)
 {
@@ -659,7 +675,9 @@ lcp_router_link_addr_add_del (struct rtnl_addr *rla, int is_del)
 	  ip4_add_del_interface_address (
 	    vlib_get_main (), sw_if_index, &ip_addr_v4 (&nh),
 	    rtnl_addr_get_prefixlen (rla), is_del);
-	  lcp_router_ip4_mroutes_add_del (sw_if_index, !is_del);
+	  if (!is_del ||
+	      !lcp_router_count_interface_addresses (sw_if_index, AF_IP4))
+	    lcp_router_ip4_mroutes_add_del (sw_if_index, !is_del);
 	}
       else if (AF_IP6 == ip_addr_version (&nh))
 	{
@@ -675,7 +693,9 @@ lcp_router_link_addr_add_del (struct rtnl_addr *rla, int is_del)
 	    ip6_add_del_interface_address (
 	      vlib_get_main (), sw_if_index, &ip_addr_v6 (&nh),
 	      rtnl_addr_get_prefixlen (rla), is_del);
-	  lcp_router_ip6_mroutes_add_del (sw_if_index, !is_del);
+	  if (!is_del ||
+	      !lcp_router_count_interface_addresses (sw_if_index, AF_IP6))
+	    lcp_router_ip6_mroutes_add_del (sw_if_index, !is_del);
 	}
 
       LCP_ROUTER_DBG ("link-addr: %U %U/%d", format_vnet_sw_if_index_name,
@@ -760,11 +780,14 @@ lcp_router_neigh_del (struct rtnl_neigh *rn)
 
       rv = ip_neighbor_del (&nh, sw_if_index);
 
+      /* ip_neighbor_del() only ever fails with
+       * VNET_API_ERROR_NO_SUCH_ENTRY, so a plain if (rv) covers every
+       * error case - log at debug level to tolerate neighbors that are
+       * already gone. */
       if (rv)
 	{
-	  LCP_ROUTER_ERROR (
-	    "Failed to delete neighbor: %U %U", format_ip_address, &nh,
-	    format_vnet_sw_if_index_name, vnet_get_main (), sw_if_index);
+	  LCP_ROUTER_DBG ("ignore neighbor del missing: %U %U", format_ip_address, &nh,
+			  format_vnet_sw_if_index_name, vnet_get_main (), sw_if_index);
 	}
       else
 	{
@@ -902,6 +925,64 @@ lcp_router_table_k2f (uint32_t k)
   return k;
 }
 
+static void
+lcp_router_table_add_del_special_routes (lcp_router_table_t *nlt, u8 is_add)
+{
+  if (FIB_PROTOCOL_IP4 == nlt->nlt_proto)
+    {
+      /* Set the all 1s address in this table to punt */
+      if (is_add)
+	fib_table_entry_special_add (nlt->nlt_fib_index, &pfx_all1s, lcp_rt_fib_src,
+				     FIB_ENTRY_FLAG_LOCAL);
+      else
+	fib_table_entry_special_remove (nlt->nlt_fib_index, &pfx_all1s, lcp_rt_fib_src);
+
+      const fib_route_path_t path = {
+	.frp_proto = DPO_PROTO_IP4,
+	.frp_addr = zero_addr,
+	.frp_sw_if_index = ~0,
+	.frp_fib_index = ~0,
+	.frp_weight = 1,
+	.frp_mitf_flags = MFIB_ITF_FLAG_FORWARD,
+	.frp_flags = FIB_ROUTE_PATH_LOCAL,
+      };
+      int ii;
+
+      for (ii = 0; ii < ARRAY_LEN (ip4_specials); ii++)
+	{
+	  if (is_add)
+	    mfib_table_entry_path_update (nlt->nlt_mfib_index, &ip4_specials[ii],
+					  MFIB_SOURCE_PLUGIN_LOW, MFIB_ENTRY_FLAG_NONE, &path);
+	  else
+	    mfib_table_entry_path_remove (nlt->nlt_mfib_index, &ip4_specials[ii],
+					  MFIB_SOURCE_PLUGIN_LOW, &path);
+	}
+    }
+  else if (FIB_PROTOCOL_IP6 == nlt->nlt_proto)
+    {
+      const fib_route_path_t path = {
+	.frp_proto = DPO_PROTO_IP6,
+	.frp_addr = zero_addr,
+	.frp_sw_if_index = ~0,
+	.frp_fib_index = ~0,
+	.frp_weight = 1,
+	.frp_mitf_flags = MFIB_ITF_FLAG_FORWARD,
+	.frp_flags = FIB_ROUTE_PATH_LOCAL,
+      };
+      int ii;
+
+      for (ii = 0; ii < ARRAY_LEN (ip6_specials); ii++)
+	{
+	  if (is_add)
+	    mfib_table_entry_path_update (nlt->nlt_mfib_index, &ip6_specials[ii],
+					  MFIB_SOURCE_PLUGIN_LOW, MFIB_ENTRY_FLAG_NONE, &path);
+	  else
+	    mfib_table_entry_path_remove (nlt->nlt_mfib_index, &ip6_specials[ii],
+					  MFIB_SOURCE_PLUGIN_LOW, &path);
+	}
+    }
+}
+
 static lcp_router_table_t *
 lcp_router_table_add_or_lock (uint32_t id, fib_protocol_t fproto)
 {
@@ -925,50 +1006,7 @@ lcp_router_table_add_or_lock (uint32_t id, fib_protocol_t fproto)
       hash_set (lcp_router_table_db[fproto], nlt->nlt_id,
 		nlt - lcp_router_table_pool);
 
-      if (FIB_PROTOCOL_IP4 == fproto)
-	{
-	  /* Set the all 1s address in this table to punt */
-	  fib_table_entry_special_add (nlt->nlt_fib_index, &pfx_all1s,
-				       lcp_rt_fib_src, FIB_ENTRY_FLAG_LOCAL);
-
-	  const fib_route_path_t path = {
-	    .frp_proto = DPO_PROTO_IP4,
-	    .frp_addr = zero_addr,
-	    .frp_sw_if_index = ~0,
-	    .frp_fib_index = ~0,
-	    .frp_weight = 1,
-	    .frp_mitf_flags = MFIB_ITF_FLAG_FORWARD,
-	    .frp_flags = FIB_ROUTE_PATH_LOCAL,
-	  };
-	  int ii;
-
-	  for (ii = 0; ii < ARRAY_LEN (ip4_specials); ii++)
-	    {
-	      mfib_table_entry_path_update (
-		nlt->nlt_mfib_index, &ip4_specials[ii], MFIB_SOURCE_PLUGIN_LOW,
-		MFIB_ENTRY_FLAG_NONE, &path);
-	    }
-	}
-      else if (FIB_PROTOCOL_IP6 == fproto)
-	{
-	  const fib_route_path_t path = {
-	    .frp_proto = DPO_PROTO_IP6,
-	    .frp_addr = zero_addr,
-	    .frp_sw_if_index = ~0,
-	    .frp_fib_index = ~0,
-	    .frp_weight = 1,
-	    .frp_mitf_flags = MFIB_ITF_FLAG_FORWARD,
-	    .frp_flags = FIB_ROUTE_PATH_LOCAL,
-	  };
-	  int ii;
-
-	  for (ii = 0; ii < ARRAY_LEN (ip6_specials); ii++)
-	    {
-	      mfib_table_entry_path_update (
-		nlt->nlt_mfib_index, &ip6_specials[ii], MFIB_SOURCE_PLUGIN_LOW,
-		MFIB_ENTRY_FLAG_NONE, &path);
-	    }
-	}
+      lcp_router_table_add_del_special_routes (nlt, 1);
     }
 
   nlt->nlt_refs++;
@@ -979,18 +1017,15 @@ lcp_router_table_add_or_lock (uint32_t id, fib_protocol_t fproto)
 static void
 lcp_router_table_unlock (lcp_router_table_t *nlt)
 {
+  ASSERT (nlt->nlt_refs > 0);
   nlt->nlt_refs--;
 
   if (0 == nlt->nlt_refs)
     {
-      if (FIB_PROTOCOL_IP4 == nlt->nlt_proto)
-	{
-	  /* Set the all 1s address in this table to punt */
-	  fib_table_entry_special_remove (nlt->nlt_fib_index, &pfx_all1s,
-					  lcp_rt_fib_src);
-	}
+      lcp_router_table_add_del_special_routes (nlt, 0);
 
       fib_table_unlock (nlt->nlt_fib_index, nlt->nlt_proto, lcp_rt_fib_src);
+      mfib_table_unlock (nlt->nlt_mfib_index, nlt->nlt_proto, MFIB_SOURCE_PLUGIN_LOW);
 
       hash_unset (lcp_router_table_db[nlt->nlt_proto], nlt->nlt_id);
       pool_put (lcp_router_table_pool, nlt);
@@ -1248,6 +1283,17 @@ lcp_router_route_del (struct rtnl_route *rr)
 
   lcp_router_route_mk_prefix (rr, &pfx);
   entry_flags = lcp_router_route_mk_entry_flags (rtype, table_id, rproto);
+
+  /* Skip any kernel routes and IPv6 LL or multicast routes */
+  if (rproto == RTPROT_KERNEL ||
+      (FIB_PROTOCOL_IP6 == pfx.fp_proto && (ip6_address_is_multicast (&pfx.fp_addr.ip6) ||
+					    ip6_address_is_link_local_unicast (&pfx.fp_addr.ip6))))
+    {
+      LCP_ROUTER_DBG ("route del skip: %d:%U %U", rtnl_route_get_table (rr), format_fib_prefix,
+		      &pfx, format_fib_entry_flags, entry_flags);
+      return;
+    }
+
   nlt = lcp_router_table_find (lcp_router_table_k2f (table_id), pfx.fp_proto);
 
   LCP_ROUTER_DBG ("route del: %d:%U %U", rtnl_route_get_table (rr),
@@ -1285,11 +1331,11 @@ lcp_router_route_del (struct rtnl_route *rr)
 	  fib_table_entry_path_remove2 (nlt->nlt_fib_index, &pfx, fib_src,
 					np.paths);
 	}
+
+      lcp_router_table_unlock (nlt);
     }
 
   vec_free (np.paths);
-
-  lcp_router_table_unlock (nlt);
 }
 
 static fib_route_path_t *
@@ -1332,16 +1378,14 @@ lcp_router_route_add (struct rtnl_route *rr, int is_replace)
   lcp_router_route_mk_prefix (rr, &pfx);
   entry_flags = lcp_router_route_mk_entry_flags (rtype, table_id, rproto);
 
-  nlt = lcp_router_table_add_or_lock (table_id, pfx.fp_proto);
   /* Skip any kernel routes and IPv6 LL or multicast routes */
   if (rproto == RTPROT_KERNEL ||
       (FIB_PROTOCOL_IP6 == pfx.fp_proto &&
        (ip6_address_is_multicast (&pfx.fp_addr.ip6) ||
 	ip6_address_is_link_local_unicast (&pfx.fp_addr.ip6))))
     {
-      LCP_ROUTER_DBG ("route skip: %d:%U %U", rtnl_route_get_table (rr),
-		      format_fib_prefix, &pfx, format_fib_entry_flags,
-		      entry_flags);
+      LCP_ROUTER_DBG ("route add skip: %d:%U %U", rtnl_route_get_table (rr), format_fib_prefix,
+		      &pfx, format_fib_entry_flags, entry_flags);
       return;
     }
   LCP_ROUTER_DBG ("route %s: %d:%U %U", is_replace ? "replace" : "add",
@@ -1360,6 +1404,8 @@ lcp_router_route_add (struct rtnl_route *rr, int is_replace)
 
   if (0 != vec_len (np.paths))
     {
+      nlt = lcp_router_table_add_or_lock (table_id, pfx.fp_proto);
+
       if (rtype == RTN_MULTICAST)
 	{
 	  /* it's not clear to me how linux expresses the RPF paramters
@@ -1461,27 +1507,68 @@ lcp_router_route_sync_end (void)
     }
 }
 
+typedef struct lcp_router_table_flush_entry_t
+{
+  const fib_prefix_t *lrtfe_pfx;
+  fib_route_path_t *rpaths;
+} lcp_router_table_flush_entry_t;
+
 typedef struct lcp_router_table_flush_ctx_t_
 {
-  fib_node_index_t *lrtf_entries;
+  lcp_router_table_flush_entry_t *lrtf_entries;
   u32 *lrtf_sw_if_index_to_bool;
   fib_source_t lrtf_source;
+  fib_path_encode_ctx_t path_ctx;
 } lcp_router_table_flush_ctx_t;
+
+fib_path_list_walk_rc_t
+lcp_router_path_filter_and_encode (fib_node_index_t path_list_index,
+				   fib_node_index_t path_index, void *arg)
+{
+  lcp_router_table_flush_ctx_t *ctx = arg;
+  u32 sw_if_index;
+
+  sw_if_index = fib_path_get_resolving_interface (path_index);
+
+  if (~0 != sw_if_index &&
+      sw_if_index < vec_len (ctx->lrtf_sw_if_index_to_bool) &&
+      ctx->lrtf_sw_if_index_to_bool[sw_if_index])
+    {
+      return fib_path_encode (path_list_index, path_index, NULL,
+			      &ctx->path_ctx);
+    }
+
+  return (FIB_PATH_LIST_WALK_CONTINUE);
+}
 
 static fib_table_walk_rc_t
 lcp_router_table_flush_cb (fib_node_index_t fib_entry_index, void *arg)
 {
   lcp_router_table_flush_ctx_t *ctx = arg;
-  u32 sw_if_index;
+  fib_entry_t *fib_entry;
+  fib_entry_src_t *esrc;
 
-  sw_if_index = fib_entry_get_resolving_interface_for_source (
-    fib_entry_index, ctx->lrtf_source);
+  ctx->path_ctx.rpaths = NULL;
 
-  if (sw_if_index < vec_len (ctx->lrtf_sw_if_index_to_bool) &&
-      ctx->lrtf_sw_if_index_to_bool[sw_if_index])
+  fib_entry = fib_entry_get (fib_entry_index);
+
+  esrc = fib_entry_src_find (fib_entry, ctx->lrtf_source);
+
+  if (NULL == esrc || FIB_NODE_INDEX_INVALID == esrc->fes_pl)
     {
-      vec_add1 (ctx->lrtf_entries, fib_entry_index);
+      return (FIB_TABLE_WALK_CONTINUE);
     }
+
+  fib_path_list_walk (esrc->fes_pl, lcp_router_path_filter_and_encode, ctx);
+
+  if (0 != vec_len (ctx->path_ctx.rpaths))
+    {
+      lcp_router_table_flush_entry_t *lrtfe;
+      vec_add2 (ctx->lrtf_entries, lrtfe, 1);
+      lrtfe->lrtfe_pfx = fib_entry_get_prefix (fib_entry_index);
+      lrtfe->rpaths = ctx->path_ctx.rpaths;
+    }
+
   return (FIB_TABLE_WALK_CONTINUE);
 }
 
@@ -1489,12 +1576,12 @@ static void
 lcp_router_table_flush (lcp_router_table_t *nlt, u32 *sw_if_index_to_bool,
 			fib_source_t source)
 {
-  fib_node_index_t *fib_entry_index;
   lcp_router_table_flush_ctx_t ctx = {
     .lrtf_entries = NULL,
     .lrtf_sw_if_index_to_bool = sw_if_index_to_bool,
     .lrtf_source = source,
   };
+  lcp_router_table_flush_entry_t *lrtfe;
 
   LCP_ROUTER_DBG (
     "Flush table: proto %U, fib-index %u, max sw_if_index %u, source %U",
@@ -1507,9 +1594,11 @@ lcp_router_table_flush (lcp_router_table_t *nlt, u32 *sw_if_index_to_bool,
   LCP_ROUTER_DBG ("Flush table: entries number to delete %u",
 		  vec_len (ctx.lrtf_entries));
 
-  vec_foreach (fib_entry_index, ctx.lrtf_entries)
+  vec_foreach (lrtfe, ctx.lrtf_entries)
     {
-      fib_table_entry_delete_index (*fib_entry_index, source);
+      fib_table_entry_path_remove2 (nlt->nlt_fib_index, lrtfe->lrtfe_pfx,
+				    source, lrtfe->rpaths);
+      vec_free (lrtfe->rpaths);
       lcp_router_table_unlock (nlt);
     }
 
@@ -1543,9 +1632,77 @@ const nl_vft_t lcp_router_vft = {
 };
 
 static void
-lcp_lcp_router_interface_del_cb (lcp_itf_pair_t *lip)
+lcp_router_interface_add_cb (lcp_itf_pair_t *lip)
 {
+  u32 table_id;
+  fib_protocol_t proto;
+
+  FOR_EACH_FIB_IP_PROTOCOL (proto)
+  {
+    table_id = fib_table_get_table_id_for_sw_if_index (proto, lip->lip_phy_sw_if_index);
+    if (table_id != ~0)
+      lcp_router_table_add_or_lock (table_id, proto);
+  }
+}
+
+static void
+lcp_router_interface_del_cb (lcp_itf_pair_t *lip)
+{
+  u32 table_id;
+  fib_protocol_t proto;
+  lcp_router_table_t *nlt;
+
+  lcp_router_ip4_mroutes_add_del (lip->lip_phy_sw_if_index, 0);
   lcp_router_ip6_mroutes_add_del (lip->lip_phy_sw_if_index, 0);
+
+  FOR_EACH_FIB_IP_PROTOCOL (proto)
+  {
+    table_id = fib_table_get_table_id_for_sw_if_index (proto, lip->lip_phy_sw_if_index);
+    nlt = lcp_router_table_find (table_id, proto);
+    if (nlt)
+      lcp_router_table_unlock (nlt);
+  }
+}
+
+static void
+lcp_router_table_bind (u32 sw_if_index, fib_protocol_t fproto, u32 new_fib_index, u32 old_fib_index)
+{
+  u32 new_table_id, old_table_id;
+  lcp_router_table_t *nlt;
+
+  if (INDEX_INVALID == lcp_itf_pair_find_by_phy (sw_if_index))
+    return;
+
+  if (new_fib_index == old_fib_index)
+    return;
+
+  new_table_id = fib_table_get_table_id (new_fib_index, fproto);
+  if (new_table_id != ~0)
+    {
+      lcp_router_table_add_or_lock (new_table_id, fproto);
+    }
+
+  old_table_id = fib_table_get_table_id (old_fib_index, fproto);
+  if (old_table_id != ~0)
+    {
+      nlt = lcp_router_table_find (old_table_id, fproto);
+      if (nlt)
+	lcp_router_table_unlock (nlt);
+    }
+}
+
+static void
+lcp_router_table_bind_v4 (ip4_main_t *im, uword opaque, u32 sw_if_index, u32 new_fib_index,
+			  u32 old_fib_index)
+{
+  lcp_router_table_bind (sw_if_index, FIB_PROTOCOL_IP4, new_fib_index, old_fib_index);
+}
+
+static void
+lcp_router_table_bind_v6 (ip6_main_t *im, uword opaque, u32 sw_if_index, u32 new_fib_index,
+			  u32 old_fib_index)
+{
+  lcp_router_table_bind (sw_if_index, FIB_PROTOCOL_IP6, new_fib_index, old_fib_index);
 }
 
 static clib_error_t *
@@ -1555,11 +1712,15 @@ lcp_router_init (vlib_main_t *vm)
 
   nl_register_vft (&lcp_router_vft);
 
-  lcp_itf_pair_vft_t lcp_router_interface_del_vft = {
-    .pair_del_fn = lcp_lcp_router_interface_del_cb,
+  lcp_itf_pair_vft_t lcp_router_interface_pair_vft = {
+    .pair_add_fn = lcp_router_interface_add_cb,
+    .pair_del_fn = lcp_router_interface_del_cb,
   };
 
-  lcp_itf_pair_register_vft (&lcp_router_interface_del_vft);
+  lcp_itf_pair_register_vft (&lcp_router_interface_pair_vft);
+
+  VNET_SW_INTERFACE_TABLE_BIND_V4_CB (lcp_router_table_bind_v4);
+  VNET_SW_INTERFACE_TABLE_BIND_V6_CB (lcp_router_table_bind_v6);
 
   /*
    * allocate 2 route sources. The low priority source will be for
@@ -1579,11 +1740,3 @@ lcp_router_init (vlib_main_t *vm)
 VLIB_INIT_FUNCTION (lcp_router_init) = {
   .runs_before = VLIB_INITS ("lcp_nl_init"),
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

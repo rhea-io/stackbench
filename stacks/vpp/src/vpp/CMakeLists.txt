@@ -90,14 +90,14 @@ endif()
 add_vpp_executable(vpp
   ENABLE_EXPORTS
   SOURCES ${VPP_SOURCES}
-  LINK_LIBRARIES svm vlib vppinfra vlibmemory vnet Threads::Threads ${CMAKE_DL_LIBS} ${EPOLL_LIB}
+  LINK_LIBRARIES svm vlibapi vlib vppinfra vlibmemory vnet Threads::Threads ${CMAKE_DL_LIBS} ${EPOLL_LIB}
   DEPENDS vpp_version_h api_headers
 )
 
 ##############################################################################
 # vppctl binary
 ##############################################################################
-add_vpp_executable(vppctl
+add_vpp_tool(vppctl
   SOURCES app/vppctl.c
   LINK_LIBRARIES vppinfra ${EPOLL_LIB}
 )
@@ -105,7 +105,7 @@ add_vpp_executable(vppctl
 ##############################################################################
 # vpp_get_metrics binary
 ##############################################################################
-add_vpp_executable(vpp_get_metrics
+add_vpp_tool(vpp_get_metrics
   SOURCES api/vpp_get_metrics.c
   LINK_LIBRARIES vppinfra svm svmdb
   DEPENDS api_headers
@@ -114,28 +114,33 @@ add_vpp_executable(vpp_get_metrics
 ##############################################################################
 # stats binaries
 ##############################################################################
-add_vpp_executable(vpp_get_stats
+add_vpp_tool(vpp_get_stats
   SOURCES app/vpp_get_stats.c
   LINK_LIBRARIES vppapiclient vppinfra
   DEPENDS api_headers
 )
 
-add_vpp_executable(vpp_prometheus_export
-  SOURCES app/vpp_prometheus_export.c
+add_vpp_tool(vpp_prometheus_export
+  SOURCES app/vpp_prometheus_export.c app/dump_metrics.c
   LINK_LIBRARIES vppapiclient vppinfra svm vlibmemoryclient ${EPOLL_LIB}
   DEPENDS api_headers
 )
 
-##############################################################################
-# vppmem_preload library
-##############################################################################
-add_vpp_library(vppmem_preload
-  SOURCES mem/mem.c
-  LINK_LIBRARIES vppinfra
+add_vpp_tool(vpp_prometheus_push
+   SOURCES app/vpp_prometheus_push.c app/dump_metrics.c
+   LINK_LIBRARIES vppapiclient vppinfra svm vlibmemoryclient ssl crypto ${EPOLL_LIB}
+   DEPENDS api_headers
+)
+
+add_vpp_test(test_dump_metrics
+   SOURCES app/dump_metrics_test.c app/dump_metrics.c
+   LINK_LIBRARIES vppapiclient vppinfra vlib svm vlibmemoryclient ${EPOLL_LIB}
+   DEPENDS api_headers
 )
 
 install(FILES conf/startup.conf DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/vpp COMPONENT vpp)
 install(FILES conf/80-vpp.conf DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/sysctl.d COMPONENT vpp)
+
 
 ##############################################################################
 # VAT2 plugins

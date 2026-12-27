@@ -1,21 +1,12 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/fib/fib_entry_track.h>
 #include <vnet/fib/fib_table.h>
 #include <vnet/fib/fib_entry_delegate.h>
+#include <vnet/fib/fib_entry_src.h>
 #include <vnet/fib/fib_walk.h>
 
 static fib_entry_delegate_t *
@@ -25,6 +16,7 @@ fib_entry_track_delegate_add (u32 fib_index,
     fib_entry_delegate_t *fed;
     fib_node_index_t fei;
 
+    fib_table_lock(fib_index, prefix->fp_proto, FIB_SOURCE_RR);
     fei = fib_table_entry_special_add(fib_index,
                                       prefix,
                                       FIB_SOURCE_RR,
@@ -117,11 +109,14 @@ fib_entry_track_last_lock_gone (fib_node_t *node)
 {
     fib_entry_delegate_t *fed;
     fib_node_index_t fei;
-    u32 sibling;
+    u32 sibling, fi;
+    fib_protocol_t fp;
 
     fed = fib_entry_delegate_from_fib_node(node);
     fei = fed->fd_entry_index;
     sibling = fed->fd_track.fedt_sibling;
+    fi = fib_entry_get_fib_index(fei);
+    fp = fib_entry_get_proto(fib_entry_get(fei));
 
     /*
      * the tracker has no more children so it can be removed,
@@ -135,6 +130,7 @@ fib_entry_track_last_lock_gone (fib_node_t *node)
     fib_entry_child_remove(fei, sibling);
 
     fib_table_entry_delete_index(fei, FIB_SOURCE_RR);
+    fib_table_unlock(fi, fp, FIB_SOURCE_RR);
 }
 
 static fib_node_back_walk_rc_t

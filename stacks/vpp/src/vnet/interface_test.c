@@ -1,18 +1,5 @@
-/*
- *------------------------------------------------------------------
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2021 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
  */
 
 #include <vat/vat.h>
@@ -448,6 +435,65 @@ api_sw_interface_set_rx_mode (vat_main_t *vam)
   /* Wait for a reply, return the good/bad news... */
   W (ret);
   return ret;
+}
+
+static int
+api_sw_interface_set_default_rx_mode (vat_main_t *vam)
+{
+  unformat_input_t *i = vam->input;
+  vl_api_sw_interface_set_default_rx_mode_t *mp;
+  vnet_hw_if_rx_mode mode = VNET_HW_IF_RX_MODE_UNKNOWN;
+  int ret;
+
+  while (unformat_check_input (i) != UNFORMAT_END_OF_INPUT)
+    {
+      if (unformat (i, "polling"))
+	mode = VNET_HW_IF_RX_MODE_POLLING;
+      else if (unformat (i, "interrupt"))
+	mode = VNET_HW_IF_RX_MODE_INTERRUPT;
+      else if (unformat (i, "adaptive"))
+	mode = VNET_HW_IF_RX_MODE_ADAPTIVE;
+      else
+	break;
+    }
+
+  if (mode == VNET_HW_IF_RX_MODE_UNKNOWN)
+    {
+      errmsg ("missing rx-mode");
+      return -99;
+    }
+
+  M (SW_INTERFACE_SET_DEFAULT_RX_MODE, mp);
+  mp->mode = (vl_api_rx_mode_t) mode;
+
+  S (mp);
+  W (ret);
+  return ret;
+}
+
+static int
+api_sw_interface_get_default_rx_mode (vat_main_t *vam)
+{
+  vl_api_sw_interface_get_default_rx_mode_t *mp;
+  int ret;
+
+  M (SW_INTERFACE_GET_DEFAULT_RX_MODE, mp);
+
+  S (mp);
+  W (ret);
+  return ret;
+}
+
+static void
+vl_api_sw_interface_get_default_rx_mode_reply_t_handler (
+  vl_api_sw_interface_get_default_rx_mode_reply_t *mp)
+{
+  vat_main_t *vam = interface_test_main.vat_main;
+
+  fformat (vam->ofp, "%d", ntohl (mp->mode));
+
+  vam->retval = ntohl (mp->retval);
+  vam->result_ready = 1;
 }
 
 static int
@@ -1305,6 +1351,72 @@ static int
 api_pcap_trace_off (vat_main_t *vam)
 {
   return -1;
+}
+
+static int
+api_sw_interface_set_link_speed (vat_main_t *vam)
+{
+  unformat_input_t *i = vam->input;
+  vl_api_sw_interface_set_link_speed_t *mp;
+  u32 sw_if_index = ~0;
+  u32 link_speed = 0;
+  int ret;
+
+  while (unformat_check_input (i) != UNFORMAT_END_OF_INPUT)
+    {
+      if (unformat (i, "sw_if_index %d", &sw_if_index))
+	;
+      else if (unformat (i, "link_speed %u", &link_speed))
+	;
+      else
+	break;
+    }
+
+  M (SW_INTERFACE_SET_LINK_SPEED, mp);
+  mp->sw_if_index = ntohl (sw_if_index);
+  mp->link_speed = ntohl (link_speed);
+
+  S (mp);
+  W (ret);
+  return ret;
+}
+
+static int
+api_sw_interface_get_speed_capa (vat_main_t *vam)
+{
+  unformat_input_t *i = vam->input;
+  vl_api_sw_interface_get_speed_capa_t *mp;
+  u32 sw_if_index = ~0;
+  int ret;
+
+  while (unformat_check_input (i) != UNFORMAT_END_OF_INPUT)
+    {
+      if (unformat (i, "sw_if_index %d", &sw_if_index))
+	;
+      else
+	break;
+    }
+
+  M (SW_INTERFACE_GET_SPEED_CAPA, mp);
+  mp->sw_if_index = ntohl (sw_if_index);
+
+  S (mp);
+  W (ret);
+  return ret;
+}
+
+static void
+vl_api_sw_interface_get_speed_capa_reply_t_handler (vl_api_sw_interface_get_speed_capa_reply_t *mp)
+{
+  vat_main_t *vam = interface_test_main.vat_main;
+  u32 count = ntohl (mp->count);
+
+  for (u32 j = 0; j < count; j++)
+    fformat (vam->ofp, "%u ", ntohl (mp->speeds[j]));
+  fformat (vam->ofp, "\n");
+
+  vam->retval = ntohl (mp->retval);
+  vam->result_ready = 1;
 }
 
 #include <vnet/interface.api_test.c>

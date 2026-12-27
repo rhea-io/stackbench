@@ -1,16 +1,6 @@
-/* Modified for StackBench; see upstream.json.
+/*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 /**
@@ -20,6 +10,7 @@
 
 #include <vnet/tcp/tcp.h>
 #include <vnet/tcp/tcp_inlines.h>
+#include <vnet/tcp/tcp_rack.h>
 #include <vnet/session/session.h>
 #include <vnet/fib/fib.h>
 #include <vnet/dpo/load_balance.h>
@@ -70,14 +61,23 @@ tcp_add_del_adjacency (tcp_connection_t * tc, u8 is_add)
 			     sizeof (args));
 }
 
-static void
-tcp_cc_init (tcp_connection_t * tc)
+static int
+tcp_cc_init (tcp_connection_t *tc)
 {
+  int rv;
+
   /* As per RFC 6582 initialize "recover" to iss */
   if (tcp_opts_sack_permitted (&tc->rcv_opts))
     tc->snd_congestion = tc->iss;
 
-  tc->cc_algo->init (tc);
+  rv = tc->cc_algo->init (tc);
+  if (PREDICT_FALSE (rv))
+    {
+      /* Fall back to CUBIC, whose initialization cannot fail. */
+      tc->cc_algo = tcp_cc_algo_get (TCP_CC_CUBIC);
+      tc->cc_algo->init (tc);
+    }
+  return rv;
 }
 
 static void
@@ -116,21 +116,16 @@ tcp_cc_algo_new_type (const tcp_cc_algorithm_t * vft)
 static u32
 tcp_connection_bind (u32 session_index, transport_endpoint_cfg_t *lcl)
 {
-  tcp_main_t *tm = &tcp_main;
   tcp_connection_t *listener;
   void *iface_ip;
 
-  pool_get (tm->listener_pool, listener);
-  clib_memset (listener, 0, sizeof (*listener));
-
-  listener->c_c_index = listener - tm->listener_pool;
+  listener = tcp_connection_alloc (0);
   listener->c_lcl_port = lcl->port;
 
   /* If we are provided a sw_if_index, bind using one of its ips */
-  if (ip_is_zero (&lcl->ip, 1) && lcl->sw_if_index != ENDPOINT_INVALID_INDEX)
+  if (ip_is_zero (&lcl->ip, lcl->is_ip4) && lcl->sw_if_index != ENDPOINT_INVALID_INDEX)
     {
-      if ((iface_ip = ip_interface_get_first_ip (lcl->sw_if_index,
-						 lcl->is_ip4)))
+      if ((iface_ip = ip_interface_get_first_ip (lcl->sw_if_index, lcl->is_ip4)))
 	ip_set (&lcl->ip, iface_ip, lcl->is_ip4);
     }
   ip_copy (&listener->c_lcl_ip, &lcl->ip, lcl->is_ip4);
@@ -142,6 +137,16 @@ tcp_connection_bind (u32 session_index, transport_endpoint_cfg_t *lcl)
   listener->cc_algo = tcp_cc_algo_get (tcp_cfg.cc_algo);
 
   tcp_connection_timers_init (listener);
+
+  if (!ip_is_zero (&lcl->ip, lcl->is_ip4))
+    {
+      if (transport_mark_used_local_endpoint (TRANSPORT_PROTO_TCP, listener->c_fib_index,
+					      &listener->c_lcl_ip, listener->c_lcl_port))
+	transport_share_local_endpoint (TRANSPORT_PROTO_TCP, listener->c_fib_index,
+					&listener->c_lcl_ip, listener->c_lcl_port);
+    }
+  else
+    listener->cfg_flags |= TCP_CFG_F_NO_ENDPOINT;
 
   TCP_EVT (TCP_EVT_BIND, listener);
 
@@ -157,18 +162,17 @@ tcp_session_bind (u32 session_index, transport_endpoint_cfg_t *tep)
 static void
 tcp_connection_unbind (u32 listener_index)
 {
-  tcp_main_t *tm = vnet_get_tcp_main ();
   tcp_connection_t *tc;
 
-  tc = pool_elt_at_index (tm->listener_pool, listener_index);
+  tc = tcp_listener_get (listener_index);
+
+  if (!(tc->cfg_flags & TCP_CFG_F_NO_ENDPOINT))
+    transport_release_local_endpoint (TRANSPORT_PROTO_TCP, tc->c_fib_index, &tc->c_lcl_ip,
+				      tc->c_lcl_port);
 
   TCP_EVT (TCP_EVT_UNBIND, tc);
 
-  /* Poison the entry */
-  if (CLIB_DEBUG > 0)
-    clib_memset (tc, 0xFA, sizeof (*tc));
-
-  pool_put_index (tm->listener_pool, listener_index);
+  tcp_connection_free (tc);
 }
 
 static u32
@@ -181,9 +185,7 @@ tcp_session_unbind (u32 listener_index)
 static transport_connection_t *
 tcp_session_get_listener (u32 listener_index)
 {
-  tcp_main_t *tm = vnet_get_tcp_main ();
-  tcp_connection_t *tc;
-  tc = pool_elt_at_index (tm->listener_pool, listener_index);
+  tcp_connection_t *tc = tcp_listener_get (listener_index);
   return &tc->connection;
 }
 
@@ -223,10 +225,19 @@ tcp_half_open_connection_cleanup (tcp_connection_t * tc)
   if (tc->c_thread_index != vlib_get_thread_index ())
     return 1;
 
-  session_half_open_delete_notify (&tc->connection);
   wrk = tcp_get_worker (tc->c_thread_index);
   tcp_timer_reset (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT_SYN);
-  tcp_half_open_connection_free (tc);
+
+  /* If connect failed, postpone cleanup to allow app to handle the error */
+  if (tc->c_flags & TRANSPORT_CONNECTION_F_ERROR)
+    {
+      session_half_open_delete_request (&tc->connection, tcp_half_open_connection_free);
+    }
+  else
+    {
+      session_half_open_delete_notify (&tc->connection);
+      tcp_half_open_connection_free (tc);
+    }
   return 0;
 }
 
@@ -268,8 +279,10 @@ tcp_connection_cleanup (tcp_connection_t * tc)
       vec_free (tc->rcv_opts.sacks);
       pool_free (tc->sack_sb.holes);
 
-      if (tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE)
+      if (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER)
 	tcp_bt_cleanup (tc);
+      else
+	tcp_dsack_cleanup (tc);
 
       tcp_connection_free (tc);
     }
@@ -313,7 +326,7 @@ tcp_connection_alloc_w_base (u8 thread_index, tcp_connection_t **base)
     {
       u32 base_index = (*base)->c_c_index;
       pool_get_aligned_safe (wrk->connections, tc, CLIB_CACHE_LINE_BYTES);
-      *base = tcp_connection_get (base_index, thread_index);
+      *base = tcp_worker_connection_get (wrk, base_index);
     }
   else
     {
@@ -403,8 +416,7 @@ tcp_connection_close (tcp_connection_t * tc)
       /* Set a timer in case the peer stops responding. Otherwise the
        * connection will be stuck here forever. */
       ASSERT (tc->timers[TCP_TIMER_WAITCLOSE] == TCP_TIMER_HANDLE_INVALID);
-      tcp_timer_set (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
-		     tcp_cfg.finwait1_time);
+      tcp_timer_set (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE, tcp_cfg.finwait1_time);
       break;
     case TCP_STATE_CLOSE_WAIT:
       if (!transport_max_tx_dequeue (&tc->connection))
@@ -412,53 +424,17 @@ tcp_connection_close (tcp_connection_t * tc)
 	  tcp_connection_timers_reset (tc);
 	  tcp_send_fin (tc);
 	  tcp_connection_set_state (tc, TCP_STATE_LAST_ACK);
-	  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
-			    tcp_cfg.lastack_time);
+	  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE, tcp_cfg.lastack_time);
 	}
       else
-	{
-	  tc->flags |= TCP_CONN_FINPNDG;
-	  /* No close-wait timeout applies while the app holds the session.
-	   * From its close on, bound the drain of the remaining data. Each
-	   * ACK of new data restarts the bound (tcp_rcv_ack_closing), so
-	   * it limits the time without progress, and it does not expire
-	   * while data is retransmitted or probed within the retransmission
-	   * limit (tcp_timer_waitclose_handler). Past that, it resets the
-	   * connection. */
-	  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
-			    tcp_cfg.closewait_time);
-	}
+	tc->flags |= TCP_CONN_FINPNDG;
       break;
     case TCP_STATE_FIN_WAIT_1:
-      /* A full close after a half-close: FIN_WAIT_1 and FIN_WAIT_2 are
-       * timed again */
-      tc->flags &= ~TCP_CONN_HALF_CLOSED;
       tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
 			tcp_cfg.finwait1_time);
       break;
-    case TCP_STATE_FIN_WAIT_2:
-      /* Reached through a half-close, so the wait for the peer's FIN was
-       * not timed while the app held the session. Now it is, as after a
-       * full close. */
-      if (tc->flags & TCP_CONN_HALF_CLOSED)
-	{
-	  tc->flags &= ~TCP_CONN_HALF_CLOSED;
-	  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
-			    tcp_cfg.finwait2_time);
-	}
-      break;
     case TCP_STATE_CLOSED:
-      /* Ended at our FIN's retransmission limit after the peer's FIN while
-       * half-closed, and kept for the app to read the rest of the peer's
-       * stream (tcp_timer_waitclose_handler): the app's close, also on
-       * detach, notifies transport closed and programs the cleanup, once.
-       * Otherwise cleanup should've been programmed already */
-      if (tc->flags & TCP_CONN_CLEANUP_ON_CLOSE)
-	{
-	  tc->flags &= ~TCP_CONN_CLEANUP_ON_CLOSE;
-	  session_transport_closed_notify (&tc->connection);
-	  tcp_program_cleanup (wrk, tc);
-	}
+      /* Cleanup should've been programmed already */
       break;
     default:
       TCP_DBG ("state: %u", tc->state);
@@ -471,31 +447,36 @@ tcp_session_half_close (u32 conn_index, clib_thread_index_t thread_index)
   tcp_worker_ctx_t *wrk;
   tcp_connection_t *tc;
 
-  tc = tcp_connection_get (conn_index, thread_index);
-  wrk = tcp_get_worker (tc->c_thread_index);
+  wrk = tcp_get_worker (thread_index);
+  tc = tcp_worker_connection_get (wrk, conn_index);
 
-  /* If the connection is not in ESTABLISHED state, ignore it */
-  if (tc->state != TCP_STATE_ESTABLISHED)
-    return;
-  if (!transport_max_tx_dequeue (&tc->connection))
-    tcp_send_fin (tc);
-  else
-    tc->flags |= TCP_CONN_FINPNDG;
-  /* The app keeps the session to receive. Until it closes, FIN_WAIT_1
-   * and FIN_WAIT_2 have no fixed timeout, as on Linux. In FIN_WAIT_1 the
-   * wait-close handler re-arms this timer while queued data is pending,
-   * whose retransmission and zero-window probes the retransmit handler
-   * aborts at its limit, and while our FIN is retransmitted within that
-   * limit; once the FIN reaches it, also while the peer keeps sending
-   * (tcp_fin_rxt_within_limit), the timer resets the connection and
-   * notifies the app of the reset or, once the peer's FIN arrived, of the
-   * end of the peer's stream, and then keeps it until the app's close. The
-   * app's close, also on detach, arms the timeouts. */
-  tc->flags |= TCP_CONN_HALF_CLOSED;
-  tcp_connection_set_state (tc, TCP_STATE_FIN_WAIT_1);
-  ASSERT (tc->timers[TCP_TIMER_WAITCLOSE] == TCP_TIMER_HANDLE_INVALID);
-  tcp_timer_set (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
-		 tcp_cfg.finwait1_time);
+  switch (tc->state)
+    {
+    case TCP_STATE_ESTABLISHED:
+      if (!transport_max_tx_dequeue (&tc->connection))
+	tcp_send_fin (tc);
+      else
+	tc->flags |= TCP_CONN_FINPNDG;
+      tcp_connection_set_state (tc, TCP_STATE_FIN_WAIT_1);
+      /* Set a timer in case the peer stops responding. Otherwise the
+       * connection will be stuck here forever. */
+      ASSERT (tc->timers[TCP_TIMER_WAITCLOSE] == TCP_TIMER_HANDLE_INVALID);
+      tcp_timer_set (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE, tcp_cfg.finwait1_time);
+      break;
+    case TCP_STATE_CLOSE_WAIT:
+      if (!transport_max_tx_dequeue (&tc->connection))
+	{
+	  tcp_connection_timers_reset (tc);
+	  tcp_send_fin (tc);
+	  tcp_connection_set_state (tc, TCP_STATE_LAST_ACK);
+	  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE, tcp_cfg.lastack_time);
+	}
+      else
+	tc->flags |= TCP_CONN_FINPNDG;
+      break;
+    default:
+      break;
+    }
 }
 
 static void
@@ -510,7 +491,7 @@ static void
 tcp_session_cleanup (u32 conn_index, clib_thread_index_t thread_index)
 {
   tcp_connection_t *tc;
-  tc = tcp_connection_get (conn_index, thread_index);
+  tc = tcp_connection_get_if_valid (conn_index, thread_index);
   if (!tc)
     return;
   tcp_connection_set_state (tc, TCP_STATE_CLOSED);
@@ -523,7 +504,7 @@ tcp_session_cleanup_ho (u32 conn_index)
   tcp_worker_ctx_t *wrk;
   tcp_connection_t *tc;
 
-  tc = tcp_half_open_connection_get (conn_index);
+  tc = tcp_ho_connection_get (conn_index);
   wrk = tcp_get_worker (tc->c_thread_index);
   tcp_timer_reset (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT_SYN);
   tcp_half_open_connection_free (tc);
@@ -576,7 +557,8 @@ tcp_connection_timers_reset (tcp_connection_t * tc)
   tcp_worker_ctx_t *wrk = tcp_get_worker (tc->c_thread_index);
   int i;
 
-  for (i = 0; i < TCP_N_TIMERS; i++)
+  tcp_retransmit_timer_reset (&wrk->timer_wheel, tc);
+  for (i = TCP_TIMER_PERSIST; i < TCP_N_TIMERS; i++)
     tcp_timer_reset (&wrk->timer_wheel, tc, i);
 }
 
@@ -768,19 +750,24 @@ tcp_init_snd_vars (tcp_connection_t * tc)
     tc->iss = tcp_generate_random_iss (tc);
   tc->snd_una = tc->iss;
   tc->snd_nxt = tc->iss + 1;
+  tc->cwnd_limited_seq = tc->snd_una;
   tc->srtt = 0.1 * THZ;		/* 100 ms */
 
   if (!tcp_cfg.csum_offload)
     tc->cfg_flags |= TCP_CFG_F_NO_CSUM_OFFLOAD;
 }
 
-void
-tcp_enable_pacing (tcp_connection_t * tc)
+static void
+tcp_enable_pacing (tcp_connection_t *tc)
 {
-  u32 byte_rate;
-  byte_rate = tc->cwnd / (tc->srtt * TCP_TICK);
-  transport_connection_tx_pacer_init (&tc->connection, byte_rate, tc->cwnd);
-  tc->mrtt_us = (u32) ~ 0;
+  u64 byte_rate;
+  u32 window;
+
+  if (!tc->mrtt_us)
+    tc->mrtt_us = (u32) ~0;
+  window = tc->cwnd ? tc->cwnd : tcp_initial_cwnd (tc);
+  byte_rate = tcp_cc_get_pacing_rate (tc);
+  transport_connection_tx_pacer_init (&tc->connection, byte_rate, window, tc->snd_mss);
 }
 
 /** Initialize tcp connection variables
@@ -790,25 +777,42 @@ tcp_enable_pacing (tcp_connection_t * tc)
 void
 tcp_connection_init_vars (tcp_connection_t * tc)
 {
+  u8 use_rack;
+
   tcp_connection_timers_init (tc);
   tcp_init_mss (tc);
   scoreboard_init (&tc->sack_sb);
+  if (!tcp_cfg.enable_dsack)
+    tc->sack_sb.flags |= TCP_DSACK_UNDO_DISABLED;
+
   if (tc->state == TCP_STATE_SYN_RCVD)
     tcp_init_snd_vars (tc);
 
+  use_rack = (tcp_cfg.enable_rack || (tc->cfg_flags & TCP_CFG_F_RACK)) &&
+	     tcp_opts_sack_permitted (&tc->rcv_opts);
+  if (use_rack)
+    {
+      tc->cfg_flags |= TCP_CFG_F_BYTE_TRACKER | TCP_CFG_F_RACK;
+      tcp_rack_init (tc);
+    }
+  else
+    {
+      tc->cfg_flags &= ~TCP_CFG_F_RACK;
+      if (tcp_cfg.enable_byte_tracker || (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER))
+	tcp_bt_init (tc);
+    }
+
+  if (tcp_cfg.enable_tx_pacing)
+    tc->connection.flags |= TRANSPORT_CONNECTION_F_IS_TX_PACED;
+
   tcp_cc_init (tc);
+  if (transport_connection_is_tx_paced (&tc->connection))
+    tcp_enable_pacing (tc);
 
   if (!tc->c_is_ip4 && ip6_address_is_link_local_unicast (&tc->c_rmt_ip6))
     tcp_add_del_adjacency (tc, 1);
 
   /*  tcp_connection_fib_attach (tc); */
-
-  if (transport_connection_is_tx_paced (&tc->connection)
-      || tcp_cfg.enable_tx_pacing)
-    tcp_enable_pacing (tc);
-
-  if (tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE)
-    tcp_bt_init (tc);
 
   if (!tcp_cfg.allow_tso)
     tc->cfg_flags |= TCP_CFG_F_NO_TSO;
@@ -903,7 +907,7 @@ format_tcp_session (u8 * s, va_list * args)
   u32 verbose = va_arg (*args, u32);
   tcp_connection_t *tc;
 
-  tc = tcp_connection_get (tci, thread_index);
+  tc = tcp_connection_get_if_valid (tci, thread_index);
   if (tc)
     s = format (s, "%U", format_tcp_connection, tc, verbose);
   else
@@ -916,13 +920,28 @@ format_tcp_listener_session (u8 * s, va_list * args)
 {
   u32 tci = va_arg (*args, u32);
   u32 __clib_unused thread_index = va_arg (*args, u32);
-  u32 verbose = va_arg (*args, u32);
+  transport_fmt_req_t fmt = { .as_u32 = va_arg (*args, u32) };
   tcp_connection_t *tc = tcp_listener_get (tci);
-  s = format (s, "%-" SESSION_CLI_ID_LEN "U", format_tcp_connection_id, tc);
-  if (verbose)
-    s = format (s, "%-" SESSION_CLI_STATE_LEN "U", format_tcp_state,
-		tc->state);
-  if (verbose == 2)
+
+  if (!transport_fmt_req_is_explicit (fmt))
+    {
+      s = format (s, "%-" SESSION_CLI_ID_LEN "U", format_tcp_connection_id, tc);
+      if (fmt.level)
+	s = format (s, "%-" SESSION_CLI_STATE_LEN "U", format_tcp_state, tc->state);
+      if (fmt.level > 1)
+	s = format (s, "\n%U", format_tcp_listener_connection, tc);
+      return s;
+    }
+
+  if (fmt.conn_id)
+    s = format (s, "%U", format_tcp_connection_id, tc);
+  if (fmt.transport_state)
+    {
+      if (fmt.conn_id)
+	s = format (s, "\t");
+      s = format (s, "%U", format_tcp_state, tc->state);
+    }
+  if (fmt.transport_detail)
     s = format (s, "\n%U", format_tcp_listener_connection, tc);
   return s;
 }
@@ -932,18 +951,35 @@ format_tcp_half_open_session (u8 * s, va_list * args)
 {
   u32 tci = va_arg (*args, u32);
   u32 __clib_unused thread_index = va_arg (*args, u32);
-  u32 verbose = va_arg (*args, u32);
+  transport_fmt_req_t fmt = { .as_u32 = va_arg (*args, u32) };
   tcp_connection_t *tc;
   u8 *state = 0;
 
-  tc = tcp_half_open_connection_get (tci);
+  tc = tcp_ho_connection_get (tci);
   if (tc->flags & TCP_CONN_HALF_OPEN_DONE)
     state = format (state, "%s", "CLOSED");
   else
     state = format (state, "%U", format_tcp_state, tc->state);
-  s = format (s, "%-" SESSION_CLI_ID_LEN "U", format_tcp_connection_id, tc);
-  if (verbose)
-    s = format (s, "%-" SESSION_CLI_STATE_LEN "v", state);
+
+  if (!transport_fmt_req_is_explicit (fmt))
+    {
+      s = format (s, "%-" SESSION_CLI_ID_LEN "U", format_tcp_connection_id, tc);
+      if (fmt.level)
+	s = format (s, "%-" SESSION_CLI_STATE_LEN "v", state);
+      vec_free (state);
+      return s;
+    }
+
+  if (fmt.conn_id)
+    s = format (s, "%U", format_tcp_connection_id, tc);
+  if (fmt.transport_state)
+    {
+      if (fmt.conn_id)
+	s = format (s, "\t");
+      s = format (s, "%v", state);
+    }
+  if (fmt.transport_detail)
+    s = format (s, "\n");
   vec_free (state);
   return s;
 }
@@ -951,7 +987,7 @@ format_tcp_half_open_session (u8 * s, va_list * args)
 static transport_connection_t *
 tcp_session_get_transport (u32 conn_index, clib_thread_index_t thread_index)
 {
-  tcp_connection_t *tc = tcp_connection_get (conn_index, thread_index);
+  tcp_connection_t *tc = tcp_connection_get_if_valid (conn_index, thread_index);
   if (PREDICT_FALSE (!tc))
     return 0;
   return &tc->connection;
@@ -960,13 +996,15 @@ tcp_session_get_transport (u32 conn_index, clib_thread_index_t thread_index)
 static transport_connection_t *
 tcp_half_open_session_get_transport (u32 conn_index)
 {
-  tcp_connection_t *tc = tcp_half_open_connection_get (conn_index);
+  tcp_connection_t *tc = tcp_ho_connection_get_if_valid (conn_index);
   return &tc->connection;
 }
 
 static int
 tcp_set_attribute (tcp_connection_t *tc, transport_endpt_attr_t *attr)
 {
+  tcp_cc_algorithm_t *cc_algo;
+  u8 was_tx_paced;
   int rv = 0;
 
   switch (attr->type)
@@ -980,6 +1018,9 @@ tcp_set_attribute (tcp_connection_t *tc, transport_endpt_attr_t *attr)
       tc->snd_mss = clib_min (tc->snd_mss, tc->mss);
       break;
     case TRANSPORT_ENDPT_ATTR_FLAGS:
+      rv = tcp_bt_enable (tc, attr->flags & TRANSPORT_ENDPT_ATTR_F_RATE_SAMPLING);
+      if (rv)
+	break;
       if (attr->flags & TRANSPORT_ENDPT_ATTR_F_CSUM_OFFLOAD)
 	tc->cfg_flags |= TCP_CFG_F_NO_CSUM_OFFLOAD;
       else
@@ -995,25 +1036,23 @@ tcp_set_attribute (tcp_connection_t *tc, transport_endpt_attr_t *attr)
 	  tc->cfg_flags |= TCP_CFG_F_NO_TSO;
 	  tc->cfg_flags &= ~TCP_CFG_F_TSO;
 	}
-      if (attr->flags & TRANSPORT_ENDPT_ATTR_F_RATE_SAMPLING)
-	{
-	  if (!(tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE))
-	    tcp_bt_init (tc);
-	  tc->cfg_flags |= TCP_CFG_F_RATE_SAMPLE;
-	}
-      else
-	{
-	  if (tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE)
-	    tcp_bt_cleanup (tc);
-	  tc->cfg_flags &= ~TCP_CFG_F_RATE_SAMPLE;
-	}
       break;
     case TRANSPORT_ENDPT_ATTR_CC_ALGO:
-      if (tc->cc_algo == tcp_cc_algo_get (attr->cc_algo))
+      cc_algo = tcp_cc_algo_get (attr->cc_algo);
+      if (tc->cc_algo == cc_algo)
 	break;
+      if (tc->snd_una != tc->snd_nxt)
+	{
+	  rv = -1;
+	  break;
+	}
+      was_tx_paced = transport_connection_is_tx_paced (&tc->connection);
       tcp_cc_cleanup (tc);
-      tc->cc_algo = tcp_cc_algo_get (attr->cc_algo);
-      tcp_cc_init (tc);
+      tc->cc_algo = cc_algo;
+      rv = tcp_cc_init (tc);
+      if (!was_tx_paced && transport_connection_is_tx_paced (&tc->connection))
+	tcp_enable_pacing (tc);
+      tcp_connection_tx_pacer_update (tc);
       break;
     default:
       rv = -1;
@@ -1044,7 +1083,7 @@ tcp_get_attribute (tcp_connection_t *tc, transport_endpt_attr_t *attr)
 	attr->flags |= TRANSPORT_ENDPT_ATTR_F_CSUM_OFFLOAD;
       if (tc->cfg_flags & TCP_CFG_F_TSO)
 	attr->flags |= TRANSPORT_ENDPT_ATTR_F_GSO;
-      if (tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE)
+      if (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER)
 	attr->flags |= TRANSPORT_ENDPT_ATTR_F_RATE_SAMPLING;
       break;
     case TRANSPORT_ENDPT_ATTR_CC_ALGO:
@@ -1062,7 +1101,7 @@ static int
 tcp_session_attribute (u32 conn_index, clib_thread_index_t thread_index,
 		       u8 is_get, transport_endpt_attr_t *attr)
 {
-  tcp_connection_t *tc = tcp_connection_get (conn_index, thread_index);
+  tcp_connection_t *tc = tcp_connection_get_if_valid (conn_index, thread_index);
 
   if (PREDICT_FALSE (!tc))
     return -1;
@@ -1078,7 +1117,7 @@ tcp_session_cal_goal_size (tcp_connection_t * tc)
 {
   u16 goal_size = tc->snd_mss;
 
-  goal_size = tcp_cfg.max_gso_size - tc->snd_mss % tcp_cfg.max_gso_size;
+  goal_size = tcp_cfg.max_gso_size - tcp_cfg.max_gso_size % tc->snd_mss;
   goal_size = clib_min (goal_size, tc->snd_wnd / 2);
 
   return goal_size > tc->snd_mss ? goal_size : tc->snd_mss;
@@ -1182,42 +1221,6 @@ tcp_session_send_params (transport_connection_t * trans_conn,
   return 0;
 }
 
-/**
- * Sent data, our FIN or a zero-window probe is still being retransmitted
- * within the retransmission limit: tcp_timer_retransmit_handler and
- * tcp_timer_persist_handler back off rto_boff on each attempt, and the
- * retransmit handler aborts a connection with sent data once it reached
- * TCP_RTO_BOFF_MAX. An ACK or SACK of new data resets rto_boff; so does,
- * outside loss recovery, any acceptable segment advertising a window of at
- * least one MSS (tcp_update_snd_wnd), changed or not. Retransmit timeouts
- * of data start loss recovery, so only a peer taking data resets their
- * backoff. Our FIN is retransmitted outside loss recovery: see
- * tcp_fin_rxt_within_limit. Read on wait-close expiry only.
- */
-static inline int
-tcp_rxt_within_limit (tcp_connection_t *tc)
-{
-  return ((tcp_timer_is_active (tc, TCP_TIMER_RETRANSMIT)
-	   || tcp_timer_is_active (tc, TCP_TIMER_PERSIST))
-	  && tc->rto_boff < TCP_RTO_BOFF_MAX);
-}
-
-/**
- * Our FIN is still being retransmitted within the retransmission limit. A
- * peer that keeps sending data or window updates without ACKing the FIN
- * resets rto_boff, so the FIN's retransmissions are also bounded by the
- * time their backoff takes to reach the limit when nothing resets it,
- * noted at the first of them (tcp_fin_rxt_limit_init). Read on wait-close
- * expiry only.
- */
-static inline int
-tcp_fin_rxt_within_limit (tcp_connection_t *tc)
-{
-  return (tcp_rxt_within_limit (tc)
-	  && !(tc->fin_rxt_limit
-	       && tcp_time_now_us (tc->c_thread_index) >= tc->fin_rxt_limit));
-}
-
 static void
 tcp_timer_waitclose_handler (tcp_connection_t * tc)
 {
@@ -1226,101 +1229,34 @@ tcp_timer_waitclose_handler (tcp_connection_t * tc)
   switch (tc->state)
     {
     case TCP_STATE_CLOSE_WAIT:
-      /* The app has not closed and still holds the session, which may
-       * still send. As on Linux, keep it open and leave the other timers
-       * running. The app's close, also on detach, arms the drain bound. */
+      tcp_connection_timers_reset (tc);
+      /* App never returned with a close */
       if (!(tc->flags & TCP_CONN_FINPNDG))
-	break;
-
-      /* After the app's close, no progress for the drain bound, but the
-       * peer may only be slow to get lost data or to open its window: keep
-       * draining while retransmissions or probes are within the limit. */
-      if (tcp_rxt_within_limit (tc))
 	{
-	  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
-			    tcp_cfg.closewait_time);
-	  break;
-	}
-
-      /* Past the limit, or nothing left being retransmitted or probed:
-       * the queued data cannot be delivered. Reset, as the retransmit
-       * handler's abort does and as Linux does for an orphaned socket past
-       * its retries, rather than end the stream with a FIN after
-       * truncated data. */
-      tcp_connection_timers_reset (tc);
-      tcp_send_reset (tc);
-      tcp_connection_set_state (tc, TCP_STATE_CLOSED);
-      session_transport_closed_notify (&tc->connection);
-      tcp_program_cleanup (wrk, tc);
-      tcp_worker_stats_inc (wrk, to_closewait2, 1);
-      break;
-    case TCP_STATE_FIN_WAIT_1:
-      /* Half-closed and the app still holds the session, which may still
-       * be sending and receiving: as on Linux, no fixed fin-wait-1
-       * timeout, also not once the peer's FIN arrived. Keep the other
-       * timers running and check again later while queued data is
-       * pending (the retransmit handler aborts a dead peer) or our FIN is
-       * retransmitted within the retransmission limit. FIN retransmissions
-       * are not aborted, so once the FIN reached the limit without an ACK,
-       * also while the peer keeps sending, reset the connection below,
-       * for the app as a reset or, after the peer's FIN, as its end.
-       * The app's close re-arms this. */
-      if ((tc->flags & TCP_CONN_HALF_CLOSED)
-	  && ((tc->flags & TCP_CONN_FINPNDG) || tcp_fin_rxt_within_limit (tc)))
-	{
-	  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
-			    tcp_cfg.finwait1_time);
-	  break;
-	}
-      /* After the app's close and the peer's FIN, no progress for the
-       * drain bound (tcp_rcv_ack_closing), but the peer may only be slow
-       * to get lost data or to open its window: keep draining while
-       * retransmissions or probes are within the limit, as in CLOSE_WAIT.
-       * Past it, reset below. */
-      if (!(tc->flags & TCP_CONN_HALF_CLOSED)
-	  && (tc->flags & TCP_CONN_FINPNDG) && (tc->flags & TCP_CONN_FINRCVD)
-	  && tcp_rxt_within_limit (tc))
-	{
-	  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
-			    tcp_cfg.closewait_time);
-	  break;
-	}
-      tcp_connection_timers_reset (tc);
-      /* Half-closed, held by the app, and our FIN past the limit: the peer
-       * never got the end of our stream, so reset it. Without the peer's
-       * FIN, the peer may still be sending: end it for the app as an
-       * error, as Linux does with ETIMEDOUT, and notify the reset
-       * (ECONNRESET in VCL) before the transport closed notification,
-       * which alone would be a DISCONNECTED the app reads as the end of the
-       * peer's stream. After the peer's FIN (FINRCVD, never notified while
-       * our FIN was pending), that stream did end: notify only its end,
-       * the app's DISCONNECTED, so the app reads all received data, then
-       * EOF, as on Linux, where the error is then only a socket error.
-       * Keep the connection, CLOSED, until the app's close, also on detach
-       * (tcp_connection_close): its removal ends the session's transport,
-       * after which VCL fails reads of unread data (ENOTCONN). Notify a
-       * closing transport, as for a peer FIN while established, not a
-       * closed one, whose close the session layer does not pass to TCP
-       * (session_transport_close). While the transport is closing, the
-       * app's reads that reopen a zero window would still send an ACK
-       * (tcp_session_app_rx_evt): not after this reset. */
-      if (tc->flags & TCP_CONN_HALF_CLOSED)
-	{
-	  tcp_send_reset (tc);
 	  tcp_connection_set_state (tc, TCP_STATE_CLOSED);
-	  tcp_worker_stats_inc (wrk, to_finwait1, 1);
-	  if (tc->flags & TCP_CONN_FINRCVD)
-	    {
-	      tc->flags &= ~TCP_CONN_ZERO_RWND_SENT;
-	      tc->flags |= TCP_CONN_CLEANUP_ON_CLOSE;
-	      session_transport_closing_notify (&tc->connection);
-	      break;
-	    }
-	  session_transport_reset_notify (&tc->connection);
 	  session_transport_closed_notify (&tc->connection);
 	  tcp_program_cleanup (wrk, tc);
+	  tcp_worker_stats_inc (wrk, to_closewait, 1);
 	  break;
 	}
+
+      /* Send FIN either way and switch to LAST_ACK. */
+      tcp_cong_recovery_off (tc);
+      /* Make sure we don't try to send unsent data */
+      tc->snd_nxt = tc->snd_una;
+      tcp_send_fin (tc);
+      tcp_connection_set_state (tc, TCP_STATE_LAST_ACK);
+      session_transport_closed_notify (&tc->connection);
+
+      /* Make sure we don't wait in LAST ACK forever */
+      tcp_timer_set (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
+		     tcp_cfg.lastack_time);
+      tcp_worker_stats_inc (wrk, to_closewait2, 1);
+
+      /* Don't delete the connection yet */
+      break;
+    case TCP_STATE_FIN_WAIT_1:
+      tcp_connection_timers_reset (tc);
       if (tc->flags & TCP_CONN_FINPNDG)
 	{
 	  /* If FIN pending, we haven't sent everything, but we did try.
@@ -1354,10 +1290,6 @@ tcp_timer_waitclose_handler (tcp_connection_t * tc)
       tcp_worker_stats_inc (wrk, to_closing, 1);
       break;
     case TCP_STATE_FIN_WAIT_2:
-      /* Half-closed and the app still holds the session to receive: as
-       * on Linux, wait for the peer's FIN. The app's close re-arms this. */
-      if (tc->flags & TCP_CONN_HALF_CLOSED)
-	break;
       tcp_send_reset (tc);
       tcp_connection_timers_reset (tc);
       tcp_connection_set_state (tc, TCP_STATE_CLOSED);
@@ -1401,9 +1333,9 @@ tcp_dispatch_pending_timers (tcp_worker_ctx_t * wrk)
       timer_id = timer_handle >> 28;
 
       if (PREDICT_TRUE (timer_id != TCP_TIMER_RETRANSMIT_SYN))
-	tc = tcp_connection_get (connection_index, thread_index);
+	tc = tcp_connection_get_if_valid (connection_index, thread_index);
       else
-	tc = tcp_half_open_connection_get (connection_index);
+	tc = tcp_ho_connection_get_if_valid (connection_index);
 
       if (PREDICT_FALSE (!tc))
 	continue;
@@ -1419,7 +1351,6 @@ tcp_dispatch_pending_timers (tcp_worker_ctx_t * wrk)
       if (PREDICT_FALSE (tc->timers[timer_id] != TCP_TIMER_HANDLE_INVALID))
 	continue;
 
-      vlib_useful_cpu_handled (wrk->vm, 1);
       (*timer_expiration_handlers[timer_id]) (tc);
     }
 
@@ -1440,10 +1371,14 @@ tcp_handle_cleanups (tcp_worker_ctx_t * wrk, clib_time_type_t now)
       if (req->free_time > now)
 	break;
       clib_fifo_sub2 (wrk->pending_cleanups, req);
-      vlib_useful_cpu_handled (wrk->vm, 1);
-      tc = tcp_connection_get (req->connection_index, thread_index);
+      tc = tcp_connection_get_if_valid (req->connection_index, thread_index);
       if (PREDICT_FALSE (!tc))
 	continue;
+      if (PREDICT_FALSE (tc->c_s_index == ~0))
+	{
+	  tcp_connection_cleanup (tc);
+	  continue;
+	}
       tcp_connection_cleanup_and_notify (tc);
     }
 }
@@ -1490,7 +1425,7 @@ tcp_session_app_rx_evt (transport_connection_t *conn)
   return 0;
 }
 
-const static transport_proto_vft_t tcp_proto = {
+static const transport_proto_vft_t tcp_proto = {
   .enable = vnet_tcp_enable_disable,
   .start_listen = tcp_session_bind,
   .stop_listen = tcp_session_unbind,
@@ -1577,9 +1512,9 @@ tcp_expired_timers_dispatch (u32 * expired_timers)
       timer_id = expired_timers[i] >> 28;
 
       if (timer_id != TCP_TIMER_RETRANSMIT_SYN)
-	tc = tcp_connection_get (connection_index, thread_index);
+	tc = tcp_worker_connection_get (wrk, connection_index);
       else
-	tc = tcp_half_open_connection_get (connection_index);
+	tc = tcp_ho_connection_get (connection_index);
 
       TCP_EVT (TCP_EVT_TIMER_POP, connection_index, timer_id);
 
@@ -1791,8 +1726,11 @@ tcp_configuration_init (void)
   tcp_cfg.default_mtu = 1500;
   tcp_cfg.initial_cwnd_multiplier = 0;
   tcp_cfg.enable_tx_pacing = 1;
+  tcp_cfg.enable_rack = 0;
   tcp_cfg.allow_tso = 0;
   tcp_cfg.csum_offload = 1;
+  tcp_cfg.enable_dsack = 1;
+  tcp_cfg.enable_byte_tracker = 0;
   tcp_cfg.cc_algo = TCP_CC_CUBIC;
   tcp_cfg.rwnd_min_update_ack = 1;
   tcp_cfg.max_gso_size = TCP_MAX_GSO_SZ;
@@ -1844,11 +1782,3 @@ tcp_init (vlib_main_t * vm)
 }
 
 VLIB_INIT_FUNCTION (tcp_init);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

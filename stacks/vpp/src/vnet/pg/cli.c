@@ -1,41 +1,9 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * pg_cli.c: packet generator cli
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* pg_cli.c: packet generator cli */
 
 #include <sys/stat.h>
 
@@ -382,7 +350,13 @@ new_stream (vlib_main_t * vm,
 
       else if (unformat (input, "buffer-flags %U",
 			 unformat_vnet_buffer_flags, &s.buffer_flags))
-	;
+	{
+	  if (s.buffer_flags & VNET_BUFFER_F_GSO)
+	    {
+	      if (unformat (input, "gso-size %u", &s.gso_size))
+		;
+	    }
+	}
       else if (unformat (input, "buffer-offload-flags %U",
 			 unformat_vnet_buffer_offload_flags, &s.buffer_oflags))
 	;
@@ -694,6 +668,8 @@ create_pg_if_cmd_fn (vlib_main_t * vm,
 	      goto done;
 	    }
 	}
+      else if (unformat (line_input, "csum-offload-enabled"))
+	args.flags |= PG_INTERFACE_FLAG_CSUM_OFFLOAD;
       else if (unformat (line_input, "hw-addr %U", unformat_ethernet_address,
 			 args.hw_addr.bytes))
 	args.hw_addr_set = 1;
@@ -722,7 +698,7 @@ VLIB_CLI_COMMAND (create_pg_if_cmd, static) = {
   .short_help =
     "create packet-generator interface <interface name>"
     " [hw-addr <addr>] [gso-enabled gso-size <size> [coalesce-enabled]]"
-    " [mode <ethernet | ip4 | ip6>]",
+    " [csum-offload-enabled] [mode <ethernet | ip4 | ip6>]",
   .function = create_pg_if_cmd_fn,
 };
 
@@ -773,6 +749,74 @@ VLIB_CLI_COMMAND (delete_pg_if_cmd, static) = {
   .function = delete_pg_if_cmd_fn,
 };
 
+static u8 *
+format_pg_interface_mode (u8 *s, va_list *va)
+{
+  pg_interface_mode_t mode = va_arg (*va, pg_interface_mode_t);
+
+  if (mode == PG_MODE_IP4)
+    s = format (s, "ip4");
+  else if (mode == PG_MODE_IP6)
+    s = format (s, "ip6");
+  else // mode == PG_MODE_ETHERNET
+    s = format (s, "ethernet");
+  return s;
+}
+
+static clib_error_t *
+show_pg_if_cmd_fn (vlib_main_t *vm, unformat_input_t *input,
+		   vlib_cli_command_t *cmd)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  u32 sw_if_index = ~0;
+  pg_interface_details_t pid = { 0 };
+  int rv = 0;
+
+  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    {
+      if (unformat (input, "sw_if_index %d", &sw_if_index))
+	;
+      else if (unformat (input, "%U", unformat_vnet_sw_interface, vnm,
+			 &sw_if_index))
+	;
+      else
+	{
+	  return clib_error_create ("unknown input `%U'",
+				    format_unformat_error, input);
+	}
+    }
+
+  if (sw_if_index == ~0)
+    return clib_error_return (0,
+			      "please specify interface name or sw_if_index");
+
+  rv = pg_interface_details (sw_if_index, &pid);
+  if (rv == VNET_API_ERROR_INVALID_SW_IF_INDEX)
+    return clib_error_return (0, "not a pg interface");
+
+  vlib_cli_output (vm, "Interface: %U", format_vnet_hw_if_index_name, vnm,
+		   pid.hw_if_index);
+  vlib_cli_output (vm, "  id: %d", pid.id);
+  vlib_cli_output (vm, "  mode: %U", format_pg_interface_mode, pid.mode);
+  if ((pid.mode & PG_MODE_ETHERNET) == PG_MODE_ETHERNET)
+    vlib_cli_output (vm, "  hw-addr: %U", format_ethernet_address,
+		     pid.hw_addr.bytes);
+  vlib_cli_output (vm, "  csum_offload_enabled: %d", pid.csum_offload_enabled);
+  vlib_cli_output (vm, "  gso_enabled: %d", pid.gso_enabled);
+  if (pid.gso_enabled)
+    vlib_cli_output (vm, "    gso_size: %d", pid.gso_size);
+  vlib_cli_output (vm, "  coalesce_enabled: %d", pid.coalesce_enabled);
+
+  return 0;
+}
+
+VLIB_CLI_COMMAND (show_pg_if_cmd, static) = {
+  .path = "show packet-generator interface",
+  .short_help = "show packet-generator interface {<interface name> | "
+		"sw_if_index <sw_idx>}",
+  .function = show_pg_if_cmd_fn,
+};
+
 /* Dummy init function so that we can be linked in. */
 static clib_error_t *
 pg_cli_init (vlib_main_t * vm)
@@ -781,11 +825,3 @@ pg_cli_init (vlib_main_t * vm)
 }
 
 VLIB_INIT_FUNCTION (pg_cli_init);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

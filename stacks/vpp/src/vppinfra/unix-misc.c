@@ -1,39 +1,7 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Copyright (c) 2005 Eliot Dresselhaus
  */
-/*
-  Copyright (c) 2005 Eliot Dresselhaus
-
-  Permission is hereby granted, free of charge, to any person obtaining
-  a copy of this software and associated documentation files (the
-  "Software"), to deal in the Software without restriction, including
-  without limitation the rights to use, copy, modify, merge, publish,
-  distribute, sublicense, and/or sell copies of the Software, and to
-  permit persons to whom the Software is furnished to do so, subject to
-  the following conditions:
-
-  The above copyright notice and this permission notice shall be
-  included in all copies or substantial portions of the Software.
-
-  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-*/
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -224,6 +192,7 @@ unix_proc_file_contents (char *file, u8 ** result)
 __clib_export __clib_weak void
 os_panic (void)
 {
+  fprintf (stderr, "os_panic() called, aborting.\n");
   abort ();
 }
 
@@ -263,6 +232,7 @@ os_puts (u8 *string, uword string_length, uword is_error)
 __clib_export __clib_weak void
 os_out_of_memory (void)
 {
+  fprintf (stderr, "Out-of-memory, calling os_panic().\n");
   os_panic ();
 }
 
@@ -291,12 +261,12 @@ os_get_cpu_affinity_bitmap ()
   int cpu;
   uword *affinity_cpus;
 
-  clib_bitmap_alloc (affinity_cpus, __CPU_SETSIZE);
+  clib_bitmap_alloc (affinity_cpus, CPU_SETSIZE);
   clib_bitmap_zero (affinity_cpus);
 
   /* set__os_affinity_cpu_set once on first call to
    * os_get_cpu_affinity_bitmap() */
-  if (__CPU_COUNT_S (sizeof (cpu_set_t), &__os_affinity_cpu_set) == 0)
+  if (CPU_COUNT_S (sizeof (cpu_set_t), &__os_affinity_cpu_set) == 0)
     {
       int ret;
       ret = sched_getaffinity (0, sizeof (cpu_set_t), &__os_affinity_cpu_set);
@@ -307,8 +277,8 @@ os_get_cpu_affinity_bitmap ()
 	}
     }
 
-  for (cpu = 0; cpu < __CPU_SETSIZE; cpu++)
-    if (__CPU_ISSET_S (cpu, sizeof (cpu_set_t), &__os_affinity_cpu_set))
+  for (cpu = 0; cpu < CPU_SETSIZE; cpu++)
+    if (CPU_ISSET_S (cpu, sizeof (cpu_set_t), &__os_affinity_cpu_set))
       clib_bitmap_set (affinity_cpus, cpu, 1);
   return affinity_cpus;
 #elif defined(__FreeBSD__)
@@ -409,7 +379,7 @@ os_translate_cpu_bmp_to_affinity_bitmap (clib_bitmap_t *cpu_bmp)
     return NULL;
 
   uword *translated_cpulist;
-  clib_bitmap_alloc (translated_cpulist, __CPU_SETSIZE);
+  clib_bitmap_alloc (translated_cpulist, CPU_SETSIZE);
   clib_bitmap_zero (translated_cpulist);
 
   uword cpu_it;
@@ -502,11 +472,3 @@ os_get_exec_path ()
   vec_add (rv, tmp, sz);
   return rv;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

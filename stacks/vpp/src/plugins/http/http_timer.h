@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2022 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef SRC_PLUGINS_HTTP_HTTP_TIMER_H_
@@ -37,9 +27,10 @@ extern http_tw_ctx_t http_tw_ctx;
 
 void http_timers_init (vlib_main_t *vm, http_conn_timeout_fn *rpc_cb,
 		       http_conn_invalidate_timer_fn *invalidate_cb);
+void http_timers_set_state (vlib_main_t *vm, bool enabled);
 
 static inline void
-http_conn_timer_start (http_conn_t *hc)
+http_conn_timer_start (http_ctx_t *hc)
 {
   http_tw_ctx_t *twc = &http_tw_ctx;
   u32 hs_handle;
@@ -49,13 +40,12 @@ http_conn_timer_start (http_conn_t *hc)
   hs_handle = hc->c_thread_index << 24 | hc->hc_hc_index;
 
   clib_spinlock_lock (&twc->tw_lock);
-  hc->timer_handle =
-    tw_timer_start_2t_1w_2048sl (&twc->tw, hs_handle, 0, hc->timeout);
+  hc->timer_handle = tw_timer_start_2t_1w_2048sl (&twc->tw, hs_handle, 0, hc->hc_timeout);
   clib_spinlock_unlock (&twc->tw_lock);
 }
 
 static inline void
-http_conn_timer_stop (http_conn_t *hc)
+http_conn_timer_stop (http_ctx_t *hc)
 {
   http_tw_ctx_t *twc = &http_tw_ctx;
 
@@ -70,30 +60,21 @@ http_conn_timer_stop (http_conn_t *hc)
 }
 
 static inline void
-http_conn_timer_update (http_conn_t *hc)
+http_conn_timer_update (http_ctx_t *hc)
 {
   http_tw_ctx_t *twc = &http_tw_ctx;
   u32 hs_handle;
 
   clib_spinlock_lock (&twc->tw_lock);
   if (hc->timer_handle != HTTP_TIMER_HANDLE_INVALID)
-    tw_timer_update_2t_1w_2048sl (&twc->tw, hc->timer_handle, hc->timeout);
+    tw_timer_update_2t_1w_2048sl (&twc->tw, hc->timer_handle, hc->hc_timeout);
   else
     {
       ASSERT (hc->hc_hc_index <= 0x00FFFFFF);
       hs_handle = hc->c_thread_index << 24 | hc->hc_hc_index;
-      hc->timer_handle =
-	tw_timer_start_2t_1w_2048sl (&twc->tw, hs_handle, 0, hc->timeout);
+      hc->timer_handle = tw_timer_start_2t_1w_2048sl (&twc->tw, hs_handle, 0, hc->hc_timeout);
     }
   clib_spinlock_unlock (&twc->tw_lock);
 }
 
 #endif /* SRC_PLUGINS_HTTP_HTTP_TIMER_H_ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

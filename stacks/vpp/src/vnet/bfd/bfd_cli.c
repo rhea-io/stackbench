@@ -1,17 +1,8 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2011-2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 /**
  * @file
  * @brief BFD CLI implementation
@@ -92,19 +83,17 @@ format_bfd_session_cli (u8 * s, va_list * args)
   s =
     format (s, "%10s %-32s %20u\n", "", "Transmit interval",
 	    bfd_nsec_to_usec (bs->transmit_interval_nsec));
-  u64 now = clib_cpu_time_now ();
+  u64 now = (u64) (vlib_time_now (vm) * NSEC_PER_SEC);
   u8 *tmp = NULL;
   if (bs->last_tx_nsec > 0)
     {
-      tmp = format (tmp, "%.2fs ago", (now - bs->last_tx_nsec) *
-		    vm->clib_time.seconds_per_clock);
+      tmp = format (tmp, "%.2fs ago", (f64) (now - bs->last_tx_nsec) / NSEC_PER_SEC);
       s = format (s, "%10s %-32s %20v\n", "", "Last control frame tx", tmp);
       vec_reset_length (tmp);
     }
   if (bs->last_rx_nsec)
     {
-      tmp = format (tmp, "%.2fs ago", (now - bs->last_rx_nsec) *
-		    vm->clib_time.seconds_per_clock);
+      tmp = format (tmp, "%.2fs ago", (f64) (now - bs->last_rx_nsec) / NSEC_PER_SEC);
       s = format (s, "%10s %-32s %20v\n", "", "Last control frame rx", tmp);
       vec_reset_length (tmp);
     }
@@ -116,15 +105,11 @@ format_bfd_session_cli (u8 * s, va_list * args)
       s =
 	format (s, "%10s %-32s %20u\n", "", "Echo transmit interval",
 		bfd_nsec_to_usec (bs->echo_transmit_interval_nsec));
-      tmp =
-	format (tmp, "%.2fs ago",
-		(now -
-		 bs->echo_last_tx_nsec) * vm->clib_time.seconds_per_clock);
+      tmp = format (tmp, "%.2fs ago", (f64) (now - bs->echo_last_tx_nsec) / NSEC_PER_SEC);
       s = format (s, "%10s %-32s %20v\n", "", "Last echo frame tx", tmp);
       vec_reset_length (tmp);
-      tmp = format (tmp, "%.6fs",
-		    (bs->echo_last_rx_nsec - bs->echo_last_tx_nsec) *
-		    vm->clib_time.seconds_per_clock);
+      tmp =
+	format (tmp, "%.6fs", (f64) (bs->echo_last_rx_nsec - bs->echo_last_tx_nsec) / NSEC_PER_SEC);
       s =
 	format (s, "%10s %-32s %20v\n", "", "Last echo frame roundtrip time",
 		tmp);
@@ -993,11 +978,3 @@ VLIB_CLI_COMMAND (bfd_cli_udp_del_echo_source_cmd, static) = {
   .short_help = "bfd udp echo-source del",
   .function = bfd_cli_udp_del_echo_source,
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

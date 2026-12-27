@@ -1,41 +1,9 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * buffer_funcs.h: VLIB buffer related functions/inlines
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* buffer_funcs.h: VLIB buffer related functions/inlines */
 
 #ifndef included_vlib_buffer_funcs_h
 #define included_vlib_buffer_funcs_h
@@ -66,16 +34,35 @@ typedef void (vlib_buffer_enqueue_to_single_next_fn_t) (
 typedef void (vlib_buffer_enqueue_to_single_next_with_aux_fn_t) (
   vlib_main_t *vm, vlib_node_runtime_t *node, u32 *ers, u32 *aux_data,
   u16 next_index, u32 count);
+typedef void (vlib_buffer_enqueue_to_single_next_with_aux64_fn_t) (vlib_main_t *vm,
+								   vlib_node_runtime_t *node,
+								   u32 *ers, u64 *aux_data,
+								   u16 next_index, u32 count);
+typedef void (vlib_buffer_enqueue_to_single_next_with_aux64_and_scalar_fn_t) (
+  vlib_main_t *vm, vlib_node_runtime_t *node, u32 *buffers, u64 *aux_data, void *scalar_data,
+  u16 scalar_size, u16 next_index, u32 count);
 
-typedef u32 (vlib_buffer_enqueue_to_thread_fn_t) (
-  vlib_main_t *vm, vlib_node_runtime_t *node, u32 frame_queue_index,
-  u32 *buffer_indices, u16 *thread_indices, u32 n_packets,
-  int drop_on_congestion);
+typedef u32 (vlib_buffer_enqueue_to_thread_fn_t) (vlib_main_t *vm, vlib_node_runtime_t *node,
+						  u32 handoff_queue_index, u32 *buffer_indices,
+						  u16 *thread_indices, u32 n_packets);
+typedef u32 (vlib_buffer_enqueue_to_single_thread_fn_t) (vlib_main_t *vm, vlib_node_runtime_t *node,
+							 u32 handoff_queue_index,
+							 u32 *buffer_indices,
+							 clib_thread_index_t thread_index,
+							 u32 n_packets);
 
-typedef u32 (vlib_buffer_enqueue_to_thread_with_aux_fn_t) (
-  vlib_main_t *vm, vlib_node_runtime_t *node, u32 frame_queue_index,
-  u32 *buffer_indices, u32 *aux, u16 *thread_indices, u32 n_packets,
-  int drop_on_congestion);
+typedef u32 (vlib_buffer_enqueue_to_thread_with_aux_fn_t) (vlib_main_t *vm,
+							   vlib_node_runtime_t *node,
+							   u32 handoff_queue_index,
+							   u32 *buffer_indices, u32 *aux,
+							   u16 *thread_indices, u32 n_packets);
+
+vlib_buffer_enqueue_to_thread_fn_t vlib_buffer_enqueue_to_thread_fn;
+vlib_buffer_enqueue_to_single_thread_fn_t vlib_buffer_enqueue_to_single_thread_fn;
+vlib_buffer_enqueue_to_thread_with_aux_fn_t vlib_buffer_enqueue_to_thread_with_aux_fn;
+extern clib_march_fn_registration *vlib_buffer_enqueue_to_thread_fn_march_fn_registrations;
+extern clib_march_fn_registration *vlib_buffer_enqueue_to_single_thread_fn_march_fn_registrations;
+extern clib_march_fn_registration *vlib_buffer_enqueue_to_thread_with_aux_fn_march_fn_registrations;
 
 typedef struct
 {
@@ -85,7 +72,11 @@ typedef struct
   vlib_buffer_enqueue_to_single_next_fn_t *buffer_enqueue_to_single_next_fn;
   vlib_buffer_enqueue_to_single_next_with_aux_fn_t
     *buffer_enqueue_to_single_next_with_aux_fn;
+  vlib_buffer_enqueue_to_single_next_with_aux64_fn_t *buffer_enqueue_to_single_next_with_aux64_fn;
+  vlib_buffer_enqueue_to_single_next_with_aux64_and_scalar_fn_t
+    *buffer_enqueue_to_single_next_with_aux64_and_scalar_fn;
   vlib_buffer_enqueue_to_thread_fn_t *buffer_enqueue_to_thread_fn;
+  vlib_buffer_enqueue_to_single_thread_fn_t *buffer_enqueue_to_single_thread_fn;
   vlib_buffer_enqueue_to_thread_with_aux_fn_t
     *buffer_enqueue_to_thread_with_aux_fn;
 } vlib_buffer_func_main_t;
@@ -182,7 +173,7 @@ vlib_buffer_copy_indices_to_ring (u32 * ring, u32 * src, u32 start,
 }
 
 static_always_inline void
-vlib_buffer_copy_template (vlib_buffer_t * b, vlib_buffer_t * bt)
+vlib_buffer_copy_template (vlib_buffer_t *b, const vlib_buffer_template_t *bt)
 {
 #if defined CLIB_HAVE_VEC512
   b->as_u8x64[0] = bt->as_u8x64[0];
@@ -370,8 +361,37 @@ vlib_get_next_buffer (vlib_main_t * vm, vlib_buffer_t * b)
 	  ? vlib_get_buffer (vm, b->next_buffer) : 0);
 }
 
-uword vlib_buffer_length_in_chain_slow_path (vlib_main_t * vm,
-					     vlib_buffer_t * b_first);
+uword vlib_buffer_length_in_chain_slow_path (vlib_main_t *vm, vlib_buffer_t *b_first,
+					     vlib_buffer_t **b_last, u16 *count);
+
+/** \brief Get length in bytes of the buffer chain return last
+
+    @param vm - (vlib_main_t *) vlib main data structure pointer
+    @param b - (void *) buffer pointer
+    @param lb - (vlib_buffer_t **) store last buffer pointer here
+    @param count - (u16 *) store buffer count here
+    @return - (uword) length of buffer chain, and a pointer to the
+	      last buffer in the chain
+*/
+always_inline uword
+vlib_buffer_length_in_chain_lb (vlib_main_t *vm, vlib_buffer_t *b, vlib_buffer_t **lb, u16 *count)
+{
+  uword len = b->current_length;
+
+  if (PREDICT_TRUE ((b->flags & VLIB_BUFFER_NEXT_PRESENT) == 0))
+    {
+      if (lb)
+	*lb = b;
+      if (count)
+	*count = 1;
+      return len;
+    }
+
+  if (!lb && !count && PREDICT_TRUE (b->flags & VLIB_BUFFER_TOTAL_LENGTH_VALID))
+    return len + b->total_length_not_including_first_buffer;
+
+  return vlib_buffer_length_in_chain_slow_path (vm, b, lb, count);
+}
 
 /** \brief Get length in bytes of the buffer chain
 
@@ -380,17 +400,9 @@ uword vlib_buffer_length_in_chain_slow_path (vlib_main_t * vm,
     @return - (uword) length of buffer chain
 */
 always_inline uword
-vlib_buffer_length_in_chain (vlib_main_t * vm, vlib_buffer_t * b)
+vlib_buffer_length_in_chain (vlib_main_t *vm, vlib_buffer_t *b)
 {
-  uword len = b->current_length;
-
-  if (PREDICT_TRUE ((b->flags & VLIB_BUFFER_NEXT_PRESENT) == 0))
-    return len;
-
-  if (PREDICT_TRUE (b->flags & VLIB_BUFFER_TOTAL_LENGTH_VALID))
-    return len + b->total_length_not_including_first_buffer;
-
-  return vlib_buffer_length_in_chain_slow_path (vm, b);
+  return vlib_buffer_length_in_chain_lb (vm, b, NULL, NULL);
 }
 
 /** \brief Get length in bytes of the buffer index buffer chain
@@ -751,6 +763,100 @@ vlib_buffer_pool_put (vlib_main_t * vm, u8 buffer_pool_index,
 			    n_buffers - n_empty);
   bp->n_avail += n_buffers - n_empty;
   clib_spinlock_unlock (&bp->lock);
+}
+
+/** \brief Strictly allocate exactly @c n_buffers into ring from specific pool
+
+    Attempts to allocate @c n_buffers into @c ring starting at @c start.
+    If fewer than @c n_buffers are allocated, partial allocation is returned
+    to @c buffer_pool_index and the function reports failure.
+
+    @param vm - (vlib_main_t *) vlib main data structure pointer
+    @param ring - (u32 *) buffer index ring
+    @param start - (u32) first slot in the ring
+    @param ring_size - (u32) ring size
+    @param n_buffers - (u32) number of buffers requested
+    @param buffer_pool_index - (u8) source buffer pool index
+    @return - (u32) 1 on full success, 0 on failure
+*/
+always_inline __clib_warn_unused_result u32
+vlib_buffer_strict_alloc_to_ring_from_pool (vlib_main_t *vm, u32 *ring, u32 start, u32 ring_size,
+					    u32 n_buffers, u8 buffer_pool_index)
+{
+  u32 n_alloc;
+
+  n_alloc =
+    vlib_buffer_alloc_to_ring_from_pool (vm, ring, start, ring_size, n_buffers, buffer_pool_index);
+  if (PREDICT_TRUE (n_alloc == n_buffers))
+    return 1;
+
+  if (n_alloc)
+    {
+      if (PREDICT_TRUE (start + n_alloc <= ring_size))
+	vlib_buffer_pool_put (vm, buffer_pool_index, ring + start, n_alloc);
+      else
+	{
+	  u32 n = ring_size - start;
+	  vlib_buffer_pool_put (vm, buffer_pool_index, ring + start, n);
+	  vlib_buffer_pool_put (vm, buffer_pool_index, ring, n_alloc - n);
+	}
+    }
+
+  return 0;
+}
+
+/** \brief Strictly allocate exactly @c n_buffers from a specific buffer pool
+
+    Attempts to allocate @c n_buffers from @c buffer_pool_index into @c buffers.
+    If fewer than @c n_buffers are allocated, any partial allocation is returned
+    back to the same pool and the function reports failure.
+
+    @param vm - (vlib_main_t *) vlib main data structure pointer
+    @param buffers - (u32 *) destination buffer index array
+    @param n_buffers - (u32) number of buffers requested
+    @param buffer_pool_index - (u8) source buffer pool index
+    @return - (u32) 1 on full success, 0 on failure
+*/
+always_inline __clib_warn_unused_result u32
+vlib_buffer_strict_alloc_from_pool (vlib_main_t *vm, u32 *buffers, u32 n_buffers,
+				    u8 buffer_pool_index)
+{
+  u32 n_alloc = vlib_buffer_alloc_from_pool (vm, buffers, n_buffers, buffer_pool_index);
+  if (PREDICT_TRUE (n_alloc == n_buffers))
+    return 1;
+
+  if (n_alloc)
+    vlib_buffer_pool_put (vm, buffer_pool_index, buffers, n_alloc);
+  return 0;
+}
+
+/** \brief Strictly allocate exactly @c n_buffers from default numa pool
+
+    @param vm - (vlib_main_t *) vlib main data structure pointer
+    @param buffers - (u32 *) destination buffer index array
+    @param n_buffers - (u32) number of buffers requested
+    @return - (u32) 1 on full success, 0 on failure
+*/
+always_inline __clib_warn_unused_result u32
+vlib_buffer_strict_alloc (vlib_main_t *vm, u32 *buffers, u32 n_buffers)
+{
+  u8 index = vlib_buffer_pool_get_default_for_numa (vm, vm->numa_node);
+  return vlib_buffer_strict_alloc_from_pool (vm, buffers, n_buffers, index);
+}
+
+/** \brief Strictly allocate exactly @c n_buffers from specific numa node
+
+    @param vm - (vlib_main_t *) vlib main data structure pointer
+    @param buffers - (u32 *) destination buffer index array
+    @param n_buffers - (u32) number of buffers requested
+    @param numa_node - (u32) numa node
+    @return - (u32) 1 on full success, 0 on failure
+*/
+always_inline __clib_warn_unused_result u32
+vlib_buffer_strict_alloc_on_numa (vlib_main_t *vm, u32 *buffers, u32 n_buffers, u32 numa_node)
+{
+  u8 index = vlib_buffer_pool_get_default_for_numa (vm, numa_node);
+  return vlib_buffer_strict_alloc_from_pool (vm, buffers, n_buffers, index);
 }
 
 /** \brief return unused buffers back to pool
@@ -1213,22 +1319,26 @@ vlib_buffer_move (vlib_main_t * vm, vlib_buffer_t * b, i16 offset)
     memmove (destination, source, length);
 }
 
-/** \brief Create a maximum of 256 clones of buffer and store them
+/** \brief Create a maximum of 255 clones of buffer and store them
     in the supplied array
 
     @param vm - (vlib_main_t *) vlib main data structure pointer
     @param src_buffer - (u32) source buffer index
     @param buffers - (u32 * ) buffer index array
-    @param n_buffers - (u16) number of buffer clones requested (<=256)
+    @param n_buffers - (u16) number of buffer clones requested (<=255)
     @param head_end_offset - (u16) offset relative to current position
-           where packet head ends
+	   where packet head ends
     @param offset - (i16) copy packet head at current position if 0,
-           else at offset position to change headroom space as specified
+	   else at offset position to change headroom space as specified
     @return - (u16) number of buffers actually cloned, may be
     less than the number requested or zero
 */
+
+/* vlib_buffer_t ref_count is u8, limit clone count to 255 to avoid overflow */
+#define VLIB_BUFFER_MAX_CLONE 255
+
 always_inline u16
-vlib_buffer_clone_256 (vlib_main_t * vm, u32 src_buffer, u32 * buffers,
+vlib_buffer_clone_255 (vlib_main_t *vm, u32 src_buffer, u32 *buffers,
 		       u16 n_buffers, u16 head_end_offset, i16 offset)
 {
   u16 i;
@@ -1236,7 +1346,7 @@ vlib_buffer_clone_256 (vlib_main_t * vm, u32 src_buffer, u32 * buffers,
 
   ASSERT (s->ref_count == 1);
   ASSERT (n_buffers);
-  ASSERT (n_buffers <= 256);
+  ASSERT (n_buffers <= VLIB_BUFFER_MAX_CLONE);
   ASSERT (offset + VLIB_BUFFER_PRE_DATA_SIZE >= 0);
   ASSERT ((offset + head_end_offset) <
 	  vlib_buffer_get_default_data_size (vm));
@@ -1268,6 +1378,12 @@ vlib_buffer_clone_256 (vlib_main_t * vm, u32 src_buffer, u32 * buffers,
   n_buffers = vlib_buffer_alloc_from_pool (vm, buffers, n_buffers,
 					   s->buffer_pool_index);
 
+  if (PREDICT_FALSE (n_buffers == 0))
+    {
+      buffers[0] = src_buffer;
+      return 1;
+    }
+
   for (i = 0; i < n_buffers; i++)
     {
       vlib_buffer_t *d = vlib_get_buffer (vm, buffers[i]);
@@ -1296,11 +1412,16 @@ vlib_buffer_clone_256 (vlib_main_t * vm, u32 src_buffer, u32 * buffers,
       d->next_buffer = src_buffer;
     }
   vlib_buffer_advance (s, head_end_offset);
-  s->ref_count = n_buffers ? n_buffers : s->ref_count;
+  /* reset ref_count because it is now the tail of N new buffers */
+  s->ref_count = n_buffers;
+
   while (s->flags & VLIB_BUFFER_NEXT_PRESENT)
     {
       s = vlib_get_buffer (vm, s->next_buffer);
-      s->ref_count = n_buffers ? n_buffers : s->ref_count;
+      /* add to the ref_count of all tail buffers
+       * minus 1 because src_buffer became a tail
+       */
+      s->ref_count += (n_buffers - 1);
     }
 
   return n_buffers;
@@ -1327,18 +1448,17 @@ vlib_buffer_clone_at_offset (vlib_main_t * vm, u32 src_buffer, u32 * buffers,
   vlib_buffer_t *s = vlib_get_buffer (vm, src_buffer);
   u16 n_cloned = 0;
 
-  while (n_buffers > 256)
+  while (n_buffers > VLIB_BUFFER_MAX_CLONE)
     {
       vlib_buffer_t *copy;
       copy = vlib_buffer_copy (vm, s);
-      n_cloned += vlib_buffer_clone_256 (vm,
-					 vlib_get_buffer_index (vm, copy),
-					 (buffers + n_cloned),
-					 256, head_end_offset, offset);
-      n_buffers -= 256;
+      if (copy)
+	n_cloned +=
+	  vlib_buffer_clone_255 (vm, vlib_get_buffer_index (vm, copy), (buffers + n_cloned),
+				 VLIB_BUFFER_MAX_CLONE, head_end_offset, offset);
+      n_buffers -= VLIB_BUFFER_MAX_CLONE;
     }
-  n_cloned += vlib_buffer_clone_256 (vm, src_buffer,
-				     buffers + n_cloned,
+  n_cloned += vlib_buffer_clone_255 (vm, src_buffer, buffers + n_cloned,
 				     n_buffers, head_end_offset, offset);
 
   return n_cloned;
@@ -1646,11 +1766,3 @@ vlib_buffer_chain_linearize (vlib_main_t * vm, vlib_buffer_t * b)
 }
 
 #endif /* included_vlib_buffer_funcs_h */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

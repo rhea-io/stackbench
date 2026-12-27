@@ -1,22 +1,11 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2018-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/session/application_interface.h>
 #include <vnet/session/application.h>
 #include <vnet/session/session.h>
-#include <vnet/tls/tls_types.h>
 #include <vppinfra/lock.h>
 
 #ifndef SRC_VNET_TLS_TLS_H_
@@ -82,7 +71,8 @@ STATIC_ASSERT (sizeof (tls_ctx_id_t) <= TRANSPORT_CONN_ID_LEN,
   _ (RESUME, "resume")                                                        \
   _ (HS_DONE, "handshake-done")                                               \
   _ (ASYNC_RD, "async-read")                                                  \
-  _ (SHUTDOWN_TRANSPORT, "shutdown-transport")
+  _ (SHUTDOWN_TRANSPORT, "shutdown-transport")                                \
+  _ (ASYNC_CERT, "async-cert")
 
 typedef enum tls_conn_flags_bit_
 {
@@ -122,22 +112,24 @@ typedef struct tls_ctx_
   tls_conn_flags_t flags;
   u8 *srv_hostname;
   u32 ckpair_index;
+  u32 ca_trust_index;
+  u32 tls_profile_index; /**< TLS profile index, ~0 = use defaults */
+  u32 crypto_owner_app_wrk_index;
   transport_proto_t tls_type;
   u8 *alpn_list;
   tls_alpn_proto_t alpn_selected;
+  tls_verify_cfg_t verify_cfg;
 } tls_ctx_t;
 
 typedef struct tls_main_
 {
   u32 app_index;
   tls_ctx_t *listener_ctx_pool;
-  tls_ctx_t *half_open_ctx_pool;
   u32 *postponed_ho_free;
   u32 *ho_free_list;
   u8 **rx_bufs;
   u8 **tx_bufs;
 
-  uword *alpn_proto_by_str;
   /*
    * Config
    */
@@ -167,7 +159,11 @@ typedef struct tls_engine_vft_
   int (*ctx_transport_close) (tls_ctx_t * ctx);
   int (*ctx_transport_reset) (tls_ctx_t *ctx);
   int (*ctx_app_close) (tls_ctx_t * ctx);
+  int (*ctx_attribute) (tls_ctx_t *ctx, u8 is_get,
+			transport_endpt_attr_t *attr);
   int (*ctx_reinit_cachain) (void);
+  clib_error_t *(*unformat_cfg) (unformat_input_t *input);
+  const char *name;
 } tls_engine_vft_t;
 
 extern tls_engine_vft_t *tls_vfts;
@@ -190,11 +186,3 @@ void tls_add_postponed_ho_cleanups (u32 ho_index);
 void tls_flush_postponed_ho_cleanups ();
 
 #endif /* SRC_VNET_TLS_TLS_H_ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

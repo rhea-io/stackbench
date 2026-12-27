@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2018 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/ipsec/ipsec.h>
@@ -227,13 +217,10 @@ test_ipsec_spd_outbound_perf_command_fn (vlib_main_t *vm,
       p0 = NULL;
       if (flow_cache_enabled)
 	{
-	  p0 = ipsec4_out_spd_find_flow_cache_entry (
-	    im, 0,
-	    clib_net_to_host_u32 (ip4_start +
-				  ((flows - 1) - rand_val[j]) * 32),
-	    clib_net_to_host_u32 (ip4_start +
-				  ((flows - 1) - rand_val[j]) * 32),
-	    clib_net_to_host_u16 (1), clib_net_to_host_u16 (1));
+	  p0 = ipsec4_out_spd_find_flow_cache_entry (im->ipsec4_out_spd_hash_tbl, im, 0,
+						     ip4_start + ((flows - 1) - rand_val[j]) * 32,
+						     ip4_start + ((flows - 1) - rand_val[j]) * 32,
+						     1, 1, im->ipsec4_out_spd_hash_num_buckets - 1);
 	  if (p0)
 	    count_cached++;
 	}
@@ -385,11 +372,3 @@ VLIB_CLI_COMMAND (test_ipsec_command, static) = {
   .short_help = "test ipsec sa <ID> seq-num <VALUE>",
   .function = test_ipsec_command_fn,
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

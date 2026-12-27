@@ -1,18 +1,5 @@
-/*
- *------------------------------------------------------------------
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2018 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
  */
 
 #ifndef _AF_XDP_H_
@@ -22,18 +9,54 @@
 #include <vnet/interface.h>
 #include <xdp/xsk.h>
 
+/* Compatibility for older kernel UAPI headers (pre-5.18). */
+#ifndef XDP_USE_SG
+#define XDP_USE_SG (1 << 4)
+#endif
+
+#ifndef XDP_PKT_CONTD
+#define XDP_PKT_CONTD (1 << 0)
+#endif
+
+#define AF_XDP_TX_COPY_MAX_SEGS		18 /* CONFIG_MAX_SKB_FRAGS + 1 portable copy-mode limit. */
 #define AF_XDP_NUM_RX_QUEUES_ALL        ((u16)-1)
+#define AF_XDP_BUSY_POLL_USECS_DEFAULT	20
+#define AF_XDP_BUSY_POLL_BUDGET_DEFAULT 64
+
+static_always_inline u32
+af_xdp_addr2bi (u64 addr)
+{
+  return addr >> CLIB_LOG2_CACHE_LINE_BYTES;
+}
+
+static_always_inline void
+af_xdp_buffer_index_from_xdp_addr (u32 *bis, u32 *n_free, u64 addr)
+{
+  bis[(*n_free)++] = af_xdp_addr2bi (xsk_umem__extract_addr (addr));
+}
+
+static_always_inline void
+af_xdp_buffer_free_no_next_batch (vlib_main_t *vm, u32 *bis, u32 *n_free)
+{
+  if (*n_free)
+    {
+      vlib_buffer_free_no_next (vm, bis, *n_free);
+      *n_free = 0;
+    }
+}
 
 #define af_xdp_log(lvl, dev, f, ...) \
   vlib_log(lvl, af_xdp_main.log_class, "%v: " f, (dev)->name, ##__VA_ARGS__)
 
-#define foreach_af_xdp_device_flags                                           \
-  _ (0, INITIALIZED, "initialized")                                           \
-  _ (1, ERROR, "error")                                                       \
-  _ (2, ADMIN_UP, "admin-up")                                                 \
-  _ (3, LINK_UP, "link-up")                                                   \
-  _ (4, ZEROCOPY, "zero-copy")                                                \
-  _ (5, SYSCALL_LOCK, "syscall-lock")
+#define foreach_af_xdp_device_flags                                                                \
+  _ (0, INITIALIZED, "initialized")                                                                \
+  _ (1, ERROR, "error")                                                                            \
+  _ (2, ADMIN_UP, "admin-up")                                                                      \
+  _ (3, LINK_UP, "link-up")                                                                        \
+  _ (4, ZEROCOPY, "zero-copy")                                                                     \
+  _ (5, SYSCALL_LOCK, "syscall-lock")                                                              \
+  _ (6, MULTI_BUFFER, "multi-buffer")                                                              \
+  _ (7, BUSY_POLL, "busy-poll")
 
 enum
 {
@@ -67,6 +90,11 @@ typedef struct
   struct xsk_ring_cons rx;
   struct xsk_ring_prod fq;
   int xsk_fd;
+
+  /* multi-buffer partial packet state */
+  u32 mb_head_bi;
+  u32 mb_tail_bi;
+  u32 mb_total_len;
 
   /* fields below are accessed in control-plane only (cold) */
 
@@ -105,11 +133,14 @@ typedef struct
   u32 sw_if_index;
   u32 hw_if_index;
   u32 flags;
+  u32 tx_max_segs;
   u8 pool;			/* buffer pool index */
   u8 txq_num;
 
   /* fields below are accessed in control-plane only (cold) */
 
+  u32 busy_poll_usecs;
+  u16 busy_poll_budget;
   char *name;
   char *linux_ifname;
   u32 dev_instance;
@@ -122,7 +153,7 @@ typedef struct
   struct xsk_umem **umem;
   struct xsk_socket **xsk;
 
-  struct bpf_object *bpf_obj;
+  struct xdp_program *xdp_prog; /* libxdp program handle */
   unsigned linux_ifindex;
 
   /* error */
@@ -148,7 +179,11 @@ typedef enum
 typedef enum
 {
   AF_XDP_CREATE_FLAGS_NO_SYSCALL_LOCK = 1,
+  AF_XDP_CREATE_FLAGS_MAC_REUSE = 2,
+  AF_XDP_CREATE_FLAGS_MULTI_BUFFER = 4,
 } af_xdp_create_flag_t;
+
+#define AF_XDP_MB_DEFAULT_PROG "xsk_def_xdp_prog.o"
 
 typedef struct
 {
@@ -161,6 +196,8 @@ typedef struct
   u32 rxq_size;
   u32 txq_size;
   u32 rxq_num;
+  u32 busy_poll_usecs;
+  u16 busy_poll_budget;
 
   /* return */
   int rv;
@@ -169,9 +206,10 @@ typedef struct
 } af_xdp_create_if_args_t;
 
 void af_xdp_create_if (vlib_main_t * vm, af_xdp_create_if_args_t * args);
-void af_xdp_delete_if (vlib_main_t * vm, af_xdp_device_t * ad);
+int af_xdp_delete_if (vlib_main_t *vm, af_xdp_device_t *ad);
 
 void af_xdp_device_input_refill (af_xdp_device_t *ad);
+void af_xdp_device_input_reset (af_xdp_device_t *ad);
 
 extern vlib_node_registration_t af_xdp_input_node;
 extern vnet_device_class_t af_xdp_device_class;
@@ -190,9 +228,11 @@ typedef struct
   u32 hw_if_index;
 } af_xdp_input_trace_t;
 
-#define foreach_af_xdp_tx_func_error                                          \
-  _ (NO_FREE_SLOTS, "no free tx slots")                                       \
-  _ (SYSCALL_REQUIRED, "syscall required")                                    \
+#define foreach_af_xdp_tx_func_error                                                               \
+  _ (NO_FREE_SLOTS, "no free tx slots")                                                            \
+  _ (TOO_MANY_SEGS, "too many packet segments")                                                    \
+  _ (ZERO_LENGTH_SEG, "zero length packet segment")                                                \
+  _ (SYSCALL_REQUIRED, "syscall required")                                                         \
   _ (SYSCALL_FAILURES, "syscall failures")
 
 typedef enum
@@ -204,11 +244,3 @@ typedef enum
 } af_xdp_tx_func_error_t;
 
 #endif /* _AF_XDP_H_ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

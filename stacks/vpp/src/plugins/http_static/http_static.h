@@ -1,17 +1,8 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017-2022 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #ifndef __included_http_static_h__
 #define __included_http_static_h__
 
@@ -47,6 +38,7 @@ typedef struct hss_session_
   u32 listener_index;
   u8 *target_path;
   u8 *target_query;
+  u8 *authority;
   http_req_method_t rt;
   /** Fully-resolved file path */
   u8 *path;
@@ -128,6 +120,25 @@ typedef hss_url_handler_rc_t (*hss_url_handler_fn) (hss_url_handler_args_t *);
 typedef void (*hss_register_url_fn) (hss_url_handler_fn, char *, int);
 typedef void (*hss_session_send_fn) (hss_url_handler_args_t *args);
 
+#define foreach_hss_listener_flags                                                                 \
+  _ (HTTP1_ONLY)                                                                                   \
+  _ (NEED_CRYPTO)                                                                                  \
+  _ (HTTP3)
+
+typedef enum hss_listener_flags_bit_
+{
+#define _(sym) HSS_LISTENER_F_BIT_##sym,
+  foreach_hss_listener_flags
+#undef _
+} hss_listener_flags_bit_t;
+
+typedef enum hss_listener_flags_
+{
+#define _(sym) HSS_LISTENER_F_##sym = 1 << HSS_LISTENER_F_BIT_##sym,
+  foreach_hss_listener_flags
+#undef _
+} __clib_packed hss_listener_flags_t;
+
 typedef struct hss_listener_
 {
   /** Path to file hash table */
@@ -141,7 +152,7 @@ typedef struct hss_listener_
   /** Max cache size before LRU occurs */
   u64 cache_size;
   /** Maximum size of a request body (in bytes) **/
-  u64 max_body_size;
+  u64 max_req_body_size;
   /** Maximum size of a large memory allocation */
   u32 rx_buff_thresh;
   /** Timeout during which client connection will stay open */
@@ -156,6 +167,7 @@ typedef struct hss_listener_
   u32 l_index;
   /** Listener session handle */
   session_handle_t session_handle;
+  u8 flags;
 } hss_listener_t;
 
 /** \brief Main data structure
@@ -208,6 +220,7 @@ typedef struct
 extern hss_main_t hss_main;
 
 int hss_create (vlib_main_t *vm);
+int hss_destroy (vlib_main_t *vm);
 
 static inline hss_listener_t *
 hss_listener_get (u32 l_index)
@@ -230,11 +243,3 @@ hss_session_t *hss_session_get (clib_thread_index_t thread_index,
 				u32 hs_index);
 
 #endif /* __included_http_static_h__ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

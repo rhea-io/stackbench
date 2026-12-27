@@ -15,13 +15,25 @@
 
 set -eEo pipefail
 
+#
+# If caller sets CHECKSTYLE_COMMIT, check that commit, otherwise default to
+# checking the most recent commit.
+#
+# Examples:
+#
+#   CHECKSTYLE_COMMIT=HEAD~3 checkstyle.sh
+#   CHECKSTYLE_COMMIT=<hash> checkstyle.sh
+#
+: ${CHECKSTYLE_COMMIT:=HEAD}
+echo Checking commit "${CHECKSTYLE_COMMIT}"
+
 CLANG_FORMAT_VER_REGEX='([0-9]+)\.[0-9]+\.[0-9]+'
 CLANG_FORMAT_DIFF="/usr/share/clang/clang-format-diff.py"
 
 # TODO: Remove clang-format-${CLANG_FORMAT_VER} from 'make install-deps' when
 #       CLANG_FORMAT_VER default value is upgraded to 15 after Ubuntu-20.04 is deprecated
 CLANG_FORMAT_VER=${CLANG_FORMAT_VER:-11}
-GIT_DIFF_ARGS="-U0 --no-color --relative HEAD~1"
+GIT_DIFF_ARGS="-U0 --no-color --relative ${CHECKSTYLE_COMMIT}~1 ${CHECKSTYLE_COMMIT}"
 GIT_DIFF_EXCLUDE_LIST=(
     ':!*.patch'
     ':(exclude)*src/vppinfra/dlmalloc.*'
@@ -121,10 +133,67 @@ if [ ${line_count} -gt 0 ] ; then
     exit 1
 fi
 
+added_files=$(git diff ${GIT_DIFF_ARGS} --diff-filter=A --name-only -- \
+    ${GIT_DIFF_EXCLUDE_LIST[@]} \
+    '*.c' '*.h' '*.cmake' '*.py' 'CMakeLists.txt')
+
+if [ -n "${added_files}" ] ; then
+    for f in ${added_files} ; do
+	if ! grep -q "SPDX-License-Identifier:" "${f}" ; then
+	    echo
+	    echo "*******************************************************************"
+	    echo "* CHECKSTYLE FAILED"
+	    echo "* Missing 'SPDX-License-Identifier:' in new file: ${f}"
+	    echo "*******************************************************************"
+	    rm ${in}
+	    exit 1
+	fi
+    done
+fi
+
+line_count=$(sed -n '/^+.*fd\.io coding-style-patch-verification:/p' ${in} | wc -l)
+if [ ${line_count} -gt 0 ] ; then
+    echo
+    echo "*******************************************************************"
+    echo "* CHECKSTYLE FAILED"
+    echo "* use of 'fd.io coding-style-patch-verification' footer is"
+    echo "* deprecated and should be removed"
+    echo "*******************************************************************"
+    rm ${in}
+    exit 1
+fi
+
 out=$(mktemp)
 
-cat ${in} | ${CLANG_FORMAT_DIFF} ${CLANG_FORMAT_DIFF_ARGS} > ${out}
+# Behavior of clang-format-diff changed starting with version 18.
+# Formerly it always returned 0 unless there was an error running
+# clang-format
+# Now it returns 1 if clang-format generates different code than
+# the code on the filesystem that's being inspected.
+# So we need to prevent the script from exiting when it returns 1 due to the
+# earlier invocation of 'set -e'. And we need to disambiguate between when
+# formatting changes are required and other errors when 1 is returned.
+diff_rv=0
+format_diff=0
+cat ${in} | ${CLANG_FORMAT_DIFF} ${CLANG_FORMAT_DIFF_ARGS} > ${out} || diff_rv=$?
+if [ ${diff_rv} -eq 1 ] && grep -c '(before formatting)' ${out} ; then
+    # clang-format-diff-like output found
+    format_diff=1
+fi
+
 rm ${in}
+
+if [[ ${diff_rv} -ne 0 && ${format_diff} -eq 0 ]]; then
+    if [ -f ${out} ]; then
+        cat ${out}
+	rm ${out}
+    fi
+    echo "*******************************************************************"
+    echo "* CHECKSTYLE FAILED"
+    echo "* ${CLANG_FORMAT_DIFF} exited with status ${diff_rv}"
+    echo "*******************************************************************"
+    exit ${diff_rv}
+fi
 
 line_count=$(cat ${out} | wc -l)
 

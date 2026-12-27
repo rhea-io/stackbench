@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2022 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/session/application_interface.h>
@@ -64,6 +54,7 @@ typedef struct
   u64 appns_secret;
   u32 ckpair_index;
   u8 need_crypto;
+  u8 use_http3;
 } hcc_main_t;
 
 typedef enum
@@ -147,10 +138,12 @@ hcc_ts_connected_callback (u32 app_index, u32 hc_index, session_t *as,
       return -1;
     }
 
-  hs = hcc_session_get (hc_index, 0);
   wrk = hcc_worker_get (as->thread_index);
   new_hs = hcc_session_alloc (wrk);
   new_hs_index = new_hs->session_index;
+  /* Refetch hs after the alloc: hcc_session_alloc() may have grown and
+   * reallocated the same pool that hs points into, invalidating it. */
+  hs = hcc_session_get (hc_index, 0);
   clib_memcpy_fast (new_hs, hs, sizeof (*hs));
   new_hs->session_index = new_hs_index;
   new_hs->thread_index = as->thread_index;
@@ -167,7 +160,8 @@ hcc_ts_connected_callback (u32 app_index, u32 hc_index, session_t *as,
   msg.method_type = HTTP_REQ_GET;
   /* request target */
   msg.data.target_path_offset = 0;
-  msg.data.target_path_len = vec_len (hcm->http_query);
+  /* request target len must be without null termination */
+  msg.data.target_path_len = strlen ((char *) hcm->http_query);
   /* custom headers */
   msg.data.headers_offset = msg.data.target_path_len;
   msg.data.headers_len = headers.tail_offset;
@@ -179,7 +173,7 @@ hcc_ts_connected_callback (u32 app_index, u32 hc_index, session_t *as,
     msg.data.target_path_len + msg.data.headers_len + msg.data.body_len;
 
   svm_fifo_seg_t segs[3] = { { (u8 *) &msg, sizeof (msg) },
-			     { hcm->http_query, vec_len (hcm->http_query) },
+			     { hcm->http_query, msg.data.target_path_len },
 			     { headers_buf, msg.data.headers_len } };
 
   rv = svm_fifo_enqueue_segments (as->tx_fifo, segs, 3, 0 /* allow partial */);
@@ -269,10 +263,16 @@ hcc_ts_rx_callback (session_t *ts)
     }
 
   u32 max_deq = svm_fifo_max_dequeue (ts->rx_fifo);
+  if (!max_deq)
+    goto done;
 
   u32 n_deq = clib_min (hs->to_recv, max_deq);
-  u64 curr = vec_len (hcm->http_response);
-  rv = svm_fifo_dequeue (ts->rx_fifo, n_deq, hcm->http_response + curr);
+  u32 curr = vec_len (hcm->http_response);
+  u8 *data = hcm->http_response + curr;
+  /* vec_reset_length poisons the reserved capacity under ASAN; unpoison
+   * the destination bytes before dequeuing through the raw pointer */
+  clib_mem_unpoison (data, n_deq);
+  rv = svm_fifo_dequeue (ts->rx_fifo, n_deq, data);
   if (rv < 0)
     {
       clib_warning ("app dequeue(n=%d) failed; rv = %d", n_deq, rv);
@@ -281,6 +281,12 @@ hcc_ts_rx_callback (session_t *ts)
 
   if (rv != n_deq)
     return -1;
+
+  if (svm_fifo_needs_deq_ntf (ts->rx_fifo, n_deq))
+    {
+      svm_fifo_clear_deq_ntf (ts->rx_fifo);
+      session_program_transport_io_evt (ts->handle, SESSION_IO_EVT_RX);
+    }
 
   vec_set_len (hcm->http_response, curr + n_deq);
   ASSERT (hs->to_recv >= rv);
@@ -317,6 +323,18 @@ hcc_ho_cleanup_callback (session_t *ts)
   hcc_ho_session_free (ts->opaque);
 }
 
+static int
+hcc_add_segment_callback (u32 app_index, u64 segment_handle)
+{
+  return 0;
+}
+
+static int
+hcc_del_segment_callback (u32 app_index, u64 segment_handle)
+{
+  return 0;
+}
+
 static session_cb_vft_t hcc_session_cb_vft = {
   .session_accept_callback = hcc_ts_accept_callback,
   .session_disconnect_callback = hcc_ts_disconnect_callback,
@@ -326,6 +344,8 @@ static session_cb_vft_t hcc_session_cb_vft = {
   .session_reset_callback = hcc_ts_reset_callback,
   .session_transport_closed_callback = hcc_ts_transport_closed,
   .half_open_cleanup_callback = hcc_ho_cleanup_callback,
+  .add_segment_callback = hcc_add_segment_callback,
+  .del_segment_callback = hcc_del_segment_callback,
 };
 
 static clib_error_t *
@@ -384,12 +404,17 @@ hcc_attach ()
 static int
 hcc_connect_rpc (void *rpc_args)
 {
+  hcc_main_t *hcm = &hcc_main;
   vnet_connect_args_t *a = rpc_args;
   int rv;
 
   rv = vnet_connect (a);
   if (rv)
-    clib_warning (0, "connect returned: %U", format_session_error, rv);
+    {
+      clib_warning ("connect returned: %U", format_session_error, rv);
+      hcc_ho_session_free (a->api_context);
+      vlib_process_signal_event_mt (hcm->vlib_main, hcm->cli_node_index, HCC_CONNECT_FAILED, 0);
+    }
 
   session_endpoint_free_ext_cfgs (&a->sep_ext);
   vec_free (a);
@@ -430,6 +455,8 @@ hcc_connect ()
 	&a->sep_ext, TRANSPORT_ENDPT_EXT_CFG_CRYPTO,
 	sizeof (transport_endpt_crypto_cfg_t));
       ext_cfg->crypto.ckpair_index = hcm->ckpair_index;
+      if (hcm->use_http3)
+	ext_cfg->crypto.alpn_protos[0] = TLS_ALPN_PROTO_HTTP_3;
     }
 
   /* allocate http session on main thread */
@@ -513,6 +540,7 @@ hcc_detach ()
   rv = vnet_application_detach (da);
   hcm->test_client_attached = 0;
   hcm->app_index = ~0;
+  vnet_app_del_cert_key_pair (hcm->ckpair_index);
 
   return rv;
 }
@@ -553,6 +581,7 @@ hcc_command_fn (vlib_main_t *vm, unformat_input_t *input,
   hcm->prealloc_fifos = 0;
   hcm->private_segment_size = 0;
   hcm->fifo_size = 0;
+  hcm->use_http3 = 0;
 
   if (hcm->test_client_attached)
     return clib_error_return (0, "failed: already running!");
@@ -578,8 +607,8 @@ hcc_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	;
       else if (unformat (line_input, "secret %lu", &hcm->appns_secret))
 	;
-      else if (unformat (line_input, "query %s", &hcm->http_query))
-	;
+      else if (unformat (line_input, "http3"))
+	hcm->use_http3 = 1;
       else
 	{
 	  err = clib_error_return (0, "unknown input `%U'",
@@ -597,13 +626,19 @@ hcc_command_fn (vlib_main_t *vm, unformat_input_t *input,
       goto done;
     }
 
+  if ((rv = parse_target ((char **) &hcm->uri, (char **) &hcm->http_query)))
+    {
+      err = clib_error_return (0, "target parse error: %U",
+			       format_session_error, rv);
+      goto done;
+    }
+
   if ((rv = parse_uri ((char *) hcm->uri, &hcm->connect_sep)))
     {
       err = clib_error_return (0, "Uri parse error: %d", rv);
       goto done;
     }
-  hcm->need_crypto = hcm->connect_sep.transport_proto == TRANSPORT_PROTO_TLS;
-  hcm->connect_sep.transport_proto = TRANSPORT_PROTO_HTTP;
+  hcm->need_crypto = hcm->connect_sep.flags & SESSION_ENDPT_CFG_F_SECURE;
 
   session_enable_disable_args_t args = { .is_en = 1,
 					 .rt_engine_type =
@@ -630,8 +665,9 @@ done:
 
 VLIB_CLI_COMMAND (hcc_command, static) = {
   .path = "http cli client",
-  .short_help = "[appns <app-ns> secret <appns-secret>] uri http://<ip-addr> "
-		"query <query-string> [no-output]",
+  .short_help =
+    "[appns <app-ns> secret <appns-secret>] uri http[s]://<ip-addr>/<target> "
+    "[no-output] [http3]",
   .function = hcc_command_fn,
   .is_mp_safe = 1,
 };
@@ -640,18 +676,12 @@ static clib_error_t *
 hcc_main_init (vlib_main_t *vm)
 {
   hcc_main_t *hcm = &hcc_main;
+  session_endpoint_cfg_t sep_null = SESSION_ENDPOINT_CFG_NULL;
 
   hcm->app_index = ~0;
   hcm->vlib_main = vm;
+  hcm->connect_sep = sep_null;
   return 0;
 }
 
 VLIB_INIT_FUNCTION (hcc_main_init);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

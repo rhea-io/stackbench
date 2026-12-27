@@ -1,41 +1,9 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * pg.h: VLIB packet generator
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* pg.h: VLIB packet generator */
 
 #ifndef included_vlib_pg_h
 #define included_vlib_pg_h
@@ -127,6 +95,9 @@ typedef struct pg_stream_t
 
   /* Buffer flags to set in each packet e.g. l2 valid  flags */
   u32 buffer_flags;
+
+  /* GSO size to set in each packet, when buffer is gso-ed */
+  u32 gso_size;
 
   /* Buffer offload flags to set in each packet e.g. checksum offload flags */
   u32 buffer_oflags;
@@ -324,6 +295,7 @@ pg_edit_group_n_bytes (pg_stream_t * s, u32 group_index)
 always_inline void
 pg_free_edit_group (pg_stream_t * s)
 {
+  ASSERT (vec_len (s->edit_groups) > 0);
   uword i = vec_len (s->edit_groups) - 1;
   pg_edit_group_t *g = pg_stream_get_group (s, i);
 
@@ -331,6 +303,19 @@ pg_free_edit_group (pg_stream_t * s)
   clib_memset (g, 0, sizeof (g[0]));
   vec_set_len (s->edit_groups, i);
 }
+
+#define foreach_pg_tx_func_error                                              \
+  _ (GSO_PACKET_DROP, "gso disabled on itf  -- gso packet drop")              \
+  _ (CSUM_OFFLOAD_PACKET_DROP,                                                \
+     "checksum offload disabled on itf -- csum offload packet drop")
+
+typedef enum
+{
+#define _(f, s) PG_TX_ERROR_##f,
+  foreach_pg_tx_func_error
+#undef _
+    PG_TX_N_ERROR,
+} pg_tx_func_error_t;
 
 typedef enum pg_interface_mode_t_
 {
@@ -387,6 +372,7 @@ typedef struct
   u8 coalesce_enabled;
   gro_flow_table_t *flow_table;
   u8 gso_enabled;
+  u8 csum_offload_enabled;
   u32 gso_size;
   pcap_main_t pcap_main;
   char *pcap_file_name;
@@ -394,6 +380,18 @@ typedef struct
 
   mac_address_t *allowed_mcast_macs;
 } pg_interface_t;
+
+typedef struct
+{
+  u32 hw_if_index;
+  u32 id;
+  mac_address_t hw_addr;
+  u8 coalesce_enabled;
+  u8 gso_enabled;
+  u8 csum_offload_enabled;
+  u32 gso_size;
+  pg_interface_mode_t mode;
+} pg_interface_details_t;
 
 /* Per VLIB node data. */
 typedef struct
@@ -453,6 +451,7 @@ void pg_interface_enable_disable_coalesce (pg_interface_t * pi, u8 enable,
 u32 pg_interface_add_or_get (pg_main_t *pg, pg_interface_args_t *args);
 
 int pg_interface_delete (u32 sw_if_index);
+int pg_interface_details (u32 sw_if_index, pg_interface_details_t *pid);
 
 always_inline pg_node_t *
 pg_get_node (uword node_index)
@@ -489,11 +488,3 @@ typedef struct
 pg_output_trace_t;
 
 #endif /* included_vlib_pg_h */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

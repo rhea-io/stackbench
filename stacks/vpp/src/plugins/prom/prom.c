@@ -1,17 +1,8 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2022 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #include <vnet/plugin/plugin.h>
 #include <vpp/app/version.h>
 
@@ -77,7 +68,7 @@ dump_counter_vector_combined (stat_segment_data_t *res, u8 *s, u8 used_only)
 
   name = make_stat_name (res->name);
 
-  for (k = 0; k < vec_len (res->simple_counter_vec); k++)
+  for (k = 0; k < vec_len (res->combined_counter_vec); k++)
     for (j = 0; j < vec_len (res->combined_counter_vec[k]); j++)
       {
 	if (used_only && !res->combined_counter_vec[k][j].packets)
@@ -161,6 +152,7 @@ retry:
 	  break;
 
 	case STAT_DIR_TYPE_SCALAR_INDEX:
+	case STAT_DIR_TYPE_GAUGE:
 	  s = dump_scalar_index (&res[i], s, used_only);
 	  break;
 
@@ -169,6 +161,8 @@ retry:
 	  break;
 
 	case STAT_DIR_TYPE_EMPTY:
+	case STAT_DIR_TYPE_RING_BUFFER:
+	case STAT_DIR_TYPE_HISTOGRAM_LOG2:
 	  break;
 
 	default:
@@ -201,7 +195,10 @@ send_data_to_hss (hss_session_handle_t sh)
 static void
 send_data_to_hss_rpc (void *rpc_args)
 {
-  send_data_to_hss (*(hss_session_handle_t *) rpc_args);
+  hss_session_handle_t sh;
+
+  sh.as_u64 = pointer_to_uword (rpc_args);
+  send_data_to_hss (sh);
 }
 
 static uword
@@ -229,8 +226,8 @@ prom_scraper_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
 	  vec_foreach (sh_as_uword, event_data)
 	    {
 	      sh.as_u64 = (u64) *sh_as_uword;
-	      session_send_rpc_evt_to_thread_force (
-		sh.thread_index, send_data_to_hss_rpc, sh_as_uword);
+	      session_send_rpc_evt_to_thread_force (sh.thread_index, send_data_to_hss_rpc,
+						    uword_to_pointer (sh.as_u64, void *));
 	    }
 	  pm->last_scrape = vlib_time_now (vm);
 	  break;
@@ -289,8 +286,7 @@ prom_stats_dump (hss_url_handler_args_t *args)
     }
 
   if (vm->thread_index != 0)
-    vl_api_rpc_call_main_thread (signal_run_to_scraper, (u8 *) &args->sh,
-				 sizeof (args->sh));
+    vlib_rpc_call_main_thread (signal_run_to_scraper, (u8 *) &args->sh, sizeof (args->sh));
   else
     signal_run_to_scraper (&args->sh.as_u64);
 
@@ -435,11 +431,3 @@ VLIB_PLUGIN_REGISTER () = {
   .description = "Prometheus Stats Exporter",
   .default_disabled = 0,
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

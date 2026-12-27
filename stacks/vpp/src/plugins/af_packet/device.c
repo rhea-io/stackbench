@@ -1,20 +1,9 @@
-/*
- *------------------------------------------------------------------
- * af_packet.c - linux kernel packet interface
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
+ */
+
+/*
+ * af_packet.c - linux kernel packet interface
  */
 
 #include <linux/if_packet.h>
@@ -333,11 +322,11 @@ fill_gso_offload (vlib_buffer_t *b0, vnet_virtio_net_hdr_t *vnet_hdr)
   if (b0->flags & VNET_BUFFER_F_IS_IP4)
     {
       ip4_header_t *ip4;
-      vnet_hdr->gso_type = VIRTIO_NET_HDR_GSO_TCPV4;
-      vnet_hdr->gso_size = vnet_buffer2 (b0)->gso_size;
-      vnet_hdr->hdr_len = l4_hdr_offset + vnet_buffer2 (b0)->gso_l4_hdr_sz;
       vnet_hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-      vnet_hdr->csum_start = l4_hdr_offset; // 0x22;
+      vnet_hdr->gso_type = VIRTIO_NET_HDR_GSO_TCPV4;
+      vnet_hdr->hdr_len = l4_hdr_offset + vnet_buffer2 (b0)->gso_l4_hdr_sz;
+      vnet_hdr->gso_size = vnet_buffer2 (b0)->gso_size;
+      vnet_hdr->csum_start = l4_hdr_offset;
       vnet_hdr->csum_offset = STRUCT_OFFSET_OF (tcp_header_t, checksum);
       ip4 = (ip4_header_t *) (b0->data + vnet_buffer (b0)->l3_hdr_offset);
       if (oflags & VNET_BUFFER_OFFLOAD_F_IP_CKSUM)
@@ -349,11 +338,11 @@ fill_gso_offload (vlib_buffer_t *b0, vnet_virtio_net_hdr_t *vnet_hdr)
   else if (b0->flags & VNET_BUFFER_F_IS_IP6)
     {
       ip6_header_t *ip6;
-      vnet_hdr->gso_type = VIRTIO_NET_HDR_GSO_TCPV6;
-      vnet_hdr->gso_size = vnet_buffer2 (b0)->gso_size;
-      vnet_hdr->hdr_len = l4_hdr_offset + vnet_buffer2 (b0)->gso_l4_hdr_sz;
       vnet_hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-      vnet_hdr->csum_start = l4_hdr_offset; // 0x36;
+      vnet_hdr->gso_type = VIRTIO_NET_HDR_GSO_TCPV6;
+      vnet_hdr->hdr_len = l4_hdr_offset + vnet_buffer2 (b0)->gso_l4_hdr_sz;
+      vnet_hdr->gso_size = vnet_buffer2 (b0)->gso_size;
+      vnet_hdr->csum_start = l4_hdr_offset;
       vnet_hdr->csum_offset = STRUCT_OFFSET_OF (tcp_header_t, checksum);
       ip6 = (ip6_header_t *) (b0->data + vnet_buffer (b0)->l3_hdr_offset);
       tcp_header_t *tcp =
@@ -373,46 +362,50 @@ fill_cksum_offload (vlib_buffer_t *b0, vnet_virtio_net_hdr_t *vnet_hdr)
       ip4 = (ip4_header_t *) (b0->data + vnet_buffer (b0)->l3_hdr_offset);
       if (oflags & VNET_BUFFER_OFFLOAD_F_IP_CKSUM)
 	ip4->checksum = ip4_header_checksum (ip4);
-      vnet_hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-      vnet_hdr->csum_start = l4_hdr_offset;
       if (oflags & VNET_BUFFER_OFFLOAD_F_TCP_CKSUM)
 	{
 	  tcp_header_t *tcp =
 	    (tcp_header_t *) (b0->data + vnet_buffer (b0)->l4_hdr_offset);
 	  tcp->checksum = ip4_pseudo_header_cksum (ip4);
-	  vnet_hdr->csum_offset = STRUCT_OFFSET_OF (tcp_header_t, checksum);
+	  vnet_hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
 	  vnet_hdr->hdr_len = l4_hdr_offset + tcp_header_bytes (tcp);
+	  vnet_hdr->csum_start = l4_hdr_offset;
+	  vnet_hdr->csum_offset = STRUCT_OFFSET_OF (tcp_header_t, checksum);
 	}
       else if (oflags & VNET_BUFFER_OFFLOAD_F_UDP_CKSUM)
 	{
 	  udp_header_t *udp =
 	    (udp_header_t *) (b0->data + vnet_buffer (b0)->l4_hdr_offset);
 	  udp->checksum = ip4_pseudo_header_cksum (ip4);
-	  vnet_hdr->csum_offset = STRUCT_OFFSET_OF (udp_header_t, checksum);
+	  vnet_hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
 	  vnet_hdr->hdr_len = l4_hdr_offset + sizeof (udp_header_t);
+	  vnet_hdr->csum_start = l4_hdr_offset;
+	  vnet_hdr->csum_offset = STRUCT_OFFSET_OF (udp_header_t, checksum);
 	}
     }
   else if (b0->flags & VNET_BUFFER_F_IS_IP6)
     {
       ip6_header_t *ip6;
-      vnet_hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-      vnet_hdr->csum_start = l4_hdr_offset;
       ip6 = (ip6_header_t *) (b0->data + vnet_buffer (b0)->l3_hdr_offset);
       if (oflags & VNET_BUFFER_OFFLOAD_F_TCP_CKSUM)
 	{
 	  tcp_header_t *tcp =
 	    (tcp_header_t *) (b0->data + vnet_buffer (b0)->l4_hdr_offset);
 	  tcp->checksum = ip6_pseudo_header_cksum (ip6);
-	  vnet_hdr->csum_offset = STRUCT_OFFSET_OF (tcp_header_t, checksum);
+	  vnet_hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
 	  vnet_hdr->hdr_len = l4_hdr_offset + tcp_header_bytes (tcp);
+	  vnet_hdr->csum_start = l4_hdr_offset;
+	  vnet_hdr->csum_offset = STRUCT_OFFSET_OF (tcp_header_t, checksum);
 	}
       else if (oflags & VNET_BUFFER_OFFLOAD_F_UDP_CKSUM)
 	{
 	  udp_header_t *udp =
 	    (udp_header_t *) (b0->data + vnet_buffer (b0)->l4_hdr_offset);
 	  udp->checksum = ip6_pseudo_header_cksum (ip6);
-	  vnet_hdr->csum_offset = STRUCT_OFFSET_OF (udp_header_t, checksum);
+	  vnet_hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
 	  vnet_hdr->hdr_len = l4_hdr_offset + sizeof (udp_header_t);
+	  vnet_hdr->csum_start = l4_hdr_offset;
+	  vnet_hdr->csum_offset = STRUCT_OFFSET_OF (udp_header_t, checksum);
 	}
     }
 }
@@ -692,6 +685,7 @@ af_packet_interface_admin_up_down (vnet_main_t * vnm, u32 hw_if_index,
 				   u32 flags)
 {
   af_packet_main_t *apm = &af_packet_main;
+  clib_error_t *error;
   vnet_hw_interface_t *hw = vnet_get_hw_interface (vnm, hw_if_index);
   af_packet_if_t *apif =
     pool_elt_at_index (apm->interfaces, hw->dev_instance);
@@ -705,12 +699,17 @@ af_packet_interface_admin_up_down (vnet_main_t * vnm, u32 hw_if_index,
   if (apif->is_admin_up)
     {
       hw_flags = VNET_HW_INTERFACE_FLAG_LINK_UP;
-      vnet_netlink_set_link_state (apif->host_if_index, 1);
+      error = vnet_netlink_set_link_state (apif->host_if_index, 1);
     }
   else
     {
       hw_flags = 0;
-      vnet_netlink_set_link_state (apif->host_if_index, 0);
+      error = vnet_netlink_set_link_state (apif->host_if_index, 0);
+    }
+  if (error)
+    {
+      clib_warning ("%U", format_clib_error, error);
+      clib_error_free (error);
     }
 
   vnet_hw_interface_set_flags (vnm, hw_if_index, hw_flags);
@@ -824,11 +823,3 @@ VNET_DEVICE_CLASS (af_packet_device_class) = {
   .mac_addr_change_function = af_packet_set_mac_address_function,
   .rx_mode_change_function = af_packet_interface_rx_mode_change,
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

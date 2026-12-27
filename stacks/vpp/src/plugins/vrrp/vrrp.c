@@ -108,6 +108,18 @@ vlib_simple_counter_main_t vrrp_stats[] = {
     .name = "PRIO0_RCVD",
     .stat_segment_name = "/net/vrrp/prio0-rcvd",
   },
+  /* Number of advertisements received by a VRRP instance which cause it to
+   * be preempted. Higher priority or same priority + tiebreaker.
+   */
+  {
+    .name = "ADV_PREEMPT",
+    .stat_segment_name = "/net/vrrp/adv-preempt",
+  },
+  /* Number of lower priority advertisements ignored by a VRRP instance */
+  {
+    .name = "ADV_IGNORE",
+    .stat_segment_name = "/net/vrrp/adv-ignored",
+  },
 };
 
 void
@@ -1518,17 +1530,7 @@ vrrp_init (vlib_main_t * vm)
 
 VLIB_INIT_FUNCTION (vrrp_init);
 
-
-VLIB_PLUGIN_REGISTER () =
-{
+VLIB_PLUGIN_REGISTER () = {
   .version = VPP_BUILD_VER,
   .description = "VRRP v3 (RFC 5798)",
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

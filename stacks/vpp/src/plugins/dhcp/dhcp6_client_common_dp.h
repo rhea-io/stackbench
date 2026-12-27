@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2018 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef included_vnet_dhcp6_client_common_dp_h
@@ -18,6 +8,11 @@
 
 #include <vlib/vlib.h>
 #include <dhcp/dhcp6_packet.h>
+
+/* Max DNS servers (RFC 3646) we learn from a DHCPv6 IA_NA reply. Two is
+ * sufficient for typical operator deployments; extras are dropped with a
+ * debug log. */
+#define DHCP6_MAX_LEARNED_DNS_SERVERS 2
 
 typedef struct
 {
@@ -84,11 +79,3 @@ static const ip6_address_t all_dhcp6_relay_agents_and_servers = {
 };
 
 #endif /* included_vnet_dhcp6_client_common_dp_h */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

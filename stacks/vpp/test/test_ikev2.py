@@ -4,6 +4,7 @@ import time
 from socket import inet_pton
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
+from cryptography.hazmat.primitives.cmac import CMAC
 from cryptography.hazmat.primitives import hashes, hmac
 from cryptography.hazmat.primitives.asymmetric import dh, padding
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
@@ -12,6 +13,7 @@ from cryptography.hazmat.primitives.ciphers import (
     algorithms,
     modes,
 )
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from ipaddress import IPv4Address, IPv6Address, ip_address
 import unittest
 from config import config
@@ -36,14 +38,14 @@ KEY_PAD = b"Key Pad for IKEv2"
 SALT_SIZE = 4
 GCM_ICV_SIZE = 16
 GCM_IV_SIZE = 8
+AEAD_CRYPTOS = {"AES-GCM-16ICV", "CHACHA20-POLY1305"}
 
 
 # defined in rfc3526
 # tuple structure is (p, g, key_len)
 DH = {
     "2048MODPgr": (
-        long_converter(
-            """
+        long_converter("""
     FFFFFFFF FFFFFFFF C90FDAA2 2168C234 C4C6628B 80DC1CD1
     29024E08 8A67CC74 020BBEA6 3B139B22 514A0879 8E3404DD
     EF9519B3 CD3A431B 302B0A6D F25F1437 4FE1356D 6D51C245
@@ -54,14 +56,12 @@ DH = {
     670C354E 4ABC9804 F1746C08 CA18217C 32905E46 2E36CE3B
     E39E772C 180E8603 9B2783A2 EC07A28F B5C55DF0 6F4C52C9
     DE2BCBF6 95581718 3995497C EA956AE5 15D22618 98FA0510
-    15728E5A 8AACAA68 FFFFFFFF FFFFFFFF"""
-        ),
+    15728E5A 8AACAA68 FFFFFFFF FFFFFFFF"""),
         2,
         256,
     ),
     "3072MODPgr": (
-        long_converter(
-            """
+        long_converter("""
     FFFFFFFF FFFFFFFF C90FDAA2 2168C234 C4C6628B 80DC1CD1
     29024E08 8A67CC74 020BBEA6 3B139B22 514A0879 8E3404DD
     EF9519B3 CD3A431B 302B0A6D F25F1437 4FE1356D 6D51C245
@@ -77,8 +77,7 @@ DH = {
     ABF5AE8C DB0933D7 1E8C94E0 4A25619D CEE3D226 1AD2EE6B
     F12FFA06 D98A0864 D8760273 3EC86A64 521F2B18 177B200C
     BBE11757 7A615D6C 770988C0 BAD946E2 08E24FA0 74E5AB31
-    43DB5BFC E0FD108E 4B82D120 A93AD2CA FFFFFFFF FFFFFFFF"""
-        ),
+    43DB5BFC E0FD108E 4B82D120 A93AD2CA FFFFFFFF FFFFFFFF"""),
         2,
         384,
     ),
@@ -86,14 +85,18 @@ DH = {
 
 
 class CryptoAlgo(object):
-    def __init__(self, name, cipher, mode):
+    def __init__(self, name, cipher, mode, aead_cipher=None):
         self.name = name
         self.cipher = cipher
         self.mode = mode
-        if self.cipher is not None:
+        self.aead_cipher = aead_cipher
+        if self.aead_cipher is not None:
+            self.bs = 1
+            self.iv_len = GCM_IV_SIZE
+        elif self.cipher is not None:
             self.bs = self.cipher.block_size // 8
 
-            if self.name == "AES-GCM-16ICV":
+            if self.name in AEAD_CRYPTOS:
                 self.iv_len = GCM_IV_SIZE
             else:
                 self.iv_len = self.bs
@@ -108,12 +111,15 @@ class CryptoAlgo(object):
         else:
             salt = key[-SALT_SIZE:]
             nonce = salt + iv
-            encryptor = Cipher(
-                self.cipher(key[:-SALT_SIZE]), self.mode(nonce), default_backend()
-            ).encryptor()
-            encryptor.authenticate_additional_data(aad)
-            data = encryptor.update(data) + encryptor.finalize()
-            data += encryptor.tag[:GCM_ICV_SIZE]
+            if self.aead_cipher is not None:
+                data = self.aead_cipher(key[:-SALT_SIZE]).encrypt(nonce, data, aad)
+            else:
+                encryptor = Cipher(
+                    self.cipher(key[:-SALT_SIZE]), self.mode(nonce), default_backend()
+                ).encryptor()
+                encryptor.authenticate_additional_data(aad)
+                data = encryptor.update(data) + encryptor.finalize()
+                data += encryptor.tag[:GCM_ICV_SIZE]
             return iv + data
 
     def decrypt(self, data, key, aad=None, icv=None):
@@ -129,6 +135,8 @@ class CryptoAlgo(object):
             nonce = salt + data[:GCM_IV_SIZE]
             ct = data[GCM_IV_SIZE:]
             key = key[:-SALT_SIZE]
+            if self.aead_cipher is not None:
+                return self.aead_cipher(key).decrypt(nonce, ct + icv, aad)
             decryptor = Cipher(
                 algorithms.AES(key), self.mode(nonce, icv, len(icv)), default_backend()
             ).decryptor()
@@ -153,11 +161,28 @@ class AuthAlgo(object):
 CRYPTO_ALGOS = {
     "NULL": CryptoAlgo("NULL", cipher=None, mode=None),
     "AES-CBC": CryptoAlgo("AES-CBC", cipher=algorithms.AES, mode=modes.CBC),
+    "AES-CTR": CryptoAlgo("AES-CTR", cipher=algorithms.AES, mode=modes.CTR),
     "AES-GCM-16ICV": CryptoAlgo("AES-GCM-16ICV", cipher=algorithms.AES, mode=modes.GCM),
+    "CHACHA20-POLY1305": CryptoAlgo(
+        "CHACHA20-POLY1305",
+        cipher=None,
+        mode=None,
+        aead_cipher=ChaCha20Poly1305,
+    ),
 }
 
 AUTH_ALGOS = {
     "NULL": AuthAlgo("NULL", mac=None, mod=None, key_len=0, trunc_len=0),
+    "AES-CMAC-96": AuthAlgo("AES-CMAC-96", CMAC, algorithms.AES, 16, 12),
+    "AES-128-GMAC": AuthAlgo(
+        "AES-128-GMAC", mac=None, mod=None, key_len=16, trunc_len=16
+    ),
+    "AES-192-GMAC": AuthAlgo(
+        "AES-192-GMAC", mac=None, mod=None, key_len=24, trunc_len=16
+    ),
+    "AES-256-GMAC": AuthAlgo(
+        "AES-256-GMAC", mac=None, mod=None, key_len=32, trunc_len=16
+    ),
     "HMAC-SHA1-96": AuthAlgo("HMAC-SHA1-96", hmac.HMAC, hashes.SHA1, 20, 12),
     "SHA2-256-128": AuthAlgo("SHA2-256-128", hmac.HMAC, hashes.SHA256, 32, 16),
     "SHA2-384-192": AuthAlgo("SHA2-384-192", hmac.HMAC, hashes.SHA256, 48, 24),
@@ -167,18 +192,63 @@ AUTH_ALGOS = {
 PRF_ALGOS = {
     "NULL": AuthAlgo("NULL", mac=None, mod=None, key_len=0, trunc_len=0),
     "PRF_HMAC_SHA2_256": AuthAlgo("PRF_HMAC_SHA2_256", hmac.HMAC, hashes.SHA256, 32),
+    "PRF_AES128_CMAC": AuthAlgo("PRF_AES128_CMAC", CMAC, algorithms.AES, 16),
 }
 
 CRYPTO_IDS = {
+    11: "NULL",
     12: "AES-CBC",
+    13: "AES-CTR",
     20: "AES-GCM-16ICV",
+    28: "CHACHA20-POLY1305",
+}
+
+ENCR_TRANSFORM_IDS = {
+    "NULL": 11,
+    "AES-CBC": 12,
+    "AES-CTR": 13,
+    "AES-GCM-16ICV": 20,
+    "CHACHA20-POLY1305": 28,
+}
+
+PRF_TRANSFORM_IDS = {
+    "PRF_HMAC_SHA2_256": 5,
+    "PRF_AES128_CMAC": 8,
 }
 
 INTEG_IDS = {
     2: "HMAC-SHA1-96",
+    8: "AES-CMAC-96",
+    9: "AES-128-GMAC",
+    10: "AES-192-GMAC",
+    11: "AES-256-GMAC",
     12: "SHA2-256-128",
     13: "SHA2-384-192",
     14: "SHA2-512-256",
+}
+
+INTEG_TRANSFORM_IDS = {
+    "NULL": 0,
+    "HMAC-SHA1-96": 2,
+    "AES-128-GMAC": 9,
+    "AES-192-GMAC": 10,
+    "AES-256-GMAC": 11,
+    "SHA2-256-128": 12,
+    "SHA2-384-192": 13,
+    "SHA2-512-256": 14,
+}
+
+GMAC_INTEG_ALGOS = {"AES-128-GMAC", "AES-192-GMAC", "AES-256-GMAC"}
+INTEG_TRANSFORM_IDS = {
+    "NULL": 0,
+    "HMAC-SHA1-96": 2,
+    "AES-CMAC-96": 8,
+    "AES-128-GMAC": 9,
+    "AES-192-GMAC": 10,
+    "AES-256-GMAC": 11,
+    "SHA2-256-128": 12,
+    "SHA2-384-192": 13,
+    "SHA2-512-256": 14,
 }
 
 
@@ -300,7 +370,6 @@ class IKEv2SA(object):
         self.dh_shared_secret = self.compute_secret()
 
     def calc_child_keys(self, kex=False):
-        prf = self.ike_prf_alg.mod()
         s = self.i_nonce + self.r_nonce
         if kex:
             s = self.dh_shared_secret + s
@@ -308,33 +377,41 @@ class IKEv2SA(object):
 
         encr_key_len = self.esp_crypto_key_len
         integ_key_len = self.esp_integ_alg.key_len
-        salt_len = 0 if integ_key_len else 4
+        salt_len = (
+            4
+            if self.esp_crypto in ["AES-CTR"]
+            or self.esp_integ in GMAC_INTEG_ALGOS
+            or not integ_key_len
+            else 0
+        )
 
-        l = integ_key_len * 2 + encr_key_len * 2 + salt_len * 2
-        keymat = self.calc_prfplus(prf, self.sk_d, s, l)
+        l = integ_key_len * 2 + (encr_key_len + salt_len) * 2
+        keymat = self.calc_prfplus(self.sk_d, s, l)
 
         pos = 0
         c.sk_ei = keymat[pos : pos + encr_key_len]
         pos += encr_key_len
 
+        if salt_len:
+            c.salt_ei = keymat[pos : pos + salt_len]
+            pos += salt_len
+
         if integ_key_len:
             c.sk_ai = keymat[pos : pos + integ_key_len]
             pos += integ_key_len
-        else:
-            c.salt_ei = keymat[pos : pos + salt_len]
-            pos += salt_len
 
         c.sk_er = keymat[pos : pos + encr_key_len]
         pos += encr_key_len
 
-        if integ_key_len:
-            c.sk_ar = keymat[pos : pos + integ_key_len]
-            pos += integ_key_len
-        else:
+        if salt_len:
             c.salt_er = keymat[pos : pos + salt_len]
             pos += salt_len
 
-    def calc_prfplus(self, prf, key, seed, length):
+        if integ_key_len:
+            c.sk_ar = keymat[pos : pos + integ_key_len]
+            pos += integ_key_len
+
+    def calc_prfplus(self, key, seed, length):
         r = b""
         t = None
         x = 1
@@ -344,7 +421,7 @@ class IKEv2SA(object):
             else:
                 s = b""
             s = s + seed + bytes([x])
-            t = self.calc_prf(prf, key, s)
+            t = self.calc_prf(key, s)
             r = r + t
             x = x + 1
 
@@ -352,22 +429,33 @@ class IKEv2SA(object):
             return None
         return r
 
-    def calc_prf(self, prf, key, data):
-        h = self.ike_prf_alg.mac(key, prf, backend=default_backend())
+    def compute_mac(self, algo, key, data):
+        if algo.mac is hmac.HMAC:
+            h = algo.mac(key, algo.mod(), backend=default_backend())
+        else:
+            if algo.name == "PRF_AES128_CMAC" and len(key) != algo.key_len:
+                h = algo.mac(
+                    algo.mod(b"\x00" * algo.key_len), backend=default_backend()
+                )
+                h.update(key)
+                key = h.finalize()
+            h = algo.mac(algo.mod(key), backend=default_backend())
         h.update(data)
         return h.finalize()
 
+    def calc_prf(self, key, data):
+        return self.compute_mac(self.ike_prf_alg, key, data)
+
     def calc_keys(self, sk_d=None):
-        prf = self.ike_prf_alg.mod()
         if sk_d is None:
             # SKEYSEED = prf(Ni | Nr, g^ir)
             self.skeyseed = self.calc_prf(
-                prf, self.i_nonce + self.r_nonce, self.dh_shared_secret
+                self.i_nonce + self.r_nonce, self.dh_shared_secret
             )
         else:
             # SKEYSEED = prf(SK_d (old), g^ir (new) | Ni | Nr)
             self.skeyseed = self.calc_prf(
-                prf, sk_d, self.dh_shared_secret + self.i_nonce + self.r_nonce
+                sk_d, self.dh_shared_secret + self.i_nonce + self.r_nonce
             )
 
         # calculate S = Ni | Nr | SPIi SPIr
@@ -389,7 +477,7 @@ class IKEv2SA(object):
             + tr_prf_key_len * 2
             + salt_size * 2
         )
-        keymat = self.calc_prfplus(prf, self.skeyseed, s, l)
+        keymat = self.calc_prfplus(self.skeyseed, s, l)
 
         pos = 0
         self.sk_d = keymat[: pos + prf_key_trunc]
@@ -409,7 +497,7 @@ class IKEv2SA(object):
         pos += tr_prf_key_len
         self.sk_pr = keymat[pos : pos + tr_prf_key_len]
 
-    def generate_authmsg(self, prf, packet):
+    def generate_authmsg(self, packet):
         if self.is_initiator:
             id = self.i_id
             nonce = self.r_nonce
@@ -419,19 +507,18 @@ class IKEv2SA(object):
             nonce = self.i_nonce
             key = self.sk_pr
         data = bytes([self.id_type, 0, 0, 0]) + id
-        id_hash = self.calc_prf(prf, key, data)
+        id_hash = self.calc_prf(key, data)
         return packet + nonce + id_hash
 
     def auth_init(self):
-        prf = self.ike_prf_alg.mod()
         if self.is_initiator:
             packet = self.init_req_packet
         else:
             packet = self.init_resp_packet
-        authmsg = self.generate_authmsg(prf, raw(packet))
+        authmsg = self.generate_authmsg(raw(packet))
         if self.auth_method == "shared-key":
-            psk = self.calc_prf(prf, self.auth_data, KEY_PAD)
-            self.auth_data = self.calc_prf(prf, psk, authmsg)
+            psk = self.calc_prf(self.auth_data, KEY_PAD)
+            self.auth_data = self.calc_prf(psk, authmsg)
         elif self.auth_method == "rsa-sig":
             self.auth_data = self.priv_key.sign(
                 authmsg, padding.PKCS1v15(), hashes.SHA1()
@@ -476,28 +563,26 @@ class IKEv2SA(object):
 
     @property
     def vpp_esp_cypto_alg(self):
+        if self.esp_integ in GMAC_INTEG_ALGOS:
+            return "AES-NULL-GMAC-" + str(self.esp_integ_alg.key_len * 8)
         return self.concat(self.esp_crypto, self.esp_crypto_key_len)
 
     def verify_hmac(self, ikemsg):
         integ_trunc = self.ike_integ_alg.trunc_len
         exp_hmac = ikemsg[-integ_trunc:]
         data = ikemsg[:-integ_trunc]
-        computed_hmac = self.compute_hmac(
-            self.ike_integ_alg.mod(), self.peer_authkey, data
-        )
+        computed_hmac = self.compute_hmac(self.peer_authkey, data)
         self.test.assertEqual(computed_hmac[:integ_trunc], exp_hmac)
 
-    def compute_hmac(self, integ, key, data):
-        h = self.ike_integ_alg.mac(key, integ, backend=default_backend())
-        h.update(data)
-        return h.finalize()
+    def compute_hmac(self, key, data):
+        return self.compute_mac(self.ike_integ_alg, key, data)
 
     def decrypt(self, data, aad=None, icv=None):
         return self.ike_crypto_alg.decrypt(data, self.peer_cryptokey, aad, icv)
 
     def hmac_and_decrypt(self, ike):
         ep = ike[ikev2.IKEv2_payload_Encrypted]
-        if self.ike_crypto == "AES-GCM-16ICV":
+        if self.ike_crypto in AEAD_CRYPTOS:
             aad_len = len(ikev2.IKEv2_payload_Encrypted()) + len(ikev2.IKEv2())
             ct = ep.load[:-GCM_ICV_SIZE]
             tag = ep.load[-GCM_ICV_SIZE:]
@@ -528,6 +613,7 @@ class IKEv2SA(object):
             ts_data.update(self.build_ts_addr(c.remote_ts, "4"))
             ts2 = ikev2.IPv4TrafficSelector(**ts_data)
         else:
+            ts_data["length"] = 40
             ts_data.update(self.build_ts_addr(c.local_ts, "6"))
             ts1 = ikev2.IPv6TrafficSelector(**ts_data)
             ts_data.update(self.build_ts_addr(c.remote_ts, "6"))
@@ -568,17 +654,36 @@ class IKEv2SA(object):
         self.esp_integ = None if integ == "NULL" else integ
         self.esp_integ_alg = AUTH_ALGOS[integ]
 
-    def crypto_attr(self, key_len):
-        if self.ike_crypto in ["AES-CBC", "AES-GCM-16ICV"]:
+    def crypto_attr(self, crypto, key_len):
+        if crypto in ["AES-CBC", "AES-CTR", "AES-GCM-16ICV", "CHACHA20-POLY1305"]:
             return (0x800E << 16 | key_len << 3, 12)
-        else:
-            raise Exception("unsupported attribute type")
+        if crypto == "NULL":
+            return None
+        raise Exception("unsupported attribute type")
 
     def ike_crypto_attr(self):
-        return self.crypto_attr(self.ike_crypto_key_len)
+        return self.crypto_attr(self.ike_crypto, self.ike_crypto_key_len)
 
     def esp_crypto_attr(self):
-        return self.crypto_attr(self.esp_crypto_key_len)
+        return self.crypto_attr(self.esp_crypto, self.esp_crypto_key_len)
+
+    def encr_transform(self, crypto, tr_attr):
+        kwargs = {
+            "transform_type": "Encryption",
+            "transform_id": ENCR_TRANSFORM_IDS.get(crypto, crypto),
+        }
+        if tr_attr is not None:
+            kwargs["length"] = tr_attr[1]
+            kwargs["key_length"] = tr_attr[0]
+        return ikev2.IKEv2_payload_Transform(**kwargs)
+
+    def integ_transform(self, integ):
+        if integ is None:
+            return None
+        return ikev2.IKEv2_payload_Transform(
+            transform_type="Integrity",
+            transform_id=INTEG_TRANSFORM_IDS.get(integ, integ),
+        )
 
     def compute_nat_sha1(self, ip, port, rspi=None):
         if rspi is None:
@@ -628,7 +733,10 @@ class IKEv2SA(object):
         return sa
 
 
-@unittest.skipIf("ikev2" in config.excluded_plugins, "Exclude IKEv2 plugin tests")
+@unittest.skipIf(
+    "ikev2" in config.excluded_plugins or "ipip" in config.excluded_plugins,
+    "Exclude tests requiring IKEv2 plugin and IPIP plugin",
+)
 class IkePeer(VppTestCase):
     """common class for initiator and responder"""
 
@@ -672,7 +780,6 @@ class IkePeer(VppTestCase):
         self.assertIsNotNone(self.p.query_vpp_config())
         if self.sa.is_initiator:
             self.sa.generate_dh_data()
-        self.vapi.cli("ikev2 set logging level 5")
         self.vapi.cli("event-lo clear")
 
     def assert_counter(self, count, name, version="ip4"):
@@ -772,7 +879,7 @@ class IkePeer(VppTestCase):
             return packet
 
     def encrypt_ike_msg(self, header, plain, first_payload):
-        if self.sa.ike_crypto == "AES-GCM-16ICV":
+        if self.sa.ike_crypto in AEAD_CRYPTOS:
             data = self.sa.ike_crypto_alg.pad(raw(plain))
             plen = (
                 len(data)
@@ -806,9 +913,7 @@ class IkePeer(VppTestCase):
             res = header / sk_p
 
             integ_data = raw(res)
-            hmac_data = self.sa.compute_hmac(
-                self.sa.ike_integ_alg.mod(), self.sa.my_authkey, integ_data
-            )
+            hmac_data = self.sa.compute_hmac(self.sa.my_authkey, integ_data)
             res = res / Raw(hmac_data[:trunc_len])
         assert len(res) == tlen
         return res
@@ -853,7 +958,7 @@ class IkePeer(VppTestCase):
         self.assertEqual(sa0.crypto_algorithm, vpp_crypto_alg)
         self.assertEqual(sa1.crypto_algorithm, vpp_crypto_alg)
 
-        if self.sa.esp_integ is None:
+        if self.sa.esp_integ is None or self.sa.esp_integ in GMAC_INTEG_ALGOS:
             vpp_integ_alg = 0
         else:
             vpp_integ_alg = self.vpp_enums[self.sa.esp_integ]
@@ -861,17 +966,29 @@ class IkePeer(VppTestCase):
         self.assertEqual(sa1.integrity_algorithm, vpp_integ_alg)
 
         # verify crypto keys
-        self.assertEqual(sa0.crypto_key.length, len(c.sk_er))
-        self.assertEqual(sa1.crypto_key.length, len(c.sk_ei))
-        self.assertEqual(sa0.crypto_key.data[: len(c.sk_er)], c.sk_er)
-        self.assertEqual(sa1.crypto_key.data[: len(c.sk_ei)], c.sk_ei)
+        if self.sa.esp_integ in GMAC_INTEG_ALGOS:
+            self.assertEqual(sa0.crypto_key.length, len(c.sk_ar))
+            self.assertEqual(sa1.crypto_key.length, len(c.sk_ai))
+            self.assertEqual(sa0.crypto_key.data[: len(c.sk_ar)], c.sk_ar)
+            self.assertEqual(sa1.crypto_key.data[: len(c.sk_ai)], c.sk_ai)
+        else:
+            self.assertEqual(sa0.crypto_key.length, len(c.sk_er))
+            self.assertEqual(sa1.crypto_key.length, len(c.sk_ei))
+            self.assertEqual(sa0.crypto_key.data[: len(c.sk_er)], c.sk_er)
+            self.assertEqual(sa1.crypto_key.data[: len(c.sk_ei)], c.sk_ei)
 
         # verify integ keys
-        if vpp_integ_alg:
+        if self.sa.esp_integ in GMAC_INTEG_ALGOS:
+            self.assertEqual(sa0.salt.to_bytes(4, "little"), c.salt_er)
+            self.assertEqual(sa1.salt.to_bytes(4, "little"), c.salt_ei)
+        elif vpp_integ_alg:
             self.assertEqual(sa0.integrity_key.length, len(c.sk_ar))
             self.assertEqual(sa1.integrity_key.length, len(c.sk_ai))
             self.assertEqual(sa0.integrity_key.data[: len(c.sk_ar)], c.sk_ar)
             self.assertEqual(sa1.integrity_key.data[: len(c.sk_ai)], c.sk_ai)
+        elif self.sa.esp_crypto == "AES-CTR":
+            self.assertEqual(sa0.salt.to_bytes(4, "little"), c.salt_er)
+            self.assertEqual(sa1.salt.to_bytes(4, "little"), c.salt_ei)
         else:
             self.assertEqual(sa0.salt.to_bytes(4, "little"), c.salt_er)
             self.assertEqual(sa1.salt.to_bytes(4, "little"), c.salt_ei)
@@ -1165,7 +1282,9 @@ class TemplateInitiator(IkePeer):
             prop.trans[0].transform_id, self.p.ike_transforms["crypto_alg"]
         )
         self.assertEqual(prop.trans[1].transform_type, 2)  # prf
-        self.assertEqual(prop.trans[1].transform_id, 5)  # "hmac-sha2-256"
+        self.assertEqual(
+            prop.trans[1].transform_id, self.p.ike_transforms.get("prf_alg", 5)
+        )
         self.assertEqual(prop.trans[2].transform_type, 4)  # dh
         self.assertEqual(prop.trans[2].transform_id, self.p.ike_transforms["dh_group"])
 
@@ -1219,25 +1338,21 @@ class TemplateInitiator(IkePeer):
 
     def send_init_response(self):
         tr_attr = self.sa.ike_crypto_attr()
-        trans = (
-            ikev2.IKEv2_payload_Transform(
-                transform_type="Encryption",
-                transform_id=self.sa.ike_crypto,
-                length=tr_attr[1],
-                key_length=tr_attr[0],
-            )
-            / ikev2.IKEv2_payload_Transform(
-                transform_type="Integrity", transform_id=self.sa.ike_integ
-            )
-            / ikev2.IKEv2_payload_Transform(
-                transform_type="PRF", transform_id=self.sa.ike_prf_alg.name
-            )
-            / ikev2.IKEv2_payload_Transform(
-                transform_type="GroupDesc", transform_id=self.sa.ike_dh
-            )
+        trans_nb = 3
+        trans = self.sa.encr_transform(self.sa.ike_crypto, tr_attr)
+        integ = self.sa.integ_transform(self.sa.ike_integ)
+        if integ is not None:
+            trans /= integ
+            trans_nb += 1
+        trans /= ikev2.IKEv2_payload_Transform(
+            transform_type="PRF",
+            transform_id=PRF_TRANSFORM_IDS.get(self.sa.ike_prf, self.sa.ike_prf),
+        )
+        trans /= ikev2.IKEv2_payload_Transform(
+            transform_type="GroupDesc", transform_id=self.sa.ike_dh
         )
         props = ikev2.IKEv2_payload_Proposal(
-            proposal=1, proto="IKEv2", trans_nb=4, trans=trans
+            proposal=1, proto="IKEv2", trans_nb=trans_nb, trans=trans
         )
 
         src_address = inet_pton(socket.AF_INET, self.pg0.remote_ip4)
@@ -1291,27 +1406,27 @@ class TemplateInitiator(IkePeer):
 
     def send_auth_response(self):
         tr_attr = self.sa.esp_crypto_attr()
-        trans = (
-            ikev2.IKEv2_payload_Transform(
-                transform_type="Encryption",
-                transform_id=self.sa.esp_crypto,
-                length=tr_attr[1],
-                key_length=tr_attr[0],
-            )
-            / ikev2.IKEv2_payload_Transform(
-                transform_type="Integrity", transform_id=self.sa.esp_integ
-            )
-            / ikev2.IKEv2_payload_Transform(
-                transform_type="Extended Sequence Number", transform_id="No ESN"
-            )
-            / ikev2.IKEv2_payload_Transform(
-                transform_type="Extended Sequence Number", transform_id="ESN"
-            )
+        trans_nb = 3
+        trans = self.sa.encr_transform(self.sa.esp_crypto, tr_attr)
+        integ = self.sa.integ_transform(self.sa.esp_integ)
+        if integ is not None:
+            trans /= integ
+            trans_nb += 1
+        trans /= ikev2.IKEv2_payload_Transform(
+            transform_type="Extended Sequence Number", transform_id="No ESN"
+        )
+        trans /= ikev2.IKEv2_payload_Transform(
+            transform_type="Extended Sequence Number", transform_id="ESN"
         )
 
         c = self.sa.child_sas[0]
         props = ikev2.IKEv2_payload_Proposal(
-            proposal=1, proto="ESP", SPIsize=4, SPI=c.rspi, trans_nb=4, trans=trans
+            proposal=1,
+            proto="ESP",
+            SPIsize=4,
+            SPI=c.rspi,
+            trans_nb=trans_nb,
+            trans=trans,
         )
 
         tsi, tsr = self.sa.generate_ts(self.p.ts_is_ip4)
@@ -1423,22 +1538,18 @@ class TemplateResponder(IkePeer):
         self, spi=None, dh_pub_key=None, nonce=None, next_payload=None
     ):
         tr_attr = self.sa.ike_crypto_attr()
-        trans = (
-            ikev2.IKEv2_payload_Transform(
-                transform_type="Encryption",
-                transform_id=self.sa.ike_crypto,
-                length=tr_attr[1],
-                key_length=tr_attr[0],
-            )
-            / ikev2.IKEv2_payload_Transform(
-                transform_type="Integrity", transform_id=self.sa.ike_integ
-            )
-            / ikev2.IKEv2_payload_Transform(
-                transform_type="PRF", transform_id=self.sa.ike_prf_alg.name
-            )
-            / ikev2.IKEv2_payload_Transform(
-                transform_type="GroupDesc", transform_id=self.sa.ike_dh
-            )
+        trans_nb = 3
+        trans = self.sa.encr_transform(self.sa.ike_crypto, tr_attr)
+        integ = self.sa.integ_transform(self.sa.ike_integ)
+        if integ is not None:
+            trans /= integ
+            trans_nb += 1
+        trans /= ikev2.IKEv2_payload_Transform(
+            transform_type="PRF",
+            transform_id=PRF_TRANSFORM_IDS.get(self.sa.ike_prf, self.sa.ike_prf),
+        )
+        trans /= ikev2.IKEv2_payload_Transform(
+            transform_type="GroupDesc", transform_id=self.sa.ike_dh
         )
 
         if spi is None:
@@ -1448,7 +1559,7 @@ class TemplateResponder(IkePeer):
         props = ikev2.IKEv2_payload_Proposal(
             proposal=1,
             proto="IKEv2",
-            trans_nb=4,
+            trans_nb=trans_nb,
             trans=trans,
             **pargs,
         )
@@ -1511,23 +1622,17 @@ class TemplateResponder(IkePeer):
     def generate_auth_payload(self, last_payload=None, is_rekey=False, kex=False):
         tr_attr = self.sa.esp_crypto_attr()
         last_payload = last_payload or "Notify"
-        trans_nb = 4
-        trans = (
-            ikev2.IKEv2_payload_Transform(
-                transform_type="Encryption",
-                transform_id=self.sa.esp_crypto,
-                length=tr_attr[1],
-                key_length=tr_attr[0],
-            )
-            / ikev2.IKEv2_payload_Transform(
-                transform_type="Integrity", transform_id=self.sa.esp_integ
-            )
-            / ikev2.IKEv2_payload_Transform(
-                transform_type="Extended Sequence Number", transform_id="No ESN"
-            )
-            / ikev2.IKEv2_payload_Transform(
-                transform_type="Extended Sequence Number", transform_id="ESN"
-            )
+        trans_nb = 3
+        trans = self.sa.encr_transform(self.sa.esp_crypto, tr_attr)
+        integ = self.sa.integ_transform(self.sa.esp_integ)
+        if integ is not None:
+            trans /= integ
+            trans_nb += 1
+        trans /= ikev2.IKEv2_payload_Transform(
+            transform_type="Extended Sequence Number", transform_id="No ESN"
+        )
+        trans /= ikev2.IKEv2_payload_Transform(
+            transform_type="Extended Sequence Number", transform_id="ESN"
         )
 
         if kex:
@@ -1686,12 +1791,20 @@ class Ikev2Params(object):
         ec = VppEnum.vl_api_ipsec_crypto_alg_t
         ei = VppEnum.vl_api_ipsec_integ_alg_t
         self.vpp_enums = {
+            "NULL-0": ec.IPSEC_API_CRYPTO_ALG_NONE,
+            "AES-NULL-GMAC-128": ec.IPSEC_API_CRYPTO_ALG_AES_NULL_GMAC_128,
+            "AES-NULL-GMAC-192": ec.IPSEC_API_CRYPTO_ALG_AES_NULL_GMAC_192,
+            "AES-NULL-GMAC-256": ec.IPSEC_API_CRYPTO_ALG_AES_NULL_GMAC_256,
             "AES-CBC-128": ec.IPSEC_API_CRYPTO_ALG_AES_CBC_128,
             "AES-CBC-192": ec.IPSEC_API_CRYPTO_ALG_AES_CBC_192,
             "AES-CBC-256": ec.IPSEC_API_CRYPTO_ALG_AES_CBC_256,
+            "AES-CTR-128": ec.IPSEC_API_CRYPTO_ALG_AES_CTR_128,
+            "AES-CTR-192": ec.IPSEC_API_CRYPTO_ALG_AES_CTR_192,
+            "AES-CTR-256": ec.IPSEC_API_CRYPTO_ALG_AES_CTR_256,
             "AES-GCM-16ICV-128": ec.IPSEC_API_CRYPTO_ALG_AES_GCM_128,
             "AES-GCM-16ICV-192": ec.IPSEC_API_CRYPTO_ALG_AES_GCM_192,
             "AES-GCM-16ICV-256": ec.IPSEC_API_CRYPTO_ALG_AES_GCM_256,
+            "CHACHA20-POLY1305-256": ec.IPSEC_API_CRYPTO_ALG_CHACHA20_POLY1305,
             "HMAC-SHA1-96": ei.IPSEC_API_INTEG_ALG_SHA1_96,
             "SHA2-256-128": ei.IPSEC_API_INTEG_ALG_SHA_256_128,
             "SHA2-384-192": ei.IPSEC_API_INTEG_ALG_SHA_384_192,
@@ -1812,6 +1925,9 @@ class Ikev2Params(object):
             ike_integ = (
                 "HMAC-SHA1-96" if "ike-integ" not in params else params["ike-integ"]
             )
+            ike_prf = (
+                "PRF_HMAC_SHA2_256" if "ike-prf" not in params else params["ike-prf"]
+            )
             ike_dh = "2048MODPgr" if "ike-dh" not in params else params["ike-dh"]
 
             esp_crypto = (
@@ -1825,7 +1941,7 @@ class Ikev2Params(object):
                 crypto=ike_crypto[0],
                 crypto_key_len=ike_crypto[1],
                 integ=ike_integ,
-                prf="PRF_HMAC_SHA2_256",
+                prf=ike_prf,
                 dh=ike_dh,
             )
             self.sa.set_esp_props(
@@ -1833,7 +1949,10 @@ class Ikev2Params(object):
             )
 
 
-@unittest.skipIf("ikev2" in config.excluded_plugins, "Exclude IKEv2 plugin tests")
+@unittest.skipIf(
+    "ikev2" in config.excluded_plugins or "ipip" in config.excluded_plugins,
+    "Exclude tests requiring IKEv2 plugin and IPIP plugin",
+)
 class TestApi(VppTestCase):
     """Test IKEV2 API"""
 
@@ -1981,6 +2100,8 @@ class TestApi(VppTestCase):
 
     def verify_ike_transforms(self, api_ts, cfg_ts):
         self.verify_transforms(api_ts, cfg_ts)
+        if "prf_alg" in cfg_ts:
+            self.assertEqual(api_ts.prf_alg, cfg_ts["prf_alg"])
         self.assertEqual(api_ts.dh_group, cfg_ts["dh_group"])
 
     def verify_esp_transforms(self, api_ts, cfg_ts):
@@ -2244,6 +2365,41 @@ class TestResponderPsk(TemplateResponder, Ikev2Params):
         self.config_params()
 
 
+class TestResponderPskNullEsp(TestResponderPsk):
+    """test ikev2 responder - ESP null encryption"""
+
+    def config_tc(self):
+        self.config_params({"esp-crypto": ("NULL", 0), "esp-integ": "SHA2-256-128"})
+
+
+class TestResponderPskAesCtrEsp(TestResponderPsk):
+    """test ikev2 responder - ESP AES-CTR encryption"""
+
+    def config_tc(self):
+        self.config_params({"esp-crypto": ("AES-CTR", 32), "esp-integ": "SHA2-256-128"})
+
+
+class TestResponderPskAesGmacEsp(TestResponderPsk):
+    """test ikev2 responder - ESP AES-GMAC authentication"""
+
+    def config_tc(self):
+        self.config_params({"esp-crypto": ("NULL", 0), "esp-integ": "AES-256-GMAC"})
+
+
+class TestResponderPskPrfAesCmac(TestResponderPsk):
+    """test ikev2 responder - PRF AES-CMAC"""
+
+    def config_tc(self):
+        self.config_params({"ike-prf": "PRF_AES128_CMAC"})
+
+
+class TestResponderPskIntegAesCmac(TestResponderPsk):
+    """test ikev2 responder - integrity AES-CMAC"""
+
+    def config_tc(self):
+        self.config_params({"ike-integ": "AES-CMAC-96"})
+
+
 class TestResponderDpd(TestResponderPsk):
     """
     Dead peer detection test
@@ -2446,7 +2602,9 @@ class TestResponderVrf(TestResponderPsk, Ikev2Params):
         self.config_params({"dpd_disabled": False})
 
     def test_responder(self):
-        self.vapi.ikev2_profile_set_liveness(period=2, max_retries=3)
+        # Set liveness with reasonable max_retries to prevent SA deletion during test
+        # (2 seconds * 10 retries = 20 seconds timeout, sufficient for test to complete)
+        self.vapi.ikev2_profile_set_liveness(period=2, max_retries=10)
         super(TestResponderVrf, self).test_responder()
         self.pg0.enable_capture()
         self.pg_start()
@@ -2519,6 +2677,32 @@ class TestAES_CBC_128_SHA256_128_MODP3072_ESP_AES_GCM_16(
         )
 
 
+class TestAES_CBC_128_SHA256_128_MODP3072_ESP_CHACHA20_POLY1305(
+    TemplateResponder, Ikev2Params
+):
+    """
+    IKE:AES_CBC_128_SHA256_128,DH=modp3072 ESP:CHACHA20_POLY1305
+    """
+
+    vpp_worker_count = 2
+
+    def config_tc(self):
+        self.config_params(
+            {
+                "ike-crypto": ("AES-CBC", 32),
+                "ike-integ": "SHA2-256-128",
+                "esp-crypto": ("CHACHA20-POLY1305", 32),
+                "esp-integ": "NULL",
+                "ike-dh": "3072MODPgr",
+                "esp_transforms": {
+                    "crypto_alg": VppEnum.vl_api_ipsec_crypto_alg_t.IPSEC_API_CRYPTO_ALG_CHACHA20_POLY1305,
+                    "crypto_key_size": 256,
+                    "integ_alg": 0,
+                },
+            }
+        )
+
+
 class Test_IKE_AES_GCM_16_256(TemplateResponder, Ikev2Params):
     """
     IKE:AES_GCM_16_256
@@ -2536,6 +2720,35 @@ class Test_IKE_AES_GCM_16_256(TemplateResponder, Ikev2Params):
                 "ike-crypto": ("AES-GCM-16ICV", 32),
                 "ike-integ": "NULL",
                 "ike-dh": "2048MODPgr",
+                "loc_ts": {"start_addr": "ab:cd::0", "end_addr": "ab:cd::10"},
+                "rem_ts": {"start_addr": "11::0", "end_addr": "11::100"},
+            }
+        )
+
+
+class Test_IKE_CHACHA20_POLY1305_256(TemplateResponder, Ikev2Params):
+    """
+    IKE:CHACHA20_POLY1305_256
+    """
+
+    IKE_NODE_SUFFIX = "ip6"
+    vpp_worker_count = 2
+
+    def config_tc(self):
+        self.config_params(
+            {
+                "del_sa_from_responder": True,
+                "ip6": True,
+                "natt": True,
+                "ike-crypto": ("CHACHA20-POLY1305", 32),
+                "ike-integ": "NULL",
+                "ike-dh": "2048MODPgr",
+                "ike_transforms": {
+                    "crypto_alg": 28,
+                    "crypto_key_size": 256,
+                    "integ_alg": 0,
+                    "dh_group": 14,
+                },
                 "loc_ts": {"start_addr": "ab:cd::0", "end_addr": "ab:cd::10"},
                 "rem_ts": {"start_addr": "11::0", "end_addr": "11::100"},
             }

@@ -1,19 +1,8 @@
-/*
- * src/vnet/ip/ip_neighboor.c: ip neighbor generic handling
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2018 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
+/* src/vnet/ip/ip_neighboor.c: ip neighbor generic handling */
 
 #include <vppinfra/llist.h>
 
@@ -150,6 +139,12 @@ static ip_neighbor_db_t ip_neighbor_db[N_AF] = {
 
 #define IP_NEIGHBOR_INFO(...)                          \
     vlib_log_notice (ipn_logger, __VA_ARGS__);
+
+typedef enum ip_neighbor_flush_type_t_
+{
+  IP_NBR_FLUSH_TYPE_DEFAULT,
+  IP_NBR_FLUSH_TYPE_INCLUDE_STATIC,
+} ip_neighbor_flush_type_t;
 
 ip_neighbor_t *
 ip_neighbor_get (index_t ipni)
@@ -335,6 +330,8 @@ ip_neighbor_adj_fib_add (ip_neighbor_t * ipn, u32 fib_index)
     }
   else
     {
+      if (INDEX_INVALID == fib_index)
+	return;
       fib_protocol_t fproto;
 
       fproto = ip_address_family_to_fib_proto (af);
@@ -531,6 +528,12 @@ ip_neighbor_alloc (const ip_neighbor_key_t * key,
 
   ip_neighbor_db_add (ipn);
 
+  /* ensure the adjacencies are complete before the adj-fib is created */
+  adj_nbr_walk_nh (
+    ipn->ipn_key->ipnk_sw_if_index,
+    ip_address_family_to_fib_proto (ip_addr_version (&ipn->ipn_key->ipnk_ip)),
+    &ip_addr_46 (&ipn->ipn_key->ipnk_ip), ip_neighbor_mk_complete_walk, ipn);
+
   /* create the adj-fib. the entry in the FIB table for the peer's interface */
   if (!(ipn->ipn_flags & IP_NEIGHBOR_FLAG_NO_FIB_ENTRY))
     ip_neighbor_adj_fib_add
@@ -551,6 +554,9 @@ ip_neighbor_add (const ip_address_t * ip,
 
   /* main thread only */
   ASSERT (0 == vlib_get_thread_index ());
+
+  if (!vnet_sw_interface_is_valid (vnet_get_main (), sw_if_index))
+    return 0;
 
   fproto = ip_address_family_to_fib_proto (ip_addr_version (ip));
 
@@ -603,6 +609,10 @@ ip_neighbor_add (const ip_address_t * ip,
 	}
 
       mac_address_copy (&ipn->ipn_mac, mac);
+
+      adj_nbr_walk_nh (ipn->ipn_key->ipnk_sw_if_index, fproto,
+		       &ip_addr_46 (&ipn->ipn_key->ipnk_ip),
+		       ip_neighbor_mk_complete_walk, ipn);
     }
   else
     {
@@ -620,10 +630,6 @@ ip_neighbor_add (const ip_address_t * ip,
 
   /* Update time stamp and flags. */
   ip_neighbor_refresh (ipn);
-
-  adj_nbr_walk_nh (ipn->ipn_key->ipnk_sw_if_index,
-		   fproto, &ip_addr_46 (&ipn->ipn_key->ipnk_ip),
-		   ip_neighbor_mk_complete_walk, ipn);
 
 check_customers:
   /* Customer(s) requesting event for this address? */
@@ -1250,7 +1256,8 @@ ip_neighbor_populate (ip_address_family_t af, u32 sw_if_index)
 }
 
 void
-ip_neighbor_flush (ip_address_family_t af, u32 sw_if_index)
+ip_neighbor_flush (ip_address_family_t af, u32 sw_if_index,
+		   ip_neighbor_flush_type_t flush_type)
 {
   index_t *ipnis = NULL, *ipni;
   ip_neighbor_t *ipn;
@@ -1262,9 +1269,10 @@ ip_neighbor_flush (ip_address_family_t af, u32 sw_if_index)
 
   pool_foreach (ipn, ip_neighbor_pool)
    {
-    if (ip_neighbor_get_af(ipn) == af &&
-        ipn->ipn_key->ipnk_sw_if_index == sw_if_index &&
-        ip_neighbor_is_dynamic (ipn))
+    if (ip_neighbor_get_af (ipn) == af &&
+	ipn->ipn_key->ipnk_sw_if_index == sw_if_index &&
+	(ip_neighbor_is_dynamic (ipn) ||
+	 flush_type == IP_NBR_FLUSH_TYPE_INCLUDE_STATIC))
       vec_add1 (ipnis, ipn - ip_neighbor_pool);
   }
 
@@ -1347,7 +1355,8 @@ ip_neighbor_interface_admin_change (vnet_main_t * vnm,
   else
     {
       /* admin down, flush all neighbours */
-      FOR_EACH_IP_ADDRESS_FAMILY (af) ip_neighbor_flush (af, sw_if_index);
+      FOR_EACH_IP_ADDRESS_FAMILY (af)
+      ip_neighbor_flush (af, sw_if_index, IP_NBR_FLUSH_TYPE_DEFAULT);
     }
 
   return (NULL);
@@ -1370,7 +1379,8 @@ ip_neighbor_add_del_sw_interface (vnet_main_t *vnm, u32 sw_if_index,
     {
       ip_address_family_t af;
 
-      FOR_EACH_IP_ADDRESS_FAMILY (af) ip_neighbor_flush (af, sw_if_index);
+      FOR_EACH_IP_ADDRESS_FAMILY (af)
+      ip_neighbor_flush (af, sw_if_index, IP_NBR_FLUSH_TYPE_INCLUDE_STATIC);
     }
 
   if (is_add)
@@ -1915,15 +1925,6 @@ ip_neighbor_init (vlib_main_t * vm)
   return (NULL);
 }
 
-VLIB_INIT_FUNCTION (ip_neighbor_init) =
-{
-  .runs_after = VLIB_INITS("ip_main_init"),
+VLIB_INIT_FUNCTION (ip_neighbor_init) = {
+  .runs_after = VLIB_INITS ("ip_main_init"),
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,18 +1,7 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Doc.ai and/or its affiliates.
  * Copyright (c) 2015-2020 Jason A. Donenfeld <Jason@zx2c4.com>.
  * Copyright (c) 2019-2020 Matt Dunwoodie <ncon@noconroy.net>.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef __included_wg_noise_h__
@@ -89,8 +78,8 @@ typedef struct noise_keypair
   int kp_is_initiator;
   uint32_t kp_local_index;
   uint32_t kp_remote_index;
-  vnet_crypto_key_index_t kp_send_index;
-  vnet_crypto_key_index_t kp_recv_index;
+  vnet_crypto_ctx_t *send_ctx;
+  vnet_crypto_ctx_t *recv_ctx;
   f64 kp_birthdate;
   noise_counter_t kp_ctr;
 } noise_keypair_t;
@@ -149,6 +138,7 @@ bool noise_local_set_private (noise_local_t *,
 			      const uint8_t[NOISE_PUBLIC_KEY_LEN]);
 
 void noise_remote_init (vlib_main_t *, noise_remote_t *, uint32_t,
+			const uint8_t[NOISE_SYMMETRIC_KEY_LEN], bool preshared_key_set,
 			const uint8_t[NOISE_PUBLIC_KEY_LEN], uint32_t);
 
 /* Should be called anytime noise_local_set_private is called */
@@ -163,14 +153,10 @@ bool noise_create_initiation (vlib_main_t * vm, noise_remote_t *,
 			      uint8_t ets[NOISE_TIMESTAMP_LEN +
 					  NOISE_AUTHTAG_LEN]);
 
-bool noise_consume_initiation (vlib_main_t * vm, noise_local_t *,
-			       noise_remote_t **,
-			       uint32_t s_idx,
-			       uint8_t ue[NOISE_PUBLIC_KEY_LEN],
-			       uint8_t es[NOISE_PUBLIC_KEY_LEN +
-					  NOISE_AUTHTAG_LEN],
-			       uint8_t ets[NOISE_TIMESTAMP_LEN +
-					   NOISE_AUTHTAG_LEN]);
+bool noise_consume_initiation (vlib_main_t *vm, noise_local_t *, noise_remote_t **,
+			       bool with_cookie, uint32_t s_idx, uint8_t ue[NOISE_PUBLIC_KEY_LEN],
+			       uint8_t es[NOISE_PUBLIC_KEY_LEN + NOISE_AUTHTAG_LEN],
+			       uint8_t ets[NOISE_TIMESTAMP_LEN + NOISE_AUTHTAG_LEN]);
 
 bool noise_create_response (vlib_main_t * vm, noise_remote_t *,
 			    uint32_t * s_idx,
@@ -267,18 +253,10 @@ noise_remote_keypair_free (vlib_main_t *vm, noise_remote_t *r,
   if (*kp)
     {
       u->u_index_drop (vm, (*kp)->kp_local_index);
-      vnet_crypto_key_del (vm, (*kp)->kp_send_index);
-      vnet_crypto_key_del (vm, (*kp)->kp_recv_index);
+      vnet_crypto_ctx_destroy (vm, (*kp)->send_ctx);
+      vnet_crypto_ctx_destroy (vm, (*kp)->recv_ctx);
       clib_mem_free (*kp);
     }
 }
 
 #endif /* __included_wg_noise_h__ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

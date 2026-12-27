@@ -1,20 +1,9 @@
-/*
- *------------------------------------------------------------------
- * api_format.c
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2014-2020 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
+ */
+
+/*
+ * api_format.c
  */
 
 #include <vat/vat.h>
@@ -39,10 +28,7 @@
 #include <inttypes.h>
 #include <vnet/ip/ip6_hop_by_hop.h>
 #include <vnet/ip/ip_source_and_port_range_check.h>
-#include <vnet/policer/xlate.h>
 #include <vnet/span/span.h>
-#include <vnet/policer/policer.h>
-#include <vnet/policer/police.h>
 #include <vnet/mfib/mfib_types.h>
 #include <vnet/bonding/node.h>
 #include <vnet/qos/qos_types.h>
@@ -1525,21 +1511,6 @@ out:
   return 1;
 }
 
-uword
-unformat_policer_precolor (unformat_input_t * input, va_list * args)
-{
-  u32 *r = va_arg (*args, u32 *);
-
-  if (unformat (input, "conform-color"))
-    *r = POLICE_CONFORM;
-  else if (unformat (input, "exceed-color"))
-    *r = POLICE_EXCEED;
-  else
-    return 0;
-
-  return 1;
-}
-
 #if VPP_API_TEST_BUILTIN == 0
 uword
 unformat_l4_match (unformat_input_t * input, va_list * args)
@@ -2792,11 +2763,3 @@ vat_api_hookup_shim (vlib_main_t * vm)
 
 VLIB_API_INIT_FUNCTION (vat_api_hookup_shim);
 #endif
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

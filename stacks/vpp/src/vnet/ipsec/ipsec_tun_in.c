@@ -1,19 +1,8 @@
-/*
- * ipsec_tun_protect_in.c : IPSec interface input node
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
+/* ipsec_tun_protect_in.c : IPSec interface input node */
 
 #include <vnet/vnet.h>
 #include <vnet/api_errno.h>
@@ -36,34 +25,6 @@ typedef enum ipsec_tun_next_t_
 #undef _
     IPSEC_TUN_PROTECT_N_NEXT,
 } ipsec_tun_next_t;
-
-typedef struct
-{
-  union
-  {
-    ipsec4_tunnel_kv_t kv4;
-    ipsec6_tunnel_kv_t kv6;
-  };
-  u8 is_ip6;
-  u32 seq;
-} ipsec_tun_protect_input_trace_t;
-
-static u8 *
-format_ipsec_tun_protect_input_trace (u8 * s, va_list * args)
-{
-  CLIB_UNUSED (vlib_main_t * vm) = va_arg (*args, vlib_main_t *);
-  CLIB_UNUSED (vlib_node_t * node) = va_arg (*args, vlib_node_t *);
-  ipsec_tun_protect_input_trace_t *t =
-    va_arg (*args, ipsec_tun_protect_input_trace_t *);
-
-  if (t->is_ip6)
-    s = format (s, "IPSec: %U seq %u",
-		format_ipsec6_tunnel_kv, &t->kv6, t->seq);
-  else
-    s =
-      format (s, "IPSec: %U seq %u", format_ipsec4_tunnel_kv, &t->kv4, t->seq);
-  return s;
-}
 
 always_inline u16
 ipsec_ip4_if_no_tunnel (vlib_node_runtime_t * node,
@@ -437,11 +398,3 @@ VLIB_REGISTER_NODE (ipsec6_tun_input_node) = {
   .error_counters = ipsec_tun_error_counters,
   .sibling_of = "device-input",
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -10,8 +10,7 @@ VPP extra tools
     snap
     strongswan
     vpp_config
-    vpp_if_stats
-    vpp_stats_fs
     vpptop
     vcl_ldpreload
-    hs_test
+    hs-test
+    kube-test

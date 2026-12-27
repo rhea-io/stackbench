@@ -2,7 +2,9 @@
 
 import sys
 import shutil
+import logging
 import os
+import json
 import fnmatch
 import unittest
 import time
@@ -10,13 +12,21 @@ import threading
 import traceback
 import signal
 import re
+import warnings
 from multiprocessing import Process, Pipe, get_context
 from multiprocessing.queues import Queue
 from multiprocessing.managers import BaseManager
-from config import config, num_cpus, available_cpus, max_vpp_cpus
+from config import (
+    config,
+    num_cpus,
+    num_physical_cpus,
+    physical_cores,
+    max_vpp_cores,
+)
 from vpp_papi import VPPApiJSONFiles
 from asfframework import (
     VppTestRunner,
+    VppTestResult,
     get_testcase_doc_name,
     get_test_description,
     get_failed_testcase_linkname,
@@ -24,7 +34,7 @@ from asfframework import (
 )
 from framework import VppTestCase
 from test_result_code import TestResultCode
-from debug import spawn_gdb
+from debug import spawn_gdb, log_core_backtrace
 from log import (
     get_parallel_logger,
     double_line_delim,
@@ -37,13 +47,37 @@ from log import (
 from discover_tests import discover_tests
 import sanity_run_vpp
 from subprocess import check_output, CalledProcessError
-from util import check_core_path, get_core_path, is_core_present
+from util import (
+    check_core_path,
+    extract_coredumpctl_core,
+    get_core_path,
+    is_core_present,
+    uses_coredumpctl,
+)
+
+try:
+    from cryptography.utils import CryptographyDeprecationWarning
+except ImportError:
+    CryptographyDeprecationWarning = None
+
+if CryptographyDeprecationWarning:
+    warnings.filterwarnings(
+        "ignore",
+        category=CryptographyDeprecationWarning,
+        module=r"scapy\.layers\.ipsec",
+    )
 
 # timeout which controls how long the child has to finish after seeing
 # a core dump in test temporary directory. If this is exceeded, parent assumes
 # that child process is stuck (e.g. waiting for event from vpp) and kill
 # the child
 core_timeout = 3
+
+# Per-suite wall-times persisted across runs so the longest suites can be
+# scheduled first. Kept in the tmp dir - missing or stale data only makes
+# the schedule less optimal, never wrong.
+test_timings_file = os.path.join(config.tmp_dir, "vpp_test_timings.json")
+test_timings = {}
 
 
 class StreamQueue(Queue):
@@ -71,6 +105,8 @@ class TestResult(dict):
         for trc in list(TestResultCode):
             self[trc] = []
         self.crashed = False
+        # set when the suite was asked to wind down early under FAILFAST
+        self.cut_short = False
         self.testcase_suite = testcase_suite
         self.testcases = [testcase for testcase in testcase_suite]
         self.testcases_by_id = testcases_by_id
@@ -144,11 +180,25 @@ class TestResult(dict):
 
 
 def test_runner_wrapper(
-    suite, keep_alive_pipe, stdouterr_queue, finished_pipe, result_pipe, logger
+    suite,
+    keep_alive_pipe,
+    stdouterr_queue,
+    finished_pipe,
+    result_pipe,
+    logger,
+    descriptions,
 ):
     sys.stdout = stdouterr_queue
     sys.stderr = stdouterr_queue
-    VppTestCase.parallel_handler = logger.handlers[0]
+    # A worker is forked from the controller, so it can inherit result state
+    # established by the optional sanity preflight.  This suite has not set
+    # up a testcase yet; in particular, a class-level skip or a setup-class
+    # failure must not be attributed to the preflight testcase.
+    VppTestResult.current_test_case_info = None
+    if logger.handlers:
+        VppTestCase.parallel_handler = logger.handlers[0]
+    else:
+        VppTestCase.parallel_handler = get_parallel_logger(stdouterr_queue).handlers[0]
     result = VppTestRunner(
         keep_alive_pipe=keep_alive_pipe,
         descriptions=descriptions,
@@ -179,9 +229,11 @@ class TestCaseWrapper(object):
                 self.finished_child_end,
                 self.result_child_end,
                 self.logger,
+                descriptions,
             ),
         )
         self.child.start()
+        self.start_time = time.time()
         self.last_test_temp_dir = None
         self.last_test_vpp_binary = None
         self._last_test = None
@@ -241,11 +293,11 @@ class TestCaseWrapper(object):
         return self.result.was_successful()
 
     @property
-    def cpus_used(self):
-        return self.testcase_suite.cpus_used
+    def cores_used(self):
+        return self.testcase_suite.cores_used
 
-    def get_assigned_cpus(self):
-        return self.testcase_suite.get_assigned_cpus()
+    def get_assigned_cores(self):
+        return self.testcase_suite.get_assigned_cores()
 
 
 def stdouterr_reader_wrapper(
@@ -270,6 +322,27 @@ def stdouterr_reader_wrapper(
 
 
 def handle_failed_suite(logger, last_test_temp_dir, vpp_pid, vpp_binary):
+    # Mirror everything we log here into the per-test log.txt so the failed
+    # suite directory contains the full post-mortem (symlink note, core
+    # location, decoded backtrace) without requiring the controller stdout.
+    tee_handler = None
+    if last_test_temp_dir:
+        log_txt = os.path.join(last_test_temp_dir, "log.txt")
+        if os.path.isfile(log_txt):
+            tee_handler = logging.FileHandler(log_txt)
+            tee_handler.setFormatter(
+                logging.Formatter("%(asctime)s,%(msecs)03d %(message)s", "%H:%M:%S")
+            )
+            logger.addHandler(tee_handler)
+    try:
+        _handle_failed_suite(logger, last_test_temp_dir, vpp_pid, vpp_binary)
+    finally:
+        if tee_handler is not None:
+            logger.removeHandler(tee_handler)
+            tee_handler.close()
+
+
+def _handle_failed_suite(logger, last_test_temp_dir, vpp_pid, vpp_binary):
     if last_test_temp_dir:
         # Need to create link in case of a timeout or core dump without failure
         lttd = os.path.basename(last_test_temp_dir)
@@ -280,7 +353,15 @@ def handle_failed_suite(logger, last_test_temp_dir, vpp_pid, vpp_binary):
             "Symlink to failed testcase directory: %s -> %s" % (link_path, lttd)
         )
 
-        # Report core existence
+        # Report core existence. On systemd-coredump hosts the in-test
+        # PollHook normally materializes core.<pid> already; this pulls it out
+        # of systemd storage as a fallback for when the child died before it
+        # could (so we still get a decoded backtrace post-mortem).
+        if uses_coredumpctl() and not is_core_present(last_test_temp_dir):
+            # Single shot, no waiting: a suite reaches here for any failure
+            # (including a clean FAILFAST winddown), so most of the time there
+            # is no core and we must not stall polling systemd for one.
+            extract_coredumpctl_core(logger, last_test_temp_dir, vpp_pid, wait=False)
         core_path = get_core_path(last_test_temp_dir)
         if os.path.exists(core_path):
             logger.error(
@@ -311,6 +392,7 @@ def handle_failed_suite(logger, last_test_temp_dir, vpp_pid, vpp_binary):
             except Exception as e:
                 logger.exception("Unexpected error running `file' utility on core-file")
             logger.error(f"gdb {vpp_binary} {core_path}")
+            log_core_backtrace(logger, vpp_binary, core_path)
 
     if vpp_pid:
         # Copy api post mortem
@@ -345,11 +427,65 @@ def handle_cores(failed_testcases):
                 check_and_handle_core(vpp_binary, tempdir, test)
 
 
+def get_suite_key(testcase_suite):
+    """Stable identity of a test suite for timing lookups: module.class."""
+    tc = testcase_suite._tests[0]
+    return f"{tc.__class__.__module__}.{tc.__class__.__name__}"
+
+
+def load_test_timings():
+    """Load persisted per-suite wall-times; empty dict if unavailable."""
+    try:
+        with open(test_timings_file) as f:
+            return {k: float(v) for k, v in json.load(f).items()}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def save_test_timings(timings):
+    """Persist per-suite wall-times atomically; failure is non-fatal."""
+    try:
+        tmp = f"{test_timings_file}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(timings, f, indent=0, sort_keys=True)
+        os.replace(tmp, test_timings_file)
+    except OSError:
+        pass
+
+
+def record_suite_timing(wrapped_testcase_suite):
+    """Update a finished suite's timing estimate (averaged with the old value)."""
+    key = get_suite_key(wrapped_testcase_suite.testcase_suite)
+    elapsed = time.time() - wrapped_testcase_suite.start_time
+    old = test_timings.get(key)
+    test_timings[key] = elapsed if old is None else 0.5 * old + 0.5 * elapsed
+
+
+def request_graceful_stop(running_wrapped_testcase_suites):
+    """Ask each still-running suite to stop after its current test (FAILFAST)."""
+    for wrapped_testcase_suite in running_wrapped_testcase_suites:
+        wrapped_testcase_suite.result.cut_short = True
+        try:
+            os.kill(wrapped_testcase_suite.child.pid, signal.SIGUSR1)
+        except OSError:
+            # already gone
+            pass
+
+
 def process_finished_testsuite(
-    wrapped_testcase_suite, finished_testcase_suites, failed_wrapped_testcases, results
+    wrapped_testcase_suite,
+    finished_testcase_suites,
+    failed_wrapped_testcases,
+    results,
+    cut_short=False,
 ):
     results.append(wrapped_testcase_suite.result)
     finished_testcase_suites.add(wrapped_testcase_suite)
+    # Record timings only for clean, complete runs - a failure or a FAILFAST
+    # wind-down can cut a suite short, which would skew its estimate for the
+    # next run.
+    if wrapped_testcase_suite.was_successful() and not cut_short:
+        record_suite_timing(wrapped_testcase_suite)
     stop_run = False
     if config.failfast and not wrapped_testcase_suite.was_successful():
         stop_run = True
@@ -367,6 +503,19 @@ def process_finished_testsuite(
 
 
 def run_forked(testcase_suites):
+    # Schedule the longest-running suites first so the long pole starts
+    # early. Suites with no recorded wall-time - new ones, or a missing
+    # timings file - are treated as long too, and ties fall back to
+    # widest-first ordering so a wide suite is not left stuck behind
+    # narrow ones.
+    unknown_cost = max(test_timings.values(), default=0)
+
+    def suite_sort_key(suite):
+        cost = test_timings.get(get_suite_key(suite), unknown_cost)
+        return (cost, suite.cores_used)
+
+    testcase_suites = sorted(testcase_suites, key=suite_sort_key, reverse=True)
+
     wrapped_testcase_suites = set()
     solo_testcase_suites = []
 
@@ -377,27 +526,27 @@ def run_forked(testcase_suites):
     manager = StreamQueueManager()
     manager.start()
     tests_running = 0
-    free_cpus = list(available_cpus)
+    free_cores = list(physical_cores)
 
     def on_suite_start(tc):
         nonlocal tests_running
-        nonlocal free_cpus
+        nonlocal free_cores
         tests_running = tests_running + 1
 
     def on_suite_finish(tc):
         nonlocal tests_running
-        nonlocal free_cpus
+        nonlocal free_cores
         tests_running = tests_running - 1
         assert tests_running >= 0
-        free_cpus.extend(tc.get_assigned_cpus())
+        free_cores.extend(tc.get_assigned_cores())
 
     def run_suite(suite):
         nonlocal manager
         nonlocal wrapped_testcase_suites
         nonlocal unread_testcases
-        nonlocal free_cpus
-        suite.assign_cpus(free_cpus[: suite.cpus_used])
-        free_cpus = free_cpus[suite.cpus_used :]
+        nonlocal free_cores
+        suite.assign_cores(free_cores[: suite.cores_used])
+        free_cores = free_cores[suite.cores_used :]
         wrapper = TestCaseWrapper(suite, manager)
         wrapped_testcase_suites.add(wrapper)
         unread_testcases.add(wrapper)
@@ -405,24 +554,32 @@ def run_forked(testcase_suites):
 
     def can_run_suite(suite):
         return tests_running < max_concurrent_tests and (
-            suite.cpus_used <= len(free_cpus) or suite.cpus_used > max_vpp_cpus
+            suite.cores_used <= len(free_cores) or suite.cores_used > max_vpp_cores
         )
 
-    while free_cpus and testcase_suites:
-        a_suite = testcase_suites[0]
-        if a_suite.is_tagged_run_solo:
-            a_suite = testcase_suites.pop(0)
-            solo_testcase_suites.append(a_suite)
-            continue
-        if can_run_suite(a_suite):
-            a_suite = testcase_suites.pop(0)
-            run_suite(a_suite)
-        else:
-            break
+    def schedule_suites():
+        # Start every pending suite that currently fits. The whole queue is
+        # scanned - not just its head - so that a suite which is too wide to
+        # run right now does not block narrower suites queued behind it.
+        i = 0
+        while i < len(testcase_suites):
+            a_suite = testcase_suites[i]
+            if a_suite.is_tagged_run_solo:
+                testcase_suites.pop(i)
+                solo_testcase_suites.append(a_suite)
+                continue
+            if not free_cores or tests_running >= max_concurrent_tests:
+                break
+            if can_run_suite(a_suite):
+                testcase_suites.pop(i)
+                run_suite(a_suite)
+                continue
+            i += 1
+        # a run-solo suite may only start when nothing else is running
+        if tests_running == 0 and solo_testcase_suites:
+            run_suite(solo_testcase_suites.pop(0))
 
-    if tests_running == 0 and solo_testcase_suites:
-        a_suite = solo_testcase_suites.pop(0)
-        run_suite(a_suite)
+    schedule_suites()
 
     read_from_testcases = threading.Event()
     read_from_testcases.set()
@@ -434,6 +591,7 @@ def run_forked(testcase_suites):
 
     failed_wrapped_testcases = set()
     stop_run = False
+    stop_signalled = False
 
     try:
         while wrapped_testcase_suites or testcase_suites:
@@ -463,6 +621,7 @@ def run_forked(testcase_suites):
                             finished_testcase_suites,
                             failed_wrapped_testcases,
                             results,
+                            cut_short=stop_run,
                         )
                         or stop_run
                     )
@@ -532,14 +691,28 @@ def run_forked(testcase_suites):
                             finished_testcase_suites,
                             failed_wrapped_testcases,
                             results,
+                            cut_short=stop_run,
                         )
                         or stop_run
                     )
 
+            # FAILFAST: a suite just failed - ask the suites still running in
+            # parallel to wind down after their current test, rather than
+            # letting them run to completion (or killing them mid-test).
+            if stop_run and not stop_signalled:
+                stop_signalled = True
+                running = wrapped_testcase_suites - finished_testcase_suites
+                if running:
+                    print(
+                        "FAILFAST: a test suite failed - asking %d running "
+                        "suite(s) to stop after their current test" % len(running)
+                    )
+                    request_graceful_stop(running)
+
             for finished_testcase in finished_testcase_suites:
                 # Somewhat surprisingly, the join below may
                 # timeout, even if client signaled that
-                # it finished - so we note it just in case.
+                # it finished - so we terminate it and join it.
                 join_start = time.time()
                 finished_testcase.child.join(test_finished_join_timeout)
                 join_end = time.time()
@@ -548,6 +721,10 @@ def run_forked(testcase_suites):
                         "Timeout joining finished test: %s (pid %d)"
                         % (finished_testcase.last_test, finished_testcase.child.pid)
                     )
+                    finished_testcase.child.terminate()
+                    time.sleep(0.1)
+                    if not finished_testcase.child.is_alive():
+                        finished_testcase.child.join(1.0)
                 finished_testcase.close_pipes()
                 wrapped_testcase_suites.remove(finished_testcase)
                 finished_unread_testcases.add(finished_testcase)
@@ -556,21 +733,11 @@ def run_forked(testcase_suites):
                 if stop_run:
                     while testcase_suites:
                         results.append(TestResult(testcase_suites.pop(0)))
-                elif testcase_suites:
-                    a_suite = testcase_suites[0]
-                    while a_suite and a_suite.is_tagged_run_solo:
-                        testcase_suites.pop(0)
-                        solo_testcase_suites.append(a_suite)
-                        if testcase_suites:
-                            a_suite = testcase_suites[0]
-                        else:
-                            a_suite = None
-                    if a_suite and can_run_suite(a_suite):
-                        testcase_suites.pop(0)
-                        run_suite(a_suite)
-                if solo_testcase_suites and tests_running == 0:
-                    a_suite = solo_testcase_suites.pop(0)
-                    run_suite(a_suite)
+
+            # Top up the pool with every suite that now fits - not just one
+            # per finished suite - so that freed CPUs do not sit idle.
+            if not stop_run:
+                schedule_suites()
             time.sleep(0.1)
     except Exception:
         for wrapped_testcase_suite in wrapped_testcase_suites:
@@ -587,25 +754,25 @@ def run_forked(testcase_suites):
 
 
 class TestSuiteWrapper(unittest.TestSuite):
-    cpus_used = 0
+    cores_used = 0
 
     def __init__(self):
         return super().__init__()
 
     def addTest(self, test):
-        self.cpus_used = max(self.cpus_used, test.get_cpus_required())
+        self.cores_used = max(self.cores_used, test.get_cores_required())
         super().addTest(test)
 
-    def assign_cpus(self, cpus):
-        self.cpus = cpus
+    def assign_cores(self, cores):
+        self.cores = cores
 
     def _handleClassSetUp(self, test, result):
         if not test.__class__.skipped_due_to_cpu_lack:
-            test.assign_cpus(self.cpus)
+            test.assign_cores(self.cores)
         super()._handleClassSetUp(test, result)
 
-    def get_assigned_cpus(self):
-        return self.cpus
+    def get_assigned_cores(self):
+        return self.cores
 
 
 class SplitToSuitesCallback:
@@ -699,12 +866,16 @@ class FilterByTestOption:
             func_name,
         ):
             if filter_file_name:
-                fn_match = fnmatch.fnmatch(file_name, filter_file_name)
+                fn_match = fnmatch.fnmatchcase(file_name, filter_file_name)
                 if not fn_match:
                     return False
-            if filter_class_name and class_name != filter_class_name:
+            if filter_class_name and not fnmatch.fnmatchcase(
+                class_name, filter_class_name
+            ):
                 return False
-            if filter_func_name and func_name != filter_func_name:
+            if filter_func_name and not fnmatch.fnmatchcase(
+                func_name, filter_func_name
+            ):
                 return False
             return True
 
@@ -745,6 +916,117 @@ class FilterByClassList:
         return ".".join([file_name, class_name]) in self.classes_with_filenames
 
 
+# Characters that turn a filter selector into an fnmatch glob.  A selector
+# without any of these matches a single literal name (exact); '*'/'' matches
+# everything at that level (all); anything else globs (wildcard).
+_GLOB_CHARS = set("*?[")
+
+
+def _selector_kind(raw):
+    """Classify one raw filter selector exactly as the matcher treats it."""
+    if raw in ("", "*"):
+        return "all"
+    if any(c in _GLOB_CHARS for c in raw):
+        return "wildcard"
+    return "exact"
+
+
+def _split_raw_selectors(sub_filter):
+    """Split one sub-filter into its raw file/class/function selectors.
+
+    Mirrors parse_test_filter()'s '.' split but keeps the user's text (no
+    'test_' prefixing) for display, padding omitted trailing selectors with ''.
+    """
+    parts = sub_filter.split(".")
+    parts += [""] * (3 - len(parts))
+    return parts[0], parts[1], parts[2]
+
+
+class _CollectAllCallback:
+    """discover_tests callback recording every (file, class, func) it sees."""
+
+    def __init__(self):
+        self.tests = []
+
+    def __call__(self, file_name, cls, method):
+        self.tests.append((file_name, cls.__name__, method))
+
+
+def list_filtered_tests(config):
+    """Explain what config.filter selects, without building or running anything.
+
+    Discovers the whole test universe (just imports the test modules), then
+    shows, per sub-filter, how each file/class/function selector matches (exact
+    / wildcard / all) and which concrete names it resolves to, followed by the
+    list of selected tests.  Because discovery sees the *generated* names of
+    parameterized tests (test_tcp -> test_tcp_0, class Foo -> Foo_0, ...), an
+    exact selector that silently matches nothing becomes obvious here instead of
+    after a full build+run.  Returns the number of matched tests.
+    """
+    filters = [parse_test_filter(f) for f in config.filter.split(",")]
+    skip_filters = [parse_test_filter(f) for f in config.skip_filter.split(",")]
+    skip_filters = [t for t in skip_filters if t != (None, None, None)]
+
+    universe = _CollectAllCallback()
+    for d in config.test_src_dir:
+        discover_tests(d, universe)
+    all_tests = universe.tests
+
+    combined = FilterByTestOption(filters, skip_filters)
+    matched = [t for t in all_tests if combined(*t)]
+
+    sub_filters = config.filter.split(",") if config.filter else [""]
+    print("\n=== TEST filter explanation ===")
+    print(
+        f"expression: {config.filter or '(empty — matches everything)'!r}  "
+        f"({len(sub_filters)} sub-filter(s); {len(all_tests)} tests discovered)\n"
+    )
+
+    for i, sub in enumerate(sub_filters, 1):
+        triple = parse_test_filter(sub)
+        one = FilterByTestOption([triple], skip_filters)
+        sub_matched = [t for t in all_tests if one(*t)]
+        raw = _split_raw_selectors(sub)
+        levels = (
+            ("file    ", raw[0], sorted({t[0] for t in sub_matched})),
+            ("class   ", raw[1], sorted({t[1] for t in sub_matched})),
+            ("function", raw[2], sorted({t[2] for t in sub_matched})),
+        )
+        print(f"sub-filter {i}: {sub!r}")
+        for label, sel, vals in levels:
+            shown = ", ".join(vals[:8]) + (" ..." if len(vals) > 8 else "")
+            print(
+                f"  {label} {sel or '(omitted)':<18} [{_selector_kind(sel):<8}] "
+                f"-> {len(vals):>3} matched: {shown}"
+            )
+        print()
+
+    print(f"total: {len(matched)} test(s) selected out of {len(all_tests)}")
+    if not matched:
+        print(
+            "\n*** 0 tests matched. If you targeted a parameterized test, its real\n"
+            "    name carries an index/param suffix (test_tcp -> test_tcp_0, class\n"
+            "    Foo -> Foo_0). Selectors are fnmatch globs, so an exact name like\n"
+            "    'test_tcp' won't match them — add a trailing '*': test_tcp* / Foo*."
+        )
+        return 0
+
+    tree = {}
+    for f, c, m in matched:
+        tree.setdefault(f, {}).setdefault(c, []).append(m)
+    expand = len(matched) <= 50
+    print("\nmatched tests:")
+    for f in sorted(tree):
+        print(f"  {f}")
+        for c in sorted(tree[f]):
+            funcs = sorted(tree[f][c])
+            if expand:
+                print(f"    {c}: {', '.join(funcs)}")
+            else:
+                print(f"    {c}: {len(funcs)} test(s)")
+    return len(matched)
+
+
 def suite_from_failed(suite, failed):
     failed = {x.rsplit(".", 1)[0] for x in failed}
     filter_cb = FilterByClassList(failed)
@@ -761,6 +1043,7 @@ class AllResults(dict):
             self[trc] = 0
         self.rerun = []
         self.testsuites_no_tests_run = []
+        self.testsuites_cut_short = []
 
     def add_results(self, result):
         self.results_per_suite.append(result)
@@ -781,12 +1064,21 @@ class AllResults(dict):
         elif not result.was_successful():
             retval = 1
 
+        # a suite that ran some - but not all - of its tests because FAILFAST
+        # asked it to wind down early
+        if (
+            result.cut_short
+            and len(result[TestResultCode.TEST_RUN])
+            < result.testcase_suite.countTestCases()
+        ):
+            self.testsuites_cut_short.append(result.testcase_suite)
+
         if retval != 0:
             self.rerun.append(result.testcase_suite)
 
         return retval
 
-    def print_results(self):
+    def print_results(self, write_failed_file=True):
         print("")
         print(double_line_delim)
         print("TEST RESULTS:")
@@ -843,6 +1135,7 @@ class AllResults(dict):
             ]
         )
 
+        print_test_ids = []
         if self.all_failed > 0:
             print("FAILURES AND ERRORS IN TESTS:")
             for result in self.results_per_suite:
@@ -867,6 +1160,20 @@ class AllResults(dict):
                         print(
                             f"    {headline}: {colorize(test_name, RED)} [{failed_test_id}]"
                         )
+                        print_test_ids.append(failed_test_id)
+
+        if print_test_ids and write_failed_file:
+            with open(os.path.join(config.failed_dir, "failed_tests.txt"), "w") as f:
+                print(",".join(print_test_ids), file=f)
+
+        if self.testsuites_cut_short:
+            print("TESTCASES CUT SHORT BY FAILFAST:")
+            tc_classes = set()
+            for testsuite in self.testsuites_cut_short:
+                for testcase in testsuite:
+                    tc_classes.add(get_testcase_doc_name(testcase))
+            for tc_class in sorted(tc_classes):
+                print("  {}".format(colorize(tc_class, YELLOW)))
 
         if self.testsuites_no_tests_run:
             print("TESTCASES WHERE NO TESTS WERE SUCCESSFULLY EXECUTED:")
@@ -902,7 +1209,7 @@ class AllResults(dict):
         )
 
 
-def parse_results(results):
+def parse_results(results, write_failed_file=True):
     """
     Prints the number of scheduled, executed, not executed, passed, failed,
     errored and skipped tests and details about failed and errored tests.
@@ -910,6 +1217,7 @@ def parse_results(results):
     Also returns all suites where any test failed.
 
     :param results:
+    :param write_failed_file: Whether to write the failed_tests file
     :return:
     """
 
@@ -923,7 +1231,7 @@ def parse_results(results):
         elif result_code == -1:
             crashed = True
 
-    results_per_suite.print_results()
+    results_per_suite.print_results(write_failed_file=write_failed_file)
 
     if crashed:
         return_code = -1
@@ -936,6 +1244,12 @@ def parse_results(results):
 
 if __name__ == "__main__":
     print(f"Config is: {config}")
+
+    if config.list:
+        # Dry-run: explain what --filter selects and exit, touching neither VPP
+        # nor the API (discovery only imports the test modules).
+        list_filtered_tests(config)
+        sys.exit(0)
 
     if config.api_preload:
         VPPApiJSONFiles.load_api(apidir=config.extern_apidir + [config.vpp_install_dir])
@@ -967,10 +1281,10 @@ if __name__ == "__main__":
             max_concurrent_tests = 1
             print("Interactive mode required, running tests consecutively.")
         else:
-            max_concurrent_tests = num_cpus
+            max_concurrent_tests = num_physical_cpus
             print(
                 f"Running at most {max_concurrent_tests} python test "
-                "processes concurrently."
+                "processes concurrently (one per physical core)."
             )
     else:
         max_concurrent_tests = test_jobs
@@ -979,7 +1293,7 @@ if __name__ == "__main__":
             "concurrently as set by 'TEST_JOBS'."
         )
 
-    print(f"Using at most {max_vpp_cpus} cpus for VPP threads.")
+    print(f"Using at most {max_vpp_cores} physical cores for VPP threads.")
 
     if run_interactive and max_concurrent_tests > 1:
         raise NotImplementedError(
@@ -989,6 +1303,7 @@ if __name__ == "__main__":
         )
 
     descriptions = True
+    test_timings = load_test_timings()
 
     print("Running tests using custom test runner.")
     filters = [(parse_test_filter(f)) for f in config.filter.split(",")]
@@ -1025,7 +1340,7 @@ if __name__ == "__main__":
     tests_amount = 0
     for testcase_suite in cb.suites.values():
         tests_amount += testcase_suite.countTestCases()
-        if testcase_suite.cpus_used > max_vpp_cpus:
+        if testcase_suite.cores_used > max_vpp_cores:
             # here we replace test functions with lambdas to just skip them
             # but we also replace setUp/tearDown functions to do nothing
             # so that the test can be "started" and "stopped", so that we can
@@ -1047,6 +1362,10 @@ if __name__ == "__main__":
         % (tests_amount, tests_amount + cb.filtered.countTestCases())
     )
 
+    if not suites:
+        print("No tests matched the specified filter, exiting with failure.")
+        sys.exit(1)
+
     if not config.extended:
         print("Not running extended tests (some tests will be skipped)")
 
@@ -1058,13 +1377,15 @@ if __name__ == "__main__":
         # don't fork if requiring interactive terminal
         print("Running tests in foreground in the current process")
         full_suite = unittest.TestSuite()
-        free_cpus = list(available_cpus)
+        free_cores = list(physical_cores)
         cpu_shortage = False
         for suite in suites:
-            if suite.cpus_used <= max_vpp_cpus:
-                suite.assign_cpus(free_cpus[: suite.cpus_used])
+            if suite.cores_used <= max_vpp_cores:
+                # foreground suites run consecutively, so they all reuse the
+                # same cores from the front of the pool.
+                suite.assign_cores(free_cores[: suite.cores_used])
             else:
-                suite.assign_cpus([])
+                suite.assign_cores([])
                 cpu_shortage = True
         full_suite.addTests(suites)
         result = VppTestRunner(
@@ -1113,10 +1434,15 @@ if __name__ == "__main__":
                 if os.path.islink(failed_link):
                     os.unlink(failed_link)
             results = run_forked(suites)
-            exit_code, suites = parse_results(results)
+            # Don't write failed_tests file if there are more attempts remaining
+            write_failed_file = attempts == 1
+            exit_code, suites = parse_results(
+                results, write_failed_file=write_failed_file
+            )
             attempts -= 1
             if exit_code == 0:
                 print("Test run was successful")
             else:
                 print("%s attempt(s) left." % attempts)
+        save_test_timings(test_timings)
         sys.exit(exit_code)

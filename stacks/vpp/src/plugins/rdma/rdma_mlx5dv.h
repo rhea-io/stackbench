@@ -1,18 +1,5 @@
-/*
- *------------------------------------------------------------------
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
  */
 
 #ifndef _RDMA_MLX5DV_H_
@@ -28,7 +15,13 @@
 #define CQE_FLAG_L3_OK			(1 << 9)
 #define CQE_FLAG_L2_OK			(1 << 8)
 #define CQE_FLAG_IP_FRAG		(1 << 7)
-#define CQE_FLAG_L4_HDR_TYPE(f)		(((f) >> 4) & 7)
+#define CQE_FLAG_L4_HDR_TYPE_SHIFT	   (4)
+#define CQE_FLAG_L4_HDR_TYPE_MASK	   (7 << CQE_FLAG_L4_HDR_TYPE_SHIFT)
+#define CQE_FLAG_L4_HDR_TYPE(f)		   (((f) >> CQE_FLAG_L4_HDR_TYPE_SHIFT) & 7)
+#define CQE_FLAG_L4_HDR_TYPE_TCP	   1
+#define CQE_FLAG_L4_HDR_TYPE_UDP	   2
+#define CQE_FLAG_L4_HDR_TYPE_TCP_EMPTY_ACK 3
+#define CQE_FLAG_L4_HDR_TYPE_TCP_WITH_ACL  4
 #define CQE_FLAG_L3_HDR_TYPE_SHIFT	(2)
 #define CQE_FLAG_L3_HDR_TYPE_MASK	(3 << CQE_FLAG_L3_HDR_TYPE_SHIFT)
 #define CQE_FLAG_L3_HDR_TYPE(f)		(((f) & CQE_FLAG_L3_HDR_TYPE_MASK)  >> CQE_FLAG_L3_HDR_TYPE_SHIFT)
@@ -160,13 +153,4 @@ mlx5_get_bits (void *start, int offset, int first, int last)
   return value;
 }
 
-
 #endif /* RDMA_MLX5DV_H */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

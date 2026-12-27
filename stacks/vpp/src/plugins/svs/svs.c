@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2018 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <plugins/svs/svs.h>
@@ -507,6 +497,7 @@ svs_route_cli (vlib_main_t * vm,
   fib_prefix_t pfx;
   int rv;
   u8 add;
+  u8 pfx_set = 0;
 
   src_table_id = table_id = ~0;
   add = 1;
@@ -525,11 +516,13 @@ svs_route_cli (vlib_main_t * vm,
 			 unformat_ip4_address, &pfx.fp_addr.ip4, &pfx.fp_len))
 	{
 	  pfx.fp_proto = FIB_PROTOCOL_IP4;
+	  pfx_set = 1;
 	}
       else if (unformat (input, "%U/%d",
 			 unformat_ip6_address, &pfx.fp_addr.ip6, &pfx.fp_len))
 	{
 	  pfx.fp_proto = FIB_PROTOCOL_IP6;
+	  pfx_set = 1;
 	}
       else
 	break;
@@ -539,6 +532,8 @@ svs_route_cli (vlib_main_t * vm,
     return clib_error_return (0, "table-id must be specified");
   if (~0 == src_table_id)
     return clib_error_return (0, "src-table-id must be specified");
+  if (!pfx_set)
+    return clib_error_return (0, "prefix must be specified");
 
   if (add)
     rv = svs_route_add (table_id, &pfx, src_table_id);
@@ -607,11 +602,3 @@ svs_init (vlib_main_t * vm)
 }
 
 VLIB_INIT_FUNCTION (svs_init);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

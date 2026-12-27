@@ -44,7 +44,7 @@ if(IPSECMB_INCLUDE_DIR AND IPSECMB_LIB)
 	endif()
 
 	target_compile_options(ipsecmb_crypto_engine PRIVATE "-march=silvermont" "-maes")
-	message(STATUS "Intel IPSecMB found: ${IPSECMB_INCLUDE_DIR}")
+	message(STATUS "Intel IPSecMB found: ${IPSECMB_INCLUDE_DIR} (version ${IPSECMB_VERSION})")
 else()
 	message(STATUS "Intel IPSecMB not found")
 endif()

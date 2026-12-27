@@ -1,39 +1,7 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Copyright (c) 2005 Eliot Dresselhaus
  */
-/*
-  Copyright (c) 2005 Eliot Dresselhaus
-
-  Permission is hereby granted, free of charge, to any person obtaining
-  a copy of this software and associated documentation files (the
-  "Software"), to deal in the Software without restriction, including
-  without limitation the rights to use, copy, modify, merge, publish,
-  distribute, sublicense, and/or sell copies of the Software, and to
-  permit persons to whom the Software is furnished to do so, subject to
-  the following conditions:
-
-  The above copyright notice and this permission notice shall be
-  included in all copies or substantial portions of the Software.
-
-  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-*/
 
 #include <vppinfra/os.h>
 #include <vppinfra/time.h>
@@ -249,7 +217,7 @@ __clib_export void
 clib_time_verify_frequency (clib_time_t * c)
 {
   f64 now_reference, delta_reference, delta_reference_max;
-  f64 delta_clock_in_seconds;
+  f64 delta_clock_in_seconds, elapsed, rate_correction;
   u64 now_clock, delta_clock;
   f64 new_clocks_per_second, delta;
 
@@ -257,25 +225,31 @@ clib_time_verify_frequency (clib_time_t * c)
   now_reference = unix_time_now ();
   now_clock = clib_cpu_time_now ();
 
+  /*
+   * Detect CPU time going backward (e.g., thread migrated to a CPU with
+   * lower TSC). In this case, skip frequency estimation and just resync
+   * timestamps to current values.
+   */
+  if (PREDICT_FALSE (now_clock < c->last_cpu_time))
+    {
+      c->last_cpu_time = now_clock;
+      c->last_verify_cpu_time = now_clock;
+      c->last_verify_reference_time = now_reference;
+      clib_warning ("CPU time went backward, resyncing timestamps");
+      return;
+    }
+
   /* Compute change in the reference clock */
   delta_reference = now_reference - c->last_verify_reference_time;
 
-  /* And change in the CPU clock */
-  delta_clock_in_seconds = (f64) (now_clock - c->last_verify_cpu_time) *
-    c->seconds_per_clock;
-
-  /*
-   * Recompute vpp start time reference, and total clocks
-   * using the current clock rate
-   */
-  c->init_reference_time += (delta_reference - delta_clock_in_seconds);
-  c->total_cpu_time = (now_reference - c->init_reference_time)
-    * c->clocks_per_second;
-
+  /* Advance elapsed time at the current rate before changing the rate. */
+  c->total_cpu_time += now_clock - c->last_cpu_time;
   c->last_cpu_time = now_clock;
+  elapsed = c->total_cpu_time * c->seconds_per_clock;
 
   /* Calculate a new clock rate sample */
   delta_clock = c->last_cpu_time - c->last_verify_cpu_time;
+  delta_clock_in_seconds = (f64) delta_clock * c->seconds_per_clock;
 
   c->last_verify_cpu_time = c->last_cpu_time;
   c->last_verify_reference_time = now_reference;
@@ -289,9 +263,12 @@ clib_time_verify_frequency (clib_time_t * c)
     (f64) (1ULL << c->log2_clocks_per_second);
   delta_reference_max = delta_reference_max > 8.0 ? delta_reference_max : 8.0;
 
-  /* Ignore this sample */
+  /* Reanchor wall time on a rejected sample without changing elapsed time. */
   if (delta_reference <= 0.0 || delta_reference > delta_reference_max)
-    return;
+    {
+      c->init_reference_time += delta_reference - delta_clock_in_seconds;
+      return;
+    }
 
   /*
    * Reject large frequency changes, another consequence of
@@ -309,20 +286,29 @@ clib_time_verify_frequency (clib_time_t * c)
     {
       clib_warning ("Rejecting large frequency change of %.2f%%",
 		    (delta / c->clocks_per_second) * 100.0);
+      c->init_reference_time += delta_reference - delta_clock_in_seconds;
       return;
     }
+
+  /* Correct phase by changing the future rate without stepping time.
+   * Frequency samples are compared with the slewed rate, so cap the slew
+   * at 0.8% to leave headroom below the 1% rejection threshold. */
+  rate_correction =
+    clib_clamp ((elapsed - (now_reference - c->init_reference_time)) / 60.0, -0.008, 0.008);
+  new_clocks_per_second /= 1.0 - rate_correction;
 
   /* Add sample to the exponentially-smoothed rate */
   c->clocks_per_second = c->clocks_per_second * c->damping_constant +
     (1.0 - c->damping_constant) * new_clocks_per_second;
   c->seconds_per_clock = 1.0 / c->clocks_per_second;
 
-  /*
-   * Recalculate total_cpu_time based on the kernel timebase, and
-   * the calculated clock rate
-   */
-  c->total_cpu_time =
-    (now_reference - c->init_reference_time) * c->clocks_per_second;
+  /* total_cpu_time is expressed in cycles at the applied frequency.
+   * Rebase it so a frequency change affects only future time. */
+  c->total_cpu_time = (u64) (elapsed * c->clocks_per_second);
+  /* Rounding the rebased count back to seconds may yield less than elapsed.
+   * At large counts, one tick may not change the f64 result. */
+  while (c->total_cpu_time * c->seconds_per_clock < elapsed)
+    c->total_cpu_time++;
 }
 
 
@@ -357,11 +343,3 @@ format_clib_time (u8 * s, va_list * args)
 	      error, c->clocks_per_second);
   return (s);
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,41 +1,9 @@
-/* Modified for StackBench; see upstream.json.
- * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * main.h: VLIB main data structure
- *
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
+ * Copyright (c) 2015-2026 Cisco and/or its affiliates.
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* main.h: VLIB main data structure */
 
 #ifndef included_vlib_main_h
 #define included_vlib_main_h
@@ -82,6 +50,7 @@ typedef struct
 } vlib_node_runtime_perf_callback_args_t;
 
 struct vlib_node_runtime_perf_callback_data_t;
+struct vlib_handoff_queue_main_t_;
 
 typedef void (*vlib_node_runtime_perf_callback_fp_t)
   (struct vlib_node_runtime_perf_callback_data_t * data,
@@ -189,6 +158,7 @@ typedef struct vlib_main_t
   int elog_trace_cli_commands;
   int elog_trace_graph_dispatch;
   int elog_trace_graph_circuit;
+  int elog_trace_tw_expiration;
   u32 elog_trace_graph_circuit_node_index;
 
   /* Node call and return event types. */
@@ -212,8 +182,13 @@ typedef struct vlib_main_t
   int wakeup_fd;
   int n_epoll_fds;
   u32 file_poll_skip_loops;
+  u32 file_poll_no_sleep_epolls;
   u64 epoll_files_ready;
   u64 epoll_waits;
+  u64 sleep_count;
+  u64 sleep_fd_event_count;
+  u64 wakeup_request_count;
+  u64 wakeup_count;
   u8 wakeup_pending;
   u8 thread_sleeps;
 
@@ -255,8 +230,11 @@ typedef struct vlib_main_t
   void (**volatile barrier_perf_callbacks_tmp)
     (struct vlib_main_t *, u64 t, int leave);
 
-  /* Need to check the frame queues */
-  volatile uword check_frame_queues;
+  /* Handoff queue indexes with pending data. */
+  u64 handoff_queue_pending_bmp;
+
+  /* Worker handoff queues. */
+  struct vlib_handoff_queue_main_t_ *handoff_queue_mains;
 
   /* RPC requests, main thread only */
   uword *pending_rpc_requests;
@@ -277,6 +255,15 @@ typedef struct vlib_main_t
 #endif
 } vlib_main_t;
 
+typedef void (vlib_worker_thread_one_time_release_fn_t) (vlib_main_t *vm, uword arg);
+
+typedef struct vlib_worker_thread_one_time_release_fn_elt_t
+{
+  struct vlib_worker_thread_one_time_release_fn_elt_t *next;
+  vlib_worker_thread_one_time_release_fn_t *fn;
+  uword arg;
+} vlib_worker_thread_one_time_release_fn_elt_t;
+
 typedef struct vlib_global_main_t
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
@@ -293,8 +280,14 @@ typedef struct vlib_global_main_t
   /* command line arguments */
   u8 **argv;
 
+  /* startup config */
+  u8 *startup_config;
+
   /* post-mortem callbacks */
   void (**post_mortem_callbacks) (void);
+
+  /* One-time callbacks invoked before releasing the worker barrier */
+  vlib_worker_thread_one_time_release_fn_elt_t *worker_thread_one_time_release_fns;
 
   /*
    * Need to call vlib_worker_thread_node_runtime_update before
@@ -309,7 +302,7 @@ typedef struct vlib_global_main_t
   vlib_node_registration_t *node_registrations;
 
   /* Event logger. */
-  elog_main_t elog_main;
+  elog_main_t *elog_main;
   u32 configured_elog_ring_size;
 
   /* Packet trace capture filter */
@@ -439,20 +432,6 @@ vlib_increment_main_loop_counter (vlib_main_t * vm)
     clib_longjmp (&vm->main_loop_exit, VLIB_MAIN_LOOP_EXIT_CLI);
 }
 
-#ifdef STACKBENCH_USEFUL_CPU
-/* The loop round handled n things that no node returns as vectors. A session's
- * old io events don't count: they are tried again each round, and what they
- * send is in the node's return value. Nothing else reads the counter. */
-#define vlib_useful_cpu_handled(vm, n)                                        \
-  ((vm)->main_loop_vectors_processed += (n))
-#else
-#define vlib_useful_cpu_handled(vm, n)                                        \
-  do                                                                          \
-    {                                                                         \
-    }                                                                         \
-  while (0)
-#endif
-
 always_inline u32
 vlib_last_vectors_per_main_loop (vlib_main_t * vm)
 {
@@ -512,12 +491,6 @@ void vlib_add_del_post_mortem_callback (void *cb, int is_add);
 vlib_main_t *vlib_get_main_not_inline (void);
 elog_main_t *vlib_get_elog_main_not_inline ();
 
-#endif /* included_vlib_main_h */
+void vlib_update_elog_main (elog_main_t *elog_main);
 
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */
+#endif /* included_vlib_main_h */

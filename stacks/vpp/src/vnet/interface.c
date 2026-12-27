@@ -1,41 +1,9 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * interface.c: VNET interfaces/sub-interfaces
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* interface.c: VNET interfaces/sub-interfaces */
 
 #include <vnet/vnet.h>
 #include <vnet/plugin/plugin.h>
@@ -863,7 +831,7 @@ vnet_register_interface (vnet_main_t * vnm,
   vlib_main_t *vm = vnm->vlib_main;
   vnet_feature_config_main_t *fcm;
   vnet_config_main_t *cm;
-  u32 hw_index, i;
+  u32 hw_index, i, recycle_index;
   vlib_node_t *if_out_node =
     vlib_get_node (vm, vnet_interface_output_node.index);
 
@@ -873,7 +841,7 @@ vnet_register_interface (vnet_main_t * vnm,
 
   hw_index = hw - im->hw_interfaces;
   hw->hw_if_index = hw_index;
-  hw->default_rx_mode = VNET_HW_IF_RX_MODE_POLLING;
+  hw->default_rx_mode = im->default_rx_mode;
 
   if (hw_class->tx_hash_fn_type == VNET_HASH_FN_TYPE_ETHERNET ||
       hw_class->tx_hash_fn_type == VNET_HASH_FN_TYPE_IP)
@@ -915,14 +883,23 @@ vnet_register_interface (vnet_main_t * vnm,
   if (dev_class->tx_function == 0 && dev_class->tx_fn_registrations == 0)
     goto no_output_nodes;	/* No output/tx nodes to create */
 
-  /* If we have previously deleted interface nodes, re-use them. */
-  if (vec_len (im->deleted_hw_interface_nodes) > 0)
+  /* Re-use deleted nodes only from the same device class: classes wire tx
+   * next-node slots differently and a reused node keeps its graph. */
+  recycle_index = ~0;
+  vec_foreach_index (i, im->deleted_hw_interface_nodes)
+    if (im->deleted_hw_interface_nodes[i].dev_class_index == dev_class_index)
+      {
+	recycle_index = i;
+	break;
+      }
+
+  if (recycle_index != ~0)
     {
       vnet_hw_interface_nodes_t *hn;
       vlib_node_t *node;
       vlib_node_runtime_t *nrt;
 
-      hn = vec_end (im->deleted_hw_interface_nodes) - 1;
+      hn = vec_elt_at_index (im->deleted_hw_interface_nodes, recycle_index);
 
       hw->tx_node_index = hn->tx_node_index;
       hw->output_node_index = hn->output_node_index;
@@ -982,7 +959,7 @@ vnet_register_interface (vnet_main_t * vnm,
 					  VLIB_NODE_RUNTIME_PERF_RESET);
 	}
 
-      vec_dec_len (im->deleted_hw_interface_nodes, 1);
+      vec_delete (im->deleted_hw_interface_nodes, 1, recycle_index);
     }
   else
     {
@@ -1144,6 +1121,7 @@ vnet_delete_hw_interface (vnet_main_t * vnm, u32 hw_if_index)
       vec_add2 (im->deleted_hw_interface_nodes, dn, 1);
       dn->tx_node_index = hw->tx_node_index;
       dn->output_node_index = hw->output_node_index;
+      dn->dev_class_index = hw->dev_class_index;
     }
   hash_unset_mem (im->hw_interface_by_name, hw->name);
   vec_free (hw->name);
@@ -1437,6 +1415,9 @@ vnet_interface_init (vlib_main_t * vm)
   clib_spinlock_init (&im->sw_if_counter_lock);
   clib_spinlock_lock (&im->sw_if_counter_lock);	/* should be no need */
 
+  /* default global rx-mode for newly created interfaces */
+  im->default_rx_mode = VNET_HW_IF_RX_MODE_POLLING;
+
   vec_validate (im->sw_if_counters, VNET_N_SIMPLE_INTERFACE_COUNTER - 1);
 #define _(E,n,p)							\
   im->sw_if_counters[VNET_INTERFACE_COUNTER_##E].name = #n;		\
@@ -1501,6 +1482,28 @@ vnet_interface_init (vlib_main_t * vm)
 }
 
 VLIB_INIT_FUNCTION (vnet_interface_init);
+
+static clib_error_t *
+vnet_interface_config (vlib_main_t *vm, unformat_input_t *input)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  vnet_interface_main_t *im = &vnm->interface_main;
+
+  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    {
+      if (unformat (input, "default-rx-mode polling"))
+	im->default_rx_mode = VNET_HW_IF_RX_MODE_POLLING;
+      else if (unformat (input, "default-rx-mode interrupt"))
+	im->default_rx_mode = VNET_HW_IF_RX_MODE_INTERRUPT;
+      else if (unformat (input, "default-rx-mode adaptive"))
+	im->default_rx_mode = VNET_HW_IF_RX_MODE_ADAPTIVE;
+      else
+	return clib_error_return (0, "unknown input '%U'", format_unformat_error, input);
+    }
+  return 0;
+}
+
+VLIB_CONFIG_FUNCTION (vnet_interface_config, "interface");
 
 /* Kludge to renumber interface names [only!] */
 int
@@ -1580,13 +1583,9 @@ vnet_hw_interface_add_del_mac_address (vnet_main_t * vnm,
     vnet_get_device_class (vnm, hi->dev_class_index);
 
   if (!hi->hw_address)
-    {
-      error =
-	clib_error_return
-	(0, "Secondary MAC Addresses not supported for interface index %u",
-	 hw_if_index);
-      goto done;
-    }
+    return clib_error_return_code (0, VNET_API_ERROR_NON_ETHERNET, 0,
+				   "Secondary MAC Addresses not supported for interface index %u",
+				   hw_if_index);
 
   if (dev_class->mac_addr_add_del_function)
     error = dev_class->mac_addr_add_del_function (hi, mac_address, is_add);
@@ -1606,7 +1605,6 @@ vnet_hw_interface_add_del_mac_address (vnet_main_t * vnm,
     ethernet_interface_add_del_address (&ethernet_main, hw_if_index,
 					mac_address, is_add);
 
-done:
   if (error)
     log_err ("hw_add_del_mac_address: %U", format_clib_error, error);
   return error;
@@ -1794,6 +1792,24 @@ default_build_rewrite (vnet_main_t * vnm,
   return (NULL);
 }
 
+u8 *
+format_vnet_interface_eeprom_type (u8 *s, va_list *args)
+{
+  u32 eeprom_type = va_arg (*args, u32);
+  char *t = 0;
+  switch (eeprom_type)
+    {
+#define _(n, v, str)                                                          \
+  case v:                                                                     \
+    t = str;                                                                  \
+    break;
+      foreach_vnet_interface_eeprom_type
+#undef _
+	default : return format (s, "unknown 0x%x", eeprom_type);
+    }
+  return format (s, "%s", t);
+}
+
 void
 default_update_adjacency (vnet_main_t * vnm, u32 sw_if_index, u32 ai)
 {
@@ -1932,11 +1948,3 @@ VLIB_CLI_COMMAND (collect_detailed_interface_stats_command, static) = {
   .short_help = "interface collect detailed-stats <enable|disable>",
   .function = collect_detailed_interface_stats_cli,
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

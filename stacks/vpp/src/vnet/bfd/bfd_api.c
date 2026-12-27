@@ -1,21 +1,11 @@
-/*
- *------------------------------------------------------------------
- * bfd_api.c - bfd api
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
  */
+
+/*
+ * bfd_api.c - bfd api
+ */
+
 /**
  * @file
  * @brief BFD binary API implementation
@@ -464,6 +454,26 @@ vl_api_bfd_udp_enable_multihop_t_handler (vl_api_bfd_udp_enable_multihop_t *mp)
   REPLY_MACRO (VL_API_BFD_UDP_ENABLE_MULTIHOP_REPLY);
 }
 
+static void
+vl_api_bfd_udp_set_tos_t_handler (vl_api_bfd_udp_set_tos_t *mp)
+{
+  vl_api_bfd_udp_set_tos_reply_t *rmp;
+  int rv = 0;
+
+  bfd_main.tos = mp->tos;
+
+  REPLY_MACRO (VL_API_BFD_UDP_SET_TOS_REPLY);
+}
+
+static void
+vl_api_bfd_udp_get_tos_t_handler (vl_api_bfd_udp_get_tos_t *mp)
+{
+  vl_api_bfd_udp_get_tos_reply_t *rmp;
+  int rv = 0;
+
+  REPLY_MACRO2 (VL_API_BFD_UDP_GET_TOS_REPLY, ({ rmp->tos = bfd_main.tos; }));
+}
+
 #include <vnet/bfd/bfd.api.c>
 static clib_error_t *
 bfd_api_hookup (vlib_main_t * vm)
@@ -477,11 +487,3 @@ bfd_api_hookup (vlib_main_t * vm)
 }
 
 VLIB_API_INIT_FUNCTION (bfd_api_hookup);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

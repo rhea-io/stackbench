@@ -1,17 +1,8 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #include <vnet/vnet.h>
 #include <vppinfra/vec.h>
 #include <vppinfra/format.h>
@@ -58,7 +49,7 @@ dpdk_add_del_mac_address (vnet_hw_interface_t * hi,
 
   if (error)
     {
-      return clib_error_return (0, "mac address add/del failed: %d", error);
+      return clib_error_return (0, "mac address add/del failed: %U", format_dpdk_rte_err, error);
     }
 
   return NULL;
@@ -76,7 +67,7 @@ dpdk_set_mac_address (vnet_hw_interface_t * hi,
 
   if (error)
     {
-      return clib_error_return (0, "mac address set failed: %d", error);
+      return clib_error_return (0, "mac address set failed: %U", format_dpdk_rte_err, error);
     }
   else
     {
@@ -199,7 +190,7 @@ dpdk_buffer_tx_offload (dpdk_device_t * xd, vlib_buffer_t * b,
   int is_ip4 = b->flags & VNET_BUFFER_F_IS_IP4;
   u32 tso = b->flags & VNET_BUFFER_F_GSO, max_pkt_len;
   u32 ip_cksum, tcp_cksum, udp_cksum, outer_hdr_len = 0;
-  u32 outer_ip_cksum, vxlan_tunnel;
+  u32 outer_ip_cksum, vxlan_tunnel, ipip_tunnel;
   u64 ol_flags;
   vnet_buffer_oflags_t oflags = 0;
 
@@ -213,6 +204,7 @@ dpdk_buffer_tx_offload (dpdk_device_t * xd, vlib_buffer_t * b,
   udp_cksum = oflags & VNET_BUFFER_OFFLOAD_F_UDP_CKSUM;
   outer_ip_cksum = oflags & VNET_BUFFER_OFFLOAD_F_OUTER_IP_CKSUM;
   vxlan_tunnel = oflags & VNET_BUFFER_OFFLOAD_F_TNL_VXLAN;
+  ipip_tunnel = oflags & VNET_BUFFER_OFFLOAD_F_TNL_IPIP;
 
   ol_flags = is_ip4 ? RTE_MBUF_F_TX_IPV4 : RTE_MBUF_F_TX_IPV6;
   ol_flags |= ip_cksum ? RTE_MBUF_F_TX_IP_CKSUM : 0;
@@ -233,6 +225,21 @@ dpdk_buffer_tx_offload (dpdk_device_t * xd, vlib_buffer_t * b,
 	vnet_buffer2 (b)->outer_l3_hdr_offset - b->current_data;
       mb->outer_l3_len = vnet_buffer2 (b)->outer_l4_hdr_offset -
 			 vnet_buffer2 (b)->outer_l3_hdr_offset;
+      outer_hdr_len = mb->outer_l2_len + mb->outer_l3_len;
+    }
+  else if (ipip_tunnel)
+    {
+      ol_flags |= outer_ip_cksum ?
+		    RTE_MBUF_F_TX_OUTER_IPV4 | RTE_MBUF_F_TX_OUTER_IP_CKSUM :
+		    RTE_MBUF_F_TX_OUTER_IPV6;
+      ol_flags |= RTE_MBUF_F_TX_TUNNEL_IPIP;
+      mb->l2_len = 0;
+      mb->l3_len =
+	vnet_buffer (b)->l4_hdr_offset - vnet_buffer (b)->l3_hdr_offset;
+      mb->outer_l2_len =
+	vnet_buffer2 (b)->outer_l3_hdr_offset - b->current_data;
+      mb->outer_l3_len =
+	vnet_buffer (b)->l3_hdr_offset - vnet_buffer2 (b)->outer_l3_hdr_offset;
       outer_hdr_len = mb->outer_l2_len + mb->outer_l3_len;
     }
   else
@@ -577,8 +584,8 @@ dpdk_subif_add_del_function (vnet_main_t * vnm,
   if ((r = rte_eth_dev_set_vlan_offload (xd->port_id, vlan_offload)))
     {
       xd->num_subifs = prev_subifs;
-      err = clib_error_return (0, "rte_eth_dev_set_vlan_offload[%d]: err %d",
-			       xd->port_id, r);
+      err = clib_error_return (0, "rte_eth_dev_set_vlan_offload[%d]: %U", xd->port_id,
+			       format_dpdk_rte_err, r);
       goto done;
     }
 
@@ -588,8 +595,8 @@ dpdk_subif_add_del_function (vnet_main_t * vnm,
 				t->sub.eth.outer_vlan_id, is_add)))
     {
       xd->num_subifs = prev_subifs;
-      err = clib_error_return (0, "rte_eth_dev_vlan_filter[%d]: err %d",
-			       xd->port_id, r);
+      err = clib_error_return (0, "rte_eth_dev_vlan_filter[%d]: %U", xd->port_id,
+			       format_dpdk_rte_err, r);
       goto done;
     }
 
@@ -697,7 +704,7 @@ dpdk_interface_set_rss_queues (struct vnet_main_t *vnm,
     rte_eth_dev_rss_reta_update (xd->port_id, reta_conf, dev_info.reta_size);
   if (ret)
     {
-      err = clib_error_return (0, "rte_eth_dev_rss_reta_update err %d", ret);
+      err = clib_error_return (0, "rte_eth_dev_rss_reta_update: %U", format_dpdk_rte_err, ret);
       goto done;
     }
 
@@ -741,7 +748,7 @@ dpdk_interface_rx_mode_change (vnet_main_t *vnm, u32 hw_if_index, u32 qid,
       fm->file_update (f, UNIX_FILE_UPDATE_ADD);
     }
   if (rv)
-    return clib_error_return (0, "dpdk_interface_rx_mode_change err %d", rv);
+    return clib_error_return (0, "dpdk_interface_rx_mode_change: %U", format_dpdk_rte_err, rv);
   return 0;
 }
 
@@ -762,6 +769,7 @@ VNET_DEVICE_CLASS (dpdk_device_class) = {
   .flow_ops_function = dpdk_flow_ops_fn,
   .set_rss_queues_function = dpdk_interface_set_rss_queues,
   .rx_mode_change_function = dpdk_interface_rx_mode_change,
+  .eeprom_read_function = dpdk_read_eeprom,
 };
 
 #define UP_DOWN_FLAG_EVENT 1
@@ -810,16 +818,8 @@ admin_up_down_process (vlib_main_t * vm,
 }
 
 VLIB_REGISTER_NODE (admin_up_down_process_node) = {
-    .function = admin_up_down_process,
-    .type = VLIB_NODE_TYPE_PROCESS,
-    .name = "admin-up-down-process",
-    .process_log2_n_stack_bytes = 17,  // 256KB
+  .function = admin_up_down_process,
+  .type = VLIB_NODE_TYPE_PROCESS,
+  .name = "admin-up-down-process",
+  .process_log2_n_stack_bytes = 17, // 256KB
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

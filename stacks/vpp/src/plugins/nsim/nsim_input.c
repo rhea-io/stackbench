@@ -1,19 +1,8 @@
-/*
- * nsim.c - skeleton vpp engine plug-in
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) <current-year> <your-organization>
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
+/* nsim.c - skeleton vpp engine plug-in */
 
 #include <vlib/vlib.h>
 #include <vnet/vnet.h>
@@ -66,21 +55,14 @@ typedef enum
 } nsim_next_t;
 
 always_inline uword
-nsim_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
-		   vlib_frame_t * f, int is_trace)
+nsim_drain_wheel (vlib_main_t *vm, vlib_node_runtime_t *node, nsim_wheel_t *wp, f64 now)
 {
-  nsim_main_t *nsm = &nsim_main;
-  nsim_wheel_t *wp = nsm->wheel_by_thread[vm->thread_index];
   nsim_wheel_entry_t *ep;
-  f64 now;
 
-  /* Nothing on the scheduler wheel? */
   if (wp->cursize == 0)
     return 0;
 
-  /* First entry on the wheel isn't expired? */
   ep = wp->entries + wp->head;
-  now = vlib_time_now (vm);
   if (ep->tx_time > now)
     return 0;
 
@@ -90,13 +72,16 @@ nsim_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
 
   from = froms;
   next = nexts;
-  while (n_tx_packets < n_burst && ep->tx_time <= now)
+  while (n_tx_packets < n_burst)
     {
+      ep = wp->entries + wp->head;
+      if (ep->tx_time > now)
+	break;
+
       /* prefetch one line / 2 entries ahead */
       if ((((uword) ep) & (CLIB_CACHE_LINE_BYTES - 1)) == 0)
 	clib_prefetch_load ((ep + 2));
 
-      ep = wp->entries + wp->head;
       from[0] = ep->buffer_index;
       next[0] = ep->output_next_index;
 
@@ -114,6 +99,27 @@ nsim_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
   vlib_node_increment_counter (vm, node->node_index,
 			       NSIM_TX_ERROR_TRANSMITTED, n_tx_packets);
   return n_tx_packets;
+}
+
+always_inline uword
+nsim_input_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *f, int is_trace)
+{
+  nsim_main_t *nsm = &nsim_main;
+  nsim_wheel_t *wp = nsm->wheel_by_thread[vm->thread_index];
+  f64 now = vlib_time_now (vm);
+  uword n_tx;
+
+  n_tx = nsim_drain_wheel (vm, node, wp, now);
+
+  /* Also drain the side wheel of late-reordered packets, if present. */
+  if (PREDICT_FALSE (nsm->reorder_wheel_by_thread != 0))
+    {
+      nsim_wheel_t *rwp = nsm->reorder_wheel_by_thread[vm->thread_index];
+      if (rwp)
+	n_tx += nsim_drain_wheel (vm, node, rwp, now);
+    }
+
+  return n_tx;
 }
 
 VLIB_NODE_FN (nsim_input_node) (vlib_main_t * vm, vlib_node_runtime_t * node,
@@ -141,11 +147,3 @@ VLIB_REGISTER_NODE (nsim_input_node) =
   .error_strings = nsim_tx_error_strings,
 };
 #endif /* CLIB_MARCH_VARIANT */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

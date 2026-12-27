@@ -1,41 +1,10 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * cli.c: Unix stdin/socket CLI.
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* cli.c: Unix stdin/socket CLI. */
+
 /**
  * @file
  * @brief Unix stdin/socket command line interface.
@@ -281,6 +250,7 @@ unix_cli_file_free (unix_cli_file_t * f)
   vec_free (f->output_vector);
   vec_free (f->input_vector);
   vec_free (f->name);
+  vec_free (f->current_command);
   unix_cli_pager_reset (f);
 }
 
@@ -2568,6 +2538,7 @@ more:
   if (cf->line_mode)
     {
       /* just treat whatever we got as a complete line of input */
+      vec_free (cf->current_command);
       cf->current_command = cf->input_vector;
     }
   else
@@ -3287,6 +3258,21 @@ unix_cli_file_if_interactive (unix_cli_main_t * cm)
   return cf;
 }
 
+u8
+vlib_unix_cli_enable_disable_pager (u8 enable)
+{
+  unix_cli_main_t *cm = &unix_cli_main;
+  unix_cli_file_t *cf = unix_cli_file_if_interactive (cm);
+  u8 old;
+
+  if (!cf)
+    return ~0;
+
+  old = !cf->no_pager;
+  cf->no_pager = !enable;
+  return old;
+}
+
 /** CLI command to quit the terminal session.
  * @note If this is a stdin session then this will
  *       shutdown VPP also.
@@ -3667,7 +3653,7 @@ unix_cli_show_cli_sessions (vlib_main_t * vm,
   unix_cli_file_t *cf;
   clib_file_t *uf;
 
-  table_add_header_col (t, 4, "PNI  ", "FD   ", "Name", "Flags");
+  table_add_hdr_row (t, 4, "PNI  ", "FD   ", "Name", "Flags");
 
 #define fl(x, y) ( (x) ? toupper((y)) : tolower((y)) )
   int i = 0;
@@ -4056,11 +4042,3 @@ unix_cli_init (vlib_main_t * vm)
 }
 
 VLIB_INIT_FUNCTION (unix_cli_init);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

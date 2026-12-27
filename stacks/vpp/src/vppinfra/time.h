@@ -1,39 +1,7 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Copyright (c) 2001, 2002, 2003 Eliot Dresselhaus
  */
-/*
-  Copyright (c) 2001, 2002, 2003 Eliot Dresselhaus
-
-  Permission is hereby granted, free of charge, to any person obtaining
-  a copy of this software and associated documentation files (the
-  "Software"), to deal in the Software without restriction, including
-  without limitation the rights to use, copy, modify, merge, publish,
-  distribute, sublicense, and/or sell copies of the Software, and to
-  permit persons to whom the Software is furnished to do so, subject to
-  the following conditions:
-
-  The above copyright notice and this permission notice shall be
-  included in all copies or substantial portions of the Software.
-
-  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-*/
 
 #ifndef included_time_h
 #define included_time_h
@@ -50,7 +18,7 @@ typedef struct
   /* Last recorded time stamp. */
   u64 last_cpu_time;
 
-  /* CPU clock frequency. */
+  /* CPU clock frequency adjusted to slew time. */
   f64 clocks_per_second;
 
   /* 1 / cpu clock frequency: conversion factor
@@ -192,13 +160,13 @@ clib_cpu_time_now (void)
   return result;
 }
 
-#elif defined(__riscv)
+#elif defined(__riscv) && defined(__riscv_xlen) && (__riscv_xlen == 64)
 
 always_inline u64
 clib_cpu_time_now (void)
 {
   u64 result;
-  asm volatile("rdcycle %0\n" : "=r"(result));
+  asm volatile ("rdtime %0\n" : "=r"(result));
   return result;
 }
 #else
@@ -218,18 +186,25 @@ typedef u64 clib_us_time_t;
 always_inline f64
 clib_time_now_internal (clib_time_t * c, u64 n)
 {
-  u64 l = c->last_cpu_time;
-  u64 t = c->total_cpu_time;
-  f64 rv;
-  t += n - l;
-  c->total_cpu_time = t;
-  c->last_cpu_time = n;
-  rv = t * c->seconds_per_clock;
-  if (PREDICT_FALSE
-      ((c->last_cpu_time -
-	c->last_verify_cpu_time) >> c->log2_clocks_per_frequency_verify))
-    clib_time_verify_frequency (c);
-  return rv;
+  u64 t;
+  if (PREDICT_FALSE (n < c->last_cpu_time ||
+		     (n - c->last_verify_cpu_time) >> c->log2_clocks_per_frequency_verify))
+    {
+      /* if the cpu time difference is too large, resynchronize system time
+       * and cpu time
+       * in normal operations, this should happen every ~16s
+       * this can also happens if the thread changed cpu, in which case the
+       * cpu time might be different on the new cpu */
+      clib_time_verify_frequency (c);
+      t = c->total_cpu_time;
+    }
+  else
+    {
+      t = c->total_cpu_time + n - c->last_cpu_time;
+      c->total_cpu_time = t;
+      c->last_cpu_time = n;
+    }
+  return t * c->seconds_per_clock;
 }
 
 /* Maximum f64 value as max clib_time */
@@ -353,11 +328,3 @@ unix_sleep (f64 dt)
 #endif
 
 #endif /* included_time_h */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

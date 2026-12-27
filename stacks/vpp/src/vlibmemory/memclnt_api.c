@@ -1,20 +1,9 @@
-/*
- *------------------------------------------------------------------
- * memclnt_api.c VLIB API implementation
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2009 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
+ */
+
+/*
+ * memclnt_api.c VLIB API implementation
  */
 
 #include <fcntl.h>
@@ -141,8 +130,10 @@ vl_api_control_ping_t_handler (vl_api_control_ping_t *mp)
   vl_api_control_ping_reply_t *rmp;
   int rv = 0;
 
-  REPLY_MACRO2 (VL_API_CONTROL_PING_REPLY,
-		({ rmp->vpe_pid = ntohl (getpid ()); }));
+  REPLY_MACRO2 (VL_API_CONTROL_PING_REPLY, ({
+		  rmp->vpe_pid = ntohl (getpid ());
+		  rmp->client_index = mp->client_index;
+		}));
 }
 
 static void
@@ -653,18 +644,6 @@ vl_api_rpc_call_main_thread_inline (void *fp, u8 *data, u32 data_length,
 }
 
 /*
- * Check if called from worker threads.
- * If so, make rpc call of fp through shmem.
- * Otherwise, call fp directly
- */
-void
-vl_api_rpc_call_main_thread (void *fp, u8 *data, u32 data_length)
-{
-  vl_api_rpc_call_main_thread_inline (fp, data, data_length, /*force_rpc */
-				      0);
-}
-
-/*
  * Always make rpc call of fp through shmem, useful for calling from threads
  * not setup as worker threads, such as DPDK callback thread
  */
@@ -716,17 +695,6 @@ vl_api_trace_plugin_msg_ids_t_handler (vl_api_trace_plugin_msg_ids_t *mp)
 
 #define foreach_plugin_trace_msg _ (TRACE_PLUGIN_MSG_IDS, trace_plugin_msg_ids)
 
-/*
- * Set the rpc callback at our earliest possible convenience.
- * This avoids ordering issues between thread_init() -> start_workers and
- * an init function which we could define here. If we ever intend to use
- * vlib all by itself, we can't create a link-time dependency on
- * an init function here and a typical "call foo_init first"
- * guitar lick.
- */
-
-extern void *rpc_call_main_thread_cb_fn;
-
 static clib_error_t *
 rpc_api_hookup (vlib_main_t *vm)
 {
@@ -766,16 +734,7 @@ rpc_api_hookup (vlib_main_t *vm)
 
   /* No reason to halt the parade to create a trace record... */
   vl_api_set_msg_thread_safe (am, VL_API_TRACE_PLUGIN_MSG_IDS, 1);
-  rpc_call_main_thread_cb_fn = vl_api_rpc_call_main_thread;
   return 0;
 }
 
 VLIB_API_INIT_FUNCTION (rpc_api_hookup);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

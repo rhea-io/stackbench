@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2021 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <srtp/srtp.h>
@@ -109,26 +99,19 @@ srtp_ctx_detach (srtp_tc_t *ctx)
 u32
 srtp_listener_ctx_alloc (void)
 {
-  srtp_main_t *sm = &srtp_main;
-  srtp_tc_t *ctx;
-
-  pool_get_zero (sm->listener_ctx_pool, ctx);
-  return ctx - sm->listener_ctx_pool;
+  return srtp_ctx_alloc_w_thread (0);
 }
 
 void
 srtp_listener_ctx_free (srtp_tc_t *ctx)
 {
-  srtp_ctx_free_policy (ctx);
-  if (CLIB_DEBUG)
-    clib_memset (ctx, 0xfb, sizeof (*ctx));
-  pool_put (srtp_main.listener_ctx_pool, ctx);
+  srtp_ctx_free (ctx);
 }
 
 srtp_tc_t *
 srtp_listener_ctx_get (u32 ctx_index)
 {
-  return pool_elt_at_index (srtp_main.listener_ctx_pool, ctx_index);
+  return srtp_ctx_get_w_thread (ctx_index, 0);
 }
 
 u32
@@ -141,8 +124,6 @@ static int
 srtp_ctx_init_client (srtp_tc_t *ctx)
 {
   session_t *app_session;
-  app_worker_t *app_wrk;
-  session_error_t err;
 
   if (srtp_create (&ctx->srtp_ctx, &ctx->srtp_policy[0]) != srtp_err_status_ok)
     {
@@ -150,38 +131,11 @@ srtp_ctx_init_client (srtp_tc_t *ctx)
       return -1;
     }
 
-  app_wrk = app_worker_get (ctx->parent_app_wrk_index);
+  /* session_open_cl() already allocated and initialized the app session */
   app_session = session_get (ctx->c_s_index, ctx->c_thread_index);
-  app_session->app_wrk_index = ctx->parent_app_wrk_index;
   app_session->connection_index = ctx->srtp_ctx_handle;
-  app_session->opaque = ctx->parent_app_api_context;
-  app_session->session_type =
-    session_type_from_proto_and_ip (TRANSPORT_PROTO_SRTP, ctx->udp_is_ip4);
-
-  if ((err = app_worker_init_connected (app_wrk, app_session)))
-    goto failed;
-
-  app_session->session_state = SESSION_STATE_READY;
-  if (app_worker_connect_notify (app_wrk, app_session, SESSION_E_NONE,
-				 ctx->parent_app_api_context))
-    {
-      SRTP_DBG (0, "failed to notify app");
-      app_session->session_state = SESSION_STATE_CONNECTING;
-      srtp_disconnect (ctx->srtp_ctx_handle, vlib_get_thread_index ());
-      return -1;
-    }
-
   ctx->app_session_handle = session_handle (app_session);
-
   return 0;
-
-failed:
-  /* Free app session pre-allocated when transport was established */
-  session_free (session_get (ctx->c_s_index, ctx->c_thread_index));
-  ctx->no_app_session = 1;
-  srtp_disconnect (ctx->srtp_ctx_handle, vlib_get_thread_index ());
-  return app_worker_connect_notify (app_wrk, 0, err,
-				    ctx->parent_app_api_context);
 }
 
 static int
@@ -360,6 +314,7 @@ srtp_ctx_read (srtp_tc_t *ctx, session_t *us)
 
       hdr.data_length = len;
       hdr.data_offset = 0;
+      hdr.gso_size = 0;
 
       svm_fifo_seg_t segs[2] = { { (u8 *) &hdr, sizeof (hdr) }, { buf, len } };
 
@@ -404,25 +359,13 @@ static int
 srtp_session_connected_callback (u32 srtp_app_index, u32 ctx_handle,
 				 session_t *us, session_error_t err)
 {
-  session_t *app_session;
-  session_type_t st;
   srtp_tc_t *ctx;
 
-  ctx = srtp_ctx_get_w_thread (ctx_handle, 1 /* udp allocs on thread 1 */);
+  ctx = srtp_ctx_get_w_thread (ctx_handle, transport_cl_thread ());
 
   ctx->srtp_session_handle = session_handle (us);
   ctx->c_flags |= TRANSPORT_CONNECTION_F_NO_LOOKUP;
   us->opaque = ctx_handle;
-
-  /* Preallocate app session. Avoids allocating a session on srtp_session rx
-   * and potentially invalidating the session pool */
-  app_session = session_alloc (ctx->c_thread_index);
-  app_session->session_state = SESSION_STATE_CREATED;
-  ctx->c_s_index = app_session->session_index;
-
-  st = session_type_from_proto_and_ip (TRANSPORT_PROTO_SRTP, ctx->udp_is_ip4);
-  app_session->session_type = st;
-  app_session->connection_index = ctx->srtp_ctx_handle;
 
   return srtp_ctx_init_client (ctx);
 }
@@ -435,10 +378,10 @@ srtp_session_accept_callback (session_t *us)
   u32 ctx_handle;
 
   srtp_listener = listen_session_get_from_handle (us->listener_handle);
-  lctx = srtp_listener_ctx_get (srtp_listener->opaque);
 
   ctx_handle = srtp_ctx_alloc_w_thread (us->thread_index);
   ctx = srtp_ctx_get_w_thread (ctx_handle, us->thread_index);
+  lctx = srtp_listener_ctx_get (srtp_listener->opaque);
   clib_memcpy_fast (ctx, lctx, sizeof (*lctx));
   ctx->c_thread_index = vlib_get_thread_index ();
   ctx->srtp_ctx_handle = ctx_handle;
@@ -519,7 +462,8 @@ srtp_migrate_ctx_reply (void *arg)
 static void
 srtp_migrate_ctx (void *arg)
 {
-  u32 ctx_handle, thread_index, old_thread_index, old_ctx_index;
+  u32 ctx_handle, old_ctx_index;
+  clib_thread_index_t old_thread_index, thread_index;
   srtp_tc_t *ctx = (srtp_tc_t *) arg;
   session_t *us, *new_app_session;
   void *rargs;
@@ -536,18 +480,16 @@ srtp_migrate_ctx (void *arg)
 
   us = session_get_from_handle (ctx->srtp_session_handle);
   us->opaque = ctx_handle;
-  us->flags &= ~SESSION_F_IS_MIGRATING;
-  if (svm_fifo_max_dequeue (us->tx_fifo))
-    session_program_tx_io_evt (us->handle, SESSION_IO_EVT_TX);
 
   /* Migrate app session as well */
-  session_dgram_connect_notify (&ctx->connection, old_thread_index,
-				&new_app_session);
+  session_dgram_connect_notify (&ctx->connection, ctx->app_session_handle, &new_app_session);
+  ctx->app_session_handle = session_handle (new_app_session);
+  us = session_get_from_handle (ctx->srtp_session_handle);
+  session_migrate_accept (us);
 
   /* Call back original thread and ask for cleanup */
   rargs = uword_to_pointer ((uword) old_ctx_index, void *);
-  session_send_rpc_evt_to_thread (old_thread_index, srtp_migrate_ctx_reply,
-				  rargs);
+  session_send_rpc_evt_to_thread (old_thread_index, srtp_migrate_ctx_reply, rargs);
 }
 
 static void
@@ -635,6 +577,7 @@ int
 srtp_connect (transport_endpoint_cfg_t *tep)
 {
   vnet_connect_args_t _cargs = { {}, }, *cargs = &_cargs;
+  u32 thread_index = transport_cl_thread ();
   session_endpoint_cfg_t *sep;
   srtp_main_t *sm = &srtp_main;
   app_worker_t *app_wrk;
@@ -652,13 +595,14 @@ srtp_connect (transport_endpoint_cfg_t *tep)
   app_wrk = app_worker_get (sep->app_wrk_index);
   app = application_get (app_wrk->app_index);
 
-  ctx_index = srtp_ctx_alloc_w_thread (1 /* because of udp */);
-  ctx = srtp_ctx_get_w_thread (ctx_index, 1);
+  ctx_index = srtp_ctx_alloc_w_thread (thread_index);
+  ctx = srtp_ctx_get_w_thread (ctx_index, thread_index);
   ctx->parent_app_wrk_index = sep->app_wrk_index;
   ctx->parent_app_api_context = sep->opaque;
   ctx->udp_is_ip4 = sep->is_ip4;
   ctx->srtp_ctx_handle = ctx_index;
   ctx->c_flags |= TRANSPORT_CONNECTION_F_NO_LOOKUP;
+  ctx->c_proto = TRANSPORT_PROTO_SRTP;
 
   srtp_init_policy (ctx, (transport_endpt_cfg_srtp_t *) ext_cfg->data);
 
@@ -672,7 +616,7 @@ srtp_connect (transport_endpoint_cfg_t *tep)
     return rv;
 
   SRTP_DBG (1, "New connect request %u", ctx_index);
-  return 0;
+  return ctx_index;
 }
 
 static void
@@ -809,6 +753,14 @@ srtp_connection_get (u32 ctx_index, clib_thread_index_t thread_index)
 }
 
 transport_connection_t *
+srtp_ho_connection_get (u32 ctx_index)
+{
+  srtp_tc_t *ctx;
+  ctx = srtp_ctx_get_w_thread (ctx_index, transport_cl_thread ());
+  return &ctx->connection;
+}
+
+transport_connection_t *
 srtp_listener_get (u32 listener_index)
 {
   srtp_tc_t *ctx;
@@ -896,21 +848,36 @@ format_srtp_connection (u8 *s, va_list *args)
 {
   u32 ctx_index = va_arg (*args, u32);
   clib_thread_index_t thread_index = va_arg (*args, u32);
-  u32 verbose = va_arg (*args, u32);
+  transport_fmt_req_t fmt = { .as_u32 = va_arg (*args, u32) };
   srtp_tc_t *ctx;
 
   ctx = srtp_ctx_get_w_thread (ctx_index, thread_index);
   if (!ctx)
     return s;
 
-  s = format (s, "%-" SESSION_CLI_ID_LEN "U", format_srtp_ctx, ctx);
-  if (verbose)
+  if (!transport_fmt_req_is_explicit (fmt))
     {
-      s =
-	format (s, "%-" SESSION_CLI_STATE_LEN "U", format_srtp_ctx_state, ctx);
-      if (verbose > 1)
-	s = format (s, "\n");
+      s = format (s, "%-" SESSION_CLI_ID_LEN "U", format_srtp_ctx, ctx);
+      if (fmt.level)
+	{
+	  s = format (s, "%-" SESSION_CLI_STATE_LEN "U", format_srtp_ctx_state, ctx);
+	  if (fmt.level > 1)
+	    s = format (s, "\n");
+	}
+      return s;
     }
+
+  if (fmt.conn_id)
+    s = format (s, "%U", format_srtp_ctx, ctx);
+  if (fmt.transport_state)
+    {
+      if (fmt.conn_id)
+	s = format (s, "\t");
+      s = format (s, "%U", format_srtp_ctx_state, ctx);
+    }
+  if (fmt.transport_detail)
+    s = format (s, "\n");
+
   return s;
 }
 
@@ -919,35 +886,55 @@ format_srtp_listener (u8 *s, va_list *args)
 {
   u32 tc_index = va_arg (*args, u32);
   u32 __clib_unused thread_index = va_arg (*args, u32);
-  u32 verbose = va_arg (*args, u32);
+  transport_fmt_req_t fmt = { .as_u32 = va_arg (*args, u32) };
   srtp_tc_t *ctx = srtp_listener_ctx_get (tc_index);
 
-  s = format (s, "%-" SESSION_CLI_ID_LEN "U", format_srtp_listener_ctx, ctx);
-  if (verbose)
-    s = format (s, "%-" SESSION_CLI_STATE_LEN "U", format_srtp_ctx_state, ctx);
+  if (!transport_fmt_req_is_explicit (fmt))
+    {
+      s = format (s, "%-" SESSION_CLI_ID_LEN "U", format_srtp_listener_ctx, ctx);
+      if (fmt.level)
+	s = format (s, "%-" SESSION_CLI_STATE_LEN "U", format_srtp_ctx_state, ctx);
+      return s;
+    }
+
+  if (fmt.conn_id)
+    s = format (s, "%U", format_srtp_listener_ctx, ctx);
+  if (fmt.transport_state)
+    {
+      if (fmt.conn_id)
+	s = format (s, "\t");
+      s = format (s, "%U", format_srtp_ctx_state, ctx);
+    }
+  if (fmt.transport_detail)
+    s = format (s, "\n");
   return s;
 }
 
 u8 *
 format_srtp_half_open (u8 *s, va_list *args)
 {
+  u32 __clib_unused ho_index = va_arg (*args, u32);
+  u32 __clib_unused thread_index = va_arg (*args, u32);
+  transport_fmt_req_t __clib_unused fmt = { .as_u32 = va_arg (*args, u32) };
   return 0;
 }
 
 static void
 srtp_transport_endpoint_get (u32 ctx_handle, clib_thread_index_t thread_index,
-			     transport_endpoint_t *tep, u8 is_lcl)
+			     transport_endpoint_t *tep_rmt,
+			     transport_endpoint_t *tep_lcl)
 {
   srtp_tc_t *ctx = srtp_ctx_get_w_thread (ctx_handle, thread_index);
   session_t *udp_session;
 
   udp_session = session_get_from_handle (ctx->srtp_session_handle);
-  session_get_endpoint (udp_session, tep, is_lcl);
+  session_get_endpoint (udp_session, tep_rmt, tep_lcl);
 }
 
 static void
 srtp_transport_listener_endpoint_get (u32 ctx_handle,
-				      transport_endpoint_t *tep, u8 is_lcl)
+				      transport_endpoint_t *tep_rmt,
+				      transport_endpoint_t *tep_lcl)
 {
   session_t *srtp_listener;
   app_listener_t *al;
@@ -955,7 +942,7 @@ srtp_transport_listener_endpoint_get (u32 ctx_handle,
 
   al = app_listener_get_w_handle (ctx->srtp_session_handle);
   srtp_listener = app_listener_get_session (al);
-  session_get_endpoint (srtp_listener, tep, is_lcl);
+  session_get_endpoint (srtp_listener, tep_rmt, tep_lcl);
 }
 
 static const transport_proto_vft_t srtp_proto = {
@@ -966,6 +953,7 @@ static const transport_proto_vft_t srtp_proto = {
   .stop_listen = srtp_stop_listen,
   .get_connection = srtp_connection_get,
   .get_listener = srtp_listener_get,
+  .get_half_open = srtp_ho_connection_get,
   .custom_tx = srtp_custom_tx_callback,
   .format_connection = format_srtp_connection,
   .format_half_open = format_srtp_half_open,
@@ -976,7 +964,7 @@ static const transport_proto_vft_t srtp_proto = {
     .name = "srtp",
     .short_name = "R",
     .tx_type = TRANSPORT_TX_INTERNAL,
-    .service_type = TRANSPORT_SERVICE_APP,
+    .service_type = TRANSPORT_SERVICE_CL,
   },
 };
 
@@ -997,11 +985,3 @@ VLIB_PLUGIN_REGISTER () = {
   .description = "Secure Real-time Transport Protocol (SRTP)",
   .default_disabled = 1,
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

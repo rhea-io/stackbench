@@ -751,7 +751,6 @@ class TestSRv6(VppTestCase):
             nh_addr=0,
             end_psp=0,
             sw_if_index=0,
-            vlan_index=0,
             fib_table=0,
         )
         localsid.add_vpp_config()
@@ -841,7 +840,6 @@ class TestSRv6(VppTestCase):
             nh_addr=0,
             end_psp=1,
             sw_if_index=0,
-            vlan_index=0,
             fib_table=0,
         )
         localsid.add_vpp_config()
@@ -923,7 +921,6 @@ class TestSRv6(VppTestCase):
             nh_addr=self.pg1.remote_ip6,
             end_psp=0,
             sw_if_index=self.pg1.sw_if_index,
-            vlan_index=0,
             fib_table=0,
         )
         localsid.add_vpp_config()
@@ -1007,7 +1004,6 @@ class TestSRv6(VppTestCase):
             nh_addr=self.pg1.remote_ip6,
             end_psp=1,
             sw_if_index=self.pg1.sw_if_index,
-            vlan_index=0,
             fib_table=0,
         )
         localsid.add_vpp_config()
@@ -1078,7 +1074,6 @@ class TestSRv6(VppTestCase):
             nh_addr=self.pg1.remote_ip6,
             end_psp=0,
             sw_if_index=self.pg1.sw_if_index,
-            vlan_index=0,
             fib_table=0,
         )
         localsid.add_vpp_config()
@@ -1176,7 +1171,6 @@ class TestSRv6(VppTestCase):
             nh_addr=0,
             end_psp=0,
             sw_if_index=vrf_1,
-            vlan_index=0,
             fib_table=0,
         )
         localsid.add_vpp_config()
@@ -1248,7 +1242,6 @@ class TestSRv6(VppTestCase):
             nh_addr=self.pg1.remote_ip4,
             end_psp=0,
             sw_if_index=self.pg1.sw_if_index,
-            vlan_index=0,
             fib_table=0,
         )
         localsid.add_vpp_config()
@@ -1351,7 +1344,6 @@ class TestSRv6(VppTestCase):
             nh_addr=0,
             end_psp=0,
             sw_if_index=vrf_1,
-            vlan_index=0,
             fib_table=0,
         )
         localsid.add_vpp_config()
@@ -1422,7 +1414,6 @@ class TestSRv6(VppTestCase):
             nh_addr=0,
             end_psp=0,
             sw_if_index=self.pg1.sw_if_index,
-            vlan_index=0,
             fib_table=0,
         )
         localsid.add_vpp_config()
@@ -2513,6 +2504,202 @@ class TestSRv6(VppTestCase):
         #    self.assertTrue(remaining_packet is None,
         #                    "Interface %s: Packet expected from interface %s "
         #                    "didn't arrive" % (dst_if.name, i.name))
+
+    def _sr_localsid_add_del_v2(
+        self,
+        is_del,
+        localsid,
+        behavior,
+        locator_block_len=0,
+        locator_node_len=0,
+        function_len=0,
+    ):
+        return self.vapi.sr_localsid_add_del_v2(
+            is_del=is_del,
+            localsid=localsid,
+            end_psp=0,
+            behavior=behavior,
+            sw_if_index=0,
+            fib_table=0,
+            nh_addr="::",
+            locator_block_len=locator_block_len,
+            locator_node_len=locator_node_len,
+            function_len=function_len,
+        )
+
+    def test_sr_localsid_add_del_v2_custom_lengths(self):
+        localsid = "B3::1"
+        created = False
+        try:
+            self._sr_localsid_add_del_v2(
+                is_del=0,
+                localsid=localsid,
+                behavior=SRv6LocalSIDBehaviors.SR_BEHAVIOR_END_UN,
+                locator_block_len=32,
+                locator_node_len=16,
+                function_len=16,
+            )
+            created = True
+        finally:
+            if created:
+                self._sr_localsid_add_del_v2(
+                    is_del=1,
+                    localsid=localsid,
+                    behavior=SRv6LocalSIDBehaviors.SR_BEHAVIOR_END_UN,
+                    locator_block_len=32,
+                    locator_node_len=16,
+                    function_len=16,
+                )
+
+    def test_sr_localsid_add_del_v2_invalid_length_alignment(self):
+        with self.vapi.assert_negative_api_retval():
+            self._sr_localsid_add_del_v2(
+                is_del=0,
+                localsid="B3::2",
+                behavior=SRv6LocalSIDBehaviors.SR_BEHAVIOR_END_UN,
+                locator_block_len=33,
+            )
+
+    def test_sr_localsid_add_del_v2_zero_usid_len_rejected(self):
+        with self.vapi.assert_negative_api_retval():
+            self._sr_localsid_add_del_v2(
+                is_del=0,
+                localsid="B3::3",
+                behavior=SRv6LocalSIDBehaviors.SR_BEHAVIOR_END_UN,
+                locator_block_len=48,
+                locator_node_len=0,
+                function_len=0,
+            )
+
+    def test_sr_localsid_add_del_v2_total_len_too_large(self):
+        with self.vapi.assert_negative_api_retval():
+            self._sr_localsid_add_del_v2(
+                is_del=0,
+                localsid="B3::4",
+                behavior=SRv6LocalSIDBehaviors.SR_BEHAVIOR_END_UN,
+                locator_block_len=64,
+                locator_node_len=64,
+                function_len=16,
+            )
+
+    def test_srv6_malformed_srh_payload_underflow(self):
+        """Test SRv6 rejects packets with SRH length > payload_length
+
+        This test verifies the fix for the integer underflow vulnerability
+        where a malformed packet with sr_len > payload_length would cause:
+        - Integer underflow in (payload_length - sr_len) calculation
+        - Buffer overrun via vlib_buffer_advance()
+        - Memory corruption from corrupted payload_length value
+
+        The fix adds validation to reject such packets before any buffer
+        manipulation occurs.
+        """
+        # Setup interfaces
+        self.setup_interfaces(ipv6=[True, True])
+
+        # Configure SRv6 LocalSID for End behavior with PSP enabled
+        # PSP (Penultimate Segment Pop) triggers the vulnerable code path
+        localsid = "A1::1"
+        ls = VppSRv6LocalSID(
+            self,
+            localsid=localsid,
+            behavior=SRv6LocalSIDBehaviors.SR_BEHAVIOR_END,
+            nh_addr=0,
+            end_psp=1,  # Enable PSP to trigger SRH removal code
+            sw_if_index=0,
+            fib_table=0,
+        )
+        ls.add_vpp_config()
+
+        self.addCleanup(ls.remove_vpp_config)
+
+        self.logger.info(self.vapi.cli("show sr localsid"))
+
+        # Create inner IPv6 packet
+        inner = (
+            IPv6(src="2001:db8::1", dst="2002:db8::1")
+            / UDP(sport=1234, dport=5678)
+            / Raw(b"X" * 40)
+        )
+
+        # Create SRH with segments_left=1 to trigger PSP behavior
+        # With 2 segments, SRH size is: 8 bytes (header) + 2*16 bytes (addresses) = 40 bytes
+        srh = IPv6ExtHdrSegmentRouting(
+            segleft=1,
+            lastentry=1,
+            addresses=["2001:db8::100", localsid],
+        )
+
+        # Combine outer IPv6 with SRH and inner packet
+        outer = IPv6(src="2001:db8::10", dst=localsid) / srh / inner
+
+        # ATTACK: Corrupt the payload_length to be smaller than SRH length
+        # Normal payload_length would be ~100+ bytes
+        # SRH alone is 40 bytes, but we set payload_length to only 30 bytes
+        # This would previously cause: new_l0 = 30 - 40 = -10 = 0xFFFFFFF6 (underflow!)
+        outer[IPv6].plen = 30  # Maliciously small payload length
+
+        # Wrap in Ethernet frame
+        pkt = Ether(src=self.pg0.remote_mac, dst=self.pg0.local_mac) / outer
+
+        # With plen < SRH length, ip6_ext_header_walk() returns -1 -> sr0=NULL
+        # -> packet is dropped with NO_SRH before reaching the sr_len check.
+        error_path = "/err/sr-localsid/(SR-Error) No SR header"
+        pre_error_count = self.statistics.get_err_counter(error_path)
+
+        # Send the malformed packet
+        self.logger.info("Sending malformed SRv6 packet with sr_len > payload_length")
+        self.pg0.add_stream(pkt)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        # Verify the packet was NOT forwarded (should be dropped)
+        # The fix should drop the packet before any buffer manipulation
+        self.pg1.assert_nothing_captured(
+            remark="Malformed SRv6 packet should be dropped, not forwarded"
+        )
+
+        post_error_count = self.statistics.get_err_counter(error_path)
+        self.assertGreater(
+            post_error_count,
+            pre_error_count,
+            "Malformed packet should be dropped with NO_SRH error",
+        )
+
+        # Now test that a VALID packet still works correctly
+        # Create packet with correct payload_length
+        valid_inner = (
+            IPv6(src="2001:db8::2", dst="2002:db8::2")
+            / UDP(sport=1234, dport=5678)
+            / Raw(b"Valid" * 20)
+        )
+
+        valid_srh = IPv6ExtHdrSegmentRouting(
+            segleft=1,
+            lastentry=1,
+            addresses=["2001:db8::200", localsid],
+        )
+
+        valid_outer = IPv6(src="2001:db8::20", dst=localsid) / valid_srh / valid_inner
+
+        # Don't corrupt payload_length - let Scapy calculate it correctly
+        valid_pkt = Ether(src=self.pg0.remote_mac, dst=self.pg0.local_mac) / valid_outer
+
+        # Send valid packet
+        self.logger.info("Sending valid SRv6 packet")
+        self.pg0.add_stream(valid_pkt)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        # Verify error counter did NOT increment for valid packet
+        final_error_count = self.statistics.get_err_counter(error_path)
+        self.assertEqual(
+            post_error_count,
+            final_error_count,
+            "Valid packet should not increment error counter",
+        )
+
+        self.logger.info("Valid packet processed correctly without errors")
 
 
 if __name__ == "__main__":

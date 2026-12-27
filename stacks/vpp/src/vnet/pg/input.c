@@ -1,49 +1,17 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * pg_input.c: buffer generator input
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
-  /*
-   * To be honest, the packet generator needs an extreme
-   * makeover. Two key assumptions which drove the current implementation
-   * are no longer true. First, buffer managers implement a
-   * post-TX recycle list. Second, that packet generator performance
-   * is first-order important.
-   */
+/* pg_input.c: buffer generator input */
+
+/*
+ * To be honest, the packet generator needs an extreme
+ * makeover. Two key assumptions which drove the current implementation
+ * are no longer true. First, buffer managers implement a
+ * post-TX recycle list. Second, that packet generator performance
+ * is first-order important.
+ */
 
 #include <vlib/vlib.h>
 #include <vnet/pg/pg.h>
@@ -1548,7 +1516,8 @@ pg_input_trace (pg_main_t * pg,
 
 static_always_inline void
 fill_buffer_offload_flags (vlib_main_t *vm, u32 next_index, u32 *buffers,
-			   u32 n_buffers, u32 buffer_oflags, int gso_enabled,
+			   u32 n_buffers, u32 buffer_oflags,
+			   int csum_offload_enabled, int gso_enabled,
 			   u32 gso_size)
 {
   for (int i = 0; i < n_buffers; i++)
@@ -1605,7 +1574,8 @@ fill_buffer_offload_flags (vlib_main_t *vm, u32 next_index, u32 *buffers,
 	    (VNET_BUFFER_F_IS_IP4 | VNET_BUFFER_F_L2_HDR_OFFSET_VALID |
 	     VNET_BUFFER_F_L3_HDR_OFFSET_VALID |
 	     VNET_BUFFER_F_L4_HDR_OFFSET_VALID);
-	  if (buffer_oflags & VNET_BUFFER_OFFLOAD_F_IP_CKSUM || gso_enabled)
+	  if (buffer_oflags & VNET_BUFFER_OFFLOAD_F_IP_CKSUM || gso_enabled ||
+	      csum_offload_enabled)
 	    oflags |= VNET_BUFFER_OFFLOAD_F_IP_CKSUM;
 	}
       else if (PREDICT_TRUE (ethertype == ETHERNET_TYPE_IP6))
@@ -1622,7 +1592,8 @@ fill_buffer_offload_flags (vlib_main_t *vm, u32 next_index, u32 *buffers,
 
       if (l4_proto == IP_PROTOCOL_TCP)
 	{
-	  if (buffer_oflags & VNET_BUFFER_OFFLOAD_F_TCP_CKSUM || gso_enabled)
+	  if (buffer_oflags & VNET_BUFFER_OFFLOAD_F_TCP_CKSUM || gso_enabled ||
+	      csum_offload_enabled)
 	    oflags |= VNET_BUFFER_OFFLOAD_F_TCP_CKSUM;
 
 	  /* only set GSO flag for chained buffers */
@@ -1637,7 +1608,8 @@ fill_buffer_offload_flags (vlib_main_t *vm, u32 next_index, u32 *buffers,
 	}
       else if (l4_proto == IP_PROTOCOL_UDP)
 	{
-	  if (buffer_oflags & VNET_BUFFER_OFFLOAD_F_UDP_CKSUM)
+	  if (buffer_oflags & VNET_BUFFER_OFFLOAD_F_UDP_CKSUM ||
+	      csum_offload_enabled)
 	    oflags |= VNET_BUFFER_OFFLOAD_F_UDP_CKSUM;
 	}
 
@@ -1703,8 +1675,24 @@ pg_generate_packets (vlib_node_runtime_t * node,
 	  f->flags = ETH_INPUT_FRAME_F_SINGLE_SW_IF_IDX;
 
 	  ef = vlib_frame_scalar_args (f);
-	  ef->sw_if_index = pi->sw_if_index;
-	  ef->hw_if_index = pi->hw_if_index;
+	  if (s->sw_if_index[VLIB_RX] == ~0)
+	    {
+	      /* Mark (all) packets in frame as originating from pg-XXX */
+	      ef->sw_if_index = pi->sw_if_index;
+	      ef->hw_if_index = pi->hw_if_index;
+	    }
+	  else
+	    {
+	      vnet_main_t *vnm = vnet_get_main ();
+	      vnet_hw_interface_t *hw;
+
+	      /* Mark packets from the configured interface: see
+	       * cli.c:new_stream() */
+	      ef->sw_if_index = s->sw_if_index[VLIB_RX];
+	      hw = vnet_get_sup_hw_interface (vnm, ef->sw_if_index);
+	      ef->hw_if_index = hw->hw_if_index;
+	    }
+
 	  vlib_frame_no_append (f);
 	}
       else
@@ -1743,18 +1731,18 @@ pg_generate_packets (vlib_node_runtime_t * node,
 	    vlib_buffer_t *b;
 	    b = vlib_get_buffer (vm, to_next[i]);
 	    b->current_config_index = current_config_index;
-	    vnet_buffer (b)->feature_arc_index = feature_arc_index;
 	  }
 
-      if (pi->gso_enabled || (s->buffer_flags & VNET_BUFFER_F_OFFLOAD))
+      if (pi->gso_enabled || pi->csum_offload_enabled ||
+	  (s->buffer_flags & VNET_BUFFER_F_OFFLOAD))
 	{
 	  /* we use s->next_index and not next_index on purpose here: we want
 	   * the original node set by the user (typically ethernet-input,
 	   * ip4-input or ip6-input) whereas next_index can be overwritten by
 	   * device-input features */
-	  fill_buffer_offload_flags (vm, s->next_index, to_next, n_this_frame,
-				     s->buffer_oflags, pi->gso_enabled,
-				     pi->gso_size);
+	  fill_buffer_offload_flags (
+	    vm, s->next_index, to_next, n_this_frame, s->buffer_oflags,
+	    pi->csum_offload_enabled, pi->gso_enabled, pi->gso_size);
 	}
 
       n_trace = vlib_get_trace_count (vm, node);
@@ -1977,12 +1965,3 @@ VLIB_CLI_COMMAND (enable_streams_cli, static) = {
   .short_help = "packet-generator mac-filter <INTERFACE> <on|off>",
   .function = pg_input_mac_filter_cfg,
 };
-
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

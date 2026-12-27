@@ -1,18 +1,6 @@
 /*
- *------------------------------------------------------------------
- * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2016-2025 Cisco and/or its affiliates.
  */
 
 #include <sys/types.h>
@@ -31,6 +19,7 @@
 #include <vnet/tcp/tcp_packet.h>
 #include <vnet/udp/udp_packet.h>
 #include <vnet/devices/virtio/virtio.h>
+#include <vnet/devices/virtio/pci.h>
 
 #define VIRTIO_TX_MAX_CHAIN_LEN 127
 
@@ -121,35 +110,16 @@ format_virtio_tx_trace (u8 * s, va_list * va)
 
 static void
 virtio_tx_trace (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b0,
-		 u32 bi, int is_tun)
+		 u32 bi)
 {
   virtio_tx_trace_t *t;
   t = vlib_add_trace (vm, node, b0, sizeof (t[0]));
   t->sw_if_index = vnet_buffer (b0)->sw_if_index[VLIB_TX];
   t->buffer_index = bi;
   clib_memset (&t->gho, 0, sizeof (t->gho));
-  if (is_tun)
-    {
-      int is_ip4 = 0, is_ip6 = 0;
-
-      switch (((u8 *) vlib_buffer_get_current (b0))[0] & 0xf0)
-	{
-	case 0x40:
-	  is_ip4 = 1;
-	  break;
-	case 0x60:
-	  is_ip6 = 1;
-	  break;
-	default:
-	  break;
-	}
-      vnet_generic_header_offset_parser (b0, &t->gho, 0, is_ip4, is_ip6);
-    }
-  else
-    vnet_generic_header_offset_parser (b0, &t->gho, 1,
-				       b0->flags &
-				       VNET_BUFFER_F_IS_IP4,
-				       b0->flags & VNET_BUFFER_F_IS_IP6);
+  vnet_generic_header_offset_parser (b0, &t->gho, 1,
+				     b0->flags & VNET_BUFFER_F_IS_IP4,
+				     b0->flags & VNET_BUFFER_F_IS_IP6);
 
   clib_memcpy_fast (&t->buffer, b0, sizeof (*b0) - sizeof (b0->pre_data));
   clib_memcpy_fast (t->buffer.pre_data, vlib_buffer_get_current (b0),
@@ -305,17 +275,13 @@ virtio_free_used_device_desc (vlib_main_t *vm, vnet_virtio_vring_t *vring,
 }
 
 static void
-set_checksum_offsets (vlib_buffer_t *b, vnet_virtio_net_hdr_v1_t *hdr,
-		      const int is_l2)
+set_checksum_offsets (vlib_buffer_t *b, vnet_virtio_net_hdr_v1_t *hdr)
 {
   vnet_buffer_oflags_t oflags = vnet_buffer (b)->oflags;
   i16 l4_hdr_offset = vnet_buffer (b)->l4_hdr_offset - b->current_data;
   if (b->flags & VNET_BUFFER_F_IS_IP4)
     {
       ip4_header_t *ip4;
-      hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-      hdr->csum_start = l4_hdr_offset; // 0x22;
-
       /*
        * virtio devices do not support IP4 checksum offload. So driver takes
        * care of it while doing tx.
@@ -333,6 +299,9 @@ set_checksum_offsets (vlib_buffer_t *b, vnet_virtio_net_hdr_v1_t *hdr,
 	  tcp_header_t *tcp =
 	    (tcp_header_t *) (b->data + vnet_buffer (b)->l4_hdr_offset);
 	  tcp->checksum = ip4_pseudo_header_cksum (ip4);
+	  hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+	  hdr->hdr_len = l4_hdr_offset + tcp_header_bytes (tcp);
+	  hdr->csum_start = l4_hdr_offset;
 	  hdr->csum_offset = STRUCT_OFFSET_OF (tcp_header_t, checksum);
 	}
       else if (oflags & VNET_BUFFER_OFFLOAD_F_UDP_CKSUM)
@@ -340,14 +309,15 @@ set_checksum_offsets (vlib_buffer_t *b, vnet_virtio_net_hdr_v1_t *hdr,
 	  udp_header_t *udp =
 	    (udp_header_t *) (b->data + vnet_buffer (b)->l4_hdr_offset);
 	  udp->checksum = ip4_pseudo_header_cksum (ip4);
+	  hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+	  hdr->hdr_len = l4_hdr_offset + sizeof (udp_header_t);
+	  hdr->csum_start = l4_hdr_offset;
 	  hdr->csum_offset = STRUCT_OFFSET_OF (udp_header_t, checksum);
 	}
     }
   else if (b->flags & VNET_BUFFER_F_IS_IP6)
     {
       ip6_header_t *ip6;
-      hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-      hdr->csum_start = l4_hdr_offset; // 0x36;
       ip6 = (ip6_header_t *) (b->data + vnet_buffer (b)->l3_hdr_offset);
 
       /*
@@ -359,6 +329,9 @@ set_checksum_offsets (vlib_buffer_t *b, vnet_virtio_net_hdr_v1_t *hdr,
 	  tcp_header_t *tcp =
 	    (tcp_header_t *) (b->data + vnet_buffer (b)->l4_hdr_offset);
 	  tcp->checksum = ip6_pseudo_header_cksum (ip6);
+	  hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+	  hdr->hdr_len = l4_hdr_offset + tcp_header_bytes (tcp);
+	  hdr->csum_start = l4_hdr_offset;
 	  hdr->csum_offset = STRUCT_OFFSET_OF (tcp_header_t, checksum);
 	}
       else if (oflags & VNET_BUFFER_OFFLOAD_F_UDP_CKSUM)
@@ -366,6 +339,9 @@ set_checksum_offsets (vlib_buffer_t *b, vnet_virtio_net_hdr_v1_t *hdr,
 	  udp_header_t *udp =
 	    (udp_header_t *) (b->data + vnet_buffer (b)->l4_hdr_offset);
 	  udp->checksum = ip6_pseudo_header_cksum (ip6);
+	  hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+	  hdr->hdr_len = l4_hdr_offset + sizeof (udp_header_t);
+	  hdr->csum_start = l4_hdr_offset;
 	  hdr->csum_offset = STRUCT_OFFSET_OF (udp_header_t, checksum);
 	}
     }
@@ -381,11 +357,11 @@ set_gso_offsets (vlib_buffer_t *b, vnet_virtio_net_hdr_v1_t *hdr,
   if (b->flags & VNET_BUFFER_F_IS_IP4)
     {
       ip4_header_t *ip4;
-      hdr->gso_type = VIRTIO_NET_HDR_GSO_TCPV4;
-      hdr->gso_size = vnet_buffer2 (b)->gso_size;
-      hdr->hdr_len = l4_hdr_offset + vnet_buffer2 (b)->gso_l4_hdr_sz;
       hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-      hdr->csum_start = l4_hdr_offset; // 0x22;
+      hdr->gso_type = VIRTIO_NET_HDR_GSO_TCPV4;
+      hdr->hdr_len = l4_hdr_offset + vnet_buffer2 (b)->gso_l4_hdr_sz;
+      hdr->gso_size = vnet_buffer2 (b)->gso_size;
+      hdr->csum_start = l4_hdr_offset;
       hdr->csum_offset = STRUCT_OFFSET_OF (tcp_header_t, checksum);
       ip4 = (ip4_header_t *) (b->data + vnet_buffer (b)->l3_hdr_offset);
       /*
@@ -397,11 +373,11 @@ set_gso_offsets (vlib_buffer_t *b, vnet_virtio_net_hdr_v1_t *hdr,
     }
   else if (b->flags & VNET_BUFFER_F_IS_IP6)
     {
-      hdr->gso_type = VIRTIO_NET_HDR_GSO_TCPV6;
-      hdr->gso_size = vnet_buffer2 (b)->gso_size;
-      hdr->hdr_len = l4_hdr_offset + vnet_buffer2 (b)->gso_l4_hdr_sz;
       hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-      hdr->csum_start = l4_hdr_offset; // 0x36;
+      hdr->gso_type = VIRTIO_NET_HDR_GSO_TCPV6;
+      hdr->hdr_len = l4_hdr_offset + vnet_buffer2 (b)->gso_l4_hdr_sz;
+      hdr->gso_size = vnet_buffer2 (b)->gso_size;
+      hdr->csum_start = l4_hdr_offset;
       hdr->csum_offset = STRUCT_OFFSET_OF (tcp_header_t, checksum);
     }
 }
@@ -410,12 +386,11 @@ static u16
 add_buffer_to_slot (vlib_main_t *vm, vlib_node_runtime_t *node,
 		    virtio_if_t *vif, vnet_virtio_vring_t *vring, u32 bi,
 		    u16 free_desc_count, u16 avail, u16 next, u16 mask,
-		    int hdr_sz, int do_gso, int csum_offload, int is_pci,
-		    int is_tun, int is_indirect, int is_any_layout)
+		    int hdr_sz, int do_gso, int csum_offload, int is_indirect,
+		    int is_any_layout)
 {
   u16 n_added = 0;
   vnet_virtio_vring_desc_t *d;
-  int is_l2 = !is_tun;
   d = &vring->desc[next];
   vlib_buffer_t *b = vlib_get_buffer (vm, bi);
   vnet_virtio_net_hdr_v1_t *hdr = vlib_buffer_get_current (b) - hdr_sz;
@@ -427,7 +402,7 @@ add_buffer_to_slot (vlib_main_t *vm, vlib_node_runtime_t *node,
   if (b->flags & VNET_BUFFER_F_GSO)
     {
       if (do_gso)
-	set_gso_offsets (b, hdr, is_l2);
+	set_gso_offsets (b, hdr, 1);
       else
 	{
 	  drop_inline = VIRTIO_TX_ERROR_GSO_PACKET_DROP;
@@ -437,7 +412,7 @@ add_buffer_to_slot (vlib_main_t *vm, vlib_node_runtime_t *node,
   else if (b->flags & VNET_BUFFER_F_OFFLOAD)
     {
       if (csum_offload)
-	set_checksum_offsets (b, hdr, is_l2);
+	set_checksum_offsets (b, hdr);
       else
 	{
 	  drop_inline = VIRTIO_TX_ERROR_CSUM_OFFLOAD_PACKET_DROP;
@@ -447,13 +422,12 @@ add_buffer_to_slot (vlib_main_t *vm, vlib_node_runtime_t *node,
 
   if (PREDICT_FALSE (b->flags & VLIB_BUFFER_IS_TRACED))
     {
-      virtio_tx_trace (vm, node, b, bi, is_tun);
+      virtio_tx_trace (vm, node, b, bi);
     }
 
   if (PREDICT_TRUE ((b->flags & VLIB_BUFFER_NEXT_PRESENT) == 0))
     {
-      d->addr = ((is_pci) ? vlib_buffer_get_current_pa (vm, b) :
-		 pointer_to_uword (vlib_buffer_get_current (b))) - hdr_sz;
+      d->addr = vlib_buffer_get_current_pa (vm, b) - hdr_sz;
       d->len = b->current_length + hdr_sz;
       d->flags = 0;
     }
@@ -483,28 +457,26 @@ add_buffer_to_slot (vlib_main_t *vm, vlib_node_runtime_t *node,
       vnet_virtio_vring_desc_t *id =
 	(vnet_virtio_vring_desc_t *) vlib_buffer_get_current (indirect_desc);
       u32 count = 1;
-      if (is_pci)
-	{
-	  d->addr = vlib_physmem_get_pa (vm, id);
-	  id->addr = vlib_buffer_get_current_pa (vm, b) - hdr_sz;
+      d->addr = vlib_physmem_get_pa (vm, id);
+      id->addr = vlib_buffer_get_current_pa (vm, b) - hdr_sz;
 
-	  /*
-	   * If VIRTIO_F_ANY_LAYOUT is not negotiated, then virtio_net_hdr
-	   * should be presented in separate descriptor and data will start
-	   * from next descriptor.
-	   */
-	  if (is_any_layout)
-	    id->len = b->current_length + hdr_sz;
-	  else
-	    {
-	      id->len = hdr_sz;
-	      id->flags = VRING_DESC_F_NEXT;
-	      id->next = count;
-	      count++;
-	      id++;
-	      id->addr = vlib_buffer_get_current_pa (vm, b);
-	      id->len = b->current_length;
-	    }
+      /*
+       * If VIRTIO_F_ANY_LAYOUT is not negotiated, then virtio_net_hdr
+       * should be presented in separate descriptor and data will start
+       * from next descriptor.
+       */
+      if (is_any_layout)
+	id->len = b->current_length + hdr_sz;
+      else
+	{
+	  id->len = hdr_sz;
+	  id->flags = VRING_DESC_F_NEXT;
+	  id->next = count;
+	  count++;
+	  id++;
+	  id->addr = vlib_buffer_get_current_pa (vm, b);
+	  id->len = b->current_length;
+	}
 	  while (b->flags & VLIB_BUFFER_NEXT_PRESENT)
 	    {
 	      id->flags = VRING_DESC_F_NEXT;
@@ -522,38 +494,12 @@ add_buffer_to_slot (vlib_main_t *vm, vlib_node_runtime_t *node,
 		  break;
 		}
 	    }
-	}
-      else			/* VIRTIO_IF_TYPE_[TAP | TUN] */
-	{
-	  d->addr = pointer_to_uword (id);
-	  /* first buffer in chain */
-	  id->addr = pointer_to_uword (vlib_buffer_get_current (b)) - hdr_sz;
-	  id->len = b->current_length + hdr_sz;
-
-	  while (b->flags & VLIB_BUFFER_NEXT_PRESENT)
-	    {
-	      id->flags = VRING_DESC_F_NEXT;
-	      id->next = count;
-	      count++;
-	      id++;
-	      b = vlib_get_buffer (vm, b->next_buffer);
-	      id->addr = pointer_to_uword (vlib_buffer_get_current (b));
-	      id->len = b->current_length;
-	      if (PREDICT_FALSE (count == VIRTIO_TX_MAX_CHAIN_LEN))
-		{
-		  if (b->flags & VLIB_BUFFER_NEXT_PRESENT)
-		    vlib_error_count (vm, node->node_index,
-				      VIRTIO_TX_ERROR_TRUNC_PACKET, 1);
-		  break;
-		}
-	    }
-	}
       id->flags = 0;
       id->next = 0;
       d->len = count * sizeof (vnet_virtio_vring_desc_t);
       d->flags = VRING_DESC_F_INDIRECT;
     }
-  else if (is_pci)
+  else
     {
       u16 count = next;
       vlib_buffer_t *b_temp = b;
@@ -598,10 +544,6 @@ add_buffer_to_slot (vlib_main_t *vm, vlib_node_runtime_t *node,
       n_added++;
       return n_added;
     }
-  else
-    {
-      ASSERT (0);
-    }
   vring->buffers[next] = bi;
   vring->avail->ring[avail & mask] = next;
   n_added++;
@@ -618,11 +560,10 @@ static u16
 add_buffer_to_slot_packed (vlib_main_t *vm, vlib_node_runtime_t *node,
 			   virtio_if_t *vif, vnet_virtio_vring_t *vring,
 			   u32 bi, u16 next, int hdr_sz, int do_gso,
-			   int csum_offload, int is_pci, int is_tun,
-			   int is_indirect, int is_any_layout)
+			   int csum_offload, int is_indirect,
+			   int is_any_layout)
 {
   u16 n_added = 0, flags = 0;
-  int is_l2 = !is_tun;
   vnet_virtio_vring_packed_desc_t *d = &vring->packed_desc[next];
   vlib_buffer_t *b = vlib_get_buffer (vm, bi);
   vnet_virtio_net_hdr_v1_t *hdr = vlib_buffer_get_current (b) - hdr_sz;
@@ -635,7 +576,7 @@ add_buffer_to_slot_packed (vlib_main_t *vm, vlib_node_runtime_t *node,
   if (b->flags & VNET_BUFFER_F_GSO)
     {
       if (do_gso)
-	set_gso_offsets (b, hdr, is_l2);
+	set_gso_offsets (b, hdr, 1);
       else
 	{
 	  drop_inline = VIRTIO_TX_ERROR_GSO_PACKET_DROP;
@@ -645,7 +586,7 @@ add_buffer_to_slot_packed (vlib_main_t *vm, vlib_node_runtime_t *node,
   else if (b->flags & VNET_BUFFER_F_OFFLOAD)
     {
       if (csum_offload)
-	set_checksum_offsets (b, hdr, is_l2);
+	set_checksum_offsets (b, hdr);
       else
 	{
 	  drop_inline = VIRTIO_TX_ERROR_CSUM_OFFLOAD_PACKET_DROP;
@@ -654,15 +595,12 @@ add_buffer_to_slot_packed (vlib_main_t *vm, vlib_node_runtime_t *node,
     }
   if (PREDICT_FALSE (b->flags & VLIB_BUFFER_IS_TRACED))
     {
-      virtio_tx_trace (vm, node, b, bi, is_tun);
+      virtio_tx_trace (vm, node, b, bi);
     }
 
   if (PREDICT_TRUE ((b->flags & VLIB_BUFFER_NEXT_PRESENT) == 0))
     {
-      d->addr =
-	((is_pci) ? vlib_buffer_get_current_pa (vm,
-						b) :
-	 pointer_to_uword (vlib_buffer_get_current (b))) - hdr_sz;
+      d->addr = vlib_buffer_get_current_pa (vm, b) - hdr_sz;
       d->len = b->current_length + hdr_sz;
     }
   else if (is_indirect)
@@ -692,28 +630,26 @@ add_buffer_to_slot_packed (vlib_main_t *vm, vlib_node_runtime_t *node,
 	(vnet_virtio_vring_packed_desc_t *) vlib_buffer_get_current (
 	  indirect_desc);
       u32 count = 1;
-      if (is_pci)
-	{
-	  d->addr = vlib_physmem_get_pa (vm, id);
-	  id->addr = vlib_buffer_get_current_pa (vm, b) - hdr_sz;
+      d->addr = vlib_physmem_get_pa (vm, id);
+      id->addr = vlib_buffer_get_current_pa (vm, b) - hdr_sz;
 
-	  /*
-	   * If VIRTIO_F_ANY_LAYOUT is not negotiated, then virtio_net_hdr
-	   * should be presented in separate descriptor and data will start
-	   * from next descriptor.
-	   */
-	  if (is_any_layout)
-	    id->len = b->current_length + hdr_sz;
-	  else
-	    {
-	      id->len = hdr_sz;
-	      id->flags = 0;
-	      id->id = 0;
-	      count++;
-	      id++;
-	      id->addr = vlib_buffer_get_current_pa (vm, b);
-	      id->len = b->current_length;
-	    }
+      /*
+       * If VIRTIO_F_ANY_LAYOUT is not negotiated, then virtio_net_hdr
+       * should be presented in separate descriptor and data will start
+       * from next descriptor.
+       */
+      if (is_any_layout)
+	id->len = b->current_length + hdr_sz;
+      else
+	{
+	  id->len = hdr_sz;
+	  id->flags = 0;
+	  id->id = 0;
+	  count++;
+	  id++;
+	  id->addr = vlib_buffer_get_current_pa (vm, b);
+	  id->len = b->current_length;
+	}
 	  while (b->flags & VLIB_BUFFER_NEXT_PRESENT)
 	    {
 	      id->flags = 0;
@@ -731,7 +667,6 @@ add_buffer_to_slot_packed (vlib_main_t *vm, vlib_node_runtime_t *node,
 		  break;
 		}
 	    }
-	}
       id->flags = 0;
       id->id = 0;
       d->len = count * sizeof (vnet_virtio_vring_packed_desc_t);
@@ -768,11 +703,9 @@ done:
 static uword
 virtio_interface_tx_packed_gso_inline (
   vlib_main_t *vm, vlib_node_runtime_t *node, virtio_if_t *vif,
-  virtio_if_type_t type, vnet_virtio_vring_t *vring, u32 *buffers, u16 n_left,
-  const int do_gso, const int csum_offload)
+  vnet_virtio_vring_t *vring, u32 *buffers, u16 n_left, const int do_gso,
+  const int csum_offload)
 {
-  int is_pci = (type == VIRTIO_IF_TYPE_PCI);
-  int is_tun = (type == VIRTIO_IF_TYPE_TUN);
   int is_indirect =
     ((vif->features & VIRTIO_FEATURE (VIRTIO_RING_F_INDIRECT_DESC)) != 0);
   int is_any_layout =
@@ -797,9 +730,9 @@ virtio_interface_tx_packed_gso_inline (
 	  u32 bi = virtio_vring_buffering_read_from_front (vring->buffering);
 	  if (bi == ~0)
 	    break;
-	  n_added = add_buffer_to_slot_packed (
-	    vm, node, vif, vring, bi, next, hdr_sz, do_gso, csum_offload,
-	    is_pci, is_tun, is_indirect, is_any_layout);
+	  n_added = add_buffer_to_slot_packed (vm, node, vif, vring, bi, next,
+					       hdr_sz, do_gso, csum_offload,
+					       is_indirect, is_any_layout);
 	  n_buffers_left--;
 	  if (PREDICT_FALSE (n_added == 0))
 	    continue;
@@ -819,9 +752,9 @@ virtio_interface_tx_packed_gso_inline (
     {
       u16 n_added = 0;
 
-      n_added = add_buffer_to_slot_packed (
-	vm, node, vif, vring, buffers[0], next, hdr_sz, do_gso, csum_offload,
-	is_pci, is_tun, is_indirect, is_any_layout);
+      n_added = add_buffer_to_slot_packed (vm, node, vif, vring, buffers[0],
+					   next, hdr_sz, do_gso, csum_offload,
+					   is_indirect, is_any_layout);
       buffers++;
       n_left--;
       if (PREDICT_FALSE (n_added == 0))
@@ -888,13 +821,11 @@ virtio_find_free_desc (vnet_virtio_vring_t *vring, u16 size, u16 mask, u16 req,
 static u16
 virtio_interface_tx_split_gso_inline (vlib_main_t *vm,
 				      vlib_node_runtime_t *node,
-				      virtio_if_t *vif, virtio_if_type_t type,
+				      virtio_if_t *vif,
 				      vnet_virtio_vring_t *vring, u32 *buffers,
 				      u16 n_left, int do_gso, int csum_offload)
 {
   u16 used, next, avail, n_buffers = 0, n_buffers_left = 0;
-  int is_pci = (type == VIRTIO_IF_TYPE_PCI);
-  int is_tun = (type == VIRTIO_IF_TYPE_TUN);
   int is_indirect =
     ((vif->features & VIRTIO_FEATURE (VIRTIO_RING_F_INDIRECT_DESC)) != 0);
   int is_any_layout =
@@ -935,10 +866,9 @@ virtio_interface_tx_split_gso_inline (vlib_main_t *vm,
 	  if (bi == ~0)
 	    break;
 
-	  n_added = add_buffer_to_slot (vm, node, vif, vring, bi,
-					free_desc_count, avail, next, mask,
-					hdr_sz, do_gso, csum_offload, is_pci,
-					is_tun, is_indirect, is_any_layout);
+	  n_added = add_buffer_to_slot (
+	    vm, node, vif, vring, bi, free_desc_count, avail, next, mask,
+	    hdr_sz, do_gso, csum_offload, is_indirect, is_any_layout);
 	  if (PREDICT_FALSE (n_added == 0))
 	    {
 	      n_buffers_left--;
@@ -960,10 +890,9 @@ virtio_interface_tx_split_gso_inline (vlib_main_t *vm,
     {
       u16 n_added = 0;
 
-      n_added =
-	add_buffer_to_slot (vm, node, vif, vring, buffers[0], free_desc_count,
-			    avail, next, mask, hdr_sz, do_gso, csum_offload,
-			    is_pci, is_tun, is_indirect, is_any_layout);
+      n_added = add_buffer_to_slot (
+	vm, node, vif, vring, buffers[0], free_desc_count, avail, next, mask,
+	hdr_sz, do_gso, csum_offload, is_indirect, is_any_layout);
 
       if (PREDICT_FALSE (n_added == 0))
 	{
@@ -997,45 +926,38 @@ virtio_interface_tx_split_gso_inline (vlib_main_t *vm,
 
 static u16
 virtio_interface_tx_gso_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
-				virtio_if_t *vif, virtio_if_type_t type,
-				vnet_virtio_vring_t *vring, u32 *buffers,
-				u16 n_left, int packed, int do_gso,
-				int csum_offload)
+				virtio_if_t *vif, vnet_virtio_vring_t *vring,
+				u32 *buffers, u16 n_left, int packed,
+				int do_gso, int csum_offload)
 {
   if (packed)
-    return virtio_interface_tx_packed_gso_inline (vm, node, vif, type, vring,
-						  buffers, n_left,
-						  do_gso, csum_offload);
+    return virtio_interface_tx_packed_gso_inline (
+      vm, node, vif, vring, buffers, n_left, do_gso, csum_offload);
   else
-    return virtio_interface_tx_split_gso_inline (vm, node, vif, type, vring,
-						 buffers, n_left,
-						 do_gso, csum_offload);
+    return virtio_interface_tx_split_gso_inline (vm, node, vif, vring, buffers,
+						 n_left, do_gso, csum_offload);
 }
 
 static u16
 virtio_interface_tx_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 			    virtio_if_t *vif, vnet_virtio_vring_t *vring,
-			    virtio_if_type_t type, u32 *buffers, u16 n_left,
-			    int packed)
+			    u32 *buffers, u16 n_left, int packed)
 {
   vnet_main_t *vnm = vnet_get_main ();
   vnet_hw_interface_t *hw = vnet_get_hw_interface (vnm, vif->hw_if_index);
 
   if (hw->caps & VNET_HW_IF_CAP_TCP_GSO)
-    return virtio_interface_tx_gso_inline (vm, node, vif, type, vring,
-					   buffers, n_left, packed,
-					   1 /* do_gso */ ,
-					   1 /* checksum offload */ );
+    return virtio_interface_tx_gso_inline (vm, node, vif, vring, buffers,
+					   n_left, packed, 1 /* do_gso */,
+					   1 /* checksum offload */);
   else if (hw->caps & VNET_HW_IF_CAP_L4_TX_CKSUM)
-    return virtio_interface_tx_gso_inline (vm, node, vif, type, vring,
-					   buffers, n_left, packed,
-					   0 /* no do_gso */ ,
-					   1 /* checksum offload */ );
+    return virtio_interface_tx_gso_inline (vm, node, vif, vring, buffers,
+					   n_left, packed, 0 /* no do_gso */,
+					   1 /* checksum offload */);
   else
-    return virtio_interface_tx_gso_inline (vm, node, vif, type, vring,
-					   buffers, n_left, packed,
-					   0 /* no do_gso */ ,
-					   0 /* no checksum offload */ );
+    return virtio_interface_tx_gso_inline (vm, node, vif, vring, buffers,
+					   n_left, packed, 0 /* no do_gso */,
+					   0 /* no checksum offload */);
 }
 
 VNET_DEVICE_CLASS_TX_FN (virtio_device_class) (vlib_main_t * vm,
@@ -1050,20 +972,11 @@ VNET_DEVICE_CLASS_TX_FN (virtio_device_class) (vlib_main_t * vm,
   vnet_virtio_vring_t *vring = vec_elt_at_index (vif->txq_vrings, qid);
   u16 n_left = frame->n_vectors;
   u32 *buffers = vlib_frame_vector_args (frame);
-  u32 to[GRO_TO_VECTOR_SIZE (n_left)];
   int packed = vif->is_packed;
   u16 n_vectors = frame->n_vectors;
 
   if (tf->shared_queue)
     clib_spinlock_lock (&vring->lockp);
-
-  if (vif->packet_coalesce)
-    {
-      n_vectors = n_left =
-	vnet_gro_inline (vm, vring->flow_table, buffers, n_left, to);
-      buffers = to;
-      virtio_txq_clear_scheduled (vring);
-    }
 
   u16 retry_count = 2;
 
@@ -1071,23 +984,8 @@ retry:
   /* free consumed buffers */
   virtio_free_used_device_desc (vm, vring, node->node_index, packed);
 
-  if (vif->type == VIRTIO_IF_TYPE_TAP)
-    n_left = virtio_interface_tx_inline (vm, node, vif, vring,
-					 VIRTIO_IF_TYPE_TAP,
-					 &buffers[n_vectors - n_left],
-					 n_left, packed);
-  else if (vif->type == VIRTIO_IF_TYPE_PCI)
-    n_left = virtio_interface_tx_inline (vm, node, vif, vring,
-					 VIRTIO_IF_TYPE_PCI,
-					 &buffers[n_vectors - n_left],
-					 n_left, packed);
-  else if (vif->type == VIRTIO_IF_TYPE_TUN)
-    n_left = virtio_interface_tx_inline (vm, node, vif, vring,
-					 VIRTIO_IF_TYPE_TUN,
-					 &buffers[n_vectors - n_left],
-					 n_left, packed);
-  else
-    ASSERT (0);
+  n_left = virtio_interface_tx_inline (
+    vm, node, vif, vring, &buffers[n_vectors - n_left], n_left, packed);
 
   if (n_left && retry_count--)
     goto retry;
@@ -1165,7 +1063,7 @@ virtio_interface_rx_mode_change (vnet_main_t * vnm, u32 hw_if_index, u32 qid,
   virtio_if_t *vif = pool_elt_at_index (mm->interfaces, hw->dev_instance);
   vnet_virtio_vring_t *rx_vring = vec_elt_at_index (vif->rxq_vrings, qid);
 
-  if (vif->type == VIRTIO_IF_TYPE_PCI && !(vif->support_int_mode))
+  if (!vif->support_int_mode)
     {
       virtio_set_rx_polling (vif, rx_vring);
       return clib_error_return (0, "interrupt mode is not supported");
@@ -1202,6 +1100,38 @@ virtio_interface_admin_up_down (vnet_main_t * vnm, u32 hw_if_index, u32 flags)
   return 0;
 }
 
+static clib_error_t *
+virtio_set_mac_address (vnet_hw_interface_t *hi, const u8 *old_address, const u8 *address)
+{
+  /* Implement MAC address change for virtio devices */
+  virtio_main_t *mm = &virtio_main;
+  virtio_if_t *vif = pool_elt_at_index (mm->interfaces, hi->dev_instance);
+  vlib_main_t *vm = vlib_get_main ();
+
+  (void) old_address;
+  return virtio_pci_set_mac_addr (vm, vif, address);
+}
+
+static clib_error_t *
+virtio_add_del_mac_address (vnet_hw_interface_t *hi, const u8 *address, u8 is_add)
+{
+  /* Handle virtio secondary MAC filtering updates. */
+  virtio_main_t *mm = &virtio_main;
+  virtio_if_t *vif = pool_elt_at_index (mm->interfaces, hi->dev_instance);
+  vlib_main_t *vm = vlib_get_main ();
+  clib_error_t *error = 0;
+
+  if (vif->mac_filter_enabled == 0)
+    return clib_error_return (0, "mac table filtering is disabled");
+
+  if (is_add)
+    error = virtio_pci_add_mac_filter (vm, vif, address);
+  else
+    error = virtio_pci_remove_mac_filter (vm, vif, address);
+
+  return error;
+}
+
 VNET_DEVICE_CLASS (virtio_device_class) = {
   .name = "virtio",
   .format_device_name = format_virtio_device_name,
@@ -1213,13 +1143,6 @@ VNET_DEVICE_CLASS (virtio_device_class) = {
   .clear_counters = virtio_clear_hw_interface_counters,
   .admin_up_down_function = virtio_interface_admin_up_down,
   .rx_mode_change_function = virtio_interface_rx_mode_change,
+  .mac_addr_change_function = virtio_set_mac_address,
+  .mac_addr_add_del_function = virtio_add_del_mac_address,
 };
-
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

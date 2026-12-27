@@ -27,7 +27,6 @@ list(APPEND VNET_SOURCES
   devices/devices.c
   devices/netlink.c
   dev/api.c
-  dev/args.c
   dev/bus/pci.c
   dev/cli.c
   dev/config.c
@@ -75,7 +74,6 @@ list(APPEND VNET_HEADERS
   devices/devices.h
   devices/netlink.h
   dev/api.h
-  dev/args.h
   dev/bus/pci.h
   dev/counters.h
   dev/dev_funcs.h
@@ -119,31 +117,6 @@ list(APPEND VNET_API_FILES
 )
 
 ##############################################################################
-# Policer infra
-##############################################################################
-list(APPEND VNET_SOURCES
-  policer/node_funcs.c
-  policer/policer.c
-  policer/xlate.c
-  policer/policer_api.c
-)
-
-list(APPEND VNET_MULTIARCH_SOURCES
-  policer/node_funcs.c
-)
-
-list(APPEND VNET_HEADERS
-  policer/police.h
-  policer/policer.h
-  policer/xlate.h
-)
-
-list(APPEND VNET_API_FILES
-  policer/policer.api
-  policer/policer_types.api
-)
-
-##############################################################################
 # Layer 2 protocols go here
 ##############################################################################
 
@@ -160,6 +133,8 @@ list(APPEND VNET_SOURCES
   ethernet/node.c
   ethernet/pg.c
   ethernet/sfp.c
+  ethernet/sfp_sff8472.c
+  ethernet/sfp_sff8636.c
   ethernet/p2p_ethernet.c
   ethernet/p2p_ethernet_input.c
   ethernet/p2p_ethernet_api.c
@@ -177,6 +152,8 @@ list(APPEND VNET_HEADERS
   ethernet/packet.h
   ethernet/types.def
   ethernet/sfp.h
+  ethernet/sfp_sff8472.h
+  ethernet/sfp_sff8636.h
   ethernet/p2p_ethernet.h
   ethernet/arp_packet.h
 )
@@ -459,6 +436,8 @@ list(APPEND VNET_HEADERS
   ip/punt.h
   ip/reass/ip4_sv_reass.h
   ip/reass/ip6_sv_reass.h
+  ip/reass/ip4_full_reass.h
+  ip/reass/ip6_full_reass.h
 )
 
 list(APPEND VNET_API_FILES
@@ -524,7 +503,9 @@ list(APPEND VNET_SOURCES
   crypto/cli.c
   crypto/config.c
   crypto/crypto.c
+  crypto/hash.c
   crypto/format.c
+  crypto/context.c
   crypto/main.c
   crypto/node.c
   crypto/crypto_api.c
@@ -532,6 +513,7 @@ list(APPEND VNET_SOURCES
 
 list(APPEND VNET_HEADERS
   crypto/crypto.h
+  crypto/hash.h
 )
 
 list(APPEND VNET_MULTIARCH_SOURCES crypto/node.c)
@@ -554,7 +536,6 @@ list(APPEND VNET_SOURCES
   ipsec/ipsec_spd_policy.c
   ipsec/ipsec_tun.c
   ipsec/ipsec_tun_in.c
-  ipsec/main.c
   ipsec/esp_format.c
   ipsec/esp_encrypt.c
   ipsec/esp_decrypt.c
@@ -605,11 +586,15 @@ list(APPEND VNET_SOURCES
   tcp/tcp_syn_filter4.c
   tcp/tcp_output.c
   tcp/tcp_input.c
+  tcp/tcp_loss.c
   tcp/tcp_newreno.c
   tcp/tcp_bt.c
   tcp/tcp_cli.c
   tcp/tcp_cubic.c
   tcp/tcp_debug.c
+  tcp/tcp_rack.c
+  tcp/tcp_tlp.c
+  tcp/tcp_bbr.c
   tcp/tcp_sack.c
   tcp/tcp_timer.c
   tcp/tcp.c
@@ -628,6 +613,10 @@ list(APPEND VNET_HEADERS
   tcp/tcp_cc.h
   tcp/tcp_debug.h
   tcp/tcp_inlines.h
+  tcp/tcp_loss.h
+  tcp/tcp_rack.h
+  tcp/tcp_tlp.h
+  tcp/tcp_bbr.h
   tcp/tcp_sack.h
   tcp/tcp_sdl.h
   tcp/tcp_types.h
@@ -675,29 +664,6 @@ list(APPEND VNET_API_FILES udp/udp.api)
 ##############################################################################
 list(APPEND VNET_HEADERS
   gre/packet.h
-)
-
-##############################################################################
-# Tunnel protocol: ipip
-##############################################################################
-list(APPEND VNET_SOURCES
-  ipip/ipip.c
-  ipip/node.c
-  ipip/sixrd.c
-  ipip/ipip_api.c
-  ipip/ipip_cli.c
-)
-
-list(APPEND VNET_MULTIARCH_SOURCES
-  ipip/node.c
-)
-
-list(APPEND VNET_HEADERS
-  ipip/ipip.h
-)
-
-list(APPEND VNET_API_FILES
-  ipip/ipip.api
 )
 
 ##############################################################################
@@ -894,8 +860,7 @@ list(APPEND VNET_SOURCES
   devices/virtio/pci.c
   devices/virtio/virtio.c
   devices/virtio/virtio_api.c
-  devices/virtio/virtio_pci_legacy.c
-  devices/virtio/virtio_pci_modern.c
+  devices/virtio/virtio_pci.c
   devices/virtio/virtio_pre_input.c
   devices/virtio/virtio_types_api.c
 )
@@ -905,8 +870,7 @@ list(APPEND VNET_HEADERS
   devices/virtio/virtio.h
   devices/virtio/virtio_buffering.h
   devices/virtio/virtio_std.h
-  devices/virtio/virtio_pci_legacy.h
-  devices/virtio/virtio_pci_modern.h
+  devices/virtio/virtio_pci.h
   devices/virtio/vhost_std.h
   devices/virtio/virtio_types_api.h
 )
@@ -928,18 +892,10 @@ list(APPEND VNET_API_FILES
 if("${CMAKE_SYSTEM_NAME}" STREQUAL "Linux")
 list(APPEND VNET_SOURCES
   dev/bus/platform.c
-  devices/tap/cli.c
-  devices/tap/tap.c
-  devices/tap/tapv2_api.c
 )
 
 list(APPEND VNET_HEADERS
   dev/bus/platform.h
-  devices/tap/tap.h
-)
-
-list(APPEND VNET_API_FILES
-  devices/tap/tapv2.api
 )
 endif()
 
@@ -978,6 +934,7 @@ list(APPEND VNET_SOURCES
   session/application_interface.c
   session/application_local.c
   session/application_namespace.c
+  session/application_crypto.c
   session/segment_manager.c
   session/session_api.c
   session/session_sdl.c
@@ -996,6 +953,7 @@ list(APPEND VNET_HEADERS
   session/application_eventing.h
   session/application_local.h
   session/application_namespace.h
+  session/application_crypto.h
   session/session_debug.h
   session/segment_manager.h
   session/mma_template.h
@@ -1020,7 +978,6 @@ list(APPEND VNET_HEADERS
   tls/tls_inlines.h
   tls/tls_record.h
   tls/tls_test.h
-  tls/tls_types.h
 )
 
 
@@ -1356,6 +1313,21 @@ list(APPEND VNET_HEADERS
 list(APPEND VNET_API_FILES teib/teib.api)
 
 ##############################################################################
+# TM
+##############################################################################
+
+list(APPEND VNET_SOURCES
+  tm/tm.c
+  tm/tm_api.c
+)
+
+list(APPEND VNET_HEADERS
+  tm/tm.h
+)
+
+list(APPEND VNET_API_FILES tm/tm.api)
+
+##############################################################################
 # ARP/ND
 ##############################################################################
 
@@ -1375,7 +1347,10 @@ list(APPEND VNET_API_FILES arp/arp.api)
 list (APPEND VNET_SOURCES
   ip6-nd/ip6_mld.c
   ip6-nd/ip6_nd.c
+  ip6-nd/ip6_dad.c
+  ip6-nd/ip6_dad_api.c
   ip6-nd/ip6_nd_api.c
+  ip6-nd/ip6_dad.api
   ip6-nd/ip6_nd_proxy.c
   ip6-nd/ip6_nd_mirror_proxy.c
   ip6-nd/ip6_ra.c
@@ -1385,11 +1360,62 @@ list (APPEND VNET_SOURCES
 
 list(APPEND VNET_HEADERS
   ip6-nd/ip6_nd.h
+  ip6-nd/ip6_dad.h
 )
 
 list(APPEND VNET_API_FILES
   ip6-nd/ip6_nd.api
+  ip6-nd/ip6_dad.api
   ip6-nd/rd_cp.api
+)
+
+##############################################################################
+# SFDP - StateFul Data Plane Infra
+##############################################################################
+list (APPEND VNET_SOURCES
+  sfdp/lookup/node.c
+  sfdp/lookup/icmp_error_node.c
+  sfdp/lookup/parser.c
+  sfdp/drop/node.c
+  sfdp/format.c
+  sfdp/sfdp.c
+  sfdp/service.c
+  sfdp/cli.c
+  sfdp/api.c
+  sfdp/timer/timer.c
+  sfdp/expiry/expiry.c
+  sfdp/expiry/expiry_cli.c
+  sfdp/callbacks.c
+)
+
+list (APPEND VNET_HEADERS
+  sfdp/sfdp.h
+  sfdp/callbacks.h
+  sfdp/service.h
+  sfdp/sfdp_funcs.h
+  sfdp/sfdp_types_funcs.h
+  sfdp/common.h
+  sfdp/lookup/sfdp_bihashes.h
+  sfdp/lookup/lookup.h
+  sfdp/lookup/lookup_common.h
+  sfdp/lookup/lookup_ip4.h
+  sfdp/lookup/lookup_ip6.h
+  sfdp/lookup/lookup_inlines.h
+  sfdp/lookup/parser.h
+  sfdp/lookup/parser_inlines.h
+  sfdp/timer/timer.h
+  sfdp/expiry/expiry.h
+)
+
+list (APPEND VNET_API_FILES
+  sfdp/sfdp_types.api
+  sfdp/sfdp.api
+)
+
+list (APPEND VNET_MULTIARCH_SOURCES
+  sfdp/lookup/node.c
+  sfdp/lookup/parser.c
+  sfdp/drop/node.c
 )
 
 ##############################################################################
@@ -1401,7 +1427,7 @@ add_vpp_library(vnet
   MULTIARCH_SOURCES ${VNET_MULTIARCH_SOURCES}
   INSTALL_HEADERS ${VNET_HEADERS}
   API_FILES ${VNET_API_FILES}
-  LINK_LIBRARIES vppinfra svm vlib
+  LINK_LIBRARIES vppinfra svm vlibapi vlibmemory vlib
   DEPENDS vpp_version_h api_headers
 )
 
@@ -1422,6 +1448,7 @@ add_vat_test_library(vnet
   session/session_test.c
   l2/l2_test.c
   ipsec/ipsec_test.c
+  tm/tm_test.c
 )
 
 ##############################################################################

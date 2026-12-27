@@ -5,7 +5,7 @@ import re
 import os
 
 from scapy.layers.inet import IP, ICMP, TCP, UDP
-from scapy.layers.ipsec import SecurityAssociation, ESP
+from scapy.layers.ipsec import SecurityAssociation, ESP, _ESPPlain
 from scapy.layers.l2 import Ether
 from scapy.packet import raw, Raw, Padding
 from scapy.layers.inet6 import (
@@ -362,7 +362,7 @@ class IpsecTra4(object):
         count = self.statistics.get_err_counter(hash_failed_node_name)
 
         if p.async_mode:
-            count += self.statistics.get_err_counter("/err/crypto-dispatch/bad-hmac")
+            count += self.statistics.get_err_counter("/err/crypto-deq/bad-hmac")
 
         return count
 
@@ -431,12 +431,10 @@ class IpsecTra4(object):
         self.send_and_expect(self.tra_if, pkts, self.tra_if, n_rx=n_rx)
         # this packet is one before the wrap
         pkts = [
-            (
-                Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
-                / p.scapy_tra_sa.encrypt(
-                    IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4) / ICMP(),
-                    seq_num=203,
-                )
+            Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
+            / p.scapy_tra_sa.encrypt(
+                IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4) / ICMP(),
+                seq_num=203,
             )
         ]
         recv_pkts = self.send_and_expect(self.tra_if, pkts, self.tra_if)
@@ -471,24 +469,20 @@ class IpsecTra4(object):
 
         # move the window over half way to a wrap
         pkts = [
-            (
-                Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
-                / p.scapy_tra_sa.encrypt(
-                    IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4) / ICMP(),
-                    seq_num=0x80000001,
-                )
+            Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
+            / p.scapy_tra_sa.encrypt(
+                IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4) / ICMP(),
+                seq_num=0x80000001,
             )
         ]
         recv_pkts = self.send_and_expect(self.tra_if, pkts, self.tra_if)
 
         # anti-replay will drop old packets, no anti-replay will not
         pkts = [
-            (
-                Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
-                / p.scapy_tra_sa.encrypt(
-                    IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4) / ICMP(),
-                    seq_num=0x44000001,
-                )
+            Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
+            / p.scapy_tra_sa.encrypt(
+                IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4) / ICMP(),
+                seq_num=0x44000001,
             )
         ]
 
@@ -507,13 +501,10 @@ class IpsecTra4(object):
 
             # send a packet that wraps the window for both AR and no AR
             pkts = [
-                (
-                    Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
-                    / p.scapy_tra_sa.encrypt(
-                        IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4)
-                        / ICMP(),
-                        seq_num=0x100000005,
-                    )
+                Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
+                / p.scapy_tra_sa.encrypt(
+                    IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4) / ICMP(),
+                    seq_num=0x100000005,
                 )
             ]
 
@@ -523,13 +514,10 @@ class IpsecTra4(object):
 
             # move the window forward to half way to the next wrap
             pkts = [
-                (
-                    Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
-                    / p.scapy_tra_sa.encrypt(
-                        IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4)
-                        / ICMP(),
-                        seq_num=0x180000005,
-                    )
+                Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
+                / p.scapy_tra_sa.encrypt(
+                    IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4) / ICMP(),
+                    seq_num=0x180000005,
                 )
             ]
 
@@ -539,13 +527,10 @@ class IpsecTra4(object):
             #  - AR: out of window and dropped
             #  - non-AR: accepted
             pkts = [
-                (
-                    Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
-                    / p.scapy_tra_sa.encrypt(
-                        IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4)
-                        / ICMP(),
-                        seq_num=0x170000005,
-                    )
+                Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
+                / p.scapy_tra_sa.encrypt(
+                    IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4) / ICMP(),
+                    seq_num=0x170000005,
                 )
             ]
 
@@ -559,13 +544,10 @@ class IpsecTra4(object):
             #  - non-AR: considered a wrap, but since it's not a wrap
             #    it won't decrpyt and so will be dropped
             pkts = [
-                (
-                    Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
-                    / p.scapy_tra_sa.encrypt(
-                        IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4)
-                        / ICMP(),
-                        seq_num=0x130000005,
-                    )
+                Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
+                / p.scapy_tra_sa.encrypt(
+                    IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4) / ICMP(),
+                    seq_num=0x130000005,
                 )
             ]
 
@@ -577,13 +559,10 @@ class IpsecTra4(object):
             #  - non-AR: not considered a wrap, so won't decrypt
             p.scapy_tra_sa.seq_num = 0x260000005
             pkts = [
-                (
-                    Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
-                    / p.scapy_tra_sa.encrypt(
-                        IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4)
-                        / ICMP(),
-                        seq_num=0x260000005,
-                    )
+                Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
+                / p.scapy_tra_sa.encrypt(
+                    IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4) / ICMP(),
+                    seq_num=0x260000005,
                 )
             ]
             if ar_on:
@@ -622,13 +601,11 @@ class IpsecTra4(object):
                 self.send_and_expect(self.tra_if, pkts, self.tra_if)
 
                 pkts = [
-                    (
-                        Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
-                        / p.scapy_tra_sa.encrypt(
-                            IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4)
-                            / ICMP(),
-                            seq_num=0x260000005,
-                        )
+                    Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
+                    / p.scapy_tra_sa.encrypt(
+                        IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4)
+                        / ICMP(),
+                        seq_num=0x260000005,
                     )
                 ]
                 self.send_and_expect(self.tra_if, pkts, self.tra_if)
@@ -1854,6 +1831,56 @@ class IpsecTra4(object):
         else:
             self._verify_tra_anti_replay_algorithm_no_esn()
 
+    def verify_tra_corrupted_esp_footer(self):
+        """
+        Verify that an ESP packet whose decrypted pad_length exceeds the buffer
+        is dropped with ESP_DECRYPT_ERROR_NO_TAIL_SPACE.
+
+        The packet is built by invoking the Scapy crypto/auth primitives
+        directly so that pad_length=0xFF is encrypted and MACed with the real
+        SA keys.  VPP therefore passes both the integrity check and decryption,
+        and only fails at the post-crypto footer bound check.
+        """
+        if self.encryption_type != ESP:
+            self.skipTest("test requires ESP")
+
+        p = self.params[socket.AF_INET]
+
+        corrupted_node_name = "/err/%s/no_tail_space" % self.tra4_decrypt_node_name[0]
+        corrupted_count = self.statistics.get_err_counter(corrupted_node_name)
+
+        # Build an ESP packet whose plaintext footer has pad_length=0xFF.
+        # Use the real SA keys so auth and decryption pass; only the post-crypto
+        # bound check (pad_length + tail_base > buffer_length) will fire.
+        sa = p.scapy_tra_sa
+        crypt_key = mk_scapy_crypt_key(p)
+        inner = IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4) / ICMP()
+        # Build 5 packets with distinct sequence numbers so anti-replay does not
+        # drop duplicates before the footer bound check fires.
+        # For each: pad() for block alignment, overwrite padlen=0xFF, encrypt,
+        # sign. VPP passes auth and decryption then fails the post-crypto check.
+        pkts = []
+        for seq in range(1, 6):
+            esp = _ESPPlain(
+                spi=p.scapy_tra_spi, seq=seq, iv=sa.crypt_algo.generate_iv()
+            )
+            esp.data = raw(inner)
+            esp.nh = socket.IPPROTO_IP
+            esp = sa.crypt_algo.pad(esp)
+            esp.padlen = 0xFF
+            esp = sa.crypt_algo.encrypt(sa, esp, crypt_key)
+            sa.auth_algo.sign(esp, p.auth_key)
+            pkts.append(
+                Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
+                / IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4)
+                / esp
+            )
+
+        self.send_and_assert_no_replies(self.tra_if, pkts, timeout=0.2)
+
+        corrupted_count += 5
+        self.assert_error_counter_equal(corrupted_node_name, corrupted_count)
+
 
 @unittest.skipIf(
     "ping" in config.excluded_plugins, "Exclude tests requiring Ping plugin"
@@ -1876,6 +1903,10 @@ class IpsecTra4Tests(IpsecTra4):
     def test_tra_basic(self, count=1):
         """ipsec v4 transport basic test"""
         self.verify_tra_basic4(count=1)
+
+    def test_tra_corrupted_esp_footer(self):
+        """ipsec v4 transport corrupted ESP footer pad length test"""
+        self.verify_tra_corrupted_esp_footer()
 
     def test_tra_burst(self):
         """ipsec v4 transport burst test"""
@@ -2994,10 +3025,8 @@ class SpdFlowCacheTemplate(IPSecIPv4Fwd):
                 "ipv4-inbound-spd-flow-cache-entries: (.*)", show_ipsec_reply, re.DOTALL
             )
         if regex_match is None:
-            raise Exception(
-                "Unable to find spd flow cache entries \
-                in 'show ipsec spd' CLI output - regex failed to match"
-            )
+            raise Exception("Unable to find spd flow cache entries \
+                in 'show ipsec spd' CLI output - regex failed to match")
         else:
             try:
                 num_entries = int(regex_match.group(1))

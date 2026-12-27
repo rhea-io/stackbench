@@ -1,18 +1,5 @@
-/*
- *------------------------------------------------------------------
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2022 Intel and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
  */
 
 #ifndef IPSEC_SPD_FP_LOOKUP_H
@@ -32,22 +19,19 @@ single_rule_out_match_5tuple (ipsec_policy_t *policy, ipsec_fp_5tuple_t *match)
 
   if (!policy->is_ipv6)
     {
-      if (PREDICT_FALSE (
-	    clib_net_to_host_u32 (match->laddr.as_u32) <
-	    clib_net_to_host_u32 (policy->laddr.start.ip4.as_u32)))
+      u32 lah = clib_net_to_host_u32 (match->laddr.as_u32);
+      u32 rah = clib_net_to_host_u32 (match->raddr.as_u32);
+
+      if (PREDICT_FALSE (lah < clib_net_to_host_u32 (policy->laddr.start.ip4.as_u32)))
 	return (0);
 
-      if (PREDICT_FALSE (clib_net_to_host_u32 (match->laddr.as_u32) >
-			 clib_net_to_host_u32 (policy->laddr.stop.ip4.as_u32)))
+      if (PREDICT_FALSE (lah > clib_net_to_host_u32 (policy->laddr.stop.ip4.as_u32)))
 	return (0);
 
-      if (PREDICT_FALSE (
-	    clib_net_to_host_u32 (match->raddr.as_u32) <
-	    clib_net_to_host_u32 (policy->raddr.start.ip4.as_u32)))
+      if (PREDICT_FALSE (rah < clib_net_to_host_u32 (policy->raddr.start.ip4.as_u32)))
 	return (0);
 
-      if (PREDICT_FALSE (clib_net_to_host_u32 (match->raddr.as_u32) >
-			 clib_net_to_host_u32 (policy->raddr.stop.ip4.as_u32)))
+      if (PREDICT_FALSE (rah > clib_net_to_host_u32 (policy->raddr.stop.ip4.as_u32)))
 	return (0);
     }
   else
@@ -96,7 +80,7 @@ single_rule_out_match_5tuple (ipsec_policy_t *policy, ipsec_fp_5tuple_t *match)
 static_always_inline int
 single_rule_in_match_5tuple (ipsec_policy_t *policy, ipsec_fp_5tuple_t *match)
 {
-  u32 da, sa;
+  u32 dah, sah;
 
   if (policy->policy == IPSEC_POLICY_ACTION_PROTECT)
     {
@@ -109,13 +93,13 @@ single_rule_in_match_5tuple (ipsec_policy_t *policy, ipsec_fp_5tuple_t *match)
 	{
 	  if (!policy->is_ipv6)
 	    {
-	      da = clib_net_to_host_u32 (match->laddr.as_u32);
-	      sa = clib_net_to_host_u32 (match->raddr.as_u32);
+	      dah = clib_net_to_host_u32 (match->laddr.as_u32);
+	      sah = clib_net_to_host_u32 (match->raddr.as_u32);
 
-	      if (da != clib_net_to_host_u32 (s->tunnel.t_dst.ip.ip4.as_u32))
+	      if (dah != clib_net_to_host_u32 (s->tunnel.t_dst.ip.ip4.as_u32))
 		return (0);
 
-	      if (sa != clib_net_to_host_u32 (s->tunnel.t_src.ip.ip4.as_u32))
+	      if (sah != clib_net_to_host_u32 (s->tunnel.t_src.ip.ip4.as_u32))
 		return (0);
 	    }
 	  else
@@ -133,19 +117,19 @@ single_rule_in_match_5tuple (ipsec_policy_t *policy, ipsec_fp_5tuple_t *match)
 	{
 	  if (!policy->is_ipv6)
 	    {
-	      da = clib_net_to_host_u32 (match->laddr.as_u32);
-	      sa = clib_net_to_host_u32 (match->raddr.as_u32);
+	      dah = clib_net_to_host_u32 (match->laddr.as_u32);
+	      sah = clib_net_to_host_u32 (match->raddr.as_u32);
 
-	      if (sa < clib_net_to_host_u32 (policy->raddr.start.ip4.as_u32))
+	      if (sah < clib_net_to_host_u32 (policy->raddr.start.ip4.as_u32))
 		return (0);
 
-	      if (sa > clib_net_to_host_u32 (policy->raddr.stop.ip4.as_u32))
+	      if (sah > clib_net_to_host_u32 (policy->raddr.stop.ip4.as_u32))
 		return (0);
 
-	      if (da < clib_net_to_host_u32 (policy->laddr.start.ip4.as_u32))
+	      if (dah < clib_net_to_host_u32 (policy->laddr.start.ip4.as_u32))
 		return (0);
 
-	      if (da > clib_net_to_host_u32 (policy->laddr.stop.ip4.as_u32))
+	      if (dah > clib_net_to_host_u32 (policy->laddr.stop.ip4.as_u32))
 		return (0);
 	    }
 	  else
@@ -172,19 +156,19 @@ single_rule_in_match_5tuple (ipsec_policy_t *policy, ipsec_fp_5tuple_t *match)
     {
       if (!policy->is_ipv6)
 	{
-	  da = clib_net_to_host_u32 (match->laddr.as_u32);
-	  sa = clib_net_to_host_u32 (match->raddr.as_u32);
+	  dah = clib_net_to_host_u32 (match->laddr.as_u32);
+	  sah = clib_net_to_host_u32 (match->raddr.as_u32);
 
-	  if (sa < clib_net_to_host_u32 (policy->raddr.start.ip4.as_u32))
+	  if (sah < clib_net_to_host_u32 (policy->raddr.start.ip4.as_u32))
 	    return (0);
 
-	  if (sa > clib_net_to_host_u32 (policy->raddr.stop.ip4.as_u32))
+	  if (sah > clib_net_to_host_u32 (policy->raddr.stop.ip4.as_u32))
 	    return (0);
 
-	  if (da < clib_net_to_host_u32 (policy->laddr.start.ip4.as_u32))
+	  if (dah < clib_net_to_host_u32 (policy->laddr.start.ip4.as_u32))
 	    return (0);
 
-	  if (da > clib_net_to_host_u32 (policy->laddr.stop.ip4.as_u32))
+	  if (dah > clib_net_to_host_u32 (policy->laddr.stop.ip4.as_u32))
 	    return (0);
 	}
       else

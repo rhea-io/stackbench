@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef __included_nat44_ed_h__
@@ -32,8 +22,8 @@
 
 #include <nat/lib/lib.h>
 
-/* default number of worker handoff frame queue elements */
-#define NAT_FQ_NELTS_DEFAULT 64
+/* Default NAT handoff queue size in buffer indices. */
+#define NAT_HQ_SIZE_DEFAULT 8192
 
 /* number of attempts to get a port for ED overloading algorithm, if rolling
  * a dice this many times doesn't produce a free port, it's treated
@@ -557,7 +547,7 @@ typedef struct snat_main_s
   /* Randomize port allocation order */
   u32 random_seed;
 
-  /* Worker handoff frame-queue index */
+  /* Worker handoff queue index */
   u32 fq_in2out_index;
   u32 fq_in2out_output_index;
   u32 fq_out2in_index;
@@ -631,8 +621,8 @@ typedef struct snat_main_s
   fib_source_t fib_src_hi;
   fib_source_t fib_src_low;
 
-  /* number of worker handoff frame queue elements */
-  u32 frame_queue_nelts;
+  /* Worker handoff queue size. */
+  u32 handoff_queue_size;
 
   /* nat44 plugin enabled */
   u8 enabled;
@@ -928,7 +918,7 @@ void nat44_addresses_free (snat_address_t **addresses);
 
 void nat44_ed_sessions_clear ();
 
-int nat44_ed_set_frame_queue_nelts (u32 frame_queue_nelts);
+int nat44_ed_set_handoff_queue_size (u32 handoff_queue_size);
 
 void nat_6t_l3_l4_csum_calc (nat_6t_flow_t *f);
 
@@ -971,10 +961,3 @@ nat_translation_error_e nat_6t_flow_buf_translate_o2i (
   nat_6t_flow_t *f, ip_protocol_t proto, int is_output_feature);
 
 #endif /* __included_nat44_ed_h__ */
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

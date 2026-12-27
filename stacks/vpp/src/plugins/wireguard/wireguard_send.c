@@ -1,17 +1,6 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Doc.ai and/or its affiliates.
  * Copyright (c) 2020 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/vnet.h>
@@ -239,8 +228,7 @@ wg_send_handshake_from_mt (u32 peer_idx, bool is_retry)
     {
       handshake = true;
       __atomic_store_n (&peer->handshake_is_sent, handshake, __ATOMIC_RELEASE);
-      vl_api_rpc_call_main_thread (wg_send_handshake_thread_fn, (u8 *) &a,
-				   sizeof (a));
+      vlib_rpc_call_main_thread (wg_send_handshake_thread_fn, (u8 *) &a, sizeof (a));
     }
 }
 
@@ -373,11 +361,3 @@ wg_send_handshake_cookie (vlib_main_t *vm, u32 sender_index,
 
   return true;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

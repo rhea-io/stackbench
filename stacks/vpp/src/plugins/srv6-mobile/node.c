@@ -1,17 +1,7 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2019 Arrcus Inc and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #include <vlib/vlib.h>
 #include <vnet/vnet.h>
 #include <vppinfra/error.h>
@@ -374,7 +364,7 @@ VLIB_NODE_FN (srv6_end_m_gtp4_e)
 
 	  len0 = vlib_buffer_length_in_chain (vm, b0);
 
-	  if ((ip6srv0->ip.protocol == IPPROTO_IPV6_ROUTE &&
+	  if ((ip6srv0->ip.protocol == IP_PROTOCOL_IPV6_ROUTE &&
 	       len0 <
 		 sizeof (ip6srv_combo_header_t) + ip6srv0->sr.length * 8) ||
 	      (len0 < sizeof (ip6_header_t)))
@@ -402,7 +392,7 @@ VLIB_NODE_FN (srv6_end_m_gtp4_e)
 	      void *p;
 	      uword plen;
 
-	      if (ip6srv0->ip.protocol == IPPROTO_IPV6_ROUTE)
+	      if (ip6srv0->ip.protocol == IP_PROTOCOL_IPV6_ROUTE)
 		{
 		  tag = ip6srv0->sr.tag;
 		}
@@ -513,7 +503,7 @@ VLIB_NODE_FN (srv6_end_m_gtp4_e)
 		    }
 		}
 
-	      if (ip6srv0->ip.protocol == IPPROTO_IPV6_ROUTE)
+	      if (ip6srv0->ip.protocol == IP_PROTOCOL_IPV6_ROUTE)
 		{
 		  vlib_buffer_advance (b0,
 				       (word) sizeof (ip6srv_combo_header_t) +
@@ -1384,7 +1374,7 @@ VLIB_NODE_FN (srv6_end_m_gtp6_e)
 
 	  len0 = vlib_buffer_length_in_chain (vm, b0);
 
-	  if ((ip6srv0->ip.protocol != IPPROTO_IPV6_ROUTE) ||
+	  if ((ip6srv0->ip.protocol != IP_PROTOCOL_IPV6_ROUTE) ||
 	      (len0 < sizeof (ip6srv_combo_header_t) + 8 * ip6srv0->sr.length))
 	    {
 	      next0 = SRV6_END_M_GTP6_E_NEXT_DROP;
@@ -3181,11 +3171,3 @@ VLIB_REGISTER_NODE (srv6_t_m_gtp4_dt) =
   [SRV6_T_M_GTP4_DT_NEXT_LOOKUP4] = "ip4-lookup",
   [SRV6_T_M_GTP4_DT_NEXT_LOOKUP6] = "ip6-lookup",}
 ,};
-
-/*
-* fd.io coding-style-patch-verification: ON
-*
-* Local Variables:
-* eval: (c-set-style "gnu")
-* End:
-*/

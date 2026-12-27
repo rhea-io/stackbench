@@ -1,19 +1,8 @@
-/*
- * l2_input.c : layer 2 input packet processing
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2013 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
+/* l2_input.c : layer 2 input packet processing */
 
 #include <vlib/vlib.h>
 #include <vnet/vnet.h>
@@ -226,6 +215,12 @@ classify_and_dispatch (l2input_main_t * msm, vlib_buffer_t * b0, u16 * next0)
   /* save for next feature graph nodes */
   vnet_buffer (b0)->l2.feature_bitmap = feature_bitmap;
 
+  /* force drop if feature_bitmap is 0 */
+  if (PREDICT_FALSE (feature_bitmap == 0))
+    {
+      feature_bitmap = L2INPUT_FEAT_DROP;
+    }
+
   /* Determine the next node */
   *next0 = feat_bitmap_get_next_node_index (msm->feat_next_node_index,
 					    feature_bitmap);
@@ -387,11 +382,3 @@ VLIB_REGISTER_NODE (l2input_node) = {
        [L2INPUT_NEXT_DROP]  = "error-drop",
   },
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

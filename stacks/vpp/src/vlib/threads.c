@@ -1,17 +1,8 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #define _GNU_SOURCE
 
 #include <signal.h>
@@ -38,6 +29,40 @@ vl (void *p)
 
 vlib_worker_thread_t *vlib_worker_threads;
 vlib_thread_main_t vlib_thread_main;
+static f64 barrier_sync_timeout = BARRIER_SYNC_TIMEOUT;
+
+void
+vlib_worker_thread_register_one_time_release_fn (vlib_worker_thread_one_time_release_fn_t *fn,
+						 uword arg)
+{
+  vlib_global_main_t *vgm = vlib_get_global_main ();
+  vlib_worker_thread_one_time_release_fn_elt_t *elt;
+
+  ASSERT (fn);
+
+  elt = clib_mem_alloc_no_fail (sizeof (*elt));
+  elt[0] = (vlib_worker_thread_one_time_release_fn_elt_t){
+    .fn = fn,
+    .arg = arg,
+  };
+
+  elt->next = __atomic_exchange_n (&vgm->worker_thread_one_time_release_fns, elt, __ATOMIC_ACQ_REL);
+}
+
+static void
+vlib_worker_thread_call_one_time_release_fns (vlib_main_t *vm, vlib_global_main_t *vgm)
+{
+  vlib_worker_thread_one_time_release_fn_elt_t *rfn, *rfn_next;
+  rfn = vgm->worker_thread_one_time_release_fns;
+  vgm->worker_thread_one_time_release_fns = 0;
+  while (rfn)
+    {
+      rfn_next = rfn->next;
+      rfn->fn (vm, rfn->arg);
+      clib_mem_free (rfn);
+      rfn = rfn_next;
+    }
+}
 
 /*
  * Barrier tracing can be enabled on a normal build to collect information
@@ -52,6 +77,8 @@ barrier_trace_sync (f64 t_entry, f64 t_open, f64 t_closed)
   if (!vlib_worker_threads->barrier_elog_enabled)
     return;
 
+  vlib_worker_thread_t *w = vlib_worker_threads + vlib_get_thread_index ();
+
   ELOG_TYPE_DECLARE (e) = {
     .format = "bar-trace-%s-#%d",
     .format_args = "T4i4",
@@ -62,9 +89,9 @@ barrier_trace_sync (f64 t_entry, f64 t_open, f64 t_closed)
     u32 caller, count, t_entry, t_open, t_closed;
   } *ed = 0;
 
-  ed = ELOG_DATA (&vlib_global_main.elog_main, e);
+  ed = ELOG_TRACK_DATA (vlib_get_elog_main (), e, w->elog_track);
   ed->count = (int) vlib_worker_threads[0].barrier_sync_count;
-  ed->caller = elog_string (&vlib_global_main.elog_main,
+  ed->caller = elog_string (vlib_get_elog_main (),
 			    (char *) vlib_worker_threads[0].barrier_caller);
   ed->t_entry = (int) (1000000.0 * t_entry);
   ed->t_open = (int) (1000000.0 * t_open);
@@ -77,6 +104,8 @@ barrier_trace_sync_rec (f64 t_entry)
   if (!vlib_worker_threads->barrier_elog_enabled)
     return;
 
+  vlib_worker_thread_t *w = vlib_worker_threads + vlib_get_thread_index ();
+
   ELOG_TYPE_DECLARE (e) = {
     .format = "bar-syncrec-%s-#%d",
     .format_args = "T4i4",
@@ -87,9 +116,9 @@ barrier_trace_sync_rec (f64 t_entry)
     u32 caller, depth;
   } *ed = 0;
 
-  ed = ELOG_DATA (&vlib_global_main.elog_main, e);
+  ed = ELOG_TRACK_DATA (vlib_get_elog_main (), e, w->elog_track);
   ed->depth = (int) vlib_worker_threads[0].recursion_level - 1;
-  ed->caller = elog_string (&vlib_global_main.elog_main,
+  ed->caller = elog_string (vlib_get_elog_main (),
 			    (char *) vlib_worker_threads[0].barrier_caller);
 }
 
@@ -98,6 +127,9 @@ barrier_trace_release_rec (f64 t_entry)
 {
   if (!vlib_worker_threads->barrier_elog_enabled)
     return;
+
+  vlib_main_t *vm = vlib_get_main ();
+  vlib_worker_thread_t *w = vlib_worker_threads + vm->thread_index;
 
   ELOG_TYPE_DECLARE (e) = {
     .format = "bar-relrrec-#%d",
@@ -109,7 +141,7 @@ barrier_trace_release_rec (f64 t_entry)
     u32 depth;
   } *ed = 0;
 
-  ed = ELOG_DATA (&vlib_global_main.elog_main, e);
+  ed = ELOG_TRACK_DATA (vlib_get_elog_main (), e, w->elog_track);
   ed->depth = (int) vlib_worker_threads[0].recursion_level;
 }
 
@@ -118,6 +150,8 @@ barrier_trace_release (f64 t_entry, f64 t_closed_total, f64 t_update_main)
 {
   if (!vlib_worker_threads->barrier_elog_enabled)
     return;
+
+  vlib_worker_thread_t *w = vlib_worker_threads + vlib_get_thread_index ();
 
   ELOG_TYPE_DECLARE (e) = {
     .format = "bar-rel-#%d-e%d-u%d-t%d",
@@ -129,7 +163,7 @@ barrier_trace_release (f64 t_entry, f64 t_closed_total, f64 t_update_main)
     u32 count, t_entry, t_update_main, t_closed_total;
   } *ed = 0;
 
-  ed = ELOG_DATA (&vlib_global_main.elog_main, e);
+  ed = ELOG_TRACK_DATA (vlib_get_elog_main (), e, w->elog_track);
   ed->t_entry = (int) (1000000.0 * t_entry);
   ed->t_update_main = (int) (1000000.0 * t_update_main);
   ed->t_closed_total = (int) (1000000.0 * t_closed_total);
@@ -307,11 +341,6 @@ vlib_thread_init (vlib_main_t * vm)
       tr->first_index = first_index;
       first_index += tr->count;
       n_vlib_mains += (tr->no_data_structure_clone == 0) ? tr->count : 0;
-      if (n_vlib_mains >= FRAME_QUEUE_MAX_NELTS)
-	return clib_error_return (0,
-				  "configured amount of workers %u is"
-				  " greater than VPP_MAX_WORKERS (%u)",
-				  n_vlib_mains, FRAME_QUEUE_MAX_NELTS);
 
       /* construct coremask */
       if (tr->use_pthreads || !tr->count)
@@ -385,26 +414,6 @@ vlib_thread_init (vlib_main_t * vm)
   return 0;
 }
 
-vlib_frame_queue_t *
-vlib_frame_queue_alloc (int nelts)
-{
-  vlib_frame_queue_t *fq;
-
-  fq = clib_mem_alloc_aligned (sizeof (*fq), CLIB_CACHE_LINE_BYTES);
-  clib_memset (fq, 0, sizeof (*fq));
-  fq->nelts = nelts;
-  fq->vector_threshold = 2 * VLIB_FRAME_SIZE;
-  vec_validate_aligned (fq->elts, nelts - 1, CLIB_CACHE_LINE_BYTES);
-
-  if (nelts & (nelts - 1))
-    {
-      fformat (stderr, "FATAL: nelts MUST be a power of 2\n");
-      abort ();
-    }
-
-  return (fq);
-}
-
 void vl_msg_api_handler_no_free (void *) __attribute__ ((weak));
 void
 vl_msg_api_handler_no_free (void *v)
@@ -474,6 +483,7 @@ vlib_worker_thread_bootstrap_fn (void *arg)
   w->thread_id = pthread_self ();
 
   __os_thread_index = w - vlib_worker_threads;
+  clib_mem_thread_init ();
 
   if (CLIB_DEBUG > 0)
     {
@@ -518,36 +528,13 @@ vlib_get_thread_core_numa (vlib_worker_thread_t * w, unsigned cpu_id)
 static clib_error_t *
 vlib_launch_thread_int (void *fp, vlib_worker_thread_t * w, unsigned cpu_id)
 {
-  clib_mem_main_t *mm = &clib_mem_main;
-  vlib_thread_main_t *tm = &vlib_thread_main;
   pthread_t worker;
   pthread_attr_t attr;
   cpu_set_t cpuset;
   void *(*fp_arg) (void *) = fp;
-  void *numa_heap;
 
   w->cpu_id = cpu_id;
   vlib_get_thread_core_numa (w, cpu_id);
-
-  /* Set up NUMA-bound heap if indicated */
-  if (mm->per_numa_mheaps[w->numa_id] == 0)
-    {
-      /* If the user requested a NUMA heap, create it... */
-      if (tm->numa_heap_size)
-	{
-	  clib_mem_set_numa_affinity (w->numa_id, 1 /* force */ );
-	  numa_heap = clib_mem_create_heap (0 /* DIY */ , tm->numa_heap_size,
-					    1 /* is_locked */ ,
-					    "numa %u heap", w->numa_id);
-	  clib_mem_set_default_numa_affinity ();
-	  mm->per_numa_mheaps[w->numa_id] = numa_heap;
-	}
-      else
-	{
-	  /* Or, use the main heap */
-	  mm->per_numa_mheaps[w->numa_id] = w->thread_mheap;
-	}
-    }
 
       CPU_ZERO (&cpuset);
       CPU_SET (cpu_id, &cpuset);
@@ -586,7 +573,7 @@ start_workers (vlib_main_t * vm)
   u32 n_vlib_mains = tm->n_vlib_mains;
   u32 worker_thread_index;
   u32 stats_err_entry_index = fvm->error_main.stats_err_entry_index;
-  clib_mem_heap_t *main_heap = clib_mem_get_per_cpu_heap ();
+  clib_mem_heap_t *main_heap = clib_mem_get_heap ();
   vlib_stats_register_mem_heap (main_heap);
 
   vec_reset_length (vlib_worker_threads);
@@ -602,9 +589,9 @@ start_workers (vlib_main_t * vm)
       vlib_set_thread_name ((char *) w->name);
     }
 
-  vgm->elog_main.lock =
+  vgm->elog_main->lock =
     clib_mem_alloc_aligned (CLIB_CACHE_LINE_BYTES, CLIB_CACHE_LINE_BYTES);
-  vgm->elog_main.lock[0] = 0;
+  vgm->elog_main->lock[0] = 0;
 
   clib_callback_data_init (&vm->vlib_node_runtime_perf_callbacks,
 			   &vm->worker_thread_main_loop_callback_lock);
@@ -1141,6 +1128,8 @@ cpu_config (vlib_main_t * vm, unformat_input_t * input)
 	;
       else if (unformat (input, "main-core %u", &tm->main_lcore))
 	;
+      else if (unformat (input, "barrier-timeout %f", &barrier_sync_timeout))
+	;
       else if (unformat (input, "skip-cores %u", &tm->skip_cores))
 	;
       else if (unformat (input, "relative"))
@@ -1203,6 +1192,9 @@ cpu_config (vlib_main_t * vm, unformat_input_t * input)
   if (use_corelist && tm->main_lcore == ~0)
     return clib_error_return (0, "main-core must be specified when using "
 				 "corelist-* or coremask-* attribute");
+
+  if (barrier_sync_timeout <= 0)
+    return clib_error_return (0, "barrier-timeout must be greater than zero");
 
   if (tm->skip_cores != 0 && tm->main_lcore == ~0)
     return clib_error_return (
@@ -1301,7 +1293,7 @@ vlib_worker_thread_initial_barrier_sync_and_release (vlib_main_t * vm)
   if (count == 0)
     return;
 
-  deadline = now + BARRIER_SYNC_TIMEOUT;
+  deadline = now + barrier_sync_timeout;
   *vlib_worker_threads->wait_at_barrier = 1;
   while (*vlib_worker_threads->workers_at_barrier != count)
     {
@@ -1405,7 +1397,7 @@ vlib_worker_thread_barrier_sync_int (vlib_main_t * vm, const char *func_name)
   t_open = now - vm->barrier_epoch;
   vm->barrier_epoch = now;
 
-  deadline = now + BARRIER_SYNC_TIMEOUT;
+  deadline = now + barrier_sync_timeout;
 
   __atomic_store_n (vlib_worker_threads->wait_at_barrier, 1, __ATOMIC_RELEASE);
 
@@ -1440,7 +1432,10 @@ vlib_worker_thread_barrier_release (vlib_main_t * vm)
   int refork_needed = 0;
 
   if (vlib_get_n_threads () < 2)
-    return;
+    {
+      vlib_worker_thread_call_one_time_release_fns (vm, vgm);
+      return;
+    }
 
   ASSERT (vlib_get_thread_index () == 0);
 
@@ -1476,7 +1471,9 @@ vlib_worker_thread_barrier_release (vlib_main_t * vm)
       t_update_main = now - vm->barrier_epoch;
     }
 
-  deadline = now + BARRIER_SYNC_TIMEOUT;
+  vlib_worker_thread_call_one_time_release_fns (vm, vgm);
+
+  deadline = now + barrier_sync_timeout;
 
   /*
    * Note when we let go of the barrier.
@@ -1501,7 +1498,7 @@ vlib_worker_thread_barrier_release (vlib_main_t * vm)
     {
       now = vlib_time_now (vm);
 
-      deadline = now + BARRIER_SYNC_TIMEOUT;
+      deadline = now + barrier_sync_timeout;
 
       while (*vlib_worker_threads->node_reforks_required > 0)
 	{
@@ -1616,7 +1613,13 @@ vlib_worker_wait_one_loop (void)
   for (ii = 1; ii < vec_len (counts); ii++)
     {
       while (counts[ii] == vgm->vlib_mains[ii]->main_loop_count)
-	CLIB_PAUSE ();
+	{
+	  /* worker sync requested, vlib_worker_sync_rpc probably pending
+	   * so at least one worker cannot make any progress */
+	  if (vlib_worker_threads->wait_before_barrier)
+	    break;
+	  CLIB_PAUSE ();
+	}
     }
 
   vec_free (counts);
@@ -1636,56 +1639,6 @@ vlib_worker_flush_pending_rpc_requests (vlib_main_t *vm)
   clib_spinlock_unlock_if_init (&vm_global->pending_rpc_lock);
 }
 
-extern clib_march_fn_registration
-  *vlib_frame_queue_dequeue_with_aux_fn_march_fn_registrations;
-extern clib_march_fn_registration
-  *vlib_frame_queue_dequeue_fn_march_fn_registrations;
-u32
-vlib_frame_queue_main_init (u32 node_index, u32 frame_queue_nelts)
-{
-  vlib_thread_main_t *tm = vlib_get_thread_main ();
-  vlib_main_t *vm = vlib_get_main ();
-  vlib_frame_queue_main_t *fqm;
-  vlib_frame_queue_t *fq;
-  vlib_node_t *node;
-  int i;
-  u32 num_threads;
-
-  if (frame_queue_nelts == 0)
-    frame_queue_nelts = FRAME_QUEUE_MAX_NELTS;
-
-  num_threads = 1 /* main thread */  + tm->n_threads;
-  ASSERT (frame_queue_nelts >= 8 + num_threads);
-
-  vec_add2 (tm->frame_queue_mains, fqm, 1);
-
-  node = vlib_get_node (vm, fqm->node_index);
-  ASSERT (node);
-  if (node->aux_offset)
-    {
-      fqm->frame_queue_dequeue_fn =
-	CLIB_MARCH_FN_VOID_POINTER (vlib_frame_queue_dequeue_with_aux_fn);
-    }
-  else
-    {
-      fqm->frame_queue_dequeue_fn =
-	CLIB_MARCH_FN_VOID_POINTER (vlib_frame_queue_dequeue_fn);
-    }
-
-  fqm->node_index = node_index;
-  fqm->frame_queue_nelts = frame_queue_nelts;
-
-  vec_validate (fqm->vlib_frame_queues, tm->n_vlib_mains - 1);
-  vec_set_len (fqm->vlib_frame_queues, 0);
-  for (i = 0; i < tm->n_vlib_mains; i++)
-    {
-      fq = vlib_frame_queue_alloc (frame_queue_nelts);
-      vec_add1 (fqm->vlib_frame_queues, fq);
-    }
-
-  return (fqm - tm->frame_queue_mains);
-}
-
 void
 vlib_process_signal_event_mt_helper (vlib_process_signal_event_mt_args_t *
 				     args)
@@ -1695,18 +1648,91 @@ vlib_process_signal_event_mt_helper (vlib_process_signal_event_mt_args_t *
 			     args->type_opaque, args->data);
 }
 
-void *rpc_call_main_thread_cb_fn;
+typedef struct
+{
+  void (*callback) (void *);
+  u32 arg_size;
+  u8 data[];
+} vlib_main_thread_rpc_t;
+
+static uword *vlib_pending_main_thread_rpcs;
+static uword *vlib_processing_main_thread_rpcs;
+static clib_spinlock_t vlib_pending_main_thread_rpcs_lock;
+
+static_always_inline void
+vlib_rpc_call_main_thread_inline (void *callback, u8 *args, u32 arg_size, u8 force_rpc)
+{
+  vlib_main_t *vm;
+  vlib_main_thread_rpc_t *rpc;
+  void (*fp) (void *);
+
+  vm = vlib_get_main ();
+  fp = callback;
+  if (!fp)
+    {
+      clib_warning ("rpc NULL function pointer");
+      return;
+    }
+
+  if (!force_rpc && vlib_get_thread_index () == 0)
+    {
+      vlib_worker_thread_barrier_sync (vm);
+      fp (args);
+      vlib_worker_thread_barrier_release (vm);
+      return;
+    }
+
+  rpc = clib_mem_alloc (sizeof (*rpc) + arg_size);
+  rpc->callback = fp;
+  rpc->arg_size = arg_size;
+  if (arg_size)
+    clib_memcpy_fast (rpc->data, args, arg_size);
+
+  clib_spinlock_lock_if_init (&vlib_pending_main_thread_rpcs_lock);
+  vec_add1 (vlib_pending_main_thread_rpcs, pointer_to_uword (rpc));
+  clib_spinlock_unlock_if_init (&vlib_pending_main_thread_rpcs_lock);
+}
 
 void
 vlib_rpc_call_main_thread (void *callback, u8 * args, u32 arg_size)
 {
-  if (rpc_call_main_thread_cb_fn)
+  vlib_rpc_call_main_thread_inline (callback, args, arg_size, 0);
+}
+
+void
+vlib_force_rpc_call_main_thread (void *callback, u8 *args, u32 arg_size)
+{
+  vlib_rpc_call_main_thread_inline (callback, args, arg_size, 1);
+}
+
+void
+vlib_rpc_call_main_thread_process (vlib_main_t *vm)
+{
+  vlib_main_thread_rpc_t *rpc;
+  uword *tmp;
+  uword i;
+
+  ASSERT (vlib_get_thread_index () == 0);
+
+  clib_spinlock_lock_if_init (&vlib_pending_main_thread_rpcs_lock);
+  tmp = vlib_processing_main_thread_rpcs;
+  vec_reset_length (tmp);
+  vlib_processing_main_thread_rpcs = vlib_pending_main_thread_rpcs;
+  vlib_pending_main_thread_rpcs = tmp;
+  clib_spinlock_unlock_if_init (&vlib_pending_main_thread_rpcs_lock);
+
+  if (PREDICT_FALSE (vec_len (vlib_processing_main_thread_rpcs)))
     {
-      void (*fp) (void *, u8 *, u32) = rpc_call_main_thread_cb_fn;
-      (*fp) (callback, args, arg_size);
+      vlib_worker_thread_barrier_sync (vm);
+      for (i = 0; i < vec_len (vlib_processing_main_thread_rpcs); i++)
+	{
+	  rpc = uword_to_pointer (vlib_processing_main_thread_rpcs[i], vlib_main_thread_rpc_t *);
+	  rpc->callback (rpc->data);
+	  clib_mem_free (rpc);
+	}
+      vec_reset_length (vlib_processing_main_thread_rpcs);
+      vlib_worker_thread_barrier_release (vm);
     }
-  else
-    clib_warning ("BUG: rpc_call_main_thread_cb_fn NULL!");
 }
 
 clib_error_t *
@@ -1717,6 +1743,12 @@ threads_init (vlib_main_t * vm)
   if (tm->main_lcore == ~0 && tm->n_vlib_mains > 1)
     return clib_error_return (0, "Configuration error, a main core must "
 				 "be specified when using worker threads");
+
+  clib_spinlock_init (&vlib_pending_main_thread_rpcs_lock);
+  vec_validate (vlib_pending_main_thread_rpcs, 0);
+  vec_set_len (vlib_pending_main_thread_rpcs, 0);
+  vec_validate (vlib_processing_main_thread_rpcs, 0);
+  vec_set_len (vlib_processing_main_thread_rpcs, 0);
 
   return 0;
 }
@@ -1768,11 +1800,3 @@ vlib_get_thread_main_not_inline (void)
 {
   return vlib_get_thread_main ();
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,18 +1,7 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
-
 
 #ifndef SRC_VNET_TLS_TLS_TEST_H_
 #define SRC_VNET_TLS_TLS_TEST_H_
@@ -76,12 +65,113 @@ static const char test_srv_key_rsa[] =
   "oEjPLVNtx8SOj/M4rhaPT3I=\r\n" "-----END PRIVATE KEY-----\r\n";
 static const u32 test_srv_key_rsa_len = sizeof (test_srv_key_rsa);
 
-#endif /* SRC_VNET_TLS_TLS_TEST_H_ */
+/*
+ * TLS test CA to used for testing only
+ */
+static const char test_ca_chain_rsa[] =
+  "-----BEGIN CERTIFICATE-----\r\n"
+  "MIIDlTCCAn2gAwIBAgIUMZO3VeOey8A1oB6tp8gx4FXw62gwDQYJKoZIhvcNAQEL\r\n"
+  "BQAwWjELMAkGA1UEBhMCVVMxCzAJBgNVBAgMAkNBMREwDwYDVQQHDAhTYW4gSm9z\r\n"
+  "ZTEOMAwGA1UECgwFQ2lzY28xGzAZBgNVBAMMEkZkLmlvIFRlc3QgUm9vdCBDQTAe\r\n"
+  "Fw0yNTA5MTEwNjI1MTVaFw0zNTA5MDkwNjI1MTVaMFoxCzAJBgNVBAYTAlVTMQsw\r\n"
+  "CQYDVQQIDAJDQTERMA8GA1UEBwwIU2FuIEpvc2UxDjAMBgNVBAoMBUNpc2NvMRsw\r\n"
+  "GQYDVQQDDBJGZC5pbyBUZXN0IFJvb3QgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IB\r\n"
+  "DwAwggEKAoIBAQDHiQEu2NeUzmhTuPAFoJdRs8EyWmLUbu1HCaBGrmRUqLoPbAms\r\n"
+  "GSowFSHJSE/jQ8d84dMZAzHQxybEzlg14eM6JgpMkzUITZj0IhZB58FiPqEOK7hT\r\n"
+  "pV9nKGJkWJMm9srHo5oUwx3L8L3JZu1uaRj00c9GyD5ApvF+vmHnZv88XidR1f+m\r\n"
+  "yIiuw6Pkb2GrbdGaX08WdUXVv5PrRqFAJaqXMgXCijRucbpXRBYwX1oPdrE7U+Ho\r\n"
+  "uIVA6XyTp+3HwkGsV64oH3WTTIDZksgZMVQq8o9CF9eEXRjoPa5PtDRPs9LyGBid\r\n"
+  "tdrHwB+++HdQU2dNbdS08KdMD/UFg4MAJpqvAgMBAAGjUzBRMB0GA1UdDgQWBBRy\r\n"
+  "XX+uRpAbb8FB70rXIxWHbkAt6jAfBgNVHSMEGDAWgBRyXX+uRpAbb8FB70rXIxWH\r\n"
+  "bkAt6jAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQAEv8yK7WGJ\r\n"
+  "Zinpi5w736eCaCoSJDnIFZlQ6MHI5Jn9SSKudsGaEBSvicGcD5dkJLIdMEqFBJ6/\r\n"
+  "bm8XfiDa9HUR87LfWA0qVO7hiQ0Xvvf9e1lOM/+e0JTcS2nqNajFBzuWD5OA8s8w\r\n"
+  "6BdOerk7IxMw2cpwDmJ+7Nsc0yd7XRgUSyooyo3YcsvhPCg0v/pmGSbVu0nhG7sE\r\n"
+  "M8DaebCc7JVpsKVfY676IwDQejte35H3jzbMOOLlHKaXDhU9Xf3eEDEfSYyM7shK\r\n"
+  "5QHEw0X14TSO29Y832m3rwAizZOwLy0CpVPjIVju4qkGAzEdk4kg06NQHYlHhDA1\r\n"
+  "0WNb4tBLb2N2\r\n"
+  "-----END CERTIFICATE-----\r\n"
+  "-----BEGIN CERTIFICATE-----\r\n"
+  "MIIDQzCCAisCFCfFYwTSvtLo+7AhR/fDRFffGmTaMA0GCSqGSIb3DQEBCwUAMFox\r\n"
+  "CzAJBgNVBAYTAlVTMQswCQYDVQQIDAJDQTERMA8GA1UEBwwIU2FuIEpvc2UxDjAM\r\n"
+  "BgNVBAoMBUNpc2NvMRswGQYDVQQDDBJGZC5pbyBUZXN0IFJvb3QgQ0EwHhcNMjUw\r\n"
+  "OTExMDYyNzM5WhcNMzUwOTA5MDYyNzM5WjBiMQswCQYDVQQGEwJVUzELMAkGA1UE\r\n"
+  "CAwCQ0ExETAPBgNVBAcMCFNhbiBKb3NlMQ4wDAYDVQQKDAVDaXNjbzEjMCEGA1UE\r\n"
+  "AwwaRmQuaW8gVGVzdCBJbnRlcm1lZGlhdGUgQ0EwggEiMA0GCSqGSIb3DQEBAQUA\r\n"
+  "A4IBDwAwggEKAoIBAQCrfov0g9Ls1zV0c5tp6oxf+zGIgrd6Jg45KxKZwrRA0EN5\r\n"
+  "kHtyso1OZdQbJETUIj0cs7qLenjCO4r6c0T7cA5a/VqJUgvFhH4N0oMiH5wcL9yZ\r\n"
+  "m1SX5zdz7PhwBAzCyMkbvrz95243D5KLbYAMizMGx0KyHXzrqL6M+Tr1xYs2kjNj\r\n"
+  "6zq2I04FXbyJnwIj+D7yQ7fyvbKiZNWNstbcDhS3DvyHbAsaCv2NiB5Gelp0iEP3\r\n"
+  "HI6D1WEJiEWa8rgOtAP42WKFbjF1N7UbFUINpYvzckBIH0h7x9f/+Ocs2R4KNQLu\r\n"
+  "r8Lj+NGSQkb+KkRwPF9rOy94IViUyp/yfz1B2l4ZAgMBAAEwDQYJKoZIhvcNAQEL\r\n"
+  "BQADggEBAD6Dw0Kv+nnu6I4lmj50zTsArAwlQDfy+pwD3QBByvUVIkGOwWpKrMUC\r\n"
+  "rAb4sNi3LYoAaGCjrFgcArpuAgireirU0ilfovDipwiXKUGLtTzOL0ZqCqi4wynR\r\n"
+  "7UYh3eaHPQ0LkH+WFrrLCfRu/3TngQHDEiKaL7aug7/q/ZXQ88hTWobws7oHBnKc\r\n"
+  "m5ykWmmD2JRRKu7Mg5dyzlqlI2AkMnQMrX0voTR/KE16qhbMyovNSsH+PuwvhbVl\r\n"
+  "vFTyeC/o7Rm+U+JkaFA/wyP/6gzfT1XFSsNY2WAWNzrsWtCf2gVWNxPvGHg6G0Yz\r\n"
+  "TiCarwFKR1qNpR+qibWDni6b2gRZcs0=\r\n"
+  "-----END CERTIFICATE-----\r\n";
+static const u32 test_ca_chain_rsa_len = sizeof (test_ca_chain_rsa);
+
+static const char test_ca_crl[] =
+  "-----BEGIN X509 CRL-----\r\n"
+  "MIIBszCBnAIBATANBgkqhkiG9w0BAQsFADBaMQswCQYDVQQGEwJVUzELMAkGA1UE\r\n"
+  "CAwCQ0ExETAPBgNVBAcMCFNhbiBKb3NlMQ4wDAYDVQQKDAVDaXNjbzEbMBkGA1UE\r\n"
+  "AwwSRmQuaW8gVGVzdCBSb290IENBFw0yNTA5MTEwNjI4NDhaFw0yNTEwMTEwNjI4\r\n"
+  "NDhaoA4wDDAKBgNVHRQEAwIBATANBgkqhkiG9w0BAQsFAAOCAQEAe8YmRs+VOw3M\r\n"
+  "xofJCI40bt6La/1knBd3KSM91pSBAfmZReztoHHxiM0ymViv6ZnKIymn+F1JhhqU\r\n"
+  "OLV7S28oCVkpB2O1zsCv8FyfAegLrvu/ipFGsemRos+YxXtC9mam8WuGFRMFXzjB\r\n"
+  "PBoyZsaWspXoHlMpUqPBfagjciiJdyxCWoCwd8jVA9swgG6dxCLUup98du88ikgA\r\n"
+  "huoi90QF+/qztjwoE8rngGWKdR7Re6qYrZIwGgLupxA3pGonCsTRwPKE/qrbNhMi\r\n"
+  "Pqmuu8zyeaqq/EoKNmuE22AeIn2BsYslJKMKOwQ022CAAtIDjB0boBI6+IeFrStJ\r\n"
+  "41u0xwNSyA==\r\n"
+  "-----END X509 CRL-----\r\n";
+static const u32 test_ca_crl_len = sizeof (test_ca_crl);
 
 /*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
+ * Ed25519 server cert and key for testing only.
+ * Self-signed, same subject as RSA cert. Ed25519 is the signing algorithm
+ * on Curve25519 — the same curve family as X25519 key exchange.
  */
+static const char test_srv_crt_ecdsa[] =
+  "-----BEGIN CERTIFICATE-----\r\n"
+  "MIICJjCCAdigAwIBAgIUe6Z9FBO4c9R8aMsXZo3FtNR9e24wBQYDK2VwMIGJMQsw\r\n"
+  "CQYDVQQGEwJVUzELMAkGA1UECAwCQ0ExETAPBgNVBAcMCFNhbiBKb3NlMQ4wDAYD\r\n"
+  "VQQKDAVDaXNjbzEOMAwGA1UECwwFZmQuaW8xFjAUBgNVBAMMDXRlc3R0bHMuZmQu\r\n"
+  "aW8xIjAgBgkqhkiG9w0BCQEWE3ZwcC1kZXZAbGlzdHMuZmQuaW8wHhcNMjYwMzIz\r\n"
+  "MjA1NDQwWhcNMzYwMzIwMjA1NDQwWjCBiTELMAkGA1UEBhMCVVMxCzAJBgNVBAgM\r\n"
+  "AkNBMREwDwYDVQQHDAhTYW4gSm9zZTEOMAwGA1UECgwFQ2lzY28xDjAMBgNVBAsM\r\n"
+  "BWZkLmlvMRYwFAYDVQQDDA10ZXN0dGxzLmZkLmlvMSIwIAYJKoZIhvcNAQkBFhN2\r\n"
+  "cHAtZGV2QGxpc3RzLmZkLmlvMCowBQYDK2VwAyEAuP96ZgWY1cPRA+HaOYj8bu07\r\n"
+  "CQg/ZHz7u8IHhIcHUqCjUDBOMB0GA1UdDgQWBBQvOG9l28YCNeRWQO6uAr93jsNz\r\n"
+  "nTAfBgNVHSMEGDAWgBQvOG9l28YCNeRWQO6uAr93jsNznTAMBgNVHRMEBTADAQH/\r\n"
+  "MAUGAytlcANBAGueMt/WoOWRYx8Qy2Vi42Bi/yavP+sn4/E7jJbUEgo8XA4Wq0m5\r\n"
+  "Zy8N1qMcxwG2pSJbZJkzUtdbwwyc4s2tegw=\r\n"
+  "-----END CERTIFICATE-----\r\n";
+static const u32 test_srv_crt_ecdsa_len = sizeof (test_srv_crt_ecdsa);
+
+static const char test_srv_key_ecdsa[] =
+  "-----BEGIN PRIVATE KEY-----\r\n"
+  "MC4CAQAwBQYDK2VwBCIEICXBnbVI4lTDai4nZ4U0agMzFk3P9apq/g0fwebKLlGA\r\n"
+  "-----END PRIVATE KEY-----\r\n";
+static const u32 test_srv_key_ecdsa_len = sizeof (test_srv_key_ecdsa);
+
+/* CA chain is the same self-signed cert (CA:TRUE, self-signed) */
+static const char test_ca_chain_ecdsa[] =
+  "-----BEGIN CERTIFICATE-----\r\n"
+  "MIICJjCCAdigAwIBAgIUe6Z9FBO4c9R8aMsXZo3FtNR9e24wBQYDK2VwMIGJMQsw\r\n"
+  "CQYDVQQGEwJVUzELMAkGA1UECAwCQ0ExETAPBgNVBAcMCFNhbiBKb3NlMQ4wDAYD\r\n"
+  "VQQKDAVDaXNjbzEOMAwGA1UECwwFZmQuaW8xFjAUBgNVBAMMDXRlc3R0bHMuZmQu\r\n"
+  "aW8xIjAgBgkqhkiG9w0BCQEWE3ZwcC1kZXZAbGlzdHMuZmQuaW8wHhcNMjYwMzIz\r\n"
+  "MjA1NDQwWhcNMzYwMzIwMjA1NDQwWjCBiTELMAkGA1UEBhMCVVMxCzAJBgNVBAgM\r\n"
+  "AkNBMREwDwYDVQQHDAhTYW4gSm9zZTEOMAwGA1UECgwFQ2lzY28xDjAMBgNVBAsM\r\n"
+  "BWZkLmlvMRYwFAYDVQQDDA10ZXN0dGxzLmZkLmlvMSIwIAYJKoZIhvcNAQkBFhN2\r\n"
+  "cHAtZGV2QGxpc3RzLmZkLmlvMCowBQYDK2VwAyEAuP96ZgWY1cPRA+HaOYj8bu07\r\n"
+  "CQg/ZHz7u8IHhIcHUqCjUDBOMB0GA1UdDgQWBBQvOG9l28YCNeRWQO6uAr93jsNz\r\n"
+  "nTAfBgNVHSMEGDAWgBQvOG9l28YCNeRWQO6uAr93jsNznTAMBgNVHRMEBTADAQH/\r\n"
+  "MAUGAytlcANBAGueMt/WoOWRYx8Qy2Vi42Bi/yavP+sn4/E7jJbUEgo8XA4Wq0m5\r\n"
+  "Zy8N1qMcxwG2pSJbZJkzUtdbwwyc4s2tegw=\r\n"
+  "-----END CERTIFICATE-----\r\n";
+static const u32 test_ca_chain_ecdsa_len = sizeof (test_ca_chain_ecdsa);
+
+#endif /* SRC_VNET_TLS_TLS_TEST_H_ */

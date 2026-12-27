@@ -1,16 +1,6 @@
-/* Modified for StackBench; see upstream.json.
+/*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef SRC_VNET_TCP_TCP_INLINES_H_
@@ -31,21 +21,35 @@ tcp_node_inc_counter_i (vlib_main_t *vm, u32 tcp4_node, u32 tcp6_node,
 #define tcp_inc_counter(node_id, err, count)                                  \
   tcp_node_inc_counter_i (vm, tcp4_##node_id##_node.index,                    \
 			  tcp6_##node_id##_node.index, is_ip4, err, count)
-#define tcp_maybe_inc_err_counter(cnts, err)                                  \
-  {                                                                           \
-    cnts[err] += (next0 != tcp_next_drop (is_ip4));                           \
-  }
-#define tcp_inc_err_counter(cnts, err, val)                                   \
-  {                                                                           \
-    cnts[err] += val;                                                         \
-  }
-#define tcp_store_err_counters(node_id, cnts)                                 \
-  {                                                                           \
-    int i;                                                                    \
-    for (i = 0; i < TCP_N_ERROR; i++)                                         \
-      if (cnts[i])                                                            \
-	tcp_inc_counter (node_id, i, cnts[i]);                                \
-  }
+
+/* Per-node frame error counters. */
+typedef struct
+{
+  /* Mask of non-zero counters. */
+  u64 valid_mask;
+  /* One counter for each error. 16-bits plenty since counts over max 256 packets per frame. */
+  u16 counts[TCP_N_ERROR];
+} tcp_error_counters_t;
+
+always_inline void
+tcp_inc_err_counter (tcp_error_counters_t *c, tcp_error_t e, u16 n)
+{
+  c->counts[e] += n;
+  c->valid_mask |= (u64) (n != 0) << e;
+}
+
+always_inline void
+tcp_store_err_counters (vlib_main_t *vm, tcp_error_counters_t *c, u32 node_index)
+{
+  u64 v = c->valid_mask;
+  while (v != 0)
+    {
+      uword f = first_set (v);
+      uword i = min_log2 (f);
+      v ^= f;
+      vlib_node_increment_counter (vm, node_index, i, c->counts[i]);
+    }
+}
 
 always_inline tcp_header_t *
 tcp_buffer_hdr (vlib_buffer_t * b)
@@ -56,21 +60,22 @@ tcp_buffer_hdr (vlib_buffer_t * b)
 }
 
 always_inline tcp_connection_t *
+tcp_worker_connection_get (tcp_worker_ctx_t *wrk, u32 conn_index)
+{
+  return pool_elt_at_index (wrk->connections, conn_index);
+}
+
+always_inline tcp_connection_t *
 tcp_connection_get (u32 conn_index, clib_thread_index_t thread_index)
 {
   tcp_worker_ctx_t *wrk = tcp_get_worker (thread_index);
-  if (PREDICT_FALSE (pool_is_free_index (wrk->connections, conn_index)))
-    return 0;
   return pool_elt_at_index (wrk->connections, conn_index);
 }
 
 always_inline tcp_connection_t *
 tcp_connection_get_if_valid (u32 conn_index, clib_thread_index_t thread_index)
 {
-  tcp_worker_ctx_t *wrk;
-  if (thread_index >= vec_len (tcp_main.wrk))
-    return 0;
-  wrk = tcp_get_worker (thread_index);
+  tcp_worker_ctx_t *wrk = tcp_get_worker (thread_index);
   if (pool_is_free_index (wrk->connections, conn_index))
     return 0;
   return pool_elt_at_index (wrk->connections, conn_index);
@@ -86,14 +91,17 @@ tcp_connection_set_state (tcp_connection_t * tc, tcp_state_t state)
 always_inline tcp_connection_t *
 tcp_listener_get (u32 tli)
 {
-  tcp_connection_t *tc = 0;
-  if (!pool_is_free_index (tcp_main.listener_pool, tli))
-    tc = pool_elt_at_index (tcp_main.listener_pool, tli);
-  return tc;
+  return tcp_connection_get (tli, 0);
 }
 
 always_inline tcp_connection_t *
-tcp_half_open_connection_get (u32 conn_index)
+tcp_ho_connection_get_if_valid (u32 conn_index)
+{
+  return tcp_connection_get_if_valid (conn_index, transport_cl_thread ());
+}
+
+always_inline tcp_connection_t *
+tcp_ho_connection_get (u32 conn_index)
 {
   return tcp_connection_get (conn_index, transport_cl_thread ());
 }
@@ -109,6 +117,21 @@ tcp_bytes_out (const tcp_connection_t * tc)
   else
     return clib_min (tc->rcv_dupacks * tc->snd_mss,
 		     tc->snd_nxt - tc->snd_una);
+}
+
+static_always_inline u32
+tcp_old_ack_wnd (const tcp_connection_t *tc)
+{
+  u64 data_sent, data_acked;
+  u32 outstanding;
+
+  /* bytes_out includes retransmissions. Subtract those and the currently outstanding sequence
+   * space to avoid accepting ACKs for data that has never been cumulatively acknowledged */
+  data_sent = tc->bytes_out >= tc->bytes_retrans ? tc->bytes_out - tc->bytes_retrans : 0;
+  outstanding = tc->snd_nxt - tc->snd_una;
+  data_acked = data_sent > outstanding ? data_sent - outstanding : 0;
+
+  return (u32) clib_min (data_acked, (u64) tc->snd_wnd_max);
 }
 
 /**
@@ -260,7 +283,7 @@ tcp_input_lookup_buffer (vlib_buffer_t * b, u8 thread_index, u32 * error,
 			 u8 is_ip4, u8 is_nolookup)
 {
   u32 fib_index = vnet_buffer (b)->ip.fib_index;
-  int n_advance_bytes, n_data_bytes;
+  int n_advance_bytes, n_data_bytes, tcp_hdr_bytes;
   transport_connection_t *tc;
   tcp_header_t *tcp;
   u8 result = 0;
@@ -276,11 +299,12 @@ tcp_input_lookup_buffer (vlib_buffer_t * b, u8 thread_index, u32 * error,
 	}
       tcp = ip4_next_header (ip4);
       vnet_buffer (b)->tcp.hdr_offset = (u8 *) tcp - (u8 *) ip4;
-      n_advance_bytes = (ip_hdr_bytes + tcp_header_bytes (tcp));
+      tcp_hdr_bytes = tcp_header_bytes (tcp);
+      n_advance_bytes = ip_hdr_bytes + tcp_hdr_bytes;
       n_data_bytes = clib_net_to_host_u16 (ip4->length) - n_advance_bytes;
 
       /* Length check. Checksum computed by ipx_local no need to compute again */
-      if (PREDICT_FALSE (n_data_bytes < 0))
+      if (PREDICT_FALSE ((tcp_hdr_bytes < (int) sizeof (*tcp)) | (n_data_bytes < 0)))
 	{
 	  *error = TCP_ERROR_LENGTH;
 	  return 0;
@@ -303,12 +327,11 @@ tcp_input_lookup_buffer (vlib_buffer_t * b, u8 thread_index, u32 * error,
 	}
       tcp = ip6_next_header (ip6);
       vnet_buffer (b)->tcp.hdr_offset = (u8 *) tcp - (u8 *) ip6;
-      n_advance_bytes = tcp_header_bytes (tcp);
-      n_data_bytes = clib_net_to_host_u16 (ip6->payload_length)
-	- n_advance_bytes;
-      n_advance_bytes += sizeof (ip6[0]);
+      tcp_hdr_bytes = tcp_header_bytes (tcp);
+      n_data_bytes = clib_net_to_host_u16 (ip6->payload_length) - tcp_hdr_bytes;
+      n_advance_bytes = tcp_hdr_bytes + sizeof (ip6[0]);
 
-      if (PREDICT_FALSE (n_data_bytes < 0))
+      if (PREDICT_FALSE ((tcp_hdr_bytes < (int) sizeof (*tcp)) | (n_data_bytes < 0)))
 	{
 	  *error = TCP_ERROR_LENGTH;
 	  return 0;
@@ -337,10 +360,8 @@ tcp_input_lookup_buffer (vlib_buffer_t * b, u8 thread_index, u32 * error,
   vnet_buffer (b)->sw_if_index[VLIB_RX] = vnet_buffer (b)->ip.rx_sw_if_index;
 
   if (is_nolookup)
-    tc =
-      (transport_connection_t *) tcp_connection_get (vnet_buffer (b)->
-						     tcp.connection_index,
-						     thread_index);
+    tc = (transport_connection_t *) tcp_connection_get_if_valid (
+      vnet_buffer (b)->tcp.connection_index, thread_index);
 
   vnet_buffer (b)->tcp.seq_number = clib_net_to_host_u32 (tcp->seq_number);
   vnet_buffer (b)->tcp.ack_number = clib_net_to_host_u32 (tcp->ack_number);
@@ -404,6 +425,8 @@ tcp_init_w_buffer (tcp_connection_t * tc, vlib_buffer_t * b, u8 is_ip4)
     tc->snd_wscale = tc->rcv_opts.wscale;
 
   tc->snd_wnd = clib_net_to_host_u16 (th->window) << tc->snd_wscale;
+  /* RFC 7323: SYN windows are never scaled. */
+  tc->snd_wnd_max = clib_net_to_host_u16 (th->window);
 }
 
 always_inline void
@@ -411,30 +434,6 @@ tcp_update_rto (tcp_connection_t * tc)
 {
   tc->rto = clib_min (tc->srtt + (tc->rttvar << 2), TCP_RTO_MAX);
   tc->rto = clib_max (tc->rto, TCP_RTO_MIN);
-}
-
-/**
- * At the first retransmission of our FIN (tcp_timer_retransmit_handler),
- * note when its backoff reaches TCP_RTO_BOFF_MAX if nothing resets it:
- * each retransmission re-arms the timer with the current RTO, then doubles
- * the RTO up to TCP_RTO_MAX. FIN retransmissions run outside loss recovery,
- * so a peer that keeps sending data or window updates without ACKing the
- * FIN resets rto_boff and the RTO (tcp_update_snd_wnd); the wait-close
- * handler resets a half-closed connection at this time all the same
- * (tcp_fin_rxt_within_limit). Called per FIN retransmission only.
- */
-always_inline void
-tcp_fin_rxt_limit_init (tcp_connection_t *tc)
-{
-  u64 backoff = 0;
-  int i;
-
-  if (tc->fin_rxt_limit)
-    return;
-  for (i = 0; i < TCP_RTO_BOFF_MAX - 1; i++)
-    backoff += clib_min ((u64) tc->rto << i, (u64) TCP_RTO_MAX);
-  tc->fin_rxt_limit =
-    tcp_time_now_us (tc->c_thread_index) + backoff * TCP_TICK;
 }
 
 always_inline u8
@@ -507,11 +506,3 @@ vlib_buffer_push_tcp (vlib_buffer_t * b, u16 sp_net, u16 dp_net, u32 seq,
 }
 
 #endif /* SRC_VNET_TCP_TCP_INLINES_H_ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

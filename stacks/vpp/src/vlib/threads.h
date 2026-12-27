@@ -1,21 +1,13 @@
-/* Modified for StackBench; see upstream.json.
+/*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #ifndef included_vlib_threads_h
 #define included_vlib_threads_h
 
 #include <vlib/main.h>
+#include <vlib/handoff.h>
 #include <vppinfra/callback.h>
 #ifdef __linux__
 #include <linux/sched.h>
@@ -41,7 +33,6 @@ typedef struct vlib_thread_registration_
   int fixed_count;
   u32 count;
   int no_data_structure_clone;
-  u32 frame_queue_nelts;
 
   /* All threads of this type run on pthreads */
   int use_pthreads;
@@ -51,21 +42,6 @@ typedef struct vlib_thread_registration_
 
 #define VLIB_LOG2_THREAD_STACK_SIZE (21)
 #define VLIB_THREAD_STACK_SIZE (1<<VLIB_LOG2_THREAD_STACK_SIZE)
-
-typedef struct
-{
-  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
-  volatile u32 valid;
-  u32 maybe_trace : 1;
-  u32 n_vectors;
-  u32 offset;
-  STRUCT_MARK (end_of_reset);
-
-  CLIB_CACHE_LINE_ALIGN_MARK (cacheline1);
-  u32 buffer_index[VLIB_FRAME_SIZE];
-  u32 aux_data[VLIB_FRAME_SIZE];
-}
-vlib_frame_queue_elt_t;
 
 typedef struct
 {
@@ -105,41 +81,6 @@ extern vlib_worker_thread_t *vlib_worker_threads;
 
 typedef struct
 {
-  /* static data */
-  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
-  vlib_frame_queue_elt_t *elts;
-  u64 vector_threshold;
-  u64 trace;
-  u32 nelts;
-
-  /* modified by enqueue side  */
-  CLIB_CACHE_LINE_ALIGN_MARK (cacheline1);
-  volatile u64 tail;
-
-  /* modified by dequeue side  */
-  CLIB_CACHE_LINE_ALIGN_MARK (cacheline2);
-  volatile u64 head;
-}
-vlib_frame_queue_t;
-
-struct vlib_frame_queue_main_t_;
-typedef u32 (vlib_frame_queue_dequeue_fn_t) (
-  vlib_main_t *vm, struct vlib_frame_queue_main_t_ *fqm);
-typedef struct vlib_frame_queue_main_t_
-{
-  u32 node_index;
-  u32 frame_queue_nelts;
-
-  vlib_frame_queue_t **vlib_frame_queues;
-
-  /* for frame queue tracing */
-  frame_queue_trace_t *frame_queue_traces;
-  frame_queue_nelt_counter_t *frame_queue_histogram;
-  vlib_frame_queue_dequeue_fn_t *frame_queue_dequeue_fn;
-} vlib_frame_queue_main_t;
-
-typedef struct
-{
   uword node_index;
   uword type_opaque;
   uword data;
@@ -153,8 +94,7 @@ void vlib_worker_thread_node_runtime_update (void);
 void vlib_create_worker_threads (vlib_main_t * vm, int n,
 				 void (*thread_function) (void *));
 
-void vlib_worker_thread_init (vlib_worker_thread_t * w);
-u32 vlib_frame_queue_main_init (u32 node_index, u32 frame_queue_nelts);
+void vlib_worker_thread_init (vlib_worker_thread_t *w);
 
 /* Check for a barrier sync request every 30ms */
 #define BARRIER_SYNC_DELAY (0.030000)
@@ -174,6 +114,8 @@ u32 vlib_frame_queue_main_init (u32 node_index, u32 frame_queue_nelts);
 void vlib_worker_thread_barrier_sync_int (vlib_main_t * vm,
 					  const char *func_name);
 void vlib_worker_thread_barrier_release (vlib_main_t * vm);
+void vlib_worker_thread_register_one_time_release_fn (vlib_worker_thread_one_time_release_fn_t *fn,
+						      uword arg);
 u8 vlib_worker_thread_barrier_held (void);
 void vlib_worker_thread_initial_barrier_sync_and_release (vlib_main_t * vm);
 void vlib_worker_thread_node_refork (void);
@@ -290,9 +232,6 @@ typedef struct
   /* Bitmap of available CPU sockets (NUMA nodes) */
   uword *cpu_socket_bitmap;
 
-  /* Worker handoff queues */
-  vlib_frame_queue_main_t *frame_queue_mains;
-
   /* worker thread initialization barrier */
   volatile u32 worker_thread_release;
 
@@ -381,7 +320,7 @@ vlib_worker_thread_barrier_check (void)
 	    clib_thread_index_t thread_index;
 	  } __clib_packed *ed;
 
-	  ed = ELOG_TRACK_DATA (&vlib_global_main.elog_main, e, w->elog_track);
+	  ed = ELOG_TRACK_DATA (vlib_get_elog_main (), e, w->elog_track);
 	  ed->thread_index = thread_index;
 	}
 
@@ -437,8 +376,7 @@ vlib_worker_thread_barrier_check (void)
 		clib_thread_index_t thread_index;
 	      } __clib_packed *ed;
 
-	      ed = ELOG_TRACK_DATA (&vlib_global_main.elog_main, e,
-				    w->elog_track);
+	      ed = ELOG_TRACK_DATA (vlib_get_elog_main (), e, w->elog_track);
 	      ed->thread_index = thread_index;
 	    }
 
@@ -463,7 +401,7 @@ vlib_worker_thread_barrier_check (void)
 	    u32 duration;
 	  } __clib_packed *ed;
 
-	  ed = ELOG_TRACK_DATA (&vlib_global_main.elog_main, e, w->elog_track);
+	  ed = ELOG_TRACK_DATA (vlib_get_elog_main (), e, w->elog_track);
 	  ed->thread_index = thread_index;
 	  ed->duration = (int) (1000000.0 * t);
 	}
@@ -494,12 +432,13 @@ vlib_thread_is_main_w_barrier (void)
 }
 
 u8 *vlib_thread_stack_init (uword thread_index);
-extern void *rpc_call_main_thread_cb_fn;
 
 void
 vlib_process_signal_event_mt_helper (vlib_process_signal_event_mt_args_t *
 				     args);
 void vlib_rpc_call_main_thread (void *function, u8 * args, u32 size);
+void vlib_force_rpc_call_main_thread (void *function, u8 *args, u32 size);
+void vlib_rpc_call_main_thread_process (vlib_main_t *vm);
 void vlib_get_thread_core_numa (vlib_worker_thread_t * w, unsigned cpu_id);
 vlib_thread_main_t *vlib_get_thread_main_not_inline (void);
 
@@ -520,9 +459,15 @@ vlib_thread_wakeup (clib_thread_index_t thread_index)
   ssize_t __clib_unused rv;
   u64 val = 1;
 
-  if (__atomic_load_n (&vm->thread_sleeps, __ATOMIC_RELAXED))
-    if (__atomic_exchange_n (&vm->wakeup_pending, 1, __ATOMIC_RELAXED) == 0)
-      rv = write (vm->wakeup_fd, &val, sizeof (u64));
+  if (__atomic_load_n (&vm->thread_sleeps, __ATOMIC_SEQ_CST))
+    {
+      __atomic_fetch_add (&vm->wakeup_request_count, 1, __ATOMIC_RELAXED);
+      if (__atomic_exchange_n (&vm->wakeup_pending, 1, __ATOMIC_RELAXED) == 0)
+	{
+	  __atomic_fetch_add (&vm->wakeup_count, 1, __ATOMIC_RELAXED);
+	  rv = write (vm->wakeup_fd, &val, sizeof (u64));
+	}
+    }
 }
 
 #endif /* included_vlib_threads_h */

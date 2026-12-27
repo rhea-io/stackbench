@@ -1,17 +1,8 @@
 /*
- * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2015-2026 Cisco and/or its affiliates.
  */
+
 #ifndef __IPSEC_H__
 #define __IPSEC_H__
 
@@ -33,17 +24,22 @@
 #define IPSEC_FP_IP4_HASHES_POOL_SIZE 128
 #define IPSEC_FP_IP6_HASHES_POOL_SIZE 128
 
-typedef clib_error_t *(*add_del_sa_sess_cb_t) (u32 sa_index, u8 is_add);
-typedef clib_error_t *(*check_support_cb_t) (ipsec_sa_t * sa);
-typedef clib_error_t *(*enable_disable_cb_t) (int is_enable);
+typedef struct
+{
+  u64 key[2];
+  u64 value;
+} ipsec4_hash_kv_16_8_t;
+
+STATIC_ASSERT_SIZEOF (ipsec4_hash_kv_16_8_t, 24);
 
 typedef struct
 {
-  u64 key[2]; // 16 bytes
-  u64 value;
-  i32 bucket_lock;
-  u32 un_used;
-} ipsec4_hash_kv_16_8_t;
+  u32 seq;
+  u8 writer_lock;
+  ipsec4_hash_kv_16_8_t kv;
+} ipsec4_flow_cache_bucket_t;
+
+STATIC_ASSERT_SIZEOF (ipsec4_flow_cache_bucket_t, 32);
 
 typedef union
 {
@@ -65,82 +61,20 @@ typedef union
     ip4_address_t ip4_dest_addr;
     ipsec_spd_policy_type_t policy_type;
     u8 pad[4];
+    u64 value;
   }; // 16 bytes total
   ipsec4_hash_kv_16_8_t kv_16_8;
 } ipsec4_inbound_spd_tuple_t;
 
-typedef struct
-{
-  u8 *name;
-  /* add/del callback */
-  add_del_sa_sess_cb_t add_del_sa_sess_cb;
-  /* check support function */
-  check_support_cb_t check_support_cb;
-  u32 ah4_encrypt_node_index;
-  u32 ah4_decrypt_node_index;
-  u32 ah4_encrypt_next_index;
-  u32 ah4_decrypt_next_index;
-  u32 ah6_encrypt_node_index;
-  u32 ah6_decrypt_node_index;
-  u32 ah6_encrypt_next_index;
-  u32 ah6_decrypt_next_index;
-} ipsec_ah_backend_t;
-
-typedef struct
-{
-  u8 *name;
-  /* add/del callback */
-  add_del_sa_sess_cb_t add_del_sa_sess_cb;
-  /* check support function */
-  check_support_cb_t check_support_cb;
-  u32 esp4_encrypt_node_index;
-  u32 esp4_decrypt_node_index;
-  u32 esp4_encrypt_next_index;
-  u32 esp4_decrypt_next_index;
-  u32 esp6_encrypt_node_index;
-  u32 esp6_decrypt_node_index;
-  u32 esp6_encrypt_next_index;
-  u32 esp6_decrypt_next_index;
-  u32 esp4_decrypt_tun_node_index;
-  u32 esp4_decrypt_tun_next_index;
-  u32 esp4_encrypt_tun_node_index;
-  u32 esp6_decrypt_tun_node_index;
-  u32 esp6_decrypt_tun_next_index;
-  u32 esp6_encrypt_tun_node_index;
-  u32 esp_mpls_encrypt_tun_node_index;
-} ipsec_esp_backend_t;
-
-typedef struct
-{
-  const vnet_crypto_op_id_t enc_op_id;
-  const vnet_crypto_op_id_t dec_op_id;
-  const vnet_crypto_alg_t alg;
-  const u8 iv_size;
-  const u8 block_align;
-  const u8 icv_size;
-  const u8 is_aead : 1;
-  const u8 is_ctr : 1;
-  const u8 is_null_gmac : 1;
-} ipsec_main_crypto_alg_t;
-
-typedef struct
-{
-  const vnet_crypto_op_id_t op_id;
-  const vnet_crypto_alg_t alg;
-  const u8 icv_size;
-} ipsec_main_integ_alg_t;
+STATIC_ASSERT_SIZEOF (ipsec4_inbound_spd_tuple_t, 24);
 
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   vnet_crypto_op_t *crypto_ops;
-  vnet_crypto_op_t *integ_ops;
   vnet_crypto_op_t *chained_crypto_ops;
-  vnet_crypto_op_t *chained_integ_ops;
   vnet_crypto_op_chunk_t *chunks;
-  vnet_crypto_async_frame_t **async_frames;
 } ipsec_per_thread_data_t;
-
 typedef struct
 {
   /* pool of tunnel instances */
@@ -174,15 +108,15 @@ typedef struct
 
   /* hashes */
   uword *spd_index_by_spd_id;
-  uword *spd_index_by_sw_if_index;
+  u32 *spd_index_by_sw_if_index;
   uword *sa_index_by_sa_id;
   uword *ipsec4_if_pool_index_by_key;
   uword *ipsec6_if_pool_index_by_key;
   uword *ipsec_if_real_dev_by_show_dev;
   uword *ipsec_if_by_sw_if_index;
 
-  ipsec4_hash_kv_16_8_t *ipsec4_out_spd_hash_tbl;
-  ipsec4_hash_kv_16_8_t *ipsec4_in_spd_hash_tbl;
+  ipsec4_flow_cache_bucket_t *ipsec4_out_spd_hash_tbl;
+  ipsec4_flow_cache_bucket_t *ipsec4_in_spd_hash_tbl;
   clib_bihash_8_16_t tun4_protect_by_key;
   clib_bihash_24_16_t tun6_protect_by_key;
 
@@ -213,25 +147,6 @@ typedef struct
   u32 ah6_encrypt_next_index;
   u32 ah6_decrypt_next_index;
 
-  /* pool of ah backends */
-  ipsec_ah_backend_t *ah_backends;
-  /* pool of esp backends */
-  ipsec_esp_backend_t *esp_backends;
-  /* index of current ah backend */
-  u32 ah_current_backend;
-  /* index of current esp backend */
-  u32 esp_current_backend;
-  /* index of default ah backend */
-  u32 ah_default_backend;
-  /* index of default esp backend */
-  u32 esp_default_backend;
-
-  /* crypto alg data */
-  ipsec_main_crypto_alg_t crypto_algs[IPSEC_CRYPTO_N_ALG];
-
-  /* crypto integ data */
-  ipsec_main_integ_alg_t integ_algs[IPSEC_INTEG_N_ALG];
-
   /* per-thread data */
   ipsec_per_thread_data_t *ptd;
 
@@ -255,13 +170,9 @@ typedef struct
 
   /* Number of buckets for flow cache */
   u32 ipsec4_out_spd_hash_num_buckets;
-  u32 ipsec4_out_spd_flow_cache_entries;
-  u32 epoch_count;
   u8 output_flow_cache_flag;
 
   u32 ipsec4_in_spd_hash_num_buckets;
-  u32 ipsec4_in_spd_flow_cache_entries;
-  u32 input_epoch_count;
   u8 input_flow_cache_flag;
 
   u8 async_mode;
@@ -279,12 +190,67 @@ typedef enum ipsec_format_flags_t_
   IPSEC_FORMAT_INSECURE = (1 << 1),
 } ipsec_format_flags_t;
 
+typedef struct
+{
+  u32 sa_index;
+  u32 spi;
+  u64 seq;
+  u8 udp_encap;
+  ipsec_crypto_alg_t crypto_alg;
+  ipsec_integ_alg_t integ_alg;
+} esp_encrypt_trace_t;
+
+typedef struct
+{
+  u32 next_index;
+} esp_encrypt_post_trace_t;
+
+typedef struct
+{
+  u32 seq;
+  u64 sa_seq64;
+  u32 pkt_seq_hi;
+  ipsec_crypto_alg_t crypto_alg;
+  ipsec_integ_alg_t integ_alg;
+} esp_decrypt_trace_t;
+
+typedef struct
+{
+  u32 sa_index;
+  u32 spi;
+  u64 seq;
+  ipsec_integ_alg_t integ_alg;
+} ah_encrypt_trace_t;
+
+typedef struct
+{
+  ipsec_integ_alg_t integ_alg;
+  u32 seq_num;
+} ah_decrypt_trace_t;
+
+typedef struct ipsec_handoff_trace_t_
+{
+  u32 next_worker_index;
+} ipsec_handoff_trace_t;
+
+typedef struct
+{
+  ip_protocol_t proto;
+  u32 spd;
+  u32 policy_index;
+  u32 policy_type;
+  u32 sa_id;
+  u32 spi;
+  u32 seq;
+} ipsec_input_trace_t;
+
+typedef struct
+{
+  u32 spd_id;
+  u32 policy_id;
+} ipsec_output_trace_t;
+
 extern ipsec_main_t ipsec_main;
-
-clib_error_t *ipsec_add_del_sa_sess_cb (ipsec_main_t * im, u32 sa_index,
-					u8 is_add);
-
-clib_error_t *ipsec_check_support_cb (ipsec_main_t * im, ipsec_sa_t * sa);
 
 extern vlib_node_registration_t ipsec4_tun_input_node;
 extern vlib_node_registration_t ipsec6_tun_input_node;
@@ -292,6 +258,14 @@ extern vlib_node_registration_t ipsec6_tun_input_node;
 /*
  * functions
  */
+format_function_t format_esp_encrypt_trace;
+format_function_t format_esp_post_encrypt_trace;
+format_function_t format_esp_decrypt_trace;
+format_function_t format_ah_encrypt_trace;
+format_function_t format_ah_decrypt_trace;
+format_function_t format_ipsec_handoff_trace;
+format_function_t format_ipsec_input_trace;
+format_function_t format_ipsec_output_trace;
 
 /*
  *  inline functions
@@ -332,28 +306,6 @@ ipsec4_hash_key_compare_16_8 (u64 *a, u64 *b)
 #endif
 }
 
-/* clib_spinlock_lock is not used to save another memory indirection */
-static_always_inline void
-ipsec_spinlock_lock (i32 *lock)
-{
-  i32 free = 0;
-  while (!clib_atomic_cmp_and_swap_acq_relax_n (lock, &free, 1, 0))
-    {
-      /* atomic load limits number of compare_exchange executions */
-      while (clib_atomic_load_relax_n (lock))
-	CLIB_PAUSE ();
-      /* on failure, compare_exchange writes lock into free */
-      free = 0;
-    }
-}
-
-static_always_inline void
-ipsec_spinlock_unlock (i32 *lock)
-{
-  /* Make sure all reads/writes are complete before releasing the lock */
-  clib_atomic_release (lock);
-}
-
 /* Special case to drop or hand off packets for sync/async modes.
  *
  * Different than sync mode, async mode only enqueue drop or hand-off packets
@@ -372,29 +324,6 @@ ipsec_set_next_index (vlib_buffer_t *b, vlib_node_runtime_t *node,
 				   thread_index, sa_index, 1);
 }
 
-u32 ipsec_register_ah_backend (vlib_main_t * vm, ipsec_main_t * im,
-			       const char *name,
-			       const char *ah4_encrypt_node_name,
-			       const char *ah4_decrypt_node_name,
-			       const char *ah6_encrypt_node_name,
-			       const char *ah6_decrypt_node_name,
-			       check_support_cb_t ah_check_support_cb,
-			       add_del_sa_sess_cb_t ah_add_del_sa_sess_cb);
-
-u32 ipsec_register_esp_backend (
-  vlib_main_t *vm, ipsec_main_t *im, const char *name,
-  const char *esp4_encrypt_node_name, const char *esp4_encrypt_tun_node_name,
-  const char *esp4_decrypt_node_name, const char *esp4_decrypt_tun_node_name,
-  const char *esp6_encrypt_node_name, const char *esp6_encrypt_tun_node_name,
-  const char *esp6_decrypt_node_name, const char *esp6_decrypt_tun_node_name,
-  const char *esp_mpls_encrypt_tun_node_name,
-  check_support_cb_t esp_check_support_cb,
-  add_del_sa_sess_cb_t esp_add_del_sa_sess_cb);
-
-int ipsec_select_ah_backend (ipsec_main_t * im, u32 ah_backend_idx);
-int ipsec_select_esp_backend (ipsec_main_t * im, u32 esp_backend_idx);
-
-clib_error_t *ipsec_rsc_in_use (ipsec_main_t * im);
 void ipsec_set_async_mode (u32 is_enabled);
 
 extern void ipsec_register_udp_port (u16 udp_port, u8 is_ip4);
@@ -407,11 +336,3 @@ extern clib_error_t *ipsec_register_next_header (vlib_main_t *vm,
 #include <vnet/ipsec/ipsec_funcs.h>
 
 #endif /* __IPSEC_H__ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

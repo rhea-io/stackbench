@@ -1,17 +1,7 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2018 Intel and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #include <vnet/vnet.h>
 #include <vnet/api_errno.h>
 #include <vlib/node_funcs.h>
@@ -775,21 +765,43 @@ tls_async_handshake_event_handler (void *async_evt, void *unused)
       return 0;
     }
 
-  /* client not supported */
-  if (!SSL_is_server (oc->ssl))
-    return 0;
-
-  /* Need to check transport status */
-  if (ctx->flags & TLS_CONN_F_PASSIVE_CLOSE)
+  if (SSL_is_server (oc->ssl))
     {
-      openssl_handle_handshake_failure (ctx);
-      return 0;
+      /* Need to check transport status */
+      if (ctx->flags & TLS_CONN_F_PASSIVE_CLOSE)
+	{
+	  openssl_handle_handshake_failure (ctx);
+	  return 0;
+	}
+
+      if (tls_notify_app_accept (ctx))
+	{
+	  ctx->c_s_index = SESSION_INVALID_INDEX;
+	  tls_disconnect_transport (ctx);
+	}
     }
-
-  if (tls_notify_app_accept (ctx))
+  else
     {
-      ctx->c_s_index = SESSION_INVALID_INDEX;
-      tls_disconnect_transport (ctx);
+      /* Verify server certificate */
+      if ((rv = SSL_get_verify_result (oc->ssl)) != X509_V_OK)
+	{
+	  TLS_DBG (1, " failed verify: %s\n",
+		   X509_verify_cert_error_string (rv));
+	  /*
+	   * Presence of hostname enforces strict certificate verification
+	   */
+	  if (ctx->srv_hostname)
+	    {
+	      TLS_DBG (1, "Server host name verification failed");
+	      openssl_handle_handshake_failure (ctx);
+	      return -1;
+	    }
+	}
+      if (tls_notify_app_connected (ctx, SESSION_E_NONE))
+	{
+	  tls_disconnect_transport (ctx);
+	  return -1;
+	}
     }
 
   TLS_DBG (1,
@@ -962,13 +974,6 @@ tls_async_write_event_handler (void *async_evt, void *unused)
 
   app_session = session_get_from_handle (ctx->app_session_handle);
   tls_session = session_get_from_handle (ctx->tls_session_handle);
-  if (app_session->flags & SESSION_F_APP_CLOSED)
-    {
-      TLS_DBG (2, "Session State: App Closed");
-      SSL_shutdown (oc->ssl);
-      return 0;
-    }
-
   app_tx_fifo = app_session->tx_fifo;
 
   /* Check if already data write is completed or not */
@@ -1053,8 +1058,8 @@ check_tls_fifo:
   /* we got here, async write is done */
   oc->async_ctx.total_async_write = 0;
 
-  if (PREDICT_FALSE (ctx->flags & TLS_CONN_F_APP_CLOSED &&
-		     BIO_ctrl_pending (oc->rbio) <= 0))
+  if (PREDICT_FALSE ((ctx->flags & TLS_CONN_F_APP_CLOSED) &&
+		     !svm_fifo_max_dequeue_cons (app_tx_fifo) && BIO_ctrl_pending (oc->rbio) <= 0))
     openssl_confirm_app_close (ctx);
 
   /* Deschedule and wait for deq notification if fifo is almost full */
@@ -1094,18 +1099,9 @@ tls_async_process (vlib_main_t * vm, vlib_node_runtime_t * rt,
 
 VLIB_INIT_FUNCTION (tls_async_init);
 
-VLIB_REGISTER_NODE (tls_async_process_node,static) = {
-    .function = tls_async_process,
-    .type = VLIB_NODE_TYPE_INPUT,
-    .name = "tls-async-process",
-    .state = VLIB_NODE_STATE_DISABLED,
+VLIB_REGISTER_NODE (tls_async_process_node, static) = {
+  .function = tls_async_process,
+  .type = VLIB_NODE_TYPE_INPUT,
+  .name = "tls-async-process",
+  .state = VLIB_NODE_STATE_DISABLED,
 };
-
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

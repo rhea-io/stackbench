@@ -1,16 +1,6 @@
-/* Modified for StackBench; see upstream.json.
+/*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef _vnet_tcp_h_
@@ -20,6 +10,7 @@
 #include <vnet/ip/ip.h>
 #include <vnet/session/session.h>
 #include <vnet/tcp/tcp_types.h>
+#include <vnet/tcp/tcp_loss.h>
 #include <vnet/tcp/tcp_timer.h>
 #include <vnet/tcp/tcp_debug.h>
 #include <vnet/tcp/tcp_sack.h>
@@ -163,11 +154,20 @@ typedef struct tcp_configuration_
   /** Enable tx pacing for new connections */
   u8 enable_tx_pacing;
 
+  /** Enable RACK loss detection (RFC 8985) */
+  u8 enable_rack;
+
   /** Allow use of TSO whenever available */
   u8 allow_tso;
 
   /** Set if csum offloading is enabled */
   u8 csum_offload;
+
+  /** Enable D-SACK processing for new connections */
+  u8 enable_dsack;
+
+  /** Enable byte tracking for new connections */
+  u8 enable_byte_tracker;
 
   /** Default congestion control algorithm type */
   tcp_cc_algorithm_type_e cc_algo;
@@ -176,25 +176,19 @@ typedef struct tcp_configuration_
    * a zero rwnd advertisement */
   u32 rwnd_min_update_ack;
 
-  /** Timer ticks without ACK progress, and without retransmissions or
-   * probes within the retransmission limit, to drain close-wait once the
-   * app closed; no timeout while the app holds the session */
+  /** Timer ticks to wait for close from app */
   u32 closewait_time;
 
   /** Timer ticks to wait in time-wait. Also known as 2MSL */
   u32 timewait_time;
 
-  /** Timer ticks to wait in fin-wait1 to send fin and rcv fin-ack, while
-   * data is pending, without ACK progress; after a half-close, a fixed
-   * bound only from the app's close on, before it the interval to check
-   * our FIN's retransmission limit */
+  /** Timer ticks to wait in fin-wait1 to send fin and rcv fin-ack */
   u32 finwait1_time;
 
   /** Timer ticks to wait in last ack for ack */
   u32 lastack_time;
 
-  /** Timer ticks to wait in fin-wait2 for fin; after a half-close, only
-   * from the app's close on */
+  /** Timer ticks to wait in fin-wait2 for fin */
   u32 finwait2_time;
 
   /** Timer ticks to wait in closing for fin ack */
@@ -227,9 +221,6 @@ typedef struct _tcp_main
 {
   /** per-worker context */
   tcp_worker_ctx_t *wrk;
-
-  /* Pool of listeners. */
-  tcp_connection_t *listener_pool;
 
   /** vlib buffer size */
   u32 bytes_per_buffer;
@@ -338,8 +329,8 @@ u32 tcp_snd_space (tcp_connection_t * tc);
 int tcp_fastrecovery_prr_snd_space (tcp_connection_t * tc);
 void tcp_reschedule (tcp_connection_t * tc);
 fib_node_index_t tcp_lookup_rmt_in_fib (tcp_connection_t * tc);
-u32 tcp_session_push_header (transport_connection_t *tconn, vlib_buffer_t **b,
-			     u32 n_bufs);
+u32 tcp_session_push_header (transport_connection_t *tconn, vlib_buffer_t **b, u32 n_bufs,
+			     u32 available_bytes);
 int tcp_session_custom_tx (void *conn, transport_send_params_t * sp);
 
 void tcp_connection_timers_init (tcp_connection_t * tc);
@@ -376,11 +367,3 @@ format_function_t format_tcp_connection_id;
 	 || transport_max_tx_dequeue (&_tc->connection) >= _a)
 
 #endif /* _vnet_tcp_h_ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

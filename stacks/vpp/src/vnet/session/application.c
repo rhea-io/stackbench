@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/session/application.h>
@@ -18,6 +8,7 @@
 #include <vnet/session/application_namespace.h>
 #include <vnet/session/application_local.h>
 #include <vnet/session/application_eventing.h>
+#include <vnet/session/application_crypto.h>
 #include <vnet/session/session.h>
 #include <vnet/session/segment_manager.h>
 
@@ -148,114 +139,6 @@ app_listener_lookup (application_t * app, session_endpoint_cfg_t * sep_ext)
 	}
     }
 
-  return 0;
-}
-
-int
-app_listener_alloc_and_init (application_t * app,
-			     session_endpoint_cfg_t * sep,
-			     app_listener_t ** listener)
-{
-  app_listener_t *app_listener;
-  transport_connection_t *tc;
-  u32 al_index, table_index;
-  session_handle_t lh;
-  session_type_t st;
-  session_t *ls = 0;
-  int rv;
-
-  app_listener = app_listener_alloc (app);
-  al_index = app_listener->al_index;
-  st = session_type_from_proto_and_ip (sep->transport_proto, sep->is_ip4);
-
-  /*
-   * Add session endpoint to local session table. Only binds to "inaddr_any"
-   * (i.e., zero address) are added to local scope table.
-   */
-  if (application_has_local_scope (app)
-      && session_endpoint_is_local ((session_endpoint_t *) sep))
-    {
-      session_type_t local_st;
-
-      local_st =
-	session_type_from_proto_and_ip (TRANSPORT_PROTO_CT, sep->is_ip4);
-      ls = listen_session_alloc (0, local_st);
-      ls->app_wrk_index = sep->app_wrk_index;
-      lh = session_handle (ls);
-
-      if ((rv = session_listen (ls, sep)))
-	{
-	  ls = session_get_from_handle (lh);
-	  session_free (ls);
-	  app_listener_free (app, app_listener);
-	  return rv;
-	}
-
-      ls = session_get_from_handle (lh);
-      app_listener = app_listener_get (al_index);
-      app_listener->local_index = ls->session_index;
-      app_listener->ls_handle = lh;
-      ls->al_index = al_index;
-
-      table_index = application_local_session_table (app);
-      session_lookup_add_session_endpoint (table_index,
-					   (session_endpoint_t *) sep, lh);
-    }
-
-  if (application_has_global_scope (app))
-    {
-      /*
-       * Start listening on local endpoint for requested transport and scope.
-       * Creates a stream session with state LISTENING to be used in session
-       * lookups, prior to establishing connection. Requests transport to
-       * build it's own specific listening connection.
-       */
-      ls = listen_session_alloc (0, st);
-      ls->app_wrk_index = sep->app_wrk_index;
-
-      /* Listen pool can be reallocated if the transport is
-       * recursive (tls) */
-      lh = listen_session_get_handle (ls);
-
-      if ((rv = session_listen (ls, sep)))
-	{
-	  ls = listen_session_get_from_handle (lh);
-	  session_free (ls);
-	  app_listener_free (app, app_listener);
-	  return rv;
-	}
-      ls = listen_session_get_from_handle (lh);
-      app_listener = app_listener_get (al_index);
-      app_listener->session_index = ls->session_index;
-      app_listener->ls_handle = lh;
-      ls->al_index = al_index;
-
-      /* Add to the global lookup table after transport was initialized.
-       * Lookup table needs to be populated only now because sessions
-       * with cut-through transport are are added to app local tables that
-       * are not related to network fibs, i.e., cannot be added as
-       * connections */
-      tc = session_get_transport (ls);
-      if (!(tc->flags & TRANSPORT_CONNECTION_F_NO_LOOKUP))
-	{
-	  fib_protocol_t fib_proto;
-	  fib_proto = session_endpoint_fib_proto ((session_endpoint_t *) sep);
-	  /* Assume namespace vetted previously so make sure table exists */
-	  table_index = session_lookup_get_or_alloc_index_for_fib (
-	    fib_proto, sep->fib_index);
-	  session_lookup_add_session_endpoint (table_index,
-					       (session_endpoint_t *) sep,
-					       lh);
-	}
-    }
-
-  if (!ls)
-    {
-      app_listener_free (app, app_listener);
-      return -1;
-    }
-
-  *listener = app_listener;
   return 0;
 }
 
@@ -835,7 +718,7 @@ application_alloc_and_init (app_init_args_t *a)
       props->add_segment = 1;
     }
   if (opts[APP_OPTIONS_FLAGS] & APP_OPTIONS_FLAGS_USE_HUGE_PAGE)
-    props->huge_page = 1;
+    props->use_huge_page = 1;
   if (opts[APP_OPTIONS_RX_FIFO_SIZE])
     props->rx_fifo_size = opts[APP_OPTIONS_RX_FIFO_SIZE];
   if (opts[APP_OPTIONS_TX_FIFO_SIZE])
@@ -845,7 +728,7 @@ application_alloc_and_init (app_init_args_t *a)
   if (opts[APP_OPTIONS_FLAGS] & APP_OPTIONS_FLAGS_EVT_MQ_USE_EVENTFD)
     props->use_mq_eventfd = 1;
   if (opts[APP_OPTIONS_TLS_ENGINE])
-    app->tls_engine = opts[APP_OPTIONS_TLS_ENGINE];
+    app->crypto_ctx.tls_engine = opts[APP_OPTIONS_TLS_ENGINE];
   if (opts[APP_OPTIONS_MAX_FIFO_SIZE])
     props->max_fifo_size = opts[APP_OPTIONS_MAX_FIFO_SIZE];
   if (opts[APP_OPTIONS_HIGH_WATERMARK])
@@ -854,16 +737,27 @@ application_alloc_and_init (app_init_args_t *a)
     props->low_watermark = opts[APP_OPTIONS_LOW_WATERMARK];
   if (opts[APP_OPTIONS_PCT_FIRST_ALLOC])
     props->pct_first_alloc = opts[APP_OPTIONS_PCT_FIRST_ALLOC];
+  if (opts[APP_OPTIONS_MAX_FIFO_MEMORY])
+    {
+      /* Round upwards to nearest segment_size */
+      props->max_segments =
+	(opts[APP_OPTIONS_MAX_FIFO_MEMORY] + props->segment_size - 1) /
+	props->segment_size;
+    }
   props->segment_type = seg_type;
 
-  if (opts[APP_OPTIONS_FLAGS] & APP_OPTIONS_FLAGS_LOG_COLLECTOR)
+  if (opts[APP_OPTIONS_FLAGS] & APP_OPTIONS_FLAGS_EVT_COLLECTOR)
     app->cb_fns.app_evt_callback = app_evt_collector_get_cb_fn ();
+  if (opts[APP_OPTIONS_FLAGS] & APP_OPTIONS_FLAGS_NO_DUMP_SEGMENTS)
+    props->no_dump_segments = 1;
 
   /* Add app to lookup by api_client_index table */
   if (!application_is_builtin (app))
     application_api_table_add (app->app_index, a->api_client_index);
-  else
+  if (a->name)
     application_name_table_add (app);
+
+  app_crypto_ctx_init (&app->crypto_ctx);
 
   a->app_index = app->app_index;
 
@@ -915,8 +809,12 @@ application_free (application_t * app)
   /*
    * Cleanup remaining state
    */
-  if (application_is_builtin (app))
+  if (app->name)
     application_name_table_del (app);
+
+  hash_free (app->evt_collector_session_filter);
+  app_crypto_ctx_free (&app->crypto_ctx);
+
   vec_free (app->name);
   pool_put (app_main.app_pool, app);
 }
@@ -938,16 +836,16 @@ application_detach_process (application_t * app, u32 api_client_index)
   APP_DBG ("Detaching for app %v index %u api client index %u", app->name,
 	   app->app_index, api_client_index);
 
-  pool_foreach (wrk_map, app->worker_maps)  {
-    app_wrk = app_worker_get (wrk_map->wrk_index);
-    if (app_wrk->api_client_index == api_client_index)
-      vec_add1 (wrks, app_wrk->wrk_index);
-  }
+  pool_foreach (wrk_map, app->worker_maps)
+    {
+      app_wrk = app_worker_get (wrk_map->wrk_index);
+      if (app_wrk->api_client_index == api_client_index)
+	vec_add1 (wrks, app_wrk->wrk_index);
+    }
 
   if (!vec_len (wrks))
     {
-      clib_warning ("no workers for app %u api_index %u", app->app_index,
-		    api_client_index);
+      application_free (app);
       return;
     }
 
@@ -961,6 +859,26 @@ application_detach_process (application_t * app, u32 api_client_index)
     vnet_app_worker_add_del (args);
   }
   vec_free (wrks);
+}
+
+void
+application_force_detach (application_t *app)
+{
+  if (application_is_builtin (app))
+  {
+    clib_warning ("Cannot detach builtin app %v index %u", app->name, app->app_index);
+    return;
+  }
+  if (!vlib_thread_is_main_w_barrier ())
+  {
+    vnet_app_detach_args_t _args = { 0 }, *args = &_args;
+    args->app_index = app->app_index;
+    vlib_rpc_call_main_thread (vnet_application_detach, (u8 *) &args, sizeof (args));
+  }
+  else
+  {
+    application_detach_process (app, ~0);
+  }
 }
 
 void
@@ -1055,7 +973,7 @@ app_listener_select_wrk_cl_session (session_t *ls, session_dgram_hdr_t *hdr)
   if (al->workers[0] != 1)
     {
       u32 hash = app_listener_cl_flow_hash (hdr);
-      hash %= vec_len (al->workers) * sizeof (uword);
+      hash %= vec_len (al->workers);
       wrk_map_index = clib_bitmap_next_set (al->workers, hash);
       if (wrk_map_index == ~0)
 	wrk_map_index = clib_bitmap_first_set (al->workers);
@@ -1379,29 +1297,22 @@ vnet_listen (vnet_listen_args_t *a)
   if (!session_endpoint_in_ns (&a->sep_ext))
     return SESSION_E_INVALID_NS;
 
-  /*
-   * Check if we already have an app listener
-   */
   app_listener = app_listener_lookup (app, &a->sep_ext);
   if (app_listener)
     {
       if (app_listener->app_index != app->app_index)
 	return SESSION_E_ALREADY_LISTENING;
-      if ((rv = app_worker_start_listen (app_wrk, app_listener)))
-	return rv;
-      a->handle = app_listener_handle (app_listener);
-      return 0;
+    }
+  else
+    {
+      app_listener = app_listener_alloc (app);
     }
 
-  /*
-   * Create new app listener
-   */
-  if ((rv = app_listener_alloc_and_init (app, &a->sep_ext, &app_listener)))
-    return rv;
-
-  if ((rv = app_worker_start_listen (app_wrk, app_listener)))
+  if ((rv = app_worker_start_listen (app_wrk, &app_listener, &a->sep_ext)))
     {
-      app_listener_cleanup (app_listener);
+      /* No app workers mapped to listener, clean up */
+      if (clib_bitmap_is_zero (app_listener->workers))
+	app_listener_cleanup (app_listener);
       return rv;
     }
 
@@ -1446,6 +1357,109 @@ vnet_connect (vnet_connect_args_t *a)
    * Not connecting to a local server, propagate to transport
    */
   return app_worker_connect_session (client_wrk, &a->sep_ext, &a->sh);
+}
+
+static void
+vnet_connect2_do_connect (vnet_connect_args_t *a)
+{
+  int rv;
+  ASSERT (session_vlib_thread_is_cl_thread ());
+
+  rv = vnet_connect (a);
+  /* ownership passed to caller due to rpc */
+  session_endpoint_free_ext_cfgs (&a->sep_ext);
+  if (rv)
+    {
+      app_worker_t *app_wrk;
+      app_wrk = application_get_worker (application_get (a->app_index), a->wrk_map_index);
+      app_worker_connect_notify (app_wrk, 0, rv, a->api_context);
+    }
+}
+
+static void
+vnet_connect2_rpc (void *args)
+{
+  u32 n_pending;
+  u32 n_connects = 0, max_connects;
+  app_main_t *am = &app_main;
+
+  ASSERT (session_vlib_thread_is_cl_thread ());
+
+  clib_spinlock_lock (&am->pending_rpc_connects_lock);
+
+  n_pending = clib_fifo_elts (am->pending_rpc_connects);
+  max_connects = clib_min (32, n_pending);
+  vec_validate (am->burst_rpc_connects, max_connects);
+
+  while (n_connects < max_connects)
+    {
+      clib_fifo_sub1 (am->pending_rpc_connects, am->burst_rpc_connects[n_connects]);
+      n_connects += 1;
+    }
+
+  clib_spinlock_unlock (&am->pending_rpc_connects_lock);
+
+  /* Do connects without locking pending_connects */
+  n_connects = 0;
+  while (n_connects < max_connects)
+    {
+      vnet_connect2_do_connect (&am->burst_rpc_connects[n_connects]);
+      n_connects += 1;
+    }
+
+  /* More work to do, program rpc */
+  if (max_connects < n_pending)
+    session_send_rpc_evt_to_thread_force (transport_cl_thread (), vnet_connect2_rpc, 0);
+}
+
+session_error_t
+vnet_connect2 (vnet_connect_args_t *a)
+{
+  u32 connects_thread = transport_cl_thread ();
+  clib_thread_index_t thread_index = vlib_get_thread_index ();
+  app_main_t *am = &app_main;
+  vnet_connect_args_t *pc;
+  u32 n_pending;
+
+  /* If already on worker that handles connects (first), handle request */
+  if (PREDICT_FALSE (thread_index == connects_thread))
+    {
+      vnet_connect2_do_connect (a);
+      return 0;
+    }
+
+  /* Connects done from first worker, so grab pending connects lock */
+  clib_spinlock_lock (&am->pending_rpc_connects_lock);
+
+  clib_fifo_add2 (am->pending_rpc_connects, pc);
+  clib_memcpy (pc, a, sizeof (*a));
+  n_pending = clib_fifo_elts (am->pending_rpc_connects);
+
+  clib_spinlock_unlock (&am->pending_rpc_connects_lock);
+
+  if (n_pending == 1)
+    session_send_rpc_evt_to_thread_force (connects_thread, vnet_connect2_rpc, 0);
+
+  return 0;
+}
+
+session_error_t
+vnet_connect_stream (vnet_connect_args_t *a)
+{
+  app_worker_t *client_wrk;
+  application_t *client;
+
+  /* stream must be opened on same thread as parent connection */
+  ASSERT (a->sep_ext.parent_handle != SESSION_INVALID_HANDLE);
+  ASSERT (vlib_get_thread_index () ==
+	  session_thread_from_handle (a->sep_ext.parent_handle));
+
+  a->sep_ext.opaque = a->api_context;
+
+  client = application_get (a->app_index);
+  client_wrk = application_get_worker (client, a->wrk_map_index);
+
+  return app_worker_connect_stream (client_wrk, &a->sep_ext, &a->sh);
 }
 
 session_error_t
@@ -1526,30 +1540,17 @@ application_change_listener_owner (session_t * s, app_worker_t * app_wrk)
 {
   app_worker_t *old_wrk = app_worker_get (s->app_wrk_index);
   app_listener_t *app_listener;
-  application_t *app;
   int rv;
 
   if (!old_wrk)
     return SESSION_E_INVALID_APPWRK;
 
-  hash_unset (old_wrk->listeners_table, listen_session_get_handle (s));
-  if (session_transport_service_type (s) == TRANSPORT_SERVICE_CL
-      && s->rx_fifo)
-    segment_manager_dealloc_fifos (s->rx_fifo, s->tx_fifo);
-
-  app = application_get (old_wrk->app_index);
-  if (!app)
-    return SESSION_E_NOAPP;
-
   app_listener = app_listener_get (s->al_index);
-
-  /* Only remove from lb for now */
-  app_listener->workers = clib_bitmap_set (app_listener->workers,
-					   old_wrk->wrk_map_index, 0);
-
-  if ((rv = app_worker_start_listen (app_wrk, app_listener)))
+  rv = app_worker_start_listen (app_wrk, &app_listener, 0 /* sep listened on already */);
+  if (rv)
     return rv;
 
+  app_worker_stop_listen (old_wrk, app_listener);
   s->app_wrk_index = app_wrk->wrk_index;
 
   return 0;
@@ -1603,6 +1604,7 @@ application_start_stop_proxy_fib_proto (application_t * app, u8 fib_proto,
   app_listener_t *al;
   session_t *s;
   u32 flags;
+  int rv;
 
   /* TODO decide if we want proxy to be enabled for all workers */
   app_wrk = application_get_default_worker (app);
@@ -1620,10 +1622,17 @@ application_start_stop_proxy_fib_proto (application_t * app, u8 fib_proto,
 	  /* force global scope listener */
 	  flags = app->flags;
 	  app->flags &= ~APP_OPTIONS_FLAGS_USE_LOCAL_SCOPE;
-	  app_listener_alloc_and_init (app, &sep, &al);
-	  app->flags = flags;
+	  al = app_listener_alloc (app);
 
-	  app_worker_start_listen (app_wrk, al);
+	  rv = app_worker_start_listen (app_wrk, &al, &sep);
+	  app->flags = flags;
+	  if (rv)
+	    {
+	      if (clib_bitmap_is_zero (al->workers))
+		app_listener_cleanup (al);
+	      return clib_error_return (0, "proxy listen returned %d", rv);
+	    }
+
 	  s = listen_session_get (al->session_index);
 	  s->flags |= SESSION_F_PROXY;
 	}
@@ -1687,15 +1696,25 @@ void
 application_start_stop_proxy (application_t * app,
 			      transport_proto_t transport_proto, u8 is_start)
 {
+  clib_error_t *error;
+
   if (application_has_local_scope (app))
     application_start_stop_proxy_local_scope (app, transport_proto, is_start);
 
   if (application_has_global_scope (app))
     {
-      application_start_stop_proxy_fib_proto (app, FIB_PROTOCOL_IP4,
-					      transport_proto, is_start);
-      application_start_stop_proxy_fib_proto (app, FIB_PROTOCOL_IP6,
-					      transport_proto, is_start);
+      error =
+	application_start_stop_proxy_fib_proto (app, FIB_PROTOCOL_IP4, transport_proto, is_start);
+      if (error)
+	{
+	  clib_error_report (error);
+	  return;
+	}
+
+      error =
+	application_start_stop_proxy_fib_proto (app, FIB_PROTOCOL_IP6, transport_proto, is_start);
+      if (error)
+	clib_error_report (error);
     }
 }
 
@@ -1736,10 +1755,11 @@ application_get_segment_manager_properties (u32 app_index)
   return &app->sm_properties;
 }
 
-static void
-application_format_listeners (application_t * app, int verbose)
+static u8 *
+format_app_listeners (u8 *s, va_list *args)
 {
-  vlib_main_t *vm = vlib_get_main ();
+  application_t *app = va_arg (*args, application_t *);
+  int verbose = va_arg (*args, int);
   app_worker_map_t *wrk_map;
   app_worker_t *app_wrk;
   u32 sm_index;
@@ -1747,9 +1767,9 @@ application_format_listeners (application_t * app, int verbose)
 
   if (!app)
     {
-      vlib_cli_output (vm, "%U", format_app_worker_listener, NULL /* header */,
-		       0, 0, verbose);
-      return;
+      s = format (s, "%U\n", format_app_worker_listener, NULL /* header */, 0,
+		  0, verbose);
+      return s;
     }
 
   pool_foreach (wrk_map, app->worker_maps)  {
@@ -1757,10 +1777,12 @@ application_format_listeners (application_t * app, int verbose)
     if (hash_elts (app_wrk->listeners_table) == 0)
       continue;
     hash_foreach (handle, sm_index, app_wrk->listeners_table, ({
-      vlib_cli_output (vm, "%U", format_app_worker_listener, app_wrk,
-                       handle, sm_index, verbose);
-    }));
+		    s = format (s, "%U\n", format_app_worker_listener, app_wrk,
+				handle, sm_index, verbose);
+		  }));
   }
+
+  return s;
 }
 
 static void
@@ -1781,82 +1803,61 @@ application_format_connects (application_t * app, int verbose)
   }
 }
 
-u8 *
-format_cert_key_pair (u8 * s, va_list * args)
-{
-  app_cert_key_pair_t *ckpair = va_arg (*args, app_cert_key_pair_t *);
-  int key_len = 0, cert_len = 0;
-  cert_len = vec_len (ckpair->cert);
-  key_len = vec_len (ckpair->key);
-  if (ckpair->cert_key_index == 0)
-    s = format (s, "DEFAULT (cert:%d, key:%d)", cert_len, key_len);
-  else
-    s = format (s, "%d (cert:%d, key:%d)", ckpair->cert_key_index,
-		cert_len, key_len);
-  return s;
-}
+static const char *app_options_flags_str[] = {
+#define _(sym, str) [APP_OPTIONS_##sym] = str,
+  foreach_app_options_flags
+#undef _
+};
 
-u8 *
-format_crypto_engine (u8 * s, va_list * args)
+static u8 *
+format_app_options_flags (u8 *s, va_list *args)
 {
-  u32 engine = va_arg (*args, u32);
-  switch (engine)
+  u32 flags = va_arg (*args, u32);
+  const char *sep = "";
+  int i;
+
+  for (i = 0; i < ARRAY_LEN (app_options_flags_str); i++)
     {
-    case CRYPTO_ENGINE_NONE:
-      return format (s, "none");
-    case CRYPTO_ENGINE_MBEDTLS:
-      return format (s, "mbedtls");
-    case CRYPTO_ENGINE_OPENSSL:
-      return format (s, "openssl");
-    case CRYPTO_ENGINE_PICOTLS:
-      return format (s, "picotls");
-    case CRYPTO_ENGINE_VPP:
-      return format (s, "vpp");
-    default:
-      return format (s, "unknown engine");
+      if (!app_options_flags_str[i])
+	continue;
+      if (!(flags & (1U << i)))
+	continue;
+      s = format (s, "%s%s", sep, app_options_flags_str[i]);
+      sep = ", ";
     }
+
+  if (!sep[0])
+    s = format (s, "none");
+
   return s;
 }
 
-uword
-unformat_crypto_engine (unformat_input_t * input, va_list * args)
+static const char *
+app_segment_type_str (ssvm_segment_type_t segment_type)
 {
-  u8 *a = va_arg (*args, u8 *);
-  if (unformat (input, "mbedtls"))
-    *a = CRYPTO_ENGINE_MBEDTLS;
-  else if (unformat (input, "openssl"))
-    *a = CRYPTO_ENGINE_OPENSSL;
-  else if (unformat (input, "picotls"))
-    *a = CRYPTO_ENGINE_PICOTLS;
-  else if (unformat (input, "vpp"))
-    *a = CRYPTO_ENGINE_VPP;
-  else
-    return 0;
-  return 1;
-}
-
-u8 *
-format_crypto_context (u8 * s, va_list * args)
-{
-  crypto_context_t *crctx = va_arg (*args, crypto_context_t *);
-  s = format (s, "[0x%x][sub%d,ckpair%x]", crctx->ctx_index,
-	      crctx->n_subscribers, crctx->ckpair_index);
-  s = format (s, "[%U]", format_crypto_engine, crctx->crypto_engine);
-  return s;
+  switch (segment_type)
+    {
+    case SSVM_SEGMENT_SHM:
+      return "shm";
+    case SSVM_SEGMENT_MEMFD:
+      return "memfd";
+    case SSVM_SEGMENT_PRIVATE:
+      return "private";
+    default:
+      return "unknown";
+    }
 }
 
 u8 *
 format_application (u8 * s, va_list * args)
 {
   application_t *app = va_arg (*args, application_t *);
-  CLIB_UNUSED (int verbose) = va_arg (*args, int);
+  int verbose = va_arg (*args, int);
   segment_manager_props_t *props;
   const u8 *app_ns_name, *app_name;
   app_worker_map_t *wrk_map;
   app_worker_t *app_wrk;
-  segment_manager_t *sm;
-  u64 handle;
-  u32 sm_index;
+  u32 indent = 2;
 
   if (app == 0)
     {
@@ -1875,36 +1876,47 @@ format_application (u8 * s, va_list * args)
       return s;
     }
 
-  s = format (s, "app-name %v app-index %u ns-index %u seg-size %U\n",
-	      app_name, app->app_index, app->ns_index,
-	      format_memory_size, props->add_segment_size);
-  s = format (s, "rx-fifo-size %U tx-fifo-size %U workers:\n",
-	      format_memory_size, props->rx_fifo_size,
-	      format_memory_size, props->tx_fifo_size);
+  s = format (s, "app:\t %v app-index %u ns %u:%v\n", app_name, app->app_index, app->ns_index,
+	      app_ns_name);
+  s = format (s, "flags:\t %U\n", format_app_options_flags, (u32) app->flags);
+  s = format (s, "runtime: tls-engine %U evt-collector %u\n", format_crypto_engine,
+	      app->crypto_ctx.tls_engine, app->evt_collector_index);
+  s = format (s, "memory:\t seg-size %U add-seg-size %U mq-size %u max-segments %u\n",
+	      format_memory_size, props->segment_size, format_memory_size, props->add_segment_size,
+	      props->evt_q_size, props->max_segments);
+  s = format (s, "\t rx-fifo-size %U tx-fifo-size %U max-fifo-size %U\n", format_memory_size,
+	      (u64) props->rx_fifo_size, format_memory_size, (u64) props->tx_fifo_size,
+	      format_memory_size, (uword) props->max_fifo_size);
+  s = format (s, "\t segment-type %s prealloc-fifos %u prealloc-fifo-hdrs %u\n",
+	      app_segment_type_str (props->segment_type), props->prealloc_fifos,
+	      props->prealloc_fifo_hdrs);
+  s = format (s, "\t high-watermark %u low-watermark %u pct-first-alloc %u\n",
+	      props->high_watermark, props->low_watermark, props->pct_first_alloc);
+  s = format (s, "workers:\n");
 
   pool_foreach (wrk_map, app->worker_maps)  {
       app_wrk = app_worker_get (wrk_map->wrk_index);
-      s = format (s, "%U", format_app_worker, app_wrk);
       if (verbose > 1)
-	{
-	  sm = segment_manager_get (app_wrk->connects_seg_manager);
-	  s = format (s, "segment manager\n %U", format_segment_manager, sm,
-		      1 /* verbose */);
-	  hash_foreach (handle, sm_index, app_wrk->listeners_table, ({
-			  sm = segment_manager_get (sm_index);
-			  s = format (s, " %U\n", format_segment_manager, sm,
-				      1 /* verbose */);
-			}));
-	}
-  }
+	s = format (s, "\n");
+      s = format (s, "%U%U", format_white_space, indent, format_app_worker,
+		  app_wrk, verbose);
+    }
 
   return s;
 }
 
 void
-application_format_all_listeners (vlib_main_t * vm, int verbose)
+application_format_listeners (vlib_main_t *vm, application_t *req_app,
+			      int verbose)
 {
   application_t *app;
+
+  if (req_app)
+    {
+      vlib_cli_output (vm, "%U", format_app_listeners, 0, verbose);
+      vlib_cli_output (vm, "%U", format_app_listeners, req_app, verbose);
+      return;
+    }
 
   if (!pool_elts (app_main.app_pool))
     {
@@ -1912,10 +1924,9 @@ application_format_all_listeners (vlib_main_t * vm, int verbose)
       return;
     }
 
-  application_format_listeners (0, verbose);
-
+  vlib_cli_output (vm, "%U", format_app_listeners, 0, verbose);
   pool_foreach (app, app_main.app_pool)  {
-    application_format_listeners (app, verbose);
+      vlib_cli_output (vm, "%U", format_app_listeners, app, verbose);
   }
 }
 
@@ -1937,43 +1948,38 @@ application_format_all_clients (vlib_main_t * vm, int verbose)
   }
 }
 
-static clib_error_t *
-show_certificate_command_fn (vlib_main_t * vm, unformat_input_t * input,
-			     vlib_cli_command_t * cmd)
+static u8 *
+format_app_mq (u8 *s, va_list *args)
 {
-  app_cert_key_pair_t *ckpair;
-  session_cli_return_if_not_enabled ();
-
-  pool_foreach (ckpair, app_main.cert_key_pair_store)  {
-    vlib_cli_output (vm, "%U", format_cert_key_pair, ckpair);
-  }
-  return 0;
-}
-
-static inline void
-appliction_format_app_mq (vlib_main_t * vm, application_t * app)
-{
+  application_t *app = va_arg (*args, application_t *);
   app_worker_map_t *map;
   app_worker_t *wrk;
   int i;
 
   pool_foreach (map, app->worker_maps)  {
     wrk = app_worker_get (map->wrk_index);
-    vlib_cli_output (vm, "[A%d][%d]%U", app->app_index,
-		     map->wrk_index, format_svm_msg_q,
-		     wrk->event_queue);
+    s = format (s, "[A%d][%d]%U", app->app_index, map->wrk_index,
+		format_svm_msg_q, wrk->event_queue);
   }
 
   for (i = 0; i < vec_len (app->rx_mqs); i++)
-    vlib_cli_output (vm, "[A%d][R%d]%U", app->app_index, i, format_svm_msg_q,
-		     app->rx_mqs[i].mq);
+  s = format (s, "[A%d][R%d]%U", app->app_index, i, format_svm_msg_q,
+	      app->rx_mqs[i].mq);
+
+  return s;
 }
 
 static clib_error_t *
-appliction_format_all_app_mq (vlib_main_t * vm)
+application_format_mqs (vlib_main_t *vm, application_t *req_app)
 {
   application_t *app;
   int i, n_threads;
+
+  if (req_app)
+  {
+    vlib_cli_output (vm, "%U", format_app_mq, req_app);
+    return 0;
+  }
 
   n_threads = vlib_get_n_threads ();
 
@@ -1983,10 +1989,24 @@ appliction_format_all_app_mq (vlib_main_t * vm)
 		       session_main_get_vpp_event_queue (i));
     }
 
-  pool_foreach (app, app_main.app_pool)  {
-      appliction_format_app_mq (vm, app);
-  }
+  pool_foreach (app, app_main.app_pool)
+    {
+      vlib_cli_output (vm, "%U", format_app_mq, app);
+    }
   return 0;
+}
+
+uword
+unformat_app_index (unformat_input_t *input, va_list *args)
+{
+  u32 *app_index = va_arg (*args, u32 *);
+  app_main_t *am = &app_main;
+
+  if (unformat (input, "%d", app_index))
+    return 1;
+
+  return unformat_user (input, unformat_hash_vec_string, am->app_by_name,
+			app_index);
 }
 
 static clib_error_t *
@@ -1994,7 +2014,7 @@ show_app_command_fn (vlib_main_t * vm, unformat_input_t * input,
 		     vlib_cli_command_t * cmd)
 {
   int do_server = 0, do_client = 0, do_mq = 0, do_transports = 0;
-  application_t *app;
+  application_t *app = 0;
   u32 app_index = ~0;
   int verbose = 0;
   u8 is_ta;
@@ -2005,40 +2025,39 @@ show_app_command_fn (vlib_main_t * vm, unformat_input_t * input,
     {
       if (unformat (input, "server"))
 	do_server = 1;
+      else if (unformat (input, "listeners"))
+	do_server = 1;
       else if (unformat (input, "client"))
 	do_client = 1;
       else if (unformat (input, "transports"))
 	do_transports = 1;
       else if (unformat (input, "mq"))
 	do_mq = 1;
-      else if (unformat (input, "%u", &app_index))
-	;
       else if (unformat (input, "verbose"))
 	verbose = 1;
+      else if (unformat (input, "%U", unformat_app_index, &app_index))
+	;
       else
 	return clib_error_return (0, "unknown input `%U'",
 				  format_unformat_error, input);
     }
 
-  if (do_mq && app_index != ~0)
+  if (app_index != ~0)
     {
       app = application_get_if_valid (app_index);
       if (!app)
 	return clib_error_return (0, "No app with index %u", app_index);
-
-      appliction_format_app_mq (vm, app);
-      return 0;
     }
 
   if (do_mq)
     {
-      appliction_format_all_app_mq (vm);
+      application_format_mqs (vm, app);
       return 0;
     }
 
   if (do_server)
     {
-      application_format_all_listeners (vm, verbose);
+      application_format_listeners (vm, app, verbose);
       return 0;
     }
 
@@ -2048,12 +2067,8 @@ show_app_command_fn (vlib_main_t * vm, unformat_input_t * input,
       return 0;
     }
 
-  if (app_index != ~0)
+  if (app)
     {
-      app = application_get_if_valid (app_index);
-      if (!app)
-	return clib_error_return (0, "No app with index %u", app_index);
-
       vlib_cli_output (vm, "%U", format_application, app, ++verbose);
       return 0;
     }
@@ -2072,85 +2087,6 @@ show_app_command_fn (vlib_main_t * vm, unformat_input_t * input,
   return 0;
 }
 
-/* Certificate store */
-
-static app_cert_key_pair_t *
-app_cert_key_pair_alloc ()
-{
-  app_cert_key_pair_t *ckpair;
-  pool_get (app_main.cert_key_pair_store, ckpair);
-  clib_memset (ckpair, 0, sizeof (*ckpair));
-  ckpair->cert_key_index = ckpair - app_main.cert_key_pair_store;
-  return ckpair;
-}
-
-app_cert_key_pair_t *
-app_cert_key_pair_get_if_valid (u32 index)
-{
-  if (pool_is_free_index (app_main.cert_key_pair_store, index))
-    return 0;
-  return app_cert_key_pair_get (index);
-}
-
-app_cert_key_pair_t *
-app_cert_key_pair_get (u32 index)
-{
-  return pool_elt_at_index (app_main.cert_key_pair_store, index);
-}
-
-app_cert_key_pair_t *
-app_cert_key_pair_get_default ()
-{
-  /* To maintain legacy bapi */
-  return app_cert_key_pair_get (0);
-}
-
-int
-vnet_app_add_cert_key_pair (vnet_app_add_cert_key_pair_args_t * a)
-{
-  app_cert_key_pair_t *ckpair = app_cert_key_pair_alloc ();
-  vec_validate (ckpair->cert, a->cert_len - 1);
-  clib_memcpy_fast (ckpair->cert, a->cert, a->cert_len);
-  vec_validate (ckpair->key, a->key_len - 1);
-  clib_memcpy_fast (ckpair->key, a->key, a->key_len);
-  a->index = ckpair->cert_key_index;
-  return 0;
-}
-
-int
-vnet_app_add_cert_key_interest (u32 index, u32 app_index)
-{
-  app_cert_key_pair_t *ckpair;
-  if (!(ckpair = app_cert_key_pair_get_if_valid (index)))
-    return -1;
-  if (vec_search (ckpair->app_interests, app_index) != ~0)
-    vec_add1 (ckpair->app_interests, app_index);
-  return 0;
-}
-
-int
-vnet_app_del_cert_key_pair (u32 index)
-{
-  app_cert_key_pair_t *ckpair;
-  application_t *app;
-  u32 *app_index;
-
-  if (!(ckpair = app_cert_key_pair_get_if_valid (index)))
-    return SESSION_E_INVALID;
-
-  vec_foreach (app_index, ckpair->app_interests)
-  {
-    if ((app = application_get_if_valid (*app_index))
-	&& app->cb_fns.app_cert_key_pair_delete_callback)
-      app->cb_fns.app_cert_key_pair_delete_callback (ckpair);
-  }
-
-  vec_free (ckpair->cert);
-  vec_free (ckpair->key);
-  pool_put (app_main.cert_key_pair_store, ckpair);
-  return 0;
-}
-
 clib_error_t *
 application_init (vlib_main_t * vm)
 {
@@ -2158,13 +2094,11 @@ application_init (vlib_main_t * vm)
   u32 n_workers;
 
   n_workers = vlib_num_workers ();
-
-  /* Index 0 was originally used by legacy apis, maintain as invalid */
-  (void) app_cert_key_pair_alloc ();
-  am->last_crypto_engine = CRYPTO_ENGINE_LAST;
-  am->app_by_name = hash_create_vec (0, sizeof (u8), sizeof (uword));
-
   vec_validate (am->wrk, n_workers);
+  am->app_by_name = hash_create_vec (0, sizeof (u8), sizeof (uword));
+  clib_spinlock_init (&am->pending_rpc_connects_lock);
+
+  application_crypto_init ();
 
   return 0;
 }
@@ -2173,33 +2107,7 @@ VLIB_INIT_FUNCTION (application_init);
 
 VLIB_CLI_COMMAND (show_app_command, static) = {
   .path = "show app",
-  .short_help = "show app [index] [server|client] [mq] [verbose] "
+  .short_help = "show app [index] [listeners|client] [mq] [verbose] "
 		"[transports]",
   .function = show_app_command_fn,
 };
-
-VLIB_CLI_COMMAND (show_certificate_command, static) = {
-  .path = "show app certificate",
-  .short_help = "list app certs and keys present in store",
-  .function = show_certificate_command_fn,
-};
-
-crypto_engine_type_t
-app_crypto_engine_type_add (void)
-{
-  return (++app_main.last_crypto_engine);
-}
-
-u8
-app_crypto_engine_n_types (void)
-{
-  return (app_main.last_crypto_engine + 1);
-}
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,17 +1,6 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Doc.ai and/or its affiliates.
  * Copyright (c) 2020 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/adj/adj_midchain.h>
@@ -44,6 +33,12 @@ wg_peer_endpoint_init (wg_peer_endpoint_t *ep, const ip46_address_t *addr,
 }
 
 static void
+wg_peer_adj_reset_stacking (adj_index_t ai)
+{
+  adj_midchain_delegate_remove (ai);
+}
+
+static void
 wg_peer_clear (vlib_main_t * vm, wg_peer_t * peer)
 {
   index_t perri = peer - wg_peer_pool;
@@ -69,7 +64,7 @@ wg_peer_clear (vlib_main_t * vm, wg_peer_t * peer)
       wg_peer_by_adj_index[*adj_index] = INDEX_INVALID;
 
       if (adj_is_valid (*adj_index))
-	adj_midchain_delegate_unstack (*adj_index);
+	wg_peer_adj_reset_stacking (*adj_index);
     }
   peer->input_thread_index = ~0;
   peer->output_thread_index = ~0;
@@ -121,7 +116,7 @@ wg_peer_adj_stack (wg_peer_t *peer, adj_index_t ai)
   if (!vnet_sw_interface_is_admin_up (vnet_get_main (), wgi->sw_if_index) ||
       !wg_peer_can_send (peer))
     {
-      adj_midchain_delegate_unstack (ai);
+      wg_peer_adj_reset_stacking (ai);
     }
   else
     {
@@ -136,12 +131,6 @@ wg_peer_adj_stack (wg_peer_t *peer, adj_index_t ai)
 
       adj_midchain_delegate_stack (ai, fib_index, &dst);
     }
-}
-
-static void
-wg_peer_adj_reset_stacking (adj_index_t ai)
-{
-  adj_midchain_delegate_remove (ai);
 }
 
 static void
@@ -235,12 +224,18 @@ wg_peer_enable (vlib_main_t *vm, wg_peer_t *peer)
 {
   index_t peeri = peer - wg_peer_pool;
   wg_if_t *wg_if;
+  u8 preshared_key[NOISE_SYMMETRIC_KEY_LEN];
   u8 public_key[NOISE_PUBLIC_KEY_LEN];
 
   wg_if = wg_if_get (wg_if_find_by_sw_if_index (peer->wg_sw_if_index));
+  clib_memcpy (preshared_key, peer->remote.r_psk, NOISE_SYMMETRIC_KEY_LEN);
   clib_memcpy (public_key, peer->remote.r_public, NOISE_PUBLIC_KEY_LEN);
 
-  noise_remote_init (vm, &peer->remote, peeri, public_key, wg_if->local_idx);
+  bool preshared_key_set =
+    memcmp (preshared_key, (uint8_t[NOISE_SYMMETRIC_KEY_LEN]){ 0 }, NOISE_SYMMETRIC_KEY_LEN) != 0;
+
+  noise_remote_init (vm, &peer->remote, peeri, preshared_key, preshared_key_set, public_key,
+		     wg_if->local_idx);
 
   wg_timers_send_first_handshake (peer);
 }
@@ -437,9 +432,9 @@ wg_peer_update_endpoint_from_mt (index_t peeri, const ip46_address_t *addr,
 }
 
 int
-wg_peer_add (u32 tun_sw_if_index, const u8 public_key[NOISE_PUBLIC_KEY_LEN],
-	     u32 table_id, const ip46_address_t *endpoint,
-	     const fib_prefix_t *allowed_ips, u16 port,
+wg_peer_add (u32 tun_sw_if_index, const u8 preshared_key[NOISE_SYMMETRIC_KEY_LEN],
+	     bool preshared_key_set, const u8 public_key[NOISE_PUBLIC_KEY_LEN], u32 table_id,
+	     const ip46_address_t *endpoint, const fib_prefix_t *allowed_ips, u16 port,
 	     u16 persistent_keepalive, u32 *peer_index)
 {
   wg_if_t *wg_if;
@@ -480,8 +475,8 @@ wg_peer_add (u32 tun_sw_if_index, const u8 public_key[NOISE_PUBLIC_KEY_LEN],
       return (rv);
     }
 
-  noise_remote_init (vm, &peer->remote, peer - wg_peer_pool, public_key,
-		     wg_if->local_idx);
+  noise_remote_init (vm, &peer->remote, peer - wg_peer_pool, preshared_key, preshared_key_set,
+		     public_key, wg_if->local_idx);
   cookie_maker_init (&peer->cookie_maker, public_key);
 
   if (vnet_sw_interface_is_admin_up (vnet_get_main (), tun_sw_if_index))
@@ -547,11 +542,13 @@ format_wg_peer (u8 * s, va_list * va)
   index_t peeri = va_arg (*va, index_t);
   fib_prefix_t *allowed_ip;
   adj_index_t *adj_index;
-  u8 key[NOISE_KEY_LEN_BASE64];
+  u8 preshared_key[NOISE_KEY_LEN_BASE64];
+  u8 public_key[NOISE_KEY_LEN_BASE64];
   wg_peer_t *peer;
 
   peer = wg_peer_get (peeri);
-  key_to_base64 (peer->remote.r_public, NOISE_PUBLIC_KEY_LEN, key);
+  key_to_base64 (peer->remote.r_public, NOISE_PUBLIC_KEY_LEN, public_key);
+  key_to_base64 (peer->remote.r_psk, NOISE_SYMMETRIC_KEY_LEN, preshared_key);
 
   s = format (
     s,
@@ -565,8 +562,12 @@ format_wg_peer (u8 * s, va_list * va)
     {
       s = format (s, " %d", *adj_index);
     }
-  s = format (s, "\n  key:%=s %U", key, format_hex_bytes,
-	      peer->remote.r_public, NOISE_PUBLIC_KEY_LEN);
+  if (memcmp (peer->remote.r_psk, (uint8_t[NOISE_SYMMETRIC_KEY_LEN]){ 0 },
+	      NOISE_SYMMETRIC_KEY_LEN) != 0)
+    s = format (s, "\n  pre-shared key:%=s %U", preshared_key, format_hex_bytes, peer->remote.r_psk,
+		NOISE_SYMMETRIC_KEY_LEN);
+  s = format (s, "\n  public key:%=s %U", public_key, format_hex_bytes, peer->remote.r_public,
+	      NOISE_PUBLIC_KEY_LEN);
   s = format (s, "\n  allowed-ips:");
   vec_foreach (allowed_ip, peer->allowed_ips)
   {
@@ -575,11 +576,3 @@ format_wg_peer (u8 * s, va_list * va)
 
   return s;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -80,16 +80,23 @@ if [ -n "$CLI_SOCK" ]; then
   CLI_LISTEN_CFG="cli-listen $CLI_SOCK"
 fi
 
+DPDK_TSO=""
+if [[ -n "$TSO_ENABLE" ]]; then
+  DPDK_TSO="tso on"
+fi
+
 if [[ -z "$DPDK_DISABLE" ]]; then
   DPDK_CFG="dpdk {   	                                        \
 		dev $DPDK_DEV {                                 \
                 	num-tx-desc $IF_TX_DESC                 \
                         num-rx-desc $IF_RX_DESC                 \
   	       		num-rx-queues $CFG_RX_QS		\
+			$DPDK_TSO                               \
              	}                                               \
 		$SOCK_MEM_CFG					\
 		$DPDK_CSUM					\
-        }"
+        }                                                       \
+	buffers { $CFG_MBUFS }"
 else
   DPDK_PLUGIN_DISABLE="plugin dpdk_plugin.so {disable}"
 fi
@@ -117,9 +124,10 @@ function start_vpp
   		full-coredump 					\
   		exec $CFG_DIR/$CFG_FILE				\
 		$CLI_LISTEN_CFG					\
+		cli-no-pager                                    \
 		poll-sleep-usec 0				\
   	}							\
-  	heapsize $HEAP_SIZE					\
+        memory { main-heap-size $HEAP_SIZE }			\
   	api-trace { on }					\
 	api-segment {						\
 	  global-size $API_GLOBAL_SIZE				\
@@ -136,18 +144,18 @@ function start_vpp
 		main-core $MAIN_CORE				\
                 $CFG_CORELIST_WKS                               \
   	}							\
-	buffers { $CFG_MBUFS }					\
 	$DPDK_CFG						\
 	$SESSION_CFG						\
 	$TCP_CFG						\
 	$UDP_CFG						\
 	$SOCK_CFG						\
 	$TLS_CFG						\
+        $QUIC_CFG                                               \
 	plugins {						\
 	  plugin unittest_plugin.so {enable}			\
 	  plugin http_unittest_plugin.so {enable}		\
 	  $QUIC_PLUGIN						\
-	  $QUIC_QUICLY_PLUGIN			\
+	  $QUIC_QUICLY_PLUGIN			                \
 	  $SRTP_PLUGIN						\
 	  $DPDK_PLUGIN_DISABLE					\
 	}

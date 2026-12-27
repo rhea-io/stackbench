@@ -1,39 +1,7 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Copyright (c) 2001, 2002, 2003 Eliot Dresselhaus
  */
-/*
-  Copyright (c) 2001, 2002, 2003 Eliot Dresselhaus
-
-  Permission is hereby granted, free of charge, to any person obtaining
-  a copy of this software and associated documentation files (the
-  "Software"), to deal in the Software without restriction, including
-  without limitation the rights to use, copy, modify, merge, publish,
-  distribute, sublicense, and/or sell copies of the Software, and to
-  permit persons to whom the Software is furnished to do so, subject to
-  the following conditions:
-
-  The above copyright notice and this permission notice shall be
-  included in all copies or substantial portions of the Software.
-
-  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-*/
 
 #ifdef __KERNEL__
 
@@ -93,6 +61,8 @@
 # include <netinet/if_ether.h>
 #endif /* __KERNEL__ */
 
+#include <vppinfra/elf_clib.h>
+#include <vppinfra/stack.h>
 #include <vppinfra/format.h>
 #include <vppinfra/error.h>
 
@@ -496,4 +466,56 @@ unformat_unix_gid (unformat_input_t * input, va_list * args)
   return 0;
 }
 
+/*
+ * format_backtrace()
+ *
+ * Usage:
+ *
+ *   void *pc[15];
+ *   count = clib_stack_frame_get_raw (pc, ARRAY_LEN (pc), 2);
+ *   ...
+ *   s = format (s, "%U", format_backtrace, pc, count);
+ *
+ * Output:
+ *
+ * #0  0x00007f99763d8e7a _clib_error + 0xda
+ * #1  0x00007f99359d493f test_command_fn + 0x3ff
+ * #2  0x00007f9976472950 vlib_cli_dispatch_sub_commands + 0xa60
+ * #3  0x00007f9976472746 vlib_cli_dispatch_sub_commands + 0x856
+ * #4  0x00007f9976472746 vlib_cli_dispatch_sub_commands + 0x856
+ * #5  0x00007f9976471e6d vlib_cli_input + 0x7d
+ * #6  0x00007f99764f4c49 unix_cli_exec + 0x6b9
+ * #7  0x00007f9976472950 vlib_cli_dispatch_sub_commands + 0xa60
+ * #8  0x00007f9976471e6d vlib_cli_input + 0x7d
+ * #9  0x00007f99764fe953 startup_config_process + 0xf3
+ * #10 0x00007f997648fa77 vlib_process_bootstrap + 0x17
+ * #11 0x00007f99764425e0 0x7f99764425e0
+ */
+__clib_export u8 *
+format_backtrace (u8 *s, va_list *args)
+{
+  void **pc = va_arg (*args, void **); /* array: program counter addresses */
+  int n = va_arg (*args, int);	       /* number of addresses to print */
+  u32 indent;
+  int i;
+
+  indent = format_get_indent (s);
+
+  for (i = 0; i < n; ++i)
+    {
+      if (!pc[i])
+	break;
+      if (i)
+	s = format (s, "%U", format_white_space, indent);
+
+/* Is this qualification needed? */
+#if defined(CLIB_UNIX) && !defined(__APPLE__)
+      s = format (s, "#%-2d 0x%016lx %U\n", i, pc[i], format_clib_elf_symbol_with_address, pc[i]);
+#else
+      s = format (s, " %p\n", pc[i]);
+#endif
+    }
+
+  return s;
+}
 #endif /* __KERNEL__ */

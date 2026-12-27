@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef __sock_test_h__
@@ -20,7 +10,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include <hs_apps/vcl/vcl_test.h>
+#include <vperf/vcl/vperf.h>
 
 #define SOCK_TEST_AF_UNIX_FILENAME    "/tmp/ldp_server_af_unix_socket"
 #define SOCK_TEST_MIXED_EPOLL_DATA    "Hello, world! (over an AF_UNIX socket)"
@@ -51,8 +41,7 @@
 }
 
 static inline int
-sock_test_read (int fd, uint8_t * buf, uint32_t nbytes,
-		vcl_test_stats_t * stats)
+sock_test_read (int fd, uint8_t *buf, uint32_t nbytes, vperf_stats_t *stats)
 {
   int rx_bytes;
 
@@ -84,8 +73,7 @@ sock_test_read (int fd, uint8_t * buf, uint32_t nbytes,
 }
 
 static inline int
-sock_test_write (int fd, uint8_t * buf, uint32_t nbytes,
-		 vcl_test_stats_t * stats, uint32_t verbose)
+sock_test_write (int fd, uint8_t *buf, uint32_t nbytes, vperf_stats_t *stats, uint32_t verbose)
 {
   int tx_bytes = 0, nbytes_left = nbytes, rv;
 
@@ -132,11 +120,3 @@ sock_test_write (int fd, uint8_t * buf, uint32_t nbytes,
 }
 
 #endif /* __sock_test_h__ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

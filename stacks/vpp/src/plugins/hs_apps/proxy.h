@@ -1,20 +1,10 @@
 
-/*
- * builtin_proxy.h - skeleton vpp engine plug-in header file
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
+/* builtin_proxy.h - skeleton vpp engine plug-in header file */
+
 #ifndef __included_proxy_h__
 #define __included_proxy_h__
 
@@ -28,10 +18,11 @@
 
 #include <http/http.h>
 
-#define foreach_proxy_session_side_state                                      \
-  _ (CREATED, "created")                                                      \
-  _ (CONNECTING, "connecting")                                                \
-  _ (ESTABLISHED, "establiehed")                                              \
+#define foreach_proxy_session_side_state                                                           \
+  _ (CREATED, "created")                                                                           \
+  _ (CONNECTING, "connecting")                                                                     \
+  _ (ESTABLISHED, "establiehed")                                                                   \
+  _ (CLOSING, "closing")                                                                           \
   _ (CLOSED, "closed")
 
 typedef enum proxy_session_side_state_
@@ -66,15 +57,41 @@ typedef struct
   volatile int ao_disconnected;
 
   u32 ps_index;
+  u32 cfg_index;
 } proxy_session_t;
 
 typedef struct proxy_worker_
 {
   proxy_session_side_ctx_t *ctx_pool;
-  clib_spinlock_t pending_connects_lock;
-  vnet_connect_args_t *pending_connects;
-  vnet_connect_args_t *burst_connects;
 } proxy_worker_t;
+
+typedef enum
+{
+  PROXY_ACTION_REVERSE_CONNECT,
+  PROXY_ACTION_CONNECT,
+} proxy_server_action_t;
+
+typedef struct
+{
+  /* Listener configuration */
+  session_endpoint_cfg_t listener_sep;
+
+  /* SSL/TLS configuration (optional) */
+  u8 *cert_file;
+  u8 *key_file;
+  u32 ckpair_index;
+
+  /* HTTP-specific configuration */
+  u8 *path;			/**< URI path for HTTP */
+  proxy_server_action_t action; /**< Action: connect or reverse-connect */
+  u8 is_http3;
+  u8 masque_draft03_enabled;
+
+  /* Upstream for reverse-connect */
+  session_endpoint_cfg_t upstream_sep;
+
+  u8 is_configured; /**< Server entry is configured */
+} proxy_server_config_t;
 
 typedef struct
 {
@@ -88,7 +105,6 @@ typedef struct
   u32 server_app_index;			/**< server app index */
   u32 active_open_client_index;		/**< active open API client handle */
   u32 active_open_app_index;		/**< active open index after attach */
-  u32 ckpair_index;			/**< certkey pair index for tls */
 
   http_headers_ctx_t capsule_proto_header;
   u8 *capsule_proto_header_buf;
@@ -105,8 +121,12 @@ typedef struct
   u8 prealloc_fifos;			/**< Request fifo preallocation */
   u32 idle_timeout; /**< connect-proxy timeout for idle connections */
   int rcv_buffer_size;
-  session_endpoint_cfg_t server_sep;
-  session_endpoint_cfg_t *client_sep;
+
+  /*
+   * Startup configuration
+   */
+  proxy_server_config_t *server_configs; /**< Server configurations */
+  u32 ckpair_index;
 
   /*
    * Flags
@@ -124,11 +144,3 @@ proxy_worker_get (clib_thread_index_t thread_index)
 }
 
 #endif /* __included_proxy_h__ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

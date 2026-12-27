@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2011-2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 /**
@@ -586,57 +576,74 @@ format_lldp_intfs_detail (u8 * s, vlib_main_t * vm, const lldp_main_t * lm)
         s = format(s, "\nLocal Interface name: %v\n"
                       "Local Port Description: %s\n",
                        hw->name, n->port_desc);
-        if (n->mgmt_ip4)
-          {
-            s = format (s, "Local Management address: %U\n",
-      	                format_ip4_address, n->mgmt_ip4, vec_len (n->mgmt_ip4));
-          }
+	if ((n->mgmt_ip4 == 0) && (n->mgmt_ip6 == 0))
+	{
+	  s = format (s, "Local Management MAC address: %U\n", format_mac_address, hw->hw_address);
+	}
+	if (n->mgmt_ip4)
+	{
+	  s = format (s, "Local Management address: %U\n", format_ip4_address, n->mgmt_ip4,
+		      vec_len (n->mgmt_ip4));
+	}
 
-        if (n->mgmt_ip6)
-          {
-            s = format (s, "Local Management address IPV6: %U\n",
-                        format_ip6_address, n->mgmt_ip6, vec_len (n->mgmt_ip6));
-          }
+	if (n->mgmt_ip6)
+	{
+	  s = format (s, "Local Management address IPV6: %U\n", format_ip6_address, n->mgmt_ip6,
+		      vec_len (n->mgmt_ip6));
+	}
 
-        if (n->mgmt_oid)
-          {
-            s = format (s, "Local Management address OID: %U\n",
-                        format_ascii_bytes, n->mgmt_oid, vec_len (n->mgmt_oid));
-          }
+	if (n->mgmt_oid)
+	{
+	  s = format (s, "Local Management address OID: %U\n", format_ascii_bytes, n->mgmt_oid,
+		      vec_len (n->mgmt_oid));
+	}
 
-        /* Interface shutdown */
-        if (!(sw->flags & VNET_SW_INTERFACE_FLAG_ADMIN_UP))
-          {
-            s = format(s, "Interface/peer state: interface down\n"
-                       "Last packet sent: %U\n",
-                       format_time_ago, n->last_sent, now);
-          }
-        else if (now < n->last_heard + n->ttl)
-          {
-            s = format(s,
-                       "Interface/peer state: active\n"
-                       "Peer chassis ID: %U\nRemote port ID: %U\n"
-                       "Last packet sent: %U\nLast packet received: %U\n",
-                       format_lldp_chassis_id, n->chassis_id_subtype,
-                       n->chassis_id, vec_len(n->chassis_id), 1,
-                       format_lldp_port_id, n->port_id_subtype, n->port_id,
-                       vec_len(n->port_id), 1, format_time_ago, n->last_sent,
-                       now, format_time_ago, n->last_heard, now);
-          }
-        else
-          {
-            s = format(s,
-                       "Interface/peer state: inactive(timeout)\n"
-                       "Last known peer chassis ID: %U\n"
-                       "Last known peer port ID: %U\nLast packet sent: %U\n"
-                       "Last packet received: %U\n",
-                       format_lldp_chassis_id, n->chassis_id_subtype,
-                       n->chassis_id, vec_len(n->chassis_id), 1,
-                       format_lldp_port_id, n->port_id_subtype, n->port_id,
-                       vec_len(n->port_id), 1, format_time_ago, n->last_sent,
-                       now, format_time_ago, n->last_heard, now);
-          }
-      }
+	/* Interface shutdown */
+	if (!(sw->flags & VNET_SW_INTERFACE_FLAG_ADMIN_UP))
+	{
+	  s = format (s,
+		      "Interface/peer state: interface down\n"
+		      "Last packet sent: %U\n",
+		      format_time_ago, n->last_sent, now);
+	}
+
+	else
+	{
+	  bool active = 0;
+
+	  if (n->last_heard)
+	    {
+	      if (now < n->last_heard + n->ttl)
+		{
+		  active = 1;
+		}
+	    }
+
+	  if (active)
+	    {
+	      s = format (s,
+			  "Interface/peer state: active\n"
+			  "Peer chassis ID: %U\nRemote port ID: %U\n"
+			  "Last packet sent: %U\nLast packet received: %U\n",
+			  format_lldp_chassis_id, n->chassis_id_subtype, n->chassis_id,
+			  vec_len (n->chassis_id), 1, format_lldp_port_id, n->port_id_subtype,
+			  n->port_id, vec_len (n->port_id), 1, format_time_ago, n->last_sent, now,
+			  format_time_ago, n->last_heard, now);
+	    }
+	  else
+	    {
+	      s = format (s,
+			  "Interface/peer state: inactive(timeout)\n"
+			  "Last known peer chassis ID: %U\n"
+			  "Last known peer port ID: %U\nLast packet sent: %U\n"
+			  "Last packet received: %U\n",
+			  format_lldp_chassis_id, n->chassis_id_subtype, n->chassis_id,
+			  vec_len (n->chassis_id), 1, format_lldp_port_id, n->port_id_subtype,
+			  n->port_id, vec_len (n->port_id), 1, format_time_ago, n->last_sent, now,
+			  format_time_ago, n->last_heard, now);
+	    }
+	}
+    }
   return s;
 }
 
@@ -668,21 +675,31 @@ format_lldp_intfs (u8 * s, va_list * va)
         /* Interface shutdown */
         if (!(sw->flags & VNET_SW_INTERFACE_FLAG_ADMIN_UP))
           continue;
-        if (now < n->last_heard + n->ttl)
-          {
-            s = format(s, "%-25v %-25U %-25U %=15U %=15U %=10s\n", hw->name,
-                       format_lldp_chassis_id, n->chassis_id_subtype,
-                       n->chassis_id, vec_len(n->chassis_id), 0,
-                       format_lldp_port_id, n->port_id_subtype, n->port_id,
-                       vec_len(n->port_id), 0, format_time_ago, n->last_heard,
-                       now, format_time_ago, n->last_sent, now, "active");
-          }
-        else
-          {
-            s = format(s, "%-25v %-25s %-25s %=15U %=15U %=10s\n", hw->name,
-                       "", "", format_time_ago, n->last_heard, now,
-                       format_time_ago, n->last_sent, now, "inactive");
-          }
+
+	bool active = 0;
+
+	if (n->last_heard)
+	  {
+	    if (now < n->last_heard + n->ttl)
+	      {
+		active = 1;
+	      }
+	  }
+
+	if (active)
+	  {
+	    s = format (s, "%-25v %-25U %-25U %=15U %=15U %=10s\n", hw->name,
+			format_lldp_chassis_id, n->chassis_id_subtype, n->chassis_id,
+			vec_len (n->chassis_id), 0, format_lldp_port_id, n->port_id_subtype,
+			n->port_id, vec_len (n->port_id), 0, format_time_ago, n->last_heard, now,
+			format_time_ago, n->last_sent, now, "active");
+	  }
+	else
+	  {
+	    s =
+	      format (s, "%-25v %-25s %-25s %=15U %=15U %=10s\n", hw->name, "", "", format_time_ago,
+		      n->last_heard, now, format_time_ago, n->last_sent, now, "inactive");
+	  }
       }
   return s;
 }
@@ -745,11 +762,3 @@ lldp_input_format_trace (u8 * s, va_list * args)
 
   return s;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

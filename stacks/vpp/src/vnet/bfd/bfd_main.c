@@ -1,17 +1,8 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2011-2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 /**
  * @file
  * @brief BFD nodes implementation
@@ -626,7 +617,7 @@ bfd_event_rpc (u32 bs_idx)
   bfd_rpc_event_t *event = (bfd_rpc_event_t *) data;
 
   event->bs_idx = bs_idx;
-  vl_api_rpc_call_main_thread (bfd_rpc_event_cb, data, data_size);
+  vlib_rpc_call_main_thread (bfd_rpc_event_cb, data, data_size);
 }
 
 typedef struct
@@ -660,7 +651,7 @@ bfd_notify_listeners_rpc (u32 bs_idx)
   u8 data[data_size];
   bfd_rpc_notify_listeners_t *notify = (bfd_rpc_notify_listeners_t *) data;
   notify->bs_idx = bs_idx;
-  vl_api_rpc_call_main_thread (bfd_rpc_notify_listeners_cb, data, data_size);
+  vlib_rpc_call_main_thread (bfd_rpc_notify_listeners_cb, data, data_size);
 }
 
 static void
@@ -816,8 +807,10 @@ static void
 bfd_add_sha1_auth_section (vlib_main_t *vm, vlib_buffer_t *b,
 			   bfd_session_t *bs)
 {
+  vnet_crypto_hash_ctx_t *ctx;
   bfd_pkt_with_sha1_auth_t *pkt = vlib_buffer_get_current (b);
   bfd_auth_sha1_t *auth = &pkt->sha1_auth;
+  vnet_crypto_hash_op_t op;
   b->current_length += sizeof (*auth);
   pkt->pkt.head.length += sizeof (*auth);
   bfd_pkt_set_auth_present (&pkt->pkt);
@@ -839,12 +832,15 @@ bfd_add_sha1_auth_section (vlib_main_t *vm, vlib_buffer_t *b,
 	       sizeof (bs->auth.curr_key->key));
   unsigned char hash[sizeof (auth->hash)];
 
-  vnet_crypto_op_t op;
-  vnet_crypto_op_init (&op, VNET_CRYPTO_OP_SHA1_HASH);
+  ctx = vnet_crypto_hash_ctx_create (VNET_CRYPTO_HASH_ALG_SHA1_160);
+  ASSERT (ctx != 0);
+  vnet_crypto_hash_op_init (&op);
+  op.ctx = ctx;
   op.src = (u8 *) pkt;
   op.len = sizeof (*pkt);
   op.digest = hash;
-  vnet_crypto_process_ops (vm, &op, 1);
+  vnet_crypto_process_hash_ops (vm, &op, 0, 1);
+  vnet_crypto_hash_ctx_destroy (ctx);
   BFD_DBG ("hashing: %U", format_hex_bytes, pkt, sizeof (*pkt));
   clib_memcpy (auth->hash, hash, sizeof (hash));
 }
@@ -1733,16 +1729,21 @@ bfd_verify_pkt_auth_key_sha1 (vlib_main_t *vm, const bfd_pkt_t *pkt,
 
   u8 hash_from_packet[STRUCT_SIZE_OF (bfd_auth_sha1_t, hash)];
   u8 calculated_hash[STRUCT_SIZE_OF (bfd_auth_sha1_t, hash)];
+  vnet_crypto_hash_ctx_t *ctx;
+  vnet_crypto_hash_op_t op;
   clib_memcpy (hash_from_packet, with_sha1->sha1_auth.hash,
 	       sizeof (with_sha1->sha1_auth.hash));
   clib_memcpy (with_sha1->sha1_auth.hash, auth_key->key,
 	       sizeof (auth_key->key));
-  vnet_crypto_op_t op;
-  vnet_crypto_op_init (&op, VNET_CRYPTO_OP_SHA1_HASH);
+  ctx = vnet_crypto_hash_ctx_create (VNET_CRYPTO_HASH_ALG_SHA1_160);
+  ASSERT (ctx != 0);
+  vnet_crypto_hash_op_init (&op);
+  op.ctx = ctx;
   op.src = (u8 *) with_sha1;
   op.len = sizeof (*with_sha1);
   op.digest = calculated_hash;
-  vnet_crypto_process_ops (vm, &op, 1);
+  vnet_crypto_process_hash_ops (vm, &op, 0, 1);
+  vnet_crypto_hash_ctx_destroy (ctx);
 
   /* Restore the modified data within the packet */
   clib_memcpy (with_sha1->sha1_auth.hash, hash_from_packet,
@@ -2349,11 +2350,3 @@ bfd_auth_del_key (u32 conf_key_id)
 }
 
 bfd_main_t bfd_main;
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

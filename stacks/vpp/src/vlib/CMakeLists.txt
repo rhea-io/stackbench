@@ -27,6 +27,8 @@ if(VPP_PLATFORM_BUFFER_ALIGN)
 else()
   set(VLIB_BUFFER_ALIGN ${VPP_CACHE_LINE_SIZE})
 endif()
+set(VLIB_BUFFER_NATURAL_ALIGN_DEFAULT
+    ${VPP_PLATFORM_BUFFER_NATURAL_ALIGN})
 
 set(PRE_DATA_SIZE 128 CACHE STRING "Buffer headroom size.")
 
@@ -71,7 +73,7 @@ set(PLATFORM_SOURCES
 )
 endif()
 
-set(VLIB_LIBS vppinfra svm ${CMAKE_DL_LIBS} ${EPOLL_LIB})
+set(VLIB_LIBS vppinfra ${CMAKE_DL_LIBS} ${EPOLL_LIB})
 
 vpp_find_path(LIBIBERTY_INCLUDE_DIR libiberty/demangle.h)
 vpp_find_library(LIBIBERTY_LIB NAMES iberty libiberty)
@@ -94,6 +96,8 @@ add_vpp_library(vlib
   error.c
   file.c
   format.c
+  handoff.c
+  handoff_cli.c
   handoff_trace.c
   init.c
   log.c
@@ -105,6 +109,7 @@ add_vpp_library(vlib
   pci/pci.c
   pci/pci_types_api.c
   physmem.c
+  pool_cache.c
   punt.c
   punt_node.c
   stats/cli.c
@@ -118,6 +123,7 @@ add_vpp_library(vlib
   time.c
   trace.c
   unix/cli.c
+  unix/fuse.c
   unix/main.c
   unix/plugin.c
   unix/util.c
@@ -128,6 +134,7 @@ add_vpp_library(vlib
 
   MULTIARCH_SOURCES
   buffer_funcs.c
+  handoff.c
   drop.c
   punt_node.c
   node_init.c
@@ -146,6 +153,7 @@ add_vpp_library(vlib
   file.h
   format_funcs.h
   global_funcs.h
+  handoff.h
   init.h
   log.h
   main.h
@@ -156,6 +164,7 @@ add_vpp_library(vlib
   pci/pci_types_api.h
   physmem_funcs.h
   physmem.h
+  pool_cache.h
   punt.h
   stats/shared.h
   stats/stats.h
@@ -165,6 +174,7 @@ add_vpp_library(vlib
   trace.h
   tw_funcs.h
   unix/mc_socket.h
+  unix/fuse.h
   unix/plugin.h
   unix/unix.h
   vlib.h

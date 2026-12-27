@@ -3,9 +3,9 @@
     {
       "dir": ".",
       "url": "https://github.com/FDio/vpp",
-      "rev": "1573e751c5478d3914d26cdde153390967932d6b",
+      "rev": "4acb320269bc4f3533e35c80afedac38853b2f60",
       "fetch": "git",
-      "hash": "sha256-BuHKPQA4qHoADqBg2IztlzUMpbvYKK5uH7ktChSW5vk="
+      "hash": "sha256-00z2J6bR09KyZGlwoPxXGCjJJ4ksi4CyfuSTZ9sixi4="
     }
   ]
 }

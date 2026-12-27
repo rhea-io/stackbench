@@ -1,41 +1,9 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2017 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * file.h: unix file handling
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* file.h: unix file handling */
 
 #ifndef included_clib_file_h
 #define included_clib_file_h
@@ -137,10 +105,17 @@ always_inline void
 clib_file_del (clib_file_main_t *fm, clib_file_t *f)
 {
   fm->file_update (f, UNIX_FILE_UPDATE_DELETE);
-  if (f->dont_close == 0)
-    close ((int) f->file_descriptor);
 
   CLIB_SPINLOCK_LOCK (fm->lock);
+  /* guard against double-deletion which would add the file to pending_free
+   * twice, causing use-after-free when clib_file_free_deleted iterates */
+  if (!f->active)
+    {
+      CLIB_SPINLOCK_UNLOCK (fm->lock);
+      return;
+    }
+  if (f->dont_close == 0)
+    close ((int) f->file_descriptor);
   f->active = 0;
   vec_add1 (fm->pending_free, f);
   pool_put_index (fm->file_pool, f->index);
@@ -151,7 +126,9 @@ always_inline void
 clib_file_del_by_index (clib_file_main_t *fm, uword index)
 {
   clib_file_t *f = clib_file_get (fm, index);
-  clib_file_del (fm, f);
+  /* clib_file_get returns NULL if pool index was already freed */
+  if (f)
+    clib_file_del (fm, f);
 }
 
 always_inline void

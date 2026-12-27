@@ -8,7 +8,7 @@ from config import config
 
 
 @unittest.skipIf(
-    "hs_apps" in config.excluded_plugins, "Exclude tests requiring hs_apps plugin"
+    "vperf" in config.excluded_plugins, "Exclude tests requiring vperf plugin"
 )
 class TestTCP(VppAsfTestCase):
     """TCP Test Case"""
@@ -62,7 +62,7 @@ class TestTCP(VppAsfTestCase):
         super(TestTCP, self).tearDown()
 
     def test_tcp_transfer(self):
-        """TCP echo client/server transfer"""
+        """TCP vperf client/server transfer"""
 
         # Add inter-table routes
         ip_t01 = VppIpRoute(
@@ -83,13 +83,13 @@ class TestTCP(VppAsfTestCase):
 
         # Start builtin server and client
         uri = "tcp://" + self.loop0.local_ip4 + "/1234"
-        error = self.vapi.cli("test echo server appns 0 fifo-size 4k uri " + uri)
+        error = self.vapi.cli("vperf server appns 0 fifo-size 4k uri " + uri)
         if error:
             self.logger.critical(error)
             self.assertNotIn("failed", error)
 
         error = self.vapi.cli(
-            "test echo client bytes 10m appns 1 "
+            "vperf client bytes 10m appns 1 "
             + "fifo-size 4k test-bytes "
             + "syn-timeout 2 uri "
             + uri
@@ -124,11 +124,39 @@ class TestTCPUnitTests(VppAsfTestCase):
 
     def test_tcp_unittest(self):
         """TCP Unit Tests"""
-        error = self.vapi.cli("test tcp all")
+        # Tamper cases intentionally wait for RTOs. Run them separately so no
+        # individual API request consumes the shared CLI response timeout.
+        test_cases = (
+            "sack",
+            "lookup",
+            "delivery",
+            "persist",
+            "rto",
+            "rst",
+            "fin-rst",
+            "timewait",
+            "cubic",
+            "bbr",
+            "bt",
+            "rack",
+            "tamper fin",
+            "tamper lost-ack",
+            "tamper peer-fin",
+            "tamper chain-rxt",
+            "tamper queued-fin",
+            "tamper queued-data-loss",
+            "tamper recov-pt",
+            "tamper dsack-early",
+            "tamper strand-head",
+            "tamper rto",
+        )
 
-        if error:
-            self.logger.critical(error)
-        self.assertNotIn("failed", error)
+        for test_case in test_cases:
+            with self.subTest(test_case=test_case):
+                error = self.vapi.cli(f"test tcp {test_case}")
+                if error:
+                    self.logger.critical(error)
+                self.assertNotIn("failed", error)
 
 
 if __name__ == "__main__":

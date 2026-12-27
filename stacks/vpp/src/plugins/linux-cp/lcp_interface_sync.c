@@ -1,18 +1,5 @@
-/* Hey Emacs use -*- mode: C -*- */
-/*
- * Copyright 2021 Cisco and/or its affiliates.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2021 Cisco and/or its affiliates.
  */
 
 #include <vnet/vnet.h>
@@ -32,6 +19,7 @@ lcp_itf_pair_sync_state (lcp_itf_pair_t *lip)
 {
   vnet_sw_interface_t *sw;
   vnet_sw_interface_t *sup_sw;
+  clib_error_t *error;
   int curr_ns_fd = -1;
   int vif_ns_fd = -1;
   u32 mtu;
@@ -100,16 +88,27 @@ lcp_itf_pair_sync_state (lcp_itf_pair_t *lip)
    */
   vnet_sw_interface_set_mtu (vnet_get_main (), lip->lip_phy_sw_if_index, mtu);
   vnet_sw_interface_set_mtu (vnet_get_main (), lip->lip_host_sw_if_index, mtu);
-  if (NULL == vnet_netlink_get_link_mtu (lip->lip_vif_index, &netlink_mtu))
+  error = vnet_netlink_get_link_mtu (lip->lip_vif_index, &netlink_mtu);
+  if (!error && (netlink_mtu != mtu))
+    error = vnet_netlink_set_link_mtu (lip->lip_vif_index, mtu);
+  if (error)
     {
-      if (netlink_mtu != mtu)
-	vnet_netlink_set_link_mtu (lip->lip_vif_index, mtu);
+      clib_warning ("%U", format_clib_error, error);
+      clib_error_free (error);
     }
 
   /* Linux will remove IPv6 addresses on children when the parent state
    * goes down, so we ensure all IPv4/IPv6 addresses are synced.
    */
-  lcp_itf_set_interface_addr (lip);
+  if ((sw->flags & VNET_SW_INTERFACE_FLAG_UNNUMBERED) && !lcp_sync_unnumbered ())
+    {
+      LCP_ITF_PAIR_NOTICE ("sync_state: not syncing addresses on unnumbered %U",
+			   format_lcp_itf_pair, lip);
+    }
+  else
+    {
+      lcp_itf_set_interface_addr (lip);
+    }
 
   if (vif_ns_fd != -1)
     close (vif_ns_fd);
@@ -269,6 +268,7 @@ lcp_itf_ip4_add_del_interface_addr (ip4_main_t *im, uword opaque,
 				    u32 is_del)
 {
   const lcp_itf_pair_t *lip;
+  clib_error_t *error;
   int curr_ns_fd = -1;
   int vif_ns_fd = -1;
 
@@ -296,9 +296,14 @@ lcp_itf_ip4_add_del_interface_addr (ip4_main_t *im, uword opaque,
 		    address_length);
 
   if (is_del)
-    vnet_netlink_del_ip4_addr (lip->lip_vif_index, address, address_length);
+    error = vnet_netlink_del_ip4_addr (lip->lip_vif_index, address, address_length);
   else
-    vnet_netlink_add_ip4_addr (lip->lip_vif_index, address, address_length);
+    error = vnet_netlink_add_ip4_addr (lip->lip_vif_index, address, address_length);
+  if (error)
+    {
+      clib_warning ("%U", format_clib_error, error);
+      clib_error_free (error);
+    }
 
   if (vif_ns_fd != -1)
     close (vif_ns_fd);
@@ -318,6 +323,7 @@ lcp_itf_ip6_add_del_interface_addr (ip6_main_t *im, uword opaque,
 				    u32 is_del)
 {
   const lcp_itf_pair_t *lip;
+  clib_error_t *error;
   int curr_ns_fd = -1;
   int vif_ns_fd = -1;
 
@@ -343,9 +349,14 @@ lcp_itf_ip6_add_del_interface_addr (ip6_main_t *im, uword opaque,
 		    format_lcp_itf_pair, lip, format_ip6_address, address,
 		    address_length);
   if (is_del)
-    vnet_netlink_del_ip6_addr (lip->lip_vif_index, address, address_length);
+    error = vnet_netlink_del_ip6_addr (lip->lip_vif_index, address, address_length);
   else
-    vnet_netlink_add_ip6_addr (lip->lip_vif_index, address, address_length);
+    error = vnet_netlink_add_ip6_addr (lip->lip_vif_index, address, address_length);
+  if (error)
+    {
+      clib_warning ("%U", format_clib_error, error);
+      clib_error_free (error);
+    }
 
   if (vif_ns_fd != -1)
     close (vif_ns_fd);
@@ -410,7 +421,7 @@ lcp_itf_interface_add_del (vnet_main_t *vnm, u32 sw_if_index, u32 is_create)
   return NULL;
 }
 
-VNET_SW_INTERFACE_ADD_DEL_FUNCTION (lcp_itf_interface_add_del);
+VNET_SW_INTERFACE_ADD_DEL_FUNCTION_PRIO (lcp_itf_interface_add_del, VNET_ITF_FUNC_PRIORITY_HIGH);
 
 static clib_error_t *
 lcp_itf_sync_init (vlib_main_t *vm)
@@ -435,11 +446,3 @@ lcp_itf_sync_init (vlib_main_t *vm)
 VLIB_INIT_FUNCTION (lcp_itf_sync_init) = {
   .runs_after = VLIB_INITS ("vnet_interface_init", "tcp_init", "udp_init"),
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,23 +1,52 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef SRC_VNET_SESSION_SESSION_TYPES_H_
 #define SRC_VNET_SESSION_SESSION_TYPES_H_
 
+#include <vppinfra/clib.h>
 #include <svm/svm_fifo.h>
 #include <vnet/session/transport_types.h>
+
+#define SESSION_CLI_STR_HELPER(_x)	    CLIB_STRING_MACRO (_x)
+#define SESSION_CLI_ID_WIDTH		    60
+#define SESSION_CLI_ID_LEN		    SESSION_CLI_STR_HELPER (SESSION_CLI_ID_WIDTH)
+#define SESSION_CLI_STATE_WIDTH		    15
+#define SESSION_CLI_STATE_LEN		    SESSION_CLI_STR_HELPER (SESSION_CLI_STATE_WIDTH)
+#define SESSION_FMT_REQ_CONN_ID_INDENT_BITS 3
+#define SESSION_FMT_REQ_CONN_ID_INDENT_MAX  ((1 << SESSION_FMT_REQ_CONN_ID_INDENT_BITS) - 1)
+
+typedef enum session_fmt_req_flag_
+{
+  SESSION_FMT_REQ_LEVEL_MASK = (1 << 2) - 1,
+  SESSION_FMT_REQ_F_CONN_ID = 1 << 8,
+  SESSION_FMT_REQ_F_TRANSPORT_STATE = 1 << 9,
+  SESSION_FMT_REQ_F_TRANSPORT_DETAIL = 1 << 10,
+  SESSION_FMT_REQ_F_RX_TX = 1 << 11,
+  SESSION_FMT_REQ_F_SESSION_DETAIL = 1 << 12,
+  SESSION_FMT_REQ_F_MASK = SESSION_FMT_REQ_F_CONN_ID | SESSION_FMT_REQ_F_TRANSPORT_STATE |
+			   SESSION_FMT_REQ_F_TRANSPORT_DETAIL | SESSION_FMT_REQ_F_RX_TX |
+			   SESSION_FMT_REQ_F_SESSION_DETAIL,
+} session_fmt_req_flag_t;
+
+typedef union session_fmt_req_
+{
+  u32 as_u32;
+  struct
+  {
+    u32 level : 2;
+    u32 : 6;
+    u32 conn_id : 1;
+    u32 transport_state : 1;
+    u32 transport_detail : 1;
+    u32 rx_tx : 1;
+    u32 session_detail : 1;
+    u32 conn_id_indent : SESSION_FMT_REQ_CONN_ID_INDENT_BITS;
+    u32 : 16;
+  };
+} session_fmt_req_t;
 
 #define SESSION_INVALID_INDEX ((u32)~0)
 #define SESSION_INVALID_HANDLE ((u64)~0)
@@ -34,7 +63,7 @@ typedef union session_handle_tu_
   struct
   {
     u32 session_index;
-    clib_thread_index_t thread_index;
+    u32 thread_index;
   };
 } __attribute__ ((__transparent_union__)) session_handle_tu_t;
 
@@ -188,7 +217,10 @@ typedef enum
   _ (CUSTOM_FIFO_TUNING, "custom-fifo-tuning")                                \
   _ (HALF_OPEN, "half-open")                                                  \
   _ (APP_CLOSED, "app-closed")                                                \
-  _ (IS_CLESS, "connectionless")
+  _ (IS_CLESS, "connectionless")                                              \
+  _ (RX_READY, "rx-ready")                                                    \
+  _ (TPT_INIT_CLOSE, "transport-init-close")                                  \
+  _ (STREAM, "stream")
 
 typedef enum session_flags_bits_
 {
@@ -389,6 +421,8 @@ typedef enum
   SESSION_CTRL_EVT_TRANSPORT_ATTR_REPLY,
   SESSION_CTRL_EVT_TRANSPORT_CLOSED,
   SESSION_CTRL_EVT_HALF_CLEANUP,
+  SESSION_CTRL_EVT_CONNECT_STREAM,
+  SESSION_CTRL_EVT_TERMINATE,
 } session_evt_type_t;
 
 #define foreach_session_ctrl_evt                                              \
@@ -418,6 +452,8 @@ typedef enum
   _ (APP_WRK_RPC, app_wrk_rpc)                                                \
   _ (TRANSPORT_ATTR, transport_attr)                                          \
   _ (TRANSPORT_ATTR_REPLY, transport_attr_reply)                              \
+  _ (CONNECT_STREAM, connect)                                                 \
+  _ (TERMINATE, terminate)                                                    \
 /* Deprecated and will be removed. Use types above */
 #define FIFO_EVENT_APP_RX SESSION_IO_EVT_RX
 #define FIFO_EVENT_APP_TX SESSION_IO_EVT_TX
@@ -521,7 +557,8 @@ STATIC_ASSERT (sizeof (session_dgram_hdr_t) == (SESSION_CONN_ID_LEN + 10),
   _ (LOCAL_CONNECT, "could not connect with local scope")                     \
   _ (WRONG_NS_SECRET, "wrong ns secret")                                      \
   _ (SYSCALL, "system call error")                                            \
-  _ (TRANSPORT_NO_REG, "transport was not registered")
+  _ (TRANSPORT_NO_REG, "transport was not registered")                        \
+  _ (MAX_STREAMS_HIT, "max streams hit")
 
 typedef enum session_error_p_
 {
@@ -538,20 +575,9 @@ typedef enum session_error_
 #undef _
 } session_error_t;
 
-#define SESSION_CLI_ID_LEN "60"
-#define SESSION_CLI_STATE_LEN "15"
-
 /* Maintained for compatibility. Will be deprecated */
 #define SESSION_ERROR_SEG_CREATE SESSION_E_SEG_CREATE
 #define SESSION_ERROR_NO_SPACE SESSION_E_SEG_NO_SPACE
 #define SESSION_ERROR_NEW_SEG_NO_SPACE SESSION_E_SEG_NO_SPACE2
 
 #endif /* SRC_VNET_SESSION_SESSION_TYPES_H_ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

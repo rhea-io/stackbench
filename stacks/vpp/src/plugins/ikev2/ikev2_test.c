@@ -1,20 +1,9 @@
-/*
- *------------------------------------------------------------------
- * api_format.c
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2014-2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
+ */
+
+/*
+ * api_format.c
  */
 
 #include <vat/vat.h>
@@ -1445,12 +1434,17 @@ api_ikev2_set_ike_transforms (vat_main_t * vam)
   vl_api_ikev2_set_ike_transforms_t *mp;
   int ret;
   u8 *name = 0;
-  u32 crypto_alg, crypto_key_size, integ_alg, dh_group;
+  u32 crypto_alg, crypto_key_size, integ_alg, dh_group, prf_alg;
+  int rv;
+
+  prf_alg = IKEV2_TRANSFORM_PRF_TYPE_PRF_HMAC_SHA2_256;
 
   while (unformat_check_input (i) != UNFORMAT_END_OF_INPUT)
     {
-      if (unformat (i, "%U %d %d %d %d", unformat_token, valid_chars, &name,
-		    &crypto_alg, &crypto_key_size, &integ_alg, &dh_group))
+      rv = unformat (i, "%U %d %d %d %d %d", unformat_token, valid_chars, &name, &crypto_alg,
+		     &crypto_key_size, &integ_alg, &prf_alg, &dh_group);
+      if (rv || unformat (i, "%U %d %d %d %d", unformat_token, valid_chars, &name, &crypto_alg,
+			  &crypto_key_size, &integ_alg, &dh_group))
 	vec_add1 (name, 0);
       else
 	{
@@ -1478,6 +1472,7 @@ api_ikev2_set_ike_transforms (vat_main_t * vam)
   mp->tr.crypto_alg = crypto_alg;
   mp->tr.crypto_key_size = clib_host_to_net_u32 (crypto_key_size);
   mp->tr.integ_alg = integ_alg;
+  mp->tr.prf_alg = prf_alg;
   mp->tr.dh_group = dh_group;
 
   S (mp);
@@ -1710,11 +1705,3 @@ api_ikev2_initiate_rekey_child_sa (vat_main_t * vam)
 }
 
 #include <ikev2/ikev2.api_test.c>
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

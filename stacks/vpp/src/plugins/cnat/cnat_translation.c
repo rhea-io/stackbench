@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/fib/fib_source.h>
@@ -27,6 +17,7 @@
 
 cnat_translation_t *cnat_translation_pool;
 clib_bihash_8_8_t cnat_translation_db;
+cnat_ep_trk_t *cnat_ep_trk_pool;
 addr_resolution_t *tr_resolutions;
 cnat_if_addr_add_cb_t *cnat_if_addr_add_cbs;
 
@@ -210,6 +201,7 @@ cnat_translation_stack (cnat_translation_t * ct)
 {
   fib_protocol_t fproto;
   cnat_ep_trk_t *trk;
+  index_t *trk_index;
   dpo_proto_t dproto;
   u32 ep_idx = 0;
   index_t lbi;
@@ -217,21 +209,24 @@ cnat_translation_stack (cnat_translation_t * ct)
   fproto = ip_address_family_to_fib_proto (ct->ct_vip.ce_ip.version);
   dproto = fib_proto_to_dpo (fproto);
 
-  vec_reset_length (ct->ct_active_paths);
-
-  vec_foreach (trk, ct->ct_paths)
-    if (trk->ct_flags & CNAT_TRK_ACTIVE)
-      vec_add1 (ct->ct_active_paths, *trk);
-
+  vec_reset_length (ct->ct_active_paths_indexes);
+  vec_foreach (trk_index, ct->ct_paths_indexes)
+    {
+      trk = &cnat_ep_trk_pool[*trk_index];
+      if (trk->ct_flags & CNAT_TRK_ACTIVE)
+	vec_add1 (ct->ct_active_paths_indexes, *trk_index);
+    }
   flow_hash_config_t fhc = IP_FLOW_HASH_DEFAULT;
   if (ct->fhc != 0)
     fhc = ct->fhc;
-  lbi = load_balance_create (vec_len (ct->ct_active_paths),
-			     fib_proto_to_dpo (fproto), fhc);
+  lbi = load_balance_create (vec_len (ct->ct_active_paths_indexes), fib_proto_to_dpo (fproto), fhc);
 
   ep_idx = 0;
-  vec_foreach (trk, ct->ct_active_paths)
-    load_balance_set_bucket (lbi, ep_idx++, &trk->ct_dpo);
+  vec_foreach (trk_index, ct->ct_active_paths_indexes)
+    {
+      trk = &cnat_ep_trk_pool[*trk_index];
+      load_balance_set_bucket (lbi, ep_idx++, &trk->ct_dpo);
+    }
 
   if (ep_idx > 0 && CNAT_LB_MAGLEV == ct->lb_type)
     cnat_translation_init_maglev (ct);
@@ -242,10 +237,11 @@ cnat_translation_stack (cnat_translation_t * ct)
 }
 
 int
-cnat_translation_delete (u32 id)
+cnat_translation_delete (u32 id, u32 fib_index)
 {
   cnat_translation_t *ct;
   cnat_ep_trk_t *trk;
+  index_t *trk_index;
 
   if (pool_is_free_index (cnat_translation_pool, id))
     return (VNET_API_ERROR_NO_SUCH_ENTRY);
@@ -254,11 +250,17 @@ cnat_translation_delete (u32 id)
 
   dpo_reset (&ct->ct_lb);
 
-  vec_foreach (trk, ct->ct_active_paths)
-    cnat_tracker_release (trk);
+  vec_foreach (trk_index, ct->ct_paths_indexes)
+    {
+      trk = &cnat_ep_trk_pool[*trk_index];
+
+      cnat_tracker_release (trk);
+      trk->ct_flags |= CNAT_TRK_MARKED_FOR_DELETE;
+      cnat_ep_trk_delete_notify (trk_index);
+    }
 
   cnat_remove_translation_from_db (ct->ct_cci, &ct->ct_vip, ct->ct_proto);
-  cnat_client_translation_deleted (ct->ct_cci);
+  cnat_client_translation_deleted (ct->ct_cci, fib_index);
   cnat_translation_unwatch_addr (id, CNAT_RESOLV_ADDR_ANY);
   pool_put (cnat_translation_pool, ct);
 
@@ -274,7 +276,7 @@ cnat_translation_update (cnat_endpoint_t *vip, ip_protocol_t proto,
   cnat_endpoint_tuple_t *path;
   const cnat_client_t *cc;
   cnat_translation_t *ct;
-  cnat_ep_trk_t *trk;
+  index_t *trk_index;
   index_t cci;
 
   cnat_lazy_init ();
@@ -287,7 +289,7 @@ cnat_translation_update (cnat_endpoint_t *vip, ip_protocol_t proto,
   else
     {
       /* do we know of this ep's vip */
-      cci = cnat_client_add (&vip->ce_ip, flags);
+      cci = cnat_client_add (&vip->ce_ip, CNAT_FIB_TABLE, flags);
       cc = cnat_client_get (cci);
 
       ct = cnat_find_translation (cc->parent_cci, vip->ce_port, proto);
@@ -300,57 +302,89 @@ cnat_translation_update (cnat_endpoint_t *vip, ip_protocol_t proto,
       clib_memcpy (&ct->ct_vip, vip, sizeof (*vip));
       ct->ct_proto = proto;
       ct->ct_cci = cci;
-      ct->index = ct - cnat_translation_pool;
+      ct->ct_index = ct - cnat_translation_pool;
       ct->lb_type = lb_type;
       ct->fhc = fhc;
 
-      cnat_add_translation_to_db (cci, vip, proto, ct->index);
+      cnat_add_translation_to_db (cci, vip, proto, ct->ct_index);
       cnat_client_translation_added (cci);
 
-      vlib_validate_combined_counter (&cnat_translation_counters, ct->index);
-      vlib_zero_combined_counter (&cnat_translation_counters, ct->index);
+      vlib_validate_combined_counter (&cnat_translation_counters, ct->ct_index);
+      vlib_zero_combined_counter (&cnat_translation_counters, ct->ct_index);
     }
   ct->flags = flags;
 
-  cnat_translation_unwatch_addr (ct->index, CNAT_RESOLV_ADDR_ANY);
-  cnat_translation_watch_addr (ct->index, 0, vip,
-			       CNAT_RESOLV_ADDR_TRANSLATION);
+  cnat_translation_unwatch_addr (ct->ct_index, CNAT_RESOLV_ADDR_ANY);
+  cnat_translation_watch_addr (ct->ct_index, 0, vip, CNAT_RESOLV_ADDR_TRANSLATION);
 
-  vec_foreach (trk, ct->ct_paths)
-  {
-    cnat_tracker_release (trk);
-  }
+  /* Pre-allocate new_paths_indexes indexed by position in paths,
+   * initialized to INDEX_INVALID. The first loop below fills in the
+   * trk_index for each existing path that still appears in paths. */
+  u32 n_paths = vec_len (paths);
+  index_t *new_paths_indexes = NULL;
+  if (n_paths)
+    vec_validate_init_empty (new_paths_indexes, n_paths - 1, INDEX_INVALID);
 
-  vec_reset_length (ct->ct_paths);
+  vec_foreach (trk_index, ct->ct_paths_indexes)
+    {
+      cnat_ep_trk_t *trk = &cnat_ep_trk_pool[*trk_index];
+      int found_at = -1;
+      for (u32 i = 0; i < n_paths; i++)
+	{
+	  if (!cnat_endpoint_cmp (&trk->ct_ep[VLIB_TX], &paths[i].dst_ep) &&
+	      !cnat_endpoint_cmp (&trk->ct_ep[VLIB_RX], &paths[i].src_ep))
+	    {
+	      found_at = i;
+	      break;
+	    }
+	}
+      if (found_at < 0)
+	{
+	  /* removed backend: release tracker and mark for deferred deletion */
+	  cnat_tracker_release (trk);
+	  trk->ct_flags |= CNAT_TRK_MARKED_FOR_DELETE;
+	  cnat_ep_trk_delete_notify (trk_index);
+	}
+      else
+	/* unchanged backend: record at its position in paths */
+	new_paths_indexes[found_at] = *trk_index;
+    }
+
+  vec_free (ct->ct_paths_indexes);
   ct->flags &= ~CNAT_TR_FLAG_STACKED;
 
-  u64 path_idx = 0;
-  vec_foreach (path, paths)
-  {
-    cnat_resolve_ep_tuple (path);
-    cnat_translation_watch_addr (ct->index,
-				 path_idx << 32 | VLIB_RX, &path->src_ep,
-				 CNAT_RESOLV_ADDR_BACKEND);
-    cnat_translation_watch_addr (ct->index,
-				 path_idx << 32 | VLIB_TX, &path->dst_ep,
-				 CNAT_RESOLV_ADDR_BACKEND);
-    path_idx++;
+  /* Build ct_paths_indexes in input order; allocate new trackers where needed */
+  for (u32 i = 0; i < n_paths; i++)
+    {
+      path = &paths[i];
+      cnat_resolve_ep_tuple (path);
+      cnat_translation_watch_addr (ct->ct_index, (u64) i << 32 | VLIB_RX, &path->src_ep,
+				   CNAT_RESOLV_ADDR_BACKEND);
+      cnat_translation_watch_addr (ct->ct_index, (u64) i << 32 | VLIB_TX, &path->dst_ep,
+				   CNAT_RESOLV_ADDR_BACKEND);
 
-    vec_add2 (ct->ct_paths, trk, 1);
+      if (new_paths_indexes[i] != INDEX_INVALID)
+	{
+	  /* unchanged backend: slot already has the trk_index */
+	  vec_add1 (ct->ct_paths_indexes, new_paths_indexes[i]);
+	  continue;
+	}
 
-    clib_memcpy (&trk->ct_ep[VLIB_TX], &path->dst_ep,
-		 sizeof (trk->ct_ep[VLIB_TX]));
-    clib_memcpy (&trk->ct_ep[VLIB_RX], &path->src_ep,
-		 sizeof (trk->ct_ep[VLIB_RX]));
-    trk->ct_flags = path->ep_flags;
-    trk->ct_dpo = tmp;
+      /* new backend: allocate and track */
+      cnat_ep_trk_t *trk;
+      pool_get_zero (cnat_ep_trk_pool, trk);
+      clib_memcpy (&trk->ct_ep[VLIB_TX], &path->dst_ep, sizeof (trk->ct_ep[VLIB_TX]));
+      clib_memcpy (&trk->ct_ep[VLIB_RX], &path->src_ep, sizeof (trk->ct_ep[VLIB_RX]));
+      trk->ct_flags = path->ep_flags;
+      trk->ct_dpo = tmp;
 
-    cnat_tracker_track (ct->index, trk);
-  }
-
+      vec_add1 (ct->ct_paths_indexes, trk - cnat_ep_trk_pool);
+      cnat_tracker_track (ct->ct_index, trk);
+    }
+  vec_free (new_paths_indexes);
   cnat_translation_stack (ct);
 
-  return (ct->index);
+  return (ct->ct_index);
 }
 
 void
@@ -386,8 +420,9 @@ format_cnat_translation (u8 * s, va_list * args)
   cnat_translation_t *ct = va_arg (*args, cnat_translation_t *);
   cnat_main_t *cm = &cnat_main;
   cnat_ep_trk_t *ck;
+  index_t *ck_index;
 
-  s = format (s, "[%d] ", ct->index);
+  s = format (s, "[%d] ", ct->ct_index);
   s = format (s, "%U %U ", format_cnat_endpoint, &ct->ct_vip,
 	      format_ip_protocol, ct->ct_proto);
   s = format (s, "lb:%U ", format_cnat_lb_type, ct->lb_type);
@@ -397,8 +432,11 @@ format_cnat_translation (u8 * s, va_list * args)
   else
     s = format (s, "fhc:0x%x", ct->fhc);
 
-  vec_foreach (ck, ct->ct_paths)
+  vec_foreach (ck_index, ct->ct_paths_indexes)
+    {
+    ck = &cnat_ep_trk_pool[*ck_index];
     s = format (s, "\n%U", format_cnat_ep_trk, ck, 2);
+    }
 
   /* If printing a trace, the LB object might be deleted */
   if (!pool_is_free_index (load_balance_pool, ct->ct_lb.dpoi_index))
@@ -414,16 +452,16 @@ format_cnat_translation (u8 * s, va_list * args)
       s = format (s, "\nmaglev backends map");
       uword *bitmap = NULL;
       clib_bitmap_alloc (bitmap, cm->maglev_len);
-      vec_foreach (ck, ct->ct_paths)
-	{
-	  clib_bitmap_zero (bitmap);
-	  for (u32 i = 0; i < vec_len (ct->lb_maglev); i++)
-	    if (ct->lb_maglev[i] == bid)
-	      clib_bitmap_set (bitmap, i, 1);
-	  s = format (s, "\n  backend#%d: %U", bid, format_bitmap_hex, bitmap);
+      vec_foreach (ck_index, ct->ct_paths_indexes)
+      {
+	clib_bitmap_zero (bitmap);
+	for (u32 i = 0; i < vec_len (ct->lb_maglev); i++)
+	  if (ct->lb_maglev[i] == bid)
+	    clib_bitmap_set (bitmap, i, 1);
+	s = format (s, "\n  backend#%d: %U", bid, format_bitmap_hex, bitmap);
 
-	  bid++;
-	}
+	bid++;
+      }
       clib_bitmap_free (bitmap);
     }
 
@@ -475,7 +513,8 @@ cnat_translation_purge (void)
     vec_add1(trs, tri);
   }
 
-  vec_foreach (trp, trs) cnat_translation_delete (*trp);
+  vec_foreach (trp, trs)
+  cnat_translation_delete (*trp, CNAT_FIB_TABLE);
 
   ASSERT (0 == pool_elts (cnat_translation_pool));
 
@@ -551,11 +590,12 @@ cnat_translation_cli_add_del (vlib_main_t * vm,
   u32 del_index = INDEX_INVALID;
   ip_protocol_t proto = IP_PROTOCOL_TCP;
   cnat_endpoint_t vip;
-  u8 flags = CNAT_FLAG_EXCLUSIVE;
+  u8 flags = CNAT_TR_FLAG_EXCLUSIVE;
   cnat_endpoint_tuple_t tmp, *paths = NULL, *path;
   unformat_input_t _line_input, *line_input = &_line_input;
   clib_error_t *e = 0;
-  cnat_lb_type_t lb_type;
+  cnat_lb_type_t lb_type = CNAT_LB_DEFAULT;
+  u8 have_vip = 0;
 
   /* Get a line of input. */
   if (!unformat_user (input, unformat_line_input, line_input))
@@ -570,10 +610,18 @@ cnat_translation_cli_add_del (vlib_main_t * vm,
       else
 	if (unformat (line_input, "proto %U", unformat_ip_protocol, &proto))
 	;
+      else if (unformat (line_input, "noclient"))
+	flags |= CNAT_TR_FLAG_NO_CLIENT;
       else if (unformat (line_input, "vip %U", unformat_cnat_ep, &vip))
-	flags = CNAT_FLAG_EXCLUSIVE;
+	{
+	  flags |= CNAT_TR_FLAG_EXCLUSIVE;
+	  have_vip = 1;
+	}
       else if (unformat (line_input, "real %U", unformat_cnat_ep, &vip))
-	flags = 0;
+	{
+	  flags &= ~CNAT_TR_FLAG_EXCLUSIVE;
+	  have_vip = 1;
+	}
       else if (unformat (line_input, "to %U", unformat_cnat_ep_tuple, &tmp))
 	{
 	  vec_add2 (paths, path, 1);
@@ -591,9 +639,16 @@ cnat_translation_cli_add_del (vlib_main_t * vm,
 
   flow_hash_config_t fhc = 0;
   if (INDEX_INVALID == del_index)
-    cnat_translation_update (&vip, proto, paths, flags, lb_type, fhc);
+    {
+      if (!have_vip)
+	{
+	  e = clib_error_return (0, "missing vip or real address");
+	  goto done;
+	}
+      cnat_translation_update (&vip, proto, paths, flags, lb_type, fhc);
+    }
   else
-    cnat_translation_delete (del_index);
+    cnat_translation_delete (del_index, CNAT_FIB_TABLE);
 
 done:
   vec_free (paths);
@@ -623,7 +678,7 @@ cnat_if_addr_add_del_translation_cb (addr_resolution_t * ar,
     {
       ct->ct_vip.ce_flags &= ~CNAT_EP_FLAG_RESOLVED;
       ct->ct_cci = INDEX_INVALID;
-      cnat_client_translation_deleted (ct->ct_cci);
+      cnat_client_translation_deleted (ct->ct_cci, CNAT_FIB_TABLE);
       /* Are there remaining addresses ? */
       if (0 == cnat_resolve_addr (ar->sw_if_index, ar->af, address))
 	is_del = 0;
@@ -631,14 +686,13 @@ cnat_if_addr_add_del_translation_cb (addr_resolution_t * ar,
 
   if (!is_del)
     {
-      ct->ct_cci = cnat_client_add (address, ct->flags);
+      ct->ct_cci = cnat_client_add (address, CNAT_FIB_TABLE, ct->flags);
       cnat_client_translation_added (ct->ct_cci);
       ip_address_copy (&ct->ct_vip.ce_ip, address);
       ct->ct_vip.ce_flags |= CNAT_EP_FLAG_RESOLVED;
     }
 
-  cnat_add_translation_to_db (ct->ct_cci, &ct->ct_vip, ct->ct_proto,
-			      ct->index);
+  cnat_add_translation_to_db (ct->ct_cci, &ct->ct_vip, ct->ct_proto, ct->ct_index);
 }
 
 static void
@@ -647,6 +701,7 @@ cnat_if_addr_add_del_backend_cb (addr_resolution_t * ar,
 {
   cnat_translation_t *ct;
   cnat_ep_trk_t *trk;
+  index_t *trk_index;
   cnat_endpoint_t *ep;
 
   u8 direction = ar->opaque & 0xf;
@@ -654,7 +709,8 @@ cnat_if_addr_add_del_backend_cb (addr_resolution_t * ar,
 
   ct = cnat_translation_get (ar->cti);
 
-  trk = &ct->ct_paths[path_idx];
+  trk_index = &ct->ct_paths_indexes[path_idx];
+  trk = &cnat_ep_trk_pool[*trk_index];
   ep = &trk->ct_ep[direction];
 
   if (!is_del && ep->ce_flags & CNAT_EP_FLAG_RESOLVED)
@@ -760,11 +816,3 @@ cnat_translation_init (vlib_main_t * vm)
 }
 
 VLIB_INIT_FUNCTION (cnat_translation_init);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

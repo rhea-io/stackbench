@@ -16,16 +16,16 @@ DPDK_USE_LIBBSD              ?= n
 DPDK_DEBUG                   ?= n
 DPDK_TAP_PMD                 ?= n
 DPDK_FAILSAFE_PMD            ?= n
-DPDK_MACHINE                 ?= default
+DPDK_MACHINE                 ?= generic
 DPDK_MLX_IBV_LINK            ?= static
 # On most of the systems, default value for max lcores is 128
 DPDK_MAX_LCORES              ?=
 
-dpdk_version                 ?= 24.11.1
+dpdk_version                 ?= 26.07
 dpdk_base_url                ?= http://fast.dpdk.org/rel
 dpdk_tarball                 := dpdk-$(dpdk_version).tar.xz
 
-dpdk_tarball_sha256sum_24.11.1 := bcae7d42c449fc456dfb279feabcbe0599a29bebb2fe2905761e187339d96b8e
+dpdk_tarball_sha256sum_26.07 := 7141a8b5bad9d7d965483ac0d75317ac0c21dcee1d13d373693c655f9e3fabe6
 
 dpdk_tarball_sha256sum       := $(dpdk_tarball_sha256sum_$(dpdk_version))
 dpdk_url                     := $(dpdk_base_url)/$(dpdk_tarball)
@@ -61,14 +61,17 @@ DPDK_DRIVERS_DISABLED := baseband/\*,	\
 	compress/isal,						\
 	compress/octeontx,					\
 	compress/zlib,						\
-	crypto/ccp,							\
 	crypto/cnxk,						\
 	crypto/dpaa_sec,					\
+	crypto/ipsec_mb,					\
+	crypto/null,						\
 	crypto/openssl,						\
+	crypto/scheduler,					\
 	crypto/aesni_mb,						\
 	crypto/aesni_gcm,						\
 	crypto/kasumi,						\
 	crypto/snow3g,						\
+	crypto/virtio,						\
 	crypto/zuc,						\
 	event/\*,							\
 	mempool/dpaa,						\
@@ -184,11 +187,14 @@ DPDK_MESON_ARGS = \
 	"-Ddisable_drivers=$(DPDK_DRIVERS_DISABLED)" \
 	"-Ddisable_libs=$(DPDK_LIBS_DISABLED)" \
 	-Db_pie=true \
-	-Dmachine=$(DPDK_MACHINE) \
+	-Dplatform=$(DPDK_MACHINE) \
 	$(DPDK_MAX_LCORES_FLAG) \
-        --buildtype=$(DPDK_BUILD_TYPE) \
+	--buildtype=$(DPDK_BUILD_TYPE) \
 	-Denable_kmods=false \
-	${DPDK_MLX_CONFIG_FLAG}
+	${DPDK_MLX_CONFIG_FLAG} \
+	"-Dc_args=-I$(dpdk_install_dir)/include" \
+	"-Dc_link_args=-L$(dpdk_install_dir)/lib -L$(dpdk_install_dir)/lib64"
+# The last two options are needed to find dependencies like ipsec-mb for QAT.
 
 PIP_DOWNLOAD_DIR = $(CURDIR)/downloads/
 

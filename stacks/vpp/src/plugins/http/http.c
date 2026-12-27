@@ -1,33 +1,29 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2022 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vpp/app/version.h>
 #include <vnet/session/application_interface.h>
 #include <vnet/session/application.h>
 
+#include <quic/quic.h>
 #include <http/http.h>
 #include <http/http_private.h>
 #include <http/http_timer.h>
 
-static http_main_t http_main;
+http_main_t http_main;
+
 static http_engine_vft_t *http_vfts;
 
 const http_buffer_type_t msg_to_buf_type[] = {
   [HTTP_MSG_DATA_INLINE] = HTTP_BUFFER_FIFO,
   [HTTP_MSG_DATA_PTR] = HTTP_BUFFER_PTR,
+  [HTTP_MSG_DATA_STREAMING] = HTTP_BUFFER_STREAMING,
 };
+
+#define HTTP_MAX_STREAMS_UNI  3 /* control + QPACK encoder and decoder */
+#define HTTP_MAX_STREAMS_BIDI 100
 
 void
 http_register_engine (const http_engine_vft_t *vft, http_version_t version)
@@ -68,14 +64,14 @@ http_v_find_index (u8 *vec, u32 offset, u32 num, char *str)
 u8 *
 format_http_req_state (u8 *s, va_list *va)
 {
-  http_req_state_t state = va_arg (*va, http_req_state_t);
+  http_req_state_t state = va_arg (*va, int);
   u8 *t = 0;
 
   switch (state)
     {
-#define _(n, s, str)                                                          \
-  case HTTP_REQ_STATE_##s:                                                    \
-    t = (u8 *) str;                                                           \
+#define _(n, s, str)                                                                               \
+  case HTTP_REQ_STATE_##s:                                                                         \
+    t = (u8 *) (str);                                                                              \
     break;
       foreach_http_req_state
 #undef _
@@ -87,14 +83,14 @@ format_http_req_state (u8 *s, va_list *va)
 u8 *
 format_http_conn_state (u8 *s, va_list *args)
 {
-  http_conn_t *hc = va_arg (*args, http_conn_t *);
+  http_ctx_t *hc = va_arg (*args, http_ctx_t *);
   u8 *t = 0;
 
   switch (hc->state)
     {
-#define _(s, str)                                                             \
-  case HTTP_CONN_STATE_##s:                                                   \
-    t = (u8 *) str;                                                           \
+#define _(s, str)                                                                                  \
+  case HTTP_CONN_STATE_##s:                                                                        \
+    t = (u8 *) (str);                                                                              \
     break;
       foreach_http_conn_state
 #undef _
@@ -103,55 +99,120 @@ format_http_conn_state (u8 *s, va_list *args)
   return format (s, "%s", t);
 }
 
+const char *http_conn_flags_str[] = {
+#define _(sym, str) str,
+  foreach_http_conn_flags
+#undef _
+};
+
+u8 *
+format_http_conn_flags (u8 *s, va_list *args)
+{
+  http_ctx_t *hc = va_arg (*args, http_ctx_t *);
+  int i, last = -1;
+
+  for (i = 0; i < HTTP_CONN_N_F_BITS; i++)
+    {
+      if (hc->flags & (1 << i))
+	last = i;
+    }
+
+  for (i = 0; i < last; i++)
+    {
+      if (hc->flags & (1 << i))
+	s = format (s, "%s | ", http_conn_flags_str[i]);
+    }
+  if (last >= 0)
+    s = format (s, "%s", http_conn_flags_str[i]);
+
+  return s;
+}
+
+const char *http_req_flags_str[] = {
+#define _(sym, str) str,
+  foreach_http_req_flags
+#undef _
+};
+
+u8 *
+format_http_req_flags (u8 *s, va_list *args)
+{
+  http_ctx_t *req = va_arg (*args, http_ctx_t *);
+  int i, last = -1;
+
+  for (i = 0; i < HTTP_REQ_N_F_BITS; i++)
+    {
+      if (req->req_flags & (1 << i))
+	last = i;
+    }
+
+  for (i = 0; i < last; i++)
+    {
+      if (req->req_flags & (1 << i))
+	s = format (s, "%s | ", http_req_flags_str[i]);
+    }
+  if (last >= 0)
+    s = format (s, "%s", http_req_flags_str[i]);
+
+  return s;
+}
+
 u8 *
 format_http_time_now (u8 *s, va_list *args)
 {
-  http_conn_t __clib_unused *hc = va_arg (*args, http_conn_t *);
+  http_ctx_t __clib_unused *hc = va_arg (*args, http_ctx_t *);
   http_main_t *hm = &http_main;
   f64 now = clib_timebase_now (&hm->timebase);
   return format (s, "%U", format_clib_timebase_time, now);
 }
 
-static inline http_worker_t *
-http_worker_get (clib_thread_index_t thread_index)
-{
-  return &http_main.wrk[thread_index];
-}
-
-static inline u32
-http_conn_alloc_w_thread (clib_thread_index_t thread_index)
+u32
+http_ctx_alloc_w_thread (clib_thread_index_t thread_index)
 {
   http_worker_t *wrk = http_worker_get (thread_index);
-  http_conn_t *hc;
+  http_ctx_t *hc;
 
-  pool_get_aligned_safe (wrk->conn_pool, hc, CLIB_CACHE_LINE_BYTES);
-  return (hc - wrk->conn_pool);
+  pool_get_aligned_safe (wrk->ctx_pool, hc, CLIB_CACHE_LINE_BYTES);
+  clib_memset (hc, 0, sizeof (*hc));
+  HTTP_DBG (1, "alloc ctx index [%u]%x", thread_index, hc - wrk->ctx_pool);
+  return (hc - wrk->ctx_pool);
 }
 
-http_conn_t *
-http_conn_get_w_thread (u32 hc_index, clib_thread_index_t thread_index)
+http_ctx_t *
+http_ctx_get_w_thread (u32 hc_index, clib_thread_index_t thread_index)
 {
   http_worker_t *wrk = http_worker_get (thread_index);
-  return pool_elt_at_index (wrk->conn_pool, hc_index);
+  return pool_elt_at_index (wrk->ctx_pool, hc_index);
 }
 
-static inline http_conn_t *
-http_conn_get_w_thread_if_valid (u32 hc_index,
-				 clib_thread_index_t thread_index)
+http_ctx_t *
+http_ctx_get_w_thread_if_valid (u32 hc_index, clib_thread_index_t thread_index)
 {
   http_worker_t *wrk = http_worker_get (thread_index);
-  if (pool_is_free_index (wrk->conn_pool, hc_index))
+  if (pool_is_free_index (wrk->ctx_pool, hc_index))
     return 0;
-  return pool_elt_at_index (wrk->conn_pool, hc_index);
+  return pool_elt_at_index (wrk->ctx_pool, hc_index);
 }
 
-static void
-http_conn_free (http_conn_t *hc)
+void
+http_ctx_free (http_ctx_t *hc)
 {
   http_worker_t *wrk = http_worker_get (hc->c_thread_index);
+  HTTP_DBG (1, "free ctx index [%u]%x", hc->c_thread_index, hc - wrk->ctx_pool);
   if (CLIB_DEBUG)
     memset (hc, 0xba, sizeof (*hc));
-  pool_put (wrk->conn_pool, hc);
+  pool_put (wrk->ctx_pool, hc);
+}
+
+void
+http_ctx_free_w_index (u32 hc_index, clib_thread_index_t thread_index)
+{
+  http_worker_t *wrk = http_worker_get (thread_index);
+  HTTP_DBG (1, "free ctx index [%u]%x", thread_index, hc_index);
+  http_ctx_t *hc = pool_elt_at_index (wrk->ctx_pool, hc_index);
+  if (CLIB_DEBUG)
+    memset (hc, 0xba, sizeof (*hc));
+  pool_put (wrk->ctx_pool, hc);
 }
 
 static void
@@ -161,26 +222,16 @@ http_add_postponed_ho_cleanups (u32 ho_hc_index)
   vec_add1 (hm->postponed_ho_free, ho_hc_index);
 }
 
-static inline http_conn_t *
+http_ctx_t *
 http_ho_conn_get (u32 ho_hc_index)
 {
-  http_main_t *hm = &http_main;
-  return pool_elt_at_index (hm->ho_conn_pool, ho_hc_index);
-}
-
-static void
-http_ho_conn_free (http_conn_t *ho_hc)
-{
-  http_main_t *hm = &http_main;
-  if (CLIB_DEBUG)
-    memset (ho_hc, 0xba, sizeof (*ho_hc));
-  pool_put (hm->ho_conn_pool, ho_hc);
+  return http_ctx_get_w_thread (ho_hc_index, transport_cl_thread ());
 }
 
 static void
 http_ho_try_free (u32 ho_hc_index)
 {
-  http_conn_t *ho_hc;
+  http_ctx_t *ho_hc;
   HTTP_DBG (1, "half open: %x", ho_hc_index);
   ho_hc = http_ho_conn_get (ho_hc_index);
   if (!(ho_hc->flags & HTTP_CONN_F_HO_DONE))
@@ -192,7 +243,7 @@ http_ho_try_free (u32 ho_hc_index)
     }
   if (!(ho_hc->flags & HTTP_CONN_F_NO_APP_SESSION))
     session_half_open_delete_notify (&ho_hc->connection);
-  http_ho_conn_free (ho_hc);
+  http_ctx_free (ho_hc);
 }
 
 static void
@@ -215,53 +266,64 @@ static inline u32
 http_ho_conn_alloc (void)
 {
   http_main_t *hm = &http_main;
-  http_conn_t *hc;
+  http_ctx_t *ho_hc;
+  u32 ho_hc_index;
 
   if (vec_len (hm->postponed_ho_free))
     http_flush_postponed_ho_cleanups ();
 
-  pool_get_aligned_safe (hm->ho_conn_pool, hc, CLIB_CACHE_LINE_BYTES);
-  clib_memset (hc, 0, sizeof (*hc));
-  hc->hc_hc_index = hc - hm->ho_conn_pool;
-  hc->hc_pa_session_handle = SESSION_INVALID_HANDLE;
-  hc->hc_tc_session_handle = SESSION_INVALID_HANDLE;
-  hc->timeout = HTTP_CONN_TIMEOUT;
-  hc->version = HTTP_VERSION_NA;
-  return hc->hc_hc_index;
+  ASSERT (vlib_get_thread_index () == transport_cl_thread ());
+  ho_hc_index = http_ctx_alloc_w_thread (transport_cl_thread ());
+  ho_hc = http_ctx_get_w_thread (ho_hc_index, transport_cl_thread ());
+  ho_hc->hc_hc_index = ho_hc_index;
+  ho_hc->c_thread_index = transport_cl_thread ();
+  ho_hc->hc_pa_app_api_ctx = ENDPOINT_INVALID_INDEX;
+  ho_hc->hc_tc_session_handle = SESSION_INVALID_HANDLE;
+  ho_hc->hc_timeout = HTTP_CONN_TIMEOUT;
+  ho_hc->version = HTTP_VERSION_NA;
+  return ho_hc->hc_hc_index;
 }
 
 static u32
 http_listener_alloc (void)
 {
-  http_main_t *hm = &http_main;
-  http_conn_t *lhc;
+  http_ctx_t *lhc;
+  u32 lhc_index;
 
-  pool_get_zero (hm->listener_pool, lhc);
-  lhc->hc_hc_index = lhc - hm->listener_pool;
-  lhc->timeout = HTTP_CONN_TIMEOUT;
+  lhc_index = http_ctx_alloc_w_thread (0);
+  lhc = http_ctx_get_w_thread (lhc_index, 0);
+  lhc->hc_hc_index = lhc_index;
+  lhc->hc_timeout = HTTP_CONN_TIMEOUT;
   lhc->version = HTTP_VERSION_NA;
+  lhc->hc_tl_handle_tcp = SESSION_INVALID_HANDLE;
+  lhc->hc_tl_handle_quic = SESSION_INVALID_HANDLE;
   return lhc->hc_hc_index;
 }
 
-static http_conn_t *
+static http_ctx_t *
 http_listener_get (u32 lhc_index)
 {
-  return pool_elt_at_index (http_main.listener_pool, lhc_index);
+  return http_ctx_get_w_thread (lhc_index, 0);
 }
 
 static void
-http_listener_free (http_conn_t *lhc)
+http_listener_free (http_ctx_t *lhc)
 {
-  http_main_t *hm = &http_main;
-
   vec_free (lhc->app_name);
-  if (CLIB_DEBUG)
-    memset (lhc, 0xfc, sizeof (*lhc));
-  pool_put (hm->listener_pool, lhc);
+  http_ctx_free (lhc);
+}
+
+static u32
+http_hc_index_get_by_req_index (u32 req_index, clib_thread_index_t thread_index)
+{
+  http_ctx_t *req;
+
+  req = http_ctx_get_w_thread (req_index, thread_index);
+  return req->hr_hc_index;
 }
 
 void
-http_disconnect_transport (http_conn_t *hc)
+http_disconnect_transport (http_ctx_t *hc)
 {
   vnet_disconnect_args_t a = {
     .handle = hc->hc_tc_session_handle,
@@ -275,7 +337,7 @@ http_disconnect_transport (http_conn_t *hc)
 }
 
 void
-http_shutdown_transport (http_conn_t *hc)
+http_shutdown_transport (http_ctx_t *hc)
 {
   vnet_shutdown_args_t a = {
     .handle = hc->hc_tc_session_handle,
@@ -283,6 +345,95 @@ http_shutdown_transport (http_conn_t *hc)
   };
 
   hc->state = HTTP_CONN_STATE_CLOSED;
+
+  if (vnet_shutdown_session (&a))
+    clib_warning ("shutdown returned");
+}
+
+int
+http_connect_transport_stream (u32 parent_index, clib_thread_index_t thread_index,
+			       u8 is_unidirectional, http_ctx_t **stream)
+{
+  vnet_connect_args_t _cargs, *cargs = &_cargs;
+  http_main_t *hm = &http_main;
+  http_ctx_t *hc, *parent;
+  http_conn_handle_t hc_handle;
+  u32 hc_index;
+  int error;
+
+  hc_index = http_ctx_alloc_w_thread (thread_index);
+  hc = http_ctx_get_w_thread (hc_index, thread_index);
+  parent = http_ctx_get_w_thread (parent_index, thread_index);
+  clib_memcpy_fast (hc, parent, sizeof (*parent));
+  hc->hc_hc_index = hc_index;
+  hc->hc_http_conn_index = parent->hc_hc_index;
+  hc->hc_ho_index = SESSION_INVALID_INDEX;
+
+  hc_handle.version = parent->version;
+  hc_handle.conn_index = hc_index;
+  clib_memset (cargs, 0, sizeof (*cargs));
+  cargs->sep.transport_proto = TRANSPORT_PROTO_QUIC;
+  cargs->sep_ext.parent_handle = parent->hc_tc_session_handle;
+  cargs->app_index = hm->app_index;
+  cargs->api_context = hc_handle.as_u32;
+  if (is_unidirectional)
+    {
+      cargs->sep.transport_flags |= TRANSPORT_CFG_F_UNIDIRECTIONAL;
+      hc->flags |= HTTP_CONN_F_UNIDIRECTIONAL_STREAM;
+    }
+  else
+    hc->flags |= HTTP_CONN_F_BIDIRECTIONAL_STREAM;
+
+  if ((error = vnet_connect_stream (cargs)))
+    {
+      HTTP_DBG (1, "stream connect failed: %U", format_session_error, error);
+      http_ctx_free (hc);
+      return error;
+    }
+
+  HTTP_DBG (1, "stream connected");
+  hc->hc_tc_session_handle = cargs->sh;
+  hc->state = HTTP_CONN_STATE_ESTABLISHED;
+  *stream = hc;
+
+  return 0;
+}
+
+void
+http_reset_transport_stream (http_ctx_t *stream)
+{
+  ASSERT (http_ctx_is_stream (stream));
+  stream->state = HTTP_CONN_STATE_CLOSED;
+  session_reset (session_get_from_handle (stream->hc_tc_session_handle));
+}
+
+void
+http_close_transport_stream (http_ctx_t *stream)
+{
+  ASSERT (http_ctx_is_stream (stream));
+
+  vnet_disconnect_args_t a = {
+    .handle = stream->hc_tc_session_handle,
+    .app_index = http_main.app_index,
+  };
+
+  stream->state = HTTP_CONN_STATE_CLOSED;
+
+  if (vnet_disconnect_session (&a))
+    clib_warning ("disconnect returned");
+}
+
+void
+http_half_close_transport_stream (http_ctx_t *stream)
+{
+  ASSERT (http_ctx_is_stream (stream));
+
+  vnet_shutdown_args_t a = {
+    .handle = stream->hc_tc_session_handle,
+    .app_index = http_main.app_index,
+  };
+
+  stream->state = HTTP_CONN_STATE_HALF_CLOSED;
 
   if (vnet_shutdown_session (&a))
     clib_warning ("shutdown returned");
@@ -296,14 +447,14 @@ http_sc_by_u16 (u16 status_code)
 }
 
 u8 *
-http_get_app_header_list (http_req_t *req, http_msg_t *msg)
+http_get_app_header_list (http_ctx_t *req, http_msg_t *msg)
 {
   http_main_t *hm = &http_main;
   session_t *as;
   u8 *app_headers;
   int rv;
 
-  as = session_get_from_handle (req->hr_pa_session_handle);
+  as = session_get (req->c_s_index, req->c_thread_index);
 
   if (msg->data.type == HTTP_MSG_DATA_PTR)
     {
@@ -315,6 +466,7 @@ http_get_app_header_list (http_req_t *req, http_msg_t *msg)
     }
   else
     {
+      vec_validate (hm->app_header_lists[as->thread_index], msg->data.headers_len - 1);
       app_headers = hm->app_header_lists[as->thread_index];
       rv = svm_fifo_dequeue (as->tx_fifo, msg->data.headers_len, app_headers);
       ASSERT (rv == msg->data.headers_len);
@@ -324,13 +476,13 @@ http_get_app_header_list (http_req_t *req, http_msg_t *msg)
 }
 
 u8 *
-http_get_app_target (http_req_t *req, http_msg_t *msg)
+http_get_app_target (http_ctx_t *req, http_msg_t *msg)
 {
   session_t *as;
   u8 *target;
   int rv;
 
-  as = session_get_from_handle (req->hr_pa_session_handle);
+  as = session_get (req->c_s_index, req->c_thread_index);
 
   if (msg->data.type == HTTP_MSG_DATA_PTR)
     {
@@ -353,27 +505,32 @@ http_get_app_target (http_req_t *req, http_msg_t *msg)
 }
 
 u8 *
-http_get_tx_buf (http_conn_t *hc)
-{
-  http_main_t *hm = &http_main;
-  u8 *buf = hm->tx_bufs[hc->c_thread_index];
-  vec_reset_length (buf);
-  return buf;
-}
-
-u8 *
-http_get_rx_buf (http_conn_t *hc)
+http_get_rx_buf (http_ctx_t *hc)
 {
   http_main_t *hm = &http_main;
   u8 *buf = hm->rx_bufs[hc->c_thread_index];
   vec_reset_length (buf);
+  /* buffer is used as raw scratch storage written through svm_fifo_read/peek;
+   * unpoison its full pre-allocated capacity since callers write past the zero
+   * length via raw pointers (vec_reset_length() poisons it under ASAN) */
+  clib_mem_unpoison (buf, vec_max_len (buf));
   return buf;
 }
 
-void
-http_req_tx_buffer_init (http_req_t *req, http_msg_t *msg)
+u8 *
+http_get_rx_buf_len (http_ctx_t *hc, u32 len)
 {
-  session_t *as = session_get_from_handle (req->hr_pa_session_handle);
+  http_main_t *hm = &http_main;
+  /* reset vector length first so correct length is set always */
+  vec_reset_length (hm->rx_bufs[hc->c_thread_index]);
+  vec_validate (hm->rx_bufs[hc->c_thread_index], len - 1);
+  return hm->rx_bufs[hc->c_thread_index];
+}
+
+void
+http_req_tx_buffer_init (http_ctx_t *req, http_msg_t *msg)
+{
+  session_t *as = session_get (req->c_s_index, req->c_thread_index);
   http_buffer_init (&req->tx_buf, msg_to_buf_type[msg->data.type], as->tx_fifo,
 		    msg->data.body_len);
 }
@@ -381,10 +538,9 @@ http_req_tx_buffer_init (http_req_t *req, http_msg_t *msg)
 static void
 http_conn_invalidate_timer_cb (u32 hs_handle)
 {
-  http_conn_t *hc;
+  http_ctx_t *hc;
 
-  hc =
-    http_conn_get_w_thread_if_valid (hs_handle & 0x00FFFFFF, hs_handle >> 24);
+  hc = http_ctx_get_w_thread_if_valid (hs_handle & 0x00FFFFFF, hs_handle >> 24);
 
   HTTP_DBG (1, "hc [%u]%x", hs_handle >> 24, hs_handle & 0x00FFFFFF);
   if (!hc)
@@ -400,12 +556,11 @@ http_conn_invalidate_timer_cb (u32 hs_handle)
 static void
 http_conn_timeout_cb (void *hc_handlep)
 {
-  http_conn_t *hc;
+  http_ctx_t *hc;
   uword hs_handle;
 
   hs_handle = pointer_to_uword (hc_handlep);
-  hc =
-    http_conn_get_w_thread_if_valid (hs_handle & 0x00FFFFFF, hs_handle >> 24);
+  hc = http_ctx_get_w_thread_if_valid (hs_handle & 0x00FFFFFF, hs_handle >> 24);
 
   HTTP_DBG (1, "hc [%u]%x", hs_handle >> 24, hs_handle & 0x00FFFFFF);
   if (!hc)
@@ -421,29 +576,31 @@ http_conn_timeout_cb (void *hc_handlep)
     }
 
   /* in case nothing received on cleartext connection before timeout */
-  if (PREDICT_FALSE (hc->version != HTTP_VERSION_NA))
+  if (PREDICT_TRUE (hc->version != HTTP_VERSION_NA))
     http_vfts[hc->version].transport_close_callback (hc);
-  http_disconnect_transport (hc);
+  if (hc->state != HTTP_CONN_STATE_CLOSED)
+    http_disconnect_transport (hc);
+  http_stats_connections_timeout_inc (hs_handle >> 24);
 }
 
 /*************************/
 /* session VFT callbacks */
 /*************************/
 
-int
-http_ts_accept_callback (session_t *ts)
+static int
+http_ts_accept_connection (session_t *ts)
 {
   session_t *ts_listener;
-  http_conn_t *lhc, *hc;
+  http_ctx_t *lhc, *hc;
   u32 hc_index, thresh;
   http_conn_handle_t hc_handle;
   transport_proto_t tp;
+  tls_alpn_proto_t alpn_proto;
 
   ts_listener = listen_session_get_from_handle (ts->listener_handle);
+  hc_index = http_ctx_alloc_w_thread (ts->thread_index);
+  hc = http_ctx_get_w_thread (hc_index, ts->thread_index);
   lhc = http_listener_get (ts_listener->opaque);
-
-  hc_index = http_conn_alloc_w_thread (ts->thread_index);
-  hc = http_conn_get_w_thread (hc_index, ts->thread_index);
   clib_memcpy_fast (hc, lhc, sizeof (*lhc));
   hc->timer_handle = HTTP_TIMER_HANDLE_INVALID;
   hc->c_thread_index = ts->thread_index;
@@ -453,18 +610,48 @@ http_ts_accept_callback (session_t *ts)
   hc->c_flags |= TRANSPORT_CONNECTION_F_NO_LOOKUP;
   hc->state = HTTP_CONN_STATE_ESTABLISHED;
 
-  ts->session_state = SESSION_STATE_READY;
   tp = session_get_transport_proto (ts);
-  if (tp == TRANSPORT_PROTO_TLS)
+  if (tp == TRANSPORT_PROTO_TLS || tp == TRANSPORT_PROTO_QUIC)
     {
-      /* TODO: set by ALPN result */
-      hc->version = HTTP_VERSION_1;
+      transport_endpt_attr_t attr = { .type = TRANSPORT_ENDPT_ATTR_TLS_ALPN };
+      session_transport_attribute (ts, 1 /* is_get */, &attr);
+      alpn_proto = attr.tls_alpn;
+      HTTP_DBG (1, "ALPN selected: %U", format_tls_alpn_proto, alpn_proto);
+      switch (alpn_proto)
+	{
+	case TLS_ALPN_PROTO_HTTP_2:
+	  ASSERT (tp == TRANSPORT_PROTO_TLS);
+	  hc->version = HTTP_VERSION_2;
+	  break;
+	case TLS_ALPN_PROTO_HTTP_3:
+	  ASSERT (tp == TRANSPORT_PROTO_QUIC);
+	  hc->version = HTTP_VERSION_3;
+	  break;
+	case TLS_ALPN_PROTO_NONE:
+	  if (tp == TRANSPORT_PROTO_QUIC)
+	    {
+	      /* ALPN is mandatory but not all clients set it so default to H3 */
+	      hc->version = HTTP_VERSION_3;
+	      break;
+	    }
+	  /* TLS: fallback to http/1.1 */
+	  __attribute__ ((fallthrough));
+	case TLS_ALPN_PROTO_HTTP_1_1:
+	  hc->version = HTTP_VERSION_1;
+	  break;
+	default:
+	  ASSERT (0);
+	  return -1;
+	}
     }
   else
     {
-      /* going to decide in http_ts_rx_callback */
-      hc->version = HTTP_VERSION_NA;
+      /* start parsing as http/1.1, if method is PRI we switch to http/2 */
+      hc->version = HTTP_VERSION_1;
     }
+  ts->session_state = SESSION_STATE_READY;
+
+  HTTP_DBG (1, "identified %U", format_http_version, hc->version);
   hc_handle.version = hc->version;
   hc_handle.conn_index = hc_index;
   ts->opaque = hc_handle.as_u32;
@@ -479,9 +666,88 @@ http_ts_accept_callback (session_t *ts)
   thresh = clib_min (svm_fifo_size (ts->tx_fifo), HTTP_FIFO_THRESH);
   svm_fifo_set_deq_thresh (ts->tx_fifo, thresh);
 
-  http_conn_timer_start (hc);
+  ASSERT (hc->version != HTTP_VERSION_NA);
+
+  if (hc->version != HTTP_VERSION_3)
+    http_conn_timer_start (hc);
+
+  http_vfts[hc->version].conn_accept_callback (hc);
 
   return 0;
+}
+
+static int
+http_ts_accept_stream (session_t *stream_session)
+{
+  session_t *conn_session;
+  http_ctx_t *hc, *stream;
+  u32 stream_index, thresh;
+  clib_thread_index_t thread_index;
+  http_conn_handle_t hc_handle;
+  int rv;
+
+  ASSERT (session_get_transport_proto (stream_session) ==
+	  TRANSPORT_PROTO_QUIC);
+  ASSERT (stream_session->thread_index ==
+	  session_thread_from_handle (stream_session->listener_handle));
+
+  /* stream and its parent connection are always on the same thread */
+  thread_index = stream_session->thread_index;
+  stream_index = http_ctx_alloc_w_thread (thread_index);
+
+  conn_session = session_get_from_handle (stream_session->listener_handle);
+  hc = http_ctx_get_w_thread (((http_conn_handle_t) conn_session->opaque).conn_index, thread_index);
+  ASSERT (hc->version == HTTP_VERSION_3);
+
+  stream = http_ctx_get_w_thread (stream_index, thread_index);
+  clib_memcpy_fast (stream, hc, sizeof (*hc));
+  stream->hc_hc_index = stream_index;
+  stream->flags |= HTTP_CONN_F_NO_APP_SESSION;
+  stream->flags |= stream_session->flags & SESSION_F_UNIDIRECTIONAL ?
+		     HTTP_CONN_F_UNIDIRECTIONAL_STREAM :
+		     HTTP_CONN_F_BIDIRECTIONAL_STREAM;
+  stream->hc_tc_session_handle = session_handle (stream_session);
+  stream->c_flags |= TRANSPORT_CONNECTION_F_NO_LOOKUP;
+  stream->state = HTTP_CONN_STATE_ESTABLISHED;
+  stream->hc_http_conn_index = hc->hc_hc_index;
+
+  if ((rv = http_vfts[stream->version].transport_stream_accept_callback (stream, hc)))
+    {
+      http_ctx_free (stream);
+      return rv;
+    }
+
+  /* the accept callback may allocate http ctxs and grow (realloc) the pool,
+   * invalidating hc/stream; regrab stream. hc is not dereferenced afterwards */
+  stream = http_ctx_get_w_thread (stream_index, thread_index);
+
+  hc_handle.version = stream->version;
+  hc_handle.conn_index = stream_index;
+  /* session pool might be reallocated meanwhile */
+  stream_session = session_get_from_handle (stream->hc_tc_session_handle);
+  stream_session->opaque = hc_handle.as_u32;
+  stream_session->session_state = SESSION_STATE_READY;
+  HTTP_DBG (1, "Accepted on connection [%u]%x new stream %x", thread_index,
+	    stream->hc_http_conn_index, stream_index);
+
+  /* Avoid enqueuing small chunks of data on transport tx notifications. If
+   * the fifo is small (under 16K) we set the threshold to it's size, meaning
+   * a notification will be given when the fifo empties.
+   */
+  thresh =
+    clib_min (svm_fifo_size (stream_session->tx_fifo), HTTP_FIFO_THRESH);
+  svm_fifo_set_deq_thresh (stream_session->tx_fifo, thresh);
+
+  return 0;
+}
+
+int
+http_ts_accept_callback (session_t *ts)
+{
+  if (ts->flags & SESSION_F_STREAM)
+    return http_ts_accept_stream (ts);
+  else
+    return http_ts_accept_connection (ts);
 }
 
 static int
@@ -489,18 +755,17 @@ http_ts_connected_callback (u32 http_app_index, u32 ho_hc_index, session_t *ts,
 			    session_error_t err)
 {
   u32 new_hc_index;
-  http_conn_t *hc, *ho_hc;
+  http_ctx_t *hc, *ho_hc;
   app_worker_t *app_wrk;
   http_conn_handle_t hc_handle;
+  transport_proto_t tp;
+  tls_alpn_proto_t alpn_proto;
   int rv;
-
-  ho_hc = http_ho_conn_get (ho_hc_index);
-  ASSERT (ho_hc->state == HTTP_CONN_STATE_CONNECTING);
 
   if (err)
     {
-      clib_warning ("half-open hc index %d, error: %U", ho_hc_index,
-		    format_session_error, err);
+      HTTP_DBG (0, "half-open hc index %d, error: %U", ho_hc_index, format_session_error, err);
+      ho_hc = http_ho_conn_get (ho_hc_index);
       ho_hc->flags |= HTTP_CONN_F_HO_DONE;
       app_wrk = app_worker_get_if_valid (ho_hc->hc_pa_wrk_index);
       if (app_wrk)
@@ -508,13 +773,12 @@ http_ts_connected_callback (u32 http_app_index, u32 ho_hc_index, session_t *ts,
       return 0;
     }
 
-  new_hc_index = http_conn_alloc_w_thread (ts->thread_index);
-  hc = http_conn_get_w_thread (new_hc_index, ts->thread_index);
+  new_hc_index = http_ctx_alloc_w_thread (ts->thread_index);
+  hc = http_ctx_get_w_thread (new_hc_index, ts->thread_index);
+  ho_hc = http_ho_conn_get (ho_hc_index);
+  ASSERT (ho_hc->state == HTTP_CONN_STATE_CONNECTING);
 
   clib_memcpy_fast (hc, ho_hc, sizeof (*hc));
-
-  /* in chain with TLS there is race on half-open cleanup */
-  __atomic_fetch_or (&ho_hc->flags, HTTP_CONN_F_HO_DONE, __ATOMIC_RELEASE);
 
   hc->timer_handle = HTTP_TIMER_HANDLE_INVALID;
   hc->c_thread_index = ts->thread_index;
@@ -524,21 +788,47 @@ http_ts_connected_callback (u32 http_app_index, u32 ho_hc_index, session_t *ts,
   hc->state = HTTP_CONN_STATE_ESTABLISHED;
   ts->session_state = SESSION_STATE_READY;
   hc->flags |= HTTP_CONN_F_NO_APP_SESSION;
-  /* TODO: TLS set by ALPN result, TCP: prior knowledge (set in ho) */
+  hc->hc_ho_index = ho_hc_index;
+  tp = session_get_transport_proto (ts);
+  /* TLS set by ALPN result, TCP and QUIC: prior knowledge (set in ho) */
+  if (tp == TRANSPORT_PROTO_TLS)
+    {
+      transport_endpt_attr_t attr = { .type = TRANSPORT_ENDPT_ATTR_TLS_ALPN };
+      session_transport_attribute (ts, 1 /* is_get */, &attr);
+      alpn_proto = attr.tls_alpn;
+      HTTP_DBG (1, "ALPN selected: %U", format_tls_alpn_proto, alpn_proto);
+      switch (alpn_proto)
+	{
+	case TLS_ALPN_PROTO_HTTP_2:
+	  hc->version = HTTP_VERSION_2;
+	  break;
+	case TLS_ALPN_PROTO_HTTP_1_1:
+	case TLS_ALPN_PROTO_NONE:
+	  hc->version = HTTP_VERSION_1;
+	  break;
+	default:
+	  ASSERT (0);
+	  return -1;
+	}
+    }
+
+  HTTP_DBG (1, "identified version %U", format_http_version, hc->version);
   hc_handle.version = hc->version;
   hc_handle.conn_index = new_hc_index;
   ts->opaque = hc_handle.as_u32;
 
-  HTTP_DBG (1, "half-open hc index %x,  hc [%u]%x", ho_hc_index,
-	    ts->thread_index, new_hc_index);
+  HTTP_DBG (1, "half-open hc index %x, hc [%u]%x", ts->thread_index,
+	    ho_hc_index, new_hc_index);
+
+  if (hc->version != HTTP_VERSION_3)
+    http_conn_timer_start (hc);
 
   if ((rv = http_vfts[hc->version].transport_connected_callback (hc)))
     {
       clib_warning ("transport_connected_callback failed, rv=%d", rv);
+      __atomic_fetch_or (&ho_hc->flags, HTTP_CONN_F_HO_DONE, __ATOMIC_RELEASE);
       return rv;
     }
-
-  http_conn_timer_start (hc);
 
   return 0;
 }
@@ -546,14 +836,15 @@ http_ts_connected_callback (u32 http_app_index, u32 ho_hc_index, session_t *ts,
 static void
 http_ts_disconnect_callback (session_t *ts)
 {
-  http_conn_t *hc;
+  http_ctx_t *hc;
   http_conn_handle_t hc_handle;
 
   hc_handle.as_u32 = ts->opaque;
 
   HTTP_DBG (1, "hc [%u]%x", ts->thread_index, hc_handle.conn_index);
 
-  hc = http_conn_get_w_thread (hc_handle.conn_index, ts->thread_index);
+  ASSERT (http_hc_is_valid (hc_handle.conn_index, ts->thread_index));
+  hc = http_ctx_get_w_thread (hc_handle.conn_index, ts->thread_index);
 
   if (hc->state < HTTP_CONN_STATE_TRANSPORT_CLOSED)
     hc->state = HTTP_CONN_STATE_TRANSPORT_CLOSED;
@@ -562,42 +853,53 @@ http_ts_disconnect_callback (session_t *ts)
   if (PREDICT_FALSE (hc->version == HTTP_VERSION_NA))
     return;
 
-  http_vfts[hc->version].transport_close_callback (hc);
+  if (http_ctx_is_stream (hc))
+    http_vfts[hc->version].transport_stream_close_callback (hc);
+  else
+    http_vfts[hc->version].transport_close_callback (hc);
 }
 
 static void
 http_ts_reset_callback (session_t *ts)
 {
-  http_conn_t *hc;
+  http_ctx_t *hc;
   http_conn_handle_t hc_handle;
 
   hc_handle.as_u32 = ts->opaque;
 
   HTTP_DBG (1, "hc [%u]%x", ts->thread_index, hc_handle.conn_index);
 
-  hc = http_conn_get_w_thread (hc_handle.conn_index, ts->thread_index);
-
+  ASSERT (http_hc_is_valid (hc_handle.conn_index, ts->thread_index));
+  hc = http_ctx_get_w_thread (hc_handle.conn_index, ts->thread_index);
   hc->state = HTTP_CONN_STATE_CLOSED;
-  /* in case peer reset cleartext connection before send something */
-  if (PREDICT_FALSE (hc->version != HTTP_VERSION_NA))
-    http_vfts[hc->version].transport_reset_callback (hc);
 
+  if (http_ctx_is_stream (hc))
+    {
+      ASSERT (hc->version == HTTP_VERSION_3);
+      http_vfts[hc->version].transport_stream_reset_callback (hc);
+    }
+  else
+    {
+      /* in case peer reset cleartext connection before send something */
+      if (PREDICT_FALSE (hc->version != HTTP_VERSION_NA))
+	http_vfts[hc->version].transport_reset_callback (hc);
+    }
   http_disconnect_transport (hc);
 }
 
 static int
 http_ts_rx_callback (session_t *ts)
 {
-  http_conn_t *hc;
+  http_ctx_t *hc;
   http_conn_handle_t hc_handle;
-  u32 max_deq;
-  u8 *rx_buf;
+  clib_thread_index_t thread_index = ts->thread_index;
 
   hc_handle.as_u32 = ts->opaque;
 
   HTTP_DBG (1, "hc [%u]%x", ts->thread_index, hc_handle.conn_index);
 
-  hc = http_conn_get_w_thread (hc_handle.conn_index, ts->thread_index);
+  ASSERT (http_hc_is_valid (hc_handle.conn_index, thread_index));
+  hc = http_ctx_get_w_thread (hc_handle.conn_index, thread_index);
 
   if (hc->state == HTTP_CONN_STATE_CLOSED)
     {
@@ -606,53 +908,31 @@ http_ts_rx_callback (session_t *ts)
       return 0;
     }
 
-  if (hc_handle.version == HTTP_VERSION_NA)
-    {
-      HTTP_DBG (1, "unknown http version");
-      max_deq = svm_fifo_max_dequeue_cons (ts->rx_fifo);
-      if (max_deq >= http2_conn_preface.len)
-	{
-	  rx_buf = http_get_rx_buf (hc);
-	  svm_fifo_peek (ts->rx_fifo, 0, http2_conn_preface.len, rx_buf);
-	  if (memcmp (rx_buf, http2_conn_preface.base,
-		      http2_conn_preface.len) == 0)
-	    {
-#if HTTP_2_ENABLE > 0
-	      hc->version = HTTP_VERSION_2;
-	      http_vfts[hc->version].conn_accept_callback (hc);
-#else
-	      svm_fifo_dequeue_drop_all (ts->rx_fifo);
-	      http_disconnect_transport (hc);
-	      return 0;
-#endif
-	    }
-	  else
-	    hc->version = HTTP_VERSION_1;
-	}
-      else
-	hc->version = HTTP_VERSION_1;
-
-      HTTP_DBG (1, "identified HTTP/%u",
-		hc->version == HTTP_VERSION_1 ? 1 : 2);
-      hc_handle.version = hc->version;
-      ts->opaque = hc_handle.as_u32;
-    }
+  ASSERT (hc_handle.version != HTTP_VERSION_NA);
   http_vfts[hc_handle.version].transport_rx_callback (hc);
 
+  /* pool might grow, regrab connection */
+  hc = http_ctx_get_w_thread (hc_handle.conn_index, thread_index);
   if (hc->state == HTTP_CONN_STATE_TRANSPORT_CLOSED)
-    http_vfts[hc->version].transport_close_callback (hc);
+    {
+      if (http_ctx_is_stream (hc))
+	http_vfts[hc->version].transport_stream_close_callback (hc);
+      else
+	http_vfts[hc->version].transport_close_callback (hc);
+    }
   return 0;
 }
 
 int
 http_ts_builtin_tx_callback (session_t *ts)
 {
-  http_conn_t *hc;
+  http_ctx_t *hc;
   http_conn_handle_t hc_handle;
 
   hc_handle.as_u32 = ts->opaque;
 
-  hc = http_conn_get_w_thread (hc_handle.conn_index, ts->thread_index);
+  ASSERT (http_hc_is_valid (hc_handle.conn_index, ts->thread_index));
+  hc = http_ctx_get_w_thread (hc_handle.conn_index, ts->thread_index);
   HTTP_DBG (1, "transport connection reschedule");
   http_vfts[hc->version].transport_conn_reschedule_callback (hc);
 
@@ -663,10 +943,12 @@ static void
 http_ts_closed_callback (session_t *ts)
 {
   http_conn_handle_t hc_handle;
-  http_conn_t *hc;
+  http_ctx_t *hc;
 
   hc_handle.as_u32 = ts->opaque;
-  hc = http_conn_get_w_thread (hc_handle.conn_index, ts->thread_index);
+  HTTP_DBG (1, "hc [%u]%x", ts->thread_index, hc_handle.conn_index);
+  ASSERT (http_hc_is_valid (hc_handle.conn_index, ts->thread_index));
+  hc = http_ctx_get_w_thread (hc_handle.conn_index, ts->thread_index);
 
   http_disconnect_transport (hc);
   hc->state = HTTP_CONN_STATE_CLOSED;
@@ -675,31 +957,40 @@ http_ts_closed_callback (session_t *ts)
 static void
 http_ts_cleanup_callback (session_t *ts, session_cleanup_ntf_t ntf)
 {
-  http_conn_t *hc;
+  http_ctx_t *hc;
   http_conn_handle_t hc_handle;
 
   if (ntf == SESSION_CLEANUP_TRANSPORT)
     return;
 
   hc_handle.as_u32 = ts->opaque;
-  hc = http_conn_get_w_thread (hc_handle.conn_index, ts->thread_index);
+  ASSERT (http_hc_is_valid (hc_handle.conn_index, ts->thread_index));
+  hc = http_ctx_get_w_thread (hc_handle.conn_index, ts->thread_index);
 
   HTTP_DBG (1, "going to free hc [%u]%x", ts->thread_index,
 	    hc_handle.conn_index);
 
-  if (!(hc->flags & HTTP_CONN_F_PENDING_TIMER))
-    http_conn_timer_stop (hc);
-
-  /* in case nothing received on cleartext connection */
-  if (PREDICT_FALSE (hc->version != HTTP_VERSION_NA))
-    http_vfts[hc->version].conn_cleanup_callback (hc);
-
-  if (!(hc->flags & HTTP_CONN_F_IS_SERVER))
+  if (http_ctx_is_stream (hc))
     {
-      vec_free (hc->app_name);
-      vec_free (hc->host);
+      ASSERT (hc->version == HTTP_VERSION_3);
+      http_vfts[hc->version].stream_cleanup_callback (hc);
     }
-  http_conn_free (hc);
+  else
+    {
+      if (!(hc->flags & HTTP_CONN_F_PENDING_TIMER))
+	http_conn_timer_stop (hc);
+
+      /* in case nothing received on cleartext connection */
+      if (PREDICT_TRUE (hc->version != HTTP_VERSION_NA))
+	http_vfts[hc->version].conn_cleanup_callback (hc);
+
+      if (!(hc->flags & HTTP_CONN_F_IS_SERVER))
+	{
+	  vec_free (hc->app_name);
+	  vec_free (hc->host);
+	}
+    }
+  http_ctx_free (hc);
 }
 
 static void
@@ -748,14 +1039,17 @@ http_transport_enable (vlib_main_t *vm, u8 is_en)
   vnet_app_attach_args_t _a, *a = &_a;
   u64 options[APP_OPTIONS_N_OPTIONS];
   http_main_t *hm = &http_main;
-  u32 num_threads, i;
-  http_engine_vft_t *http_version;
+  u32 num_threads, i, head_index;
+  http_worker_t *wrk;
+  http_ctx_t *head;
+  clib_thread_index_t ti;
 
   if (!is_en)
     {
       da->app_index = hm->app_index;
       da->api_client_index = APP_INVALID_INDEX;
       vnet_application_detach (da);
+      http_timers_set_state (vm, false);
       return 0;
     }
 
@@ -783,9 +1077,26 @@ http_transport_enable (vlib_main_t *vm, u8 is_en)
   vec_free (a->name);
 
   if (hm->is_init)
-    return 0;
+    {
+      http_timers_set_state (vm, true);
+      return 0;
+    }
 
   vec_validate (hm->wrk, num_threads - 1);
+  vec_foreach (wrk, hm->wrk)
+    {
+      clib_memset (&wrk->stats, 0, sizeof (wrk->stats));
+      wrk->h2_n_sessions = 0;
+      ti = wrk - hm->wrk;
+      head_index = http_ctx_alloc_w_thread (ti);
+      head = http_ctx_get_w_thread (head_index, ti);
+      memset (head, 0xff, sizeof (*head));
+      clib_llist_anchor_init (wrk->ctx_pool, sched_list, head);
+      wrk->sched_head = (clib_llist_index_t) (head_index);
+      vec_validate (wrk->header_list, clib_max (hm->h2_settings.max_header_list_size,
+						hm->h3_settings.max_field_section_size) -
+					1);
+    }
   vec_validate (hm->rx_bufs, num_threads - 1);
   vec_validate (hm->tx_bufs, num_threads - 1);
   vec_validate (hm->app_header_lists, num_threads - 1);
@@ -797,7 +1108,7 @@ http_transport_enable (vlib_main_t *vm, u8 is_en)
       vec_validate (hm->tx_bufs[i],
 		    HTTP_UDP_PAYLOAD_MAX_LEN +
 		      HTTP_UDP_PROXY_DATAGRAM_CAPSULE_OVERHEAD);
-      vec_validate (hm->app_header_lists[i], 32 << 10);
+      vec_validate (hm->app_header_lists[i], 64 << 10);
     }
 
   clib_timebase_init (&hm->timebase, 0 /* GMT */, CLIB_TIMEBASE_DAYLIGHT_NONE,
@@ -806,27 +1117,20 @@ http_transport_enable (vlib_main_t *vm, u8 is_en)
   http_timers_init (vm, http_conn_timeout_cb, http_conn_invalidate_timer_cb);
   hm->is_init = 1;
 
-  vec_foreach (http_version, http_vfts)
-    {
-      if (http_version->enable_callback)
-	http_version->enable_callback ();
-    }
-
   return 0;
 }
 
 static int
-http_transport_connect (transport_endpoint_cfg_t *tep)
+http_connect_connection (session_endpoint_cfg_t *sep)
 {
   vnet_connect_args_t _cargs, *cargs = &_cargs;
   http_main_t *hm = &http_main;
-  session_endpoint_cfg_t *sep = (session_endpoint_cfg_t *) tep;
   application_t *app;
-  http_conn_t *hc;
+  http_ctx_t *ho_hc;
   int error;
-  u32 hc_index;
-  session_t *ho;
+  u32 ho_hc_index;
   transport_endpt_ext_cfg_t *ext_cfg;
+  segment_manager_props_t *props;
   app_worker_t *app_wrk = app_worker_get (sep->app_wrk_index);
 
   clib_memset (cargs, 0, sizeof (*cargs));
@@ -836,14 +1140,14 @@ http_transport_connect (transport_endpoint_cfg_t *tep)
   app = application_get (app_wrk->app_index);
   cargs->sep_ext.ns_index = app->ns_index;
 
-  hc_index = http_ho_conn_alloc ();
-  hc = http_ho_conn_get (hc_index);
-  hc->hc_pa_wrk_index = sep->app_wrk_index;
-  hc->hc_pa_app_api_ctx = sep->opaque;
-  hc->state = HTTP_CONN_STATE_CONNECTING;
-  /* TODO: set to HTTP_VERSION_NA in case of TLS */
-  hc->version = HTTP_VERSION_1;
-  cargs->api_context = hc_index;
+  ho_hc_index = http_ho_conn_alloc ();
+  ho_hc = http_ho_conn_get (ho_hc_index);
+  ho_hc->hc_pa_wrk_index = sep->app_wrk_index;
+  ho_hc->hc_pa_app_api_ctx = sep->opaque;
+  ho_hc->state = HTTP_CONN_STATE_CONNECTING;
+  ho_hc->version = HTTP_VERSION_1;
+  ho_hc->c_proto = TRANSPORT_PROTO_HTTP;
+  cargs->api_context = ho_hc_index;
 
   ext_cfg = session_endpoint_get_ext_cfg (sep, TRANSPORT_ENDPT_EXT_CFG_HTTP);
   if (ext_cfg)
@@ -851,60 +1155,163 @@ http_transport_connect (transport_endpoint_cfg_t *tep)
       transport_endpt_cfg_http_t *http_cfg =
 	(transport_endpt_cfg_http_t *) ext_cfg->data;
       HTTP_DBG (1, "app set timeout %u", http_cfg->timeout);
-      hc->timeout = http_cfg->timeout;
+      ho_hc->hc_timeout = http_cfg->timeout;
+      ho_hc->flags |=
+	http_cfg->udp_tunnel_mode == HTTP_UDP_TUNNEL_DGRAM ? HTTP_CONN_F_UDP_TUNNEL_DGRAM : 0;
+      if (http_cfg->flags & HTTP_ENDPT_CFG_F_HTTP2_PRIOR_KNOWLEDGE)
+	{
+	  HTTP_DBG (1, "app want http2 with prior knowledge");
+	  ho_hc->version = HTTP_VERSION_2;
+	}
     }
 
   ext_cfg = session_endpoint_get_ext_cfg (sep, TRANSPORT_ENDPT_EXT_CFG_CRYPTO);
   if (ext_cfg)
     {
-      HTTP_DBG (1, "app set tls");
-      cargs->sep.transport_proto = TRANSPORT_PROTO_TLS;
+      if (ext_cfg->crypto.owner_app_wrk_index == ENDPOINT_INVALID_INDEX)
+	ext_cfg->crypto.owner_app_wrk_index = sep->app_wrk_index;
+
+      HTTP_DBG (1, "app want secure connection");
+      switch (ext_cfg->crypto.alpn_protos[0])
+	{
+	case TLS_ALPN_PROTO_HTTP_3:
+	  HTTP_DBG (1, "app want to use http/3");
+	  cargs->sep.transport_proto = TRANSPORT_PROTO_QUIC;
+	  transport_endpt_cfg_quic_t quic_cfg = { .connection_timeout = ho_hc->hc_timeout * 1000,
+						  .max_streams_uni = HTTP_MAX_STREAMS_UNI,
+						  /* server should not open bidirectional stream */
+						  .max_streams_bidi = 0 };
+	  ext_cfg = session_endpoint_add_ext_cfg (&cargs->sep_ext, TRANSPORT_ENDPT_EXT_CFG_QUIC,
+						  sizeof (quic_cfg));
+	  clib_memcpy (ext_cfg->data, &quic_cfg, sizeof (quic_cfg));
+	  ho_hc->version = HTTP_VERSION_3;
+	  break;
+	case TLS_ALPN_PROTO_NONE:
+	  HTTP_DBG (1,
+		    "app do not set alpn list, using default (h2,http/1.1)");
+	  ext_cfg->crypto.alpn_protos[0] = TLS_ALPN_PROTO_HTTP_2;
+	  ext_cfg->crypto.alpn_protos[1] = TLS_ALPN_PROTO_HTTP_1_1;
+	default:
+	  ho_hc->version = HTTP_VERSION_NA;
+	  cargs->sep.transport_proto = TRANSPORT_PROTO_TLS;
+	  break;
+	}
     }
 
   if (vec_len (app->name))
-    hc->app_name = vec_dup (app->name);
+    ho_hc->app_name = vec_dup (app->name);
   else
-    hc->app_name = format (0, "VPP HTTP client");
+    ho_hc->app_name = format (0, "VPP HTTP client");
 
   if (sep->is_ip4)
-    hc->host = format (0, "%U:%d", format_ip4_address, &sep->ip.ip4,
-		       clib_net_to_host_u16 (sep->port));
+    ho_hc->host =
+      format (0, "%U:%d", format_ip4_address, &sep->ip.ip4, clib_net_to_host_u16 (sep->port));
   else
-    hc->host = format (0, "%U:%d", format_ip6_address, &sep->ip.ip6,
-		       clib_net_to_host_u16 (sep->port));
+    ho_hc->host =
+      format (0, "[%U]:%d", format_ip6_address, &sep->ip.ip6, clib_net_to_host_u16 (sep->port));
 
-  HTTP_DBG (1, "hc ho_index %x", hc_index);
+  HTTP_DBG (1, "hc ho_index %x", ho_hc_index);
 
   if ((error = vnet_connect (cargs)))
-    return error;
+    {
+      vec_free (ho_hc->app_name);
+      vec_free (ho_hc->host);
+      http_ctx_free (ho_hc);
+      return error;
+    }
 
-  ho = session_alloc_for_half_open (&hc->connection);
-  ho->app_wrk_index = app_wrk->wrk_index;
-  ho->ho_index = app_worker_add_half_open (app_wrk, session_handle (ho));
-  ho->opaque = sep->opaque;
-  ho->session_type =
-    session_type_from_proto_and_ip (TRANSPORT_PROTO_HTTP, sep->is_ip4);
-  hc->hc_tc_session_handle = cargs->sh;
-  hc->c_s_index = ho->session_index;
+  ho_hc->hc_tc_session_handle = cargs->sh;
+  props = application_segment_manager_properties (app);
+  ho_hc->hc_app_rx_fifo_size = props->rx_fifo_size;
 
-  return 0;
+  return ho_hc_index;
+}
+
+static int
+http_connect_stream (u64 parent_handle, u32 *req_index)
+{
+  session_t *hs;
+  http_req_handle_t rh;
+  u32 hc_index;
+  http_ctx_t *hc;
+
+  hs = session_get_from_handle (parent_handle);
+  if (session_type_transport_proto (hs->session_type) != TRANSPORT_PROTO_HTTP)
+    {
+      HTTP_DBG (1, "received incompatible session");
+      return -1;
+    }
+
+  rh.as_u32 = hs->connection_index;
+  if (rh.version < HTTP_VERSION_2)
+    {
+      HTTP_DBG (1, "%U multiplexing not supported", format_http_version,
+		rh.version);
+      return -1;
+    }
+
+  hc_index = http_hc_index_get_by_req_index (rh.req_index, hs->thread_index);
+  HTTP_DBG (1, "hc [%u]%x", hs->thread_index, hc_index);
+
+  hc = http_ctx_get_w_thread (hc_index, hs->thread_index);
+
+  if (hc->state == HTTP_CONN_STATE_CLOSED)
+    {
+      HTTP_DBG (1, "conn closed");
+      return -1;
+    }
+
+  return http_vfts[rh.version].conn_connect_stream_callback (hc, req_index);
+}
+
+static int
+http_transport_connect (transport_endpoint_cfg_t *tep)
+{
+  session_endpoint_cfg_t *sep = (session_endpoint_cfg_t *) tep;
+
+  ASSERT (sep->parent_handle == SESSION_INVALID_HANDLE);
+  return http_connect_connection (sep);
+}
+
+static int
+http_transport_connect_stream (transport_endpoint_cfg_t *tep,
+			       CLIB_UNUSED (session_t *stream_session),
+			       u32 *conn_index)
+{
+  session_endpoint_cfg_t *sep = (session_endpoint_cfg_t *) tep;
+
+  return http_connect_stream (sep->parent_handle, conn_index);
+}
+
+always_inline void
+http_listener_link_with_tl (session_handle_t tlh, u32 hl_index)
+{
+  app_listener_t *tl;
+  session_t *ts_listener;
+
+  /* Grab transport connection listener and link to http listener */
+  tl = app_listener_get_w_handle (tlh);
+  ts_listener = app_listener_get_session (tl);
+  ts_listener->opaque = hl_index;
 }
 
 static u32
 http_start_listen (u32 app_listener_index, transport_endpoint_cfg_t *tep)
 {
   vnet_listen_args_t _args = {}, *args = &_args;
-  session_t *ts_listener, *app_listener;
+  session_t *app_listener;
   http_main_t *hm = &http_main;
   session_endpoint_cfg_t *sep;
   app_worker_t *app_wrk;
-  transport_proto_t tp = TRANSPORT_PROTO_TCP;
-  app_listener_t *al;
   application_t *app;
-  http_conn_t *lhc;
+  http_ctx_t *lhc;
   u32 lhc_index;
   transport_endpt_ext_cfg_t *ext_cfg;
   segment_manager_props_t *props;
+  u8 alpn_protos[2] = {};
+  int i;
+  transport_endpt_crypto_cfg_t *cc;
+  u8 listen_tls = 0, listen_quic = 0;
 
   sep = (session_endpoint_cfg_t *) tep;
 
@@ -915,39 +1322,127 @@ http_start_listen (u32 app_listener_index, transport_endpoint_cfg_t *tep)
   args->sep_ext = *sep;
   args->sep_ext.ns_index = app->ns_index;
 
-  ext_cfg = session_endpoint_get_ext_cfg (sep, TRANSPORT_ENDPT_EXT_CFG_CRYPTO);
-  if (ext_cfg)
-    {
-      HTTP_DBG (1, "app set tls");
-      tp = TRANSPORT_PROTO_TLS;
-    }
-  args->sep_ext.transport_proto = tp;
-
-  if (vnet_listen (args))
-    return SESSION_INVALID_INDEX;
-
   lhc_index = http_listener_alloc ();
   lhc = http_listener_get (lhc_index);
+  HTTP_DBG (1, "app_listener_index %u http_listener_index %u",
+	    app_listener_index, lhc_index);
 
   ext_cfg = session_endpoint_get_ext_cfg (sep, TRANSPORT_ENDPT_EXT_CFG_HTTP);
   if (ext_cfg && ext_cfg->opaque)
     {
-      transport_endpt_cfg_http_t *http_cfg =
-	(transport_endpt_cfg_http_t *) ext_cfg->data;
+      transport_endpt_cfg_http_t *http_cfg = (transport_endpt_cfg_http_t *) ext_cfg->data;
       HTTP_DBG (1, "app set timeout %u", http_cfg->timeout);
-      lhc->timeout = http_cfg->timeout;
-      lhc->udp_tunnel_mode = http_cfg->udp_tunnel_mode;
+      lhc->hc_timeout = http_cfg->timeout;
+      lhc->flags |=
+	http_cfg->udp_tunnel_mode == HTTP_UDP_TUNNEL_DGRAM ? HTTP_CONN_F_UDP_TUNNEL_DGRAM : 0;
+      if (http_cfg->flags & HTTP_ENDPT_CFG_F_ENABLE_CONNECT_UDP_DRAFT03)
+	{
+	  HTTP_DBG (1, "app enabled masque-connect-udp-draft-03");
+	  lhc->flags |= HTTP_CONN_F_CONNECT_UDP_DRAFT03;
+	}
     }
 
-  /* Grab transport connection listener and link to http listener */
-  lhc->hc_tc_session_handle = args->handle;
-  al = app_listener_get_w_handle (lhc->hc_tc_session_handle);
-  ts_listener = app_listener_get_session (al);
-  ts_listener->opaque = lhc_index;
+  ext_cfg = session_endpoint_get_ext_cfg (sep, TRANSPORT_ENDPT_EXT_CFG_CRYPTO);
+  if (ext_cfg)
+    {
+      HTTP_DBG (1, "app want secure listen");
+      cc = &ext_cfg->crypto;
+      if (cc->owner_app_wrk_index == ENDPOINT_INVALID_INDEX)
+	cc->owner_app_wrk_index = sep->app_wrk_index;
+      if (cc->alpn_protos[0] == TLS_ALPN_PROTO_NONE)
+	{
+	  HTTP_DBG (1,
+		    "app do not set alpn list, using default (h2,http/1.1)");
+	  alpn_protos[0] = TLS_ALPN_PROTO_HTTP_2;
+	  alpn_protos[1] = TLS_ALPN_PROTO_HTTP_1_1;
+	  listen_tls = 1;
+	  goto tls_listen;
+	}
+      else
+	{
+	  for (i = 0; i < sizeof (cc->alpn_protos) && cc->alpn_protos[i]; i++)
+	    {
+	      switch (cc->alpn_protos[i])
+		{
+		case TLS_ALPN_PROTO_HTTP_1_1:
+		case TLS_ALPN_PROTO_HTTP_2:
+		  alpn_protos[listen_tls++] = cc->alpn_protos[i];
+		  break;
+		case TLS_ALPN_PROTO_HTTP_3:
+		  listen_quic = 1;
+		  break;
+		default:
+		  ASSERT (0);
+		  break;
+		}
+	      cc->alpn_protos[i] = TLS_ALPN_PROTO_NONE;
+	    }
+	}
+
+      if (listen_quic)
+	{
+	  HTTP_DBG (1, "app want listen quic");
+	  args->sep_ext.transport_proto = TRANSPORT_PROTO_QUIC;
+	  args->sep.transport_proto = TRANSPORT_PROTO_QUIC;
+	  transport_endpt_cfg_quic_t quic_cfg = { .connection_timeout = lhc->hc_timeout * 1000,
+						  .max_streams_uni = HTTP_MAX_STREAMS_UNI,
+						  .max_streams_bidi = HTTP_MAX_STREAMS_BIDI };
+	  ext_cfg = session_endpoint_add_ext_cfg (&args->sep_ext, TRANSPORT_ENDPT_EXT_CFG_QUIC,
+						  sizeof (quic_cfg));
+	  clib_memcpy (ext_cfg->data, &quic_cfg, sizeof (quic_cfg));
+	  cc->alpn_protos[0] = TLS_ALPN_PROTO_HTTP_3;
+
+	  if (vnet_listen (args))
+	    {
+	      http_listener_free (lhc);
+	      return SESSION_INVALID_INDEX;
+	    }
+	  lhc->hc_tl_handle_quic = args->handle;
+	  http_listener_link_with_tl (args->handle, lhc_index);
+	}
+    tls_listen:
+      if (listen_tls)
+	{
+	  HTTP_DBG (1, "app want listen tls");
+	  args->sep_ext.transport_proto = TRANSPORT_PROTO_TLS;
+	  cc->alpn_protos[0] = alpn_protos[0];
+	  cc->alpn_protos[1] = alpn_protos[1];
+
+	  if (vnet_listen (args))
+	    {
+	      if (lhc->hc_tl_handle_quic != SESSION_INVALID_HANDLE)
+		{
+		  vnet_unlisten_args_t a = {
+		    .handle = lhc->hc_tl_handle_quic,
+		    .app_index = http_main.app_index,
+		    .wrk_map_index = 0,
+		  };
+		  vnet_unlisten (&a);
+		}
+	      http_listener_free (lhc);
+	      return SESSION_INVALID_INDEX;
+	    }
+	  lhc->hc_tl_handle_tcp = args->handle;
+	  http_listener_link_with_tl (args->handle, lhc_index);
+	}
+    }
+  else
+    {
+      HTTP_DBG (1, "app want unsecure listen");
+      args->sep_ext.transport_proto = TRANSPORT_PROTO_TCP;
+
+      if (vnet_listen (args))
+	{
+	  http_listener_free (lhc);
+	  return SESSION_INVALID_INDEX;
+	}
+      lhc->hc_tl_handle_tcp = args->handle;
+      http_listener_link_with_tl (args->handle, lhc_index);
+    }
 
   /* Grab application listener and link to http listener */
   app_listener = listen_session_get (app_listener_index);
-  lhc->hc_pa_wrk_index = sep->app_wrk_index;
+  lhc->hc_pa_wrk_index = SESSION_INVALID_INDEX;
   lhc->hc_pa_session_handle = listen_session_get_handle (app_listener);
   lhc->c_s_index = app_listener_index;
   lhc->c_flags |= TRANSPORT_CONNECTION_F_NO_LOOKUP;
@@ -955,7 +1450,8 @@ http_start_listen (u32 app_listener_index, transport_endpoint_cfg_t *tep)
   lhc->flags |= HTTP_CONN_F_IS_SERVER;
 
   props = application_segment_manager_properties (app);
-  lhc->app_rx_fifo_size = props->rx_fifo_size;
+  lhc->hc_app_rx_fifo_size = props->rx_fifo_size;
+  lhc->hr_hc_index = lhc_index;
 
   if (vec_len (app->name))
     lhc->app_name = vec_dup (app->name);
@@ -968,39 +1464,57 @@ http_start_listen (u32 app_listener_index, transport_endpoint_cfg_t *tep)
 static u32
 http_stop_listen (u32 listener_index)
 {
-  http_conn_t *lhc;
+  http_ctx_t *lhc;
   int rv;
 
   lhc = http_listener_get (listener_index);
+  HTTP_DBG (1, "app_listener_index %u http_listener_index %u", lhc->c_s_index,
+	    listener_index);
 
-  vnet_unlisten_args_t a = {
-    .handle = lhc->hc_tc_session_handle,
-    .app_index = http_main.app_index,
-    .wrk_map_index = 0 /* default wrk */
-  };
+  if (lhc->hc_tl_handle_tcp != SESSION_INVALID_HANDLE)
+    {
+      vnet_unlisten_args_t a = {
+	.handle = lhc->hc_tl_handle_tcp,
+	.app_index = http_main.app_index,
+	.wrk_map_index = 0 /* default wrk */
+      };
 
-  if ((rv = vnet_unlisten (&a)))
-    clib_warning ("unlisten returned %d", rv);
+      if ((rv = vnet_unlisten (&a)))
+	clib_warning ("unlisten returned %d", rv);
+    }
+
+  if (lhc->hc_tl_handle_quic != SESSION_INVALID_HANDLE)
+    {
+      vnet_unlisten_args_t a = {
+	.handle = lhc->hc_tl_handle_quic,
+	.app_index = http_main.app_index,
+	.wrk_map_index = 0 /* default wrk */
+      };
+
+      if ((rv = vnet_unlisten (&a)))
+	clib_warning ("unlisten returned %d", rv);
+    }
 
   http_listener_free (lhc);
 
   return 0;
 }
 
-static void
-http_transport_close (u32 rh, clib_thread_index_t thread_index)
+static_always_inline void
+http_app_close (u32 rh, clib_thread_index_t thread_index, u8 is_shutdown)
 {
-  http_conn_t *hc;
+  http_ctx_t *hc;
   u32 hc_index;
   http_req_handle_t hr_handle;
 
   hr_handle.as_u32 = rh;
 
-  hc_index = http_vfts[hr_handle.version].hc_index_get_by_req_index (
-    hr_handle.req_index, thread_index);
-  HTTP_DBG (1, "App disconnecting [%u]%x", thread_index, hc_index);
+  hc_index = http_hc_index_get_by_req_index (hr_handle.req_index, thread_index);
+  HTTP_DBG (1, "App disconnecting [%u]%x is_shutdown=%u", thread_index,
+	    hc_index, is_shutdown);
 
-  hc = http_conn_get_w_thread (hc_index, thread_index);
+  ASSERT (http_hc_is_valid (hc_index, thread_index));
+  hc = http_ctx_get_w_thread (hc_index, thread_index);
   if (hc->state == HTTP_CONN_STATE_CONNECTING)
     {
       HTTP_DBG (1, "in connecting state, close now");
@@ -1015,22 +1529,34 @@ http_transport_close (u32 rh, clib_thread_index_t thread_index)
     }
 
   http_vfts[hc->version].app_close_callback (hc, hr_handle.req_index,
-					     thread_index);
+					     thread_index, is_shutdown);
+}
+
+static void
+http_transport_shutdown (u32 rh, clib_thread_index_t thread_index)
+{
+  http_app_close (rh, thread_index, 1);
+}
+
+static void
+http_transport_close (u32 rh, clib_thread_index_t thread_index)
+{
+  http_app_close (rh, thread_index, 0);
 }
 
 static void
 http_transport_reset (u32 rh, clib_thread_index_t thread_index)
 {
-  http_conn_t *hc;
+  http_ctx_t *hc;
   u32 hc_index;
   http_req_handle_t hr_handle;
 
   hr_handle.as_u32 = rh;
-  hc_index = http_vfts[hr_handle.version].hc_index_get_by_req_index (
-    hr_handle.req_index, thread_index);
+  hc_index = http_hc_index_get_by_req_index (hr_handle.req_index, thread_index);
   HTTP_DBG (1, "App disconnecting [%u]%x", thread_index, hc_index);
 
-  hc = http_conn_get_w_thread (hc_index, thread_index);
+  ASSERT (http_hc_is_valid (hc_index, thread_index));
+  hc = http_ctx_get_w_thread (hc_index, thread_index);
   if (hc->state == HTTP_CONN_STATE_CLOSED)
     {
       HTTP_DBG (1, "nothing to do, already closed");
@@ -1054,7 +1580,7 @@ http_transport_get_connection (u32 rh, clib_thread_index_t thread_index)
 static transport_connection_t *
 http_transport_get_listener (u32 listener_index)
 {
-  http_conn_t *lhc = http_listener_get (listener_index);
+  http_ctx_t *lhc = http_listener_get (listener_index);
   return &lhc->connection;
 }
 
@@ -1063,15 +1589,15 @@ http_app_tx_callback (void *session, transport_send_params_t *sp)
 {
   session_t *as = (session_t *) session;
   u32 max_burst_sz, sent, hc_index;
-  http_conn_t *hc;
+  http_ctx_t *hc;
   http_req_handle_t hr_handle;
   hr_handle.as_u32 = as->connection_index;
 
-  hc_index = http_vfts[hr_handle.version].hc_index_get_by_req_index (
-    hr_handle.req_index, as->thread_index);
-  HTTP_DBG (1, "hc [%u]%x", hc_index, as->connection_index);
+  hc_index = http_hc_index_get_by_req_index (hr_handle.req_index, as->thread_index);
+  HTTP_DBG (1, "hc [%u]%x", as->thread_index, hc_index);
 
-  hc = http_conn_get_w_thread (hc_index, as->thread_index);
+  ASSERT (http_hc_is_valid (hc_index, as->thread_index));
+  hc = http_ctx_get_w_thread (hc_index, as->thread_index);
 
   if (hc->state == HTTP_CONN_STATE_CLOSED)
     {
@@ -1083,11 +1609,14 @@ http_app_tx_callback (void *session, transport_send_params_t *sp)
   max_burst_sz = sp->max_burst_size * TRANSPORT_PACER_MIN_MSS;
   sp->max_burst_size = max_burst_sz;
 
-  http_vfts[hc->version].app_tx_callback (hc, hr_handle.req_index, sp);
+  if (PREDICT_TRUE (svm_fifo_max_dequeue (as->tx_fifo)))
+    http_vfts[hc->version].app_tx_callback (hc, hr_handle.req_index, sp);
+  else
+    HTTP_DBG (1, "ignoring tx callback with empty app fifo");
 
   if (hc->state == HTTP_CONN_STATE_APP_CLOSED)
     http_vfts[hc->version].app_close_callback (hc, hr_handle.req_index,
-					       as->thread_index);
+					       as->thread_index, 0);
 
   sent = max_burst_sz - sp->max_burst_size;
 
@@ -1097,50 +1626,69 @@ http_app_tx_callback (void *session, transport_send_params_t *sp)
 static int
 http_app_rx_evt_cb (transport_connection_t *tc)
 {
-  http_req_t *req = (http_req_t *) tc;
-  http_conn_t *hc;
+  http_ctx_t *req = (http_ctx_t *) tc;
+  http_ctx_t *hc;
   http_req_handle_t hr_handle;
 
-  HTTP_DBG (1, "hc [%u]%x", vlib_get_thread_index (), req->hr_hc_index);
+  HTTP_DBG (1, "hc [%u]%x", req->c_thread_index, req->hr_hc_index);
 
   hr_handle.as_u32 = req->hr_req_handle;
-  hc = http_conn_get_w_thread (req->hr_hc_index, req->c_thread_index);
+  ASSERT (http_hc_is_valid (req->hr_hc_index, req->c_thread_index));
+  hc = http_ctx_get_w_thread (req->hr_hc_index, req->c_thread_index);
   http_vfts[hr_handle.version].app_rx_evt_callback (hc, hr_handle.req_index,
 						    req->c_thread_index);
+  if (hc->state == HTTP_CONN_STATE_TRANSPORT_CLOSED)
+    {
+      if (http_ctx_is_stream (hc))
+	http_vfts[hc->version].transport_stream_close_callback (hc);
+      else
+	http_vfts[hc->version].transport_close_callback (hc);
+    }
 
   return 0;
 }
 
 static void
 http_transport_get_endpoint (u32 rh, clib_thread_index_t thread_index,
-			     transport_endpoint_t *tep, u8 is_lcl)
+			     transport_endpoint_t *tep_rmt,
+			     transport_endpoint_t *tep_lcl)
 {
-  http_conn_t *hc;
+  http_ctx_t *hc;
   session_t *ts;
   u32 hc_index;
   http_req_handle_t hr_handle;
 
   hr_handle.as_u32 = rh;
-  hc_index = http_vfts[hr_handle.version].hc_index_get_by_req_index (
-    hr_handle.req_index, thread_index);
-  hc = http_conn_get_w_thread (hc_index, thread_index);
+  hc_index = http_hc_index_get_by_req_index (hr_handle.req_index, thread_index);
+  hc = http_ctx_get_w_thread (hc_index, thread_index);
 
   ts = session_get_from_handle (hc->hc_tc_session_handle);
-  session_get_endpoint (ts, tep, is_lcl);
+  session_get_endpoint (ts, tep_rmt, tep_lcl);
 }
 
 static u8 *
 format_http_listener (u8 *s, va_list *args)
 {
-  http_conn_t *lhc = va_arg (*args, http_conn_t *);
+  http_ctx_t *lhc = va_arg (*args, http_ctx_t *);
   app_listener_t *al;
   session_t *lts;
 
-  al = app_listener_get_w_handle (lhc->hc_tc_session_handle);
-  lts = app_listener_get_session (al);
-  s = format (s, "[%d:%d][H] app_wrk %u ts %d:%d", lhc->c_thread_index,
-	      lhc->c_s_index, lhc->hc_pa_wrk_index, lts->thread_index,
-	      lts->session_index);
+  s = format (s, "[%d:%d][H] app_wrk %u", lhc->c_thread_index, lhc->c_s_index,
+	      lhc->hc_pa_wrk_index);
+
+  if (lhc->hc_tl_handle_tcp != SESSION_INVALID_HANDLE)
+    {
+      al = app_listener_get_w_handle (lhc->hc_tl_handle_tcp);
+      lts = app_listener_get_session (al);
+      s = format (s, " ts %d:%d", lts->thread_index, lts->session_index);
+    }
+
+  if (lhc->hc_tl_handle_quic != SESSION_INVALID_HANDLE)
+    {
+      al = app_listener_get_w_handle (lhc->hc_tl_handle_quic);
+      lts = app_listener_get_session (al);
+      s = format (s, " ts %d:%d", lts->thread_index, lts->session_index);
+    }
 
   return s;
 }
@@ -1150,16 +1698,15 @@ format_http_transport_connection (u8 *s, va_list *args)
 {
   http_req_handle_t rh = va_arg (*args, http_req_handle_t);
   clib_thread_index_t thread_index = va_arg (*args, u32);
-  u32 verbose = va_arg (*args, u32);
+  transport_fmt_req_t fmt = { .as_u32 = va_arg (*args, u32) };
   u32 hc_index;
-  http_conn_t *hc;
+  http_ctx_t *hc;
 
-  hc_index = http_vfts[rh.version].hc_index_get_by_req_index (rh.req_index,
-							      thread_index);
-  hc = http_conn_get_w_thread (hc_index, thread_index);
+  hc_index = http_hc_index_get_by_req_index (rh.req_index, thread_index);
+  hc = http_ctx_get_w_thread (hc_index, thread_index);
 
-  s = format (s, "%U", http_vfts[rh.version].format_req, rh.req_index,
-	      thread_index, hc, verbose);
+  s =
+    format (s, "%U", http_vfts[rh.version].format_req, rh.req_index, thread_index, hc, fmt.as_u32);
   return s;
 }
 
@@ -1168,14 +1715,49 @@ format_http_transport_listener (u8 *s, va_list *args)
 {
   u32 tc_index = va_arg (*args, u32);
   u32 __clib_unused thread_index = va_arg (*args, u32);
-  u32 __clib_unused verbose = va_arg (*args, u32);
-  http_conn_t *lhc = http_listener_get (tc_index);
+  transport_fmt_req_t fmt = { .as_u32 = va_arg (*args, u32) };
+  http_ctx_t *lhc = http_listener_get (tc_index);
 
-  s = format (s, "%-" SESSION_CLI_ID_LEN "U", format_http_listener, lhc);
-  if (verbose)
-    s =
-      format (s, "%-" SESSION_CLI_STATE_LEN "U", format_http_conn_state, lhc);
+  if (!transport_fmt_req_is_explicit (fmt))
+    {
+      s = format (s, "%-" SESSION_CLI_ID_LEN "U", format_http_listener, lhc);
+      if (fmt.level)
+	s = format (s, "%-" SESSION_CLI_STATE_LEN "U", format_http_conn_state, lhc);
+      return s;
+    }
+
+  if (fmt.conn_id)
+    s = format (s, "%U", format_http_listener, lhc);
+  if (fmt.transport_state)
+    {
+      if (fmt.conn_id)
+	s = format (s, "\t");
+      s = format (s, "%U", format_http_conn_state, lhc);
+    }
+  if (fmt.transport_detail)
+    s = format (s, "\n");
   return s;
+}
+
+static u8 *
+format_http_ho_conn_id (u8 *s, va_list *args)
+{
+  http_ctx_t *ho_hc = va_arg (*args, http_ctx_t *);
+
+  s = format (s, "[%d:%d][H] half-open app_wrk %u ts %d:%d",
+	      ho_hc->c_thread_index, ho_hc->c_s_index, ho_hc->hc_pa_wrk_index,
+	      session_thread_from_handle (ho_hc->hc_tc_session_handle),
+	      session_index_from_handle (ho_hc->hc_tc_session_handle));
+
+  return s;
+}
+
+static const char *
+http_half_open_state_str (http_ctx_t *ho_hc)
+{
+  return ((ho_hc->hc_tc_session_handle == SESSION_INVALID_HANDLE) ?
+	    ((ho_hc->flags & HTTP_CONN_F_HO_DONE) ? "CLOSED" : "CLOSED-PNDG") :
+	    "CONNECTING");
 }
 
 static u8 *
@@ -1183,23 +1765,37 @@ format_http_transport_half_open (u8 *s, va_list *args)
 {
   u32 ho_index = va_arg (*args, u32);
   u32 __clib_unused thread_index = va_arg (*args, u32);
-  u32 __clib_unused verbose = va_arg (*args, u32);
-  http_conn_t *ho_hc;
-  session_t *tcp_ho;
+  transport_fmt_req_t fmt = { .as_u32 = va_arg (*args, u32) };
+  http_ctx_t *ho_hc;
 
   ho_hc = http_ho_conn_get (ho_index);
-  tcp_ho = session_get_from_handle (ho_hc->hc_tc_session_handle);
 
-  s = format (s, "[%d:%d][H] half-open app_wrk %u ts %d:%d",
-	      ho_hc->c_thread_index, ho_hc->c_s_index, ho_hc->hc_pa_wrk_index,
-	      tcp_ho->thread_index, tcp_ho->session_index);
+  if (!transport_fmt_req_is_explicit (fmt))
+    {
+      s = format (s, "%-" SESSION_CLI_ID_LEN "U", format_http_ho_conn_id, ho_hc);
+      if (fmt.level)
+	s = format (s, "%-" SESSION_CLI_STATE_LEN "s", http_half_open_state_str (ho_hc));
+      return s;
+    }
+
+  if (fmt.conn_id)
+    s = format (s, "%U", format_http_ho_conn_id, ho_hc);
+  if (fmt.transport_state)
+    {
+      if (fmt.conn_id)
+	s = format (s, "\t");
+      s = format (s, "%s", http_half_open_state_str (ho_hc));
+    }
+  if (fmt.transport_detail)
+    s = format (s, "\n");
+
   return s;
 }
 
 static transport_connection_t *
 http_transport_get_ho (u32 ho_hc_index)
 {
-  http_conn_t *ho_hc;
+  http_ctx_t *ho_hc;
 
   HTTP_DBG (1, "half open: %x", ho_hc_index);
   ho_hc = http_ho_conn_get (ho_hc_index);
@@ -1209,7 +1805,7 @@ http_transport_get_ho (u32 ho_hc_index)
 static void
 http_transport_cleanup_ho (u32 ho_hc_index)
 {
-  http_conn_t *ho_hc;
+  http_ctx_t *ho_hc;
 
   HTTP_DBG (1, "half open: %x", ho_hc_index);
   ho_hc = http_ho_conn_get (ho_hc_index);
@@ -1220,14 +1816,47 @@ http_transport_cleanup_ho (u32 ho_hc_index)
       return;
     }
   session_cleanup_half_open (ho_hc->hc_tc_session_handle);
-  http_ho_conn_free (ho_hc);
+  http_ctx_free (ho_hc);
+}
+
+static int
+http_session_attribute (u32 rh, clib_thread_index_t thread_index, u8 is_get,
+			transport_endpt_attr_t *attr)
+{
+  http_req_handle_t hr_handle = { .as_u32 = rh };
+  u32 hc_index = http_hc_index_get_by_req_index (hr_handle.req_index, thread_index);
+  http_ctx_t *hc = http_ctx_get_w_thread (hc_index, thread_index);
+  session_t *ts;
+
+  if (!is_get)
+    return -1;
+
+  switch (attr->type)
+    {
+    case TRANSPORT_ENDPT_ATTR_TLS_PEER_CERT:
+      ts = session_get_from_handle (hc->hc_tc_session_handle);
+      if (session_transport_attribute (ts, 1 /* is_get */, attr) < 0)
+	return -1;
+      break;
+    case TRANSPORT_ENDPT_ATTR_NEXT_TRANSPORT:
+      /* Assume that if tc session handle is not set, it's a quic session */
+      attr->next_transport = hc->hc_tc_session_handle != SESSION_INVALID_HANDLE ?
+			       hc->hc_tc_session_handle :
+			       hc->hc_tl_handle_quic;
+      break;
+    default:
+      return -1;
+    }
+  return 0;
 }
 
 static const transport_proto_vft_t http_proto = {
   .enable = http_transport_enable,
   .connect = http_transport_connect,
+  .connect_stream = http_transport_connect_stream,
   .start_listen = http_start_listen,
   .stop_listen = http_stop_listen,
+  .half_close = http_transport_shutdown,
   .close = http_transport_close,
   .reset = http_transport_reset,
   .cleanup_ho = http_transport_cleanup_ho,
@@ -1237,6 +1866,7 @@ static const transport_proto_vft_t http_proto = {
   .get_listener = http_transport_get_listener,
   .get_half_open = http_transport_get_ho,
   .get_transport_endpoint = http_transport_get_endpoint,
+  .attribute = http_session_attribute,
   .format_connection = format_http_transport_connection,
   .format_listener = format_http_transport_listener,
   .format_half_open = format_http_transport_half_open,
@@ -1244,7 +1874,7 @@ static const transport_proto_vft_t http_proto = {
     .name = "http",
     .short_name = "H",
     .tx_type = TRANSPORT_TX_INTERNAL,
-    .service_type = TRANSPORT_SERVICE_APP,
+    .service_type = TRANSPORT_SERVICE_VC,
   },
 };
 
@@ -1287,6 +1917,110 @@ http_transport_init (vlib_main_t *vm)
 }
 
 VLIB_INIT_FUNCTION (http_transport_init);
+
+static clib_error_t *
+show_http_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  vlib_thread_main_t *vtm = vlib_get_thread_main ();
+  http_main_t *hm = &http_main;
+  http_worker_t *wrk;
+  u32 num_threads, i;
+
+  if (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    return clib_error_return (0, "unknown input `%U'", format_unformat_error, input);
+
+  if (!hm->is_init)
+    return clib_error_return (0, "http transport disabled");
+
+  num_threads = 1 /* main thread */ + vtm->n_threads;
+
+  for (i = 0; i < num_threads; i++)
+    {
+      wrk = http_worker_get (i);
+      vlib_cli_output (vm, "Thread %u: ctx pool %lu/%lu", i, pool_elts (wrk->ctx_pool),
+		       pool_len (wrk->ctx_pool));
+    }
+
+  return 0;
+}
+
+VLIB_CLI_COMMAND (show_http_command, static) = {
+  .path = "show http",
+  .short_help = "show http",
+  .function = show_http_fn,
+};
+
+static clib_error_t *
+show_http_stats_fn (vlib_main_t *vm, unformat_input_t *input,
+		    vlib_cli_command_t *cmd)
+{
+  vlib_thread_main_t *vtm = vlib_get_thread_main ();
+  http_main_t *hm = &http_main;
+  http_worker_t *wrk;
+  u32 num_threads, i;
+
+  if (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    return clib_error_return (0, "unknown input `%U'", format_unformat_error,
+			      input);
+
+  if (!hm->is_init)
+    return clib_error_return (0, "http transport disabled");
+
+  num_threads = 1 /* main thread */ + vtm->n_threads;
+
+  for (i = 0; i < num_threads; i++)
+    {
+      wrk = http_worker_get (i);
+      vlib_cli_output (vm, "Thread %u:\n", i);
+
+#define _(name, str)                                                          \
+  if (wrk->stats.name)                                                        \
+    vlib_cli_output (vm, " %lu %s", wrk->stats.name, str);
+      foreach_http_wrk_stat
+#undef _
+    }
+
+  return 0;
+}
+
+VLIB_CLI_COMMAND (show_http_stats_command, static) = {
+  .path = "show http stats",
+  .short_help = "show http stats",
+  .function = show_http_stats_fn,
+};
+
+static clib_error_t *
+clear_http_stats_fn (vlib_main_t *vm, unformat_input_t *input,
+		     vlib_cli_command_t *cmd)
+{
+  vlib_thread_main_t *vtm = vlib_get_thread_main ();
+  http_main_t *hm = &http_main;
+  http_worker_t *wrk;
+  u32 num_threads, i;
+
+  if (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    return clib_error_return (0, "unknown input `%U'", format_unformat_error,
+			      input);
+
+  if (!hm->is_init)
+    return clib_error_return (0, "http transport disabled");
+
+  num_threads = 1 /* main thread */ + vtm->n_threads;
+
+  for (i = 0; i < num_threads; i++)
+    {
+      wrk = http_worker_get (i);
+      clib_memset (&wrk->stats, 0, sizeof (wrk->stats));
+    }
+
+  return 0;
+}
+
+VLIB_CLI_COMMAND (clear_http_stats_command, static) = {
+  .path = "clear http stats",
+  .short_help = "clear http stats",
+  .function = clear_http_stats_fn,
+};
 
 static uword
 unformat_http_version_cfg (unformat_input_t *input, va_list *va)
@@ -1354,11 +2088,3 @@ VLIB_PLUGIN_REGISTER () = {
   .description = "Hypertext Transfer Protocol (HTTP)",
   .default_disabled = 0,
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

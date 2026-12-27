@@ -1,20 +1,8 @@
-/*
- * l2_fib.c : layer 2 forwarding table (aka mac table)
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2013 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
+/* l2_fib.c : layer 2 forwarding table (aka mac table) */
 
 #include <vlib/vlib.h>
 #include <vnet/vnet.h>
@@ -893,14 +881,22 @@ l2fib_flush_int_mac (vlib_main_t * vm, u32 sw_if_index)
   l2fib_start_ager_scan (vm);
 }
 
+static void
+l2fib_bd_seq_num_inc (u32 bd_index)
+{
+  l2_bridge_domain_t *bd_config = l2input_bd_config (bd_index);
+
+  bd_config->seq_num += 1;
+  bd_input_walk (bd_index, l2input_recache, NULL);
+}
+
 /**
     Flush all non static MACs in a bridge domain
 */
 void
 l2fib_flush_bd_mac (vlib_main_t * vm, u32 bd_index)
 {
-  l2_bridge_domain_t *bd_config = l2input_bd_config (bd_index);
-  bd_config->seq_num += 1;
+  l2fib_bd_seq_num_inc (bd_index);
   l2fib_start_ager_scan (vm);
 }
 
@@ -910,10 +906,16 @@ l2fib_flush_bd_mac (vlib_main_t * vm, u32 bd_index)
 void
 l2fib_flush_all_mac (vlib_main_t * vm)
 {
+  l2input_main_t *mp = &l2input_main;
   l2_bridge_domain_t *bd_config;
-  vec_foreach (bd_config, l2input_main.bd_configs)
+  u32 bd_index;
+
+  vec_foreach_index (bd_index, mp->bd_configs)
+  {
+    bd_config = vec_elt_at_index (mp->bd_configs, bd_index);
     if (bd_is_valid (bd_config))
-    bd_config->seq_num += 1;
+      l2fib_bd_seq_num_inc (bd_index);
+  }
 
   l2fib_start_ager_scan (vm);
 }
@@ -1076,8 +1078,6 @@ l2fib_scan (vlib_main_t * vm, f64 start_time, u8 event_only)
   f64 delta_t = 0;
   u32 evt_idx = 0;
   u32 learn_count = 0;
-  u32 client = lm->client_pid;
-  u32 cl_idx = lm->client_index;
   vl_api_l2_macs_event_t *mp = 0;
   vl_api_registration_t *reg = 0;
   u32 bd_index;
@@ -1090,11 +1090,13 @@ l2fib_scan (vlib_main_t * vm, f64 start_time, u8 event_only)
   vec_reset_length (bd_learn_counts);
   vec_validate (bd_learn_counts, vec_len (l2input_main.bd_configs) - 1);
 
-  if (client)
-    {
-      mp = allocate_mac_evt_buf (client, cl_idx);
-      reg = vl_api_client_index_to_registration (lm->client_index);
-    }
+  if (lm->client_pid)
+    mp = allocate_mac_evt_buf (lm->client_pid, lm->client_index);
+
+  /* Snapshot the data-path's learn counter before the walk below, which suspends and yields the
+   * main thread to the data path. Used to detect concurrent learning - see the guarded writeback
+   * after the loop. */
+  u32 global_at_start = lm->global_learn_count;
 
   for (i = 0; i < h->nbuckets; i++)
     {
@@ -1144,28 +1146,29 @@ l2fib_scan (vlib_main_t * vm, f64 start_time, u8 event_only)
 		  vec_elt (bd_learn_counts, key.fields.bd_index)++;
 		}
 
-	      if (client)
+	      if (lm->client_pid)
 		{
 		  if (PREDICT_FALSE (evt_idx >= fm->max_macs_in_event))
 		    {
 		      /* event message full, send it and start a new one */
-		      if (reg && vl_api_can_send_msg (reg))
+		      reg = vl_api_client_index_to_registration (lm->client_index);
+		      if (reg && vl_api_can_send_msg (reg) && mp)
 			{
 			  mp->n_macs = htonl (evt_idx);
 			  vl_api_send_msg (reg, (u8 *) mp);
-			  mp = allocate_mac_evt_buf (client, cl_idx);
+			  mp = allocate_mac_evt_buf (lm->client_pid, lm->client_index);
 			}
 		      else
 			{
 			  if (reg)
 			    clib_warning ("MAC event to pid %d queue stuffed!"
-					  " %d MAC entries lost", client,
-					  evt_idx);
+					  " %d MAC entries lost",
+					  lm->client_pid, evt_idx);
 			}
 		      evt_idx = 0;
 		    }
 
-		  if (l2fib_entry_result_is_set_LRN_EVT (&result))
+		  if (l2fib_entry_result_is_set_LRN_EVT (&result) && mp)
 		    {
 		      /* copy mac entry to event msg */
 		      clib_memcpy_fast (mp->mac[evt_idx].mac_addr,
@@ -1213,7 +1216,7 @@ l2fib_scan (vlib_main_t * vm, f64 start_time, u8 event_only)
 		continue;	/* still valid */
 
 	    age_out:
-	      if (client)
+	      if (lm->client_pid && mp)
 		{
 		  /* copy mac entry to event msg */
 		  clib_memcpy_fast (mp->mac[evt_idx].mac_addr, key.fields.mac,
@@ -1244,12 +1247,26 @@ l2fib_scan (vlib_main_t * vm, f64 start_time, u8 event_only)
       ;
     }
 
-  /* keep learn count consistent */
-  l2learn_main.global_learn_count = learn_count;
-  vec_foreach_index (bd_index, l2input_main.bd_configs)
+  /* Keep learn count consistent - but only if the data path did not learn while this scan was
+   * running.
+   *
+   * FIXME: this guard improves CI stability as the unit test is single-worker. It's not a true fix
+   * for multi-worker case.
+   */
+  if (l2learn_main.global_learn_count == global_at_start)
     {
-      vec_elt (l2input_main.bd_configs, bd_index).learn_count =
-	vec_elt (bd_learn_counts, bd_index);
+      l2learn_main.global_learn_count = learn_count;
+      vec_foreach_index (bd_index, l2input_main.bd_configs)
+	{
+	  vec_elt (l2input_main.bd_configs, bd_index).learn_count =
+	    vec_elt (bd_learn_counts, bd_index);
+	}
+    }
+  else
+    {
+      clib_warning ("Global learn count not updated due to datapath learning during l2fib_scan: "
+		    "glc-at-start %d, glc-at-end %d",
+		    global_at_start, l2learn_main.global_learn_count);
     }
 
   if (mp)
@@ -1257,6 +1274,7 @@ l2fib_scan (vlib_main_t * vm, f64 start_time, u8 event_only)
       /*  send any outstanding mac event message else free message buffer */
       if (evt_idx)
 	{
+	  reg = vl_api_client_index_to_registration (lm->client_index);
 	  if (reg && vl_api_can_send_msg (reg))
 	    {
 	      mp->n_macs = htonl (evt_idx);
@@ -1266,7 +1284,8 @@ l2fib_scan (vlib_main_t * vm, f64 start_time, u8 event_only)
 	    {
 	      if (reg)
 		clib_warning ("MAC event to pid %d queue stuffed!"
-			      " %d MAC entries lost", client, evt_idx);
+			      " %d MAC entries lost",
+			      lm->client_pid, evt_idx);
 	      vl_msg_api_free (mp);
 	    }
 	}
@@ -1415,11 +1434,3 @@ lfib_config (vlib_main_t * vm, unformat_input_t * input)
 }
 
 VLIB_CONFIG_FUNCTION (lfib_config, "l2fib");
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

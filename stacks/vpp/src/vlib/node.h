@@ -1,41 +1,9 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * node.h: VLIB processing nodes
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* node.h: VLIB processing nodes */
 
 #ifndef included_vlib_node_h
 #define included_vlib_node_h
@@ -237,24 +205,21 @@ static __clib_unused vlib_node_registration_t __clib_unused_##x
 #define CLIB_MARCH_VARIANT_STR _CLIB_MARCH_VARIANT_STR(CLIB_MARCH_VARIANT)
 #endif
 
-#define VLIB_NODE_FN(node)                                                    \
-  uword CLIB_MARCH_SFX (node##_fn) (vlib_main_t *, vlib_node_runtime_t *,     \
-				    vlib_frame_t *);                          \
-  static vlib_node_fn_registration_t CLIB_MARCH_SFX (                         \
-    node##_fn_registration) = {                                               \
-    .function = &CLIB_MARCH_SFX (node##_fn),                                  \
-  };                                                                          \
-                                                                              \
-  static void __clib_constructor CLIB_MARCH_SFX (node##_multiarch_register) ( \
-    void)                                                                     \
-  {                                                                           \
-    extern vlib_node_registration_t node;                                     \
-    vlib_node_fn_registration_t *r;                                           \
-    r = &CLIB_MARCH_SFX (node##_fn_registration);                             \
-    r->march_variant = CLIB_MARCH_SFX (CLIB_MARCH_VARIANT_TYPE);              \
-    r->next_registration = node.node_fn_registrations;                        \
-    node.node_fn_registrations = r;                                           \
-  }                                                                           \
+#define VLIB_NODE_FN(node)                                                                         \
+  vlib_node_function_t CLIB_MARCH_SFX (node##_fn);                                                 \
+  static vlib_node_fn_registration_t CLIB_MARCH_SFX (node##_fn_registration) = {                   \
+    .function = &CLIB_MARCH_SFX (node##_fn),                                                       \
+  };                                                                                               \
+                                                                                                   \
+  static void __clib_constructor CLIB_MARCH_SFX (node##_multiarch_register) (void)                 \
+  {                                                                                                \
+    extern vlib_node_registration_t node;                                                          \
+    vlib_node_fn_registration_t *r;                                                                \
+    r = &CLIB_MARCH_SFX (node##_fn_registration);                                                  \
+    r->march_variant = CLIB_MARCH_SFX (CLIB_MARCH_VARIANT_TYPE);                                   \
+    r->next_registration = node.node_fn_registrations;                                             \
+    node.node_fn_registrations = r;                                                                \
+  }                                                                                                \
   uword CLIB_MARCH_SFX (node##_fn)
 
 unformat_function_t unformat_vlib_node_variant;
@@ -846,30 +811,4 @@ vlib_error_get_code (vlib_node_main_t * nm, vlib_error_t e)
   return error_code;
 }
 
-#define FRAME_QUEUE_MAX_NELTS 64
-typedef struct
-{
-  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
-  u64 head;
-  u64 tail;
-  u32 n_in_use;
-  u32 nelts;
-  u32 written;
-  u32 threshold;
-  i32 n_vectors[FRAME_QUEUE_MAX_NELTS];
-} frame_queue_trace_t;
-
-typedef struct
-{
-  u64 count[FRAME_QUEUE_MAX_NELTS];
-} frame_queue_nelt_counter_t;
-
 #endif /* included_vlib_node_h */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -6,6 +6,12 @@ Past releases
 .. toctree::
     :maxdepth: 1
 
+    v25.10
+    v25.06
+    v25.02
+    v24.10
+    v24.06
+    v24.02
     v23.10
     v23.06
     v23.02

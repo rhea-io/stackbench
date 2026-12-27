@@ -1,17 +1,8 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #ifndef __included_session_h__
 #define __included_session_h__
 
@@ -32,7 +23,7 @@ typedef struct session_tx_context_
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   session_t *s;
-  transport_proto_vft_t *transport_vft;
+  const transport_proto_vft_t *transport_vft;
   transport_connection_t *tc;
   transport_send_params_t sp;
   u32 max_dequeue;
@@ -81,6 +72,13 @@ typedef struct
   u16 *pending_tx_nexts;
 } session_dma_transfer;
 
+typedef void (*session_update_time_fn) (f64 time_now, u8 thread_index);
+typedef struct _session_switch_pool_args
+{
+  session_handle_tu_t old_sh;
+  session_handle_t new_sh;
+} session_switch_pool_args_t;
+
 typedef struct session_worker_
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
@@ -99,6 +97,9 @@ typedef struct session_worker_
 
   /** Convenience pointer to this worker's vlib_main */
   vlib_main_t *vm;
+
+  /** Per-worker vector of transport update time functions */
+  session_update_time_fn *update_time_fns;
 
   /** Per-proto vector of session handles to enqueue */
   session_handle_t **session_to_enqueue;
@@ -153,6 +154,10 @@ typedef struct session_worker_
 
   svm_fifo_seg_t *rx_segs;
 
+  session_switch_pool_args_t *session_migrate_requests;
+  session_switch_pool_args_t *session_migrate_requests_handling;
+  clib_spinlock_t session_migrate_lock;
+
   int config_index;
   u8 dma_enabled;
   session_dma_transfer *dma_trans;
@@ -180,7 +185,6 @@ extern session_fifo_rx_fn session_tx_fifo_dequeue_internal;
 
 u8 session_node_lookup_fifo_event (svm_fifo_t * f, session_event_t * e);
 
-typedef void (*session_update_time_fn) (f64 time_now, u8 thread_index);
 typedef void (*nat44_original_dst_lookup_fn) (
   ip4_address_t *i2o_src, u16 i2o_src_port, ip4_address_t *i2o_dst,
   u16 i2o_dst_port, ip_protocol_t proto, u32 *original_dst,
@@ -209,15 +213,6 @@ typedef struct session_main_
   /** Worker contexts */
   session_worker_t *wrk;
 
-  /** Vector of transport update time functions */
-  session_update_time_fn *update_time_fns;
-
-  /** Event queues memfd segment */
-  fifo_segment_t wrk_mqs_segment;
-
-  /** Unique segment name counter */
-  u32 unique_segment_name_counter;
-
   /** Per transport rx function that can either dequeue or peek */
   session_fifo_rx_fn **session_tx_fns;
 
@@ -231,8 +226,6 @@ typedef struct session_main_
    * transports like udp. If vpp has workers, this will be first worker. */
   u32 transport_cl_thread;
 
-  transport_proto_t last_transport_proto_type;
-
   /** Number of workers at pool realloc barrier */
   volatile u32 pool_realloc_at_barrier;
 
@@ -241,6 +234,12 @@ typedef struct session_main_
 
   /** Lock to synchronize parallel forced reallocs */
   clib_spinlock_t pool_realloc_lock;
+
+  /** Event queues memfd segment */
+  fifo_segment_t wrk_mqs_segment;
+
+  /** Last transport proto registered with session layer */
+  transport_proto_t last_transport_proto_type;
 
   /*
    * Config parameters
@@ -297,10 +296,14 @@ typedef struct session_main_
   /** Preallocate session config parameter */
   u32 preallocated_sessions;
 
-  u16 msg_id_base;
-
   /** Query nat44-ed session to get original dst ip4 & dst port. */
   nat44_original_dst_lookup_fn original_dst_lookup;
+
+  /** Do not dump segments in core file */
+  u8 no_dump_segments;
+
+  u16 msg_id_base;
+
   session_stats_segs_indicies_t stats_seg_idx;
 } session_main_t;
 
@@ -534,6 +537,7 @@ session_clone_safe (u32 session_index, clib_thread_index_t thread_index)
 }
 
 int session_open (session_endpoint_cfg_t *sep, session_handle_t *rsh);
+int session_open_stream (session_endpoint_cfg_t *sep, session_handle_t *rsh);
 int session_listen (session_t * s, session_endpoint_cfg_t * sep);
 int session_stop_listen (session_t * s);
 void session_half_close (session_t *s);
@@ -565,9 +569,9 @@ void session_send_rpc_evt_to_thread_force (clib_thread_index_t thread_index,
 void session_add_self_custom_tx_evt (transport_connection_t * tc,
 				     u8 has_prio);
 void sesssion_reschedule_tx (transport_connection_t * tc);
-transport_connection_t *session_get_transport (session_t * s);
-void session_get_endpoint (session_t * s, transport_endpoint_t * tep,
-			   u8 is_lcl);
+transport_connection_t *session_get_transport (session_t *s);
+void session_get_endpoint (session_t *s, transport_endpoint_t *tep_rmt,
+			   transport_endpoint_t *tep_lcl);
 int session_transport_attribute (session_t *s, u8 is_get,
 				 transport_endpt_attr_t *attr);
 u64 session_segment_handle (session_t *s);
@@ -581,8 +585,6 @@ uword unformat_transport_connection (unformat_input_t * input,
  * Interface to transport protos
  */
 
-typedef void *transport_cleanup_cb_fn;
-
 static inline void
 transport_cleanup_cb (void *cb_fn, transport_connection_t *tc)
 {
@@ -591,13 +593,15 @@ transport_cleanup_cb (void *cb_fn, transport_connection_t *tc)
 
 int session_stream_connect_notify (transport_connection_t * tc,
 				   session_error_t err);
-int session_dgram_connect_notify (transport_connection_t * tc,
-				  u32 old_thread_index,
-				  session_t ** new_session);
+int session_dgram_connect_notify (transport_connection_t *tc,
+				  session_handle_tu_t osh,
+				  session_t **new_session);
+void session_migrate_accept (session_t *s);
 int session_stream_accept_notify (transport_connection_t * tc);
 void session_transport_closing_notify (transport_connection_t * tc);
 void session_transport_delete_notify (transport_connection_t * tc);
 void session_half_open_delete_notify (transport_connection_t *tc);
+void session_half_open_delete_request (transport_connection_t *tc, transport_cleanup_cb_fn cb_fn);
 void session_half_open_migrate_notify (transport_connection_t *tc);
 int session_half_open_migrated_notify (transport_connection_t *tc);
 void session_transport_closed_notify (transport_connection_t * tc);
@@ -626,6 +630,8 @@ void session_register_transport (transport_proto_t transport_proto,
 				 u32 output_node);
 transport_proto_t session_add_transport_proto (void);
 void session_register_update_time_fn (session_update_time_fn fn, u8 is_add);
+void session_register_update_time_fn_w_thread (session_update_time_fn fn, u8 is_add,
+					       clib_thread_index_t thread_index);
 void session_main_flush_enqueue_events (transport_proto_t transport_proto,
 					clib_thread_index_t thread_index);
 void session_queue_run_on_main_thread (vlib_main_t *vm);
@@ -1248,11 +1254,3 @@ session_rule_table_is_enabled (void)
 }
 
 #endif /* __included_session_h__ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,22 +1,13 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef SRC_VNET_SESSION_TRANSPORT_H_
 #define SRC_VNET_SESSION_TRANSPORT_H_
 
 #include <vnet/vnet.h>
+#include <vnet/session/session_types.h>
 #include <vnet/session/transport_types.h>
 
 #define TRANSPORT_PACER_MIN_MSS 	1460
@@ -26,6 +17,8 @@
 #define TRANSPORT_PACER_BURSTS_PER_RTT	20
 #define TRANSPORT_PACER_MIN_IDLE	100
 #define TRANSPORT_PACER_IDLE_FACTOR	0.05
+
+STATIC_ASSERT (TRANSPORT_PACER_MAX_BURST <= CLIB_U16_MAX, "pacer burst sizes must fit in u16");
 
 typedef struct _transport_options_t
 {
@@ -74,6 +67,8 @@ typedef struct _transport_proto_vft
   u32 (*start_listen) (u32 session_index, transport_endpoint_cfg_t *lcl);
   u32 (*stop_listen) (u32 conn_index);
   int (*connect) (transport_endpoint_cfg_t * rmt);
+  int (*connect_stream) (transport_endpoint_cfg_t *rmt,
+			 session_t *session_index, u32 *conn_index);
   void (*half_close) (u32 conn_index, clib_thread_index_t thread_index);
   void (*close) (u32 conn_index, clib_thread_index_t thread_index);
   void (*reset) (u32 conn_index, clib_thread_index_t thread_index);
@@ -85,8 +80,8 @@ typedef struct _transport_proto_vft
    * Transmission
    */
 
-  u32 (*push_header) (transport_connection_t *tconn, vlib_buffer_t **b,
-		      u32 n_bufs);
+  u32 (*push_header) (transport_connection_t *tconn, vlib_buffer_t **b, u32 n_bufs,
+		      u32 available_bytes);
   int (*send_params) (transport_connection_t * tconn,
 		      transport_send_params_t *sp);
   void (*update_time) (f64 time_now, u8 thread_index);
@@ -114,10 +109,11 @@ typedef struct _transport_proto_vft
    */
   void (*get_transport_endpoint) (u32 conn_index,
 				  clib_thread_index_t thread_index,
-				  transport_endpoint_t *tep, u8 is_lcl);
+				  transport_endpoint_t *tep_rmt,
+				  transport_endpoint_t *tep_lcl);
   void (*get_transport_listener_endpoint) (u32 conn_index,
-					   transport_endpoint_t *tep,
-					   u8 is_lcl);
+					   transport_endpoint_t *tep_rmt,
+					   transport_endpoint_t *tep_lcl);
   int (*attribute) (u32 conn_index, clib_thread_index_t thread_index,
 		    u8 is_get, transport_endpt_attr_t *attr);
 
@@ -135,6 +131,9 @@ extern transport_proto_vft_t *tp_vfts;
       if (VAR_ALLOW_BM & (1 << VAR))
 
 int transport_connect (transport_proto_t tp, transport_endpoint_cfg_t * tep);
+int transport_connect_stream (transport_proto_t tp,
+			      transport_endpoint_cfg_t *tep,
+			      session_t *stream_session, u32 *conn_index);
 void transport_half_close (transport_proto_t tp, u32 conn_index,
 			   u8 thread_index);
 void transport_close (transport_proto_t tp, u32 conn_index, u8 thread_index);
@@ -147,9 +146,11 @@ void transport_cleanup (transport_proto_t tp, u32 conn_index,
 void transport_cleanup_half_open (transport_proto_t tp, u32 conn_index);
 void transport_get_endpoint (transport_proto_t tp, u32 conn_index,
 			     clib_thread_index_t thread_index,
-			     transport_endpoint_t *tep, u8 is_lcl);
+			     transport_endpoint_t *tep_rmt,
+			     transport_endpoint_t *tep_lcl);
 void transport_get_listener_endpoint (transport_proto_t tp, u32 conn_index,
-				      transport_endpoint_t * tep, u8 is_lcl);
+				      transport_endpoint_t *tep_rmt,
+				      transport_endpoint_t *tep_lcl);
 int transport_connection_attribute (transport_proto_t tp, u32 conn_index,
 				    u8 thread_index, u8 is_get,
 				    transport_endpt_attr_t *attr);
@@ -244,7 +245,7 @@ void transport_register_protocol (transport_proto_t transport_proto,
 transport_proto_t
 transport_register_new_protocol (const transport_proto_vft_t * vft,
 				 fib_protocol_t fib_proto, u32 output_node);
-transport_proto_vft_t *transport_protocol_get_vft (transport_proto_t tp);
+const transport_proto_vft_t *transport_protocol_get_vft (transport_proto_t tp);
 void transport_update_time (clib_time_type_t time_now, u8 thread_index);
 
 int transport_alloc_local_port (u8 proto, ip46_address_t *ip,
@@ -253,8 +254,8 @@ int transport_alloc_local_endpoint (u8 proto, transport_endpoint_cfg_t *rmt,
 				    ip46_address_t *lcl_addr, u16 *lcl_port);
 void transport_share_local_endpoint (u8 proto, u32 fib_index,
 				     ip46_address_t *lcl_ip, u16 port);
-int transport_release_local_endpoint (u8 proto, u32 fib_index,
-				      ip46_address_t *lcl_ip, u16 port);
+int transport_mark_used_local_endpoint (u8 proto, u32 fib_index, ip46_address_t *ip, u16 port);
+int transport_release_local_endpoint (u8 proto, u32 fib_index, ip46_address_t *lcl_ip, u16 port);
 u16 transport_port_alloc_max_tries ();
 u32 transport_port_local_in_use ();
 void transport_clear_stats ();
@@ -278,22 +279,30 @@ void transport_connection_tx_pacer_reset (transport_connection_t * tc,
 /**
  * Initialize tx pacer for connection
  *
- * @param tc				transport connection
- * @param rate_bytes_per_second		initial byte rate
- * @param burst_bytes			initial burst size in bytes
+ * @param tc			transport connection
+ * @param rate_bytes_per_sec	initial byte rate
+ * @param initial_bucket	initial credit in bytes
+ * @param min_burst		minimum burst size in bytes
  */
-void transport_connection_tx_pacer_init (transport_connection_t * tc,
-					 u64 rate_bytes_per_sec,
-					 u32 initial_bucket);
+void transport_connection_tx_pacer_init (transport_connection_t *tc, u64 rate_bytes_per_sec,
+					 u32 initial_bucket, u32 min_burst);
+
+/**
+ * Set tx pacer burst boundaries
+ *
+ * @param tc		transport connection
+ * @param min_burst	minimum nominal burst in bytes
+ * @param burst_cap	hard burst limit in bytes
+ */
+void transport_connection_tx_pacer_set_burst_limits (transport_connection_t *tc, u32 min_burst,
+						     u32 burst_cap);
 
 /**
  * Update tx pacer pacing rate
  *
  * @param tc			transport connection
  * @param bytes_per_sec		new pacing rate
- * @param rtt			connection rtt that is used to compute
- * 				inactivity time after which pacer bucket is
- * 				reset to 1 mtu
+ * @param rtt			connection RTT used to size the nominal burst
  */
 void transport_connection_tx_pacer_update (transport_connection_t * tc,
 					   u64 bytes_per_sec,
@@ -303,7 +312,6 @@ void transport_connection_tx_pacer_update (transport_connection_t * tc,
  * Get tx pacer max burst
  *
  * @param tc		transport connection
- * @param time_now	current cpu time
  * @return		max burst for connection
  */
 u32 transport_connection_tx_pacer_burst (transport_connection_t * tc);
@@ -326,6 +334,11 @@ void transport_connection_tx_pacer_reset_bucket (transport_connection_t * tc,
 						 u32 bucket);
 
 /**
+ * Clear accumulated tx pacer credit without forgiving debt
+ */
+void transport_connection_tx_pacer_clear_credit (transport_connection_t *tc);
+
+/**
  * Check if transport connection is paced
  */
 always_inline u8
@@ -335,16 +348,19 @@ transport_connection_is_tx_paced (transport_connection_t * tc)
 }
 
 /**
- * Clear descheduled flag and update pacer if needed
+ * Reactivate a descheduled transport connection
  *
- * To add session to scheduler use @ref transport_connection_reschedule
+ * Clears descheduled state and pacer credit without forgiving debt. Does not
+ * enqueue tx work; use @ref transport_connection_reschedule for that.
  */
 always_inline void
-transport_connection_clear_descheduled (transport_connection_t *tc)
+transport_connection_tx_reactivate (transport_connection_t *tc)
 {
+  ASSERT (transport_connection_is_descheduled (tc));
+
   tc->flags &= ~TRANSPORT_CONNECTION_F_DESCHED;
   if (transport_connection_is_tx_paced (tc))
-    transport_connection_tx_pacer_reset_bucket (tc, 0 /* bucket */);
+    transport_connection_tx_pacer_clear_credit (tc);
 }
 
 u8 *format_transport_pacer (u8 * s, va_list * args);
@@ -375,11 +391,3 @@ void transport_update_pacer_time (clib_thread_index_t thread_index,
 				  clib_time_type_t now);
 
 #endif /* SRC_VNET_SESSION_TRANSPORT_H_ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

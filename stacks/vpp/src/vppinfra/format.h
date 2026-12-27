@@ -1,39 +1,7 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Copyright (c) 2001, 2002, 2003 Eliot Dresselhaus
  */
-/*
-  Copyright (c) 2001, 2002, 2003 Eliot Dresselhaus
-
-  Permission is hereby granted, free of charge, to any person obtaining
-  a copy of this software and associated documentation files (the
-  "Software"), to deal in the Software without restriction, including
-  without limitation the rights to use, copy, modify, merge, publish,
-  distribute, sublicense, and/or sell copies of the Software, and to
-  permit persons to whom the Software is furnished to do so, subject to
-  the following conditions:
-
-  The above copyright notice and this permission notice shall be
-  included in all copies or substantial portions of the Software.
-
-  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-*/
 
 #ifndef included_format_h
 #define included_format_h
@@ -49,6 +17,7 @@ typedef u8 *(format_function_t) (u8 * s, va_list * args);
 
 u8 *va_format (u8 * s, const char *format, va_list * args);
 u8 *format (u8 * s, const char *format, ...);
+u32 format_get_visible_length (u8 *s);
 
 #ifdef CLIB_UNIX
 
@@ -87,6 +56,15 @@ format_get_indent (u8 * s)
   return indent;
 }
 
+always_inline u8 *
+format_newline (u8 *s, u32 indent)
+{
+  vec_add1 (s, '\n');
+  while (indent-- > 0)
+    vec_add1 (s, ' ');
+  return s;
+}
+
 #define _(f) __clib_export u8 * f (u8 * s, va_list * va)
 
 /* Standard user-defined formats. */
@@ -111,6 +89,7 @@ _(format_timeval);
 _(format_time_float);
 _(format_signal);
 _(format_ucontext_pc);
+_ (format_backtrace);
 #endif
 
 #undef _
@@ -138,11 +117,11 @@ typedef struct _unformat_input_t
 
     /* Return values for fill buffer function which indicate whether not
        input has been exhausted. */
-#define UNFORMAT_END_OF_INPUT (~0)
-#define UNFORMAT_MORE_INPUT   0
+#define UNFORMAT_END_OF_INPUT ((uword) (~0))
+#define UNFORMAT_MORE_INPUT   ((uword) 0)
 
-  /* User controlled argument to fill buffer function. */
-  void *fill_buffer_arg;
+    /* User controlled argument to fill buffer function. */
+    void *fill_buffer_arg;
 } unformat_input_t;
 
 always_inline void
@@ -268,7 +247,7 @@ void unformat_init_string (unformat_input_t *input, const char *string,
 			   int string_len);
 
 always_inline void
-unformat_init_cstring (unformat_input_t * input, char *string)
+unformat_init_cstring (unformat_input_t *input, const char *string)
 {
   unformat_init_string (input, string, strlen (string));
 }
@@ -312,8 +291,11 @@ unformat_function_t unformat_hex_string;
    Useful to ensure that the entire input matches with no trailing junk. */
 unformat_function_t unformat_eof;
 
-/* Parse memory size e.g. 100, 100k, 100m, 100g. */
+/* Parse memory size uword(!) e.g. 100, 100k, 100m, 100g. (base 2) */
 unformat_function_t unformat_memory_size;
+
+/* Unformat base 10 e.g 100M, 20G. */
+unformat_function_t unformat_base10; /* unsigned */
 
 /* Unformat C string array, takes array length as 2nd argument */
 unformat_function_t unformat_c_string_array;
@@ -325,7 +307,7 @@ unformat_function_t unformat_double_quoted_string;
 /* Format base 10 e.g. 100, 100K, 100M, 100G */
 u8 *format_base10 (u8 *s, va_list *va);
 
-/* Unparse memory size e.g. 100, 100k, 100m, 100g. */
+/* Unparse memory size uword(!) e.g. 100, 100k, 100m, 100g. (base 2) */
 u8 *format_memory_size (u8 * s, va_list * va);
 
 /* Parse memory page size e.g. 4K, 2M */
@@ -345,6 +327,9 @@ u8 *format_hexdump_u64 (u8 *s, va_list *va);
 
 /* Format bitmap of array of uword numbers */
 u8 *format_uword_bitmap (u8 *s, va_list *va);
+
+/* Format hexdump with both hex and printable chars and buffer tail */
+u8 *format_hexdump_trunc (u8 *s, va_list *va);
 
 /* Unix specific formats. */
 #ifdef CLIB_UNIX
@@ -375,11 +360,3 @@ int test_vec_main (unformat_input_t * input);
 char *format_c_string (u8 *s, const char *fmt, ...);
 
 #endif /* included_format_h */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

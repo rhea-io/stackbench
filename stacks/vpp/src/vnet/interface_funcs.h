@@ -1,41 +1,9 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * interface_funcs.h: VNET interfaces/sub-interfaces exported functions
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* interface_funcs.h: VNET interfaces/sub-interfaces exported functions */
 
 #ifndef included_vnet_interface_funcs_h
 #define included_vnet_interface_funcs_h
@@ -380,6 +348,29 @@ vnet_hw_interface_set_link_speed (vnet_main_t * vnm, u32 hw_if_index,
   hw->link_speed = link_speed;
 }
 
+/* Request link speed change via driver callback.
+ * Validates against supported speeds and calls device class callback.
+ * Does NOT directly modify hw->link_speed — only the driver does that.
+ * Returns clib_error_t * so CLI can display the driver's error message. */
+always_inline clib_error_t *
+vnet_hw_interface_change_link_speed (vnet_main_t *vnm, u32 hw_if_index, u32 link_speed_kbps)
+{
+  vnet_hw_interface_t *hw = vnet_get_hw_interface (vnm, hw_if_index);
+  vnet_device_class_t *dc = vnet_get_device_class (vnm, hw->dev_class_index);
+
+  if (!dc->set_link_speed_function)
+    return clib_error_return (0, "driver does not support setting link speed");
+
+  vnet_hw_if_speed_t speed = vnet_hw_if_speed_from_kbps (link_speed_kbps);
+  if (speed == VNET_HW_IF_SPEED_UNKNOWN)
+    return clib_error_return (0, "invalid speed %u Kbps", link_speed_kbps);
+
+  if (hw->supported_link_speeds && !(hw->supported_link_speeds & speed))
+    return clib_error_return (0, "speed %u Kbps not supported by interface", link_speed_kbps);
+
+  return dc->set_link_speed_function (vnm, hw_if_index, speed);
+}
+
 /* Change interface flags (e.g. up, down, enable, disable). */
 clib_error_t *vnet_hw_interface_set_flags (vnet_main_t * vnm, u32 hw_if_index,
 					   vnet_hw_interface_flags_t flags);
@@ -463,6 +454,7 @@ void vnet_hw_if_update_runtime_data (vnet_main_t *vnm, u32 hw_if_index);
 /* Formats sw/hw interface. */
 format_function_t format_vnet_hw_interface;
 format_function_t format_vnet_hw_if_rx_mode;
+format_function_t format_vnet_hw_interface_link_speed;
 format_function_t format_vnet_hw_if_index_name;
 format_function_t format_vnet_sw_interface;
 format_function_t format_vnet_sw_interface_name;
@@ -592,11 +584,3 @@ vnet_hw_if_unset_caps (vnet_main_t *vnm, u32 hw_if_index,
 }
 
 #endif /* included_vnet_interface_funcs_h */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

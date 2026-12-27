@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-""" BFD tests """
+"""BFD tests"""
 
 from __future__ import division
 
@@ -31,17 +31,17 @@ from bfd import (
     BFD_vpp_echo,
     BFD_UDP_SH_PORT,
     BFD_UDP_MH_PORT,
+    BFD_UDP_DEFAULT_TOS,
 )
 from framework import VppTestCase
 from asfframework import (
     tag_fixme_vpp_workers,
-    tag_fixme_debian11,
     tag_run_solo,
     VppTestRunner,
 )
 from util import ppp
 from vpp_ip import DpoProto
-from vpp_ip_route import VppIpRoute, VppRoutePath
+from vpp_ip_route import VppIpRoute, VppRoutePath, VppIpTable
 from vpp_lo_interface import VppLoInterface
 from vpp_papi_provider import UnexpectedApiReturnValueError, CliFailedCommandError
 from vpp_pg_interface import CaptureTimeoutError, is_ipv6_misc
@@ -135,6 +135,7 @@ class AuthKeyFactory(object):
     ]
 )
 class BFDAPITestCase(VppTestCase):
+    """BFD API test"""
 
     pg0 = None
     pg1 = None
@@ -574,6 +575,20 @@ class BFDAPITestCase(VppTestCase):
         self.assertFalse(echo_source.have_usable_ip4)
         self.assertFalse(echo_source.have_usable_ip6)
 
+    def test_set_udp_tos(self):
+        """test udp tos configuration"""
+        if self.multihop:
+            return
+        self.vapi.bfd_udp_set_tos(BFD_UDP_DEFAULT_TOS)
+        my_tos = self.vapi.bfd_udp_get_tos()
+        self.logger.debug("MY_TOS is %s", my_tos)
+        self.assertTrue(my_tos.tos == BFD_UDP_DEFAULT_TOS)
+        new_tos_value = 112
+        self.vapi.bfd_udp_set_tos(new_tos_value)
+        my_tos = self.vapi.bfd_udp_get_tos()
+        self.assertTrue(my_tos.tos == new_tos_value)
+        self.vapi.bfd_udp_set_tos(BFD_UDP_DEFAULT_TOS)
+
 
 class BFDTestSession(object):
     """BFD session as seen from test framework side"""
@@ -917,7 +932,7 @@ def verify_bfd_session_config(test, session, state=None):
     test.assertIsNotNone(dump)
     # since dump is not none, we have verified that sw_if_index and addresses
     # are valid (in get_bfd_udp_session_dump_entry)
-    if state:
+    if state is not None:
         test.assert_equal(dump.state, state, "session state")
     test.assert_equal(
         dump.required_min_rx, session.required_min_rx, "required min rx interval"
@@ -936,18 +951,22 @@ def verify_bfd_session_config(test, session, state=None):
         )
 
 
-def verify_ip(test, packet):
+def verify_ip(test, packet, expected_tos=None):
     """Verify correctness of IP layer."""
     if test.vpp_session.af == AF_INET6:
         ip = packet[IPv6]
         local_ip = test.vpp_session.local_addr
         remote_ip = test.vpp_session.peer_addr
         test.assert_equal(ip.hlim, 255, "IPv6 hop limit")
+        if expected_tos is not None:
+            test.assert_equal(ip.tc, expected_tos, "IPv6 TOS")
     else:
         ip = packet[IP]
         local_ip = test.vpp_session.local_addr
         remote_ip = test.vpp_session.peer_addr
         test.assert_equal(ip.ttl, 255, "IPv4 TTL")
+        if expected_tos is not None:
+            test.assert_equal(ip.tos, expected_tos, "IPv4 TOS")
     test.assert_equal(ip.src, local_ip, "IP source address")
     test.assert_equal(ip.dst, remote_ip, "IP destination address")
 
@@ -976,11 +995,14 @@ def verify_event(test, event, expected_state):
     test.assert_equal(e.state, expected_state, BFDState)
 
 
-def wait_for_bfd_packet(test, timeout=1, pcap_time_min=None, is_tunnel=False):
+def wait_for_bfd_packet(
+    test, timeout=1, pcap_time_min=None, is_tunnel=False, expected_tos=None
+):
     """wait for BFD packet and verify its correctness
 
     :param timeout: how long to wait
     :param pcap_time_min: ignore packets with pcap timestamp lower than this
+    :param expected_tos: expected TOS/TC value for IP verification
 
     :returns: tuple (packet, time spent waiting for packet)
     """
@@ -1017,7 +1039,7 @@ def wait_for_bfd_packet(test, timeout=1, pcap_time_min=None, is_tunnel=False):
         raise Exception(ppp("Unexpected or invalid BFD packet:", p))
     if bfd.payload:
         raise Exception(ppp("Unexpected payload in BFD packet:", bfd))
-    verify_ip(test, p)
+    verify_ip(test, p, expected_tos)
     verify_udp(test, p)
     test.test_session.verify_bfd(p)
     return p
@@ -1057,8 +1079,9 @@ def bfd_stats_diff(stats_before, stats_after):
     ]
 )
 @tag_run_solo
-@tag_fixme_debian11
 class BFD4TestCase(VppTestCase):
+    """BFD v4 test"""
+
     pg0 = None
     interface0 = None
     vpp_clock_offset = None
@@ -1504,10 +1527,12 @@ class BFD4TestCase(VppTestCase):
         bfd_session_up(self)
         poll = self.test_session.create_packet()
         poll[BFD].flags = "P"
+        # Record the cutoff before sending the poll.  VPP can produce the
+        # final response before send_packet() returns; computing it afterwards
+        # can therefore discard the response we are trying to validate.
+        pcap_time_min = time.time() - self.vpp_clock_offset
         self.test_session.send_packet(poll)
-        final = wait_for_bfd_packet(
-            self, pcap_time_min=time.time() - self.vpp_clock_offset
-        )
+        final = wait_for_bfd_packet(self, pcap_time_min=pcap_time_min)
         self.assertIn("F", final.sprintf("%BFD.flags%"))
 
     def test_no_periodic_if_remote_demand(self):
@@ -1958,15 +1983,20 @@ class BFD4TestCase(VppTestCase):
         self.pg0.enable_capture()
         e = self.vapi.wait_for_event(1, "bfd_udp_session_event")
         verify_event(self, e, expected_state=BFDState.admin_down)
-        for dummy in range(2):
-            p = wait_for_bfd_packet(self)
-            self.assert_equal(p[BFD].state, BFDState.admin_down, BFDState)
+        p = wait_for_bfd_packet(self, timeout=2)
+        self.assert_equal(p[BFD].state, BFDState.admin_down, BFDState)
         # try to bring session up - shouldn't be possible
         self.test_session.update(state=BFDState.init)
         self.test_session.send_packet()
-        for dummy in range(2):
-            p = wait_for_bfd_packet(self)
-            self.assert_equal(p[BFD].state, BFDState.admin_down, BFDState)
+        # Only accept a packet captured after the peer's Init. PCAP timestamps
+        # use VPP's clock, so translate the current wall-clock time.
+        p = wait_for_bfd_packet(
+            self,
+            timeout=2,
+            pcap_time_min=time.time() - self.vpp_clock_offset,
+        )
+        self.assert_equal(p[BFD].state, BFDState.admin_down, BFDState)
+        verify_bfd_session_config(self, self.vpp_session, state=BFDState.admin_down)
         self.vpp_session.admin_up()
         self.test_session.update(state=BFDState.down)
         e = self.vapi.wait_for_event(1, "bfd_udp_session_event")
@@ -2053,6 +2083,181 @@ class BFD4TestCase(VppTestCase):
             self.assert_equal(e.sw_if_index, sw_if_index, "sw_if_index")
             self.assertFalse(vpp_session.query_vpp_config())
 
+    def test_bfd_traffic_with_tos_configured(self):
+        """test BFD traffic with TOS values configured"""
+        # Test different TOS values
+        test_tos_values = [0, 112, 192, 255]
+
+        for tos_value in test_tos_values:
+            with self.subTest(tos=tos_value):
+                self.logger.info(f"Testing BFD traffic with TOS value: {tos_value}")
+                # Set the TOS value
+                self.vapi.bfd_udp_set_tos(tos_value)
+                # Verify the TOS value was set
+                current_tos = self.vapi.bfd_udp_get_tos()
+                self.assertEqual(
+                    current_tos.tos, tos_value, f"TOS should be set to {tos_value}"
+                )
+                # Start the BFD session and wait for the first packet
+                self.logger.info("BFD: Waiting for packet with custom TOS")
+                p = wait_for_bfd_packet(
+                    self,
+                    timeout=2,
+                    is_tunnel=self.vpp_session.is_tunnel,
+                    expected_tos=tos_value,
+                )
+                # Verify the packet has the expected TOS value
+                if self.vpp_session.af == AF_INET6:
+                    actual_tos = p[IPv6].tc
+                    field_name = "IPv6 TC"
+                else:
+                    actual_tos = p[IP].tos
+                    field_name = "IPv4 TOS"
+                self.assertEqual(
+                    actual_tos,
+                    tos_value,
+                    f"{field_name} should be {tos_value}, got {actual_tos}",
+                )
+                self.logger.info(
+                    f"Successfully verified BFD packet with TOS {tos_value}"
+                )
+                # Send a response packet to keep the session alive
+                self.test_session.send_packet()
+                # Brief pause between tests
+                self.sleep(0.2, "brief pause between TOS tests")
+
+
+@tag_run_solo
+class BFDPollFinalVrfTestCase(VppTestCase):
+    """BFD single-hop Poll/Final with default and non-default FIB tables"""
+
+    VRF_ID = 10
+
+    @classmethod
+    def setUpClass(cls):
+        super(BFDPollFinalVrfTestCase, cls).setUpClass()
+        cls.vapi.cli("set log class bfd level debug")
+        try:
+            cls.create_pg_interfaces([0])
+        except Exception:
+            super(BFDPollFinalVrfTestCase, cls).tearDownClass()
+            raise
+
+    def setUp(self):
+        super(BFDPollFinalVrfTestCase, self).setUp()
+        self.vpp_session = None
+        self.configured_af = None
+        self.vapi.want_bfd_events()
+
+    def tearDown(self):
+        if not self.vpp_dead:
+            self.vapi.want_bfd_events(enable_disable=0)
+            self.vapi.collect_events()
+            # take pg0 out of the VRF so the registry can free the table
+            if self.configured_af == AF_INET6:
+                self.pg0.unconfig_ip6()
+                self.pg0.set_table_ip6(0)
+            elif self.configured_af == AF_INET:
+                self.pg0.unconfig_ip4()
+                self.pg0.set_table_ip4(0)
+            self.pg0.admin_down()
+        super(BFDPollFinalVrfTestCase, self).tearDown()
+
+    def _wait_for_final(self, timeout=2):
+        # raw capture on pg0 (deliberately NOT wait_for_bfd_packet, whose
+        # verify_bfd would trip on unrelated frames): return the first BFD
+        # frame carrying the Final(F) bit, or None if none arrives in time
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                p = self.pg0.wait_for_packet(max(0.0001, deadline - time.time()))
+            except CaptureTimeoutError:
+                return None
+            if p.haslayer(BFD) and "F" in p[BFD].sprintf("%BFD.flags%"):
+                return p
+        return None
+
+    def _poll_final(self, af, table_id):
+        is_ip6 = af == AF_INET6
+        lookup_node = "ip6-lookup" if is_ip6 else "ip4-lookup"
+        rewrite_node = "ip6-rewrite" if is_ip6 else "ip4-rewrite"
+
+        # put pg0 in the requested table and bring the single-hop session up
+        if table_id != 0:
+            VppIpTable(self, table_id, is_ip6=is_ip6).add_vpp_config()
+            if is_ip6:
+                self.pg0.set_table_ip6(table_id)
+            else:
+                self.pg0.set_table_ip4(table_id)
+        self.configured_af = af
+        if is_ip6:
+            self.pg0.config_ip6()
+            self.pg0.configure_ipv6_neighbors()
+            self.pg0.admin_up()
+            self.pg0.resolve_ndp()
+            local_addr = self.pg0.local_ip6
+            peer_addr = self.pg0.remote_ip6
+        else:
+            self.pg0.config_ip4()
+            self.pg0.configure_ipv4_neighbors()
+            self.pg0.admin_up()
+            self.pg0.resolve_arp()
+            local_addr = self.pg0.local_ip4
+            peer_addr = self.pg0.remote_ip4
+        self.pg0.enable_capture()
+
+        self.vpp_session = VppBFDUDPSession(
+            self, self.pg0, peer_addr, local_addr=local_addr, af=af
+        )
+        self.vpp_session.add_vpp_config()
+        self.vpp_session.admin_up()
+        self.test_session = BFDTestSession(
+            self,
+            self.pg0,
+            af,
+            local_addr=local_addr,
+            peer_addr=peer_addr,
+        )
+        bfd_session_up(self)
+        wait_for_bfd_packet(self)  # drain the queued periodic frame
+
+        # trace the Final reply through the graph so its fate is visible: the
+        # reply reuses the incoming Poll buffer and is sent to ipX-lookup, which
+        # picks the FIB table from fib_index_by_sw_if_index[rx sw_if_index]
+        self.vapi.cli("clear trace")
+        self.vapi.cli("trace add pg-input 50")
+        poll = self.test_session.create_packet()
+        poll[BFD].flags = "P"
+        self.test_session.send_packet(poll)
+
+        final = self._wait_for_final()
+        trace = self.vapi.cli("show trace")
+        self.logger.info("Final reply path (fib table %d):\n%s" % (table_id, trace))
+        # with the fix the trace ends in <rewrite_node> -> pg0 output; without
+        # it the lookup happens in table 0, finds no route and drops the reply
+        self.assertIsNotNone(
+            final,
+            "VPP did not forward a Final(F) after the Poll: the reply was "
+            "dropped in %s (wrong FIB table). Expected the trace to end in "
+            "%s. Trace:\n%s" % (lookup_node, rewrite_node, trace),
+        )
+
+    def test_poll_final_default_table4(self):
+        """IPv4 single-hop in the default table: Final is forwarded out pg0"""
+        self._poll_final(AF_INET, 0)
+
+    def test_poll_final_non_default_vrf4(self):
+        """IPv4 single-hop in a non-default VRF: Final forwarded with the fix"""
+        self._poll_final(AF_INET, self.VRF_ID)
+
+    def test_poll_final_default_table6(self):
+        """IPv6 single-hop in the default table: Final is forwarded out pg0"""
+        self._poll_final(AF_INET6, 0)
+
+    def test_poll_final_non_default_vrf6(self):
+        """IPv6 single-hop in a non-default VRF: Final forwarded with the fix"""
+        self._poll_final(AF_INET6, self.VRF_ID)
+
 
 @parameterized_class(
     [
@@ -2063,6 +2268,8 @@ class BFD4TestCase(VppTestCase):
 @tag_run_solo
 @tag_fixme_vpp_workers
 class BFD6TestCase(VppTestCase):
+    """BFD v6 test"""
+
     pg0 = None
     interface0 = None
     vpp_clock_offset = None
@@ -2633,6 +2840,8 @@ class BFDTunTestCase(VppTestCase):
 )
 @tag_run_solo
 class BFDSHA1TestCase(VppTestCase):
+    """BFD SHA1 test"""
+
     pg0 = None
     vpp_clock_offset = None
     vpp_session = None
@@ -3016,6 +3225,8 @@ class BFDSHA1TestCase(VppTestCase):
 )
 @tag_run_solo
 class BFDAuthOnOffTestCase(VppTestCase):
+    """BFD Auth On/Off test"""
+
     pg0 = None
     vpp_session = None
     test_session = None

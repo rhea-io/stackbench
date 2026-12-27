@@ -9,6 +9,7 @@ import signal
 import subprocess
 import unittest
 import re
+import glob
 import time
 import faulthandler
 import random
@@ -25,7 +26,7 @@ from enum import Enum
 from abc import ABC, abstractmethod
 from vpp_running import use_running
 
-from config import config, max_vpp_cpus
+from config import config, max_vpp_cores
 import hook as hookmodule
 from vpp_lo_interface import VppLoInterface
 from vpp_papi_provider import VppPapiProvider
@@ -107,18 +108,17 @@ def pump_output(testclass):
     # catch and ignore pump thread exception when running tests
     # against a running vpp
     try:
+        stdout_fd = testclass.vpp.stdout.fileno()
+        stderr_fd = testclass.vpp.stderr.fileno()
+        wakeup_fd = testclass.pump_thread_wakeup_pipe[0]
+        poller = select.poll()
+        poller.register(stdout_fd, select.POLLIN)
+        poller.register(stderr_fd, select.POLLIN)
+        poller.register(wakeup_fd, select.POLLIN)
         while not testclass.pump_thread_stop_flag.is_set():
-            readable = select.select(
-                [
-                    testclass.vpp.stdout.fileno(),
-                    testclass.vpp.stderr.fileno(),
-                    testclass.pump_thread_wakeup_pipe[0],
-                ],
-                [],
-                [],
-            )[0]
-            if testclass.vpp.stdout.fileno() in readable:
-                read = os.read(testclass.vpp.stdout.fileno(), 102400)
+            readable = {fd for fd, _ in poller.poll()}
+            if stdout_fd in readable:
+                read = os.read(stdout_fd, 102400)
                 if len(read) > 0:
                     split = read.decode("ascii", errors="backslashreplace").splitlines(
                         True
@@ -134,8 +134,8 @@ def pump_output(testclass):
                     if not config.cache_vpp_output:
                         for line in split[:limit]:
                             testclass.logger.info("VPP STDOUT: %s" % line.rstrip("\n"))
-            if testclass.vpp.stderr.fileno() in readable:
-                read = os.read(testclass.vpp.stderr.fileno(), 102400)
+            if stderr_fd in readable:
+                read = os.read(stderr_fd, 102400)
                 if len(read) > 0:
                     split = read.decode("ascii", errors="backslashreplace").splitlines(
                         True
@@ -165,15 +165,16 @@ def _is_platform_aarch64():
 is_platform_aarch64 = _is_platform_aarch64()
 
 
-def _is_distro_debian11():
-    with open("/etc/os-release") as f:
-        for line in f.readlines():
-            if "bullseye" in line:
-                return True
-    return False
+def _has_kernel_af_xdp_multi_buffer():
+    """Check kernel >= 6.6 for AF_XDP multi-buffer socket support."""
+    try:
+        major, minor = (int(x) for x in platform.release().split("-")[0].split(".")[:2])
+        return major > 6 or (major == 6 and minor >= 6)
+    except (ValueError, IndexError):
+        return False
 
 
-is_distro_debian11 = _is_distro_debian11()
+has_kernel_af_xdp_multi_buffer = _has_kernel_af_xdp_multi_buffer()
 
 
 class KeepAliveReporter(object):
@@ -221,18 +222,16 @@ class TestCaseTag(Enum):
     FIXME_VPP_WORKERS = 2
     # marks the suites broken when ASan is enabled
     FIXME_ASAN = 3
-    # marks suites broken on Debian-11
-    FIXME_DEBIAN11 = 4
     # marks suites broken on debug vpp image
-    FIXME_VPP_DEBUG = 5
+    FIXME_VPP_DEBUG = 4
 
 
 def create_tag_decorator(e):
     def decorator(cls):
-        try:
-            cls.test_tags.append(e)
-        except AttributeError:
-            cls.test_tags = [e]
+        # Copy inherited tags before adding the tag so decorating a subclass
+        # does not mutate its parent's tag list.
+        cls.test_tags = list(getattr(cls, "test_tags", []))
+        cls.test_tags.append(e)
         return cls
 
     return decorator
@@ -240,9 +239,55 @@ def create_tag_decorator(e):
 
 tag_run_solo = create_tag_decorator(TestCaseTag.RUN_SOLO)
 tag_fixme_vpp_workers = create_tag_decorator(TestCaseTag.FIXME_VPP_WORKERS)
-tag_fixme_asan = create_tag_decorator(TestCaseTag.FIXME_ASAN)
-tag_fixme_debian11 = create_tag_decorator(TestCaseTag.FIXME_DEBIAN11)
-tag_fixme_vpp_debug = create_tag_decorator(TestCaseTag.FIXME_VPP_DEBUG)
+
+_is_asan_build = None
+
+
+def is_asan_build():
+    """Detect whether VPP was built with AddressSanitizer.
+
+    Mirrors the hs-test IsAsanBuild() helper: rather than trusting the
+    VPP_EXTRA_CMAKE_ARGS env var (which is only set at build time and is not
+    present when 'make test' runs in CI), inspect the installed libvppinfra
+    shared object for __asan_* runtime symbols. The result is cached.
+    """
+    global _is_asan_build
+    if _is_asan_build is not None:
+        return _is_asan_build
+    # Honor the build-time hint when it is available.
+    if "DVPP_ENABLE_SANITIZE_ADDR=ON" in os.environ.get("VPP_EXTRA_CMAKE_ARGS", ""):
+        _is_asan_build = True
+        return _is_asan_build
+    _is_asan_build = False
+    pattern = f"{config.vpp_install_dir}/**/libvppinfra.so*"
+    for path in glob.glob(pattern, recursive=True):
+        try:
+            with open(path, "rb") as f:
+                if b"__asan_" in f.read():
+                    _is_asan_build = True
+                    break
+        except OSError:
+            continue
+    return _is_asan_build
+
+
+def tag_fixme_asan(cls):
+    """Tag and skip a test or class known to be broken under ASan.
+
+    Uses unittest.skipIf at decoration time (like tag_fixme_vpp_debug) so a
+    tagged class is skipped before setUpClass runs.
+    """
+    cls = create_tag_decorator(TestCaseTag.FIXME_ASAN)(cls)
+    return unittest.skipIf(is_asan_build(), "Skipping @tag_fixme_asan tests")(cls)
+
+
+def tag_fixme_vpp_debug(cls):
+    """Mark a class as skipped when using the debug VPP image."""
+    cls = create_tag_decorator(TestCaseTag.FIXME_VPP_DEBUG)(cls)
+    return unittest.skipIf(
+        config.vpp_tag == "vpp_debug",
+        "Skipping @tag_fixme_vpp_debug tests",
+    )(cls)
 
 
 class DummyVpp:
@@ -257,17 +302,50 @@ class DummyVpp:
 
 
 class CPUInterface(ABC):
-    cpus = []
+    # Per-suite declarations live on the test classes as plain class
+    # attributes (vpp_worker_count = N, helper_count = N). They are
+    # deliberately NOT given defaults here: a suite frequently declares
+    # them on a shared mixin/base that lands *after* CPUInterface in the
+    # MRO, and a default value on CPUInterface would shadow it. Read
+    # them through getattr() so an undeclared suite simply means zero.
+
+    cpus = []  # [main, worker0, worker1, ...]
+    helper_cpus = []  # [helper0, helper1, ...]
     skipped_due_to_cpu_lack = False
 
     @classmethod
-    @abstractmethod
-    def get_cpus_required(cls):
-        pass
+    def get_vpp_worker_count(cls):
+        return getattr(cls, "vpp_worker_count", 0)
 
     @classmethod
-    def assign_cpus(cls, cpus):
-        cls.cpus = cpus
+    def get_helper_count(cls):
+        return getattr(cls, "helper_count", 0)
+
+    @classmethod
+    def get_cores_required(cls):
+        # One physical core per VPP thread (main + each worker) and one per
+        # helper slot. Measured in cores, not logical CPUs - see assign_cores.
+        return 1 + cls.get_vpp_worker_count() + cls.get_helper_count()
+
+    @classmethod
+    def assign_cores(cls, cores):
+        # cores is a list of physical cores, each a list of its sibling logical
+        # CPU ids (core[0] is the primary thread). VPP threads take the primary
+        # thread of a whole core each - the sibling is left idle so no other
+        # thread shares a VPP core. Helpers get whole cores (both siblings) as a
+        # pool to load-balance their own threads within.
+        n = 1 + cls.get_vpp_worker_count()
+        cls.cpus = [core[0] for core in cores[:n]]
+        cls.helper_cpus = [cpu for core in cores[n:] for cpu in core]
+
+    @classmethod
+    def helper_affinity(cls):
+        # CPU mask to apply to a spawned helper process. Returns the
+        # full helper-CPU pool so the OS can load-balance the helper's
+        # internal threads across it; the pool excludes VPP main and
+        # worker CPUs, so VPP is never starved. Returns None when no
+        # helper CPUs were reserved - the helper then runs on any CPU.
+        return list(cls.helper_cpus) if cls.helper_cpus else None
 
 
 @use_running
@@ -279,6 +357,7 @@ class VppAsfTestCase(CPUInterface, unittest.TestCase):
     extra_vpp_statseg_config = ""
     extra_vpp_config = []
     extra_vpp_plugin_config = []
+    extra_vpp_heap_config = None
     logger = null_logger
     vapi_response_timeout = 5
     remove_configured_vpp_objects_on_tear_down = True
@@ -296,14 +375,6 @@ class VppAsfTestCase(CPUInterface, unittest.TestCase):
     def is_tagged_run_solo(cls):
         """if the test case class is timing-sensitive - return true"""
         return cls.has_tag(TestCaseTag.RUN_SOLO)
-
-    @classmethod
-    def skip_fixme_asan(cls):
-        """if @tag_fixme_asan & ASan is enabled - mark for skip"""
-        if cls.has_tag(TestCaseTag.FIXME_ASAN):
-            vpp_extra_cmake_args = os.environ.get("VPP_EXTRA_CMAKE_ARGS", "")
-            if "DVPP_ENABLE_SANITIZE_ADDR=ON" in vpp_extra_cmake_args:
-                cls = unittest.skip("Skipping @tag_fixme_asan tests")(cls)
 
     @classmethod
     def instance(cls):
@@ -336,16 +407,18 @@ class VppAsfTestCase(CPUInterface, unittest.TestCase):
 
     @classmethod
     def get_vpp_worker_count(cls):
-        if not hasattr(cls, "vpp_worker_count"):
-            if cls.has_tag(TestCaseTag.FIXME_VPP_WORKERS):
-                cls.vpp_worker_count = 0
-            else:
-                cls.vpp_worker_count = config.vpp_worker_count
-        return cls.vpp_worker_count
-
-    @classmethod
-    def get_cpus_required(cls):
-        return 1 + cls.get_vpp_worker_count()
+        # A declaration anywhere in the suite's class hierarchy
+        # (vpp_worker_count = N) wins - it is frequently set on a shared
+        # mixin/base rather than the leaf test class, so use attribute
+        # lookup, which walks the whole MRO. CPUInterface deliberately
+        # carries no default, so hasattr is true only for a real
+        # declaration. Otherwise take the global config default, unless
+        # the test is tagged as incompatible with workers.
+        if hasattr(cls, "vpp_worker_count"):
+            return cls.vpp_worker_count
+        if cls.has_tag(TestCaseTag.FIXME_VPP_WORKERS):
+            return 0
+        return config.vpp_worker_count
 
     @classmethod
     def setUpConstants(cls):
@@ -377,11 +450,15 @@ class VppAsfTestCase(CPUInterface, unittest.TestCase):
             "unix",
             "{",
             "nodaemon",
+            "nosyslog",
             debug_cli,
             "full-coredump",
             coredump_size,
             "runtime-dir",
             cls.tempdir,
+            "cli-listen ",
+            cls.get_cli_sock_path(),
+            " ",
             "}",
             "api-trace",
             "{",
@@ -397,6 +474,10 @@ class VppAsfTestCase(CPUInterface, unittest.TestCase):
             "main-core",
             str(cls.cpus[0]),
         ]
+        if not (cls.debug_gdb or cls.debug_gdbserver or cls.debug_attach):
+            # CI workers can be descheduled for more than the one-second
+            # release-build default without a VPP worker being deadlocked.
+            cls.vpp_cmdline.extend(["barrier-timeout", "5"])
         if cls.extern_plugin_path not in (None, ""):
             cls.extra_vpp_plugin_config.append("add-path %s" % cls.extern_plugin_path)
         if cls.get_vpp_worker_count():
@@ -406,6 +487,20 @@ class VppAsfTestCase(CPUInterface, unittest.TestCase):
         cls.vpp_cmdline.extend(
             [
                 "}",
+            ]
+        )
+        if cls.extra_vpp_heap_config:
+            cls.vpp_cmdline.extend(
+                [
+                    "memory",
+                    "{",
+                    "main-heap-size",
+                    cls.extra_vpp_heap_config,
+                    "}",
+                ]
+            )
+        cls.vpp_cmdline.extend(
+            [
                 "physmem",
                 "{",
                 "max-size",
@@ -577,6 +672,10 @@ class VppAsfTestCase(CPUInterface, unittest.TestCase):
         return "%s/api.sock" % cls.tempdir
 
     @classmethod
+    def get_cli_sock_path(cls):
+        return "%s/cli.sock" % cls.tempdir
+
+    @classmethod
     def get_memif_sock_path(cls):
         return "%s/memif.sock" % cls.tempdir
 
@@ -637,6 +736,12 @@ class VppAsfTestCase(CPUInterface, unittest.TestCase):
         )
         cls.logger.debug("Random seed is %s", config.rnd_seed)
         cls.setUpConstants()
+        # Pin this driver process onto its VPP main-thread CPU. The two
+        # never run at once - a test either drives the API or moves
+        # packets - so they share the core efficiently; VPP worker
+        # threads and helper processes keep their own dedicated CPUs.
+        if cls.cpus:
+            os.sched_setaffinity(0, {cls.cpus[0]})
         cls.verbose = 0
         cls.vpp_dead = False
         cls.registry = VppObjectRegistry()
@@ -666,6 +771,8 @@ class VppAsfTestCase(CPUInterface, unittest.TestCase):
             cls.vapi = VppPapiProvider(cls.__name__, cls, cls.vapi_response_timeout)
             if cls.step:
                 hook = hookmodule.StepHook(cls)
+            elif config.vpp_tag == "vpp_debug":
+                hook = hookmodule.TraceHook(cls)
             else:
                 hook = hookmodule.PollHook(cls)
             cls.vapi.register_hook(hook)
@@ -681,7 +788,9 @@ class VppAsfTestCase(CPUInterface, unittest.TestCase):
                 )
                 raise
             try:
-                cls.vapi.connect()
+                rx_qlen = getattr(cls, "rx_qlen", None)
+                kwargs = {} if rx_qlen is None else {"rx_qlen": rx_qlen}
+                cls.vapi.connect(**kwargs)
             except (vpp_papi.VPPIOError, Exception) as e:
                 cls.logger.debug("Exception connecting to vapi: %s" % e)
                 cls.vapi.disconnect()
@@ -735,17 +844,39 @@ class VppAsfTestCase(CPUInterface, unittest.TestCase):
         """
         cls._debug_quit()
 
+        # Get timeout from environment or use default (None = wait forever)
+        # Set VPP_TEARDOWN_TIMEOUT to enable timeout (e.g., 30 for 30 seconds)
+        thread_join_timeout = os.environ.get("VPP_TEARDOWN_TIMEOUT")
+        if thread_join_timeout:
+            thread_join_timeout = float(thread_join_timeout)
+            cls.logger.info(
+                f"Using thread join timeout: {thread_join_timeout}s "
+                f"from VPP_TEARDOWN_TIMEOUT"
+            )
+        else:
+            thread_join_timeout = None
+
         # first signal that we want to stop the pump thread, then wake it up
         if hasattr(cls, "pump_thread_stop_flag"):
             cls.pump_thread_stop_flag.set()
         if hasattr(cls, "pump_thread_wakeup_pipe"):
             os.write(cls.pump_thread_wakeup_pipe[1], b"ding dong wake up")
         if hasattr(cls, "pump_thread"):
-            cls.logger.debug("Waiting for pump thread to stop")
-            cls.pump_thread.join()
+            cls.logger.debug(f"[{cls.__name__}] Waiting for pump thread to stop...")
+            cls.pump_thread.join(timeout=thread_join_timeout)
+            if thread_join_timeout and cls.pump_thread.is_alive():
+                cls.logger.error(
+                    f"[{cls.__name__}] PUMP THREAD TIMEOUT after "
+                    f"{thread_join_timeout}s - thread did not stop!"
+                )
         if hasattr(cls, "vpp_stderr_reader_thread"):
-            cls.logger.debug("Waiting for stderr pump to stop")
-            cls.vpp_stderr_reader_thread.join()
+            cls.logger.debug(f"[{cls.__name__}] Waiting for stderr pump to stop...")
+            cls.vpp_stderr_reader_thread.join(timeout=thread_join_timeout)
+            if thread_join_timeout and cls.vpp_stderr_reader_thread.is_alive():
+                cls.logger.error(
+                    f"[{cls.__name__}] STDERR PUMP THREAD TIMEOUT after "
+                    f"{thread_join_timeout}s - thread did not stop!"
+                )
 
         if hasattr(cls, "vpp"):
             if hasattr(cls, "vapi"):
@@ -841,10 +972,10 @@ class VppAsfTestCase(CPUInterface, unittest.TestCase):
 
         try:
             if not self.vpp_dead:
-                self.logger.debug(self.vapi.cli("show trace max 1000"))
+                self.logger.debug(self.vapi.cli("show trace max 100"))
                 self.logger.info(self.vapi.ppcli("show interface"))
                 self.logger.info(self.vapi.ppcli("show hardware"))
-                self.logger.info(self.statistics.set_errors_str())
+                self.logger.info(self.vapi.ppcli("show error"))
                 self.logger.info(self.vapi.ppcli("show run"))
                 self.logger.info(self.vapi.ppcli("show log"))
                 self.logger.info(self.vapi.ppcli("show bihash"))
@@ -852,14 +983,16 @@ class VppAsfTestCase(CPUInterface, unittest.TestCase):
                 self.show_commands_at_teardown()
                 if self.remove_configured_vpp_objects_on_tear_down:
                     self.registry.remove_vpp_config(self.logger)
-            # Save/Dump VPP api trace log
-            m = self._testMethodName
-            api_trace = "vpp_api_trace.%s.%d.log" % (m, self.vpp.pid)
-            tmp_api_trace = "/tmp/%s" % api_trace
-            vpp_api_trace_log = "%s/%s" % (self.tempdir, api_trace)
-            self.logger.info(self.vapi.ppcli("api trace save %s" % api_trace))
-            self.logger.info("Moving %s to %s\n" % (tmp_api_trace, vpp_api_trace_log))
-            shutil.move(tmp_api_trace, vpp_api_trace_log)
+                # Save/Dump VPP api trace log
+                m = self._testMethodName
+                api_trace = "vpp_api_trace.%s.%d.log" % (m, self.vpp.pid)
+                tmp_api_trace = "/tmp/%s" % api_trace
+                vpp_api_trace_log = "%s/%s" % (self.tempdir, api_trace)
+                self.logger.info(self.vapi.ppcli("api trace save %s" % api_trace))
+                self.logger.info(
+                    "Moving %s to %s\n" % (tmp_api_trace, vpp_api_trace_log)
+                )
+                shutil.move(tmp_api_trace, vpp_api_trace_log)
         except VppTransportSocketIOError:
             self.logger.debug(
                 "VppTransportSocketIOError: Vpp dead. Cannot log show commands."
@@ -991,21 +1124,41 @@ class VppAsfTestCase(CPUInterface, unittest.TestCase):
                     break
         return counter_value
 
-    def assert_counter_equal(self, counter, expected_value, thread=None, index=0):
+    def assert_error_counter_equal(self, counter, expected_value):
+        counter_value = self.statistics[counter].sum()
+        self.assert_equal(counter_value, expected_value, "error counter `%s'" % counter)
+
+    def assert_counter_in_range(
+        self, counter, expected_min, expected_max, thread=None, index=0
+    ):
         c = self.get_counter(counter)
         if thread is not None:
             c = c[thread][index]
         else:
             c = sum(x[index] for x in c)
-        self.logger.debug(
-            "validate counter `%s[%s]', expected: %s, real value: %s"
-            % (counter, index, expected_value, c)
-        )
-        self.assert_equal(c, expected_value, "counter `%s[%s]'" % (counter, index))
+        if expected_min == expected_max:
+            expected_value = expected_min
+            self.logger.debug(
+                "validate counter `%s[%s]', expected: %s, real value: %s"
+                % (counter, index, expected_value, c)
+            )
+            self.assert_equal(c, expected_value, "counter `%s[%s]'" % (counter, index))
+        else:
+            assert (
+                expected_min < expected_max
+            ), f"invalid range: expected {expected_min} < {expected_max}"
+            self.logger.debug(
+                "validate counter `%s[%s]', expected: [%s-%s], real value: %s"
+                % (counter, index, expected_min, expected_max, c)
+            )
+            self.assert_in_range(
+                c, expected_min, expected_max, "counter `%s[%s]'" % (counter, index)
+            )
 
-    def assert_error_counter_equal(self, counter, expected_value):
-        counter_value = self.statistics[counter].sum()
-        self.assert_equal(counter_value, expected_value, "error counter `%s'" % counter)
+    def assert_counter_equal(self, counter, expected_value, thread=None, index=0):
+        return self.assert_counter_in_range(
+            counter, expected_value, expected_value, thread, index
+        )
 
     @classmethod
     def sleep(cls, timeout, remark=None):
@@ -1092,8 +1245,9 @@ def get_test_description(descriptions, test):
     short_description = test.shortDescription()
     if descriptions and short_description:
         return short_description
-    else:
-        return str(test)
+    if descriptions:
+        return get_testcase_doc_name(test)
+    return str(test)
 
 
 def get_failed_testcase_linkname(failed_dir, testcase_dirname):
@@ -1355,7 +1509,6 @@ class VppTestResult(unittest.TestResult):
 
             if test.has_tag(TestCaseTag.FIXME_ASAN):
                 test_title = colorize(f"FIXME with ASAN: {test_title}", RED)
-                test.skip_fixme_asan()
 
             if hasattr(test, "vpp_worker_count"):
                 if test.vpp_worker_count == 0:
@@ -1368,8 +1521,8 @@ class VppTestResult(unittest.TestResult):
             if test.__class__.skipped_due_to_cpu_lack:
                 test_title = colorize(
                     f"{test_title} [skipped - not enough cpus, "
-                    f"required={test.__class__.get_cpus_required()}, "
-                    f"available={max_vpp_cpus}]",
+                    f"required={test.__class__.get_cores_required()} cores, "
+                    f"available={max_vpp_cores} cores]",
                     YELLOW,
                 )
 
@@ -1408,7 +1561,7 @@ class VppTestResult(unittest.TestResult):
         if self.verbosity > 0:
             self.stream.writeln(single_line_delim)
             self.stream.writeln(
-                "%-72s%s%s"
+                "%-96s%s%s"
                 % (
                     self.getDescription(test),
                     self.result_string,
@@ -1418,7 +1571,7 @@ class VppTestResult(unittest.TestResult):
             self.stream.writeln(single_line_delim)
         else:
             self.stream.writeln(
-                "%-67s %4.2f %s%s"
+                "%-89s %4.2f %s%s"
                 % (
                     self.getDescription(test),
                     time.time() - self.start_test,
@@ -1428,6 +1581,14 @@ class VppTestResult(unittest.TestResult):
             )
 
         self.send_result_through_pipe(test, TestResultCode.TEST_RUN)
+
+        if graceful_stop_requested and not self.shouldStop:
+            now = time.time()
+            self.stream.writeln(
+                "%s,%03d Asked to stop (FAILFAST) - winding down after this test"
+                % (time.strftime("%H:%M:%S", time.localtime(now)), int(now % 1 * 1000))
+            )
+            self.stop()
 
     def printErrors(self):
         """
@@ -1458,6 +1619,16 @@ class VppTestResult(unittest.TestResult):
             self.stream.writeln("%s: %s" % (flavour, self.getDescription(test)))
             self.stream.writeln(single_line_delim)
             self.stream.writeln("%s" % err)
+
+
+# Set when the parent process asks this child (via SIGUSR1) to wind down after
+# the test currently in flight.
+graceful_stop_requested = False
+
+
+def _request_graceful_stop(signum, frame):
+    global graceful_stop_requested
+    graceful_stop_requested = True
 
 
 class VppTestRunner(unittest.TextTestRunner):
@@ -1505,6 +1676,8 @@ class VppTestRunner(unittest.TextTestRunner):
 
         """
         faulthandler.enable()  # emit stack trace to stderr if killed by signal
+        # the parent uses SIGUSR1 to ask us to stop after the current test
+        signal.signal(signal.SIGUSR1, _request_graceful_stop)
 
         result = super(VppTestRunner, self).run(test)
         if not self.print_summary:
@@ -1514,10 +1687,11 @@ class VppTestRunner(unittest.TextTestRunner):
 
 
 class Worker(Thread):
-    def __init__(self, executable_args, logger, env=None, *args, **kwargs):
+    def __init__(self, executable_args, logger, env=None, cpus=None, *args, **kwargs):
         super(Worker, self).__init__(*args, **kwargs)
         self.logger = logger
         self.args = executable_args
+        self.cpus = cpus
         if hasattr(self, "testcase") and self.testcase.debug_all:
             if self.testcase.debug_gdbserver:
                 self.args = [
@@ -1605,11 +1779,27 @@ class Worker(Thread):
         env = os.environ.copy()
         env.update(self.env)
         env["CK_LOG_FILE_NAME"] = "-"
+        cpus = self.cpus
+
+        def _preexec():
+            os.setpgrp()
+            # The driver pins itself to its VPP main core (see
+            # setUpClass) and the child would inherit that pin. Helpers
+            # run concurrently with VPP main, not in alternation, so
+            # sharing that core would starve VPP. If the caller passed a
+            # helper-CPU mask, pin to it (excludes VPP cores; lets the
+            # OS load-balance the helper's threads within the mask).
+            # Otherwise unpin so the child can run on any CPU.
+            if cpus:
+                os.sched_setaffinity(0, set(cpus))
+            else:
+                os.sched_setaffinity(0, range(os.cpu_count()))
+
         self.process = subprocess.Popen(
             ["stdbuf", "-o0", "-e0"] + self.args,
             shell=False,
             env=env,
-            preexec_fn=os.setpgrp,
+            preexec_fn=_preexec,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )

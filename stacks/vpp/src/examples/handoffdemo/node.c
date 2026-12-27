@@ -1,19 +1,9 @@
-/*
- * node.c - skeleton vpp engine plug-in dual-loop node skeleton
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) <current-year> <your-organization>
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
+/* node.c - skeleton vpp engine plug-in dual-loop node skeleton */
+
 #include <vlib/vlib.h>
 #include <vnet/vnet.h>
 #include <vnet/pg/pg.h>
@@ -107,9 +97,8 @@ handoffdemo_inline (vlib_main_t * vm,
 	}
 
       /* Enqueue buffers to threads */
-      n_enq = vlib_buffer_enqueue_to_thread (
-	vm, node, hmp->frame_queue_index, from, thread_indices,
-	frame->n_vectors, 1 /* drop on congestion */);
+      n_enq = vlib_buffer_enqueue_to_thread (vm, node, hmp->frame_queue_index, from, thread_indices,
+					     frame->n_vectors);
       if (n_enq < frame->n_vectors)
 	vlib_node_increment_counter (vm, node->node_index,
 				     HANDOFFDEMO_ERROR_CONGESTION_DROP,
@@ -219,18 +208,12 @@ handoffdemo_node_init (vlib_main_t * vm)
 {
   handoffdemo_main_t *hmp = &handoffdemo_main;
 
-  hmp->frame_queue_index = vlib_frame_queue_main_init
-    (handoffdemo_node_2.index, 16);
+  hmp->frame_queue_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = handoffdemo_node_2.index,
+    .queue_size = 16,
+  });
 
   return 0;
 }
 
 VLIB_INIT_FUNCTION (handoffdemo_node_init);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

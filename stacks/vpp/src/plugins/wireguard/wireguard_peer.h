@@ -1,17 +1,6 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Doc.ai and/or its affiliates.
  * Copyright (c) 2020 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef __included_wg_peer_h__
@@ -127,12 +116,10 @@ typedef struct wg_peer_table_bind_ctx_t_
   u32 old_fib_index;
 } wg_peer_table_bind_ctx_t;
 
-int wg_peer_add (u32 tun_sw_if_index,
-		 const u8 public_key_64[NOISE_PUBLIC_KEY_LEN],
-		 u32 table_id,
-		 const ip46_address_t * endpoint,
-		 const fib_prefix_t * allowed_ips,
-		 u16 port, u16 persistent_keepalive, index_t * peer_index);
+int wg_peer_add (u32 tun_sw_if_index, const u8 preshared_key[NOISE_SYMMETRIC_KEY_LEN],
+		 bool preshared_key_set, const u8 public_key_64[NOISE_PUBLIC_KEY_LEN], u32 table_id,
+		 const ip46_address_t *endpoint, const fib_prefix_t *allowed_ips, u16 port,
+		 u16 persistent_keepalive, index_t *peer_index);
 int wg_peer_remove (u32 peer_index);
 
 typedef walk_rc_t (*wg_peer_walk_cb_t) (index_t peeri, void *arg);
@@ -214,11 +201,3 @@ wg_peer_can_send (wg_peer_t *peer)
 }
 
 #endif // __included_wg_peer_h__
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

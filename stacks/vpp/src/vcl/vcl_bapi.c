@@ -1,16 +1,5 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2018-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vcl/vcl_private.h>
@@ -509,7 +498,7 @@ static int
 vcl_bapi_connect_to_vpp (void)
 {
   vcl_worker_t *wrk = vcl_worker_get_current ();
-  vppcom_cfg_t *vcl_cfg = &vcm->cfg;
+  vcl_cfg_t *vcl_cfg = &vcm->cfg;
   int rv = VPPCOM_OK;
   api_main_t *am;
   u8 *wrk_name;
@@ -553,7 +542,6 @@ vcl_bapi_connect_to_vpp (void)
   wrk->api_client_handle = (u32) am->my_client_index;
 
   VDBG (0, "app (%s) is connected to VPP!", wrk_name);
-  vcl_evt (VCL_EVT_INIT, vcm);
 
 error:
   vec_free (wrk_name);
@@ -564,7 +552,7 @@ void
 vcl_bapi_disconnect_from_vpp (void)
 {
   vcl_worker_t *wrk = vcl_worker_get_current ();
-  vppcom_cfg_t *vcl_cfg = &vcm->cfg;
+  vcl_cfg_t *vcl_cfg = &vcm->cfg;
 
   if (vcl_cfg->vpp_bapi_socket_name)
     vl_socket_client_disconnect2 (&wrk->bapi_sock_ctx);
@@ -618,7 +606,7 @@ vcl_bapi_wait_for_wrk_state_change (vcl_bapi_app_state_t app_state)
     }
   VDBG (0, "timeout waiting for state %s, current state %d",
 	vcl_bapi_app_state_str (app_state), wrk->bapi_app_state);
-  vcl_evt (VCL_EVT_SESSION_TIMEOUT, vcm, bapi_app_state);
+  //  vcl_evt (VCL_EVT_SESSION_TIMEOUT, vcm, bapi_app_state);
 
   return VPPCOM_ETIMEDOUT;
 }
@@ -779,11 +767,3 @@ vcl_bapi_worker_set (void)
     }
   return -1;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

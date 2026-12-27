@@ -1,17 +1,8 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #ifndef __included_ikev2_priv_h__
 #define __included_ikev2_priv_h__
 
@@ -22,167 +13,29 @@
 #include <plugins/ikev2/ikev2.h>
 
 #include <vppinfra/hash.h>
-#include <vppinfra/elog.h>
 #include <vppinfra/error.h>
+
+#include <plugins/ipip/ipip_types.h>
 
 #include <openssl/rand.h>
 #include <openssl/dh.h>
 #include <openssl/hmac.h>
 #include <openssl/evp.h>
 
-#define foreach_ikev2_log_level \
-  _(0x00, LOG_NONE)             \
-  _(0x01, LOG_ERROR)            \
-  _(0x02, LOG_WARNING)          \
-  _(0x03, LOG_INFO)             \
-  _(0x04, LOG_DEBUG)            \
-  _(0x05, LOG_DETAIL)           \
+#define IKEV2_LOG_SENSITIVE_DATA 0
 
-
-typedef enum ikev2_log_level_t_
-{
-#define _(n,f) IKEV2_##f = n,
-  foreach_ikev2_log_level
-#undef _
-  IKEV2_LOG_MAX
-} ikev2_log_level_t;
-
-/* dataplane logging */
-#define _ikev2_elog(_level, _msg)                                             \
-do {                                                                          \
-  ikev2_main_t *km = &ikev2_main;                                             \
-  if (PREDICT_FALSE (km->log_level >= _level))                                \
-    {                                                                         \
-      ELOG_TYPE_DECLARE (e) =                                                 \
-        {                                                                     \
-          .format = "ikev2 " _msg,                                            \
-          .format_args = "",                                                  \
-        };                                                                    \
-      ELOG_DATA (&vlib_global_main.elog_main, e);                             \
-    }                                                                         \
-} while (0)
-
-#define ikev2_elog_sa_state(_format, _ispi)                                   \
-do {                                                                          \
-  ikev2_main_t *km = &ikev2_main;                                             \
-  if (PREDICT_FALSE (km->log_level >= IKEV2_LOG_DEBUG))                       \
-    {                                                                         \
-      ELOG_TYPE_DECLARE (e) =                                                 \
-        {                                                                     \
-          .format = "ikev2: " _format,                                        \
-          .format_args = "i8",                                                \
-        };                                                                    \
-      CLIB_PACKED(struct                                                      \
-        {                                                                     \
-          u64 ispi;                                                           \
-        }) *ed;                                                               \
-      ed = ELOG_DATA (&vlib_global_main.elog_main, e);                        \
-      ed->ispi = _ispi;                                                       \
-    }                                                                         \
-} while (0)                                                                   \
-
-#define ikev2_elog_exchange_internal(_format, _ispi, _rspi, _addr)            \
-do {                                                                          \
-  ikev2_main_t *km = &ikev2_main;                                             \
-  if (PREDICT_FALSE (km->log_level >= IKEV2_LOG_DEBUG))                       \
-    {                                                                         \
-      ELOG_TYPE_DECLARE (e) =                                                 \
-        {                                                                     \
-          .format = "ikev2: " _format,                                        \
-          .format_args = "i8i8i1i1i1i1",                                      \
-        };                                                                    \
-      CLIB_PACKED(struct                                                      \
-        {                                                                     \
-          u64 ispi;                                                           \
-          u64 rspi;                                                           \
-          u8 oct1;                                                            \
-          u8 oct2;                                                            \
-          u8 oct3;                                                            \
-          u8 oct4;                                                            \
-        }) *ed;                                                               \
-      ed = ELOG_DATA (&vlib_global_main.elog_main, e);                        \
-      ed->ispi = _ispi;                                                       \
-      ed->rspi = _rspi;                                                       \
-      ed->oct4 = (_addr) >> 24;                                               \
-      ed->oct3 = (_addr) >> 16;                                               \
-      ed->oct2 = (_addr) >> 8;                                                \
-      ed->oct1 = (_addr);                                                     \
-    }                                                                         \
-} while (0)                                                                   \
-
-#define IKE_ELOG_IP4_FMT "%d.%d.%d.%d"
-#define IKE_ELOG_IP6_FMT "[v6]:%x%x:%x%x"
-
-#define ikev2_elog_exchange(_fmt, _ispi, _rspi, _addr, _v4)                   \
-do {                                                                          \
-  if (_v4)                                                                    \
-    ikev2_elog_exchange_internal (_fmt IKE_ELOG_IP4_FMT, _ispi, _rspi, _addr);\
-  else                                                                        \
-    ikev2_elog_exchange_internal (_fmt IKE_ELOG_IP6_FMT, _ispi, _rspi, _addr);\
-} while (0)
-
-#define ikev2_elog_uint(_level, _format, _val)                                \
-do {                                                                          \
-  ikev2_main_t *km = &ikev2_main;                                             \
-  if (PREDICT_FALSE (km->log_level >= _level))                                \
-    {                                                                         \
-      ELOG_TYPE_DECLARE (e) =                                                 \
-        {                                                                     \
-          .format = "ikev2: " _format,                                        \
-          .format_args = "i8",                                                \
-        };                                                                    \
-      CLIB_PACKED(struct                                                      \
-        {                                                                     \
-          u64 val;                                                            \
-        }) *ed;                                                               \
-      ed = ELOG_DATA (&vlib_global_main.elog_main, e);                        \
-      ed->val = _val;                                                         \
-    }                                                                         \
-} while (0)
-
-#define ikev2_elog_uint_peers(_level, _format, _val, _ip1, _ip2)              \
-do {                                                                          \
-  ikev2_main_t *km = &ikev2_main;                                             \
-  if (PREDICT_FALSE (km->log_level >= _level))                                \
-    {                                                                         \
-      ELOG_TYPE_DECLARE (e) =                                                 \
-        {                                                                     \
-          .format = "ikev2: " _format,                                        \
-          .format_args = "i8i1i1i1i1i1i1i1i1",                                \
-        };                                                                    \
-      CLIB_PACKED(struct {                                                    \
-        u64 val;                                                              \
-        u8 i11; u8 i12; u8 i13; u8 i14;                                       \
-        u8 i21; u8 i22; u8 i23; u8 i24; }) *ed;                               \
-      ed = ELOG_DATA (&vlib_global_main.elog_main, e);                        \
-      ed->val = _val;                                                         \
-      ed->i14 = (_ip1) >> 24;                                                 \
-      ed->i13 = (_ip1) >> 16;                                                 \
-      ed->i12 = (_ip1) >> 8;                                                  \
-      ed->i11 = (_ip1);                                                       \
-      ed->i24 = (_ip2) >> 24;                                                 \
-      ed->i23 = (_ip2) >> 16;                                                 \
-      ed->i22 = (_ip2) >> 8;                                                  \
-      ed->i21 = (_ip2);                                                       \
-    }                                                                         \
-} while (0)
-
-#define ikev2_elog_error(_msg) \
-  _ikev2_elog(IKEV2_LOG_ERROR, "[error] " _msg)
-#define ikev2_elog_warning(_msg) \
-  _ikev2_elog(IKEV2_LOG_WARNING, "[warning] " _msg)
-#define ikev2_elog_debug(_msg) \
-  _ikev2_elog(IKEV2_LOG_DEBUG, "[debug] " _msg)
-#define ikev2_elog_detail(_msg) \
-  _ikev2_elog(IKEV2_LOG_DETAIL, "[detail] " _msg)
-
-/* logging for main thread */
-#define ikev2_log_error(...) \
-  vlib_log(VLIB_LOG_LEVEL_ERR, ikev2_main.log_class, __VA_ARGS__)
-#define ikev2_log_warning(...) \
-  vlib_log(VLIB_LOG_LEVEL_WARNING, ikev2_main.log_class, __VA_ARGS__)
-#define ikev2_log_debug(...) \
-  vlib_log(VLIB_LOG_LEVEL_DEBUG, ikev2_main.log_class, __VA_ARGS__)
+#define log_err(...)   vlib_log (VLIB_LOG_LEVEL_ERR, ikev2_main.log_class, __VA_ARGS__)
+#define log_warn(...)  vlib_log (VLIB_LOG_LEVEL_WARNING, ikev2_main.log_class, __VA_ARGS__)
+#define log_debug(...) vlib_log (VLIB_LOG_LEVEL_DEBUG, ikev2_main.log_class, __VA_ARGS__)
+#if IKEV2_LOG_SENSITIVE_DATA
+#define log_sensitive(...) log_debug (__VA_ARGS__)
+#else
+#define log_sensitive(...)                                                                         \
+  do                                                                                               \
+    {                                                                                              \
+    }                                                                                              \
+  while (0)
+#endif
 
 #define foreach_ikev2_state                                                   \
   _ (0, UNKNOWN, "UNKNOWN")                                                   \
@@ -270,6 +123,7 @@ typedef struct
 {
   ikev2_transform_encr_type_t crypto_alg;
   ikev2_transform_integ_type_t integ_alg;
+  ikev2_transform_prf_type_t prf_alg;
   ikev2_transform_dh_type_t dh_type;
   u32 crypto_key_size;
 } ikev2_transforms_set;
@@ -494,25 +348,6 @@ typedef struct
   f64 auth_timestamp;
 } ikev2_sa_t;
 
-
-typedef struct
-{
-  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
-
-  /* pool of IKEv2 Security Associations */
-  ikev2_sa_t *sas;
-
-  /* hash */
-  uword *sa_by_rspi;
-
-  EVP_CIPHER_CTX *evp_ctx;
-  HMAC_CTX *hmac_ctx;
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-  HMAC_CTX _hmac_ctx;
-  EVP_CIPHER_CTX _evp_ctx;
-#endif
-} ikev2_main_per_thread_data_t;
-
 typedef struct
 {
   /* pool of IKEv2 profiles */
@@ -527,16 +362,22 @@ typedef struct
   /* local private key */
   EVP_PKEY *pkey;
 
-  /* convenience */
-  vlib_main_t *vlib_main;
-  vnet_main_t *vnet_main;
-
   /* pool of IKEv2 Security Associations created in initiator mode */
   ikev2_sa_t *sais;
   /* hash */
   uword *sa_by_ispi;
 
-  ikev2_main_per_thread_data_t *per_thread_data;
+  /* pool of IKEv2 Security Associations */
+  ikev2_sa_t *sas;
+  /* hash */
+  uword *sa_by_rspi;
+
+  EVP_CIPHER_CTX *evp_ctx;
+  HMAC_CTX *hmac_ctx;
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+  HMAC_CTX _hmac_ctx;
+  EVP_CIPHER_CTX _evp_ctx;
+#endif
 
   /* interface indices managed by IKE */
   uword *sw_if_indices;
@@ -546,9 +387,6 @@ typedef struct
 
   /* log class used for main thread */
   vlib_log_class_t log_class;
-
-  /* logging level */
-  ikev2_log_level_t log_level;
 
   /* sleep interval for ikev2_manager_process node, in seconds */
   f64 sleep_interval;
@@ -565,6 +403,15 @@ typedef struct
   /* pointer to name resolver function in dns plugin */
   void *dns_resolve_name_ptr;
 
+  /* pointer to add tunnel function in ipip plugin */
+  __typeof__ (ipip_add_tunnel) *ipip_add_tunnel_fn_ptr;
+
+  /* pointer to delete tunnel function in ipip plugin */
+  __typeof__ (ipip_del_tunnel) *ipip_del_tunnel_fn_ptr;
+
+  /* pointer to find tunnel by ipip tunnel key function in ipip plugin */
+  __typeof__ (ipip_tunnel_db_find_sw_if_index) *ipip_tunnel_db_find_sw_if_index_fn_ptr;
+
   /* flag indicating whether lazy init is done or not */
   int lazy_init_done;
 
@@ -574,8 +421,6 @@ typedef struct
   /* punt handle for IPsec NATT IPSEC_PUNT_IP4_SPI_UDP_0 reason */
   vlib_punt_hdl_t punt_hdl;
 
-  /** Worker handoff */
-  u32 handoff_thread;
   u32 handoff_ip4_fq_index;
   u32 handoff_ip4_natt_fq_index;
   u32 handoff_ip6_fq_index;
@@ -594,19 +439,13 @@ u8 *ikev2_calc_prfplus (ikev2_sa_transform_t * tr, u8 * key, u8 * seed,
 			int len);
 v8 *ikev2_calc_integr (ikev2_sa_transform_t * tr, v8 * key, u8 * data,
 		       int len);
-int ikev2_decrypt_data (ikev2_main_per_thread_data_t * ptd, ikev2_sa_t * sa,
-			ikev2_sa_transform_t * tr_encr, u8 * data, int len,
-			u32 * out_len);
-int ikev2_encrypt_data (ikev2_main_per_thread_data_t * ptd, ikev2_sa_t * sa,
-			ikev2_sa_transform_t * tr_encr, v8 * src, u8 * dst);
-int ikev2_encrypt_aead_data (ikev2_main_per_thread_data_t * ptd,
-			     ikev2_sa_t * sa, ikev2_sa_transform_t * tr_encr,
-			     v8 * src, u8 * dst, u8 * aad,
-			     u32 aad_len, u8 * tag);
-int ikev2_decrypt_aead_data (ikev2_main_per_thread_data_t * ptd,
-			     ikev2_sa_t * sa, ikev2_sa_transform_t * tr_encr,
-			     u8 * data, int data_len, u8 * aad, u32 aad_len,
-			     u8 * tag, u32 * out_len);
+int ikev2_decrypt_data (ikev2_sa_t *sa, ikev2_sa_transform_t *tr_encr, u8 *data, int len,
+			u32 *out_len);
+int ikev2_encrypt_data (ikev2_sa_t *sa, ikev2_sa_transform_t *tr_encr, v8 *src, u8 *dst);
+int ikev2_encrypt_aead_data (ikev2_sa_t *sa, ikev2_sa_transform_t *tr_encr, v8 *src, u8 *dst,
+			     u8 *aad, u32 aad_len, u8 *tag);
+int ikev2_decrypt_aead_data (ikev2_sa_t *sa, ikev2_sa_transform_t *tr_encr, u8 *data, int data_len,
+			     u8 *aad, u32 aad_len, u8 *tag, u32 *out_len);
 void ikev2_generate_dh (ikev2_sa_t * sa, ikev2_sa_transform_t * t);
 void ikev2_complete_dh (ikev2_sa_t * sa, ikev2_sa_transform_t * t);
 int ikev2_verify_sign (EVP_PKEY * pkey, u8 * sigbuf, u8 * data);
@@ -651,26 +490,9 @@ ikev2_sa_proposal_t *ikev2_parse_sa_payload (ike_payload_header_t * ikep,
 ikev2_ts_t *ikev2_parse_ts_payload (ike_payload_header_t * ikep, u32 rlen);
 ikev2_delete_t *ikev2_parse_delete_payload (ike_payload_header_t * ikep,
 					    u32 rlen);
-ikev2_notify_t *ikev2_parse_notify_payload (ike_payload_header_t * ikep,
-					    u32 rlen);
-int ikev2_set_log_level (ikev2_log_level_t log_level);
+ikev2_notify_t *ikev2_parse_notify_payload (ike_payload_header_t *ikep, u32 rlen);
 u8 *ikev2_find_ike_notify_payload (ike_header_t * ike, u32 msg_type);
 void ikev2_disable_dpd (void);
 clib_error_t *ikev2_profile_natt_disable (u8 * name);
 
-static_always_inline ikev2_main_per_thread_data_t *
-ikev2_get_per_thread_data ()
-{
-  clib_thread_index_t thread_index = vlib_get_thread_index ();
-  return vec_elt_at_index (ikev2_main.per_thread_data, thread_index);
-}
 #endif /* __included_ikev2_priv_h__ */
-
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

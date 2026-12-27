@@ -1,16 +1,5 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vcl/vcl_private.h>
@@ -26,8 +15,6 @@ vcl_api_connect_app_socket (vcl_worker_t * wrk)
   cs->flags =
     CLIB_SOCKET_F_IS_CLIENT | CLIB_SOCKET_F_SEQPACKET | CLIB_SOCKET_F_BLOCKING;
 
-  wrk->vcl_needs_real_epoll = 1;
-
   if ((err = clib_socket_init (cs)))
     {
       /* don't report the error to avoid flood of error messages during
@@ -38,8 +25,6 @@ vcl_api_connect_app_socket (vcl_worker_t * wrk)
     }
 
 done:
-
-  wrk->vcl_needs_real_epoll = 0;
 
   return rv;
 }
@@ -116,12 +101,12 @@ vcl_api_send_attach (clib_socket_t * cs)
 {
   app_sapi_msg_t msg = { 0 };
   app_sapi_attach_msg_t *mp = &msg.attach;
-  u8 app_is_proxy, tls_engine;
+  u8 app_is_proxy, tls_engine = CRYPTO_ENGINE_OPENSSL;
   clib_error_t *err;
 
   app_is_proxy = (vcm->cfg.app_proxy_transport_tcp ||
 		  vcm->cfg.app_proxy_transport_udp);
-  tls_engine = CRYPTO_ENGINE_OPENSSL;
+  tls_engine = vcm->cfg.tls_engine ? vcm->cfg.tls_engine : tls_engine;
 
   clib_memcpy (&mp->name, vcm->app_name, vec_len (vcm->app_name));
   mp->options[APP_OPTIONS_FLAGS] =
@@ -470,11 +455,3 @@ vcl_sapi_del_cert_key_pair (u32 ckpair_index)
 
   return 0;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

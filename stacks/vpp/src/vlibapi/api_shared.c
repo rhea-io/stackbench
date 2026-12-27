@@ -1,22 +1,10 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2009 Cisco and/or its affiliates.
+ */
+
 /*
- *------------------------------------------------------------------
  * api_shared.c - API message handling, common code for both clients
  * and the vlib process itself.
- *
- *
- * Copyright (c) 2009 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
  */
 
 #include <stdio.h>
@@ -608,7 +596,7 @@ msg_handler_internal (api_main_t *am, void *the_msg, uword msg_len,
       if (m && m->name)
 	{
 	  ed->c = elog_string (am->elog_main, (char *) m->name);
-	  ed->barrier = !m->is_mp_safe;
+	  ed->barrier = m->is_mp_safe;
 	}
       else
 	{
@@ -1100,11 +1088,3 @@ vl_api_get_elog_trace_api_messages (void)
 
   return am->elog_trace_api_messages;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

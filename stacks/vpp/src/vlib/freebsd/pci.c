@@ -231,6 +231,12 @@ vlib_pci_map_region_fixed (vlib_main_t *vm, vlib_pci_dev_handle_t h,
 }
 
 clib_error_t *
+vlib_pci_get_region_size (vlib_main_t *vm, vlib_pci_dev_handle_t h, u32 bar, u64 *size)
+{
+  return NULL;
+}
+
+clib_error_t *
 vlib_pci_io_region (vlib_main_t *vm, vlib_pci_dev_handle_t h, u32 resource)
 {
   return NULL;
@@ -352,7 +358,7 @@ vlib_pci_get_all_dev_addrs ()
 }
 
 clib_error_t *
-freebsd_pci_init (vlib_main_t *vm)
+pci_bus_init (vlib_main_t *vm)
 {
   vlib_pci_main_t *pm = &pci_main;
   vlib_pci_addr_t *addr = 0, *addrs;
@@ -375,4 +381,4 @@ freebsd_pci_init (vlib_main_t *vm)
   return 0;
 }
 
-VLIB_INIT_FUNCTION (freebsd_pci_init);
+VLIB_INIT_FUNCTION (pci_bus_init);

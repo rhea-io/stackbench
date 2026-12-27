@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 /**
@@ -37,12 +27,12 @@ vnet_api_error_t ip6_sv_reass_set (u32 timeout_ms, u32 max_reassemblies,
 /**
  * @brief get ip6 reassembly configuration
  */
-vnet_api_error_t ip6_sv_reass_get (u32 * timeout_ms, u32 * max_reassemblies,
-				   u32 * max_reassembly_length,
-				   u32 * expire_walk_interval_ms);
+vnet_api_error_t ip6_sv_reass_get (u32 *timeout_ms, u32 *max_reassemblies,
+				   u32 *max_reassembly_length, u32 *expire_walk_interval_ms);
 
 vnet_api_error_t ip6_sv_reass_enable_disable (u32 sw_if_index,
 					      u8 enable_disable);
+vnet_api_error_t ip6_sv_reass_multicast_enable_disable (u32 sw_if_index, u8 enable_disable);
 vnet_api_error_t
 ip6_sv_reass_output_enable_disable_with_refcnt (u32 sw_if_index,
 						int is_enable);
@@ -53,6 +43,9 @@ ip6_sv_reass_output_enable_disable_with_refcnt (u32 sw_if_index,
  * Extended reassembly means that fragments are cached until both first and
  * last fragments are seen. Furthermore, first fragment buffer will be cloned
  * and stored in reassembly context for later retrieval.
+ *
+ * Must be called before reassembly is enabled on any interface, not while
+ * reassembly is actively processing traffic.
  */
 void ip6_sv_reass_enable_disable_extended (bool is_enable);
 
@@ -75,14 +68,7 @@ int ip6_sv_reass_extended_lock (vlib_buffer_t *b,
 void ip6_sv_reass_extended_unlock (vlib_buffer_t *b);
 
 int ip6_sv_reass_enable_disable_with_refcnt (u32 sw_if_index, int is_enable);
+int ip6_sv_reass_multicast_enable_disable_with_refcnt (u32 sw_if_index, int is_enable);
 uword ip6_sv_reass_custom_context_register_next_node (uword node_index);
 
 #endif /* __included_ip6_sv_reass_h */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

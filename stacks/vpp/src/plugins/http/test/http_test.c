@@ -6,8 +6,13 @@
 #include <vpp/app/version.h>
 #include <http/http.h>
 #include <http/http_header_names.h>
+#include <http/http_private.h>
+#include <http/http2/http2_inlines.h>
+#include <http/http2/hpack_inlines.h>
 #include <http/http2/hpack.h>
 #include <http/http2/frame.h>
+#include <http/http3/qpack.h>
+#include <http/http3/frame.h>
 
 #define HTTP_TEST_I(_cond, _comment, _args...)                                \
   ({                                                                          \
@@ -81,6 +86,17 @@ http_test_parse_authority (vlib_main_t *vm)
   vec_free (authority);
   vec_free (formated);
 
+  authority = format (0, "[DEAD:BEEF::1234]:443");
+  rv = http_parse_authority (authority, vec_len (authority), &parsed);
+  HTTP_TEST ((rv == 0), "'%v' should be valid", authority);
+  HTTP_TEST ((parsed.host_type == HTTP_URI_HOST_TYPE_IP6),
+	     "host_type=%d should be %d", parsed.host_type,
+	     HTTP_URI_HOST_TYPE_IP6);
+  HTTP_TEST ((parsed.ip.as_u8[0] == 0xDE && parsed.ip.as_u8[1] == 0xAD &&
+	      parsed.ip.as_u8[2] == 0xBE && parsed.ip.as_u8[3] == 0xEF),
+	     "not parsed correctly");
+  vec_free (authority);
+
   /* registered name */
   authority = format (0, "example.com:80");
   rv = http_parse_authority (authority, vec_len (authority), &parsed);
@@ -152,55 +168,84 @@ http_test_parse_authority (vlib_main_t *vm)
   vec_free (authority);
   vec_free (formated);
 
+  authority = format (0, "1e.com");
+  rv = http_parse_authority (authority, vec_len (authority), &parsed);
+  HTTP_TEST ((rv == 0), "'%v' should be valid", authority);
+  HTTP_TEST ((parsed.host_type == HTTP_URI_HOST_TYPE_REG_NAME),
+	     "host_type=%d should be %d", parsed.host_type,
+	     HTTP_URI_HOST_TYPE_REG_NAME);
+  HTTP_TEST ((parsed.port == 0), "port=%u should be 0", parsed.port);
+  formated = http_serialize_authority (&parsed);
+  rv = vec_cmp (authority, formated);
+  HTTP_TEST ((rv == 0), "'%v' should match '%v'", authority, formated);
+  vec_free (authority);
+  vec_free (formated);
+
   /* invalid port */
   authority = format (0, "example.com:80000000");
   rv = http_parse_authority (authority, vec_len (authority), &parsed);
   HTTP_TEST ((rv == -1), "'%v' should be invalid", authority);
+  vec_free (authority);
 
   /* no port after colon */
   authority = format (0, "example.com:");
   rv = http_parse_authority (authority, vec_len (authority), &parsed);
   HTTP_TEST ((rv == -1), "'%v' should be invalid", authority);
+  vec_free (authority);
 
   /* invalid character in registered name */
   authority = format (0, "bad#example.com");
   rv = http_parse_authority (authority, vec_len (authority), &parsed);
   HTTP_TEST ((rv == -1), "'%v' should be invalid", authority);
+  vec_free (authority);
 
   /* invalid IPv6 address not terminated with ']' */
   authority = format (0, "[dead:beef::1234");
   rv = http_parse_authority (authority, vec_len (authority), &parsed);
   HTTP_TEST ((rv == -1), "'%v' should be invalid", authority);
+  vec_free (authority);
 
   /* empty IPv6 address */
   authority = format (0, "[]");
   rv = http_parse_authority (authority, vec_len (authority), &parsed);
   HTTP_TEST ((rv == -1), "'%v' should be invalid", authority);
+  vec_free (authority);
 
   /* invalid IPv6 address too few hex quads */
   authority = format (0, "[dead:beef]:80");
   rv = http_parse_authority (authority, vec_len (authority), &parsed);
   HTTP_TEST ((rv == -1), "'%v' should be invalid", authority);
+  vec_free (authority);
 
   /* invalid IPv6 address more than one :: */
   authority = format (0, "[dead::beef::1]:80");
   rv = http_parse_authority (authority, vec_len (authority), &parsed);
   HTTP_TEST ((rv == -1), "'%v' should be invalid", authority);
+  vec_free (authority);
 
   /* invalid IPv6 address too much hex quads */
   authority = format (0, "[d:e:a:d:b:e:e:f:1:2]:80");
   rv = http_parse_authority (authority, vec_len (authority), &parsed);
   HTTP_TEST ((rv == -1), "'%v' should be invalid", authority);
+  vec_free (authority);
 
   /* invalid character in IPv6 address */
   authority = format (0, "[xyz0::1234]:443");
   rv = http_parse_authority (authority, vec_len (authority), &parsed);
   HTTP_TEST ((rv == -1), "'%v' should be invalid", authority);
+  vec_free (authority);
 
   /* invalid IPv6 address */
   authority = format (0, "[deadbeef::1234");
   rv = http_parse_authority (authority, vec_len (authority), &parsed);
   HTTP_TEST ((rv == -1), "'%v' should be invalid", authority);
+  vec_free (authority);
+
+  /* registered name too long */
+  vec_validate_init_empty (authority, 257, 'a');
+  rv = http_parse_authority (authority, vec_len (authority), &parsed);
+  HTTP_TEST ((rv == -1), "'%v' should be invalid", authority);
+  vec_free (authority);
 
   return 0;
 }
@@ -286,9 +331,9 @@ http_test_udp_payload_datagram (vlib_main_t *vm)
 
   /* Type = 0x00, Len = 15293,  Context ID = 0x00 */
   u8 valid_input[] = { 0x00, 0x7B, 0xBD, 0x00, 0x12, 0x34, 0x56 };
-  rv = http_decap_udp_payload_datagram (valid_input, sizeof (valid_input),
-					&payload_offset, &payload_len);
-  HTTP_TEST ((rv == 0), "'%U' should be valid", format_hex_bytes, valid_input,
+  rv = http_decap_udp_payload_datagram (valid_input, sizeof (valid_input), &payload_offset,
+					&payload_len, 0);
+  HTTP_TEST ((rv == HTTP_CAPSULE_NO_ERROR), "'%U' should be valid", format_hex_bytes, valid_input,
 	     sizeof (valid_input));
   HTTP_TEST ((payload_len == 15292), "payload_len=%llu should be 15292",
 	     payload_len);
@@ -297,57 +342,81 @@ http_test_udp_payload_datagram (vlib_main_t *vm)
 
   /* Type = 0x00, Len = incomplete */
   u8 invalid_input[] = { 0x00, 0x7B };
-  rv = http_decap_udp_payload_datagram (invalid_input, sizeof (invalid_input),
-					&payload_offset, &payload_len);
-  HTTP_TEST ((rv == -1), "'%U' should be invalid (length incomplete)",
+  rv = http_decap_udp_payload_datagram (invalid_input, sizeof (invalid_input), &payload_offset,
+					&payload_len, 0);
+  HTTP_TEST ((rv == HTTP_CAPSULE_INCOMPLETE), "'%U' should be invalid (length incomplete)",
 	     format_hex_bytes, invalid_input, sizeof (invalid_input));
 
   /* Type = 0x00, Len = missing */
   u8 invalid_input2[] = { 0x00 };
-  rv = http_decap_udp_payload_datagram (
-    invalid_input2, sizeof (invalid_input2), &payload_offset, &payload_len);
-  HTTP_TEST ((rv == -1), "'%U' should be invalid (length missing)",
+  rv = http_decap_udp_payload_datagram (invalid_input2, sizeof (invalid_input2), &payload_offset,
+					&payload_len, 0);
+  HTTP_TEST ((rv == HTTP_CAPSULE_INCOMPLETE), "'%U' should be invalid (length missing)",
 	     format_hex_bytes, invalid_input2, sizeof (invalid_input2));
 
   /* Type = 0x00, Len = 15293,  Context ID = missing */
   u8 invalid_input3[] = { 0x00, 0x7B, 0xBD };
-  rv = http_decap_udp_payload_datagram (
-    invalid_input3, sizeof (invalid_input3), &payload_offset, &payload_len);
-  HTTP_TEST ((rv == -1), "'%U' should be invalid (context id missing)",
+  rv = http_decap_udp_payload_datagram (invalid_input3, sizeof (invalid_input3), &payload_offset,
+					&payload_len, 0);
+  HTTP_TEST ((rv == HTTP_CAPSULE_INCOMPLETE), "'%U' should be invalid (context id missing)",
 	     format_hex_bytes, invalid_input3, sizeof (invalid_input3));
+
+  /* masque-draft-03: Type = 0x00, Len = 15293 */
+  u8 draft03_input[] = { 0x00, 0x7B, 0xBD };
+  rv = http_decap_udp_payload_datagram (draft03_input, sizeof (draft03_input), &payload_offset,
+					&payload_len, 1);
+  HTTP_TEST ((rv == HTTP_CAPSULE_NO_ERROR),
+	     "'%U' should be valid (no context id in masque-draft03)", format_hex_bytes,
+	     draft03_input, sizeof (draft03_input));
 
   /* Type = 0x00, Len = 494878333,  Context ID = 0x00 */
   u8 long_payload_input[] = { 0x00, 0x9D, 0x7F, 0x3E, 0x7D, 0x00, 0x12 };
-  rv = http_decap_udp_payload_datagram (long_payload_input,
-					sizeof (long_payload_input),
-					&payload_offset, &payload_len);
-  HTTP_TEST (
-    (rv == -1), "'%U' should be invalid (payload exceeded maximum value)",
-    format_hex_bytes, long_payload_input, sizeof (long_payload_input));
+  rv = http_decap_udp_payload_datagram (long_payload_input, sizeof (long_payload_input),
+					&payload_offset, &payload_len, 0);
+  HTTP_TEST ((rv == HTTP_CAPSULE_INVALID),
+	     "'%U' should be invalid (payload exceeded maximum value)", format_hex_bytes,
+	     long_payload_input, sizeof (long_payload_input));
 
   /* Type = 0x01, Len = 37,  Context ID = 0x00 */
   u8 unknown_type_input[] = { 0x01, 0x25, 0x00, 0x12, 0x34, 0x56, 0x78 };
-  rv = http_decap_udp_payload_datagram (unknown_type_input,
-					sizeof (unknown_type_input),
-					&payload_offset, &payload_len);
-  HTTP_TEST ((rv == 1), "'%U' should be skipped (unknown capsule type)",
-	     format_hex_bytes, unknown_type_input,
-	     sizeof (unknown_type_input));
+  rv = http_decap_udp_payload_datagram (unknown_type_input, sizeof (unknown_type_input),
+					&payload_offset, &payload_len, 0);
+  HTTP_TEST ((rv == HTTP_CAPSULE_SKIP), "'%U' should be skipped (unknown capsule type)",
+	     format_hex_bytes, unknown_type_input, sizeof (unknown_type_input));
+  HTTP_TEST ((payload_len == 39), "payload_len=%llu should be 39",
+	     payload_len);
+
+  /* Type = 0x00, Len = 37,  Context ID = 0x01 */
+  u8 nonzero_context_id[] = { 0x00, 0x25, 0x01, 0x12, 0x34, 0x56, 0x78 };
+  rv = http_decap_udp_payload_datagram (nonzero_context_id, sizeof (nonzero_context_id),
+					&payload_offset, &payload_len, 0);
+  HTTP_TEST ((rv == HTTP_CAPSULE_SKIP), "'%U' should be skipped (context id is not zero)",
+	     format_hex_bytes, nonzero_context_id, sizeof (nonzero_context_id));
   HTTP_TEST ((payload_len == 39), "payload_len=%llu should be 39",
 	     payload_len);
 
   u8 *buffer = 0, *ret;
-  vec_validate (buffer, HTTP_UDP_PROXY_DATAGRAM_CAPSULE_OVERHEAD + 2);
-  ret = http_encap_udp_payload_datagram (buffer, 15292);
+  vec_validate_init_empty (buffer, HTTP_UDP_PROXY_DATAGRAM_CAPSULE_OVERHEAD + 2, 0xFF);
+  ret = http_encap_udp_payload_datagram (buffer, 15292, 0);
   payload_offset = ret - buffer;
-  HTTP_TEST ((payload_offset == 4), "payload_offset=%u should be 4",
-	     payload_offset);
+  HTTP_TEST ((payload_offset == 4), "payload_offset=%u should be 4", payload_offset);
+  HTTP_TEST ((buffer[0] == HTTP_CAPSULE_TYPE_DATAGRAM), "capsule_type=%u should be %u", buffer[0],
+	     HTTP_CAPSULE_TYPE_DATAGRAM);
+  HTTP_TEST ((buffer[1] == 0x7B && buffer[2] == 0xBD), "capsule_len=0x%x%x should be 0x7bbd",
+	     buffer[1], buffer[2]);
+  HTTP_TEST ((buffer[3] == 0), "context_id=%u should be 0", buffer[3]);
+  vec_free (buffer);
+
+  vec_validate_init_empty (buffer, HTTP_UDP_PROXY_DATAGRAM_CAPSULE_OVERHEAD + 2, 0xFF);
+  ret = http_encap_udp_payload_datagram (buffer, 15292, 1);
+  payload_offset = ret - buffer;
+  HTTP_TEST ((payload_offset == 3), "payload_offset=%u should be 3", payload_offset);
   HTTP_TEST ((buffer[0] == HTTP_CAPSULE_TYPE_DATAGRAM),
 	     "capsule_type=%u should be %u", buffer[0],
 	     HTTP_CAPSULE_TYPE_DATAGRAM);
-  HTTP_TEST ((buffer[1] == 0x7B && buffer[2] == 0xBD),
-	     "capsule_len=0x%x%x should be 0x7bbd", buffer[1], buffer[2]);
-  HTTP_TEST ((buffer[3] == 0), "context_id=%u should be 0", buffer[3]);
+  HTTP_TEST ((buffer[1] == 0x7B && buffer[2] == 0xBC), "capsule_len=0x%x%x should be 0x7bbc",
+	     buffer[1], buffer[2]);
+  HTTP_TEST ((buffer[3] == 0xFF), "context_id should not be set");
   vec_free (buffer);
 
   return 0;
@@ -489,8 +558,12 @@ http_test_http_header_table (vlib_main_t *vm)
   HTTP_TEST ((value != 0), "'%s' is in headers",
 	     http_header_name_str (HTTP_HEADER_CONTENT_ENCODING));
   rv = http_token_is (value->base, value->len, http_token_lit ("GZIP"));
-  HTTP_TEST ((rv = 1), "header value '%U' should be 'GZIP'", format_http_bytes,
-	     value->base, value->len);
+  HTTP_TEST ((rv == 1), "header value '%U' should be 'GZIP'",
+	     format_http_bytes, value->base, value->len);
+  rv =
+    http_token_contains (value->base, value->len, http_token_lit ("deflate"));
+  HTTP_TEST ((rv == 0), "header value '%U' doesn't contain 'deflate'",
+	     format_http_bytes, value->base, value->len);
 
   value =
     http_get_header (&ht, http_header_name_token (HTTP_HEADER_CONTENT_TYPE));
@@ -515,8 +588,17 @@ http_test_http_header_table (vlib_main_t *vm)
   /* repeated header */
   value = http_get_header (&ht, http_token_lit ("sandwich"));
   HTTP_TEST ((value != 0), "'sandwich' is in headers");
+  rv = http_token_is (value->base, value->len, http_token_lit ("Spam"));
+  HTTP_TEST ((rv == 0), "header value '%U' should be 'Eggs, Spam'",
+	     format_http_bytes, value->base, value->len);
   rv = http_token_is (value->base, value->len, http_token_lit ("Eggs, Spam"));
-  HTTP_TEST ((rv = 1), "header value '%U' should be 'Eggs, Spam'",
+  HTTP_TEST ((rv == 1), "header value '%U' should be 'Eggs, Spam'",
+	     format_http_bytes, value->base, value->len);
+  rv = http_token_contains (value->base, value->len, http_token_lit ("Spam"));
+  HTTP_TEST ((rv == 1), "header value '%U' contains 'Spam'", format_http_bytes,
+	     value->base, value->len);
+  rv = http_token_contains (value->base, value->len, http_token_lit ("spam"));
+  HTTP_TEST ((rv == 0), "header value '%U' doesn't contain 'spam'",
 	     format_http_bytes, value->base, value->len);
 
   value = http_get_header (&ht, http_token_lit ("Jade"));
@@ -636,13 +718,150 @@ http_test_parse_request (const char *first_req, uword first_req_len,
 }
 
 static int
+http_test_parse_response (const char *first_resp, uword first_resp_len,
+			  const char *second_resp, uword second_resp_len,
+			  const char *third_resp, uword third_resp_len,
+			  hpack_dynamic_table_t *dynamic_table)
+{
+  http2_error_t rv;
+  u8 *buf = 0;
+  hpack_response_control_data_t control_data;
+  http_field_line_t *headers = 0;
+  u16 parsed_bitmap;
+
+  static http2_error_t (*_hpack_parse_response) (
+    u8 * src, u32 src_len, u8 * dst, u32 dst_len,
+    hpack_response_control_data_t * control_data, http_field_line_t * *headers,
+    hpack_dynamic_table_t * dynamic_table);
+
+  _hpack_parse_response =
+    vlib_get_plugin_symbol ("http_plugin.so", "hpack_parse_response");
+
+  parsed_bitmap = HPACK_PSEUDO_HEADER_STATUS_PARSED;
+
+  /* first request */
+  vec_validate_init_empty (buf, 254, 0);
+  memset (&control_data, 0, sizeof (control_data));
+  rv = _hpack_parse_response ((u8 *) first_resp, (u32) first_resp_len, buf,
+			      254, &control_data, &headers, dynamic_table);
+  if (rv != HTTP2_ERROR_NO_ERROR ||
+      control_data.parsed_bitmap != parsed_bitmap ||
+      control_data.sc != HTTP_STATUS_FOUND || vec_len (headers) != 3 ||
+      dynamic_table->used != 222)
+    return 1;
+  if (headers[0].name_len != 13 || headers[0].value_len != 7)
+    return 1;
+  if (memcmp (control_data.headers + headers[0].name_offset, "cache-control",
+	      13))
+    return 1;
+  if (memcmp (control_data.headers + headers[0].value_offset, "private", 7))
+    return 1;
+  if (headers[1].name_len != 4 || headers[1].value_len != 29)
+    return 1;
+  if (memcmp (control_data.headers + headers[1].name_offset, "date", 4))
+    return 1;
+  if (memcmp (control_data.headers + headers[1].value_offset,
+	      "Mon, 21 Oct 2013 20:13:21 GMT", 29))
+    return 1;
+  if (headers[2].name_len != 8 || headers[2].value_len != 23)
+    return 1;
+  if (memcmp (control_data.headers + headers[2].name_offset, "location", 8))
+    return 1;
+  if (memcmp (control_data.headers + headers[2].value_offset,
+	      "https://www.example.com", 23))
+    return 1;
+  vec_free (headers);
+  vec_free (buf);
+
+  /* second request */
+  vec_validate_init_empty (buf, 254, 0);
+  memset (&control_data, 0, sizeof (control_data));
+  rv = _hpack_parse_response ((u8 *) second_resp, (u32) second_resp_len, buf,
+			      254, &control_data, &headers, dynamic_table);
+  if (rv != HTTP2_ERROR_NO_ERROR ||
+      control_data.parsed_bitmap != parsed_bitmap ||
+      control_data.sc != HTTP_STATUS_TEMPORARY_REDIRECT ||
+      vec_len (headers) != 3 || dynamic_table->used != 222)
+    return 2;
+  if (headers[0].name_len != 13 || headers[0].value_len != 7)
+    return 1;
+  if (memcmp (control_data.headers + headers[0].name_offset, "cache-control",
+	      13))
+    return 1;
+  if (memcmp (control_data.headers + headers[0].value_offset, "private", 7))
+    return 1;
+  if (headers[1].name_len != 4 || headers[1].value_len != 29)
+    return 1;
+  if (memcmp (control_data.headers + headers[1].name_offset, "date", 4))
+    return 1;
+  if (memcmp (control_data.headers + headers[1].value_offset,
+	      "Mon, 21 Oct 2013 20:13:21 GMT", 29))
+    return 1;
+  if (headers[2].name_len != 8 || headers[2].value_len != 23)
+    return 1;
+  if (memcmp (control_data.headers + headers[2].name_offset, "location", 8))
+    return 1;
+  if (memcmp (control_data.headers + headers[2].value_offset,
+	      "https://www.example.com", 23))
+    return 1;
+  vec_free (headers);
+  vec_free (buf);
+
+  /* third request */
+  vec_validate_init_empty (buf, 254, 0);
+  memset (&control_data, 0, sizeof (control_data));
+  rv = _hpack_parse_response ((u8 *) third_resp, (u32) third_resp_len, buf,
+			      254, &control_data, &headers, dynamic_table);
+  if (rv != HTTP2_ERROR_NO_ERROR ||
+      control_data.parsed_bitmap != parsed_bitmap ||
+      control_data.sc != HTTP_STATUS_OK || vec_len (headers) != 5 ||
+      dynamic_table->used != 215)
+    return 3;
+  if (headers[0].name_len != 13 || headers[0].value_len != 7)
+    return 1;
+  if (memcmp (control_data.headers + headers[0].name_offset, "cache-control",
+	      13))
+    return 1;
+  if (memcmp (control_data.headers + headers[0].value_offset, "private", 7))
+    return 1;
+  if (headers[1].name_len != 4 || headers[1].value_len != 29)
+    return 1;
+  if (memcmp (control_data.headers + headers[1].name_offset, "date", 4))
+    return 1;
+  if (memcmp (control_data.headers + headers[1].value_offset,
+	      "Mon, 21 Oct 2013 20:13:22 GMT", 29))
+    return 1;
+  if (headers[2].name_len != 8 || headers[2].value_len != 23)
+    return 1;
+  if (memcmp (control_data.headers + headers[2].name_offset, "location", 8))
+    return 1;
+  if (memcmp (control_data.headers + headers[2].value_offset,
+	      "https://www.example.com", 23))
+    return 1;
+  if (headers[3].name_len != 16 || headers[3].value_len != 4)
+    return 1;
+  if (memcmp (control_data.headers + headers[3].name_offset,
+	      "content-encoding", 16))
+    return 1;
+  if (memcmp (control_data.headers + headers[3].value_offset, "gzip", 4))
+    return 1;
+  if (headers[4].name_len != 10 || headers[4].value_len != 56)
+    return 1;
+  if (memcmp (control_data.headers + headers[4].name_offset, "set-cookie", 10))
+    return 1;
+  if (memcmp (control_data.headers + headers[4].value_offset,
+	      "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1", 56))
+    return 1;
+  vec_free (headers);
+  vec_free (buf);
+
+  return 0;
+}
+
+static int
 http_test_hpack (vlib_main_t *vm)
 {
   vlib_cli_output (vm, "hpack_decode_int");
-
-  static uword (*_hpack_decode_int) (u8 * *pos, u8 * end, u8 prefix_len);
-  _hpack_decode_int =
-    vlib_get_plugin_symbol ("http_plugin.so", "hpack_decode_int");
 
   u8 *pos, *end, *input = 0;
   uword value;
@@ -651,7 +870,7 @@ http_test_hpack (vlib_main_t *vm)
   memcpy (input, i, sizeof (i) - 1);                                          \
   pos = input;                                                                \
   end = vec_end (input);                                                      \
-  value = _hpack_decode_int (&pos, end, (u8) pl);                             \
+  value = hpack_decode_int (&pos, end, (u8) pl);                              \
   HTTP_TEST ((value == (uword) e && pos == end),                              \
 	     "%U with prefix length %u is %llu", format_hex_bytes, input,     \
 	     vec_len (input), (u8) pl, value);                                \
@@ -674,7 +893,7 @@ http_test_hpack (vlib_main_t *vm)
   memcpy (input, i, sizeof (i) - 1);                                          \
   pos = input;                                                                \
   end = vec_end (input);                                                      \
-  value = _hpack_decode_int (&pos, end, (u8) pl);                             \
+  value = hpack_decode_int (&pos, end, (u8) pl);                              \
   HTTP_TEST ((value == HPACK_INVALID_INT),                                    \
 	     "%U with prefix length %u should be invalid", format_hex_bytes,  \
 	     input, vec_len (input), (u8) pl);                                \
@@ -691,16 +910,12 @@ http_test_hpack (vlib_main_t *vm)
 
   vlib_cli_output (vm, "hpack_encode_int");
 
-  static u8 *(*_hpack_encode_int) (u8 * dst, uword value, u8 prefix_len);
-  _hpack_encode_int =
-    vlib_get_plugin_symbol ("http_plugin.so", "hpack_encode_int");
-
   u8 *buf = 0;
   u8 *p;
 
 #define TEST(v, pl, e)                                                        \
   vec_validate_init_empty (buf, 15, 0);                                       \
-  p = _hpack_encode_int (buf, v, (u8) pl);                                    \
+  p = hpack_encode_int (buf, v, (u8) pl);                                     \
   HTTP_TEST (((p - buf) == (sizeof (e) - 1) && !memcmp (buf, e, p - buf)),    \
 	     "%llu with prefix length %u is encoded as %U", v, (u8) pl,       \
 	     format_hex_bytes, buf, p - buf);                                 \
@@ -718,14 +933,14 @@ http_test_hpack (vlib_main_t *vm)
 
   vlib_cli_output (vm, "hpack_decode_string");
 
-  static http2_error_t (*_hpack_decode_string) (u8 * *src, u8 * end, u8 * *buf,
+  static hpack_error_t (*_hpack_decode_string) (u8 * *src, u8 * end, u8 * *buf,
 						uword * buf_len);
   _hpack_decode_string =
     vlib_get_plugin_symbol ("http_plugin.so", "hpack_decode_string");
 
   u8 *bp;
   uword blen, len;
-  http2_error_t rv;
+  hpack_error_t rv;
 
 #define TEST(i, e)                                                            \
   vec_validate (input, sizeof (i) - 2);                                       \
@@ -738,7 +953,7 @@ http_test_hpack (vlib_main_t *vm)
   len = vec_len (buf) - blen;                                                 \
   HTTP_TEST ((len == strlen (e) && !memcmp (buf, e, len) &&                   \
 	      pos == vec_end (input) && bp == buf + len &&                    \
-	      rv == HTTP2_ERROR_NO_ERROR),                                    \
+	      rv == HPACK_ERROR_NONE),                                        \
 	     "%U is decoded as %U", format_hex_bytes, input, vec_len (input), \
 	     format_http_bytes, buf, len);                                    \
   vec_free (input);                                                           \
@@ -783,17 +998,20 @@ http_test_hpack (vlib_main_t *vm)
   vec_free (buf);
 
   /* incomplete */
-  N_TEST ("\x87", HTTP2_ERROR_COMPRESSION_ERROR);
-  N_TEST ("\x07priv", HTTP2_ERROR_COMPRESSION_ERROR);
+  N_TEST ("\x87", HPACK_ERROR_COMPRESSION);
+  N_TEST ("\x07priv", HPACK_ERROR_COMPRESSION);
   /* invalid length */
-  N_TEST ("\x7Fprivate", HTTP2_ERROR_COMPRESSION_ERROR);
+  N_TEST ("\x7Fprivate", HPACK_ERROR_COMPRESSION);
   /* invalid EOF */
-  N_TEST ("\x81\x8C", HTTP2_ERROR_COMPRESSION_ERROR);
+  N_TEST ("\x81\x8C", HPACK_ERROR_COMPRESSION);
+  N_TEST ("\x98\xDC\x53\xFF\xFF\xFF\xDF\xFF\xFF\xFF\x14\xFF\xFF\xFF\xF7\xFF"
+	  "\xFF\xFF\xC5\x3F\xFF\xFF\xFD\xFF\xFF",
+	  HPACK_ERROR_COMPRESSION);
   /* not enough space for decoding */
   N_TEST (
     "\x96\xD0\x7A\xBE\x94\x10\x54\xD4\x44\xA8\x20\x05\x95\x04\x0B\x81\x66"
     "\xE0\x82\xA6\x2D\x1B\xFF",
-    HTTP2_ERROR_INTERNAL_ERROR);
+    HPACK_ERROR_UNKNOWN);
 #undef N_TEST
 
   vlib_cli_output (vm, "hpack_encode_string");
@@ -834,9 +1052,9 @@ http_test_hpack (vlib_main_t *vm)
 
   vlib_cli_output (vm, "hpack_decode_header");
 
-  static http2_error_t (*_hpack_decode_header) (
-    u8 * *src, u8 * end, u8 * *buf, uword * buf_len, u32 * name_len,
-    u32 * value_len, hpack_dynamic_table_t * dt);
+  static hpack_error_t (*_hpack_decode_header) (u8 * *src, u8 * end, u8 * *buf, uword * buf_len,
+						u32 * name_len, u32 * value_len,
+						hpack_dynamic_table_t * dt, u8 * never_index);
 
   _hpack_decode_header =
     vlib_get_plugin_symbol ("http_plugin.so", "hpack_decode_header");
@@ -854,75 +1072,73 @@ http_test_hpack (vlib_main_t *vm)
 
   u32 name_len, value_len;
   hpack_dynamic_table_t table;
+  u8 never_index;
 
   _hpack_dynamic_table_init (&table, 128);
 
-#define TEST(i, e_name, e_value, dt_size)                                     \
-  vec_validate (input, sizeof (i) - 2);                                       \
-  memcpy (input, i, sizeof (i) - 1);                                          \
-  pos = input;                                                                \
-  vec_validate_init_empty (buf, 63, 0);                                       \
-  bp = buf;                                                                   \
-  blen = vec_len (buf);                                                       \
-  rv = _hpack_decode_header (&pos, vec_end (input), &bp, &blen, &name_len,    \
-			     &value_len, &table);                             \
-  len = vec_len (buf) - blen;                                                 \
-  HTTP_TEST ((rv == HTTP2_ERROR_NO_ERROR && table.used == dt_size &&          \
-	      name_len == strlen (e_name) && value_len == strlen (e_value) && \
-	      !memcmp (buf, e_name, name_len) &&                              \
-	      !memcmp (buf + name_len, e_value, value_len) &&                 \
-	      vec_len (buf) == (blen + name_len + value_len) &&               \
-	      pos == vec_end (input) && bp == buf + name_len + value_len),    \
-	     "%U is decoded as '%U: %U'", format_hex_bytes, input,            \
-	     vec_len (input), format_http_bytes, buf, name_len,               \
-	     format_http_bytes, buf + name_len, value_len);                   \
-  vec_free (input);                                                           \
+#define TEST(i, e_name, e_value, dt_size, e_never_index)                                           \
+  vec_validate (input, sizeof (i) - 2);                                                            \
+  memcpy (input, i, sizeof (i) - 1);                                                               \
+  pos = input;                                                                                     \
+  vec_validate_init_empty (buf, 63, 0);                                                            \
+  bp = buf;                                                                                        \
+  blen = vec_len (buf);                                                                            \
+  never_index = 0;                                                                                 \
+  rv = _hpack_decode_header (&pos, vec_end (input), &bp, &blen, &name_len, &value_len, &table,     \
+			     &never_index);                                                        \
+  len = vec_len (buf) - blen;                                                                      \
+  HTTP_TEST ((rv == HPACK_ERROR_NONE && table.used == (dt_size) && name_len == strlen (e_name) &&  \
+	      value_len == strlen (e_value) && !memcmp (buf, e_name, name_len) &&                  \
+	      !memcmp (buf + name_len, e_value, value_len) &&                                      \
+	      vec_len (buf) == (blen + name_len + value_len) && pos == vec_end (input) &&          \
+	      bp == buf + name_len + value_len && (e_never_index) == never_index),                 \
+	     "%U is decoded as '%U: %U'", format_hex_bytes, input, vec_len (input),                \
+	     format_http_bytes, buf, name_len, format_http_bytes, buf + name_len, value_len);      \
+  vec_free (input);                                                                                \
   vec_free (buf);
 
   /* C.2.1. Literal Header Field with Indexing */
   TEST ("\x40\x0A\x63\x75\x73\x74\x6F\x6D\x2D\x6B\x65\x79\x0D\x63\x75\x73\x74"
 	"\x6F\x6D\x2D\x68\x65\x61\x64\x65\x72",
-	"custom-key", "custom-header", 55);
+	"custom-key", "custom-header", 55, 0);
   /* C.2.2. Literal Header Field without Indexing */
-  TEST ("\x04\x0C\x2F\x73\x61\x6D\x70\x6C\x65\x2F\x70\x61\x74\x68", ":path",
-	"/sample/path", 55);
+  TEST ("\x04\x0C\x2F\x73\x61\x6D\x70\x6C\x65\x2F\x70\x61\x74\x68", ":path", "/sample/path", 55, 0);
   /* C.2.3. Literal Header Field Never Indexed */
-  TEST ("\x10\x08\x70\x61\x73\x73\x77\x6F\x72\x64\x06\x73\x65\x63\x72\x65\x74",
-	"password", "secret", 55);
+  TEST ("\x10\x08\x70\x61\x73\x73\x77\x6F\x72\x64\x06\x73\x65\x63\x72\x65\x74", "password",
+	"secret", 55, 1);
   /* C.2.4. Indexed Header Field */
-  TEST ("\x82", ":method", "GET", 55);
-  TEST ("\xBE", "custom-key", "custom-header", 55);
+  TEST ("\x82", ":method", "GET", 55, 0);
+  TEST ("\xBE", "custom-key", "custom-header", 55, 0);
   /* Literal Header Field with Indexing - enough space in dynamic table */
-  TEST ("\x41\x0F\x77\x77\x77\x2E\x65\x78\x61\x6D\x70\x6C\x65\x2E\x63\x6F\x6D",
-	":authority", "www.example.com", 112);
+  TEST ("\x41\x0F\x77\x77\x77\x2E\x65\x78\x61\x6D\x70\x6C\x65\x2E\x63\x6F\x6D", ":authority",
+	"www.example.com", 112, 0);
   /* verification */
-  TEST ("\xBE", ":authority", "www.example.com", 112);
-  TEST ("\xBF", "custom-key", "custom-header", 112);
+  TEST ("\xBE", ":authority", "www.example.com", 112, 0);
+  TEST ("\xBF", "custom-key", "custom-header", 112, 0);
   /* Literal Header Field with Indexing - eviction */
-  TEST ("\x58\x08\x6E\x6F\x2D\x63\x61\x63\x68\x65", "cache-control",
-	"no-cache", 110);
+  TEST ("\x58\x08\x6E\x6F\x2D\x63\x61\x63\x68\x65", "cache-control", "no-cache", 110, 0);
   /* verification */
-  TEST ("\xBE", "cache-control", "no-cache", 110);
-  TEST ("\xBF", ":authority", "www.example.com", 110);
+  TEST ("\xBE", "cache-control", "no-cache", 110, 0);
+  TEST ("\xBF", ":authority", "www.example.com", 110, 0);
   /* Literal Header Field with Indexing - eviction */
   TEST ("\x40\x0A\x63\x75\x73\x74\x6F\x6D\x2D\x6B\x65\x79\x0D\x63\x75\x73\x74"
 	"\x6F\x6D\x2D\x68\x65\x61\x64\x65\x72",
-	"custom-key", "custom-header", 108);
+	"custom-key", "custom-header", 108, 0);
   /* verification */
-  TEST ("\xBE", "custom-key", "custom-header", 108);
-  TEST ("\xBF", "cache-control", "no-cache", 108);
+  TEST ("\xBE", "custom-key", "custom-header", 108, 0);
+  TEST ("\xBF", "cache-control", "no-cache", 108, 0);
   /* Literal Header Field with Indexing - eviction */
-  TEST ("\x41\x0F\x77\x77\x77\x2E\x65\x78\x61\x6D\x70\x6C\x65\x2E\x63\x6F\x6D",
-	":authority", "www.example.com", 112);
+  TEST ("\x41\x0F\x77\x77\x77\x2E\x65\x78\x61\x6D\x70\x6C\x65\x2E\x63\x6F\x6D", ":authority",
+	"www.example.com", 112, 0);
   /* verification */
-  TEST ("\xBE", ":authority", "www.example.com", 112);
-  TEST ("\xBF", "custom-key", "custom-header", 112);
+  TEST ("\xBE", ":authority", "www.example.com", 112, 0);
+  TEST ("\xBF", "custom-key", "custom-header", 112, 0);
   /* Literal Header Field with Indexing - eviction with reference */
-  TEST ("\x7F\x00\x0C\x63\x75\x73\x74\x6F\x6D\x2D\x76\x61\x6C\x75\x65",
-	"custom-key", "custom-value", 111);
+  TEST ("\x7F\x00\x0C\x63\x75\x73\x74\x6F\x6D\x2D\x76\x61\x6C\x75\x65", "custom-key",
+	"custom-value", 111, 0);
   /* verification */
-  TEST ("\xBE", "custom-key", "custom-value", 111);
-  TEST ("\xBF", ":authority", "www.example.com", 111);
+  TEST ("\xBE", "custom-key", "custom-value", 111, 0);
+  TEST ("\xBF", ":authority", "www.example.com", 111, 0);
 #undef TEST
 
   _hpack_dynamic_table_free (&table);
@@ -955,6 +1171,49 @@ http_test_hpack (vlib_main_t *vm)
     &table);
   _hpack_dynamic_table_free (&table);
   HTTP_TEST ((result == 0), "request with Huffman Coding (result=%d)", result);
+
+  vlib_cli_output (vm, "hpack_parse_response");
+
+  /* C.5. Response Examples without Huffman Coding */
+  _hpack_dynamic_table_init (&table, 256);
+  result = http_test_parse_response (
+    http_token_lit (
+      "\x48\x03\x33\x30\x32\x58\x07\x70\x72\x69\x76\x61\x74\x65"
+      "\x61\x1D\x4D\x6F\x6E\x2C\x20\x32\x31\x20\x4F\x63\x74\x20\x32\x30\x31"
+      "\x33\x20\x32\x30\x3A\x31\x33\x3A\x32\x31\x20\x47\x4D\x54\x6E\x17\x68"
+      "\x74\x74\x70\x73\x3A\x2F\x2F\x77\x77\x77\x2E\x65\x78\x61\x6D\x70\x6C"
+      "\x65\x2E\x63\x6F\x6D"),
+    http_token_lit ("\x48\x03\x33\x30\x37\xC1\xC0\xBF"),
+    http_token_lit (
+      "\x88\xC1\x61\x1D\x4D\x6F\x6E\x2C\x20\x32\x31\x20\x4F\x63\x74\x20\x32"
+      "\x30\x31\x33\x20\x32\x30\x3A\x31\x33\x3A\x32\x32\x20\x47\x4D\x54\xC0"
+      "\x5A\x04\x67\x7A\x69\x70\x77\x38\x66\x6F\x6F\x3D\x41\x53\x44\x4A\x4B"
+      "\x48\x51\x4B\x42\x5A\x58\x4F\x51\x57\x45\x4F\x50\x49\x55\x41\x58\x51"
+      "\x57\x45\x4F\x49\x55\x3B\x20\x6D\x61\x78\x2D\x61\x67\x65\x3D\x33\x36"
+      "\x30\x30\x3B\x20\x76\x65\x72\x73\x69\x6F\x6E\x3D\x31"),
+    &table);
+  _hpack_dynamic_table_free (&table);
+  HTTP_TEST ((result == 0), "response without Huffman Coding (result=%d)",
+	     result);
+
+  /* C.6. Response Examples with Huffman Coding */
+  _hpack_dynamic_table_init (&table, 256);
+  result = http_test_parse_response (
+    http_token_lit ("\x48\x82\x64\x02\x58\x85\xAE\xC3\x77\x1A\x4B\x61\x96\xD0"
+		    "\x7A\xBE\x94\x10\x54\xD4\x44\xA8\x20\x05\x95\x04\x0B\x81"
+		    "\x66\xE0\x82\xA6\x2D\x1B\xFF\x6E\x91\x9D\x29\xAD\x17\x18"
+		    "\x63\xC7\x8F\x0B\x97\xC8\xE9\xAE\x82\xAE\x43\xD3"),
+    http_token_lit ("\x48\x83\x64\x0E\xFF\xC1\xC0\xBF"),
+    http_token_lit (
+      "\x88\xC1\x61\x96\xD0\x7A\xBE\x94\x10\x54\xD4\x44\xA8\x20\x05\x95\x04"
+      "\x0B\x81\x66\xE0\x84\xA6\x2D\x1B\xFF\xC0\x5A\x83\x9B\xD9\xAB\x77\xAD"
+      "\x94\xE7\x82\x1D\xD7\xF2\xE6\xC7\xB3\x35\xDF\xDF\xCD\x5B\x39\x60\xD5"
+      "\xAF\x27\x08\x7F\x36\x72\xC1\xAB\x27\x0F\xB5\x29\x1F\x95\x87\x31\x60"
+      "\x65\xC0\x03\xED\x4E\xE5\xB1\x06\x3D\x50\x07"),
+    &table);
+  _hpack_dynamic_table_free (&table);
+  HTTP_TEST ((result == 0), "response with Huffman Coding (result=%d)",
+	     result);
 
   vlib_cli_output (vm, "hpack_serialize_response");
 
@@ -1013,10 +1272,76 @@ http_test_hpack (vlib_main_t *vm)
   HTTP_TEST ((vec_len (buf) == (sizeof (expected2) - 1) &&
 	      !memcmp (buf, expected2, sizeof (expected2) - 1)),
 	     "response encoded as %U", format_hex_bytes, buf, vec_len (buf));
-  vec_free (buf);
+  vec_reset_length (buf);
   vec_free (headers_buf);
-  vec_free (server_name);
   vec_free (date);
+
+  vlib_cli_output (vm, "hpack_serialize_request");
+
+  hpack_request_control_data_t req_cd;
+  u8 *authority, *path;
+
+  static void (*_hpack_serialize_request) (
+    u8 * app_headers, u32 app_headers_len,
+    hpack_request_control_data_t * control_data, u8 * *dst);
+
+  _hpack_serialize_request =
+    vlib_get_plugin_symbol ("http_plugin.so", "hpack_serialize_request");
+
+  authority = format (0, "www.example.com");
+  path = format (0, "/");
+
+  vec_validate (buf, 127);
+  vec_reset_length (buf);
+
+  req_cd.method = HTTP_REQ_GET;
+  req_cd.parsed_bitmap = HPACK_PSEUDO_HEADER_SCHEME_PARSED;
+  req_cd.scheme = HTTP_URL_SCHEME_HTTP;
+  req_cd.parsed_bitmap |= HPACK_PSEUDO_HEADER_PATH_PARSED;
+  req_cd.path = path;
+  req_cd.path_len = vec_len (path);
+  req_cd.parsed_bitmap |= HPACK_PSEUDO_HEADER_AUTHORITY_PARSED;
+  req_cd.authority = authority;
+  req_cd.authority_len = vec_len (authority);
+  req_cd.user_agent_len = 0;
+  req_cd.content_len = HPACK_ENCODER_SKIP_CONTENT_LEN;
+  u8 expected3[] =
+    "\x82\x86\x84\x01\x8C\xF1\xE3\xC2\xE5\xF2\x3A\x6B\xA0\xAB\x90\xF4\xFF";
+  _hpack_serialize_request (0, 0, &req_cd, &buf);
+  HTTP_TEST ((vec_len (buf) == (sizeof (expected3) - 1) &&
+	      !memcmp (buf, expected3, sizeof (expected3) - 1)),
+	     "request encoded as %U", format_hex_bytes, buf, vec_len (buf));
+  vec_reset_length (buf);
+  vec_free (authority);
+  vec_free (path);
+  memset (&req_cd, 0, sizeof (req_cd));
+
+  authority = format (0, "example.org:123");
+
+  req_cd.method = HTTP_REQ_CONNECT;
+  req_cd.parsed_bitmap |= HPACK_PSEUDO_HEADER_AUTHORITY_PARSED;
+  req_cd.authority = authority;
+  req_cd.authority_len = vec_len (authority);
+  req_cd.user_agent = server_name;
+  req_cd.user_agent_len = vec_len (server_name);
+  req_cd.content_len = HPACK_ENCODER_SKIP_CONTENT_LEN;
+
+  vec_validate (headers_buf, 127);
+  http_init_headers_ctx (&headers, headers_buf, vec_len (headers_buf));
+  http_add_custom_header (&headers, http_token_lit ("sandwich"),
+			  http_token_lit ("spam"));
+
+  u8 expected4[] =
+    "\x02\x07\x43\x4F\x4E\x4E\x45\x43\x54\x01\x8B\x2F\x91\xD3\x5D\x05\x5C\xF6"
+    "\x4D\x70\x22\x67\x0F\x2B\x8B\x9D\x29\xAD\x4B\x6A\x32\x54\x49\x50\x94\x7f"
+    "\x00\x86\x40\xEA\x93\xC1\x89\x3F\x83\x45\x63\xA7";
+  _hpack_serialize_request (headers_buf, headers.tail_offset, &req_cd, &buf);
+  HTTP_TEST ((vec_len (buf) == (sizeof (expected4) - 1) &&
+	      !memcmp (buf, expected4, sizeof (expected4) - 1)),
+	     "request encoded as %U", format_hex_bytes, buf, vec_len (buf));
+  vec_free (buf);
+  vec_free (server_name);
+  vec_free (authority);
 
   return 0;
 }
@@ -1032,15 +1357,15 @@ http_test_h2_frame (vlib_main_t *vm)
 
   vlib_cli_output (vm, "http2_frame_read_settings");
 
-  static http2_error_t (*_http2_frame_read_settings) (
-    http2_conn_settings_t * settings, u8 * payload, u32 payload_len);
+  static http2_error_t (*_http2_frame_read_settings) (http_conn_settings_t * settings, u8 * payload,
+						      u32 payload_len);
 
   _http2_frame_read_settings =
     vlib_get_plugin_symbol ("http_plugin.so", "http2_frame_read_settings");
 
   http2_error_t rv;
   http2_frame_header_t fh = { 0 };
-  http2_conn_settings_t conn_settings = http2_default_conn_settings;
+  http_conn_settings_t conn_settings = http2_default_conn_settings;
 
   u8 settings[] = { 0x0, 0x0, 0x12, 0x4, 0x0, 0x0,  0x0, 0x0, 0x0,
 		    0x0, 0x3, 0x0,  0x0, 0x0, 0x64, 0x0, 0x4, 0x40,
@@ -1152,7 +1477,7 @@ http_test_h2_frame (vlib_main_t *vm)
 		      0x0, 0x5, 0x0, 0x0, 0x0, 0x01 };
   _http2_frame_header_read (rst_stream, &fh);
   HTTP_TEST ((fh.flags == 0 && fh.type == HTTP2_FRAME_TYPE_RST_STREAM &&
-	      fh.stream_id == 5 && fh.length == 4),
+	      clib_net_to_host_u32 (fh.stream_id) == 5 && fh.length == 4),
 	     "frame identified as RST_STREAM");
 
   rv = _http2_frame_read_rst_stream (
@@ -1169,7 +1494,7 @@ http_test_h2_frame (vlib_main_t *vm)
   _http2_frame_write_rst_stream =
     vlib_get_plugin_symbol ("http_plugin.so", "http2_frame_write_rst_stream");
 
-  _http2_frame_write_rst_stream (HTTP2_ERROR_PROTOCOL_ERROR, 5, &buf);
+  _http2_frame_write_rst_stream (HTTP2_ERROR_PROTOCOL_ERROR, clib_host_to_net_u32 (5), &buf);
   HTTP_TEST ((vec_len (buf) == sizeof (rst_stream) &&
 	      !memcmp (buf, rst_stream, sizeof (rst_stream))),
 	     "RST_STREAM frame written");
@@ -1206,7 +1531,7 @@ http_test_h2_frame (vlib_main_t *vm)
   _http2_frame_write_goaway =
     vlib_get_plugin_symbol ("http_plugin.so", "http2_frame_write_goaway");
 
-  _http2_frame_write_goaway (HTTP2_ERROR_INTERNAL_ERROR, 5, &buf);
+  _http2_frame_write_goaway (HTTP2_ERROR_INTERNAL_ERROR, clib_host_to_net_u32 (5), &buf);
   HTTP_TEST ((vec_len (buf) == sizeof (goaway) &&
 	      !memcmp (buf, goaway, sizeof (goaway))),
 	     "GOAWAY frame written");
@@ -1229,9 +1554,8 @@ http_test_h2_frame (vlib_main_t *vm)
 		   0xab, 0xb8, 0x15, 0xc1, 0x53, 0x3,  0x2a, 0x2f, 0x2a };
 
   _http2_frame_header_read (headers, &fh);
-  HTTP_TEST ((fh.flags ==
-		(HTTP2_FRAME_FLAG_END_HEADERS | HTTP2_FRAME_FLAG_END_STREAM) &&
-	      fh.type == HTTP2_FRAME_TYPE_HEADERS && fh.stream_id == 3 &&
+  HTTP_TEST ((fh.flags == (HTTP2_FRAME_FLAG_END_HEADERS | HTTP2_FRAME_FLAG_END_STREAM) &&
+	      fh.type == HTTP2_FRAME_TYPE_HEADERS && clib_net_to_host_u32 (fh.stream_id) == 3 &&
 	      fh.length == 40),
 	     "frame identified as HEADERS");
 
@@ -1250,8 +1574,8 @@ http_test_h2_frame (vlib_main_t *vm)
     "http_plugin.so", "http2_frame_write_headers_header");
 
   u8 *p = http2_frame_header_alloc (&buf);
-  _http2_frame_write_headers_header (
-    40, 3, HTTP2_FRAME_FLAG_END_HEADERS | HTTP2_FRAME_FLAG_END_STREAM, p);
+  _http2_frame_write_headers_header (40, clib_host_to_net_u32 (3),
+				     HTTP2_FRAME_FLAG_END_HEADERS | HTTP2_FRAME_FLAG_END_STREAM, p);
   HTTP_TEST ((vec_len (buf) == HTTP2_FRAME_HEADER_SIZE &&
 	      !memcmp (buf, headers, HTTP2_FRAME_HEADER_SIZE)),
 	     "HEADERS frame header written");
@@ -1271,9 +1595,8 @@ http_test_h2_frame (vlib_main_t *vm)
 		0x6e, 0x6f, 0x74, 0x20, 0x66, 0x6f, 0x75, 0x6e, 0x64 };
 
   _http2_frame_header_read (data, &fh);
-  HTTP_TEST ((fh.flags == HTTP2_FRAME_FLAG_END_STREAM &&
-	      fh.type == HTTP2_FRAME_TYPE_DATA && fh.stream_id == 3 &&
-	      fh.length == 9),
+  HTTP_TEST ((fh.flags == HTTP2_FRAME_FLAG_END_STREAM && fh.type == HTTP2_FRAME_TYPE_DATA &&
+	      clib_net_to_host_u32 (fh.stream_id) == 3 && fh.length == 9),
 	     "frame identified as DATA");
 
   rv = _http2_frame_read_data (&d, &d_len, data + HTTP2_FRAME_HEADER_SIZE,
@@ -1291,11 +1614,833 @@ http_test_h2_frame (vlib_main_t *vm)
     vlib_get_plugin_symbol ("http_plugin.so", "http2_frame_write_data_header");
 
   p = http2_frame_header_alloc (&buf);
-  _http2_frame_write_data_header (9, 3, HTTP2_FRAME_FLAG_END_STREAM, p);
+  _http2_frame_write_data_header (9, clib_host_to_net_u32 (3), HTTP2_FRAME_FLAG_END_STREAM, p);
   HTTP_TEST ((vec_len (buf) == HTTP2_FRAME_HEADER_SIZE &&
 	      !memcmp (buf, data, HTTP2_FRAME_HEADER_SIZE)),
 	     "DATA frame header written");
   vec_free (buf);
+
+  return 0;
+}
+
+static int
+http_test_qpack (vlib_main_t *vm)
+{
+  vlib_cli_output (vm, "qpack_decode_header");
+
+  static hpack_error_t (*_qpack_decode_header) (u8 * *src, u8 * end, u8 * *buf, uword * buf_len,
+						u32 * name_len, u32 * value_len, void *decoder_ctx,
+						u8 *never_index);
+
+  _qpack_decode_header =
+    vlib_get_plugin_symbol ("http_plugin.so", "qpack_decode_header");
+
+  u8 *pos, *bp, *buf = 0, *input = 0;
+  uword blen;
+  u32 name_len, value_len;
+  hpack_error_t rv;
+  u8 never_index;
+
+#define TEST(i, e_name, e_value, e_never_index)                                                    \
+  vec_validate (input, sizeof (i) - 2);                                                            \
+  memcpy (input, i, sizeof (i) - 1);                                                               \
+  pos = input;                                                                                     \
+  vec_validate_init_empty (buf, 63, 0);                                                            \
+  bp = buf;                                                                                        \
+  blen = vec_len (buf);                                                                            \
+  never_index = 0;                                                                                 \
+  rv = _qpack_decode_header (&pos, vec_end (input), &bp, &blen, &name_len, &value_len, 0,          \
+			     &never_index);                                                        \
+  HTTP_TEST ((rv == HPACK_ERROR_NONE && name_len == strlen (e_name) &&                             \
+	      value_len == strlen (e_value) && !memcmp (buf, e_name, name_len) &&                  \
+	      !memcmp (buf + name_len, e_value, value_len) &&                                      \
+	      vec_len (buf) == (blen + name_len + value_len) && pos == vec_end (input) &&          \
+	      bp == buf + name_len + value_len && (e_never_index) == never_index),                 \
+	     "%U is decoded as '%U: %U'", format_hex_bytes, input, vec_len (input),                \
+	     format_http_bytes, buf, name_len, format_http_bytes, buf + name_len, value_len);      \
+  vec_free (input);                                                                                \
+  vec_free (buf);
+
+  /* literal field line with name reference, static table */
+  TEST ("\x51\x0B\x2F\x69\x6E\x64\x65\x78\x2E\x68\x74\x6D\x6C", ":path", "/index.html", 0);
+  /* literal field line with name reference, never indexed, static table */
+  TEST ("\x71\x0B\x2F\x69\x6E\x64\x65\x78\x2E\x68\x74\x6D\x6C", ":path", "/index.html", 1);
+  /* indexed field line, static table */
+  TEST ("\xC1", ":path", "/", 0);
+  /* literal field line with literal name */
+  TEST ("\x23\x61\x62\x63\x01\x5A", "abc", "Z", 0);
+  /* literal field line with literal name, never indexed */
+  TEST ("\x33\x61\x62\x63\x01\x5A", "abc", "Z", 1);
+
+  vlib_cli_output (vm, "qpack_parse_request");
+
+  static http3_error_t (*_qpack_parse_request) (
+    u8 * src, u32 src_len, u8 * dst, u32 dst_len,
+    hpack_request_control_data_t * control_data, http_field_line_t * *headers,
+    qpack_decoder_ctx_t * decoder_ctx);
+
+  _qpack_parse_request =
+    vlib_get_plugin_symbol ("http_plugin.so", "qpack_parse_request");
+
+  http3_error_t err;
+  http_field_line_t *headers = 0;
+  qpack_decoder_ctx_t decoder_ctx = {};
+  hpack_request_control_data_t req_control_data = {};
+  u8 req[] = { 0x00, 0x00, 0xD1, 0xD7, 0x50, 0x01, 0x61,
+	       0xC1, 0x23, 0x61, 0x62, 0x63, 0x01, 0x5A };
+  u16 parsed_bitmap =
+    HPACK_PSEUDO_HEADER_METHOD_PARSED | HPACK_PSEUDO_HEADER_SCHEME_PARSED |
+    HPACK_PSEUDO_HEADER_PATH_PARSED | HPACK_PSEUDO_HEADER_AUTHORITY_PARSED;
+
+  vec_validate_init_empty (buf, 254, 0);
+  err = _qpack_parse_request (req, 14, buf, vec_len (buf), &req_control_data,
+			      &headers, &decoder_ctx);
+  HTTP_TEST (
+    (err == HTTP3_ERROR_NO_ERROR &&
+     req_control_data.parsed_bitmap == parsed_bitmap &&
+     req_control_data.method == HTTP_REQ_GET &&
+     req_control_data.scheme == HTTP_URL_SCHEME_HTTPS &&
+     req_control_data.path_len == 1 && req_control_data.path[0] == '/' &&
+     req_control_data.authority_len == 1 &&
+     req_control_data.authority[0] == 'a' && vec_len (headers) == 1 &&
+     req_control_data.headers_len == 4 && headers[0].name_len == 3 &&
+     headers[0].value_len == 1 &&
+     !memcmp (req_control_data.headers + headers[0].name_offset, "abc", 3) &&
+     !memcmp (req_control_data.headers + headers[0].value_offset, "Z", 1)),
+    "decoder result: %U", format_http3_error, err);
+
+  vec_free (buf);
+  vec_free (headers);
+  memset (&decoder_ctx, 0, sizeof (decoder_ctx));
+
+  vlib_cli_output (vm, "qpack_parse_response");
+
+  static http3_error_t (*_qpack_parse_response) (
+    u8 * src, u32 src_len, u8 * dst, u32 dst_len,
+    hpack_response_control_data_t * control_data, http_field_line_t * *headers,
+    qpack_decoder_ctx_t * decoder_ctx);
+
+  _qpack_parse_response =
+    vlib_get_plugin_symbol ("http_plugin.so", "qpack_parse_response");
+
+  hpack_response_control_data_t resp_control_data = {};
+  u8 resp[] = { 0x00, 0x00, 0xD9 };
+
+  vec_validate_init_empty (buf, 63, 0);
+  err = _qpack_parse_response (resp, 3, buf, vec_len (buf), &resp_control_data,
+			       &headers, &decoder_ctx);
+  HTTP_TEST (
+    (err == HTTP3_ERROR_NO_ERROR &&
+     resp_control_data.parsed_bitmap == HPACK_PSEUDO_HEADER_STATUS_PARSED &&
+     resp_control_data.sc == HTTP_STATUS_OK && vec_len (headers) == 0),
+    "decoder result: %U", format_http3_error, err);
+  vec_free (buf);
+  vec_free (headers);
+
+  vlib_cli_output (vm, "qpack_encode_header");
+
+  static u8 *(*_qpack_encode_header) (u8 * dst, http_header_name_t name, const u8 *value,
+				      u32 value_len, u8 never_index);
+  _qpack_encode_header =
+    vlib_get_plugin_symbol ("http_plugin.so", "qpack_encode_header");
+
+  /* indexed field line, static table */
+  buf = _qpack_encode_header (buf, HTTP_HEADER_CACHE_CONTROL, (const u8 *) "no-cache", 8, 0);
+  HTTP_TEST ((vec_len (buf) == 1 && buf[0] == 0xE7),
+	     "'cache-control: no-cache' encoded as: %U", format_hex_bytes, buf,
+	     vec_len (buf));
+  vec_free (buf);
+
+  /* literal field line with name reference, static table */
+  u8 expected1[] = "\x56\x96\xD0\x7A\xBE\x94\x10\x54\xD4\x44\xA8\x20\x05\x95"
+		   "\x04\x0B\x81\x66\xE0\x82\xA6\x2D\x1B\xFF";
+  buf = _qpack_encode_header (buf, HTTP_HEADER_DATE, (const u8 *) "Mon, 21 Oct 2013 20:13:21 GMT",
+			      29, 0);
+  HTTP_TEST ((vec_len (buf) == (sizeof (expected1) - 1) &&
+	      !memcmp (buf, expected1, vec_len (buf))),
+	     "'date: Mon, 21 Oct 2013 20:13:21 GMT' encoded as: %U",
+	     format_hex_bytes, buf, vec_len (buf));
+  vec_free (buf);
+
+  /* literal field line with literal name */
+  u8 expected2[] = "\x2F\x01\x20\xC9\x39\x56\x42\x46\x9B\x51\x8D\xC1\xE4\x74"
+		   "\xD7\x41\x6F\x0C\x93\x97\xED\x49\xCC\x9F";
+  buf =
+    _qpack_encode_header (buf, HTTP_HEADER_CACHE_STATUS, (const u8 *) "ExampleCache; hit", 17, 0);
+  HTTP_TEST ((vec_len (buf) == (sizeof (expected2) - 1) && !memcmp (buf, expected2, vec_len (buf))),
+	     "'cache-status: ExampleCache; hit' encoded as: %U", format_hex_bytes, buf,
+	     vec_len (buf));
+  vec_free (buf);
+
+  /* literal field line with name reference, never indexed, static table */
+  u8 expected3[] = "\x76\x96\xD0\x7A\xBE\x94\x10\x54\xD4\x44\xA8\x20\x05\x95"
+		   "\x04\x0B\x81\x66\xE0\x82\xA6\x2D\x1B\xFF";
+  buf = _qpack_encode_header (buf, HTTP_HEADER_DATE, (const u8 *) "Mon, 21 Oct 2013 20:13:21 GMT",
+			      29, 1);
+  HTTP_TEST ((vec_len (buf) == (sizeof (expected3) - 1) && !memcmp (buf, expected3, vec_len (buf))),
+	     "'date: Mon, 21 Oct 2013 20:13:21 GMT' encoded as: %U", format_hex_bytes, buf,
+	     vec_len (buf));
+  vec_free (buf);
+
+  /* literal field line with literal name, never indexed */
+  u8 expected4[] = "\x3F\x01\x20\xC9\x39\x56\x42\x46\x9B\x51\x8D\xC1\xE4\x74"
+		   "\xD7\x41\x6F\x0C\x93\x97\xED\x49\xCC\x9F";
+  buf =
+    _qpack_encode_header (buf, HTTP_HEADER_CACHE_STATUS, (const u8 *) "ExampleCache; hit", 17, 1);
+  HTTP_TEST ((vec_len (buf) == (sizeof (expected4) - 1) && !memcmp (buf, expected4, vec_len (buf))),
+	     "'cache-status: ExampleCache; hit' encoded as: %U", format_hex_bytes, buf,
+	     vec_len (buf));
+  vec_free (buf);
+
+  vlib_cli_output (vm, "qpack_encode_custom_header");
+
+  static u8 *(*_qpack_encode_custom_header) (u8 * dst, const u8 *name, u32 name_len,
+					     const u8 *value, u32 value_len, u8 never_index);
+  _qpack_encode_custom_header =
+    vlib_get_plugin_symbol ("http_plugin.so", "qpack_encode_custom_header");
+
+  u8 expected5[] = "\x2E\x40\xEA\x93\xC1\x89\x3F\x83\x45\x63\xA7";
+  buf = _qpack_encode_custom_header (buf, (const u8 *) "sandwich", 8, (const u8 *) "spam", 4, 0);
+  HTTP_TEST ((vec_len (buf) == (sizeof (expected5) - 1) && !memcmp (buf, expected5, vec_len (buf))),
+	     "'sandwich: spam' encoded as: %U", format_hex_bytes, buf, vec_len (buf));
+  vec_free (buf);
+
+  u8 expected6[] = "\x3E\x40\xEA\x93\xC1\x89\x3F\x83\x45\x63\xA7";
+  buf = _qpack_encode_custom_header (buf, (const u8 *) "sandwich", 8, (const u8 *) "spam", 4, 1);
+  HTTP_TEST ((vec_len (buf) == (sizeof (expected6) - 1) && !memcmp (buf, expected6, vec_len (buf))),
+	     "'sandwich: spam' encoded as: %U", format_hex_bytes, buf, vec_len (buf));
+  vec_free (buf);
+
+  vlib_cli_output (vm, "qpack_serialize_response");
+
+  static void (*_qpack_serialize_response) (
+    u8 * app_headers, u32 app_headers_len,
+    hpack_response_control_data_t * control_data, u8 * *dst);
+  _qpack_serialize_response =
+    vlib_get_plugin_symbol ("http_plugin.so", "qpack_serialize_response");
+
+  u8 *server_name = format (0, "http unit tests");
+  u8 *date = format (0, "Mon, 21 Oct 2013 20:13:21 GMT");
+
+  memset (&resp_control_data, 0, sizeof (resp_control_data));
+  vec_validate_init_empty (buf, 127, 0xFF);
+  vec_reset_length (buf);
+  resp_control_data.sc = HTTP_STATUS_GATEWAY_TIMEOUT;
+  resp_control_data.server_name = server_name;
+  resp_control_data.server_name_len = vec_len (server_name);
+  resp_control_data.date = date;
+  resp_control_data.date_len = vec_len (date);
+  u8 expected7[] = "\x00\x00\x5F\x09\x03\x35\x30\x34\x5F\x4D\x8B\x9D\x29\xAD\x4B\x6A\x32\x54"
+		   "\x49\x50\x94\x7F\x56\x96\xD0\x7A\xBE\x94\x10\x54\xD4\x44\xA8\x20\x05\x95"
+		   "\x04\x0B\x81\x66\xE0\x82\xA6\x2D\x1B\xFF\xC4";
+  _qpack_serialize_response (0, 0, &resp_control_data, &buf);
+  HTTP_TEST ((vec_len (buf) == (sizeof (expected7) - 1) && !memcmp (buf, expected7, vec_len (buf))),
+	     "response encoded as: %U", format_hex_bytes, buf, vec_len (buf));
+  vec_free (buf);
+
+  resp_control_data.sc = HTTP_STATUS_OK;
+  resp_control_data.content_len = 1024;
+  http_headers_ctx_t headers_ctx;
+  u8 *headers_buf = 0;
+  vec_validate_init_empty (headers_buf, 127, 0xFF);
+  http_init_headers_ctx (&headers_ctx, headers_buf, vec_len (headers_buf));
+  http_add_header (&headers_ctx, HTTP_HEADER_CONTENT_TYPE,
+		   http_token_lit ("text/plain"));
+  http_add_header (&headers_ctx, HTTP_HEADER_CACHE_STATUS,
+		   http_token_lit ("ExampleCache; hit"));
+  http_add_custom_header (&headers_ctx, http_token_lit ("sandwich"),
+			  http_token_lit ("spam"));
+  u8 expected8[] = "\x00\x00\xD9\x5F\x4D\x8B\x9D\x29\xAD\x4B\x6A\x32\x54\x49\x50\x94\x7F\x56"
+		   "\x96\xD0\x7A\xBE\x94\x10\x54\xD4\x44\xA8\x20\x05\x95\x04\x0B\x81\x66\xE0"
+		   "\x82\xA6\x2D\x1B\xFF\x54\x83\x08\x04\xD7\xF5\x2F\x01\x20\xC9\x39\x56\x42"
+		   "\x46\x9B\x51\x8D\xC1\xE4\x74\xD7\x41\x6F\x0C\x93\x97\xED\x49\xCC\x9F\x2E"
+		   "\x40\xEA\x93\xC1\x89\x3F\x83\x45\x63\xA7";
+  _qpack_serialize_response (headers_buf, headers_ctx.tail_offset,
+			     &resp_control_data, &buf);
+  HTTP_TEST ((vec_len (buf) == (sizeof (expected8) - 1) && !memcmp (buf, expected8, vec_len (buf))),
+	     "response encoded as: %U", format_hex_bytes, buf, vec_len (buf));
+  vec_free (headers_buf);
+  vec_free (buf);
+  vec_free (date);
+
+  vlib_cli_output (vm, "qpack_serialize_request");
+
+  static void (*_qpack_serialize_request) (
+    u8 * app_headers, u32 app_headers_len,
+    hpack_request_control_data_t * control_data, u8 * *dst);
+  _qpack_serialize_request =
+    vlib_get_plugin_symbol ("http_plugin.so", "qpack_serialize_request");
+
+  u8 *authority = format (0, "www.example.com");
+  u8 *path = format (0, "/");
+  memset (&req_control_data, 0, sizeof (req_control_data));
+  vec_validate_init_empty (headers_buf, 127, 0xFF);
+  req_control_data.method = HTTP_REQ_GET;
+  req_control_data.parsed_bitmap = HPACK_PSEUDO_HEADER_SCHEME_PARSED;
+  req_control_data.scheme = HTTP_URL_SCHEME_HTTPS;
+  req_control_data.parsed_bitmap |= HPACK_PSEUDO_HEADER_PATH_PARSED;
+  req_control_data.path = path;
+  req_control_data.path_len = vec_len (path);
+  req_control_data.parsed_bitmap |= HPACK_PSEUDO_HEADER_AUTHORITY_PARSED;
+  req_control_data.authority = authority;
+  req_control_data.authority_len = vec_len (authority);
+  req_control_data.user_agent_len = 0;
+  req_control_data.content_len = HPACK_ENCODER_SKIP_CONTENT_LEN;
+  u8 expected9[] = "\x00\x00\xD1\xD7\xC1\x50\x8C\xF1\xE3\xC2\xE5\xF2\x3A\x6B"
+		   "\xA0\xAB\x90\xF4\xFF";
+  _qpack_serialize_request (0, 0, &req_control_data, &buf);
+  HTTP_TEST ((vec_len (buf) == (sizeof (expected9) - 1) && !memcmp (buf, expected9, vec_len (buf))),
+	     "request encoded as: %U", format_hex_bytes, buf, vec_len (buf));
+  vec_free (buf);
+  vec_free (authority);
+  vec_free (path);
+
+  authority = format (0, "example.org:123");
+  memset (&req_control_data, 0, sizeof (req_control_data));
+  vec_validate_init_empty (headers_buf, 127, 0xFF);
+  req_control_data.method = HTTP_REQ_CONNECT;
+  req_control_data.parsed_bitmap |= HPACK_PSEUDO_HEADER_AUTHORITY_PARSED;
+  req_control_data.authority = authority;
+  req_control_data.authority_len = vec_len (authority);
+  req_control_data.user_agent = server_name;
+  req_control_data.user_agent_len = vec_len (server_name);
+  req_control_data.content_len = HPACK_ENCODER_SKIP_CONTENT_LEN;
+  vec_validate (headers_buf, 127);
+  http_init_headers_ctx (&headers_ctx, headers_buf, vec_len (headers_buf));
+  http_add_custom_header (&headers_ctx, http_token_lit ("sandwich"),
+			  http_token_lit ("spam"));
+  u8 expected10[] = "\x00\x00\xCF\x50\x8B\x2F\x91\xD3\x5D\x05\x5C\xF6\x4D\x70\x22\x67\x5F\x50"
+		    "\x8B\x9D\x29\xAD\x4B\x6A\x32\x54\x49\x50\x94\x7f\x2E\x40\xEA\x93\xC1\x89"
+		    "\x3F\x83\x45\x63\xA7";
+  _qpack_serialize_request (headers_buf, headers_ctx.tail_offset,
+			    &req_control_data, &buf);
+  HTTP_TEST (
+    (vec_len (buf) == (sizeof (expected10) - 1) && !memcmp (buf, expected10, vec_len (buf))),
+    "request encoded as: %U", format_hex_bytes, buf, vec_len (buf));
+
+  vec_free (server_name);
+  vec_free (buf);
+  vec_free (authority);
+
+  return 0;
+}
+
+static int
+http_test_h3_frame (vlib_main_t *vm)
+{
+  vlib_cli_output (vm, "http3_frame_header_read");
+
+  static http3_error_t (*_http3_frame_header_read) (
+    u8 * src, u64 src_len, http3_stream_type_t stream_type,
+    http3_frame_header_t * fh);
+  _http3_frame_header_read =
+    vlib_get_plugin_symbol ("http_plugin.so", "http3_frame_header_read");
+
+  http3_error_t rv;
+  http3_frame_header_t fh = {};
+  u8 data[] = {
+    0x00, 0x09, 0x6e, 0x6f, 0x74, 0x20, 0x66, 0x6f, 0x75, 0x6e, 0x64,
+  };
+  rv = _http3_frame_header_read (data, sizeof (data),
+				 HTTP3_STREAM_TYPE_REQUEST, &fh);
+  HTTP_TEST ((rv == HTTP3_ERROR_NO_ERROR && fh.type == HTTP3_FRAME_TYPE_DATA &&
+	      fh.length == 9 && fh.payload[0] == data[2]),
+	     "frame identified as DATA");
+
+  rv = _http3_frame_header_read (data, 1, HTTP3_STREAM_TYPE_REQUEST, &fh);
+  HTTP_TEST ((rv == HTTP3_ERROR_INCOMPLETE), "frame is incomplete (rv=%d)",
+	     rv);
+
+  rv = _http3_frame_header_read (data, sizeof (data),
+				 HTTP3_STREAM_TYPE_CONTROL, &fh);
+  HTTP_TEST ((rv == HTTP3_ERROR_FRAME_UNEXPECTED),
+	     "frame is on wrong stream (rv=0x%04x)", rv);
+
+  vlib_cli_output (vm, "http3_frame_header_write");
+
+  u8 header_buf[HTTP3_FRAME_HEADER_MAX_LEN] = {};
+  u8 header_len =
+    http3_frame_header_write (HTTP3_FRAME_TYPE_DATA, 9, header_buf);
+  HTTP_TEST ((header_len == 2 && !memcmp (header_buf, data, header_len)),
+	     "DATA frame header written: %U", format_http_bytes, header_buf,
+	     header_len);
+
+  vlib_cli_output (vm, "http3_frame_goaway_read");
+
+  static http3_error_t (*_http3_frame_goaway_read) (u8 * payload, u64 len,
+						    u64 * stream_or_push_id);
+  _http3_frame_goaway_read =
+    vlib_get_plugin_symbol ("http_plugin.so", "http3_frame_goaway_read");
+
+  u8 goaway[] = {
+    0x07, 0x02, 0x7B, 0xBD, 0xFE,
+  };
+  u64 stream_id;
+  rv = _http3_frame_header_read (goaway, 4, HTTP3_STREAM_TYPE_CONTROL, &fh);
+  HTTP_TEST ((rv == HTTP3_ERROR_NO_ERROR &&
+	      fh.type == HTTP3_FRAME_TYPE_GOAWAY && fh.length == 2 &&
+	      fh.payload[0] == goaway[2]),
+	     "frame identified as GOAWAY");
+  rv = _http3_frame_goaway_read (fh.payload, fh.length, &stream_id);
+  HTTP_TEST ((rv == HTTP3_ERROR_NO_ERROR && stream_id == 15293),
+	     "GOAWAY stream ID %lu (rv=0x%04x)", stream_id, rv);
+
+  rv = _http3_frame_goaway_read (fh.payload, 1, &stream_id);
+  HTTP_TEST ((rv == HTTP3_ERROR_FRAME_ERROR),
+	     "GOAWAY frame payload is corrupted (rv=0x%04x)", rv);
+
+  rv = _http3_frame_goaway_read (fh.payload, 3, &stream_id);
+  HTTP_TEST ((rv == HTTP3_ERROR_FRAME_ERROR),
+	     "GOAWAY frame payload has extra bytes (rv=0x%04x)", rv);
+
+  vlib_cli_output (vm, "http3_frame_goaway_write");
+  static void (*_http3_frame_goaway_write) (u64 stream_or_push_id, u8 * *dst);
+  _http3_frame_goaway_write =
+    vlib_get_plugin_symbol ("http_plugin.so", "http3_frame_goaway_write");
+
+  u8 *buf = 0;
+  _http3_frame_goaway_write (15293, &buf);
+  HTTP_TEST ((vec_len (buf) == 4 && !memcmp (buf, goaway, 4)),
+	     "GOAWAY frame written: %U", format_hex_bytes, buf, vec_len (buf));
+  vec_reset_length (buf);
+
+  vlib_cli_output (vm, "http3_frame_settings_read");
+
+  static http3_error_t (*_http3_frame_settings_read) (u8 * payload, u64 len,
+						      http_conn_settings_t * settings);
+
+  _http3_frame_settings_read =
+    vlib_get_plugin_symbol ("http_plugin.so", "http3_frame_settings_read");
+
+  http_conn_settings_t h3_settings = {};
+  u8 settings[] = {
+    0x04, 0x04, 0x07, 0x05, 0x08, 0x01, 0x33, 0x02,
+  };
+  rv = _http3_frame_header_read (settings, 6, HTTP3_STREAM_TYPE_CONTROL, &fh);
+  HTTP_TEST ((rv == HTTP3_ERROR_NO_ERROR &&
+	      fh.type == HTTP3_FRAME_TYPE_SETTINGS && fh.length == 4 &&
+	      fh.payload[0] == settings[2]),
+	     "frame identified as SETTINGS");
+  rv = _http3_frame_settings_read (fh.payload, fh.length, &h3_settings);
+  HTTP_TEST (
+    (rv == HTTP3_ERROR_NO_ERROR && h3_settings.qpack_blocked_streams == 5 &&
+     h3_settings.enable_connect_protocol == 1 &&
+     h3_settings.h3_datagram == 0 && h3_settings.max_field_section_size == 0 &&
+     h3_settings.qpack_max_table_capacity == 0),
+    "SETTINGS frame payload parsed (rv=0x%04x)", rv);
+  rv = _http3_frame_settings_read (fh.payload, 6, &h3_settings);
+  HTTP_TEST ((rv == HTTP3_ERROR_SETTINGS_ERROR),
+	     "invalid setting value (rv=0x%04x)", rv);
+
+  vlib_cli_output (vm, "http3_frame_settings_write");
+
+  static void (*_http3_frame_settings_write) (http_conn_settings_t * settings, u8 * *dst);
+  _http3_frame_settings_write =
+    vlib_get_plugin_symbol ("http_plugin.so", "http3_frame_settings_write");
+  h3_settings = http3_default_conn_settings;
+  h3_settings.enable_connect_protocol = 1;
+  h3_settings.qpack_blocked_streams = 5;
+  _http3_frame_settings_write (&h3_settings, &buf);
+  HTTP_TEST ((vec_len (buf) == 6 && !memcmp (buf, settings, 6)),
+	     "SETTINGS frame written: %U", format_hex_bytes, buf,
+	     vec_len (buf));
+
+  vec_free (buf);
+  return 0;
+}
+
+static int
+http_test_http_lookup_header_name (vlib_main_t *vm)
+{
+  http_header_name_t name;
+
+#define _(sym, str_canonical, str_lower, hpack_index, flags)                                       \
+  name = http_lookup_header_name (http_token_lit (str_canonical));                                 \
+  if (name != HTTP_HEADER_##sym)                                                                   \
+    {                                                                                              \
+      vlib_cli_output (vm, "FAIL:%d: %s != %u", __LINE__, str_lower, name);                        \
+      return 1;                                                                                    \
+    }
+  foreach_http_header_name
+#undef _
+
+    vlib_cli_output (vm, "PASS:%d: http_lookup_header_name", __LINE__);
+  return 0;
+}
+
+static int
+http_test_http_headers_rx_to_tx (vlib_main_t *vm)
+{
+  const char buf[] = "daTe: Wed, 15 Jan 2025 16:17:33 GMT"
+		     "conTent-tYpE: text/html; charset=utf-8"
+		     "STRICT-transport-security: max-age=31536000"
+		     "Sandwich: Eggs"
+		     "CONTENT-ENCODING: GZIP"
+		     "Content-Length: 1001"
+		     "Proxy-Authorization: spam";
+  http_headers_ctx_t headers_ctx, expected_ctx;
+  u8 *headers_buf = 0, *expected_buf = 0;
+  http_msg_t msg = {};
+  http_field_line_t *headers = 0, *field_line;
+  int rv;
+
+  /* daTe */
+  vec_add2 (headers, field_line, 1);
+  field_line->name_offset = 0;
+  field_line->name_len = 4;
+  field_line->value_offset = 6;
+  field_line->value_len = 29;
+  /* conTent-tYpE */
+  vec_add2 (headers, field_line, 1);
+  field_line->name_offset = 35;
+  field_line->name_len = 12;
+  field_line->value_offset = 49;
+  field_line->value_len = 24;
+  /* STRICT-transport-security */
+  vec_add2 (headers, field_line, 1);
+  field_line->name_offset = 73;
+  field_line->name_len = 25;
+  field_line->value_offset = 100;
+  field_line->value_len = 16;
+  /* Sandwich */
+  vec_add2 (headers, field_line, 1);
+  field_line->name_offset = 116;
+  field_line->name_len = 8;
+  field_line->value_offset = 126;
+  field_line->value_len = 4;
+  /* CONTENT-ENCODING */
+  vec_add2 (headers, field_line, 1);
+  field_line->name_offset = 130;
+  field_line->name_len = 16;
+  field_line->value_offset = 148;
+  field_line->value_len = 4;
+  /* Content-Length */
+  vec_add2 (headers, field_line, 1);
+  field_line->name_offset = 152;
+  field_line->name_len = 14;
+  field_line->value_offset = 168;
+  field_line->value_len = 4;
+  /* Proxy-Authorization */
+  vec_add2 (headers, field_line, 1);
+  field_line->name_offset = 172;
+  field_line->name_len = 19;
+  field_line->value_offset = 193;
+  field_line->value_len = 4;
+
+  msg.data.headers_ctx = pointer_to_uword (headers);
+  msg.data.headers_len = strlen (buf);
+
+  vec_validate (headers_buf, 255);
+  http_init_headers_ctx (&headers_ctx, headers_buf, vec_len (headers_buf));
+
+  vec_validate (expected_buf, 255);
+  http_init_headers_ctx (&expected_ctx, expected_buf, vec_len (expected_buf));
+  http_add_header (&expected_ctx, HTTP_HEADER_CONTENT_TYPE,
+		   http_token_lit ("text/html; charset=utf-8"));
+  http_add_header (&expected_ctx, HTTP_HEADER_STRICT_TRANSPORT_SECURITY,
+		   http_token_lit ("max-age=31536000"));
+  http_add_custom_header (&expected_ctx, http_token_lit ("Sandwich"), http_token_lit ("Eggs"));
+  http_add_header (&expected_ctx, HTTP_HEADER_CONTENT_ENCODING, http_token_lit ("GZIP"));
+
+  rv = http_headers_rx_to_tx (msg, (const u8 *) buf, &headers_ctx);
+  HTTP_TEST ((rv == 0 && headers_ctx.tail_offset == expected_ctx.tail_offset &&
+	      !memcmp (headers_buf, expected_buf, headers_ctx.tail_offset)),
+	     "rx headers converted to tx headers as: %U", format_hex_bytes, headers_buf,
+	     headers_ctx.tail_offset);
+
+  vec_free (headers_buf);
+  vec_free (expected_buf);
+  return 0;
+}
+
+static int
+http_test_parse_content_length (vlib_main_t *vm)
+{
+  http_ctx_t req = {};
+  http_field_line_t *field_line;
+  int rv;
+
+#define SETUP_CL(_str)                                                                             \
+  do                                                                                               \
+    {                                                                                              \
+      vec_reset_length (req.headers);                                                              \
+      vec_add2 (req.headers, field_line, 1);                                                       \
+      field_line->value_offset = 0;                                                                \
+      field_line->value_len = sizeof (_str) - 1;                                                   \
+      req.content_len_header_index = 0;                                                            \
+      req.headers_offset = 0;                                                                      \
+      req.body_len = 0;                                                                            \
+    }                                                                                              \
+  while (0)
+
+  /* valid value */
+  SETUP_CL ("1234");
+  rv = http_parse_content_length (&req, (u8 *) "1234");
+  HTTP_TEST ((rv == 0 && req.body_len == 1234), "body_len=1234");
+
+  /* zero */
+  SETUP_CL ("0");
+  rv = http_parse_content_length (&req, (u8 *) "0");
+  HTTP_TEST ((rv == 0 && req.body_len == 0), "body_len=0");
+
+  /* non-digit character */
+  SETUP_CL ("123abc");
+  rv = http_parse_content_length (&req, (u8 *) "123abc");
+  HTTP_TEST ((rv == -1), "non-digit rejected");
+
+  /* UINT64_MAX: fits exactly in u64, must be accepted */
+  SETUP_CL ("18446744073709551615");
+  rv = http_parse_content_length (&req, (u8 *) "18446744073709551615");
+  HTTP_TEST ((rv == 0 && req.body_len == CLIB_U64_MAX), "UINT64_MAX accepted");
+
+  /* UINT64_MAX + 1: must be rejected */
+  SETUP_CL ("18446744073709551616");
+  rv = http_parse_content_length (&req, (u8 *) "18446744073709551616");
+  HTTP_TEST ((rv == -1), "UINT64_MAX+1 rejected");
+
+  /* wrap-around overflow not caught by the old body_len*10+digit < body_len
+   * check: after parsing "2049638230412172402", body_len*10 wraps to a value
+   * greater than body_len, so the old check passes silently */
+  SETUP_CL ("20496382304121724020");
+  rv = http_parse_content_length (&req, (u8 *) "20496382304121724020");
+  HTTP_TEST ((rv == -1), "wrap-around overflow rejected");
+
+  vec_free (req.headers);
+#undef SETUP_CL
+  return 0;
+}
+
+static int
+http_test_h2_window_update_scheduling (vlib_main_t *vm)
+{
+  typedef struct
+  {
+    const char *name;
+    i32 initial_window;
+    i64 delta;
+    i32 connection_window;
+    int expected_rv;
+    i32 expected_window;
+    u8 initial_flags;
+    u8 expected_flags;
+    u8 request_linked;
+    u8 expected_request_linked;
+    u8 expected_connection_linked;
+  } http2_window_update_test_t;
+  static const http2_window_update_test_t tests[] = {
+    {
+      .name = "linked request resumes without duplicate",
+      .initial_window = 0,
+      .delta = 1,
+      .initial_flags = HTTP_REQ_F_NEED_WINDOW_UPDATE,
+      .request_linked = 1,
+      .expected_window = 1,
+      .expected_request_linked = 1,
+    },
+    {
+      .name = "unlinked request resumes and schedules",
+      .initial_window = 0,
+      .delta = 1,
+      .initial_flags = HTTP_REQ_F_NEED_WINDOW_UPDATE,
+      .expected_window = 1,
+      .expected_request_linked = 1,
+    },
+    {
+      .name = "partial recovery remains blocked",
+      .initial_window = -2,
+      .delta = 1,
+      .initial_flags = HTTP_REQ_F_NEED_WINDOW_UPDATE,
+      .expected_window = -1,
+      .expected_flags = HTTP_REQ_F_NEED_WINDOW_UPDATE,
+    },
+    {
+      .name = "zero window deschedules linked request",
+      .initial_window = 1,
+      .delta = -1,
+      .request_linked = 1,
+      .expected_flags = HTTP_REQ_F_NEED_WINDOW_UPDATE,
+    },
+    {
+      .name = "negative window leaves unlinked request blocked",
+      .initial_window = 1,
+      .delta = -2,
+      .expected_window = -1,
+      .expected_flags = HTTP_REQ_F_NEED_WINDOW_UPDATE,
+    },
+    {
+      .name = "overflow preserves state",
+      .initial_window = HTTP2_WIN_SIZE_MAX,
+      .delta = 1,
+      .connection_window = 1,
+      .expected_rv = -1,
+      .expected_window = HTTP2_WIN_SIZE_MAX,
+      .initial_flags = HTTP_REQ_F_NEED_WINDOW_UPDATE,
+      .expected_flags = HTTP_REQ_F_NEED_WINDOW_UPDATE,
+      .request_linked = 1,
+      .expected_request_linked = 1,
+    },
+    {
+      .name = "exact maximum is accepted",
+      .initial_window = HTTP2_WIN_SIZE_MAX - 1,
+      .delta = 1,
+      .connection_window = 1,
+      .expected_window = HTTP2_WIN_SIZE_MAX,
+      .request_linked = 1,
+      .expected_request_linked = 1,
+    },
+    {
+      .name = "positive update without blocked flag leaves scheduler unchanged",
+      .initial_window = 1,
+      .delta = 1,
+      .connection_window = 1,
+      .expected_window = 2,
+    },
+    {
+      .name = "stream recovery schedules connection",
+      .initial_window = 0,
+      .delta = 1,
+      .connection_window = 1,
+      .initial_flags = HTTP_REQ_F_NEED_WINDOW_UPDATE,
+      .expected_window = 1,
+      .expected_request_linked = 1,
+      .expected_connection_linked = 1,
+    },
+  };
+  const http2_window_update_test_t *tc;
+  u32 i;
+
+  for (i = 0; i < ARRAY_LEN (tests); i++)
+    {
+      http_worker_t wrk = {};
+      http_ctx_t *ctx_pool = 0;
+      http_ctx_t *hc, *stream_head, *sched_head, *req;
+      u32 hc_index, stream_head_index, sched_head_index, req_index;
+      i32 stream_window;
+      int rv;
+      u8 flags, request_linked, request_list_valid, connection_linked, connection_list_valid;
+
+      tc = &tests[i];
+
+      pool_get_zero (ctx_pool, hc);
+      hc_index = hc - ctx_pool;
+      pool_get_zero (ctx_pool, stream_head);
+      stream_head_index = stream_head - ctx_pool;
+      pool_get_zero (ctx_pool, sched_head);
+      sched_head_index = sched_head - ctx_pool;
+      pool_get_zero (ctx_pool, req);
+      req_index = req - ctx_pool;
+      hc = pool_elt_at_index (ctx_pool, hc_index);
+      stream_head = pool_elt_at_index (ctx_pool, stream_head_index);
+      sched_head = pool_elt_at_index (ctx_pool, sched_head_index);
+      req = pool_elt_at_index (ctx_pool, req_index);
+      wrk.ctx_pool = ctx_pool;
+      wrk.sched_head = sched_head_index;
+
+      hc->old_tx_streams = stream_head_index;
+      hc->peer_window = tc->connection_window;
+      hc->sched_list.next = CLIB_LLIST_INVALID_INDEX;
+      hc->sched_list.prev = CLIB_LLIST_INVALID_INDEX;
+      clib_llist_anchor_init (wrk.ctx_pool, stream_sched_list, stream_head);
+      clib_llist_anchor_init (wrk.ctx_pool, sched_list, sched_head);
+      req->stream_sched_list.next = CLIB_LLIST_INVALID_INDEX;
+      req->stream_sched_list.prev = CLIB_LLIST_INVALID_INDEX;
+      if (tc->request_linked)
+	clib_llist_add_tail (wrk.ctx_pool, stream_sched_list, req, stream_head);
+      req->req_flags = tc->initial_flags;
+      req->peer_stream_window = tc->initial_window;
+
+      rv = http2_req_update_peer_window (&wrk, hc, req, tc->delta);
+      request_linked = clib_llist_elt_is_linked (req, stream_sched_list);
+      request_list_valid = request_linked ?
+			     (stream_head->stream_sched_list.next == req_index &&
+			      stream_head->stream_sched_list.prev == req_index &&
+			      req->stream_sched_list.next == stream_head_index &&
+			      req->stream_sched_list.prev == stream_head_index) :
+			     (stream_head->stream_sched_list.next == stream_head_index &&
+			      stream_head->stream_sched_list.prev == stream_head_index &&
+			      req->stream_sched_list.next == CLIB_LLIST_INVALID_INDEX &&
+			      req->stream_sched_list.prev == CLIB_LLIST_INVALID_INDEX);
+      connection_linked = clib_llist_elt_is_linked (hc, sched_list);
+      connection_list_valid =
+	connection_linked ?
+	  (sched_head->sched_list.next == hc_index && sched_head->sched_list.prev == hc_index &&
+	   hc->sched_list.next == sched_head_index && hc->sched_list.prev == sched_head_index) :
+	  (sched_head->sched_list.next == sched_head_index &&
+	   sched_head->sched_list.prev == sched_head_index &&
+	   hc->sched_list.next == CLIB_LLIST_INVALID_INDEX &&
+	   hc->sched_list.prev == CLIB_LLIST_INVALID_INDEX);
+      stream_window = req->peer_stream_window;
+      flags = req->req_flags;
+
+      if (request_linked)
+	clib_llist_remove (wrk.ctx_pool, stream_sched_list, req);
+      if (connection_linked)
+	clib_llist_remove (wrk.ctx_pool, sched_list, hc);
+      pool_free (ctx_pool);
+
+      HTTP_TEST (rv == tc->expected_rv, "%s: return value %d should be %d", tc->name, rv,
+		 tc->expected_rv);
+      HTTP_TEST (stream_window == tc->expected_window, "%s: stream window %d should be %d",
+		 tc->name, stream_window, tc->expected_window);
+      HTTP_TEST (flags == tc->expected_flags, "%s: flags 0x%x should be 0x%x", tc->name, flags,
+		 tc->expected_flags);
+      HTTP_TEST (request_list_valid && request_linked == tc->expected_request_linked,
+		 "%s: request scheduler state should be linked=%u", tc->name,
+		 tc->expected_request_linked);
+      HTTP_TEST (connection_list_valid && connection_linked == tc->expected_connection_linked,
+		 "%s: connection scheduler state should be linked=%u", tc->name,
+		 tc->expected_connection_linked);
+    }
+  return 0;
+}
+
+static int
+http_test_decode_varint (vlib_main_t *vm)
+{
+  u8 *p, *end;
+  u64 res;
+
+  u8 input1[] = { 0x00, 0xFF };
+  p = input1;
+  end = p + 1;
+  res = http_decode_varint (&p, end);
+  HTTP_TEST ((res == 0 && *p == *end), "varint decoded as %lu, expected 0", res);
+
+  u8 input2[] = { 0x25, 0xFF };
+  p = input2;
+  end = p + 1;
+  res = http_decode_varint (&p, end);
+  HTTP_TEST ((res == 0x25 && *p == *end), "varint decoded as %lu", res);
+
+  u8 input3[] = { 0x46, 0x65, 0xFF };
+  p = input3;
+  end = p + 2;
+  res = http_decode_varint (&p, end);
+  HTTP_TEST ((res == 0x665 && *p == *end), "varint decoded as %lu", res);
+
+  end = p;
+  res = http_decode_varint (&p, end);
+  HTTP_TEST ((res == HTTP_INVALID_VARINT), "varint decoded is invalid");
+
+  u8 input4[] = { 0x86, 0xAB, 0x65, 0xAD, 0xFF };
+  p = input4;
+  end = p + 4;
+  res = http_decode_varint (&p, end);
+  HTTP_TEST ((res == 0x6AB65AD && *p == *end), "varint decoded as %lu", res);
+
+  end = p + 2;
+  res = http_decode_varint (&p, end);
+  HTTP_TEST ((res == HTTP_INVALID_VARINT), "varint decoded is invalid");
+
+  u8 input5[] = { 0xC0, 0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xFF };
+  p = input5;
+  end = p + 8;
+  res = http_decode_varint (&p, end);
+  HTTP_TEST ((res == 0x1234567890ABCD && *p == *end), "varint decoded as %lu", res);
+
+  end = p + 3;
+  res = http_decode_varint (&p, end);
+  HTTP_TEST ((res == HTTP_INVALID_VARINT), "varint decoded is invalid");
 
   return 0;
 }
@@ -1321,8 +2466,24 @@ test_http_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	res = http_test_hpack (vm);
       else if (unformat (input, "h2-frame"))
 	res = http_test_h2_frame (vm);
+      else if (unformat (input, "h2-window-update-scheduling"))
+	res = http_test_h2_window_update_scheduling (vm);
+      else if (unformat (input, "qpack"))
+	res = http_test_qpack (vm);
+      else if (unformat (input, "h3-frame"))
+	res = http_test_h3_frame (vm);
+      else if (unformat (input, "lookup-header-name"))
+	res = http_test_http_lookup_header_name (vm);
+      else if (unformat (input, "headers-rx-to-tx"))
+	res = http_test_http_headers_rx_to_tx (vm);
+      else if (unformat (input, "parse-content-length"))
+	res = http_test_parse_content_length (vm);
+      else if (unformat (input, "decode-varint"))
+	res = http_test_decode_varint (vm);
       else if (unformat (input, "all"))
 	{
+	  if ((res = http_test_decode_varint (vm)))
+	    goto done;
 	  if ((res = http_test_parse_authority (vm)))
 	    goto done;
 	  if ((res = http_test_parse_masque_host_port (vm)))
@@ -1336,6 +2497,18 @@ test_http_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	  if ((res = http_test_hpack (vm)))
 	    goto done;
 	  if ((res = http_test_h2_frame (vm)))
+	    goto done;
+	  if ((res = http_test_h2_window_update_scheduling (vm)))
+	    goto done;
+	  if ((res = http_test_qpack (vm)))
+	    goto done;
+	  if ((res = http_test_h3_frame (vm)))
+	    goto done;
+	  if ((res = http_test_http_lookup_header_name (vm)))
+	    goto done;
+	  if ((res = http_test_http_headers_rx_to_tx (vm)))
+	    goto done;
+	  if ((res = http_test_parse_content_length (vm)))
 	    goto done;
 	}
       else

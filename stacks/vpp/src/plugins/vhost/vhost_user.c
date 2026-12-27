@@ -1,20 +1,9 @@
-/*
- *------------------------------------------------------------------
- * vhost.c - vhost-user
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2014-2018 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
+ */
+
+/*
+ * vhost.c - vhost-user
  */
 
 #include <fcntl.h>		/* for open */
@@ -1636,7 +1625,9 @@ vhost_user_vui_init (vnet_main_t * vnm, vhost_user_intf_t * vui,
   for (q = 0; q < vec_len (vui->vrings); q++)
     vhost_user_vring_init (vui, q);
 
-  vnet_hw_if_set_caps (vnm, vui->hw_if_index, VNET_HW_IF_CAP_INT_MODE);
+  vnet_hw_if_set_caps (vnm, vui->hw_if_index,
+		       VNET_HW_IF_CAP_INT_MODE |
+			 VNET_HW_IF_CAP_TX_FIXED_OFFSET);
   vnet_hw_interface_set_flags (vnm, vui->hw_if_index, 0);
 
   if (sw_if_index)
@@ -2581,11 +2572,3 @@ vhost_user_unmap_all (void)
 	unmap_all_mem_regions (vui);
     }
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,41 +1,9 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * ip/ip6.h: ip6 main include file
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* ip/ip6.h: ip6 main include file */
 
 #ifndef included_ip_ip6_h
 #define included_ip_ip6_h
@@ -269,7 +237,33 @@ void ip6_sw_interface_enable_disable (u32 sw_if_index, u32 is_enable);
  */
 ip6_address_t *ip6_interface_first_address (ip6_main_t * im, u32 sw_if_index);
 
-int ip6_address_compare (ip6_address_t * a1, ip6_address_t * a2);
+static_always_inline int
+ip6_address_compare (ip6_address_t *a1, ip6_address_t *a2)
+{
+#if defined(CLIB_HAVE_VEC128)
+  {
+    u16x8 v1 = a1->as_u16x8;
+    u16x8 v2 = a2->as_u16x8;
+    u32 mask, i;
+
+    mask = u8x16_msb_mask ((u8x16) (v1 != v2));
+    if (!mask)
+      return 0;
+
+    i = count_trailing_zeros (mask) >> 1;
+
+    return clib_net_to_host_u16 (v1[i]) - clib_net_to_host_u16 (v2[i]);
+  }
+#else
+  for (int i = 0; i < ARRAY_LEN (a1->as_u16); i++)
+    {
+      int cmp = clib_net_to_host_u16 (a1->as_u16[i]) - clib_net_to_host_u16 (a2->as_u16[i]);
+      if (cmp != 0)
+	return cmp;
+    }
+  return 0;
+#endif
+}
 
 uword
 ip6_udp_register_listener (vlib_main_t * vm,
@@ -289,7 +283,6 @@ u8 *format_ip6_forward_next_trace (u8 * s, va_list * args);
 
 u32 ip6_tcp_udp_icmp_validate_checksum (vlib_main_t * vm, vlib_buffer_t * p0);
 
-void ip6_punt_policer_add_del (u8 is_add, u32 policer_index);
 void ip6_punt_redirect_add_paths (u32 rx_sw_if_index,
 				  const fib_route_path_t *paths);
 void ip6_punt_redirect_del (u32 rx_sw_if_index);
@@ -332,11 +325,3 @@ vlib_buffer_get_ip6_fib_index (vlib_buffer_t * b)
     vec_elt (ip6_main.fib_index_by_sw_if_index, sw_if_index) : fib_index;
 }
 #endif /* included_ip_ip6_h */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

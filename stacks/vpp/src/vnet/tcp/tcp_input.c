@@ -1,16 +1,6 @@
-/* Modified for StackBench; see upstream.json.
+/*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vppinfra/sparse_vec.h>
@@ -18,6 +8,7 @@
 #include <vnet/fib/ip6_fib.h>
 #include <vnet/tcp/tcp.h>
 #include <vnet/tcp/tcp_inlines.h>
+#include <vnet/tcp/tcp_tlp.h>
 #include <vnet/session/session.h>
 #include <math.h>
 
@@ -122,6 +113,9 @@ tcp_handle_rst (tcp_connection_t * tc)
       tcp_connection_cleanup_and_notify (tc);
       break;
     case TCP_STATE_SYN_SENT:
+      /* A burst may contain more than one RST for the same half-open connection */
+      if (tc->c_flags & TRANSPORT_CONNECTION_F_ERROR)
+	break;
       session_stream_connect_notify (&tc->connection, SESSION_E_REFUSED);
       tcp_connection_cleanup (tc);
       break;
@@ -352,7 +346,6 @@ tcp_rcv_ack_no_cc (tcp_connection_t * tc, vlib_buffer_t * b, u32 * error)
       return -1;
     }
 
-  tc->bytes_acked = vnet_buffer (b)->tcp.ack_number - tc->snd_una;
   tc->snd_una = vnet_buffer (b)->tcp.ack_number;
   *error = TCP_ERROR_ACK_OK;
   return 0;
@@ -407,7 +400,7 @@ tcp_estimate_rtt_us (tcp_connection_t * tc, f64 mrtt)
  * For now, rate sample rtts are only used under congestion.
  */
 static int
-tcp_update_rtt (tcp_connection_t * tc, tcp_rate_sample_t * rs, u32 ack)
+tcp_update_rtt (tcp_connection_t *tc, tcp_ack_ctx_t *ac, u32 ack)
 {
   u32 mrtt = 0;
 
@@ -416,12 +409,11 @@ tcp_update_rtt (tcp_connection_t * tc, tcp_rate_sample_t * rs, u32 ack)
   if (tcp_in_cong_recovery (tc))
     {
       /* Accept rtt estimates for samples that have not been retransmitted */
-      if (!(tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE)
-	  || (rs->flags & TCP_BTS_IS_RXT))
+      if (!(tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER) || (ac->flags & TCP_BTS_IS_RXT))
 	goto done;
-      if (rs->rtt_time)
-	tcp_estimate_rtt_us (tc, rs->rtt_time);
-      mrtt = rs->rtt_time * THZ;
+      if (ac->rtt_time)
+	tcp_estimate_rtt_us (tc, ac->rtt_time);
+      mrtt = ac->rtt_time * THZ;
       goto estimate_rtt;
     }
 
@@ -488,6 +480,9 @@ tcp_estimate_initial_rtt (tcp_connection_t * tc)
       /* First measurement as per RFC 6298 */
       tc->srtt = mrtt;
       tc->rttvar = mrtt >> 1;
+      if (tcp_rack_enabled (tc))
+	tcp_rack_note_rtt_sample (tcp_rack_get_state (tc), (f64) mrtt * TCP_TICK,
+				  tcp_time_now_us (tc->c_thread_index));
     }
   tcp_update_rto (tc);
 }
@@ -498,7 +493,6 @@ tcp_estimate_initial_rtt (tcp_connection_t * tc)
 static void
 tcp_handle_postponed_dequeues (tcp_worker_ctx_t * wrk)
 {
-  clib_thread_index_t thread_index = wrk->vm->thread_index;
   u32 *pending_deq_acked;
   tcp_connection_t *tc;
   int i;
@@ -509,11 +503,15 @@ tcp_handle_postponed_dequeues (tcp_worker_ctx_t * wrk)
   pending_deq_acked = wrk->pending_deq_acked;
   for (i = 0; i < vec_len (pending_deq_acked); i++)
     {
-      tc = tcp_connection_get (pending_deq_acked[i], thread_index);
+      tc = tcp_worker_connection_get (wrk, pending_deq_acked[i]);
       tc->flags &= ~TCP_CONN_DEQ_PENDING;
 
       if (PREDICT_FALSE (!tc->burst_acked))
 	continue;
+
+      /* Preserve the time at which the local flight drained */
+      if (tc->snd_una == tc->snd_nxt)
+	tc->delivered_time = tcp_time_now_us (tc->c_thread_index);
 
       /* Dequeue the newly ACKed bytes */
       session_tx_fifo_dequeue_drop (&tc->connection, tc->burst_acked);
@@ -535,21 +533,20 @@ tcp_handle_postponed_dequeues (tcp_worker_ctx_t * wrk)
 }
 
 static void
-tcp_program_dequeue (tcp_worker_ctx_t * wrk, tcp_connection_t * tc)
+tcp_program_dequeue (tcp_worker_ctx_t *wrk, tcp_connection_t *tc, tcp_ack_ctx_t *ac)
 {
   if (!(tc->flags & TCP_CONN_DEQ_PENDING))
     {
       vec_add1 (wrk->pending_deq_acked, tc->c_c_index);
       tc->flags |= TCP_CONN_DEQ_PENDING;
     }
-  tc->burst_acked += tc->bytes_acked;
+  tc->burst_acked += ac->bytes_acked;
 }
 
 /**
  * Try to update snd_wnd based on feedback received from peer.
  *
- * If successful, and new window is 'effectively' 0, activate persist
- * timer.
+ * If successful, and new window is 0, activate persist timer.
  */
 static void
 tcp_update_snd_wnd (tcp_connection_t * tc, u32 seq, u32 ack, u32 snd_wnd)
@@ -560,19 +557,20 @@ tcp_update_snd_wnd (tcp_connection_t * tc, u32 seq, u32 ack, u32 snd_wnd)
       || (tc->snd_wl1 == seq && seq_leq (tc->snd_wl2, ack)))
     {
       tc->snd_wnd = snd_wnd;
+      if (PREDICT_FALSE (snd_wnd > tc->snd_wnd_max))
+	tc->snd_wnd_max = snd_wnd;
       tc->snd_wl1 = seq;
       tc->snd_wl2 = ack;
       TCP_EVT (TCP_EVT_SND_WND, tc);
 
-      if (PREDICT_FALSE (tc->snd_wnd < tc->snd_mss))
+      if (PREDICT_FALSE (!tc->snd_wnd))
 	{
 	  if (!tcp_timer_is_active (tc, TCP_TIMER_RETRANSMIT))
 	    {
 	      tcp_worker_ctx_t *wrk = tcp_get_worker (tc->c_thread_index);
 
-	      /* Set persist timer if we just got 0 wnd. If already set,
-	       * update it because some data sent with snd_wnd < snd_mss was
-	       * acked. */
+	      /* Set persist timer if we just got 0 wnd. If already set, update
+	       * it because outstanding data may have been acked. */
 	      if (tcp_timer_is_active (tc, TCP_TIMER_PERSIST))
 		tcp_persist_timer_reset (&wrk->timer_wheel, tc);
 	      tcp_persist_timer_set (&wrk->timer_wheel, tc);
@@ -598,148 +596,61 @@ tcp_update_snd_wnd (tcp_connection_t * tc, u32 seq, u32 ack, u32 snd_wnd)
     }
 }
 
-/**
- * Init loss recovery/fast recovery.
- *
- * Triggered by dup acks as opposed to timer timeout. Note that cwnd is
- * updated in @ref tcp_cc_handle_event after fast retransmit
- */
-static void
-tcp_cc_init_congestion (tcp_connection_t * tc)
+/* Process (re)transmit feedback. Output path uses this to decide how much more data to release into
+ * the network */
+always_inline void
+tcp_loss_account_recovery_ack (tcp_connection_t *tc, tcp_ack_ctx_t *ac, u8 has_sack)
 {
-  tcp_fastrecovery_on (tc);
-  tc->snd_congestion = tc->snd_nxt;
-  tc->cwnd_acc_bytes = 0;
-  tc->snd_rxt_bytes = 0;
-  tc->rxt_delivered = 0;
-  tc->prr_delivered = 0;
-  tc->prr_start = tc->snd_una;
-  tc->prev_ssthresh = tc->ssthresh;
-  tc->prev_cwnd = tc->cwnd;
-
-  tc->snd_rxt_ts = tcp_tstamp (tc);
-  tcp_cc_congestion (tc);
-
-  /* Post retransmit update cwnd to ssthresh and account for the
-   * three segments that have left the network and should've been
-   * buffered at the receiver XXX */
-  if (!tcp_opts_sack_permitted (&tc->rcv_opts))
-    tc->cwnd += TCP_DUPACK_THRESHOLD * tc->snd_mss;
-
-  tc->fr_occurences += 1;
-  TCP_EVT (TCP_EVT_CC_EVT, tc, 4);
-}
-
-static void
-tcp_cc_congestion_undo (tcp_connection_t * tc)
-{
-  tc->cwnd = tc->prev_cwnd;
-  tc->ssthresh = tc->prev_ssthresh;
-  tcp_cc_undo_recovery (tc);
-  ASSERT (tc->rto_boff == 0);
-  TCP_EVT (TCP_EVT_CC_EVT, tc, 5);
-}
-
-static inline u8
-tcp_cc_is_spurious_timeout_rxt (tcp_connection_t * tc)
-{
-  return (tcp_in_recovery (tc) && tc->rto_boff == 1
-	  && tc->snd_rxt_ts
-	  && tcp_opts_tstamp (&tc->rcv_opts)
-	  && timestamp_lt (tc->rcv_opts.tsecr, tc->snd_rxt_ts));
-}
-
-static inline u8
-tcp_cc_is_spurious_retransmit (tcp_connection_t * tc)
-{
-  return (tcp_cc_is_spurious_timeout_rxt (tc));
-}
-
-static inline u8
-tcp_should_fastrecover (tcp_connection_t * tc, u8 has_sack)
-{
-  if (!has_sack)
+  if (has_sack)
     {
-      /* If of of the two conditions lower hold, reset dupacks because
-       * we're probably after timeout (RFC6582 heuristics).
-       * If Cumulative ack does not cover more than congestion threshold,
-       * and:
-       * 1) The following doesn't hold: The congestion window is greater
-       *    than SMSS bytes and the difference between highest_ack
-       *    and prev_highest_ack is at most 4*SMSS bytes
-       * 2) Echoed timestamp in the last non-dup ack does not equal the
-       *    stored timestamp
-       */
-      if (seq_leq (tc->snd_una, tc->snd_congestion)
-	  && ((!(tc->cwnd > tc->snd_mss
-		 && tc->bytes_acked <= 4 * tc->snd_mss))
-	      || (tc->rcv_opts.tsecr != tc->tsecr_last_ack)))
+      tc->rxt_delivered += ac->rxt_sacked;
+      tc->prr_delivered += ac->acked_and_sacked;
+      ASSERT (tcp_loss_recovery_state_is_sane (tc));
+    }
+  else
+    {
+      if (ac->ack_flags & TCP_ACK_F_DUPACK)
 	{
-	  tc->rcv_dupacks = 0;
-	  return 0;
+	  tc->rcv_dupacks += 1;
+	  TCP_EVT (TCP_EVT_DUPACK_RCVD, tc, 1);
 	}
+      tc->rxt_delivered = clib_min (tc->rxt_delivered + ac->bytes_acked, tc->snd_rxt_bytes);
+      if (ac->ack_flags & TCP_ACK_F_DUPACK)
+	tc->prr_delivered += clib_min (tc->snd_mss, tc->snd_nxt - tc->snd_una);
+      else
+	tc->prr_delivered +=
+	  ac->bytes_acked - clib_min (ac->bytes_acked, tc->snd_mss * tc->rcv_dupacks);
+
+      /* If partial ack, assume that the first un-acked segment was lost */
+      if (ac->bytes_acked || tc->rcv_dupacks == TCP_DUPACK_THRESHOLD)
+	tcp_fastrecovery_first_on (tc);
     }
-  return tc->sack_sb.lost_bytes || tc->rcv_dupacks >= tc->sack_sb.reorder;
+
+  ASSERT (tc->rxt_delivered <= tc->snd_rxt_bytes);
 }
 
-static int
-tcp_cc_try_recover (tcp_connection_t *tc)
+/* Exit recovery and re-enter if loss remains. */
+static void
+tcp_loss_try_exit_recovery (tcp_connection_t *tc, tcp_ack_ctx_t *ac, u8 has_sack)
 {
-  sack_scoreboard_hole_t *hole;
-  u8 is_spurious = 0;
+  /* Any loss still outstanding above snd_congestion was sent at the
+   * already-reduced rate, so it is a fresh congestion event: exit here and let
+   * the next loss detection re-enter recovery with its own window reduction */
+  tcp_loss_exit_recovery (tc, ac);
 
-  ASSERT (tcp_in_cong_recovery (tc));
-
-  if (tcp_cc_is_spurious_retransmit (tc))
-    {
-      tcp_cc_congestion_undo (tc);
-      is_spurious = 1;
-    }
-
-  tcp_connection_tx_pacer_reset (tc, tc->cwnd, 0 /* start bucket */ );
-  tc->rcv_dupacks = 0;
-  tcp_recovery_off (tc);
-
-  /* Previous recovery left us congested. Continue sending as part
-   * of the current recovery event with an updated snd_congestion */
-  if (tc->sack_sb.sacked_bytes && tcp_in_fastrecovery (tc))
-    {
-      tc->snd_congestion = tc->snd_nxt;
-      return -1;
-    }
-
-  tc->rxt_delivered = 0;
-  tc->snd_rxt_bytes = 0;
-  tc->snd_rxt_ts = 0;
-  tc->prr_delivered = 0;
-  tc->rtt_ts = 0;
-  tc->flags &= ~TCP_CONN_RXT_PENDING;
-
-  hole = scoreboard_first_hole (&tc->sack_sb);
-  if (hole && hole->start == tc->snd_una && hole->end == tc->snd_nxt)
-    scoreboard_clear (&tc->sack_sb);
-
-  if (tcp_in_fastrecovery (tc) && !is_spurious)
-    tcp_cc_recovered (tc);
-
-  tcp_fastrecovery_off (tc);
-  tcp_fastrecovery_first_off (tc);
-  TCP_EVT (TCP_EVT_CC_EVT, tc, 3);
-
-  ASSERT (tc->rto_boff == 0);
-  ASSERT (!tcp_in_cong_recovery (tc));
-  ASSERT (tcp_scoreboard_is_sane_post_recovery (tc));
-
-  return 0;
+  if (tcp_loss_should_reenter_recovery (tc, ac, has_sack))
+    tcp_loss_enter_recovery (tc);
+  else
+    tcp_cc_rcv_ack (tc, ac);
 }
 
 static void
-tcp_cc_update (tcp_connection_t * tc, tcp_rate_sample_t * rs)
+tcp_cc_update (tcp_connection_t *tc, tcp_ack_ctx_t *ac)
 {
   ASSERT (!tcp_in_cong_recovery (tc) || tcp_is_lost_fin (tc));
 
   /* Congestion avoidance */
-  tcp_cc_rcv_ack (tc, rs);
+  tcp_cc_rcv_ack (tc, ac);
 
   /* If a cumulative ack, make sure dupacks is 0 */
   tc->rcv_dupacks = 0;
@@ -749,36 +660,52 @@ tcp_cc_update (tcp_connection_t * tc, tcp_rate_sample_t * rs)
  * One function to rule them all ... and in the darkness bind them
  */
 static void
-tcp_cc_handle_event (tcp_connection_t * tc, tcp_rate_sample_t * rs,
-		     u32 is_dack)
+tcp_cc_handle_event (tcp_connection_t *tc, tcp_ack_ctx_t *ac)
 {
   u8 has_sack = tcp_opts_sack_permitted (&tc->rcv_opts);
 
-  /* If reneging, wait for timer based retransmits */
-  if (PREDICT_FALSE (tcp_is_lost_fin (tc) || tc->sack_sb.is_reneging))
-    return;
+  /* Reneging and lost FINs require timer-based retransmits. A FIN is sent only
+   * after all data is acked, so neither reneging nor TLP recovery applies. */
+  if (PREDICT_FALSE (tcp_scoreboard_is_reneging (&tc->sack_sb) || tcp_is_lost_fin (tc)))
+    {
+      tcp_loss_recovery_state_sync (tc);
+      return;
+    }
 
   /*
    * If not in recovery, figure out if we should enter
    */
   if (!tcp_in_cong_recovery (tc))
     {
-      ASSERT (is_dack);
+      if (ac->ack_flags & TCP_ACK_F_TLP_RECOVERY)
+	{
+	  tcp_loss_tlp_recovery (tc, ac);
+	  return;
+	}
+
+      if (ac->ack_flags & TCP_ACK_F_DSACK_SPURIOUS)
+	tcp_loss_dsack_undo (tc);
+
+      if (!(ac->ack_flags & TCP_ACK_F_DUPACK))
+	{
+	  /* Time-based loss can be exposed by a cumulative ACK */
+	  if (tcp_loss_should_enter_recovery (tc, ac, has_sack))
+	    {
+	      tc->rcv_dupacks = 0;
+	      tc->tsecr_last_ack = tc->rcv_opts.tsecr;
+	      tcp_loss_enter_recovery (tc);
+	    }
+	  else
+	    tcp_cc_update (tc, ac);
+	  return;
+	}
 
       tc->rcv_dupacks++;
       TCP_EVT (TCP_EVT_DUPACK_RCVD, tc, 1);
-      tcp_cc_rcv_cong_ack (tc, TCP_CC_DUPACK, rs);
+      tcp_cc_rcv_cong_ack (tc, TCP_CC_DUPACK, ac);
 
-      if (tcp_should_fastrecover (tc, has_sack))
-	{
-	  tcp_cc_init_congestion (tc);
-
-	  if (has_sack)
-	    scoreboard_init_rxt (&tc->sack_sb, tc->snd_una);
-
-	  tcp_connection_tx_pacer_reset (tc, tc->cwnd, 0 /* start bucket */ );
-	  tcp_program_retransmit (tc);
-	}
+      if (tcp_loss_should_enter_recovery (tc, ac, has_sack))
+	tcp_loss_enter_recovery (tc);
 
       return;
     }
@@ -787,53 +714,15 @@ tcp_cc_handle_event (tcp_connection_t * tc, tcp_rate_sample_t * rs,
    * Already in recovery
    */
 
-  /*
-   * See if we can exit and stop retransmitting
-   */
-  if (seq_geq (tc->snd_una, tc->snd_congestion))
+  /* Recovery ends when the recovery point is cumulatively acked (RFC 6675),
+   * or D-SACK proves the reduction spurious. */
+  if (seq_geq (tc->snd_una, tc->snd_congestion) || (ac->ack_flags & TCP_ACK_F_DSACK_SPURIOUS))
     {
-      /* If successfully recovered, treat ack as congestion avoidance ack
-       * and return. Otherwise, we're still congested so process feedback */
-      if (!tcp_cc_try_recover (tc))
-	{
-	  tcp_cc_rcv_ack (tc, rs);
-	  return;
-	}
+      tcp_loss_try_exit_recovery (tc, ac, has_sack);
+      return;
     }
 
-  /*
-   * Process (re)transmit feedback. Output path uses this to decide how much
-   * more data to release into the network
-   */
-  if (has_sack)
-    {
-      if (!tc->bytes_acked && tc->sack_sb.rxt_sacked)
-	tcp_fastrecovery_first_on (tc);
-
-      tc->rxt_delivered += tc->sack_sb.rxt_sacked;
-      tc->prr_delivered += rs->delivered;
-    }
-  else
-    {
-      if (is_dack)
-	{
-	  tc->rcv_dupacks += 1;
-	  TCP_EVT (TCP_EVT_DUPACK_RCVD, tc, 1);
-	}
-      tc->rxt_delivered = clib_min (tc->rxt_delivered + tc->bytes_acked,
-				    tc->snd_rxt_bytes);
-      if (is_dack)
-	tc->prr_delivered += clib_min (tc->snd_mss,
-				       tc->snd_nxt - tc->snd_una);
-      else
-	tc->prr_delivered += tc->bytes_acked - clib_min (tc->bytes_acked,
-							 tc->snd_mss *
-							 tc->rcv_dupacks);
-
-      /* If partial ack, assume that the first un-acked segment was lost */
-      if (tc->bytes_acked || tc->rcv_dupacks == TCP_DUPACK_THRESHOLD)
-	tcp_fastrecovery_first_on (tc);
-    }
+  tcp_loss_account_recovery_ack (tc, ac, has_sack);
 
   tcp_program_retransmit (tc);
 
@@ -841,9 +730,9 @@ tcp_cc_handle_event (tcp_connection_t * tc, tcp_rate_sample_t * rs,
    * Notify cc of the event
    */
 
-  if (!tc->bytes_acked)
+  if (!ac->bytes_acked)
     {
-      tcp_cc_rcv_cong_ack (tc, TCP_CC_DUPACK, rs);
+      tcp_cc_rcv_cong_ack (tc, TCP_CC_DUPACK, ac);
       return;
     }
 
@@ -851,90 +740,132 @@ tcp_cc_handle_event (tcp_connection_t * tc, tcp_rate_sample_t * rs,
    * reset dupacks to 0. Also needed if in congestion recovery */
   tc->rcv_dupacks = 0;
 
+  /* RFC 3522: Eifel spurious retransmit check */
+  if (PREDICT_FALSE (tc->snd_rxt_ts))
+    {
+      if (tcp_loss_is_eifel_spurious (tc, ac))
+	{
+	  ac->ack_flags |= TCP_ACK_F_EIFEL_SPURIOUS;
+	  tcp_loss_try_exit_recovery (tc, ac, has_sack);
+	  return;
+	}
+      tc->snd_rxt_ts = 0;
+    }
+
   if (tcp_in_recovery (tc))
-    tcp_cc_rcv_ack (tc, rs);
+    tcp_cc_rcv_ack (tc, ac);
   else
-    tcp_cc_rcv_cong_ack (tc, TCP_CC_PARTIALACK, rs);
+    tcp_cc_rcv_cong_ack (tc, TCP_CC_PARTIALACK, ac);
+}
+
+/** Classify repeated ACK and duplicate congestion feedback. */
+static_always_inline tcp_ack_flag_t
+tcp_ack_classify_duplicate (tcp_connection_t *tc, vlib_buffer_t *b, u32 prev_snd_wnd,
+			    tcp_ack_ctx_t *ac)
+{
+  tcp_ack_flag_t flags = 0;
+  u8 repeated;
+
+  repeated = !ac->bytes_acked && vnet_buffer (b)->tcp.seq_end == vnet_buffer (b)->tcp.seq_number &&
+	     prev_snd_wnd == tc->snd_wnd;
+
+  flags |= repeated ? TCP_ACK_F_REPEATED : 0;
+  /* Per RFC 6675, an ACK that SACKs new data is a DupACK as well. A
+   * repeated ACK additionally needs outstanding data for congestion
+   * control, but not for TLP probe outcome detection. */
+  flags |= (ac->last_sacked_bytes || (repeated && seq_gt (tc->snd_nxt, tc->snd_una))) ?
+	     TCP_ACK_F_DUPACK :
+	     0;
+
+  return flags;
+}
+
+/** Checks if an ACK needs loss or congestion slow-path processing. */
+static_always_inline u32
+tcp_ack_needs_slow_path (tcp_connection_t *tc, tcp_ack_ctx_t *ac)
+{
+  return (ac->ack_flags & (TCP_ACK_F_DUPACK | TCP_ACK_F_DSACK_SPURIOUS | TCP_ACK_F_DETECT_LOSS |
+			   TCP_ACK_F_TLP_RECOVERY)) |
+	 (tc->flags & (TCP_CONN_FAST_RECOVERY | TCP_CONN_RECOVERY | TCP_CONN_TLP_PENDING));
+}
+
+static_always_inline u8
+tcp_old_ack_is_cc_event (tcp_connection_t *tc, tcp_ack_ctx_t *ac)
+{
+  /* A D-SACK-only old ACK is not a recovery duplicate ACK unless it also
+   * carries new SACK or loss evidence. */
+  return ac->last_lost || (ac->ack_flags & (TCP_ACK_F_DSACK_SPURIOUS | TCP_ACK_F_TLP_RECOVERY)) ||
+	 (tcp_in_cong_recovery (tc) &&
+	  (!(ac->ack_flags & TCP_ACK_F_DSACK) || ac->last_sacked_bytes));
 }
 
 static void
-tcp_handle_old_ack (tcp_connection_t * tc, tcp_rate_sample_t * rs)
+tcp_handle_old_ack (tcp_connection_t *tc, tcp_ack_ctx_t *ac, u32 ack)
 {
-  if (!tcp_in_cong_recovery (tc))
-    return;
+  if (!tcp_in_cong_recovery (tc) && !tcp_loss_old_ack_needs_full_feedback (tc))
+    {
+      /* An old ACK can still expose network duplication. RFC 3708 requires
+       * disabling D-SACK undo if the reported range was never retransmitted. */
+      if (tcp_opts_sack (&tc->rcv_opts))
+	tcp_rcv_dsack (tc, ack, ac);
 
-  if (tcp_opts_sack_permitted (&tc->rcv_opts))
-    tcp_rcv_sacks (tc, tc->snd_una);
+      if (PREDICT_FALSE (tcp_tlp_is_pending (tc)))
+	tcp_tlp_process_ack (tc, ack, ac);
 
-  tc->bytes_acked = 0;
+      if (ac->ack_flags & TCP_ACK_F_DSACK_SPURIOUS)
+	tcp_loss_dsack_undo (tc);
+      return;
+    }
 
-  if (tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE)
-    tcp_bt_sample_delivery_rate (tc, rs);
+  tcp_ack_handle_feedback (tc, ack, ac);
+  if (ac->ack_flags & TCP_ACK_F_DETECT_LOSS)
+    tcp_loss_on_ack (tc, ac);
 
-  tcp_cc_handle_event (tc, rs, 1);
-}
+  if (ac->last_sacked_bytes)
+    ac->ack_flags |= TCP_ACK_F_DUPACK;
 
-/**
- * Check if duplicate ack as per RFC5681 Sec. 2
- */
-always_inline u8
-tcp_ack_is_dupack (tcp_connection_t * tc, vlib_buffer_t * b, u32 prev_snd_wnd,
-		   u32 prev_snd_una)
-{
-  return ((vnet_buffer (b)->tcp.ack_number == prev_snd_una)
-	  && seq_gt (tc->snd_nxt, tc->snd_una)
-	  && (vnet_buffer (b)->tcp.seq_end == vnet_buffer (b)->tcp.seq_number)
-	  && (prev_snd_wnd == tc->snd_wnd));
-}
+  if (PREDICT_FALSE (tcp_tlp_is_pending (tc)))
+    tcp_tlp_process_ack (tc, ack, ac);
 
-/**
- * Checks if ack is a congestion control event.
- */
-static u8
-tcp_ack_is_cc_event (tcp_connection_t * tc, vlib_buffer_t * b,
-		     u32 prev_snd_wnd, u32 prev_snd_una, u8 * is_dack)
-{
-  /* Check if ack is duplicate. Per RFC 6675, ACKs that SACK new data are
-   * defined to be 'duplicate' as well */
-  *is_dack = tc->sack_sb.last_sacked_bytes
-    || tcp_ack_is_dupack (tc, b, prev_snd_wnd, prev_snd_una);
-
-  return (*is_dack || tcp_in_cong_recovery (tc));
+  if (tcp_old_ack_is_cc_event (tc, ac))
+    tcp_cc_handle_event (tc, ac);
 }
 
 /**
  * Process incoming ACK
  */
 static int
-tcp_rcv_ack (tcp_worker_ctx_t * wrk, tcp_connection_t * tc, vlib_buffer_t * b,
-	     tcp_header_t * th, u32 * error)
+tcp_rcv_ack (tcp_worker_ctx_t *wrk, tcp_connection_t *tc, vlib_buffer_t *b, tcp_header_t *th,
+	     u32 *error)
 {
-  u32 prev_snd_wnd, prev_snd_una;
-  tcp_rate_sample_t rs = { 0 };
-  u8 is_dack;
+  u32 ack = vnet_buffer (b)->tcp.ack_number, prev_snd_wnd;
+  tcp_ack_ctx_t ac = { 0 };
 
   TCP_EVT (TCP_EVT_CC_STAT, tc);
 
   /* If the ACK acks something not yet sent (SEG.ACK > SND.NXT) */
-  if (PREDICT_FALSE (seq_gt (vnet_buffer (b)->tcp.ack_number, tc->snd_nxt)))
+  if (PREDICT_FALSE (seq_gt (ack, tc->snd_nxt)))
     {
       tc->errors.above_ack_wnd += 1;
       *error = TCP_ERROR_ACK_FUTURE;
-      TCP_EVT (TCP_EVT_ACK_RCV_ERR, tc, 0, vnet_buffer (b)->tcp.ack_number);
+      TCP_EVT (TCP_EVT_ACK_RCV_ERR, tc, 0, ack);
       return -1;
     }
 
   /* If old ACK, probably it's an old dupack */
-  if (PREDICT_FALSE (seq_lt (vnet_buffer (b)->tcp.ack_number, tc->snd_una)))
+  if (PREDICT_FALSE (seq_lt (ack, tc->snd_una)))
     {
+      u32 old_ack_wnd;
+
       tc->errors.below_ack_wnd += 1;
       *error = TCP_ERROR_ACK_OLD;
-      TCP_EVT (TCP_EVT_ACK_RCV_ERR, tc, 1, vnet_buffer (b)->tcp.ack_number);
+      TCP_EVT (TCP_EVT_ACK_RCV_ERR, tc, 1, ack);
 
-      if (seq_lt (vnet_buffer (b)->tcp.ack_number, tc->snd_una - tc->rcv_wnd))
+      old_ack_wnd = tcp_old_ack_wnd (tc);
+      if (seq_lt (ack, tc->snd_una - old_ack_wnd))
 	return -1;
 
-      tcp_handle_old_ack (tc, &rs);
+      tcp_handle_old_ack (tc, &ac, ack);
 
       /* Don't drop yet */
       return 0;
@@ -944,41 +875,40 @@ tcp_rcv_ack (tcp_worker_ctx_t * wrk, tcp_connection_t * tc, vlib_buffer_t * b,
    * Looks okay, process feedback
    */
 
-  if (tcp_opts_sack_permitted (&tc->rcv_opts))
-    tcp_rcv_sacks (tc, vnet_buffer (b)->tcp.ack_number);
-
   prev_snd_wnd = tc->snd_wnd;
-  prev_snd_una = tc->snd_una;
-  tcp_update_snd_wnd (tc, vnet_buffer (b)->tcp.seq_number,
-		      vnet_buffer (b)->tcp.ack_number,
+  tcp_update_snd_wnd (tc, vnet_buffer (b)->tcp.seq_number, ack,
 		      clib_net_to_host_u16 (th->window) << tc->snd_wscale);
-  tc->bytes_acked = vnet_buffer (b)->tcp.ack_number - tc->snd_una;
-  tc->snd_una = vnet_buffer (b)->tcp.ack_number;
-  tcp_validate_txf_size (tc, tc->bytes_acked);
 
-  if (tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE)
-    tcp_bt_sample_delivery_rate (tc, &rs);
-  else
-    rs.delivered = tc->bytes_acked + tc->sack_sb.last_sacked_bytes -
-		   tc->sack_sb.last_bytes_delivered;
+  tcp_ack_handle_feedback (tc, ack, &ac);
 
-  if (tc->bytes_acked + tc->sack_sb.last_sacked_bytes)
+  tc->snd_una = ack;
+  tcp_validate_txf_size (tc, ac.bytes_acked);
+
+  if (ac.bytes_acked + ac.last_sacked_bytes)
     {
-      tcp_update_rtt (tc, &rs, vnet_buffer (b)->tcp.ack_number);
-      if (tc->bytes_acked)
-	tcp_program_dequeue (wrk, tc);
+      tcp_update_rtt (tc, &ac, ack);
+      if (ac.bytes_acked)
+	tcp_program_dequeue (wrk, tc, &ac);
     }
 
-  TCP_EVT (TCP_EVT_ACK_RCVD, tc);
+  ac.ack_flags |= tcp_ack_classify_duplicate (tc, b, prev_snd_wnd, &ac);
+
+  TCP_EVT (TCP_EVT_ACK_RCVD, tc, &ac);
 
   /*
    * Check if we have congestion event
    */
 
-  if (tcp_ack_is_cc_event (tc, b, prev_snd_wnd, prev_snd_una, &is_dack))
+  if (tcp_ack_needs_slow_path (tc, &ac))
     {
-      tcp_cc_handle_event (tc, &rs, is_dack);
-      tc->dupacks_in += is_dack;
+      if (tcp_tlp_is_pending (tc))
+	tcp_tlp_process_ack (tc, ack, &ac);
+
+      if (ac.ack_flags & TCP_ACK_F_DETECT_LOSS)
+	tcp_loss_on_ack (tc, &ac);
+
+      tcp_cc_handle_event (tc, &ac);
+      tc->dupacks_in += !!(ac.ack_flags & TCP_ACK_F_DUPACK);
       if (!tcp_in_cong_recovery (tc))
 	{
 	  *error = TCP_ERROR_ACK_OK;
@@ -993,7 +923,7 @@ tcp_rcv_ack (tcp_worker_ctx_t * wrk, tcp_connection_t * tc, vlib_buffer_t * b,
   /*
    * Update congestion control (slow start/congestion avoidance)
    */
-  tcp_cc_update (tc, &rs);
+  tcp_cc_update (tc, &ac);
   *error = TCP_ERROR_ACK_OK;
   return 0;
 }
@@ -1011,31 +941,31 @@ tcp_program_disconnect (tcp_worker_ctx_t * wrk, tcp_connection_t * tc)
 static void
 tcp_handle_disconnects (tcp_worker_ctx_t * wrk)
 {
-  clib_thread_index_t thread_index;
   u32 *pending_disconnects, *pending_resets;
   tcp_connection_t *tc;
   int i;
 
   if (vec_len (wrk->pending_disconnects))
     {
-      thread_index = wrk->vm->thread_index;
       pending_disconnects = wrk->pending_disconnects;
       for (i = 0; i < vec_len (pending_disconnects); i++)
 	{
-	  tc = tcp_connection_get (pending_disconnects[i], thread_index);
+	  tc = tcp_worker_connection_get (wrk, pending_disconnects[i]);
 	  tcp_disconnect_pending_off (tc);
 	  session_transport_closing_notify (&tc->connection);
+	  /* An RST after a FIN in the same dispatch leaves the connection CLOSED. */
+	  if (tc->state == TCP_STATE_CLOSED)
+	    session_transport_closed_notify (&tc->connection);
 	}
       vec_set_len (wrk->pending_disconnects, 0);
     }
 
   if (vec_len (wrk->pending_resets))
     {
-      thread_index = wrk->vm->thread_index;
       pending_resets = wrk->pending_resets;
       for (i = 0; i < vec_len (pending_resets); i++)
 	{
-	  tc = tcp_connection_get (pending_resets[i], thread_index);
+	  tc = tcp_worker_connection_get (wrk, pending_resets[i]);
 	  tcp_disconnect_pending_off (tc);
 	  tcp_handle_rst (tc);
 	}
@@ -1174,7 +1104,7 @@ static int
 tcp_buffer_discard_bytes (vlib_buffer_t * b, u32 n_bytes_to_drop)
 {
   /* Handle multi-buffer segments */
-  if (n_bytes_to_drop > b->current_length)
+  if (n_bytes_to_drop >= b->current_length)
     {
       u32 n_to_drop, first = b->current_length;
       vlib_main_t *vm = vlib_get_main ();
@@ -1342,6 +1272,7 @@ static void
 tcp_established_trace_frame (vlib_main_t * vm, vlib_node_runtime_t * node,
 			     vlib_frame_t * frame, u8 is_ip4)
 {
+  tcp_worker_ctx_t *wrk = tcp_get_worker (vm->thread_index);
   u32 *from, n_left;
 
   n_left = frame->n_vectors;
@@ -1361,8 +1292,7 @@ tcp_established_trace_frame (vlib_main_t * vm, vlib_node_runtime_t * node,
       if (b0->flags & VLIB_BUFFER_IS_TRACED)
 	{
 	  t0 = vlib_add_trace (vm, node, b0, sizeof (*t0));
-	  tc0 = tcp_connection_get (vnet_buffer (b0)->tcp.connection_index,
-				    vm->thread_index);
+	  tc0 = tcp_worker_connection_get (wrk, vnet_buffer (b0)->tcp.connection_index);
 	  th0 = tcp_buffer_hdr (b0);
 	  tcp_set_rx_trace_data (t0, tc0, th0, b0, is_ip4);
 	}
@@ -1415,7 +1345,7 @@ tcp46_established_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
   u32 n_left_from, *from;
   tcp_worker_ctx_t *wrk = tcp_get_worker (thread_index);
   vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b;
-  u16 err_counters[TCP_N_ERROR] = { 0 };
+  tcp_error_counters_t err_counters = { 0 };
 
   if (node->flags & VLIB_NODE_FLAG_TRACE)
     tcp_established_trace_frame (vm, node, frame, is_ip4);
@@ -1438,8 +1368,7 @@ tcp46_established_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
 	  CLIB_PREFETCH (b[1]->data, 2 * CLIB_CACHE_LINE_BYTES, LOAD);
 	}
 
-      tc = tcp_connection_get (vnet_buffer (b[0])->tcp.connection_index,
-			       thread_index);
+      tc = tcp_worker_connection_get (wrk, vnet_buffer (b[0])->tcp.connection_index);
       th = tcp_buffer_hdr (b[0]);
 
       if (PREDICT_FALSE (tcp_segment_is_exception (tc, th)))
@@ -1472,14 +1401,13 @@ tcp46_established_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
 	tcp_rcv_fin (wrk, tc, b[0], &error);
 
     done:
-      tcp_inc_err_counter (err_counters, error, 1);
-
+      tcp_inc_err_counter (&err_counters, error, 1);
       n_left_from -= 1;
       b += 1;
     }
 
   session_main_flush_enqueue_events (TRANSPORT_PROTO_TCP, thread_index);
-  tcp_store_err_counters (established, err_counters);
+  tcp_store_err_counters (vm, &err_counters, node->node_index);
   tcp_handle_postponed_dequeues (wrk);
   tcp_handle_disconnects (wrk);
   vlib_buffer_free (vm, from, frame->n_vectors);
@@ -1672,8 +1600,7 @@ tcp46_syn_sent_trace_frame (vlib_main_t *vm, vlib_node_runtime_t *node,
       b = vlib_get_buffer (vm, from[i]);
       if (!(b->flags & VLIB_BUFFER_IS_TRACED))
 	continue;
-      tc =
-	tcp_half_open_connection_get (vnet_buffer (b)->tcp.connection_index);
+      tc = tcp_ho_connection_get (vnet_buffer (b)->tcp.connection_index);
       t = vlib_add_trace (vm, node, b, sizeof (*t));
       tcp_set_rx_trace_data (t, tc, tcp_buffer_hdr (b), b, 1);
     }
@@ -1717,6 +1644,7 @@ static void
 tcp_input_trace_frame (vlib_main_t *vm, vlib_node_runtime_t *node,
 		       vlib_buffer_t **bs, u16 *nexts, u32 n_bufs, u8 is_ip4)
 {
+  tcp_worker_ctx_t *wrk = tcp_get_worker (vm->thread_index);
   tcp_connection_t *tc;
   tcp_header_t *tcp;
   tcp_rx_trace_t *t;
@@ -1741,11 +1669,9 @@ tcp_input_trace_frame (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  if (flags == TCP_STATE_LISTEN)
 	    tc = tcp_listener_get (vnet_buffer (bs[i])->tcp.connection_index);
 	  else if (flags == TCP_STATE_SYN_SENT)
-	    tc = tcp_half_open_connection_get (
-	      vnet_buffer (bs[i])->tcp.connection_index);
+	    tc = tcp_ho_connection_get (vnet_buffer (bs[i])->tcp.connection_index);
 	  else
-	    tc = tcp_connection_get (vnet_buffer (bs[i])->tcp.connection_index,
-				     vm->thread_index);
+	    tc = tcp_worker_connection_get (wrk, vnet_buffer (bs[i])->tcp.connection_index);
 	}
       tcp = tcp_buffer_hdr (bs[i]);
       tcp_set_rx_trace_data (t, tc, tcp, bs[i], is_ip4);
@@ -1775,8 +1701,7 @@ tcp46_syn_sent_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
       tcp_connection_t *tc, *new_tc;
       tcp_header_t *tcp;
 
-      tc = tcp_half_open_connection_get (
-	vnet_buffer (b[0])->tcp.connection_index);
+      tc = tcp_ho_connection_get_if_valid (vnet_buffer (b[0])->tcp.connection_index);
       if (PREDICT_FALSE (tc == 0))
 	{
 	  error = TCP_ERROR_INVALID_CONNECTION;
@@ -1899,6 +1824,7 @@ tcp46_syn_sent_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 
       /* RFC7323 sec 2.2: Window field in a syn segment must not be scaled */
       new_tc->snd_wnd = clib_net_to_host_u16 (tcp->window);
+      new_tc->snd_wnd_max = new_tc->snd_wnd;
       new_tc->snd_wl1 = seq;
       new_tc->snd_wl2 = ack;
 
@@ -1933,6 +1859,7 @@ tcp46_syn_sent_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  new_tc->tx_fifo_size = transport_tx_fifo_size (&new_tc->connection);
 	  /* Update rtt with the syn-ack sample */
 	  tcp_estimate_initial_rtt (new_tc);
+	  tcp_connection_tx_pacer_update (new_tc);
 	  TCP_EVT (TCP_EVT_SYNACK_RCVD, new_tc);
 	  error = TCP_ERROR_SYN_ACKS_RCVD;
 	}
@@ -2040,7 +1967,7 @@ static void
 tcp46_rcv_process_trace_frame (vlib_main_t *vm, vlib_node_runtime_t *node,
 			       u32 *from, u32 n_bufs)
 {
-  clib_thread_index_t thread_index = vm->thread_index;
+  tcp_worker_ctx_t *wrk = tcp_get_worker (vm->thread_index);
   tcp_connection_t *tc = 0;
   tcp_rx_trace_t *t;
   vlib_buffer_t *b;
@@ -2051,55 +1978,10 @@ tcp46_rcv_process_trace_frame (vlib_main_t *vm, vlib_node_runtime_t *node,
       b = vlib_get_buffer (vm, from[i]);
       if (!(b->flags & VLIB_BUFFER_IS_TRACED))
 	continue;
-      tc = tcp_connection_get (vnet_buffer (b)->tcp.connection_index,
-			       thread_index);
+      tc = tcp_worker_connection_get (wrk, vnet_buffer (b)->tcp.connection_index);
       t = vlib_add_trace (vm, node, b, sizeof (*t));
       tcp_set_rx_trace_data (t, tc, tcp_buffer_hdr (b), b, 1);
     }
-}
-
-/**
- * ACK step of CLOSE_WAIT and FIN_WAIT_1: tcp_rcv_ack, then, while our FIN
- * waits for queued data (TCP_CONN_FINPNDG), the drain bound.
- *
- * An ACK of new data after the app's close restarts the drain bound, so
- * that it limits the time without progress, not the total time to deliver
- * what the app wrote before closing: the close-wait time once the peer's
- * FIN arrived, else the fin-wait-1 time the close armed. That includes
- * partial ACKs during loss recovery, which tcp_rcv_ack advances snd_una
- * for and then asks to drop. No drain bound applies while the app holds a
- * half-closed session.
- *
- * Returns -1 to drop the segment, as tcp_rcv_ack; 1 if our FIN is pending
- * and all queued data is ACKed, so the FIN can be sent; else 0.
- */
-static int
-tcp_rcv_ack_closing (tcp_worker_ctx_t *wrk, tcp_connection_t *tc,
-		     vlib_buffer_t *b, tcp_header_t *th, u32 *error)
-{
-  u32 prev_snd_una = tc->snd_una, bound;
-  int rv;
-
-  rv = tcp_rcv_ack (wrk, tc, b, th, error);
-
-  if (!(tc->flags & TCP_CONN_FINPNDG))
-    return rv;
-
-  /* TX fifo finally drained */
-  if (!rv && transport_max_tx_dequeue (&tc->connection) <= tc->burst_acked)
-    return 1;
-
-  if (seq_gt (tc->snd_una, prev_snd_una)
-      && !(tc->flags & TCP_CONN_HALF_CLOSED))
-    {
-      if (tc->state == TCP_STATE_CLOSE_WAIT
-	  || (tc->flags & TCP_CONN_FINRCVD))
-	bound = tcp_cfg.closewait_time;
-      else
-	bound = tcp_cfg.finwait1_time;
-      tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE, bound);
-    }
-  return rv;
 }
 
 /**
@@ -2111,7 +1993,7 @@ tcp46_rcv_process_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 			  vlib_frame_t *frame, int is_ip4)
 {
   clib_thread_index_t thread_index = vm->thread_index;
-  u32 n_left_from, *from;
+  u32 n_left_from, *from, max_deq;
   tcp_worker_ctx_t *wrk = tcp_get_worker (thread_index);
   vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b;
 
@@ -2127,13 +2009,12 @@ tcp46_rcv_process_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
   while (n_left_from > 0)
     {
       u32 error = TCP_ERROR_NONE;
+      u32 prev_snd_una;
       tcp_header_t *tcp = 0;
       tcp_connection_t *tc;
       u8 is_fin;
-      int rv;
 
-      tc = tcp_connection_get (vnet_buffer (b[0])->tcp.connection_index,
-			       thread_index);
+      tc = tcp_connection_get_if_valid (vnet_buffer (b[0])->tcp.connection_index, thread_index);
       if (PREDICT_FALSE (tc == 0))
 	{
 	  error = TCP_ERROR_INVALID_CONNECTION;
@@ -2212,6 +2093,7 @@ tcp46_rcv_process_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  tc->snd_una = vnet_buffer (b[0])->tcp.ack_number;
 	  tc->snd_wnd = clib_net_to_host_u16 (tcp->window)
 			<< tc->rcv_opts.wscale;
+	  tc->snd_wnd_max = clib_max (tc->snd_wnd_max, tc->snd_wnd);
 	  tc->snd_wl1 = vnet_buffer (b[0])->tcp.seq_number;
 	  tc->snd_wl2 = vnet_buffer (b[0])->tcp.ack_number;
 
@@ -2237,16 +2119,21 @@ tcp46_rcv_process_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  /* In addition to the processing for the ESTABLISHED state, if
 	   * our FIN is now acknowledged then enter FIN-WAIT-2 and
 	   * continue processing in that state. */
-	  rv = tcp_rcv_ack_closing (wrk, tc, b[0], tcp, &error);
-	  if (rv < 0)
+	  prev_snd_una = tc->snd_una;
+	  if (tcp_rcv_ack (wrk, tc, b[0], tcp, &error))
 	    goto drop;
 
 	  /* Still have to send the FIN */
 	  if (tc->flags & TCP_CONN_FINPNDG)
 	    {
 	      /* TX fifo finally drained */
-	      if (rv)
+	      max_deq = transport_max_tx_dequeue (&tc->connection);
+	      if (max_deq <= tc->burst_acked)
 		tcp_send_fin (tc);
+	      /* If a fin was received and data was acked extend wait */
+	      else if ((tc->flags & TCP_CONN_FINRCVD) && seq_gt (tc->snd_una, prev_snd_una))
+		tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
+				  tcp_cfg.closewait_time);
 	    }
 	  /* If FIN is ACKed */
 	  else if (tc->snd_una == tc->snd_nxt)
@@ -2288,12 +2175,15 @@ tcp46_rcv_process_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  break;
 	case TCP_STATE_CLOSE_WAIT:
 	  /* Do the same processing as for the ESTABLISHED state. */
-	  rv = tcp_rcv_ack_closing (wrk, tc, b[0], tcp, &error);
-	  if (rv < 0)
+	  if (tcp_rcv_ack (wrk, tc, b[0], tcp, &error))
 	    goto drop;
 
-	  /* No FIN pending, or still have outstanding tx data */
-	  if (!rv)
+	  if (!(tc->flags & TCP_CONN_FINPNDG))
+	    break;
+
+	  /* Still have outstanding tx data */
+	  max_deq = transport_max_tx_dequeue (&tc->connection);
+	  if (max_deq > tc->burst_acked)
 	    break;
 
 	  tcp_connection_timers_reset (tc);
@@ -2453,6 +2343,10 @@ tcp46_rcv_process_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  tcp_timer_set (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
 			 tcp_cfg.timewait_time);
 	  tcp_program_ack (tc);
+	  /* if closing with unread data flush events otherwise event might be in wrong order and
+	   * app will not receive notification, this can if app shutdown the connection */
+	  if (transport_max_rx_dequeue (&tc->connection))
+	    session_main_flush_enqueue_events (TRANSPORT_PROTO_TCP, thread_index);
 	  session_transport_closed_notify (&tc->connection);
 	  break;
 	case TCP_STATE_TIME_WAIT:
@@ -2621,25 +2515,38 @@ tcp46_listen_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
       /* Probably we are in time-wait or closed state */
       else
 	{
+	  u32 fib_index;
 	  tcp_connection_t *tc;
-	  tc = tcp_connection_get (vnet_buffer (b[0])->tcp.connection_index,
-				   thread_index);
-	  if (!tc || tc->state != TCP_STATE_TIME_WAIT)
+	  tc = tcp_connection_get_if_valid (vnet_buffer (b[0])->tcp.connection_index, thread_index);
+	  if (!tc)
 	    {
+	      tcp_inc_counter (listen, TCP_ERROR_INVALID_CONNECTION, 1);
+	      goto done;
+	    }
+
+	  fib_index = tc->c_fib_index;
+	  switch (tc->state)
+	    {
+	    case TCP_STATE_TIME_WAIT:
+	      if (PREDICT_FALSE (!syn_during_timewait (tc, b[0], &tw_iss)))
+		{
+		  /* This SYN can't be accepted */
+		  tcp_inc_counter (listen, TCP_ERROR_CREATE_EXISTS, 1);
+		  goto done;
+		}
+	      /* clean up the old session */
+	      tcp_connection_cleanup_and_notify (tc);
+	      break;
+	    case TCP_STATE_CLOSED:
+	      session_lookup_del_connection (&tc->connection);
+	      tc->c_flags |= TRANSPORT_CONNECTION_F_NO_LOOKUP;
+	      break;
+	    default:
 	      tcp_inc_counter (listen, TCP_ERROR_CREATE_EXISTS, 1);
 	      goto done;
 	    }
 
-	  if (PREDICT_FALSE (!syn_during_timewait (tc, b[0], &tw_iss)))
-	    {
-	      /* This SYN can't be accepted */
-	      tcp_inc_counter (listen, TCP_ERROR_CREATE_EXISTS, 1);
-	      goto done;
-	    }
-
-	  lc = tcp_lookup_listener (b[0], tc->c_fib_index, is_ip4);
-	  /* clean up the old session */
-	  tcp_connection_cleanup_and_notify (tc);
+	  lc = tcp_lookup_listener (b[0], fib_index, is_ip4);
 	  /* listener was cleaned up */
 	  if (!lc)
 	    {
@@ -2651,7 +2558,7 @@ tcp46_listen_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
       /* Make sure connection wasn't just created */
       child =
 	tcp_lookup_connection (lc->c_fib_index, b[0], thread_index, is_ip4);
-      if (PREDICT_FALSE (child->state != TCP_STATE_LISTEN))
+      if (PREDICT_FALSE (child && child->state != TCP_STATE_LISTEN))
 	{
 	  tcp_inc_counter (listen, TCP_ERROR_CREATE_EXISTS, 1);
 	  goto done;
@@ -2666,7 +2573,14 @@ tcp46_listen_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
       /* 3. check for a SYN (did that already) */
 
       /* Create child session and send SYN-ACK */
-      child = tcp_connection_alloc (thread_index);
+      if (PREDICT_FALSE (thread_index == lc->c_thread_index))
+	{
+	  u32 lc_index = lc->c_c_index;
+	  child = tcp_connection_alloc (thread_index);
+	  lc = tcp_listener_get (lc_index);
+	}
+      else
+	child = tcp_connection_alloc (thread_index);
 
       if (tcp_options_parse (tcp_buffer_hdr (b[0]), &child->rcv_opts, 1))
 	{
@@ -2680,6 +2594,8 @@ tcp46_listen_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
       child->state = TCP_STATE_SYN_RCVD;
       child->c_fib_index = lc->c_fib_index;
       child->cc_algo = lc->cc_algo;
+      /* do not attempt to cleanup local endpoint */
+      child->cfg_flags |= TCP_CFG_F_NO_ENDPOINT;
 
       /* In the regular case, the tw_iss will be zero, but
        * in the special case of syn arriving in time_wait state, the value
@@ -2829,8 +2745,8 @@ tcp_input_set_error_next (tcp_main_t * tm, u16 * next, u32 * error, u8 is_ip4)
 }
 
 static inline void
-tcp_input_dispatch_buffer (tcp_main_t *tm, tcp_connection_t *tc,
-			   vlib_buffer_t *b, u16 *next, u16 *err_counters)
+tcp_input_dispatch_buffer (tcp_main_t *tm, tcp_connection_t *tc, vlib_buffer_t *b, u16 *next,
+			   tcp_error_counters_t *err_counters)
 {
   tcp_header_t *tcp;
   u32 error;
@@ -2868,7 +2784,7 @@ tcp46_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
   tcp_main_t *tm = vnet_get_tcp_main ();
   vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b;
   u16 nexts[VLIB_FRAME_SIZE], *next;
-  u16 err_counters[TCP_N_ERROR] = { 0 };
+  tcp_error_counters_t err_counters = { 0 };
 
   tcp_update_time_now (tcp_get_worker (thread_index));
 
@@ -2905,8 +2821,8 @@ tcp46_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
 	  vnet_buffer (b[0])->tcp.connection_index = tc0->c_c_index;
 	  vnet_buffer (b[1])->tcp.connection_index = tc1->c_c_index;
 
-	  tcp_input_dispatch_buffer (tm, tc0, b[0], &next[0], err_counters);
-	  tcp_input_dispatch_buffer (tm, tc1, b[1], &next[1], err_counters);
+	  tcp_input_dispatch_buffer (tm, tc0, b[0], &next[0], &err_counters);
+	  tcp_input_dispatch_buffer (tm, tc1, b[1], &next[1], &err_counters);
 	}
       else
 	{
@@ -2914,26 +2830,24 @@ tcp46_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
 	    {
 	      ASSERT (tcp_lookup_is_valid (tc0, b[0], tcp_buffer_hdr (b[0])));
 	      vnet_buffer (b[0])->tcp.connection_index = tc0->c_c_index;
-	      tcp_input_dispatch_buffer (tm, tc0, b[0], &next[0],
-					 err_counters);
+	      tcp_input_dispatch_buffer (tm, tc0, b[0], &next[0], &err_counters);
 	    }
 	  else
 	    {
 	      tcp_input_set_error_next (tm, &next[0], &error0, is_ip4);
-	      tcp_inc_err_counter (err_counters, error0, 1);
+	      tcp_inc_err_counter (&err_counters, error0, 1);
 	    }
 
 	  if (PREDICT_TRUE (tc1 != 0))
 	    {
 	      ASSERT (tcp_lookup_is_valid (tc1, b[1], tcp_buffer_hdr (b[1])));
 	      vnet_buffer (b[1])->tcp.connection_index = tc1->c_c_index;
-	      tcp_input_dispatch_buffer (tm, tc1, b[1], &next[1],
-					 err_counters);
+	      tcp_input_dispatch_buffer (tm, tc1, b[1], &next[1], &err_counters);
 	    }
 	  else
 	    {
 	      tcp_input_set_error_next (tm, &next[1], &error1, is_ip4);
-	      tcp_inc_err_counter (err_counters, error1, 1);
+	      tcp_inc_err_counter (&err_counters, error1, 1);
 	    }
 	}
 
@@ -2958,12 +2872,12 @@ tcp46_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
 	{
 	  ASSERT (tcp_lookup_is_valid (tc0, b[0], tcp_buffer_hdr (b[0])));
 	  vnet_buffer (b[0])->tcp.connection_index = tc0->c_c_index;
-	  tcp_input_dispatch_buffer (tm, tc0, b[0], &next[0], err_counters);
+	  tcp_input_dispatch_buffer (tm, tc0, b[0], &next[0], &err_counters);
 	}
       else
 	{
 	  tcp_input_set_error_next (tm, &next[0], &error0, is_ip4);
-	  tcp_inc_err_counter (err_counters, error0, 1);
+	  tcp_inc_err_counter (&err_counters, error0, 1);
 	}
 
       b += 1;
@@ -2974,7 +2888,7 @@ tcp46_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
   if (PREDICT_FALSE (node->flags & VLIB_NODE_FLAG_TRACE))
     tcp_input_trace_frame (vm, node, bufs, nexts, frame->n_vectors, is_ip4);
 
-  tcp_store_err_counters (input, err_counters);
+  tcp_store_err_counters (vm, &err_counters, node->node_index);
   vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);
   return frame->n_vectors;
 }
@@ -3340,11 +3254,3 @@ tcp_input_init (vlib_main_t * vm)
 VLIB_INIT_FUNCTION (tcp_input_init);
 
 #endif /* CLIB_MARCH_VARIANT */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

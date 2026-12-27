@@ -1,41 +1,9 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * config.c: feature configuration
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* config.c: feature configuration */
 
 #include <vnet/vnet.h>
 
@@ -146,14 +114,11 @@ find_config_with_features (vlib_main_t * vm,
       /* Allocate copy of config string in heap.
          VLIB buffers will maintain pointers to heap as they read out
          configuration data. */
-      c->config_string_heap_index
-	= heap_alloc (cm->config_string_heap, vec_len (config_string) + 1,
-		      c->config_string_heap_handle);
+      c->config_string_heap_index = heap_alloc (
+	*vnet_get_config_heap (cm), vec_len (config_string) + 1, c->config_string_heap_handle);
 
       /* First element in heap points back to pool index. */
-      d =
-	vec_elt_at_index (cm->config_string_heap,
-			  c->config_string_heap_index);
+      d = vec_elt_at_index (*vnet_get_config_heap (cm), c->config_string_heap_index);
       d[0] = c->index;
       clib_memcpy (d + 1, config_string, vec_bytes (config_string));
       hash_set_mem (cm->config_string_hash, config_string, c->index);
@@ -177,10 +142,16 @@ vnet_config_init (vlib_main_t * vm,
 		  int n_start_node_names,
 		  char *feature_node_names[], int n_feature_node_names)
 {
+  u32 *config_string_heap;
+  u32 **external_string_heap_ptr;
   vlib_node_t *n;
   u32 i;
 
+  config_string_heap = cm->config_string_heap;
+  external_string_heap_ptr = cm->external_string_heap_ptr;
   clib_memset (cm, 0, sizeof (cm[0]));
+  cm->config_string_heap = config_string_heap;
+  cm->external_string_heap_ptr = external_string_heap_ptr;
 
   cm->config_string_hash =
     hash_create_vec (0,
@@ -242,15 +213,15 @@ feature_cmp (void *a1, void *a2)
 }
 
 always_inline u32 *
-vnet_get_config_heap (vnet_config_main_t * cm, u32 ci)
+vnet_get_config_heap_entry (vnet_config_main_t *cm, u32 ci)
 {
-  return heap_elt_at_index (cm->config_string_heap, ci);
+  return heap_elt_at_index (*vnet_get_config_heap (cm), ci);
 }
 
 void
 vnet_config_del (vnet_config_main_t * cm, u32 config_id)
 {
-  u32 *p = vnet_get_config_heap (cm, config_id);
+  u32 *p = vnet_get_config_heap_entry (cm, config_id);
   vnet_config_t *old = pool_elt_at_index (cm->config_pool, p[-1]);
   remove_reference (cm, old);
 }
@@ -282,7 +253,7 @@ vnet_config_modify_end_node (vlib_main_t * vm,
     }
   else
     {
-      u32 *p = vnet_get_config_heap (cm, config_string_heap_index);
+      u32 *p = vnet_get_config_heap_entry (cm, config_string_heap_index);
       old = pool_elt_at_index (cm->config_pool, p[-1]);
       new_features = old->features;
       if (new_features)
@@ -353,7 +324,7 @@ vnet_config_add_feature (vlib_main_t * vm,
     }
   else
     {
-      u32 *p = vnet_get_config_heap (cm, config_string_heap_index);
+      u32 *p = vnet_get_config_heap_entry (cm, config_string_heap_index);
       old = pool_elt_at_index (cm->config_pool, p[-1]);
       new_features = old->features;
       end_node_index =
@@ -411,7 +382,7 @@ vnet_config_del_feature (vlib_main_t * vm,
   u32 n_feature_config_u32s;
 
   {
-    u32 *p = vnet_get_config_heap (cm, config_string_heap_index);
+    u32 *p = vnet_get_config_heap_entry (cm, config_string_heap_index);
 
     old = pool_elt_at_index (cm->config_pool, p[-1]);
   }
@@ -457,11 +428,3 @@ vnet_config_del_feature (vlib_main_t * vm,
     = new - cm->config_pool;
   return new->config_string_heap_index + 1;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

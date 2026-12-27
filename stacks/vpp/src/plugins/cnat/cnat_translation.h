@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef __CNAT_TRANSLATION_H__
@@ -25,38 +15,6 @@
  */
 extern vlib_combined_counter_main_t cnat_translation_counters;
 
-
-/**
- * Data used to track an EP in the FIB
- */
-typedef struct cnat_ep_trk_t_
-{
-  /**
-   * The EP being tracked
-   */
-  cnat_endpoint_t ct_ep[VLIB_N_DIR];
-
-  /**
-   * The FIB entry for the EP
-   */
-  fib_node_index_t ct_fei;
-
-  /**
-   * The sibling on the entry's child list
-   */
-  u32 ct_sibling;
-
-  /**
-   * The forwarding contributed by the entry
-   */
-  dpo_id_t ct_dpo;
-
-  /**
-   * Allows to disable if not resolved yet
-   */
-  u8 ct_flags; /* cnat_trk_flag_t */
-} cnat_ep_trk_t;
-
 typedef enum cnat_translation_flag_t_
 {
   /* Do allocate a source port */
@@ -67,6 +25,14 @@ typedef enum cnat_translation_flag_t_
   CNAT_TR_FLAG_STACKED = (1 << 1),
   /* Do not create a return session */
   CNAT_TR_FLAG_NO_RETURN_SESSION = (1 << 2),
+  /* Do not create a client */
+  CNAT_TR_FLAG_NO_CLIENT = (1 << 3),
+  /* IP already present in the FIB, need to interpose dpo */
+  CNAT_TR_FLAG_EXCLUSIVE = (1 << 4),
+  /* only return traffic is allowed through this translation */
+  CNAT_TR_FLAG_RETURN_ONLY = (1 << 5),
+  /* this is a SNAT+DNAT translation */
+  CNAT_TR_FLAG_SNAT_DNAT = (1 << 6),
 } __clib_packed cnat_translation_flag_t;
 
 typedef enum
@@ -136,12 +102,12 @@ typedef struct cnat_translation_t_
   /**
    * The vector of tracked back-ends
    */
-  cnat_ep_trk_t *ct_paths;
+  index_t *ct_paths_indexes;
 
   /**
    * The vector of active tracked back-ends
    */
-  cnat_ep_trk_t *ct_active_paths;
+  index_t *ct_active_paths_indexes;
 
   /**
    * The ip protocol for the translation
@@ -157,7 +123,7 @@ typedef struct cnat_translation_t_
   /**
    * Own index (if copied for trace)
    */
-  index_t index;
+  index_t ct_index;
 
   /**
    * Translation flags
@@ -181,6 +147,8 @@ typedef struct cnat_translation_t_
 } cnat_translation_t;
 
 extern cnat_translation_t *cnat_translation_pool;
+extern cnat_ep_trk_t *cnat_ep_trk_pool;
+extern void cnat_ep_trk_delete_notify (index_t *trk_index);
 
 extern u8 *format_cnat_translation (u8 * s, va_list * args);
 
@@ -204,7 +172,7 @@ extern u32 cnat_translation_update (cnat_endpoint_t *vip,
  *
  * @param id the ID as returned from the create
  */
-extern int cnat_translation_delete (u32 id);
+extern int cnat_translation_delete (u32 id, u32 fib_index);
 
 /**
  * Callback function invoked during a walk of all translations
@@ -255,14 +223,14 @@ cnat_translation_get (index_t cti)
 }
 
 static_always_inline cnat_translation_t *
-cnat_find_translation (index_t cti, u16 port, ip_protocol_t proto)
+cnat_find_translation (index_t cci, u16 port, ip_protocol_t proto)
 {
   clib_bihash_kv_8_8_t bkey, bvalue;
   u64 key;
   int rv;
 
   key = ((u64) proto << 24) | port;
-  key = key << 32 | (u32) cti;
+  key = key << 32 | (u32) cci;
 
   bkey.key = key;
   rv = clib_bihash_search_inline_2_8_8 (&cnat_translation_db, &bkey, &bvalue);
@@ -271,13 +239,4 @@ cnat_find_translation (index_t cti, u16 port, ip_protocol_t proto)
 
   return (NULL);
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */
-
 #endif

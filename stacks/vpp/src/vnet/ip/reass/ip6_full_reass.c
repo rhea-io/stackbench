@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 /**
@@ -712,8 +702,8 @@ ip6_full_reass_finalize (vlib_main_t * vm, vlib_node_runtime_t * node,
       u32 tmp_bi = sub_chain_bi;
       vlib_buffer_t *tmp = vlib_get_buffer (vm, tmp_bi);
       vnet_buffer_opaque_t *vnb = vnet_buffer (tmp);
-      if (!(vnb->ip.reass.range_first >= vnb->ip.reass.fragment_first) &&
-	  !(vnb->ip.reass.range_last > vnb->ip.reass.fragment_first))
+      if (vnb->ip.reass.range_first < vnb->ip.reass.fragment_first ||
+	  vnb->ip.reass.range_last < vnb->ip.reass.fragment_first)
 	{
 	  rv = IP6_FULL_REASS_RC_INTERNAL_ERROR;
 	  goto free_buffers_and_return;
@@ -1017,8 +1007,7 @@ ip6_full_reass_update (vlib_main_t *vm, vlib_node_runtime_t *node,
       goto check_if_done_maybe;
     }
   reass->min_fragment_length =
-    clib_min (clib_net_to_host_u16 (fip->payload_length),
-	      fvnb->ip.reass.estimated_mtu);
+    clib_min (clib_net_to_host_u16 (fip->payload_length), reass->min_fragment_length);
   while (~0 != candidate_range_bi)
     {
       vlib_buffer_t *candidate_b = vlib_get_buffer (vm, candidate_range_bi);
@@ -1063,10 +1052,10 @@ ip6_full_reass_update (vlib_main_t *vm, vlib_node_runtime_t *node,
 	}
       break;
     }
-  ++reass->fragments_n;
 check_if_done_maybe:
   if (consumed)
     {
+      ++reass->fragments_n;
       if (PREDICT_FALSE (fb->flags & VLIB_BUFFER_IS_TRACED))
 	{
 	  ip6_full_reass_add_trace (vm, node, reass, *bi0, frag_hdr, RANGE_NEW,
@@ -1362,13 +1351,20 @@ ip6_full_reassembly_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		}
 	      if (~0 != counter)
 		{
-		  vlib_node_increment_counter (vm, node->node_index, counter,
-					       1);
 		  ip6_full_reass_drop_all (vm, node, reass, &n_left_to_next,
 					   &to_next);
 		  ip6_full_reass_free (rm, rt, reass);
-		  goto next_packet;
-		  break;
+
+		  if (bi0 != ~0)
+		    {
+		      next0 = IP6_FULL_REASSEMBLY_NEXT_DROP;
+		      error0 = counter;
+		    }
+		  else
+		    {
+		      vlib_node_increment_counter (vm, node->node_index, counter, 1);
+		      goto next_packet;
+		    }
 		}
 	    }
 	  else
@@ -1553,6 +1549,13 @@ VLIB_REGISTER_NODE (ip6_full_reass_node_custom) = {
 };
 
 #ifndef CLIB_MARCH_VARIANT
+uword
+ip6_full_reass_custom_register_next_node (uword node_index)
+{
+  return vlib_node_add_next (vlib_get_main (),
+			     ip6_full_reass_node_custom.index, node_index);
+}
+
 static u32
 ip6_full_reass_get_nbuckets ()
 {
@@ -1699,13 +1702,18 @@ ip6_full_reass_init_function (vlib_main_t * vm)
 			 ip6_local_full_reass_node.index);
   rm->is_local_reass_enabled = 1;
 
-  rm->fq_index = vlib_frame_queue_main_init (ip6_full_reass_node.index, 0);
-  rm->fq_local_index =
-    vlib_frame_queue_main_init (ip6_local_full_reass_node.index, 0);
-  rm->fq_feature_index =
-    vlib_frame_queue_main_init (ip6_full_reass_node_feature.index, 0);
-  rm->fq_custom_index =
-    vlib_frame_queue_main_init (ip6_full_reass_node_custom.index, 0);
+  rm->fq_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ip6_full_reass_node.index,
+  });
+  rm->fq_local_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ip6_local_full_reass_node.index,
+  });
+  rm->fq_feature_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ip6_full_reass_node_feature.index,
+  });
+  rm->fq_custom_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ip6_full_reass_node_custom.index,
+  });
 
   rm->feature_use_refcount_per_intf = NULL;
   return error;
@@ -1764,10 +1772,7 @@ ip6_full_reass_walk_expired (vlib_main_t *vm, vlib_node_runtime_t *node,
 
 	  u32 beg = rt->last_id;
 	  /* to ensure we walk at least once per sec per context */
-	  u32 end = beg + (IP6_FULL_REASS_MAX_REASSEMBLIES_DEFAULT *
-			     IP6_FULL_REASS_EXPIRE_WALK_INTERVAL_DEFAULT_MS /
-			     MSEC_PER_SEC +
-			   1);
+	  u32 end = beg + (rm->max_reass_n * rm->expire_walk_interval_ms / MSEC_PER_SEC + 1);
 	  if (end > vec_len (rt->pool))
 	    {
 	      end = vec_len (rt->pool);
@@ -2065,8 +2070,8 @@ ip6_full_reassembly_handoff_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
       ti += 1;
       b += 1;
     }
-  n_enq = vlib_buffer_enqueue_to_thread (vm, node, fq_index, from,
-					 thread_indices, frame->n_vectors, 1);
+  n_enq =
+    vlib_buffer_enqueue_to_thread (vm, node, fq_index, from, thread_indices, frame->n_vectors);
 
   if (n_enq < frame->n_vectors)
     vlib_node_increment_counter (vm, node->node_index,
@@ -2217,11 +2222,3 @@ ip6_local_full_reass_enabled ()
 }
 
 #endif
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

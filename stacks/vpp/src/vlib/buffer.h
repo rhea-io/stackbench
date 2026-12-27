@@ -1,41 +1,9 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * buffer.h: VLIB buffers
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* buffer.h: VLIB buffers */
 
 #ifndef included_vlib_buffer_h
 #define included_vlib_buffer_h
@@ -153,10 +121,22 @@ enum
   /** Opaque data used by sub-graphs for their own purposes. */               \
   u32 opaque[10];
 
-typedef struct
+typedef union
 {
-  CLIB_ALIGN_MARK (align_mark, 64);
-  vlib_buffer_template_fields
+  struct
+  {
+    CLIB_ALIGN_MARK (align_mark, 64);
+    vlib_buffer_template_fields
+  };
+#ifdef CLIB_HAVE_VEC128
+  u8x16 as_u8x16[4];
+#endif
+#ifdef CLIB_HAVE_VEC256
+  u8x32 as_u8x32[2];
+#endif
+#ifdef CLIB_HAVE_VEC512
+  u8x64 as_u8x64[1];
+#endif
 } vlib_buffer_template_t;
 
 STATIC_ASSERT_SIZEOF (vlib_buffer_template_t, 64);
@@ -489,6 +469,12 @@ typedef struct
 
 #define VLIB_BUFFER_MAX_NUMA_NODES 32
 
+typedef enum
+{
+  VLIB_BUFFER_LAYOUT_PACKED,
+  VLIB_BUFFER_LAYOUT_NATURAL,
+} vlib_buffer_layout_t;
+
 typedef u32 (vlib_buffer_alloc_free_callback_t) (struct vlib_main_t *vm,
 						 u8 buffer_pool_index,
 						 u32 *buffers, u32 n_buffers);
@@ -513,6 +499,7 @@ typedef struct
   u16 ext_hdr_size;
   u32 default_data_size;
   clib_mem_page_sz_t log2_page_size;
+  vlib_buffer_layout_t layout;
 
   /* Hash table mapping buffer index into number
      0 => allocated but free, 1 => allocated and not-free.
@@ -544,11 +531,3 @@ vnet_buffer_set_ext_hdr_size() \
 }
 
 #endif /* included_vlib_buffer_h */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

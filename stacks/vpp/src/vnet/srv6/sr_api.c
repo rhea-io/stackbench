@@ -1,20 +1,9 @@
-/*
- *------------------------------------------------------------------
- * sr_api.c - ipv6 segment routing api
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
+ */
+
+/*
+ * sr_api.c - ipv6 segment routing api
  */
 
 #include <vnet/vnet.h>
@@ -43,11 +32,11 @@ static void vl_api_sr_localsid_add_del_t_handler
   u16 localsid_prefix_len = 128;
   ip46_address_t prefix;
   ip6_address_t localsid;
-/*
- * int sr_cli_localsid (char is_del, ip6_address_t *localsid_addr,
- *  char end_psp, u8 behavior, u32 sw_if_index, u32 vlan_index, u32 fib_table,
- *  ip46_address_t *nh_addr, void *ls_plugin_mem)
- */
+  /*
+   * int sr_cli_localsid (char is_del, ip6_address_t *localsid_addr,
+   *  char end_psp, u8 behavior, u32 sw_if_index, u32 fib_table,
+   *  ip46_address_t *nh_addr, void *ls_plugin_mem)
+   */
   if (mp->behavior == SR_BEHAVIOR_X || mp->behavior == SR_BEHAVIOR_UA ||
       mp->behavior == SR_BEHAVIOR_DX6 || mp->behavior == SR_BEHAVIOR_DX4 ||
       mp->behavior == SR_BEHAVIOR_DX2)
@@ -69,17 +58,90 @@ static void vl_api_sr_localsid_add_del_t_handler
   ip6_address_decode (mp->localsid, &localsid);
   ip_address_decode (&mp->nh_addr, &prefix);
 
-  rv = sr_cli_localsid (mp->is_del, &localsid, localsid_prefix_len,
-			mp->end_psp, mp->behavior, ntohl (mp->sw_if_index),
-			ntohl (mp->vlan_index), ntohl (mp->fib_table), &prefix,
-			usid_len, NULL);
+  rv = sr_cli_localsid (mp->is_del, &localsid, localsid_prefix_len, mp->end_psp, mp->behavior,
+			ntohl (mp->sw_if_index), ntohl (mp->fib_table), &prefix, usid_len, NULL);
 
   BAD_SW_IF_INDEX_LABEL;
   REPLY_MACRO (VL_API_SR_LOCALSID_ADD_DEL_REPLY);
 }
 
 static void
-vl_api_sr_policy_add_t_handler (vl_api_sr_policy_add_t * mp)
+vl_api_sr_localsid_add_del_v2_t_handler (vl_api_sr_localsid_add_del_v2_t *mp)
+{
+  vl_api_sr_localsid_add_del_v2_reply_t *rmp;
+  int rv = 0;
+  int usid_len = 0;
+  u16 localsid_prefix_len = 128;
+  ip46_address_t prefix;
+  ip6_address_t localsid;
+  u8 lengths_set = mp->locator_block_len || mp->locator_node_len || mp->function_len;
+  u8 lengths_mask = mp->locator_block_len | mp->locator_node_len | mp->function_len;
+  u16 total_len = (u16) mp->locator_block_len + mp->locator_node_len + mp->function_len;
+  /*
+   * int sr_cli_localsid (char is_del, ip6_address_t *localsid_addr,
+   *  char end_psp, u8 behavior, u32 sw_if_index, u32 vlan_index, u32 fib_table,
+   *  ip46_address_t *nh_addr, void *ls_plugin_mem)
+   */
+  if (mp->behavior == SR_BEHAVIOR_X || mp->behavior == SR_BEHAVIOR_UA ||
+      mp->behavior == SR_BEHAVIOR_DX6 || mp->behavior == SR_BEHAVIOR_DX4 ||
+      mp->behavior == SR_BEHAVIOR_DX2)
+    VALIDATE_SW_IF_INDEX (mp);
+
+  if (lengths_set)
+    {
+      // VPP uSID processing uses byte offsets; keep each length byte-aligned
+      if ((lengths_mask & 0x7) || total_len > 128)
+	{
+	  rv = VNET_API_ERROR_INVALID_VALUE;
+	  goto reply;
+	}
+
+      localsid_prefix_len = total_len;
+      usid_len = mp->function_len + mp->locator_node_len;
+
+      if ((mp->behavior == SR_BEHAVIOR_END_UN_PERF || mp->behavior == SR_BEHAVIOR_END_UN ||
+	   mp->behavior == SR_BEHAVIOR_UA) &&
+	  usid_len == 0)
+	{
+	  rv = VNET_API_ERROR_INVALID_VALUE;
+	  goto reply;
+	}
+      if ((mp->behavior == SR_BEHAVIOR_END_UN_PERF || mp->behavior == SR_BEHAVIOR_END_UN ||
+	   mp->behavior == SR_BEHAVIOR_UA) &&
+	  (usid_len != 16 && usid_len != 32))
+	{
+	  rv = VNET_API_ERROR_INVALID_VALUE;
+	  goto reply;
+	}
+    }
+  else
+    {
+      if (mp->behavior == SR_BEHAVIOR_END_UN_PERF || mp->behavior == SR_BEHAVIOR_END_UN)
+	{
+	  usid_len = 16;
+	  localsid_prefix_len = 48;
+	}
+
+      if (mp->behavior == SR_BEHAVIOR_UA)
+	{
+	  usid_len = 16;
+	  localsid_prefix_len = 64;
+	}
+    }
+
+  ip6_address_decode (mp->localsid, &localsid);
+  ip_address_decode (&mp->nh_addr, &prefix);
+
+  rv = sr_cli_localsid (mp->is_del, &localsid, localsid_prefix_len, mp->end_psp, mp->behavior,
+			ntohl (mp->sw_if_index), ntohl (mp->fib_table), &prefix, usid_len, NULL);
+
+reply:
+  BAD_SW_IF_INDEX_LABEL;
+  REPLY_MACRO (VL_API_SR_LOCALSID_ADD_DEL_V2_REPLY);
+}
+
+static void
+vl_api_sr_policy_add_t_handler (vl_api_sr_policy_add_t *mp)
 {
   vl_api_sr_policy_add_reply_t *rmp;
   ip6_address_t *segments = 0, *seg;
@@ -305,7 +367,6 @@ static void send_sr_localsid_details
   rmp->end_psp = t->end_psp;
   rmp->behavior = t->behavior;
   rmp->fib_table = htonl (t->fib_table);
-  rmp->vlan_index = htonl (t->vlan_index);
   ip_address_encode (&t->next_hop, IP46_TYPE_ANY, &rmp->xconnect_nh_addr);
 
   if (t->behavior == SR_BEHAVIOR_T || t->behavior == SR_BEHAVIOR_DT6)
@@ -357,7 +418,6 @@ send_sr_localsid_with_packet_stats_details (int local_sid_index,
   rmp->end_psp = t->end_psp;
   rmp->behavior = t->behavior;
   rmp->fib_table = htonl (t->fib_table);
-  rmp->vlan_index = htonl (t->vlan_index);
   ip_address_encode (&t->next_hop, IP46_TYPE_ANY, &rmp->xconnect_nh_addr);
 
   if (t->behavior == SR_BEHAVIOR_T || t->behavior == SR_BEHAVIOR_DT6)
@@ -402,7 +462,7 @@ vl_api_sr_localsids_with_packet_stats_dump_t_handler (
   for (i = 0; i < vec_len (localsid_list); i++)
     {
       t = localsid_list[i];
-      send_sr_localsid_with_packet_stats_details (i, t, reg, mp->context);
+      send_sr_localsid_with_packet_stats_details (t - sm->localsids, t, reg, mp->context);
     }
 }
 
@@ -655,11 +715,3 @@ sr_api_hookup (vlib_main_t * vm)
 }
 
 VLIB_API_INIT_FUNCTION (sr_api_hookup);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

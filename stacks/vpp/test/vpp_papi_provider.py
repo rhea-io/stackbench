@@ -6,9 +6,11 @@
 #
 
 import os
+import re
 import socket
 import time
 import queue
+import reprlib
 from config import config
 from vpp_papi import VPPApiClient
 from hook import Hook
@@ -227,13 +229,15 @@ class VppPapiProvider(object):
     @property hook: hook object providing before and after api/cli hooks
     """
 
-    _zero, _negative = range(2)
+    _negative = object()
+
+    ansi_escape = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
     def __init__(self, name, test_class, read_timeout):
         self.hook = Hook(test_class)
         self.name = name
         self.test_class = test_class
-        self._expect_api_retval = self._zero
+        self._expect_api_retval = None
         self._expect_stack = []
 
         self.vpp = VPPApiClient(
@@ -260,6 +264,19 @@ class VppPapiProvider(object):
         self._expect_api_retval = self._negative
         return self
 
+    def assert_known_api_retval(self, retvals: list[int]):
+        """Expect API to have a certain return value used with with, e.g.::
+
+            with self.vapi.assert_known_api_retval(retvals=[0,-165]):
+                self.vapi.<api call expected to succeed>
+
+        :note: this is useful only inside another with block
+             as success is the default expected value
+        """
+        self._expect_stack.append(self._expect_api_retval)
+        self._expect_api_retval = retvals
+        return self
+
     def assert_zero_api_retval(self):
         """Expect API success - used with with, e.g.::
 
@@ -269,9 +286,7 @@ class VppPapiProvider(object):
         :note: this is useful only inside another with block
              as success is the default expected value
         """
-        self._expect_stack.append(self._expect_api_retval)
-        self._expect_api_retval = self._zero
-        return self
+        return self.assert_known_api_retval(retvals=[0])
 
     def __exit__(self, exc_type, exc_value, traceback):
         self._expect_api_retval = self._expect_stack.pop()
@@ -293,7 +308,6 @@ class VppPapiProvider(object):
                 result.append(e)
             except queue.Empty:
                 return result
-        return result
 
     def wait_for_event(self, timeout, name=None):
         """Wait for and return next event."""
@@ -319,9 +333,9 @@ class VppPapiProvider(object):
         self._events.put(event)
 
     def factory(self, name, apifn):
-        def f(*a, **ka):
-            fields = apifn._func.msg.fields
+        fields = apifn._func.msg.fields
 
+        def f(*a, **ka):
             # add positional and kw arguments
             d = ka
             for i, o in enumerate(fields[3:]):
@@ -336,7 +350,13 @@ class VppPapiProvider(object):
                     if k in d:
                         continue
                     d[k] = v
-            return self.api(apifn, d)
+
+            # details_iter supplies cursor explicitly for every page.  Accept
+            # EAGAIN only for those calls, while keeping a raw call which uses
+            # the default cursor strict so it cannot return a partial list
+            # unnoticed.
+            expected_retval = [0, -165] if "cursor" in fields and "cursor" in d else 0
+            return self.api(apifn, d, expected_retval=expected_retval)
 
         return f
 
@@ -350,16 +370,20 @@ class VppPapiProvider(object):
             setattr(self, name, method)
         return method
 
-    def connect(self):
+    def connect(self, rx_qlen=None):
         """Connect the API to VPP"""
-        # This might be called before VPP is prepared to listen to the socket
-        retries = 0
-        while not os.path.exists(self.test_class.get_api_sock_path()):
-            time.sleep(0.5)
-            retries += 1
-            if retries > 120:
+        kwargs = {} if rx_qlen is None else {"rx_qlen": rx_qlen}
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                self.vpp.connect(self.name[:63], **kwargs)
                 break
-        self.vpp.connect(self.name[:63])
+            except (FileNotFoundError, ConnectionRefusedError) as e:
+                self.vpp.disconnect()
+                if time.monotonic() >= deadline:
+                    raise
+                self.test_class.logger.debug("VPP API socket not ready: %s", e)
+                time.sleep(0.1)
         self.papi = self.vpp.api
         self.vpp.register_event_callback(self)
 
@@ -367,47 +391,62 @@ class VppPapiProvider(object):
         """Disconnect the API from VPP"""
         self.vpp.disconnect()
 
-    def api(self, api_fn, api_args, expected_retval=0):
+    def api(self, api_fn, api_args, expected_retval: int | list[int] = 0):
         """Call API function and check it's return value.
         Call the appropriate hooks before and after the API call
 
         :param api_fn: API function to call
         :param api_args: tuple of API function arguments
-        :param expected_retval: Expected return value (Default value = 0)
+        :param expected_retval: Expected return value(s) (Default value = 0)
         :returns: reply from the API
 
         """
         self.hook.before_api(api_fn.__name__, api_args)
         reply = api_fn(**api_args)
-        if self._expect_api_retval == self._negative:
-            if hasattr(reply, "retval") and reply.retval >= 0:
+
+        retval = None
+        if hasattr(reply, "retval"):
+            retval = reply.retval
+        elif type(reply) is tuple and hasattr(reply[0], "retval"):
+            retval = reply[0].retval
+
+        if self._expect_api_retval is self._negative:
+            if retval is not None and retval >= 0:
                 msg = (
                     "%s(%s) passed unexpectedly: expected negative "
                     "return value instead of %d in %s"
                     % (
                         api_fn.__name__,
                         as_fn_signature(api_args),
-                        reply.retval,
+                        retval,
                         reprlib.repr(reply),
                     )
                 )
                 self.test_class.logger.info(msg)
-                raise UnexpectedApiReturnValueError(reply.retval, msg)
-        elif self._expect_api_retval == self._zero:
-            if hasattr(reply, "retval") and reply.retval != expected_retval:
+                raise UnexpectedApiReturnValueError(retval, msg, reply)
+        elif self._expect_api_retval is None:
+            if retval is not None and (
+                (isinstance(expected_retval, int) and retval != expected_retval)
+                or (isinstance(expected_retval, list) and retval not in expected_retval)
+            ):
                 msg = (
-                    "%s(%s) failed, expected %d return value instead "
+                    "%s(%s) failed, expected %s return value instead "
                     "of %d in %s"
                     % (
                         api_fn.__name__,
                         as_fn_signature(api_args),
                         expected_retval,
-                        reply.retval,
-                        repr(reply),
+                        retval,
+                        reprlib.repr(reply),
                     )
                 )
                 self.test_class.logger.info(msg)
-                raise UnexpectedApiReturnValueError(reply.retval, msg)
+                raise UnexpectedApiReturnValueError(retval, msg, reply)
+        elif isinstance(self._expect_api_retval, list):
+            if retval is not None and retval not in self._expect_api_retval:
+                msg = f"{api_fn.__name__}{as_fn_signature(api_args)} failed, expected return value in {expected_retval}, got {retval} in {reprlib.repr(reply)}"
+                self.test_class.logger.info(msg)
+                raise UnexpectedApiReturnValueError(retval, msg, reply)
         else:
             raise Exception(
                 "Internal error, unexpected value for "
@@ -430,10 +469,11 @@ class VppPapiProvider(object):
         self.hook.after_cli(cli)
         return r
 
-    def cli(self, cli):
+    def cli(self, cli, strip_ansi_escapes: bool = True):
         """Execute a CLI, calling the before/after hooks appropriately.
 
         :param cli: CLI to execute
+        :param strip_ansi_escapes: If true, remove ansi escape sequences from output
         :returns: CLI output
 
         """
@@ -443,6 +483,8 @@ class VppPapiProvider(object):
         if r.retval != 0:
             raise CliFailedCommandError(r.reply)
         if hasattr(r, "reply"):
+            if strip_ansi_escapes:
+                return self.ansi_escape.sub("", r.reply)
             return r.reply
 
     def ppcli(self, cli):

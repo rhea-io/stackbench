@@ -1,41 +1,9 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * igmp_packet.h: igmp packet format
- *
  * Copyright (c) 2011 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* igmp_packet.h: igmp packet format */
 
 #ifndef included_vnet_igmp_packet_h
 #define included_vnet_igmp_packet_h
@@ -87,8 +55,14 @@ igmp_header_get_max_resp_time (const igmp_header_t * header)
     qqi = header->code;
   else
     {
-      u8 mant = header->code << 4;
-      u8 exp = (header->code & 0x7) << 1;
+      /*
+       *  0 1 2 3 4 5 6 7
+       * +-+-+-+-+-+-+-+-+
+       * |1| exp | mant  |
+       * +-+-+-+-+-+-+-+-+
+       */
+      u8 mant = header->code & 0xf;
+      u8 exp = (header->code >> 4) & 0x7;
 
       qqi = ((mant | 0x10) << (exp + 3));
     }
@@ -163,17 +137,8 @@ typedef struct
 always_inline u32
 igmp_membership_group_v3_length (const igmp_membership_group_v3_t * g)
 {
-  return (sizeof (*g) +
-	  (sizeof (ip4_address_t) *
-	   clib_net_to_host_u16 (g->n_src_addresses)));
-}
-
-always_inline igmp_membership_group_v3_t *
-igmp_membership_group_v3_next (igmp_membership_group_v3_t * g)
-{
-  return ((void *) g
-	  + g->n_src_addresses * sizeof (g->src_addresses[0])
-	  + g->n_aux_u32s * sizeof (u32));
+  return (sizeof (*g) + (sizeof (ip4_address_t) * clib_net_to_host_u16 (g->n_src_addresses))) +
+	 g->n_aux_u32s * sizeof (u32);
 }
 
 typedef struct
@@ -217,11 +182,3 @@ typedef struct
 } mld_header_t;
 
 #endif /* included_vnet_igmp_packet_h */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

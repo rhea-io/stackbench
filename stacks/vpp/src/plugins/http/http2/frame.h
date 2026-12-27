@@ -10,7 +10,13 @@
 #include <http/http2/http2.h>
 
 #define HTTP2_FRAME_HEADER_SIZE 9
-#define HTTP2_PING_PAYLOAD_LEN	8
+#define HTTP2_GOAWAY_MIN_SIZE	8
+#define HTTP2_WINDOW_UPDATE_LENGTH 4
+#define HTTP2_RST_STREAM_LENGTH	   4
+#define HTTP2_WINDOW_UPDATE_FRAME_SIZE                                        \
+  (HTTP2_FRAME_HEADER_SIZE + HTTP2_WINDOW_UPDATE_LENGTH)
+#define HTTP2_RST_STREAM_FRAME_SIZE (HTTP2_FRAME_HEADER_SIZE + HTTP2_RST_STREAM_LENGTH)
+#define HTTP2_PING_FRAME_SIZE	    (HTTP2_FRAME_HEADER_SIZE + HTTP2_PING_PAYLOAD_LEN)
 
 #define foreach_http2_frame_type                                              \
   _ (0x00, DATA, "DATA")                                                      \
@@ -55,7 +61,7 @@ typedef struct
   u32 length;
   http2_frame_type_t type;
   u8 flags;
-  u32 stream_id;
+  u32 stream_id; /* network order */
 } http2_frame_header_t;
 
 typedef struct
@@ -97,8 +103,8 @@ http2_frame_header_alloc (u8 **dst)
  *
  * @return @c HTTP2_ERROR_NO_ERROR on success, error otherwise
  */
-http2_error_t http2_frame_read_settings (http2_conn_settings_t *settings,
-					 u8 *payload, u32 payload_len);
+http2_error_t http2_frame_read_settings (http_conn_settings_t *settings, u8 *payload,
+					 u32 payload_len);
 
 /**
  * Write SETTINGS ACK frame to the end of given vector
@@ -131,7 +137,7 @@ http2_error_t http2_frame_read_window_update (u32 *increment, u8 *payload,
  * Write WINDOW_UPDATE frame to the end of given vector
  *
  * @param increment Window increment value
- * @param stream_id Stream ID
+ * @param stream_id Stream ID in network byte order
  * @param dst       Vector where WINDOW_UPDATE frame will be written
  */
 void http2_frame_write_window_update (u32 increment, u32 stream_id, u8 **dst);
@@ -152,7 +158,7 @@ http2_error_t http2_frame_read_rst_stream (u32 *error_code, u8 *payload,
  * Write RST_STREAM frame to the end of given vector
  *
  * @param error_code Error code
- * @param stream_id  Stream ID, except 0
+ * @param stream_id  Stream ID in network byte order, except 0
  * @param dst        Vector where RST_STREAM frame will be written
  */
 void http2_frame_write_rst_stream (http2_error_t error_code, u32 stream_id,
@@ -161,21 +167,21 @@ void http2_frame_write_rst_stream (http2_error_t error_code, u32 stream_id,
 /**
  * Parse GOAWAY frame payload
  *
- * @param last_stream_id Parsed last stream ID
  * @param error_code     Parsed error code
+ * @param last_stream_id Parsed last stream ID
  * @param payload        Payload to parse
  * @param payload_len    Payload length
  *
  * @return @c HTTP2_ERROR_NO_ERROR on success, error otherwise
  */
-http2_error_t http2_frame_read_goaway (u32 *last_stream_id, u32 *error_code,
+http2_error_t http2_frame_read_goaway (u32 *error_code, u32 *last_stream_id,
 				       u8 *payload, u32 payload_len);
 
 /**
  * Write GOAWAY frame to the end of given vector
  *
  * @param error_code     Error code
- * @param last_stream_id Last stream ID
+ * @param last_stream_id Last stream ID in network byte order
  * @param dst            Vector where GOAWAY frame will be written
  */
 void http2_frame_write_goaway (http2_error_t error_code, u32 last_stream_id,
@@ -209,7 +215,7 @@ http2_error_t http2_frame_read_headers (u8 **headers, u32 *headers_len,
  * Write HEADERS frame header
  *
  * @param headers_len Header block fragment length
- * @param stream_id   Stream ID, except 0
+ * @param stream_id   Stream ID in network byte order, except 0
  * @param flags       Frame header flags
  * @param dst         Pointer where frame header will be written
  *
@@ -217,6 +223,19 @@ http2_error_t http2_frame_read_headers (u8 **headers, u32 *headers_len,
  */
 void http2_frame_write_headers_header (u32 headers_len, u32 stream_id,
 				       u8 flags, u8 *dst);
+
+/**
+ * Write CONTINUATION frame header
+ *
+ * @param headers_len Header block fragment length
+ * @param stream_id   Stream ID in network byte order, except 0
+ * @param flags       Frame header flags
+ * @param dst         Pointer where frame header will be written
+ *
+ * @note Use @c http2_frame_header_alloc before
+ */
+void http2_frame_write_continuation_header (u32 headers_len, u32 stream_id,
+					    u8 flags, u8 *dst);
 
 /**
  * Parse DATA frame payload
@@ -236,7 +255,7 @@ http2_error_t http2_frame_read_data (u8 **data, u32 *data_len, u8 *payload,
  * Write DATA frame header
  *
  * @param data_len  Data length
- * @param stream_id Stream ID, except 0
+ * @param stream_id Stream ID in network byte order, except 0
  * @param flags     Frame header flags
  * @param dst       Pointer where frame header will be written
  */

@@ -23,6 +23,10 @@ static u16 vnet_dev_api_msg_id_base;
 foreach_vnet_dev_flag;
 #undef _
 
+#ifndef VL_API_DEV_PORT_FLAG_QUEUE_PER_THREAD
+#define VL_API_DEV_PORT_FLAG_QUEUE_PER_THREAD VNET_DEV_PORT_F_QUEUE_PER_THREAD
+#endif
+
 #define _(b, n, d)                                                            \
   STATIC_ASSERT ((int) VL_API_DEV_PORT_FLAG_##n == (int) VNET_DEV_PORT_F_##n, \
 		 "");
@@ -43,9 +47,9 @@ vl_api_dev_attach_t_handler (vl_api_dev_attach_t *mp)
   STATIC_ASSERT (sizeof (mp->flags) == sizeof (a.flags), "");
 
   a.flags.n = mp->flags;
-  strncpy (a.device_id, (char *) mp->device_id, sizeof (a.device_id));
-  strncpy (a.driver_name, (char *) mp->driver_name, sizeof (a.driver_name));
-  vec_add (a.args, mp->args.buf, mp->args.length);
+  snprintf (a.device_id, sizeof (a.device_id), "%s", (char *) mp->device_id);
+  snprintf (a.driver_name, sizeof (a.driver_name), "%s", (char *) mp->driver_name);
+  a.args = vl_api_from_api_to_new_vec (mp, &mp->args);
 
   rv = vnet_dev_api_attach (vm, &a);
 
@@ -118,8 +122,8 @@ vl_api_dev_create_port_if_t_handler (vl_api_dev_create_port_if_t *mp)
   _ (tx_queue_size)
 #undef _
 
-  strncpy (a.intf_name, (char *) mp->intf_name, sizeof (a.intf_name));
-  vec_add (a.args, mp->args.buf, mp->args.length);
+  snprintf (a.intf_name, sizeof (a.intf_name), "%s", (char *) mp->intf_name);
+  a.args = vl_api_from_api_to_new_vec (mp, &mp->args);
 
   rv = vnet_dev_api_create_port_if (vm, &a);
 

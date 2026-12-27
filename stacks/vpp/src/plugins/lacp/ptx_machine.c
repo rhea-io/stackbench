@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #define _GNU_SOURCE
@@ -205,13 +195,12 @@ lacp_ptx_debug_func (member_if_t * mif, int event, int state,
     u32 event;
   } *ed = 0;
 
-  ed = ELOG_TRACK_DATA (&vlib_global_main.elog_main, e, w->elog_track);
-  ed->event =
-    elog_string (&vlib_global_main.elog_main, "%U-PTX: %U, %U->%U%c",
-		 format_vnet_sw_if_index_name, vnet_get_main (),
-		 mif->sw_if_index, format_ptx_event, event,
-		 format_ptx_sm_state, state, format_ptx_sm_state,
-		 transition->next_state, 0);
+  ed = ELOG_TRACK_DATA (vlib_get_elog_main (), e, w->elog_track);
+  ed->event = elog_string (vlib_get_elog_main (), "%U-PTX: %U, %U->%U%c",
+			   format_vnet_sw_if_index_name, vnet_get_main (),
+			   mif->sw_if_index, format_ptx_event, event,
+			   format_ptx_sm_state, state, format_ptx_sm_state,
+			   transition->next_state, 0);
 }
 
 void
@@ -220,11 +209,3 @@ lacp_init_ptx_machine (vlib_main_t * vm, member_if_t * mif)
   lacp_machine_dispatch (&lacp_ptx_machine, vm, mif,
 			 LACP_PTX_EVENT_NO_PERIODIC, &mif->ptx_state);
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

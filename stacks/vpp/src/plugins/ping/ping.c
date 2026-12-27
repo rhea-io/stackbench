@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <stddef.h>
@@ -1094,7 +1084,7 @@ send_ip46_ping (vlib_main_t * vm,
     ERROR_OUT (SEND_PING_ALLOC_FAIL);
 
   b0 = vlib_get_buffer (vm, bi0);
-
+  b0->flags |= VNET_BUFFER_F_LOCALLY_ORIGINATED;
   /*
    * if the user did not provide a source interface,
    * perform a resolution and use an interface
@@ -1333,9 +1323,8 @@ double_break:
       (0 ==
        n_requests) ? 0 : 100.0 * ((float) n_requests -
 				  (float) n_replies) / (float) n_requests;
-    vlib_cli_output (vm,
-		     "Statistics: %u sent, %u received, %f%% packet loss\n",
-		     n_requests, n_replies, loss);
+    vlib_cli_output (vm, "Statistics: %u sent, %u received, %.0f%% packet loss\n", n_requests,
+		     n_replies, loss);
     clear_cli_process_id_by_icmp_id_mt (vm, icmp_id);
   }
 }
@@ -1614,14 +1603,6 @@ ping_cli_init (vlib_main_t * vm)
 VLIB_INIT_FUNCTION (ping_cli_init);
 
 VLIB_PLUGIN_REGISTER () = {
-    .version = VPP_BUILD_VER,
-    .description = "Ping (ping)",
+  .version = VPP_BUILD_VER,
+  .description = "Ping (ping)",
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

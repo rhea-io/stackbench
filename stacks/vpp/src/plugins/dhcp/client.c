@@ -1,19 +1,9 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #include <vlib/vlib.h>
-#include <vlibmemory/api.h>
 #include <dhcp/client.h>
 #include <dhcp/dhcp_proxy.h>
 #include <vnet/fib/fib_table.h>
@@ -403,8 +393,7 @@ dhcp_client_for_us (u32 bi, vlib_buffer_t * b,
       c->next_transmit = 0;	/* send right now... */
       /* Poke the client process, which will send the request */
       uword client_id = c - dcm->clients;
-      vl_api_rpc_call_main_thread (dhcp_client_proc_callback,
-				   (u8 *) & client_id, sizeof (uword));
+      vlib_rpc_call_main_thread (dhcp_client_proc_callback, (u8 *) &client_id, sizeof (uword));
       break;
 
     case DHCP_BOUND:
@@ -435,8 +424,7 @@ dhcp_client_for_us (u32 bi, vlib_buffer_t * b,
 	/* Send the index over to the main thread, where it can retrieve
 	 * the original client */
 	u32 cindex = c - dcm->clients;
-	vl_api_force_rpc_call_main_thread (dhcp_client_addr_callback,
-					   (u8 *) & cindex, sizeof (u32));
+	vlib_force_rpc_call_main_thread (dhcp_client_addr_callback, (u8 *) &cindex, sizeof (u32));
       }
 
       c->state = DHCP_BOUND;
@@ -510,7 +498,11 @@ send_dhcp_pkt (dhcp_client_main_t * dcm, dhcp_client_t * c,
       vnet_buffer (b)->ip.adj_index[VLIB_TX] = c->ai_bcast;
     }
   else
-    node_index = dcm->ip4_lookup_node_index;
+    {
+      node_index = dcm->ip4_lookup_node_index;
+      vnet_buffer (b)->sw_if_index[VLIB_TX] =
+	fib_table_get_index_for_sw_if_index (FIB_PROTOCOL_IP4, c->sw_if_index);
+    }
 
   /* Enqueue the packet right now */
   f = vlib_get_frame_to_node (vm, node_index);
@@ -1249,11 +1241,3 @@ dhcp_client_init (vlib_main_t * vm)
 }
 
 VLIB_INIT_FUNCTION (dhcp_client_init);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

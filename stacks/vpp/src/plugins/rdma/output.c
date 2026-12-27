@@ -1,18 +1,5 @@
-/*
- *------------------------------------------------------------------
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2018 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
  */
 
 #include <vlib/vlib.h>
@@ -28,14 +15,15 @@
 #define RDMA_TXQ_DV_DSEG_SZ(txq)        (RDMA_MLX5_WQE_DS * RDMA_TXQ_DV_SQ_SZ(txq))
 #define RDMA_TXQ_DV_DSEG2WQE(d)         (((d) + RDMA_MLX5_WQE_DS - 1) / RDMA_MLX5_WQE_DS)
 
+/* Keep mlx5 SEND WQEs below the hardware WQE size limit. */
+#define RDMA_MLX5_WQE_DS_MAX 60
+
 /*
  * MLX5 direct verbs tx/free functions
  */
 
 static_always_inline void
-rdma_device_output_free_mlx5 (vlib_main_t * vm,
-			      const vlib_node_runtime_t * node,
-			      rdma_txq_t * txq)
+rdma_device_output_free_mlx5 (vlib_main_t *vm, const vlib_node_runtime_t *node, rdma_txq_t *txq)
 {
   u16 idx = txq->dv_cq_idx;
   u32 cq_mask = pow2_mask (txq->dv_cq_log2sz);
@@ -44,7 +32,8 @@ rdma_device_output_free_mlx5 (vlib_main_t * vm,
   u32 buf_sz = RDMA_TXQ_BUF_SZ (txq);
   u32 log2_cq_sz = txq->dv_cq_log2sz;
   struct mlx5_cqe64 *cqes = txq->dv_cq_cqes, *cur = cqes + (idx & cq_mask);
-  u8 op_own, saved;
+  u16 cqe_wqe_counter, comp_tail;
+  u8 op_own, saved, wqe_ds, completion_error = 0;
   const rdma_mlx5_wqe_t *wqe;
 
   for (;;)
@@ -53,8 +42,16 @@ rdma_device_output_free_mlx5 (vlib_main_t * vm,
       if (((idx >> log2_cq_sz) & MLX5_CQE_OWNER_MASK) !=
 	  (op_own & MLX5_CQE_OWNER_MASK) || (op_own >> 4) == MLX5_CQE_INVALID)
 	break;
+
+      /* The device updates the CQE owner after writing the CQE payload.  In
+       * particular, wqe_counter must not be consumed before this barrier. */
+      CLIB_DMA_RMB ();
+
       if (PREDICT_FALSE ((op_own >> 4)) != MLX5_CQE_REQ)
-	vlib_error_count (vm, node->node_index, RDMA_TX_ERROR_COMPLETION, 1);
+	{
+	  vlib_error_count (vm, node->node_index, RDMA_TX_ERROR_COMPLETION, 1);
+	  completion_error = 1;
+	}
       idx++;
       cur = cqes + (idx & cq_mask);
     }
@@ -64,42 +61,49 @@ rdma_device_output_free_mlx5 (vlib_main_t * vm,
 
   cur = cqes + ((idx - 1) & cq_mask);
   saved = cur->op_own;
+  cqe_wqe_counter = be16toh (cur->wqe_counter);
+
+  /* Do not access the CQE after returning its slot to hardware. */
   (void) saved;
   cur->op_own = 0xf0;
   txq->dv_cq_idx = idx;
 
-  /* retrieve original WQE and get new tail counter */
-  wqe = txq->dv_sq_wqes + (be16toh (cur->wqe_counter) & sq_mask);
-  if (PREDICT_FALSE (wqe->ctrl.imm == RDMA_TXQ_DV_INVALID_ID))
-    return;			/* can happen if CQE reports error for an intermediate WQE */
+  /* retrieve completion target for the WQEBB reported by the CQE */
+  wqe = txq->dv_sq_wqes + (cqe_wqe_counter & sq_mask);
+  wqe_ds = ((u8 *) &wqe->ctrl.qpn_ds)[3];
+  comp_tail = cqe_wqe_counter + RDMA_TXQ_DV_DSEG2WQE (wqe_ds);
 
-  ASSERT (RDMA_TXQ_USED_SZ (txq->head, wqe->ctrl.imm) <= buf_sz &&
-	  RDMA_TXQ_USED_SZ (wqe->ctrl.imm, txq->tail) < buf_sz);
+  ASSERT (RDMA_TXQ_USED_SZ (txq->head, comp_tail) <= buf_sz &&
+	  RDMA_TXQ_USED_SZ (comp_tail, txq->tail) < buf_sz);
 
   /* free sent buffers and update txq head */
   vlib_buffer_free_from_ring (vm, txq->bufs, txq->head & mask, buf_sz,
-			      RDMA_TXQ_USED_SZ (txq->head, wqe->ctrl.imm));
-  txq->head = wqe->ctrl.imm;
+			      RDMA_TXQ_USED_SZ (txq->head, comp_tail));
+  txq->head = comp_tail;
 
   /* ring doorbell */
-  CLIB_MEMORY_STORE_BARRIER ();
-  txq->dv_cq_dbrec[0] = htobe32 (idx);
+  CLIB_DMA_WMB ();
+  txq->dv_cq_dbrec[0] = htobe32 (idx & 0xffffff);
+
+  /* A TX CQ belongs to one raw-packet SQ.  An error CQE may flush or ignore
+   * subsequent WQEs on that SQ, irrespective of its detailed syndrome.  Stop
+   * only this TX queue; the other QPs and the RX queues remain usable. */
+  if (PREDICT_FALSE (completion_error))
+    txq->error = 1;
 }
 
 static_always_inline void
-rdma_device_output_tx_mlx5_doorbell (rdma_txq_t * txq, rdma_mlx5_wqe_t * last,
-				     const u16 tail, u32 sq_mask)
+rdma_device_output_tx_mlx5_doorbell (rdma_txq_t *txq, rdma_mlx5_wqe_t *last, const u16 tail,
+				     u32 sq_mask)
 {
-  last->ctrl.imm = tail;	/* register item to free */
-  last->ctrl.fm_ce_se = MLX5_WQE_CTRL_CQ_UPDATE;	/* generate a CQE so we can free buffers */
+  last->ctrl.fm_ce_se = MLX5_WQE_CTRL_CQ_UPDATE; /* generate a CQE so we can free buffers */
 
   ASSERT (tail != txq->tail &&
-	  RDMA_TXQ_AVAIL_SZ (txq, txq->head, txq->tail) >=
-	  RDMA_TXQ_USED_SZ (txq->tail, tail));
+	  RDMA_TXQ_AVAIL_SZ (txq, txq->head, txq->tail) >= RDMA_TXQ_USED_SZ (txq->tail, tail));
 
-  CLIB_MEMORY_STORE_BARRIER ();
+  CLIB_DMA_WMB ();
   txq->dv_sq_dbrec[MLX5_SND_DBR] = htobe32 (tail);
-  CLIB_COMPILER_BARRIER ();
+  CLIB_MMIO_WMB ();
   txq->dv_sq_db[0] = *(u64 *) last;
 }
 
@@ -172,14 +176,11 @@ rdma_device_output_tx_mlx5_chained (vlib_main_t *vm,
 
       if (b[0]->flags & VLIB_BUFFER_NEXT_PRESENT)
 	{
-	  /*
-	   * max number of available dseg:
-	   *  - 4 dseg per WQEBB available
-	   *  - max 32 dseg per WQE (5-bits length field in WQE ctrl)
-	   */
-#define RDMA_MLX5_WQE_DS_MAX    (1 << 5)
-	  const u32 dseg_max =
-	    clib_min (RDMA_MLX5_WQE_DS * (wqe_n - 1), RDMA_MLX5_WQE_DS_MAX);
+	  /* Additional dseg are bounded by available WQEBBs and by
+	   * the mlx5 WQE size limit. */
+	  const u32 dseg_hw_max = RDMA_MLX5_WQE_DS_MAX - RDMA_MLX5_WQE_DS;
+	  const u32 dseg_slot_max = RDMA_MLX5_WQE_DS * (wqe_n - 1);
+	  const u32 dseg_max = clib_min (dseg_hw_max, dseg_slot_max);
 	  vlib_buffer_t *chained_b = b[0];
 	  u32 chained_n = 0;
 
@@ -233,9 +234,9 @@ rdma_device_output_tx_mlx5_chained (vlib_main_t *vm,
 					  RDMA_TXQ_BUF_SZ (txq), 1 +
 					  RDMA_TXQ_DV_DSEG2WQE (chained_n));
 	      vlib_error_count (vm, node->node_index,
-				dseg_max == chained_n ?
-				RDMA_TX_ERROR_SEGMENT_SIZE_EXCEEDED :
-				RDMA_TX_ERROR_NO_FREE_SLOTS, 1);
+				chained_n == dseg_hw_max ? RDMA_TX_ERROR_SEGMENT_SIZE_EXCEEDED :
+							   RDMA_TX_ERROR_NO_FREE_SLOTS,
+				1);
 
 	      /* fixup tail to overwrite wqe head with next packet */
 	      tail -= 1;
@@ -481,10 +482,10 @@ rdma_device_output_tx_ibverb (vlib_main_t * vm,
  */
 
 static void
-rdma_device_output_free (vlib_main_t *vm, const vlib_node_runtime_t *node,
-			 const rdma_device_t *rd, rdma_txq_t *txq)
+rdma_device_output_free (vlib_main_t *vm, const vlib_node_runtime_t *node, rdma_device_t *rd,
+			 rdma_txq_t *txq)
 {
-  if (PREDICT_TRUE (rd->flags & RDMA_DEVICE_F_MLX5DV))
+  if (PREDICT_TRUE (clib_atomic_load_relax_n (&rd->flags) & RDMA_DEVICE_F_MLX5DV))
     rdma_device_output_free_mlx5 (vm, node, txq);
   else
     rdma_device_output_free_ibverb (vm, node, txq);
@@ -511,7 +512,7 @@ rdma_device_output_tx_try (vlib_main_t *vm, const vlib_node_runtime_t *node,
 
   vlib_get_buffers (vm, bi, b, n_left_from);
 
-  if (PREDICT_TRUE (rd->flags & RDMA_DEVICE_F_MLX5DV))
+  if (PREDICT_TRUE (clib_atomic_load_relax_n (&rd->flags) & RDMA_DEVICE_F_MLX5DV))
     n_left_from =
       rdma_device_output_tx_mlx5 (vm, node, rd, txq, n_left_from, bi, b);
   else
@@ -532,6 +533,9 @@ rdma_device_output_tx (vlib_main_t *vm, vlib_node_runtime_t *node,
     {
       u32 n_enq;
       rdma_device_output_free (vm, node, rd, txq);
+
+      if (PREDICT_FALSE (txq->error || clib_atomic_load_relax_n (&rd->flags) & RDMA_DEVICE_F_ERROR))
+	break;
       n_enq = rdma_device_output_tx_try (vm, node, rd, txq, n_left_from, from);
       n_left_from -= n_enq;
       from += n_enq;
@@ -565,17 +569,13 @@ VNET_DEVICE_CLASS_TX_FN (rdma_device_class) (vlib_main_t * vm,
   if (PREDICT_FALSE (n_left))
     {
       vlib_buffer_free (vm, from + n_buffers - n_left, n_left);
-      vlib_error_count (vm, node->node_index, RDMA_TX_ERROR_NO_FREE_SLOTS,
+      vlib_error_count (vm, node->node_index,
+			txq->error ||
+			    (clib_atomic_load_relax_n (&rd->flags) & RDMA_DEVICE_F_ERROR) ?
+			  RDMA_TX_ERROR_DEVICE :
+			  RDMA_TX_ERROR_NO_FREE_SLOTS,
 			n_left);
     }
 
   return n_buffers - n_left;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,19 +1,8 @@
-/*
- * l2_output.h : layer 2 output packet processing
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2013 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
+/* l2_output.h : layer 2 output packet processing */
 
 #ifndef included_vnet_l2_output_h
 #define included_vnet_l2_output_h
@@ -78,20 +67,21 @@ extern vlib_node_registration_t l2output_node;
 /* L2 output features */
 
 /* Mappings from feature ID to graph node name in reverse order */
-#define foreach_l2output_feat \
- _(OUTPUT,            "interface-output")           \
- _(SPAN,              "span-l2-output")             \
- _(CFM,               "feature-bitmap-drop")        \
- _(QOS,               "feature-bitmap-drop")        \
- _(ACL,               "l2-output-acl")              \
- _(L2PT,              "feature-bitmap-drop")        \
- _(EFP_FILTER,        "l2-efp-filter")              \
- _(IPIW,              "feature-bitmap-drop")        \
- _(STP_BLOCKED,       "feature-bitmap-drop")        \
- _(LINESTATUS_DOWN,   "feature-bitmap-drop")        \
- _(OUTPUT_CLASSIFY,   "l2-output-classify")	    \
- _(OUTPUT_FEAT_ARC,   "l2-output-feat-arc")	    \
- _(XCRW,	      "l2-xcrw")
+#define foreach_l2output_feat                                                                      \
+  _ (OUTPUT, "interface-output")                                                                   \
+  _ (SPAN, "span-l2-output")                                                                       \
+  _ (CFM, "feature-bitmap-drop")                                                                   \
+  _ (QOS, "feature-bitmap-drop")                                                                   \
+  _ (ACL, "l2-output-acl")                                                                         \
+  _ (L2PT, "feature-bitmap-drop")                                                                  \
+  _ (EFP_FILTER, "l2-efp-filter")                                                                  \
+  _ (IPIW, "feature-bitmap-drop")                                                                  \
+  _ (STP_BLOCKED, "feature-bitmap-drop")                                                           \
+  _ (LINESTATUS_DOWN, "feature-bitmap-drop")                                                       \
+  _ (OUTPUT_CLASSIFY, "l2-output-classify")                                                        \
+  _ (OUTPUT_FEAT_ARC, "l2-output-feat-arc")                                                        \
+  _ (POLICER, "l2-policer-output")                                                                 \
+  _ (XCRW, "l2-xcrw")
 
 /* Feature bitmap positions */
 typedef enum
@@ -163,11 +153,3 @@ void l2output_intf_bitmap_enable (u32 sw_if_index,
 				  u32 enable);
 
 #endif
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

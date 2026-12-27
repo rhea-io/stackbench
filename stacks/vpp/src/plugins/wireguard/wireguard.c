@@ -1,16 +1,5 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Doc.ai and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/vnet.h>
@@ -71,12 +60,18 @@ wg_init (vlib_main_t * vm)
 
   wmp->vlib_main = vm;
 
-  wmp->in4_fq_index = vlib_frame_queue_main_init (wg4_input_node.index, 0);
-  wmp->in6_fq_index = vlib_frame_queue_main_init (wg6_input_node.index, 0);
-  wmp->out4_fq_index =
-    vlib_frame_queue_main_init (wg4_output_tun_node.index, 0);
-  wmp->out6_fq_index =
-    vlib_frame_queue_main_init (wg6_output_tun_node.index, 0);
+  wmp->in4_fq_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = wg4_input_node.index,
+  });
+  wmp->in6_fq_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = wg6_input_node.index,
+  });
+  wmp->out4_fq_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = wg4_output_tun_node.index,
+  });
+  wmp->out6_fq_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = wg6_output_tun_node.index,
+  });
 
   vlib_thread_main_t *tm = vlib_get_thread_main ();
 
@@ -105,16 +100,7 @@ VNET_FEATURE_INIT (wg6_output_tun, static) = {
   .runs_after = VNET_FEATURES ("gso-ip6"),
 };
 
-VLIB_PLUGIN_REGISTER () =
-{
+VLIB_PLUGIN_REGISTER () = {
   .version = VPP_BUILD_VER,
   .description = "Wireguard Protocol",
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

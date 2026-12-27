@@ -1,16 +1,6 @@
-/* Modified for StackBench; see upstream.json.
+/*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <math.h>
@@ -132,6 +122,7 @@ session_mq_listen_handler (session_worker_t *wrk, session_evt_elt_t *elt)
   a->sep.fib_index = mp->vrf;
   a->sep.sw_if_index = ENDPOINT_INVALID_INDEX;
   a->sep.transport_proto = mp->proto;
+  a->sep.dscp = mp->dscp;
   a->app_index = app->app_index;
   a->wrk_map_index = mp->wrk_index;
   a->sep_ext.transport_flags = mp->flags;
@@ -321,6 +312,61 @@ session_mq_connect_handler (session_worker_t *wrk, session_evt_elt_t *elt)
 }
 
 static void
+session_mq_connect_stream_handler (session_worker_t *wrk,
+				   session_evt_elt_t *elt)
+{
+  session_connect_msg_t *mp;
+  vnet_connect_args_t _a, *a = &_a;
+  app_worker_t *app_wrk;
+  application_t *app;
+  int rv;
+  clib_thread_index_t thread_index = wrk - session_main.wrk;
+
+  mp = session_evt_ctrl_data (wrk, elt);
+
+  if (PREDICT_FALSE (thread_index !=
+		     session_thread_from_handle (mp->parent_handle)))
+    {
+      clib_warning ("Connect on wrong thread. Dropping");
+      return;
+    }
+
+  app = application_lookup (mp->client_index);
+  if (!app)
+    {
+      return;
+    }
+
+  clib_memset (a, 0, sizeof (*a));
+  a->sep.transport_proto = mp->proto;
+  a->sep_ext.parent_handle = mp->parent_handle;
+  a->sep_ext.transport_flags = mp->flags;
+  a->api_context = mp->context;
+  a->app_index = app->app_index;
+  a->wrk_map_index = mp->wrk_index;
+
+  if (mp->ext_config)
+    {
+      transport_endpt_ext_cfg_t *ext_cfg =
+	session_mq_get_ext_config (app, mp->ext_config);
+      a->sep_ext.ext_cfgs.data = (u8 *) ext_cfg;
+      a->sep_ext.ext_cfgs.len =
+	ext_cfg->len + TRANSPORT_ENDPT_EXT_CFG_HEADER_SIZE;
+      a->sep_ext.ext_cfgs.tail_offset = a->sep_ext.ext_cfgs.len;
+    }
+
+  if ((rv = vnet_connect_stream (a)))
+    {
+      session_worker_stat_error_inc (wrk, rv, 1);
+      app_wrk = application_get_worker (app, mp->wrk_index);
+      app_worker_connect_notify (app_wrk, 0, rv, mp->context);
+    }
+
+  if (mp->ext_config)
+    session_mq_free_ext_config (app, mp->ext_config);
+}
+
+static void
 session_mq_connect_uri_handler (session_worker_t *wrk, session_evt_elt_t *elt)
 {
   vnet_connect_args_t _a, *a = &_a;
@@ -378,6 +424,29 @@ session_mq_disconnect_handler (void *data)
   a->app_index = app->app_index;
   a->handle = mp->handle;
   vnet_disconnect_session (a);
+}
+
+static void
+session_mq_terminate_handler (void *data)
+{
+  session_terminate_msg_t *mp = (session_terminate_msg_t *) data;
+  application_t *app;
+  app_worker_t *app_wrk;
+  session_t *s;
+
+  app = application_lookup (mp->client_index);
+  if (!app)
+    return;
+
+  s = session_get_from_handle_if_valid (mp->handle);
+  if (!s)
+    return;
+
+  app_wrk = app_worker_get (s->app_wrk_index);
+  if (app_wrk->app_index != app->app_index)
+    return;
+
+  session_reset (s);
 }
 
 static void
@@ -475,9 +544,10 @@ session_mq_accepted_reply_handler (session_worker_t *wrk,
       return;
     }
 
-  /* TODO(fcoras) This needs to be part of the reply message */
-  s->rx_fifo->app_session_index = s->rx_fifo->shr->client_session_index;
-  s->tx_fifo->app_session_index = s->tx_fifo->shr->client_session_index;
+  s->rx_fifo->app_session_index = mp->app_session_index;
+  s->tx_fifo->app_session_index = mp->app_session_index;
+
+  s->flags |= SESSION_F_RX_READY;
 
   /* Special handling for cut-through sessions */
   if (!session_has_transport (s))
@@ -1053,11 +1123,11 @@ session_tx_fifo_chain_tail (session_worker_t *wrk, session_tx_context_t *ctx,
 		{
 		  offset = hdr->data_length + SESSION_CONN_HDR_LEN;
 		  svm_fifo_dequeue_drop (f, offset);
-		  if (ctx->left_to_snd > n_bytes_read)
+		  if (to_deq > n_bytes_read)
 		    svm_fifo_peek (ctx->s->tx_fifo, 0, sizeof (ctx->hdr),
 				   (u8 *) & ctx->hdr);
 		}
-	      else if (ctx->left_to_snd == n_bytes_read)
+	      else if (to_deq == n_bytes_read)
 		svm_fifo_overwrite_head (ctx->s->tx_fifo, (u8 *) & ctx->hdr,
 					 sizeof (session_dgram_pre_hdr_t));
 	    }
@@ -1137,8 +1207,11 @@ session_tx_fill_buffer (session_worker_t *wrk, session_tx_context_t *ctx,
 	      offset = hdr->data_length + SESSION_CONN_HDR_LEN;
 	      svm_fifo_dequeue_drop (f, offset);
 	      if (ctx->left_to_snd > n_bytes_read)
-		svm_fifo_peek (ctx->s->tx_fifo, 0, sizeof (ctx->hdr),
-			       (u8 *) & ctx->hdr);
+		{
+		  svm_fifo_peek (ctx->s->tx_fifo, 0, sizeof (ctx->hdr),
+				 (u8 *) &ctx->hdr);
+		  ASSERT (hdr->data_length > hdr->data_offset);
+		}
 	    }
 	  else if (ctx->left_to_snd == n_bytes_read)
 	    svm_fifo_overwrite_head (ctx->s->tx_fifo, (u8 *) & ctx->hdr,
@@ -1288,7 +1361,7 @@ session_tx_set_dequeue_params (vlib_main_t * vm, session_tx_context_t * ctx,
 	      ctx->sp.snd_mss = clib_min (ctx->sp.snd_mss, len);
 	      offset = ctx->hdr.data_length + sizeof (session_dgram_hdr_t);
 	      first_dgram_len = len;
-	      max_offset = clib_min (ctx->max_dequeue, 16 << 10);
+	      max_offset = clib_min (ctx->max_dequeue, 32 << 10);
 
 	      while (offset < max_offset)
 		{
@@ -1452,10 +1525,8 @@ session_tx_fifo_read_and_snd_i (session_worker_t * wrk,
 	}
     }
 
-  /* Connection previously descheduled because it had no data to send.
-   * Clear descheduled flag and reset pacer if in use */
   if (transport_connection_is_descheduled (ctx->tc))
-    transport_connection_clear_descheduled (ctx->tc);
+    transport_connection_tx_reactivate (ctx->tc);
 
   transport_connection_snd_params (ctx->tc, &ctx->sp);
 
@@ -1572,8 +1643,8 @@ session_tx_fifo_read_and_snd_i (session_worker_t * wrk,
     }
 
   /* Ask transport to push headers */
-  ctx->transport_vft->push_header (ctx->tc, ctx->transport_pending_bufs,
-				   ctx->n_segs_per_evt);
+  ctx->transport_vft->push_header (ctx->tc, ctx->transport_pending_bufs, ctx->n_segs_per_evt,
+				   ctx->max_dequeue);
 
   if (PREDICT_FALSE (n_bufs))
     vlib_buffer_free (vm, ctx->tx_buffers, n_bufs);
@@ -1581,7 +1652,7 @@ session_tx_fifo_read_and_snd_i (session_worker_t * wrk,
   *n_tx_packets += ctx->n_segs_per_evt;
 
   SESSION_EVT (SESSION_EVT_DEQ, ctx->s, ctx->max_len_to_snd, ctx->max_dequeue,
-	       ctx->s->tx_fifo->shr->has_event, wrk->last_vlib_time);
+	       ctx->s->tx_fifo->signals->has_event, wrk->last_vlib_time);
 
   ASSERT (ctx->left_to_snd == 0);
 
@@ -1726,6 +1797,9 @@ session_event_dispatch_ctrl (session_worker_t * wrk, session_evt_elt_t * elt)
     case SESSION_CTRL_EVT_CONNECT:
       session_mq_connect_handler (wrk, elt);
       break;
+    case SESSION_CTRL_EVT_CONNECT_STREAM:
+      session_mq_connect_stream_handler (wrk, elt);
+      break;
     case SESSION_CTRL_EVT_CONNECT_URI:
       session_mq_connect_uri_handler (wrk, elt);
       break;
@@ -1734,6 +1808,9 @@ session_event_dispatch_ctrl (session_worker_t * wrk, session_evt_elt_t * elt)
       break;
     case SESSION_CTRL_EVT_DISCONNECT:
       session_mq_disconnect_handler (session_evt_ctrl_data (wrk, elt));
+      break;
+    case SESSION_CTRL_EVT_TERMINATE:
+      session_mq_terminate_handler (session_evt_ctrl_data (wrk, elt));
       break;
     case SESSION_CTRL_EVT_DISCONNECTED:
       session_mq_disconnected_handler (session_evt_ctrl_data (wrk, elt));
@@ -1811,7 +1888,7 @@ session_event_dispatch_io (session_worker_t * wrk, vlib_node_runtime_t * node,
       break;
     case SESSION_IO_EVT_BUILTIN_RX:
       s = session_event_get_session (wrk, e);
-      if (PREDICT_FALSE (!s || s->session_state >= SESSION_STATE_CLOSING))
+      if (PREDICT_FALSE (!s || s->session_state >= SESSION_STATE_TRANSPORT_CLOSING))
 	break;
       svm_fifo_unset_event (s->rx_fifo);
       app_wrk = app_worker_get (s->app_wrk_index);
@@ -1845,12 +1922,12 @@ static const u32 session_evt_msg_sizes[] = {
 };
 
 always_inline void
-session_update_time_subscribers (session_main_t *smm, clib_time_type_t now,
+session_update_time_subscribers (session_worker_t *wrk, clib_time_type_t now,
 				 clib_thread_index_t thread_index)
 {
   session_update_time_fn *fn;
 
-  vec_foreach (fn, smm->update_time_fns)
+  vec_foreach (fn, wrk->update_time_fns)
     (*fn) (now, thread_index);
 }
 
@@ -1968,7 +2045,7 @@ session_queue_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
   /*
    *  Update transport time
    */
-  session_update_time_subscribers (smm, wrk->last_vlib_time, thread_index);
+  session_update_time_subscribers (wrk, wrk->last_vlib_time, thread_index);
   n_tx_packets = vec_len (wrk->pending_tx_buffers);
   SESSION_EVT (SESSION_EVT_DSP_CNTRS, UPDATE_TIME, wrk);
 
@@ -2002,7 +2079,6 @@ session_queue_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
       elt = clib_llist_elt (wrk->event_elts, next_ei);
       next_ei = clib_llist_next_index (elt, evt_list);
       clib_llist_remove (wrk->event_elts, evt_list, elt);
-      vlib_useful_cpu_handled (vm, 1);
       session_event_dispatch_ctrl (wrk, elt);
     }
 
@@ -2022,7 +2098,6 @@ session_queue_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
       elt = clib_llist_elt (wrk->event_elts, ei);
       ei = clib_llist_next_index (elt, evt_list);
       clib_llist_remove (wrk->event_elts, evt_list, elt);
-      vlib_useful_cpu_handled (vm, 1);
       session_event_dispatch_io (wrk, node, elt, &n_tx_packets);
     }
 
@@ -2222,18 +2297,9 @@ session_queue_pre_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
   return session_queue_node_fn (vm, node, frame);
 }
 
-VLIB_REGISTER_NODE (session_queue_pre_input_node) =
-{
+VLIB_REGISTER_NODE (session_queue_pre_input_node) = {
   .function = session_queue_pre_input_inline,
   .type = VLIB_NODE_TYPE_PRE_INPUT,
   .name = "session-queue-main",
   .state = VLIB_NODE_STATE_DISABLED,
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

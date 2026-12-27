@@ -11,21 +11,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+if(NOT VPP_BUILD_VCL)
+  return()
+endif()
+
 ##############################################################################
 # vpp builtin hs apps
 ##############################################################################
 add_vpp_plugin(hs_apps
   SOURCES
-  alpn_client.c
-  alpn_server.c
-  echo_client.c
-  echo_server.c
+  tls_client.c
+  tls_server.c
   hs_apps.c
   http_cli.c
   http_client_cli.c
   http_client.c
   http_tps.c
   proxy.c
+  proxy_lite.c
+  http_connect_proxy_client.c
   test_builtins.c
 )
 
@@ -34,7 +38,7 @@ add_vpp_plugin(hs_apps
 ##############################################################################
 option(VPP_BUILD_HS_SAPI_APPS "Build hs apps that use the session api." ON)
 if(VPP_BUILD_HS_SAPI_APPS)
-  add_vpp_executable(vpp_echo
+  add_vpp_tool(vpp_echo
     SOURCES
     sapi/vpp_echo.c
     sapi/vpp_echo_common.c
@@ -57,27 +61,26 @@ if(VPP_BUILD_VCL_TESTS)
     sock_test_server
     sock_test_client
   )
-    add_vpp_executable(${test}
+    add_vpp_test(${test}
       SOURCES "vcl/${test}.c"
       LINK_LIBRARIES vppcom pthread ${EPOLL_LIB}
       NO_INSTALL
     )
   endforeach()
 
-  foreach(test
-    vcl_test_server
-    vcl_test_client
+  add_vpp_test(tcp_test_endpoint
+    SOURCES vcl/tcp_test_endpoint.c
+    LINK_LIBRARIES vppcom pthread
+    NO_INSTALL
   )
-    add_vpp_executable(${test}
-      SOURCES
-      "vcl/${test}.c"
-      vcl/vcl_test_protos.c
-      LINK_LIBRARIES vppcom pthread ${EPOLL_LIB}
-    )
-  endforeach()
 
-  add_vpp_executable(vcl_test_cl_udp SOURCES "vcl/vcl_test_cl_udp.c"
+  add_vpp_test(vcl_cfg_test SOURCES "vcl/vcl_cfg_test.c"
     LINK_LIBRARIES vppcom pthread ${EPOLL_LIB}
     NO_INSTALL
+  )
+
+  add_vpp_test(evt_collector_sink
+    SOURCES vcl/evt_collector_sink.c
+    LINK_LIBRARIES vppcom pthread ${EPOLL_LIB}
   )
 endif(VPP_BUILD_VCL_TESTS)

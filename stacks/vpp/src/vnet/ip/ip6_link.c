@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/ip/ip6_link.h>
@@ -207,6 +197,11 @@ ip6_link_enable (u32 sw_if_index, const ip6_address_t * link_local_addr)
 	ip6_ll_table_entry_update (&ilp, FIB_ROUTE_PATH_LOCAL);
       }
 
+      /* Note: DAD for auto-generated link-local addresses is handled
+       * by ip6_link_set_local_address() for manually configured addresses.
+       * Auto-generated link-local addresses (EUI-64 or random) do not
+       * require DAD in this context as they are generated at link enable time */
+
       /* essentially "enables" ipv6 on this interface */
       ip6_mfib_interface_enable_disable (sw_if_index, 1);
       ip6_sw_interface_enable_disable (sw_if_index, 1);
@@ -224,6 +219,17 @@ ip6_link_enable (u32 sw_if_index, const ip6_address_t * link_local_addr)
 	if (NULL != il_delegate_vfts[id].ildv_enable)
 	  il_delegate_vfts[id].ildv_enable (il->il_sw_if_index);
       }
+
+      /* If user provided a link-local address, inform delegates about it */
+      if (NULL != link_local_addr)
+	{
+	  ip6_link_delegate_t *ild;
+	  FOREACH_IP6_LINK_DELEGATE (ild, il, ({
+				       if (NULL != il_delegate_vfts[ild->ild_type].ildv_ll_change)
+					 il_delegate_vfts[ild->ild_type].ildv_ll_change (
+					   ild->ild_index, &il->il_ll_addr);
+				     }));
+	}
 
       rv = 0;
     }
@@ -804,17 +810,8 @@ disable_ip6_interface_cmd (vlib_main_t * vm,
  * Example of how disable IPv6 on a given interface:
  * @cliexcmd{disable ip6 interface GigabitEthernet2/0/0}
 ?*/
-VLIB_CLI_COMMAND (disable_ip6_interface_command, static) =
-{
+VLIB_CLI_COMMAND (disable_ip6_interface_command, static) = {
   .path = "disable ip6 interface",
   .function = disable_ip6_interface_cmd,
   .short_help = "disable ip6 interface <interface>",
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

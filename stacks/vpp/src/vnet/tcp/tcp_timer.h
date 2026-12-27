@@ -1,21 +1,19 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #ifndef __included_tcp_timer_h__
 #define __included_tcp_timer_h__
 
 #include <vnet/tcp/tcp_types.h>
+
+/* RACK-TLP timer hooks. All callers are guarded by TCP_CFG_F_RACK. */
+void tcp_rack_timer_rto_set (tcp_connection_t *tc, u32 interval);
+void tcp_rack_timer_reset (tcp_connection_t *tc);
+u32 tcp_rack_timer_rto_update (tcp_connection_t *tc, u32 interval);
+/* Update the shared RTO/REO/PTO timer after new data. */
+void tcp_rack_timer_update_on_new_data (tcp_connection_t *tc);
 
 static inline u8
 tcp_timer_thread_is_valid (tcp_connection_t *tc)
@@ -66,17 +64,30 @@ tcp_timer_is_active (tcp_connection_t *tc, tcp_timers_e timer)
 }
 
 always_inline void
-tcp_retransmit_timer_set (tcp_timer_wheel_t * tw, tcp_connection_t * tc)
+tcp_retransmit_timer_set (tcp_timer_wheel_t *tw, tcp_connection_t *tc)
 {
+  u32 interval = clib_max ((u32) tc->rto * TCP_TO_TIMER_TICK, 1);
+
   ASSERT (tc->snd_una != tc->snd_nxt);
-  tcp_timer_set (tw, tc, TCP_TIMER_RETRANSMIT,
-		 clib_max ((u32) tc->rto * TCP_TO_TIMER_TICK, 1));
+  if (PREDICT_FALSE (tc->cfg_flags & TCP_CFG_F_RACK))
+    tcp_rack_timer_rto_set (tc, interval);
+  tcp_timer_set (tw, tc, TCP_TIMER_RETRANSMIT, interval);
 }
 
 always_inline void
-tcp_retransmit_timer_reset (tcp_timer_wheel_t * tw, tcp_connection_t * tc)
+tcp_retransmit_timer_reset (tcp_timer_wheel_t *tw, tcp_connection_t *tc)
 {
+  if (PREDICT_FALSE (tc->cfg_flags & TCP_CFG_F_RACK))
+    tcp_rack_timer_reset (tc);
   tcp_timer_reset (tw, tc, TCP_TIMER_RETRANSMIT);
+}
+
+always_inline void
+tcp_retransmit_timer_reschedule (tcp_timer_wheel_t *tw, tcp_connection_t *tc, u32 interval)
+{
+  if (PREDICT_FALSE (tc->cfg_flags & TCP_CFG_F_RACK))
+    tcp_rack_timer_rto_set (tc, interval);
+  tcp_timer_update (tw, tc, TCP_TIMER_RETRANSMIT, interval);
 }
 
 always_inline void
@@ -99,13 +110,17 @@ tcp_retransmit_timer_update (tcp_timer_wheel_t * tw, tcp_connection_t * tc)
   if (tc->snd_una == tc->snd_nxt)
     {
       tcp_retransmit_timer_reset (tw, tc);
-      if (tc->snd_wnd < tc->snd_mss &&
-	  !tcp_timer_is_active (tc, TCP_TIMER_PERSIST))
+      if (!tc->snd_wnd && !tcp_timer_is_active (tc, TCP_TIMER_PERSIST))
 	tcp_persist_timer_set (tw, tc);
     }
   else
-    tcp_timer_update (tw, tc, TCP_TIMER_RETRANSMIT,
-		      clib_max ((u32) tc->rto * TCP_TO_TIMER_TICK, 1));
+    {
+      u32 interval = clib_max ((u32) tc->rto * TCP_TO_TIMER_TICK, 1);
+
+      if (PREDICT_FALSE (tc->cfg_flags & TCP_CFG_F_RACK))
+	interval = tcp_rack_timer_rto_update (tc, interval);
+      tcp_timer_update (tw, tc, TCP_TIMER_RETRANSMIT, interval);
+    }
 }
 
 always_inline void
@@ -118,11 +133,3 @@ void tcp_timer_initialize_wheel (tcp_timer_wheel_t * tw,
 				 void (*expired_timer_cb) (u32 *), f64 now);
 
 #endif /* __included_tcp_timer_h__ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

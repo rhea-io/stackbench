@@ -1,20 +1,9 @@
-/*
- *------------------------------------------------------------------
- * pg_api.c - vnet pg api
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
+ */
+
+/*
+ * pg_api.c - vnet pg api
  */
 
 #include <vnet/vnet.h>
@@ -87,6 +76,36 @@ vl_api_pg_create_interface_v2_t_handler (vl_api_pg_create_interface_v2_t *mp)
 
   REPLY_MACRO2 (VL_API_PG_CREATE_INTERFACE_V2_REPLY,
 		({ rmp->sw_if_index = ntohl (pi->sw_if_index); }));
+}
+
+static void
+vl_api_pg_create_interface_v3_t_handler (vl_api_pg_create_interface_v3_t *mp)
+{
+  vl_api_pg_create_interface_v3_reply_t *rmp;
+  pg_main_t *pg = &pg_main;
+  pg_interface_t *pi;
+  pg_interface_args_t args = { 0 };
+  u32 pg_if_id = ~0;
+  int rv;
+
+  args.mode = (pg_interface_mode_t) mp->mode;
+  if (mp->pg_flags & PG_API_FLAG_CSUM_OFFLOAD)
+    args.flags = PG_INTERFACE_FLAG_CSUM_OFFLOAD;
+  else if (mp->pg_flags & PG_API_FLAG_GSO)
+    {
+      args.flags = PG_INTERFACE_FLAG_GSO;
+      args.gso_size = mp->gso_size;
+      if (mp->pg_flags & PG_API_FLAG_GRO_COALESCE)
+	args.flags |= PG_INTERFACE_FLAG_GRO_COALESCE;
+    }
+  args.if_id = mp->interface_id;
+
+  pg_if_id = pg_interface_add_or_get (pg, &args);
+  pi = pool_elt_at_index (pg->interfaces, pg_if_id);
+
+  rv = args.rv;
+  REPLY_MACRO2_END (VL_API_PG_CREATE_INTERFACE_V3_REPLY,
+		    ({ rmp->sw_if_index = pi->sw_if_index; }));
 }
 
 static void
@@ -225,11 +244,3 @@ pg_api_hookup (vlib_main_t * vm)
 }
 
 VLIB_API_INIT_FUNCTION (pg_api_hookup);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

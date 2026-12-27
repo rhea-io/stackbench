@@ -1,19 +1,8 @@
-/*
- * ah_encrypt.c : IPSec AH encrypt node
- *
- * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2015-2026 Cisco and/or its affiliates.
  */
+
+/* ah_encrypt.c : IPSec AH encrypt node */
 
 #include <vnet/vnet.h>
 #include <vnet/api_errno.h>
@@ -39,28 +28,6 @@ typedef enum
     AH_ENCRYPT_N_NEXT,
 } ah_encrypt_next_t;
 
-typedef struct
-{
-  u32 sa_index;
-  u32 spi;
-  u64 seq;
-  ipsec_integ_alg_t integ_alg;
-} ah_encrypt_trace_t;
-
-/* packet trace format function */
-static u8 *
-format_ah_encrypt_trace (u8 * s, va_list * args)
-{
-  CLIB_UNUSED (vlib_main_t * vm) = va_arg (*args, vlib_main_t *);
-  CLIB_UNUSED (vlib_node_t * node) = va_arg (*args, vlib_node_t *);
-  ah_encrypt_trace_t *t = va_arg (*args, ah_encrypt_trace_t *);
-
-  s = format (s, "ah: sa-index %d spi %u (0x%08x) seq %lu integrity %U",
-	      t->sa_index, t->spi, t->spi, t->seq, format_ipsec_integ_alg,
-	      t->integ_alg);
-  return s;
-}
-
 static_always_inline void
 ah_process_ops (vlib_main_t * vm, vlib_node_runtime_t * node,
 		vnet_crypto_op_t * ops, vlib_buffer_t * b[], u16 * nexts)
@@ -71,7 +38,7 @@ ah_process_ops (vlib_main_t * vm, vlib_node_runtime_t * node,
   if (n_ops == 0)
     return;
 
-  n_fail = n_ops - vnet_crypto_process_ops (vm, op, n_ops);
+  n_fail = n_ops - vnet_crypto_process_ops (vm, op, 0, n_ops);
 
   while (n_fail)
     {
@@ -143,7 +110,6 @@ ah_encrypt_inline (vlib_main_t * vm,
   clib_memset (pkt_data, 0, VLIB_FRAME_SIZE * sizeof (pkt_data[0]));
   vlib_get_buffers (vm, from, b, n_left);
   vec_reset_length (ptd->crypto_ops);
-  vec_reset_length (ptd->integ_ops);
 
   while (n_left > 0)
     {
@@ -198,7 +164,7 @@ ah_encrypt_inline (vlib_main_t * vm,
       ssize_t adv;
       ih0 = vlib_buffer_get_current (b[0]);
 
-      if (PREDICT_TRUE (ort->is_tunnel))
+      if (PREDICT_TRUE (ort->cached.is_tunnel))
 	{
 	  if (is_ip6)
 	    adv = -sizeof (ip6_and_ah_header_t);
@@ -210,11 +176,11 @@ ah_encrypt_inline (vlib_main_t * vm,
 	  adv = -sizeof (ah_header_t);
 	}
 
-      icv_size = ort->integ_icv_size;
+      icv_size = ort->cached.integ_icv_size;
       const u8 padding_len = ah_calc_icv_padding_len (icv_size, is_ip6);
       adv -= padding_len;
       /* transport mode save the eth header before it is overwritten */
-      if (PREDICT_FALSE (!ort->is_tunnel))
+      if (PREDICT_FALSE (!ort->cached.is_tunnel))
 	{
 	  const u32 l2_len = vnet_buffer (b[0])->ip.save_rewrite_length;
 	  u8 *l2_hdr_in = (u8 *) vlib_buffer_get_current (b[0]) - l2_len;
@@ -237,7 +203,7 @@ ah_encrypt_inline (vlib_main_t * vm,
 	  oh6_0->ip6.ip_version_traffic_class_and_flow_label =
 	    ih6_0->ip6.ip_version_traffic_class_and_flow_label;
 
-	  if (PREDICT_FALSE (ort->is_tunnel))
+	  if (PREDICT_FALSE (ort->cached.is_tunnel))
 	    {
 	      ip6_set_dscp_network_order (&oh6_0->ip6, ort->t_dscp);
 	      tunnel_encap_fixup_6o6 (ort->tunnel_flags, &ih6_0->ip6,
@@ -246,7 +212,7 @@ ah_encrypt_inline (vlib_main_t * vm,
 	  pd->ip_version_traffic_class_and_flow_label =
 	    oh6_0->ip6.ip_version_traffic_class_and_flow_label;
 
-	  if (PREDICT_TRUE (ort->is_tunnel))
+	  if (PREDICT_TRUE (ort->cached.is_tunnel))
 	    {
 	      next_hdr_type = IP_PROTOCOL_IPV6;
 	    }
@@ -259,7 +225,7 @@ ah_encrypt_inline (vlib_main_t * vm,
 	  clib_memcpy_fast (&oh6_0->ip6, &ip6_hdr_template, 8);
 	  oh6_0->ah.reserved = 0;
 	  oh6_0->ah.nexthdr = next_hdr_type;
-	  oh6_0->ah.spi = ort->spi_be;
+	  oh6_0->ah.spi = ort->cached.spi_be;
 	  oh6_0->ah.seq_no = clib_net_to_host_u32 (ort->seq64);
 	  oh6_0->ip6.payload_length =
 	    clib_host_to_net_u16 (vlib_buffer_length_in_chain (vm, b[0]) -
@@ -273,7 +239,7 @@ ah_encrypt_inline (vlib_main_t * vm,
 	  oh0 = vlib_buffer_get_current (b[0]);
 	  pd->ttl = ih0->ip4.ttl;
 
-	  if (PREDICT_FALSE (ort->is_tunnel))
+	  if (PREDICT_FALSE (ort->cached.is_tunnel))
 	    {
 	      if (ort->t_dscp)
 		pd->tos = ort->t_dscp << 2;
@@ -297,7 +263,7 @@ ah_encrypt_inline (vlib_main_t * vm,
 	  pd->current_data = b[0]->current_data;
 	  clib_memset (oh0, 0, sizeof (ip4_and_ah_header_t));
 
-	  if (PREDICT_TRUE (ort->is_tunnel))
+	  if (PREDICT_TRUE (ort->cached.is_tunnel))
 	    {
 	      next_hdr_type = IP_PROTOCOL_IP_IN_IP;
 	    }
@@ -313,14 +279,14 @@ ah_encrypt_inline (vlib_main_t * vm,
 
 	  oh0->ip4.length =
 	    clib_host_to_net_u16 (vlib_buffer_length_in_chain (vm, b[0]));
-	  oh0->ah.spi = ort->spi_be;
+	  oh0->ah.spi = ort->cached.spi_be;
 	  oh0->ah.seq_no = clib_net_to_host_u32 (ort->seq64);
 	  oh0->ah.nexthdr = next_hdr_type;
 	  oh0->ah.hdrlen =
 	    (sizeof (ah_header_t) + icv_size + padding_len) / 4 - 2;
 	}
 
-      if (PREDICT_TRUE (!is_ip6 && ort->is_tunnel && !ort->is_tunnel_v6))
+      if (PREDICT_TRUE (!is_ip6 && ort->cached.is_tunnel && !ort->cached.is_tunnel_v6))
 	{
 	  clib_memcpy_fast (&oh0->ip4.address_pair, &ort->ip4_hdr.address_pair,
 			    sizeof (ip4_address_pair_t));
@@ -328,7 +294,7 @@ ah_encrypt_inline (vlib_main_t * vm,
 	  next[0] = ort->dpo.dpoi_next_node;
 	  vnet_buffer (b[0])->ip.adj_index[VLIB_TX] = ort->dpo.dpoi_index;
 	}
-      else if (is_ip6 && ort->is_tunnel && ort->is_tunnel_v6)
+      else if (is_ip6 && ort->cached.is_tunnel && ort->cached.is_tunnel_v6)
 	{
 	  clib_memcpy_fast (&oh6_0->ip6.src_address, &ort->ip6_hdr.src_address,
 			    sizeof (ip6_address_t) * 2);
@@ -336,28 +302,28 @@ ah_encrypt_inline (vlib_main_t * vm,
 	  vnet_buffer (b[0])->ip.adj_index[VLIB_TX] = ort->dpo.dpoi_index;
 	}
 
-      if (PREDICT_TRUE (ort->integ_op_id))
+      if (PREDICT_TRUE (ort->cached.integ_icv_size && !ort->cached.is_aead))
 	{
 	  vnet_crypto_op_t *op;
-	  vec_add2_aligned (ptd->integ_ops, op, 1, CLIB_CACHE_LINE_BYTES);
-	  vnet_crypto_op_init (op, ort->integ_op_id);
-	  op->src = vlib_buffer_get_current (b[0]);
-	  op->len = b[0]->current_length;
-	  op->digest = vlib_buffer_get_current (b[0]) + ip_hdr_size +
-	    sizeof (ah_header_t);
-	  clib_memset (op->digest, 0, icv_size);
-	  op->digest_len = icv_size;
-	  op->key_index = ort->integ_key_index;
+	  vec_add2_aligned (ptd->crypto_ops, op, 1, CLIB_CACHE_LINE_BYTES);
+	  vnet_crypto_ctx_t *ctx = ort->ctx;
+	  vnet_crypto_op_init (ctx, op);
+	  op->type = VNET_CRYPTO_OP_TYPE_HMAC;
+	  op->auth_src = vlib_buffer_get_current (b[0]);
+	  op->auth_src_len = b[0]->current_length;
+	  op->auth = vlib_buffer_get_current (b[0]) + ip_hdr_size + sizeof (ah_header_t);
+	  clib_memset (op->auth, 0, icv_size);
+	  op->auth_len = icv_size;
 	  op->user_data = b - bufs;
-	  if (ort->use_esn)
+	  if (ort->cached.use_esn)
 	    {
-	      *(u32u *) (op->src + b[0]->current_length) =
+	      *(u32u *) (op->auth_src + b[0]->current_length) =
 		clib_host_to_net_u32 (ort->seq64 >> 32);
-	      op->len += sizeof (u32);
+	      op->auth_src_len += sizeof (u32);
 	    }
 	}
 
-      if (!ort->is_tunnel)
+      if (!ort->cached.is_tunnel)
 	{
 	  next[0] = AH_ENCRYPT_NEXT_INTERFACE_OUTPUT;
 	  vlib_buffer_advance (b[0], -sizeof (ethernet_header_t));
@@ -394,7 +360,7 @@ ah_encrypt_inline (vlib_main_t * vm,
 				   current_sa_index, current_sa_pkts,
 				   current_sa_bytes);
 
-  ah_process_ops (vm, node, ptd->integ_ops, bufs, nexts);
+  ah_process_ops (vm, node, ptd->crypto_ops, bufs, nexts);
 
   while (n_left)
     {
@@ -484,10 +450,14 @@ ah_encrypt_init (vlib_main_t *vm)
 {
   ipsec_main_t *im = &ipsec_main;
 
-  im->ah4_enc_fq_index = vlib_frame_queue_main_init (ah4_encrypt_node.index,
-						     im->handoff_queue_size);
-  im->ah6_enc_fq_index = vlib_frame_queue_main_init (ah6_encrypt_node.index,
-						     im->handoff_queue_size);
+  im->ah4_enc_fq_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ah4_encrypt_node.index,
+    .queue_size = im->handoff_queue_size,
+  });
+  im->ah6_enc_fq_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ah6_encrypt_node.index,
+    .queue_size = im->handoff_queue_size,
+  });
 
   return 0;
 }
@@ -495,11 +465,3 @@ ah_encrypt_init (vlib_main_t *vm)
 VLIB_INIT_FUNCTION (ah_encrypt_init);
 
 #endif
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vlib/vlib.h>
@@ -18,6 +8,7 @@
 #include <vppinfra/error.h>
 #include <plugins/ikev2/ikev2.h>
 #include <plugins/ikev2/ikev2_priv.h>
+#include <openssl/cmac.h>
 #include <openssl/obj_mac.h>
 #include <openssl/ec.h>
 #include <openssl/x509.h>
@@ -254,15 +245,41 @@ static const char modp_dh_2048_256_generator[] =
 v8 *
 ikev2_calc_prf (ikev2_sa_transform_t * tr, v8 * key, v8 * data)
 {
-  ikev2_main_per_thread_data_t *ptd = ikev2_get_per_thread_data ();
-  HMAC_CTX *ctx = ptd->hmac_ctx;
   v8 *prf;
   unsigned int len = 0;
 
   prf = vec_new (u8, tr->key_trunc);
-  HMAC_Init_ex (ctx, key, vec_len (key), tr->md, NULL);
-  HMAC_Update (ctx, data, vec_len (data));
-  HMAC_Final (ctx, prf, &len);
+  if (tr->prf_type == IKEV2_TRANSFORM_PRF_TYPE_PRF_AES128_CMAC)
+    {
+      u8 cmac_key[16];
+      u8 zero_key[16] = {};
+      size_t cmac_len = 0;
+      CMAC_CTX *ctx = CMAC_CTX_new ();
+      u8 *key_data = key;
+
+      if (vec_len (key) != tr->key_len)
+	{
+	  CMAC_Init (ctx, zero_key, sizeof (zero_key), tr->cipher, NULL);
+	  CMAC_Update (ctx, key, vec_len (key));
+	  CMAC_Final (ctx, cmac_key, &cmac_len);
+	  key_data = cmac_key;
+	}
+
+      CMAC_Init (ctx, key_data, tr->key_len, tr->cipher, NULL);
+      CMAC_Update (ctx, data, vec_len (data));
+      CMAC_Final (ctx, prf, &cmac_len);
+      CMAC_CTX_free (ctx);
+      len = cmac_len;
+    }
+  else
+    {
+      ikev2_main_t *km = &ikev2_main;
+      HMAC_CTX *ctx = km->hmac_ctx;
+
+      HMAC_Init_ex (ctx, key, vec_len (key), tr->md, NULL);
+      HMAC_Update (ctx, data, vec_len (data));
+      HMAC_Final (ctx, prf, &len);
+    }
   ASSERT (len == tr->key_trunc);
 
   return prf;
@@ -313,8 +330,6 @@ ikev2_calc_prfplus (ikev2_sa_transform_t * tr, u8 * key, u8 * seed, int len)
 v8 *
 ikev2_calc_integr (ikev2_sa_transform_t * tr, v8 * key, u8 * data, int len)
 {
-  ikev2_main_per_thread_data_t *ptd = ikev2_get_per_thread_data ();
-  HMAC_CTX *ctx = ptd->hmac_ctx;
   v8 *r;
   unsigned int l;
 
@@ -324,17 +339,34 @@ ikev2_calc_integr (ikev2_sa_transform_t * tr, v8 * key, u8 * data, int len)
 
   if (tr->md == EVP_sha1 ())
     {
-      ikev2_elog_debug ("integrity checking with sha1");
+      log_debug ("integrity checking with sha1");
     }
   else if (tr->md == EVP_sha256 ())
     {
-      ikev2_elog_debug ("integrity checking with sha256");
+      log_debug ("integrity checking with sha256");
     }
 
-  /* verify integrity of data */
-  HMAC_Init_ex (ctx, key, vec_len (key), tr->md, NULL);
-  HMAC_Update (ctx, (const u8 *) data, len);
-  HMAC_Final (ctx, r, &l);
+  if (tr->integ_type == IKEV2_TRANSFORM_INTEG_TYPE_AUTH_AES_CMAC_96)
+    {
+      size_t cmac_len = 0;
+      CMAC_CTX *ctx = CMAC_CTX_new ();
+
+      CMAC_Init (ctx, key, vec_len (key), tr->cipher, NULL);
+      CMAC_Update (ctx, (const u8 *) data, len);
+      CMAC_Final (ctx, r, &cmac_len);
+      CMAC_CTX_free (ctx);
+      l = cmac_len;
+    }
+  else
+    {
+      ikev2_main_t *km = &ikev2_main;
+      HMAC_CTX *ctx = km->hmac_ctx;
+
+      /* verify integrity of data */
+      HMAC_Init_ex (ctx, key, vec_len (key), tr->md, NULL);
+      HMAC_Update (ctx, (const u8 *) data, len);
+      HMAC_Final (ctx, r, &l);
+    }
   ASSERT (l == tr->key_len);
 
   return r;
@@ -348,12 +380,11 @@ ikev2_init_gcm_nonce (u8 * nonce, u8 * salt, u8 * iv)
 }
 
 int
-ikev2_decrypt_aead_data (ikev2_main_per_thread_data_t * ptd, ikev2_sa_t * sa,
-			 ikev2_sa_transform_t * tr_encr, u8 * data,
-			 int data_len, u8 * aad, u32 aad_len, u8 * tag,
-			 u32 * out_len)
+ikev2_decrypt_aead_data (ikev2_sa_t *sa, ikev2_sa_transform_t *tr_encr, u8 *data, int data_len,
+			 u8 *aad, u32 aad_len, u8 *tag, u32 *out_len)
 {
-  EVP_CIPHER_CTX *ctx = ptd->evp_ctx;
+  ikev2_main_t *km = &ikev2_main;
+  EVP_CIPHER_CTX *ctx = km->evp_ctx;
   int len = 0;
   u8 *key = sa->is_initiator ? sa->sk_er : sa->sk_ei;
   u8 nonce[IKEV2_GCM_NONCE_SIZE];
@@ -370,11 +401,11 @@ ikev2_decrypt_aead_data (ikev2_main_per_thread_data_t * ptd, ikev2_sa_t * sa,
   data_len -= IKEV2_GCM_IV_SIZE;
 
   EVP_DecryptInit_ex (ctx, tr_encr->cipher, 0, 0, 0);
-  EVP_CIPHER_CTX_ctrl (ctx, EVP_CTRL_GCM_SET_IVLEN, 12, 0);
+  EVP_CIPHER_CTX_ctrl (ctx, EVP_CTRL_AEAD_SET_IVLEN, 12, 0);
   EVP_DecryptInit_ex (ctx, 0, 0, key, nonce);
   EVP_DecryptUpdate (ctx, 0, &len, aad, aad_len);
   EVP_DecryptUpdate (ctx, data, &len, data, data_len);
-  EVP_CIPHER_CTX_ctrl (ctx, EVP_CTRL_GCM_SET_TAG, IKEV2_GCM_ICV_SIZE, tag);
+  EVP_CIPHER_CTX_ctrl (ctx, EVP_CTRL_AEAD_SET_TAG, IKEV2_GCM_ICV_SIZE, tag);
 
   if (EVP_DecryptFinal_ex (ctx, data + len, &len) > 0)
     {
@@ -386,11 +417,10 @@ ikev2_decrypt_aead_data (ikev2_main_per_thread_data_t * ptd, ikev2_sa_t * sa,
 }
 
 int
-ikev2_decrypt_data (ikev2_main_per_thread_data_t * ptd, ikev2_sa_t * sa,
-		    ikev2_sa_transform_t * tr_encr, u8 * data, int len,
-		    u32 * out_len)
+ikev2_decrypt_data (ikev2_sa_t *sa, ikev2_sa_transform_t *tr_encr, u8 *data, int len, u32 *out_len)
 {
-  EVP_CIPHER_CTX *ctx = ptd->evp_ctx;
+  ikev2_main_t *km = &ikev2_main;
+  EVP_CIPHER_CTX *ctx = km->evp_ctx;
   int tmp_len = 0, block_size;
   u8 *key = sa->is_initiator ? sa->sk_er : sa->sk_ei;
   block_size = tr_encr->block_size;
@@ -399,7 +429,7 @@ ikev2_decrypt_data (ikev2_main_per_thread_data_t * ptd, ikev2_sa_t * sa,
   /* check if data is multiplier of cipher block size */
   if (len % block_size)
     {
-      ikev2_elog_error ("wrong data length");
+      log_err ("wrong data length");
       return 0;
     }
   data += block_size;
@@ -419,11 +449,11 @@ ikev2_decrypt_data (ikev2_main_per_thread_data_t * ptd, ikev2_sa_t * sa,
 }
 
 int
-ikev2_encrypt_aead_data (ikev2_main_per_thread_data_t * ptd, ikev2_sa_t * sa,
-			 ikev2_sa_transform_t * tr_encr,
-			 v8 * src, u8 * dst, u8 * aad, u32 aad_len, u8 * tag)
+ikev2_encrypt_aead_data (ikev2_sa_t *sa, ikev2_sa_transform_t *tr_encr, v8 *src, u8 *dst, u8 *aad,
+			 u32 aad_len, u8 *tag)
 {
-  EVP_CIPHER_CTX *ctx = ptd->evp_ctx;
+  ikev2_main_t *km = &ikev2_main;
+  EVP_CIPHER_CTX *ctx = km->evp_ctx;
   int out_len = 0, len = 0;
   u8 nonce[IKEV2_GCM_NONCE_SIZE];
   u8 *key = sa->is_initiator ? sa->sk_ei : sa->sk_er;
@@ -437,12 +467,12 @@ ikev2_encrypt_aead_data (ikev2_main_per_thread_data_t * ptd, ikev2_sa_t * sa,
   dst += IKEV2_GCM_IV_SIZE;
 
   EVP_EncryptInit_ex (ctx, tr_encr->cipher, 0, 0, 0);
-  EVP_CIPHER_CTX_ctrl (ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL);
+  EVP_CIPHER_CTX_ctrl (ctx, EVP_CTRL_AEAD_SET_IVLEN, 12, NULL);
   EVP_EncryptInit_ex (ctx, 0, 0, key, nonce);
   EVP_EncryptUpdate (ctx, NULL, &out_len, aad, aad_len);
   EVP_EncryptUpdate (ctx, dst, &out_len, src, vec_len (src));
   EVP_EncryptFinal_ex (ctx, dst + out_len, &len);
-  EVP_CIPHER_CTX_ctrl (ctx, EVP_CTRL_GCM_GET_TAG, 16, tag);
+  EVP_CIPHER_CTX_ctrl (ctx, EVP_CTRL_AEAD_GET_TAG, 16, tag);
   out_len += len;
   ASSERT (vec_len (src) == out_len);
 
@@ -450,10 +480,10 @@ ikev2_encrypt_aead_data (ikev2_main_per_thread_data_t * ptd, ikev2_sa_t * sa,
 }
 
 int
-ikev2_encrypt_data (ikev2_main_per_thread_data_t * ptd, ikev2_sa_t * sa,
-		    ikev2_sa_transform_t * tr_encr, v8 * src, u8 * dst)
+ikev2_encrypt_data (ikev2_sa_t *sa, ikev2_sa_transform_t *tr_encr, v8 *src, u8 *dst)
 {
-  EVP_CIPHER_CTX *ctx = ptd->evp_ctx;
+  ikev2_main_t *km = &ikev2_main;
+  EVP_CIPHER_CTX *ctx = km->evp_ctx;
   int out_len = 0, len = 0;
   int bs = tr_encr->block_size;
   u8 *key = sa->is_initiator ? sa->sk_ei : sa->sk_er;
@@ -550,9 +580,8 @@ ikev2_generate_dh (ikev2_sa_t * sa, ikev2_sa_transform_t * t)
 	  int pad = t->key_len - r;
 	  if (pad)
 	    {
-	      vec_insert (sa->dh_shared_key, pad, 0);
+	      memmove (sa->dh_shared_key + pad, sa->dh_shared_key, r);
 	      clib_memset (sa->dh_shared_key, 0, pad);
-	      vec_dec_len (sa->dh_shared_key, pad);
 	    }
 	  BN_clear_free (ex);
 	}
@@ -821,7 +850,7 @@ ikev2_load_cert_file (u8 * file)
   fp = fopen ((char *) file, "r");
   if (!fp)
     {
-      ikev2_log_error ("open %s failed", file);
+      log_err ("open %s failed", file);
       goto end;
     }
 
@@ -829,14 +858,14 @@ ikev2_load_cert_file (u8 * file)
   fclose (fp);
   if (x509 == NULL)
     {
-      ikev2_log_error ("read cert %s failed", file);
+      log_err ("read cert %s failed", file);
       goto end;
     }
 
   pkey = X509_get_pubkey (x509);
   X509_free (x509);
   if (pkey == NULL)
-    ikev2_log_error ("get pubkey %s failed", file);
+    log_err ("get pubkey %s failed", file);
 
 end:
   return pkey;
@@ -851,14 +880,14 @@ ikev2_load_key_file (u8 * file)
   fp = fopen ((char *) file, "r");
   if (!fp)
     {
-      ikev2_log_error ("open %s failed", file);
+      log_err ("open %s failed", file);
       goto end;
     }
 
   pkey = PEM_read_PrivateKey (fp, NULL, NULL, NULL);
   fclose (fp);
   if (pkey == NULL)
-    ikev2_log_error ("read %s failed", file);
+    log_err ("read %s failed", file);
 
 end:
   return pkey;
@@ -875,10 +904,24 @@ ikev2_crypto_init (ikev2_main_t * km)
 
   vec_add2 (km->supported_transforms, tr, 1);
   tr->type = IKEV2_TRANSFORM_TYPE_ENCR;
+  tr->encr_type = IKEV2_TRANSFORM_ENCR_TYPE_NULL;
+  tr->key_len = 0;
+  tr->block_size = 0;
+  tr->cipher = 0;
+
+  vec_add2 (km->supported_transforms, tr, 1);
+  tr->type = IKEV2_TRANSFORM_TYPE_ENCR;
   tr->encr_type = IKEV2_TRANSFORM_ENCR_TYPE_AES_CBC;
   tr->key_len = 256 / 8;
   tr->block_size = 128 / 8;
   tr->cipher = EVP_aes_256_cbc ();
+
+  vec_add2 (km->supported_transforms, tr, 1);
+  tr->type = IKEV2_TRANSFORM_TYPE_ENCR;
+  tr->encr_type = IKEV2_TRANSFORM_ENCR_TYPE_AES_CTR;
+  tr->key_len = 256 / 8;
+  tr->block_size = 128 / 8;
+  tr->cipher = EVP_aes_256_ctr ();
 
   vec_add2 (km->supported_transforms, tr, 1);
   tr->type = IKEV2_TRANSFORM_TYPE_ENCR;
@@ -889,10 +932,24 @@ ikev2_crypto_init (ikev2_main_t * km)
 
   vec_add2 (km->supported_transforms, tr, 1);
   tr->type = IKEV2_TRANSFORM_TYPE_ENCR;
+  tr->encr_type = IKEV2_TRANSFORM_ENCR_TYPE_AES_CTR;
+  tr->key_len = 192 / 8;
+  tr->block_size = 128 / 8;
+  tr->cipher = EVP_aes_192_ctr ();
+
+  vec_add2 (km->supported_transforms, tr, 1);
+  tr->type = IKEV2_TRANSFORM_TYPE_ENCR;
   tr->encr_type = IKEV2_TRANSFORM_ENCR_TYPE_AES_CBC;
   tr->key_len = 128 / 8;
   tr->block_size = 128 / 8;
   tr->cipher = EVP_aes_128_cbc ();
+
+  vec_add2 (km->supported_transforms, tr, 1);
+  tr->type = IKEV2_TRANSFORM_TYPE_ENCR;
+  tr->encr_type = IKEV2_TRANSFORM_ENCR_TYPE_AES_CTR;
+  tr->key_len = 128 / 8;
+  tr->block_size = 128 / 8;
+  tr->cipher = EVP_aes_128_ctr ();
 
   vec_add2 (km->supported_transforms, tr, 1);
   tr->type = IKEV2_TRANSFORM_TYPE_ENCR;
@@ -914,6 +971,13 @@ ikev2_crypto_init (ikev2_main_t * km)
   tr->key_len = 128 / 8;
   tr->block_size = 128 / 8;
   tr->cipher = EVP_aes_128_gcm ();
+
+  vec_add2 (km->supported_transforms, tr, 1);
+  tr->type = IKEV2_TRANSFORM_TYPE_ENCR;
+  tr->encr_type = IKEV2_TRANSFORM_ENCR_TYPE_CHACHA20_POLY1305;
+  tr->key_len = 256 / 8;
+  tr->block_size = 1;
+  tr->cipher = EVP_chacha20_poly1305 ();
 
   //PRF
   vec_add2 (km->supported_transforms, tr, 1);
@@ -943,6 +1007,14 @@ ikev2_crypto_init (ikev2_main_t * km)
   tr->key_len = 160 / 8;
   tr->key_trunc = 160 / 8;
   tr->md = EVP_sha1 ();
+
+  vec_add2 (km->supported_transforms, tr, 1);
+  tr->type = IKEV2_TRANSFORM_TYPE_PRF;
+  tr->prf_type = IKEV2_TRANSFORM_PRF_TYPE_PRF_AES128_CMAC;
+  tr->key_len = 128 / 8;
+  tr->key_trunc = 128 / 8;
+  tr->md = 0;
+  tr->cipher = EVP_aes_128_cbc ();
 
   //Integrity
   vec_add2 (km->supported_transforms, tr, 1);
@@ -980,6 +1052,34 @@ ikev2_crypto_init (ikev2_main_t * km)
   tr->key_trunc = 96 / 8;
   tr->md = EVP_sha1 ();
 
+  vec_add2 (km->supported_transforms, tr, 1);
+  tr->type = IKEV2_TRANSFORM_TYPE_INTEG;
+  tr->integ_type = IKEV2_TRANSFORM_INTEG_TYPE_AUTH_AES_CMAC_96;
+  tr->key_len = 128 / 8;
+  tr->key_trunc = 96 / 8;
+  tr->md = 0;
+  tr->cipher = EVP_aes_128_cbc ();
+
+  vec_add2 (km->supported_transforms, tr, 1);
+  tr->type = IKEV2_TRANSFORM_TYPE_INTEG;
+  tr->integ_type = IKEV2_TRANSFORM_INTEG_TYPE_AUTH_AES_256_GMAC;
+  tr->key_len = 256 / 8;
+  tr->key_trunc = 128 / 8;
+  tr->md = 0;
+
+  vec_add2 (km->supported_transforms, tr, 1);
+  tr->type = IKEV2_TRANSFORM_TYPE_INTEG;
+  tr->integ_type = IKEV2_TRANSFORM_INTEG_TYPE_AUTH_AES_192_GMAC;
+  tr->key_len = 192 / 8;
+  tr->key_trunc = 128 / 8;
+  tr->md = 0;
+
+  vec_add2 (km->supported_transforms, tr, 1);
+  tr->type = IKEV2_TRANSFORM_TYPE_INTEG;
+  tr->integ_type = IKEV2_TRANSFORM_INTEG_TYPE_AUTH_AES_128_GMAC;
+  tr->key_len = 128 / 8;
+  tr->key_trunc = 128 / 8;
+  tr->md = 0;
 
 #if defined(OPENSSL_NO_CISCO_FECDH)
   vec_add2 (km->supported_transforms, tr, 1);
@@ -1142,13 +1242,3 @@ ikev2_crypto_init (ikev2_main_t * km)
   tr->type = IKEV2_TRANSFORM_TYPE_ESN;
   tr->esn_type = IKEV2_TRANSFORM_ESN_TYPE_NO_ESN;
 }
-
-
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

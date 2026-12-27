@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vppinfra/error.h>
@@ -130,17 +120,34 @@ u8 *
 format_udp_connection (u8 * s, va_list * args)
 {
   udp_connection_t *uc = va_arg (*args, udp_connection_t *);
-  u32 verbose = va_arg (*args, u32);
+  transport_fmt_req_t fmt = { .as_u32 = va_arg (*args, u32) };
   if (!uc)
     return s;
-  s = format (s, "%-" SESSION_CLI_ID_LEN "U", format_udp_connection_id, uc);
-  if (verbose)
+
+  if (!transport_fmt_req_is_explicit (fmt))
     {
-      s = format (s, "%-" SESSION_CLI_STATE_LEN "s",
-		  (uc->flags & UDP_CONN_F_LISTEN) ? "LISTEN" : "OPENED", uc);
-      if (verbose > 1)
-	s = format (s, "\n%U", format_udp_vars, uc);
+      s = format (s, "%-" SESSION_CLI_ID_LEN "U", format_udp_connection_id, uc);
+      if (fmt.level)
+	{
+	  s = format (s, "%-" SESSION_CLI_STATE_LEN "s",
+		      (uc->flags & UDP_CONN_F_LISTEN) ? "LISTEN" : "OPENED");
+	  if (fmt.level > 1)
+	    s = format (s, "\n%U", format_udp_vars, uc);
+	}
+      return s;
     }
+
+  if (fmt.conn_id)
+    s = format (s, "%U", format_udp_connection_id, uc);
+  if (fmt.transport_state)
+    {
+      if (fmt.conn_id)
+	s = format (s, "\t");
+      s = format (s, "%s", (uc->flags & UDP_CONN_F_LISTEN) ? "LISTEN" : "OPENED");
+    }
+  if (fmt.transport_detail)
+    s = format (s, "\n%U", format_udp_vars, uc);
+
   return s;
 }
 
@@ -166,6 +173,43 @@ udp_config_fn (vlib_main_t * vm, unformat_input_t * input)
 }
 
 VLIB_CONFIG_FUNCTION (udp_config_fn, "udp");
+
+static clib_error_t *
+udp_set_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd_arg)
+{
+  udp_main_t *um = vnet_get_udp_main ();
+  u8 csum_offload_set = 0;
+
+  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    {
+      if (unformat (input, "csum-offload"))
+	{
+	  if (unformat (input, "enable") || unformat (input, "on"))
+	    um->csum_offload = 1;
+	  else if (unformat (input, "disable") || unformat (input, "off"))
+	    um->csum_offload = 0;
+	  else
+	    return clib_error_return (0, "expected enable or disable for "
+					 "csum-offload");
+
+	  csum_offload_set = 1;
+	}
+      else
+	return clib_error_return (0, "unknown input `%U'", format_unformat_error, input);
+    }
+
+  if (!csum_offload_set)
+    return clib_error_return (0, "expected csum-offload");
+
+  vlib_cli_output (vm, "UDP checksum offload: %s", um->csum_offload ? "enabled" : "disabled");
+  return 0;
+}
+
+VLIB_CLI_COMMAND (udp_set_command, static) = {
+  .path = "set udp",
+  .short_help = "set udp csum-offload [enable|disable]",
+  .function = udp_set_fn,
+};
 
 static clib_error_t *
 show_udp_punt_fn (vlib_main_t * vm, unformat_input_t * input,
@@ -289,7 +333,7 @@ show_udp_ports (vlib_main_t *vm, unformat_input_t *input,
 	}
     }
 
-  table_add_header_col (t, 4, "port", "proto", "node", "desc");
+  table_add_hdr_row (t, 4, "port", "proto", "node", "desc");
 
   if (port > 65535)
     {
@@ -380,7 +424,7 @@ show_udp_transport_ports (vlib_main_t *vm, unformat_input_t *input,
 	}
     }
 
-  table_add_header_col (t, 3, "port", "proto", "ref-cnt");
+  table_add_hdr_row (t, 3, "port", "proto", "ref-cnt");
 
   if (port > 65535)
     {
@@ -411,11 +455,3 @@ VLIB_CLI_COMMAND (show_udp_transport_ports_cmd, static) = {
   .short_help = "show udp transport ports [ip4|ip6] [<port>]",
   .is_mp_safe = 1,
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

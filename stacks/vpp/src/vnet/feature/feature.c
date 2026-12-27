@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/feature/feature.h>
@@ -147,6 +137,7 @@ vnet_feature_init (vlib_main_t * vm)
 
       arc_index = areg->feature_arc_index;
       cm = &fm->feature_config_mains[arc_index];
+      cm->config_main.external_string_heap_ptr = &fm->shared_feature_config_heap;
       vcm = &cm->config_main;
       if ((error = vnet_feature_arc_init
 	   (vm, vcm, areg->start_nodes, areg->n_start_nodes,
@@ -280,9 +271,7 @@ vnet_feature_enable_disable_with_index (u8 arc_index, u32 feature_index,
     (vlib_get_main (), &cm->config_main, ci, feature_index, feature_config,
      n_feature_config_bytes);
   if (ci == ~0)
-    {
-      return 0;
-    }
+    return 0;
   cm->config_index_by_sw_if_index[sw_if_index] = ci;
 
   /* update feature count */
@@ -361,7 +350,7 @@ vnet_feature_is_enabled (const char *arc_name, const char *feature_node_name,
 
   ccm = &cm->config_main;
 
-  p = heap_elt_at_index (ccm->config_string_heap, ci);
+  p = heap_elt_at_index (*vnet_get_config_heap (ccm), ci);
 
   current_config = pool_elt_at_index (ccm->config_pool, p[-1]);
 
@@ -750,11 +739,3 @@ vnet_feature_add_del_sw_interface (vnet_main_t * vnm, u32 sw_if_index,
 
 VNET_SW_INTERFACE_ADD_DEL_FUNCTION_PRIO (vnet_feature_add_del_sw_interface,
 					 VNET_ITF_FUNC_PRIORITY_HIGH);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

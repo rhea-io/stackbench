@@ -19,7 +19,7 @@ For more on plugins please refer to :ref:`add_plugin`.
 
     quic
     cnat
-    dev_armada
+    npol
     lcp
     srv6/index
     lldp
@@ -30,6 +30,7 @@ For more on plugins please refer to :ref:`add_plugin`.
     lb
     lacp
     flowprobe
+    sflow
     map_lw4o6
     mdata
     dhcp6_pd
@@ -43,3 +44,5 @@ For more on plugins please refer to :ref:`add_plugin`.
     ip_session_redirect_doc
     bpf_trace_filter
     http
+    policer
+    tracepath

@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 //#include <vnet/fib/fib_source.h>
@@ -164,7 +154,7 @@ typedef struct nat_ha_main_s
   u32 ha_worker_node_index;
   u32 ha_node_index;
 
-  /* worker handoff frame-queue index */
+  /* Worker handoff queue index. */
   u32 fq_index;
 } nat_ha_main_t;
 
@@ -512,7 +502,9 @@ nat_ha_set_listener (vlib_main_t *vm, ip4_address_t *addr, u16 port,
       if (ha->num_workers > 1)
 	{
 	  if (ha->fq_index == ~0)
-	    ha->fq_index = vlib_frame_queue_main_init (ha->ha_node_index, 0);
+	  ha->fq_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+	    .node_index = ha->ha_node_index,
+	  });
 	  udp_register_dst_port (vm, port, ha->ha_handoff_node_index, 1);
 	}
       else
@@ -1259,8 +1251,8 @@ nat_ha_handoff_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
       b += 1;
     }
 
-  n_enq = vlib_buffer_enqueue_to_thread (vm, node, ha->fq_index, from,
-					 thread_indices, frame->n_vectors, 1);
+  n_enq =
+    vlib_buffer_enqueue_to_thread (vm, node, ha->fq_index, from, thread_indices, frame->n_vectors);
 
   if (n_enq < frame->n_vectors)
     vlib_node_increment_counter (vm, node->node_index,
@@ -1293,11 +1285,3 @@ VLIB_REGISTER_NODE (nat_ha_handoff_node) = {
     [0] = "error-drop",
   },
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

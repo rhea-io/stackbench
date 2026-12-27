@@ -7,6 +7,7 @@
 #include <vnet/dev/bus/pci.h>
 #include <vnet/dev/log.h>
 #include <vlib/file.h>
+#include <vppinfra/unix.h>
 
 VLIB_REGISTER_LOG_CLASS (dev_log, static) = {
   .class_name = "dev",
@@ -72,6 +73,12 @@ vnet_dev_bus_pci_open (vlib_main_t *vm, vnet_dev_t *dev)
   if (vnet_dev_bus_pci_device_id_to_pci_addr (&pdd->addr, dev->device_id) == 0)
     return VNET_DEV_ERR_INVALID_DEVICE_ID;
 
+  if (vnet_dev_main.drivers[dev->driver_index].registration->passive == 1)
+    {
+      pdd->is_passive = 1;
+      return VNET_DEV_OK;
+    }
+
   if ((err = vlib_pci_device_open (vm, &pdd->addr, 0, &pdd->handle)))
     {
       log_err (dev, "device_open: %U", format_clib_error, err);
@@ -98,6 +105,15 @@ vnet_dev_bus_pci_open (vlib_main_t *vm, vnet_dev_t *dev)
       clib_memset (pdd->msix_handlers, 0, sz);
     }
 
+  pdd->n_msi_int = vlib_pci_get_num_msi_interrupts (vm, pdd->handle);
+  if (pdd->n_msi_int)
+    {
+      u32 sz = sizeof (pdd->msi_handlers[0]) * pdd->n_msi_int;
+      sz = round_pow2 (sz, CLIB_CACHE_LINE_BYTES);
+      pdd->msi_handlers = clib_mem_alloc_aligned (sz, CLIB_CACHE_LINE_BYTES);
+      clib_memset (pdd->msi_handlers, 0, sz);
+    }
+
   return VNET_DEV_OK;
 }
 
@@ -105,6 +121,9 @@ static void
 vnet_dev_bus_pci_close (vlib_main_t *vm, vnet_dev_t *dev)
 {
   vnet_dev_bus_pci_device_data_t *pdd = vnet_dev_get_bus_pci_device_data (dev);
+
+  if (pdd->is_passive)
+    return;
 
   if (pdd->intx_handler)
     vnet_dev_pci_intx_remove_handler (vm, dev);
@@ -116,6 +135,15 @@ vnet_dev_bus_pci_close (vlib_main_t *vm, vnet_dev_t *dev)
 	  vnet_dev_pci_msix_remove_handler (vm, dev, i, 1);
       clib_mem_free (pdd->msix_handlers);
       pdd->msix_handlers = 0;
+    }
+
+  if (pdd->msi_handlers)
+    {
+      for (u16 i = 0; i < pdd->n_msi_int; i++)
+	if (pdd->msi_handlers[i])
+	  vnet_dev_pci_msi_remove_handler (vm, dev, i, 1);
+      clib_mem_free (pdd->msi_handlers);
+      pdd->msi_handlers = 0;
     }
 
   if (pdd->pci_handle_valid)
@@ -174,6 +202,42 @@ vnet_dev_pci_read_config_header (vlib_main_t *vm, vnet_dev_t *dev,
   if (err)
     {
       log_err (dev, "pci_read_config_header: %U", format_clib_error, err);
+      clib_error_free (err);
+      return VNET_DEV_ERR_BUS;
+    }
+  return VNET_DEV_OK;
+}
+
+vnet_dev_rv_t
+vnet_dev_pci_read_config (vlib_main_t *vm, vnet_dev_t *dev,
+			  vlib_pci_config_t *config)
+{
+  vlib_pci_dev_handle_t h = vnet_dev_get_pci_handle (dev);
+  clib_error_t *err;
+
+  err =
+    vlib_pci_read_write_config (vm, h, VLIB_READ, 0, config, sizeof (*config));
+  if (err)
+    {
+      log_err (dev, "pci_read_config: %U", format_clib_error, err);
+      clib_error_free (err);
+      return VNET_DEV_ERR_BUS;
+    }
+  return VNET_DEV_OK;
+}
+
+vnet_dev_rv_t
+vnet_dev_pci_read_config_ext (vlib_main_t *vm, vnet_dev_t *dev,
+			      vlib_pci_config_ext_t *config_ext)
+{
+  vlib_pci_dev_handle_t h = vnet_dev_get_pci_handle (dev);
+  clib_error_t *err;
+
+  err = vlib_pci_read_write_config (vm, h, VLIB_READ, 0, config_ext,
+				    sizeof (*config_ext));
+  if (err)
+    {
+      log_err (dev, "pci_read_config_ext: %U", format_clib_error, err);
       clib_error_free (err);
       return VNET_DEV_ERR_BUS;
     }
@@ -385,7 +449,109 @@ vnet_dev_pci_msix_disable (vlib_main_t *vm, vnet_dev_t *dev, u16 first,
 
   if (err)
     {
-      log_err (dev, "pci_disble_msix_irq: %U", format_clib_error, err);
+      log_err (dev, "pci_disable_msix_irq: %U", format_clib_error, err);
+      clib_error_free (err);
+      return VNET_DEV_ERR_BUS;
+    }
+
+  return VNET_DEV_OK;
+}
+
+static void
+vnet_dev_pci_msi_handler (vlib_main_t *vm, vlib_pci_dev_handle_t h, u16 line)
+{
+  vnet_dev_t *dev = (vnet_dev_t *) vlib_pci_get_private_data (vm, h);
+  vnet_dev_bus_pci_device_data_t *pdd = vnet_dev_get_bus_pci_device_data (dev);
+
+  if (line < pdd->n_msi_int && pdd->msi_handlers[line])
+    pdd->msi_handlers[line](vm, dev, line);
+}
+
+vnet_dev_rv_t
+vnet_dev_pci_msi_add_handler (vlib_main_t *vm, vnet_dev_t *dev,
+			      vnet_dev_pci_msix_handler_fn_t *fn, u16 first,
+			      u16 count)
+{
+  vlib_pci_dev_handle_t h = vnet_dev_get_pci_handle (dev);
+  vnet_dev_bus_pci_device_data_t *pdd = vnet_dev_get_bus_pci_device_data (dev);
+  clib_error_t *err;
+
+  err = vlib_pci_register_msi_handler (vm, h, first, count,
+				       vnet_dev_pci_msi_handler);
+
+  if (err)
+    {
+      log_err (dev, "pci_register_msi_handler: %U", format_clib_error, err);
+      clib_error_free (err);
+      return VNET_DEV_ERR_BUS;
+    }
+
+  for (u16 i = first; i < first + count; i++)
+    {
+      ASSERT (pdd->msi_handlers[i] == 0);
+      pdd->msi_handlers[i] = fn;
+    }
+
+  return VNET_DEV_OK;
+}
+
+vnet_dev_rv_t
+vnet_dev_pci_msi_remove_handler (vlib_main_t *vm, vnet_dev_t *dev, u16 first,
+				 u16 count)
+{
+  vlib_pci_dev_handle_t h = vnet_dev_get_pci_handle (dev);
+  vnet_dev_bus_pci_device_data_t *pdd = vnet_dev_get_bus_pci_device_data (dev);
+  clib_error_t *err;
+
+  err = vlib_pci_unregister_msi_handler (vm, h, first, count);
+
+  if (err)
+    {
+      log_err (dev, "pci_unregister_msi_handler: %U", format_clib_error, err);
+      clib_error_free (err);
+      return VNET_DEV_ERR_BUS;
+    }
+
+  for (u16 i = first; i < first + count; i++)
+    {
+      ASSERT (pdd->msi_handlers[i] != 0);
+      pdd->msi_handlers[i] = 0;
+    }
+
+  return VNET_DEV_OK;
+}
+
+vnet_dev_rv_t
+vnet_dev_pci_msi_enable (vlib_main_t *vm, vnet_dev_t *dev, u16 first,
+			 u16 count)
+{
+  vlib_pci_dev_handle_t h = vnet_dev_get_pci_handle (dev);
+  clib_error_t *err;
+
+  err = vlib_pci_enable_msi_irq (vm, h, first, count);
+
+  if (err)
+    {
+      log_err (dev, "pci_enable_msi_irq: %U", format_clib_error, err);
+      clib_error_free (err);
+      return VNET_DEV_ERR_BUS;
+    }
+
+  return VNET_DEV_OK;
+}
+
+vnet_dev_rv_t
+vnet_dev_pci_msi_disable (vlib_main_t *vm, vnet_dev_t *dev, u16 first,
+			  u16 count)
+{
+  vlib_pci_dev_handle_t h = vnet_dev_get_pci_handle (dev);
+  clib_error_t *err;
+
+  err = vlib_pci_disable_msi_irq (vm, h, first, count);
+
+  if (err)
+    {
+      log_err (dev, "pci_disable_msi_irq: %U", format_clib_error, err);
       clib_error_free (err);
       return VNET_DEV_ERR_BUS;
     }
@@ -409,6 +575,108 @@ vnet_dev_pci_bus_master_disable (vlib_main_t *vm, vnet_dev_t *dev)
 }
 
 static u8 *
+pci_ids_helper (u16 vid, u16 did)
+{
+  unformat_input_t input;
+  u32 id = CLIB_U32_MAX;
+  uword c;
+  u8 *data = 0;
+  u8 *name = 0;
+
+  foreach_pointer (p, "/usr/share/misc/pci.ids", "/usr/share/hwdata/pci.ids")
+    {
+      clib_error_t *err = clib_file_contents (p, &data);
+      if (!err)
+	break;
+      clib_error_free (err);
+    }
+
+  if (!data)
+    return 0;
+
+  unformat_init_vector (&input, data);
+
+  while (1)
+    {
+      c = unformat_peek_input (&input);
+
+      if (c == UNFORMAT_END_OF_INPUT)
+	break;
+
+      if (c != '\t' && c != '#' && c != '\n')
+	unformat (&input, "%x", &id);
+
+      if (id == vid)
+	break;
+
+      unformat_skip_line (&input);
+    }
+
+  if (id != vid)
+    goto done;
+
+  if (did == 0xffff)
+    {
+      unformat (&input, "%U", unformat_line, &name);
+      goto done;
+    }
+  else
+    unformat_skip_line (&input);
+
+  id = CLIB_U32_MAX;
+  while (!name)
+    {
+      c = unformat_get_input (&input);
+
+      if (c == UNFORMAT_END_OF_INPUT)
+	break;
+
+      if (c != '\t' && c != '#' && c != '\n')
+	break;
+
+      if (c == '\t' && unformat_peek_input (&input) != '\t' &&
+	  unformat (&input, "%x", &id) && id == did)
+	unformat (&input, "%U", unformat_line, &name);
+      unformat_skip_line (&input);
+    }
+
+done:
+  unformat_free (&input);
+  return name;
+}
+
+u8 *
+format_dev_pci_device_name_from_ids (u8 *s, va_list *args)
+{
+  u16 vid = va_arg (*args, u32);
+  u16 did = va_arg (*args, u32);
+
+  u8 *name = pci_ids_helper (vid, did);
+
+  if (!name)
+    return format (s, "Unknown Device (%04x:%04x)", vid, did);
+
+  s = format (s, "%v", name);
+  vec_free (name);
+  return s;
+}
+
+u8 *
+format_dev_pci_vendor_name_from_ids (u8 *s, va_list *args)
+{
+  u16 vid = va_arg (*args, u32);
+
+  u8 *name = pci_ids_helper (vid, 0xffff);
+
+  if (!name)
+    return format (s, "Unknown Vendor (%04x)", vid);
+
+  s = format (s, "%v", name);
+  vec_free (name);
+  return s;
+}
+
+static u8 *
 format_dev_pci_device_info (u8 *s, va_list *args)
 {
   vnet_dev_format_args_t __clib_unused *a =
@@ -420,6 +688,9 @@ format_dev_pci_device_info (u8 *s, va_list *args)
   clib_error_t *err;
 
   s = format (s, "PCIe address is %U", format_vlib_pci_addr, &pdd->addr);
+
+  if (pdd->is_passive)
+    return s;
 
   err = vlib_pci_read_write_config (vm, pdd->handle, VLIB_READ, 0, &cfg,
 				    sizeof (cfg));

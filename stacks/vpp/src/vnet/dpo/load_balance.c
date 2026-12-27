@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/dpo/load_balance.h>
@@ -147,7 +137,7 @@ load_balance_format (index_t lbi,
     vlib_counter_t to, via;
     load_balance_t *lb;
     dpo_id_t *buckets;
-    u32 i;
+    u32 i, j = 0;
 
     lb = load_balance_get_or_null(lbi);
     if (lb == NULL)
@@ -195,6 +185,20 @@ load_balance_format (index_t lbi,
     }
     for (i = 0; i < lb->lb_n_buckets; i++)
     {
+        if (flags & LOAD_BALANCE_FORMAT_RANGE) {
+            u32 si, ni = i + 1;
+            if (ni < lb->lb_n_buckets && dpo_cmp(&buckets[i], &buckets[ni]) == 0)
+                continue;
+            si = j, j = ni;
+            if (si < i) {
+                s = format(s, "\n%U[%d-%d] %U",
+                           format_white_space, indent+2,
+                           si, i,
+                           format_dpo_id,
+                           &buckets[i], indent+6);
+                continue;
+            }
+        }
         s = format(s, "\n%U[%d] %U",
                    format_white_space, indent+2,
                    i,
@@ -219,7 +223,7 @@ format_load_balance_dpo (u8 * s, va_list * args)
     index_t lbi = va_arg(*args, index_t);
     u32 indent = va_arg(*args, u32);
 
-    return (load_balance_format(lbi, LOAD_BALANCE_FORMAT_DETAIL, indent, s));
+    return (load_balance_format(lbi, LOAD_BALANCE_FORMAT_DETAIL|LOAD_BALANCE_FORMAT_RANGE, indent, s));
 }
 
 flow_hash_config_t
@@ -894,6 +898,7 @@ load_balance_destroy (load_balance_t *lb)
 {
     dpo_id_t *buckets;
     int i;
+    u8 need_barrier_sync;
 
     buckets = load_balance_get_buckets(lb);
 
@@ -911,7 +916,14 @@ load_balance_destroy (load_balance_t *lb)
     fib_urpf_list_unlock(lb->lb_urpf);
     load_balance_map_unlock(lb->lb_map);
 
+    need_barrier_sync = pool_put_will_expand (load_balance_pool, lb);
+    if (PREDICT_FALSE (need_barrier_sync))
+	vlib_worker_thread_barrier_sync (vlib_get_main());
+
     pool_put(load_balance_pool, lb);
+
+    if (PREDICT_FALSE (need_barrier_sync))
+	vlib_worker_thread_barrier_release (vlib_get_main());
 }
 
 static void

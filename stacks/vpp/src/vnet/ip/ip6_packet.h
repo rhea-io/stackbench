@@ -1,41 +1,9 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * ip6/packet.h: ip6 packet format
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* ip6/packet.h: ip6 packet format */
 
 #ifndef included_ip6_packet_h
 #define included_ip6_packet_h
@@ -51,6 +19,8 @@ typedef union
   u32 as_u32[4];
   u64 as_u64[2];
   u64x2 as_u128;
+  u8x16 as_u8x16;
+  u16x8 as_u16x8;
   uword as_uword[16 / sizeof (uword)];
 }
 __clib_packed ip6_address_t;
@@ -574,12 +544,16 @@ ip6_ext_next_header_s (ip_protocol_t cur_nh, void *hdr, u32 max_offset,
   void *res = 0;
   if (ip6_ext_hdr (cur_nh))
     {
+      if (*offset + sizeof (ip6_ext_header_t) > max_offset)
+	return 0;
       hdrlen = ip6_ext_header_len (hdr);
       new_nh = ((ip6_ext_header_t *) hdr)->next_hdr;
       res = hdr + hdrlen;
     }
   else if (cur_nh == IP_PROTOCOL_IPV6_FRAGMENTATION)
     {
+      if (*offset + sizeof (ip6_frag_hdr_t) > max_offset)
+	return 0;
       ip6_frag_hdr_t *frag_hdr = (ip6_frag_hdr_t *) hdr;
       if (ip6_frag_hdr_offset (frag_hdr) > 0)
 	*last = true;
@@ -589,6 +563,8 @@ ip6_ext_next_header_s (ip_protocol_t cur_nh, void *hdr, u32 max_offset,
     }
   else if (cur_nh == IP_PROTOCOL_IPSEC_AH)
     {
+      if (*offset + sizeof (ip6_ext_header_t) > max_offset)
+	return 0;
       new_nh = ((ip6_ext_header_t *) hdr)->next_hdr;
       hdrlen = ip6_ext_authhdr_len (hdr);
       res = hdr + hdrlen;
@@ -598,7 +574,7 @@ ip6_ext_next_header_s (ip_protocol_t cur_nh, void *hdr, u32 max_offset,
       ;
     }
 
-  if (res && (*offset + hdrlen) >= max_offset)
+  if (res && (*offset + hdrlen) > max_offset)
     {
       return 0;
     }
@@ -644,6 +620,7 @@ ip6_ext_header_walk (vlib_buffer_t *b, ip6_header_t *ip, int find_hdr_type,
 			     sizeof (ip6_header_t) +
 			       clib_net_to_host_u16 (ip->payload_length));
   u32 offset = sizeof (ip6_header_t);
+
   if ((ip6_ext_header_len_s (ip->protocol, next_header) + offset) > max_offset)
     {
       return -1;
@@ -697,11 +674,3 @@ ip6_ext_header_find (vlib_main_t *vm, vlib_buffer_t *b, ip6_header_t *ip,
 }
 
 #endif /* included_ip6_packet_h */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

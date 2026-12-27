@@ -8,6 +8,7 @@ AlignConsecutiveMacros: true
 BreakBeforeTernaryOperators: false
 BreakBeforeBinaryOperators: None
 ContinuationIndentWidth: 2
+ColumnLimit: 100
 
 ForEachMacros:
   - 'clib_bitmap_foreach'
@@ -33,8 +34,6 @@ ForEachMacros:
   - 'foreach_vnet_dev_port_rx_queue'
   - 'foreach_vnet_dev_port_tx_queue'
   - 'foreach_vnet_dev_port'
-  - 'foreach_vnet_dev_args'
-  - 'foreach_vnet_dev_port_args'
   - 'foreach_clib_dt_tree_node'
   - 'foreach_clib_dt_child_node'
 

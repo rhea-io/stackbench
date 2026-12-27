@@ -938,6 +938,54 @@ class TestIPNull(VppTestCase):
         self.assertEqual(icmp.src, self.pg0.remote_ip4)
         self.assertEqual(icmp.dst, "10.0.0.2")
 
+    def test_ip_null_remove(self):
+        """IP NULL route remove from non-default table"""
+        #
+        # Create non-default table
+        #
+        table = VppIpTable(self, 2, False)
+        table.add_vpp_config()
+
+        #
+        # A route via IP NULL that will reply with ICMP unreachables
+        #
+        ip_unreach = VppIpRoute(
+            self,
+            "10.0.0.1",
+            32,
+            [
+                VppRoutePath(
+                    "0.0.0.0", 0xFFFFFFFF, type=FibPathType.FIB_PATH_TYPE_ICMP_UNREACH
+                )
+            ],
+            table_id=table.table_id,
+        )
+        ip_unreach.add_vpp_config()
+
+        #
+        # A route via IP NULL that will reply with ICMP prohibited
+        #
+        ip_prohibit = VppIpRoute(
+            self,
+            "10.0.0.2",
+            32,
+            [
+                VppRoutePath(
+                    "0.0.0.0", 0xFFFFFFFF, type=FibPathType.FIB_PATH_TYPE_ICMP_PROHIBIT
+                )
+            ],
+            table_id=table.table_id,
+        )
+        ip_prohibit.add_vpp_config()
+
+        #
+        # Should not crash
+        #
+        ip_unreach.remove_vpp_config()
+        ip_prohibit.remove_vpp_config()
+
+        table.remove_vpp_config()
+
     def test_ip_drop(self):
         """IP Drop Routes"""
 
@@ -973,18 +1021,43 @@ class TestIPNull(VppTestCase):
         r2.remove_vpp_config()
         rx = self.send_and_expect(self.pg0, p * NUM_PKTS, self.pg1)
 
-        t = VppIpTable(self, 2, False)
-        t.add_vpp_config()
-        r3 = VppIpRoute(
+    def test_ip_drop_remove(self):
+        """IP Drop Routes remove from non-default table"""
+
+        #
+        # Create non-default table
+        #
+        table = VppIpTable(self, 3, False)
+        table.add_vpp_config()
+
+        r1 = VppIpRoute(
             self,
-            "1.1.1.0",
-            31,
+            "1.1.2.0",
+            24,
             [VppRoutePath("0.0.0.0", 0xFFFFFFFF, type=FibPathType.FIB_PATH_TYPE_DROP)],
-            table_id=2,
+            table_id=table.table_id,
         )
-        r3.add_vpp_config()
-        r3.remove_vpp_config()
-        t.remove_vpp_config()
+        r1.add_vpp_config()
+
+        #
+        # Insert a more specific as a drop
+        #
+        r2 = VppIpRoute(
+            self,
+            "1.1.2.1",
+            32,
+            [VppRoutePath("0.0.0.0", 0xFFFFFFFF, type=FibPathType.FIB_PATH_TYPE_DROP)],
+            table_id=table.table_id,
+        )
+        r2.add_vpp_config()
+
+        #
+        # Should not crash
+        #
+        r2.remove_vpp_config()
+        r1.remove_vpp_config()
+
+        table.remove_vpp_config()
 
 
 class TestIPDisabled(VppTestCase):
@@ -1194,11 +1267,33 @@ class TestIPSubNets(VppTestCase):
         # A /31 is a special case where the 'other-side' is an attached host
         # packets to that peer generate ARP requests
         #
-        ip_addr_n = socket.inet_pton(socket.AF_INET, "10.10.10.10")
+        # Let's consider two cases:
+        # Case 1: interface has the second address of /31
+        #
+        self.pg_enable_capture(self.pg_interfaces)
+        self.vapi.sw_interface_add_del_address(
+            sw_if_index=self.pg0.sw_if_index, prefix="10.10.10.11/31"
+        )
 
+        rx = self.pg0.get_capture(1)
+        self.assertEqual(rx[0][ARP].psrc, "10.10.10.11")
+        self.assertEqual(rx[0][ARP].pdst, "10.10.10.10")
+
+        # remove the sub-net
+        self.vapi.sw_interface_add_del_address(
+            sw_if_index=self.pg0.sw_if_index, prefix="10.10.10.11/31", is_add=0
+        )
+
+        #
+        # Case 2: interface has the first address of /31
+        #
+        self.pg_enable_capture(self.pg_interfaces)
         self.vapi.sw_interface_add_del_address(
             sw_if_index=self.pg0.sw_if_index, prefix="10.10.10.10/31"
         )
+        rx = self.pg0.get_capture(1)
+        self.assertEqual(rx[0][ARP].psrc, "10.10.10.10")
+        self.assertEqual(rx[0][ARP].pdst, "10.10.10.11")
 
         pn = (
             Ether(src=self.pg1.remote_mac, dst=self.pg1.local_mac)
@@ -1211,7 +1306,8 @@ class TestIPSubNets(VppTestCase):
         self.pg_enable_capture(self.pg_interfaces)
         self.pg_start()
         rx = self.pg0.get_capture(1)
-        rx[ARP]
+        self.assertEqual(rx[0][ARP].psrc, "10.10.10.10")
+        self.assertEqual(rx[0][ARP].pdst, "10.10.10.11")
 
         # remove the sub-net and we are forwarding via the cover again
         self.vapi.sw_interface_add_del_address(
@@ -1718,6 +1814,7 @@ class IPPuntSetup(object):
             i.admin_down()
 
 
+@unittest.skipIf("policer" in config.excluded_plugins, "Exclude Policer plugin tests")
 class TestIPPunt(IPPuntSetup, VppTestCase):
     """IPv4 Punt Police/Redirect"""
 
@@ -1785,7 +1882,7 @@ class TestIPPunt(IPPuntSetup, VppTestCase):
         # the number of packet received should be greater than 0,
         # but not equal to the number sent, since some were policed
         #
-        rx = self.pg1._get_capture(1)
+        rx = self.pg1._get_capture()
 
         stats = policer.get_stats()
 
@@ -2596,7 +2693,6 @@ class TestIPLPM(VppTestCase):
         rx = self.send_and_expect(self.pg0, p_24 * NUM_PKTS, self.pg1)
 
 
-@tag_fixme_vpp_workers
 class TestIPv4Frag(VppTestCase):
     """IPv4 fragmentation"""
 
@@ -3218,6 +3314,105 @@ class TestIPv4ItfRebind(VppTestCase):
 
     def tearDown(self):
         super(TestIPv4ItfRebind, self).tearDown()
+
+    def test_adj_fib(self):
+        """Import of Adj FIBs"""
+
+        TABLE_ID = 1
+        tbl = VppIpTable(self, TABLE_ID).add_vpp_config()
+        self.pg1.set_table_ip4(TABLE_ID)
+
+        self.pg0.generate_remote_hosts(4)
+
+        for i in self.pg_interfaces:
+            i.admin_up()
+            i.config_ip4()
+            i.resolve_arp()
+
+        # add an attached route via an pg0
+        # in a different table. this prefix should import
+        rt = VppIpRoute(
+            self,
+            self.pg0.local_ip4,
+            24,
+            [VppRoutePath("0.0.0.0", self.pg0.sw_if_index)],
+            table_id=TABLE_ID,
+        ).add_vpp_config()
+
+        p0 = (
+            Ether(dst=self.pg1.local_mac, src=self.pg1.remote_mac)
+            / IP(src=self.pg1.remote_ip4, dst=self.pg0.remote_ip4)
+            / UDP(sport=1234, dport=5678)
+            / Raw(b"0xa" * 640)
+        )
+        p1 = (
+            Ether(dst=self.pg1.local_mac, src=self.pg1.remote_mac)
+            / IP(src=self.pg1.remote_ip4, dst=self.pg0.remote_hosts[1].ip4)
+            / UDP(sport=1234, dport=5678)
+            / Raw(b"0xa" * 640)
+        )
+        p2 = (
+            Ether(dst=self.pg1.local_mac, src=self.pg1.remote_mac)
+            / IP(src=self.pg1.remote_ip4, dst=self.pg0.remote_hosts[2].ip4)
+            / UDP(sport=1234, dport=5678)
+            / Raw(b"0xa" * 640)
+        )
+
+        # host zero has a resolved ARP entry
+        rx = self.send_and_expect(self.pg1, [p0], self.pg0)
+        self.assertFalse(rx[0].haslayer(ARP))
+        rx = self.send_and_expect(self.pg1, [p0], self.pg0)
+        self.assertFalse(rx[0].haslayer(ARP))
+
+        # host 1 does not
+        rx = self.send_and_expect(self.pg1, [p1], self.pg0)
+        self.assertTrue(rx[0].haslayer(ARP))
+        rx = self.send_and_expect(self.pg1, [p1], self.pg0)
+        self.assertTrue(rx[0].haslayer(ARP))
+
+        # resolve host 1
+        nbr = VppNeighbor(
+            self,
+            self.pg0.sw_if_index,
+            self.pg0.remote_hosts[1].mac,
+            self.pg0.remote_hosts[1].ip4,
+        ).add_vpp_config()
+
+        rx = self.send_and_expect(self.pg1, [p1], self.pg0)
+        self.assertFalse(rx[0].haslayer(ARP))
+        rx = self.send_and_expect(self.pg1, [p1], self.pg0)
+        self.assertFalse(rx[0].haslayer(ARP))
+
+        # for host 2 start with the adj incomplete ...
+        VppIpRoute(
+            self,
+            "1.1.1.1",
+            32,
+            [VppRoutePath(self.pg0.remote_hosts[2].ip4, self.pg0.sw_if_index)],
+        ).add_vpp_config()
+
+        rx = self.send_and_expect(self.pg1, [p2], self.pg0)
+        self.assertTrue(rx[0].haslayer(ARP))
+        rx = self.send_and_expect(self.pg1, [p2], self.pg0)
+        self.assertTrue(rx[0].haslayer(ARP))
+
+        # ... then add the neighbour
+        VppNeighbor(
+            self,
+            self.pg0.sw_if_index,
+            self.pg0.remote_hosts[2].mac,
+            self.pg0.remote_hosts[2].ip4,
+        ).add_vpp_config()
+
+        rx = self.send_and_expect(self.pg1, [p2], self.pg0)
+        self.assertFalse(rx[0].haslayer(ARP))
+        rx = self.send_and_expect(self.pg1, [p2], self.pg0)
+        self.assertFalse(rx[0].haslayer(ARP))
+
+        # cleanup
+        for i in self.pg_interfaces:
+            i.unconfig_ip4()
+        self.pg1.set_table_ip4(0)
 
     def test_rebind(self):
         """Import to no import"""

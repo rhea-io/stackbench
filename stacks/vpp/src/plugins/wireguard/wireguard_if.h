@@ -1,17 +1,6 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Cisco and/or its affiliates.
  * Copyright (c) 2020 Doc.ai and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef __WG_ITF_H__
@@ -39,6 +28,7 @@ typedef struct wg_if_t_
 
   /* Under load params */
   f64 handshake_counting_end;
+  f64 under_load_end;
   u32 handshake_num;
 } wg_if_t;
 
@@ -92,7 +82,6 @@ wg_if_indexes_get_by_port (u16 port)
 static_always_inline bool
 wg_if_is_under_load (vlib_main_t *vm, wg_if_t *wgi)
 {
-  static f64 wg_under_load_end;
   f64 now = vlib_time_now (vm);
   u32 num_until_under_load =
     hash_elts (wgi->peers) * HANDSHAKE_NUM_PER_PEER_UNTIL_UNDER_LOAD;
@@ -106,11 +95,11 @@ wg_if_is_under_load (vlib_main_t *vm, wg_if_t *wgi)
 
   if (wgi->handshake_num >= num_until_under_load)
     {
-      wg_under_load_end = now + UNDER_LOAD_INTERVAL;
+      wgi->under_load_end = now + UNDER_LOAD_INTERVAL;
       return true;
     }
 
-  if (wg_under_load_end > now)
+  if (wgi->under_load_end > now)
     {
       return true;
     }
@@ -125,11 +114,3 @@ wg_if_dec_handshake_num (wg_if_t *wgi)
 }
 
 #endif
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

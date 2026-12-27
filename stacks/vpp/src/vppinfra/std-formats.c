@@ -1,39 +1,7 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Copyright (c) 2001, 2002, 2003 Eliot Dresselhaus
  */
-/*
-  Copyright (c) 2001, 2002, 2003 Eliot Dresselhaus
-
-  Permission is hereby granted, free of charge, to any person obtaining
-  a copy of this software and associated documentation files (the
-  "Software"), to deal in the Software without restriction, including
-  without limitation the rights to use, copy, modify, merge, publish,
-  distribute, sublicense, and/or sell copies of the Software, and to
-  permit persons to whom the Software is furnished to do so, subject to
-  the following conditions:
-
-  The above copyright notice and this permission notice shall be
-  included in all copies or substantial portions of the Software.
-
-  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-*/
 
 #include <vppinfra/format.h>
 #include <ctype.h>
@@ -332,6 +300,45 @@ unformat_memory_size (unformat_input_t * input, va_list * va)
   return 1;
 }
 
+/* Unformat unsigned base 10 e.g 100M, 20G. */
+__clib_export uword
+unformat_base10 (unformat_input_t *input, va_list *va)
+{
+  u64 amount, multiplier = 1llu, c;
+  u64 *result = va_arg (*va, u64 *);
+
+  if (!unformat (input, "%llu%_", &amount))
+    return 0;
+
+  c = unformat_get_input (input);
+  switch (c)
+    {
+    case 'k':
+    case 'K':
+      multiplier = 1000ull;
+      break;
+    case 'm':
+    case 'M':
+      multiplier = 1000ull * 1000ull;
+      break;
+    case 'g':
+    case 'G':
+      multiplier = 1000ull * 1000ull * 1000ull;
+      break;
+    case 't':
+    case 'T':
+      multiplier = 1000ull * 1000ull * 1000ull * 1000ull;
+      break;
+    default:
+      multiplier = 1;
+      unformat_put_input (input);
+      break;
+    }
+
+  *result = amount * multiplier;
+  return 1;
+}
+
 /* Unparse memory page size e.g. 4K, 2M */
 __clib_export u8 *
 format_log2_page_size (u8 * s, va_list * va)
@@ -554,9 +561,118 @@ format_uword_bitmap (u8 *s, va_list *args)
 }
 
 /*
- * fd.io coding-style-patch-verification: ON
+ * format_hexdump_trunc()
+ *  - Pack the head and tail of a packet in a buffer.
+ *  - Head starts at buffer[0] and goes to buffer[lenH - 1]
+ *  - Tail starts at buffer[lenH] and goes to buffer [lenH + lenT - 1]
+ *  - total data length = lenH + lenT
+ *  - Also pass the original packet length so that the left-column
+ *    index values printed for the tail block will be correct
  *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
+ *  Parameters:
+ *    u8* buffer_start = &buffer[0]
+ *    u32 total_display_length = lenH + lenT
+ *    u32 total_packet_length = original length
+ *    u32 tail_display_length = lenT
+ *
+ * Example:
+ *
+ *    u8 pktbuf[2048];
+ *    u32 len_packet = 1538;
+ *    u32 len_head = 32;
+ *    u32 len_tail = 32;
+ *
+ *    struct trace_foo {
+ *      u8 tracebuf[256];
+ *      u32 len_head;
+ *      u32 len_tail;
+ *      u32 len_packet;
+ *    } t;
+ *
+ *    ASSERT(len_head + len_tail <= sizeof(t.tracebuf));
+ *    memcpy(t.tracebuf, pktbuf, len_head);
+ *    memcpy(t.tracebuf + len_head, pktbuf + len_packet - len_tail, len_tail);
+ *    t.len_head = len_head;
+ *    t.len_tail = len_tail;
+ *    t.len_packet = len_packet;
+ *
+ *    ...
+ *
+ *     s = format(s, "%U", format_hexdump_trunc, t.tracebuf,
+ *         t.len_head + t.len_tail, len_packet, t.len_tail);
+ *
+ *   00000: 02 42 0d 0c 0c 0c 02 41 0b 0c 0c 0c 88 e5 4c 00 [.B.....A......L.]
+ *   00010: 00 00 00 01 68 85 c3 ae cf e6 51 24 16 4b e4 e5 [....h.....Q$.K..]
+ *    ...
+ *   005e0:       c6 93 54 76 2c c6 59 97 00 0f e1 a5 e7 93 [  ..Tv,.Y.......]
+ *   005f0: fe 8a f5 b7 59 44 38 e3 f4 e2 17 77 b5 be 72 32 [....YD8....w..r2]
+ *   00600: 5a a6                                           [Z.]
  */
+__clib_export u8 *
+format_hexdump_trunc (u8 *s, va_list *args)
+{
+  u8 *data = va_arg (*args, u8 *);
+  u32 total_display_length = va_arg (*args, u32);
+  u32 total_packet_length = va_arg (*args, u32);
+  u32 tail_display_length = va_arg (*args, u32);
+  u32 len = total_display_length;
+  u32 i, j, index = 0;
+  const u32 line_len = 16;
+  u8 *line_hex = 0;
+  u8 *line_str = 0;
+  u32 indent = format_get_indent (s);
+
+  if (!len)
+    return s;
+
+  ASSERT (total_packet_length >= len);
+  ASSERT (len > tail_display_length);
+
+  /* Dump first part sans the last N bytes */
+  if (tail_display_length)
+    len -= tail_display_length;
+  i = 0;
+again:
+  for (; i < len; i++)
+    {
+      line_hex = format (line_hex, "%02x ", *data);
+      line_str = format (line_str, "%c", isprint (*data) ? *data : '.');
+      data++;
+      if (!((i + 1) % line_len))
+	{
+	  s = format (s, "%U%05x: %v[%v]\n", format_white_space, index ? indent : 0, index,
+		      line_hex, line_str);
+	  index = i + 1;
+	  vec_reset_length (line_hex);
+	  vec_reset_length (line_str);
+	}
+    }
+
+  j = i;
+  while (j++ % line_len)
+    line_hex = format (line_hex, "   ");
+
+  if (vec_len (line_hex))
+    s = format (s, "%U%05x: %v[%v]\n", format_white_space, index ? indent : 0, index, line_hex,
+		line_str);
+
+  vec_free (line_hex);
+  vec_free (line_str);
+
+  if (i < total_packet_length)
+    {
+      s = format (s, "%U ...\n", format_white_space, indent);
+      len = total_packet_length;
+      i = len - tail_display_length;
+      j = i & ~(16 - 1);
+      index = j;
+      for (; j < i; j++)
+	{
+	  line_hex = format (line_hex, "   ");
+	  line_str = format (line_str, "%c", ' ');
+	}
+
+      goto again;
+    }
+  return s;
+}

@@ -4,7 +4,6 @@ import unittest
 from vppapigen import VPPAPI, Option, ParseError, Union, foldup_crcs, global_types
 import vppapigen
 
-
 # TODO
 # - test parsing of options, typedefs, enums, defines
 # - test JSON, C output
@@ -135,6 +134,14 @@ class TestDefine(unittest.TestCase):
         self.assertIsNotNone(r)
         s = self.parser.process(r)
         self.assertIsNotNone(s)
+
+    def test_vla(self):
+        test_string = """
+          define foo { u8 foo[]; };
+          define foo_reply {u32 context; i32 retval; };
+        """
+        with self.assertRaises(ValueError):
+            self.parser.parse_string(test_string)
 
 
 class TestService(unittest.TestCase):

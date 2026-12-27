@@ -1,20 +1,9 @@
-/*
- *------------------------------------------------------------------
- * one_api.c - Overlay Network Engine API
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016-2017 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
+ */
+
+/*
+ * one_api.c - Overlay Network Engine API
  */
 
 #include <vnet/vnet.h>
@@ -755,13 +744,19 @@ send_one_locator_set_details (lisp_cp_main_t * lcm,
   if (lsit->local)
     {
       ASSERT (lsit->name != NULL);
-      strncpy ((char *) rmp->ls_name, (char *) lsit->name,
-	       vec_len (lsit->name));
+      uword name_len =
+	clib_min (vec_len (lsit->name), ARRAY_LEN (rmp->ls_name) - 1);
+      if (name_len)
+	clib_memcpy_fast (rmp->ls_name, lsit->name, name_len);
+      rmp->ls_name[name_len] = 0;
     }
   else
     {
       str = format (0, "<remote-%d>", ls_index);
-      strncpy ((char *) rmp->ls_name, (char *) str, vec_len (str));
+      uword name_len = clib_min (vec_len (str), ARRAY_LEN (rmp->ls_name) - 1);
+      if (name_len)
+	clib_memcpy_fast (rmp->ls_name, str, name_len);
+      rmp->ls_name[name_len] = 0;
       vec_free (str);
     }
 
@@ -876,7 +871,7 @@ send_one_eid_table_details (mapping_t * mapit,
   rmp->context = context;
   rmp->vni = clib_host_to_net_u32 (gid_address_vni (gid));
   rmp->key.id = mapit->key_id;
-  memcpy (rmp->key.key, mapit->key, vec_len (mapit->key));
+  memcpy (rmp->key.key, mapit->key, clib_min (vec_len (mapit->key), sizeof (rmp->key.key)));
   vl_api_send_msg (reg, (u8 *) rmp);
 }
 
@@ -1636,14 +1631,6 @@ VLIB_API_INIT_FUNCTION (one_api_hookup);
 #include <vpp/app/version.h>
 
 VLIB_PLUGIN_REGISTER () = {
-    .version = VPP_BUILD_VER,
-    .description = "Locator ID Separation Protocol (LISP)",
+  .version = VPP_BUILD_VER,
+  .description = "Locator ID Separation Protocol (LISP)",
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -7,6 +7,7 @@ import logging
 from vapi_c_gen import (
     CField,
     CEnum,
+    CUnion,
     CStruct,
     CSimpleType,
     CStructType,
@@ -26,6 +27,10 @@ class CppStruct(CStruct):
 
 
 class CppEnum(CEnum):
+    pass
+
+
+class CppUnion(CUnion):
     pass
 
 
@@ -174,7 +179,11 @@ def gen_json_header(parser, logger, j, io, gen_h_prefix, add_debug_comments):
     sys.stdout = io
     d, f = os.path.split(j)
     include_guard = "__included_hpp_%s" % (
-        f.replace(".", "_").replace("/", "_").replace("-", "_").replace("@", "_")
+        f.replace(".", "_")
+        .replace("/", "_")
+        .replace("-", "_")
+        .replace("@", "_")
+        .replace("+", "_")
     )
     print("#ifndef %s" % include_guard)
     print("#define %s" % include_guard)
@@ -300,6 +309,7 @@ if __name__ == "__main__":
         struct_type_class=CppStructType,
         field_class=CppField,
         enum_class=CppEnum,
+        union_class=CppUnion,
         message_class=CppMessage,
         alias_class=CppAlias,
     )

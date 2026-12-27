@@ -1,19 +1,8 @@
-/*
- * sr_localsid.c: ipv6 segment routing Endpoint behaviors
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
+/* sr_localsid.c: ipv6 segment routing Endpoint behaviors */
 
 /**
  * @file
@@ -36,6 +25,7 @@
 #include <vnet/fib/ip6_fib.h>
 #include <vnet/dpo/dpo.h>
 #include <vnet/adj/adj.h>
+#include <vnet/l2/l2_output.h>
 
 #include <vppinfra/error.h>
 #include <vppinfra/elog.h>
@@ -67,17 +57,15 @@ sr_localsid_key_create (sr_localsid_key_t * key, ip6_address_t * addr,
  * @param is_decap Boolean of whether decapsulation is allowed in this function
  * @param behavior Type of behavior (function) for this localsid
  * @param sw_if_index Only for L2/L3 xconnect. OIF. In VRF variant the fib_table.
- * @param vlan_index Only for L2 xconnect. Outgoing VLAN tag.
  * @param fib_table  FIB table in which we should install the localsid entry
  * @param nh_addr Next Hop IPv4/IPv6 address. Only for L2/L3 xconnect.
  *
  * @return 0 on success, error otherwise.
  */
 int
-sr_cli_localsid (char is_del, ip6_address_t * localsid_addr,
-		 u16 localsid_prefix_len, char end_psp, u8 behavior,
-		 u32 sw_if_index, u32 vlan_index, u32 fib_table,
-		 ip46_address_t * nh_addr, int usid_len, void *ls_plugin_mem)
+sr_cli_localsid (char is_del, ip6_address_t *localsid_addr, u16 localsid_prefix_len, char end_psp,
+		 u8 behavior, u32 sw_if_index, u32 fib_table, ip46_address_t *nh_addr, int usid_len,
+		 void *ls_plugin_mem)
 {
   ip6_sr_main_t *sm = &sr_main;
   uword *p;
@@ -253,7 +241,20 @@ sr_cli_localsid (char is_del, ip6_address_t * localsid_addr,
       break;
     case SR_BEHAVIOR_DX2:
       ls->sw_if_index = sw_if_index;
-      ls->vlan_index = vlan_index;
+      {
+	/* Pre-compute L2 header length based on interface encapsulation */
+	vnet_sw_interface_t *si = vnet_get_sw_interface (vnet_get_main (), sw_if_index);
+	ls->l2_len = sizeof (ethernet_header_t);
+	if (si->sub.eth.flags.one_tag)
+	  ls->l2_len += sizeof (ethernet_vlan_header_t);
+	else if (si->sub.eth.flags.two_tags)
+	  ls->l2_len += 2 * sizeof (ethernet_vlan_header_t);
+      }
+      /* Set up l2-output for this interface so DX2 can use it for VTR */
+      vec_validate_init_empty (l2output_main.output_node_index_vec, sw_if_index,
+			       L2OUTPUT_NEXT_DROP);
+      vec_validate (l2output_main.configs, sw_if_index);
+      l2output_create_output_node_mapping (vlib_get_main (), vnet_get_main (), sw_if_index);
       break;
     }
 
@@ -346,7 +347,7 @@ sr_cli_localsid_command_fn (vlib_main_t * vm, unformat_input_t * input,
 {
   vnet_main_t *vnm = vnet_get_main ();
   ip6_sr_main_t *sm = &sr_main;
-  u32 sw_if_index = (u32) ~ 0, vlan_index = (u32) ~ 0, fib_index = 0;
+  u32 sw_if_index = (u32) ~0, fib_index = 0;
   int prefix_len = 0;
   int is_del = 0;
   int end_psp = 0;
@@ -378,9 +379,8 @@ sr_cli_localsid_command_fn (vlib_main_t * vm, unformat_input_t * input,
 	       && unformat (input, "addr %U", unformat_ip6_address,
 			    &resulting_address))
 	address_set = 1;
-      else if (unformat (input, "fib-table %u", &fib_index));
-      else if (vlan_index == (u32) ~ 0
-	       && unformat (input, "vlan %u", &vlan_index));
+      else if (unformat (input, "fib-table %u", &fib_index))
+	;
       else if (!behavior && unformat (input, "behavior"))
 	{
 	  if (unformat (input, "end.x %U %U",
@@ -473,19 +473,13 @@ sr_cli_localsid_command_fn (vlib_main_t * vm, unformat_input_t * input,
     return clib_error_return (0,
 			      "Error: SRv6 LocalSID address is mandatory.");
   if (!is_del && !behavior)
-    return clib_error_return (0,
-			      "Error: SRv6 LocalSID behavior is mandatory.");
-  if (vlan_index != (u32) ~ 0)
-    return clib_error_return (0,
-			      "Error: SRv6 End.DX2 with rewrite VLAN tag not supported by now.");
+    return clib_error_return (0, "Error: SRv6 LocalSID behavior is mandatory.");
   if (end_psp && !(behavior == SR_BEHAVIOR_END || behavior == SR_BEHAVIOR_X))
     return clib_error_return (0,
 			      "Error: SRv6 PSP only compatible with End and End.X");
 
-  rv =
-    sr_cli_localsid (is_del, &resulting_address, prefix_len, end_psp,
-		     behavior, sw_if_index, vlan_index, fib_index, &next_hop,
-		     usid_size, ls_plugin_mem);
+  rv = sr_cli_localsid (is_del, &resulting_address, prefix_len, end_psp, behavior, sw_if_index,
+			fib_index, &next_hop, usid_size, ls_plugin_mem);
 
   if (behavior == SR_BEHAVIOR_END_UN_PERF || behavior == SR_BEHAVIOR_UA)
     {
@@ -493,9 +487,8 @@ sr_cli_localsid_command_fn (vlib_main_t * vm, unformat_input_t * input,
 	{
 	  u16 perf_len;
 	  perf_len = prefix_len + usid_size;
-	  rv = sr_cli_localsid (is_del, &resulting_address, perf_len, end_psp,
-				SR_BEHAVIOR_END, sw_if_index, vlan_index,
-				fib_index, &next_hop, 0, ls_plugin_mem);
+	  rv = sr_cli_localsid (is_del, &resulting_address, perf_len, end_psp, SR_BEHAVIOR_END,
+				sw_if_index, fib_index, &next_hop, 0, ls_plugin_mem);
 	}
     }
 
@@ -644,16 +637,12 @@ show_sr_localsid_command_fn (vlib_main_t * vm, unformat_input_t * input,
 			   format_ip6_address, &ls->next_hop.ip6);
 	  break;
 	case SR_BEHAVIOR_DX2:
-	  if (ls->vlan_index == (u32) ~ 0)
-	    vlib_cli_output (vm,
-			     "\tAddress: \t%U/%u\n\tBehavior: \tDX2 (Endpoint with decapulation and Layer-2 cross-connect)"
-			     "\n\tIface:  \t%U", format_ip6_address,
-			     &ls->localsid, ls->localsid_prefix_len,
-			     format_vnet_sw_if_index_name, vnm,
-			     ls->sw_if_index);
-	  else
-	    vlib_cli_output (vm,
-			     "Unsupported yet. (DX2 with egress VLAN rewrite)");
+	  vlib_cli_output (vm,
+			   "\tAddress: \t%U/%u\n\tBehavior: \tDX2 (Endpoint with decapulation and "
+			   "Layer-2 cross-connect)"
+			   "\n\tIface:  \t%U",
+			   format_ip6_address, &ls->localsid, ls->localsid_prefix_len,
+			   format_vnet_sw_if_index_name, vnm, ls->sw_if_index);
 	  break;
 	case SR_BEHAVIOR_DT6:
 	  vlib_cli_output (vm,
@@ -694,8 +683,8 @@ show_sr_localsid_command_fn (vlib_main_t * vm, unformat_input_t * input,
 
       /* Print counters */
       vlib_counter_t valid, invalid;
-      vlib_get_combined_counter (&(sm->sr_ls_valid_counters), i, &valid);
-      vlib_get_combined_counter (&(sm->sr_ls_invalid_counters), i, &invalid);
+      vlib_get_combined_counter (&(sm->sr_ls_valid_counters), ls - sm->localsids, &valid);
+      vlib_get_combined_counter (&(sm->sr_ls_invalid_counters), ls - sm->localsids, &invalid);
       vlib_cli_output (vm, "\tGood traffic: \t[%Ld packets : %Ld bytes]\n",
 		       valid.packets, valid.bytes);
       vlib_cli_output (vm, "\tBad traffic:  \t[%Ld packets : %Ld bytes]\n",
@@ -768,13 +757,13 @@ static char *sr_localsid_error_strings[] = {
 #undef _
 };
 
-#define foreach_sr_localsid_next        \
-_(ERROR, "error-drop")                  \
-_(IP6_LOOKUP, "ip6-lookup")             \
-_(IP4_LOOKUP, "ip4-lookup")             \
-_(IP6_REWRITE, "ip6-rewrite")           \
-_(IP4_REWRITE, "ip4-rewrite")           \
-_(INTERFACE_OUTPUT, "interface-output")
+#define foreach_sr_localsid_next                                                                   \
+  _ (ERROR, "error-drop")                                                                          \
+  _ (IP6_LOOKUP, "ip6-lookup")                                                                     \
+  _ (IP4_LOOKUP, "ip4-lookup")                                                                     \
+  _ (IP6_REWRITE, "ip6-rewrite")                                                                   \
+  _ (IP4_REWRITE, "ip4-rewrite")                                                                   \
+  _ (L2_OUTPUT, "l2-output")
 
 typedef enum
 {
@@ -877,6 +866,8 @@ end_srh_processing (vlib_node_runtime_t * node,
 	  u64 *copy_dst0, *copy_src0;
 	  u32 copy_len_u64s0 = 0;
 
+	  sr_len = ip6_ext_header_len (sr0);
+	  ASSERT (sr_len <= clib_net_to_host_u16 (ip0->payload_length));
 	  ip0->dst_address.as_u64[0] = sr0->segments->as_u64[0];
 	  ip0->dst_address.as_u64[1] = sr0->segments->as_u64[1];
 
@@ -885,8 +876,6 @@ end_srh_processing (vlib_node_runtime_t * node,
 	    prev0->next_hdr = sr0->protocol;
 	  else
 	    ip0->protocol = sr0->protocol;
-
-	  sr_len = ip6_ext_header_len (sr0);
 	  vlib_buffer_advance (b0, sr_len);
 	  new_l0 = clib_net_to_host_u16 (ip0->payload_length) - sr_len;
 	  ip0->payload_length = clib_host_to_net_u16 (new_l0);
@@ -1012,6 +1001,8 @@ end_un_srh_processing (vlib_node_runtime_t * node,
 	  u64 *copy_dst0, *copy_src0;
 	  u32 copy_len_u64s0 = 0;
 
+	  sr_len = ip6_ext_header_len (sr0);
+	  ASSERT (sr_len <= clib_net_to_host_u16 (ip0->payload_length));
 	  ip0->dst_address.as_u64[0] = sr0->segments->as_u64[0];
 	  ip0->dst_address.as_u64[1] = sr0->segments->as_u64[1];
 
@@ -1020,8 +1011,6 @@ end_un_srh_processing (vlib_node_runtime_t * node,
 	    prev0->next_hdr = sr0->protocol;
 	  else
 	    ip0->protocol = sr0->protocol;
-
-	  sr_len = ip6_ext_header_len (sr0);
 	  vlib_buffer_advance (b0, sr_len);
 	  new_l0 = clib_net_to_host_u16 (ip0->payload_length) - sr_len;
 	  ip0->payload_length = clib_host_to_net_u16 (new_l0);
@@ -1174,7 +1163,9 @@ end_decaps_srh_processing (vlib_node_runtime_t * node,
 	{
 	  vlib_buffer_advance (b0, total_size);
 	  vnet_buffer (b0)->sw_if_index[VLIB_TX] = ls0->sw_if_index;
-	  *next0 = SR_LOCALSID_NEXT_INTERFACE_OUTPUT;
+	  vnet_buffer (b0)->l2.l2_len = ls0->l2_len;
+
+	  *next0 = SR_LOCALSID_NEXT_L2_OUTPUT;
 	  return;
 	}
       break;
@@ -1291,14 +1282,13 @@ sr_localsid_d_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      tr->behavior = ls0->behavior;
 	      if (ip0 == vlib_buffer_get_current (b0))
 		{
-		  if (ip0->protocol == IP_PROTOCOL_IPV6_ROUTE
-		      && sr0->type == ROUTING_HEADER_TYPE_SR)
-		    {
-		      clib_memcpy (tr->sr, sr0->segments, sr0->length * 8);
-		      tr->num_segments =
-			sr0->length * 8 / sizeof (ip6_address_t);
-		      tr->segments_left = sr0->segments_left;
-		    }
+		if (ip0->protocol == IP_PROTOCOL_IPV6_ROUTE && sr0 &&
+		    sr0->type == ROUTING_HEADER_TYPE_SR)
+		  {
+		    clib_memcpy (tr->sr, sr0->segments, sr0->length * 8);
+		    tr->num_segments = sr0->length * 8 / sizeof (ip6_address_t);
+		    tr->segments_left = sr0->segments_left;
+		  }
 		}
 	      else
 		tr->num_segments = 0xFF;
@@ -1314,14 +1304,13 @@ sr_localsid_d_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      tr->behavior = ls1->behavior;
 	      if (ip1 == vlib_buffer_get_current (b1))
 		{
-		  if (ip1->protocol == IP_PROTOCOL_IPV6_ROUTE
-		      && sr1->type == ROUTING_HEADER_TYPE_SR)
-		    {
-		      clib_memcpy (tr->sr, sr1->segments, sr1->length * 8);
-		      tr->num_segments =
-			sr1->length * 8 / sizeof (ip6_address_t);
-		      tr->segments_left = sr1->segments_left;
-		    }
+		if (ip1->protocol == IP_PROTOCOL_IPV6_ROUTE && sr1 &&
+		    sr1->type == ROUTING_HEADER_TYPE_SR)
+		  {
+		    clib_memcpy (tr->sr, sr1->segments, sr1->length * 8);
+		    tr->num_segments = sr1->length * 8 / sizeof (ip6_address_t);
+		    tr->segments_left = sr1->segments_left;
+		  }
 		}
 	      else
 		tr->num_segments = 0xFF;
@@ -1337,14 +1326,13 @@ sr_localsid_d_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      tr->behavior = ls2->behavior;
 	      if (ip2 == vlib_buffer_get_current (b2))
 		{
-		  if (ip2->protocol == IP_PROTOCOL_IPV6_ROUTE
-		      && sr2->type == ROUTING_HEADER_TYPE_SR)
-		    {
-		      clib_memcpy (tr->sr, sr2->segments, sr2->length * 8);
-		      tr->num_segments =
-			sr2->length * 8 / sizeof (ip6_address_t);
-		      tr->segments_left = sr2->segments_left;
-		    }
+		if (ip2->protocol == IP_PROTOCOL_IPV6_ROUTE && sr2 &&
+		    sr2->type == ROUTING_HEADER_TYPE_SR)
+		  {
+		    clib_memcpy (tr->sr, sr2->segments, sr2->length * 8);
+		    tr->num_segments = sr2->length * 8 / sizeof (ip6_address_t);
+		    tr->segments_left = sr2->segments_left;
+		  }
 		}
 	      else
 		tr->num_segments = 0xFF;
@@ -1360,14 +1348,13 @@ sr_localsid_d_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      tr->behavior = ls3->behavior;
 	      if (ip3 == vlib_buffer_get_current (b3))
 		{
-		  if (ip3->protocol == IP_PROTOCOL_IPV6_ROUTE
-		      && sr3->type == ROUTING_HEADER_TYPE_SR)
-		    {
-		      clib_memcpy (tr->sr, sr3->segments, sr3->length * 8);
-		      tr->num_segments =
-			sr3->length * 8 / sizeof (ip6_address_t);
-		      tr->segments_left = sr3->segments_left;
-		    }
+		if (ip3->protocol == IP_PROTOCOL_IPV6_ROUTE && sr3 &&
+		    sr3->type == ROUTING_HEADER_TYPE_SR)
+		  {
+		    clib_memcpy (tr->sr, sr3->segments, sr3->length * 8);
+		    tr->num_segments = sr3->length * 8 / sizeof (ip6_address_t);
+		    tr->segments_left = sr3->segments_left;
+		  }
 		}
 	      else
 		tr->num_segments = 0xFF;
@@ -1444,14 +1431,13 @@ sr_localsid_d_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      tr->behavior = ls0->behavior;
 	      if (ip0 == vlib_buffer_get_current (b0))
 		{
-		  if (ip0->protocol == IP_PROTOCOL_IPV6_ROUTE
-		      && sr0->type == ROUTING_HEADER_TYPE_SR)
-		    {
-		      clib_memcpy (tr->sr, sr0->segments, sr0->length * 8);
-		      tr->num_segments =
-			sr0->length * 8 / sizeof (ip6_address_t);
-		      tr->segments_left = sr0->segments_left;
-		    }
+		if (ip0->protocol == IP_PROTOCOL_IPV6_ROUTE && sr0 &&
+		    sr0->type == ROUTING_HEADER_TYPE_SR)
+		  {
+		    clib_memcpy (tr->sr, sr0->segments, sr0->length * 8);
+		    tr->num_segments = sr0->length * 8 / sizeof (ip6_address_t);
+		    tr->segments_left = sr0->segments_left;
+		  }
 		}
 	      else
 		tr->num_segments = 0xFF;
@@ -1601,14 +1587,13 @@ sr_localsid_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      tr->behavior = ls0->behavior;
 	      if (ip0 == vlib_buffer_get_current (b0))
 		{
-		  if (ip0->protocol == IP_PROTOCOL_IPV6_ROUTE
-		      && sr0->type == ROUTING_HEADER_TYPE_SR)
-		    {
-		      clib_memcpy (tr->sr, sr0->segments, sr0->length * 8);
-		      tr->num_segments =
-			sr0->length * 8 / sizeof (ip6_address_t);
-		      tr->segments_left = sr0->segments_left;
-		    }
+		if (ip0->protocol == IP_PROTOCOL_IPV6_ROUTE && sr0 &&
+		    sr0->type == ROUTING_HEADER_TYPE_SR)
+		  {
+		    clib_memcpy (tr->sr, sr0->segments, sr0->length * 8);
+		    tr->num_segments = sr0->length * 8 / sizeof (ip6_address_t);
+		    tr->segments_left = sr0->segments_left;
+		  }
 		}
 	      else
 		tr->num_segments = 0xFF;
@@ -1624,14 +1609,13 @@ sr_localsid_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      tr->behavior = ls1->behavior;
 	      if (ip1 == vlib_buffer_get_current (b1))
 		{
-		  if (ip1->protocol == IP_PROTOCOL_IPV6_ROUTE
-		      && sr1->type == ROUTING_HEADER_TYPE_SR)
-		    {
-		      clib_memcpy (tr->sr, sr1->segments, sr1->length * 8);
-		      tr->num_segments =
-			sr1->length * 8 / sizeof (ip6_address_t);
-		      tr->segments_left = sr1->segments_left;
-		    }
+		if (ip1->protocol == IP_PROTOCOL_IPV6_ROUTE && sr1 &&
+		    sr1->type == ROUTING_HEADER_TYPE_SR)
+		  {
+		    clib_memcpy (tr->sr, sr1->segments, sr1->length * 8);
+		    tr->num_segments = sr1->length * 8 / sizeof (ip6_address_t);
+		    tr->segments_left = sr1->segments_left;
+		  }
 		}
 	      else
 		tr->num_segments = 0xFF;
@@ -1647,14 +1631,13 @@ sr_localsid_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      tr->behavior = ls2->behavior;
 	      if (ip2 == vlib_buffer_get_current (b2))
 		{
-		  if (ip2->protocol == IP_PROTOCOL_IPV6_ROUTE
-		      && sr2->type == ROUTING_HEADER_TYPE_SR)
-		    {
-		      clib_memcpy (tr->sr, sr2->segments, sr2->length * 8);
-		      tr->num_segments =
-			sr2->length * 8 / sizeof (ip6_address_t);
-		      tr->segments_left = sr2->segments_left;
-		    }
+		if (ip2->protocol == IP_PROTOCOL_IPV6_ROUTE && sr2 &&
+		    sr2->type == ROUTING_HEADER_TYPE_SR)
+		  {
+		    clib_memcpy (tr->sr, sr2->segments, sr2->length * 8);
+		    tr->num_segments = sr2->length * 8 / sizeof (ip6_address_t);
+		    tr->segments_left = sr2->segments_left;
+		  }
 		}
 	      else
 		tr->num_segments = 0xFF;
@@ -1670,14 +1653,13 @@ sr_localsid_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      tr->behavior = ls3->behavior;
 	      if (ip3 == vlib_buffer_get_current (b3))
 		{
-		  if (ip3->protocol == IP_PROTOCOL_IPV6_ROUTE
-		      && sr3->type == ROUTING_HEADER_TYPE_SR)
-		    {
-		      clib_memcpy (tr->sr, sr3->segments, sr3->length * 8);
-		      tr->num_segments =
-			sr3->length * 8 / sizeof (ip6_address_t);
-		      tr->segments_left = sr3->segments_left;
-		    }
+		if (ip3->protocol == IP_PROTOCOL_IPV6_ROUTE && sr3 &&
+		    sr3->type == ROUTING_HEADER_TYPE_SR)
+		  {
+		    clib_memcpy (tr->sr, sr3->segments, sr3->length * 8);
+		    tr->num_segments = sr3->length * 8 / sizeof (ip6_address_t);
+		    tr->segments_left = sr3->segments_left;
+		  }
 		}
 	      else
 		tr->num_segments = 0xFF;
@@ -1754,14 +1736,13 @@ sr_localsid_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      tr->behavior = ls0->behavior;
 	      if (ip0 == vlib_buffer_get_current (b0))
 		{
-		  if (ip0->protocol == IP_PROTOCOL_IPV6_ROUTE
-		      && sr0->type == ROUTING_HEADER_TYPE_SR)
-		    {
-		      clib_memcpy (tr->sr, sr0->segments, sr0->length * 8);
-		      tr->num_segments =
-			sr0->length * 8 / sizeof (ip6_address_t);
-		      tr->segments_left = sr0->segments_left;
-		    }
+		if (ip0->protocol == IP_PROTOCOL_IPV6_ROUTE && sr0 &&
+		    sr0->type == ROUTING_HEADER_TYPE_SR)
+		  {
+		    clib_memcpy (tr->sr, sr0->segments, sr0->length * 8);
+		    tr->num_segments = sr0->length * 8 / sizeof (ip6_address_t);
+		    tr->segments_left = sr0->segments_left;
+		  }
 		}
 	      else
 		tr->num_segments = 0xFF;
@@ -1910,14 +1891,13 @@ sr_localsid_un_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      tr->behavior = ls0->behavior;
 	      if (ip0 == vlib_buffer_get_current (b0))
 		{
-		  if (ip0->protocol == IP_PROTOCOL_IPV6_ROUTE
-		      && sr0->type == ROUTING_HEADER_TYPE_SR)
-		    {
-		      clib_memcpy (tr->sr, sr0->segments, sr0->length * 8);
-		      tr->num_segments =
-			sr0->length * 8 / sizeof (ip6_address_t);
-		      tr->segments_left = sr0->segments_left;
-		    }
+		if (ip0->protocol == IP_PROTOCOL_IPV6_ROUTE && sr0 &&
+		    sr0->type == ROUTING_HEADER_TYPE_SR)
+		  {
+		    clib_memcpy (tr->sr, sr0->segments, sr0->length * 8);
+		    tr->num_segments = sr0->length * 8 / sizeof (ip6_address_t);
+		    tr->segments_left = sr0->segments_left;
+		  }
 		}
 	      else
 		tr->num_segments = 0xFF;
@@ -1933,14 +1913,13 @@ sr_localsid_un_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      tr->behavior = ls1->behavior;
 	      if (ip1 == vlib_buffer_get_current (b1))
 		{
-		  if (ip1->protocol == IP_PROTOCOL_IPV6_ROUTE
-		      && sr1->type == ROUTING_HEADER_TYPE_SR)
-		    {
-		      clib_memcpy (tr->sr, sr1->segments, sr1->length * 8);
-		      tr->num_segments =
-			sr1->length * 8 / sizeof (ip6_address_t);
-		      tr->segments_left = sr1->segments_left;
-		    }
+		if (ip1->protocol == IP_PROTOCOL_IPV6_ROUTE && sr1 &&
+		    sr1->type == ROUTING_HEADER_TYPE_SR)
+		  {
+		    clib_memcpy (tr->sr, sr1->segments, sr1->length * 8);
+		    tr->num_segments = sr1->length * 8 / sizeof (ip6_address_t);
+		    tr->segments_left = sr1->segments_left;
+		  }
 		}
 	      else
 		tr->num_segments = 0xFF;
@@ -1956,14 +1935,13 @@ sr_localsid_un_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      tr->behavior = ls2->behavior;
 	      if (ip2 == vlib_buffer_get_current (b2))
 		{
-		  if (ip2->protocol == IP_PROTOCOL_IPV6_ROUTE
-		      && sr2->type == ROUTING_HEADER_TYPE_SR)
-		    {
-		      clib_memcpy (tr->sr, sr2->segments, sr2->length * 8);
-		      tr->num_segments =
-			sr2->length * 8 / sizeof (ip6_address_t);
-		      tr->segments_left = sr2->segments_left;
-		    }
+		if (ip2->protocol == IP_PROTOCOL_IPV6_ROUTE && sr2 &&
+		    sr2->type == ROUTING_HEADER_TYPE_SR)
+		  {
+		    clib_memcpy (tr->sr, sr2->segments, sr2->length * 8);
+		    tr->num_segments = sr2->length * 8 / sizeof (ip6_address_t);
+		    tr->segments_left = sr2->segments_left;
+		  }
 		}
 	      else
 		tr->num_segments = 0xFF;
@@ -1979,14 +1957,13 @@ sr_localsid_un_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      tr->behavior = ls3->behavior;
 	      if (ip3 == vlib_buffer_get_current (b3))
 		{
-		  if (ip3->protocol == IP_PROTOCOL_IPV6_ROUTE
-		      && sr3->type == ROUTING_HEADER_TYPE_SR)
-		    {
-		      clib_memcpy (tr->sr, sr3->segments, sr3->length * 8);
-		      tr->num_segments =
-			sr3->length * 8 / sizeof (ip6_address_t);
-		      tr->segments_left = sr3->segments_left;
-		    }
+		if (ip3->protocol == IP_PROTOCOL_IPV6_ROUTE && sr3 &&
+		    sr3->type == ROUTING_HEADER_TYPE_SR)
+		  {
+		    clib_memcpy (tr->sr, sr3->segments, sr3->length * 8);
+		    tr->num_segments = sr3->length * 8 / sizeof (ip6_address_t);
+		    tr->segments_left = sr3->segments_left;
+		  }
 		}
 	      else
 		tr->num_segments = 0xFF;
@@ -2064,14 +2041,13 @@ sr_localsid_un_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      tr->behavior = ls0->behavior;
 	      if (ip0 == vlib_buffer_get_current (b0))
 		{
-		  if (ip0->protocol == IP_PROTOCOL_IPV6_ROUTE
-		      && sr0->type == ROUTING_HEADER_TYPE_SR)
-		    {
-		      clib_memcpy (tr->sr, sr0->segments, sr0->length * 8);
-		      tr->num_segments =
-			sr0->length * 8 / sizeof (ip6_address_t);
-		      tr->segments_left = sr0->segments_left;
-		    }
+		if (ip0->protocol == IP_PROTOCOL_IPV6_ROUTE && sr0 &&
+		    sr0->type == ROUTING_HEADER_TYPE_SR)
+		  {
+		    clib_memcpy (tr->sr, sr0->segments, sr0->length * 8);
+		    tr->num_segments = sr0->length * 8 / sizeof (ip6_address_t);
+		    tr->segments_left = sr0->segments_left;
+		  }
 		}
 	      else
 		tr->num_segments = 0xFF;
@@ -2504,10 +2480,3 @@ sr_localsids_init (vlib_main_t * vm)
 }
 
 VLIB_INIT_FUNCTION (sr_localsids_init);
-/*
-* fd.io coding-style-patch-verification: ON
-*
-* Local Variables:
-* eval: (c-set-style "gnu")
-* End:
-*/

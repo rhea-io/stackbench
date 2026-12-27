@@ -11,7 +11,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-cmake_minimum_required(VERSION 3.13)
+cmake_minimum_required(VERSION 3.19)
+
+##############################################################################
+# Auto cross-compile when VPP_PLATFORM targets a different arch than host.
+# Must happen before project() - that is when CMake picks the toolchain.
+##############################################################################
+if(DEFINED VPP_PLATFORM AND NOT VPP_PLATFORM STREQUAL "default")
+  set(_vpp_early_platform_file ${CMAKE_CURRENT_SOURCE_DIR}/cmake/platform/${VPP_PLATFORM}.cmake)
+  if(EXISTS ${_vpp_early_platform_file})
+    include(${_vpp_early_platform_file})
+  endif()
+  if(DEFINED VPP_PLATFORM_ARCH AND NOT DEFINED CMAKE_SYSTEM_PROCESSOR
+      AND NOT CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL VPP_PLATFORM_ARCH)
+    set(CMAKE_SYSTEM_NAME Linux)
+    set(CMAKE_SYSTEM_PROCESSOR ${VPP_PLATFORM_ARCH})
+    set(CMAKE_C_COMPILER clang)
+    set(CMAKE_C_COMPILER_TARGET ${VPP_PLATFORM_ARCH}-linux-gnu)
+    set(CMAKE_ASM_COMPILER_TARGET ${VPP_PLATFORM_ARCH}-linux-gnu)
+    set(CMAKE_FIND_ROOT_PATH /usr/${VPP_PLATFORM_ARCH}-linux-gnu)
+    set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+    set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY BOTH)
+    set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE BOTH)
+    set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+  endif()
+endif()
 
 if (DEFINED VPP_PLATFORM_C_COMPILER_NAMES)
   set(CMAKE_C_COMPILER_NAMES ${VPP_PLATFORM_C_COMPILER_NAME})
@@ -20,6 +44,27 @@ else()
 endif()
 
 project(vpp C)
+
+if(NOT DEFINED CMAKE_PREFIX_PATH)
+  set(CMAKE_PREFIX_PATH
+    /opt/vpp/external/${CMAKE_SYSTEM_PROCESSOR}
+    /opt/vpp/optional/${CMAKE_SYSTEM_PROCESSOR}
+  )
+endif()
+
+# pkg-config isn't restricted by CMAKE_FIND_ROOT_PATH on its own, so without
+# this a cross build can pick up the host's .pc files (wrong-arch libraries).
+if(CMAKE_CROSSCOMPILING AND CMAKE_FIND_ROOT_PATH)
+  list(GET CMAKE_FIND_ROOT_PATH 0 _vpp_sysroot)
+  if(NOT DEFINED ENV{PKG_CONFIG_LIBDIR})
+    set(ENV{PKG_CONFIG_LIBDIR}
+      "${_vpp_sysroot}/usr/lib/pkgconfig:${_vpp_sysroot}/usr/lib/${CMAKE_SYSTEM_PROCESSOR}-linux-gnu/pkgconfig:${_vpp_sysroot}/usr/share/pkgconfig")
+  endif()
+  if(NOT DEFINED ENV{PKG_CONFIG_SYSROOT_DIR})
+    set(ENV{PKG_CONFIG_SYSROOT_DIR} "${_vpp_sysroot}")
+  endif()
+  unset(_vpp_sysroot)
+endif()
 
 if(NOT DEFINED CMAKE_INSTALL_LIBDIR AND EXISTS "/etc/debian_version")
   set(CMAKE_INSTALL_LIBDIR "lib/${CMAKE_LIBRARY_ARCHITECTURE}")
@@ -64,6 +109,7 @@ elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU")
   if (CMAKE_C_COMPILER_VERSION VERSION_LESS MIN_SUPPORTED_GNU_C_COMPILER_VERSION)
     set(COMPILER_TOO_OLD TRUE)
   endif()
+  add_compile_options(-Wno-psabi)
   set(GCC_STRING_OVERFLOW_WARNING_DISABLE_VERSION 10.0.0)
   if (CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL GCC_STRING_OVERFLOW_WARNING_DISABLE_VERSION)
     add_compile_options(-Wno-stringop-overflow)
@@ -125,8 +171,19 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/${VPP_LIBRARY_DIR})
 set(VPP_BINARY_DIR ${CMAKE_BINARY_DIR}/CMakeFiles)
 set(PYENV PYTHONPYCACHEPREFIX=${CMAKE_BINARY_DIR}/CMakeFiles/__pycache__)
 
+install(
+  PROGRAMS scripts/vpp-check-libvnet-exports.sh
+  DESTINATION ${VPP_RUNTIME_DIR}
+  COMPONENT vpp-dev
+)
+
 if (CMAKE_BUILD_TYPE)
   add_compile_options(-g -Werror -Wall)
+  # Embed source paths relative to the build dir instead of absolute ones, so
+  # debug info still resolves when the build tree is reached through a
+  # different mount path (e.g. an NFS automount prefix on a remote target).
+  file(RELATIVE_PATH VPP_SOURCE_DIR_RELPATH ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR})
+  add_compile_options(-fdebug-prefix-map=${CMAKE_SOURCE_DIR}=${VPP_SOURCE_DIR_RELPATH})
 endif()
 
 if (compiler_flag_no_address_of_packed_member)
@@ -212,6 +269,10 @@ endif()
 option(VPP_SET_RPATH "Set rpath for resulting binaries and libraries." ON)
 if(VPP_SET_RPATH)
   set(CMAKE_INSTALL_RPATH "${CMAKE_INSTALL_PREFIX}/${VPP_LIBRARY_DIR}")
+  # Keep the build-tree rpath $ORIGIN-relative rather than an absolute build
+  # path, so binaries still find their libs when the build tree is reached
+  # through a different mount path (e.g. an NFS automount prefix).
+  set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
 endif()
 set(CMAKE_INSTALL_MESSAGE NEVER)
 
@@ -230,6 +291,59 @@ include(cmake/library.cmake)
 include(cmake/exec.cmake)
 include(cmake/plugin.cmake)
 include(cmake/crypto_engines.cmake)
+include(cmake/drivers.cmake)
+
+##############################################################################
+# options
+##############################################################################
+
+set(VPP_TOOLS
+  ""
+  CACHE
+  STRING "Comma-separated list of tools included in build"
+)
+
+# Parse tool selection list.
+set(VPP_TOOLS_FILTER "")
+
+if(DEFINED VPP_TOOLS AND NOT VPP_TOOLS STREQUAL "")
+  if(NOT VPP_TOOLS STREQUAL "none")
+    string(REGEX REPLACE "[ \t]*,[ \t]*" ";" VPP_TOOLS_FILTER "${VPP_TOOLS}")
+    list(FILTER VPP_TOOLS_FILTER EXCLUDE REGEX "^$")
+  endif()
+endif()
+
+# Initialize built list and request sentinel for validation.
+set_property(GLOBAL PROPERTY VPP_TOOLS_LIST "")
+if(DEFINED VPP_TOOLS AND NOT VPP_TOOLS STREQUAL "" AND NOT VPP_TOOLS STREQUAL "none")
+  set(_vpp_tools_filter ${VPP_TOOLS_FILTER})
+  list(APPEND _vpp_tools_filter "__EOL__")
+  set_property(GLOBAL PROPERTY VPP_TOOLS_FILTER "${_vpp_tools_filter}")
+endif()
+
+set(VPP_TESTS
+  ""
+  CACHE
+  STRING "Comma-separated list of tests included in build"
+)
+
+# Parse test selection list.
+set(VPP_TESTS_FILTER "")
+
+if(DEFINED VPP_TESTS AND NOT VPP_TESTS STREQUAL "")
+  if(NOT VPP_TESTS STREQUAL "none")
+    string(REGEX REPLACE "[ \t]*,[ \t]*" ";" VPP_TESTS_FILTER "${VPP_TESTS}")
+    list(FILTER VPP_TESTS_FILTER EXCLUDE REGEX "^$")
+  endif()
+endif()
+
+# Initialize built list and request sentinel for validation.
+set_property(GLOBAL PROPERTY VPP_TESTS_LIST "")
+if(DEFINED VPP_TESTS AND NOT VPP_TESTS STREQUAL "" AND NOT VPP_TESTS STREQUAL "none")
+  set(_vpp_tests_filter ${VPP_TESTS_FILTER})
+  list(APPEND _vpp_tests_filter "__EOL__")
+  set_property(GLOBAL PROPERTY VPP_TESTS_FILTER "${_vpp_tests_filter}")
+endif()
 
 ##############################################################################
 # FreeBSD - use epoll-shim
@@ -264,7 +378,8 @@ elseif(${CMAKE_SYSTEM_NAME} MATCHES "Linux|FreeBSD")
   find_package(OpenSSL)
   set(SUBDIRS
     vppinfra svm vlib vlibmemory vlibapi vnet vpp vat vat2 vcl vpp-api
-    plugins crypto_engines tools/vppapigen tools/g2 tools/perftool cmake pkg
+    plugins drivers crypto_engines tools/vppapigen tools/g2 tools/perftool cmake
+    pkg
     tools/appimage
   )
 elseif("${CMAKE_SYSTEM_NAME}" STREQUAL "Darwin")
@@ -276,6 +391,16 @@ endif()
 foreach(DIR ${SUBDIRS})
   add_subdirectory(${DIR} ${VPP_BINARY_DIR}/${DIR})
 endforeach()
+
+get_property(_vpp_tools_list GLOBAL PROPERTY VPP_TOOLS_LIST)
+list(REMOVE_DUPLICATES _vpp_tools_list)
+list(SORT _vpp_tools_list)
+set(VPP_TOOLS_LIST ${_vpp_tools_list})
+
+get_property(_vpp_tests_list GLOBAL PROPERTY VPP_TESTS_LIST)
+list(REMOVE_DUPLICATES _vpp_tests_list)
+list(SORT _vpp_tests_list)
+set(VPP_TESTS_LIST ${_vpp_tests_list})
 
 ##############################################################################
 # detect if we are inside git repo and add configure dependency
@@ -354,3 +479,16 @@ pr("Prefix path" ${CMAKE_PREFIX_PATH})
 pr("Install prefix" ${CMAKE_INSTALL_PREFIX})
 pr("Library dir" ${VPP_LIBRARY_DIR})
 pr("Multiarch variants" ${MARCH_VARIANTS_NAMES})
+pr("Plugins" ${VPP_PLUGINS_LIST})
+pr("Drivers" ${VPP_DRIVERS_LIST})
+pr("Crypto engines" ${VPP_CRYPTO_ENGINES_LIST})
+pr("Tools" ${VPP_TOOLS_LIST})
+pr("Tests" ${VPP_TESTS_LIST})
+
+# Fail if any requested tools were not found/registered.
+get_property(_vpp_tools_filter GLOBAL PROPERTY VPP_TOOLS_FILTER)
+vpp_check_consumed_list(_vpp_tools_filter "VPP_TOOLS requested but not found")
+
+# Fail if any requested tests were not found/registered.
+get_property(_vpp_tests_filter GLOBAL PROPERTY VPP_TESTS_FILTER)
+vpp_check_consumed_list(_vpp_tests_filter "VPP_TESTS requested but not found")

@@ -1,17 +1,8 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #ifndef __IPSEC_SPD_H__
 #define __IPSEC_SPD_H__
 
@@ -50,6 +41,43 @@ typedef struct
   u32 refcount;
 } ipsec_fp_mask_id_t;
 
+typedef union
+{
+  struct
+  {
+    u32 laddr;
+    u32 raddr;
+  };
+  u64 as_u64;
+} ipsec_policy_ip4_addr_pair_t;
+
+typedef struct
+{
+  union
+  {
+    ipsec_policy_ip4_addr_pair_t pair[4];
+    u32x4 as_u32x4[2];
+    u32x8 as_u32x8;
+  } start;
+  union
+  {
+    ipsec_policy_ip4_addr_pair_t pair[4];
+    u32x4 as_u32x4[2];
+    u32x8 as_u32x8;
+  } stop;
+} __clib_aligned (64)
+ipsec_policy_ip4_match4_t;
+
+STATIC_ASSERT_SIZEOF (ipsec_policy_ip4_match4_t, 64);
+
+typedef struct
+{
+  u32 policy_index;
+  u32 spi;
+  u32 sa;
+  u32 da;
+} ipsec_tun_protect4_t;
+
 /**
  * @brief A fast path Security Policy Database
  */
@@ -76,6 +104,8 @@ typedef struct
   u32 id;
   /** vectors for each of the policy types */
   u32 *policies[IPSEC_SPD_POLICY_N_TYPES];
+  ipsec_policy_ip4_match4_t *ip4_policies[IPSEC_SPD_POLICY_N_TYPES];
+  ipsec_tun_protect4_t *ip4_inbound_tun_protect_policies;
   ipsec_spd_fp_t fp_spd;
 } ipsec_spd_t;
 
@@ -96,11 +126,3 @@ extern u8 *format_ipsec_out_spd_flow_cache (u8 *s, va_list *args);
 extern u8 *format_ipsec_in_spd_flow_cache (u8 *s, va_list *args);
 
 #endif /* __IPSEC_SPD_H__ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

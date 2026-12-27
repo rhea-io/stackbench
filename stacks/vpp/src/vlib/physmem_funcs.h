@@ -1,41 +1,9 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * physmem.h: virtual <-> physical memory mapping for VLIB buffers
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* physmem.h: virtual <-> physical memory mapping for VLIB buffers */
 
 #ifndef included_vlib_physmem_funcs_h
 #define included_vlib_physmem_funcs_h
@@ -106,6 +74,20 @@ vlib_physmem_get_pa (vlib_main_t * vm, void *mem)
   return clib_pmalloc_get_pa (pm, mem);
 }
 
+always_inline void
+vlib_physmem_convert_to_phys_addrs_with_offset (vlib_main_t *vm, uword *vas, u32 n_addrs,
+						i32 offset)
+{
+  clib_pmalloc_main_t *pm = vm->physmem_main.pmalloc_main;
+  clib_pmalloc_convert_to_phys_addrs_with_offset (pm, vas, n_addrs, offset);
+}
+
+always_inline void
+vlib_physmem_convert_to_phys_addrs (vlib_main_t *vm, uword *vas, u32 n_addrs)
+{
+  vlib_physmem_convert_to_phys_addrs_with_offset (vm, vas, n_addrs, 0);
+}
+
 always_inline clib_error_t *
 vlib_physmem_last_error (struct vlib_main_t * vm)
 {
@@ -114,11 +96,3 @@ vlib_physmem_last_error (struct vlib_main_t * vm)
 }
 
 #endif /* included_vlib_physmem_funcs_h */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

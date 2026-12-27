@@ -1,23 +1,15 @@
-/* Modified for StackBench; see upstream.json.
+/*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/tcp/tcp.h>
 #include <vnet/tcp/tcp_inlines.h>
+#include <vnet/tcp/tcp_tlp.h>
 #include <math.h>
 #include <vnet/ip/ip4_inlines.h>
 #include <vnet/ip/ip6_inlines.h>
+#include <vnet/session/session_rules_table.h>
 
 typedef enum _tcp_output_next
 {
@@ -27,6 +19,14 @@ typedef enum _tcp_output_next
   TCP_OUTPUT_NEXT_IP_ARP,
   TCP_OUTPUT_N_NEXT
 } tcp_output_next_t;
+
+typedef enum tcp_push_hdr_flags_
+{
+  TCP_PUSH_HDR_F_COMPUTE_OPTS = 1 << 0,
+  TCP_PUSH_HDR_F_BURST = 1 << 1,
+  TCP_PUSH_HDR_F_UPDATE_SND_NXT = 1 << 2,
+  TCP_PUSH_HDR_F_MAYBE_GSO = 1 << 3,
+} tcp_push_hdr_flags_t;
 
 #define foreach_tcp4_output_next              	\
   _ (DROP, "error-drop")                        \
@@ -314,12 +314,11 @@ tcp_update_burst_snd_vars (tcp_connection_t * tc)
 
   tcp_update_rcv_wnd (tc);
 
-  if (tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE)
-    tcp_bt_check_app_limited (tc);
-
   if (tc->snd_una == tc->snd_nxt)
     {
       tcp_cc_event (tc, TCP_CC_EVT_START_TX);
+      if (transport_connection_is_tx_paced (&tc->connection))
+	transport_connection_tx_pacer_reset_bucket (&tc->connection, 0);
     }
 
   if (tc->flags & TCP_CONN_PSH_PENDING)
@@ -466,6 +465,27 @@ static void
 tcp_make_fin (tcp_connection_t * tc, vlib_buffer_t * b)
 {
   tcp_make_ack_i (tc, b, TCP_STATE_ESTABLISHED, TCP_FLAG_FIN | TCP_FLAG_ACK);
+}
+
+static void
+tcp_make_wnd_probe (tcp_connection_t *tc, vlib_buffer_t *b)
+{
+  tcp_options_t _snd_opts = {}, *snd_opts = &_snd_opts;
+  u8 tcp_opts_len, tcp_hdr_opts_len;
+  tcp_header_t *th;
+  u16 wnd;
+
+  wnd = tcp_window_to_advertise (tc, TCP_STATE_ESTABLISHED);
+
+  tcp_opts_len = tcp_make_established_options (tc, snd_opts);
+  tcp_hdr_opts_len = tcp_opts_len + sizeof (tcp_header_t);
+
+  th = vlib_buffer_push_tcp (b, tc->c_lcl_port, tc->c_rmt_port, tc->snd_una - 1, tc->rcv_nxt,
+			     tcp_hdr_opts_len, TCP_FLAG_ACK, wnd);
+
+  tcp_options_write ((u8 *) (th + 1), snd_opts);
+  th->checksum = tcp_compute_checksum (tc, b);
+  vnet_buffer (b)->tcp.connection_index = tc->c_c_index;
 }
 
 /**
@@ -802,8 +822,7 @@ tcp_send_synack (tcp_connection_t * tc)
 
   if (PREDICT_FALSE (!vlib_buffer_alloc (vm, &bi, 1)))
     {
-      tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT,
-			tcp_cfg.alloc_err_timeout);
+      tcp_retransmit_timer_reschedule (&wrk->timer_wheel, tc, tcp_cfg.alloc_err_timeout);
       tcp_worker_stats_inc (wrk, no_buffer, 1);
       return;
     }
@@ -835,18 +854,11 @@ tcp_send_fin (tcp_connection_t * tc)
   if (PREDICT_FALSE (!vlib_buffer_alloc (vm, &bi, 1)))
     {
       /* Out of buffers so program fin retransmit ASAP */
-      tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT,
-			tcp_cfg.alloc_err_timeout);
+      tcp_retransmit_timer_reschedule (&wrk->timer_wheel, tc, tcp_cfg.alloc_err_timeout);
       tc->snd_nxt += 1;
-      /* Make sure retransmit retries a fin not data with right snd_nxt.
-       * Like a sent FIN, it is no longer pending: otherwise FIN_WAIT_1
-       * input would keep sending it and never reach FIN_WAIT_2, and the
-       * wait-close timer would keep a half-closed connection open. */
+      /* Make sure retransmit retries a fin not data with right snd_nxt */
       if (!fin_snt)
-	{
-	  tc->flags |= TCP_CONN_FINSNT;
-	  tc->flags &= ~TCP_CONN_FINPNDG;
-	}
+	tc->flags |= TCP_CONN_FINSNT;
       tcp_worker_stats_inc (wrk, no_buffer, 1);
       return;
     }
@@ -875,8 +887,8 @@ tcp_send_fin (tcp_connection_t * tc)
  * for segments with data, not for 'control' packets.
  */
 always_inline void
-tcp_push_hdr_i (tcp_connection_t * tc, vlib_buffer_t * b, u32 snd_nxt,
-		u8 compute_opts, u8 maybe_burst, u8 update_snd_nxt)
+tcp_push_hdr_i (tcp_connection_t *tc, vlib_buffer_t *b, u32 snd_nxt,
+		tcp_push_hdr_flags_t push_hdr_flags)
 {
   u8 tcp_hdr_opts_len, flags = TCP_FLAG_ACK;
   u32 advertise_wnd, data_len;
@@ -889,12 +901,19 @@ tcp_push_hdr_i (tcp_connection_t * tc, vlib_buffer_t * b, u32 snd_nxt,
   vnet_buffer (b)->tcp.flags = 0;
   vnet_buffer (b)->tcp.connection_index = tc->c_c_index;
 
-  if (compute_opts)
+  if (push_hdr_flags & TCP_PUSH_HDR_F_COMPUTE_OPTS)
     tc->snd_opts_len = tcp_make_options (tc, &tc->snd_opts, tc->state);
 
   tcp_hdr_opts_len = tc->snd_opts_len + sizeof (tcp_header_t);
 
-  if (maybe_burst)
+  if (PREDICT_FALSE ((push_hdr_flags & TCP_PUSH_HDR_F_MAYBE_GSO) && data_len > tc->snd_mss))
+    {
+      b->flags |= VNET_BUFFER_F_GSO;
+      vnet_buffer2 (b)->gso_l4_hdr_sz = tcp_hdr_opts_len;
+      vnet_buffer2 (b)->gso_size = tc->snd_mss;
+    }
+
+  if (push_hdr_flags & TCP_PUSH_HDR_F_BURST)
     advertise_wnd = tc->rcv_wnd >> tc->rcv_wscale;
   else
     advertise_wnd = tcp_window_to_advertise (tc, TCP_STATE_ESTABLISHED);
@@ -909,7 +928,7 @@ tcp_push_hdr_i (tcp_connection_t * tc, vlib_buffer_t * b, u32 snd_nxt,
 			     tc->rcv_nxt, tcp_hdr_opts_len, flags,
 			     advertise_wnd);
 
-  if (maybe_burst)
+  if (push_hdr_flags & TCP_PUSH_HDR_F_BURST)
     {
       tcp_worker_ctx_t *wrk = tcp_get_worker (tc->c_thread_index);
       clib_memcpy_fast ((u8 *) (th + 1), wrk->cached_opts, tc->snd_opts_len);
@@ -924,7 +943,7 @@ tcp_push_hdr_i (tcp_connection_t * tc, vlib_buffer_t * b, u32 snd_nxt,
    * Update connection variables
    */
 
-  if (update_snd_nxt)
+  if (push_hdr_flags & TCP_PUSH_HDR_F_UPDATE_SND_NXT)
     tc->snd_nxt += data_len;
   tc->rcv_las = tc->rcv_nxt;
 
@@ -946,31 +965,38 @@ tcp_buffer_len (vlib_buffer_t * b)
 }
 
 always_inline u32
-tcp_push_one_header (tcp_connection_t *tc, vlib_buffer_t *b)
+tcp_push_one_header (tcp_connection_t *tc, vlib_buffer_t *b, tcp_push_hdr_flags_t push_hdr_flags)
 {
-  if (tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE)
+  if (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER)
     tcp_bt_track_tx (tc, tcp_buffer_len (b));
 
-  tcp_push_hdr_i (tc, b, tc->snd_nxt, /* compute opts */ 0, /* burst */ 1,
-		  /* update_snd_nxt */ 1);
+  tcp_push_hdr_i (tc, b, tc->snd_nxt, push_hdr_flags);
 
   tcp_validate_txf_size (tc, tc->snd_nxt - tc->snd_una);
   return 0;
 }
 
 u32
-tcp_session_push_header (transport_connection_t *tconn, vlib_buffer_t **bs,
-			 u32 n_bufs)
+tcp_session_push_header (transport_connection_t *tconn, vlib_buffer_t **bs, u32 n_bufs,
+			 u32 available_bytes)
 {
   tcp_connection_t *tc = (tcp_connection_t *) tconn;
+  tcp_push_hdr_flags_t push_hdr_flags = TCP_PUSH_HDR_F_BURST | TCP_PUSH_HDR_F_UPDATE_SND_NXT;
+  u32 max_dequeue = tc->snd_nxt - tc->snd_una + available_bytes;
+
+  if (PREDICT_FALSE (tc->cfg_flags & TCP_CFG_F_TSO))
+    push_hdr_flags |= TCP_PUSH_HDR_F_MAYBE_GSO;
+
+  if (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER)
+    tcp_bt_check_app_limited (tc, available_bytes);
 
   while (n_bufs >= 4)
     {
       vlib_prefetch_buffer_header (bs[2], STORE);
       vlib_prefetch_buffer_header (bs[3], STORE);
 
-      tcp_push_one_header (tc, bs[0]);
-      tcp_push_one_header (tc, bs[1]);
+      tcp_push_one_header (tc, bs[0], push_hdr_flags);
+      tcp_push_one_header (tc, bs[1], push_hdr_flags);
 
       n_bufs -= 2;
       bs += 2;
@@ -980,11 +1006,13 @@ tcp_session_push_header (transport_connection_t *tconn, vlib_buffer_t **bs,
       if (n_bufs > 1)
 	vlib_prefetch_buffer_header (bs[1], STORE);
 
-      tcp_push_one_header (tc, bs[0]);
+      tcp_push_one_header (tc, bs[0], push_hdr_flags);
 
       n_bufs -= 1;
       bs += 1;
     }
+
+  tcp_cc_update_cwnd_limited (tc, max_dequeue);
 
   /* If not tracking an ACK, start tracking */
   if (tc->rtt_ts == 0 && !tcp_in_cong_recovery (tc))
@@ -992,17 +1020,22 @@ tcp_session_push_header (transport_connection_t *tconn, vlib_buffer_t **bs,
       tc->rtt_ts = tcp_time_now_us (tc->c_thread_index);
       tc->rtt_seq = tc->snd_nxt;
     }
-  if (PREDICT_FALSE (!tcp_timer_is_active (tc, TCP_TIMER_RETRANSMIT)))
+  if (PREDICT_FALSE (tcp_rack_enabled (tc) || !tcp_timer_is_active (tc, TCP_TIMER_RETRANSMIT)))
     {
-      tcp_worker_ctx_t *wrk = tcp_get_worker (tc->c_thread_index);
-      tcp_retransmit_timer_set (&wrk->timer_wheel, tc);
-      tc->rto_boff = 0;
+      if (tcp_rack_enabled (tc))
+	tcp_rack_timer_update_on_new_data (tc);
+      else
+	{
+	  tcp_worker_ctx_t *wrk = tcp_get_worker (tc->c_thread_index);
+	  tcp_retransmit_timer_set (&wrk->timer_wheel, tc);
+	  tc->rto_boff = 0;
+	}
     }
   return 0;
 }
 
 void
-tcp_send_ack (tcp_connection_t * tc)
+tcp_send_ack (tcp_connection_t *tc)
 {
   tcp_worker_ctx_t *wrk = tcp_get_worker (tc->c_thread_index);
   vlib_main_t *vm = wrk->vm;
@@ -1121,16 +1154,15 @@ tcp_prepare_segment (tcp_worker_ctx_t * wrk, tcp_connection_t * tc,
 					    max_deq_bytes);
       ASSERT (n_bytes > 0);
       b[0]->current_length = n_bytes;
-      tcp_push_hdr_i (tc, *b, tc->snd_una + offset, /* compute opts */ 0,
-		      /* burst */ 0, /* update_snd_nxt */ 0);
+      tcp_push_hdr_i (tc, *b, tc->snd_una + offset, 0 /* push hdr flags */);
     }
   /* Split mss into multiple buffers */
   else
     {
       u32 chain_bi = ~0, n_bufs_per_seg, n_bufs;
-      u16 n_peeked, len_to_deq;
+      u16 len_to_deq;
       vlib_buffer_t *chain_b, *prev_b;
-      int i;
+      int i, n_peeked;
 
       /* Make sure we have enough buffers */
       n_bufs_per_seg = ceil ((double) seg_size / bytes_per_buffer);
@@ -1147,47 +1179,50 @@ tcp_prepare_segment (tcp_worker_ctx_t * wrk, tcp_connection_t * tc,
 
       *b = vlib_get_buffer (vm, wrk->tx_buffers[--n_bufs]);
       data = tcp_init_buffer (vm, *b);
-      n_bytes = session_tx_fifo_peek_bytes (&tc->connection, data, offset,
-					    bytes_per_buffer -
-					    TRANSPORT_MAX_HDRS_LEN);
+      len_to_deq = bytes_per_buffer - TRANSPORT_MAX_HDRS_LEN;
+      n_bytes = session_tx_fifo_peek_bytes (&tc->connection, data, offset, len_to_deq);
+      ASSERT (n_bytes > 0);
       b[0]->current_length = n_bytes;
       b[0]->flags |= VLIB_BUFFER_TOTAL_LENGTH_VALID;
       b[0]->total_length_not_including_first_buffer = 0;
       max_deq_bytes -= n_bytes;
 
-      chain_b = *b;
-      for (i = 1; i < n_bufs_per_seg; i++)
+      /* Only chain if the first buffer was fully filled */
+      if (n_bytes == len_to_deq)
 	{
-	  prev_b = chain_b;
-	  len_to_deq = clib_min (max_deq_bytes, bytes_per_buffer);
-	  chain_bi = wrk->tx_buffers[--n_bufs];
-	  chain_b = vlib_get_buffer (vm, chain_bi);
-	  chain_b->current_data = 0;
-	  data = vlib_buffer_get_current (chain_b);
-	  n_peeked = session_tx_fifo_peek_bytes (&tc->connection, data,
-						 offset + n_bytes,
-						 len_to_deq);
-	  ASSERT (n_peeked == len_to_deq);
-	  n_bytes += n_peeked;
-	  chain_b->current_length = n_peeked;
-	  chain_b->next_buffer = 0;
+	  chain_b = *b;
+	  for (i = 1; i < n_bufs_per_seg; i++)
+	    {
+	      prev_b = chain_b;
+	      len_to_deq = clib_min (max_deq_bytes, bytes_per_buffer);
+	      chain_bi = wrk->tx_buffers[n_bufs - 1];
+	      chain_b = vlib_get_buffer (vm, chain_bi);
+	      chain_b->current_data = 0;
+	      data = vlib_buffer_get_current (chain_b);
+	      n_peeked =
+		session_tx_fifo_peek_bytes (&tc->connection, data, offset + n_bytes, len_to_deq);
+	      if (n_peeked <= 0)
+		break;
+	      n_bufs--;
+	      n_bytes += n_peeked;
+	      chain_b->current_length = n_peeked;
+	      chain_b->next_buffer = 0;
 
-	  /* update previous buffer */
-	  prev_b->next_buffer = chain_bi;
-	  prev_b->flags |= VLIB_BUFFER_NEXT_PRESENT;
+	      /* update previous buffer */
+	      prev_b->next_buffer = chain_bi;
+	      prev_b->flags |= VLIB_BUFFER_NEXT_PRESENT;
 
-	  max_deq_bytes -= n_peeked;
-	  b[0]->total_length_not_including_first_buffer += n_peeked;
+	      max_deq_bytes -= n_peeked;
+	      b[0]->total_length_not_including_first_buffer += n_peeked;
+	      if (n_peeked < len_to_deq)
+		break;
+	    }
 	}
 
-      tcp_push_hdr_i (tc, *b, tc->snd_una + offset, /* compute opts */ 0,
-		      /* burst */ 0, /* update_snd_nxt */ 0);
+      tcp_push_hdr_i (tc, *b, tc->snd_una + offset, 0 /* push hdr flags */);
 
       if (PREDICT_FALSE (n_bufs))
-	{
-	  clib_warning ("not all buffers consumed");
-	  vlib_buffer_free (vm, wrk->tx_buffers, n_bufs);
-	}
+	vlib_buffer_free (vm, wrk->tx_buffers, n_bufs);
     }
 
   ASSERT (n_bytes > 0);
@@ -1233,9 +1268,10 @@ tcp_prepare_retransmit_segment (tcp_worker_ctx_t * wrk,
     return 0;
 
   tc->snd_rxt_bytes += n_bytes;
-
-  if (tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE)
+  if (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER)
     tcp_bt_track_rxt (tc, start, start + n_bytes);
+  else if (tcp_opts_sack_permitted (&tc->rcv_opts))
+    tcp_dsack_track_retransmit (tc, start, start + n_bytes);
 
   tc->bytes_retrans += n_bytes;
   tc->segs_retrans += 1;
@@ -1243,46 +1279,6 @@ tcp_prepare_retransmit_segment (tcp_worker_ctx_t * wrk,
   TCP_EVT (TCP_EVT_CC_RTX, tc, offset, n_bytes);
 
   return n_bytes;
-}
-
-static void
-tcp_check_sack_reneging (tcp_connection_t * tc)
-{
-  sack_scoreboard_t *sb = &tc->sack_sb;
-  sack_scoreboard_hole_t *hole;
-
-  hole = scoreboard_first_hole (sb);
-  if (!sb->is_reneging && (!hole || hole->start == tc->snd_una))
-    return;
-
-  scoreboard_clear_reneging (sb, tc->snd_una, tc->snd_nxt);
-}
-
-/**
- * Reset congestion control, switch cwnd to loss window and try again.
- */
-static void
-tcp_cc_init_rxt_timeout (tcp_connection_t * tc)
-{
-  TCP_EVT (TCP_EVT_CC_EVT, tc, 6);
-
-  tc->prev_ssthresh = tc->ssthresh;
-  tc->prev_cwnd = tc->cwnd;
-
-  /* If we entrered loss without fast recovery, notify cc algo of the
-   * congestion event such that it can update ssthresh and its state */
-  if (!tcp_in_fastrecovery (tc))
-    tcp_cc_congestion (tc);
-
-  /* Let cc algo decide loss cwnd and ssthresh post unrecovered loss */
-  tcp_cc_loss (tc);
-
-  tc->rtt_ts = 0;
-  tc->cwnd_acc_bytes = 0;
-  tc->tr_occurences += 1;
-  tc->sack_sb.reorder = TCP_DUPACK_THRESHOLD;
-  tc->sack_sb.rescue_rxt = tc->snd_una - 1;
-  tcp_recovery_on (tc);
 }
 
 static void
@@ -1306,13 +1302,86 @@ tcp_check_syn_flood (tcp_connection_t *tc)
       args.prefix.fp_len = 128;
     }
   args.fib_index = tc->c_fib_index;
-  args.action_index = 0;
+  args.action_index = SESSION_RULES_TABLE_ACTION_DROP;
   args.tag = 0;
   tm->sdl_cb (&args);
 }
 
 void
-tcp_timer_retransmit_handler (tcp_connection_t * tc)
+tcp_tlp_send_probe (tcp_connection_t *tc)
+{
+  tcp_worker_ctx_t *wrk = tcp_get_worker (tc->c_thread_index);
+  tcp_rack_state_t *rack = tcp_rack_get_state (tc);
+  u32 outstanding, max_deq, available, offset, n_bytes = 0;
+  u32 interval = clib_max ((u32) tc->rto * TCP_TO_TIMER_TICK, 1);
+  vlib_main_t *vm = wrk->vm;
+  vlib_buffer_t *b = 0;
+  u8 is_retrans = 0;
+  u32 bi;
+
+  outstanding = tc->snd_nxt - tc->snd_una;
+  max_deq = transport_max_tx_dequeue (&tc->connection);
+
+  /* Prefer one unsent segment when the peer's receive window permits it. */
+  if (max_deq > outstanding && tc->snd_wnd > outstanding)
+    {
+      available = clib_min (max_deq - outstanding, tc->snd_wnd - outstanding);
+      available = clib_min (available, (u32) tc->snd_mss);
+      /* RFC 8985 permits a one-segment cwnd overshoot, but it can amplify
+       * drops under backpressure. Retransmit the tail unless new data fits. */
+      if (tcp_tlp_new_data_fits_cwnd (tc, available))
+	{
+	  tcp_bt_check_app_limited (tc, max_deq - outstanding);
+	  n_bytes = tcp_prepare_segment (wrk, tc, outstanding, available, &b);
+	}
+    }
+
+  if (n_bytes)
+    {
+      bi = vlib_get_buffer_index (vm, b);
+      tcp_enqueue_to_output (wrk, b, bi, tc->c_is_ip4);
+      tcp_bt_track_tx (tc, n_bytes);
+      tc->snd_nxt += n_bytes;
+      tcp_validate_txf_size (tc, tc->snd_nxt - tc->snd_una);
+      tcp_cc_update_cwnd_limited (tc, max_deq);
+      if (tc->rtt_ts == 0)
+	{
+	  tc->rtt_ts = tcp_time_now_us (tc->c_thread_index);
+	  tc->rtt_seq = tc->snd_nxt;
+	}
+    }
+  else if (outstanding)
+    {
+      u32 probe_len = clib_min ((u32) tc->snd_mss, outstanding);
+
+      offset = outstanding - probe_len;
+      n_bytes = tcp_prepare_retransmit_segment (wrk, tc, offset, probe_len, &b);
+      if (n_bytes)
+	{
+	  tcp_tlp_retransmit_disarm_rtt (tc, tc->snd_una + offset, tc->snd_una + offset + n_bytes);
+	  bi = vlib_get_buffer_index (vm, b);
+	  tcp_enqueue_to_output (wrk, b, bi, tc->c_is_ip4);
+	  is_retrans = 1;
+	}
+    }
+
+  if (n_bytes)
+    {
+      if (transport_connection_is_tx_paced (&tc->connection))
+	transport_connection_tx_pacer_update_bytes (&tc->connection, n_bytes);
+      rack->flags = (rack->flags & ~(TCP_RACK_F_TLP_RTT | TCP_RACK_F_TLP_IS_RXT)) |
+		    (is_retrans ? TCP_RACK_F_TLP_IS_RXT : 0);
+      tc->flags |= TCP_CONN_TLP_PENDING;
+      rack->tlp_end_seq = tc->snd_nxt;
+    }
+
+  /* A PTO always gives way to a fresh RTO, whether or not probe allocation
+   * or transmission succeeded. */
+  tcp_retransmit_timer_reschedule (&wrk->timer_wheel, tc, interval);
+}
+
+void
+tcp_timer_retransmit_handler (tcp_connection_t *tc)
 {
   tcp_worker_ctx_t *wrk = tcp_get_worker (tc->c_thread_index);
   vlib_main_t *vm = wrk->vm;
@@ -1331,12 +1400,14 @@ tcp_timer_retransmit_handler (tcp_connection_t * tc)
 
   if (tc->state >= TCP_STATE_ESTABLISHED)
     {
+      if (PREDICT_FALSE (tcp_loss_retransmit_timer_expired (tc)))
+	return;
+
       TCP_EVT (TCP_EVT_CC_EVT, tc, 2);
 
       /* Lost FIN, retransmit and return */
       if (tc->flags & TCP_CONN_FINSNT)
 	{
-	  tcp_fin_rxt_limit_init (tc);
 	  tcp_send_fin (tc);
 	  tc->rto_boff += 1;
 	  tc->rto = clib_min (tc->rto << 1, TCP_RTO_MAX);
@@ -1366,7 +1437,7 @@ tcp_timer_retransmit_handler (tcp_connection_t * tc)
 	{
 	  tcp_send_reset (tc);
 	  tcp_connection_set_state (tc, TCP_STATE_CLOSED);
-	  session_transport_closing_notify (&tc->connection);
+	  session_transport_reset_notify (&tc->connection);
 	  session_transport_closed_notify (&tc->connection);
 	  tcp_connection_timers_reset (tc);
 	  tcp_program_cleanup (wrk, tc);
@@ -1374,14 +1445,7 @@ tcp_timer_retransmit_handler (tcp_connection_t * tc)
 	  return;
 	}
 
-      if (tcp_opts_sack_permitted (&tc->rcv_opts))
-	{
-	  tcp_check_sack_reneging (tc);
-	  scoreboard_rxt_mark_lost (&tc->sack_sb, tc->snd_una, tc->snd_nxt);
-	}
-
-      /* Update send congestion to make sure that rxt has data to send */
-      tc->snd_congestion = tc->snd_nxt;
+      tcp_loss_on_rto (tc);
 
       /* Send the first unacked segment. If we're short on buffers, return
        * as soon as possible */
@@ -1389,8 +1453,9 @@ tcp_timer_retransmit_handler (tcp_connection_t * tc)
       n_bytes = tcp_prepare_retransmit_segment (wrk, tc, 0, n_bytes, &b);
       if (!n_bytes)
 	{
-	  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT,
-			    tcp_cfg.alloc_err_timeout);
+	  /* Allocation failed, do not re-credit again the head to rxt_delivered */
+	  tcp_loss_rto_retransmit_failed (tc);
+	  tcp_retransmit_timer_reschedule (&wrk->timer_wheel, tc, tcp_cfg.alloc_err_timeout);
 	  return;
 	}
 
@@ -1399,17 +1464,10 @@ tcp_timer_retransmit_handler (tcp_connection_t * tc)
 
       tc->rto = clib_min (tc->rto << 1, TCP_RTO_MAX);
       tcp_retransmit_timer_update (&wrk->timer_wheel, tc);
-
       tc->rto_boff += 1;
-      if (tc->rto_boff == 1)
-	{
-	  tcp_cc_init_rxt_timeout (tc);
-	  /* Record timestamp. Eifel detection algorithm RFC3522 */
-	  tc->snd_rxt_ts = tcp_tstamp (tc);
-	}
 
       if (tcp_opts_sack_permitted (&tc->rcv_opts))
-	scoreboard_init_rxt (&tc->sack_sb, tc->snd_una + n_bytes);
+	tcp_sack_init_rxt (tc, tc->snd_una + n_bytes);
 
       tcp_program_retransmit (tc);
     }
@@ -1434,8 +1492,7 @@ tcp_timer_retransmit_handler (tcp_connection_t * tc)
 
       if (PREDICT_FALSE (!vlib_buffer_alloc (vm, &bi, 1)))
 	{
-	  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT,
-			    tcp_cfg.alloc_err_timeout);
+	  tcp_retransmit_timer_reschedule (&wrk->timer_wheel, tc, tcp_cfg.alloc_err_timeout);
 	  tcp_worker_stats_inc (wrk, no_buffer, 1);
 	  return;
 	}
@@ -1528,24 +1585,22 @@ tcp_timer_retransmit_syn_handler (tcp_connection_t * tc)
 
 /**
  * Got 0 snd_wnd from peer, try to do something about it.
- *
  */
 void
 tcp_timer_persist_handler (tcp_connection_t * tc)
 {
   tcp_worker_ctx_t *wrk = tcp_get_worker (tc->c_thread_index);
-  u32 bi, max_snd_bytes, available_bytes, offset;
-  tcp_main_t *tm = vnet_get_tcp_main ();
+  u32 bi, available_bytes, offset;
   vlib_main_t *vm = wrk->vm;
   vlib_buffer_t *b;
-  int n_bytes = 0;
-  u8 *data;
 
   tcp_worker_stats_inc (wrk, to_persist, 1);
 
+  if (tc->state == TCP_STATE_CLOSED)
+    return;
+
   /* Problem already solved or worse */
-  if (tc->state == TCP_STATE_CLOSED || tc->snd_wnd > tc->snd_mss
-      || (tc->flags & TCP_CONN_FINSNT))
+  if (tc->snd_wnd || (tc->flags & TCP_CONN_FINSNT))
     goto update_scheduler;
 
   available_bytes = transport_max_tx_dequeue (&tc->connection);
@@ -1567,7 +1622,7 @@ tcp_timer_persist_handler (tcp_connection_t * tc)
   tc->rto = clib_min (tc->rto << 1, TCP_RTO_MAX);
 
   /*
-   * Try to force the first unsent segment (or buffer)
+   * Send a synthetic zero-length probe with an old sequence number.
    */
   if (PREDICT_FALSE (!vlib_buffer_alloc (vm, &bi, 1)))
     {
@@ -1577,34 +1632,11 @@ tcp_timer_persist_handler (tcp_connection_t * tc)
     }
 
   b = vlib_get_buffer (vm, bi);
-  data = tcp_init_buffer (vm, b);
-
-  tcp_validate_txf_size (tc, offset);
-  tc->snd_opts_len = tcp_make_options (tc, &tc->snd_opts, tc->state);
-  max_snd_bytes = clib_min (clib_min (tc->snd_mss, available_bytes),
-			    tm->bytes_per_buffer - TRANSPORT_MAX_HDRS_LEN);
-  if (tc->snd_wnd > 0)
-    max_snd_bytes = clib_min (tc->snd_wnd, max_snd_bytes);
-  n_bytes = session_tx_fifo_peek_bytes (&tc->connection, data, offset,
-					max_snd_bytes);
-  b->current_length = n_bytes;
-  ASSERT (n_bytes != 0 && (tcp_timer_is_active (tc, TCP_TIMER_RETRANSMIT)
-			   || tc->snd_una == tc->snd_nxt
-			   || tc->rto_boff > 1));
-
-  if (tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE)
-    {
-      tcp_bt_check_app_limited (tc);
-      tcp_bt_track_tx (tc, n_bytes);
-    }
-
-  tcp_push_hdr_i (tc, b, tc->snd_nxt, /* compute opts */ 0,
-		  /* burst */ 0, /* update_snd_nxt */ 1);
-  tcp_validate_txf_size (tc, tc->snd_nxt - tc->snd_una);
+  tcp_init_buffer (vm, b);
+  tcp_make_wnd_probe (tc, b);
   tcp_enqueue_to_output (wrk, b, bi, tc->c_is_ip4);
 
-  /* Just sent new data, enable retransmit */
-  tcp_retransmit_timer_update (&wrk->timer_wheel, tc);
+  tcp_persist_timer_set (&wrk->timer_wheel, tc);
 
   return;
 
@@ -1637,19 +1669,20 @@ tcp_retransmit_first_unacked (tcp_worker_ctx_t * wrk, tcp_connection_t * tc)
 }
 
 static int
-tcp_transmit_unsent (tcp_worker_ctx_t * wrk, tcp_connection_t * tc,
-		     u32 burst_size)
+tcp_transmit_unsent (tcp_worker_ctx_t *wrk, tcp_connection_t *tc, u32 burst_size,
+		     u32 available_bytes)
 {
-  u32 offset, n_segs = 0, n_written, bi, available_wnd;
+  u32 offset, max_dequeue, n_segs = 0, n_written, bi, available_wnd;
   vlib_main_t *vm = wrk->vm;
   vlib_buffer_t *b = 0;
 
   offset = tc->snd_nxt - tc->snd_una;
+  max_dequeue = offset + available_bytes;
   available_wnd = tc->snd_wnd - offset;
   burst_size = clib_min (burst_size, available_wnd / tc->snd_mss);
 
-  if (tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE)
-    tcp_bt_check_app_limited (tc);
+  if (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER)
+    tcp_bt_check_app_limited (tc, available_bytes);
 
   while (n_segs < burst_size)
     {
@@ -1662,13 +1695,15 @@ tcp_transmit_unsent (tcp_worker_ctx_t * wrk, tcp_connection_t * tc,
       offset += n_written;
       n_segs += 1;
 
-      if (tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE)
+      if (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER)
 	tcp_bt_track_tx (tc, n_written);
 
       tc->snd_nxt += n_written;
     }
 
 done:
+  if (n_segs)
+    tcp_cc_update_cwnd_limited (tc, max_dequeue);
   return n_segs;
 }
 
@@ -1691,25 +1726,29 @@ tcp_fastrecovery_prr_snd_space (tcp_connection_t * tc)
     }
   else
     {
-      int limit;
-      limit = clib_max ((int) (tc->prr_delivered - prr_out), 0) + tc->snd_mss;
-      space = clib_min (tc->ssthresh - pipe, limit);
+      /* Slow start reduction bound (RFC 6937): allow one extra segment per data delivered since
+       * last time we sent, on top of packet conservation, so the pipe re-inflates to ssthresh after
+       * heavy loss */
+      int delivered_data = tc->prr_delivered - tc->prev_prr_delivered;
+      int limit = clib_max ((int) (tc->prr_delivered - prr_out), delivered_data) + tc->snd_mss;
+      space = clib_min ((int) tc->ssthresh - pipe, limit);
     }
   space = clib_max (space, prr_out ? 0 : tc->snd_mss);
   return space;
 }
 
-static inline u8
-tcp_retransmit_should_retry_head (tcp_connection_t * tc,
-				  sack_scoreboard_t * sb)
+/* Fast recovery uses PRR unless the congestion-control algorithm supplies its
+ * own paced send allowance. */
+static inline u32
+tcp_cc_recovery_snd_space (tcp_connection_t *tc)
 {
-  u32 tx_adv_sack = sb->high_sacked - tc->snd_congestion;
-  f64 rr = (f64) tc->ssthresh / tc->prev_cwnd;
+  if (tcp_in_recovery (tc))
+    return tcp_available_cc_snd_space (tc);
 
-  if (tcp_fastrecovery_first (tc))
-    return 1;
+  if (PREDICT_FALSE (tc->cc_algo->get_recovery_snd_space != 0))
+    return tc->cc_algo->get_recovery_snd_space (tc);
 
-  return (tx_adv_sack > (tc->snd_una - tc->prr_start) * rr);
+  return (u32) tcp_fastrecovery_prr_snd_space (tc);
 }
 
 static inline u8
@@ -1723,25 +1762,78 @@ tcp_max_tx_deq (tcp_connection_t * tc)
     (seq_geq (_sb->rescue_rxt, _tc->snd_una) 			\
 	&& seq_leq (_sb->rescue_rxt, _tc->snd_congestion))
 
+typedef enum
+{
+  TCP_RXT_BACKEND_SCOREBOARD,
+  TCP_RXT_BACKEND_BT,
+  TCP_RXT_BACKEND_RACK,
+} tcp_rxt_backend_t;
+
+typedef struct
+{
+  sack_scoreboard_hole_t *hole;
+  tcp_rxt_range_t bt_range;
+} tcp_rxt_cursor_t;
+
+static_always_inline tcp_rxt_range_t *
+tcp_rxt_next_range (tcp_connection_t *tc, tcp_rxt_backend_t backend, tcp_rxt_cursor_t *cursor,
+		    u8 have_unsent, u8 *can_rescue, u8 *snd_limited)
+{
+  if (backend == TCP_RXT_BACKEND_BT)
+    {
+      if (!tcp_bt_next_rxt_range (tc, have_unsent, can_rescue, snd_limited, &cursor->bt_range))
+	return 0;
+      return &cursor->bt_range;
+    }
+  if (backend == TCP_RXT_BACKEND_RACK)
+    {
+      if (!tcp_bt_next_rack_rxt_range (tc, &cursor->bt_range))
+	return 0;
+      return &cursor->bt_range;
+    }
+
+  cursor->hole =
+    scoreboard_next_rxt_hole (&tc->sack_sb, cursor->hole, have_unsent, can_rescue, snd_limited);
+  return cursor->hole ? &cursor->hole->range : 0;
+}
+
+static_always_inline tcp_rxt_range_t *
+tcp_rxt_last_range (tcp_connection_t *tc, tcp_rxt_backend_t backend, tcp_rxt_cursor_t *cursor)
+{
+  if (backend == TCP_RXT_BACKEND_BT)
+    {
+      if (!tcp_bt_last_rxt_range (tc, &cursor->bt_range))
+	return 0;
+      return &cursor->bt_range;
+    }
+
+  cursor->hole = scoreboard_last_hole (&tc->sack_sb);
+  return cursor->hole ? &cursor->hole->range : 0;
+}
+
 /**
  * Do retransmit with SACKs
  */
-static int
-tcp_retransmit_sack (tcp_worker_ctx_t * wrk, tcp_connection_t * tc,
-		     u32 burst_size)
+static_always_inline int
+tcp_retransmit_sack_inline (tcp_worker_ctx_t *wrk, tcp_connection_t *tc, u32 burst_size,
+			    tcp_rxt_backend_t backend)
 {
   u32 n_written = 0, offset, max_bytes, n_segs = 0;
-  u8 snd_limited = 0, can_rescue = 0;
-  u32 bi, max_deq, burst_bytes;
-  sack_scoreboard_hole_t *hole;
+  u8 snd_limited = 0, can_rescue = 0, cc_limited = 0;
+  u32 bi, max_deq, burst_bytes, sent_bytes = 0;
+  tcp_rxt_cursor_t cursor = {};
+  tcp_rxt_range_t *range = 0;
   vlib_main_t *vm = wrk->vm;
   vlib_buffer_t *b = 0;
-  sack_scoreboard_t *sb;
-  int snd_space;
+  sack_scoreboard_t *sb = &tc->sack_sb;
+  u32 snd_space;
 
   ASSERT (tcp_in_cong_recovery (tc));
 
-  burst_bytes = transport_connection_tx_pacer_burst (&tc->connection);
+  if (transport_connection_is_tx_paced (&tc->connection))
+    burst_bytes = transport_connection_tx_pacer_burst (&tc->connection);
+  else
+    burst_bytes = burst_size * tc->snd_mss;
   burst_size = clib_min (burst_size, burst_bytes / tc->snd_mss);
   if (!burst_size)
     {
@@ -1749,63 +1841,34 @@ tcp_retransmit_sack (tcp_worker_ctx_t * wrk, tcp_connection_t * tc,
       return 0;
     }
 
-  if (tcp_in_recovery (tc))
-    snd_space = tcp_available_cc_snd_space (tc);
-  else
-    snd_space = tcp_fastrecovery_prr_snd_space (tc);
+  snd_space = tcp_cc_recovery_snd_space (tc);
+  cc_limited = snd_space < burst_bytes;
 
   if (snd_space < tc->snd_mss)
     goto done;
 
-  sb = &tc->sack_sb;
-
-  /* Check if snd_una is a lost retransmit */
-  if (pool_elts (sb->holes)
-      && seq_gt (sb->high_sacked, tc->snd_congestion)
-      && tc->rxt_head != tc->snd_una
-      && tcp_retransmit_should_retry_head (tc, sb))
-    {
-      max_bytes = clib_min (tc->snd_mss, tc->snd_nxt - tc->snd_una);
-      n_written = tcp_prepare_retransmit_segment (wrk, tc, 0, max_bytes, &b);
-      if (!n_written)
-	{
-	  tcp_program_retransmit (tc);
-	  goto done;
-	}
-      bi = vlib_get_buffer_index (vm, b);
-      tcp_enqueue_to_output (wrk, b, bi, tc->c_is_ip4);
-      n_segs = 1;
-
-      tc->rxt_head = tc->snd_una;
-      tc->rxt_delivered += n_written;
-      tc->prr_delivered += n_written;
-      ASSERT (tc->rxt_delivered <= tc->snd_rxt_bytes);
-    }
-
-  tcp_fastrecovery_first_off (tc);
-
   TCP_EVT (TCP_EVT_CC_EVT, tc, 0);
-  hole = scoreboard_get_hole (sb, sb->cur_rxt_hole);
+  if (backend == TCP_RXT_BACKEND_SCOREBOARD)
+    cursor.hole = scoreboard_get_hole (sb, sb->cur_rxt_hole);
 
   max_deq = transport_max_tx_dequeue (&tc->connection);
   max_deq -= tc->snd_nxt - tc->snd_una;
 
   while (snd_space > 0 && n_segs < burst_size)
     {
-      hole = scoreboard_next_rxt_hole (sb, hole, max_deq != 0, &can_rescue,
-				       &snd_limited);
-      if (!hole)
+      range = tcp_rxt_next_range (tc, backend, &cursor, max_deq != 0, &can_rescue, &snd_limited);
+      if (!range)
 	{
 	  /* We are out of lost holes to retransmit so send some new data. */
 	  if (max_deq)
 	    {
-	      u32 n_segs_new;
-	      int av_wnd;
+	      u32 n_segs_new, n_bytes_new, av_wnd, outstanding;
 
 	      /* Make sure we don't exceed available window and leave space
 	       * for one more packet, to avoid zero window acks */
-	      av_wnd = (int) tc->snd_wnd - (tc->snd_nxt - tc->snd_una);
-	      av_wnd = clib_max (av_wnd - tc->snd_mss, 0);
+	      outstanding = tc->snd_nxt - tc->snd_una;
+	      av_wnd = tc->snd_wnd > outstanding ? tc->snd_wnd - outstanding : 0;
+	      av_wnd = av_wnd > tc->snd_mss ? av_wnd - tc->snd_mss : 0;
 	      snd_space = clib_min (snd_space, av_wnd);
 	      /* Low bound max_deq to mss to be able to send a segment even
 	       * when it is less than mss */
@@ -1813,9 +1876,13 @@ tcp_retransmit_sack (tcp_worker_ctx_t * wrk, tcp_connection_t * tc,
 		clib_min (clib_max (max_deq, tc->snd_mss), snd_space);
 	      burst_size = clib_min (burst_size - n_segs,
 				     snd_space / tc->snd_mss);
-	      burst_size = clib_min (burst_size, TCP_RXT_MAX_BURST);
-	      n_segs_new = tcp_transmit_unsent (wrk, tc, burst_size);
-	      if (max_deq > n_segs_new * tc->snd_mss)
+	      /* A model-owned recovery allowance is already bounded by the pacer. */
+	      if (!tc->cc_algo->get_recovery_snd_space)
+		burst_size = clib_min (burst_size, TCP_RXT_MAX_BURST);
+	      n_segs_new = tcp_transmit_unsent (wrk, tc, burst_size, max_deq);
+	      n_bytes_new = n_segs_new * tc->snd_mss;
+	      sent_bytes += clib_min (max_deq, n_bytes_new);
+	      if (max_deq > n_bytes_new)
 		tcp_program_retransmit (tc);
 
 	      n_segs += n_segs_new;
@@ -1830,23 +1897,27 @@ tcp_retransmit_sack (tcp_worker_ctx_t * wrk, tcp_connection_t * tc,
 	   * unSACKed sequence number SHOULD be returned, and RescueRxt set to
 	   * RecoveryPoint. HighRxt MUST NOT be updated.
 	   */
-	  hole = scoreboard_last_hole (sb);
-	  max_bytes = clib_min (tc->snd_mss, hole->end - hole->start);
+	  range = tcp_rxt_last_range (tc, backend, &cursor);
+	  if (!range)
+	    break;
+	  max_bytes = clib_min (tc->snd_mss, range->end - range->start);
 	  max_bytes = clib_min (max_bytes, snd_space);
-	  offset = hole->end - tc->snd_una - max_bytes;
-	  n_written = tcp_prepare_retransmit_segment (wrk, tc, offset,
-						      max_bytes, &b);
+	  offset = range->end - tc->snd_una - max_bytes;
+	  n_written = tcp_prepare_retransmit_segment (wrk, tc, offset, max_bytes, &b);
 	  if (!n_written)
 	    goto done;
 
+	  /* A rescue retransmission can overlap bytes below HighRxt. */
+	  tc->sack_sb.flags |= TCP_DSACK_INELIGIBLE;
 	  sb->rescue_rxt = tc->snd_congestion;
 	  bi = vlib_get_buffer_index (vm, b);
 	  tcp_enqueue_to_output (wrk, b, bi, tc->c_is_ip4);
 	  n_segs += 1;
-	  break;
+	  sent_bytes += n_written;
+	  goto done;
 	}
 
-      max_bytes = hole->end - sb->high_rxt;
+      max_bytes = range->end - sb->high_rxt;
       /* Avoid retransmitting segment less than mss if possible */
       if (snd_space < tc->snd_mss && max_bytes > snd_space)
 	break;
@@ -1866,6 +1937,7 @@ tcp_retransmit_sack (tcp_worker_ctx_t * wrk, tcp_connection_t * tc,
 
       bi = vlib_get_buffer_index (vm, b);
       tcp_enqueue_to_output (wrk, b, bi, tc->c_is_ip4);
+      sent_bytes += n_written;
 
       sb->high_rxt += n_written;
       ASSERT (seq_leq (sb->high_rxt, tc->snd_nxt));
@@ -1874,13 +1946,41 @@ tcp_retransmit_sack (tcp_worker_ctx_t * wrk, tcp_connection_t * tc,
       n_segs += 1;
     }
 
-  if (hole)
+  if (range)
     tcp_program_retransmit (tc);
 
 done:
 
-  transport_connection_tx_pacer_reset_bucket (&tc->connection, 0);
+  sent_bytes = clib_min (sent_bytes, burst_bytes);
+  sent_bytes = cc_limited ? burst_bytes : sent_bytes;
+  if (transport_connection_is_tx_paced (&tc->connection))
+    transport_connection_tx_pacer_update_bytes (&tc->connection, sent_bytes);
+  /* Snapshot delivered so the next prr send only credits data delivered
+   * since we actually put bytes on the wire this round */
+  if (n_segs)
+    tc->prev_prr_delivered = tc->prr_delivered;
   return n_segs;
+}
+
+static int
+tcp_retransmit_sack (tcp_worker_ctx_t *wrk, tcp_connection_t *tc, u32 burst_size)
+{
+  return tcp_retransmit_sack_inline (wrk, tc, burst_size, TCP_RXT_BACKEND_SCOREBOARD);
+}
+
+/**
+ * Do SACK retransmits using byte-tracker ranges
+ */
+static int
+tcp_retransmit_bt (tcp_worker_ctx_t *wrk, tcp_connection_t *tc, u32 burst_size)
+{
+  return tcp_retransmit_sack_inline (wrk, tc, burst_size, TCP_RXT_BACKEND_BT);
+}
+
+static int
+tcp_retransmit_rack (tcp_worker_ctx_t *wrk, tcp_connection_t *tc, u32 burst_size)
+{
+  return tcp_retransmit_sack_inline (wrk, tc, burst_size, TCP_RXT_BACKEND_RACK);
 }
 
 /**
@@ -1893,14 +1993,18 @@ tcp_retransmit_no_sack (tcp_worker_ctx_t * wrk, tcp_connection_t * tc,
   u32 n_written = 0, offset = 0, bi, max_deq, n_segs_now, max_bytes;
   u32 burst_bytes, sent_bytes;
   vlib_main_t *vm = wrk->vm;
-  int snd_space, n_segs = 0;
+  u32 snd_space;
+  int n_segs = 0;
   u8 cc_limited = 0;
   vlib_buffer_t *b;
 
   ASSERT (tcp_in_cong_recovery (tc));
   TCP_EVT (TCP_EVT_CC_EVT, tc, 0);
 
-  burst_bytes = transport_connection_tx_pacer_burst (&tc->connection);
+  if (transport_connection_is_tx_paced (&tc->connection))
+    burst_bytes = transport_connection_tx_pacer_burst (&tc->connection);
+  else
+    burst_bytes = burst_size * tc->snd_mss;
   burst_size = clib_min (burst_size, burst_bytes / tc->snd_mss);
   if (!burst_size)
     {
@@ -1908,7 +2012,7 @@ tcp_retransmit_no_sack (tcp_worker_ctx_t * wrk, tcp_connection_t * tc,
       return 0;
     }
 
-  snd_space = tcp_available_cc_snd_space (tc);
+  snd_space = tcp_cc_recovery_snd_space (tc);
   cc_limited = snd_space < burst_bytes;
 
   if (!tcp_fastrecovery_first (tc))
@@ -1936,6 +2040,9 @@ tcp_retransmit_no_sack (tcp_worker_ctx_t * wrk, tcp_connection_t * tc,
       n_segs += 1;
     }
 
+  if (n_segs)
+    tcp_fastrecovery_first_off (tc);
+
   if (n_segs == burst_size)
     goto done;
 
@@ -1951,18 +2058,21 @@ send_unsent:
     {
       snd_space = clib_min (max_deq, snd_space);
       burst_size = clib_min (burst_size - n_segs, snd_space / tc->snd_mss);
-      n_segs_now = tcp_transmit_unsent (wrk, tc, burst_size);
+      n_segs_now = tcp_transmit_unsent (wrk, tc, burst_size, max_deq);
       if (n_segs_now && max_deq > n_segs_now * tc->snd_mss)
 	tcp_program_retransmit (tc);
       n_segs += n_segs_now;
     }
 
 done:
-  tcp_fastrecovery_first_off (tc);
-
   sent_bytes = clib_min (n_segs * tc->snd_mss, burst_bytes);
   sent_bytes = cc_limited ? burst_bytes : sent_bytes;
-  transport_connection_tx_pacer_update_bytes (&tc->connection, sent_bytes);
+  if (transport_connection_is_tx_paced (&tc->connection))
+    transport_connection_tx_pacer_update_bytes (&tc->connection, sent_bytes);
+  /* Snapshot delivered so the next prr send only credits data delivered
+   * since we actually put bytes on the wire this round */
+  if (n_segs)
+    tc->prev_prr_delivered = tc->prr_delivered;
 
   return n_segs;
 }
@@ -2034,7 +2144,17 @@ tcp_do_retransmit (tcp_connection_t * tc, u32 max_burst_size)
   wrk = tcp_get_worker (tc->c_thread_index);
 
   if (tcp_opts_sack_permitted (&tc->rcv_opts))
-    n_segs = tcp_retransmit_sack (wrk, tc, max_burst_size);
+    {
+      if (PREDICT_FALSE (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER))
+	{
+	  if (PREDICT_FALSE (tc->cfg_flags & TCP_CFG_F_RACK))
+	    n_segs = tcp_retransmit_rack (wrk, tc, max_burst_size);
+	  else
+	    n_segs = tcp_retransmit_bt (wrk, tc, max_burst_size);
+	}
+      else
+	n_segs = tcp_retransmit_sack (wrk, tc, max_burst_size);
+    }
   else
     n_segs = tcp_retransmit_no_sack (wrk, tc, max_burst_size);
 
@@ -2110,6 +2230,7 @@ static void
 tcp46_output_trace_frame (vlib_main_t * vm, vlib_node_runtime_t * node,
 			  u32 * to_next, u32 n_bufs)
 {
+  tcp_worker_ctx_t *wrk = tcp_get_worker (vm->thread_index);
   tcp_connection_t *tc;
   tcp_tx_trace_t *t;
   vlib_buffer_t *b;
@@ -2122,8 +2243,7 @@ tcp46_output_trace_frame (vlib_main_t * vm, vlib_node_runtime_t * node,
       if (!(b->flags & VLIB_BUFFER_IS_TRACED))
 	continue;
       th = vlib_buffer_get_current (b);
-      tc = tcp_connection_get (vnet_buffer (b)->tcp.connection_index,
-			       vm->thread_index);
+      tc = tcp_worker_connection_get (wrk, vnet_buffer (b)->tcp.connection_index);
       t = vlib_add_trace (vm, node, b, sizeof (*t));
       clib_memcpy_fast (&t->tcp_header, th, sizeof (t->tcp_header));
       clib_memcpy_fast (&t->tcp_connection, tc, sizeof (t->tcp_connection));
@@ -2144,30 +2264,6 @@ tcp_output_push_ip (vlib_main_t * vm, vlib_buffer_t * b0,
   else
     vlib_buffer_push_ip6_custom (vm, b0, &tc0->c_lcl_ip6, &tc0->c_rmt_ip6,
 				 IP_PROTOCOL_TCP, tc0->ipv6_flow_label);
-}
-
-always_inline void
-tcp_check_if_gso (tcp_connection_t * tc, vlib_buffer_t * b)
-{
-  if (PREDICT_TRUE (!(tc->cfg_flags & TCP_CFG_F_TSO)))
-    return;
-
-  u16 data_len = b->current_length - sizeof (tcp_header_t) - tc->snd_opts_len;
-
-  if (PREDICT_FALSE (b->flags & VLIB_BUFFER_TOTAL_LENGTH_VALID))
-    data_len += b->total_length_not_including_first_buffer;
-
-  if (PREDICT_TRUE (data_len <= tc->snd_mss))
-    return;
-  else
-    {
-      ASSERT ((b->flags & VNET_BUFFER_F_L3_HDR_OFFSET_VALID) != 0);
-      ASSERT ((b->flags & VNET_BUFFER_F_L4_HDR_OFFSET_VALID) != 0);
-      b->flags |= VNET_BUFFER_F_GSO;
-      vnet_buffer2 (b)->gso_l4_hdr_sz =
-	sizeof (tcp_header_t) + tc->snd_opts_len;
-      vnet_buffer2 (b)->gso_size = tc->snd_mss;
-    }
 }
 
 always_inline void
@@ -2213,7 +2309,7 @@ tcp46_output_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
   u32 n_left_from, *from, thread_index = vm->thread_index;
   vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b;
   u16 nexts[VLIB_FRAME_SIZE], *next;
-  u16 err_counters[TCP_N_ERROR] = { 0 };
+  tcp_error_counters_t err_counters = { 0 };
 
   from = vlib_frame_vector_args (frame);
   n_left_from = frame->n_vectors;
@@ -2238,18 +2334,13 @@ tcp46_output_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
 	CLIB_PREFETCH (b[3]->data, 2 * CLIB_CACHE_LINE_BYTES, STORE);
       }
 
-      tc0 = tcp_connection_get (vnet_buffer (b[0])->tcp.connection_index,
-				thread_index);
-      tc1 = tcp_connection_get (vnet_buffer (b[1])->tcp.connection_index,
-				thread_index);
+      tc0 = tcp_connection_get_if_valid (vnet_buffer (b[0])->tcp.connection_index, thread_index);
+      tc1 = tcp_connection_get_if_valid (vnet_buffer (b[1])->tcp.connection_index, thread_index);
 
       if (PREDICT_TRUE (!tc0 + !tc1 == 0))
 	{
 	  tcp_output_push_ip (vm, b[0], tc0, is_ip4);
 	  tcp_output_push_ip (vm, b[1], tc1, is_ip4);
-
-	  tcp_check_if_gso (tc0, b[0]);
-	  tcp_check_if_gso (tc1, b[1]);
 
 	  tcp_output_handle_packet (tc0, b[0], node, &next[0], is_ip4);
 	  tcp_output_handle_packet (tc1, b[1], node, &next[1], is_ip4);
@@ -2259,25 +2350,21 @@ tcp46_output_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
 	  if (tc0 != 0)
 	    {
 	      tcp_output_push_ip (vm, b[0], tc0, is_ip4);
-	      tcp_check_if_gso (tc0, b[0]);
 	      tcp_output_handle_packet (tc0, b[0], node, &next[0], is_ip4);
 	    }
 	  else
 	    {
-	      tcp_inc_err_counter (err_counters, TCP_ERROR_INVALID_CONNECTION,
-				   1);
+	      tcp_inc_err_counter (&err_counters, TCP_ERROR_INVALID_CONNECTION, 1);
 	      next[0] = TCP_OUTPUT_NEXT_DROP;
 	    }
 	  if (tc1 != 0)
 	    {
 	      tcp_output_push_ip (vm, b[1], tc1, is_ip4);
-	      tcp_check_if_gso (tc1, b[1]);
 	      tcp_output_handle_packet (tc1, b[1], node, &next[1], is_ip4);
 	    }
 	  else
 	    {
-	      tcp_inc_err_counter (err_counters, TCP_ERROR_INVALID_CONNECTION,
-				   1);
+	      tcp_inc_err_counter (&err_counters, TCP_ERROR_INVALID_CONNECTION, 1);
 	      next[1] = TCP_OUTPUT_NEXT_DROP;
 	    }
 	}
@@ -2296,18 +2383,16 @@ tcp46_output_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
 	  CLIB_PREFETCH (b[1]->data, 2 * CLIB_CACHE_LINE_BYTES, STORE);
 	}
 
-      tc0 = tcp_connection_get (vnet_buffer (b[0])->tcp.connection_index,
-				thread_index);
+      tc0 = tcp_connection_get_if_valid (vnet_buffer (b[0])->tcp.connection_index, thread_index);
 
       if (PREDICT_TRUE (tc0 != 0))
 	{
 	  tcp_output_push_ip (vm, b[0], tc0, is_ip4);
-	  tcp_check_if_gso (tc0, b[0]);
 	  tcp_output_handle_packet (tc0, b[0], node, &next[0], is_ip4);
 	}
       else
 	{
-	  tcp_inc_err_counter (err_counters, TCP_ERROR_INVALID_CONNECTION, 1);
+	  tcp_inc_err_counter (&err_counters, TCP_ERROR_INVALID_CONNECTION, 1);
 	  next[0] = TCP_OUTPUT_NEXT_DROP;
 	}
 
@@ -2316,7 +2401,7 @@ tcp46_output_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
       n_left_from -= 1;
     }
 
-  tcp_store_err_counters (output, err_counters);
+  tcp_store_err_counters (vm, &err_counters, node->node_index);
   vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);
   vlib_node_increment_counter (vm, tcp_node_index (output, is_ip4),
 			       TCP_ERROR_PKTS_SENT, frame->n_vectors);
@@ -2445,9 +2530,14 @@ tcp46_reset_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 
       /* IP lookup in fib where it was received. Previous value
        * was overwritten by tcp-input */
-      vnet_buffer (b[0])->sw_if_index[VLIB_TX] =
-	vec_elt (ip4_main.fib_index_by_sw_if_index,
-		 vnet_buffer (b[0])->sw_if_index[VLIB_RX]);
+      if (is_ip4)
+	vnet_buffer (b[0])->sw_if_index[VLIB_TX] =
+	  vec_elt (ip4_main.fib_index_by_sw_if_index,
+		   vnet_buffer (b[0])->sw_if_index[VLIB_RX]);
+      else
+	vnet_buffer (b[0])->sw_if_index[VLIB_TX] =
+	  vec_elt (ip6_main.fib_index_by_sw_if_index,
+		   vnet_buffer (b[0])->sw_if_index[VLIB_RX]);
 
       b[0]->flags |= VNET_BUFFER_F_LOCALLY_ORIGINATED;
       next[0] = TCP_RESET_NEXT_IP_LOOKUP;
@@ -2507,11 +2597,3 @@ VLIB_REGISTER_NODE (tcp6_reset_node) = {
   },
   .format_trace = format_tcp_tx_trace,
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/vnet.h>
@@ -283,8 +273,7 @@ mq_send_session_accepted_cb (session_t * s)
       m.mq_index = s->thread_index;
       m.handle = session_handle (s);
 
-      session_get_endpoint (s, &m.rmt, 0 /* is_lcl */);
-      session_get_endpoint (s, &m.lcl, 1 /* is_lcl */);
+      session_get_endpoint (s, &m.rmt, &m.lcl);
     }
   else
     {
@@ -338,9 +327,10 @@ mq_notify_close_subscribers (u32 app_index, session_handle_t sh,
   if (!app)
     return;
 
-  for (i = 0; i < f->shr->n_subscribers; i++)
+  for (i = 0; i < f->signals->n_subscribers; i++)
     {
-      if (!(app_wrk = application_get_worker (app, f->shr->subscribers[i])))
+      if (!(app_wrk =
+	      application_get_worker (app, f->signals->subscribers[i])))
 	continue;
       mq_send_session_close_evt (app_wrk, sh, SESSION_CTRL_EVT_DISCONNECTED);
     }
@@ -399,7 +389,7 @@ mq_send_session_connected_cb (u32 app_wrk_index, u32 api_context,
       m.vpp_event_queue_address =
 	fifo_segment_msg_q_offset (eq_seg, s->thread_index);
 
-      session_get_endpoint (s, &m.lcl, 1 /* is_lcl */);
+      session_get_endpoint (s, NULL, &m.lcl);
 
       m.server_rx_fifo = fifo_segment_fifo_offset (s->rx_fifo);
       m.server_tx_fifo = fifo_segment_fifo_offset (s->tx_fifo);
@@ -425,11 +415,7 @@ mq_send_session_connected_cb (u32 app_wrk_index, u32 api_context,
       m.ct_segment_handle = cct->segment_handle;
     }
 
-  /* Setup client session index in advance, in case data arrives
-   * before the app processes message and updates it
-   * Maybe this needs to be done via a reply message from app */
-  s->rx_fifo->shr->client_session_index = api_context;
-  s->tx_fifo->shr->client_session_index = api_context;
+  /* Setup app session index based on api_context */
   s->rx_fifo->app_session_index = api_context;
   s->tx_fifo->app_session_index = api_context;
 
@@ -485,6 +471,11 @@ mq_send_session_bound_cb (u32 app_wrk_index, u32 api_context,
       m.rx_fifo = fifo_segment_fifo_offset (wrk_ls->rx_fifo);
       m.tx_fifo = fifo_segment_fifo_offset (wrk_ls->tx_fifo);
       m.segment_handle = session_segment_handle (wrk_ls);
+      m.cl_sh_handle = session_handle (wrk_ls);
+
+      /* Keep pointer to app session */
+      wrk_ls->rx_fifo->app_session_index = api_context;
+      wrk_ls->tx_fifo->app_session_index = api_context;
     }
 
 snd_msg:
@@ -572,10 +563,8 @@ mq_send_add_segment_cb (u32 app_wrk_index, u64 segment_handle)
   strncpy ((char *) m.segment_name, (char *) sp->name,
 	   sizeof (m.segment_name) - 1);
 
-  app_wrk_send_ctrl_evt_fd (app_wrk, SESSION_CTRL_EVT_APP_ADD_SEGMENT, &m,
-			    sizeof (m), sp->fd);
-
-  return 0;
+  return app_wrk_send_ctrl_evt_fd (app_wrk, SESSION_CTRL_EVT_APP_ADD_SEGMENT, &m, sizeof (m),
+				   sp->fd);
 }
 
 static int
@@ -595,10 +584,7 @@ mq_send_del_segment_cb (u32 app_wrk_index, u64 segment_handle)
 
   m.segment_handle = segment_handle;
 
-  app_wrk_send_ctrl_evt (app_wrk, SESSION_CTRL_EVT_APP_DEL_SEGMENT, &m,
-			 sizeof (m));
-
-  return 0;
+  return app_wrk_send_ctrl_evt (app_wrk, SESSION_CTRL_EVT_APP_DEL_SEGMENT, &m, sizeof (m));
 }
 
 static void
@@ -1862,10 +1848,8 @@ mq_send_add_segment_sapi_cb (u32 app_wrk_index, u64 segment_handle)
   strncpy ((char *) m.segment_name, (char *) sp->name,
 	   sizeof (m.segment_name) - 1);
 
-  app_wrk_send_ctrl_evt_fd (app_wrk, SESSION_CTRL_EVT_APP_ADD_SEGMENT, &m,
-			    sizeof (m), sp->fd);
-
-  return 0;
+  return app_wrk_send_ctrl_evt_fd (app_wrk, SESSION_CTRL_EVT_APP_ADD_SEGMENT, &m, sizeof (m),
+				   sp->fd);
 }
 
 static int
@@ -1878,10 +1862,7 @@ mq_send_del_segment_sapi_cb (u32 app_wrk_index, u64 segment_handle)
 
   m.segment_handle = segment_handle;
 
-  app_wrk_send_ctrl_evt (app_wrk, SESSION_CTRL_EVT_APP_DEL_SEGMENT, &m,
-			 sizeof (m));
-
-  return 0;
+  return app_wrk_send_ctrl_evt (app_wrk, SESSION_CTRL_EVT_APP_DEL_SEGMENT, &m, sizeof (m));
 }
 
 static session_cb_vft_t session_mq_sapi_cb_vft = {
@@ -2473,11 +2454,3 @@ session_api_hookup (vlib_main_t *vm)
 }
 
 VLIB_API_INIT_FUNCTION (session_api_hookup);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

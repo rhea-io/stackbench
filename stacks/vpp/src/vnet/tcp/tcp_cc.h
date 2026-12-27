@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef SRC_VNET_TCP_TCP_CC_H_
@@ -19,17 +9,16 @@
 #include <vnet/tcp/tcp_types.h>
 
 always_inline void
-tcp_cc_rcv_ack (tcp_connection_t * tc, tcp_rate_sample_t * rs)
+tcp_cc_rcv_ack (tcp_connection_t *tc, tcp_ack_ctx_t *ac)
 {
-  tc->cc_algo->rcv_ack (tc, rs);
+  tc->cc_algo->rcv_ack (tc, ac);
   tc->tsecr_last_ack = tc->rcv_opts.tsecr;
 }
 
 static inline void
-tcp_cc_rcv_cong_ack (tcp_connection_t * tc, tcp_cc_ack_t ack_type,
-		     tcp_rate_sample_t * rs)
+tcp_cc_rcv_cong_ack (tcp_connection_t *tc, tcp_cc_ack_t ack_type, tcp_ack_ctx_t *ac)
 {
-  tc->cc_algo->rcv_cong_ack (tc, ack_type, rs);
+  tc->cc_algo->rcv_cong_ack (tc, ack_type, ac);
 }
 
 static inline void
@@ -58,10 +47,35 @@ tcp_cc_undo_recovery (tcp_connection_t * tc)
 }
 
 static inline void
+tcp_cc_congestion_undo (tcp_connection_t *tc)
+{
+  tc->cwnd = clib_max (tc->cwnd, tc->prev_cwnd);
+  tc->ssthresh = clib_max (tc->ssthresh, tc->prev_ssthresh);
+  tcp_cc_undo_recovery (tc);
+  ASSERT (tc->rto_boff == 0);
+  TCP_EVT (TCP_EVT_CC_EVT, tc, 5);
+}
+
+static inline void
 tcp_cc_event (tcp_connection_t * tc, tcp_cc_event_t evt)
 {
   if (tc->cc_algo->event)
     tc->cc_algo->event (tc, evt);
+}
+
+static inline void
+tcp_cc_lost_sample (tcp_connection_t *tc, const tcp_bt_sample_t *bts)
+{
+  tcp_cc_loss_sample_t sample;
+
+  if (!tc->cc_algo->lost_sample)
+    return;
+
+  sample.tx_in_flight = bts->tx_in_flight;
+  sample.tx_lost = bts->tx_lost;
+  sample.bytes = bts->max_seq - bts->min_seq;
+  sample.flags = bts->flags;
+  tc->cc_algo->lost_sample (tc, &sample);
 }
 
 static inline u64
@@ -84,6 +98,49 @@ tcp_cc_data (tcp_connection_t * tc)
 }
 
 /**
+ * Record the end of a flight that permits congestion window growth.
+ *
+ * @param tc		TCP connection
+ * @param max_dequeue	TX fifo bytes at burst start, including outstanding data
+ */
+always_inline void
+tcp_cc_update_cwnd_limited (tcp_connection_t *tc, u32 max_dequeue)
+{
+  u32 outstanding;
+
+  /* Keep an expired marker close to snd_una across sequence wrap. */
+  if (seq_lt (tc->cwnd_limited_seq, tc->snd_una))
+    tc->cwnd_limited_seq = tc->snd_una;
+
+  /* A smaller receive window, rather than cwnd, constrained the sender. */
+  if (tc->cwnd > tc->snd_wnd)
+    return;
+
+  /* Queued data could fill cwnd, so a short flight reflects pacing or output
+   * scheduling rather than application-limited input. */
+  if (max_dequeue >= tc->cwnd)
+    tc->cwnd_limited_seq = tc->snd_nxt;
+  else
+    {
+      outstanding = tc->snd_nxt - tc->snd_una;
+
+      /* RFC 7661 allows standard slow-start growth once the sender has
+       * validated more than half of cwnd. Unsent data with less than one MSS
+       * of headroom also exhausts cwnd. */
+      if (outstanding >= tc->cwnd || (tcp_in_slowstart (tc) && outstanding > tc->cwnd / 2) ||
+	  (tc->cwnd - outstanding < tc->snd_mss && max_dequeue > outstanding))
+	tc->cwnd_limited_seq = tc->snd_nxt;
+    }
+}
+
+/** Return true if this ACK covers a flight that permits cwnd growth. */
+always_inline u8
+tcp_cc_is_cwnd_limited (const tcp_connection_t *tc, const tcp_ack_ctx_t *ac)
+{
+  return seq_lt (tc->snd_una - ac->bytes_acked, tc->cwnd_limited_seq);
+}
+
+/**
  * Register exiting cc algo type
  */
 void tcp_cc_algo_register (tcp_cc_algorithm_type_e type,
@@ -95,17 +152,6 @@ void tcp_cc_algo_register (tcp_cc_algorithm_type_e type,
 tcp_cc_algorithm_type_e tcp_cc_algo_new_type (const tcp_cc_algorithm_t * vft);
 tcp_cc_algorithm_t *tcp_cc_algo_get (tcp_cc_algorithm_type_e type);
 
-
-void newreno_rcv_cong_ack (tcp_connection_t * tc, tcp_cc_ack_t ack_type,
-			   tcp_rate_sample_t * rs);
-
+void newreno_rcv_cong_ack (tcp_connection_t *tc, tcp_cc_ack_t ack_type, tcp_ack_ctx_t *ac);
 
 #endif /* SRC_VNET_TCP_TCP_CC_H_ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

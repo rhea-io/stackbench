@@ -1,18 +1,8 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Doc.ai and/or its affiliates.
  * Copyright (c) 2015-2020 Jason A. Donenfeld <Jason@zx2c4.com>.
  * Copyright (c) 2019-2020 Matt Dunwoodie <ncon@noconroy.net>.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Copyright (c) 2026 Cisco and/or its affiliates.
  */
 
 #include <openssl/hmac.h>
@@ -60,10 +50,10 @@ static void noise_param_init (uint8_t[NOISE_HASH_LEN],
 			      uint8_t[NOISE_HASH_LEN],
 			      const uint8_t[NOISE_PUBLIC_KEY_LEN]);
 
-static void noise_msg_encrypt (vlib_main_t * vm, uint8_t *, uint8_t *, size_t,
-			       uint32_t key_idx, uint8_t[NOISE_HASH_LEN]);
-static bool noise_msg_decrypt (vlib_main_t * vm, uint8_t *, uint8_t *, size_t,
-			       uint32_t key_idx, uint8_t[NOISE_HASH_LEN]);
+static void noise_msg_encrypt (vlib_main_t *vm, uint8_t *, uint8_t *, size_t,
+			       vnet_crypto_ctx_t *ctx, uint8_t[NOISE_HASH_LEN]);
+static bool noise_msg_decrypt (vlib_main_t *vm, uint8_t *, uint8_t *, size_t,
+			       vnet_crypto_ctx_t *ctx, uint8_t[NOISE_HASH_LEN]);
 static void noise_msg_ephemeral (uint8_t[NOISE_HASH_LEN],
 				 uint8_t[NOISE_HASH_LEN],
 				 const uint8_t src[NOISE_PUBLIC_KEY_LEN]);
@@ -89,11 +79,13 @@ noise_local_set_private (noise_local_t * l,
 
 void
 noise_remote_init (vlib_main_t *vm, noise_remote_t *r, uint32_t peer_pool_idx,
-		   const uint8_t public[NOISE_PUBLIC_KEY_LEN],
-		   u32 noise_local_idx)
+		   const uint8_t preshared_key[NOISE_SYMMETRIC_KEY_LEN], bool preshared_key_set,
+		   const uint8_t public[NOISE_PUBLIC_KEY_LEN], u32 noise_local_idx)
 {
   clib_memset (r, 0, sizeof (*r));
   clib_memcpy (r->r_public, public, NOISE_PUBLIC_KEY_LEN);
+  if (preshared_key_set)
+    clib_memcpy (r->r_psk, preshared_key, NOISE_SYMMETRIC_KEY_LEN);
   clib_rwlock_init (&r->r_keypair_lock);
   r->r_peer_idx = peer_pool_idx;
   r->r_local_idx = noise_local_idx;
@@ -123,15 +115,11 @@ noise_create_initiation (vlib_main_t * vm, noise_remote_t * r,
 {
   noise_handshake_t *hs = &r->r_handshake;
   noise_local_t *l = noise_local_get (r->r_local_idx);
-  uint8_t _key[NOISE_SYMMETRIC_KEY_LEN] = { 0 };
-  uint32_t key_idx;
-  uint8_t *key;
+  uint8_t key[NOISE_SYMMETRIC_KEY_LEN] = { 0 };
+  vnet_crypto_ctx_t *ctx;
   int ret = false;
 
-  key_idx =
-    vnet_crypto_key_add (vm, VNET_CRYPTO_ALG_CHACHA20_POLY1305, _key,
-			 NOISE_SYMMETRIC_KEY_LEN);
-  key = vnet_crypto_get_key (key_idx)->data;
+  ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_CHACHA20_POLY1305);
 
   noise_param_init (hs->hs_ck, hs->hs_hash, r->r_public);
 
@@ -144,20 +132,21 @@ noise_create_initiation (vlib_main_t * vm, noise_remote_t * r,
   /* es */
   if (!noise_mix_dh (hs->hs_ck, key, hs->hs_e, r->r_public))
     goto error;
-  vnet_crypto_key_update (vm, key_idx);
+  if (!vnet_crypto_ctx_set_cipher_key (ctx, key, NOISE_SYMMETRIC_KEY_LEN))
+    goto error;
 
   /* s */
-  noise_msg_encrypt (vm, es, l->l_public, NOISE_PUBLIC_KEY_LEN, key_idx,
-		     hs->hs_hash);
+  noise_msg_encrypt (vm, es, l->l_public, NOISE_PUBLIC_KEY_LEN, ctx, hs->hs_hash);
 
   /* ss */
   if (!noise_mix_ss (hs->hs_ck, key, r->r_ss))
     goto error;
-  vnet_crypto_key_update (vm, key_idx);
+  if (!vnet_crypto_ctx_set_cipher_key (ctx, key, NOISE_SYMMETRIC_KEY_LEN))
+    goto error;
 
   /* {t} */
   noise_tai64n_now (ets);
-  noise_msg_encrypt (vm, ets, ets, NOISE_TIMESTAMP_LEN, key_idx, hs->hs_hash);
+  noise_msg_encrypt (vm, ets, ets, NOISE_TIMESTAMP_LEN, ctx, hs->hs_hash);
   noise_remote_handshake_index_drop (vm, r);
   hs->hs_state = CREATED_INITIATION;
   hs->hs_local_index = noise_remote_handshake_index_get (vm, r);
@@ -165,32 +154,25 @@ noise_create_initiation (vlib_main_t * vm, noise_remote_t * r,
   ret = true;
 error:
   wg_secure_zero_memory (key, NOISE_SYMMETRIC_KEY_LEN);
-  vnet_crypto_key_del (vm, key_idx);
+  vnet_crypto_ctx_destroy (vm, ctx);
   return ret;
 }
 
 bool
-noise_consume_initiation (vlib_main_t * vm, noise_local_t * l,
-			  noise_remote_t ** rp, uint32_t s_idx,
-			  uint8_t ue[NOISE_PUBLIC_KEY_LEN],
-			  uint8_t es[NOISE_PUBLIC_KEY_LEN +
-				     NOISE_AUTHTAG_LEN],
-			  uint8_t ets[NOISE_TIMESTAMP_LEN +
-				      NOISE_AUTHTAG_LEN])
+noise_consume_initiation (vlib_main_t *vm, noise_local_t *l, noise_remote_t **rp, bool with_cookie,
+			  uint32_t s_idx, uint8_t ue[NOISE_PUBLIC_KEY_LEN],
+			  uint8_t es[NOISE_PUBLIC_KEY_LEN + NOISE_AUTHTAG_LEN],
+			  uint8_t ets[NOISE_TIMESTAMP_LEN + NOISE_AUTHTAG_LEN])
 {
   noise_remote_t *r;
   noise_handshake_t hs;
-  uint8_t _key[NOISE_SYMMETRIC_KEY_LEN] = { 0 };
+  uint8_t key[NOISE_SYMMETRIC_KEY_LEN] = { 0 };
   uint8_t r_public[NOISE_PUBLIC_KEY_LEN] = { 0 };
   uint8_t timestamp[NOISE_TIMESTAMP_LEN] = { 0 };
-  u32 key_idx;
-  uint8_t *key;
+  vnet_crypto_ctx_t *ctx;
   int ret = false;
 
-  key_idx =
-    vnet_crypto_key_add (vm, VNET_CRYPTO_ALG_CHACHA20_POLY1305, _key,
-			 NOISE_SYMMETRIC_KEY_LEN);
-  key = vnet_crypto_get_key (key_idx)->data;
+  ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_CHACHA20_POLY1305);
 
   noise_param_init (hs.hs_ck, hs.hs_hash, l->l_public);
 
@@ -200,12 +182,12 @@ noise_consume_initiation (vlib_main_t * vm, noise_local_t * l,
   /* es */
   if (!noise_mix_dh (hs.hs_ck, key, l->l_private, ue))
     goto error;
-  vnet_crypto_key_update (vm, key_idx);
+  if (!vnet_crypto_ctx_set_cipher_key (ctx, key, NOISE_SYMMETRIC_KEY_LEN))
+    goto error;
 
   /* s */
 
-  if (!noise_msg_decrypt (vm, r_public, es,
-			  NOISE_PUBLIC_KEY_LEN + NOISE_AUTHTAG_LEN, key_idx,
+  if (!noise_msg_decrypt (vm, r_public, es, NOISE_PUBLIC_KEY_LEN + NOISE_AUTHTAG_LEN, ctx,
 			  hs.hs_hash))
     goto error;
 
@@ -216,11 +198,11 @@ noise_consume_initiation (vlib_main_t * vm, noise_local_t * l,
   /* ss */
   if (!noise_mix_ss (hs.hs_ck, key, r->r_ss))
     goto error;
-  vnet_crypto_key_update (vm, key_idx);
+  if (!vnet_crypto_ctx_set_cipher_key (ctx, key, NOISE_SYMMETRIC_KEY_LEN))
+    goto error;
 
   /* {t} */
-  if (!noise_msg_decrypt (vm, timestamp, ets,
-			  NOISE_TIMESTAMP_LEN + NOISE_AUTHTAG_LEN, key_idx,
+  if (!noise_msg_decrypt (vm, timestamp, ets, NOISE_TIMESTAMP_LEN + NOISE_AUTHTAG_LEN, ctx,
 			  hs.hs_hash))
     goto error;
   ;
@@ -237,7 +219,7 @@ noise_consume_initiation (vlib_main_t * vm, noise_local_t * l,
     goto error;
 
   /* Flood attack */
-  if (wg_birthdate_has_expired (r->r_last_init, REJECT_INTERVAL))
+  if (with_cookie || wg_birthdate_has_expired (r->r_last_init, REJECT_INTERVAL))
     r->r_last_init = vlib_time_now (vm);
   else
     goto error;
@@ -250,7 +232,7 @@ noise_consume_initiation (vlib_main_t * vm, noise_local_t * l,
 
 error:
   wg_secure_zero_memory (key, NOISE_SYMMETRIC_KEY_LEN);
-  vnet_crypto_key_del (vm, key_idx);
+  vnet_crypto_ctx_destroy (vm, ctx);
   wg_secure_zero_memory (&hs, sizeof (hs));
   return ret;
 }
@@ -261,16 +243,12 @@ noise_create_response (vlib_main_t * vm, noise_remote_t * r, uint32_t * s_idx,
 		       uint8_t en[0 + NOISE_AUTHTAG_LEN])
 {
   noise_handshake_t *hs = &r->r_handshake;
-  uint8_t _key[NOISE_SYMMETRIC_KEY_LEN] = { 0 };
+  uint8_t key[NOISE_SYMMETRIC_KEY_LEN] = { 0 };
   uint8_t e[NOISE_PUBLIC_KEY_LEN] = { 0 };
-  uint32_t key_idx;
-  uint8_t *key;
+  vnet_crypto_ctx_t *ctx;
   int ret = false;
 
-  key_idx =
-    vnet_crypto_key_add (vm, VNET_CRYPTO_ALG_CHACHA20_POLY1305, _key,
-			 NOISE_SYMMETRIC_KEY_LEN);
-  key = vnet_crypto_get_key (key_idx)->data;
+  ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_CHACHA20_POLY1305);
 
   if (hs->hs_state != CONSUMED_INITIATION)
     goto error;
@@ -291,11 +269,11 @@ noise_create_response (vlib_main_t * vm, noise_remote_t * r, uint32_t * s_idx,
 
   /* psk */
   noise_mix_psk (hs->hs_ck, hs->hs_hash, key, r->r_psk);
-  vnet_crypto_key_update (vm, key_idx);
+  if (!vnet_crypto_ctx_set_cipher_key (ctx, key, NOISE_SYMMETRIC_KEY_LEN))
+    goto error;
 
   /* {} */
-  noise_msg_encrypt (vm, en, NULL, 0, key_idx, hs->hs_hash);
-
+  noise_msg_encrypt (vm, en, NULL, 0, ctx, hs->hs_hash);
 
   hs->hs_state = CREATED_RESPONSE;
   hs->hs_local_index = noise_remote_handshake_index_get (vm, r);
@@ -304,7 +282,7 @@ noise_create_response (vlib_main_t * vm, noise_remote_t * r, uint32_t * s_idx,
   ret = true;
 error:
   wg_secure_zero_memory (key, NOISE_SYMMETRIC_KEY_LEN);
-  vnet_crypto_key_del (vm, key_idx);
+  vnet_crypto_ctx_destroy (vm, ctx);
   wg_secure_zero_memory (e, NOISE_PUBLIC_KEY_LEN);
   return ret;
 }
@@ -316,16 +294,12 @@ noise_consume_response (vlib_main_t * vm, noise_remote_t * r, uint32_t s_idx,
 {
   noise_local_t *l = noise_local_get (r->r_local_idx);
   noise_handshake_t hs;
-  uint8_t _key[NOISE_SYMMETRIC_KEY_LEN] = { 0 };
+  uint8_t key[NOISE_SYMMETRIC_KEY_LEN] = { 0 };
   uint8_t preshared_key[NOISE_PUBLIC_KEY_LEN] = { 0 };
-  uint32_t key_idx;
-  uint8_t *key;
+  vnet_crypto_ctx_t *ctx;
   int ret = false;
 
-  key_idx =
-    vnet_crypto_key_add (vm, VNET_CRYPTO_ALG_CHACHA20_POLY1305, _key,
-			 NOISE_SYMMETRIC_KEY_LEN);
-  key = vnet_crypto_get_key (key_idx)->data;
+  ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_CHACHA20_POLY1305);
 
   hs = r->r_handshake;
   clib_memcpy (preshared_key, r->r_psk, NOISE_SYMMETRIC_KEY_LEN);
@@ -346,12 +320,12 @@ noise_consume_response (vlib_main_t * vm, noise_remote_t * r, uint32_t s_idx,
 
   /* psk */
   noise_mix_psk (hs.hs_ck, hs.hs_hash, key, preshared_key);
-  vnet_crypto_key_update (vm, key_idx);
+  if (!vnet_crypto_ctx_set_cipher_key (ctx, key, NOISE_SYMMETRIC_KEY_LEN))
+    goto error;
 
   /* {} */
 
-  if (!noise_msg_decrypt
-      (vm, NULL, en, 0 + NOISE_AUTHTAG_LEN, key_idx, hs.hs_hash))
+  if (!noise_msg_decrypt (vm, NULL, en, 0 + NOISE_AUTHTAG_LEN, ctx, hs.hs_hash))
     goto error;
 
 
@@ -367,7 +341,7 @@ noise_consume_response (vlib_main_t * vm, noise_remote_t * r, uint32_t s_idx,
 error:
   wg_secure_zero_memory (&hs, sizeof (hs));
   wg_secure_zero_memory (key, NOISE_SYMMETRIC_KEY_LEN);
-  vnet_crypto_key_del (vm, key_idx);
+  vnet_crypto_ctx_destroy (vm, ctx);
   return ret;
 }
 
@@ -401,12 +375,12 @@ noise_remote_begin_session (vlib_main_t * vm, noise_remote_t * r)
     }
 
   kp.kp_valid = 1;
-  kp.kp_send_index = vnet_crypto_key_add (vm,
-					  VNET_CRYPTO_ALG_CHACHA20_POLY1305,
-					  key_send, NOISE_SYMMETRIC_KEY_LEN);
-  kp.kp_recv_index = vnet_crypto_key_add (vm,
-					  VNET_CRYPTO_ALG_CHACHA20_POLY1305,
-					  key_recv, NOISE_SYMMETRIC_KEY_LEN);
+  kp.send_ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_CHACHA20_POLY1305_ICV16_AAD0);
+  if (kp.send_ctx)
+    vnet_crypto_ctx_set_cipher_key (kp.send_ctx, key_send, NOISE_SYMMETRIC_KEY_LEN);
+  kp.recv_ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_CHACHA20_POLY1305_ICV16_AAD0);
+  if (kp.recv_ctx)
+    vnet_crypto_ctx_set_cipher_key (kp.recv_ctx, key_recv, NOISE_SYMMETRIC_KEY_LEN);
   kp.kp_local_index = hs->hs_local_index;
   kp.kp_remote_index = hs->hs_remote_index;
   kp.kp_birthdate = vlib_time_now (vm);
@@ -530,9 +504,8 @@ noise_remote_encrypt (vlib_main_t * vm, noise_remote_t * r, uint32_t * r_idx,
    * are passed back out to the caller through the provided data pointer. */
   *r_idx = kp->kp_remote_index;
 
-  wg_chacha20poly1305_calc (vm, src, srclen, dst, NULL, 0, *nonce,
-			    VNET_CRYPTO_OP_CHACHA20_POLY1305_ENC,
-			    kp->kp_send_index);
+  wg_chacha20poly1305_calc (vm, src, srclen, dst, NULL, 0, *nonce, VNET_CRYPTO_OP_TYPE_ENCRYPT,
+			    kp->send_ctx);
 
   /* If our values are still within tolerances, but we are approaching
    * the tolerances, we notify the caller with ESTALE that they should
@@ -703,25 +676,22 @@ noise_param_init (uint8_t ck[NOISE_HASH_LEN], uint8_t hash[NOISE_HASH_LEN],
 }
 
 static void
-noise_msg_encrypt (vlib_main_t * vm, uint8_t * dst, uint8_t * src,
-		   size_t src_len, uint32_t key_idx,
-		   uint8_t hash[NOISE_HASH_LEN])
+noise_msg_encrypt (vlib_main_t *vm, uint8_t *dst, uint8_t *src, size_t src_len,
+		   vnet_crypto_ctx_t *ctx, uint8_t hash[NOISE_HASH_LEN])
 {
   /* Nonce always zero for Noise_IK */
   wg_chacha20poly1305_calc (vm, src, src_len, dst, hash, NOISE_HASH_LEN, 0,
-			    VNET_CRYPTO_OP_CHACHA20_POLY1305_ENC, key_idx);
+			    VNET_CRYPTO_OP_TYPE_ENCRYPT, ctx);
   noise_mix_hash (hash, dst, src_len + NOISE_AUTHTAG_LEN);
 }
 
 static bool
-noise_msg_decrypt (vlib_main_t * vm, uint8_t * dst, uint8_t * src,
-		   size_t src_len, uint32_t key_idx,
-		   uint8_t hash[NOISE_HASH_LEN])
+noise_msg_decrypt (vlib_main_t *vm, uint8_t *dst, uint8_t *src, size_t src_len,
+		   vnet_crypto_ctx_t *ctx, uint8_t hash[NOISE_HASH_LEN])
 {
   /* Nonce always zero for Noise_IK */
-  if (!wg_chacha20poly1305_calc (vm, src, src_len, dst, hash, NOISE_HASH_LEN,
-				 0, VNET_CRYPTO_OP_CHACHA20_POLY1305_DEC,
-				 key_idx))
+  if (!wg_chacha20poly1305_calc (vm, src, src_len, dst, hash, NOISE_HASH_LEN, 0,
+				 VNET_CRYPTO_OP_TYPE_DECRYPT, ctx))
     return false;
   noise_mix_hash (hash, src, src_len);
   return true;
@@ -758,11 +728,3 @@ noise_tai64n_now (uint8_t output[NOISE_TIMESTAMP_LEN])
   clib_memcpy (output, &sec, sizeof (sec));
   clib_memcpy (output + sizeof (sec), &nsec, sizeof (nsec));
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

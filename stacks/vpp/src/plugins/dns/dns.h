@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef included_dns_h
@@ -198,8 +188,7 @@ void vnet_send_dns6_reply (vlib_main_t * vm, dns_main_t * dm,
 			   dns_pending_request_t * t, dns_cache_entry_t * ep,
 			   vlib_buffer_t * b0);
 
-u8 *vnet_dns_labels_to_name (u8 * label, u8 * full_text,
-			     u8 ** parse_from_here);
+u8 *vnet_dns_labels_to_name (u8 *label, u8 *full_text, u32 full_text_len, u8 **parse_from_here);
 
 void vnet_dns_create_resolver_process (vlib_main_t * vm, dns_main_t * dm);
 
@@ -232,11 +221,3 @@ extern int dns_resolve_name (u8 *name, dns_cache_entry_t **ep,
 			     dns_pending_request_t *t0,
 			     dns_resolve_name_t *rn);
 #endif /* included_dns_h */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

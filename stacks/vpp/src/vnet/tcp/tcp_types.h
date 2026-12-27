@@ -1,16 +1,6 @@
-/* Modified for StackBench; see upstream.json.
+/*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef SRC_VNET_TCP_TCP_TYPES_H_
@@ -91,12 +81,14 @@ typedef enum _tcp_timers
 #define TCP_ESTABLISH_TIME (60 * THZ)	/* Connection establish timeout */
 
 /** Connection configuration flags */
-#define foreach_tcp_cfg_flag 			\
-  _(RATE_SAMPLE, "Rate sampling")		\
-  _(NO_CSUM_OFFLOAD, "No csum offload")    	\
-  _(NO_TSO, "TSO off")				\
-  _(TSO, "TSO")					\
-  _(NO_ENDPOINT,"No endpoint")			\
+#define foreach_tcp_cfg_flag                                                                       \
+  _ (BYTE_TRACKER, "Byte tracker")                                                                 \
+  _ (NO_CSUM_OFFLOAD, "No csum offload")                                                           \
+  _ (NO_TSO, "TSO off")                                                                            \
+  _ (TSO, "TSO")                                                                                   \
+  _ (NO_ENDPOINT, "No endpoint")                                                                   \
+  _ (TRACKED, "Tracked connection")                                                                \
+  _ (RACK, "RACK")
 
 typedef enum tcp_cfg_flag_bits_
 {
@@ -115,22 +107,21 @@ typedef enum tcp_cfg_flag_
 } tcp_cfg_flags_e;
 
 /** TCP connection flags */
-#define foreach_tcp_connection_flag             \
-  _(SNDACK, "Send ACK")                         \
-  _(FINSNT, "FIN sent")				\
-  _(RECOVERY, "Recovery")                    	\
-  _(FAST_RECOVERY, "Fast Recovery")		\
-  _(DCNT_PENDING, "Disconnect pending")		\
-  _(HALF_OPEN_DONE, "Half-open completed")	\
-  _(FINPNDG, "FIN pending")			\
-  _(RXT_PENDING, "Retransmit pending")		\
-  _(FRXT_FIRST, "Retransmit first")		\
-  _(DEQ_PENDING, "Dequeue pending ")		\
-  _(PSH_PENDING, "PSH pending")			\
-  _(FINRCVD, "FIN received")			\
-  _(ZERO_RWND_SENT, "Zero RWND sent")		\
-  _(HALF_CLOSED, "Half-closed by app")		\
-  _(CLEANUP_ON_CLOSE, "Cleanup on app close")	\
+#define foreach_tcp_connection_flag                                                                \
+  _ (SNDACK, "Send ACK")                                                                           \
+  _ (FINSNT, "FIN sent")                                                                           \
+  _ (RECOVERY, "Recovery")                                                                         \
+  _ (FAST_RECOVERY, "Fast Recovery")                                                               \
+  _ (DCNT_PENDING, "Disconnect pending")                                                           \
+  _ (HALF_OPEN_DONE, "Half-open completed")                                                        \
+  _ (FINPNDG, "FIN pending")                                                                       \
+  _ (RXT_PENDING, "Retransmit pending")                                                            \
+  _ (FRXT_FIRST, "Retransmit first")                                                               \
+  _ (DEQ_PENDING, "Dequeue pending ")                                                              \
+  _ (PSH_PENDING, "PSH pending")                                                                   \
+  _ (FINRCVD, "FIN received")                                                                      \
+  _ (ZERO_RWND_SENT, "Zero RWND sent")                                                             \
+  _ (TLP_PENDING, "TLP outcome pending")
 
 typedef enum tcp_connection_flag_bits_
 {
@@ -150,6 +141,7 @@ typedef enum tcp_connection_flag_
 
 #define TCP_SCOREBOARD_TRACE (0)
 #define TCP_MAX_SACK_BLOCKS 255	/**< Max number of SACK blocks stored */
+#define TCP_MAX_DSACK_RXT_RANGES    64	/**< Max retransmit ranges retained for D-SACK */
 #define TCP_INVALID_SACK_HOLE_INDEX ((u32)~0)
 #define TCP_MAX_SACK_REORDER 300
 
@@ -162,14 +154,50 @@ typedef struct _scoreboard_trace_elt
   u32 group;
 } scoreboard_trace_elt_t;
 
+typedef struct tcp_rxt_range_
+{
+  u32 start;  /**< Start sequence number */
+  u32 end;    /**< End sequence number */
+  u8 is_lost; /**< Range is considered lost */
+} tcp_rxt_range_t;
+
 typedef struct _sack_scoreboard_hole
 {
+  union
+  {
+    tcp_rxt_range_t range; /**< Retransmission range */
+    struct
+    {
+      u32 start;
+      u32 end;
+      u8 is_lost;
+    };
+  };
   u32 next;		/**< Index for next entry in linked list */
   u32 prev;		/**< Index for previous entry in linked list */
-  u32 start;		/**< Start sequence number */
-  u32 end;		/**< End sequence number */
-  u8 is_lost;		/**< Mark hole as lost */
 } sack_scoreboard_hole_t;
+
+STATIC_ASSERT (STRUCT_OFFSET_OF (sack_scoreboard_hole_t, range.start) ==
+		 STRUCT_OFFSET_OF (sack_scoreboard_hole_t, start),
+	       "scoreboard range and start offsets must match");
+STATIC_ASSERT (STRUCT_OFFSET_OF (sack_scoreboard_hole_t, range.end) ==
+		 STRUCT_OFFSET_OF (sack_scoreboard_hole_t, end),
+	       "scoreboard range and end offsets must match");
+STATIC_ASSERT (STRUCT_OFFSET_OF (sack_scoreboard_hole_t, range.is_lost) ==
+		 STRUCT_OFFSET_OF (sack_scoreboard_hole_t, is_lost),
+	       "scoreboard range and is_lost offsets must match");
+
+typedef enum tcp_scoreboard_flag_
+{
+  TCP_DSACK_INELIGIBLE = 1,
+  TCP_DSACK_UNDO_DISABLED = 1 << 1,
+  TCP_DSACK_RXT_OVERFLOW = 1 << 2,
+  TCP_DSACK_HISTORY = 1 << 3,
+  TCP_DSACK_RXT_ACTIVE = 1 << 4,
+  TCP_SCOREBOARD_F_RENEGING = 1 << 5,
+} __clib_packed tcp_scoreboard_flag_t;
+
+STATIC_ASSERT_SIZEOF (tcp_scoreboard_flag_t, 1);
 
 typedef struct _sack_scoreboard
 {
@@ -177,17 +205,13 @@ typedef struct _sack_scoreboard
   u32 head;				/**< Index of first entry */
   u32 tail;				/**< Index of last entry */
   u32 sacked_bytes;			/**< Number of bytes sacked in sb */
-  u32 last_sacked_bytes;		/**< Number of bytes last sacked */
-  u32 last_bytes_delivered;		/**< Sack bytes delivered to app */
-  u32 rxt_sacked;			/**< Rxt bytes last delivered */
   u32 high_sacked;			/**< Highest byte sacked (fack) */
   u32 high_rxt;				/**< Highest retransmitted sequence */
   u32 rescue_rxt;			/**< Rescue sequence number */
   u32 lost_bytes;			/**< Bytes lost as per RFC6675 */
-  u32 last_lost_bytes;			/**< Number of bytes last lost */
   u32 cur_rxt_hole;			/**< Retransmitting from this hole */
   u32 reorder;				/**< Estimate of segment reordering */
-  u8 is_reneging;			/**< Flag set if peer is reneging*/
+  tcp_scoreboard_flag_t flags;		/**< Scoreboard and D-SACK state */
 
 #if TCP_SCOREBOARD_TRACE
   scoreboard_trace_elt_t *trace;
@@ -195,7 +219,74 @@ typedef struct _sack_scoreboard
 
 } sack_scoreboard_t;
 
+static_always_inline u8
+tcp_scoreboard_is_reneging (const sack_scoreboard_t *sb)
+{
+  return (sb->flags & TCP_SCOREBOARD_F_RENEGING) != 0;
+}
+
+#define TCP_DSACK_RXT_INVALID_INDEX ((u32) ~0)
+
+/** Retransmitted byte range retained for conservative D-SACK undo. */
+typedef struct tcp_dsack_rxt_
+{
+  union
+  {
+    struct
+    {
+      u32 start;
+      u32 end;
+      u32 next;
+    };
+    /* Pool element zero stores active-range metadata. */
+    struct
+    {
+      u32 head;
+      u32 tail;
+      u32 history_start;
+    };
+  };
+} tcp_dsack_rxt_t;
+
+typedef enum tcp_ack_flag_
+{
+  TCP_ACK_F_DUPACK = 1,
+  TCP_ACK_F_DSACK = 1 << 1,
+  TCP_ACK_F_DSACK_SPURIOUS = 1 << 2,
+  TCP_ACK_F_EIFEL_SPURIOUS = 1 << 3,
+  TCP_ACK_F_SACK = 1 << 4,
+  TCP_ACK_F_DETECT_LOSS = 1 << 5,
+  TCP_ACK_F_DSACK_MATCHED = 1 << 6,
+  TCP_ACK_F_REO_WND_UPDATED = 1 << 7,
+  TCP_ACK_F_TLP_RECOVERY = 1 << 8,
+  TCP_ACK_F_REPEATED = 1 << 9,
+  TCP_ACK_F_TLP_DSACK = 1 << 10,
+  TCP_ACK_F_SPURIOUS = TCP_ACK_F_DSACK_SPURIOUS | TCP_ACK_F_EIFEL_SPURIOUS,
+} __clib_packed tcp_ack_flag_t;
+
 #define TCP_BTS_INVALID_INDEX	((u32)~0)
+
+typedef struct
+{
+  u32 next;
+  u32 prev;
+} tcp_bt_tx_link_t;
+
+/** Optional index of byte-tracker samples ordered by transmission time.
+ *
+ * For a connection that requires transmit ordering from initialization, a
+ * null links vector means no retransmission has required building the
+ * index and the byte tracker's sequence list is also in transmission order.
+ * Once built, the index tracks non-SACKed samples unless a consumer
+ * explicitly removes them, and its storage remains allocated until byte
+ * tracker cleanup.
+ */
+typedef struct
+{
+  tcp_bt_tx_link_t *links;
+  u32 head;
+  u32 tail;
+} tcp_bt_tx_order_t;
 
 typedef enum tcp_bts_flags_
 {
@@ -203,6 +294,9 @@ typedef enum tcp_bts_flags_
   TCP_BTS_IS_APP_LIMITED = 1 << 1,
   TCP_BTS_IS_SACKED = 1 << 2,
   TCP_BTS_IS_RXT_LOST = 1 << 3,
+  TCP_BTS_IS_DELIVERED = 1 << 4,
+  TCP_BTS_IS_LOST = 1 << 5,
+  TCP_BTS_TX_LOST = 1 << 6,
 } __clib_packed tcp_bts_flags_t;
 
 typedef struct tcp_bt_sample_
@@ -215,26 +309,56 @@ typedef struct tcp_bt_sample_
   f64 delivered_time;		/**< Delivered time when sample taken */
   f64 tx_time;			/**< Transmit time for the burst */
   f64 first_tx_time;		/**< Connection first tx time at tx */
-  u64 tx_in_flight;		/**< In flight at tx time */
+  u64 tx_in_flight;		/**< In flight immediately after tx */
   u64 tx_lost;			/**< Lost at tx time */
   tcp_bts_flags_t flags;	/**< Sample flag */
 } tcp_bt_sample_t;
 
-typedef struct tcp_rate_sample_
+typedef struct
 {
+  u64 tx_in_flight;	 /**< In flight immediately after transmit */
+  u64 tx_lost;		 /**< Lifetime loss at transmit */
+  u32 bytes;		 /**< Bytes newly marked lost */
+  tcp_bts_flags_t flags; /**< Transmit sample flags */
+} tcp_cc_loss_sample_t;
+
+typedef struct tcp_ack_ctx_
+{
+  /* Feedback updated while processing every ACK */
+  u32 bytes_acked;	    /**< Bytes cumulatively acknowledged now */
+  u32 acked_and_sacked;	    /**< Bytes acked + sacked now */
+  u32 last_sacked_bytes;    /**< Number of bytes newly sacked */
+  u32 last_bytes_delivered; /**< Previously delivered bytes acked/sacked now */
+  u32 rxt_sacked;	    /**< Retransmitted bytes newly delivered */
+  u32 last_lost;	    /**< Bytes lost now */
+  tcp_ack_flag_t ack_flags; /**< Flags describing the current ACK */
+  tcp_bts_flags_t flags;    /**< Rate sample flags from bt sample */
+
+  /* Delivery-rate sample populated only when byte tracking is enabled */
   u64 prior_delivered;		/**< Delivered of sample used for rate, i.e.,
 				     total bytes delivered at prior_time */
   f64 prior_time;		/**< Delivered time of sample used for rate */
   f64 interval_time;		/**< Time to ack the bytes delivered */
   f64 rtt_time;			/**< RTT for sample */
-  u64 tx_in_flight;		/**< In flight at (re)transmit time */
+  u64 tx_in_flight;		/**< In flight immediately after (re)transmit */
   u64 tx_lost;			/**< Lost over interval */
   u32 delivered;		/**< Bytes delivered in interval_time */
-  u32 acked_and_sacked;		/**< Bytes acked + sacked now */
-  u32 last_lost;		/**< Bytes lost now */
   u32 lost;			/**< Number of bytes lost over interval */
-  tcp_bts_flags_t flags;	/**< Rate sample flags from bt sample */
-} tcp_rate_sample_t;
+} tcp_ack_ctx_t;
+
+static_always_inline void
+tcp_scoreboard_set_reneging (sack_scoreboard_t *sb, u8 is_reneging, tcp_ack_ctx_t *ac)
+{
+  is_reneging = is_reneging != 0;
+  sb->flags = (sb->flags & ~TCP_SCOREBOARD_F_RENEGING) | (is_reneging * TCP_SCOREBOARD_F_RENEGING);
+  if (is_reneging)
+    {
+      /* Retracted SACK evidence makes D-SACK undo ambiguous. */
+      sb->flags |= TCP_DSACK_INELIGIBLE;
+      if (ac)
+	ac->ack_flags &= ~(TCP_ACK_F_DSACK_SPURIOUS | TCP_ACK_F_DSACK_MATCHED);
+    }
+}
 
 typedef struct tcp_byte_tracker_
 {
@@ -243,13 +367,19 @@ typedef struct tcp_byte_tracker_
   u32 head;			/**< Head of samples linked list */
   u32 tail;			/**< Tail of samples linked list */
   u32 last_ooo;			/**< Cached last ooo sample */
+  u32 cur_rxt;			/**< Current retransmission sample */
+  u32 cur_rxt_end;		/**< Cached range end; mutations reset to high_rxt */
+  u32 sack_loss_high;		/**< Upper edge of SACK-derived lost prefix */
+  f64 min_rtt;			/**< Minimum RTT observed by rate sampling */
+  tcp_bt_tx_order_t tx_order;	/**< Optional transmission-order index */
 } tcp_byte_tracker_t;
 
 typedef enum _tcp_cc_algorithm_type
 {
   TCP_CC_NEWRENO,
   TCP_CC_CUBIC,
-  TCP_CC_LAST = TCP_CC_CUBIC
+  TCP_CC_BBR,
+  TCP_CC_LAST = TCP_CC_BBR
 } tcp_cc_algorithm_type_e;
 
 typedef struct _tcp_cc_algorithm tcp_cc_algorithm_t;
@@ -258,7 +388,8 @@ typedef enum _tcp_cc_ack_t
 {
   TCP_CC_ACK,
   TCP_CC_DUPACK,
-  TCP_CC_PARTIALACK
+  TCP_CC_PARTIALACK,
+  TCP_CC_TLP_RECOVERY,
 } tcp_cc_ack_t;
 
 typedef enum tcp_cc_event_
@@ -318,6 +449,7 @@ typedef struct _tcp_connection
   u32 tsval_recent;		/**< Last timestamp received */
   u32 tsval_recent_age;		/**< When last updated tstamp_recent*/
   u32 timestamp_delta;		/**< Offset for timestamp */
+  u32 snd_wnd_max;		/**< RFC 5961 MAX.SND.WND */
   tcp_options_t snd_opts;	/**< Tx options for connection */
   tcp_options_t rcv_opts;	/**< Rx options for connection */
 
@@ -332,18 +464,18 @@ typedef struct _tcp_connection
 
   /* Congestion control */
   u32 cwnd;		/**< Congestion window */
+  u32 cwnd_limited_seq; /**< End of last flight eligible for cwnd growth */
   u32 cwnd_acc_bytes;	/**< Bytes accumulated for cwnd increment */
   u32 ssthresh;		/**< Slow-start threshold */
   u32 prev_ssthresh;	/**< ssthresh before congestion */
   u32 prev_cwnd;	/**< ssthresh before congestion */
-  u32 bytes_acked;	/**< Bytes acknowledged by current segment */
   u32 burst_acked;	/**< Bytes acknowledged in current burst */
   u32 snd_rxt_bytes;	/**< Retransmitted bytes during current cc event */
   u32 snd_rxt_ts;	/**< Timestamp when first packet is retransmitted */
   u32 prr_delivered;	/**< RFC6937 bytes delivered during current event */
   u32 prr_start;	/**< snd_una when prr starts */
   u32 rxt_delivered;	/**< Rxt bytes delivered during current cc event */
-  u32 rxt_head;		/**< snd_una last time we re rxted the head */
+  u32 prev_prr_delivered; /**< prr_delivered snapshot at last prr send */
   u32 tsecr_last_ack;	/**< Timestamp echoed to us in last healthy ACK */
   u32 snd_congestion;	/**< snd_nxt when congestion is detected */
   u32 tx_fifo_size;	/**< Tx fifo size. Used to constrain cwnd */
@@ -381,13 +513,19 @@ typedef struct _tcp_connection
 
   tcp_errors_t errors;	/**< Soft connection errors */
 
+  union
+  {
+    tcp_dsack_rxt_t *dsack_rxt; /**< Active retransmit ranges for D-SACK undo */
+    u32 dsack_history_start;	/**< Lower sequence bound for retired history */
+  };
+  u32 dsack_pending_bytes; /**< Retransmit bytes without D-SACK evidence */
+
   u32 iss;		/**< initial sent sequence */
   u32 irs;		/**< initial remote sequence */
   f64 start_ts;		/**< Timestamp when connection initialized */
   u32 last_fib_check;	/**< Last time we checked fib route for peer */
   u16 mss;		/**< Our max seg size that includes options */
   u32 ipv6_flow_label;	/**< flow label for ipv6 header */
-  f64 fin_rxt_limit;	/**< When our FIN's backoff reaches the limit */
 
 #define rst_state snd_wl1
 } tcp_connection_t;
@@ -395,18 +533,21 @@ typedef struct _tcp_connection
 struct _tcp_cc_algorithm
 {
   const char *name;
-  uword (*unformat_cfg) (unformat_input_t * input);
-  void (*init) (tcp_connection_t * tc);
+  format_function_t *format;
+  uword (*unformat_cfg) (unformat_input_t *input);
+  int (*init) (tcp_connection_t *tc);
   void (*cleanup) (tcp_connection_t * tc);
-  void (*rcv_ack) (tcp_connection_t * tc, tcp_rate_sample_t *rs);
-  void (*rcv_cong_ack) (tcp_connection_t * tc, tcp_cc_ack_t ack,
-			tcp_rate_sample_t *rs);
+  void (*rcv_ack) (tcp_connection_t *tc, tcp_ack_ctx_t *ac);
+  void (*rcv_cong_ack) (tcp_connection_t *tc, tcp_cc_ack_t ack, tcp_ack_ctx_t *ac);
   void (*congestion) (tcp_connection_t * tc);
   void (*loss) (tcp_connection_t * tc);
   void (*recovered) (tcp_connection_t * tc);
   void (*undo_recovery) (tcp_connection_t * tc);
   void (*event) (tcp_connection_t *tc, tcp_cc_event_t evt);
+  void (*lost_sample) (tcp_connection_t *tc, const tcp_cc_loss_sample_t *sample);
   u64 (*get_pacing_rate) (tcp_connection_t *tc);
+  /* Optional paced fast-recovery send-space override. */
+  u32 (*get_recovery_snd_space) (tcp_connection_t *tc);
 };
 
 #define tcp_fastrecovery_on(tc) (tc)->flags |= TCP_CONN_FAST_RECOVERY
@@ -438,6 +579,8 @@ tcp_cong_recovery_off (tcp_connection_t * tc)
 #define tcp_zero_rwnd_sent(tc) ((tc)->flags & TCP_CONN_ZERO_RWND_SENT)
 #define tcp_zero_rwnd_sent_on(tc) (tc)->flags |= TCP_CONN_ZERO_RWND_SENT
 #define tcp_zero_rwnd_sent_off(tc) (tc)->flags &= ~TCP_CONN_ZERO_RWND_SENT
+
+#define tcp_dsack_has_history(tc) (((tc)->sack_sb.flags & TCP_DSACK_HISTORY) != 0)
 
 always_inline tcp_connection_t *
 tcp_get_connection_from_transport (transport_connection_t * tconn)
@@ -476,11 +619,3 @@ tcp_get_connection_from_transport (transport_connection_t * tconn)
 typedef tw_timer_wheel_tcp_twsl_t tcp_timer_wheel_t;
 
 #endif /* SRC_VNET_TCP_TCP_TYPES_H_ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

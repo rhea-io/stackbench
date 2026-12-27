@@ -148,7 +148,11 @@ examples:
    test_ip4.py and all test functions named 'test_icmp_error' in all files
 """
 parser.add_argument(
-    "--filter", action="store", metavar="FILTER_EXPRESSION", help=filter_help_string
+    "--filter",
+    action="store",
+    default="",
+    metavar="FILTER_EXPRESSION",
+    help=filter_help_string,
 )
 
 skip_filter_help_string = """\
@@ -162,8 +166,18 @@ except this one one has the effect to skip the tests that match it.
 parser.add_argument(
     "--skip-filter",
     action="store",
+    default="",
     metavar="SKIP_FILTER_EXPR",
     help=skip_filter_help_string,
+)
+
+parser.add_argument(
+    "--list",
+    action="store_true",
+    default=False,
+    help="explain which tests the --filter expression selects (per-selector "
+    "match kind + resolved file/class/function names + the concrete tests), "
+    "then exit without building or running anything",
 )
 
 default_retries = 0
@@ -216,7 +230,13 @@ parser.add_argument(
 parser.add_argument(
     "--sanity", action="store_true", help="perform sanity vpp run before running tests"
 )
-parser.add_argument("--api-preload", action="store_true", help="preload API files")
+parser.add_argument(
+    "--api-preload",
+    action=argparse.BooleanOptionalAction,
+    default=True,
+    help="parse the API once before forking workers so they inherit it "
+    "via copy-on-write instead of each re-parsing it",
+)
 
 parser.add_argument(
     "--force-foreground",
@@ -349,6 +369,23 @@ parser.add_argument(
     help="max cpus used by vpp",
 )
 
+parser.add_argument(
+    "--use-smt",
+    action="store_true",
+    default=False,
+    help="allow VPP threads to share physical cores with each other by "
+    "allocating logical CPUs (hyperthread siblings) instead of whole "
+    "physical cores; relaxes core isolation to pack more suites onto an "
+    "SMT box",
+)
+
+parser.add_argument(
+    "--vpp-opt-deps-library-path",
+    action="store",
+    default=None,
+    help="path to vpp-opt-deps library directory",
+)
+
 variant_help_string = """\
 specify which march node variant to unit test
   e.g. --variant=skx - test the skx march variants
@@ -477,12 +514,55 @@ if config.failed_dir is None:
 available_cpus = psutil.Process().cpu_affinity()
 num_cpus = len(available_cpus)
 
+
+def _physical_cores(cpus):
+    """Group the given logical CPUs by the physical core that backs them.
+
+    Returns a list of cores, each a list of the sibling logical CPU ids that
+    share one physical core, lowest id first - so core[0] is the core's primary
+    thread. Cores keep first-seen order. Falls back to one logical CPU per core
+    (each a single-element list) when topology is unavailable, which makes the
+    rest of the framework collapse to plain logical-CPU allocation.
+    """
+    cores = {}
+    order = []
+    for cpu in cpus:
+        topo = f"/sys/devices/system/cpu/cpu{cpu}/topology"
+        try:
+            with open(f"{topo}/physical_package_id") as f:
+                package = f.read()
+            with open(f"{topo}/core_id") as f:
+                core = f.read()
+        except OSError:
+            return [[cpu] for cpu in cpus]
+        key = (package, core)
+        if key not in cores:
+            cores[key] = []
+            order.append(key)
+        cores[key].append(cpu)
+    return [sorted(cores[key]) for key in order]
+
+
+if config.use_smt:
+    # Relaxed allocation: hand out every logical CPU as its own single-cpu
+    # "core". This collapses the framework to plain logical-CPU allocation, so
+    # VPP threads may land on hyperthread siblings of one another - the same
+    # behaviour we fall back to when topology is unreadable or SMT is off.
+    physical_cores = [[cpu] for cpu in available_cpus]
+else:
+    physical_cores = _physical_cores(available_cpus)
+num_physical_cpus = len(physical_cores)
+
 if config.max_vpp_cpus == "auto":
     max_vpp_cpus = num_cpus
 elif config.max_vpp_cpus > 0:
     max_vpp_cpus = min(config.max_vpp_cpus, num_cpus)
 else:
     max_vpp_cpus = num_cpus
+
+# Core-unit analog of max_vpp_cpus: each VPP thread occupies one whole physical
+# core, so the per-suite core cap mirrors the historical per-suite cpu cap.
+max_vpp_cores = min(max_vpp_cpus, num_physical_cpus)
 
 if not config.skip_netns_tests:
     if not can_create_namespaces():

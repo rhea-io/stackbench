@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2018 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef included_vlib_log_h
@@ -56,7 +46,8 @@ typedef struct
   vlib_log_level_t level;
   // level of log messages sent to syslog for this subclass
   vlib_log_level_t syslog_level;
-  // flag saying whether this subclass is logged to syslog
+  // level of log messages sent to /dev/kmsg for this subclass
+  vlib_log_level_t kmsg_level;
   f64 last_event_timestamp;
   int last_sec_count;
   int is_throttling;
@@ -74,6 +65,7 @@ typedef struct
 {
   vlib_log_level_t level;
   vlib_log_level_t syslog_level;
+  vlib_log_level_t kmsg_level;
   int rate_limit;
   char *name;
 } vlib_log_class_config_t;
@@ -86,6 +78,7 @@ typedef struct vlib_log_registration
   vlib_log_class_t class;
   vlib_log_level_t default_level;
   vlib_log_level_t default_syslog_level;
+  vlib_log_level_t default_kmsg_level;
 
   /* next */
   struct vlib_log_registration *next;
@@ -101,8 +94,11 @@ typedef struct
   int default_rate_limit;
   int default_log_level;
   int default_syslog_log_level;
+  int default_kmsg_log_level;
   int unthrottle_time;
   u32 max_class_name_length;
+
+  FILE *kmsg_filp;
 
   /* time zero */
   struct timeval time_zero_timeval;
@@ -126,6 +122,8 @@ vlib_log_register_class_rate_limit (char *class, char *subclass,
 				    u32 rate_limit);
 void vlib_log (vlib_log_level_t level, vlib_log_class_t class, char *fmt,
 	       ...);
+void vlib_log_va (vlib_log_level_t level, vlib_log_class_t class, char *fmt,
+		  va_list *va);
 int last_log_entry ();
 u8 *format_vlib_log_class (u8 * s, va_list * args);
 u8 *format_vlib_log_level (u8 * s, va_list * args);
@@ -138,18 +136,6 @@ u8 *format_vlib_log_level (u8 * s, va_list * args);
 #define vlib_log_notice(...) vlib_log(VLIB_LOG_LEVEL_NOTICE, __VA_ARGS__)
 #define vlib_log_info(...) vlib_log(VLIB_LOG_LEVEL_INFO, __VA_ARGS__)
 #define vlib_log_debug(...) vlib_log(VLIB_LOG_LEVEL_DEBUG, __VA_ARGS__)
-
-#define VLIB_REGISTER_LOG_CLASS(x,...) \
-__VA_ARGS__ vlib_log_class_registration_t x; \
-static void __clib_constructor			\
-__vlib_add_log_registration_##x (void)		\
-  {						\
-    vlib_log_main_t * lm = &log_main;		\
-    x.next = lm->registrations;			\
-    x.class = ~0;				\
-    lm->registrations = &x;			\
-  }						\
-__VA_ARGS__  vlib_log_class_registration_t x
 
 static_always_inline vlib_log_class_data_t *
 vlib_log_get_class_data (vlib_log_class_t ci)
@@ -165,6 +151,34 @@ vlib_log_get_subclass_data (vlib_log_class_t ci)
   return vec_elt_at_index (c->subclasses, (ci & 0xffff));
 }
 
+static_always_inline void
+__vlib_register_log_class_helper (vlib_log_class_registration_t *r)
+{
+  vlib_log_main_t *lm = &log_main;
+  r->next = lm->registrations;
+  r->class = ~0;
+  lm->registrations = r;
+  if (lm->time_zero_timeval.tv_sec)
+    {
+      r->class = vlib_log_register_class (r->class_name, r->subclass_name);
+      if (r->default_level)
+	vlib_log_get_subclass_data (r->class)->level = r->default_level;
+      if (r->default_syslog_level)
+	vlib_log_get_subclass_data (r->class)->syslog_level =
+	  r->default_syslog_level;
+      if (r->default_kmsg_level)
+	vlib_log_get_subclass_data (r->class)->kmsg_level = r->default_kmsg_level;
+    }
+}
+
+#define VLIB_REGISTER_LOG_CLASS(x, ...)                                       \
+  __VA_ARGS__ vlib_log_class_registration_t x;                                \
+  static void __clib_constructor __vlib_add_log_registration_##x (void)       \
+  {                                                                           \
+    __vlib_register_log_class_helper (&x);                                    \
+  }                                                                           \
+  __VA_ARGS__ vlib_log_class_registration_t x
+
 static_always_inline int
 vlib_log_is_enabled (vlib_log_level_t level, vlib_log_class_t class)
 {
@@ -176,15 +190,10 @@ vlib_log_is_enabled (vlib_log_level_t level, vlib_log_class_t class)
   if (level <= sc->syslog_level && sc->syslog_level != VLIB_LOG_LEVEL_DISABLED)
     return 1;
 
+  if (level <= sc->kmsg_level && sc->kmsg_level != VLIB_LOG_LEVEL_DISABLED)
+    return 1;
+
   return 0;
 }
 
 #endif /* included_vlib_log_h */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

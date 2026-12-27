@@ -1,17 +1,8 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2011-2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 /**
  * @file
  * @brief LLDP packet generation implementation
@@ -140,13 +131,12 @@ lldp_add_mgmt_addr (const lldp_intf_t * n, const vnet_hw_interface_t * hw,
          address is sent in one TLV.
        */
 
-      lldp_build_mgmt_addr_tlv (t0p, 1,	/* address subtype: Ipv4 */
-				6,	/* address string length */
-				hw->hw_address,	/* address */
-				hw->hw_if_index,	/* if index */
-				vec_len (n->mgmt_oid),	/* OID length */
-				n->mgmt_oid);	/* OID */
-      return;
+      lldp_build_mgmt_addr_tlv (t0p, 6,		       /* address subtype: 802 MAC */
+				6,		       /* address string length */
+				hw->hw_address,	       /* address */
+				hw->hw_if_index,       /* if index */
+				vec_len (n->mgmt_oid), /* OID length */
+				n->mgmt_oid);	       /* OID */
     }
 
   if (len_ip4)
@@ -299,11 +289,3 @@ lldp_template_init (vlib_main_t * vm)
 }
 
 VLIB_INIT_FUNCTION (lldp_template_init);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

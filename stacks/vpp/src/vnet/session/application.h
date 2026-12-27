@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef SRC_VNET_SESSION_APPLICATION_H_
@@ -132,7 +122,7 @@ typedef struct application_
   u32 app_index;
 
   /** Flags */
-  u32 flags;
+  app_options_flags_t flags;
 
   /** Callbacks: shoulder-taps for the server/client */
   session_cb_vft_t cb_fns;
@@ -151,13 +141,6 @@ typedef struct application_
 
   u16 proxied_transports;
 
-  /** Preferred tls engine */
-  u8 tls_engine;
-
-  /** quic initialization vector */
-  char quic_iv[17];
-  u8 quic_iv_set;
-
   /** Segment where rx mqs were allocated */
   fifo_segment_t rx_mqs_segment;
 
@@ -169,7 +152,33 @@ typedef struct application_
 
   /** collector index, if any */
   u32 evt_collector_index;
+
+  /* collector session filter, if any */
+  uword *evt_collector_session_filter;
+
+  /** app crypto state */
+  app_crypto_ctx_t crypto_ctx;
 } application_t;
+
+static inline app_crypto_ctx_t *
+app_crypto_ctx_get (application_t *app)
+{
+  return &app->crypto_ctx;
+}
+
+static inline app_crypto_wrk_t *
+app_crypto_wrk_get (application_t *app, clib_thread_index_t thread_index)
+{
+  return vec_elt_at_index (app->crypto_ctx.wrk, thread_index);
+}
+
+static inline app_crypto_ca_trust_t *
+app_get_crypto_ca_trust (application_t *app, u32 ca_trust_index)
+{
+  if (pool_is_free_index (app->crypto_ctx.ca_trust_stores, ca_trust_index))
+    return 0;
+  return pool_elt_at_index (app->crypto_ctx.ca_trust_stores, ca_trust_index);
+}
 
 typedef struct app_rx_mq_handle_
 {
@@ -214,19 +223,18 @@ typedef struct app_main_
   uword *app_by_name;
 
   /**
-   * Pool from which we allocate certificates (key, cert)
-   */
-  app_cert_key_pair_t *cert_key_pair_store;
-
-  /*
-   * Last registered crypto engine type
-   */
-  crypto_engine_type_t last_crypto_engine;
-
-  /**
    * App sublayer per-worker state
    */
   appsl_wrk_t *wrk;
+
+  /* Pending list of connects from workers (not first) */
+  vnet_connect_args_t *pending_rpc_connects;
+
+  /* Copy buffer of pending list */
+  vnet_connect_args_t *burst_rpc_connects;
+
+  /* Pending rpc connects lock */
+  clib_spinlock_t pending_rpc_connects_lock;
 } app_main_t;
 
 typedef struct app_init_args_
@@ -252,9 +260,6 @@ typedef struct _vnet_app_worker_add_del_args
 #define APP_INVALID_SEGMENT_MANAGER_INDEX ((u32) ~0)
 
 app_listener_t *app_listener_get (u32 al_index);
-int app_listener_alloc_and_init (application_t * app,
-				 session_endpoint_cfg_t * sep,
-				 app_listener_t ** listener);
 void app_listener_cleanup (app_listener_t * app_listener);
 session_handle_t app_listener_handle (app_listener_t * app_listener);
 app_listener_t *app_listener_lookup (application_t * app,
@@ -319,6 +324,7 @@ svm_msg_q_t *application_rx_mq_get (application_t *app, u32 mq_index);
 u8 application_use_private_rx_mqs (void);
 fifo_segment_t *application_get_rx_mqs_segment (application_t *app);
 void application_enable_rx_mqs_nodes (u8 is_en);
+void application_force_detach (application_t *app);
 
 /*
  * App worker
@@ -340,10 +346,13 @@ int app_worker_own_session (app_worker_t * app_wrk, session_t * s);
 void app_worker_free (app_worker_t * app_wrk);
 int app_worker_connect_session (app_worker_t *app, session_endpoint_cfg_t *sep,
 				session_handle_t *rsh);
-session_error_t app_worker_start_listen (app_worker_t *app_wrk,
-					 app_listener_t *lstnr);
+int app_worker_connect_stream (app_worker_t *app, session_endpoint_cfg_t *sep,
+			       session_handle_t *rsh);
+session_error_t app_worker_start_listen (app_worker_t *app_wrk, app_listener_t **app_listener,
+					 session_endpoint_cfg_t *sep_ext);
 int app_worker_stop_listen (app_worker_t * app_wrk, app_listener_t * al);
 int app_worker_init_accepted (session_t * s);
+int app_worker_init_accepted_ct (session_t *s);
 int app_worker_listened_notify (app_worker_t *app_wrk, session_handle_t alsh,
 				u32 opaque, session_error_t err);
 int app_worker_unlisten_reply (app_worker_t *app_wrk, session_handle_t sh,
@@ -353,7 +362,8 @@ int app_worker_init_connected (app_worker_t * app_wrk, session_t * s);
 int app_worker_connect_notify (app_worker_t * app_wrk, session_t * s,
 			       session_error_t err, u32 opaque);
 int app_worker_add_half_open (app_worker_t *app_wrk, session_handle_t sh);
-int app_worker_del_half_open (app_worker_t *app_wrk, session_t *s);
+int app_worker_cleanup_ho_notify (app_worker_t *app_wrk, session_t *s,
+				  transport_cleanup_cb_fn cleanup_cb);
 int app_worker_close_notify (app_worker_t * app_wrk, session_t * s);
 int app_worker_transport_closed_notify (app_worker_t * app_wrk,
 					session_t * s);
@@ -380,17 +390,13 @@ void app_worker_del_all_events (app_worker_t *app_wrk);
 segment_manager_t *app_worker_get_listen_segment_manager (app_worker_t *,
 							  session_t *);
 segment_manager_t *app_worker_get_connect_segment_manager (app_worker_t *);
-int app_worker_add_segment_notify (app_worker_t * app_wrk,
-				   u64 segment_handle);
-int app_worker_del_segment_notify (app_worker_t * app_wrk,
-				   u64 segment_handle);
+void app_worker_add_segment_notify (app_worker_t *app_wrk, u64 segment_handle);
+void app_worker_del_segment_notify (app_worker_t *app_wrk, u64 segment_handle);
 u32 app_worker_n_listeners (app_worker_t * app);
 session_t *app_worker_first_listener (app_worker_t * app,
 				      u8 fib_proto, u8 transport_proto);
-void app_wrk_send_ctrl_evt_fd (app_worker_t *app_wrk, u8 evt_type, void *msg,
-			       u32 msg_len, int fd);
-void app_wrk_send_ctrl_evt (app_worker_t *app_wrk, u8 evt_type, void *msg,
-			    u32 msg_len);
+int app_wrk_send_ctrl_evt_fd (app_worker_t *app_wrk, u8 evt_type, void *msg, u32 msg_len, int fd);
+int app_wrk_send_ctrl_evt (app_worker_t *app_wrk, u8 evt_type, void *msg, u32 msg_len);
 u8 app_worker_mq_wrk_is_congested (app_worker_t *app_wrk,
 				   clib_thread_index_t thread_index);
 void app_worker_set_mq_wrk_congested (app_worker_t *app_wrk,
@@ -401,22 +407,15 @@ session_t *app_worker_proxy_listener (app_worker_t * app, u8 fib_proto,
 				      u8 transport_proto);
 void app_worker_del_detached_sm (app_worker_t * app_wrk, u32 sm_index);
 u8 *format_app_worker (u8 * s, va_list * args);
-u8 *format_app_worker_listener (u8 * s, va_list * args);
-u8 *format_crypto_engine (u8 * s, va_list * args);
+u8 *format_app_worker_listener (u8 *s, va_list *args);
 u8 *format_crypto_context (u8 * s, va_list * args);
+uword unformat_app_index (unformat_input_t *input, va_list *args);
 void app_worker_format_connects (app_worker_t * app_wrk, int verbose);
 session_error_t vnet_app_worker_add_del (vnet_app_worker_add_del_args_t *a);
 
 uword unformat_application_proto (unformat_input_t * input, va_list * args);
 
-app_cert_key_pair_t *app_cert_key_pair_get (u32 index);
-app_cert_key_pair_t *app_cert_key_pair_get_if_valid (u32 index);
-app_cert_key_pair_t *app_cert_key_pair_get_default ();
-
 void sapi_socket_close_w_handle (u32 api_handle);
-
-crypto_engine_type_t app_crypto_engine_type_add (void);
-u8 app_crypto_engine_n_types (void);
 
 static inline u8
 app_worker_application_is_builtin (app_worker_t *app_wrk)
@@ -425,11 +424,3 @@ app_worker_application_is_builtin (app_worker_t *app_wrk)
 }
 
 #endif /* SRC_VNET_SESSION_APPLICATION_H_ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

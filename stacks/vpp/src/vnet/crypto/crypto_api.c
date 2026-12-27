@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <stddef.h>
@@ -44,9 +34,7 @@ vl_api_crypto_set_async_dispatch_t_handler (vl_api_crypto_set_async_dispatch_t
 					    * mp)
 {
   vl_api_crypto_set_async_dispatch_reply_t *rmp;
-  int rv = 0;
-
-  vnet_crypto_set_async_dispatch ((u8) mp->mode, 0);
+  int rv = VNET_API_ERROR_UNSUPPORTED;
 
   REPLY_MACRO (VL_API_CRYPTO_SET_ASYNC_DISPATCH_REPLY);
 }
@@ -56,9 +44,7 @@ vl_api_crypto_set_async_dispatch_v2_t_handler (
   vl_api_crypto_set_async_dispatch_v2_t *mp)
 {
   vl_api_crypto_set_async_dispatch_v2_reply_t *rmp;
-  int rv = 0;
-
-  vnet_crypto_set_async_dispatch ((u8) mp->mode, mp->adaptive ? 1 : 0);
+  int rv = VNET_API_ERROR_UNSUPPORTED;
 
   REPLY_MACRO (VL_API_CRYPTO_SET_ASYNC_DISPATCH_V2_REPLY);
 }
@@ -101,11 +87,3 @@ crypto_api_hookup (vlib_main_t * vm)
 }
 
 VLIB_API_INIT_FUNCTION (crypto_api_hookup);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,41 +1,10 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * interface_cli.c: interface CLI
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* interface_cli.c: interface CLI */
+
 /**
  * @file
  * @brief Interface CLI.
@@ -56,6 +25,7 @@
 #include <vnet/hash/hash.h>
 #include <vnet/dev/dev.h>
 #include <vnet/dev/dev_funcs.h>
+#include <vnet/ethernet/sfp.h>
 
 static int
 compare_interface_names (void *a1, void *a2)
@@ -468,7 +438,7 @@ show_sw_interfaces (vlib_main_t * vm,
 	  ip4_address_t *r4 = ip_interface_address_get_address (lm4, ia);
 	  if (fib4->hash.table_id)
 	    vlib_cli_output (
-	      vm, "  L3 %U/%d ip4 table-id %d fib-idx %d", format_ip4_address,
+	      vm, "  L3 %U/%d ip4 table-id %u fib-idx %d", format_ip4_address,
 	      r4, ia->address_length, fib4->hash.table_id,
 	      ip4_fib_index_from_table_id (fib4->hash.table_id));
 	  else
@@ -1624,6 +1594,49 @@ VLIB_CLI_COMMAND (cmd_set_if_rx_mode,static) = {
 };
 
 static clib_error_t *
+set_interface_default_rx_mode (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  vnet_interface_main_t *im = &vnm->interface_main;
+  vnet_hw_if_rx_mode mode = VNET_HW_IF_RX_MODE_UNKNOWN;
+
+  if (unformat (input, "polling"))
+    mode = VNET_HW_IF_RX_MODE_POLLING;
+  else if (unformat (input, "interrupt"))
+    mode = VNET_HW_IF_RX_MODE_INTERRUPT;
+  else if (unformat (input, "adaptive"))
+    mode = VNET_HW_IF_RX_MODE_ADAPTIVE;
+  else
+    return clib_error_return (0, "parse error: expected polling|interrupt|adaptive");
+
+  im->default_rx_mode = mode;
+  vlib_cli_output (vm, "Default interface rx-mode set to %U", format_vnet_hw_if_rx_mode, mode);
+  return 0;
+}
+
+VLIB_CLI_COMMAND (cmd_set_if_default_rx_mode, static) = {
+  .path = "set interface default rx-mode",
+  .short_help = "set interface default rx-mode [polling|interrupt|adaptive]",
+  .function = set_interface_default_rx_mode,
+};
+
+static clib_error_t *
+show_interface_default_rx_mode (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  vnet_interface_main_t *im = &vnm->interface_main;
+  vlib_cli_output (vm, "Default interface rx-mode: %U", format_vnet_hw_if_rx_mode,
+		   im->default_rx_mode);
+  return 0;
+}
+
+VLIB_CLI_COMMAND (cmd_show_if_default_rx_mode, static) = {
+  .path = "show interface default rx-mode",
+  .short_help = "show interface default rx-mode",
+  .function = show_interface_default_rx_mode,
+};
+
+static clib_error_t *
 show_interface_rx_placement_fn (vlib_main_t * vm, unformat_input_t * input,
 				vlib_cli_command_t * cmd)
 {
@@ -1731,7 +1744,7 @@ set_interface_rx_placement (vlib_main_t *vm, unformat_input_t *input,
   vnet_main_t *vnm = vnet_get_main ();
   u32 hw_if_index = (u32) ~ 0;
   u32 queue_id = (u32) 0;
-  clib_thread_index_t thread_index = CLIB_INVALID_THREAD_INDEX;
+  u32 thread_index = (u32) ~0;
   u8 is_main = 0;
 
   if (!unformat_user (input, unformat_line_input, line_input))
@@ -1744,7 +1757,7 @@ set_interface_rx_placement (vlib_main_t *vm, unformat_input_t *input,
 	;
       else if (unformat (line_input, "queue %d", &queue_id))
 	;
-      else if (unformat (line_input, "main", &thread_index))
+      else if (unformat (line_input, "main"))
 	is_main = 1;
       else if (unformat (line_input, "worker %d", &thread_index))
 	;
@@ -1761,6 +1774,9 @@ set_interface_rx_placement (vlib_main_t *vm, unformat_input_t *input,
 
   if (hw_if_index == (u32) ~ 0)
     return clib_error_return (0, "please specify valid interface name");
+
+  if (thread_index == (u32) ~0 && !is_main)
+    return clib_error_return (0, "please specify valid worker thread or main");
 
   error = set_hw_interface_rx_placement (hw_if_index, queue_id, thread_index,
 					 is_main);
@@ -2658,10 +2674,214 @@ VLIB_CLI_COMMAND (cmd_show_tx_hash, static) = {
   .function = show_tx_hash,
 };
 
-/*
- * fd.io coding-style-patch-verification: ON
+static void
+show_interface_transceiver_output (vlib_main_t *vm, vnet_hw_interface_t *hi,
+				   u8 show_module, u8 show_diag,
+				   u8 show_eeprom, u8 is_terse)
+{
+  clib_error_t *error = 0;
+  vnet_main_t *vnm = vnet_get_main ();
+  vnet_interface_eeprom_t *eeprom = 0;
+  vnet_interface_main_t *im = &vnm->interface_main;
+  vnet_device_class_t *dc =
+    vec_elt_at_index (im->device_classes, hi->dev_class_index);
+
+  if (!dc->eeprom_read_function)
+    {
+      error = clib_error_return (
+	0, "interface %v does not support EEPROM reading", hi->name);
+      goto done;
+    }
+
+  error = dc->eeprom_read_function (vnm, hi, &eeprom);
+  if (error)
+    goto done;
+
+  if (!eeprom)
+    {
+      error = clib_error_return (
+	0, "no EEPROM data available for interface %v", hi->name);
+      goto done;
+    }
+
+  vlib_cli_output (vm, "Interface: %v", hi->name);
+  vlib_cli_output (vm, "  EEPROM Type: 0x%02x (%U)", eeprom->eeprom_type,
+		   format_vnet_interface_eeprom_type, eeprom->eeprom_type);
+
+  /* Default to module if none are set */
+  if (!show_module && !show_diag && !show_eeprom)
+    show_module = 1;
+
+  if (show_eeprom)
+    {
+      vlib_cli_output (vm, "  EEPROM Length: %u bytes", eeprom->eeprom_len);
+      vlib_cli_output (vm, "  EEPROM Data:");
+
+      /* Print hexdump */
+      for (u32 offset = 0; offset < eeprom->eeprom_len; offset += 16)
+	{
+	  u8 *line = format (0, "    %04x: ", offset);
+
+	  /* Print hex bytes */
+	  for (u32 j = 0; j < 16 && (offset + j) < eeprom->eeprom_len; j++)
+	    {
+	      line = format (line, "%02x ", eeprom->eeprom_raw[offset + j]);
+	    }
+
+	  /* Pad to align ASCII section */
+	  for (u32 j = (offset + 16 > eeprom->eeprom_len) ?
+			 eeprom->eeprom_len - offset :
+			 16;
+	       j < 16; j++)
+	    {
+	      line = format (line, "   ");
+	    }
+
+	  line = format (line, " |");
+
+	  /* Print ASCII representation */
+	  for (u32 j = 0; j < 16 && (offset + j) < eeprom->eeprom_len; j++)
+	    {
+	      u8 c = eeprom->eeprom_raw[offset + j];
+	      line = format (line, "%c", (c >= 32 && c <= 126) ? c : '.');
+	    }
+
+	  line = format (line, "|");
+	  vlib_cli_output (vm, "%v", line);
+	  vec_free (line);
+	}
+
+      vlib_cli_output (vm, "");
+    }
+
+  if (show_module)
+    {
+      sfp_eeprom_module (vm, eeprom, is_terse);
+    }
+
+  if (show_diag)
+    {
+      sfp_eeprom_diagnostics (vm, eeprom, is_terse);
+    }
+
+done:
+  if (eeprom)
+    clib_mem_free (eeprom);
+}
+
+static clib_error_t *
+show_interface_transceiver (vlib_main_t *vm, unformat_input_t *input,
+			    vlib_cli_command_t *cmd)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  vnet_interface_main_t *im = &vnm->interface_main;
+  u32 hw_if_index = (u32) ~0;
+  vnet_hw_interface_t *hi;
+  u8 is_terse = 1;
+  u8 show_diag = 0;
+  u8 show_module = 0;
+  u8 show_eeprom = 0;
+
+  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    {
+      if (unformat (input, "diag"))
+	show_diag = 1;
+      else if (unformat (input, "module"))
+	show_module = 1;
+      else if (unformat (input, "eeprom"))
+	show_eeprom = 1;
+      else if (unformat (input, "verbose"))
+	is_terse = 0;
+      else if (unformat (input, "%U", unformat_vnet_hw_interface, vnm,
+			 &hw_if_index))
+	;
+      else
+	{
+	  return clib_error_return (0, "parse error: '%U'",
+				    format_unformat_error, input);
+	}
+    }
+
+  pool_foreach (hi, im->hw_interfaces)
+    {
+      if (hw_if_index == ~0 || hw_if_index == hi->hw_if_index)
+	{
+	  show_interface_transceiver_output (vm, hi, show_module, show_diag,
+					     show_eeprom, is_terse);
+	}
+    }
+  return 0;
+}
+
+/*?
+ * This command displays the transceiver EEPROM data for a given interface.
+ * The EEPROM data is read from the physical transceiver module (SFP, QSFP,
+ * etc.) and displayed as a hexadecimal dump.
  *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */
+ * @cliexpar
+ * Example of how to display transceiver EEPROM data:
+ * @cliexcmd{show interface transceiver GigabitEthernet0/8/0 module diag}
+ ?*/
+VLIB_CLI_COMMAND (cmd_show_interface_transceiver, static) = {
+  .path = "show interface transceiver",
+  .short_help = "show interface transceiver [<interface>] [module] [diag] "
+		"[eeprom] [verbose]",
+  .function = show_interface_transceiver,
+};
+
+static clib_error_t *
+set_interface_link_speed (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  u32 hw_if_index = ~0;
+  u32 speed_kbps = 0;
+
+  if (!unformat_user (input, unformat_vnet_hw_interface, vnm, &hw_if_index))
+    return clib_error_return (0, "unknown interface `%U'", format_unformat_error, input);
+
+  if (!unformat (input, "%u", &speed_kbps))
+    return clib_error_return (0, "expected speed in Kbps");
+
+  return vnet_hw_interface_change_link_speed (vnm, hw_if_index, speed_kbps);
+}
+
+VLIB_CLI_COMMAND (cmd_set_interface_link_speed, static) = {
+  .path = "set interface link-speed",
+  .short_help = "set interface link-speed <interface> <speed-kbps>",
+  .function = set_interface_link_speed,
+};
+
+static clib_error_t *
+show_interface_link_speed_capa (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  u32 hw_if_index = ~0;
+
+  if (!unformat_user (input, unformat_vnet_hw_interface, vnm, &hw_if_index))
+    return clib_error_return (0, "unknown interface `%U'", format_unformat_error, input);
+
+  vnet_hw_interface_t *hw = vnet_get_hw_interface (vnm, hw_if_index);
+
+  if (hw->supported_link_speeds == 0)
+    {
+      vlib_cli_output (vm, "no speed capabilities reported for %U", format_vnet_hw_if_index_name,
+		       vnm, hw_if_index);
+      return 0;
+    }
+
+  vlib_cli_output (vm, "Supported speeds for %U:", format_vnet_hw_if_index_name, vnm, hw_if_index);
+
+#define _(name, bit, mbps)                                                                         \
+  if (hw->supported_link_speeds & bit)                                                             \
+    vlib_cli_output (vm, "  %u Kbps", (u32) mbps * 1000);
+  foreach_vnet_hw_if_speed
+#undef _
+
+    return 0;
+}
+
+VLIB_CLI_COMMAND (cmd_show_interface_link_speed_capa, static) = {
+  .path = "show interface link-speed-capa",
+  .short_help = "show interface link-speed-capa <interface>",
+  .function = show_interface_link_speed_capa,
+};

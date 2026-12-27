@@ -1,18 +1,7 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Cisco and/or its affiliates.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 /**
  * @file
  * @brief NAT44 plugin API implementation
@@ -77,8 +66,8 @@ vl_api_nat44_ed_set_fq_options_t_handler (vl_api_nat44_ed_set_fq_options_t *mp)
   snat_main_t *sm = &snat_main;
   vl_api_nat44_ed_set_fq_options_reply_t *rmp;
   int rv = 0;
-  u32 frame_queue_nelts = ntohl (mp->frame_queue_nelts);
-  rv = nat44_ed_set_frame_queue_nelts (frame_queue_nelts);
+  u32 handoff_queue_size = ntohl (mp->frame_queue_nelts);
+  rv = nat44_ed_set_handoff_queue_size (handoff_queue_size);
   REPLY_MACRO (VL_API_NAT44_ED_SET_FQ_OPTIONS_REPLY);
 }
 
@@ -92,7 +81,7 @@ vl_api_nat44_ed_show_fq_options_t_handler (
   /* clang-format off */
   REPLY_MACRO2_ZERO (VL_API_NAT44_ED_SHOW_FQ_OPTIONS_REPLY,
   ({
-    rmp->frame_queue_nelts = htonl (sm->frame_queue_nelts);
+    rmp->frame_queue_nelts = htonl (sm->handoff_queue_size);
   }));
   /* clang-format on */
 }
@@ -1712,11 +1701,3 @@ nat44_api_hookup (vlib_main_t * vm)
   sm->msg_id_base = setup_message_id_table ();
   return 0;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

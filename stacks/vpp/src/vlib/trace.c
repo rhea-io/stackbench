@@ -1,47 +1,26 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * trace.c: VLIB trace buffer.
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* trace.c: VLIB trace buffer. */
 
 #include <vlib/vlib.h>
 #include <vlib/threads.h>
-#include <vnet/classify/vnet_classify.h>
 
 u8 *vnet_trace_placeholder;
+
+vlib_trace_timestamp_format_t
+vlib_trace_get_timestamp_format (void)
+{
+  return vlib_trace_filter_main.timestamp_format;
+}
+
+void
+vlib_trace_set_timestamp_format (vlib_trace_timestamp_format_t fmt)
+{
+  vlib_trace_filter_main.timestamp_format = fmt;
+}
 
 /* Helper function for nodes which only trace buffer data. */
 void
@@ -153,11 +132,27 @@ format_vlib_trace (u8 * s, va_list * va)
 
       if (node != prev_node)
 	{
-	  t =
-	    (h->time - vm->cpu_time_main_loop_start) * ct->seconds_per_clock;
-	  s =
-	    format (s, "\n%U: %v", format_time_interval, "h:m:s:u", t,
-		    node->name);
+	  switch (vlib_trace_filter_main.timestamp_format)
+	    {
+	    case VLIB_TRACE_TIMESTAMP_UNIX:
+	      t = ct->init_reference_time + (h->time - ct->init_cpu_time) * ct->seconds_per_clock;
+	      s = format (s, "\n%.6f: %v", t, node->name);
+	      break;
+	    case VLIB_TRACE_TIMESTAMP_DATETIME:
+	      {
+		u32 usec;
+		t = ct->init_reference_time + (h->time - ct->init_cpu_time) * ct->seconds_per_clock;
+		usec = (u32) (1e6 * (t - (i64) t));
+		s = format (s, "\n%U.%06d: %v", format_time_float, "y-m-dTH:M:S", t, usec,
+			    node->name);
+	      }
+	      break;
+	    case VLIB_TRACE_TIMESTAMP_RELATIVE:
+	    default:
+	      t = (h->time - vm->cpu_time_main_loop_start) * ct->seconds_per_clock;
+	      s = format (s, "\n%U: %v", format_time_interval, "h:m:s:u", t, node->name);
+	      break;
+	    }
 	}
       prev_node = node;
 
@@ -359,11 +354,10 @@ VLIB_CLI_COMMAND (show_trace_cli,static) = {
   .function = cli_show_trace_buffer,
 };
 
-int vlib_enable_disable_pkt_trace_filter (int enable) __attribute__ ((weak));
-
 int
 vlib_enable_disable_pkt_trace_filter (int enable)
 {
+  vlib_global_main.trace_filter.trace_filter_enable = !!enable;
   return 0;
 }
 
@@ -742,10 +736,91 @@ VLIB_CLI_COMMAND (set_trace_filter_function_cli, static) = {
   .short_help = "set trace filter function <func_name>",
   .function = set_trace_filter_function,
 };
+
+static clib_error_t *
+set_trace_timestamp_format_cli (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  unformat_input_t _line_input, *line_input = &_line_input;
+  clib_error_t *error = 0;
+
+  if (!unformat_user (input, unformat_line_input, line_input))
+    return clib_error_create ("expected timestamp format");
+
+  while (unformat_check_input (line_input) != (uword) UNFORMAT_END_OF_INPUT)
+    {
+      if (unformat (line_input, "relative"))
+	vlib_trace_filter_main.timestamp_format = VLIB_TRACE_TIMESTAMP_RELATIVE;
+      else if (unformat (line_input, "unix"))
+	vlib_trace_filter_main.timestamp_format = VLIB_TRACE_TIMESTAMP_UNIX;
+      else if (unformat (line_input, "datetime"))
+	vlib_trace_filter_main.timestamp_format = VLIB_TRACE_TIMESTAMP_DATETIME;
+      else
+	{
+	  error = clib_error_create ("expected 'relative', 'unix', or 'datetime', got `%U'",
+				     format_unformat_error, line_input);
+	  break;
+	}
+    }
+
+  unformat_free (line_input);
+  return error;
+}
+
+VLIB_CLI_COMMAND (set_trace_timestamp_format_cli_cmd, static) = {
+  .path = "set trace timestamp-format",
+  .short_help = "set trace timestamp-format <relative|unix|datetime>",
+  .function = set_trace_timestamp_format_cli,
+};
+
+static clib_error_t *
+show_trace_timestamp_format_cli (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  char *fmt_str;
+  switch (vlib_trace_filter_main.timestamp_format)
+    {
+    case VLIB_TRACE_TIMESTAMP_UNIX:
+      fmt_str = "unix";
+      break;
+    case VLIB_TRACE_TIMESTAMP_DATETIME:
+      fmt_str = "datetime";
+      break;
+    case VLIB_TRACE_TIMESTAMP_RELATIVE:
+    default:
+      fmt_str = "relative";
+      break;
+    }
+  vlib_cli_output (vm, "trace timestamp format: %s", fmt_str);
+  return 0;
+}
+
+VLIB_CLI_COMMAND (show_trace_timestamp_format_cli_cmd, static) = {
+  .path = "show trace timestamp-format",
+  .short_help = "show trace timestamp-format",
+  .function = show_trace_timestamp_format_cli,
+};
+
 /*
- * fd.io coding-style-patch-verification: ON
+ * Startup configuration for trace settings.
  *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
+ * trace {
+ *   timestamp-format <relative|unix|datetime>
+ * }
  */
+static clib_error_t *
+trace_config (vlib_main_t *vm, unformat_input_t *input)
+{
+  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    {
+      if (unformat (input, "timestamp-format relative"))
+	vlib_trace_filter_main.timestamp_format = VLIB_TRACE_TIMESTAMP_RELATIVE;
+      else if (unformat (input, "timestamp-format unix"))
+	vlib_trace_filter_main.timestamp_format = VLIB_TRACE_TIMESTAMP_UNIX;
+      else if (unformat (input, "timestamp-format datetime"))
+	vlib_trace_filter_main.timestamp_format = VLIB_TRACE_TIMESTAMP_DATETIME;
+      else
+	return clib_error_return (0, "unknown input `%U'", format_unformat_error, input);
+    }
+  return 0;
+}
+
+VLIB_CONFIG_FUNCTION (trace_config, "trace");

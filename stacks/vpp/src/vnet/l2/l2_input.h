@@ -1,19 +1,8 @@
-/*
- * l2_input.h : layer 2 input packet processing
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2013 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
+/* l2_input.h : layer 2 input packet processing */
 
 #ifndef included_vnet_l2_input_h
 #define included_vnet_l2_input_h
@@ -130,25 +119,27 @@ l2input_bd_config (u32 bd_index)
 /* L2 input features */
 
 /* Mappings from feature ID to graph node name in reverse order */
-#define foreach_l2input_feat                    \
- _(DROP,          "feature-bitmap-drop")        \
- _(XCONNECT,      "l2-output")                  \
- _(FLOOD,         "l2-flood")                   \
- _(ARP_UFWD,      "l2-uu-fwd")                  \
- _(ARP_TERM,      "arp-term-l2bd")              \
- _(UU_FLOOD,      "l2-flood")                   \
- _(UU_FWD,        "l2-uu-fwd")                  \
- _(FWD,           "l2-fwd")                     \
- _(RW,            "l2-rw")                      \
- _(LEARN,         "l2-learn")                   \
- _(VTR,           "l2-input-vtr")               \
- _(L2_IP_QOS_RECORD, "l2-ip-qos-record")        \
- _(VPATH,         "vpath-input-l2")             \
- _(ACL,           "l2-input-acl")               \
- _(POLICER_CLAS,  "l2-policer-classify")	\
- _(INPUT_FEAT_ARC, "l2-input-feat-arc")         \
- _(INPUT_CLASSIFY, "l2-input-classify")         \
- _(SPAN,          "span-l2-input")
+#define foreach_l2input_feat                                                                       \
+  _ (DROP, "feature-bitmap-drop")                                                                  \
+  _ (XCONNECT, "l2-output")                                                                        \
+  _ (FLOOD, "l2-flood")                                                                            \
+  _ (ARP_UFWD, "l2-uu-fwd")                                                                        \
+  _ (ARP_TERM, "arp-term-l2bd")                                                                    \
+  _ (UU_FLOOD, "l2-flood")                                                                         \
+  _ (UU_FWD, "l2-uu-fwd")                                                                          \
+  _ (FWD, "l2-fwd")                                                                                \
+  _ (RW, "l2-rw")                                                                                  \
+  _ (LEARN, "l2-learn")                                                                            \
+  _ (SRV6, "sr-pl-rewrite-encaps-l2")                                                              \
+  _ (VTR, "l2-input-vtr")                                                                          \
+  _ (L2_IP_QOS_RECORD, "l2-ip-qos-record")                                                         \
+  _ (VPATH, "vpath-input-l2")                                                                      \
+  _ (ACL, "l2-input-acl")                                                                          \
+  _ (POLICER, "l2-policer-input")                                                                  \
+  _ (POLICER_CLAS, "l2-policer-classify")                                                          \
+  _ (INPUT_FEAT_ARC, "l2-input-feat-arc")                                                          \
+  _ (INPUT_CLASSIFY, "l2-input-classify")                                                          \
+  _ (SPAN, "span-l2-input")
 
 /* Feature bitmap positions */
 typedef enum
@@ -361,12 +352,3 @@ vnet_l2_compute_flow_hash (vlib_buffer_t * b)
 }
 
 #endif
-
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

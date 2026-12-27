@@ -1,22 +1,10 @@
-/* Modified for StackBench; see upstream.json.
- *------------------------------------------------------------------
- * svm_queue.c - unidirectional shared-memory queues
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2009-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
  */
 
+/*
+ * svm_queue.c - unidirectional shared-memory queues
+ */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,7 +14,6 @@
 #include <vppinfra/format.h>
 #include <vppinfra/cache.h>
 #include <svm/queue.h>
-#include <svm/timedwait.h>
 #include <vppinfra/time.h>
 #include <vppinfra/lock.h>
 
@@ -178,7 +165,11 @@ svm_queue_wait (svm_queue_t * q)
 static inline int
 svm_queue_timedwait_inline (svm_queue_t * q, double timeout)
 {
-  struct timespec ts = svm_timedwait_deadline (timeout);
+  struct timespec ts;
+  f64 when = unix_time_now () + timeout;
+
+  ts.tv_sec = (u32) when;
+  ts.tv_nsec = (when - (u32) when) * 1e9;
 
   if (q->producer_evtfd == -1)
     {
@@ -496,11 +487,3 @@ svm_queue_set_consumer_event_fd (svm_queue_t * q, int fd)
 {
   q->consumer_evtfd = fd;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

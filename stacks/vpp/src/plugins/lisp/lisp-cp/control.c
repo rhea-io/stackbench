@@ -1,16 +1,6 @@
 /*
- * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2016-2026 Cisco and/or its affiliates.
  */
 
 #include <vlibmemory/api.h>
@@ -561,8 +551,7 @@ dp_add_fwd_entry_from_mt (u32 si, u32 di)
   a.si = si;
   a.di = di;
 
-  vl_api_rpc_call_main_thread (dp_add_fwd_entry_thread_fn,
-			       (u8 *) & a, sizeof (a));
+  vlib_rpc_call_main_thread (dp_add_fwd_entry_thread_fn, (u8 *) &a, sizeof (a));
   return 0;
 }
 
@@ -2675,30 +2664,14 @@ lisp_key_type_to_crypto_alg (lisp_key_type_t key_id)
   switch (key_id)
     {
     case HMAC_SHA_1_96:
-      return VNET_CRYPTO_ALG_HMAC_SHA1;
+    return VNET_CRYPTO_ALG_SHA1_160;
     case HMAC_SHA_256_128:
-      return VNET_CRYPTO_ALG_HMAC_SHA256;
+    return VNET_CRYPTO_ALG_SHA2_256;
     default:
       clib_warning ("unsupported encryption key type: %d!", key_id);
       break;
     }
   return VNET_CRYPTO_ALG_NONE;
-}
-
-static vnet_crypto_op_id_t
-lisp_key_type_to_crypto_op (lisp_key_type_t key_id)
-{
-  switch (key_id)
-    {
-    case HMAC_SHA_1_96:
-      return VNET_CRYPTO_OP_SHA1_HMAC;
-    case HMAC_SHA_256_128:
-      return VNET_CRYPTO_OP_SHA256_HMAC;
-    default:
-      clib_warning ("unsupported encryption key type: %d!", key_id);
-      break;
-    }
-  return VNET_CRYPTO_OP_NONE;
 }
 
 static int
@@ -2710,23 +2683,21 @@ update_map_register_auth_data (map_register_hdr_t * map_reg_hdr,
   MREG_KEY_ID (map_reg_hdr) = clib_host_to_net_u16 (key_id);
   MREG_AUTH_DATA_LEN (map_reg_hdr) = clib_host_to_net_u16 (auth_data_len);
   vnet_crypto_op_t _op, *op = &_op;
-  vnet_crypto_key_index_t ki;
+  vnet_crypto_ctx_t *ctx;
 
-  vnet_crypto_op_init (op, lisp_key_type_to_crypto_op (key_id));
+  ctx = vnet_crypto_ctx_create (lisp_key_type_to_crypto_alg (key_id));
+  if (ctx)
+    vnet_crypto_ctx_set_auth_key (ctx, key, vec_len (key));
+  vnet_crypto_op_init (ctx, op);
+  op->type = VNET_CRYPTO_OP_TYPE_HMAC;
   op->len = msg_len;
-  op->digest = MREG_DATA (map_reg_hdr);
+  op->auth = MREG_DATA (map_reg_hdr);
   op->src = (u8 *) map_reg_hdr;
-  op->digest_len = 0;
+  op->auth_len = 0;
   op->iv = 0;
 
-  ki = vnet_crypto_key_add (lcm->vlib_main,
-			    lisp_key_type_to_crypto_alg (key_id), key,
-			    vec_len (key));
-
-  op->key_index = ki;
-
-  vnet_crypto_process_ops (lcm->vlib_main, op, 1);
-  vnet_crypto_key_del (lcm->vlib_main, ki);
+  vnet_crypto_process_ops (lcm->vlib_main, op, 0, 1);
+  vnet_crypto_ctx_destroy (lcm->vlib_main, ctx);
 
   return 0;
 }
@@ -3881,7 +3852,7 @@ is_auth_data_valid (map_notify_hdr_t * h, u32 msg_len,
   u16 auth_data_len;
   int result;
   vnet_crypto_op_t _op, *op = &_op;
-  vnet_crypto_key_index_t ki;
+  vnet_crypto_ctx_t *ctx;
   u8 out[EVP_MAX_MD_SIZE] = { 0, };
 
   auth_data_len = auth_data_len_by_key_id (key_id);
@@ -3898,21 +3869,19 @@ is_auth_data_valid (map_notify_hdr_t * h, u32 msg_len,
   /* clear auth data */
   clib_memset (MNOTIFY_DATA (h), 0, auth_data_len);
 
-  vnet_crypto_op_init (op, lisp_key_type_to_crypto_op (key_id));
+  ctx = vnet_crypto_ctx_create (lisp_key_type_to_crypto_alg (key_id));
+  if (ctx)
+    vnet_crypto_ctx_set_auth_key (ctx, key, vec_len (key));
+  vnet_crypto_op_init (ctx, op);
+  op->type = VNET_CRYPTO_OP_TYPE_HMAC;
   op->len = msg_len;
-  op->digest = out;
+  op->auth = out;
   op->src = (u8 *) h;
-  op->digest_len = 0;
+  op->auth_len = 0;
   op->iv = 0;
 
-  ki = vnet_crypto_key_add (lcm->vlib_main,
-			    lisp_key_type_to_crypto_alg (key_id), key,
-			    vec_len (key));
-
-  op->key_index = ki;
-
-  vnet_crypto_process_ops (lcm->vlib_main, op, 1);
-  vnet_crypto_key_del (lcm->vlib_main, ki);
+  vnet_crypto_process_ops (lcm->vlib_main, op, 0, 1);
+  vnet_crypto_ctx_destroy (lcm->vlib_main, ctx);
 
   result = memcmp (out, auth_data, auth_data_len);
 
@@ -4323,13 +4292,13 @@ parse_map_reply (vlib_buffer_t * b)
 static void
 queue_map_reply_for_processing (map_records_arg_t * a)
 {
-  vl_api_rpc_call_main_thread (process_map_reply, (u8 *) a, sizeof (*a));
+  vlib_rpc_call_main_thread (process_map_reply, (u8 *) a, sizeof (*a));
 }
 
 static void
 queue_map_notify_for_processing (map_records_arg_t * a)
 {
-  vl_api_rpc_call_main_thread (process_map_notify, (u8 *) a, sizeof (a[0]));
+  vlib_rpc_call_main_thread (process_map_notify, (u8 *) a, sizeof (a[0]));
 }
 
 static uword
@@ -4551,8 +4520,7 @@ queue_map_request (gid_address_t * seid, gid_address_t * deid,
   gid_address_copy (&a.deid, deid);
   a.smr_invoked = smr_invoked;
 
-  vl_api_rpc_call_main_thread (send_map_request_thread_fn,
-			       (u8 *) & a, sizeof (a));
+  vlib_rpc_call_main_thread (send_map_request_thread_fn, (u8 *) &a, sizeof (a));
   return 0;
 }
 
@@ -4977,11 +4945,3 @@ vnet_lisp_get_petr_mode (void)
 }
 
 VLIB_INIT_FUNCTION (lisp_cp_init);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #define _GNU_SOURCE
@@ -753,10 +743,31 @@ lcp_nl_drain_messages (void)
   return err;
 }
 
-void
+static void
 lcp_nl_pair_add_cb (lcp_itf_pair_t *pair)
 {
-  lcp_nl_drain_messages ();
+  nl_main_t *nm = &nl_main;
+
+  if (!nm->sk_route)
+    {
+      NL_INFO ("pair_add_cb: Opening netlink socket, LCP pairs %u", lcp_itf_num_pairs ());
+      lcp_nl_open_socket ();
+    }
+  else if (!lcp_get_netlink_processing_active ())
+    lcp_nl_drain_messages ();
+}
+
+static void
+lcp_nl_pair_del_cb (lcp_itf_pair_t *pair)
+{
+  /* Note: the delete callback is called before pool_put(), so at this point in time
+   * the number of pairs is (still) 1
+   */
+  if (lcp_itf_num_pairs () == 1)
+    {
+      NL_INFO ("pair_del_cb: Closing netlink socket");
+      lcp_nl_close_socket ();
+    }
 }
 
 static clib_error_t *
@@ -1011,13 +1022,13 @@ lcp_nl_init (vlib_main_t *vm)
   nl_main_t *nm = &nl_main;
   lcp_itf_pair_vft_t nl_itf_pair_vft = {
     .pair_add_fn = lcp_nl_pair_add_cb,
+    .pair_del_fn = lcp_nl_pair_del_cb,
   };
 
   nm->nl_status = NL_STATUS_NOTIF_PROC;
   nm->clib_file_index = ~0;
   nm->nl_logger = vlib_log_register_class ("nl", "nl");
 
-  lcp_nl_open_socket ();
   lcp_itf_pair_register_vft (&nl_itf_pair_vft);
 
   return (NULL);
@@ -1034,11 +1045,3 @@ VLIB_PLUGIN_REGISTER () = {
   .description = "linux Control Plane - Netlink listener",
   .default_disabled = 1,
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

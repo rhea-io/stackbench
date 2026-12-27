@@ -1,22 +1,14 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #include <vnet/session/application.h>
 #include <vnet/session/session.h>
+#include <vnet/plugin/plugin.h>
 
 u8 *
-format_session_fifos (u8 * s, va_list * args)
+format_session_fifos (u8 *s, va_list *args)
 {
   session_t *ss = va_arg (*args, session_t *);
   int verbose = va_arg (*args, int);
@@ -27,18 +19,18 @@ format_session_fifos (u8 * s, va_list * args)
     return s;
 
   s = format (s, " Rx fifo: %U", format_svm_fifo, ss->rx_fifo, verbose);
-  if (verbose > 2 && ss->rx_fifo->shr->has_event)
+  if (verbose > 2 && ss->rx_fifo->signals->has_event)
     {
       found = session_node_lookup_fifo_event (ss->rx_fifo, e);
-      s = format (s, " session node event: %s\n",
-		  found ? "found" : "not found");
+      s =
+	format (s, " session node event: %s\n", found ? "found" : "not found");
     }
   s = format (s, " Tx fifo: %U", format_svm_fifo, ss->tx_fifo, verbose);
-  if (verbose > 2 && ss->tx_fifo->shr->has_event)
+  if (verbose > 2 && ss->tx_fifo->signals->has_event)
     {
       found = session_node_lookup_fifo_event (ss->tx_fifo, e);
-      s = format (s, " session node event: %s\n",
-		  found ? "found" : "not found");
+      s =
+	format (s, " session node event: %s\n", found ? "found" : "not found");
     }
   return s;
 }
@@ -50,7 +42,7 @@ const char *session_state_str[] = {
 };
 
 u8 *
-format_session_state (u8 * s, va_list * args)
+format_session_state (u8 *s, va_list *args)
 {
   session_t *ss = va_arg (*args, session_t *);
 
@@ -69,7 +61,7 @@ const char *session_flags_str[] = {
 };
 
 u8 *
-format_session_flags (u8 * s, va_list * args)
+format_session_flags (u8 *s, va_list *args)
 {
   session_t *ss = va_arg (*args, session_t *);
   int i, last = -1;
@@ -89,21 +81,102 @@ format_session_flags (u8 * s, va_list * args)
   return s;
 }
 
-/**
- * Format stream session as per the following format
- *
- * verbose:
- *   "Connection", "Rx fifo", "Tx fifo", "Session Index"
- * non-verbose:
- *   "Connection"
+static session_fmt_req_t
+session_fmt_req_normalize (session_fmt_req_t fmt)
+{
+  if (!(fmt.as_u32 & SESSION_FMT_REQ_F_MASK))
+    {
+      fmt.conn_id = 1;
+      if (fmt.level >= 1)
+	fmt.transport_state = 1;
+      if (fmt.level == 1)
+	fmt.rx_tx = 1;
+      if (fmt.level >= 2)
+	{
+	  fmt.transport_detail = 1;
+	  fmt.session_detail = 1;
+	}
+    }
+
+  if (fmt.transport_detail)
+    {
+      fmt.conn_id = 1;
+      fmt.transport_state = 1;
+    }
+
+  return fmt;
+}
+
+static u8 *
+format_session_io (u8 *s, session_t *ss)
+{
+  u32 rxf, txf;
+
+  rxf = ss->rx_fifo ? svm_fifo_max_dequeue (ss->rx_fifo) : 0;
+  txf = ss->tx_fifo ? svm_fifo_max_dequeue (ss->tx_fifo) : 0;
+
+  return format (s, "%-10u%-10u", rxf, txf);
+}
+
+static u8 *
+format_session_transport (u8 *s, session_t *ss, u32 tp, session_fmt_req_t fmt,
+			  format_function_t *transport_formatter)
+{
+  u32 conn_id_indent = fmt.conn_id_indent * 2;
+  u32 conn_id_width;
+  uword wants_state, wants_io, use_cols;
+
+  if (fmt.transport_detail && !fmt.rx_tx)
+    return format (s, "%U", transport_formatter, tp, ss->connection_index, ss->thread_index,
+		   TRANSPORT_FMT_REQ_F_CONN_ID | TRANSPORT_FMT_REQ_F_STATE |
+		     TRANSPORT_FMT_REQ_F_DETAIL);
+
+  wants_state = fmt.transport_state;
+  wants_io = fmt.rx_tx;
+  use_cols = wants_state || wants_io;
+  conn_id_width =
+    (conn_id_indent < SESSION_CLI_ID_WIDTH) ? SESSION_CLI_ID_WIDTH - conn_id_indent : 0;
+
+  if (fmt.conn_id)
+    {
+      if (conn_id_indent)
+	s = format (s, "%U", format_white_space, conn_id_indent);
+
+      if (use_cols)
+	s = format (s, "%-*U", (int) conn_id_width, transport_formatter, tp, ss->connection_index,
+		    ss->thread_index, TRANSPORT_FMT_REQ_F_CONN_ID);
+      else
+	s = format (s, "%U", transport_formatter, tp, ss->connection_index, ss->thread_index,
+		    TRANSPORT_FMT_REQ_F_CONN_ID);
+    }
+
+  if (wants_state)
+    {
+      s = format (s, "%-" SESSION_CLI_STATE_LEN "U", transport_formatter, tp, ss->connection_index,
+		  ss->thread_index, TRANSPORT_FMT_REQ_F_STATE);
+    }
+
+  if (wants_io)
+    s = format_session_io (s, ss);
+
+  if (fmt.transport_detail)
+    s = format (s, "%U", transport_formatter, tp, ss->connection_index, ss->thread_index,
+		TRANSPORT_FMT_REQ_F_DETAIL);
+
+  return s;
+}
+
+/*
+ * Format a session according to the session format request.
  */
 u8 *
-format_session (u8 * s, va_list * args)
+format_session (u8 *s, va_list *args)
 {
   session_t *ss = va_arg (*args, session_t *);
-  int verbose = va_arg (*args, int);
+  session_fmt_req_t fmt = { .as_u32 = va_arg (*args, int) };
   u32 tp = session_get_transport_proto (ss);
-  u8 *str = 0;
+  format_function_t *transport_formatter = 0;
+  u8 print_fifos = 0, print_session_meta = 0;
 
   if (ss->session_state >= SESSION_STATE_TRANSPORT_DELETED)
     {
@@ -111,60 +184,50 @@ format_session (u8 * s, va_list * args)
       return s;
     }
 
-  if (verbose == 1)
-    {
-      u32 rxf, txf;
+  fmt = session_fmt_req_normalize (fmt);
 
-      rxf = ss->rx_fifo ? svm_fifo_max_dequeue (ss->rx_fifo) : 0;
-      txf = ss->tx_fifo ? svm_fifo_max_dequeue (ss->tx_fifo) : 0;
-      str = format (0, "%-10u%-10u", rxf, txf);
-    }
-
-  if (ss->session_state >= SESSION_STATE_ACCEPTING
-      || ss->session_state == SESSION_STATE_CREATED)
+  if (PREDICT_TRUE (ss->session_state >= SESSION_STATE_ACCEPTING ||
+		    ss->session_state == SESSION_STATE_CREATED))
     {
-      s = format (s, "%U", format_transport_connection, tp,
-		  ss->connection_index, ss->thread_index, verbose);
-      if (verbose == 1)
-	s = format (s, "%v", str);
-      if (verbose > 1)
-	{
-	  s = format (s, "%U", format_session_fifos, ss, verbose);
-	  s = format (s, " session: state: %U opaque: 0x%x flags: %U\n",
-		      format_session_state, ss, ss->opaque,
-		      format_session_flags, ss);
-	}
+      transport_formatter = format_transport_connection;
+      print_fifos = fmt.session_detail && ss->rx_fifo && ss->tx_fifo;
+      print_session_meta = fmt.session_detail;
     }
   else if (ss->session_state == SESSION_STATE_LISTENING)
     {
-      s = format (s, "%U%v", format_transport_listen_connection,
-		  tp, ss->connection_index, ss->thread_index, verbose, str);
-      if (verbose > 1)
-	s = format (s, "\n%U", format_session_fifos, ss, verbose);
+      transport_formatter = format_transport_listen_connection;
+      print_fifos = fmt.session_detail && ss->rx_fifo && ss->tx_fifo;
     }
   else if (ss->session_state == SESSION_STATE_CONNECTING)
     {
-      if (ss->flags & SESSION_F_HALF_OPEN)
-	{
-	  s = format (s, "%U", format_transport_half_open_connection, tp,
-		      ss->connection_index, ss->thread_index, verbose);
-	  s = format (s, "%v", str);
-	}
-      else
-	s = format (s, "%U", format_transport_connection, tp,
-		    ss->connection_index, ss->thread_index, verbose);
+      /* Transports for migrating ho sessions might've been cleaned up already */
+      if ((ss->flags & SESSION_F_IS_MIGRATING) && (ss->flags & SESSION_F_HALF_OPEN))
+	return s;
+      transport_formatter =
+	((ss->flags & SESSION_F_HALF_OPEN) ? format_transport_half_open_connection :
+					     format_transport_connection);
+      print_fifos = fmt.session_detail && ss->rx_fifo && ss->tx_fifo;
+      print_session_meta = fmt.session_detail;
     }
   else
-    {
-      clib_warning ("Session in state: %d!", ss->session_state);
-    }
-  vec_free (str);
+    clib_warning ("Session in state: %d!", ss->session_state);
+
+  if (!transport_formatter)
+    return s;
+
+  s = format_session_transport (s, ss, tp, fmt, transport_formatter);
+
+  if (print_fifos)
+    s = format (s, fmt.transport_detail ? "%U" : "\n%U", format_session_fifos, ss, fmt.level);
+  if (print_session_meta)
+    s = format (s, " session: state: %U opaque: 0x%x flags: %U\n", format_session_state, ss,
+		ss->opaque, format_session_flags, ss);
 
   return s;
 }
 
 uword
-unformat_stream_session_id (unformat_input_t * input, va_list * args)
+unformat_stream_session_id (unformat_input_t *input, va_list *args)
 {
   u8 *proto = va_arg (*args, u8 *);
   u32 *fib_index = va_arg (*args, u32 *);
@@ -217,23 +280,22 @@ unformat_stream_session_id (unformat_input_t * input, va_list * args)
 }
 
 uword
-unformat_session_state (unformat_input_t * input, va_list * args)
+unformat_session_state (unformat_input_t *input, va_list *args)
 {
   session_state_t *state = va_arg (*args, session_state_t *);
-  u8 *state_vec = 0;
   int rv = 0;
 
-#define _(sym, str)					\
-  if (unformat (input, str))				\
-    {							\
-      *state = SESSION_STATE_ ## sym;			\
-      rv = 1;						\
-      goto done;					\
+#define _(sym, str)                                                           \
+  if (unformat (input, str))                                                  \
+    {                                                                         \
+      *state = SESSION_STATE_##sym;                                           \
+      rv = 1;                                                                 \
+      goto done;                                                              \
     }
   foreach_session_state
 #undef _
-done:
-  vec_free (state_vec);
+    done:;
+
   return rv;
 }
 
@@ -259,7 +321,7 @@ unformat_ip_port (unformat_input_t *input, va_list *args)
 }
 
 uword
-unformat_session (unformat_input_t * input, va_list * args)
+unformat_session (unformat_input_t *input, va_list *args)
 {
   session_t **result = va_arg (*args, session_t **);
   u32 lcl_port = 0, rmt_port = 0, fib_index = 0;
@@ -289,7 +351,7 @@ unformat_session (unformat_input_t * input, va_list * args)
 }
 
 uword
-unformat_transport_connection (unformat_input_t * input, va_list * args)
+unformat_transport_connection (unformat_input_t *input, va_list *args)
 {
   transport_connection_t **result = va_arg (*args, transport_connection_t **);
   u32 suggested_proto = va_arg (*args, u32);
@@ -303,8 +365,8 @@ unformat_transport_connection (unformat_input_t * input, va_list * args)
 		 &lcl, &rmt, &lcl_port, &rmt_port, &is_ip4))
     return 0;
 
-  proto = (proto == (u8) ~ 0) ? suggested_proto : proto;
-  if (proto == (u8) ~ 0)
+  proto = (proto == (u8) ~0) ? suggested_proto : proto;
+  if (proto == (u8) ~0)
     return 0;
   if (is_ip4)
     tc = session_lookup_connection4 (fib_index, &lcl.ip4, &rmt.ip4,
@@ -324,7 +386,7 @@ unformat_transport_connection (unformat_input_t * input, va_list * args)
 }
 
 static void
-session_cli_show_all_sessions (vlib_main_t * vm, int verbose)
+session_cli_show_all_sessions (vlib_main_t *vm, int verbose)
 {
   session_main_t *smm = &session_main;
   u32 n_closed, thread_index;
@@ -349,28 +411,30 @@ session_cli_show_all_sessions (vlib_main_t * vm, int verbose)
 
       if (pool_elts (pool) > 50)
 	{
-	  vlib_cli_output (vm, "Thread %u: %d sessions. Verbose output "
+	  vlib_cli_output (vm,
+			   "Thread %u: %d sessions. Verbose output "
 			   "suppressed. For more details use filters.",
 			   thread_index, pool_elts (pool));
 	  continue;
 	}
 
       if (verbose == 1)
-	vlib_cli_output (vm, "%s%-" SESSION_CLI_ID_LEN "s%-"
-			 SESSION_CLI_STATE_LEN "s%-10s%-10s",
-			 thread_index ? "\n" : "",
-			 "Connection", "State", "Rx-f", "Tx-f");
+	vlib_cli_output (
+	  vm,
+	  "%s%-" SESSION_CLI_ID_LEN "s%-" SESSION_CLI_STATE_LEN "s%-10s%-10s",
+	  thread_index ? "\n" : "", "Connection", "State", "Rx-f", "Tx-f");
 
       n_closed = 0;
 
-      pool_foreach (s, pool)  {
-        if (s->session_state >= SESSION_STATE_TRANSPORT_DELETED)
-          {
-            n_closed += 1;
-            continue;
-          }
-        vlib_cli_output (vm, "%U", format_session, s, verbose);
-      }
+      pool_foreach (s, pool)
+	{
+	  if (s->session_state >= SESSION_STATE_TRANSPORT_DELETED)
+	    {
+	      n_closed += 1;
+	      continue;
+	    }
+	  vlib_cli_output (vm, "%U", format_session, s, verbose);
+	}
 
       if (!n_closed)
 	vlib_cli_output (vm, "Thread %d: active sessions %u", thread_index,
@@ -418,7 +482,7 @@ session_cli_filter_check (session_t *s, session_cli_filter_t *sf)
       session_state_t *state;
       vec_foreach (state, sf->states)
 	if (s->session_state == *state)
-	goto check_transport;
+	  goto check_transport;
       return 0;
     }
 
@@ -428,12 +492,12 @@ check_transport:
       session_get_transport_proto (s) != sf->transport_proto)
     return 0;
 
-  if (s->session_state >= SESSION_STATE_TRANSPORT_DELETED)
-    return 0;
-
   /* No explicit ip:port match requested */
   if (!sf->endpt_flags)
     return 1;
+
+  if (s->session_state >= SESSION_STATE_TRANSPORT_DELETED)
+    return 0;
 
   tc = session_get_transport (s);
   if (sf->endpt_flags & SESSION_CLI_FILTER_ENDPT_LOCAL)
@@ -451,6 +515,152 @@ check_transport:
 	return 1;
     }
   return 0;
+}
+
+typedef struct session_tree_node_
+{
+  u32 session_index;
+  u32 *children;
+  u32 depth;
+} session_tree_node_t;
+
+typedef struct session_tree_
+{
+  session_tree_node_t *nodes;
+  u32 *roots;
+  uword *session_index_to_node;
+} session_tree_t;
+
+static void
+session_tree_insert_node (session_tree_t *st, u32 parent_index,
+			  u32 session_index)
+{
+  session_tree_node_t *node, *parent;
+  u32 node_index;
+
+  if (hash_get (st->session_index_to_node, session_index))
+    return;
+
+  pool_get_zero (st->nodes, node);
+  node->session_index = session_index;
+  node_index = node - st->nodes;
+  hash_set (st->session_index_to_node, session_index, node_index);
+
+  if (parent_index == SESSION_INVALID_INDEX)
+    vec_add1 (st->roots, node_index);
+  else
+    {
+      uword *pip = hash_get (st->session_index_to_node, parent_index);
+      if (!pip)
+	return;
+
+      parent = pool_elt_at_index (st->nodes, *pip);
+      node->depth = parent->depth + 1;
+      vec_add1 (parent->children, node_index);
+    }
+}
+
+static void
+session_tree_insert_session (session_tree_t *st, session_t *s)
+{
+  transport_endpt_attr_t attr = { .type =
+				    TRANSPORT_ENDPT_ATTR_NEXT_TRANSPORT };
+  session_handle_t parent_sh = SESSION_INVALID_HANDLE;
+  u32 parent_index;
+
+  if (!session_transport_attribute (s, 1 /* is_get */, &attr))
+    parent_sh = attr.next_transport;
+
+  parent_index = session_index_from_handle (parent_sh);
+
+  /* parent not yet part of tree */
+  if (parent_sh != SESSION_INVALID_HANDLE && !(hash_get (st->session_index_to_node, parent_index)))
+    {
+      session_t *parent_s = session_get_from_handle_if_valid (parent_sh);
+      if (!parent_s)
+	{
+	  /* add as root session */
+	  session_tree_insert_node (st, SESSION_INVALID_INDEX, s->session_index);
+	  return;
+	}
+      session_tree_insert_session (st, parent_s);
+    }
+
+  session_tree_insert_node (st, parent_index, s->session_index);
+}
+
+static void
+session_tree_reset (session_tree_t *st)
+{
+  session_tree_node_t *node;
+
+  vec_foreach (node, st->nodes)
+    vec_free (node->children);
+
+  pool_free (st->nodes);
+  vec_free (st->roots);
+  hash_free (st->session_index_to_node);
+}
+
+static void
+session_cli_show_session_tree (vlib_main_t *vm, u8 force_print)
+{
+  session_main_t *smm = &session_main;
+  const u32 tree_print_limit = 50;
+  session_worker_t *wrk;
+  session_t *s;
+  u32 thread_index, *node_index;
+  session_tree_t _st = {}, *st = &_st;
+
+  for (thread_index = 0; thread_index < vec_len (smm->wrk); thread_index++)
+    {
+      wrk = session_main_get_worker (thread_index);
+
+      vlib_cli_output (vm, "Thread %d: %u sessions", thread_index,
+		       pool_elts (wrk->sessions));
+
+      if (pool_elts (wrk->sessions) > tree_print_limit && !force_print)
+	{
+	  vlib_cli_output (vm, "output suppressed due to number of sessions");
+	  continue;
+	}
+
+      /*
+       * build bottom up session tree/forest, i.e., network towards
+       * applications
+       */
+      pool_foreach (s, wrk->sessions)
+	{
+	  if (s->session_state >= SESSION_STATE_TRANSPORT_DELETED ||
+	      s->session_state <= SESSION_STATE_CREATED)
+	    continue;
+	  session_tree_insert_session (st, s);
+	}
+
+      u32 *node_stack = 0;
+
+      /* DFT print of tree */
+      vec_foreach (node_index, st->roots)
+	{
+	  vec_add1 (node_stack, *node_index);
+
+	  while (vec_len (node_stack))
+	    {
+	      session_tree_node_t *node =
+		pool_elt_at_index (st->nodes, vec_pop (node_stack));
+	      session_t *s = session_get (node->session_index, thread_index);
+	      u32 *child_index;
+	      session_fmt_req_t fmt = { .level = 1 };
+
+	      fmt.conn_id_indent = clib_min (node->depth, SESSION_FMT_REQ_CONN_ID_INDENT_MAX);
+	      vlib_cli_output (vm, "%U", format_session, s, fmt.as_u32);
+
+	      vec_foreach (child_index, node->children)
+		vec_add1 (node_stack, *child_index);
+	    }
+	}
+      session_tree_reset (st);
+    }
 }
 
 static void
@@ -500,13 +710,16 @@ session_cli_show_session_filter (vlib_main_t *vm, session_cli_filter_t *sf)
       count += 1;
       if (sf->verbose)
 	{
-	if (!(sf->flags & SESSION_CLI_FILTER_FORCE_PRINT) &&
-	    (count > 50 || (sf->verbose > 1 && count > 10)))
-	  {
-	    output_suppressed = 1;
+	  if (!(sf->flags & SESSION_CLI_FILTER_FORCE_PRINT) &&
+	      (count > 50 || (sf->verbose > 1 && count > 10)))
+	    {
+	      output_suppressed = 1;
+	      continue;
+	    }
+	  /* supress printing of transport deleted sessions */
+	  if (s->session_state >= SESSION_STATE_TRANSPORT_DELETED)
 	    continue;
-	  }
-	vlib_cli_output (vm, "%U", format_session, s, sf->verbose);
+	  vlib_cli_output (vm, "%U", format_session, s, sf->verbose);
 	}
     }
 
@@ -555,7 +768,7 @@ session_cli_show_events (vlib_main_t *vm, clib_thread_index_t thread_index)
 }
 
 static void
-session_cli_print_session_states (vlib_main_t * vm)
+session_cli_print_session_states (vlib_main_t *vm)
 {
 #define _(sym, str) vlib_cli_output (vm, str);
   foreach_session_state
@@ -582,19 +795,19 @@ format_rt_backend (u8 *s, va_list *args)
 }
 
 static clib_error_t *
-show_session_command_fn (vlib_main_t * vm, unformat_input_t * input,
-			 vlib_cli_command_t * cmd)
+show_session_command_fn (vlib_main_t *vm, unformat_input_t *input,
+			 vlib_cli_command_t *cmd)
 {
-  u8 one_session = 0, do_listeners = 0, sst, do_elog = 0, do_filter = 0;
+  u8 one_session = 0, do_listeners = 0, do_elog = 0, do_filter = 0;
   u32 track_index, thread_index = 0, session_index;
   transport_proto_t transport_proto = TRANSPORT_PROTO_INVALID;
   session_state_t state = SESSION_N_STATES;
   session_main_t *smm = &session_main;
+  u8 do_tree = 0, do_events = 0;
   clib_error_t *error = 0;
   app_worker_t *app_wrk;
   u32 transport_index;
   const u8 *app_name;
-  u8 do_events = 0;
   int verbose = 0;
   session_t *s;
   session_cli_filter_t sf = {
@@ -611,28 +824,35 @@ show_session_command_fn (vlib_main_t * vm, unformat_input_t * input,
        */
       if (unformat (input, "protos"))
 	{
-	vlib_cli_output (vm, "%U", format_transport_protos);
-	goto done;
+	  vlib_cli_output (vm, "%U", format_transport_protos);
+	  goto done;
 	}
       else if (unformat (input, "transport"))
 	{
-	vlib_cli_output (vm, "%U", format_transport_state);
-	goto done;
+	  vlib_cli_output (vm, "%U", format_transport_state);
+	  goto done;
 	}
       else if (unformat (input, "rt-backend"))
 	{
-	vlib_cli_output (vm, "%U", format_rt_backend, smm->rt_engine_type);
-	goto done;
+	  vlib_cli_output (vm, "%U", format_rt_backend, smm->rt_engine_type);
+	  goto done;
 	}
       else if (unformat (input, "states"))
 	{
-	session_cli_print_session_states (vm);
-	goto done;
+	  session_cli_print_session_states (vm);
+	  goto done;
 	}
       else if (unformat (input, "verbose %d", &verbose))
 	;
       else if (unformat (input, "verbose"))
 	verbose = 1;
+      /*
+       * session tree
+       */
+      else if (unformat (input, "tree"))
+	{
+	  do_tree = 1;
+	}
       /*
        * listeners
        */
@@ -671,16 +891,19 @@ show_session_command_fn (vlib_main_t * vm, unformat_input_t * input,
 					 thread_index);
 	  if (!tc)
 	    {
-	      vlib_cli_output (vm, "transport connection %u thread %u is not"
-			       " allocated", transport_index, thread_index);
+	      vlib_cli_output (vm,
+			       "transport connection %u thread %u is not"
+			       " allocated",
+			       transport_index, thread_index);
 	      goto done;
 	    }
 	  s = session_get_if_valid (tc->s_index, thread_index);
 	  if (!s)
 	    {
-	      vlib_cli_output (vm, "session for transport connection %u "
-			       "thread %u does not exist", transport_index,
-			       thread_index);
+	      vlib_cli_output (vm,
+			       "session for transport connection %u "
+			       "thread %u does not exist",
+			       transport_index, thread_index);
 	      goto done;
 	    }
 	  one_session = 1;
@@ -746,17 +969,17 @@ show_session_command_fn (vlib_main_t * vm, unformat_input_t * input,
       u8 *str = format (0, "%U", format_session, s, 3);
       if (do_elog && s->session_state != SESSION_STATE_LISTENING)
 	{
-	  elog_main_t *em = &vlib_global_main.elog_main;
+	  elog_main_t *em = vlib_get_elog_main ();
 	  transport_connection_t *tc;
 	  f64 dt;
 
 	  tc = session_get_transport (s);
 	  track_index = transport_elog_track_index (tc);
-	  dt = (em->init_time.cpu - vm->clib_time.init_cpu_time)
-	    * vm->clib_time.seconds_per_clock;
+	  dt = (em->init_time.cpu - vm->clib_time.init_cpu_time) *
+	       vm->clib_time.seconds_per_clock;
 	  if (track_index != ~0)
-	    str = format (str, " session elog:\n%U", format_elog_track, em,
-			  dt, track_index);
+	    str = format (str, " session elog:\n%U", format_elog_track, em, dt,
+			  track_index);
 	}
       vlib_cli_output (vm, "%v", str);
       vec_free (str);
@@ -765,25 +988,32 @@ show_session_command_fn (vlib_main_t * vm, unformat_input_t * input,
 
   if (do_listeners)
     {
-      sst = session_type_from_proto_and_ip (transport_proto, 1);
+      u8 sst4 = session_type_from_proto_and_ip (transport_proto, 1);
+      u8 sst6 = session_type_from_proto_and_ip (transport_proto, 0);
       vlib_cli_output (vm, "%-" SESSION_CLI_ID_LEN "s%-24s", "Listener",
 		       "App");
 
-      pool_foreach (s, smm->wrk[0].sessions)  {
-	if (s->session_state != SESSION_STATE_LISTENING
-	    || s->session_type != sst)
-	  continue;
-	app_wrk = app_worker_get (s->app_wrk_index);
-	app_name = application_name_from_index (app_wrk->app_index);
-	vlib_cli_output (vm, "%U%-25v%", format_session, s, 0,
-			 app_name);
-      }
+      pool_foreach (s, smm->wrk[0].sessions)
+	{
+	  if (s->session_state != SESSION_STATE_LISTENING ||
+	      (s->session_type != sst4 && s->session_type != sst6))
+	    continue;
+	  app_wrk = app_worker_get (s->app_wrk_index);
+	  app_name = application_name_from_index (app_wrk->app_index);
+	  vlib_cli_output (vm, "%-" SESSION_CLI_ID_LEN "U%-25v%", format_session, s, 0, app_name);
+	}
       goto done;
     }
 
   if (do_events)
     {
       session_cli_show_events (vm, thread_index);
+      goto done;
+    }
+
+  if (do_tree)
+    {
+      session_cli_show_session_tree (vm, sf.flags & SESSION_CLI_FILTER_FORCE_PRINT);
       goto done;
     }
 
@@ -808,12 +1038,12 @@ VLIB_CLI_COMMAND (vlib_cli_show_session_command) = {
     "[transport][events][listeners <proto>] "
     "[<session-id>][thread <n> [[proto <p>] index <n>]][elog] "
     "[thread <n>][proto <proto>][state <state>][range <min> [<max>]] "
-    "[lcl|rmt|ep <ip>[:<port>]][force-print]",
+    "[lcl|rmt|ep <ip>[:<port>]][tree][force-print]",
   .function = show_session_command_fn,
 };
 
 static int
-clear_session (session_t * s)
+clear_session (session_t *s)
 {
   app_worker_t *server_wrk = app_worker_get (s->app_wrk_index);
   app_worker_close_notify (server_wrk, s);
@@ -821,13 +1051,13 @@ clear_session (session_t * s)
 }
 
 static clib_error_t *
-clear_session_command_fn (vlib_main_t * vm, unformat_input_t * input,
-			  vlib_cli_command_t * cmd)
+clear_session_command_fn (vlib_main_t *vm, unformat_input_t *input,
+			  vlib_cli_command_t *cmd)
 {
   session_main_t *smm = &session_main;
   clib_thread_index_t thread_index = 0, clear_all = 0;
   session_worker_t *wrk;
-  u32 session_index = ~0;
+  u32 session_index = ~0, thread = 0;
   session_t *session;
 
   if (!smm->is_enabled)
@@ -837,8 +1067,10 @@ clear_session_command_fn (vlib_main_t * vm, unformat_input_t * input,
 
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     {
-      if (unformat (input, "thread %d", &thread_index))
-	;
+      if (unformat (input, "thread %d", &thread))
+	{
+	  thread_index = thread;
+	}
       else if (unformat (input, "session %d", &session_index))
 	;
       else if (unformat (input, "all"))
@@ -864,26 +1096,25 @@ clear_session_command_fn (vlib_main_t * vm, unformat_input_t * input,
     {
       vec_foreach (wrk, smm->wrk)
 	{
-	  pool_foreach (session, wrk->sessions)  {
-	    clear_session (session);
-	  }
+	  pool_foreach (session, wrk->sessions)
+	    {
+	      clear_session (session);
+	    }
 	};
     }
 
   return 0;
 }
 
-VLIB_CLI_COMMAND (clear_session_command, static) =
-{
+VLIB_CLI_COMMAND (clear_session_command, static) = {
   .path = "clear session",
   .short_help = "clear session thread <thread> session <index>",
   .function = clear_session_command_fn,
 };
 
 static clib_error_t *
-show_session_fifo_trace_command_fn (vlib_main_t * vm,
-				    unformat_input_t * input,
-				    vlib_cli_command_t * cmd)
+show_session_fifo_trace_command_fn (vlib_main_t *vm, unformat_input_t *input,
+				    vlib_cli_command_t *cmd)
 {
   session_t *s = 0;
   u8 is_rx = 0, *str = 0;
@@ -913,24 +1144,22 @@ show_session_fifo_trace_command_fn (vlib_main_t * vm,
       return 0;
     }
 
-  str = is_rx ?
-    svm_fifo_dump_trace (str, s->rx_fifo) :
-    svm_fifo_dump_trace (str, s->tx_fifo);
+  str = is_rx ? svm_fifo_dump_trace (str, s->rx_fifo) :
+		svm_fifo_dump_trace (str, s->tx_fifo);
 
   vlib_cli_output (vm, "%v", str);
   return 0;
 }
 
-VLIB_CLI_COMMAND (show_session_fifo_trace_command, static) =
-{
+VLIB_CLI_COMMAND (show_session_fifo_trace_command, static) = {
   .path = "show session fifo trace",
   .short_help = "show session fifo trace <session>",
   .function = show_session_fifo_trace_command_fn,
 };
 
 static clib_error_t *
-session_replay_fifo_command_fn (vlib_main_t * vm, unformat_input_t * input,
-				vlib_cli_command_t * cmd)
+session_replay_fifo_command_fn (vlib_main_t *vm, unformat_input_t *input,
+				vlib_cli_command_t *cmd)
 {
   session_t *s = 0;
   u8 is_rx = 0, *str = 0;
@@ -958,24 +1187,22 @@ session_replay_fifo_command_fn (vlib_main_t * vm, unformat_input_t * input,
       return 0;
     }
 
-  str = is_rx ?
-    svm_fifo_replay (str, s->rx_fifo, 0, 1) :
-    svm_fifo_replay (str, s->tx_fifo, 0, 1);
+  str = is_rx ? svm_fifo_replay (str, s->rx_fifo, 0, 1) :
+		svm_fifo_replay (str, s->tx_fifo, 0, 1);
 
   vlib_cli_output (vm, "%v", str);
   return 0;
 }
 
-VLIB_CLI_COMMAND (session_replay_fifo_trace_command, static) =
-{
+VLIB_CLI_COMMAND (session_replay_fifo_trace_command, static) = {
   .path = "session replay fifo",
   .short_help = "session replay fifo <session>",
   .function = session_replay_fifo_command_fn,
 };
 
 static clib_error_t *
-session_enable_disable_fn (vlib_main_t * vm, unformat_input_t * input,
-			   vlib_cli_command_t * cmd)
+session_enable_disable_fn (vlib_main_t *vm, unformat_input_t *input,
+			   vlib_cli_command_t *cmd)
 {
   session_enable_disable_args_t args = {};
   session_main_t *smm = &session_main;
@@ -986,15 +1213,15 @@ session_enable_disable_fn (vlib_main_t * vm, unformat_input_t * input,
 	{
 	  args.is_en = 1;
 	  if (unformat (input, "rt-backend"))
-	  if (unformat (input, "sdl"))
-	    args.rt_engine_type = RT_BACKEND_ENGINE_SDL;
-	  else if (unformat (input, "rule-table"))
-	    args.rt_engine_type = RT_BACKEND_ENGINE_RULE_TABLE;
+	    if (unformat (input, "sdl"))
+	      args.rt_engine_type = RT_BACKEND_ENGINE_SDL;
+	    else if (unformat (input, "rule-table"))
+	      args.rt_engine_type = RT_BACKEND_ENGINE_RULE_TABLE;
+	    else
+	      return clib_error_return (0, "unknown input `%U'",
+					format_unformat_error, input);
 	  else
-	    return clib_error_return (0, "unknown input `%U'",
-				      format_unformat_error, input);
-	  else
-	  args.rt_engine_type = RT_BACKEND_ENGINE_NONE;
+	    args.rt_engine_type = RT_BACKEND_ENGINE_NONE;
 	}
       else if (unformat (input, "disable"))
 	{
@@ -1081,10 +1308,136 @@ VLIB_CLI_COMMAND (clear_session_stats_command, static) = {
   .function = clear_session_stats_fn,
 };
 
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */
+static clib_error_t *
+session_config_fn (vlib_main_t *vm, unformat_input_t *input)
+{
+  session_main_t *smm = &session_main;
+  u32 nitems;
+  uword tmp;
+
+  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    {
+      if (unformat (input, "wrk-mq-length %d", &nitems))
+	{
+	  if (nitems >= 2048)
+	    smm->configured_wrk_mq_length = nitems;
+	  else
+	    clib_warning ("event queue length %d too small, ignored", nitems);
+	}
+      else if (unformat (input, "wrk-mqs-segment-size %U", unformat_memory_size,
+			 &smm->wrk_mqs_segment_size))
+	;
+      else if (unformat (input, "preallocated-sessions %d", &smm->preallocated_sessions))
+	;
+      else if (unformat (input, "v4-session-table-buckets %d",
+			 &smm->configured_v4_session_table_buckets))
+	;
+      else if (unformat (input, "v4-halfopen-table-buckets %d",
+			 &smm->configured_v4_halfopen_table_buckets))
+	;
+      else if (unformat (input, "v6-session-table-buckets %d",
+			 &smm->configured_v6_session_table_buckets))
+	;
+      else if (unformat (input, "v6-halfopen-table-buckets %d",
+			 &smm->configured_v6_halfopen_table_buckets))
+	;
+      else if (unformat (input, "v4-session-table-memory %U", unformat_memory_size, &tmp))
+	{
+	  if (tmp >= 0x100000000)
+	    return clib_error_return (0, "memory size %llx (%lld) too large", tmp, tmp);
+	  smm->configured_v4_session_table_memory = tmp;
+	}
+      else if (unformat (input, "v4-halfopen-table-memory %U", unformat_memory_size, &tmp))
+	{
+	  if (tmp >= 0x100000000)
+	    return clib_error_return (0, "memory size %llx (%lld) too large", tmp, tmp);
+	  smm->configured_v4_halfopen_table_memory = tmp;
+	}
+      else if (unformat (input, "v6-session-table-memory %U", unformat_memory_size, &tmp))
+	{
+	  if (tmp >= 0x100000000)
+	    return clib_error_return (0, "memory size %llx (%lld) too large", tmp, tmp);
+	  smm->configured_v6_session_table_memory = tmp;
+	}
+      else if (unformat (input, "v6-halfopen-table-memory %U", unformat_memory_size, &tmp))
+	{
+	  if (tmp >= 0x100000000)
+	    return clib_error_return (0, "memory size %llx (%lld) too large", tmp, tmp);
+	  smm->configured_v6_halfopen_table_memory = tmp;
+	}
+      else if (unformat (input, "local-endpoints-table-memory %U", unformat_memory_size, &tmp))
+	{
+	  if (tmp >= 0x100000000)
+	    return clib_error_return (0, "memory size %llx (%lld) too large", tmp, tmp);
+	  smm->local_endpoints_table_memory = tmp;
+	}
+      else if (unformat (input, "local-endpoints-table-buckets %d",
+			 &smm->local_endpoints_table_buckets))
+	;
+      else if (unformat (input, "min-src-port %d", &tmp))
+	smm->port_allocator_min_src_port = tmp;
+      else if (unformat (input, "max-src-port %d", &tmp))
+	smm->port_allocator_max_src_port = tmp;
+      else if (unformat (input, "enable rt-backend rule-table"))
+	{
+	  smm->rt_engine_type = RT_BACKEND_ENGINE_RULE_TABLE;
+	  smm->session_enable_asap = 1;
+	}
+      else if (unformat (input, "enable rt-backend sdl"))
+	{
+	  smm->rt_engine_type = RT_BACKEND_ENGINE_SDL;
+	  smm->session_enable_asap = 1;
+	}
+      else if (unformat (input, "enable"))
+	{
+	  /* enable session without rt-backend */
+	  smm->rt_engine_type = RT_BACKEND_ENGINE_NONE;
+	  smm->session_enable_asap = 1;
+	}
+      else if (unformat (input, "poll-main"))
+	smm->poll_main = 1;
+      else if (unformat (input, "use-private-rx-mqs"))
+	smm->use_private_rx_mqs = 1;
+      else if (unformat (input, "no-adaptive"))
+	smm->no_adaptive = 1;
+      else if (unformat (input, "use-dma"))
+	smm->dma_enabled = 1;
+      else if (unformat (input, "nat44-original-dst-enable"))
+	{
+	  smm->original_dst_lookup =
+	    vlib_get_plugin_symbol ("nat_plugin.so", "nat44_original_dst_lookup");
+	}
+      else if (unformat (input, "no-dump-segments"))
+	smm->no_dump_segments = 1;
+      /*
+       * Deprecated but maintained for compatibility
+       */
+      else if (unformat (input, "use-app-socket-api"))
+	;
+      else if (unformat (input, "use-bapi-socket-api"))
+	{
+	  clib_warning ("App attachment using binary-api is deprecated in favor "
+			"of socket api. Support for bapi may be removed in the future.");
+	  (void) appns_sapi_enable_disable (0 /* is_enable */);
+	}
+      else if (unformat (input, "evt_qs_memfd_seg"))
+	;
+      else if (unformat (input, "segment-baseva 0x%lx", &tmp))
+	;
+      else if (unformat (input, "evt_qs_seg_size %U", unformat_memory_size,
+			 &smm->wrk_mqs_segment_size))
+	;
+      else if (unformat (input, "event-queue-length %d", &nitems))
+	{
+	  if (nitems >= 2048)
+	    smm->configured_wrk_mq_length = nitems;
+	  else
+	    clib_warning ("event queue length %d too small, ignored", nitems);
+	}
+      else
+	return clib_error_return (0, "unknown input `%U'", format_unformat_error, input);
+    }
+  return 0;
+}
+
+VLIB_CONFIG_FUNCTION (session_config_fn, "session");

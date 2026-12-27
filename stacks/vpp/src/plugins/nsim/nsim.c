@@ -1,19 +1,8 @@
-/*
- * nsim.c - skeleton vpp engine plug-in
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) <current-year> <your-organization>
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
+/* nsim.c - skeleton vpp engine plug-in */
 
 /**
  * @file
@@ -96,7 +85,6 @@ nsim_output_feature_enable_disable (nsim_main_t * nsm, u32 sw_if_index,
 				    int enable_disable)
 {
   vnet_sw_interface_t *sw;
-  vnet_hw_interface_t *hw;
   int rv = 0;
 
   if (nsm->is_configured == 0)
@@ -112,12 +100,18 @@ nsim_output_feature_enable_disable (nsim_main_t * nsm, u32 sw_if_index,
   if (sw->type != VNET_SW_INTERFACE_TYPE_HARDWARE)
     return VNET_API_ERROR_INVALID_SW_IF_INDEX;
 
-  /* Add a graph arc for the input / wheel scraper node */
-  hw = vnet_get_hw_interface (nsm->vnet_main, sw_if_index);
+  /* Add a graph arc from the wheel scraper to "interface-output-arc-end". The
+   * delayed packet has already traversed "<ifname>-output" (the arc start node,
+   * where TX offload ran and the pcap TX hook fired) on its way into nsim, so we
+   * reinject past it, straight to the arc-end node that does the per-buffer TX
+   * demux and populates the driver tx-frame scalar. This avoids re-running the
+   * output arc -- in particular the pcap TX hook, which would otherwise capture
+   * every shaped packet a second time. */
   vec_validate_init_empty (nsm->output_next_index_by_sw_if_index, sw_if_index,
 			   ~0);
   nsm->output_next_index_by_sw_if_index[sw_if_index] = vlib_node_add_next (
-    nsm->vlib_main, nsim_input_node.index, hw->output_node_index);
+    nsm->vlib_main, nsim_input_node.index,
+    vlib_get_node_by_name (nsm->vlib_main, (u8 *) "interface-output-arc-end")->index);
 
   vnet_feature_enable_disable ("interface-output", "nsim-output-feature",
 			       sw_if_index, enable_disable, 0, 0);
@@ -148,8 +142,8 @@ nsim_wheel_alloc (nsim_main_t *nsm)
 }
 
 static int
-nsim_configure (nsim_main_t *nsm, f64 bandwidth, f64 delay, u32 packet_size,
-		f64 drop_fraction, f64 reorder_fraction)
+nsim_configure (nsim_main_t *nsm, f64 bandwidth, f64 delay, u32 packet_size, f64 drop_fraction,
+		f64 reorder_fraction, f64 reorder_delay, f64 buffer)
 {
   u64 total_buffer_size_in_bytes, per_worker_buffer_size, wheel_slots_per_wrk;
   int i, num_workers = vlib_num_workers ();
@@ -174,15 +168,36 @@ nsim_configure (nsim_main_t *nsm, f64 bandwidth, f64 delay, u32 packet_size,
 	{
 	  clib_mem_vm_free (nsm->wheel_by_thread[i], nsm->mmap_size);
 	  nsm->wheel_by_thread[i] = 0;
+	  if (nsm->reorder_wheel_by_thread && nsm->reorder_wheel_by_thread[i])
+	    {
+	      clib_mem_vm_free (nsm->reorder_wheel_by_thread[i], nsm->mmap_size);
+	      nsm->reorder_wheel_by_thread[i] = 0;
+	    }
 	}
     }
 
   nsm->delay = delay;
-  nsm->drop_fraction = drop_fraction;
+  /* Uniform drop is the default loss model; the CLI may override it with a
+   * richer model (burst/one-shot/targeted) after nsim_configure returns. */
+  nsim_loss_model_uniform (&nsm->loss, drop_fraction);
   nsm->reorder_fraction = reorder_fraction;
+  nsm->reorder_delay = reorder_delay;
+  nsm->buffer_time = buffer;
+  /* Per-packet serialization time at the bottleneck rate. Only used by the
+   * queued model (buffer > 0). bandwidth is bits/sec. */
+  nsm->serialization_time = (f64) (packet_size * 8) / bandwidth;
+  /* Constant rate by default; the CLI may install a time-varying rate model
+   * after nsim_configure returns (queued model only). */
+  nsim_rate_model_reset (&nsm->rate);
 
-  /* delay in seconds, bandwidth in bits/sec */
-  total_buffer_size_in_bytes = ((delay * bandwidth) / 8.0) + 0.5;
+  /* Size the wheel to hold the configured backlog. In the default fixed-delay
+   * model that backlog is one bandwidth-delay product; in the queued
+   * (bufferbloat) model it is the configured buffer depth, which is decoupled
+   * from the BDP so cwnd can grow well past it before the buffer overflows. */
+  if (buffer > 0.0)
+    total_buffer_size_in_bytes = ((buffer * bandwidth) / 8.0) + 0.5;
+  else
+    total_buffer_size_in_bytes = ((delay * bandwidth) / 8.0) + 0.5;
 
   /*
    * Work out how much buffering each worker needs, assuming decent
@@ -202,11 +217,18 @@ nsim_configure (nsim_main_t *nsm, f64 bandwidth, f64 delay, u32 packet_size,
   nsm->wheel_slots_per_wrk = wheel_slots_per_wrk;
 
   vec_validate (nsm->wheel_by_thread, num_workers);
+  if (reorder_fraction > 0.0)
+    vec_validate (nsm->reorder_wheel_by_thread, num_workers);
 
   /* Initialize the output scheduler wheels */
   i = (!nsm->poll_main_thread && num_workers) ? 1 : 0;
   for (; i < num_workers + 1; i++)
-    nsm->wheel_by_thread[i] = nsim_wheel_alloc (nsm);
+    {
+      nsm->wheel_by_thread[i] = nsim_wheel_alloc (nsm);
+      /* Side wheel for late-reordered packets, same geometry */
+      if (reorder_fraction > 0.0)
+	nsm->reorder_wheel_by_thread[i] = nsim_wheel_alloc (nsm);
+    }
 
   vlib_worker_thread_barrier_sync (vm);
 
@@ -405,8 +427,9 @@ vl_api_nsim_configure_t_handler (vl_api_nsim_configure_t * mp)
   if (packets_per_drop > 0)
     drop_fraction = 1.0 / (f64) (packets_per_drop);
 
-  rv = nsim_configure (nsm, bandwidth, delay, packet_size, drop_fraction,
-		       reorder_rate);
+  rv = nsim_configure (nsm, bandwidth, delay, packet_size, drop_fraction, reorder_rate,
+		       reorder_rate > 0.0 ? delay : 0.0 /* reorder_delay */,
+		       0.0 /* buffer: fixed-delay model */);
 
   REPLY_MACRO (VL_API_NSIM_CONFIGURE_REPLY);
 }
@@ -432,8 +455,9 @@ vl_api_nsim_configure2_t_handler (vl_api_nsim_configure2_t * mp)
   if (packets_per_reorder > 0)
     reorder_rate = 1.0 / (f64) packets_per_reorder;
 
-  rv = nsim_configure (nsm, bandwidth, delay, packet_size, drop_fraction,
-		       reorder_rate);
+  rv = nsim_configure (nsm, bandwidth, delay, packet_size, drop_fraction, reorder_rate,
+		       reorder_rate > 0.0 ? delay : 0.0 /* reorder_delay */,
+		       0.0 /* buffer: fixed-delay model */);
 
   REPLY_MACRO (VL_API_NSIM_CONFIGURE2_REPLY);
 }
@@ -644,12 +668,16 @@ format_nsim_config (u8 * s, va_list * args)
 
   s = format (s, "configuration\n");
   s = format (s, " delay: %U\n", format_delay, nsm->delay);
-  if (nsm->drop_fraction)
-    s = format (s, " drop fraction: %.5f\n", nsm->drop_fraction);
+  if (nsm->buffer_time > 0.0)
+    s = format (s, " buffer: %U (queued/bufferbloat model)\n", format_delay, nsm->buffer_time);
   else
-    s = format (s, " drop fraction: 0\n");
+    s = format (s, " buffer: 1 bdp (fixed-delay model)\n");
+  s = format (s, " loss model: %U\n", format_nsim_loss_model, &nsm->loss);
+  if (nsm->rate.type != NSIM_RATE_NONE)
+    s = format (s, " rate model: %U\n", format_nsim_rate_model, &nsm->rate, nsm->packet_size);
   if (nsm->reorder_fraction)
-    s = format (s, " reorder fraction: %.5f\n", nsm->reorder_fraction);
+    s = format (s, " reorder fraction: %.5f delay up to %U\n", nsm->reorder_fraction, format_delay,
+		nsm->reorder_delay);
   else
     s = format (s, " reorder fraction: 0\n");
   s = format (s, " packet size: %u\n", nsm->packet_size);
@@ -696,8 +724,13 @@ static clib_error_t *
 set_nsim_command_fn (vlib_main_t * vm,
 		     unformat_input_t * input, vlib_cli_command_t * cmd)
 {
-  f64 drop_fraction = 0.0, reorder_fraction = 0.0, delay, bandwidth;
+  f64 drop_fraction = 0.0, reorder_fraction = 0.0, reorder_delay = 0.0;
+  f64 delay = 0.0, bandwidth = 0.0, buffer = 0.0;
+  f64 burst_prob = 0.0, burst_dur = 0.0, drop_once_at = 0.0, drop_once_dur = 0.0;
+  f64 rate_stall_bw = 0.0, rate_good_dwell = 0.0, rate_stall_dwell = 0.0;
   u32 packets_per_drop, packets_per_reorder, packet_size = 1500;
+  u32 drop_seq_offset = 0, drop_seq_rxt = 0;
+  u8 drop_seq_set = 0, wifi_preset = 0;
   nsim_main_t *nsm = &nsim_main;
   int rv;
 
@@ -707,6 +740,8 @@ set_nsim_command_fn (vlib_main_t * vm,
 	;
       else if (unformat (input, "bandwidth %U", unformat_bandwidth,
 			 &bandwidth))
+	;
+      else if (unformat (input, "buffer %U", unformat_delay, &buffer))
 	;
       else if (unformat (input, "packet-size %u", &packet_size))
 	;
@@ -733,14 +768,41 @@ set_nsim_command_fn (vlib_main_t * vm,
 	    return clib_error_return
 	      (0, "reorder fraction must be between zero and 1");
 	}
+      else if (unformat (input, "reorder-delay %U", unformat_delay, &reorder_delay))
+	;
+      else if (unformat (input, "burst-loss-prob %f", &burst_prob))
+	{
+	  if (burst_prob < 0.0 || burst_prob > 1.0)
+	    return clib_error_return (0, "burst loss probability must be between zero and 1");
+	}
+      else if (unformat (input, "burst-duration %U", unformat_delay, &burst_dur))
+	;
+      else if (unformat (input, "drop-once after %U for %U", unformat_delay, &drop_once_at,
+			 unformat_delay, &drop_once_dur))
+	;
+      else if (unformat (input, "drop-seq %u retransmits %u", &drop_seq_offset, &drop_seq_rxt))
+	drop_seq_set = 1;
+      else if (unformat (input, "drop-seq %u", &drop_seq_offset))
+	drop_seq_set = 1;
+      else if (unformat (input, "rate-stall bandwidth %U every %U for %U", unformat_bandwidth,
+			 &rate_stall_bw, unformat_delay, &rate_good_dwell, unformat_delay,
+			 &rate_stall_dwell))
+	;
+      else if (unformat (input, "wifi"))
+	wifi_preset = 1;
       else if (unformat (input, "poll-main-thread"))
 	nsm->poll_main_thread = 1;
       else
 	break;
     }
 
-  rv = nsim_configure (nsm, bandwidth, delay, packet_size, drop_fraction,
-		       reorder_fraction);
+  /* Default the reorder displacement to the base delay if reorder is on but no
+   * explicit reorder-delay was given */
+  if (reorder_fraction > 0.0 && reorder_delay == 0.0)
+    reorder_delay = delay;
+
+  rv = nsim_configure (nsm, bandwidth, delay, packet_size, drop_fraction, reorder_fraction,
+		       reorder_delay, buffer);
 
   switch (rv)
     {
@@ -764,6 +826,42 @@ set_nsim_command_fn (vlib_main_t * vm,
       break;
     }
 
+  /* Select the loss model. nsim_configure already installed uniform drop from
+   * drop_fraction; a richer model specified on the same line overrides it. Only
+   * one model is active; pick the most specific requested. */
+  if (drop_seq_set)
+    nsim_loss_model_target_seq (&nsm->loss, drop_seq_offset, drop_seq_rxt);
+  else if (drop_once_dur > 0.0)
+    nsim_loss_model_once (&nsm->loss, drop_once_at, drop_once_dur);
+  else if (burst_prob > 0.0)
+    nsim_loss_model_burst (&nsm->loss, burst_prob, burst_dur);
+  /* else: keep the uniform model from nsim_configure. */
+
+  /* Time-varying bottleneck rate (queued model only). The `wifi` preset fills
+   * defaults characteristic of a wireless link -- long good stretches broken by
+   * occasional multi-hundred-ms rate collapses -- which an explicit rate-stall
+   * spec then overrides. */
+  if (wifi_preset || rate_stall_bw > 0.0)
+    {
+      /* wifi preset: mostly at full rate (~8 s good stretches) with brief
+       * (~250 ms) collapses to a low MCS / heavy-retransmit rate (6 mbps) --
+       * ~3% stalled. A stall bottoms out at a few mbps, not ~0, so the queue
+       * still drains and the induced RTT spike stays bounded to a few seconds
+       * for a typical window. Any field may be overridden on the same line. */
+      f64 good_dwell = rate_good_dwell > 0.0 ? rate_good_dwell : 8.0;
+      f64 stall_dwell = rate_stall_dwell > 0.0 ? rate_stall_dwell : 0.25;
+      f64 stall_bw = rate_stall_bw > 0.0 ? rate_stall_bw : 6e6;
+
+      if (nsm->buffer_time <= 0.0)
+	return clib_error_return (0, "rate model requires the queued model; set 'buffer <time>'");
+      if (stall_bw >= bandwidth)
+	return clib_error_return (0, "stall bandwidth %.0f must be below link bandwidth %.0f",
+				  stall_bw, bandwidth);
+
+      nsim_rate_model_markov (&nsm->rate, nsm->serialization_time,
+			      (f64) (packet_size * 8) / stall_bw, good_dwell, stall_dwell);
+    }
+
   vlib_cli_output (vm, "%U", format_nsim_config, 1);
 
   return 0;
@@ -785,14 +883,14 @@ set_nsim_command_fn (vlib_main_t * vm,
  * @cliend
  * @cliexcmd{set nsim delay <nn> bandwidth <bb> packet-size <nn>}
 ?*/
-VLIB_CLI_COMMAND (set_nsim_command, static) =
-{
+VLIB_CLI_COMMAND (set_nsim_command, static) = {
   .path = "set nsim",
   .short_help = "set nsim delay <time> bandwidth <bps> packet-size <nbytes>\n"
-  "    [packets-per-drop <nn>][drop-fraction <f64: 0.0 - 1.0>]",
+		"    [buffer <time>][packets-per-drop <nn>]"
+		"[drop-fraction <f64: 0.0 - 1.0>]\n"
+		"    [wifi | rate-stall bandwidth <bps> every <time> for <time>]",
   .function = set_nsim_command_fn,
 };
-
 
 static clib_error_t *
 show_nsim_command_fn (vlib_main_t * vm,
@@ -828,17 +926,8 @@ show_nsim_command_fn (vlib_main_t * vm,
  * @cliexcmd{show nsim}
 ?*/
 
-VLIB_CLI_COMMAND (show_nsim_command, static) =
-{
+VLIB_CLI_COMMAND (show_nsim_command, static) = {
   .path = "show nsim",
   .short_help = "Display network delay simulator configuration",
   .function = show_nsim_command_fn,
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

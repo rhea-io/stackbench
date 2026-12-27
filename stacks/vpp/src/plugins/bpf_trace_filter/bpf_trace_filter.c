@@ -1,21 +1,9 @@
-/*
- *------------------------------------------------------------------
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2023 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
  */
 
 #include <vlib/vlib.h>
+#include <vnet/buffer.h>
 #include <bpf_trace_filter/bpf_trace_filter.h>
 
 clib_error_t *
@@ -23,6 +11,7 @@ bpf_trace_filter_init (vlib_main_t *vm)
 {
   bpf_trace_filter_main_t *btm = &bpf_trace_filter_main;
   btm->pcap = pcap_open_dead (DLT_EN10MB, 65535);
+  btm->pcap_raw = pcap_open_dead (DLT_RAW, 65535);
 
   return 0;
 }
@@ -57,18 +46,28 @@ bpf_trace_filter_set_unset (const char *bpf_expr, u8 is_del, u8 optimize)
 	  btm->prog_set = 0;
 	  pcap_freecode (&btm->prog);
 	}
+      if (btm->prog_raw_set)
+	{
+	  btm->prog_raw_set = 0;
+	  pcap_freecode (&btm->prog_raw);
+	}
     }
   else if (bpf_expr)
     {
       if (btm->prog_set)
 	pcap_freecode (&btm->prog);
       btm->prog_set = 0;
-      if (pcap_compile (btm->pcap, &btm->prog, (char *) bpf_expr, optimize,
-			PCAP_NETMASK_UNKNOWN))
-	{
-	  return clib_error_return (0, "Failed pcap_compile of %s", bpf_expr);
-	}
+      if (pcap_compile (btm->pcap, &btm->prog, (char *) bpf_expr, optimize, PCAP_NETMASK_UNKNOWN))
+	return clib_error_return (0, "Failed pcap_compile of %s", bpf_expr);
       btm->prog_set = 1;
+
+      /* Also compile for raw IP to support packets without Ethernet header */
+      if (btm->prog_raw_set)
+	pcap_freecode (&btm->prog_raw);
+      btm->prog_raw_set = 0;
+      if (pcap_compile (btm->pcap_raw, &btm->prog_raw, (char *) bpf_expr, optimize,
+			PCAP_NETMASK_UNKNOWN) == 0)
+	btm->prog_raw_set = 1;
     }
   return 0;
 };
@@ -90,7 +89,17 @@ bpf_is_packet_traced (vlib_buffer_t *b, u32 classify_table_index, int func)
 
   phdr.caplen = b->current_length;
   phdr.len = b->current_length;
-  res = pcap_offline_filter (&bfm->prog, &phdr, vlib_buffer_get_current (b));
+
+  /*
+   * Determine if packet is at L3 (raw IP without Ethernet header)
+   * Use DLT_RAW filter only when L3_HDR_OFFSET_VALID is set AND current_data
+   * equals l3_hdr_offset, else, default to Ethernet filter (DLT_EN10MB)
+   */
+  if (bfm->prog_raw_set && (b->flags & VNET_BUFFER_F_L3_HDR_OFFSET_VALID) &&
+      (b->current_data == vnet_buffer (b)->l3_hdr_offset))
+    res = pcap_offline_filter (&bfm->prog_raw, &phdr, vlib_buffer_get_current (b));
+  else
+    res = pcap_offline_filter (&bfm->prog, &phdr, vlib_buffer_get_current (b));
   return res != 0;
 }
 
@@ -103,10 +112,3 @@ VLIB_REGISTER_TRACE_FILTER_FUNCTION (bpf_trace_filter_fn, static) = {
 
 VLIB_INIT_FUNCTION (bpf_trace_filter_init);
 bpf_trace_filter_main_t bpf_trace_filter_main;
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

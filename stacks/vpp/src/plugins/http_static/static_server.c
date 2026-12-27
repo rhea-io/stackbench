@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017-2022 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <http_static/http_static.h>
@@ -434,12 +424,7 @@ static u32
 try_index_file (hss_listener_t *l, hss_session_t *hs, u8 *path)
 {
   hss_main_t *hsm = &hss_main;
-  u8 *port_str = 0, *redirect;
-  transport_endpoint_t endpt;
-  transport_proto_t proto;
-  int print_port = 0;
-  u16 local_port;
-  session_t *ts;
+  u8 *redirect;
   u32 plen;
 
   /* Remove the trailing space */
@@ -463,28 +448,11 @@ try_index_file (hss_listener_t *l, hss_session_t *hs, u8 *path)
    */
   vec_delete (path, vec_len (l->www_root) - 1, 0);
 
-  ts = session_get (hs->vpp_session_index, hs->thread_index);
-  session_get_endpoint (ts, &endpt, 1 /* is_local */);
-
-  local_port = clib_net_to_host_u16 (endpt.port);
-  proto = session_type_transport_proto (ts->session_type);
-
-  if ((proto == TRANSPORT_PROTO_TCP && local_port != 80) ||
-      (proto == TRANSPORT_PROTO_TLS && local_port != 443))
-    {
-      print_port = 1;
-      port_str = format (0, ":%u", (u32) local_port);
-    }
-
-  redirect =
-    format (0, "http%s://%U%s%s", proto == TRANSPORT_PROTO_TLS ? "s" : "",
-	    format_ip46_address, &endpt.ip, endpt.is_ip4,
-	    print_port ? port_str : (u8 *) "", path);
+  redirect = format (0, "http%s://%v%s", l->flags & HSS_LISTENER_F_NEED_CRYPTO ? "s" : "",
+		     hs->authority, path);
 
   if (hsm->debug_level > 0)
-    clib_warning ("redirect: %s", redirect);
-
-  vec_free (port_str);
+    clib_warning ("redirect: %v", redirect);
 
   if (hss_add_header (hs, HTTP_HEADER_LOCATION, (const char *) redirect,
 		      vec_len (redirect)))
@@ -533,8 +501,12 @@ try_file_handler (hss_session_t *hs)
       hs->left_recv = 0;
     }
 
-  /* Sanitize received path */
+  /* http_path_sanitize() works on vectors and does not guarantee a
+     NULL terminated result, but sanitized_path is used as a C-string
+     below in content_type_from_request(), so terminate it here. */
   sanitized_path = http_path_sanitize (hs->target_path);
+  if (sanitized_path)
+    vec_terminate_c_string (sanitized_path);
 
   /*
    * Construct the file to open
@@ -617,7 +589,7 @@ handle_request (hss_session_t *hs)
 
   l = hss_listener_get (hs->listener_index);
 
-  if (hs->left_recv > l->max_body_size)
+  if (hs->left_recv > l->max_req_body_size)
     {
       start_send_data (hs, HTTP_STATUS_CONTENT_TOO_LARGE);
       hss_session_disconnect_transport (hs);
@@ -690,6 +662,7 @@ hss_ts_rx_callback (session_t *ts)
   hs->data_len = 0;
   vec_free (hs->target_path);
   vec_free (hs->target_query);
+  vec_free (hs->authority);
   http_init_headers_ctx (&hs->resp_headers, hs->headers_buf,
 			 vec_len (hs->headers_buf));
 
@@ -709,6 +682,21 @@ hss_ts_rx_callback (session_t *ts)
 
   hs->rt = msg.method_type;
 
+  /* Read authority */
+  if (msg.data.target_authority_len)
+    {
+      vec_validate (hs->authority, msg.data.target_authority_len - 1);
+      rv = svm_fifo_peek (ts->rx_fifo, msg.data.target_authority_offset,
+			  msg.data.target_authority_len, hs->authority);
+      ASSERT (rv == msg.data.target_authority_len);
+    }
+  else
+    {
+      /* Mandatory Host header was missing in HTTP/1.1 request */
+      start_send_data (hs, HTTP_STATUS_BAD_REQUEST);
+      vec_add1 (hs->authority, 0);
+      goto err_done;
+    }
   /* Read target path */
   if (msg.data.target_path_len)
     {
@@ -807,7 +795,11 @@ hss_ts_accept_callback (session_t *ts)
   hs->vpp_session_handle = session_handle (ts);
 
   /* Link to listener context */
-  ls = listen_session_get_from_handle (ts->listener_handle);
+  if (ts->flags & SESSION_F_STREAM)
+    ls = listen_session_get_from_handle (
+      session_get_from_handle (ts->listener_handle)->listener_handle);
+  else
+    ls = listen_session_get_from_handle (ts->listener_handle);
   hs->listener_index = ls->opaque;
   hs->use_ptr_thresh = hss_listener_get (hs->listener_index)->use_ptr_thresh;
 
@@ -863,6 +855,12 @@ hss_add_segment_callback (u32 client_index, u64 segment_handle)
   return 0;
 }
 
+static int
+hss_del_segment_callback (u32 client_index, u64 segment_handle)
+{
+  return 0;
+}
+
 static void
 hss_ts_cleanup (session_t *s, session_cleanup_ntf_t ntf)
 {
@@ -890,6 +888,7 @@ hss_ts_cleanup (session_t *s, session_cleanup_ntf_t ntf)
   hs->free_data = 0;
   vec_free (hs->headers_buf);
   vec_free (hs->path);
+  vec_free (hs->authority);
   vec_free (hs->target_path);
   vec_free (hs->target_query);
 
@@ -901,6 +900,7 @@ static session_cb_vft_t hss_cb_vft = {
   .session_disconnect_callback = hss_ts_disconnect_callback,
   .session_connected_callback = hss_ts_connected_callback,
   .add_segment_callback = hss_add_segment_callback,
+  .del_segment_callback = hss_del_segment_callback,
   .builtin_app_rx_callback = hss_ts_rx_callback,
   .builtin_app_tx_callback = hss_ts_tx_callback,
   .session_reset_callback = hss_ts_reset_callback,
@@ -957,10 +957,12 @@ hss_attach ()
 }
 
 static int
-hss_transport_needs_crypto (transport_proto_t proto)
+hss_transport_needs_crypto (session_endpoint_cfg_t *sep)
 {
-  return proto == TRANSPORT_PROTO_TLS || proto == TRANSPORT_PROTO_DTLS ||
-	 proto == TRANSPORT_PROTO_QUIC;
+  return sep->flags & SESSION_ENDPT_CFG_F_SECURE ||
+	 sep->transport_proto == TRANSPORT_PROTO_TLS ||
+	 sep->transport_proto == TRANSPORT_PROTO_DTLS ||
+	 sep->transport_proto == TRANSPORT_PROTO_QUIC;
 }
 
 static int
@@ -976,7 +978,7 @@ hss_listen (hss_listener_t *l, session_handle_t *lh)
   clib_memset (a, 0, sizeof (*a));
   a->app_index = hsm->app_index;
 
-  need_crypto = hss_transport_needs_crypto (l->sep.transport_proto);
+  need_crypto = hss_transport_needs_crypto (&l->sep);
 
   l->sep.transport_proto = TRANSPORT_PROTO_HTTP;
   clib_memcpy (&a->sep_ext, &l->sep, sizeof (l->sep));
@@ -987,10 +989,15 @@ hss_listen (hss_listener_t *l, session_handle_t *lh)
 
   if (need_crypto)
     {
+      l->flags |= HSS_LISTENER_F_NEED_CRYPTO;
       ext_cfg = session_endpoint_add_ext_cfg (
 	&a->sep_ext, TRANSPORT_ENDPT_EXT_CFG_CRYPTO,
 	sizeof (transport_endpt_crypto_cfg_t));
       ext_cfg->crypto.ckpair_index = hsm->ckpair_index;
+      if (l->flags & HSS_LISTENER_F_HTTP1_ONLY)
+	ext_cfg->crypto.alpn_protos[0] = TLS_ALPN_PROTO_HTTP_1_1;
+      else if (l->flags & HSS_LISTENER_F_HTTP3)
+	ext_cfg->crypto.alpn_protos[0] = TLS_ALPN_PROTO_HTTP_3;
     }
 
   if (!(rv = vnet_listen (a)))
@@ -1108,6 +1115,41 @@ hss_create (vlib_main_t *vm)
   return 0;
 }
 
+int
+hss_destroy (vlib_main_t *vm)
+{
+  hss_main_t *hsm = &hss_main;
+  hss_listener_t *l;
+  int ret;
+
+  while (pool_elts (hsm->listeners))
+    {
+      l = pool_elt_at_index (hsm->listeners, pool_get_first_index (hsm->listeners));
+      ret = hss_listener_del (l);
+      if (ret != 0)
+	{
+	  clib_warning ("failed to delete a listener: %d", ret);
+	  return -1;
+	}
+    }
+
+  clib_memset (&hsm->default_listener, 0, sizeof (hsm->default_listener));
+  hsm->have_default_listener = 0;
+
+  vnet_app_detach_args_t _da = {}, *da = &_da;
+  da->app_index = hsm->app_index;
+  if (vnet_application_detach (da))
+    {
+      clib_warning ("failed to detach http_static app");
+      return -1;
+    }
+  hsm->app_index = ~0;
+  hsm->is_init = 0;
+  vnet_app_del_cert_key_pair (hsm->ckpair_index);
+
+  return 0;
+}
+
 static clib_error_t *
 hss_create_command_fn (vlib_main_t *vm, unformat_input_t *input,
 		       vlib_cli_command_t *cmd)
@@ -1120,8 +1162,24 @@ hss_create_command_fn (vlib_main_t *vm, unformat_input_t *input,
   u64 seg_size;
   int rv;
 
+  /* Get a line of input. */
+  if (!unformat_user (input, unformat_line_input, line_input))
+    goto no_input;
+
+  if (unformat (line_input, "disable"))
+    {
+      rv = hss_destroy (vm);
+      unformat_free (line_input);
+      if (rv != 0)
+	return clib_error_return (0, "failed to disable server %d", rv);
+      return 0;
+    }
+
   if (hsm->app_index != (u32) ~0)
-    return clib_error_return (0, "http static server already initialized...");
+    {
+      unformat_free (line_input);
+      return clib_error_return (0, "http static server already initialized...");
+    }
 
   hsm->prealloc_fifos = 0;
   hsm->private_segment_size = 0;
@@ -1129,13 +1187,10 @@ hss_create_command_fn (vlib_main_t *vm, unformat_input_t *input,
 
   l->cache_size = 10 << 20;
   l->max_age = HSS_DEFAULT_MAX_AGE;
-  l->max_body_size = HSS_DEFAULT_MAX_BODY_SIZE;
+  l->max_req_body_size = HSS_DEFAULT_MAX_BODY_SIZE;
   l->rx_buff_thresh = HSS_DEFAULT_RX_BUFFER_THRESH;
   l->keepalive_timeout = HSS_DEFAULT_KEEPALIVE_TIMEOUT;
-
-  /* Get a line of input. */
-  if (!unformat_user (input, unformat_line_input, line_input))
-    goto no_input;
+  l->flags = 0;
 
   while (unformat_check_input (line_input) != UNFORMAT_END_OF_INPUT)
     {
@@ -1165,8 +1220,8 @@ hss_create_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	;
       else if (unformat (line_input, "max-age %d", &l->max_age))
 	;
-      else if (unformat (line_input, "max-body-size %U", unformat_memory_size,
-			 &l->max_body_size))
+      else if (unformat (line_input, "max-req-body-size %U",
+			 unformat_memory_size, &l->max_req_body_size))
 	;
       else if (unformat (line_input, "rx-buff-thresh %U", unformat_memory_size,
 			 &l->rx_buff_thresh))
@@ -1177,6 +1232,14 @@ hss_create_command_fn (vlib_main_t *vm, unformat_input_t *input,
       else if (unformat (line_input, "ptr-thresh %U", unformat_memory_size,
 			 &l->use_ptr_thresh))
 	;
+      else if (unformat (line_input, "http1-only"))
+	l->flags |= HSS_LISTENER_F_HTTP1_ONLY;
+      else if (unformat (line_input, "http3"))
+	l->flags |= HSS_LISTENER_F_HTTP3;
+      /* Deprecated */
+      else if (unformat (line_input, "max-body-size %U", unformat_memory_size,
+			 &l->max_req_body_size))
+	;
       else
 	{
 	  error = clib_error_return (0, "unknown input `%U'",
@@ -1186,6 +1249,12 @@ hss_create_command_fn (vlib_main_t *vm, unformat_input_t *input,
     }
 
   unformat_free (line_input);
+
+  if (l->flags & HSS_LISTENER_F_HTTP1_ONLY && l->flags & HSS_LISTENER_F_HTTP3)
+    {
+      error = clib_error_return (0, "conflicting flags ('http1-only' and 'http3')");
+      goto done;
+    }
 
 no_input:
 
@@ -1230,22 +1299,23 @@ done:
  * Enable the static http server
  *
  * @cliexpar
- * This command enables the static http server. Only the www-root
- * parameter is required
+ * This command enables the static http server. Listeners can be added later
  * @clistart
  * http static server www-root /tmp/www uri tcp://0.0.0.0/80 cache-size 2m
  * @cliend
- * @cliexcmd{http static server www-root <path> [prealloc-fios <nn>]
- *   [private-segment-size <nnMG>] [fifo-size <nbytes>] [uri <uri>]
- *   [keepalive-timeout <nn>]}
+ * @cliexcmd{http static server [private-segment-size <nnMG>]
+ * [fifo-size <nbytes>] [prealloc-fifos <nn>] [debug <nn>] [uri <uri>]
+ * [www-root <path>] [url-handlers] [cache-size <nn>] [max-age <nseconds>]
+ * [max-req-body-size <nn>] [rx-buff-thresh <nn>] [keepalive-timeout <nn>]
+ * [ptr-thresh <nn>] [http1-only] [http3] [disable]}
 ?*/
 VLIB_CLI_COMMAND (hss_create_command, static) = {
   .path = "http static server",
-  .short_help =
-    "http static server [www-root <path>] [url-handlers]\n"
-    "[private-segment-size <nnMG>] [fifo-size <nbytes>] [max-age <nseconds>]\n"
-    "[uri <uri>] [ptr-thresh <nn>] [prealloc-fifos <nn>] [debug [nn]]\n"
-    "[keepalive-timeout <nn>] [max-body-size <nn>]\n",
+  .short_help = "http static server [private-segment-size <nnMG>] [fifo-size <nbytes>]\n"
+		"[prealloc-fifos <nn>] [debug <nn>] [uri <uri>] [www-root <path>]\n"
+		"[url-handlers] [cache-size <nn>] [max-age <nseconds>]\n"
+		"[max-req-body-size <nn>] [rx-buff-thresh <nn>] [keepalive-timeout <nn>]\n"
+		"[ptr-thresh <nn>] [http1-only] [http3]\n",
   .function = hss_create_command_fn,
 };
 
@@ -1268,9 +1338,10 @@ hss_add_del_listener_command_fn (vlib_main_t *vm, unformat_input_t *input,
 
   l->cache_size = 10 << 20;
   l->max_age = HSS_DEFAULT_MAX_AGE;
-  l->max_body_size = HSS_DEFAULT_MAX_BODY_SIZE;
+  l->max_req_body_size = HSS_DEFAULT_MAX_BODY_SIZE;
   l->rx_buff_thresh = HSS_DEFAULT_RX_BUFFER_THRESH;
   l->keepalive_timeout = HSS_DEFAULT_KEEPALIVE_TIMEOUT;
+  l->flags = 0;
 
   while (unformat_check_input (line_input) != UNFORMAT_END_OF_INPUT)
     {
@@ -1287,19 +1358,27 @@ hss_add_del_listener_command_fn (vlib_main_t *vm, unformat_input_t *input,
       else if (unformat (line_input, "cache-size %U", unformat_memory_size,
 			 &l->cache_size))
 	;
+      else if (unformat (line_input, "max-age %d", &l->max_age))
+	;
+      else if (unformat (line_input, "max-req-body-size %U",
+			 unformat_memory_size, &l->max_req_body_size))
+	;
+      else if (unformat (line_input, "rx-buff-thresh %U", unformat_memory_size,
+			 &l->rx_buff_thresh))
+	;
       else if (unformat (line_input, "keepalive-timeout %d",
 			 &l->keepalive_timeout))
 	;
       else if (unformat (line_input, "ptr-thresh %U", unformat_memory_size,
 			 &l->use_ptr_thresh))
 	;
-      else if (unformat (line_input, "max-age %d", &l->max_age))
-	;
+      else if (unformat (line_input, "http1-only"))
+	l->flags |= HSS_LISTENER_F_HTTP1_ONLY;
+      else if (unformat (line_input, "http3"))
+	l->flags |= HSS_LISTENER_F_HTTP3;
+      /* Deprecated */
       else if (unformat (line_input, "max-body-size %U", unformat_memory_size,
-			 &l->max_body_size))
-	;
-      else if (unformat (line_input, "rx-buff-thresh %U", unformat_memory_size,
-			 &l->rx_buff_thresh))
+			 &l->max_req_body_size))
 	;
       else
 	{
@@ -1309,6 +1388,12 @@ hss_add_del_listener_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	}
     }
   unformat_free (line_input);
+
+  if (l->flags & HSS_LISTENER_F_HTTP1_ONLY && l->flags & HSS_LISTENER_F_HTTP3)
+    {
+      error = clib_error_return (0, "conflicting flags ('http1-only' and 'http3')");
+      goto done;
+    }
 
   if (!uri)
     {
@@ -1352,10 +1437,27 @@ done:
   return error;
 }
 
+/*?
+ * Add static http server listener
+ *
+ * @cliexpar
+ * Add a static http server listener. The listener can be used to
+ * serve static files from the www-root directory or to handle
+ * requests using url handlers.
+ * @clistart
+ * http static listener www-root /tmp/www uri tcp://0.0.0.0/80 cache-size 2m
+ * @cliend
+ * @cliexcmd{http static listener [uri <uri>] [www-root <path>] [url-handlers]
+ * [cache-size <nn>] [max-age <nseconds>] [max-req-body-size <nn>]
+ * [rx-buff-thresh <nn>] [keepalive-timeout <nn>] [ptr-thresh <nn>]
+ * [http1-only] [http3]}
+?*/
 VLIB_CLI_COMMAND (hss_add_del_listener_command, static) = {
   .path = "http static listener",
-  .short_help = "http static listener [add|del] uri <uri>\n"
-		"[www-root <path>] [url-handlers] \n",
+  .short_help = "http static listener [add|del] [uri <uri>] [www-root <path>]\n"
+		"[url-handlers] [cache-size <nn>] [max-age <nseconds>]\n"
+		"[max-req-body-size <nn>] [rx-buff-thresh <nn>] [keepalive-timeout <nn>]\n"
+		"[ptr-thresh <nn>] [http1-only] [http3]\n",
   .function = hss_add_del_listener_command_fn,
 };
 
@@ -1551,11 +1653,3 @@ hss_main_init (vlib_main_t *vm)
 }
 
 VLIB_INIT_FUNCTION (hss_main_init);
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

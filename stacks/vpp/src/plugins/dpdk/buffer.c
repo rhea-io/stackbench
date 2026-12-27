@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017-2019 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <unistd.h>
@@ -56,9 +46,8 @@ dpdk_buffer_pool_init (vlib_main_t * vm, vlib_buffer_pool_t * bp)
 
   /* normal mempool */
   name = format (name, "vpp pool %u%c", bp->index, 0);
-  mp = rte_mempool_create_empty ((char *) name, bp->n_buffers,
-				 elt_size, 512, sizeof (priv),
-				 bp->numa_node, 0);
+  mp = rte_mempool_create_empty ((char *) name, bp->n_buffers, elt_size, RTE_MEMPOOL_CACHE_MAX_SIZE,
+				 sizeof (priv), bp->numa_node, 0);
   if (!mp)
     {
       vec_free (name);
@@ -116,9 +105,7 @@ dpdk_buffer_pool_init (vlib_main_t * vm, vlib_buffer_pool_t * bp)
       mp->populated_size++;
       nmp->populated_size++;
     }
-#if RTE_VERSION >= RTE_VERSION_NUM(22, 3, 0, 0)
   mp->flags &= ~RTE_MEMPOOL_F_NON_IO;
-#endif
 
   /* call the object initializers */
   rte_mempool_obj_iter (mp, rte_pktmbuf_init, 0);
@@ -155,13 +142,8 @@ dpdk_buffer_pool_init (vlib_main_t * vm, vlib_buffer_pool_t * bp)
 	  uword pa = (iova_mode == RTE_IOVA_VA) ?
 	    pointer_to_uword (va) : pm->page_table[i];
 
-	  if (do_vfio_map &&
-#if RTE_VERSION < RTE_VERSION_NUM(19, 11, 0, 0)
-	      rte_vfio_dma_map (pointer_to_uword (va), pa, page_sz))
-#else
-	      rte_vfio_container_dma_map (RTE_VFIO_DEFAULT_CONTAINER_FD,
-					  pointer_to_uword (va), pa, page_sz))
-#endif
+	  if (do_vfio_map && rte_vfio_container_dma_map (RTE_VFIO_DEFAULT_CONTAINER_FD,
+							 pointer_to_uword (va), pa, page_sz))
 	    do_vfio_map = 0;
 
 	  struct rte_mempool_memhdr *memhdr;
@@ -349,58 +331,41 @@ int
 CLIB_MULTIARCH_FN (dpdk_ops_vpp_dequeue) (struct rte_mempool * mp,
 					  void **obj_table, unsigned n)
 {
-  const int batch_size = 32;
+  /*
+   * The ops dequeue function can be called directly (e.g. to pre-fill an RX
+   * ring) with n equal to the ring size. Process in chunks to keep the
+   * on-stack bufs[] array bounded.
+   */
+  const unsigned chunk_size = RTE_MEMPOOL_CACHE_MAX_SIZE;
   vlib_main_t *vm = vlib_get_main ();
-  u32 bufs[batch_size], total = 0, n_alloc = 0;
   u8 buffer_pool_index = mp->pool_id;
-  void **obj = obj_table;
   struct rte_mbuf t = dpdk_mbuf_template_by_pool_index[buffer_pool_index];
+  unsigned done = 0;
 
-  while (n >= batch_size)
+  while (done < n)
     {
-      n_alloc = vlib_buffer_alloc_from_pool (vm, bufs, batch_size,
-					     buffer_pool_index);
-      if (n_alloc != batch_size)
-	goto alloc_fail;
+      u32 bufs[chunk_size];
+      unsigned batch = clib_min (n - done, chunk_size);
+      u32 n_alloc;
 
-      vlib_get_buffers_with_offset (vm, bufs, obj, batch_size,
+      n_alloc = vlib_buffer_alloc_from_pool (vm, bufs, batch, buffer_pool_index);
+      if (n_alloc != batch)
+	{
+	  if (n_alloc)
+	    vlib_buffer_pool_put (vm, buffer_pool_index, bufs, n_alloc);
+	  /* free already-issued mbufs */
+	  if (done)
+	    rte_mempool_ops_enqueue_bulk (mp, obj_table, done);
+	  return -ENOENT;
+	}
+
+      vlib_get_buffers_with_offset (vm, bufs, obj_table + done, batch,
 				    -(i32) sizeof (struct rte_mbuf));
-      dpdk_mbuf_init_from_template ((struct rte_mbuf **) obj, &t, batch_size);
-      total += batch_size;
-      obj += batch_size;
-      n -= batch_size;
-    }
-
-  if (n)
-    {
-      n_alloc = vlib_buffer_alloc_from_pool (vm, bufs, n, buffer_pool_index);
-
-      if (n_alloc != n)
-	goto alloc_fail;
-
-      vlib_get_buffers_with_offset (vm, bufs, obj, n,
-				    -(i32) sizeof (struct rte_mbuf));
-      dpdk_mbuf_init_from_template ((struct rte_mbuf **) obj, &t, n);
+      dpdk_mbuf_init_from_template ((struct rte_mbuf **) (obj_table + done), &t, batch);
+      done += batch;
     }
 
   return 0;
-
-alloc_fail:
-  /* dpdk doesn't support partial alloc, so we need to return what we
-     already got */
-  if (n_alloc)
-    vlib_buffer_pool_put (vm, buffer_pool_index, bufs, n_alloc);
-  obj = obj_table;
-  while (total)
-    {
-      vlib_get_buffer_indices_with_offset (vm, obj, bufs, batch_size,
-					   sizeof (struct rte_mbuf));
-      vlib_buffer_pool_put (vm, buffer_pool_index, bufs, batch_size);
-
-      obj += batch_size;
-      total -= batch_size;
-    }
-  return -ENOENT;
 }
 
 CLIB_MARCH_FN_REGISTRATION (dpdk_ops_vpp_dequeue);
@@ -472,10 +437,3 @@ VLIB_BUFFER_SET_EXT_HDR_SIZE (sizeof (struct rte_mempool_objhdr) +
 #endif
 
 /** @endcond */
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,17 +1,8 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #ifndef __included_ikev2_h__
 #define __included_ikev2_h__
 
@@ -212,21 +203,21 @@ typedef enum
   IKEV2_TRANSFORM_NUM_TYPES
 } ikev2_transform_type_t;
 
-
-#define foreach_ikev2_transform_encr_type     \
-  _(1 , DES_IV64,  "des-iv64") \
-  _(2 , DES,       "des")      \
-  _(3 , 3DES,      "3des")     \
-  _(4 , RC5,       "rc5")      \
-  _(5 , IDEA,      "idea")     \
-  _(6 , CAST,      "cast")     \
-  _(7 , BLOWFISH,  "blowfish") \
-  _(8 , 3IDEA,     "3idea")    \
-  _(9 , DES_IV32,  "des-iv32") \
-  _(11, NULL,      "null")     \
-  _(12, AES_CBC,   "aes-cbc")  \
-  _(13, AES_CTR,   "aes-ctr")  \
-  _(20, AES_GCM_16, "aes-gcm-16")
+#define foreach_ikev2_transform_encr_type                                                          \
+  _ (1, DES_IV64, "des-iv64")                                                                      \
+  _ (2, DES, "des")                                                                                \
+  _ (3, 3DES, "3des")                                                                              \
+  _ (4, RC5, "rc5")                                                                                \
+  _ (5, IDEA, "idea")                                                                              \
+  _ (6, CAST, "cast")                                                                              \
+  _ (7, BLOWFISH, "blowfish")                                                                      \
+  _ (8, 3IDEA, "3idea")                                                                            \
+  _ (9, DES_IV32, "des-iv32")                                                                      \
+  _ (11, NULL, "null")                                                                             \
+  _ (12, AES_CBC, "aes-cbc")                                                                       \
+  _ (13, AES_CTR, "aes-ctr")                                                                       \
+  _ (20, AES_GCM_16, "aes-gcm-16")                                                                 \
+  _ (28, CHACHA20_POLY1305, "chacha20-poly1305")
 
 typedef enum
 {
@@ -388,13 +379,12 @@ clib_error_t *ikev2_set_profile_responder (vlib_main_t * vm, u8 * name,
 clib_error_t *ikev2_set_profile_responder_hostname (vlib_main_t *vm, u8 *name,
 						    u8 *hostname,
 						    u32 sw_if_index);
-clib_error_t *ikev2_set_profile_ike_transforms (vlib_main_t * vm, u8 * name,
-						ikev2_transform_encr_type_t
-						crypto_alg,
-						ikev2_transform_integ_type_t
-						integ_alg,
-						ikev2_transform_dh_type_t
-						dh_type, u32 crypto_key_size);
+clib_error_t *ikev2_set_profile_ike_transforms (vlib_main_t *vm, u8 *name,
+						ikev2_transform_encr_type_t crypto_alg,
+						ikev2_transform_integ_type_t integ_alg,
+						ikev2_transform_prf_type_t prf_alg,
+						ikev2_transform_dh_type_t dh_type,
+						u32 crypto_key_size);
 clib_error_t *ikev2_set_profile_esp_transforms (vlib_main_t * vm, u8 * name,
 						ikev2_transform_encr_type_t
 						crypto_alg,
@@ -449,12 +439,3 @@ clib_error_t *ikev2_set_sleep_interval (f64 interval);
 f64 ikev2_get_sleep_interval ();
 
 #endif /* __included_ikev2_h__ */
-
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

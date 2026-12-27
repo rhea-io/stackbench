@@ -1,17 +1,8 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 /**
  * \brief
  * The load-balance object represents an ECMP choice. The buckets of a load
@@ -190,9 +181,11 @@ STATIC_ASSERT (LB_MAX_BUCKETS && !(LB_MAX_BUCKETS & (LB_MAX_BUCKETS - 1)),
 /**
  * Flags controlling load-balance formatting/display
  */
-typedef enum load_balance_format_flags_t_ {
-    LOAD_BALANCE_FORMAT_NONE,
-    LOAD_BALANCE_FORMAT_DETAIL = (1 << 0),
+typedef enum load_balance_format_flags_t_
+{
+  LOAD_BALANCE_FORMAT_NONE,
+  LOAD_BALANCE_FORMAT_DETAIL = (1 << 0),
+  LOAD_BALANCE_FORMAT_RANGE = (1 << 1),
 } load_balance_format_flags_t;
 
 extern index_t load_balance_create(u32 num_buckets,

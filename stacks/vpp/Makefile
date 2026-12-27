@@ -23,6 +23,10 @@ MACHINE=$(shell uname -m)
 SUDO?=sudo -E
 DPDK_CONFIG?=no-pci
 
+ifeq ($(shell test -d /opt/vpp/optional/${MACHINE}/lib64 && echo yes),yes)
+VPP_OPT_DEPS_LIBRARY_PATH?=/opt/vpp/optional/${MACHINE}/lib64
+endif
+
 # we prefer clang by default
 ifeq ($(CC),cc)
   CC=clang
@@ -61,7 +65,11 @@ GDB_ARGS= -ex "handle SIGUSR1 noprint nostop"
 # We allow Darwin (MacOS) for docs generation; VPP build will still fail.
 ifneq ($(shell uname),Darwin)
 OS_ID        = $(shell grep '^ID=' /etc/os-release | cut -f2- -d= | sed -e 's/\"//g')
+ifeq ($(OS_ID),rhel)
+OS_VERSION_ID= $(shell grep '^VERSION_ID=' /etc/os-release | cut -f2- -d= | sed -e 's/\"//g' | sed -e 's/\..*//')
+else
 OS_VERSION_ID= $(shell grep '^VERSION_ID=' /etc/os-release | cut -f2- -d= | sed -e 's/\"//g')
+endif
 OS_CODENAME  = $(shell grep '^VERSION_CODENAME=' /etc/os-release | cut -f2- -d= | sed -e 's/\"//g')
 endif
 
@@ -75,7 +83,7 @@ endif
 
 ifeq ($(filter ubuntu debian linuxmint,$(OS_ID)),$(OS_ID))
 PKG=deb
-else ifeq ($(filter rhel centos fedora opensuse-leap rocky almalinux anolis,$(OS_ID)),$(OS_ID))
+else ifeq ($(filter rhel centos fedora opensuse-leap rocky almalinux anolis kylin,$(OS_ID)),$(OS_ID))
 PKG=rpm
 else ifeq ($(filter freebsd,$(OS_ID)),$(OS_ID))
 PKG=pkg
@@ -110,12 +118,19 @@ DEB_DEPENDS += libiberty-dev
 DEB_DEPENDS += nasm libnuma-dev # for make-ext-deps
 
 LIBFFI=libffi6 # works on all but 20.04 and debian-testing
-ifeq ($(OS_VERSION_ID),24.04)
+ifeq ($(OS_VERSION_ID),26.04)
 	DEB_DEPENDS += libssl-dev
-	DEB_DEPENDS += llvm clang clang-format-15
+	DEB_DEPENDS += llvm clang clang-format-19
+	# overwrite clang-format version to run `make checkstyle` successfully
+	export CLANG_FORMAT_VER=19
+	LIBFFI=libffi8
+	DEB_DEPENDS += enchant-2  # for docs
+else ifeq ($(OS_VERSION_ID),24.04)
+	DEB_DEPENDS += libssl-dev
+	DEB_DEPENDS += llvm clang clang-format-19
 	# overwrite clang-format version to run `make checkstyle` successfully
 	# TODO: remove once ubuntu 20.04 is deprecated and extras/scripts/checkstyle.sh is upgraded to 15
-	export CLANG_FORMAT_VER=15
+	export CLANG_FORMAT_VER=19
 	LIBFFI=libffi8
 	DEB_DEPENDS += enchant-2  # for docs
 else ifeq ($(OS_VERSION_ID),22.04)
@@ -138,16 +153,16 @@ else ifeq ($(OS_ID)-$(OS_VERSION_ID),debian-11)
 	DEB_DEPENDS += clang clang-format-11
 else ifeq ($(OS_ID)-$(OS_VERSION_ID),debian-12)
 	DEB_DEPENDS += virtualenv
-	DEB_DEPENDS += clang-14 clang-format-15
+	DEB_DEPENDS += clang-14 clang-format-19
 	# for extras/scripts/checkstyle.sh
 	# TODO: remove once ubuntu 20.04 is deprecated and extras/scripts/checkstyle.sh is upgraded to -15
-	export CLANG_FORMAT_VER=15
+	export CLANG_FORMAT_VER=19
 else ifeq ($(OS_ID)-$(OS_VERSION_ID),debian-13)
 	DEB_DEPENDS += virtualenv
 	DEB_DEPENDS += clang-19 clang-format-19
 	# for extras/scripts/checkstyle.sh
 	# TODO: remove once ubuntu 20.04 is deprecated and extras/scripts/checkstyle.sh is upgraded to -15
-	export CLANG_FORMAT_VER=15
+	export CLANG_FORMAT_VER=19
 else
 	DEB_DEPENDS += clang-11 clang-format-11
 	DEB_DEPENDS += enchant-2  # for docs
@@ -202,6 +217,20 @@ else ifeq ($(OS_ID)-$(OS_VERSION_ID),centos-8)
 	RPM_DEPENDS += infiniband-diags libibumad
 	RPM_DEPENDS += libpcap-devel llvm-toolset
 	RPM_DEPENDS_GROUPS = 'Development Tools'
+else ifeq ($(OS_ID)-$(OS_VERSION_ID),rhel-8)
+	RPM_DEPENDS += yum-utils
+	RPM_DEPENDS += openssl-devel
+	RPM_DEPENDS += python3-ply # for vppapigen
+	RPM_DEPENDS += python36-devel
+	RPM_DEPENDS += python3-pip
+	RPM_DEPENDS += python3-virtualenv
+	RPM_DEPENDS += python3-jsonschema
+	RPM_DEPENDS += gcc-toolset-9
+	RPM_DEPENDS += gcc-toolset-9-libasan-devel
+	RPM_DEPENDS += cmake
+	RPM_DEPENDS += llvm-toolset
+	RPM_DEPENDS += infiniband-diags
+	RPM_DEPENDS += autoconf automake bison byacc libtool
 else ifeq ($(OS_ID)-$(OS_VERSION_ID),anolis-8)
 	RPM_DEPENDS += yum-utils
 	RPM_DEPENDS += compat-openssl10 openssl-devel
@@ -211,6 +240,16 @@ else ifeq ($(OS_ID)-$(OS_VERSION_ID),anolis-8)
 	RPM_DEPENDS += libpcap-devel llvm-toolset git-clang-format python3-pyyaml
 	RPM_DEPENDS_GROUPS = 'Development Tools'
 	export CLANG_FORMAT_VER=15
+else ifeq ($(OS_ID)-$(OS_VERSION_ID),kylin-V11)
+        RPM_DEPENDS += python3-devel python3-pip python3-ply
+	RPM_DEPENDS += cmake
+	RPM_DEPENDS += openssl-devel
+	RPM_DEPENDS += hostname tshark
+	RPM_DEPENDS += libunwind-devel binutils-devel # for stack trace
+	RPM_DEPENDS += rdma-core-devel libibverbs # for rdma
+	RPM_DEPENDS += perl-Capture-Tiny perl-DateTime # for lcov tools
+	RPM_DEPENDS += clang git-clang-format
+	RPM_DEPENDS_GROUPS = 'Development Tools'
 else
 	RPM_DEPENDS += yum-utils
 	RPM_DEPENDS += openssl-devel
@@ -303,8 +342,10 @@ help:
 	@echo " debug                - run debug binary with debugger"
 	@echo " debug-release        - run release binary with debugger"
 	@echo " test                 - build and run tests"
+	@echo " test-list            - explain which tests TEST= selects, then exit (no run)"
 	@echo " test-cov-hs   		 - build and run host stack tests with coverage"
 	@echo " test-cov-both	  	 - build and run python and host stack tests, merge coverage data"
+	@echo "   HS_PARALLEL=[<n>|auto] - hs-test processes for coverage (default = TEST_JOBS)"
 	@echo " test-help            - show help on test framework"
 	@echo " run-vat              - run vpp-api-test tool"
 	@echo " pkg-deb              - build DEB packages"
@@ -375,14 +416,14 @@ endif
 ifeq ($(filter ubuntu debian linuxmint,$(OS_ID)),$(OS_ID))
 	@MISSING=$$(apt-get install -y -qq -s $(DEB_DEPENDS) | grep "^Inst ") ; \
 	if [ -n "$$MISSING" ] ; then \
-	  echo "\nPlease install missing packages: \n$$MISSING\n" ; \
-	  echo "by executing \"make install-dep\"\n" ; \
+	  printf "\nPlease install missing packages: \n$$MISSING\n" ; \
+	  printf "by executing \"make install-dep\"\n" ; \
 	  exit 1 ; \
 	fi ; \
 	exit 0
 else ifneq ("$(wildcard /etc/redhat-release)","")
 	@for i in $(RPM_DEPENDS) ; do \
-	    RPM=$$(basename -s .rpm "$${i##*/}" | cut -d- -f1,2,3,4)  ;	\
+	    RPM=$$(basename -s .rpm "$${i##*/}")  ;	\
 	    MISSING+=$$(rpm -q $$RPM | grep "^package")	   ;    \
 	done							   ;	\
 	if [ -n "$$MISSING" ] ; then \
@@ -404,7 +445,11 @@ ifeq ($(filter ubuntu debian linuxmint,$(OS_ID)),$(OS_ID))
 	@sudo -E apt-get update
 	@sudo -E apt-get $(APT_ARGS) $(CONFIRM) $(FORCE) install $(DEB_DEPENDS)
 else ifneq ("$(wildcard /etc/redhat-release)","")
-ifeq ($(OS_ID),rhel)
+ifeq ($(OS_ID)-$(OS_VERSION_ID),rhel-8)
+	@sudo -E dnf install $(CONFIRM) https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm
+	@sudo -E dnf install $(CONFIRM) $(RPM_DEPENDS)
+	@sudo -E debuginfo-install $(CONFIRM) glibc openssl-libs zlib
+else ifeq ($(OS_ID)-$(OS_VERSION_ID),rhel-7)
 	@sudo -E yum-config-manager --enable rhel-server-rhscl-7-rpms
 	@sudo -E yum groupinstall $(CONFIRM) $(RPM_DEPENDS_GROUPS)
 	@sudo -E yum install $(CONFIRM) $(RPM_DEPENDS)
@@ -437,13 +482,17 @@ else ifeq ($(OS_ID)-$(OS_VERSION_ID),anolis-8)
           $(shell dnf repolist all 2>/dev/null|grep -i powertools|cut -d' ' -f1|grep -v source)
 	@sudo -E dnf groupinstall $(CONFIRM) $(RPM_DEPENDS_GROUPS)
 	@sudo -E dnf install --skip-broken $(CONFIRM) $(RPM_DEPENDS)
+else ifeq ($(OS_ID)-$(OS_VERSION_ID),kylin-V11)
+	@sudo -E dnf install $(CONFIRM) dnf-plugins-core
+	@sudo -E dnf groupinstall $(CONFIRM) $(RPM_DEPENDS_GROUPS)
+	@sudo -E dnf install --skip-broken $(CONFIRM) $(RPM_DEPENDS)
 else ifeq ($(filter opensuse-leap-15.3 opensuse-leap-15.4 ,$(OS_ID)-$(OS_VERSION_ID)),$(OS_ID)-$(OS_VERSION_ID))
 	@sudo -E zypper refresh
 	@sudo -E zypper install  -y $(RPM_SUSE_DEPENDS)
 else ifeq ($(OS_ID), freebsd)
 	@sudo pkg install -y $(FBSD_DEPS)
 else
-	$(error "This option currently works only on Ubuntu, Debian, RHEL, CentOS, openSUSE-leap or FreeBSD systems")
+	$(error "This option currently works only on Ubuntu, Debian, RHEL, CentOS, Kylin, openSUSE-leap or FreeBSD systems")
 endif
 	git config commit.template .git_commit_template.txt
 
@@ -546,15 +595,28 @@ test:
 test-debug:
 	$(call test,vpp_debug,test)
 
+.PHONY: test-list
+test-list:
+	$(call test,vpp_debug,test-list)
+
 .PHONY: test-cov
 test-cov:
 	$(eval CC=gcc)
 	$(eval TEST_GCOV=1)
 	$(call test,vpp_gcov,cov)
 
+# hs-test runs its own parallel test processes and knows nothing about TEST_JOBS,
+# so without this hs-test runs serially while the python tests do not. Each
+# hs-test process needs a window of 4 CPUs, so HS_PARALLEL=auto sizes itself to
+# the executor instead of failing to allocate CPUs; MW suites stay serial unless
+# HS_MW_PARALLEL=true is requested (which hs-test allows only with auto).
+HS_PARALLEL ?= $(if $(TEST_JOBS),$(TEST_JOBS),1)
+HS_MW_PARALLEL ?= false
+
 .PHONY: test-cov-hs
 test-cov-hs: build-gcov
-	@$(MAKE) CC=$(CC) -C extras/hs-test test-cov \
+	@$(MAKE) CC=$(CC) -C test/hs-test test-cov \
+	PARALLEL=$(HS_PARALLEL) MW_PARALLEL=$(HS_MW_PARALLEL) \
 	VPP_BUILD_DIR=$(BR)/build-vpp_gcov-native/vpp
 
 .PHONY: test-cov-post-standalone
@@ -568,7 +630,7 @@ test-cov-both:
 	-@$(MAKE) test-cov
 	find $(BR) -name '*.gcda' -delete
 	-@$(MAKE) test-cov-hs
-	-@$(MAKE) cov-merge
+	@$(MAKE) cov-merge
 
 .PHONY: test-cov-build
 test-cov-build:
@@ -588,10 +650,11 @@ test-cov-post:
 
 .PHONY: cov-merge
 cov-merge:
-	-@lcov --add-tracefile $(BR)/test-coverage-merged/coverage-filtered.info \
+	@lcov --add-tracefile $(BR)/test-coverage-merged/coverage-filtered.info \
 		-a $(BR)/test-coverage-merged/coverage-filtered1.info -o $(BR)/test-coverage-merged/coverage-merged.info
 	@genhtml $(BR)/test-coverage-merged/coverage-merged.info \
 		--output-directory $(BR)/test-coverage-merged/html
+	-@rm -f $(BR)/test-coverage-merged/html/cmd_line
 	@echo "Code coverage report is in $(BR)/test-coverage-merged/html/index.html"
 
 .PHONY: test-all
@@ -671,7 +734,7 @@ test-wipe-all:
 .PHONY: test-checkstyle
 test-checkstyle:
 	@$(MAKE) -C test checkstyle-python-all
-	@$(MAKE) -C extras/hs-test checkstyle-go
+	@$(MAKE) -C test/hs-test checkstyle-go
 
 # Note: All python venv consolidated in test/Makefile, test/requirements*.txt
 .PHONY: test-checkstyle-diff
@@ -714,12 +777,12 @@ define run
 	@echo "WARNING: STARTUP_CONF not defined or file doesn't exist."
 	@echo "         Running with minimal startup config: $(MINIMAL_STARTUP_CONF)\n"
 	@cd $(STARTUP_DIR) && \
-	  $(SUDO) $(2) $(1)/vpp/bin/vpp $(MINIMAL_STARTUP_CONF)
+	  $(SUDO) LD_LIBRARY_PATH=$(VPP_OPT_DEPS_LIBRARY_PATH) $(2) $(1)/vpp/bin/vpp $(MINIMAL_STARTUP_CONF)
 endef
 else
 define run
 	@cd $(STARTUP_DIR) && \
-	  $(SUDO) $(2) $(1)/vpp/bin/vpp $(shell cat $(STARTUP_CONF) | sed -e 's/#.*//')
+	  $(SUDO) LD_LIBRARY_PATH=$(VPP_OPT_DEPS_LIBRARY_PATH) $(2) $(1)/vpp/bin/vpp $(shell cat $(STARTUP_CONF) | sed -e 's/#.*//')
 endef
 endif
 
@@ -812,7 +875,11 @@ go-api-files: json-api-files
 
 .PHONY: cleanup-hst
 cleanup-hst:
-	$(MAKE) -C extras/hs-test cleanup-hst
+	$(MAKE) -C test/hs-test cleanup-hst
+
+.PHONY: cleanup-kt
+cleanup-kt:
+	$(MAKE) -C extras/kube-test cleanup-kt
 
 .PHONY: ctags
 ctags: ctags.files
@@ -858,11 +925,13 @@ checkstyle-python:
 
 .PHONY: checkstyle-go
 checkstyle-go:
-	@$(MAKE) -C extras/hs-test checkstyle-go
+	@$(MAKE) -C test/hs-test checkstyle-go
+	@$(MAKE) -C extras/kube-test checkstyle-go
 
 .PHONY: fixstyle-go
 fixstyle-go:
-	@$(MAKE) -C extras/hs-test fixstyle-go
+	@$(MAKE) -C test/hs-test fixstyle-go
+	@$(MAKE) -C extras/kube-test fixstyle-go
 
 .PHONY: checkstyle-all
 checkstyle-all: checkstyle-commit checkstyle checkstyle-python docs-spell checkstyle-go

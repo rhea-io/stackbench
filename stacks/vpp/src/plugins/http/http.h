@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2022 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #ifndef SRC_PLUGINS_HTTP_HTTP_H_
@@ -20,6 +10,7 @@
 #include <vnet/plugin/plugin.h>
 #include <vnet/ip/format.h>
 #include <vnet/ip/ip46_address.h>
+#include <vnet/session/session.h>
 
 #define HTTP_DEBUG 0
 
@@ -31,16 +22,43 @@
 #define HTTP_DBG(_lvl, _fmt, _args...)
 #endif
 
-typedef enum http_udp_tunnel_mode_
+typedef enum http_version_ : u8
+{
+  HTTP_VERSION_1,
+  HTTP_VERSION_2,
+  HTTP_VERSION_3,
+  HTTP_VERSION_NA = 7,
+} http_version_t;
+
+typedef enum http_udp_tunnel_mode_ : u8
 {
   HTTP_UDP_TUNNEL_CAPSULE, /**< app receive raw capsule */
   HTTP_UDP_TUNNEL_DGRAM,   /**< convert capsule to datagram (zc proxy) */
 } http_udp_tunnel_mode_t;
 
+#define foreach_http_endpt_cfg_flags                                                               \
+  _ (HTTP2_PRIOR_KNOWLEDGE)	 /**< HTTP/2 connections over cleartext TCP */                     \
+  _ (ENABLE_CONNECT_UDP_DRAFT03) /**< enable masque-connect-udp-draft-03 */
+
+typedef enum http_endpt_cfg_flags_bit_
+{
+#define _(sym) HTTP_ENDPT_CFG_F_BIT_##sym,
+  foreach_http_endpt_cfg_flags
+#undef _
+} http_endpt_cfg_flags_bit_t;
+
+typedef enum http_endpt_cfg_flags_ : u8
+{
+#define _(sym) HTTP_ENDPT_CFG_F_##sym = 1 << HTTP_ENDPT_CFG_F_BIT_##sym,
+  foreach_http_endpt_cfg_flags
+#undef _
+} http_endpt_cfg_flags_t;
+
 typedef struct transport_endpt_cfg_http
 {
   u32 timeout; /**< HTTP session timeout in seconds */
   http_udp_tunnel_mode_t udp_tunnel_mode; /**< connect-udp mode */
+  http_endpt_cfg_flags_t flags;
 } transport_endpt_cfg_http_t;
 
 typedef struct
@@ -51,12 +69,19 @@ typedef struct
 
 #define http_token_lit(s) (s), sizeof (s) - 1
 
-typedef enum http_req_method_
+#define foreach_http_method                                                                        \
+  _ (GET, "GET")                                                                                   \
+  _ (POST, "POST")                                                                                 \
+  _ (PUT, "PUT")                                                                                   \
+  _ (CONNECT, "CONNECT")                                                                           \
+  _ (CONNECT_UDP, "CONNECT-UDP")                                                                   \
+  _ (UNKNOWN, "UNKNOWN") /* for internal use */
+
+typedef enum http_req_method_ : u8
 {
-  HTTP_REQ_GET = 0,
-  HTTP_REQ_POST,
-  HTTP_REQ_CONNECT,
-  HTTP_REQ_UNKNOWN, /* for internal use */
+#define _(s, str) HTTP_REQ_##s,
+  foreach_http_method
+#undef _
 } http_req_method_t;
 
 typedef enum http_msg_type_
@@ -158,6 +183,8 @@ typedef enum http_content_type_
 #define foreach_http_status_code                                              \
   _ (100, CONTINUE, "100 Continue")                                           \
   _ (101, SWITCHING_PROTOCOLS, "101 Switching Protocols")                     \
+  _ (102, PROCESSING, "102 Processing")                                       \
+  _ (103, EARLY_HINTS, "103 Early Hints")                                     \
   _ (200, OK, "200 OK")                                                       \
   _ (201, CREATED, "201 Created")                                             \
   _ (202, ACCEPTED, "202 Accepted")                                           \
@@ -193,15 +220,28 @@ typedef enum http_content_type_
   _ (417, EXPECTATION_FAILED, "417 Expectation Failed")                       \
   _ (421, MISDIRECTED_REQUEST, "421 Misdirected Request")                     \
   _ (422, UNPROCESSABLE_CONTENT, "422 Unprocessable_Content")                 \
+  _ (423, LOCKED, "423 Locked")                                               \
+  _ (424, FAILED_DEPENDENCY, "424 Failed Dependency")                         \
+  _ (425, TOO_EARLY, "425 Too Early")                                         \
   _ (426, UPGRADE_REQUIRED, "426 Upgrade Required")                           \
+  _ (428, PRECONDITION_REQUIRED, "428 Precondition Required")                 \
+  _ (429, TOO_MANY_REQUESTS, "429 Too Many Requests")                         \
+  _ (431, REQUEST_HEADER_FIELDS_TOO_LARGE,                                    \
+     "431 Request Header Fields Too Large")                                   \
+  _ (451, UNAVAILABLE_FOR_LEGAL_REASONS, "451 Unavailable For Legal Reasons") \
   _ (500, INTERNAL_ERROR, "500 Internal Server Error")                        \
   _ (501, NOT_IMPLEMENTED, "501 Not Implemented")                             \
   _ (502, BAD_GATEWAY, "502 Bad Gateway")                                     \
   _ (503, SERVICE_UNAVAILABLE, "503 Service Unavailable")                     \
   _ (504, GATEWAY_TIMEOUT, "504 Gateway Timeout")                             \
-  _ (505, HTTP_VERSION_NOT_SUPPORTED, "505 HTTP Version Not Supported")
+  _ (505, HTTP_VERSION_NOT_SUPPORTED, "505 HTTP Version Not Supported")       \
+  _ (506, VARIANT_ALSO_NEGOTIATES, "506 Variant Also Negotiates")             \
+  _ (507, INSUFFICIENT_STORAGE, "507 Insufficient Storage")                   \
+  _ (508, LOOP_DETECTED, "508 Loop Detected")                                 \
+  _ (511, NETWORK_AUTHENTICATION_REQUIRED,                                    \
+     "511 Network Authentication Required")
 
-typedef enum http_status_code_
+typedef enum http_status_code_ : u8
 {
 #define _(c, s, str) HTTP_STATUS_##s,
   foreach_http_status_code
@@ -209,111 +249,131 @@ typedef enum http_status_code_
     HTTP_N_STATUS
 } http_status_code_t;
 
-#define foreach_http_header_name                                              \
-  _ (ACCEPT_CHARSET, "Accept-Charset", "accept-charset", 15)                  \
-  _ (ACCEPT_ENCODING, "Accept-Encoding", "accept-encoding", 16)               \
-  _ (ACCEPT_LANGUAGE, "Accept-Language", "accept-language", 17)               \
-  _ (ACCEPT_RANGES, "Accept-Ranges", "accept-ranges", 18)                     \
-  _ (ACCEPT, "Accept", "accept", 19)                                          \
-  _ (ACCESS_CONTROL_ALLOW_CREDENTIALS, "Access-Control-Allow-Credentials",    \
-     "access-control-allow-credentials", 0)                                   \
-  _ (ACCESS_CONTROL_ALLOW_HEADERS, "Access-Control-Allow-Headers",            \
-     "access-control-allow-headers", 0)                                       \
-  _ (ACCESS_CONTROL_ALLOW_METHODS, "Access-Control-Allow-Methods",            \
-     "access-control-allow-methods", 0)                                       \
-  _ (ACCESS_CONTROL_ALLOW_ORIGIN, "Access-Control-Allow-Origin",              \
-     "access-control-allow-origin", 20)                                       \
-  _ (ACCESS_CONTROL_EXPOSE_HEADERS, "Access-Control-Expose-Headers",          \
-     "access-control-expose-headers", 0)                                      \
-  _ (ACCESS_CONTROL_MAX_AGE, "Access-Control-Max-Age",                        \
-     "access-control-max-age", 0)                                             \
-  _ (ACCESS_CONTROL_REQUEST_HEADERS, "Access-Control-Request-Headers",        \
-     "access-control-request-headers", 0)                                     \
-  _ (ACCESS_CONTROL_REQUEST_METHOD, "Access-Control-Request-Method",          \
-     "access-control-request-method", 0)                                      \
-  _ (AGE, "Age", "age", 21)                                                   \
-  _ (ALLOW, "Allow", "allow", 22)                                             \
-  _ (ALPN, "ALPN", "alpn", 0)                                                 \
-  _ (ALT_SVC, "Alt-Svc", "alt-svc", 0)                                        \
-  _ (ALT_USED, "Alt-Used", "alt-used", 0)                                     \
-  _ (ALTERNATES, "Alternates", "alternates", 0)                               \
-  _ (AUTHENTICATION_CONTROL, "Authentication-Control",                        \
-     "authentication-control", 0)                                             \
-  _ (AUTHENTICATION_INFO, "Authentication-Info", "authentication-info", 0)    \
-  _ (AUTHORIZATION, "Authorization", "authorization", 23)                     \
-  _ (CACHE_CONTROL, "Cache-Control", "cache-control", 24)                     \
-  _ (CACHE_STATUS, "Cache-Status", "cache-status", 0)                         \
-  _ (CAPSULE_PROTOCOL, "Capsule-Protocol", "capsule-protocol", 0)             \
-  _ (CDN_CACHE_CONTROL, "CDN-Cache-Control", "cdn-cache-control", 0)          \
-  _ (CDN_LOOP, "CDN-Loop", "cdn-loop", 0)                                     \
-  _ (CLIENT_CERT, "Client-Cert", "client-cert", 0)                            \
-  _ (CLIENT_CERT_CHAIN, "Client-Cert-Chain", "client-cert-chain", 0)          \
-  _ (CLOSE, "Close", "close", 0)                                              \
-  _ (CONNECTION, "Connection", "connection", 0)                               \
-  _ (CONTENT_DIGEST, "Content-Digest", "content-digest", 0)                   \
-  _ (CONTENT_DISPOSITION, "Content-Disposition", "content-disposition", 25)   \
-  _ (CONTENT_ENCODING, "Content-Encoding", "content-encoding", 26)            \
-  _ (CONTENT_LANGUAGE, "Content-Language", "content-language", 27)            \
-  _ (CONTENT_LENGTH, "Content-Length", "content-length", 28)                  \
-  _ (CONTENT_LOCATION, "Content-Location", "content-location", 29)            \
-  _ (CONTENT_RANGE, "Content-Range", "content-range", 30)                     \
-  _ (CONTENT_TYPE, "Content-Type", "content-type", 31)                        \
-  _ (COOKIE, "Cookie", "cookie", 32)                                          \
-  _ (DATE, "Date", "date", 33)                                                \
-  _ (DIGEST, "Digest", "digest", 0)                                           \
-  _ (DPOP, "DPoP", "dpop", 0)                                                 \
-  _ (DPOP_NONCE, "DPoP-Nonce", "dpop-nonce", 0)                               \
-  _ (EARLY_DATA, "Early-Data", "early-data", 0)                               \
-  _ (ETAG, "ETag", "etag", 34)                                                \
-  _ (EXPECT, "Expect", "expect", 35)                                          \
-  _ (EXPIRES, "Expires", "expires", 36)                                       \
-  _ (FORWARDED, "Forwarded", "forwarded", 0)                                  \
-  _ (FROM, "From", "from", 37)                                                \
-  _ (HOST, "Host", "host", 38)                                                \
-  _ (IF_MATCH, "If-Match", "if-match", 39)                                    \
-  _ (IF_MODIFIED_SINCE, "If-Modified-Since", "if-modified-since", 40)         \
-  _ (IF_NONE_MATCH, "If-None-Match", "if-none-match", 41)                     \
-  _ (IF_RANGE, "If-Range", "if-range", 42)                                    \
-  _ (IF_UNMODIFIED_SINCE, "If-Unmodified-Since", "if-unmodified-since", 43)   \
-  _ (KEEP_ALIVE, "Keep-Alive", "keep-alive", 0)                               \
-  _ (LAST_MODIFIED, "Last-Modified", "last-modified", 44)                     \
-  _ (LINK, "Link", "link", 45)                                                \
-  _ (LOCATION, "Location", "location", 46)                                    \
-  _ (MAX_FORWARDS, "Max-Forwards", "max-forwards", 47)                        \
-  _ (ORIGIN, "Origin", "origin", 0)                                           \
-  _ (PRIORITY, "Priority", "priority", 0)                                     \
-  _ (PROXY_AUTHENTICATE, "Proxy-Authenticate", "proxy-authenticate", 48)      \
-  _ (PROXY_AUTHENTICATION_INFO, "Proxy-Authentication-Info",                  \
-     "proxy-authentication-info", 0)                                          \
-  _ (PROXY_AUTHORIZATION, "Proxy-Authorization", "proxy-authorization", 49)   \
-  _ (PROXY_STATUS, "Proxy-Status", "proxy-status", 0)                         \
-  _ (RANGE, "Range", "range", 50)                                             \
-  _ (REFERER, "Referer", "referer", 51)                                       \
-  _ (REFRESH, "Refresh", "refresh", 52)                                       \
-  _ (REPR_DIGEST, "Repr-Digest", "repr-digest", 0)                            \
-  _ (RETRY_AFTER, "Retry-After", "retry-after", 53)                           \
-  _ (SERVER, "Server", "server", 54)                                          \
-  _ (SET_COOKIE, "Set-Cookie", "set-cookie", 55)                              \
-  _ (SIGNATURE, "Signature", "signature", 0)                                  \
-  _ (SIGNATURE_INPUT, "Signature-Input", "signature-input", 0)                \
-  _ (STRICT_TRANSPORT_SECURITY, "Strict-Transport-Security",                  \
-     "strict-transport-security", 56)                                         \
-  _ (TE, "TE", "te", 0)                                                       \
-  _ (TRAILER, "Trailer", "trailer", 0)                                        \
-  _ (TRANSFER_ENCODING, "Transfer-Encoding", "transfer-encoding", 57)         \
-  _ (UPGRADE, "Upgrade", "upgrade", 0)                                        \
-  _ (USER_AGENT, "User-Agent", "user-agent", 58)                              \
-  _ (VARY, "Vary", "vary", 59)                                                \
-  _ (VIA, "Via", "via", 60)                                                   \
-  _ (WANT_CONTENT_DIGEST, "Want-Content-Digest", "want-content-digest", 0)    \
-  _ (WANT_REPR_DIGEST, "Want-Repr-Digest", "want-repr-digest", 0)             \
-  _ (WWW_AUTHENTICATE, "WWW-Authenticate", "www-authenticate", 61)
-
-typedef enum http_header_name_
+typedef enum http_field_line_flags_ : u16
 {
-#define _(sym, str_canonical, str_lower, hpack_index) HTTP_HEADER_##sym,
+  HTTP_FIELD_LINE_F_INTERNAL = 1 << 0,
+  HTTP_FIELD_LINE_F_NEVER_INDEX = 1 << 1,
+  HTTP_FIELD_LINE_F_CUSTOM_NAME = 1 << 2,
+  HTTP_FIELD_LINE_F_HOP_BY_HOP = 1 << 3,
+} http_field_line_flags_t;
+
+#define foreach_http_header_name                                                                   \
+  _ (ACCEPT_CHARSET, "Accept-Charset", "accept-charset", 15, 0)                                    \
+  _ (ACCEPT_ENCODING, "Accept-Encoding", "accept-encoding", 16, 0)                                 \
+  _ (ACCEPT_LANGUAGE, "Accept-Language", "accept-language", 17, 0)                                 \
+  _ (ACCEPT_RANGES, "Accept-Ranges", "accept-ranges", 18, 0)                                       \
+  _ (ACCEPT, "Accept", "accept", 19, 0)                                                            \
+  _ (ACCESS_CONTROL_ALLOW_CREDENTIALS, "Access-Control-Allow-Credentials",                         \
+     "access-control-allow-credentials", 0, 0)                                                     \
+  _ (ACCESS_CONTROL_ALLOW_HEADERS, "Access-Control-Allow-Headers", "access-control-allow-headers", \
+     0, 0)                                                                                         \
+  _ (ACCESS_CONTROL_ALLOW_METHODS, "Access-Control-Allow-Methods", "access-control-allow-methods", \
+     0, 0)                                                                                         \
+  _ (ACCESS_CONTROL_ALLOW_ORIGIN, "Access-Control-Allow-Origin", "access-control-allow-origin",    \
+     20, 0)                                                                                        \
+  _ (ACCESS_CONTROL_EXPOSE_HEADERS, "Access-Control-Expose-Headers",                               \
+     "access-control-expose-headers", 0, 0)                                                        \
+  _ (ACCESS_CONTROL_MAX_AGE, "Access-Control-Max-Age", "access-control-max-age", 0, 0)             \
+  _ (ACCESS_CONTROL_REQUEST_HEADERS, "Access-Control-Request-Headers",                             \
+     "access-control-request-headers", 0, 0)                                                       \
+  _ (ACCESS_CONTROL_REQUEST_METHOD, "Access-Control-Request-Method",                               \
+     "access-control-request-method", 0, 0)                                                        \
+  _ (AGE, "Age", "age", 21, 0)                                                                     \
+  _ (ALLOW, "Allow", "allow", 22, 0)                                                               \
+  _ (ALPN, "ALPN", "alpn", 0, 0)                                                                   \
+  _ (ALT_SVC, "Alt-Svc", "alt-svc", 0, 0)                                                          \
+  _ (ALT_USED, "Alt-Used", "alt-used", 0, 0)                                                       \
+  _ (ALTERNATES, "Alternates", "alternates", 0, 0)                                                 \
+  _ (AUTHENTICATION_CONTROL, "Authentication-Control", "authentication-control", 0, 0)             \
+  _ (AUTHENTICATION_INFO, "Authentication-Info", "authentication-info", 0, 0)                      \
+  _ (AUTHORIZATION, "Authorization", "authorization", 23, 0)                                       \
+  _ (CACHE_CONTROL, "Cache-Control", "cache-control", 24, 0)                                       \
+  _ (CACHE_STATUS, "Cache-Status", "cache-status", 0, 0)                                           \
+  _ (CAPSULE_PROTOCOL, "Capsule-Protocol", "capsule-protocol", 0, 0)                               \
+  _ (CDN_CACHE_CONTROL, "CDN-Cache-Control", "cdn-cache-control", 0, 0)                            \
+  _ (CDN_LOOP, "CDN-Loop", "cdn-loop", 0, 0)                                                       \
+  _ (CLIENT_CERT, "Client-Cert", "client-cert", 0, 0)                                              \
+  _ (CLIENT_CERT_CHAIN, "Client-Cert-Chain", "client-cert-chain", 0, 0)                            \
+  _ (CLOSE, "Close", "close", 0, 0)                                                                \
+  _ (CONNECTION, "Connection", "connection", 0,                                                    \
+     HTTP_FIELD_LINE_F_INTERNAL | HTTP_FIELD_LINE_F_HOP_BY_HOP)                                    \
+  _ (CONTENT_DIGEST, "Content-Digest", "content-digest", 0, 0)                                     \
+  _ (CONTENT_DISPOSITION, "Content-Disposition", "content-disposition", 25, 0)                     \
+  _ (CONTENT_ENCODING, "Content-Encoding", "content-encoding", 26, 0)                              \
+  _ (CONTENT_LANGUAGE, "Content-Language", "content-language", 27, 0)                              \
+  _ (CONTENT_LENGTH, "Content-Length", "content-length", 28, HTTP_FIELD_LINE_F_INTERNAL)           \
+  _ (CONTENT_LOCATION, "Content-Location", "content-location", 29, 0)                              \
+  _ (CONTENT_RANGE, "Content-Range", "content-range", 30, 0)                                       \
+  _ (CONTENT_SECURITY_POLICY, "Content-Security-Policy", "content-security-policy", 0, 0)          \
+  _ (CONTENT_TYPE, "Content-Type", "content-type", 31, 0)                                          \
+  _ (COOKIE, "Cookie", "cookie", 32, 0)                                                            \
+  _ (DATE, "Date", "date", 33, HTTP_FIELD_LINE_F_INTERNAL)                                         \
+  _ (DIGEST, "Digest", "digest", 0, 0)                                                             \
+  _ (DPOP, "DPoP", "dpop", 0, 0)                                                                   \
+  _ (DPOP_NONCE, "DPoP-Nonce", "dpop-nonce", 0, 0)                                                 \
+  _ (EARLY_DATA, "Early-Data", "early-data", 0, 0)                                                 \
+  _ (ETAG, "ETag", "etag", 34, 0)                                                                  \
+  _ (EXPECT, "Expect", "expect", 35, 0)                                                            \
+  _ (EXPECT_CT, "Expect-CT", "expect-ct", 0, 0)                                                    \
+  _ (EXPIRES, "Expires", "expires", 36, 0)                                                         \
+  _ (FORWARDED, "Forwarded", "forwarded", 0, 0)                                                    \
+  _ (FROM, "From", "from", 37, 0)                                                                  \
+  _ (HOST, "Host", "host", 38, HTTP_FIELD_LINE_F_INTERNAL)                                         \
+  _ (IF_MATCH, "If-Match", "if-match", 39, 0)                                                      \
+  _ (IF_MODIFIED_SINCE, "If-Modified-Since", "if-modified-since", 40, 0)                           \
+  _ (IF_NONE_MATCH, "If-None-Match", "if-none-match", 41, 0)                                       \
+  _ (IF_RANGE, "If-Range", "if-range", 42, 0)                                                      \
+  _ (IF_UNMODIFIED_SINCE, "If-Unmodified-Since", "if-unmodified-since", 43, 0)                     \
+  _ (KEEP_ALIVE, "Keep-Alive", "keep-alive", 0, HTTP_FIELD_LINE_F_HOP_BY_HOP)                      \
+  _ (LAST_MODIFIED, "Last-Modified", "last-modified", 44, 0)                                       \
+  _ (LINK, "Link", "link", 45, 0)                                                                  \
+  _ (LOCATION, "Location", "location", 46, 0)                                                      \
+  _ (MAX_FORWARDS, "Max-Forwards", "max-forwards", 47, 0)                                          \
+  _ (ORIGIN, "Origin", "origin", 0, 0)                                                             \
+  _ (PRIORITY, "Priority", "priority", 0, 0)                                                       \
+  _ (PROXY_AUTHENTICATE, "Proxy-Authenticate", "proxy-authenticate", 48,                           \
+     HTTP_FIELD_LINE_F_HOP_BY_HOP)                                                                 \
+  _ (PROXY_AUTHENTICATION_INFO, "Proxy-Authentication-Info", "proxy-authentication-info", 0,       \
+     HTTP_FIELD_LINE_F_HOP_BY_HOP)                                                                 \
+  _ (PROXY_AUTHORIZATION, "Proxy-Authorization", "proxy-authorization", 49,                        \
+     HTTP_FIELD_LINE_F_HOP_BY_HOP)                                                                 \
+  _ (PROXY_CONNECTION, "Proxy-Connection", "proxy-connection", 0, HTTP_FIELD_LINE_F_HOP_BY_HOP)    \
+  _ (PROXY_STATUS, "Proxy-Status", "proxy-status", 0, HTTP_FIELD_LINE_F_HOP_BY_HOP)                \
+  _ (PURPOSE, "Purpose", "purpose", 0, 0)                                                          \
+  _ (RANGE, "Range", "range", 50, 0)                                                               \
+  _ (REFERER, "Referer", "referer", 51, 0)                                                         \
+  _ (REFRESH, "Refresh", "refresh", 52, 0)                                                         \
+  _ (REPR_DIGEST, "Repr-Digest", "repr-digest", 0, 0)                                              \
+  _ (RETRY_AFTER, "Retry-After", "retry-after", 53, 0)                                             \
+  _ (SERVER, "Server", "server", 54, HTTP_FIELD_LINE_F_INTERNAL)                                   \
+  _ (SET_COOKIE, "Set-Cookie", "set-cookie", 55, 0)                                                \
+  _ (SIGNATURE, "Signature", "signature", 0, 0)                                                    \
+  _ (SIGNATURE_INPUT, "Signature-Input", "signature-input", 0, 0)                                  \
+  _ (STRICT_TRANSPORT_SECURITY, "Strict-Transport-Security", "strict-transport-security", 56, 0)   \
+  _ (TE, "TE", "te", 0, HTTP_FIELD_LINE_F_HOP_BY_HOP)                                              \
+  _ (TIMING_ALLOW_ORIGIN, "Timing-Allow-Origin", "timing-allow-origin", 0, 0)                      \
+  _ (TRAILER, "Trailer", "trailer", 0, HTTP_FIELD_LINE_F_HOP_BY_HOP)                               \
+  _ (TRANSFER_ENCODING, "Transfer-Encoding", "transfer-encoding", 57,                              \
+     HTTP_FIELD_LINE_F_INTERNAL | HTTP_FIELD_LINE_F_HOP_BY_HOP)                                    \
+  _ (UPGRADE, "Upgrade", "upgrade", 0, HTTP_FIELD_LINE_F_INTERNAL | HTTP_FIELD_LINE_F_HOP_BY_HOP)  \
+  _ (UPGRADE_INSECURE_REQUESTS, "Upgrade-Insecure-Requests", "upgrade-insecure-requests", 0, 0)    \
+  _ (USER_AGENT, "User-Agent", "user-agent", 58, HTTP_FIELD_LINE_F_INTERNAL)                       \
+  _ (VARY, "Vary", "vary", 59, 0)                                                                  \
+  _ (VIA, "Via", "via", 60, 0)                                                                     \
+  _ (WANT_CONTENT_DIGEST, "Want-Content-Digest", "want-content-digest", 0, 0)                      \
+  _ (WANT_REPR_DIGEST, "Want-Repr-Digest", "want-repr-digest", 0, 0)                               \
+  _ (WWW_AUTHENTICATE, "WWW-Authenticate", "www-authenticate", 61, 0)                              \
+  _ (X_CONTENT_TYPE_OPTIONS, "X-Content-Type-Options", "x-content-type-options", 0, 0)             \
+  _ (X_FORWARDED_FOR, "X-Forwarded-For", "x-forwarded-for", 0, 0)                                  \
+  _ (X_FRAME_OPTIONS, "X-Frame-Options", "x-frame-options", 0, 0)                                  \
+  _ (X_XSS_PROTECTION, "X-XSS-Protection", "x-xss-protection", 0, 0)
+
+typedef enum http_header_name_ : u16
+{
+#define _(sym, str_canonical, str_lower, hpack_index, flags) HTTP_HEADER_##sym,
   foreach_http_header_name
 #undef _
+    HTTP_HEADER_UNKNOWN, /* last, internal use only */
 } http_header_name_t;
 
 #define HTTP_BOOLEAN_TRUE "?1"
@@ -323,10 +383,9 @@ typedef enum http_header_name_
   _ (CONNECT_IP, "connect-ip")                                                \
   _ (WEBSOCKET, "websocket")
 
-typedef enum http_upgrade_proto_
+typedef enum http_upgrade_proto_ : u8
 {
-  HTTP_UPGRADE_PROTO_NA =
-    0, /* indicating standard CONNECT where protocol is omitted */
+  HTTP_UPGRADE_PROTO_NA = 0, /* indicating standard CONNECT where protocol is omitted */
 #define _(sym, str) HTTP_UPGRADE_PROTO_##sym,
   foreach_http_upgrade_proto
 #undef _
@@ -335,23 +394,34 @@ typedef enum http_upgrade_proto_
 typedef enum http_msg_data_type_
 {
   HTTP_MSG_DATA_INLINE,
-  HTTP_MSG_DATA_PTR
+  HTTP_MSG_DATA_PTR,
+  HTTP_MSG_DATA_STREAMING,
+  /* The value below is used for boundary checks of http_msg_data_type_t */
+  HTTP_MSG_DATA_N_TYPES,
 } http_msg_data_type_t;
 
 typedef struct http_field_line_
 {
   u32 name_offset;
-  u32 name_len;
+  u16 name_len;
+  http_field_line_flags_t flags;
   u32 value_offset;
   u32 value_len;
 } http_field_line_t;
 
-typedef enum http_url_scheme_
+typedef enum http_url_scheme_ : u8
 {
   HTTP_URL_SCHEME_HTTP,
   HTTP_URL_SCHEME_HTTPS,
+  HTTP_URL_SCHEME_MASQUE,
   HTTP_URL_SCHEME_UNKNOWN, /* for internal use */
 } http_url_scheme_t;
+
+typedef enum http_uri_type_
+{
+  HTTP_URI_TYPE_RELATIVE,
+  HTTP_URI_TYPE_ABSOLUTE,
+} http_uri_type_t;
 
 typedef struct http_msg_data_
 {
@@ -384,6 +454,67 @@ typedef struct http_msg_
   http_msg_data_t data;
 } http_msg_t;
 
+typedef union
+{
+  struct
+  {
+    /* req first to overlap with listeners and ho connections indices */
+    u32 req_index : 29;
+    u32 version : 3;
+  };
+  u32 as_u32;
+} http_req_handle_t;
+
+STATIC_ASSERT (sizeof (http_req_handle_t) == sizeof (u32), "must fit in u32");
+
+always_inline http_version_t
+http_session_get_version (session_t *s)
+{
+  http_req_handle_t h;
+  h.as_u32 = s->connection_index;
+  return (http_version_t) h.version;
+}
+
+always_inline u8 *
+format_http_version (u8 *s, va_list *va)
+{
+  http_version_t v = va_arg (*va, int);
+  switch (v)
+    {
+    case HTTP_VERSION_1:
+      s = format (s, "HTTP/1.1");
+      break;
+    case HTTP_VERSION_2:
+      s = format (s, "HTTP/2");
+      break;
+    case HTTP_VERSION_3:
+      s = format (s, "HTTP/3");
+      break;
+    default:
+      s = format (s, "unknown");
+      break;
+    }
+  return s;
+}
+
+always_inline u8 *
+format_http_method (u8 *s, va_list *va)
+{
+  http_req_method_t method = va_arg (*va, int);
+  u8 *t = 0;
+
+  switch (method)
+    {
+#define _(s, str)                                                                                  \
+  case HTTP_REQ_##s:                                                                               \
+    t = (u8 *) (str);                                                                              \
+    break;
+      foreach_http_method
+#undef _
+	default : return format (s, "unknown");
+    }
+  return format (s, "%s", t);
+}
 always_inline u8 *
 format_http_bytes (u8 *s, va_list *va)
 {
@@ -476,7 +607,7 @@ http_validate_query_syntax (u8 *query, int *is_encoded)
   return http_validate_target_syntax (query, vec_len (query), 1, is_encoded);
 }
 
-#define htoi(x) (isdigit (x) ? (x - '0') : (tolower (x) - 'a' + 10))
+#define htoi(x) (isdigit (x) ? ((x) - '0') : (tolower (x) - 'a' + 10))
 
 /**
  * Decode percent-encoded data.
@@ -714,11 +845,16 @@ always_inline void
 http_reset_header_table (http_header_table_t *ht)
 {
   int i;
+  hash_pair_t *p;
   for (i = 0; i < vec_len (ht->concatenated_values); i++)
     vec_free (ht->concatenated_values[i]);
   vec_reset_length (ht->concatenated_values);
   vec_reset_length (ht->values);
   vec_reset_length (ht->buf);
+  hash_foreach_pair (p, ht->value_by_name, ({
+		       void *k = uword_to_pointer (p->key, void *);
+		       clib_mem_free (k);
+		     }));
   hash_free (ht->value_by_name);
 }
 
@@ -742,11 +878,16 @@ always_inline void
 http_free_header_table (http_header_table_t *ht)
 {
   int i;
+  hash_pair_t *p;
   for (i = 0; i < vec_len (ht->concatenated_values); i++)
     vec_free (ht->concatenated_values[i]);
   vec_free (ht->concatenated_values);
   vec_free (ht->values);
   vec_free (ht->buf);
+  hash_foreach_pair (p, ht->value_by_name, ({
+		       void *k = uword_to_pointer (p->key, void *);
+		       clib_mem_free (k);
+		     }));
   hash_free (ht->value_by_name);
 }
 
@@ -890,6 +1031,27 @@ http_get_header (http_header_table_t *header_table, const char *name,
   return 0;
 }
 
+/**
+ * Print all headers in http header table.
+ *
+ * @note arg0 - http_header_table_t *ht, arg1 - char *line_prefix
+ */
+always_inline u8 *
+format_http_header_table (u8 *s, va_list *va)
+{
+  http_header_table_t *ht = va_arg (*va, http_header_table_t *);
+  char *prefix = va_arg (*va, char *);
+  void *v = (void *) ht->value_by_name;
+  hash_t *h = hash_header (v);
+  hash_pair_t *p;
+
+  hash_foreach_pair (p, v, {
+    s = format (s, "%s%U\n", prefix, h->format_pair, h->format_pair_arg, v, p);
+  });
+
+  return s;
+}
+
 typedef struct
 {
   u32 len;	   /**< length of the header data buffer */
@@ -905,12 +1067,23 @@ typedef struct
 
 typedef struct
 {
-  u32 name;
+  http_field_line_flags_t flags;
+  union
+  {
+    http_header_name_t name;
+    struct
+    {
+      u16 len;
+      u8 token[0];
+    };
+  };
+} http_app_header_name_t;
+
+typedef struct
+{
+  http_app_header_name_t name;
   http_custom_token_t value;
 } http_app_header_t;
-
-/* Use high bit of header name length as custom header name bit. */
-#define HTTP_CUSTOM_HEADER_NAME_BIT (1 << 31)
 
 /**
  * Initialize headers list context.
@@ -927,6 +1100,24 @@ http_init_headers_ctx (http_headers_ctx_t *ctx, u8 *buf, u32 len)
   ctx->buf = buf;
 }
 
+always_inline int
+http_add_header2 (http_headers_ctx_t *ctx, http_header_name_t name, const char *value,
+		  uword value_len, u8 never_index)
+{
+  http_app_header_t *header;
+
+  if ((ctx->tail_offset + sizeof (http_app_header_t) + value_len) > ctx->len)
+    return -1;
+
+  header = (http_app_header_t *) (ctx->buf + ctx->tail_offset);
+  header->name.name = name;
+  header->name.flags = never_index ? HTTP_FIELD_LINE_F_NEVER_INDEX : 0;
+  header->value.len = (u32) value_len;
+  clib_memcpy (header->value.token, (u8 *) value, value_len);
+  ctx->tail_offset += sizeof (http_app_header_t) + value_len;
+  return 0;
+}
+
 /**
  * Add header with predefined name to the headers list.
  *
@@ -938,19 +1129,34 @@ http_init_headers_ctx (http_headers_ctx_t *ctx, u8 *buf, u32 len)
  * @return @c 0 if in case of success, @c -1 otherwise.
  */
 always_inline int
-http_add_header (http_headers_ctx_t *ctx, http_header_name_t name,
-		 const char *value, uword value_len)
+http_add_header (http_headers_ctx_t *ctx, http_header_name_t name, const char *value,
+		 uword value_len)
 {
-  http_app_header_t *header;
+  return http_add_header2 (ctx, name, value, value_len, 0);
+}
 
-  if ((ctx->tail_offset + sizeof (http_app_header_t) + value_len) > ctx->len)
+always_inline int
+http_add_custom_header2 (http_headers_ctx_t *ctx, const char *name, uword name_len,
+			 const char *value, uword value_len, u8 never_index)
+{
+  http_custom_token_t *value_token;
+  http_app_header_name_t *name_token;
+
+  if ((ctx->tail_offset + 2 * sizeof (http_custom_token_t) + name_len + value_len) > ctx->len)
     return -1;
 
-  header = (http_app_header_t *) (ctx->buf + ctx->tail_offset);
-  header->name = (u32) name;
-  header->value.len = (u32) value_len;
-  clib_memcpy (header->value.token, (u8 *) value, value_len);
-  ctx->tail_offset += sizeof (http_app_header_t) + value_len;
+  /* name */
+  name_token = (http_app_header_name_t *) (ctx->buf + ctx->tail_offset);
+  name_token->len = (u16) name_len;
+  clib_memcpy (name_token->token, (u8 *) name, name_token->len);
+  name_token->flags = never_index ? HTTP_FIELD_LINE_F_NEVER_INDEX | HTTP_FIELD_LINE_F_CUSTOM_NAME :
+				    HTTP_FIELD_LINE_F_CUSTOM_NAME;
+  ctx->tail_offset += sizeof (http_app_header_name_t) + name_len;
+  /* value */
+  value_token = (http_custom_token_t *) (ctx->buf + ctx->tail_offset);
+  value_token->len = (u32) value_len;
+  clib_memcpy (value_token->token, (u8 *) value, value_token->len);
+  ctx->tail_offset += sizeof (http_custom_token_t) + value_len;
   return 0;
 }
 
@@ -966,27 +1172,10 @@ http_add_header (http_headers_ctx_t *ctx, http_header_name_t name,
  * @return @c 0 if in case of success, @c -1 otherwise.
  */
 always_inline int
-http_add_custom_header (http_headers_ctx_t *ctx, const char *name,
-			uword name_len, const char *value, uword value_len)
+http_add_custom_header (http_headers_ctx_t *ctx, const char *name, uword name_len,
+			const char *value, uword value_len)
 {
-  http_custom_token_t *token;
-
-  if ((ctx->tail_offset + 2 * sizeof (http_custom_token_t) + name_len +
-       value_len) > ctx->len)
-    return -1;
-
-  /* name */
-  token = (http_custom_token_t *) (ctx->buf + ctx->tail_offset);
-  token->len = (u32) name_len;
-  clib_memcpy (token->token, (u8 *) name, token->len);
-  token->len |= HTTP_CUSTOM_HEADER_NAME_BIT;
-  ctx->tail_offset += sizeof (http_custom_token_t) + name_len;
-  /* value */
-  token = (http_custom_token_t *) (ctx->buf + ctx->tail_offset);
-  token->len = (u32) value_len;
-  clib_memcpy (token->token, (u8 *) value, token->len);
-  ctx->tail_offset += sizeof (http_custom_token_t) + value_len;
-  return 0;
+  return http_add_custom_header2 (ctx, name, name_len, value, value_len, 0);
 }
 
 /**
@@ -1188,7 +1377,7 @@ _http_parse_port (u8 **pos, u8 *end, u16 *port)
  *
  * @param authority     Target URL to parse.
  * @param authority_len Length of URL.
- * @param parsed        Parsed authority (port is se to 0 if not present).
+ * @param parsed        Parsed authority (port is set to 0 if not present).
  *
  * @return @c 0 on success.
  */
@@ -1287,6 +1476,70 @@ http_parse_authority (u8 *authority, u32 authority_len,
   return token_start == end ? 0 : -1;
 }
 
+typedef struct
+{
+  http_uri_authority_t http_authority;
+  http_url_scheme_t scheme;
+  http_uri_type_t uri_type;
+  u32 path_offset;
+} http_location_t;
+
+/**
+ * Update session endpoint and target from location header.
+ * For relative URLs ("/example"), it updates only the target path.
+ *
+ * @param location_header Location header to parse.
+ * @param http_location   Parsed values (path_offset = 0 if no path was found)
+ *
+ * @return @c 0 on success.
+ */
+always_inline int
+http_parse_from_location_header (const http_token_t *location_header,
+				 http_location_t *http_location)
+{
+  int rv = 0;
+
+  if (*location_header->base == '/')
+    http_location->uri_type = HTTP_URI_TYPE_RELATIVE;
+  else
+    {
+      http_location->uri_type = HTTP_URI_TYPE_ABSOLUTE;
+      if (http_token_contains (location_header->base, location_header->len,
+			       http_token_lit ("http://")))
+	{
+	  http_location->scheme = HTTP_URL_SCHEME_HTTP;
+	  http_location->path_offset = 7;
+	}
+      else if (http_token_contains (location_header->base,
+				    location_header->len,
+				    http_token_lit ("https://")))
+	{
+	  http_location->scheme = HTTP_URL_SCHEME_HTTPS;
+	  http_location->path_offset = 8;
+	}
+      else
+	{
+	  clib_warning ("parse error: missing scheme");
+	  return -1;
+	}
+
+      if ((rv = http_parse_authority (
+	     (u8 *) location_header->base + http_location->path_offset,
+	     location_header->len - http_location->path_offset,
+	     &http_location->http_authority)))
+	return rv;
+
+      while (http_location->path_offset < location_header->len &&
+	     location_header->base[http_location->path_offset] != '/')
+	http_location->path_offset++;
+
+      if (http_location->path_offset == location_header->len)
+	http_location->path_offset = 0;
+    }
+
+  return 0;
+}
+
 /**
  * Format given authority (RFC3986 section 3.2)
  *
@@ -1372,62 +1625,61 @@ http_parse_masque_host_port (u8 *path, u32 path_len,
 }
 
 #define HTTP_INVALID_VARINT			 ((u64) ~0)
+#define HTTP_VARINT_MAX				 0x3FFFFFFFFFFFFFFF
+#define HTTP_VARINT_MAX_LEN			 8
 #define HTTP_CAPSULE_HEADER_MAX_SIZE		 8
 #define HTTP_UDP_PROXY_DATAGRAM_CAPSULE_OVERHEAD 5
 #define HTTP_UDP_PAYLOAD_MAX_LEN		 65527
+#define HTTP_VARINT_MASK			 0x3F
 
 #define foreach_http_capsule_type _ (0, DATAGRAM)
 
 typedef enum http_capsule_type_
 {
-#define _(n, s) HTTP_CAPSULE_TYPE_##s = n,
+#define _(n, s) HTTP_CAPSULE_TYPE_##s = (n),
   foreach_http_capsule_type
 #undef _
 } __clib_packed http_capsule_type_t;
 
 /* variable-length integer (RFC9000 section 16) */
 always_inline u64
-_http_decode_varint (u8 **pos, u8 *end)
+http_decode_varint (u8 **pos, u8 *end)
 {
-  u8 first_byte, bytes_left, *p;
+  u8 *p;
   u64 value;
 
   p = *pos;
 
-  ASSERT (p < end);
-
-  first_byte = *p;
-  p++;
-
-  if (first_byte <= 0x3F)
+  ASSERT (p <= end);
+  switch (*p >> 6)
     {
-      *pos = p;
-      return first_byte;
+    case 0:
+      (*pos)++;
+      return *p;
+    case 1:
+      if ((end - p) < 2)
+	return HTTP_INVALID_VARINT;
+      (*pos) += 2;
+      return (u64) (p[0] & HTTP_VARINT_MASK) << 8 | p[1];
+    case 2:
+      if ((end - p) < 4)
+	return HTTP_INVALID_VARINT;
+      (*pos) += 4;
+      return (u64) (p[0] & HTTP_VARINT_MASK) << 24 | (u64) p[1] << 16 | (u64) p[2] << 8 | p[3];
+    default:
+      if ((end - p) < 8)
+	return HTTP_INVALID_VARINT;
+      (*pos) += 8;
+      clib_memcpy_fast (&value, p, sizeof (u64));
+      return clib_net_to_host_u64 (value) & HTTP_VARINT_MAX;
     }
-
-  /* remove length bits, encoded in the first two bits of the first byte */
-  value = first_byte & 0x3F;
-  bytes_left = (1 << (first_byte >> 6)) - 1;
-
-  if (PREDICT_FALSE ((end - p) < bytes_left))
-    return HTTP_INVALID_VARINT;
-
-  do
-    {
-      value = (value << 8) | *p;
-      p++;
-    }
-  while (--bytes_left);
-
-  *pos = p;
-  return value;
 }
 
 always_inline u8 *
-_http_encode_varint (u8 *dst, u64 value)
+http_encode_varint (u8 *dst, u64 value)
 {
-  ASSERT (value <= 0x3FFFFFFFFFFFFFFF);
-  if (value <= 0x3f)
+  ASSERT (value <= HTTP_VARINT_MAX);
+  if (value <= 0x3F)
     {
       *dst++ = (u8) value;
       return dst;
@@ -1460,38 +1712,61 @@ _http_encode_varint (u8 *dst, u64 value)
     }
 }
 
-always_inline int
-_http_parse_capsule (u8 *data, u64 len, u64 *type, u8 *value_offset,
-		     u64 *value_len)
+always_inline u8
+http_varint_len (u64 value)
+{
+  if (value > 0x3F)
+    {
+      if (value > 0x3FFF)
+	{
+	  if (value > 0x3FFFFFFF)
+	    return 8;
+	  return 4;
+	}
+      return 2;
+    }
+  return 1;
+}
+
+typedef enum
+{
+  HTTP_CAPSULE_NO_ERROR = 0,
+  HTTP_CAPSULE_SKIP = 1,
+  HTTP_CAPSULE_INVALID = -1,
+  HTTP_CAPSULE_INCOMPLETE = -2,
+} http_capsule_error_t;
+
+always_inline http_capsule_error_t
+_http_parse_capsule (u8 *data, u64 len, u64 *type, u8 *value_offset, u64 *value_len)
 {
   u64 capsule_type, capsule_value_len;
   u8 *p = data;
   u8 *end = data + len;
 
-  capsule_type = _http_decode_varint (&p, end);
+  capsule_type = http_decode_varint (&p, end);
   if (capsule_type == HTTP_INVALID_VARINT)
     {
-      clib_warning ("failed to parse capsule type");
-      return -1;
+      HTTP_DBG (1, "failed to parse capsule type");
+      return HTTP_CAPSULE_INCOMPLETE;
     }
 
   if (p == end)
     {
-      clib_warning ("capsule length missing");
-      return -1;
+      HTTP_DBG (1, "capsule length missing");
+      return HTTP_CAPSULE_INCOMPLETE;
     }
 
-  capsule_value_len = _http_decode_varint (&p, end);
+  capsule_value_len = http_decode_varint (&p, end);
   if (capsule_value_len == HTTP_INVALID_VARINT)
     {
-      clib_warning ("failed to parse capsule length");
-      return -1;
+      HTTP_DBG (1, "failed to parse capsule length");
+      return HTTP_CAPSULE_INCOMPLETE;
     }
 
   *type = capsule_type;
   *value_offset = p - data;
   *value_len = capsule_value_len;
-  return 0;
+  return HTTP_CAPSULE_NO_ERROR;
 }
 
 /**
@@ -1503,14 +1778,16 @@ _http_parse_capsule (u8 *data, u64 len, u64 *type, u8 *value_offset,
  *                       should be skipped).
  * @param payload_len    Length of the UDP proxying payload (or number of bytes
  *                       to skip).
+ * @param is_draft03     Flag for masque-draft03 support (no context ID).
  *
- * @return @c -1 if capsule datagram is invalid (session need to be aborted)
- * @return @c 0 if capsule contains UDP payload
- * @return @c 1 if capsule should be skipped
+ * @return @c HTTP_CAPSULE_NO_ERROR if capsule contains UDP payload
+ * @return @c HTTP_CAPSULE_SKIP if capsule should be skipped
+ * @return @c HTTP_CAPSULE_INVALID if capsule datagram is invalid (session need to be aborted)
+ * @return @c HTTP_CAPSULE_INCOMPLETE if capsule header is incomplete (some bytes are missing)
  */
-always_inline int
-http_decap_udp_payload_datagram (u8 *data, u64 len, u8 *payload_offset,
-				 u64 *payload_len)
+always_inline http_capsule_error_t
+http_decap_udp_payload_datagram (u8 *data, u64 len, u8 *payload_offset, u64 *payload_len,
+				 u8 is_draft03)
 {
   int rv;
   u8 *p = data;
@@ -1519,42 +1796,47 @@ http_decap_udp_payload_datagram (u8 *data, u64 len, u8 *payload_offset,
   u8 value_offset;
 
   rv = _http_parse_capsule (p, len, &capsule_type, &value_offset, &value_len);
-  if (rv)
+  if (rv != HTTP_CAPSULE_NO_ERROR)
     return rv;
 
   /* skip unknown capsule type or empty capsule */
   if ((capsule_type != HTTP_CAPSULE_TYPE_DATAGRAM) || (value_len == 0))
     {
       *payload_len = value_len + value_offset;
-      return 1;
+      return HTTP_CAPSULE_SKIP;
     }
 
   p += value_offset;
-  if (p == end)
-    {
-      clib_warning ("context ID missing");
-      return -1;
-    }
 
-  /* context ID field should be zero (RFC9298 section 4) */
-  context_id = _http_decode_varint (&p, end);
-  if (context_id != 0)
+  if (!is_draft03)
     {
-      *payload_len = value_len + value_offset;
-      return 1;
+      if (p == end)
+	{
+	  HTTP_DBG (1, "context ID missing");
+	  return HTTP_CAPSULE_INCOMPLETE;
+	}
+
+      /* context ID field should be zero (RFC9298 section 4) */
+      context_id = http_decode_varint (&p, end);
+      if (context_id != 0)
+	{
+	  *payload_len = value_len + value_offset;
+	  return HTTP_CAPSULE_SKIP;
+	}
+      value_len--;
     }
 
   *payload_offset = p - data;
-  *payload_len = value_len - 1;
+  *payload_len = value_len;
 
   /* payload longer than 65527 is considered as error (RFC9298 section 5) */
   if (*payload_len > HTTP_UDP_PAYLOAD_MAX_LEN)
     {
-      clib_warning ("UDP payload length too long");
-      return -1;
+      HTTP_DBG (1, "UDP payload length too long");
+      return HTTP_CAPSULE_INVALID;
     }
 
-  return 0;
+  return HTTP_CAPSULE_NO_ERROR;
 }
 
 /**
@@ -1562,6 +1844,7 @@ http_decap_udp_payload_datagram (u8 *data, u64 len, u8 *payload_offset,
  *
  * @param buf         Capsule buffer under construction.
  * @param payload_len Length of the UDP proxying payload.
+ * @param is_draft03  Flag for masque-draft03 support (no context ID).
  *
  * @return Pointer to the UDP payload in capsule buffer.
  *
@@ -1569,26 +1852,19 @@ http_decap_udp_payload_datagram (u8 *data, u64 len, u8 *payload_offset,
  * bytes to be allocated.
  */
 always_inline u8 *
-http_encap_udp_payload_datagram (u8 *buf, u64 payload_len)
+http_encap_udp_payload_datagram (u8 *buf, u64 payload_len, u8 is_draft03)
 {
   /* capsule type */
   *buf++ = HTTP_CAPSULE_TYPE_DATAGRAM;
 
   /* capsule length */
-  buf = _http_encode_varint (buf, payload_len + 1);
+  buf = http_encode_varint (buf, is_draft03 ? payload_len : payload_len + 1);
 
   /* context ID */
-  *buf++ = 0;
+  if (!is_draft03)
+    *buf++ = 0;
 
   return buf;
 }
 
 #endif /* SRC_PLUGINS_HTTP_HTTP_H_ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

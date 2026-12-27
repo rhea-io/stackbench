@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-""" CDP tests """
+"""CDP tests"""
 
 from scapy.packet import Packet
 from scapy.all import ShortField, StrField
@@ -21,7 +21,6 @@ from config import config
 import platform
 import sys
 import unittest
-
 
 """ TestCDP is a subclass of  VPPTestCase classes.
 

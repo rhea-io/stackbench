@@ -1,16 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2020 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vppinfra/crc32.h>
@@ -63,16 +53,16 @@ static u8 well_known_prefix[] = {
   0x00, 0x00, 0x00, 0x00
 };
 
-#define nat_elog_str(_str)                      \
-do                                              \
-  {                                             \
-    ELOG_TYPE_DECLARE (e) =                     \
-      {                                         \
-        .format = "nat-msg " _str,              \
-        .format_args = "",                      \
-      };                                        \
-    ELOG_DATA (&vlib_global_main.elog_main, e); \
-  } while (0);
+#define nat_elog_str(_str)                                                    \
+  do                                                                          \
+    {                                                                         \
+      ELOG_TYPE_DECLARE (e) = {                                               \
+	.format = "nat-msg " _str,                                            \
+	.format_args = "",                                                    \
+      };                                                                      \
+      ELOG_DATA (vlib_get_elog_main (), e);                                   \
+    }                                                                         \
+  while (0);
 
 static void
 nat64_ip4_add_del_interface_address_cb (ip4_main_t * im, uword opaque,
@@ -602,11 +592,13 @@ nat64_interface_add_del (u32 sw_if_index, u8 is_inside, u8 is_add)
       feature_name =
 	is_inside ? "nat64-in2out-handoff" : "nat64-out2in-handoff";
       if (nm->fq_in2out_index == ~0)
-	nm->fq_in2out_index =
-	  vlib_frame_queue_main_init (nat64_in2out_node.index, 0);
+	nm->fq_in2out_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+	  .node_index = nat64_in2out_node.index,
+	});
       if (nm->fq_out2in_index == ~0)
-	nm->fq_out2in_index =
-	  vlib_frame_queue_main_init (nat64_out2in_node.index, 0);
+	nm->fq_out2in_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+	  .node_index = nat64_out2in_node.index,
+	});
     }
   else
     feature_name = is_inside ? "nat64-in2out" : "nat64-out2in";
@@ -1618,11 +1610,3 @@ format_nat_protocol (u8 * s, va_list * args)
   s = format (s, "%s", t);
   return s;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

@@ -1,71 +1,17 @@
-/* Modified for StackBench; see upstream.json.
- * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * main.c: main vector processing loop
- *
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
+ * Copyright (c) 2015-2026 Cisco and/or its affiliates.
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+/* main.c: main vector processing loop */
+
 #include <math.h>
-#ifdef STACKBENCH_USEFUL_CPU
-#include <useful_cpu.h> /* before vppinfra's always_inline */
-#endif
 #include <vppinfra/format.h>
 #include <vlib/vlib.h>
 #include <vlib/threads.h>
 #include <vlib/file.h>
 #include <vlib/stats/stats.h>
 #include <vppinfra/tw_timer_1t_3w_1024sl_ov.h>
-
-#ifdef STACKBENCH_USEFUL_CPU
-/* One per worker; the main thread sleeps in vlib_file_poll. */
-static struct useful_cpu *vlib_useful_cpu;
-
-/* The workers are held at the barrier. */
-static void
-vlib_useful_cpu_print (void)
-{
-  struct useful_cpu *u;
-  char name[32];
-
-  vec_foreach (u, vlib_useful_cpu)
-    {
-      snprintf (name, sizeof (name), "vpp_wk_%u", (u32) (u - vlib_useful_cpu));
-      useful_cpu_print (u, name, stderr);
-    }
-}
-#endif
 
 #define VLIB_FRAME_MAGIC (0xabadc0ed)
 
@@ -647,7 +593,7 @@ static clib_error_t *
 vlib_cli_elog_clear (vlib_main_t * vm,
 		     unformat_input_t * input, vlib_cli_command_t * cmd)
 {
-  elog_reset_buffer (&vlib_global_main.elog_main);
+  elog_reset_buffer (vlib_get_elog_main ());
   return 0;
 }
 
@@ -662,7 +608,7 @@ static clib_error_t *
 elog_save_buffer (vlib_main_t * vm,
 		  unformat_input_t * input, vlib_cli_command_t * cmd)
 {
-  elog_main_t *em = &vlib_global_main.elog_main;
+  elog_main_t *em = vlib_get_elog_main ();
   char *file, *chroot_file;
   clib_error_t *error = 0;
 
@@ -714,7 +660,7 @@ static clib_error_t *
 elog_stop (vlib_main_t * vm,
 	   unformat_input_t * input, vlib_cli_command_t * cmd)
 {
-  elog_main_t *em = &vlib_global_main.elog_main;
+  elog_main_t *em = vlib_get_elog_main ();
 
   em->n_total_events_disable_limit = em->n_total_events;
 
@@ -732,7 +678,7 @@ static clib_error_t *
 elog_restart (vlib_main_t * vm,
 	      unformat_input_t * input, vlib_cli_command_t * cmd)
 {
-  elog_main_t *em = &vlib_global_main.elog_main;
+  elog_main_t *em = vlib_get_elog_main ();
 
   em->n_total_events_disable_limit = ~0;
 
@@ -750,7 +696,7 @@ static clib_error_t *
 elog_resize_command_fn (vlib_main_t * vm,
 			unformat_input_t * input, vlib_cli_command_t * cmd)
 {
-  elog_main_t *em = &vlib_global_main.elog_main;
+  elog_main_t *em = vlib_get_elog_main ();
   u32 tmp;
 
   /* Stop the parade */
@@ -779,7 +725,7 @@ VLIB_CLI_COMMAND (elog_resize_cli, static) = {
 static void
 elog_show_buffer_internal (vlib_main_t * vm, u32 n_events_to_show)
 {
-  elog_main_t *em = &vlib_global_main.elog_main;
+  elog_main_t *em = vlib_get_elog_main ();
   elog_event_t *e, *es;
   f64 dt;
 
@@ -862,14 +808,11 @@ vlib_elog_main_loop_event (vlib_main_t * vm,
 	{
 	  elog_track (em,
 		      /* event type */
-		      vec_elt_at_index (is_return
-					? evm->node_return_elog_event_types
-					: evm->node_call_elog_event_types,
+		      vec_elt_at_index (is_return ? evm->node_return_elog_event_types :
+						    evm->node_call_elog_event_types,
 					node_index),
 		      /* track */
-		      (vm->thread_index ?
-		       &vlib_worker_threads[vm->thread_index].elog_track
-		       : &em->default_track),
+		      &vlib_worker_threads[vm->thread_index].elog_track,
 		      /* data to log */ n_vectors);
 	}
     }
@@ -1016,8 +959,7 @@ dispatch_node (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      vlib_worker_thread_t *w = vlib_worker_threads
 		+ vm->thread_index;
 
-	      ed = ELOG_TRACK_DATA (&vlib_global_main.elog_main, e,
-				    w->elog_track);
+	      ed = ELOG_TRACK_DATA (vlib_get_elog_main (), e, w->elog_track);
 	      ed->node_name = n->name_elog_string;
 	      ed->vector_length = v;
 	      ed->is_polling = 1;
@@ -1049,11 +991,10 @@ dispatch_node (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      if (PREDICT_FALSE (
 		    vlib_get_first_main ()->elog_trace_graph_dispatch))
 		{
-		  ed = ELOG_TRACK_DATA (&vlib_global_main.elog_main, e,
-					w->elog_track);
-		  ed->node_name = n->name_elog_string;
-		  ed->vector_length = v;
-		  ed->is_polling = 0;
+		ed = ELOG_TRACK_DATA (vlib_get_elog_main (), e, w->elog_track);
+		ed->node_name = n->name_elog_string;
+		ed->vector_length = v;
+		ed->is_polling = 0;
 		}
 	    }
 	}
@@ -1489,6 +1430,8 @@ process_expired_timers (u32 *v)
       else if (e.type == VLIB_TW_EVENT_T_SCHED_NODE)
 	{
 	  vec_add1 (nm->sched_node_pending, e.index);
+	  vlib_node_runtime_t *nr = vlib_node_get_runtime (vm, e.index);
+	  nr->stop_timer_handle_plus_1 = CLIB_U32_MAX;
 	}
       else
 	ASSERT (0);
@@ -1500,17 +1443,13 @@ static_always_inline void
 vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
 {
   vlib_node_main_t *nm = &vm->node_main;
-  vlib_thread_main_t *tm = vlib_get_thread_main ();
   uword i;
   u64 cpu_time_now;
   f64 now;
-  vlib_frame_queue_main_t *fqm;
-  u32 frame_queue_check_counter = 0;
+  vlib_handoff_queues_dequeue_fn_t *handoff_queues_dequeue =
+    (vlib_handoff_queues_dequeue_fn_t *) clib_march_select_fn_ptr (
+      vlib_handoff_queues_dequeue_fn_march_fn_registrations);
   u32 *expired_timers = 0;
-#ifdef STACKBENCH_USEFUL_CPU
-  struct useful_cpu *useful = 0;
-  u32 handled = 0;
-#endif
 
   /* Initialize pending node vector. */
   if (is_main)
@@ -1555,15 +1494,6 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
 					 cpu_time_now);
     }
 
-#ifdef STACKBENCH_USEFUL_CPU
-  if (!is_main)
-    {
-      useful = vec_elt_at_index (vlib_useful_cpu, vm->thread_index - 1);
-      handled = vm->main_loop_vectors_processed + vm->epoll_files_ready;
-      useful_cpu_begin (useful);
-    }
-#endif
-
   while (1)
     {
       vlib_node_runtime_t *n;
@@ -1571,49 +1501,16 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
       if (PREDICT_FALSE (_vec_len (vm->pending_rpc_requests) > 0))
 	{
 	  if (!is_main)
-	    {
-	      vlib_useful_cpu_handled (vm, 1);
-	      vlib_worker_flush_pending_rpc_requests (vm);
-	    }
+	    vlib_worker_flush_pending_rpc_requests (vm);
 	}
+      if (is_main)
+	vlib_rpc_call_main_thread_process (vm);
 
-#ifdef STACKBENCH_USEFUL_CPU
-      f64 released = vm->time_last_barrier_release;
-#endif
       if (!is_main)
 	vlib_worker_thread_barrier_check ();
-#ifdef STACKBENCH_USEFUL_CPU
-      /* A wait at the barrier is idle: the round begins at the release, when
-       * the check last read the clock. */
-      if (!is_main && PREDICT_FALSE (vm->time_last_barrier_release != released))
-	useful_cpu_round (useful, vm->clib_time.last_cpu_time, 0);
-#endif
 
-      if (PREDICT_FALSE (vm->check_frame_queues + frame_queue_check_counter))
-	{
-	  u32 processed = 0;
-	  vlib_frame_queue_dequeue_fn_t *fn;
-
-	  if (vm->check_frame_queues)
-	    {
-	      frame_queue_check_counter = 100;
-	      vm->check_frame_queues = 0;
-	    }
-
-	  vec_foreach (fqm, tm->frame_queue_mains)
-	    {
-	      fn = fqm->frame_queue_dequeue_fn;
-	      processed += (fn) (vm, fqm);
-	    }
-	  if (!is_main)
-	    vlib_useful_cpu_handled (vm, processed);
-
-	  /* No handoff queue work found? */
-	  if (processed)
-	    frame_queue_check_counter = 100;
-	  else
-	    frame_queue_check_counter--;
-	}
+      if (PREDICT_FALSE (__atomic_load_n (&vm->handoff_queue_pending_bmp, __ATOMIC_RELAXED)))
+	handoff_queues_dequeue (vm);
 
       if (PREDICT_FALSE (vec_len (vm->worker_thread_main_loop_callbacks)))
 	clib_call_callbacks (vm->worker_thread_main_loop_callbacks, vm,
@@ -1646,6 +1543,14 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
 		{
 		  vlib_node_runtime_t *n;
 		  n = vec_elt_at_index (nm->nodes_by_type[nt], int_num);
+		  if (n->stop_timer_handle_plus_1)
+		  {
+		    /* CLIB_U32_MAX means just expired */
+		    if (n->stop_timer_handle_plus_1 == CLIB_U32_MAX)
+		      n->stop_timer_handle_plus_1 = 0;
+		    else
+		      vlib_node_unschedule (vm, n->node_index);
+		  }
 		  cpu_time_now = dispatch_node (
 		    vm, n, nt,
 		    /* frame */ 0, VLIB_NODE_DISPATCH_REASON_INTERRUPT,
@@ -1664,11 +1569,14 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
 		{
 		  vlib_node_runtime_t *nr =
 		    vlib_node_get_runtime (vm, n->index);
-		  nr->stop_timer_handle_plus_1 = 0;
-		  cpu_time_now = dispatch_node (
-		    vm, nr, VLIB_NODE_TYPE_SCHED,
-		    /* frame */ 0, VLIB_NODE_DISPATCH_REASON_SCHED,
-		    cpu_time_now);
+		  if (nr->stop_timer_handle_plus_1 == CLIB_U32_MAX)
+		  {
+		    nr->stop_timer_handle_plus_1 = 0;
+		    cpu_time_now = dispatch_node (
+		      vm, nr, VLIB_NODE_TYPE_SCHED,
+		      /* frame */ 0, VLIB_NODE_DISPATCH_REASON_SCHED,
+		      cpu_time_now);
+		  }
 		}
 	    }
 	  vec_reset_length (nm->sched_node_pending);
@@ -1682,8 +1590,6 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
          All pending vectors will be processed from input -> output. */
       for (i = 0; i < _vec_len (nm->pending_frames); i++)
 	cpu_time_now = dispatch_pending_node (vm, i, cpu_time_now);
-      if (!is_main)
-	vlib_useful_cpu_handled (vm, i);
       /* Reset pending vector for next iteration. */
       vec_set_len (nm->pending_frames, 0);
 
@@ -1708,16 +1614,20 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
 	  /* Check if process nodes have expired from timing wheel. */
 	  ASSERT (nm->process_restore_current != 0);
 
-	  if (PREDICT_FALSE (vm->elog_trace_graph_dispatch))
-	    ed = ELOG_DATA (&vlib_global_main.elog_main, es);
+	  if (PREDICT_FALSE (vm->elog_trace_tw_expiration))
+	    {
+	      vlib_worker_thread_t *w = vlib_worker_threads + vm->thread_index;
+	      ed = ELOG_TRACK_DATA (vlib_get_elog_main (), es, w->elog_track);
+	    }
 
 	  expired_timers = process_expired_timers (expired_timers);
 
 	  ASSERT (nm->process_restore_current != 0);
 
-	  if (PREDICT_FALSE (vm->elog_trace_graph_dispatch))
+	  if (PREDICT_FALSE (vm->elog_trace_tw_expiration))
 	    {
-	      ed = ELOG_DATA (&vlib_global_main.elog_main, ee);
+	      vlib_worker_thread_t *w = vlib_worker_threads + vm->thread_index;
+	      ed = ELOG_TRACK_DATA (vlib_get_elog_main (), ee, w->elog_track);
 	      ed->nready_procs = _vec_len (nm->process_restore_current);
 	    }
 
@@ -1770,24 +1680,12 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
 	    }
 	}
       else
-	{
-	  expired_timers = process_expired_timers (expired_timers);
-	  vlib_useful_cpu_handled (vm, vec_len (expired_timers));
-	}
+	expired_timers = process_expired_timers (expired_timers);
 
       vlib_increment_main_loop_counter (vm);
       /* Record time stamp in case there are no enabled nodes and above
          calls do not update time stamp. */
       cpu_time_now = clib_cpu_time_now ();
-#ifdef STACKBENCH_USEFUL_CPU
-      if (!is_main)
-	{
-	  u32 n = vm->main_loop_vectors_processed + vm->epoll_files_ready;
-
-	  useful_cpu_round (useful, cpu_time_now, n != handled);
-	  handled = n;
-	}
-#endif
       vm->loops_this_reporting_interval++;
       now = clib_time_now_internal (&vm->clib_time, cpu_time_now);
       /* Time to update loops_per_second? */
@@ -1955,8 +1853,8 @@ vlib_main (vlib_main_t * volatile vm, unformat_input_t * input)
 
   /* Reconfigure event log which is enabled very early */
   if (vgm->configured_elog_ring_size &&
-      vgm->configured_elog_ring_size != vgm->elog_main.event_ring_size)
-    elog_resize (&vgm->elog_main, vgm->configured_elog_ring_size);
+      vgm->configured_elog_ring_size != vgm->elog_main->event_ring_size)
+    elog_resize (vgm->elog_main, vgm->configured_elog_ring_size);
   vl_api_set_elog_main (vlib_get_elog_main ());
 
   /* Default name. */
@@ -2075,12 +1973,6 @@ vlib_main (vlib_main_t * volatile vm, unformat_input_t * input)
    */
   vm->damping_constant = exp (-1.0 / 20.0);
 
-#ifdef STACKBENCH_USEFUL_CPU
-  if (vlib_num_workers () > 0)
-    vec_validate_aligned (vlib_useful_cpu, vlib_num_workers () - 1,
-			  CLIB_CACHE_LINE_BYTES);
-#endif
-
   /* Sort per-thread init functions before we start threads */
   vlib_sort_init_exit_functions (&vgm->worker_init_function_registrations);
 
@@ -2111,10 +2003,6 @@ vlib_main (vlib_main_t * volatile vm, unformat_input_t * input)
 done:
   /* Stop worker threads, barrier will not be released */
   vlib_worker_thread_barrier_sync (vm);
-
-#ifdef STACKBENCH_USEFUL_CPU
-  vlib_useful_cpu_print ();
-#endif
 
   /* Call all exit functions. */
   {
@@ -2173,7 +2061,16 @@ vlib_get_main_not_inline (void)
 elog_main_t *
 vlib_get_elog_main_not_inline ()
 {
-  return &vlib_global_main.elog_main;
+  return vlib_get_elog_main ();
+}
+
+void
+vlib_update_elog_main (elog_main_t *em)
+{
+  vlib_global_main_t *vgm = vlib_get_global_main ();
+
+  vgm->elog_main = em;
+  vl_api_set_elog_main (em);
 }
 
 void
@@ -2182,11 +2079,3 @@ vlib_exit_with_status (vlib_main_t *vm, int status)
   vm->main_loop_exit_status = status;
   __atomic_store_n (&vm->main_loop_exit_now, 1, __ATOMIC_RELEASE);
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

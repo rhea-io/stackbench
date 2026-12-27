@@ -1,24 +1,14 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2016-2020 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <vnet/udp/udp.h>
 #include <vnet/session/session.h>
 #include <vnet/dpo/load_balance.h>
+#include <vnet/ip/icmp46_packet.h>
 #include <vnet/ip/ip4_inlines.h>
 #include <vnet/ip/ip6_inlines.h>
-#include <vppinfra/sparse_vec.h>
 
 udp_main_t udp_main;
 
@@ -32,10 +22,7 @@ udp_connection_register_port (u16 lcl_port, u8 is_ip4)
    * udp_dst_port_info_t as that is used to distinguish between external
    * and transport consumed ports */
 
-  if (is_ip4)
-    n = sparse_vec_validate (um->next_by_dst_port4, lcl_port);
-  else
-    n = sparse_vec_validate (um->next_by_dst_port6, lcl_port);
+  n = udp_dst_port_get_slot (um, lcl_port, is_ip4);
 
   n[0] = um->local_to_input_edge[is_ip4];
 
@@ -62,10 +49,7 @@ udp_connection_unregister_port (u16 lcl_port, u8 is_ip4)
 			  __ATOMIC_RELAXED))
     return;
 
-  if (is_ip4)
-    n = sparse_vec_validate (um->next_by_dst_port4, lcl_port);
-  else
-    n = sparse_vec_validate (um->next_by_dst_port6, lcl_port);
+  n = udp_dst_port_get_slot (um, lcl_port, is_ip4);
 
   n[0] = UDP_NO_NODE_SET;
 }
@@ -175,11 +159,8 @@ udp_session_bind (u32 session_index, transport_endpoint_cfg_t *lcl)
       return SESSION_E_PORTINUSE;
     }
 
-  pool_get (um->listener_pool, listener);
-  clib_memset (listener, 0, sizeof (udp_connection_t));
-
+  listener = udp_connection_alloc (0);
   listener->c_lcl_port = lcl->port;
-  listener->c_c_index = listener - um->listener_pool;
 
   /* If we are provided a sw_if_index, bind using one of its ips */
   if (ip_is_zero (&lcl->ip, 1) && lcl->sw_if_index != ENDPOINT_INVALID_INDEX)
@@ -193,6 +174,7 @@ udp_session_bind (u32 session_index, transport_endpoint_cfg_t *lcl)
   listener->c_proto = TRANSPORT_PROTO_UDP;
   listener->c_s_index = session_index;
   listener->c_fib_index = lcl->fib_index;
+  listener->c_dscp = lcl->dscp;
   listener->mss =
     lcl->mss ? lcl->mss : udp_default_mtu (um, listener->c_is_ip4);
   listener->flags |= UDP_CONN_F_OWNS_PORT | UDP_CONN_F_LISTEN;
@@ -213,13 +195,12 @@ udp_session_bind (u32 session_index, transport_endpoint_cfg_t *lcl)
 static u32
 udp_session_unbind (u32 listener_index)
 {
-  udp_main_t *um = &udp_main;
   udp_connection_t *listener;
 
   listener = udp_listener_get (listener_index);
   udp_connection_unregister_port (listener->c_lcl_port, listener->c_is_ip4);
   clib_spinlock_free (&listener->rx_lock);
-  pool_put (um->listener_pool, listener);
+  udp_connection_free (listener);
   return 0;
 }
 
@@ -342,7 +323,7 @@ udp_push_header_batch (udp_connection_t *uc, vlib_buffer_t **bs, u32 n_bufs,
 }
 
 static u32
-udp_push_header (transport_connection_t *tc, vlib_buffer_t **bs, u32 n_bufs)
+udp_push_header (transport_connection_t *tc, vlib_buffer_t **bs, u32 n_bufs, u32 available_bytes)
 {
   udp_connection_t *uc;
 
@@ -513,6 +494,7 @@ format_udp_half_open_session (u8 * s, va_list * args)
 {
   u32 __clib_unused tci = va_arg (*args, u32);
   u32 __clib_unused thread_index = va_arg (*args, u32);
+  transport_fmt_req_t __clib_unused fmt = { .as_u32 = va_arg (*args, u32) };
   clib_warning ("BUG");
   return 0;
 }
@@ -522,62 +504,86 @@ format_udp_listener_session (u8 * s, va_list * args)
 {
   u32 tci = va_arg (*args, u32);
   u32 __clib_unused thread_index = va_arg (*args, u32);
-  u32 verbose = va_arg (*args, u32);
+  transport_fmt_req_t fmt = { .as_u32 = va_arg (*args, u32) };
   udp_connection_t *uc = udp_listener_get (tci);
-  return format (s, "%U", format_udp_connection, uc, verbose);
+  return format (s, "%U", format_udp_connection, uc, fmt.as_u32);
 }
 
 static void
-udp_realloc_ports_sv (u16 **ports_nh_svp)
+udp_connection_icmp_cleanup_rpc (void *args)
 {
-  u16 port, port_no, *ports_nh_sv, *mc;
-  u32 *ports = 0, *nh = 0, msum, i;
-  sparse_vec_header_t *h;
-  uword sv_index, *mb;
+  session_handle_t sh = pointer_to_uword (args);
+  udp_connection_t *uc;
+  session_t *s;
 
-  ports_nh_sv = *ports_nh_svp;
+  s = session_get_from_handle (sh);
+  if (!s || s->session_state > SESSION_STATE_TRANSPORT_CLOSING)
+    return;
 
-  for (port = 1; port < 65535; port++)
+  uc = udp_connection_get (s->connection_index, s->thread_index);
+  if (!uc)
+    return;
+
+  session_transport_reset_notify (&uc->connection);
+  session_transport_closed_notify (&uc->connection);
+  udp_connection_program_cleanup (uc);
+}
+
+void
+udp_connection_handle_icmp (transport_connection_t *tc, u8 icmp_type,
+			    u8 icmp_code)
+{
+  udp_connection_t *uc;
+  session_t *s;
+
+  uc = udp_connection_from_transport (tc);
+  if (tc->is_ip4)
     {
-      port_no = clib_host_to_net_u16 (port);
-
-      sv_index = sparse_vec_index (ports_nh_sv, port_no);
-      if (sv_index != SPARSE_VEC_INVALID_INDEX)
+      switch (icmp_type)
 	{
-	  vec_add1 (ports, port_no);
-	  vec_add1 (nh, ports_nh_sv[sv_index]);
+	case ICMP4_destination_unreachable:
+	  s = session_get (uc->c_s_index, uc->c_thread_index);
+
+	  /* Ignore connectionless UDP and sessions that have already been
+	   * closed */
+	  if (s->session_state == SESSION_STATE_LISTENING ||
+	      s->session_state >= SESSION_STATE_TRANSPORT_CLOSING)
+	    break;
+
+	  /* ICMPs will probably not hash identically to original connection */
+	  session_send_rpc_evt_to_thread (s->thread_index,
+					  udp_connection_icmp_cleanup_rpc,
+					  (void *) session_handle (s));
+
+	  break;
+	default:
+	  break;
 	}
     }
-
-  sparse_vec_free (ports_nh_sv);
-
-  ports_nh_sv =
-    sparse_vec_new (/* elt bytes */ sizeof (ports_nh_sv[0]),
-		    /* bits in index */ BITS (((udp_header_t *) 0)->dst_port));
-
-  vec_resize (ports_nh_sv, 65535);
-
-  for (port = 1; port < 65535; port++)
-    ports_nh_sv[port] = UDP_NO_NODE_SET;
-
-  for (i = 0; i < vec_len (ports); i++)
-    ports_nh_sv[ports[i]] = nh[i];
-
-  h = sparse_vec_header (ports_nh_sv);
-  vec_foreach (mb, h->is_member_bitmap)
-    *mb = (uword) ~0;
-
-  msum = 0;
-  vec_foreach (mc, h->member_counts)
+  else
     {
-      *mc = msum;
-      msum += msum == 0 ? 63 : 64;
+      /* not handled yet */
+    }
+}
+
+static void
+udp_dst_port_table_to_dense (u16 **tablep)
+{
+  u16 *sparse_table = *tablep;
+  u16 *dense_table = 0;
+
+  vec_validate_init_empty (dense_table, (u16) ~0, UDP_NO_NODE_SET);
+
+  for (u32 port = 0; port <= (u16) ~0; port++)
+    {
+      uword index = sparse_vec_index (sparse_table, port);
+
+      if (index != SPARSE_VEC_INVALID_INDEX)
+	dense_table[port] = sparse_table[index];
     }
 
-  vec_free (ports);
-  vec_free (nh);
-
-  *ports_nh_svp = ports_nh_sv;
+  sparse_vec_free (sparse_table);
+  *tablep = dense_table;
 }
 
 static clib_error_t *
@@ -588,23 +594,12 @@ udp_enable_disable (vlib_main_t *vm, u8 is_en)
   if (!is_en || um->is_init)
     return 0;
 
-  /* Not ideal. The sparse vector used to map ports to next nodes assumes
-   * only a few ports are ever used. When udp transport is enabled this does
-   * not hold and, to make matters worse, ports are consumed in a random
-   * order.
-   *
-   * This can lead to a lot of slow updates to internal data structures
-   * which in turn can slow udp connection allocations until all ports are
-   * eventually consumed.
-   *
-   * Consequently, reallocate sparse vector, preallocate all ports and have
-   * them point to UDP_NO_NODE_SET. We could consider switching the sparse
-   * vector to a preallocated vector but that would increase memory
-   * consumption for vpp deployments that do not rely on host stack.
-   */
-
-  udp_realloc_ports_sv (&um->next_by_dst_port4);
-  udp_realloc_ports_sv (&um->next_by_dst_port6);
+  /* Keep the small sparse tables for deployments that do not use the host
+   * stack. UDP transport can consume every port in a non-monotonic order, so
+   * switch once to direct-indexed tables when it is enabled. */
+  udp_dst_port_table_to_dense (&um->next_by_dst_port4);
+  udp_dst_port_table_to_dense (&um->next_by_dst_port6);
+  um->next_by_dst_port_is_dense = 1;
 
   vec_validate (um->transport_ports_refcnt[0], 65535);
   vec_validate (um->transport_ports_refcnt[1], 65535);
@@ -679,16 +674,7 @@ udp_init (vlib_main_t * vm)
   return 0;
 }
 
-VLIB_INIT_FUNCTION (udp_init) =
-{
-  .runs_after = VLIB_INITS("ip_main_init", "ip4_lookup_init",
-                           "ip6_lookup_init"),
+VLIB_INIT_FUNCTION (udp_init) = {
+  .runs_after = VLIB_INITS ("ip_main_init", "ip4_lookup_init",
+			    "ip6_lookup_init"),
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

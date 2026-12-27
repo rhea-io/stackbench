@@ -1,17 +1,8 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #undef BIHASH_TYPE
 #undef BIHASH_KVP_PER_PAGE
 #undef BIHASH_32_64_SVM
@@ -81,10 +72,7 @@ format_bihash_kvp_24_8 (u8 * s, va_list * args)
 static inline int
 clib_bihash_key_compare_24_8 (u64 * a, u64 * b)
 {
-#if defined (CLIB_HAVE_VEC512)
-  return u64x8_is_equal (u64x8_mask_load_zero (a, 0x7),
-			 u64x8_mask_load_zero (b, 0x7));
-#elif defined(CLIB_HAVE_VEC128) && defined(CLIB_HAVE_VEC128_UNALIGNED_LOAD_STORE)
+#if defined(CLIB_HAVE_VEC128) && defined(CLIB_HAVE_VEC128_UNALIGNED_LOAD_STORE)
   u64x2 v = { a[2] ^ b[2], 0 };
   v |= u64x2_load_unaligned (a) ^ u64x2_load_unaligned (b);
   return u64x2_is_all_zero (v);
@@ -97,11 +85,3 @@ clib_bihash_key_compare_24_8 (u64 * a, u64 * b)
 #include <vppinfra/bihash_template.h>
 
 #endif /* __included_bihash_24_8_h__ */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

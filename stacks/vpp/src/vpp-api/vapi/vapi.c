@@ -1,18 +1,5 @@
-/*
- *------------------------------------------------------------------
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2017 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *------------------------------------------------------------------
  */
 
 #include <stdlib.h>
@@ -300,7 +287,7 @@ vapi_lookup_vapi_msg_id_t (vapi_ctx_t ctx, u16 vl_msg_id)
 vapi_error_e
 vapi_ctx_alloc (vapi_ctx_t * result)
 {
-  if (!clib_mem_get_per_cpu_heap () && !clib_mem_init (0, 1024L * 1024 * 32))
+  if (!clib_mem_get_heap () && !clib_mem_init (0, 1024L * 1024 * 32))
     {
       return VAPI_ENOMEM;
     }
@@ -839,6 +826,7 @@ vapi_sock_client_send_disconnect (vapi_ctx_t ctx)
   mp = vapi_msg_alloc (ctx, sizeof (vl_api_sockclnt_delete_t));
   clib_memset (mp, 0, sizeof (*mp));
   mp->_vl_msg_id = ntohs (VL_API_SOCKCLNT_DELETE);
+  mp->index = ctx->my_client_index;
   mp->client_index = ctx->my_client_index;
 
   return vapi_sock_send (ctx, (void *) mp);
@@ -1014,8 +1002,7 @@ vapi_connect_ex (vapi_ctx_t ctx, const char *name, const char *path,
 	  return VAPI_EMAP_FAIL;
 	}
       VAPI_DBG ("connect client `%s'", name);
-      if (vapi_shm_client_connect (ctx, (char *) name, 0, response_queue_size,
-				   true) < 0)
+      if (VAPI_OK != vapi_shm_client_connect (ctx, (char *) name, 0, response_queue_size, true))
 	{
 	  vl_client_api_unmap ();
 	  return VAPI_ECON_FAIL;
@@ -2044,10 +2031,3 @@ vapi_stop_rx_thread (vapi_ctx_t ctx)
 
   vl_client_stop_rx_thread (ctx->vl_input_queue);
 }
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

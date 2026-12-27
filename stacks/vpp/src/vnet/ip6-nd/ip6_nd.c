@@ -1,22 +1,12 @@
-/*
- * ip/ip6_neighbor.c: IP6 neighbor handling
- *
+/* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2010 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
+/* ip/ip6_neighbor.c: IP6 neighbor handling */
 
 #include <vnet/ip6-nd/ip6_nd.h>
 #include <vnet/ip6-nd/ip6_nd_inline.h>
+#include <vnet/ip6-nd/ip6_dad.h>
 
 #include <vnet/ip-neighbor/ip_neighbor.h>
 #include <vnet/ip-neighbor/ip_neighbor_dp.h>
@@ -48,6 +38,21 @@ typedef struct ip6_nd_t_
 
 static ip6_link_delegate_id_t ip6_nd_delegate_id;
 static ip6_nd_t *ip6_nd_pool;
+
+static_always_inline void
+ip6_nd_learn (u32 sw_if_index, const ip6_address_t *ip, const u8 *ethernet_address)
+{
+  ip_neighbor_learn_t learn = {
+    .sw_if_index = sw_if_index,
+    .ip = {
+      .version = AF_IP6,
+      .ip.ip6 = *ip,
+    },
+  };
+
+  mac_address_from_bytes (&learn.mac, ethernet_address);
+  ip_neighbor_learn_dp (&learn);
+}
 
 static_always_inline uword
 icmp6_neighbor_solicitation_or_advertisement (vlib_main_t * vm,
@@ -145,23 +150,25 @@ icmp6_neighbor_solicitation_or_advertisement (vlib_main_t * vm,
 	  o0 = ((options_len0 == 8 && o0->header.type == option_type
 		 && o0->header.n_data_u64s == 1) ? o0 : 0);
 
-	  /* If src address unspecified or link local, donot learn neighbor MAC */
-	  if (PREDICT_TRUE (error0 == ICMP6_ERROR_NONE && o0 != 0 &&
-			    !ip6_sadd_unspecified))
+	  if (!is_solicitation)
 	    {
-	      ip_neighbor_learn_t learn = {
-		.sw_if_index = sw_if_index0,
-		.ip = {
-                  .version = AF_IP6,
-                  .ip.ip6 = (is_solicitation ?
-                             ip0->src_address :
-                             h0->target_address),
-                }
-	      };
-	      memcpy (&learn.mac, o0->ethernet_address, sizeof (learn.mac));
-	      ip_neighbor_learn_dp (&learn);
+	      if (PREDICT_TRUE (error0 == ICMP6_ERROR_NONE && o0 != 0 && !ip6_sadd_unspecified))
+		ip6_nd_learn (sw_if_index0, &h0->target_address, o0->ethernet_address);
+	      /* Check if this NA conflicts with an ongoing DAD */
+	      ip6_dad_na_received_dp (sw_if_index0, &h0->target_address);
 	    }
-
+	  /* Check if this NS conflicts with an ongoing DAD (RFC 4862 5.4.3) */
+	  else if (is_solicitation)
+	    {
+	      /* Conflict if NS target matches our tentative address and source is NOT
+	       * :: (unspecified). RFC 4862: If source is ::, the sender is performing
+	       * DAD for the target address - this is not a conflict. If source is NOT
+	       * ::, it indicates the address is already in use - this IS a conflict. */
+	      if (!ip6_address_is_unspecified (&ip0->src_address))
+		{
+		  ip6_dad_na_received_dp (sw_if_index0, &h0->target_address);
+		}
+	    }
 	  if (is_solicitation && error0 == ICMP6_ERROR_NONE)
 	    {
 	      /* Check that target address is local to this router. */
@@ -179,9 +186,11 @@ icmp6_neighbor_solicitation_or_advertisement (vlib_main_t * vm,
 		{
 		  if (ip6_address_is_link_local_unicast (&h0->target_address))
 		    {
-		      fei = ip6_fib_table_lookup_exact_match
-			(ip6_ll_fib_get (sw_if_index0),
-			 &h0->target_address, 128);
+		      u32 ll_fib_index = ip6_ll_fib_get (sw_if_index0);
+		      fei =
+			(~0 == ll_fib_index) ?
+			  FIB_NODE_INDEX_INVALID :
+			  ip6_fib_table_lookup_exact_match (ll_fib_index, &h0->target_address, 128);
 		    }
 		  else
 		    {
@@ -226,6 +235,10 @@ icmp6_neighbor_solicitation_or_advertisement (vlib_main_t * vm,
 			}
 		    }
 		}
+
+	      /* Learn from an NS only after its target has been validated. */
+	      if (PREDICT_TRUE (error0 == ICMP6_ERROR_NONE && o0 != 0 && !ip6_sadd_unspecified))
+		ip6_nd_learn (sw_if_index0, &ip0->src_address, o0->ethernet_address);
 	    }
 
 	  if (is_solicitation)
@@ -423,15 +436,6 @@ ip6_nd_init (vlib_main_t * vm)
   return 0;
 }
 
-VLIB_INIT_FUNCTION (ip6_nd_init) =
-{
-  .runs_after = VLIB_INITS("icmp6_init"),
+VLIB_INIT_FUNCTION (ip6_nd_init) = {
+  .runs_after = VLIB_INITS ("icmp6_init"),
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

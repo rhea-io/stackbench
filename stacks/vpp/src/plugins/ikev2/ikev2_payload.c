@@ -1,19 +1,10 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 #include <ctype.h>
+#include <openssl/sha.h>
 
 #include <vnet/vnet.h>
 #include <vnet/api_errno.h>
@@ -444,7 +435,7 @@ ikev2_parse_sa_payload (ike_payload_header_t * ikep, u32 rlen)
   return v;
 
 data_corrupted:
-  ikev2_elog_detail ("SA payload data corrupted");
+  log_debug ("SA payload data corrupted");
   ikev2_sa_free_proposal_vector (&v);
   return 0;
 }
@@ -456,55 +447,68 @@ ikev2_parse_ts_payload (ike_payload_header_t * ikep, u32 rlen)
   ikev2_ts_t *r = 0, *ts;
   ikev2_ip4_addr_pair_t *pair4;
   ikev2_ip6_addr_pair_t *pair6;
-  int p = 0, n_left;
+  u32 p = 0, ts_len, entry_len, expected_len;
+  int n_left;
   ikev2_ts_payload_entry_t *pe;
+  u16 plen = clib_net_to_host_u16 (tsp->length);
 
-  if (sizeof (*tsp) > rlen)
+  if (sizeof (*tsp) > rlen || plen < sizeof (*tsp) || plen > rlen)
     return 0;
 
-  rlen -= sizeof (*tsp);
+  ts_len = plen - sizeof (*tsp);
   n_left = tsp->num_ts;
 
-  while (n_left && p + sizeof (*pe) < rlen)
+  while (n_left && p + sizeof (*pe) <= ts_len)
     {
       pe = (ikev2_ts_payload_entry_t *) (((u8 *)tsp->ts) + p);
-      p += sizeof (*pe);
+      entry_len = clib_net_to_host_u16 (pe->selector_len);
 
       if (pe->ts_type != TS_IPV4_ADDR_RANGE &&
           pe->ts_type != TS_IPV6_ADDR_RANGE)
         {
-          ikev2_elog_uint (IKEV2_LOG_ERROR,
-              "unsupported TS type received (%u)", pe->ts_type);
-          return 0;
-        }
+	  log_err ("unsupported TS type received (%u)", pe->ts_type);
+	  goto data_corrupted;
+	}
+
+      expected_len = sizeof (*pe);
+      if (pe->ts_type == TS_IPV4_ADDR_RANGE)
+	expected_len += sizeof (*pair4);
+      else
+	expected_len += sizeof (*pair6);
+
+      if (entry_len != expected_len || p + entry_len > ts_len)
+	goto data_corrupted;
 
       vec_add2 (r, ts, 1);
       ts->ts_type = pe->ts_type;
       ts->protocol_id = pe->protocol_id;
-      ts->start_port = pe->start_port;
-      ts->end_port = pe->end_port;
+      ts->start_port = clib_net_to_host_u16 (pe->start_port);
+      ts->end_port = clib_net_to_host_u16 (pe->end_port);
 
       if (pe->ts_type == TS_IPV4_ADDR_RANGE)
         {
           pair4 = (ikev2_ip4_addr_pair_t*) pe->addr_pair;
           ip_address_set (&ts->start_addr, &pair4->start_addr, AF_IP4);
-          ip_address_set (&ts->end_addr, &pair4->end_addr, AF_IP4);
-          p += sizeof (*pair4);
-        }
+	  ip_address_set (&ts->end_addr, &pair4->end_addr, AF_IP4);
+	}
       else
         {
           pair6 = (ikev2_ip6_addr_pair_t*) pe->addr_pair;
           ip_address_set (&ts->start_addr, &pair6->start_addr, AF_IP6);
-          ip_address_set (&ts->end_addr, &pair6->end_addr, AF_IP6);
-          p += sizeof (*pair6);
-        }
+	  ip_address_set (&ts->end_addr, &pair6->end_addr, AF_IP6);
+	}
+      p += entry_len;
       n_left--;
     }
 
   if (n_left)
-    return 0;
+    goto data_corrupted;
 
   return r;
+
+data_corrupted:
+  vec_free (r);
+  return 0;
 }
 
 ikev2_notify_t *
@@ -546,6 +550,10 @@ ikev2_parse_notify_payload (ike_payload_header_t * ikep, u32 rlen)
         goto cleanup;
 
       u32 data_len = plen - sizeof (*n) - n->spi_size;
+      if ((r->msg_type == IKEV2_NOTIFY_MSG_NAT_DETECTION_SOURCE_IP ||
+	   r->msg_type == IKEV2_NOTIFY_MSG_NAT_DETECTION_DESTINATION_IP) &&
+	  data_len != SHA_DIGEST_LENGTH)
+	goto cleanup;
       vec_add (r->data, n->payload + n->spi_size, data_len);
     }
   return r;
@@ -559,7 +567,7 @@ void
 ikev2_parse_vendor_payload (ike_payload_header_t * ikep)
 {
   u32 plen = clib_net_to_host_u16 (ikep->length);
-  ikev2_elog_uint (IKEV2_LOG_DEBUG, "vendor payload skipped, len %d", plen);
+  log_debug ("vendor payload skipped, len %d", plen);
 }
 
 ikev2_delete_t *
@@ -617,11 +625,3 @@ ikev2_find_ike_notify_payload (ike_header_t * ike, u32 msg_type)
     }
   return 0;
 }
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

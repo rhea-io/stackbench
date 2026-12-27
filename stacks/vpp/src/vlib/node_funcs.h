@@ -1,41 +1,9 @@
-/*
+/* SPDX-License-Identifier: Apache-2.0 OR MIT
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-/*
- * node_funcs.h: processing nodes global functions/inlines
- *
  * Copyright (c) 2008 Eliot Dresselhaus
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including
- * without limitation the rights to use, copy, modify, merge, publish,
- * distribute, sublicense, and/or sell copies of the Software, and to
- * permit persons to whom the Software is furnished to do so, subject to
- * the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- *  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- *  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- *  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
- *  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
- *  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
- *  WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+/* node_funcs.h: processing nodes global functions/inlines */
 
 /** \file
     vlib node functions
@@ -59,7 +27,7 @@ vlib_process_start_switch_stack (vlib_main_t * vm, vlib_process_t * p)
 #ifdef CLIB_SANITIZE_ADDR
   void *stack = p ? (void *) p->stack : vlib_thread_stacks[vm->thread_index];
   u32 stack_bytes =
-    p ? (1ULL < p->log2_n_stack_bytes) : VLIB_THREAD_STACK_SIZE;
+    p ? (1ULL << p->log2_n_stack_bytes) : VLIB_THREAD_STACK_SIZE;
   __sanitizer_start_switch_fiber (&vm->asan_stack_save, stack, stack_bytes);
 #endif
 }
@@ -71,8 +39,9 @@ vlib_process_finish_switch_stack (vlib_main_t * vm)
   const void *bottom_old;
   size_t size_old;
 
-  __sanitizer_finish_switch_fiber (&vm->asan_stack_save, &bottom_old,
+  __sanitizer_finish_switch_fiber (vm->asan_stack_save, &bottom_old,
 				   &size_old);
+  vm->asan_stack_save = NULL;
 #endif
 }
 
@@ -440,6 +409,18 @@ vlib_frame_t *vlib_get_next_frame_internal (vlib_main_t * vm,
     }                                                                         \
   while (0)
 
+#define vlib_get_next_frame_macro_p(vm, node, next_index, vectors, evectors,  \
+				    alloc_new_frame)                          \
+  do                                                                          \
+    {                                                                         \
+      vlib_frame_t *_f = vlib_get_next_frame_internal (                       \
+	(vm), (node), (next_index), (alloc_new_frame));                       \
+      u32 _n = _f->n_vectors;                                                 \
+      (vectors) = vlib_frame_vector_args (_f) + _n * sizeof ((vectors)[0]);   \
+      (evectors) = (vectors) + (VLIB_FRAME_SIZE - _n);                        \
+    }                                                                         \
+  while (0)
+
 /** \brief Get pointer to next frame vector data by
     (@c vlib_node_runtime_t, @c next_index).
  Standard single/dual loop boilerplate element.
@@ -460,6 +441,10 @@ vlib_frame_t *vlib_get_next_frame_internal (vlib_main_t * vm,
 				n_vectors_left)                               \
   vlib_get_next_frame_macro (vm, node, next_index, vectors, n_vectors_left,   \
 			     /* alloc new frame */ 1)
+
+#define vlib_get_next_frame_p(vm, node, next_index, vectors, evectors)        \
+  vlib_get_next_frame_macro_p (vm, node, next_index, vectors, evectors,       \
+			       /* alloc new frame */ 0)
 
 /** \brief Get pointer to next frame vector data and next frame aux data by
     (@c vlib_node_runtime_t, @c next_index).
@@ -1143,7 +1128,7 @@ vlib_process_signal_event_at_time (vlib_main_t * vm,
       ASSERT (te->n_data_elt_bytes == n_data_elt_bytes);
       ASSERT (te->n_data_bytes == n_data_elts * n_data_elt_bytes);
 
-      te->process_node_index = n->runtime_index;
+      te->process_node_index = n->index;
       te->event_type_index = t;
 
       p->stop_timer_handle =
@@ -1482,7 +1467,7 @@ vlib_frame_bitmap_set_bit_at_index (uword *bmp, uword bit_index)
 }
 
 static_always_inline void
-_vlib_frame_bitmap_clear_bit_at_index (uword *bmp, uword bit_index)
+vlib_frame_bitmap_clear_bit_at_index (uword *bmp, uword bit_index)
 {
   uword_bitmap_clear_bits_at_index (bmp, bit_index, 1);
 }
@@ -1561,11 +1546,3 @@ vlib_frame_bitmap_find_first_set (uword *bmp)
 					 _tmp = clear_lowest_set_bit (_tmp)))
 
 #endif /* included_vlib_node_funcs_h */
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

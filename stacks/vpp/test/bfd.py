@@ -1,4 +1,4 @@
-""" BFD protocol implementation """
+"""BFD protocol implementation"""
 
 from random import randint
 from socket import AF_INET, AF_INET6, inet_pton
@@ -11,6 +11,7 @@ from scapy.fields import (
     XByteField,
     FlagsField,
     ConditionalField,
+    MultipleTypeField,
     StrField,
 )
 from vpp_object import VppObject
@@ -19,6 +20,7 @@ from vpp_papi import VppEnum
 
 BFD_UDP_SH_PORT = 3784
 BFD_UDP_MH_PORT = 4784
+BFD_UDP_DEFAULT_TOS = 192
 
 
 class BFDDiagCode(NumericConstant):
@@ -145,8 +147,13 @@ class BFD(Packet):
         ConditionalField(BitField("auth_key_id", 0, 8), bfd_is_auth_used),
         ConditionalField(BitField("auth_reserved", 0, 8), bfd_is_md5_or_sha1_used),
         ConditionalField(BitField("auth_seq_num", 0, 32), bfd_is_md5_or_sha1_used),
-        ConditionalField(StrField("auth_key_hash", "0" * 16), bfd_is_md5_used),
-        ConditionalField(StrField("auth_key_hash", "0" * 20), bfd_is_sha1_used),
+        MultipleTypeField(
+            [
+                (StrField("auth_key_hash", "0" * 16), bfd_is_md5_used),
+                (StrField("auth_key_hash", "0" * 20), bfd_is_sha1_used),
+            ],
+            StrField("auth_key_hash", ""),
+        ),
     ]
 
     def mysummary(self):

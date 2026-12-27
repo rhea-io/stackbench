@@ -108,6 +108,12 @@ vnet_dev_get_rx_queue_if_hw_if_index (vnet_dev_rx_queue_t *rxq)
 }
 
 static_always_inline u32
+vnet_dev_get_tx_queue_if_hw_if_index (vnet_dev_tx_queue_t *txq)
+{
+  return txq->port->interfaces->primary_interface.hw_if_index;
+}
+
+static_always_inline u32
 vnet_dev_get_port_rx_node_index (vnet_dev_port_t *port)
 {
   return port->interfaces->rx_node_index;
@@ -189,6 +195,18 @@ vnet_dev_get_port_by_id (vnet_dev_t *dev, vnet_dev_port_id_t port_id)
   return 0;
 }
 
+static_always_inline u32
+vnet_dev_get_port_num_rx_queues (vnet_dev_port_t *port)
+{
+  return pool_elts (port->rx_queues);
+}
+
+static_always_inline u32
+vnet_dev_get_port_num_tx_queues (vnet_dev_port_t *port)
+{
+  return pool_elts (port->tx_queues);
+}
+
 static_always_inline vnet_dev_rx_queue_t *
 vnet_dev_get_port_rx_queue_by_id (vnet_dev_port_t *port,
 				  vnet_dev_queue_id_t queue_id)
@@ -262,6 +280,12 @@ static_always_inline vlib_buffer_template_t
 vnet_dev_get_rx_queue_if_buffer_template (vnet_dev_rx_queue_t *rxq)
 {
   return rxq->if_rt_data.buffer_template;
+}
+
+static_always_inline vlib_buffer_template_t *
+vnet_dev_get_rx_queue_if_buffer_template_ptr (vnet_dev_rx_queue_t *rxq)
+{
+  return &rxq->if_rt_data.buffer_template;
 }
 
 static_always_inline vlib_buffer_template_t
@@ -357,16 +381,11 @@ foreach_vnet_dev_rx_queue_runtime_helper (vlib_node_runtime_t *node,
 	rxq->port->interfaces->secondary_interfaces;
       vlib_buffer_template_t *bt = &rxq->if_rt_data.buffer_template;
       bt->current_config_index = ifs->primary_interface.current_config_index;
-      vnet_buffer (bt)->feature_arc_index =
-	ifs->primary_interface.feature_arc_index;
       vec_foreach_pointer (rtd, rxq->sec_if_rt_data)
 	if (rtd)
 	  {
 	    vlib_buffer_template_t *bt = &rtd->buffer_template;
-	    bt->current_config_index =
-	      si[rtd->sec_if_index]->current_config_index;
-	    vnet_buffer (bt)->feature_arc_index =
-	      si[rtd->sec_if_index]->feature_arc_index;
+	    bt->current_config_index = si[rtd->sec_if_index]->current_config_index;
 	  }
     }
 
@@ -401,36 +420,6 @@ vnet_dev_set_hw_addr_eth_mac (vnet_dev_hw_addr_t *addr, const u8 *eth_mac_addr)
   vnet_dev_hw_addr_t ha = {};
   clib_memcpy_fast (&ha.eth_mac, eth_mac_addr, sizeof (ha.eth_mac));
   *addr = ha;
-}
-
-static_always_inline vnet_dev_arg_t *
-vnet_dev_get_port_arg_by_id (vnet_dev_port_t *port, u32 id)
-{
-  foreach_vnet_dev_port_args (a, port)
-    if (a->id == id)
-      return a;
-  return 0;
-}
-
-static_always_inline int
-vnet_dev_arg_get_bool (vnet_dev_arg_t *arg)
-{
-  ASSERT (arg->type == VNET_DEV_ARG_TYPE_BOOL);
-  return arg->val_set ? arg->val.boolean : arg->default_val.boolean;
-}
-
-static_always_inline u32
-vnet_dev_arg_get_uint32 (vnet_dev_arg_t *arg)
-{
-  ASSERT (arg->type == VNET_DEV_ARG_TYPE_UINT32);
-  return arg->val_set ? arg->val.uint32 : arg->default_val.uint32;
-}
-
-static_always_inline u8 *
-vnet_dev_arg_get_string (vnet_dev_arg_t *arg)
-{
-  ASSERT (arg->type == VNET_DEV_ARG_TYPE_STRING);
-  return arg->val_set ? arg->val.string : arg->default_val.string;
 }
 
 #endif /* _VNET_DEV_FUNCS_H_ */

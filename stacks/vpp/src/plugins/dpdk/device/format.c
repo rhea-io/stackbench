@@ -1,17 +1,8 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2015 Cisco and/or its affiliates.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at:
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
+
 #include <vnet/vnet.h>
 #include <vppinfra/vec.h>
 #include <vppinfra/format.h>
@@ -40,10 +31,6 @@
   _ (rx_bytes_ok, q_ibytes)                     \
   _ (tx_bytes_ok, q_obytes)                     \
   _ (rx_errors, q_errors)
-
-#if RTE_VERSION < RTE_VERSION_NUM(21, 5, 0, 0)
-#define PKT_RX_OUTER_IP_CKSUM_BAD PKT_RX_EIP_CKSUM_BAD
-#endif
 
 #define foreach_dpdk_pkt_rx_offload_flag                                      \
   _ (RX_FDIR, "RX packet with FDIR infos")                                    \
@@ -143,6 +130,13 @@
 
 #define foreach_dpdk_pkt_dyn_rx_offload_flag				\
   _ (RX_TIMESTAMP, 0, "Timestamp field is valid")
+
+u8 *
+format_dpdk_rte_err (u8 *s, va_list *args)
+{
+  int err = va_arg (*args, int);
+  return format (s, "%s (%d)", rte_strerror (err), err);
+}
 
 u8 *
 format_dpdk_device_name (u8 * s, va_list * args)
@@ -300,6 +294,24 @@ format_dpdk_tx_offload_caps (u8 * s, va_list * args)
 #undef _
 
 u8 *
+format_dpdk_flow_port_info (u8 *s, va_list *args)
+{
+  struct rte_flow_port_info *info = va_arg (*args, struct rte_flow_port_info *);
+
+  s = format (s, "max queues %d", info->max_nb_queues);
+  return s;
+}
+
+u8 *
+format_dpdk_flow_queue_info (u8 *s, va_list *args)
+{
+  struct rte_flow_queue_info *info = va_arg (*args, struct rte_flow_queue_info *);
+
+  s = format (s, "max size %d", info->max_size);
+  return s;
+}
+
+u8 *
 format_dpdk_device_errors (u8 * s, va_list * args)
 {
   dpdk_device_t *xd = va_arg (*args, dpdk_device_t *);
@@ -346,10 +358,6 @@ format_dpdk_burst_fn (u8 *s, va_list *args)
   void *p;
   clib_elf_symbol_t sym;
 
-#if RTE_VERSION < RTE_VERSION_NUM(21, 11, 0, 0)
-#define rte_eth_fp_ops rte_eth_devices
-#endif
-
   p = (dir == VLIB_TX) ? rte_eth_fp_ops[xd->port_id].tx_pkt_burst :
 			 rte_eth_fp_ops[xd->port_id].rx_pkt_burst;
 
@@ -385,7 +393,6 @@ format_dpdk_rte_device (u8 *s, va_list *args)
   if (!d)
     return format (s, "not available");
 
-#if RTE_VERSION >= RTE_VERSION_NUM(22, 11, 0, 0)
   s =
     format (s, "name: %s, numa: %d", rte_dev_name (d), rte_dev_numa_node (d));
 
@@ -394,15 +401,6 @@ format_dpdk_rte_device (u8 *s, va_list *args)
 
   if (rte_dev_bus (d))
     s = format (s, ", bus: %s", rte_bus_name (rte_dev_bus (d)));
-#else
-  s = format (s, "name: %s, numa: %d", d->name, d->numa_node);
-
-  if (d->driver)
-    s = format (s, ", driver: %s", d->driver->name);
-
-  if (d->bus)
-    s = format (s, ", bus: %s", d->bus->name);
-#endif
 
   return s;
 }
@@ -433,17 +431,10 @@ format_dpdk_device (u8 * s, va_list * args)
   s = format (s, "%U\n%Ucarrier %U",
 	      format_dpdk_device_type, dev_instance,
 	      format_white_space, indent + 2, format_dpdk_link_status, xd);
-  s = format (s, "%Uflags: %U\n",
-	      format_white_space, indent + 2, format_dpdk_device_flags, xd);
-#if RTE_VERSION >= RTE_VERSION_NUM(22, 11, 0, 0)
+  s = format (s, "%Uflags: %U\n", format_white_space, indent + 2, format_dpdk_device_flags, xd);
   if (rte_dev_devargs (di.device) && rte_dev_devargs (di.device)->args)
     s = format (s, "%UDevargs: %s\n", format_white_space, indent + 2,
 		rte_dev_devargs (di.device)->args);
-#else
-  if (di.device->devargs && di.device->devargs->args)
-    s = format (s, "%UDevargs: %s\n",
-		format_white_space, indent + 2, di.device->devargs->args);
-#endif
   s = format (s,
 	      "%Urx: queues %d (max %d), desc %d "
 	      "(min %d max %d align %d)\n",
@@ -562,22 +553,24 @@ format_dpdk_device (u8 * s, va_list * args)
   struct rte_eth_xstat *xstat;
   struct rte_eth_xstat_name *xstat_names = 0;
   int len = vec_len (xd->xstats);
-  vec_validate (xstat_names, len - 1);
-  int ret = rte_eth_xstats_get_names (xd->port_id, xstat_names, len);
 
-  if (ret >= 0 && ret <= len)
+  if (len > 0)
     {
-      vec_foreach_index(i, xd->xstats)
-        {
-          xstat = vec_elt_at_index(xd->xstats, i);
-          if (verbose == 2 || (verbose && xstat->value))
-            {
-              xs = format(xs, "\n%U%-38s%16Lu",
-                          format_white_space, indent + 4,
-                          xstat_names[i].name,
-                          xstat->value);
-            }
-        }
+      vec_validate (xstat_names, len - 1);
+      int ret = rte_eth_xstats_get_names (xd->port_id, xstat_names, len);
+
+      if (ret >= 0 && ret <= len)
+	{
+	  vec_foreach_index (i, xd->xstats)
+	    {
+	      xstat = vec_elt_at_index (xd->xstats, i);
+	      if (verbose == 2 || (verbose && xstat->value))
+		{
+		  xs = format (xs, "\n%U%-38s%16Lu", format_white_space, indent + 4,
+			       xstat_names[i].name, xstat->value);
+		}
+	    }
+	}
 
       vec_free (xstat_names);
     }
@@ -826,12 +819,3 @@ unformat_rss_fn (unformat_input_t * input, uword * rss_fn)
     }
   return 0;
 }
-
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */

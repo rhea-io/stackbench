@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * Copyright(c) 2023 Cisco Systems, Inc.
- * Modified for StackBench; see upstream.json. */
+ */
 
 #include <vnet/session/session.h>
 #include <vnet/session/application.h>
@@ -121,9 +121,8 @@ app_worker_flush_events_inline (app_worker_t *app_wrk,
 	case SESSION_IO_EVT_RX:
 	  s = session_get (evt->session_index, thread_index);
 	  s->flags &= ~SESSION_F_RX_EVT;
-	  /* Application didn't confirm accept yet */
-	  if (PREDICT_FALSE (s->session_state == SESSION_STATE_ACCEPTING ||
-			     s->session_state == SESSION_STATE_CONNECTING))
+	  /* App is unaware of the session or closing notification provided */
+	  if (PREDICT_FALSE (!(s->flags & SESSION_F_RX_READY)))
 	    break;
 	  app->cb_fns.builtin_app_rx_callback (s);
 	  break;
@@ -133,8 +132,7 @@ app_worker_flush_events_inline (app_worker_t *app_wrk,
 	  if (!s)
 	    break;
 	  s->flags &= ~SESSION_F_RX_EVT;
-	  if (PREDICT_FALSE (s->session_state == SESSION_STATE_ACCEPTING ||
-			     s->session_state == SESSION_STATE_CONNECTING))
+	  if (PREDICT_FALSE (!(s->flags & SESSION_F_RX_READY)))
 	    break;
 	  app->cb_fns.builtin_app_rx_callback (s);
 	  break;
@@ -168,17 +166,31 @@ app_worker_flush_events_inline (app_worker_t *app_wrk,
 	    {
 	      if (old_state >= SESSION_STATE_TRANSPORT_CLOSING)
 		{
-		  session_set_state (s,
-				     clib_max (old_state, s->session_state));
+		  /* Avoid validation session as the transport may have been deleted and the
+		   * application may have wrongfully updated the state to a valid state */
+		  s = session_get_from_handle (
+		    session_make_handle (evt->session_index, thread_index));
+		  session_set_state (s, clib_max (old_state, s->session_state));
+		  if (svm_fifo_max_dequeue (s->rx_fifo))
+		    app->cb_fns.builtin_app_rx_callback (s);
 		  if (!(s->flags & SESSION_F_APP_CLOSED))
-		    app->cb_fns.session_disconnect_callback (s);
+		    {
+		      s->flags |= SESSION_F_TPT_INIT_CLOSE;
+		      app->cb_fns.session_disconnect_callback (s);
+		    }
 		}
-	      else if (!session_has_transport (s))
+	      else
 		{
-		  /* Special handling for cut-through sessions for builtin apps
-		   * similar to session_mq_accepted_reply_handler */
-		  session_set_state (s, SESSION_STATE_READY);
-		  ct_session_connect_notify (s, SESSION_E_NONE);
+		  /* regrab session as application might've grown the pool */
+		  s = session_get (evt->session_index, thread_index);
+		  s->flags |= SESSION_F_RX_READY;
+		  if (!session_has_transport (s))
+		    {
+		      /* Special handling for cut-through sessions for builtin
+		       * apps similar to session_mq_accepted_reply_handler */
+		      session_set_state (s, SESSION_STATE_READY);
+		      ct_session_connect_notify (s, SESSION_E_NONE);
+		    }
 		}
 	    }
 	  break;
@@ -195,6 +207,8 @@ app_worker_flush_events_inline (app_worker_t *app_wrk,
 	    evt->as_u64[1] & 0xffffffff);
 	  if (!s)
 	    break;
+	  /* regrab session as application might have grown the pool */
+	  s = session_get (evt->session_index, thread_index);
 	  if (rv)
 	    {
 	      session_detach_app (s);
@@ -203,19 +217,34 @@ app_worker_flush_events_inline (app_worker_t *app_wrk,
 	  if (old_state >= SESSION_STATE_TRANSPORT_CLOSING)
 	    {
 	      session_set_state (s, clib_max (old_state, s->session_state));
+	      if (svm_fifo_max_dequeue (s->rx_fifo))
+		app->cb_fns.builtin_app_rx_callback (s);
 	      if (!(s->flags & SESSION_F_APP_CLOSED))
-		app->cb_fns.session_disconnect_callback (s);
+		{
+		  s->flags |= SESSION_F_TPT_INIT_CLOSE;
+		  app->cb_fns.session_disconnect_callback (s);
+		}
+	    }
+	  else
+	    {
+	      s->flags |= SESSION_F_RX_READY;
 	    }
 	  break;
 	case SESSION_CTRL_EVT_DISCONNECTED:
 	  s = session_get (evt->session_index, thread_index);
-	  if (!(s->flags & SESSION_F_APP_CLOSED))
-	    app->cb_fns.session_disconnect_callback (s);
+	  s->flags &= ~SESSION_F_RX_READY;
+	  if (s->flags & SESSION_F_APP_CLOSED)
+	    break;
+	  s->flags |= SESSION_F_TPT_INIT_CLOSE;
+	  app->cb_fns.session_disconnect_callback (s);
 	  break;
 	case SESSION_CTRL_EVT_RESET:
 	  s = session_get (evt->session_index, thread_index);
-	  if (!(s->flags & SESSION_F_APP_CLOSED))
-	    app->cb_fns.session_reset_callback (s);
+	  s->flags &= ~SESSION_F_RX_READY;
+	  if (s->flags & SESSION_F_APP_CLOSED)
+	    break;
+	  s->flags |= SESSION_F_TPT_INIT_CLOSE;
+	  app->cb_fns.session_reset_callback (s);
 	  break;
 	case SESSION_CTRL_EVT_UNLISTEN_REPLY:
 	  if (is_builtin)
@@ -230,8 +259,12 @@ app_worker_flush_events_inline (app_worker_t *app_wrk,
 	  transport_cleanup (session_get_transport_proto (s),
 			     s->connection_index, s->thread_index);
 	  session_free (s);
-	  /* Notify app that it has data on the new session */
-	  session_program_rx_io_evt (evt->as_u64[1]);
+	  /* External apps accept after migrated evt has been queued. */
+	  if (!is_builtin)
+	    {
+	      s = session_get_from_handle (evt->as_u64[1]);
+	      session_migrate_accept (s);
+	    }
 	  break;
 	case SESSION_CTRL_EVT_TRANSPORT_CLOSED:
 	  s = session_get (evt->session_index, thread_index);
@@ -266,16 +299,32 @@ app_worker_flush_events_inline (app_worker_t *app_wrk,
 	  ASSERT (session_vlib_thread_is_cl_thread ());
 	  if (app->cb_fns.half_open_cleanup_callback)
 	    app->cb_fns.half_open_cleanup_callback (s);
+	  /* postponed cleanup requested */
+	  if (evt->as_u64[1])
+	    {
+	      if (app->cb_fns.app_evt_callback)
+		app->cb_fns.app_evt_callback (s);
+	      transport_cleanup_cb ((void *) evt->as_u64[1], session_get_transport (s));
+	    }
 	  pool_put_index (app_wrk->half_open_table, s->ho_index);
 	  session_free (s);
 	  break;
 	case SESSION_CTRL_EVT_APP_ADD_SEGMENT:
-	  app->cb_fns.add_segment_callback (app_wrk->wrk_index,
-					    evt->as_u64[1]);
+	  rv = app->cb_fns.add_segment_callback (app_wrk->wrk_index, evt->as_u64[1]);
+	  /* Treat failed ctrl evt delivery as fatal, force detach, mq locked */
+	  if (PREDICT_FALSE (rv))
+	    {
+	      application_force_detach (app);
+	      return 0;
+	    }
 	  break;
 	case SESSION_CTRL_EVT_APP_DEL_SEGMENT:
-	  app->cb_fns.del_segment_callback (app_wrk->wrk_index,
-					    evt->as_u64[1]);
+	  rv = app->cb_fns.del_segment_callback (app_wrk->wrk_index, evt->as_u64[1]);
+	  if (PREDICT_FALSE (rv))
+	    {
+	      application_force_detach (app);
+	      return 0;
+	    }
 	  break;
 	case SESSION_CTRL_EVT_RPC:
 	  ((void (*) (session_t * s)) (evt->rpc_args.fp)) (evt->rpc_args.arg);
@@ -287,9 +336,6 @@ app_worker_flush_events_inline (app_worker_t *app_wrk,
 	}
       clib_fifo_advance_head (app_wrk->wrk_evts[thread_index], 1);
     }
-
-  /* The node returns 0. */
-  vlib_useful_cpu_handled (vlib_get_main (), i);
 
   if (!is_builtin)
     {
@@ -360,11 +406,3 @@ VLIB_REGISTER_NODE (session_input_node) = {
   .type = VLIB_NODE_TYPE_INPUT,
   .state = VLIB_NODE_STATE_DISABLED,
 };
-
-/*
- * fd.io coding-style-patch-verification: ON
- *
- * Local Variables:
- * eval: (c-set-style "gnu")
- * End:
- */
