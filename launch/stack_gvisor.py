@@ -7,6 +7,7 @@ or the kernel answers the clients' SYNs with resets. The library refuses an inte
 
 By default, Netstack limits each TCP connection to a 4 MiB send buffer and a 32 MiB receive buffer.
 Setting GVISOR_SEND_BUFFER fixes the initial and maximum send buffer size and raises the receive limit to 64 MiB.
+GVISOR_RECEIVE_BUFFER fixes the receive buffer. The peer may fill half of it, so the small applications set 128 KiB for 64.
 SPDK sets it to 32 MiB and requests a 32 MiB receive window, which needs twice that much buffer space.
 """
 from stacks.platform import GVISOR_OFFLOADS

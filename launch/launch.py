@@ -169,10 +169,7 @@ def launch(cell, text, root=Path("/")):
         host["ring_losses"] = ring_losses(reported, "rx_out_of_buffer:", cell["ethtool"], "-S", nic["interface"])
     app_settings = cell["workload"] | given["app"] | dict(port=app.port, connections=app.connections)
     if buffers == 64 << 10:
-        if name != "gvisor":
-            app_settings["buffers"] = buffers
-        elif cell["app"] != "memcached":  # Only socket-mux reads GVISOR_SEND_BUFFER, not libevent-mux.
-            app_settings["buffers"] = dict(send=buffers)
+        app_settings["buffers"] = buffers
     host["settings"] = {
         group: {key: dict(value=value, source="passed") for key, value in values.items()}
         for group, values in (("app", app_settings), ("stack", given["stack"]))
