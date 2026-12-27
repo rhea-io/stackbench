@@ -83,6 +83,11 @@ value = 0
 reason = "nobody knows"
 source = "default Xylem d1a61a19"
 
+[fixed.preload]
+value = { writes_per_key = 1, order = "thread t of client_threads writes keys t, t + client_threads, t + 2 * client_threads, ..." }
+reason = "Writing a key again leaves a freed value in the server, and random keys can leave some out."
+source = "the user's representative 2026-12-27"
+
 [fixed.preload_depth]
 value = 1
 reason = "One insert at a time per connection prevents bursts during preload."
