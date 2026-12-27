@@ -669,6 +669,15 @@
           };
         };
 
+        checks.compilers = import ./deps/libs/compiler-gate.nix {
+          inherit pkgs;
+          sets = builtins.mapAttrs
+            (_: lib.concatMapAttrs (type: set: lib.concatMapAttrs
+              (app: variants: lib.mapAttrs' (stack: lib.nameValuePair "${type}.${app}.${stack}")
+                (removeAttrs set.benchmarks.${app} [ "make" "tests" ] // lib.filterAttrs (stack: _: lib.hasSuffix "-fixed" stack) variants))
+              set.lib.measuredPrograms))
+            { gcc = trees; clang = clangTrees; };
+        };
         checks.fstack-fixed = import ./tests/selftest/fstack-fixed.nix { inherit pkgs; inherit (release.lib) measuredPrograms; };
         checks.mtcp-fixed = import ./tests/selftest/mtcp-fixed.nix { inherit pkgs; inherit (release.lib) measuredPrograms; };
         checks.caladan = release.lib.measuredPrograms.masstree.caladan.backendLibs.tests.faults;
