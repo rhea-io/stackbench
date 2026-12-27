@@ -338,9 +338,6 @@ BUFFERED_PER_CONNECTION = 2
 # core (nicif.c adminq_init_core()), 2 MiB an application thread and 16.5 MiB for each core it talks to (appif.c), which
 # TAS_QUEUES_GIB hold.
 TAS_SHARED_GIB, TAS_QUEUES_GIB = 4, 1
-# F-Stack's own number of packet buffers, for its rings, bursts and caches, and the step it rounds that up to
-# (lib/ff_dpdk_if.c init_mem_pool()).
-FSTACK_MBUFS, FSTACK_MBUFS_STEP = 16384, 8192
 # VPP's rings for a server of a named buffer size, in frames each way, and its buffers, one of 2 KiB a descriptor, of
 # which a frame takes as many as its MTU needs (vpp_rings()). VPP's own 1,024 descriptors (512 without an L3 cache to
 # read, plugins/dpdk/device/init.c dpdk_lib_init()) hold 1,024 frames each way at MTU 1500, 128 and 204 at 9000.
@@ -365,9 +362,7 @@ SEASTAR_MEMORY = "1G"
 # least: iip takes no smaller one, and no link here has one.
 MTU_MAX = 9000
 # The guest kernel's net.core.somaxconn: Linux clamps listen()'s backlog to it, and the ntcp shim compares
-# listen()'s against it as Linux does. F-Stack's kern.ipc.somaxconn is set to it too: FreeBSD's default
-# SOMAXCONN 128 (stacks/fstack/freebsd/sys/socket.h) would clamp mtd's listen(4096) (solisten_proto,
-# stacks/fstack/freebsd/kern/uipc_socket.c); upstream's config.ini sets 32768.
+# listen()'s against it as Linux does.
 SOMAXCONN = 4096
 # The kernel's limit of an RDMA listener's backlog, net.rdma_ucm.max_backlog's default (drivers/infiniband/core/ucma.c).
 RDMA_MAX_BACKLOG = 1024
@@ -846,14 +841,6 @@ def tas_shared_gib(connections, buffers):
     return max(TAS_SHARED_GIB, TAS_QUEUES_GIB + -(-needed >> 30))
 
 
-def fstack_mbufs(connections, buffers, mtu):
-    """F-Stack's packet buffers (nb_mbuf) for a server that must hold <connections> of <buffers> bytes in each direction
-    (Server.buffers) at an MTU of <mtu>: beside its own, one for each whole segment received (40 bytes of headers and 12
-    of timestamps), which stays in it until the application reads it. What is sent waits in ordinary memory."""
-    needed = FSTACK_MBUFS + connections * -(-buffers // (mtu - 52))
-    return -(-needed // FSTACK_MBUFS_STEP) * FSTACK_MBUFS_STEP
-
-
 def vpp_rings(mtu):
     """The descriptors VPP receives into and sends from for rings of VPP_RING_FRAMES frames at an MTU of <mtu>. The mlx5
     PMD sets a power of two of buffers aside for a received frame, the first of them behind its headroom (DPDK 25.07
@@ -1034,33 +1021,84 @@ stat_print = {MTCP_PORT}
                        "--memory", server.memory or SEASTAR_MEMORY, "--hugepages", "/dev/hugepages",
                        "--mtu", str(server.mtu), *([] if server.guest else ["--dpdk-allow", server.pci])]
     elif stack == "fstack":
-        # MTU is F-Stack's own (lib/ff_config.h FF_MTU_DEFAULT); another needs mtu_enable, and mbufs that hold a whole
-        # frame of max_mtu: chained 2 KiB ones (scatter) leave mlx5's ring of 1,024 room for 128 frames of 9000
+        # One buffer per frame: scatter would leave only 128 jumbo frames in the 1,024-descriptor ring.
         jumbo = ("", "") if server.mtu == MTU else (f"mtu_enable=1\nmax_mtu={server.mtu}\nmbuf_mode=large\n",
                                                     f"mtu={server.mtu}\n")
-        # The most a socket buffer may hold with its mbufs, which refuses an SO_RCVBUF or SO_SNDBUF above 8/9 of it
-        # (freebsd/kern/uipc_sockbuf.c sb_max_adj) and gives the window's scale (tcp_syncache.c), and what a connection
-        # whose application asks for no size is tuned up to.
-        buffers = "" if server.buffers is None else (f"kern.ipc.maxsockbuf={2 * server.buffers}\n"
-                                                     f"net.inet.tcp.recvbuf_max={server.buffers}\n"
-                                                     f"net.inet.tcp.sendbuf_max={server.buffers}\n")
-        mbufs = "" if server.buffers is None else (
-            f"nb_mbuf={fstack_mbufs(server.connections, server.buffers, server.mtu)}\n")
+        # v2.0 config.ini, except SPDK needs 32 MiB per direction (limited to 8/9 of maxsockbuf).
+        buffers = 16777216 if server.buffers is None else server.buffers
+        maxsockbuf = buffers if server.buffers is None else 2 * buffers
         config = write("fstack.ini", f'''[dpdk]
 lcore_mask={1 << target[0]:x}
-port_list=0
+channel=4
+promiscuous=1
+numa_on=1
+tx_csum_offoad_skip=0
+tso=0
+lro=0
+vlan_strip=1
 idle_sleep=0
+pkt_tx_delay=100
+idle_loop_interval=100
+symmetric_rss=0
+port_list=0
+nb_vdev=0
+nb_bond=0
 allow={server.pci}
-{jumbo[0]}{mbufs}[kni]
+{jumbo[0]}[pcap]
+enable=0
+snaplen=96
+savelen=16777216
+savepath=.
+timestamp_precision=0
+[kni]
 enable=0
 [port0]
 addr={server.address}
 netmask={server.network.netmask}
 broadcast={server.network.broadcast_address}
 gateway={server.peer}
-{jumbo[1]}[freebsd.sysctl]
-kern.ipc.somaxconn={SOMAXCONN}
-{buffers}''')
+{jumbo[1]}[freebsd.boot]
+hz=100
+fd_reserve=1024
+kern.ipc.maxsockets=262144
+net.inet.tcp.syncache.hashsize=4096
+net.inet.tcp.syncache.bucketlimit=100
+net.inet.tcp.tcbhashsize=65536
+kern.ncallout=262144
+kern.features.inet6=1
+[freebsd.sysctl]
+kern.ipc.somaxconn=32768
+kern.ipc.maxsockbuf={maxsockbuf}
+net.add_addr_allfibs=1
+net.link.ether.inet.maxhold=5
+net.inet.tcp.fast_finwait2_recycle=1
+net.inet.tcp.finwait2_timeout=5000
+net.inet.tcp.sendspace=16384
+net.inet.tcp.recvspace=8192
+net.inet.tcp.cc.algorithm=cubic
+net.inet.tcp.sendbuf_max={buffers}
+net.inet.tcp.recvbuf_max={buffers}
+net.inet.tcp.sendbuf_auto=1
+net.inet.tcp.recvbuf_auto=1
+net.inet.tcp.sendbuf_inc=16384
+net.inet.tcp.sack.enable=1
+net.inet.tcp.blackhole=1
+net.inet.tcp.msl=2000
+net.inet.tcp.delayed_ack=1
+net.inet.tcp.rfc1323=1
+net.inet.udp.blackhole=1
+net.inet.ip.redirect=0
+net.inet.ip.forwarding=0
+net.inet.ip.portrange.randomized=1
+net.inet6.ip6.auto_linklocal=1
+net.inet6.ip6.accept_rtadv=2
+net.inet6.icmp6.rediraccept=1
+net.inet6.ip6.forwarding=0
+net.inet6.ip6.dad_count=0
+net.inet.tcp.functions_default=freebsd
+net.inet.tcp.hpts.minsleep=250
+net.inet.tcp.hpts.maxsleep=51200
+''')
         native.args = ["--conf=" + config, "--proc-id=0", "--proc-type=primary"]
     elif stack == "demikernel":
         sizes = "".join(f"  {name}: {size}\n" for name, size in
