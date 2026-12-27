@@ -54,6 +54,13 @@
 #ifndef NUM_NETSTACK_TCP_CONN
 #define NUM_NETSTACK_TCP_CONN (512)
 #endif
+/* Use the backend's capacities for the arrays in struct iip_workspace. */
+#ifndef II_CONF_POOL_NUM_PB
+#define II_CONF_POOL_NUM_PB NUM_NETSTACK_PB
+#endif
+#ifndef II_CONF_POOL_NUM_TCP_CONN
+#define II_CONF_POOL_NUM_TCP_CONN NUM_NETSTACK_TCP_CONN
+#endif
 #ifndef ETH_RX_BATCH
 #define ETH_RX_BATCH (32)
 #endif
@@ -99,6 +106,10 @@ static uint16_t helper_ip4_get_connection_affinity(uint16_t protocol, uint32_t l
 #endif
 
 #ifndef SKIP_IOSUB_IMPLEMENTATION
+
+#ifndef IIP_DPDK_APP_MBUFS
+#define IIP_DPDK_APP_MBUFS (0)
+#endif
 
 static uint32_t ip4_addr_be[RTE_MAX_ETHPORTS];
 static struct rte_ether_addr ports_eth_addr[RTE_MAX_ETHPORTS];
@@ -584,8 +595,12 @@ static void iip_dpdk_init(int *argcp, char *const **argvp)
 			for (i = 0; i < RTE_MAX_NUMA_NODES; i++) {
 				if (socket_core_cnt[i]) {
 					uint32_t cache_size = 512; /* batch size took from the core pool */
-					uint32_t mem_size = RTE_MAX((NUM_RX_DESC + NUM_TX_DESC + 512 /* batch size */) * 2 * socket_core_cnt[i], 8192U);
-					printf("create mbuf pool for socket %u (%u cores, size %u bytes, cache cnt %u)\n", i, socket_core_cnt[i], mem_size, cache_size);
+					/* Budget retained one-mbuf TCP packets and application pins
+					 * separately from RX rings and two-segment TX frames. */
+					uint32_t mem_size = RTE_MAX((rte_eth_dev_count_avail() * (NUM_RX_DESC + NUM_TX_DESC)
+							+ cache_size) * 2 * socket_core_cnt[i], 8192U);
+					mem_size += (II_CONF_POOL_NUM_PB + IIP_DPDK_APP_MBUFS) * socket_core_cnt[i];
+					printf("create mbuf pool for socket %u (%u cores, %u mbufs, cache cnt %u)\n", i, socket_core_cnt[i], mem_size, cache_size);
 					{
 						char mempool_name[32];
 						snprintf(mempool_name, sizeof(mempool_name), "mem-%u", i);
