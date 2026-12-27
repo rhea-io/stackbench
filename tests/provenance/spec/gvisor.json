@@ -59,14 +59,7 @@
    "category": "S",
    "our": {
     "file": "stacks/gvisor/bridge/lifecycle.go",
-    "absent": "DeliverLinkPackets",
-    "default": {
-     "file": "stacks/gvisor/upstream/pkg/tcpip/stack/stack.go",
-     "regex": "^\\s*DeliverLinkPackets (bool)$",
-     "map": {
-      "bool": "false"
-     }
-    }
+    "regex": "stack\\.NICOptions\\{QDisc: qdisc, DeliverLinkPackets: (\\w+)\\}"
    },
    "stock": {
     "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/network.go",

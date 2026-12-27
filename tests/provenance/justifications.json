@@ -162,6 +162,35 @@
      "regex": "^// auto-tuning .* nor an SO_SNDBUF that setIntOption doubles$"
     }
    ]
+  },
+  "TCP receive buffer cap by sandbox memory": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Buffer sizes belong to the launcher. Where an application needs a size, the launcher sets one value for every stack, so the server's memory must not change it for one of them. runsc takes memory/128, at least 4 MiB and at most the receive maximum. From 4 GiB of memory on, that leaves the default maximum of 32 MiB as it is, and from 8 GiB on also the 64 MiB that SPDK's launcher gets.",
+   "cites": [
+    {
+     "file": "launch/parts.py",
+     "regex": "^    # The bytes each of its connections must hold in each direction \\(native\\.Server\\.buffers, given\\[\\\"buffers\\\"\\]\\); None: the$"
+    },
+    {
+     "file": "launch/app_spdk.py",
+     "regex": "^    # the campaign's rule for every stack$"
+    },
+    {
+     "excerpt": "gvisor-40ea6580c3f705e90fcbbb72399abedc889cb2c2/runsc/boot/loader.go",
+     "regex": "opt\\.Max = int\\(min\\(max\\(mem/128, tcp\\.MaxBufferSize\\), uint64\\(opt\\.Max\\)\\)\\)"
+    },
+    {
+     "file": "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go",
+     "regex": "^\\s*MaxReceiveBufferSize = (.+?) //"
+    },
+    {
+     "file": "stacks/gvisor/bridge/core.go",
+     "regex": "^const maxBufferSize = 64 << 20$"
+    }
+   ]
   }
  },
  "seastar": {
