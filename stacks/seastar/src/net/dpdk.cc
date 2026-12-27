@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * This file is open source software, licensed to you under the terms
  * of the Apache License, Version 2.0 (the "License").  See the NOTICE file
  * distributed with this work for additional information regarding copyright
@@ -25,6 +25,7 @@
 #include <queue>
 #include <getopt.h>
 #include <malloc.h>
+#include <limits>
 
 #include <cinttypes>
 #include <rte_config.h>
@@ -117,7 +118,7 @@ namespace seastar {
 namespace dpdk {
 
 /******************* Net device related constatns *****************************/
-static constexpr uint16_t default_ring_size      = 512;
+static constexpr uint16_t default_ring_size      = 1024;
 
 //
 // We need 2 times the ring size of buffers because of the way PMDs
@@ -341,6 +342,7 @@ class dpdk_device : public device {
     unsigned _home_cpu;
     bool _use_lro;
     bool _enable_fc;
+    uint16_t _mtu;
     std::vector<uint8_t> _redir_table;
     rss_key_type _rss_key;
     port_stats _stats;
@@ -397,12 +399,13 @@ private:
 
 public:
     dpdk_device(uint16_t port_idx, uint16_t num_queues, bool use_lro,
-                bool enable_fc)
+                bool enable_fc, uint16_t mtu)
         : _port_idx(port_idx)
         , _num_queues(num_queues)
         , _home_cpu(this_shard_id())
         , _use_lro(use_lro)
         , _enable_fc(enable_fc)
+        , _mtu(mtu)
         , _stats_plugin_inst(std::string("port") + std::to_string(_port_idx))
         , _xstats(port_idx)
     {
@@ -1551,9 +1554,14 @@ int dpdk_device::init_port_start()
         port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_VLAN_STRIP;
     }
 
+    // The native stack has one RX-checksum capability bit. For partial NIC
+    // support, retain its existing software validation and disable LRO.
+    const bool rx_csum_offload = (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_CHECKSUM)
+        == RTE_ETH_RX_OFFLOAD_CHECKSUM;
+
 #ifdef RTE_ETHDEV_HAS_LRO_SUPPORT
     // Enable LRO
-    if (_use_lro && (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_LRO)) {
+    if (_use_lro && rx_csum_offload && (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_LRO)) {
         printf("LRO is on\n");
         port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_TCP_LRO;
         _hw_features.rx_lro = true;
@@ -1561,21 +1569,19 @@ int dpdk_device::init_port_start()
 #endif
         printf("LRO is off\n");
 
-    // Check that all CSUM features are either all set all together or not set
-    // all together. If this assumption breaks we need to rework the below logic
-    // by splitting the csum offload feature bit into separate bits for IPv4,
-    // TCP and UDP.
-    SEASTAR_ASSERT(((_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_IPV4_CKSUM) &&
-            (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_UDP_CKSUM) &&
-            (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_CKSUM)) ||
-           (!(_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_IPV4_CKSUM) &&
-            !(_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_UDP_CKSUM) &&
-            !(_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_CKSUM)));
+    // Native TCP's MSS is the hardware MTU minus 40 (tcp.hh local_mss()).
+    port_conf.rxmode.mtu = _mtu;
+    _hw_features.mtu = _mtu;
+    // Every frame must fit one RX data buffer: with --hugepages,
+    // refill_one_cluster() returns a scattered frame's segments still chained.
+    const uint32_t max_rx_frame = _mtu + RTE_ETHER_HDR_LEN + RTE_VLAN_HLEN + RTE_ETHER_CRC_LEN;
+    if (max_rx_frame > std::min(mbuf_data_size, inline_mbuf_data_size)) {
+        rte_exit(EXIT_FAILURE, "Port %u: frames of MTU %u take up to %u bytes, one receive buffer holds %zu\n",
+                 _port_idx, _mtu, max_rx_frame, std::min(mbuf_data_size, inline_mbuf_data_size));
+    }
 
     // Set Rx checksum checking
-    if (  (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_IPV4_CKSUM) &&
-          (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_UDP_CKSUM) &&
-          (_dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_CKSUM)) {
+    if (rx_csum_offload) {
         printf("RX checksum offload supported\n");
         port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_CHECKSUM;
         _hw_features.rx_csum_offload = 1;
@@ -2257,12 +2263,16 @@ std::unique_ptr<net::device> create_dpdk_net_device(
                                     uint16_t port_idx,
                                     uint16_t num_queues,
                                     bool use_lro,
-                                    bool enable_fc)
+                                    bool enable_fc,
+                                    unsigned mtu)
 {
     static bool called = false;
 
     SEASTAR_ASSERT(!called);
     SEASTAR_ASSERT(dpdk::eal::initialized);
+    if (mtu > std::numeric_limits<uint16_t>::max()) {
+        rte_exit(EXIT_FAILURE, "MTU %u does not fit in 16 bits\n", mtu);
+    }
 
     called = true;
 
@@ -2274,7 +2284,7 @@ std::unique_ptr<net::device> create_dpdk_net_device(
     }
 
     return std::make_unique<dpdk::dpdk_device>(port_idx, num_queues, use_lro,
-                                               enable_fc);
+                                               enable_fc, mtu);
 }
 
 std::unique_ptr<net::device> create_dpdk_net_device(
@@ -2303,10 +2313,18 @@ dpdk_options::dpdk_options(program_options::option_group* parent_group)
     , hw_fc(*this, "hw-fc",
                 "on",
                 "Enable HW Flow Control (on / off)")
+    , dpdk_allow(*this, "dpdk-allow",
+                {},
+                "The one device EAL probes, EAL's -a value (<pci>[,devargs])")
+    , mtu(*this, "mtu",
+                net::hw_features{}.mtu,
+                "The port's MTU; native TCP's MSS is the MTU minus 40")
 #else
     : program_options::option_group(parent_group, "DPDK net options", program_options::unused{})
     , dpdk_port_index(*this, "dpdk-port-index", program_options::unused{})
     , hw_fc(*this, "hw-fc", program_options::unused{})
+    , dpdk_allow(*this, "dpdk-allow", program_options::unused{})
+    , mtu(*this, "mtu", program_options::unused{})
 #endif
 #if 0
     opts.add_options()

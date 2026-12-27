@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * This file is open source software, licensed to you under the terms
  * of the Apache License, Version 2.0 (the "License").  See the NOTICE file
  * distributed with this work for additional information regarding copyright
@@ -41,6 +41,14 @@ struct dpdk_options : public program_options::option_group {
     ///
     /// Default: \p on.
     program_options::value<std::string> hw_fc;
+    /// \brief The one device EAL probes: EAL's \p -a value (<pci>[,devargs]).
+    ///
+    /// Default: none (EAL probes every device).
+    program_options::value<std::string> dpdk_allow;
+    /// \brief The port's MTU; native TCP's MSS is the MTU minus 40.
+    ///
+    /// Default: 1500.
+    program_options::value<unsigned> mtu;
 
     /// \cond internal
     dpdk_options(program_options::option_group* parent_group);
@@ -57,7 +65,8 @@ std::unique_ptr<net::device> create_dpdk_net_device(
                                     uint16_t port_idx = 0,
                                     uint16_t num_queues = 1,
                                     bool use_lro = true,
-                                    bool enable_fc = true);
+                                    bool enable_fc = true,
+                                    unsigned mtu = net::hw_features{}.mtu);
 
 std::unique_ptr<net::device> create_dpdk_net_device(
                                     const net::hw_config& hw_cfg);

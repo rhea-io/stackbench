@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * This file is open source software, licensed to you under the terms
  * of the Apache License, Version 2.0 (the "License").  See the NOTICE file
  * distributed with this work for additional information regarding copyright
@@ -4725,7 +4725,11 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
         for (auto&& a : allocations) {
             cpus[a.cpu_id] = true;
         }
-        dpdk::eal::init(cpus, reactor_opts._argv0, hugepages_path, native_stack ? bool(native_stack->dpdk_pmd) : false);
+        std::optional<std::string> allow;
+        if (native_stack && native_stack->dpdk_opts.dpdk_allow) {
+            allow = native_stack->dpdk_opts.dpdk_allow.get_value();
+        }
+        dpdk::eal::init(cpus, reactor_opts._argv0, hugepages_path, native_stack ? bool(native_stack->dpdk_pmd) : false, allow);
     }
 #endif
 
@@ -4874,6 +4878,15 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
         });
     }
 
+#ifdef SEASTAR_HAVE_DPDK
+    if (_using_dpdk) {
+        auto it = _thread_loops.begin();
+        RTE_LCORE_FOREACH_WORKER(i) {
+            rte_eal_remote_launch(dpdk_thread_adaptor, static_cast<void*>(&*(it++)), i);
+        }
+    }
+#endif
+
     init_default_smp_service_group(0);
     lowres_clock::update();
 
@@ -4889,15 +4902,6 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
 
     reactors[0] = &engine();
     alloc_io_queues(0);
-
-#ifdef SEASTAR_HAVE_DPDK
-    if (_using_dpdk) {
-        auto it = _thread_loops.begin();
-        RTE_LCORE_FOREACH_WORKER(i) {
-            rte_eal_remote_launch(dpdk_thread_adaptor, static_cast<void*>(&*(it++)), i);
-        }
-    }
-#endif
 
     allocate_qs_owner(0);
     reactors_registered.arrive_and_wait();
