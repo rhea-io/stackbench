@@ -3,6 +3,8 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/1c8ba8d3f7634acac4a2094eef7c32ad9106532c";
+    # Only the new Netstack release needs Go 1.27.4.
+    gvisor-nixpkgs.url = "github:NixOS/nixpkgs/2578a3f6178e116798c9294895df1dba62eac78b";
     flake-utils.url = "github:numtide/flake-utils";
 
     # ntcp's source, Rust toolchain and DPDK recipe, with ntcp's own nixpkgs.
@@ -38,7 +40,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, flake-utils, ntcp, pyproject-nix, uv2nix, pyproject-build-systems, xylem, xylem-rdma }:
+  outputs = { self, nixpkgs, gvisor-nixpkgs, flake-utils, ntcp, pyproject-nix, uv2nix, pyproject-build-systems, xylem, xylem-rdma }:
     let
       inherit (nixpkgs) lib;
       apps = [ "masstree" "memcached" "h2o" "knot" "spdk" ];
@@ -217,7 +219,10 @@
             iip = import ./stacks/iip { inherit pkgs libs; };
             vpp = import ./stacks/vpp { inherit pkgs libs; };
             fstack = import ./stacks/fstack { inherit pkgs libs; };
-            gvisor = import ./stacks/gvisor { inherit pkgs libs; };
+            gvisor = import ./stacks/gvisor {
+              inherit libs;
+              pkgs = pkgs // { inherit (gvisor-nixpkgs.legacyPackages.${system}) buildGo127Module; };
+            };
             demikernel =
               if debugInfo then
                 demikernelWithDebugInfo (stacksFor machine false).demikernel

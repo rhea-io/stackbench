@@ -36,6 +36,22 @@
         "type": "github"
       }
     },
+    "gvisor-nixpkgs": {
+      "locked": {
+        "lastModified": 1794464135,
+        "narHash": "sha256-oY4g0ApwOs0EeRsMzHwoPg4cA/fV25DO9c9g01EJwng=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "2578a3f6178e116798c9294895df1dba62eac78b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "2578a3f6178e116798c9294895df1dba62eac78b",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1763948260,
@@ -153,6 +169,7 @@
     "root": {
       "inputs": {
         "flake-utils": "flake-utils",
+        "gvisor-nixpkgs": "gvisor-nixpkgs",
         "nixpkgs": "nixpkgs",
         "ntcp": "ntcp",
         "pyproject-build-systems": "pyproject-build-systems",
