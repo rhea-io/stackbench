@@ -1048,8 +1048,7 @@ net.inet.tcp.hpts.maxsleep=51200
     elif stack == "caladan":
         config = write("runtime.config", f"host_addr {server.address}\nhost_netmask {server.network.netmask}\n"
                        f"host_gateway {server.peer}\n"
-                       + "".join(f"{key} {workers}\n" for key in ("runtime_kthreads", "runtime_guaranteed_kthreads",
-                                                                  "runtime_spinning_kthreads"))
+                       f"runtime_kthreads {workers}\nruntime_guaranteed_kthreads {workers}\n"
                        + "runtime_priority lc\nlog_level 5\n"
                        # MTU is the runtime's own (ETH_DEFAULT_MTU)
                        + ("" if server.mtu == MTU else f"host_mtu {server.mtu}\n")
