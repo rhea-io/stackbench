@@ -85,6 +85,8 @@ struct socket_conn {
 	int error;
 
 	struct sock_buf_list recv;
+	/* Bytes read and not reported to IX yet (report_read()). */
+	size_t recv_unreported;
 	struct sock_buf_list send;
 
 	uint8_t* send_buffer;

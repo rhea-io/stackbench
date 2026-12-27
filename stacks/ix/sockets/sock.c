@@ -583,6 +583,26 @@ int ix_sock_setsockopt(struct socket* s, int level, int optname, const void *opt
     return ret;
 }
 
+/*
+ * Tell IX of the bytes read once nothing it delivered is left unread, never
+ * earlier: bsys_tcp_recv_done() frees whole buffers only, and forgets that a
+ * report covered a part of one, which it then holds until the connection
+ * closes; and it takes segments joined after a loss for one buffer of the
+ * first one's length, so that a report of that one frees the others unread.
+ * The receive window opens only then, too. A close frees every buffer.
+ */
+static inline void report_read(struct socket* s, size_t len) {
+    s->data.conn.recv_unreported += len;
+    if (s->data.conn.recv_unreported == 0 || !STAILQ_EMPTY(&s->data.conn.recv))
+        return;
+
+    len = s->data.conn.recv_unreported;
+    s->data.conn.recv_unreported = 0;
+    socket_unlock(s);
+    ix_tcp_recv_done(s->data.conn.handle, len);
+    socket_lock(s);
+}
+
 int ix_sock_recvmsg(struct socket* s, struct msghdr *msg, int flags) {
     size_t i, ret = 0, len = 0;
     struct iovec* iov;
@@ -636,11 +656,9 @@ int ix_sock_recvmsg(struct socket* s, struct msghdr *msg, int flags) {
         ix_epoll_clear(s, EPOLLIN);
     }
 
-    socket_unlock(s);
     if ((flags & MSG_PEEK) == 0) {
-        ix_tcp_recv_done(s->data.conn.handle, ret);
+        report_read(s, ret);
     }
-    socket_lock(s);
 
     return ret;
 }
@@ -817,11 +835,9 @@ static inline ssize_t recv_simple(struct socket* sock, void* buf, size_t len, in
         ix_epoll_clear(sock, EPOLLIN);
     }
 
-    socket_unlock(sock);
     if ((flags & MSG_PEEK) == 0) {
-        ix_tcp_recv_done(sock->data.conn.handle, recvd);
+        report_read(sock, recvd);
     }
-    socket_lock(sock);
     return recvd;
 }
 

@@ -77,6 +77,59 @@ let
         inherit build_type profiling;
         source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (stacks/ix CMakeLists.txt)";
       };
+      # SIMULATED: this tree's TCP, batched syscalls and socket layer against a scripted peer, with
+      # AddressSanitizer and UndefinedBehaviorSanitizer; no EAL, hugepages, privileges or NIC.
+      passthru.tests.sockets = selectedStdenv.mkDerivation {
+        pname = "ix-sockets-test";
+        version = "0.0.1";
+        src = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [
+            ./inc
+            ./sockets
+            ./dp/net
+            ./dp/lwip
+            ./dp/core/syscall.c
+            ./dp/core/timer.c
+            ./tests
+          ];
+        };
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = with pkgs; [ custom_dpdk rdma-core numactl libconfig ];
+        NIX_ENFORCE_NO_NATIVE = 0;
+        hardeningDisable = [ "all" ];
+        dontConfigure = true;
+        # Non-PIE as the package's programs (dp/ix.ld): .percpu variables are offsets from address 0.
+        # lwIP's TCP options are misaligned by design, so UBSan's alignment check is left out.
+        buildPhase = ''
+          runHook preBuild
+          common="-O1 -g -w -fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize-recover=undefined
+            -fno-omit-frame-pointer -fno-pie -UNDEBUG -DNO_DUNE -Iinc $(pkg-config --cflags libdpdk)"
+          dp="-D__KERNEL__ -Iinc/lwip -Iinc/lwip/ipv4 -Iinc/lwip/ipv6 -include tests/mempool_shim.h"
+          sock="-Isockets -Isockets/include -Iinc/lwip -include tests/socket_shim.h"
+          for f in dp/net/tcp.c dp/net/tcp_in.c dp/net/tcp_out.c dp/lwip/pbuf.c dp/lwip/inet_chksum.c \
+                   dp/lwip/ip4_addr.c tests/sim_api.c tests/sim_syscall.c tests/sim_timer.c tests/sim_dp.c; do
+            $CC $common $dp -c $f -o "''${f//\//_}.o"
+          done
+          for f in sockets/sock.c sockets/events.c sockets/epoll.c sockets/fd.c sockets/socket.c \
+                   tests/sim_kern.c tests/partial_recv.c; do
+            $CC $common $sock -c $f -o "''${f//\//_}.o"
+          done
+          $CC -fsanitize=address,undefined -no-pie -o partial_recv *.o $(pkg-config --libs libdpdk) -lm -lpthread
+          runHook postBuild
+        '';
+        doCheck = true;
+        checkPhase = ''
+          runHook preCheck
+          ASAN_OPTIONS=detect_leaks=0 ./partial_recv | tee partial_recv.log
+          runHook postCheck
+        '';
+        installPhase = ''
+          runHook preInstall
+          install -Dm644 partial_recv.log -t $out
+          runHook postInstall
+        '';
+      };
     };
 in
 {
