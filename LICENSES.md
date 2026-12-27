@@ -124,7 +124,7 @@ or hold parts of its code.
 
 | Tree | Files | From |
 |---|---|---|
-| `stacks/gvisor/upstream` | `pkg/**`; `stackbench/patches/` | generated from gVisor's templates by `stackbench/regenerate.py`; patches to gVisor |
+| `stacks/gvisor/upstream` | `pkg/**`, without `pkg/tcpip/transport/tcp/netstackbench_{fixed,original}.go`; `stackbench/patches/` | generated from gVisor's templates by `stackbench/regenerate.py`; patches to gVisor |
 | `stacks/iip` | `tests/rollback/` | patches to iip and iip-dpdk |
 | `stacks/ix` | `sockets/{log.c,log.h,mem.c,mempool.c,mempool.h,syscall.h,bsyscall.h}` | `libix/`, `dp/core/log.c`, `inc/ix/log.h` |
 | `benchmarks/h2o` | `lib/common/socket/evloop/socket_mux.c.h` | `lib/common/socket/evloop/epoll.c.h` |
