@@ -63,6 +63,10 @@ let
           runHook postInstall
         '';
         dontStrip = build_type != "Release";
+        # cargo names no directory for DPDK's libraries, and a program's own RUNPATH doesn't serve those of its libraries.
+        postFixup = ''
+          patchelf --set-rpath "${pkgs.lib.makeLibraryPath [ dpdk stdenv.cc.cc ]}" "$out/lib/libdemikernel.so"
+        '';
         passthru = {
           inherit dpdk;
           stackbenchBuild = libs.buildType.fixed {
