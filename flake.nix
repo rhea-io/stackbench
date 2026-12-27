@@ -238,7 +238,7 @@
         native = stacksFor null false;
         inherit (native) libs evalsync ix mtcp tas caladan seastar iip vpp fstack gvisor demikernel ntcpStack rdma;
 
-        fixedStacks = [ "fstack" "gvisor" "ix" "mtcp" "tas" ];
+        fixedStacks = [ "caladan" "fstack" "gvisor" "ix" "mtcp" "tas" ];
         fixedNames = map (stack: "${stack}-fixed") fixedStacks;
         # Everything a run builds, of one build type (libs.buildType: the run's
         # one switch, tests/run.py --build-type): the stacks, frameworks,
@@ -659,6 +659,8 @@
 
         checks.fstack-fixed = import ./tests/selftest/fstack-fixed.nix { inherit pkgs; inherit (release.lib) measuredPrograms; };
         checks.mtcp-fixed = import ./tests/selftest/mtcp-fixed.nix { inherit pkgs; inherit (release.lib) measuredPrograms; };
+        checks.caladan = release.lib.measuredPrograms.masstree.caladan.backendLibs.tests.faults;
+        checks.caladan-fixed = release.lib.measuredPrograms.masstree.caladan-fixed.backendLibs.tests.faults;
         # packages must contain only derivations (for nix flake check)
         packages = {
           workloads-table = pkgs.writeText "workloads.md" (lib.concatMapStrings table ([ "common" ] ++ apps));
