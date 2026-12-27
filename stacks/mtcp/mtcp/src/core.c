@@ -9,6 +9,9 @@
 #include <signal.h>
 #include <assert.h>
 #include <sched.h>
+#include <getopt.h>
+#include <stdbool.h>
+#include <arpa/inet.h>
 
 #include "cpu.h"
 #ifndef DISABLE_PSIO
@@ -82,6 +85,14 @@ static pthread_t ccp_recv_thread[MAX_CPUS] = {0};
 /*----------------------------------------------------------------------------*/
 static sem_t g_init_sem[MAX_CPUS];
 static int running[MAX_CPUS] = {0};
+/* Cold-path state survives both waiter timeout and native context teardown.
+ * Native contexts have one application owner; teardown consumes its handle. */
+static pthread_mutex_t shutdown_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t shutdown_cond = PTHREAD_COND_INITIALIZER;
+static struct {
+	int started;
+	int result;
+} shutdown_state[MAX_CPUS];
 /*----------------------------------------------------------------------------*/
 mtcp_sighandler_t app_signal_handler;
 static int sigint_cnt[MAX_CPUS] = {0};
@@ -487,6 +498,61 @@ FlushEpollEvents(mtcp_manager_t mtcp, uint32_t cur_ts)
 	pthread_mutex_unlock(&ep->epoll_lock);
 }
 /*----------------------------------------------------------------------------*/
+/* The sending direction is shut down and FIN follows the data accepted so
+ * far; after the peer's FIN, both directions are closed. */
+static void
+EnterFINState(mtcp_manager_t mtcp, tcp_stream *stream)
+{
+	if (stream->state == TCP_ST_ESTABLISHED) {
+		stream->state = TCP_ST_FIN_WAIT_1;
+		TRACE_STATE("Stream %d: TCP_ST_FIN_WAIT_1\n", stream->id);
+
+	} else if (stream->state == TCP_ST_CLOSE_WAIT) {
+		stream->state = TCP_ST_LAST_ACK;
+		TRACE_STATE("Stream %d: TCP_ST_LAST_ACK\n", stream->id);
+		RaiseCloseEvent(mtcp, stream);
+	}
+}
+/*----------------------------------------------------------------------------*/
+/* Application abort: reset a connection whose peer may still send or wait for
+ * data, as Linux does, else just retire the stream. */
+static void
+AbortStream(mtcp_manager_t mtcp, tcp_stream *stream, uint32_t cur_ts)
+{
+	struct tcp_send_vars *sndvar = stream->sndvar;
+
+	switch (stream->state) {
+	case TCP_ST_CLOSED:
+		break;
+
+	case TCP_ST_SYN_RCVD:
+	case TCP_ST_ESTABLISHED:
+	case TCP_ST_FIN_WAIT_1:
+	case TCP_ST_FIN_WAIT_2:
+	case TCP_ST_CLOSE_WAIT:
+		if (sndvar->on_control_list || sndvar->on_send_list ||
+				sndvar->on_ack_list) {
+			/* wait until all the queues are flushed */
+			sndvar->on_resetq_int = TRUE;
+			StreamInternalEnqueue(mtcp->resetq_int, stream);
+		} else {
+			stream->close_reason = TCP_ACTIVE_CLOSE;
+			stream->state = TCP_ST_CLOSED;
+			TRACE_STATE("Stream %d: TCP_ST_CLOSED\n", stream->id);
+			/* The control list sends RST, then destroys the stream. */
+			AddtoControlList(mtcp, stream, cur_ts);
+		}
+		return;
+
+	default:
+		stream->close_reason = TCP_ACTIVE_CLOSE;
+		stream->state = TCP_ST_CLOSED;
+		TRACE_STATE("Stream %d: TCP_ST_CLOSED\n", stream->id);
+		break;
+	}
+	DestroyTCPStream(mtcp, stream);
+}
+/*----------------------------------------------------------------------------*/
 static inline void 
 HandleApplicationCalls(mtcp_manager_t mtcp, uint32_t cur_ts)
 {
@@ -512,21 +578,23 @@ HandleApplicationCalls(mtcp_manager_t mtcp, uint32_t cur_ts)
 		EnqueueACK(mtcp, stream, cur_ts, ACK_OPT_AGGREGATE);
 	}
 
-	/* close handling */
+	/* shutdown, close and abort handling */
 	handled = delayed = 0;
 	control = send = ack = 0;
 	while ((stream = StreamDequeue(mtcp->closeq))) {
 		struct tcp_send_vars *sndvar = stream->sndvar;
+		uint8_t request = __atomic_exchange_n(&stream->app_req, 0,
+				__ATOMIC_ACQ_REL);
 		sndvar->on_closeq = FALSE;
-		
-		if (sndvar->sndbuf) {
-			sndvar->fss = sndvar->sndbuf->head_seq + sndvar->sndbuf->len;
-		} else {
-			sndvar->fss = stream->snd_nxt;
-		}
 
-		if (CONFIG.tcp_timeout > 0)
+		if ((request & (STREAM_REQ_CLOSE | STREAM_REQ_ABORT)) &&
+				CONFIG.tcp_timeout > 0)
 			RemoveFromTimeoutList(mtcp, stream);
+
+		if (request & STREAM_REQ_ABORT) {
+			AbortStream(mtcp, stream, cur_ts);
+			continue;
+		}
 
 		if (stream->have_reset) {
 			handled++;
@@ -535,11 +603,37 @@ HandleApplicationCalls(mtcp_manager_t mtcp, uint32_t cur_ts)
 				stream->state = TCP_ST_CLOSED;
 				TRACE_STATE("Stream %d: TCP_ST_CLOSED\n", stream->id);
 				DestroyTCPStream(mtcp, stream);
+			} else if (request & STREAM_REQ_CLOSE) {
+				DestroyTCPStream(mtcp, stream);
 			} else {
 				TRACE_ERROR("Stream already closed.\n");
 			}
+			continue;
+		}
 
-		} else if (sndvar->on_control_list) {
+		if (sndvar->fin_requested || (stream->state != TCP_ST_ESTABLISHED &&
+				stream->state != TCP_ST_CLOSE_WAIT)) {
+			if ((request & STREAM_REQ_CLOSE) &&
+					stream->state <= TCP_ST_SYN_RCVD) {
+				if (stream->state != TCP_ST_CLOSED) {
+					stream->close_reason = TCP_ACTIVE_CLOSE;
+					stream->state = TCP_ST_CLOSED;
+					TRACE_STATE("Stream %d: TCP_ST_CLOSED\n", stream->id);
+				}
+				DestroyTCPStream(mtcp, stream);
+			}
+			continue;
+		}
+
+		/* Shutdown or close: FIN after all data accepted so far. */
+		sndvar->fin_requested = TRUE;
+		if (sndvar->sndbuf) {
+			sndvar->fss = sndvar->sndbuf->head_seq + sndvar->sndbuf->len;
+		} else {
+			sndvar->fss = stream->snd_nxt;
+		}
+
+		if (sndvar->on_control_list) {
 			sndvar->on_closeq_int = TRUE;
 			StreamInternalEnqueue(mtcp->closeq_int, stream);
 			delayed++;
@@ -552,31 +646,15 @@ HandleApplicationCalls(mtcp_manager_t mtcp, uint32_t cur_ts)
 
 		} else if (sndvar->on_send_list || sndvar->on_ack_list) {
 			handled++;
-			if (stream->state == TCP_ST_ESTABLISHED) {
-				stream->state = TCP_ST_FIN_WAIT_1;
-				TRACE_STATE("Stream %d: TCP_ST_FIN_WAIT_1\n", stream->id);
-
-			} else if (stream->state == TCP_ST_CLOSE_WAIT) {
-				stream->state = TCP_ST_LAST_ACK;
-				TRACE_STATE("Stream %d: TCP_ST_LAST_ACK\n", stream->id);
-			}
+			EnterFINState(mtcp, stream);
 			stream->control_list_waiting = TRUE;
 
-		} else if (stream->state != TCP_ST_CLOSED) {
+		} else {
 			handled++;
-			if (stream->state == TCP_ST_ESTABLISHED) {
-				stream->state = TCP_ST_FIN_WAIT_1;
-				TRACE_STATE("Stream %d: TCP_ST_FIN_WAIT_1\n", stream->id);
-
-			} else if (stream->state == TCP_ST_CLOSE_WAIT) {
-				stream->state = TCP_ST_LAST_ACK;
-				TRACE_STATE("Stream %d: TCP_ST_LAST_ACK\n", stream->id);
-			}
+			EnterFINState(mtcp, stream);
 			//sndvar->rto = TCP_FIN_RTO;
 			//UpdateRetransmissionTimer(mtcp, stream, mtcp->cur_ts);
 			AddtoControlList(mtcp, stream, cur_ts);
-		} else {
-			TRACE_ERROR("Already closed connection!\n");
 		}
 	}
 	TRACE_ROUND("Handling close connections. cnt: %d\n", cnt);
@@ -589,21 +667,16 @@ HandleApplicationCalls(mtcp_manager_t mtcp, uint32_t cur_ts)
 		if (stream->sndvar->on_control_list) {
 			StreamInternalEnqueue(mtcp->closeq_int, stream);
 
-		} else if (stream->state != TCP_ST_CLOSED) {
+		} else if (stream->state != TCP_ST_CLOSED &&
+				!stream->sndvar->on_resetq_int) {
 			handled++;
 			stream->sndvar->on_closeq_int = FALSE;
-			if (stream->state == TCP_ST_ESTABLISHED) {
-				stream->state = TCP_ST_FIN_WAIT_1;
-				TRACE_STATE("Stream %d: TCP_ST_FIN_WAIT_1\n", stream->id);
-
-			} else if (stream->state == TCP_ST_CLOSE_WAIT) {
-				stream->state = TCP_ST_LAST_ACK;
-				TRACE_STATE("Stream %d: TCP_ST_LAST_ACK\n", stream->id);
-			}
+			EnterFINState(mtcp, stream);
 			AddtoControlList(mtcp, stream, cur_ts);
 		} else {
 			stream->sndvar->on_closeq_int = FALSE;
-			TRACE_ERROR("Already closed connection!\n");
+			if (stream->state == TCP_ST_CLOSED)
+				DestroyTCPStream(mtcp, stream);
 		}
 	}
 
@@ -648,8 +721,9 @@ HandleApplicationCalls(mtcp_manager_t mtcp, uint32_t cur_ts)
 	while (cnt++ < max_cnt) {
 		stream = StreamInternalDequeue(mtcp->resetq_int);
 		
-		if (stream->sndvar->on_control_list || 
-				stream->sndvar->on_send_list || stream->sndvar->on_ack_list) {
+		if (stream->state != TCP_ST_CLOSED &&
+				(stream->sndvar->on_control_list || 
+				stream->sndvar->on_send_list || stream->sndvar->on_ack_list)) {
 			/* wait until all the queues are flushed */
 			StreamInternalEnqueue(mtcp->resetq_int, stream);
 
@@ -662,7 +736,7 @@ HandleApplicationCalls(mtcp_manager_t mtcp, uint32_t cur_ts)
 				TRACE_STATE("Stream %d: TCP_ST_CLOSED\n", stream->id);
 				AddtoControlList(mtcp, stream, cur_ts);
 			} else {
-				TRACE_ERROR("Stream already closed.\n");
+				DestroyTCPStream(mtcp, stream);
 			}
 		}
 	}
@@ -760,6 +834,50 @@ InterruptApplication(mtcp_manager_t mtcp)
 	}
 }
 /*----------------------------------------------------------------------------*/
+/* Only the engine calls this, after application queues and TX submission. */
+static int
+PendingLocalCloses(mtcp_manager_t mtcp)
+{
+	tcp_stream *stream;
+	unsigned i;
+
+	if (!StreamQueueIsEmpty(mtcp->closeq) ||
+			!StreamQueueIsEmpty(mtcp->resetq) ||
+			!StreamQueueIsEmpty(mtcp->destroyq) ||
+			mtcp->closeq_int->count || mtcp->resetq_int->count)
+		return TRUE;
+	for (i = 0; i < mtcp->tcp_flow_table->bins; i++) {
+		TAILQ_FOREACH(stream, &mtcp->tcp_flow_table->ht_table[i], rcvvar->he_link) {
+			struct tcp_send_vars *snd = stream->sndvar;
+			if ((__atomic_load_n(&stream->app_req, __ATOMIC_ACQUIRE) &
+					STREAM_REQ_QUEUED) || snd->on_closeq_int ||
+					snd->on_resetq || snd->on_resetq_int ||
+					(stream->state == TCP_ST_CLOSED && snd->on_control_list))
+				return TRUE;
+			/* These states are entered only after the peer ACKs our FIN;
+			 * LAST_ACK instead removes the stream on that ACK. */
+			if (stream->state != TCP_ST_FIN_WAIT_2 &&
+					stream->state != TCP_ST_TIME_WAIT &&
+					(__atomic_load_n(&stream->closed, __ATOMIC_ACQUIRE) ||
+					stream->state == TCP_ST_FIN_WAIT_1 ||
+					stream->state == TCP_ST_CLOSING ||
+					stream->state == TCP_ST_LAST_ACK))
+				return TRUE;
+		}
+	}
+	return FALSE;
+}
+/*----------------------------------------------------------------------------*/
+static void
+CompleteShutdown(struct mtcp_thread_context *ctx, int error)
+{
+	pthread_mutex_lock(&shutdown_lock);
+	shutdown_state[ctx->cpu].result = ctx->exit ? ECANCELED :
+			(ctx->drain_error ? ctx->drain_error : error);
+	pthread_cond_broadcast(&shutdown_cond);
+	pthread_mutex_unlock(&shutdown_lock);
+}
+/*----------------------------------------------------------------------------*/
 static void 
 RunMainLoop(struct mtcp_thread_context *ctx)
 {
@@ -770,6 +888,8 @@ RunMainLoop(struct mtcp_thread_context *ctx)
 	struct timeval cur_ts = {0};
 	uint32_t ts, ts_prev;
 	int thresh;
+	int shutdown_seen = FALSE;
+	int drain_reported = FALSE;
 
 	gettimeofday(&cur_ts, NULL);
 	TRACE_DBG("CPU %d: mtcp thread running.\n", ctx->cpu);
@@ -783,6 +903,16 @@ RunMainLoop(struct mtcp_thread_context *ctx)
 		gettimeofday(&cur_ts, NULL);
 		ts = TIMEVAL_TO_TS(&cur_ts);
 		mtcp->cur_ts = ts;
+
+		if (ctx->done) {
+			if (!shutdown_seen) {
+				shutdown_seen = TRUE;
+			} else if (!drain_reported && !PendingLocalCloses(mtcp)) {
+				/* The previous iteration submitted TX after processing closes. */
+				CompleteShutdown(ctx, 0);
+				drain_reported = TRUE;
+			}
+		}
 
 		for (rx_inf = 0; rx_inf < CONFIG.eths_num; rx_inf++) {
 
@@ -865,6 +995,15 @@ RunMainLoop(struct mtcp_thread_context *ctx)
 			InterruptApplication(mtcp);
 		}
 	}
+
+	if (!ctx->exit) {
+		/* Also flush when shutdown began with no flows. */
+		WritePacketsToChunks(mtcp, ts);
+		for (tx_inf = 0; tx_inf < CONFIG.eths_num; tx_inf++)
+			mtcp->iom->send_pkts(ctx, tx_inf);
+	}
+	CompleteShutdown(ctx, ctx->exit ? ECANCELED :
+			(PendingLocalCloses(mtcp) ? EIO : 0));
 
 #if TESTING
 	DestroyRemainingFlows(mtcp);
@@ -1217,7 +1356,11 @@ MTCPRunThread(void *arg)
 	SQ_LOCK_INIT(&ctx->destroyq_lock, "ctx->destroyq_lock", exit(-1));
 
 	/* remember this context pointer for signal processing */
+	pthread_mutex_lock(&shutdown_lock);
+	shutdown_state[cpu].started = TRUE;
+	shutdown_state[cpu].result = EINPROGRESS;
 	g_pctx[cpu] = ctx;
+	pthread_mutex_unlock(&shutdown_lock);
 	/* Do not fault in DPDK's unused virtual-address reservations. */
 	if (mlockall(MCL_CURRENT | MCL_ONFAULT) != 0)
 		perror("mlockall");
@@ -1274,6 +1417,24 @@ int MTCPDPDKRunThread(void *arg)
 }
 #endif
 /*----------------------------------------------------------------------------*/
+mctx_t
+mtcp_fetch_context(int cpu)
+{
+	mctx_t mctx;
+
+	if (cpu < 0 || cpu >= MAX_CPUS || g_logctx[cpu] == NULL) {
+		TRACE_ERROR("%s has not been initialized!\n", __FUNCTION__);
+		return NULL;
+	}
+
+	mctx = (mctx_t)calloc(1, sizeof(struct mtcp_context));
+	if (!mctx)
+		return NULL;
+	mctx->cpu = cpu;
+
+	return mctx;
+}
+/*----------------------------------------------------------------------------*/
 mctx_t 
 mtcp_create_context(int cpu)
 {
@@ -1289,9 +1450,7 @@ mtcp_create_context(int cpu)
 
         /* check if mtcp_create_context() was already initialized */
         if (g_logctx[cpu] != NULL) {
-                TRACE_ERROR("%s was already initialized before!\n",
-                            __FUNCTION__);
-                return NULL;
+                return mtcp_fetch_context(cpu);
         }
 
 	ret = sem_init(&g_init_sem[cpu], 0, 0);
@@ -1387,10 +1546,63 @@ mtcp_create_context(int cpu)
 void
 mtcp_destroy_context(mctx_t mctx)
 {
-  	struct mtcp_thread_context *ctx = g_pctx[mctx->cpu];
-  	if (ctx != NULL)
-    		ctx->done = 1;
+	pthread_mutex_lock(&shutdown_lock);
+	struct mtcp_thread_context *ctx = g_pctx[mctx->cpu];
+	if (ctx != NULL)
+		ctx->done = 1;
+	pthread_mutex_unlock(&shutdown_lock);
 	free(mctx);
+}
+/*----------------------------------------------------------------------------*/
+int
+mtcp_destroy_context_wait(mctx_t mctx, unsigned timeout_ms)
+{
+	struct mtcp_thread_context *ctx;
+	struct timespec deadline = {0};
+	int cpu, error = 0;
+
+	if (!mctx || !timeout_ms || mctx->cpu < 0 || mctx->cpu >= MAX_CPUS) {
+		errno = EINVAL;
+		return -1;
+	}
+	cpu = mctx->cpu;
+	if (clock_gettime(CLOCK_MONOTONIC, &deadline) < 0)
+		error = errno;
+	deadline.tv_sec += timeout_ms / 1000;
+	deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000;
+	if (deadline.tv_nsec >= 1000000000) {
+		deadline.tv_sec++;
+		deadline.tv_nsec -= 1000000000;
+	}
+
+	pthread_mutex_lock(&shutdown_lock);
+	ctx = g_pctx[cpu];
+	if (!shutdown_state[cpu].started) {
+		pthread_mutex_unlock(&shutdown_lock);
+		errno = EINVAL;
+		return -1;
+	}
+	if (ctx) {
+		ctx->done = 1;
+		if (pthread_equal(pthread_self(), ctx->thread))
+			error = EDEADLK;
+	}
+	while (!error && shutdown_state[cpu].result == EINPROGRESS) {
+		error = pthread_cond_clockwait(&shutdown_cond, &shutdown_lock,
+				CLOCK_MONOTONIC, &deadline);
+	}
+	if (!error)
+		error = shutdown_state[cpu].result;
+	/* Force-exit is never evidence of a successful drain. */
+	if (g_pctx[cpu] && g_pctx[cpu]->exit)
+		error = ECANCELED;
+	pthread_mutex_unlock(&shutdown_lock);
+	free(mctx);
+	if (error) {
+		errno = error;
+		return -1;
+	}
+	return 0;
 }
 /*----------------------------------------------------------------------------*/
 void 
@@ -1510,12 +1722,17 @@ mtcp_free_context(mctx_t mctx)
 
 	//TRACE_INFO("MTCP thread %d destroyed.\n", mctx->cpu);
 	mtcp->iom->destroy_handle(ctx);
+	pthread_mutex_lock(&shutdown_lock);
+	if (ctx->exit)
+		shutdown_state[mctx->cpu].result = ECANCELED;
+	g_pctx[mctx->cpu] = NULL;
+	pthread_cond_broadcast(&shutdown_cond);
 	free(ctx);
+	pthread_mutex_unlock(&shutdown_lock);
 	if (g_logctx[mctx->cpu]) {
 		free(g_logctx[mctx->cpu]);
 		g_logctx[mctx->cpu] = NULL;
 	}
-	g_pctx[mctx->cpu] = NULL;
 }
 /*----------------------------------------------------------------------------*/
 mtcp_sighandler_t 
@@ -1534,6 +1751,30 @@ mtcp_register_signal(int signum, mtcp_sighandler_t handler)
 	}
 
 	return prev;
+}
+/*----------------------------------------------------------------------------*/
+int
+mtcp_getcpu(mctx_t mctx)
+{
+	return whichCoreID(mctx->cpu);
+}
+/*----------------------------------------------------------------------------*/
+int
+mtcp_getcpu_index(mctx_t mctx)
+{
+	return mctx->cpu;
+}
+/*----------------------------------------------------------------------------*/
+int
+mtcp_set_port_affinity(int core, int16_t port)
+{
+#ifndef DISABLE_DPDK
+	return dpdk_dev_port_affinity(core, htons(port));
+#else
+	UNUSED(core);
+	UNUSED(port);
+	return -1;
+#endif
 }
 /*----------------------------------------------------------------------------*/
 int 
@@ -1584,8 +1825,56 @@ mtcp_setconf(const struct mtcp_conf *conf)
 }
 
 /*----------------------------------------------------------------------------*/
+static int
+mtcp_parsearg(int argc, char *argv[], struct mtcp_arg *config)
+{
+	int c;
+	int option_index = 0;
+
+	static struct option long_options[] = {
+		{"arp-config", 1, NULL, 0},
+		{"mtcp-config", 1, NULL, 0},
+		{"route-config", 1, NULL, 0},
+		{NULL, 0, NULL, 0}
+	};
+	static const char *optstring = "";
+
+	optind = 0;
+	while (true) {
+		c = getopt_long(argc, argv, optstring, long_options, &option_index);
+		if (c == -1)
+			break;
+		if (c != 0) {
+			perror("unrecognized argument");
+		}
+		switch (option_index) {
+			case 0:
+				config->arp_file = optarg;
+				break;
+			case 1:
+				config->config_file = optarg;
+				break;
+			case 2:
+				config->route_file = optarg;
+				break;
+			default:
+				break;
+		}
+	}
+
+	return 0;
+}
+/*----------------------------------------------------------------------------*/
+int
+mtcp_init_main(int argc, char *argv[])
+{
+	struct mtcp_arg config = {0};
+	mtcp_parsearg(argc, argv, &config);
+	return mtcp_init(config.config_file, config.arp_file, config.route_file);
+}
+/*----------------------------------------------------------------------------*/
 int 
-mtcp_init(const char *config_file)
+mtcp_init(const char *config_file, const char *arp_file, const char *route_file)
 {
 	int i;
 	int ret;
@@ -1637,14 +1926,14 @@ mtcp_init(const char *config_file)
 	
 	PrintInterfaceInfo();
 
-	ret = SetRoutingTable();
+	ret = SetRoutingTable(route_file);
 	if (ret) {
 		TRACE_CONFIG("Error occured while loading routing table.\n");
 		return -1;
 	}
 	PrintRoutingTable();
 
-	LoadARPTable();
+	LoadARPTable(arp_file);
 	PrintARPTable();
 
 	if (signal(SIGUSR1, HandleSignal) == SIG_ERR) {

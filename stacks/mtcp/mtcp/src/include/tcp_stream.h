@@ -134,7 +134,8 @@ struct tcp_send_vars
 	uint8_t on_closeq_int:1, 
 			on_resetq_int:1, 
 			is_fin_sent:1, 
-			is_fin_ackd:1;
+			is_fin_ackd:1,
+			fin_requested:1;	/* FIN scheduled after the data accepted so far */
 
 	TAILQ_ENTRY(tcp_stream) control_link;
 	TAILQ_ENTRY(tcp_stream) send_link;
@@ -160,9 +161,21 @@ struct tcp_send_vars
 #endif
 };
 
+/* Application requests carried by one closeq entry. The application sets its
+ * bit and QUEUED in one atomic operation and enqueues only if QUEUED was clear;
+ * the engine takes every bit at dequeue. */
+enum stream_request
+{
+	STREAM_REQ_QUEUED	= 0x01,
+	STREAM_REQ_SHUT_WR	= 0x02,
+	STREAM_REQ_CLOSE	= 0x04,
+	STREAM_REQ_ABORT	= 0x08,
+};
+
 typedef struct tcp_stream
 {
 	socket_map_t socket;
+	uint8_t app_req;		/* enum stream_request bits, atomic */
 
 	uint32_t id:24, 
 			 stream_type:8;
@@ -248,6 +261,23 @@ RaiseCloseEvent(mtcp_manager_t mtcp, tcp_stream *stream);
 
 extern inline void 
 RaiseErrorEvent(mtcp_manager_t mtcp, tcp_stream *stream);
+
+/* Application side of the closeq handoff; -1 only if closeq is full. */
+static inline int
+SubmitStreamRequest(mtcp_manager_t mtcp, tcp_stream *stream, uint8_t request)
+{
+	int ret;
+
+	if (__atomic_fetch_or(&stream->app_req, request | STREAM_REQ_QUEUED,
+			__ATOMIC_ACQ_REL) & STREAM_REQ_QUEUED)
+		return 0;
+	SQ_LOCK(&mtcp->ctx->close_lock);
+	stream->sndvar->on_closeq = TRUE;
+	ret = StreamEnqueue(mtcp->closeq, stream);
+	mtcp->wakeup_flag = TRUE;
+	SQ_UNLOCK(&mtcp->ctx->close_lock);
+	return ret;
+}
 
 tcp_stream *
 CreateTCPStream(mtcp_manager_t mtcp, socket_map_t socket, int type, 

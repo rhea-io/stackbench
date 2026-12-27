@@ -189,7 +189,7 @@ EnrollRouteTableEntry(char *optstr)
 }
 /*----------------------------------------------------------------------------*/
 int 
-SetRoutingTableFromFile() 
+SetRoutingTableFromFile(const char *path) 
 {
 #define ROUTES "ROUTES"
 
@@ -197,9 +197,11 @@ SetRoutingTableFromFile()
 	char optstr[MAX_OPTLINE_LEN];
 	int i;
 
-	TRACE_CONFIG("Loading routing configurations from : %s\n", route_file);
+	if (!path)
+		path = route_file;
+	TRACE_CONFIG("Loading routing configurations from : %s\n", path);
 
-	fc = fopen(route_file, "r");
+	fc = fopen(path, "r");
 	if (fc == NULL) {
 		perror("fopen");
 		TRACE_CONFIG("Skip loading static routing table\n");
@@ -238,7 +240,7 @@ SetRoutingTableFromFile()
 				else {
 					TRACE_ERROR("Default gateway settings in %s should "
 						    "always come as last entry!\n",
-						    route_file);
+						    path);
 					exit(EXIT_FAILURE);
 				}	
 			}
@@ -324,7 +326,7 @@ ParseIPAddress(uint32_t *ip_addr, char *ip_str)
 }
 /*----------------------------------------------------------------------------*/
 int
-SetRoutingTable() 
+SetRoutingTable(const char *path) 
 {
 	int i, ridx;
 	unsigned int c;
@@ -354,7 +356,7 @@ SetRoutingTable()
 	}
 
 	/* set additional routing table */
-	SetRoutingTableFromFile();
+	SetRoutingTableFromFile(path);
 
 	return 0;
 }
@@ -453,7 +455,7 @@ EnrollARPTableEntry(char *optstr)
 }
 /*----------------------------------------------------------------------------*/
 int 
-LoadARPTable()
+LoadARPTable(const char *path)
 {
 #define ARP_ENTRY "ARP_ENTRY"
 
@@ -462,11 +464,13 @@ LoadARPTable()
 	int numEntry = 0;
 	int hasNumEntry = 0;
 
-	TRACE_CONFIG("Loading ARP table from : %s\n", arp_file);
+	if (!path)
+		path = arp_file;
+	TRACE_CONFIG("Loading ARP table from : %s\n", path);
 
 	InitARPTable();
 
-	fc = fopen(arp_file, "r");
+	fc = fopen(path, "r");
 	if (fc == NULL) {
 		perror("fopen");
 		TRACE_CONFIG("Skip loading static ARP table\n");

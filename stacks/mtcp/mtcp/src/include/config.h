@@ -26,10 +26,10 @@ SetInterfaceInfo();
 
 /* set configurations from the files */
 int 
-SetRoutingTable();
+SetRoutingTable(const char *route_file);
 
 int 
-LoadARPTable();
+LoadARPTable(const char *arp_file);
 
 /* print setted configuration */
 void 

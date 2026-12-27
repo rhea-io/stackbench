@@ -115,6 +115,14 @@ GetSocketError(socket_map_t socket, void *optval, socklen_t *optlen)
 }
 /*----------------------------------------------------------------------------*/
 int
+mtcp_remote_getsockname(int core, int sockfd, struct sockaddr *addr,
+		 socklen_t *addrlen)
+{
+	struct mtcp_context ctx = {core};
+	return mtcp_getsockname(&ctx, sockfd, addr, addrlen);
+}
+/*----------------------------------------------------------------------------*/
+int
 mtcp_getsockname(mctx_t mctx, int sockid, struct sockaddr *addr,
 		 socklen_t *addrlen)
 {
@@ -289,7 +297,44 @@ mtcp_setsockopt(mctx_t mctx, int sockid, int level,
 		return -1;
 	}
 
+	if ((level == SOL_SOCKET) && (optname == SO_LINGER) &&
+			(socket->socktype == MTCP_SOCK_STREAM)) {
+		if (optlen >= sizeof(struct linger) && optval) {
+			const struct linger *l = (const struct linger *)optval;
+			if (l->l_onoff) {
+				mtcp->smap[sockid].opts |= MTCP_ABORT_ON_CLOSE;
+			} else {
+				mtcp->smap[sockid].opts &= ~MTCP_ABORT_ON_CLOSE;
+			}
+		}
+	}
+
 	return 0;
+}
+/*----------------------------------------------------------------------------*/
+int
+mtcp_getsock_abort(mctx_t mctx, int sockid)
+{
+	mtcp_manager_t mtcp;
+
+	mtcp = GetMTCPManager(mctx);
+	if (!mtcp) {
+		return -1;
+	}
+
+	if (sockid < 0 || sockid >= CONFIG.max_concurrency) {
+		TRACE_API("Socket id %d out of range.\n", sockid);
+		errno = EBADF;
+		return -1;
+	}
+
+	if (mtcp->smap[sockid].socktype == MTCP_SOCK_UNUSED) {
+		TRACE_API("Invalid socket id: %d\n", sockid);
+		errno = EBADF;
+		return -1;
+	}
+
+	return !!(mtcp->smap[sockid].opts & MTCP_ABORT_ON_CLOSE);
 }
 /*----------------------------------------------------------------------------*/
 int 
@@ -317,6 +362,31 @@ mtcp_setsock_nonblock(mctx_t mctx, int sockid)
 	mtcp->smap[sockid].opts |= MTCP_NONBLOCK;
 
 	return 0;
+}
+/*----------------------------------------------------------------------------*/
+int
+mtcp_getsock_nonblock(mctx_t mctx, int sockid)
+{
+	mtcp_manager_t mtcp;
+
+	mtcp = GetMTCPManager(mctx);
+	if (!mtcp) {
+		return -1;
+	}
+
+	if (sockid < 0 || sockid >= CONFIG.max_concurrency) {
+		TRACE_API("Socket id %d out of range.\n", sockid);
+		errno = EBADF;
+		return -1;
+	}
+
+	if (mtcp->smap[sockid].socktype == MTCP_SOCK_UNUSED) {
+		TRACE_API("Invalid socket id: %d\n", sockid);
+		errno = EBADF;
+		return -1;
+	}
+
+	return !!(mtcp->smap[sockid].opts & MTCP_NONBLOCK);
 }
 /*----------------------------------------------------------------------------*/
 int 
@@ -868,48 +938,18 @@ CloseStreamSocket(mctx_t mctx, int sockid)
 		return -1;
 	}
 
-	if (cur_stream->closed) {
+	if (__atomic_load_n(&cur_stream->closed, __ATOMIC_ACQUIRE)) {
 		TRACE_API("Socket %d (Stream %u): already closed stream\n", 
 				sockid, cur_stream->id);
 		return 0;
 	}
-	cur_stream->closed = TRUE;
+	__atomic_store_n(&cur_stream->closed, TRUE, __ATOMIC_RELEASE);
 		
 	TRACE_API("Stream %d: closing the stream.\n", cur_stream->id);
 
-	cur_stream->socket = NULL;
+	__atomic_store_n(&cur_stream->socket, NULL, __ATOMIC_RELEASE);
 
-	if (cur_stream->state == TCP_ST_CLOSED) {
-		TRACE_API("Stream %d at TCP_ST_CLOSED. destroying the stream.\n", 
-				cur_stream->id);
-		SQ_LOCK(&mtcp->ctx->destroyq_lock);
-		StreamEnqueue(mtcp->destroyq, cur_stream);
-		mtcp->wakeup_flag = TRUE;
-		SQ_UNLOCK(&mtcp->ctx->destroyq_lock);
-		return 0;
-
-	} else if (cur_stream->state == TCP_ST_SYN_SENT) {
-#if 1
-		SQ_LOCK(&mtcp->ctx->destroyq_lock);
-		StreamEnqueue(mtcp->destroyq, cur_stream);
-		SQ_UNLOCK(&mtcp->ctx->destroyq_lock);
-		mtcp->wakeup_flag = TRUE;
-#endif
-		return -1;
-
-	} else if (cur_stream->state != TCP_ST_ESTABLISHED && 
-			cur_stream->state != TCP_ST_CLOSE_WAIT) {
-		TRACE_API("Stream %d at state %s\n", 
-				cur_stream->id, TCPStateToString(cur_stream));
-		errno = EBADF;
-		return -1;
-	}
-	
-	SQ_LOCK(&mtcp->ctx->close_lock);
-	cur_stream->sndvar->on_closeq = TRUE;
-	ret = StreamEnqueue(mtcp->closeq, cur_stream);
-	mtcp->wakeup_flag = TRUE;
-	SQ_UNLOCK(&mtcp->ctx->close_lock);
+	ret = SubmitStreamRequest(mtcp, cur_stream, STREAM_REQ_CLOSE);
 
 	if (ret < 0) {
 		TRACE_ERROR("(NEVER HAPPEN) Failed to enqueue the stream to close.\n");
@@ -1046,56 +1086,90 @@ mtcp_abort(mctx_t mctx, int sockid)
 	}
 
 	TRACE_API("Socket %d: mtcp_abort()\n", sockid);
-	
+
+	/* As close, but the engine resets a connection the peer may still use. */
+	__atomic_store_n(&cur_stream->closed, TRUE, __ATOMIC_RELEASE);
+	__atomic_store_n(&cur_stream->socket, NULL, __ATOMIC_RELEASE);
+	ret = SubmitStreamRequest(mtcp, cur_stream, STREAM_REQ_ABORT);
 	FreeSocket(mctx, sockid, FALSE);
-	cur_stream->socket = NULL;
-
-	if (cur_stream->state == TCP_ST_CLOSED) {
-		TRACE_API("Stream %d: connection already reset.\n", sockid);
-		return ERROR;
-
-	} else if (cur_stream->state == TCP_ST_SYN_SENT) {
-		/* TODO: this should notify event failure to all 
-		   previous read() or write() calls */
-		cur_stream->state = TCP_ST_CLOSED;
-		cur_stream->close_reason = TCP_ACTIVE_CLOSE;
-		SQ_LOCK(&mtcp->ctx->destroyq_lock);
-		StreamEnqueue(mtcp->destroyq, cur_stream);
-		SQ_UNLOCK(&mtcp->ctx->destroyq_lock);
-		mtcp->wakeup_flag = TRUE;
-		return 0;
-
-	} else if (cur_stream->state == TCP_ST_CLOSING || 
-			cur_stream->state == TCP_ST_LAST_ACK || 
-			cur_stream->state == TCP_ST_TIME_WAIT) {
-		cur_stream->state = TCP_ST_CLOSED;
-		cur_stream->close_reason = TCP_ACTIVE_CLOSE;
-		SQ_LOCK(&mtcp->ctx->destroyq_lock);
-		StreamEnqueue(mtcp->destroyq, cur_stream);
-		SQ_UNLOCK(&mtcp->ctx->destroyq_lock);
-		mtcp->wakeup_flag = TRUE;
-		return 0;
-	}
-
-	/* the stream structure will be destroyed after sending RST */
-	if (cur_stream->sndvar->on_resetq) {
-		TRACE_ERROR("Stream %d: calling mtcp_abort() "
-				"when in reset queue.\n", sockid);
-		errno = ECONNRESET;
-		return -1;
-	}
-	SQ_LOCK(&mtcp->ctx->reset_lock);
-	cur_stream->sndvar->on_resetq = TRUE;
-	ret = StreamEnqueue(mtcp->resetq, cur_stream);
-	SQ_UNLOCK(&mtcp->ctx->reset_lock);
-	mtcp->wakeup_flag = TRUE;
 
 	if (ret < 0) {
-		TRACE_ERROR("(NEVER HAPPEN) Failed to enqueue the stream to close.\n");
+		TRACE_ERROR("(NEVER HAPPEN) Failed to enqueue the stream to abort.\n");
 		errno = EAGAIN;
 		return -1;
 	}
 
+	return 0;
+}
+/*----------------------------------------------------------------------------*/
+int
+mtcp_shutdown(mctx_t mctx, int sockid, int how)
+{
+	mtcp_manager_t mtcp;
+	socket_map_t socket;
+	tcp_stream *cur_stream;
+
+	mtcp = GetMTCPManager(mctx);
+	if (!mtcp) {
+		return -1;
+	}
+
+	if (sockid < 0 || sockid >= CONFIG.max_concurrency) {
+		TRACE_API("Socket id %d out of range.\n", sockid);
+		errno = EBADF;
+		return -1;
+	}
+
+	socket = &mtcp->smap[sockid];
+	if (socket->socktype == MTCP_SOCK_UNUSED) {
+		TRACE_API("Invalid socket id: %d\n", sockid);
+		errno = EBADF;
+		return -1;
+	}
+
+	if (socket->socktype != MTCP_SOCK_STREAM &&
+			socket->socktype != MTCP_SOCK_LISTENER) {
+		TRACE_API("Not a TCP socket. id: %d\n", sockid);
+		errno = ENOTSOCK;
+		return -1;
+	}
+
+	if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	/* Only write half-close is implemented. */
+	if (how != SHUT_WR) {
+		errno = EOPNOTSUPP;
+		return -1;
+	}
+
+	cur_stream = socket->socktype == MTCP_SOCK_STREAM ? socket->stream : NULL;
+	if (!cur_stream || cur_stream->state < TCP_ST_ESTABLISHED) {
+		/* Not connected yet, a listener, or reset/refused (CLOSED). */
+		errno = ENOTCONN;
+		return -1;
+	}
+
+	if (socket->opts & MTCP_SHUT_WR)
+		return 0;
+
+	/* Writes fail from now on; the engine sends FIN after the data they
+	 * already queued. */
+	socket->opts |= MTCP_SHUT_WR;
+	if (SubmitStreamRequest(mtcp, cur_stream, STREAM_REQ_SHUT_WR) < 0) {
+		TRACE_ERROR("(NEVER HAPPEN) Failed to enqueue the stream to shut down.\n");
+		errno = EAGAIN;
+		return -1;
+	}
+	/* As on Linux, the socket is writable from now on, even with a full send
+	 * buffer: report it now, edge- or level-triggered. */
+	if (socket->epoll & MTCP_EPOLLOUT)
+		AddEpollEvent(mtcp->ep, USR_SHADOW_EVENT_QUEUE, socket,
+				MTCP_EPOLLOUT);
+
+	TRACE_API("Stream %d: sending direction shut down.\n", cur_stream->id);
 	return 0;
 }
 /*----------------------------------------------------------------------------*/
@@ -1498,6 +1572,11 @@ mtcp_write(mctx_t mctx, int sockid, const char *buf, size_t len)
 		return -1;
 	}
 	
+	if (socket->opts & MTCP_SHUT_WR) {
+		errno = EPIPE;
+		return -1;
+	}
+
 	cur_stream = socket->stream;
 	if (!cur_stream || 
 			!(cur_stream->state == TCP_ST_ESTABLISHED || 
@@ -1605,6 +1684,11 @@ mtcp_writev(mctx_t mctx, int sockid, const struct iovec *iov, int numIOV)
 		return -1;
 	}
 	
+	if (socket->opts & MTCP_SHUT_WR) {
+		errno = EPIPE;
+		return -1;
+	}
+
 	cur_stream = socket->stream;
 	if (!cur_stream || 
 			!(cur_stream->state == TCP_ST_ESTABLISHED || 

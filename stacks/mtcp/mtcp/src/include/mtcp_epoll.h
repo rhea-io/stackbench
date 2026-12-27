@@ -36,7 +36,10 @@ enum mtcp_event_type
 typedef union mtcp_epoll_data
 {
 	void *ptr;
-	int sockid;
+	union {
+		int fd;
+		int sockid;
+	};
 	uint32_t u32;
 	uint64_t u64;
 } mtcp_epoll_data_t;

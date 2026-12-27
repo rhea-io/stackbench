@@ -42,8 +42,11 @@ struct mtcp_conf
 
 typedef struct mtcp_context *mctx_t;
 
-int 
-mtcp_init(const char *config_file);
+int
+mtcp_init_main(int argc, char *argv[]);
+
+int
+mtcp_init(const char *config_file, const char *arp_file, const char *route_file);
 
 void 
 mtcp_destroy();
@@ -57,16 +60,35 @@ mtcp_setconf(const struct mtcp_conf *conf);
 int 
 mtcp_core_affinitize(int cpu);
 
+mctx_t
+mtcp_fetch_context(int cpu);
+
 mctx_t 
 mtcp_create_context(int cpu);
 
 void 
 mtcp_destroy_context(mctx_t mctx);
 
+/* Consume a valid context, waiting only for pending local closes, not peer FIN.
+ * Returns 0 after drain, or -1/errno (ETIMEDOUT, ECANCELED on force-exit).
+ * Invalid arguments (including timeout_ms == 0) leave the handle untouched.
+ * Already-stopped contexts return their recorded drain result. */
+int
+mtcp_destroy_context_wait(mctx_t mctx, unsigned timeout_ms);
+
 typedef void (*mtcp_sighandler_t)(int);
 
 mtcp_sighandler_t 
 mtcp_register_signal(int signum, mtcp_sighandler_t handler);
+
+int
+mtcp_getcpu(mctx_t mctx);
+
+int
+mtcp_getcpu_index(mctx_t mctx);
+
+int
+mtcp_set_port_affinity(int core, int16_t port);
 
 int 
 mtcp_pipe(mctx_t mctx, int pipeid[2]);
@@ -81,6 +103,9 @@ mtcp_setsockopt(mctx_t mctx, int sockid, int level,
 
 int 
 mtcp_setsock_nonblock(mctx_t mctx, int sockid);
+
+int
+mtcp_getsock_nonblock(mctx_t mctx, int sockid);
 
 /* mtcp_socket_ioctl: similar to ioctl, 
    but only FIONREAD is supported currently */
@@ -111,6 +136,18 @@ mtcp_connect(mctx_t mctx, int sockid,
 int 
 mtcp_close(mctx_t mctx, int sockid);
 
+int
+mtcp_getsock_abort(mctx_t mctx, int sockid);
+
+int
+mtcp_abort(mctx_t mctx, int sockid);
+
+/* TCP write half-close: how must be SHUT_WR (SHUT_RD and SHUT_RDWR fail with
+ * EOPNOTSUPP). FIN follows all data accepted for sending, later writes fail
+ * with EPIPE, and received data stays readable until the peer's FIN. */
+int
+mtcp_shutdown(mctx_t mctx, int sockid, int how);
+
 /** Returns the current address to which the socket sockfd is bound
  * @param [in] mctx: mtcp context
  * @param [in] addr: address buffer to be filled
@@ -119,6 +156,9 @@ mtcp_close(mctx_t mctx, int sockid);
  */
 int
 mtcp_getsockname(mctx_t mctx, int sock, struct sockaddr *addr, socklen_t *addrlen);
+
+int
+mtcp_remote_getsockname(int core, int sockfd, struct sockaddr *addr, socklen_t *addrlen);
 	
 int
 mtcp_getpeername(mctx_t mctx, int sockid, struct sockaddr *addr,

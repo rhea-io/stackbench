@@ -8,7 +8,9 @@
 enum socket_opts
 {
 	MTCP_NONBLOCK		= 0x01,
-	MTCP_ADDR_BIND		= 0x02, 
+	MTCP_ADDR_BIND		= 0x02,
+	MTCP_ABORT_ON_CLOSE	= 0x04,
+	MTCP_SHUT_WR		= 0x08,
 };
 /*----------------------------------------------------------------------------*/
 struct socket_map

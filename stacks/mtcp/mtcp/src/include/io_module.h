@@ -103,6 +103,10 @@ extern struct ps_device devices[MAX_DEVICES];
 
 /* registered dpdk context */
 extern io_module_func dpdk_module_func;
+#ifndef DISABLE_DPDK
+int
+dpdk_dev_port_affinity(int core, int16_t port);
+#endif
 
 /* registered netmap context */
 extern io_module_func netmap_module_func;

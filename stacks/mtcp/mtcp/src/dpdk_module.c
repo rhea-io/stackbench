@@ -13,6 +13,7 @@
 #include <rte_common.h>
 /* for rte_eth_rxconf */
 #include <rte_ethdev.h>
+#include <rte_flow.h>
 /* for delay funcs */
 #include <rte_cycles.h>
 #include <rte_errno.h>
@@ -643,6 +644,62 @@ check_all_ports_link_status(uint8_t port_num, uint32_t port_mask)
 			printf("done\n");
 		}
 	}
+}
+/*----------------------------------------------------------------------------*/
+int
+dpdk_dev_port_affinity(int core, int16_t port)
+{
+	struct rte_flow_attr attr = {};
+	struct rte_flow_item pattern_chain[3] = {};
+	struct rte_flow_action action_chain[3] = {};
+	struct rte_flow *flow;
+	struct rte_flow_action_queue queue_action;
+	struct rte_flow_error error;
+
+	fprintf(stderr, "direct traffic to port %d to core %d only\n", RTE_LE16(port), core);
+
+	attr.group = 0;
+	attr.ingress = 1;
+	attr.egress = 0;
+	attr.transfer = 0;
+	attr.priority = 1;
+
+	pattern_chain[0].type = RTE_FLOW_ITEM_TYPE_IPV4;
+	pattern_chain[0].spec = NULL;
+	pattern_chain[0].mask = NULL;
+
+	struct rte_flow_item_tcp tcp_spec = {};
+	struct rte_flow_item_tcp tcp_mask = {};
+	tcp_spec.hdr.dst_port = port;
+	tcp_mask.hdr.dst_port = RTE_BE16(0xFFFF);
+	pattern_chain[1].type = RTE_FLOW_ITEM_TYPE_TCP;
+	pattern_chain[1].spec = &tcp_spec;
+	pattern_chain[1].mask = &tcp_mask;
+
+	pattern_chain[2].type = RTE_FLOW_ITEM_TYPE_END;
+	pattern_chain[2].spec = NULL;
+	pattern_chain[2].mask = NULL;
+
+	// XXX: assume that each core is assigned a queue id identical to its core id.
+	queue_action.index = core;
+	action_chain[0].type = RTE_FLOW_ACTION_TYPE_QUEUE;
+	action_chain[0].conf = &queue_action;
+
+	action_chain[1].type = RTE_FLOW_ACTION_TYPE_END;
+	action_chain[1].conf = NULL;
+
+	if (rte_flow_validate(0, &attr, pattern_chain, action_chain, &error)) {
+		fprintf(stderr, "flow rule validation error due to %s. rte_flow reports: %d and complains: %s\n", rte_strerror(rte_errno), error.type, error.message);
+		perror("");
+	}
+
+	flow = rte_flow_create(0, &attr, pattern_chain, action_chain, &error);
+
+	if (!flow) {
+		fprintf(stderr, "unable to create flow due to %s. rte_flow reports: %d and complains: %s\n", rte_strerror(rte_errno), error.type, error.message);
+		return -1;
+	}
+	return 0;
 }
 /*----------------------------------------------------------------------------*/
 void
