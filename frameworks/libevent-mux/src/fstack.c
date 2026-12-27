@@ -158,7 +158,7 @@ int lem_fcntl(int fd, int cmd, ...)
     if (cmd == F_SETFL && (!(flags & O_NONBLOCK) ||
         (flags & ~(O_NONBLOCK | O_ACCMODE)))) return fail(EOPNOTSUPP);
     if (cmd == F_SETFD && (flags & ~FD_CLOEXEC)) return fail(EOPNOTSUPP);
-    return ff_fcntl(fd, cmd, (uintptr_t)flags);
+    return ff_fcntl(fd, cmd, (uintptr_t)flags) < 0 ? -1 : 0;
 }
 /* Option numbers are translated natively, but structured payloads such as
  * TCP_INFO are not. Forward only verified Linux-compatible payloads. */

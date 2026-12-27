@@ -240,7 +240,9 @@ int mux_fcntl(int fd, int cmd, ...)
         if (cmd == F_SETFD && (value & ~FD_CLOEXEC)) return fail(EOPNOTSUPP);
         arg = (uintptr_t)value;
     } else if (cmd != F_GETFL && cmd != F_GETFD) return fail(EOPNOTSUPP);
-    return descriptor(fd) ? -1 : ff_fcntl(fd, cmd, arg);
+    if (descriptor(fd)) return -1;
+    int rc = ff_fcntl(fd, cmd, arg);
+    return rc >= 0 && (cmd == F_SETFL || cmd == F_SETFD) ? 0 : rc;
 }
 /* Forward only options whose native payload ABI is known to match Linux.
  * In particular TCP_INFO and ancillary-enabling options are not portable. */

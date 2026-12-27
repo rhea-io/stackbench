@@ -5,6 +5,7 @@
  * Crafted kevents mirror filt_soread/filt_sowrite: EV_EOF marks only the
  * event's own direction and fflags carries so_error (FreeBSD errno values). */
 #define ff_init_single simulated_init_single
+#define ff_fcntl simulated_fcntl
 #define ff_run_once simulated_run_once
 #define ff_stop_run simulated_stop_run
 #define ff_run_fini simulated_run_fini
@@ -53,6 +54,12 @@ int simulated_init_single(int argc, char *const argv[])
     assert(!strcmp(argv[0], "simulated") && !strcmp(argv[1], "--conf=fstack.ini"));
     assert(!strcmp(argv[2], "--proc-id=0") && !strcmp(argv[3], "--proc-type=primary"));
     return 0;
+}
+int simulated_fcntl(int fd, int cmd, ...)
+{
+    if (fd != FD) return fail(EBADF);
+    assert(cmd == F_GETFL || cmd == F_SETFL || cmd == F_SETFD);
+    return O_RDWR;
 }
 int simulated_run_once(void)
 {
@@ -282,6 +289,10 @@ int main(int argc, char **argv)
         puts("SIMULATED: pipelined send cases passed");
         return 0;
     }
+    assert(mux_fcntl(FD, F_GETFL) == O_RDWR);
+    assert(mux_fcntl(FD, F_SETFL, O_RDWR | O_NONBLOCK) == 0);
+    assert(mux_fcntl(FD, F_SETFD, FD_CLOEXEC) == 0);
+    ERROR(mux_fcntl(FD + 1, F_SETFL, O_NONBLOCK), EBADF);
     check_ctl();
     check_wait();
     assert(!mux_fstack_worker_fini());
