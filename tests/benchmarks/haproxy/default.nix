@@ -69,7 +69,7 @@ let
       ./.
       ../../../frameworks/socket-mux/src
       ../../../stacks/caladan/runtime/net/tcp.h
-      ../../../stacks/gvisor/bridge/core.go
+      ../../../stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go
       ../../../stacks/seastar/include/seastar/net/tcp.hh
     ];
   };

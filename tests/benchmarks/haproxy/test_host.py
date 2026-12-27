@@ -280,14 +280,15 @@ class PlanTest(unittest.TestCase):
             return int(found[0], 0)
 
         tcp = "stacks/seastar/include/seastar/net/tcp.hh"
-        gvisor = constant("stacks/gvisor/bridge/core.go", r"const maxBufferSize = (\d+) << 20\n") << 20
+        gvisor = "stacks/gvisor/upstream/pkg/tcpip/transport/tcp/protocol.go"
         held = dict(
             # the receive queue, the data source's packet, the send queue and its last write
             seastar=2 * constant(tcp, r"size_t max_receive_buf_size = (\d+);")
             + constant(tcp, r"size_t max_queue_space = (\d+);")
             + constant("frameworks/socket-mux/src/seastar.cc", r"native_send_queue_space = (\d+);"),
             # the send buffer and the window, half the receive buffer
-            gvisor=gvisor + gvisor // 2,
+            gvisor=(constant(gvisor, r"\bMaxBufferSize = (\d+) << 20") << 20)
+            + (constant(gvisor, r"\bMaxReceiveBufferSize = (\d+) << 20") << 19),
             caladan=constant("stacks/caladan/runtime/net/tcp.h", r"#define TCP_DEFAULT_WIN\s+(0x[0-9a-fA-F]+)"))
         # HAProxy's three buffers, the sending peer's, and the upstream's of the HTTP upload
         around = 3 * 16384 + 2 * 16384 + 6 * p.MiB
