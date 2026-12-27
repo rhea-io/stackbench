@@ -1,0 +1,85 @@
+{ pkgs, libs }:
+let
+  makeDemikernel =
+    { build_type ? "RelWithDebInfo"
+    , compiler ? "gcc"
+    , profiling ? false
+    , sanitizer ? ""
+    , latency_trace ? false
+    }:
+      assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
+        "Demikernel: unsupported build_type";
+      assert pkgs.lib.assertMsg (compiler == "gcc") "Demikernel: only gcc is supported";
+      assert pkgs.lib.assertMsg (!profiling) "Demikernel: profiling is not supported";
+      assert pkgs.lib.assertMsg (sanitizer == "") "Demikernel: sanitizers are not supported";
+      let
+        stdenv = libs.selectStdenv { inherit build_type compiler profiling sanitizer; };
+        dpdk = libs.makeDPDK {
+          version = "26.03";
+          inherit build_type compiler profiling sanitizer;
+        };
+        toolchain = import ./toolchain.nix { inherit pkgs; };
+        profile = if build_type == "Debug" then "debug" else "release";
+        features = "catnip-libos,mlx5,direct-mapping";
+      in
+      stdenv.mkDerivation {
+        pname = "demikernel";
+        version = "1.5.13";
+        src = libs.sourceOf ./.;
+        cargoDeps = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
+        nativeBuildInputs = [
+          toolchain
+          pkgs.pkg-config
+          pkgs.rustPlatform.cargoSetupHook
+          pkgs.rustPlatform.bindgenHook
+        ];
+        buildInputs = [ dpdk ];
+        dontConfigure = true;
+        RUSTFLAGS = libs.native.rustflags;
+        CARGO_PROFILE_RELEASE_DEBUG = if build_type == "RelWithDebInfo" then "2" else "0";
+        buildPhase = ''
+          runHook preBuild
+          export CARGO_HOME="$TMPDIR/cargo-home"
+          cargo build --frozen --offline --no-default-features --features ${features} --lib \
+            -j "$NIX_BUILD_CORES" ${pkgs.lib.optionalString (profile == "release") "--release"}
+          runHook postBuild
+        '';
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out/lib/pkgconfig" "$out/include" "$out/share/licenses/demikernel"
+          cp target/${profile}/libdemikernel.so "$out/lib/"
+          cp -r include/demi "$out/include/"
+          cp LICENSE.txt NOTICE.md "$out/share/licenses/demikernel/"
+          cat > "$out/lib/pkgconfig/demikernel.pc" <<PC
+          prefix=$out
+          libdir=\''${prefix}/lib
+          includedir=\''${prefix}/include
+          Name: demikernel
+          Description: Native Demikernel Catnip LibOS
+          Version: $version
+          Libs: -L\''${libdir} -ldemikernel
+          Cflags: -I\''${includedir}
+          PC
+          runHook postInstall
+        '';
+        dontStrip = build_type != "Release";
+        passthru = {
+          inherit dpdk;
+          stackbenchBuild = libs.buildType.fixed {
+            opt = if build_type == "Debug" then "-C opt-level=0" else "-C opt-level=3";
+            debug = build_type != "Release";
+            source = "cargo profile ${profile}${if build_type == "Debug" then "" else ", Cargo.toml opt-level 3, CARGO_PROFILE_RELEASE_DEBUG=${if build_type == "RelWithDebInfo" then "2" else "0"}"} (stacks/demikernel)";
+          };
+        };
+        meta = {
+          description = "Demikernel Catnip LibOS";
+          homepage = "https://github.com/microsoft/demikernel";
+          license = pkgs.lib.licenses.mit;
+          platforms = [ "x86_64-linux" ];
+        };
+      };
+in
+{
+  inherit makeDemikernel;
+  default = makeDemikernel { };
+}

@@ -264,7 +264,7 @@ impl SharedDPDKRuntime {
             unsafe {
                 let mut link = MaybeUninit::zeroed();
                 rte_eth_link_get_nowait(port, link.as_mut_ptr());
-                let link = link.assume_init();
+                let link = link.assume_init().__bindgen_anon_1.__bindgen_anon_1;
 
                 if link.link_status() as u32 == RTE_ETH_LINK_UP {
                     let duplex = if link.link_duplex() as u32 == RTE_ETH_LINK_FULL_DUPLEX {
