@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * core.c - core networking infrastructure
  */
 

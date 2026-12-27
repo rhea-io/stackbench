@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * tx.c - the transmission path for the I/O kernel (runtimes -> network)
  */
 

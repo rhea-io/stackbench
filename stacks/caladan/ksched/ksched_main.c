@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench on 2026-10-06; see upstream.json.
  * ksched.c - an accelerated scheduler interface for the IOKernel
  */
 

@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * sched.c - low-level scheduler routines (e.g. adding and preempting cores)
  */
 

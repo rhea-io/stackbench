@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * ias.c - the Interference-Aware Scheduler (IAS) policy
  */
 

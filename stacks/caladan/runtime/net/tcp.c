@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * tcp.c - support for Transmission Control Protocol (RFC 793)
  */
 

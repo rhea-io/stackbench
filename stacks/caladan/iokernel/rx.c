@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * rx.c - the receive path for the I/O kernel (network -> runtimes)
  */
 

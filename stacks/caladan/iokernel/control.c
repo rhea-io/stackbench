@@ -1,4 +1,4 @@
-/*
+/* Modified for StackBench; see upstream.json.
  * control.c - the control-plane for the I/O kernel
  */
 
