@@ -75,11 +75,6 @@ int util_timeout_init(struct timeout_manager *mgr,
     void (*handler)(struct timeout *, uint8_t, void *), void *handler_opaque);
 
 /**
- * CPU cycles per microsecond.
- */
-uint32_t util_tsc_per_us(void);
-
-/**
  * Timestamp in microseconds.
  */
 uint32_t util_timeout_time_us(void);

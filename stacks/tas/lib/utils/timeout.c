@@ -69,13 +69,6 @@ int util_timeout_init(struct timeout_manager *mgr,
   return 0;
 }
 
-uint32_t util_tsc_per_us(void)
-{
-  if (tsc_per_us == 0)
-    calibrate_tsc();
-  return tsc_per_us;
-}
-
 uint32_t util_timeout_time_us(void)
 {
   if (tsc_per_us == 0)

@@ -38,7 +38,6 @@
 #include <rte_config.h>
 #include <rte_malloc.h>
 #include <rte_cycles.h>
-#include <hugetlbfs.h>
 
 #include <tas.h>
 #include <tas_memif.h>
@@ -168,7 +167,6 @@ void *util_create_shmsiszed(const char *name, size_t size, void *addr)
       MAP_SHARED | (addr == NULL ? 0 : MAP_FIXED) | MAP_POPULATE, fd, 0)) ==
       (void *) -1)
   {
-    fprintf(stderr, "mmap fail due to %s\n", strerror(errno));
     perror("mmap failed");
     goto error_remove;
   }
@@ -206,10 +204,7 @@ static void *util_create_shmsiszed_huge(const char *name, size_t size,
     perror("util_create_shmsiszed: open failed");
     goto error_out;
   }
-  long huge_page_size = (1 << 30);
-  long truncated_size = size > huge_page_size ? size : huge_page_size;
-
-  if (ftruncate(fd, truncated_size) != 0) {
+  if (ftruncate(fd, size) != 0) {
     perror("util_create_shmsiszed: ftruncate failed");
     goto error_remove;
   }
@@ -218,7 +213,6 @@ static void *util_create_shmsiszed_huge(const char *name, size_t size,
       MAP_SHARED | (addr == NULL ? 0 : MAP_FIXED) | MAP_POPULATE, fd, 0)) ==
       (void *) -1)
   {
-    fprintf(stderr, "mmap %zu fails due to %s\n", size, strerror(errno));
     perror("util_create_shmsiszed: mmap failed");
     goto error_remove;
   }
@@ -255,3 +249,4 @@ static uint64_t us_to_cycles(uint32_t us)
 
   return (rte_get_tsc_hz() * us) / 1000000;
 }
+

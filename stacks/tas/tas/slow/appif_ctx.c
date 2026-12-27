@@ -43,8 +43,6 @@ static int kin_conn_close(struct application *app, struct app_context *ctx,
     volatile struct kernel_appout *kin, volatile struct kernel_appin *kout);
 static int kin_listen_open(struct application *app, struct app_context *ctx,
     volatile struct kernel_appout *kin, volatile struct kernel_appin *kout);
-static int kin_listen_close(struct application *app, struct app_context *ctx,
-    volatile struct kernel_appout *kin, volatile struct kernel_appin *kout);
 static int kin_accept_conn(struct application *app, struct app_context *ctx,
     volatile struct kernel_appout *kin, volatile struct kernel_appin *kout);
 static int kin_req_scale(struct application *app, struct app_context *ctx,
@@ -56,22 +54,7 @@ static void appif_ctx_kick(struct app_context *ctx)
   notify_app_core(ctx->evfd, &ctx->last_ts);
 }
 
-/* Every connection on app->conns must leave it before it is freed: a reused
- * allocation pushed back onto the head would otherwise close a cycle. */
-static void appif_conn_unlink(struct application *app, struct connection *c)
-{
-  struct connection **pc;
-
-  for (pc = &app->conns; *pc != NULL && *pc != c; pc = &(*pc)->app_next);
-  if (*pc == NULL) {
-    fprintf(stderr, "appif_conn_unlink: connection not found\n");
-    abort();
-  }
-  *pc = c->app_next;
-  c->app_next = NULL;
-}
-
-int appif_conn_opened(struct connection *c, int status)
+void appif_conn_opened(struct connection *c, int status)
 {
   struct app_context *ctx = c->ctx;
   volatile struct kernel_appin *kout = ctx->kout_base;
@@ -79,9 +62,10 @@ int appif_conn_opened(struct connection *c, int status)
 
   kout += kout_pos;
 
-  /* No room: leave c untouched; the caller retries from tcp_poll(). */
+  /* make sure we have room for a response */
   if (kout->type != KERNEL_APPIN_INVALID) {
-    return -1;
+    fprintf(stderr, "appif_conn_opened: No space in kout queue (TODO)\n");
+    return;
   }
 
   kout->data.conn_opened.opaque = c->opaque;
@@ -99,7 +83,6 @@ int appif_conn_opened(struct connection *c, int status)
     kout->data.conn_opened.flow_id = c->flow_id;
     kout->data.conn_opened.fn_core = c->fn_core;
   } else {
-    appif_conn_unlink(ctx->app, c);
     tcp_destroy(c);
   }
 
@@ -112,27 +95,22 @@ int appif_conn_opened(struct connection *c, int status)
     kout_pos = 0;
   }
   ctx->kout_pos = kout_pos;
-  return 0;
 }
 
-int appif_conn_closed(struct connection *c, int status)
+void appif_conn_closed(struct connection *c, int status)
 {
   struct app_context *ctx = c->ctx;
   struct application *app = ctx->app;
+  struct connection *c_i;
   volatile struct kernel_appin *kout = ctx->kout_base;
   uint32_t kout_pos = ctx->kout_pos;
 
   kout += kout_pos;
 
+  /* make sure we have room for a response */
   if (kout->type != KERNEL_APPIN_INVALID) {
-    /* No room: leave c linked and intact; the caller retries. */
-    if (!app->closed) {
-      return -1;
-    }
-    /* The application exited and never drains its ring again: drop the
-     * notification and unlink c so the caller can release it. */
-    appif_conn_unlink(app, c);
-    return 0;
+    fprintf(stderr, "appif_conn_closed: No space in kout queue (TODO)\n");
+    return;
   }
 
   kout->data.status.opaque = c->opaque;
@@ -148,36 +126,18 @@ int appif_conn_closed(struct connection *c, int status)
   }
   ctx->kout_pos = kout_pos;
 
-  appif_conn_unlink(app, c);
-  return 0;
-}
-
-int appif_conn_reset(struct connection *c)
-{
-  struct app_context *ctx = c->ctx;
-  struct application *app = ctx->app;
-  volatile struct kernel_appin *kout = ctx->kout_base;
-  uint32_t kout_pos = ctx->kout_pos;
-
-  kout += kout_pos;
-
-  /* make sure we have room for a response */
-  if (kout->type != KERNEL_APPIN_INVALID) {
-    return -1;
+  /* remove from app connection list */
+  if (app->conns == c) {
+    app->conns = c->app_next;
+  } else {
+    for (c_i = app->conns; c_i != NULL && c_i->app_next != c;
+        c_i = c_i->app_next);
+    if (c_i == NULL) {
+      fprintf(stderr, "appif_conn_closed: connection not found\n");
+      abort();
+    }
+    c_i->app_next = c->app_next;
   }
-
-  kout->data.status.opaque = c->opaque;
-
-  MEM_BARRIER();
-  kout->type = KERNEL_APPIN_STATUS_CONN_RESET;
-  appif_ctx_kick(ctx);
-
-  kout_pos++;
-  if (kout_pos >= ctx->kout_len) {
-    kout_pos = 0;
-  }
-  ctx->kout_pos = kout_pos;
-  return 0;
 }
 
 void appif_listen_newconn(struct listener *l, uint32_t remote_ip,
@@ -210,7 +170,7 @@ void appif_listen_newconn(struct listener *l, uint32_t remote_ip,
 
 }
 
-int appif_accept_conn(struct connection *c, int status)
+void appif_accept_conn(struct connection *c, int status)
 {
   struct app_context *ctx = c->ctx;
   struct application *app = ctx->app;
@@ -221,7 +181,8 @@ int appif_accept_conn(struct connection *c, int status)
 
   /* make sure we have room for a response */
   if (kout->type != KERNEL_APPIN_INVALID) {
-    return -1;
+    fprintf(stderr, "appif_accept_conn: No space in kout queue (TODO)\n");
+    return;
   }
 
   kout->data.accept_connection.opaque = c->opaque;
@@ -255,7 +216,6 @@ int appif_accept_conn(struct connection *c, int status)
     kout_pos = 0;
   }
   ctx->kout_pos = kout_pos;
-  return 0;
 }
 
 
@@ -297,8 +257,6 @@ unsigned appif_ctx_poll(struct application *app, struct app_context *ctx)
     case KERNEL_APPOUT_CONN_CLOSE:
       /* connection close request */
       kout_inc += kin_conn_close(app, ctx, kin, kout);
-      if (kout_inc < 0)
-        return 0;
       break;
 
     case KERNEL_APPOUT_LISTEN_OPEN:
@@ -317,10 +275,6 @@ unsigned appif_ctx_poll(struct application *app, struct app_context *ctx)
       break;
 
     case KERNEL_APPOUT_LISTEN_CLOSE:
-      kout_inc = kin_listen_close(app, ctx, kin, kout);
-      if (kout_inc < 0)
-        return kout_inc == -2;
-      break;
     default:
       fprintf(stderr, "kin_poll: unsupported request type %u\n", kin->type);
       break;
@@ -451,15 +405,7 @@ static int kin_conn_close(struct application *app, struct app_context *ctx,
     goto error;
   }
 
-  /* ACCEPT is visible, but its deferred RESET must precede CLOSE. */
-  if (conn->status == CONN_REG_RESET_NOTIFY)
-    return -1;
-  if ((kin->data.conn_close.flags & KERNEL_APPOUT_CLOSE_RESET) != 0) {
-    volatile struct kernel_appin *out = conn->ctx->kout_base;
-    if (out[conn->ctx->kout_pos].type != KERNEL_APPIN_INVALID)
-      return -1;
-  }
-  if (tcp_close(conn, kin->data.conn_close.flags) != 0) {
+  if (tcp_close(conn) != 0) {
     fprintf(stderr, "kin_conn_close: tcp_close failed\n");
     goto error;
   }
@@ -509,49 +455,6 @@ error:
   return 1;
 }
 
-static int kin_listen_close(struct application *app, struct app_context *ctx,
-    volatile struct kernel_appout *kin, volatile struct kernel_appin *kout)
-{
-  struct listener **lp, *l;
-  struct app_context *owner;
-  int ret;
-
-  for (lp = &app->listeners; (l = *lp) != NULL; lp = &l->app_next) {
-    if (l->opaque == kin->data.listen_close.opaque &&
-        l->port == kin->data.listen_close.local_port)
-      break;
-  }
-  if (l == NULL) {
-    kout->data.status.opaque = kin->data.listen_close.opaque;
-    kout->data.status.status = -1;
-    MEM_BARRIER();
-    kout->type = KERNEL_APPIN_STATUS_LISTEN_CLOSE;
-    appif_ctx_kick(ctx);
-    return 1;
-  }
-  if ((ret = tcp_listen_close(l)) != 0)
-    return -ret;
-
-  /* Fence all earlier NEWCONN notifications on the original context. */
-  owner = l->ctx;
-  kout = (volatile struct kernel_appin *) owner->kout_base + owner->kout_pos;
-  if (kout->type != KERNEL_APPIN_INVALID)
-    return -1;
-  kout->data.status.opaque = l->opaque;
-  kout->data.status.status = 0;
-  *lp = l->app_next;
-  free(l->backlog_ptrs[0]);
-  free(l->backlog_ptrs);
-  free(l->backlog_cores);
-  free(l->backlog_fgs);
-  free(l);
-  MEM_BARRIER();
-  kout->type = KERNEL_APPIN_STATUS_LISTEN_CLOSE;
-  owner->kout_pos = (owner->kout_pos + 1) % owner->kout_len;
-  appif_ctx_kick(owner);
-  return 0;
-}
-
 static int kin_accept_conn(struct application *app, struct app_context *ctx,
     volatile struct kernel_appout *kin, volatile struct kernel_appin *kout)
 {
@@ -565,17 +468,8 @@ static int kin_accept_conn(struct application *app, struct app_context *ctx,
       break;
     }
   }
-#if defined (HANDSHAKE_DEBUG)
-  static int kin_accept_event = 0;
-  char buf[128];
-  utils_datetime(buf, sizeof(buf));
-  fprintf(stderr, "[%s] [Step 4] (-> %d) kin_accept_conn: new conn, total: %d\n", buf,
-          kin->data.accept_conn.local_port, __atomic_add_fetch(&kin_accept_event, 1, __ATOMIC_SEQ_CST));
-  fflush(stderr);
-#endif
 
-  if (listen == NULL || listen->closing ||
-      tcp_accept(ctx, kin->data.accept_conn.conn_opaque, listen,
+  if (tcp_accept(ctx, kin->data.accept_conn.conn_opaque, listen,
         ctx->doorbell->id) != 0)
   {
     fprintf(stderr, "kin_accept_conn\n");

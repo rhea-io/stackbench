@@ -68,3 +68,4 @@ void utils_rng_gen(struct utils_rng *rng, void *buf, size_t size)
     }
 
 }
+

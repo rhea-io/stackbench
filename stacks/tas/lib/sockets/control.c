@@ -41,8 +41,6 @@
 #include "internal.h"
 
 static void conn_close(struct flextcp_context *ctx, struct socket *s);
-static void conn_abort(struct flextcp_context *ctx, struct socket *s);
-static int listen_close(struct flextcp_context *ctx, struct socket *s);
 
 int tas_init(void)
 {
@@ -111,7 +109,7 @@ int tas_close(int sockfd)
       return 0;
     }
 
-    return tas_sock_close(s);
+    tas_sock_close(s);
   } else if (flextcp_fd_elookup(sockfd, &ep) == 0) {
     flextcp_fd_close(sockfd);
 
@@ -142,101 +140,14 @@ int tas_sock_close(struct socket *s)
 
   ctx = flextcp_sockctx_get();
   if (s->type == SOCK_CONNECTION) {
-    if (s->flags & SOF_LINGER) {
-      conn_abort(ctx, s);
-    } else {
-      conn_close(ctx, s);
-    }
+    conn_close(ctx, s);
   } else if (s->type == SOCK_SOCKET) {
     free(s);
-  } else if (s->type == SOCK_LISTENER) {
-    return listen_close(ctx, s);
+  } else {
+    fprintf(stderr, "TODO: close for non-connections. (leak)\n");
   }
 
   return 0;
-}
-
-/* Called with s locked. Only this context is polled here: other accept/listen
- * contexts must continue making progress on their own owner threads. */
-static int listen_close(struct flextcp_context *ctx, struct socket *s)
-{
-  struct socket_pending *sp;
-  struct socket *ns;
-  int ret;
-
-  while (s->data.listener.status == SOL_OPENING ||
-      (s->data.listener.status == SOL_FAILED &&
-       s->data.listener.active_ops != 0)) {
-    socket_unlock(s);
-    flextcp_sockctx_poll(ctx);
-    socket_lock(s);
-  }
-  if (s->data.listener.status == SOL_FAILED) {
-    free(s);
-    return 0;
-  }
-
-  s->data.listener.status = SOL_CLOSING;
-  while (flextcp_listen_close(ctx, &s->data.listener.l) != 0) {
-    socket_unlock(s);
-    flextcp_sockctx_poll(ctx);
-    socket_lock(s);
-  }
-  while (s->data.listener.status != SOL_CLOSED ||
-      s->data.listener.active_ops != 0) {
-    socket_unlock(s);
-    flextcp_sockctx_poll(ctx);
-    socket_lock(s);
-  }
-  ret = s->data.listener.close_status;
-  /* A rejected close does not grant permission to reclaim its cookie. */
-  if (ret != 0) {
-    socket_unlock(s);
-    errno = EIO;
-    return -1;
-  }
-
-  /* Requests issued on other contexts may complete after the listener ACK.
-   * Keep each hidden descriptor and cookie alive until its own completion. */
-  while ((sp = s->data.listener.pending) != NULL) {
-    ns = sp->s;
-    socket_lock(ns);
-    if (ns->data.connection.status == SOC_CONNECTING) {
-      socket_unlock(ns);
-      socket_unlock(s);
-      flextcp_sockctx_poll(ctx);
-      socket_lock(s);
-      continue;
-    }
-    if (ns->data.connection.status == SOC_CONNECTED &&
-        flextcp_connection_abort(ctx, &ns->data.connection.c) != 0) {
-      socket_unlock(ns);
-      socket_unlock(s);
-      flextcp_sockctx_poll(ctx);
-      socket_lock(s);
-      continue;
-    }
-    s->data.listener.pending = sp->next;
-    ns->data.connection.listener = NULL;
-    flextcp_fd_close(sp->fd);
-    if (ns->data.connection.status == SOC_FAILED) {
-      free(ns);
-    } else {
-      /* Connection close ACK, not listener ACK, owns final reclamation. */
-      ns->data.connection.status = SOC_CLOSED;
-      socket_unlock(ns);
-    }
-    free(sp);
-  }
-  free(s);
-  return 0;
-}
-
-static void conn_abort(struct flextcp_context *ctx, struct socket *s)
-{
-  s->data.connection.status = SOC_CLOSED;
-  flextcp_connection_abort(ctx, &s->data.connection.c);
-  socket_unlock(s);
 }
 
 /* called with lock on s held, takes over ownership of s struct */
@@ -275,22 +186,6 @@ void flextcp_sockclose_finish(struct flextcp_context *ctx, struct socket *s)
     return;
   }
 
-}
-
-void tas_sync()
-{
-  struct flextcp_context *ctx;
-  ctx = flextcp_sockctx_get();
-  flextcp_sockctx_poll(ctx);
-}
-
-void* tas_export_context() {
-  return flextcp_export_context();
-}
-
-int tas_import_context(void* opaque) {
-  flextcp_import_context((struct sockets_context*) opaque);
-  return 0;
 }
 
 int tas_shutdown(int sockfd, int how)
@@ -507,8 +402,6 @@ int tas_listen(int sockfd, int backlog)
   s->data.listener.backlog = backlog;
   s->data.listener.status = SOL_OPENING;
   s->data.listener.pending = NULL;
-  s->data.listener.pend_cnt = 0;
-  s->data.listener.active_ops = 1;
 
   /* wait for listen to complete */
   block = 0;
@@ -520,8 +413,6 @@ int tas_listen(int sockfd, int backlog)
     flextcp_sockctx_poll(ctx);
     socket_lock(s);
   } while (s->data.listener.status == SOL_OPENING);
-
-  s->data.listener.active_ops--;
 
   /* check whether listen failed */
   if (s->data.listener.status == SOL_FAILED) {
@@ -542,7 +433,7 @@ int tas_accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen,
   struct socket *s, *ns;
   struct flextcp_context *ctx;
   struct socket_pending *sp, *spp;
-  int ret = 0, nonblock = 0, cloexec = 0, newfd, block, active = 0;
+  int ret = 0, nonblock = 0, cloexec = 0, newfd, block;
 
   if (flextcp_fd_slookup(sockfd, &s) != 0) {
     errno = EBADF;
@@ -571,13 +462,6 @@ int tas_accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen,
     goto out;
   }
 
-  if (s->data.listener.status != SOL_OPEN) {
-    errno = EINVAL;
-    ret = -1;
-    goto out;
-  }
-  s->data.listener.active_ops++;
-  active = 1;
   ctx = flextcp_sockctx_get();
 
   /* lookup pending connection for this context/thread */
@@ -624,7 +508,7 @@ int tas_accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen,
       ret = -1;
       free(sp);
       flextcp_fd_close(newfd);
-      free(ns);
+      free(s);
       goto out;
     }
 
@@ -641,11 +525,11 @@ int tas_accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen,
   } else {
     ns = sp->s;
     newfd = sp->fd;
-    socket_lock(ns);
   }
 
   /* check if connection is still pending */
   if (ns->data.connection.status == SOC_CONNECTING) {
+    flextcp_epoll_clear(s, EPOLLIN);
     if ((s->flags & SOF_NONBLOCK) == SOF_NONBLOCK) {
       /* if non-blocking, just return */
       errno = EAGAIN;
@@ -664,27 +548,12 @@ int tas_accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen,
         block = 1;
         socket_lock(s);
         socket_lock(ns);
-      } while (ns->data.connection.status == SOC_CONNECTING &&
-          s->data.listener.status == SOL_OPEN);
+      } while (ns->data.connection.status == SOC_CONNECTING);
     }
   }
 
-  if (s->data.listener.status != SOL_OPEN) {
-    socket_unlock(ns);
-    errno = EBADF;
-    ret = -1;
-    goto out;
-  }
-
-  if (s->data.listener.pend_cnt > 0)
-    s->data.listener.pend_cnt--;
-  if (s->data.listener.pend_cnt == 0) {
-    flextcp_epoll_clear(s, EPOLLIN);
-  }
-
   /* connection is opened now */
-  assert(ns->data.connection.status == SOC_CONNECTED ||
-      ns->data.connection.status == SOC_FAILED);
+  assert(ns->data.connection.status == SOC_CONNECTED);
 
   /* remove entry from pending list */
   if (s->data.listener.pending == sp) {
@@ -699,14 +568,6 @@ int tas_accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen,
     spp->next = sp->next;
   }
   free(sp);
-  ns->data.connection.listener = NULL;
-  if (ns->data.connection.status == SOC_FAILED) {
-    flextcp_fd_close(newfd);
-    free(ns);
-    errno = ECONNABORTED;
-    ret = -1;
-    goto out;
-  }
   flextcp_fd_srelease(newfd, ns);
 
   // fill in addr if given
@@ -717,8 +578,6 @@ int tas_accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen,
 
   ret = newfd;
 out:
-  if (active)
-    s->data.listener.active_ops--;
   flextcp_fd_srelease(sockfd, s);
   return ret;
 }
@@ -729,22 +588,12 @@ int tas_accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen)
   return tas_accept4(sockfd, addr, addrlen, 0);
 }
 
-int tas_fcntl(int sockfd, int cmd, ...) {
-  va_list arg;
-  int ret;
-
-  va_start(arg, cmd);
-  ret = tas_vfcntl(sockfd, cmd, arg);
-  va_end(arg);
-
-  return ret;
-}
-
-int tas_vfcntl(int sockfd, int cmd, va_list arg)
+int tas_fcntl(int sockfd, int cmd, ...)
 {
   struct socket *s;
   int ret = 0;
   int iarg;
+  va_list arg;
 
   if (flextcp_fd_slookup(sockfd, &s) != 0) {
     errno = EBADF;
@@ -763,7 +612,9 @@ int tas_vfcntl(int sockfd, int cmd, va_list arg)
 
     case F_SETFL:
       /* update flags */
+      va_start(arg, cmd);
       iarg = va_arg(arg, int);
+      va_end(arg);
 
       /* make sure only supported flags are set */
       if ((iarg & ~(O_NONBLOCK | O_ACCMODE)) != 0) {
@@ -791,7 +642,9 @@ int tas_vfcntl(int sockfd, int cmd, va_list arg)
 
     case F_SETFD:
       /* set/clear cloexec flag */
+      va_start(arg, cmd);
       iarg = va_arg(arg, int);
+      va_end(arg);
 
       if ((iarg & ~FD_CLOEXEC) != 0) {
         fprintf(stderr, "flextcp fcntl: setfd unsupported flag (%x)\n",
@@ -877,8 +730,6 @@ int tas_getsockopt(int sockfd, int level, int optname, void *optval,
   } else if (level == IPPROTO_TCP && (optname == TCP_KEEPIDLE ||
         optname == TCP_KEEPINTVL || optname == TCP_KEEPCNT)) {
     res = 0;
-  } else if (level == SOL_SOCKET && optname == SO_RCVLOWAT) {
-    res = 0;
   } else if (level == SOL_SOCKET && optname == SO_LINGER) {
     fprintf(stderr, "flextcp getsockopt: SO_LINGER not implemented\n");
     errno = ENOPROTOOPT;
@@ -957,25 +808,16 @@ int tas_setsockopt(int sockfd, int level, int optname, const void *optval,
     /* ignore silently */
   } else if (level == SOL_SOCKET && optname == SO_KEEPALIVE) {
     /* ignore silently */
-  } else if (level == SOL_SOCKET && optname == SO_RCVLOWAT) {
-    /* ignore silently */
   } else if (level == SOL_SOCKET && optname == SO_PRIORITY) {
     /* ignore silently */
   } else if (level == IPPROTO_TCP && (optname == TCP_KEEPIDLE ||
        optname == TCP_KEEPINTVL || optname == TCP_KEEPCNT)) {
     /* ignore silently */
   } else if (level == SOL_SOCKET && optname == SO_LINGER) {
-    struct linger *linger = (struct linger *) optval;
-    if (optlen != sizeof(*linger)) {
-      errno = EINVAL;
-      ret = -1;
-      goto out;
-    }
-
-    if (linger->l_onoff) {
-      s->flags |= SOF_LINGER;
-    }
-
+    fprintf(stderr, "flextcp setsockopt: SO_LINGER not implemented\n");
+    errno = ENOPROTOOPT;
+    ret = -1;
+    goto out;
   } else {
     /* unknown option */
     fprintf(stderr, "flextcp setsockopt: unknown level optname combination "
@@ -1119,12 +961,9 @@ int tas_sock_move(struct socket *s)
     socket_lock(s);
   } while (s->data.connection.move_status == INT_MIN);
   ret = s->data.connection.move_status;
-  if (ret != 0) {
-    /* Asynchronous status is success/failure, not an encoded errno. */
-    errno = EIO;
-    return -1;
+  if (ret == 0) {
+    s->data.connection.ctx = ctx;
   }
-  s->data.connection.ctx = ctx;
 
-  return 0;
+  return ret;
 }

@@ -23,24 +23,22 @@
  */
 
 #include <assert.h>
-#include <inttypes.h>
-#include <math.h>
-#include <rte_config.h>
-#include <rte_hash_crc.h>
-#include <rte_ip.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <inttypes.h>
+#include <rte_config.h>
+#include <rte_ip.h>
+#include <rte_hash_crc.h>
 
-#include "internal.h"
-#include <packet_defs.h>
 #include <tas.h>
+#include <packet_defs.h>
 #include <utils.h>
 #include <utils_rng.h>
+#include "internal.h"
 
-#define TCP_MSS (config.mtu - 50)
-
+#define TCP_MSS 1460
 #define TCP_HTSIZE 4096
 
 #define PORT_MAX ((1u << 16) - 1)
@@ -49,24 +47,14 @@
 #define PORT_TYPE_UNUSED 0x0ULL
 #define PORT_TYPE_LISTEN 0x1ULL
 #define PORT_TYPE_LMULTI 0x2ULL
-#define PORT_TYPE_CONN 0x3ULL
-#define PORT_TYPE_MASK 0x3ULL
+#define PORT_TYPE_CONN   0x3ULL
+#define PORT_TYPE_MASK   0x3ULL
 
 /* maximum number of listening sockets per port */
 #define LISTEN_MULTI_MAX 32
 
-/* Delay before a closed connection is reported and freed; while the owning
- * context's completion ring stays full, retries back off up to the slow
- * path's idle wakeup interval. */
-#define CLOSE_TO_US 100
-#define CLOSE_RETRY_MAX_US 10000
-
-#define CONN_DEBUG(c, f, x...)                                                 \
-  do {                                                                         \
-  } while (0)
-#define CONN_DEBUG0(c, f)                                                      \
-  do {                                                                         \
-  } while (0)
+#define CONN_DEBUG(c, f, x...) do { } while (0)
+#define CONN_DEBUG0(c, f) do { } while (0)
 /*#define CONN_DEBUG(c, f, x...) fprintf(stderr, "conn(%p): " f, c, x)
 #define CONN_DEBUG0(c, f, x...) fprintf(stderr, "conn(%p): " f, c)*/
 
@@ -83,41 +71,36 @@ struct backlog_slot {
 struct tcp_opts {
   struct tcp_mss_opt *mss;
   struct tcp_timestamp_opt *ts;
-  struct tcp_window_scale_opt *window_scale;
-  /** Shift of window_scale, at most 14 (RFC 7323 section 2.3) */
-  uint8_t window_scale_shift;
 };
 
 static int conn_arp_done(struct connection *conn);
 static void conn_packet(struct connection *c, const struct pkt_tcp *p,
-                        const struct tcp_opts *opts, uint32_t fn_core,
-                        uint16_t flow_group);
+    const struct tcp_opts *opts, uint32_t fn_core, uint16_t flow_group);
 static inline struct connection *conn_alloc(void);
 static inline void conn_free(struct connection *conn);
 static void conn_register(struct connection *conn);
 static void conn_unregister(struct connection *conn);
 static struct connection *conn_lookup(const struct pkt_tcp *p);
 static int conn_syn_sent_packet(struct connection *c, const struct pkt_tcp *p,
-                                const struct tcp_opts *opts);
+    const struct tcp_opts *opts);
 static int conn_reg_synack(struct connection *c);
 static void conn_failed(struct connection *c, int status);
 static void conn_timeout_arm(struct connection *c, int type);
 static void conn_timeout_disarm(struct connection *c);
-static int conn_close_timeout(struct connection *c);
+static void conn_close_timeout(struct connection *c);
 
 static struct listener *listener_lookup(const struct pkt_tcp *p);
 static void listener_packet(struct listener *l, const struct pkt_tcp *p,
-                            const struct tcp_opts *opts, uint32_t fn_core,
-                            uint16_t flow_group);
+    const struct tcp_opts *opts, uint32_t fn_core, uint16_t flow_group);
 static void listener_accept(struct listener *l);
 
 static inline uint16_t port_alloc(void);
 static inline int send_control(const struct connection *conn, uint16_t flags,
-                               int ts_opt, uint32_t ts_echo, uint16_t mss_opt, uint8_t window_scale_opt);
+    int ts_opt, uint32_t ts_echo, uint16_t mss_opt);
 static inline int send_reset(const struct pkt_tcp *p,
-                             const struct tcp_opts *opts);
+    const struct tcp_opts *opts);
 static inline int parse_options(const struct pkt_tcp *p, uint16_t len,
-                                struct tcp_opts *opts);
+    struct tcp_opts *opts);
 
 static uintptr_t ports[PORT_MAX + 1];
 static uint16_t port_eph_hint = PORT_FIRST_EPH;
@@ -125,7 +108,8 @@ static struct nbqueue conn_async_q;
 struct connection **tcp_hashtable = NULL;
 static struct utils_rng rng;
 
-int tcp_init(void) {
+int tcp_init(void)
+{
   nbqueue_init(&conn_async_q);
   utils_rng_init(&rng, util_timeout_time_us());
 
@@ -136,43 +120,33 @@ int tcp_init(void) {
   return 0;
 }
 
-void tcp_poll(void) {
+void tcp_poll(void)
+{
   struct connection *conn;
   uint8_t *p;
   int ret;
 
   while ((p = nbqueue_deq(&conn_async_q)) != NULL) {
-    conn = (struct connection *)(p - offsetof(struct connection, comp.el));
+    conn = (struct connection *) (p - offsetof(struct connection, comp.el));
     if (conn->status == CONN_ARP_PENDING) {
       if ((ret = conn->comp.status) != 0 || (ret = conn_arp_done(conn)) != 0) {
         conn_failed(conn, ret);
       }
-    } else if (conn->status == CONN_REG_SYNACK ||
-        conn->status == CONN_REG_SYNACK_RST ||
-        conn->status == CONN_REG_RESET_NOTIFY) {
-      /* Registration is synchronous; this queue defers only notification. */
-      assert(conn->comp.status == 0);
-      if (conn_reg_synack(conn) != 0) {
-        nbqueue_enq(&conn_async_q, &conn->comp.el);
-        break;
-      }
-    } else if (conn->status == CONN_FAILED) {
-      /* Failed open still waiting for a completion slot (see conn_failed). */
-      if (appif_conn_opened(conn, conn->comp.status) != 0) {
-        nbqueue_enq(&conn_async_q, &conn->comp.el);
-        break;
+    } else if (conn->status == CONN_REG_SYNACK) {
+      if ((ret = conn->comp.status) != 0 ||
+          (ret = conn_reg_synack(conn)) != 0)
+      {
+        conn_failed(conn, ret);
       }
     } else {
       fprintf(stderr, "tcp_poll: unexpected conn state %u\n", conn->status);
     }
-#ifdef STACKBENCH_USEFUL_CPU
-    slow_handled++;
-#endif
   }
 }
 
 int tcp_open(struct app_context *ctx, uint64_t opaque, uint32_t remote_ip,
-             uint16_t remote_port, uint32_t db_id, struct connection **pconn) {
+    uint16_t remote_port, uint32_t db_id, struct connection **pconn)
+{
   int ret;
   struct connection *conn;
   uint16_t local_port;
@@ -183,10 +157,8 @@ int tcp_open(struct app_context *ctx, uint64_t opaque, uint32_t remote_ip,
     return -1;
   }
 
-  CONN_DEBUG(conn,
-             "opening connection (ctx=%p, op=%" PRIx64 ", rip=%x, rp=%u, "
-             "db=%u)\n",
-             ctx, opaque, remote_ip, remote_port, db_id);
+  CONN_DEBUG(conn, "opening connection (ctx=%p, op=%"PRIx64", rip=%x, rp=%u, "
+      "db=%u)\n", ctx, opaque, remote_ip, remote_port, db_id);
 
   /* allocate local port */
   if ((local_port = port_alloc()) == 0) {
@@ -212,15 +184,6 @@ int tcp_open(struct app_context *ctx, uint64_t opaque, uint32_t remote_ip,
   conn->comp.notify_fd = -1;
   conn->comp.status = 0;
 
-  conn->cc_last_ts = 0;
-  conn->cc_rtt = 0;
-  conn->cc_last_drops = 0;
-  conn->cc_last_acks = 0;
-  conn->cc_last_ackb = 0;
-  conn->cc_last_ecnb = 0;
-
-  conn->cc_rate = 0;
-  conn->cc_rexmits = 0;
 
   /* resolve IP to mac */
   ret = routing_resolve(&conn->comp, remote_ip, &conn->remote_mac);
@@ -239,22 +202,20 @@ int tcp_open(struct app_context *ctx, uint64_t opaque, uint32_t remote_ip,
     ret = 0;
   }
 
-  ports[local_port] = (uintptr_t)conn | PORT_TYPE_CONN;
+  ports[local_port] = (uintptr_t) conn | PORT_TYPE_CONN;
 
   *pconn = conn;
   return ret;
 }
 
 int tcp_listen(struct app_context *ctx, uint64_t opaque, uint16_t local_port,
-               uint32_t backlog, int reuseport, struct listener **listen) {
+    uint32_t backlog, int reuseport, struct listener **listen)
+{
   struct listener *lst;
   uint32_t i;
   struct backlog_slot *bls;
   struct listen_multi *lm = NULL, *lm_new = NULL;
   uint8_t type;
-
-  if (backlog == 0)
-    return -1;
 
   /* make sure port is unused */
   type = ports[local_port] & PORT_TYPE_MASK;
@@ -262,7 +223,8 @@ int tcp_listen(struct app_context *ctx, uint64_t opaque, uint16_t local_port,
     fprintf(stderr, "tcp_listen: port not unused\n");
     return -1;
   } else if (reuseport != 0 && type != PORT_TYPE_UNUSED &&
-             type != PORT_TYPE_LMULTI) {
+      type != PORT_TYPE_LMULTI)
+  {
     fprintf(stderr, "tcp_listen: port not unused or multi listener\n");
     return -1;
   }
@@ -275,7 +237,7 @@ int tcp_listen(struct app_context *ctx, uint64_t opaque, uint16_t local_port,
     }
     lm = lm_new;
   } else if (reuseport != 0) {
-    lm = (struct listen_multi *)(ports[local_port] & ~PORT_TYPE_MASK);
+    lm = (struct listen_multi *) (ports[local_port] & ~PORT_TYPE_MASK);
     if (lm->num == LISTEN_MULTI_MAX) {
       fprintf(stderr, "tcp_listen: no more additional listeners supported\n");
       return -1;
@@ -297,14 +259,17 @@ int tcp_listen(struct app_context *ctx, uint64_t opaque, uint16_t local_port,
     return -1;
   }
   if ((lst->backlog_cores = calloc(backlog, sizeof(*lst->backlog_cores))) ==
-      NULL) {
+      NULL)
+  {
     fprintf(stderr, "tcp_listen: malloc backlog_cores failed\n");
     free(lst->backlog_ptrs);
     free(lst);
     free(lm_new);
     return -1;
   }
-  if ((lst->backlog_fgs = calloc(backlog, sizeof(*lst->backlog_fgs))) == NULL) {
+  if ((lst->backlog_fgs = calloc(backlog, sizeof(*lst->backlog_fgs))) ==
+      NULL)
+  {
     fprintf(stderr, "tcp_listen: malloc backlog_fgs failed\n");
     free(lst->backlog_cores);
     free(lst->backlog_ptrs);
@@ -339,13 +304,13 @@ int tcp_listen(struct app_context *ctx, uint64_t opaque, uint16_t local_port,
 
   /* add to port tables */
   if (reuseport == 0) {
-    ports[local_port] = (uintptr_t)lst | PORT_TYPE_LISTEN;
+    ports[local_port] = (uintptr_t) lst | PORT_TYPE_LISTEN;
   } else {
     lm->ls[lm->num] = lst;
     lm->num++;
     if (lm_new != NULL) {
       lm = lm_new;
-      ports[local_port] = (uintptr_t)lm | PORT_TYPE_LMULTI;
+      ports[local_port] = (uintptr_t) lm | PORT_TYPE_LMULTI;
     }
   }
 
@@ -354,45 +319,9 @@ int tcp_listen(struct app_context *ctx, uint64_t opaque, uint16_t local_port,
   return 0;
 }
 
-int tcp_listen_close(struct listener *l) {
-  struct listen_multi *lm;
-  struct connection *c, *next;
-  uint32_t i;
-
-  if (!l->closing) {
-    l->closing = 1;
-    if ((ports[l->port] & PORT_TYPE_MASK) == PORT_TYPE_LMULTI) {
-      lm = (struct listen_multi *) (ports[l->port] & ~PORT_TYPE_MASK);
-      for (i = 0; i < lm->num && lm->ls[i] != l; i++);
-      assert(i < lm->num);
-      memmove(&lm->ls[i], &lm->ls[i + 1],
-          (lm->num - i - 1) * sizeof(lm->ls[0]));
-      if (--lm->num == 0) {
-        ports[l->port] = PORT_TYPE_UNUSED;
-        free(lm);
-      }
-    } else {
-      assert(ports[l->port] == ((uintptr_t) l | PORT_TYPE_LISTEN));
-      ports[l->port] = PORT_TYPE_UNUSED;
-    }
-    /* Backlogged SYNs have no registered flow or completion cookie. */
-    l->backlog_used = 0;
-  }
-
-  if ((c = l->wait_conns) != NULL) {
-    next = c->ht_next;
-    c->status = CONN_FAILED;
-    if (appif_accept_conn(c, -1) != 0)
-      return 1;
-    l->wait_conns = next;
-    /* The callback advanced a completion ring; retry using its new head. */
-    return 2;
-  }
-  return l->registering != 0;
-}
-
 int tcp_accept(struct app_context *ctx, uint64_t opaque,
-               struct listener *listen, uint32_t db_id) {
+    struct listener *listen, uint32_t db_id)
+{
   struct connection *conn;
 
   /* allocate listener struct */
@@ -404,7 +333,6 @@ int tcp_accept(struct app_context *ctx, uint64_t opaque,
   conn->ctx = ctx;
   conn->opaque = opaque;
   conn->status = CONN_SYN_WAIT;
-  conn->accept_listener = listen;
   conn->local_port = listen->port;
   conn->db_id = db_id;
   conn->flags = listen->flags;
@@ -420,7 +348,8 @@ int tcp_accept(struct app_context *ctx, uint64_t opaque,
 }
 
 int tcp_packet(const void *pkt, uint16_t len, uint32_t fn_core,
-               uint16_t flow_group) {
+    uint16_t flow_group)
+{
   struct connection *c;
   struct listener *l;
   const struct pkt_tcp *p = pkt;
@@ -428,18 +357,14 @@ int tcp_packet(const void *pkt, uint16_t len, uint32_t fn_core,
   int ret = 0;
 
   if (len < sizeof(*p)) {
-    fprintf(stderr,
-            "tcp_packet: incomplete TCP receive (%u received, "
-            "%u expected)\n",
-            len, (unsigned)sizeof(*p));
+    fprintf(stderr, "tcp_packet: incomplete TCP receive (%u received, "
+        "%u expected)\n", len, (unsigned) sizeof(*p));
     return -1;
   }
 
   if (f_beui32(p->ip.dest) != config.ip) {
-    fprintf(stderr,
-            "tcp_packet: unexpected destination IP (%x received, "
-            "%x expected)\n",
-            f_beui32(p->ip.dest), config.ip);
+    fprintf(stderr, "tcp_packet: unexpected destination IP (%x received, "
+        "%x expected)\n", f_beui32(p->ip.dest), config.ip);
     return -1;
   }
 
@@ -456,27 +381,28 @@ int tcp_packet(const void *pkt, uint16_t len, uint32_t fn_core,
     ret = -1;
 
     /* send reset if the packet received wasn't a reset */
-    if (!(TCPH_FLAGS(&p->tcp) & TCP_RST) && config.kni_name == NULL)
+    if (!(TCPH_FLAGS(&p->tcp) & TCP_RST) &&
+        config.kni_name == NULL)
       send_reset(p, &opts);
   }
 
   return ret;
 }
 
-#define KERNEL_APPOUT_CLOSE_RESET 0x1
-
-int tcp_close(struct connection *conn, uint32_t flags) {
+int tcp_close(struct connection *conn)
+{
   uint32_t tx_seq, rx_seq;
   int tx_c, rx_c;
 
-  if (conn->status != CONN_OPEN && conn->status != CONN_RESET) {
+  if (conn->status != CONN_OPEN) {
     fprintf(stderr, "tcp_close: currently no support for non-opened conns.\n");
     return -1;
   }
 
   /* disable connection on fastpath */
-  if (nicif_connection_disable(conn->flow_id, &tx_seq, &rx_seq, &tx_c, &rx_c) !=
-      0) {
+  if (nicif_connection_disable(conn->flow_id, &tx_seq, &rx_seq, &tx_c, &rx_c)
+      != 0)
+  {
     fprintf(stderr, "tcp_close: nicif_connection_disable failed unexpected\n");
     return -1;
   }
@@ -485,7 +411,7 @@ int tcp_close(struct connection *conn, uint32_t flags) {
   conn->local_seq = tx_seq;
 
   if (!tx_c || !rx_c) {
-    send_control(conn, TCP_RST, 0, 0, 0, 0);
+    send_control(conn, TCP_RST, 0, 0, 0);
   }
 
   cc_conn_remove(conn);
@@ -494,46 +420,35 @@ int tcp_close(struct connection *conn, uint32_t flags) {
 
   /* set timer to free connection state */
   assert(conn->to_armed == 0);
-  if (flags & KERNEL_APPOUT_CLOSE_RESET) {
-    conn->status = CONN_RESET;
-    if (conn_close_timeout(conn) == 0)
-      return 0;
-  }
-  conn->timeout = CLOSE_TO_US;
-  util_timeout_arm(&timeout_mgr, &conn->to, conn->timeout, TO_TCP_CLOSED);
+  util_timeout_arm(&timeout_mgr, &conn->to, 10000, TO_TCP_CLOSED);
   conn->to_armed = 1;
   return 0;
 }
 
-void tcp_destroy(struct connection *conn) {
+void tcp_destroy(struct connection *conn)
+{
   assert(conn->status == CONN_FAILED);
   conn_free(conn);
 }
 
-void tcp_timeout(struct timeout *to, enum timeout_type type) {
-  struct connection *c =
-      (struct connection *)((uintptr_t)to - offsetof(struct connection, to));
+void tcp_timeout(struct timeout *to, enum timeout_type type)
+{
+  struct connection *c = (struct connection *)
+    ((uintptr_t) to - offsetof(struct connection, to));
 
   assert(c->to_armed);
   c->to_armed = 0;
 
   /* validate type and connection state */
   if (type == TO_TCP_CLOSED) {
-    if (conn_close_timeout(c) != 0) {
-      /* Retry once the application has drained its completion ring (or has
-       * exited); back off so a stalled one cannot keep the slow path busy. */
-      c->timeout = MIN(c->timeout * 2, CLOSE_RETRY_MAX_US);
-      util_timeout_arm(&timeout_mgr, &c->to, c->timeout, TO_TCP_CLOSED);
-      c->to_armed = 1;
-    }
+    conn_close_timeout(c);
     return;
   } else if (type != TO_TCP_HANDSHAKE) {
     fprintf(stderr, "tcp_timeout: unexpected timeout type (%u)\n", type);
     abort();
   }
   if (c->status != CONN_SYN_SENT) {
-    fprintf(stderr, "tcp_timeout: unexpected connection state (%u)\n",
-            c->status);
+    fprintf(stderr, "tcp_timeout: unexpected connection state (%u)\n", c->status);
     abort();
   }
 
@@ -549,12 +464,12 @@ void tcp_timeout(struct timeout *to, enum timeout_type type) {
   conn_timeout_arm(c, TO_TCP_HANDSHAKE);
 
   /* re-send SYN packet */
-  send_control(c, TCP_SYN | TCP_ECE | TCP_CWR, 1, 0, TCP_MSS, 0);
+  send_control(c, TCP_SYN | TCP_ECE | TCP_CWR, 1, 0, TCP_MSS);
 }
 
 static void conn_packet(struct connection *c, const struct pkt_tcp *p,
-                        const struct tcp_opts *opts, uint32_t fn_core,
-                        uint16_t flow_group) {
+    const struct tcp_opts *opts, uint32_t fn_core, uint16_t flow_group)
+{
   int ret;
   uint32_t ecn_flags = 0;
 
@@ -566,15 +481,15 @@ static void conn_packet(struct connection *c, const struct pkt_tcp *p,
       conn_failed(c, ret);
     }
   } else if (c->status == CONN_OPEN &&
-             (TCPH_FLAGS(&p->tcp) & ~ecn_flags) == TCP_SYN) {
+      (TCPH_FLAGS(&p->tcp) & ~ecn_flags) == TCP_SYN)
+  {
     /* handle re-transmitted SYN for dropped SYN-ACK */
     /* TODO: should only do this if we're still waiting for initial ACK,
      * otherwise we should send a challenge ACK */
     if (opts->ts == NULL) {
-      /* Cannot rebuild the SYN-ACK: drop the segment, but never tear down an
-       * open connection (its flow, cc entry and app state stay live). */
       fprintf(stderr, "conn_packet: re-transmitted SYN does not have TS "
-                      "option\n");
+          "option\n");
+      conn_failed(c, -1);
       return;
     }
 
@@ -584,36 +499,24 @@ static void conn_packet(struct connection *c, const struct pkt_tcp *p,
     }
 
     send_control(c, TCP_SYN | TCP_ACK | ecn_flags, 1,
-                 f_beui32(opts->ts->ts_val), TCP_MSS, c->rx_win_scale);
+        f_beui32(opts->ts->ts_val), TCP_MSS);
   } else if (c->status == CONN_OPEN &&
-             (TCPH_FLAGS(&p->tcp) & TCP_SYN) == TCP_SYN) {
+      (TCPH_FLAGS(&p->tcp) & TCP_SYN) == TCP_SYN)
+  {
     /* silently ignore a re-transmited SYN_ACK */
   } else if (c->status == CONN_CLOSED &&
-             (TCPH_FLAGS(&p->tcp) & TCP_FIN) == TCP_FIN) {
-    /* silently ignore a FIN for an already closed connection: TODO figure out
-     * why necessary*/
-    send_control(c, TCP_ACK, 1, 0, 0, 0);
-  } else if (c->status == CONN_REG_SYNACK ||
-      c->status == CONN_REG_SYNACK_RST || c->status == CONN_REG_RESET_NOTIFY) {
-    /* Never replace a queued registration's state with an unqueued RESET.
-     * Deliver ACCEPT first, then RESET, retaining the listener until both fit. */
-    if (c->status == CONN_REG_SYNACK && (TCPH_FLAGS(&p->tcp) & TCP_RST))
-      c->status = CONN_REG_SYNACK_RST;
-  } else if (c->status != CONN_RESET && (TCPH_FLAGS(&p->tcp) & TCP_RST) == TCP_RST) {
-    if (appif_conn_reset(c) != 0 && c->status == CONN_OPEN) {
-      /* No completion slot: tcp_poll publishes RESET, and CLOSE waits. */
-      c->status = CONN_REG_RESET_NOTIFY;
-      nbqueue_enq(&conn_async_q, &c->comp.el);
-      return;
-    }
-    c->status = CONN_RESET;
-  } else if (c->status == CONN_RESET) {
-    // silent ignore packets after reset
+      (TCPH_FLAGS(&p->tcp) & TCP_FIN) == TCP_FIN)
+  {
+   /* silently ignore a FIN for an already closed connection: TODO figure out
+    * why necessary*/
+    send_control(c, TCP_ACK, 1, 0, 0);
   } else {
+    fprintf(stderr, "tcp_packet: unexpected connection state %u\n", c->status);
   }
 }
 
-static int conn_arp_done(struct connection *conn) {
+static int conn_arp_done(struct connection *conn)
+{
   CONN_DEBUG0(conn, "arp resolution done\n");
 
   conn->status = CONN_SYN_SENT;
@@ -624,14 +527,15 @@ static int conn_arp_done(struct connection *conn) {
   conn_timeout_arm(conn, TO_TCP_HANDSHAKE);
 
   /* send SYN */
-  send_control(conn, TCP_SYN | TCP_ECE | TCP_CWR, 1, 0, TCP_MSS, conn->rx_win_scale);
+  send_control(conn, TCP_SYN | TCP_ECE | TCP_CWR, 1, 0, TCP_MSS);
 
   CONN_DEBUG0(conn, "SYN SENT\n");
   return 0;
 }
 
 static int conn_syn_sent_packet(struct connection *c, const struct pkt_tcp *p,
-                                const struct tcp_opts *opts) {
+    const struct tcp_opts *opts)
+{
   uint32_t ecn_flags = TCPH_FLAGS(&p->tcp) & (TCP_ECE | TCP_CWR);
 
   /* dis-arm timeout */
@@ -639,7 +543,7 @@ static int conn_syn_sent_packet(struct connection *c, const struct pkt_tcp *p,
 
   if ((TCPH_FLAGS(&p->tcp) & (TCP_SYN | TCP_ACK)) != (TCP_SYN | TCP_ACK)) {
     fprintf(stderr, "conn_syn_sent_packet: unexpected flags %x\n",
-            TCPH_FLAGS(&p->tcp));
+        TCPH_FLAGS(&p->tcp));
     return -1;
   }
   if (opts->ts == NULL) {
@@ -658,28 +562,20 @@ static int conn_syn_sent_packet(struct connection *c, const struct pkt_tcp *p,
     c->flags |= NICIF_CONN_ECN;
   }
 
-  if (opts->window_scale) {
-    c->tx_win_scale = opts->window_scale_shift;
-  } else {
-    c->tx_win_scale = 0;
-    c->rx_win_scale = 0;
-  }
-
   cc_conn_init(c);
 
   c->comp.q = &conn_async_q;
   c->comp.notify_fd = -1;
   c->comp.status = 0;
 
-  if (nicif_connection_add(
-          c->db_id, c->remote_mac, c->local_ip, c->local_port, c->remote_ip,
-          c->remote_port, c->rx_buf - (uint8_t *)tas_shm, c->rx_len,
-          c->rx_win_scale, c->tx_buf - (uint8_t *)tas_shm, c->tx_len,
-          c->tx_win_scale, c->remote_seq, c->local_seq, c->opaque, c->flags,
-          c->cc_rate, c->fn_core, c->flow_group, &c->flow_id) != 0) {
+  if (nicif_connection_add(c->db_id, c->remote_mac, c->local_ip, c->local_port,
+        c->remote_ip, c->remote_port, c->rx_buf - (uint8_t *) tas_shm,
+        c->rx_len, c->tx_buf - (uint8_t *) tas_shm, c->tx_len,
+        c->remote_seq, c->local_seq, c->opaque, c->flags, c->cc_rate,
+        c->fn_core, c->flow_group, &c->flow_id)
+      != 0)
+  {
     fprintf(stderr, "conn_syn_sent_packet: nicif_connection_add failed\n");
-    /* conn_failed() destroys c: undo cc_conn_init() first. */
-    cc_conn_remove(c);
     return -1;
   }
 
@@ -688,69 +584,41 @@ static int conn_syn_sent_packet(struct connection *c, const struct pkt_tcp *p,
   c->status = CONN_OPEN;
 
   /* send ACK */
-  send_control(c, TCP_ACK, 1, c->syn_ts, 0, 0);
+  send_control(c, TCP_ACK, 1, c->syn_ts, 0);
 
   CONN_DEBUG0(c, "conn_syn_sent_packet: ACK sent\n");
 
-  if (appif_conn_opened(c, 0) != 0) {
-    /* No completion slot: like a deferred accept, tcp_poll publishes OPENED
-     * (and then any RESET that arrives meanwhile). */
-    c->status = CONN_REG_SYNACK;
-    nbqueue_enq(&conn_async_q, &c->comp.el);
-  }
+  appif_conn_opened(c, 0);
 
   return 0;
 }
 
-static int conn_reg_synack(struct connection *c) {
+static int conn_reg_synack(struct connection *c)
+{
   uint32_t ecn_flags = 0;
-  struct listener *l = c->accept_listener;
 
-  int reset = c->status != CONN_REG_SYNACK;
-  int status = c->status;
-  int ret;
-
-  if (c->status != CONN_REG_RESET_NOTIFY) {
-    c->status = CONN_OPEN;
-    /* Only accepted connections carry a listener; outbound ones defer OPENED. */
-    ret = (l != NULL ? appif_accept_conn(c, 0) : appif_conn_opened(c, 0));
-    if (ret != 0) {
-      c->status = status;
-      return 1;
-    }
-    if (reset)
-      c->status = CONN_REG_RESET_NOTIFY;
-  }
-  if (reset) {
-    if (appif_conn_reset(c) != 0)
-      return 1;
-    c->status = CONN_RESET;
-  }
-  if (l == NULL)
-    return 0;
-  assert(l->registering > 0);
-  l->registering--;
-  c->accept_listener = NULL;
-  if (reset)
-    return 0;
+  c->status = CONN_OPEN;
 
   if ((c->flags & NICIF_CONN_ECN) == NICIF_CONN_ECN) {
     ecn_flags = TCP_ECE;
   }
 
   /* send ACK */
-  send_control(c, TCP_SYN | TCP_ACK | ecn_flags, 1, c->syn_ts, TCP_MSS, c->rx_win_scale);
+  send_control(c, TCP_SYN | TCP_ACK | ecn_flags, 1, c->syn_ts, TCP_MSS);
+
+  appif_accept_conn(c, 0);
 
   return 0;
 }
 
-static inline uint16_t port_alloc(void) {
+static inline uint16_t port_alloc(void)
+{
   uint16_t p, p_start, p_next;
 
   p = p_start = port_eph_hint;
   do {
-    p_next = (((uint16_t)(p + 1)) < (uint16_t)PORT_FIRST_EPH ? PORT_FIRST_EPH
-                                                             : p + 1);
+    p_next = (((uint16_t) (p + 1)) < (uint16_t) PORT_FIRST_EPH ?
+        PORT_FIRST_EPH : p + 1);
 
     if ((ports[p] & PORT_TYPE_MASK) == PORT_TYPE_UNUSED) {
       port_eph_hint = p_next;
@@ -763,7 +631,8 @@ static inline uint16_t port_alloc(void) {
   return 0;
 }
 
-static inline struct connection *conn_alloc(void) {
+static inline struct connection *conn_alloc(void)
+{
   struct connection *conn;
   uintptr_t off_rx, off_tx;
 
@@ -785,56 +654,52 @@ static inline struct connection *conn_alloc(void) {
     return NULL;
   }
 
-  conn->rx_buf = (uint8_t *)tas_shm + off_rx;
+  conn->rx_buf = (uint8_t *) tas_shm + off_rx;
   conn->rx_len = config.tcp_rxbuf_len;
-  conn->rx_win_scale = conn->rx_len > 0xFFFF > 0 ? (int)(ceil(log2(conn->rx_len) - log2(0xFFFF))) : 0;
-  conn->tx_buf = (uint8_t *)tas_shm + off_tx;
+  conn->tx_buf = (uint8_t *) tas_shm + off_tx;
   conn->tx_len = config.tcp_txbuf_len;
-  conn->tx_win_scale = 0;
-
   conn->to_armed = 0;
-  /* tcp_accept() sets this; outbound connections never have a listener. */
-  conn->accept_listener = NULL;
 
   return conn;
 }
 
-static inline void conn_free(struct connection *conn) {
+static inline void conn_free(struct connection *conn)
+{
   packetmem_free(conn->tx_handle);
   packetmem_free(conn->rx_handle);
   free(conn);
 }
 
 static inline uint32_t conn_hash(uint32_t l_ip, uint32_t r_ip, uint16_t l_po,
-                                 uint16_t r_po) {
-  return crc32c_sse42_u32(l_po | (((uint32_t)r_po) << 16),
-                          crc32c_sse42_u64(l_ip | (((uint64_t)r_ip) << 32), 0));
+    uint16_t r_po)
+{
+  return crc32c_sse42_u32(l_po | (((uint32_t) r_po) << 16),
+      crc32c_sse42_u64(l_ip | (((uint64_t) r_ip) << 32), 0));
 }
 
-static void conn_register(struct connection *conn) {
+static void conn_register(struct connection *conn)
+{
   uint32_t h;
 
   h = conn_hash(conn->local_ip, conn->remote_ip, conn->local_port,
-                conn->remote_port) %
-      TCP_HTSIZE;
+      conn->remote_port) % TCP_HTSIZE;
 
   conn->ht_next = tcp_hashtable[h];
   tcp_hashtable[h] = conn;
 }
 
-static void conn_unregister(struct connection *conn) {
+static void conn_unregister(struct connection *conn)
+{
   struct connection *cp = NULL;
   uint32_t h;
 
   h = conn_hash(conn->local_ip, conn->remote_ip, conn->local_port,
-                conn->remote_port) %
-      TCP_HTSIZE;
+      conn->remote_port) % TCP_HTSIZE;
   if (tcp_hashtable[h] == conn) {
     tcp_hashtable[h] = conn->ht_next;
   } else {
     for (cp = tcp_hashtable[h]; cp != NULL && cp->ht_next != conn;
-         cp = cp->ht_next)
-      ;
+        cp = cp->ht_next);
     if (cp == NULL) {
       fprintf(stderr, "conn_unregister: connection not found in ht\n");
       abort();
@@ -844,46 +709,39 @@ static void conn_unregister(struct connection *conn) {
   }
 }
 
-static struct connection *conn_lookup(const struct pkt_tcp *p) {
+static struct connection *conn_lookup(const struct pkt_tcp *p)
+{
   uint32_t h;
   struct connection *c;
 
   h = conn_hash(f_beui32(p->ip.dest), f_beui32(p->ip.src),
-                f_beui16(p->tcp.dest), f_beui16(p->tcp.src)) %
-      TCP_HTSIZE;
+      f_beui16(p->tcp.dest), f_beui16(p->tcp.src)) % TCP_HTSIZE;
 
   for (c = tcp_hashtable[h]; c != NULL; c = c->ht_next) {
     if (f_beui32(p->ip.src) == c->remote_ip &&
         f_beui16(p->tcp.dest) == c->local_port &&
-        f_beui16(p->tcp.src) == c->remote_port) {
+        f_beui16(p->tcp.src) == c->remote_port)
+    {
       return c;
     }
   }
   return NULL;
 }
 
-static void conn_failed(struct connection *c, int status) {
+static void conn_failed(struct connection *c, int status)
+{
   conn_unregister(c);
   if (c->to_armed) {
     conn_timeout_disarm(c);
   }
 
-  /* The 4-tuple is gone: release the ephemeral port with it. */
-  if (ports[c->local_port] == ((uintptr_t) c | PORT_TYPE_CONN)) {
-    ports[c->local_port] = PORT_TYPE_UNUSED;
-  }
-
   c->status = CONN_FAILED;
-  c->comp.status = status;
 
-  /* appif_conn_opened() unlinks and destroys c once the failure is published;
-   * without a completion slot c stays linked and tcp_poll retries. */
-  if (appif_conn_opened(c, status) != 0) {
-    nbqueue_enq(&conn_async_q, &c->comp.el);
-  }
+  appif_conn_opened(c, status);
 }
 
-static void conn_timeout_arm(struct connection *c, int type) {
+static void conn_timeout_arm(struct connection *c, int type)
+{
   uint32_t to;
 
   assert(!c->to_armed);
@@ -894,22 +752,18 @@ static void conn_timeout_arm(struct connection *c, int type) {
   util_timeout_arm(&timeout_mgr, &c->to, to, TO_TCP_HANDSHAKE);
 }
 
-static void conn_timeout_disarm(struct connection *c) {
+static void conn_timeout_disarm(struct connection *c)
+{
   assert(c->to_armed);
   c->to_armed = 0;
 
   util_timeout_disarm(&timeout_mgr, &c->to);
 }
 
-static int conn_close_timeout(struct connection *c) {
-  /* Publish CLOSE (and unlink from the application) before releasing
-   * anything: without a completion slot c must stay intact for a retry. */
-  if (appif_conn_closed(c, 0) != 0) {
-    return -1;
-  }
-
+static void conn_close_timeout(struct connection *c)
+{
   /* free port */
-  if (ports[c->local_port] == ((uintptr_t) c | PORT_TYPE_CONN)) {
+  if ((ports[c->local_port] & PORT_TYPE_MASK) == PORT_TYPE_CONN) {
     ports[c->local_port] = 0;
   }
 
@@ -924,26 +778,30 @@ static int conn_close_timeout(struct connection *c) {
   nicif_connection_free(c->flow_id);
 
   /* free ephemeral port */
-  if (ports[c->local_port] == ((uintptr_t) c | PORT_TYPE_CONN)) {
+  if ((ports[c->local_port] & PORT_TYPE_MASK) == PORT_TYPE_CONN) {
     ports[c->local_port] = PORT_TYPE_UNUSED;
   }
 
+  /* notify application */
+  appif_conn_closed(c, 0);
+
   free(c);
-  return 0;
 }
 
 /** simple hash of 64-bits to 32 bits */
-static inline uint32_t hash_64_to_32(uint64_t key) {
+static inline uint32_t hash_64_to_32(uint64_t key)
+{
   key = (~key) + (key << 18);
   key = key ^ (key >> 31);
   key = key * 21;
   key = key ^ (key >> 11);
   key = key + (key << 6);
   key = key ^ (key >> 22);
-  return (uint32_t)key;
+  return (uint32_t) key;
 }
 
-static struct listener *listener_lookup(const struct pkt_tcp *p) {
+static struct listener *listener_lookup(const struct pkt_tcp *p)
+{
   uint16_t local_port = f_beui16(p->tcp.dest);
   uint32_t hash;
   uint8_t type;
@@ -952,31 +810,23 @@ static struct listener *listener_lookup(const struct pkt_tcp *p) {
   type = ports[local_port] & PORT_TYPE_MASK;
   if (type == PORT_TYPE_LISTEN) {
     /* single listener socket */
-    return (struct listener *)(ports[local_port] & ~PORT_TYPE_MASK);
+    return (struct listener *) (ports[local_port] & ~PORT_TYPE_MASK);
   } else if (type == PORT_TYPE_LMULTI) {
     /* multiple listener sockets, calculate hash */
-    lm = (struct listen_multi *)(ports[local_port] & ~PORT_TYPE_MASK);
-    static int listener_rr_counter = 0;
-
-    switch (config.lb_algorithm) {
-      case CONFIG_LB_HASH:
-        hash = hash_64_to_32(((uint64_t)f_beui32(p->ip.src) << 32) |
-                             ((uint32_t)f_beui16(p->tcp.src) << 16) |
-                             local_port);
-        return lm->ls[hash % lm->num];
-      case CONFIG_LB_RR:
-        return lm->ls[(listener_rr_counter++) % lm->num];
-    }
+    lm = (struct listen_multi *) (ports[local_port] & ~PORT_TYPE_MASK);
+    hash = hash_64_to_32(((uint64_t) f_beui32(p->ip.src) << 32) |
+        ((uint32_t) f_beui16(p->tcp.src) << 16) | local_port);
+    return lm->ls[hash % lm->num];
   } else {
     return NULL;
   }
 
-  return (struct listener *)(ports[local_port] & ~PORT_TYPE_MASK);
+  return (struct listener *) (ports[local_port] & ~PORT_TYPE_MASK);
 }
 
 static void listener_packet(struct listener *l, const struct pkt_tcp *p,
-                            const struct tcp_opts *opts, uint32_t fn_core,
-                            uint16_t flow_group) {
+    const struct tcp_opts *opts, uint32_t fn_core, uint16_t flow_group)
+{
   struct backlog_slot *bls;
   uint16_t len;
   uint32_t bp, n;
@@ -993,19 +843,21 @@ static void listener_packet(struct listener *l, const struct pkt_tcp *p,
   len = sizeof(p->eth) + f_beui16(p->ip.len);
   if (len > sizeof(bls->buf)) {
     fprintf(stderr, "listener_packet: SYN larger than backlog buffer, "
-                    "dropping\n");
+        "dropping\n");
     return;
   }
 
   /* make sure we don't already have this 4-tuple */
   for (n = 0, bp = l->backlog_pos; n < l->backlog_used;
-       n++, bp = (bp + 1) % l->backlog_len) {
+      n++, bp = (bp + 1) % l->backlog_len)
+  {
     bls = l->backlog_ptrs[bp];
-    bl_p = (struct pkt_tcp *)bls->buf;
+    bl_p = (struct pkt_tcp *) bls->buf;
     if (f_beui32(p->ip.src) == f_beui32(bl_p->ip.src) &&
         f_beui32(p->ip.dest) == f_beui32(bl_p->ip.dest) &&
         f_beui16(p->tcp.src) == f_beui16(bl_p->tcp.src) &&
-        f_beui16(p->tcp.dest) == f_beui16(bl_p->tcp.dest)) {
+        f_beui16(p->tcp.dest) == f_beui16(bl_p->tcp.dest))
+    {
       return;
     }
   }
@@ -1014,6 +866,7 @@ static void listener_packet(struct listener *l, const struct pkt_tcp *p,
     fprintf(stderr, "listener_packet: backlog queue full\n");
     return;
   }
+
 
   bp = l->backlog_pos + l->backlog_used;
   if (bp >= l->backlog_len) {
@@ -1028,14 +881,6 @@ static void listener_packet(struct listener *l, const struct pkt_tcp *p,
   bls->len = len;
 
   l->backlog_used++;
-#if defined (HANDSHAKE_DEBUG)
-  static int syn_received = 0;
-  char buf[128];
-  utils_datetime(buf, sizeof(buf));
-  fprintf(stderr, "[%s] [Step 1] (%d -> %d) SYN received: backlog: %d, total: %d\n", buf,
-          f_beui16(p->tcp.src), f_beui16(p->tcp.dest), l->backlog_used, __atomic_add_fetch(&syn_received, 1, __ATOMIC_SEQ_CST));
-  fflush(stderr);
-#endif
 
   appif_listen_newconn(l, f_beui32(p->ip.src), f_beui16(p->tcp.src));
 
@@ -1045,7 +890,8 @@ static void listener_packet(struct listener *l, const struct pkt_tcp *p,
   }
 }
 
-static void listener_accept(struct listener *l) {
+static void listener_accept(struct listener *l)
+{
   struct connection *c = l->wait_conns;
   struct backlog_slot *bls;
   const struct pkt_tcp *p;
@@ -1060,12 +906,11 @@ static void listener_accept(struct listener *l) {
   bls = l->backlog_ptrs[l->backlog_pos];
   fn_core = l->backlog_cores[l->backlog_pos];
   flow_group = l->backlog_fgs[l->backlog_pos];
-  p = (const struct pkt_tcp *)bls->buf;
+  p = (const struct pkt_tcp *) bls->buf;
   ret = parse_options(p, bls->len, &opts);
-
   if (ret != 0 || opts.ts == NULL) {
     fprintf(stderr, "listener_packet: parsing options failed or no timestamp "
-                    "option\n");
+        "option\n");
     goto out;
   }
 
@@ -1088,13 +933,6 @@ static void listener_accept(struct listener *l) {
     c->flags |= NICIF_CONN_ECN;
   }
 
-  if (opts.window_scale) {
-    c->tx_win_scale = opts.window_scale_shift;
-  } else {
-    c->tx_win_scale = 0;
-    c->rx_win_scale = 0;
-  }
-
   cc_conn_init(c);
 
   c->status = CONN_REG_SYNACK;
@@ -1103,31 +941,18 @@ static void listener_accept(struct listener *l) {
   c->comp.notify_fd = -1;
   c->comp.status = 0;
 
-  c->cc_last_ts = 0;
-  c->cc_rtt = 0;
-  c->cc_last_drops = 0;
-  c->cc_last_acks = 0;
-  c->cc_last_ackb = 0;
-  c->cc_last_ecnb = 0;
-
-  c->cc_rate = 0;
-  c->cc_rexmits = 0;
-
-  if (nicif_connection_add(
-          c->db_id, c->remote_mac, c->local_ip, c->local_port, c->remote_ip,
-          c->remote_port, c->rx_buf - (uint8_t *)tas_shm, c->rx_len,
-          c->rx_win_scale, c->tx_buf - (uint8_t *)tas_shm, c->tx_len,
-          c->tx_win_scale, c->remote_seq, c->local_seq + 1, c->opaque, c->flags,
-          c->cc_rate, c->fn_core, c->flow_group, &c->flow_id) != 0) {
+  if (nicif_connection_add(c->db_id, c->remote_mac, c->local_ip, c->local_port,
+        c->remote_ip, c->remote_port, c->rx_buf - (uint8_t *) tas_shm,
+        c->rx_len, c->tx_buf - (uint8_t *) tas_shm, c->tx_len,
+        c->remote_seq, c->local_seq + 1, c->opaque, c->flags, c->cc_rate,
+        c->fn_core, c->flow_group, &c->flow_id)
+      != 0)
+  {
     fprintf(stderr, "listener_packet: nicif_connection_add failed\n");
-    /* c stays on wait_conns for the next SYN: undo cc_conn_init(). */
-    cc_conn_remove(c);
-    c->status = CONN_SYN_WAIT;
     goto out;
   }
 
   l->wait_conns = c->ht_next;
-  l->registering++;
   conn_register(c);
   nbqueue_enq(&conn_async_q, &c->comp.el);
 
@@ -1140,17 +965,16 @@ out:
 }
 
 static inline int send_control_raw(uint64_t remote_mac, uint32_t remote_ip,
-                                   uint16_t remote_port, uint16_t local_port,
-                                   uint32_t local_seq, uint32_t remote_seq,
-                                   uint16_t flags, int ts_opt, uint32_t ts_echo,
-                                   uint16_t mss_opt, uint8_t window_scale_opt) {
+    uint16_t remote_port, uint16_t local_port, uint32_t local_seq,
+    uint32_t remote_seq, uint16_t flags, int ts_opt, uint32_t ts_echo,
+    uint16_t mss_opt)
+{
   uint32_t new_tail;
   struct pkt_tcp *p;
   struct tcp_mss_opt *opt_mss;
   struct tcp_timestamp_opt *opt_ts;
-  struct tcp_window_scale_opt *opt_window_scale;
   uint8_t optlen;
-  uint16_t len, off_ts, off_mss, off_window_scale;
+  uint16_t len, off_ts, off_mss;
 
   /* calculate header length depending on options */
   optlen = 0;
@@ -1158,14 +982,11 @@ static inline int send_control_raw(uint64_t remote_mac, uint32_t remote_ip,
   optlen += (mss_opt ? sizeof(*opt_mss) : 0);
   off_ts = optlen;
   optlen += (ts_opt ? sizeof(*opt_ts) : 0);
-  off_window_scale = optlen;
-  optlen += (window_scale_opt ? 3 : 0);
   optlen = (optlen + 3) & ~3;
-
   len = sizeof(*p) + optlen;
 
   /** allocate send buffer */
-  if (nicif_tx_alloc(len, (void **)&p, &new_tail) != 0) {
+  if (nicif_tx_alloc(len, (void **) &p, &new_tail) != 0) {
     fprintf(stderr, "send_control failed\n");
     return -1;
   }
@@ -1199,7 +1020,7 @@ static inline int send_control_raw(uint64_t remote_mac, uint32_t remote_ip,
 
   /* if requested: add mss option */
   if (mss_opt) {
-    opt_mss = (struct tcp_mss_opt *)((uint8_t *)(p + 1) + off_mss);
+    opt_mss = (struct tcp_mss_opt *) ((uint8_t *) (p + 1) + off_mss);
     opt_mss->kind = TCP_OPT_MSS;
     opt_mss->length = sizeof(*opt_mss);
     opt_mss->mss = t_beui16(mss_opt);
@@ -1207,7 +1028,7 @@ static inline int send_control_raw(uint64_t remote_mac, uint32_t remote_ip,
 
   /* if requested: add timestamp option */
   if (ts_opt) {
-    opt_ts = (struct tcp_timestamp_opt *)((uint8_t *)(p + 1) + off_ts);
+    opt_ts = (struct tcp_timestamp_opt *) ((uint8_t *) (p + 1) + off_ts);
     memset(opt_ts, 0, optlen);
     opt_ts->kind = TCP_OPT_TIMESTAMP;
     opt_ts->length = sizeof(*opt_ts);
@@ -1215,32 +1036,26 @@ static inline int send_control_raw(uint64_t remote_mac, uint32_t remote_ip,
     opt_ts->ts_ecr = t_beui32(ts_echo);
   }
 
-  if (window_scale_opt) {
-    opt_window_scale =
-        (struct tcp_window_scale_opt *)((uint8_t *)(p + 1) + off_window_scale);
-    opt_window_scale->kind = TCP_OPT_WINDOW_SCALE;
-    opt_window_scale->length = 3;
-    opt_window_scale->shift = window_scale_opt;
-  }
-
   /* calculate header checksums */
-  p->ip.chksum = rte_ipv4_cksum((void *)&p->ip);
-  p->tcp.chksum = rte_ipv4_udptcp_cksum((void *)&p->ip, (void *)&p->tcp);
-
+  p->ip.chksum = rte_ipv4_cksum((void *) &p->ip);
+  p->tcp.chksum = rte_ipv4_udptcp_cksum((void *) &p->ip, (void *) &p->tcp);
+  
   /* send packet */
   nicif_tx_send(new_tail, 0);
   return 0;
 }
 
 static inline int send_control(const struct connection *conn, uint16_t flags,
-                               int ts_opt, uint32_t ts_echo, uint16_t mss_opt, uint8_t window_scale_opt) {
+    int ts_opt, uint32_t ts_echo, uint16_t mss_opt)
+{
   return send_control_raw(conn->remote_mac, conn->remote_ip, conn->remote_port,
-                          conn->local_port, conn->local_seq, conn->remote_seq,
-                          flags, ts_opt, ts_echo, mss_opt, window_scale_opt);
+      conn->local_port, conn->local_seq, conn->remote_seq, flags, ts_opt,
+      ts_echo, mss_opt);
 }
 
 static inline int send_reset(const struct pkt_tcp *p,
-                             const struct tcp_opts *opts) {
+    const struct tcp_opts *opts)
+{
   int ts_opt = 0;
   uint32_t ts_val;
   uint64_t remote_mac = 0;
@@ -1252,26 +1067,24 @@ static inline int send_reset(const struct pkt_tcp *p,
 
   memcpy(&remote_mac, &p->eth.src, ETH_ADDR_LEN);
   return send_control_raw(remote_mac, f_beui32(p->ip.src), f_beui16(p->tcp.src),
-                          f_beui16(p->tcp.dest), f_beui32(p->tcp.ackno),
-                          f_beui32(p->tcp.seqno) + 1, TCP_RST | TCP_ACK, ts_opt,
-                          ts_val, 0, 0);
+      f_beui16(p->tcp.dest), f_beui32(p->tcp.ackno), f_beui32(p->tcp.seqno) + 1,
+      TCP_RST | TCP_ACK, ts_opt, ts_val, 0);
 }
 
 static inline int parse_options(const struct pkt_tcp *p, uint16_t len,
-                                struct tcp_opts *opts) {
-  uint8_t *opt = (uint8_t *)(p + 1);
+    struct tcp_opts *opts)
+{
+  uint8_t *opt = (uint8_t *) (p + 1);
   uint16_t opts_len = TCPH_HDRLEN(&p->tcp) * 4 - 20;
   uint16_t off = 0;
   uint8_t opt_kind, opt_len, opt_avail;
 
   opts->ts = NULL;
   opts->mss = NULL;
-  opts->window_scale = NULL;
 
   /* whole header not in buf */
   if (TCPH_HDRLEN(&p->tcp) < 5 || opts_len > (len - sizeof(*p))) {
-    fprintf(stderr, "hdrlen=%u opts_len=%u len=%u so=%zu\n",
-            TCPH_HDRLEN(&p->tcp), opts_len, len, sizeof(*p));
+    fprintf(stderr, "hdrlen=%u opts_len=%u len=%u so=%zu\n", TCPH_HDRLEN(&p->tcp), opts_len, len, sizeof(*p));
     return -1;
   }
 
@@ -1284,44 +1097,26 @@ static inline int parse_options(const struct pkt_tcp *p, uint16_t len,
       opt_len = 1;
     } else {
       if (opt_avail < 2) {
-        fprintf(stderr, "parse_options: opt_avail=%u kind=%u off=%u\n",
-                opt_avail, opt_kind, off);
+        fprintf(stderr, "parse_options: opt_avail=%u kind=%u off=%u\n", opt_avail, opt_kind,  off);
         return -1;
       }
 
       opt_len = opt[off + 1];
       if (opt_kind == TCP_OPT_MSS) {
         if (opt_len != sizeof(struct tcp_mss_opt)) {
-          fprintf(stderr,
-                  "parse_options: mss option size wrong (expect %zu "
-                  "got %u)\n",
-                  sizeof(struct tcp_mss_opt), opt_len);
+          fprintf(stderr, "parse_options: mss option size wrong (expect %zu "
+              "got %u)\n", sizeof(struct tcp_mss_opt), opt_len);
           return -1;
         }
 
-        opts->mss = (struct tcp_mss_opt *)(opt + off);
+        opts->mss = (struct tcp_mss_opt *) (opt + off);
       } else if (opt_kind == TCP_OPT_TIMESTAMP) {
         if (opt_len != sizeof(struct tcp_timestamp_opt)) {
-          fprintf(stderr, "parse_options: opt_len=%u so=%zu\n", opt_len,
-                  sizeof(struct tcp_timestamp_opt));
+          fprintf(stderr, "parse_options: opt_len=%u so=%zu\n", opt_len, sizeof(struct tcp_timestamp_opt));
           return -1;
         }
 
-        opts->ts = (struct tcp_timestamp_opt *)(opt + off);
-      } else if (opt_kind == TCP_OPT_WINDOW_SCALE) {
-        if (opt_len != sizeof(struct tcp_window_scale_opt)) {
-          fprintf(stderr, "parse_options: opt_len=%u so=%zu\n", opt_len,
-                  sizeof(struct tcp_window_scale_opt));
-          return -1;
-        }
-        opts->window_scale = (struct tcp_window_scale_opt *)(opt + off);
-        /* RFC 7323 section 2.3: log a shift above 14 and use 14 */
-        opts->window_scale_shift = opts->window_scale->shift;
-        if (opts->window_scale_shift > 14) {
-          fprintf(stderr, "parse_options: window scale shift %u above 14, "
-                  "using 14\n", opts->window_scale_shift);
-          opts->window_scale_shift = 14;
-        }
+        opts->ts = (struct tcp_timestamp_opt *) (opt + off);
       }
     }
     off += opt_len;

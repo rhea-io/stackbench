@@ -35,7 +35,6 @@
 
 #include "internal.h"
 #include "fastemu.h"
-#include "rte_errno.h"
 
 #define DATAPLANE_TSCS
 
@@ -108,7 +107,7 @@ int dataplane_context_init(struct dataplane_context *ctx)
   if ((ctx->qman_fwd_ring = rte_ring_create(name, 32 * 1024, rte_socket_id(),
           RING_F_SC_DEQ)) == NULL)
   {
-    fprintf(stderr, "initializing rte_ring_create: %s\n", rte_strerror(rte_errno));
+    fprintf(stderr, "initializing rte_ring_create");
     return -1;
   }
 
@@ -150,7 +149,6 @@ void dataplane_loop(struct dataplane_context *ctx)
   notify_canblock_reset(&nbs);
   while (!exited) {
     unsigned n = 0;
-    unsigned n_rx = 0, n_qman_fwd = 0, n_qman = 0, n_queues = 0, n_kernel = 0;
 
     /* count cycles of previous iteration if it was busy */
     prev_cyc = cyc;
@@ -162,25 +160,20 @@ void dataplane_loop(struct dataplane_context *ctx)
     ts = qman_timestamp(cyc);
 
     STATS_TS(start);
-    n_rx = poll_rx(ctx, ts, cyc);
-    n += n_rx;
+    n += poll_rx(ctx, ts, cyc);
     STATS_TS(rx);
     tx_flush(ctx);
 
-    n_qman_fwd = poll_qman_fwd(ctx, ts);
-    n += n_qman_fwd;
+    n += poll_qman_fwd(ctx, ts);
 
     STATS_TSADD(ctx, cyc_rx, rx - start);
-    n_qman = poll_qman(ctx, ts);
-    n += n_qman;
+    n += poll_qman(ctx, ts);
     STATS_TS(qm);
     STATS_TSADD(ctx, cyc_qm, qm - rx);
-    n_queues = poll_queues(ctx, ts);
-    n += n_queues;
+    n += poll_queues(ctx, ts);
     STATS_TS(qs);
     STATS_TSADD(ctx, cyc_qs, qs - qm);
-    n_kernel = poll_kernel(ctx, ts);
-    n += n_kernel;
+    n += poll_kernel(ctx, ts);
 
     /* flush transmit buffer */
     tx_flush(ctx);
@@ -189,16 +182,6 @@ void dataplane_loop(struct dataplane_context *ctx)
       poll_scale(ctx);
 
     was_idle = (n == 0);
-#if defined (UTILIZATION_TRACKING)
-    ctx->loadman_total_poll += 1;
-    ctx->loadman_empty_poll += (n == 0) ? 1 : 0;
-    ctx->loadman_total_event += n;
-    ctx->loadman_total_rx_event += n_rx;
-    ctx->loadman_total_qman_fwd_event += n_qman_fwd;
-    ctx->loadman_total_qman_event += n_qman;
-    ctx->loadman_total_queues_event += n_queues;
-    ctx->loadman_total_kernel_event += n_kernel;
-#endif
     if (config.fp_interrupts && notify_canblock(&nbs, !was_idle, cyc)) {
       dataplane_block(ctx, ts);
       notify_canblock_reset(&nbs);
@@ -409,7 +392,7 @@ static unsigned poll_kernel(struct dataplane_context *ctx, uint32_t ts)
 
   for (k = 0; k < max;) {
     ret = fast_kernel_poll(ctx, handles[k], ts);
-
+ 
     if (ret == 0)
       k++;
     else if (ret < 0)

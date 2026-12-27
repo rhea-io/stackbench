@@ -42,44 +42,27 @@
 #include <tas_memif.h>
 #include "internal.h"
 
-#define PERTHREAD_MBUFS (2 * (config.nix_rx_descriptor + config.nix_tx_descriptor))
+#define PERTHREAD_MBUFS 2048
 #define MBUF_SIZE (BUFFER_SIZE + sizeof(struct rte_mbuf) + RTE_PKTMBUF_HEADROOM)
-// #define RX_DESCRIPTORS 256
-// #define TX_DESCRIPTORS 128
-
-static uint8_t mlx5_rss_hash_default_key[] = {
-	0x2c, 0xc6, 0x81, 0xd1,
-	0x5b, 0xdb, 0xf4, 0xf7,
-	0xfc, 0xa2, 0x83, 0x19,
-	0xdb, 0x1a, 0x3e, 0x94,
-	0x6b, 0x9e, 0x38, 0xd9,
-	0x2c, 0x9c, 0x03, 0xd1,
-	0xad, 0x99, 0x44, 0xa7,
-	0xd9, 0x56, 0x3d, 0x59,
-	0x06, 0x3c, 0x25, 0xf3,
-	0xfc, 0x1f, 0xdc, 0x2a,
-};
+#define RX_DESCRIPTORS 256
+#define TX_DESCRIPTORS 128
 
 uint8_t net_port_id = 0;
 static struct rte_eth_conf port_conf = {
     .rxmode = {
-      .mq_mode = RTE_ETH_MQ_RX_RSS,
+      .mq_mode = ETH_MQ_RX_RSS,
       .offloads = 0,
-      .mtu = RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN + 9000,
 #if RTE_VER_YEAR < 18
       .ignore_offload_bitfield = 1,
 #endif
     },
     .txmode = {
-      .mq_mode = RTE_ETH_MQ_TX_NONE,
+      .mq_mode = ETH_MQ_TX_NONE,
       .offloads = 0,
     },
     .rx_adv_conf = {
       .rss_conf = {
-        .rss_hf = 	RTE_ETH_RSS_IP | RTE_ETH_RSS_TCP |
-                              RTE_ETH_RSS_UDP | RTE_ETH_RSS_L2_PAYLOAD,
-        .rss_key_len = sizeof(mlx5_rss_hash_default_key),
-        .rss_key = mlx5_rss_hash_default_key,
+        .rss_hf = ETH_RSS_NONFRAG_IPV4_TCP,
       },
     },
     .intr_conf = {
@@ -151,30 +134,6 @@ int network_init(unsigned n_threads)
     goto error_exit;
   }
 
-  /* Without a hardware RETA, only one fixed fast-path queue is supported. */
-  if (eth_devinfo.reta_size == 0) {
-    if (n_threads != 1 || config.fp_autoscale) {
-      fprintf(stderr, "Error: NIC without a hardware RETA requires "
-          "--fp-cores-max=1 and --fp-no-autoscale\n");
-      goto error_exit;
-    }
-    port_conf.rxmode.mq_mode = RTE_ETH_MQ_RX_NONE;
-    port_conf.rx_adv_conf.rss_conf.rss_hf = 0;
-    port_conf.rx_adv_conf.rss_conf.rss_key = NULL;
-    port_conf.rx_adv_conf.rss_conf.rss_key_len = 0;
-  }
-
-  /* ethdev rejects a key whose length differs from the NIC's (i40e: 52). The
-   * key only seeds the NIC's hash; flows are steered through the RETA. */
-  if (port_conf.rx_adv_conf.rss_conf.rss_key != NULL &&
-      eth_devinfo.hash_key_size != sizeof(mlx5_rss_hash_default_key))
-  {
-    fprintf(stderr, "Note: NIC RSS key size %u != %zu, using the PMD default "
-        "key\n", eth_devinfo.hash_key_size, sizeof(mlx5_rss_hash_default_key));
-    port_conf.rx_adv_conf.rss_conf.rss_key = NULL;
-    port_conf.rx_adv_conf.rss_conf.rss_key_len = 0;
-  }
-
   /* mask unsupported RSS hash functions */
   if ((port_conf.rx_adv_conf.rss_conf.rss_hf &
        eth_devinfo.flow_type_rss_offloads) !=
@@ -185,19 +144,15 @@ int network_init(unsigned n_threads)
     port_conf.rx_adv_conf.rss_conf.rss_hf &= eth_devinfo.flow_type_rss_offloads;
   }
 
-  port_conf.rxmode.offloads =
-    RTE_ETH_RX_OFFLOAD_RSS_HASH & eth_devinfo.rx_offload_capa;
-
   /* enable per port checksum offload if requested */
   if (config.fp_xsumoffload)
     port_conf.txmode.offloads =
-      RTE_ETH_TX_OFFLOAD_IPV4_CKSUM | RTE_ETH_TX_OFFLOAD_TCP_CKSUM;
+      DEV_TX_OFFLOAD_IPV4_CKSUM | DEV_TX_OFFLOAD_TCP_CKSUM;
 
   /* disable rx interrupts if requested */
   if (!config.fp_interrupts)
     port_conf.intr_conf.rxq = 0;
 
-  fprintf(stderr, "run device with %d rx queues and %d tx queues\n", n_threads, n_threads);
   /* initialize port */
   ret = rte_eth_dev_configure(net_port_id, n_threads, n_threads, &port_conf);
   if (ret < 0) {
@@ -216,13 +171,13 @@ int network_init(unsigned n_threads)
 #if RTE_VER_YEAR < 18
   eth_devinfo.default_txconf.txq_flags = ETH_TXQ_FLAGS_IGNORE;
 #endif
-  eth_devinfo.default_rxconf.offloads = port_conf.rxmode.offloads;
+  eth_devinfo.default_rxconf.offloads = 0;
 
   /* enable per-queue checksum offload if requested */
   eth_devinfo.default_txconf.offloads = 0;
   if (config.fp_xsumoffload)
     eth_devinfo.default_txconf.offloads =
-      RTE_ETH_TX_OFFLOAD_IPV4_CKSUM | RTE_ETH_TX_OFFLOAD_TCP_CKSUM;
+      DEV_TX_OFFLOAD_IPV4_CKSUM | DEV_TX_OFFLOAD_TCP_CKSUM;
 
   memcpy(&tas_info->mac_address, &eth_addr, 6);
 
@@ -270,8 +225,7 @@ int network_thread_init(struct dataplane_context *ctx)
   /* initialize tx queue */
   t->queue_id = ctx->id;
   rte_spinlock_lock(&initlock);
-  fprintf(stderr, "initialize port %d, tx queue %d using descriptor length %d\n", net_port_id, t->queue_id, config.nix_tx_descriptor);
-  ret = rte_eth_tx_queue_setup(net_port_id, t->queue_id, config.nix_tx_descriptor,
+  ret = rte_eth_tx_queue_setup(net_port_id, t->queue_id, TX_DESCRIPTORS,
           rte_socket_id(), &eth_devinfo.default_txconf);
   rte_spinlock_unlock(&initlock);
   if (ret != 0) {
@@ -286,8 +240,7 @@ int network_thread_init(struct dataplane_context *ctx)
   /* initialize rx queue */
   t->queue_id = ctx->id;
   rte_spinlock_lock(&initlock);
-  fprintf(stderr, "initialize port %d, rx queue %d using descriptor length %d\n", net_port_id, t->queue_id, config.nix_rx_descriptor);
-  ret = rte_eth_rx_queue_setup(net_port_id, t->queue_id, config.nix_rx_descriptor,
+  ret = rte_eth_rx_queue_setup(net_port_id, t->queue_id, RX_DESCRIPTORS,
           rte_socket_id(), &eth_devinfo.default_rxconf, t->pool);
   rte_spinlock_unlock(&initlock);
   if (ret != 0) {
@@ -309,16 +262,19 @@ int network_thread_init(struct dataplane_context *ctx)
     /* enable vlan stripping if configured */
     if (config.fp_vlan_strip) {
       ret = rte_eth_dev_get_vlan_offload(net_port_id);
-      ret |= RTE_ETH_VLAN_STRIP_OFFLOAD;
+      ret |= ETH_VLAN_STRIP_OFFLOAD;
       if (rte_eth_dev_set_vlan_offload(net_port_id, ret)) {
         fprintf(stderr, "network_thread_init: vlan off set failed\n");
         goto error_tx_queue;
       }
     }
 
-    if (reta_setup() != 0) {
-      fprintf(stderr, "RETA setup failed\n");
-      goto error_tx_queue;
+    /* setting up RETA failed */
+    if (config.fp_autoscale) {
+      if (reta_setup() != 0) {
+        fprintf(stderr, "RETA setup failed\n");
+        goto error_tx_queue;
+      }
     }
     start_done = 1;
   }
@@ -404,18 +360,12 @@ static inline uint16_t core_max(uint16_t num)
 
 int network_scale_up(uint16_t old, uint16_t new)
 {
-  uint16_t i, j, k, c, share;
+  uint16_t i, j, k, c, share = rss_reta_size / new;
   uint16_t outer, inner;
 
-  if (port_conf.rxmode.mq_mode == RTE_ETH_MQ_RX_NONE) {
-    fprintf(stderr, "network_scale_up: scaling requires a hardware RETA\n");
-    return -1;
-  }
-  share = rss_reta_size / new;
-
   /* clear mask */
-  for (k = 0; k < rss_reta_size; k += RTE_ETH_RETA_GROUP_SIZE) {
-    rss_reta[k / RTE_ETH_RETA_GROUP_SIZE].mask = 0;
+  for (k = 0; k < rss_reta_size; k += RTE_RETA_GROUP_SIZE) {
+    rss_reta[k / RTE_RETA_GROUP_SIZE].mask = 0;
   }
 
   k = 0;
@@ -424,8 +374,8 @@ int network_scale_up(uint16_t old, uint16_t new)
       c = core_max(old);
 
       for (; ; k = (k + 1) % rss_reta_size) {
-        outer = k / RTE_ETH_RETA_GROUP_SIZE;
-        inner = k % RTE_ETH_RETA_GROUP_SIZE;
+        outer = k / RTE_RETA_GROUP_SIZE;
+        inner = k % RTE_RETA_GROUP_SIZE;
         if (rss_reta[outer].reta[inner] == c) {
           rss_reta[outer].mask |= 1ULL << inner;
           rss_reta[outer].reta[inner] = j;
@@ -451,19 +401,14 @@ int network_scale_down(uint16_t old, uint16_t new)
 {
   uint16_t i, o_c, n_c, outer, inner;
 
-  if (port_conf.rxmode.mq_mode == RTE_ETH_MQ_RX_NONE) {
-    fprintf(stderr, "network_scale_down: scaling requires a hardware RETA\n");
-    return -1;
-  }
-
   /* clear mask */
-  for (i = 0; i < rss_reta_size; i += RTE_ETH_RETA_GROUP_SIZE) {
-    rss_reta[i / RTE_ETH_RETA_GROUP_SIZE].mask = 0;
+  for (i = 0; i < rss_reta_size; i += RTE_RETA_GROUP_SIZE) {
+    rss_reta[i / RTE_RETA_GROUP_SIZE].mask = 0;
   }
 
   for (i = 0; i < rss_reta_size; i++) {
-    outer = i / RTE_ETH_RETA_GROUP_SIZE;
-    inner = i % RTE_ETH_RETA_GROUP_SIZE;
+    outer = i / RTE_RETA_GROUP_SIZE;
+    inner = i % RTE_RETA_GROUP_SIZE;
 
     o_c = rss_reta[outer].reta[inner];
     if (o_c >= new) {
@@ -492,12 +437,9 @@ static int reta_setup()
   uint16_t i, c;
 
   /* allocate RSS redirection table and core-bucket count table */
-  /* The no-RSS path uses one software flow group, owned by core 0. */
-  rss_reta_size = (port_conf.rxmode.mq_mode == RTE_ETH_MQ_RX_NONE ?
-      1 : eth_devinfo.reta_size);
-  fprintf(stderr, "reta_setup: rss_reta setups with %d entries table to %d cores\n", rss_reta_size, fp_cores_cur);
-  rss_reta = rte_calloc("rss reta", ((rss_reta_size + RTE_ETH_RETA_GROUP_SIZE - 1) /
-        RTE_ETH_RETA_GROUP_SIZE), sizeof(*rss_reta), 0);
+  rss_reta_size = eth_devinfo.reta_size;
+  rss_reta = rte_calloc("rss reta", ((rss_reta_size + RTE_RETA_GROUP_SIZE - 1) /
+        RTE_RETA_GROUP_SIZE), sizeof(*rss_reta), 0);
   rss_core_buckets = rte_calloc("rss core buckets", fp_cores_max,
       sizeof(*rss_core_buckets), 0);
 
@@ -515,14 +457,13 @@ static int reta_setup()
   /* initialize reta */
   for (i = 0, c = 0; i < rss_reta_size; i++) {
     rss_core_buckets[c]++;
-    rss_reta[i / RTE_ETH_RETA_GROUP_SIZE].mask = -1ULL;
-    rss_reta[i / RTE_ETH_RETA_GROUP_SIZE].reta[i % RTE_ETH_RETA_GROUP_SIZE] = c;
+    rss_reta[i / RTE_RETA_GROUP_SIZE].mask = -1ULL;
+    rss_reta[i / RTE_RETA_GROUP_SIZE].reta[i % RTE_RETA_GROUP_SIZE] = c;
     fp_state->flow_group_steering[i] = c;
     c = (c + 1) % fp_cores_cur;
   }
 
-  if (port_conf.rxmode.mq_mode != RTE_ETH_MQ_RX_NONE &&
-      rte_eth_dev_rss_reta_update(net_port_id, rss_reta, rss_reta_size) != 0) {
+  if (rte_eth_dev_rss_reta_update(net_port_id, rss_reta, rss_reta_size) != 0) {
     fprintf(stderr, "reta_setup: rte_eth_dev_rss_reta_update failed\n");
     return -1;
   }
@@ -541,10 +482,7 @@ error_exit:
  */
 static int reta_mlx5_resize(void)
 {
-  /* the mlx5 PMD's names (DPDK drivers/common/mlx5/mlx5_common.h): a PCI
-   * device's, and a sub-function's on the auxiliary bus */
-  if (!strcmp(eth_devinfo.driver_name, "mlx5_pci") ||
-      !strcmp(eth_devinfo.driver_name, "mlx5_auxiliary")) {
+  if (!strcmp(eth_devinfo.driver_name, "net_mlx5")) {
     /* for mlx5 we can increase the size with a call to
      * rte_eth_dev_rss_reta_update with the target size, so just up the
      * reta_sizeo in devinfo so that the reta_setup() call increases it.

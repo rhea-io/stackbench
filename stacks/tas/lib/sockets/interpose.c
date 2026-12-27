@@ -22,14 +22,10 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
-#undef _FORTIFY_SOURCE
-#define _FORTIFY_SOURCE 0
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
 #include <errno.h>
-#include <sched.h>
 #define __USE_GNU
 #include <dlfcn.h>
 #include <pthread.h>
@@ -783,7 +779,7 @@ static inline void ensure_init(void)
       init_done = 1;
     } else {
       while (init_done == 0) {
-        sched_yield();
+        pthread_yield();
       }
       MEM_BARRIER();
     }

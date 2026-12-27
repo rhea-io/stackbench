@@ -102,10 +102,6 @@ void fast_kernel_packet(struct dataplane_context *ctx,
   struct flextcp_pl_krx *krx;
   uint16_t len;
 
-  // struct pkt_tcp *p = network_buf_bufoff(nbh);
-  // if (((TCPH_FLAGS(&p->tcp) & TCP_SYN)) && ((TCPH_FLAGS(&p->tcp) & (TCP_RST | TCP_ACK)) == 0))
-  //   fprintf(stderr, "accept SYN (%d) on core %d\n", f_beui16(p->tcp.src), ctx->id);
-
   /* queue not initialized yet */
   if (kctx->rx_len == 0) {
     return;

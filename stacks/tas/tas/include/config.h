@@ -39,12 +39,6 @@ enum config_cc_algorithm {
   CONFIG_CC_CONST_RATE,
 };
 
-/** connection distribution algorithms */
-enum config_lb_algorithm {
-  CONFIG_LB_HASH,
-  CONFIG_LB_RR
-};
-
 /** Struct containing the parsed configuration parameters */
 struct configuration {
   /* shared memory size */
@@ -53,12 +47,6 @@ struct configuration {
   uint64_t nic_rx_len;
   /** Kernel nic transmit queue length. */
   uint64_t nic_tx_len;
-  /** NIC RX descriptor */
-  uint32_t nix_rx_descriptor;
-  /** NIC TX descriptor */
-  uint32_t nix_tx_descriptor;
-  /** Device MTU */
-  uint32_t mtu;
   /** App context -> kernel queue length. */
   uint64_t app_kin_len;
   /** App context <- kernel queue length. */
@@ -87,7 +75,6 @@ struct configuration {
   uint32_t arp_to_max;
   /** Congestion control algorithm */
   enum config_cc_algorithm cc_algorithm;
-  enum config_lb_algorithm lb_algorithm;
   /** CC: minimum delay between running control loop [us] */
   uint32_t cc_control_granularity;
   /** CC: control interval (multiples of conn RTT) */

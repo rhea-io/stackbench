@@ -29,7 +29,3 @@ doc/xml
 doc/_build
 .dockerwrap
 Makefile.local
-
-build/
-install/
-.cache/

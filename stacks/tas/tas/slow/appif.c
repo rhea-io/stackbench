@@ -175,13 +175,7 @@ unsigned appif_poll(void)
       if (ctx->ready == 0) {
         continue;
       }
-      for (i = 0; i < 256; i++) {
-        if (appif_ctx_poll(app, ctx)) {
-          n++;
-        } else {
-          break;
-        }
-      }
+      n += appif_ctx_poll(app, ctx);
     }
   }
 
@@ -373,7 +367,7 @@ static void uxsocket_accept(void)
   }
 
   /* allocate application struct */
-  if ((app = calloc(1, sizeof(*app))) == NULL) {
+  if ((app = malloc(sizeof(*app))) == NULL) {
     fprintf(stderr, "uxsocket_accept: malloc of app struct failed\n");
     close(cfd);
     return;
@@ -455,7 +449,6 @@ static void uxsocket_receive(struct application *app)
     char buf[CMSG_SPACE(sizeof(int))];
     struct cmsghdr align;
   } u;
-  memset(&u, 0, sizeof(u));
   struct msghdr msg = {
     .msg_name = NULL,
     .msg_namelen = 0,

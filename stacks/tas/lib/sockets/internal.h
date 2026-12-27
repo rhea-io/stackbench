@@ -49,7 +49,6 @@ enum socket_flags {
   SOF_BOUND = 2,
   SOF_REUSEPORT = 4,
   SOF_CLOEXEC = 8,
-  SOF_LINGER = 16,
 };
 
 enum conn_status {
@@ -63,8 +62,6 @@ enum listen_status {
   SOL_OPENING = 0,
   SOL_OPEN = 1,
   SOL_FAILED = 2,
-  SOL_CLOSING = 3,
-  SOL_CLOSED = 4,
 };
 
 enum conn_stflags {
@@ -98,9 +95,6 @@ struct socket_listen {
   struct flextcp_listener l;
   struct socket_pending *pending;
   int backlog;
-  int pend_cnt;
-  unsigned active_ops;
-  int close_status;
   uint8_t status;
 };
 
@@ -153,7 +147,6 @@ struct epoll_socket {
   struct epoll_socket *so_prev;
   struct epoll_socket *so_next;
 
-  uint64_t registration_id;
   epoll_data_t data;
   uint32_t mask;
   uint8_t active;
@@ -178,8 +171,6 @@ void flextcp_fd_srelease(int fd, struct socket *s);
 void flextcp_fd_erelease(int fd, struct epoll *ep);
 void flextcp_fd_close(int fd);
 
-struct sockets_context *flextcp_export_context();
-void flextcp_import_context(struct sockets_context *ctx);
 struct sockets_context *flextcp_sockctx_getfull(void);
 struct flextcp_context *flextcp_sockctx_get(void);
 int flextcp_sockctx_poll(struct flextcp_context *ctx);

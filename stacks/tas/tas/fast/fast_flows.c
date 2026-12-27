@@ -27,8 +27,6 @@
 #include <rte_ip.h>
 #include <rte_hash_crc.h>
 
-#include <stdint.h>
-#include <stdio.h>
 #include <tas_memif.h>
 #include <utils_sync.h>
 
@@ -36,8 +34,7 @@
 #include "fastemu.h"
 #include "tcp_common.h"
 
-/* 20B IP + 20B TCP + 12B padded TCP timestamp option (flow_tx_segment) = 52B. */
-#define TCP_MSS (config.mtu - 52)
+#define TCP_MSS 1448
 #define TCP_MAX_RTT 100000
 
 //#define SKIP_ACK 1
@@ -71,7 +68,7 @@ static void flow_tx_segment(struct dataplane_context *ctx,
     uint32_t seq, uint32_t ack, uint32_t rxwnd, uint16_t payload,
     uint32_t payload_pos, uint32_t ts_echo, uint32_t ts_my, uint8_t fin);
 static void flow_tx_ack(struct dataplane_context *ctx, uint32_t seq,
-    uint32_t ack, uint32_t rxwnd, uint8_t rx_scale, uint32_t echo_ts, uint32_t my_ts,
+    uint32_t ack, uint32_t rxwnd, uint32_t echo_ts, uint32_t my_ts,
     struct network_buf_handle *nbh, struct tcp_timestamp_opt *ts_opt);
 static void flow_reset_retransmit(struct flextcp_pl_flowst *fs);
 
@@ -119,8 +116,8 @@ int fast_flows_qman(struct dataplane_context *ctx, uint32_t queue,
   /* if connection has been moved, add to forwarding queue and stop */
   new_core = fp_state->flow_group_steering[fs->flow_group];
   if (new_core != ctx->id) {
-    fprintf(stderr, "fast_flows_qman: arrived on wrong core, forwarding "
-        "%u -> %u (fs=%p, fg=%u)\n", ctx->id, new_core, fs, fs->flow_group);
+    /*fprintf(stderr, "fast_flows_qman: arrived on wrong core, forwarding "
+        "%u -> %u (fs=%p, fg=%u)\n", ctx->id, new_core, fs, fs->flow_group);*/
 
     /* enqueue flo state on forwarding queue */
     if (rte_ring_enqueue(ctxs[new_core]->qman_fwd_ring, fs) != 0) {
@@ -306,11 +303,6 @@ int fast_flows_packet(struct dataplane_context *ctx,
       f_beui32(p->ip.src), f_beui16(p->tcp.src), f_beui32(p->tcp.seqno),
       f_beui32(p->tcp.ackno), TCPH_FLAGS(&p->tcp), payload_bytes);
 #endif
-#ifdef TRACEPOINT_ENABLED
-  if (lttng_ust_tracepoint_enabled(tas, tcp_control)) {
-    lttng_ust_do_tracepoint(tas, tcp_control, f_beui16(p->tcp.src), f_beui32(p->tcp.seqno), f_beui32(p->tcp.ackno), f_beui16(p->tcp.wnd), payload_bytes, 0);
-  }
-#endif
 
   fs_lock(fs);
 
@@ -350,6 +342,7 @@ int fast_flows_packet(struct dataplane_context *ctx,
 
   /* state indicates slow path */
   if (UNLIKELY((fs->rx_base_sp & FLEXNIC_PL_FLOWST_SLOWPATH) != 0)) {
+    fprintf(stderr, "dma_krx_pkt_fastpath: slowpath because of state\n");
     goto slowpath;
   }
 
@@ -415,15 +408,7 @@ int fast_flows_packet(struct dataplane_context *ctx,
     /* duplicate ack */
     if (UNLIKELY(tx_bump != 0)) {
       fs->rx_dupack_cnt = 0;
-    } else if (UNLIKELY(orig_payload == 0 && (fs->tx_next_seq > ack) && (fs->rx_remote_avail == (f_beui16(p->tcp.wnd) << fs->tx_scale)) && ++fs->rx_dupack_cnt >= 3)) {
-      {
-        // loss recovery debug
-        // struct timespec ts;
-        // struct tm tm;
-        // clock_gettime(CLOCK_REALTIME, &ts);
-        // localtime_r(&ts.tv_sec, &tm);
-        // fprintf(stderr, "[%02d:%02d:%02d.%06ld] three duplicate ACKs %lu, packet loss? rx_remote_avail: %u (raw: %u), tx_bump %d, tx_sent %d, seq: %u, ack: %u, next_seq: %u \n", tm.tm_hour, tm.tm_min, tm.tm_sec, ts.tv_nsec / 1000, fs->opaque, fs->rx_remote_avail, f_beui16(p->tcp.wnd), tx_bump, fs->tx_sent, seq, ack, fs->tx_next_seq);
-      }
+    } else if (UNLIKELY(orig_payload == 0 && ++fs->rx_dupack_cnt >= 3)) {
       /* reset to last acknowledged position */
       flow_reset_retransmit(fs);
       goto unlock;
@@ -514,16 +499,7 @@ int fast_flows_packet(struct dataplane_context *ctx,
     }
   }
 
-  fs->rx_remote_avail = f_beui16(p->tcp.wnd) << fs->tx_scale;
-  // loss recovery debug
-  // if (fs->rx_remote_avail == 0) {
-  //   struct timespec ts;
-  //   struct tm tm;
-  //   clock_gettime(CLOCK_REALTIME, &ts);
-  //   localtime_r(&ts.tv_sec, &tm);
-
-  //   fprintf(stderr, "[%02d:%02d:%02d.%06ld] rx_remote_avail: %u (raw: %u), tx_bump %d, tx_sent %d, seq: %u, ack: %u, next_seq: %u\n", tm.tm_hour, tm.tm_min, tm.tm_sec, ts.tv_nsec / 1000, fs->rx_remote_avail, f_beui16(p->tcp.wnd), tx_bump, fs->tx_sent, seq, ack, fs->tx_next_seq);
-  // }
+  fs->rx_remote_avail = f_beui16(p->tcp.wnd);
 
   /* make sure we don't receive anymore payload after FIN */
   if ((fs->rx_base_sp & FLEXNIC_PL_FLOWST_RXFIN) == FLEXNIC_PL_FLOWST_RXFIN &&
@@ -654,7 +630,7 @@ unlock:
 
   /* if we need to send an ack, also send packet to TX pipeline to do so */
   if (trigger_ack) {
-    flow_tx_ack(ctx, fs->tx_next_seq, fs->rx_next_seq, fs->rx_avail, fs->rx_scale,
+    flow_tx_ack(ctx, fs->tx_next_seq, fs->rx_next_seq, fs->rx_avail,
         fs->tx_next_ts, ts, nbh, opts->ts);
   }
 
@@ -780,9 +756,7 @@ int fast_flows_bump(struct dataplane_context *ctx, uint32_t flow_id,
 
   /* receive buffer freed up from empty, need to send out a window update, if
    * we're not sending anyways. */
-  if ((new_avail == 0) && ((rx_avail_prev >> fs->rx_scale) == 0) && ((fs->rx_avail >> fs->rx_scale) != 0)) {
-    // window update debug
-    // fprintf(stderr, "send a window update ACK, after update %d (scaled %d) \n", fs->rx_avail, fs->rx_avail >> fs->rx_scale);
+  if (new_avail == 0 && rx_avail_prev == 0 && fs->rx_avail != 0) {
     flow_tx_segment(ctx, nbh, fs, fs->tx_next_seq, fs->rx_next_seq,
         fs->rx_avail, 0, 0, fs->tx_next_ts, ts, 0);
     ret = 0;
@@ -830,6 +804,7 @@ void fast_flows_retransmit(struct dataplane_context *ctx, uint32_t flow_id)
           fs->tx_next_pos);*/
     goto out;
   }
+
 
   flow_reset_retransmit(fs);
   new_avail = tcp_txavail(fs, NULL);
@@ -940,7 +915,7 @@ static void flow_tx_segment(struct dataplane_context *ctx,
   p->tcp.seqno = t_beui32(seq);
   p->tcp.ackno = t_beui32(ack);
   TCPH_HDRLEN_FLAGS_SET(&p->tcp, 5 + optlen / 4, TCP_PSH | TCP_ACK | fin_fl);
-  p->tcp.wnd = t_beui16(MIN(0xFFFF, rxwnd >> fs->rx_scale));
+  p->tcp.wnd = t_beui16(MIN(0xFFFF, rxwnd));
   p->tcp.chksum = 0;
   p->tcp.urgp = t_beui16(0);
 
@@ -975,17 +950,12 @@ static void flow_tx_segment(struct dataplane_context *ctx,
     };
   trace_event(FLEXNIC_PL_TREV_TXSEG, sizeof(te_txseg), &te_txseg);
 #endif
-#ifdef TRACEPOINT_ENABLED
-  if (lttng_ust_tracepoint_enabled(tas, tcp_control)) {
-    lttng_ust_do_tracepoint(tas, tcp_control, f_beui16(p->tcp.dest), seq, ack, rxwnd, payload, 1);
-  }
-#endif
 
   tx_send(ctx, nbh, 0, hdrs_len + payload);
 }
 
 static void flow_tx_ack(struct dataplane_context *ctx, uint32_t seq,
-    uint32_t ack, uint32_t rxwnd, uint8_t rx_scale, uint32_t echots, uint32_t myts,
+    uint32_t ack, uint32_t rxwnd, uint32_t echots, uint32_t myts,
     struct network_buf_handle *nbh, struct tcp_timestamp_opt *ts_opt)
 {
   struct pkt_tcp *p;
@@ -1028,15 +998,7 @@ static void flow_tx_ack(struct dataplane_context *ctx, uint32_t seq,
   p->tcp.seqno = t_beui32(seq);
   p->tcp.ackno = t_beui32(ack);
   TCPH_HDRLEN_FLAGS_SET(&p->tcp, TCPH_HDRLEN(&p->tcp), TCP_ACK | ecn_flags);
-  p->tcp.wnd = t_beui16(MIN(0xFFFF, rxwnd >> rx_scale));
-  if ((rxwnd >> rx_scale) == 0) {
-    // window update debug
-    // struct timespec now;
-    // struct tm tm;
-    // clock_gettime(CLOCK_REALTIME, &now);
-    // localtime_r(&now.tv_sec, &tm);
-    // fprintf(stderr, "[%02d:%02d:%02d.%06ld] send back ACK with wnd %d (scaled %d), seq %u, ack %u\n", tm.tm_hour, tm.tm_min, tm.tm_sec, now.tv_nsec / 1000, rxwnd, rxwnd >> rx_scale, seq, ack);
-  }
+  p->tcp.wnd = t_beui16(MIN(0xFFFF, rxwnd));
   p->tcp.urgp = t_beui16(0);
 
   /* fill in timestamp option */
@@ -1063,11 +1025,6 @@ static void flow_tx_ack(struct dataplane_context *ctx, uint32_t seq,
     };
   trace_event(FLEXNIC_PL_TREV_TXACK, sizeof(te_txack), &te_txack);
 #endif
-#ifdef TRACEPOINT_ENABLED
-  if (lttng_ust_tracepoint_enabled(tas, tcp_control)) {
-    lttng_ust_do_tracepoint(tas, tcp_control, f_beui16(p->tcp.dest), seq, ack, rxwnd, 0, 1);
-  }
-#endif
 
   tx_send(ctx, nbh, network_buf_off(nbh), hdrlen);
 }
@@ -1075,8 +1032,7 @@ static void flow_tx_ack(struct dataplane_context *ctx, uint32_t seq,
 static void flow_reset_retransmit(struct flextcp_pl_flowst *fs)
 {
   uint32_t x;
-  uint32_t tx_sent_before = fs->tx_sent;
-  uint32_t tx_next_before = fs->tx_next_seq;
+
   /* reset flow state as if we never transmitted those segments */
   fs->rx_dupack_cnt = 0;
 
@@ -1088,16 +1044,13 @@ static void flow_reset_retransmit(struct flextcp_pl_flowst *fs)
     fs->tx_next_pos = fs->tx_len - x;
   }
   fs->tx_avail += fs->tx_sent;
-
+  fs->rx_remote_avail += fs->tx_sent;
   fs->tx_sent = 0;
 
-  // struct timespec now;
-  // struct tm tm;
-  // clock_gettime(CLOCK_REALTIME, &now);
-  // localtime_r(&now.tv_sec, &tm);
-
-  // loss recovery debug
-  // fprintf(stderr, "[retransmit] [%02d:%02d:%02d.%06ld] goes back! tx_next_seq before: %u, after: %u, rx_remote_avail: %u, tx_sent_before: %u, cnt_tx_drops: %u, tx_rate: %u\n", tm.tm_hour, tm.tm_min, tm.tm_sec, now.tv_nsec / 1000, tx_next_before, fs->tx_next_seq, fs->rx_remote_avail, tx_sent_before, fs->cnt_tx_drops, fs->tx_rate);
+  /* cut rate by half if first drop in control interval */
+  if (fs->cnt_tx_drops == 0) {
+    fs->tx_rate /= 2;
+  }
 
   fs->cnt_tx_drops++;
 }

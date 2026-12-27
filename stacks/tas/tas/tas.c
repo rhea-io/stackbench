@@ -55,9 +55,6 @@ volatile unsigned fp_cores_cur = 1;
 volatile unsigned fp_scale_to = 0;
 
 static unsigned threads_launched = 0;
-static volatile int threads_done = 0;
-volatile int fast_done = 0;
-
 int exited;
 
 struct dataplane_context **ctxs = NULL;
@@ -83,11 +80,7 @@ int main(int argc, char *argv[])
     res = EXIT_FAILURE;
     goto error_exit;
   }
-
   fp_cores_max = config.fp_cores_max;
-  if (!config.fp_autoscale) {
-    fp_cores_cur = fp_cores_max;
-  }
 
   /* allocate shared memory before dpdk grabs all huge pages */
   if (shm_preinit() != 0) {
@@ -155,9 +148,6 @@ static int common_thread(void *arg)
     char name[17];
     snprintf(name, sizeof(name), "stcp-fp-%u", id);
     pthread_setname_np(pthread_self(), name);
-
-    printf("fast_thread=%d\n", gettid());
-    fflush(stdout);
   }
 
   /* Allocate fastpath core context */
@@ -167,6 +157,7 @@ static int common_thread(void *arg)
   }
   ctxs[id] = ctx;
   ctx->id = id;
+
 
   /* initialize trace if enabled */
 #ifdef FLEXNIC_TRACING
@@ -180,10 +171,6 @@ static int common_thread(void *arg)
   if (dataplane_context_init(ctx) != 0) {
     fprintf(stderr, "initializing data plane context\n");
     goto error_dpctx;
-  }
-
-  if (__sync_add_and_fetch(&threads_done, 1) == fp_cores_max) {
-    fast_done = 1;
   }
 
   /* poll doorbells and network */
@@ -224,28 +211,16 @@ static int start_threads(void)
   }
 
   /* start common threads */
-  RTE_LCORE_FOREACH_WORKER(core) {
+  RTE_LCORE_FOREACH_SLAVE(core) {
     if (threads_launched < fp_cores_max) {
       arg = (void *) (uintptr_t) threads_launched;
-      fprintf(stderr, "launch fast path %d on %d\n", threads_launched, core);
       if (rte_eal_remote_launch(common_thread, arg, core) != 0) {
-        fprintf(stderr, "ERROR\n");
+	fprintf(stderr, "ERROR\n");
         return -1;
       }
       threads_launched++;
-    } else if (threads_launched == fp_cores_max) {
-      cpu_set_t mask;
-      CPU_ZERO(&mask);
-      CPU_SET(core, &mask);
-      fprintf(stderr, "launch slow core on %d\n", core);
-      if (sched_setaffinity(0, sizeof(mask), &mask) != 0) {
-        fprintf(stderr, "ERROR\n");
-        return -1;
-      }
     }
   }
-
-
 
   return 0;
 }
@@ -276,28 +251,15 @@ void flexnic_loadmon(uint32_t ts)
   static uint64_t ewma_busy = 0, ewma_cycles = 0, last_tsc = 0, kdrops = 0;
   static int waiting = 1, waiting_n = 0, count = 0;
 
-#if defined (UTILIZATION_TRACKING)
-  static uint64_t tracking_cycles[64];
-  static uint64_t tracking_busy_cycles[64];
-#endif
-
-  if (config.fp_autoscale) {
-    num_cores = fp_cores_cur;
-  } else {
-    num_cores = fp_cores_max;
-  }
+  num_cores = fp_cores_cur;
 
   /* sum up busy cycles from all cores */
   for (i = 0; i < num_cores; i++) {
-    if (ctxs[i] == NULL) {
+    if (ctxs[i] == NULL)
       return;
-    }
 
     x = ctxs[i]->loadmon_cyc_busy;
     cyc_busy += x - core_loads[i].cyc_busy;
-#if defined (UTILIZATION_TRACKING)
-    tracking_busy_cycles[i] += ctxs[i]->loadmon_cyc_busy - core_loads[i].cyc_busy;
-#endif
     core_loads[i].cyc_busy = x;
 
     kdrops += ctxs[i]->kernel_drop;
@@ -311,11 +273,6 @@ void flexnic_loadmon(uint32_t ts)
     return;
   }
   cycles = tsc - last_tsc;
-#if defined (UTILIZATION_TRACKING)
-  for (i = 0; i < num_cores; i++) {
-    tracking_cycles[i] += cycles;
-  }
-#endif
   last_tsc = tsc;
 
   /* ewma for busy cycles and total cycles */
@@ -324,40 +281,10 @@ void flexnic_loadmon(uint32_t ts)
 
   /* periodically print out staticstics */
   if (count++ % 100 == 0) {
-    if (!config.quiet) {
-      struct timespec now;
-      struct tm tm;
-      clock_gettime(CLOCK_REALTIME, &now);
-      localtime_r(&now.tv_sec, &tm);
-
-#ifdef STACKBENCH_USEFUL_CPU
-      /* cumulative, of all fast-path cores, at tsc */
-      uint64_t useful_fast = 0;
-      for (i = 0; i < fp_cores_max; i++)
-        useful_fast += core_loads[i].cyc_busy;
-      fprintf(stderr, "[%02d:%02d:%02d.%06ld] flexnic_loadmon: status cores = %u   busy = %lu  "
-          "cycles =%lu  kdrops=%lu  useful_fast=%lu useful_slow=%lu tsc=%lu\n", tm.tm_hour, tm.tm_min, tm.tm_sec,
-          now.tv_nsec / 1000, num_cores, ewma_busy, ewma_cycles, kdrops, useful_fast, useful_slow, tsc);
-#else
-      fprintf(stderr, "[%02d:%02d:%02d.%06ld] flexnic_loadmon: status cores = %u   busy = %lu  "
-          "cycles =%lu  kdrops=%lu\n", tm.tm_hour, tm.tm_min, tm.tm_sec, now.tv_nsec / 1000, num_cores, ewma_busy, ewma_cycles,
+    if (!config.quiet)
+      fprintf(stderr, "flexnic_loadmon: status cores = %u   busy = %lu  "
+          "cycles =%lu  kdrops=%lu\n", num_cores, ewma_busy, ewma_cycles,
           kdrops);
-#endif
-#if defined (UTILIZATION_TRACKING)
-
-      for (i = 0; i < num_cores; i++) {
-        char timestamp_buffer[128];
-        utils_datetime(timestamp_buffer, sizeof(timestamp_buffer));
-        fprintf(stderr, "{'utilization_tracker': 'fast', 'time':'%s', 'core':'%d', 'idle_cycles':'%ld', 'busy_cycles':'%ld', 'total_cycles':'%ld', 'utilization':'%lf', 'total_events': '%ld', 'idle_poll': '%ld', 'busy_poll': %ld, 'total_poll': '%ld', 'empty_ratio': '%lf'}\n", timestamp_buffer, i, tracking_cycles[i] > tracking_busy_cycles[i] ? tracking_cycles[i] - tracking_busy_cycles[i] : 0, tracking_busy_cycles[i], tracking_cycles[i], ((double) tracking_busy_cycles[i] / tracking_cycles[i]), ctxs[i]->loadman_total_event, ctxs[i]->loadman_empty_poll, ctxs[i]->loadman_total_poll - ctxs[i]->loadman_empty_poll, ctxs[i]->loadman_total_poll, (double) ctxs[i]->loadman_empty_poll / ctxs[i]->loadman_total_poll);
-        fflush(stdout);
-        tracking_cycles[i] = 0;
-        tracking_busy_cycles[i] = 0;
-        ctxs[i]->loadman_empty_poll = 0;
-        ctxs[i]->loadman_total_poll = 0;
-        ctxs[i]->loadman_total_event = 0;
-      }
-#endif
-    }
     kdrops = 0;
   }
 
@@ -372,27 +299,25 @@ void flexnic_loadmon(uint32_t ts)
     id_cyc = 0;
   }
 
-  if (config.fp_autoscale) {
-    /* scale down if idle iterations more than 1.25 cores are idle */
-    if (num_cores > 1 && id_cyc > ewma_cycles * 5 / 4) {
-      if (!config.quiet)
-        fprintf(stderr, "flexnic_loadmon: down cores = %u   idle_cyc = %lu  "
-            "1.2 cores = %lu\n", num_cores, id_cyc, ewma_cycles * 5 / 4);
-      flexnic_scale_to(num_cores - 1);
-      waiting = 1;
-      waiting_n = 0;
-      return;
-    }
+  /* scale down if idle iterations more than 1.25 cores are idle */
+  if (num_cores > 1 && id_cyc > ewma_cycles * 5 / 4) {
+    if (!config.quiet)
+      fprintf(stderr, "flexnic_loadmon: down cores = %u   idle_cyc = %lu  "
+          "1.2 cores = %lu\n", num_cores, id_cyc, ewma_cycles * 5 / 4);
+    flexnic_scale_to(num_cores - 1);
+    waiting = 1;
+    waiting_n = 0;
+    return;
+  }
 
-    /* scale up if idle iterations less than .2 of a core */
-    if (num_cores < fp_cores_max && id_cyc < ewma_cycles / 5) {
-      if (!config.quiet)
-        fprintf(stderr, "flexnic_loadmon: up cores = %u   idle_cyc = %lu  "
-            "0.2 cores = %lu\n", num_cores, id_cyc,  ewma_cycles / 5);
-      flexnic_scale_to(num_cores + 1);
-      waiting = 1;
-      waiting_n = 0;
-      return;
-    }
+  /* scale up if idle iterations less than .2 of a core */
+  if (num_cores < fp_cores_max && id_cyc < ewma_cycles / 5) {
+    if (!config.quiet)
+      fprintf(stderr, "flexnic_loadmon: up cores = %u   idle_cyc = %lu  "
+          "0.2 cores = %lu\n", num_cores, id_cyc,  ewma_cycles / 5);
+    flexnic_scale_to(num_cores + 1);
+    waiting = 1;
+    waiting_n = 0;
+    return;
   }
 }

@@ -26,7 +26,6 @@
 #define __USE_GNU
 #include <dlfcn.h>
 #include <pthread.h>
-#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -115,15 +114,10 @@ static void init(void)
 {
   void *handle;
 
-#ifdef TAS_EXPLICIT_API
-  /* Native callers may deliberately disable dlopen in the executable. */
-  handle = RTLD_NEXT;
-#else
   if ((handle = dlopen("libc.so.6", RTLD_LAZY)) == NULL) {
     perror("tas libc lookup: dlopen on libc failed");
     abort();
   }
-#endif
 
   libc_close = bind_symbol(handle, "close");
   libc_epoll_create1 = bind_symbol(handle, "epoll_create1");
@@ -156,7 +150,7 @@ static inline void ensure_init(void)
       init_done = 1;
     } else {
       while (init_done == 0) {
-        sched_yield();
+        pthread_yield();
       }
       MEM_BARRIER();
     }

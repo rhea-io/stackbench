@@ -53,8 +53,6 @@ static inline void event_kappin_st_listen_open(
     struct kernel_appin_status *inev, struct flextcp_event *outev);
 static inline void event_kappin_st_conn_closed(
     struct kernel_appin_status *inev, struct flextcp_event *outev);
-static inline void event_kappin_st_conn_reset(
-  struct kernel_appin_status *inev, struct flextcp_event *outev);
 
 static inline int event_arx_connupdate(struct flextcp_context *ctx,
     volatile struct flextcp_pl_arx_connupdate *inev,
@@ -142,18 +140,12 @@ static int kernel_poll(struct flextcp_context *ctx, int num,
     } else if (type == KERNEL_APPIN_ACCEPTED_CONN) {
       j = event_kappin_accept_conn(&kout->data.accept_connection, &events[i],
           num - i);
-    } else if (type == KERNEL_APPIN_STATUS_LISTEN_CLOSE) {
-      events[i].event_type = FLEXTCP_EV_LISTEN_CLOSED;
-      events[i].ev.listen_close.listener = OPAQUE_PTR(kout->data.status.opaque);
-      events[i].ev.listen_close.status = kout->data.status.status;
     } else if (type == KERNEL_APPIN_STATUS_LISTEN_OPEN) {
       event_kappin_st_listen_open(&kout->data.status, &events[i]);
     } else if (type == KERNEL_APPIN_STATUS_CONN_MOVE) {
       event_kappin_st_conn_move(&kout->data.status, &events[i]);
     } else if (type == KERNEL_APPIN_STATUS_CONN_CLOSE) {
       event_kappin_st_conn_closed(&kout->data.status, &events[i]);
-    } else if (type == KERNEL_APPIN_STATUS_CONN_RESET) {
-      event_kappin_st_conn_reset(&kout->data.status, &events[i]);
     } else {
       fprintf(stderr, "flextcp_context_poll: unexpected kout type=%u pos=%u len=%u\n",
           type, pos, ctx->kout_len);
@@ -705,19 +697,6 @@ static inline void event_kappin_st_conn_closed(
   conn->status = CONN_CLOSED;
 }
 
-static inline void event_kappin_st_conn_reset(
-  struct kernel_appin_status *inev, struct flextcp_event *outev)
-{
-  struct flextcp_connection *conn;
-
-  conn = OPAQUE_PTR(inev->opaque);
-
-  outev->event_type = FLEXTCP_EV_CONN_RESET;
-  outev->ev.conn_reset.conn = conn;
-
-  conn->status = CONN_CLOSED;
-}
-
 static inline int event_arx_connupdate(struct flextcp_context *ctx,
     volatile struct flextcp_pl_arx_connupdate *inev,
     struct flextcp_event *outevs, int outn, uint16_t fn_core)
@@ -922,6 +901,7 @@ static void conns_bump(struct flextcp_context *ctx)
     if ((c->flags & CONN_FLAG_TXEOS_ALLOC) == CONN_FLAG_TXEOS_ALLOC) {
       flags |= FLEXTCP_PL_ATX_FLTXDONE;
     }
+
     atx->msg.connupdate.rx_bump = c->rxb_bump;
     atx->msg.connupdate.tx_bump = c->txb_bump;
     atx->msg.connupdate.flow_id = c->flow_id;

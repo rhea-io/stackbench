@@ -31,8 +31,7 @@
 #include <rte_config.h>
 #include <rte_ether.h>
 
-// #define BUFFER_SIZE 2048
-#define BUFFER_SIZE 16384
+#define BUFFER_SIZE 2048
 
 //#define FLEXNIC_TRACING
 #ifdef FLEXNIC_TRACING

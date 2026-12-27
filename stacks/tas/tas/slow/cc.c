@@ -29,10 +29,8 @@
 
 #include <tas.h>
 #include "internal.h"
-#include "cc_tp.h"
 
-// #define CONF_MSS 1400
-#define CONF_MSS (config.mtu - 50)
+#define CONF_MSS 1400
 
 int cc_init(void)
 {
@@ -94,7 +92,7 @@ unsigned cc_poll(uint32_t cur_ts)
   unsigned n = 0;
 
   diff_ts = cur_ts - last_ts;
-  if (diff_ts < config.cc_control_granularity)
+  if (0 && diff_ts < config.cc_control_granularity)
     return 0;
 
   c = c_first = (next_conn != NULL ? next_conn : cc_conns);
@@ -103,7 +101,7 @@ unsigned cc_poll(uint32_t cur_ts)
     return 0;
   }
 
-  for (; n < 512 && (n == 0 || c != c_first);
+  for (; n < 128 && (n == 0 || c != c_first);
       c = (c->cc_next != NULL ? c->cc_next : cc_conns), n++)
   {
     if (c->status != CONN_OPEN)
@@ -134,10 +132,6 @@ unsigned cc_poll(uint32_t cur_ts)
     c->cc_last_ecnb = stats.c_ecnb;
     stats.c_ecnb -= last;
 
-    if (stats.c_drops != 0) {
-      // loss recovery debug
-      // fprintf(stderr, "connection (%ld) drops %d packets\n", c->opaque, stats.c_drops);
-    }
     kstats.drops += stats.c_drops;
     kstats.ecn_marked += stats.c_ecnb;
     kstats.acks += stats.c_ackb;
@@ -171,29 +165,10 @@ unsigned cc_poll(uint32_t cur_ts)
 
     c->cc_last_ts = cur_ts;
 
-#ifdef STACKBENCH_USEFUL_CPU
-    slow_handled++;
-#endif
   }
 
   next_conn = c;
   last_ts = cur_ts;
-#ifdef STACKBENCH_USEFUL_CPU
-  /* The caller adds n, which also has the connections only looked at. */
-  slow_handled -= n;
-#endif
-
-/*
-  struct timespec ts;
-  struct tm tm;
-
-  clock_gettime(CLOCK_REALTIME, &ts);
-  localtime_r(&ts.tv_sec, &tm);
-
-  fprintf(stderr, "%02d:%02d:%02d.%06ld [slow] cc for %d connections\n", tm.tm_hour, tm.tm_min, tm.tm_sec, ts.tv_nsec / 1000, n);
-  fflush(stderr);
-*/
-
   return n;
 }
 
@@ -259,23 +234,13 @@ static inline void issue_retransmits(struct connection *c,
   uint32_t rtt = (stats->rtt != 0 ? stats->rtt : config.tcp_rtt_init);
 
   /* check for re-transmits */
-  if (stats->txp && (stats->c_ackb == 0) && stats->txp_unack) {
+  if (stats->txp && stats->c_ackb == 0) {
     if (c->cnt_tx_pending++ == 0) {
       c->ts_tx_pending = cur_ts;
     } else if (c->cnt_tx_pending >= config.cc_rexmit_ints &&
         (cur_ts - c->ts_tx_pending) >= 2 * rtt)
     {
       if (nicif_connection_retransmit(c->flow_id, c->flow_group) == 0) {
-
-        // loss recovery debug
-        // struct timespec ts;
-        // struct tm tm;
-
-        // clock_gettime(CLOCK_REALTIME, &ts);
-        // localtime_r(&ts.tv_sec, &tm);
-
-        // fprintf(stderr, "[retransmit] [%02d:%02d:%02d.%06ld] issue a retransmit for connection (%ld), rtt: %d, elapsed: %d, times: %d, c_drops: %d, c_acks: %d, c_ackb: %d, unack: %d \n", tm.tm_hour, tm.tm_min, tm.tm_sec, ts.tv_nsec / 1000, c->opaque, rtt, cur_ts - c->ts_tx_pending, c->cnt_tx_pending, stats->c_drops, stats->c_acks, stats->c_ackb, stats->txp_unack);
-
         c->cnt_tx_pending = 0;
         kstats.kernel_rexmit++;
         c->cc_rexmits++;
@@ -316,13 +281,9 @@ static inline void dctcp_win_update(struct connection *c,
   /* Slow start */
   if (cc->slowstart) {
     if (stats->c_drops == 0 && stats->c_ecnb == 0 && c->cc_rexmits == 0) {
-      if (stats->c_ackb * rtt >= win * (cur_ts - c->cc_last_ts)) {
-        /* double window, but ensure we don't overflow it */
-        if (win + stats->c_ackb > win)
-          win += stats->c_ackb;
-      } else {
-        cc->slowstart = 0;
-      }
+      /* double window, but ensure we don't overflow it */
+      if (win + stats->c_ackb > win)
+        win += stats->c_ackb;
     } else {
       /* if we see any indication of congestion go into congestion avoidance */
       cc->slowstart = 0;
@@ -355,11 +316,9 @@ static inline void dctcp_win_update(struct connection *c,
       } else {
         /* additive increase */
         assert(win != 0);
-        if (stats->c_ackb * rtt >= win * (cur_ts - c->cc_last_ts)) {
-          incr = ((uint64_t) stats->c_ackb * CONF_MSS) / win;
-          if ((uint32_t) (win + incr) > win)
-            win += incr;
-        }
+        incr = ((uint64_t) stats->c_ackb * CONF_MSS) / win;
+        if ((uint32_t) (win + incr) > win)
+          win += incr;
       }
     }
   }
@@ -368,20 +327,13 @@ static inline void dctcp_win_update(struct connection *c,
   if (win < CONF_MSS)
     win = CONF_MSS;
 
-  // /* A window larger than the send buffer also does not make much sense */
-  // if (win > c->tx_len)
-  //   win = c->tx_len;
+  /* A window larger than the send buffer also does not make much sense */
+  if (win > c->tx_len)
+    win = c->tx_len;
 
   c->cc_rtt = rtt;
   c->cc_rate = window_to_rate(win, rtt);
   assert(win >= CONF_MSS);
-
-#ifdef TRACEPOINT_ENABLED
-  if (lttng_ust_tracepoint_enabled(tas, cc)) {
-    lttng_ust_do_tracepoint(tas, cc, stats->c_drops, stats->c_acks, stats->c_ackb, stats->rtt, c->cc_rate, win, c->remote_port, c->flow_id, c->fn_core, c->db_id);
-  }
-#endif
-
   cc->window = win;
   c->cc_rexmits = 0;
 }
@@ -422,7 +374,7 @@ static inline void dctcp_rate_init(struct connection *c)
   cc->unproc_acks = 0;
   cc->unproc_ackb = 0;
   cc->unproc_drops = 0;
-  cc->unproc_ts = 0;
+
 }
 
 static inline void dctcp_rate_update(struct connection *c,
@@ -431,7 +383,7 @@ static inline void dctcp_rate_update(struct connection *c,
   struct connection_cc_dctcp_rate *cc = &c->cc.dctcp_rate;
   uint64_t ecn_rate;
   uint32_t act_rate, rate = c->cc_rate, rtt = stats->rtt, c_ecnb, c_acks,
-           c_ackb, c_drops, c_interval = 0;
+           c_ackb, c_drops;
 
   /* If RTT is zero, use estimate */
   if (rtt == 0) {
@@ -443,9 +395,6 @@ static inline void dctcp_rate_update(struct connection *c,
   c_acks = cc->unproc_acks + stats->c_acks;
   c_ackb = cc->unproc_ackb + stats->c_ackb;
   c_drops = cc->unproc_drops + stats->c_drops;
-  if (cc->unproc_ts) {
-    c_interval = cur_ts - cc->unproc_ts;
-  }
 
   if (c_acks < config.cc_dctcp_minpkts) {
     cc->unproc_ecnb = c_ecnb;
@@ -458,17 +407,14 @@ static inline void dctcp_rate_update(struct connection *c,
     cc->unproc_acks = 0;
     cc->unproc_ackb = 0;
     cc->unproc_drops = 0;
-    cc->unproc_ts = cur_ts;
   }
 
   /* calculate actual rate */
-  if (c_interval != 0) {
-    act_rate = (uint32_t)((uint64_t) c_ackb * 8 * 1000 / (c_interval));
+  if (c->cc_last_ts != 0) {
+    act_rate = c_ackb * 8 * 1000 / (cur_ts - c->cc_last_ts);
   } else {
     act_rate = 0;
-    return;
   }
-
   cc->act_rate = (7 * cc->act_rate + act_rate) / 8;
   act_rate = (act_rate >= cc->act_rate ? act_rate : cc->act_rate);
 
@@ -527,12 +473,6 @@ static inline void dctcp_rate_update(struct connection *c,
   /* ensure we're at least at the minimum rate */
   if (rate < config.cc_dctcp_min)
     rate = config.cc_dctcp_min;
-
-#ifdef TRACEPOINT_ENABLED
-  if (lttng_ust_tracepoint_enabled(tas, cc)) {
-    lttng_ust_do_tracepoint(tas, cc, c_drops, c_acks, c_ackb, stats->rtt, rate, 0, act_rate, c->flow_id, c->fn_core, c->db_id);
-  }
-#endif
 
   c->cc_rate = rate;
   c->cc_rexmits = 0;

@@ -33,15 +33,11 @@
 #include <utils.h>
 
 #include <config.h>
-#include <tas_memif.h>
 
 enum cfg_params {
   CP_SHM_LEN,
   CP_NIC_RX_LEN,
   CP_NIC_TX_LEN,
-  CP_NIC_RX_DESCRIPTOR,
-  CP_NIC_TX_DESCRIPTOR,
-  CP_MTU,
   CP_APP_KIN_LEN,
   CP_APP_KOUT_LEN,
   CP_ARP_TO,
@@ -53,7 +49,6 @@ enum cfg_params {
   CP_TCP_HANDSHAKE_TO,
   CP_TCP_HANDSHAKE_RETRIES,
   CP_CC,
-  CP_LB,
   CP_CC_CONTROL_GRANULARITY,
   CP_CC_CONTROL_INTERVAL,
   CP_CC_REXMIT_INTS,
@@ -98,15 +93,6 @@ static struct option opts[] = {
     { .name = "nic-tx-len",
       .has_arg = required_argument,
       .val = CP_NIC_TX_LEN },
-    { .name = "nic-rx-descriptor",
-    .has_arg = required_argument,
-    .val = CP_NIC_RX_DESCRIPTOR },
-    { .name = "nic-tx-descriptor",
-      .has_arg = required_argument,
-      .val = CP_NIC_TX_DESCRIPTOR },
-    { .name = "mtu",
-      .has_arg = required_argument,
-      .val = CP_MTU },
     { .name = "app-kin-len",
       .has_arg = required_argument,
       .val = CP_APP_KIN_LEN },
@@ -140,9 +126,6 @@ static struct option opts[] = {
     { .name = "cc",
       .has_arg = required_argument,
       .val = CP_CC },
-    { .name = "lb",
-        .has_arg = required_argument,
-        .val = CP_LB },
     { .name = "cc-control-granularity",
       .has_arg = required_argument,
       .val = CP_CC_CONTROL_GRANULARITY },
@@ -284,24 +267,6 @@ int config_parse(struct configuration *c, int argc, char *argv[])
           goto failed;
         }
         break;
-      case CP_NIC_RX_DESCRIPTOR:
-        if (parse_int32(optarg, &c->nix_rx_descriptor) != 0) {
-          fprintf(stderr, "nic rx descriptor parsing failed\n");
-          goto failed;
-        }
-        break;
-      case CP_NIC_TX_DESCRIPTOR:
-        if (parse_int32(optarg, &c->nix_tx_descriptor) != 0) {
-          fprintf(stderr, "nic tx descriptor parsing failed\n");
-          goto failed;
-        }
-        break;
-      case CP_MTU:
-        if (parse_int32(optarg, &c->mtu) != 0) {
-          fprintf(stderr, "mss parsing failed\n");
-          goto failed;
-        }
-        break;
       case CP_APP_KIN_LEN:
         if (parse_int64(optarg, &c->app_kin_len) != 0) {
           fprintf(stderr, "app kin len parsing failed\n");
@@ -343,20 +308,10 @@ int config_parse(struct configuration *c, int argc, char *argv[])
           fprintf(stderr, "tcp rxbuf len parsing failed\n");
           goto failed;
         }
-        if (c->tcp_rxbuf_len >= (1ULL << FLEXNIC_PL_FLOWST_LEN_BITS)) {
-          fprintf(stderr, "tcp rxbuf len must be below 2^%d\n",
-              FLEXNIC_PL_FLOWST_LEN_BITS);
-          goto failed;
-        }
         break;
       case CP_TCP_TXBUF_LEN:
         if (parse_int64(optarg, &c->tcp_txbuf_len) != 0) {
           fprintf(stderr, "tcp txbuf len parsing failed\n");
-          goto failed;
-        }
-        if (c->tcp_txbuf_len >= (1ULL << FLEXNIC_PL_FLOWST_LEN_BITS)) {
-          fprintf(stderr, "tcp txbuf len must be below 2^%d\n",
-              FLEXNIC_PL_FLOWST_LEN_BITS);
           goto failed;
         }
         break;
@@ -383,16 +338,6 @@ int config_parse(struct configuration *c, int argc, char *argv[])
           c->cc_algorithm = CONFIG_CC_TIMELY;
         } else {
           fprintf(stderr, "cc algorithm parsing failed\n");
-          goto failed;
-        }
-        break;
-      case CP_LB:
-        if (!strcmp(optarg, "hash")) {
-          c->lb_algorithm = CONFIG_LB_HASH;
-        } else if (!strcmp(optarg, "rr")) {
-          c->lb_algorithm = CONFIG_LB_RR;
-        } else {
-          fprintf(stderr, "lb algorithm parsing failed\n");
           goto failed;
         }
         break;
@@ -607,37 +552,29 @@ failed:
 static int config_defaults(struct configuration *c, char *progname)
 {
   c->ip = 0;
-  c->shm_len = 15ULL * 1024 * 1024 * 1024;
-  // c->nic_rx_len = 16 * 1024;
-  // c->nic_tx_len = 16 * 1024;
-  c->nic_rx_len = 4 * 1024;
-  c->nic_tx_len = 4 * 1024;
-  c->nix_rx_descriptor = 1024;
-  c->nix_tx_descriptor = 1024;
-  c->mtu = 1500;
+  c->shm_len = 1024 * 1024 * 1024;
+  c->nic_rx_len = 16 * 1024;
+  c->nic_tx_len = 16 * 1024;
   c->app_kin_len = 1024 * 1024;
   c->app_kout_len = 1024 * 1024;
   c->arp_to = 500;
   c->arp_to_max = 10000000;
   c->tcp_rtt_init = 50;
-  c->tcp_link_bw = 100;
-  // c->tcp_rxbuf_len = 8192;
-  // c->tcp_txbuf_len = 8192;
-  c->tcp_rxbuf_len = 1024 * 1024;
-  c->tcp_txbuf_len = 1024 * 1024;
+  c->tcp_link_bw = 10;
+  c->tcp_rxbuf_len = 8192;
+  c->tcp_txbuf_len = 8192;
   c->tcp_handshake_to = 10000;
   c->tcp_handshake_retries = 10;
-  c->cc_algorithm = CONFIG_CC_DCTCP_WIN;
-  c->lb_algorithm = CONFIG_LB_HASH;
+  c->cc_algorithm = CONFIG_CC_DCTCP_RATE;
   c->cc_control_granularity = 50;
   c->cc_control_interval = 2;
-  c->cc_rexmit_ints = 8;
+  c->cc_rexmit_ints = 4;
   c->cc_dctcp_weight = UINT32_MAX / 16;
   c->cc_dctcp_init = 10000;
   c->cc_dctcp_step = 10000;
   c->cc_dctcp_mimd = 0;
   c->cc_dctcp_min = 0;
-  c->cc_dctcp_minpkts = 10;
+  c->cc_dctcp_minpkts = 50;
   c->cc_const_rate = 0;
   c->cc_timely_tlow = 30;
   c->cc_timely_thigh = 150;

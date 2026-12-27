@@ -33,7 +33,7 @@
 #include <utils_timeout.h>
 #include "internal.h"
 
-#define NIC_RXQ_LEN (64 * 256 * 1024)
+#define NIC_RXQ_LEN (64 * 32 * 1024)
 #define NIC_TXQ_LEN (64 * 8192)
 
 static int ksock_fd = -1;
@@ -77,16 +77,7 @@ int flextcp_kernel_connect(void)
     return -1;
   }
 
-  unsigned int repeated = 0;
-  do {
-    if (connect(fd, (struct sockaddr *) &saun, sizeof(saun)) == 0) {
-      break;
-    }
-    repeated ++;
-    sleep(2 << repeated);
-  } while (repeated < 5);
-
-  if (repeated == 10) {
+  if (connect(fd, (struct sockaddr *) &saun, sizeof(saun)) != 0) {
     perror("flextcp_kernel_connect: connect failed");
     return -1;
   }
@@ -209,8 +200,6 @@ int flextcp_kernel_newctx(struct flextcp_context *ctx)
   while (off < sizeof(*resp)) {
     sz = read(ksock_fd, (uint8_t *) resp + off, sizeof(*resp) - off);
     if (sz < 0) {
-      fprintf(stderr, "failed to read from ksock (fd=%d)\n", ksock_fd);
-      fflush(stderr);
       perror("flextcp_kernel_newctx: read failed");
       return -1;
     }

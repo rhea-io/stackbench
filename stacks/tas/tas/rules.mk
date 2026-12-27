@@ -20,7 +20,7 @@ $(TAS_OBJS): CPPFLAGS += $(TAS_CPPFLAGS)
 $(TAS_OBJS): CFLAGS += $(TAS_CFLAGS)
 
 $(exec): LDFLAGS += $(DPDK_LDFLAGS)
-$(exec): LDLIBS += $(DPDK_LDLIBS)
+$(exec): LDLIBS += $(DPDK_LDLIBS) 
 $(exec): $(TAS_OBJS) $(LIB_UTILS_OBJS)
 
 DEPS += $(TAS_OBJS:.o=.d)

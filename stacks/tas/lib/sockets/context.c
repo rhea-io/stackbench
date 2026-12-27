@@ -56,23 +56,9 @@ static inline void ev_conn_txclosed(struct flextcp_context *ctx,
     struct flextcp_event *ev);
 static inline void ev_conn_closed(struct flextcp_context *ctx,
     struct flextcp_event *ev);
-static inline void ev_conn_reset(struct flextcp_context *ctx,
-    struct flextcp_event *ev);
 
 static __thread struct sockets_context *local_context;
 static pthread_mutex_t context_init_mutex = PTHREAD_MUTEX_INITIALIZER;
-
-struct sockets_context *flextcp_export_context()
-{
-  void* export_context = local_context;
-  local_context = NULL;
-  return export_context;
-}
-
-void flextcp_import_context(struct sockets_context *ctx)
-{
-  local_context = ctx;
-}
 
 struct sockets_context *flextcp_sockctx_getfull(void)
 {
@@ -109,7 +95,7 @@ struct flextcp_context *flextcp_sockctx_get(void)
 int flextcp_sockctx_poll(struct flextcp_context *ctx)
 {
   struct flextcp_event evs[16];
-  int i, num = 0;
+  int i, num;
 
   if ((num = flextcp_context_poll(ctx, sizeof(evs) / sizeof(evs[0]), evs)) < 0) {
     fprintf(stderr, "sockets poll_ctx: flextcp_context_poll failed\n");
@@ -122,16 +108,6 @@ int flextcp_sockctx_poll(struct flextcp_context *ctx)
         ev_listen_open(ctx, &evs[i]);
         break;
 
-      case FLEXTCP_EV_LISTEN_CLOSED: {
-        struct socket *s = (struct socket *) ((uint8_t *)
-            evs[i].ev.listen_close.listener -
-            offsetof(struct socket, data.listener.l));
-        socket_lock(s);
-        s->data.listener.close_status = evs[i].ev.listen_close.status;
-        s->data.listener.status = SOL_CLOSED;
-        socket_unlock(s);
-        break;
-      }
       case FLEXTCP_EV_LISTEN_NEWCONN:
         ev_listen_newconn(ctx, &evs[i]);
         break;
@@ -168,10 +144,6 @@ int flextcp_sockctx_poll(struct flextcp_context *ctx)
         ev_conn_closed(ctx, &evs[i]);
         break;
 
-      case FLEXTCP_EV_CONN_RESET:
-        ev_conn_reset(ctx, &evs[i]);
-        break;
-
       default:
         fprintf(stderr, "sockets poll_ctx: unexpected event: %u\n",
             evs[i].event_type);
@@ -185,13 +157,11 @@ int flextcp_sockctx_poll(struct flextcp_context *ctx)
 int flextcp_sockctx_poll_n(struct flextcp_context *ctx, unsigned n)
 {
   int nevents = 0;
-  int events = 0;
 
   do {
-    events = flextcp_sockctx_poll(ctx);
+    nevents += flextcp_sockctx_poll(ctx);
     n = (n >= 16 ? n - 16 : 0);
-    nevents += events;
-  } while ((n > 0) && (events != 0));
+  } while (n > 0);
 
   return nevents;
 }
@@ -232,16 +202,8 @@ static inline void ev_listen_newconn(struct flextcp_context *ctx,
   socket_lock(s);
 
   assert(s->type == SOCK_LISTENER);
-  s->data.listener.pend_cnt ++;
+
   flextcp_epoll_set(s, EPOLLIN);
-#if defined (HANDSHAKE_DEBUG)
-  static int newconn_event = 0;
-  char buf[128];
-  utils_datetime(buf, sizeof(buf));
-  fprintf(stderr, "[%s] [Step 2] (%d -> ) ev_listen_newconn: new conn, pending: %d, total: %d\n", buf,
-          ev->ev.listen_newconn.remote_port, s->data.listener.pend_cnt, __atomic_add_fetch(&newconn_event, 1, __ATOMIC_SEQ_CST));
-  fflush(stderr);
-#endif
 
   socket_unlock(s);
 }
@@ -263,14 +225,7 @@ static inline void ev_listen_accept(struct flextcp_context *ctx,
   sl = s->data.connection.listener;
   assert(sl != NULL);
 
-#if defined (HANDSHAKE_DEBUG)
-  static int kin_accept_event = 0;
-  char buf[128];
-  utils_datetime(buf, sizeof(buf));
-  fprintf(stderr, "[%s] [Step 5] (%d -> %d) ev_listen_accept: new conn, total: %d\n", buf,
-        ev->ev.listen_accept.conn->remote_port, ev->ev.listen_accept.conn->local_port, __atomic_add_fetch(&kin_accept_event, 1, __ATOMIC_SEQ_CST));
-  fflush(stderr);
-#endif
+  flextcp_epoll_set(sl, EPOLLIN);
 
   if (ev->ev.listen_accept.status == 0) {
     s->data.connection.status = SOC_CONNECTED;
@@ -483,20 +438,4 @@ static inline void ev_conn_closed(struct flextcp_context *ctx,
   assert(s->data.connection.status == SOC_CLOSED);
 
   free(s);
-}
-
-static inline void ev_conn_reset(struct flextcp_context *ctx, struct flextcp_event *ev)
-{
-  struct flextcp_connection *c;
-  struct socket *s;
-
-  c = ev->ev.conn_reset.conn;
-  s = (struct socket *)
-    ((uint8_t *) c - offsetof(struct socket, data.connection.c));
-
-  socket_lock(s);
-  s->data.connection.st_flags |= CSTF_TXCLOSED_ACK;
-  s->data.connection.st_flags |= CSTF_RXCLOSED;
-  flextcp_epoll_set(s, EPOLLERR);
-  socket_unlock(s);
 }

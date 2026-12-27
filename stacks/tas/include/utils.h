@@ -27,8 +27,6 @@
 
 #include <stdint.h>
 #include <arpa/inet.h>
-#include <stdio.h>
-#include <time.h>
 
 #define MIN(a,b) ((b) < (a) ? (b) : (a))
 #define MAX(a,b) ((b) > (a) ? (b) : (a))
@@ -87,19 +85,6 @@ static inline void util_prefetch0(const volatile void *p)
   asm volatile ("prefetcht0 %[p]" : : [p] "m" (*(const volatile char *)p));
 }
 
-static inline char* utils_datetime(char* full, size_t len)
-{
-    struct tm * timeinfo;
-    char buffer[100];
 
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-
-    timeinfo = gmtime(&ts.tv_sec);
-    strftime(buffer, sizeof(buffer), "%FT%T", timeinfo);
-    snprintf(full, len, "%s.%09ldZ", buffer, ts.tv_nsec);
-
-    return full;
-}
 
 #endif /* ndef UTILS_H_ */

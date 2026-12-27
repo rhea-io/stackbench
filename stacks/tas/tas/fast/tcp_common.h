@@ -27,7 +27,6 @@
 
 #include <tas_memif.h>
 #include <utils.h>
-#include "cc_tp.h"
 
 #define ALLOW_FUTURE_ACKS 1
 
@@ -183,11 +182,6 @@ static inline int tcp_valid_rxack(struct flextcp_pl_flowst *fs, uint32_t ack,
 {
   uint32_t fsack_a = fs->tx_next_seq  - fs->tx_sent, fsack_b = fs->tx_next_seq;
 
-#ifdef TRACEPOINT_ENABLED
-  if (lttng_ust_tracepoint_enabled(tas, ack)) {
-    lttng_ust_do_tracepoint(tas, ack, f_beui16(fs->remote_port), ack, fs->tx_next_seq, fs->tx_sent, fs->tx_avail);
-  }
-#endif
 #ifdef ALLOW_FUTURE_ACKS
   /* number of available unsent bytes in send buffer */
   fsack_b += fs->tx_avail;
@@ -225,7 +219,7 @@ static inline uint32_t tcp_txavail(const struct flextcp_pl_flowst *fs,
   buf_avail = (pavail != NULL ? *pavail : fs->tx_avail);
 
   /* flow control window */
-  fc_avail = (fs->rx_remote_avail > fs->tx_sent) ? (fs->rx_remote_avail - fs->tx_sent) : 0;
+  fc_avail = fs->rx_remote_avail - fs->tx_sent;
 
   return MIN(buf_avail, fc_avail);
 }

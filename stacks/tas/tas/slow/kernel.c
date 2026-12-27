@@ -21,9 +21,8 @@
  * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
-#define _GNU_SOURCE
+
 #include <inttypes.h>
-#include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <sys/epoll.h>
@@ -47,36 +46,11 @@ uint32_t cur_ts;
 int kernel_notifyfd = 0;
 static int epfd;
 
-#ifdef STACKBENCH_USEFUL_CPU
-unsigned slow_handled = 0;
-uint64_t useful_slow = 0;
-static uint64_t round_tsc;
-
-/** A round of the main loop ends at tsc, and the next one begins. */
-static inline void useful_round(uint64_t tsc)
-{
-  if (slow_handled != 0)
-    useful_slow += tsc - round_tsc;
-  slow_handled = 0;
-  round_tsc = tsc;
-}
-#endif
-
 int slowpath_main(void)
 {
   struct notify_blockstate nbs;
-#if defined (UTILIZATION_TRACKING)
-  uint64_t tsc = 0, prev_tsc = 0;
-  uint64_t busy_cycles = 0, cycles = 0;
-  uint64_t empty_poll = 0, total_poll = 0, total_events = 0;
-#endif
   uint32_t last_print = 0;
   uint32_t loadmon_ts = 0;
-
-  while (!fast_done) {}
-
-  printf("slow_thread=%d\n", gettid());
-  fflush(stdout);
 
   kernel_notifyfd = eventfd(0, EFD_NONBLOCK);
   assert(kernel_notifyfd != -1);
@@ -142,12 +116,6 @@ int slowpath_main(void)
   signal_tas_ready();
 
   notify_canblock_reset(&nbs);
-#if defined (UTILIZATION_TRACKING)
-  prev_tsc = util_rdtsc();
-#endif
-#ifdef STACKBENCH_USEFUL_CPU
-  round_tsc = util_rdtsc();
-#endif
   while (exited == 0) {
     unsigned n = 0;
 
@@ -158,77 +126,25 @@ int slowpath_main(void)
     n += kni_poll();
     tcp_poll();
     util_timeout_poll_ts(&timeout_mgr, cur_ts);
-#ifdef STACKBENCH_USEFUL_CPU
-    slow_handled += n;
-#endif
 
-    if (cur_ts - loadmon_ts >= 10000) {
-#ifdef STACKBENCH_USEFUL_CPU
-      /* It prints useful_slow; the time to print isn't work. */
-      useful_round(util_rdtsc());
-#endif
+    if (config.fp_autoscale && cur_ts - loadmon_ts >= 10000) {
       flexnic_loadmon(cur_ts);
       loadmon_ts = cur_ts;
     }
 
-#ifdef STACKBENCH_USEFUL_CPU
-    uint64_t now = util_rdtsc();
-    useful_round(now);
-    if (notify_canblock(&nbs, n != 0, now)) {
-#else
     if (notify_canblock(&nbs, n != 0, util_rdtsc())) {
-#endif
       slowpath_block(cur_ts);
       notify_canblock_reset(&nbs);
     }
-#if defined (UTILIZATION_TRACKING)
-    tsc = util_rdtsc();
-    if (n != 0) {
-      busy_cycles += tsc - prev_tsc;
-    } else {
-      empty_poll += 1;
-    }
-    cycles += tsc - prev_tsc;
-    total_poll += 1;
-    total_events += n;
 
-    prev_tsc = tsc;
-#endif
     if (cur_ts - last_print >= 1000000) {
       if (!config.quiet) {
-        static uint64_t last_drops;
-        static uint64_t last_kernel_rexmit;
-        static uint64_t last_ecn_marked;
-        static uint64_t last_acks;
-
-        printf("stats: drops=%"PRIu64"(%"PRIu64") k_rexmit=%"PRIu64"(%"PRIu64") ecn=%"PRIu64"(%"PRIu64") acks=%"
-            PRIu64"(%"PRIu64")\n", kstats.drops, kstats.drops - last_drops, kstats.kernel_rexmit,
-            kstats.kernel_rexmit - last_kernel_rexmit, kstats.ecn_marked, kstats.ecn_marked - last_ecn_marked,
-            kstats.acks, kstats.acks - last_acks);
-
-        last_drops = kstats.drops;
-        last_kernel_rexmit = kstats.kernel_rexmit;
-        last_ecn_marked = kstats.ecn_marked;
-        last_acks = kstats.acks;
+        printf("stats: drops=%"PRIu64" k_rexmit=%"PRIu64" ecn=%"PRIu64" acks=%"
+            PRIu64"\n", kstats.drops, kstats.kernel_rexmit, kstats.ecn_marked,
+            kstats.acks);
         fflush(stdout);
-
-#if defined (UTILIZATION_TRACKING)
-        char timestamp_buffer[128];
-        utils_datetime(timestamp_buffer, sizeof(timestamp_buffer));
-
-        fprintf(stderr, "{'utilization_tracker': 'slow', 'time':'%s', 'core':'0', 'idle_cycles': '%ld', 'busy_cycles':'%ld', 'total_cycles':'%ld', 'utilization':'%lf', 'total_events': '%ld', 'idle_poll': '%ld', 'busy_poll': %ld, 'total_poll': '%ld', 'empty_ratio': '%lf'}\n", timestamp_buffer, cycles - busy_cycles, busy_cycles, cycles, (double) busy_cycles / cycles, total_events, empty_poll, total_poll - empty_poll, total_poll, (double) (empty_poll) / total_poll);
-        fflush(stdout);
-        busy_cycles = 0;
-        cycles = 0;
-        empty_poll = 0;
-        total_poll = 0;
-        total_events = 0;
-#endif
       }
       last_print = cur_ts;
-#ifdef STACKBENCH_USEFUL_CPU
-      useful_round(util_rdtsc());
-#endif
     }
   }
 
@@ -286,9 +202,6 @@ again:
 
 static void timeout_trigger(struct timeout *to, uint8_t type, void *opaque)
 {
-#ifdef STACKBENCH_USEFUL_CPU
-  slow_handled++;
-#endif
   switch (type) {
     case TO_ARP_REQ:
       arp_timeout(to, type);

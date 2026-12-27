@@ -35,7 +35,7 @@
  * @ingroup tas
  * @{ */
 
-#define FLEXNIC_HUGE_PREFIX "/dev/hugepages1G"
+#define FLEXNIC_HUGE_PREFIX "/dev/hugepages"
 
 /** Name for the info shared memory region. */
 #define FLEXNIC_NAME_INFO "tas_info"
@@ -226,8 +226,6 @@ struct flextcp_pl_appctx {
 #define FLEXNIC_PL_FLOWST_TXFIN 16
 #define FLEXNIC_PL_FLOWST_RXFIN 32
 #define FLEXNIC_PL_FLOWST_RX_MASK (~63ULL)
-/** Width of flow state rx_len/tx_len: buffers must be shorter than 2^28 */
-#define FLEXNIC_PL_FLOWST_LEN_BITS 28
 
 /** Flow state registers */
 struct flextcp_pl_flowst {
@@ -243,13 +241,9 @@ struct flextcp_pl_flowst {
   uint64_t tx_base;
 
   /** Length of receive buffer */
-  uint32_t rx_len: FLEXNIC_PL_FLOWST_LEN_BITS;
-  /** Window scale shift we advertised (at most 14, RFC 7323) */
-  uint32_t rx_scale: 4;
+  uint32_t rx_len;
   /** Length of transmit buffer */
-  uint32_t tx_len: FLEXNIC_PL_FLOWST_LEN_BITS;
-  /** Window scale shift the peer advertised (at most 14, RFC 7323) */
-  uint32_t tx_scale: 4;
+  uint32_t tx_len;
 
   beui32_t local_ip;
   beui32_t remote_ip;
@@ -322,8 +316,6 @@ struct flextcp_pl_flowst {
 
 // 128
 } __attribute__((packed, aligned(64)));
-
-STATIC_ASSERT(sizeof(struct flextcp_pl_flowst) == 128, flowst_size);
 
 #define FLEXNIC_PL_FLOWHTE_VALID  (1 << 31)
 #define FLEXNIC_PL_FLOWHTE_POSSHIFT 29

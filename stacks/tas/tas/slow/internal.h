@@ -47,11 +47,6 @@ extern struct timeout_manager timeout_mgr;
 extern struct kernel_statistics kstats;
 extern uint32_t cur_ts;
 extern int kernel_notifyfd;
-#ifdef STACKBENCH_USEFUL_CPU
-/** What the slow path handled in this round of its loop: packets, application
- * requests, connections updated or completed, timers that fired. */
-extern unsigned slow_handled;
-#endif
 
 struct nicif_completion {
   struct nbqueue_el el;
@@ -111,13 +106,12 @@ unsigned nicif_poll(void);
  * @return 0 on success, <0 else
  */
 int nicif_appctx_add(uint16_t appid, uint32_t db, uint64_t *rxq_base,
-                     uint32_t rxq_len, uint64_t *txq_base, uint32_t txq_len,
-                     int evfd);
+    uint32_t rxq_len, uint64_t *txq_base, uint32_t txq_len, int evfd);
 
 /** Flags for connections (used in nicif_connection_add()) */
 enum nicif_connection_flags {
   /** Enable ECN for connection. */
-  NICIF_CONN_ECN = (1 << 2),
+  NICIF_CONN_ECN        = (1 <<  2),
 };
 
 /**
@@ -145,14 +139,11 @@ enum nicif_connection_flags {
  * @return 0 on success, <0 else
  */
 int nicif_connection_add(uint32_t db, uint64_t mac_remote, uint32_t ip_local,
-                         uint16_t port_local, uint32_t ip_remote,
-                         uint16_t port_remote, uint64_t rx_base,
-                         uint32_t rx_len, uint32_t rx_scale, uint64_t tx_base,
-                         uint32_t tx_len, uint32_t tx_scale,
-                         uint32_t remote_seq, uint32_t local_seq,
-                         uint64_t app_opaque, uint32_t flags, uint32_t rate,
-                         uint32_t fn_core, uint16_t flow_group,
-                         uint32_t *pf_id);
+    uint16_t port_local, uint32_t ip_remote, uint16_t port_remote,
+    uint64_t rx_base, uint32_t rx_len, uint64_t tx_base, uint32_t tx_len,
+    uint32_t remote_seq, uint32_t local_seq, uint64_t app_opaque,
+    uint32_t flags, uint32_t rate, uint32_t fn_core, uint16_t flow_group,
+    uint32_t *pf_id);
 
 /**
  * Disable connection fast path (mark as sp'd and remove from hash table).
@@ -166,7 +157,7 @@ int nicif_connection_add(uint32_t db, uint64_t mac_remote, uint32_t ip_local,
  * @return 0 on success, <0 else
  */
 int nicif_connection_disable(uint32_t f_id, uint32_t *tx_seq, uint32_t *rx_seq,
-                             int *tx_closed, int *rx_closed);
+    int *tx_closed, int *rx_closed);
 
 /**
  * Free flow state.
@@ -200,8 +191,6 @@ struct nicif_connection_stats {
   uint32_t c_ecnb;
   /** Has pending data in transmit buffer */
   int txp;
-  /** Has unacknowledged data in transmit buffer */
-  int txp_unack;
   /** Current rtt estimate */
   uint32_t rtt;
 };
@@ -215,7 +204,7 @@ struct nicif_connection_stats {
  * @return 0 on success, <0 else
  */
 int nicif_connection_stats(uint32_t f_id,
-                           struct nicif_connection_stats *p_stats);
+    struct nicif_connection_stats *p_stats);
 
 /**
  * Set rate for flow.
@@ -289,7 +278,7 @@ int packetmem_init(void);
  * @return 0 on success, <0 else
  */
 int packetmem_alloc(size_t length, uintptr_t *off,
-                    struct packetmem_handle **handle);
+    struct packetmem_handle **handle);
 
 /**
  * Free packet memory region.
@@ -322,31 +311,16 @@ unsigned appif_poll(void);
  *
  * @param c       Connection
  * @param status  Status: 0 if successful
- *
- * @return 0 when published (a failed connection is then unlinked and
- *    destroyed), -1 without kout space (connection left untouched).
  */
-int appif_conn_opened(struct connection *c, int status);
+void appif_conn_opened(struct connection *c, int status);
 
 /**
  * Callback from tcp_close(): Connection close done.
  *
  * @param c       Connection
  * @param status  Status: 0 if successful
- *
- * @return 0 when unlinked from the application after publishing (or, without
- *    kout space, after dropping the notification because the application
- *    has exited), -1 without kout space (connection left untouched).
  */
-int appif_conn_closed(struct connection *c, int status);
-
-/**
- * Callback from TCP module: Connection has been reset by the peer.
- *
- * @param c       Connection
- * @param status  Status: 0 if successful
-*/
-int appif_conn_reset(struct connection *c);
+void appif_conn_closed(struct connection *c, int status);
 
 /**
  * Callback from TCP module: New connection request received on listener.
@@ -356,7 +330,7 @@ int appif_conn_reset(struct connection *c);
  * @param remote_port Remote port
  */
 void appif_listen_newconn(struct listener *l, uint32_t remote_ip,
-                          uint16_t remote_port);
+    uint16_t remote_port);
 
 /**
  * Callback from tcp_accept(): Connection accepted.
@@ -364,7 +338,7 @@ void appif_listen_newconn(struct listener *l, uint32_t remote_ip,
  * @param c       Connection passed to tcp_accept
  * @param status  Status: 0 if successful
  */
-int appif_accept_conn(struct connection *c, int status);
+void appif_accept_conn(struct connection *c, int status);
 
 /** @} */
 
@@ -391,12 +365,6 @@ enum connection_status {
   CONN_CLOSED,
   /** Connection failed. */
   CONN_FAILED,
-  /** Conection reset */
-  CONN_RESET,
-  /* Reset received before the deferred ACCEPT notification. */
-  CONN_REG_SYNACK_RST,
-  /* ACCEPT published; RESET notification still needs ring space. */
-  CONN_REG_RESET_NOTIFY
 };
 
 /** Congestion control data for window-based DCTCP */
@@ -419,8 +387,6 @@ struct connection_cc_dctcp_rate {
   uint32_t unproc_ecnb;
   /** Unprocessed drops */
   uint32_t unproc_drops;
-
-  uint32_t unproc_ts;
 
   /** Rate of ECN bits received. */
   uint32_t ecn_rate;
@@ -448,125 +414,120 @@ struct connection_cc_timely {
 
 /** TCP connection state */
 struct connection {
-  struct listener *accept_listener;
   /**
    * @name Application interface
    * @{
    */
-  /** Application-specified opaque value for connection. */
-  uint64_t opaque;
-  /** Application context this connection is assigned to. */
-  struct app_context *ctx;
-  /** New application context if connection should be moved. */
-  struct app_context *new_ctx;
-  /** Link list pointer for application connections. */
-  struct connection *app_next;
-  /** Doorbell id. */
-  uint32_t db_id;
+    /** Application-specified opaque value for connection. */
+    uint64_t opaque;
+    /** Application context this connection is assigned to. */
+    struct app_context *ctx;
+    /** New application context if connection should be moved. */
+    struct app_context *new_ctx;
+    /** Link list pointer for application connections. */
+    struct connection *app_next;
+    /** Doorbell id. */
+    uint32_t db_id;
   /**@}*/
 
   /**
    * @name Data buffers
    * @{
    */
-  /** Memory manager handle for receive buffer. */
-  struct packetmem_handle *rx_handle;
-  /** Memory manager handle for transmit buffer. */
-  struct packetmem_handle *tx_handle;
-  /** Receive buffer pointer. */
-  uint8_t *rx_buf;
-  /** Transmit buffer pointer. */
-  uint8_t *tx_buf;
-  /** Receive buffer size. */
-  uint32_t rx_len;
-  /** RX window scaling */
-  uint32_t rx_win_scale;
-  /** Transmit buffer size. */
-  uint32_t tx_len;
-  /** TX window scaling (log) */
-  uint8_t tx_win_scale;
+    /** Memory manager handle for receive buffer. */
+    struct packetmem_handle *rx_handle;
+    /** Memory manager handle for transmit buffer. */
+    struct packetmem_handle *tx_handle;
+    /** Receive buffer pointer. */
+    uint8_t *rx_buf;
+    /** Transmit buffer pointer. */
+    uint8_t *tx_buf;
+    /** Receive buffer size. */
+    uint32_t rx_len;
+    /** Transmit buffer size. */
+    uint32_t tx_len;
   /**@}*/
 
   /**
    * @name Address information
    * @{
    */
-  /** Peer MAC address for connection. */
-  uint64_t remote_mac;
-  /** Peer IP address. */
-  uint32_t remote_ip;
-  /** Local IP to be used. */
-  uint32_t local_ip;
-  /** Peer port number. */
-  uint16_t remote_port;
-  /** Local port number. */
-  uint16_t local_port;
+    /** Peer MAC address for connection. */
+    uint64_t remote_mac;
+    /** Peer IP address. */
+    uint32_t remote_ip;
+    /** Local IP to be used. */
+    uint32_t local_ip;
+    /** Peer port number. */
+    uint16_t remote_port;
+    /** Local port number. */
+    uint16_t local_port;
   /**@}*/
 
   /**
    * @name Connection state
    * @{
    */
-  /** Current connection state machine state. */
-  enum connection_status status;
-  /** Peer sequence number. */
-  uint32_t remote_seq;
-  /** Local sequence number. */
-  uint32_t local_seq;
-  /** Timestamp received with SYN/SYN-ACK packet */
-  uint32_t syn_ts;
+    /** Current connection state machine state. */
+    enum connection_status status;
+    /** Peer sequence number. */
+    uint32_t remote_seq;
+    /** Local sequence number. */
+    uint32_t local_seq;
+    /** Timestamp received with SYN/SYN-ACK packet */
+    uint32_t syn_ts;
   /**@}*/
 
   /**
    * @name Timeouts
    * @{
    */
-  /** Timeout in microseconds (used for handshake and close retries). */
-  uint32_t timeout;
-  /** Timeout object. */
-  struct timeout to;
-  /** Number of times timout triggered. */
-  int to_attempts;
-  /** 1 if timeout is currently armed. */
-  int to_armed;
+    /** Timeout in microseconds (used for handshake). */
+    uint32_t timeout;
+    /** Timeout object. */
+    struct timeout to;
+    /** Number of times timout triggered. */
+    int to_attempts;
+    /** 1 if timeout is currently armed. */
+    int to_armed;
   /**@}*/
 
   /**
    * @name Congestion control
    * @{
    */
-  /** Timestamp when control loop ran last */
-  uint32_t cc_last_ts;
-  /** Last rtt estimate */
-  uint32_t cc_rtt;
-  /** Number of dropped segments */
-  uint16_t cc_last_drops;
-  /** Number of ACKs received */
-  uint16_t cc_last_acks;
-  /** Acknowledged bytes */
-  uint32_t cc_last_ackb;
-  /** Number of ACKd bytes with ECN marks */
-  uint32_t cc_last_ecnb;
+    /** Timestamp when control loop ran last */
+    uint32_t cc_last_ts;
+    /** Last rtt estimate */
+    uint32_t cc_rtt;
+    /** Number of dropped segments */
+    uint16_t cc_last_drops;
+    /** Number of ACKs received */
+    uint16_t cc_last_acks;
+    /** Acknowledged bytes */
+    uint32_t cc_last_ackb;
+    /** Number of ACKd bytes with ECN marks */
+    uint32_t cc_last_ecnb;
 
-  /** Congestion rate limit. */
-  uint32_t cc_rate;
-  /** Had retransmits. */
-  uint32_t cc_rexmits;
-  /** Data for CC algorithm. */
-  union {
-    /** Window-based dctcp */
-    struct connection_cc_dctcp_win dctcp_win;
-    /** TIMELY */
-    struct connection_cc_timely timely;
-    /** Rate-based dctcp */
-    struct connection_cc_dctcp_rate dctcp_rate;
-  } cc;
-  /** #control intervals with data in tx buffer but no ACKs */
-  uint32_t cnt_tx_pending;
-  /** Timestamp when flow was first not moving */
-  uint32_t ts_tx_pending;
-  /** Linked list for CC connection list. */
-  struct connection *cc_next;
+    /** Congestion rate limit. */
+    uint32_t cc_rate;
+    /** Had retransmits. */
+    uint32_t cc_rexmits;
+    /** Data for CC algorithm. */
+    union {
+      /** Window-based dctcp */
+      struct connection_cc_dctcp_win dctcp_win;
+      /** TIMELY */
+      struct connection_cc_timely timely;
+      /** Rate-based dctcp */
+      struct connection_cc_dctcp_rate dctcp_rate;
+    } cc;
+    /** #control intervals with data in tx buffer but no ACKs */
+    uint32_t cnt_tx_pending;
+    /** Timestamp when flow was first not moving */
+    uint32_t ts_tx_pending;
+    /** Linked list for CC connection list. */
+    struct connection *cc_next;
   /**@}*/
 
   /** Linked list in hash table. */
@@ -589,38 +550,36 @@ struct listener {
    * @name Application interface
    * @{
    */
-  /** Application-specified opaque value for listener. */
-  uint64_t opaque;
-  /** Application context this listener is assigned to. */
-  struct app_context *ctx;
-  /** Link list pointer for application listeners. */
-  struct listener *app_next;
-  /** Doorbell id. */
-  uint32_t db_id;
+    /** Application-specified opaque value for listener. */
+    uint64_t opaque;
+    /** Application context this listener is assigned to. */
+    struct app_context *ctx;
+    /** Link list pointer for application listeners. */
+    struct listener *app_next;
+    /** Doorbell id. */
+    uint32_t db_id;
   /**@}*/
 
   /**
    * @name Backlog queue
    * @{
    */
-  /** Backlog queue total length. */
-  uint32_t backlog_len;
-  /** Next entry in backlog queue. */
-  uint32_t backlog_pos;
-  /** Number of entries used in backlog queue. */
-  uint32_t backlog_used;
-  /** Backlog queue buffers */
-  void **backlog_ptrs;
-  /** Backlog core id array */
-  uint32_t *backlog_cores;
-  /** Backlog flow group array */
-  uint16_t *backlog_fgs;
+    /** Backlog queue total length. */
+    uint32_t backlog_len;
+    /** Next entry in backlog queue. */
+    uint32_t backlog_pos;
+    /** Number of entries used in backlog queue. */
+    uint32_t backlog_used;
+    /** Backlog queue buffers */
+    void **backlog_ptrs;
+    /** Backlog core id array */
+    uint32_t *backlog_cores;
+    /** Backlog flow group array */
+    uint16_t *backlog_fgs;
   /**@}*/
 
   /** List of waiting connections from accept calls */
   struct connection *wait_conns;
-  uint32_t registering;
-  uint8_t closing;
   /** Listener port */
   uint16_t port;
   /** Flags: see #nicif_connection_flags */
@@ -653,7 +612,7 @@ void tcp_poll(void);
  * @return 0 on success, <0 else
  */
 int tcp_open(struct app_context *ctx, uint64_t opaque, uint32_t remote_ip,
-             uint16_t remote_port, uint32_t db_id, struct connection **conn);
+    uint16_t remote_port, uint32_t db_id, struct connection **conn);
 
 /**
  * Open a listener.
@@ -670,7 +629,7 @@ int tcp_open(struct app_context *ctx, uint64_t opaque, uint32_t remote_ip,
  * @return 0 on success, <0 else
  */
 int tcp_listen(struct app_context *ctx, uint64_t opaque, uint16_t local_port,
-               uint32_t backlog, int reuseport, struct listener **listen);
+    uint32_t backlog, int reuseport, struct listener **listen);
 
 /**
  * Prepare to receive a connection on a listener.
@@ -682,11 +641,8 @@ int tcp_listen(struct app_context *ctx, uint64_t opaque, uint16_t local_port,
  *
  * @return 0 on success, <0 else
  */
-/* Detach, then drain accepts: 0 drained, 1 blocked, 2 made progress. */
-int tcp_listen_close(struct listener *l);
-
 int tcp_accept(struct app_context *ctx, uint64_t opaque,
-               struct listener *listen, uint32_t db_id);
+        struct listener *listen, uint32_t db_id);
 
 /**
  * RX processing for a TCP packet.
@@ -699,14 +655,14 @@ int tcp_accept(struct app_context *ctx, uint64_t opaque,
  * @return 0 if packet has been consumed, <0 otherwise.
  */
 int tcp_packet(const void *pkt, uint16_t len, uint32_t fn_core,
-               uint16_t flow_group);
+    uint16_t flow_group);
 
 /**
  * Destroy already closed/failed connection.
  *
  * @param conn  Connection
  */
-int tcp_close(struct connection *conn, uint32_t flags);
+int tcp_close(struct connection *conn);
 
 /**
  * Destroy already closed/failed connection.

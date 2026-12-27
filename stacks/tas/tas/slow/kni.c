@@ -29,34 +29,12 @@
 #include <stdio.h>
 
 #include <rte_version.h>
-
-#include <tas.h>
-#include "internal.h"
-
-#if RTE_VER_YEAR >= 24
-int kni_init(void)
-{
-  if (config.kni_name != NULL) {
-    fprintf(stderr, "kni_init: KNI support removed in DPDK >= 24.x\n");
-    return -1;
-  }
-  return 0;
-}
-
-void kni_packet(const void *pkt, uint16_t len)
-{
-}
-
-unsigned kni_poll(void)
-{
-  return 0;
-}
-
-#else
-
 #include <rte_kni.h>
 #include <rte_mbuf.h>
 #include <rte_mempool.h>
+
+#include <tas.h>
+#include "internal.h"
 
 #define MBUF_SIZE (1500  + sizeof(struct rte_mbuf) + RTE_PKTMBUF_HEADROOM)
 #define POOL_SIZE (4 * 4096)
@@ -222,5 +200,3 @@ static int op_config_mac_address(uint16_t port_id, uint8_t mac_addr[])
   return 0;
 }
 #endif
-
-#endif /* RTE_VER_YEAR >= 24 */

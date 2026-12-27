@@ -86,24 +86,6 @@ int flextcp_listen_open(struct flextcp_context *ctx,
 
 }
 
-int flextcp_listen_close(struct flextcp_context *ctx,
-    struct flextcp_listener *lst)
-{
-  struct kernel_appout *kin = ctx->kin_base;
-  uint32_t pos = ctx->kin_head;
-
-  kin += pos;
-  if (kin->type != KERNEL_APPOUT_INVALID)
-    return -1;
-  kin->data.listen_close.opaque = OPAQUE(lst);
-  kin->data.listen_close.local_port = lst->local_port;
-  MEM_BARRIER();
-  kin->type = KERNEL_APPOUT_LISTEN_CLOSE;
-  ctx->kin_head = (pos + 1) % ctx->kin_len;
-  flextcp_kernel_kick();
-  return 0;
-}
-
 int flextcp_listen_accept(struct flextcp_context *ctx,
     struct flextcp_listener *lst, struct flextcp_connection *conn)
 {
@@ -128,14 +110,6 @@ int flextcp_listen_accept(struct flextcp_context *ctx,
   MEM_BARRIER();
   kin->type = KERNEL_APPOUT_ACCEPT_CONN;
   flextcp_kernel_kick();
-#if defined (HANDSHAKE_DEBUG)
-  static int accept_conn_event = 0;
-  char buf[128];
-  utils_datetime(buf, sizeof(buf));
-  fprintf(stderr, "[%s] [Step 3] (%d -> %d) flextcp_listen_accept: app accept conn, on %d, total: %d\n", buf,
-    conn->local_port, conn->remote_port, pos, __atomic_add_fetch(&accept_conn_event, 1, __ATOMIC_SEQ_CST));
-  fflush(stderr);
-#endif
 
   pos = pos + 1;
   if (pos >= ctx->kin_len) {
@@ -184,8 +158,8 @@ int flextcp_connection_open(struct flextcp_context *ctx,
 
 }
 
-static int flextcp_connection_end(struct flextcp_context *ctx,
-    struct flextcp_connection *conn, int reset)
+int flextcp_connection_close(struct flextcp_context *ctx,
+    struct flextcp_connection *conn)
 {
   uint32_t pos = ctx->kin_head, f = 0;
   struct kernel_appout *kin = ctx->kin_base;
@@ -195,10 +169,6 @@ static int flextcp_connection_end(struct flextcp_context *ctx,
   if (conn->bump_pending != 0) {
     if (conn == ctx->bump_pending_first) {
       ctx->bump_pending_first = conn->bump_next;
-      /* Removing the only entry: never leave the tail on a closed conn. */
-      if (ctx->bump_pending_first == NULL) {
-        ctx->bump_pending_last = NULL;
-      }
     } else {
       for (p_c = ctx->bump_pending_first;
           p_c != NULL && p_c->bump_next != conn;
@@ -226,8 +196,8 @@ static int flextcp_connection_end(struct flextcp_context *ctx,
     return -1;
   }
 
-  if (reset)
-    f |= KERNEL_APPOUT_CLOSE_RESET;
+  /*if (reset)
+    f |= KERNEL_APPOUT_CLOSE_RESET;*/
 
   conn->status = CONN_CLOSE_REQUESTED;
 
@@ -248,17 +218,6 @@ static int flextcp_connection_end(struct flextcp_context *ctx,
   ctx->kin_head = pos;
 
   return 0;
-}
-
-int flextcp_connection_abort(struct flextcp_context *ctx, struct flextcp_connection *conn)
-{
-  return flextcp_connection_end(ctx, conn, 1);
-}
-
-int flextcp_connection_close(struct flextcp_context *ctx,
-    struct flextcp_connection *conn)
-{
-  return flextcp_connection_end(ctx, conn, 0);
 }
 
 int flextcp_connection_rx_done(struct flextcp_context *ctx,

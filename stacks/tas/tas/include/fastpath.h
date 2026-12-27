@@ -93,16 +93,6 @@ struct dataplane_context {
   uint16_t bufcache_head;
 
   uint64_t loadmon_cyc_busy;
-#if defined (UTILIZATION_TRACKING)
-  uint64_t loadman_total_poll;
-  uint64_t loadman_empty_poll;
-  uint64_t loadman_total_event;
-  uint64_t loadman_total_rx_event;
-  uint64_t loadman_total_qman_fwd_event;
-  uint64_t loadman_total_qman_event;
-  uint64_t loadman_total_queues_event;
-  uint64_t loadman_total_kernel_event;
-#endif
 
   uint64_t kernel_drop;
 #ifdef DATAPLANE_STATS

@@ -24,26 +24,21 @@
 
 #define _GNU_SOURCE
 #include <assert.h>
-#include <dlfcn.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <dlfcn.h>
 #include <utils.h>
 
-#include "internal.h"
 #include <tas_sockets.h>
-#include <utils_timeout.h>
+#include "internal.h"
 
 #define LINUX_POLL_DELAY 10
 
-#define EPOLL_DEBUG(x...)                                                      \
-  do {                                                                         \
-  } while (0)
+#define EPOLL_DEBUG(x...) do {} while (0)
 //#define EPOLL_DEBUG(x...) fprintf(stderr, x)
-
-static uint64_t next_registration_id;
 
 static inline void es_add_inactive(struct epoll_socket *es);
 static inline void es_activate(struct epoll_socket *es);
@@ -52,7 +47,8 @@ static inline void es_active_pushback(struct epoll_socket *es);
 static inline void es_remove_ep(struct epoll_socket *es);
 static inline void es_remove_sock(struct epoll_socket *es);
 
-int tas_epoll_create(int size) {
+int tas_epoll_create(int size)
+{
   if (size <= 0) {
     errno = EINVAL;
     return -1;
@@ -60,7 +56,8 @@ int tas_epoll_create(int size) {
   return tas_epoll_create1(0);
 }
 
-int tas_epoll_create1(int flags) {
+int tas_epoll_create1(int flags)
+{
   int fd;
   struct epoll *ep;
 
@@ -84,41 +81,17 @@ int tas_epoll_create1(int flags) {
   return fd;
 }
 
-/* The unlocked move may allow DEL/re-ADD or fd reuse. Only undo our ADD,
- * never a replacement binding, and never retain the old binding pointer. */
-static void epoll_rollback_add(int epfd, int fd, uint64_t registration_id) {
-  struct epoll *ep;
-  struct socket *s;
-  struct epoll_socket *es;
-
-  if (flextcp_fd_elookup(epfd, &ep) != 0)
-    return;
-  if (flextcp_fd_slookup(fd, &s) == 0) {
-    for (es = s->eps; es != NULL; es = es->so_next) {
-      if (es->ep == ep && es->registration_id == registration_id) {
-        es_remove_sock(es);
-        es_remove_ep(es);
-        free(es);
-        ep->num_tas--;
-        break;
-      }
-    }
-    flextcp_fd_srelease(fd, s);
-  }
-  flextcp_fd_erelease(epfd, ep);
-}
-
-int tas_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
+int tas_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
+{
   struct epoll *ep;
   struct socket *s;
   struct epoll_socket *es;
   int ret = 0;
   uint32_t em;
-  int move_conn = 0;
-  uint64_t registration_id = 0;
+  int linux_fd = 0;
 
-  EPOLL_DEBUG("flextcp_epoll_ctl(%d, %d, %d, {events=%x})\n", epfd, op, fd,
-              (event != NULL ? event->events : -1));
+  EPOLL_DEBUG("flextcp_epoll_ctl(%d, %d, %d, {events=%x})\n", epfd, op,
+      fd, (event != NULL ? event->events : -1));
 
   if (flextcp_fd_elookup(epfd, &ep) != 0) {
     errno = EBADF;
@@ -127,6 +100,7 @@ int tas_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
 
   /* handle linux fds */
   if (flextcp_fd_slookup(fd, &s) != 0) {
+    linux_fd = 1;
     /* this is a linux fd */
     if ((ret = tas_libc_epoll_ctl(epfd, op, fd, event)) != 0) {
       goto out;
@@ -143,16 +117,15 @@ int tas_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
   }
 
   /* look up socket on epoll */
-  for (es = s->eps; es != NULL && es->ep != ep; es = es->so_next)
-    ;
+  for (es = s->eps; es != NULL && es->ep != ep; es = es->so_next);
 
   /* validate events */
   if (op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD) {
     em = EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP;
-    event->events &= (~EPOLLET); // XXX: Mask edge-triggered
+    event->events &= (~EPOLLET);	// XXX: Mask edge-triggered
     if ((event->events & (~em)) != 0) {
       fprintf(stderr, "flextcp epoll_ctl: unsupported events: %x\n",
-              (event->events & (~em)));
+          (event->events & (~em)));
       errno = EINVAL;
       ret = -1;
       goto out_sock;
@@ -161,9 +134,11 @@ int tas_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
 
   /* execute operation */
   if (op == EPOLL_CTL_ADD) {
+    ep->num_tas++;
+
     /* add fd to epoll */
     if (es != NULL) {
-      /* socket already on this epoll */
+      /* socket not on this epoll */
       errno = EEXIST;
       ret = -1;
       goto out_sock;
@@ -200,11 +175,6 @@ int tas_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
     if ((s->ep_events & es->mask) != 0) {
       es_activate(es);
     }
-    ep->num_tas++;
-    es->registration_id = registration_id =
-        __atomic_add_fetch(&next_registration_id, 1, __ATOMIC_RELAXED);
-    move_conn = s->type == SOCK_CONNECTION &&
-                s->data.connection.status == SOC_CONNECTED;
   } else if (op == EPOLL_CTL_MOD) {
     /* modify fd in epoll */
 
@@ -221,6 +191,7 @@ int tas_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
     }
   } else if (op == EPOLL_CTL_DEL) {
     /* remove fd from epoll */
+    ep->num_tas--;
 
     if (es == NULL) {
       /* socket not on this epoll */
@@ -232,7 +203,6 @@ int tas_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
     es_remove_sock(es);
     es_remove_ep(es);
     free(es);
-    ep->num_tas--;
   } else {
     /* unknown operation */
     errno = EINVAL;
@@ -245,20 +215,15 @@ out_sock:
 out:
   flextcp_fd_erelease(epfd, ep);
 
-  /* Moving polls callbacks: neither the epoll nor socket lock may be held.
-   * Listeners and connections still opening have nothing to migrate. */
-  if (move_conn && (ret = tas_move_conn(fd)) != 0) {
-    int move_errno = errno;
-    epoll_rollback_add(epfd, fd, registration_id);
-    errno = move_errno;
-  }
+  if (!linux_fd)
+    tas_move_conn(fd);
 
   return ret;
 }
 
 static unsigned ep_poll_tas(struct flextcp_context *ctx, int epfd,
-                            struct epoll *ep, struct epoll_event *events,
-                            int maxevents) {
+    struct epoll *ep, struct epoll_event *events, int maxevents)
+{
   struct epoll_socket *es;
   struct socket *s;
   uint32_t i, num_active;
@@ -298,7 +263,8 @@ static unsigned ep_poll_tas(struct flextcp_context *ctx, int epfd,
 }
 
 int tas_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
-                   int timeout) {
+    int timeout)
+{
   struct flextcp_context *ctx;
   struct epoll *ep;
   int ret = 0, n = 0;
@@ -317,11 +283,11 @@ int tas_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
     return -1;
   }
 
-  // if (ep->num_tas == 0) {
-  //   /* no TAS fds on the epoll, go straight to linux */
-  //   flextcp_fd_erelease(epfd, ep);
-  //   return tas_libc_epoll_wait(epfd, events, maxevents, timeout);
-  // }
+  if(ep->num_tas == 0) {
+    /* no TAS fds on the epoll, go straight to linux */
+    flextcp_fd_erelease(epfd, ep);
+    return tas_libc_epoll_wait(epfd, events, maxevents, timeout);
+  }
 
   util_prefetch0(ep->active_first);
 
@@ -332,13 +298,8 @@ int tas_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
 
   ctx = flextcp_sockctx_get();
 
-#if defined(UTILIZATION_TRACKING)
-  uint64_t prev_tsc = util_rdtsc();
-#endif
-
   do {
-  again:
-
+again:
     if (ep->num_linux == 0) {
       /* only tas FDs, we can block as we want */
       n = ep_poll_tas(ctx, epfd, ep, events, maxevents);
@@ -365,45 +326,12 @@ int tas_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
       ep->linux_next = 1;
     }
 
-#if defined(UTILIZATION_TRACKING)
-    uint64_t cur_tsc = util_rdtsc();
-    ctx->idle_poll_cycles += (n == 0) ? (cur_tsc - prev_tsc) : 0;
-    ctx->total_poll += 1;
-    ctx->empty_poll += (n == 0) ? 1 : 0;
-    ctx->total_events += n;
-    prev_tsc = cur_tsc;
-
-    if (cur_tsc - ctx->prev_poll_report_cycle > (1000000 * util_tsc_per_us())) {
-      uint64_t elapsed_time = cur_tsc - ctx->prev_poll_report_cycle;
-      double utilization = 1 - (double)ctx->idle_poll_cycles / elapsed_time;
-
-      char timestamp_buffer[128];
-      utils_datetime(timestamp_buffer, sizeof(timestamp_buffer));
-
-      fprintf(stderr,
-              "{'utilization_tracker': 'app', 'time':'%s', 'core':'%d', "
-              "'idle_cycles':'%ld', 'busy_cycles': '%ld', 'total_cycles':'%ld', "
-              "'utilization':'%lf', 'total_events': '%ld', 'idle_poll': "
-              "'%ld', 'busy_poll': %ld, 'total_poll': '%ld', 'empty_ratio': '%lf'}\n",
-              timestamp_buffer, ctx->ctx_id, ctx->idle_poll_cycles,
-              elapsed_time - ctx->idle_poll_cycles, elapsed_time, utilization,
-              ctx->total_events, ctx->empty_poll, ctx->total_poll - ctx->empty_poll, ctx->total_poll,
-              (double)ctx->empty_poll / ctx->total_poll);
-      fflush(stdout);
-
-      ctx->total_poll = 0;
-      ctx->empty_poll = 0;
-      ctx->total_events = 0;
-      ctx->idle_poll_cycles = 0;
-      ctx->prev_poll_report_cycle = cur_tsc;
-    }
-#endif
-
     /* block thread if nothing received for a while */
     if (n == 0 && timeout != 0) {
       uint64_t cur_ms = get_msecs();
       if ((timeout == -1 || cur_ms < mtimeout) &&
-          flextcp_context_canwait(ctx) == 0) {
+          flextcp_context_canwait(ctx) == 0)
+      {
         epoll_unlock(ep);
 
         /* we wait for events on the linux epoll fd and the tas event fd */
@@ -431,13 +359,15 @@ int tas_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
 }
 
 int tas_epoll_pwait(int epfd, struct epoll_event *events, int maxevents,
-                    int timeout, const sigset_t *sigmask) {
+    int timeout, const sigset_t *sigmask)
+{
   fprintf(stderr, "flextcp epoll_pwait: TODO\n");
   errno = EINVAL;
   return -1;
 }
 
-void flextcp_epoll_sockinit(struct socket *s) {
+void flextcp_epoll_sockinit(struct socket *s)
+{
   s->ep_events = 0;
   s->eps = NULL;
 #if 0
@@ -446,7 +376,8 @@ void flextcp_epoll_sockinit(struct socket *s) {
 #endif
 }
 
-void flextcp_epoll_set(struct socket *s, uint32_t evts) {
+void flextcp_epoll_set(struct socket *s, uint32_t evts)
+{
   uint32_t newevs;
   struct epoll_socket *es;
 
@@ -468,12 +399,14 @@ void flextcp_epoll_set(struct socket *s, uint32_t evts) {
   }
 }
 
-void flextcp_epoll_clear(struct socket *s, uint32_t evts) {
+void flextcp_epoll_clear(struct socket *s, uint32_t evts)
+{
   EPOLL_DEBUG("flextcp_epoll_clear(%p, %x)\n", s, evts);
   s->ep_events &= ~evts;
 }
 
-void flextcp_epoll_sockclose(struct socket *s) {
+void flextcp_epoll_sockclose(struct socket *s)
+{
   struct epoll_socket *es;
 
   while ((es = s->eps) != NULL) {
@@ -484,13 +417,14 @@ void flextcp_epoll_sockclose(struct socket *s) {
 }
 
 /* destroy epoll after the underlying file descriptor is already closed */
-void flextcp_epoll_destroy(struct epoll *ep) {
+void flextcp_epoll_destroy(struct epoll *ep)
+{
   struct epoll_socket *es;
 
   assert(ep->refcnt == 0);
 
   /* remove inactive epoll socket bindings */
-  while ((es = ep->active_first) != NULL) {
+  while((es = ep->active_first) != NULL){
     es = ep->active_first;
     es_remove_sock(es);
     es_remove_ep(es);
@@ -498,7 +432,7 @@ void flextcp_epoll_destroy(struct epoll *ep) {
   }
 
   /* remove active epoll socket bindings */
-  while ((es = ep->inactive) != NULL) {
+  while((es = ep->inactive) != NULL){
     es_remove_sock(es);
     es_remove_ep(es);
     free(es);
@@ -508,7 +442,8 @@ void flextcp_epoll_destroy(struct epoll *ep) {
 }
 
 /* remove es from epoll's inactive list */
-static inline void es_remove_inactive(struct epoll_socket *es) {
+static inline void es_remove_inactive(struct epoll_socket *es)
+{
   struct epoll *ep = es->ep;
 
   assert(es->active == 0);
@@ -526,7 +461,8 @@ static inline void es_remove_inactive(struct epoll_socket *es) {
   }
 }
 
-static inline void es_add_inactive(struct epoll_socket *es) {
+static inline void es_add_inactive(struct epoll_socket *es)
+{
   struct epoll *ep = es->ep;
 
   es->ep_prev = NULL;
@@ -540,7 +476,8 @@ static inline void es_add_inactive(struct epoll_socket *es) {
 }
 
 /* remove es from epoll's active list */
-static inline void es_remove_active(struct epoll_socket *es) {
+static inline void es_remove_active(struct epoll_socket *es)
+{
   struct epoll *ep = es->ep;
   assert(es->active == 1);
   assert(ep->num_active > 0);
@@ -562,7 +499,8 @@ static inline void es_remove_active(struct epoll_socket *es) {
   ep->num_active--;
 }
 
-static inline void es_add_active(struct epoll_socket *es) {
+static inline void es_add_active(struct epoll_socket *es)
+{
   struct epoll *ep = es->ep;
 
   if (ep->active_last == NULL) {
@@ -581,7 +519,8 @@ static inline void es_add_active(struct epoll_socket *es) {
 }
 
 /* ensure es is active */
-static inline void es_activate(struct epoll_socket *es) {
+static inline void es_activate(struct epoll_socket *es)
+{
   if (es->active != 0) {
     return;
   }
@@ -595,7 +534,8 @@ static inline void es_activate(struct epoll_socket *es) {
   es_add_active(es);
 }
 
-static inline void es_deactivate(struct epoll_socket *es) {
+static inline void es_deactivate(struct epoll_socket *es)
+{
   if (es->active == 0) {
     return;
   }
@@ -609,14 +549,16 @@ static inline void es_deactivate(struct epoll_socket *es) {
   es_add_inactive(es);
 }
 
-static inline void es_active_pushback(struct epoll_socket *es) {
+static inline void es_active_pushback(struct epoll_socket *es)
+{
   assert(es->active != 0);
   es_remove_active(es);
   es_add_active(es);
 }
 
 /* remove es from epoll lists */
-static inline void es_remove_ep(struct epoll_socket *es) {
+static inline void es_remove_ep(struct epoll_socket *es)
+{
   if (es->active != 0) {
     es_remove_active(es);
   } else {
@@ -625,7 +567,8 @@ static inline void es_remove_ep(struct epoll_socket *es) {
 }
 
 /* remove es from socket lists */
-static inline void es_remove_sock(struct epoll_socket *es) {
+static inline void es_remove_sock(struct epoll_socket *es)
+{
   struct socket *s = es->s;
 
   /* update predecessor's next pointer on socket list */

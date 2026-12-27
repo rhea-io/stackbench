@@ -39,11 +39,7 @@
 
 #include <stdint.h>
 
-#if defined (PROFILING)
-static __attribute__((noinline)) void util_spin_lock(volatile uint32_t *sl)
-#else
 static inline void util_spin_lock(volatile uint32_t *sl)
-#endif
 {
   uint32_t lock_val = 1;
 
@@ -63,11 +59,7 @@ static inline void util_spin_lock(volatile uint32_t *sl)
       : "memory");
 }
 
-#if defined (PROFILING)
-static __attribute__((noinline)) void util_spin_unlock(volatile uint32_t *sl)
-#else
 static inline void util_spin_unlock(volatile uint32_t *sl)
-#endif
 {
   uint32_t unlock_val = 0;
 
@@ -78,11 +70,7 @@ static inline void util_spin_unlock(volatile uint32_t *sl)
       : "memory");
 }
 
-#if defined (PROFILING)
-static __attribute__((noinline)) int util_spin_trylock(volatile uint32_t *sl)
-#else
 static inline int util_spin_trylock(volatile uint32_t *sl)
-#endif
 {
   uint32_t lockval = 1;
 
