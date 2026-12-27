@@ -313,12 +313,6 @@ VPP_BUFFERS = 16384
 # default. A fifo takes its memory as it fills (svm/svm_fifo.c f_try_chunk_alloc()) but advertises its whole size, so a
 # segment that did not hold them all full would drop what the window let in.
 VPP_SEGMENT = 256 << 20
-# Catnip's packet buffers (body_pool_size) for a server of a named buffer size: its own number, for the RX ring and what is
-# not of full size, and four for each full-size segment a connection holds. A received one keeps its buffer until the
-# application reads it; a sent one keeps three until it is acknowledged: the application's, the stack's clone of it
-# (memory/manager.rs clone_sgarray()) and, while it waits for room in the TX ring, its packet's (network.rs TxBacklog).
-# An empty pool ends the server (demibuffer.rs clone()).
-CATNIP_POOL, CATNIP_PER_SEGMENT = 32767, 4
 # Seastar's memory in the guest (--memory); any other Server names its own.
 # Native profile: 1-2 owners at MTU 1500, in ordinary memory; BUF32 ran Rhea's render (9G).
 SEASTAR_MEMORY = "1G"
@@ -482,7 +476,8 @@ class Server:
     daemon: list = field(default_factory=list)
     housekeeping: list = field(default_factory=list)
     mtu: int = MTU
-    # The port's MAC address, which mTCP's dummy interface carries (platform.discovery_namespace()).
+    # The port's MAC address, which mTCP's dummy interface carries (platform.discovery_namespace()) and Demikernel's
+    # configuration names.
     mac: str = None
     # The port's kernel driver (stacks.NICS), whose device and EAL arguments ntcp's configuration names; None: the
     # shim's own.
@@ -512,14 +507,14 @@ class Server:
         return ipaddress.IPv4Network((self.address, self.prefix), strict=False)
 
 
-def case_server(stack, owners, interface, site=None):
-    """The Server of a case of the live tests with <owners> owners: the guest, whose server VF is <interface>, or
-    bare-metal <site>'s server node."""
+def case_server(stack, owners, interface, site=None, mac=None):
+    """The Server of a case of the live tests with <owners> owners: the guest, whose server VF is <interface> with the
+    MAC address <mac>, or bare-metal <site>'s server node."""
     cpu = roles(stack, owners) if site is None else roles(stack, owners, site)
     cpus = dict(application=cpu["target"], daemon=cpu["helper"], housekeeping=cpu["observer"])
     if site is None:
         return Server(address=SERVER_ADDRESS, peer=CLIENT_ADDRESS, prefix=PREFIX, pci=SERVER_PCI, interface=interface,
-                      guest=True, **cpus)
+                      mac=mac, guest=True, **cpus)
     node = site["server"]
     return Server(address=node["address"], peer=site["client"]["address"], prefix=site["prefix"], pci=node["pci"],
                   interface=interface, mac=node["mac"], driver=site["nic"]["driver"], **cpus)
@@ -784,25 +779,26 @@ def vpp_rings(mtu):
     return tuple(VPP_RING_FRAMES << (buffers - 1).bit_length() for buffers in (received, sent))
 
 
-def catnip_sizes(connections, buffers, mtu):
-    """Catnip's settings (catnip.yaml) for a server that must hold <connections> of <buffers> bytes in each direction
-    (Server.buffers) at once at an MTU of <mtu>; none without, where its own sizes hold. SPDK's 16 connections of 32 MiB
-    take 1,503,679 packet buffers of 2,496 bytes at 1500, 1,791 of the 4,096 pages of 2 MiB it has with SPDK."""
-    if buffers is None:
+def catnip_sizes(buffers):
+    """Catnip's settings (catnip.yaml's inetstack_config) for connections of <buffers> bytes in each direction
+    (Server.buffers). SPDK's 32 MiB don't reach it: its 8,191 packet buffers are fixed (stacks/demikernel
+    src/catnip/runtime/consts.rs), and an empty pool ends the server. SPDK and a server without a size have the authors'
+    own: 65,535 bytes to receive, 1,024 waiting segments to send."""
+    if buffers != 64 << 10:
         return {}
     scale = window_scale(buffers)
-    return dict(receive_window_size=-(-buffers >> scale), window_scale=scale, send_buffer_size=buffers,
-                body_pool_size=CATNIP_POOL + connections * CATNIP_PER_SEGMENT * -(-buffers // (mtu - 40)))
+    return dict(receive_window_size=-(-buffers >> scale), window_scale=scale, send_buffer_size=buffers)
 
 
 def configure(stack, owners, out, paths, server_interface, port, requirements=(), diagnostic=None,
-              site=None):
+              site=None, mac=None):
     """render() for a case of the live tests: <stack> with <owners> owners (a refusal case's
     count is clamped to the supported one: the server must refuse by itself) in the guest, whose
-    server VF is <server_interface>, or on a bare-metal <site> (stacks.site_roles()), where the server's
-    port, addresses and CPUs are the site's and only stacks.BARE_STACKS configure."""
+    server VF is <server_interface> with the MAC address <mac>, or on a bare-metal <site>
+    (stacks.site_roles()), where the server's port, addresses and CPUs are the site's and only
+    stacks.BARE_STACKS configure."""
     workers = native_owners(stack, owners)
-    return render(stack, case_server(stack, workers, server_interface, site), out, paths, port, requirements,
+    return render(stack, case_server(stack, workers, server_interface, site, mac), out, paths, port, requirements,
                   diagnostic)
 
 
@@ -994,15 +990,19 @@ net.inet.tcp.hpts.maxsleep=51200
 ''')
         native.args = ["--conf=" + config, "--proc-id=0", "--proc-type=primary"]
     elif stack == "demikernel":
-        sizes = "".join(f"  {name}: {size}\n" for name, size in
-                        catnip_sizes(server.connections, server.buffers, server.mtu).items())
-        config = write("catnip.yaml", f'catnip:\n  my_ipv4_addr: "{server.address}"\n{sizes}dpdk:\n  eal_init: '
+        # The keys src/demikernel/config.rs requires, the settings with the values of the authors' template
+        # (scripts/config-templates/baremetal-config-template.yaml) and their own MSS, 1,450 at any MTU. An ARP table,
+        # even an empty one, is what turns ARP on.
+        require(server.mac, "demikernel's configuration names the port's MAC address, which is not known")
+        inetstack = dict(mtu=server.mtu, enable_jumbo_frames=str(server.mtu != MTU).lower(),
+                         udp_checksum_offload="false", tcp_checksum_offload="false", arp_table="{}",
+                         arp_request_retries=5, arp_request_timeout=20, arp_cache_ttl=15) | catnip_sizes(server.buffers)
+        config = write("catnip.yaml", f'demikernel:\n  local_ipv4_addr: "{server.address}"\n'
+                       f'  local_link_addr: "{server.mac}"\ndpdk:\n  eal_init: '
                        f'["stackbench", "-l", "{target[0]}", "-n", "4", "-a", "{server.pci}", '
-                       f'"--proc-type=primary", "--huge-dir=/dev/hugepages", "--file-prefix={out.name}"]\n')
-        native.env.update(LIBOS="catnip", CONFIG_PATH=config, MTU=str(server.mtu), MSS=str(server.mtu - 40))
-        if server.mtu != MTU:
-            # set at all, it is on (catnip/config.rs use_jumbo_frames()): mbufs that hold a jumbo frame
-            native.env["USE_JUMBO"] = "1"
+                       f'"--proc-type=auto", "--file-prefix={out.name}"]\ninetstack_config:\n'
+                       + "".join(f"  {name}: {value}\n" for name, value in inetstack.items()))
+        native.env.update(LIBOS="catnip", CONFIG_PATH=config)
     elif stack == "ntcp":
         # The owners share the one server address, one port queue each. The shim's status writer runs on
         # the observer CPU (stacks/ntcp/src/config.rs "housekeeping_cpus"), never an owner's: the server is

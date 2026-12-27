@@ -145,9 +145,9 @@ def launch(cell, text, root=Path("/")):
     # The other stacks take the small applications' buffer size with their ports.
     # Caladan stays out: no setting reaches its buffers, its window is the authors' constant TCP_DEFAULT_WIN, 0x1FFFF.
     buffers = app.buffers
-    if buffers == 64 << 10 and name not in ("linux", "gvisor", "ntcp", "tas", "mtcp", "fstack", "vpp"):
+    if buffers == 64 << 10 and name not in ("linux", "gvisor", "ntcp", "tas", "mtcp", "fstack", "vpp", "demikernel"):
         buffers = None
-    given["buffers"], given["data"] = buffers, cell.get("data")
+    given["buffers"], given["data"], given["root"] = buffers, cell.get("data"), root
     roles = split(name, given["cpus"], given["app"]["threads"], stack.housekeeping)
     cpus, nic = roles["application"], given["nic"]
     require(not stack.app_pins or app.binds or len(cpus) == 1, f"{app.name} can't bind its threads to CPUs on {name}: it "
