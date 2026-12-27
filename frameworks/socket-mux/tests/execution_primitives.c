@@ -112,8 +112,14 @@ static void native_tcp(void)
     assert(!mux_shutdown(client, SHUT_WR));
     assert(mux_epoll_wait(ep, &out, 1, 100) == 1 && out.data.u64 == ev.data.u64);
     assert(!mux_read(server, &byte, 1)); /* TCP EOF remains readable. */
+    assert(!mux_socket_process_error(server));
+    /* A reset is an error of the connection: EPIPE, as the client had ended its stream before. */
+    struct linger reset = {.l_onoff = 1};
+    assert(!mux_setsockopt(client, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) && !mux_close(client));
+    assert(mux_epoll_wait(ep, &out, 1, 100) == 1 && (out.events & EPOLLERR));
+    assert(mux_socket_process_error(server) == -1 && mux_errno() == EPIPE);
     assert(!mux_close(ep));
-    assert(!mux_close(server) && !mux_close(client) && !mux_close(listener));
+    assert(!mux_close(server) && !mux_close(listener));
 }
 #endif
 static int entry(int argc, char **argv)

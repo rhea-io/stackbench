@@ -542,7 +542,7 @@ int mux_read_tx_timestamp(int fd) {
 
 	if (ret < 0 && (errno == EAGAIN)) {
     // fprintf(stderr, "fd: %d, recv %d bytes from the error queue, errno %d\n", fd, ret, errno);
-    return 0;
+    return -1;
 	}
 
   ret = extract_timestamp(&mhdr, &timestamp);
@@ -561,7 +561,18 @@ int mux_read_tx_timestamp(int fd) {
 }
 
 int mux_socket_process_error(int fd) {
-  return mux_read_tx_timestamp(fd);
+  int rc = mux_read_tx_timestamp(fd);
+  if (rc >= 0) {
+    return rc;
+  }
+  /* No timestamp waits, so the event is the socket's own error, such as a reset. */
+  int error = 0;
+  socklen_t len = sizeof(error);
+  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) < 0) {
+    return -1;
+  }
+  errno = error;
+  return error ? -1 : 0;
 }
 
 static ssize_t mux_read_rx_timestamp(int fd, void *buf, size_t count) {
