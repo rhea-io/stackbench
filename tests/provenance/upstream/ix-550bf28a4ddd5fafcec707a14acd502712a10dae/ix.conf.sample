@@ -11,15 +11,15 @@
 
 ## host_addr : CIDR IP address and netmask that will be assigned to
 ##      the adapter once it comes up.
-host_addr="192.168.0.2/24"
+host_addr="192.168.40.1/16"
 
 # gateway_addr : default gateway IP address
-gateway_addr="192.168.0.1"
+gateway_addr="192.168.1.1"
 
 ## port : port(s) that will be bound to the application by the
 ##      kernel when launching IX.
 ##      You can specify multiple entries, e.g. 'port=[X, Y, Z]'
-port=8080
+port=1234
 
 ###############################################################################
 # Hardware parameters
@@ -32,7 +32,7 @@ port=8080
 ##      s = slot, f = function. Usually, `lspci | grep Ethernet` allows to see
 ##      available Ethernet controllers.
 ##      You can specify multiple entries, e.g. 'devices=["X","Y","Z"]'
-devices="0:3b:00.0"
+devices="0:05:00.0"
 
 ## cpu : Indicates which CPU process unit(s) (P) this IX instance
 ##      should be bound to.
@@ -51,17 +51,6 @@ batch=64
 ##
 loader_path="/lib64/ld-linux-x86-64.so.2"
 
-send_buffer=524288
-
-recv_buffer=524288
-
-mtu=1500
-
-rx_descriptor=1024
-
-tx_descriptor=1024
-
-maximum_flow=1024
 
 ###############################################################################
 # Optional parameters
@@ -79,9 +68,5 @@ maximum_flow=1024
 #    mac : "bb:bb:bb:bb:bb:bb"
 #  }
 #)
-# arp=(
-#     {
-#         ip: "10.0.0.1"
-#         mac: "04:3f:72:dc:20:b4"
-#     }
-# )
+
+

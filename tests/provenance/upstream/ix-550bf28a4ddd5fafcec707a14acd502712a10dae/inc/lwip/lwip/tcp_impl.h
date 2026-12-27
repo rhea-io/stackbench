@@ -23,9 +23,9 @@
 
 /*
  * Copyright (c) 2001-2004 Swedish Institute of Computer Science.
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without modification,
+ * All rights reserved. 
+ * 
+ * Redistribution and use in source and binary forms, with or without modification, 
  * are permitted provided that the following conditions are met:
  *
  * 1. Redistributions of source code must retain the above copyright notice,
@@ -34,34 +34,28 @@
  *    this list of conditions and the following disclaimer in the documentation
  *    and/or other materials provided with the distribution.
  * 3. The name of the author may not be used to endorse or promote products
- *    derived from this software without specific prior written permission.
+ *    derived from this software without specific prior written permission. 
  *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR IMPLIED
- * WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
- * MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT
- * SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
- * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT
- * OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
- * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
- * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING
- * IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR IMPLIED 
+ * WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF 
+ * MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT 
+ * SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, 
+ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT 
+ * OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS 
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN 
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING 
+ * IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY 
  * OF SUCH DAMAGE.
  *
  * This file is part of the lwIP TCP/IP stack.
- *
+ * 
  * Author: Adam Dunkels <adam@sics.se>
  *
  */
 #ifndef __LWIP_TCP_IMPL_H__
 #define __LWIP_TCP_IMPL_H__
 
-#include "ix/bitmap.h"
-#include "ix/cpu.h"
-#include "ix/log.h"
-#include "ix/timer.h"
 #include "lwip/opt.h"
-#include "ix/ix_tp.h"
-#include "ix/tcp_stats.h"
 
 #if LWIP_TCP /* don't build if not configured for use in lwipopts.h */
 
@@ -205,7 +199,7 @@ PACK_STRUCT_END
 #define TCPH_FLAGS_SET(phdr, flags) (phdr)->_hdrlen_rsvd_flags = (((phdr)->_hdrlen_rsvd_flags & PP_HTONS((u16_t)(~(u16_t)(TCP_FLAGS)))) | htons(flags))
 #define TCPH_HDRLEN_FLAGS_SET(phdr, len, flags) (phdr)->_hdrlen_rsvd_flags = htons(((len) << 12) | (flags))
 
-#define TCPH_SET_FLAG(phdr, flags) (phdr)->_hdrlen_rsvd_flags = ((phdr)->_hdrlen_rsvd_flags | htons(flags))
+#define TCPH_SET_FLAG(phdr, flags ) (phdr)->_hdrlen_rsvd_flags = ((phdr)->_hdrlen_rsvd_flags | htons(flags))
 #define TCPH_UNSET_FLAG(phdr, flags) (phdr)->_hdrlen_rsvd_flags = htons(ntohs((phdr)->_hdrlen_rsvd_flags) | (TCPH_FLAGS(phdr) & ~(flags)) )
 
 #define TCP_TCPLEN(seg) ((seg)->len + (((TCPH_FLAGS((seg)->tcphdr) & (TCP_FIN | TCP_SYN)) != 0) ? 1U : 0U))
@@ -310,7 +304,7 @@ struct tcp_seg {
   u16_t oversize_left;     /* Extra bytes available at the end of the last
                               pbuf in unsent (used for asserting vs.
                               tcp_pcb.unsent_oversized only) */
-#endif /* TCP_OVERSIZE_DBGCHECK */
+#endif /* TCP_OVERSIZE_DBGCHECK */ 
 #if TCP_CHECKSUM_ON_COPY
   u16_t chksum;
   u8_t  chksum_swapped;
@@ -321,7 +315,6 @@ struct tcp_seg {
 #define TF_SEG_DATA_CHECKSUMMED (u8_t)0x04U /* ALL data (not the header) is
                                                checksummed into 'chksum' */
 #define TF_SEG_OPTS_WND_SCALE   (u8_t)0x08U /* Include WND SCALE option */
-#define TF_SEG_REXMIT           (u8_t)0x10U /* Segment is retransmitted */
   struct tcp_hdr *tcphdr;  /* the TCP header */
 };
 
@@ -355,12 +348,6 @@ struct tcp_seg {
 
 /* Global variables: */
 DECLARE_PERCPU(struct tcp_pcb *, tcp_input_pcb);
-/* FIXME: this should be more adaptive to various configurations */
-extern int port_per_cpu;
-DECLARE_PERCPU(uint64_t*, local_port);
-DECLARE_PERCPU(int, expected_port_index);
-DECLARE_PERCPU(int, port_installed);
-
 
 /* The TCP PCB lists. */
 
@@ -376,7 +363,7 @@ DECLARE_PERCPU(int, port_installed);
 
 
 union tcp_listen_pcbs_t { /* List of all TCP PCBs in LISTEN state. */
-  struct tcp_pcb_listen *listen_pcbs;
+  struct tcp_pcb_listen *listen_pcbs; 
   struct tcp_pcb *pcbs;
 };
 
@@ -400,7 +387,7 @@ static inline int tcp_to_idx(ipX_addr_t *local_ip, ipX_addr_t *remote_ip, uint16
 }
 
 
-/* Axioms about the above lists:
+/* Axioms about the above lists:   
    1) Every TCP PCB that is not CLOSED is in one of the lists.
    2) A PCB is only in one of the lists.
    3) All PCBs in the tcp_listen_pcbs list is in LISTEN state.
@@ -450,61 +437,43 @@ void tcp_retransmit_handler(struct timer *t);
 void tcp_persist_handler(struct timer *t);
 	extern void tcp_unified_timer_handler(struct timer *t, struct eth_fg *cur_fg);
 
-#define TCP_REG(pcbs, npcb, cur_fg)                                         \
-  do {                                                                      \
-      assert((npcb)->link.prev == NULL);                                    \
-      hlist_add_head(pcbs, &(npcb)->link);	                                \
-      timer_init_entry(&(npcb)->unified_timer, tcp_unified_timer_handler);  \
-      tcp_timer_needed(cur_fg);                                             \
+#define TCP_REG(pcbs, npcb,cur_fg)		   \
+  do {                                             \
+      assert((npcb)->link.prev == NULL);           \
+	hlist_add_head(pcbs,&(npcb)->link);	     \
+	/* (npcb)->perqueue = percpu_get(current_perqueue);*/		\
+	timer_init_entry(&(npcb)->unified_timer, tcp_unified_timer_handler); \
+    tcp_timer_needed(cur_fg);                            \
   } while (0)
 
-/**
+/** 
  * __TCP_RMV -- complement to TCP_REG and TCP_REG_ACTIVE
  */
 
-static inline void __TCP_RMV(struct eth_fg *cur_fg, struct tcp_pcb *pcb)
+static inline void __TCP_RMV(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 {
 	struct tcp_hash_entry *he = &cur_fg->active_tbl[0];
-	struct tcp_hash_entry *he2 = NULL;
-  int idx = -1;
-
+	struct tcp_hash_entry *he2;
 	/* if you are removing the only entry in the hash list, remove the bucket from the bucket list */
-	if ((uintptr_t) pcb->link.prev >= (uintptr_t)he &&
+	if ((uintptr_t) pcb->link.prev >= (uintptr_t)he && 
 	    (uintptr_t) pcb->link.prev < (uintptr_t)&he[TCP_ACTIVE_PCBS_MAX_BUCKETS] &&
 	    pcb->link.next == NULL) {
 		he2 = (struct tcp_hash_entry *) pcb->link.prev;
-		idx = he2 - he;
+		int idx = he2 - he;
 		assert (idx>=0 && idx<TCP_ACTIVE_PCBS_MAX_BUCKETS);
 		assert ((uintptr_t)he + idx * sizeof(struct tcp_hash_entry) == (uintptr_t)he2);
+		
 		hlist_del(&he2->hash_link);
 		he2->hash_link.prev = NULL;
-    he2->hash_link.next = NULL;
-
-    // log_warn("[Thread %d][fg %d] remove bucket %d from active_buckets\n", percpu_get(cpu_nr), cur_fg->idx, idx);
 	}
-  // log_warn("[Thread %d][fg %d] remove connection by __TCP_RMV %p, prev: %p, next: %p\n", percpu_get(cpu_nr), cur_fg->idx, pcb, pcb->link.prev, pcb->link.next);
-
-  if (pcb->link.prev != NULL) {
-    hlist_del(&pcb->link);
-    pcb->link.prev = NULL;
-    pcb->link.next = NULL;
-  }
-
-  // log_warn("[Thread %d][fg %d] remove connection %p, prev: %p, next: %p\n", percpu_get(cpu_nr), cur_fg->idx, pcb, pcb->link.prev, pcb->link.next);
-
-  //	pcb->perqueue = NULL;
-  if (idx != -1) {
-    if (!hlist_empty(&cur_fg->active_tbl[idx].pcbs)) {
-      log_warn("[Thread %d][fg %d] the bucket %d should be empty after removed from the active buckets list\n", percpu_get(cpu_nr), cur_fg->idx, idx);
-      exit(-1);
-    }
-  }
-
+	hlist_del(&pcb->link);		
+	pcb->link.prev = NULL;
+//	pcb->perqueue = NULL;
 	timer_del(&pcb->unified_timer);
 }
 
 
-#define TCP_RMV(pcbs, npcb)   __TCP_RMV(cur_fg, npcb)
+#define TCP_RMV(pcbs, npcb)   __TCP_RMV(cur_fg,npcb)
 
 #define TCP_HASH_RMV(pcbs,npcb)
 
@@ -535,7 +504,7 @@ static inline void tcp_timer_needed(struct eth_fg *cur_fg)
 {
 	/* timer is off but needed again? */
 
-	if (!timer_pending(&cur_fg->tcpip_timer) &&
+	if (!timer_pending(&cur_fg->tcpip_timer) && 
 	    (!hlist_empty(&cur_fg->active_buckets) ||
 	     !hlist_empty(&cur_fg->tw_pcbs))) {
 		timer_add(&cur_fg->tcpip_timer, cur_fg,TCP_TMR_INTERVAL * ONE_MS);
@@ -546,25 +515,14 @@ static inline void tcp_timer_needed(struct eth_fg *cur_fg)
 static inline void TCP_REG_ACTIVE(struct tcp_pcb *npcb, int idx, struct eth_fg *cur_fg)
 {
 	struct tcp_hash_entry *he = &cur_fg->active_tbl[idx];
-
+	
 	/* going from empty to non-empty list */
-	if (hlist_empty(&he->pcbs)) {
-		if (he->hash_link.prev == NULL) {
+	if (hlist_empty(&he->pcbs))
+		if (he->hash_link.prev == NULL)
 			hlist_add_head(&cur_fg->active_buckets,&he->hash_link);
-      // log_warn("[Thread %d][fg %d] insert bucket %d to active_buckets\n", percpu_get(cpu_nr), cur_fg->idx, idx);
-    }
-  }
-
-  // log_warn("[Thread %d][fg %d] insert connection %p to bucket %d, prev: %p, next: %p\n", percpu_get(cpu_nr), cur_fg->idx, npcb, idx);
-
-  if (he->hash_link.prev == NULL) {
-    log_warn("[Thread %d][fg %d] the bucket %d should be in the active buckets list, head: %p, empty: %d \n", percpu_get(cpu_nr), cur_fg->idx, idx, he->pcbs.head, hlist_empty(&he->pcbs));
-    exit(-1);
-  }
-	TCP_REG(&he->pcbs, npcb, cur_fg);
-
-  // log_warn("[Thread %d][fg %d] insert connection %p to bucket %d, prev: %p, next: %p\n", percpu_get(cpu_nr), cur_fg->idx, npcb, idx, npcb->link.prev, npcb->link.next);
-	cur_fg->tcp_active_pcb_changed = 1;
+	
+	TCP_REG(&he->pcbs, npcb,cur_fg);
+	cur_fg->tcp_active_pcb_changed = 1;					
 }
 
 
@@ -595,54 +553,44 @@ static inline void
 tcp_recompute_timers(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 {
 	uint64_t first = -1ul;
-	if (pcb->timer_delayedack_expires > 0)
+	if (pcb->timer_delayedack_expires>0)
 		first = pcb->timer_delayedack_expires;
-	if (pcb->timer_retransmit_expires > 0 && pcb->timer_retransmit_expires < first)
+	if (pcb->timer_retransmit_expires>0 && pcb->timer_retransmit_expires<first)
 		first = pcb->timer_retransmit_expires;
-	if (pcb->timer_persist_expires > 0 && pcb->timer_persist_expires < first)
+	if (pcb->timer_persist_expires>0 && pcb->timer_persist_expires<first)
 		first = pcb->timer_persist_expires;
 
-#ifdef TRACEPOINT_ENABLED
-  if (lttng_ust_tracepoint_enabled(ix, tcp_timer)) {
-    lttng_ust_do_tracepoint(ix, tcp_timer, (uint64_t) pcb, first);
-  }
-#endif
-
-	if (timer_pending(&pcb->unified_timer) && first >= pcb->unified_timer.expires) {
+	if (timer_pending(&pcb->unified_timer) && first>=pcb->unified_timer.expires) {
 		;/* nothing */
 	} else {
 		timer_del(&pcb->unified_timer);
-		if (first != -1ul) {
+		if (first != -1ul)
 			timer_add_abs(&pcb->unified_timer,cur_fg,first);
-    }
 	}
 }
 
-
+			
 /* MAX_PACKETS_DELAYED_ACK -- LWIP behavior set to 2 */
-#define MAX_PACKETS_DELAYED_ACK 2
-#define MAX_BYTES_DELAYED_ACK (2 * tcp_mss(pcb))
-
-static inline void tcp_ack(struct eth_fg *cur_fg, struct tcp_pcb *pcb, uint16_t len)
+#define MAX_PACKETS_DELAYED_ACK 2 
+static inline void tcp_ack(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 {
-	if(pcb->timer_delayedack_expires > 0) {
-		pcb->delayed_ack_counter += len;
-		if (pcb->delayed_ack_counter >= MAX_BYTES_DELAYED_ACK) {
-      NET_STATS_INC(delayed_ack);
+	if(pcb->timer_delayedack_expires>0) {	
+		pcb->delayed_ack_counter++;
+		if (pcb->delayed_ack_counter>=MAX_PACKETS_DELAYED_ACK) {
 			pcb->timer_delayedack_expires = 0;
-			tcp_recompute_timers(cur_fg, pcb);
+			tcp_recompute_timers(cur_fg,pcb);
 			pcb->flags |= TF_ACK_NOW;
 		}
 	} else if (MAX_PACKETS_DELAYED_ACK == 1) {
 		pcb->flags |= TF_ACK_NOW;
 	} else {
-		pcb->delayed_ack_counter = len;
-		// pcb->timer_delayedack_expires = timer_now() + pcb->ato;
-    pcb->timer_delayedack_expires = timer_now() + 100 * ONE_MS;
-		tcp_recompute_timers(cur_fg, pcb);
+		pcb->delayed_ack_counter = 1;
+		pcb->timer_delayedack_expires = timer_now() + TCP_ACK_DELAY;
+		tcp_recompute_timers(cur_fg,
+pcb);
 	}
-}
-
+}  
+    
 #define tcp_ack_now(pcb)                           \
   do {                                             \
     (pcb)->flags |= TF_ACK_NOW;                    \
@@ -704,12 +652,10 @@ s16_t tcp_pcbs_sane(void);
 #  define tcp_pcbs_sane() 1
 #endif /* TCP_DEBUG */
 
-int alloc_port(struct ip_tuple* tuple);
-void free_port(int port, struct tcp_pcb *pcb);
-
 /** External function (implemented in timers.c), called when TCP detects
  * that a timer is needed (i.e. active- or time-wait-pcb found). */
 void tcp_timer_needed(struct eth_fg *cur_fg);
+
 
 #ifdef __cplusplus
 }

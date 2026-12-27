@@ -23,7 +23,6 @@
 
 #define	LWIP_STATS	0
 #define	LWIP_TCP	1
-#define LWIP_TCP_TIMESTAMPS 1
 #define	NO_SYS		1
 #define LWIP_RAW	0
 #define LWIP_UDP	0
@@ -37,7 +36,7 @@
 //#define	LWIP_DEBUG		LWIP_DBG_OFF
 #undef LWIP_DEBUG
 #define	TCP_CWND_DEBUG		LWIP_DBG_OFF
-#define	TCP_DEBUG		    LWIP_DBG_OFF
+#define	TCP_DEBUG		LWIP_DBG_OFF
 #define	TCP_FR_DEBUG		LWIP_DBG_OFF
 #define	TCP_INPUT_DEBUG		LWIP_DBG_OFF
 #define	TCP_OUTPUT_DEBUG	LWIP_DBG_OFF
@@ -48,7 +47,6 @@
 
 #include <ix/stddef.h>
 #include <ix/byteorder.h>
-#include <ix/cfg.h>
 
 #define LWIP_IX
 
@@ -60,17 +58,17 @@
 
 #define LWIP_WND_SCALE 1
 #define TCP_RCV_SCALE 7
-#define TCP_SND_BUF (CFG.send_buffer)
-#define TCP_MSS (CFG.mtu - 40)
-#define TCP_WND ((CFG.recv_buffer / TCP_MSS) * TCP_MSS)
-#define TCP_SND_QUEUELEN 4096
-#define TCP_OVERSIZE 1
-#define PBUF_POOL_BUFSIZE (9018)
+#define TCP_SND_BUF 65536
+#define TCP_MSS 1460
+#define TCP_WND (2048 * TCP_MSS)
 
 #define CHECKSUM_CHECK_IP               0
 #define CHECKSUM_CHECK_TCP              0
+#define TCP_ACK_DELAY (1 * ONE_MS)
+#define RTO_UNITS (500 * ONE_MS)
 
 /* EdB 2014-11-07 */
 #define LWIP_NOASSERT
 #define LWIP_EVENT_API 1
 #define LWIP_NETIF_HWADDRHINT 1
+

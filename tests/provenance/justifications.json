@@ -741,76 +741,93 @@
   }
  },
  "ix": {
-  "TS option decode (PAWS)": {
+  "NIC RX ring descriptors": {
    "modes": [
     "native",
     "render"
    ],
-   "text": "24b25696: the timestamp option's top byte overflowed in decoding."
+   "text": "User decision D1: uniform 1,024 RX and TX ring descriptors across every stack.",
+   "cites": [
+    {
+     "file": "stacks/ix/inc/ix/cfg.h",
+     "regex": "^#define CFG_DEFAULT_RX_DESCRIPTOR\\s+1024$"
+    }
+   ]
   },
-  "congestion control: probe dupacks": {
+  "NIC TX ring descriptors": {
    "modes": [
     "native",
     "render"
    ],
-   "text": "24b25696: duplicate ACKs answering window probes are not loss."
+   "text": "User decision D1: uniform 1,024 RX and TX ring descriptors across every stack.",
+   "cites": [
+    {
+     "file": "stacks/ix/inc/ix/cfg.h",
+     "regex": "^#define CFG_DEFAULT_TX_DESCRIPTOR\\s+1024$"
+    }
+   ]
   },
-  "zero-window probe": {
+  "maximum_flow (pool sizing)": {
    "modes": [
-    "native",
-    "render"
+    "native"
    ],
-   "text": "24b25696: probe as Linux does at a zero window (an external claim)."
-  },
-  "tcp_timer_ctr type": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "03f16b46: a bool counter made the slow timer skip every active PCB after the first pass; uint8_t visits each on every pass."
-  },
-  "ooseq / unacked tail hints": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "410a3e01: only the number of ooseq nodes visited changed."
+   "text": "Port-necessary: sizes the POSIX socket layer's per-flow send-ring table; authors' IX has no POSIX socket layer.",
+   "cites": [
+    {
+     "file": "stacks/ix/inc/ix/cfg.h",
+     "regex": "^#define CFG_DEFAULT_MAXIMUM_FLOW\\s+2048$"
+    }
+   ]
   },
   "RX RSS_HASH offload": {
    "modes": [
     "native",
     "render"
    ],
-   "text": "08512ebd: request RX hash reporting; flow-group steering reads the mbuf's RSS hash."
+   "text": "Port-necessary: DPDK requires requesting RTE_ETH_RX_OFFLOAD_RSS_HASH so flow-group steering can read mbuf->hash.rss (authors' custom ixgbe driver populated the descriptor hash unconditionally).",
+   "cites": [
+    {
+     "file": "stacks/ix/dp/core/dpdk.c",
+     "regex": "RTE_ETH_RX_OFFLOAD_CHECKSUM \\| RTE_ETH_RX_OFFLOAD_RSS_HASH"
+    }
+   ]
   },
   "software RX queue full": {
    "modes": [
     "native",
     "render"
    ],
-   "text": "22c74c36: a frame refused by a full software RX queue was leaked; it is freed and counted, the sizes unchanged."
-  },
-  "pool exhaustion": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "6ec2da76: an exhausted pool dropped into a panic; the segment is dropped instead."
-  },
-  "patch: ix.cfg keys for the packet pool and the pools behind it (packet_buffers, pbufs, tcp_segs, sock_bufs)": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "Set for equal resources: 32 MiB received for each of SPDK's 16 connections, all full at once. A received segment holds its packet buffer until the application reads it: 370,784 of them at MTU 1500, where the import's 94,208 hold 4 windows. A buffer of 2 KiB holds a frame of that MTU, so that the pool fits one 1 GiB page. The pools behind it grow with it, and IX refuses ones it can outrun: an empty sock_buf pool ends the process.",
+   "text": "Port-necessary: DPDK rte_eth_rx_burst dequeues frames before eth_recv runs, so a frame refused by a full software RX queue must be freed and counted rather than leaked (authors' ixgbe driver stopped before popping the descriptor).",
    "cites": [
     {
-     "file": "stacks/ix/dp/core/cfg.c",
-     "regex": "^\\s*if \\(pools\\[i\\]\\.size < CFG\\.packet_buffers \\+ pools\\[i\\]\\.sending\\) \\{$"
-    },
+     "file": "stacks/ix/dp/core/ethqueue.c",
+     "regex": "^/\\* Frames eth_rx_poll\\(\\) dropped because eth_recv\\(\\) refused them\\. \\*/$"
+    }
+   ]
+  },
+  "socket-layer pools": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Port-necessary: our MIT POSIX socket and epoll layer maintains its own socket, sock_buf, and send_buf pools; authors' IX exposes only the low-level batched syscall API.",
+   "cites": [
     {
-     "file": "launch/stacks/native.py",
-     "regex": "^\\s*ix_pools\\(server\\.connections, server\\.buffers, server\\.mtu, workers\\)\\.items\\(\\)\\)$"
+     "file": "stacks/ix/sockets/internal.h",
+     "regex": "^#define MAX_SOCKS \\(MAX_CORES \\* CORE_MAX_SOCKS\\)$"
+    }
+   ]
+  },
+  "listen backlog": {
+   "modes": [
+    "native",
+    "render"
+   ],
+   "text": "Port-necessary: POSIX listen(fd, backlog) acceptance queue in our MIT socket layer; authors' IX has no POSIX socket layer.",
+   "cites": [
+    {
+     "file": "stacks/ix/sockets/sock.c",
+     "regex": "int ix_sock_listen\\("
     }
    ]
   },
@@ -819,220 +836,28 @@
     "native",
     "render"
    ],
-   "text": "Set for equal resources: the sizes a connection has, where the import reports 1 MiB whatever they are.",
+   "text": "Port-necessary: getsockopt(SO_SNDBUF/SO_RCVBUF) in our MIT socket layer reports the stack's TCP_SND_BUF and TCP_WND; authors' IX has no POSIX socket layer.",
    "cites": [
     {
      "file": "stacks/ix/sockets/sock.c",
-     "regex": "^\\s*res = optname == SO_RCVBUF \\? CFG\\.recv_buffer : CFG\\.send_buffer;$"
+     "regex": "int ix_sock_getsockopt\\("
     }
    ]
   },
-  "write half-close": {
+  "receive window reopens": {
    "modes": [
     "native",
     "render"
    ],
-   "text": "IX has a native write half-close only.",
+   "text": "Correctness: the authors' bsys_tcp_recv_done frees segments joined after a loss with the report of the first one and keeps a buffer that was reported in parts, so the socket layer reports only when nothing delivered is left unread.",
    "cites": [
     {
-     "file": "frameworks/socket-mux/src/ix.c",
-     "regex": "/\\* IX has a native write half-close only"
-    }
-   ]
-  },
-  "writev partial commit": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "90118cc6: return the committed bytes as Linux's writev does."
-  },
-  "NCPU": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "IX indexes its per-CPU state by the Linux CPU id a worker runs on, not by the worker's index, and admits CPU ids below this bound; the socket layer's per-CPU tables are sized to NCPU and abort on a CPU id outside them. Array bounds only: no wire effect.",
-   "cites": [
-    {
-     "file": "stacks/ix/dp/core/cpu.c",
-     "regex": "if \\(cpu_count <= 0 \\|\\| cpu_count > NCPU\\)"
+     "file": "stacks/ix/sockets/sock.c",
+     "regex": "^static inline void report_read\\("
     },
     {
-     "file": "stacks/ix/sockets/internal.h",
-     "regex": "^#define MAX_CORES NCPU$"
-    },
-    {
-     "file": "stacks/ix/sockets/internal.h",
-     "regex": "panic\\(\"ix: CPU id %d is outside the socket layer's per-CPU tables"
-    }
-   ]
-  },
-  "CFG_MAX_CPU": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "IX indexes its per-CPU state by the Linux CPU id a worker runs on, not by the worker's index, and admits CPU ids below this bound; the socket layer's per-CPU tables are sized to NCPU and abort on a CPU id outside them. Array bounds only: no wire effect.",
-   "cites": [
-    {
-     "file": "stacks/ix/dp/core/cfg.c",
-     "regex": "if \\(CFG\\.num_cpus >= CFG_MAX_CPU\\)"
-    },
-    {
-     "file": "stacks/ix/sockets/internal.h",
-     "regex": "^#define MAX_CORES NCPU$"
-    }
-   ]
-  },
-  "RTO initial": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
-   "cites": [
-    {
-     "file": "stacks/ix/dp/net/tcp_out.c",
-     "regex": "pcb->timer_retransmit_expires = timer_now\\(\\) \\+ pcb->rto \\* RTO_UNITS;"
-    }
-   ]
-  },
-  "RTO floor": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
-   "cites": [
-    {
-     "file": "stacks/ix/dp/net/tcp_out.c",
-     "regex": "pcb->timer_retransmit_expires = timer_now\\(\\) \\+ pcb->rto \\* RTO_UNITS;"
-    }
-   ]
-  },
-  "RTO units": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
-   "cites": [
-    {
-     "file": "stacks/ix/dp/net/tcp_out.c",
-     "regex": "pcb->timer_retransmit_expires = timer_now\\(\\) \\+ pcb->rto \\* RTO_UNITS;"
-    }
-   ]
-  },
-  "retransmit backoff table": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
-   "cites": [
-    {
-     "file": "stacks/ix/dp/net/tcp.c",
-     "regex": "pcb->rto = \\(\\(pcb->sa >> 3\\) \\+ pcb->sv\\) << tcp_backoff\\[pcb->nrtx\\];"
-    }
-   ]
-  },
-  "TCP_MAXRTX": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
-   "cites": [
-    {
-     "file": "stacks/ix/dp/net/tcp.c",
-     "regex": "else if \\(pcb->nrtx == TCP_MAXRTX\\)"
-    }
-   ]
-  },
-  "delayed ACK timer": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
-   "cites": [
-    {
-     "file": "stacks/ix/inc/lwip/lwip/tcp_impl.h",
-     "regex": "pcb->timer_delayedack_expires = timer_now\\(\\) \\+ TCP_ACK_DELAY;"
-    }
-   ]
-  },
-  "delayed ACK threshold": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
-   "cites": [
-    {
-     "file": "stacks/ix/inc/lwip/lwip/tcp_impl.h",
-     "regex": "if \\(pcb->delayed_ack_counter >= MAX_PACKETS_DELAYED_ACK\\)"
-    }
-   ]
-  },
-  "persist backoff units": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "2899d266 restores upstream IX 550bf28's TCP timers (delayed ACK, RTO, retransmit backoff with TCP_MAXRTX, persist) as one unit; user decision: restore T01\u2013T04 to upstream as one unit.",
-   "cites": [
-    {
-     "file": "stacks/ix/dp/net/tcp_in.c",
-     "regex": "pcb->timer_persist_expires = timer_now\\(\\) \\+ tcp_persist_backoff\\[pcb->persist_backoff - 1\\] \\* RTO_UNITS;"
-    }
-   ]
-  },
-  "window scale": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "buf32: a 32 MiB receive window needs shift 10; the stock shift 7 advertises at most 65535 << 7 (8 MiB) and wrapped the 16-bit window field above it. tcp_init() refuses a window the shift cannot advertise.",
-   "cites": [
-    {
-     "file": "stacks/ix/inc/lwip/lwipopts.h",
-     "regex": "^#define TCP_RCV_SCALE 10$"
-    },
-    {
-     "file": "stacks/ix/dp/net/tcp.c",
-     "regex": "^  /\\* Past the handshake the window field is TCP_WND >> TCP_RCV_SCALE: a$"
-    }
-   ]
-  },
-  "TCP_SND_QUEUELEN": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "buf32: 32 MiB in flight per connection. tcp_write() without copy takes two pbufs per segment and one per call that tops up the last unsent segment: the stock 4096 held about 17 MB at MSS 8960; 32 MiB there takes 8002 pbufs in bsys_tcp_sendv()'s 65535-byte writes. A per-connection limit; the global pbuf and tcp_seg pools are unchanged.",
-   "cites": [
-    {
-     "file": "stacks/ix/inc/lwip/lwipopts.h",
-     "regex": "^#define TCP_SND_QUEUELEN 16384$"
-    },
-    {
-     "file": "stacks/ix/tests/snd_buf.c",
-     "regex": "^\\t/\\* MTU 9000: 32 MiB on lwIP's unsent queue at the peer's zero window\\. \\*/$"
-    }
-   ]
-  },
-  "TIME_WAIT reopen on new SYN": {
-   "modes": [
-    "native",
-    "render"
-   ],
-   "text": "RFC 1122 section 4.2.2.13 and RFC 6191: a fresh SYN above rcv_nxt for a listening port reopens a TIME-WAIT 4-tuple instead of drawing a RST/ACK (dde9d792).",
-   "cites": [
-    {
-     "file": "stacks/ix/dp/net/tcp_in.c",
-     "regex": "/\\* RFC 1122 \u00a74\\.2\\.2\\.13 / RFC 6191: a fresh SYN with seqno > rcv_nxt$"
+     "file": "stacks/ix/dp/net/tcp_api.c",
+     "regex": "^\\s*if \\(len < recvd->len\\)$"
     }
    ]
   },
@@ -1041,11 +866,11 @@
     "native",
     "render"
    ],
-   "text": "b7c93697: an outbound connection takes only a source port whose replies hash to a flow group of the calling CPU, so its packets, timers and socket stay on that CPU. The import took the first free port whatever CPU its replies reached, and exited when the range ran out.",
+   "text": "Port-necessary: outbound connect() selects a source port whose return path hashes to a flow group owned by the calling CPU, keeping packets, timers, and socket state on one CPU.",
    "cites": [
     {
      "file": "stacks/ix/dp/net/tcp_api.c",
-     "regex": "^ \\* Only a port whose return path hashes to a flow group of the calling CPU$"
+     "regex": "^static inline struct eth_fg \\*return_path_fg\\(const struct ip_tuple \\*id\\)$"
     }
    ]
   },
@@ -1054,7 +879,7 @@
     "native",
     "render"
    ],
-   "text": "c00945c0: every CPU walked and edited one global listener list without a lock (with several owners a torn list or a walk into a freed socket). The native listener is per CPU already, so the socket layer's list is too, each touched by its own CPU only.",
+   "text": "Port-necessary: our MIT socket layer keeps listener handles in a per-CPU list matching authors' per-CPU lwIP listen_pcbs, avoiding unsynchronized cross-CPU list mutation.",
    "cites": [
     {
      "file": "stacks/ix/sockets/sock.c",
@@ -1062,16 +887,16 @@
     }
    ]
   },
-  "mbuf data size": {
+  "writev partial commit": {
    "modes": [
     "native",
     "render"
    ],
-   "text": "Port-necessary: 9036 bytes and the mbuf headroom, rounded up to a multiple of 1 KiB, leave room for the PMD's header overhead without scattered RX.",
+   "text": "Port-necessary: POSIX writev() in our MIT socket layer returns committed bytes when the send ring fills, matching Linux semantics.",
    "cites": [
     {
-     "file": "stacks/ix/dp/core/dpdk.c",
-     "regex": "^/\\* Leave room for PMD header overhead without requiring scattered RX\\. \\*/$"
+     "file": "stacks/ix/sockets/sock.c",
+     "regex": "ssize_t ix_sock_writev\\("
     }
    ]
   }

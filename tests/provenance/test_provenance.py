@@ -17,8 +17,8 @@ PROVENANCE = Path(generate.PROVENANCE)
 RENDER_FIXTURE = ROOT / PROVENANCE / "fixture" / "render_values.csv"
 # A justified gvisor deviation.
 LRO = "Host NIC LRO (joining before AF_PACKET)"
-# ix's T04: the persist timer re-armed in RTO_UNITS, as upstream 550bf28 (2899d266), unlike the import's 10 ms.
-PERSIST = "persist backoff units"
+# ix's RX ring descriptors: 1024 (User decision D1), against authors' 512.
+IX_RX_DESC = "NIC RX ring descriptors"
 # Caladan's iokerneld CPUs, named by iokcores (02d6bf07) where the import takes the lowest two allowed CPUs.
 IOKCORES = "IOKernel control and dataplane CPUs (iokcores)"
 
@@ -118,24 +118,12 @@ class GateTest(unittest.TestCase):
         self.copy.json(PROVENANCE / "justifications.json", lambda j: j["gvisor"].pop(setting))
         self.assertFails(self.copy.failures(), f"gvisor/{setting}", "differs from stock with no justification")
 
-    def test_the_persist_row_without_its_justification_fails(self):
-        row = next(r for r in self.rows if (r["stack"], r["setting"]) == ("ix", PERSIST))
-        self.assertEqual((row["our_value"], row["stock_value"], row["differs"], row["chosen_or_inherited"],
-                          row["upstream_note"]), ("RTO_UNITS", "10 * ONE_MS", True, "chosen", "upstream 550bf28: RTO_UNITS"))
-        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["ix"].pop(PERSIST))
-        self.assertEqual(self.copy.failures(), [f"ix/{PERSIST}: differs from stock with no justification"])
-
-    def test_the_persist_code_back_to_the_import_fails(self):
-        # The timer handler's re-arm is the row's reader, tcp_receive's its justification's cite.
-        for name, needles in (("stacks/ix/dp/net/tcp.c", ("matches 0 times in stacks/ix/dp/net/tcp.c",)),
-                              ("stacks/ix/dp/net/tcp_in.c", ("cite", "matches 0 times in stacks/ix/dp/net/tcp_in.c"))):
-            path = self.copy.root / name
-            text = path.read_text()
-            self.assertEqual(text.count("tcp_persist_backoff[pcb->persist_backoff - 1] * RTO_UNITS;"), 1)
-            path.write_text(text.replace("tcp_persist_backoff[pcb->persist_backoff - 1] * RTO_UNITS;",
-                                         "tcp_persist_backoff[pcb->persist_backoff - 1] * 10 * ONE_MS;"))
-            self.assertFails(self.copy.failures(), f"ix/{PERSIST}", *needles)
-            path.write_text(text)
+    def test_the_ix_rx_ring_row_without_its_justification_fails(self):
+        row = next(r for r in self.rows if (r["stack"], r["setting"]) == ("ix", IX_RX_DESC))
+        self.assertEqual((row["our_value"], row["stock_value"], row["differs"], row["chosen_or_inherited"]),
+                         ("1024", "512", True, "chosen"))
+        self.copy.json(PROVENANCE / "justifications.json", lambda j: j["ix"].pop(IX_RX_DESC))
+        self.assertFails(self.copy.failures(), f"ix/{IX_RX_DESC}", "differs from stock with no justification")
 
     def test_the_caladan_tas_and_vpp_rows(self):
         by = {(r["stack"], r["setting"]): r for r in self.rows}
@@ -211,12 +199,12 @@ class GateTest(unittest.TestCase):
         self.assertFails(self.copy.failures(), "caladan/MTU (runtime.config host_mtu)", "is set at")
 
     def test_a_justification_on_a_setting_that_no_longer_differs_fails(self):
-        # TCP_MAXRTX back to the import's 14.
-        path = self.copy.root / "stacks/ix/inc/lwip/lwip/opt.h"
+        # ix's RX ring descriptors back to authors' 512.
+        path = self.copy.root / "launch/stacks/native.py"
         text = path.read_text()
-        self.assertEqual(text.count("#define TCP_MAXRTX                      12\n"), 1)
-        path.write_text(text.replace("#define TCP_MAXRTX                      12\n", "#define TCP_MAXRTX                      14\n"))
-        self.assertEqual(self.copy.failures(), ["ix/TCP_MAXRTX: stale justification: differs is false (computed)"])
+        self.assertEqual(text.count("\nrx_descriptor=1024\n"), 1)
+        path.write_text(text.replace("\nrx_descriptor=1024\n", "\nrx_descriptor=512\n"))
+        self.assertFails(self.copy.failures(), f"ix/{IX_RX_DESC}", "stale justification: differs is false (computed)")
 
     def test_a_justification_on_a_fact_fails(self):
         setting = "RX checksum verdict when NIC flag is neither GOOD nor BAD"
@@ -385,9 +373,9 @@ class RenderTest(RheaCase):
         by = {(r["stack"], r["setting"]): r for r in rows}
         buffer = by[("ix", "send_buffer -> TCP_SND_BUF")]
         self.assertEqual((buffer["our_value"], buffer["our_reader"], buffer["stock_value"], buffer["differs"],
-                          buffer["expected_failure_card"]), ("262144", "render", "524288", True, "c363"))
-        # native.py's value (524288) is read for drift but printed nowhere beside the render's.
-        self.assertNotIn("524288", buffer["our_value"] + buffer["our_source"])
+                          buffer["expected_failure_card"]), ("262144", "render", "65536", True, "c363"))
+        # native.py's value (65536) is read for drift but printed nowhere beside the render's.
+        self.assertNotIn("65536", buffer["our_value"] + buffer["our_source"])
         self.assertIn("render masstree-R1 (plan fixture-masstree-R1-ix, rhea fixture)", buffer["our_source"])
         self.assertEqual(by[("mtcp", "max_concurrency")]["our_value"], "masstree-R1: 6144; spdk-4c-9k: 1536")
         # A key the render does not pass reads the stack's default.
@@ -488,8 +476,8 @@ class RenderTest(RheaCase):
             self.joined()
 
     def test_expected_failures_hold_in_their_mode(self):
-        # Rhea's corrected render (524288) leaves c363 stale; a native-mode entry is not judged on the render.
-        self.set_value("ix", "send_buffer", "524288")
+        # Rhea's corrected render (65536) leaves c363 stale; a native-mode entry is not judged on the render.
+        self.set_value("ix", "send_buffer", "65536")
         self.assertEqual(self.joined(), ["ix/send_buffer -> TCP_SND_BUF: stale expected failure (c363): no longer an "
                                          "unjustified deviation"])
         self.set_value("ix", "send_buffer", "262144")

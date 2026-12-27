@@ -1,6 +1,13 @@
 {
  "stack": "ix",
- "note": "Passing proves nothing about the authors' values yet: \"stock\" is our first commit, in which 105 of the 132 files shared with the authors were already changed. A clean import will replace it.",
+ "pins": [
+  {
+   "upstream": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae",
+   "file": "stacks/ix/upstream.json",
+   "regex": "^\\s*\"rev\": \"([0-9a-f]{40})\",$",
+   "value": "550bf28a4ddd5fafcec707a14acd502712a10dae"
+  }
+ ],
  "vendored": [
   "stacks/ix/"
  ],
@@ -8,20 +15,16 @@
   {
    "setting": "send_buffer -> TCP_SND_BUF",
    "category": "arguable",
-   "category_note": "lwIP send window (S) and socket ring (H) from one key",
+   "category_note": "lwIP send window (S) and socket ring (H): the authors' constant, no key of ix.cfg",
    "our": {
-    "file": "launch/stacks/native.py",
-    "regex": "^IX_BUFFER = (\\d+)$"
+    "file": "stacks/ix/inc/lwip/lwipopts.h",
+    "regex": "^#define TCP_SND_BUF (\\d+)$"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
-    "regex": "^send_buffer=(\\S+)$"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/lwip/lwipopts.h",
+    "regex": "^#define TCP_SND_BUF (\\d+)$"
    },
-   "observation": {
-    "key": "server log 'set the length of send buffer to %d'",
-    "checked": "unchecked"
-   },
-   "upstream_note": "upstream 550bf28: 65536",
+   "observation": "no runtime observation",
    "rhea": {
     "setting": "send_buffer / recv_buffer",
     "side": "server"
@@ -35,18 +38,20 @@
    "setting": "recv_buffer -> TCP_WND",
    "category": "S",
    "our": {
-    "file": "launch/stacks/native.py",
-    "regex": "^IX_BUFFER = (\\d+)$"
+    "file": "stacks/ix/inc/lwip/lwipopts.h",
+    "regex": "^#define TCP_WND \\((2048 \\* TCP_MSS)\\)$",
+    "map": {
+     "2048 * TCP_MSS": "2990080"
+    }
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
-    "regex": "^recv_buffer=(\\S+)$"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/lwip/lwipopts.h",
+    "regex": "^#define TCP_WND \\((2048 \\* TCP_MSS)\\)$",
+    "map": {
+     "2048 * TCP_MSS": "2990080"
+    }
    },
-   "observation": {
-    "key": "server log 'resources: per CPU an RX ring of %d and a TX ring of %d descriptors, LRO off; %d packet buffers of %d bytes, %d pbufs, %d tcp_segs, %d sock_bufs; per connection %d bytes to receive and %d to send'",
-    "checked": "unchecked"
-   },
-   "upstream_note": "upstream 550bf28: 2048 * TCP_MSS",
+   "observation": "no runtime observation",
    "rhea": {
     "setting": "send_buffer / recv_buffer",
     "side": "server"
@@ -64,11 +69,13 @@
     "regex": "^MTU = (\\d+)$"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
-    "regex": "^mtu=(\\S+)$"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/lwip/lwipopts.h",
+    "regex": "^#define TCP_MSS (\\d+)$",
+    "map": {
+     "1460": "1500"
+    }
    },
    "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 1460",
    "rhea": {
     "setting": "mtu",
     "side": "server"
@@ -86,14 +93,10 @@
     "regex": "^rx_descriptor=(\\d+)$"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
-    "regex": "^rx_descriptor=(\\S+)$"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/ix/ethqueue.h",
+    "regex": "^#define ETH_DEV_RX_QUEUE_SZ\\s+(\\d+)$"
    },
-   "observation": {
-    "key": "server log 'resources: per CPU an RX ring of %d and a TX ring of %d descriptors, LRO off; %d packet buffers of %d bytes, %d pbufs, %d tcp_segs, %d sock_bufs; per connection %d bytes to receive and %d to send'",
-    "checked": "unchecked"
-   },
-   "upstream_note": "upstream 550bf28: 512",
+   "observation": "no runtime observation",
    "rhea": {
     "setting": "rx_descriptor",
     "side": "server"
@@ -111,14 +114,10 @@
     "regex": "^tx_descriptor=(\\d+)$"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
-    "regex": "^tx_descriptor=(\\S+)$"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/ix/ethqueue.h",
+    "regex": "^#define ETH_DEV_TX_QUEUE_SZ\\s+(\\d+)$"
    },
-   "observation": {
-    "key": "server log 'resources: per CPU an RX ring of %d and a TX ring of %d descriptors, LRO off; %d packet buffers of %d bytes, %d pbufs, %d tcp_segs, %d sock_bufs; per connection %d bytes to receive and %d to send'",
-    "checked": "unchecked"
-   },
-   "upstream_note": "upstream 550bf28: 4096",
+   "observation": "no runtime observation",
    "rhea": {
     "setting": "tx_descriptor",
     "side": "server"
@@ -136,11 +135,10 @@
     "regex": "^IX_MAXIMUM_FLOW = (\\d+)$"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
-    "regex": "^maximum_flow=(\\d+)$"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/ix.conf.sample",
+    "absent": "maximum_flow"
    },
    "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: unset",
    "rhea": {
     "setting": "maximum_flow",
     "side": "server"
@@ -159,11 +157,10 @@
     "regex": "^batch=(\\d+)$"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/ix.conf.sample",
     "regex": "^batch=(\\S+)$"
    },
    "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 64",
    "rhea": {
     "setting": "batch",
     "side": "server"
@@ -181,13 +178,12 @@
     "regex": "^cpu=\\[\\{(cpus)\\}\\]$"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/ix.conf.sample",
     "regex": "^cpu=(\\S+)$"
    },
    "differs": false,
    "differs_note": "the owners' CPUs on the owner axis against the sample's",
    "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 0",
    "rhea": {
     "setting": "cpu",
     "side": "server"
@@ -206,11 +202,10 @@
     "regex": "^#define NCPU\\s+(\\d+)$"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/ix/cpu.h",
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/ix/cpu.h",
     "regex": "^#define NCPU\\s+(\\d+)$"
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 128"
+   "observation": "no runtime observation"
   },
   {
    "setting": "CFG_MAX_CPU",
@@ -221,24 +216,9 @@
     "regex": "^#define CFG_MAX_CPU\\s+(\\d+)$"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/ix/cfg.h",
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/ix/cfg.h",
     "regex": "^#define CFG_MAX_CPU\\s+(\\d+)$"
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 128"
-  },
-  {
-   "setting": "timestamp key (outbound SYN TS)",
-   "category": "S",
-   "our": {
-    "manual": "config key 'timestamp' never written: no TS on our SYNs"
-   },
-   "stock": {
-    "manual": "the same key, unset in ix.conf.server"
-   },
-   "chosen_or_inherited": "inherited",
-   "differs": false,
-   "differs_note": "neither sets it",
    "observation": "no runtime observation"
   },
   {
@@ -249,7 +229,7 @@
     "absent": "target_hint"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/ix.conf.server",
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/ix.conf.sample",
     "absent": "target_hint"
    },
    "observation": "no runtime observation"
@@ -259,14 +239,21 @@
    "category": "S",
    "our": {
     "file": "stacks/ix/inc/lwip/lwipopts.h",
-    "regex": "^#define LWIP_TCP_TIMESTAMPS (\\d+)$"
+    "absent": "LWIP_TCP_TIMESTAMPS",
+    "default": {
+     "file": "stacks/ix/inc/lwip/lwip/opt.h",
+     "regex": "^#define LWIP_TCP_TIMESTAMPS\\s+(\\d+)$"
+    }
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwipopts.h",
-    "regex": "^#define LWIP_TCP_TIMESTAMPS (\\d+)$"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/lwip/lwipopts.h",
+    "absent": "LWIP_TCP_TIMESTAMPS",
+    "default": {
+     "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/lwip/lwip/opt.h",
+     "regex": "^#define LWIP_TCP_TIMESTAMPS\\s+(\\d+)$"
+    }
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 0"
+   "observation": "no runtime observation"
   },
   {
    "setting": "window scale",
@@ -276,52 +263,9 @@
     "regex": "^#define LWIP_WND_SCALE (\\d+)\\n#define TCP_RCV_SCALE (\\d+)$"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwipopts.h",
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/lwip/lwipopts.h",
     "regex": "^#define LWIP_WND_SCALE (\\d+)\\n#define TCP_RCV_SCALE (\\d+)$"
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 1, 7"
-  },
-  {
-   "setting": "TS option decode (PAWS)",
-   "category": "S",
-   "our": {
-    "manual": "patched (24b25696): timestamp top byte decoded"
-   },
-   "stock": {
-    "manual": "the import's decode"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "24b25696 against the import",
-   "observation": "no runtime observation"
-  },
-  {
-   "setting": "congestion control: probe dupacks",
-   "category": "S",
-   "our": {
-    "manual": "patched (24b25696): probe dupacks no longer fast-retransmit"
-   },
-   "stock": {
-    "manual": "probe dupacks fast-retransmit"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "24b25696 against the import",
-   "observation": "no runtime observation"
-  },
-  {
-   "setting": "zero-window probe",
-   "category": "S",
-   "our": {
-    "manual": "patched (24b25696): ACK-only probe at lastack-1"
-   },
-   "stock": {
-    "manual": "1-byte probe of the next segment"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "24b25696 against the import",
    "observation": "no runtime observation"
   },
   {
@@ -332,11 +276,10 @@
     "regex": "^\\s*pcb->rto = (3000 / TCP_SLOW_INTERVAL);$"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/net/tcp.c",
-    "regex": "^\\s*pcb->rto = (1000 \\* ONE_MS);"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/dp/net/tcp.c",
+    "regex": "^\\s*pcb->rto = (3000 / TCP_SLOW_INTERVAL);$"
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 3000 / TCP_SLOW_INTERVAL"
+   "observation": "no runtime observation"
   },
   {
    "setting": "RTO floor",
@@ -350,26 +293,27 @@
     }
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/net/tcp.c",
-    "regex": "^\\s*pcb->rto = max\\((100 \\* ONE_MS), \\(pcb->sa >> 3\\) \\+ pcb->sv\\);"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/dp/net/tcp.c",
+    "absent": "rto = max\\(",
+    "default": {
+     "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/dp/net/tcp.c",
+     "regex": "^\\s*pcb->rto = (\\(pcb->sa >> 3\\) \\+ pcb->sv);$"
+    }
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: (pcb->sa >> 3) + pcb->sv"
+   "observation": "no runtime observation"
   },
   {
    "setting": "RTO units",
    "category": "S",
-   "category_note": "rto in tcp_slowtmr ticks of RTO_UNITS in our tree, as upstream; in microseconds (timer_now) in the import",
    "our": {
     "file": "stacks/ix/inc/lwip/lwipopts.h",
     "regex": "^#define RTO_UNITS \\((500 \\* ONE_MS)\\)$"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwipopts.h",
-    "absent": "RTO_UNITS"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/lwip/lwipopts.h",
+    "regex": "^#define RTO_UNITS \\((500 \\* ONE_MS)\\)$"
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 500 * ONE_MS"
+   "observation": "no runtime observation"
   },
   {
    "setting": "retransmit backoff table",
@@ -379,11 +323,10 @@
     "regex": "^const u8_t tcp_backoff\\[(\\d+)\\] =\\n\\s*\\{ (.+)\\};"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/net/tcp.c",
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/dp/net/tcp.c",
     "regex": "^const u8_t tcp_backoff\\[(\\d+)\\] =\\n\\s*\\{ (.+)\\};"
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 13, 1, 2, 3, 4, 5, 6, 7, 7, 7, 7, 7, 7, 7"
+   "observation": "no runtime observation"
   },
   {
    "setting": "TCP_MAXRTX",
@@ -393,11 +336,10 @@
     "regex": "^#define TCP_MAXRTX\\s+(\\d+)$"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwip/opt.h",
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/lwip/lwip/opt.h",
     "regex": "^#define TCP_MAXRTX\\s+(\\d+)$"
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 12"
+   "observation": "no runtime observation"
   },
   {
    "setting": "TCP_SYNMAXRTX",
@@ -407,59 +349,55 @@
     "regex": "^#define TCP_SYNMAXRTX\\s+(\\d+)$"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwip/opt.h",
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/lwip/lwip/opt.h",
     "regex": "^#define TCP_SYNMAXRTX\\s+(\\d+)$"
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 6"
+   "observation": "no runtime observation"
   },
   {
    "setting": "persist backoff units",
    "category": "S",
-   "category_note": "a persist interval is tcp_persist_backoff[] times this unit: RTO_UNITS in our tree, as upstream; 10 ms in the import",
    "our": {
     "file": "stacks/ix/dp/net/tcp.c",
     "regex": "^\\s*pcb->timer_persist_expires = now_us \\+ tcp_persist_backoff\\[pcb->persist_backoff - 1\\] \\* (RTO_UNITS);$"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/net/tcp.c",
-    "regex": "^\\s*pcb->timer_persist_expires = now_us \\+ tcp_persist_backoff\\[pcb->persist_backoff - 1\\] \\* (10 \\* ONE_MS);$"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/dp/net/tcp.c",
+    "regex": "^\\s*pcb->timer_persist_expires = now_us \\+ tcp_persist_backoff\\[pcb->persist_backoff - 1\\] \\* (RTO_UNITS);$"
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: RTO_UNITS"
+   "observation": "no runtime observation"
   },
   {
    "setting": "delayed ACK timer",
    "category": "S",
-   "category_note": "1 ms in our tree, as upstream; 100 ms in the import",
    "our": {
     "file": "stacks/ix/inc/lwip/lwipopts.h",
     "regex": "^#define TCP_ACK_DELAY \\((1 \\* ONE_MS)\\)$"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwip/tcp_impl.h",
-    "regex": "^\\s*pcb->timer_delayedack_expires = timer_now\\(\\) \\+ (100 \\* ONE_MS);"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/lwip/lwipopts.h",
+    "regex": "^#define TCP_ACK_DELAY \\((1 \\* ONE_MS)\\)$"
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 1 * ONE_MS"
+   "observation": "no runtime observation"
   },
   {
    "setting": "delayed ACK threshold",
    "category": "S",
-   "category_note": "ACK every 2nd in-order segment of any length, as upstream; the import ACKs every 2 * tcp_mss(pcb) bytes",
    "our": {
     "file": "stacks/ix/inc/lwip/lwip/tcp_impl.h",
-    "regex": "^#define MAX_PACKETS_DELAYED_ACK (\\d+)$[\\s\\S]*?^\\s*pcb->delayed_ack_counter\\+\\+;$",
+    "regex": "^#define MAX_PACKETS_DELAYED_ACK (\\d+)\\s*$[\\s\\S]*?^\\s*pcb->delayed_ack_counter\\+\\+;$",
     "map": {
      "2": "2 segments"
     }
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwip/tcp_impl.h",
-    "regex": "^#define MAX_BYTES_DELAYED_ACK \\((2 \\* tcp_mss\\(pcb\\))\\)$"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/lwip/lwip/tcp_impl.h",
+    "regex": "^#define MAX_PACKETS_DELAYED_ACK (\\d+)\\s*$[\\s\\S]*?^\\s*pcb->delayed_ack_counter\\+\\+;$",
+    "map": {
+     "2": "2 segments"
+    }
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 2 segments"
+   "observation": "no runtime observation"
   },
   {
    "setting": "TCP timer interval",
@@ -469,11 +407,10 @@
     "regex": "^#define TCP_TMR_INTERVAL\\s+(\\d+)"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwip/tcp_impl.h",
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/lwip/lwip/tcp_impl.h",
     "regex": "^#define TCP_TMR_INTERVAL\\s+(\\d+)"
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 250"
+   "observation": "no runtime observation"
   },
   {
    "setting": "tcp_timer_ctr type",
@@ -483,38 +420,23 @@
     "regex": "^\\s*(\\w+)\\s+tcp_timer_ctr;"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/ix/ethfg.h",
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/ix/ethfg.h",
     "regex": "^\\s*(\\w+)\\s+tcp_timer_ctr;"
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: bool"
-  },
-  {
-   "setting": "TIME_WAIT reopen on new SYN",
-   "category": "S",
-   "our": {
-    "manual": "patched (dde9d792): a pure SYN past rcv_nxt purges the TW PCB"
-   },
-   "stock": {
-    "manual": "all segments go to tcp_timewait_input"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "dde9d792 against the import",
    "observation": "no runtime observation"
   },
   {
    "setting": "Nagle",
    "category": "S",
    "our": {
-    "manual": "off on every PCB"
+    "manual": "off on every PCB (unchanged from authors)"
    },
    "stock": {
-    "manual": "the same"
+    "manual": "off on every PCB"
    },
    "chosen_or_inherited": "inherited",
    "differs": false,
-   "differs_note": "sweep read both",
+   "differs_note": "unchanged from authors 550bf28a",
    "observation": "no runtime observation"
   },
   {
@@ -522,14 +444,28 @@
    "category": "arguable",
    "category_note": "what the app sees, not TCP",
    "our": {
-    "manual": "reports ix.cfg's send_buffer and recv_buffer; set is a no-op"
+    "manual": "socket layer reports TCP_SND_BUF and TCP_WND; set is a no-op"
    },
    "stock": {
-    "manual": "reports 1 MiB; set is a no-op"
+    "manual": "no POSIX socket layer"
    },
    "chosen_or_inherited": "chosen",
    "differs": true,
-   "differs_note": "dd5efe53 against the import",
+   "differs_note": "socket layer integration (authors have no POSIX socket layer)",
+   "observation": "no runtime observation"
+  },
+  {
+   "setting": "receive window reopens",
+   "category": "S",
+   "our": {
+    "manual": "once everything delivered has been read"
+   },
+   "stock": {
+    "manual": "with each read (libix ixev_recv)"
+   },
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "what the socket layer reports to bsys_tcp_recv_done",
    "observation": "no runtime observation"
   },
   {
@@ -539,82 +475,73 @@
     "manual": "socket layer RSTs when pend_cnt == backlog"
    },
    "stock": {
-    "manual": "the same"
+    "manual": "no POSIX socket layer"
    },
-   "chosen_or_inherited": "inherited",
-   "differs": false,
-   "differs_note": "sweep (vs the import)",
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "socket layer integration (authors have no POSIX socket layer)",
    "observation": "no runtime observation"
   },
   {
    "setting": "TCP_SND_QUEUELEN",
    "category": "S",
    "our": {
-    "file": "stacks/ix/inc/lwip/lwipopts.h",
-    "regex": "^#define TCP_SND_QUEUELEN (\\d+)$"
+    "file": "stacks/ix/inc/lwip/lwip/opt.h",
+    "regex": "^#define TCP_SND_QUEUELEN\\s+(.+)$"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwipopts.h",
-    "regex": "^#define TCP_SND_QUEUELEN (\\d+)$"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/lwip/lwip/opt.h",
+    "regex": "^#define TCP_SND_QUEUELEN\\s+(.+)$"
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: ((4 * (TCP_SND_BUF) + (TCP_MSS - 1))/(TCP_MSS))"
+   "observation": "no runtime observation"
   },
   {
    "setting": "TCP_OVERSIZE",
    "category": "S",
    "our": {
     "file": "stacks/ix/inc/lwip/lwipopts.h",
-    "regex": "^#define TCP_OVERSIZE (\\d+)$"
+    "absent": "TCP_OVERSIZE",
+    "default": {
+     "file": "stacks/ix/inc/lwip/lwip/opt.h",
+     "regex": "^#define TCP_OVERSIZE\\s+(\\w+)$"
+    }
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwipopts.h",
-    "regex": "^#define TCP_OVERSIZE (\\d+)$"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/lwip/lwipopts.h",
+    "absent": "TCP_OVERSIZE",
+    "default": {
+     "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/lwip/lwip/opt.h",
+     "regex": "^#define TCP_OVERSIZE\\s+(\\w+)$"
+    }
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: TCP_MSS"
-  },
-  {
-   "setting": "ooseq / unacked tail hints",
-   "category": "arguable",
-   "category_note": "CPU per segment; no wire effect intended",
-   "our": {
-    "manual": "patched (410a3e01, 9cdcc289): tail pointers"
-   },
-   "stock": {
-    "manual": "head walks"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "410a3e01 and 9cdcc289 against the import",
    "observation": "no runtime observation"
   },
   {
    "setting": "RX checksum: offload requested, software check off",
    "category": "R",
    "our": {
-    "manual": "RX CHECKSUM requested; CHECKSUM_CHECK_* 0"
+    "manual": "RX CHECKSUM requested; bad checksums dropped; CHECKSUM_CHECK_* 0"
    },
    "stock": {
-    "manual": "the same"
+    "manual": "hw_ip_checksum = 1; bad checksums dropped; CHECKSUM_CHECK_* 0"
    },
-   "chosen_or_inherited": "chosen",
+   "chosen_or_inherited": "inherited",
    "differs": false,
-   "differs_note": "sweep (vs the import)",
+   "differs_note": "matches authors' hw_ip_checksum and bad-checksum drop",
    "observation": "no runtime observation"
   },
   {
    "setting": "TX checksum offload + IPv4 fallback",
    "category": "R",
    "our": {
-    "manual": "requested, masked by caps; IPv4 header fallback (08512ebd)"
+    "manual": "requested, masked by caps; IPv4 header fallback when device lacks offload"
    },
    "stock": {
-    "manual": "requested; no fallback"
+    "manual": "requested on Intel ixgbe/i40e"
    },
-   "chosen_or_inherited": "chosen",
+   "chosen_or_inherited": "inherited",
    "differs": false,
-   "differs_note": "the same requests; 08512ebd's IPv4 header fallback runs only on a device without the offload",
+   "differs_note": "same offload; IPv4 header fallback runs only on devices without hardware TX IPv4 checksum",
    "observation": "no runtime observation"
   },
   {
@@ -626,11 +553,10 @@
     "regex": "^#define CHECKSUM_GEN_TCP\\s+(\\d+)$"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/inc/lwip/lwip/opt.h",
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/lwip/lwip/opt.h",
     "regex": "^#define CHECKSUM_GEN_TCP\\s+(\\d+)$"
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 1"
+   "observation": "no runtime observation"
   },
   {
    "setting": "TSO",
@@ -640,8 +566,8 @@
     "absent": "TX_OFFLOAD_TCP_TSO"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/core/dpdk.c",
-    "absent": "TX_OFFLOAD_TCP_TSO"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/dp/core/ethdev.c",
+    "absent": "TSO"
    },
    "observation": "no runtime observation"
   },
@@ -653,7 +579,7 @@
     "regex": "RTE_ETH_RX_OFFLOAD_CHECKSUM \\| (RTE_ETH_RX_OFFLOAD_RSS_HASH)"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/core/dpdk.c",
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/dp/core/ethdev.c",
     "absent": "RX_OFFLOAD_RSS_HASH"
    },
    "observation": "no runtime observation"
@@ -663,11 +589,11 @@
    "category": "H",
    "our": {
     "file": "stacks/ix/dp/core/dpdk.c",
-    "regex": "\\.rss_hf = \\s*RTE_ETH_RSS_(IP) \\| RTE_ETH_RSS_(TCP) \\|\\s*RTE_ETH_RSS_(UDP) \\| RTE_ETH_RSS_(L2_PAYLOAD),"
+    "regex": "\\.rss_hf = RTE_ETH_RSS_NONFRAG_(IPV4_TCP) \\| RTE_ETH_RSS_NONFRAG_(IPV4_UDP),"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/core/dpdk.c",
-    "regex": "\\.rss_hf = \\s*RTE_ETH_RSS_(IP) \\| RTE_ETH_RSS_(TCP) \\|\\s*RTE_ETH_RSS_(UDP) \\| RTE_ETH_RSS_(L2_PAYLOAD),"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/dp/core/ethdev.c",
+    "regex": "\\.rss_hf = ETH_RSS_(IPV4_TCP) \\| ETH_RSS_(IPV4_UDP),"
    },
    "observation": "no runtime observation"
   },
@@ -678,102 +604,86 @@
     "manual": "min(reta_size, 512); group j -> cpu j % ncpu"
    },
    "stock": {
-    "manual": "the same"
+    "manual": "up to 512 flow groups across RETA entries (ETH_MAX_TOTAL_FG 512)"
    },
    "chosen_or_inherited": "inherited",
    "differs": false,
-   "differs_note": "sweep (vs the import)",
+   "differs_note": "same 512 flow-group cap across RETA entries",
    "observation": "no runtime observation"
   },
   {
    "setting": "mbuf pool size",
    "category": "H",
    "our": {
-    "file": "stacks/ix/inc/ix/cfg.h",
-    "regex": "^#define CFG_DEFAULT_PACKET_BUFFERS\\s+\\((.+)\\)$"
+    "file": "stacks/ix/dp/core/dpdk.c",
+    "regex": "^#define DPDK_MBUF_CAPACITY \\((768 \\* 1024)\\)$",
+    "map": {
+     "768 * 1024": "786432"
+    }
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/core/dpdk.c",
-    "regex": "const long pool_size = (\\d+ \\* 1024);"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/dp/core/mbuf.c",
+    "regex": "^#define MBUF_CAPACITY\\s+\\((768\\*1024)\\)$",
+    "map": {
+     "768*1024": "786432"
+    }
    },
-   "observation": {
-    "key": "server log 'resources: per CPU an RX ring of %d and a TX ring of %d descriptors, LRO off; %d packet buffers of %d bytes, %d pbufs, %d tcp_segs, %d sock_bufs; per connection %d bytes to receive and %d to send'",
-    "checked": "unchecked"
-   },
-   "upstream_note": "upstream 550bf28: 786432 (dp/core/mbuf.c; the 32768 of its dp/core/dpdk.c serve DPDK's queue setup alone)"
+   "observation": "no runtime observation"
   },
   {
    "setting": "mbuf data size",
    "category": "H",
    "our": {
     "file": "stacks/ix/dp/core/dpdk.c",
-    "regex": "^#define DPDK_MBUF_SIZE\\(mtu\\) (.+)$"
+    "regex": "^#define DPDK_MBUF_SIZE\\(mtu\\) \\\\\\n\\s*(RTE_ALIGN_CEIL\\(.+\\))$",
+    "map": {
+     "RTE_ALIGN_CEIL((mtu) + RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN + 18 + RTE_PKTMBUF_HEADROOM, 1024)": "2048"
+    }
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/core/dpdk.c",
-    "regex": "^#define DPDK_MBUF_SIZE (.+)$"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/inc/ix/mbuf.h",
+    "regex": "^#define MBUF_DATA_LEN\\s+(\\d+)"
    },
-   "observation": {
-    "key": "server log 'resources: per CPU an RX ring of %d and a TX ring of %d descriptors, LRO off; %d packet buffers of %d bytes, %d pbufs, %d tcp_segs, %d sock_bufs; per connection %d bytes to receive and %d to send'",
-    "checked": "unchecked"
-   },
-   "upstream_note": "upstream 550bf28: 2048 (inc/ix/mbuf.h MBUF_DATA_LEN; DPDK's default is of the queue setup's pool)"
+   "observation": "no runtime observation"
   },
   {
    "setting": "pbuf element",
    "category": "H",
    "our": {
-    "manual": "4096 at every MTU; guards (a642ae78)"
+    "file": "stacks/ix/dp/lwip/misc.c",
+    "regex": "^#define PBUF_WITH_PAYLOAD_SIZE (\\d+)$"
    },
    "stock": {
-    "manual": "4096"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/dp/lwip/misc.c",
+    "regex": "^#define PBUF_WITH_PAYLOAD_SIZE (\\d+)$"
    },
-   "chosen_or_inherited": "chosen",
-   "differs": false,
-   "differs_note": "sweep (vs the import)",
    "observation": "no runtime observation"
   },
   {
    "setting": "lwIP pbuf pool (PBUF_CAPACITY)",
    "category": "H",
    "our": {
-    "file": "stacks/ix/inc/ix/cfg.h",
-    "regex": "^#define CFG_DEFAULT_PBUFS\\s+\\((.+)\\)$"
+    "file": "stacks/ix/dp/lwip/misc.c",
+    "regex": "^#define PBUF_CAPACITY \\((768 \\* 1024)\\)$",
+    "map": {
+     "768 * 1024": "786432"
+    }
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/lwip/misc.c",
-    "regex": "^#define PBUF_CAPACITY \\((.+)\\)$"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/dp/lwip/misc.c",
+    "regex": "^#define PBUF_CAPACITY \\((768\\*1024)\\)$",
+    "map": {
+     "768*1024": "786432"
+    }
    },
-   "observation": {
-    "key": "server log 'resources: per CPU an RX ring of %d and a TX ring of %d descriptors, LRO off; %d packet buffers of %d bytes, %d pbufs, %d tcp_segs, %d sock_bufs; per connection %d bytes to receive and %d to send'",
-    "checked": "unchecked"
-   },
-   "upstream_note": "upstream 550bf28: 768*1024"
-  },
-  {
-   "setting": "patch: ix.cfg keys for the packet pool and the pools behind it (packet_buffers, pbufs, tcp_segs, sock_bufs)",
-   "category": "H",
-   "category_note": "without the keys the import's pools: 94,208 packet buffers of 9 KiB; a launched server that names its buffers (native.Server.buffers, SPDK's) gets 376,832 of 2 KiB at MTU 1500 for 16 connections, 638,976 pbufs, 507,904 tcp_segs and 376,832 sock_bufs, and none of the keys at 9000",
-   "our": {
-    "manual": "patched (0689feb3)"
-   },
-   "stock": {
-    "manual": "unpatched"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "0689feb3 against the import",
-   "observation": {
-    "key": "server log 'resources: per CPU an RX ring of %d and a TX ring of %d descriptors, LRO off; %d packet buffers of %d bytes, %d pbufs, %d tcp_segs, %d sock_bufs; per connection %d bytes to receive and %d to send'",
-    "checked": "unchecked"
-   }
+   "observation": "no runtime observation"
   },
   {
    "setting": "RX LRO",
    "category": "arguable",
    "category_note": "NIC aggregation",
    "our": {
-    "manual": "never requested; IX ends where the port has it on (0689feb3)"
+    "manual": "never requested; IX ends where the port has it on"
    },
    "stock": {
     "manual": "never requested"
@@ -781,52 +691,34 @@
    "chosen_or_inherited": "inherited",
    "differs": false,
    "differs_note": "neither requests it",
-   "observation": {
-    "key": "server log 'resources: per CPU an RX ring of %d and a TX ring of %d descriptors, LRO off; %d packet buffers of %d bytes, %d pbufs, %d tcp_segs, %d sock_bufs; per connection %d bytes to receive and %d to send'",
-    "checked": "unchecked"
-   }
+   "observation": "no runtime observation"
   },
   {
    "setting": "software RX queue full",
    "category": "H",
    "our": {
-    "manual": "refused frame freed and counted (22c74c36)"
+    "manual": "refused frame freed and counted"
    },
    "stock": {
-    "manual": "refused frame leaked"
+    "manual": "ixgbe poll stops before dequeueing when eth_recv refuses"
    },
    "chosen_or_inherited": "chosen",
    "differs": true,
-   "differs_note": "22c74c36 against the import",
-   "observation": "no runtime observation"
-  },
-  {
-   "setting": "pool exhaustion",
-   "category": "arguable",
-   "category_note": "overload behaviour; no effect below exhaustion",
-   "our": {
-    "manual": "drop the segment (6ec2da76)"
-   },
-   "stock": {
-    "manual": "panic"
-   },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "6ec2da76 against the import",
+   "differs_note": "DPDK rte_eth_rx_burst pops frames before eth_recv",
    "observation": "no runtime observation"
   },
   {
    "setting": "socket-layer pools",
    "category": "H",
    "our": {
-    "manual": "send_buf num_flows+8192; sock_buf 131072, or ix.cfg's sock_bufs; socket 65536"
+    "manual": "send rings maximum_flow; sock_buf 786432; socket 65536"
    },
    "stock": {
-    "manual": "the same"
+    "manual": "no POSIX socket layer"
    },
-   "chosen_or_inherited": "inherited",
-   "differs": false,
-   "differs_note": "sweep (vs the import)",
+   "chosen_or_inherited": "chosen",
+   "differs": true,
+   "differs_note": "socket layer integration (authors have no POSIX socket layer)",
    "observation": "no runtime observation"
   },
   {
@@ -848,56 +740,56 @@
    "setting": "RX poll bounds",
    "category": "H",
    "our": {
-    "manual": "bursts of 32, up to 128 per pass"
+    "manual": "drains RX ring in bursts of 32 until empty or queue full"
    },
    "stock": {
-    "manual": "the same"
+    "manual": "ixgbe eth_rx_poll drains hardware RX ring until empty or queue full"
    },
    "chosen_or_inherited": "inherited",
    "differs": false,
-   "differs_note": "sweep (vs the import)",
+   "differs_note": "both drain hardware RX ring until empty or software queue full",
    "observation": "no runtime observation"
   },
   {
    "setting": "write half-close",
    "category": "S",
    "our": {
-    "manual": "native SHUT_WR; SHUT_RD EOPNOTSUPP (5315b12e)"
+    "manual": "shutdown() returns EOPNOTSUPP"
    },
    "stock": {
-    "manual": "no shim in the import"
+    "manual": "no write half-close"
    },
-   "chosen_or_inherited": "chosen",
-   "differs": true,
-   "differs_note": "a shim behaviour",
+   "chosen_or_inherited": "inherited",
+   "differs": false,
+   "differs_note": "no write half-close, as the authors",
    "observation": "no runtime observation"
   },
   {
    "setting": "outbound connection flow group",
    "category": "H",
    "our": {
-    "manual": "return_path_fg from softrss (b7c93697)"
+    "manual": "return_path_fg from softrss"
    },
    "stock": {
     "manual": "no return_path_fg"
    },
    "chosen_or_inherited": "chosen",
    "differs": true,
-   "differs_note": "b7c93697 against the import",
+   "differs_note": "per-CPU flow-group steering for outbound connect()",
    "observation": "no runtime observation"
   },
   {
    "setting": "per-CPU listener lists",
    "category": "H",
    "our": {
-    "manual": "listen_chain per CPU (c00945c0)"
+    "manual": "listen_chain per CPU"
    },
    "stock": {
-    "manual": "one listener list"
+    "manual": "no POSIX socket layer"
    },
    "chosen_or_inherited": "chosen",
    "differs": true,
-   "differs_note": "c00945c0 against the import",
+   "differs_note": "socket layer integration (authors have no POSIX socket layer)",
    "observation": "no runtime observation"
   },
   {
@@ -905,59 +797,59 @@
    "category": "arguable",
    "category_note": "app-visible short write; no wire effect",
    "our": {
-    "manual": "returns committed bytes when the ring fills (90118cc6)"
+    "manual": "returns committed bytes when the ring fills"
    },
    "stock": {
-    "manual": "-1"
+    "manual": "no POSIX socket layer"
    },
    "chosen_or_inherited": "chosen",
    "differs": true,
-   "differs_note": "90118cc6 against the import",
+   "differs_note": "socket layer integration (authors have no POSIX socket layer)",
    "observation": "no runtime observation"
   },
   {
    "setting": "close: FIN or RST",
    "category": "S",
    "our": {
-    "manual": "FIN (tcp_close) unless forced"
+    "manual": "RST always"
    },
    "stock": {
-    "manual": "the same (the import's bsys_tcp_close)"
+    "manual": "RST always (bsys_tcp_close calls tcp_abort)"
    },
    "chosen_or_inherited": "inherited",
    "differs": false,
-   "differs_note": "sweep and the c328 diff: the import already closes with FIN",
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: RST always"
+   "differs_note": "the authors' bsys_tcp_close",
+   "observation": "no runtime observation"
   },
   {
    "setting": "IP don't-fragment bit",
    "category": "S",
    "our": {
     "file": "stacks/ix/dp/net/net.h",
-    "regex": "iphdr->off = (hton16\\(IP_DF\\));"
+    "regex": "iphdr->off = (0);"
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/net/net.h",
-    "regex": "iphdr->off = (hton16\\(IP_DF\\));"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/dp/net/net.h",
+    "regex": "iphdr->off = (0);"
    },
-   "observation": "no runtime observation",
-   "upstream_note": "upstream 550bf28: 0"
+   "observation": "no runtime observation"
   },
   {
    "setting": "NIC max RX frame (port MTU)",
    "category": "H",
-   "category_note": "a fact: 9018 since the import, whatever mtu ix.cfg names, but where it names packet_buffers",
    "our": {
     "file": "stacks/ix/dp/core/dpdk.c",
-    "regex": "^#define DPDK_PORT_MTU\\(mtu\\) \\((.+) \\+ \\(mtu\\)\\)$[\\s\\S]*?^\\s*\\.mtu\\s*=\\s*DPDK_PORT_MTU\\((9000)\\),",
+    "regex": "^\\s*\\.mtu\\s*=\\s*(CFG_DEFAULT_MTU),",
     "map": {
-     "RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN, 9000": "RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN + 9000"
+     "CFG_DEFAULT_MTU": "1500"
     }
    },
    "stock": {
-    "excerpt": "ix-import-5cdb65dabc369f25ecca0cf9e6380ba58a778ba6/dp/core/dpdk.c",
-    "regex": "^\\s*\\.mtu\\s*=\\s*(.*9000),"
+    "excerpt": "ix-550bf28a4ddd5fafcec707a14acd502712a10dae/dp/core/ethdev.c",
+    "regex": "^\\s*\\.jumbo_frame\\s*=\\s*(0),",
+    "map": {
+     "0": "1500"
+    }
    },
    "observation": {
     "key": "dpdk_telemetry /ethdev/info mtu (window end)",
