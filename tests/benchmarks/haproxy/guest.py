@@ -711,9 +711,11 @@ class Haproxy(GuestPlugin):
         try:
             listeners = kernel_listeners(proc.pid, ctx.server_address, frontends)
             tasks = len(os.listdir(f"/proc/{proc.pid}/task"))
-        except FileNotFoundError:
-            # it exited since: the next probe reports it
-            return None
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            # an exiting or zombie process hides /proc/<pid>/net and refuses /proc/<pid>/fd
+            if proc.poll() is not None or time.monotonic() - launch.started < t["ready"]:
+                return None
+            raise
         if len(listeners) < len(frontends) or tasks < threads:
             if time.monotonic() - launch.started < t["ready"]:
                 return None
