@@ -3,6 +3,8 @@
 #include "libevent_mux.h"
 #include "stack_exec_backend.h"
 #include <errno.h>
+#include <stdint.h>
+#include <sys/types.h>
 #include <sys/epoll.h>
 #if defined(USE_IX)
 #define NO_DUNE
@@ -12,6 +14,24 @@
 #include <mtcp_epoll.h>
 extern _Thread_local mctx_t lem_mctx;
 extern _Thread_local int lem_network_epoll;
+/* mTCP reports a level-triggered condition once. It queues it again when
+ * mtcp_recv(), mtcp_write() or mtcp_accept() leaves some of it, but not when the
+ * application makes no such call: the socket then stays silent for ever.
+ * The dispatch asks again for those sockets alone; EPOLL_CTL_MOD looks at
+ * their buffers. */
+struct lem_interest {
+    uint32_t events;
+    uint32_t unused; /* reported and not acted on since */
+};
+extern _Thread_local struct lem_interest *lem_interests; /* by descriptor */
+extern _Thread_local int lem_interest_count;
+/* An empty or full buffer (EAGAIN) is reported by the engine when it changes. */
+static inline ssize_t lem_event_used(int fd, uint32_t event, ssize_t rc)
+{
+    if (fd >= 0 && fd < lem_interest_count && (rc > 0 || (rc < 0 && errno == EAGAIN)))
+        lem_interests[fd].unused &= ~event;
+    return rc;
+}
 #elif defined(USE_GVISOR)
 #include <gvisor_netstack.h>
 int lem_gvisor_owner(void);

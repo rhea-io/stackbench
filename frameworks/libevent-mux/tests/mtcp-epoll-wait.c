@@ -18,7 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { EPOLL = 3, SOCKET = 1, FIRST = 10, MANY = 256 };
+enum { EPOLL = 3, SOCKET = 1, FIRST = 10, MANY = 256, DESCRIPTORS = 512 };
 /* What native_event.c takes from execution.c and transport.c. */
 _Thread_local mctx_t lem_mctx;
 _Thread_local int lem_network_epoll = -1;
@@ -32,18 +32,22 @@ int stack_worker_listen_epoll(struct stack_worker *w, int fd, int epfd)
 { (void)w; (void)fd; (void)epfd; assert(0); return -1; }
 
 static struct mtcp_epoll_event interest, many[MANY];
-static unsigned waits;
+static unsigned waits, asked; /* asked: EPOLL_CTL_MOD without a change */
 static int waited, ready_after = -1; /* the wait that finds SOCKET readable */
 static int many_ready = MANY; /* the next of many[] to report; MANY: none is ready */
 int mtcp_getconf(struct mtcp_conf *conf)
-{ memset(conf, 0, sizeof(*conf)); conf->max_concurrency = 8; return 0; }
-int mtcp_epoll_create(mctx_t mctx, int size) { (void)mctx; assert(size == 24); return EPOLL; }
+{ memset(conf, 0, sizeof(*conf)); conf->max_concurrency = DESCRIPTORS; return 0; }
+int mtcp_epoll_create(mctx_t mctx, int size) { (void)mctx; assert(size == DESCRIPTORS * 3); return EPOLL; }
 int mtcp_epoll_ctl(mctx_t mctx, int epfd, int op, int fd, struct mtcp_epoll_event *event)
 {
     (void)mctx;
     assert(epfd == EPOLL && event);
     assert(fd == SOCKET || (fd >= FIRST && fd < FIRST + MANY));
     struct mtcp_epoll_event *slot = fd == SOCKET ? &interest : &many[fd - FIRST];
+    if (op == MTCP_EPOLL_CTL_MOD) {
+        assert(slot->events == event->events && slot->data.u64 == event->data.u64);
+        ++asked;
+    }
     *slot = *event;
     if (op == MTCP_EPOLL_CTL_DEL) slot->events = 0;
     return 0;
@@ -79,7 +83,7 @@ int main(void)
     /* Idle: every wait leaves the core to the engine, for 10 ms at most. */
     ready_after = 2;
     assert(event_base_loop(base, EVLOOP_ONCE) == 0);
-    assert(reads == 1 && waits == 3 && waited == 10);
+    assert(reads == 1 && waits == 3 && waited == 10 && !asked);
 
     /* A timer beyond the bound doesn't extend it, one before it ends the wait. */
     assert(event_add(timer, &(struct timeval){ .tv_sec = 5 }) == 0);
@@ -89,6 +93,9 @@ int main(void)
     unsigned before = waits;
     assert(event_base_loop(base, EVLOOP_ONCE) == 0 && ticks == 1);
     assert(waits == before + 1 && waited > 0 && waited <= 3);
+    /* mTCP reports data once. called() reads nothing, so the dispatch after each
+     * of the two events has asked for that socket again. */
+    assert(asked == 2);
 
     /* A due timer, an active event and a non-blocking loop don't wait. */
     assert(event_add(timer, &(struct timeval){ 0 }) == 0);
@@ -98,6 +105,7 @@ int main(void)
     assert(event_base_loop(base, EVLOOP_ONCE) == 0 && ticks == 3 && waited == 0);
     waited = -1;
     assert(event_base_loop(base, EVLOOP_NONBLOCK) == 0 && reads == 2 && waited == 0);
+    assert(asked == 2); /* nothing was reported since */
 
     /* All that is ready at once comes with one wait. */
     struct event *each[MANY];

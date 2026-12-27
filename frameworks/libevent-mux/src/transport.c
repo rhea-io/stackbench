@@ -19,6 +19,12 @@
 #define RAW(name, ...) name(__VA_ARGS__)
 #endif
 
+#if defined(USE_MTCP)
+#define USED(fd, event, rc) lem_event_used(fd, event, rc)
+#else
+#define USED(fd, event, rc) (rc)
+#endif
+
 static int fail(int error) { errno = error; return -1; }
 static int owner(void)
 {
@@ -55,12 +61,16 @@ int lem_close(int fd)
 {
     if (owner()) return -1;
 #if defined(USE_MTCP)
+    if (fd >= 0 && fd < lem_interest_count) lem_interests[fd].unused = 0;
     if (fd == lem_network_epoll && fd >= 0) {
         struct mtcp_conf conf;
         if (mtcp_getconf(&conf)) return -1;
         for (int i = 0; i < conf.max_concurrency; ++i)
             if (i != fd) mtcp_epoll_ctl(lem_mctx, fd, MTCP_EPOLL_CTL_DEL, i, NULL);
         lem_network_epoll = -1;
+        free(lem_interests);
+        lem_interests = NULL;
+        lem_interest_count = 0;
     } else if (mtcp_getsock_abort(lem_mctx, fd) > 0) {
         int rc = mtcp_abort(lem_mctx, fd);
         if (!rc || (errno != ENOTCONN && errno != ENOTSOCK)) return rc;
@@ -81,7 +91,12 @@ int lem_listen(int fd, int backlog)
     return RAW(listen, fd, backlog);
 }
 int lem_accept(int fd, struct sockaddr *addr, socklen_t *len)
-{ return owner() ? -1 : RAW(accept, fd, addr, len); }
+{
+    if (owner()) return -1;
+    int rc = RAW(accept, fd, addr, len);
+    (void)USED(fd, EPOLLIN, rc < 0 ? rc : 1);
+    return rc;
+}
 int lem_getsockname(int fd, struct sockaddr *addr, socklen_t *len)
 { return owner() ? -1 : RAW(getsockname, fd, addr, len); }
 int lem_getpeername(int fd, struct sockaddr *addr, socklen_t *len)
@@ -162,9 +177,9 @@ int lem_fcntl(int fd, int cmd, ...)
 /* I/O stays on the owning executor, as required by the native stack API.
  * Keep its descriptor validation rather than adding a second hot-path check. */
 ssize_t lem_read(int fd, void *buf, size_t len)
-{ return RAW(read, fd, buf, len); }
+{ return USED(fd, EPOLLIN, RAW(read, fd, buf, len)); }
 ssize_t lem_write(int fd, const void *buf, size_t len)
-{ return RAW(write, fd, buf, len); }
+{ return USED(fd, EPOLLOUT, RAW(write, fd, buf, len)); }
 ssize_t lem_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *addr, socklen_t *addrlen)
 {
 #if defined(USE_MTCP)
@@ -181,7 +196,7 @@ ssize_t lem_sendmsg(int fd, const struct msghdr *msg, int flags)
     if (msg->msg_name || msg->msg_controllen || (flags & ~(MSG_NOSIGNAL | MSG_DONTWAIT)))
         return fail(ENOTSUP);
     if (msg->msg_iovlen > IOV_MAX) return fail(EMSGSIZE);
-    return mtcp_writev(lem_mctx, fd, msg->msg_iov, (int)msg->msg_iovlen);
+    return USED(fd, EPOLLOUT, mtcp_writev(lem_mctx, fd, msg->msg_iov, (int)msg->msg_iovlen));
 #else
     return RAW(sendmsg, fd, msg, flags);
 #endif

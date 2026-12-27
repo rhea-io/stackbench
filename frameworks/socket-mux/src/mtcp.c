@@ -37,6 +37,41 @@ _Static_assert(EPOLL_CTL_ADD == (uint32_t)MTCP_EPOLL_CTL_ADD &&
 
 __thread mctx_t mtcp_context;
 static _Thread_local int network_epoll = -1;
+
+/* mTCP reports a level-triggered condition once. It queues it again when
+ * mtcp_recv(), mtcp_write() or mtcp_accept() leaves some of it, but not when the
+ * application makes no such call: the socket then stays silent for ever.
+ * mux_epoll_wait() asks again for those sockets alone; EPOLL_CTL_MOD looks at
+ * their buffers. The engine's event data is the descriptor, the application's
+ * stays here. */
+enum { MAX_EVENTS = 512 };
+struct interest {
+    uint64_t data;
+    uint32_t events;
+    uint32_t unused; /* reported and not acted on since */
+};
+static _Thread_local struct interest *interests; /* by descriptor */
+static _Thread_local int interest_count;
+static _Thread_local int reported[MAX_EVENTS], reported_count;
+
+/* An empty or full buffer (EAGAIN) is reported by the engine when it changes. */
+static inline void event_used(int fd, uint32_t event, ssize_t rc) {
+    if (fd >= 0 && fd < interest_count && (rc > 0 || (rc < 0 && errno == EAGAIN)))
+        interests[fd].unused &= ~event;
+}
+
+static int ask_again(int epfd) {
+    int count = reported_count;
+    reported_count = 0;
+    for (int i = 0; i < count; ++i) {
+        struct interest *interest = &interests[reported[i]];
+        if (!interest->unused) continue;
+        interest->unused = 0;
+        struct mtcp_epoll_event event = {.events = interest->events, .data.u64 = (uint64_t)reported[i]};
+        if (mtcp_epoll_ctl(mtcp_context, epfd, MTCP_EPOLL_CTL_MOD, reported[i], &event)) return -1;
+    }
+    return 0;
+}
 #ifdef MUX_LATENCY_TRACE
 static _Thread_local struct mux_trace_worker *mux_trace_tls = NULL;
 static pthread_key_t mtcp_trace_key;
@@ -161,6 +196,7 @@ int mux_socket(int domain, int type, int protocol) {
 int mux_close(int sockfd) {
     LIKWID_SWITCH_TO_STACK_REGION;
     int rc;
+    if (sockfd >= 0 && sockfd < interest_count) interests[sockfd].unused = 0;
     if (network_epoll >= 0 && sockfd == network_epoll) {
         /* Interests live on native sockets, not on the mTCP epoll object. */
         struct mtcp_conf conf;
@@ -168,6 +204,9 @@ int mux_close(int sockfd) {
         for (int fd = 0; fd < conf.max_concurrency; ++fd)
             if (fd != sockfd) mtcp_epoll_ctl(mtcp_context, sockfd, MTCP_EPOLL_CTL_DEL, fd, NULL);
         network_epoll = -1;
+        free(interests);
+        interests = NULL;
+        interest_count = reported_count = 0;
     } else if (mtcp_getsock_abort(mtcp_context, sockfd) > 0) {
         /* SO_LINGER {1,0}: in every connection state, also after SHUT_WR or a
          * reset, the engine resets a connection the peer may still use and
@@ -255,6 +294,7 @@ int mux_accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
 #else
     int rc = mtcp_accept(mtcp_context, sockfd, addr, addrlen);
 #endif
+    event_used(sockfd, EPOLLIN, rc < 0 ? rc : 1);
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
@@ -350,6 +390,7 @@ ssize_t mux_read(int fd, void *buf, size_t count) {
     uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
 #endif
     int rc = mtcp_read(mtcp_context, fd, buf, count);
+    event_used(fd, EPOLLIN, rc);
 #ifdef MUX_LATENCY_TRACE
     if (mux_trace_tls && rc > 0) mux_trace_on_recv(mux_trace_tls, fd, rc, t_enter);
 #endif
@@ -364,6 +405,7 @@ ssize_t mux_readv(int fd, const struct iovec *iov, int iovcnt) {
     int len = 0, ret = 0, i;
     for (i = 0; i < iovcnt; i++) {
         ret = mtcp_read(mtcp_context, fd, iov[i].iov_base, iov[i].iov_len);
+        event_used(fd, EPOLLIN, ret);
         if (ret > 0)
             len += ret;
         if (ret != iov[i].iov_len)
@@ -387,6 +429,7 @@ ssize_t mux_recv(int sockfd, void *buf, size_t len, int flags) {
     uint64_t t_enter = (mux_trace_tls && !(flags & MSG_PEEK)) ? mux_trace_rdtsc() : 0;
 #endif
     int rc = mtcp_recv(mtcp_context, sockfd, buf, len, flags);
+    event_used(sockfd, EPOLLIN, rc);
 #ifdef MUX_LATENCY_TRACE
     if (mux_trace_tls && rc > 0 && !(flags & MSG_PEEK)) {
         mux_trace_on_recv(mux_trace_tls, sockfd, rc, t_enter);
@@ -412,6 +455,7 @@ ssize_t mux_write(int fd, const void *buf, size_t count) {
     uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
 #endif
     int rc = mtcp_write(mtcp_context, fd, buf, count);
+    event_used(fd, EPOLLOUT, rc);
 #ifdef MUX_LATENCY_TRACE
     if (mux_trace_tls && rc > 0) mux_trace_on_send(mux_trace_tls, fd, rc, t_enter);
 #endif
@@ -425,6 +469,7 @@ ssize_t mux_writev(int fd, const struct iovec *iov, int iovcnt) {
     uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
 #endif
     int rc = mtcp_writev(mtcp_context, fd, iov, iovcnt);
+    event_used(fd, EPOLLOUT, rc);
 #ifdef MUX_LATENCY_TRACE
     if (mux_trace_tls && rc > 0) mux_trace_on_send(mux_trace_tls, fd, rc, t_enter);
 #endif
@@ -438,6 +483,7 @@ ssize_t mux_send(int sockfd, const void *buf, size_t len, int flags) {
     uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
 #endif
     int rc = mtcp_write(mtcp_context, sockfd, buf, len);
+    event_used(sockfd, EPOLLOUT, rc);
 #ifdef MUX_LATENCY_TRACE
     if (mux_trace_tls && rc > 0) mux_trace_on_send(mux_trace_tls, sockfd, rc, t_enter);
 #endif
@@ -484,9 +530,16 @@ int mux_epoll_create1(int flags) {
     if (conf.max_concurrency <= 0 || conf.max_concurrency > INT_MAX / 3) {
         errno = EINVAL; return -1;
     }
+    struct interest *table = calloc((size_t)conf.max_concurrency, sizeof(*table));
+    if (!table) return -1;
     LIKWID_SWITCH_TO_STACK_REGION;
     int rc = mtcp_epoll_create(mtcp_context, conf.max_concurrency * 3);
-    if (rc >= 0) network_epoll = rc;
+    if (rc >= 0) {
+        network_epoll = rc;
+        interests = table;
+        interest_count = conf.max_concurrency;
+        reported_count = 0;
+    } else free(table);
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
@@ -497,9 +550,12 @@ int mux_epoll_ctl(int epfd, int op, int fd, EPOLL_EVENT_TYPE *event) {
     }
     if (op != EPOLL_CTL_DEL && !event) { errno = EFAULT; return -1; }
     struct mtcp_epoll_event copy = {0};
-    if (event) { copy.events = event->events; copy.data.u64 = event->data.u64; }
+    if (event) { copy.events = event->events; copy.data.u64 = (uint64_t)fd; }
     LIKWID_SWITCH_TO_STACK_REGION;
     int rc = mtcp_epoll_ctl(mtcp_context, epfd, op, fd, &copy);
+    if (rc == 0)
+        interests[fd] = op == EPOLL_CTL_DEL ? (struct interest){0} :
+            (struct interest){.data = event->data.u64, .events = event->events};
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
@@ -510,9 +566,10 @@ int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeou
     }
     if (!events) { errno = EFAULT; return -1; }
     /* Bounded stack conversion: mTCP's event layout differs from Linux's. */
-    struct mtcp_epoll_event batch[512];
-    if (maxevents > 512) maxevents = 512;
+    struct mtcp_epoll_event batch[MAX_EVENTS];
+    if (maxevents > MAX_EVENTS) maxevents = MAX_EVENTS;
     LIKWID_SWITCH_TO_STACK_REGION;
+    if (ask_again(epfd)) { LIKWID_EXIT_FROM_STACK_REGION; return -1; }
 #ifdef MUX_LATENCY_TRACE
     if (mux_trace_tls && timeout != 0) {
         mux_trace_idle_enter(mux_trace_tls);
@@ -569,9 +626,15 @@ int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeou
      * does not raise OUT by itself: without our SHUT_WR, the rescan adds OUT
      * only while the send buffer has room. */
     for (int i = 0; i < rc; ++i) {
+        int fd = (int)batch[i].data.u64;
+        struct interest *interest = &interests[fd];
         events[i].events = batch[i].events;
-        events[i].data.u64 = batch[i].data.u64;
+        events[i].data.u64 = interest->data;
+        if (!(interest->events & (EPOLLET | EPOLLONESHOT)))
+            interest->unused |= batch[i].events & (EPOLLIN | EPOLLOUT);
+        reported[i] = fd;
     }
+    if (rc > 0) reported_count = rc;
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }

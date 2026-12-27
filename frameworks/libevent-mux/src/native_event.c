@@ -13,14 +13,35 @@
 static _Thread_local int vpp_base_claimed;
 #endif
 
+/* Events per wait; what is ready beyond them takes another dispatch. The array is
+ * left uninitialised, and no stack clears or copies more than the events it finds. */
+enum { LEM_MAX_EVENTS = 512 };
 struct raw_base {
     int epfd;
     int context;
     pthread_t owner;
+#if defined(USE_MTCP)
+    int reported[LEM_MAX_EVENTS], reported_count;
+#endif
 };
-/* Events per wait; what is ready beyond them takes another dispatch. The array is
- * left uninitialised, and no stack clears or copies more than the events it finds. */
-enum { LEM_MAX_EVENTS = 512 };
+#if defined(USE_MTCP)
+_Thread_local struct lem_interest *lem_interests;
+_Thread_local int lem_interest_count;
+static int ask_again(struct raw_base *state)
+{
+    int count = state->reported_count;
+    state->reported_count = 0;
+    for (int i = 0; i < count; ++i) {
+        int fd = state->reported[i];
+        struct lem_interest *interest = &lem_interests[fd];
+        if (!interest->unused) continue;
+        interest->unused = 0;
+        struct mtcp_epoll_event event = { .events = interest->events, .data.u64 = (uint64_t)fd };
+        if (mtcp_epoll_ctl(lem_mctx, state->epfd, MTCP_EPOLL_CTL_MOD, fd, &event)) return -1;
+    }
+    return 0;
+}
+#endif
 static int owned(struct raw_base *state)
 {
     if (!state || !stack_worker_active() || !pthread_equal(state->owner, pthread_self())) {
@@ -80,8 +101,13 @@ void *lem_backend_init(struct event_base *base)
     if (conf.max_concurrency <= 0 || conf.max_concurrency > INT_MAX / 3) {
         free(state); errno = EINVAL; return NULL;
     }
+    lem_interests = calloc((size_t)conf.max_concurrency, sizeof(*lem_interests));
+    if (!lem_interests) { free(state); return NULL; }
     state->epfd = mtcp_epoll_create(lem_mctx, conf.max_concurrency * 3);
-    if (state->epfd >= 0) lem_network_epoll = state->epfd;
+    if (state->epfd >= 0) {
+        lem_network_epoll = state->epfd;
+        lem_interest_count = conf.max_concurrency;
+    } else { free(lem_interests); lem_interests = NULL; }
 #elif defined(USE_VPP)
     state->epfd = lem_vpp_result(vppcom_epoll_create());
     /* Claim only after success, so failed initialization can be retried. */
@@ -112,7 +138,9 @@ static int control(struct raw_base *state, int op, int fd, short mask)
 #elif defined(USE_IX)
     return ix_epoll_ctl(state->epfd, op, fd, &event);
 #elif defined(USE_MTCP)
-    return mtcp_epoll_ctl(lem_mctx, state->epfd, op, fd, &event);
+    int rc = mtcp_epoll_ctl(lem_mctx, state->epfd, op, fd, &event);
+    if (!rc) lem_interests[fd] = (struct lem_interest){ .events = event.events };
+    return rc;
 #elif defined(USE_VPP)
     if (lem_vpp_owner(fd)) return -1;
     return lem_vpp_result(vppcom_epoll_ctl(state->epfd, op, fd, &event));
@@ -170,6 +198,7 @@ int lem_backend_dispatch(struct event_base *base, struct timeval *timeout)
     if (timeout && timeout->tv_sec == 0 && timeout->tv_usec < 10000)
         ms = (timeout->tv_usec + 999) / 1000;
     struct mtcp_epoll_event events[LEM_MAX_EVENTS];
+    if (ask_again(state)) return -1;
     /* It wakes this wait for its events only; bound it to revisit shutdown/control planes. */
     int n = mtcp_epoll_wait(lem_mctx, state->epfd, events, LEM_MAX_EVENTS, ms);
 #elif defined(USE_IX)
@@ -194,10 +223,17 @@ int lem_backend_dispatch(struct event_base *base, struct timeval *timeout)
     if (n < 0) return lem_errno() == EINTR ? 0 : -1;
     for (int i = 0; i < n; ++i) {
         short active = 0;
+#if defined(USE_MTCP)
+        state->reported[i] = (int)events[i].data.u64;
+        lem_interests[state->reported[i]].unused |= events[i].events & (EPOLLIN | EPOLLOUT);
+#endif
         if (events[i].events & (EPOLLIN | EPOLLERR | EPOLLHUP)) active |= EV_READ;
         if (events[i].events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) active |= EV_WRITE;
         evmap_io_active_(base, (int)events[i].data.u64, active);
     }
+#if defined(USE_MTCP)
+    state->reported_count = n;
+#endif
     return 0;
 }
 void lem_backend_dealloc(struct event_base *base)

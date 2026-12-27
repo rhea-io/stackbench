@@ -7,8 +7,9 @@
  * tcp_in.h TCPTerminalEvents). The native engine itself is covered by
  * stacks.mtcp.tests.half-close; this checks that the adapter forwards each
  * call once and unchanged and passes native results and errno through. The
- * extra calls are the wait after an empty poll and a scalar retry when
- * writev hides an allocation failure (check_empty_poll and check_sendmsg). */
+ * extra calls are the wait after an empty poll, a scalar retry when writev
+ * hides an allocation failure, and EPOLL_CTL_MOD for a socket that was
+ * reported and not used (check_empty_poll, check_sendmsg, check_unread). */
 #include "../src/mtcp.c"
 #include <assert.h>
 #include <stdio.h>
@@ -49,7 +50,7 @@ static struct sim {
     size_t rx_len;
     char tx[64];
     size_t tx_len;
-    int registered;
+    int registered, reported;           /* reported: only used with reports_once */
     uint32_t interest;
     uint64_t data;
 } sim[MAXC];
@@ -64,6 +65,10 @@ static int ctl_op, wait_maxevents, wait_timeout, wait_timeout_before;
 static int arrives_on = -1, interrupted_by;
 static uint32_t ctl_events;
 static uint64_t ctl_data;
+static int flood_fd;
+/* The authors' engine: a condition is reported once, until EPOLL_CTL_MOD or
+ * new data. Without it, every wait looks at the buffers again. */
+static int reports_once;
 
 static int fail(int error) { errno = error; return -1; }
 static struct sim *slot(mctx_t mctx, int fd)
@@ -421,6 +426,7 @@ int mtcp_epoll_ctl(mctx_t mctx, int ep, int op, int fd, struct mtcp_epoll_event 
     s->registered = 1;
     s->interest = event->events | MTCP_EPOLLERR | MTCP_EPOLLHUP;
     s->data = event->data.u64;
+    s->reported = 0;
     return 0;
 }
 static void peer_data(int fd, const char *data);
@@ -447,14 +453,15 @@ int mtcp_epoll_wait(mctx_t mctx, int ep, struct mtcp_epoll_event *events, int ma
     if (flood) {
         for (int i = 0; i < maxevents; ++i) {
             events[i].events = bits[i % 4];
-            events[i].data.u64 = UDATA + i;
+            events[i].data.u64 = (uint64_t)flood_fd;
         }
         return maxevents;
     }
     int n = 0;
     for (int fd = 0; fd < MAXC && n < maxevents; ++fd) {
         uint32_t ready = sim[fd].registered ? readiness(&sim[fd]) : 0;
-        if (!ready) continue;
+        if (!ready || (reports_once && sim[fd].reported)) continue;
+        sim[fd].reported = 1;
         events[n].events = ready;
         events[n].data.u64 = sim[fd].data;
         ++n;
@@ -471,6 +478,7 @@ static void peer_data(int fd, const char *data)
     assert(sim[fd].rx_len + n <= sizeof(sim[fd].rx));
     memcpy(sim[fd].rx + sim[fd].rx_len, data, n);
     sim[fd].rx_len += n;
+    sim[fd].reported = 0;
 }
 static void peer_fin(int fd)
 {
@@ -526,7 +534,8 @@ static void watch(int ep, int fd, uint32_t interest)
     int op = sim[fd].registered ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
     assert(!mux_epoll_ctl(ep, op, fd, &ev));
     assert(calls.epoll_ctl == before + 1 && ctl_op == op);
-    assert(ctl_events == interest && ctl_data == (UDATA ^ (uint64_t)fd));
+    /* The engine gets the descriptor; the caller's data comes back in ready(). */
+    assert(ctl_events == interest && ctl_data == (uint64_t)fd);
 }
 /* Readiness of the only registered descriptor, 0 if none. */
 static uint32_t ready(int ep, int fd)
@@ -822,6 +831,8 @@ static void check_events(int ep)
     static const int limits[] = {64, 65, 256, 511, 512, 513};
     struct epoll_event out[513], sentinel;
     memset(&sentinel, 0xa5, sizeof(sentinel));
+    flood_fd = connected();
+    watch(ep, flood_fd, IN);
     flood = 1;
     for (size_t j = 0; j < sizeof(limits) / sizeof(limits[0]); ++j) {
         int waits = calls.epoll_wait;
@@ -830,10 +841,11 @@ static void check_events(int ep)
         assert(mux_epoll_wait(ep, out, limits[j], 7) == n);
         assert(calls.epoll_wait == waits + 1 && wait_maxevents == n && wait_timeout == 7);
         for (int i = 0; i < n; ++i)
-            assert(out[i].events == bits[i % 4] && out[i].data.u64 == UDATA + i);
+            assert(out[i].events == bits[i % 4] && out[i].data.u64 == (UDATA ^ (uint64_t)flood_fd));
         assert(!memcmp(&out[n], &sentinel, sizeof(sentinel)));
     }
     flood = 0;
+    assert(!mux_close(flood_fd));
     wait_error = EINTR;
     ERROR(mux_epoll_wait(ep, out, 4, -1), EINTR);
     wait_error = 0;
@@ -848,7 +860,7 @@ static void check_events(int ep)
     assert(calls.total == total);
     int fd = connected();
     assert(!mux_epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev) && ctl_op == EPOLL_CTL_ADD);
-    assert(ctl_events == ev.events && ctl_data == UDATA);
+    assert(ctl_events == ev.events && ctl_data == (uint64_t)fd);
     ERROR(mux_epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev), EEXIST);
     assert(!mux_epoll_ctl(ep, EPOLL_CTL_DEL, fd, NULL) && ctl_op == EPOLL_CTL_DEL && !sim[fd].registered);
     close_released(ep, fd);
@@ -906,6 +918,53 @@ static void check_empty_poll(int ep)
     close_released(ep, fd);
     puts("SIMULATED: an empty poll with timeout 0 waits once for 1 ms and returns what the wait "
          "finds; a poll with events, a failed one and a caller's own wait are one native call");
+}
+
+/* An engine that reports a condition once: what the application didn't read is
+ * asked for again before the next wait, and nothing else is. */
+static void check_unread(int ep)
+{
+    char buf[8];
+    int fd = connected(), ctls;
+    reports_once = 1;
+    watch(ep, fd, IN);
+    peer_data(fd, "abc");
+    ctls = calls.epoll_ctl;
+    assert(ready(ep, fd) == IN && calls.epoll_ctl == ctls);
+    /* As memcached: the first event is taken without a read. */
+    assert(ready(ep, fd) == IN && calls.epoll_ctl == ctls + 1);
+    assert(ctl_op == EPOLL_CTL_MOD && ctl_events == IN && ctl_data == (uint64_t)fd);
+    assert(mux_read(fd, buf, sizeof(buf)) == 3);
+    assert(!ready(ep, fd) && calls.epoll_ctl == ctls + 1);
+
+    /* An application that reads at every event never pays for a question. */
+    for (int i = 0; i < 4; ++i) {
+        peer_data(fd, "abc");
+        assert(ready(ep, fd) == IN && mux_recv(fd, buf, sizeof(buf), 0) == 3);
+    }
+    assert(!ready(ep, fd) && calls.epoll_ctl == ctls + 1);
+
+    /* The same for OUT, until the application writes. */
+    watch(ep, fd, OUT);
+    ctls = calls.epoll_ctl;
+    assert(ready(ep, fd) == OUT && ready(ep, fd) == OUT && calls.epoll_ctl == ctls + 1);
+    assert(mux_write(fd, "x", 1) == 1);
+    assert(!ready(ep, fd) && calls.epoll_ctl == ctls + 1);
+
+    /* Edge-triggered: once is right. */
+    watch(ep, fd, IN | EPOLLET);
+    peer_data(fd, "abc");
+    ctls = calls.epoll_ctl;
+    assert(ready(ep, fd) == IN && !ready(ep, fd) && calls.epoll_ctl == ctls);
+
+    /* Closed with data unread: the descriptor may belong to another socket. */
+    watch(ep, fd, IN);
+    ctls = calls.epoll_ctl;
+    assert(ready(ep, fd) == IN && !mux_close(fd));
+    assert(!ready(ep, fd) && calls.epoll_ctl == ctls);
+    reports_once = 0;
+    puts("SIMULATED: a socket reported and not read or written is asked for again with one "
+         "EPOLL_CTL_MOD before the next wait; none after a read or write, for EPOLLET or a close");
 }
 
 /* mux_sendmsg: stop on partial write, skip zero-length iovecs, propagate errors. */
@@ -1042,6 +1101,7 @@ int main(int argc, char **argv)
     check_abort(ep);
     check_events(ep);
     check_empty_poll(ep);
+    check_unread(ep);
     check_sendmsg(ep);
     teardown(ep);
     puts("SIMULATED: mTCP socket-mux half-close contract checks passed");
