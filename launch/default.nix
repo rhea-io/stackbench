@@ -18,6 +18,10 @@ let
   # (stacks/demikernel/CHANGES.md); its repaired version has a name of its own here.
   only = { rdma = [ "masstree" ]; demikernel = [ "h2o" "knot" "masstree" "memcached" ]; };
 
+  # iip: -m sets the port MTU and TSO size, not the TCP path MTU (1360). The engine
+  # has 512 connections and 8192 packet buffers; each connection holds up to seven
+  # queued or unacknowledged packets and advertises up to 1 MiB. SPDK alone sets
+  # IIP_SOCKET_BUFFERS for a 32 MiB receive window and send buffer.
   source = lib.fileset.toSource {
     root = ./..;
     fileset = lib.fileset.fileFilter (file: file.hasExt "py" && file.name != "knot_names.py") ./.;
