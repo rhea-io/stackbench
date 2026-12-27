@@ -88,10 +88,12 @@ class BufferTest(AppHost):
                     options = dict(modules=str(self.tmp / "modules")) if stack == "caladan" else {}
                     output = self.output(stack, cpus=[1, 2, 3], stack=options)
                     app = output["settings"]["app"]
-                    if stack in ("linux", "ntcp"):
+                    if stack in ("linux", "gvisor", "ntcp"):
                         self.assertEqual(app["buffers"], dict(value=65536, source="passed"))
-                    elif stack == "gvisor" and self.cell["app"] != "memcached":
-                        self.assertEqual(app["buffers"], dict(value=dict(send=65536), source="passed"))
+                        if stack == "ntcp":
+                            config = json.loads((self.dir / "ntcp.json").read_text())
+                            self.assertEqual((config["send_capacity"], config["receive_capacity"]), (65536, 65536))
+                            self.assertFalse({"rmem_max", "wmem_max"} & config.keys())
                     else:
                         self.assertNotIn("buffers", app)
 

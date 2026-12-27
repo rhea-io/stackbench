@@ -44,7 +44,7 @@ class GvisorTest(test_launch.Host):
     def test_masstree(self):
         expected = dict(nic="shared", offloads=["tso", "gso", "gro", "lro"], processes=[mtd([], dict(
             GOMAXPROCS="1", GVISOR_INTERFACE="eno1", GVISOR_ADDRESS="10.10.1.2/24", GVISOR_GATEWAY="10.10.1.3",
-            GVISOR_SEND_BUFFER="65536"))])
+            GVISOR_SEND_BUFFER="65536", GVISOR_RECEIVE_BUFFER="131072"))])
         self.assertEqual(self.launch("gvisor"), expected)
         self.assertEqual(list(self.dir.iterdir()), [])
         # it takes its interface's MTU, no hugepages, and any NIC's kernel driver
@@ -60,8 +60,9 @@ class GvisorTest(test_launch.Host):
         self.assertEqual([path.name for path in self.dir.iterdir()], ["config.json"])
         self.assertEqual({key: spdk[key] for key in found if key != "processes"},
                          {key: value for key, value in found.items() if key != "processes"})
-        self.assertEqual(spdk["processes"][0]["env"], found["processes"][0]["env"] | dict(GVISOR_SEND_BUFFER="33554432"))
-        self.assertEqual(found["processes"][0]["env"]["GVISOR_SEND_BUFFER"], "65536")
+        small = found["processes"][0]["env"]
+        self.assertEqual((small["GVISOR_SEND_BUFFER"], small.pop("GVISOR_RECEIVE_BUFFER")), ("65536", "131072"))
+        self.assertEqual(spdk["processes"][0]["env"], small | dict(GVISOR_SEND_BUFFER="33554432"))
         sock, = (s for s in json.loads((self.dir / "config.json").read_text())["subsystems"] if s["subsystem"] == "sock")
         self.assertEqual(sock["config"][1:], [dict(method="sock_impl_set_options", params=dict(
             impl_name="utcp", recv_buf_size=33554432, send_buf_size=33554432))])

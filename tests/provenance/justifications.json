@@ -1,16 +1,20 @@
 {
  "gvisor": {
-  "TCP send buffer default and maximum (small socket-mux applications)": {
-   "modes": [
-    "native",
-    "render"
-   ],
+  "TCP send buffer default and maximum (small applications)": {
+   "modes": ["native", "render"],
    "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27)",
    "cites": [
-    {
-     "file": "frameworks/socket-mux/src/gvisor.c",
-     "regex": "gvisor_set_send_buffer"
-    }
+    {"file": "frameworks/socket-mux/src/gvisor.c", "regex": "gvisor_set_send_buffer"},
+    {"file": "frameworks/libevent-mux/src/gvisor.c", "regex": "gvisor_set_send_buffer"}
+   ]
+  },
+  "TCP receive buffer default and maximum (small applications)": {
+   "modes": ["native", "render"],
+   "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27). Netstack offers the peer half of its receive buffer, so 64 KiB under way need 128 KiB.",
+   "cites": [
+    {"file": "frameworks/socket-mux/src/gvisor.c", "regex": "gvisor_set_receive_buffer"},
+    {"file": "frameworks/libevent-mux/src/gvisor.c", "regex": "gvisor_set_receive_buffer"},
+    {"file": "stacks/gvisor/bridge/core.go", "regex": "^// The peer is offered half of it "}
    ]
   },
   "Host NIC TSO/GSO (segmentation before AF_PACKET)": {
@@ -1397,43 +1401,22 @@
  },
  "ntcp": {
   "receive buffer autotuning max": {
-   "modes": [
-    "native",
-    "render"
-   ],
+   "modes": ["native", "render"],
    "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27)",
-   "cites": [
-    {
-     "file": "stacks/ntcp/src/lib.rs",
-     "regex": "^\\s*c\\.receive_capacity_max = receive;$"
-    }
-   ]
+   "cites": [{"file": "launch/stacks/native.py", "regex": "send_capacity=server[.]buffers, receive_capacity=server[.]buffers"},
+             {"file": "stacks/ntcp/src/lib.rs", "regex": "^\\s*c\\.receive_capacity_max = receive;$"}]
   },
   "send buffer autotuning max": {
-   "modes": [
-    "native",
-    "render"
-   ],
+   "modes": ["native", "render"],
    "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27)",
-   "cites": [
-    {
-     "file": "stacks/ntcp/src/lib.rs",
-     "regex": "^\\s*c\\.send_capacity_max = send;$"
-    }
-   ]
+   "cites": [{"file": "launch/stacks/native.py", "regex": "send_capacity=server[.]buffers, receive_capacity=server[.]buffers"},
+             {"file": "stacks/ntcp/src/lib.rs", "regex": "^\\s*c\\.send_capacity_max = send;$"}]
   },
   "send/receive buffer initial size": {
-   "modes": [
-    "native",
-    "render"
-   ],
+   "modes": ["native", "render"],
    "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27)",
-   "cites": [
-    {
-     "file": "stacks/ntcp/src/lib.rs",
-     "regex": "^\\s*c\\.send_capacity = send;\\n\\s*c\\.receive_capacity = receive;$"
-    }
-   ]
+   "cites": [{"file": "launch/stacks/native.py", "regex": "send_capacity=server[.]buffers, receive_capacity=server[.]buffers"},
+             {"file": "stacks/ntcp/src/lib.rs", "regex": "^\\s*c\\.send_capacity = send;\\n\\s*c\\.receive_capacity = receive;$"}]
   },
   "frames received per service (SERVICE_RECEIVE_BUDGET)": {
    "modes": [
@@ -1464,30 +1447,14 @@
  },
  "linux": {
   "net.ipv4.tcp_rmem": {
-   "modes": [
-    "native",
-    "render"
-   ],
+   "modes": ["native", "render"],
    "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27)",
-   "cites": [
-    {
-     "file": "launch/stack_linux.py",
-     "regex": "KERNEL_BUFFERS\\['tcp_rmem'\\]\\}\": f\"4096 \\{2 \\* size\\} \\{2 \\* size\\}\""
-    }
-   ]
+   "cites": [{"file": "launch/stack_linux.py", "regex": "KERNEL_BUFFERS\\['tcp_rmem'\\]\\}\": f\"4096 \\{2 \\* size\\} \\{2 \\* size\\}\""}]
   },
   "net.ipv4.tcp_wmem": {
-   "modes": [
-    "native",
-    "render"
-   ],
+   "modes": ["native", "render"],
    "text": "64 KiB each way for the small applications, one value for all stacks, set by the launcher (owner's decision 2026-12-27)",
-   "cites": [
-    {
-     "file": "launch/stack_linux.py",
-     "regex": "KERNEL_BUFFERS\\['tcp_wmem'\\]\\}\": f\"4096 \\{size\\} \\{size\\}\""
-    }
-   ]
+   "cites": [{"file": "launch/stack_linux.py", "regex": "KERNEL_BUFFERS\\['tcp_wmem'\\]\\}\": f\"4096 \\{size\\} \\{size\\}\""}]
   },
   "server RX hardware timestamps": {
    "modes": [

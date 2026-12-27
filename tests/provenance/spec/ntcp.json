@@ -348,10 +348,10 @@
   {
    "setting": "receive buffer autotuning max",
    "category": "S",
-   "category_note": "The launcher supplies one payload size to both directions; the shim applies it to the initial size and autotuning ceiling.",
+   "category_note": "The small applications' launcher sets these payload bytes. SPDK and the live sweep keep ntcp's defaults before socket options.",
    "our": {
-    "file": "stacks/ntcp/src/lib.rs",
-    "regex": "^\\s*c\\.receive_capacity_max = (.+);$"
+    "file": "launch/app_masstree.py", "regex": "^    buffers = (.+)$",
+    "map": {"64 << 10": "65536"}
    },
    "stock": {
     "excerpt": "ntcp-dcc4747fc9cbfc847659c04657f6d2d4fc00358b/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
@@ -361,15 +361,15 @@
      "regex": "^\\s*c\\.receive_capacity_max = (.+);$"
     }
    },
-   "observation": "no runtime observation"
+   "observation": {"key": "ntcp-status.json members[].buffers.receive.max", "checked": "unchecked"}
   },
   {
    "setting": "send buffer autotuning max",
    "category": "S",
-   "category_note": "The launcher supplies one payload size to both directions; the shim applies it to the initial size and autotuning ceiling.",
+   "category_note": "The small applications' launcher sets these payload bytes. SPDK and the live sweep keep ntcp's defaults before socket options.",
    "our": {
-    "file": "stacks/ntcp/src/lib.rs",
-    "regex": "^\\s*c\\.send_capacity_max = (.+);$"
+    "file": "launch/app_masstree.py", "regex": "^    buffers = (.+)$",
+    "map": {"64 << 10": "65536"}
    },
    "stock": {
     "excerpt": "ntcp-dcc4747fc9cbfc847659c04657f6d2d4fc00358b/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
@@ -379,7 +379,7 @@
      "regex": "^\\s*c\\.send_capacity_max = (.+);$"
     }
    },
-   "observation": "no runtime observation"
+   "observation": {"key": "ntcp-status.json members[].buffers.send.max", "checked": "unchecked"}
   },
   {
    "setting": "reuse TIME_WAIT on new SYN",
@@ -405,10 +405,10 @@
   {
    "setting": "send/receive buffer initial size",
    "category": "S",
-   "category_note": "The launcher supplies one payload size to both directions; the shim applies it to the initial size and autotuning ceiling.",
+   "category_note": "The small applications' launcher sets these payload bytes. SPDK and the live sweep keep ntcp's defaults before socket options.",
    "our": {
-    "file": "stacks/ntcp/src/lib.rs",
-    "regex": "^\\s*c\\.send_capacity = (.+);\\n\\s*c\\.receive_capacity = (.+);$"
+    "file": "launch/app_masstree.py", "regex": "^    buffers = (.+)$",
+    "map": {"64 << 10": "65536, 65536"}
    },
    "stock": {
     "excerpt": "ntcp-dcc4747fc9cbfc847659c04657f6d2d4fc00358b/crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs",
@@ -420,7 +420,7 @@
    },
    "differs": true,
    "differs_note": "The initial sizes are explicitly fixed by the launcher rather than inherited, although stock opens at the same sizes.",
-   "observation": "no runtime observation"
+   "observation": {"key": "ntcp-status.json members[].buffers.send.initial and receive.initial", "checked": "unchecked"}
   },
   {
    "setting": "Nagle per connection before setsockopt",
