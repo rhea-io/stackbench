@@ -110,6 +110,9 @@ unsigned cc_poll(uint32_t cur_ts)
     if (cur_ts - c->cc_last_ts < c->cc_rtt * config.cc_control_interval)
       continue;
 
+#ifdef STACKBENCH_USEFUL_CPU
+    uint64_t due_tsc = util_rdtsc();
+#endif
     if (nicif_connection_stats(c->flow_id, &stats)) {
       fprintf(stderr, "cc_poll: nicif_connection_stats failed unexpectedly\n");
       abort();
@@ -166,14 +169,14 @@ unsigned cc_poll(uint32_t cur_ts)
     c->cc_last_ts = cur_ts;
 
 #ifdef STACKBENCH_USEFUL_CPU
-    slow_handled++;
+    slow_due += util_rdtsc() - due_tsc;
 #endif
   }
 
   next_conn = c;
   last_ts = cur_ts;
 #ifdef STACKBENCH_USEFUL_CPU
-  /* The caller adds n, which also has the connections only looked at. */
+  /* The caller adds n, the connections looked at. */
   slow_handled -= n;
 #endif
   return n;

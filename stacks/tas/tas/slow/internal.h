@@ -49,8 +49,10 @@ extern uint32_t cur_ts;
 extern int kernel_notifyfd;
 #ifdef STACKBENCH_USEFUL_CPU
 /** What the slow path handled in this round of its loop: packets, application
- * requests, connections updated or completed, timers that fired. */
+ * requests, connections completed, timers that fired. */
 extern unsigned slow_handled;
+/** Cycles this round spent on updating the connections that were due. */
+extern uint64_t slow_due;
 #endif
 
 struct nicif_completion {

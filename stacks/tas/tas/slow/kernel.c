@@ -48,15 +48,20 @@ static int epfd;
 
 #ifdef STACKBENCH_USEFUL_CPU
 unsigned slow_handled = 0;
+uint64_t slow_due = 0;
 uint64_t useful_slow = 0;
 static uint64_t round_tsc;
 
-/** A round of the main loop ends at tsc, and the next one begins. */
+/** A round of the main loop ends at tsc, and the next one begins. One that
+ * handled something is useful as a whole. Of any other, only the updates of
+ * connections that were due are: with many connections nearly every round has
+ * one, but spends its time on looking at 512 queue entries and up to 128
+ * connections. */
 static inline void useful_round(uint64_t tsc)
 {
-  if (slow_handled != 0)
-    useful_slow += tsc - round_tsc;
+  useful_slow += slow_handled != 0 ? tsc - round_tsc : slow_due;
   slow_handled = 0;
+  slow_due = 0;
   round_tsc = tsc;
 }
 #endif

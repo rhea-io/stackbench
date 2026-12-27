@@ -24,3 +24,18 @@ target_include_directories(tas_ll_test PRIVATE
 target_compile_options(tas_ll_test PRIVATE -UNDEBUG)
 target_link_libraries(tas_ll_test PRIVATE tas_utils)
 add_test(NAME tas_ll COMMAND tas_ll_test)
+
+# The slow path's main loop and congestion control (kernel.c and cc.c, which the
+# test includes) against stubs and a simulated clock: what USEFUL_CPU counts.
+# DPDK's headers only.
+add_executable(slow_useful_test
+    tas_unit/slow_useful.c
+    testutils.c
+)
+target_include_directories(slow_useful_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tas/include
+)
+target_compile_definitions(slow_useful_test PRIVATE STACKBENCH_USEFUL_CPU)
+target_compile_options(slow_useful_test PRIVATE -UNDEBUG ${DPDK_STATIC_CFLAGS})
+add_test(NAME slow_useful COMMAND slow_useful_test)
