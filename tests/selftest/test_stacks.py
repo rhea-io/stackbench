@@ -157,10 +157,7 @@ class ConfigureTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.libs = self.tmp / "backend-libs"
-        self.dpdk = self.tmp / "dpdk"
-        (self.dpdk / "lib").mkdir(parents=True)
-        (self.dpdk / "lib/librte_net_mlx5.so").touch()
-        self.paths = dict(backendLibs=str(self.libs), custom_dpdk=str(self.dpdk))
+        self.paths = dict(backendLibs=str(self.libs), custom_dpdk=str(self.tmp / "dpdk"))
 
     def configure(self, stack, owners=1, requirements=()):
         # a directory of its own: a test may configure a stack and owner count more than once
@@ -188,7 +185,8 @@ class ConfigureTest(unittest.TestCase):
         # User decision D1: 1,024 packets per queue, RX and TX (mTCP's buffers hold one frame each).
         self.assertIn("rx_descriptor = 1024\ntx_descriptor = 1024\n", text)
         seastar = self.configure("seastar", 2)
-        self.assertEqual(seastar.env["LD_PRELOAD"], str(self.dpdk / "lib/librte_net_mlx5.so"))
+        self.assertEqual(seastar.env, {})
+        self.assertNotIn("--hugepages", seastar.args)
         self.assertEqual(seastar.args[seastar.args.index("--smp") + 1], "2")
         self.assertEqual(seastar.args[seastar.args.index("--cpuset") + 1], "0,1")
         self.assertEqual(seastar.args[seastar.args.index("--mtu") + 1], "1500")
@@ -515,9 +513,8 @@ class ConfigureTest(unittest.TestCase):
 
     def test_missing_runtime_paths(self):
         self.paths = {}
-        for stack in ("tas", "seastar"):
-            with self.subTest(stack=stack), self.assertRaises(stacks.StackError):
-                self.configure(stack)
+        with self.assertRaises(stacks.StackError):
+            self.configure("tas")
 
 
 # Each owner's buffer memory, ntcp's default thresholds in 1 MiB batches, and an owner's floor of 1024
@@ -1986,8 +1983,6 @@ class RenderTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
-        (self.tmp / "dpdk/lib").mkdir(parents=True)
-        (self.tmp / "dpdk/lib/librte_net_mlx5.so").touch()
 
     def render(self, stack, **changes):
         values = dict(address="10.10.1.130", peer="10.10.1.131", prefix=25, pci="0000:03:00.1", interface="eno1",
@@ -2050,8 +2045,10 @@ class RenderTest(unittest.TestCase):
     def test_the_mtu_is_named_or_refused(self):
         self.assertIn("\nmtu=9000\n", self.render("ix", mtu=9000)[1]["ix.cfg"])
         self.assertIn("\nmtu = 9000\n", self.render("mtcp", mtu=9000)[1]["mtcp.conf"])
-        seastar = self.render("seastar", mtu=9000)[0].args
-        self.assertEqual(seastar[seastar.index("--mtu") + 1], "9000")
+        seastar = self.render("seastar", mtu=2026)[0].args
+        self.assertEqual(seastar[seastar.index("--mtu") + 1], "2026")
+        with self.assertRaisesRegex(stacks.StackError, "seastar runs at an MTU of up to 2026, .*, not 2027"):
+            self.render("seastar", mtu=2027)
         demikernel = self.render("demikernel", mtu=9000)[0].env
         self.assertEqual((demikernel["MTU"], demikernel["MSS"], demikernel["USE_JUMBO"]), ("9000", "8960", "1"))
         self.assertNotIn("USE_JUMBO", self.render("demikernel")[0].env)

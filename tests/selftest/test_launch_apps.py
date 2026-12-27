@@ -22,7 +22,7 @@ STACKS = sorted({path.stem.removeprefix("stack_") for path in (support.TESTS.par
 
 
 class AppHost(Host):
-    """The host also ready for Caladan, its modules in a root of their own (stack_caladan.py), and for Seastar."""
+    """The host also ready for Caladan, its modules in a root of their own (stack_caladan.py)."""
 
     def setUp(self):
         super().setUp()
@@ -32,11 +32,6 @@ class AppHost(Host):
                            (extra / "ksched.ko", "")):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
-        # Seastar's preload must exist
-        self.dpdk = str(self.tmp / "dpdk")
-        pmd = self.tmp / "dpdk/lib/librte_net_mlx5.so"
-        pmd.parent.mkdir(parents=True)
-        pmd.touch()
         patch = mock.patch.object(stack_caladan.STACK, "root", self.root)
         patch.start()
         self.addCleanup(patch.stop)

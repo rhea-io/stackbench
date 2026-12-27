@@ -17,7 +17,6 @@ sys.path.append(str(support.TESTS.parent / "launch"))
 import app_masstree  # noqa: E402
 import app_spdk  # noqa: E402
 import spdk_server  # noqa: E402
-import stack_seastar  # noqa: E402
 import stacks  # noqa: E402
 from harness import plugins  # noqa: E402
 
@@ -198,11 +197,11 @@ class SpdkOnEveryStackTest(AppHost):
         return super().given(**LOAD | dict(mtu=self.mtu) | changes)
 
     def on_each(self, check):
-        """<check>(stack) for every stack with a launcher, at an MTU of 1500, the campaign's, and at 9000
-        (except TAS, which runs at MTU 1500 only)."""
+        """<check>(stack) for every stack with a launcher, at an MTU of 1500, the campaign's, and at 9000 (except TAS and
+        Seastar, which refuse it)."""
         for self.mtu in (1500, 9000):
             for stack in STACKS:
-                if stack == "tas" and self.mtu != 1500:
+                if stack in ("tas", "seastar") and self.mtu != 1500:
                     continue
                 with self.subTest(stack=stack, mtu=self.mtu):
                     check(stack)
@@ -282,10 +281,6 @@ class SpdkOnEveryStackTest(AppHost):
                 self.given(app=dict(threads=1)) | dict(buffers=app_spdk.APP.buffers))
             self.assertEqual({size: count for size, count in more.items() if count},
                              {1048576: 5} if stack == "mtcp" else {})
-            if stack == "seastar":
-                # it takes more than in the live tests, all of it at the start
-                taken = stack_seastar.memory(LOAD["connections"]) + 2 * stack_seastar.SPARE_PAGES
-                self.assertLessEqual(taken + spdk, 2 * stacks.HUGEPAGES[stack][2048])
         self.on_each(check)
 
 

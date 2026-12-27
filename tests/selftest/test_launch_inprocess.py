@@ -393,31 +393,24 @@ eal_allow = {PCI}
 
 
 class SeastarTest(Eal):
-    def setUp(self):
-        super().setUp()
-        # the preload must exist
-        self.dpdk = str(self.tmp / "dpdk")
-        self.pmd = Path(self.dpdk) / "lib/librte_net_mlx5.so"
-        self.pmd.parent.mkdir(parents=True)
-        self.pmd.touch()
-
-    def args(self, mtu="1500", memory="4096M"):
-        return ["--reactor-backend", "epoll", "--network-stack", "native", "--dpdk-pmd", "--lro", "off", "--dhcp", "0",
+    def args(self, mtu="1500", memory="4028M"):
+        return ["--network-stack", "native", "--dpdk-pmd", "--lro", "off", "--dhcp", "0",
                 "--host-ipv4-addr", "10.10.1.2", "--gw-ipv4-addr", "10.10.1.3", "--netmask-ipv4-addr", "255.255.255.0",
-                "--smp", "1", "--cpuset", "1", "--memory", memory, "--hugepages", "/dev/hugepages", "--mtu", mtu,
-                "--dpdk-allow", PCI]
+                "--smp", "1", "--cpuset", "1", "--memory", memory, "--mtu", mtu, "--dpdk-allow", PCI]
 
     def test_masstree(self):
-        env = dict(LD_PRELOAD=str(self.pmd))
-        self.assertEqual(self.launch("seastar"), self.expected(self.args(), env))
-        self.assertEqual(self.launch("seastar", mtu=9000, connections=16), self.expected(self.args("9000"), env))
-        # beyond 256 connections its memory grows with them
-        self.assertEqual(self.launch("seastar", connections=600), self.expected(self.args(memory="8224M"), env))
+        self.assertEqual(self.launch("seastar"), self.expected(self.args(), {}))
+        # the largest MTU whose frames fit a receive buffer
+        self.assertEqual(self.launch("seastar", mtu=2026, connections=16), self.expected(self.args("2026"), {}))
+        # beyond 256 connections its memory grows with them, in ordinary pages
+        self.assertEqual(self.launch("seastar", connections=600), self.expected(self.args(memory="8156M"), {}))
+        self.assertEqual(self.launch("seastar", connections=1000), self.expected(self.args(memory="12956M"), {}))
         self.assertEqual(list(self.dir.iterdir()), [])
 
     def test_refusals(self):
-        # 1024 + 12 x 1000 MiB, and 256 pages
-        self.refused("seastar needs 6768 free hugepages of 2048 kB; the host has 4700 ", "seastar", connections=1000)
+        for mtu in (2027, 9000):
+            self.refused(f"seastar runs at an MTU of up to 2026, whose frames fit one receive buffer, not {mtu}$", "seastar",
+                         mtu=mtu)
         self.refusals("seastar")
 
 
