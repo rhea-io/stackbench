@@ -97,7 +97,7 @@ An ACK is the client's message that data has arrived; it also carries the window
 
 ### F5 · Ask again when the ACK that opens the client's window is lost
 - **Problem:** if the client's window is closed, or smaller than the next segment, and the one ACK that opens it is lost, the connection stands still for good.
-- **Who meets it:** the same connections as in F1, as the client announces new room only once. In the simulation with hundreds of open requests, 25 of 40 connections lost such an ACK; 14 stood still in `ix`, none in `ix-fixed`.
+- **Who meets it:** the same connections as in F1, as the client announces new room only once. In the simulation with hundreds of open requests and answers of 100 bytes, 25 of 40 connections lost such an ACK; 14 stood still in `ix`, none in `ix-fixed`. With answers of 200 bytes, none stood still in `ix` either.
 - **Reason:** IX has a timer for this and a packet that asks, but the line that would start the timer only runs if it is running already.
 - **Change:** start it when IX has data to send and the window doesn't take it. IX's own packet with one byte does the rest.
 - **Test:** the SPDK case loses 22 such ACKs, on `ix-fixed` with and without this fix.
