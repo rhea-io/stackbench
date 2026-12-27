@@ -38,7 +38,7 @@ pub struct NetworkQueue<T: NetworkTransport> {
     /// The state machine.
     state_machine: SocketStateMachine,
     /// Underlying socket.
-    socket: T::SocketDescriptor,
+    pub(super) socket: T::SocketDescriptor,
     /// Underlying network transport.
     transport: T,
 }

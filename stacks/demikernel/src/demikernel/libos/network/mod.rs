@@ -94,6 +94,22 @@ impl NetworkLibOSWrapper {
         }
     }
 
+    #[cfg(feature = "catnip-libos")]
+    #[allow(unreachable_patterns)]
+    pub(crate) fn tcp_socket(
+        &self,
+        qd: QDesc,
+    ) -> Result<crate::inetstack::protocols::layer4::tcp::SharedTcpSocket, Fail> {
+        use crate::inetstack::protocols::layer4::Socket;
+        match self {
+            Self::Catnip(libos) => match &libos.get_shared_queue(&qd)?.socket {
+                Socket::Tcp(socket) => Ok(socket.clone()),
+                _ => Err(Fail::new(libc::ENOTSUP, "requires TCP")),
+            },
+            _ => Err(Fail::new(libc::ENOTSUP, "requires Catnip")),
+        }
+    }
+
     /// Gets the address of the peer connected to the socket.
     pub fn getpeername(&mut self, sockqd: QDesc) -> Result<SocketAddrV4, Fail> {
         match self {
@@ -114,7 +130,15 @@ impl NetworkLibOSWrapper {
             #[cfg(feature = "catnap-libos")]
             NetworkLibOSWrapper::Catnap(libos) => libos.bind(sockqd, local),
             #[cfg(feature = "catnip-libos")]
-            NetworkLibOSWrapper::Catnip(libos) => libos.bind(sockqd, local),
+            NetworkLibOSWrapper::Catnip(libos) => {
+                let local = match local {
+                    SocketAddr::V4(addr) if libos.runtime().get_queue_type(&sockqd)? == crate::QType::TcpSocket => {
+                        libos.transport().tcp_bind_address(addr)?.into()
+                    },
+                    _ => local,
+                };
+                libos.bind(sockqd, local)
+            },
         }
     }
 

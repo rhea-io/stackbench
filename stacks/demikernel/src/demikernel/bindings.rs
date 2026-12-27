@@ -262,6 +262,37 @@ pub unsafe extern "C" fn demi_connect(
     }
 }
 
+#[cfg(all(feature = "catnip-libos", target_os = "linux"))]
+#[no_mangle]
+pub extern "C" fn demi_shutdown(qd: c_int, how: c_int) -> c_int {
+    match do_syscall(|LibOS::NetworkLibOS(network)| match how {
+        libc::SHUT_WR => network.tcp_socket(qd.into())?.shutdown_write(),
+        libc::SHUT_RD | libc::SHUT_RDWR => Err(Fail::new(libc::ENOTSUP, "only write shutdown is supported")),
+        _ => Err(Fail::new(libc::EINVAL, "invalid shutdown direction")),
+    })
+    .and_then(|result| result)
+    {
+        Ok(()) => 0,
+        Err(e) => e.errno,
+    }
+}
+
+/// # Safety
+/// `qt_out` must point to writable storage for a queue token.
+#[no_mangle]
+pub unsafe extern "C" fn demi_async_close(qt_out: *mut demi_qtoken_t, qd: c_int) -> c_int {
+    if qt_out.is_null() {
+        return libc::EINVAL;
+    }
+    match do_syscall(|libos| libos.async_close(qd.into())).and_then(|result| result) {
+        Ok(qt) => {
+            unsafe { *qt_out = qt.into() };
+            0
+        },
+        Err(e) => e.errno,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn demi_close(qd: c_int) -> c_int {
     trace!("demi_close()");
@@ -647,10 +678,33 @@ pub unsafe extern "C" fn demi_sgafree(sga: *mut demi_sgarray_t) -> c_int {
     }
 }
 
+/// # Safety
+/// `size` must point to the writable length of the destination at `saddr`.
 #[allow(unused)]
 #[no_mangle]
-pub extern "C" fn demi_getsockname(qd: c_int, saddr: *mut sockaddr, size: *mut Socklen) -> c_int {
-    // TODO: Implement this system call.
+pub unsafe extern "C" fn demi_getsockname(qd: c_int, saddr: *mut sockaddr, size: *mut Socklen) -> c_int {
+    #[cfg(feature = "catnip-libos")]
+    {
+        if saddr.is_null() || size.is_null() {
+            return libc::EINVAL;
+        }
+        let result = do_syscall(|LibOS::NetworkLibOS(network)| network.tcp_socket(qd.into()));
+        let socket = match result.and_then(|result| result) {
+            Ok(socket) => socket,
+            Err(e) => return e.errno,
+        };
+        let local = socket
+            .local()
+            .unwrap_or_else(|| std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0));
+        let addr = socketaddrv4_to_sockaddr(&local);
+        let len = mem::size_of::<SockAddrIn>();
+        unsafe {
+            ptr::copy_nonoverlapping(ptr::addr_of!(addr).cast::<u8>(), saddr.cast(), len.min(*size as usize));
+            *size = len as Socklen;
+        }
+        0
+    }
+    #[cfg(not(feature = "catnip-libos"))]
     libc::ENOSYS
 }
 

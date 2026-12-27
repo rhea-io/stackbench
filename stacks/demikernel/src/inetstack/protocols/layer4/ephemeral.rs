@@ -64,6 +64,14 @@ impl EphemeralPorts {
         port_number >= self.range_min
     }
 
+    #[cfg(feature = "catnip-libos")]
+    pub(super) fn next_available(&self) -> Result<u16, Fail> {
+        self.port_numbers.front().copied().ok_or(Fail::new(
+            libc::EADDRINUSE,
+            "all port numbers in the ephemeral range are currently in use",
+        ))
+    }
+
     // Any port number will be allocated.
     pub fn alloc(&mut self) -> Result<u16, Fail> {
         self.port_numbers.pop_front().ok_or(Fail::new(

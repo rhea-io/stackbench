@@ -218,6 +218,13 @@ impl SharedTcpSocket {
         }
     }
 
+    pub fn shutdown_write(&mut self) -> Result<(), Fail> {
+        match self.state {
+            SocketState::Established(ref mut socket) => socket.shutdown_write(),
+            _ => Err(Fail::new(libc::ENOTCONN, "socket is not connected")),
+        }
+    }
+
     pub async fn close(&mut self) -> Result<Option<SocketId>, Fail> {
         match self.state {
             // Closing an active socket.

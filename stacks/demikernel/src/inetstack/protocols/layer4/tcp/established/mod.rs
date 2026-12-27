@@ -193,13 +193,37 @@ impl SharedEstablishedSocket {
         Receiver::receive(&mut self.control_block, &mut layer3_endpoint, tcp_hdr, buf, now);
     }
 
+    // The socket adapter drains its outstanding pushes before requesting SHUT_WR.
+    // Leave the queue open so current and future pops can still receive data.
+    pub fn shutdown_write(&mut self) -> Result<(), Fail> {
+        self.control_block.state = match self.control_block.state {
+            State::Established => State::FinWait1,
+            State::CloseWait => State::LastAck,
+            State::Closed if !self.control_block.sender.fin_acked() => {
+                return Err(Fail::new(libc::ENOTCONN, "connection closed"));
+            },
+            _ => return Ok(()),
+        };
+        let now = self.runtime.now();
+        let mut layer3_endpoint = self.layer3_endpoint.clone();
+        Sender::send_fin(&mut self.control_block, &mut layer3_endpoint, now)
+    }
+
     // This coroutine runs the close protocol.
     pub async fn close(&mut self) -> Result<(), Fail> {
         // Assert we are in a valid state and move to new state.
         match self.control_block.state {
             State::Established => self.local_close().await,
             State::CloseWait => self.remote_already_closed().await,
-            _ => {
+            // SHUT_WR has already sent FIN. Complete the existing exchange exactly once.
+            State::FinWait1 | State::FinWait2 | State::Closing | State::TimeWait => {
+                self.control_block.sender.wait_for_ack().await?;
+                self.control_block.receiver.wait_for_fin().await?;
+                self.time_wait().await
+            },
+            State::LastAck => self.control_block.sender.wait_for_ack().await,
+            State::Closed if self.control_block.sender.fin_acked() => Ok(()),
+            State::Closed => {
                 let cause = "socket is already closing";
                 error!("close(): {}", cause);
                 Err(Fail::new(libc::EBADF, cause))
@@ -228,7 +252,10 @@ impl SharedEstablishedSocket {
         result1?;
         result2?;
 
-        // 3. TIMED_WAIT
+        self.time_wait().await
+    }
+
+    async fn time_wait(&mut self) -> Result<(), Fail> {
         debug_assert_eq!(self.control_block.state, State::TimeWait);
         trace!("socket options: {:?}", self.control_block.socket_options.get_linger());
         let timeout = self.control_block.socket_options.get_linger().unwrap_or(MSL * 2);

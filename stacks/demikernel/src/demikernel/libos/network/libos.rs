@@ -543,7 +543,7 @@ impl<T: NetworkTransport> SharedNetworkLibOS<T> {
 
     /// This function gets a shared queue reference out of the I/O queue table. The type if a ref counted pointer to the
     /// queue itself.
-    fn get_shared_queue(&self, qd: &QDesc) -> Result<SharedNetworkQueue<T>, Fail> {
+    pub(super) fn get_shared_queue(&self, qd: &QDesc) -> Result<SharedNetworkQueue<T>, Fail> {
         self.runtime.get_shared_queue::<SharedNetworkQueue<T>>(qd)
     }
 

@@ -236,7 +236,9 @@ impl Sender {
         bufs: ArrayVec<DemiBuffer, MAX_BATCH_SIZE_NUM_PACKETS>,
     ) -> Result<(), Fail> {
         // If the user is done sending (i.e. has called close on this connection), then they shouldn't be sending.
-        debug_assert!(cb.sender.fin_seq_no.is_none());
+        if cb.sender.fin_seq_no.is_some() {
+            return Err(Fail::new(libc::EPIPE, "socket is shut down for writing"));
+        }
 
         if let Some(limit) = cb.tcp_config.get_send_buffer_size() {
             // Count both unsent and unacknowledged data. An empty push sends FIN.
@@ -254,8 +256,6 @@ impl Sender {
         // Check if closing the socket and sending FIN.
         if bufs.is_empty() {
             // We can always send the FIN immediately.
-            cb.sender.fin_seq_no = Some(cb.sender.unsent_next_seq_no);
-            cb.sender.unsent_next_seq_no = cb.sender.unsent_next_seq_no + 1.into();
             Self::send_fin(cb, layer3_endpoint, runtime.now())?;
         } else {
             for mut buf in bufs.into_iter() {
@@ -274,10 +274,16 @@ impl Sender {
             trace!("push(): total unacked segments={:?}", cb.sender.unacked_queue.len());
         }
 
-        // Wait until the sequnce number of the pushed buffer is acknowledged.
-        let mut send_unacked_watched = cb.sender.send_unacked.clone();
-        let ack_seq_no = cb.sender.unsent_next_seq_no;
-        debug_assert!(send_unacked_watched.get() < ack_seq_no);
+        cb.sender.wait_for_ack().await
+    }
+
+    pub(super) fn fin_acked(&self) -> bool {
+        self.fin_seq_no.is_some_and(|fin| self.send_unacked.get() > fin)
+    }
+
+    pub(super) async fn wait_for_ack(&self) -> Result<(), Fail> {
+        let mut send_unacked_watched = self.send_unacked.clone();
+        let ack_seq_no = self.unsent_next_seq_no;
         while send_unacked_watched.get() < ack_seq_no {
             send_unacked_watched.wait_for_change(None).await?;
         }
@@ -296,8 +302,13 @@ impl Sender {
         }
     }
 
-    fn send_fin(cb: &mut ControlBlock, layer3_endpoint: &mut SharedLayer3Endpoint, now: Instant) -> Result<(), Fail> {
-        debug_assert!(cb.sender.fin_seq_no.is_some());
+    pub(super) fn send_fin(
+        cb: &mut ControlBlock,
+        layer3_endpoint: &mut SharedLayer3Endpoint,
+        now: Instant,
+    ) -> Result<(), Fail> {
+        cb.sender.fin_seq_no = Some(cb.sender.unsent_next_seq_no);
+        cb.sender.unsent_next_seq_no = cb.sender.unsent_next_seq_no + 1.into();
 
         let mut header = Self::tcp_header(cb, cb.sender.fin_seq_no);
         header.fin = true;

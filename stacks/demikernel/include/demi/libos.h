@@ -101,6 +101,16 @@ extern "C"
      */
     extern int demi_close(_In_ int qd);
 
+    /* Submit a close without blocking the thread driving all the other sockets. */
+    extern int demi_async_close(_Out_ demi_qtoken_t *qt_out, _In_ int qd);
+
+    /* Stop writing on a Catnip TCP connection, keeping the read side open. */
+    extern int demi_shutdown(_In_ int qd, _In_ int how);
+
+    /* Catnip TCP/IPv4 local endpoint. Return the full size even for a short buffer. */
+    extern int demi_getsockname(_In_ int qd, _Out_writes_to_(*addrlen, *addrlen) struct sockaddr *addr,
+                               _Inout_ socklen_t *addrlen);
+
     /**
      * @brief Asynchronously pushes a scatter-gather array to an I/O queue.
      *

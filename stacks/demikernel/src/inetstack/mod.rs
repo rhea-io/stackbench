@@ -87,6 +87,11 @@ impl SharedInetStack {
         Ok(me)
     }
 
+    #[cfg(feature = "catnip-libos")]
+    pub(crate) fn tcp_bind_address(&self, local: SocketAddrV4) -> Result<SocketAddrV4, Fail> {
+        self.layer4_endpoint.tcp_bind_address(local)
+    }
+
     /// Scheduler will run all futures that are ready to make progress.
     /// Then ask the runtime to receive new data which we will forward to the engine to parse and
     /// route to the correct protocol.

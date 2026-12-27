@@ -85,6 +85,19 @@ impl Peer {
         })
     }
 
+    // Catnip owns one IPv4 address. Resolve wildcards before the normal bind
+    // checks and let bind reserve the chosen port exactly once.
+    #[cfg(feature = "catnip-libos")]
+    pub(crate) fn tcp_bind_address(&self, mut local: SocketAddrV4) -> Result<SocketAddrV4, Fail> {
+        if local.ip().is_unspecified() {
+            local.set_ip(self.layer3_endpoint.get_local_addr());
+        }
+        if local.port() == 0 {
+            local.set_port(self.ephemeral_ports.next_available()?);
+        }
+        Ok(local)
+    }
+
     pub fn poll_once(&mut self) {
         timer!("inetstack::layer4::poll_once");
         match self.layer3_endpoint.receive() {
