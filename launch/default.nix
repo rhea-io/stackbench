@@ -14,8 +14,9 @@ let
     (lib.attrNames (builtins.readDir ./.));
   applications = named "app_";
   stacks = named "stack_" ++ fixedNames;
-  # The applications of a stack that doesn't serve every one yet.
-  only = { rdma = [ "masstree" ]; };
+  # The applications of a stack that doesn't serve every one. SPDK's first write of 128 KiB ends Demikernel's process
+  # (stacks/demikernel/CHANGES.md); its repaired version has a name of its own here.
+  only = { rdma = [ "masstree" ]; demikernel = [ "h2o" "knot" "masstree" "memcached" ]; };
 
   source = lib.fileset.toSource {
     root = ./..;
