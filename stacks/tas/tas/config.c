@@ -38,6 +38,8 @@ enum cfg_params {
   CP_SHM_LEN,
   CP_NIC_RX_LEN,
   CP_NIC_TX_LEN,
+  CP_NIC_RX_DESCRIPTOR,
+  CP_NIC_TX_DESCRIPTOR,
   CP_APP_KIN_LEN,
   CP_APP_KOUT_LEN,
   CP_ARP_TO,
@@ -93,6 +95,12 @@ static struct option opts[] = {
     { .name = "nic-tx-len",
       .has_arg = required_argument,
       .val = CP_NIC_TX_LEN },
+    { .name = "nic-rx-descriptor",
+      .has_arg = required_argument,
+      .val = CP_NIC_RX_DESCRIPTOR },
+    { .name = "nic-tx-descriptor",
+      .has_arg = required_argument,
+      .val = CP_NIC_TX_DESCRIPTOR },
     { .name = "app-kin-len",
       .has_arg = required_argument,
       .val = CP_APP_KIN_LEN },
@@ -264,6 +272,18 @@ int config_parse(struct configuration *c, int argc, char *argv[])
       case CP_NIC_TX_LEN:
         if (parse_int64(optarg, &c->nic_tx_len) != 0) {
           fprintf(stderr, "nic tx len parsing failed\n");
+          goto failed;
+        }
+        break;
+      case CP_NIC_RX_DESCRIPTOR:
+        if (parse_int32(optarg, &c->nix_rx_descriptor) != 0) {
+          fprintf(stderr, "nic rx descriptor parsing failed\n");
+          goto failed;
+        }
+        break;
+      case CP_NIC_TX_DESCRIPTOR:
+        if (parse_int32(optarg, &c->nix_tx_descriptor) != 0) {
+          fprintf(stderr, "nic tx descriptor parsing failed\n");
           goto failed;
         }
         break;
@@ -555,6 +575,8 @@ static int config_defaults(struct configuration *c, char *progname)
   c->shm_len = 1024 * 1024 * 1024;
   c->nic_rx_len = 16 * 1024;
   c->nic_tx_len = 16 * 1024;
+  c->nix_rx_descriptor = 256;
+  c->nix_tx_descriptor = 128;
   c->app_kin_len = 1024 * 1024;
   c->app_kout_len = 1024 * 1024;
   c->arp_to = 500;

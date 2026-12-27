@@ -42,10 +42,8 @@
 #include <tas_memif.h>
 #include "internal.h"
 
-#define PERTHREAD_MBUFS 2048
+#define PERTHREAD_MBUFS (2 * (config.nix_rx_descriptor + config.nix_tx_descriptor))
 #define MBUF_SIZE (BUFFER_SIZE + sizeof(struct rte_mbuf) + RTE_PKTMBUF_HEADROOM)
-#define RX_DESCRIPTORS 256
-#define TX_DESCRIPTORS 128
 
 uint8_t net_port_id = 0;
 static struct rte_eth_conf port_conf = {
@@ -225,7 +223,7 @@ int network_thread_init(struct dataplane_context *ctx)
   /* initialize tx queue */
   t->queue_id = ctx->id;
   rte_spinlock_lock(&initlock);
-  ret = rte_eth_tx_queue_setup(net_port_id, t->queue_id, TX_DESCRIPTORS,
+  ret = rte_eth_tx_queue_setup(net_port_id, t->queue_id, config.nix_tx_descriptor,
           rte_socket_id(), &eth_devinfo.default_txconf);
   rte_spinlock_unlock(&initlock);
   if (ret != 0) {
@@ -240,7 +238,7 @@ int network_thread_init(struct dataplane_context *ctx)
   /* initialize rx queue */
   t->queue_id = ctx->id;
   rte_spinlock_lock(&initlock);
-  ret = rte_eth_rx_queue_setup(net_port_id, t->queue_id, RX_DESCRIPTORS,
+  ret = rte_eth_rx_queue_setup(net_port_id, t->queue_id, config.nix_rx_descriptor,
           rte_socket_id(), &eth_devinfo.default_rxconf, t->pool);
   rte_spinlock_unlock(&initlock);
   if (ret != 0) {
@@ -482,7 +480,10 @@ error_exit:
  */
 static int reta_mlx5_resize(void)
 {
-  if (!strcmp(eth_devinfo.driver_name, "net_mlx5")) {
+  /* the mlx5 PMD's names (DPDK drivers/common/mlx5/mlx5_common.h): a PCI
+   * device's, and a sub-function's on the auxiliary bus */
+  if (!strcmp(eth_devinfo.driver_name, "mlx5_pci") ||
+      !strcmp(eth_devinfo.driver_name, "mlx5_auxiliary")) {
     /* for mlx5 we can increase the size with a call to
      * rte_eth_dev_rss_reta_update with the target size, so just up the
      * reta_sizeo in devinfo so that the reta_setup() call increases it.

@@ -47,6 +47,10 @@ struct configuration {
   uint64_t nic_rx_len;
   /** Kernel nic transmit queue length. */
   uint64_t nic_tx_len;
+  /** NIC RX descriptor */
+  uint32_t nix_rx_descriptor;
+  /** NIC TX descriptor */
+  uint32_t nix_tx_descriptor;
   /** App context -> kernel queue length. */
   uint64_t app_kin_len;
   /** App context <- kernel queue length. */
