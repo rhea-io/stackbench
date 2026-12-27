@@ -6,7 +6,7 @@
 #include <mtcp_api.h>
 
 #include "debug.h"
-// #include "rep.h"
+#include "rep.h"
 #include "ring_buffer.h"
 
 #ifndef TRUE
@@ -25,10 +25,10 @@
 #define MIN(a, b) ((a)<(b)?(a):(b))
 
 /*----------------------------------------------------------------------------*/
-struct ring_buffer
+struct ring_buffer 
 {
-	char* head; // pointer to the head
-	char* data; // pointer to the buffered data
+	u_char* head; // pointer to the head
+	u_char* data; // pointer to the buffered data
 
 	int tot_size; // size of buffer
 	int data_size; // length of data
@@ -36,8 +36,8 @@ struct ring_buffer
 
 };
 /*----------------------------------------------------------------------------*/
-ring_buffer*
-InitBuffer(int size)
+ring_buffer* 
+InitBuffer(int size) 
 {
 	ring_buffer* r_buff = calloc (1, sizeof(ring_buffer));
 	r_buff->head = malloc(size);
@@ -46,25 +46,25 @@ InitBuffer(int size)
 	return r_buff;
 }
 /*----------------------------------------------------------------------------*/
-int GetTotSizeRBuffer(ring_buffer* r_buff)
+int GetTotSizeRBuffer(ring_buffer* r_buff) 
 {
 	return  r_buff->tot_size;
 }
 /*----------------------------------------------------------------------------*/
-int GetDataSizeRBuffer(ring_buffer* r_buff)
+int GetDataSizeRBuffer(ring_buffer* r_buff) 
 {
 	return  r_buff->data_size;
 }
 /*----------------------------------------------------------------------------*/
-int GetCumSizeRBuffer(ring_buffer* r_buff)
+int GetCumSizeRBuffer(ring_buffer* r_buff) 
 {
 	return  r_buff->cum_size;
 }
 /*----------------------------------------------------------------------------*/
-int GetRemainBufferSize(ring_buffer *r_buff)
+int GetRemainBufferSize(ring_buffer *r_buff) 
 {
 	assert(r_buff->head <= r_buff->data);
-
+	
 	int data_offset = r_buff->data - r_buff->head;
 	assert (data_offset <= r_buff->tot_size - 1);
 
@@ -79,35 +79,35 @@ int GetRemainBufferSize(ring_buffer *r_buff)
 }
 /*----------------------------------------------------------------------------*/
 int CheckAvailableSize(ring_buffer *r_buff, int size)
-{
+{	
 	int remain_size = GetRemainBufferSize(r_buff);
 	if (remain_size < size)
 		return FALSE;
-	else
+	else 
 		return TRUE;
 }
 /*----------------------------------------------------------------------------*/
-char* GetDataPoint(ring_buffer* r_buff)
+u_char* GetDataPoint(ring_buffer* r_buff) 
 {
 	return r_buff->data;
 }
 /*----------------------------------------------------------------------------*/
-char* GetInputPoint(ring_buffer *r_buff)
+u_char* GetInputPoint(ring_buffer *r_buff) 
 {
 	assert(r_buff->data_size <= r_buff->tot_size);
 	return r_buff->data + r_buff->data_size;
 }
 /*----------------------------------------------------------------------------*/
-int RemoveDataFromBuffer(ring_buffer* r_buff, int size)
+int RemoveDataFromBuffer(ring_buffer* r_buff, int size) 
 {
 	if (size < 0)
 		return -1;
 
 	if (size > r_buff->data_size)
 		return -1;
-
+	
 	r_buff->data_size -= size;
-
+	
 	if (r_buff->data_size == 0)
 		r_buff->data = r_buff->head;
 	else
@@ -124,10 +124,10 @@ int AddDataLen(ring_buffer *r_buff, int size)
 	return r_buff->data_size;
 }
 /*----------------------------------------------------------------------------*/
-int CopyData(ring_buffer *dest_buff, ring_buffer *src_buff, int len)
+int CopyData(ring_buffer *dest_buff, ring_buffer *src_buff, int len) 
 {
 	int to_cpy;
-	char* ip;
+	u_char* ip;
 
 	// getting length to copy
 	to_cpy = GetRemainBufferSize(dest_buff);
@@ -145,12 +145,57 @@ int CopyData(ring_buffer *dest_buff, ring_buffer *src_buff, int len)
 
 	return to_cpy;
 }
+/*----------------------------------------------------------------------------*/
+int MoveToREPData(ring_buffer *dest_buff, ring_buffer *src_buff, int len)
+{
+	int to_move, ret, sum = 0;
+	u_char* ip;
+	
+	int data_size = GetDataSizeRBuffer(src_buff);
+	int remain_size = GetRemainBufferSize(dest_buff);
 
+	if (len > 0)
+		data_size = MIN(data_size, len);
+
+	while (data_size > 0 && remain_size > sizeof(rephdr)) {
+		// getting length to move		
+		to_move = MIN(data_size, remain_size - sizeof(rephdr));
+		to_move = MIN(to_move, MAX_REP_LEN);
+		if (to_move <= 0)
+			return 0;
+		
+		remain_size -= sizeof(rephdr);
+		remain_size -= to_move;
+		data_size -= to_move;
+
+		ip = GetInputPoint(dest_buff);
+		
+		// create rep header  
+		rephdr rep;
+		rep.msg_type = 0x01;
+		rep.command = 0x00;
+		rep.msg_len = to_move;
+		memcpy(ip, &rep, sizeof(rephdr));
+		ip += sizeof(rephdr);
+		AddDataLen(dest_buff, sizeof(rephdr));
+		
+		// copy from src_buffer to dest_buffer
+		memcpy(ip, GetDataPoint(src_buff), to_move);
+		AddDataLen(dest_buff, to_move);
+		sum += to_move;
+
+		// remove from src_buff
+		ret = RemoveDataFromBuffer(src_buff, to_move);
+		assert(to_move == ret);
+	}
+	
+	return sum;
+}
 /*----------------------------------------------------------------------------*/
 int MoveData(ring_buffer *dest_buff, ring_buffer *src_buff, int len)
 {
 	int to_move, ret;
-	char* ip;
+	u_char* ip;
 
 	// getting length to move
 	to_move = GetDataSizeRBuffer(src_buff);
@@ -170,7 +215,7 @@ int MoveData(ring_buffer *dest_buff, ring_buffer *src_buff, int len)
 	// remove from src_buff
 	ret = RemoveDataFromBuffer(src_buff, to_move);
 	assert(to_move == ret);
-
+	
 	return ret;
 }
 /*----------------------------------------------------------------------------*/
@@ -196,8 +241,8 @@ int MtcpWriteFromBuffer(mctx_t mctx, int fid, ring_buffer *r_buff)
 int MtcpReadFromBuffer(mctx_t mctx, int fid, ring_buffer *r_buff)
 {
 	int free_len, ret;
-	char* ip;
-
+	u_char* ip;
+	
 	free_len = GetRemainBufferSize(r_buff);
 	ip = GetInputPoint(r_buff);
 

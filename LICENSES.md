@@ -36,7 +36,7 @@ Manticore Search were patches until 2026-12-21, when they went into the trees.
 | `stacks/iip` | iip-dpdk | Apache-2.0 | `LICENSE` | 2026-10-10 |
 | `stacks/iip/iip` | iip | Apache-2.0 | `LICENSE` | 2026-10-10 |
 | `stacks/ix` | IX | MIT | `LICENSE` | 2025-11-29 |
-| `stacks/mtcp` | mTCP | BSD-3-Clause | `license/mtcp.COPYING` | 2025-11-29 |
+| `stacks/mtcp` | mTCP | BSD-3-Clause | `LICENSE` | 2025-11-29 |
 | `stacks/seastar` | Seastar | Apache-2.0 | `LICENSE`, `NOTICE` | 2026-10-09 |
 | `stacks/tas` | TAS | MIT | `LICENSE` | 2025-11-29 |
 | `stacks/vpp` | FD.io VPP | Apache-2.0 | `LICENSE` | 2026-10-10 |
@@ -75,10 +75,8 @@ and so are our own new files, which are MIT.
 | | `bridge/`, `include/` (our C API) | MIT; what `bridge/lifecycle.go` quotes from gVisor's `runsc`: Apache-2.0, notice in the file |
 | `stacks/ix` | `dp/lwip/`, `inc/lwip/`, `dp/net/tcp*.c` (lwIP) | MIT AND BSD-3-Clause |
 | | `sockets/` (ours, modelled on TAS; seven files from IX) | MIT, with TAS's notice in `sockets/LICENSE` |
-| `stacks/mtcp` | `mtcp/tcp_rb_frag_queue.c`, `mtcp/tcp_sb_queue.c`, `mtcp/tcp_stream_queue.c` | BSD-3-Clause AND MIT-Click |
-| | `mtcp/libccp/` | ISC, text in `mtcp/libccp/LICENSE.md` |
-| `stacks/mtcp` | `deps/cmake/` (our CMake utilities) | MIT |
-| | `deps/cmake/test/test-dpdk/main.c` (DPDK's `helloworld`), `deps/cmake/dpdk/patches/` (patch to DPDK) | BSD-3-Clause |
+| `stacks/mtcp` | `mtcp/src/tcp_rb_frag_queue.c`, `mtcp/src/tcp_sb_queue.c`, `mtcp/src/tcp_stream_queue.c` | BSD-3-Clause AND MIT-Click |
+| | `mtcp/src/libccp/` | ISC, text in `mtcp/src/libccp/LICENSE.md` |
 | `stacks/seastar` | `include/seastar/http/mime_types.hh`, `src/http/mime_types.cc` | BSL-1.0, text in `LICENSES/BSL-1.0.txt` |
 | | `include/seastar/http/retry_strategy.hh`, `src/http/retry_strategy.cc` | LicenseRef-ScyllaDB-Source-Available-1.0, text in `LICENSES/ScyllaDB-Source-Available-1.0.md`; see the exception above |
 | `stacks/vpp` | `extras/bpf/af_xdp.bpf.c` | GPL-2.0-only OR Apache-2.0 |
@@ -128,8 +126,6 @@ or hold parts of its code.
 | `stacks/ix` | `examples/`, without `CMakeLists.txt` | `apps/` |
 | | `ix.conf.client`, `ix.conf.server` | `ix.conf.sample` |
 | | `sockets/{log.c,log.h,mem.c,mempool.c,mempool.h,syscall.h,bsyscall.h}` | `libix/`, `dp/core/log.c`, `inc/ix/log.h` |
-| `stacks/mtcp` | `mtcp/`, without `mtcp/CMakeLists.txt`, `mtcp/mtcp_signal.h`, `mtcp/equal_flow_tp.c` and `mtcp/include/equal_flow_tp.h` | upstream's `mtcp/src/`, moved |
-| | `config/mtcp_ll.conf`, `config/mtcp_ss.conf` | `config/sample_mtcp.conf` |
 | `stacks/vpp` | `src/svm/timedwait.h`, `tests/svm_fifo_peek.c` | `src/svm/queue.c`; `src/plugins/unittest/svm_fifo_test.c` |
 | `benchmarks/h2o` | `lib/common/socket/evloop/socket_mux.c.h` | `lib/common/socket/evloop/epoll.c.h` |
 | `benchmarks/haproxy/upstream` | `src/ev_mux.c` | `src/ev_epoll.c` (GPL-2.0-or-later) |

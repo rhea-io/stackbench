@@ -10,7 +10,7 @@
 ** 2. Redistributions in binary form must reproduce the above copyright
 **    notice, this list of conditions and the following disclaimer in the
 **    documentation and/or other materials provided with the distribution.
-**
+** 
 ** THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
 ** ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
 ** IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
@@ -115,7 +115,7 @@ scan_wday( char* str_wday, long* tm_wdayP )
 	sorted = 1;
 	}
     pound_case( str_wday );
-    return strlong_search(
+    return strlong_search( 
 	str_wday, wday_tab, sizeof(wday_tab)/sizeof(struct strlong), tm_wdayP );
     }
 
@@ -147,7 +147,7 @@ scan_mon( char* str_mon, long* tm_monP )
 	sorted = 1;
 	}
     pound_case( str_mon );
-    return strlong_search(
+    return strlong_search( 
 	str_mon, mon_tab, sizeof(mon_tab)/sizeof(struct strlong), tm_monP );
     }
 
@@ -171,7 +171,7 @@ tm_to_time( struct tm* tmP )
     t = ( tmP->tm_year - 70 ) * 365;
     /* Leap days for previous years. */
     t += ( tmP->tm_year - 1 - 68 ) / 4; /* -1: don't count this year */
-    /* 100-divisible year is not a leap year
+    /* 100-divisible year is not a leap year 
        400-divisible year is a leap year */
     if (tmP->tm_year > 200)
       t -= (tmP->tm_year - 1 - 100) / 100;
@@ -328,11 +328,11 @@ httpdate_to_timet( const char* str )
 	tm.tm_year += 100;
 
     t = tm_to_time( &tm );
-
+	
     return t;
 }
 
-/*
+/* 
    Convert 't' (in time_t format) into the HTTP date format
    <input parameters>
    t:      input (epoch-based time)
@@ -342,14 +342,14 @@ httpdate_to_timet( const char* str )
    <return value>
     0 : in case of successful conversion
    -1 : otherwise
-                                        by KyoungSoo Park
+                                        by KyoungSoo Park 
 */
 int
 timet_to_httpdate(time_t t, char* str, int strlen )
 {
-  static const char* day_of_week[] = {"Sun", "Mon","Tue",
+  static const char* day_of_week[] = {"Sun", "Mon","Tue", 
 									  "Wed", "Thu", "Fri", "Sat"};
-
+  
   static const char* months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
 								 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
   struct tm gm;
@@ -358,7 +358,7 @@ timet_to_httpdate(time_t t, char* str, int strlen )
 	return(-1);
 
   /* example date: "Sat, 26 Mar 2011 05:53:57 GMT" */
-  if (snprintf(str, strlen,
+  if (snprintf(str, strlen, 
 			   "%s, %02d %s %4d %02d:%02d:%02d GMT",
 			   day_of_week[gm.tm_wday],
 			   gm.tm_mday,

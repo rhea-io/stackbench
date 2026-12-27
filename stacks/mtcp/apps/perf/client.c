@@ -19,7 +19,6 @@
 
 #include <mtcp_api.h>
 #include <mtcp_epoll.h>
-
 #include "cpu.h"
 #include "rss.h"
 #include "http_parsing.h"
@@ -49,8 +48,6 @@
 #ifndef FALSE
 #define FALSE			(0)
 #endif
-
-#undef ERROR
 
 #define CONCURRENCY		1
 #define BUF_LEN 		8192
@@ -89,7 +86,7 @@ print_usage(int mode)
 }
 /*----------------------------------------------------------------------------*/
 int
-main(int argc, char **argv)
+main(int argc, char **argv) 
 {
 	int ret, i, c;
 
@@ -134,8 +131,8 @@ main(int argc, char **argv)
 		return -1;
 	}
 
-	if (strncmp(argv[1], "send", 4) == 0) {
-		if (argc < 5) {
+	if (strncmp(argv[1], "send", 4) == 0) {   
+		if (argc < 5) { 
 			print_usage(SEND_MODE);
 			return -1;
 		}
@@ -143,7 +140,7 @@ main(int argc, char **argv)
 		mode = SEND_MODE;
 		DEBUG("Send mode");
 
-		// Parse command-line args
+		// Parse command-line args 
 		daddr.sin_family = AF_INET;
 		daddr.sin_addr.s_addr = inet_addr(argv[2]);;
 		daddr.sin_port = htons(atoi(argv[3]));
@@ -154,20 +151,20 @@ main(int argc, char **argv)
 			print_usage(WAIT_MODE);
 			return -1;
 		}
-
+		
 		mode = WAIT_MODE;
 		DEBUG("Wait mode");
-
+		
 		saddr.sin_family = AF_INET;
 		saddr.sin_addr.s_addr = inet_addr(argv[2]);
 		saddr.sin_port = htons(atoi(argv[3]));
 		sec_to_send = atoi(argv[4]);
-
+		
 	} else {
 		ERROR("Unknown mode \"%s\"", argv[1]);
 		print_usage(0);
 	}
-
+	
 	if (mode == 0) {
 		return -1;
 	}
@@ -182,7 +179,7 @@ main(int argc, char **argv)
 
 	// Init mtcp
 	DEBUG("Initializing mtcp...\n");
-	if (mtcp_init("client.conf", NULL, NULL)) {
+	if (mtcp_init("client.conf")) {
 		ERROR("Failed to initialize mtcp.\n");
 		return -1;
 	}
@@ -301,10 +298,6 @@ end_wait_loop:
 				return -1;
 			}
 		}
-
-		ev.events = MTCP_EPOLLIN | MTCP_EPOLLOUT;
-		mtcp_epoll_ctl(mctx, ep_id, MTCP_EPOLL_CTL_MOD, sockfd, &ev);
-
 		DEBUG("Connection created.");
 	}
 
@@ -316,13 +309,18 @@ end_wait_loop:
 
 	while (1) {
 		wrote = mtcp_write(ctx->mctx, sockfd, buf, BUF_LEN);
+		bytes_sent += wrote;
 		if (wrote > 0) {
-			bytes_sent += wrote;
 			gettimeofday(&t1, NULL);
 			break;
 		}
 	}
 
+	//ev.events = MTCP_EPOLLIN | MTCP_EPOLLOUT;
+	//mtcp_epoll_ctl(mctx, ep_id, MTCP_EPOLL_CTL_ADD, sockfd, &ev);
+	//
+
+    
 	while (1) { // check time
 		events_ready = mtcp_epoll_wait(ctx->mctx, ep_id, events, mcfg.max_num_buffers, -1);
 		for (int i = 0; i < events_ready; i++) {
@@ -333,7 +331,7 @@ end_wait_loop:
 					continue;
 				} else {
 					DEBUG("Got FIN-ACK from receiver (%d bytes): %s", read, rcvbuf);
-					goto stop_timer;
+					goto stop_timer; 
 				}
 			} else if (events[i].events == MTCP_EPOLLOUT) {
 				//if (bytes_sent < sec_to_send) {
@@ -341,12 +339,11 @@ end_wait_loop:
 				if (now.tv_sec < end_time) {
 					wrote = mtcp_write(ctx->mctx, sockfd, buf, BUF_LEN);
 					bytes_sent += wrote;
-					// DEBUG("wrote %d, total %d", wrote, bytes_sent);
+					//DEBUG("wrote %d, total %d", wrote, bytes_sent);
 				} else if (!sent_close) {
 					memset(buf, 0x96, sizeof(char) * BUF_LEN);
 					mtcp_write(ctx->mctx, sockfd, buf, 1);
-					DEBUG("Done writing... waiting for FIN-ACK");
-					mtcp_close(ctx->mctx, sockfd);
+					DEBUG("Done writing... waiting for FIN-ACK");  
 					sent_close = 1;
 				}
 			}
@@ -374,5 +371,3 @@ stop_timer:
 
 	return 0;
 }
-
-#undef ERROR

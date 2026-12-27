@@ -32,7 +32,7 @@
 
 #endif /* DBGMSG */
 
-#ifdef INFO
+#ifdef INFO                       
 
 #define TRACE_INFO(f, m...) {                                         \
 	fprintf(stdout, "[%10s:%4d] " f,__FUNCTION__, __LINE__, ##m);    \

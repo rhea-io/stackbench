@@ -9,14 +9,14 @@
 
 //static int num_queue = 4;
 
-/*-------------------------------------------------------------*/
-static void
+/*-------------------------------------------------------------*/ 
+static void 
 BuildKeyCache(uint32_t *cache, int cache_len)
 {
 #define NBBY 8 /* number of bits per byte */
 
 	// 16bit test set
-/*
+/*	
 	static const uint8_t key[] = {
 		 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
 		 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
@@ -24,7 +24,7 @@ BuildKeyCache(uint32_t *cache, int cache_len)
 		 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
 		 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00
 	};
-*/
+*/	
     /*
 	static const uint8_t key[] = {
 		 0x6d, 0x5a, 0x6d, 0x5a, 0x6d, 0x5a, 0x6d, 0x5a,
@@ -46,7 +46,7 @@ BuildKeyCache(uint32_t *cache, int cache_len)
 	*/
 
 	// 32bit test set
-	/*
+	/*	
 	static const uint8_t key[] = {
 		 0x6d, 0x5a, 0x56, 0x25, 0x6d, 0x5a, 0x56, 0x25,
 		 0x6d, 0x5a, 0x56, 0x25, 0x6d, 0x5a, 0x56, 0x25,
@@ -103,8 +103,8 @@ BuildKeyCache(uint32_t *cache, int cache_len)
 	}
 
 }
-/*-------------------------------------------------------------*/
-static uint32_t
+/*-------------------------------------------------------------*/ 
+static uint32_t 
 GetRSSHash(in_addr_t sip, in_addr_t dip, in_port_t sp, in_port_t dp)
 {
 #define MSB32 0x80000000
@@ -115,7 +115,7 @@ GetRSSHash(in_addr_t sip, in_addr_t dip, in_port_t sp, in_port_t dp)
 	int i;
 	static int first = 1;
 	static uint32_t key_cache[KEY_CACHE_LEN] = {0};
-
+	
 	if (first) {
 		BuildKeyCache(key_cache, KEY_CACHE_LEN);
 		first = 0;
@@ -143,15 +143,15 @@ GetRSSHash(in_addr_t sip, in_addr_t dip, in_port_t sp, in_port_t dp)
 	}
 	return res;
 }
-/*-------------------------------------------------------------------*/
+/*-------------------------------------------------------------------*/ 
 /* RSS redirection table is in the little endian byte order (intel)  */
 /*                                                                   */
 /* idx: 0 1 2 3 | 4 5 6 7 | 8 9 10 11 | 12 13 14 15 | 16 17 18 19 ...*/
 /* val: 3 2 1 0 | 7 6 5 4 | 11 10 9 8 | 15 14 13 12 | 19 18 17 16 ...*/
 /* qid = val % num_queues */
-/*-------------------------------------------------------------------*/
+/*-------------------------------------------------------------------*/ 
 int
-GetRSSCPUCore(in_addr_t sip, in_addr_t dip,
+GetRSSCPUCore(in_addr_t sip, in_addr_t dip, 
 			  in_port_t sp, in_port_t dp, int num_queues)
 {
 	#define RSS_BIT_MASK 0x0000007F
@@ -164,27 +164,27 @@ GetRSSCPUCore(in_addr_t sip, in_addr_t dip,
 
 }
 #if _TEST_RSS_
-/*-------------------------------------------------------------*/
+/*-------------------------------------------------------------*/ 
 static void
 VerifyRSSHash(void)
 {
 	 in_addr_t faddr, laddr;
 	 in_port_t fport, lport;
-	 char *src[]  = {"66.9.149.187",
-					 "199.92.111.2",
-					 "24.19.198.95",
-					 "38.27.205.30",
+	 char *src[]  = {"66.9.149.187", 
+					 "199.92.111.2", 
+					 "24.19.198.95", 
+					 "38.27.205.30", 
 					 "153.39.163.191"};
-	 char *dest[] = {"161.142.100.80",
+	 char *dest[] = {"161.142.100.80", 
 					 "65.69.140.83",
-					 "12.22.207.184",
-					 "209.142.163.6",
+					 "12.22.207.184", 
+					 "209.142.163.6", 
 					 "202.188.127.2"};
 	 in_port_t src_port[]  = {2794, 14230, 12898, 48228, 44251};
 	 in_port_t dest_port[] = {1766, 4739, 38024, 2217, 1303};
-	 uint32_t correct_hash[] = {0x51ccc178,
-				    0xc626b0ea,
-				    0x5c2b394a,
+	 uint32_t correct_hash[] = {0x51ccc178, 
+				    0xc626b0ea, 
+				    0x5c2b394a, 
 				    0xafc7327f,
 				    0x10e828a2};
 	 int i;
@@ -193,10 +193,10 @@ VerifyRSSHash(void)
 	  * RSS hash calculation verification example is from
 	  * http://msdn.microsoft.com/en-us/library/ff571021%28v=vs.85%29.aspx
 	  */
-
+	 
 	 for (i = 0; i < 5; i++) {
 		 struct in_addr addr;
-
+		 
 		 if (inet_aton(src[i], &addr) == 0) {
 			 fprintf(stderr, "inet_aton error\n");
 			 exit(-1);
@@ -208,7 +208,7 @@ VerifyRSSHash(void)
 			 exit(-1);
 		 }
 		 laddr = ntohl(addr.s_addr);
-
+		 
 		 fport = src_port[i];
 		 lport = dest_port[i];
 
@@ -242,7 +242,7 @@ CheckRSSHash(int cnt, const char* src_ip, const char* dest_ip, int32_t src_port,
 	 }
 
 	 printf("src\tdest\tqueue_idx\n");
-
+	
 	 for( i =0; i < cnt; i++){
 		// Only generate src/dest address when no address specified
                 if (src_ip == NULL) {
@@ -255,7 +255,7 @@ CheckRSSHash(int cnt, const char* src_ip, const char* dest_ip, int32_t src_port,
                 } else {
                     if (inet_aton(dest_ip, &daddr) == 0) daddr.s_addr = (in_addr_t) myrand();
                 }
-
+		
 		int32_t ports = (int32_t) myrand();
                 if (src_port > 0) {
                     sport = htons(src_port);
@@ -267,14 +267,14 @@ CheckRSSHash(int cnt, const char* src_ip, const char* dest_ip, int32_t src_port,
                 } else {
                     dport = ports >> 16;
                 }
-
+		
 		//get rss hash
 		queue_idx = GetRSSCPUCore(saddr.s_addr, daddr.s_addr, sport, dport, num_queue);
 		//create logs
 		strncpy(saddr_str, inet_ntoa(saddr), 15);
 		strncpy(daddr_str, inet_ntoa(daddr), 15);
 		printf("%15s:%5d\t%15s:%5d\t%d\n", saddr_str, ntohs(sport), daddr_str, ntohs(dport), queue_idx);
-
+		
 		queue_idx = GetRSSCPUCore(daddr.s_addr, saddr.s_addr, dport, sport, num_queue);
 		printf("%15s:%5d\t%15s:%5d\t%d\n", daddr_str, ntohs(dport), saddr_str, ntohs(sport), queue_idx);
 
@@ -290,7 +290,7 @@ CheckRSSHash(int cnt, const char* src_ip, const char* dest_ip, int32_t src_port,
 
 }
 
-void
+void 
 print_usage(int argc, char** argv){
 	printf("Usage: %s -c number_of_test_ip [options]\n", argv[0]);
         printf("Options:\n");
@@ -304,7 +304,7 @@ print_usage(int argc, char** argv){
 }
 
 /*-------------------------------------------------------------*/
-int
+int 
 main(int argc, char** argv)
 {
         int opt;
@@ -344,7 +344,7 @@ main(int argc, char** argv)
         // Test configuration:
         // 10.10.4.11:X (rock5) -> 10.10.2.10:80 (rock4)
 	CheckRSSHash(cnt, srcIP, destIP, sport, dport);
-
+	
         if (srcIP) free(srcIP);
         if (destIP) free(destIP);
 	return 0;

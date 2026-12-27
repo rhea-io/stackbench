@@ -1,7 +1,7 @@
-#define _GNU_SOURCE
+#define _GNU_SOURCE             
 #include <sched.h>
 #include <unistd.h>
-#include <sys/types.h>
+#include <sys/types.h>          
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -17,24 +17,24 @@
 #include "netlib.h"
 
 /*----------------------------------------------------------------------------*/
-int
+int 
 GetNumCPUCores(void)
 {
 	return (int)sysconf(_SC_NPROCESSORS_ONLN);
 }
 /*----------------------------------------------------------------------------*/
-int
+int 
 AffinitizeThreadToCore(int core)
 {
 	cpu_set_t *cmask;
 	int n, ret;
-
+				    
     n = sysconf(_SC_NPROCESSORS_ONLN);
 
 	if (core < 0 || core >= n) {
 		fprintf(stderr, "%d: invalid CPU number.\n", core);
 		return -1;
-	}
+	}   
 
 	cmask = CPU_ALLOC(n);
 	if (cmask == NULL) {
@@ -51,7 +51,7 @@ AffinitizeThreadToCore(int core)
 	return ret;
 }
 /*----------------------------------------------------------------------------*/
-int
+int 
 CreateServerSocket(int port, int isNonBlocking)
 {
 	int s;
@@ -67,14 +67,14 @@ CreateServerSocket(int port, int isNonBlocking)
 
 	/* don't linger on close */
 	doLinger.l_onoff = doLinger.l_linger = 0;
-	if (setsockopt(s, SOL_SOCKET, SO_LINGER,
+	if (setsockopt(s, SOL_SOCKET, SO_LINGER, 
 				   &doLinger, sizeof(doLinger)) == -1) {
 		close(s);
 		return(-1);
 	}
 
 	/* reuse addresses */
-	if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR,
+	if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR, 
 				   &doReuse, sizeof(doReuse)) == -1) {
 		close(s);
 		return(-1);
@@ -95,7 +95,7 @@ CreateServerSocket(int port, int isNonBlocking)
 	addr.sin_addr.s_addr = htonl(INADDR_ANY);
 	addr.sin_port = htons(port);
 	if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-		fprintf(stderr, "bind() failed, errno=%d msg=%s\n",
+		fprintf(stderr, "bind() failed, errno=%d msg=%s\n", 
 				errno, strerror(errno));
 		close(s);
 		return(-1);
@@ -124,14 +124,14 @@ CreateConnectionSocket(in_addr_t netAddr, int portNum, int nonBlocking)
 
   /* don't linger on close */
   doLinger.l_onoff = doLinger.l_linger = 0;
-  if (setsockopt(fd, SOL_SOCKET, SO_LINGER,
+  if (setsockopt(fd, SOL_SOCKET, SO_LINGER, 
 				 &doLinger, sizeof(doLinger)) == -1) {
 	  close(fd);
 	  return(-1);
   }
-
+  
   /* reuse addresses */
-  if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR,
+  if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, 
 				 &doReuse, sizeof(doReuse)) == -1) {
 	  close(fd);
 	  return(-1);
@@ -148,12 +148,12 @@ CreateConnectionSocket(in_addr_t netAddr, int portNum, int nonBlocking)
   saddr.sin_family = AF_INET;
   saddr.sin_addr.s_addr = netAddr;
   saddr.sin_port = htons(portNum);
-
-  if (connect(fd, (struct sockaddr *) &saddr,
+  
+  if (connect(fd, (struct sockaddr *) &saddr, 
 			  sizeof(struct sockaddr_in)) < 0) {
     if (errno == EINPROGRESS)
 		return(fd);
-	fprintf(stderr, "failed connecting socket addr=%s port %d - errno %d\n",
+	fprintf(stderr, "failed connecting socket addr=%s port %d - errno %d\n", 
 			inet_ntoa(saddr.sin_addr), portNum, errno);
     close(fd);
     return(-1);
@@ -186,7 +186,7 @@ ParseOptions(int argc, const char** argv, struct Options* ops)
 	}
 }
 /*----------------------------------------------------------------------------*/
-void
+void 
 PrintOptions(const struct Options* ops, int printVal)
 {
 	int i;
@@ -199,7 +199,7 @@ PrintOptions(const struct Options* ops, int printVal)
 		printf("Here is the list of allowable options:\n");
 	}
 	for (i = 0; ops[i].op_name; i++) {
-		printf("%s: %s\n",
+		printf("%s: %s\n", 
 			   ops[i].op_name, printVal? *ops[i].op_varptr:ops[i].op_comment);
 	}
 }
@@ -209,7 +209,7 @@ GetHeaderString(const char *buf, const char* header, int hdrsize)
 {
 #define SKIP_SPACE(x) while ((*(x)) && isspace((*(x)))) (x)++;
 	char *temp = strstr(buf, header);
-
+	
 	if (temp) {
 		temp += hdrsize;
 		SKIP_SPACE(temp);

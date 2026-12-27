@@ -3,11 +3,11 @@ Throughput Measurement Application
 
 As the name suggests, this application is an iperf-like application which
 attempts to measure throughput with mTCP by measuring the time it takes to
-complete a bulk transfer.
+complete a bulk transfer. 
 
 The client uses mTCP sockets, while the receiver is written in Python using
 traditional sockets so that it can be run on a machine that does not have
-DPDK/mTCP installed.
+DPDK/mTCP installed. 
 
 The traffic always flows from client to receiver, but there are two different
 modes that allow you to specify whether the client or receiver should initiate
@@ -16,7 +16,7 @@ the connection:
 1. Client initiates connection (receiver listens on `port` and client sends to
 `ip:port` for `length` seconds)
 - `python recv.py wait [ip] [port]`
-- `./client send [ip] [port] [length (seconds)]`
+- `./client send [ip] [port] [length (seconds)]` 
 
 2. Receiver initiates connection (client listens on `port`, receiver sends a
 start message to `ip:port`, and then client sends back to receiver for `length`

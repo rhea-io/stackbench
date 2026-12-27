@@ -9,6 +9,7 @@
       "include": [
         ".gitignore",
         ".gitmodules",
+        "LICENSE",
         "apps/perf/**",
         "config/sample_*.conf",
         "mtcp/src/**",
@@ -19,7 +20,7 @@
       ]
     },
     {
-      "dir": "mtcp/libccp",
+      "dir": "mtcp/src/libccp",
       "url": "https://github.com/ccp-project/libccp",
       "rev": "24ff89373eee83f601c2bf93f17f09c7830d7ab2",
       "fetch": "git",

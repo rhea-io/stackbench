@@ -10,12 +10,12 @@
 #include <assert.h>
 
 /*----------------------------------------------------------------------------*/
-int GetNumCPUs()
+int GetNumCPUs() 
 {
 	return sysconf(_SC_NPROCESSORS_ONLN);
 }
 /*----------------------------------------------------------------------------*/
-int
+int 
 CoreAffinitize(int cpu)
 {
 	cpu_set_t *cmask;

@@ -10,7 +10,7 @@
 ** 2. Redistributions in binary form must reproduce the above copyright
 **    notice, this list of conditions and the following disclaimer in the
 **    documentation and/or other materials provided with the distribution.
-**
+** 
 ** THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
 ** ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
 ** IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
@@ -35,7 +35,7 @@ extern "C" {
 extern time_t httpdate_to_timet( const char* str );
 
 
-/*
+/* 
    Convert 't' (in time_t format) into a HTTP date string
 
    <input parameters>
@@ -45,7 +45,7 @@ extern time_t httpdate_to_timet( const char* str );
    <return value>
     0 : in case of successful conversion
    -1 : otherwise
-                                        by KyoungSoo Park
+                                        by KyoungSoo Park 
 */
 extern int timet_to_httpdate(time_t t, char* str, int strlen);
 
