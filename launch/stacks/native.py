@@ -895,10 +895,15 @@ stat_print = {MTCP_PORT}
         require(server.guest or server.memory, f"seastar needs its server's memory: {SEASTAR_MEMORY} is the guest's")
         require(server.mtu <= SEASTAR_MTU_MAX, f"seastar runs at an MTU of up to {SEASTAR_MTU_MAX}, whose frames fit "
                 f"one receive buffer, not {server.mtu}")
-        # The authors' default reactor backend: the first of io_uring, linux-aio and epoll the host allows
-        # (reactor_backend.cc reactor_backend_selector::available()). Without --hugepages it copies each frame. LRO is
-        # on by default: the card would merge segments before its ring of 1,024 packets.
-        native.args = ["--network-stack", "native", "--dpdk-pmd", "--lro", "off", "--dhcp", "0",
+        # The reactor backend is always named. The authors' default, io_uring where the host allows it, loses its timers
+        # while the reactor never sleeps, and with --dpdk-pmd it never does: it watches the timer again only when a task
+        # runs (reactor_backend.cc preempt_io_context::reset_preemption_monitor()). A worker that waits with a timeout
+        # then wakes up for packets alone, and none comes after the load: it never sees that it shall stop. linux-aio,
+        # the next one the authors take, watches the timer in every poll (reactor_backend_aio::kernel_submit_work()).
+        # Without --hugepages it copies each frame. LRO is on by default: the card would merge segments before its ring
+        # of 1,024 packets.
+        native.args = ["--reactor-backend", "linux-aio", "--network-stack", "native", "--dpdk-pmd", "--lro", "off",
+                       "--dhcp", "0",
                        "--host-ipv4-addr", server.address, "--gw-ipv4-addr", server.peer,
                        "--netmask-ipv4-addr", str(server.network.netmask), "--smp", str(workers), "--cpuset", cpus,
                        "--memory", server.memory or SEASTAR_MEMORY,
