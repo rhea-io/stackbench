@@ -882,7 +882,11 @@ linux2freebsd_msghdr(const struct linux_msghdr *linux_msg, struct msghdr *freebs
         return -1;;
     }
 
+#ifdef NETSTACKBENCH_FIXED
+    if (send_flag && linux_msg->msg_name && freebsd_msg->msg_name) {
+#else
     if (linux_msg->msg_name && freebsd_msg->msg_name && send_flag) {
+#endif
         linux2freebsd_sockaddr(linux_msg->msg_name, linux_msg->msg_namelen, freebsd_msg->msg_name);
     } else {
         freebsd_msg->msg_name = linux_msg->msg_name;

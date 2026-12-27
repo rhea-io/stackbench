@@ -8,6 +8,10 @@ fault_flags := -ffunction-sections -fdata-sections
 fault-host.o: ff_host_interface.c
 	$(CC) $(HOST_CFLAGS) $(WERROR) $(fault_flags) -c $< -o $@
 
+# Keep the pointer read visible to Memcheck even if optimization removes it.
+fault-recvmsg.kernel.o: CFLAGS += -O0 -g
+fault-recvmsg.kernel.o: INCLUDES += -I./machine_include/machine -I$(VALGRIND_INCLUDE)
+
 fault-%.kernel.o: ../tests/faults/%.kernel.c ff_syscall_wrapper.c
 	$(NORMAL_C) $(fault_flags)
 
@@ -23,11 +27,14 @@ check-faults: $(fault_tests)
 		name=$$(basename "$$src" .c); \
 		expected=$$(sed -n 's/^#define FAULT "\(.*\)"$$/\1/p' "$$src"); \
 		test -n "$$expected"; \
-		status=0; output=$$(timeout 15 ./fault-"$$name") || status=$$?; \
+		set -- ./fault-"$$name"; \
+		if test "$$name" = recvmsg.kernel; then set -- valgrind --quiet --log-file=recvmsg.log "$$@"; fi; \
+		status=0; output=$$(timeout 15 "$$@") || status=$$?; \
 		echo "$$output"; \
 		if test -n '$(findstring -DNETSTACKBENCH_FIXED,$(CONF_CFLAGS))'; then \
 			test "$$status" = 0 && test "$$output" != "$$expected" || exit 1; \
 		elif test "$$status" != 1 || test "$$output" != "$$expected"; then \
 			echo "ORIGINAL no longer shows the expected fault: $$expected" >&2; exit 1; \
+		elif test "$$name" = recvmsg.kernel; then grep -q linux2freebsd_msghdr recvmsg.log; \
 		fi; \
 	done

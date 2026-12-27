@@ -64,12 +64,14 @@ let
             '${if build_type == "Debug" then "DEBUG" else "CONF_CFLAGS"}=${flags}${pkgs.lib.optionalString fixed fixedFlag}'
           runHook postBuild
         '';
+        nativeCheckInputs = [ pkgs.valgrind ];
         doCheck = true;
         checkPhase = ''
           runHook preCheck
           for mode in '${flags}' '${flags}${fixedFlag}'; do
             make -B -C lib -j "$NIX_BUILD_CORES" -f Makefile -f ../tests/faults/Makefile \
-              check-faults CC=gcc MK_SSP=no "CONF_CFLAGS=$mode"
+              check-faults CC=gcc MK_SSP=no "CONF_CFLAGS=$mode" \
+              VALGRIND_INCLUDE=${pkgs.lib.getDev pkgs.valgrind}/include
           done
           runHook postCheck
         '';
