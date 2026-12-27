@@ -185,7 +185,19 @@ int lem_getsockopt(int fd, int level, int name, void *value, socklen_t *len)
 {
     if (option_size(level, name) < 0 || lem_fstack_owner()) return -1;
     if (!value || !len) return fail(EFAULT);
-    return ff_getsockopt(fd, level, name, value, len);
+    if (level != SOL_SOCKET || name != SO_ERROR) return ff_getsockopt(fd, level, name, value, len);
+    /* Use FreeBSD SOL_SOCKET/SO_ERROR in both builds; never translate twice. */
+    extern void ff_os_errno(int);
+    int error, saved = errno;
+    socklen_t size = sizeof(error);
+    if ((int)*len < 0) return fail(EINVAL);
+    if (ff_getsockopt_freebsd(fd, 0xffff, 0x1007, &error, &size)) return -1;
+    ff_os_errno(error);
+    error = errno;
+    errno = saved;
+    if (*len > sizeof(error)) *len = sizeof(error);
+    memcpy(value, &error, *len);
+    return 0;
 }
 int lem_setsockopt(int fd, int level, int name, const void *value, socklen_t len)
 {

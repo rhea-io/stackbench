@@ -282,7 +282,20 @@ int mux_getsockopt(int fd, int level, int opt, void *value, socklen_t *len)
 {
     if (!value || !len) return fail(EFAULT);
     if (option_size(level, opt) < 0) return -1;
-    return descriptor(fd) ? -1 : ff_getsockopt(fd, level, opt, value, len);
+    if (descriptor(fd)) return -1;
+    if (level != SOL_SOCKET || opt != SO_ERROR) return ff_getsockopt(fd, level, opt, value, len);
+    /* Use FreeBSD SOL_SOCKET/SO_ERROR in both builds; never translate twice. */
+    extern void ff_os_errno(int);
+    int error, saved = errno;
+    socklen_t size = sizeof(error);
+    if ((int)*len < 0) return fail(EINVAL);
+    if (ff_getsockopt_freebsd(fd, 0xffff, 0x1007, &error, &size)) return -1;
+    ff_os_errno(error);
+    error = errno;
+    errno = saved;
+    if (*len > sizeof(error)) *len = sizeof(error);
+    memcpy(value, &error, *len);
+    return 0;
 }
 int mux_socket_process_error(int fd)
 {

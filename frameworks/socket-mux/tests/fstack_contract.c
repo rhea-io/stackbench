@@ -5,6 +5,7 @@
  * Crafted kevents mirror filt_soread/filt_sowrite: EV_EOF marks only the
  * event's own direction and fflags carries so_error (FreeBSD errno values). */
 #define ff_init_single simulated_init_single
+#define ff_getsockopt_freebsd simulated_getsockopt_freebsd
 #define ff_fcntl simulated_fcntl
 #define ff_run_once simulated_run_once
 #define ff_stop_run simulated_stop_run
@@ -53,6 +54,16 @@ int simulated_init_single(int argc, char *const argv[])
     assert(argc == 4 && !argv[argc]);
     assert(!strcmp(argv[0], "simulated") && !strcmp(argv[1], "--conf=fstack.ini"));
     assert(!strcmp(argv[2], "--proc-id=0") && !strcmp(argv[3], "--proc-type=primary"));
+    return 0;
+}
+static int pending, reads;
+int simulated_getsockopt_freebsd(int fd, int level, int opt, void *value, socklen_t *len)
+{
+    assert(level == 0xffff && opt == 0x1007 && *len == sizeof(int));
+    ++reads;
+    if (fd != FD) return fail(EBADF);
+    memcpy(value, &pending, sizeof(pending));
+    pending = 0;
     return 0;
 }
 int simulated_fcntl(int fd, int cmd, ...)
@@ -293,6 +304,19 @@ int main(int argc, char **argv)
     assert(mux_fcntl(FD, F_SETFL, O_RDWR | O_NONBLOCK) == 0);
     assert(mux_fcntl(FD, F_SETFD, FD_CLOEXEC) == 0);
     ERROR(mux_fcntl(FD + 1, F_SETFL, O_NONBLOCK), EBADF);
+    pending = BSD_ECONNREFUSED;
+    errno = EDOM;
+    unsigned char byte[2] = {0, 0xa5};
+    socklen_t len = 1;
+    assert(!mux_getsockopt(FD, SOL_SOCKET, SO_ERROR, byte, &len));
+    assert(byte[0] == ECONNREFUSED && byte[1] == 0xa5 && len == 1 && errno == EDOM && reads == 1);
+    assert(!mux_socket_process_error(FD) && reads == 2);
+    pending = BSD_ETIMEDOUT;
+    ERROR(mux_socket_process_error(FD), ETIMEDOUT);
+    pending = ff_EAGAIN; /* A second translation would turn Linux EAGAIN into EDEADLK. */
+    ERROR(mux_socket_process_error(FD), EAGAIN);
+    ERROR(mux_getsockopt(FD + 1, SOL_SOCKET, SO_ERROR, byte, &len), EBADF);
+    assert(reads == 5 && byte[0] == ECONNREFUSED && byte[1] == 0xa5);
     check_ctl();
     check_wait();
     assert(!mux_fstack_worker_fini());
